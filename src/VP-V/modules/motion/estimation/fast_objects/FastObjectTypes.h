@@ -43,6 +43,10 @@ namespace FastObjects
 	constexpr int kHotspotGridW = 64;                          // 16:9 coarse clutter-hotspot map
 	constexpr int kHotspotGridH = 36;
 	constexpr int kHotspotGridCells = kHotspotGridW * kHotspotGridH;
+	// LS-MO-CONS item 7 (FC #10): the bright clutter-storm ceiling. More than this many strong compact open-air blobs at once is
+	// treated as a storm (confetti, sparks, crowd pan) and does not wake or hold the tracker or promote ball births. 4 is the
+	// "1-4 balls in a busy sports scene" tuning (= kMaxDormantScoutClusters / 2 in FastObjectTracker.h); configurable, default unchanged.
+	constexpr uint32_t kDefaultStormCeiling = 4u;
 	constexpr uint32_t kDormantIdleFrames = static_cast<uint32_t>(VpSkeleton::kAheadCeiling); // Frame CAP of the quiet run (ring-bound)
 	constexpr int kActiveTileSamples = 64;                     // 64x64 working-plane tile = 16x16 active cells of 4x4 samples
 	constexpr uint32_t kDefaultActiveTileCap = 32u;            // 32 tiles x 64x64 = 131,072 samples (~6.3% of 4K half-res)
@@ -53,6 +57,9 @@ namespace FastObjects
 	// VpSkeleton::kAheadCeiling). The second values reproduce the original 6- and 4-frame rules at 60p exactly.
 	constexpr double kWindowBackSec = 0.25;                    // Look-back span (6 f at 24p; the ring caps it at 6 f above 24p)
 	constexpr double kDormantIdleSec = 0.1;                    // Quiet time before Dormant (6 f at 60p, 3 f at 30p, 12 f at 120p)
+	// LS-MO-CONS item 6 (FC #8): history frames a tentative track needs before Stage B confirms it (PushFrame confirms
+	// incrementally at historyCount >= 3). The tentative hold never lasts fewer frames than this, at any rate.
+	constexpr uint32_t kTentativeConfirmationFrames = 3u;
 	constexpr double kDormantHeartbeatSec = 0.08;              // Dormant Q4 luma heartbeat period (4-5 f at 60p, clamped [2, 6])
 	constexpr uint32_t kDormantHeartbeatMinFrames = 2u;        // Never more frequent than every 2nd dormant frame
 	constexpr uint32_t kDormantHeartbeatMaxFrames = 6u;        // Ring-bound ceiling so tiny pucks wake within 6 frames
@@ -526,6 +533,45 @@ namespace FastObjects
 		bool hasMaskBits = false;
 	};
 
+	// A motion-blurred fast ball is a streak, not a disc, but an elongated blob is only a motion-blur streak when its
+	// elongation is explained by motion. Physics (no tuned constant):
+	//  - streak length = shutter time x speed, and the shutter is open for at most one frame period, so the per-frame
+	//    camera-relative displacement |d| >= streakLenPx;
+	//  - the streak lies along d, within the ellipse's own axis uncertainty: a minor radius r over a major length L blurs
+	//    the axis by atan2(2 r, L), so |cos(axis - angle(d))| >= cos(atan2(2 r, L)). The axis is undirected, hence |cos|.
+	// An articulating limb bar (elongated, strong, but moving ACROSS its axis or slower than its length) fails both tests.
+	inline bool StreakIsMotionBlur(const BlobCandidate& b, double dispX, double dispY)
+	{
+		if (!(b.streakLenPx > b.radiusPx) || !(b.peakSnr >= static_cast<float>(kIsolatedWakeSigma)))
+			return false;
+		const double speed = std::hypot(dispX, dispY);
+		if (!(speed >= static_cast<double>(b.streakLenPx)))
+			return false;
+		const double tol = std::atan2(2.0 * static_cast<double>(b.radiusPx), static_cast<double>(b.streakLenPx));
+		const double axis = static_cast<double>(b.streakAngleRad);
+		return std::fabs(std::cos(axis - std::atan2(dispY, dispX))) >= std::cos(tol);
+	}
+
+	// Single-frame form: the motion is the blob's sampled NVOF camera-relative speed. The stored residual |res| has no direction,
+	// so only the speed condition (speed >= streak length) can be tested here, not the angle. Without an NVOF vector there is
+	// no motion evidence, so the streak is NOT a ball candidate (it falls to the moderately-blurred storm-count rule).
+	inline bool StreakIsMotionBlur(const BlobCandidate& b)
+	{
+		return b.hasNvofVector && b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
+			b.nvofResSpeedPx >= b.streakLenPx;
+	}
+
+	// Ball-like = compact (circularity) OR a motion-blur streak (single-frame: NVOF speed; two-frame: track displacement).
+	inline bool IsBallLike(const BlobCandidate& b)
+	{
+		return b.circularity >= static_cast<float>(kLargeBallMinCircularity) || StreakIsMotionBlur(b);
+	}
+
+	inline bool IsBallLike(const BlobCandidate& b, double dispX, double dispY)
+	{
+		return b.circularity >= static_cast<float>(kLargeBallMinCircularity) || StreakIsMotionBlur(b, dispX, dispY);
+	}
+
 	struct FastObjectTrack
 	{
 		uint32_t id = 0;
@@ -592,6 +638,7 @@ namespace FastObjects
 		uint32_t hotspotSuppressedBlobs = 0;
 		uint32_t centroidFallbackTracks = 0;
 		uint32_t clutterOverflowCount = 0;
+		uint32_t stormSuppressed = 0;    // FC #10: cumulative storm vetoes (wake, hold, ball-birth promotion); visible, never silent
 		uint32_t quietFrames = 0;
 		bool clutterOverflow = false;
 		bool causalMode = false;
@@ -674,7 +721,14 @@ namespace FastObjects
 				char buf[96];
 				std::snprintf(buf, sizeof(buf), "fast_objects: dormant (quiet %uf%s)",
 					diag.quietFrames, diag.causalMode ? ", causal" : "");
-				return std::string(buf);
+				std::string d(buf);
+				if (diag.stormSuppressed > 0u)
+				{
+					char storm[64];
+					std::snprintf(storm, sizeof(storm), ", storm: %u vetoes", diag.stormSuppressed);
+					d += storm;
+				}
+				return d;
 			}
 			const char* tier = (mode == SchedulerMode::ActiveT2) ? "T2" : "T1";
 			char buf[320];
@@ -698,6 +752,12 @@ namespace FastObjects
 				std::snprintf(tcap, sizeof(tcap), ", active tile cap (%u/%u tiles, %u dropped)",
 					diag.activeTileCount, diag.activeTileCap, diag.tilesDroppedCap);
 				s += tcap;
+			}
+			if (diag.stormSuppressed > 0u)
+			{
+				char storm[64];
+				std::snprintf(storm, sizeof(storm), ", storm: %u vetoes", diag.stormSuppressed);
+				s += storm;
 			}
 			return s;
 		}
@@ -742,6 +802,8 @@ namespace FastObjects
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
 		uint32_t activeTileCap = kDefaultActiveTileCap;            // M9: max 64x64 active tiles per frame (clamped [1, kMaxActiveTilesHardCap])
+		// FC #10: key fast_object_storm_ceiling (VP-V Config); clamped [1, kMaxBlobs]; default = the old literal 4
+		uint32_t stormCeiling = kDefaultStormCeiling;
 		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
 		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant
 		uint32_t dormantHeartbeatFrames = 0;                       // M9: 0 = derive from dormantHeartbeatSec & dt (clamped [2, 6]); > 0 = override
@@ -775,6 +837,12 @@ namespace FastObjects
 			return delta * kInvSqrt12;
 		}
 	};
+
+	// FC #10: the effective storm ceiling, computed once for the tracker and the trajectory.
+	inline uint32_t StormCeilingFor(const Config& cfg)
+	{
+		return std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs);   // VPV-FALLBACK none: config clamp; every storm veto is counted (diag.stormSuppressed)
+	}
 
 	// Exact count of 4x4 half-res cells spanning the active picture rectangle (shared CPU/GPU derivation).
 	inline int ActivePictureCellCount(const CameraModel::Rect& pic, double scale)

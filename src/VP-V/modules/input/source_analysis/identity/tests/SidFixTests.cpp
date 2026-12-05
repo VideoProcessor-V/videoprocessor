@@ -10,6 +10,7 @@
 #include "CppUnitTest.h"
 
 #include "ChainEstimatorFixtures.h"
+#include "SidSynthSnapshot.h"
 
 #include <VP-V/core/Radix2Fft.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
@@ -34,6 +35,32 @@ namespace Tests
 	{
 		namespace C = SourceIdentity::Chain;
 		namespace G = SourceIdentity::Geometry;
+
+		// C4: feed 12 synthetic 1080p frames (0.5 s apart) and count evaluations and evaluations on which any SOTA detector filled its
+		// raw-score block (EvaluationDetail::sota: nsrRan / intlBobRan / intlWeaveRan / rankValid / ewaRan).
+		inline void RunSotaProbe(C::ChainEstimator& est, ChainFx::ManualClock& clock, int& evals, int& sotaRan)
+		{
+			evals = 0;
+			sotaRan = 0;
+			est.SetSynchronous(true);
+			est.SetEvaluationObserver([&evals, &sotaRan](const C::EvaluationDetail& d) {
+				++evals;
+				const C::EvaluationDetail::SotaRaw& r = d.sota;
+				const bool ran = r.nsrRan[0] || r.nsrRan[1] || r.intlBobRan || r.intlWeaveRan || r.rankValid[0] || r.rankValid[1] || r.ewaRan;
+				if (ran)
+					++sotaRan;
+			});
+			est.SetMode(C::EstimatorMode::Shadow);
+			const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 33, 1);
+			for (int i = 0; i < 12; ++i)
+			{
+				const double t = 0.5 * i;
+				clock.Set(t * 1000.0);
+				ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
+			}
+			est.Stop();
+			est.SetEvaluationObserver(C::EvaluationObserver());
+		}
 
 		constexpr int kW = 1920, kH = 1080;
 
@@ -180,6 +207,31 @@ namespace Tests
 			Assert::AreEqual<uint64_t>(5, est.GetCounters().gatedRuntimeRequests, L"all five SOTA requests are refused and counted");
 			const std::string st = est.StatusLine();
 			Assert::IsTrue(st.find("SOTA #2 neural SR") != std::string::npos && st.find("SOTA #5 EWA-Jinc") != std::string::npos, L"and named");
+
+			// C4 (P6-SID-GATE): counts and status text survive a pass-through mutant (a setter that counts and names the refusal but still
+			// applies the settings). Evaluate frames and read the detectors' own raw-score block, EvaluationDetail::sota, which each
+			// detector fills only while it is enabled (ChainEstimator.h SotaRaw): with every request held, none may have run.
+			int heldEvals = 0;
+			int heldSotaRan = 0;
+			RunSotaProbe(est, clock, heldEvals, heldSotaRan);
+			Assert::IsTrue(heldEvals > 0, L"fixture: the held estimator evaluated frames");
+			Assert::AreEqual(0, heldSotaRan, L"no SOTA detector ran on any evaluation (every runtime request held off)");
+
+			// Control: the same frames with the same five detectors given at CONSTRUCTION (the evaluation-build route, honoured in the
+			// test project) do run, so "nothing ran" above is the gate, not an input on which the detectors never run.
+			C::EstimatorSettings evalCfg;
+			evalCfg.hdrNoise.enabled = true;
+			evalCfg.neuralSr.enabled = true;
+			evalCfg.interlaced.enabled = true;
+			evalCfg.staticPatchRank.enabled = true;
+			evalCfg.ewaJinc.enabled = true;
+			ChainFx::ManualClock evalClock;
+			C::ChainEstimator evalEst(evalCfg, evalClock.Fn());
+			int evalEvals = 0;
+			int evalSotaRan = 0;
+			RunSotaProbe(evalEst, evalClock, evalEvals, evalSotaRan);
+			Assert::IsTrue(evalEvals > 0, L"control fixture: the evaluation-build estimator evaluated frames");
+			Assert::IsTrue(evalSotaRan > 0, L"control: given at construction, the SOTA detectors run on the same frames");
 		}
 
 		// ---- H2 / E1c criterion (4): classical frames never confirm an ABR step mark -----------------------------------------------
@@ -378,12 +430,31 @@ namespace Tests
 		// ---- M7: the Live empirical floor needs a calibrated null for its own statistic ---------------------------------------
 		TEST_METHOD(M7_LiveEmpiricalFloorIsHeldToShadowWithoutACalibratedNull)
 		{
-			auto run = [](C::EmpiricalFloorMode mode, uint64_t* held) {
+			// C6 (P6-SID-GATE): per-evaluation floors, so the test can tell "held" (measured != theory, applied == theory) from "no
+			// effect" (nothing measured, or a measured floor equal to theory, where holding it changes nothing).
+			struct FloorSeen
+			{
+				int evals = 0;
+				int measuredDiffers = 0;   // valid measured floor differing from the theoretical one by > 10 %
+				int appliedNotTheory = 0;  // applied floor != theoretical floor
+			};
+			auto run = [](C::EmpiricalFloorMode mode, uint64_t* held, FloorSeen* seen) {
 				C::EstimatorSettings s;
 				s.empiricalFloorMode = mode;
 				ChainFx::ManualClock clock;
 				C::ChainEstimator est(s, clock.Fn());
 				est.SetSynchronous(true);
+				if (seen)
+				{
+					est.SetEvaluationObserver([seen](const C::EvaluationDetail& d) {
+						++seen->evals;
+						const double theory = d.theoreticalFloorCodes;
+						if (d.empiricalFloorValid[0] && std::fabs(d.empiricalFloorCodes[0] - theory) > 0.1 * theory)
+							++seen->measuredDiffers;
+						if (std::fabs(d.floorCodes - theory) > 1e-12)
+							++seen->appliedNotTheory;
+					});
+				}
 				est.SetMode(C::EstimatorMode::Shadow);
 				const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 21, 4);   // an 8-bit ladder: the measured floor differs from theory
 				std::string trace;
@@ -405,10 +476,21 @@ namespace Tests
 				return trace;
 			};
 			uint64_t held = 0;
-			const std::string off = run(C::EmpiricalFloorMode::Off, nullptr);
-			const std::string live = run(C::EmpiricalFloorMode::Live, &held);
+			FloorSeen liveSeen;
+			const std::string off = run(C::EmpiricalFloorMode::Off, nullptr, nullptr);
+			const std::string live = run(C::EmpiricalFloorMode::Live, &held, &liveSeen);
 			Assert::IsTrue(held > 0, L"the Live floor was measured and held (counted)");
+			// C6: "" == "" would pass if ReadLatest never succeeded; both traces must hold published records.
+			Assert::IsFalse(off.empty(), L"fixture: the Off run published records");
+			Assert::IsFalse(live.empty(), L"fixture: the Live run published records");
+			Assert::AreEqual(off.size(), live.size(), L"the same number of records was read in both runs");
 			Assert::IsTrue(off == live, L"without a calibrated null the Live floor cannot change a published record");
+			// C6 control, held vs no effect: on this input the measured floor differs from theory (sd of the +-7 code uniform noise is
+			// 14 / sqrt(12) = 4.0 codes, against a step-4 rounding floor of 4 / sqrt(12) = 1.15: > 3x, so a 10 % bar has wide margin), so
+			// applying it WOULD change the gate statistic; the hold is what kept the applied floor on theory.
+			Assert::IsTrue(liveSeen.evals > 0, L"fixture: the Live run evaluated");
+			Assert::IsTrue(liveSeen.measuredDiffers > 0, L"control: the Live floor measured a value that differs from theory");
+			Assert::AreEqual(0, liveSeen.appliedNotTheory, L"held: the applied floor stayed the theoretical one on every evaluation");
 		}
 
 		// ---- M5: candidate ratios come from the scaling module, never from a private list ----------------------------------
@@ -569,6 +651,87 @@ namespace Tests
 			}
 		}
 
+		// ---- SW-COREMISC item 5 (FS-7): U28 refuses a length that is not a power of two ---------------------------------------
+		// Forward's butterflies assume n = 2^k: at n = 12 the last stage (len 8, start 8) writes re / im[12..15], past the caller's n
+		// samples. Each buffer carries kGuard sentinels after its n samples (16 >= the 4 past-the-end writes, so even an out-of-bounds
+		// write stays inside the test's own allocation and is SEEN instead of corrupting the heap). Refused = no sample written, no
+		// sentinel touched, the plan never Ready for 12. The power-of-two n = 16 in the same kind of buffers is the positive control
+		// (transformed, against the naive DFT, sentinels intact).
+		TEST_METHOD(FS7_Radix2FftRefusesANonPowerOfTwoLengthWithoutWriting)
+		{
+			namespace F = VpCore::Radix2Fft;
+			const double kPi = 3.14159265358979323846;
+			const size_t kGuard = 16;
+			const double kSentinel = -7777.25;
+			auto filled = [&](size_t n) {
+				std::vector<double> v(n + kGuard, kSentinel);
+				for (size_t i = 0; i < n; ++i)
+					v[i] = std::sin(0.7 * static_cast<double>(i) + 0.3);
+				return v;
+			};
+			auto guardsIntact = [&](const std::vector<double>& v, size_t n) {
+				for (size_t i = n; i < v.size(); ++i)
+					if (v[i] != kSentinel)
+						return false;
+				return true;
+			};
+
+			const size_t bad = 12;
+			Assert::IsFalse(F::IsPowerOfTwo(bad));
+			std::vector<size_t> bitRev(bad, 0u);
+			std::vector<double> twRe(bad - 1, 0.0);
+			std::vector<double> twIm(bad - 1, 0.0);
+			F::BuildBitReverse(bad, bitRev.data());
+			F::BuildStageTwiddles(bad, twRe.data(), twIm.data());
+
+			std::vector<double> re = filled(bad);
+			std::vector<double> im = filled(bad);
+			const std::vector<double> re0 = re;
+			const std::vector<double> im0 = im;
+			F::Forward(re.data(), im.data(), bitRev.data(), twRe.data(), twIm.data(), bad);
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"Forward(n = 12) wrote past the n samples");
+			Assert::IsTrue(re == re0 && im == im0, L"Forward(n = 12) is refused: no sample changed");
+
+			re = filled(bad);
+			im = filled(bad);
+			F::InverseScaled(re.data(), im.data(), bitRev.data(), twRe.data(), twIm.data(), bad);
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"InverseScaled(n = 12) wrote past the n samples");
+
+			F::Plan plan;
+			plan.Ensure(bad);
+			Assert::IsFalse(plan.Ready(bad), L"Plan::Ensure(12) is refused: never Ready for a non-power-of-two length");
+			re = filled(bad);
+			im = filled(bad);
+			plan.Forward(re.data(), im.data());
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"a refused plan writes nothing past n");
+			Assert::IsTrue(re == re0 && im == im0, L"a refused plan transforms nothing");
+
+			// Positive control: n = 16 in the same kind of guarded buffers.
+			const size_t good = 16;
+			plan.Ensure(good);
+			Assert::IsTrue(plan.Ready(good), L"Plan::Ensure(16) builds");
+			re = filled(good);
+			im = std::vector<double>(good + kGuard, kSentinel);
+			for (size_t i = 0; i < good; ++i)
+				im[i] = 0.0;
+			const std::vector<double> x = re;
+			plan.Forward(re.data(), im.data());
+			Assert::IsTrue(guardsIntact(re, good) && guardsIntact(im, good), L"n = 16 stays inside its samples");
+			Assert::IsTrue(re != x, L"n = 16 is transformed");
+			for (size_t k = 0; k < good; ++k)
+			{
+				double dr = 0.0;
+				double di = 0.0;
+				for (size_t i = 0; i < good; ++i)
+				{
+					dr += x[i] * std::cos(-2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(good));
+					di += x[i] * std::sin(-2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(good));
+				}
+				Assert::AreEqual(dr, re[k], 1e-9);
+				Assert::AreEqual(di, im[k], 1e-9);
+			}
+		}
+
 		// ---- Review M5: the shared Welch-PSD building blocks are bit-identical to the private loops they replaced -----------
 		TEST_METHOD(M5_SharedWindowedPsdIsBitIdenticalToTheReplacedLoops)
 		{
@@ -627,43 +790,96 @@ namespace Tests
 		TEST_METHOD(M3_ConstructionSettingsCannotOpenAGateInAProductionBuild)
 		{
 			Assert::IsTrue(C::Gates::kEvaluationBuild, L"fixture: the test project is the evaluation build (VP_SID_EVALUATION_BUILD)");
+			// C3 (P6-SID-GATE): all SIX construction-gated items (ApplyConstructionGates' table), not 3 of them. The build-file side (no
+			// product project defines VP_SID_EVALUATION_BUILD) is tools/test_sid_evaluation_define.py in the PY lane.
 			C::EstimatorSettings s;
 			s.jointLatch.enabled = true;
+			s.hdrNoise.enabled = true;
 			s.neuralSr.enabled = true;
+			s.interlaced.enabled = true;
+			s.staticPatchRank.enabled = true;
 			s.ewaJinc.enabled = true;
+			const uint32_t allSix = C::Gates::kGateJointLatch | C::Gates::kGateHdrNoise | C::Gates::kGateNeuralSr |
+				C::Gates::kGateInterlaced | C::Gates::kGateStaticPatchRank | C::Gates::kGateEwaJinc;
 			uint32_t held = 0u, evaluation = 0u;
 			C::EstimatorSettings product = s;
 			C::ApplyConstructionGates(product, false, held, evaluation);   // the production build's call (kEvaluationBuild == false)
-			Assert::IsFalse(product.jointLatch.enabled || product.neuralSr.enabled || product.ewaJinc.enabled, L"production: all stripped");
-			Assert::AreEqual(static_cast<uint32_t>(C::Gates::kGateJointLatch | C::Gates::kGateNeuralSr | C::Gates::kGateEwaJinc), held);
+			Assert::IsFalse(product.jointLatch.enabled, L"production: joint latch stripped");
+			Assert::IsFalse(product.hdrNoise.enabled, L"production: SOTA #1 HDR noise floor stripped");
+			Assert::IsFalse(product.neuralSr.enabled, L"production: SOTA #2 neural SR stripped");
+			Assert::IsFalse(product.interlaced.enabled, L"production: SOTA #3 interlaced stripped");
+			Assert::IsFalse(product.staticPatchRank.enabled, L"production: SOTA #4 static rank stripped");
+			Assert::IsFalse(product.ewaJinc.enabled, L"production: SOTA #5 EWA-Jinc stripped");
+			Assert::AreEqual(allSix, held, L"production: each of the six is reported held");
 			Assert::AreEqual(0u, evaluation);
 			C::EstimatorSettings eval = s;
 			C::ApplyConstructionGates(eval, true, held, evaluation);
-			Assert::IsTrue(eval.jointLatch.enabled && eval.neuralSr.enabled && eval.ewaJinc.enabled, L"evaluation build: honoured");
+			Assert::IsTrue(eval.jointLatch.enabled && eval.hdrNoise.enabled && eval.neuralSr.enabled, L"evaluation build: honoured");
+			Assert::IsTrue(eval.interlaced.enabled && eval.staticPatchRank.enabled && eval.ewaJinc.enabled, L"evaluation build: honoured");
 			Assert::AreEqual(0u, held);
-			Assert::AreNotEqual(0u, evaluation);
+			Assert::AreEqual(allSix, evaluation, L"evaluation build: each of the six is labelled EVALUATION ONLY");
+			// Control: items that were not requested are neither held nor labelled.
+			C::EstimatorSettings none;
+			C::ApplyConstructionGates(none, false, held, evaluation);
+			Assert::AreEqual(0u, held, L"control: nothing requested, nothing held");
+			Assert::AreEqual(0u, evaluation);
 		}
 
 		// ---- Review M4: the joint latch's pre-step guard is fed ABR marks with the step mark OFF --------------------------
+		// LS-IN-SIDT3 C10: the test asserted only the plumbing counter (abrMarksForJoint); it now asserts the REFUSED EVIDENCE. Stream:
+		// SourceIdStageS2Tests::EndToEndChainEstimatorJointLatchEntriesAndOd2HardBoundG1VsG2 part (b), sample for sample (SidSynthSnapshot.h):
+		// one cut-free 5 s shot of 1080p-in-4K with classical A reading 0.5 x 0.5, on which the joint latch enters (proven there and by the
+		// unmarked twin below). Here an ABR mark at t0 = 1 s, after the shot started at 0 s, makes every joint entry of that shot pre-step
+		// evidence (ChainJointLatch: the chain shot began before the newest mark), with the step mark OFF.
+		// Fails if: the estimator feeds lastAbrMarkUs to the joint latch only while the step mark is on (the M4 defect: then the marked run
+		// enters like its twin), or the joint latch's pre-step guard is removed.
 		TEST_METHOD(M4_JointLatchPreStepGuardIsFedWithTheStepMarkOff)
 		{
-			C::EstimatorSettings cfg;
-			cfg.jointLatch.enabled = true;   // evaluation construction
-			cfg.stepMark.enabled = false;
-			ChainFx::ManualClock clock;
-			C::ChainEstimator est(cfg, clock.Fn());
-			est.SetSynchronous(true);
-			est.SetMode(C::EstimatorMode::On);
-			const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 41, 1);
-			for (int i = 0; i < 12; ++i)
+			namespace Syn = SidSynth;
+			struct RunOut
 			{
-				const double t = 0.5 * i;
-				clock.Set(t * 1000.0);
-				if (i == 4)
-					est.NoteAbrStepEvent(2000000, -0.25, static_cast<uint64_t>(i) + 1);
-				ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
-			}
-			Assert::AreEqual<uint64_t>(1, est.GetCounters().abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+				int latchNx = -1;
+				C::EstimatorCounters counters;
+			};
+			auto run = [](bool noteMark) {
+				RunOut out;
+				C::EstimatorSettings cfg;
+				cfg.jointLatch.enabled = true;   // evaluation construction
+				cfg.stepMark.enabled = false;
+				cfg.conventionDrivenProposals = true;
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(cfg, clock.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::On);
+				est.SetClassicalFresh(true, 0.5, 0.5, false);
+				for (int s = 0; s <= 5; ++s)
+				{
+					clock.Set(static_cast<double>(s) * 1500.0);
+					const uint64_t seq = static_cast<uint64_t>(10 + s);
+					if (noteMark && s == 1)
+						est.NoteAbrStepEvent(1000000, 0.25, seq);
+					const C::LineSnapshot up = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 4101u + static_cast<uint64_t>(s), s == 0);
+					Assert::IsTrue(est.SubmitLines(up));
+				}
+				out.latchNx = est.StatusInput().latchNx;
+				out.counters = est.GetCounters();
+				return out;
+			};
+
+			const RunOut marked = run(true);
+			Assert::AreEqual<uint64_t>(1, marked.counters.abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+			Assert::AreEqual(0, marked.latchNx, L"the shot straddles the mark: no joint entry");
+			Assert::AreEqual<uint64_t>(0, marked.counters.jointLatch.entriesJoint);
+			Assert::IsTrue(marked.counters.jointLatch.preStepEvidenceRefused >= 1u, L"the refused entry is the pre-step guard's, visibly counted");
+			Assert::AreEqual<uint64_t>(0, marked.counters.stepMark.marksRaised, L"the step mark itself stayed off");
+
+			// Negative control: the identical stream without the mark enters jointly (S2 5 (b)), so the refusal above is the mark's.
+			const RunOut unmarked = run(false);
+			Assert::AreEqual(1920, unmarked.latchNx, L"control: without the mark the same shot latches 1920x1080 jointly");
+			Assert::AreEqual<uint64_t>(1, unmarked.counters.jointLatch.entriesJoint);
+			Assert::AreEqual<uint64_t>(0, unmarked.counters.jointLatch.preStepEvidenceRefused);
+			Assert::AreEqual<uint64_t>(0, unmarked.counters.abrMarksForJoint);
 		}
 
 		// ---- Review L3: a FALSE latch released by a menu may resume, and is then released again by its own evidence -------

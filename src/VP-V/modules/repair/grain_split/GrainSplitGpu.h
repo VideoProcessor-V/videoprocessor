@@ -240,6 +240,14 @@ namespace GrainSplit
 			return FallbackCatalog::Engaged("grain split storage", "compact refused, using full: " + c.why);
 		}
 
+		// A requested Options::unit6SingleG1 that could not run (Unit-5 ran instead) is a visible fallback: "" = none.
+		inline FallbackCatalog::Decision Unit6Fallback(const std::string& why)
+		{
+			if (why.empty())
+				return FallbackCatalog::Released("grain split unit6");
+			return FallbackCatalog::Engaged("grain split unit6", "Unit-6 single-G1 refused, using Unit-5: " + why);
+		}
+
 		// Output textures supplied by the caller (a skeleton node's slot); null = the Splitter owns them as before.
 		// Full: split = w x h rgba32f, blocks = bw x bh rgba32f. Compact: split = w x h rg16f (A), splitB = w x h rg16 unorm
 		// (B), blocks = bw x bh rgba32f (both layouts). Optional `low` = half-size rg32f (Gb, G6 in codes). Never destroyed by the Splitter.
@@ -255,6 +263,10 @@ namespace GrainSplit
 			bool Any() const { return tmp || low || part || quiet || level; }
 			bool All() const { return tmp && low && part && quiet && level; }
 		};
+
+		// Diagnostic/test: ChunkedOnly forces the 16x16 chunked STATS (the pre-fast-path kernel) for A/B timing and parity;
+		// production leaves Auto.
+		enum class StatsVariant : uint8_t { Auto = 0, ChunkedOnly = 1 };
 
 		struct Options
 		{
@@ -277,6 +289,9 @@ namespace GrainSplit
 			// it in a blur-free APPLY pass on the private-texture path (accounted by WorkingBytes(..., unit6SingleG1 = true);
 			// arena and OwnerGpuContext paths keep their fixed scratch contracts).
 			bool unit6SingleG1 = false;
+			// Diagnostic/test: ChunkedOnly forces the 16x16 chunked STATS (the pre-fast-path kernel) for A/B timing and parity;
+			// production leaves Auto. Disables both the Unit-5 and the Unit-6 whole-block STATS; no other pass changes.
+			StatsVariant statsVariant = StatsVariant::Auto;
 		};
 
 		// THE size law of a Compute made through a fill's GPU context (Full layout): every texture it makes. The four working
@@ -345,6 +360,8 @@ namespace GrainSplit
 			uint64_t bytes = 0;
 		};
 
+		// Which STATS pass variant the last step-0 run dispatched (test/diagnostic engagement query, P6-GRAIN M-13).
+		enum class StatsPath : uint8_t { None = 0, Chunked = 1, Whole32 = 2, Unit6Chunked = 3, Unit6Whole32 = 4 };
 		class Splitter
 		{
 		public:
@@ -411,6 +428,12 @@ namespace GrainSplit
 			const Frame& Out() const { return m_out; }
 			// Private VRAM currently held by Unit-6 full-res R32F scratch textures (m_g1H + m_g1); 0 when inactive or released.
 			size_t Unit6ScratchBytes() const { return m_unit6ScratchBytes; }
+			// "" or why a requested Options::unit6SingleG1 ran as Unit-5 (cleared at every Begin and Release);
+			// Unit6Decision() is the FallbackCatalog entry (engaged while the last Compute had to decline).
+			const std::string& Unit6Note() const { return m_unit6Note; }
+			FallbackCatalog::Decision Unit6Decision() const { return Unit6Fallback(m_unit6Note); }
+			// STATS variant of the last run (None before a run, after a failure or Release); P6-GRAIN M-13 test/diagnostic query.
+			StatsPath LastStatsPath() const { return m_lastStatsPath; }
 			void Release(pl_gpu gpu);
 			const std::string& LastError() const { return m_error; }
 
@@ -446,11 +469,13 @@ namespace GrainSplit
 			pl_tex m_tmp = nullptr, m_low = nullptr, m_part = nullptr, m_quiet = nullptr, m_level = nullptr, m_blocks = nullptr, m_outFull = nullptr, m_outA = nullptr, m_outB = nullptr;
 			pl_tex m_g1H = nullptr, m_g1 = nullptr;
 			size_t m_unit6ScratchBytes = 0;
+			StatsPath m_lastStatsPath = StatsPath::None;
 			pl_tex m_tmpPair = nullptr, m_lowPair = nullptr, m_partCr = nullptr, m_quietCr = nullptr, m_levelCr = nullptr, m_blocksCr = nullptr, m_outFullCr = nullptr, m_outACr = nullptr, m_outBCr = nullptr;
 			Frame m_out;
 			std::string m_error;
 			bool m_scratchShort = false;
 			std::string m_storageNote;
+			std::string m_unit6Note;
 		};
 
 		// Bytes of one Splitter's working set at w x h, block edge B, `sub` sub-blocks per block axis: the four intermediates

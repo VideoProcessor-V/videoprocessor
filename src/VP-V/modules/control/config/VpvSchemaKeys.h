@@ -20,6 +20,7 @@
 #include <ConfigFile.h>
 #include <ConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 
@@ -136,6 +137,9 @@ namespace ProfileSchemaHooks
 			if (key == "source_resolution_evidence_shots")
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 10));
 			if (key == "source_resolution_evidence_seconds") return V(IsNumberInRange(value, 2.0, 120.0));
+			// FC #10: the fast-object storm ceiling, whole 1..kMaxBlobs (32).
+			if (key == "fast_object_storm_ceiling")
+				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 32));
 			if (key == "deband_vp") return V(IsChoice(value, { "off", "auto", "on" }));
 			if (key == "low_bitrate_handling") return V(IsChoice(value, { "auto", "off", "on" }));
 			// Temporal Detail v2 (TD-S7 + TD-U1..U5; off by default; Original pathway forces off).
@@ -167,12 +171,14 @@ namespace ProfileSchemaHooks
 				return V(IsChoice(value, { "on", "off" }));
 			// W2-C5b: render-time pairs on the producer's session while idle (auto = not on the low-latency path).
 			if (key == "optical_flow_on_demand") return V(IsChoice(value, { "auto", "on", "off" }));
+			// CFA-3B: P3 made once per queued pair in the post-present slot (auto = off until the S1 acceptance row).
+			if (key == "motion_estimate_ahead_spare") return V(IsChoice(value, { "auto", "on", "off" }));
 			// VP's 50/60p frame interpolation (docs/VP-interpolator-50-60-plan.md): off by default.
 			if (key == "interpolation") return V(IsChoice(value, { "off", "auto", "always" }));
 			if (key == "interpolation_fallback") return V(IsChoice(value, { "hold", "blend" }));
 			if (key == "interpolation_fill_gaps") return V(IsChoice(value, { "off", "on" }));
 			// Film grain (owner 2026-10-17; docs/audit/grain-audit-2026-10-17.md).
-			if (key == "interpolation_grain") return V(IsChoice(value, { "preserve", "blend" }));
+			if (key == "interpolation_grain") return V(IsChoice(value, { "preserve" }) || RetiredChoice::Find(key, value));   // D11: blend migrates
 			if (key == "dejudder_source_warp_filter") return V(IsChoice(value, { "catmull", "bilinear" }));
 			if (key == "nls_sampling") return V(IsChoice(value, { "catmull", "bilinear" }));   // hunt 2 M1
 			if (key == "residual_stabilise_grain_guard") return V(IsChoice(value, { "on", "off" }));
@@ -200,8 +206,6 @@ namespace ProfileSchemaHooks
 			if (key == "intent_motion_min") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "intent_motion_min_shot_s") return V(IsNumberInRange(value, 0.5, 30.0));
 			if (key == "intent_ease_s") return V(IsNumberInRange(value, 0.0, 5.0));
-			if (key == "ambient_adapt") return V(IsChoice(value, { "off", "on" }));
-			if (key == "ambient_adapt_strength") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "ambient_screen_reflect") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "ambient_max_black_nits") return V(IsNumberInRange(value, 0.0, 10.0));
 			if (key == "ambient_tau_up_s") return V(IsNumberInRange(value, 1.0, 600.0));
@@ -261,7 +265,7 @@ namespace ProfileSchemaHooks
 			if (key == "dejudder_motion_scale_hi") return V(IsNumberInRange(value, 0.0, 32.0));
 			if (key == "dejudder_trust_scale") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "dither_grain_tolerance_scale") return V(IsNumberInRange(value, 1.0, 8.0));
-			if (key == "dither_vectors") return V(IsChoice(value, { "auto", "own" }));   // delta 8 R1
+			if (key == "dither_vectors") return V(IsChoice(value, { "auto" }) || RetiredChoice::Find(key, value));   // D11: own migrates
 			// S2: every FBO in 32-bit float (auto: on, off with Low_Latency).
 			if (key == "fbo_float32") return V(IsChoice(value, { "auto", "on", "off" }));
 			// Stage 8-2 / Q2-B3: adaptive downscale and hybrid upscaler keys.
@@ -352,6 +356,8 @@ namespace ProfileSchemaHooks
 			if (key == "resync_event") return V(IsChoice(value, { "off", "shadow", "on" }));   // R1 shadow; R3/L1/R4a on
 			if (key == "entrance_gpu_drain") return V(IsChoice(value, { "off", "flush", "finish" }));   // expert workaround
 			if (key == "dither_need") return V(IsChoice(value, { "off", "auto" }));   // output.dither per-block extra amplitude
+			// VP-V RPC sidecar reach (owner Q7 2026-12-05): off = this PC only; read at the next start (VpvRpcSidecarPolicy.h).
+			if (key == "rpc_sidecar_allow_lan") return V(IsBoolean(value));
 			// Config usability (2026-10-25): the owner's Approve / Keep decision per retirement group (A-D; keys retirement_a .. retirement_d, names are case-insensitive), recorded by the VP-V page's
 			// Proposed retirement tab. A UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it.
 			if (key == "retirement_a" || key == "retirement_b" || key == "retirement_c" || key == "retirement_d")
@@ -420,8 +426,9 @@ namespace ProfileSchemaHooks
 		for (const char* candidate : vpvKeys) known = known || key == candidate;
 		for (const char* candidate : {
 				"retirement_a", "retirement_b", "retirement_c", "retirement_d",
-				"activity_toast", "activity_toast_corner", "activity_toast_seconds" })
-			known = known || key == candidate;   // UI-only decisions & activity toast
+				"activity_toast", "activity_toast_corner", "activity_toast_seconds",
+				"rpc_sidecar_allow_lan" })
+			known = known || key == candidate;   // UI-only decisions, activity toast, sidecar LAN switch (GUI-only, not a renderer key)
 		return known;
 	}
 

@@ -374,6 +374,101 @@ namespace VideoProcessorTest
 #endif
 		}
 
+		// soak-shader B1 (spec 5c "B1 outcome"): the extension of the test above to VP's real output contract,
+		// measured by readback, not inferred from the log. 10-bit limited YCbCr greys INCLUDING below-black
+		// and above-white codes go through a texture-input PRE_OUTPUT hook (the LED measurement hook), with the
+		// repair inserted by the host's own seam (OutputFinishSegment::Repair), into a 10-bit limited RGB
+		// target with VP's extended-range restore on. Every column must come out at its source code (same
+		// primaries and gamma: the identity), BTB below black and WTW above white, as without the hook.
+		// libplacebo 7.360.1 still logs "Attempted to modify an immutable shader!" here: that is its own
+		// symptom of the bug the repair compensates for, so this test does not demand a clean log.
+		TEST_METHOD(PreOutputHookWithTheRepairKeepsTenBitLimitedCodesIncludingBtbAndWtw)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			const std::vector<int> codes = { 4, 16, 40, 64, 100, 300, 502, 700, 900, 940, 980, 1019 };
+			const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
+			ExtendedRangeGpuProbe::Case c;
+			c.sourcePrimaries = PL_COLOR_PRIM_BT_709;
+			c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+			c.sourceTransfer = PL_COLOR_TRC_GAMMA22;
+			c.outputTransfer = PL_COLOR_TRC_GAMMA22;
+			c.on = true;   // preserve_extended_range: BTB/WTW kept (owner rule)
+
+			std::string log;
+			fixture.CaptureLog(&log);
+			const ExtendedRangeGpuProbe::Result plain = ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, c);
+			fixture.CaptureLog(nullptr);
+			Assert::IsTrue(plain.ok, ExtendedRangeGpuProbe::ToWide("reference render: " + plain.error).c_str());
+			const std::vector<int> reference = ExtendedRangeGpuProbe::Columns(plain, static_cast<int>(codes.size()), 1.0);
+
+			LedDrive::MeasurementHook measurement;
+			const double weights[3] = { 0.2126, 0.7152, 0.0722 };
+			measurement.SetFrame({}, weights);
+			OutputEncodingRepair::Hook repair;
+			OcclusionMask::Hook mask;
+			OutputSegments::OutputFinishSegment s3(repair, mask);
+			pl_color_repr targetRepr{};
+			targetRepr.sys = PL_COLOR_SYSTEM_RGB;
+			targetRepr.levels = PL_COLOR_LEVELS_LIMITED;
+			targetRepr.bits.sample_depth = 10;
+			targetRepr.bits.color_depth = 10;
+
+			std::vector<const pl_hook*> hooks = { measurement.Hook() };
+			s3.BeginFrame();
+			const pl_render_errors before = pl_renderer_get_errors(fixture.Renderer());
+			const bool inserted = s3.Repair(hooks, &before, PL_LUT_UNKNOWN, targetRepr);
+#if PL_API_VER < 377
+			Assert::IsTrue(inserted, L"7.360.1: a texture-input PRE_OUTPUT hook must bring the repair");
+			Assert::IsTrue(hooks.front() == repair.Get(), L"the repair runs first at OUTPUT");
+#else
+			Assert::IsFalse(inserted, L"API 377 encodes after PRE_OUTPUT itself: no repair (it would encode twice)");
+#endif
+			const unsigned long long appliedBefore = repair.Applied();
+			c.extraHooks = hooks;
+			fixture.CaptureLog(&log);
+			const ExtendedRangeGpuProbe::Result hooked = ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, c);
+			fixture.CaptureLog(nullptr);
+			Assert::IsTrue(hooked.ok, ExtendedRangeGpuProbe::ToWide("hooked render: " + hooked.error).c_str());
+			const pl_render_errors after = pl_renderer_get_errors(fixture.Renderer());
+			Assert::AreEqual(0, after.num_disabled_hooks, L"libplacebo disabled a hook: the repair cannot be judged");
+#if PL_API_VER < 377
+			Assert::IsTrue(repair.Applied() > appliedBefore, L"the repair hook really ran (readback below is not vacuous)");
+#endif
+			const std::vector<int> repaired = ExtendedRangeGpuProbe::Columns(hooked, static_cast<int>(codes.size()), 1.0);
+			const std::string text = "codes " + ExtendedRangeGpuProbe::Join(codes) + " | plain " +
+				ExtendedRangeGpuProbe::Join(reference) + " | PRE_OUTPUT hook + repair " + ExtendedRangeGpuProbe::Join(repaired);
+			Logger::WriteMessage((text + "\n").c_str());
+			for (size_t i = 0; i < codes.size(); ++i)
+			{
+				const int ideal = ExtendedRangeGpuProbe::Ideal(codes[i], 2.2, 2.2);
+				const std::string at = "code " + std::to_string(codes[i]) + ": " + text;
+				Assert::IsTrue(std::abs(repaired[i] - ideal) <= 1,
+					ExtendedRangeGpuProbe::ToWide("target encoding/range contract (10-bit limited) broken at " + at).c_str());
+				Assert::IsTrue(std::abs(repaired[i] - reference[i]) <= 1,
+					ExtendedRangeGpuProbe::ToWide("differs from the same render without the hook at " + at).c_str());
+			}
+			const size_t black = 3, white = 9;   // codes 64 and 940
+			Assert::IsTrue(repaired[0] < repaired[black] && repaired[2] < repaired[black],
+				ExtendedRangeGpuProbe::ToWide("below-black codes must stay below black: " + text).c_str());
+			Assert::IsTrue(repaired[10] > repaired[white] && repaired[11] > repaired[white],
+				ExtendedRangeGpuProbe::ToWide("above-white codes must stay above white: " + text).c_str());
+			AssertCleanLibplaceboLogExceptPreOutputBug(log, "PRE_OUTPUT hook + repair readback");
+
+#if PL_API_VER < 377
+			// Same-object negative control: the very same hook and frame WITHOUT the repair is broken on 7.360.1
+			// (the range is dropped), so the readback above is what the repair puts back.
+			c.extraHooks = { measurement.Hook() };
+			const ExtendedRangeGpuProbe::Result broken = ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, c);
+			Assert::IsTrue(broken.ok);
+			const std::vector<int> dropped = ExtendedRangeGpuProbe::Columns(broken, static_cast<int>(codes.size()), 1.0);
+			Assert::IsTrue(std::abs(dropped[black] - reference[black]) > 8 || std::abs(dropped[white] - reference[white]) > 8,
+				ExtendedRangeGpuProbe::ToWide("without the repair 7.360.1 should drop the limited range: plain " +
+					ExtendedRangeGpuProbe::Join(reference) + " | unrepaired " + ExtendedRangeGpuProbe::Join(dropped)).c_str());
+#endif
+			measurement.Release();
+		}
+
 		// The cinema path (stage 6a re-audit): limited range on a 10-bit
 		// swapchain with colour depth 8. libplacebo hands the OUTPUT stage code
 		// k as 4k/1023 (= k/255.75), and the sigma-delta must read it so: with
@@ -746,7 +841,7 @@ namespace VideoProcessorTest
 		// old +-0.5 clamp gave up to ~0.06 code at amplitude 0.5).
 		TEST_METHOD(SigmaDeltaMeanIsUnbiasedAtAnyDitherAmplitude)
 		{
-			const auto limits = SigmaDeltaDomain::Limits(8, false);
+			const auto limits = DitherNeedWarpModel::ShaderLimits(8, false);
 			const int n = 40000;
 			double worst = 0.0;
 			for (double amplitude : { 0.0, 0.15, 0.3, 0.5 })
@@ -790,7 +885,7 @@ namespace VideoProcessorTest
 				Case{ 10, 4.2 }, Case{ 10, 1018.8 } })
 				for (double amplitude : { 0.15, 0.5 })
 				{
-					const auto limits = SigmaDeltaDomain::Limits(c.bits, false);
+					const auto limits = DitherNeedWarpModel::ShaderLimits(c.bits, false);
 					double lo = 0.0, hi = 0.0;
 					const double mean = SigmaDeltaMean(c.x, amplitude, limits, n, &lo, &hi);
 					Assert::IsTrue(lo >= limits.min && hi <= limits.max, L"no reserved timing code is emitted");
@@ -799,13 +894,13 @@ namespace VideoProcessorTest
 			// Beyond the permissible range (an overshoot) the output pins to the
 			// limit and the residual stays bounded (no wind-up): the moment the
 			// input returns inside, the mean recovers.
-			const auto limits = SigmaDeltaDomain::Limits(8, false);
+			const auto limits = DitherNeedWarpModel::ShaderLimits(8, false);
 			double r = 0.0;
 			for (int f = 0; f < 1000; ++f)
 				Assert::AreEqual(254.0, SigmaDeltaDomain::QuantiseStep(255.6, r, 0.0, limits, 0.15));
 			Assert::IsTrue(r <= SigmaDeltaDomain::ResidualBound(0.15) + 1e-12, L"the residual is bounded at the limit");
 			// Full range keeps every code, 0 and the top included.
-			const auto full = SigmaDeltaDomain::Limits(8, true);
+			const auto full = DitherNeedWarpModel::ShaderLimits(8, true);
 			double rf = 0.0;
 			Assert::AreEqual(0.0, SigmaDeltaDomain::QuantiseStep(0.0, rf, 0.0, full, 0.15));
 			rf = 0.0;
@@ -817,7 +912,7 @@ namespace VideoProcessorTest
 		// 15/17 and 234/236). Residual preloaded as a carry from a neighbouring fractional level would leave it.
 		TEST_METHOD(SigmaDeltaExactCodeTakesNoCarriedResidual)
 		{
-			const auto limits = SigmaDeltaDomain::Limits(8, false);
+			const auto limits = DitherNeedWarpModel::ShaderLimits(8, false);
 			for (const double x : { 16.0, 235.0 })
 				for (const double amplitude : { 0.15, 0.5 })
 					for (const double preload : { 0.3, -0.7 })
@@ -837,6 +932,99 @@ namespace VideoProcessorTest
 			const double k = SigmaDeltaDomain::QuantiseStep(16.4, r, 0.0, limits, 0.15);
 			Assert::AreEqual(17.0, k, 0.0);
 			Assert::AreEqual(16.4 + 0.3 - 17.0, r, 1e-12);
+		}
+
+		// P6-DITHERMODEL: CodeLimits carries the shader's black code (`Temporal sigma-delta.glsl` :566-568, black_code =
+		// 16 * 2^(n-8) in limited range, 0 in full range), filled by Limits() from the same depth and range; a default
+		// CodeLimits has black == min, so a caller that does not set it keeps the old clamp.
+		TEST_METHOD(SigmaDeltaCodeLimitsCarryTheShadersBlackCode)
+		{
+			Assert::IsTrue(DitherNeedWarpModel::CodeLimitsHaveBlack(), L"SigmaDeltaDomain::CodeLimits has no black member");
+			for (const int bits : { 8, 10 })
+				for (const bool full : { false, true })
+				{
+					const SigmaDeltaDomain::CodeLimits l = SigmaDeltaDomain::Limits(bits, full);
+					const double want = DitherNeedWarpModel::ShaderBlackCode(bits, full);
+					Assert::AreEqual(want, DitherNeedWarpModel::BlackOf(l), 0.0, L"Limits() fills black as the shader's black_code");
+					// Negative control: in limited range black is not the timing minimum, so black == min would fail above.
+					if (!full)
+						Assert::IsTrue(want > l.min, L"limited-range black lies above the timing minimum");
+				}
+			const SigmaDeltaDomain::CodeLimits d{};
+			Assert::AreEqual(d.min, DitherNeedWarpModel::BlackOf(d), 0.0, L"a default CodeLimits has black == min");
+		}
+
+		// P6-DITHERMODEL: QuantiseStep mirrors the shader's code_min (:612-618): for x >= black the code never goes below black
+		// (GEM-026, no dithering of legal content into BTB); for x < black the code may go down to the timing minimum (footroom
+		// kept). The residual is x + r - k clamped to the bound, as in the shader. 8- and 10-bit limited range.
+		TEST_METHOD(SigmaDeltaQuantiseStepClampsAtBlackOnlyFromBlackUp)
+		{
+			const double amplitude = 0.3;
+			const double bound = SigmaDeltaDomain::ResidualBound(amplitude);
+			for (const int bits : { 8, 10 })
+			{
+				const SigmaDeltaDomain::CodeLimits limits = DitherNeedWarpModel::ShaderLimits(bits, false);
+				const double black = DitherNeedWarpModel::ShaderBlackCode(bits, false);
+				// The contract case: x = black + 0.3, r = -0.6, d = 0.
+				double r0 = -0.6;
+				Assert::IsTrue(SigmaDeltaDomain::QuantiseStep(black + 0.3, r0, 0.0, limits, amplitude) >= black, L"x >= black: k >= black");
+				int belowBlackWithoutClamp = 0;
+				for (const double frac : { 1e-4, 0.3, 0.7, 0.999 })
+					for (const double rIn : { -0.8, -0.6, -0.3, 0.0 })
+						for (const double d : { -0.3, -0.15, 0.0 })
+						{
+							const double x = black + frac;
+							double r = rIn;
+							const double k = SigmaDeltaDomain::QuantiseStep(x, r, d, limits, amplitude);
+							const double unclamped = std::floor(x + rIn + d + 0.5);
+							Assert::IsTrue(k >= black, L"x >= black: the code never goes below black");
+							Assert::AreEqual((std::max)(unclamped, black), k, 0.0, L"k = clamp(floor(x + r + d + 0.5), black, max)");
+							Assert::AreEqual((std::min)((std::max)(x + rIn - k, -bound), bound), r, 0.0, L"r = clamp(x + r - k)");
+							if (unclamped < black) ++belowBlackWithoutClamp;
+						}
+				Assert::IsTrue(belowBlackWithoutClamp > 0, L"some cases would go below black without the clamp (not vacuous)");
+
+				// Below black the timing minimum is the only lower clamp: BTB content keeps its footroom.
+				double r = -0.8;
+				Assert::AreEqual(black - 1.0, SigmaDeltaDomain::QuantiseStep(black - 0.3, r, -0.3, limits, amplitude), 0.0,
+					L"x < black may go below black");
+				r = -0.8;
+				Assert::AreEqual(limits.min, SigmaDeltaDomain::QuantiseStep(limits.min + 0.2, r, -0.3, limits, amplitude), 0.0,
+					L"x < black clamps at the timing minimum");
+
+				// Negative control: the old behaviour (black == min) lets x >= black go below black.
+				const SigmaDeltaDomain::CodeLimits old = DitherNeedWarpModel::WithBlack(limits, limits.min);
+				double ro = -0.8;
+				Assert::AreEqual(black - 1.0, SigmaDeltaDomain::QuantiseStep(black + 0.3, ro, -0.3, old, amplitude), 0.0,
+					L"negative control: without the black clamp x = black + 0.3 emits black - 1");
+			}
+			// Full range: black is the minimum 0, so nothing changes there.
+			const SigmaDeltaDomain::CodeLimits full = DitherNeedWarpModel::ShaderLimits(10, true);
+			double rf = -0.8;
+			Assert::AreEqual(0.0, SigmaDeltaDomain::QuantiseStep(0.3, rf, -0.3, full, amplitude), 0.0);
+		}
+
+		// P6-DITHERMODEL: an exact code takes no dither either (`d = mix(d, 0, exact_code)`, shader :637-638), as well as no
+		// carried residual in or out: at amplitude 0.5 float rounding can make d reach +0.5, which flipped floor(x + d + 0.5) by
+		// one code. Every d, every preloaded r: k == x and r == 0 (BTB, black, mid grey, white, WTW).
+		TEST_METHOD(SigmaDeltaQuantiseStepExactCodeIgnoresTheDither)
+		{
+			const double amplitude = 0.5;
+			const SigmaDeltaDomain::CodeLimits limits = DitherNeedWarpModel::ShaderLimits(8, false);
+			const double ds[] = { 0.49, 0.5, -0.5, -0.75, 0.9 };
+			for (const double x : { 5.0, 16.0, 100.0, 235.0, 240.0 })
+				for (const double d : ds)
+					for (const double preload : { 0.0, 0.3, -0.7 })
+					{
+						double r = preload;
+						Assert::AreEqual(x, SigmaDeltaDomain::QuantiseStep(x, r, d, limits, amplitude), 0.0, L"an exact code ignores d");
+						Assert::AreEqual(0.0, r, 0.0, L"an exact code carries no residual on");
+					}
+			// Negative control: without the d guard, d = 0.5 and d = -0.75 move an exact code (the cases above discriminate).
+			int moved = 0;
+			for (const double d : ds)
+				if (std::floor(100.0 + d + 0.5) != 100.0) ++moved;
+			Assert::IsTrue(moved >= 2, L"negative control: un-zeroed dither moves an exact code");
 		}
 
 		// GEM-W1B V1 sigma-delta MUST-1 (WARP, audit-W1B SHOULD-2): the shader itself. A flat field at 16.4 builds a carried
@@ -1671,7 +1859,7 @@ void hook()
 			};
 			for (const Case& c : cases)
 			{
-				const auto limits = SigmaDeltaDomain::Limits(c.bits, c.full);
+				const auto limits = DitherNeedWarpModel::ShaderLimits(c.bits, c.full);
 				double r = 0.0;
 				for (int t = 0; t < 16; ++t)
 				{
@@ -2068,7 +2256,7 @@ void hook()
 			const DitherNeed::Params p;
 			const double amplitude = p.aBase + (p.aMax - p.aBase);
 			Assert::AreEqual(0.5, amplitude, 1e-15);
-			const SigmaDeltaDomain::CodeLimits lim = SigmaDeltaDomain::Limits(8, false);
+			const SigmaDeltaDomain::CodeLimits lim = DitherNeedWarpModel::ShaderLimits(8, false);
 			Assert::AreEqual(1.0, lim.min, 0.0); Assert::AreEqual(254.0, lim.max, 0.0);
 			// 1 = lowest kept BTB code, 16 limited black, 100, 235 white, 240 WTW, 254 highest kept WTW
 			const double exact[] = { 1.0, 5.0, 16.0, 100.0, 235.0, 240.0, 254.0 };
@@ -2522,16 +2710,18 @@ void hook()
 		}
 
 		// One fresh fixture, chain and sigma-delta hook (the libplacebo log checked clean at the end); body gets both.
+		// `mutate` (SW-OUTPUT SCO-O-9, tests only): an optional text mutation of the loaded shader source (LF), applied after the
+		// VPDN replacement; false = the mutation site was not found, and the load fails visibly.
 		void DwWithSigma(const std::map<std::string, std::string>& params,
 			const std::function<void(TargetLutGpuFixture&, std::vector<const pl_hook*>&)>& body,
-			const std::string& vpdnReplacement = std::string())
+			const std::string& vpdnReplacement = std::string(), const std::function<bool(std::string&)>& mutate = {})
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
 			fixture.CaptureLog(&log);
 			CustomHookChain::Chain chain({
-				[&vpdnReplacement](const std::string& file, std::string& source, std::string& reason)
+				[&vpdnReplacement, &mutate](const std::string& file, std::string& source, std::string& reason)
 				{
 					source = LoadBundledShader(file.c_str());
 					reason = "bundled shader not found";
@@ -2549,6 +2739,15 @@ void hook()
 							return false;
 						}
 						source.replace(at, kPlaceholder.size(), vpdnReplacement);
+					}
+					if (mutate)
+					{
+						source = DwLf(source);
+						if (!mutate(source))
+						{
+							reason = "shader mutation site not found";
+							return false;
+						}
 					}
 					return true;
 				},
@@ -2590,7 +2789,8 @@ void hook()
 		// On fork builds with PL_VP_MPV_USER_SHADER_SET_TEXTURE, binds VPDN dynamically; on standard 7.360 builds, populates
 		// VPDN inline as an rgba32f //!TEXTURE block so all quantizer physics run on WARP with zero skips.
 		std::vector<int> DwSigmaCodes(const std::map<std::string, std::string>& params, const std::vector<float>& greys, int frames,
-			bool full, const std::vector<float>& mapData = std::vector<float>(), int mapW = 0, int mapH = 0)
+			bool full, const std::vector<float>& mapData = std::vector<float>(), int mapW = 0, int mapH = 0,
+			const std::function<bool(std::string&)>& mutate = {})
 		{
 			std::vector<int> codes;
 			std::string inlineVpdn;
@@ -2618,22 +2818,12 @@ void hook()
 #else
 				(void)map;
 #endif
-			}, inlineVpdn);
+			}, inlineVpdn, mutate);
 			return codes;
 		}
 
 		// The model of the DitherNeedWarp cases lives in DitherNeedWarpModel.h (shared with the Beta-host port).
 		std::vector<float> DwGreys() { return DitherNeedWarpModel::Greys(); }
-
-		bool DwModelMatches(const int* got, int frames, float grey, int firstFrame, float amp, double dx)
-		{
-			return DitherNeedWarpModel::ModelMatches(got, frames, grey, firstFrame, amp, dx);
-		}
-
-		bool DwModelMatchesAnyDx(const int* got, int frames, float grey, int firstFrame, float amp)
-		{
-			return DitherNeedWarpModel::ModelMatchesAnyDx(got, frames, grey, firstFrame, amp);
-		}
 
 		std::wstring DwCodes(const std::vector<int>& c)
 		{
@@ -2937,57 +3127,215 @@ void hook()
 			Assert::IsTrue(active != base, L"negative control: dither_need 1 with non-zero VPDN map must alter codes");
 		}
 
-		// (d) A constant extra e: the codes equal the CPU quantiser model at amplitude aBase + e. The model's frame phase is found
-		// from the plain run (the shader's frame / 5 counter has an unknown but fixed start), then used for every run.
+		// (d) A constant extra e: the codes equal the CPU quantiser model at amplitude aBase + e, exactly (P6-DITHERMODEL: the model
+		// mirrors the shader, so the bar is code-for-code equality, no 1 + amp slack). For each grey the frame phase (the shader's
+		// frame / 5 counter has an unknown but fixed start) and the quantiser input x (the exact rgba16f texel, or one store step
+		// lower, +-dx of colour-math error) are fitted ONCE from the plain run; every raised-amplitude run of that grey must then
+		// match the model at that same phase and x. Greys: the four full-range greys (549.46 off-code; 678, 800, 999 arrive inside
+		// the whole-code snap window and are exact), a full-range grey exactly on a code (256), and a limited-range near-black
+		// level an eighth of a code above black 64, where the shader clamps k at black (GEM-026) and the old model did not.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel)
 		{
-			const std::vector<float> greys = DwGreys();
 			const int frames = 16;
 			const float aBase = 0.15f;
-			const std::vector<int> base = DwSigmaCodes(DwSigmaParams(true, "0.15"), greys, frames, true);
-			// The frame phase of each grey (the shader's frame / 5 counter has an unknown but fixed start, and the sequence
-			// renders may skip counts between greys): every offset (the dither repeats every 64) at which the plain run is the
-			// model's at amplitude aBase. A raised-amplitude run must match the model at one of the same offsets.
-			// Only the first grey starts from a known state (zero residual, a fresh hook): there the codes are compared with the
-			// model exactly. The later greys follow a grey change whose carried state the model does not know (measured on the
-			// beta host: no phase reproduces them), so they are bounded instead: every code within 0.5 + amp + 0.5 of the level
-			// (the carried residual is bounded by 0.5 + amp).
-			std::vector<int> phases;
-			for (int o = 0; o < 64; ++o)
-				if (DwModelMatchesAnyDx(&base[0], frames, greys[0], o, aBase)) phases.push_back(o);
-			DwCheck(!phases.empty(), "no frame phase makes the CPU model reproduce the plain run at grey 0");
-
-			bool differs = false;
-			for (const float e : { 0.1f, 0.25f, 0.35f })
+			const float extras[] = { 0.1f, 0.25f, 0.35f };
+			auto codesText = [](const int* c, int n)
 			{
-				std::map<std::string, std::string> p = DwSigmaParams(true, "0.15");
-				p["dither_need"] = "1";
-				p["dn_block"] = "16";
-				const std::vector<int> got = DwSigmaCodes(p, greys, frames, true, DwConstantMap(4, 3, e), 4, 3);
-				const float amp = (std::min)(aBase + (std::max)(e, 0.0f), 0.5f);
-				for (size_t g = 0; g < greys.size(); ++g)
+				std::string s;
+				for (int j = 0; j < n; ++j) s += std::to_string(c[j]) + " ";
+				return s;
+			};
+			struct Leg
+			{
+				bool full;
+				std::vector<float> greys;    // the rendered RGB greys
+				std::vector<float> texels;   // the OUTPUT texel each grey arrives as
+				bool nearBlack;
+			};
+			std::vector<float> fullGreys = DwGreys();
+			fullGreys.push_back(DitherNeedWarpModel::ExactCodeTexel());
+			const float nearBlack = DitherNeedWarpModel::NearBlackTexel();
+			const Leg legs[] = {
+				{ true, fullGreys, fullGreys, false },
+				{ false, { DitherNeedWarpModel::LimitedGreyFor(nearBlack) }, { nearBlack }, true },
+			};
+			bool differs = false;
+			bool nearBlackControlled = false;
+			for (const Leg& leg : legs)
+			{
+				const SigmaDeltaDomain::CodeLimits limits = DitherNeedWarpModel::ShaderLimits(10, leg.full);
+				const double black = DitherNeedWarpModel::ShaderBlackCode(10, leg.full);
+				const std::vector<int> base = DwSigmaCodes(DwSigmaParams(leg.full, "0.15"), leg.greys, frames, leg.full);
+				Assert::AreEqual(leg.greys.size() * frames, base.size());
+				std::vector<std::vector<int>> raised;
+				std::vector<float> amps;
+				for (const float e : extras)
 				{
-					const int* c = &got[g * frames];
-					bool match = true;
-					if (g == 0)
+					std::map<std::string, std::string> p = DwSigmaParams(leg.full, "0.15");
+					p["dither_need"] = "1";
+					p["dn_block"] = "16";
+					raised.push_back(DwSigmaCodes(p, leg.greys, frames, leg.full, DwConstantMap(4, 3, e), 4, 3));
+					amps.push_back((std::min)(aBase + (std::max)(e, 0.0f), 0.5f));
+				}
+				for (size_t g = 0; g < leg.greys.size(); ++g)
+				{
+					const std::string where = std::string(leg.full ? "full" : "limited") + " grey " + std::to_string(g) + " (texel " +
+						std::to_string(leg.texels[g]) + ")";
+					const int* plain = &base[g * frames];
+					const std::vector<DitherNeedWarpModel::Fit> fits = DitherNeedWarpModel::PlainFits(plain, frames, aBase,
+						DitherNeedWarpModel::ArrivalCandidates(leg.texels[g]), limits);
+					DwCheck(!fits.empty(), "no frame phase and input make the CPU model reproduce the plain run at " + where + ": " +
+						codesText(plain, frames));
+					std::vector<DitherNeedWarpModel::Run> runs;
+					DitherNeedWarpModel::Run plainRun;
+					plainRun.codes = plain;
+					plainRun.amp = aBase;
+					runs.push_back(plainRun);
+					for (size_t i = 0; i < raised.size(); ++i)
 					{
-						match = false;
-						for (const int o : phases) match = match || DwModelMatchesAnyDx(c, frames, greys[0], o, amp);
+						DitherNeedWarpModel::Run run;
+						run.codes = &raised[i][g * frames];
+						run.amp = amps[i];
+						runs.push_back(run);
+						for (int j = 0; j < frames; ++j) differs = differs || run.codes[j] != plain[j];
 					}
-					else
+					const DitherNeedWarpModel::Fit fit = DitherNeedWarpModel::FitForAllRuns(fits, runs, frames, limits);
+					std::string raisedText;
+					for (size_t i = 1; i < runs.size(); ++i) raisedText += "| " + codesText(runs[i].codes, frames);
+					DwCheck(fit.phase >= 0, "the raised-amplitude codes at " + where + " leave the CPU model at the plain run's phase and input: " +
+						raisedText);
+					Logger::WriteMessage((where + ": phase " + std::to_string(fit.phase) + ", x " + std::to_string(fit.x) + "\n").c_str());
+					if (!leg.nearBlack)
+						continue;
+					// The shader never emits a code below black for x >= black (GEM-026).
+					DwCheck(fit.x >= black && fit.x < black + 1.0, "the near-black input is not within one code above black");
+					for (const DitherNeedWarpModel::Run& run : runs)
+						for (int j = 0; j < frames; ++j)
+							DwCheck(run.codes[j] >= black, "the shader emitted a code below black at " + where + ": " + codesText(run.codes, frames));
+					// Negative control (rule 14): the old model (no black clamp, black == min) at the same phase and input emits a
+					// code below black and misses the shader's codes, so this grey discriminates the model change.
+					const SigmaDeltaDomain::CodeLimits old = DitherNeedWarpModel::WithBlack(limits, limits.min);
+					bool oldBelow = false, oldMisses = false;
+					for (const DitherNeedWarpModel::Run& run : runs)
 					{
-						const double x = static_cast<double>(greys[g] * 1023.0f);
-						for (int j = 0; j < frames; ++j) match = match && std::fabs(c[j] - x) <= 1.0 + amp + 1e-3;
+						std::vector<int> oldCodes(static_cast<size_t>(frames));
+						DitherNeedWarpModel::ModelCodes(oldCodes.data(), frames, fit.x, old, fit.phase, run.amp);
+						for (const int k : oldCodes) oldBelow = oldBelow || k < black;
+						oldMisses = oldMisses || !DitherNeedWarpModel::ModelMatchesAt(run.codes, frames, fit.x, old, fit.phase, run.amp);
 					}
-					DwCheck(match, "extra " + std::to_string(e) + ": the codes at grey " + std::to_string(g) + " leave the CPU model / bound at amplitude " +
-						std::to_string(amp));
-					for (int j = 0; j < frames; ++j) differs = differs || c[j] != base[g * frames + j];
+					DwCheck(oldBelow && oldMisses, "negative control: the black-less model must emit below black and miss the shader at " +
+						where);
+					nearBlackControlled = true;
 				}
 			}
+			DwCheck(nearBlackControlled, "the near-black grey was not checked");
 			DwCheck(differs, "a raised amplitude must change at least one code (the test would be vacuous)");
+		}
+
+		// SW-OUTPUT SCO-O-9 (integrator ruling: option 2): the independent derivation of the sigma-delta's codes is
+		// DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel (the CPU model SigmaDeltaDomain::QuantiseStep + Ign, fitted once
+		// per grey, then code-for-code equal on every run). This is its shader-mutant negative control: the SAME harness and
+		// greys with the quantiser's dither scaled by 1.5 (`* 2.0 * amp` -> `* 3.0 * amp` on the noise line, a text mutation of
+		// the loaded copy only; the shader file is untouched). The unmutated shader must fit the model at every grey (positive
+		// control, the existing claim recomputed in this run); the mutant must leave the model at one grey at least. Only greys
+		// whose plain run dithers can discriminate (an exact code zeroes d, shader `d = mix(d, 0, exact_code)`), so at least one
+		// such grey is required (non-vacuity). Bar: exact model equality (the model claims to mirror the shader), searched over
+		// every phase (64) and arrival candidate by the same PlainFits / FitForAllRuns as the derivation - no tolerance.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel)
+		{
+			static const std::string kNoise = "vec3 d = vec3((ign(vec2(pos), frame / 5) - 0.5) * 2.0 * amp);";
+			static const std::string kMutant = "vec3 d = vec3((ign(vec2(pos), frame / 5) - 0.5) * 3.0 * amp);";
+			const std::string shader = DwLf(LoadBundledShader("Temporal sigma-delta.glsl"));
+			Assert::IsFalse(shader.empty(), L"bundled shader not found");
+			size_t sites = 0;
+			for (size_t at = shader.find(kNoise); at != std::string::npos; at = shader.find(kNoise, at + 1))
+				++sites;
+			Assert::AreEqual(size_t{ 1 }, sites, L"the quantiser's noise line (the mutation site) occurs exactly once");
+			const std::function<bool(std::string&)> mutant = [](std::string& source)
+			{
+				const size_t at = source.find(kNoise);
+				if (at == std::string::npos)
+					return false;
+				source.replace(at, kNoise.size(), kMutant);
+				return true;
+			};
+
+			const int frames = 16;
+			const float aBase = 0.15f;
+			const float extras[] = { 0.1f, 0.25f, 0.35f };
+			const std::vector<float> greys = DwGreys();
+			const SigmaDeltaDomain::CodeLimits limits = DitherNeedWarpModel::ShaderLimits(10, true);
+			struct Outcome
+			{
+				std::vector<bool> fits;
+				std::vector<bool> dithers;
+			};
+			// The derivation's procedure for one shader variant: plain run + three raised-amplitude runs per grey, one fit.
+			auto evaluate = [&](const std::function<bool(std::string&)>& mutate)
+			{
+				const std::vector<int> base = DwSigmaCodes(DwSigmaParams(true, "0.15"), greys, frames, true,
+					std::vector<float>(), 0, 0, mutate);
+				Assert::AreEqual(greys.size() * frames, base.size());
+				std::vector<std::vector<int>> raised;
+				std::vector<float> amps;
+				for (const float e : extras)
+				{
+					std::map<std::string, std::string> p = DwSigmaParams(true, "0.15");
+					p["dither_need"] = "1";
+					p["dn_block"] = "16";
+					raised.push_back(DwSigmaCodes(p, greys, frames, true, DwConstantMap(4, 3, e), 4, 3, mutate));
+					amps.push_back((std::min)(aBase + (std::max)(e, 0.0f), 0.5f));
+				}
+				Outcome o;
+				for (size_t g = 0; g < greys.size(); ++g)
+				{
+					const int* plain = &base[g * frames];
+					bool varies = false;
+					for (int j = 1; j < frames; ++j)
+						varies = varies || plain[j] != plain[0];
+					const std::vector<DitherNeedWarpModel::Fit> fits = DitherNeedWarpModel::PlainFits(plain, frames, aBase,
+						DitherNeedWarpModel::ArrivalCandidates(greys[g]), limits);
+					std::vector<DitherNeedWarpModel::Run> runs;
+					DitherNeedWarpModel::Run plainRun;
+					plainRun.codes = plain;
+					plainRun.amp = aBase;
+					runs.push_back(plainRun);
+					for (size_t i = 0; i < raised.size(); ++i)
+					{
+						DitherNeedWarpModel::Run run;
+						run.codes = &raised[i][g * frames];
+						run.amp = amps[i];
+						runs.push_back(run);
+					}
+					const bool fit = !fits.empty() && DitherNeedWarpModel::FitForAllRuns(fits, runs, frames, limits).phase >= 0;
+					o.fits.push_back(fit);
+					o.dithers.push_back(varies);
+				}
+				return o;
+			};
+
+			const Outcome original = evaluate({});
+			const Outcome mutated = evaluate(mutant);
+			size_t dithering = 0, broken = 0;
+			for (size_t g = 0; g < greys.size(); ++g)
+			{
+				Assert::IsTrue(original.fits[g], (L"positive control: the unmutated shader must follow the model at grey " +
+					std::to_wstring(g)).c_str());
+				if (!original.dithers[g])
+					continue;
+				++dithering;
+				broken += mutated.fits[g] ? 0u : 1u;
+			}
+			Logger::WriteMessage(("SCO-O-9 mutant: dithering greys " + std::to_string(dithering) + ", model broken at " +
+				std::to_string(broken) + "\n").c_str());
+			Assert::IsTrue(dithering > 0, L"no grey dithers: the mutant could not be detected (vacuous)");
+			Assert::IsTrue(broken > 0, L"the dither-scaled shader mutant still follows the CPU model: the model equality cannot fail");
 		}
 
 		// (e) Total amplitude 0.5 (aBase 0.15 + e 0.35): codes that are exact without any dither stay exact: black, white, and

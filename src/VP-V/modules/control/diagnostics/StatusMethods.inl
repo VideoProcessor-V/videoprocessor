@@ -171,6 +171,13 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 			take(lines.sourceResolution, GetSourceResolutionStatus(line));
 			if (impl && !impl->pipelineSlots.OriginalPathway())
 			{
+				// FP4: temporal detail's read path, shown only while it is on (known = false otherwise: the module text is unchanged when off)
+				const std::string tdLine = impl->tdHost.StatusShown();
+				if (!tdLine.empty())
+				{
+					const CString td(tdLine.c_str());
+					lines.temporalDetail.Set(true, td.GetString());
+				}
 				// CF-1 FIX1 SHOULD 5: colour.appearance in Ctrl+I, OFF included (silent on Original)
 				const CString appearance(impl->dvStage.AppearanceStatusShown().c_str());
 				lines.appearance.Set(true, appearance.GetString());
@@ -178,6 +185,14 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 				const CString btbWtw(
 					impl->extendedRange.StatusShown(&impl->passTimerHook).c_str());
 				lines.btbWtw.Set(true, btbWtw.GetString());
+				// P6-CUTLAW: the scene seam follows U7 on this pathway; shown once the seam has run
+				const auto& sa = impl->vpv.sourceAnalysis;
+				if (sa.statusSeen.load(std::memory_order_relaxed))
+				{
+					const CString sceneCuts(BillSceneCutsStatusText(
+						sa.statusU7Cuts.load(std::memory_order_relaxed), sa.statusUnanswered.load(std::memory_order_relaxed)).c_str());
+					lines.sceneCuts.Set(true, sceneCuts.GetString());
+				}
 			}
 			std::vector<std::string> extensionLines;
 			RendererExtension::CollectStatusLines(
@@ -198,6 +213,13 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 	const char* module, const char* command, CString& reply)
 {
 	std::string text;
+	// Fix soak-shader: the render-thread shader-compile counter (any thread; atomics). Not a hub module: it needs the renderer's own state.
+	const ImplState* counted = FindImpl();
+	if (counted && module && command && std::string(module) == "shader_compile" && std::string(command) == "stats")
+	{
+		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Snapshot()).c_str());
+		return true;
+	}
 	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);
 	reply = CString(text.c_str());
 	return handled;
@@ -263,20 +285,6 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 	status.motion = impl->vpv.motion.intent.intentInterpreter->MotionStatus();
 	auto& ledIntent = impl->vpv.led.intent;
 	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-	const double ownerBlack = impl->sdrBlackNits;
-	const double appliedBlack = ledIntent.ambientAppliedBlackNits > 0.0 ?
-		ledIntent.ambientAppliedBlackNits : ownerBlack;
-	AmbientAdapt::FillStatus(
-		ledIntent.ambientSettings,
-		ledIntent.ambientFilter,
-		ownerBlack,
-		appliedBlack,
-		status.ambient);
-	status.ambient.enabled = ledIntent.ambientSettings.enabled;
-	if (status.ambient.enabled && !status.ambient.sensorValid)
-		CopyIntentText(status.ambient.reason, "no room reading (detector off or lost)");
-	else if (status.ambient.enabled && !(ledIntent.ambientSettings.strength > 0.0))
-		CopyIntentText(status.ambient.reason, "strength 0");
 	if (ledIntent.intentBlackPublished != BlackIntentMode::Off)
 	{
 		status.black = ledIntent.blackIntentStatus;
@@ -287,7 +295,7 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 		status.display = ledIntent.displayIntentStatus;
 		status.display.enabled = true;
 	}
-	return status.motion.enabled || status.ambient.enabled ||
+	return status.motion.enabled ||
 		status.black.mode != BlackIntentMode::Off || status.display.enabled;
 }
 
@@ -300,7 +308,7 @@ void VpvHostAccess::RendererState::SetAmbientLux(
 		return;
 	auto& ledIntent = impl->vpv.led.intent;
 	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-	if (!ledIntent.ambientSettings.enabled && !ledIntent.roomLightFeed)
+	if (!ledIntent.roomLightFeed)
 		return;
 	if (valid && std::isfinite(lux))
 		ledIntent.ambientFilter.AddReading(lux < 0.0 ? 0.0 : lux, nowSeconds);

@@ -64,6 +64,8 @@
     <ClCompile Include="..\VP-V\modules\output\calibration_lut\config_ui\tests\CalibrationPageTests.cpp" />
     <ClCompile Include="..\VP-V\modules\drive\led_compensation\config_ui\tests\LedDrivePageTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigRestoredTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvConfigRestoredTests2.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\ConfigIdentityDump.cpp" />
     <ClCompile Include="..\VP-V\modules\drive\projector_control\SerialPort.cpp">
       <ObjectFileName>$(IntDir)LedSerialPortStandalone.obj</ObjectFileName>

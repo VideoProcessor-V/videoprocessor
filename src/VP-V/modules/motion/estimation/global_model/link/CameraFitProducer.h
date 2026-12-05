@@ -72,6 +72,9 @@ namespace CameraLink
 	public:
 		explicit CameraFitProducer(const CameraModel::Config& config = CameraModel::Config(), FitCounters* counters = nullptr);
 
+		// R-L3: the configuration the running fitter was built with (immutable after construction; any thread).
+		const CameraModel::Config& FitConfig() const { return m_fitter.GetConfig(); }
+
 		// ---- any thread (the reader hooks, the render thread) ----
 		void NoteReset() { m_resetGen.fetch_add(1, std::memory_order_acq_rel); }
 		void NoteTiming() { m_timingGen.fetch_add(1, std::memory_order_acq_rel); }
@@ -97,6 +100,7 @@ namespace CameraLink
 		void Consume(const CameraFitJob& job);
 
 		CameraModel::Fitter m_fitter;
+		uint64_t m_sizeObjSkippedSeen = 0;   // the fitter's SizeObjFloorRefineSkipped() already added to FitCounters
 		PairTiming m_timing;
 		FitCounters* m_counters;
 		std::atomic<uint64_t> m_resetGen{ 0 }, m_timingGen{ 0 };

@@ -286,7 +286,7 @@ namespace
 		if (separator == std::wstring::npos)
 			return L"screenshots";
 		path.resize(separator);
-		return VpvHostAccess::ResolveScreenshotDirectory(path + L"\\screenshots"); // VPV-HOOK
+		return path + L"\\screenshots";
 	}
 
 	std::string JsonEscape(const std::string& value)
@@ -910,7 +910,10 @@ namespace
 		case VideoFrameEncoding::R12L:
 			return std::unique_ptr<IVideoFrameFormatter>(new CDeckLinkRGBToP010VideoFrameFormatter());
 		default:
-			return VpvHostAccess::TryCreateAlphaFormatter(encoding, dolbyVisionTunnel); // VPV-HOOK
+			if (auto vpvFormatter = VpvHostAccess::TryCreateAlphaFormatter(encoding, dolbyVisionTunnel)) // VPV-HOOK
+				return vpvFormatter; // VPV-HOOK
+			throw std::runtime_error(
+				"libplacebo does not support this capture format");
 		}
 	}
 
@@ -8558,6 +8561,8 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		target.lut = nullptr;
 		target.lut_type = PL_LUT_UNKNOWN;
+		if (VpvHostAccess::TakeDisplayLut(*this, target)) // VPV-HOOK
+			return; // VPV-HOOK
 		if (!displayLutParsed || !displayLut)
 			return;
 
@@ -9319,7 +9324,11 @@ struct LibplaceboVideoRenderer::Impl
         }
         AnalysisFrameInput input;
         input.nativeData = reinterpret_cast<const uint8_t*>(frame.GetData());
-        VpvHostAccess::FillNativeAnalysisBytes(state, input); // VPV-HOOK
+        if (!VpvHostAccess::FillNativeAnalysisBytes(state, input)) // VPV-HOOK
+        { // VPV-HOOK
+        input.nativeBytes = static_cast<size_t>(state.BytesPerFrame());
+        input.nativeRowBytes = static_cast<size_t>(state.BytesPerRow());
+        } // VPV-HOOK
         input.nativeOwner = cache->nativeOwner;
         input.width = static_cast<int>(state.displayMode->FrameWidth());
         input.height = static_cast<int>(state.displayMode->FrameHeight());
@@ -9774,6 +9783,7 @@ struct LibplaceboVideoRenderer::Impl
 		const std::vector<ConfiguredShaderRule>& selection,
 		uint64_t rendererGeneration)
 	{
+		VpvHostAccess::OnShaderSelection(*this, selector, selection); // VPV-HOOK
         // A profile toggle is not a new GPU pipeline. Keep successful exact
         // contracts so returning to NLS/NLS+ does not flash through safe fit.
         nlsPreparation.Invalidate(false);
@@ -13237,13 +13247,13 @@ struct LibplaceboVideoRenderer::Impl
 		const int height = static_cast<int>(state.displayMode->FrameHeight());
 		DolbyVisionLuminanceStatus frameDvLuminance;
 		AlphaNativeRgbLayout nativeRgbLayout;
-		const bool tunnelRgbFallback = (state.dolbyVisionTunnel && // VPV-HOOK
+		const bool tunnelRgbFallback = VpvHostAccess::IsExtraTunnelRgbFallback(*this, state, convertedPayload) || // VPV-HOOK
+			state.dolbyVisionTunnel && // VPV-HOOK
 			DolbyVisionTunnelEncodingSupported(state.videoFrameEncoding) &&
 			convertedPayload && !convertedPayload->dolby.valid &&
 			convertedPayload->dolby.allowSdrFallback &&
 			(convertedPayload->dolby.rgbBitAlignment == 1 ||
-				convertedPayload->dolby.rgbBitAlignment == 2)) || // VPV-HOOK
-			VpvHostAccess::IsExtraTunnelRgbFallback(*this, state, convertedPayload); // VPV-HOOK
+				convertedPayload->dolby.rgbBitAlignment == 2);
 		const bool tunnelActive =
 			state.dolbyVisionTunnel && !tunnelRgbFallback;
 		// A tunnel frame without a valid packet is the SDR picture it carries,
@@ -13289,13 +13299,14 @@ struct LibplaceboVideoRenderer::Impl
 				sourceLuminanceObserved = true;
 			}
 		}
-		const bool nativeRgbUpload = (tunnelRgbFallback ? // VPV-HOOK
+		const bool nativeRgbUpload = tunnelRgbFallback ?
+			VpvHostAccess::IsRawRgbUpload(*this, state, convertedPayload, tunnelRgbFallback) | // VPV-HOOK
 			GetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout) :
+			VpvHostAccess::IsRawRgbUpload(*this, state, convertedPayload, tunnelRgbFallback) | // VPV-HOOK
 			(!state.dolbyVisionTunnel &&
 				videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE &&
 				AlphaCanUseNativeRgbUpload(state.videoFrameEncoding) &&
-				GetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout))) || // VPV-HOOK
-			VpvHostAccess::IsRawRgbUpload(*this, state, convertedPayload, tunnelRgbFallback); // VPV-HOOK
+				GetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout));
 		const bool nativeRgb8Upload = nativeRgbLayout.bitDepth == 8;
 		const bool nativePlanarUpload = IsNativePlanarUpload(
 			state.videoFrameEncoding, videoConversionOverride, state.dolbyVisionTunnel);
@@ -13323,8 +13334,11 @@ struct LibplaceboVideoRenderer::Impl
 			uvPixels = view.uv;
 			formattedContract = { VideoFrameSampleRange::LIMITED, 10, 6 };
 		}
-		else if (!nativeRgbUpload && !VpvHostAccess::PrepareRawPayload( // VPV-HOOK
+		else if (!nativeRgbUpload && VpvHostAccess::PrepareRawPayload( // VPV-HOOK
 			*this, state, convertedPayload, formattedContract)) // VPV-HOOK
+		{ // VPV-HOOK: VP-V raw payload; PrepareRawPayload has set formattedContract
+		} // VPV-HOOK
+		else if (!nativeRgbUpload)
 		{
 			if (!convertedPayload || convertedPayload->pixels.empty())
 				return false;
@@ -13503,10 +13517,21 @@ struct LibplaceboVideoRenderer::Impl
 					configuredScreenActive ? "available" : "disabled");
 			}
 		}
-		const SceneDetectorResult sceneResult = VpvHostAccess::AnalyzeScene( // VPV-HOOK
-			*this, cadenceRepeat, analysisSource, yPixels, width, height, // VPV-HOOK
-			p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), // VPV-HOOK
-			sceneDetectorGeneration, state, sceneDetectionEnabled || automaticSourceCrop); // VPV-HOOK
+		SceneDetectorResult sceneResult;
+		if (!VpvHostAccess::AnalyzeScene(*this, sceneResult, cadenceRepeat, analysisSource, yPixels, width, height, // VPV-HOOK
+			p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), sceneDetectorGeneration, state, // VPV-HOOK
+			sceneDetectionEnabled || automaticSourceCrop)) // VPV-HOOK
+		{ // VPV-HOOK
+		if (!cadenceRepeat && analysisSource.IsValid())
+		{
+			sceneResult = sceneDetector.Analyze({
+				reinterpret_cast<const uint16_t*>(yPixels),
+				static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes,
+				sourceSequence, videoFrame.GetTimingTimestamp(),
+				sceneDetectorGeneration, state.displayMode->FrameDuration(),
+				sceneDetectionEnabled || automaticSourceCrop, &analysisSource });
+		}
+		} // VPV-HOOK
 		if (!cadenceRepeat && analysisSource.IsValid() &&
 			sceneDetectionEnabled)
 			sceneDetectionStatus.store(
@@ -26488,6 +26513,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewWaiting = !alreadyReady;
 			if (VpvHostAccess::WaitForDequeueLocked(*this, previewLock, alreadyReady, true)) // VPV-HOOK
 				continue; // VPV-HOOK
+			if (!alreadyReady)
+				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
@@ -26719,6 +26746,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 			std::unique_lock<std::mutex> lock(m_queueMutex);
 			if (VpvHostAccess::WaitForDequeueLocked(*this, lock, false, true)) // VPV-HOOK
 				continue; // VPV-HOOK
+			m_queueChanged.wait(lock, [this]()
+			{
+				return m_stopRequested || CanDequeueLocked();
+			});
 			if (m_stopRequested)
 				break;
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(
@@ -27172,7 +27203,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
-                m_impl->temporalRenderer.Begin(VpvHostAccess::ResolvedMotionSettings(*this, m_impl->activeSettings.motion),captureRateHz, // VPV-HOOK
+                if (!VpvHostAccess::BeginResolvedMotion(*this, captureRateHz, state, temporalCaptureEpoch, // VPV-HOOK
+                    sourceSequence, sourcePts, frame.IsSourceDiscontinuity(), sourceSubtitleComposition, cadenceRepeat)) // VPV-HOOK
+                m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
@@ -27181,8 +27214,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                 VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, // VPV-HOOK
                     captureRateHz, state, frame, convertedPayload, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&
+                    VpvHostAccess::KeepsDisplayRepeat(*this, m_impl->activeSettings.presentEveryVsync, m_impl->temporalRenderer.Mixing()) && // VPV-HOOK
                     PresentationConfig::UseRepeatCadence(
-                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing()) && !VpvHostAccess::VpSchedulesRefreshes(*this); // VPV-HOOK
+                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing());
                 const int cadenceOwner=m_impl->temporalRenderer.Mixing()?2:effectiveRepeatCadence?1:0;
                 if (cadenceOwner!=m_impl->displayCadenceOwner) {
                     m_impl->displayCadenceOwner=cadenceOwner;
@@ -27965,9 +27999,11 @@ void LibplaceboVideoRenderer::ClearQueueLocked(const char* reason)
 
 size_t LibplaceboVideoRenderer::PrefillTargetLocked() const
 {
-	return VpvHostAccess::ResolveQueueTarget(*this, m_useFrameQueue ? // VPV-HOOK
-		AlphaQueuePolicy::ClampDesiredDepthToCapacity( // VPV-HOOK
-			m_frameQueueDesiredDepth, m_frameQueueMaxSize) : 1); // VPV-HOOK
+	size_t vpvQueueTarget = 0; // VPV-HOOK
+	if (VpvHostAccess::TryResolveQueueTarget(*this, vpvQueueTarget)) return vpvQueueTarget; // VPV-HOOK
+	return m_useFrameQueue ?
+		AlphaQueuePolicy::ClampDesiredDepthToCapacity(
+			m_frameQueueDesiredDepth, m_frameQueueMaxSize) : 1;
 }
 
 
@@ -28018,5 +28054,4 @@ bool LibplaceboVideoRenderer::GetDolbyVisionLuminanceStatus(
 	status = m_impl->sourceLuminance;
 	return m_impl->sourceLuminanceObserved;
 }
-
 #include <VP-V/host/LvrHostThunk.inl> // VPV-HOOK

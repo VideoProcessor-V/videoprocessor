@@ -8,6 +8,8 @@
  *
  * Copyright (C) 2026 Bill Slack
  * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Copyright(C) 2026 VP-V contributors
  */
 
 //!PARAM stretch_ratio

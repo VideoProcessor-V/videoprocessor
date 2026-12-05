@@ -199,7 +199,7 @@ A full run takes about 47 minutes, single-threaded. It is decode-bound, with ffm
 
 **Library recording without labels.** `PulldownCorpusTests.AppleTvRecordingsReplay` gives 91.18% locked on `rec_film_30p_alternating_5994`, with every unlock explained. That recording has no `labels.csv`, so its three 2 s relocks after cadence changes count against the 98% criterion. The library needs to add the labels; VP is not at fault. The other 5 recordings are 100% locked.
 
-**Pulldown baked into encoded video is never detected.** A player that sends decoded 59.94p, with the repeats baked into the encoded stream, is never detected: exact-repeat locks are 0 on every clip. This is by design: VP's detector needs bit-exact HDMI repeats.
+**Pulldown baked into encoded video is never detected.** A player that sends decoded 59.94p, with the repeats baked into the encoded stream, is never detected: exact-repeat locks are 0 on every clip. This is by design: VP's detector needs near-exact HDMI repeats (equal sampled-row signature).
 
 ## Test expectations corrected (first-pass failures that were the test's error)
 

@@ -33,6 +33,20 @@
   {"sha": "ecc5a3e3ee75568ee14acd7093d306d392b2c98b", "waiver_id": "WAIVER-X5-CUT-P4-FP2", "gate_record": "lead14/review-RULE19-checker-dodge.md"},
   {"sha": "b7077c8c0893688197c31a3a96a4267614899fbc", "waiver_id": "WAIVER-X5-CUT-P4-FP3", "gate_record": "lead14/review-RULE19-checker-dodge.md"},
   {"sha": "78e46ecc91b42de7d26d4f07ed994f6d19e3aed2", "waiver_id": "WAIVER-C5-R19-26-DIVREG", "gate_record": "lead20/gate-A20C5-tamper-78e46ecc9.md"},
-  {"sha": "9a5681d61199a5033eda78720a158a6e9282ceea", "waiver_id": "WAIVER-GEM-W1-LED-T1", "gate_record": "lead20/gate-GEM-W1-LED-ad68a54d6.md"}
+  {"sha": "9a5681d61199a5033eda78720a158a6e9282ceea", "waiver_id": "WAIVER-GEM-W1-LED-T1", "gate_record": "lead20/gate-GEM-W1-LED-ad68a54d6.md"},
+  {"sha": "260804526b5e5a0ab3439a5a105a2338bdf89058", "waiver_id": "WAIVER-P3-INA1-DVRESYNC-ADAPTER", "gate_record": "waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md"},
+  {"sha": "55e417a8d329aabeecc80cf021b00b1066b19d8d", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "2544f6b6b8a98bf53f46be018faadbd80b96e162", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "3c48431f757eec4dd9cf8333578ab8d485b9fa15", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "6c0f46e713381a31433f63963fec9abae309bd71", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "f94dbc1f8befd4ffa7aa69e641bdff98ae9631bf", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "0bb8106f7306910c1e0339051909ee2b34052d89", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "c0e312512f62965f7d17a4e4f317641c7913571b", "waiver_id": "WAIVER-P3-INA1-DVRESYNC-ADAPTER", "gate_record": "waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md"},
+  {"sha": "262371994dd7fcd6746554de97540b010a2a0133", "waiver_id": "WAIVER-P3-A6-DEBANDYIELD", "gate_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md"},
+  {"sha": "a1056ebf7106d2e659eb93762dc0b12cf7fb76f2", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
+  {"sha": "c89ef62ab694bd3287ce6789c1b9dc2ef9f2ccfe", "waiver_id": "WAIVER-P3-CFB-LAT-TESTS", "gate_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md"},
+  {"sha": "f8b16624feabd1a2446a7d03cb1a6a5d6d0cc6f1", "waiver_id": "WAIVER-P3-CFB-LAT-TESTS", "gate_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md"},
+  {"sha": "f939a207b7b42b91ca203fec8223cb941087747c", "waiver_id": "WAIVER-P3-CFB-LAT-TESTS", "gate_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md"},
+  {"sha": "9988d570d2fe1b00190bc16054ba9cc830fe6c7e", "waiver_id": "WAIVER-P3-CFB-LAT-TESTS", "gate_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md"}
  ]
 }

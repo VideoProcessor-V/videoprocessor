@@ -20,3 +20,16 @@ CPU-only unit tests, registered in `src/VideoProcessor-Test/VideoProcessor-Test.
 - `SourceIdChainEvalTests.cpp` (SID-D): machine-time evaluation on the identity reels R1-R9 of `D:\testclips\sourceid\reels.json` (`VP_SOURCE_ID_REELS`; optional `VP_SOURCE_ID_REELS_ONLY`, `VP_SOURCE_ID_EVAL_OUT`). Decodes each reel through its stored ffmpeg filter graph (gray16le), drives both classical monitor lanes per frame, exposes an optional evaluator seam for the SID-C chain estimator, and writes one file set per reel (`reels/<reel>/evaluations.csv`, `events.csv`, `done.csv`; resumable, atomic) for `tools/eval/source_id/score_identity.py`. The evaluator seam is the header `ChainEvalSeam.h` (static `Registrar`, typed `ChainRow` / `ChainEvent`), so SID-C2 plugs the chain estimator in from its own test file. SKIPS without the variable. Run: `/Tests:SourceIdChainEvalTests` (use `tools/eval/source_id/run_identity_eval.ps1`).
 
 No GPU, no clocks. Run with `/Tests:SourceIdConsensusTests,SourceIdReplayTests,SourceHistoryLogTests,AbrStepDetectorTests,AbrNoticePolicyTests,SourceIdProductTests,SourceQualityViewTests,FrameQualityTests,SourceIdPipelineTests,SourceIdMonitorGateTests,SourceGeometryProductTests,SourceGeometryRecordTests,SourceGeometryViewTests,QualityPatternRecordTests,QualityPatternViewTests,ChainReadingTests,SourceIdChainVoterTests,SourceIdChainGateTests,SourceResolutionChainClearTests,ProductCatalogTests`. The streaming evaluation: `VP_SOURCE_ID_EVAL_DIR=<dir> ... /Tests:SourceIdStreamingEvalTests`, then `python -I tools/eval/source_id/replay.py --dir <dir>`.
+
+## Known-defect pins (B5, P6-SID-GATE)
+
+These asserts pin the UNPROTECTED default path's current wrong answer on a hazard input (message prefix `KNOWN-DEFECT PIN B5`). A red pin after an improvement to that path means the defect is fixed: update the pin and this row, do not weaken the protected leg.
+
+| Test | Pinned default-path behaviour |
+|---|---|
+| `SourceIdSota2NeuralSrTests` test 4 (A) | neuralSr off: multi-eval AI-upscaled stream latches Confident, NativeCoded, appliedGen 1-2 |
+| `SourceIdSota2NeuralSrTests` test 5 (A) | neuralSr off: phase-2 AI-SR keeps the stale progressive 1920x1080 latch |
+| `SourceIdSota3InterlacedTests` test 1 | interlaced off: confident progressive 540p latch on V for a 1080i motion-bob |
+| `SourceIdSota3InterlacedTests` test 4 | interlaced off: 1920x1080 motion-bob latches progressive 540 -> 1080 |
+| `SourceIdSota3InterlacedTests` test 5 | uncropped 2.39:1 bars dilute flatCombVar and fire WeaveComb; letterboxed 2x weave latches Confident progressive |
+| `SourceIdSota3InterlacedTests` test 6 | safetyRules on, interlaced off: 1080i->2160p weave enters UpscaleLatch 1920x1080 |

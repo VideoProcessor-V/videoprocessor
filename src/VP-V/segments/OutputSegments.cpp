@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "OutputSegments.h"
 
@@ -578,6 +580,7 @@ namespace OutputSegments
 
 	void OutputFinishSegment::ReleaseGpu(pl_gpu releaseGpu)
 	{
+		repairLatch.Reset();
 		if (!ditherNeedGpu)
 			return;
 		DitherNeedGpuState& st = *ditherNeedGpu;
@@ -932,7 +935,7 @@ namespace OutputSegments
 				{
 					CameraModel::CameraMotion cam;
 					const double minConfidence = CameraModel::Policy().floor;
-					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam) &&
+					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam, /*withBlocks=*/false) &&
 						cam.valid && CameraModel::ReasonUsable(cam.reason) &&
 						std::isfinite(cam.confidence) && cam.confidence >= minConfidence &&
 						((cam.pairTo == 0 && cam.seq == req.sourceSequence) || cam.pairTo == req.sourceSequence))
@@ -1171,12 +1174,26 @@ namespace OutputSegments
 	bool OutputFinishSegment::Repair(std::vector<const pl_hook*>& hooks, const pl_render_errors* errors,
 		enum pl_lut_type targetLut, const pl_color_repr& targetRepr)
 	{
-		if (!OutputEncodingRepair::Needed(hooks, errors, targetLut))
+		if (!OutputEncodingRepair::Needed(hooks, errors, targetLut, &repairLatch))
 			return false;
 		repair.SetTarget(targetRepr);
 		hooks.insert(hooks.begin(), repair.Get());
 		Note(repair.Get());
 		return true;
+	}
+
+	bool OutputFinishSegment::NoteRepairDisabled(const uint64_t* signatures, int count)
+	{
+		if (repairDisabled || !signatures || count <= 0)
+			return false;
+		const uint64_t repairSignature = repair.Get()->signature;
+		for (int i = 0; i < count; ++i)
+			if (signatures[i] == repairSignature)
+			{
+				repairDisabled = true;
+				return true;
+			}
+		return false;
 	}
 
 	bool OutputFinishSegment::NoteDisabledHooks(const uint64_t* signatures, int count)
@@ -1264,6 +1281,7 @@ namespace OutputSegments
 		}
 		else
 			out.fallbacks.push_back(FallbackCatalog::Released("pipeline settings"));
+		out.fallbacks.push_back(FallbackCatalog::BillChoicesReplaced(settings.billChoicesReplaced));
 		std::string reason;
 		if (!settings.pipelineOriginalPathway && !out.next.SetOrderByNames(settings.pipelineOrder, &reason))
 			out.fallbacks.push_back(FallbackCatalog::Engaged("pipeline order", "designed order kept: " + reason));
@@ -1273,7 +1291,6 @@ namespace OutputSegments
 			out.fallbacks.push_back(FallbackCatalog::Engaged(PresentationOwner::FallbackId(), PresentationOwner::WithheldText()));
 		else
 			out.fallbacks.push_back(FallbackCatalog::Released(PresentationOwner::FallbackId()));
-		out.fallbacks.push_back(FallbackCatalog::AmbientAdaptReplaced(settings.ambientAdaptReplaced));
 		out.fallbacks.push_back(FallbackCatalog::SaturationReplaced(settings.saturationReplaced, settings.saturationConfigured));
 		out.next.SetEntranceOnce(settings.pipelineEntranceOnce && !settings.pipelineOriginalPathway);
 		(void)out.next.ActiveEntrance();

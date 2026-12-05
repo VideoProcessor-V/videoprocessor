@@ -52,7 +52,6 @@ namespace VpDiagnostics
 
 	enum class TestFolder
 	{
-		Screenshots,   // VP_TEST_SCREENSHOT_DIR: rendered-output captures (and the report's thumbnail)
 		Shaders,       // VP_TEST_SHADER_DIR: the folder holding shaders\ (test runner elsewhere)
 		ShaderCache,   // VP_TEST_SHADER_CACHE_DIR: a persistent shader cache for the capture harness
 	};
@@ -61,7 +60,6 @@ namespace VpDiagnostics
 	{
 		switch (folder)
 		{
-		case TestFolder::Screenshots: return "VP_TEST_SCREENSHOT_DIR";
 		case TestFolder::Shaders: return "VP_TEST_SHADER_DIR";
 		case TestFolder::ShaderCache: return "VP_TEST_SHADER_CACHE_DIR";
 		}
@@ -72,8 +70,7 @@ namespace VpDiagnostics
 	// False when unset, empty or 1024 characters or longer: the caller keeps its normal path.
 	inline bool TestFolderOverride(TestFolder folder, std::wstring& path)
 	{
-		const wchar_t* name = folder == TestFolder::Screenshots ? L"VP_TEST_SCREENSHOT_DIR" :
-			folder == TestFolder::Shaders ? L"VP_TEST_SHADER_DIR" : L"VP_TEST_SHADER_CACHE_DIR";
+		const wchar_t* name = folder == TestFolder::Shaders ? L"VP_TEST_SHADER_DIR" : L"VP_TEST_SHADER_CACHE_DIR";
 		wchar_t value[1024] = {};
 		const DWORD length = GetEnvironmentVariableW(name, value, 1024);
 		if (length == 0 || length >= 1024)

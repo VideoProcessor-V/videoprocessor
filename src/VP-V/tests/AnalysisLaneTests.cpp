@@ -24,8 +24,10 @@
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/motion/estimation/MotionResyncReaders.h>
 #include <VP-V/modules/input/signal/ResyncDrive.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/signal/ResyncShadow.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
+#include <DebugLog.h>
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +35,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -313,6 +316,99 @@ namespace AnalysisLaneTestsNs
 			d += r.published.load() + r.abandoned.load() + r.cancelled.load() + r.laneUs.load() + r.staleSkips.load();
 		}
 		return d;
+	}
+
+	// CF-C REGULATOR (p3-audit\cf-c-spec.md, "Job REGULATOR"): Regulator::SummaryLine() and RegLedgerLine(const RegTrace&)
+	// through SFINAE probes, so this file compiles on the base, where the two tests below fail on the missing name.
+	struct RegStr
+	{
+		bool present = false;
+		std::string s;
+	};
+	template <class R>
+	auto ProbeRegSummary(const R& r, int) -> decltype(void(std::string(r.SummaryLine())), RegStr())
+	{
+		RegStr s;
+		s.present = true;
+		s.s = r.SummaryLine();
+		return s;
+	}
+	template <class R>
+	RegStr ProbeRegSummary(const R&, long) { return RegStr(); }
+	template <class T>
+	auto ProbeRegLedger(const T& t, int) -> decltype(void(std::string(RegLedgerLine(t))), RegStr())
+	{
+		RegStr s;
+		s.present = true;
+		s.s = RegLedgerLine(t);
+		return s;
+	}
+	template <class T>
+	RegStr ProbeRegLedger(const T&, long) { return RegStr(); }
+
+	std::vector<RegTrace> AllRegTraces(const AnalysisLane& lane)
+	{
+		std::vector<RegTrace> t(Regulator::kTraceCapacity);
+		t.resize(lane.RegulatorTraces(t.data(), t.size()));
+		return t;
+	}
+
+	// Captures DebugLog messages through the external sink while alive (as ResyncExtensionTests.cpp).
+	struct RegLogCapture
+	{
+		static std::mutex& Mutex()
+		{
+			static std::mutex m;
+			return m;
+		}
+		static std::vector<std::string>& Lines()
+		{
+			static std::vector<std::string> v;
+			return v;
+		}
+		static void __cdecl Sink(const char* msg)
+		{
+			if (!msg)
+				return;
+			std::lock_guard<std::mutex> lock(Mutex());
+			Lines().emplace_back(msg);
+		}
+		RegLogCapture()
+		{
+			{
+				std::lock_guard<std::mutex> lock(Mutex());
+				Lines().clear();
+			}
+			DebugLog::SetExternalSink(&Sink);
+		}
+		~RegLogCapture() { DebugLog::SetExternalSink(nullptr); }
+		// Captured messages containing `part`, trailing line breaks and spaces removed.
+		std::vector<std::string> With(const char* part) const
+		{
+			std::lock_guard<std::mutex> lock(Mutex());
+			std::vector<std::string> out;
+			for (std::string l : Lines()) {
+				if (l.find(part) == std::string::npos)
+					continue;
+				while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' '))
+					l.pop_back();
+				out.push_back(l);
+			}
+			return out;
+		}
+	};
+
+	// Rig for the two CF-C REGULATOR tests: the fill P5 (reduced mode, not deterministic) and three calm frames; the tests
+	// then feed two windows of missed deadlines (as RegulatorDropDeclinesAndEngagesFallback): back-offs and the fill dropped.
+	void ConfigureWithTheFill(Rig& r)
+	{
+		r.AddFill(true);
+		r.Configure(LaneSettings::Mode::On, false);
+		r.lane.OnSourceFrame(r.View(0));
+		for (uint64_t s = 0; s < 3; ++s) {
+			r.Begin(s);
+			r.End(s);
+		}
 	}
 
 	TEST_CLASS(AnalysisLaneTests)
@@ -2907,6 +3003,108 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(r.lane.ExternalSealMisses() == 1, L"counted");
 			Assert::IsTrue(!r.ind.HasSealed(), L"the lane did not seal");
 		}
+
+		// SW-SKEL item 5 (SK-10): the ConservativeFloor traces of the regulator in the frame whose OnRenderStart runs the rebind
+		// rebuild (RebuildOnRebind -> Configure). The rebuild re-derives the regulator (Regulator::Configure restarts its trace),
+		// so every trace read after OnRenderStart belongs to that rebuild. `hold` = a storm hold in force across the rebind.
+		static size_t FloorsAtRebindRebuild(bool hold)
+		{
+			Rig r;
+			r.AddFill();   // REG-1: a fill step above T0, so a floor is a real step and not a no-op
+			r.Configure(LaneSettings::Mode::On, false, 1);
+			r.lane.SetExternalSeal(true);
+			const std::shared_ptr<Indicator> h = Alias(r.ind);
+			const std::shared_ptr<Indicator> h2 = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			VpSeal::FrameSeal fs;
+			fs.AddProvider("lane", [&r](const std::shared_ptr<Indicator>& i) { r.lane.BindIndicator(i); });
+			fs.Subscribe("lane", [&r](const std::shared_ptr<Indicator>&, uint64_t seq, VpIndicator::CounterMask c) { r.lane.OnSealed(seq, c); });
+			r.lane.OnSourceFrame(r.View(1));
+			for (uint64_t s = 1; s <= 10; ++s)
+				Frame(r, fs, h, s);
+			r.lane.SetStormHold(hold);
+			Frame(r, fs, h, 11);
+			// Frame 12 on the new era, step by step: the seal binds h2 (rebuild pending), OnRenderStart runs the rebuild.
+			r.lane.OnSourceFrame(r.View(13));
+			r.Pump();
+			fs.Seal(h2, 12);
+			Assert::IsTrue(r.lane.RebuildPending(), L"the new era marked the rebuild");
+			const uint64_t rebuildsBefore = r.lane.RebindRebuilds();
+			r.lane.OnRenderStart(12, 4000);
+			Assert::AreEqual(rebuildsBefore + 1u, r.lane.RebindRebuilds(), L"the rebind rebuild ran in this OnRenderStart");
+			Assert::IsFalse(r.lane.RebuildPending());
+			std::vector<RegTrace> t(Regulator::kTraceCapacity);
+			const size_t n = r.lane.RegulatorTraces(t.data(), t.size());
+			size_t floors = 0;
+			for (size_t i = 0; i < n; ++i)
+				if (t[i].action == RegAction::ConservativeFloor)
+					++floors;
+			const Regulator& reg = r.lane.GetRegulator();
+			if (hold)
+				Assert::IsTrue(reg.LaneLevel() == reg.T0StepCount(), L"the hold still floors the rebuilt regulator at T0");
+			r.End(12);
+			return floors;
+		}
+
+		// SW-SKEL item 5 (SK-10, audit-skeleton-soak): with a storm hold in force, one rebind rebuild applies the hold ONCE. Before the
+		// fix both Configure (stormHold_ block after ConfigureRegulatorFor) and RebuildOnRebind (its own stormHold_ block) set the edge
+		// and called ApplyStorm, so the rebuilt regulator traced two ConservativeFloor entries for one engagement.
+		// Bar (derived, not fitted): the rebuild may itself floor the regulator for its rebuild reasons (Configure's kRebuildFull
+		// branch); that part is measured by the same sequence WITHOUT the hold (negative control), so the hold adds exactly one floor.
+		TEST_METHOD(AStormHoldIsAppliedOnceByARebindRebuild)
+		{
+			const size_t withoutHold = FloorsAtRebindRebuild(false);
+			const size_t withHold = FloorsAtRebindRebuild(true);
+			Assert::AreEqual(withoutHold + 1u, withHold,
+				L"SK-10: one rebind rebuild under a storm hold traces exactly one more ConservativeFloor than without the hold");
+		}
+
+		// SW-SKEL item 1 (CB-C-3) contract: FrameSeal::RemoveProvider / Unsubscribe by name (ProviderCount / SubscriberCount).
+		// Added, removed and added again under the same name = one entry each, and the removed ones are never called again.
+		// Fails on the base: RemoveProvider and Unsubscribe do not exist there (compile error; the contract adds them).
+		TEST_METHOD(FrameSealRemovesAProviderAndASubscriberByName)
+		{
+			VpSeal::FrameSeal fs;
+			int providerCalls = 0, otherProviderCalls = 0, subscriberCalls = 0, otherSubscriberCalls = 0;
+			fs.AddProvider("other", [&otherProviderCalls](const std::shared_ptr<Indicator>&) { ++otherProviderCalls; });
+			fs.Subscribe("other", [&otherSubscriberCalls](const std::shared_ptr<Indicator>&, uint64_t, VpIndicator::CounterMask) {
+				++otherSubscriberCalls;
+			});
+			const size_t baseProviders = fs.ProviderCount();
+			const size_t baseSubscribers = fs.SubscriberCount();
+
+			fs.AddProvider("x", [&providerCalls](const std::shared_ptr<Indicator>&) { ++providerCalls; });
+			fs.Subscribe("x", [&subscriberCalls](const std::shared_ptr<Indicator>&, uint64_t, VpIndicator::CounterMask) { ++subscriberCalls; });
+			fs.RemoveProvider("x");
+			fs.Unsubscribe("x");
+			Assert::AreEqual(baseProviders, fs.ProviderCount(), L"removed by name");
+			Assert::AreEqual(baseSubscribers, fs.SubscriberCount(), L"unsubscribed by name");
+			Assert::IsFalse(fs.HasProvider("x"));
+			Assert::IsTrue(fs.HasProvider("other"), L"negative control: another name is untouched");
+
+			// Negative control: an unknown name removes nothing.
+			fs.RemoveProvider("never added");
+			fs.Unsubscribe("never added");
+			Assert::AreEqual(baseProviders, fs.ProviderCount());
+			Assert::AreEqual(baseSubscribers, fs.SubscriberCount());
+
+			// The removed entries are not called at the next era or seal.
+			const std::shared_ptr<Indicator> h = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			fs.Seal(h, 1);
+			Assert::AreEqual(0, providerCalls, L"a removed provider is not called at a new era");
+			Assert::AreEqual(0, subscriberCalls, L"an unsubscribed subscriber is not told about a seal");
+			Assert::AreEqual(1, otherProviderCalls, L"negative control: the kept provider is called at the new era");
+			Assert::AreEqual(1, otherSubscriberCalls, L"negative control: the kept subscriber is told");
+
+			// Re-added under the same name: one entry each (the GpuReleased / GpuCreated cycle of a module), and it is live again.
+			fs.AddProvider("x", [&providerCalls](const std::shared_ptr<Indicator>&) { ++providerCalls; });
+			fs.Subscribe("x", [&subscriberCalls](const std::shared_ptr<Indicator>&, uint64_t, VpIndicator::CounterMask) { ++subscriberCalls; });
+			Assert::AreEqual(baseProviders + 1u, fs.ProviderCount(), L"add / remove / re-add = one provider named x");
+			Assert::AreEqual(baseSubscribers + 1u, fs.SubscriberCount(), L"subscribe / unsubscribe / re-subscribe = one subscriber named x");
+			const std::shared_ptr<Indicator> h2 = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			fs.Seal(h2, 2);
+			Assert::AreEqual(1, providerCalls, L"the re-added provider registers on the next era");
+			Assert::AreEqual(1, subscriberCalls, L"the re-added subscriber is told");
+		}
 	};
 
 	// Audit 1: the Indicator rebind rebuild (item 5), the status of the seal wiring (item 6), the
@@ -3209,7 +3407,9 @@ namespace AnalysisLaneTestsNs
 		struct FakeLed
 		{
 			unsigned restarts = 0;
+			unsigned periodResets = 0;
 			void OnSourceRestart(uint64_t, double) { ++restarts; }
+			void ResetPeriodSmoothing(double) { ++periodResets; }
 		};
 
 		struct Result
@@ -3218,6 +3418,7 @@ namespace AnalysisLaneTestsNs
 			unsigned eras = 0;
 			uint64_t fulls = 0, minors = 0, frames = 0;
 			unsigned pulldownAbsorbs = 0, pulldownResets = 0, ledRestarts = 0, expectedLedRestarts = 0, dvRelatches = 0, dvHolds = 0;
+			unsigned ledPeriodResets = 0, expectedLedPeriodResets = 0;   // P6-LEDRESYNC: TIMING without FULL
 			unsigned stormFrames = 0, metricsLines = 0;
 			uint64_t metricsTracked = 0, metricsSettled = 0, metricsUnsettled = 0;
 			bool violation = false;
@@ -3280,6 +3481,13 @@ namespace AnalysisLaneTestsNs
 			VpDvResync::Reader dv;
 			VpResync::EventMetrics metrics;
 			VpResync::Drive::Cursor pullCursor;
+			// P6-PULLDOWN: the production pulldown step reads this Shadow through a host binding (its own Drive: the
+			// harness's `drive` stays bound to the FrameSeal).
+			const int pulldownHost = 0;
+			VpResync::Drive pulldownHostDrive;
+			Vpv::Resync::HostBinding pulldownBinding(&pulldownHost, shadow, pulldownHostDrive);
+			if (!pulldownBinding.Registered())
+				Fail(res, "the pulldown host binding was not registered");
 			FakeLed led;
 			SourceResolutionMonitor::Monitor srm;
 			srm.SetFrameBound(true, 3);
@@ -3438,24 +3646,48 @@ namespace AnalysisLaneTestsNs
 				}
 				(void)prevEraFirst;
 
-				// Pulldown policy over (last cursor seq, f].
+				// Pulldown over (last cursor seq, f]: the PRODUCTION step (P6-PULLDOWN), checked against the Indicator's
+				// own events. Its first read and a new era only latch; a FULL is absorbed only when every FULL in the
+				// interval was a LiveQueueReset and the interval is still in the ring; a timing event re-derives only.
 				{
+					const bool latchOnly = !pullCursor.Has() || lastCursorEra != cur->Era();
 					const bool newEra = pullCursor.Has() && lastCursorEra != cur->Era();
 					const VpIndicator::CounterMask changed = pullCursor.Advance(*cur, f);
 					if (newEra && changed != VpIndicator::kAllCounters)
 						Fail(res, "cursor did not report a new era as everything at frame " + std::to_string(f));
-					const VpResync::PulldownResyncAction act = VpResync::PulldownResyncPolicy::DecideFromIndicator(
-						*cur, newEra ? 0 : lastCursorSeq, f, changed, false, 0.0, 0.0, [](double) { return 0; });
-					if ((changed & VpIndicator::Bit(VpIndicator::kFull)) != 0) {
+					const Vpv::Resync::PulldownStep step = Vpv::Resync::PulldownResyncStep(&pulldownHost, false);
+					if (!step.driving)
+						Fail(res, "the production pulldown step is not driving at frame " + std::to_string(f));
+					const bool full = (changed & VpIndicator::Bit(VpIndicator::kFull)) != 0;
+					const bool timing = (changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
+					if (full)
 						++res.expectedLedRestarts;
-						const bool wantReset = newEra || AnyFullOtherThanSeek(*cur, lastCursorSeq, f) || !AnyEvent(*cur, VpIndicator::Bit(VpIndicator::kFull), lastCursorSeq, f);
-						if (act.reset != wantReset || act.absorb == wantReset)
-							Fail(res, "pulldown policy at frame " + std::to_string(f));
-						if (act.reset) ++res.pulldownResets; else ++res.pulldownAbsorbs;
+					if (latchOnly) {
+						if (step.reset || step.absorb || step.relatchTiming)
+							Fail(res, "pulldown acted on a latch-only read at frame " + std::to_string(f));
+					} else if (full) {
+						const bool fullRetained = AnyEvent(*cur, VpIndicator::Bit(VpIndicator::kFull), lastCursorSeq, f);
+						const bool outOfRing = cur->AncientBelow() > lastCursorSeq;
+						const bool wantReset = outOfRing || AnyFullOtherThanSeek(*cur, lastCursorSeq, f) || !fullRetained;
+						if (step.reset != wantReset || step.absorb == wantReset)
+							Fail(res, "pulldown step at frame " + std::to_string(f));
+						if (step.reset)
+							++res.pulldownResets;
+						else
+							++res.pulldownAbsorbs;
+					} else if (step.reset || step.absorb || step.relatchTiming != timing) {
+						Fail(res, "pulldown step without a FULL at frame " + std::to_string(f));
 					}
-					Mix(h, (act.reset ? 4u : 0u) | (act.absorb ? 2u : 0u) | (act.rederiveHz ? 1u : 0u));
-					if (VpResync::ApplyFullToLed(led, changed, f, 0.0))
+					Mix(h, (step.reset ? 4u : 0u) | (step.absorb ? 2u : 0u) | (step.relatchTiming ? 1u : 0u));
+					const bool timingOnly = (changed & VpIndicator::Bit(VpIndicator::kFull)) == 0 &&
+						(changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
+					if (timingOnly)
+						++res.expectedLedPeriodResets;
+					const VpResync::ResyncAction ledAct = VpResync::ApplyToLed(led, changed, f, 0.0);
+					if (ledAct == VpResync::ResyncAction::Restart)
 						Mix(h, 77);
+					else if (ledAct == VpResync::ResyncAction::PeriodReset)
+						Mix(h, 78);
 					lastCursorSeq = f;
 					lastCursorEra = cur->Era();
 				}
@@ -3513,6 +3745,7 @@ namespace AnalysisLaneTestsNs
 			if (!concurrentWriter && metrics.Tracked() != metrics.Settled() + metrics.Unsettled() + metrics.PendingCount())
 				Fail(res, "metrics accounting");
 			res.ledRestarts = led.restarts;
+			res.ledPeriodResets = led.periodResets;
 			res.dvRelatches = dvRelatch;
 			res.dvHolds = dvHold;
 			res.metricsTracked = metrics.Tracked();
@@ -3552,6 +3785,9 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(a.dvRelatches > 0 && a.dvHolds > 0, L"both DV outcomes occur");
 			Assert::AreEqual(a.expectedLedRestarts, a.ledRestarts, L"LED restarts must match FULL cursor transitions");
 			Assert::IsTrue(a.ledRestarts > 0, L"expected at least one LED restart");
+			Assert::AreEqual(a.expectedLedPeriodResets, a.ledPeriodResets, L"LED period resets must match TIMING-without-FULL transitions");
+			// The script draws a timing step on 2% of frames (rolls 40..59 of 1000): about 18 in 900.
+			Assert::IsTrue(a.ledPeriodResets > 0, L"expected at least one LED period reset");
 			Assert::IsTrue(a.metricsTracked > 0);
 		}
 
@@ -4268,6 +4504,53 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(Rig::Res(resEra, kP10GrainSplit).seal.reason != SealReason::Accepted,
 				L"negative control: era discontinuity does not accept pre-era GPU slot");
 			Assert::IsTrue(disp.liveFills >= 1, L"post-discontinuity frame 7 filled live cleanly");
+		}
+
+		// CF-C REGULATOR: while the lane runs its status lines (Ctrl+I) carry the regulator's SummaryLine(), the current one.
+		TEST_METHOD(StatusLinesCarryTheRegulatorSummary)
+		{
+			Rig r;
+			ConfigureWithTheFill(r);
+			const RegStr before = ProbeRegSummary(r.lane.GetRegulator(), 0);
+			Assert::IsTrue(before.present, L"Regulator::SummaryLine() is missing");
+			Assert::IsTrue(!before.s.empty() && AnyLine(r.lane.StatusLines(), before.s.c_str()), L"the summary is on the status lines");
+			const size_t actionsBefore = AllRegTraces(r.lane).size();
+			for (uint64_t i = 0; i < 100; ++i)
+				r.lane.OnFrameTiming(1000 + i, -5.0, 1.0, true);
+			Assert::IsTrue(r.lane.GetRegulator().StateOf(kP5MonitorTiles) == ProductState::Dropped, L"rig: the fill dropped");
+			Assert::IsTrue(AllRegTraces(r.lane).size() > actionsBefore, L"rig: the regulator acted");
+			const std::string after = ProbeRegSummary(r.lane.GetRegulator(), 0).s;
+			Assert::IsTrue(after != before.s, L"rig: the summary changed with the actions");
+			const std::vector<std::string> lines = r.lane.StatusLines();
+			Assert::IsTrue(AnyLine(lines, after.c_str()), L"the status lines show the current summary");
+			Assert::IsTrue(!AnyLine(lines, before.s.c_str()), L"negative control: not a stale summary");
+		}
+
+		// CF-C REGULATOR: every regulator action since Configure is logged once, in order, as its RegLedgerLine, by the end of
+		// the rendered frame that follows it; no overflow line while the ring holds every action.
+		TEST_METHOD(EveryRegulatorActionIsLoggedOnceAsItsLedgerLine)
+		{
+			const RegLogCapture cap;
+			Rig r;
+			ConfigureWithTheFill(r);
+			for (uint64_t i = 0; i < 100; ++i)
+				r.lane.OnFrameTiming(1000 + i, -5.0, 1.0, true);
+			Assert::IsTrue(r.lane.GetRegulator().StateOf(kP5MonitorTiles) == ProductState::Dropped, L"rig: the fill dropped");
+			const size_t acted = AllRegTraces(r.lane).size();
+			r.Begin(3);   // one more rendered frame, calm: it takes no action of its own
+			r.End(3);
+			const std::vector<RegTrace> tr = AllRegTraces(r.lane);
+			Assert::AreEqual(acted, tr.size(), L"rig: the extra frame took no action");
+			Assert::IsTrue(!tr.empty() && tr.size() < Regulator::kTraceCapacity, L"rig: actions taken, the ring holds them all");
+
+			const std::vector<std::string> logged = cap.With("Regulator ledger: frame ");
+			Assert::AreEqual(tr.size(), logged.size(), L"one ledger line per action, each logged once");
+			for (size_t k = 0; k < tr.size(); ++k) {
+				const RegStr want = ProbeRegLedger(tr[k], 0);
+				Assert::IsTrue(want.present, L"RegLedgerLine(const RegTrace&) is missing");
+				Assert::AreEqual(want.s, logged[k], L"the ledger line of the action, oldest first");
+			}
+			Assert::AreEqual(size_t(0), cap.With("actions not logged").size(), L"negative control: no overflow line");
 		}
 	};
 }

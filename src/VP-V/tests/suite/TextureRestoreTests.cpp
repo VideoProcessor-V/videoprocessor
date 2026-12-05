@@ -5,9 +5,12 @@
 #include <VP-V/tests/support/P11TestMemoRig.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/GrainGainProjection.h>
+#include <VP-V/tests/support/GrainVisibilityMeasure.h>
 
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -632,21 +635,25 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(T2 >= 0.90 * eStruct.e2, Wide(std::string("preserved mid-band texture T2 not crushed by inflated sN2: ") + msg).c_str());
 			Assert::IsTrue(wAct > 0.5, Wide(std::string("active focus/significance gate w > 0.5 on white grain over mid-band texture: ") + msg).c_str());
 
-			// Same-input negative controls:
-			// (a) ungated fine-band transfer crushes sN1 far below true white D1^2;
-			// (b) ungated sN2 = sNTotal * CAL2_RATIO * f2 inflates sN2 >15x, crushing T2 and killing w via T2/(sN2+sigFloor) < SIG_LO.
+			// MODEL SELF-CHECKS (P6-TR-TESTS, S03 N8 remainder; these are NOT negative controls). The formulas below are hand-written
+			// ungated variants of the soft-grain transfer, evaluated in this test only. They never run production code, so they
+			// cannot fail on a production defect: they only show that this fixture separates the guarded law from the ungated one.
+			// The production grain claims on GPU output are P-TD E4's (ptd-spec.md E4) and prepair-spec R-E1-d.
+			// (a) an ungated fine-band transfer would crush sN1 far below the true white D1^2;
+			// (b) an ungated sN2 = sNTotal * CAL2_RATIO * f2 would inflate sN2 > 15x, crushing T2 and w via T2/(sN2+sigFloor) < SIG_LO.
 			const double f1 = eStruct.e1 / qBest, f2 = eStruct.e2 / qBest;
 			const double unguardedSN1 = (std::min)(gtX, (trueN / (1.0 + 2.0 * rhoW * std::sqrt(f1 * f2))) * f1);
 			const double unguardedErr1 = std::fabs(unguardedSN1 - trueWhite.e1) / trueWhite.e1;
 			Assert::IsTrue(unguardedErr1 > 0.50,
-				L"negative control: ungated soft-grain transfer crushes white-grain sN1 by >50% over strong E2=100 structure");
+				L"model self-check (test formula, not production): an ungated transfer would crush white-grain sN1 by >50% at E2=100");
 			const double cal2Ratio = TextureRestore::kGrainCal2 / TextureRestore::kGrainCal1;
 			const double unguardedSN2 = (std::max)(gtY, trueN * cal2Ratio * f2);
 			const double unguardedT2 = (std::max)(0.0, eStruct.e2 - TextureRestore::kGrainExcess * unguardedSN2);
 			Assert::IsTrue(unguardedSN2 > 15.0 * trueWhite.e2 && unguardedT2 < 0.88 * eStruct.e2,
-				L"negative control: ungated CAL2_RATIO*f2 inflates sN2 >15x and crushes T2 on E2=100 structure");
+				L"model self-check (test formula, not production): an ungated CAL2_RATIO*f2 would inflate sN2 >15x and crush T2 at E2=100");
 			// At moderate mid-band texture E2 = 30 codes^2, ungated sN2 inflation drives T2/(sN2+sigFloor) < SIG_LO (killing w -> 0),
-			// while guarded AdaptSoftGrain keeps BOTH sN1 and sN2 within +-5% and w > 0.5.
+			// while guarded AdaptSoftGrain keeps BOTH sN1 and sN2 within +-5% and w > 0.5. The ungated branch below is again a
+			// MODEL SELF-CHECK on a test-side formula, not a production negative control.
 			{
 				const double amp30 = std::sqrt(30.0 / (std::max)(sRaw.e2, 1e-12));
 				Image modStruct(kW, kH, 512.0);
@@ -666,7 +673,7 @@ namespace TextureRestoreTestsNs
 				const double badT2_30 = (std::max)(0.0, e30.e2 - TextureRestore::kGrainExcess * badN2_30);
 				const double badSigW30 = RampMath::Smoothstep<double>(TextureRestore::kTextureSigLo, TextureRestore::kTextureSigHi, badT2_30 / (badN2_30 + sigFloor), RampMath::SmoothRule::Unguarded);
 				Assert::IsTrue(badSigW30 < 0.05,
-					L"negative control: ungated CAL2_RATIO*f2 kills significance gate w -> 0 on E2=30 structure");
+					L"model self-check (test formula, not production): an ungated CAL2_RATIO*f2 would kill the significance gate at E2=30");
 			}
 
 			// End-to-end Model check on split frame (left flat + white3, right E2=100 + white3):
@@ -1218,6 +1225,85 @@ namespace TextureRestoreTestsNs
 				module.Release(gpu);
 			}
 			pl_tex_destroy(gpu, &fieldTex);
+		}
+
+		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
+		// (Params::sourceHz 0) falls back to kReferenceHz for the reference decay. That assumption must be visible: the module
+		// goes through GeneralRate::NoteFallback with the site "texture_restore", so the site is listed by
+		// GeneralRate::AssumedRatesSnapshot() (FallbackCatalog::RateAssumed) with kReferenceHz while the rate is unknown, and
+		// removed once it is measured again. The value itself is unchanged: sourceHz 0 gives exactly the pictures of
+		// sourceHz = kReferenceHz. RED at e25669215: nothing lists the site (the fallback was silent).
+		// Negative control: the same frames with a measured rate only (24 Hz, then kReferenceHz itself) never list the site.
+		// The registry is process-wide: the site is cleared first (an earlier module may have left it listed), and the
+		// measured-only run comes after the run that ends measured.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			const char* const site = "texture_restore";
+			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
+			std::mt19937 rng(1212u);
+			const Image scene = Scene(kW, kH, rng);
+			std::vector<Image> inputs;
+			std::vector<pl_tex> textures;
+			for (int t = 0; t < kFrames; ++t)
+			{
+				inputs.push_back(Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0)));
+				textures.push_back(UploadLuma(gpu, inputs.back()));
+				Assert::IsNotNull(textures.back());
+			}
+			auto listedHz = [&](double& hz) {
+				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+					if (entry.site == site)
+					{
+						hz = entry.hz;
+						return true;
+					}
+				return false;
+			};
+			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
+			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
+				TextureRestore::Module module;
+				P11MemoRig rig(gpu);
+				for (int t = 0; t < kFrames; ++t)
+				{
+					const uint64_t sequence = 1200u + static_cast<uint64_t>(t);
+					rig.Offer(sequence, inputs[static_cast<size_t>(t)]);
+					const bool middle = t >= kPhase && t < 2 * kPhase;
+					TextureRestore::Params p = Frame(sequence, TextureRestore::kDefaultCap, middle ? unknownHz : 24.0);
+					p.sceneReader = &NoCutReader;
+					p.memo = &rig.memo;
+					pl_frame out{};
+					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(textures[static_cast<size_t>(t)]), p, out),
+						Wide(module.LastError()).c_str());
+					outputs.push_back(Download(gpu, out.planes[0].texture));
+					double hz = 0.0;
+					const bool listed = listedHz(hz);
+					char text[160];
+					snprintf(text, sizeof(text), "frame %d, sourceHz %.3f: site %s (%.3f Hz)", t, p.sourceHz, listed ? "listed" : "not listed", hz);
+					Logger::WriteMessage(text);
+					if (middle && expectListed)
+					{
+						Assert::IsTrue(listed, (L"sourceHz 0: \"texture_restore\" is listed as an assumed rate; " + Wide(text)).c_str());
+						Assert::AreEqual(TextureRestore::kReferenceHz, hz, 0.0, L"the assumed value is kReferenceHz, unchanged");
+					}
+					else
+						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + Wide(text)).c_str());
+				}
+				module.Release(gpu);
+			};
+			GeneralRate::MarkMeasured(site);
+			std::vector<Image> unknown, measured;
+			run(0.0, true, unknown);
+			run(TextureRestore::kReferenceHz, false, measured);   // negative control: measured only, the same value
+			for (size_t t = 0; t < unknown.size(); ++t)
+				Assert::AreEqual(0.0, MaxAbsDiff(unknown[t], measured[t]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
+			for (pl_tex& tex : textures)
+				pl_tex_destroy(gpu, &tex);
 		}
 
 		TEST_METHOD(TextureRestoreGpuSceneVerdictRestartsAndMissingIsCounted)
@@ -1865,8 +1951,9 @@ namespace TextureRestoreTestsNs
 		}
 
 		// W23-B3 M2#12 / HIGH #3: end-to-end TextureRestore::Module::Apply exercises vector-veto with trusted P7
-		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: default params.vectorVeto=true suppresses
-		// restart (SceneVectorVetoes() >= 1, keeps references); negative control params.vectorVeto=false restarts.
+		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: the veto is set explicitly (params.vectorVeto=true; the
+		// module default is false and the planner sets it) and suppresses the restart (SceneVectorVetoes() >= 1, keeps
+		// references); negative control params.vectorVeto=false restarts.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuVectorVetoSuppressesPanCutRestart)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1958,7 +2045,8 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modNoVeto.mod.Apply(gpu, dev.dispatch, LumaFrame(inputs[k]), pNoVeto, outNoVeto), Wide(modNoVeto.mod.LastError()).c_str());
 			}
 
-			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(), L"TR with default vectorVeto=true vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(),
+				L"TR with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, modVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, modNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, modNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts references");
@@ -1973,6 +2061,11 @@ namespace TextureRestoreTestsNs
 		// (a) upstreamModified == true ("input plane modified by upstream entrance stage (pipelineStage > 0)"), and
 		// (b) params.picture crops letterbox/pillarbox borders ("cropped active-picture border (P11 spans frame rect)"),
 		// while same-input uncropped stage-0 negative control hits P11 cleanly.
+		// P6-TR-TESTS (S03 N9, ruling OD-23 = prepair-spec.md E1 + RULINGS Q1): Apply's last argument now means "geometry
+		// changed (rebased)" only; deband / pulse are params.upstreamProcessed / params.pulseRan. The source P11 is computed
+		// on the unprocessed plane and the split-mode deband passes the high band, so after DEBAND texture restore acts on the
+		// source products (section 2b). The superseded pin was "post-deband / post-pulse -> decline". Pulse -> yield is
+		// prepair's R-E1-c (TextureRestorePRepairTests), not repeated here.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuDeclinesP11OnUpstreamModifiedAndCroppedActivePicture)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2165,8 +2258,9 @@ namespace TextureRestoreTestsNs
 				memo.OnSeal(p2.sequence);
 			}
 
-			// 2. upstreamModified == true (post-deband / post-pulse stage > 0): even after Frame 1 built live references on stage 0,
-			//    Frame 2 with upstreamModified=true declines poisoned stage-0 P11 visibly and holds safe neutral unit gain!
+			// 2. upstreamModified == true (E1: the plane's GEOMETRY changed, i.e. rebased; formerly "post-deband / post-pulse
+			//    stage > 0"): even after Frame 1 built live references on stage 0, Frame 2 with upstreamModified=true declines the
+			//    stage-0 P11 (it does not span the changed geometry) visibly and holds safe neutral unit gain.
 			{
 				ModGuard modUp(gpu);
 				pl_frame out1{}, out2{};
@@ -2192,7 +2286,40 @@ namespace TextureRestoreTestsNs
 				memo.OnSeal(p2.sequence);
 			}
 
+			// 2b. P6-TR-TESTS (OD-23 = prepair-spec.md E1): DEBAND ran on Frame 2 (params.upstreamProcessed = true, geometry
+			//     unchanged: last argument false). The stage-0 P11 is the source product of this sequence, so texture restore
+			//     acquires it exactly as section 1 does. upstreamProcessed only gates acquisition (and the local split), so with
+			//     the same pixels, history and products the output is section 1's imgHit BIT FOR BIT (same-device determinism).
+			//     Negative control (production): the c9a7edae8 early exit (result = source, a P11 fallback) gives the input,
+			//     which is section 2's neutral picture, > 1.5 codes from imgHit (asserted there on the same frames).
+			//     RED at c9a7edae8 (early exit: hits 1, fallbacks 1, output = input); also needs E1's LocalSplitRuns /
+			//     LastYieldedToPulse / PulseYields to compile. GREEN when P-REPAIR blue E1 lands.
+			{
+				ModGuard modDeb(gpu);
+				pl_frame out1{}, out2{};
+				TextureRestore::Params p1 = frameNoCut(731u), p2 = frameNoCut(732u);
+				p1.memo = p2.memo = &memo;
+				p2.upstreamProcessed = true;
+				Assert::IsTrue(modDeb.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*rebased=*/false),
+					Wide(modDeb.mod.LastError()).c_str());
+				Assert::IsTrue(modDeb.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*rebased=*/false),
+					Wide(modDeb.mod.LastError()).c_str());
+				Assert::AreEqual(2ull, modDeb.mod.P11EnergyHits(), L"E1: after deband the source P11 is acquired on Frame 2");
+				Assert::AreEqual(0ull, modDeb.mod.P11EnergyFallbacks(), L"E1: after deband no fallback is counted");
+				Assert::IsTrue(modDeb.mod.LastP11EnergyFallback().empty(), L"E1: after deband no fallback reason");
+				Assert::AreEqual(0ull, modDeb.mod.LocalSplitRuns(), L"E1: no on-plane split on a processed plane");
+				Assert::IsFalse(modDeb.mod.LastYieldedToPulse(), L"E1: deband is not a pulse yield");
+				Assert::AreEqual(0ull, modDeb.mod.PulseYields(), L"E1: no pulse yield counted");
+				const Image imgDeb = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(imgDeb.v == imgHit.v,
+					L"E1: after deband texture restore equals the unprocessed run with the same source P11, bit for bit");
+				memo.OnSeal(p1.sequence);
+				memo.OnSeal(p2.sequence);
+			}
+
 			// 3. Cropped active-picture border (letterbox top=16, bottom=H-16 normalised): declines full-frame P11 visibly and holds neutral unit gain!
+			//    (OD-24 = prepair-spec.md E3a: a cropped plane now asks for the P10 CROP variant; this memo has no P10 producer, so
+			//    the neutral decline below is unchanged. TR has no P11 crop variant: E3b adds them for deband / pulse only.)
 			{
 				ModGuard modCrop(gpu);
 				TextureRestore::Params p1 = frameNoCut(721u), p2 = frameNoCut(722u);
@@ -2315,13 +2442,24 @@ namespace TextureRestoreTestsNs
 				L"negative control: P11 re_s4 restoration diverges by >1.0 code from absent-P11 neutral fallback on the exact same input");
 		}
 
-		// Slice 4 BLOCKER-01 & HIGH-02: early P11 gate takes 0 GPU passes (returns source untouched and
-		// preserves primed temporal history across transient P11 unavailability), and rejects unscaled
-		// P11 reuse when params.fieldScale != 1.0 (rebased frame).
-		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyP11GatePreservesHistoryZeroPassesAndRejectsScaledFrame)
+		// Slice 4 BLOCKER-01 & HIGH-02: the early P11 gate takes 0 GPU passes (returns the source untouched) and rejects
+		// unscaled P11 reuse when params.fieldScale != 1.0 (rebased frame).
+		// P6-TR-TESTS (TR-4 = S03 N1): the old name claimed "preserves history", and its only frame-4 assert
+		// (out4 != t1) held for ANY Apply that dispatches. Production does not keep history across the gap: frames 2
+		// and 3 return before the sequence is recorded, so frame 4 (seq 1004 after 1001) takes the seq-gap restart
+		// (TextureRestore.cpp restartAll: params.sequence != m.sequence + 1). What this test now proves:
+		//   (a) frame 4 equals, bit for bit on readback, a FRESH module given the same input, P11 and params (no history);
+		//   (b) control: a CONTIGUOUS module (1001 -> 1002, same frames) uses its history and differs from its own fresh
+		//       control by > 1 code; it is also exactly the mutant "history kept across the gap" (frame 1 = in0 as the
+		//       reference, frame in1 restored), so frame 4 must differ from it by > 1 code as well.
+		// Bars: a restart REF pass ignores ref_old (restart -> r = cur), so every gain is clamped to 1 and the output is the
+		// input up to the APPLY store rounding (<= 0.05 code: the neutral bar of TextureRestoreP11ReS4BitExact...). Two
+		// modules running the same passes on the same inputs on one device are bit-identical (same determinism claim as
+		// that test's outFullA == outFullB). "History used" must exceed one output code (10-bit LSB), 20x the neutral bar.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyP11GateTakesZeroPassesRejectsScaledFrameAndRestartsAfterTheGap)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(EarlyP11GatePreservesHistoryZeroPassesAndRejectsScaledFrame)
+		TEST_METHOD(EarlyP11GateTakesZeroPassesRejectsScaledFrameAndRestartsAfterTheGap)
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
@@ -2348,8 +2486,8 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t0), p, out1));
 			Assert::AreEqual(1ull, mod.P11EnergyHits());
 
-			// Frame 2: transient P11 miss (memo = nullptr) must early-gate with 0 passes (out2 == source)
-			// and NOT destroy frame 1's primed reference history!
+			// Frame 2: transient P11 miss (memo = nullptr) must early-gate with 0 passes (out2 == source).
+			// (It records no sequence, so the next restored frame is a seq-gap restart: see frame 4.)
 			TextureRestore::Params pMiss = Frame(1002u, 2.0);
 			pMiss.sceneReader = &NoCutReader;
 			pMiss.memo = nullptr;
@@ -2376,15 +2514,69 @@ namespace TextureRestoreTestsNs
 			Assert::AreEqual(2ull, mod.P11EnergyFallbacks());
 			Assert::IsTrue(mod.LastP11EnergyFallback().find("rescaled") != std::string::npos);
 
-			// Frame 4: valid P11 returns on unscaled frame -> preserved history from frame 1 restores immediately!
+			// Frame 4: valid P11 returns on the unscaled frame after the gap (1001 -> 1004): a seq-gap restart.
 			p11Rig.Offer(1004u, in1, true);
 			TextureRestore::Params pRestore = Frame(1004u, 2.0);
 			pRestore.sceneReader = &NoCutReader;
 			pRestore.memo = &p11Rig.memo;
 			pl_frame out4{};
-			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t1), pRestore, out4));
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t1), pRestore, out4), Wide(mod.LastError()).c_str());
 			Assert::AreEqual(2ull, mod.P11EnergyHits());
-			Assert::IsTrue(out4.planes[0].texture != t1, L"preserved history restores actively once P11 returns");
+			Assert::IsTrue(out4.planes[0].texture != t1, L"frame 4 dispatches (P11 hit, not the early gate)");
+			const Image img4 = Download(gpu, out4.planes[0].texture);
+
+			// (a) Fresh-module control: same input, same P11 (own rig, same Offer), same params, no history.
+			P11MemoRig freshRig(gpu);
+			freshRig.Offer(1004u, in1, true);
+			TextureRestore::Module fresh4;
+			struct Fresh4Cleanup { pl_gpu g; TextureRestore::Module& m; ~Fresh4Cleanup() { m.Release(g); } } fresh4Cleanup{ gpu, fresh4 };
+			TextureRestore::Params pFresh4 = pRestore;
+			pFresh4.memo = &freshRig.memo;
+			pl_frame outFresh4{};
+			Assert::IsTrue(fresh4.Apply(gpu, dev.dispatch, LumaFrame(t1), pFresh4, outFresh4), Wide(fresh4.LastError()).c_str());
+			Assert::AreEqual(1ull, fresh4.P11EnergyHits(), L"fresh control hits P11 (it runs the same passes)");
+			const Image imgFresh4 = Download(gpu, outFresh4.planes[0].texture);
+			Assert::IsTrue(MaxAbsDiff(imgFresh4, in1) <= 0.05, L"fresh control: a history-free frame holds neutral gain (<= 0.05 code)");
+			char msg[200];
+			snprintf(msg, sizeof(msg), "frame 4 vs fresh control: max |diff| = %.4f code", MaxAbsDiff(img4, imgFresh4));
+			Log(msg);
+			Assert::IsTrue(img4.v == imgFresh4.v,
+				Wide(std::string("TR-4: after the gap frame 4 restarts: bit-identical to a fresh module on readback; ") + msg).c_str());
+
+			// (b) Contiguous control (history IS used): 1001 (in0) -> 1002 (in1) vs a fresh module on 1002 alone.
+			P11MemoRig contigRig(gpu), fresh2Rig(gpu);
+			contigRig.Offer(1001u, in0, true);
+			contigRig.Offer(1002u, in1, true);
+			fresh2Rig.Offer(1002u, in1, true);
+			TextureRestore::Module contig, fresh2;
+			struct ContigCleanup
+			{
+				pl_gpu g;
+				TextureRestore::Module& a;
+				TextureRestore::Module& b;
+				~ContigCleanup() { a.Release(g); b.Release(g); }
+			} contigCleanup{ gpu, contig, fresh2 };
+			TextureRestore::Params c1 = Frame(1001u, 2.0), c2 = Frame(1002u, 2.0);
+			c1.sceneReader = c2.sceneReader = &NoCutReader;
+			c1.memo = c2.memo = &contigRig.memo;
+			pl_frame oc1{}, oc2{};
+			Assert::IsTrue(contig.Apply(gpu, dev.dispatch, LumaFrame(t0), c1, oc1), Wide(contig.LastError()).c_str());
+			Assert::IsTrue(contig.Apply(gpu, dev.dispatch, LumaFrame(t1), c2, oc2), Wide(contig.LastError()).c_str());
+			Assert::AreEqual(2ull, contig.P11EnergyHits(), L"contiguous control hits P11 on both frames");
+			const Image imgContig = Download(gpu, oc2.planes[0].texture);
+			TextureRestore::Params f2p = c2;
+			f2p.memo = &fresh2Rig.memo;
+			pl_frame of2{};
+			Assert::IsTrue(fresh2.Apply(gpu, dev.dispatch, LumaFrame(t1), f2p, of2), Wide(fresh2.LastError()).c_str());
+			const Image imgFresh2 = Download(gpu, of2.planes[0].texture);
+			const double historyEffect = MaxAbsDiff(imgContig, imgFresh2);
+			const double gapVsHistory = MaxAbsDiff(img4, imgContig);
+			snprintf(msg, sizeof(msg), "contiguous vs its fresh control %.4f code; frame 4 vs contiguous %.4f code", historyEffect, gapVsHistory);
+			Log(msg);
+			Assert::IsTrue(historyEffect > 1.0,
+				Wide(std::string("control: with contiguous sequences the history is used (> 1 code vs fresh); ") + msg).c_str());
+			Assert::IsTrue(gapVsHistory > 1.0,
+				Wide(std::string("control: frame 4 is not the history-kept output (mutant 'no restart on a gap' fails); ") + msg).c_str());
 
 			pl_tex_destroy(gpu, &t0);
 			pl_tex_destroy(gpu, &t1);
@@ -2393,6 +2585,9 @@ namespace TextureRestoreTestsNs
 		// B7 M-2 / RP-04 (REPAIR #33): TextureRestore actively restores letterbox/pillarbox cropped and
 		// 0.5x rebased frames via active-picture P10 blocks while keeping bars bit-exact and free of
 		// bar-edge halo across both Apply and ApplyForeign, paired with an uncropped negative control.
+		// P6-TR-TESTS (OD-24 = prepair-spec.md E3a): with the P10 owner registered, the active-picture blocks are the owner's
+		// P10 crop variant (no longer a private on-plane split); without a crop-serving producer (border-grain block below)
+		// the visible on-plane split stays the fallback.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreLeavesLetterboxAndPillarboxBarsAlone)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2569,16 +2764,24 @@ namespace TextureRestoreTestsNs
 						Wide(std::string(c.name) + ": active restoration must produce a restored output plane").c_str());
 					if (useCropRect)
 					{
+						// P6-TR-TESTS (S03 N9, ruling OD-24 = prepair-spec.md E3a): the superseded pin was "a cropped frame declines
+						// every shared P10 and recomputes privately" (0 owner computes, 2 local-split fallbacks). Under E3a the
+						// cropped plane asks the owner for the P10 CROP variant (key rect = the active picture); the lane's uncropped
+						// slot never matches a crop key. Expected per frame: one owner compute (TR tries one scale first and stops
+						// at the first fit; the owner serves any scale), one energy hit, no fallback, no on-plane split.
+						// RED at c9a7edae8 (needs LocalSplitRuns; at runtime 0 computes, 0 hits, 2 fallbacks). GREEN with E3a.
 						Assert::AreEqual(0, laneP10Reads,
 							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped frame must NOT acquire uncropped LaneSlot P10").c_str());
-						Assert::AreEqual(uint64_t(0), grainOwner.Computes(),
-							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped frame must NOT invoke uncropped VariantOwner P10").c_str());
-						Assert::AreEqual(0ull, mod.mod.P11EnergyHits(),
-							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped on-plane fallback must NOT silently count P11/P10 hits").c_str());
-						Assert::AreEqual(2ull, mod.mod.P11EnergyFallbacks(),
-							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped on-plane fallback must record 2 visible fallbacks").c_str());
-						Assert::IsTrue(mod.mod.LastP11EnergyFallback().find("active-picture crop") != std::string::npos,
-							Wide(std::string(c.name) + ": HIGH-NEW-01 must record active-picture crop fallback reason, got: " + mod.mod.LastP11EnergyFallback()).c_str());
+						Assert::AreEqual(uint64_t(2), grainOwner.Computes(),
+							Wide(std::string(c.name) + ": E3a: the owner computes the P10 crop variant once per frame").c_str());
+						Assert::AreEqual(2ull, mod.mod.P11EnergyHits(),
+							Wide(std::string(c.name) + ": E3a: the shared P10 crop variant counts 2 energy hits").c_str());
+						Assert::AreEqual(0ull, mod.mod.P11EnergyFallbacks(),
+							Wide(std::string(c.name) + ": E3a: no fallback when the crop variant is served").c_str());
+						Assert::AreEqual(0ull, mod.mod.LocalSplitRuns(),
+							Wide(std::string(c.name) + ": E3a: no on-plane GrainSplit when the crop variant is served").c_str());
+						Assert::IsTrue(mod.mod.LastP11EnergyFallback().empty(),
+							Wide(std::string(c.name) + ": E3a: no fallback reason, got: " + mod.mod.LastP11EnergyFallback()).c_str());
 					}
 					else
 					{
@@ -2661,7 +2864,8 @@ namespace TextureRestoreTestsNs
 			// At H = 768, BlockSizeFor(768) == 16 (matching 1080p production block size; 5x5 NMIN halo = 32 px).
 			// On a soft low-frequency background (F < FOCUS_LO -> texture boost w == 0) + attenuated film grain
 			// bounded by flat black letterbox bars (y < 48, y >= 720):
-			//  - Cropped path (params.picture set) skips uncropped LaneSlot P10 (0 lane reads, 2 visible fallbacks),
+			//  - Cropped path (params.picture set) skips uncropped LaneSlot P10 (0 lane reads, 2 visible fallbacks; E3a: this memo has
+			//    no producer of the P10 crop variant, so the on-plane split remains the visible fallback),
 			//    preserves border N > 0 within 32 px of the bar edge (y in [54, 64)), and restores border grain;
 			//  - Same-input uncropped negative control acquires uncropped LaneSlot P10 (2 lane reads), whose flat-bar
 			//    5x5 NMIN halo collapses border N -> 0 and kills border grain restoration while far interior still restores.
@@ -2797,6 +3001,8 @@ namespace TextureRestoreTestsNs
 		//  (b) with shared post-rebase P10 on memo, acquires shared P10 FIRST (2 hits, 0 fallbacks);
 		//  (c) negative control with upstreamProcessed=true + rescaled (deband/pulse + rebase), declines P10/P11
 		//      visibly and holds exact neutral unit gain (never re-estimating grain from a processed plane).
+		//  P6-TR-TESTS (S03 N9): (c) now declines for the missing fitting product, not for "deband ran" (OD-23 = prepair-spec
+		//  E1), (c2) pins that after deband the shared source product IS used, and (b2) pins the E3a aliasing guard (OD-24).
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2990,9 +3196,16 @@ namespace TextureRestoreTestsNs
 				Assert::AreEqual(0ull, modCroppedMemo.mod.P11EnergyHits(), L"HIGH-NEW-01: cropped rebased plane must skip uncropped shared P10");
 				Assert::AreEqual(2ull, modCroppedMemo.mod.P11EnergyFallbacks(), L"HIGH-NEW-01: cropped rebased plane records 2 visible fallbacks");
 				Assert::IsTrue(modCroppedMemo.mod.LastP11EnergyFallback().find("active-picture crop") != std::string::npos);
+				// P6-TR-TESTS (OD-24 = prepair-spec.md E3a): the plane now asks for the P10 CROP variant. This rig's producer answers
+				// with its uncropped frame (stamped full plane), which CheckFit rejects against the crop rect (WrongSize), so the
+				// aliasing guard keeps it out and the visible on-plane split runs on both frames.
+				Assert::AreEqual(2ull, modCroppedMemo.mod.LocalSplitRuns(),
+					L"E3a: an uncropped P10 never serves a crop key; the on-plane split runs once per frame");
 
-				// (c) Negative control: upstreamProcessed=true + rescaled (deband/pulse + rebase) declines visibly
-				//     even when memo offers P10, never re-estimating grain from a processed plane and holding neutral gain.
+				// (c) upstreamProcessed=true (deband ran) + rescaled + CROPPED, the memo offering only an UNCROPPED P10.
+				//     P6-TR-TESTS (OD-23 = prepair-spec.md E1): the superseded pin was "deband/pulse -> decline (early exit)". Under
+				//     E1 the decline here is for the missing product (the uncropped P10 does not fit the crop rect, P11 does not
+				//     span the rebased plane), and a processed plane never takes the on-plane split: neutral, visible, no re-estimate.
 				ModGuard modProc(gpu);
 				TextureRestore::Params pp0 = pc0, pp1 = pc1;
 				pp0.upstreamProcessed = pp1.upstreamProcessed = true;
@@ -3000,13 +3213,34 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf0, pp0, op0, true), Wide(modProc.mod.LastError()).c_str());
 				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf1, pp1, op1, true), Wide(modProc.mod.LastError()).c_str());
 				Assert::IsTrue(op0.planes[0].texture == t0.tex && op1.planes[0].texture == t1.tex,
-					L"upstreamProcessed=true + rescaled must hold exact neutral pass-through (0 GPU passes)");
+					L"upstreamProcessed=true + rescaled + cropped without a fitting product holds exact neutral pass-through (0 GPU passes)");
 				Assert::AreEqual(0ull, modProc.mod.P11EnergyHits(), L"upstreamProcessed=true + rescaled must record 0 P11/P10 hits");
 				Assert::AreEqual(2ull, modProc.mod.P11EnergyFallbacks(), L"upstreamProcessed=true + rescaled must record 2 visible fallbacks");
-				Assert::IsTrue(modProc.mod.LastP11EnergyFallback().find("deband/pulse") != std::string::npos,
-					L"upstreamProcessed=true + rescaled records deband/pulse decline reason");
+				Assert::IsFalse(modProc.mod.LastP11EnergyFallback().empty(), L"E1: the decline has a visible reason");
+				Assert::AreEqual(0ull, modProc.mod.LocalSplitRuns(), L"E1: no on-plane split on a processed plane (no grain re-estimate)");
+				Assert::IsFalse(modProc.mod.LastYieldedToPulse(), L"E1: deband is not a pulse yield");
 				Assert::AreEqual(0.0, MaxAbsDiff(Download(gpu, op1.planes[0].texture), f1), 0.0,
 					L"upstreamProcessed=true + rescaled output is bit-identical to input");
+
+				// (c2) P6-TR-TESTS (OD-23 = prepair-spec.md E1): upstreamProcessed=true (deband ran) + rescaled, UNCROPPED, with the
+				//      shared post-rebase P10 that (b1) used. Texture restore acts on the source product: 2 hits, 0 fallbacks, no
+				//      on-plane split, and (same pixels, history and product; upstreamProcessed gates acquisition only) the output is
+				//      (b1)'s bit for bit. Negative control (production, c9a7edae8 early exit): output == input, which (b1) asserts
+				//      is not its output ("actively restores"). RED at c9a7edae8; GREEN when P-REPAIR blue E1 lands.
+				const Image imgShared = Download(gpu, os1.planes[0].texture);
+				ModGuard modProcShared(gpu);
+				TextureRestore::Params pd0 = ps0, pd1 = ps1;
+				pd0.upstreamProcessed = pd1.upstreamProcessed = true;
+				pl_frame od0{}, od1{};
+				Assert::IsTrue(modProcShared.mod.Apply(gpu, dev.dispatch, pfFull0, pd0, od0, true), Wide(modProcShared.mod.LastError()).c_str());
+				Assert::IsTrue(modProcShared.mod.Apply(gpu, dev.dispatch, pfFull1, pd1, od1, true), Wide(modProcShared.mod.LastError()).c_str());
+				Assert::AreEqual(2ull, modProcShared.mod.P11EnergyHits(), L"E1: after deband the shared post-rebase P10 is acquired");
+				Assert::AreEqual(0ull, modProcShared.mod.P11EnergyFallbacks(), L"E1: after deband with a shared P10 no fallback");
+				Assert::AreEqual(0ull, modProcShared.mod.LocalSplitRuns(), L"E1: the shared product, not an on-plane split");
+				Assert::IsTrue(Download(gpu, od1.planes[0].texture).v == imgShared.v,
+					L"E1: after deband texture restore equals the unprocessed run on the same shared P10, bit for bit");
+				Assert::IsTrue(MaxAbsDiff(imgShared, coarseFull) > 0.5,
+					L"control: the unprocessed run restores (> 0.5 code), so output == input would fail the equality");
 			}
 
 			// Same-input negative control (uncropped): omitting PictureBounds bleeds bar level across boundary.
@@ -3175,6 +3409,7 @@ namespace TextureRestoreBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 60u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -3221,6 +3456,7 @@ namespace TextureRestoreBandFromBaseNs
 
 			// Negative controls for AcquireFineCpuBand: memo=nullptr, seq=0, unregistered memo visibly report fallback.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const TextureRestore::CpuBandResult fineNull = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const TextureRestore::CpuBandResult fineUnkeyed = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, &memo, 0u);
 			const TextureRestore::CpuBandResult fineUnreg = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
@@ -3323,6 +3559,183 @@ namespace TextureRestoreBandFromBaseNs
 				Assert::IsFalse(badIdxAcq.Ok(), L"Acquire with out-of-range factor index visibly declines");
 				Assert::IsFalse(memo.LastCause(VpSkeleton::kBandMemo).empty(), L"out-of-range factor decline reason is visible");
 				Assert::AreEqual(expectedFills, counters->fills.load(), L"out-of-range factor never increments fills");
+			}
+		}
+	};
+}
+
+// ---- P-TD E4 (ptd-spec.md; owner 12-05: grain may deviate only by a small measured amount, bounded +/-10 %, shown
+// invisible at viewing distance). Kind (a): PRODUCTION GPU texture_restore on the test device (WARP; sweep 03 N8:
+// never the CPU model), APIs of c9a7edae8 only. RED at c9a7edae8: the grain-part gain gG is capped only by the user cap.
+namespace TextureRestorePtdE4Ns
+{
+	using namespace TextureRestoreTestsNs;
+	using VpvTestSupport::GrainGainProjection::Rect;
+	using VpvTestSupport::GrainGainProjection::GainEstimate;
+
+	// Owner 12-05 (ptd-spec.md E4 / DECISIONS): +/-10 % grain-gain bound.
+	constexpr double kOwnerGrainGainBound = 0.10;
+
+	TEST_CLASS(TextureRestorePtdE4GpuTests)
+	{
+	public:
+		TEST_METHOD(PtdE4_TextureRestoreGpuGrainGainWithinOwnerBoundAndInvisible)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			std::mt19937 rng(12051u);
+			// Tiles: pure grain (flat), grain over strong mid-band texture, grain over a defocused area (3 px blur).
+			const Image tex = Scene(kW, kH, rng, 14.0);
+			const Image defocused = Blur(tex, 3.0);
+			Image picture(kW, kH, 500.0);
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 80; x < kW; ++x)
+					picture.at(x, y) = x < 168 ? tex.at(x, y) : defocused.at(x, y);
+			}
+			const Rect tiles[3] = { { 16, 16, 64, 112 }, { 104, 16, 152, 112 }, { 192, 16, 240, 112 } };
+			const char* tileNames[3] = { "pure grain", "grain over mid-band texture", "grain over defocus" };
+			const double sigma = 2.0 * kCode8;   // 2 8-bit codes of white grain
+			// Peak-held reference frame with 2x the grain energy (spec) and 6x (the case that reaches the user cap 2.0).
+			for (double refEnergy : { 2.0, 6.0 })
+			{
+				TextureRestore::Module module;
+				Image prevIn, prevOut;
+				double corrIn = 0.0;
+				double corrOut = 0.0;
+				int pairs = 0;
+				double worstDev = 0.0;
+				int changedFrames = 0;
+				std::string worstText;
+				double minLoud = 1e9;
+				double maxBound = 0.0;
+				double maxOut = 0.0;
+				std::string boundText;
+				std::string outText;
+				for (int t = 0; t < 7; ++t)
+				{
+					const Image g = Grain(kW, kH, sigma, false, rng);
+					Image src;
+					if (t == 0)
+					{
+						Image gRef = g;
+						for (double& v : gRef.v)
+							v *= std::sqrt(refEnergy);
+						src = Quantised(Sum(picture, gRef));
+					}
+					else if (t < 6)
+					{
+						src = Quantised(Sum(picture, g));
+					}
+					else
+					{
+						src = Image(kW, kH, 400.0);   // flat after grainy: nothing to scale
+					}
+					pl_tex inTex = UploadLuma(gpu, src);
+					Assert::IsNotNull(inTex);
+					TextureRestore::Params p = Frame(12000 + static_cast<uint64_t>(t), TextureRestore::kCapMax);
+					p.sceneReader = &NoCutReader;
+					pl_frame out{};
+					const bool ok = module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out);
+					Assert::IsTrue(ok, Wide(module.LastError()).c_str());
+					const Image res = Download(gpu, out.planes[0].texture);
+					pl_tex_destroy(gpu, &inTex);
+					if (t == 6)
+					{
+						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4: a flat frame after grainy frames is output bit-exact");
+						continue;
+					}
+					if (t == 0)
+						continue;
+					// Engagement (fail closed): the stage really ran on this frame and changed the picture.
+					if (MaxAbsDiff(res, src) > 0.0)
+						++changedFrames;
+					for (int k = 0; k < 3; ++k)
+					{
+						const GainEstimate e = VpvTestSupport::GrainGainProjection::ProjectGrainGain(src, res, g, tiles[k]);
+						const double excess = std::fabs(e.gain - 1.0) - 3.0 * e.se;
+						char text[256];
+						snprintf(text, sizeof(text), "E4 TR ref energy x%.0f frame %d %s: grain gain %.4f (se %.4f)",
+							refEnergy, t, tileNames[k], e.gain, e.se);
+						Logger::WriteMessage(text);
+						if (excess > worstDev)
+						{
+							worstDev = excess;
+							worstText = text;
+						}
+					}
+					if (t > 1)
+					{
+						corrIn += VpvTestSupport::GrainGainProjection::Corr(src, picture, prevIn, picture, tiles[0]);
+						corrOut += VpvTestSupport::GrainGainProjection::Corr(res, picture, prevOut, picture, tiles[0]);
+						++pairs;
+					}
+					prevIn = src;
+					prevOut = res;
+
+					// Visibility of the output's grain change on the pure-grain tile, after vs source, both distances.
+					using namespace VpvTestSupport::GrainVisibility;
+					const Rect& r0 = tiles[0];
+					const int cw = r0.x1 - r0.x0;
+					const int chh = r0.y1 - r0.y0;
+					const std::vector<double> a = VpvTestSupport::GrainGainProjection::Crop(res, r0);
+					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, r0);
+					Image loud = src;
+					Image bound = src;
+					for (size_t i = 0; i < loud.v.size(); ++i)
+					{
+						loud.v[i] += 0.5 * g.v[i];
+						bound.v[i] += kOwnerGrainGainBound * g.v[i];
+					}
+					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, r0);
+					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, r0);
+					for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+					{
+						const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+						for (const auto& dd : dists)
+						{
+							const VisibilityResult vOut = PooledDeltaE(a, s0, cw, chh, tr, dd[0], dd[1]);
+							const VisibilityResult vLoud = PooledDeltaE(l0, s0, cw, chh, tr, dd[0], dd[1]);
+							const VisibilityResult vBound = PooledDeltaE(b0, s0, cw, chh, tr, dd[0], dd[1]);
+							char vt[256];
+							snprintf(vt, sizeof(vt), "E4 TR %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
+								TransferName(tr), dd[0], dd[1], t, vOut.p99, vBound.p99, vLoud.p99);
+							Logger::WriteMessage(vt);
+							if (vLoud.p99 < minLoud)
+								minLoud = vLoud.p99;
+							if (vBound.p99 > maxBound)
+							{
+								maxBound = vBound.p99;
+								boundText = vt;
+							}
+							if (vOut.p99 > maxOut)
+							{
+								maxOut = vOut.p99;
+								outText = vt;
+							}
+						}
+					}
+				}
+				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
+				Assert::IsTrue(changedFrames > 0, L"E4 engagement: texture_restore left every frame untouched");
+				corrIn /= (std::max)(pairs, 1);
+				corrOut /= (std::max)(pairs, 1);
+				const double nTile = static_cast<double>((tiles[0].x1 - tiles[0].x0) * (tiles[0].y1 - tiles[0].y0));
+				char ct[200];
+				snprintf(ct, sizeof(ct), "E4 TR ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
+				Logger::WriteMessage(ct);
+				// Lag-1: the output grain is not smoothed over time (3-sigma sampling bound of a correlation estimate, 1/sqrt(n)).
+				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nTile), Wide(ct).c_str());
+				if (!(minLoud >= VpvTestSupport::GrainVisibility::kOneJndDeltaEItp))
+					Assert::Fail(L"E4 visibility measurement is NON-DISCRIMINATING (1.5x grain below 1 JND): no pass claimed");
+				// The defect: grain amplitude after / source within the owner's +/-10 % (+ 3 se projection noise).
+				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, Wide("E4 grain gain outside +/-10 %: " + worstText).c_str());
+				// Owner rule: the bounded deviation is invisible (calibration: the +10 % bound itself; then the output).
+				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					Wide("E4: the owner +10% grain bound is visible: " + boundText).c_str());
+				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp, Wide("E4: output grain change visible: " + outText).c_str());
+				module.Release(gpu);
 			}
 		}
 	};

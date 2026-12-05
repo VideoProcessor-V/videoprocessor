@@ -4,6 +4,7 @@
 #include <VideoProcessor-Config/ConfigEditorWindow.h>
 #include <VP-V/modules/control/config/editor/VpvConfigEditorAccess.h>
 #include <VP-V/modules/control/config/editor/VpvConfigEditorState.h>
+#include <VP-V/modules/control/config/editor/VpvShortcutValidation.h>
 
 #include <ConfigEditorCore.h>
 #include <ConfigFile.h>
@@ -33,13 +34,6 @@ struct FixedShortcutField
     const char* label;
     const char* key;
     const char* defaultValue;
-};
-
-struct ShortcutIssue
-{
-    QString message;
-    QString field;
-    QString otherField; // the other side of a clash, marked too
 };
 
 namespace

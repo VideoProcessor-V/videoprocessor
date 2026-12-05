@@ -68,6 +68,32 @@ namespace CameraModel
 			return true;
 		}
 
+		// The fixed binomial pre-filter of the photometric refine (hypothesis R3-GRAIN, unverified): out = 16 x ([1 2 1] (x) [1 2 1] / 16) * in,
+		// edge-clamped, kept as the exact integer weight sum (at most 16 x 65535 < 2^24, so exact in float; no division, no rounding).
+		// Derivation: [1 2 1]/4 is the smallest binomial (Gaussian) smoother. On white grain, independent per pixel, a separable
+		// kernel cuts the variance by its squared-coefficient sum, (1 + 4 + 1) / 16 = 3/8 per axis, so the central-difference
+		// gradient noise falls with it, while a smooth structure's gradient is kept to first order (the kernel is symmetric and
+		// sums to one). Without it the strongest-gradient selection picks grain, which is independent between the two frames and
+		// carries no motion (errors in variables). No tuned constant: the kernel is the smallest binomial one.
+		// The GPU twin is CSPre (PhotometricRefineGpu.cpp kPreHlsl): the same integer sum, the same clamp.
+		template <typename Pix>
+		void BinomialFilter16(const Plane<Pix>& in, std::vector<float>& out)
+		{
+			out.resize(static_cast<size_t>(in.w) * in.h);
+			for (int y = 0; y < in.h; ++y)
+			{
+				const int ya = std::max(y - 1, 0), yb = std::min(y + 1, in.h - 1);
+				for (int x = 0; x < in.w; ++x)
+				{
+					const int xa = std::max(x - 1, 0), xb = std::min(x + 1, in.w - 1);
+					const uint32_t top = in.Code(xa, ya) + 2u * in.Code(x, ya) + in.Code(xb, ya);
+					const uint32_t mid = in.Code(xa, y) + 2u * in.Code(x, y) + in.Code(xb, y);
+					const uint32_t bot = in.Code(xa, yb) + 2u * in.Code(x, yb) + in.Code(xb, yb);
+					out[static_cast<size_t>(y) * in.w + x] = static_cast<float>(top + 2u * mid + bot);
+				}
+			}
+		}
+
 		// Gaussian elimination with partial pivoting on an n x n system (n <= 6), in place. False when singular relative
 		// to the matrix's own diagonal scale.
 		bool Solve(double a[6][6], double* b, int n, double* x)
@@ -138,6 +164,7 @@ namespace CameraModel
 		case RefineStatus::SkippedNoLuma: return "skipped: no luma pair";
 		case RefineStatus::SkippedFewPixels: return "skipped: too few gradient pixels";
 		case RefineStatus::SkippedModel: return "skipped: no usable model";
+		case RefineStatus::SkippedLate: return "skipped: the GPU refine was later than the pair period";
 		}
 		return "?";
 	}
@@ -168,6 +195,18 @@ namespace CameraModel
 			const double margin = std::max(0.0, o.borderLumaPx) * s;
 			const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
 			res.maskUsed = useMask;
+
+			// Pre-filtered planes (see BinomialFilter16): every gradient, template value and B sample below reads these, in units of
+			// 1/16 code, so their code scale is k / 16 (a power-of-two division, exact).
+			BinomialFilter16(A, self.m_fa);
+			BinomialFilter16(B, self.m_fb);
+			Plane<float> FA, FB;
+			FA.d = self.m_fa.data();
+			FA.w = w; FA.h = h;
+			FA.stride = w; FA.k = A.k / 16.0;
+			FB.d = self.m_fb.data();
+			FB.w = w; FB.h = h;
+			FB.stride = w; FB.k = B.k / 16.0;
 
 			// 1. Candidates: inlier-block pixels inside the picture with a gradient; counts per gradient-magnitude bin.
 			static const int kBins = 4096;   // quarter-code bins of |dx| + |dy| (8-bit-equivalent codes)
@@ -202,7 +241,7 @@ namespace CameraModel
 						if (mask.label[cell] != static_cast<uint8_t>(Label::Camera) || (mask.excluded && mask.excluded[cell]))
 							continue;
 					}
-					const double mag = CandidateGradientCodes(A.Code(i - 1, j), A.Code(i + 1, j), A.Code(i, j - 1), A.Code(i, j + 1), A.k);
+					const double mag = CandidateGradientCodes(FA.Code(i - 1, j), FA.Code(i + 1, j), FA.Code(i, j - 1), FA.Code(i, j + 1), FA.k);
 					if (!(mag >= o.minGradientCodes))
 						continue;
 					const int b = static_cast<int>(std::min(static_cast<double>(kBins - 1), mag * 4.0));
@@ -249,9 +288,9 @@ namespace CameraModel
 					}
 					X.push_back(s * (i + 0.5) - cx);
 					Y.push_back(s * (j + 0.5) - cy);
-					T.push_back(A.At(i, j));
-					GX.push_back((A.At(i + 1, j) - A.At(i - 1, j)) / (2.0 * s));   // codes per SOURCE px
-					GY.push_back((A.At(i, j + 1) - A.At(i, j - 1)) / (2.0 * s));
+					T.push_back(FA.At(i, j));
+					GX.push_back((FA.At(i + 1, j) - FA.At(i - 1, j)) / (2.0 * s));   // codes per SOURCE px
+					GY.push_back((FA.At(i, j + 1) - FA.At(i, j - 1)) / (2.0 * s));
 				}
 			const size_t n = X.size();
 			res.pixels = static_cast<uint32_t>(n);
@@ -281,7 +320,7 @@ namespace CameraModel
 					double qx = 0, qy = 0, iv = 0;
 					Apply(p, X[k], Y[k], &qx, &qy);
 					const double u = (qx + cx) / s - 0.5, v = (qy + cy) / s - 0.5;
-					const bool ok = bicubic ? SampleBicubic(B, u, v, &iv) : SampleBilinear(B, u, v, &iv);
+					const bool ok = bicubic ? SampleBicubic(FB, u, v, &iv) : SampleBilinear(FB, u, v, &iv);
 					OK[k] = ok ? 1 : 0;
 					R[k] = ok ? gain * T[k] + offset - iv : 0.0;
 					if (ok)

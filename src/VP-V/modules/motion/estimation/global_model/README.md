@@ -346,16 +346,27 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   input model's on the same pixels by `minImprovement` (1e-6 relative); also on a correction above `maxCorrectionLumaPx`
   (1 engine px, the sub-pixel basin), gain outside [0.5, 2], or a degenerate system. The status says which
   (`RefineStatusText`).
-- Counters (`PhotometricRefiner::Counters()`): refined / fell back / skipped no luma / skipped other. They are the
-  visible R3 status lines once wired (not wired yet: the fit worker holds no luma; the camfix integration plumbs the
-  producer's luma pair to the worker and adds the status line).
+- Counters (`PhotometricRefiner::Counters()`): refined / fell back / skipped no luma / skipped other. They feed the
+  link's `FitCounters` (one counter per `PhotometricOutcome`, `SkippedLate` included) and the status line "camera photometric
+  refine (path): ..." (path: cpu reference / gpu / gpu late / cpu fallback), plus "camera photometric refine GPU: <adapter>; N
+  pairs skipped late" and the Fallbacks decisions `camera.photometric.not_running`, `.gpu_failed`, `.gpu_late`.
 - Determinism: single thread, fixed order, double accumulation, no clocks; the scratch buffers are cost only. Byte-equal
   repeat runs are a test.
+- Grain pre-filter (switch-free, hypothesis R3-GRAIN, unverified): both luma planes are smoothed once per call with the fixed
+  binomial 3x3 kernel ([1 2 1]/4 on each axis, edge-clamped) before anything is differentiated. The candidate gradient magnitudes,
+  the template values and gradients (GX / GY) come from the filtered A, and the residual loop samples the filtered B (bilinear
+  and bicubic). [1 2 1]/4 is the smallest binomial (Gaussian) smoother; on white grain it cuts the gradient-noise variance by
+  the squared-coefficient sum, 3/8 per axis, while a smooth structure's gradient is kept to first order; no tuned constant.
+  Reason: in heavy grain the strongest raw gradients are grain, independent between the two frames, so the selected pixels
+  carry no motion (errors in variables). The filter keeps the exact integer weight sum (16 x the filtered code, exact in
+  float; code scale k / 16), so CPU (`BinomialFilter16`) and GPU (`CSPre`, `kPreHlsl`, run first in `Submit`) are bit-equal.
+  `minGradientCodes`, `targetPixels`, Huber, the verdict and every status rule are unchanged.
 - Cost (CPU, laptop, `PhotometricRefineTests::CostLine`, median of 5): see the TRX `cost ...` lines; recorded in the
   commit and the lane hand-back.
 - GPU form (doc 103 s5 R3-GPU stage 1; doc 91 section D and its line 99 apply as stated above, nothing new decided here):
   `PhotometricRefinerGpu` (`PhotometricRefineGpu.h/.cpp`, kernels in `PhotometricRefineGpuShaders.inl`) runs the same
-  algorithm as D3D11 cs_5_0 compute on the producer worker's own device (`MotionAheadProducer.cpp` CreateDevice): candidate
+  algorithm as D3D11 cs_5_0 compute on the camera fit thread's own D3D11 device, made on the RENDER adapter by LUID (`link/CameraFitWorker.cpp`
+  CreateWorkerD3d11Device; H2, 2026-11-28; before, a private device on the default adapter): candidate
   pass + 4096-bin gradient histogram, threshold bin with raster-order ties via a row prefix, then per Gauss-Newton pass the
   residuals, an exact radix-select median of |r| (the GPU Upper-median twin; its factor is `VP_MAD_TO_SIGMA` from `core/RobustStatsShaders.h` `kMadToSigmaHlsl`, prepended to the source by the host: compiled DXBC of all 12 kernels byte-identical to the former inline literal, checked with D3DCompile 2026-11-15), the Huber normal equations as a fixed-order tree reduction and a
   one-thread solve / inverse-compositional update, the verification sums last. All passes are dispatched up front (passes
@@ -367,8 +378,10 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   (device: `VP_TEST_ADAPTER` substring, else WARP; a named adapter that is absent fails). Input is one interface
   (`RefineLumaInput`); stage 1 has the CPU-upload path only (`RefineUploadInput`: the `HalfLuma8` / quarter 8-bit buffer,
   or full-resolution 10-bit codes from `AnalysisLumaSource` as R16, codeScale 255/1023); the twin / fence inputs are a
-  later swap behind it. Limits: luma at most 8191 x 2304 (else `SkippedNoLuma` with `LastError`). Not wired: no setting,
-  no status line. Cost at Q / H / F for 1080 and 4K: `GpuCostLine` (opt-in `VP_R3_GPU_COST=1`, run under GPU-QUIET).
+  later swap behind it. Limits: luma at most 8191 x 2304 (else `SkippedNoLuma` with `LastError`). Wired on the camera fit thread
+  (`link/CameraFitWorker.cpp`): one job in flight at most (a pair arriving while it runs is skipped, `SkippedLate`), the collect
+  bounded by what is left of the pair period (pair period - 2 x the fit's time so far; R-H2), status lines as above; no named
+  resolution setting yet (open). Cost at Q / H / F for 1080 and 4K: `GpuCostLine` (opt-in `VP_R3_GPU_COST=1`, run under GPU-QUIET).
 
 INPUT SCAN (rules 24/25). Read before writing: `PixelResidualReference.h/.cpp` (per-block residual shares from float luma
 under a frozen shader-mirror spec; measures, never refines: extended would disturb that spec, so a new unit), `GlobalModelFit.h`
@@ -413,16 +426,17 @@ All numbers in this section were measured on the old tip f0322d84a; the re-seate
 24p +0.07 -> +0.03) but make the slow pans worse (120 px/s 59.94p +0.036 -> +0.464, 24p -0.475 -> -0.609). The quantised NVOF flow
 (0.25 engine px) is biased at slow speeds either way; the hints change the bias at fast speeds. The hints are OFF by default
 for the CAMERA fit only (owner 2026-11-12 04:52: "camera hints OFF by default until R3 lands and is re-tested"; doc 91 A/H; register 115 #40).
-Interim ruling (coordinator, delegated, 2026-11-21; the owner confirms): there are two settings, `HintConsumer::Camera` (default off)
-and `HintConsumer::Other` = everyday (default on, because off everywhere worsened the slow pans). The NVOF pair stream is computed once
-and SHARED by every consumer (rule 21), so the hint state is per STREAM, not per consumer: while the camera fit is active (consumes the
-stream) the camera setting governs ALL pairs, de-judder, interpolation and every reuse consumer included (they get hints-off pairs
-too); while it is inactive the everyday setting governs. With the camera default OFF, everyday viewing keeps hints ON (as before
-camfix); turning the camera on moves the whole stream to hints off (audit 55ec5b497 MUST 1; owner choice pending before the camera
-default flip: (i) stream hints-off while the camera is on, as built, (ii) hints kept on, (iii) a second camera-only NVOF session).
-The diagnostic opt-in `VP_NVOF_TEMPORAL_HINTS=1` turns the camera setting on. Ctrl+I's "nvof temporal hints" entry names the state
-in force on the stream (`Producer::HintsInForce`) and why ("ON/OFF for the whole shared pair stream: camera fit active / inactive")
-whenever it is not today's everyday state. Both the scheduled and the on-demand pair decide through `Producer::HintsApply`, so the
+Owner decision P-NVOF-SPLIT (2026-12-05; supersedes the 2026-11-21 interim ruling "one shared stream, the camera setting governs all
+consumers", audit 55ec5b497 MUST 1): there are two settings, `HintConsumer::Camera` (default off) and `HintConsumer::Other` = everyday
+(default on, because off everywhere worsened the slow pans: R1 +0.036 -> +0.464 px) and two streams made from the same two luma
+textures. The SHARED stream (de-judder, interpolation, statistics, every reuse consumer) is governed by the everyday setting ALWAYS,
+also while the camera fit is on. The camera fit's pairs run in their OWN second NVOF session (`SessionKind::Camera`), unhinted unless the
+camera setting is on, opened only while the camera fit consumes pairs and closed when it stops; the fit reads only that camera pair
+(`CameraFlowOf`), never the shared one. A second session that cannot open is visible (`CameraSession() == Failed`, Ctrl+I entry
+"nvof camera session", the camera fit gated); the shared stream stays hinted. The diagnostic opt-in `VP_NVOF_TEMPORAL_HINTS=1` turns
+the camera setting on (the camera stream hinted). Ctrl+I's "nvof temporal hints" entry names the shared stream's state
+(`Producer::HintsInForce`) and the camera stream's state (own session: unhinted / hinted by the diagnostic / unavailable) whenever it
+is not today's everyday state. Both the scheduled and the on-demand pair decide through `Producer::HintsApply(stream, chain)`, so the
 shown state is the real one. R3 (pixel-domain refinement) is the fix for all rows; its acceptance table measures hints ON and OFF
 on every speed row (120 / 480 px/s, 24p / 59.94p, 1080 / 4K, >= 3 ABAB repeats) and the hint default is picked from that table.
 - Cost line (NVOF engine ms per pair, hints on -> off, one run each, noisy): 1080 24p 9.78 -> 5.98; 1080 59.94p 5.58 -> 5.39;
@@ -461,7 +475,7 @@ EPE spread) or +2 pts <0.25 px share), PASS-FLOOR (no headroom, non-inferior), N
 
 | Knob | Kind | Values | Default | Effect | Visible |
 |---|---|---|---|---|---|
-| `VP_NVOF_TEMPORAL_HINTS` (R1) | process env, read by `MotionAhead::Producer` | 1 / unset | unset (camera setting: hints off; everyday setting: on. One shared stream: while the camera fit is active its setting governs ALL pairs) | 1 (exactly) turns the camera setting on, so the shared stream runs hinted while the camera fit is active, a diagnostic opt-in | Ctrl+I fallback entry "nvof temporal hints" (the state in force on the stream and why, plus both settings) in every state but today's everyday one (`FallbackCatalog::NvofTemporalHints`) |
+| `VP_NVOF_TEMPORAL_HINTS` (R1) | process env, read by `MotionAhead::Producer` | 1 / unset | unset (camera setting: hints off; everyday setting: on. P-NVOF-SPLIT: the shared stream follows the everyday setting always; the camera fit has its own session and stream) | 1 (exactly) turns the camera setting on, so the camera fit's own stream runs hinted, a diagnostic opt-in | Ctrl+I fallback entry "nvof temporal hints" (the shared stream's state and the camera stream's state, plus both settings) in every state but today's everyday one (`FallbackCatalog::NvofTemporalHints`) |
 | `PairInput::quantumPx` (R2) | internal field | >= 0 source px | 0 (no NVOF field); set by `AheadFlow` and `FieldCopy` | quantum floor + competitor separation | the record's ambiguity / precision in the camera status |
 | `VP_TEST_CAMERA_ACCURACY_D0` (R8) | test env | 0 / 1 | unset | adds the d = 0 variants, the extra 480 px/s rows (29.97p too) and the acceptance table | report only |
 | `VP_TEST_CAMERA_ACCURACY_REPEATS` (R8) | test env | >= 1 | 1 | interleaved ABAB runs of off / d0; 3 or more are needed for a verdict (fewer = INCONCLUSIVE) | report only |

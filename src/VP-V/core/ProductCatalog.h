@@ -151,8 +151,10 @@ inline const std::vector<ProductRow>& ProductRows()
         // (a placeholder publishes "absent"), so every consumer's read path finds them absent and takes its classical form visibly.
         { kP7gCameraGuide, "motion/estimation/global_model", kExpectedCameraUnit, "camera guide (camera worker)" },
         { kCodingEvidence, "input/source_analysis/regions", kExpectedCodingEvidenceUnit, "CPU per-tile owner fill (CodingEvidence.cpp); GPU fused pass reserved" },
-        { kQualityPattern, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit, "reserved (lane CPU job)" },
-        { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit, "reserved (lane CPU job)" },
+        { kQualityPattern, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
+          "lane CPU job (quality_pattern/QualityPatternProducer)" },
+        { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
+          "lane CPU job (quality_pattern/QualityPatternProducer)" },
         { kRefinedField, "motion/estimation/refine", kExpectedFieldRefineUnit, "reserved (field refine pass after P3)" },
         { kTdAnchorRefs, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
         { kTdDelta, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
@@ -349,15 +351,17 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(16, "light-level users", "VP-V/modules/repair", PathwayUnit::Repair, 50,
                             { kP12LightLevel, kP11RegionBlockStats }, own, "product.light_level"));
         // Scaling
+        // The P13 read (render-time source pl_frame, CflModule::Apply) is re-declared with its flag when the module gets a renderer
+        // call site: CflModule has no production caller today (P6-CATALOG, SCO-S-1; the row is in UnwiredConsumers()).
         r.push_back(MakeRow(11, "chroma from luma", "VP-V/modules/scaling/chroma_upscale", PathwayUnit::Scaling, 10,
-                            { kP10GrainSplit, kP10cGrainSplitChroma, kP13SourceRing }, lower, "product.chroma_cfl", false,
+                            { kP10GrainSplit, kP10cGrainSplitChroma }, lower, "product.chroma_cfl", false,
                             { kSourceGeometry }));
-        // Row 3 declares only what the module reads today (X8): no skeleton Acquire of P4, P10 or P11 exists in
-        // scaling/output. P4 is not read at all; P10 N and P11 S0/S4 reach the grain pass only through
-        // AdaptiveDownscaleStage::Host::grainSource, which no host supplies yet (the private Laplacian runs, visibly).
-        // The P10 / P11 reads are declared again with the module's own Acquire wiring (REBASE-ON-CA, C5+A).
+        // Row 3 declares what the module reads today (X8): the grain level P10g, acquired through the skeleton
+        // (AdaptiveDownscaleStage.cpp: host.acquire or the frame memo, AcquireForm::Gpu) and fed to the blend through SetGrainLevel;
+        // no private Laplacian pass runs (AdaptiveDownscale.cpp G9). When P10g is absent the module uses the configured grain_floor,
+        // visible through the existing upscale / downscale fallback. P4, P10 N and P11 S0/S4 are not read.
         r.push_back(MakeRow(3, "adaptive downscale (grain map)", "VP-V/modules/scaling/output/AdaptiveDownscale",
-                            PathwayUnit::Scaling, 20, {}, own,
+                            PathwayUnit::Scaling, 20, { kP10gGrainLevel }, own,
                             "product.adaptive_downscale", false, { kSourceIdentity, kSourceGeometry }));
         // Drive and output
         r.push_back(MakeRow(5, "LED look-ahead", "VP-V/modules/drive/led_measure", PathwayUnit::Drive, 10, { kP4SourceStats },
@@ -429,7 +433,8 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(31, "temporal detail (focus map)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 24,
                             { kFocusMap }, own, "product.focus_map"));
         r.back().family = "temporal detail";
-        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch, listed in UnwiredConsumers until then).
+        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch).
+        // Rows 32 and 33 (TD luma / chroma) are read by the FP4 host unit (shadow, face_detect on).
         r.push_back(MakeRow(32, "temporal detail luma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 25,
                             { kFaceMask }, own, "product.face_mask"));
         r.back().family = "temporal detail";
@@ -639,6 +644,13 @@ inline const std::vector<ProductFlag>& ProductFlags()
           "actual input = the FrameQuality view of the P5 monitor tiles (modules/input/source_analysis/identity/FrameQuality.h); P5 stays the declared monitor snapshot" },
         { kQualityPatternCausal, kP5MonitorTiles, FlagKind::ViewIsActual, "C9b",
           "actual input = the FrameQuality view of the P5 monitor tiles (modules/input/source_analysis/identity/FrameQuality.h); P5 stays the declared monitor snapshot" },
+        // FP3: the producer reads P16 through the per-frame CPU summary (CodingEvidence::SummaryRegistry), not through the lane slot bytes.
+        { kQualityPattern, kCodingEvidence, FlagKind::ViewIsActual, "C9b",
+          "actual input = the per-frame CPU summary of the fused P16 grids (modules/input/source_analysis/regions/CodingEvidence.h SummaryRegistry, "
+          "read back by CodingEvidenceSummaryReadback.h); the declaration keeps the P16 pins so the grids exist for frames N .. N + 2" },
+        { kQualityPatternCausal, kCodingEvidence, FlagKind::ViewIsActual, "C9b",
+          "actual input = the per-frame CPU summary of the fused P16 grids (modules/input/source_analysis/regions/CodingEvidence.h SummaryRegistry, "
+          "read back by CodingEvidenceSummaryReadback.h); the declaration keeps the P16 pin so the grid exists for frame N" },
         // D3: P7 reads P2 through IVectorEngine::FlowOf (pair id recorded) and declares only P4 (by design).
         { kP7CameraFit, kP2VectorPair, FlagKind::ExternalView, "C3",
         	"external view: P2 via FlowOf (modules/motion/estimation/global_model/link/CameraExtension.cpp ahead fit); pair id recorded, not a declared input" },
@@ -647,6 +659,12 @@ inline const std::vector<ProductFlag>& ProductFlags()
         // flagged external view. P8 has no private field copy any more.
         { kP8CameraLabels, kP2VectorPair, FlagKind::ExternalView, "C3",
         	"behind the declared p7f_camera_fit_field (P7's fit field, same stamp): the P2 pair via FlowOf (ahead fit) or the optical-flow seed via SeedFieldOf (bridge); never P3" },
+        // P-CAMERA-ACQUIRE: P3's ahead seed takes the P2 pair as a hand-off, not an Acquire: the engine's P2View is passed to the matcher
+        // (MotionWarp::SetExternalFlow) and uploaded into the optical-flow textures (OpticalFlowSearch, matcher/DejudderWarp.cpp). The
+        // declaration is right (P3 runs after P2) and stays. P3 DECLARES P2, so this is not ExternalView ("not declared"): the declared
+        // input is read through another view (the hand-off), which is ViewIsActual.
+        { kP3AnalysisField, kP2VectorPair, FlagKind::ViewIsActual, "C3",
+        	"actual input is a view: P2 pair handed to the matcher (MotionWarp::SetExternalFlow, uploaded in OpticalFlowSearch, matcher/DejudderWarp.cpp); declared, read outside Acquire" },
     };
     return flags;
 }
@@ -668,9 +686,6 @@ inline const std::vector<ConsumerFlag>& ConsumerFlags()
           "pixel evidence = the SourceFrameTap view (modules/input/source_analysis/identity/chain/ChainEstimator.cpp UpdateTap)" },
         { uint16_t(kCatalogConsumerIdBase + 8), kP4SourceStats, FlagKind::ViewIsActual, "D8",
           "APL / cut / fade fed from P4 via SourceResolutionMonitor (input/source_analysis/identity/SourceIdPipeline.h sample.apl / sample.cut)" },
-        // Chroma from luma reads the source frame's planes as the render-time pl_frame of the same frame (a view of P13's data).
-        { uint16_t(kCatalogConsumerIdBase + 11), kP13SourceRing, FlagKind::ViewIsActual, "C9b",
-          "render-time source pl_frame (scaling/chroma_upscale/ChromaCflGpu.cpp CflModule::Apply)" },
         // The debander declares P3 and reads the live matcher field at render through its Params (a view of P3's data).
         { uint16_t(kCatalogConsumerIdBase + 2), kP3AnalysisField, FlagKind::ViewIsActual, "C9b",
           "live matcher field read at render (repair/deband/VpDebander.cpp Params.field / grainError, filled by segments/EntrancePlanner.inl LiveFieldInto)" },
@@ -718,7 +733,8 @@ inline const ConsumerFlag* ConsumerFlagOf(uint16_t consumerId, ProductId input)
 }
 
 // Consumer rows with no renderer call site today (AUDIT-R2 F1; doc 91 G correction): every declared read is "not read" until the
-// row is wired. The temporal-detail family: the module row, its vector-demand and camera rows and the engine / read-path rows.
+// row is wired. The temporal-detail family: the module row and the engine / read-path rows (FP4 wired the vector-demand row, the camera
+// row and the face-mask rows through the host unit: repair/temporal_detail/host/TdHostConnection; the picture pass is not connected).
 struct UnwiredConsumer {
     uint16_t consumerId;
     const char* item;
@@ -728,17 +744,17 @@ struct UnwiredConsumer {
 inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
 {
     static const std::vector<UnwiredConsumer> rows = {
-        { uint16_t(kCatalogConsumerIdBase + 10), "TD", "no renderer call site" },
-        { uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::TemporalDetail)), "TD", "no renderer call site" },
-        { uint16_t(CameraLink::kCameraConsumerIdBase + int(CameraLink::CameraConsumer::TemporalDetail)), "TD", "no renderer call site" },
-        { uint16_t(kCatalogConsumerIdBase + 24), "TD", "no renderer call site (engine reserved)" },
-        { uint16_t(kCatalogConsumerIdBase + 25), "TD", "no renderer call site (engine reserved)" },
+        { uint16_t(kCatalogConsumerIdBase + 10), "TD", "no renderer call site (the picture pass reads these; not connected)" },
+        { uint16_t(kCatalogConsumerIdBase + 24), "TD", "no renderer call site (engine reserved; picture pass not connected)" },
+        { uint16_t(kCatalogConsumerIdBase + 25), "TD", "no renderer call site (engine reserved; picture pass not connected)" },
         { uint16_t(kCatalogConsumerIdBase + 26), "TD", "no renderer call site" },
         // L-FOCUS: the temporal-detail focus read path (row 31) is DECLARED ONLY. Wiring waits for the owner's focus rule review.
-        { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule", "no renderer call site (declared read path only)" },
+        // P6-CATALOG (SCO-S-1): the chroma modules are placeholders (scaling/chroma_upscale: CflModule, BasicChroma); nothing in the renderer calls them.
+        { uint16_t(kCatalogConsumerIdBase + 11), "chroma from luma", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
+        { uint16_t(kCatalogConsumerIdBase + 21), "chroma upscale (TD read path)", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
+        { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule",
+          "no renderer call site (declared read path only; the focus read is wired in shadow, the rule applies at the picture pass)" },
         // FACE-C: declared face.mask readers (rows 32-36), each wired later behind its own switch.
-        { uint16_t(kCatalogConsumerIdBase + 32), "TD face (luma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
-        { uint16_t(kCatalogConsumerIdBase + 33), "TD face (chroma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
         { uint16_t(kCatalogConsumerIdBase + 34), "scaler face", "no renderer call site (declared read path only)" },
         { uint16_t(kCatalogConsumerIdBase + 35), "sharpening face", "no renderer call site (declared read path only)" },
         { uint16_t(kCatalogConsumerIdBase + 36), "dither face", "no renderer call site (declared read path only)" },

@@ -11,8 +11,10 @@
 // C++14 only.
 
 #include <VP-V/modules/input/source_analysis/SceneDetector12.h>
+#include <VP-V/modules/input/source_analysis/events/shared/BillSceneFromU7.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace Vpv
@@ -25,5 +27,18 @@ namespace Vpv
 		bool sourceMonitorDvLogged = false;
 		SceneDetector12 sceneDetector12;
 		bool sceneDetectorSentinelArmed = false;
+		// P6-CUTLAW: the VP-V pathway's scene seam follows U7 (BillSceneFromU7); Bill's analysis is not run there.
+		BillSceneU7State billSceneU7;
+		uint64_t billSceneGeneration = 0;
+		bool billSceneGenerationSet = false;
+		uint64_t billSceneUnansweredRun = 0;   // consecutive frames U7 could not answer (the 1 s persistence bar)
+		// Read by the UI thread (the "scene cuts" status line); published by the seam after each frame.
+		std::atomic<uint64_t> statusU7Cuts{ 0 };
+		std::atomic<uint64_t> statusUnanswered{ 0 };
+		std::atomic<bool> statusSeen{ false };
+		// P6-CUTLAW (prod): the raising U7 demand this seam declared (OutputSegments EnsureDemand pattern); droppable with its helpers.
+		bool billSceneDemandActive = false;
+		const void* billSceneDemandHost = nullptr;
+		uint64_t billSceneDemandErasures = 0;
 	};
 }

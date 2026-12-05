@@ -68,18 +68,54 @@ def _in_runtime_cpuid_noinline(text: str, pos: int) -> bool:
     return False
 
 
+AVX_MACROS = r"__AVX(?:2|512\w*)?__"
+_DEFINED_AVX = r"defined\s*(?:\(\s*" + AVX_MACROS + r"\s*\)|\s+" + AVX_MACROS + r"\b)"
+_POSITIVE_TERM = re.compile(r"^\(?\s*" + _DEFINED_AVX + r"\s*\)?$")
+_NEGATED_EXPR = re.compile(r"^\(?\s*!\s*" + _DEFINED_AVX + r"\s*\)?$")
+_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b([^\n]*)", flags=re.M)
+
+
+def _implies_avx(kind: str, expr: str) -> bool:
+    """True when the branch condition being TRUE implies an AVX build (conservative: `||` never does)."""
+    expr = expr.strip()
+    if kind == "ifdef":
+        return re.fullmatch(AVX_MACROS, expr) is not None
+    if kind == "ifndef" or "||" in expr:
+        return False
+    return any(_POSITIVE_TERM.match(term.strip()) for term in expr.split("&&"))
+
+
+def _false_implies_avx(kind: str, expr: str) -> bool:
+    """True when the branch condition being FALSE implies an AVX build (`!defined(__AVX__)`, `#ifndef __AVX__`)."""
+    expr = expr.strip()
+    if kind == "ifndef":
+        return re.fullmatch(AVX_MACROS, expr) is not None
+    if kind in ("if", "elif"):
+        return _NEGATED_EXPR.match(expr) is not None
+    return False
+
+
 def _has_avx_guard(text: str, pos: int) -> bool:
-    before = text[:pos]
-    depth = 0
-    for m in re.finditer(r"^\s*#\s*(if\b[^\n]*|ifdef\b[^\n]*|ifndef\b[^\n]*|endif\b)", before, flags=re.M):
-        tok = m.group(1)
-        if tok.startswith("endif"):
-            depth = max(0, depth - 1)
-        elif "__AVX__" in tok and not tok.startswith("ifndef"):
-            depth += 1
-        elif depth > 0:
-            depth += 1
-    return depth > 0 or _in_runtime_cpuid_noinline(text, pos)
+    """True when `pos` lies in a preprocessor branch that can only be compiled for AVX, or in a runtime-gated helper.
+
+    Each open #if level is a frame: whether its current branch is guarded, and whether reaching a later #elif/#else
+    already implies AVX (a previous condition was `!defined(__AVX__)`). Any guarded frame on the stack guards pos."""
+    stack: list[dict] = []
+    for m in _DIRECTIVE.finditer(text[:pos]):
+        kind, expr = m.group(1), m.group(2)
+        if kind in ("if", "ifdef", "ifndef"):
+            stack.append({"guarded": _implies_avx(kind, expr), "rest_avx": _false_implies_avx(kind, expr)})
+        elif not stack:
+            continue
+        elif kind == "elif":
+            frame = stack[-1]
+            frame["guarded"] = frame["rest_avx"] or _implies_avx(kind, expr)
+            frame["rest_avx"] = frame["rest_avx"] or _false_implies_avx(kind, expr)
+        elif kind == "else":
+            stack[-1]["guarded"] = stack[-1]["rest_avx"]
+        else:
+            stack.pop()
+    return any(f["guarded"] for f in stack) or _in_runtime_cpuid_noinline(text, pos)
 
 
 def check_props_file(path: Path) -> list[str]:
@@ -240,6 +276,70 @@ class VpvAvx2BoundaryTests(unittest.TestCase):
             violations = check_source_file(bad)
             self.assertEqual(len(violations), 1, violations)
             self.assertIn("without #if defined(__AVX__) guard", violations[0])
+
+    # S07 P2: the guard tracker must know the polarity of each #if/#elif/#else branch, not just "__AVX__ appears".
+    def _violations(self, body: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Shape.cpp"
+            src.write_text("#include <immintrin.h>\n" + body, encoding="utf-8")
+            return check_source_file(src)
+
+    AVX1_CALL = "__m256 g(__m256 a, __m256 b) { return _mm256_add_ps(a, b); }\n"
+
+    def test_negated_avx_if_is_not_a_guard(self):
+        # `#if !defined(__AVX__)` is the NON-AVX branch: AVX code inside it runs on CPUs without AVX.
+        for cond in ("#if !defined(__AVX__)\n", "#if !defined __AVX__\n", "#if ! defined( __AVX__ )\n", "#ifndef __AVX__\n"):
+            with self.subTest(cond=cond):
+                v = self._violations(cond + self.AVX1_CALL + "#endif\n")
+                self.assertEqual(len(v), 1, v)
+                self.assertIn("without #if defined(__AVX__) guard", v[0])
+
+    def test_else_of_negated_avx_if_is_a_guard(self):
+        for cond in ("#if !defined(__AVX__)\n", "#ifndef __AVX__\n"):
+            with self.subTest(cond=cond):
+                body = cond + "float g(float a, float b) { return a + b; }\n#else\n" + self.AVX1_CALL + "#endif\n"
+                self.assertEqual(self._violations(body), [])
+
+    def test_else_of_positive_avx_if_is_not_a_guard(self):
+        # The #else of `#if defined(__AVX__)` is exactly the code that runs WITHOUT AVX.
+        for cond in ("#if defined(__AVX__)\n", "#ifdef __AVX__\n"):
+            with self.subTest(cond=cond):
+                body = cond + "int x;\n#else\n" + self.AVX1_CALL + "#endif\n"
+                v = self._violations(body)
+                self.assertEqual(len(v), 1, v)
+                self.assertIn("without #if defined(__AVX__) guard", v[0])
+
+    def test_elif_defined_avx2_is_a_guard(self):
+        body = "#if defined(VP_SCALAR_ONLY)\nint x;\n#elif defined(__AVX2__)\n" + self.AVX1_CALL + "#endif\n"
+        self.assertEqual(self._violations(body), [])
+
+    def test_elif_after_positive_avx_if_is_not_a_guard(self):
+        body = "#if defined(__AVX2__)\nint x;\n#elif defined(VP_OTHER)\n" + self.AVX1_CALL + "#endif\n"
+        v = self._violations(body)
+        self.assertEqual(len(v), 1, v)
+        self.assertIn("without #if defined(__AVX__) guard", v[0])
+
+    def test_elif_after_negated_avx_if_is_a_guard(self):
+        # Reaching the #elif means `!defined(__AVX__)` was false, so AVX is defined there.
+        body = "#if !defined(__AVX__)\nint x;\n#elif defined(VP_WIDE)\n" + self.AVX1_CALL + "#endif\n"
+        self.assertEqual(self._violations(body), [])
+
+    def test_nested_unrelated_if_inside_guard_stays_guarded_and_code_after_endif_is_not(self):
+        inside = "#if defined(__AVX__)\n#if defined(VP_FAST)\n" + self.AVX1_CALL + "#endif\n#endif\n"
+        self.assertEqual(self._violations(inside), [])
+        after = "#if defined(__AVX__)\nint x;\n#endif\n" + self.AVX1_CALL
+        v = self._violations(after)
+        self.assertEqual(len(v), 1, v)
+
+    def test_or_with_non_avx_condition_is_not_a_guard(self):
+        # `defined(__AVX__) || defined(X)` is true on a non-AVX build that defines X.
+        body = "#if defined(__AVX__) || defined(VP_FORCE)\n" + self.AVX1_CALL + "#endif\n"
+        v = self._violations(body)
+        self.assertEqual(len(v), 1, v)
+
+    def test_and_with_avx_condition_is_a_guard(self):
+        body = "#if defined(__AVX__) && defined(VP_FAST)\n" + self.AVX1_CALL + "#endif\n"
+        self.assertEqual(self._violations(body), [])
 
     def test_negative_control_props_avx2_and_missing_source_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

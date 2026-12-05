@@ -32,6 +32,7 @@
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -123,11 +124,24 @@ namespace Vpv
 			return LoadDefaultEffective(config, nullptr);
 		}
 
-		inline Settings Parse(const ConfigFile& config)
+		using SectionValues = std::map<std::string, std::string>;
+
+		// The [vpv.skeleton] keys from the section's own map (null = no section). Keys are looked up exactly as
+		// ConfigFile::TryGetString does (NormalizeName); the pathway keys of other sections are the caller's (Parse).
+		inline Settings ParseSection(const SectionValues* sectionValues)
 		{
 			Settings s;
+			auto tryGet = [sectionValues](const char* key, std::string& out) -> bool {
+				if (!sectionValues)
+					return false;
+				const auto it = sectionValues->find(ConfigFile::NormalizeName(key));
+				if (it == sectionValues->end())
+					return false;
+				out = it->second;
+				return true;
+			};
 			// W23-CFG-H2: surface unknown keys in [vpv.skeleton] visibly via laneProblems (never silently ignored).
-			if (const auto* sectionValues = config.GetSectionValues(kSection))
+			if (sectionValues)
 			{
 				static const char* const kKnownKeys[] = {
 					"analysis_lane", "analysis_lane_chunk_us", "analysis_lane_deterministic",
@@ -148,14 +162,14 @@ namespace Vpv
 			for (const char* key : kLaneKeys)
 			{
 				std::string raw;
-				if (!config.TryGetString(kSection, key, raw))
+				if (!tryGet(key, raw))
 					continue;
 				const std::string value = ConfigFile::NormalizeName(raw);
 				if (!s.lane.Parse(key, value.c_str()))
 					s.laneProblems.push_back(std::string(key) + " '" + raw + "' is not valid; kept at its default");
 			}
 			std::string raw;
-			if (config.TryGetString(kSection, "skeleton_gpu_gap", raw))
+			if (tryGet("skeleton_gpu_gap", raw))
 			{
 				const std::string value = ConfigFile::NormalizeName(raw);
 				if (value == "off")
@@ -165,7 +179,7 @@ namespace Vpv
 				else
 					s.laneProblems.push_back("skeleton_gpu_gap '" + raw + "' is not valid (off|after_render); kept off");
 			}
-			if (config.TryGetString(kSection, "grain_split_storage", raw))
+			if (tryGet("grain_split_storage", raw))
 			{
 				const std::string value = ConfigFile::NormalizeName(raw);
 				if (value == "full")
@@ -175,7 +189,7 @@ namespace Vpv
 				else
 					s.laneProblems.push_back("grain_split_storage '" + raw + "' is not valid (full|compact); kept compact");
 			}
-			if (config.TryGetString(kSection, "lane_tap_source", raw))
+			if (tryGet("lane_tap_source", raw))
 			{
 				const std::string value = ConfigFile::NormalizeName(raw);
 				if (value == "auto")
@@ -185,7 +199,7 @@ namespace Vpv
 				else
 					s.laneProblems.push_back("lane_tap_source '" + raw + "' is not valid (auto|cpu); kept auto");
 			}
-			if (config.TryGetString(kSection, "face_detect", raw))
+			if (tryGet("face_detect", raw))
 			{
 				const std::string value = ConfigFile::NormalizeName(raw);
 				if (value == "off")
@@ -196,7 +210,7 @@ namespace Vpv
 					s.laneProblems.push_back("face_detect '" + raw + "' is not valid (off|on); kept off");
 			}
 			std::string camera;
-			if (config.TryGetString(kSection, "camera_link", camera))
+			if (tryGet("camera_link", camera))
 			{
 				const std::string value = ConfigFile::NormalizeName(camera);
 				if (value == "off")
@@ -206,6 +220,12 @@ namespace Vpv
 				else
 					s.cameraProblems.push_back("camera_link '" + camera + "' is not valid (off|report); kept off");
 			}
+			return s;
+		}
+
+		inline Settings Parse(const ConfigFile& config)
+		{
+			Settings s = ParseSection(config.GetSectionValues(kSection));
 			std::string pathway;
 			if (config.TryGetString("vpv", "pipeline_original_pathway", pathway) ||
 				config.TryGetString("vprenderer", "pipeline_original_pathway", pathway) ||

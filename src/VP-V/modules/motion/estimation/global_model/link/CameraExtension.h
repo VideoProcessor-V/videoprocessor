@@ -28,16 +28,20 @@
 
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
+#include <VP-V/core/LaneLease.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace CameraLink { class CameraLinkCore; class CameraDump; class CameraGuidanceAdapter; class CameraLane; }
+namespace Vpv { namespace Skeleton { struct IExternalDemand; } }   // SkeletonFacts.h
 
 namespace Vpv
 {
@@ -46,6 +50,18 @@ namespace Vpv
 		namespace RE = RendererExtension;
 
 		struct CameraHostState;
+
+		// M6 / M-02 (camera audit 2026-11-28): the ONE rule that binds the camera label fill's P8 storage.
+		// When the skeleton declares P8 (CameraExtension.cpp kSkeletonDeclaresP8: false today, G-A4) and a skeleton demand entry exists,
+		// P8 is published outside and the fill holds the skeleton lane's P8 lease (a fresh LeaseFor per use); otherwise the lane bridge's
+		// table. Both use sites (the declaration's outside list and the fill) take it from here, so the two cannot disagree. Pure.
+		struct P8StorageBinding
+		{
+			VpSkeleton::LaneLeaseSource source;
+			bool publishedOutside = false;
+		};
+		P8StorageBinding BindP8Storage(bool skeletonDeclaresP8, Skeleton::IExternalDemand* demand, const void* host,
+			VpSkeleton::LaneLeaseSource bridge);
 
 		class CameraExtension : public Hub::ISkeletonModule
 		{
@@ -101,7 +117,22 @@ namespace Vpv
 			bool GuidanceLocked() const { return guidanceLocked_; }
 
 		private:
-			void Reconcile(const void* host, int originalFlag, pl_gpu gpu);
+			// `sections` = the [vpv.skeleton] / [vpv.camera] maps the renderer applied (SettingsApplied): parsed without file access and
+			// cached per host (CORE-3). `refreshFile` = SettingsApplied without sections (tests, standalone): one file read, cached.
+			// Every other reconcile (GpuCreated, stale core) reuses the cache; the file is read only while none exists (the fallback).
+			void Reconcile(const void* host, int originalFlag, pl_gpu gpu, const RE::AppliedVpvSections* sections = nullptr,
+				bool refreshFile = false);
+			struct SettingsCache
+			{
+				Skeleton::Settings skeleton;   // before the pathway override
+				CameraSettings camera;
+				std::string problem;           // the fail-closed vpv.cfg error of the file read that made it (empty = none)
+				int originalFlag = -1;         // the renderer's last word (-1 = none yet)
+			};
+			bool CachedSettings(const void* host, SettingsCache& out) const;
+			void StoreSettings(const void* host, const SettingsCache& cache);
+			void NoteOriginalFlag(const void* host, int originalFlag);
+			void ClearCachedSettings(const void* host);
 			void Teardown(const std::shared_ptr<CameraHostState>& st, bool releaseSlot);
 			void Refresh(CameraHostState& st);
 			// Camera live (render thread). ReleaseLive undoes EnsureLive in the detach order the header comment states.
@@ -113,6 +144,8 @@ namespace Vpv
 			Skeleton::ConfigLoader loader_;
 			EngineDirectoryProvider engines_;
 			Hub::HostSlots<CameraHostState> hosts_;
+			mutable std::mutex cacheMutex_;
+			std::map<const void*, SettingsCache> cache_;   // under cacheMutex_
 			std::shared_ptr<void> linkDirectory_;
 			bool guidanceLocked_ = false;   // unlocked (see above); true only through the test seam
 		};

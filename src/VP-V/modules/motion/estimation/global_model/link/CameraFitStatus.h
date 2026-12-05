@@ -33,6 +33,7 @@ namespace CameraLink
 	// PhotometricRefineGpu failure counter is non-zero. Both reach the Ctrl+I lines, the one-time notice, Config status and Ctrl+Alt+D.
 	constexpr const char* kIdPhotometricNotRunning = "camera.photometric.not_running";
 	constexpr const char* kIdPhotometricGpuFailed = "camera.photometric.gpu_failed";
+	constexpr const char* kIdPhotometricGpuLate = "camera.photometric.gpu_late";   // R-M1: the GPU refine later than the pair period
 
 	constexpr double kAmbiguousEngageSeconds = 0.5;
 
@@ -68,6 +69,11 @@ namespace CameraLink
 		std::atomic<uint64_t> fieldNoField{ 0 };     // the fit had no field to store (pair without a field): P8 has no labels for it
 		std::atomic<uint64_t> fieldNeedBytes{ 0 };   // last undersized miss: bytes the field needed
 		std::atomic<uint64_t> fieldSlotBytes{ 0 };   // last undersized miss: bytes the slot holds
+		// P7 block section (per-block arrays + objects) larger than the P7 slot: NOT written (the record goes out without blocks;
+		// no labels and no guide for that frame)
+		std::atomic<uint64_t> p7BlockTooLarge{ 0 };
+		std::atomic<uint64_t> p7BlockNeedBytes{ 0 }; // last block-section miss: bytes the record needed
+		std::atomic<uint64_t> p7BlockSlotBytes{ 0 }; // last block-section miss: bytes the P7 slot holds
 		std::atomic<uint64_t> guidedRefused{ 0 };    // F2: copies of the guided live field refused by SubmitField (never fitted)
 		std::atomic<uint64_t> seedAbsent{ 0 };       // F2: engine pairs without an optical-flow seed (no fit; camera_fit fallback)
 		// AHEAD FIT (camera_ahead_fit; all stay 0 when it is off). On time = P7 sealed with the frame in the on-time target;
@@ -91,6 +97,9 @@ namespace CameraLink
 		std::atomic<uint64_t> aheadEpochRace{ 0 };   // G-A3: FlowOf answered while the vectors-valid epoch moved (refused at the copy)
 		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
+		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period (or was still busy)
+		std::atomic<uint64_t> sizeObjFloorRefineSkipped{ 0 };   // size-choice splits whose exclusive object set was too small: the object layer kept its unfloored refine
+		std::atomic<uint64_t> photoGpuBusy{ 0 };       // R-H2: of those, pairs skipped with no submission: the previous GPU job was still running
 		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
 		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
 		std::atomic<uint64_t> photoGpuUnavailable{ 0 }, photoGpuLimit{ 0 }, photoGpuEnsure{ 0 }, photoGpuReadback{ 0 };
@@ -104,6 +113,7 @@ namespace CameraLink
 			case O::SkippedNoLuma: photoSkippedNoLuma.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedResolution: photoSkippedResolution.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedOther: photoSkippedOther.fetch_add(1, std::memory_order_relaxed); break;
+			case O::SkippedLate: photoSkippedLate.fetch_add(1, std::memory_order_relaxed); break;
 			default: break;
 			}
 		}
@@ -207,7 +217,8 @@ namespace CameraLink
 		using namespace FallbackCatalog;
 		std::vector<Decision> d;
 		const unsigned long long ran = c.photoRefined.load() + c.photoFellBack.load();
-		const unsigned long long skipped = c.photoSkippedNoLuma.load() + c.photoSkippedResolution.load() + c.photoSkippedOther.load();
+		const unsigned long long skipped = c.photoSkippedNoLuma.load() + c.photoSkippedResolution.load() + c.photoSkippedOther.load()
+			+ c.photoSkippedLate.load();   // R-M1: a refine that is always late is not running either
 		const bool notRunning = graphHasP7 && ran == 0 && skipped > 0;
 		d.push_back(notRunning ? Engaged(kIdPhotometricNotRunning,
 			"camera: photometric refine not running (no luma pair, the resolution rule, or a degenerate input): the vector model is used unrefined")
@@ -217,6 +228,11 @@ namespace CameraLink
 			(unsigned long long)c.photoGpuUnavailable.load(), (unsigned long long)c.photoGpuLimit.load(),
 			(unsigned long long)c.photoGpuEnsure.load(), (unsigned long long)c.photoGpuReadback.load());
 		d.push_back(graphHasP7 && PhotometricGpuFailures(c) > 0 ? Engaged(kIdPhotometricGpuFailed, b) : Released(kIdPhotometricGpuFailed));
+		// R-M1: the GPU refine later than the pair period (those pairs kept the vector model) is a visible fallback of its own.
+		char lb[220];
+		std::snprintf(lb, sizeof(lb), "camera: photometric refine GPU late on %llu pairs (%llu with the previous job still running): those pairs used the vector model unrefined",
+			(unsigned long long)c.photoSkippedLate.load(), (unsigned long long)c.photoGpuBusy.load());
+		d.push_back(graphHasP7 && c.photoSkippedLate.load() > 0 ? Engaged(kIdPhotometricGpuLate, lb) : Released(kIdPhotometricGpuLate));
 		return d;
 	}
 	// The R3 status line (always shown while the camera link is active): outcomes, active path (gpu / cpu fallback / cpu reference), and GPU failure counters.
@@ -224,32 +240,56 @@ namespace CameraLink
 	{
 		const unsigned long long gpuRuns = c.photoGpuRuns.load();
 		const unsigned long long gpuFails = PhotometricGpuFailures(c);
+		const unsigned long long late = c.photoSkippedLate.load();
 		const char* path = gpuRuns > 0
-			? (gpuFails > 0 ? "gpu; cpu fallback" : "gpu")
-			: (gpuFails > 0 ? "cpu fallback" : "cpu reference");
+			? (gpuFails > 0 ? (late > 0 ? "gpu; gpu late; cpu fallback" : "gpu; cpu fallback") : (late > 0 ? "gpu; gpu late" : "gpu"))
+			: (late > 0 ? (gpuFails > 0 ? "gpu late; cpu fallback" : "gpu late") : (gpuFails > 0 ? "cpu fallback" : "cpu reference"));
 		char b[460];
-		std::snprintf(b, sizeof(b), "camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
+		std::snprintf(b, sizeof(b), "camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other, %llu late; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
 			path,
 			(unsigned long long)c.photoRefined.load(), (unsigned long long)c.photoFellBack.load(), (unsigned long long)c.photoSkippedNoLuma.load(),
-			(unsigned long long)c.photoSkippedResolution.load(), (unsigned long long)c.photoSkippedOther.load(),
+			(unsigned long long)c.photoSkippedResolution.load(), (unsigned long long)c.photoSkippedOther.load(), late,
 			gpuRuns, (unsigned long long)c.photoGpuCpuFallbacks.load(),
 			(unsigned long long)c.photoGpuUnavailable.load(), (unsigned long long)c.photoGpuLimit.load(),
 			(unsigned long long)c.photoGpuEnsure.load(), (unsigned long long)c.photoGpuReadback.load());
 		return b;
 	}
 
+	// H1 / H3 (camera audit 2026-11-28): the fitter refinements that are on (camera_fit_*), shown while any is on: each changes the model
+	// or the verdict the camera publishes, so none is silent. "" when all are off (nothing to show).
+	inline std::string FitRefinementsLine(bool waterExclude, bool dynTexture, bool staticCamera)
+	{
+		if (!waterExclude && !dynTexture && !staticCamera)
+			return std::string();
+		std::string s = "camera fit refinements on:";
+		if (waterExclude)
+			s += " water block exclusion;";
+		if (dynTexture)
+			s += " dynamic-texture detector;";
+		if (staticCamera)
+			s += " static-camera hypothesis;";
+		s.pop_back();
+		return s;
+	}
+
 	// "camera: fits 120, published 118, late 2, unusable 3, slip 0, queue full 0"
 	inline std::string StatusLine(const FitCounters& c)
 	{
-		char b[1200];
-		std::snprintf(b, sizeof(b), "camera fit: %llu fitted, %llu published, %llu late, %llu not used, %llu slip, %llu timing unknown, %llu queue full, %llu readback dropped, %llu stale lane (refused after a graph rebuild), %llu lane rebinds, %llu fit field too big for its product (no labels for those frames; last need %llu B, slot %llu B), %llu fit field encode failed, %llu fit field without storage, %llu fit field claim refused, %llu fits without a field, %llu refused after stop, %llu epoch resets (numbering restarted: ahead marks and render position reset)",
+		char b[1500];
+		std::snprintf(b, sizeof(b), "camera fit: %llu fitted, %llu published, %llu late, %llu not used, %llu slip, %llu timing unknown, %llu queue full, %llu readback dropped, %llu stale lane (refused after a graph rebuild), %llu lane rebinds, %llu fit field too big for its product (no labels for those frames; last need %llu B, slot %llu B), %llu fit field encode failed, %llu fit field without storage, %llu fit field claim refused, %llu fits without a field, %llu refused after stop, %llu epoch resets (numbering restarted: ahead marks and render position reset)"
+			", %llu P7 block section too big for its slot (no labels, no guide for those frames; last need %llu B, slot %llu B)",
 			(unsigned long long)c.fitted.load(), (unsigned long long)c.published.load(), (unsigned long long)c.late.load(),
 			(unsigned long long)c.unusable.load(), (unsigned long long)c.notFittedSlip.load(),
 			(unsigned long long)c.timingUnknown.load(), (unsigned long long)c.queueFull.load(),
 			(unsigned long long)c.readbackDropped.load(), (unsigned long long)c.staleLane.load(), (unsigned long long)c.rebound.load(),
 			(unsigned long long)c.fieldUndersized.load(), (unsigned long long)c.fieldNeedBytes.load(), (unsigned long long)c.fieldSlotBytes.load(),
 			(unsigned long long)c.fieldEncodeFailed.load(), (unsigned long long)c.fieldNoStorage.load(), (unsigned long long)c.fieldClaimRefused.load(),
-			(unsigned long long)c.fieldNoField.load(), (unsigned long long)c.refusedAfterStop.load(), (unsigned long long)c.epochResets.load());
-		return b;
+			(unsigned long long)c.fieldNoField.load(), (unsigned long long)c.refusedAfterStop.load(), (unsigned long long)c.epochResets.load(),
+			(unsigned long long)c.p7BlockTooLarge.load(), (unsigned long long)c.p7BlockNeedBytes.load(), (unsigned long long)c.p7BlockSlotBytes.load());
+		std::string s = b;
+		const unsigned long long kept = c.sizeObjFloorRefineSkipped.load();
+		if (kept > 0)   // visible downgrade: shown only once it has happened
+			s += "; object layer kept unfloored: " + std::to_string(kept) + " size-choice splits (exclusive object set too small to refine)";
+		return s;
 	}
 }

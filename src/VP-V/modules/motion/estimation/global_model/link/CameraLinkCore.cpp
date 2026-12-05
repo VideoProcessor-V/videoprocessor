@@ -8,6 +8,13 @@
 
 #include <VP-V/core/PassTimerInbox.h>
 
+#ifdef _WIN32
+#include <d3d11.h>
+#include <dxgi.h>
+#include <libplacebo/d3d11.h>
+#include <wrl/client.h>
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -22,9 +29,6 @@ namespace CameraLink
 		constexpr uint64_t kSeedPendingFrames = 16;   // AHEAD FIT: a seed fallback copy not back after this many frames is given up
 		constexpr size_t kAheadQueue = 16;            // AHEAD FIT: the fit queue (the P2 slot holds 16 pairs: the deepest lead)
 		constexpr size_t kAheadPool = 32;             // AHEAD FIT: records live from the ahead submit to the lag bridge's seal
-		// The stamp counters P7's content depends on (core/Products.h: content = full + continuity, settings = motion).
-		const VpIndicator::CounterMask kP7StampMask =
-			VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kContinuity) | VpIndicator::Bit(VpIndicator::kSettingsMotion);
 
 		std::string TracePath()
 		{
@@ -150,6 +154,17 @@ namespace CameraLink
 		env.p2Epoch = ahead ? m_p2Epoch : std::function<uint64_t()>();
 		env.aheadGlobal = ahead ? m_aheadGlobal : std::function<void(AheadCopy&)>();
 		env.gpuPhotometric = !m_settings.deterministic;   // CE-R3-GPU-FORM: lazy GPU R3 on worker thread only when camera is active
+		// H2: the R3 GPU device is made on the RENDER adapter (never the default adapter); asked lazily on the fit thread.
+		const std::shared_ptr<RenderAdapterState> adapterState = m_adapterState;
+		env.renderAdapter = [adapterState](uint32_t* low, int32_t* high, std::string* name) {
+			std::lock_guard<std::mutex> lock(adapterState->mutex);
+			if (!adapterState->have)
+				return false;
+			*low = adapterState->luidLow;
+			*high = adapterState->luidHigh;
+			*name = adapterState->name;
+			return true;
+		};
 		env.onResult = [this](const CameraFitJob& j, const CameraFitResult& r, PublishOutcome o) { OnResult(j, r, o); };
 		m_worker.reset(new CameraFitWorker(*m_producer, env));
 		if (!m_settings.deterministic)
@@ -187,6 +202,33 @@ namespace CameraLink
 	{
 		m_gpu = gpu;
 		m_log = log;
+#ifdef _WIN32
+		{
+			// H2: the render device's adapter (LUID + name), for the fit thread's R3 GPU device.
+			bool have = false;
+			uint32_t low = 0;
+			int32_t high = 0;
+			std::string name;
+			const pl_d3d11 d3d = gpu ? pl_d3d11_get(gpu) : nullptr;
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC desc = {};
+			if (d3d && d3d->device && SUCCEEDED(d3d->device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgi.GetAddressOf())))
+				&& SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc)))
+			{
+				have = true;
+				low = desc.AdapterLuid.LowPart;
+				high = desc.AdapterLuid.HighPart;
+				for (const wchar_t* p = desc.Description; *p; ++p)
+					name += (*p < 128) ? static_cast<char>(*p) : '?';
+			}
+			std::lock_guard<std::mutex> lock(m_adapterState->mutex);
+			m_adapterState->have = have;
+			m_adapterState->luidLow = low;
+			m_adapterState->luidHigh = high;
+			m_adapterState->name = name;
+		}
+#endif
 		if (m_active && m_pool && gpu && !m_ring)
 			m_ring.reset(new FieldReadbackRing(gpu, (std::max<int>)(3, static_cast<int>(m_settings.readbackEntries)), log));
 	}
@@ -195,6 +237,10 @@ namespace CameraLink
 	{
 		m_ring.reset();   // destructor tolerates copies in flight
 		m_gpu = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(m_adapterState->mutex);
+			m_adapterState->have = false;
+		}
 	}
 
 	void CameraLinkCore::SubmitReady(const std::vector<std::shared_ptr<FieldCopy>>& ready, const FramePhaseFacts& f)
@@ -530,7 +576,9 @@ namespace CameraLink
 					continue;
 				// F2: the fit reads the optical-flow SEED only (never FieldOf, the guided live field).
 				VpMotion::SeedField vf;
-				if (!m_engine->SeedFieldOf(s, vf))
+				// P-NVOF-SPLIT: the bridge reads the camera stream's seed only (CameraSeedFieldOf: the camera pair's flow through the same
+				// conversion as the shared seed); a frame with no camera seed is counted as an absent seed, never the shared hinted seed.
+				if (!m_engine->CameraSeedFieldOf(s, vf) || !vf.fwd)
 				{
 					if (s == latest)
 						m_counters.seedAbsent.fetch_add(1, std::memory_order_relaxed);   // the engine has the pair but no seed
@@ -778,6 +826,26 @@ namespace CameraLink
 			return;
 		lines.push_back(StatusLine(m_counters));
 		lines.push_back(PhotometricStatusLine(m_counters));
+		if (m_worker && !m_settings.deterministic)
+		{
+			// H2: where the R3 GPU form runs, and how often it was later than the pair period (skipped, the vector model stood).
+			const std::string adapter = m_worker->PhotoGpuAdapter();
+			lines.push_back("camera photometric refine GPU: " + (adapter.empty() ? std::string("not made yet (no luma pair yet)") : adapter)
+				+ "; " + std::to_string(m_counters.photoSkippedLate.load()) + " pairs skipped late (the GPU had not answered within the pair period)");
+		}
+		if (m_producer)
+		{
+			// H3 / R-L3: the fitter refinements the RUNNING fitter has on (built at the lane attach), and a note when the settings differ.
+			const CameraModel::Config& want = m_settings.fit;
+			const CameraModel::Config& fc = m_producer->FitConfig();
+			std::string refinements = FitRefinementsLine(fc.waterBlockExclude, fc.dynTexture, fc.staticCamera);
+			const bool pending = fc.waterBlockExclude != want.waterBlockExclude || fc.dynTexture != want.dynTexture || fc.staticCamera != want.staticCamera;
+			if (pending)
+				refinements += std::string(refinements.empty() ? "camera fit refinements:" : ";")
+					+ " changed camera_fit_* settings apply when the camera lane is next rebuilt";
+			if (!refinements.empty())
+				lines.push_back(refinements);
+		}
 		if (m_settings.p9Wanted && m_smoother)
 			lines.push_back(m_smoother->StatusLine());
 		if (m_settings.aheadFit)
@@ -824,58 +892,92 @@ namespace CameraLink
 		return e.record;
 	}
 
+	bool CameraLinkCore::ReadOwnP7Slot(uint64_t seq, P7SlotRead& r, bool withBlocks) const
+	{
+		// The slot the owner published into: the on-time target first (an on-time record is there), then its own lag-bridge lane.
+		if (m_onTimeSource && ReadP7Slot(m_onTimeSource(), seq, r, withBlocks))
+			return true;
+		return m_worker && ReadP7Slot(m_worker->Lease(), seq, r, withBlocks);
+	}
+
 	std::shared_ptr<const CameraModel::CameraMotion> CameraLinkCore::OnTimeRecord(uint64_t seq, OnTimeCheck check, OnTimeMiss& why) const
 	{
 		// K4 at d = 0 (refs 93-prep-cam-d0 section 1): SealedRecord's checks without the sealed mark (the matcher of N runs before N's seal).
+		// The decision is CameraLink::OnTimeVerdictOfSlot, the one rule every consumer applies to the P7 slot; this owner call adds only what the
+		// slot cannot say (the seal verdict, the P2 epoch source, the causes of an absent slot) and returns the pool's record.
 		why = OnTimeMiss::None;
 		if (!m_pool)
 		{
 			why = OnTimeMiss::Bridged;   // no camera fit at all: structural (shown as "no on-time target")
 			return nullptr;
 		}
-		PoolEntry e;
-		if (!m_pool->Get(seq, e))
+		const bool rejectedAtSeal = m_sealVerdict[seq % kAheadMarks].load(std::memory_order_acquire) == (seq + 1) * 2 + 1;
+		P7SlotRead r;
+		if (!ReadOwnP7Slot(seq, r))
 		{
-			// Not committed (yet, or never). The seal rejected and erased it: stale. Its ahead copy was asked for: not published in time.
-			if (m_sealVerdict[seq % kAheadMarks].load(std::memory_order_acquire) == (seq + 1) * 2 + 1)
+			// Nothing published. The seal rejected it: stale. Its ahead copy was asked for: not published in time.
+			if (rejectedAtSeal)
 				why = OnTimeMiss::Stale;
 			else
 				why = m_aheadAsked[seq % kAheadMarks].load(std::memory_order_acquire) == seq + 1 ? OnTimeMiss::NotPublished : OnTimeMiss::NoAheadPair;
 			return nullptr;
 		}
-		if (!e.field.have || e.field.origin != FieldOrigin::Ahead)
-		{
-			why = OnTimeMiss::NoAheadPair;   // a seed / live record: read back after the matcher ran, never on time by construction
+		r.rejected = rejectedAtSeal;
+		uint64_t p2Now = 0;
+		const bool haveP2Now = P2EpochNow(p2Now);
+		why = OnTimeVerdictOfSlot(r, seq, check, p2Now, haveP2Now);
+		if (why != OnTimeMiss::None)
 			return nullptr;
-		}
-		if (!e.onTime)
+		PoolEntry e;
+		if (!m_pool->Get(seq, e))
 		{
-			why = OnTimeMiss::Bridged;   // published through the lag bridge (N's seal had run) or without an on-time target
+			why = OnTimeMiss::NotPublished;   // the slot is published, the owner's pool entry is not committed yet (Commit follows the Publish)
 			return nullptr;
-		}
-		if (m_onTimeMark[seq % kAheadMarks].load(std::memory_order_acquire) != seq + 1)
-		{
-			why = OnTimeMiss::NotPublished;   // committed, the worker's on-time mark not written yet
-			return nullptr;
-		}
-		if (check == OnTimeCheck::PublishOnly)
-			return e.record;
-		if (m_sealVerdict[seq % kAheadMarks].load(std::memory_order_acquire) == (seq + 1) * 2 + 1 || P2Stale(e))
-		{
-			why = OnTimeMiss::Stale;
-			return nullptr;
-		}
-		if (e.haveHonoured)
-		{
-			// The stamp honoured at the publish against N's stamp now, in the on-time target's Indicator (as SealedRecord does).
-			const VpSkeleton::LaneLease l = m_onTimeSource ? m_onTimeSource() : (m_worker ? m_worker->Lease() : VpSkeleton::LaneLease());
-			if (l.indicator && !VpIndicator::SameFor(e.honoured, l.indicator->StampOf(seq), kP7StampMask))
-			{
-				why = OnTimeMiss::Stale;   // a resync moved N's stamp after the publish
-				return nullptr;
-			}
 		}
 		return e.record;
+	}
+
+	bool CameraLinkCore::P2EpochNow(uint64_t& epoch) const
+	{
+		epoch = m_p2Epoch ? m_p2Epoch() : 0;
+		return static_cast<bool>(m_p2Epoch);
+	}
+
+	bool ReadP7Slot(const VpSkeleton::LaneLease& lease, uint64_t seq, P7SlotRead& out, bool withBlocks, bool withHash)
+	{
+		out = P7SlotRead();
+		if (!lease.table || !lease.bytes)
+			return false;
+		const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP7CameraFit);
+		if (!set)
+			return false;
+		// A seqlock on the slot word (AnalysisLane.h ReadPublishedBytes' shape, keeping the honoured stamp it snapshots): the slot must name the
+		// same ring slot of the same claim before and after the copy, or the lane recycled it during the read.
+		const VpSkeleton::PublishedSlotView v0 = set->PublishedViewOf(seq);
+		if (!v0.present || !VpSkeleton::UsesLaneHeader(v0.state) || v0.index < 0 || static_cast<uint16_t>(v0.index) >= set->Ring())
+		{
+			const VpSkeleton::SlotState st = set->StateOf(seq);
+			out.rejected = st == VpSkeleton::SlotState::Rejected || st == VpSkeleton::SlotState::RejectedLaneOwned;
+			return false;
+		}
+		const uint8_t* raw = lease.bytes->Ring(static_cast<size_t>(v0.index));
+		CameraModel::CameraMotion rec;
+		size_t used = 0;
+		const bool decoded = raw && DecodeRecordPod(raw, lease.bytes->Bytes(), rec, withBlocks, &used);
+		const uint64_t hash = decoded && withHash ? Fnv1a64(raw, used) : 0;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		const VpSkeleton::PublishedSlotView v1 = set->PublishedViewOf(seq);
+		if (!decoded || !v1.present || !VpSkeleton::UsesLaneHeader(v1.state) || v1.index != v0.index || v1.seq != seq || v1.gen != v0.gen ||
+			v1.cgen != v0.cgen)
+			return false;
+		out.present = true;
+		out.sealedAccepted = v0.state == VpSkeleton::SlotState::Sealed;
+		out.stampHonoured = !lease.indicator || VpIndicator::SameFor(v0.honoured, lease.indicator->StampOf(seq), kP7StampMask);
+		out.rec = std::move(rec);
+		out.id.seq = seq;
+		out.id.honoured = v0.honoured;
+		out.id.contentHash = hash;
+		return true;
 	}
 
 	SealVerdict CameraLinkCore::OnTimeSealVerdict(uint64_t seq) const
@@ -913,7 +1015,11 @@ namespace CameraLink
 				return q.record;
 			}
 		}
-		return CausalRecord(seq);
+		// No smoothed record: the causal P7 record, read from the P7 slot (scalars only: the dejudder reads params / picture / verdict), not the pool.
+		P7SlotRead r;
+		if (!ReadOwnP7Slot(seq, r, /*withBlocks=*/false))
+			return nullptr;
+		return std::make_shared<const CameraModel::CameraMotion>(std::move(r.rec));
 	}
 
 	bool CameraLinkCore::FitEntryOf(uint64_t seq, std::shared_ptr<const CameraModel::CameraMotion>& rec) const
@@ -939,14 +1045,16 @@ namespace CameraLink
 		return guideProvider ? guideProvider(seq) : nullptr;
 	}
 
-	bool DecodeRecordPod(const uint8_t* in, size_t bytes, CameraModel::CameraMotion& m)
+	bool DecodeRecordPod(const uint8_t* in, size_t bytes, CameraModel::CameraMotion& m, bool withBlocks, size_t* usedBytes)
 	{
 		if (!in || bytes == 0)
 			return false;
 		detail::Reader r(in, bytes);
 		const uint32_t magic = r.Get<uint32_t>();
-		if (!r.ok || (magic != kRecordPodMagic && magic != kRecordPodMagicV1))
+		if (!r.ok || (magic != kRecordPodMagic && magic != kRecordPodMagicV3 && magic != kRecordPodMagicV2 && magic != kRecordPodMagicV1))
 			return false;
+		const bool crd4 = magic == kRecordPodMagic;
+		const bool crd3Up = crd4 || magic == kRecordPodMagicV3;
 		CameraModel::CameraMotion x;
 		x.seq = r.Get<uint64_t>(); x.pairFrom = r.Get<uint64_t>(); x.pairTo = r.Get<uint64_t>(); x.pairSeconds = r.Get<double>();
 		x.resyncGeneration = r.Get<uint64_t>(); x.rebaseGeneration = r.Get<uint64_t>();
@@ -977,8 +1085,8 @@ namespace CameraLink
 		detail::GetFadeFields(r, x);
 		x.samples = r.Get<uint32_t>(); x.hypotheses = r.Get<uint32_t>(); x.costMicros = r.Get<int64_t>();
 		x.picture.left = r.Get<int32_t>(); x.picture.top = r.Get<int32_t>(); x.picture.right = r.Get<int32_t>(); x.picture.bottom = r.Get<int32_t>();
-		(void)r.Get<uint32_t>();
-		if (magic == kRecordPodMagic)
+		const uint32_t objectCount = r.Get<uint32_t>();
+		if (crd3Up || magic == kRecordPodMagicV2)
 		{
 			x.verdictFlags = r.Get<uint8_t>();
 			x.layerFlags = r.Get<uint8_t>();
@@ -1001,9 +1109,72 @@ namespace CameraLink
 			s.rawShare = r.Get<double>(); s.shearEnergy = r.Get<double>(); s.dipoleTB = r.Get<double>(); s.dipoleLR = r.Get<double>();
 			x.absThresholdPx = r.Get<double>();
 		}
+		if (crd3Up)
+		{
+			x.blockGridW = r.Get<int32_t>();
+			x.blockGridH = r.Get<int32_t>();
+			if (x.blockGridW < 0 || x.blockGridH < 0)
+				return false;
+		}
+		if (crd4)
+		{
+			x.onTimeFlags = r.Get<uint8_t>();
+			x.p2Epoch = r.Get<uint64_t>();
+			// The block section: header, the arrays present, the objects. Every length is checked against the bytes that are left BEFORE
+			// anything is allocated, so a corrupt grid never allocates or reads past the buffer.
+			const int32_t gridW = r.Get<int32_t>();
+			const int32_t gridH = r.Get<int32_t>();
+			const double blockSize = r.Get<double>();
+			const float absThr = r.Get<float>();
+			const float relThr = r.Get<float>();
+			const uint8_t mask = r.Get<uint8_t>();
+			if (!r.ok || gridW < 0 || gridH < 0 || objectCount > 255u)
+				return false;
+			const size_t cells = static_cast<size_t>(gridW) * static_cast<size_t>(gridH);
+			if (cells == 0 && mask != 0)
+				return false;
+			if (cells > r.Left() || cells * BlockCellBytes(mask) + static_cast<size_t>(objectCount) * kObjectPodBytes > r.Left())
+				return false;
+			if (cells != 0 && withBlocks)
+			{
+				auto bd = std::make_shared<CameraModel::BlockData>();
+				bd->gridW = gridW;
+				bd->gridH = gridH;
+				bd->blockSize = blockSize;
+				bd->absThresholdPx = absThr;
+				bd->relThreshold = relThr;
+				if (mask & kBlockArrayLabel) { bd->label.resize(cells); r.Raw(bd->label.data(), cells); }
+				if (mask & kBlockArrayResX) { bd->resX.resize(cells); r.Raw(bd->resX.data(), cells * sizeof(float)); }
+				if (mask & kBlockArrayResY) { bd->resY.resize(cells); r.Raw(bd->resY.data(), cells * sizeof(float)); }
+				if (mask & kBlockArrayModelX) { bd->modelX.resize(cells); r.Raw(bd->modelX.data(), cells * sizeof(float)); }
+				if (mask & kBlockArrayModelY) { bd->modelY.resize(cells); r.Raw(bd->modelY.data(), cells * sizeof(float)); }
+				if (mask & kBlockArrayObjectId) { bd->objectId.resize(cells); r.Raw(bd->objectId.data(), cells); }
+				if (mask & kBlockArrayTinyMover) { bd->tinyMover.resize(cells); r.Raw(bd->tinyMover.data(), cells); }
+				if (mask & kBlockArrayExcluded) { bd->excluded.resize(cells); r.Raw(bd->excluded.data(), cells); }
+				x.blocks = std::move(bd);
+			}
+			else
+				r.n += cells * BlockCellBytes(mask);   // skipped: the arrays are not wanted (or there are none)
+			for (uint32_t i = 0; i < objectCount; ++i)
+			{
+				CameraModel::ObjectModel o;
+				o.id = r.Get<uint8_t>();
+				const uint8_t ot = r.Get<uint8_t>();
+				if (ot > kRecordPodLastModelType)
+					return false;
+				o.type = static_cast<CameraModel::ModelType>(ot);
+				for (int k = 0; k < 9; ++k) o.h[k] = r.Get<double>();
+				o.blocks = r.Get<uint32_t>();
+				o.cx = r.Get<double>();
+				o.cy = r.Get<double>();
+				x.objects.push_back(o);
+			}
+		}
 		if (!r.ok)
 			return false;
 		m = x;
+		if (usedBytes)
+			*usedBytes = r.n;
 		return true;
 	}
 }

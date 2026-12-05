@@ -196,6 +196,8 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 
 	uint64_t frameSignature = 0;
 	bool repeat = false;
+	// CP-1: the signature is a sampled-row hash, so "repeat" means a near-exact repeat (a thin change between the sampled rows
+	// is not seen; on an expected-repeat slot of a lock that frame can be dropped).
 	if (hasMode)
 	{
 		frameSignature = Pulldown::Signature(
@@ -241,8 +243,15 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 		const int previousCycle = m_pulldown.Cycle();
 		const int previousUnique = m_pulldown.Unique();
 
+		if (pulldownResync.absorb)
+		{
+			// A seek-class FULL: keep the lock, re-phase in place (P6-PULLDOWN).
+			m_pulldown.MarkDiscontinuity();
+			m_pulldownForceGap = true;
+		}
 		if (pulldownResync.relatchTiming && m_pulldown.RelatchSignalHz(signalHz))
 		{
+			Vpv::Resync::NotePulldownLockDrop(impl);
 			DebugLog::Log(
 				"Pulldown: signal rate moved to %.3f Hz beyond the lock's resolution "
 				"(resync timing); lock dropped",

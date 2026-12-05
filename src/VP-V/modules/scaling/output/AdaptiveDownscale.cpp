@@ -1,5 +1,8 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
 
 #include <libplacebo/dispatch.h>
@@ -616,7 +619,12 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 	Module::~Module()
 	{
-		Release();
+		// SCO-S-4: the pl_gpu may already be destroyed, so nothing is released or dereferenced here (Route4k does the same);
+		// the host calls Release() while the device lives (CaptureHost.h).
+		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
+		residual[0] = residual[1] = nullptr;
+		edgeLocal = nullptr;
+		gpu = nullptr;
 	}
 
 	void Module::ForgetMap()
@@ -739,11 +747,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 	pl_hook_res Module::RunMeasure(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("adaptive_scaling");
 		return static_cast<Module*>(priv)->Measuring(params);
 	}
 
 	pl_hook_res Module::RunBlend(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("adaptive_scaling");
 		return static_cast<Module*>(priv)->Blending(params);
 	}
 

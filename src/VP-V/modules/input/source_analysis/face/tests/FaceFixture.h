@@ -291,6 +291,17 @@ namespace FaceFixture
 			return a;
 		}
 
+		inline std::vector<uint8_t> AttrInts(const std::string& name, const std::vector<int64_t>& vals)
+		{
+			// AttributeProto: name = 1, ints = 8 (repeated, unpacked), type = 20 (INTS = 7)
+			std::vector<uint8_t> a;
+			Append(a, FieldStr(1, name));
+			for (int64_t v : vals)
+				Append(a, FieldVarint(8, uint64_t(v)));
+			Append(a, FieldVarint(20, 7u));
+			return a;
+		}
+
 		inline std::vector<uint8_t> TensorFloats(const std::string& name, const std::vector<int64_t>& dims, const std::vector<float>& vals)
 		{
 			// TensorProto: dims = 1, data_type = 2 (FLOAT = 1), name = 8, raw_data = 9
@@ -338,8 +349,31 @@ namespace FaceFixture
 		ValidTwoFaces,       // valid float32 YuNet 9-head graph with 2 synthetic high-confidence face anchors
 		ValidOverMaxFaces,   // valid float32 YuNet 9-head graph with 35 (> kMaxFaces = 32) non-overlapping anchors
 		NonFloatInt32Heads,  // INT32 output tensors (elemType = 6): exercises FaceDetector.cpp element-type guard
-		MismatchedHeadSize   // float32 output tensors with wrong anchor count [1]: exercises DecodeYuNet head-size guard
+		MismatchedHeadSize,  // float32 output tensors with wrong anchor count [1]: exercises DecodeYuNet head-size guard
+		InputDependentHeads  // every head = Sigmoid(Conv(input)) (DependentLaw below): real input-dependent arithmetic for parity
 	};
+
+	// The law of StubKind::InputDependentHeads. Head `head` (0 cls, 1 obj, 2 bbox) at stride s, output channel m (cls / obj: m = 0;
+	// bbox: m = 0..3): a Conv over the s x s patch (stride s) of the three input planes with every weight gain / (3 s^2) and bias
+	// `bias`, then Sigmoid. The pre-activation is therefore gain * (patch mean of the 0..255 gray input) + bias; the gains keep it
+	// inside about [-4, +4] over 0..255, so the Sigmoid is not saturated and two different inputs give different heads.
+	// Output layout (what RunRaw flattens): Conv NCHW [1, M, rows, cols] -> index m * rows * cols + r * cols + c.
+	struct DependentHeadLaw { float gain; float bias; };
+	inline int DependentHeadChannels(int head) { return head == 2 ? 4 : 1; }
+	inline DependentHeadLaw DependentLaw(int head, int channel)
+	{
+		static const DependentHeadLaw kCls = { 8.0f / 255.0f, -4.0f };
+		static const DependentHeadLaw kObj = { -6.0f / 255.0f, 3.0f };
+		static const DependentHeadLaw kBox[4] = {
+			{ 4.0f / 255.0f, -2.0f }, { -4.0f / 255.0f, 2.0f }, { 2.0f / 255.0f, -1.0f }, { -2.0f / 255.0f, 1.0f }
+		};
+		return head == 0 ? kCls : head == 1 ? kObj : kBox[channel & 3];
+	}
+	// The float32 weight the graph stores for every tap of (head, channel) at `stride` (the tests' reference uses this exact value).
+	inline float DependentWeight(int head, int channel, int stride)
+	{
+		return DependentLaw(head, channel).gain / float(3 * stride * stride);
+	}
 
 	struct TempStubModel
 	{
@@ -362,6 +396,13 @@ namespace FaceFixture
 			std::vector<std::vector<uint8_t>> inits;
 			std::vector<std::vector<uint8_t>> nodes;
 			std::vector<std::vector<uint8_t>> outs;
+
+			if (kind == StubKind::InputDependentHeads)
+			{
+				AppendInputDependentHeads(kNames, kStrides, inits, nodes, outs);
+				WriteModel(path, inits, nodes, outs);
+				return;
+			}
 
 			// Keep "input" live under ORT_ENABLE_ALL via ReduceMean(input, keepdims=0) * 0.0 -> scalar zero.
 			inits.push_back(OnnxWire::TensorFloats("z_mul", { 1 }, { 0.0f }));
@@ -442,6 +483,48 @@ namespace FaceFixture
 				outs.push_back(OnnxWire::ValueInfo(kNames[idx], elemType, shape));
 			}
 
+			WriteModel(path, inits, nodes, outs);
+		}
+
+		~TempStubModel()
+		{
+			if (!path.empty())
+				DeleteFileW(path.c_str());
+		}
+
+		TempStubModel(const TempStubModel&) = delete;
+		TempStubModel& operator=(const TempStubModel&) = delete;
+
+	private:
+		// StubKind::InputDependentHeads: head = Sigmoid(Conv(input, W, B)) with kernel = stride = s (DependentLaw).
+		static void AppendInputDependentHeads(const char* const* names, const int* strides, std::vector<std::vector<uint8_t>>& inits,
+			std::vector<std::vector<uint8_t>>& nodes, std::vector<std::vector<uint8_t>>& outs)
+		{
+			for (int idx = 0; idx < 9; ++idx)
+			{
+				const int head = idx / 3, s = strides[idx % 3], m = DependentHeadChannels(head);
+				std::vector<float> w(size_t(m) * 3u * size_t(s) * size_t(s));
+				std::vector<float> b(static_cast<size_t>(m), 0.0f);
+				for (int ch = 0; ch < m; ++ch)
+				{
+					std::fill(w.begin() + ptrdiff_t(ch) * 3 * s * s, w.begin() + ptrdiff_t(ch + 1) * 3 * s * s, DependentWeight(head, ch, s));
+					b[size_t(ch)] = DependentLaw(head, ch).bias;
+				}
+				const std::string id = std::to_string(idx);
+				inits.push_back(OnnxWire::TensorFloats("w_" + id, { m, 3, s, s }, w));
+				inits.push_back(OnnxWire::TensorFloats("b_" + id, { m }, b));
+				const std::vector<std::vector<uint8_t>> convAttrs = { OnnxWire::AttrInts("kernel_shape", { s, s }),
+					OnnxWire::AttrInts("strides", { s, s }) };
+				nodes.push_back(OnnxWire::Node("Conv", { "input", "w_" + id, "b_" + id }, { "conv_" + id }, "n_conv_" + id, convAttrs));
+				nodes.push_back(OnnxWire::Node("Sigmoid", { "conv_" + id }, { names[idx] }, "n_sig_" + id));
+				const std::string rows = "rows_" + std::to_string(s), cols = "cols_" + std::to_string(s);
+				outs.push_back(OnnxWire::ValueInfo(names[idx], 1, { 1, m, 0, 0 }, { "", "", rows, cols }));
+			}
+		}
+
+		static void WriteModel(const std::wstring& path, const std::vector<std::vector<uint8_t>>& inits,
+			const std::vector<std::vector<uint8_t>>& nodes, const std::vector<std::vector<uint8_t>>& outs)
+		{
 			std::vector<uint8_t> graph;
 			for (const auto& nd : nodes) OnnxWire::Append(graph, OnnxWire::FieldBytes(1, nd));
 			OnnxWire::Append(graph, OnnxWire::FieldStr(2, "yunet_test_stub"));
@@ -461,14 +544,5 @@ namespace FaceFixture
 			std::ofstream out(path, std::ios::binary | std::ios::trunc);
 			out.write(reinterpret_cast<const char*>(model.data()), std::streamsize(model.size()));
 		}
-
-		~TempStubModel()
-		{
-			if (!path.empty())
-				DeleteFileW(path.c_str());
-		}
-
-		TempStubModel(const TempStubModel&) = delete;
-		TempStubModel& operator=(const TempStubModel&) = delete;
 	};
 }

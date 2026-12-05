@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP's captured-repeat render reuse policy (WP-24, VP-ONLY, 2026-10-24 draft).

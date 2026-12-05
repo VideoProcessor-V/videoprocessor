@@ -26,6 +26,7 @@
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/face/FaceMaskFill.h>
 
 #include <atomic>
 #include <cmath>
@@ -167,24 +168,38 @@ namespace Vpv
 				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason) override;
 			// The names of the raising consumers of `host` ("LED drive"; several joined by ", "), empty when none (tests / status).
 			std::string RaiseReasonOf(const void* host) const;
+			// FP3: the visible status of the host lane's frame-role producers (P15 / P15c), "" when nothing is degraded or no lane / producer exists:
+			// e.g. "frame pattern: coding evidence late 3". Any thread (the producers count atomically). The Ctrl+I line is the renderer call site (plan step P4).
+			std::string QualityPatternStatusOf(const void* host) const override;
+			// FP4: IExternalDemand::FaceMaskWantedOf (the host's settings: face_detect on and the lane wanted). Any thread.
+			bool FaceMaskWantedOf(const void* host) const override;
 			// The host lane's current lease of `product` (IExternalDemand::LeaseFor); empty without a lane or the product. Any thread.
 			VpSkeleton::LaneLease LeaseFor(const void* host, VpSkeleton::ProductId product) override;
 			bool LaneExpected(const void* host) const override { return Active(host); }
+			// CFA-3B: IExternalDemand::SpareHostOf (the SpareOf slot) and LaneGraphOf (the lane's current product graph). Render thread.
+			VpSkeleton::SpareHost* SpareHostOf(const void* host) override { return SpareOf(host); }
+			std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* host) const override;
 			// External-demand entries held for `host` (tests / diagnostics). Every entry of a host is erased at its GpuReleased / Shutdown and when
 			// a new renderer is found at the address of a dead one, so a renderer recreated at the same pointer never inherits a stale demand.
 			size_t ExternalEntriesOf(const void* host) const;
 			// The engine of a renderer (null = none). Default: Query("vpv.vector_engine.v1") -> IVectorEngineDirectory::EngineFor(host). Tests inject a fake.
 			using EngineProvider = std::function<VpMotion::IVectorEngine*(const void* host)>;
 			void SetEngineProviderForTesting(EngineProvider provider) { engineProvider_ = std::move(provider); }
-			// THE lane CPU job slot of the frame-role detector (P15 quality_pattern, P15c quality_pattern.causal; P15-DECL). DECLARATION ONLY:
-			// nothing registers a producer today (both pointers stay null), so the lane is byte-identical. A producer set here is registered on
-			// every NEW lane bundle right after p1 / p4, BEFORE its worker threads start (AnalysisLane::RegisterProducer asserts workers are not
-			// running); it must outlive the module's lanes (the owner of the detector). Set it before the first frame; a lane already running keeps
-			// the producers it was built with. Either pointer may stay null.
-			void SetQualityPatternProducers(VpSkeleton::ILaneProducer* p15, VpSkeleton::ILaneProducer* p15c)
+			// Tests inject a fake face detector for every producer ApplyFace makes; empty = the real detector.
+			void SetFaceDetectorFactoryForTesting(FaceMask::DetectorFactory factory) { faceDetectorFactory_ = std::move(factory); }
+			// THE lane CPU job slot of the frame-role detector (P15 quality_pattern, P15c quality_pattern.causal), FP3: the module builds the
+			// producers through a FACTORY, once per product per NEW lane bundle (so every lane owns its own detector instances; a lane never
+			// shares one). The bundle owns them (declared before its lane: they outlive it) and registers them right after p1 / p4, BEFORE its
+			// worker threads start (AnalysisLane::RegisterProducer asserts workers are not running). The default factory is
+			// QualityPattern::DefaultProducerFactory (quality_pattern/QualityPatternProducer.h), installed by the constructor. A factory may return
+			// nullptr for a product (none registered); an empty factory registers nothing. A registered producer is only run when a consumer puts its
+			// node in the graph: with no consumer of P15 / P15c the lane graph, the P16 GPU demand and every slot are what they were without it.
+			// Set it before the first frame; a lane already running keeps the producers it was built with.
+			using QualityPatternProducerFactory = std::function<std::unique_ptr<VpSkeleton::ILaneProducer>(const void* host, VpSkeleton::ProductId product)>;
+			void SetQualityPatternProducerFactory(QualityPatternProducerFactory factory)
 			{
-				qualityP15_.store(p15, std::memory_order_release);
-				qualityP15c_.store(p15c, std::memory_order_release);
+				std::atomic_store(&qualityFactory_, std::shared_ptr<const QualityPatternProducerFactory>(
+					factory ? std::make_shared<const QualityPatternProducerFactory>(std::move(factory)) : nullptr));
 			}
 			// The ENGINE FEED (render thread): once per frame (AfterRender, retried at Begin) the module publishes the P2m / P3 (and P2) slots of the
 			// frame the engine just made a verified field for (IVectorEngine::LatestVerifiedFieldSeq), with the stamp the field was computed under;
@@ -221,6 +236,9 @@ namespace Vpv
 			// W23-4p (G-T1): render-thread GPU P10/P11 product reader and display-facts sync for live dither_need.
 			DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* host, uint64_t seq) const override;
 			void SyncDitherNeedDisplayFacts(const void* host, const DitherNeedDisplayFacts& facts) override;
+			// CB-C-5: how many no-lane GPU re-plans PlanNoLaneGpu actually computed (a frame whose need, VRAM version and lane binds are
+			// unchanged returns before the plan and does not count). Any thread.
+			uint64_t NoLanePlanRecomputes() const { return noLanePlanRecomputes_.load(std::memory_order_relaxed); }
 			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void* host) override;
 			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal, zero locks held) and external live-fill hook
 			// stored directly on HostRecord (P-04). Null = 0 callbacks, 0 allocations. Any thread.
@@ -319,7 +337,11 @@ namespace Vpv
 
 		private:
 			std::atomic<bool> regulatorGate_{ false };   // B4 S2: false = RegulatorGate::Observe (default)
-			void Reconcile(const void* host, int originalFlag, bool onRenderThread = true);
+			// `applied` = the settings the renderer delivered with SettingsApplied (parsed from its own section maps: no file access).
+			// `refreshFile` = SettingsApplied without sections (tests, standalone): re-read the file once and cache it. Otherwise the
+			// host's cached settings are used (CORE-3); the file is read only while no cache exists (the documented fallback).
+			void Reconcile(const void* host, int originalFlag, bool onRenderThread = true, const Settings* applied = nullptr,
+				bool refreshFile = false);
 			void Teardown(const std::shared_ptr<HostState>& st, bool releaseSlot, bool gpuAlive = true);
 			void ApplyFace(HostState& st, bool wanted);   // brief C: face.mask producer / tap sink / owner fill (SkeletonModule.cpp)
 			size_t EraseExternal(const void* host);   // every external-demand entry of `host` (returns how many)
@@ -377,6 +399,7 @@ namespace Vpv
 			mutable std::mutex externalMutex_;
 			std::vector<ExternalEntry> external_;
 			std::atomic<uint64_t> externalVersion_{ 0 };
+			std::atomic<uint64_t> noLanePlanRecomputes_{ 0 };   // CB-C-5
 			std::vector<std::pair<const void*, uint64_t>> externalErasures_;   // GF-P2b S3 / P-04: per host address, bounded 64-entry LRU under externalMutex_ (never erased on GpuReleased)
 			// 15c-c8: bumped whenever the set of raising entries (or a reason) changes; a host's Begin compares it with the version its
 			// last Reconcile applied (raiseSeen_) and reconciles on the render thread. The pathway each host last reported at
@@ -388,6 +411,10 @@ namespace Vpv
 				int originalFlag = -1;   // -1 = no SettingsApplied seen yet
 				std::string applied;     // the raise reason the last Reconcile applied (empty = none)
 				bool appliedWantsGpu = false;   // W23-4p: whether the last applied raise included a GPU product consumer
+				// CORE-3: the settings this host last applied (from its sections or one file read), before the pathway/raise overrides.
+				bool haveSettings = false;
+				Settings settings;
+				std::string settingsProblem;   // the fail-closed vpv.cfg error of the file read that made the cache (empty = none)
 			};
 			std::atomic<uint64_t> raiseVersion_{ 1 };
 			std::vector<RaiseSeen> raiseSeen_;   // under externalMutex_
@@ -398,10 +425,13 @@ namespace Vpv
 			void NoteRaiseApplied(const void* host, uint64_t version, const std::string& applied, bool wantsGpu);
 			void NotePathway(const void* host, int originalFlag);
 			int RecordedPathway(const void* host) const;
+			bool CachedSettings(const void* host, Settings& out, std::string& problem) const;
+			void StoreSettings(const void* host, const Settings& settings, const std::string& problem);
+			void ClearCachedSettings(const void* host);
 			void ReconcileIfRaiseMoved(const void* host);
 			EngineProvider engineProvider_;
-			std::atomic<VpSkeleton::ILaneProducer*> qualityP15_{ nullptr };    // see SetQualityPatternProducers (null = none, the lane is unchanged)
-			std::atomic<VpSkeleton::ILaneProducer*> qualityP15c_{ nullptr };
+			FaceMask::DetectorFactory faceDetectorFactory_;   // empty in production (Producer::MakeDetector falls back to the real detector)
+			std::shared_ptr<const QualityPatternProducerFactory> qualityFactory_;   // see SetQualityPatternProducerFactory; std::atomic_load / store
 			VpSkeleton::CardProfile card_;
 			static uint64_t Pack(QueueShape q)
 			{

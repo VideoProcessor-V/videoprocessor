@@ -12,11 +12,13 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/input/signal/DolbyVisionTunnelHandoff.h>
 #include <VP-V/modules/input/signal/dv_loopback/DvCaptureContainer.h>
 #include <VP-V/modules/input/signal/dv_loopback/DvTunnelPacker.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -169,6 +171,58 @@ namespace Tests
 			Assert::AreEqual<uint64_t>(50, probe.WindowPictures());
 			// Dropped pictures count: every other picture delivered.
 			Assert::AreEqual<uint64_t>(51, RunUntilHandoff(probe, TenBit(0), 100, 2), L"26 analysed pictures span 51 source pictures");
+		}
+
+		// LS-IN-CAP item 3 (IN-A-07). Contract (ls-in-cap-spec.md 3): Reset with frameRate <= 0 routes the assumed rate
+		// through GeneralRate::NoteFallback with the site "DV tunnel hand-off window", so it shows in
+		// GeneralRate::AssumedRatesSnapshot() (P6-RATE's "rate assumed" row); a measured rate on the next Reset removes it,
+		// as at the other P6-RATE sites. The window is unchanged.
+		// Bars (derived from the base, never fitted): the assumed value is the base's fallback literal 24000 / 1001 Hz;
+		// windows = max(1, ceil(rate * kHandoffSeconds)) pictures = 24 at the fallback and at 24 Hz, 60 at 60 Hz.
+		// Negative control: a probe only ever given measured rates never adds the site (filtered by this exact site name,
+		// since the registry is process-wide).
+		// RED on the base: Reset silently substitutes 23.976 Hz (DolbyVisionTunnelHandoff.h Reset), the site never appears.
+		TEST_METHOD(UnmeasuredRateIsShownAsAssumedAndTheWindowIsUnchanged)
+		{
+			const std::string site = "DV tunnel hand-off window";
+			const double fallbackHz = 24000.0 / 1001.0;
+			auto entries = [&site]()
+			{
+				std::vector<GeneralRate::AssumedRate> found;
+				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+					if (entry.site == site)
+						found.push_back(entry);
+				return found;
+			};
+			const auto window = [](double rate)
+			{
+				return static_cast<uint64_t>((std::max)(1.0, std::ceil(rate * DolbyVisionTunnelHandoffProbe::kHandoffSeconds - 1e-9)));
+			};
+
+			DolbyVisionTunnelHandoffProbe probe;
+			probe.Reset(Signal(ColorSpace::BT_2020, 0.0));
+			const std::vector<GeneralRate::AssumedRate> assumed = entries();
+			Assert::AreEqual<size_t>(1, assumed.size(), L"frameRate 0: the hand-off window's assumed rate is in the snapshot");
+			Assert::AreEqual(fallbackHz, assumed[0].hz, 1e-9, L"the assumed value is today's fallback, 24000 / 1001 Hz");
+			Assert::AreEqual<uint64_t>(window(fallbackHz), probe.WindowPictures(), L"window unchanged at the fallback");
+			Assert::AreEqual<uint64_t>(24, probe.WindowPictures(), L"about 1 s at 23.976 Hz");
+			Assert::AreEqual<uint64_t>(24, RunUntilHandoff(probe, TenBit(0), 100), L"the window still decides the hand-off");
+
+			probe.Reset(Signal(ColorSpace::BT_2020, 24.0));
+			Assert::IsTrue(entries().empty(), L"a measured rate removes the site");
+			Assert::AreEqual<uint64_t>(window(24.0), probe.WindowPictures());
+			Assert::AreEqual<uint64_t>(24, probe.WindowPictures());
+			probe.Reset(Signal(ColorSpace::BT_2020, 60.0));
+			Assert::AreEqual<uint64_t>(window(60.0), probe.WindowPictures());
+			Assert::AreEqual<uint64_t>(60, probe.WindowPictures());
+			Assert::IsTrue(entries().empty(), L"still measured");
+
+			// Negative control: measured rates only.
+			DolbyVisionTunnelHandoffProbe measuredOnly;
+			measuredOnly.Reset(Signal(ColorSpace::BT_2020, 60000.0 / 1001.0));
+			measuredOnly.Reset(Signal(ColorSpace::REC_709, 50.0));
+			Assert::IsTrue(entries().empty(), L"negative control: a measured rate never adds the site");
+			Assert::AreEqual<uint64_t>(50, measuredOnly.WindowPictures());
 		}
 
 		TEST_METHOD(OnlyNonTunnelSignalsAreHandedOff)

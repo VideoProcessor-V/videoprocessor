@@ -2184,6 +2184,222 @@ namespace SoakInvariants
 	}
 
 	// -------------------------------------------------------------------------
+	// P-LATENCY L1: ExitLatencyMs freshness (latency gauge vs render stall), pure CPU
+	// -------------------------------------------------------------------------
+	// ExitLatencyMs() is a LAST-SUBMIT gauge: the renderer rewrites it once per completed render with that
+	// frame's capture-to-submit delay and otherwise keeps the old value. Sampled during a render stall it
+	// re-reports the last completed frame (Phase13 seed 12186967760400 run 0 re-reported the FIRST frame's
+	// 7.9 s start-up latency at all five B1 samples while frame 2 compiled on the render thread). A sample is
+	// therefore a latency measurement only when the renderer demonstrably completed a render since the
+	// previous sample (or since the leg's freshness baseline for the first sample). Freshness needs BOTH:
+	//   - counterAdvanced: the renderer-side counter RendererRenderLoad::gpuQueriesIssued (incremented by
+	//     the render thread for every timed render it starts, never by the harness) moved forward;
+	//   - gaugeRewritten: the gauge value itself changed. A completed render stores a new QPC-derived double,
+	//     so an unchanged value means no render completed. This also rejects the one case the counter alone
+	//     cannot: a render that STARTED (counter moved) but is still compiling when the sample is taken.
+	// Stale samples are never dropped silently: they are stall evidence and are reported per sample.
+	struct LatencyGaugeSample
+	{
+		int frameIndex = 0;             // measured-window frame index (f - warmupFrames)
+		double exitLatencyMs = 0.0;     // renderer ExitLatencyMs() at this sample
+		size_t queueDepth = 0;          // renderer GetFrameQueueSize() at this sample
+		double elapsedMs = 0.0;         // wall time since the leg's freshness baseline (main-loop start)
+		bool counterAvailable = false;  // GetRenderLoad supported and gpuQueriesIssued > 0 at this sample
+		uint64_t submissionCounter = 0; // RendererRenderLoad::gpuQueriesIssued at this sample
+		bool counterAdvanced = false;
+		bool gaugeRewritten = false;
+		bool fresh = false;             // counterAvailable && counterAdvanced && gaugeRewritten
+	};
+
+	// Classifies one sample against the previous sample (or the baseline read at the leg's main-loop start).
+	// previousCounter is 0 when the previous read was unavailable, so any positive counter then counts as advanced.
+	inline void ClassifyLatencyGaugeSample(LatencyGaugeSample& sample, uint64_t previousCounter, double previousGaugeMs)
+	{
+		sample.counterAdvanced = sample.counterAvailable && sample.submissionCounter > previousCounter;
+		sample.gaugeRewritten = sample.exitLatencyMs != previousGaugeMs;
+		sample.fresh = sample.counterAvailable && sample.counterAdvanced && sample.gaugeRewritten;
+	}
+
+	enum class LatencyGaugeVerdictKind
+	{
+		Pass,
+		NoSamples,          // nothing measured: latency unproven (fail closed)
+		CounterUnavailable, // freshness unprovable (fail closed, own message)
+		Stall,              // at least one stale sample: render stall, never reported as a latency value
+		Latency,            // all samples fresh and their median exceeds the ceiling
+		TooFewSamples,      // all samples fresh but fewer than the phase's statistic needs (fail closed)
+	};
+
+	struct LatencyGaugeVerdict
+	{
+		LatencyGaugeVerdictKind kind = LatencyGaugeVerdictKind::NoSamples;
+		size_t sampleCount = 0;
+		size_t freshCount = 0;
+		size_t staleCount = 0;
+		size_t unavailableCount = 0;
+		std::vector<double> freshLatenciesMs; // fresh samples only, in sample order
+		double freshMedianMs = 0.0;           // ComputeTimingStats p50 over fresh samples only (0 when none)
+		size_t longestStaleRun = 0;           // consecutive non-fresh samples
+		double longestStaleRunMs = 0.0;       // from the sample before the run (or the baseline) to its last sample
+		int longestStaleRunFirstFrame = -1;
+		int longestStaleRunLastFrame = -1;
+		std::string sampleTable;              // per-sample list: frame, latency, fresh, queue depth, evidence
+		std::string message;                  // empty on Pass
+		bool Passed() const { return kind == LatencyGaugeVerdictKind::Pass; }
+	};
+
+	inline std::string FormatLatencyGaugeSamples(const std::vector<LatencyGaugeSample>& samples)
+	{
+		std::ostringstream os;
+		os << std::fixed << std::setprecision(1);
+		for (const LatencyGaugeSample& s : samples)
+		{
+			os << "\n  frame=" << s.frameIndex << " t=" << s.elapsedMs << "ms latency=" << s.exitLatencyMs
+			   << "ms fresh=" << (s.fresh ? 1 : 0) << " queue=" << s.queueDepth;
+			if (s.counterAvailable)
+				os << " counter=" << s.submissionCounter;
+			else
+				os << " counter=unavailable";
+			os << " counter_advanced=" << (s.counterAdvanced ? 1 : 0) << " gauge_rewritten=" << (s.gaugeRewritten ? 1 : 0);
+		}
+		return os.str();
+	}
+
+	// Evaluates already-classified samples. maxMedianMs is the caller's derived ceiling (pass +infinity when
+	// the caller has no ceiling of its own and only needs the stall/availability verdict and the fresh median).
+	// Precedence: NoSamples > CounterUnavailable > Stall > Latency. A stale sample is never a latency verdict and
+	// never enters freshMedianMs.
+	inline LatencyGaugeVerdict EvaluateLatencyGaugeSamples(const std::vector<LatencyGaugeSample>& samples,
+		double maxMedianMs, const std::string& label)
+	{
+		LatencyGaugeVerdict v;
+		v.sampleCount = samples.size();
+		v.sampleTable = FormatLatencyGaugeSamples(samples);
+		size_t run = 0;
+		for (size_t i = 0; i < samples.size(); ++i)
+		{
+			const LatencyGaugeSample& s = samples[i];
+			if (!s.counterAvailable)
+				++v.unavailableCount;
+			if (s.fresh)
+			{
+				++v.freshCount;
+				v.freshLatenciesMs.push_back(s.exitLatencyMs);
+				run = 0;
+				continue;
+			}
+			++v.staleCount;
+			++run;
+			if (run > v.longestStaleRun)
+			{
+				const size_t first = i + 1u - run;
+				const double startMs = first > 0u ? samples[first - 1u].elapsedMs : 0.0;
+				v.longestStaleRun = run;
+				v.longestStaleRunMs = s.elapsedMs - startMs;
+				v.longestStaleRunFirstFrame = samples[first].frameIndex;
+				v.longestStaleRunLastFrame = s.frameIndex;
+			}
+		}
+		v.freshMedianMs = ComputeTimingStats(v.freshLatenciesMs).p50;
+
+		std::ostringstream os;
+		os << std::fixed << std::setprecision(1);
+		if (samples.empty())
+		{
+			v.kind = LatencyGaugeVerdictKind::NoSamples;
+			os << label << ": no ExitLatencyMs samples in the measured window; latency unproven";
+		}
+		else if (v.unavailableCount > 0u)
+		{
+			v.kind = LatencyGaugeVerdictKind::CounterUnavailable;
+			os << label << ": renderer submission counter unavailable at " << v.unavailableCount << " of " << samples.size()
+			   << " samples (GetRenderLoad unsupported or gpuQueriesIssued=0); latency-gauge freshness unprovable; samples:"
+			   << v.sampleTable;
+		}
+		else if (v.staleCount > 0u)
+		{
+			v.kind = LatencyGaugeVerdictKind::Stall;
+			os << label << " render stall in the measured window: no frame submitted for " << v.longestStaleRun
+			   << " consecutive samples (~" << v.longestStaleRunMs << " ms, frames " << v.longestStaleRunFirstFrame << ".."
+			   << v.longestStaleRunLastFrame << "); latency gauge stale (" << v.staleCount << " of " << samples.size()
+			   << " samples stale; fresh median=" << v.freshMedianMs << " ms over " << v.freshCount << " fresh); samples:"
+			   << v.sampleTable;
+		}
+		else if (v.freshMedianMs > maxMedianMs)
+		{
+			v.kind = LatencyGaugeVerdictKind::Latency;
+			os << label << ": median ExitLatencyMs=" << v.freshMedianMs << " ms over " << v.freshCount
+			   << " fresh samples exceeded ceiling " << maxMedianMs << " ms; samples:" << v.sampleTable;
+		}
+		else
+		{
+			v.kind = LatencyGaugeVerdictKind::Pass;
+		}
+		v.message = os.str();
+		return v;
+	}
+
+	// P-LATENCY rework (R1-B1): every soak phase that samples ExitLatencyMs judges ONE measured window with the B1 rule.
+	// The 151bf3f0f helper (RequireFreshLatencySamples + FreshLatencyGaugeSamples) dropped stale samples, logged them and
+	// passed whenever minFresh fresh samples remained: a render stall inside Phases 10-12 or the Phase 13 canonical
+	// checkpoint became log-only (detector weakening while the cause, platency-spec part b / job L2, is unfixed). Now a
+	// stale sample anywhere in a phase's window is a Stall verdict (explicit failure, per-sample list) and no consumer
+	// ever receives a filtered sample set: a window that passes is all-fresh, so the phase's own statistic sees exactly
+	// the samples that were taken. There is NO per-phase stall allowance: no phase declares a harness event whose design
+	// makes "no frame completed for a whole sample stride" expected. The live toggles (10a, 11) and pathway flips are
+	// applied between frames and the renderer keeps presenting; the 12a A2 / 12b B2 overload sheds frames but keeps
+	// rendering; a render-thread compile long enough to span a stride is the very defect job L2 must fix.
+	// minSamples is the sample count each phase's statistic already needed (unchanged from 151bf3f0f's minFresh).
+	struct LatencyWindowSpec
+	{
+		const char* phase;  // phase label that opens every verdict message
+		size_t minSamples;  // samples the phase's own statistic needs; fewer fails closed (TooFewSamples)
+	};
+
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase10aCycle{ "Phase 10a dither_need cycle", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase10aPostFlipOriginal{ "Phase 10a post-flip Original", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase10bDrift{ "Phase 10b latency drift", 3u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOn{ "Phase 11 InputQueueTiming ON", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOff{ "Phase 11 InputQueueTiming OFF", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12aA1{ "Phase 12a A1", 3u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12aA2{ "Phase 12a A2", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12bB1{ "Phase 12b B1", 10u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12bB2{ "Phase 12b B2", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase13Canonical{ "Phase 13 B1 canonical", 1u };
+
+	// Every soak latency window except the Phase 13 per-run B1 (which keeps its own ceiling via EvaluateLatencyGaugeSamples).
+	inline constexpr std::array<LatencyWindowSpec, 10> kSoakLatencyWindows{ {
+		kLatencyWindowPhase10aCycle, kLatencyWindowPhase10aPostFlipOriginal, kLatencyWindowPhase10bDrift,
+		kLatencyWindowPhase11QueueTimingOn, kLatencyWindowPhase11QueueTimingOff, kLatencyWindowPhase12aA1,
+		kLatencyWindowPhase12aA2, kLatencyWindowPhase12bB1, kLatencyWindowPhase12bB2, kLatencyWindowPhase13Canonical } };
+
+	inline std::string LatencyWindowLabel(const LatencyWindowSpec& spec, const std::string& legName)
+	{
+		if (legName.empty())
+			return spec.phase;
+		return std::string(spec.phase) + " [" + legName + "]";
+	}
+
+	// One phase window: NoSamples > CounterUnavailable > Stall > Latency (only when maxMedianMs is finite) > TooFewSamples.
+	// Phases whose bar is relative (ON vs OFF, pre vs post, OLS slope, gauge vs queue depth) pass +infinity and apply
+	// their unchanged bar to the returned all-fresh window themselves.
+	inline LatencyGaugeVerdict EvaluateLatencyWindow(const std::vector<LatencyGaugeSample>& samples, const LatencyWindowSpec& spec,
+		const std::string& legName, double maxMedianMs)
+	{
+		const std::string label = LatencyWindowLabel(spec, legName);
+		LatencyGaugeVerdict v = EvaluateLatencyGaugeSamples(samples, maxMedianMs, label);
+		if (v.Passed() && v.sampleCount < spec.minSamples)
+		{
+			v.kind = LatencyGaugeVerdictKind::TooFewSamples;
+			std::ostringstream os;
+			os << label << ": only " << v.sampleCount << " ExitLatencyMs samples in the measured window (need " << spec.minSamples
+			   << "); latency unproven; samples:" << v.sampleTable;
+			v.message = os.str();
+		}
+		return v;
+	}
+
+	// -------------------------------------------------------------------------
 	// DELTA-BLOCKER-1: Structured Target-Model Unified Profile Builder (Pure CPU)
 	// Guarantees every setting lives in its exact schema-owned group section and
 	// never emits duplicate section headers.

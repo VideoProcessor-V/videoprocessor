@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Owner decision 2026-10-17 (newlldv repurposed): BT.2020 10/12-bit without DRM InfoFrame is treated as PQ/BT.2020
@@ -53,6 +55,10 @@ struct HdrInferenceSignal
 	bool explicitSettingsForbid = false;
 	uint64_t signalKey = 0;             // signal contract identity; change starts a new epoch
 };
+
+// HI-2: the colorimetry of a signal (colorspace, EOTF, HDR InfoFrame, LLDV indication, DV tunnel); NOT the signal key, rate,
+// mode or bit depth. An SDR veto carries across an epoch change (and a signal gap) while this stays the same.
+uint64_t HdrColorimetryKey(const HdrInferenceSignal& signal);
 
 struct HdrInferenceEligibility
 {
@@ -157,7 +163,7 @@ private:
 	// The SDR veto is VP's; Bill's original heuristic has none.
 	bool VetoOn() const { return m_options.sdrVeto && !m_options.originalHeuristic; }
 	HdrInferenceUpdate Flip(HdrInferenceEvent event);
-	void StartEpoch(uint64_t nowMs, uint64_t signalKey);
+	void StartEpoch(uint64_t nowMs, uint64_t signalKey, uint64_t colorKey);
 	void ResetShots();
 
 	HdrInferenceOptions m_options;
@@ -165,6 +171,8 @@ private:
 	const char* m_reason = "newlldv off";
 	uint64_t m_epoch = 0;
 	uint64_t m_signalKey = 0;
+	uint64_t m_colorKey = 0;   // HI-2: HdrColorimetryKey of the current epoch's signal
+	HdrInferenceState m_suspendedFrom = HdrInferenceState::InferredPq;   // HI-2: the state a signal gap suspended
 	uint64_t m_candidateSinceMs = 0;
 	// Veto bookkeeping for the current shot and epoch.
 	uint64_t m_lastPictureMs = 0;
@@ -178,6 +186,17 @@ private:
 	uint64_t m_suspendedSinceMs = 0;
 	bool m_resumedAfterGap = false;
 };
+
+// U7 demand-driven (owner 2026-12-05 10:18): the SDR veto reads U7 for its shot boundaries (HdrVetoCutDetector via
+// SceneRecordReader::CutOf). `running` = the veto measures pictures on the VP-V pathway (the caller's measure flag). True holds the
+// frame-analysis store raise (reason "HDR veto") for renderer `host`; false (stopped, Original pathway, teardown) withdraws it.
+// A null host (no single renderer to key it) holds nothing: the veto keeps its visible GridHistCut fallback. Idempotent; any thread.
+namespace HdrInference
+{
+	void SyncSceneDemand(const void* host, bool running);
+	// Whether this veto currently holds the raise (tests, status).
+	bool SceneDemandActive();
+}
 
 // Picture statistics for the veto (sparse limited 10-bit luma grid): SDR evidence when active
 // picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827).

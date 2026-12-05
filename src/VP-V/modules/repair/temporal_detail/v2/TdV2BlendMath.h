@@ -40,6 +40,11 @@ namespace TdV2
 	// Huber pixel outlier knee: r = d^2 / C_kk > 3^2 = 9 (standard 3-sigma Gaussian tail P(|z| > 3) = 0.27%, refs/111:255).
 	constexpr double kHuberKneeSq = 9.0;
 
+	// CHR-HIGH-4 anchor held-out veto (CPU TdV2Chroma.cpp and GPU TdV2ChromaGpu.cpp share these):
+	// mid-band NCC floor cap (a coarse "same structure" bar) and the mid-variance floor factor (2 * gainMid * quant variance).
+	constexpr double kAnchorHeldOutNccCap = 0.5;
+	constexpr double kAnchorHeldOutMidFloorFactor = 2.0;
+
 	// Pixel-domain band bound multiplier kappa_c when codec transform is unknown (TD-U3 / Owner D3):
 	// strict default 1.0, adjustable range [1.0, 3.0].
 	constexpr double kPixelBoundKappaMin = 1.0;
@@ -752,6 +757,43 @@ namespace TdV2
 		return top + (bot - top) * ty;
 	}
 
+	// P-TD C7 (spec C7; owner 12-05): 3x3 max-dilation of the per-cell add-back fractions before the bilinear interpolation, so a
+	// violated cell's repair reaches the pixels between its centre and its neighbours' centres (cells with f = 0 no longer pull it
+	// to zero). Neighbourhood clamped at the grid edge; sources with excludeAsSource != 0 (non-finite statistics) or a non-finite
+	// fraction contribute 0. Output is >= 0.
+	inline std::vector<double> DilateCellFractions3x3(const std::vector<double>& frac,
+	                                                   const std::vector<uint8_t>& excludeAsSource, int cellsW, int cellsH)
+	{
+		std::vector<double> out;
+		if (cellsW <= 0 || cellsH <= 0)
+			return out;
+		const size_t n = static_cast<size_t>(cellsW) * static_cast<size_t>(cellsH);
+		out.assign(n, 0.0);
+		if (frac.size() < n)
+			return out;
+		for (int cy = 0; cy < cellsH; ++cy)
+		{
+			for (int cx = 0; cx < cellsW; ++cx)
+			{
+				double m = 0.0;
+				for (int dy = -1; dy <= 1; ++dy)
+				{
+					for (int dx = -1; dx <= 1; ++dx)
+					{
+						const int nx = (std::max)(0, (std::min)(cellsW - 1, cx + dx));
+						const int ny = (std::max)(0, (std::min)(cellsH - 1, cy + dy));
+						const size_t ni = static_cast<size_t>(ny) * cellsW + nx;
+						const bool excluded = ni < excludeAsSource.size() && excludeAsSource[ni] != 0u;
+						if (!excluded && std::isfinite(frac[ni]))
+							m = (std::max)(m, frac[ni]);
+					}
+				}
+				out[static_cast<size_t>(cy) * cellsW + cx] = m;
+			}
+		}
+		return out;
+	}
+
 	// ---- SOTA #2: Exact Parseval Fine-Band (H = I - G_fine) Bicubic Warp Variance Transfer Gain ----
 	// Computes beta_HP(vx, vy) = ||H * W(vx, vy)||_2^2 / ||H||_2^2 using shared VpComposed::CubicWeights
 	// and U2 VpUnit::BandFromBase::kSigmaFine taps (Rule 1: zero invented constants; exact 1.0 at integer shifts).
@@ -1062,7 +1104,7 @@ namespace TdV2
 	// - Under ANY spatially blurred reference Y_k = G * s + e_k (0 < G < 1):
 	//     blurExcess = 2 * G * (1 - G) * E[s^2] - 2 * U_k,
 	//     tested against the 2-sigma null sampling SE = 4.0 * sqrt(ownCkk * refE / nEffOwn)
-	//     (97.7% one-sided confidence, matching kMinLockSeparationZ = 2.0 in TdV2FrameRole.h).
+	//     (97.7% one-sided confidence, matching kMinLockSeparationZ = 2.0 in quality_pattern/FrameRoleDetector.h).
 	inline bool IsRefSpatiallyBlurrier(
 		double curBandE,
 		double refBandE,

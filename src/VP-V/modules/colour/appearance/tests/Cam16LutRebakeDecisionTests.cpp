@@ -1,0 +1,691 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// P6-CAM16 (SCO-C-1) red contract, part 2: the cache's re-bake decision on a slewing room
+// (pinned API: Cam16LutCache::RebakeDecision Cam16LutCache::Decide(const Key& baked, const Key& next, bool atCut,
+// int outputBits), returning Rebake or Keep). The old cache has no such decision: it re-bakes on every key change,
+// so this file does not build against it (red phase: excluded, see the commit message).
+//
+// The quarter-code bound is derived HERE from the CPU CAM16 reference (Cam16::Forward / Cam16::Inverse), never taken
+// from the production predictor. The reference LUT is the 33^3 grid the bake computes (ap_eval_core: encoded input ->
+// relative linear -> XYZ -> forward on the reference side -> M x hunt scale -> inverse on the screen side -> gamut
+// bisection -> encoded output), evaluated in double precision from the shader's own parameter list. One quarter of one
+// output code at depth b is 1 / (4 x 2^b) of full scale (10 bits: 1/4096), derived from b, never a fixed 10.
+#include "pch.h"
+#include "CppUnitTest.h"
+#include <VP-V/modules/colour/appearance/AppearanceStage.h>
+#include <VP-V/modules/colour/appearance/Cam16.h>
+#include <VP-V/modules/colour/appearance/Cam16LutCache.h>
+#include <VP-V/modules/colour/appearance/Cam16Uniforms.h>
+#include <VP-V/modules/colour/appearance/RoomLight.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace P6Cam16RebakeDecisionTestsNs
+{
+	namespace
+	{
+		using ParameterList = AppearanceStage::ParameterList;
+
+		std::wstring Wide(const std::string& s)
+		{
+			return std::wstring(s.begin(), s.end());
+		}
+
+		// One quarter of one output code at `bits` (spec: 10 bits -> 1/4096 of full scale).
+		double QuarterCode(int bits)
+		{
+			return 0.25 / std::ldexp(1.0, bits);
+		}
+
+		bool IsPerPixelIndex(size_t idx)
+		{
+			return idx == 20 || idx == 21 || idx == 22 || idx == 28;
+		}
+
+		bool IsScreenSideIndex(size_t idx)
+		{
+			return idx >= 10 && idx <= 19;
+		}
+
+		double Get(const ParameterList& p, const std::string& name)
+		{
+			for (const auto& e : p)
+				if (e.first && name == e.first)
+					return e.second;
+			Assert::Fail((L"parameter missing from the shader list: " + Wide(name)).c_str());
+			return 0.0;
+		}
+
+		uint32_t FloatBits(double v)
+		{
+			const float f = static_cast<float>(v);
+			uint32_t u = 0;
+			std::memcpy(&u, &f, sizeof(u));
+			return u;
+		}
+
+		// True when any BAKED uniform (all but 20, 21, 22, 28) differs as the float the shader receives.
+		bool BakedDiffers(const ParameterList& a, const ParameterList& b)
+		{
+			Assert::AreEqual(a.size(), b.size());
+			for (size_t i = 0; i < a.size(); ++i)
+				if (!IsPerPixelIndex(i) && FloatBits(a[i].second) != FloatBits(b[i].second))
+					return true;
+			return false;
+		}
+
+		double OneFloatUlpUp(double v)
+		{
+			const float f = static_cast<float>(v);
+			return static_cast<double>(std::nextafterf(f, f >= 0.0f ? f + 1.0f : f - 1.0f));
+		}
+
+		Cam16LutCache::Key KeyOf(const ParameterList& p, uint64_t epoch = 1u)
+		{
+			const Cam16LutCache::Key k = Cam16LutCache::KeyFromParameters(p, epoch);
+			Assert::IsTrue(k.valid, L"a complete shader list must give a valid key");
+			return k;
+		}
+
+		bool IsKeep(Cam16LutCache::RebakeDecision d)
+		{
+			return d == Cam16LutCache::RebakeDecision::Keep;
+		}
+
+		bool IsRebake(Cam16LutCache::RebakeDecision d)
+		{
+			return d == Cam16LutCache::RebakeDecision::Rebake;
+		}
+
+		// ---- CPU CAM16 reference of the baked LUT ----
+
+		// One side of the model rebuilt from the shader's uniforms: c x z enters only as a product (c = cz, z = 1) and n
+		// only through t = (1.64 - 0.29^n)^0.73, so n = ln(1.64 - t^(1/0.73)) / ln(0.29).
+		Cam16::Prepared SideFromParameters(const ParameterList& p, const std::string& prefix)
+		{
+			Cam16::Prepared q;
+			q.dc = { { Get(p, prefix + "dc_r"), Get(p, prefix + "dc_g"), Get(p, prefix + "dc_b") } };
+			q.fl = Get(p, prefix + "fl");
+			q.nbb = Get(p, prefix + "nbb");
+			q.aw = Get(p, prefix + "aw");
+			q.c = Get(p, prefix + "cz");
+			q.z = 1.0;
+			q.nc = Get(p, prefix + "nc");
+			const double t = Get(p, prefix + "t");
+			q.n = std::log(1.64 - std::pow(t, 1.0 / 0.73)) / std::log(0.29);
+			return q;
+		}
+
+		// The screen side exactly as the shader receives it: FL^0.25 (flq) and the t factor are their own uniforms there,
+		// so each has its own sensitivity (a per-uniform Lipschitz bound must see them apart).
+		struct ScreenSide
+		{
+			double dc[3] = {};
+			double fl = 1.0;
+			double nbb = 1.0;
+			double aw = 1.0;
+			double cz = 1.0;
+			double nc = 1.0;
+			double t = 1.0;
+			double flq = 1.0;
+		};
+
+		ScreenSide ScreenFromParameters(const ParameterList& p)
+		{
+			ScreenSide s;
+			s.dc[0] = Get(p, "aps_dc_r");
+			s.dc[1] = Get(p, "aps_dc_g");
+			s.dc[2] = Get(p, "aps_dc_b");
+			s.fl = Get(p, "aps_fl");
+			s.nbb = Get(p, "aps_nbb");
+			s.aw = Get(p, "aps_aw");
+			s.cz = Get(p, "aps_cz");
+			s.nc = Get(p, "aps_nc");
+			s.t = Get(p, "aps_t");
+			s.flq = Get(p, "aps_flq");
+			return s;
+		}
+
+		// Cam16::Inverse (CIE 2016 inverse, Li et al. 2017) step for step, with flq and t taken as given rather than
+		// recomputed from FL and n. Checked against Cam16::Inverse in P6Cam16_DecideKeepsAOneUlpSurroundSlew.
+		Cam16::Vec3 InverseWithShaderUniforms(const ScreenSide& s, double J, double M, double hDeg)
+		{
+			const double C = M / s.flq;
+			const double jr = (std::max)(J, 0.0) / 100.0;
+			const double k = std::sqrt(jr) * s.t;
+			const double t = (k > 1e-12 && C > 0.0) ? std::pow(C / k, 1.0 / 0.9) : 0.0;
+			const double hr = hDeg * Cam16::kPi / 180.0;
+			const double et = Cam16::Eccentricity(hr);
+			const double aa = s.aw * std::pow(jr, 1.0 / s.cz);
+			const double p1 = (t > 1e-12) ? (50000.0 / 13.0 * s.nc * s.nbb * et) / t : 0.0;
+			const double p2 = aa / s.nbb + 0.305;
+			const double p3 = 21.0 / 20.0;
+			const double sn = std::sin(hr);
+			const double cs = std::cos(hr);
+			double a = 0.0;
+			double b = 0.0;
+			if (t > 1e-12)
+			{
+				if (std::fabs(sn) >= std::fabs(cs))
+				{
+					const double p4 = p1 / sn;
+					b = p2 * (2.0 + p3) * (460.0 / 1403.0) /
+						(p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0));
+					a = b * (cs / sn);
+				}
+				else
+				{
+					const double p5 = p1 / cs;
+					a = p2 * (2.0 + p3) * (460.0 / 1403.0) /
+						(p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs));
+					b = a * (sn / cs);
+				}
+			}
+			const double ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
+			const double ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
+			const double ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
+			const Cam16::Vec3 rgb = { { Cam16::Uncompress(s.fl, ra) / s.dc[0], Cam16::Uncompress(s.fl, ga) / s.dc[1],
+				Cam16::Uncompress(s.fl, ba) / s.dc[2] } };
+			return Cam16::M16ToXyz(rgb);
+		}
+
+		// Everything of the bake that does not depend on the screen side: the forward appearance of every grid point.
+		struct ForwardGrid
+		{
+			int n = 0;
+			double gamma = 2.4;
+			double fromXyz[9] = {};
+			std::vector<Cam16::Appearance> jmh;
+			std::vector<double> signature;   // the non-screen baked uniforms this grid was built from
+		};
+
+		std::vector<double> NonScreenSignature(const ParameterList& p)
+		{
+			std::vector<double> sig;
+			for (size_t i = 0; i < p.size(); ++i)
+				if (!IsPerPixelIndex(i) && !IsScreenSideIndex(i))
+					sig.push_back(static_cast<double>(static_cast<float>(p[i].second)));
+			return sig;
+		}
+
+		ForwardGrid BuildForward(const ParameterList& p)
+		{
+			Assert::AreEqual(size_t{ 33 }, static_cast<size_t>(Cam16LutCache::kLutSize), L"the spec's grid is 33^3");
+			// The scenarios here use the power-law output (the shader's default branch); anything else fails loudly.
+			Assert::AreEqual(0.0, Get(p, "apx_pq"), L"reference covers the power-law output only");
+			Assert::AreEqual(0.0, Get(p, "apx_trc_kind"), L"reference covers the power-law output only");
+			ForwardGrid g;
+			g.n = Cam16LutCache::kLutSize;
+			g.gamma = Get(p, "apx_gamma");
+			g.signature = NonScreenSignature(p);
+			static const char* const kM[9] = { "apm_00", "apm_01", "apm_02", "apm_10", "apm_11", "apm_12", "apm_20", "apm_21", "apm_22" };
+			static const char* const kN[9] = { "apn_00", "apn_01", "apn_02", "apn_10", "apn_11", "apn_12", "apn_20", "apn_21", "apn_22" };
+			double toXyz[9] = {};
+			for (int i = 0; i < 9; ++i)
+			{
+				toXyz[i] = Get(p, kM[i]);
+				g.fromXyz[i] = Get(p, kN[i]);
+			}
+			const Cam16::Prepared ref = SideFromParameters(p, "apr_");
+			const double hunt = Get(p, "apx_hunt_scale");
+			const double last = static_cast<double>(g.n - 1);
+			g.jmh.resize(static_cast<size_t>(g.n) * g.n * g.n);
+			size_t at = 0;
+			for (int b = 0; b < g.n; ++b)
+				for (int gr = 0; gr < g.n; ++gr)
+					for (int r = 0; r < g.n; ++r)
+					{
+						const double lin[3] = { std::pow(r / last, g.gamma) * 100.0, std::pow(gr / last, g.gamma) * 100.0,
+							std::pow(b / last, g.gamma) * 100.0 };
+						const Cam16::Vec3 xyz = { { toXyz[0] * lin[0] + toXyz[1] * lin[1] + toXyz[2] * lin[2],
+							toXyz[3] * lin[0] + toXyz[4] * lin[1] + toXyz[5] * lin[2],
+							toXyz[6] * lin[0] + toXyz[7] * lin[1] + toXyz[8] * lin[2] } };
+						Cam16::Appearance a = Cam16::Forward(ref, xyz);
+						a.M *= hunt;
+						g.jmh[at++] = a;
+					}
+			return g;
+		}
+
+		// The encoded RGB output of every grid point (3 values per point), the screen side taken from `p`.
+		std::vector<double> EvalLut(const ForwardGrid& g, const ParameterList& p)
+		{
+			Assert::IsTrue(NonScreenSignature(p) == g.signature, L"forward grid reused for a different reference side");
+			const ScreenSide scr = ScreenFromParameters(p);
+			const double upper = 1.0;
+			auto outOfRange = [upper](const Cam16::Vec3& c) {
+				return !(c[0] >= -1e-4 && c[0] <= upper + 1e-4 && c[1] >= -1e-4 && c[1] <= upper + 1e-4 &&
+					c[2] >= -1e-4 && c[2] <= upper + 1e-4);
+			};
+			std::vector<double> out(g.jmh.size() * 3u);
+			for (size_t i = 0; i < g.jmh.size(); ++i)
+			{
+				const Cam16::Appearance& a = g.jmh[i];
+				auto inverseLinear = [&](double m) {
+					const Cam16::Vec3 x = InverseWithShaderUniforms(scr, a.J, m, a.h);
+					const double* f = g.fromXyz;
+					return Cam16::Vec3{ { (f[0] * x[0] + f[1] * x[1] + f[2] * x[2]) * 0.01,
+						(f[3] * x[0] + f[4] * x[1] + f[5] * x[2]) * 0.01,
+						(f[6] * x[0] + f[7] * x[1] + f[8] * x[2]) * 0.01 } };
+				};
+				Cam16::Vec3 lin = inverseLinear(a.M);
+				if (outOfRange(lin))
+				{
+					// The bake's gamut step: 6 bisections on M, else the display's own per-channel clip.
+					double lo = 0.0;
+					double hi = a.M;
+					bool foundInRange = !outOfRange(inverseLinear(0.0));
+					for (int k = 0; k < 6; ++k)
+					{
+						const double mid = 0.5 * (lo + hi);
+						if (outOfRange(inverseLinear(mid)))
+							hi = mid;
+						else
+						{
+							lo = mid;
+							foundInRange = true;
+						}
+					}
+					const Cam16::Vec3 bisected = inverseLinear(lo);
+					if (foundInRange)
+						lin = bisected;
+					else
+					{
+						const bool finite = std::isfinite(lin[0]) && std::isfinite(lin[1]) && std::isfinite(lin[2]);
+						const Cam16::Vec3 src = finite ? lin : bisected;
+						for (int c = 0; c < 3; ++c)
+							lin[c] = (std::min)(upper, (std::max)(0.0, src[c]));
+					}
+				}
+				for (int c = 0; c < 3; ++c)
+				{
+					const double enc = std::pow((std::max)(lin[c], 0.0), 1.0 / g.gamma);
+					if (!std::isfinite(enc))
+						Assert::Fail((L"CPU reference LUT not finite at grid point " + std::to_wstring(i)).c_str());
+					out[i * 3u + static_cast<size_t>(c)] = enc;
+				}
+			}
+			return out;
+		}
+
+		double MaxDiff(const std::vector<double>& a, const std::vector<double>& b)
+		{
+			Assert::AreEqual(a.size(), b.size());
+			double m = 0.0;
+			for (size_t i = 0; i < a.size(); ++i)
+				m = (std::max)(m, std::fabs(a[i] - b[i]));
+			return m;
+		}
+
+		// ---- scenarios ----
+
+		// SDR source, power-law 2.4 output, BT.709, room on the sensor (anchors 8 / 20 lux), reflect 0.01 nit/lux.
+		AppearanceStage::Inputs SensorRoomInputs(double lux)
+		{
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.sourceSdr = true;
+			in.screenWhiteNits = 48.0;
+			in.outputGamma = 2.4;
+			in.room.room = RoomLight::Room::Auto;
+			in.room.reflectNitsPerLux = 0.01;
+			in.room.maxBlackNits = 1.0;
+			in.recordAvailable = true;
+			in.record.valid = true;
+			in.record.smoothedLux = lux;
+			return in;
+		}
+
+		AppearanceStage::Decision DecideFresh(const AppearanceStage::Inputs& in)
+		{
+			RoomLight::Smoother s;
+			const AppearanceStage::Decision d = AppearanceStage::Decide(in, s);
+			Assert::IsTrue(d.active);
+			return d;
+		}
+
+		// The uniform inputs AppearanceStage::Decide packs for this frame (no trim, no L11).
+		Cam16::UniformInputs UniformsOf(const AppearanceStage::Inputs& in, const AppearanceStage::Decision& d)
+		{
+			Cam16::UniformInputs ui;
+			ui.referenceWhiteNits = d.referenceWhiteNits;
+			ui.screenWhiteNits = in.screenWhiteNits;
+			ui.referenceSurround = Cam16::kSurroundDim;
+			ui.screenSurround = d.room.surround;
+			ui.veilNits = d.room.veilNits;
+			ui.strength = in.strength;
+			AppearanceStage::WhiteXyz(in.rgbToXyz, ui.whiteXyz);
+			return ui;
+		}
+
+		struct SurroundStep
+		{
+			ParameterList base;
+			ParameterList next;
+			Cam16::UniformInputs ui;
+			double deltaF = 0.0;
+		};
+
+		// The smallest step of the surround factor F (a room slew, c and Nc held) that changes a baked uniform by at least
+		// one float ulp: the finest slew the cache can ever see.
+		SurroundStep SmallestSurroundFStep(double lux)
+		{
+			const AppearanceStage::Inputs in = SensorRoomInputs(lux);
+			const AppearanceStage::Decision d = DecideFresh(in);
+			const Cam16::UniformInputs ui0 = UniformsOf(in, d);
+			SurroundStep s;
+			s.ui = ui0;
+			s.base = AppearanceStage::ShaderParameters(Cam16::PackUniforms(ui0), in, d.huntScale);
+			Assert::AreEqual(d.parameters.size(), s.base.size());
+			for (size_t i = 0; i < s.base.size(); ++i)
+				Assert::AreEqual(d.parameters[i].second, s.base[i].second, 0.0, L"the repack must equal Decide's own list");
+			const double f0 = ui0.screenSurround.F;
+			for (double delta = std::nextafter(f0, 2.0) - f0; delta < 1e-3; delta *= 2.0)
+			{
+				Cam16::UniformInputs ui = ui0;
+				ui.screenSurround.F = f0 + delta;
+				ParameterList next = AppearanceStage::ShaderParameters(Cam16::PackUniforms(ui), in, d.huntScale);
+				if (BakedDiffers(s.base, next))
+				{
+					s.next = next;
+					s.deltaF = delta;
+					return s;
+				}
+			}
+			Assert::Fail(L"no F step below 1e-3 changed a baked uniform");
+			return s;
+		}
+	}
+
+	TEST_CLASS(P6Cam16LutRebakeDecisionTests)
+	{
+	public:
+		// A 1-ulp slew of the surround (no cut) moves the LUT far below a quarter code: the cache keeps the baked LUT.
+		TEST_METHOD(P6Cam16_DecideKeepsAOneUlpSurroundSlew)
+		{
+			const SurroundStep s = SmallestSurroundFStep(12.0);
+			// The step really changed the baked key (so Keep is a decision, not equality), and only on the screen side.
+			Assert::IsFalse(Cam16LutCache::KeyEqual(KeyOf(s.base), KeyOf(s.next)));
+			for (size_t i = 0; i < s.base.size(); ++i)
+				if (!IsScreenSideIndex(i))
+					Assert::AreEqual(FloatBits(s.base[i].second), FloatBits(s.next[i].second),
+						(L"a surround slew moved a non-screen uniform: " + Wide(s.base[i].first)).c_str());
+			// The reference's inverse with the shader's uniforms equals Cam16::Inverse on the same screen conditions.
+			const Cam16::Prepared truth = Cam16::Prepare(Cam16::ScreenConditions(s.ui));
+			const ScreenSide side = ScreenFromParameters(s.base);
+			const double jmh[4][3] = { { 50.0, 20.0, 30.0 }, { 80.0, 5.0, 200.0 }, { 20.0, 30.0, 300.0 }, { 95.0, 2.0, 100.0 } };
+			for (const auto& q : jmh)
+			{
+				const Cam16::Vec3 want = Cam16::Inverse(truth, q[0], q[1], q[2]);
+				const Cam16::Vec3 got = InverseWithShaderUniforms(side, q[0], q[1], q[2]);
+				for (int c = 0; c < 3; ++c)
+					Assert::AreEqual(want[c], got[c], 1e-3 * (std::max)(1.0, std::fabs(want[c])), L"reference inverse drifted");
+			}
+			const ForwardGrid g = BuildForward(s.base);
+			const double diff = MaxDiff(EvalLut(g, s.base), EvalLut(g, s.next));
+			Assert::IsTrue(diff <= QuarterCode(10), (L"precondition: 1-ulp F step moved the LUT " + std::to_wstring(diff)).c_str());
+			for (int bits : { 10, 8 })
+				Assert::IsTrue(IsKeep(Cam16LutCache::Decide(KeyOf(s.base), KeyOf(s.next), false, bits)),
+					(L"a 1-ulp surround slew must keep the baked LUT at " + std::to_wstring(bits) + L" bits").c_str());
+		}
+
+		// A slew step whose CPU-reference LUT change is just over a quarter code (and a large one) re-bakes.
+		TEST_METHOD(P6Cam16_DecideRebakesASlewStepBeyondAQuarterCode)
+		{
+			const AppearanceStage::Decision d0 = DecideFresh(SensorRoomInputs(12.0));
+			const ForwardGrid g = BuildForward(d0.parameters);
+			const std::vector<double> lut0 = EvalLut(g, d0.parameters);
+
+			// The first relative lux step (doubling from 1e-5) that moves the reference LUT past a 10-bit quarter code:
+			// its change lies between one and about two quarter codes, the edge a too-optimistic predictor would miss.
+			bool found = false;
+			for (double x = 1e-5; x < 0.5 && !found; x *= 2.0)
+			{
+				const AppearanceStage::Decision d1 = DecideFresh(SensorRoomInputs(12.0 * (1.0 + x)));
+				const double diff = MaxDiff(lut0, EvalLut(g, d1.parameters));
+				if (diff > QuarterCode(10))
+				{
+					found = true;
+					Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(d0.parameters), KeyOf(d1.parameters), false, 10)),
+						(L"LUT change " + std::to_wstring(diff * 4096.0) + L" quarter-codes (10 bit) must re-bake").c_str());
+				}
+			}
+			Assert::IsTrue(found, L"precondition: some lux step must exceed a quarter code");
+
+			// A large slew (12 -> 16 lux): beyond a quarter code even at 8 bits, so both depths re-bake.
+			const AppearanceStage::Decision dBig = DecideFresh(SensorRoomInputs(16.0));
+			const double big = MaxDiff(lut0, EvalLut(g, dBig.parameters));
+			Assert::IsTrue(big > QuarterCode(8), (L"precondition: 12 -> 16 lux moved the LUT only " + std::to_wstring(big)).c_str());
+			for (int bits : { 10, 8 })
+				Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(d0.parameters), KeyOf(dBig.parameters), false, bits)),
+					(L"a large slew must re-bake at " + std::to_wstring(bits) + L" bits").c_str());
+		}
+
+		// At a cut any baked change re-bakes, however small; the same step without the cut keeps (negative control).
+		TEST_METHOD(P6Cam16_DecideRebakesAnyBakedChangeAtACut)
+		{
+			const SurroundStep s = SmallestSurroundFStep(12.0);
+			for (int bits : { 10, 8 })
+			{
+				Assert::IsTrue(IsKeep(Cam16LutCache::Decide(KeyOf(s.base), KeyOf(s.next), false, bits)),
+					L"control: without the cut the 1-ulp step keeps");
+				Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(s.base), KeyOf(s.next), true, bits)),
+					(L"a cut with a baked change must re-bake at " + std::to_wstring(bits) + L" bits").c_str());
+			}
+			// Each screen-side (room-driven) uniform alone, 1 float ulp, at a cut.
+			for (size_t idx = 10; idx <= 19; ++idx)
+			{
+				ParameterList next = s.base;
+				next[idx].second = OneFloatUlpUp(s.base[idx].second);
+				Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(s.base), KeyOf(next), true, 10)),
+					(L"1-ulp change of " + Wide(s.base[idx].first) + L" at a cut must re-bake").c_str());
+			}
+		}
+
+		// Settings edits (any baked uniform the room does not drive) re-bake at once, even at 1 float ulp.
+		TEST_METHOD(P6Cam16_DecideRebakesEveryNonSlewedSettingChange)
+		{
+			const AppearanceStage::Decision d = DecideFresh(SensorRoomInputs(12.0));
+			const ParameterList& base = d.parameters;
+			size_t checked = 0;
+			for (size_t idx = 0; idx < base.size(); ++idx)
+			{
+				// Skipped: the four per-pixel uniforms (not baked), the screen side (room-driven) and the hunt scale
+				// (it follows the room when a trim runs).
+				if (IsPerPixelIndex(idx) || IsScreenSideIndex(idx) || idx == 47)
+					continue;
+				ParameterList next = base;
+				next[idx].second = OneFloatUlpUp(base[idx].second);
+				Assert::IsFalse(Cam16LutCache::KeyEqual(KeyOf(base), KeyOf(next)), L"precondition: a baked uniform changed");
+				for (int bits : { 10, 8 })
+					Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(base), KeyOf(next), false, bits)),
+						(L"settings change of " + Wide(base[idx].first) + L" (1 ulp) must re-bake at " +
+							std::to_wstring(bits) + L" bits").c_str());
+				++checked;
+			}
+			Assert::AreEqual(size_t{ 33 }, checked);   // 48 - 4 per-pixel - 10 screen side - hunt scale
+
+			// A real settings edit: output gamma 2.4 -> 2.2.
+			AppearanceStage::Inputs in = SensorRoomInputs(12.0);
+			in.outputGamma = 2.2;
+			const AppearanceStage::Decision dg = DecideFresh(in);
+			Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(base), KeyOf(dg.parameters), false, 10)));
+		}
+
+		// Nothing baked changed: keep, also when only the per-pixel uniforms moved. A new device always re-bakes.
+		TEST_METHOD(P6Cam16_DecideKeepsPerPixelOnlyChangesAndRebakesANewDevice)
+		{
+			const AppearanceStage::Decision d = DecideFresh(SensorRoomInputs(12.0));
+			const ParameterList& base = d.parameters;
+			Assert::IsTrue(IsKeep(Cam16LutCache::Decide(KeyOf(base), KeyOf(base), false, 10)), L"identical keys keep");
+			ParameterList perPixel = base;
+			perPixel[20].second = 0.4;
+			perPixel[21].second = base[21].second * 3.0 + 0.002;
+			perPixel[22].second = base[22].second + 20.0;
+			perPixel[28].second = 0.1;
+			for (int bits : { 10, 8 })
+				Assert::IsTrue(IsKeep(Cam16LutCache::Decide(KeyOf(base), KeyOf(perPixel), false, bits)),
+					L"strength / veil / screen nits / knee are applied per pixel: no re-bake");
+			Assert::IsTrue(IsRebake(Cam16LutCache::Decide(KeyOf(base, 1u), KeyOf(base, 2u), false, 10)),
+				L"a device epoch change must re-bake");
+		}
+
+		// 600 frames of a room slewing below 1 %/s with two cuts. Every Keep frame's true LUT stays within a quarter code
+		// of the baked LUT at 10 and at 8 bits, and the re-bake count stays within the derived bar:
+		//   rebakes <= ceil(sum_k L_k x TV_k / quarter code) + cuts,
+		// TV_k = total variation of baked uniform k between cuts, L_k = the CPU-reference Lipschitz constant of the LUT
+		// (max over the whole grid) in uniform k, maximised over frames sampled along the run. A first-order predictor
+		// sum_k L_k |dk| that is at least a bound of the true change can re-bake only after accumulating more than a quarter
+		// code of predicted change, hence at most that many times between cuts.
+		TEST_METHOD(P6Cam16_SlewedRoomSixHundredFramesStayWithinAQuarterCodeWithFewRebakes)
+		{
+			const int kFrames = 600;
+			const double dt = 1.0 / 60.0;   // the scenario's frame period (any works: the slew is per second; 600 frames = 10 s)
+			const int kCutA = 200;
+			const int kCutB = 400;
+			AppearanceStage::Inputs in = SensorRoomInputs(10.0);
+			RoomLight::Smoother smoother;
+			std::vector<ParameterList> frames;
+			std::vector<bool> cuts;
+			double lastLux = 0.0;
+			for (int i = 0; i < kFrames; ++i)
+			{
+				in.now = i * dt;
+				in.record.smoothedLux = i == 0 ? 10.0 : 40.0;   // a lamp switched on: the smoother slews toward it
+				in.atCut = i == kCutA || i == kCutB;
+				const AppearanceStage::Decision d = AppearanceStage::Decide(in, smoother);
+				Assert::IsTrue(d.active);
+				if (i > 0 && !in.atCut)
+				{
+					// The scenario is the spec's: the applied room light slews, below 1 %/s, every frame.
+					Assert::IsTrue(d.room.appliedLux > lastLux, L"precondition: the room slews every frame");
+					Assert::IsTrue(d.room.appliedLux <= lastLux * std::pow(1.01, dt) * (1.0 + 1e-12),
+						L"precondition: the slew stays below 1 %/s");
+				}
+				lastLux = d.room.appliedLux;
+				frames.push_back(d.parameters);
+				cuts.push_back(in.atCut);
+			}
+
+			const ForwardGrid g = BuildForward(frames[0]);   // the reference side is the same on every frame (checked)
+			const std::vector<double> lut0 = EvalLut(g, frames[0]);
+
+			struct Chain
+			{
+				int bits = 10;
+				double bound = 0.0;
+				size_t baked = 0;
+				std::vector<double> bakedLut;
+				int rebakes = 0;
+				int cutRebakes = 0;
+				double maxKeepDiff = 0.0;
+			};
+			Chain chains[2];
+			chains[0].bits = 10;
+			chains[1].bits = 8;
+			for (Chain& c : chains)
+			{
+				c.bound = QuarterCode(c.bits);
+				c.bakedLut = lut0;
+			}
+
+			int exactKeyChanges = 0;          // re-bakes of the old exact-key cache (every changed baked key)
+			double neverRebakeDrift = 0.0;    // a cache that never re-bakes before the first cut
+			for (int i = 1; i < kFrames; ++i)
+			{
+				const std::vector<double> lut = EvalLut(g, frames[static_cast<size_t>(i)]);
+				if (i < kCutA)
+					neverRebakeDrift = (std::max)(neverRebakeDrift, MaxDiff(lut, lut0));
+				if (BakedDiffers(frames[static_cast<size_t>(i) - 1u], frames[static_cast<size_t>(i)]))
+					++exactKeyChanges;
+				for (Chain& c : chains)
+				{
+					const ParameterList& baked = frames[c.baked];
+					const ParameterList& next = frames[static_cast<size_t>(i)];
+					const Cam16LutCache::RebakeDecision r =
+						Cam16LutCache::Decide(KeyOf(baked), KeyOf(next), cuts[static_cast<size_t>(i)], c.bits);
+					Assert::IsTrue(IsKeep(r) || IsRebake(r), L"Decide returned neither Keep nor Rebake");
+					if (cuts[static_cast<size_t>(i)] && BakedDiffers(baked, next))
+						Assert::IsTrue(IsRebake(r), (L"a cut with a baked change must re-bake (frame " + std::to_wstring(i) + L")").c_str());
+					if (IsRebake(r))
+					{
+						c.baked = static_cast<size_t>(i);
+						c.bakedLut = lut;
+						++c.rebakes;
+						if (cuts[static_cast<size_t>(i)])
+							++c.cutRebakes;
+					}
+					else
+					{
+						const double diff = MaxDiff(lut, c.bakedLut);
+						c.maxKeepDiff = (std::max)(c.maxKeepDiff, diff);
+						Assert::IsTrue(diff <= c.bound,
+							(L"Keep frame " + std::to_wstring(i) + L" at " + std::to_wstring(c.bits) + L" bits is " +
+								std::to_wstring(diff / c.bound) + L" quarter codes from the baked LUT").c_str());
+					}
+				}
+			}
+
+			// Negative control 1: the run drifts beyond a quarter code at both depths, so a cache that never re-bakes fails
+			// the bound above (the Keep check has teeth).
+			Assert::IsTrue(neverRebakeDrift > QuarterCode(8),
+				(L"precondition: the slew before the first cut moved the LUT only " + std::to_wstring(neverRebakeDrift)).c_str());
+
+			// The derived re-bake bar.
+			std::vector<size_t> slewed;
+			for (size_t k = 0; k < frames[0].size(); ++k)
+			{
+				if (IsPerPixelIndex(k))
+					continue;
+				for (size_t i = 1; i < frames.size(); ++i)
+					if (FloatBits(frames[i][k].second) != FloatBits(frames[0][k].second))
+					{
+						slewed.push_back(k);
+						break;
+					}
+			}
+			Assert::IsFalse(slewed.empty(), L"precondition: the room moved baked uniforms");
+			const size_t samples[] = { 0, 100, 199, 200, 300, 399, 400, 500, 599 };
+			double predictedTotal = 0.0;
+			for (size_t k : slewed)
+			{
+				Assert::IsTrue(IsScreenSideIndex(k), (L"a room slew moved a non-screen uniform: " + Wide(frames[0][k].first)).c_str());
+				double tv = 0.0;
+				for (size_t i = 1; i < frames.size(); ++i)
+					if (!cuts[i])
+						tv += std::fabs(frames[i][k].second - frames[i - 1u][k].second);
+				if (!(tv > 0.0))
+					continue;   // moved only at the cuts: counted in the cut term
+				const double h = tv / 32.0;
+				double lip = 0.0;
+				for (size_t s : samples)
+				{
+					ParameterList bumped = frames[s];
+					bumped[k].second += h;
+					lip = (std::max)(lip, MaxDiff(EvalLut(g, bumped), EvalLut(g, frames[s])) / h);
+				}
+				predictedTotal += lip * tv;
+			}
+			const int cutCount = 2;
+			for (const Chain& c : chains)
+			{
+				const int bar = static_cast<int>(std::ceil(predictedTotal / c.bound)) + cutCount;
+				const std::wstring summary = std::to_wstring(c.bits) + L" bits: " + std::to_wstring(c.rebakes) + L" re-bakes (" +
+					std::to_wstring(c.cutRebakes) + L" at cuts), bar " + std::to_wstring(bar) + L", old cache " +
+					std::to_wstring(exactKeyChanges) + L", worst Keep " + std::to_wstring(c.maxKeepDiff / c.bound) + L" quarter codes";
+				Logger::WriteMessage(summary.c_str());
+				// Negative control 2: the old cache (re-bake on every changed key) exceeds the bar.
+				Assert::IsTrue(bar < exactKeyChanges, (L"precondition: the bar must reject the old cache; " + summary).c_str());
+				Assert::IsTrue(c.rebakes <= bar, (L"too many re-bakes; " + summary).c_str());
+			}
+		}
+	};
+}

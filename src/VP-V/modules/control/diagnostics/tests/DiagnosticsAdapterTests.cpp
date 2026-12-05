@@ -4,6 +4,7 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/input/signal/DvCompareCaptureSink.h>
+#include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
@@ -347,18 +348,8 @@ namespace
 		}
 	}
 
-	// ScreenshotDirectory's / ReadUserShader's / ShaderCacheTestFolder's override reads.
-	bool OldWide(const wchar_t* name, std::wstring& out)
-	{
-		wchar_t overrideDir[1024] = {};
-		const DWORD overrideLength = GetEnvironmentVariableW(name, overrideDir, 1024);
-		if (overrideLength > 0 && overrideLength < 1024)
-		{
-			out = std::wstring(overrideDir, overrideLength);
-			return true;
-		}
-		return false;
-	}
+	// ReadUserShader's / ShaderCacheTestFolder's override reads. (P-BILL A4: ScreenshotDirectory's override is gone;
+	// the renderer writes to Bill's <exe dir>\screenshots again.)
 	bool OldNarrow(const char* name, std::string& out)
 	{
 		char overrideDir[1024] = {};
@@ -421,22 +412,15 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TestFolderOverridesReadTheSameVariables)
 		{
-			Assert::AreEqual("VP_TEST_SCREENSHOT_DIR", VpDiagnostics::TestFolderVariable(VpDiagnostics::TestFolder::Screenshots));
 			Assert::AreEqual("VP_TEST_SHADER_DIR", VpDiagnostics::TestFolderVariable(VpDiagnostics::TestFolder::Shaders));
 			Assert::AreEqual("VP_TEST_SHADER_CACHE_DIR", VpDiagnostics::TestFolderVariable(VpDiagnostics::TestFolder::ShaderCache));
-			const EnvRestore restoreScreenshots("VP_TEST_SCREENSHOT_DIR");
 			const EnvRestore restoreShaders("VP_TEST_SHADER_DIR");
 			const EnvRestore restoreCache("VP_TEST_SHADER_CACHE_DIR");
 			const std::wstring longValue(1100, L'x');
 			for (const wchar_t* value : { L"", L"C:\\tmp\\vp-test", longValue.c_str() })
 			{
-				SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", value[0] ? value : nullptr);
 				SetEnvironmentVariableA("VP_TEST_SHADER_DIR", value[0] ? std::string(CStringA(value).GetString()).c_str() : nullptr);
 				SetEnvironmentVariableA("VP_TEST_SHADER_CACHE_DIR", value[0] ? std::string(CStringA(value).GetString()).c_str() : nullptr);
-				std::wstring oldW, newW;
-				Assert::AreEqual(OldWide(L"VP_TEST_SCREENSHOT_DIR", oldW),
-					VpDiagnostics::TestFolderOverride(VpDiagnostics::TestFolder::Screenshots, newW));
-				Assert::IsTrue(oldW == newW);
 				for (const auto folder : { VpDiagnostics::TestFolder::Shaders, VpDiagnostics::TestFolder::ShaderCache })
 				{
 					std::string oldA, newA;
@@ -445,6 +429,36 @@ namespace VideoProcessorTest
 					Assert::AreEqual(oldA, newA);
 				}
 			}
+		}
+
+		// P-BILL A4 (revert of 625def2d6): the renderer writes captures to Bill's <exe dir>\screenshots and nothing reads
+		// VP_TEST_SCREENSHOT_DIR any more, so the state report looks where the renderer writes. Fails when the override
+		// (or the seam that resolved it) is still there, or the report still redirects its thumbnail search.
+		TEST_METHOD(TheScreenshotFolderOverrideIsGone)
+		{
+			const std::string root = SettingsTestSupport::RepoRoot();
+			const char* const files[] = {
+				"src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsAdapter.h",
+				"src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsReportRun.h",
+				"src\\VP-V\\host\\LvrHostAccess.inl",
+				"src\\VP-V\\host\\VpvLvrSeam.h",
+				"src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp",
+				"tools\\vp-scale-render\\VpScaleRenderCore.h",
+			};
+			for (const char* file : files)
+			{
+				const std::string text = SettingsTestSupport::ReadFile(root + file);
+				const std::wstring where = std::wstring(file, file + std::strlen(file));
+				Assert::IsFalse(text.empty(), (L"readable: " + where).c_str());
+				Assert::IsTrue(text.find("VP_TEST_SCREENSHOT_DIR") == std::string::npos, (L"no screenshot override in " + where).c_str());
+				Assert::IsTrue(text.find("TestFolder::Screenshots") == std::string::npos, (L"no Screenshots folder in " + where).c_str());
+				Assert::IsTrue(text.find("ResolveScreenshotDirectory") == std::string::npos, (L"no seam in " + where).c_str());
+			}
+			const std::string report = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsReportRun.h");
+			Assert::IsTrue(report.find("inputs->vpRoot + L\"\\\\screenshots\"") != std::string::npos,
+				L"the report searches <VP folder>\\screenshots, where the renderer writes");
+			const std::string lvr = SettingsTestSupport::ReadFile(root + "src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			Assert::IsTrue(lvr.find("\t\treturn path + L\"\\\\screenshots\";") != std::string::npos, L"Bill's ScreenshotDirectory line");
 		}
 
 		TEST_METHOD(D3D11DebugOnlyExactlyOne)

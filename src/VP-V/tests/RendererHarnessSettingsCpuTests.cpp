@@ -111,7 +111,7 @@ namespace Tests
 				"ssim_bitrate_floor: 0.5\n", "dejudder_strength: 0.25\n", "dejudder_object_strength: 0.5\n",
 				// Integration 2026-10-17: the engine's extras, the grain switches, dv_tunnel_fixes.
 				"optical_flow_global_fallback: off\n", "optical_flow_cost_trust: on\n", "optical_flow_fb_check: on\n",
-				"interpolation_grain: blend\n", "dejudder_source_warp_filter: bilinear\n", "deband_vp_grain_guard: off\n",
+				"dejudder_source_warp_filter: bilinear\n", "deband_vp_grain_guard: off\n",
 				"deband_grain: on\n", "residual_stabilise_grain_guard: off\n", "dv_tunnel_fixes: off\n",
 				"deband_vp_grain_guard: veto\n", "deband_vp_exclusive: off\n",
 				"queue_timing_fixes: off\n", "cadence_class_fixes: off\n", "motion_history_fixes: off\n",   // hunt 2 group 5
@@ -121,6 +121,10 @@ namespace Tests
 			for (const char* change : changes)
 				Assert::AreNotEqual(base, fingerprint(change).second,
 					(L"no fingerprint change for: " + std::wstring(change, change + std::strlen(change))).c_str());
+			// P-CONFIG D11 (owner 12-05): the removed values migrate to the defaults, so they read exactly as the defaults.
+			for (const char* retired : { "interpolation_grain: blend\n", "dither_vectors: own\n" })
+				Assert::AreEqual(base, fingerprint(retired).second,
+					(L"a removed value changed the fingerprint: " + std::wstring(retired, retired + std::strlen(retired))).c_str());
 			// Structural guarantee for future uninvented VP-V profile keys placed in sibling vpv.cfg:
 			const std::string baseHost = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
 			const auto futureKeyFp = SplitFingerprint(CallSettingsExportSplit(
@@ -166,6 +170,42 @@ namespace Tests
 			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "optical_flow_on_demand: off\n")), L"off reaches the renderer");
 		}
 
+		// CFA-3B (owner ruling 2026-12-05: the P3 slot precompute ships OFF until tested): motion_estimate_ahead_spare = auto | on | off,
+		// default auto (auto resolves off until the S1 acceptance row; LaneAheadPolicy.h KeyOn). It parses on / off, keeps auto for an
+		// invalid value, and on reaches the renderer (the live fingerprint changes). Fails on the base: the key is read nowhere (the dump
+		// has no such line, "(missing)"). Negative control: two identical settings files give identical fingerprints.
+		TEST_METHOD(AheadSpareKeyDefaultsAutoParsesOnOffAndKeepsAutoForAnInvalidValue)
+		{
+			const std::string folder = SettingsTestSupport::Here();
+			const ScopedRendererDll dll(SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\VideoProcessorVPRenderer.dll"));
+			Assert::IsNotNull(dll.handle, L"the renderer DLL");
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
+			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-ahead-spare-key-test", text);
+			};
+			auto value = [](const std::string& dump) {
+				const std::string key = "\nmotion_estimate_ahead_spare=";
+				const size_t at = dump.find(key);
+				if (at == std::string::npos) return std::string("(missing)");
+				const size_t start = at + key.size();
+				return dump.substr(start, dump.find('\n', start) - start);
+			};
+			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings in two distinct temp files must produce identical stripped fingerprints");
+			Assert::AreEqual(std::string("auto"), value(call(describe, head)), L"the default is auto (resolves off: ships off until tested)");
+			Assert::AreEqual(std::string("on"), value(call(describe, head + "motion_estimate_ahead_spare: on\n")));
+			Assert::AreEqual(std::string("off"), value(call(describe, head + "motion_estimate_ahead_spare: off\n")));
+			Assert::AreEqual(std::string("auto"), value(call(describe, head + "motion_estimate_ahead_spare: sometimes\n")),
+				L"an invalid value keeps the default");
+			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "motion_estimate_ahead_spare: on\n")),
+				L"on reaches the renderer");
+		}
+
 		// Integration 2026-10-17: the keys the merge brought (the engine's extras, the
 		// grain switches, dv_tunnel_fixes) are parsed, dumped and change the live and the
 		// rebuild-independent settings; at profile defaults the interpolator keeps grain
@@ -207,7 +247,7 @@ namespace Tests
 					(L"default of " + std::wstring(entry.first, entry.first + std::strlen(entry.first))).c_str());
 			// Each key flipped: its dump line and the stripped settings fingerprint change.
 			const std::pair<const char*, const char*> flips[] = {
-				{ "interpolation_grain", "blend" }, { "dejudder_source_warp_filter", "bilinear" },
+				{ "dejudder_source_warp_filter", "bilinear" },
 				{ "deband_vp_grain_guard", "off" }, { "deband_grain", "on" }, { "residual_stabilise_grain_guard", "off" },
 				{ "deband_vp_grain_guard", "veto" }, { "deband_vp_exclusive", "off" },
 				{ "optical_flow_global_fallback", "off" }, { "optical_flow_cost_trust", "on" }, { "optical_flow_fb_check", "on" },
@@ -218,6 +258,13 @@ namespace Tests
 				const std::wstring name(flip.first, flip.first + std::strlen(flip.first));
 				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
 				Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, text)), (L"fingerprint: " + name).c_str());
+			}
+			// P-CONFIG D11: interpolation_grain blend is removed; a saved blend parses as the default preserve and leaves the
+			// stripped settings fingerprint unchanged.
+			{
+				const std::string retired = head + "interpolation_grain: blend\n";
+				Assert::AreEqual(std::string("preserve"), line(call(describe, retired), "interpolation_grain"), L"parsed: removed blend");
+				Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, retired)), L"fingerprint: removed blend");
 			}
 			// The sample's renamed motion section reaches the motion settings (a value
 			// changed from the default so the read is visible).
@@ -361,6 +408,44 @@ namespace Tests
 			Assert::AreEqual(std::string("1.35"), line(call(describe, head + "detail_pulse_cap: 1.9\n"), "detail_pulse_cap"), L"cap above the range");
 			Assert::AreEqual(std::string("1.5"), line(call(describe, head + "texture_restore_cap: 0.5\n"), "texture_restore_cap"), L"cap below the range");
 			Assert::AreEqual(std::string("off"), line(call(describe, head + "texture_restore: neural\n"), "texture_restore"), L"not a choice");
+		}
+
+		// LS-MO-CONS item 7 (FC #10): the fast-object dormant storm ceiling is a visible VP-V setting,
+		// fast_object_storm_ceiling, read from the profile and dumped like every other key. Its default is today's literal,
+		// FastObjectTracker::kMaxDormantScoutClusters / 2 = 8 / 2 = 4 (FastObjectTracker.cpp: strongBallCount > 4 stays
+		// asleep). A written value round-trips and changes the settings fingerprint. Base: the key does not exist (the dump
+		// has no line: red).
+		TEST_METHOD(FastObjectStormCeilingKeyReachesTheSettingsWithTodaysDefault)
+		{
+			const std::string folder = SettingsTestSupport::Here();
+			const ScopedRendererDll dll(SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\\VideoProcessorVPRenderer.dll"));
+			Assert::IsNotNull(dll.handle, L"the renderer DLL");
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
+			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-storm-ceiling-key-test", text);
+			};
+			auto line = [](const std::string& dump, const std::string& key) {
+				const size_t at = dump.find("\n" + key + "=");
+				if (at == std::string::npos) return std::string("<missing>");
+				const size_t start = at + key.size() + 2;
+				return dump.substr(start, dump.find('\n', start) - start);
+			};
+			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control (06-NEW-02): identical settings in two distinct temp files compare equal after stripping.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
+			Assert::AreEqual(std::string("4"), line(call(describe, head), "fast_object_storm_ceiling"),
+				L"default: today's storm ceiling kMaxDormantScoutClusters / 2 = 4");
+			const std::string written = head + "fast_object_storm_ceiling: 6\n";
+			Assert::AreEqual(std::string("6"), line(call(describe, written), "fast_object_storm_ceiling"), L"round trip: 6");
+			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, written)), L"fingerprint: fast_object_storm_ceiling 6");
+			// Negative control: writing the default value leaves the settings fingerprint unchanged.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "fast_object_storm_ceiling: 4\n")),
+				L"negative control: the default written explicitly is the same setting");
 		}
 	};
 }

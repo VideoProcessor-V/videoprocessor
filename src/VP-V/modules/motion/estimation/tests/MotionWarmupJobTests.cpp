@@ -1,0 +1,765 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// soak-shader (spec D:\codex\vp-handover\p3-audit\soak-shader-spec.md, section 5 items 4-6; entry points from
+// the integrator, blue 0a0bb061e): the motion warm-up worker really takes the compile off the render thread.
+// Judged by the render-thread compile counter (VP-V/core/ShaderCompileCounter.h), never by log text.
+//
+// Spec 5d S2b (adopt flow): Job::Compile(blob) compiles on the worker's PRIVATE device into the job's own
+// PRIVATE pl_cache and publishes its saved blob, which is adopted into the render device's shared cache by ShaderCompileCounter::AdoptWorkerCache between
+// windows (counted as worker, never render, no ambiguity). Spec 5d S2: Contract::hooks comes from
+// VpMotionWarmup::EngagedHooks with a pre-engagement fact set (the hooks de-judder WILL submit).
+//
+//  4. Worker warm-up then adoption, then the real estimate (Dejudder::MotionWarp::Estimate) on the render
+//     device: renderCompiles delta == 0 AND ambiguousCompiles delta == 0, workerCompiles == adopted objects.
+//     A cold cache on the same device: delta > 0. YUV and RGB-luma paths.
+//  5. Twin render (Contract::hooks from EngagedHooks), adoption, then the real pl_render_image with the real
+//     hooks in that order: delta == 0; cold: delta > 0. A hook with no twin gives the "Motion warm-up: not
+//     warmed" line and its compile is still counted.
+//  6. An engaged de-judder frame (A with the cache armed, estimate, 6d warp, output render) is bit-identical
+//     with and without the warm-up.
+//
+// GpuWarp: WARP unless VP_TEST_GPU=hardware (ExtendedRangeGpuProbe::TestDeviceParams). Job::CreateDevice keeps
+// pl_d3d11_default_params' allow_software and takes the fixture's adapter LUID, so the worker opens the same
+// adapter (WARP's LUID when the fixture is on WARP).
+#include "pch.h"
+#include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
+#include <VP-V/core/ShaderCompileCounter.h>
+#include <DebugLog.h>
+
+#include <libplacebo/cache.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <exception>
+#include <cstdint>
+#include <libplacebo/shaders/custom.h>
+#include <libplacebo/shaders/sampling.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace VideoProcessorTest
+{
+	namespace MotionWarmupJobTestDetail
+	{
+		std::mutex g_logMutex;
+		std::string g_log;
+
+		void __cdecl CollectLog(const char* message)
+		{
+			std::lock_guard<std::mutex> lock(g_logMutex);
+			g_log += message ? message : "";
+			g_log += "\n";
+		}
+
+		struct DebugLogCapture
+		{
+			DebugLogCapture()
+			{
+				{
+					std::lock_guard<std::mutex> lock(g_logMutex);
+					g_log.clear();
+				}
+				DebugLog::SetExternalSink(CollectLog);
+			}
+			~DebugLogCapture() { DebugLog::SetExternalSink(nullptr); }
+			std::string Text() const
+			{
+				std::lock_guard<std::mutex> lock(g_logMutex);
+				return g_log;
+			}
+		};
+
+		struct OwnedCache
+		{
+			pl_cache cache = nullptr;
+			OwnedCache()
+			{
+				pl_cache_params params{};
+				cache = pl_cache_create(&params);
+			}
+			~OwnedCache() { pl_cache_destroy(&cache); }
+		};
+
+		// Attaches `cache` to the render device for one scope; detaches it after.
+		struct AttachCache
+		{
+			pl_gpu gpu;
+			AttachCache(pl_gpu g, pl_cache cache) : gpu(g) { pl_gpu_set_cache(gpu, cache); }
+			~AttachCache() { pl_gpu_set_cache(gpu, nullptr); }
+		};
+
+		inline unsigned long long RenderCompiles(const ShaderCompileCounter& counter)
+		{
+			return static_cast<unsigned long long>(counter.Snapshot().renderCompiles);
+		}
+
+		inline unsigned long long WorkerCompiles(const ShaderCompileCounter& counter)
+		{
+			return static_cast<unsigned long long>(counter.Snapshot().workerCompiles);
+		}
+
+		inline unsigned long long AmbiguousCompiles(const ShaderCompileCounter& counter)
+		{
+			return static_cast<unsigned long long>(counter.Snapshot().ambiguousCompiles);
+		}
+
+		// The hooks de-judder will submit once engaged, from the facts known before engagement (spec 5d S2). The
+		// repair decision is the production rule, OutputEncodingRepair::Needed, for the chain the cache joins.
+		inline std::vector<std::string> PreEngagementHooks(const pl_frame& target)
+		{
+			DejudderRendered::Cache probe;
+			VpMotionWarmup::EngagedFacts facts;
+			facts.extrasConfigured = true;
+			facts.warpRendered = true;
+			facts.interpolationOff = true;
+			facts.nlsMapped = true;
+			facts.repairNeeded = OutputEncodingRepair::Needed({ probe.Hook() }, nullptr,
+				target.lut ? target.lut_type : PL_LUT_UNKNOWN);
+			return VpMotionWarmup::EngagedHooks({}, facts);
+		}
+
+		// The real hooks for the twin names, in the given (live) order. Fails on a name the test cannot supply.
+		inline std::vector<const pl_hook*> RealHooks(const std::vector<std::string>& names, OutputEncodingRepair::Hook& repair,
+			DejudderRendered::Cache& cache)
+		{
+			std::vector<const pl_hook*> hooks;
+			for (const std::string& name : names)
+			{
+				if (name == VpMotionWarmup::Job::kRepairName)
+					hooks.push_back(repair.Get());
+				else if (name == VpMotionWarmup::Job::kCacheName)
+					hooks.push_back(cache.Hook());
+				else
+					Assert::Fail(ExtendedRangeGpuProbe::ToWide("unexpected engaged hook for this chain: " + name).c_str());
+			}
+			return hooks;
+		}
+
+		// The path's matcher input and its contract / plan. YUV: r16 luma + rg16 4:2:2 chroma. RGB-luma (the R12L
+		// case of the failing RUN 2): the luma the RGB unpack produces, no chroma plane.
+		struct PathSetup
+		{
+			VpMotionWarmup::LumaPath path = VpMotionWarmup::LumaPath::Yuv;
+			VpMotionWarmup::Contract contract;
+			VpMotionWarmup::Plan plan;
+		};
+
+		inline PathSetup MakePath(VpMotionWarmup::LumaPath path, int width, int height, const std::string& targetFormat)
+		{
+			PathSetup s;
+			s.path = path;
+			const bool yuv = path == VpMotionWarmup::LumaPath::Yuv;
+			s.contract.path = path;
+			s.contract.planeFormats = yuv ? std::vector<std::string>{ "r16", "rg16" } : std::vector<std::string>{ "r16" };
+			s.contract.chromaShiftX = yuv ? -0.5 : 0.0;
+			s.contract.chromaShiftY = 0.0;
+			s.contract.matchWidth = width;
+			s.contract.matchHeight = height;
+			s.contract.warp = true;
+			s.contract.targetFormat = targetFormat;
+			s.contract.revision = 1;
+			s.plan.luma.format = "r16";
+			s.plan.luma.w = width;
+			s.plan.luma.h = height;
+			s.plan.chroma.format = yuv ? "rg16" : "";
+			s.plan.chroma.w = yuv ? width / 2 : 0;
+			s.plan.chroma.h = yuv ? height : 0;
+			s.plan.fullRange = false;
+			s.plan.matcher = DejudderTestSettings();
+			return s;
+		}
+
+		inline pl_frame SourceFrame(const Dejudder::Planes& planes)
+		{
+			pl_frame image{};
+			image.num_planes = planes.chroma ? 2 : 1;
+			image.planes[0].texture = planes.luma;
+			image.planes[0].components = 1;
+			image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			if (planes.chroma)
+			{
+				image.planes[1].texture = planes.chroma;
+				image.planes[1].components = 2;
+				image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+				image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			}
+			image.repr.sys = planes.chroma ? PL_COLOR_SYSTEM_BT_709 : PL_COLOR_SYSTEM_RGB;
+			image.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			image.color.primaries = PL_COLOR_PRIM_BT_709;
+			image.color.transfer = PL_COLOR_TRC_BT_1886;
+			if (planes.chroma)
+				pl_frame_set_chroma_location(&image, PL_CHROMA_LEFT);
+			return image;
+		}
+
+		inline pl_frame TargetFrame(pl_tex texture)
+		{
+			pl_frame t = TargetLutGpuFixture::MakeRgbFrame(texture);
+			t.repr.levels = PL_COLOR_LEVELS_LIMITED;   // VP's output: the repair has work to do on 7.360.1
+			t.color.transfer = PL_COLOR_TRC_BT_1886;
+			return t;
+		}
+
+		inline pl_render_params RenderParams()
+		{
+			pl_render_params params = pl_render_fast_params;
+			params.dither_params = nullptr;
+			params.error_diffusion = nullptr;
+			return params;
+		}
+
+		// The worker side of the adopt flow: Job::Compile on its private device into the job's own PRIVATE cache, on
+		// another thread, publishing the blob; then the render side adopts it between windows. Asserts the adoption is counted as
+		// worker compiles (exactly the objects it added) and never as render or ambiguous.
+		inline void WarmPrivatelyAndAdopt(TargetLutGpuFixture& fixture, pl_cache shared, ShaderCompileCounter& counter,
+			const pl_frame& source, const pl_frame& target, const pl_render_params& params, const PathSetup& setup)
+		{
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC description{};
+			Assert::IsTrue(SUCCEEDED(fixture.Device()->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()))));
+			Assert::IsTrue(SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())));
+			Assert::IsTrue(SUCCEEDED(adapter->GetDesc(&description)));
+			VpMotionWarmup::Job job(source, target, params, setup.contract, setup.plan);
+			job.adapter = description.AdapterLuid;
+			job.featureLevel = fixture.Device()->GetFeatureLevel();
+			job.noCompute = false;
+
+			std::vector<uint8_t> blob;
+			bool compiled = false;
+			std::string error;
+			std::thread worker([&]() {
+				try
+				{
+					compiled = job.Compile(blob);
+				}
+				catch (const std::exception& e)
+				{
+					error = e.what();
+				}
+			});
+			worker.join();
+			Assert::IsTrue(compiled, ExtendedRangeGpuProbe::ToWide("the motion warm-up job failed on its private device: " + error).c_str());
+			Assert::IsFalse(blob.empty(), L"the job published the warmed shaders");
+
+			const int objectsBefore = pl_cache_objects(shared);
+			const unsigned long long workerBefore = WorkerCompiles(counter);
+			const unsigned long long renderBefore = RenderCompiles(counter);
+			const unsigned long long ambiguousBefore = AmbiguousCompiles(counter);
+			counter.AdoptWorkerCache(shared, blob.data(), blob.size());
+			const int added = pl_cache_objects(shared) - objectsBefore;
+			Assert::IsTrue(added > 0, L"adoption brought the worker's shaders into the shared cache");
+			Assert::AreEqual(static_cast<unsigned long long>(added), WorkerCompiles(counter) - workerBefore,
+				L"adopted objects are counted as worker compiles, exactly");
+			Assert::AreEqual(renderBefore, RenderCompiles(counter), L"adoption is never a render compile");
+			Assert::AreEqual(ambiguousBefore, AmbiguousCompiles(counter), L"adoption is never ambiguous");
+		}
+
+		// The real render-thread estimate: a fresh MotionWarp (its own dispatch, so only pl_cache can help), the
+		// worker's own sequence (A,A then A,B), inside one counted frame window.
+		inline unsigned long long EstimateDelta(TargetLutGpuFixture& fixture, pl_cache cache, ShaderCompileCounter& counter,
+			const Dejudder::Settings& settings, const Dejudder::Planes& a, const Dejudder::Planes& b, uint64_t seq)
+		{
+			const unsigned long long before = RenderCompiles(counter);
+			Dejudder::MotionWarp warp(fixture.Log(), fixture.Gpu(), settings);
+			counter.FrameBegin(cache);
+			const bool first = warp.Estimate(a, a);
+			const bool second = warp.Estimate(a, b);
+			pl_gpu_finish(fixture.Gpu());
+			counter.FrameEnd(cache, seq);
+			Assert::IsTrue(first && second, ExtendedRangeGpuProbe::ToWide("render-side estimate failed: " + warp.LastError()).c_str());
+			return RenderCompiles(counter) - before;
+		}
+	}
+
+	TEST_CLASS(MotionWarmupJobWarpTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(WorkerWarmupLeavesNoRenderThreadCompileForTheEstimate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WorkerWarmupLeavesNoRenderThreadCompileForTheEstimate)
+		{
+			using namespace MotionWarmupJobTestDetail;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 256, height = 128;
+			static constexpr int dx = 12, dy = 6;
+			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
+			const DejudderFrame fa = MakeDejudderFrame(width, height, [](int x, int y) { return DejudderTexture(x, y); }, chroma);
+			const DejudderFrame fb = MakeDejudderFrame(width, height, [](int x, int y) { return DejudderTexture(x - dx, y - dy); },
+				[](int x, int y, int c) { return DejudderTexture((x - dx / 2) * 2, y - dy, 7 + c); });
+			DejudderGpuPlanes pa, pb;
+			UploadDejudderFrame(gpu, fa, pa);
+			UploadDejudderFrame(gpu, fb, pb);
+			pl_tex_params tp{};
+			tp.w = width;
+			tp.h = height;
+			tp.format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			tp.renderable = true;
+			tp.host_readable = true;
+			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(targetTexture);
+			const pl_render_params params = RenderParams();
+
+			for (const VpMotionWarmup::LumaPath path : { VpMotionWarmup::LumaPath::Yuv, VpMotionWarmup::LumaPath::RgbLuma })
+			{
+				const bool yuv = path == VpMotionWarmup::LumaPath::Yuv;
+				const std::wstring label = yuv ? L"YUV" : L"RGB-luma";
+				const PathSetup setup = MakePath(path, width, height, tp.format->name);
+				Dejudder::Planes a = pa.planes;
+				Dejudder::Planes b = pb.planes;
+				if (!yuv)
+				{
+					a.chroma = nullptr;   // the RGB unpack's luma only
+					b.chroma = nullptr;
+				}
+				const pl_frame source = SourceFrame(a);
+				const pl_frame target = TargetFrame(targetTexture);
+
+				// Negative control first (same device, same estimate): a cold cache, no warm-up -> compiles counted.
+				// One counter per cache: the counter compares a cache with itself between windows.
+				{
+					ShaderCompileCounter coldCounter;
+					OwnedCache cold;
+					AttachCache attach(gpu, cold.cache);
+					const unsigned long long delta = EstimateDelta(fixture, cold.cache, coldCounter, setup.plan.matcher, a, b, 1);
+					Assert::IsTrue(pl_cache_objects(cold.cache) > 0, (label + L": precondition: the cold estimate compiled").c_str());
+					Assert::IsTrue(delta > 0, (label + L": without the warm-up the estimate compiles on the render thread").c_str());
+				}
+
+				// The warm-up on the worker's private device, adoption, then the same estimate on the render device.
+				ShaderCompileCounter counter;
+				OwnedCache warm;
+				WarmPrivatelyAndAdopt(fixture, warm.cache, counter, source, target, params, setup);
+				const int warmObjects = pl_cache_objects(warm.cache);
+				const unsigned long long ambiguousBefore = AmbiguousCompiles(counter);
+				AttachCache attach(gpu, warm.cache);
+				const unsigned long long delta = EstimateDelta(fixture, warm.cache, counter, setup.plan.matcher, a, b, 2);
+				Assert::AreEqual(0ull, delta, (label + L": after the worker warm-up the estimate costs the render thread no compile").c_str());
+				Assert::AreEqual(ambiguousBefore, AmbiguousCompiles(counter), (label + L": and nothing is ambiguous").c_str());
+				Assert::AreEqual(warmObjects, pl_cache_objects(warm.cache), (label + L": nothing new was translated").c_str());
+			}
+			pl_tex_destroy(gpu, &targetTexture);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(WorkerTwinRenderLeavesNoRenderThreadCompileForTheSixDChain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WorkerTwinRenderLeavesNoRenderThreadCompileForTheSixDChain)
+		{
+			using namespace MotionWarmupJobTestDetail;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 256, height = 128;
+			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
+			const DejudderFrame fa = MakeDejudderFrame(width, height, [](int x, int y) { return DejudderTexture(x, y); }, chroma);
+			DejudderGpuPlanes pa;
+			UploadDejudderFrame(gpu, fa, pa);
+			pl_tex_params tp{};
+			tp.w = width;
+			tp.h = height;
+			tp.format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			tp.renderable = true;
+			tp.host_readable = true;
+			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(targetTexture);
+			const pl_render_params params = RenderParams();
+			const pl_frame source = SourceFrame(pa.planes);
+			const pl_frame target = TargetFrame(targetTexture);
+
+			PathSetup setup = MakePath(VpMotionWarmup::LumaPath::Yuv, width, height, tp.format->name);
+			// The hooks de-judder WILL submit once engaged, as production keys them (spec 5d S2): not hand-written.
+			setup.contract.hooks = PreEngagementHooks(target);
+			Assert::IsTrue(std::find(setup.contract.hooks.begin(), setup.contract.hooks.end(),
+				std::string(VpMotionWarmup::Job::kCacheName)) != setup.contract.hooks.end(),
+				L"the pre-engagement key must already contain the de-judder cache hook");
+
+			// The real render-thread render with the REAL hooks in that order, in one counted frame window, on a
+			// fresh renderer (its own pass objects: only pl_cache can help).
+			auto realRender = [&](pl_cache cache, ShaderCompileCounter& counter, uint64_t seq, const pl_hook* extra) {
+				DejudderRendered::Cache cacheHook;
+				OutputEncodingRepair::Hook repair;
+				std::vector<const pl_hook*> hooks = RealHooks(setup.contract.hooks, repair, cacheHook);
+				if (extra)
+					hooks.push_back(extra);
+				repair.SetTarget(target.repr);
+				pl_render_params p = params;
+				p.hooks = hooks.data();
+				p.num_hooks = static_cast<int>(hooks.size());
+				pl_renderer renderer = pl_renderer_create(fixture.Log(), gpu);
+				Assert::IsNotNull(renderer);
+				cacheHook.Arm(seq);
+				pl_frame t = target;
+				const unsigned long long before = RenderCompiles(counter);
+				counter.FrameBegin(cache);
+				const bool ok = pl_render_image(renderer, &source, &t, &p);
+				pl_gpu_finish(gpu);
+				counter.FrameEnd(cache, seq);
+				pl_renderer_destroy(&renderer);
+				cacheHook.Release();
+				Assert::IsTrue(ok, L"the real 6d render failed");
+				return RenderCompiles(counter) - before;
+			};
+
+			// Negative control (same device, same chain): cold cache, no twins -> compiles counted. One counter per cache.
+			{
+				ShaderCompileCounter counter;
+				OwnedCache cold;
+				AttachCache attach(gpu, cold.cache);
+				Assert::IsTrue(realRender(cold.cache, counter, 1, nullptr) > 0, L"without the twin render the 6d chain compiles on the render thread");
+			}
+			// The twin render on the worker, adoption, then the real render: no render-thread compile.
+			{
+				ShaderCompileCounter counter;
+				OwnedCache warm;
+				WarmPrivatelyAndAdopt(fixture, warm.cache, counter, source, target, params, setup);
+				AttachCache attach(gpu, warm.cache);
+				const int warmObjects = pl_cache_objects(warm.cache);
+				Assert::AreEqual(0ull, realRender(warm.cache, counter, 2, nullptr),
+					L"the worker's twins (repair, cache) in the live order must leave the real 6d render nothing to compile");
+				Assert::AreEqual(warmObjects, pl_cache_objects(warm.cache), L"nothing new was translated");
+			}
+			// A hook in the live chain with no twin: one "not warmed" line, and its compile is still counted.
+			{
+				DebugLogCapture capture;
+				ShaderCompileCounter counter;
+				OwnedCache warm;
+				PathSetup partial = setup;
+				partial.contract.hooks.push_back("soak_shader_test_hook_without_twin");
+				WarmPrivatelyAndAdopt(fixture, warm.cache, counter, source, target, params, partial);
+				const std::string log = capture.Text();
+				Assert::IsTrue(log.find("Motion warm-up: not warmed: ") != std::string::npos,
+					ExtendedRangeGpuProbe::ToWide("a hook without a twin must be reported once as not warmed; log: " + log).c_str());
+
+				// A PRE_OUTPUT texture hook the worker could not warm (unique GLSL, so it is never in the cache).
+				struct Untwinned
+				{
+					pl_hook hook{};
+					Untwinned()
+					{
+						hook.stages = PL_HOOK_PRE_OUTPUT;
+						hook.input = PL_HOOK_SIG_TEX;
+						hook.signature = 0x53534841444552ull;   // "SSHADER"
+						hook.hook = [](void*, const pl_hook_params* hp) -> pl_hook_res {
+							pl_hook_res none{};
+							pl_shader sh = pl_dispatch_begin(hp->dispatch);
+							pl_sample_src src{};
+							src.tex = hp->tex;
+							src.components = hp->components;
+							if (!pl_shader_sample_nearest(sh, &src))
+							{
+								pl_dispatch_abort(hp->dispatch, &sh);
+								return none;
+							}
+							pl_custom_shader scale{};
+							scale.description = "soak-shader untwinned probe";
+							scale.body = "color.rgb = color.rgb * 0.999755859375;";
+							scale.input = PL_SHADER_SIG_COLOR;
+							scale.output = PL_SHADER_SIG_COLOR;
+							if (!pl_shader_custom(sh, &scale))
+							{
+								pl_dispatch_abort(hp->dispatch, &sh);
+								return none;
+							}
+							pl_tex out = hp->get_tex(hp->priv, hp->tex->params.w, hp->tex->params.h);
+							pl_dispatch_params dp{};
+							dp.shader = &sh;
+							dp.target = out;
+							if (!out || !pl_dispatch_finish(hp->dispatch, &dp))
+								return none;
+							pl_hook_res res{};
+							res.output = PL_HOOK_SIG_TEX;
+							res.tex = out;
+							res.repr = hp->repr;
+							res.color = hp->color;
+							res.components = hp->components;
+							res.rect = hp->rect;
+							return res;
+						};
+					}
+				} untwinned;
+				AttachCache attach(gpu, warm.cache);
+				Assert::IsTrue(realRender(warm.cache, counter, 3, &untwinned.hook) > 0,
+					L"the compile of a hook the worker did not warm is counted on the render thread (the counter stays the judge)");
+			}
+			pl_tex_destroy(gpu, &targetTexture);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EngagedDejudderFrameIsBitIdenticalWithAndWithoutTheWarmup)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EngagedDejudderFrameIsBitIdenticalWithAndWithoutTheWarmup)
+		{
+			using namespace MotionWarmupJobTestDetail;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 256, height = 128;
+			static constexpr int dx = 12, dy = 6;
+			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
+			const DejudderFrame fa = MakeDejudderFrame(width, height, [](int x, int y) { return DejudderTexture(x, y); }, chroma);
+			const DejudderFrame fb = MakeDejudderFrame(width, height, [](int x, int y) { return DejudderTexture(x - dx, y - dy); },
+				[](int x, int y, int c) { return DejudderTexture((x - dx / 2) * 2, y - dy, 7 + c); });
+			DejudderGpuPlanes pa, pb;
+			UploadDejudderFrame(gpu, fa, pa);
+			UploadDejudderFrame(gpu, fb, pb);
+			pl_tex_params tp{};
+			tp.w = width;
+			tp.h = height;
+			tp.format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			tp.renderable = true;
+			tp.host_readable = true;
+			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(targetTexture);
+			const pl_render_params params = RenderParams();
+			const pl_frame source = SourceFrame(pa.planes);
+			const pl_frame target = TargetFrame(targetTexture);
+			PathSetup setup = MakePath(VpMotionWarmup::LumaPath::Yuv, width, height, tp.format->name);
+			setup.contract.hooks = PreEngagementHooks(target);
+
+			// One engaged de-judder frame, exactly as DejudderHookTests drives it: A rendered with the cache armed
+			// (and the repair), the estimate (twice, for the hysteresis), the 6d warp, the output-only render.
+			auto engagedFrame = [&](pl_cache cache) {
+				AttachCache attach(gpu, cache);
+				pl_renderer renderer = pl_renderer_create(fixture.Log(), gpu);
+				Assert::IsNotNull(renderer);
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, setup.plan.matcher);
+				DejudderRendered::Cache cacheHook;
+				DejudderRendered::Warp rendered(fixture.Log(), gpu);
+				OutputEncodingRepair::Hook repair;
+				std::vector<const pl_hook*> hooks = RealHooks(setup.contract.hooks, repair, cacheHook);
+				repair.SetTarget(target.repr);
+				pl_render_params p = params;
+				p.hooks = hooks.data();
+				p.num_hooks = static_cast<int>(hooks.size());
+				cacheHook.Arm(7);
+				pl_frame t = target;
+				Assert::IsTrue(pl_render_image(renderer, &source, &t, &p), L"A with the cache armed");
+				Assert::IsNotNull(cacheHook.Texture(7), L"precondition: the cache kept A's picture");
+				Assert::IsTrue(warp.Estimate(pa.planes, pb.planes) && warp.Estimate(pa.planes, pb.planes), L"the estimate");
+				DejudderRendered::Geometry g;
+				g.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+				g.targetCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+				pl_tex out = nullptr;
+				Assert::IsTrue(rendered.Run(cacheHook.Texture(7), warp.Field(), warp.FrameTrust(),
+					warp.GetSettings().minTrustedShare, 0.5f, g, out), ExtendedRangeGpuProbe::ToWide(rendered.Error()).c_str());
+				pl_frame image = DejudderRendered::Frame(out, cacheHook.Repr(), cacheHook.Color());
+				std::vector<const pl_hook*> kept;
+				const pl_render_params outputOnly = DejudderRendered::OutputOnly(params, {}, kept);
+				pl_frame t2 = target;
+				Assert::IsTrue(pl_render_image(renderer, &image, &t2, &outputOnly), L"the engaged extra frame");
+				pl_gpu_finish(gpu);
+				std::vector<RgbaPixel> pixels(static_cast<size_t>(width) * height);
+				pl_tex_transfer_params d{};
+				d.tex = targetTexture;
+				d.ptr = pixels.data();
+				Assert::IsTrue(pl_tex_download(gpu, &d));
+				cacheHook.Release();
+				pl_renderer_destroy(&renderer);
+				return pixels;
+			};
+
+			OwnedCache cold;
+			const std::vector<RgbaPixel> without = engagedFrame(cold.cache);
+			ShaderCompileCounter counter;
+			OwnedCache warm;
+			WarmPrivatelyAndAdopt(fixture, warm.cache, counter, source, target, params, setup);
+			const std::vector<RgbaPixel> with = engagedFrame(warm.cache);
+			Assert::AreEqual(without.size(), with.size());
+			size_t differing = 0;
+			for (size_t i = 0; i < with.size(); ++i)
+			{
+				const bool same = with[i].r == without[i].r && with[i].g == without[i].g && with[i].b == without[i].b &&
+					with[i].a == without[i].a;
+				differing += same ? 0 : 1;
+			}
+			Assert::AreEqual(size_t{ 0 }, differing, L"an engaged de-judder frame must be bit-identical with and without the warm-up");
+
+			// Not vacuous: the engaged frame is not A unchanged (the warp really moved the picture).
+			pl_renderer plainRenderer = pl_renderer_create(fixture.Log(), gpu);
+			pl_frame t = target;
+			Assert::IsTrue(pl_render_image(plainRenderer, &source, &t, &params));
+			pl_gpu_finish(gpu);
+			std::vector<RgbaPixel> plainA(with.size());
+			pl_tex_transfer_params d{};
+			d.tex = targetTexture;
+			d.ptr = plainA.data();
+			Assert::IsTrue(pl_tex_download(gpu, &d));
+			pl_renderer_destroy(&plainRenderer);
+			size_t moved = 0;
+			for (size_t i = 0; i < with.size(); ++i)
+				moved += (with[i].g != plainA[i].g) ? 1 : 0;
+			Assert::IsTrue(moved > with.size() / 20, L"precondition: the compared frame is an engaged (warped) frame, not A");
+			pl_tex_destroy(gpu, &targetTexture);
+		}
+	};
+
+	// X4 A-3 (preflight-fix-spec section X4): a live VP-V -> Original switch must not leave a QUEUED motion warm-up job to start
+	// on the Original pathway. Controller::EnterOriginalPathway cancels the worker's pending job (NlsPipelinePreparation::Submit /
+	// Get / Invalidate, Bill's worker) without joining: a job already running finishes (a driver call cannot be interrupted).
+	// The Controller owns its worker privately and has no test seam; the test reaches that member through the standard
+	// explicit-instantiation access idiom below (no production change, no macro tricks). The jobs are plain callables, so the
+	// test needs no GPU. Every wait is bounded (kBound); a job never blocks longer than kBound.
+	namespace MotionWarmupControllerTestDetail
+	{
+		template <class Tag, typename Tag::type Member>
+		struct ExposeMember
+		{
+			friend typename Tag::type MemberOf(Tag) { return Member; }
+		};
+
+		struct ControllerWorker
+		{
+			using type = NlsPipelinePreparation VpMotionWarmup::Controller::*;
+			friend type MemberOf(ControllerWorker);
+		};
+
+		template struct ExposeMember<ControllerWorker, &VpMotionWarmup::Controller::worker>;
+
+		inline NlsPipelinePreparation& WorkerOf(VpMotionWarmup::Controller& controller)
+		{
+			return controller.*MemberOf(ControllerWorker{});
+		}
+
+		// Generous against scheduling noise; the jobs themselves take microseconds once released.
+		constexpr std::chrono::milliseconds kBound{ 5000 };
+		// How long a wrongly kept queued job gets to start after the running one returns. The worker re-takes its mutex and starts
+		// the next pending job at once (NlsPipelinePreparation::Run); ~13 Windows scheduler quanta (15.6 ms) cover a
+		// below-normal-priority thread on a loaded machine. The run counter is the secondary check: the primary one, the key's
+		// status, is deterministic (a kept job's key reads Pending, then Ready; only a cancel makes it Missing).
+		constexpr std::chrono::milliseconds kPickUpWindow{ 200 };
+
+		struct Jobs
+		{
+			std::mutex lock;
+			std::condition_variable changed;
+			bool released = false;
+			std::atomic<bool> firstStarted{ false };
+			std::atomic<bool> firstFinished{ false };
+			std::atomic<int> secondRuns{ 0 };
+
+			void Release()
+			{
+				{
+					std::lock_guard<std::mutex> guard(lock);
+					released = true;
+				}
+				changed.notify_all();
+			}
+		};
+
+		// Releases the blocking job on every exit path, so the worker's join in ~Controller never waits on the test.
+		struct ReleaseOnExit
+		{
+			Jobs& jobs;
+			~ReleaseOnExit() { jobs.Release(); }
+		};
+
+		template <class Predicate>
+		bool WaitFor(Predicate done, std::chrono::milliseconds bound)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + bound;
+			while (!done() && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			return done();
+		}
+
+		// Bill's Submit uses try_to_lock: it may refuse while the worker holds its mutex for a moment. Retry, bounded.
+		inline bool SubmitBounded(NlsPipelinePreparation& worker, const std::string& key, std::function<bool()> job)
+		{
+			return WaitFor([&] { return worker.Submit(key, job); }, kBound);
+		}
+
+		const std::string kFirstKey = "a3-first";
+		const std::string kSecondKey = "a3-second";
+
+		// First job running and blocked, second job queued behind it (pending). Returns the shared job state.
+		inline std::shared_ptr<Jobs> QueueBlockedAndPending(NlsPipelinePreparation& worker)
+		{
+			auto jobs = std::make_shared<Jobs>();
+			Assert::IsTrue(SubmitBounded(worker, kFirstKey, [jobs] {
+				jobs->firstStarted = true;
+				std::unique_lock<std::mutex> guard(jobs->lock);
+				jobs->changed.wait_for(guard, kBound, [&] { return jobs->released; });
+				jobs->firstFinished = true;
+				return true;
+			}), L"precondition: the worker took the first job");
+			Assert::IsTrue(WaitFor([&] { return jobs->firstStarted.load(); }, kBound), L"precondition: the first job started");
+			Assert::IsTrue(SubmitBounded(worker, kSecondKey, [jobs] {
+				++jobs->secondRuns;
+				return true;
+			}), L"precondition: the worker took the second job");
+			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Pending,
+				L"precondition: the second key is queued (Pending) behind the running first job");
+			Assert::AreEqual(0, jobs->secondRuns.load(), L"precondition: the second job has not run");
+			return jobs;
+		}
+	}
+
+	TEST_CLASS(MotionWarmupControllerTests)
+	{
+	public:
+		// RED at 7f7640ac0: EnterOriginalPathway leaves the pending job queued, so it runs once the first job returns.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EnterOriginalPathwayCancelsTheQueuedWarmupJob)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EnterOriginalPathwayCancelsTheQueuedWarmupJob)
+		{
+			using namespace MotionWarmupControllerTestDetail;
+			VpMotionWarmup::Controller controller;
+			NlsPipelinePreparation& worker = WorkerOf(controller);
+			const std::shared_ptr<Jobs> jobs = QueueBlockedAndPending(worker);
+			ReleaseOnExit release{ *jobs };
+
+			controller.EnterOriginalPathway();
+			Assert::IsFalse(jobs->firstFinished.load(),
+				L"EnterOriginalPathway returned while the running job is still blocked: it never joins the worker (render thread)");
+			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Missing,
+				L"EnterOriginalPathway cancels the queued warm-up key (still Pending = left to start on the Original pathway)");
+
+			jobs->Release();
+			Assert::IsTrue(WaitFor([&] { return jobs->firstFinished.load(); }, kBound), L"the running job finishes once released");
+			std::this_thread::sleep_for(kPickUpWindow);
+			Assert::AreEqual(0, jobs->secondRuns.load(), L"the queued warm-up job never runs after EnterOriginalPathway");
+			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Missing,
+				L"the cancelled key stays Missing (never Ready / Failed)");
+		}
+
+		// Negative control (green at 7f7640ac0 and after): the same setup without EnterOriginalPathway runs the queued job, so
+		// the harness can see a queued job run and the assertion above is not vacuous.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WithoutEnterOriginalPathwayTheQueuedWarmupJobRuns)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WithoutEnterOriginalPathwayTheQueuedWarmupJobRuns)
+		{
+			using namespace MotionWarmupControllerTestDetail;
+			VpMotionWarmup::Controller controller;
+			NlsPipelinePreparation& worker = WorkerOf(controller);
+			const std::shared_ptr<Jobs> jobs = QueueBlockedAndPending(worker);
+			ReleaseOnExit release{ *jobs };
+
+			jobs->Release();
+			Assert::IsTrue(WaitFor([&] { return jobs->firstFinished.load(); }, kBound), L"the running job finishes once released");
+			Assert::IsTrue(WaitFor([&] { return worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Ready; }, kBound),
+				L"control: the queued job runs and its key becomes Ready");
+			std::this_thread::sleep_for(kPickUpWindow);
+			Assert::AreEqual(1, jobs->secondRuns.load(), L"control: the queued job runs exactly once when nothing cancels it");
+		}
+	};
+}

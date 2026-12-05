@@ -1,9 +1,9 @@
 {
  "schema": 1,
  "counts": {
-  "R": 23,
-  "X": 6,
-  "N": 6,
+  "R": 30,
+  "X": 3,
+  "N": 1,
   "NP": 33
  },
  "products": [
@@ -78,17 +78,17 @@
      "evidence": [
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       228,
+       239,
        "bool HalfLuma8(const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLum"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1117,
+       1436,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1240,
+       1570,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -128,17 +128,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2691,
+       2695,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2722,
+       2726,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2725,
+       2729,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -179,17 +179,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2691,
+       2695,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2722,
+       2726,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2725,
+       2729,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -204,10 +204,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       3836,
+       "inner->SetExternalFlow(std::move(externalFlow));"
+      ],
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       3837,
+       "externalFlow.reset();"
+      ]
+     ],
      "kind": "",
-     "note": "",
+     "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3",
      "interim": ""
     }
    ]
@@ -346,6 +357,7 @@
    "producer_files": [
     "motion/estimation/global_model/link/CameraExtension.cpp",
     "motion/estimation/global_model/link/CameraFitWorker.cpp",
+    "motion/estimation/global_model/link/CameraLinkCore.cpp",
     "motion/estimation/global_model/PairGlobalFill.h"
    ],
    "producer_text": "camera fit (CPU worker)",
@@ -360,26 +372,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       163,
-       "SceneRead ReadScene(FrameAnalysis::Store* store, uint64_t seq, bool& have, bool& cut, bool& fade, CameraModel:"
+       201,
+       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       206,
-       "ReadScene(store, f.pairTo, have, cut, fade, &facts.picture);"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       223,
-       "ReadScene(store, f.pairTo, have, cut, fade, &d.facts.picture);"
+       208,
+       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))"
       ]
      ],
-     "kind": "outside-acquire",
-     "note": "",
+     "kind": "",
+     "note": "scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf)",
      "interim": ""
     },
     {
@@ -389,25 +396,20 @@
      ],
      "leads": [],
      "declared": false,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
+       "motion/estimation/global_model/PairGlobalFill.h",
        241,
-       "if (!engine.FlowOf(seq, v))"
+       "const VpSkeleton::AcquireResult p2 = memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cp"
       ],
       [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       503,
-       "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       658,
-       "if (engine->SeedFieldOf(s, sf))"
+       "motion/estimation/global_model/PairGlobalFill.h",
+       426,
+       "const VpSkeleton::AcquireResult p2 = memo.Acquire(VpSkeleton::kP2VectorPair, req.seq, VpSkeleton::AcquireForm:"
       ]
      ],
-     "kind": "outside-acquire",
+     "kind": "",
      "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)",
      "interim": ""
     }
@@ -438,21 +440,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       106,
-       "if (!m_link.CausalRecord(s))"
+       42,
+       "VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       236,
-       "const std::shared_ptr<const CameraModel::CameraMotion> rec = m_link.CausalRecord(seq);"
+       95,
+       "if (!ReadP7Slot(pl, seq, r, withBlocks, false))"
       ]
      ],
-     "kind": "partial",
-     "note": "",
+     "kind": "",
+     "note": "the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool",
      "interim": ""
     },
     {
@@ -466,12 +468,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       42,
+       43,
        "VpSkeleton::SlotSet* pf = lease.table->Find(VpSkeleton::kCameraFitField);"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       68,
+       69,
        "VpSkeleton::SlotSet* pf = fl.table->Find(VpSkeleton::kCameraFitField);"
       ]
      ],
@@ -492,7 +494,6 @@
    "shortQueueSubstitute": "kP7CameraFit",
    "lane": "L-B4",
    "producer_files": [
-    "motion/estimation/global_model/link/CameraLinkCore.cpp",
     "motion/estimation/global_model/link/CameraSmoother.cpp"
    ],
    "producer_text": "camera smoothing (CPU)",
@@ -509,25 +510,15 @@
       2
      ],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
-       "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       364,
-       "const bool have = m_pool->Get(seq, e, true);"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       496,
-       "if (m_pool->Get(f.seq, e, true))"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       806,
-       "if (!m_pool->Get(seq, e))"
+       "motion/estimation/global_model/link/CameraSmoother.cpp",
+       398,
+       "VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);"
       ]
      ],
-     "kind": "outside-acquire",
+     "kind": "",
      "note": "",
      "interim": ""
     }
@@ -564,12 +555,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       922,
+       952,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1046,
+       1076,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -588,12 +579,12 @@
      "evidence": [
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       290,
+       284,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       339,
+       336,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -622,19 +613,6 @@
    "no_producer_owner": "L-B2; ProductCatalog flag Reserved, built with C10; 102b PRODUCER-NP-P10C (new row)",
    "edges": [
     {
-     "input": "kP4SourceStats",
-     "lags": [
-      0
-     ],
-     "leads": [],
-     "declared": true,
-     "status": "N",
-     "evidence": [],
-     "kind": "",
-     "note": "",
-     "interim": ""
-    },
-    {
      "input": "kP13SourceRing",
      "lags": [
       0
@@ -645,12 +623,12 @@
      "evidence": [
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       290,
+       284,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       339,
+       336,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -673,7 +651,8 @@
    "producer_files": [
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-    "input/source_analysis/lane/LaneGpuJobs.h"
+    "input/source_analysis/lane/LaneGpuJobs.h",
+    "input/source_analysis/regions/P11CropFill.h"
    ],
    "producer_text": "region block statistics pass",
    "reserved": false,
@@ -691,8 +670,13 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       580,
+       581,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
+      ],
+      [
+       "input/source_analysis/regions/P11CropFill.h",
+       183,
+       "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
      "kind": "",
@@ -710,7 +694,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       642,
+       647,
        "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
@@ -725,8 +709,14 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/regions/P11CropFill.h",
+       151,
+       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+      ]
+     ],
      "kind": "",
      "note": "INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged))",
      "interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
@@ -744,7 +734,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B5",
    "producer_files": [
-    "input/source_analysis/lane/LaneGpuLightKernel.cpp"
+    "input/source_analysis/lane/LaneGpuLightKernel.cpp",
+    "input/source_analysis/regions/P12CropFill.h"
    ],
    "producer_text": "light level pass",
    "reserved": false,
@@ -762,8 +753,13 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuLightKernel.cpp",
-       183,
+       212,
        "const GpuInput* p11 = c.Input(VpSkeleton::kP11RegionBlockStats);"
+      ],
+      [
+       "input/source_analysis/regions/P12CropFill.h",
+       122,
+       "const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acq"
       ]
      ],
      "kind": "",
@@ -781,7 +777,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuLightKernel.cpp",
-       201,
+       230,
        "const GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -1145,7 +1141,7 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       337,
+       398,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
       ]
      ],
@@ -1311,12 +1307,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       103,
+       114,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       174,
+       187,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -1374,7 +1370,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       300,
+       322,
        "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
@@ -1393,7 +1389,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       288,
+       283,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -1414,7 +1410,10 @@
    "shortQueueSubstitute": null,
    "lane": "L-B6",
    "producer_files": [
-    "motion/estimation/global_model/link/GuideLaneJob.cpp"
+    "motion/estimation/global_model/link/GuideLaneJob.cpp",
+    "motion/estimation/global_model/link/GuidanceScheduler.cpp",
+    "motion/estimation/global_model/link/GuidanceContext.h",
+    "motion/estimation/global_model/link/CameraExtension.cpp"
    ],
    "producer_text": "camera guide (camera worker)",
    "reserved": false,
@@ -1428,10 +1427,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/GuideLaneJob.cpp",
+       16,
+       "const bool read = m_p7Source && ReadP7Slot(m_p7Source(), fitSeq, slot, false, false);"
+      ],
+      [
+       "motion/estimation/global_model/link/GuideLaneJob.cpp",
+       17,
+       "if (!read || OnTimeVerdictOfSlot(slot, fitSeq, OnTimeCheck::PublishOnly, 0, false) != OnTimeMiss::None)"
+      ]
+     ],
      "kind": "",
-     "note": "",
+     "note": "camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider",
      "interim": ""
     },
     {
@@ -1441,10 +1451,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       201,
+       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       208,
+       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))"
+      ]
+     ],
      "kind": "",
-     "note": "",
+     "note": "P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9)",
      "interim": ""
     }
    ]
@@ -1479,7 +1500,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2718,
+       2830,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1498,12 +1519,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       1056,
+       1057,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2740,
+       2852,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1522,7 +1543,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       354,
+       372,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],
@@ -2092,10 +2113,6 @@
    ],
    [
     "kP4SourceStats",
-    "kP10cGrainSplitChroma"
-   ],
-   [
-    "kP4SourceStats",
     "kP11RegionBlockStats"
    ],
    [
@@ -2296,6 +2313,7 @@
    "kP0RebaseDecision",
    "kP13SourceRing",
    "kEdgeMap",
+   "kP10cGrainSplitChroma",
    "kP1HalfLuma",
    "kBandMemo",
    "kP2VectorPair",
@@ -2303,7 +2321,6 @@
    "kP3AnalysisField",
    "kP4SourceStats",
    "kP10GrainSplit",
-   "kP10cGrainSplitChroma",
    "kP10gGrainLevel",
    "kP11RegionBlockStats",
    "kCodingEvidence",
@@ -2335,6 +2352,7 @@
    "kP0RebaseDecision": 0,
    "kP13SourceRing": 0,
    "kEdgeMap": 1,
+   "kP10cGrainSplitChroma": 1,
    "kP1HalfLuma": 0,
    "kBandMemo": 1,
    "kP2VectorPair": 1,
@@ -2342,7 +2360,6 @@
    "kP3AnalysisField": 2,
    "kP4SourceStats": 1,
    "kP10GrainSplit": 2,
-   "kP10cGrainSplitChroma": 2,
    "kP10gGrainLevel": 3,
    "kP11RegionBlockStats": 3,
    "kCodingEvidence": 4,

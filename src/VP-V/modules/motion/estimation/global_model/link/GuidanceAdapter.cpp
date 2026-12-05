@@ -26,9 +26,13 @@ namespace CameraLink
 		m_counts = std::move(counts);
 		m_hook.SetCountsSource(m_counts.get());
 		m_flowMayBeResident.store(engine->FlowIsCpuResident(), std::memory_order_relaxed);
+		const VpSkeleton::LaneLeaseSource p7 = m_hooks.p7;
 		m_sched.SetContextProvider(MakeContextProvider(engine, *m_core.Link(), m_hooks.p4, m_hooks.onRenderThread,
-			[this]() { return m_flowMayBeResident.load(std::memory_order_relaxed); }));
+			[this]() { return m_flowMayBeResident.load(std::memory_order_relaxed); },
+			[p7](uint64_t recordSeq, bool withBlocks, P7SlotRead& out) { return p7 && ReadP7Slot(p7(), recordSeq, out, withBlocks, /*withHash=*/false); }));
 		m_sched.SetSlipCheck([engine](uint64_t recordSeq, uint64_t pairSeq) { return engine->PairSpansSlip(recordSeq, pairSeq); });
+		m_sched.SetP7Source(m_hooks.p7, m_hooks.p7Bridge);
+		m_job.SetP7Source(m_hooks.p7);
 		Reconcile();
 	}
 
@@ -43,6 +47,8 @@ namespace CameraLink
 		m_job.Reset();
 		m_sched.SetContextProvider(nullptr);
 		m_sched.SetSlipCheck(nullptr);
+		m_sched.SetP7Source(nullptr);
+		m_job.SetP7Source(nullptr);
 		m_hook.SetCountsSource(nullptr);
 		m_counts.reset();
 		m_bench.Close();

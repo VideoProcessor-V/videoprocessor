@@ -82,7 +82,7 @@ public:
 		const VpvDolbyVisionMetadata* dm, int w, int h, pl_render_params& fp, const pl_rect2df* imageCrop = nullptr);
 	void OnDvResyncRelatch(pl_renderer processingRenderer = nullptr, pl_color_map_params* colorMapParams = nullptr);
 
-	void OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm);
+	void OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm, bool container12Bit = false);
 	bool SyncContainer(bool dolbyVisionTunnel, const std::string& containerName, const std::string& dvDisplayMapping);
 	void SyncCalibrationLut(const std::string& configuredStage, const std::string& resolvedStage, bool lutThisFrame);
 
@@ -134,7 +134,7 @@ public:
 	bool DisplayMappingWantsLutAfter() const { return m_dmWantsLutAfter; }
 	// displayedCuts: the intent interpreter's running count of displayed cuts (a change = the room change may land now).
 	const AppearanceStage::Decision& PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
-		uint64_t displayedCuts, pl_gpu gpu = nullptr, bool dvSceneRefresh = false);
+		uint64_t displayedCuts, pl_gpu gpu = nullptr, bool dvSceneRefresh = false, int outputBits = 0);
 	void FinishAppearance(size_t collected);
 
 	// The DV shader parameters in the order the host always set them (selection, ICtCp, then the

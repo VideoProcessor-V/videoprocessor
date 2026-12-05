@@ -9,6 +9,8 @@
 #include <ConfigEditorCore.h>
 #include <ConfigFile.h>
 #include <VP-V/core/lib/RefreshKey.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
+#include <VP-V/modules/control/config/editor/RetiredChoiceMigration.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
 
 #include <QDir>
@@ -29,7 +31,8 @@ namespace
 			"pipeline_original_pathway", "pipeline_order", "pipeline_slots_off",
 			"calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged",
 			"frame_analysis_store", "resync_event", "entrance_gpu_drain", "dither_need",
-			"hdr_inference", "retirement_a", "retirement_b", "retirement_c", "retirement_d"
+			"hdr_inference", "retirement_a", "retirement_b", "retirement_c", "retirement_d",
+			"rpc_sidecar_allow_lan"
 		};
 		for (const char* candidate : kVpvKeys)
 			if (normalizedKey == candidate)
@@ -164,6 +167,36 @@ namespace Vpv
 			migrated = true;
 		}
 		return migrated;
+	}
+
+	bool MigrateRetiredChoices(ConfigEditorCore::ConfigDocument& document, std::vector<std::string>& notes)
+	{
+		bool migrated = false;
+		for (const auto& section : document.SectionNames())
+		{
+			const std::string normSection = ConfigFile::NormalizeName(section);
+			if (normSection != "vprenderer" && normSection.compare(0, 11, "vprenderer.") != 0)
+				continue;
+			for (const auto& setting : document.SectionSettings(section))
+			{
+				const std::string key = ConfigFile::NormalizeName(setting.first);
+				const RetiredChoice::Migration* retired = RetiredChoice::Find(key, setting.second);
+				if (retired == nullptr)
+					continue;
+				document.SetKnown(section, key.c_str(), retired->newValue);
+				notes.push_back(RetiredChoice::Note(section, *retired));
+				migrated = true;
+			}
+		}
+		return migrated;
+	}
+
+	std::string RetiredChoiceStatusText(const std::vector<std::string>& notes)
+	{
+		std::string text = "Retired choices were replaced by their defaults (saving Config rewrites the file, with a backup): ";
+		for (size_t i = 0; i < notes.size(); ++i)
+			text += (i ? "; " : "") + notes[i];
+		return text;
 	}
 }
 
@@ -310,6 +343,12 @@ void VpvConfigEditorAccess::MigrateProfileValueNormalisations(ConfigEditorWindow
 			win.document_->RemoveKnown(section.toStdString(), key);
 			migrated = true;
 		}
+	std::vector<std::string> retiredNotes;
+	if (Vpv::MigrateRetiredChoices(*win.document_, retiredNotes))
+	{
+		migrated = true;
+		win.setStatus(QString::fromStdString(Vpv::RetiredChoiceStatusText(retiredNotes)));
+	}
 	if (!Vpv::MigrateSharpResidualStabilise(*win.document_) && !migrated) return;
 	win.dirty_ = true;
 	win.hasPendingMigrations_ = true;

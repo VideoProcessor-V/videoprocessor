@@ -198,7 +198,6 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 				DV::Facts vf;
 				vf.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::OutputDither);
 				vf.patch = SigmaDeltaVectorsSupported();
-				vf.ownSetting = vpvSettings.ditherVectorsOwn;
 				vf.motionCompensation = cf.configured;
 				vf.served = false;
 				tracker.Note(DV::Choose(vf), false, nowMs);
@@ -217,7 +216,6 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	VpMotion::VectorEngine::UpdateFacts vectorFacts;
 	vectorFacts.vectorDemandSetting = vpvSettings.vectorDemand;
 	vectorFacts.sigmaDeltaRanLast = sigmaDeltaRanLast;
-	vectorFacts.ditherVectorsOwn = vpvSettings.ditherVectorsOwn;
 	vectorFacts.opticalFlow = vpvSettings.opticalFlow;
 	// Batch B (plan-motion-engine-switch.md): the engine is ONE switch (vector_demand); any registered want is served, there is no
 	// starter. The wants are previous-frame state (VectorDemandInput).
@@ -241,6 +239,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 			|| vectorInput.wants[static_cast<int>(C::HiccupRepair)];
 		vectorInput.wants[static_cast<int>(C::EntranceSegment)] = vectorInput.wants[static_cast<int>(C::EntranceSegment)] && statefulEntrance && synthesisConsumer;
 	}
+	// CFA-2 (owner 2026-12-05, OD:1176): the engine starts only for its users. The de-judder / hiccup synthesis demand is the
+	// standing warm demand ProducerPlan keeps the producer for (previous-frame reason, like every want here); with it, or with a
+	// starter (VectorDemand::Starts), the reuse-only consumers are served; otherwise they take their non-motion path.
+	vectorInput.synthesisRunsProducer = VectorDemand::SynthesisRunsProducer(dejudder != nullptr,
+		dejudder && (dejudderReason == DejudderPolicy::Reason::Active || dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
+			dejudderReason == DejudderPolicy::Reason::NextFrameDiffers),
+		dejudder && DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring),
+		vectorInput.wants[static_cast<int>(VectorDemand::Consumer::HiccupRepair)], vpvSettings.opticalFlow,
+		vpvSettings.motionAheadFrames, lowLatencyQueueActive.load(std::memory_order_acquire));
 	// The governor's release is a state of this frame: a held matcher is not released (the keeper's latch alone would stay set).
 	vectorEngine.NoteVramRelease(vectorEstimate.motionEngineIdle.Pressured() && !dejudder);
 	vectorEngine.UpdateVectorEngine(vectorInput, vectorFacts, vectorHost);
@@ -334,7 +341,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// the last frame's extras, with B the same frame: the field, the trust,
 	// A's mask and the grain are ready, and B's planes are the ahead ones.
 	// E12 (B3-Z Z2): a hit only for an entry made in the current epoch, stamped with the entry's own epoch.
-	if (dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
+	// CFA-3B: a pair the post-present slot made (P3 once per queued pair): only the ESTIMATE is skipped below; B is uploaded for the render as for any
+	// pair (synthesis and the occlusion fill read those textures). A miss estimates here as today, counted by the slot's last reason.
+	int laneAheadSlot = -1;
+	const bool laneAheadHit = vectorEngine.ConsumeLaneAheadAtRender(sourceSequence, nextSourceSequence, motionValidity.Epoch(), &laneAheadSlot);
+	if (!laneAheadHit && dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
 	{
 		std::swap(dejudderNextTextures[0], dejudderAheadTextures[0]);
 		std::swap(dejudderNextTextures[1], dejudderAheadTextures[1]);
@@ -349,6 +360,10 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		return;
 	}
 	VpvImpl::LogDejudderAhead(*this);
+	// Fix soak-shader: the motion engine's first estimate waits (visibly, within a hold budget) until the preparation worker has
+	// compiled its shaders into the shared cache; the vectors' users fall back until a fresh pair, as at any other gap.
+	if (MotionEstimateHeld())   // VPV-HOOK
+		return;
 	// B: the same plane layout as A's upload above.
 	dejudderNextUploadedSequence = 0;
 	if (!VpvImpl::UploadDejudderPlanes(*this, next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))
@@ -371,6 +386,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	b.luma = dejudderNextTextures[0];
 	b.chroma = dejudderRgbLuma ? nullptr : dejudderNextTextures[1];
 	const uint64_t estimateEpoch = motionValidity.Epoch();
+	if (laneAheadHit)   // the slot made (A, B): the matcher's live outputs hold it; the epoch is the one Consume just checked
+	{
+		dejudderEstimatedSequence = sourceSequence;
+		dejudderEstimatedEpoch = estimateEpoch;
+		dejudderAhead.NoteEpoch(estimateEpoch);
+		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;
+		vectorEstimate.dejudderEstimatedPeriods = 1;   // adjacent pairs only
+		return;
+	}
 	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence))
 	{
 		if (analysisEstimate)

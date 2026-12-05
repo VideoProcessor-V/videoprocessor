@@ -12,10 +12,13 @@
 // never a second ahead path - the engine's AheadSchedule is the one arbiter, the chain bookkeeping is LaneAhead::AheadRing) and holds each
 // result in the ring (Z1). The render takes a held entry through ConsumeAtRender; a miss estimates at render as today, counted by cause.
 // Source planes: each pair's two frames are ACQUIRED from the P13 source ring (kP13SourceRing, AcquireForm::Gpu) - never a lane-held copy
-// (rule 1; coordinator ruling via lead 10, 2026-11-14: "S1 must Acquire the P13 SourceRing product"). Today P13's views end at AfterRender of
-// their frame (lead8/iface-L-CORE.md s6), so in the post-present slot the Acquire is Unavailable and the pair is not estimated (reason
-// SourceNotServed, counted with the Acquire cause, on the status line). The needed change is P13's OWNER's: serve views of the queued frames
-// through the slot (named P13-AHEAD-VIEWS, routed by lead 10; the same trigger as 102b S3A-UNPACK-SLOT).
+// (rule 1; coordinator ruling via lead 10, 2026-11-14: "S1 must Acquire the P13 SourceRing product"). P13 serves them in the slot (CFA-3A,
+// P13-AHEAD-VIEWS; owner OD:1176): the frame just rendered keeps its plane views until the next Begin (slot-scoped), and a queued frame whose
+// early upload is attached gets a memo-owned luma unpack on the slot's GPU context. A pair frame P13 still declines (no upload attached, no GPU
+// context or VRAM grant) makes the Acquire Unavailable: the pair is not estimated (reason SourceNotServed, counted with the Acquire cause, on the
+// status line) and the render estimates it as without the slot. The engine side is VectorEngineLaneAhead.h (CFA-3B): it registers this work
+// with the renderer's SpareHost while LaneAheadPolicy says Ahead, withdraws it otherwise, and the render takes a held entry through
+// VectorEngine::ConsumeLaneAheadAtRender; the slot estimates from the P13 luma views only (the P3 matcher reads luma).
 //
 // Rules: a pair is estimated at most once (the ring refuses a held pair; the slot runs once per SOURCE frame); low latency (games, 1 queued)
 // = no field ahead, competitive = no slot work (R9; the reason is on the status line); without the optical-flow producer the matcher runs on
@@ -104,7 +107,7 @@ public:
             if (!m_engine->PairFrom(m_ring.BackTo(), &k)) { m_reasons.Note(Reason::ShortQueue); break; }
             if (m_ring.Holds(k.from, k.to)) { ++m_alreadyHeld; break; }   // compute once: never a second estimate of a held pair
             // The pair's source planes: Acquire the P13 source ring (one copy, rule 1; coordinator ruling via lead 10 2026-11-14). Unavailable
-            // = its owner serves no view of that frame in the slot (today P13 views end at AfterRender): not estimated, counted, visible; the
+            // = its owner serves no view of that frame in the slot (P13's cause is on the line): not estimated, counted, visible; the
             // render estimates the pair as today.
             const VpSkeleton::AcquireResult fromPlanes = m_acquire ? m_acquire(VpSkeleton::kP13SourceRing, k.from, VpSkeleton::AcquireForm::Gpu)
                                                                    : VpSkeleton::AcquireResult();

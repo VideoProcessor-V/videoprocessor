@@ -112,7 +112,7 @@ namespace DitherVectors
 	{
 		bool slotRuns = false;             // the sigma-delta runs (output.dither slot, DitherSlot::VectorsWanted's first term)
 		bool patch = false;                // VPVEC can be bound (SigmaDeltaVectors::Supported)
-		bool ownSetting = false;           // dither_vectors own
+		bool ownSetting = false;           // dither_vectors own (the choice was removed, D11: config never sets it; the decision input stays)
 		bool motionCompensation = false;   // the CONFIGURED motion_compensation >= 0.5 (rule default 1, owner 2026-11-11 22:39)
 		bool served = false;               // VectorDemand::Serves(Consumer::SigmaDelta)
 		bool engineStateOff = false;       // IVectorEngine::State().state == MotionEngineState::Off (W2-C1)
@@ -444,7 +444,8 @@ namespace DitherVectors
 
 		// The five entries (four vector steps + motion compensation off), in a fixed order (stable ids: FallbackCatalog DitherVectors* +
 		// DitherMotionCompensationOff). Step 5 (static) is the configuration
-		// motion_compensation 0 - the shipped default of the sigma-delta rule - so it is in the status segment only.
+		// motion_compensation 0 (set explicitly in a rule; the shader PARAM default is 0 but the chain injects 1
+		// for a quantiser rule that does not set it, CustomHookChain.cpp:216-218), so it is in the status segment only.
 		std::vector<FallbackCatalog::Decision> Decisions(unsigned long long nowMs) const
 		{
 			std::vector<FallbackCatalog::Decision> out;

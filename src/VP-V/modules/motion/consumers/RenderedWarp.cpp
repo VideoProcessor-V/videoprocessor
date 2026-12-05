@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 
@@ -478,6 +480,22 @@ if (b.x < size.x && b.y < size.y) {
 			return pl_dispatch_compute(dispatch, &compute);
 		}
 
+		// LS-MO-CONS item 1 (MOB-8): the label grid's cell pitch in source pixels, derived from the picture extent the
+		// warp maps (the source crop) and the label grid size. The extent is used only while it is consistent with the
+		// field's 16 px grid (ceil(extent / 16) == field size, the shader's field pitch); else the field's own extent.
+		// 264 x 136, field 17 x 9, labels 33 x 17: crop 264 x 136 -> b = 8 (ceil(264/8) = 33, ceil(136/8) = 17), pitch 8.
+		void LabelGridPitch(const Geometry& g, pl_tex field, pl_tex labels, float pitchOut[2])
+		{
+			const int cropW = static_cast<int>(std::lround(std::fabs(g.sourceCrop.x1 - g.sourceCrop.x0)));
+			const int cropH = static_cast<int>(std::lround(std::fabs(g.sourceCrop.y1 - g.sourceCrop.y0)));
+			const int fp = static_cast<int>(kFieldPitchPx);
+			const bool cropMatchesField = cropW > 0 && cropH > 0 &&
+				(cropW + fp - 1) / fp == field->params.w && (cropH + fp - 1) / fp == field->params.h;
+			const int extentW = cropMatchesField ? cropW : static_cast<int>(static_cast<float>(field->params.w) * kFieldPitchPx);
+			const int extentH = cropMatchesField ? cropH : static_cast<int>(static_cast<float>(field->params.h) * kFieldPitchPx);
+			DeriveGridPitch(extentW, extentH, labels->params.w, labels->params.h, pitchOut);
+		}
+
 		bool HasFiniteHomography(const float* h)
 		{
 			if (!h)
@@ -539,6 +557,7 @@ if (b.x < size.x && b.y < size.y) {
 
 	pl_hook_res Cache::Run(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("dejudder_cache");
 		return static_cast<Cache*>(priv)->Apply(params);
 	}
 
@@ -576,9 +595,8 @@ if (b.x < size.x && b.y < size.y) {
 		}
 		else
 		{
-			// W23-IR-M4: ensure cache compute pass is attributed when ComputeOnce profiling is enabled.
-			if (::ComputeOnce::Enabled())
-				GpuAttribution::Watch(params->dispatch, "dejudder_cache");
+			// W23-IR-M4: the cache pass is attributed by Cache::Run's OwnerScope (Watch() on params->dispatch would replace
+			// libplacebo's own callback for the rest of the frame).
 			const pl_shader_desc all[2] = { Sampled("src", src), Storage(tex) };
 			if (!Compute(params->dispatch, "VideoProcessor de-judder: cache A at PRE_OUTPUT", nullptr,
 				COPY_BODY, all, 2, nullptr, 0, w, h))
@@ -755,8 +773,7 @@ if (b.x < size.x && b.y < size.y) {
 			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
 			if (hasLabels)
 			{
-				labelPitch[0] = 16.0f * static_cast<float>(field->params.w) / static_cast<float>(cameraLabels->params.w);
-				labelPitch[1] = 16.0f * static_cast<float>(field->params.h) / static_cast<float>(cameraLabels->params.h);
+				LabelGridPitch(g, field, cameraLabels, labelPitch);
 				used[n++] = { pl_var_vec2("label_pitch"), labelPitch, true };
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}
@@ -934,8 +951,7 @@ if (b.x < size.x && b.y < size.y) {
 			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
 			if (hasLabels)
 			{
-				labelPitch[0] = 16.0f * static_cast<float>(field->params.w) / static_cast<float>(cameraLabels->params.w);
-				labelPitch[1] = 16.0f * static_cast<float>(field->params.h) / static_cast<float>(cameraLabels->params.h);
+				LabelGridPitch(g, field, cameraLabels, labelPitch);
 				used[n++] = { pl_var_vec2("label_pitch"), labelPitch, true };
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}

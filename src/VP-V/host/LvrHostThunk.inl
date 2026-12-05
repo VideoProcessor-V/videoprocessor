@@ -7,6 +7,7 @@
 // VP-V state and .inl bodies compile inside src/VP-V/host/VpvHostImpl.cpp.
 
 #include <VP-V/host/VpvHostBridge.h>
+#include <VP-V/host/VpvAnalyzeScene.h>
 
 #include <locale>
 #include <ostream>
@@ -26,12 +27,6 @@ namespace
 		return VpvHostAccess::IsRendererOriginalPathway(r);
 	}
 
-	template<class HostImpl>
-	inline bool OriginalPathwayOf(const HostImpl& h) noexcept
-	{
-		return VpvHostAccess::IsOriginalPathway(static_cast<const void*>(&h));
-	}
-
 	double MonitorDisplayConfigHzFromLvr(HWND window)
 	{
 		const std::wstring device = DisplayDeviceNameForWindow(window);
@@ -48,40 +43,6 @@ namespace
 			return 0.0;
 		}
 		return ExtractDisplayConfigRefreshHz(paths[match], modes.data(), modeCount);
-	}
-
-	template<class HostImpl, class AnalysisSourceT>
-	inline SceneDetectorResult AnalyzeSceneBillFallback(
-		HostImpl& h,
-		bool cadenceRepeat,
-		const AnalysisSourceT& analysisSource,
-		// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
-		const uint8_t* yPixels,
-		int width,
-		int height,
-		size_t p010RowBytes,
-		uint64_t sourceSequence,
-		int64_t timingTimestamp,
-		uint64_t sceneDetectorGeneration,
-		const VideoState& state,
-		bool enabled)
-	{
-		if (VpvHostAccess::ConsumeSceneDetectorSentinel(static_cast<void*>(&h)))
-			h.sceneDetector.Reset(sceneDetectorGeneration);
-		if (cadenceRepeat || !analysisSource.IsValid())
-			return SceneDetectorResult{};
-		return h.sceneDetector.Analyze({
-			reinterpret_cast<const uint16_t*>(yPixels),
-			static_cast<size_t>(width),
-			static_cast<size_t>(height),
-			p010RowBytes,
-			sourceSequence,
-			timingTimestamp,
-			sceneDetectorGeneration,
-			state.displayMode->FrameDuration(),
-			enabled,
-			&analysisSource
-		});
 	}
 
 	struct VpvTestSettingsLoadScope
@@ -176,7 +137,8 @@ namespace
 		PutBill(o, "subtitleBoxTest", s.subtitleBoxTest);
 		PutBill(o, "subtitleCutPasteTest", s.subtitleCutPasteTest);
 		o << "subtitleBoxPadding=" << s.subtitleBoxPadding.sides << ',' << s.subtitleBoxPadding.top << ',' << s.subtitleBoxPadding.bottom << "\n";
-		o << "subtitlePaddingPolicy=" << s.subtitlePaddingPolicy.glyphRelative << ',' << s.subtitlePaddingPolicy.sidesPercent << ',' << s.subtitlePaddingPolicy.topPercent <<
+		o << "subtitlePaddingPolicy=" << s.subtitlePaddingPolicy.glyphRelative << ',' << s.subtitlePaddingPolicy.sidesPercent << ','
+			<< s.subtitlePaddingPolicy.topPercent <<
 			',' << s.subtitlePaddingPolicy.bottomPercent << ',' << s.subtitlePaddingPolicy.minimumHeadroomPixels << "\n";
 		PutBill(o, "subtitleMoveInset", s.subtitleMoveInset);
 		PutBill(o, "subtitleTextReductionPercent", s.subtitleTextReductionPercent);
@@ -197,7 +159,8 @@ namespace
 		PutBill(o, "subtitleCutPasteBackground", s.subtitleCutPasteBackground);
 		{
 			const auto& g = s.subtitleGeneratedGray;
-			o << "subtitleGeneratedGray=" << g.color[0] << ',' << g.color[1] << ',' << g.color[2] << '|' << g.textColor[0] << ',' << g.textColor[1] << ',' << g.textColor[2] <<
+			o << "subtitleGeneratedGray=" << g.color[0] << ',' << g.color[1] << ',' << g.color[2] << '|'
+				<< g.textColor[0] << ',' << g.textColor[1] << ',' << g.textColor[2] <<
 				'|' << g.opacity << ',' << g.blurPixels << ',' << g.maxLuminance << '|' << g.borderColor[0] << ',' << g.borderColor[1] << ',' << g.borderColor[2] << '|' <<
 				g.borderOpacity << ',' << g.borderWidth << "\n";
 		}
@@ -278,6 +241,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.displayLut = &h.displayLut;
 	b.displayLutCache = &h.displayLutCache;
 	b.displayLutParsed = &h.displayLutParsed;
+	b.calibrationLutAttached = &h.calibrationLutAttached;
 	b.displayLutPath = &h.displayLutPath;
 	b.displayLutStatus = &h.displayLutStatus;
 	b.formatter = &h.formatter;
@@ -299,6 +263,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.shaderCacheEnabled = &h.shaderCacheEnabled;
 	b.nlsPreparationNoCompute = &h.nlsPreparationNoCompute;
 	b.nlsPreparationRevision = &h.nlsPreparationRevision;
+	b.nlsShaderSource = &h.nlsShaderSource;
 	b.pictureProcessingEpoch = &h.pictureProcessingEpoch;
 	b.renderParams = &h.renderParams;
 	b.debandParams = &h.debandParams;
@@ -423,6 +388,23 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 	OnGpuReleased(static_cast<void*>(&h));
 }
 
+template<class HostImpl>
+void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	if (OriginalPathwayOf(h)) return;
+	OnShaderSelection(static_cast<void*>(&h), selector, selection);
+}
+
+// VPV-GATED
+template<class HostImpl>
+bool VpvHostAccess::TakeDisplayLut(HostImpl& h, pl_frame& target)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return false;
+	return TakeDisplayLut(static_cast<void*>(&h), target);
+}
+
 // VPV-GATED
 template<class VideoStatePtrT>
 bool VpvHostAccess::DecideIngress(LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const VideoStatePtrT& frameState)
@@ -471,6 +453,29 @@ void VpvHostAccess::OnFrameDequeued(
 	OnFrameDequeued(r, static_cast<const void*>(&state), frame, sourceSequence, frameGeneration);
 }
 
+// Pins Bill's TemporalRenderer::Begin signature: BeginResolvedMotion below mirrors Bill's call argument for argument.
+static_assert(std::is_same<decltype(&TemporalRenderer::Begin),
+	void (TemporalRenderer::*)(const MotionConfig::Settings&, double, double, bool, int,
+		uint64_t, uint64_t, double, bool, bool, bool)>::value,
+	"Bill changed TemporalRenderer::Begin: re-check VPV BeginResolvedMotion");
+
+// VPV-GATED
+template<class VideoStatePtrT>
+bool VpvHostAccess::BeginResolvedMotion(LibplaceboVideoRenderer& r, double captureRateHz, const VideoStatePtrT& state,
+	uint64_t epoch, uint64_t sequence, double pts, bool discontinuity, bool subtitleComposition, bool cadenceRepeat)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway) return false;
+	MotionConfig::Settings resolved;
+	if (!TryResolvedMotionSettings(r, resolved)) return false;
+	const bool interlaced = state && state->displayMode && state->displayMode->IsInterlaced();
+	const int order = state && state->displayMode ? static_cast<int>(state->displayMode->FirstFieldOrder()) : 0;
+	r.m_impl->temporalRenderer.Begin(resolved, captureRateHz,
+		r.m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+		interlaced, order, epoch, sequence, pts, discontinuity, subtitleComposition, cadenceRepeat);
+	return true;
+}
+
 // VPV-GATED
 template<class VideoStatePtrT, class ConvertedPayloadPtrT>
 void VpvHostAccess::PlanOutputs(LibplaceboVideoRenderer& r, uint64_t sourceSequence, uint64_t frameGeneration,
@@ -494,34 +499,6 @@ bool VpvHostAccess::PrepareRawPayload(
 }
 
 // VPV-GATED
-template<class HostImpl, class AnalysisSourceT>
-SceneDetectorResult VpvHostAccess::AnalyzeScene(
-	HostImpl& h,
-	bool cadenceRepeat,
-	const AnalysisSourceT& analysisSource,
-	// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
-	const uint8_t* yPixels,
-	int width,
-	int height,
-	size_t p010RowBytes,
-	uint64_t sourceSequence,
-	int64_t timingTimestamp,
-	uint64_t sceneDetectorGeneration,
-	const VideoState& state,
-	bool enabled)
-{
-	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
-		return AnalyzeSceneBillFallback(
-			h, cadenceRepeat, analysisSource, yPixels, width, height, p010RowBytes,
-			sourceSequence, timingTimestamp, sceneDetectorGeneration, state, enabled);
-	return AnalyzeScene(
-		static_cast<void*>(&h), cadenceRepeat, static_cast<const void*>(&analysisSource),
-		yPixels, width, height, p010RowBytes, sourceSequence, timingTimestamp,
-		sceneDetectorGeneration, state, enabled);
-}
-
-// VPV-GATED
 template<class HostImpl, class SettingsT>
 void VpvHostAccess::ApplyRenderParameters(HostImpl& h, const SettingsT& settings)
 {
@@ -535,9 +512,9 @@ void VpvHostAccess::ApplyRenderParameters(HostImpl& h, const SettingsT& settings
 }
 
 template<class StateT, class InputT>
-void VpvHostAccess::FillNativeAnalysisBytes(const StateT& state, InputT& input)
+bool VpvHostAccess::FillNativeAnalysisBytes(const StateT& state, InputT& input)
 {
-	FillNativeAnalysisBytes(state, input.nativeBytes, input.nativeRowBytes);
+	return FillNativeAnalysisBytes(state, input.nativeBytes, input.nativeRowBytes);
 }
 
 // VPV-GATED

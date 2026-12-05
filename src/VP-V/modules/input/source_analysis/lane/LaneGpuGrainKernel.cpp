@@ -156,6 +156,8 @@ namespace VpLaneProducts
 	{
 		std::vector<FallbackCatalog::Decision> d;
 		d.push_back(GrainSplit::Gpu::StorageFallback(Choice()));
+		// One entry (the consumer lists every engaged decision): engaged if either form declined Unit-6, with its reason.
+		d.push_back(m_lane.Unit6Note().empty() ? m_live.Unit6Decision() : m_lane.Unit6Decision());
 		return d;
 	}
 }

@@ -33,10 +33,31 @@ VideoProcessorLibplaceboCreateRenderer(
 	VideoProcessorLibplaceboLogSink logSink)
 {
 	DebugLog::SetExternalSink(logSink);
+	DebugLog::Log("VP build identity: module=renderer commit=%ls branch=%ls dirty=%d build=%ls",
+		VERSION_URL, VERSION_BRANCH, VERSION_DIRTY ? 1 : 0, VERSION_DESCRIBE);
+	ConfigFile::SetRendererConfigurationPath(
+		rendererConfigPath ? rendererConfigPath : "");
+	if (!callback)
+	{
+		DebugLog::Log("libplacebo plugin factory rejected a null renderer callback");
+		return nullptr;
+	}
+
 	try
 	{
-		return Vpv::CreateRenderer(callback, rendererGeneration, videoHwnd, timingClock, // VPV-HOOK
-			useFrameQueue, frameQueueMaxSize, videoConversionOverride, rendererConfigPath); // VPV-HOOK
+#ifdef VPV_RENDERER_FACTORY // VPV-HOOK
+		return Vpv::CreateRenderer(*callback, rendererGeneration, videoHwnd, timingClock, // VPV-HOOK
+			useFrameQueue, frameQueueMaxSize, videoConversionOverride); // VPV-HOOK
+#else // VPV-HOOK
+		return new LibplaceboVideoRenderer(
+			*callback,
+			rendererGeneration,
+			videoHwnd,
+			timingClock,
+			useFrameQueue,
+			frameQueueMaxSize,
+			videoConversionOverride);
+#endif // VPV-HOOK
 	}
 	catch (const std::exception& e)
 	{

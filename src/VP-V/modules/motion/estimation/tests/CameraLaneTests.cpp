@@ -39,9 +39,14 @@ namespace VideoProcessorTest
 			CameraLink::CameraLinkCore core{ store };
 			bool labels = false;
 
+			// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the fit's blocks (PanJob: 240 x 135 blocks of 16 px), so the lane is built
+			// for that picture (a smaller one refuses the record).
+			static uint32_t Width() { return CameraLinkTest::SynthDims().width; }
+			static uint32_t Height() { return CameraLinkTest::SynthDims().height; }
+
 			explicit LaneRig(bool withLabels = false) : labels(withLabels)
 			{
-				Assert::IsTrue(lane.Build(1920, 1080, labels, indicator), L"the camera graph builds");
+				Assert::IsTrue(lane.Build(Width(), Height(), labels, indicator), L"the camera graph builds");
 				CameraLink::CameraLinkSettings on;
 				on.p7Wanted = true;
 				on.deterministic = true;
@@ -169,7 +174,7 @@ namespace VideoProcessorTest
 			const uint64_t gen1 = rig.lane.Generation();
 			std::weak_ptr<const void> oldState = rig.lane.Lease(VpSkeleton::kP7CameraFit).hold;
 			rig.Submit(3);   // queued against generation gen1
-			Assert::IsTrue(rig.lane.Build(1920, 1080, false, rig.indicator), L"the bridge is rebuilt (a new generation)");
+			Assert::IsTrue(rig.lane.Build(LaneRig::Width(), LaneRig::Height(), false, rig.indicator), L"the bridge is rebuilt (a new generation)");
 			Assert::IsTrue(rig.lane.Generation() > gen1);
 			Assert::IsFalse(oldState.expired(), L"the worker's lease keeps the old table alive: nothing is freed under the fit");
 			rig.core.ProcessPending();
@@ -408,6 +413,8 @@ namespace VideoProcessorTest
 			FakeLabelDevice labelDev;
 			CameraLink::CameraLabelFill fill(rig.lane.Source(VpSkeleton::kP8CameraLabels), *rig.core.Link(), labelDev);
 			fill.SetFieldSource(rig.lane.Source(VpSkeleton::kCameraFitField));
+			// P-CAMERA-ACQUIRE: P8 reads the P7 record from the P7 slot (CameraLabelFill::SetP7Source; no-op at base).
+			CameraLinkTest::TrySetP7Source(fill, rig.lane.Source(VpSkeleton::kP7CameraFit), 0);
 			rig.lane.SetLabelFill(&fill);
 
 			// 1. Camera-OFF / unattached state: strictly inert (0 hooks attached, 0 observations, 0 fills).

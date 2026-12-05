@@ -94,16 +94,17 @@ namespace Tests
             Assert::AreEqual(uint64_t(0), observer.DisplayedCuts());
         }
 
+        // CF-C AMBIENT: ambient_adapt is retired, so the ambient switch is no longer one of the functions that wake the
+        // observer (its case was removed); the four live functions each still run it alone.
         TEST_METHOD(ObserverRunsWhenOnlyOneFunctionIsOn)
         {
-            for (int which = 0; which < 5; ++which)
+            for (int which = 0; which < 4; ++which)
             {
                 IntentInterpreter::Switches sw;
                 sw.content = which == 0;
                 sw.motion = which == 1;
-                sw.ambient = which == 2;
-                sw.black = which == 3;
-                sw.display = which == 4;
+                sw.black = which == 2;
+                sw.display = which == 3;
                 IntentInterpreter::Observer observer;
                 observer.Configure(sw, IntentInterpreter::MotionSettings());
                 Assert::IsTrue(observer.Active());
@@ -125,8 +126,10 @@ namespace Tests
 
         TEST_METHOD(ObserverShotBoundariesFormatChangeAndDiscontinuity)
         {
+            // CF-C AMBIENT: the observer is woken by intent_content (the retired ambient switch was used before; neither
+            // switch changes the shot logic).
             IntentInterpreter::Switches sw;
-            sw.ambient = true;
+            sw.content = true;
             IntentInterpreter::Observer observer;
             observer.Configure(sw, IntentInterpreter::MotionSettings());
             uint64_t s = 0;
@@ -169,11 +172,12 @@ namespace Tests
             Assert::AreEqual(direct.p5Nits, handed.p5Nits);
             Assert::AreEqual(direct.p10Nits, handed.p10Nits);
             Assert::AreEqual(direct.samples, handed.samples);
-            // Black protection off: no shadow measurement at all.
-            IntentInterpreter::Switches ambientOnly;
-            ambientOnly.ambient = true;
+            // Black protection off: no shadow measurement at all (CF-C AMBIENT: woken by intent_content, the retired
+            // ambient switch was used before).
+            IntentInterpreter::Switches contentOnly;
+            contentOnly.content = true;
             IntentInterpreter::Observer other;
-            other.Configure(ambientOnly, IntentInterpreter::MotionSettings());
+            other.Configure(contentOnly, IntentInterpreter::MotionSettings());
             other.ObserveGrid(1, grid, context);
             other.AdvanceDisplay(1);
             Assert::IsFalse(other.DisplayedShadows().valid);
@@ -509,9 +513,12 @@ namespace Tests
                     std::wstring(got.begin(), got.end())).c_str());
             };
             const std::string base = call(describe, "");
+            // CF-C AMBIENT (owner 2026-11-12, 2026-12-05 10:18): ambient_adapt and ambient_adapt_strength are retired; their
+            // rows (default, set value, invalid value, fingerprint change) were removed with the live keys. That a saved value
+            // now changes nothing is AmbientRetiredTests (this export's fingerprint also carries the raw profile values).
             const std::pair<const char*, const char*> defaults[] = {
                 { "intent_motion", "off" }, { "intent_motion_policy", "display" }, { "intent_motion_min", "0.5" },
-                { "intent_motion_min_shot_s", "2" }, { "ambient_adapt", "off" }, { "ambient_adapt_strength", "1" },
+                { "intent_motion_min_shot_s", "2" },
                 { "ambient_screen_reflect", "0.01" }, { "ambient_max_black_nits", "1" }, { "ambient_tau_up_s", "15" },
                 { "ambient_tau_down_s", "90" }, { "intent_black", "off" }, { "intent_display", "off" },
                 { "intent_ease_s", "1.5" } };
@@ -519,12 +526,12 @@ namespace Tests
                 expect(base, d.first, d.second);
             const std::string set = call(describe,
                 "intent_motion: on\nintent_motion_policy: ease_slow\nintent_motion_min: 0.25\nintent_motion_min_shot_s: 4\n"
-                "ambient_adapt: on\nambient_adapt_strength: 0.5\nambient_screen_reflect: 0.02\nambient_max_black_nits: 2.5\n"
+                "ambient_screen_reflect: 0.02\nambient_max_black_nits: 2.5\n"
                 "ambient_tau_up_s: 30\nambient_tau_down_s: 120\nintent_black: led_protect\nintent_display: report\n"
                 "intent_ease_s: 0\n");
             const std::pair<const char*, const char*> values[] = {
                 { "intent_motion", "on" }, { "intent_motion_policy", "ease_slow" }, { "intent_motion_min", "0.25" },
-                { "intent_motion_min_shot_s", "4" }, { "ambient_adapt", "on" }, { "ambient_adapt_strength", "0.5" },
+                { "intent_motion_min_shot_s", "4" },
                 { "ambient_screen_reflect", "0.02" }, { "ambient_max_black_nits", "2.5" }, { "ambient_tau_up_s", "30" },
                 { "ambient_tau_down_s", "120" }, { "intent_black", "led_protect" }, { "intent_display", "report" },
                 { "intent_ease_s", "0" } };
@@ -536,7 +543,7 @@ namespace Tests
             // Invalid values: the default is kept (out of range, wrong words).
             const std::string invalid = call(describe,
                 "intent_motion: auto\nintent_motion_policy: fast\nintent_motion_min: 1.5\nintent_motion_min_shot_s: 0.2\n"
-                "ambient_adapt: yes\nambient_adapt_strength: -1\nambient_screen_reflect: 2\nambient_max_black_nits: 11\n"
+                "ambient_screen_reflect: 2\nambient_max_black_nits: 11\n"
                 "ambient_tau_up_s: 0.5\nambient_tau_down_s: 2000\nintent_black: on\nintent_display: on\n"
                 "intent_ease_s: 6\n");
             for (const auto& d : defaults)
@@ -544,7 +551,7 @@ namespace Tests
             // Every key changes the fingerprint (live-apply change detection).
             const std::string baseFingerprint = call(fingerprintOf, "");
             for (const char* key : { "intent_motion: on\n", "intent_motion_policy: visibility\n", "intent_motion_min: 0.7\n",
-                "intent_motion_min_shot_s: 3\n", "ambient_adapt: on\n", "ambient_adapt_strength: 0.4\n",
+                "intent_motion_min_shot_s: 3\n",
                 "ambient_screen_reflect: 0.03\n", "ambient_max_black_nits: 3\n", "ambient_tau_up_s: 20\n",
                 "ambient_tau_down_s: 100\n", "intent_black: report\n", "intent_display: report\n", "intent_ease_s: 0.5\n" })
                 Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, key), std::wstring(key, key + std::strlen(key)).c_str());

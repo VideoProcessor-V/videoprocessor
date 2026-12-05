@@ -12,6 +12,8 @@
 // VP_TEST_REAL_FOOTAGE names that folder; otherwise it logs and passes.
 
 #include <VP-V/core/lib/AviInfoFrameColorimetry.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
@@ -25,7 +27,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
@@ -480,9 +484,11 @@ namespace Tests
 			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
 			Assert::AreEqual(1u, tracker.EpochFlips());
 			Assert::AreEqual(epoch, tracker.Epoch());
-			// A mode change while eligible is a new epoch: stabilise, then PQ.
+			// A change while eligible that also changes the colorimetry key is a new epoch: stabilise, then PQ.
+			// (Owner HI-2 decision 12-05: a same-colorimetry epoch keeps the veto; here the Dolby VSIF now says LLDV.)
 			HdrInferenceSignal changed = signal;
 			changed.signalKey = 0x3333;
+			changed.lldvIndicated = true;
 			auto update = tracker.OnSignal(changed, now);
 			Assert::IsTrue(update.event == HdrInferenceEvent::NewEpoch);
 			Assert::AreEqual(epoch + 1, tracker.Epoch());
@@ -688,6 +694,129 @@ namespace Tests
 			// PQ re-encoding of the same scenes is.
 			Assert::AreEqual(scenes, sdrEvidence);
 			Assert::AreEqual(0, pqEvidence);
+		}
+
+		// LS-IN-SRM HI-4 (red only; spec D:\codex\vp-handover\p3-audit\ls-in-srm-spec.md item 7). Tier: CPU.
+		// A 10,000-nit PQ grade with speculars never arms the SDR veto; SDR in a BT.2020 container still does (negative control).
+		// The scenes are VetoStatisticsSeparateSdrFromSyntheticPq's own (SceneLinear, the same 1% highlight share that makes every
+		// SDR scene evidence), graded with BT.2408 diffuse white 203 nits and the PQ ceiling 10,000 nits as the peak (PqGrid; the
+		// existing tests stop at 4,000). Each scene is one shot of 1000 ms at 20 Hz (twice shotEvidenceMs = 500, so a shot with
+		// evidence counts; shotsRequired = 2 shots arm it), with a cut on its first picture; 20 scenes.
+		// Red prediction for the base (HdrVetoThresholds: highCode 880 ~ 5,209 nits, p999Code 870 ~ 4,683 nits): the clipped
+		// highlights reach PqCode(10000) = 940 >= 880 on ~1% of the 14,400 grid samples (>= 0.2% highFraction), so every picture is
+		// SDR evidence; shot 1 counts at 500 ms, shot 2 arms at 500 ms, shot 3's leading cut flips to VetoedSdr: this test FAILS on
+		// the base at "never arms". A threshold change is an owner decision via the integrator (not changed in this package).
+		TEST_METHOD(TenThousandNitGradeWithSpecularsNeverArmsTheVeto)
+		{
+			struct Result
+			{
+				int evidencePictures = 0, pictures = 0;
+				bool everArmed = false;
+				HdrInferenceState state = HdrInferenceState::Off;
+				uint32_t shots = 0;
+			};
+			auto run = [](bool sdr) {
+				uint64_t now = 0;
+				HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+				Result r;
+				for (uint32_t seed = 1; seed <= 20; ++seed)
+				{
+					const auto linear = SceneLinear(seed, 1.0 + (seed % 3) * 0.6, 0.01);
+					const HdrVetoFrameStats stats = Measure(sdr ? SdrGrid(linear) : PqGrid(linear, 203.0, 10000.0));
+					for (uint64_t t = 0; t < 1000; t += 50)
+					{
+						HdrPictureObservation picture;
+						picture.measured = stats.measured;
+						picture.activePicture = stats.activePicture;
+						picture.sdrEvidence = stats.sdrEvidence;
+						picture.cut = t == 0;
+						picture.fractionAt880 = stats.fractionAtHigh;
+						picture.p999 = stats.p999;
+						tracker.OnPicture(picture, now);
+						now += 50;
+						++r.pictures;
+						r.evidencePictures += stats.sdrEvidence ? 1 : 0;
+						r.everArmed = r.everArmed || tracker.VetoArmed() || tracker.State() == HdrInferenceState::VetoedSdr;
+					}
+				}
+				r.state = tracker.State();
+				r.shots = tracker.ShotsWithEvidence();
+				return r;
+			};
+			const Result sdr = run(true);
+			const Result pq = run(false);
+			char line[256];
+			snprintf(line, sizeof(line), "SDR in BT.2020: %d/%d evidence pictures, armed %d, state %s; PQ 10000: %d/%d, armed %d, state %s, shots %u\n",
+				sdr.evidencePictures, sdr.pictures, sdr.everArmed ? 1 : 0, ToString(sdr.state), pq.evidencePictures, pq.pictures,
+				pq.everArmed ? 1 : 0, ToString(pq.state), pq.shots);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(sdr.state == HdrInferenceState::VetoedSdr, L"control: SDR in a BT.2020 container still vetoes");
+			Assert::IsFalse(pq.everArmed, L"a 10,000-nit grade with speculars never arms the SDR veto");
+			Assert::IsTrue(pq.state == HdrInferenceState::InferredPq, L"the 10,000-nit grade stays PQ");
+			Assert::AreEqual(0u, pq.shots, L"no shot of the 10,000-nit grade counts as SDR evidence");
+		}
+
+		// LS-IN-SRM HI-4, owner ruling R2 (ls-inmo-owner-rulings-spec.md). Tier: CPU. The boundary case: a PQ grade whose diffuse
+		// picture sits at BT.2408 reference white (203 nits, PqCode(203) ~ 573 limited) with exactly 1% of the grid at the PQ ceiling
+		// (10,000 nits = code 940), against its negative control: the same scene as SDR in a BT.2020 container (SDR white = code 940)
+		// with the SAME highlight positions and fraction. Bars: 1% = 144 of the 160 x 90 grid, five times the 0.2% highFraction
+		// (so the ceiling share alone is evidence on the base); every shot 1000 ms at 20 Hz (twice shotEvidenceMs), cut on its
+		// first picture, 20 shots. Old behaviour that fails it: the veto judges only the highlight share / p99.9, which is the same
+		// code 940 in both grids, so the PQ grade arms and flips to VetoedSdr. The SDR control must still end VetoedSdr.
+		TEST_METHOD(TenThousandNitBoundaryDiffuseAtReferenceWhiteWithOnePercentAtTheCeiling)
+		{
+			const size_t samples = static_cast<size_t>(COLUMNS) * ROWS;
+			const size_t highlights = samples / 100;   // exactly 1%
+			auto grid = [&](uint32_t seed, bool sdr) {
+				const auto linear = SceneLinear(seed, 1.0, 0.0);   // the scene without its own highlights
+				std::vector<uint16_t> g(samples);
+				for (size_t i = 0; i < samples; ++i)
+				{
+					const double l = std::min(linear[i], 1.0);
+					g[i] = sdr ? SdrCode(l) : PqCode(l * 203.0);   // PQ: linear 1 = BT.2408 diffuse white, 203 nits
+				}
+				// The same highlight positions in both grids (a stride coprime with the grid size: distinct positions).
+				for (size_t k = 0; k < highlights; ++k)
+					g[(k * 7919u + seed) % samples] = sdr ? SdrCode(1.0) : PqCode(10000.0);
+				return g;
+			};
+			auto run = [&](bool sdr, int& evidence) {
+				uint64_t now = 0;
+				HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+				bool armed = false;
+				evidence = 0;
+				for (uint32_t seed = 1; seed <= 20; ++seed)
+				{
+					const HdrVetoFrameStats stats = Measure(grid(seed, sdr));
+					evidence += stats.sdrEvidence ? 1 : 0;
+					for (uint64_t t = 0; t < 1000; t += 50)
+					{
+						HdrPictureObservation picture;
+						picture.measured = stats.measured;
+						picture.activePicture = stats.activePicture;
+						picture.sdrEvidence = stats.sdrEvidence;
+						picture.cut = t == 0;
+						picture.fractionAt880 = stats.fractionAtHigh;
+						picture.p999 = stats.p999;
+						tracker.OnPicture(picture, now);
+						now += 50;
+						armed = armed || tracker.VetoArmed() || tracker.State() == HdrInferenceState::VetoedSdr;
+					}
+				}
+				return std::make_pair(armed, tracker.State());
+			};
+			Assert::AreEqual(940, static_cast<int>(PqCode(10000.0)), L"fixture: the PQ ceiling is code 940");
+			Assert::AreEqual(940, static_cast<int>(SdrCode(1.0)), L"fixture: SDR nominal white is code 940");
+			int sdrEvidence = 0, pqEvidence = 0;
+			const auto sdr = run(true, sdrEvidence);
+			const auto pq = run(false, pqEvidence);
+			char line[200];
+			snprintf(line, sizeof(line), "boundary: SDR %d/20 evidence scenes, state %s; PQ 203-nit diffuse + 1%% at 10000: %d/20, state %s\n",
+				sdrEvidence, ToString(sdr.second), pqEvidence, ToString(pq.second));
+			Logger::WriteMessage(line);
+			Assert::IsTrue(sdr.second == HdrInferenceState::VetoedSdr, L"control: SDR in BT.2020 with the same 1% highlights still vetoes");
+			Assert::IsFalse(pq.first, L"a 203-nit diffuse PQ grade with 1% at the 10,000-nit ceiling never arms the veto");
+			Assert::IsTrue(pq.second == HdrInferenceState::InferredPq, L"the PQ grade stays PQ");
 		}
 
 		TEST_METHOD(VetoStatisticsThresholdsAndLetterboxCrop)
@@ -1243,6 +1372,332 @@ namespace Tests
 					L"uiThread must execute concurrently with main-thread Observe loop");
 				Assert::IsTrue(gate.FallbackCutCount() > 0, L"synchronized concurrent observes completed cleanly");
 			}
+		}
+	};
+
+	// ---- P-INPUT F (HI-1) and G (HI-3): the SDR veto's fallbacks are visible ------------------------------------------------------
+	// The MFC dialog (gui/VpvHdrInference.cpp) is not part of the test build, so its two call sites are pinned on the source text (as
+	// SourceResolutionFrameQuietTests pins the host's call order); the capture gate they drive is tested as a unit.
+	namespace HdrVetoVisibility
+	{
+		inline std::string RepositoryRoot()
+		{
+			std::string root = __FILE__;
+			std::replace(root.begin(), root.end(), '/', '\\');
+			const size_t at = root.rfind("\\src\\VP-V\\tests\\");
+			return at == std::string::npos ? std::string() : root.substr(0, at);
+		}
+
+		inline std::string ReadSource(const char* relative)
+		{
+			std::ifstream in(RepositoryRoot() + "\\" + relative, std::ios::binary);
+			return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		}
+
+		// The brace block opened by the first '{' at or after `from` (braces inside it balanced), "" when there is none.
+		inline std::string BlockAfter(const std::string& text, size_t from)
+		{
+			const size_t open = from == std::string::npos ? std::string::npos : text.find('{', from);
+			if (open == std::string::npos) return std::string();
+			int depth = 0;
+			for (size_t i = open; i < text.size(); ++i)
+			{
+				if (text[i] == '{') ++depth;
+				else if (text[i] == '}' && --depth == 0) return text.substr(open, i - open + 1);
+			}
+			return std::string();
+		}
+
+		// The FallbackCatalog function a block publishes through ("Engaged", or a named builder), "" when none.
+		inline std::string CatalogCall(const std::string& block)
+		{
+			const std::string tag = "FallbackCatalog::";
+			const size_t at = block.find(tag);
+			if (at == std::string::npos) return std::string();
+			const size_t end = block.find('(', at);
+			return end == std::string::npos ? std::string() : block.substr(at + tag.size(), end - at - tag.size());
+		}
+
+		uint64_t g_cutAt = 0;
+		bool SceneReader(uint64_t sequence, bool& cutOut, const char** whyOut)
+		{
+			cutOut = sequence == g_cutAt;
+			if (whyOut) *whyOut = nullptr;
+			return true;
+		}
+	}
+
+	TEST_CLASS(HdrVetoVisibilityTests)
+	{
+	public:
+		// HI-3 visibility: the fallback cut law is a catalog entry (input.hdr_veto_cut_law) with its count and reason, released when unused.
+		TEST_METHOD(HI3FallbackCutLawCatalogEntryNamesCountAndReason)
+		{
+			const std::string why = "armed before renderer ingress (u7 not yet sealed)";
+			const unsigned long long count = 7;
+			const FallbackCatalog::Decision on = FallbackCatalog::HdrVetoCutLaw(true, count, why);
+			Assert::IsTrue(on.engaged, L"engaged while the local law decides");
+			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), on.id);
+			Assert::IsTrue(on.reason.find(std::to_string(count)) != std::string::npos, (L"names the count: " + std::wstring(on.reason.begin(), on.reason.end())).c_str());
+			Assert::IsTrue(on.reason.find(why) != std::string::npos, L"names the reason");
+			const FallbackCatalog::Decision off = FallbackCatalog::HdrVetoCutLaw(false, count, why);
+			Assert::IsFalse(off.engaged, L"released when the shared U7 decision is used");
+			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), off.id);
+			const std::string sentence = FallbackPlainText::Sentence("input.hdr_veto_cut_law");
+			Assert::IsFalse(sentence.empty(), L"a plain-language sentence for the owner");
+			Assert::IsTrue(sentence.find("input.hdr_veto_cut_law") == std::string::npos, L"the sentence does not show the raw id");
+		}
+
+		// HI-1 (red at c9a7edae8: DebugLog only): an unsupported capture format raises a visible fallback while it lasts and releases it.
+		TEST_METHOD(HI1UnsupportedCaptureFormatIsAVisibleFallbackNotLogOnly)
+		{
+			using namespace HdrVetoVisibility;
+			const std::string gui = ReadSource("src\\VP-V\\gui\\VpvHdrInference.cpp");
+			Assert::IsFalse(gui.empty(), L"the dialog source");
+			const size_t handlerAt = gui.find("LRESULT HandleHdrInferencePictureMessage(");
+			const std::string handler = BlockAfter(gui, handlerAt);
+			const size_t branchAt = handler.find("if (!message->supported)");
+			const std::string branch = BlockAfter(handler, branchAt);
+			// Negative control: the extractor reads the unsupported branch (its log line is there before and after the fix).
+			Assert::IsTrue(branch.find("the veto cannot act") != std::string::npos, L"the unsupported branch was found");
+			Assert::IsTrue(branch.find("DebugLog::Log") != std::string::npos, L"the log line is kept");
+			const std::string raise = CatalogCall(branch);
+			Assert::IsFalse(raise.empty(), L"the unsupported branch publishes through FallbackCatalog (visible), not only the log");
+			const std::string ids = gui + ReadSource("src\\VP-V\\core\\FallbackCatalog.h") + ReadSource("src\\VP-V\\core\\FallbackCatalog.cpp");
+			Assert::IsTrue(ids.find("input.hdr_veto_unsupported") != std::string::npos, L"the stable id input.hdr_veto_unsupported");
+			// Released when a supported generation arrives: the handler outside the branch publishes the release.
+			std::string rest = handler;
+			rest.erase(rest.find(branch), branch.size());
+			const std::string release = raise == "Engaged" ? "FallbackCatalog::Released(" : "FallbackCatalog::" + raise + "(";
+			Assert::IsTrue(rest.find(release) != std::string::npos, L"a supported picture releases the entry");
+		}
+
+		// HI-3 (red at c9a7edae8): while the veto is armed (the only time a cut matters) the capture frame is still resolved to the renderer
+		// sequence, so the shared U7 decision is used; the local law remains only for a frame that does not resolve, and is shown.
+		TEST_METHOD(HI3ArmedVetoResolvesTheCaptureSequenceAndShowsItsFallback)
+		{
+			using namespace HdrVetoVisibility;
+			const std::string gui = ReadSource("src\\VP-V\\gui\\VpvHdrInference.cpp");
+			const std::string measure = BlockAfter(gui, gui.find("VideoStateComPtr MeasureHdrVetoPicture("));
+			const size_t declared = measure.find("rendererSequence = 0");
+			const size_t resolved = measure.find("ResolveCaptureSequence(");
+			Assert::IsTrue(declared != std::string::npos && resolved != std::string::npos && declared < resolved,
+				L"negative control: the sequence and its resolution were found");
+			const std::string between = measure.substr(declared, resolved - declared);
+			Assert::IsTrue(between.find("Armed(") == std::string::npos, L"resolved in the armed state too");
+			Assert::IsTrue(gui.find("FallbackCutCount()") != std::string::npos,
+				L"the gate's fallback cut count has a production reader (the HDR inference status)");
+		}
+
+		// HI-3 unit contract (green before and after): the armed gate given a resolved sequence uses the shared U7 decision; sequence 0
+		// uses the local law and says so; unarmed, the same decision without a switch.
+		TEST_METHOD(HI3ArmedGateUsesTheSharedCutForAResolvedSequence)
+		{
+			using namespace HdrVetoVisibility;
+			VideoStateComPtr sdr(new VideoState());
+			sdr->valid = true;
+			sdr->eotf = EOTF::SDR;
+			const uint64_t generation = 5, first = 100, second = 101;
+			g_cutAt = second;
+			// The same shot (a slow pan): the local grid / histogram law reads no cut; only the shared U7 reader says there is one.
+			const HdrVetoFrameStats a = Measure(SdrGrid(SceneLinear(3, 1.0, 0.01, 0)));
+			const HdrVetoFrameStats b = Measure(SdrGrid(SceneLinear(3, 1.0, 0.01, 1)));
+			{
+				HdrVetoCaptureGate gate;
+				gate.SetSceneReader(&SceneReader);
+				gate.Arm(generation, sdr);
+				gate.WantsSample(generation, 1000);
+				gate.Observe(generation, a, first);
+				gate.WantsSample(generation, 1001);
+				const HdrVetoCaptureGate::Observation o = gate.Observe(generation, b, second);
+				Assert::IsTrue(o.cut && o.switchState != nullptr, L"armed + resolved: the shared cut switches");
+				Assert::IsFalse(o.usedFallback);
+				Assert::AreEqual<uint64_t>(0u, gate.FallbackCutCount());
+				Assert::AreEqual<uint64_t>(1u, gate.SharedCutHits());
+			}
+			{
+				HdrVetoCaptureGate gate;
+				gate.SetSceneReader(&SceneReader);
+				gate.Arm(generation, sdr);
+				gate.WantsSample(generation, 1000);
+				gate.Observe(generation, a, 0);
+				gate.WantsSample(generation, 1001);
+				const HdrVetoCaptureGate::Observation o = gate.Observe(generation, b, 0);
+				Assert::IsFalse(o.cut, L"unresolved: the local law, which reads no cut in a pan");
+				Assert::IsTrue(o.usedFallback && o.fallbackReason != nullptr, L"the fallback is reported with its reason");
+				Assert::IsTrue(gate.FallbackCutCount() >= 1u);
+			}
+			{
+				HdrVetoCaptureGate gate;   // negative control: never armed
+				gate.SetSceneReader(&SceneReader);
+				gate.WantsSample(generation, 1000);
+				gate.Observe(generation, a, first);
+				gate.WantsSample(generation, 1100);
+				const HdrVetoCaptureGate::Observation o = gate.Observe(generation, b, second);
+				Assert::IsTrue(o.cut && o.switchState == nullptr, L"unarmed: the same shared decision, no switch");
+			}
+		}
+	};
+
+	// ---- P-INPUT K (HI-2, owner Q1 YES): the SDR veto carries across an epoch change when the colorimetry is unchanged ----------
+	// Colorimetry key = colorspace, eotf, hdrInfoFrame, lldvIndicated, dolbyVisionTunnel (not signalKey, rate, mode or bit depth).
+	namespace HdrVetoCarry
+	{
+		inline HdrInferenceTracker VetoedTracker(const HdrInferenceSignal& signal, uint64_t& now)
+		{
+			HdrInferenceTracker tracker = InferredTracker(signal, now);
+			Shot(tracker, now, 1000, true);
+			Shot(tracker, now, 1000, true);
+			Shot(tracker, now, 1000, false);   // the cut flips
+			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr, L"fixture: vetoed");
+			return tracker;
+		}
+
+		inline bool Has(const char* text, const char* part) { return text != nullptr && std::strstr(text, part) != nullptr; }
+		inline std::wstring W(const char* text) { const std::string s = text ? text : ""; return std::wstring(s.begin(), s.end()); }
+	}
+
+	TEST_CLASS(HdrVetoCarryTests)
+	{
+	public:
+		// Red at c9a7edae8 (goes back to Waiting): a mode / rate change with the same colorimetry keeps the veto, visibly.
+		TEST_METHOD(HI2VetoCarriesAcrossAModeChangeWithTheSameColorimetry)
+		{
+			using namespace HdrVetoCarry;
+			uint64_t now = 0;
+			const HdrInferenceSignal signal = LldvSignal();
+			HdrInferenceTracker tracker = VetoedTracker(signal, now);
+			const uint64_t epoch = tracker.Epoch();
+			HdrInferenceSignal changed = signal;
+			changed.signalKey = signal.signalKey + 1;   // another mode / rate: a new epoch
+			changed.bitDepth = 10;                      // bit depth is not colorimetry
+			tracker.OnSignal(changed, now);
+			Assert::IsTrue(tracker.Epoch() > epoch, L"a new epoch");
+			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr, W(tracker.Reason()).c_str());
+			Assert::IsFalse(tracker.IsInferredPq());
+			Assert::IsTrue(Has(tracker.Reason(), "SDR veto kept"), W(tracker.Reason()).c_str());
+			// It does not drift back to PQ after the stabilisation time either.
+			const uint64_t confirm = tracker.Options().confirmMs;
+			tracker.OnSignal(changed, now + 2 * confirm);
+			tracker.OnTick(now + 2 * confirm);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr, W(tracker.Reason()).c_str());
+		}
+
+		// Negative control (green before and after): another colorimetry ends the veto.
+		TEST_METHOD(HI2ColorimetryChangeEndsTheVeto)
+		{
+			using namespace HdrVetoCarry;
+			{
+				uint64_t now = 0;
+				const HdrInferenceSignal signal = LldvSignal();
+				HdrInferenceTracker tracker = VetoedTracker(signal, now);
+				HdrInferenceSignal lldv = signal;   // still eligible, another key: the Dolby VSIF now says LLDV
+				lldv.lldvIndicated = true;
+				lldv.signalKey = signal.signalKey + 1;
+				tracker.OnSignal(lldv, now);
+				Assert::IsTrue(tracker.State() == HdrInferenceState::Waiting, W(tracker.Reason()).c_str());
+			}
+			for (int field = 0; field < 3; ++field)
+			{
+				uint64_t now = 0;
+				const HdrInferenceSignal signal = LldvSignal();
+				HdrInferenceTracker tracker = VetoedTracker(signal, now);
+				HdrInferenceSignal other = signal;
+				other.signalKey = signal.signalKey + 1;
+				if (field == 0) other.colorspace = ColorSpace::REC_709;
+				if (field == 1) other.eotf = EOTF::PQ;
+				if (field == 2) other.hdrInfoFrame = true;
+				tracker.OnSignal(other, now);
+				Assert::IsTrue(tracker.State() != HdrInferenceState::VetoedSdr, L"another colorimetry: the veto ends");
+				HdrInferenceSignal back = signal;   // the BT.2020 SDR signal again, after a colorimetry change (not a gap)
+				back.signalKey = signal.signalKey + 2;
+				tracker.OnSignal(back, now + 100);
+				Assert::IsTrue(tracker.State() == HdrInferenceState::Waiting, W(tracker.Reason()).c_str());
+			}
+		}
+
+		// Red at c9a7edae8 for the carry: a signal gap within resumeWindowMs with the same colorimetry resumes the veto.
+		TEST_METHOD(HI2VetoResumesAfterAGapWithinTheWindow)
+		{
+			using namespace HdrVetoCarry;
+			uint64_t now = 0;
+			const HdrInferenceSignal signal = LldvSignal();
+			HdrInferenceTracker tracker = VetoedTracker(signal, now);
+			const uint64_t window = tracker.Options().resumeWindowMs;
+			Assert::IsTrue(window > 0, L"fixture: a resume window");
+			HdrInferenceSignal invalid = signal;
+			invalid.valid = false;
+			tracker.OnSignal(invalid, now);
+			Assert::IsFalse(tracker.IsInferredPq(), L"never PQ during the gap");
+			tracker.OnTick(now + window / 2);
+			Assert::IsFalse(tracker.IsInferredPq());
+			HdrInferenceSignal back = signal;
+			back.signalKey = signal.signalKey + 1;   // back at another rate (Apple TV match frame rate), same colorimetry
+			tracker.OnSignal(back, now + window / 2);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr, W(tracker.Reason()).c_str());
+			Assert::IsFalse(tracker.IsInferredPq());
+			Assert::IsTrue(Has(tracker.Reason(), "SDR veto"), W(tracker.Reason()).c_str());
+		}
+
+		// Green before and after: beyond the window the veto is not carried (stabilise from scratch, as today).
+		TEST_METHOD(HI2GapBeyondTheWindowEndsTheVetoAsToday)
+		{
+			using namespace HdrVetoCarry;
+			uint64_t now = 0;
+			const HdrInferenceSignal signal = LldvSignal();
+			HdrInferenceTracker tracker = VetoedTracker(signal, now);
+			const uint64_t window = tracker.Options().resumeWindowMs;
+			HdrInferenceSignal invalid = signal;
+			invalid.valid = false;
+			tracker.OnSignal(invalid, now);
+			tracker.OnTick(now + window + 1);
+			tracker.OnSignal(invalid, now + window + 1);
+			tracker.OnSignal(signal, now + window + 2);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::Waiting, W(tracker.Reason()).c_str());
+		}
+
+		// Green before and after: the PQ paths (mode change keeps PQ; a gap suspends and resumes PQ) are unchanged.
+		TEST_METHOD(HI2PqPathsAreUnchanged)
+		{
+			uint64_t now = 0;
+			const HdrInferenceSignal signal = LldvSignal();
+			HdrInferenceTracker tracker = InferredTracker(signal, now);
+			HdrInferenceSignal changed = signal;
+			changed.signalKey = signal.signalKey + 1;
+			tracker.OnSignal(changed, now);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::InferredPq, L"PQ stays PQ across a mode change");
+			HdrInferenceSignal invalid = changed;
+			invalid.valid = false;
+			tracker.OnSignal(invalid, now + 100);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::Suspended);
+			tracker.OnSignal(changed, now + 100 + tracker.Options().resumeWindowMs / 2);
+			Assert::IsTrue(tracker.IsInferredPq(), L"resumed PQ");
+		}
+
+		// Green before and after: Bill's original heuristic has no epochs, no veto and no suspension.
+		TEST_METHOD(HI2OriginalHeuristicPathIsUnchanged)
+		{
+			HdrInferenceOptions options;
+			options.originalHeuristic = true;
+			HdrInferenceTracker tracker;
+			tracker.SetOptions(options);
+			const HdrInferenceSignal signal = LldvSignal();
+			uint64_t now = 0;
+			tracker.OnSignal(signal, now);
+			now += options.confirmMs;
+			tracker.OnSignal(signal, now);
+			Assert::IsTrue(tracker.IsInferredPq(), L"fixture: confirmed");
+			Assert::IsFalse(tracker.WantsPictureStatistics(), L"no SDR veto on the original path");
+			HdrInferenceSignal changed = signal;
+			changed.signalKey = signal.signalKey + 1;
+			tracker.OnSignal(changed, now);
+			Assert::IsTrue(tracker.IsInferredPq(), L"no signal epochs: a mode change keeps the candidate");
+			HdrInferenceSignal invalid = changed;
+			invalid.valid = false;
+			tracker.OnSignal(invalid, now + 100);
+			Assert::IsTrue(tracker.State() != HdrInferenceState::Suspended && !tracker.IsInferredPq(), L"no suspension");
+			tracker.OnSignal(changed, now + 200);
+			Assert::IsTrue(tracker.State() == HdrInferenceState::Waiting, L"stabilises again");
 		}
 	};
 }

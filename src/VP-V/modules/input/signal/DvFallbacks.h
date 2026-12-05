@@ -6,24 +6,36 @@
 
 #include <string>
 
-// The "Fallbacks engaged" entry for lost Dolby Vision metadata (item 16; ADR-0001 no silent
-// fallbacks). Header-only, pure, C++14. The renderer passes the adapter's facts
-// (VpDvResync::MetadataHolder::Lost / LostFrames) to this builder and hands the Decision to
-// FallbackCatalog::Sync, like every other builder in FallbackCatalog.h.
+// The "Fallbacks engaged" entry for a Dolby Vision tunnel picture presented black because its metadata or
+// tunnel header was lost (IN-A-01; ADR-0001 no silent fallbacks). Header-only, pure, C++14. The renderer, not the
+// reader adapter, is the caller: DvHostStage::OnTunnelState (render thread, from PlanOutputs, before Bill's black
+// branch) builds the facts from the frame's converted payload and lists the existing "Dolby Vision metadata" row.
 namespace VpDvResync
 {
-	// Stable id of the entry (the GUI's one-time notice keys on it).
-	inline const char* DvMetadataLostId() { return "dv_metadata_lost"; }
+	// Stable id of the entry (the plain text in FallbackPlainText.h keys on it).
+	inline const char* DvMetadataBlackId() { return "Dolby Vision metadata"; }
 
-	// lost: the picture has gone without Dolby Vision metadata (RPU) for longer than the bounded hold
-	// (a time at the measured rate), so the picture is tone mapped from the last metadata's static part
-	// (or shown black when none is left). frames: how many pictures in a row went without it.
-	inline FallbackCatalog::Decision DvMetadataLost(bool lost, int frames)
+	struct DvBlackFacts
 	{
-		if (!lost)
-			return FallbackCatalog::Released(DvMetadataLostId());
-		return FallbackCatalog::Engaged(DvMetadataLostId(),
-			"no Dolby Vision metadata for " + std::to_string(frames < 0 ? 0 : frames) +
-			" pictures: the last metadata's static part is used (no per-scene tone mapping, no trims) until it returns");
+		bool tunnelActive;         // a DV tunnel picture (not the SDR passthrough fallback)
+		bool havePayload;          // the conversion produced a payload for this frame
+		bool dmValid;              // the payload's DM is valid
+		bool requiresBlackFrame;   // the formatter's verdict: confirmed tunnel, header or DM lost
+		bool container12Bit;       // R12B / R12L: a 12-bit RGB container cannot carry the tunnel
+	};
+
+	// The constant reason (a literal) while the picture is black for a lost DM or header, else nullptr.
+	// A pre-lock picture (no DM yet, requiresBlackFrame false) is normal acquisition and is not listed.
+	inline const char* DvMetadataBlackReason(const DvBlackFacts& f)
+	{
+		if (!f.tunnelActive || (f.havePayload && !f.requiresBlackFrame))
+			return nullptr;
+		if (!f.havePayload)
+			return "no converted Dolby Vision picture: black";
+		if (f.container12Bit)
+			return "a 12-bit RGB container cannot carry the Dolby Vision tunnel: black";
+		if (!f.dmValid)
+			return "metadata lost: black until fresh metadata";
+		return "no valid tunnel header: black until a trusted picture";
 	}
 }

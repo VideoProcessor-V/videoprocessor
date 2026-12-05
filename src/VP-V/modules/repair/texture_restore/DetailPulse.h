@@ -1,9 +1,12 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <libplacebo/renderer.h>
 
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/lib/GeneralRate.h>
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
@@ -54,6 +57,8 @@ namespace DetailPulse
 	constexpr double kVetoUntrustedShare = 0.25;
 	constexpr double kCutMul = 3.0;      // x VetoCodes
 	constexpr double kAheadMaxRatio = 2.5;
+	// P-TD E4 (owner 12-05): the fine band carries the grain; its gain deviates from the source by at most this fraction.
+	constexpr double kGrainGainBound = 0.10;
 	constexpr int kRingSlots = 128;      // per-frame history slots (the window is far shorter)
 	// The band passes keep their neighbourhoods in shared memory, sized for the sigmas at this
 	// scale (5400 lines); taller planes keep these sigmas.
@@ -102,6 +107,8 @@ namespace DetailPulse
 		if (r <= 1.0 + kDeadZone) return 1.0;
 		return (std::max)(1.0, (std::min)(ClampCap(cap), std::sqrt(r / (1.0 + kDeadZone))));
 	}
+	// The fine band's gain cap (fine_cap in the shader): the user cap, bounded by the grain bound. The mid band keeps the user cap.
+	inline double FineBandCap(double cap) { return (std::min)(ClampCap(cap), 1.0 + kGrainGainBound); }
 	inline double VetoWeight(double change, double vetoCodes)
 	{
 		return 1.0 - RampMath::Smoothstep<double>(vetoCodes, 2.0 * vetoCodes, change, RampMath::SmoothRule::Unguarded);
@@ -221,6 +228,8 @@ namespace DetailPulse
 		// the caller): the history restarts at the next frame.
 		void Forget();
 		void Release(pl_gpu gpu);
+		// True while any GPU texture this module owns is allocated (FeatureTextureIdle's "holds").
+		bool HoldsTextures() const;
 		const std::string& LastError() const { return error; }
 		unsigned long long Failures() const { return failures; }
 		unsigned long long Frames() const { return frames; }
@@ -265,6 +274,7 @@ namespace DetailPulse
 		unsigned long long failures = 0, frames = 0, aheadUsed = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0, sceneVectorVetoes = 0, bandMemoHits = 0, bandMemoFallbacks = 0, p11EnergyHits = 0, p11EnergyFallbacks = 0;
 		unsigned long long aheadSceneHits = 0, aheadSceneRestarts = 0, aheadSceneFallbacks = 0;
+		GeneralRate::FallbackNotice rateNotice;   // TR-12: sourceHz == 0 (kReferenceHz assumed) shows as "rate assumed"
 		double sceneSoftStrengthSum = 0.0;
 		VpDetailRestore::SoftResetWatch softWatch;
 		bool sceneUnavailable = false;

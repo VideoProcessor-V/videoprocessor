@@ -14,6 +14,9 @@
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
+#include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/core/FallbackPlainText.h>
@@ -28,6 +31,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -1827,7 +1832,9 @@ if (g.y == 0 && g.x < ap_px_count) {
 				pl_tex_blit_params sbp{}; sbp.src = baseLut; sbp.dst = staleLutCopy;
 				pl_tex_blit(gpu, &sbp);
 
-				auto checkAxisMutation = [&](const wchar_t* axisName, auto mutateFn, bool expectLargeStaleError)
+				// P6-CAM16: strength and toeKnee are applied per pixel after the lookup (not baked): 0 rebuilds expected.
+				auto checkAxisMutation = [&](const wchar_t* axisName, auto mutateFn, bool expectLargeStaleError,
+					unsigned long long expectedRebuilds = 1ull)
 				{
 					mutateFn(curIn);
 					RoomLight::Smoother sm;
@@ -1847,8 +1854,9 @@ if (g.y == 0 && g.x < ap_px_count) {
 					const unsigned long long before = cache.Rebuilds();
 					pl_tex rebuilt = cache.Ensure(gpu, d.parameters);
 					Assert::IsNotNull(rebuilt);
-					Assert::AreEqual(before + 1ull, cache.Rebuilds(),
-						(std::wstring(L"Mutating ") + axisName + L" must increment Rebuilds() by 1").c_str());
+					Assert::AreEqual(before + expectedRebuilds, cache.Rebuilds(),
+						(std::wstring(L"Mutating ") + axisName + L" must increment Rebuilds() by " +
+							std::to_wstring(expectedRebuilds)).c_str());
 					const auto ref = evalShaderFp32(d.parameters, rebuilt, 0.0f, probePx);
 					const auto got = evalShaderFp32(d.parameters, rebuilt, 1.0f, probePx);
 					for (size_t i = 0; i < probePx.size(); ++i)
@@ -1866,8 +1874,8 @@ if (g.y == 0 && g.x < ap_px_count) {
 					x.room.room = RoomLight::Room::Auto; x.room.reflectNitsPerLux = 0.01; x.room.maxBlackNits = 0.8;
 					x.recordAvailable = true; x.record.valid = true; x.record.smoothedLux = 80.0; x.atCut = true;
 				}, false);
-				checkAxisMutation(L"strength", [](AppearanceStage::Inputs& x) { x.strength = 0.65; }, false);
-				checkAxisMutation(L"toeKnee", [](AppearanceStage::Inputs& x) { x.toeKnee = 0.30; }, false);
+				checkAxisMutation(L"strength", [](AppearanceStage::Inputs& x) { x.strength = 0.65; }, false, 0ull);
+				checkAxisMutation(L"toeKnee", [](AppearanceStage::Inputs& x) { x.toeKnee = 0.30; }, false, 0ull);
 				checkAxisMutation(L"outputGamma", [](AppearanceStage::Inputs& x) { x.outputGamma = 2.2; }, true);
 				checkAxisMutation(L"transferKind+Param (BT.1886)", [](AppearanceStage::Inputs& x) { x.transferKind = 1; x.transferParam = 0.04; }, true);
 				checkAxisMutation(L"transferKind (sRGB)", [](AppearanceStage::Inputs& x) { x.transferKind = 2; x.transferParam = 0.0; }, true);
@@ -2105,10 +2113,122 @@ if (g.y == 0 && g.x < ap_px_count) {
 				L"libplacebo log must remain error-free across AP_LUT3D release/unbind/rebind");
 		}
 
-		// P7-18 (05-#25): Simultaneous 4-stage pipeline integration on WARP
-		// (display_mapping BT.2390 PQ->BT.1886 + appearance CAM16 with ambient veil + LED compensation + calibration_lut).
-		// Proves ambient veil and headroom are applied ONCE (<= 2 10-bit codes vs single-veil reference)
-		// and includes a same-input negative control double-enabling ambient veil in LED (> 5x tolerance).
+		// P-CAM16-FALLBACK (tests): an active appearance decision bakes the CAM16 3D LUT only where it can be bound.
+		//  - Stable lane (no PL_VP_MPV_USER_SHADER_SET_TEXTURE): DvHostStage must NOT bake (Rebuilds() == 0, Texture() == nullptr,
+		//    no VRAM) yet must record the capability reason (Cam16LutCache::kSetTextureUnavailableReason) so "appearance: 3D LUT"
+		//    stays engaged with that reason and the status keeps its "[analytic fallback: ...]" suffix. c9a7 bakes there on every
+		//    key change (PrepareAppearance -> Cache::Ensure), so Rebuilds() >= 1 and Texture() != nullptr fail it.
+		//  - Fork lane (the TestBeta binary, patch 0004): unchanged; the LUT is baked, bound by Collect, no LUT fallback engaged.
+		// The branch is chosen by the header this binary compiles against, i.e. the same lane as the DvHostStage under test.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Cam16LutBakesOnlyWhereSetTextureCanBindIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Cam16LutBakesOnlyWhereSetTextureCanBindIt)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string& file, std::string& src, std::string&) {
+				src = LoadBundledShader(file.c_str());
+				return !src.empty();
+			};
+			loader.parse = [gpu](const std::string& src) {
+				return pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			};
+			loader.destroy = [](const pl_hook*& h) {
+				if (h) pl_mpv_user_shader_destroy(&h);
+			};
+
+			std::map<std::string, std::string> activeFallbacks;
+			DvHostStage hostStage(
+				loader,
+				[&](const char* id, const std::string& reason) { activeFallbacks[id] = reason; },
+				[&](const char* id) { activeFallbacks.erase(id); });
+
+			CustomHookChain::Chain toneChain(loader), compChain(loader);
+			LedDrive::MeasurementHook measureHook;
+			CalibrationLutStage::Hook lutHook;
+			OutputSegments::OutputColourSegment s2(toneChain, hostStage.TrimsHook(), measureHook, compChain, lutHook);
+			PipelineSlots::Registry registry;
+
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.sourceSdr = true;
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 16; tv.outputHeight = 16; tv.sourceWidth = 16; tv.sourceHeight = 16;
+			const std::string lutId = FallbackCatalog::AppearanceLut(true).id;
+			const std::string capability(Cam16LutCache::kSetTextureUnavailableReason);
+			Assert::IsFalse(capability.empty(), L"the capability reason constant must not be empty");
+
+			// Three active ticks with a new screen white each (a new LUT key each time: c9a7 bakes on every one on the stable lane).
+			static const double kScreenWhiteNits[] = { 48.0, 80.0, 120.0 };
+			for (size_t tick = 0; tick < sizeof(kScreenWhiteNits) / sizeof(kScreenWhiteNits[0]); ++tick)
+			{
+				in.screenWhiteNits = kScreenWhiteNits[tick];
+				const AppearanceStage::Decision d = hostStage.PrepareAppearance(in, tv, tick + 1, gpu);
+				Assert::IsTrue(d.active, L"appearance must be an active decision");
+				OutputSegments::ColourFrame f;
+				f.appearance = true;
+				f.appearanceParams = d.parameters;
+				f.appearanceChain = &hostStage.AppearanceHook();
+				f.appearanceLut = &hostStage.AppearanceLut();
+				std::vector<const pl_hook*> hooks;
+				const OutputSegments::ColourCounts c = s2.Collect(f, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual(size_t{ 1 }, c.appearance, L"the appearance hook must run (analytic or LUT)");
+				hostStage.FinishAppearance(c.appearance);
+				const Cam16LutCache::Cache& lut = hostStage.AppearanceLut();
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+				Assert::IsTrue(Cam16LutCache::SetTextureSupported(), L"fork header: set_texture must be reported supported");
+				Assert::IsTrue(lut.Rebuilds() >= 1ull, L"fork lane: the active decision must bake the LUT");
+				Assert::IsNotNull(lut.Texture(), L"fork lane: the baked LUT must be available");
+				Assert::IsTrue(lut.LastFallbackReason().empty(), L"fork lane: Collect must bind the LUT (no fallback reason)");
+				Assert::AreEqual(size_t{ 0 }, activeFallbacks.count(lutId), L"fork lane: no appearance: 3D LUT fallback");
+				Assert::IsTrue(hostStage.AppearanceStatus().find("analytic fallback") == std::string::npos);
+#else
+				Assert::IsFalse(Cam16LutCache::SetTextureSupported(), L"stable header: set_texture must be reported unsupported");
+				Assert::AreEqual(0ull, lut.Rebuilds(), L"stable lane: a LUT that can never be bound must not be baked");
+				Assert::IsNull(lut.Texture(), L"stable lane: no LUT texture");
+				Assert::AreEqual(size_t{ 0 }, lut.VramBytes(), L"stable lane: no LUT VRAM");
+				Assert::AreEqual(capability, lut.LastFallbackReason(), L"stable lane: the capability reason is recorded");
+				Assert::AreEqual(size_t{ 1 }, activeFallbacks.count(lutId), L"stable lane: appearance: 3D LUT stays engaged (visible)");
+				Assert::AreEqual(capability, activeFallbacks[lutId], L"stable lane: the engaged reason is the capability reason");
+				Assert::IsTrue(hostStage.AppearanceStatus().find("[analytic fallback: " + capability + "]") != std::string::npos,
+					L"stable lane: the appearance status keeps the analytic fallback suffix");
+#endif
+			}
+
+			hostStage.ReleaseHooks();
+		}
+
+		// P7-18 (05-#25), rewritten by P6-APPEARANCE-TESTS (S05 N3 b): the 4-stage pipeline (display mapping BT.2390
+		// PQ -> BT.1886, colour.appearance CAM16 with the room veil, drive.led_compensation, output.calibration_lut) on WARP,
+		// every stage configured through the production path the host uses each frame:
+		//   settings          VpvRendererSettings::PostLoad
+		//   appearance        DvHostStage::PrepareAppearance (the room veil from appearance_room auto + the sensor record)
+		//   target black      the owner's black (CF-C AMBIENT: ambient_adapt is retired, the render target black is the
+		//                     owner's sdr_black_nits exactly; the compiled proof is AmbientRetiredTests) ->
+		//                     LibplaceboRenderParameters::ApplyTargetLuminance (the host's target black)
+		//   LED               LedDrive::DynamicDriveFrame::DecideFrame (gamma_boost configured, appearanceActive from the stage)
+		//   hooks + uniforms  OutputSegments::OutputColourSegment::Collect (the only emitter of the S2 hooks and their parameters)
+		// The LED is NON-identity: shadow_lift_ansi is a published DynamicDriveParams value, and the module's CompensationGain
+		// (gain, veil) is substituted at the CompensationGain -> CompensationParams boundary because a live module needs a
+		// projector loop; everything downstream of that boundary is production.
+		// P (the owner configured gamma_boost, replaced by appearance) must render exactly like R (the owner did not: the
+		// screen-brightness correction has one owner by construction).
+		// Negative control (production code with a broken hand-off, it must violate the bar): the LED is handed "appearance
+		// idle" (headroom applied twice: appearance + gamma boost). A live-LED control proves the LED stage is not an identity
+		// in P. CF-C AMBIENT re-alignment: the ambient_adapt half (P also configured ambient_adapt; the "room veil applied
+		// twice" negative control handed the ambient consumer "appearance idle") tested the retired key and is removed.
+		// Bar (derived, not fitted): P and R may differ only in settings the coordination must absorb BEFORE any GPU stage; the
+		// test asserts both exactly (render black == the owner's black, LED boost exponent == 1). Each render's quantising stages
+		// are (1) libplacebo's intermediate FBO between hooks (FP16 or FP32 by lane), (2) the identity 17^3 LUT lookup, (3) the
+		// final 10-bit code (lround(v x 1023)). A quantising stage can make two renders disagree (by at most 1 output LSB) only
+		// when its input differs; with identical pixels and uniforms no stage input differs, so the bar is 0 stages x 1 LSB =
+		// 0 codes. Renderer features that make two renders of one frame differ by themselves are off and not under test: peak
+		// detection (its state carries across pl_render_image calls on the shared renderer), deband grain and dither (noise).
+		// The old 2-code bar had no derivation.
 		BEGIN_TEST_METHOD_ATTRIBUTE(FourStageColourLedLutVeilHeadroomConservation)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2120,52 +2240,30 @@ if (g.y == 0 && g.x < ap_px_count) {
 			fixture.CaptureLog(&cleanLog);
 			pl_gpu gpu = fixture.Gpu();
 
-			// Stage 2: Appearance hook with ambient room veil (Auto + 40 lux -> non-zero screen veil).
-			AppearanceHook apHook(fixture);
-			AppearanceStage::Inputs apIn;
-			apIn.on = true;
-			apIn.sourceSdr = false;
-			apIn.sdrTargetNits = 100.0;
-			apIn.screenWhiteNits = 100.0;
-			apIn.outputGamma = 2.4;
-			apIn.room.room = RoomLight::Room::Auto;
-			apIn.recordAvailable = true;
-			apIn.record.valid = true;
-			apIn.record.smoothedLux = 40.0;
-			apIn.atCut = true;
-			RoomLight::Smoother apSmoother;
-			AppearanceStage::Decision apDec = AppearanceStage::Decide(apIn, apSmoother);
-			Assert::IsTrue(apDec.active, L"CAM16 appearance must activate with ambient room light");
-			Assert::IsTrue(apDec.room.veilNits > 0.0, L"40 lux ambient room must produce non-zero screen veil");
-			ApplyParameters(apHook.hook, apDec.parameters);
-
-			// Stage 3: LED compensation hook (single-veil contract: veil=0, shadow_lift=0 when appearance owns veil).
-			CustomHookChain::Chain ledChain(SigmaLoader(fixture));
-			ConfiguredShaderRule ledRule;
-			ledRule.name = "led_compensation";
-			ledRule.filename = "LED compensation.glsl";
-			ledChain.Configure({ ledRule });
-			CustomHookChain::TemplateValues tv;
-			tv.outputWidth = 32; tv.outputHeight = 2; tv.sourceWidth = 32; tv.sourceHeight = 2;
-			ledChain.Ensure(tv);
-			std::vector<const pl_hook*> ledHooks;
-			ledChain.Collect(false, ledHooks);
-			Assert::AreEqual(size_t{ 1 }, ledHooks.size(), L"LED compensation.glsl must load");
-			const pl_hook* ledHook = ledHooks[0];
-			auto configureLed = [&](double shadowLift, double veil)
-			{
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "boost", 1.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "gain", 1.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "gain_domain", 1.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "knee", 0.08));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "compensation_eotf", 2.4));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "boost_knee", 0.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "boost_knee_width", 0.05));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "shadow_lift", shadowLift));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "veil", veil));
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string& file, std::string& src, std::string& reason) {
+				src = LoadBundledShader(file.c_str());
+				reason = "bundled shader not found";
+				return !src.empty();
+			};
+			loader.parse = [gpu](const std::string& src) {
+				return pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			};
+			loader.destroy = [](const pl_hook*& h) {
+				if (h) pl_mpv_user_shader_destroy(&h);
 			};
 
-			// Stage 4: Calibration LUT stage with exact 17^3 identity LUT.
+			// Inputs (stated, not tuned): an HDR10 source, a 100-nit BT.1886 display with a 0.05-nit owner black, 40 lux.
+			constexpr double kSdrTargetNits = 100.0;
+			constexpr double kOwnerBlackNits = 0.05;
+			constexpr double kRoomLux = 40.0;
+			constexpr double kConfiguredGammaBoost = 2.6;   // exponent 2.4 / 2.6 on the BT.1886 output when it applies
+			constexpr double kShadowLiftAnsi = 0.5;         // DynamicDriveParams::shadowLift (published)
+			constexpr double kModuleGain = 1.25;            // LedDriveModule CompensationGain::gain (encoded domain)
+			constexpr double kModuleVeil = 0.3;             // LedDriveModule CompensationGain::veil (scatter veil 0-1)
+			constexpr int kBarCodes10 = 0;                  // derived above
+
+			// Stage 4: calibration LUT stage with an exact 17^3 identity LUT (one instance, as the host's).
 			const int lutN = 17;
 			std::vector<float> identityLut(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
 			for (int b = 0; b < lutN; ++b)
@@ -2184,7 +2282,14 @@ if (g.y == 0 && g.x < ap_px_count) {
 			CalibrationLutStage::Hook lutStage;
 			lutStage.SetLut(&customLut);
 
-			// Build 32-step synthetic HDR10 PQ grey ramp (0.05..0.75 PQ covering deep shadows to diffuse white).
+			PipelineSlots::Registry registry;
+			registry.SetEnabled(PipelineSlots::Id::ColourAppearance, true);
+			registry.SetEnabled(PipelineSlots::Id::DriveLedCompensation, true);
+			registry.SetEnabled(PipelineSlots::Id::OutputCalibrationLut, true);
+			Assert::IsTrue(registry.Runs(PipelineSlots::Id::ColourAppearance) && registry.Runs(PipelineSlots::Id::DriveLedCompensation) &&
+				registry.Runs(PipelineSlots::Id::OutputCalibrationLut), L"premise: the three S2 slots run");
+
+			// 32-step synthetic HDR10 PQ grey ramp (0.05..0.75 PQ: deep shadows to diffuse white).
 			const int W = 32, H = 2;
 			std::vector<float> ramp(static_cast<size_t>(W) * H * 4u, 1.0f);
 			for (int y = 0; y < H; ++y)
@@ -2194,34 +2299,54 @@ if (g.y == 0 && g.x < ap_px_count) {
 					const size_t idx = static_cast<size_t>(y * W + x) * 4u;
 					ramp[idx + 0] = ramp[idx + 1] = ramp[idx + 2] = pq;
 				}
+			pl_frame sourceDesc = FloatRgbFrame(nullptr, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			sourceDesc.color.hdr.min_luma = 0.005f;
+			sourceDesc.color.hdr.max_luma = 1000.0f;
+			sourceDesc.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
+			pl_frame targetDesc = FloatRgbFrame(nullptr, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_BT_1886);
+			targetDesc.crop = sourceDesc.crop;
 
-			auto renderPipeline = [&](const std::vector<const pl_hook*>& hooks) -> std::vector<int>
+			// Stage 1 + the S2 hooks in one pl_render_image, the target black as the host sets it.
+			auto renderPipeline = [&](const std::vector<const pl_hook*>& hooks, double renderBlackNits) -> std::vector<int>
 			{
 				const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE));
 				Assert::IsNotNull(fmt);
 				pl_tex_params tp{};
-				tp.w = W; tp.h = H; tp.format = fmt; tp.sampleable = true; tp.renderable = true;
-				tp.host_writable = true; tp.host_readable = true;
+				tp.w = W;
+				tp.h = H;
+				tp.format = fmt;
+				tp.sampleable = true;
+				tp.renderable = true;
+				tp.host_writable = true;
+				tp.host_readable = true;
 				pl_tex src = pl_tex_create(gpu, &tp);
 				pl_tex dst = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(src); Assert::IsNotNull(dst);
-				pl_tex_transfer_params up{}; up.tex = src; up.ptr = ramp.data();
+				Assert::IsNotNull(src);
+				Assert::IsNotNull(dst);
+				pl_tex_transfer_params up{};
+				up.tex = src;
+				up.ptr = ramp.data();
 				Assert::IsTrue(pl_tex_upload(gpu, &up));
-				// Stage 1: HDR10 PQ -> SDR BT.1886 display mapping (BT.2390).
-				pl_frame image = FloatRgbFrame(src, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
-				image.color.hdr.min_luma = 0.005f;
-				image.color.hdr.max_luma = 1000.0f;
-				pl_frame target = FloatRgbFrame(dst, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_BT_1886);
-				target.color.hdr.min_luma = 0.05f;
-				target.color.hdr.max_luma = 100.0f;
+				pl_frame image = sourceDesc;
+				image.planes[0].texture = src;
+				pl_frame target = targetDesc;
+				target.planes[0].texture = dst;
+				LibplaceboRenderParameters::ApplyTargetLuminance(false, static_cast<float>(kSdrTargetNits),
+					static_cast<float>(renderBlackNits), target.color);
 				pl_render_params rp = pl_render_default_params;
 				rp.color_map_params = &pl_color_map_default_params;
+				rp.peak_detect_params = nullptr;
+				rp.deband_params = nullptr;
+				rp.dither_params = nullptr;
+				rp.error_diffusion = nullptr;
 				rp.hooks = hooks.data();
 				rp.num_hooks = static_cast<int>(hooks.size());
 				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &target, &rp));
 				std::vector<float> out(ramp.size(), 0.0f);
-				pl_tex_transfer_params dl{}; dl.tex = dst; dl.ptr = out.data();
+				pl_tex_transfer_params dl{};
+				dl.tex = dst;
+				dl.ptr = out.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl));
 				pl_tex_destroy(gpu, &dst);
 				pl_tex_destroy(gpu, &src);
@@ -2234,47 +2359,153 @@ if (g.y == 0 && g.x < ap_px_count) {
 				return codes10;
 			};
 
-			// Reference: Stage 1 (DM) + Stage 2 (Appearance single veil) + Stage 4 (Identity LUT).
-			const std::vector<int> singleVeilRef = renderPipeline({ apHook.hook, lutStage.Get() });
+			struct FrameRun
+			{
+				std::vector<int> codes;
+				bool appearanceActive = false;
+				double veilNits = 0.0;
+				double renderBlackNits = 0.0;
+				double ledBoost = 0.0;
+				bool boostReplacedListed = false;
+				OutputSegments::ColourCounts counts;
+			};
+			// One frame the way the host runs it. ledSeesDecision false = the broken hand-off of the negative control (the LED
+			// is told "appearance idle" while the pass acts); moduleLive false = the module's CompensationGain at identity.
+			auto runFrame = [&](VpvRenderer::Fields s, double gammaBoost, bool ledSeesDecision, bool moduleLive) -> FrameRun
+			{
+				FrameRun run;
+				(void)VpvRendererSettings::PostLoad(s, false);
+				std::map<std::string, std::string> stageFallbacks;
+				DvHostStage stage(loader,
+					[&](const char* id, const std::string& reason) { stageFallbacks[id] = reason; },
+					[&](const char* id) { stageFallbacks.erase(id); });
+				CustomHookChain::TemplateValues tv;
+				tv.outputWidth = W;
+				tv.outputHeight = H;
+				tv.sourceWidth = W;
+				tv.sourceHeight = H;
+				// The host's AppearanceStage::Inputs (CoreSegments.inl) from the settings and this frame's facts.
+				AppearanceStage::Inputs in;
+				in.on = s.appearance && registry.Runs(PipelineSlots::Id::ColourAppearance) && !s.pipelineOriginalPathway;
+				in.strength = s.appearanceStrength;
+				in.room.room = s.appearanceRoom == "auto" ? RoomLight::Room::Auto : RoomLight::Room::Cinema;
+				in.room.reflectNitsPerLux = s.ambientScreenReflect;
+				in.room.maxBlackNits = s.ambientMaxBlackNits;
+				in.room.anchors.luxDark = s.ambientLuxDark;
+				in.room.anchors.luxLit = s.ambientLuxLit;
+				in.record.valid = true;
+				in.record.smoothedLux = kRoomLux;
+				in.recordAvailable = true;
+				in.screenWhiteNits = s.appearanceScreenWhiteNits;
+				in.sdrTargetNits = kSdrTargetNits;
+				in.sourceSdr = false;
+				const ExtendedRange::OutputTransfer trc = ExtendedRange::DescribeOutputTransfer(targetDesc.color);
+				in.transferSupported = trc.supported;
+				in.signalPq = trc.pq;
+				in.transferKind = trc.kind;
+				in.transferParam = trc.param;
+				in.outputGamma = Vpv::LedSdrLift::DisplayGamma(targetDesc.color.transfer);
+				(void)stage.PrepareAppearance(in, tv, 1, gpu);
+				const bool active = stage.AppearanceDecision().active;
+				run.appearanceActive = active;
+				run.veilNits = stage.AppearanceDecision().room.veilNits;
 
-			// Protected 4-stage pipeline driven by production single-veil coordination:
-			// AppearanceStage::AmbientAdaptOn(savedAmbientAdapt=false, ambientAdaptReplaced=true, apDec.active)
-			// must return false while CAM16 appearance owns the room-light veil, suppressing any second veil
-			// in downstream LED compensation while preserving ambient_adapt fallback if appearance turns off.
-			const bool prodAmbientOnWithAppearance = AppearanceStage::AmbientAdaptOn(
-				false /* ambientAdapt forced off by PostLoad */, true /* ambientAdaptReplaced */, apDec.active);
-			const bool prodAmbientOnWithoutAppearance = AppearanceStage::AmbientAdaptOn(
-				false, true, false /* appearance inactive */);
-			Assert::IsFalse(prodAmbientOnWithAppearance,
-				L"production coordination must suppress duplicate ambient veil while appearance is active");
-			Assert::IsTrue(prodAmbientOnWithoutAppearance,
-				L"production coordination must hand ambient_adapt back when appearance is inactive");
+				// The black it renders to: the owner's (CF-C AMBIENT: no ambient lift exists any more).
+				run.renderBlackNits = kOwnerBlackNits;
 
-			const double prodLedShadowLift = prodAmbientOnWithAppearance ? 1.0 : 0.0;
-			const double prodLedVeil = prodAmbientOnWithAppearance
-				? std::min(1.0, apDec.room.veilNits / std::max(apIn.screenWhiteNits, 1.0))
-				: 0.0;
-			configureLed(prodLedShadowLift, prodLedVeil);
-			const std::vector<int> fourStage = renderPipeline({ apHook.hook, ledHook, lutStage.Get() });
+				// The LED: published parameters, this frame's decision.
+				std::shared_ptr<QueuedFrameStatistics::IObserver> observer;
+				FallbackStatus::Registry ledFallbacks;
+				LedDrive::DynamicDriveFrame drive(observer, ledFallbacks, loader);
+				LedDrive::DynamicDriveParams published;
+				published.gammaBoost = gammaBoost;
+				published.shadowLift = kShadowLiftAnsi;
+				drive.PublishParams(published);
+				pl_render_params ledParams = pl_render_default_params;
+				std::string sourceRange = "full";
+				LedDrive::DynamicDriveFrameInputs din;
+				din.image = &sourceDesc;
+				din.target = &targetDesc;
+				din.screen = &targetDesc;
+				din.params = &ledParams;
+				din.hookTemplates = &tv;
+				din.sourceRange = &sourceRange;
+				din.displayGamma = Vpv::LedSdrLift::DisplayGamma(targetDesc.color.transfer);
+				din.appearanceActive = ledSeesDecision ? active : false;
+				din.sourceSequence = 1;
+				din.measureSlotRuns = registry.Runs(PipelineSlots::Id::DriveLedMeasure);
+				din.compensationSlotRuns = registry.Runs(PipelineSlots::Id::DriveLedCompensation);
+				OutputSegments::ColourFrame colour;
+				drive.DecideFrame(din, colour);
+				run.ledBoost = colour.compensation.boost;
+				run.boostReplacedListed = ledFallbacks.Engaged(FallbackCatalog::GammaBoostReplaced(true).id);
+				if (moduleLive)
+				{
+					colour.compensation.gain = kModuleGain;
+					colour.compensation.veil = kModuleVeil;
+				}
+				colour.appearance = active;
+				colour.appearanceParams = stage.AppearanceDecision().parameters;
+				colour.appearanceChain = &stage.AppearanceHook();
+				colour.appearanceLut = &stage.AppearanceLut();
+				colour.calibrationLut = lutStage.Lut() != nullptr;
 
-			constexpr int kToleranceCodes10 = 2;
-			int maxDiff = 0;
-			for (int x = 0; x < W; ++x)
-				maxDiff = std::max(maxDiff, std::abs(fourStage[x] - singleVeilRef[x]));
-			Assert::IsTrue(maxDiff <= kToleranceCodes10,
-				(L"4-stage pipeline must conserve ambient veil/headroom within <= 2 10-bit codes; got maxDiff=" +
-				std::to_wstring(maxDiff)).c_str());
+				CustomHookChain::Chain toneChain(loader);
+				OutputSegments::OutputColourSegment s2(toneChain, stage.TrimsHook(), drive.Measurement(), drive.Compensation(), lutStage);
+				std::vector<const pl_hook*> hooks;
+				run.counts = s2.Collect(colour, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				drive.AfterCollect(din, run.counts.ledCompensation, run.counts.ledCompensationLoaded);
+				stage.FinishAppearance(run.counts.appearance);
+				run.codes = renderPipeline(hooks, run.renderBlackNits);
+				stage.ReleaseHooks();
+				drive.Release();
+				return run;
+			};
+			auto maxCodeDiff = [&](const FrameRun& a, const FrameRun& b)
+			{
+				int diff = 0;
+				for (int x = 0; x < W; ++x)
+					diff = std::max(diff, std::abs(a.codes[x] - b.codes[x]));
+				return diff;
+			};
 
-			// Same-input negative control: if single-veil coordination is broken (both appearance AND LED
-			// apply veil simultaneously), output must diverge by > 5x tolerance (> 10 10-bit codes).
-			configureLed(1.0, 1.0);
-			const std::vector<int> doubleVeil = renderPipeline({ apHook.hook, ledHook, lutStage.Get() });
-			int maxDoubleVeilDiff = 0;
-			for (int x = 0; x < W; ++x)
-				maxDoubleVeilDiff = std::max(maxDoubleVeilDiff, std::abs(doubleVeil[x] - singleVeilRef[x]));
-			Assert::IsTrue(maxDoubleVeilDiff > 5 * kToleranceCodes10,
-				(L"negative control: double-applied veil must diverge by > 10 10-bit codes; got " +
-				std::to_wstring(maxDoubleVeilDiff)).c_str());
+			// P: the owner's gamma_boost, replaced by an acting appearance (room auto, 40 lux).
+			VpvRenderer::Fields owner;
+			owner.appearance = true;
+			owner.appearanceStrength = 1.0;
+			owner.appearanceRoom = "auto";
+			owner.appearanceScreenWhiteNits = 100.0;
+			owner.pipelineOriginalPathway = false;
+			// R: the same picture settings, gamma_boost never configured (one owner by construction).
+			const VpvRenderer::Fields single = owner;
+
+			const FrameRun p = runFrame(owner, kConfiguredGammaBoost, true, true);
+			const FrameRun r = runFrame(single, 0.0, true, true);
+			Assert::IsTrue(p.appearanceActive && r.appearanceActive, L"premise: appearance acts in both frames");
+			Assert::IsTrue(p.veilNits > 0.0, L"premise: 40 lux in room auto gives a non-zero room veil");
+			Assert::AreEqual(p.veilNits, r.veilNits, 0.0, L"premise: the same room veil in both");
+			Assert::AreEqual(size_t{ 1 }, p.counts.appearance, L"S2 collected the appearance hook");
+			Assert::AreEqual(size_t{ 1 }, p.counts.ledCompensation, L"S2 collected the (non-identity) LED hook");
+			Assert::AreEqual(size_t{ 1 }, p.counts.lut, L"S2 collected the calibration LUT hook");
+			Assert::AreEqual(1.0, p.ledBoost, 0.0, L"P: the replaced gamma boost leaves the LED exponent at exactly 1");
+			Assert::IsTrue(p.boostReplacedListed, L"P: the replaced gamma boost is listed, never silent");
+			const int conservation = maxCodeDiff(p, r);
+			Assert::IsTrue(conservation <= kBarCodes10,
+				(L"veil and headroom applied once: P vs R max diff " + std::to_wstring(conservation) + L" codes (bar 0)").c_str());
+
+			// Live-LED control: the module at identity drops the LED pass; P must differ, or the LED proved nothing.
+			const FrameRun pIdentityLed = runFrame(owner, kConfiguredGammaBoost, true, false);
+			Assert::AreEqual(size_t{ 0 }, pIdentityLed.counts.ledCompensation, L"premise: an identity LED frame pushes no pass");
+			const int ledEffect = maxCodeDiff(p, pIdentityLed);
+			Assert::IsTrue(ledEffect > kBarCodes10,
+				(L"control: the LED stage is not an identity in P; got " + std::to_wstring(ledEffect) + L" codes").c_str());
+
+			// Negative control, the headroom applied twice: the LED is told "appearance idle", so the gamma boost runs too.
+			const FrameRun boostTwice = runFrame(owner, kConfiguredGammaBoost, false, true);
+			Assert::IsTrue(boostTwice.ledBoost != 1.0, L"premise: the given-back gamma boost is not an identity");
+			const int boostTwiceDiff = maxCodeDiff(boostTwice, r);
+			Assert::IsTrue(boostTwiceDiff > kBarCodes10,
+				(L"negative control: headroom applied twice must violate the bar; got " + std::to_wstring(boostTwiceDiff)).c_str());
 
 			lutStage.Release();
 			fixture.CaptureLog(nullptr);

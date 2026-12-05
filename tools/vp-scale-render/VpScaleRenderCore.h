@@ -322,8 +322,6 @@ namespace VpScaleRenderCore
 		if (!job.logPath.empty()) fopen_s(&LogFile(), job.logPath.c_str(), "a");
 		struct LogCloser { ~LogCloser() { std::lock_guard<std::mutex> g(LogMutex()); if (LogFile()) fclose(LogFile()); LogFile() = nullptr; } } logCloser;
 		CreateDirectoryA(job.shots.c_str(), nullptr);
-		SetEnvironmentVariableA("VP_TEST_SCREENSHOT_DIR", job.shots.c_str());
-		_putenv_s("VP_TEST_SCREENSHOT_DIR", job.shots.c_str());
 		{
 			std::string cfgError;
 			if (!ValidateRendererConfig(job.configPath, cfgError))

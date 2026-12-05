@@ -17,6 +17,8 @@
 #include <DebugLog.h>
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
@@ -37,6 +39,10 @@ namespace Vpv
 	{
 		namespace
 		{
+			// M6 / M-02: whether the skeleton lane declares P8 (the camera's diagnostics consumer) for the live camera. ONE constant
+			// for both the declaration (LiveCameraDemand) and the label fill's storage binding. False today (G-A4: P8 stays on the bridge).
+			constexpr bool kSkeletonDeclaresP8 = false;
+			inline bool SkeletonDeclaresP8() { return kSkeletonDeclaresP8; }   // a call (not a constant condition) at the use sites
 			constexpr uint64_t kEarlyRefreshFrames = 8;
 			constexpr uint64_t kRefreshEvery = 16;
 
@@ -156,21 +162,21 @@ namespace Vpv
 
 		namespace
 		{
-			enum class SceneRead { Missing, Present };
+			enum class FrameDescribed { Missing, Present };
 
-			// What the frame-analysis store knows about frame `seq` (any thread: the store has its own mutex). Missing = no record at all
-			// (never begun, evicted); Present = a record, with `have` true only when its scene group was written (cut / fade known).
-			SceneRead ReadScene(FrameAnalysis::Store* store, uint64_t seq, bool& have, bool& cut, bool& fade, CameraModel::Rect* picture)
+			// The picture rectangle of frame `seq` from the store's IDENTITY group ONLY (any thread: the store has its own mutex). The
+			// picture is source identity, not a P4 / scene fact: this reads no scene group (cut / fade come from SceneFactsOf). Missing = no
+			// record at all (never begun, evicted); Present = a record (the picture is copied only when the identity group was measured).
+			FrameDescribed ReadIdentityPicture(FrameAnalysis::Store* store, uint64_t seq, CameraModel::Rect* picture)
 			{
-				have = cut = fade = false;
 				if (!store)
-					return SceneRead::Missing;
+					return FrameDescribed::Missing;
 				FrameAnalysis::Record rec;
 				const FrameAnalysis::ReadStatus status = store->Read(seq, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kIdentity, rec);
 				if (status == FrameAnalysis::ReadStatus::Missing)
-					return SceneRead::Missing;
+					return FrameDescribed::Missing;
 				if (status != FrameAnalysis::ReadStatus::Ok)
-					return SceneRead::Present;   // disabled or not measured: present without facts (counted by the caller)
+					return FrameDescribed::Present;   // disabled or not measured: present without a picture
 				if (picture && !rec.id.picture.Empty())
 				{
 					picture->left = rec.id.picture.left;
@@ -178,13 +184,32 @@ namespace Vpv
 					picture->right = rec.id.picture.right;
 					picture->bottom = rec.id.picture.bottom;
 				}
-				if ((rec.valid & FrameAnalysis::kScene) != 0)
+				return FrameDescribed::Present;
+			}
+
+			// cut / fade of frame `seq` from the SCENE PRODUCT (U7 over two P4 records acquired through the skeleton memo), never from the
+			// store's scene group. Render thread: SceneGroupOf (get-or-compute-and-publish through IExternalDemand -> SkeletonModule::SceneOf).
+			// Any other thread (the camera worker): SceneRecordReader::AcquireScene, which peeks the published product and, off the render
+			// thread, never fills it (MUST-9). False = not answered (cut / fade false): the caller counts it as sceneUnknown, visibly.
+			bool SceneFactsOf(const CameraHostState& st, uint64_t seq, bool& cut, bool& fade)
+			{
+				cut = fade = false;
+				const char* why = nullptr;
+				if (st.renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
 				{
-					have = true;
-					cut = rec.scene.cut;
-					fade = rec.scene.fade;
+					FrameAnalysis::Scene scene;
+					if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))
+						return false;
+					cut = scene.cut;
+					fade = scene.fade;
+					return true;
 				}
-				return SceneRead::Present;
+				VpSkeleton::SceneRecordReader::SceneVerdict verdict;
+				if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))
+					return false;
+				cut = verdict.cut;
+				fade = verdict.fade;
+				return true;
 			}
 
 			// The PairFactsProvider of the core (render thread: the engine is render-thread only). Timing stays with the producer's latched
@@ -202,8 +227,9 @@ namespace Vpv
 					facts.engineGx = g.x;
 					facts.engineGy = g.y;
 				}
-				bool have = false, cut = false, fade = false;
-				ReadScene(store, f.pairTo, have, cut, fade, &facts.picture);
+				bool cut = false, fade = false;
+				ReadIdentityPicture(store, f.pairTo, &facts.picture);
+				const bool have = SceneFactsOf(st, f.pairTo, cut, fade);
 				facts.cut = cut;
 				facts.fade = fade;
 				if (!have)
@@ -219,8 +245,9 @@ namespace Vpv
 			bool DescribeAhead(CameraHostState& st, FrameAnalysis::Store* store, const CameraLink::FieldCopy& f, CameraLink::PairDescription& d)
 			{
 				d = CameraLink::PairDescription();
-				bool have = false, cut = false, fade = false;
-				ReadScene(store, f.pairTo, have, cut, fade, &d.facts.picture);
+				bool cut = false, fade = false;
+				ReadIdentityPicture(store, f.pairTo, &d.facts.picture);
+				const bool have = SceneFactsOf(st, f.pairTo, cut, fade);
 				d.facts.cut = cut;
 				d.facts.fade = fade;
 				if (!have)
@@ -238,7 +265,9 @@ namespace Vpv
 				// provenance is unknown: refused and counted (aheadEpochRace), never stamped with a guess.
 				const uint64_t e0 = engine.FieldEra();
 				VpMotion::FlowView v;
-				if (!engine.FlowOf(seq, v))
+				// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads its OWN optical-flow pair (CameraFlowOf: its own unhinted
+				// session), never the shared hinted one the de-judder reads; a pair without a camera stream is NoPair, shown.
+				if (!engine.CameraFlowOf(seq, v))
 					return CameraLink::AheadRefusal::NoPair;
 				const uint64_t e1 = engine.FieldEra();
 				if (e0 != e1)
@@ -312,6 +341,20 @@ namespace Vpv
 			hosts_.ForEach([&all](const void*, const std::shared_ptr<CameraHostState>& st) { all.push_back(st); });
 			for (const std::shared_ptr<CameraHostState>& st : all)
 				Teardown(st, false);
+		}
+
+		P8StorageBinding BindP8Storage(bool skeletonDeclaresP8, Skeleton::IExternalDemand* demand, const void* host,
+			VpSkeleton::LaneLeaseSource bridge)
+		{
+			P8StorageBinding b;
+			if (skeletonDeclaresP8 && demand != nullptr)
+			{
+				b.publishedOutside = true;
+				b.source = [demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP8CameraLabels); };
+			}
+			else
+				b.source = std::move(bridge);
+			return b;
 		}
 
 		std::string CameraExtension::LagBridgeText()
@@ -409,7 +452,10 @@ namespace Vpv
 				Reconcile(f.host, -1, f.gpu);
 				break;
 			case RE::Lifecycle::SettingsApplied:
-				Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr);
+				if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
+					Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr, sections);   // CORE-3: the renderer's own values, no file access
+				else
+					Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr, nullptr, true);   // no sections delivered: the file fallback, read once
 				break;
 			case RE::Lifecycle::GpuReleased:
 			case RE::Lifecycle::Shutdown:
@@ -419,6 +465,7 @@ namespace Vpv
 					Teardown(st, true);
 				else
 					hosts_.Remove(f.host, true);
+				ClearCachedSettings(f.host);
 				break;
 			}
 			default:
@@ -500,7 +547,7 @@ namespace Vpv
 			VpMotion::SeedField sf;
 			if (latest == 0)
 				return false;
-			if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)
+			if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)   // P-NVOF-SPLIT: camera stream only
 			{
 				st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
 				return false;
@@ -544,8 +591,11 @@ namespace Vpv
 				if (demand)
 				{
 					std::vector<VpSkeleton::ConsumerDecl> consumers;
-					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(false), consumers);
-					demand->SetExternalDemand(host, &st, consumers, { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField });
+					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(SkeletonDeclaresP8()), consumers);
+					std::vector<VpSkeleton::ProductId> outside = { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField };
+					if (BindP8Storage(SkeletonDeclaresP8(), demand, host, VpSkeleton::LaneLeaseSource()).publishedOutside)
+						outside.push_back(VpSkeleton::kP8CameraLabels);   // M6: the label fill publishes P8 into the skeleton slot (bound below)
+					demand->SetExternalDemand(host, &st, consumers, outside);
 					st.demand = demand;
 					st.core->AttachOnTime([demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP7CameraFit); }, "skeleton lane");
 					fieldOnTime = [demand, host]() { return demand->LeaseFor(host, VpSkeleton::kCameraFitField); };
@@ -559,8 +609,13 @@ namespace Vpv
 				const CameraLink::LabelMode mode = CameraLink::ChooseLabelMode(st.cam.LabelsGpu(), false);
 				st.labelProducer.reset(new CameraLink::CameraLabelProducer(nullptr, st.gpu, mode, st.lane.LabelRing(), st.lane.LabelLive()));
 				// The fill holds the table through a lease (rebinds on a new generation), as it will hold the skeleton lane's after SK-W2.
-				st.labelFill.reset(new CameraLink::CameraLabelFill(st.lane.Source(VpSkeleton::kP8CameraLabels), *st.core->Link(), *st.labelProducer));
+				// M6 / M-02 (camera audit 2026-11-28): the fill's P8 storage follows the ONE declaration constant. While the skeleton does not
+				// declare P8 (kSkeletonDeclaresP8 false: today) it is the lane bridge's table; the moment it does, the same constant binds the
+				// fill to the skeleton's P8 lease, so the two storage authorities can never disagree.
+				VpSkeleton::LaneLeaseSource p8Source = BindP8Storage(SkeletonDeclaresP8(), st.demand, host, st.lane.Source(VpSkeleton::kP8CameraLabels)).source;
+				st.labelFill.reset(new CameraLink::CameraLabelFill(p8Source, *st.core->Link(), *st.labelProducer));
 				st.labelFill->SetFieldSource(st.lane.Source(VpSkeleton::kCameraFitField));   // the field product's storage: P8's only field read
+				st.labelFill->SetP7Source(st.lane.Source(VpSkeleton::kP7CameraFit));         // P7's slot bytes: P8's only record read (no pool read)
 				st.lane.SetLabelFill(st.labelFill.get());
 				CameraLink::CameraLabelFill* fill = st.labelFill.get();
 				st.core->labelsProvider = [fill](uint64_t seq, CameraLink::CameraConsumer c, CameraLink::CameraLabelsView& out) {
@@ -575,10 +630,10 @@ namespace Vpv
 				// LOCK RULE: these run on the camera worker (the guide lane job): they read the store and the Indicator only, never
 				// renderMutex and never anything that waits for the render thread.
 				hooks.p4 = [sp, store, ind](uint64_t pair, CameraLink::PairContext& ctx) -> bool {
-					bool have = false, cut = false, fade = false;
-					if (ReadScene(store, pair, have, cut, fade, nullptr) == SceneRead::Missing)
+					bool cut = false, fade = false;
+					if (ReadIdentityPicture(store, pair, nullptr) == FrameDescribed::Missing)
 						return false;   // not described yet: the lane asks again, the live fill counts camera(N) as not ready in time
-					if (!have)
+					if (!SceneFactsOf(*sp, pair, cut, fade))
 						sp->sceneUnknown.fetch_add(1, std::memory_order_relaxed);
 					ctx.ancientStamp = ind->StampOf(pair).ancient;
 					ctx.cut = cut;
@@ -587,6 +642,17 @@ namespace Vpv
 					return true;
 				};
 				hooks.onRenderThread = [sp]() { return sp->renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id(); };
+				// The guide reads camera(N) from the P7 SLOT only (verdict, record, skip confirmation), never the pool. An on-time record is published
+				// into the skeleton lane (the on-time target), a bridged one into the camera graph's own lane: with the ahead fit the primary source is
+				// the on-time lease (per use, a rebuilt lane is followed) and the camera lane is the bridge fallback that names a bridged record.
+				if (st.demand)
+				{
+					Skeleton::IExternalDemand* onTimeDemand = st.demand;
+					hooks.p7 = [onTimeDemand, host]() { return onTimeDemand->LeaseFor(host, VpSkeleton::kP7CameraFit); };
+					hooks.p7Bridge = st.lane.Source(VpSkeleton::kP7CameraFit);
+				}
+				else
+					hooks.p7 = st.lane.Source(VpSkeleton::kP7CameraFit);
 				st.adapter.reset(new CameraLink::CameraGuidanceAdapter(*st.core, gs, hooks));
 				std::unique_ptr<CameraLink::IGuidanceCountsSource> counts;
 				if (st.gpu)
@@ -655,12 +721,12 @@ namespace Vpv
 				for (uint64_t s = first; s <= latest && latest != 0; ++s)
 				{
 					VpMotion::SeedField sf;   // F2: a frame has a fit input only when its pair has a seed
-					if (engine->SeedFieldOf(s, sf))
+					if (engine->CameraSeedFieldOf(s, sf))
 						st.lane.NoteField(s);
 				}
 				{
 					VpMotion::SeedField sf;
-					if (latest != 0 && !engine->SeedFieldOf(latest, sf))
+					if (latest != 0 && !engine->CameraSeedFieldOf(latest, sf))
 						st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
 					else if (latest != 0)
 						st.seedProblem.clear();
@@ -700,33 +766,39 @@ namespace Vpv
 			st.core->OnFrameStart(facts);   // not live (yet): the plain report-mode frame start (inert without a graph)
 		}
 
-		void CameraExtension::Reconcile(const void* host, int originalFlag, pl_gpu gpu)
+		bool CameraExtension::CachedSettings(const void* host, SettingsCache& out) const
 		{
-			ConfigFile loadedConfig;
-			std::string sidecarErr;
-			bool configOk = false;
-			if (loader_)
-			{
-				ConfigFile rawConfig;
-				configOk = loader_(rawConfig) &&
-					Vpv::SidecarConfig::LoadEffective(rawConfig, loadedConfig, nullptr, &sidecarErr);
-			}
-			else
-			{
-				configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
-			}
-			Skeleton::Settings s = configOk ? Skeleton::Parse(loadedConfig) : Skeleton::Settings();
-			if (originalFlag >= 0)
-				s.originalPathway = originalFlag != 0;
-			if (!configOk && !sidecarErr.empty() && !s.originalPathway)
-			{
-				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
-				DebugLog::Log("Camera: vpv.cfg rejected (fail-closed): %s", sidecarErr.c_str());
-				s.cameraProblems.push_back(sidecarErr);
-			}
-			// [vpv.camera] (K3): parsed from the same effective sidecar config.
-			CameraSettings cam = configOk ? Parse(loadedConfig) : CameraSettings();
-			cam.originalPathway = s.originalPathway;
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			const auto it = cache_.find(host);
+			if (it == cache_.end())
+				return false;
+			out = it->second;
+			return true;
+		}
+
+		void CameraExtension::StoreSettings(const void* host, const SettingsCache& cache)
+		{
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			cache_[host] = cache;
+		}
+
+		void CameraExtension::NoteOriginalFlag(const void* host, int originalFlag)
+		{
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			const auto it = cache_.find(host);
+			if (it != cache_.end())
+				it->second.originalFlag = originalFlag;
+		}
+
+		void CameraExtension::ClearCachedSettings(const void* host)
+		{
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			cache_.erase(host);
+		}
+
+		void CameraExtension::Reconcile(const void* host, int originalFlag, pl_gpu gpu, const RE::AppliedVpvSections* sections,
+			bool refreshFile)
+		{
 			if (!gpu)
 				gpu = static_cast<pl_gpu>(hosts_.Aux(host));
 			std::shared_ptr<CameraHostState> st = hosts_.Find(host);
@@ -735,8 +807,58 @@ namespace Vpv
 				// A new renderer at the address of one that died without GpuReleased: its core's store is gone.
 				Teardown(st, false);
 				hosts_.Remove(host, false);
+				ClearCachedSettings(host);   // CORE-3: nor are its settings (a new renderer at this address applies its own)
 				st.reset();
 			}
+			SettingsCache cache;
+			const bool fromCache = sections == nullptr && !refreshFile && CachedSettings(host, cache);
+			if (sections)
+			{
+				cache.skeleton = Skeleton::ParseSection(sections->skeleton);
+				cache.camera = ParseSection(sections->camera);
+				StoreSettings(host, cache);
+			}
+			else if (!fromCache)
+			{
+				// VPV-FALLBACK camera-settings-file: no applied sections were delivered (tests, standalone): the file is read ONCE and
+				// cached; later reconciles reuse it, so a later edit of the file is never applied except by the next SettingsApplied.
+				DebugLog::Log("Camera: settings read from the configuration file (no applied sections delivered)");
+				ConfigFile loadedConfig;
+				std::string sidecarErr;
+				bool configOk = false;
+				if (loader_)
+				{
+					ConfigFile rawConfig;
+					configOk = loader_(rawConfig) &&
+						Vpv::SidecarConfig::LoadEffective(rawConfig, loadedConfig, nullptr, &sidecarErr);
+				}
+				else
+				{
+					configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
+				}
+				cache.skeleton = configOk ? Skeleton::Parse(loadedConfig) : Skeleton::Settings();
+				// [vpv.camera] (K3): parsed from the same effective sidecar config.
+				cache.camera = configOk ? Parse(loadedConfig) : CameraSettings();
+				if (!configOk && !sidecarErr.empty())
+					cache.problem = sidecarErr;
+				StoreSettings(host, cache);
+			}
+			Skeleton::Settings s = cache.skeleton;
+			CameraSettings cam = cache.camera;
+			if (originalFlag >= 0)
+			{
+				s.originalPathway = originalFlag != 0;
+				NoteOriginalFlag(host, originalFlag);
+			}
+			else if (fromCache && cache.originalFlag >= 0)
+				s.originalPathway = cache.originalFlag != 0;   // the word it last gave at SettingsApplied
+			if (!cache.problem.empty() && !s.originalPathway)
+			{
+				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
+				DebugLog::Log("Camera: vpv.cfg rejected (fail-closed): %s", cache.problem.c_str());
+				s.cameraProblems.push_back(cache.problem);
+			}
+			cam.originalPathway = s.originalPathway;
 			const bool linkWanted = s.CameraWanted();
 			if (!linkWanted && !cam.Wanted())
 			{
@@ -836,6 +958,11 @@ namespace Vpv
 				settings.p7Wanted = fitWanted;
 				settings.aheadFit = aheadWanted;
 				settings.fit.cpuLabels = !cam.LabelsGpu();
+				// camera_fit_*: the fitter refinements, default off; shown on the status line while on.
+				const Vpv::Camera::FitSwitches fs = cam.Fit();
+				settings.fit.waterBlockExclude = fs.waterExclude;
+				settings.fit.dynTexture = fs.dynTexture;
+				settings.fit.staticCamera = fs.staticCamera;
 				st->core->OnSettings(settings);
 				if (st->adapter)
 				{

@@ -112,6 +112,9 @@ namespace LedDrive
 		NativeTexReadback(const NativeTexReadback&) = delete;
 		NativeTexReadback& operator=(const NativeTexReadback&) = delete;
 		~NativeTexReadback();   // the pl_tex wrappers need Release(gpu) first
+		// SCO-D-5: process-wide count of destructions that found the pl_tex wrappers still owned (Release(gpu) not
+		// called first); each also logs, and asserts in a debug build.
+		static unsigned long long LeakedOnDestroyCount();
 
 		// `slots` textures of w x h in `format` (DXGI_FORMAT_R32_FLOAT or R32G32B32A32_FLOAT).
 		bool Create(pl_gpu gpu, int slots, int w, int h, DXGI_FORMAT format);
@@ -202,5 +205,6 @@ namespace LedDrive
 		std::shared_ptr<int> alive;   // deferred entries hold a weak reference
 		pl_gpu owner = nullptr;
 		HRESULT lastError = S_OK;
+		static std::atomic<unsigned long long>& LeakedCounter();
 	};
 }

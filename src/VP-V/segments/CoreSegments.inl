@@ -8,6 +8,8 @@
 // Render thread (renderMutex held; Initialize and ApplyProfileSettingsLiveLocked), as before.
 #pragma once
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
@@ -49,10 +51,15 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	{
 		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
 		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+		{
+			std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
+			dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
+		}
 		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage",
 			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.detail_pulse",
 			"product.texture_restore",
-			"queue analysis floor", "motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
+			"queue analysis floor", "re-base factor", "de-judder pair unpack",
+			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
 		vectorEngine.motionAheadP1BypassShown = false;
 		vectorEngine.motionAheadP1WaitSeq = 0;
 		vectorEngine.motionAheadP1WaitPasses = 0;
@@ -61,6 +68,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		vpPhasePlanesValid = false;
 		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.EnterOriginalPathway();
 		if (warm.fallbackChanged) SyncFallback(warm.fallback);
+		const VpMotionWarmup::Controller::Outcome motionWarm = motionWarmup.EnterOriginalPathway();   // fix soak-shader
+		if (motionWarm.fallbackChanged) SyncFallback(motionWarm.fallback);
 		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
 		ResetEntrancePlan();
 	}
@@ -70,12 +79,14 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (vpv.sourceAnalysis.sourceMonitor.SetGeometryDetect(settings.sourceGeometryDetect)) SyncFallback(vpv.sourceAnalysis.sourceMonitor.GeometryDetectFallback());
 	if (settings.sourceResolution != "auto") {
 		SyncFallback(FallbackCatalog::SourceResolutionHeld(std::string()));
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(std::string()));
 		vpv.sourceAnalysis.sourceMonitor.ForgetConventionHold();
 		sourceAheadFailures = FallbackCatalog::SourceResolutionWorker();
 		ReleaseFallback("source-resolution worker");
 	}
+	const RendererExtension::AppliedVpvSections appliedSections{ &settings.vpvSkeletonValues, &settings.vpvCameraValues };
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, this, nullptr, nullptr, settings.resyncEvent.c_str(), nullptr,
-		settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames)); // VPV-HOOK
+		settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames), &appliedSections); // VPV-HOOK
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);
 	entrance.Invalidate();
@@ -88,11 +99,26 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 }
 
+void VpvHostAccess::ImplState::NoteEncodingRepairActive(const pl_color_repr& targetRepr)
+{
+	if (outputEncodingRepairLogged)
+		return;
+	outputEncodingRepairLogged = true;
+	DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d); libplacebo's own "
+		"\"Attempted to modify an immutable shader!\" error each frame is the 7.360.1 bug this repair compensates, not a failure",
+		static_cast<int>(targetRepr.levels));
+}
+
 void VpvHostAccess::ImplState::OrderFrameSlotHooks()
 {
 	FallbackCatalog::Decision held;
 	if (sourceAutoActive.load(std::memory_order_acquire) && vpv.sourceAnalysis.sourceMonitor.ConventionHoldChanged(held))
 		SyncFallback(held);
+	if (sourceAutoActive.load(std::memory_order_acquire))   // IN-S17: engaged only while not reading with an error (as Describe)
+	{
+		const SourceResolutionMonitor::Snapshot gpuSnap = vpv.sourceAnalysis.sourceMonitor.Read();
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(gpuSnap.reading ? std::string() : gpuSnap.error));
+	}
 	OutputSegments::OrderSlotHooksInPlace(frameHooks, frameSlotHooks, pipelineSlots);
 }
 
@@ -127,6 +153,16 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     dynamicDrive.OnHookErrors(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
     extendedRange.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
     // GEM-025(a): the occlusion mask hook disabled by libplacebo is latched (OutputFinishSegment) and reported visibly.
+    // B1 (soak-shader): a disabled output-encoding repair leaves the picture unencoded after a texture-input PRE_OUTPUT hook
+    // (libplacebo 7.360.1): the range / encoding of the output is wrong. Latched for the session and shown (never log-only).
+    if (outputFinish.NoteRepairDisabled(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
+    {
+        DebugLog::Log("libplacebo output encoding repair was disabled by libplacebo (the hook failed); "
+            "the output encoding is not applied");
+    }
+    // SCO-O-1: the latch stops Needed() re-inserting the repair; the entry is visible in every API build.
+    outputFinish.NoteRepairErrors(hookErrors);
+    SyncFallback(FallbackCatalog::OutputEncodingRepairDisabled(outputFinish.RepairLatch().Disabled()));
     if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
         SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
     // output.calibration_lut (VP stage, R1): a disabled or failing hook reverts to libplacebo's
@@ -338,7 +374,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         }
         if (h.vpvSettings.intentBlack != BlackIntentMode::Off ||
             h.vpvSettings.intentDisplay ||
-            h.vpvSettings.ambientAdapt ||
             h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare != 0.0 ||
             h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits != 0.0)
         {
@@ -371,13 +406,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     }
     hookTemplates.refreshHz = h.customHookRefreshHz;
     hookTemplates.sourceFps = nominalSourceRateHz;
-    if ((h.requestedShaderSelectionSet || h.vpvSettings.temporalDither == "sigma_delta") &&
-        h.vpvSettings.temporalDither != h.appliedTemporalDither)
+    // Owner 2026-12-05: auto is VP's sigma-delta too, so a fresh profile with no shader selection
+    // configures the chain on its first frame (appliedTemporalDither starts empty).
+    // A new user shader selection (Bill's SetConfiguredShaderSelection, recorded by the seam) reconfigures it too.
+    if (Vpv::RendererHost::ChainNeedsConfigure(h.vpvSettings.temporalDither, h.appliedTemporalDither,
+            h.shaderSelection.generation, h.appliedShaderGeneration, h.pipelineSlots.OriginalPathway()))
     {
         h.appliedTemporalDither = h.vpvSettings.temporalDither;
+        h.appliedShaderGeneration = h.shaderSelection.generation;
         const std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
-                h.requestedShaderSelection, h.appliedTemporalDither);
+                h.shaderSelection.requested, h.appliedTemporalDither);
         for (const uint64_t sig : h.customHooks.Configure(effective))
             NlsHookRecovery::ResetFailedHook(h.renderer, sig);
         h.PublishCustomShaderStatus();
@@ -600,7 +639,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             hookTemplates,
             displayedCuts,
             h.d3d11 ? h.d3d11->gpu : nullptr,
-            dvSwitches.sceneRefreshReset && h.dvStage.LastFrameSceneRefresh());
+            dvSwitches.sceneRefreshReset && h.dvStage.LastFrameSceneRefresh(),
+            target.repr.bits.color_depth > 0 ? target.repr.bits.color_depth : target.repr.bits.sample_depth);
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
         colourFrame.appearanceChain = &h.dvStage.AppearanceHook();
@@ -680,12 +720,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.vpvSettings.calibrationLutStageConfigured,
         h.vpvSettings.calibrationLutStage,
         colourFrame.calibrationLut);
+    const bool dynamicDriveMeasures = CalibrationLutHost::DynamicDriveMeasures(
+        colourFrame.ledBlock, colourFrame.ledMeasure, h.pipelineSlots.OriginalPathway());
     h.calibrationHost.SetAutoNeed(
         h.vpvSettings.calibrationLutStageConfigured == "auto",
-        (h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
-            h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
-            !h.pipelineSlots.OriginalPathway()) ||
-            h.dvStage.DisplayMappingWantsLutAfter());
+        CalibrationLutHost::AutoStepWants(
+            h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
+                h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
+                !h.pipelineSlots.OriginalPathway(),
+            h.dvStage.DisplayMappingWantsLutAfter(),
+            dynamicDriveMeasures),
+        dynamicDriveMeasures);
     const OutputSegments::ColourCounts colourCounts = h.outputColour.Collect(colourFrame, h.pipelineSlots, h.frameHooks,
         [&h](size_t start, PipelineSlots::Id slot) { h.TagSlotHooks(start, slot); });
     logSdrToneShape(sdrToneShapeState == 1 && colourCounts.toneShape == 0 ? 3 : sdrToneShapeState, colourCounts.toneGrainFallback);
@@ -699,7 +744,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // A cadence repeat shows the previous picture again: the sigma-delta skips its motion search (zero motion; owner 2026-10-13 efficiency).
     for (const pl_hook* hook : h.frameHooks)
         CustomHookChain::SetHookParameter(hook, "static_refresh", cadenceRepeat ? 1.0 : 0.0);
-    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.requestedShaderSelection, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
+    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.shaderSelection.requested, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
     	h.entrance.PostScalingFactorY());
     // Stage 8-2 / 8b (scaling.output): the adaptive blend's measure and blend hooks, its bitrate weighting,
     // residual motion and grain field (VP-V/modules/scaling/output/AdaptiveDownscaleStage.h; WP-13).
@@ -755,8 +800,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             { h.bitrateWeightScale, h.adaptiveGrainMapWanted, h.adaptiveNoSsimLogged }, h.frameHooks);
         // ADR-0001 (findings 2026-10-25 #1): SSimDownscaler missing or a GPU failure is visible.
         const FallbackCatalog::Decision scalingFallback = h.adaptiveStage.Fallback();
+        // CB-A-6: the kinds are exclusive per frame; the others are released so a stale one never lingers.
+        for (const char* scalingId : FallbackCatalog::kOutputScalingIds)
+            if (!scalingFallback.engaged || scalingFallback.id != scalingId) h.ReleaseFallback(scalingId);
         if (scalingFallback.engaged) h.EngageFallback(scalingFallback.id.c_str(), scalingFallback.reason);
-        else h.ReleaseFallback(scalingFallback.id.c_str());
     }
     // output.dither switched off (pipeline_slots_off): no quantiser hook, libplacebo's dither.
     if (!h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither))
@@ -973,11 +1020,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.frameHooks, &h.s3Frame.renderErrors,
             target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
     {
-        if (!h.outputEncodingRepairLogged)
-            DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d)",
-                static_cast<int>(target.repr.levels));
-        h.outputEncodingRepairLogged = true;
+        h.NoteEncodingRepairActive(target.repr);
     }
+    h.NoteLiveHooks(h.frameHooks, submittedNls);   // fix soak-shader: the chain's real order, for the motion warm-up's key
     if (&frameParams != &h.renderParams)
         frameParams = h.renderParams;
     h.passTimerHook.Install(frameParams);
@@ -1002,19 +1047,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.SyncFallback(FallbackCatalog::SaturationReplaced(
         h.vpvSettings.saturationReplaced && !saturationGivenBack,
         h.vpvSettings.saturationConfigured));
-    h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(
-        h.vpvSettings.ambientAdaptReplaced &&
-        !AppearanceStage::AmbientAdaptGivenBack(
-            h.vpvSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)));
-    h.SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(
-        AppearanceStage::LedShadowCapUsesSavedAmbient(
-            AppearanceStage::AmbientAdaptGivenBack(
-                h.vpvSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active),
-            h.vpvSettings.ambientAdapt,
-            h.vpvSettings.intentBlack != BlackIntentMode::Off,
-            h.vpvSettings.intentDisplay,
-            h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare,
-            h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits)));
+    const uint64_t retiredGeneration = RetiredChoice::SessionGeneration();
+    if (retiredGeneration != h.retiredChoiceSynced)
+    {
+        h.retiredChoiceSynced = retiredGeneration;   // D11: a removed saved choice runs as its default
+        h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));
+    }
+    // SR-13: an unrecognised saved value keeps the base setting (SessionText is an atomic check while none was reported)
+    h.SyncFallback(FallbackCatalog::InvalidSettingValues(InvalidChoice::SessionText()));
+    h.SyncFallback(FallbackCatalog::LedShadowCapNoRoomLight(
+        h.vpvSettings.intentBlack == BlackIntentMode::LedProtect &&
+        h.vpv.led.intent.ledShadowCapNoRoomLight));
     if (saturationGivenBack || h.vpv.led.sdrLift.ambientSdrLift)
     {
         h.frameColorAdjustment =
@@ -1162,6 +1205,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.OrderFrameSlotHooks();
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
+    h.nlsRetryHooks.Snapshot(frameParams, submittedNls);
     if (h.dejudderExtras.dejudderNextVectorsSequence != 0 &&
         h.dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
         h.dejudderExtras.dejudderNextVectors && h.dejudderExtras.dejudderGeometryValid &&
@@ -1248,6 +1292,14 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 #endif
     h.SyncFallback(PicturePrecision::Precision(
         h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.vpvSettings.fboFloat32));
+    // SW-REPAIR TD-12(b): temporal_detail on/shadow does nothing at runtime in this build; say so (released when off).
+    h.SyncFallback(FallbackCatalog::TemporalDetailNotWired(h.vpvSettings.temporalDetail != "off"));
+    const uint64_t rateGeneration = GeneralRate::AssumedRatesGeneration();
+    if (rateGeneration != h.rateAssumedSynced)
+    {
+        h.rateAssumedSynced = rateGeneration;   // P6-RATE: the unmeasured-rate fallbacks in force (CB-A-3)
+        h.SyncFallback(FallbackCatalog::RateAssumed(GeneralRate::AssumedRatesSnapshot()));
+    }
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
     frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.vpvSettings.fboFloat32);
 #endif
@@ -1334,7 +1386,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         toastIn.rebaseFactorY = h.rebaseFactor;
         toastIn.rebaseFactorX = h.rebaseFactorX;
         toastIn.rebaseFade = h.rebaseFade;
-        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending();
+        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending() || h.motionWarmup.Pending();   // fix soak-shader: motion warm-up too
         toastIn.resyncFlushes = static_cast<uint64_t>(h.resyncLibplaceboFlushes);
         toastIn.hasResyncIndicator = ind != nullptr;
         toastIn.resyncEra = ind ? ind->Era() : 0u;

@@ -209,6 +209,7 @@ namespace Tests
 		}
 
 		// W4-6.6 (T2#3): exact bit-pattern LutCacheKey covers all 48 uniform parameters + deviceEpoch with zero float epsilon slop.
+		// P6-CAM16: "covers" = the 44 baked ones change the key; the 4 per-pixel ones are listed but do not change it.
 		TEST_METHOD(LutCacheKeyCoversAll48UniformsBitExactAndDeviceEpoch)
 		{
 			RoomLight::Smoother s;
@@ -237,7 +238,8 @@ namespace Tests
 			Assert::IsFalse(badKey.valid, L"missing any parameter must mark LutCacheKey invalid");
 			Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, badKey));
 
-			// Flipping 1 float32 ULP on EVERY SINGLE ONE of the 48 uniforms must invalidate KeyEqual (zero epsilon slop, zero missed field):
+			// Flipping 1 float32 ULP on EVERY SINGLE ONE of the 44 baked uniforms must invalidate KeyEqual (zero epsilon slop, zero
+			// missed field). P6-CAM16: the 4 per-pixel uniforms (20, 21, 22, 28) are not baked and must NOT invalidate it.
 			for (size_t idx = 0; idx < d.parameters.size(); ++idx)
 			{
 				AppearanceStage::ParameterList mutated = d.parameters;
@@ -246,6 +248,12 @@ namespace Tests
 				mutated[idx].second = static_cast<double>(nextF);
 				const Cam16LutCache::Key mutKey = Cam16LutCache::KeyFromParameters(mutated, 7u);
 				Assert::IsTrue(mutKey.valid);
+				if (idx == 20 || idx == 21 || idx == 22 || idx == 28)
+				{
+					Assert::IsTrue(Cam16LutCache::KeyEqual(baseKey, mutKey),
+						(L"per-pixel uniform index " + std::to_wstring(idx) + L" must not invalidate LutCacheKey").c_str());
+					continue;
+				}
 				Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, mutKey),
 					(L"1-ULP mutation on uniform index " + std::to_wstring(idx) + L" (" +
 						std::wstring(d.parameters[idx].first, d.parameters[idx].first + std::strlen(d.parameters[idx].first)) +

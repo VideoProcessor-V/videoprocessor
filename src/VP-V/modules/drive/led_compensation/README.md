@@ -22,14 +22,14 @@ The Dynamic Drive control side: the core (`LedDriveModule`), the controllers tha
   - Lifetime: constructor (`ProjectorConfig`, `LedDriveConfig`, port factory, clock), `Start`, `Stop` (restores full light; safe for concurrent callers), `Reconfigure` (live settings; returns false when a new module is needed: connection changed, or driving starts or stops).
   - Per frame (render thread): `BeginFrame` / `BeginFrameAhead` / `BeginFrameAt` return the `CompensationGain`; `SubmitMeasurement` takes the exact stats; `SetDisplayGamma`, `SetSourceRange`, `SetRawTransfer`.
   - Look-ahead: `Lookahead()` (the observer to subscribe to the queued-frame walk), `WantsPredictions`, `WantedLookaheadFrames`, `SubmitPrediction`, `ResetLookahead`.
-  - Intent limits: `SetIntentLimits` (LED floor from `intent_black: led_protect` and ambient adaptation).
+  - Intent limits: `SetIntentLimits` (LED floor from `intent_black: led_protect`; its ambient term is the room_light veil, `LedIntent::RoomLightAmbientBlackNits`, 0 when no reading).
   - Diagnostics: `ProjectorStatus`, `DrivingProjector`, `CurrentGain`, `ModelledLight`, `AssistContrast`, `Recovering`, `MsSinceLastFrame`, `Config`.
   - Compensation availability (module findings item 1): `SetCompensationAvailable(available, reason)`, `CompensationAvailable`, `HoldingFullForCompensation`, `CompensationUnavailableReason(slotOn, shaderLoaded, shaderEnabled)`; `FallbackEntries()` (`kHoldFallbackId` "LED drive", `kDryRunFallbackId` "projector").
   - `IPredictionSink` (`drive.led_measure`, LedLookahead.h): the module is the look-ahead's sink.
 - `CompensationGain`: `active`, `gain`, `domain` (encoded / linear), `knee`, `eotf`, `veil`. The renderer copies these, plus the gamma boost and passthrough flags, into the hook parameters (`gain`, `knee`, `gain_domain`, `compensation_eotf`, `boost`, `boost_knee`, `boost_knee_width`, `shadow_lift`, `veil`, `wtw_passthrough`, `btb_passthrough`).
 - shaders/LED compensation.glsl: an mpv-style PREOUTPUT hook loaded by the renderer as rule `led_compensation`. It applies the boost first, then the shadow lift, then the gain with a soft knee below white; sign-preserving; negatives pass through when `btb_passthrough` is on.
 - Controllers (LedController.h, pure, no I/O, no clock; moved here from `drive.projector_control` in the WP-15 re-cut): `ScriptController` (beta_22 port: light curve, step tables, CNTR bands), `PlanScriptLookahead`, `PaceScriptTick`, `CompensateController` (per-frame LED target, rate law, deadband, highlight protection), `CntrPairing` (CNTR assist, never above the need), `CutRecovery`, `FluxModel` (`flux_table`), `SettleModel`, and the gain helpers (`LedGain`, `CompensationGainFor*`).
-- `LedResyncPolicy.h` (Q0-A, inert until the renderer call site uses it): `ApplyFullToLed` calls `OnSourceRestart` only when FULL is in the changed mask (gain held, CNTR to its safe baseline, never above need). Tested in `input/signal/tests/ResyncQ0Tests.cpp`.
+- `LedResyncPolicy.h` (Q0-A, production path via `DynamicDriveFrame::OnResync`): `ApplyToLed` returns a `ResyncAction`: FULL (priority) calls `OnSourceRestart` (gain held, CNTR to its safe baseline, never above need); else TIMING calls `ResetPeriodSmoothing`; else None. Tested in `input/signal/tests/ResyncQ0Tests.cpp`.
 - `LedDriveConfig.h`: `ProjectorConfig`, `LedDriveConfig`, `ProjectorRules` / `LedDriveRules`, `Read*`, `Validate`, the `[dynamic_drive.*]` alias, LED profiles, `BoostExponent`. (WP-18 may move the schema to `control.config`.)
 - `BuildRawTransfer` / `RawTransferSignature` / `SampleToneCurve` (LedRawTransfer.*, libplacebo): the look-ahead's raw-to-output transfer from the frame's colour mapping; the tone-curve samples serve automatic calibration (phase 2).
 - Dynamic Drive host adapter (WP-15; the renderer keeps one call per hook point, docs/design/wp15-led-callsites.md):
@@ -69,7 +69,7 @@ The Dynamic Drive control side: the core (`LedDriveModule`), the controllers tha
   - `profile_file` (an LED profile merged under this section).
 - `[projector.default]`: `led_latency_ms`, `led_settle_ms`, `cntr_latency_ms`, `cntr_settle_ms`, `cntr_max_usable`, `dmd_clip_cntr`, `flux_table`.
 - `[general] file_led_holdover_ms` (3000; VP Renderer filter only).
-- Renderer profile: `intent_black: led_protect` and ambient adaptation set the floor through `SetIntentLimits`.
+- Renderer profile: `intent_black: led_protect` sets the floor through `SetIntentLimits`; its ambient term reads the room_light product (`RoomLight::VeilNits`, only while led_protect is on and the record is valid; Fallbacks: "room-light: LED shadow cap" when there is no reading). `ambient_adapt` is retired.
 - slots.json / MANIFEST list (WP-15): `led_drive` (the `[led_drive.default]` group), `adaptive_gamma`, `gamma_boost`, `shadow_lift_ansi`, `intent_black`. The old `led_compensation` (a shader rule name) is gone.
 
 ### What the user sees when it falls back

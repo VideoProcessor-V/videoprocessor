@@ -12,6 +12,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\consumers\FrameInterpolator.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\NvOpticalFlow.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\MotionAheadProducer.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\longpair\LongPairService.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\VectorEngine.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\VectorEngineExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\consumers\DejudderExtension.cpp" />
@@ -37,6 +38,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\renderer\VpvRenderer.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegmentsMerge.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegments.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\geometry\NlsRetryHooks.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\EntranceSegment.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\rebase\RebaseOwnerFills.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\SegmentRunner.cpp">
@@ -96,6 +98,15 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\capture\CaptureExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\queue_timing\IngressPolicy.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\skeleton\SkeletonModule.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\identity\quality_pattern\FrameRoleDetector.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\identity\quality_pattern\QualityPatternProducer.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\host\TdHostConnection.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\face\FaceDetector.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\..\3rdparty\onnxruntime_directml\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -116,6 +127,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\lane\LaneGpuGrainKernel.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\regions\CodingEvidenceSummaryReadback.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\lane\LaneGpuRegionKernel.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

@@ -15,7 +15,7 @@ end; it is generated, not hand-kept.
 | ... without a control and not allow-listed (**violates the rule**) | **0** |
 | ... accepted but changing nothing (**orphans**: retired, ignored, never read) | **17** |
 | ... on the VP-V page | **52** (36 before this audit) |
-| ... on the VP-V page and an upstream page (**managed duplicates**, upstream greyed under VP-V) | **44** |
+| ... on the VP-V page and an upstream page (**managed duplicates**, upstream greyed under VP-V) | **26** |
 | ... unmanaged duplicates (two live controls for one key) | **0** within a section; see 3.4 for layered overrides |
 | ... in the settings guide | 212 |
 | ... retirement candidates (guide section 12) | **41** marked: 39 to retire, 2 to hide |
@@ -221,19 +221,19 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 |---|---|---|---|---|---|---|---|
 | `active_picture_lookahead_frames` | queue | Queue > Profile details | - | - | 0 | s2 |  |
 | `active_picture_lookahead_frames` | vprenderer | Queue > Profile details | - | - | 0 | s2 |  |
-| `capture_path` | vprenderer | Tone Mapping > Profile details | Main | - | gpu | s2 | DUAL (managed) |
-| `capture_upload` | vprenderer | Tone Mapping > Profile details | Advanced | - | Auto (early in every mode) | s2 | DUAL (managed) |
+| `capture_path` | vprenderer | - | Main | - | gpu | s2 |  |
+| `capture_upload` | vprenderer | - | Advanced | - | Auto (early in every mode) | s2 |  |
 | `dv_compare_capture_folder` | vprenderer | VP-V > Advanced | - | - | Auto | s2 |  |
 | `dv_tone_mapping` | vprenderer | VP-V > Main | - | - | libplacebo | s2 |  |
 | `dv_tunnel_fixes` | vprenderer | VP-V > Proposed retirement | - | - | On | s2 | retire A |
-| `dv_tunnel_gpu_unpack` | vprenderer | Tone Mapping > Profile details | Main | - | On | s2 | DUAL (managed) |
+| `dv_tunnel_gpu_unpack` | vprenderer | - | Main | - | On | s2 |  |
 | `dv_tunnel_handoff` | general | VP-V > Input (both pathways) | - | - | checked | s2 |  |
-| `intent_content` | vprenderer | Tone Mapping > Profile details | Main | - | Off | s3 | DUAL (managed) |
+| `intent_content` | vprenderer | - | Main | - | Off | s3 |  |
 | `lead_frames` | queue | Queue > Profile details | - | - | frames | s2 |  |
 | `lead_frames` | vprenderer | Queue > Profile details | - | - | frames | s2 |  |
 | `low_latency_path` | queue | Queue > Profile details | - | - | - | s2 |  |
 | `low_latency_path` | vprenderer | Queue > Profile details | - | - | - | s2 |  |
-| `native_rgb_ingest` | vprenderer | Tone Mapping > Profile details | Main | - | On | s2 | DUAL (managed) |
+| `native_rgb_ingest` | vprenderer | - | Main | - | On | s2 |  |
 | `newlldv_sdr_veto` | general | VP-V > Input (both pathways) | - | - | checked | s2 |  |
 | `queue_size` | general | only in Queue > Profile details | - | - | - | s2 | allow-listed: legacy location: VP reads [command_line] then [general] queue_size after the default queue profile (hunt 3, CFG9); Config moves both into [queue.*], which has the control |
 | `queue_size` | queue | Queue > Profile details | - | - | 1 | s2 |  |
@@ -246,7 +246,7 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `reset_queue_too_large_percent` | queue_recovery | Queue > Profile details | - | - | 1 | s2 | legacy location: Config moves it into [queue.*], which has the control |
 | `reset_queue_too_large_percent` | vprenderer | Queue > Profile details | - | - | 1 | s2 |  |
 | `source_coding_fixes` | vprenderer | VP-V > Proposed retirement | - | - | On | s2 | retire A |
-| `source_range` | vprenderer | Tone Mapping > Profile details | Main | - | Auto (from the capture format) | s2 | DUAL (managed) |
+| `source_range` | vprenderer | - | Main | - | Auto (from the capture format) | s2 |  |
 | `startup_preroll_frames` | queue | Queue > Profile details | - | - | frames | s2 |  |
 | `startup_preroll_frames` | vprenderer | Queue > Profile details | - | - | frames | s2 |  |
 | `target_frames` | queue | Queue > Profile details | - | - | frames | s2 | retire C |
@@ -289,14 +289,14 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `dejudder_texture_tolerance` | vprenderer | VP-V > Advanced | - | - | 0.25 | s3 |  |
 | `dejudder_trust_scale` | vprenderer | VP-V > Advanced | - | - | 0.6 | s3 |  |
 | `dejudder_vector_smooth` | vprenderer | VP-V > Advanced | - | - | On | s3 |  |
-| `dither_vectors` | vprenderer | Tone Mapping > Profile details | Proposed retirement | - | De-judder's (auto) | s8 | DUAL (managed), retire C |
+| `dither_vectors` | vprenderer | - | - | - | De-judder's (auto) | s8 | allow-listed: single value since D11 (own removed), no control |
 | `intent_content_hold_seconds` | vprenderer | VP-V > Advanced | - | - | 5 | s3 |  |
 | `intent_ease_s` | vprenderer | VP-V > Advanced | - | - | 1.5 | s3 |  |
-| `intent_motion` | vprenderer | Tone Mapping > Profile details | Main | - | Off | s3 | DUAL (managed) |
+| `intent_motion` | vprenderer | - | Main | - | Off | s3 |  |
 | `interpolation` | vprenderer | VP-V > Advanced | Main | - | Off | s3 | DUAL (managed) |
 | `interpolation_fallback` | vprenderer | VP-V > Advanced | Main | - | hold | s3 | DUAL (managed) |
 | `interpolation_fill_gaps` | vprenderer | VP-V > Advanced | Main | - | On | s3 | DUAL (managed) |
-| `interpolation_grain` | vprenderer | VP-V > Proposed retirement | - | - | preserve | s3 | retire B |
+| `interpolation_grain` | vprenderer | - | - | - | preserve | s3 | allow-listed: single value since D11 (blend removed), no control |
 | `motion_ahead_frames` | vprenderer | VP-V > Advanced | - | Classic=0, Low=0, Mid=4, Upper=4 | 4 | s3 | DUAL (managed) |
 | `optical_flow` | vprenderer | VP-V > Advanced | - | Classic=off, Low=off, Mid=on, Upper=on | On | s3 | DUAL (managed) |
 | `optical_flow_cost_trust` | vprenderer | VP-V > Proposed retirement | - | - | Off | s3 | retire B |
@@ -304,11 +304,11 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `optical_flow_global` | vprenderer | VP-V > Advanced | - | - | On | s3 |  |
 | `optical_flow_global_fallback` | vprenderer | VP-V > Advanced | - | - | On | s3 |  |
 | `pulldown_fixes` | vprenderer | VP-V > Proposed retirement | - | - | On | s3 | retire A |
-| `render_ahead` | vprenderer | Tone Mapping > Profile details | Main | - | Off | s3 | DUAL (managed) |
+| `render_ahead` | vprenderer | - | Main | - | Off | s3 |  |
 | `render_ahead_queue_credit` | vprenderer | VP-V > Advanced | - | - | Off | s3 |  |
 | `render_ahead_utilisation` | vprenderer | VP-V > Advanced | - | - | 0.85 | s3 |  |
 | `source_class` | vprenderer | VP-V > Advanced | - | - | legacy | s3 |  |
-| `vector_demand` | vprenderer | Tone Mapping > Profile details | Main | - | On | s1 | DUAL (managed) |
+| `vector_demand` | vprenderer | - | Main | - | On | s1 |  |
 
 ### Repair (11)
 
@@ -317,12 +317,12 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `deband_grain` | vprenderer | VP-V > Proposed retirement | - | - | Off | s4 | retire B |
 | `deband_strength` | vprenderer | Scaling / Quality > Profile details | - | - | Standard | s4 |  |
 | `deband_vp` | vprenderer | VP-V > Advanced | - | Classic=off, Low=off, Mid=on, Upper=on | Off | s4 | DUAL (managed) |
-| `deband_vp_exclusive` | vprenderer | Tone Mapping > Profile details | Main | - | On | s4 | DUAL (managed) |
-| `deband_vp_grain_guard` | vprenderer | Tone Mapping > Profile details | Main | - | On | s4 | DUAL (managed) |
+| `deband_vp_exclusive` | vprenderer | - | Main | - | On | s4 |  |
+| `deband_vp_grain_guard` | vprenderer | - | Main | - | On | s4 |  |
 | `detail_pulse_cap` | vprenderer | VP-V > Advanced | - | - | 1.35 | s4 |  |
 | `detail_pulse_fast` | vprenderer | Tone Mapping > Profile details | Proposed retirement | - | On | s4 | DUAL (managed), retire C |
 | `detail_pulse_stabilise` | vprenderer | VP-V > Advanced | - | Classic=off, Low=on, Mid=on, Upper=on | On | s4 | DUAL (managed) |
-| `low_bitrate_handling` | vprenderer | Tone Mapping > Profile details | Main | - | Auto (measured) | s4 | DUAL (managed) |
+| `low_bitrate_handling` | vprenderer | - | Main | - | Auto (measured) | s4 |  |
 | `texture_restore` | vprenderer | VP-V > Advanced | - | Classic=off, Low=off, Mid=off, Upper=statistical | Off | s4 | DUAL (managed) |
 | `texture_restore_cap` | vprenderer | VP-V > Advanced | - | - | 1.50 | s4 |  |
 
@@ -349,14 +349,14 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `cnn_residual_stabilise` | vprenderer | VP-V > Advanced | Advanced | - | On | s5 | DUAL (managed) |
 | `downscale_light` | vprenderer | VP-V > Main | - | - | Use default | s5 |  |
 | `nls_sampling` | vprenderer | VP-V > Proposed retirement | - | - | catmull | s5 | retire B |
-| `rebase_kernel_match` | vprenderer | Tone Mapping > Profile details | Main | - | Off (SID r2; was On) | s5 | DUAL (managed) |
+| `rebase_kernel_match` | vprenderer | - | Main | - | Off (SID r2; was On) | s5 |  |
 | `residual_stabilise_grain_guard` | vprenderer | VP-V > Proposed retirement | - | - | On | s5 | retire A |
 | `source_resolution` | vprenderer | VP-V > Advanced | - | Classic=native, Low=auto, Mid=auto | Auto (detected) | s2 | DUAL (managed) |
 | `source_resolution_auto_min_confidence` | vprenderer | VP-V > Advanced | - | - | 0.8 | s5 |  |
 | `source_resolution_engage_max_wait_s` | vprenderer | VP-V > Advanced | - | - | 20 | s5 |  |
 | `source_resolution_latch_fixes` | vprenderer | VP-V > Proposed retirement | - | - | On | s5 | retire A |
-| `source_resolution_mixed_guard` | vprenderer | Tone Mapping > Profile details | Main | - | On | s2 | DUAL (managed) |
-| `source_resolution_text_guard` | vprenderer | Tone Mapping > Profile details | Main | - | On | s2 | DUAL (managed) |
+| `source_resolution_mixed_guard` | vprenderer | - | Main | - | On | s2 |  |
+| `source_resolution_text_guard` | vprenderer | - | Main | - | On | s2 |  |
 | `ssim_bitrate_aware` | vprenderer | VP-V > Advanced | Main | - | On | s5 | DUAL (managed) |
 | `ssim_bitrate_floor` | vprenderer | VP-V > Advanced | - | - | 0.4 | s5 |  |
 | `ssim_residual_stabilise` | vprenderer | VP-V > Advanced | Advanced | - | On | s5 | DUAL (managed) |
@@ -366,9 +366,9 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 
 | Key | Section | Upstream control | VP-V | Tier | Default | Guide | Flags / notes |
 |---|---|---|---|---|---|---|---|
-| `ambient_adapt` | vprenderer | Tone Mapping > Profile details | Main | - | Off | s6 | DUAL (managed) |
+| `ambient_adapt` | vprenderer | - | Main | - | Off | s6 |  |
 | `custom_tone_mapping` | vprenderer | Tone Mapping > Profile details | - | - | unchecked | s6 |  |
-| `dv_trims` | vprenderer | Tone Mapping > Profile details | Main | - | On | s2 | DUAL (managed) |
+| `dv_trims` | vprenderer | - | Main | - | On | s2 |  |
 | `dynamic_target` | vprenderer | Tone Mapping > Profile details | - | - | checked | s6 |  |
 | `extended_range_more_cases` | vprenderer | VP-V > Proposed retirement | - | - | On | s6 | retire A |
 | `fbo_float32` | vprenderer | Tone Mapping > Profile details | Overview | - | From input | s6 | DUAL (managed) |
@@ -455,7 +455,7 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `display_bit_depth` | vprenderer | Scaling / Quality > Profile details | - | - | Match output format | s8 |  |
 | `dither_grain_tolerance_scale` | vprenderer | VP-V > Advanced | - | - | 3 | s8 |  |
 | `dithering` | vprenderer | Scaling / Quality > Profile details | - | - | Blue noise | s8 |  |
-| `occlusion_mask` | vprenderer | Tone Mapping > Profile details | Main | - | Off | s8 | DUAL (managed) |
+| `occlusion_mask` | vprenderer | - | Main | - | Off | s8 |  |
 | `repeat_render_reuse` | vprenderer | Tone Mapping > Profile details | - | - | From input | s8 |  |
 | `temporal_dither` | vprenderer | VP-V > Advanced | - | Classic=libplacebo, Low=auto, Mid=sigma_delta | Auto (the shader list decides) | s8 | DUAL (managed) |
 

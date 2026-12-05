@@ -349,6 +349,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		safePass.Release(gpu);
 		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
 			chromaPasses[plane].Release(gpu);
+		if (ownerGpu && gpu && ownerGpu != gpu)
+			gpu = nullptr;   // SCO-S-3: textures of another device are forgotten (the null-gpu path below), never destroyed here
 		for (int s = 0; s < kSlots; ++s)
 		{
 			if (blendTex[s] && gpu)
@@ -376,6 +378,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		lastMotionReset = false;
 		liveMapDegradedReason.clear();
 		staticWeightsActive = false;
+		ownerGpu = nullptr;
 	}
 
 	bool Module::UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop)
@@ -545,6 +548,27 @@ if (p.x < sz.x && p.y < sz.y) {
 		};
 		if (!gpu || !dispatch)
 			return fail("no GPU or dispatch");
+		if (ownerGpu && ownerGpu != gpu)
+		{
+			// SCO-S-3: a skipped host Release left handles of another device; forget them (the ScalerPass modules do the
+			// same on their own Apply) instead of recreating through the new gpu.
+			for (int s = 0; s < kSlots; ++s)
+			{
+				blendTex[s] = nullptr;
+				for (int p = 0; p < PL_MAX_PLANES; ++p)
+					cropClampTex[s][p] = nullptr;
+			}
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				motionMap[m] = nullptr;
+				motionSeq[m] = 0;
+				motionValid[m] = false;
+			}
+			motionState = nullptr;
+			activeMotionSlot = -1;
+			lastMotionReset = false;
+		}
+		ownerGpu = gpu;
 		if (source.num_planes <= 0 || source.num_planes > PL_MAX_PLANES)
 			return fail("invalid plane count");
 		if (slot < 0 || slot >= kSlots)

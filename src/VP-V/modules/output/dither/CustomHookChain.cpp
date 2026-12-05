@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 
@@ -329,6 +331,14 @@ namespace CustomHookChain
         return hook && std::any_of(entries.begin(), entries.end(), [&](const Entry& entry)
             {
                 return entry.hook == hook && entry.quantizer && HooksOutput(entry.hook);
+            });
+    }
+
+    bool Chain::QuantizerLoaded() const
+    {
+        return std::any_of(entries.begin(), entries.end(), [](const Entry& entry)
+            {
+                return entry.quantizer && entry.hook && !entry.loadFailed && !entry.runtimeFailed;
             });
     }
 

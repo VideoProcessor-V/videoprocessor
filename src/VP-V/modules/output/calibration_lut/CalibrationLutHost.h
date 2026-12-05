@@ -132,9 +132,11 @@ namespace CalibrationLutHost
 		TakeResult TakeLut(const pl_custom_lut* lut, const StageFacts& facts, const std::string& path, std::string& status);
 		// CF1-FIN SHOULD A: the colour segment, per frame, after its decisions: calibration_lut_stage is auto and whether a
 		// step that must follow the LUT wants to act (AutoKeepsVpStage). Read by the next TakeLut.
-		void SetAutoNeed(bool configuredAuto, bool stepWants) {
+		// CF-C LUT: dynamicDriveMeasures says Dynamic Drive's measurement is among the steps (only the log line names it).
+		void SetAutoNeed(bool configuredAuto, bool stepWants, bool dynamicDriveMeasures = false) {
 			autoConfigured = configuredAuto;
 			autoStepWants = stepWants;
+			autoDynamicDrive = dynamicDriveMeasures;
 		}
 		// CF1-G7a: when settings apply (the settings seam, before the next TakeLut), the configured stage is taken at once:
 		// an explicit calibration_lut_stage = vp takes the VP stage on the first frame and right after an auto -> vp change,
@@ -156,6 +158,8 @@ namespace CalibrationLutHost
 		bool LutAttached(bool rendered, bool targetLutApplied) const;
 
 		bool StageFailed() const { return stageFailed; }
+		// SCO-O-5: true while the pattern patch texture is held.
+		bool HasPatchTexture() const { return patchTexture != nullptr; }
 		// GEM-197: frames whose BTB/WTW fell back to slope 1 (edge-slope extrapolation unavailable).
 		unsigned long long SlopeFallbacks() const;
 		FallbackCatalog::Decision SlopeFallbackDecision();
@@ -217,6 +221,7 @@ namespace CalibrationLutHost
 		bool stageLogged = false;
 		bool stageFailed = false;   // the VP stage failed once: libplacebo's target LUT for the instance
 		bool slopeFallbackLogged = false; const pl_custom_lut* boundaryLoggedLut = nullptr; uint64_t boundaryLoggedSig = 0;
+		bool autoDynamicDrive = false; // CF-C LUT: SetAutoNeed's third argument (the one-time log line names it)
 		bool autoConfigured = true;    // CF1-FIN SHOULD A (SetAutoNeed; CF1-G7a: NoteConfiguredStage when settings apply)
 		bool autoStepWants = false;
 		ReloadPolicy reload;
@@ -230,6 +235,10 @@ namespace CalibrationLutHost
 		std::atomic<uint32_t> surfaceHeight{ 0 };
 		std::atomic<int> targetTransfer{ -1 };   // pl_color_transfer of the last video frame's target
 		pl_tex patchTexture = nullptr;
+		pl_gpu patchOwner = nullptr;   // SCO-O-5: the gpu that created patchTexture
+		// Destroys patchTexture through its owner gpu only when `gpu` is that owner and live; otherwise the
+		// pointer is forgotten (a texture of another or a gone device is never destroyed through `gpu`).
+		void DropPatchTexture(pl_gpu gpu);
 		std::atomic<bool> windowFallbackLogged{ false };
 		std::atomic<bool> failureLogged{ false };
 		mutable std::mutex outputCacheMutex;

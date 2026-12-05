@@ -4,7 +4,8 @@
 // Exhaustive Silent-Degradation & Endurance Virtual HDMI Soak Suite (Phases 7-13).
 // Implements the Carbon-reviewed Blueprint (v2 + Phase 13 Addendum):
 //   - Phases 7-11 + Phase 12a: Category=Footage (gates strictly on Kind::Gpu & Kind::Footage,
-//     ZERO VP_SOAK_EXHAUSTIVE opt-in skip, ZERO SKIP-* strings emitted on pass).
+//     ZERO VP_SOAK_EXHAUSTIVE opt-in skip, ZERO SKIP-* strings emitted on pass), except Phase 9:
+//     synthetic inputs only, Category=GpuHardware, Kind::Gpu only (P6 S6).
 //   - Phase 12b + Phase 13: Category=Bench (non-colliding Kind::Bench + SKIP-SOAK-OPT-IN until
 //     VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1 + explicit duration/run bound is provided).
 //   - Leaves VirtualHdmiSoakTests.cpp (Phases 1-6) and all Bill-owned files 100% untouched.
@@ -67,23 +68,40 @@ namespace
 		std::unique_ptr<ScopedEnvVar> envComputeOnce;
 		std::unique_ptr<ScopedEnvVar> envShaderDir;
 		std::unique_ptr<TempFolderScope> shotsFolder;
-		std::unique_ptr<ScopedEnvVar> envShots;
 		std::unique_ptr<ScopedEnvVar> envCache;
 		std::string cfgPath;
 		std::string cacheDir;
 
 		bool Initialize(const char* testName, const char* shotsPrefix)
 		{
-			const bool gpuHw = (SoakEnv("VP_TEST_GPU") == "hardware");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, testName, gpuHw,
-				"set VP_TEST_GPU=hardware and VP_TEST_ADAPTER=NVIDIA"))
+			if (!RequireHardwareGpu(testName))
 				return false;
 
 			manifest = RealClip::Manifest::Load();
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, testName, manifest.Loaded(),
 				manifest.error.empty() ? "real clip library manifest unavailable" : manifest.error))
 				return false;
+			return OpenSession(testName, shotsPrefix);
+		}
 
+		// S6 (P6-HARNESS-TESTS): phases whose inputs are all synthetic (built in the test) need the hardware GPU only.
+		// They are Category=GpuHardware and never gate on the clip manifest, so a missing library cannot skip them.
+		bool InitializeSynthetic(const char* testName, const char* shotsPrefix)
+		{
+			if (!RequireHardwareGpu(testName))
+				return false;
+			return OpenSession(testName, shotsPrefix);
+		}
+
+		bool RequireHardwareGpu(const char* testName)
+		{
+			const bool gpuHw = (SoakEnv("VP_TEST_GPU") == "hardware");
+			return HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, testName, gpuHw,
+				"set VP_TEST_GPU=hardware and VP_TEST_ADAPTER=NVIDIA");
+		}
+
+		bool OpenSession(const char* testName, const char* shotsPrefix)
+		{
 			std::string nvErr;
 			Assert::IsTrue(nvMon.Initialize(nvName, nvErr),
 				WideOf(std::string(testName) + ": NVIDIA adapter lock failed: " + nvErr).c_str());
@@ -100,8 +118,9 @@ namespace
 				envShaderDir.reset(new ScopedEnvVar("VP_TEST_SHADER_DIR", shaderRoot));
 			}
 
+			// P-BILL A4: captures go to <test host dir>\screenshots (Bill's folder); shotsFolder holds the configs only.
+			RequireWritableTesthostScreenshots(testName);
 			shotsFolder.reset(new TempFolderScope(shotsPrefix));
-			envShots.reset(new ScopedEnvVar("VP_TEST_SCREENSHOT_DIR", shotsFolder->Path()));
 
 			if (SoakEnv("VP_SOAK_CUSTOM_DLL").empty())
 			{
@@ -126,19 +145,28 @@ namespace
 	const RealClip::Clip* FindManifestClipOrSkip(const RealClip::Manifest& manifest, const char* testName,
 		const std::vector<const char*>& preferredIds, int minFrames = 60)
 	{
+		// S7 (P6-HARNESS-TESTS): only the NAMED clips, in order, are eligible; the chosen id is logged (and any named
+		// alternate is logged as a substitution). No other manifest clip is ever substituted: when none of the named
+		// clips is present with minFrames, the test skips as Kind::Footage (fails under VP_TEST_REQUIRE_FOOTAGE=1).
+		std::string named;
 		for (const char* id : preferredIds)
 		{
+			named += (named.empty() ? "" : ", ") + std::string(id);
 			const RealClip::Clip* c = manifest.Find(id);
 			if (c && c->frames >= minFrames)
+			{
+				std::string line = std::string(testName) + " clip: " + c->id + " (" + std::to_string(c->frames) + " frames)";
+				if (c->id != preferredIds.front())
+				{
+					line += " substituted for " + std::string(preferredIds.front());
+					line += " (absent or under " + std::to_string(minFrames) + " frames)";
+				}
+				Logger::WriteMessage((line + "\n").c_str());
 				return c;
-		}
-		for (size_t i = 0; i < manifest.clips.size(); ++i)
-		{
-			if (manifest.clips[i].frames >= minFrames && manifest.clips[i].width >= 1280)
-				return &manifest.clips[i];
+			}
 		}
 		HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, testName, false,
-			"no suitable real clip found in manifest");
+			"none of the named clips [" + named + "] is in the manifest with >= " + std::to_string(minFrames) + " frames");
 		return nullptr;
 	}
 
@@ -157,8 +185,13 @@ namespace
 			WideOf(label + ": Compute-once DUPLICATE detected:\n" + leg.computeOnceDuplicateDetail + LogTail(leg.log)).c_str());
 		Assert::AreEqual(0, leg.exactTokens.computeOnceGpuUnattributed,
 			WideOf(label + ": Compute-once gpu UNATTRIBUTED: " + leg.gpuUnattributedDetail).c_str());
-		if (checkAttribution && leg.gpuPasses >= 0)
+		// A2 (soak-detectors spec section A): VP_DEBUG_COMPUTE_ONCE is on for every Footage phase (FootageSessionEnv), so a
+		// VP-V leg checked for attribution must log its compute-once summary: a missing summary fails closed instead of
+		// silently skipping the attribution bars below.
+		if (checkAttribution)
 		{
+			Assert::IsTrue(leg.gpuPasses >= 0,
+				WideOf(label + ": compute-once summary missing (no \"Compute-once summary\" line in the leg log)\n" + LogTail(leg.log)).c_str());
 			Assert::IsTrue(leg.gpuPasses > 0, WideOf(label + ": GpuAttribution recorded 0 passes").c_str());
 			Assert::AreEqual(0LL, leg.gpuUnattributed,
 				WideOf(label + ": gpuUnattributed=" + std::to_string(leg.gpuUnattributed) +
@@ -168,6 +201,20 @@ namespace
 			WideOf(label + ": unexpected capture count").c_str());
 		Assert::IsTrue(leg.stopAndDestroyMs < 3000.0,
 			WideOf(label + ": Stop()+Destroy() exceeded 3000 ms (" + std::to_string(leg.stopAndDestroyMs) + " ms)").c_str());
+	}
+
+	// A1 (soak-detectors spec section A): the Original pathway never engages compute-once (no GpuCreated notification reaches
+	// ComputeOnceModule on Original), so its leg log has no compute-once report or summary and the parser keeps gpuPasses at -1.
+	// Asserted unconditionally (the old guarded "gpuPasses >= 0 -> 0" form could never run). The parser's non-vacuity is the
+	// VP-V twin of the same run, held to a summary with gpuPasses > 0 by AssertLegHealthy (A2).
+	void AssertOriginalLegHasNoComputeOnce(const std::string& label, const SoakLegResult& leg)
+	{
+		Assert::IsFalse(leg.log.empty(), WideOf(label + ": the leg log was not read").c_str());
+		Assert::AreEqual(-1LL, leg.gpuPasses,
+			WideOf(label + ": Original pathway must not engage compute-once (gpu-passes " + std::to_string(leg.gpuPasses) + ")").c_str());
+		for (const std::string& line : leg.log)
+			Assert::IsTrue(line.find("Compute-once report") == std::string::npos && line.find("Compute-once summary") == std::string::npos,
+				WideOf(label + ": Original pathway must not engage compute-once: " + line).c_str());
 	}
 
 	// H4: Enforces GPU percentile budgets strictly on AC + steady P0 clocks; visibly labels report-only
@@ -1828,13 +1875,14 @@ namespace VideoProcessorTest
 		// PHASE 9 — Chroma Alignment, Siting (LEFT vs TOP_LEFT), Matrix Parity & Odd-Target Geometry
 		// =========================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(Phase09_ChromaAlignmentSitingMatrixParityAndOddTargetGeometry)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Phase09_ChromaAlignmentSitingMatrixParityAndOddTargetGeometry)
 		{
 			const char* const kTestName = "Phase09_ChromaAlignmentSitingMatrixParityAndOddTargetGeometry";
+			// S6: every input below is synthetic (BuildChromaEdgeProbeP010, built stairs), so Kind::Gpu only.
 			FootageSessionEnv env;
-			if (!env.Initialize(kTestName, "vp-soak-p9"))
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-p9"))
 				return;
 
 			// Analytical negative control (Rule 3): naive rounded chroma pitch on 1920 -> 2561 shifts >= 0.80 px!
@@ -1995,9 +2043,16 @@ namespace VideoProcessorTest
 				return;
 
 			const RealClip::Clip* clip24 = FindManifestClipOrSkip(env.manifest, kTestName, { "tos_24p_3min" }, 60);
-			const RealClip::Clip* clip32 = FindManifestClipOrSkip(env.manifest, kTestName, { "tos_32_5994p_3min", "tos_24p_3min" }, 60);
+			// S7: no 24p stand-in for the 59.94 clip; a cadence comparison needs two different clips at two different rates.
+			const RealClip::Clip* clip32 = FindManifestClipOrSkip(env.manifest, kTestName, { "tos_32_5994p_3min" }, 60);
 			if (!clip24 || !clip32)
 				return;
+			Assert::IsTrue(clip24->id != clip32->id,
+				WideOf("Phase 10: the 24p and the 59.94 cadence legs resolved to the same clip " + clip24->id).c_str());
+			const long long rate24 = static_cast<long long>(clip24->rateNum) * clip32->rateDen;
+			const long long rate32 = static_cast<long long>(clip32->rateNum) * clip24->rateDen;
+			Assert::IsTrue(rate24 != rate32,
+				WideOf("Phase 10: " + clip24->id + " and " + clip32->id + " have the same frame rate (no cadence difference)").c_str());
 			std::string decErr;
 			std::vector<std::vector<BYTE>> pool24, pool32;
 			Assert::IsTrue(DecodeClipFramesEx(env.manifest, *clip24, 1920, 1080, VideoFrameEncoding::P010, 32, false, pool24, decErr),
@@ -2064,6 +2119,7 @@ namespace VideoProcessorTest
 				// Clean Original reference hash
 				SoakLegOptions optRefOrig;
 				optRefOrig.name = "Phase10a-CleanOrigRef";
+				optRefOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 				optRefOrig.plainConfig = true;
 				optRefOrig.configText = ReadFileText(cfgCleanOrig);
 				optRefOrig.width = 1920; optRefOrig.height = 1080;
@@ -2074,7 +2130,8 @@ namespace VideoProcessorTest
 				optRefOrig.latencySampleStride = 4;
 				optRefOrig.captureAtFrames = { 12 };
 				const SoakLegResult refOrig = RunSoakLeg(optRefOrig, { pool24[0] }, env.nvMon, env.cfgPath);
-				AssertLegHealthy(optRefOrig.name, refOrig, 1u);
+				AssertLegHealthy(optRefOrig.name, refOrig, 1u, /*checkAttribution=*/false);
+				AssertOriginalLegHasNoComputeOnce(optRefOrig.name, refOrig);
 				const std::string cleanOrigSha = VerifyCaptureJson(refOrig.captureJsons[0], 1920, 1080).sha256;
 
 				// 20x live dither_need: auto <-> off toggles inside ONE renderer (MUST-5)
@@ -2145,8 +2202,11 @@ namespace VideoProcessorTest
 					Assert::IsTrue(slopePer100 <= 0.05,
 						WideOf("Phase 10a: positive VRAM leak slope across 20x dither_need cycles: " +
 							std::to_string(slopePer100) + " MiB/100 cycles > 0.05").c_str());
+					// P-LATENCY L1: median over fresh gauge samples only (a stale sample re-reports an older submit).
+					// R1-B1: a stale sample in the window fails the leg as a render stall; the window is never filtered.
 					std::vector<double> latVals;
-					for (const LatencySample& ls : legCycle.latencySamples) latVals.push_back(ls.exitLatencyMs);
+					for (const LatencySample& ls : RequireStallFreeLatencyWindow(legCycle.latencySamples, kLatencyWindowPhase10aCycle, optCycle.name))
+						latVals.push_back(ls.exitLatencyMs);
 					vpvMedianExitMs = ComputeTimingStats(latVals).p50;
 				}
 
@@ -2159,7 +2219,8 @@ namespace VideoProcessorTest
 				optLiveOrig.queueStartupPolicy = 1;
 				optLiveOrig.queueSteadyPolicy = 1;
 				const SoakLegResult postOrig = RunSoakLeg(optLiveOrig, { pool24[0] }, env.nvMon, env.cfgPath);
-				AssertLegHealthy(optLiveOrig.name, postOrig, 1u);
+				AssertLegHealthy(optLiveOrig.name, postOrig, 1u, /*checkAttribution=*/false);
+				AssertOriginalLegHasNoComputeOnce(optLiveOrig.name, postOrig);
 				const std::string postOrigSha = VerifyCaptureJson(postOrig.captureJsons[0], 1920, 1080).sha256;
 				Assert::AreEqual(cleanOrigSha, postOrigSha,
 					L"Phase 10a: Original pathway after VP-V -> Original flip was not bit-exact to clean Original (blank_left/appearance/led_drive leaked?)");
@@ -2175,7 +2236,11 @@ namespace VideoProcessorTest
 						", vpvMedianExitMs=" + std::to_string(vpvMedianExitMs) + ")").c_str());
 				{
 					std::vector<double> origLat;
-					for (const LatencySample& ls : postOrig.latencySamples) origLat.push_back(ls.exitLatencyMs);
+					// R1-B1: stall-free window (a stale sample fails as a render stall), never filtered.
+					const std::vector<LatencySample>& origWindow =
+						RequireStallFreeLatencyWindow(postOrig.latencySamples, kLatencyWindowPhase10aPostFlipOriginal, optLiveOrig.name);
+					for (const LatencySample& ls : origWindow)
+						origLat.push_back(ls.exitLatencyMs);
 					const double origMedianExitMs = ComputeTimingStats(origLat).p50;
 					Assert::IsTrue(origMedianExitMs < vpvMedianExitMs,
 						WideOf("Phase 10a MEDIUM-2: ExitLatencyMs did not drop on Original flip (" +
@@ -2185,6 +2250,7 @@ namespace VideoProcessorTest
 				// Step 4: Live return Original -> VP-V in same process and confirm VP-V genuinely re-engages!
 				SoakLegOptions optReturnVpv = optRefOrig;
 				optReturnVpv.name = "Phase10a-ReturnToVpv";
+				optReturnVpv.expectShaderCounter = true;   // soak-shader: back on VP-V (copied from an Original leg)
 				optReturnVpv.configText = ReadFileText(cfgDnOn);
 				optReturnVpv.resetLatchAroundRun = false;
 				optReturnVpv.overrideResetLatchAfter = true;
@@ -2248,10 +2314,12 @@ namespace VideoProcessorTest
 						Assert::IsTrue(stdRatio >= 0.85 && stdRatio <= 1.15,
 							WideOf("Phase 10b: subframe dither variance destabilized (ratio=" + std::to_string(stdRatio) + ")").c_str());
 					}
-					if (leg.latencySamples.size() >= 3u)
+					// P-LATENCY L1: the drift slope is fitted on fresh gauge samples only; fewer than 3 fresh samples fails
+					// closed (the old size guard skipped silently; 80 measured frames at stride 20 always yield 4 samples).
+					// R1-B1: any stale sample in the window fails as a render stall (no filtering, no allowance).
 					{
 						std::vector<double> xs, ys;
-						for (const LatencySample& ls : leg.latencySamples)
+						for (const LatencySample& ls : RequireStallFreeLatencyWindow(leg.latencySamples, kLatencyWindowPhase10bDrift, cs.tag))
 						{
 							xs.push_back(static_cast<double>(ls.frameIndex));
 							ys.push_back(ls.exitLatencyMs);
@@ -2837,9 +2905,19 @@ namespace VideoProcessorTest
 					{
 						Assert::IsTrue(!legOn.latencySamples.empty() && !legOff.latencySamples.empty(),
 							L"Phase 11 InputQueueTiming (H1): missing latency/queue telemetry");
+						// P-LATENCY L1: latency and queue depth are taken from the same fresh gauge samples only.
+						// R1-B1: both windows must be stall-free (a stale sample fails as a render stall), never filtered.
 						std::vector<double> latOn, latOff, qOn, qOff;
-						for (const LatencySample& s : legOn.latencySamples) { latOn.push_back(s.exitLatencyMs); qOn.push_back(static_cast<double>(s.queueDepth)); }
-						for (const LatencySample& s : legOff.latencySamples) { latOff.push_back(s.exitLatencyMs); qOff.push_back(static_cast<double>(s.queueDepth)); }
+						for (const LatencySample& s : RequireStallFreeLatencyWindow(legOn.latencySamples, kLatencyWindowPhase11QueueTimingOn, probe.slotName))
+						{
+							latOn.push_back(s.exitLatencyMs);
+							qOn.push_back(static_cast<double>(s.queueDepth));
+						}
+						for (const LatencySample& s : RequireStallFreeLatencyWindow(legOff.latencySamples, kLatencyWindowPhase11QueueTimingOff, probe.slotName))
+						{
+							latOff.push_back(s.exitLatencyMs);
+							qOff.push_back(static_cast<double>(s.queueDepth));
+						}
 						const double medLatOn = ComputeTimingStats(latOn).p50;
 						const double medLatOff = ComputeTimingStats(latOff).p50;
 						const double medQOn = ComputeTimingStats(qOn).p50;
@@ -3262,8 +3340,10 @@ namespace VideoProcessorTest
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 				Assert::IsTrue(legA1.latencySamples.size() >= 3u, L"Phase 12a A1: missing latency samples");
 				{
+					// P-LATENCY L1: gauge accuracy vs queue depth is judged on fresh samples only (>= 3, as before).
+					// R1-B1: the whole window must be fresh; a stale sample fails as a render stall, never filtered.
 					std::vector<double> latMs, qDepth;
-					for (const LatencySample& ls : legA1.latencySamples)
+					for (const LatencySample& ls : RequireStallFreeLatencyWindow(legA1.latencySamples, kLatencyWindowPhase12aA1, optA1.name))
 					{
 						latMs.push_back(ls.exitLatencyMs);
 						qDepth.push_back(static_cast<double>(ls.queueDepth));
@@ -3335,7 +3415,9 @@ namespace VideoProcessorTest
 					if (ms.frameIndex < 25) preVram.push_back(ms.vramMiB);
 					else if (ms.frameIndex >= 300) postVram.push_back(ms.vramMiB);
 				}
-				for (const LatencySample& ls : legA2.latencySamples)
+				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
+				// R1-B1: a stale sample anywhere in the leg (pre, overload or recovery) fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legA2.latencySamples, kLatencyWindowPhase12aA2, optA2.name))
 				{
 					if (ls.frameIndex < 25) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 300) postLat.push_back(ls.exitLatencyMs);
@@ -3525,8 +3607,10 @@ namespace VideoProcessorTest
 					WideOf("Phase 12b B1 CPU budget exceeded (p50=" + std::to_string(cpuTs.p50) +
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 
+				// P-LATENCY L1: OLS drift and gauge accuracy use fresh gauge samples only (>= 10, as before).
+				// R1-B1: the whole window must be fresh; a stale sample fails as a render stall, never filtered.
 				std::vector<double> lX, lMs, qDepth;
-				for (const LatencySample& ls : legB1.latencySamples)
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legB1.latencySamples, kLatencyWindowPhase12bB1, optB1.name))
 				{
 					lX.push_back(static_cast<double>(ls.frameIndex));
 					lMs.push_back(ls.exitLatencyMs);
@@ -3602,7 +3686,9 @@ namespace VideoProcessorTest
 					if (ms.frameIndex < 70) preVram.push_back(ms.vramMiB);
 					else if (ms.frameIndex >= 2270) postVram.push_back(ms.vramMiB);
 				}
-				for (const LatencySample& ls : legB2.latencySamples)
+				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
+				// R1-B1: a stale sample anywhere in the leg (pre, overload or recovery) fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legB2.latencySamples, kLatencyWindowPhase12bB2, optB2.name))
 				{
 					if (ls.frameIndex < 70) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 2270) postLat.push_back(ls.exitLatencyMs);
@@ -3850,7 +3936,9 @@ namespace VideoProcessorTest
 					pr.push_back(ms.privateBytesMiB);
 					if (ms.handleCount > maxH) maxH = ms.handleCount;
 				}
-				for (const LatencySample& ls : legCan.latencySamples)
+				// P-LATENCY L1: the drift OLS must track real capture-to-submit latency, so only fresh gauge samples count.
+				// R1-B1: a stale sample in the canonical window fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legCan.latencySamples, kLatencyWindowPhase13Canonical, optCan.name))
 					lt.push_back(ls.exitLatencyMs);
 				CanonicalCheckpoint ck;
 				ck.vramMiB = ComputeTimingStats(vr).p50;
@@ -4048,6 +4136,7 @@ namespace VideoProcessorTest
 					{
 						SoakLegOptions optCleanOrig;
 						optCleanOrig.name = "Phase13-Run-" + std::to_string(runIdx) + "-CleanOrigBaseline";
+						optCleanOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 						optCleanOrig.plainConfig = true;
 						optCleanOrig.configText = ReadFileText(origCfgPath);
 						optCleanOrig.width = plan.width; optCleanOrig.height = plan.height;
@@ -4059,9 +4148,7 @@ namespace VideoProcessorTest
 						optCleanOrig.captureAtFrames = { 10 };
 						const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
 						AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u, /*checkAttribution=*/false);
-						if (legCleanOrig.gpuPasses >= 0)
-							Assert::AreEqual(0LL, legCleanOrig.gpuPasses,
-								WideOf(optCleanOrig.name + ": Original pathway must record 0 VP-V GPU attribution passes").c_str());
+						AssertOriginalLegHasNoComputeOnce(optCleanOrig.name, legCleanOrig);
 						const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
 						Assert::IsTrue(cvCleanOrig.valid);
 						cleanOrigSha = cvCleanOrig.sha256;
@@ -4325,16 +4412,15 @@ namespace VideoProcessorTest
 					DeleteCaptureFiles(leg.captureJsons[1]);
 
 					// B1: Per-run stall-free median latency bounded by rate-aware physics ceiling (never hardcoded 250 ms!).
-					if (!leg.latencySamples.empty())
+					// P-LATENCY L1: ExitLatencyMs is a last-submit gauge, so "stall-free" is now proven per sample from the
+					// renderer's submission counter: the median covers fresh samples only, and any stale sample (render stall
+					// in the measured window) fails explicitly with the per-sample list instead of posing as a latency value.
+					// No samples or no counter also fail closed (latency unproven).
 					{
-						std::vector<double> runLats;
-						for (const LatencySample& ls : leg.latencySamples)
-							runLats.push_back(ls.exitLatencyMs);
-						runMedianLatMs = ComputeTimingStats(runLats).p50;
 						const double maxAllowedMs = RateAwareMaxMedianLatencyMs(plan.rateNum, plan.rateDen);
-						Assert::IsTrue(runMedianLatMs <= maxAllowedMs,
-							WideOf(opt.name + " (B1): median ExitLatencyMs=" + std::to_string(runMedianLatMs) +
-								" ms exceeded rate-aware ceiling " + std::to_string(maxAllowedMs) + " ms").c_str());
+						const LatencyGaugeVerdict latV = EvaluateLegLatency(leg.latencySamples, maxAllowedMs, opt.name + " (B1)");
+						runMedianLatMs = latV.freshMedianMs;
+						Assert::IsTrue(latV.Passed(), WideOf(latV.message).c_str());
 					}
 
 					// HIGH-2 & DELTA-MEDIUM-2: Real single-process VP-V -> Original -> VP-V pathway round-trip
@@ -4347,6 +4433,7 @@ namespace VideoProcessorTest
 
 						SoakLegOptions optOrig;
 						optOrig.name = opt.name + "-PostFlipOriginal";
+						optOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 						optOrig.plainConfig = true;
 						optOrig.configText = ReadFileText(origCfgPath);
 						optOrig.width = plan.width; optOrig.height = plan.height;
@@ -4358,9 +4445,7 @@ namespace VideoProcessorTest
 						optOrig.captureAtFrames = { 10 };
 						const SoakLegResult legOrig = RunSoakLeg(optOrig, { baseFrame }, env.nvMon, env.cfgPath);
 						AssertLegHealthy(optOrig.name, legOrig, 1u, /*checkAttribution=*/false);
-						if (legOrig.gpuPasses >= 0)
-							Assert::AreEqual(0LL, legOrig.gpuPasses,
-								WideOf(optOrig.name + ": Original pathway must record 0 VP-V GPU attribution passes").c_str());
+						AssertOriginalLegHasNoComputeOnce(optOrig.name, legOrig);
 						const CaptureVerification cvFlippedOrig = VerifyCaptureJson(legOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
 						Assert::IsTrue(cvFlippedOrig.valid);
 						DeleteCaptureFiles(legOrig.captureJsons[0]);
@@ -4373,6 +4458,7 @@ namespace VideoProcessorTest
 						// Real same-process return Original -> VP-V (reset latch only AFTER return completes!)
 						SoakLegOptions optReturnVpv = optOrig;
 						optReturnVpv.name = opt.name + "-ReturnToVpv";
+						optReturnVpv.expectShaderCounter = true;   // soak-shader: back on VP-V (copied from an Original leg)
 						optReturnVpv.configText = plan.BuildConfigText(capPath);
 						optReturnVpv.resetLatchAroundRun = false;
 						optReturnVpv.overrideResetLatchAfter = true;
@@ -4451,6 +4537,466 @@ namespace VideoProcessorTest
 
 			// B2: Session succeeded cleanly — allow %TEMP% manifest cleanup unless keep/custom dir requested!
 			manifestScope.MarkSessionPassed();
+		}
+
+		// X4 A-6 follow-up (train reviewer): the deband-yield ORDER through the REAL host. ApplyVpvSettingsToImpl
+		// (LvrHostAccess.inl) must run RefreshDebandYield BEFORE its `if (renderParams.deband_params)` grain block, so that a
+		// live un-yield (deband_vp on -> off) restores Bill's snapshot first and the block then grades its grain
+		// (deband_grain off -> grain 0). Observable: libplacebo's deband grain on a flat grey picture (dithering, temporal
+		// dither and VP's debander off after the toggle): grain 0 renders flat, Bill's grain (pl_deband_default_params.grain,
+		// Bill's AUTO deband from the high-quality preset) renders uniform noise.
+		//
+		// Mutation A (RefreshDebandYield moved after the block): at the live un-yield deband_params is still null (yielded),
+		// so the block is skipped; the refresh then restores Bill's snapshot WITH Bill's grain and nothing grades it, so the
+		// post-toggle capture carries Bill's grain: it matches the positive control leg G, not the trigger-off leg N -> FAIL.
+		// Ordering guarantee: Bill's own live profile intent (which would re-project and re-grade after a VP-V apply) is
+		// only queued when Bill's settings change; the legs differ only in vpv.cfg keys, and the test asserts that no Bill
+		// live update was queued, so ApplyVpvSettingsToImpl is the last writer of the deband params after the toggle.
+		//
+		// Mutation B (the LvrHostThunk.inl template capturing Bill's deband AFTER its Original return) has NO observable
+		// through the real host, so this test cannot catch it: within one ImplState the pathway never changes (a VP-V <->
+		// Original switch is ApplyPolicy::RestartRenderer, and Build makes a new Impl, so a new ImplState), and
+		// PrepareGpuDevice applies the settings BEFORE the initialization projection. On VP-V the capture runs either way;
+		// on Original the snapshot's only reader is RefreshDebandYield(original=true), which restores values equal to Bill's
+		// current projection (correct) or does nothing (mutated): bit-identical pixels. Reported to the integrator.
+		//
+		// Legs (one flat P010 grey frame, 1920x1080, no Bill config change between them):
+		//   G  positive control: deband_vp off, deband_grain on   -> Bill's grain visible (the observable works).
+		//   N  negative control (the yield's trigger off): deband_vp off, deband_grain off -> no yield, flat.
+		//   S  subject: deband_vp on (yield; "yields" log line), live -> the N config (un-yield; "restored" line) -> flat.
+		// Bar (derived from the two controls, not fitted): S must lie nearer N than G, and G - N must be at least half the
+		// predicted grain sigma (uniform noise of grain/1000 of the 10-bit code range: sigma = range / sqrt(12)).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock)
+		{
+			const char* const kTestName = "DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock";
+			FootageSessionEnv env;
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-a6"))
+				return;
+			const char* const kYields = "libplacebo deband: yields to VP's debander (deband_vp_exclusive)";
+			const char* const kRestored = "libplacebo deband: restored (VP's debander no longer replaces it)";
+			const char* const kBillLiveQueued = "libplacebo live profile update queued for render thread";
+			const std::vector<std::vector<BYTE>> pool = { BuildUniformLumaFrameP010(1920, 1080, 512) };
+
+			auto writeCfg = [&](const std::string& name, const char* input) {
+				SoakProfileSections sec = MakeProbeSec(input);
+				sec.base.clear();   // Bill's defaults: deband_strength auto + deband AUTO (the yield's eligibility)
+				const std::string path = env.shotsFolder->Path() + "\\" + name;
+				std::ofstream out(path, std::ios::trunc);
+				out << sec.Build("gpu", true);
+				return path;
+			};
+			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: on\n");
+			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+
+			const int kToggleFrame = 14;
+			auto options = [&](const std::string& name, const std::string& cfg) {
+				SoakLegOptions opt;
+				opt.name = name;
+				opt.plainConfig = true;
+				opt.configText = ReadFileText(cfg);
+				opt.encoding = VideoFrameEncoding::P010;
+				opt.applySnapshotBeforeBuild = true;
+				opt.totalFrames = 30;
+				opt.warmupFrames = 6;
+				opt.captureAtFrames = { 24 };
+				return opt;
+			};
+			auto findLine = [](const SoakLegResult& leg, const char* text) {
+				for (size_t i = 0; i < leg.log.size(); ++i)
+					if (leg.log[i].find(text) != std::string::npos)
+						return static_cast<long long>(i);
+				return -1LL;
+			};
+			const RectInt roi{ 480, 270, 1440, 810 };   // the picture's centre, away from every edge
+			auto sigmaOf = [&](const std::string& label, const SoakLegResult& leg) {
+				CapturedImage10 img;
+				const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[0], 1920, 1080, &img, true);
+				Assert::IsTrue(cv.valid && img.Valid(), WideOf(label + ": invalid capture").c_str());
+				const double sigma = MeasureHighPassGrainStd(img, roi).sigmaY;
+				Logger::WriteMessage((label + " sigmaY=" + std::to_string(sigma) + "\n").c_str());
+				return sigma;
+			};
+
+			const SoakLegResult legG = RunSoakLeg(options("A6-G-GrainOn", cfgGrainOn), pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-G-GrainOn", legG, 1u);
+			const SoakLegResult legN = RunSoakLeg(options("A6-N-TriggerOff", cfgOff), pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-N-TriggerOff", legN, 1u);
+			Assert::AreEqual(-1LL, findLine(legN, kYields), WideOf("negative control: no yield with deband_vp off\n" + LogTail(legN.log)).c_str());
+
+			bool toggled = false, toggleRestart = true, toggleLive = false;
+			SoakLegOptions optS = options("A6-S-LiveUnyield", cfgYield);
+			optS.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+				std::memcpy(slotBuf.data(), pool[0].data(), (std::min)(pool[0].size(), slotBuf.size()));
+				if (f == kToggleFrame)
+				{
+					ApplyConfigLiveOrAssert(*h.renderer, cfgOff, toggleRestart, toggleLive, "A6 live un-yield (deband_vp on -> off)");
+					toggled = true;
+				}
+				return FrameAction{};
+			};
+			const SoakLegResult legS = RunSoakLeg(optS, pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-S-LiveUnyield", legS, 1u);
+			Assert::IsTrue(toggled && !toggleRestart, L"the un-yield must be a live settings apply (no renderer restart)");
+			const long long yieldAt = findLine(legS, kYields);
+			const long long restoredAt = findLine(legS, kRestored);
+			Assert::IsTrue(yieldAt >= 0, WideOf("subject: the yield engaged (\"" + std::string(kYields) + "\")\n" + LogTail(legS.log)).c_str());
+			Assert::IsTrue(restoredAt > yieldAt,
+				WideOf("subject: the live un-yield restored libplacebo's deband (\"" + std::string(kRestored) + "\")\n" + LogTail(legS.log)).c_str());
+			Assert::AreEqual(-1LL, findLine(legS, kBillLiveQueued),
+				WideOf("precondition: no Bill live profile update may follow the VP-V apply (it would re-grade the grain and hide the "
+					"order)\n" + LogTail(legS.log)).c_str());
+
+			const double sigmaG = sigmaOf("A6-G", legG);
+			const double sigmaN = sigmaOf("A6-N", legN);
+			const double sigmaS = sigmaOf("A6-S", legS);
+			const double predicted = pl_deband_default_params.grain / 1000.0 * 1023.0 / std::sqrt(12.0);
+			Assert::IsTrue(sigmaG - sigmaN >= predicted / 2.0,
+				WideOf("positive control: Bill's grain must be visible on the flat picture (G=" + std::to_string(sigmaG) + " N=" +
+					std::to_string(sigmaN) + " predicted=" + std::to_string(predicted) + ")").c_str());
+			Assert::IsTrue(sigmaS <= sigmaN + (sigmaG - sigmaN) / 2.0,
+				WideOf("after the live un-yield with deband_grain off libplacebo's deband must run grain 0 (S=" + std::to_string(sigmaS) +
+					" N=" + std::to_string(sigmaN) + " G=" + std::to_string(sigmaG) +
+					"): the yield refresh ran after the deband-params grain block").c_str());
+		}
+	};
+}
+
+// soak-shader (spec D:\codex\vp-handover\p3-audit\soak-shader-spec.md 4b harness side): CPU tests of the
+// detector's counter windows. The soak legs charge postWarmupShaderCompiles with the renderer's own compile
+// counter (any duration, any log level) on top of the log scan; these prove the accumulation is exact across
+// mid-leg rebuilds and that every unmeasurable window fails closed instead of reading as zero.
+namespace SoakShaderCompileWindowTest
+{
+	inline bool FakeStatsAnswer(IVideoRenderer*, unsigned int& render, unsigned long long& ambiguous, int& objects)
+	{
+		render = 7u;
+		ambiguous = 2ull;
+		objects = 41;
+		return true;
+	}
+
+	inline bool FakeStatsRefuse(IVideoRenderer*, unsigned int& render, unsigned long long& ambiguous, int& objects)
+	{
+		render = 99u;
+		ambiguous = 99ull;
+		objects = 99;
+		return false;
+	}
+
+	inline ShaderCompileSample Sample(long long render, long long ambiguous)
+	{
+		ShaderCompileSample sample;
+		sample.valid = true;
+		sample.render = render;
+		sample.ambiguous = ambiguous;
+		sample.objects = 100 + render + ambiguous;
+		return sample;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakShaderCompileWindowTests)
+	{
+	public:
+		TEST_METHOD(DeltaFromTheMarkToTheEndIsCharged)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(12, 3), "mark");
+			window.Close(Sample(15, 4), "end");
+			Assert::IsFalse(window.broken);
+			Assert::AreEqual(3LL, window.render, L"only compiles after the mark are charged");
+			Assert::AreEqual(1LL, window.ambiguous);
+			Assert::IsFalse(window.detail.empty(), L"a charged window explains itself");
+		}
+
+		TEST_METHOD(QuietWindowChargesNothing)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(40, 0), "mark");
+			window.Close(Sample(40, 0), "end");
+			Assert::IsFalse(window.broken);
+			Assert::AreEqual(0LL, window.render);
+			Assert::AreEqual(0LL, window.ambiguous);
+		}
+
+		TEST_METHOD(RebuildSplitsTheWindowAndBothHalvesAreCharged)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(5, 0), "mark");
+			window.Close(Sample(7, 0), "rebuild");
+			window.Open(Sample(0, 0), "first frame after rebuild");   // a new instance counts from zero
+			window.Close(Sample(1, 2), "end");
+			Assert::IsFalse(window.broken, L"a rebuild with a re-opened window is measurable");
+			Assert::AreEqual(3LL, window.render, L"2 before the rebuild + 1 after it");
+			Assert::AreEqual(2LL, window.ambiguous);
+		}
+
+		TEST_METHOD(UnreadableOrBackwardCounterFailsClosed)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			{
+				ShaderCompileWindow window;
+				window.Open(ShaderCompileSample{}, "mark");
+				window.Close(Sample(0, 0), "end");
+				Assert::IsTrue(window.broken, L"no counter at the mark: fail closed");
+				Assert::IsFalse(window.detail.empty());
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(3, 0), "mark");
+				window.Close(ShaderCompileSample{}, "end");
+				Assert::IsTrue(window.broken, L"no counter at the end: fail closed");
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(9, 1), "mark");
+				window.Close(Sample(2, 1), "end");
+				Assert::IsTrue(window.broken, L"a counter that went backwards (an unnoticed reset) is not a zero");
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(9, 4), "mark");
+				window.Close(Sample(9, 0), "end");
+				Assert::IsTrue(window.broken, L"an ambiguous counter that went backwards fails closed too");
+			}
+		}
+
+		TEST_METHOD(ReadShaderCompileStatsMapsAnswerAndRefusal)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			int anchor = 0;
+			IVideoRenderer* fake = reinterpret_cast<IVideoRenderer*>(&anchor);   // never dereferenced by the fakes
+			const ShaderCompileSample answered = ReadShaderCompileStats(&FakeStatsAnswer, fake);
+			Assert::IsTrue(answered.valid);
+			Assert::AreEqual(7LL, answered.render);
+			Assert::AreEqual(2LL, answered.ambiguous);
+			Assert::AreEqual(41LL, answered.objects);
+			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsRefuse, fake).valid, L"a refusing renderer is not a zero");
+			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsAnswer, nullptr).valid, L"no renderer is not a zero");
+			Assert::IsFalse(SampleShaderCompiles(nullptr).valid, L"the real export path: no renderer, no sample");
+		}
+	};
+}
+
+// soak-shader B1 (spec 5c "B1 outcome"): the soak's error scanner fails on every libplacebo error, with ONE
+// documented exception (libplacebo 7.360.1's PRE_OUTPUT-bug line, exactly, after the repair is active).
+namespace SoakLibplaceboErrorScanTest
+{
+	const char* const kRepairLine = "P 4502 | libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=2)";
+	const char* const kKnownBugLine = "P 4621 | libplacebo [error]: Attempted to modify an immutable shader!";
+
+	inline SoakLegResult Scan(const std::vector<std::string>& log)
+	{
+		SoakLegResult res;
+		const std::vector<std::chrono::steady_clock::time_point> noTimes;
+		ParseLogDiagnostics(log, noTimes, 0, res);
+		return res;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakLibplaceboErrorScanTests)
+	{
+	public:
+		TEST_METHOD(KnownPreOutputBugLineIsAcceptedOnlyWithTheRepairActive)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult withRepair = Scan({ kRepairLine, kKnownBugLine, kKnownBugLine });
+			Assert::AreEqual(0, withRepair.logErrorsOrNans, L"the documented 7.360.1 symptom is accepted with the repair active");
+			Assert::AreEqual(2, withRepair.allowedKnownPreOutputErrors, L"and counted, not ignored");
+
+			// Negative control: the same message in a leg where the repair never became active fails.
+			const SoakLegResult withoutRepair = Scan({ kKnownBugLine });
+			Assert::AreEqual(1, withoutRepair.logErrorsOrNans, L"without an active repair the message is a real error");
+			Assert::AreEqual(0, withoutRepair.allowedKnownPreOutputErrors);
+			Assert::IsFalse(withoutRepair.errorDetail.empty(), L"the failing line is reported");
+		}
+
+		TEST_METHOD(KnownBugLineBeforeTheRepairBecomesActiveFails)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kKnownBugLine, kRepairLine, kKnownBugLine });
+			Assert::AreEqual(1, res.logErrorsOrNans, L"only lines after the repair-active line are accepted");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(AnyOtherLibplaceboErrorFailsEvenWithTheRepairActive)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const std::vector<std::string> others = {
+				"P 5000 | libplacebo [error]: Failed creating render pass for dispatch",
+				"P 5001 | libplacebo [error]: Attempted to modify an immutable shader! (and something else)",
+				"P 5002 | libplacebo [error]: attempted to modify an immutable shader!",
+				"P 5003 | libplacebo [fatal]: Attempted to modify an immutable shader!",
+			};
+			for (const std::string& other : others)
+			{
+				const SoakLegResult res = Scan({ kRepairLine, other });
+				Assert::AreEqual(1, res.logErrorsOrNans, WideOf("must fail: " + other).c_str());
+				Assert::AreEqual(0, res.allowedKnownPreOutputErrors, WideOf("not the documented entry: " + other).c_str());
+			}
+		}
+
+		TEST_METHOD(TrailingCarriageReturnStillMatchesTheExactEntry)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kRepairLine, std::string(kKnownBugLine) + "\r" });
+			Assert::AreEqual(0, res.logErrorsOrNans);
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(LegWithoutLibplaceboErrorsIsClean)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kRepairLine, "P 4700 | libplacebo [warn]: something harmless" });
+			Assert::AreEqual(0, res.logErrorsOrNans, L"warnings are not errors for this scanner");
+			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+	};
+}
+
+// soak-shader: SoakLegOptions::expectShaderCounter (integrator ruling). VP-V legs fail closed on an unmeasurable
+// counter; Original-pathway legs expect it inactive and check that as a positive control.
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakShaderCounterExpectationTests)
+	{
+	public:
+		TEST_METHOD(VpvLegChargesGrowthAndFailsClosedWhenUnmeasurable)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			std::string why;
+			ShaderCompileWindow quiet;
+			quiet.Open(Sample(4, 0), "mark");
+			quiet.Close(Sample(4, 0), "end");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(quiet, true, false, why));
+			Assert::IsTrue(why.empty());
+
+			ShaderCompileWindow grew;
+			grew.Open(Sample(4, 1), "mark");
+			grew.Close(Sample(6, 3), "end");
+			Assert::AreEqual(4LL, ChargeShaderCompileWindow(grew, true, false, why), L"render + ambiguous are charged");
+			Assert::AreEqual(2LL, ChargeShaderCompileWindow(grew, true, true, why), L"a worker-warm-up leg is charged render only");
+
+			ShaderCompileWindow unreadable;
+			unreadable.Open(ShaderCompileSample{}, "mark");
+			Assert::AreEqual(1LL, ChargeShaderCompileWindow(unreadable, true, false, why), L"VP-V leg: unreadable fails closed");
+			Assert::IsFalse(why.empty());
+		}
+
+		TEST_METHOD(OriginalLegAcceptsAnInactiveCounterAndRejectsGrowth)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			std::string why;
+			ShaderCompileWindow unreadable;
+			unreadable.Open(ShaderCompileSample{}, "mark");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(unreadable, false, false, why), L"Original: an unreadable counter is inactive");
+			Assert::IsTrue(why.empty());
+
+			ShaderCompileWindow zero;
+			zero.Open(Sample(0, 0), "mark");
+			zero.Close(Sample(0, 0), "end");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(zero, false, false, why), L"Original: a readable counter without growth passes");
+
+			// Positive control: a counter that DOES count on an Original leg is not "inactive".
+			ShaderCompileWindow active;
+			active.Open(Sample(2, 0), "mark");
+			active.Close(Sample(3, 1), "end");
+			Assert::AreEqual(2LL, ChargeShaderCompileWindow(active, false, false, why), L"Original: growth is charged");
+			Assert::IsFalse(why.empty());
+
+			ShaderCompileWindow backwards;
+			backwards.Open(Sample(5, 0), "mark");
+			backwards.Close(Sample(1, 0), "end");
+			Assert::IsTrue(backwards.wentBackwards);
+			Assert::AreEqual(1LL, ChargeShaderCompileWindow(backwards, false, false, why), L"a backward counter always fails");
+		}
+	};
+}
+
+// soak-shader train-2 review S1 (spec 5d): the known-bug allowance is per renderer and per active repair. A new
+// renderer (its creation line) or a disabled repair ends it; a disabled repair fails the leg itself; accepted
+// lines are bounded by the leg's render attempts. Same scanner, negative controls next to the positive one.
+namespace SoakLibplaceboErrorScanS1Test
+{
+	const char* const kCreated = "W 57 | VP build identity: module=renderer commit=x branch=y dirty=0 build=z vpv_commit=a vpv_build_id=b";
+	const char* const kDisabled =
+		"P 5100 | libplacebo output encoding repair was disabled by libplacebo (the hook failed); the output encoding is not applied";
+
+	inline SoakLegResult ScanWith(const std::vector<std::string>& log, long long renderAttempts)
+	{
+		SoakLegResult res;
+		res.renderAttempts = renderAttempts;
+		const std::vector<std::chrono::steady_clock::time_point> noTimes;
+		ParseLogDiagnostics(log, noTimes, 0, res);
+		return res;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakLibplaceboErrorScanS1Tests)
+	{
+	public:
+		TEST_METHOD(RendererCreationEndsTheAllowance)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult res = ScanWith({ kRepairLine, kCreated, kKnownBugLine }, -1);
+			Assert::AreEqual(1, res.logErrorsOrNans, L"a new renderer has not activated the repair: the known line fails");
+			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(NewRendererThatActivatesTheRepairIsAcceptedAgain)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult res = ScanWith({ kRepairLine, kCreated, kRepairLine, kKnownBugLine }, -1);
+			Assert::AreEqual(0, res.logErrorsOrNans, L"positive control: the new renderer's own active repair re-allows it");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(DisabledRepairFailsAndEndsTheAllowance)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult disabledOnly = ScanWith({ kRepairLine, kDisabled }, -1);
+			Assert::AreEqual(1, disabledOnly.logErrorsOrNans, L"the disabled-repair line itself fails the leg");
+			const SoakLegResult res = ScanWith({ kRepairLine, kKnownBugLine, kDisabled, kKnownBugLine }, -1);
+			Assert::AreEqual(2, res.logErrorsOrNans, L"the disabled line fails, and so does the known line after it");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors, L"only the line before the disable was accepted");
+		}
+
+		TEST_METHOD(AcceptedLinesAreBoundedByRenderAttempts)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const long long attempts = 10;
+			const long long limit = LibplaceboErrorScan::kKnownBugPerFrame * (attempts + LibplaceboErrorScan::kRenderAttemptSlack);
+			std::vector<std::string> atLimit = { kRepairLine };
+			for (long long i = 0; i < limit; ++i)
+				atLimit.push_back(kKnownBugLine);
+			const SoakLegResult within = ScanWith(atLimit, attempts);
+			Assert::AreEqual(0, within.logErrorsOrNans, L"up to the per-frame bound the known lines are accepted");
+			Assert::AreEqual(static_cast<int>(limit), within.allowedKnownPreOutputErrors);
+
+			std::vector<std::string> over = atLimit;
+			over.push_back(kKnownBugLine);
+			const SoakLegResult beyond = ScanWith(over, attempts);
+			Assert::AreEqual(1, beyond.logErrorsOrNans, L"more than the renders can produce is not the known bug");
+			Assert::IsFalse(beyond.errorDetail.empty());
+
+			const SoakLegResult unknown = ScanWith(over, -1);
+			Assert::AreEqual(0, unknown.logErrorsOrNans, L"no render count: no bound (the other rules still apply)");
 		}
 	};
 }

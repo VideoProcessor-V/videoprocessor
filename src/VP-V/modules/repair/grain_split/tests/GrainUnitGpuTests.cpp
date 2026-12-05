@@ -139,6 +139,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		VariantRig(pl_gpu gpu, int w, int h) : device(gpu)
 		{
 			memo.SetHost(this);
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: the constructing thread renders (undeclared = none)
 			memo.SetGpuDispatcherPresent(true);
 			memo.SetGpuBudget(true, uint64_t(1) << 32);
 			memo.SetGpuDevice(&device);

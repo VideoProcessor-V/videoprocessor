@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "DynamicDriveHost.h"
 
@@ -1010,6 +1012,12 @@ namespace LedDrive
 			snprintf(panText, sizeof(panText), ", pan damping %.2f", panDamp);
 			out += panText;
 		}
+		const std::string restoreStatus = led->RestoreStatus();
+		if (!restoreStatus.empty())
+			out += ", " + restoreStatus;
+		const unsigned long long cntrLate = led->CntrPrepositionLate();
+		if (cntrLate > 0)
+			out += ", CNTR pre-position late: " + std::to_string(cntrLate);
 		const unsigned long long p11Fb = led->P11LookaheadFallbacks();
 		if (p11Fb > 0)
 		{

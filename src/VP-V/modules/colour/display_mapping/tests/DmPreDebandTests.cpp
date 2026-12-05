@@ -533,6 +533,9 @@ namespace VideoProcessorTest
 			base.bitrateQuality = 0.4;
 
 			// Case 1: tap absent -> inactive, visible fallback mentioning tap / no private decode.
+			// SW-REPAIR DB-11: tapAvailable is only "source colour depth >= 12" at its one writer (CoreSegments.inl), so the
+			// text now says what is checked; the exact pinned reason / status replace the loose "tap" / "no private decode"
+			// search (the old "D5 12-bit tap absent (no private decode)" text matched it). RED at e25669215 (old text).
 			{
 				DmPreDeband::Inputs in = base;
 				in.tapAvailable = false;
@@ -542,11 +545,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(d.fallbackEngaged, L"absent tap must engage visible fallback");
 				Assert::IsFalse(d.reason.empty(), L"absent tap must carry explicit reason");
 				Assert::IsTrue(StartsWith(d.status, "DV deband: off ("), L"unified off status prefix");
-				const std::string lowerStatus = ToLowerAscii(d.status);
-				Assert::IsTrue(
-					lowerStatus.find("tap") != std::string::npos ||
-					lowerStatus.find("no private decode") != std::string::npos,
-					L"absent tap status must visibly mention tap / no private decode");
+				Assert::AreEqual(std::string("source depth below 12 bits (no 12-bit decode tap)"), d.reason,
+					L"DB-11: the reason names the depth check");
+				Assert::AreEqual(std::string("DV deband: off (source depth below 12 bits; no 12-bit decode tap)"), d.status,
+					L"DB-11: the status names the depth check");
 			}
 
 			// Case 2: tap present, P14 quality absent -> inactive, visible fallback mentioning P14.
@@ -573,6 +575,9 @@ namespace VideoProcessorTest
 				Assert::IsFalse(d.active);
 				Assert::IsTrue(d.fallbackEngaged);
 				Assert::IsTrue(StartsWith(d.status, "DV deband: off ("));
+				// DB-11: the depth check comes first (Decide), so both-absent shows the depth text.
+				Assert::AreEqual(std::string("DV deband: off (source depth below 12 bits; no 12-bit decode tap)"), d.status,
+					L"DB-11: both absent shows the depth text first");
 			}
 
 			// Mandatory in-test negative control: exact same inputs with BOTH tapAvailable=true and
@@ -588,6 +593,49 @@ namespace VideoProcessorTest
 				Assert::AreEqual(d.thresholdCodes / kCode12Max, d.thresholdNorm, 1e-12);
 				Assert::IsFalse(StartsWith(d.status, "DV deband: off ("));
 			}
+		}
+
+		// SW-REPAIR DB-11 (lows-repair-colour-plan.md s4): the status of a 10-bit vs a 12-bit DV source. The one writer of
+		// Inputs::tapAvailable (CoreSegments.inl, DmPreDeband inputs) sets it from the picture's colour depth >= 12 and a
+		// present plane only, so "D5 12-bit tap absent (no private decode)" claimed a check that is not made. The pinned texts
+		// say what is checked. The 10-bit row is the input that writer produces for a 10-bit source (tapAvailable false);
+		// the 12-bit rows are what it produces for a 12-bit source (tapAvailable true).
+		// RED at e25669215: the 10-bit status is the old "D5 12-bit tap absent; no private decode" text.
+		// Negative control: a 12-bit source never shows the depth text: active with P14, the P14 reason without it.
+		TEST_METHOD(TenBitSourceShowsTheDepthStatusAndTwelveBitNeverDoes)
+		{
+			DmPreDeband::Inputs base;
+			base.dolbyVisionPicture = true;
+			base.slotRuns = true;
+			base.originalPathway = false;
+			base.mode = "auto";
+			base.qualityAvailable = true;
+			base.effectiveBits = 8.0;
+			base.bitrateQuality = 0.4;
+			const std::string depthReason = "source depth below 12 bits (no 12-bit decode tap)";
+			const std::string depthStatus = "DV deband: off (source depth below 12 bits; no 12-bit decode tap)";
+
+			DmPreDeband::Inputs tenBit = base;
+			tenBit.tapAvailable = false;   // 10-bit source: colour depth 10 < 12 at the writer
+			const DmPreDeband::Decision d10 = DmPreDeband::Decide(tenBit);
+			Assert::IsFalse(d10.active, L"DB-11: a 10-bit source does not run the 12-bit pre-deband");
+			Assert::IsTrue(d10.fallbackEngaged, L"DB-11: the 10-bit downgrade stays visible (fallback engaged)");
+			Assert::AreEqual(depthReason, d10.reason, L"DB-11: 10-bit reason names the depth check");
+			Assert::AreEqual(depthStatus, d10.status, L"DB-11: 10-bit status names the depth check");
+
+			DmPreDeband::Inputs twelveBit = base;
+			twelveBit.tapAvailable = true;   // 12-bit source: colour depth 12 >= 12 at the writer
+			const DmPreDeband::Decision d12 = DmPreDeband::Decide(twelveBit);
+			Assert::IsTrue(d12.active, L"control: a 12-bit source with P14 quality activates");
+			Assert::IsTrue(StartsWith(d12.status, "DV deband: active ("), L"control: 12-bit active status");
+			Assert::IsTrue(d12.status.find("below 12 bits") == std::string::npos, L"control: 12-bit never shows the depth text");
+
+			DmPreDeband::Inputs twelveNoP14 = twelveBit;
+			twelveNoP14.qualityAvailable = false;
+			const DmPreDeband::Decision d12q = DmPreDeband::Decide(twelveNoP14);
+			Assert::IsTrue(d12q.fallbackEngaged, L"control: 12-bit without P14 is a visible fallback");
+			Assert::IsTrue(d12q.reason != depthReason && d12q.status != depthStatus,
+				L"control: 12-bit without P14 shows the P14 reason, not the depth text");
 		}
 
 		TEST_METHOD(TapLawRoundTripsAll4096TwelveBitCodes)
@@ -623,6 +671,203 @@ namespace VideoProcessorTest
 				L"Negative control: 10-bit truncation loses exactly 3072 of 4096 twelve-bit codes");
 		}
 	};
+
+	// P-REPAIR R-E5 (prepair-spec.md E5): helpers for the banded BTB / WTW staircase hardening tests below.
+	namespace
+	{
+		// SW-COLOUR S05 N12: the achromatic-neutral bound of the 4096-code ramp
+		// (TwelveBitMonotonic4096CodeRampAtPreOutputWithFloat32Fbo), derived PER CODE instead of one flat bound.
+		// - The hook's fp32 arithmetic (identical on both lanes: the same DV trims.glsl): dv_lms / dv_ilms with
+		//   ||dv_ilms||_inf = 6.0145 plus the PQ pow ULP -> <= 5e-5 between two channels (the Beta lane's derivation,
+		//   P7-04 05-#7b, unchanged).
+		// - The FBO storage: rgba32f (Beta, PL_RENDER_PARAMS_*FBO_FLOAT32): one binary32 ULP(v) <= 2^-24 for v < 1, inside
+		//   the fp32 term above, so the Beta bound stays 5e-5. rgba16f (standard libplacebo-360): two channels of a
+		//   neutral pixel round to the same or to adjacent binary16 values: <= 1 binary16 ULP(v), v the larger channel.
+		//   The hook is a near-identity on neutral pixels (neutral trims, identity tone curve), so its output lands back
+		//   on those grid values and the output FBO's rounding adds no further step.
+		// The old standard-lane bound, (1/2048) + 1e-4, used the binary16 ULP of [0.5, 1) for every code: about 9x the
+		// derived bound at low codes, loose enough to pass a whole 12-bit code (1/4095 = 2.44e-4) of chroma there.
+		inline float Binary16Ulp(float v)
+		{
+			const float a = std::fabs(v);
+			if (a < 6.103515625e-05f)   // below the smallest binary16 normal (2^-14): the subnormal spacing 2^-24
+				return 5.9604644775390625e-08f;
+			int e = 0;
+			(void)std::frexp(a, &e);    // a = m 2^e, m in [0.5, 1): floor(log2 a) = e - 1, ULP = 2^(e - 1 - 10)
+			return std::ldexp(1.0f, e - 11);
+		}
+
+		inline float RampNeutralBound(float v)
+		{
+			constexpr float kFp32HookError = 5e-5f;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			(void)v;
+			return kFp32HookError;
+#else
+			return Binary16Ulp(v) + kFp32HookError;
+#endif
+		}
+
+		// The shader's 4-tap ring of pixel (px, py) (vp_dm_pre_deband.glsl hook(): the VpDebander hash), in pixel units.
+		struct RingTaps
+		{
+			double x[4] = {};
+			double y[4] = {};
+		};
+
+		inline RingTaps RingTapsAt(int px, int py, double radius)
+		{
+			uint32_t h = static_cast<uint32_t>(px) * 1973u + static_cast<uint32_t>(py) * 9277u + 26699u;
+			h = (h ^ (h >> 13u)) * 1540483477u;
+			h ^= h >> 15u;
+			const double r1 = static_cast<double>(h & 65535u) / 65535.0;
+			const double r2 = static_cast<double>(h >> 16u) / 65535.0;
+			const double d = 1.0 + (radius - 1.0) * r1;
+			const double ox = std::cos(r2 * 6.28318530718) * d;
+			const double oy = std::sin(r2 * 6.28318530718) * d;
+			const double cx = px + 0.5;
+			const double cy = py + 0.5;
+			RingTaps t;
+			t.x[0] = cx + ox;
+			t.y[0] = cy + oy;
+			t.x[1] = cx - ox;
+			t.y[1] = cy - oy;
+			t.x[2] = cx - oy;
+			t.y[2] = cy + ox;
+			t.x[3] = cx + oy;
+			t.y[3] = cy - ox;
+			return t;
+		}
+
+		// [lo, hi] of the input values the output of pixel (x, y) may legally take: the pixel itself and the bilinear footprint of
+		// each ring tap, widened by one texel on every side (a half-texel convention or fp32 tap position cannot fall outside it).
+		// mix(I_c, I_avg, w) with w in [0, 1] and I_avg a mean of bilinear samples lies inside this range: no clip, no overshoot.
+		inline void RingBounds(const std::vector<double>& plate, int w, int h, int x, int y, double radius, double& lo, double& hi)
+		{
+			lo = plate[static_cast<size_t>(y) * w + x];
+			hi = lo;
+			const RingTaps t = RingTapsAt(x, y, radius);
+			for (int k = 0; k < 4; ++k)
+			{
+				const int ix = static_cast<int>(std::floor(t.x[k] - 0.5));
+				const int iy = static_cast<int>(std::floor(t.y[k] - 0.5));
+				for (int j = iy - 1; j <= iy + 2; ++j)
+					for (int i = ix - 1; i <= ix + 2; ++i)
+					{
+						const double v = plate[static_cast<size_t>((std::max)(0, (std::min)(h - 1, j))) * w + (std::max)(0, (std::min)(w - 1, i))];
+						lo = (std::min)(lo, v);
+						hi = (std::max)(hi, v);
+					}
+			}
+		}
+
+		// The I value of an output pixel: channel 0 in ICtCp mode; R for the grey RGB plates (R = G = B = I there, since the L and M
+		// rows of BT.2100's RGB -> LMS each sum to 1 and Ct = Cp = 0 for grey).
+		struct StaircaseCheck
+		{
+			int outside = 0;      // outputs outside their ring neighbourhood (clip or overshoot)
+			int changed = 0;      // outputs moved by more than the tolerance (the deband acted)
+			int pinned = 0;       // outputs exactly at `pin` whose input was not
+			int pinnedAlone = 0;  // ... and whose neighbourhood does not straddle the pin (a clip, never an average)
+			int pixels = 0;
+			double minOut = 1e9, maxOut = -1e9;
+			double worstOutside = 0.0;
+		};
+
+		inline StaircaseCheck CheckStaircase(const std::vector<double>& plate, const std::vector<float>& out, int w, int h, int y0, int y1,
+			double radius, double tol, double pin)
+		{
+			StaircaseCheck c;
+			for (int y = y0; y < y1; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * w + x;
+					const double v = out[i * 4u];
+					double lo = 0.0, hi = 0.0;
+					RingBounds(plate, w, h, x, y, radius, lo, hi);
+					const double miss = (std::max)(lo - v, v - hi);
+					if (miss > tol)
+					{
+						++c.outside;
+						c.worstOutside = (std::max)(c.worstOutside, miss);
+					}
+					c.changed += std::fabs(v - plate[i]) > tol ? 1 : 0;
+					if (out[i * 4u] == static_cast<float>(pin) && plate[i] != pin)
+					{
+						++c.pinned;
+						c.pinnedAlone += (lo < pin && pin < hi) ? 0 : 1;
+					}
+					c.minOut = (std::min)(c.minOut, v);
+					c.maxOut = (std::max)(c.maxOut, v);
+					++c.pixels;
+				}
+			return c;
+		}
+
+		// An RGBA plate from per-pixel I: (I, 0, 0, 1) in ICtCp mode, (I, I, I, 1) in RGB mode.
+		inline std::vector<float> PlateRgba(const std::vector<double>& plate, bool ictcp)
+		{
+			std::vector<float> rgba(plate.size() * 4u, 1.0f);
+			for (size_t i = 0; i < plate.size(); ++i)
+			{
+				const float v = static_cast<float>(plate[i]);
+				rgba[i * 4u + 0] = v;
+				rgba[i * 4u + 1] = ictcp ? 0.0f : v;
+				rgba[i * 4u + 2] = ictcp ? 0.0f : v;
+			}
+			return rgba;
+		}
+
+		// The same plate and hook rendered into an RGBA16 UNORM target ([0, 1] storage): channel 0 as float.
+		inline std::vector<float> RenderUnorm16WithHook(TargetLutGpuFixture& fixture, int width, int height, const std::vector<float>& rgbaIn,
+			const pl_hook* hook)
+		{
+			pl_gpu gpu = fixture.Gpu();
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<enum pl_fmt_caps>(
+				PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			const pl_fmt fmtUnorm16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, static_cast<enum pl_fmt_caps>(
+				PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsTrue(fmt32 != nullptr && fmtUnorm16 != nullptr, L"RGBA32F source and RGBA16 UNORM target formats");
+			ScopedTex src{ gpu, nullptr };
+			pl_tex_params sp{};
+			sp.w = width;
+			sp.h = height;
+			sp.format = fmt32;
+			sp.sampleable = true;
+			sp.initial_data = rgbaIn.data();
+			src.tex = pl_tex_create(gpu, &sp);
+			ScopedTex dst{ gpu, nullptr };
+			pl_tex_params dp{};
+			dp.w = width;
+			dp.h = height;
+			dp.format = fmtUnorm16;
+			dp.renderable = true;
+			dp.host_readable = true;
+			dst.tex = pl_tex_create(gpu, &dp);
+			Assert::IsTrue(src.tex != nullptr && dst.tex != nullptr, L"UNORM control textures");
+			pl_frame image = MakeFloatRgbFrame(src.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			pl_frame out = MakeFloatRgbFrame(dst.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			pl_render_params params = pl_render_fast_params;
+			params.dither_params = nullptr;
+			params.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			params.fbo_float32 = true;
+#endif
+			params.hooks = &hook;
+			params.num_hooks = 1;
+			Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params), L"UNORM control render");
+			pl_gpu_finish(gpu);
+			std::vector<uint16_t> raw(rgbaIn.size(), 0u);
+			pl_tex_transfer_params dl{};
+			dl.tex = dst.tex;
+			dl.ptr = raw.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl), L"UNORM control download");
+			std::vector<float> outF(rgbaIn.size(), 0.0f);
+			for (size_t i = 0; i < raw.size(); ++i)
+				outF[i] = static_cast<float>(raw[i]) / 65535.0f;
+			return outF;
+		}
+	}
 
 	// =========================================================================
 	// WARP GPU tests (CF-DV P5 shader invariants + CF-DV P6 4096-code ramp row)
@@ -740,13 +985,10 @@ namespace VideoProcessorTest
 
 				// P7-04 (05-#7b): derived achromatic neutral bound across the 4096-code ramp:
 				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 5e-5f.
-				// - Standard libplacebo-360 (rgba16f intermediate FBO): 1 binary16 ULP in [0.5, 1.0) (2^-11 = 1/2048)
-				//   + fp32 transcendental margin (1e-4f) -> (1.0f / 2048.0f) + 1e-4f = 5.88e-4f.
-#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-				constexpr float kNeutralBound = 5e-5f;
-#else
-				constexpr float kNeutralBound = (1.0f / 2048.0f) + 1e-4f;
-#endif
+				// - Standard libplacebo-360 (rgba16f intermediate FBO): was 1 binary16 ULP in [0.5, 1.0) (2^-11 = 1/2048)
+				//   + fp32 transcendental margin (1e-4f) -> (1.0f / 2048.0f) + 1e-4f = 5.88e-4f for every code.
+				// SW-COLOUR S05 N12: per code now, RampNeutralBound(v) = binary16 ULP(v) + the 5e-5 fp32 hook error on the
+				// standard lane (the Beta lane is unchanged at 5e-5); derivation at RampNeutralBound.
 				std::vector<float> row(kWidth, 0.0f);
 				const size_t rowOffset = static_cast<size_t>(2) * kWidth * 4u;
 				for (int c = 0; c < kWidth; ++c)
@@ -754,6 +996,9 @@ namespace VideoProcessorTest
 					const size_t idx = rowOffset + static_cast<size_t>(c) * 4u;
 					const float dRg = std::fabs(dlBuf[idx + 0] - dlBuf[idx + 1]);
 					const float dGb = std::fabs(dlBuf[idx + 1] - dlBuf[idx + 2]);
+					const float largest = (std::max)((std::max)(std::fabs(dlBuf[idx + 0]), std::fabs(dlBuf[idx + 1])),
+						std::fabs(dlBuf[idx + 2]));
+					const float kNeutralBound = RampNeutralBound(largest);
 					Assert::IsTrue(dRg < kNeutralBound && dGb < kNeutralBound,
 						(L"4096-code ramp drifted off achromatic neutral beyond derived FBO bound at c=" +
 							std::to_wstring(c) + L" dRG=" + std::to_wstring(dRg) + L" dGB=" + std::to_wstring(dGb)).c_str());
@@ -831,6 +1076,71 @@ namespace VideoProcessorTest
 					Assert::IsTrue(gpuDriftRg >= kNeutralBound,
 						(L"GPU negative control: +4*kNeutralBound green input perturbation must exceed neutral bound, got dRG=" +
 							std::to_wstring(gpuDriftRg)).c_str());
+				}
+
+				// SW-COLOUR S05 N12 negative control: ONE 12-bit code of green (1/4095 = 2.44e-4) at a LOW code must fail the
+				// per-code neutral bound. Code 120 (v = 0.0293, ~0.02 nits, above the 0.005-nit black of both ends, so the
+				// 1000 -> 1000 mapping is the identity there): RampNeutralBound(v) = 2^-16 + 5e-5 = 6.5e-5 on the standard
+				// lane, 5e-5 on Beta. The pipeline passes the green offset with derivative 1 (Pass A premise), so the
+				// observed dRG >= 2.44e-4 - (the pixel's own neutral error <= bound) > bound whenever 2.44e-4 > 2 x bound
+				// (1.3e-4 standard, 1e-4 Beta): the perturbation must be caught. The old standard-lane flat bound
+				// (1/2048 + 1e-4 = 5.88e-4) was above 2.44e-4: it could not see this.
+				{
+					constexpr int kLowCode = 120;
+					const float oneCode = static_cast<float>(1.0 / kCode12Max);
+					const float lowV = static_cast<float>(kLowCode / kCode12Max);
+					Assert::IsTrue(oneCode > 2.0f * RampNeutralBound(lowV + oneCode),
+						L"derivation premise: one 12-bit code exceeds twice the per-code bound at the low code");
+					std::vector<float> perturbedRamp = rampRgba;
+					for (int y = 0; y < kHeight; ++y)
+					{
+						const size_t idx = (static_cast<size_t>(y) * kWidth + static_cast<size_t>(kLowCode)) * 4u;
+						perturbedRamp[idx + 1] += oneCode;
+					}
+					ScopedTex srcLow{ gpu, nullptr };
+					pl_tex_params spL = sp;
+					spL.initial_data = perturbedRamp.data();
+					srcLow.tex = pl_tex_create(gpu, &spL);
+					Assert::IsNotNull(srcLow.tex, L"Failed to create the low-code perturbed ramp texture");
+					BindNeutralDvTrims(trimsHook.hook, 1000.0);
+					pl_frame imgL = MakeFloatRgbFrame(srcLow.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+					imgL.color.hdr.min_luma = 0.005f;
+					imgL.color.hdr.max_luma = 1000.0f;
+					imgL.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(1000.0));
+					imgL.color.hdr.avg_pq_y = 0.0f;
+					pl_frame outL = MakeFloatRgbFrame(dst32.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+					outL.color.hdr.min_luma = 0.005f;
+					outL.color.hdr.max_luma = 1000.0f;
+					pl_color_map_params cmapL = pl_color_map_default_params;
+					cmapL.tone_mapping_function = &DvDolbyStyle::Function();
+					cmapL.contrast_recovery = 0.0f;
+					pl_render_params paramsL = pl_render_fast_params;
+					paramsL.color_map_params = &cmapL;
+					paramsL.peak_detect_params = nullptr;
+					paramsL.dither_params = nullptr;
+					paramsL.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					paramsL.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+					paramsL.output_fbo_float32 = true;
+#endif
+					paramsL.hooks = &trimsHook.hook;
+					paramsL.num_hooks = 1;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &imgL, &outL, &paramsL),
+						L"Low-code negative control GPU render failed");
+					pl_gpu_finish(gpu);
+					std::vector<float> dlL(perturbedRamp.size(), 0.0f);
+					pl_tex_transfer_params dlReqL{};
+					dlReqL.tex = dst32.tex;
+					dlReqL.ptr = dlL.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dlReqL), L"Low-code negative control GPU download failed");
+					const size_t lowIdx = (static_cast<size_t>(2) * kWidth + static_cast<size_t>(kLowCode)) * 4u;
+					const float lowDriftRg = std::fabs(dlL[lowIdx + 0] - dlL[lowIdx + 1]);
+					const float lowLargest = (std::max)((std::max)(dlL[lowIdx + 0], dlL[lowIdx + 1]), dlL[lowIdx + 2]);
+					Assert::IsTrue(lowDriftRg >= RampNeutralBound(lowLargest),
+						(L"S05 N12 negative control: one 12-bit green code at code 120 must exceed the per-code neutral bound, got dRG=" +
+							std::to_wstring(lowDriftRg) + L" bound=" + std::to_wstring(RampNeutralBound(lowLargest))).c_str());
 				}
 
 				int advancingSteps = 0;
@@ -1386,8 +1696,14 @@ namespace VideoProcessorTest
 			AssertAllRgbFinite(unprotectedOut, L"Grain guard disabled negative control");
 			const double unprotectedRetention = interiorGrainRms(unprotectedOut) / inputRms;
 
-			Assert::IsTrue(guardedRetention >= 0.90 && guardedRetention <= 1.05,
-				(L"Grain guard must retain >= 0.90 of input grain RMS (guarded=" +
+			// DB-9 (P-REPAIR): the bar follows the guard's physics instead of 0.90. This guard is spatial (not a split): it vetoes
+			// extrema and non-monotone pixels and still averages a pixel that is monotone along BOTH axes - for i.i.d. grain
+			// P = (1/3)^2 = 1/9 of the pixels, each replaced by a 4-tap mean (variance / 4) - so the expected retention is
+			// sqrt(1 - (1/9)(3/4)) = 0.957. The interior holds 96 x 96 = 9216 px: the RMS ratio's sampling sigma is about
+			// 1 / sqrt(2 x 9216) = 0.0074, so the lower bar is 0.957 - 3 sigma = 0.935 -> 0.93 (the private split's 0.95 is
+			// not reachable by a spatial guard on i.i.d. grain). Upper bar unchanged: the debander adds no grain.
+			Assert::IsTrue(guardedRetention >= 0.93 && guardedRetention <= 1.05,
+				(L"Grain guard must retain >= 0.93 of input grain RMS (guarded=" +
 					std::to_wstring(guardedRetention) + L", unprotected=" +
 					std::to_wstring(unprotectedRetention) + L")").c_str());
 			Assert::IsTrue(unprotectedRetention < 0.75,
@@ -1646,6 +1962,147 @@ namespace VideoProcessorTest
 
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(cleanLog, "PreDebandPreservesBtbAndWtwWithoutClipping");
+		}
+
+		// P-REPAIR R-E5-a (prepair-spec.md E5: there is no clamp and none may be added; owner: BTB/WTW preserved in all cases).
+		// The existing BTB/WTW test uses FLAT bands, where I_avg == I_c makes preservation trivial. Here the deband must act:
+		// banded staircases (1/64 steps, 16 px stairs) wholly below black (-6/64 .. -2/64) and wholly above white (66/64 .. 70/64),
+		// threshold 3 steps (so a one-step neighbour mean is fully blended: w = 1 below 0.6 thr), radius 8, grain guard on (a
+		// monotone staircase is neither an extremum nor non-monotone, so the guard leaves it to the deband), ICtCp and RGB-PQ input.
+		// Asserted per pixel: the output lies within [min, max] of its 4-tap ring neighbourhood input (RingBounds) up to 1e-3
+		// (one binary16 ULP in [1, 2): an rgba16f intermediate FBO; 1/16 of a step); the deband changed > 10 % of each patch;
+		// min(output) < 0 on the BTB patch and max(output) > 1 on the WTW patch. Negative controls on the same plate: the output
+		// clamped to [0, 1] on the CPU fails the neighbourhood check, and the plate rendered into an RGBA16 UNORM target clips.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PreDebandKeepsBandedBtbWtwStaircasesInsideTheRingNeighbourhood)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PreDebandKeepsBandedBtbWtwStaircasesInsideTheRingNeighbourhood)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP GPU fixture");
+			std::string cleanLog;
+			ScopedLogCapture logGuard(fixture, cleanLog);
+			ScopedHook debandHook;
+			LoadBundledHook(fixture, "vp_dm_pre_deband.glsl", PL_HOOK_RGB, debandHook);
+
+			constexpr int kW = 80;          // 5 stairs of 16 px
+			constexpr int kH = 64;          // BTB staircase in rows [0, 32), WTW staircase in rows [32, 64)
+			constexpr int kStairPx = 16;
+			constexpr double kStep = 1.0 / 64.0;
+			constexpr double kThrNorm = 3.0 * kStep;
+			constexpr double kRadius = 8.0;
+			constexpr double kTol = 1.0 / 1024.0;
+			std::vector<double> plate(static_cast<size_t>(kW) * kH, 0.0);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					const int k = x / kStairPx;
+					plate[static_cast<size_t>(y) * kW + x] = y < kH / 2 ? (-6 + k) * kStep : (66 + k) * kStep;
+				}
+			Assert::IsTrue(plate.front() < 0.0 && plate[static_cast<size_t>(kH / 2) * kW - 1] < 0.0, L"setup: BTB patch wholly below 0");
+			Assert::IsTrue(plate[static_cast<size_t>(kH / 2) * kW] > 1.0, L"setup: WTW patch wholly above 1");
+
+			for (bool ictcp : { true, false })
+			{
+				const std::wstring label = ictcp ? L"ICtCp" : L"RGB-PQ";
+				const std::vector<float> in = PlateRgba(plate, ictcp);
+				BindPreDebandUniforms(debandHook.hook, true, kThrNorm, kRadius, true, ictcp);
+				const std::vector<float> out = RenderRgba32fWithHook(fixture, kW, kH, in, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+				AssertAllRgbFinite(out, label.c_str());
+				const StaircaseCheck btb = CheckStaircase(plate, out, kW, kH, 0, kH / 2, kRadius, kTol, 0.0);
+				const StaircaseCheck wtw = CheckStaircase(plate, out, kW, kH, kH / 2, kH, kRadius, kTol, 1.0);
+				char text[240];
+				snprintf(text, sizeof(text), "BTB: %d/%d changed, %d outside (worst %.6f), min %.5f max %.5f; WTW: %d/%d changed, %d outside (worst %.6f), max %.5f",
+					btb.changed, btb.pixels, btb.outside, btb.worstOutside, btb.minOut, btb.maxOut, wtw.changed, wtw.pixels, wtw.outside,
+					wtw.worstOutside, wtw.maxOut);
+				Logger::WriteMessage(text);
+				const std::wstring wtext = label + L": " + std::wstring(text, text + std::strlen(text));
+				Assert::IsTrue(btb.changed * 10 > btb.pixels && wtw.changed * 10 > wtw.pixels, (L"the deband acted; " + wtext).c_str());
+				Assert::AreEqual(0, btb.outside, (L"BTB outputs inside their ring neighbourhood; " + wtext).c_str());
+				Assert::AreEqual(0, wtw.outside, (L"WTW outputs inside their ring neighbourhood; " + wtext).c_str());
+				Assert::IsTrue(btb.minOut < 0.0 && btb.maxOut < 0.0, (L"the whole BTB patch stays below black; " + wtext).c_str());
+				Assert::IsTrue(wtw.maxOut > 1.0, (L"WTW above white; " + wtext).c_str());
+
+				// Negative control 1: the same output clamped to [0, 1] (what a clamp in the shader would write) fails the check.
+				std::vector<float> clamped = out;
+				for (size_t i = 0; i < clamped.size(); i += 4)
+					clamped[i] = (std::min)(1.0f, (std::max)(0.0f, clamped[i]));
+				Assert::IsTrue(CheckStaircase(plate, clamped, kW, kH, 0, kH / 2, kRadius, kTol, 0.0).outside > 0,
+					(L"control: a [0, 1] clamp fails the BTB neighbourhood check; " + wtext).c_str());
+				Assert::IsTrue(CheckStaircase(plate, clamped, kW, kH, kH / 2, kH, kRadius, kTol, 1.0).outside > 0,
+					(L"control: a [0, 1] clamp fails the WTW neighbourhood check; " + wtext).c_str());
+				// Negative control 2: the same plate and hook into an RGBA16 UNORM target clip physically.
+				const std::vector<float> unorm = RenderUnorm16WithHook(fixture, kW, kH, in, debandHook.hook);
+				Assert::IsTrue(CheckStaircase(plate, unorm, kW, kH, 0, kH / 2, kRadius, kTol, 0.0).outside > btb.pixels / 2,
+					(L"control: the UNORM target clips the BTB staircase; " + wtext).c_str());
+				Assert::IsTrue(CheckStaircase(plate, unorm, kW, kH, kH / 2, kH, kRadius, kTol, 1.0).outside > wtw.pixels / 2,
+					(L"control: the UNORM target clips the WTW staircase; " + wtext).c_str());
+			}
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(cleanLog, "PreDebandKeepsBandedBtbWtwStaircasesInsideTheRingNeighbourhood");
+		}
+
+		// P-REPAIR R-E5-b: staircases CROSSING black (-3/128, -1/128, 1/128, 3/128) and white (125/128 .. 131/128), deband active:
+		// no output is pinned at exactly 0.0 or 1.0 where the input was not, unless its ring neighbourhood straddles the value (an
+		// average may land there exactly: opposite ring taps on the -1/128 and +1/128 stairs cancel bit-exactly; a clip pins pixels
+		// whose whole neighbourhood is on one side). Levels are odd multiples of 1/128 so no input pixel is 0 or 1 itself.
+		// Negative control: the output clamped to [0, 1] pins neighbourhood-alone pixels.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PreDebandPinsNothingAtZeroOrOneOnCrossingStaircases)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PreDebandPinsNothingAtZeroOrOneOnCrossingStaircases)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP GPU fixture");
+			std::string cleanLog;
+			ScopedLogCapture logGuard(fixture, cleanLog);
+			ScopedHook debandHook;
+			LoadBundledHook(fixture, "vp_dm_pre_deband.glsl", PL_HOOK_RGB, debandHook);
+
+			constexpr int kW = 64;          // 4 stairs of 16 px
+			constexpr int kH = 64;          // crossing 0 in rows [0, 32), crossing 1 in rows [32, 64)
+			constexpr int kStairPx = 16;
+			constexpr double kStep = 1.0 / 64.0;
+			constexpr double kThrNorm = 3.0 * kStep;
+			constexpr double kRadius = 8.0;
+			constexpr double kTol = 1.0 / 1024.0;
+			std::vector<double> plate(static_cast<size_t>(kW) * kH, 0.0);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					const int odd = 2 * (x / kStairPx) - 3;   // -3, -1, 1, 3
+					plate[static_cast<size_t>(y) * kW + x] = y < kH / 2 ? odd / 128.0 : (128 + odd) / 128.0;
+				}
+			for (bool ictcp : { true, false })
+			{
+				const std::wstring label = ictcp ? L"ICtCp" : L"RGB-PQ";
+				BindPreDebandUniforms(debandHook.hook, true, kThrNorm, kRadius, true, ictcp);
+				const std::vector<float> out = RenderRgba32fWithHook(fixture, kW, kH, PlateRgba(plate, ictcp), debandHook.hook,
+					PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+				AssertAllRgbFinite(out, label.c_str());
+				const StaircaseCheck zero = CheckStaircase(plate, out, kW, kH, 0, kH / 2, kRadius, kTol, 0.0);
+				const StaircaseCheck one = CheckStaircase(plate, out, kW, kH, kH / 2, kH, kRadius, kTol, 1.0);
+				char text[200];
+				snprintf(text, sizeof(text), "crossing 0: %d changed, %d pinned (%d alone), %d outside; crossing 1: %d changed, %d pinned (%d alone), %d outside",
+					zero.changed, zero.pinned, zero.pinnedAlone, zero.outside, one.changed, one.pinned, one.pinnedAlone, one.outside);
+				Logger::WriteMessage(text);
+				const std::wstring wtext = label + L": " + std::wstring(text, text + std::strlen(text));
+				Assert::IsTrue(zero.changed * 10 > zero.pixels && one.changed * 10 > one.pixels, (L"the deband acted; " + wtext).c_str());
+				Assert::AreEqual(0, zero.pinnedAlone + one.pinnedAlone, (L"no clip-pinned output at 0.0 / 1.0; " + wtext).c_str());
+				Assert::AreEqual(0, zero.outside + one.outside, (L"crossing staircases inside their ring neighbourhood; " + wtext).c_str());
+
+				std::vector<float> clamped = out;
+				for (size_t i = 0; i < clamped.size(); i += 4)
+					clamped[i] = (std::min)(1.0f, (std::max)(0.0f, clamped[i]));
+				const StaircaseCheck zeroClamped = CheckStaircase(plate, clamped, kW, kH, 0, kH / 2, kRadius, kTol, 0.0);
+				const StaircaseCheck oneClamped = CheckStaircase(plate, clamped, kW, kH, kH / 2, kH, kRadius, kTol, 1.0);
+				Assert::IsTrue(zeroClamped.pinnedAlone > 0 && zeroClamped.pinned * 100 >= zeroClamped.pixels,
+					(L"control: a [0, 1] clamp pins the sub-black stairs at 0.0; " + wtext).c_str());
+				Assert::IsTrue(oneClamped.pinnedAlone > 0 && oneClamped.pinned * 100 >= oneClamped.pixels,
+					(L"control: a [0, 1] clamp pins the super-white stairs at 1.0; " + wtext).c_str());
+			}
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(cleanLog, "PreDebandPinsNothingAtZeroOrOneOnCrossingStaircases");
 		}
 
 		// POD2-H3 regression test (WARP): active-picture rect uniforms (dm_active_x0..y1) prevent

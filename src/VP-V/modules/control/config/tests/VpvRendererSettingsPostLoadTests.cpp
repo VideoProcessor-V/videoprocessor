@@ -10,6 +10,8 @@
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/host/MainSchemaHooks.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -109,41 +112,44 @@ namespace VideoProcessorTest
 		}
 
 		// S4-L1: PostLoad matches pipeline_slots_off case-insensitively and by exact slot token (no substring match).
+		// CF-C AMBIENT re-alignment: the observable was ambient_adapt's replacement (ambientAdapt / ambientAdaptReplaced,
+		// removed with the retired key); the same PostLoad rule (appearanceRuns) replaces the saturation step, so the slot
+		// match is now read through saturationReplaced / saturation (same cases, same strength of check).
 		TEST_METHOD(PipelineSlotsOffIsCaseInsensitiveAndExactTokenMatched)
 		{
-			// Mixed-case disable: Colour.Appearance disables the appearance slot so ambient_adapt is NOT replaced.
+			// Mixed-case disable: Colour.Appearance disables the appearance slot so saturation is NOT replaced.
 			{
 				VpvRenderer::Fields fields;
 				fields.pipelineOriginalPathway = false;
 				fields.appearance = true;
 				fields.appearanceStrength = 1.0;
-				fields.ambientAdapt = true;
+				fields.saturation = 20;
 				fields.pipelineSlotsOff = "Colour.Appearance";
 
 				VpvRendererSettings::PostLoad(fields, false, nullptr);
 
-				Assert::IsFalse(fields.ambientAdaptReplaced,
-					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must disable appearance and not replace ambient_adapt");
-				Assert::IsTrue(fields.ambientAdapt,
-					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must keep ambient_adapt enabled");
+				Assert::IsFalse(fields.saturationReplaced,
+					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must disable appearance and not replace saturation");
+				Assert::AreEqual(20, fields.saturation,
+					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must keep the saturation step");
 			}
 
 			// Negative control (substring trap): 'colour.appearance_v2' is NOT 'colour.appearance',
-			// so appearance still runs and replaces ambient_adapt.
+			// so appearance still runs and replaces saturation.
 			{
 				VpvRenderer::Fields fields;
 				fields.pipelineOriginalPathway = false;
 				fields.appearance = true;
 				fields.appearanceStrength = 1.0;
-				fields.ambientAdapt = true;
+				fields.saturation = 20;
 				fields.pipelineSlotsOff = "colour.appearance_v2";
 
 				VpvRendererSettings::PostLoad(fields, false, nullptr);
 
-				Assert::IsTrue(fields.ambientAdaptReplaced,
-					L"S4-L1 negative control: 'colour.appearance_v2' must NOT match 'colour.appearance' (ambientAdaptReplaced must be true)");
-				Assert::IsFalse(fields.ambientAdapt,
-					L"S4-L1 negative control: 'colour.appearance_v2' must NOT disable appearance (ambientAdapt must be forced false)");
+				Assert::IsTrue(fields.saturationReplaced,
+					L"S4-L1 negative control: 'colour.appearance_v2' must NOT match 'colour.appearance' (saturationReplaced must be true)");
+				Assert::AreEqual(0, fields.saturation,
+					L"S4-L1 negative control: 'colour.appearance_v2' must NOT disable appearance (saturation must be forced 0)");
 			}
 		}
 
@@ -457,7 +463,7 @@ namespace VideoProcessorTest
 		}
 
 		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02, P8A-04 (B9 M-1):
-		// CopyLive must copy EVERY SINGLE ONE of the 170 live-safe fields hashed by Fingerprint(..., false)
+		// CopyLive must copy EVERY SINGLE ONE of the 169 live-safe fields hashed by Fingerprint(..., false)
 		// (verified individually one-by-one so deleting any single CopyLive line fails closed naming that field)
 		// while rejecting every one of the 7 VpvSchemaValidation::IsVpvRestartKey fields.
 		TEST_METHOD(CopyLiveMatchesFingerprintForAllLiveSafeFieldsAndRejectsSevenRestartKeys)
@@ -502,7 +508,7 @@ namespace VideoProcessorTest
 					(L"CopyLive missed live-only snapshot field: " + wname).c_str());
 			};
 
-			// All 170 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
+			// All 169 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
 			checkLiveField("saturation", [](VpvRenderer::Fields& f) { f.saturation = 12; });
 			checkLiveField("saturationReplaced", [](VpvRenderer::Fields& f) { f.saturationReplaced = !f.saturationReplaced; });
 			checkLiveField("saturationConfigured", [](VpvRenderer::Fields& f) { f.saturationConfigured = 7; });
@@ -553,7 +559,6 @@ namespace VideoProcessorTest
 			checkLiveField("dejudderBlockTaper", [](VpvRenderer::Fields& f) { f.dejudderBlockTaper = !f.dejudderBlockTaper; });
 			checkLiveField("dejudderTaperSad", [](VpvRenderer::Fields& f) { f.dejudderTaperSad = 5.5; });
 			checkLiveField("ditherGrainToleranceScale", [](VpvRenderer::Fields& f) { f.ditherGrainToleranceScale = 2.25; });
-			checkLiveField("ditherVectorsOwn", [](VpvRenderer::Fields& f) { f.ditherVectorsOwn = !f.ditherVectorsOwn; });
 			checkLiveField("fboFloat32", [](VpvRenderer::Fields& f) { f.fboFloat32 = 1; });
 			checkLiveField("preserveExtendedRange", [](VpvRenderer::Fields& f) { f.preserveExtendedRange = !f.preserveExtendedRange; });
 			checkLiveField("extendedRangeMoreCases", [](VpvRenderer::Fields& f) { f.extendedRangeMoreCases = !f.extendedRangeMoreCases; });
@@ -642,8 +647,6 @@ namespace VideoProcessorTest
 			checkLiveField("intentMotionMin", [](VpvRenderer::Fields& f) { f.intentMotionMin += 0.12; });
 			checkLiveField("intentMotionMinShotSeconds", [](VpvRenderer::Fields& f) { f.intentMotionMinShotSeconds += 1.5; });
 			checkLiveField("intentEaseSeconds", [](VpvRenderer::Fields& f) { f.intentEaseSeconds += 0.75; });
-			checkLiveField("ambientAdapt", [](VpvRenderer::Fields& f) { f.ambientAdapt = !f.ambientAdapt; });
-			checkLiveField("ambientAdaptStrength", [](VpvRenderer::Fields& f) { f.ambientAdaptStrength += 0.15; });
 			checkLiveField("ambientScreenReflect", [](VpvRenderer::Fields& f) { f.ambientScreenReflect += 0.015; });
 			checkLiveField("ambientMaxBlackNits", [](VpvRenderer::Fields& f) { f.ambientMaxBlackNits += 0.5; });
 			checkLiveField("ambientLuxDark", [](VpvRenderer::Fields& f) { f.ambientLuxDark += 2.0; });
@@ -680,7 +683,6 @@ namespace VideoProcessorTest
 			checkLiveField("vectorDemand", [](VpvRenderer::Fields& f) { f.vectorDemand = !f.vectorDemand; });
 			checkLiveField("engineOffForced", [](VpvRenderer::Fields& f) { f.engineOffForced += "forced;"; });
 			checkLiveField("presentEveryVsyncWithheld", [](VpvRenderer::Fields& f) { f.presentEveryVsyncWithheld = !f.presentEveryVsyncWithheld; });
-			checkLiveField("ambientAdaptReplaced", [](VpvRenderer::Fields& f) { f.ambientAdaptReplaced = !f.ambientAdaptReplaced; });
 			checkLiveField("queueTimingFixes", [](VpvRenderer::Fields& f) { f.queueTimingFixes = !f.queueTimingFixes; });
 			checkLiveField("generalRateFixes", [](VpvRenderer::Fields& f) { f.generalRateFixes = !f.generalRateFixes; });
 			checkLiveField("efficiencyFixes", [](VpvRenderer::Fields& f) { f.efficiencyFixes = !f.efficiencyFixes; });
@@ -692,7 +694,8 @@ namespace VideoProcessorTest
 			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
 			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
 
-			Assert::AreEqual(170, liveFieldsChecked, L"Every single one of the 170 CopyLive fields must be checked individually");
+			// CF-C AMBIENT: 169 - 3 retired fields (ambientAdapt, ambientAdaptStrength, ambientAdaptReplaced removed from Fields).
+			Assert::AreEqual(166, liveFieldsChecked, L"Every single one of the 166 CopyLive fields must be checked individually");
 
 			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
 			{
@@ -711,10 +714,10 @@ namespace VideoProcessorTest
 			VpvRendererSettings::CopyLive(copiedAll, allLiveEdited);
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, false),
 				VpvRendererSettings::Fingerprint(copiedAll, false),
-				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., false)");
+				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., false)");
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, true),
 				VpvRendererSettings::Fingerprint(copiedAll, true),
-				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., true)");
+				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., true)");
 
 			// Negative control: each of the 7 IsVpvRestartKey fields MUST NOT be copied by CopyLive.
 			auto checkRestartKeyNotCopied = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {
@@ -759,6 +762,168 @@ namespace VideoProcessorTest
 				Assert::AreEqual(nextFp, VpvRendererSettings::Fingerprint(copied, false),
 					(std::wstring(L"CopyLive must match Fingerprint for DV fidelity switch: ") + std::wstring(keys[i].key, keys[i].key + std::strlen(keys[i].key))).c_str());
 			}
+		}
+
+		// P-CONFIG D11 (owner 12-05): interpolation_grain=blend and dither_vectors=own are removed. A file that still holds
+		// them (never opened in Config) reads exactly as the defaults (preserve / auto): same effective settings, same
+		// fingerprint. An invalid value stays a validation fault (negative control).
+		TEST_METHOD(D11RetiredBlendAndOwnReadAsTheDefaults)
+		{
+			auto fingerprintOf = [](const std::string& body)
+			{
+				VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_d11_retired", ".cfg"));
+				{
+					std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"D11: failed to write the fixture");
+					out << "[vprenderer]\n" << body;
+				}
+				ConfigFile config;
+				Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"D11: the fixture loads");
+				VpvRenderer::Fields fields;
+				VpvRendererSettings::ReadProfile(config, "vprenderer", "vprenderer", false, fields);
+				(void)VpvRendererSettings::PostLoad(fields, false);
+				return VpvRendererSettings::Fingerprint(fields, true);
+			};
+			const std::string defaults = fingerprintOf("");
+			Assert::AreEqual(defaults, fingerprintOf("interpolation_grain: preserve\ndither_vectors: auto\n"),
+				L"D11: the explicit defaults read as the defaults");
+			Assert::AreEqual(defaults, fingerprintOf("interpolation_grain: blend\n"), L"D11: a saved blend must read as preserve");
+			Assert::AreEqual(defaults, fingerprintOf("dither_vectors: own\n"), L"D11: a saved own must read as auto");
+			Assert::AreNotEqual(defaults, fingerprintOf("dejudder_gate: period\n"),
+				L"D11 negative control: a live setting away from its default still changes the fingerprint");
+			using RendererProfileConfig::ProfileSchemaHooks::Verdict;
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "interpolation_grain", "foo") == Verdict::Invalid,
+				L"D11 negative control: an invalid interpolation_grain value is still a validation fault");
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "dither_vectors", "foo") == Verdict::Invalid,
+				L"D11 negative control: an invalid dither_vectors value is still a validation fault");
+		}
+
+		// P-CONFIG D11 runtime notice: parsing a file that still holds a removed value raises exactly ONE visible notice per
+		// key per session (RetiredChoice, shown through the FallbackCatalog entry "retired setting value"); re-parsing the
+		// same profile adds none. Negative controls: the default values and an invalid value raise no notice, and the
+		// invalid value is still a validation fault.
+		TEST_METHOD(D11RetiredValuesRaiseOneVisibleNoticePerKeyPerSession)
+		{
+			RetiredChoice::ResetSessionForTests();
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11: the session starts with no notice");
+			Assert::IsTrue(!!RetiredChoice::Find("interpolation_grain", "blend"), L"D11: blend is a retired interpolation_grain value");
+			Assert::IsTrue(!!RetiredChoice::Find("dither_vectors", "own"), L"D11: own is a retired dither_vectors value");
+			Assert::IsFalse(!!RetiredChoice::Find("interpolation_grain", "preserve"), L"D11 negative control: the default is not retired");
+			Assert::IsFalse(!!RetiredChoice::Find("interpolation_grain", "foo"), L"D11 negative control: an invalid value is not retired");
+			auto parse = [](const std::string& body)
+			{
+				VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_d11_notice", ".cfg"));
+				{
+					std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"D11: failed to write the fixture");
+					out << "[vprenderer.Cinema]\n" << body;
+				}
+				ConfigFile config;
+				Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"D11: the fixture loads");
+				VpvRenderer::Fields fields;
+				VpvRendererSettings::ReadProfile(config, "vprenderer.cinema", "Cinema", false, fields);
+			};
+			parse("interpolation_grain: preserve\ndither_vectors: auto\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11 negative control: the defaults raise a notice");
+			parse("interpolation_grain: foo\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11 negative control: an invalid value raises a retired-value notice");
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "interpolation_grain", "foo") ==
+				RendererProfileConfig::ProfileSchemaHooks::Verdict::Invalid, L"D11 negative control: foo is still a validation fault");
+			parse("interpolation_grain: blend\ndither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 2, L"D11: one notice per retired key");
+			const std::string text = RetiredChoice::SessionText();
+			Assert::IsTrue(text.find("interpolation_grain") != std::string::npos && text.find("dither_vectors") != std::string::npos,
+				L"D11: the session notice names both keys");
+			parse("interpolation_grain: blend\ndither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 2, L"D11: re-parsing the same profile raised a second notice");
+			Assert::IsTrue(RetiredChoice::SessionText() == text, L"D11: re-parsing changed the session notice");
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"),
+				L"D11: a second report of the same key in the session was not refused");
+			const FallbackCatalog::Decision shown = FallbackCatalog::RetiredSettingValues(text);
+			Assert::IsTrue(shown.engaged && shown.id == "retired setting value" && shown.reason.find("interpolation_grain") != std::string::npos,
+				L"D11: the notice is not the visible \"retired setting value\" entry naming the key");
+			Assert::IsFalse(FallbackCatalog::RetiredSettingValues(std::string()).engaged,
+				L"D11 negative control: no retired value, no visible entry");
+			const std::vector<std::string> ids = FallbackCatalog::AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string("retired setting value")) != ids.end(),
+				L"D11: \"retired setting value\" is not in FallbackCatalog::AllIds");
+			RetiredChoice::ResetSessionForTests();
+		}
+	};
+
+	// X4 A-5 (preflight-fix-spec section X4): the renderer read RetiredChoice::SessionText() (a std::string built under a lock)
+	// every frame for a notice that changes at most a few times per session. RetiredChoice::SessionGeneration() lets the host
+	// sync on change only (as rateAssumedSynced does): it must change whenever, and only when, the session text changes.
+	// Compile-RED at 7f7640ac0 (SessionGeneration does not exist). Order-independent: every check is a delta from a baseline
+	// taken after ResetSessionForTests (whether the reset itself moves the generation is not part of the contract).
+	TEST_CLASS(RetiredChoiceSessionGenerationTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(GenerationChangesOncePerNewRetiredChoiceAndNotOnReadsOrRenotes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GenerationChangesOncePerNewRetiredChoiceAndNotOnReadsOrRenotes)
+		{
+			RetiredChoice::ResetSessionForTests();
+			const uint64_t g0 = RetiredChoice::SessionGeneration();
+			Assert::IsTrue(RetiredChoice::SessionText().empty(), L"precondition: no notice after the reset");
+			for (int i = 0; i < 3; ++i)
+				Assert::IsTrue(RetiredChoice::SessionText().empty(), L"precondition: reads of an empty session stay empty");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g0, L"A-5: reading SessionText moved the generation");
+
+			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: a new notice");
+			const uint64_t g1 = RetiredChoice::SessionGeneration();
+			Assert::IsTrue(g1 != g0, L"A-5: noting a new retired choice did not change the generation");
+			const std::string text1 = RetiredChoice::SessionText();
+			// SessionText itself is unchanged by A-5: the same one-line format as at 7f7640ac0.
+			Assert::AreEqual(std::string("interpolation_grain: blend -> preserve in [vprenderer.cinema]"), text1,
+				L"A-5: SessionText's content changed");
+			for (int i = 0; i < 3; ++i)
+				Assert::AreEqual(text1, RetiredChoice::SessionText(), L"A-5: repeated reads changed the text");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g1, L"A-5: repeated SessionText reads moved the generation");
+
+			// A re-note of the same choice (same key, same section) changes neither the text nor the generation.
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: not a new notice");
+			Assert::AreEqual(text1, RetiredChoice::SessionText(), L"precondition: a re-note keeps the text");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g1, L"A-5: re-noting the same choice moved the generation");
+			// Negative control: a value that is not retired is not a note at all.
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "preserve"), L"precondition: not retired");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g1, L"A-5: a non-retired value moved the generation");
+
+			// A second new retired choice: the text changes and the generation changes once more.
+			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "dither_vectors", "own"), L"precondition: a second new notice");
+			const uint64_t g2 = RetiredChoice::SessionGeneration();
+			const std::string text2 = RetiredChoice::SessionText();
+			Assert::IsTrue(text2 != text1, L"precondition: the second notice changes the text");
+			Assert::IsTrue(g2 != g1 && g2 != g0, L"A-5: the second new retired choice did not give a new generation");
+			Assert::AreEqual(text2, RetiredChoice::SessionText(), L"A-5: repeated reads changed the text");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g2, L"A-5: a read after the second notice moved the generation");
+			RetiredChoice::ResetSessionForTests();
+		}
+
+		// "Bumped when the session text changes": the same key reported from another profile section extends the text (the
+		// notice names every section), so the host's cached text would go stale if the generation stayed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GenerationChangesWhenAnotherSectionExtendsTheText)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GenerationChangesWhenAnotherSectionExtendsTheText)
+		{
+			RetiredChoice::ResetSessionForTests();
+			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: a new notice");
+			const uint64_t g1 = RetiredChoice::SessionGeneration();
+			const std::string text1 = RetiredChoice::SessionText();
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.film", "interpolation_grain", "blend"),
+				L"precondition: the same key is not a second notice");
+			const std::string text2 = RetiredChoice::SessionText();
+			Assert::AreEqual(std::string("interpolation_grain: blend -> preserve in [vprenderer.cinema], [vprenderer.film]"), text2,
+				L"precondition: the notice names both sections");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() != g1, L"A-5: the text changed but the generation did not");
+			const uint64_t g2 = RetiredChoice::SessionGeneration();
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.film", "interpolation_grain", "blend"), L"precondition: a re-note");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g2 && RetiredChoice::SessionText() == text2,
+				L"A-5: re-noting a known section moved the generation or the text");
+			Assert::IsTrue(text1 != text2, L"negative control: the two texts differ, so the check above is not vacuous");
+			RetiredChoice::ResetSessionForTests();
 		}
 	};
 }

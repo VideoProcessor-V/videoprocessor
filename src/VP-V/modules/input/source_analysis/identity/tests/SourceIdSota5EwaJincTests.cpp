@@ -46,6 +46,47 @@ namespace Tests
 		constexpr int kBicubic = 1;
 		constexpr int kLanczos3 = 5;
 
+		// B4 (P6-SID-GATE): an INDEPENDENT jinc reference, so the fixture no longer synthesises its "genuine EWA-Jinc3" planes with the
+		// production EwaJinc3Weight it then verifies. J1 is the textbook power series J1(x) = sum_k (-1)^k (x/2)^(2k+1) / (k! (k+1)!)
+		// (Abramowitz & Stegun 9.1.10), not production's Miller recurrence; the zeros are A&S Table 9.5 values
+		// (j_{1,1} = 3.8317059702075123, j_{1,3} = 10.173468135062722). The series is used only for |x| <= pi * 3.24 ~ 10.2, where the
+		// largest term is ~5.7e2, so cancellation costs ~1e-13 absolute: far below one 10-bit code after normalisation.
+		constexpr double kRefPi = 3.14159265358979323846;
+		constexpr double kRefJ11 = 3.8317059702075123;
+		constexpr double kRefJ13 = 10.173468135062722;
+
+		inline double RefBesselJ1Series(double x)
+		{
+			const double t = 0.5 * x;
+			double term = t;
+			double sum = 0.0;
+			for (int k = 0; k < 80; ++k)
+			{
+				sum += term;
+				term *= -(t * t) / (static_cast<double>(k + 1) * static_cast<double>(k + 2));
+			}
+			return sum;
+		}
+
+		inline double RefJinc(double r)
+		{
+			const double u = kRefPi * std::fabs(r);
+			if (u == 0.0)
+				return 1.0;
+			return 2.0 * RefBesselJ1Series(u) / u;
+		}
+
+		// mpv / libplacebo ewa_lanczos (a = 3): jinc(r) windowed by jinc(r * z1 / z3), zero outside the third zero z3 = j_{1,3} / pi.
+		inline double RefEwaJinc3Weight(double r)
+		{
+			const double ar = std::fabs(r);
+			const double z1 = kRefJ11 / kRefPi;
+			const double z3 = kRefJ13 / kRefPi;
+			if (!(ar < z3))
+				return 0.0;
+			return RefJinc(ar) * RefJinc(ar * (z1 / z3));
+		}
+
 		struct SplitMix64
 		{
 			uint64_t state;
@@ -149,8 +190,8 @@ namespace Tests
 
 		// Exact 2x radial mpv/libplacebo EWA-Jinc3 upscale (1920x1080 -> 3840x2160, centre-aligned phase = 0).
 		// At exact 2x centre-aligned upscale, (px - floor(px), py - floor(py)) takes only the 2x2 = 4 sub-pixel
-		// phases {0.25, 0.75} x {0.25, 0.75}, so precomputing the 4 exact normalized 8x8 EwaJinc3Weight stencils
-		// makes full 4K synthesis 100% bit-identical to per-pixel EwaJinc3Weight(hypot(dx, dy)) in milliseconds!
+		// phases {0.25, 0.75} x {0.25, 0.75}, so the 4 normalized 8x8 stencils cover every output pixel. B4: the weights come from
+		// the test's independent RefEwaJinc3Weight, not the production EwaJinc3Weight the probe under test uses.
 		inline ChainFx::Plane Upscale2xEwaJinc3(const std::vector<double>& latent, int srcW, int srcH)
 		{
 			const int outW = srcW * 2;
@@ -173,7 +214,7 @@ namespace Tests
 						{
 							const double dx = fx - static_cast<double>(sx - (kRad - 1));
 							const double r = std::sqrt(dx * dx + dy * dy);
-							const double w = C::EwaJinc3Weight(r);
+							const double w = RefEwaJinc3Weight(r);
 							stencils[pyParity][pxParity][sy][sx] = w;
 							wSum += w;
 						}
@@ -335,6 +376,23 @@ namespace Tests
 			Assert::AreEqual(1.0, C::EwaJinc3Weight(0.0), 0.0);
 			Assert::AreEqual(0.0, C::EwaJinc3Weight(C::kJincZero3), 0.0);
 			Assert::AreEqual(0.0, C::EwaJinc3Weight(4.0), 0.0);
+			// B4 (P6-SID-GATE): production against the independent reference (A&S series + tabulated zeros). The reference itself is
+			// anchored to the tabulated J1(1) = 0.44005058574493355 (A&S Table 9.1). Bar 1e-12: both are double-precision evaluations
+			// of the same analytic function; the series' cancellation error is ~1e-13 at the largest argument used (pi * 3.24).
+			Assert::AreEqual(0.44005058574493355, RefBesselJ1Series(1.0), 1e-15, L"reference anchor: J1(1) (A&S Table 9.1)");
+			Assert::AreEqual(kRefJ11 / kRefPi, C::kJincZero1, 1e-15, L"first jinc zero = j_{1,1} / pi (A&S Table 9.5)");
+			Assert::AreEqual(kRefJ13 / kRefPi, C::kJincZero3, 1e-15, L"third jinc zero = j_{1,3} / pi (A&S Table 9.5)");
+			double worstWeightDiff = 0.0;
+			for (int i = 0; i <= 340; ++i)
+			{
+				const double r = 0.01 * static_cast<double>(i);   // 0 .. 3.40, past the support edge kJincZero3 = 3.238
+				const double d = std::fabs(C::EwaJinc3Weight(r) - RefEwaJinc3Weight(r));
+				worstWeightDiff = (std::max)(worstWeightDiff, d);
+				Assert::AreEqual(RefBesselJ1Series(kRefPi * r), C::BesselJ1(kRefPi * r), 1e-12, L"production BesselJ1 vs A&S series");
+			}
+			Assert::IsTrue(worstWeightDiff <= 1e-12, L"production EwaJinc3Weight matches the independent jinc reference");
+			// Negative control: a plain (unwindowed) jinc, or a window on the wrong zero, differs from the reference by far more.
+			Assert::IsTrue(std::fabs(RefJinc(1.5) - RefEwaJinc3Weight(1.5)) > 1e-3, L"control: the window changes the weight at r = 1.5");
 			// Continuity across |x| = 1000 Hankel asymptotic switch:
 			Assert::AreEqual(C::BesselJ1(999.9999), C::BesselJ1(1000.0001), 2e-5);
 
@@ -474,7 +532,7 @@ namespace Tests
 				SourceGeometry::ReasonWords(C::kReasonEwaJincVerified),
 				L"ReasonWords(kReasonEwaJincVerified) must render 'ewa-jinc'");
 
-			// Verify precomputed 2x stencil matches per-pixel EwaJinc3Weight(hypot(dx, dy)) to 0.0 codes on a 24x24 crop:
+			// B4: planes synthesised with the independent RefEwaJinc3Weight stencils (no stencil-vs-per-pixel check is made here):
 			const std::vector<double> latent1080 = BuildLatent2D(1920, 1080, 0x6601ull);
 			const ChainFx::Plane ewaPlane = Upscale2xEwaJinc3(latent1080, 1920, 1080);
 			const ChainFx::Plane sepL3Plane = Upscale2xSeparable(latent1080, 1920, 1080, kLanczos3);
@@ -647,18 +705,33 @@ namespace Tests
 			Assert::IsTrue(W1DescaleRef::MemEq(rReused.ewaMarginOverSeparable, rFresh.ewaMarginOverSeparable));
 			Assert::IsTrue(W1DescaleRef::MemEq(rReused.baselineRms, rFresh.baselineRms));
 
-			// Original pathway forces ChainEstimator OFF:
+			// Original pathway forces ChainEstimator OFF. LS-IN-SIDT2 B8: the genuine EWA-Jinc3 plane of test 2 (same latent seed, which
+			// verifies on one Feed there) IS delivered while Original is on (before, no frame was submitted, so the zero counter could
+			// not fail); the same estimator then leaves Original and verifies the next delivery of that plane (negative control).
 			{
+				const std::vector<double> latent1080 = BuildLatent2D(1920, 1080, 0x6601ull);
+				const ChainFx::Plane ewaPlane = Upscale2xEwaJinc3(latent1080, 1920, 1080);
 				ChainFx::ManualClock clk;
 				clk.Set(1000.0);
 				C::EstimatorSettings cfg;
+				cfg.outputStepOverride = 1;
 				cfg.ewaJinc.enabled = true;
 				C::ChainEstimator est(cfg, clk.Fn());
 				est.SetSynchronous(true);
 				est.SetMode(C::EstimatorMode::On);
 				est.SetOriginalPathway(true);
 				Assert::IsFalse(est.Running());
-				Assert::AreEqual(uint64_t(0), est.GetCounters().ewaJincVerifications);
+				ChainFx::Feed(est, ewaPlane, 1, 1.0);
+				Assert::AreEqual(uint64_t(0), est.GetCounters().evaluations, L"Original pathway: a delivered frame is not evaluated");
+				Assert::AreEqual(uint64_t(0), est.GetCounters().ewaJincVerifications,
+					L"Original pathway: a delivered EWA-Jinc3 frame is not verified");
+
+				est.SetOriginalPathway(false);
+				Assert::IsTrue(est.Running());
+				clk.Set(2500.0);
+				ChainFx::Feed(est, ewaPlane, 2, 2.5);
+				Assert::IsTrue(est.GetCounters().ewaJincVerifications >= 1u,
+					L"negative control: leaving Original, the same EWA-Jinc3 plane is verified (bar as in test 2: one frame, >= 1)");
 				est.Stop();
 			}
 
@@ -717,6 +790,20 @@ namespace Tests
 			const double ulpShift = std::nextafter(vrLive.candidates[1].stat, vrLive.candidates[1].stat - 1.0);
 			Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[1].stat, ulpShift),
 				L"negative control: 1-ULP perturbation must fail W1DescaleRef::MemEq");
+
+			// LS-IN-SIDT2 B16: mutated-verifier control. The whole live-vs-W1 comparison passes on the real pair and FAILS against a
+			// W1 verifier whose arithmetic was changed by one setting (epsCodes doubled: the numerical floor added in quadrature to
+			// every line's rms, so every lineStat / floorCodes moves), on the same input. This shows the comparison detects a real
+			// verifier change, which the 1-ULP control above (MemEq on a hand-made value) cannot.
+			const wchar_t* realMismatch = W1DescaleRef::FirstVerifyMismatch(vrLive, vrW1);
+			Assert::IsTrue(realMismatch == nullptr, realMismatch);
+			C::VerifierSettings mutVs = defVs;
+			mutVs.epsCodes = 2.0 * defVs.epsCodes;
+			W1DescaleRef::DescaleVerifierW1 w1MutVer(mutVs);
+			C::VerifyResult vrMut;
+			Assert::IsTrue(w1MutVer.Evaluate(subPxLs, candsW1, 3, defOpt, vrMut));
+			Assert::IsTrue(W1DescaleRef::FirstVerifyMismatch(vrLive, vrMut) != nullptr,
+				L"negative control: a verifier with epsCodes doubled must fail the live-vs-W1 comparison");
 		}
 	};
 }

@@ -47,6 +47,136 @@
       "reason": "Dolby Vision pre-deband hook (MAIN, colour.dm_pre); GPL-3.0-only."
     },
     {
+      "sourceRoot": "repository",
+      "source": "shaders/ArtCNN-LICENSE.txt",
+      "destination": "shaders/ArtCNN-LICENSE.txt",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "Redistribution",
+      "loadMechanism": "License",
+      "reason": "ArtCNN MIT licence (Joao Chrisostomo) beside ArtCNN_C4F16.glsl."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/ArtCNN_C4F16.glsl",
+      "destination": "shaders/ArtCNN_C4F16.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "Optional luma doubler selected by name in the renderer shader list (user shader); ArtCNN 2x CNN, MIT."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/CfL_Prediction-LICENSE.txt",
+      "destination": "shaders/CfL_Prediction-LICENSE.txt",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "Redistribution",
+      "loadMechanism": "License",
+      "reason": "CfL_Prediction MIT licence (Joao Chrisostomo) beside CfL_Prediction.glsl."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/CfL_Prediction.glsl",
+      "destination": "shaders/CfL_Prediction.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "Chroma-from-luma upscaler; CflHookOffsets writes its dynamic chroma_offset_x/y per frame; MIT."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/DV trims.glsl",
+      "destination": "shaders/DV trims.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "Dolby Vision trim pass at PRE_OUTPUT (DvDisplayMapping.cpp rule.filename); absent = trims not applied, reported."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/FSRCNNX_x2_16-0-4-1.glsl",
+      "destination": "shaders/FSRCNNX_x2_16-0-4-1.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "Optional luma doubler selected by name in the renderer shader list (user shader); FSRCNNX 2x CNN, LGPL-3.0."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/LED compensation.glsl",
+      "destination": "shaders/LED compensation.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "LED compensation (adaptive gamma) pass at PRE_OUTPUT (DynamicDriveFrame.cpp rule.filename); absent = plain output gamma, reported."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/SDR tone shape.glsl",
+      "destination": "shaders/SDR tone shape.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "SDR tone-shape pass at PRE_OUTPUT (CoreSegments.inl rule.filename); absent = not applied, reported."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/SSimDownscaler.glsl",
+      "destination": "shaders/SSimDownscaler.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "SSIM downscaler user shader selected by name; Adaptive downscale blends it with a faithful downscale; LGPL-3.0."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/SSimSuperRes.glsl",
+      "destination": "shaders/SSimSuperRes.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "SSimSuperRes user shader selected by name; its strength is scaled by the grain term from Adaptive downscale; LGPL-3.0."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/Temporal sigma-delta.glsl",
+      "destination": "shaders/Temporal sigma-delta.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "Temporal sigma-delta dither for 8-bit output links (RendererHostHelpers.cpp rule vp.temporal_dither); absent = no temporal dither."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/vp_NLS.glsl",
+      "destination": "shaders/vp_NLS.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "VideoProcessor nonlinear-stretch GLSL hook for the renderer; selected by name in the renderer shader list."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/vp_NLSPlus.glsl",
+      "destination": "shaders/vp_NLSPlus.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "VideoProcessor balanced two-axis nonlinear-stretch GLSL hook for the renderer; selected by name in the renderer shader list."
+    },
+    {
       "sourceRoot": "faceModel",
       "source": "face_detection_yunet_2026may.onnx",
       "destination": "face_detection_yunet_2026may.onnx",

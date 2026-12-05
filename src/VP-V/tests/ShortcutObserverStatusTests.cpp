@@ -16,6 +16,7 @@
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -336,7 +337,8 @@ namespace ShortcutObserverStatusTest
 		// Owner Option A (498741102): the executable's reader (FileFactsReader) evaluates both
 		// pipeline_original_pathway and [shortcuts] on every tick so live VP-V <-> Original switches
 		// stop/start the VP-V default report-key hook immediately with zero Original-pathway leak.
-		TEST_METHOD(ThePathwayInForceIsReadOnce)
+		// SW-CONFIGGUI item 4 (S06 N6): renamed from ThePathwayInForceIsReadOnce, which said the opposite of what it checks.
+		TEST_METHOD(ThePathwayInForceFollowsLiveConfig)
 		{
 			std::string text = "[shortcuts]\nshow_profiles: Ctrl+P\n";   // a VP-V pathway, global_actions absent
 			bool readable = false;
@@ -432,6 +434,70 @@ namespace ShortcutObserverStatusTest
 			Assert::AreEqual(2, r.observer.starts);
 			Assert::IsTrue(r.observer.running);
 			Assert::IsTrue(r.note.empty(), L"fallback note clears once retry succeeds");
+		}
+
+		// SW-CONFIGGUI item 3 (T-20): two WH_KEYBOARD_LL hooks exist - the dialog's observer
+		// (VpvShortcutHook.cpp GlobalShortcutObserver, started by DialogShortcuts::StartObserverForDialog) and the
+		// report key's default hook (ShortcutObserverStatus.cpp, wanted per ShortcutObserverStatus::Decide). For every
+		// global_hotkeys state (absent, false, true), with an explicit global_actions list and with foreground_only, EXACTLY
+		// ONE of them observes the report key: never both (a double report), never neither (the default lost).
+		// Facts come from real configuration text through FromConfig. The dialog's choice is not reachable from a test
+		// (it lives inside StartObserverForDialog in the GUI executable); DialogObserverWatchesReportKey restates its
+		// selection rule (observed = sameProcessOnly ? config_editor : enableAll && (global_hotkeys || listed)) with the
+		// modern interface and the UI shown, the only mode where the dialog's observer can make keys global.
+		// Base: passes (the two decisions are mutually exclusive at e25669215; a regression lock for item 3).
+		// Negative control: a Decide that ignores global_hotkeys wants the default hook beside the dialog's observer (2).
+		TEST_METHOD(ExactlyOneKeyboardHookIsWantedPerGlobalHotkeysState)
+		{
+			// StartObserverForDialog's selection for the report key's binding (bound, as by default).
+			const auto DialogObserverWatchesReportKey = [](bool foregroundOnly, bool globalHotkeys, bool explicitlyListed)
+			{
+				const bool modernInterface = true;
+				const bool hideUi = false;
+				const bool enableAll = ConfigurationLiveApply::ShouldEnableBackgroundShortcuts(modernInterface, hideUi, foregroundOnly);
+				const bool sameProcessOnly = !enableAll && foregroundOnly;
+				// sameProcessOnly observes only the config_editor chord: a hook runs, but not for the report key.
+				if (sameProcessOnly)
+					return false;
+				return enableAll && (globalHotkeys || explicitlyListed);
+			};
+			const auto DialogObserverRuns = [](bool foregroundOnly, bool globalHotkeys, bool explicitlyListed)
+			{
+				const bool enableAll = ConfigurationLiveApply::ShouldEnableBackgroundShortcuts(true, false, foregroundOnly);
+				const bool sameProcessOnly = !enableAll && foregroundOnly;
+				return sameProcessOnly || (enableAll && (globalHotkeys || explicitlyListed));
+			};
+			struct Case { const char* name; const char* text; bool explicitlyListed; bool reportKeyGlobal; };
+			const Case cases[] = {
+				{ "global_hotkeys absent", "[shortcuts]\nshow_profiles: Ctrl+P\n", false, true },
+				{ "global_hotkeys false", "[shortcuts]\nglobal_hotkeys: false\n", false, true },
+				{ "global_hotkeys true", "[shortcuts]\nglobal_hotkeys: true\n", false, true },
+				{ "explicit list names state_report", "[shortcuts]\nglobal_actions: state_report\n", true, true },
+				{ "explicit empty list", "[shortcuts]\nglobal_actions:\n", false, false },
+				{ "foreground_only", "[shortcuts]\nforeground_only: true\n", false, false },
+			};
+			for (const Case& c : cases)
+			{
+				const std::wstring name(c.name, c.name + std::strlen(c.name));
+				const ShortcutObserverStatus::Facts facts = ShortcutObserverStatus::FromConfig(LoadText(c.text), false);
+				const bool vpvHook = ShortcutObserverStatus::Decide(facts).wanted;
+				const bool dialogWatches = DialogObserverWatchesReportKey(facts.foregroundOnly, facts.globalHotkeys, c.explicitlyListed);
+				const int watching = (vpvHook ? 1 : 0) + (dialogWatches ? 1 : 0);
+				Assert::AreEqual(c.reportKeyGlobal ? 1 : 0, watching,
+					(L"hooks observing the report key, " + name).c_str());
+				const int hooks = (vpvHook ? 1 : 0) + (DialogObserverRuns(facts.foregroundOnly, facts.globalHotkeys, c.explicitlyListed) ? 1 : 0);
+				Assert::IsTrue(hooks <= 1, (L"two low-level keyboard hooks wanted at once, " + name).c_str());
+			}
+			// The cases above reach both owners (the comparison is not vacuous).
+			Assert::IsTrue(ShortcutObserverStatus::Decide(ShortcutObserverStatus::FromConfig(LoadText(cases[0].text), false)).wanted,
+				L"global_hotkeys absent: the default hook is the one");
+			Assert::IsTrue(DialogObserverWatchesReportKey(false, true, false), L"global_hotkeys true: the dialog's observer is the one");
+			// Negative control: a Decide mutant that ignores global_hotkeys is caught (two hooks for one key).
+			ShortcutObserverStatus::Facts on = ShortcutObserverStatus::FromConfig(LoadText(cases[2].text), false);
+			Assert::IsTrue(on.globalHotkeys, L"the fixture reads global_hotkeys true");
+			const bool mutantWants = on.defaultApplies && !on.foregroundOnly && on.keyBound;
+			const int mutantWatching = (mutantWants ? 1 : 0) + (DialogObserverWatchesReportKey(on.foregroundOnly, on.globalHotkeys, false) ? 1 : 0);
+			Assert::AreEqual(2, mutantWatching, L"negative control: a Decide without the global_hotkeys clause wants a second hook");
 		}
 	};
 }

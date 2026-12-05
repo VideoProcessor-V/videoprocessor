@@ -6,7 +6,6 @@
 #include "../../../../../../3rdparty/nvidia-optical-flow/nvOpticalFlowD3D11.h"
 
 #include <VP-V/core/GpuAttribution.h>
-#include <cstring>
 #include <memory>
 
 namespace NvOpticalFlow
@@ -144,13 +143,23 @@ namespace NvOpticalFlow
 
 	void* HintedEngine::Registered(ID3D11Texture2D* texture)
 	{
-		auto it = registered.find(texture);
+		// MOA-7: keyed by (pointer, texture generation). A different generation at a cached address is a recreated texture: the
+		// old registration names a dead resource, so it is unregistered and the new texture registered afresh.
+		const NvOpticalFlow::TextureKey key(texture, NvOpticalFlow::TextureGeneration(texture));
+		auto it = registered.find(key);
 		if (it != registered.end())
 			return it->second;
+		NV_OF_D3D11_API_FUNCTION_LIST* const f = List(functions);
+		for (auto stale = registered.lower_bound(NvOpticalFlow::TextureKey(texture, 0)); stale != registered.end() && stale->first.first == texture;)
+		{
+			f->nvOFUnregisterResourceD3D11(static_cast<NvOFGPUBufferHandle>(stale->second));
+			stale = registered.erase(stale);
+		}
 		NvOFGPUBufferHandle buffer = nullptr;
-		if (List(functions)->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
+		if (f->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
 			return nullptr;
-		registered[texture] = buffer;
+		++registrations;
+		registered[key] = buffer;
 		return buffer;
 	}
 
@@ -203,28 +212,6 @@ namespace NvOpticalFlow
 			context->End(eventQuery);
 			timingPending = true;
 		}
-		return true;
-	}
-
-	bool ReadStagingRows(ID3D11DeviceContext* context, ID3D11Texture2D* staging, int rows, size_t rowBytes, uint8_t* dst, HRESULT& hr)
-	{
-		hr = E_POINTER;
-		if (!context || !staging || !dst || rows <= 0 || rowBytes == 0)
-			return false;
-		D3D11_MAPPED_SUBRESOURCE map{};
-		hr = context->Map(staging, 0, D3D11_MAP_READ, 0, &map);
-		if (FAILED(hr) || !map.pData)
-		{
-			if (SUCCEEDED(hr))
-			{
-				context->Unmap(staging, 0);
-				hr = E_FAIL;
-			}
-			return false;
-		}
-		for (int y = 0; y < rows; ++y)
-			std::memcpy(dst + static_cast<size_t>(y) * rowBytes, static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch, rowBytes);
-		context->Unmap(staging, 0);
 		return true;
 	}
 }

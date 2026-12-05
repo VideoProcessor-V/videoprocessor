@@ -207,6 +207,7 @@ namespace CameraLink
 		std::shared_ptr<const CameraModel::CameraMotion> SmoothedRecord(uint64_t seq, bool* smoothedOut = nullptr) const override;
 		std::shared_ptr<const CameraModel::CameraMotion> OnTimeRecord(uint64_t seq, OnTimeCheck check, OnTimeMiss& why) const override;
 		SealVerdict OnTimeSealVerdict(uint64_t seq) const override;
+		bool P2EpochNow(uint64_t& epoch) const override;
 		bool FitEntryOf(uint64_t seq, std::shared_ptr<const CameraModel::CameraMotion>& rec) const override;
 		bool LabelsFor(uint64_t seq, CameraConsumer c, CameraLabelsView& out) override;
 		std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t seq) override;
@@ -252,6 +253,18 @@ namespace CameraLink
 		std::unique_ptr<FieldReadbackRing> m_ring;
 		pl_gpu m_gpu = nullptr;
 		pl_log m_log = nullptr;
+		// H2 (camera audit 2026-11-28): the render adapter (from the render GPU at OnGpuCreated), read by the fit thread when it makes
+		// the R3 GPU device (CameraFitEnv::renderAdapter). A SHARED state, not this: the env lambda keeps it alive on its own, so a
+		// worker that outlives the core (or a core torn down while the fit thread asks) never reads a freed object.
+		struct RenderAdapterState
+		{
+			std::mutex mutex;
+			bool have = false;
+			uint32_t luidLow = 0;
+			int32_t luidHigh = 0;
+			std::string name;
+		};
+		std::shared_ptr<RenderAdapterState> m_adapterState = std::make_shared<RenderAdapterState>();
 		uint64_t m_lastRequestedField = 0;
 		uint64_t m_lastEra = 0;               // IVectorEngine::FieldEra of the last request
 		std::chrono::steady_clock::time_point m_lastFrameAt;
@@ -289,6 +302,8 @@ namespace CameraLink
 		std::string m_onTimeName;
 		std::function<uint64_t()> m_p2Epoch;
 		std::function<void(AheadCopy&)> m_aheadGlobal;
+		// The owner's own read of P7(seq) from the slot it published into (the on-time target first, then the lag bridge's lane).
+		bool ReadOwnP7Slot(uint64_t seq, P7SlotRead& r, bool withBlocks = true) const;
 		bool P2Stale(const PoolEntry& e) const
 		{
 			return e.field.have && e.field.haveP2 && m_p2Epoch && m_p2Epoch() != e.field.p2Epoch;

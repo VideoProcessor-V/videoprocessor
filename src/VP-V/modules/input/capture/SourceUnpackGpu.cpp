@@ -6,9 +6,14 @@
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/signal/DvTunnelGlsl.h>
 #include <VP-V/modules/input/capture/CaptureUnpackGlsl.h>
+#include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 
 #include <libplacebo/shaders/custom.h>
+
+#include <atomic>
+#include <map>
+#include <mutex>
 
 namespace
 {
@@ -89,6 +94,27 @@ if (g.x < frame_width && g.y < frame_height) {
 		return pl_tex_create(gpu, &params);
 	}
 
+	// IN-A-05: one 4096-entry DV range table per pl_gpu, created on first use and reused by every unpack on that gpu
+	// (the table is a pure function of the CPU law, so it never changes). A failed creation is not cached: the next
+	// call retries. Threading: the render thread owns the pl_gpu, the mutex only guards the map (and the test counter).
+	std::mutex g_rangeTableMutex;
+	std::map<pl_gpu, pl_tex> g_rangeTables;
+	std::atomic<uint64_t> g_rangeTableCreations{ 0 };
+
+	pl_tex CachedDvRangeTable(pl_gpu gpu)
+	{
+		std::lock_guard<std::mutex> lock(g_rangeTableMutex);
+		const auto it = g_rangeTables.find(gpu);
+		if (it != g_rangeTables.end() && it->second)
+			return it->second;
+		pl_tex table = CreateDvRangeTable(gpu);
+		if (!table)
+			return nullptr;
+		g_rangeTableCreations.fetch_add(1, std::memory_order_relaxed);
+		g_rangeTables[gpu] = table;
+		return table;
+	}
+
 	bool DispatchUnpackPass(pl_dispatch dispatch, const SourceUnpack::Request& request, pl_tex source, pl_tex dstOut,
 		pl_tex rangeTable, pl_timer timer, SourceUnpack::Cause& causeOut, std::string& errorOut)
 	{
@@ -131,6 +157,31 @@ if (g.x < frame_width && g.y < frame_height) {
 
 namespace SourceUnpack
 {
+	uint64_t RangeTableCreations()
+	{
+		return g_rangeTableCreations.load(std::memory_order_relaxed);
+	}
+
+	void ReleaseRangeTableCache(pl_gpu gpu)
+	{
+		pl_tex table = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(g_rangeTableMutex);
+			const auto it = g_rangeTables.find(gpu);
+			if (it == g_rangeTables.end())
+				return;
+			table = it->second;
+			g_rangeTables.erase(it);
+		}
+		if (gpu && table)
+			pl_tex_destroy(gpu, &table);
+	}
+
+	void ResetRangeTableCacheForTest(pl_gpu gpu)
+	{
+		ReleaseRangeTableCache(gpu);
+	}
+
 	const char* CauseName(Cause cause)
 	{
 		switch (cause)
@@ -193,6 +244,7 @@ namespace SourceUnpack
 		: gpu(gpuIn)
 	{
 		dispatch = gpu ? pl_dispatch_create(log, gpu) : nullptr;
+		GpuAttribution::Watch(dispatch, "capture_unpack");
 	}
 
 	SourceUnpackGpu::~SourceUnpackGpu()
@@ -200,7 +252,7 @@ namespace SourceUnpack
 		if (gpu)
 		{
 			pl_tex_destroy(gpu, &raw);
-			pl_tex_destroy(gpu, &rangeTable);
+			ReleaseRangeTableCache(gpu);   // this wrapper owns the gpu context's lifetime
 		}
 		pl_dispatch_destroy(&dispatch);
 	}
@@ -214,9 +266,7 @@ namespace SourceUnpack
 
 	bool SourceUnpackGpu::EnsureRangeTable()
 	{
-		if (rangeTable)
-			return true;
-		rangeTable = CreateDvRangeTable(gpu);
+		rangeTable = CachedDvRangeTable(gpu);
 		return rangeTable != nullptr;
 	}
 
@@ -261,11 +311,11 @@ namespace SourceUnpack
 		else if (uploaded->params.w != texelsPerRow || uploaded->params.h < request.height)
 			return fail(Cause::UploadedSizeDiffers, "the uploaded frame's size differs");
 		const bool dvFull = request.packing == Packing::DvTunnel && request.fullRange;
-		pl_tex tempRange = nullptr;
+		pl_tex rangeTable = nullptr;
 		if (dvFull)
 		{
-			tempRange = CreateDvRangeTable(gpu);
-			if (!tempRange)
+			rangeTable = CachedDvRangeTable(gpu);
+			if (!rangeTable)
 			{
 				if (tempRaw) pl_tex_destroy(gpu, &tempRaw);
 				return fail(Cause::RangeTableFailed, "cannot create the DV range table");
@@ -273,8 +323,7 @@ namespace SourceUnpack
 		}
 		Cause c = Cause::None;
 		std::string err;
-		const bool ok = DispatchUnpackPass(dispatch, request, uploaded ? uploaded : tempRaw, dstOut, tempRange, timer, c, err);
-		if (tempRange) pl_tex_destroy(gpu, &tempRange);
+		const bool ok = DispatchUnpackPass(dispatch, request, uploaded ? uploaded : tempRaw, dstOut, rangeTable, timer, c, err);
 		if (tempRaw) pl_tex_destroy(gpu, &tempRaw);
 		if (!ok)
 			return fail(c, err.c_str());

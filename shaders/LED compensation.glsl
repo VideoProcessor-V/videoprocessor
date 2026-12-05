@@ -18,7 +18,7 @@
  *                projector's CNTR control); 1 = multiply linear light
  *                (mode: compensate), linearised with compensation_eotf
  *   compensation_eotf  the projector's measured light exponent on the final
- *                code (FL35 light-meter fit: 2.41, delta 4); used once, at
+ *                code (projector light-meter fit: 2.41, delta 4); used once, at
  *                the end, for the gain in linear light
  *   boost        gamma boost exponent, output gamma / gamma_boost (2.2 / 2.4
  *                for the old output_gamma 2.4 lift on VP's 2.2 output);
@@ -264,10 +264,11 @@ vec3 compensate(vec3 v, float lift)
 //   y = luma (BT.709 weights on the encoded RGB); luma out of range -> the input exactly;
 //   p = y + t (o - y), the largest t in [0, 1] that puts the out-of-range channels on 0 / 1 (same hue);
 //   e = o - p, the excursion, pure chroma in o's own direction;
-//   Under gain < 1 with any channel above white (LED-up), the projective above-white split tAbove
-//   runs from 1 at the in-range white edge (max(o) -> 1+) to 0 at the true-WTW luma-1 boundary (y -> 1-).
+//   Under gain < 1 with any channel above white (LED-up), the blend runs over the pixel's own excursion:
+//   u = clamp((max(o) - 1) / (extended_ceiling - 1), 0, 1), 0 at the in-range white edge (max(o) = 1) and 1 at
+//   extended_ceiling (the shader code applies it on max(o), not on a projective split of the pixel).
 //   Blending eff_gain = mix(gain, 1.0, s) with the unique minimal C1 cubic Hermite spline s = u^2*(3 - 2*u)
-//   (u = 1 - tAbove; h(0)=0, h(1)=1, h'(0)=h'(1)=0, zero free parameters) joins the in-range white edge
+//   (h(0)=0, h(1)=1, h'(0)=h'(1)=0, zero free parameters) joins the in-range white edge
 //   (eff_gain = gain) smoothly to true WTW (eff_gain = 1, out -> o) with zero hue error and zero jump
 //   through gain == 1.
 //   out = compensate_gain(p, lift, eff_gain) + k f e, where

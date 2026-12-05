@@ -1,0 +1,41 @@
+{
+ "schema": 1,
+ "entries": [
+  {
+   "file": "src/VideoProcessor-Lib/VideoState.h",
+   "base_line": "\tstd::atomic<ULONG> m_refCount;",
+   "reason": "reference count made reachable for the VP-V state wrapper (in-place declaration edit)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\tconst bool tunnelRgbFallback = state.dolbyVisionTunnel &&",
+   "reason": "P-BILL-2: kept in place, see p-bill-2-spec.md (const initialiser or argument of a Bill expression read downstream; a VP-V copy of the downstream Bill code would be the relocation A1 forbids)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "                const HRESULT presentResult = vpOwnedSwapchain->Present(1, 0);",
+   "reason": "Kept in place under grant HOOK-P3-PBILL3-INPLACE; upstream-PR candidate \"present interval / motion settings seam\" (P-BILL-2 spec: p-bill-2-spec.md).",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "        const HRESULT result = chain ? chain->Present(1, 0) : E_POINTER;",
+   "reason": "Kept in place under grant HOOK-P3-PBILL3-INPLACE; upstream-PR candidate \"present interval / motion settings seam\" (P-BILL-2 spec: p-bill-2-spec.md).",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "                const bool currentWillMix=TemporalRenderer::WillMix(m_impl->activeSettings.motion,",
+   "reason": "Kept in place under grant HOOK-P3-PBILL3-INPLACE; upstream-PR candidate \"present interval / motion settings seam\" (P-BILL-2 spec: p-bill-2-spec.md).",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h",
+   "base_line": "class LibplaceboVideoRenderer final : public IVideoRenderer",
+   "reason": "`final` removed so the VP-V renderer can derive from it (class header edit)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  }
+ ]
+}

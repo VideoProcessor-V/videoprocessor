@@ -11,6 +11,7 @@
 #include <VP-V/core/RingContract.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidenceSummaryReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 
@@ -71,7 +72,7 @@ namespace VpLaneProducts
 				return false;
 			std::lock_guard<std::mutex> lock(SlotBandsMutex());
 			const auto it = SlotBandsRegistry().find(s2Tex);
-			return it == SlotBandsRegistry().end() ? true : it->second;
+			return it == SlotBandsRegistry().end() ? false : it->second; // LN-2: never recorded -> no bands (zeros are not bands)
 		}
 	}
 
@@ -177,8 +178,12 @@ namespace VpLaneProducts
 		}
 	};
 
+	RegionStatsKernel::RegionStatsKernel() = default;
+
 	RegionStatsKernel::~RegionStatsKernel()
 	{
+		if (m_summary)
+			m_summary->Abandon();   // a destructor never calls libplacebo (Release(gpu) already freed it when the device was alive)
 		ClearRecordedSlots();
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
@@ -226,7 +231,7 @@ namespace VpLaneProducts
 
 	uint64_t RegionStatsKernel::PrivateBytes(VpSkeleton::Dims dims, bool) const
 	{
-		if (dims.width == 0 || dims.height == 0)
+		if (dims.width == 0 || dims.height == 0 || !m_p16Demand)
 			return 0u;
 		const int B = RegionEvidence::BlockSizeFor(int(dims.height));
 		const RegionEvidence::Grid g = RegionEvidence::MakeGrid(int(dims.width), int(dims.height), B);
@@ -428,20 +433,21 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"        int p16_codes = re_p16_cfg.x;\n"
 			"        int p16_min_step = re_p16_cfg.z;\n"
 			"        int p16_max_step = re_p16_cfg.w;\n"
-			"        float p16_sum_all = 0.0, p16_sum_b8 = 0.0, p16_sum_b12 = 0.0;\n"
+			"        uint p16_sum_all = 0u;\n"
+			"        float p16_sum_b8 = 0.0, p16_sum_b12 = 0.0;\n"
 			"        float p16_sum_b16 = 0.0, p16_sum_b24 = 0.0, p16_sum_b48 = 0.0;\n"
 			"        uint p16_hash = 2166136261u;");
 		s = RegionEvidence::GlslReplaceOnce(s,
 			"re_accumulate(c, sum_nits, sum_pq);",
 			"re_accumulate(c, sum_nits, sum_pq);\n"
-			"                uint upx = uint(x - re_rect_lo.x);\n"
-			"                uint upy = uint(y - re_rect_lo.y);\n"
+			"                uint upx = uint(x);\n"
+			"                uint upy = uint(y);\n"
 			"                int cc = p16_code(c, re_p16_scale, p16_codes);\n"
 			"                p16_hash = (p16_hash ^ uint(cc)) * 16777619u;\n"
 			"                if (x + 1 < re_rect_hi.x) {\n"
 			"                    int cr = p16_code(r, re_p16_scale, p16_codes);\n"
 			"                    float dh = abs(float(cr - cc));\n"
-			"                    p16_sum_all += dh;\n"
+			"                    p16_sum_all += uint(dh);\n"
 			"                    if ((upx & 7u) == 7u) p16_sum_b8 += dh;\n"
 			"                    if ((upx % 12u) == 11u) p16_sum_b12 += dh;\n"
 			"                    if ((upx & 15u) == 15u) p16_sum_b16 += dh;\n"
@@ -451,7 +457,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"                if (y + 1 < re_rect_hi.y) {\n"
 			"                    int cd = p16_code(d, re_p16_scale, p16_codes);\n"
 			"                    float dv = abs(float(cd - cc));\n"
-			"                    p16_sum_all += dv;\n"
+			"                    p16_sum_all += uint(dv);\n"
 			"                    if ((upy & 7u) == 7u) p16_sum_b8 += dv;\n"
 			"                    if ((upy % 12u) == 11u) p16_sum_b12 += dv;\n"
 			"                    if ((upy & 15u) == 15u) p16_sum_b16 += dv;\n"
@@ -495,7 +501,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"                }\n"
 			"            }\n"
 			"        }\n"
-			"        p16_o0 = vec4(p16_sum_all, p16_sum_b16, float(p16_band_edges * 256 + p16_flat_blocks), float(p16_hash & 0x00FFFFFFu));\n"
+			"        p16_o0 = vec4(float(p16_sum_all), p16_sum_b16, float(p16_band_edges * 256 + p16_flat_blocks), float(p16_hash & 0x00FFFFFFu));\n"
 			"        p16_o1 = vec4(p16_sum_b8, p16_sum_b12, p16_sum_b24, p16_sum_b48);");
 		s = RegionEvidence::GlslReplaceOnce(s,
 			"imageStore(re_s5, blk, vec4(0.0));",
@@ -635,9 +641,13 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		pl_tex p16BlockTex = nullptr;
 		pl_tex p16PeriodTex = nullptr;
 		std::shared_ptr<void> p16KeepAlive;
-		if (!AcquireP16Slot(c.gpu, c.seq, g.gw, g.gh, hostReadable, p16BlockTex, p16PeriodTex, p16KeepAlive))
-			return Fail(c, m_error.empty() ? "P11+P16: failed to allocate fused P16 textures" : m_error);
-		m_p16AllocDims = c.dims;
+		const bool withP16 = m_p16Demand;   // CE-1: no consumer = the P11-only pass, no P16 slot, nothing published
+		if (withP16)
+		{
+			if (!AcquireP16Slot(c.gpu, c.seq, g.gw, g.gh, hostReadable, p16BlockTex, p16PeriodTex, p16KeepAlive))
+				return Fail(c, m_error.empty() ? "P11+P16: failed to allocate fused P16 textures" : m_error);
+			m_p16AllocDims = c.dims;
+		}
 
 		const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);
 		const int frame[2] = { w, h }, lo[2] = { pic.left, pic.top }, hi[2] = { pic.right, pic.bottom };
@@ -656,13 +666,25 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			VpvGpu::Storage("re_s0", c.out[0]), VpvGpu::Storage("re_s1", c.out[1]), VpvGpu::Storage("re_s2", c.out[2]),
 			VpvGpu::Storage("re_s3", c.out[3]), VpvGpu::Storage("re_s4", c.out[4]), VpvGpu::Storage("re_s5", c.out[5]),
 			VpvGpu::Storage("re_p16_block", p16BlockTex), VpvGpu::Storage("re_p16_period", p16PeriodTex) };
-		if (!VpvGpu::Pass(c.dispatch, "VideoProcessor P11+P16 region block statistics and coding evidence", m_header, m_body.c_str(),
-				desc, 10, vars, 10, (g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
+		// The P11-only pass is the pure P11 source: the fused source is that text plus the P16 lines, so u0..u5 are identical.
+		const std::string p11Header = withP16 ? std::string() : HeaderGlsl();
+		const std::string p11Body = withP16 ? std::string() : BodyGlsl();
+		const char* passName = withP16 ? "VideoProcessor P11+P16 region block statistics and coding evidence"
+			: "VideoProcessor P11 region block statistics";
+		const std::string& passHeader = withP16 ? m_header : p11Header;
+		const std::string& passBody = withP16 ? m_body : p11Body;
+		const int passDescs = withP16 ? 10 : 8;
+		const int passVars = withP16 ? 10 : 8;
+		if (!VpvGpu::Pass(c.dispatch, passName, passHeader, passBody.c_str(),
+				desc, passDescs, vars, passVars, (g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
 		{
 			RecordSlotBands(c.out[kP11BandEnergyTerm], false, m_recordedS2);
-			return Fail(c, "P11: the fused P11+P16 stats pass failed to build or dispatch");
+			return Fail(c, withP16 ? "P11: the fused P11+P16 stats pass failed to build or dispatch"
+				: "P11: the P11 stats pass failed to build or dispatch");
 		}
 		RecordSlotBands(c.out[kP11BandEnergyTerm], !m_noBands, m_recordedS2);
+		if (!withP16)
+			return true;
 
 		VpUnit::CodingEvidence::GpuBlockOutput p16Out;
 		p16Out.blockTex = const_cast<void*>(static_cast<const void*>(p16BlockTex));
@@ -683,12 +705,67 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		m_lastP16 = p16Out;
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().Publish(m_host, p16Out);
+		// FP3: the one CPU summary of this frame's P16 grids, read back without waiting (copy ordered right after the pass that wrote them).
+		if (m_summaryDemand && m_host != nullptr)
+		{
+			if (!m_summary)
+				m_summary.reset(new VpUnit::CodingEvidence::SummaryReadback());
+			if (m_summary->Prepare(c.gpu, g.gw, g.gh))
+			{
+				m_summary->Submit(m_host, p16Out);
+				m_summary->Poll(m_host);
+			}
+		}
 		return true;
 	}
 
 	void RegionStatsKernel::Release(pl_gpu gpu)
 	{
+		if (m_summary)
+		{
+			m_summary->Release(m_host);
+			m_summary.reset();
+		}
 		ClearRecordedSlots();
+		ReleaseP16(gpu);
+		if (m_store != nullptr)
+			m_store->Forget(this);   // the store destroys the stand-in
+		m_dummy = nullptr;
+	}
+
+	void RegionStatsKernel::SetOptionalOutputDemand(bool wanted)
+	{
+		if (wanted == m_p16Demand)
+			return;
+		m_p16Demand = wanted;
+		if (!wanted)
+			ReleaseP16(m_p16Pool ? m_p16Pool->gpu : nullptr);
+	}
+
+	void RegionStatsKernel::SetSummaryDemand(bool wanted)
+	{
+		if (wanted == m_summaryDemand)
+			return;
+		m_summaryDemand = wanted;
+		if (!wanted && m_summary)
+		{
+			m_summary->Release(m_host);   // the staging is freed at once; the registry's summaries stay until their host is cleared
+			m_summary.reset();
+		}
+	}
+
+	std::string RegionStatsKernel::StatusNote() const
+	{
+		return m_p16Demand ? std::string() : std::string("P16 GPU pass idle: no consumer");
+	}
+
+	void RegionStatsKernel::ReleaseP16(pl_gpu gpu)
+	{
+		if (m_summary)
+		{
+			m_summary->Release(m_host);   // the summary follows the P16 pass: no pass, nothing to read back
+			m_summary.reset();
+		}
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
 		m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
@@ -721,14 +798,16 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		DrainRetiredPools(gpu);
 		m_p16AllocDims = VpSkeleton::Dims{ 0, 0 };
 		m_p16AllocBytes = 0;
-		if (m_store != nullptr)
-			m_store->Forget(this);   // the store destroys the stand-in
-		m_dummy = nullptr;
 	}
 
 	void RegionStatsKernel::Abandon()
 	{
 		// M-01: dead-device teardown — abandon all P16 pools and clear static pointers without calling libplacebo.
+		if (m_summary)
+		{
+			m_summary->Abandon();
+			m_summary.reset();
+		}
 		ClearRecordedSlots();
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);

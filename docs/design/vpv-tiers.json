@@ -102,7 +102,6 @@
     "cnn_residual_stabilise": "on",
     "sharp_residual_stabilise": "on",
     "fbo_float32": "auto",
-    "ambient_adapt": "off",
     "appearance": "off",
     "appearance_room": "cinema",
     "appearance_honour_l11": "on",
@@ -310,15 +309,6 @@
           "slot": "motion.estimation"
         },
         {
-          "key": "dither_vectors",
-          "label": "Dither reuses the de-judder's motion",
-          "values": [
-            "auto",
-            "own"
-          ],
-          "slot": "motion.consumers"
-        },
-        {
           "key": "render_ahead",
           "label": "De-judder: render ahead (default off, under test)",
           "values": [
@@ -371,6 +361,7 @@
       "summary": "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.",
       "slots": [
         "repair.encoding",
+        "repair.temporal_detail",
         "repair.deband",
         "repair.texture_restore"
       ],
@@ -461,7 +452,7 @@
         },
         {
           "key": "temporal_detail",
-          "label": "Temporal detail (library ready, not wired to live renderer yet)",
+          "label": "Temporal detail (read path wired (shadow); picture pass not connected yet)",
           "values": [
             "off",
             "shadow",
@@ -1013,15 +1004,6 @@
           "slot": "colour.tone_gamut"
         },
         {
-          "key": "ambient_adapt",
-          "label": "Room-light adaptation (experimental)",
-          "values": [
-            "on",
-            "off"
-          ],
-          "slot": "colour.appearance"
-        },
-        {
           "key": "appearance",
           "label": "Room and appearance (CAM16, experimental)",
           "values": [
@@ -1338,12 +1320,6 @@
       },
       {
         "section": "vprenderer",
-        "key": "interpolation_grain",
-        "group": "B",
-        "reason": "Experiment that lost: the 'blend' value loses grain."
-      },
-      {
-        "section": "vprenderer",
         "key": "dejudder_source_warp_filter",
         "group": "B",
         "reason": "Experiment that lost: the 'bilinear' value loses grain."
@@ -1365,12 +1341,6 @@
         "key": "detail_pulse_fast",
         "group": "C",
         "reason": "Superseded: the picture is identical, so the fast path can always be on."
-      },
-      {
-        "section": "vprenderer",
-        "key": "dither_vectors",
-        "group": "C",
-        "reason": "Superseded: auto always does the right thing."
       },
       {
         "section": "queue",

@@ -79,6 +79,8 @@ namespace VpFrameAnalysis
 			// read requires (AnalysisLane.h ReadPublishedBytes); any other size is another frame geometry, never reinterpreted.
 			if (!r.Ok() || r.cpu == nullptr || r.cpuBytes != VpLaneProducts::HalfLumaBytes(dims))
 			{
+				// MOA-1: the lane is bound but its product is not available: the caller skips the pair, no private U3 decode.
+				how = VpSkeleton::P1ReadKind::Unread;
 				m_unread.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}

@@ -102,7 +102,8 @@ namespace Vpv
 					"camera_meas_tiny_mover_roi",
 					"camera_use_grain", "camera_use_detail", "camera_use_dither",
 					"camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
-					"camera_ahead_fit"
+					"camera_ahead_fit",
+					"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera"
 				};
 				for (const auto& value : *camValues)
 				{
@@ -711,6 +712,8 @@ namespace Vpv
 				const std::string key = ConfigurationApplyPolicy::NormalizeSection(change.key);
 				if (IsVpvRestartKey(section, key))
 					return ConfigurationApplyPolicy::Action::RestartRenderer;
+				if (section == "vpv" && key == "rpc_sidecar_allow_lan")
+					return ConfigurationApplyPolicy::Action::SaveOnly;   // read when the sidecar server starts
 				if (section == "vpv" && Vpv::Schema::IsKnownVpvUiKey(key))
 					return ConfigurationApplyPolicy::Action::ApplyInterface;
 				if (IsVpvLiveSection(section))

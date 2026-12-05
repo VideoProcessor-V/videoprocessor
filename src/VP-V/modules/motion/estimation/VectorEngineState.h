@@ -53,6 +53,7 @@ namespace VpMotion
 		// Batch B fold: motionAheadBackward (the producer fed the current frame for backward pairs) and the backward pair counter are
 		// retired with the backward pairs (competitive low latency is motion-free).
 		std::string vectorEngineLogged;
+		unsigned long long producerP1MissLogged = 0;   // MOA-1: the producer's skipped-pair count last recorded in DiagnosticHistory
 		unsigned long long producerP1OwnLogged = 0;   // the producer's P1-miss count last recorded in DiagnosticHistory
 		int vectorDeliveredLogged = -1;                   // NoteVectorsDelivered: -1 not yet, 0 logged
 		int vectorDitherKeyLogged = -1;
@@ -88,7 +89,13 @@ namespace VpMotion
 		bool motionOpticalFlow = true;                    // the optical_flow setting as PlanProducer last saw it
 		bool motionLowLatency = false;                    // the low-latency path as PlanProducer last saw it
 		bool motionVramRelease = false;                   // the idle keeper is pressured (set by the keeper, NoteVramRelease)
-		bool motionCameraGated = false;                   // the camera fit wanted the engine but optical flow is off or did not start
+		// The camera fit wanted the engine but optical flow is off or did not start (or P-NVOF-SPLIT: its own session failed).
+		bool motionCameraGated = false;
+		bool motionCameraSessionFailed = false;           // P-NVOF-SPLIT: the camera fit's own optical-flow session could not open / died (the gate's cause)
+		// P-NVOF-SPLIT: "camera fit needs its own optical-flow session: <error>" while that gates the camera fit.
+		std::string motionCameraGateWhy;
+		bool motionCameraSessionShown = false;            // P-NVOF-SPLIT: the NvofCameraSession entry as last synced (failed, error)
+		std::string motionCameraSessionShownError;
 		uint64_t motionStatusEpoch = 0;                   // the validity epoch last seen by the status (resync window)
 		ULONGLONG motionStatusEpochAtMs = 0;              // ... and when it moved
 		FallbackCatalog::MotionEngineEntry motionEngineEntry;   // the "motion engine" entry, rebuilt only on a change
@@ -136,9 +143,10 @@ namespace VpMotion
 		// was found and refused.
 		MotionAhead::FlowPtr FindCurrent(uint64_t from, uint64_t to, bool* stale = nullptr) const
 		{
-			uint64_t pairGeneration = 0;
-			MotionAhead::FlowPtr flow = P2().Find(from, to, pairGeneration);
-			const bool refused = flow && !motionValidity.PairGenerationCurrent(pairGeneration);
+			uint64_t pairGeneration = 0, computeEpoch = 0;
+			MotionAhead::FlowPtr flow = P2().Find(from, to, pairGeneration, computeEpoch);
+			// MOA-4: and only when no setting / source / mix / re-base move happened since the pair's compute start.
+			const bool refused = flow && (!motionValidity.PairGenerationCurrent(pairGeneration) || !motionValidity.PairEpochCurrent(computeEpoch));
 			if (stale)
 				*stale = refused;
 			return refused ? MotionAhead::FlowPtr() : flow;
@@ -149,6 +157,7 @@ namespace VpMotion
 		// Why the look-ahead producer is not there, for the no-pair cause (render thread, set by PlanProducer): the motion_ahead_frames
 		// setting, the low-latency path and the producer's real start error.
 		int motionAheadSetting = -1;           // -1 = not planned yet
+		double motionSourcePeriodMs = 0.0;     // MOA-8: the measured source frame period (PlanProducer), 0 = unknown: sustain thresholds are times at it
 		bool motionLowLatencyNoVectors = false;
 		// W2-C1 (H3Idle): the idle warm-up's last logged transient skip reason (logged once per change; cleared after a warm-up runs).
 		const char* motionWarmSkipLogged = nullptr;
@@ -157,7 +166,9 @@ namespace VpMotion
 		// for Ctrl+I, refreshed every 5 s by PlanProducer. Render thread.
 		std::string motionStandingLine;
 		bool motionStandingHookSeen = false;   // the host has set ProducerInputs::dejudderCanEngage at least once
-		int motionHintsShown = 10;             // camfix R1 + audit MUST 1: hints state last shown (bit 0 camera setting on, bit 1 everyday setting on, bit 2 camera fit active, bit 3 in force on; released default 10), synced on change only
+		// camfix R1 + audit MUST 1: hints state last shown (bit 0 camera setting on, bit 1 everyday setting on, bit 2 camera fit
+		// active, bit 3 in force on, bits 4-5 the camera session state (P-NVOF-SPLIT); released default 10), synced on change only.
+		int motionHintsShown = 10;
 		std::chrono::steady_clock::time_point motionStandingAt{};
 		unsigned long long motionStandingPairs = 0;
 		double motionStandingMsSum = 0.0;

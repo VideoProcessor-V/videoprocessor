@@ -683,8 +683,9 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         QStringLiteral("shaped_recovery"), true));
     assistForm->addRow(QStringLiteral("Darkest start of a fade-up"),
         numberControl(led, QStringLiteral("max_cut_dip"), 0.0, 1.0, 2, 0.05, 0.5, QString()));
-    assistForm->addRow(QStringLiteral("Contrast kept bright-side (%)"),
-        numberControl(led, QStringLiteral("recovery_bias_pct"), 0.0, 20.0, 1, 0.5, 3.0, QString()));
+    auto* recoveryBias = numberControl(led, QStringLiteral("recovery_bias_pct"), 0.0, 20.0, 1, 0.5, 3.0, QString());
+    recoveryBias->setToolTip(QStringLiteral("No effect: CNTR never above need (12-05). The value is still read and kept."));
+    assistForm->addRow(QStringLiteral("Contrast kept bright-side (%) - no effect: CNTR never above need (12-05)"), recoveryBias);
     auto* prelift = levelControl(QStringLiteral("black_prelift_max"), 120);
     assistForm->addRow(QStringLiteral("LED lift allowed while still black"), prelift);
     // Review 2026-10-17 (docs/audit/VP-led-compensate-review-2026-10-17.md).

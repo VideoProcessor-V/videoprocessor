@@ -12,7 +12,9 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +22,7 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -78,6 +81,87 @@ namespace CameraSettingsTestsNs
 			// A file without the section, and an unreadable file, both give the defaults.
 			Assert::IsTrue(TempCfg("[general]\nx=1\n").Load() == s);
 			Assert::IsTrue(Vpv::Camera::Load([](ConfigFile&) { return false; }) == s);
+		}
+
+		// Restored from r2/fix-camera 94d4b2846 + 1757b900c. NEEDS PRODUCTION ABSENT AT c9a7 (the P-MOTION PORT2 port of r2 b2369ee70's
+		// H3 half): CameraSettings::fit, kCameraFitKeys / kCameraFitKeyCount, CameraSettings::Fit().
+		// P-MOTION contract (owner): the fit keys are exactly camera_fit_water_exclude, camera_fit_dyn_texture and camera_fit_static_camera;
+		// the shear guard stays REMOVED, so camera_fit_shear_guard is no key of ours (an unknown key: kept in the file, shown).
+		TEST_METHOD(TheFitKeysDefaultOffParseAndNeedTheModel)
+		{
+			// H3 (camera audit 2026-11-28): camera_fit_* switch the fitter refinements (CameraModel::Config), default off,
+			// parsed and validated like the other keys, gated by camera_model and forced off by the Original pathway.
+			const std::vector<std::string> contractKeys = { "camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };
+			const std::string removedGuard = "camera_fit_shear_guard";
+			const std::set<std::string> fitKeys(std::begin(kCameraFitKeys), std::end(kCameraFitKeys));
+			Assert::AreEqual(contractKeys.size(), kCameraFitKeyCount, L"exactly the contract's fit keys");
+			for (const std::string& k : contractKeys)
+				Assert::IsTrue(fitKeys.count(k) == 1, (L"a contract fit key: " + std::wstring(k.begin(), k.end())).c_str());
+			Assert::IsTrue(fitKeys.count(removedGuard) == 0, L"the removed shear guard is not a fit key");
+			Assert::IsTrue(Validate(removedGuard, "on") == Verdict::NotMine, L"nor any camera key");
+
+			const CameraSettings none;
+			Assert::IsFalse(none.fit.Any(), L"every fit key defaults off");
+			const std::vector<std::string> unknownWritten = { removedGuard, "camera_fit_bogus" };
+			std::string text = "[vpv.camera]\n";
+			for (const std::string& k : unknownWritten)
+				text += k + ": on\n";
+			text += "camera_fit_water_exclude: on\ncamera_fit_dyn_texture: off\ncamera_fit_static_camera: on\n";
+			const CameraSettings s = TempCfg(text).Load();
+			Assert::IsTrue(s.fit.waterExclude && !s.fit.dynTexture && s.fit.staticCamera, L"the fit keys parse");
+			Assert::AreEqual(unknownWritten.size(), s.unknownKeys.size(),
+				L"unknown camera_fit_ keys (the removed shear guard, a bogus one) stay unknown (kept, shown)");
+			for (const std::string& k : unknownWritten)
+				Assert::IsTrue(std::find(s.unknownKeys.begin(), s.unknownKeys.end(), k) != s.unknownKeys.end(),
+					(L"listed as unknown: " + std::wstring(k.begin(), k.end())).c_str());
+			Assert::IsTrue(s.problems.empty(), L"an unknown key is not an invalid value");
+			Assert::IsTrue(s.AnySet(), L"a set fit key counts as set");
+			Assert::IsFalse(s.Fit().Any(), L"camera_model off: the fit keys are inert");
+			CameraSettings m = s;
+			m.model = true;
+			Assert::IsTrue(m.Fit() == s.fit, L"camera_model on: the fit keys apply");
+			m.originalPathway = true;
+			Assert::IsFalse(m.Effective().Fit().Any(), L"the Original pathway forces every fit key off");
+			Assert::IsTrue(Validate("camera_fit_water_exclude", "maybe") == Verdict::Invalid, L"an invalid value is refused");
+			Assert::IsFalse(TempCfg("[vpv.camera]\ncamera_fit_dyn_texture: maybe\n").Load().problems.empty(), L"and listed");
+		}
+
+		// Ported from r2/fix-camera 7f418b687 (camera fix round 3; NEEDS the P-MOTION PORT2 port of r2 771fb9851 + the fit keys):
+		// every on/off key the camera parses passes Config's schema validation (VpvSchemaValidation.cpp). The camera_fit_* keys were
+		// parsed and shown by the camera but refused by the schema as unknown, so a config setting one failed validation. Driven by
+		// the camera's own key lists, so a key added there and not to the schema fails here. Negative control: a camera_fit_ key that
+		// is not ours (the removed shear guard) is refused by the schema, so the schema check is able to fail.
+		TEST_METHOD(EveryCameraKeyPassesTheConfigSchema)
+		{
+			std::vector<std::string> keys;
+			for (const char* k : kCameraKeys)
+				if (std::string(k) != "camera_model_overlay")   // a choice, checked below
+					keys.push_back(k);
+			for (const char* k : kCameraLinkKeys) keys.push_back(k);
+			for (const char* k : kCameraFitKeys) keys.push_back(k);
+			for (const std::string& k : keys)
+				for (const char* v : { "on", "off" })
+				{
+					TempCfg cfg("[vpv.camera]\n" + k + " = " + v + "\n");
+					ConfigFile c;
+					Assert::IsTrue(c.Load(cfg.path, ConfigFile::ReadPolicy::Fresh));
+					std::string error;
+					const bool ok = Vpv::Schema::ValidateExtraSections(c, error);
+					const std::wstring what(L"schema refuses " + std::wstring(k.begin(), k.end()) + L": " + std::wstring(error.begin(), error.end()));
+					Assert::IsTrue(ok, what.c_str());
+				}
+			TempCfg overlay("[vpv.camera]\ncamera_model_overlay = vectors\n");
+			ConfigFile c;
+			Assert::IsTrue(c.Load(overlay.path, ConfigFile::ReadPolicy::Fresh));
+			std::string error;
+			Assert::IsTrue(Vpv::Schema::ValidateExtraSections(c, error), L"camera_model_overlay = vectors");
+
+			TempCfg guard("[vpv.camera]\ncamera_fit_shear_guard = on\n");
+			ConfigFile g;
+			Assert::IsTrue(g.Load(guard.path, ConfigFile::ReadPolicy::Fresh));
+			std::string guardError;
+			Assert::IsFalse(Vpv::Schema::ValidateExtraSections(g, guardError),
+				L"negative control: the removed shear guard is not a schema key (the check can fail)");
 		}
 
 		TEST_METHOD(TheKeyListIsComplete)

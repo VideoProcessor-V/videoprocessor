@@ -158,6 +158,11 @@
  *   set by the renderer when it creates the hook): on a hardware GPU a new
  *   hook can be given a freed hook's memory, and a constant tag made it
  *   trust that stale state on its first refresh (gate 2026-10-13).
+ *   Formats: RESID, RESID_NEXT and MVPREV stay rgba16f. PREV, PREV_NEXT and LQPREV are rgba32f (P-CAMERA-ACQUIRE):
+ *   they hold the pre-quantisation value in output codes WITH its fraction (below 0 / above code_max too: BTB/WTW) and the
+ *   quarter-res luma, compared against thresholds that can be 0 (motion_threshold minimum) or 0.1 code (match_tolerance
+ *   minimum). fp16 steps 0.5 code in [512,1024) (0.125 for luma in [128,255]), so a static x = 700.3 read back as 700.5 and
+ *   failed the gate at threshold 0; fp32 stores every float exactly and no shader math changes.
  *
  * VP_OUTPUT_QUANTIZER (audit 2026-10-16): this marker tells the hook chain
  *   that the shader quantises the output itself, so libplacebo's dither is
@@ -351,7 +356,7 @@
 
 //!TEXTURE PREV
 //!SIZE {{output_width}} {{output_height}}
-//!FORMAT rgba16f
+//!FORMAT rgba32f
 //!FILTER NEAREST
 //!BORDER CLAMP
 //!STORAGE
@@ -365,14 +370,14 @@
 
 //!TEXTURE PREV_NEXT
 //!SIZE {{output_width}} {{output_height}}
-//!FORMAT rgba16f
+//!FORMAT rgba32f
 //!FILTER NEAREST
 //!BORDER CLAMP
 //!STORAGE
 
 //!TEXTURE LQPREV
 //!SIZE {{output_width_q4}} {{output_height_q4}}
-//!FORMAT rgba16f
+//!FORMAT rgba32f
 //!FILTER NEAREST
 //!BORDER CLAMP
 //!STORAGE

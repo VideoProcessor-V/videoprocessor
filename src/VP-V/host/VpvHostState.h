@@ -22,6 +22,7 @@
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/core/SlotSwitchSettings.h>
 #include <VP-V/core/StatusText.h>
+#include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostState.h>
 #include <VP-V/core/lib/BlackIntent.h>
 #include <VP-V/core/lib/ContentIntentObserver.h>
@@ -40,6 +41,7 @@
 #include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <VP-V/core/vprenderer/FeatureTextureIdle.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 #include <VP-V/core/vprenderer/FileFrameClock.h>
 #include <VP-V/core/vprenderer/FileFrameSlotGate.h>
 #include <VP-V/core/vprenderer/GpuSpanTimers.h>
@@ -59,6 +61,7 @@
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
+#include <VP-V/modules/control/skeleton/ShaderSelectionRecord.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>
@@ -70,6 +73,7 @@
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 #include <VP-V/modules/input/capture/GpuCaptureUnpack.h>
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
+#include <video_frame_formatter/CDeckLinkRGBToP010VideoFrameFormatter.h>
 #include <VP-V/modules/input/capture/UploadReuse.h>
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/queue_timing/IngressPolicy.h>
@@ -129,11 +133,14 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 #include <VP-V/modules/scaling/output/DownscaleLight.h>
+#include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/rebase/EntranceGpuDrain.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
 #include <VP-V/modules/scaling/rebase/RebaseDecision.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
+#include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
+#include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/segments/OutputSegments.h>
@@ -242,6 +249,20 @@ struct VpvQueuedFrameMeta
 	bool filePaused = false;
 	bool fileMotionOff = false;
 	bool fileDiscontinuity = false;
+};
+
+// What the last VP-V upload attempt put into plane 0 (A-1): Bill's SourceUploadBatch::Restore re-labels a repeated
+// output with its default repr, so FinishUploadedImageRepr re-applies this when the restored texture matches.
+struct VpvUploadedRepr
+{
+	bool valid = false;
+	pl_tex tex0 = nullptr;
+	int planes = 0;
+	bool rgbRaw = false;
+	VideoFrameEncoding rgbEncoding = VideoFrameEncoding::UNKNOWN;
+	GpuRgbUnpack::RangeOverride rgbRange = GpuRgbUnpack::RangeOverride::Auto;
+	bool cpuFallback = false;
+	VideoFrameFormatterOutputContract cpuContract{};
 };
 
 struct VpvHostAccess::ImplState
@@ -411,6 +432,7 @@ struct VpvHostAccess::ImplState
 	explicit ImplState(const Vpv::HostBridge& billBridge)
 		: bill(billBridge)
 	{
+		ReadRgbCpuFailSeam();
 	}
 
 	~ImplState();
@@ -458,6 +480,7 @@ struct VpvHostAccess::ImplState
 	bool& shaderCacheEnabled = *bill.bridge.shaderCacheEnabled;
 	bool& nlsPreparationNoCompute = *bill.bridge.nlsPreparationNoCompute;
 	uint64_t& nlsPreparationRevision = *bill.bridge.nlsPreparationRevision;
+	std::string& nlsShaderSource = *bill.bridge.nlsShaderSource;
 	uint64_t& pictureProcessingEpoch = *bill.bridge.pictureProcessingEpoch;
 	struct pl_render_params& renderParams = *bill.bridge.renderParams;
 	struct pl_deband_params& debandParams = *bill.bridge.debandParams;
@@ -498,6 +521,8 @@ struct VpvHostAccess::ImplState
 	uint64_t earlyLate = 0;
 	uint64_t earlyWaited = 0;
 	FallbackCatalog::EarlyUploadRenderUploads earlyRenderUploads;
+	unsigned long long earlyPoolFullAtMs = 0;   // IN-C3: when it was last published (GetTickCount64)
+	unsigned long long earlyPoolFullShown = 0;   // IN-C3: the no-free-slot count last published to the fallback list
 	std::atomic<int> rawBuffersPeak{ 0 };
 	std::atomic<bool> rgbGpuFailed{ false };
 	std::unique_ptr<GpuRgbUnpack> rgbUnpack;
@@ -510,6 +535,34 @@ struct VpvHostAccess::ImplState
 	bool dejudderRgbBt2020 = false;
 	pl_tex dejudderRgbScratch = nullptr;
 	bool rgbGpuLogged = false;
+	// IN-A-04: Bill's packed RGB formatter, called (never edited) for raw RGB frames queued before a GPU unpack failure.
+	// Render thread only. The signature names the state it was last told about.
+	std::unique_ptr<CDeckLinkRGBToP010VideoFrameFormatter> rgbCpuFormatter;
+	std::string rgbCpuFormatterSignature;
+	std::vector<BYTE> rgbCpuPixels;
+	// "native RGB CPU conversion" row: engaged while a CPU conversion of a raw RGB frame fails, released on the next success.
+	bool rgbCpuConvEngaged = false;
+	bool rgbCpuFalseLogged = false;
+	// Test seam, read once at construction: VP_TEST_RGB_CPU_FAIL = throw:N | false:N (N >= 1); the first N conversions fail.
+	int rgbCpuTestFailMode = 0;   // 0 inert, 1 throw, 2 false
+	int rgbCpuTestFailLeft = 0;
+	void ReadRgbCpuFailSeam()
+	{
+		char v[32]{};
+		if (GetEnvironmentVariableA("VP_TEST_RGB_CPU_FAIL", v, sizeof(v)) == 0 || GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+			return;
+		const std::string text(v);
+		const size_t colon = text.find(':');
+		const std::string kind = text.substr(0, colon);
+		const std::string count = colon == std::string::npos ? std::string() : text.substr(colon + 1);
+		if ((kind != "throw" && kind != "false") || count.empty() || count.size() > 6 ||
+			count.find_first_not_of("0123456789") != std::string::npos || std::stoi(count) < 1)
+		{
+			return;
+		}
+		rgbCpuTestFailLeft = std::stoi(count);
+		rgbCpuTestFailMode = kind == "throw" ? 1 : 2;
+	}
 	std::vector<BYTE> dvFallbackPixels;
 	std::vector<uint32_t> tunnelSdrBgra;
 
@@ -531,6 +584,11 @@ struct VpvHostAccess::ImplState
 	double rebaseFactorX = 1.0;
 	std::string rebaseLogged;
 	VpRebaseWarmup::Controller rebaseWarmup;
+	// Fix soak-shader: the motion engine's shader warm-up (a worker compiles into the shared pl_cache before the engine's first estimate)
+	// and the render-thread shader-compile counter (cache growth between the frame's Begin and AfterRender, worker jobs excluded).
+	VpMotionWarmup::Controller motionWarmup;
+	ShaderCompileCounter shaderCompile;   // one per renderer: the render thread's frame window and the worker's jobs
+	std::vector<std::string> liveHooks;   // the last frame's hook chain by name, in the live order (NoteLiveHooks)
 	VpDebander::Module debander;
 	VpDebander::Params vpDebandParams;
 	double debandThreshold = 0.0;
@@ -675,7 +733,7 @@ struct VpvHostAccess::ImplState
 	bool dejudderMaskParamSet = false;
 	bool grainToleranceParamSet = false;
 	bool dejudderFillIgnoredLogged = false;
-	bool sourceRangeCpuLogged = false;
+	bool sourceRangeRowEngaged = false;
 	int sigmaDeltaDomainLogged = -1;
 	bool sigmaDeltaReorderLogged = false;
 	bool dejudderMaskNoSigmaLogged = false;
@@ -761,8 +819,12 @@ struct VpvHostAccess::ImplState
 		std::make_shared<ContentIntent::Observer>();
 	OutputEncodingRepair::Hook outputEncodingRepair;
 	bool outputEncodingRepairLogged = false;
+	// The one-time "repair active" line, from ANY path that inserts the repair (the frame's chain, the crossfade mix).
+	void NoteEncodingRepairActive(const pl_color_repr& targetRepr);
 	CustomHookChain::Chain sdrToneShape{ GlslHookLoader() };
 	FallbackStatus::Registry fallbacks;
+	uint64_t retiredChoiceSynced = ~uint64_t(0); // D11: RetiredChoice::SessionGeneration() last synced (never equal at first)
+	uint64_t rateAssumedSynced = ~uint64_t(0);   // P6-RATE: GeneralRate::AssumedRatesGeneration() last synced
 	DvHostStage dvStage{
 		GlslHookLoader(),
 		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },
@@ -772,6 +834,7 @@ struct VpvHostAccess::ImplState
 	bool sdrToneShapeConfigured = false;
 	int sdrToneShapeLogged = -1;
 	std::vector<const pl_hook*> frameHooks;
+	Vpv::NlsRetry::Hooks nlsRetryHooks;
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	struct S3FrameState
 	{
@@ -810,7 +873,17 @@ struct VpvHostAccess::ImplState
 	PassTimerHook::Hook passTimerHook;
 	GpuSpanTimers entranceSpans;
 	FeatureTextureIdle::Releaser extendedRangeIdle;
+	// P6-IDLE: the repair stack's textures, released after the feature has been off/idle (efficiencyFixes).
+	FeatureTextureIdle::Releaser debanderIdle, detailPulseIdle, textureRestoreIdle;
+	void NoteRepairTextureIdle(pl_gpu gpu);
+	// FP4: the temporal-detail read path (demand, shared-product reads, status). Off / Original: the first statement of OnFrame returns.
+	TdV2::TdHostConnection tdHost;
+	void NoteTemporalDetailHost(const pl_frame& renderImage, uint64_t sourceSequence);
 	FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+	// CB-A-4: the de-judder pair's GPU unpack results (the look-ahead worker and the render thread both feed it).
+	FallbackCatalog::LookAheadFailures dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
+	std::mutex dejudderPairFailuresMutex;
+	void NoteDejudderPairUnpack(bool failed, const std::string& what);
 	FallbackCatalog::LookAheadFailures sourceAheadFailures =
 		FallbackCatalog::SourceResolutionWorker();
 	double pulldownFilmHz = 0.0;
@@ -818,10 +891,11 @@ struct VpvHostAccess::ImplState
 	int pulldownCadence = 0;
 	bool pulldownAcquiring = false;
 	uint64_t pulldownSkipped = 0;
-	std::vector<ConfiguredShaderRule> requestedShaderSelection;
-	std::string requestedShaderSelectorRaw;
-	bool requestedShaderSelectionSet = false;
-	std::string appliedTemporalDither = "auto";
+	// CF-C SHADERSEL: the user's resolved shader selection, recorded by Bill's SetConfiguredShaderSelection through
+	// VpvHostAccess::OnShaderSelection; the chain reconfigures when its generation moves past the applied one.
+	Vpv::RendererHost::ShaderSelectionRecord shaderSelection;
+	uint64_t appliedShaderGeneration = 0;
+	std::string appliedTemporalDither;   // empty until the first frame configures the chain
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;
 	uint64_t lastRenderLockedGeneration = 0;
@@ -837,6 +911,12 @@ struct VpvHostAccess::ImplState
 	bool drawUploadAttempted = false;
 	bool drawUploadReused = false;
 	bool drawUploadedRgbRaw = false;
+	bool drawRgbCpuFallback = false;
+	bool vpUploadedRgbCpuFallback = false;
+	VpvUploadedRepr vpUploadedRepr;
+	VideoFrameFormatterOutputContract drawRgbCpuContract{};
+	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
+	std::string unknownSourceRangeLogged;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
 	bool lastRawFullRange = false;
@@ -922,6 +1002,9 @@ struct VpvHostAccess::ImplState
 		bool bt2020,
 		pl_tex& rgb,
 		pl_tex& luma);
+	void EngageRgbCpuConversionRow();
+	void ReleaseRgbCpuConversionRow();
+	bool UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state);
 	bool UnpackDolbyVisionOnCpu(
 		const ConvertedPayload& payload,
 		int width,
@@ -933,6 +1016,11 @@ struct VpvHostAccess::ImplState
 		int height,
 		pl_tex (&planes)[2],
 		bool sessionFallback = true);
+	// Fix soak-shader: one call per picture from the entrance planner (MotionWarmupHost.inl).
+	void PlanMotionWarmup(const pl_frame& renderImage, const pl_frame& target);
+	// The motion engine is wanted but its shaders are not compiled yet (the warm-up gate holds the estimate, visibly).
+	bool MotionEstimateHeld();
+	void NoteLiveHooks(const std::vector<const pl_hook*>& hooks, const pl_hook* nls);
 	void PlanEntrance(
 		pl_frame& renderImage,
 		pl_frame& target,
@@ -1010,6 +1098,7 @@ struct VpvHostAccess::ImplState
 		uint64_t aSequence,
 		uint64_t bSequence,
 		bool ahead = false);
+	void NoteLaneAheadHost();   // CFA-3B: binds the slot job's matcher + ring once, then the per-frame decision (VectorEngineEstimate.inl)
 	void UpdateDejudderEstimate(
 		const std::shared_ptr<const ConvertedPayload>& next,
 		const std::shared_ptr<const ConvertedPayload>& current,
@@ -1215,19 +1304,6 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	void WaitForDequeueLocked(
 		std::unique_lock<std::mutex>& lock,
 		bool wakeOnCalibrationPattern = false);
-	static bool WaitForDequeueBillFallback(
-		LibplaceboVideoRenderer& r,
-		std::unique_lock<std::mutex>& lock,
-		bool alreadyReady)
-	{
-		if (!alreadyReady)
-		{
-			r.m_queueChanged.wait(lock, [&r]() {
-				return r.m_stopRequested || r.CanDequeueLocked();
-			});
-		}
-		return false;
-	}
 	void OnTimedVideoFrame(VideoFrame& videoFrame, const FileFrameTiming& timing);
 	bool FileFrameSlotFreeLocked() const;
 	bool WaitForFileFrameSlot(uint32_t timeoutMs);
@@ -1472,6 +1548,19 @@ namespace VpvHostStore
 		}
 		// Destroy outside StoreMutex so destructors/callbacks cannot deadlock on StoreMutex.
 		doomed.reset();
+		// The hub keys its host entry, Original-pathway fact, fix switches and current frame by this address: forget them
+		// here so every DestroyImpl-only branch (not just GpuReleased) leaves nothing behind. Idempotent. A host the hub still
+		// holds as gpuLive was freed without GpuReleased: said once per destroy, never silent.
+		try
+		{
+			auto& hub = Vpv::Hub::ExtensionHub::Instance();
+			if (hub.HasHost(billImpl))
+				DebugLog::Log("VP-V host %p destroyed without GpuReleased", billImpl);
+			hub.ForgetHost(billImpl);
+		}
+		catch (...)
+		{
+		}
 	}
 
 	inline VpvHostAccess::RendererState& RendererOf(LibplaceboVideoRenderer& billRenderer)
@@ -1490,6 +1579,13 @@ namespace VpvHostStore
 		std::lock_guard<std::mutex> lock(StoreMutex());
 		const auto it = RendererMap().find(billRenderer);
 		return it != RendererMap().end() ? it->second.get() : nullptr;
+	}
+
+	// True while a VP-V RendererState exists for this renderer address. Only Vpv::Renderer creates one (its constructor); a plain
+	// LibplaceboVideoRenderer never gets one (every host hook reads the pathway first and a renderer without state is Original).
+	inline bool HasRendererState(const LibplaceboVideoRenderer* billRenderer)
+	{
+		return FindRenderer(billRenderer) != nullptr;
 	}
 
 	inline void DestroyRenderer(const LibplaceboVideoRenderer* billRenderer) noexcept

@@ -407,10 +407,12 @@ namespace GrainNodeTestsNs
 			Assert::IsTrue(node.Acquire(14, Desc(), "temporal_detail", render).status == GrainStatus::Live, L"a later frame recovers");
 		}
 
-		// Pure-CPU shader body fingerprint and ViewGlsl version pin (moved from GrainUnitGpuTests per RP-12).
-		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
+		// Pure-CPU ViewGlsl version pin (moved from GrainUnitGpuTests per RP-12). P6-GRAIN-TESTS item 3 (FP M-12): the
+		// FullShaderFingerprint() pin formerly here (re-pinned from new output in dc96a08ae / c53234157 / 1c55a58a3, no in-test
+		// check) now lives only in GrainSplitV3GpuTests::V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound, beside the CPU-law
+		// parity check that backs it.
+		TEST_METHOD(GrainUnitViewGlslEmbedsTheUnitVersionAndAccessors)
 		{
-			Assert::AreEqual(uint64_t(0xb91bc301c48fd99full), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match Wave P3 bit-exact 32x32 4K kernel text");
 			const double cu10in16 = 64.0 / 65535.0;
 			const std::string full = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Full, cu10in16);
 			const std::string compact = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Compact, cu10in16);
@@ -915,6 +917,7 @@ namespace GrainNodeTestsNs
 			// ---- Part (a): registration failure visibility, tried_ latch, Forget reset, and same-size recovery ----
 			{
 				VpSkeleton::SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				FakeDemand demand;
 				demand.memo = &memo;
 				demand.refuse = true;
@@ -1213,6 +1216,7 @@ namespace GrainNodeTestsNs
 			};
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			ReplaceDemand demand;
 			demand.memo = &memo;
 
@@ -1359,6 +1363,7 @@ namespace GrainNodeTestsNs
 			};
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			CpuDemand demand;
 			demand.memo = &memo;
 
@@ -1450,6 +1455,7 @@ namespace GrainNodeTestsNs
 			const std::vector<uint16_t> p1HalfOnly(p1HalfAndQuarter.begin(), p1HalfAndQuarter.begin() + static_cast<std::ptrdiff_t>(nHalf));
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 42u;
 			const uint64_t kSeqHalfOnly = 43u;
 

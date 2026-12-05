@@ -27,6 +27,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	double nominalSourceRateHz,
 	const VideoState& state)
 {
+	NoteTemporalDetailHost(renderImage, sourceSequence);   // FP4: temporal-detail read path (returns at once while off / Original)
 	// fx/dv-frame-quiet (refs/121): VP issues no native D3D11 work inside libplacebo's frame. Arm here (VP pathways only); the R12 AfterPresent
 	// seam ends the frame (the monitor's tile pass + copy, the hooks' deferred copies, one flush only if that work ran).
 	FrameQuiet::Deferred& frameQuiet = FrameQuiet::Deferred::ForThisThread();
@@ -91,6 +92,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			vpv.sourceAnalysis.sourceMonitorDvLogged = true;
 		}
 	}
+	// U7 demand-driven (owner 2026-12-05 10:18): the monitor is fed on the VP-V pathway, so its latch reads U7 (store raised by demand).
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, vpv.sourceAnalysis.sourceMonitorSequence != 0);
 	double wanted = 1.0, wantedX = 1.0;
 	vpv.sourceAnalysis.sourceMonitor.SetSelection(vpvSettings.sourceResolution);
 	vpv.sourceAnalysis.sourceMonitor.SetTextGuard(vpvSettings.sourceResolutionTextGuard);
@@ -98,6 +101,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	vpv.sourceAnalysis.sourceMonitor.SetCodingFixes(vpvSettings.sourceCodingFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetLatchFixes(vpvSettings.sourceResolutionLatchFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetCutFixes(vpvSettings.sourceResolutionCutFixes);
+	vpv.sourceAnalysis.sourceMonitor.SetKernelMatch(vpvSettings.rebaseKernelMatch);
 	vpv.sourceAnalysis.sourceMonitor.SetEngageTiming(
 		vpvSettings.sourceResolutionEngageMaxWait,
 		vpvSettings.sourceResolutionCrossfade,
@@ -172,6 +176,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			rebaseFactor = warm.y;
 		}
 		if (warm.fallbackChanged) SyncFallback(warm.fallback); // VPV-HOOK
+		PlanMotionWarmup(renderImage, target); // VPV-HOOK
 	} // VPV-HOOK
 	// Silent-fallbacks batch: with scaling.rebase switched off the planes stay native, so every
 	// downstream stage (debander, detail pulse, texture restore, adaptive upscale) uses factor 1.
@@ -250,6 +255,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		DiagnosticHistory::Global().RecordDecision("srcres-factor", vpvSettings.sourceResolution.c_str(),
 			nativeHeight, static_cast<int64_t>(sourceSequence), rebaseFactorX, rebaseFactor);
 	}
+	// CB-B-8: visible, not only logged (motion-engine exclusivity is unchanged).
+	SyncFallback(FallbackCatalog::RebaseForcedToOne(wanted < 1.0 || wantedX < 1.0, temporal,
+		temporalRenderer.Mixing() ? "smooth motion" : "deinterlace"));
 	std::string state;
 	if ((wanted < 1.0 || wantedX < 1.0) && rebasePaused)
 		state = "Re-base: paused " + std::to_string(rebasePauseSeconds) + " s after a failure (" + sourceRebase.LastError() +
@@ -475,6 +483,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		luma ? luma->params.w : 0, nativeHeight,
 		target.crop, targetLuma ? targetLuma->params.w : 0, targetLuma ? targetLuma->params.h : 0,
 		temporal, renderImage.crop, &vpvSettings.adaptive, route4kFrameSeconds, route4kWBase);
+	NoteRepairTextureIdle(d3d11 ? d3d11->gpu : nullptr);
 }
 }
 
@@ -484,6 +493,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 void VpvHostAccess::ImplState::ResetEntrancePlan()
 {
 	sourceAutoActive.store(false, std::memory_order_release);
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, false);   // Original pathway: the U7 raise is withdrawn
 	if (sourceRebase.Kernel() != -1)
 		sourceRebase.SetKernel(-1);
 	if (vpv.sourceAnalysis.sourceMonitorSequence != 0)

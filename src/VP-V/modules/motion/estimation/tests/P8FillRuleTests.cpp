@@ -48,7 +48,8 @@ namespace VideoProcessorTest
 
 		struct Setup
 		{
-			CameraLinkTest::Rig rig;
+			// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the fit's blocks (PanJob: 240 x 135), so the graph is sized for that picture.
+			CameraLinkTest::Rig rig{ 2, CameraLinkTest::SynthDims() };
 			FrameAnalysis::Store store;
 			CameraLink::CameraLinkCore core;
 			FakeDevice device;
@@ -65,6 +66,8 @@ namespace VideoProcessorTest
 				// field read). Without it the worker counts fieldNoStorage and P8 has no labels.
 				core.SetFieldSources(workerField ? rig.FieldSource() : VpSkeleton::LaneLeaseSource(), VpSkeleton::LaneLeaseSource());
 				fill.SetFieldSource(rig.FieldSource());
+				// P-CAMERA-ACQUIRE: P8 reads the P7 record from the P7 slot (CameraLabelFill::SetP7Source; no-op at base).
+				CameraLinkTest::TrySetP7Source(fill, CameraLinkTest::P7SourceOf(rig), 0);
 				core.AttachGraph(rig.table.get(), rig.bytes.get(), rig.indicator.get());
 				CameraLink::TimingFacts tf;
 				tf.measuredSourceHz = 24;
@@ -167,6 +170,12 @@ namespace VideoProcessorTest
 				l.generation = gen.load();
 				return l;
 			});
+			// P-CAMERA-ACQUIRE: the P7 product's lease (P8 reads the record from its slot) follows the same generation too.
+			CameraLinkTest::TrySetP7Source(fill, [&gen, table, bytes, ind]() {
+				VpSkeleton::LaneLease l = VpSkeleton::LaneLease::Borrow(table, bytes, ind);
+				l.generation = gen.load();
+				return l;
+			}, 0);
 			oldState.reset();
 			Assert::AreEqual(uint64_t(1), fill.LaneGeneration());
 			Assert::IsFalse(weakOld.expired(), L"generation 1 is owned by the fill's lease (and the source's capture)");
@@ -374,6 +383,8 @@ namespace VideoProcessorTest
 			Capture cap;
 			CameraLink::CameraLabelFill fill(*t.rig.table, *t.core.Link(), cap, t.rig.indicator.get());
 			fill.SetFieldSource(t.rig.FieldSource());
+			// P-CAMERA-ACQUIRE: P8 reads the P7 record from the P7 slot (CameraLabelFill::SetP7Source; no-op at base).
+			CameraLinkTest::TrySetP7Source(fill, CameraLinkTest::P7SourceOf(t.rig), 0);
 			fill.GapWork()->RunChunk(1000);
 			Assert::AreEqual(1, cap.calls);
 			Assert::IsTrue(!cap.fx.empty() && cap.fx.front() == 42.5f && cap.fx.back() == 42.5f, L"the device got the slot's field, not the fit's input");

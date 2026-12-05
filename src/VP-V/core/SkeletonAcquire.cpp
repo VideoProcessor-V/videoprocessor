@@ -155,6 +155,39 @@ std::vector<uint64_t> SkeletonMemo::GpuNeedLevels(QueueMode mode, const DelayBud
     return AheadLevels(n);
 }
 
+uint64_t SkeletonMemo::GpuNeedLevelsInto(std::vector<uint64_t>& out) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    QueueWindow own = window_;
+    if (!windowSet_) {
+        own.ahead = ahead_;
+        own.aheadCompute = 0;
+    }
+    FillAheadNeedLocked(needScratch_, own, QueueMode::Normal, nullptr, true);
+    // The ladder's levels depend on exactly: window.back, window.aheadCompute and each cost's id / form / bytes / class / declared depth
+    // (mode Normal and no budget: no S-C step). FNV-1a over those.
+    uint64_t sig = 0xCBF29CE484222325ull;
+    const auto mix = [&sig](uint64_t v) { sig = (sig ^ v) * 0x100000001B3ull; };
+    mix(needScratch_.window.back);
+    mix(needScratch_.window.aheadCompute);
+    mix(needScratch_.costs.size());
+    for (const AheadCost& c : needScratch_.costs) {
+        mix(c.id);
+        mix(c.form);
+        mix(c.bytesPerFrame);
+        mix(uint64_t(c.cls));
+        mix(c.declaredDepth);
+    }
+    if (!needCached_ || sig != needSig_) {
+        needLevels_ = AheadLevels(needScratch_);
+        needSig_ = sig;
+        needCached_ = true;
+        ++needVersion_;
+    }
+    out.assign(needLevels_.begin(), needLevels_.end());
+    return needVersion_;
+}
+
 uint64_t SkeletonMemo::GpuNeedBytes() const
 {
     const std::vector<uint64_t> levels = GpuNeedLevels();
@@ -294,10 +327,18 @@ AheadNeed SkeletonMemo::MakeAheadNeed(const QueueWindow& w, QueueMode mode, cons
 AheadNeed SkeletonMemo::AheadNeedLocked(const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget, bool gpuOnly) const
 {
     AheadNeed n;
+    FillAheadNeedLocked(n, w, mode, budget, gpuOnly);
+    return n;
+}
+
+void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget, bool gpuOnly) const
+{
     n.window = w;
     n.grantBytes = gpuGranted_ ? gpuBudget_ : 0u;
     n.heldBytes = gpuBytes_;
     n.mode = mode;
+    n.costs.clear();
+    n.budgetFed = false;
     if (budget != nullptr) {
         n.budget = *budget;
         n.budgetFed = true;
@@ -338,7 +379,6 @@ AheadNeed SkeletonMemo::AheadNeedLocked(const QueueWindow& w, QueueMode mode, co
     });
     if (gpuOnly)
         n.window.back = back;
-    return n;
 }
 
 uint16_t SkeletonMemo::DeclaredFillHistory() const
@@ -396,6 +436,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
     const Key key{ id, seq, uint8_t(form), v };
     const bool renderThread = OnRenderThreadLocked();
+    const bool declaredRenderThread = OnDeclaredRenderThreadLocked();
 
     // Re-entrancy: an owner fill on this thread asking THIS memo for the key it is filling would wait for itself.
     for (const FillingKey& k : FillingOnThisThread())
@@ -403,7 +444,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             return Fail(counters_[id], id, seq, AcquireCause::Reentrant);
 
     // GPU forms are render thread (their textures and fences are the render GPU device's).
-    if (form == AcquireForm::Gpu && !renderThread)
+    if (form == AcquireForm::Gpu && !declaredRenderThread)
         return Fail(counters_[id], id, seq, AcquireCause::WrongThread);
 
     // G2 (a'): off the render thread, a lane CPU product's PUBLISHED bytes (copied out through its lease).
@@ -561,7 +602,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     if ((v.Axes() & ~ow->variantAxes) != 0u || v.precision == kPrecisionFloat16)  // float16 is not 12-bit safe: every owner declines it, visibly (N2)
         return Fail(c, id, seq, AcquireCause::VariantUndeclared);
-    if (ow->renderThreadOnly && !renderThread)
+    if (ow->renderThreadOnly && !declaredRenderThread)
         return Fail(c, id, seq, AcquireCause::WrongThread);
     uint64_t reserve = 0;
     const bool allowViewOnly = ow->view || ow->hybridViewOrOwned;
@@ -716,6 +757,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     if (out.scope != OwnerFillOutput::Scope::FillDefault)
         e->frameScoped = out.scope == OwnerFillOutput::Scope::Frame;   // per-result lifetime (design s2.3)
+    // A zero-work view fill: a frame-scoped GPU view that allocated nothing and names the resource it views.
+    const bool zeroWorkView = form == AcquireForm::Gpu && out.gpu.bytes == 0 && out.gpu.resource != nullptr
+                           && (!gpuContext || gpuContext->Made() == 0) && e->frameScoped;
+    const void* const viewedResource = out.gpu.resource;
     e->bytes = std::move(out.bytes);
     e->gpu = std::move(out.gpu);
     if (!e->orphaned) {
@@ -726,8 +771,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         cpuBytes_ += e->bytes.size();
     }
     e->state = Entry::Ready;
-    if (!acquireUnitName.empty())   // compute-once detector 2 (B1 fold-in): one owner fill per (product, form, variant, frame), recorded only when filled
-        ComputeOnce::Note(acquireUnitName.c_str(), int64_t(seq), ComputeOnce::Variant(int64_t(form) + 1, int64_t(v.plane) | (int64_t(v.scale) << 8) | (int64_t(v.codeUnit) << 16) | (int64_t(v.precision) << 24), (int64_t(v.width) << 32) | v.height, v.sigmaMilli), nullptr, acquireCaller);
+    if (!acquireUnitName.empty() && NoteThisFillLocked(key, zeroWorkView, viewedResource, e->epoch))
+        NoteAcquireFill(acquireUnitName, seq, form, v, acquireCaller);   // compute-once detector 2 (B1 fold-in): recorded only when filled
     ++c2.filledAtRead;
     if (e->ahead)
         ++c2.aheadFilled;
@@ -768,6 +813,29 @@ bool SkeletonMemo::HasReadyCpu(ProductId id, uint64_t seq, VariantKey v, size_t*
     return ok;
 }
 
+void SkeletonMemo::NoteAcquireFill(const std::string& unit, uint64_t seq, AcquireForm form, const VariantKey& v, const void* caller)
+{
+    const int64_t a = int64_t(form) + 1;
+    const int64_t b = int64_t(v.plane) | (int64_t(v.scale) << 8) | (int64_t(v.codeUnit) << 16) | (int64_t(v.precision) << 24);
+    const int64_t c = (int64_t(v.width) << 32) | v.height;
+    ComputeOnce::Note(unit.c_str(), int64_t(seq), ComputeOnce::Variant(a, b, c, v.sigmaMilli), nullptr, caller);
+}
+
+// A zero-work view of the same resource, in the same epoch, for one key is a re-publication across a frame-scope
+// boundary, not a computation, so it is not noted. A view of a different resource (a second upload) is still noted.
+bool SkeletonMemo::NoteThisFillLocked(const Key& key, bool zeroWorkView, const void* resource, uint64_t epoch)
+{
+    if (!zeroWorkView)
+        return true;
+    const auto it = viewRecords_.find(key);
+    if (it != viewRecords_.end() && it->second.resource == resource && it->second.epoch == epoch)
+        return false;
+    viewRecords_[key] = ViewRecord{ resource, epoch };
+    while (viewRecords_.size() > kMaxViewRecords)
+        viewRecords_.erase(viewRecords_.begin());   // the map is ordered by (id, seq, ...): bounded, never unbounded growth
+    return true;
+}
+
 void SkeletonMemo::OnSeal(uint64_t seq)
 {
     std::vector<std::shared_ptr<Entry>> drop;
@@ -779,9 +847,16 @@ void SkeletonMemo::OnSeal(uint64_t seq)
                 haveReleased_ = false;
                 releasedThrough_ = 0;
             }
+            viewRecords_.clear();   // the old numbering: no view record can match a new frame
             presented_ = 0;   // POD1-H3: backward sequence restart invalidates monotonic presented_
             presentKnown_ = false;
             presentNoted_ = false;
+        }
+        for (auto vr = viewRecords_.begin(); vr != viewRecords_.end();) {   // older frames cannot be re-acquired
+            if (vr->first.seq < seq)
+                vr = viewRecords_.erase(vr);
+            else
+                ++vr;
         }
         numberingMayRestart_ = false;   // after a BumpEpoch the older epoch's spots go below; this epoch's fills stay
         stalledAcrossBump_ = false;
@@ -829,6 +904,7 @@ void SkeletonMemo::Clear()
     {
         std::lock_guard<std::mutex> g(mutex_);
         ReleaseIfLocked([](const Entry&) { return true; }, drop);
+        viewRecords_.clear();
         if (!stale_.empty()) {
             const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;
             for (auto& s : stale_) {

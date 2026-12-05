@@ -330,10 +330,16 @@ namespace CrossfadeMixTestsNs
 	public:
 		TEST_METHOD(CrossfadeGpuKeepsBtbWtwOnARamp)
 		{
-			// A grey ramp with BTB and WTW columns, the path being left at half size, weight 0.5
-			// (forced), extended range on, without and with a calibration LUT (an affine 17^3 LUT):
-			// VP's mix equals the new path alone (+-1 code; the ramp is flat across each column,
-			// so both paths have the same values); libplacebo's mixer is logged (it clipped BTB).
+			// A grey ramp with BTB and WTW columns, the path being left at half size, extended range on,
+			// without and with a calibration LUT (an affine 17^3 LUT). N4 (TR-16): the path being left
+			// has its own per-column codes, every one different from the new path's and with BTB and
+			// WTW codes on both sides (neighbours swapped), so a mixer that ignored `from` cannot pass.
+			// At each forced weight w (the new path's weight, CrossfadeMix::Mixer::WithMix) VP's mix
+			// equals the weighted midpoint (1 - w) * fromAlone + w * toAlone of the two paths rendered
+			// alone, +-1 code: each alone render is rounded to a code (<= 0.5, and a convex mix of the
+			// two errors stays <= 0.5) and the mixed render rounds once (<= 0.5). The columns are flat
+			// across their centres, so the half-size path being left has its full-size values there.
+			// libplacebo's mixer is logged (it clipped BTB).
 			pl_log_params logParams{};
 			logParams.log_level = PL_LOG_NONE;
 			pl_log log = pl_log_create(PL_API_VER, &logParams);
@@ -344,8 +350,22 @@ namespace CrossfadeMixTestsNs
 			Assert::IsNotNull(d3d, L"Could not create the libplacebo test device");
 			pl_renderer renderer = pl_renderer_create(log, d3d->gpu);
 			const std::vector<int> codes = { 4, 16, 40, 64, 100, 300, 600, 900, 940, 980, 1019 };
+			const std::vector<int> fromCodes = { 16, 4, 64, 40, 300, 100, 900, 600, 980, 1019, 940 };
 			const ExtendedRangeGpuProbe::Planes to = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
-			const ExtendedRangeGpuProbe::Planes from = ExtendedRangeGpuProbe::Greys(codes, 16, 8);
+			const ExtendedRangeGpuProbe::Planes from = ExtendedRangeGpuProbe::Greys(fromCodes, 16, 8);
+			// The libplacebo / unprotected mixers keep the same codes on both paths: their control below
+			// (>= 25 codes crushed vs the new path alone) is derived for a path being left equal to it.
+			const ExtendedRangeGpuProbe::Planes fromSame = ExtendedRangeGpuProbe::Greys(codes, 16, 8);
+			// The path being left alone at the output size: the expectation's `from` term.
+			const ExtendedRangeGpuProbe::Planes fromFull = ExtendedRangeGpuProbe::Greys(fromCodes, 32, 16);
+			// Negative-control floor, derived: the closest from/to pair is 12 input codes apart (4 / 16);
+			// limited in and limited out at the same transfer map codes 1:1 (the LUT's grey gain on
+			// green is 0.03 + 0.92 + 0.02 = 0.97), so at w <= 0.5 the midpoint sits >= 0.5 * 12 * 0.97
+			// = 5.8 codes from the new path alone; less the +-1 bar, a mixer ignoring `from` is off by
+			// more than 1 code in EVERY column.
+			int closestPair = 1024;
+			for (size_t i = 0; i < codes.size(); ++i) closestPair = (std::min)(closestPair, std::abs(fromCodes[i] - codes[i]));
+			Assert::AreEqual(12, closestPair, L"the floor's derivation assumes the closest pair is 12 codes apart");
 			const std::vector<float> lutData = AffineLut(17);
 			pl_custom_lut lut{};
 			lut.signature = 0x4655;
@@ -355,13 +375,16 @@ namespace CrossfadeMixTestsNs
 			{
 				const pl_custom_lut* l = withLut ? &lut : nullptr;
 				const FadeResult alone = RenderFade(d3d->gpu, renderer, to, from, l, 0, 0.5, int(codes.size()), 32);
-				const FadeResult old = RenderFade(d3d->gpu, renderer, to, from, l, 1, 0.5, int(codes.size()), 32);
+				const FadeResult fromAlone = RenderFade(d3d->gpu, renderer, fromFull, from, l, 0, 0.5, int(codes.size()), 32);
+				const FadeResult old = RenderFade(d3d->gpu, renderer, to, fromSame, l, 1, 0.5, int(codes.size()), 32);
 				const FadeResult vp = RenderFade(d3d->gpu, renderer, to, from, l, 2, 0.5, int(codes.size()), 32);
-				const FadeResult unprotected = RenderFade(d3d->gpu, renderer, to, from, l, 3, 0.5, int(codes.size()), 32);
-				Assert::IsTrue(alone.ok && vp.ok, W("render failed: " + alone.error + " / " + vp.error).c_str());
-				int worst = 0;
-				for (size_t i = 0; i < codes.size(); ++i) worst = (std::max)(worst, std::abs(vp.columns[i] - alone.columns[i]));
+				const FadeResult unprotected = RenderFade(d3d->gpu, renderer, to, fromSame, l, 3, 0.5, int(codes.size()), 32);
+				Assert::IsTrue(alone.ok && fromAlone.ok && vp.ok,
+					W("render failed: " + alone.error + " / " + fromAlone.error + " / " + vp.error).c_str());
+				Assert::IsTrue(fromAlone.columns[1] < fromAlone.columns[2] && fromAlone.columns[9] > fromAlone.columns[8],
+					W("the path being left carries BTB and WTW alone: " + ExtendedRangeGpuProbe::Join(fromAlone.columns)).c_str());
 				const std::string text = std::string(withLut ? "LUT: " : "no LUT: ") + "alone " + ExtendedRangeGpuProbe::Join(alone.columns) +
+					" | from alone " + ExtendedRangeGpuProbe::Join(fromAlone.columns) +
 					" | VP mix " + ExtendedRangeGpuProbe::Join(vp.columns) +
 					" | libplacebo mix " + (old.ok ? ExtendedRangeGpuProbe::Join(old.columns) : old.error) +
 					" | unprotected linear mix " + (unprotected.ok ? ExtendedRangeGpuProbe::Join(unprotected.columns) : unprotected.error);
@@ -374,8 +397,31 @@ namespace CrossfadeMixTestsNs
 					(unprotected.columns[0] - alone.columns[0]) >= 25 &&
 					(alone.columns[10] - unprotected.columns[10]) >= 25,
 					W("negative control: unprotected linear-light crossfade must crush BTB/WTW by >= 25 codes: " + text).c_str());
-				Assert::IsTrue(worst <= 1, W(text).c_str());
 				Assert::IsTrue(alone.columns[0] < alone.columns[3], W("BTB below black: " + text).c_str());
+				// The weighted midpoint per column at the forced weight (0.5 as before; 0.25 as well, so a
+				// mixer that swapped the weights cannot pass either).
+				for (const double w : { 0.5, 0.25 })
+				{
+					const FadeResult mixed = w == 0.5 ? vp : RenderFade(d3d->gpu, renderer, to, from, l, 2, w, int(codes.size()), 32);
+					Assert::IsTrue(mixed.ok && mixed.columns.size() == codes.size(), W("VP mix failed: " + mixed.error).c_str());
+					double worst = 0.0, closestToOnly = 1e9;
+					for (size_t i = 0; i < codes.size(); ++i)
+					{
+						const double expected = (1.0 - w) * fromAlone.columns[i] + w * alone.columns[i];
+						worst = (std::max)(worst, std::fabs(mixed.columns[i] - expected));
+						// Negative control: the same bar evaluated against the new path alone (a mixer
+						// ignoring `from`, the expectation the old test used).
+						closestToOnly = (std::min)(closestToOnly, std::fabs(double(mixed.columns[i] - alone.columns[i])));
+					}
+					char bars[320];
+					snprintf(bars, sizeof(bars), " | w %.2f: VP mix %s; worst vs weighted midpoint %.2f codes, closest vs new path alone %.2f codes",
+						w, ExtendedRangeGpuProbe::Join(mixed.columns).c_str(), worst, closestToOnly);
+					const std::string line = text + bars;
+					Logger::WriteMessage(line.c_str());
+					Assert::IsTrue(worst <= 1.0, W("VP mix is the weighted midpoint of both paths (+-1 code): " + line).c_str());
+					Assert::IsTrue(closestToOnly > 1.0,
+						W("negative control: against the new path alone the bar must fail in every column: " + line).c_str());
+				}
 				Assert::IsTrue(vp.columns[0] < vp.columns[3] && vp.columns[10] > vp.columns[8], W("BTB/WTW kept by the VP mix: " + text).c_str());
 			}
 			pl_renderer_destroy(&renderer);

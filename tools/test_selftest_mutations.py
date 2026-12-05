@@ -72,16 +72,29 @@ class RunComplianceMutations(unittest.TestCase):
         m.run_one = lambda root, td, name, *a, **k: {"name": name, "status": "PASS", "rc": 0, "note": "", "tail": []}
         self.assertTrue(fails(m))
 
-    def test_a_run_one_that_never_skips_an_absent_script_fails_the_selftest(self):
+    def test_a_run_one_that_passes_an_absent_script_fails_the_selftest(self):
         m = load("run_compliance.py")
         real = m.run_one
 
-        def no_skip(root, td, name, script, *a, **k):
+        def absent_passes(root, td, name, script, *a, **k):
             r = real(root, td, name, script, *a, **k)
-            if r["status"] == "SKIP":
+            if not os.path.isfile(os.path.join(td, script)):
                 r = dict(r, status="PASS", rc=0)
             return r
-        m.run_one = no_skip
+        m.run_one = absent_passes
+        self.assertTrue(fails(m))
+
+    def test_a_run_one_that_quietly_skips_an_absent_script_fails_the_selftest(self):
+        # P6-CHECKERS T-11: the old fail-open behaviour (absent = SKIP, rc None, exit unchanged) must trip the selftest.
+        m = load("run_compliance.py")
+        real = m.run_one
+
+        def absent_skips(root, td, name, script, *a, **k):
+            r = real(root, td, name, script, *a, **k)
+            if not os.path.isfile(os.path.join(td, script)):
+                r = dict(r, status="SKIP", rc=None, note="absent in this tree")
+            return r
+        m.run_one = absent_skips
         self.assertTrue(fails(m))
 
     def test_a_duplicated_tool_name_fails_the_selftest(self):

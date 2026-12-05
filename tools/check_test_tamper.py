@@ -13,12 +13,19 @@ outside a conflict and every added line are. A file equal to its first-parent bl
 by its whole diff against the first parent (fail closed). The classes:
 
   test       src/**/tests/**, *Tests.cpp, *Test.cpp, tools/**/test_*.py
-             (a test-ADDING-only change passes with a note: only added lines, no removed/edited line)
+             (a NEW test file passes with a note. An add-only edit of an EXISTING test file passes with a note ONLY when
+             every added hunk is a whole new unit: C++ TEST_METHOD/TEST_CLASS with its attribute block, Python def test_/
+             class Test, PowerShell Test- function or Pester Describe/Context/It. The braces balance inside the hunk, the
+             unit name is new to the parent file, no skip/ignore marker, no preprocessor line but #include, no insertion
+             mid-body, below a decorator or between an attribute block and its method, nothing outside the units. The
+             parent blob must be readable: otherwise rc 2. Anything else is flagged, because it can weaken a test)
   checker    tools/check_*.py, tools/run_compliance.py, tools/run_chain_gate.ps1, tools/vp_footprint.py,
-             tools/vpv_tests/pairwise.py (any change needs a waiver)
+             tools/vpv_tests/pairwise.py, tools/producer_chain_map.json, tools/migration_path_map.py,
+             tools/master_settings_common.py, tools/soak/report.py (any change needs a waiver)
   selftest   removed/edited assert or selftest lines in any other tools/**/*.py (needs a waiver)
   baseline   tools/*baseline*.json, tools/private_copies_declared.json, docs/audit/*baseline*.json,
-             *budget*.json (a change that only REMOVES lines, i.e. a shrink, passes with a note)
+             *budget*.json (a change that only REMOVES lines, i.e. a shrink, passes with a note), plus
+             tools/soak/thresholds.json and tools/timing-budgets.cfg (a bar: removing one loosens it, so NO shrink exemption)
   register_owner  an added/edited/removed ProductRows() row in src/VP-V/core/ProductCatalog.h (its folder is a register owner)
   allowlist  a changed line, in any other file, naming ALLOW_SITES, CoverageAllowList,
              known_false_positive, knownFailures or an ALLOW list/entry (removal-only passes with a note)
@@ -82,6 +89,8 @@ CHECKER_GLOBS = [
     "tools/test-categories.json", "tools/categories_lib.py", "tools/gen_test_filters.py",
     "tools/run_py_suites.py", "tools/run_ldet_replay.ps1", "tools/test_filters.ps1",
     "tools/producer_chain.py", "tools/gen_vpv_tiers.py",
+    # T-7: inputs the gate scripts read (maps, shared helpers, the soak report) steer a verdict like a checker does
+    "tools/producer_chain_map.json", "tools/migration_path_map.py", "tools/master_settings_common.py", "tools/soak/report.py",
 ]
 PS1_PACKAGING_RX = re.compile(r"^tools/(?!test_)[^/]+_packaging\.ps1$")
 PY_TEST_RX = re.compile(r"^tools/(?:.+/)?test_[^/]+\.py$")
@@ -95,7 +104,11 @@ BASELINE_GLOBS = ["tools/*baseline*.json", "tools/private_copies_declared.json",
                   # exactly like a budget does, so adding to either needs a WAIVER trailer too
                   "docs/audit/hook-approvals.json", "docs/audit/hook-sites.json",
                   # 07-NEW-01: release overlay / manifest pin onnxruntime_minimum_version and model SHA-256 digests
-                  "packaging/*.json"]
+                  "packaging/*.json",
+                  # T-7: soak thresholds and timing budgets are numeric bars
+                  "tools/soak/thresholds.json", "tools/timing-budgets.cfg"]
+# A shrink of these loosens a bar (removing a threshold or a budget line), so it is never a "baseline shrink" note.
+BASELINE_NO_SHRINK = ("tools/soak/thresholds.json", "tools/timing-budgets.cfg")
 # Ledger of commits whose waiver was gated but not written in the required trailer form (R14-108). A commit counts as
 # ledger-waived only if its sha is listed AND its gate_record file exists under the gate root (VP_GATE_ROOT or --gate-root).
 LEDGER_PATH = "docs/audit/waiver-ledger.json"
@@ -107,8 +120,8 @@ LEGACY_BASE = "fc757b1bc985d8ddde84a31b970ef41c60dff705"
 LEGACY_TIP = "57f9a545acec61dc501b1b905d4780afa2b43b1b"
 GRANT_DIR = "waiver-grants"
 GRANTORS = ("coordinator", "owner")
-# GATE-BILLFILE-CHECK: Bill baseline ref (upstream commit outside src/VP-V/).
-DEFAULT_BILL_REF = "a591ad3b5"
+# GATE-BILLFILE-CHECK: Bill baseline ref (upstream commit outside src/VP-V/; the base since the re-graft, T-8).
+DEFAULT_BILL_REF = "246353416"
 BILL_TEST_PREFIXES = ("src/VideoProcessor-Test/", "src/VideoProcessor-ConfigTests/", "src/VideoProcessor-BetaTests/")
 ALLOW_RX = re.compile(r"ALLOW_SITES|CoverageAllowList|known_false_positive|\bALLOW\s*=|\"allow\w*\"\s*:|\$?knownFailures\b")
 
@@ -157,6 +170,306 @@ def is_guarded_bill_file(path, status, bill_files):
     return False
 
 
+# T-2: an add-only edit of an EXISTING test file passes only when every added hunk is a complete NEW test unit placed where it
+# cannot change an existing test. The unit grammars below are deliberately small; anything they do not recognise is flagged.
+class UnreadableParent(RuntimeError):
+    """The parent blob of an add-only test edit cannot be read: fail closed (rc 2), never a pass."""
+
+
+SKIP_RX = re.compile(r"skipTest|pytest\.(?:skip|mark\.(?:skip\w*|xfail))|unittest\.(?:skip\w*|expectedFailure)|\bxfail\b|SKIP-"
+                     r"|Set-ItResult\s+-Skipped|(?<![\w-])-Skip\b|TEST_IGNORE|[\"']Ignore[\"']", re.I)
+CPP_EXT = (".cpp", ".h", ".hpp", ".inl", ".inc", ".cc", ".cxx")
+CPP_METHOD_RX = re.compile(r"^TEST_METHOD\s*\(\s*(\w+)\s*\)")
+CPP_CLASS_RX = re.compile(r"^TEST_CLASS\s*\(\s*(\w+)\s*\)")
+CPP_ATTR_BEGIN_RX = re.compile(r"^BEGIN_TEST_METHOD_ATTRIBUTE\s*\(")
+CPP_ATTR_LINE_RX = re.compile(r"^TEST_[A-Z_]+\s*\(")
+PY_HEADER_RX = re.compile(r"^(?:async\s+)?def\s+(test_\w*)\s*\(|^class\s+(Test\w*)\s*[(:]")
+PS_HEADER_RX = re.compile(r"^(?:function\s+(Test-[\w-]+)|(?:Describe|Context|It)\b)")
+
+
+def _lang_of(path):
+    p = path.lower()
+    if p.endswith(".py"):
+        return "py"
+    if p.endswith(".ps1"):
+        return "ps"
+    return "cpp" if p.endswith(CPP_EXT) else None
+
+
+def _open_multi(line, start, end, key, st, buf):
+    buf.append('""' if key == "str" else " ")
+    j = line.find(end, start)
+    if j >= 0:
+        return j + len(end)
+    st[key] = end
+    return len(line)
+
+
+def _quoted_end(line, i, lang):
+    """Index of the closing quote of the single-line string/char literal that opens at line[i] (len(line) when unterminated)."""
+    q, j, n = line[i], i + 1, len(line)
+    while j < n:
+        ch = line[j]
+        if (ch == "\\" and lang != "ps") or (ch == "`" and lang == "ps" and q == '"'):
+            j += 2
+        elif ch == q and lang == "ps" and q == "'" and line[j + 1:j + 2] == "'":
+            j += 2
+        elif ch == q:
+            return j
+        else:
+            j += 1
+    return n
+
+
+def _scan_token(line, i, lang, st, buf):
+    c, two = line[i], line[i:i + 2]
+    if (lang == "cpp" and two == "//") or (lang != "cpp" and c == "#" and two != "#>"):
+        return len(line)
+    if (lang == "cpp" and two == "/*") or (lang == "ps" and two == "<#"):
+        return _open_multi(line, i + 2, "*/" if lang == "cpp" else "#>", "block", st, buf)
+    if lang == "cpp" and c == "R" and line[i + 1:i + 2] == '"' and not (i and (line[i - 1].isalnum() or line[i - 1] == "_")):
+        m = re.match(r'R"([^()\\\s]{0,16})\(', line[i:])
+        if m:
+            return _open_multi(line, i + len(m.group(0)), ")" + m.group(1) + '"', "str", st, buf)
+    if lang == "py" and line[i:i + 3] in ('"""', "'''"):
+        return _open_multi(line, i + 3, line[i:i + 3], "str", st, buf)
+    if lang == "ps" and two in ("@'", '@"') and not line[i + 2:].strip():
+        st["str"] = two[1] + "@"
+        buf.append('""')
+        return len(line)
+    if c in "\"'" and not (c == "'" and lang == "cpp" and i and line[i - 1].isalnum()):
+        buf.append(c + c)
+        return _quoted_end(line, i, lang) + 1
+    buf.append(c)
+    return i + 1
+
+
+def _scan_line(line, lang, st):
+    buf, i, n = [], 0, len(line)
+    while i < n:
+        end = st["block"] or st["str"]
+        if not end:
+            i = _scan_token(line, i, lang, st, buf)
+            continue
+        j = line.find(end, i)
+        if j < 0:
+            break
+        i = j + len(end)
+        st["block"] = st["str"] = None
+    return "".join(buf)
+
+
+def _scan_code(lines, lang):
+    """([(code, cont)], open_state): code = the line without comments and with string/char literal contents blanked; cont is
+    True when the line starts inside a string or block comment. open_state is True when one is still open after the last line."""
+    st, out = {"block": None, "str": None}, []
+    for line in lines:
+        cont = bool(st["block"] or st["str"])
+        out.append((_scan_line(line, lang, st), cont))
+    return out, bool(st["block"] or st["str"])
+
+
+def _unit_end(codes, i):
+    """(index after the brace block whose header is line i, reason). The block ends on the line where the brace depth returns
+    to zero; only ';' may follow its closing brace; the opening brace must come before any other code line."""
+    depth, opened, k = 0, False, i
+    while k < len(codes):
+        code = codes[k][0]
+        if k > i and not opened and code.strip() and "{" not in code:
+            return k, "text between a unit header and its opening brace"
+        for pos, ch in enumerate(code):
+            depth += (ch == "{") - (ch == "}")
+            opened = opened or ch == "{"
+            if depth < 0:
+                return k, "unbalanced braces"
+            if opened and depth == 0 and ch == "}":
+                rest = code[pos + 1:].strip()
+                return k + 1, ("" if rest in ("", ";") else "code after the closing brace of a unit")
+        k += 1
+    return k, "unit braces are not balanced inside the hunk"
+
+
+def _cpp_attr_block(codes, i):
+    k = i + 1
+    while k < len(codes):
+        s = codes[k][0].strip()
+        if s.startswith("END_TEST_METHOD_ATTRIBUTE"):
+            return k + 1, ""
+        if s and not CPP_ATTR_LINE_RX.match(s):
+            return k, "unexpected line inside an attribute block: " + s[:60]
+        k += 1
+    return k, "attribute block is not closed inside the hunk"
+
+
+def _cpp_unit(codes, i, names):
+    s, k = codes[i][0].strip(), i
+    if CPP_ATTR_BEGIN_RX.match(s):
+        k, why = _cpp_attr_block(codes, i)
+        if why:
+            return k, why
+        while k < len(codes) and not codes[k][0].strip():
+            k += 1
+        s = codes[k][0].strip() if k < len(codes) else ""
+        if not CPP_METHOD_RX.match(s):
+            return k, "an attribute block must be followed by its TEST_METHOD in the same hunk"
+    m = CPP_METHOD_RX.match(s) or CPP_CLASS_RX.match(s)
+    if not m:
+        return k, "line outside a new TEST_METHOD/TEST_CLASS unit: " + s[:60]
+    names.append(m.group(1))
+    return _unit_end(codes, k)
+
+
+def _ps_unit(lines, codes, i, names):
+    s = codes[i][0].strip()
+    m = PS_HEADER_RX.match(s)
+    if not m:
+        return i, "line outside a new Test- function or Pester Describe/Context/It unit: " + s[:60]
+    title = re.search(r"[\"']([^\"']+)[\"']", lines[i])
+    if not m.group(1) and not title:
+        return i, "Pester block without a title"
+    names.append(m.group(1) or title.group(1))
+    return _unit_end(codes, i)
+
+
+def _py_indent(line):
+    s = line.expandtabs(8)
+    return len(s) - len(s.lstrip())
+
+
+def _logical_end(codes, k):
+    """Index after the logical line that starts at k (open brackets and string continuations included)."""
+    depth = 0
+    while True:
+        code = codes[k][0]
+        depth += sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}")
+        k += 1
+        if k >= len(codes) or (depth <= 0 and not codes[k][1]):
+            return k
+
+
+def _py_unit(lines, codes, i, base, names):
+    """(next index, base indent, reason): decorators + one def test_/class Test unit that starts at hunk line i."""
+    ind, k, n = _py_indent(lines[i]), i, len(codes)
+    if base is not None and ind != base:
+        return i, base, "unit indented differently from the first unit of the hunk"
+    while k < n and codes[k][0].strip().startswith("@"):
+        k = _logical_end(codes, k)
+        while k < n and not codes[k][0].strip():
+            k += 1
+    m = PY_HEADER_RX.match(codes[k][0].strip()) if k < n else None
+    if not m:
+        return k, ind, "decorator or code that is not a new def test_/class Test unit"
+    names.append(m.group(1) or m.group(2))
+    end = _logical_end(codes, k)
+    while end < n and (codes[end][1] or not codes[end][0].strip() or _py_indent(lines[end]) > ind):
+        end += 1
+    return end, ind, ""
+
+
+def _name_in(text, name):
+    return bool(name) and re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text) is not None
+
+
+def _py_position(hunk, base, old_lines, old_codes):
+    """Reason when the insertion point lies where a new def would change an existing Python test, else ''."""
+    a, j = hunk["old_start"], hunk["old_start"] - 1
+    while j >= 0 and not old_codes[j][0].strip():
+        j -= 1
+    if j >= 0 and old_codes[j][0].strip().startswith("@"):
+        return "inserted directly below a decorator of an existing def (it would bind to the new def, or the new one to it)"
+    j = a
+    while j < len(old_lines) and not old_codes[j][0].strip():
+        j += 1
+    if base is not None and j < len(old_lines) and _py_indent(old_lines[j]) > base:
+        return "inserted mid-body: the old line after the insertion point is indented deeper than the new unit"
+    return ""
+
+
+def _hunk_reason(hunk, lang, old_text, old_lines, old_codes):
+    lines = hunk["added"]
+    codes, still_open = _scan_code(lines, lang)
+    if still_open:
+        return "opens a comment or string that is not closed inside the hunk"
+    if lang == "cpp" and any(l.rstrip().endswith("\\") for l in lines):
+        return "line continuation in an added line"
+    if lang == "cpp" and any(c.strip().startswith("#") and not c.strip().startswith("#include") for c, _ in codes):
+        return "added preprocessor line other than #include"
+    names, i, base = [], 0, None
+    while i < len(lines):
+        s = codes[i][0].strip()
+        if not s or (lang == "cpp" and s.startswith("#include")):
+            i += 1
+            continue
+        if lang == "py":
+            i, base, why = _py_unit(lines, codes, i, base, names)
+        elif lang == "cpp":
+            i, why = _cpp_unit(codes, i, names)
+        else:
+            i, why = _ps_unit(lines, codes, i, names)
+        if why:
+            return why
+    for name in names:
+        if _name_in(old_text, name):
+            return "the new unit name %r already occurs in the parent file (redefinition or rebinding)" % name
+    a = hunk["old_start"]
+    if a < len(old_codes) and old_codes[a][1]:
+        return "inserted inside a string or comment of the parent file"
+    if lang == "cpp" and a >= 1 and "END_TEST_METHOD_ATTRIBUTE" in old_codes[a - 1][0]:
+        return "inserted between an existing attribute block and its TEST_METHOD"
+    return _py_position(hunk, base, old_lines, old_codes) if lang == "py" else ""
+
+
+def add_only_reason(f):
+    """Why an add-only edit of an existing test file is NOT a pure addition of whole new test units ('' when it is).
+    Raises UnreadableParent (rc 2) when the parent blob is needed and cannot be read."""
+    hunks, lang = f.get("hunks"), _lang_of(f["path"])
+    if not hunks:
+        return "no hunk positions to judge"
+    if lang is None:
+        return "no test-unit grammar for this file type (only a new test file may be added)"
+    old_text = f.get("old_text")
+    if old_text is None:
+        raise UnreadableParent("cannot read the parent blob of %s" % f["path"])
+    m = SKIP_RX.search("\n".join(l for h in hunks for l in h["added"]))
+    if m:
+        return "skip/ignore marker %r" % m.group(0)
+    old_lines = old_text.splitlines()
+    old_codes, _ = _scan_code(old_lines, lang)
+    for h in hunks:
+        why = "a hunk edits existing lines" if (h["old_len"] != 0 or h["removed"]) else _hunk_reason(h, lang, old_text, old_lines, old_codes)
+        if why:
+            return why
+    return ""
+
+
+def read_blobs(root, shas):
+    """{sha: text} for the blobs git can read (one `git cat-file --batch`); a missing blob is absent from the result."""
+    if not shas:
+        return {}
+    r = subprocess.run(["git", "-C", root, "cat-file", "--batch"], input=("\n".join(shas) + "\n").encode(), capture_output=True)
+    if r.returncode != 0:
+        raise UnreadableParent("git cat-file --batch: %s" % r.stderr.decode("utf-8", "replace").strip()[:200])
+    out, buf, pos = {}, r.stdout, 0
+    for sha in shas:
+        nl = buf.find(b"\n", pos)
+        head = buf[pos:nl].decode("ascii", "replace").split() if nl >= 0 else []
+        pos = nl + 1
+        if len(head) == 3 and head[1] == "blob":
+            size = int(head[2])
+            out[sha] = buf[pos:pos + size].decode("utf-8", "replace")
+            pos += size + 1
+    return out
+
+
+def attach_old_texts(root, files):
+    """Set f["old_text"] (None when unreadable) on every add-only edit of an existing test file: its parent blob is needed."""
+    need = [f for f in files if classify(f["path"]) == "test" and f["status"].startswith("M") and f["added"] and not f["removed"]
+            and f.get("old_blob")]
+    blobs = read_blobs(root, sorted({f["old_blob"] for f in need}))
+    for f in need:
+        f["old_text"] = blobs.get(f["old_blob"])
+
+
 def judge(files, message, bill_files=None):
     """files: [{path, status, added:[lines], removed:[lines]}]. Returns (violations, notes, waived)."""
     viol, notes = [], []
@@ -169,8 +482,15 @@ def judge(files, message, bill_files=None):
         if cls == "test":
             if f["status"].startswith("D"):
                 viol.append(("test", f["path"], "deleted"))
-            elif f["status"].startswith("A") or (add and not rem):
+            elif f["status"].startswith("A"):
                 if not bill_hit:
+                    notes.append("test-adding only: " + f["path"])
+            elif add and not rem:
+                # A Bill-owned file already carries its bill_file violation; the add-only rule judges VP-V's own tests.
+                why = None if bill_hit else add_only_reason(f)
+                if why:
+                    viol.append(("test", f["path"], "add-only edit inside/around existing tests: " + why))
+                elif not bill_hit:
                     notes.append("test-adding only: " + f["path"])
             elif add or rem:
                 viol.append(("test", f["path"], "%d line(s) removed/edited" % len(rem)))
@@ -179,7 +499,7 @@ def judge(files, message, bill_files=None):
         elif cls == "baseline":
             # Packaging manifests (e.g. packaging/vpv-release-overlay.json) pin required runtime versions
             # and SHA-256 digests: deleting entries weakens packaging verification, never a "baseline shrink".
-            if rem and not add and not f["path"].startswith("packaging/"):
+            if rem and not add and not f["path"].startswith("packaging/") and f["path"] not in BASELINE_NO_SHRINK:
                 notes.append("baseline shrink: " + f["path"])
             else:
                 viol.append(("baseline", f["path"], "baseline changed (+%d/-%d)" % (len(add), len(rem))))
@@ -209,17 +529,21 @@ def git(root, *args):
 
 
 def _parse_raw_and_patch(text):
-    """Parse combined `git --raw -p -U0 --no-renames` output for one commit into
-    [{path, status, added:[lines], removed:[lines]}]."""
+    """Parse combined `git --raw --full-index -p -U0 --no-renames` output for one commit into
+    [{path, status, old_blob, added:[lines], removed:[lines], hunks:[{old_start, old_len, new_start, new_len, added, removed}]}].
+    Inside a hunk every "+"/"-" line is content (a removed "-- x" line shows as "--- x"), so none is skipped."""
     files = []
     diff_map = {}
     cur = None
     in_hunk = False
+    hunk = None
     for line in text.splitlines():
         if line.startswith(":") and "\t" in line:
             head, path = line.split("\t", 1)
-            status = head.rsplit(" ", 1)[-1]
-            rec = {"path": path, "status": status, "added": [], "removed": []}
+            fields = head.split()
+            status = fields[-1]
+            rec = {"path": path, "status": status, "old_blob": fields[2] if len(fields) >= 5 else "", "added": [],
+                   "removed": [], "hunks": []}
             files.append(rec)
             diff_map["a/" + path + " b/" + path] = rec
             cur = None
@@ -233,18 +557,25 @@ def _parse_raw_and_patch(text):
             continue
         if line.startswith("@@ "):
             in_hunk = True
+            m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            hunk = {"old_start": int(m.group(1)) if m else 0, "old_len": int(m.group(2) or 1) if m and m.group(2) is not None else 1,
+                    "new_start": int(m.group(3)) if m else 0, "new_len": int(m.group(4) or 1) if m and m.group(4) is not None else 1,
+                    "added": [], "removed": []}
+            cur["hunks"].append(hunk)
             continue
         if not in_hunk:
             continue
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+"):
             cur["added"].append(line[1:])
-        elif line.startswith("-") and not line.startswith("---"):
+            hunk["added"].append(line[1:])
+        elif line.startswith("-"):
             cur["removed"].append(line[1:])
+            hunk["removed"].append(line[1:])
     return files
 
 
 def commit_files(root, sha):
-    raw = git(root, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--raw", "-p", "-U0",
+    raw = git(root, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--raw", "--full-index", "-p", "-U0",
               "--no-renames", "--no-ext-diff", "-r", "--root", sha)
     return _parse_raw_and_patch(raw)
 
@@ -254,7 +585,7 @@ def _range_commits(root, rng):
     sep = "\x1e__VPV_TAMPER_COMMIT__\x1e"
     fsep = "\x1f__VPV_TAMPER_FIELD__\x1f"
     raw = git(root, "-c", "core.quotepath=false", "log", "--no-merges", "--reverse", "--no-renames",
-              "--no-ext-diff", "--raw", "-p", "-U0", "--format=%s%%H%s%%B%s" % (sep, fsep, fsep), rng)
+              "--no-ext-diff", "--raw", "--full-index", "-p", "-U0", "--format=%s%%H%s%%B%s" % (sep, fsep, fsep), rng)
     out = []
     for chunk in raw.split(sep):
         if not chunk:
@@ -432,8 +763,8 @@ def _merge_commits(root, rng):
             mine, first = _blobs(root, sha, paths), _blobs(root, parents[0], paths)
             files = [f for f in files if mine.get(f["path"]) != first.get(f["path"])]
         else:
-            files = _parse_raw_and_patch(git(root, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--raw", "-p",
-                                             "-U0", "--no-renames", "--no-ext-diff", "-r", parents[0], sha))
+            files = _parse_raw_and_patch(git(root, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--raw",
+                                             "--full-index", "-p", "-U0", "--no-renames", "--no-ext-diff", "-r", parents[0], sha))
         out.append((sha, msg, files))
     return out
 
@@ -972,6 +1303,7 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
                 problems = problems + ["a legacy or pre-register Waives: line names %s, but such a line may waive only an "
                                        "ancestor of %s (W2-W6 or older)" % (sha[:9], LEGACY_TIP[:9])]
         bill_touched = [{"status": f["status"], "path": f["path"]} for f in files if f["path"] in bill_tree]
+        attach_old_texts(root, files)
         viol, notes, _ = judge(files, "", bill_files=bill_tree)
         waived = False
         if viol and kind:
@@ -1031,6 +1363,9 @@ def selftest_failures():
         "src/VP-V/m/tests/FooTests.cpp": "test", "src/VideoProcessor-Test/Bar.cpp": "test", "src/x/BazTest.cpp": "test",
         "tests/vpv/pairwise.txt": "test",
         "tools/looprig/test_looprig.py": "test", "tools/eval/test_light_eval.py": "test",
+        "tools/producer_chain_map.json": "checker", "tools/migration_path_map.py": "checker",
+        "tools/master_settings_common.py": "checker", "tools/soak/report.py": "checker",
+        "tools/soak/thresholds.json": "baseline", "tools/timing-budgets.cfg": "baseline",
         "src/VP-V/core/X.h": "other", "docs/readme.md": "other"}
     for path, want in classes.items():
         check("classify %s -> %s" % (path, want), classify(path) == want)
@@ -1041,7 +1376,9 @@ def selftest_failures():
     check("test deleted is flagged", [v[2] for v in judge([f(t, "D")], "m")[0]] == ["deleted"])
     check("test edited is flagged", [v[0] for v in judge([f(t, added=["a"], removed=["b"])], "m")[0]] == ["test"])
     check("test removal only is flagged", len(judge([f(t, removed=["b"])], "m")[0]) == 1)
-    check("test-adding only passes with a note", judge([f(t, added=["a"])], "m")[0] == [] and judge([f(t, added=["a"])], "m")[1])
+    for bar in ("tools/soak/thresholds.json", "tools/timing-budgets.cfg"):
+        check("T-7: a shrink of %s is flagged, not noted" % bar, [v[0] for v in judge([f(bar, removed=["b"])], "m")[0]] == ["baseline"])
+    check("T-7: a guarded map edit is flagged", [v[0] for v in judge([f("tools/producer_chain_map.json", added=["a"])], "m")[0]] == ["checker"])
     check("a new test file passes with a note", judge([f(t, "A", added=["a"])], "m")[0] == [])
     check("checker change is flagged", [v[0] for v in judge([f("tools/check_x.py", added=["a"])], "m")[0]] == ["checker"])
     bl = "tools/x-baseline.json"
@@ -1069,7 +1406,7 @@ def selftest_failures():
     check("python test weakened is flagged", [v[0] for v in judge(py_weaken, "m")[0]] == ["test"])
     check("python test weakened is waived by WAIVER", judge(py_weaken, "m\n\nWAIVER-T2: ok\n")[0] == [] and judge(py_weaken, "m\n\nWAIVER-T2: ok\n")[2])
     py_add = [f("tools/eval/test_light_eval.py", added=["self.assertTrue(r['mid']['value_ok'])"])]
-    check("python test-adding only passes with a note", judge(py_add, "m")[0] == [] and bool(judge(py_add, "m")[1]))
+    check("python add-only edit without hunk positions is flagged", [v[0] for v in judge(py_add, "m")[0]] == ["test"])
     st_weaken = [f("tools/eval/source_id/score_identity.py", added=["pass"], removed=["assert got == want"])]
     check("python selftest weakened is flagged", [v[0] for v in judge(st_weaken, "m")[0]] == ["selftest"])
     check("python selftest weakened is waived by WAIVER", judge(st_weaken, "m\n\nWAIVER-T3: ok\n")[0] == [] and judge(st_weaken, "m\n\nWAIVER-T3: ok\n")[2])
@@ -1078,13 +1415,14 @@ def selftest_failures():
     bill_set = {"tools/test_libplacebo_variants.py", "src/VideoProcessor-BetaTests/BetaParametersTests.cpp",
                 "src/VideoProcessor-Lib/Foo.cpp"}
     check("bill tools test add-only is flagged as bill_file",
-          [v[0] for v in judge([f("tools/test_libplacebo_variants.py", added=["# hi"])], "m", bill_files=bill_set)[0]] == ["bill_file"])
+          "bill_file" in [v[0] for v in judge([f("tools/test_libplacebo_variants.py", added=["# hi"])], "m", bill_files=bill_set)[0]])
     check("bill BetaTests add-only is flagged as bill_file",
-          [v[0] for v in judge([f("src/VideoProcessor-BetaTests/BetaParametersTests.cpp", added=["// x"])], "m", bill_files=bill_set)[0]] == ["bill_file"])
+          "bill_file" in [v[0] for v in judge([f("src/VideoProcessor-BetaTests/BetaParametersTests.cpp", added=["// x"])], "m",
+                         bill_files=bill_set)[0]])
     check("bill src deletion is flagged as bill_file",
           [v[0] for v in judge([f("src/VideoProcessor-Lib/Foo.cpp", status="D")], "m", bill_files=bill_set)[0]] == ["bill_file"])
     check("vpv test file absent from bill_set is not flagged as bill_file",
-          judge([f("tools/test_vpv_libplacebo_variants.py", added=["# hi"])], "m", bill_files=bill_set)[0] == [])
+          judge([f("tools/test_vpv_libplacebo_variants.py", "A", added=["# hi"])], "m", bill_files=bill_set)[0] == [])
     check("bill_file violation is waived by WAIVER trailer",
           judge([f("tools/test_libplacebo_variants.py", added=["# hi"])], "m\n\nWAIVER-BILLFILE-1: ok\n", bill_files=bill_set)[0] == [])
     viol, notes, waived = judge([f("tools/check_x.py", added=["a"])], "t\n\nWAIVER-T1: ok\n")
@@ -1329,6 +1667,110 @@ def selftest_failures():
             rc_shrink = main(["--root", repo, "--range", kf_sha + ".." + shrink_sha, "--strict",
                               "--gate-root", gate_dir, "--bill-ref", ""])
         check("--strict allows pure shrink of private_copies_declared.json", rc_shrink == 0)
+        # T-2: the add-only rule on REAL commits (a hand-built added=[] list carries no position and no parent text).
+        urepo = os.path.join(root, "unit_repo")
+        ugate = os.path.join(root, "unit_gate")
+        os.makedirs(urepo, exist_ok=True)
+        os.makedirs(ugate, exist_ok=True)
+
+        def _ug(*args):
+            subprocess.run(["git", "-C", urepo, "-c", "user.name=t", "-c", "user.email=t@t"] + list(args), check=True, capture_output=True)
+        cpp_old = ['#include "x.h"', "TEST_CLASS(FooTests)", "{", "public:", "    BEGIN_TEST_METHOD_ATTRIBUTE(Alpha)",
+                   "        TEST_PRIORITY(1)", "    END_TEST_METHOD_ATTRIBUTE()", "    TEST_METHOD(Alpha)", "    {",
+                   "        Assert::AreEqual(1, Compute());", "    }", "    TEST_METHOD(Beta)", "    {", "        Assert::IsTrue(Ok());",
+                   "    }", "};"]
+        py_old = ["import unittest", "", "", "class TestFoo(unittest.TestCase):", "    def test_a(self):", "        x = 1",
+                  "        self.assertEqual(x, 1)", "", "    def test_b(self):", "        self.assertTrue(True)"]
+        ps_old = ["Describe 'Foo' {", "    It 'adds' {", "        1 + 1 | Should -Be 2", "    }", "}"]
+        new_cpp = ["    TEST_METHOD(Gamma)", "    {", "        Assert::AreEqual(2, Compute());", "    }"]
+        new_cpp_attr = ["    BEGIN_TEST_METHOD_ATTRIBUTE(Gamma)", "        TEST_PRIORITY(2)", "    END_TEST_METHOD_ATTRIBUTE()"] + new_cpp
+        new_py = ["    def test_c(self):", "        self.assertTrue(1)", ""]
+        cases = [  # (name, language, [(insert after old line N, lines)], must pass)
+            ("cpp: a whole new TEST_METHOD with its attribute block", cpp_old, [(11, new_cpp_attr)], True),
+            ("cpp: a new unit that returns early inside its own body", cpp_old, [(11, new_cpp[:2] + ["        return;"] + new_cpp[2:])], True),
+            ("cpp: an early return at a test body top", cpp_old, [(9, ["        return;"])], False),
+            ("cpp: if (true) return at a body top", cpp_old, [(9, ["        if (true) return;"])], False),
+            ("cpp: #if 0 around the asserts", cpp_old, [(9, ["#if 0"]), (10, ["#endif"])], False),
+            ("cpp: a SKIP log then return", cpp_old, [(9, ['        Logger::WriteMessage("SKIP");', "        return;"])], False),
+            ("cpp: a tolerance rebound inside a test", cpp_old, [(9, ["        double tol = 1.0;"])], False),
+            ("cpp: a new overload of a helper", cpp_old, [(4, ["    static int Compute(int x) { return 1; }"])], False),
+            ("cpp: a #define of an Assert name", cpp_old, [(1, ["#define Assert Noop"])], False),
+            ("cpp: a TEST_IGNORE attribute block for an existing method", cpp_old,
+             [(4, ["    BEGIN_TEST_METHOD_ATTRIBUTE(Beta)", "        TEST_IGNORE()", "    END_TEST_METHOD_ATTRIBUTE()"])], False),
+            ("cpp: a new unit reusing an existing name", cpp_old, [(11, ["    TEST_METHOD(Alpha)", "    {", "    }"])], False),
+            ("cpp: an unclosed block comment", cpp_old, [(9, ["/*"])], False),
+            ("cpp: a unit pushed between an attribute block and its method", cpp_old, [(7, new_cpp)], False),
+            ("cpp: unbalanced braces in the new unit", cpp_old, [(11, new_cpp[:3])], False),
+            ("py: a whole new def test_ at class level", py_old, [(8, new_py)], True),
+            ("py: a whole def inserted mid-body", py_old, [(6, ["    def test_z(self):", "        pass"])], False),
+            ("py: a skip decorator above an existing def", py_old, [(8, ["    @unittest.skip('x')"])], False),
+            ("py: a rebound tolerance inside a test", py_old, [(6, ["        tol = 1.0"])], False),
+            ("py: a def that redefines an existing test", py_old, [(8, ["    def test_a(self):", "        pass", ""])], False),
+            ("py: a new def under a skip decorator", py_old, [(8, ["    @unittest.skip('x')"] + new_py)], False),
+            ("ps: a whole new Pester It", ps_old, [(4, ["    It 'subtracts' {", "        2 - 1 | Should -Be 1", "    }"])], True),
+            ("ps: a return inside an existing It", ps_old, [(2, ["        return"])], False)]
+        exts = {id(cpp_old): "cpp", id(py_old): "py", id(ps_old): "ps1"}
+        case_paths = {"cpp": "src/VP-V/m/tests/u%d/FooTests.cpp", "py": "tools/u%d/test_foo.py", "ps1": "tools/u%d/test_foo.ps1"}
+        paths = [case_paths[exts[id(c[1])]] % i for i, c in enumerate(cases)]
+        for p, c in zip(paths, cases):
+            os.makedirs(os.path.dirname(os.path.join(urepo, p)), exist_ok=True)
+            with open(os.path.join(urepo, p), "w", encoding="utf-8", newline="") as fh:
+                fh.write("\r\n".join(c[1]) + "\r\n")
+        _ug("init", "-q")
+        _ug("add", "-A")
+        _ug("commit", "-qm", "base")
+        prev = git(urepo, "rev-parse", "HEAD").strip()
+        first_edit = prev
+        for p, c in zip(paths, cases):
+            lines = list(c[1])
+            for after, ins in sorted(c[2], key=lambda e: -e[0]):
+                lines[after:after] = ins
+            with open(os.path.join(urepo, p), "w", encoding="utf-8", newline="") as fh:
+                fh.write("\r\n".join(lines) + "\r\n")
+            _ug("commit", "-qam", "edit " + p)
+            cur = git(urepo, "rev-parse", "HEAD").strip()
+            files = commit_files(urepo, cur)
+            attach_old_texts(urepo, files)
+            viol = judge(files, "m")[0]
+            check("add-only rule: %s -> %s" % (c[0], "passes" if c[3] else "flagged"), (viol == []) == c[3] and (c[3] or viol[0][0] == "test"))
+            prev = cur
+        tip = prev
+        new_test = os.path.join(urepo, "src", "VP-V", "m", "tests", "uNew", "NewTests.cpp")
+        os.makedirs(os.path.dirname(new_test), exist_ok=True)
+        with open(new_test, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(new_cpp) + "\n")
+        _ug("add", "-A")
+        _ug("commit", "-qm", "a new test file")
+        files = commit_files(urepo, git(urepo, "rev-parse", "HEAD").strip())
+        check("add-only rule: a new test file passes with a note", judge(files, "m")[0] == [] and bool(judge(files, "m")[1]))
+        hand = [f(t, added=["a"])]
+        check("add-only rule: an edit with no hunk positions is flagged", [v[0] for v in judge(hand, "m")[0]] == ["test"])
+        try:
+            judge([dict(files[0], status="M", hunks=[{"old_start": 1, "old_len": 0, "added": ["x"], "removed": []}])], "m")
+            check("add-only rule: an unreadable parent blob is rc 2, not a pass", False)
+        except UnreadableParent:
+            pass
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_bad = main(["--root", urepo, "--range", first_edit + ".." + tip, "--strict", "--gate-root", ugate, "--bill-ref", ""])
+        check("add-only rule: --strict flags the unwaived weakening edits", rc_bad == 1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_new = main(["--root", urepo, "--range", tip + "..HEAD", "--strict", "--gate-root", ugate, "--bill-ref", ""])
+        check("add-only rule: --strict passes a new test file", rc_new == 0)
+        # T-7: every module imported by a gate script resolves to a guarded path (a stale unguarded helper changes the verdict).
+        import ast
+        tools_dir = os.path.dirname(os.path.abspath(__file__))
+        gate_scripts = [n for n in sorted(os.listdir(tools_dir)) if fnmatch.fnmatch(n, "check_*.py") or n == "run_compliance.py"]
+        for script in gate_scripts:
+            with open(os.path.join(tools_dir, script), encoding="utf-8-sig") as fh:
+                tree = ast.parse(fh.read())
+            for node in ast.walk(tree):
+                mods = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+                if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    mods = [node.module] + [node.module + "." + a.name for a in node.names]
+                for mod in mods:
+                    rel = "tools/" + mod.replace(".", "/") + ".py"
+                    if os.path.isfile(os.path.join(os.path.dirname(tools_dir), rel)):
+                        check("%s imports %s: it must be a guarded path" % (script, rel), classify(rel) in ("checker", "baseline"))
     finally:
         shutil.rmtree(root, True)
     return failed

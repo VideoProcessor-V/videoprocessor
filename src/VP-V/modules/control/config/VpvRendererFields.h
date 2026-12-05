@@ -10,6 +10,7 @@
 // destruction order. The loader, fingerprint, live-copy and delta code that reads and writes these fields
 // lives in VpvRendererSettings.{h,cpp} next to this header.
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -159,6 +160,9 @@ namespace VpvRenderer
 		// The Picture slider (owner 2026-10-16): the shots and seconds of agreeing evidence
 		// before auto declares a lower source (standard 3 and 10 s).
 		int sourceResolutionEvidenceShots = 3;
+		// FC #10 (fast_object_storm_ceiling): strong compact blobs above which a scene counts as a clutter storm; whole 1..32
+		// (FastObjects kMaxBlobs); default 4 = FastObjects::kDefaultStormCeiling. Feeds FastObjects::Config::stormCeiling.
+		int fastObjectStormCeiling = 4;
 		double sourceResolutionEvidenceSeconds = 10.0;
 		// Stage 12 §2b/§2d: VP's own debander (off | auto | on) and whether the
 		// bitrate quality reading raises it (auto | off | on).
@@ -207,6 +211,9 @@ namespace VpvRenderer
 		bool opticalFlowCostTrust = false;
 		bool opticalFlowFbCheck = false;
 		std::string opticalFlowOnDemand = "auto";   // optical_flow_on_demand (W2-C5b): auto | on | off
+		// motion_estimate_ahead_spare (CFA-3B): P3 made once per queued pair in the post-present slot. auto = off until the owner accepts the S1
+		// acceptance row (LaneAheadPolicy.h KeyOn); on = the slot runs (and raises the analysis lane while it does); off = never.
+		std::string motionEstimateAheadSpare = "auto";
 		// VP's 50/60p frame interpolation (docs/VP-interpolator-50-60-plan.md; owner
 		// defaults 2026-10-16, open for confirmation): off | auto (a non-integer
 		// source/display ratio only) | always (smooth-motion parity for video-class
@@ -231,8 +238,6 @@ namespace VpvRenderer
 		double intentMotionMin = 0.5;
 		double intentMotionMinShotSeconds = 2.0;
 		double intentEaseSeconds = 1.5;   // intent_ease_s: the fade model (0 = instant at the cut)
-		bool ambientAdapt = false;
-		double ambientAdaptStrength = 1.0;
 		double ambientScreenReflect = 0.01;
 		double ambientMaxBlackNits = 1.0;
 		double ambientLuxDark = 8.0;    // CF-1 FIX1 SHOULD 3: [ambient] lux_dark (Ambient::Read), the appearance room anchors
@@ -249,7 +254,6 @@ namespace VpvRenderer
 		double appearanceScreenWhiteNits = 48.0;          // the placeholder until measured
 		bool appearanceScreenWhiteMeasured = false;
 		bool appearanceHonourL11 = true;
-		bool ambientAdaptReplaced = false;                // CAM-4: ambient_adapt was on and appearance (the one owner) switched it off (PostLoad)
 		bool saturationReplaced = false;                  // FIX1 MUST 6: saturation was set and appearance (the one owner) switched it off (PostLoad)
 		int saturationConfigured = 0;                     // FIX1 MUST 6: the user's saturation while it is replaced (for the Fallbacks line)
 		// Film grain (owner 2026-10-17: never averaged or interpolated away; each switch's
@@ -335,6 +339,10 @@ namespace VpvRenderer
 		// "auto" = on. A missing or stale product is a visible fallback (Ctrl+I, Config status). Original pathway: not run.
 		std::string ditherNeed = "off";
 		std::string pipelineSettingsProblems;   // refused values, shown under "Fallbacks engaged" (audit item 4)
+		// OD-2 2026-12-05: an EXPLICIT Bill chroma_upscaler / dithering that VP-V replaced on the VP-V pathway, as
+		// "<bill> replaced by <final> (VP-V)" entries joined by "; " (text from FallbackCatalog::BillChoiceReplacedText).
+		// Shown under "Fallbacks engaged" (Ctrl+I, Config status). Empty on the Original pathway and for defaults.
+		std::string billChoicesReplaced;
 		// Kernel-matched re-base (docs/VP-stage12-build-plan.md; owner 2026-10-16: optimise
 		// 1080p): the identified player kernel's inverse for an exact 2:1 luma re-base.
 		bool rebaseKernelMatch = false;   // SID r2: default OFF (the kernel-matched re-base is opt-in; the generic faithful re-base runs when no kernel is identified)
@@ -429,7 +437,6 @@ namespace VpvRenderer
 		bool dejudderBlockTaper = false;          // H3 (experiment)
 		double dejudderTaperSad = 0.0;            // H3 (0 = 2 x match tolerance)
 		double ditherGrainToleranceScale = 3.0;   // S1: sigma-delta tolerance x this on grain (1 = off)
-		bool ditherVectorsOwn = false;   // delta 8 R1: dither_vectors own (auto = the de-judder's on extras)
 		// S2 (planner 2026-10-12): every libplacebo FBO in rgba32f. -1 auto
 		// (on, on everywhere (owner 2026-10-16)), 0 off, 1 on. The output pass is
 		// rgba32f regardless (LibplaceboRenderParameters).
@@ -460,5 +467,10 @@ namespace VpvRenderer
 		// W23-CFG-H1: canonicalized snapshots of [vpv.camera] and [vpv.skeleton] so live edits trigger SettingsApplied.
 		std::string vpvCameraSnapshot;
 		std::string vpvSkeletonSnapshot;
+		// CORE-3: the verbatim [vpv.skeleton] / [vpv.camera] section maps this load applied (empty when absent). They carry
+		// the values to the skeleton and camera link through SettingsApplied; the snapshots above stay the change key and
+		// these are not part of Fingerprint, Delta or CopyLive.
+		std::map<std::string, std::string> vpvSkeletonValues;
+		std::map<std::string, std::string> vpvCameraValues;
 	};
 }

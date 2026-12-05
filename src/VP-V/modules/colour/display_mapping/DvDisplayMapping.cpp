@@ -7,6 +7,7 @@
 #endif
 #include <pch.h>
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+#include <VP-V/modules/input/signal/DvFallbacks.h>
 
 #include <algorithm>
 #include <cmath>
@@ -186,6 +187,20 @@ namespace DolbyVisionTrims
 		const double t2 = Curve(t, p, kOffsetFadePq / peakPq);
 		const double Y2 = NitsFromPq(t2 * peakPq);
 		const double r = Y2 / Y;
+		// SCO-C-8: above the trims' peak (t > 1) the chroma splits into the part that belongs to the white
+		// (C_in = C * Yw / Y: trimmed and saturated) and the above-white excess (C_ex: passes unchanged, mirroring
+		// `v += t - 1`). t <= 1: C_in = C and the code below is the base's, bit for bit.
+		double Cin[3] = { L[0] - Y, L[1] - Y, L[2] - Y }, Cex[3] = { 0.0, 0.0, 0.0 };
+		if (t > 1.0)
+		{
+			const double inScale = NitsFromPq(peakPq) / Y;
+			for (int c = 0; c < 3; ++c)
+			{
+				const double chroma = Cin[c];
+				Cin[c] = chroma * inScale;
+				Cex[c] = chroma - Cin[c];
+			}
+		}
 		double chromaScale = 1.0;
 		if (p.chromaWeight != 0.0)
 			chromaScale = std::pow(r > 1e-6 ? r : 1e-6, p.chromaWeight);
@@ -201,13 +216,13 @@ namespace DolbyVisionTrims
 		// black below it (it would be clipped, shifting hue): capped at
 		// Y' / (Y - L) over the channels with 0 <= L < Y.
 		for (int c = 0; c < 3; ++c)
-			if (gain > 1.0 && L[c] >= 0.0 && L[c] < Y)
+			if (gain > 1.0 && L[c] >= 0.0 && Cin[c] < 0.0)
 			{
-				const double limit = Y2 / (Y - L[c]);
+				const double limit = Y2 / -Cin[c];
 				gain = gain < limit ? gain : (limit > 1.0 ? limit : 1.0);
 			}
 		for (int c = 0; c < 3; ++c)
-			rgb[c] = FromNits(Y2 + gain * (L[c] - Y), s);
+			rgb[c] = FromNits(t > 1.0 ? Y2 + gain * Cin[c] + Cex[c] : Y2 + gain * Cin[c], s);
 	}
 
 	std::string Describe(const Selection& s)
@@ -612,6 +627,19 @@ namespace DvTrimSelection
 		const double r = Y2 / Y;
 		// Chroma, its hue, the per-hue saturation and rotation (luminance kept).
 		double C[3] = { L[0] - Y, L[1] - Y, L[2] - Y };
+		// SCO-C-8: C becomes the in-range part C_in (the hue, saturation, rotation and gamut cap act on it); the
+		// above-white excess C_ex (t > 1 only) is added back unchanged. t <= 1: C untouched.
+		double Cex[3] = { 0.0, 0.0, 0.0 };
+		if (t > 1.0)
+		{
+			const double inScale = DolbyVisionTrims::NitsFromPq(peakPq) / Y;
+			for (int c = 0; c < 3; ++c)
+			{
+				const double chroma = C[c];
+				C[c] = chroma * inScale;
+				Cex[c] = chroma - C[c];
+			}
+		}
 		double hueSat = 1.0;
 		const bool rotate = !HueVectorNeutral(p);
 		bool rotated = false;
@@ -658,7 +686,7 @@ namespace DvTrimSelection
 					gain = gain < limit ? gain : (limit > 1.0 ? limit : 1.0);
 			}
 		for (int c = 0; c < 3; ++c)
-			rgb[c] = DolbyVisionTrims::FromNits(Y2 + gain * C[c], s);
+			rgb[c] = DolbyVisionTrims::FromNits(t > 1.0 ? Y2 + gain * C[c] + Cex[c] : Y2 + gain * C[c], s);
 	}
 
 	std::string StatusText(bool enabled, const Selection& s)
@@ -915,10 +943,22 @@ namespace DvDolbyStyle
 		const double gain = DolbyVisionTrims::Clamp(
 			p.base.saturationGain * hueSat * chromaScale, 0.0, 2.0);
 		const double ca = std::cos(deltaRad), sa = std::sin(deltaRad);
-		const double ct = ictcp[1] * ca - ictcp[2] * sa, cp = ictcp[1] * sa + ictcp[2] * ca;
+		// SCO-C-8: above the trims' peak (t > 1) the saturation and rotation act on (Ct, Cp) / t and the remainder
+		// (Ct, Cp) * (1 - 1/t) passes unchanged. t <= 1: the base's expressions, bit for bit.
+		const bool above = t > 1.0;
+		const double ctIn = above ? ictcp[1] / t : ictcp[1], cpIn = above ? ictcp[2] / t : ictcp[2];
+		const double ctEx = above ? ictcp[1] - ctIn : 0.0, cpEx = above ? ictcp[2] - cpIn : 0.0;
+		const double ct = ctIn * ca - cpIn * sa, cp = ctIn * sa + cpIn * ca;
+		auto chromaAt = [&](double scale, double v[3])
+		{
+			v[0] = I2;
+			v[1] = above ? ct * scale + ctEx : ct * scale;
+			v[2] = above ? cp * scale + cpEx : cp * scale;
+		};
 		double k = gain, out[3];
 		{
-			const double v[3] = { I2, ct * k, cp * k };
+			double v[3];
+			chromaAt(k, v);
 			FromIctcp(v, is.fromLms, out);
 		}
 		// GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2: bisection on the chroma scale k in [0, gain] (10 steps), keeping the
@@ -937,13 +977,16 @@ namespace DvDolbyStyle
 		{
 			double lo = 0.0, hi = k, best[3], cand[3];
 			{
-				const double g[3] = { I2, 0.0, 0.0 };
+				double g[3] = { I2, 0.0, 0.0 };   // the grey; above white the unchanged remainder rides on it
+				if (above)
+					chromaAt(0.0, g);
 				FromIctcp(g, is.fromLms, best);
 			}
 			for (int iter = 0; iter < 10; ++iter)
 			{
 				const double mid = 0.5 * (lo + hi);
-				const double v[3] = { I2, ct * mid, cp * mid };
+				double v[3];
+				chromaAt(mid, v);
 				FromIctcp(v, is.fromLms, cand);
 				if (!outOfGamut(cand))
 				{
@@ -964,9 +1007,9 @@ namespace DvDolbyStyle
 		return value == "dolby_style" ? Mode::DolbyStyle : Mode::Libplacebo;
 	}
 
-	std::string FallbackName(bool trimsOn)
+	std::string FallbackName(bool trimsOn, const std::string& libplaceboCurve)
 	{
-		return trimsOn ? "bt2390 + trims" : "bt2390";
+		return trimsOn ? libplaceboCurve + " + trims" : libplaceboCurve;
 	}
 
 	std::string StatusText(Mode requested, bool running, const std::string& libplaceboCurve, const std::string& fallbackReason,
@@ -975,7 +1018,7 @@ namespace DvDolbyStyle
 		if (requested == Mode::DolbyStyle && running)
 			return std::string("DV tone mapping: Dolby-style (approx.)") + (l1Missing ? "; L1 missing -> mid-range fallback" : "");
 		if (requested == Mode::DolbyStyle)
-			return "DV tone mapping: " + FallbackName(trimsOn) + " (Dolby-style could not run: " + fallbackReason + ")";
+			return "DV tone mapping: " + FallbackName(trimsOn, libplaceboCurve) + " (Dolby-style could not run: " + fallbackReason + ")";
 		return "DV tone mapping: libplacebo (" + libplaceboCurve + ")";
 	}
 
@@ -1258,16 +1301,20 @@ void DvHostStage::OnDvResyncRelatch(pl_renderer processingRenderer, pl_color_map
 	m_toneSwitch.Reset(colorMapParams);
 }
 
-void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm)
+void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm, bool container12Bit)
 {
+	// A black tunnel picture (lost DM or header) lists "Dolby Vision metadata" and shows no held or static DM.
+	const VpDvResync::DvBlackFacts black{ tunnelActive, dm != nullptr, dm && dm->valid, dm && dm->requiresBlackFrame, container12Bit };
+	const char* blackReason = VpDvResync::DvMetadataBlackReason(black);   // a literal: no allocation unless engaged
+	if (blackReason) m_engage(VpDvResync::DvMetadataBlackId(), blackReason);
+	else m_release(VpDvResync::DvMetadataBlackId());
 	std::string dvMetadataReason;
-	if (tunnelActive && dm && DvMetadataHold::FallbackReason(*dm, dvMetadataReason))
+	if (!blackReason && tunnelActive && dm && DvMetadataHold::FallbackReason(*dm, dvMetadataReason))
 		m_engage("DV metadata", dvMetadataReason);
 	else
 		m_release("DV metadata");
 	if (!tunnelActive)
 	{
-		m_release("Dolby Vision metadata");
 		m_release("Dolby Vision source range");
 		m_release("Dolby Vision scene metadata");
 		m_release("Dolby Vision trims");
@@ -1392,7 +1439,7 @@ std::string DvHostStage::AppearanceStatusShown() const
 }
 
 const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
-	uint64_t displayedCuts, pl_gpu gpu, bool dvSceneRefresh)
+	uint64_t displayedCuts, pl_gpu gpu, bool dvSceneRefresh, int outputBits)
 {
 	in.atCut = (displayedCuts != m_cutsSeen) || dvSceneRefresh;
 	m_cutsSeen = displayedCuts;
@@ -1407,7 +1454,12 @@ const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage:
 			m_appearanceConfigured = true;
 		}
 		m_appearanceHook.Ensure(hookTemplates);
-		if (gpu) m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters);
+		// Without pl_mpv_user_shader_set_texture (the stable 7.360 lane) the LUT can never be bound, so baking it only cost GPU work,
+		// VRAM and cold compiles on the render thread; the analytic path was already the one drawn. Record the same visible fallback.
+		if (gpu && Cam16LutCache::SetTextureSupported())
+			m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters, in.atCut, outputBits);
+		else if (gpu)
+			m_appearanceLut.RecordFallback(Cam16LutCache::kSetTextureUnavailableReason);
 	}
 	m_appearanceWanted = in.on;
 	return m_appearanceDecision;
@@ -1433,24 +1485,29 @@ void DvHostStage::FinishAppearance(size_t collected)
 	const std::string& lutFb = m_appearanceLut.LastFallbackReason(); // VPV-FALLBACK appearance: 3D LUT
 	const bool lutFallback = live && !lutFb.empty();
 	sync(FallbackCatalog::AppearanceLut(lutFallback, lutFb));
+	std::string baseStatus;
 	if (shaderMissing)
-		m_appearanceStatus = "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)";
+		baseStatus = "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)";
 	else if (m_appearanceWanted)
 	{
-		m_appearanceStatus = lutFallback
+		baseStatus = lutFallback
 			? m_appearanceDecision.status + " [analytic fallback: " + lutFb + "]"
 			: m_appearanceDecision.status;
 	}
 	else
-		m_appearanceStatus = "appearance: off";
-	if (m_appearanceStatus != m_appearanceLogged)   // on change only
+		baseStatus = "appearance: off";
+	// P6-CAM16: the 3D LUT's rebakes per second and baked-key age ride on the shown status (never in the change log).
+	const std::string shownStatus = (m_appearanceWanted && live && !lutFallback) ? baseStatus + m_appearanceLut.StatusSuffix() : baseStatus;
+	if (shownStatus != m_appearanceStatus)
 	{
-		{
-			std::lock_guard<std::mutex> guard(m_appearanceShownMutex);
-			m_appearanceShown = m_appearanceStatus;
-		}
-		m_appearanceLogged = m_appearanceStatus;
-		DebugLog::Log("%s%s", m_appearanceStatus.c_str(), m_appearanceWanted ? " (replaces the gamma boost and saturation steps)" : "");
+		m_appearanceStatus = shownStatus;
+		std::lock_guard<std::mutex> guard(m_appearanceShownMutex);
+		m_appearanceShown = m_appearanceStatus;
+	}
+	if (baseStatus != m_appearanceLogged)   // on change only
+	{
+		m_appearanceLogged = baseStatus;
+		DebugLog::Log("%s%s", baseStatus.c_str(), m_appearanceWanted ? " (replaces the gamma boost and saturation steps)" : "");
 	}
 }
 
@@ -1487,8 +1544,8 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	const pl_tone_map_function* toneFn = nullptr;
 	if (m_toneDolbyRunning)
 		toneFn = &DvDolbyStyle::Function();
-	else if (!dvToneFallback.empty())
-		toneFn = &pl_tone_map_bt2390;
+	// SCO-C-4: Dolby-style could not run: no substitute curve; the configured libplacebo curve stays in force
+	// (toneFn null restores it), and the fallback entry below names it.
 	m_toneSwitch.Apply(colorMapParams, toneFn);
 	pl_color_space display = target.color;
 	pl_color_space_infer(&display);
@@ -1550,7 +1607,7 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 		m_fidelitySwitches.l1CieY && dvL1Valid,
 		m_fidelitySwitches.l1Authority && m_toneDolbyRunning && !m_fidelityFrame.heldByTemporal);
 	if (!dvToneFallback.empty())
-		m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims));
+		m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims, f.libplaceboCurve));
 	else
 		m_release("DV tone mapping");
 	// Audit 7: libplacebo's input_avg / input_max for the curve come from L1 via hdr.avg_pq_y / max_pq_y.

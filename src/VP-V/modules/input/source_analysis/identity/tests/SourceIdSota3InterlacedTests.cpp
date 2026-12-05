@@ -13,6 +13,10 @@
 //   4. Sota3NativeHoriz1920x1080MotionBobDetectsDemotesBumpsAppliedGenAndSurfacesStatus
 //   5. Sota3Letterboxed239ScopeWeaveCombDoesNotDiluteFlatCombVarAndSurfacesStatus
 //   6. Sota3StateTransitionAndSafetyRulesWeaveCombZeroLatchPollutionAndExactAppliedGen
+// B5 (P6-SID-GATE, QUESTION-FOR-AUTHOR resolved as labelled pins): the former "hazard proof (negative control)" asserts
+// state that the UNPROTECTED default path (interlaced = false) reaches the wrong answer on the hazard input. They are KNOWN-DEFECT
+// PINS, registered in tests/README.md: a red pin after an improvement to the default path is a fixed defect (update the pin
+// and its register row), never a regression of the protected feature. The protected legs and the traps carry the claims.
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -383,8 +387,14 @@ namespace Tests
 				C::LineSet lsH;
 				Assert::IsTrue(C::ToLineSet(bobStream[0], 0, lsH));
 				C::BobAxisInput biSeek;
-				biSeek.validH = true; biSeek.nH = 1920; biSeek.NH = kUhdW; biSeek.statH = -0.8;
-				biSeek.validV = true; biSeek.nV = 540;  biSeek.NV = kUhdH; biSeek.statV = -0.8;
+				biSeek.validH = true;
+				biSeek.nH = 1920;
+				biSeek.NH = kUhdW;
+				biSeek.statH = -0.8;
+				biSeek.validV = true;
+				biSeek.nV = 540;
+				biSeek.NV = kUhdH;
+				biSeek.statV = -0.8;
 				biSeek.phaseV = 0.25;
 				const C::InterlacedResult irSeek = C::AnalyzeMotionBob(biSeek, &lsH, floorCodes, 2, onCfg, ws);
 				Assert::IsTrue(irSeek.interlacedDetected);
@@ -413,7 +423,7 @@ namespace Tests
 				Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 				const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, deliv);
 				Assert::IsTrue(cgOff.axis[1].confident && std::abs(cgOff.axis[1].n - 540) <= 2,
-					L"hazard proof (negative control): with interlaced=false, ChainEstimator falsely latches confident progressive 540p on V");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with interlaced=false, ChainEstimator falsely latches confident progressive 540p on V");
 				Assert::AreEqual(uint64_t(0), estOff.GetCounters().interlacedBobDetections);
 				Assert::AreEqual(uint32_t(0), recOff.applied[1].reasonBits & C::kReasonInterlacedBob);
 				estOff.Stop();
@@ -596,8 +606,14 @@ namespace Tests
 				C::LineSet lsH;
 				Assert::IsTrue(C::ToLineSet(snap540, 0, lsH));
 				C::BobAxisInput bi;
-				bi.validH = true; bi.nH = 960; bi.NH = kUhdW; bi.statH = -0.9;
-				bi.validV = true; bi.nV = 540; bi.NV = kUhdH; bi.statV = -0.9;
+				bi.validH = true;
+				bi.nH = 960;
+				bi.NH = kUhdW;
+				bi.statH = -0.9;
+				bi.validV = true;
+				bi.nV = 540;
+				bi.NV = kUhdH;
+				bi.statV = -0.9;
 				bi.phaseV = 0.0;
 				const C::InterlacedResult ir = C::AnalyzeMotionBob(bi, &lsH, floorCodes, 10, onCfg, ws);
 				Assert::IsFalse(ir.interlacedDetected, L"Trap (a): progressive 540p->2160p MUST NOT fire MotionBob");
@@ -628,8 +644,14 @@ namespace Tests
 				C::LineSet lsH;
 				Assert::IsTrue(C::ToLineSet(snap720, 0, lsH));
 				C::BobAxisInput bi;
-				bi.validH = true; bi.nH = 1280; bi.NH = kUhdW; bi.statH = -0.9;
-				bi.validV = true; bi.nV = 720;  bi.NV = kUhdH; bi.statV = -0.9;
+				bi.validH = true;
+				bi.nH = 1280;
+				bi.NH = kUhdW;
+				bi.statH = -0.9;
+				bi.validV = true;
+				bi.nV = 720;
+				bi.NV = kUhdH;
+				bi.statV = -0.9;
 				bi.phaseV = 0.0;
 				const C::InterlacedResult ir = C::AnalyzeMotionBob(bi, &lsH, floorCodes, 20, onCfg, ws);
 				Assert::IsFalse(ir.interlacedDetected, L"Trap (b): progressive 720p->2160p MUST NOT fire MotionBob");
@@ -824,7 +846,7 @@ namespace Tests
 				Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 				const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, deliv);
 				Assert::IsTrue(cgOff.axis[1].confident && std::abs(cgOff.axis[1].n - 540) <= 2,
-					L"hazard proof (negative control): with interlaced=false, 1920x1080 motion-bob falsely latches progressive 540 -> 1080");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with interlaced=false, 1920x1080 motion-bob falsely latches progressive 540 -> 1080");
 				Assert::IsTrue(recOff.codedRaster == G::CodedRaster::PlayerUpscaled);
 				Assert::AreEqual(uint64_t(0), estOff.GetCounters().interlacedBobDetections);
 				Assert::IsTrue(estOff.StatusLine().find("540 -> 1080") != std::string::npos);
@@ -941,7 +963,7 @@ namespace Tests
 				const C::InterlacedResult rUncropped = C::AnalyzeWeaveComb(
 					lbGrating.luma.data(), kFhdW, kFhdH, kFhdW, floorCodes, onCfg);
 				Assert::IsTrue(rUncropped.interlacedDetected && rUncropped.kind == C::InterlacedKind::WeaveComb,
-					L"hazard proof (negative control): uncropped 2.39:1 black bars dilute flatCombVar and falsely fire WeaveComb");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): uncropped 2.39:1 black bars dilute flatCombVar and falsely fire WeaveComb");
 				Assert::IsTrue(rUncropped.flatToEdgeCombRatio <= onCfg.weaveMaxUniformGratingShare);
 
 				// Cropped to active: flatCombVar stays undiluted (> 0.5 * edgeCombVar) -> NativeHorizontalGratingRejected!
@@ -1022,9 +1044,9 @@ namespace Tests
 					Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 					const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, delivActive);
 					Assert::IsTrue(cgOff.AnyConfident(),
-						L"hazard proof (negative control): with interlaced=false, letterboxed 2x weave falsely latches Confident progressive upscale");
+						L"KNOWN-DEFECT PIN B5 (tests/README.md): with interlaced=false, letterboxed 2x weave falsely latches Confident progressive upscale");
 					Assert::IsTrue(recOff.appliedGen >= 1u,
-						L"hazard proof (negative control): interlaced=false latches progressive upscale and bumps appliedGen");
+						L"KNOWN-DEFECT PIN B5 (tests/README.md): interlaced=false latches progressive upscale and bumps appliedGen");
 					Assert::IsTrue(estOff.StatusLine().find("confident") != std::string::npos);
 					Assert::IsTrue(estOff.StatusLine().find("interlaced broadcast") == std::string::npos);
 					estOff.Stop();
@@ -1202,7 +1224,7 @@ namespace Tests
 				const C::ChainStatusInput stInOff = estOff.StatusInput();
 				Assert::IsTrue(stInOff.safetyRules);
 				Assert::AreEqual(1920, stInOff.latchNx,
-					L"hazard proof (negative control): with safetyRules=true & interlaced=false, 1080i->2160p weave enters UpscaleLatch 1920x1080");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with safetyRules=true & interlaced=false, 1080i->2160p weave enters UpscaleLatch 1920x1080");
 				Assert::AreEqual(1080, stInOff.latchNy);
 				Assert::AreEqual(uint64_t(1), estOff.GetCounters().latch.entries);
 				Assert::AreEqual(uint64_t(1), recOff.appliedGen);
@@ -1280,6 +1302,15 @@ namespace Tests
 			//       i =  0..11 : 3 shots x 4 evals prog2160p  -> appliedGen: 0 (i=0..6) -> 1 (i=7..11, Unknown -> Latched)
 			//       i = 12..15 : 1 shot  x 4 evals weave2160p -> appliedGen: 2 (i=12..15, Latched -> Unknown, +0 steady)
 			//       i = 16..19 : 1 shot  x 4 evals prog2160p  -> appliedGen: 3 (i=16..19, Unknown -> Latched recovery, +0 steady)
+			// LS-IN-SIDT2 B10: the first confident evaluation i = 7 is DERIVED, not fitted. ChainEvidence caps one shot's evidence at
+			// shotCapFraction (0.5) x c1, so c1 needs two shots, and a shot's evidence is credited only once the shot has lasted
+			// kMinShotDwellSec (3.0 s) of SOURCE time (ChainEvidence.h, MINIMUM SHOT DWELL; NoteFrame gives i x 1.05 s, the 6 s
+			// clock steps only pace the governor). Cuts every kEvalsPerShot = 4 evaluations start shots at i = 0, 4, 8, so the
+			// second shot is credited at its evaluation ceil(3.0 / 1.05) = 3 (3.15 s >= 3.0 s), i.e. i = 4 + 3 = 7.
+			const int kEvalsPerShot = 4;
+			const double kCadenceSec = 1.05;
+			const int kFirstConfident = kEvalsPerShot + static_cast<int>(std::ceil(C::kMinShotDwellSec / kCadenceSec));
+			Assert::AreEqual(7, kFirstConfident, L"derivation: second shot start (4) + its first credited evaluation (3)");
 			{
 				ChainFx::ManualClock clk;
 				C::EstimatorSettings cfg;
@@ -1303,10 +1334,13 @@ namespace Tests
 					G::Record stepRec;
 					Assert::IsTrue(est.Held().ReadLatest(0, stepRec));
 					const SourceGeometry::ConfidentGeometry stepCg = SourceGeometry::ConfidentOf(stepRec, delivUhd);
-					Assert::AreEqual(0, est.StatusInput().latchNx);
-					Assert::AreEqual(0, est.StatusInput().latchNy);
+					// LS-IN-SIDT2 B7: the rules are off in this run, so the latch layer is inert and latchNx / latchNy are 0 by
+					// construction; these lines only pin that. The live-latch pollution check is block (C) (safetyRules = true).
+					Assert::IsFalse(est.StatusInput().safetyRules || est.StatusInput().jointLatch, L"fixture: rules off in block (B)");
+					Assert::AreEqual(0, est.StatusInput().latchNx, L"rules off: the latch layer is inert (latchNx)");
+					Assert::AreEqual(0, est.StatusInput().latchNy, L"rules off: the latch layer is inert (latchNy)");
 
-					if (i < 7)
+					if (i < kFirstConfident)
 					{
 						Assert::IsFalse(stepCg.AnyConfident());
 						Assert::AreEqual(uint64_t(0), stepRec.appliedGen,
@@ -1346,6 +1380,50 @@ namespace Tests
 				Assert::AreEqual(uint64_t(20), cntEnd.evaluations);
 				Assert::AreEqual(uint64_t(4), cntEnd.interlacedWeaveDetections);
 				est.Stop();
+			}
+
+			// (C) LS-IN-SIDT2 B7: the same Progressive -> WeaveComb schedule with safetyRules = true, so the upscale latch is LIVE and
+			//     latchNx / latchNy can be non-zero (in (B) the rules are off and they are 0 by construction). Phase 1 is a genuine
+			//     progressive 1920x1080 -> 4K upscale, so the latch enters it ((A1) shows the same 12-evaluation, 3-shot schedule
+			//     enters at 1920x1080 when nothing demotes); negative control: at i = 11 it holds 1920x1080. The first WeaveComb
+			//     detection must release it, and no interlaced evaluation may re-enter it (zero pollution).
+			{
+				ChainFx::ManualClock clk;
+				C::EstimatorSettings cfgSafe;
+				cfgSafe.outputStepOverride = 1;
+				cfgSafe.interlaced.enabled = true;
+				cfgSafe.safetyRules = true;
+				C::ChainEstimator estSafe(cfgSafe, clk.Fn());
+				estSafe.SetSynchronous(true);
+				estSafe.SetMode(C::EstimatorMode::On);
+				for (int i = 0; i < 16; ++i)
+				{
+					const uint64_t seq = static_cast<uint64_t>(201 + i);
+					const bool isWeave = (i >= 12);
+					const ChainFx::Plane& frame = isWeave ? weave2160p : prog2160p;
+					clk.Set(1000.0 + static_cast<double>(i) * 6000.0);
+					estSafe.NoteFrame(seq, static_cast<double>(i) * 1.05, 0, 0, kUhdW, kUhdH);
+					if (i > 0 && (i % 4) == 0)
+						estSafe.NoteEvent(C::EstimatorEvent::Cut, seq);
+					estSafe.Deliver(ChainFx::View(frame, seq));
+
+					const C::ChainStatusInput st = estSafe.StatusInput();
+					Assert::IsTrue(st.safetyRules, L"fixture: the safety rules (and so the upscale latch) are on in block (C)");
+					if (i == 11)
+					{
+						Assert::AreEqual(1920, st.latchNx,
+							L"negative control: the live latch holds the genuine progressive 1920x1080 upscale before the weave shot");
+						Assert::AreEqual(1080, st.latchNy);
+					}
+					else if (i >= 12)
+					{
+						Assert::AreEqual(0, st.latchNx, L"SOTA23-HIGH-2: WeaveComb releases the latch and never re-enters it (latchNx)");
+						Assert::AreEqual(0, st.latchNy, L"SOTA23-HIGH-2: WeaveComb releases the latch and never re-enters it (latchNy)");
+						Assert::IsTrue(estSafe.StatusLine().find("upscale latch 1920x1080") == std::string::npos);
+					}
+				}
+				Assert::AreEqual(uint64_t(4), estSafe.GetCounters().interlacedWeaveDetections, L"fixture: every weave evaluation was detected");
+				estSafe.Stop();
 			}
 		}
 	};

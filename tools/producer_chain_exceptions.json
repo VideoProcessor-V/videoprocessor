@@ -1,0 +1,25 @@
+{
+  "_comment": "Per-edge allow-list for tools/producer_chain.py --check (P6-CHECKERS T-6). An X (private recompute / read outside Acquire) or N (declared, never read) edge fails the check unless it is listed here with a reason and a register reference. A listed edge is reported WARN by run_compliance, never PASS. An entry with no reason/register, a duplicate, or one that matches no current X/N edge (stale) is itself a failure: delete the entry when the edge is fixed. Edges that cannot be justified from a code or catalog comment are deliberately NOT listed. Copyright(C) 2026 VP-V contributors, SPDX-License-Identifier: GPL-3.0-only.",
+  "exceptions": [
+    {
+      "consumer": "kP2VectorPair", "product": "kP1HalfLuma", "kind": "X",
+      "reason": "Detector false positive on a forwarder name: MotionAheadProducer.cpp:228 HalfLuma8 is a thin forwarder to the P1 lane owner (ComputeEngine8Half), and the catalog records that P2 now reads P1 through the P1 owner (lane/P1EngineHalf). The bypass regex matches the helper name, not a private recompute.",
+      "register": "ProductCatalog.h ProductFlags comment 'D1 (15b A6)' (P2 reads P1 through lane/P1EngineHalf)"
+    },
+    {
+      "consumer": "kP2mMatcherPair", "product": "kP1HalfLuma", "kind": "X",
+      "reason": "Declared, not yet consumed: the matcher reads its own Downsample copies; core/Products.h P2m declaration is kept until the matcher takes the shared P1.",
+      "register": "ProductCatalog.h ProductFlags NotYetConsumed C9 (102b slot C9 / P13-E C9 lane)"
+    },
+    {
+      "consumer": "kP3AnalysisField", "product": "kP1HalfLuma", "kind": "X",
+      "reason": "Declared, not yet consumed: P3 reads the P1 matcher pyramid variant (BBP-B L-B4) except the named exceptions (fade-corrected B, RGB structure luma, DV unpack output) and the visible product.motion_warp fallback; the Downsample/Pyramid shapes are those named exceptions.",
+      "register": "ProductCatalog.h ProductFlags NotYetConsumed C9 (102b slot C9 / P13-E C9 lane; CP-A1-D6-C9-PRODUCER-DECODE)"
+    },
+    {
+      "consumer": "kSourceGeometry", "product": "kP5MonitorTiles", "kind": "N",
+      "reason": "P14g takes its pixel evidence from the SourceFrameTap view (identity/chain/ChainEstimator.cpp UpdateTap); P5 stays the declared monitor snapshot, so the declared input is a view, not read as the product.",
+      "register": "ProductCatalog.h ProductFlags ViewIsActual C9b (kSourceGeometry <- kP5MonitorTiles)"
+    }
+  ]
+}

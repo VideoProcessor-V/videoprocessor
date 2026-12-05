@@ -28,9 +28,9 @@
 //       DecideIngress, OnFrameEnqueued, ConvertFrame, OnConvertedPublished
 //  7. S2: RenderLoop Lookahead, Dequeue, Output Planning & Queue Target
 //       CollectPreviewAhead, RunPreviewAheadWalks, OnFrameDequeued,
-//       ResolveMotionEngine, ResolvedMotionSettings, PlanOutputs,
+//       ResolveMotionEngine, TryResolvedMotionSettings, PlanOutputs, KeepsDisplayRepeat,
 //       VpSchedulesRefreshes, TryPresentCalibrationPattern, WaitForDequeueLocked,
-//       ResolveQueueTarget
+//       TryResolveQueueTarget
 //  8. S3 / S4 / S5: RenderLocked Upload, Scene Analysis, Entrance, Draw & Present
 //       PrepareRawPayload, AnalyzeScene, RestoreLockedBillChroma,
 //       ApplyRenderParameters, TryCreateAlphaFormatter, FillNativeAnalysisBytes,
@@ -58,11 +58,15 @@
 // 1. Includes, Original-Pathway Dispatch Helpers & ImplState .inl Imports
 // =========================================================================
 
+#include <PresentationConfig.h>
 #include <VP-V/abi/RendererAbiBridge.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/host/VpvHostState.h>
+#include <VP-V/host/VpvSceneTestHost.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/control/config/VpvSettingsDump.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
@@ -204,6 +208,49 @@ void VpvHostAccess::ImplState::EvaluateIntentBlackDisplay(
 		display);
 }
 
+// ---- 2b'. P6-IDLE: the repair stack's idle texture release ---------------
+// Called once per picture at the end of PlanEntrance, after the run flags are decided. A module is "active" while it runs this
+// frame, or while its switch is on (its history/hold state must not be dropped under a feature that is on); only after a
+// switch-off does the Releaser free the textures (deband auto sits at threshold 0 on clean content while on: still active). Release() gives every module the same
+// state as after a GPU teardown, so its next run is a first frame (history restart) exactly as after a fresh start.
+void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
+{
+	if (!vpvSettings.efficiencyFixes || !gpu)
+		return;
+	const double now = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+	const bool debandOn = vpvSettings.debandVp != "off" && pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
+	if (debanderIdle.Note(debandOn || debandThreshold > 0.0, debander.HoldsTextures(), now))
+	{
+		debander.Release(gpu);
+		DebugLog::Log("VP deband: idle, textures released (%llu so far)", static_cast<unsigned long long>(debanderIdle.Releases()));
+	}
+	if (detailPulseIdle.Note(detailPulseRuns || vpvSettings.detailPulseStabilise, detailPulse.HoldsTextures(), now))
+	{
+		detailPulse.Release(gpu);
+		DebugLog::Log("Detail pulse stabilise: idle, textures released (%llu so far)", static_cast<unsigned long long>(detailPulseIdle.Releases()));
+	}
+	if (textureRestoreIdle.Note(textureRestoreRuns || vpvSettings.textureRestore, textureRestore.HoldsTextures(), now))
+	{
+		textureRestore.Release(gpu);
+		DebugLog::Log("Texture restore: idle, textures released (%llu so far)", static_cast<unsigned long long>(textureRestoreIdle.Releases()));
+	}
+}
+
+// ---- 2b2. FP4: temporal detail's connection to the renderer (read path only; the picture pass is not connected) ----
+// Once per picture at the top of PlanEntrance, BEFORE the Original gate, so a switch to Original or off withdraws the demand. With
+// temporal_detail off (the default) or the Original pathway and nothing declared, TdHostConnection::OnFrame returns at its first statement.
+void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImage, uint64_t sourceSequence)
+{
+	TdV2::TdHostConnection::Frame f;
+	f.settings = &vpvSettings;
+	f.originalPathway = pipelineSlots.OriginalPathway();
+	f.host = this;
+	f.seq = sourceSequence;
+	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
+	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	tdHost.OnFrame(f);
+}
+
 // ---- 2c. Presentation, render-ahead & repeat-reuse forwarding -----------
 
 double VpvHostAccess::ImplState::RenderAheadNow()
@@ -260,7 +307,7 @@ int VpvHostAccess::ImplState::UpdateRenderAheadGate(
 		maxExtras,
 		vpvSettings.renderAheadUtilisation,
 		vpOwnedSwapchain != nullptr,
-		vpvSettings.ditherVectorsOwn && DitherVectorsSupported(),
+		false,   // D11: the sigma-delta no longer searches for itself by choice (dither_vectors own was removed)
 		dejudderExtras.dejudderExtraStats.ditherMsOwn,
 		dejudderExtras.dejudderExtraStats.ditherMsExternal);
 }
@@ -383,7 +430,8 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		sourceRebase.Kernel(),
 		DisplayLutSignature(),
 		fallbacks.Heading(),
-		pipelineSlots
+		pipelineSlots,
+		&outputFinish.RepairLatch()
 	};
 	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
 }
@@ -454,7 +502,8 @@ VectorDemand::Input VpvHostAccess::ImplState::VectorDemandInput(bool interlaced)
 		DitherVectorsSupported(),
 		adaptiveGrainMapWanted,
 		EntranceOnce(),
-		vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active()
+		vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active(),
+		tdHost.WantsVectors()
 	};
 	return Vpv::MotionHost::BuildVectorDemandInput(h, interlaced);
 }
@@ -574,6 +623,12 @@ void VpvHostAccess::ImplState::SyncFallback(const FallbackCatalog::Decision& dec
 	Vpv::RendererHost::SyncFallback(fallbacks, decision);
 }
 
+void VpvHostAccess::ImplState::NoteDejudderPairUnpack(bool failed, const std::string& what)
+{
+	std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
+	SyncFallback(dejudderPairFailures.Note(failed, what));
+}
+
 CustomHookChain::Loader VpvHostAccess::ImplState::GlslHookLoader()
 {
 	return Vpv::RendererHost::BuildGlslHookLoader(d3d11, &ReadUserShader);
@@ -655,7 +710,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		textureRestoreLogged,
 		textureRestore.LastP11EnergyFallback(),
 		shaderStatusMutex,
-		activeCustomShaders
+		activeCustomShaders,
+		pipelineSlots.OriginalPathway()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 }
@@ -745,6 +801,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 	pin.sourceHz = dejudderSourceHz;
 	pin.gpu = d3d11 ? d3d11->gpu : nullptr;
 	pin.dejudderPresent = dejudder != nullptr;
+	pin.vectorDemand = vpvSettings.vectorDemand;   // MOA-9
 	pin.dejudderEstimating = dejudder &&
 		(dejudderReason == DejudderPolicy::Reason::Active ||
 		 dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
@@ -760,6 +817,63 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 
 namespace VpvLvrHelpers
 {
+	// The GPU RGB unpack's texture as libplacebo must read it: derived from what the kernel wrote (GpuRgbUnpack::Repr).
+	inline void SetKernelRgbRepr(pl_frame& image, VideoFrameEncoding enc, GpuRgbUnpack::RangeOverride range)
+	{
+		const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(enc, range);
+		image.repr.sys = PL_COLOR_SYSTEM_RGB;
+		image.repr.levels = repr.full ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+		image.repr.bits.sample_depth = 16;
+		image.repr.bits.color_depth = repr.colorDepth;
+		image.repr.bits.bit_shift = repr.bitShift;
+	}
+
+	// IN-A-04. 1: uploaded P010 from Bill's CPU formatter. -1: ARGB / BGRA, Bill's native 8-bit upload takes the frame (return 0
+	// to the caller). 0: nothing worked, the caller aborts the frame as before.
+	inline int RgbCpuFallbackUpload(VpvHostAccess::ImplState& s, const VideoState& state,
+		const VpvHostAccess::ImplState::ConvertedPayload& payload, int width, int height, pl_frame& image)
+	{
+		if (GpuRgbUnpack::Is8Bit(Vpv::Capture::RawEncodingOf(payload)))
+			return -1;
+		if (!s.UnpackRgbOnCpu(payload, state))
+			return 0;
+		const size_t yStride = static_cast<size_t>(width) * 2;
+		const uint8_t* const yPtr = s.rgbCpuPixels.data();
+		struct pl_plane_data yData{};
+		yData.type = PL_FMT_UNORM;
+		yData.pixel_stride = 2;
+		yData.row_stride = yStride;
+		yData.width = width;
+		yData.height = height;
+		yData.pixels = yPtr;
+		yData.component_size[0] = 16;
+		yData.component_map[0] = PL_CHANNEL_Y;
+		struct pl_plane_data uvData{};
+		uvData.type = PL_FMT_UNORM;
+		uvData.pixel_stride = 4;
+		uvData.row_stride = yStride;
+		uvData.width = width / 2;
+		uvData.height = (height + 1) / 2;
+		uvData.pixels = yPtr + yStride * static_cast<size_t>(height);
+		uvData.component_size[0] = 16;
+		uvData.component_size[1] = 16;
+		uvData.component_map[0] = PL_CHANNEL_CB;
+		uvData.component_map[1] = PL_CHANNEL_CR;
+		if (!pl_upload_plane(s.d3d11->gpu, &image.planes[0], &s.textures[0], &yData) ||
+			!pl_upload_plane(s.d3d11->gpu, &image.planes[1], &s.textures[1], &uvData))
+			return 0;
+		image.num_planes = 2;
+		for (int plane = 0; plane < 2; ++plane)
+		{
+			image.planes[plane].shift_x = 0.0f;
+			image.planes[plane].shift_y = 0.0f;
+			image.planes[plane].flipped = state.invertedVertical;
+		}
+		s.dejudderRgbLuma = nullptr;
+		s.drawRgbCpuFallback = true;
+		return 1;
+	}
+
 	inline void ReleaseAdapter(void* ptr) noexcept
 	{
 		if (ptr)
@@ -801,6 +915,15 @@ namespace VpvLvrHelpers
 		}
 		if (effectiveVpv.renderAhead && !s.vpvSettings.renderAhead)
 			s.renderAheadEpoch.Invalidate();
+		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(effectiveVpv.temporalDetail);
+		if (s.renderAheadPresenter.SetTemporalDetail(td))
+		{
+			const char* const mode = td.mode == RenderAhead::TdEpochMode::On ? "on" :
+				td.mode == RenderAhead::TdEpochMode::Shadow ? "shadow" : "off";
+			const std::string text = "temporal detail " + std::string(mode) + ", " + std::to_string(td.aheadFrames) +
+				" ahead: the render-ahead gate starts again";
+			DiagnosticHistory::Global().RecordDecision("ra-epoch", text.c_str(), static_cast<int64_t>(td.Key()));
+		}
 		s.vpvSettings = effectiveVpv;
 		++s.activeSettingsGeneration;
 		s.UpdatePipelineSlots(s.vpvSettings);
@@ -1020,7 +1143,8 @@ namespace VpvLvrHelpers
 			i.dejudderNextTextures,
 			i.dejudderAhead,
 			i.renderAheadBudgetCredit,
-			&calls
+			&calls,
+			&i.outputFinish.RepairLatch()
 		};
 		return Vpv::Dejudder::PresentExtras(host, i.dejudderExtras, f);
 	}
@@ -1095,6 +1219,27 @@ void VpvHostAccess::OnSettingsLoaded(
 		DebugLog::Log(
 			"vpv.cfg: OnSettingsLoaded rejected sidecar config; failing closed onto Original pathway: %s",
 			detail.c_str());
+	}
+
+	// OD-2 2026-12-05: which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a matched rule
+	// section). Collected here because staging.matchedRules is cleared below. A Bill default is not explicit.
+	bool billChromaExplicit = false;
+	bool billDitheringExplicit = false;
+	{
+		std::string raw;
+		if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
+			billChromaExplicit = true;
+		if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
+			billDitheringExplicit = true;
+		for (const auto& rule : staging.matchedRules)
+		{
+			if (rule.config != &config)
+				continue;
+			if (config.TryGetString(rule.section, "chroma_upscaler", raw))
+				billChromaExplicit = true;
+			if (config.TryGetString(rule.section, "dithering", raw))
+				billDitheringExplicit = true;
+		}
 	}
 
 	auto acceptVpvChroma = [](const std::string& raw, std::string& dst) -> bool {
@@ -1252,6 +1397,18 @@ void VpvHostAccess::OnSettingsLoaded(
 			dithering = vpvDithering;
 		else if (hasVpvDithering)
 			dithering = vpvDithering;
+
+		// OD-2: the winner is unchanged; an explicit Bill value that VP-V replaced is made visible.
+		auto replaced = [&](bool explicitInBill, const std::string& billValue, const std::string& finalValue) {
+			if (!explicitInBill ||
+				ConfigFile::NormalizeName(billValue) == ConfigFile::NormalizeName(finalValue))
+				return;
+			if (!ext.billChoicesReplaced.empty())
+				ext.billChoicesReplaced += "; ";
+			ext.billChoicesReplaced += FallbackCatalog::BillChoiceReplacedText(billValue, finalValue);
+		};
+		replaced(billChromaExplicit, staging.preOverrideChromaUpscaler, chromaUpscaler);
+		replaced(billDitheringExplicit, staging.preOverrideDithering, dithering);
 	}
 
 	staging.lastLoaded = ext;
@@ -1335,11 +1492,36 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 		device);
 }
 
+// CF-C LUT: W6 called this at the top of ConfigureDisplayLutForTarget; REGRAFT-1 dropped it, so calibration_lut_stage
+// vp/auto never took effect. The decision stays in CalibrationLutHost (FrameStageFacts, AutoKeepsVpStage, UseVpStage).
+bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
+{
+	if (OriginalPathwayOf(h))
+		return false;
+	ImplState& s = VpvHostStore::ImplOf(h);
+	const CalibrationLutHost::StageFacts facts = CalibrationLutHost::FrameStageFacts(
+		s.vpvSettings.calibrationLutStageConfigured, s.vpvSettings.calibrationLutStage,
+		s.pipelineSlots.OriginalPathway(), s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+	return static_cast<bool>(s.calibrationHost.TakeLut(
+		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
+}
+
+void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	Vpv::RendererHost::RecordShaderSelection(
+		s->shaderSelection, selector, selection, s->pipelineSlots.OriginalPathway());
+}
+
 void VpvHostAccess::OnGpuReleased(void* h)
 {
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return;
+	s->vpUploadedRepr = VpvUploadedRepr{};
 	s->customHooks.Clear();
 	s->dynamicDrive.Release();
 	s->sdrToneShape.Clear();
@@ -1370,16 +1552,21 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->renderAheadExtraTimer.ReleaseResources();
 	s->renderAheadEstimateTimer.ReleaseResources();
 	s->renderAheadTimersReady = false;
+	s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
 	s->FlushDejudderHolds();
 	VpvHostStore::DestroyImpl(h);
 }
 
+// VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
 void VpvHostAccess::OnQueueFlush(
 	LibplaceboVideoRenderer& r,
 	uint64_t generation,
 	const char* /*reason*/)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_frameMeta.clear();
 	rs.m_fileSlotGate.Notify();
@@ -1407,6 +1594,80 @@ bool VpvHostAccess::ConsumeSceneDetectorSentinel(void* h) noexcept
 		return true;
 	}
 	return false;
+}
+
+namespace
+{
+	std::map<const void*, std::unique_ptr<VpvSceneTestHost>>& SceneTestHosts()
+	{
+		static std::map<const void*, std::unique_ptr<VpvSceneTestHost>> hosts;
+		return hosts;
+	}
+}
+
+bool VpvHostAccess::RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept
+{
+	try
+	{
+		if (!h || VpvHostStore::FindImpl(h))
+			return false;
+		std::unique_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
+		std::unique_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
+		impl->pulldownFilmHz = sourceRateHz;
+		{
+			std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
+			VpvHostStore::ImplMap()[h] = std::move(impl);
+		}
+		SceneTestHosts()[h] = std::move(dummies);
+		return true;
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return false;
+	billSceneAnalyses = s->vpv.sourceAnalysis.sceneDetector12.AnalysisCount();
+	u7UnknownFallbackEngaged = s->fallbacks.Engaged("input.scene_cut_u7_unknown");
+	return true;
+}
+
+const void* VpvHostAccess::PrepareSceneLiveHost(const void* h) noexcept
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return nullptr;
+	try
+	{
+		s->frameAnalysis.Owner(s).Configure(false);
+	}
+	catch (...)
+	{
+		return nullptr;
+	}
+	return s;
+}
+
+bool VpvHostAccess::HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept
+{
+	return VpvHostStore::HasRendererState(&r);
+}
+
+void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
+{
+	VpvHostStore::DestroyImpl(h);
+	try
+	{
+		SceneTestHosts().erase(h);
+	}
+	catch (...)
+	{
+	}
 }
 
 // VPV-GATED
@@ -1444,10 +1705,14 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 		s->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
 }
 
+// VPV-GATED
 void VpvHostAccess::OnStateAccepted(
 	LibplaceboVideoRenderer& r,
 	bool materialSourceTransition)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	ImplState* s = rs.FindImpl();
 	if (!s)
@@ -2102,6 +2367,11 @@ void VpvHostAccess::OnFrameDequeued(
 	s->pulldownFilmHz = dequeuedMeta.filmHz;
 	s->fileFrameSource = dequeuedMeta.fileFrame;
 
+	// Fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows, on the VP-V pathway only (this spot also runs on
+	// the Original pathway; the blob stays published until the first VP-V frame after a return).
+	if (!s->pipelineSlots.OriginalPathway())
+		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
+	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
 		s,
@@ -2160,17 +2430,18 @@ MotionConfig::Settings VpvHostAccess::ResolveMotionEngine(
 }
 
 // VPV-GATED
-MotionConfig::Settings VpvHostAccess::ResolvedMotionSettings(
+bool VpvHostAccess::TryResolvedMotionSettings(
 	const LibplaceboVideoRenderer& r,
-	const MotionConfig::Settings& billMotion)
+	MotionConfig::Settings& out)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
-		return billMotion;
+		return false;
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
 	if (!s || !s->hasResolvedMotionSettings)
-		return billMotion;
-	return s->resolvedMotionSettings;
+		return false;
+	out = s->resolvedMotionSettings;
+	return true;
 }
 
 // VPV-GATED
@@ -2226,6 +2497,13 @@ void VpvHostAccess::PlanOutputs(
 		 (s->vpvSettings.dvTunnelFixes &&
 		  DolbyVisionTunnelR10SdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby)));
 	s->dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
+	// The one owner of the DV metadata rows: decided before Bill's black branch so a black tunnel picture is listed.
+	const bool dvTunnelActive = state && state->dolbyVisionTunnel && !dvSdrFallback;
+	const VpvDolbyVisionMetadata dvPlanMeta = convertedPayload ?
+		Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
+	const bool dv12BitContainer = state && (state->videoFrameEncoding == VideoFrameEncoding::R12B ||
+		state->videoFrameEncoding == VideoFrameEncoding::R12L);
+	s->dvStage.OnTunnelState(dvTunnelActive, convertedPayload ? &dvPlanMeta : nullptr, dv12BitContainer);
 
 	double rawPts = 0.0;
 	LARGE_INTEGER qpcFreqFile{};
@@ -2273,6 +2551,18 @@ void VpvHostAccess::PlanOutputs(
 	s->vpOutputPhase = (s->vpTimelineActive && !s->vpPlannedPhases.empty())
 		? s->vpPlannedPhases.front()
 		: 0.0;
+}
+
+// VPV-GATED
+bool VpvHostAccess::KeepsDisplayRepeat(LibplaceboVideoRenderer& r, bool presentEveryVsync, bool mixing)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return true;
+	// No side effects while Bill's rule rejects the repeat cadence anyway: the "display repeat" notice must not engage.
+	if (!PresentationConfig::UseRepeatCadence(presentEveryVsync, mixing))
+		return true;
+	return !VpSchedulesRefreshes(r);
 }
 
 // VPV-GATED
@@ -2324,8 +2614,11 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	bool wakeOnCalibrationPattern)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
+	// Bill's own wait statements follow this call at both sites (the Original pathway runs exactly those).
+	// A false return on the VP-V pathway leaves m_stopRequested || CanDequeueLocked() true under the same lock
+	// (the checks at the end of this function), so Bill's wait predicate is already satisfied and never blocks.
 	if (originalPathway)
-		return RendererState::WaitForDequeueBillFallback(r, lock, alreadyReady);
+		return false;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	const bool isPreviewSite = alreadyReady || r.m_previewWaiting;
 	if (isPreviewSite)
@@ -2363,17 +2656,32 @@ bool VpvHostAccess::WaitForDequeueLocked(
 }
 
 // VPV-GATED
-size_t VpvHostAccess::ResolveQueueTarget(
+bool VpvHostAccess::TryResolveQueueTarget(
 	const LibplaceboVideoRenderer& r,
-	size_t billTarget)
+	size_t& out)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
-		return billTarget;
+		return false;
+	// Re-entry guard: the nested PrefillTargetLocked() below returns Bill's own expression.
+	thread_local bool resolving = false;
+	if (resolving)
+		return false;
+	struct ResolvingScope
+	{
+		ResolvingScope() { resolving = true; }
+		~ResolvingScope() { resolving = false; }
+	};
+	size_t billTarget = 0;
+	{
+		const ResolvingScope scope;
+		billTarget = r.PrefillTargetLocked();
+	}
 	RendererExtension::QueueTargetContext qc;
 	qc.desired = r.m_frameQueueDesiredDepth;
 	qc.capacity = r.m_frameQueueMaxSize;
-	return RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	out = RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	return true;
 }
 
 // =========================================================================
@@ -2409,6 +2717,47 @@ bool VpvHostAccess::PrepareRawPayload(
 	return true;
 }
 
+namespace
+{
+	constexpr uint16_t kSceneSeamConsumerId = 0x5343u;   // "SC": unique consumer id for the scene seam's U7 demand (0x444E dither, 0x0600 LED)
+
+	// P6-CUTLAW (prod): on default config (analysis_lane off) U7 has no lane, so the seam raises one (never changes the configuration).
+	void EnsureSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* host, const void* owner)
+	{
+		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+		if (!host || !demand)
+			return;
+		const uint64_t erasures = demand->ExternalErasures(host);
+		if (sa.billSceneDemandActive && sa.billSceneDemandHost == host && sa.billSceneDemandErasures == erasures)
+			return;
+		if (sa.billSceneDemandActive && sa.billSceneDemandHost != nullptr && sa.billSceneDemandHost != host)
+			demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		VpSkeleton::ConsumerDecl c;
+		c.id = kSceneSeamConsumerId;
+		c.name = "input.scene (scene cuts for Bill resets)";
+		VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 0);
+		VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 1);
+		const uint64_t before = demand->ExternalErasures(host);
+		demand->SetRaisingExternalDemand(host, owner, std::vector<VpSkeleton::ConsumerDecl>(1, c),
+			std::vector<VpSkeleton::ProductId>(), std::string("scene cuts (Bill resets)"));
+		sa.billSceneDemandActive = true;
+		sa.billSceneDemandHost = host;
+		sa.billSceneDemandErasures = before;
+	}
+
+	void ClearSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* owner)
+	{
+		if (!sa.billSceneDemandActive)
+			return;
+		if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+			if (sa.billSceneDemandHost != nullptr)
+				demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		sa.billSceneDemandActive = false;
+		sa.billSceneDemandHost = nullptr;
+		sa.billSceneDemandErasures = 0;
+	}
+}
+
 // VPV-GATED
 SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	void* h,
@@ -2427,7 +2776,11 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
+	{
+		if (ImplState* os = VpvHostStore::FindImpl(h))
+			ClearSceneSeamDemand(os->vpv.sourceAnalysis, os);
 		return SceneDetectorResult();
+	}
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return SceneDetectorResult{};
@@ -2439,31 +2792,31 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	s->drawUploadAttempted = false;
 	s->drawUploadReused = false;
 	s->drawUploadedRgbRaw = false;
+	s->drawRgbCpuFallback = false;
 	s->drawNativeRgbUpload = false;
 	const auto& analysisSource = *static_cast<const AnalysisLumaSource*>(analysisSourcePtr);
 
 	auto& sa = s->vpv.sourceAnalysis;
-	static const uint16_t kSentinel = 0x8000u;
-	const SceneDetectorResult probe = s->sceneDetector.Analyze({
-		&kSentinel,
-		1,
-		1,
-		sizeof(uint16_t),
-		0,
-		0,
-		sceneDetectorGeneration,
-		1,
-		true,
-		nullptr
-	});
-	const bool billReset = !sa.sceneDetectorSentinelArmed ||
-		probe.status == SceneDetectorStatus::Warming;
+	// P6-CUTLAW (owner D1): on the VP-V pathway Bill's scene consumers (NLS / crop / subtitle resets) follow U7's confirmed cut
+	// (BillSceneFromU7); Bill's SceneDetector analysis is NOT run here (sa.sceneDetector12.AnalysisCount() stays 0) and there is no fallback to it.
+	// The armed flag stays: ConsumeSceneDetectorSentinel resets Bill's own detector when the pathway returns to Original.
+	static_cast<void>(yPixels);
+	static_cast<void>(timingTimestamp);
+	static_cast<void>(enabled);
 	sa.sceneDetectorSentinelArmed = true;
-	if (billReset)
-		sa.sceneDetector12.Reset(sceneDetectorGeneration);
-	sa.sceneDetector12.ApplyResyncMask(
+	EnsureSceneSeamDemand(sa, s, s);   // the extension host key is the ImplState (NotifyLifecycle/NotifyFrame pass &s), not the Bill Impl h
+	const bool resyncFull = sa.sceneDetector12.ApplyResyncMask(
 		VpResync::TakeIfDriving(s->resync, s->resyncDrive, VpResync::Reader::SceneDetector),
 		sceneDetectorGeneration);
+	if (resyncFull || !sa.billSceneGenerationSet || sa.billSceneGeneration != sceneDetectorGeneration)
+	{
+		sa.billSceneGeneration = sceneDetectorGeneration;
+		sa.billSceneGenerationSet = true;
+		sa.billSceneU7.lastNearBlack = false;
+		sa.billSceneU7.havePrevious = false;
+		sa.billSceneU7.cooldownFrames = 0;
+		sa.billSceneUnansweredRun = 0;
+	}
 	VpvAnalysisLumaSource vpvSource(analysisSource);
 	vpvSource.limitedDomain = s->vpvSettings.sourceCodingFixes && !originalPathway;
 	vpvSource.fullRangeYuv = vpvSource.limitedDomain &&
@@ -2488,18 +2841,31 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	{
 		frameDuration100ns = static_cast<uint64_t>(state.displayMode->FrameDuration());
 	}
-	return sa.sceneDetector12.Analyze({
-		reinterpret_cast<const uint16_t*>(yPixels),
-		static_cast<size_t>(width),
-		static_cast<size_t>(height),
-		p010RowBytes,
-		sourceSequence,
-		timingTimestamp,
-		sceneDetectorGeneration,
-		frameDuration100ns,
-		enabled,
-		&analysisSource
-	}, s, &vpvSource);
+
+	// U7's answer for this frame (the ONE registered store owner, as SceneRecordReader::AcquireCut) and the shared P4 record.
+	Vpv::Skeleton::SceneAnswer answer;
+	answer.why = "no skeleton module";
+	const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+	if (owners.size() != 1)
+		answer.why = owners.empty() ? "no store owner" : "renderer ambiguous";
+	else if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+		answer = demand->SceneOf(owners[0], sourceSequence);
+	VpUnit::SourceStats::Record stats;
+	const bool haveStats = answer.known && VpSkeleton::SceneRecordReader::AcquireSourceStats(sourceSequence, stats, nullptr);
+	const bool darkFractionMet = haveStats && BillSceneDarkFractionMet(stats.hist, VpUnit::SourceStats::kHistBins, stats.pixelCount);
+	const uint32_t mean12 = haveStats ? (stats.mean >> 4) : 0u;
+	const SceneDetectorResult result = BillSceneFromU7(answer, haveStats, mean12, darkFractionMet, haveStats ? stats.pixelCount : 0u,
+		frameDuration100ns, sourceSequence, sceneDetectorGeneration, sa.billSceneU7);
+
+	// No silent fallback: unanswered frames are shown (status line) and, past 1 s of source time at the measured rate, a Fallbacks entry.
+	sa.billSceneUnansweredRun = answer.known ? 0 : sa.billSceneUnansweredRun + 1;
+	const double persistFrames = rateHz > 0.0 ? rateHz : 1.0e7 / static_cast<double>((std::max)(uint64_t{ 1 }, frameDuration100ns));
+	const bool persistent = static_cast<double>(sa.billSceneUnansweredRun) > persistFrames;
+	s->SyncFallback(FallbackCatalog::SceneCutU7Unknown(persistent, answer.why != nullptr ? answer.why : "scene unknown"));
+	sa.statusU7Cuts.store(sa.billSceneU7.u7Cuts, std::memory_order_relaxed);
+	sa.statusUnanswered.store(sa.billSceneU7.unknownFrames, std::memory_order_relaxed);
+	sa.statusSeen.store(true, std::memory_order_relaxed);
+	return result;
 }
 
 void VpvHostAccess::RestoreLockedBillChroma(void* h)
@@ -2578,6 +2944,7 @@ void VpvHostAccess::ApplyRenderParameters(void* h, const std::string& chromaUpsc
 	s.ApplyYieldedDebandGrainPolicy();
 }
 
+// VP-V-only encodings; Bill encodings fall through to Bill's lines (nullptr: Bill's own throw follows the call).
 std::unique_ptr<IVideoFrameFormatter> VpvHostAccess::TryCreateAlphaFormatter(
 	VideoFrameEncoding encoding,
 	bool dolbyVisionTunnel)
@@ -2587,16 +2954,24 @@ std::unique_ptr<IVideoFrameFormatter> VpvHostAccess::TryCreateAlphaFormatter(
 	{
 		return std::unique_ptr<IVideoFrameFormatter>(new CTwoPlane420VideoFrameFormatter());
 	}
-	throw std::runtime_error("libplacebo does not support this capture format");
+	return nullptr;
 }
 
-void VpvHostAccess::FillNativeAnalysisBytes(
+// True (both sizes set) only for the VP-V two-plane file encodings; false leaves both untouched so
+// Bill's own two lines run (Bill's VideoState::BytesPerRow throws for Nv12, hence the guard comes first).
+bool VpvHostAccess::FillNativeAnalysisBytes(
 	const VideoState& state,
 	size_t& nativeBytes,
 	size_t& nativeRowBytes)
 {
+	if (state.videoFrameEncoding != Vpv::FileEncoding::kNv12 &&
+		state.videoFrameEncoding != Vpv::FileEncoding::kP016)
+	{
+		return false;
+	}
 	nativeBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(state));
 	nativeRowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(state));
+	return true;
 }
 
 // VPV-GATED
@@ -2693,19 +3068,19 @@ int VpvHostAccess::TryUploadRawOrDv(
 	s.drawUploadAttempted = true;
 	s.drawUploadReused = false;
 	s.drawUploadedRgbRaw = false;
+	s.drawRgbCpuFallback = false;
 	s.drawNativeRgbUpload = nativeRgbUpload;
 	s.lastLossless422Upload = lossless422Upload;
 	s.dejudderDolbyVisionTunnel = state.dolbyVisionTunnel;
 
-	const bool tunnelActive = state.dolbyVisionTunnel && !tunnelRgbFallback;
 	const VpvDolbyVisionMetadata dvMeta = convertedPayload ?
 		Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
-	s.dvStage.OnTunnelState(tunnelActive, convertedPayload ? &dvMeta : nullptr);
 
 	auto clearUploadedPlanes = [&s]() {
 		s.vpUploadedSequence = 0;
 		s.vpUploadedPlanes[0] = pl_plane{};
 		s.vpUploadedPlanes[1] = pl_plane{};
+		s.vpUploadedRepr = VpvUploadedRepr{};
 	};
 
 	// Tunnel SDR passthrough repack (r210/R10b/R10l -> BGRA8) so libplacebo never endian-swaps 10-bit words.
@@ -2857,6 +3232,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 			image.num_planes = 2;
 			++s.vpUploadsSaved;
 			s.drawUploadReused = true;
+			s.drawRgbCpuFallback = s.vpUploadedRgbCpuFallback;
 			s.dejudderRgbLuma = nullptr;
 			reportYcbcrIngress();
 			return 1;
@@ -2899,6 +3275,16 @@ int VpvHostAccess::TryUploadRawOrDv(
 			s.textures[0],
 			s.rgbIngestLuma))
 		{
+			// A frame queued as raw RGB before the GPU unpack failed: the session's CPU route for it, not a dropped frame.
+			const int fallback = VpvLvrHelpers::RgbCpuFallbackUpload(s, state, *convertedPayload, width, height, image);
+			if (fallback != 0)
+			{
+				if (fallback > 0)
+					setIngressStatus("P010 (CPU fallback after GPU unpack failure)");
+				else
+					clearUploadedPlanes();
+				return fallback > 0 ? 1 : 0;
+			}
 			DebugLog::Log("VP-V native RGB raw GPU unpack failed; aborting frame upload");
 			clearUploadedPlanes();
 			image.num_planes = 0;
@@ -2913,13 +3299,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.planes[0].flipped = state.invertedVertical;
 		image.num_planes = 1;
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-		image.repr.sys = PL_COLOR_SYSTEM_RGB;
-		image.repr.levels = s.vpvSettings.sourceRange != "auto"
-			? (s.vpvSettings.sourceRange == "full" ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED)
-			: (GpuRgbUnpack::FullRange(enc) ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED);
-		image.repr.bits.sample_depth = 16;
-		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+		VpvLvrHelpers::SetKernelRgbRepr(image, enc, s.drawRgbRange);
 		s.drawUploadedRgbRaw = true;
 		s.dejudderRgbLuma = s.rgbIngestLuma;
 		s.dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
@@ -3027,12 +3407,22 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	pl_frame& image)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
+	ImplState* s = VpvHostStore::FindImpl(h);
 	if (originalPathway)
+	{
+		if (s)
+			s->vpUploadedRepr = VpvUploadedRepr{};
 		return;
+	}
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
-	ImplState* s = VpvHostStore::FindImpl(h);
+	// A-1: Bill's batch restored the planes of an earlier upload (no VP-V upload attempt this draw). The record says what
+	// that texture is; a match re-applies its repr exactly as the upload frame did, anything else keeps Bill's repr.
+	const VpvUploadedRepr* const rec = s && !s->drawUploadAttempted && s->vpUploadedRepr.valid &&
+		image.num_planes == s->vpUploadedRepr.planes && image.planes[0].texture == s->vpUploadedRepr.tex0
+		? &s->vpUploadedRepr : nullptr;
+	bool rangeNotApplied = false;
 	const VideoFrameSampleRange preOverrideSampleRange =
 		image.repr.levels == PL_COLOR_LEVELS_FULL
 			? VideoFrameSampleRange::FULL
@@ -3050,20 +3440,29 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	{
 		const bool nativeRgbUploaded = !state.dolbyVisionTunnel &&
 			image.repr.sys == PL_COLOR_SYSTEM_RGB;
-		const bool rgbRawUpload = !state.dolbyVisionTunnel &&
-			convertedPayload &&
-			Vpv::Capture::IsRaw(*convertedPayload) &&
-			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
+		// "GPU-unpacked RGB" is what the kernel produced this draw (drawUploadedRgbRaw), not that the payload is raw: a raw
+		// frame queued before a GPU failure is the CPU fallback's P010 or Bill's native upload, with their own repr.
+		const bool rgbRawUpload = !state.dolbyVisionTunnel && s && (rec ? rec->rgbRaw :
+			(s->drawUploadAttempted && s->drawUploadedRgbRaw &&
+			convertedPayload && Vpv::Capture::IsRaw(*convertedPayload) &&
+			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload))));
+		const bool cpuFallbackRepr = s && (rec ? rec->cpuFallback : (s->drawUploadAttempted && s->drawRgbCpuFallback));
 		if (rgbRawUpload)
 		{
-			const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-			image.repr.sys = PL_COLOR_SYSTEM_RGB;
-			image.repr.levels = GpuRgbUnpack::FullRange(enc)
+			// The kernel's texture carries the override in its repr (levels, depth and shift together).
+			const VideoFrameEncoding enc = rec ? rec->rgbEncoding : Vpv::Capture::RawEncodingOf(*convertedPayload);
+			VpvLvrHelpers::SetKernelRgbRepr(image, enc, rec ? rec->rgbRange : s->drawRgbRange);
+		}
+		else if (cpuFallbackRepr)
+		{
+			// The in-flight frame's P010 from Bill's formatter: its own levels and bits, the matrix Bill already set from the state.
+			const VideoFrameFormatterOutputContract& cc = rec ? rec->cpuContract : s->drawRgbCpuContract;
+			image.repr.levels = cc.sampleRange == VideoFrameSampleRange::FULL
 				? PL_COLOR_LEVELS_FULL
 				: PL_COLOR_LEVELS_LIMITED;
 			image.repr.bits.sample_depth = 16;
-			image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-			image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+			image.repr.bits.color_depth = cc.colorDepth;
+			image.repr.bits.bit_shift = cc.bitShift;
 		}
 		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
 		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
@@ -3074,25 +3473,33 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		{
 			const bool cpuRgb = !nativeRgbUploaded && !rgbRawUpload &&
 				GpuRgbUnpack::Supports(state.videoFrameEncoding);
-			if (!cpuRgb)
+			if (!cpuRgb && !rgbRawUpload)
 			{
 				image.repr.levels = s->vpvSettings.sourceRange == "full"
 					? PL_COLOR_LEVELS_FULL
 					: PL_COLOR_LEVELS_LIMITED;
 			}
-			else if (!s->sourceRangeCpuLogged)
+			else
 			{
-				s->sourceRangeCpuLogged = true;
-				DebugLog::Log(
-					"source_range %s: not applied to RGB on the CPU conversion path (native_rgb_ingest off); "
-					"the picture uses the format's range",
-					s->vpvSettings.sourceRange.c_str());
+				rangeNotApplied = true;
 			}
 		}
+	}
+	// The row follows the state every frame it can change: engaged while the override is dropped, released on every other frame.
+	if (s && (rangeNotApplied || s->sourceRangeRowEngaged))
+	{
+		s->SyncFallback(FallbackCatalog::SourceRangeOverride(
+			rangeNotApplied, s->vpvSettings.sourceRange, state.videoFrameEncoding,
+			s->vpvSettings.nativeRgbIngest, s->rgbGpuFailed.load(std::memory_order_acquire)));
+		s->sourceRangeRowEngaged = rangeNotApplied;
 	}
 
 	if (!s || s->pipelineSlots.OriginalPathway() || !s->drawUploadAttempted)
 		return;
+	// Recorded at every VP-V upload attempt (overwritten each time); Bill's restore of these planes re-reads it above.
+	s->vpUploadedRepr = VpvUploadedRepr{ true, image.planes[0].texture, image.num_planes, s->drawUploadedRgbRaw,
+		s->drawUploadedRgbRaw && convertedPayload ? Vpv::Capture::RawEncodingOf(*convertedPayload) : VideoFrameEncoding::UNKNOWN,
+		s->drawRgbRange, s->drawRgbCpuFallback, s->drawRgbCpuContract };
 	if (!s->drawUploadReused && !s->drawNativeRgbUpload && !s->drawUploadedRgbRaw &&
 		image.num_planes == 2)
 	{
@@ -3100,6 +3507,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		s->vpUploadedPlanes[1] = image.planes[1];
 		s->vpUploadedSequence = s->drawSourceSequence;
 		s->vpUploadedGeneration = s->currentFrameGeneration;
+		s->vpUploadedRgbCpuFallback = s->drawRgbCpuFallback;
 	}
 	const bool interlaced = state.displayMode && state.displayMode->IsInterlaced();
 	const double sourceHz = s->SourceRateHz(state);
@@ -3313,6 +3721,15 @@ void VpvHostAccess::AfterRender(
 	}
 	s.ReportRenderErrors();
 	s.dynamicDrive.CollectMeasurements();
+	// Fix soak-shader: the frame window closes. Growth of the shared pl_cache inside it is a shader compile on this thread
+	// (the worker's own jobs are told apart by their bracket); logged with the source sequence, the first kMaxLogged only.
+	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
+	if (compiled.logLine)
+		DebugLog::Log("Shader compile while playing: +%d objects at source seq %llu (stage: unknown)", compiled.added,
+			static_cast<unsigned long long>(sourceSequence));
+	if (compiled.summaryLine)
+		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
 	RendererExtension::NotifyAfterRender(
 		&s,
 		static_cast<int64_t>(sourceSequence),
@@ -3354,6 +3771,10 @@ void VpvHostAccess::AfterPresent(
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
+	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
+	if (bool* attached = s.bill.bridge.calibrationLutAttached)
+		*attached = *attached || s.calibrationHost.LutAttached(rendered, false);
 	s.dejudderExtrasSpentTime = false;
 
 	LARGE_INTEGER qpcFreq{};
@@ -3618,6 +4039,8 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 					// still live (render/conversion threads already joined above), so SkeletonModule never
 					// retains a stale pl_gpu pointer across ImplState address reuse and ComputeOnce logs
 					// its shutdown summary cleanly. Base RetireOutput()'s OnGpuReleased is then an idempotent no-op.
+					if (ImplState* bound = VpvHostStore::FindImpl(static_cast<void*>(rs->m_boundImpl)))
+						ClearSceneSeamDemand(bound->vpv.sourceAnalysis, bound);
 					VpvHostAccess::OnGpuReleased(static_cast<void*>(rs->m_boundImpl));
 				}
 				else
@@ -3636,26 +4059,34 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 	}
 }
 
+// VPV-GATED
 void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s);
 		s->motionLastStateReset.store(true, std::memory_order_release);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity("resync or source change");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
 
+// VPV-GATED
 void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
-			"live queue reset (seek or skip)");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
+			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
@@ -3669,7 +4100,7 @@ void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
 {
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && s->rebaseWarmup.Pending();
+	return s && (s->rebaseWarmup.Pending() || s->motionWarmup.Pending());   // fix soak-shader: motion warm-up too
 }
 
 bool VpvHostAccess::SetActivityToastOverlay(
@@ -3695,7 +4126,11 @@ bool VpvHostAccess::GetActivityToastSnapshot(
 bool VpvHostAccess::IsRendererOriginalPathway(const LibplaceboVideoRenderer& r) noexcept
 {
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
-	if (rs && rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+	// CORE-9: only Vpv::Renderer owns a RendererState (created eagerly in its constructor). A plain LibplaceboVideoRenderer has
+	// none and runs Bill's Original pathway, so every gated hook returns before it could create one by address.
+	if (!rs)
+		return true;
+	if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return true;
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
 	return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
@@ -4011,14 +4446,6 @@ std::string VpvHostAccess::DescribeStagedVpvSettings(
 	const Dejudder::Settings m =
 		MatcherSettingsFromProfile::MatcherSettings(ext, Dejudder::Settings());
 	return VpvRendererSettings::Describe(ext, motionFingerprint, m, rule);
-}
-
-std::wstring VpvHostAccess::ResolveScreenshotDirectory(std::wstring defaultDir)
-{
-	std::wstring overrideDir;
-	if (VpDiagnostics::TestFolderOverride(VpDiagnostics::TestFolder::Screenshots, overrideDir))
-		return overrideDir;
-	return defaultDir;
 }
 
 // =========================================================================

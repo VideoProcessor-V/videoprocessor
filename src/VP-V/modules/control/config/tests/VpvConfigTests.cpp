@@ -25,6 +25,7 @@
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <RendererProfileConfig.h>
 // CameraMotion.h has a member named `signals`, which Qt's keyword macro would rewrite: parse the header without it.
@@ -557,8 +558,16 @@ namespace
 		require(control<QLabel>(dlg, Vpv::ObjectName("fallbacks"))->text().startsWith(QStringLiteral("Fallbacks engaged:")),
 			"the Fallbacks engaged heading is shown");
 		const QString delay = control<QLabel>(dlg, Vpv::ObjectName("input.delay"))->text();
-		require(delay.contains(QStringLiteral("Recommended: 267 ms")) && delay.contains(QStringLiteral("Target delay: <b>250 ms</b>")),
-			"the delay card states the recommended value and the chosen one");
+		// CFB-LAT: the card states the decided standard and the AVR-safe ceiling (derived), not the stale 4-frame
+		// recommendation; the fixture's explicit value is the chosen one, not marked as the default.
+		const int standardMs = static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs));
+		const int avrSafeMs = static_cast<int>(std::lround((4.0 / 5.0) * DelayBudget::Inputs().budgetMs));
+		const double staleMs = DelayBudget::BudgetForFrames(DelayBudget::kDesignDepth, DelayBudget::StandardRates());
+		require(delay.contains(QStringLiteral("Standard: <b>%1 ms</b>").arg(standardMs)) &&
+			delay.contains(QStringLiteral("AVR-safe: %1 ms").arg(avrSafeMs)) &&
+			!delay.contains(QStringLiteral("Recommended: %1 ms").arg(staleMs, 0, 'f', 0)) &&
+			delay.contains(QStringLiteral("Target delay: <b>%1 ms</b>").arg(standardMs)) && !delay.contains(QStringLiteral("(default)")),
+			("the delay card does not state the standard, the AVR-safe value and the chosen one: " + S(delay)).c_str());
 		auto* guard = control<QComboBox>(dlg, Vpv::ObjectName("repair.deband_vp_grain_guard"));
 		const int before = control<QSlider>(dlg, Vpv::ObjectName("repair.tier"))->value();
 		guard->setCurrentIndex(guard->findData(QStringLiteral("veto")));
@@ -649,7 +658,8 @@ namespace
 		static const char* const kBoolKeys[] = { "camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
-			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive" };
+			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
+			"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };   // P-MOTION port of r2 1de0715c2: the fit keys
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
 		const QString vpv = VpvPath(path);
@@ -686,7 +696,8 @@ namespace
 			}
 			require(overlay->isEnabled() && overlay->count() == 4 && overlay->itemData(3).toString() == QStringLiteral("vectors"),
 				"the overlay offers off, labels, residual and vectors");
-			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder" })
+			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder",
+				"camera_fit_static_camera" })
 				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(true);
 			overlay->setCurrentIndex(2);
 			save(window);
@@ -695,7 +706,7 @@ namespace
 		std::string v;
 		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload vpv.cfg");
 		const char* const kSet[] = { "camera_model", "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate",
-			"camera_use_dejudder" };
+			"camera_use_dejudder", "camera_fit_static_camera" };
 		for (const char* key : kSet)
 			require(config.TryGetString("vpv.camera", key, v) && v == "on", (std::string("stored in [vpv.camera]: ") + key).c_str());
 		require(config.TryGetString("vpv.camera", "camera_model_overlay", v) && v == "residual", "the overlay is stored as residual");
@@ -716,12 +727,15 @@ namespace
 				!read.meas.temporalSeed && !read.meas.tinyMoverRoi, "the parser reads exactly the two measurement switches the page set");
 			require(read.use.dejudder && !read.use.grain && !read.use.detail && !read.use.dither && !read.use.deband && !read.use.filler,
 				"the parser reads exactly the wired consumer the page set (unwired consumers stay off)");
+			require(read.fit.staticCamera && !read.fit.waterExclude && !read.fit.dynTexture,
+				"P-MOTION (r2 1de0715c2): the parser reads exactly the one fit key the page set");
 			require(read.problems.empty() && read.unknownKeys.empty(), "the parser finds nothing invalid or unknown in the saved section");
 			std::set<std::string> cardKeys = { "camera_model", "camera_model_overlay" };
 			for (const char* key : kBoolKeys) cardKeys.insert(key);
 			std::set<std::string> parserKeys;
 			for (size_t i = 0; i < Vpv::Camera::kCameraKeyCount; ++i) parserKeys.insert(Vpv::Camera::kCameraKeys[i]);
-			require(cardKeys == parserKeys, "the card's keys equal CameraSettings kCameraKeys");
+			for (size_t i = 0; i < Vpv::Camera::kCameraFitKeyCount; ++i) parserKeys.insert(Vpv::Camera::kCameraFitKeys[i]);
+			require(cardKeys == parserKeys, "the card's keys equal CameraSettings kCameraKeys + kCameraFitKeys");
 			require(Vpv::Camera::Validate("camera_model_overlay", "residual") == Vpv::Camera::Verdict::Valid, "the validator accepts the page's overlay value");
 		}
 		{
@@ -766,7 +780,7 @@ namespace
 				"motion.intent_motion", "repair.low_bitrate_handling", "scaling.source_resolution_text_guard",
 				"scaling.source_resolution_mixed_guard", "scaling.adaptive_grain_map", "scaling.ssim_bitrate_aware",
 				"scaling.ssim_residual_stabilise", "scaling.sharp_residual_stabilise", "scaling.adaptive_upscale",
-				"colour.fbo_float32", "colour.ambient_adapt", "output.occlusion_mask" })
+				"colour.fbo_float32", "output.occlusion_mask" })   // CF-C AMBIENT: colour.ambient_adapt retired (no toggle)
 			{
 				auto* combo = control<QComboBox>(window, Vpv::ObjectName(QString::fromLatin1(name)));
 				require(combo->currentIndex() == 0 && combo->currentText().startsWith(QStringLiteral("Default: ")),
@@ -1901,7 +1915,7 @@ namespace
 			backLink = backLink || label->text().contains(QStringLiteral("System > Room Light Sensor card"));
 		require(backLink, "Colour's Room-light adaptation card does not name the Room lights card");
 		// Edits save under the same keys.
-		magewell->setChecked(true);
+		// P-LOST A14: the Magewell recovery checkbox is disabled; its stored value is not edited here.
 		control<QLineEdit>(dlg, QStringLiteral("config.ambient.port"))->setText(QStringLiteral("COM9"));
 		offset->setValue(40);
 		QCoreApplication::processEvents();
@@ -1918,11 +1932,12 @@ namespace
 			!magewellNote->text().contains(QStringLiteral("PENDING")),
 			"POD1-H2: the Magewell card must state that Original forces magewell_recover_faults off");
 		// Original pathway: the capture / display fix is greyed; Magewell recovery, Room lights and File playback stay live.
-		require(magewell->isEnabled() && displayFixes->isEnabled(), "the capture fixes are greyed on the VP-V pathway");
+		require(displayFixes->isEnabled(), "the capture fixes are greyed on the VP-V pathway");
+		require(!magewell->isEnabled(), "P-LOST A14: Magewell recovery must be disabled on the VP-V pathway (Bill's recovery in force)");
 		control<QComboBox>(dlg, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
 		require(!displayFixes->isEnabled(), "capture_display_fixes stays live on the Original pathway");
-		require(magewell->isEnabled(), "Magewell recovery is greyed on the Original pathway, but its runtime still runs there");
+		require(!magewell->isEnabled(), "P-LOST A14: Magewell recovery must stay disabled on the Original pathway");
 		for (const char* name : { "config.ambient.mode", "config.ambient.room", "config.ambient.port", "config.general.file_av_offset_ms",
 				"config.general.file_led_holdover_ms" })
 			require(control<QWidget>(dlg, QString::fromLatin1(name))->isEnabled(),
@@ -1931,9 +1946,83 @@ namespace
 		QFile file(vpv);
 		require(file.open(QIODevice::ReadOnly), "the saved vpv.cfg cannot be read");
 		const QByteArray saved = file.readAll();
-		require(saved.contains("magewell_recover_faults: true") && saved.contains("capture_display_fixes: false") &&
+		require(saved.contains("magewell_recover_faults: false") && saved.contains("capture_display_fixes: false") &&
 			saved.contains("port: COM9") && saved.contains("room: lit") && saved.contains("file_av_offset_ms: 40"),
 			(QByteArray("the moved General rows did not save under their keys in vpv.cfg: ") + saved).constData());
+	}
+
+	// P-LOST A14 (OD-18 a): the VP-V Magewell recovery setters are gone; Bill's recovery is in force on both pathways.
+	const char* const kMagewellInactiveLabel = "Magewell: recover from capture faults (inactive: Bill's recovery in force)";
+	const char* const kMagewellIgnoredLine = "Magewell recovery: Bill's in force; magewell_recover_faults ignored";
+
+	// Every magewell_recover_faults line in the host and VP-V files, in order (the key's bytes as stored).
+	std::vector<std::string> MagewellRecoverLines(const QString& hostPath)
+	{
+		std::vector<std::string> lines;
+		for (const QString& path : { hostPath, VpvPath(hostPath) })
+		{
+			std::istringstream text(FileText(path));
+			std::string line;
+			while (std::getline(text, line))
+			{
+				if (line.compare(0, std::strlen("magewell_recover_faults"), "magewell_recover_faults") == 0)
+					lines.push_back(line);
+			}
+		}
+		return lines;
+	}
+
+	// Labels in the dialog that carry the ignored-setting status line and are not hidden themselves.
+	int MagewellIgnoredStatusLabels(QDialog& dlg)
+	{
+		int count = 0;
+		for (QLabel* label : dlg.findChildren<QLabel*>())
+		{
+			if (!label->isHidden() && label->text().contains(QString::fromLatin1(kMagewellIgnoredLine)))
+				++count;
+		}
+		return count;
+	}
+
+	// Red contract: the card's checkbox is disabled with the inactive label; editing another General field and Apply
+	// leaves magewell_recover_faults byte-identical (false and true); the status line shows only for a stored false.
+	void testA14MagewellRecoveryInactiveCardAndStatus()
+	{
+		struct Case { const char* stored; bool statusLine; };
+		const Case cases[] = { { "false", true }, { "true", false }, { nullptr, false } };
+		for (const Case& c : cases)
+		{
+			const std::string what = std::string("P-LOST A14 [magewell_recover_faults ") + (c.stored ? c.stored : "absent") + "]: ";
+			std::string fixture = "[general]\nrenderer: VP Renderer\n";
+			if (c.stored)
+				fixture += std::string("magewell_recover_faults: ") + c.stored + "\n";
+			fixture += "file_av_offset_ms: -120\n";
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir, fixture.c_str());
+			const std::vector<std::string> before = MagewellRecoverLines(path);
+			require(before.size() == (c.stored ? 1u : 0u), (what + "the fixture holds the key as written").c_str());
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+			auto* magewell = control<QCheckBox>(dlg, QStringLiteral("config.general.magewell_recover_faults"));
+			require(!magewell->isEnabled(), (what + "the Magewell recovery checkbox must be disabled").c_str());
+			require(magewell->text().contains(QStringLiteral("inactive")), (what + "the checkbox label must say inactive: " + S(magewell->text())).c_str());
+			require(magewell->text() == QString::fromLatin1(kMagewellInactiveLabel), (what + "label text: " + S(magewell->text())).c_str());
+			if (c.stored)
+				require(magewell->isChecked() == (std::string(c.stored) == "true"), (what + "the stored value is shown").c_str());
+			const int statusLabels = MagewellIgnoredStatusLabels(dlg);
+			require(statusLabels == (c.statusLine ? 1 : 0),
+				(what + "status line '" + kMagewellIgnoredLine + "' shown " + std::to_string(statusLabels) + " time(s)").c_str());
+			// Contrast: another General field is edited and saved, so the save did run.
+			auto* offset = control<QSpinBox>(dlg, QStringLiteral("config.general.file_av_offset_ms"));
+			offset->setValue(40);
+			QCoreApplication::processEvents();
+			saveVpv(dlg);
+			const std::string saved = FileText(path) + FileText(VpvPath(path));
+			require(saved.find("file_av_offset_ms: 40") != std::string::npos, (what + "the edited General field was not saved").c_str());
+			const std::vector<std::string> after = MagewellRecoverLines(path);
+			require(after == before, (what + "magewell_recover_faults changed on Apply").c_str());
+		}
 	}
 
 	// D3 + Stage C H3: Bill's tests find Bill's own Chroma upscaler (his five filters); VP-V's list is its own
@@ -1977,6 +2066,49 @@ namespace
 		require(FileText(path) == hostBefore,
 			"Stage C H3: saving VP-V chroma choice must leave VideoProcessor.cfg byte-identical");
 	}
+	// CF-C DITHER (owner 2026-12-05 10:18): temporal_dither auto is the VP-V default "with a clear statement". The Config
+	// says so on the auto item, the Auto radio's tip and the note, with the reason taken from TemporalDitherDefault::kReason
+	// (the same text Ctrl+I shows). Negative control: a profile with libplacebo shows no auto statement in the note, and
+	// the other choices keep their own texts.
+	void testTemporalDitherAutoStatesTheVpvDefault()
+	{
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir,
+			"[vprenderer.Cinema]\nquality: high\n[vprenderer.Other]\ntemporal_dither: libplacebo\n");
+		ConfigEditorWindow window(path, 0, true);
+		QDialog& dlg = openVpv(window);
+		const QString statement = QStringLiteral("VP's temporal sigma-delta runs (") + QString::fromUtf8(TemporalDitherDefault::kReason) +
+			QStringLiteral("). Choose libplacebo for libplacebo's dither.");
+		auto* value = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.temporal_dither"));
+		auto* autoRadio = control<QRadioButton>(dlg, QStringLiteral("config.vprenderer.temporal_dither.auto"));
+		auto* lpRadio = control<QRadioButton>(dlg, QStringLiteral("config.vprenderer.temporal_dither.libplacebo"));
+		auto* note = control<QLabel>(dlg, QStringLiteral("config.vprenderer.temporal_dither.note"));
+		auto* list = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
+
+		const int autoIndex = value->findData(QStringLiteral("auto"));
+		require(autoIndex >= 0, "the dither choice offers auto");
+		require(value->itemText(autoIndex) == QStringLiteral("Auto (VP-V default: VP's sigma-delta)"),
+			("the auto item does not state the VP-V default: " + S(value->itemText(autoIndex))).c_str());
+		require(autoRadio->toolTip().contains(statement),
+			("the Auto radio's tip does not state what runs and why: " + S(autoRadio->toolTip())).c_str());
+
+		list->setCurrentRow(0);
+		QCoreApplication::processEvents();
+		require(autoRadio->isChecked(), "fixture: the unset profile shows Auto");
+		require(note->text().contains(statement), ("the auto note does not state what runs and why: " + S(note->text())).c_str());
+
+		// Negative control: the libplacebo profile's note carries no auto statement; the other choices keep their texts.
+		list->setCurrentRow(1);
+		QCoreApplication::processEvents();
+		require(lpRadio->isChecked(), "fixture: the Other profile shows libplacebo");
+		require(!note->text().contains(statement), "the auto statement is shown for a libplacebo profile");
+		require(!lpRadio->toolTip().contains(statement), "the libplacebo tip carries the auto statement");
+		require(value->itemText(value->findData(QStringLiteral("libplacebo"))) == QStringLiteral("libplacebo"),
+			"the libplacebo item text changed");
+		require(value->itemText(value->findData(QStringLiteral("sigma_delta"))) == QStringLiteral("VP's motion-aware dither (sigma-delta)"),
+			"the sigma_delta item text changed");
+	}
+
 	// D4 (WAIVER-P8-05) + Stage C H3: Bill's Dithering control stays strictly his four choices on his window
 	// (never mutated by VpvConfigDialog when VP-V values live in vpv.cfg), while a raw legacy VideoProcessor.cfg
 	// with a retired/VP-V method still renders through Bill's own loader as "Saved legacy method" and nothing is written.
@@ -2567,7 +2699,8 @@ namespace
 	{
 		// 1. Key membership in IsVpvOnlyKey / IsVpvChoiceKey (sorted binary search).
 		require(Vpv::IsVpvOnlyKey(QStringLiteral("chroma_upscale_vp")), "chroma_upscale_vp in IsVpvOnlyKey");
-		for (const char* k : { "ambient_adapt", "chroma_upscale_vp", "intent_black", "intent_display",
+		// CF-C AMBIENT: ambient_adapt (retired) left this list with its Config row.
+		for (const char* k : { "chroma_upscale_vp", "intent_black", "intent_display",
 			"intent_motion", "sdr_contrast_recovery", "source_resolution_frame_bound" })
 			require(Vpv::IsVpvChoiceKey(QString::fromLatin1(k)),
 				(std::string("missing from IsVpvChoiceKey: ") + k).c_str());
@@ -5104,23 +5237,23 @@ namespace
 		requireVpReads(path);
 	}
 
-	// S4-L2: appearance status label evaluates appearance / appearance_screen_white_measured / ambient_adapt
-	// case-insensitively (e.g. ON / On).
+	// S4-L2: appearance status label evaluates appearance / appearance_screen_white_measured case-insensitively (e.g. ON / On).
+	// CF-C AMBIENT: ambient_adapt is retired (ConfigLine has no ambient_adapt argument any more); it left the fixtures.
 	void testAppearanceStatusCaseInsensitive()
 	{
 		// Mixed-case ON / On must report the active appearance status line (NOT the off line).
 		{
 			QTemporaryDir dir;
 			const QString path = WriteFixture(dir,
-				"[vprenderer]\nappearance: ON\nappearance_screen_white_measured: On\nambient_adapt: ON\n"
+				"[vprenderer]\nappearance: ON\nappearance_screen_white_measured: On\n"
 				"[queue]\ntarget_latency_ms: 250\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			auto* body = control<QWidget>(dlg, Vpv::ObjectName("colour.card.appearance.body"));
 			auto* status = body->findChild<QLabel*>(Vpv::ObjectName("colour.appearance.status"));
 			require(status != nullptr, "S4-L2: missing appearance status QLabel inside vpv.colour.card.appearance.body");
-			const QString expected = QString::fromStdString(AppearanceStatus::ConfigLine(true, true, true));
-			const QString offLine = QString::fromStdString(AppearanceStatus::ConfigLine(false, false, false));
+			const QString expected = QString::fromStdString(AppearanceStatus::ConfigLine(true, true));
+			const QString offLine = QString::fromStdString(AppearanceStatus::ConfigLine(false, false));
 			require(status->text() != offLine && status->text() == expected,
 				("S4-L2: expected '" + expected.toStdString() + "', got '" + status->text().toStdString() + "'").c_str());
 		}
@@ -5129,14 +5262,14 @@ namespace
 		{
 			QTemporaryDir dir;
 			const QString path = WriteFixture(dir,
-				"[vprenderer]\nappearance: off\nappearance_screen_white_measured: On\nambient_adapt: ON\n"
+				"[vprenderer]\nappearance: off\nappearance_screen_white_measured: On\n"
 				"[queue]\ntarget_latency_ms: 250\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			auto* body = control<QWidget>(dlg, Vpv::ObjectName("colour.card.appearance.body"));
 			auto* status = body->findChild<QLabel*>(Vpv::ObjectName("colour.appearance.status"));
 			require(status != nullptr, "S4-L2 negative control: missing appearance status QLabel");
-			const QString expectedOff = QString::fromStdString(AppearanceStatus::ConfigLine(false, true, true));
+			const QString expectedOff = QString::fromStdString(AppearanceStatus::ConfigLine(false, true));
 			require(status->text() == expectedOff,
 				("S4-L2 negative control: expected '" + expectedOff.toStdString() + "', got '" +
 					status->text().toStdString() + "'").c_str());
@@ -5236,11 +5369,29 @@ namespace
 		QDialog& dlg = openVpv(window);
 		QCoreApplication::processEvents();
 
-		// Staged VP-V managed controls inside VpvConfigDialog's allRawGroup.
-		static const char* kManagedNames[] = {
-			"config.vprenderer.low_bitrate_handling",
-			"config.vprenderer.capture_path",
-			"config.vprenderer.dv_trims",
+		// P-CONFIG H3 (end state): each of these VP-V keys has exactly ONE value control in the dialog (its VP-V card
+		// control, or the one widget carrying config.vprenderer.<key>); no hidden staged duplicate row is required.
+		static const char* kOneControlKeys[] = {
+			"upscale_sharp_antiring",
+			"low_bitrate_handling",
+			"capture_path",
+			"dv_trims",
+		};
+		auto oneControl = [&dlg](const char* key) -> QWidget*
+		{
+			const QString name = QStringLiteral("config.vprenderer.") + QString::fromLatin1(key);
+			const QRegularExpression card(QStringLiteral("^vpv\\.[^.]+\\.%1$").arg(QString::fromLatin1(key)));
+			QSet<QWidget*> controls;
+			for (QWidget* w : dlg.findChildren<QWidget*>(name))
+				if (!qobject_cast<QLabel*>(w)) controls.insert(w);
+			for (QWidget* w : dlg.findChildren<QWidget*>(card))
+				if (!qobject_cast<QLabel*>(w)) controls.insert(w);
+			for (QObject* alias : dlg.findChildren<QObject*>(name))
+				if (!alias->isWidgetType() && alias->parent() && alias->parent()->isWidgetType())
+					controls.insert(static_cast<QWidget*>(alias->parent()));
+			require(controls.size() == 1, (std::string("H3: the VP-V dialog must hold exactly one control for ") + key +
+				" (got " + std::to_string(controls.size()) + ")").c_str());
+			return *controls.begin();
 		};
 		// Moved managed control inside vpv.developer.card.scaling_internals (vpv.developer tab is disabled on Original).
 		auto* devTab = control<QWidget>(dlg, Vpv::ObjectName("developer"));
@@ -5250,48 +5401,24 @@ namespace
 
 		auto checkManagedState = [&](bool expectManaged, const char* phase)
 		{
-			for (const char* name : kManagedNames)
+			for (const char* key : kOneControlKeys)
 			{
-				auto* w = control<QWidget>(dlg, QString::fromLatin1(name));
+				QWidget* w = oneControl(key);
 				require(!w->property("derivedSetting").toBool(),
-					(std::string("GEM-040 (") + phase + "): " + name +
+					(std::string("GEM-040 (") + phase + "): the one control of " + key +
 						" must keep derivedSetting == false (preserves save-time freeze)").c_str());
 				if (expectManaged)
-				{
-					require(!w->isEnabled() && w->property("vpvManaged").toBool() &&
-						!w->property("vpvOrigDisabled").toBool() &&
-						w->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
-						(std::string("GEM-040 (") + phase + "): " + name +
-							" must remain disabled and marked Managed by VP-V (with vpvOrigDisabled == false)").c_str());
-				}
+					require(w->isEnabled(), (std::string("H3 (") + phase + "): the one control of " + key +
+						" must be enabled on the VP-V pathway").c_str());
 				else
-				{
-					// W23-CFG-M2 / W23-REG-H5 / W23-C2-S5-M1 (WAIVER-W23-POSTSEAL-REDTEAM): low_bitrate_handling,
-					// capture_path, and dv_trims are IsVpvOnlyKey additions overridden on the Original pathway, so
-					// switching to Original clears vpvManaged == false and reversibly engages vpvOrigDisabled == true,
-					// while Bill's own upstream controls (e.g. scaling.deband_strength) stay live and enabled!
-					require(!w->property("vpvManaged").toBool() && w->property("vpvOrigDisabled").toBool() &&
-						!w->isEnabled() && w->toolTip().startsWith(QStringLiteral("Disabled on the Original pathway")),
-						(std::string("GEM-040 (") + phase + "): " + name +
-							" must clear vpvManaged and engage vpvOrigDisabled on Original pathway").c_str());
-				}
+					require(!w->isEnabled() && w->toolTip().startsWith(QStringLiteral("Disabled on the Original pathway")),
+						(std::string("H3 (") + phase + "): the one control of " + key +
+							" must be disabled with the 'Disabled on the Original pathway' tooltip on Original").c_str());
 			}
 			// Negative control on Bill's window: Bill's own upstream control stays live & enabled on Original!
 			auto* billDeband = control<QWidget>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
 			require(billDeband->isEnabled() && !billDeband->property("vpvOrigDisabled").toBool(),
 				(std::string("GEM-040 negative control (") + phase + "): Bill's scaling.deband_strength must remain enabled").c_str());
-
-			// W23-C2-S5-M1 + S5-M3: mandatory lookup (never silently skipped via if-findChild!) so a missing or renamed
-			// duplicate upstream upscale_sharp_antiring row fails unconditionally.
-			auto* sharpAr = control<QWidget>(dlg, QStringLiteral("config.vprenderer.upscale_sharp_antiring"));
-			require(!RowShown(sharpAr),
-				(std::string("S5-M1 (") + phase + "): duplicate config.vprenderer.upscale_sharp_antiring row must stay hidden").c_str());
-			if (expectManaged)
-				require(sharpAr->property("vpvManaged").toBool() && !sharpAr->property("vpvOrigDisabled").toBool(),
-					(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvManaged on VP-V").c_str());
-			else
-				require(!sharpAr->property("vpvManaged").toBool() && sharpAr->property("vpvOrigDisabled").toBool(),
-					(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvOrigDisabled on Original").c_str());
 
 			require(!adaptiveUpscale->property("derivedSetting").toBool(),
 				(std::string("GEM-040 (") + phase + "): config.vprenderer.adaptive_upscale" +
@@ -5338,12 +5465,15 @@ namespace
 	}
 
 	// Unit 2 (Phase 1) Red-Team adversarial test 1: CAM16 appearance validated widgets (combo + spinboxes,
-	// never free-text QLineEdits) and mutual exclusion against legacy room-light adaptation (ambient_adapt).
+	// never free-text QLineEdits) and their enable/disable with the appearance switch.
+	// CF-C AMBIENT re-alignment: the mutual exclusion against legacy room-light adaptation (ambient_adapt and
+	// ambient_adapt_strength disabled, the room_tuning inputs disabled, vpv.colour.room.replaced_note shown while appearance
+	// is on) was the retired key's behaviour; those asserts and the ambient_adapt fixture line are removed.
 	void testCam16AppearanceWidgetsAndMutualExclusion()
 	{
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
-			"[vprenderer]\nappearance: off\nambient_adapt: on\n"
+			"[vprenderer]\nappearance: off\n"
 			"[queue]\ntarget_latency_ms: 250\n");
 		const QString vpv = VpvPath(path);
 		{
@@ -5378,57 +5508,17 @@ namespace
 			auto* appearanceTuningBody = control<QWidget>(dlg, Vpv::ObjectName("colour.card.appearance_tuning.body"));
 			auto* appearanceMeasured = control<QComboBox>(dlg, Vpv::ObjectName("colour.appearance_screen_white_measured"));
 			auto* appearanceHonourL11 = control<QComboBox>(dlg, Vpv::ObjectName("colour.appearance_honour_l11"));
-			auto* ambientAdapt = control<QComboBox>(dlg, Vpv::ObjectName("colour.ambient_adapt"));
-			auto* roomTuningBody = control<QWidget>(dlg, Vpv::ObjectName("colour.card.room_tuning.body"));
-			auto* ambientStrength = control<QWidget>(dlg, QStringLiteral("config.vprenderer.ambient_adapt_strength"));
-			auto* replacedNote = control<QLabel>(dlg, Vpv::ObjectName("colour.room.replaced_note"));
 			require(appearanceTuningBody->isAncestorOf(appearanceMeasured) &&
 				appearanceTuningBody->isAncestorOf(appearanceHonourL11),
 				"Unit 2: appearance_screen_white_measured and appearance_honour_l11 must live inside colour.card.appearance_tuning.body");
-			require(roomTuningBody->isAncestorOf(ambientStrength),
-				"Unit 2: config.vprenderer.ambient_adapt_strength must live inside colour.card.room_tuning.body");
 
-			// LOW-2: check EVERY input control inside vpv.colour.card.room_tuning.body (not just ambient_adapt_strength).
-			auto requireAllRoomTuningInputsEnabled = [](QWidget* body, bool expected, const char* context)
-			{
-				int checked = 0;
-				for (QLineEdit* w : body->findChildren<QLineEdit*>())
-				{
-					++checked;
-					require(w->isEnabled() == expected,
-						(std::string("LOW-2 (") + context + "): room_tuning QLineEdit '" + S(w->objectName()) +
-							(expected ? "' must be enabled" : "' must be disabled")).c_str());
-				}
-				for (QComboBox* w : body->findChildren<QComboBox*>())
-				{
-					++checked;
-					require(w->isEnabled() == expected,
-						(std::string("LOW-2 (") + context + "): room_tuning QComboBox '" + S(w->objectName()) +
-							(expected ? "' must be enabled" : "' must be disabled")).c_str());
-				}
-				for (QDoubleSpinBox* w : body->findChildren<QDoubleSpinBox*>())
-				{
-					++checked;
-					require(w->isEnabled() == expected,
-						(std::string("LOW-2 (") + context + "): room_tuning QDoubleSpinBox '" + S(w->objectName()) +
-							(expected ? "' must be enabled" : "' must be disabled")).c_str());
-				}
-				require(checked >= 5,
-					(std::string("LOW-2 (") + context + "): expected at least 5 input controls inside vpv.colour.card.room_tuning.body, found " +
-						std::to_string(checked)).c_str());
-			};
-
-			// Negative control (appearance=off, ambient_adapt=on): CAM16 controls disabled, legacy room-light enabled, replaced note hidden.
+			// Negative control (appearance=off): CAM16 controls disabled, the appearance switch itself enabled.
 			require(!room->isEnabled() && !strength->isEnabled() && !whiteNits->isEnabled() &&
 				!appearanceMeasured->isEnabled() && !appearanceHonourL11->isEnabled(),
 				"Unit 2 negative control (appearance=off): CAM16 room/strength/white_nits/tuning controls must be disabled");
-			require(appearance->isEnabled() && ambientAdapt->isEnabled() && ambientStrength->isEnabled(),
-				"Unit 2 negative control (appearance=off): appearance switch, ambient_adapt, and ambient_adapt_strength must be enabled");
-			requireAllRoomTuningInputsEnabled(roomTuningBody, true, "appearance=off initial");
-			require(replacedNote->isHidden(),
-				"Unit 2 negative control (appearance=off): vpv.colour.room.replaced_note must be hidden");
+			require(appearance->isEnabled(), "Unit 2 negative control (appearance=off): the appearance switch must be enabled");
 
-			// Switch CAM16 appearance ON: CAM16 controls enable, legacy room-light adaptation disables & shows replaced note.
+			// Switch CAM16 appearance ON: CAM16 controls enable.
 			const int onIdx = appearance->findData(QStringLiteral("on"));
 			const int offIdx = appearance->findData(QStringLiteral("off"));
 			require(onIdx >= 0 && offIdx >= 0, "Unit 2: appearance combo must offer on and off");
@@ -5437,12 +5527,6 @@ namespace
 			require(room->isEnabled() && strength->isEnabled() && whiteNits->isEnabled() &&
 				appearanceMeasured->isEnabled() && appearanceHonourL11->isEnabled(),
 				"Unit 2 (appearance=on): CAM16 room/strength/white_nits/tuning controls must become enabled");
-			require(!ambientAdapt->isEnabled() && !ambientStrength->isEnabled(),
-				"Unit 2 (appearance=on): legacy ambient_adapt and ambient_adapt_strength must become disabled");
-			requireAllRoomTuningInputsEnabled(roomTuningBody, false, "appearance=on");
-			require(!replacedNote->isHidden() && replacedNote->text().contains(QStringLiteral("Replaced by CAM16 Appearance")),
-				("Unit 2 (appearance=on): vpv.colour.room.replaced_note must be visible with 'Replaced by CAM16 Appearance', got: " +
-					S(replacedNote->text())).c_str());
 
 			// Toggle back OFF to prove mutual exclusion reverses cleanly (not sticky).
 			appearance->setCurrentIndex(offIdx);
@@ -5450,9 +5534,6 @@ namespace
 			require(!room->isEnabled() && !strength->isEnabled() && !whiteNits->isEnabled() &&
 				!appearanceMeasured->isEnabled() && !appearanceHonourL11->isEnabled(),
 				"Unit 2 (back to off): CAM16 controls must disable again");
-			require(ambientAdapt->isEnabled() && ambientStrength->isEnabled() && replacedNote->isHidden(),
-				"Unit 2 (back to off): legacy ambient_adapt/ambient_adapt_strength must re-enable and replaced_note must hide again");
-			requireAllRoomTuningInputsEnabled(roomTuningBody, true, "back to appearance=off");
 
 			// Switch back ON, set validated CAM16 values, and save.
 			appearance->setCurrentIndex(onIdx);
@@ -5497,31 +5578,13 @@ namespace
 			auto* reloadedAppearanceTuningBody = control<QWidget>(reopenedDlg, Vpv::ObjectName("colour.card.appearance_tuning.body"));
 			auto* reloadedAppearanceMeasured = control<QComboBox>(reopenedDlg, Vpv::ObjectName("colour.appearance_screen_white_measured"));
 			auto* reloadedAppearanceHonourL11 = control<QComboBox>(reopenedDlg, Vpv::ObjectName("colour.appearance_honour_l11"));
-			auto* reloadedRoomTuningBody = control<QWidget>(reopenedDlg, Vpv::ObjectName("colour.card.room_tuning.body"));
-			auto* reloadedAmbientStrength = control<QWidget>(reopenedDlg, QStringLiteral("config.vprenderer.ambient_adapt_strength"));
 			require(reloadedAppearanceTuningBody->isAncestorOf(reloadedAppearanceMeasured) &&
-				reloadedAppearanceTuningBody->isAncestorOf(reloadedAppearanceHonourL11) &&
-				reloadedRoomTuningBody->isAncestorOf(reloadedAmbientStrength),
-				"Unit 2 reload: appearance tuning and room tuning controls must live inside their respective card bodies");
+				reloadedAppearanceTuningBody->isAncestorOf(reloadedAppearanceHonourL11),
+				"Unit 2 reload: appearance tuning controls must live inside their card body");
 			require(reloadedAppearanceMeasured->isEnabled() && reloadedAppearanceHonourL11->isEnabled(),
 				"Unit 2 reload: CAM16 appearance tuning controls must be enabled on initial open when appearance=on");
-			require(!control<QComboBox>(reopenedDlg, Vpv::ObjectName("colour.ambient_adapt"))->isEnabled() &&
-				!reloadedAmbientStrength->isEnabled(),
-				"Unit 2 reload: mutual exclusion disables ambient_adapt and ambient_adapt_strength on initial open");
-			for (QLineEdit* w : reloadedRoomTuningBody->findChildren<QLineEdit*>())
-				require(!w->isEnabled(),
-					("LOW-2 reload: room_tuning QLineEdit '" + S(w->objectName()) + "' must be disabled when appearance=on").c_str());
-			for (QComboBox* w : reloadedRoomTuningBody->findChildren<QComboBox*>())
-				require(!w->isEnabled(),
-					("LOW-2 reload: room_tuning QComboBox '" + S(w->objectName()) + "' must be disabled when appearance=on").c_str());
-			for (QDoubleSpinBox* w : reloadedRoomTuningBody->findChildren<QDoubleSpinBox*>())
-				require(!w->isEnabled(),
-					("LOW-2 reload: room_tuning QDoubleSpinBox '" + S(w->objectName()) + "' must be disabled when appearance=on").c_str());
 			require(!strength->keyboardTracking() && !whiteNits->keyboardTracking(),
 				"HIGH #2 reload: CAM16 spinboxes must keep keyboardTracking(false)");
-			auto* replacedNote = control<QLabel>(reopenedDlg, Vpv::ObjectName("colour.room.replaced_note"));
-			require(!replacedNote->isHidden() && replacedNote->text().contains(QStringLiteral("Replaced by CAM16 Appearance")),
-				"Unit 2 reload: replaced_note visible on initial open when appearance=on");
 		}
 	}
 
@@ -5921,7 +5984,8 @@ namespace
 			"camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
-			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive"
+			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
+			"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera"   // P-MOTION port of r2 1de0715c2
 		};
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
@@ -6711,23 +6775,16 @@ namespace
 			"CUI-M2: clicking Reset on default profile must remove appearance_strength from [vprenderer]");
 	}
 
-	// CUI-M3: IsReplacedByActive / LockKind::ReplacedBy & @appearance_status must require
+	// CUI-M3: @appearance_status must require
 	// appearance == "on" && appearance_strength > 0.0 && !ContainsSlotToken(pipeline_slots_off, "colour.appearance").
+	// CF-C AMBIENT re-alignment: the ReplacedBy lock on the ambient_adapt controls and vpv.colour.room.replaced_note were the
+	// retired key's (their asserts and the fixtures' ambient_adapt line are removed); the status gating is unchanged.
 	void testAppearanceReplacementGatedOnStrengthAndSlotOff()
 	{
 		Vpv::RegisterConfigProviders();
 		auto requireReplacementState = [](QDialog& dlg, bool expectReplaced, const char* context)
 		{
-			auto* ambientAdapt = control<QComboBox>(dlg, Vpv::ObjectName("colour.ambient_adapt"));
-			auto* ambientStrength = control<QWidget>(dlg, QStringLiteral("config.vprenderer.ambient_adapt_strength"));
-			auto* replacedNote = control<QLabel>(dlg, Vpv::ObjectName("colour.room.replaced_note"));
 			auto* status = control<QLabel>(dlg, Vpv::ObjectName("colour.appearance.status"));
-			require(ambientAdapt->isEnabled() == !expectReplaced && ambientStrength->isEnabled() == !expectReplaced,
-				(std::string("CUI-M3 (") + context + "): expected ambient_adapt & ambient_adapt_strength enabled=" +
-					(expectReplaced ? "false" : "true")).c_str());
-			require(replacedNote->isHidden() == !expectReplaced,
-				(std::string("CUI-M3 (") + context + "): expected vpv.colour.room.replaced_note hidden=" +
-					(expectReplaced ? "false" : "true") + ", text='" + S(replacedNote->text()) + "'").c_str());
 			const QString st = status->text();
 			require(!st.trimmed().isEmpty(),
 				(std::string("CUI-M3 (") + context + "): @appearance_status must never be blank").c_str());
@@ -6746,8 +6803,7 @@ namespace
 				"[vprenderer]\n"
 				"sdr_target_nits: 100\n"
 				"appearance: on\n"
-				"appearance_strength: 1.0\n"
-				"ambient_adapt: on\n");
+				"appearance_strength: 1.0\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			QCoreApplication::processEvents();
@@ -6773,8 +6829,7 @@ namespace
 				"[vprenderer]\n"
 				"sdr_target_nits: 100\n"
 				"appearance: on\n"
-				"appearance_strength: 0\n"
-				"ambient_adapt: on\n");
+				"appearance_strength: 0\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			QCoreApplication::processEvents();
@@ -6790,8 +6845,7 @@ namespace
 				"[vprenderer]\n"
 				"sdr_target_nits: 100\n"
 				"appearance: on\n"
-				"appearance_strength: 1.0\n"
-				"ambient_adapt: on\n");
+				"appearance_strength: 1.0\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			QCoreApplication::processEvents();
@@ -6807,8 +6861,7 @@ namespace
 				"[vprenderer]\n"
 				"sdr_target_nits: 100\n"
 				"appearance: on\n"
-				"appearance_strength: 1.0\n"
-				"ambient_adapt: on\n");
+				"appearance_strength: 1.0\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			QCoreApplication::processEvents();
@@ -8301,8 +8354,10 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: both-pathway cards leave Bill's pages", testBothPathwayCardsLeaveBillsPages);
 	failures += run("VP-V: global_actions default follows the pathway", testGlobalActionsDefaultFollowsThePathway);
 	failures += run("VP-V: General page VP rows on the VP-V page (GEM-060/222)", testGeneralPageRowsOnTheVpvPage);
+	failures += run("VP-V: P-LOST A14 Magewell recovery card inactive, key kept, status line", testA14MagewellRecoveryInactiveCardAndStatus);
 	failures += run("VP-V: Bill's Chroma upscaler and VP-V's list", testChromaBillsControlAndVpvList);
 	failures += run("VP-V: Bill's Dithering stays his, VP-V's list shows the value", testBillsDitheringStaysHis);
+	failures += run("VP-V: temporal dither auto states the VP-V default (CF-C DITHER)", testTemporalDitherAutoStatesTheVpvDefault);
 	failures += run("VP-V: Profile use card and the sync directions", testProfileUseAndSyncDirections);
 	failures += run("VP-V: source_geometry_detect row on the Re-base card", testSourceGeometryDetectRowOnRebaseCard);
 	failures += run("VP-V: queue rows on the VP-V card, look-ahead Auto kept", testQueueRowsOnTheVpvCard);
@@ -8328,7 +8383,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: S4-L2 appearance status case-insensitive evaluation", testAppearanceStatusCaseInsensitive);
 	failures += run("VP-V: legacy queue and refresh-key migrations preserve UTF-8 and backup", testLegacyQueueMigrationPreservesUtf8);
 	failures += run("VP-V: managed upstream controls stay disabled across profile switch without derivedSetting (GEM-040)", testManagedWidgetsStayDisabledAcrossProfileSwitch);
-	failures += run("VP-V: Unit 2 CAM16 appearance validated widgets and ambient_adapt mutual exclusion", testCam16AppearanceWidgetsAndMutualExclusion);
+	failures += run("VP-V: Unit 2 CAM16 appearance validated widgets and their enable/disable", testCam16AppearanceWidgetsAndMutualExclusion);
 	failures += run("VP-V: Unit 2 Repair Low no-bounce and all tiers clarity summaries", testRepairTierNoBounceAndAllTiersClaritySummary);
 	failures += run("VP-V: Unit 2 Phase 1 placements, allRaw hidden, and Dynamic Drive stub removal", testPhase1PlacementsAndAllRawHidden);
 	failures += run("VP-V: Unit 3 Developer tab hidden by default, toggleable, and camera debug separation", testDeveloperTabHiddenByDefaultAndToggleable);

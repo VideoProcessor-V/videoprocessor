@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "VpFrameAnalysis.h"
 #include "SourceFrameTap.h"
@@ -618,10 +620,13 @@ namespace VpFrameAnalysis
 		{
 			const uint32_t w = VpLaneProducts::HalfDim(static_cast<uint32_t>(source.width));
 			const uint32_t h = VpLaneProducts::HalfDim(static_cast<uint32_t>(source.height));
-			out.resize(static_cast<size_t>(w) * h);
-			const VpSkeleton::PublishedRead r = m_published(seq, static_cast<uint32_t>(source.width), static_cast<uint32_t>(source.height), out.data());
+			// The copy goes to a scratch plane: a miss leaves `out` untouched (P6 E: no live fill, the caller skips).
+			std::vector<uint8_t> copied(static_cast<size_t>(w) * h);
+			const VpSkeleton::PublishedRead r = m_published(seq, static_cast<uint32_t>(source.width), static_cast<uint32_t>(source.height),
+				copied.data());
 			if (r == VpSkeleton::PublishedRead::Copied)
 			{
+				out.swap(copied);
 				hw = static_cast<int>(w);
 				hh = static_cast<int>(h);
 				how = VpSkeleton::P1ReadKind::LanePublished;
@@ -630,6 +635,11 @@ namespace VpFrameAnalysis
 			}
 			if (r == VpSkeleton::PublishedRead::Recycled)
 				m_seqlockRetries.fetch_add(1, std::memory_order_relaxed);
+			// P6 E (one computation per shared unit): the lane is bound and still makes this frame's P1, so a miss is Unread,
+			// never a live fill (a second U3 for the frame). Only an unbound reader (no lane) live-fills below.
+			how = VpSkeleton::P1ReadKind::Unread;
+			m_unread.fetch_add(1, std::memory_order_relaxed);
+			return false;
 		}
 		DecodeSharedLuma(source);
 		if (VpLaneProducts::ComputeEngine8HalfForFrame(seq, source, out, hw, hh))
@@ -712,7 +722,8 @@ namespace VpFrameAnalysis
 	void Producer::Submit(Job job)
 	{
 		const uint32_t groups = job.measure ? FrameAnalysis::kMeasuredGroups : 0u;
-		if (!m_store.Begin(job.identity, groups))
+		job.epoch = m_store.Begin(job.identity, groups);
+		if (job.epoch == 0)
 			return;   // store off
 		const size_t capacity = m_store.Depth();
 		{
@@ -741,9 +752,19 @@ namespace VpFrameAnalysis
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			if (DropIfStale(job))
+				continue;
 			Process(m_store, job);
 			m_processed.fetch_add(1, std::memory_order_relaxed);
 		}
+	}
+
+	bool Producer::DropIfStale(const Job& job)
+	{
+		if (job.epoch == m_store.Epoch())
+			return false;
+		m_staleDropped.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
 
 	bool Producer::Behind(std::string& reason) const
@@ -769,6 +790,8 @@ namespace VpFrameAnalysis
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			if (DropIfStale(job))
+				continue;
 			const auto started = std::chrono::steady_clock::now();
 			Process(m_store, job);
 			m_lastMs.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
@@ -794,7 +817,8 @@ namespace VpFrameAnalysis
 				{
 					state.how = FindSharedViewOf12(sequence, state.source, state.shared, host) ? 1 : 2;
 					if (state.how == 2)
-						VPV_COMPUTE_ONCE_PRIVATE_AT("analysis.tap12", sequence, "source-look-ahead samples");
+						VPV_COMPUTE_ONCE_PRIVATE_AT_ERA("analysis.tap12", sequence, "source-look-ahead samples",
+							state.lookAheadEra ? state.lookAheadEra() : 0);
 				}
 				if (state.how == 1)
 					return x >= 0 && y >= 0 && x < static_cast<int>(state.shared.width) && y < static_cast<int>(state.shared.height) ?

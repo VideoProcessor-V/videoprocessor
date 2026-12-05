@@ -66,7 +66,8 @@ namespace CameraModel
 		FellBackDegenerate,      // singular normal equations / degenerate model / too few pixels after warping
 		SkippedNoLuma,           // no (or mismatched) luma pair: nothing done
 		SkippedFewPixels,        // fewer than minPixels usable gradient pixels in the inlier blocks
-		SkippedModel             // model type None or a degenerate input model
+		SkippedModel,            // model type None or a degenerate input model
+		SkippedLate              // H2: the GPU form had not answered within the pair period: nothing applied (the fit thread must not fall behind)
 	};
 	const char* RefineStatusText(RefineStatus status);
 	inline bool RefineFellBack(RefineStatus s)
@@ -153,6 +154,7 @@ namespace CameraModel
 		std::vector<uint32_t> m_hist;
 		std::vector<uint16_t> m_bin;
 		std::vector<double> m_x, m_y, m_t, m_gx, m_gy, m_r0, m_r, m_abs;
+		std::vector<float> m_fa, m_fb;   // binomial pre-filtered planes (16 x code), see BinomialFilter16
 		std::vector<uint8_t> m_ok0, m_ok;
 	};
 

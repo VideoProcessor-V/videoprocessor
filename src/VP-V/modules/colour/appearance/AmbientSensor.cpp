@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/colour/appearance/AmbientSensor.h>
 
@@ -66,7 +68,8 @@ namespace Ambient
 
 	void SensorReader::Start(const std::string& port, int baud, PortFactory portFactory, Timing timingIn)
 	{
-		Stop();
+		std::lock_guard<std::mutex> lifecycleGuard(lifecycle);
+		StopWorker();
 		std::lock_guard<std::mutex> guard(mutex);
 		portName = port;
 		baudRate = baud;
@@ -78,6 +81,12 @@ namespace Ambient
 	}
 
 	void SensorReader::Stop()
+	{
+		std::lock_guard<std::mutex> lifecycleGuard(lifecycle);
+		StopWorker();
+	}
+
+	void SensorReader::StopWorker()
 	{
 		{
 			std::lock_guard<std::mutex> guard(mutex);

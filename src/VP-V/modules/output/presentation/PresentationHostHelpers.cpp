@@ -307,6 +307,7 @@ namespace Vpv
 			c.cache = h.cache;
 			c.gpu = h.gpu;
 			c.encodingRepair = h.encodingRepair;
+			c.repairLatch = h.repairLatch;
 			c.image = &image;
 			c.target = &target;
 			c.extension = { h.rebaseFactor, h.rebaseFactorX, h.rebaseKernel, h.displayLutSignature, 0,

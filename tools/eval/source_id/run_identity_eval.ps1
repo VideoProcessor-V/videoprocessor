@@ -88,8 +88,8 @@ function Get-Descendants([int]$rootPid) {
 
 if (-not (Test-Path $Reels)) { Fail "reels.json not found: $Reels (run make_identity_reels.py first)" 2 }
 if (-not (Test-Path $TestDll)) { Fail "test DLL not found: $TestDll (build the audited tip first; this script never builds)" 2 }
-$vstest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
-if (-not (Test-Path $vstest)) { Fail "vstest.console.exe not found: $vstest" 2 }
+. (Join-Path $PSScriptRoot '..\..\lib\VpTestPlatform.ps1')
+try { $vstest = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform') } catch { Fail "vstest.console.exe not available: $($_.Exception.Message)" 2 }
 
 $drive = (Split-Path -Qualifier $Out)
 $free = (Get-PSDrive -Name $drive.TrimEnd(':')).Free / 1GB

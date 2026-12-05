@@ -98,6 +98,7 @@ namespace Vpv
 		pl_custom_lut** displayLut = nullptr;
 		LibplaceboDisplayLut::AppliedCache* displayLutCache = nullptr;
 		bool* displayLutParsed = nullptr;
+		bool* calibrationLutAttached = nullptr;   // CF-C LUT: Bill's per-frame "attached" flag; AfterPresent ORs in the VP stage
 		std::string* displayLutPath = nullptr;
 		std::string* displayLutStatus = nullptr;
 		std::unique_ptr<IVideoFrameFormatter>* formatter = nullptr;
@@ -119,6 +120,7 @@ namespace Vpv
 		bool* shaderCacheEnabled = nullptr;
 		bool* nlsPreparationNoCompute = nullptr;
 		uint64_t* nlsPreparationRevision = nullptr;
+		std::string* nlsShaderSource = nullptr;   // the NLS user shader text (parameters applied): the motion warm-up's NLS twin
 		uint64_t* pictureProcessingEpoch = nullptr;
 		struct pl_render_params* renderParams = nullptr;
 		struct pl_deband_params* debandParams = nullptr;

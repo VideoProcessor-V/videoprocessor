@@ -5,6 +5,8 @@
 #endif
 #include "AnalysisLane.h"
 
+#include <DebugLog.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -882,6 +884,7 @@ const std::vector<ProductFrameResult>& AnalysisLane::OnRenderStart(uint64_t seq,
     }
     regulator_.OnUnfedFrame(stormHold_);   // B4 S3: an unfed step-down recovers (no-op while fed)
     ApplyRegulator(*st);
+    DrainRegulatorLedger();
     if (seq < st->firstSeq)
         return empty_;
 
@@ -1308,6 +1311,7 @@ void AnalysisLane::OnFrameTiming(uint64_t seq, double slackMs, double renderOnly
     if (lateNow > 0)
         st->runner->SetLateSkipBefore(seq + 1u);   // a late lane skips to the next frame now (lowered by sealLag, B3 X1)
     ApplyRegulator(*st);
+    DrainRegulatorLedger();
 }
 
 void AnalysisLane::OnCut()
@@ -1319,6 +1323,7 @@ void AnalysisLane::OnCut()
         return;
     regulator_.OnCut();
     ApplyRegulator(*st);
+    DrainRegulatorLedger();
 }
 
 void AnalysisLane::OnSourceFrame(const SourceFrameView& v)
@@ -1450,6 +1455,7 @@ std::vector<std::string> AnalysisLane::StatusLines() const
     }
     out.push_back("Analysis level: " + std::to_string(unsigned(regulator_.Level())) + "/"
                   + std::to_string(unsigned(regulator_.MaxLevel())));
+    out.push_back(regulator_.SummaryLine());
     out.push_back("Analysis late: " + std::to_string(lateRingSum_) + " per 10 s");
     if (det_)
         out.push_back("Analysis deterministic: " + std::to_string(missedBounds_) + " frames missed the wait bound");
@@ -1600,6 +1606,7 @@ void AnalysisLane::Clear()
     owner_ = GraphOwner();
     regProducts_.clear();
     regulator_.Configure(regProducts_, 1.0, false);
+    ledgerCursor_ = 0;
     governor_ = VramGovernor();
     historyCaps_.clear();
     det_ = false;
@@ -2056,6 +2063,24 @@ void AnalysisLane::ConfigureRegulatorFor(const LaneState& st, const Registry& re
 void AnalysisLane::ConfigureRegulator()
 {
     regulator_.Configure(regProducts_, periodMs_, det_);
+    ledgerCursor_ = 0;
+}
+
+void AnalysisLane::DrainRegulatorLedger()
+{
+    const uint64_t total = regulator_.TraceTotal();
+    if (total == ledgerCursor_)
+        return;
+    if (total < ledgerCursor_)
+        ledgerCursor_ = 0;   // the regulator was configured again
+    RegTrace buf[Regulator::kTraceCapacity];
+    uint64_t lost = 0;
+    const size_t n = regulator_.TracesSince(ledgerCursor_, buf, Regulator::kTraceCapacity, lost);
+    if (lost > 0)
+        DebugLog::Log("Regulator ledger: %llu actions not logged (ring overflow)", (unsigned long long)lost);
+    for (size_t i = 0; i < n; ++i)
+        DebugLog::Log("%s", RegLedgerLine(buf[i]).c_str());
+    ledgerCursor_ = total;
 }
 
 bool AnalysisLane::SameGrant(const UserGrant& x, const UserGrant& y)
@@ -2248,7 +2273,6 @@ bool AnalysisLane::IsFailed(ProductId id, uint64_t seq) const
 
 void AnalysisLane::RebuildOnRebind(uint64_t seq)
 {
-    const bool wasRebindPending = rebuildPending_;
     rebuildPending_ = false;
     if (!cfg_)
         return;
@@ -2256,12 +2280,10 @@ void AnalysisLane::RebuildOnRebind(uint64_t seq)
     const uint64_t skipBefore = workersRunning_.load(std::memory_order_acquire) != 0 ? (seq + 1u) : seq;
     Configure(settings_, c.reg, c.consumers, c.gs, c.card, c.tier, seq, c.hostDet, skipBefore);
     ++rebindRebuilds_;
-    // The rebuild re-derived the regulator for the new graph: a storm hold in force must floor it at
-    // T0 again in THIS frame (OnSealed applied it to the previous graph's regulator before the rebuild).
-    if (stormHold_) {
-        stormEdgePending_ = true;
-        ApplyStorm();
-    }
+    // SK-10: no storm re-application here. Configure (above) already re-derives the regulator for the new graph and floors it at T0
+    // again for a storm hold in force (its own stormEdgePending_ / ApplyStorm block), so a second application in the same frame
+    // traced the ConservativeFloor twice. When Configure kept the graph (nothing to rebuild) the regulator is unchanged and the
+    // hold from OnSealed still stands.
 }
 
 void AnalysisLane::ApplyStorm()

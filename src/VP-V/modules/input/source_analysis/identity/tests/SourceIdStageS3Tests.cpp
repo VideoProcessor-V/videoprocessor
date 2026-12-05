@@ -7,23 +7,26 @@
 //
 // Covers every Stage S3 contract surface:
 //   1. R1RejectedSubHarmonicDoesNotForgeDisagreeingClassicalConsent (S2 Re-Audit MEDIUM regression)
-//   2. DitherFloorDetailAboveProtectsTpdfUpscaleAndFiresOnRealNative4K (EXP-8BIT SHOULD-2)
+//   2. DitherFloorDetailAboveCountsStarvedTpdfFramesWhileGatedAndNativeIsNotStarved (EXP-8BIT SHOULD-2; renamed by P6-SID-GATE A4)
 //   3. DitherAwareDetailAboveInputGuardsAndScaleInvariance (SHOULD-2 guards + TPDF vs uniform + scale invariance)
-//   4. EmpiricalFloorShadowByteIdenticalAndLiveAdaptsToTpdfLoopNoise (PKG-SRCID-FLOOR Off/Shadow/Live/8-bit promo)
+//   4. EmpiricalFloorShadowByteIdenticalAndLiveMeasuresTpdfLoopNoiseButIsHeldToShadow (PKG-SRCID-FLOOR; renamed by P6-SID-GATE A5)
 //   5. EmpiricalFloorAllAxisAndPartialAxisFallbacksVisiblyCounted (Rule 4 all-axis & partial-axis fallback visibility)
 //   6. NullTablesStrictDepthIsolationAndPlaceholderVisibility (Rule 1 & Rule 4 depth isolation + forged-param guard)
 //   7. DefaultOffByteIdentityAcrossAllS3Switches (all S3 switches OFF by default + byte-identical output)
-//   8. DumpV4AppendsStepMarkTentativeBucketAndEmpiricalFloorColumns (76-column Dump v4 contract + RAII env/dir cleanup)
+//   8. DumpV4AppendsStepMarkTentativeBucketAndEmpiricalFloorColumns (77-column Dump v4 contract + RAII env/dir cleanup)
 //   9. EmpiricalFloorStackNthElementMatchesFullSortReferenceBitExact (SID-OPT Partition B)
-//  10. PolyphaseProposerMaximalFoldingMatchesDirectAllPeriodReference (SID-OPT Partition B)
+//  10. PolyphaseProposerMaximalFoldingMatchesDirectAllPeriodReference (SID-OPT Partition B; folding since retired by H2,
+//      the name is kept: the test now checks the direct per-period scores, see its comment)
 //  11. ClassicalMirrorCoherenceAndFrameQualityNoiseMatchDirectReference (SID-OPT Partition B)
 //  12. CaptureLinesScaleOneAndPowerProbeWorkspaceMatchDirectBitExact (SID-OPT Partition B)
 //  13. P3TwoPassExactStagePreservesDippingCandidateRecall (SID-OPT Partition B)
+//  14-20. H2 frozen-W1 bit-exact, M3 screen-only, M5 / Opus MED-1 depth class, M8, L3, Opus LOW-2 (see each test).
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <VP-V/modules/input/source_analysis/identity/chain/SidGates.h>
 
 #include "ChainEstimatorFixtures.h"
+#include "SidStageTestSupport.h"
 #include "W1DescaleRef.h"
 
 #include <VP-V/core/RobustStats.h>
@@ -44,7 +47,6 @@
 #include <VP-V/modules/scaling/geometry/SourceGeometrySet.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -55,6 +57,8 @@
 #include <limits>
 #include <string>
 #include <vector>
+
+#include <objbase.h>   // CoCreateGuid (A17: GUID-named dump directory)
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -442,6 +446,11 @@ namespace Tests
 		}
 
 		// RAII scope guard for VP_SID_DUMP_V4_DIR + unique temp directory (Rule 2: never leaks env vars or temp files).
+		// A17 (LS-IN-SIDT1, Gemini F7): the directory name is a fresh GUID (was process id + a counter, which a crashed earlier run
+		// of the same id could leave behind and a parallel host could reuse); the variable is restored to its prior state (unset again
+		// when it was unset, checked by EnvRestored()); EVERY entry the dump left is removed (was "*.csv" only, so any other file
+		// kept the directory alive). Cleanup() is idempotent: the test calls it and checks the result, the destructor repeats it on
+		// an assertion exit.
 		class ScopedDumpV4Dir
 		{
 		public:
@@ -449,28 +458,29 @@ namespace Tests
 			{
 				char* prev = nullptr;
 				size_t len = 0;
-				if (_dupenv_s(&prev, &len, "VP_SID_DUMP_V4_DIR") == 0 && prev != nullptr)
+				if (_dupenv_s(&prev, &len, Var()) == 0 && prev != nullptr)
 				{
+					hadPrev_ = true;
 					prevEnv_ = prev;
 					std::free(prev);
 				}
 
-				static std::atomic<uint64_t> seq{ 0 };
+				GUID guid = {};
+				Assert::IsTrue(SUCCEEDED(CoCreateGuid(&guid)), L"fixture: CoCreateGuid for the dump directory name");
+				char guidText[40] = {};
+				std::snprintf(guidText, sizeof(guidText), "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+					static_cast<unsigned long>(guid.Data1), static_cast<unsigned>(guid.Data2), static_cast<unsigned>(guid.Data3),
+					guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
 				char tempPath[MAX_PATH] = {};
-				GetTempPathA(MAX_PATH, tempPath);
-				dir_ = std::string(tempPath) + "vp_sid_s3_" + (suffix ? suffix : "dump") + "_"
-					+ std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
-				CreateDirectoryA(dir_.c_str(), nullptr);
-				ClearCsv();
+				Assert::IsTrue(GetTempPathA(MAX_PATH, tempPath) > 0, L"fixture: temp path");
+				dir_ = std::string(tempPath) + "vp_sid_s3_" + (suffix ? suffix : "dump") + "_" + guidText;
+				Assert::IsTrue(CreateDirectoryA(dir_.c_str(), nullptr) != 0, L"fixture: the GUID dump directory is new and created");
 				SetEnv(dir_);
 			}
 
 			~ScopedDumpV4Dir()
 			{
-				SetEnv(prevEnv_);
-				ClearCsv();
-				if (!dir_.empty())
-					RemoveDirectoryA(dir_.c_str());
+				Cleanup();
 			}
 
 			ScopedDumpV4Dir(const ScopedDumpV4Dir&) = delete;
@@ -480,42 +490,97 @@ namespace Tests
 
 			void SetEnv(const std::string& v) const
 			{
-				_putenv_s("VP_SID_DUMP_V4_DIR", v.c_str());
+				_putenv_s(Var(), v.c_str());
 			}
 
-			void ClearCsv() const
+			// Restores the variable exactly (an empty value removes it, MSVC _putenv_s) and deletes the directory and all it holds.
+			void Cleanup()
 			{
-				if (dir_.empty())
-					return;
-				WIN32_FIND_DATAA fd;
-				HANDLE h = FindFirstFileA((dir_ + "\\*.csv").c_str(), &fd);
-				if (h == INVALID_HANDLE_VALUE)
-					return;
-				do
-				{
-					DeleteFileA((dir_ + "\\" + fd.cFileName).c_str());
-				} while (FindNextFileA(h, &fd));
-				FindClose(h);
+				SetEnv(hadPrev_ ? prevEnv_ : std::string());
+				if (!dir_.empty())
+					RemoveTree(dir_);
 			}
 
-			int CountCsv() const
+			bool DirExists() const
 			{
-				if (dir_.empty())
-					return 0;
+				const DWORD attr = GetFileAttributesA(dir_.c_str());
+				return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+			}
+
+			// True when the variable is back to its state before the guard (set to the same value, or unset).
+			bool EnvRestored() const
+			{
+				char* now = nullptr;
+				size_t len = 0;
+				const bool isSet = _dupenv_s(&now, &len, Var()) == 0 && now != nullptr;
+				const std::string value = isSet ? std::string(now) : std::string();
+				std::free(now);
+				return isSet == hadPrev_ && value == (hadPrev_ ? prevEnv_ : std::string());
+			}
+
+			// Every entry in the directory (any name, not only *.csv).
+			int CountFiles() const
+			{
 				WIN32_FIND_DATAA fd;
-				HANDLE h = FindFirstFileA((dir_ + "\\*.csv").c_str(), &fd);
+				HANDLE h = FindFirstFileA((dir_ + "\\*").c_str(), &fd);
 				if (h == INVALID_HANDLE_VALUE)
 					return 0;
 				int count = 0;
-				do { ++count; } while (FindNextFileA(h, &fd));
+				do
+				{
+					if (std::strcmp(fd.cFileName, ".") != 0 && std::strcmp(fd.cFileName, "..") != 0)
+						++count;
+				} while (FindNextFileA(h, &fd));
 				FindClose(h);
 				return count;
 			}
 
 		private:
+			static const char* Var() { return "VP_SID_DUMP_V4_DIR"; }
+
+			static void RemoveTree(const std::string& dir)
+			{
+				WIN32_FIND_DATAA fd;
+				HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+				if (h != INVALID_HANDLE_VALUE)
+				{
+					do
+					{
+						if (std::strcmp(fd.cFileName, ".") == 0 || std::strcmp(fd.cFileName, "..") == 0)
+							continue;
+						const std::string path = dir + "\\" + fd.cFileName;
+						if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+							RemoveTree(path);
+						else
+							DeleteFileA(path.c_str());
+					} while (FindNextFileA(h, &fd));
+					FindClose(h);
+				}
+				RemoveDirectoryA(dir.c_str());
+			}
+
+			bool hadPrev_ = false;
 			std::string prevEnv_;
 			std::string dir_;
 		};
+
+		// A14 (LS-IN-SIDT1): tests 11 and 14 built their 256x256 tiles with copied clamp + 10-bit quantise loops; one copy here.
+		// Clamps to [0, 1] and rounds to the 10-bit code grid (as a float in full-scale units).
+		inline float Quantize10(double v)
+		{
+			const double cl = (std::max)(0.0, (std::min)(1.0, v));
+			return static_cast<float>(std::floor(cl * 1023.0 + 0.5) / 1023.0);
+		}
+
+		// A continuous tile plus Gaussian noise of `noiseSigma` (full-scale units, drawn in raster order from `rng`; none when rng is
+		// null), clamped and quantised to 10 bits.
+		inline std::vector<float> QuantizedTile10(const std::vector<double>& cont, double noiseSigma, SplitMix64* rng)
+		{
+			std::vector<float> tile(cont.size());
+			for (size_t i = 0; i < cont.size(); ++i)
+				tile[i] = Quantize10(rng ? cont[i] + noiseSigma * rng->Normal01() : cont[i]);
+			return tile;
+		}
 
 		// Verbatim frozen W1 (bfd055d1f) reference implementations for H2 bit-exact memcmp == 0 verification
 		// (NEVER calling optimized production code as its own oracle!).
@@ -1266,10 +1331,13 @@ namespace Tests
 		//    (a) Detailed 1080p->4K TPDF tiles establish lock -> softer normal-contrast (>= 0.04, NOT dark!)
 		//        1080p->4K TPDF tiles drop belowPower & mirror coherence while abovePower stays at TPDF floor:
 		//        - Negative control: naive Tracker (ditherFloorDetailAbove = false) FALSELY reverts the valid 0.5 lock!
-		//        - Protected Tracker (ditherFloorDetailAbove = true) HOLDS the valid 0.5 lock AND increments DitherFloorStarved()!
-		//    (b) Genuine native 4K tiles (still 8-bit-in-10-bit TPDF-dithered!) MUST fire detail_above, revert the
-		//        protected Tracker cleanly back to 1.0, and report atDitherFloor == false && hasRealDetailAbove == true!
-		TEST_METHOD(DitherFloorDetailAboveProtectsTpdfUpscaleAndFiresOnRealNative4K)
+		//        - Switched Tracker (ditherFloorDetailAbove = true): while Gates::kDitherFloorNullCalibrated is closed (SID fix M7)
+		//          it does NOT protect the lock (it reverts like the naive one); it only COUNTS DitherFloorStarved() frames.
+		//    (b) Genuine native 4K tiles (still 8-bit-in-10-bit TPDF-dithered!) report atDitherFloor == false &&
+		//        hasRealDetailAbove == true and are NOT counted as starved.
+		// A4 (P6-SID-GATE): renamed from ...ProtectsTpdfUpscale... (the asserts show it does not protect while gated); the
+		// post-native Ratio() == 1.0 check was dropped: the tracker already read 1.0 before the native frame, so it proved nothing.
+		TEST_METHOD(DitherFloorDetailAboveCountsStarvedTpdfFramesWhileGatedAndNativeIsNotStarved)
 		{
 			using namespace S3Fx;
 
@@ -1400,8 +1468,6 @@ namespace Tests
 
 			const unsigned long long starvedBeforeNative = protTracker.DitherFloorStarved();
 			protTracker.Update(nativeFrame, tSec);
-			Assert::AreEqual(1.0, protTracker.Ratio(), 1e-9,
-				L"real native 4K detail fires detail_above and reverts protected Tracker cleanly back to 1.0 (native)");
 			Assert::AreEqual(starvedBeforeNative, protTracker.DitherFloorStarved(),
 				L"genuine native 4K frame must not be counted as dither-floor starved");
 		}
@@ -1585,9 +1651,10 @@ namespace Tests
 		//    HDMI-loop re-quantized 8-bit-in-10-bit TPDF-scale noise where step == 1 yet true noise sigma is ~1.63 codes.
 		//    - Off vs Shadow: byte-identical records, floorCodes, and candidate decisions; Shadow visibly populates
 		//      empiricalFloorCodes[0/1] > 1.2 without mutating floorCodes.
-		//    - Live & eightBitPromotion: floorCodes adapts upward to ~1.63 (negative control: Off uses hardcoded 0.289,
-		//      a > 5x floor underestimation!).
-		TEST_METHOD(EmpiricalFloorShadowByteIdenticalAndLiveAdaptsToTpdfLoopNoise)
+		//    - Live & eightBitPromotion: empiricalFloorCodes MEASURES ~1.63 (Off uses hardcoded 0.289, a > 5x underestimation),
+		//      but the applied floorCodes is held to the theoretical floor (SID fix M7: no calibrated native null).
+		// A5 (P6-SID-GATE): renamed from ...LiveAdaptsToTpdfLoopNoise: the asserts show Live equals shadow, it does not adapt.
+		TEST_METHOD(EmpiricalFloorShadowByteIdenticalAndLiveMeasuresTpdfLoopNoiseButIsHeldToShadow)
 		{
 			using namespace S3Fx;
 
@@ -1682,9 +1749,23 @@ namespace Tests
 				}
 
 				// Shadow visibly measures the real ~1.63 code noise on both axes:
+				// A10 (LS-IN-SIDT1): was 1.2 < floor < 2.2 (-26 % .. +35 % around 1.63). Now (1) EXACT against the independent reference
+				// on this frame's own lines (SidStageSupport::EmpiricalFloorReference, std::sort re-implementation of the ChainEdgeStats.h
+				// contract; any production scaling of the measured floor fails at 1e-12 relative) and (2) PHYSICAL: generator Gaussian
+				// sigma TpdfDitherFloorCodes(4) = 1.633 rounded to integer codes gives sqrt(1.633^2 + 1/12) = 1.658 codes per sample;
+				// the segment MADs of the integer second differences sit on the integer lattice around sqrt(6) * 1.658 / 1.4826 = 2.74,
+				// so the floor lies in [2, 3] * 1.4826 / sqrt(6) = [1.211, 1.816] (IntegerCodeFloorBracket).
 				Assert::IsTrue(dSh.empiricalFloorValid[0] && dSh.empiricalFloorValid[1], L"Shadow measured valid empirical floor on both axes");
-				Assert::IsTrue(dSh.empiricalFloorCodes[0] > 1.2 && dSh.empiricalFloorCodes[0] < 2.2, L"Shadow empiricalFloorCodes[0] near ~1.63");
-				Assert::IsTrue(dSh.empiricalFloorCodes[1] > 1.2 && dSh.empiricalFloorCodes[1] < 2.2, L"Shadow empiricalFloorCodes[1] near ~1.63");
+				double floorLo = 0.0;
+				double floorHi = 0.0;
+				SidStageSupport::IntegerCodeFloorBracket(std::sqrt(tpdfSigma8 * tpdfSigma8 + 1.0 / 12.0), floorLo, floorHi);
+				for (int a = 0; a < 2; ++a)
+				{
+					const double ref = SidStageSupport::EmpiricalFloorReferenceOf(frames[i], a, 1.0);
+					Assert::AreEqual(ref, dSh.empiricalFloorCodes[a], 1e-12 * ref, L"Shadow empiricalFloorCodes equals the independent reference");
+					Assert::IsTrue(dSh.empiricalFloorCodes[a] >= floorLo && dSh.empiricalFloorCodes[a] <= floorHi,
+						L"Shadow empiricalFloorCodes lies on the integer-code MAD lattice bracket of the ~1.66 code loop noise");
+				}
 				Assert::IsTrue(dSh.theoreticalFloorCodes > 0.25 && dSh.theoreticalFloorCodes < 0.35, L"theoretical floor for step=1 is ~0.289");
 				Assert::IsFalse(dSh.empiricalFloorFallback);
 
@@ -1696,15 +1777,16 @@ namespace Tests
 				Assert::IsTrue(dLv.empiricalFloorMode == C::EmpiricalFloorMode::Live);
 				// SID fix M7 (guardrail 1): no depth null table is CALIBRATED for the Live statistic, so the Live floor is MEASURED
 				// (empiricalFloorCodes) but held to shadow: the theoretical floor still decides (axis floorCodes), counted.
-				Assert::IsTrue(dLv.empiricalFloorCodes[0] > 1.2 && dLv.empiricalFloorCodes[0] < 2.2,
-					L"Live mode measures the ~1.63 TPDF loop noise");
+				// A10: the Live measurement is the same estimate on the same lines as Shadow (exact, not a band).
+				Assert::AreEqual(dSh.empiricalFloorCodes[0], dLv.empiricalFloorCodes[0], 1e-12 * dSh.empiricalFloorCodes[0],
+					L"Live mode measures the ~1.66 code loop noise exactly as Shadow does");
 				Assert::IsTrue(dLv.empiricalFloorCodes[0] > 4.0 * dOff.axis[0].floorCodes,
 					L"the measured floor exceeds naive hardcoded step-1 floor by > 4x");
 				Assert::AreEqual(dOff.axis[0].floorCodes, dLv.axis[0].floorCodes, 1e-12, L"gated: Live is held to shadow without a calibrated null");
 				Assert::IsFalse(dLv.empiricalFloorFallback);
 
-				Assert::IsTrue(dPr.empiricalFloorCodes[0] > 1.2 && dPr.empiricalFloorCodes[0] < 2.2,
-					L"SetEightBitPromotion(true) measures the ~1.63 TPDF loop noise");
+				Assert::AreEqual(dSh.empiricalFloorCodes[0], dPr.empiricalFloorCodes[0], 1e-12 * dSh.empiricalFloorCodes[0],
+					L"SetEightBitPromotion(true) measures the ~1.66 code loop noise exactly as Shadow does");
 				Assert::IsTrue(dPr.axis[0].floorCodes < 0.35, L"gated: eightBitPromotion's placeholder depth null keeps the theoretical floor");
 			}
 
@@ -1897,6 +1979,9 @@ namespace Tests
 				Assert::AreNotEqual(std::string(d8Name), std::string(d10Name));
 				Assert::AreNotEqual(std::string(d10Name), std::string(d12Name));
 
+				// A14 (LS-IN-SIDT1): the direct ClassifyBitDepthFromStep contract is spread over three tests by topic: this block (step /
+				// output bits / invalid inputs), test 16 (a) (empirical floor + 8-bit code ladder) and test 19 (a) (grainy 10/12-bit
+				// floors, 8-bit step on 10/12-bit links). Calls asserted twice were removed from 16 / 19; their only copy is here.
 				Assert::IsTrue(C::ClassifyBitDepthFromStep(4) == C::BitDepthClass::N8);
 				Assert::IsTrue(C::ClassifyBitDepthFromStep(1) == C::BitDepthClass::N10);
 				Assert::IsTrue(C::ClassifyBitDepthFromStep(1, 12) == C::BitDepthClass::N12);
@@ -1996,17 +2081,62 @@ namespace Tests
 					Assert::AreEqual(std::string("invalid_table_params_fallback_placeholder"), std::string(res.fallbackReason), label);
 				};
 
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = 0.0; checkForgedInvalidParams(b, L"sampleHours == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = -3.0; checkForgedInvalidParams(b, L"sampleHours < 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = nan; checkForgedInvalidParams(b, L"sampleHours == NaN"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = inf; checkForgedInvalidParams(b, L"sampleHours == Inf"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.nativeShots = 0; checkForgedInvalidParams(b, L"nativeShots == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.nativeShots = -10; checkForgedInvalidParams(b, L"nativeShots < 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.nul[C::kClassK8].sd = 0.0; checkForgedInvalidParams(b, L"nul sd == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.nul[C::kClassK16].sd = -0.05; checkForgedInvalidParams(b, L"nul sd < 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.alt[C::kClassRational].sd = 0.0; checkForgedInvalidParams(b, L"alt sd == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.nul[C::kClassGeneric].mean = nan; checkForgedInvalidParams(b, L"nul mean == NaN"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.alt[C::kClassGeneric].mean = inf; checkForgedInvalidParams(b, L"alt mean == Inf"); }
+				// A12 (LS-IN-SIDT1): one statement per line (these were packed 3-statement lines).
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = 0.0;
+					checkForgedInvalidParams(b, L"sampleHours == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = -3.0;
+					checkForgedInvalidParams(b, L"sampleHours < 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = nan;
+					checkForgedInvalidParams(b, L"sampleHours == NaN");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = inf;
+					checkForgedInvalidParams(b, L"sampleHours == Inf");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.nativeShots = 0;
+					checkForgedInvalidParams(b, L"nativeShots == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.nativeShots = -10;
+					checkForgedInvalidParams(b, L"nativeShots < 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.nul[C::kClassK8].sd = 0.0;
+					checkForgedInvalidParams(b, L"nul sd == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.nul[C::kClassK16].sd = -0.05;
+					checkForgedInvalidParams(b, L"nul sd < 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.alt[C::kClassRational].sd = 0.0;
+					checkForgedInvalidParams(b, L"alt sd == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.nul[C::kClassGeneric].mean = nan;
+					checkForgedInvalidParams(b, L"nul mean == NaN");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.alt[C::kClassGeneric].mean = inf;
+					checkForgedInvalidParams(b, L"alt mean == Inf");
+				}
 
 				// Contradictory metadata (tables.placeholder == true or mismatched depthClass) must also refuse calibrated status:
 				{
@@ -2172,16 +2302,9 @@ namespace Tests
 			// Opus MED-2: Genuine verbatim W1 (bfd055d1f) DescaleVerifier & PowerProbe reference verification
 			// on the exact 4K snapshots (upscaled 1080p->4K + native 4K), proving live default-OFF code +
 			// SID-OPT scratch hoisting / workspace cache match verbatim bfd055d1f W1 byte-for-byte via std::memcmp == 0.
-			C::DescaleVerifier liveVerifier;
-			W1DescaleRef::DescaleVerifierW1 w1Verifier;
-			C::DescaleVerifier liveProbeVerifier;
-			W1DescaleRef::DescaleVerifierW1 w1ProbeVerifier;
-			C::PowerProbe::Workspace probeWs[2];
-			const C::VerifyOptions defVerifyOpt;
-			Assert::IsFalse(defVerifyOpt.p3TwoPass);
-			const C::ProbeSettings defProbeSet;
+			// A14 (LS-IN-SIDT1): the parity block is SidStageSupport::AssertLiveMatchesW1OnSnapshot, shared with S2 test 1 (same asserts).
+			SidStageSupport::W1ParityRig w1Rig;
 			const int candsAxis[2][3] = { { 960, 1280, 1920 }, { 540, 720, 1080 } };
-			bool checkedNegativeControl = false;
 
 			for (int i = 0; i < 6; ++i)
 			{
@@ -2206,108 +2329,9 @@ namespace Tests
 				Assert::AreEqual(estDefault.StatusLine(), estExplicit.StatusLine());
 
 				// Compare live DescaleVerifier & PowerProbe against verbatim bfd055d1f W1 on both axes:
-				const int step = C::DetectStepCodes(snap);
-				const double floorCodes = static_cast<double>(step) / std::sqrt(12.0);
-				for (int axis = 0; axis < 2; ++axis)
-				{
-					C::LineSet ls;
-					Assert::IsTrue(C::ToLineSet(snap, axis, ls));
-
-					C::VerifyResult vrLive, vrW1;
-					Assert::IsTrue(liveVerifier.Evaluate(ls, candsAxis[axis], 3, defVerifyOpt, vrLive));
-					Assert::IsTrue(w1Verifier.Evaluate(ls, candsAxis[axis], 3, defVerifyOpt, vrW1));
-					Assert::IsTrue(W1DescaleRef::MemEq(vrLive.reason, vrW1.reason),
-						L"MED-2: VerifyResult::reason must match verbatim bfd055d1f W1 byte-for-byte");
-					Assert::AreEqual(vrW1.candidates.size(), vrLive.candidates.size());
-
-					int exactCount = 0;
-					for (size_t ci = 0; ci < vrLive.candidates.size(); ++ci)
-					{
-						const C::CandidateResult& a = vrLive.candidates[ci];
-						const C::CandidateResult& b = vrW1.candidates[ci];
-						Assert::AreEqual(b.valid, a.valid);
-						Assert::AreEqual(b.exactDone, a.exactDone);
-						Assert::IsTrue(W1DescaleRef::MemEq(a.reason, b.reason));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.nProposed, b.nProposed));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.n, b.n));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.kernel, b.kernel));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.family, b.family));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.phase, b.phase));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.stat, b.stat));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.coarseStat, b.coarseStat));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.kernelMargin, b.kernelMargin));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.familyMargin, b.familyMargin));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.kernelMask, b.kernelMask));
-						for (int ki = 0; ki < C::kKernelCount; ++ki)
-							Assert::IsTrue(W1DescaleRef::MemEq(a.kernelT[ki], b.kernelT[ki]));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.floorCodes, b.floorCodes));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.baselineMedian, b.baselineMedian));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.lineCount, b.lineCount));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.segCount, b.segCount));
-						Assert::AreEqual(b.lineStat.size(), a.lineStat.size());
-						Assert::AreEqual(b.lineBase.size(), a.lineBase.size());
-						Assert::AreEqual(b.lineRms.size(), a.lineRms.size());
-						Assert::AreEqual(b.segSum.size(), a.segSum.size());
-						Assert::AreEqual(b.segRows.size(), a.segRows.size());
-						Assert::AreEqual(b.segStat.size(), a.segStat.size());
-						Assert::AreEqual(b.segBase.size(), a.segBase.size());
-						for (size_t li = 0; li < a.lineStat.size(); ++li)
-						{
-							Assert::IsTrue(W1DescaleRef::MemEq(a.lineStat[li], b.lineStat[li]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.lineBase[li], b.lineBase[li]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.lineRms[li], b.lineRms[li]));
-						}
-						for (size_t si = 0; si < a.segStat.size(); ++si)
-						{
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segSum[si], b.segSum[si]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segRows[si], b.segRows[si]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segStat[si], b.segStat[si]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segBase[si], b.segBase[si]));
-						}
-						if (a.exactDone)
-						{
-							++exactCount;
-							Assert::IsTrue(!a.lineStat.empty() && !a.segStat.empty());
-						}
-					}
-					Assert::IsTrue(exactCount >= 1, L"MED-2: at least one candidate must complete exact stage");
-
-					C::ProbeResult prLive, prW1;
-					Assert::IsTrue(C::PowerProbe::Run(liveProbeVerifier, ls, floorCodes, static_cast<double>(step), defProbeSet, prLive, &probeWs[axis]));
-					Assert::IsTrue(W1DescaleRef::PowerProbeW1::Run(w1ProbeVerifier, ls, floorCodes, static_cast<double>(step), defProbeSet, prW1));
-					Assert::AreEqual(prW1.ran, prLive.ran);
-					Assert::AreEqual(prW1.seen, prLive.seen);
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.stat, prW1.stat));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.gatedLines, prW1.gatedLines));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.reason, prW1.reason));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.meanCode, prW1.meanCode));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.medianLineStd, prW1.medianLineStd));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.syntheticAxisLen, prW1.syntheticAxisLen));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.syntheticLength, prW1.syntheticLength));
-
-					// Mandatory Rule 3 in-test negative control: 1-ULP perturbation on stat / floorCodes / probe.stat MUST fail memcmp == 0.
-					if (!checkedNegativeControl)
-					{
-						for (size_t ci = 0; ci < vrLive.candidates.size(); ++ci)
-						{
-							if (!vrLive.candidates[ci].exactDone)
-								continue;
-							const double statPerturbed = std::nextafter(vrLive.candidates[ci].stat, vrLive.candidates[ci].stat + 1.0);
-							const double floorPerturbed = std::nextafter(vrLive.candidates[ci].floorCodes, vrLive.candidates[ci].floorCodes + 1.0);
-							const double probePerturbed = std::nextafter(prLive.stat, prLive.stat + 1.0);
-							Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[ci].stat, statPerturbed),
-								L"negative control: 1-ULP perturbation on stat must fail memcmp == 0");
-							Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[ci].floorCodes, floorPerturbed),
-								L"negative control: 1-ULP perturbation on floorCodes must fail memcmp == 0");
-							Assert::IsFalse(W1DescaleRef::MemEq(prLive.stat, probePerturbed),
-								L"negative control: 1-ULP perturbation on PowerProbe stat must fail memcmp == 0");
-							checkedNegativeControl = true;
-							break;
-						}
-					}
-				}
+				SidStageSupport::AssertLiveMatchesW1OnSnapshot(w1Rig, snap, candsAxis);
 			}
-			Assert::IsTrue(checkedNegativeControl, L"MED-2: 1-ULP negative control must have executed");
+			Assert::IsTrue(w1Rig.checkedControls, L"MED-2: the A7 fixture check and input-perturbation control must have executed");
 
 			Assert::AreEqual<size_t>(6, detA.size());
 			Assert::AreEqual<size_t>(6, detB.size());
@@ -2338,8 +2362,10 @@ namespace Tests
 			Assert::AreEqual(cA.placeholderNullTableEvals, cB.placeholderNullTableEvals);
 		}
 
-		// 8. Dump v4 schema extension (59 legacy + 17 new = 76 columns), live step-mark + tentative-bucket +
+		// 8. Dump v4 schema extension (58 legacy + 17 S3 + cost_ms + floor_measured = 77 columns), live step-mark + tentative-bucket +
 		//    empirical-floor + null-table row verification, decision-neutrality negative control, and RAII cleanup.
+		//    A6 (LS-IN-SIDT1): the counts said "59 legacy + 17 new = 76"; the header below is 58 + 19 appended (17 S3, cost_ms,
+		//    floor_measured) = 77, which is what the asserts check.
 		TEST_METHOD(DumpV4AppendsStepMarkTentativeBucketAndEmpiricalFloorColumns)
 		{
 			using namespace S3Fx;
@@ -2393,8 +2419,9 @@ namespace Tests
 
 			// Build deterministic synthetic sequence with TPDF-scale loop noise (~1.63 codes, step = 1, 50% flat so
 			// lower-quartile empirical floor accurately measures ~1.63 while textured segments stay abundant on both axes):
-			//   - EmpiricalFloorMode::Live adapts active floorCodes to ~1.63 (so flat TPDF segments do not false-HOLD),
-			//     while Dump v4 logs emp_floor_mode, floor_theoretical (~0.289), AND emp_floor_x/y (~1.63).
+			//   - EmpiricalFloorMode::Live MEASURES ~1.66 codes but is held to the theoretical floor (SID fix M7: no calibrated
+			//     native null; A6 LS-IN-SIDT1: this line said Live "adapts active floorCodes"), while Dump v4 logs emp_floor_mode,
+			//     floor_theoretical (~0.289), AND emp_floor_x/y (the measured value).
 			//   - Evals 0..4 (t = 1..5 s): 1080p->4K with agreeing classical A -> latches 1920x1080 (StepMark Idle)
 			//   - Spurious ABR mark at t0 = 6.0 s -> Eval 5 (t = 6 s, static 1080p): StepMark Pending, tentative bucket active (1 eval)
 			//   - Eval 6 (t = 7 s, static 1080p): unconfirmed timeout -> step_mark_cancelled
@@ -2455,17 +2482,18 @@ namespace Tests
 				est.Stop();
 			};
 
-			// RAII guard creates unique temp dir and restores VP_SID_DUMP_V4_DIR even if an assertion fails.
-			ScopedDumpV4Dir dumpGuard("evals76");
+			// RAII guard creates a unique (GUID-named) temp dir and restores VP_SID_DUMP_V4_DIR and removes every file even if an
+			// assertion fails (A17).
+			ScopedDumpV4Dir dumpGuard("evals77");
 
 			// Negative control: with VP_SID_DUMP_V4_DIR unset, NO CSV files are written!
 			dumpGuard.SetEnv("");
 			std::vector<G::Packed> packOff;
 			C::EstimatorCounters cntOff;
 			runDumpScenario(packOff, cntOff);
-			Assert::AreEqual(0, dumpGuard.CountCsv(), L"negative control: Dump v4 OFF writes zero CSV files");
+			Assert::AreEqual(0, dumpGuard.CountFiles(), L"negative control: Dump v4 OFF writes zero files (any name)");
 
-			// Now enable Dump v4 on the EXACT SAME sequence and verify decision-neutrality + 76-column rows!
+			// Now enable Dump v4 on the EXACT SAME sequence and verify decision-neutrality + 77-column rows!
 			dumpGuard.SetEnv(dumpGuard.Dir());
 			std::vector<G::Packed> packOn;
 			C::EstimatorCounters cntOn;
@@ -2487,7 +2515,7 @@ namespace Tests
 
 			std::string fileHeader;
 			std::getline(in, fileHeader);
-			Assert::AreEqual(expectedHeader, fileHeader, L"emitted b_evals.csv header matches 76-column contract");
+			Assert::AreEqual(expectedHeader, fileHeader, L"emitted b_evals.csv header matches 77-column contract");
 
 			std::vector<std::vector<std::string>> rows;
 			std::string line;
@@ -2511,8 +2539,19 @@ namespace Tests
 				const double empX = std::stod(f[iEmpX]);
 				const double empY = std::stod(f[iEmpY]);
 				Assert::IsTrue(fTheo > 0.20 && fTheo < 0.35, L"floor_theoretical near ~0.289 for step=1");
-				Assert::IsTrue(empX > 1.2 && empX < 2.2, L"emp_floor_x reflects ~1.63 TPDF loop noise");
-				Assert::IsTrue(empY > 1.2 && empY < 2.2, L"emp_floor_y reflects ~1.63 TPDF loop noise");
+				// A10 (LS-IN-SIDT1): was 1.2 < emp < 2.2. The dump writes "%.6g" (SidDiagDump.h Num), so each column must equal the
+				// independent reference on that row's own snapshot (SidStageSupport::EmpiricalFloorReference) to the print resolution
+				// (relative 1e-5), and lie on the integer-code MAD lattice bracket [1.211, 1.816] of the generator's
+				// sqrt(1.633^2 + 1/12) = 1.658 code noise (derivation at IntegerCodeFloorBracket). One row per evaluation, in order.
+				const double refX = SidStageSupport::EmpiricalFloorReferenceOf(seqSnaps[r], 0, 1.0);
+				const double refY = SidStageSupport::EmpiricalFloorReferenceOf(seqSnaps[r], 1, 1.0);
+				Assert::AreEqual(refX, empX, 1e-5 * refX, L"emp_floor_x equals the independent reference at print resolution");
+				Assert::AreEqual(refY, empY, 1e-5 * refY, L"emp_floor_y equals the independent reference at print resolution");
+				double floorLo = 0.0;
+				double floorHi = 0.0;
+				SidStageSupport::IntegerCodeFloorBracket(std::sqrt(tpdfSigma8 * tpdfSigma8 + 1.0 / 12.0), floorLo, floorHi);
+				Assert::IsTrue(empX >= floorLo - 1e-5 && empX <= floorHi + 1e-5, L"emp_floor_x lies on the integer-code MAD lattice bracket");
+				Assert::IsTrue(empY >= floorLo - 1e-5 && empY <= floorHi + 1e-5, L"emp_floor_y lies on the integer-code MAD lattice bracket");
 				Assert::AreEqual(std::string("1"), f[iEmpValidX], L"emp_floor_valid_x == 1");
 				Assert::AreEqual(std::string("1"), f[iEmpValidY], L"emp_floor_valid_y == 1");
 				Assert::AreEqual(std::string("0"), f[iEmpFallback], L"emp_floor_fallback == 0 on noisy frames");
@@ -2545,6 +2584,14 @@ namespace Tests
 			Assert::AreEqual(std::string("80"), rows[7][iSeq]);
 			Assert::IsTrue(std::stod(rows[7][iSmConfirmed]) >= 1.0, L"confirmed step-up row visibly marks step_mark_confirmed");
 			Assert::IsTrue(std::stod(rows[7][iTbVoided]) >= 1.0, L"confirmed step-up row visibly marks tentative_bucket_voided");
+
+			// A17 (LS-IN-SIDT1): the guard leaves nothing behind. The dump wrote at least the evals file; after Cleanup() the variable is
+			// back to its prior state (unset if it was unset) and the GUID directory with EVERY file in it is gone. The old guard deleted
+			// only *.csv, so any other file the dump leaves (a temp or sidecar) kept the directory alive: that now fails here.
+			Assert::IsTrue(dumpGuard.CountFiles() >= 1, L"fixture: the dump left files for the cleanup to remove");
+			dumpGuard.Cleanup();
+			Assert::IsTrue(dumpGuard.EnvRestored(), L"VP_SID_DUMP_V4_DIR is restored exactly (unset when it was unset)");
+			Assert::IsFalse(dumpGuard.DirExists(), L"the GUID dump directory and every file in it are removed");
 		}
 
 		// 9. SID-OPT Partition B: Stack-buffer + std::nth_element empirical floor matches an independent direct
@@ -2724,9 +2771,12 @@ namespace Tests
 			}
 		}
 
-		// 10. SID-OPT Partition B: PolyphaseProposer maximal-period folding matches an independent direct per-period
-		//     5-tap polyphase least-squares reference (Gaussian elimination) to < 1e-10 across qMax = { 16, 12, 9 }
+		// 10. SID-OPT Partition B: PolyphaseProposer period scores match an independent direct per-period
+		//     5-tap polyphase least-squares reference (Gaussian elimination) to 1e-8 relative across qMax = { 16, 12, 9 }
 		//     on 2:1 and 3:1 upscaled lines, with a broken phase-folding negative control (Rule 3).
+		//     A6 (LS-IN-SIDT1): production no longer folds periods from a maximal multiple (H2 retired that and restored W1's direct
+		//     per-period accumulation; the method name is kept for test-list stability). The "fold" below is the TEST's own
+		//     arithmetic on the reference's per-period statistics; the tolerance asserted is 1e-8 relative (this line said 1e-10).
 		TEST_METHOD(PolyphaseProposerMaximalFoldingMatchesDirectAllPeriodReference)
 		{
 			using namespace S3Fx;
@@ -2944,13 +2994,13 @@ namespace Tests
 						const double ratioTol = 1e-8 * (std::max)(1.0, std::fabs(refScores[static_cast<size_t>(i)].ratio));
 						const double dbicTol = 1e-8 * (std::max)(1.0, std::fabs(refScores[static_cast<size_t>(i)].dBic));
 						Assert::IsTrue(std::fabs(gotScores[i].gain - refScores[static_cast<size_t>(i)].gain) <= gainTol,
-							L"folded period gain matches direct per-period reference within tight relative+absolute tolerance (1e-8)");
+							L"period gain matches direct per-period reference within tight relative+absolute tolerance (1e-8)");
 						Assert::IsTrue(std::fabs(gotScores[i].ratio - refScores[static_cast<size_t>(i)].ratio) <= ratioTol,
-							L"folded period ratio matches direct per-period reference within tight relative+absolute tolerance (1e-8)");
+							L"period ratio matches direct per-period reference within tight relative+absolute tolerance (1e-8)");
 						Assert::IsTrue(std::fabs(gotScores[i].dBic - refScores[static_cast<size_t>(i)].dBic) <= dbicTol,
-							L"folded period dBIC matches direct per-period reference within tight relative+absolute tolerance (1e-8)");
+							L"period dBIC matches direct per-period reference within tight relative+absolute tolerance (1e-8)");
 						Assert::AreEqual(refScores[static_cast<size_t>(i)].lowVarPhase, gotScores[i].lowVarPhase,
-							L"folded lowVarPhase matches direct reference");
+							L"lowVarPhase matches direct reference");
 					}
 
 					// Verify top proposed period matches the true upscale factor, and true latent size is proposed under it
@@ -2977,9 +3027,10 @@ namespace Tests
 					}
 
 					// Mandatory in-test negative control (Rule 3) on qMax == 16:
-					// Fold from production's maximal multiple M = (16 / q) * q (16 for q = 2, 15 for q = 3):
-					// mis-folding by contiguous blocks (c * block + b) instead of stride-q (c + k * q)
-					// mixes all q phases into every bucket and collapses polyphase gain by > 90%!
+					// Fold the REFERENCE's period-M statistics, M = (16 / q) * q (16 for q = 2, 15 for q = 3), down to period q
+					// (A6 LS-IN-SIDT1: this said "production's maximal multiple"; production computes period q directly since H2).
+					// The stride-q fold (c + k * q) reproduces production's period-q gain; mis-folding by contiguous blocks
+					// (c * block + b) mixes all q phases into every bucket and collapses polyphase gain by > 90%!
 					if (ps.qMax == 16)
 					{
 						constexpr int kTerms = 22;
@@ -3244,24 +3295,17 @@ namespace Tests
 			};
 
 			// Build 3 synthetic 256x256 tiles: (1) 2:1 upscaled, (2) noisy native, (3) periodic grating.
+			// A14 (LS-IN-SIDT1): test 14 checks the same two units bit-exact against frozen W1 on its own tiles; this test keeps its
+			// independent-of-W1 references (direct |a*b| / cos / box-sum), so neither duplicate is dropped. The copied tile
+			// quantisation is S3Fx::QuantizedTile10 / Quantize10 (same values, same RNG draw order).
 			const TileScene upScene(0xB101ull, 0.0, 140, 0.012);
 			const std::vector<double> upCont = RenderContinuousTile(upScene, 0.5, 900, 600);
-			std::vector<float> upTile(static_cast<size_t>(kTile) * kTile);
-			for (size_t i = 0; i < upTile.size(); ++i)
-			{
-				const double v = (std::max)(0.0, (std::min)(1.0, upCont[i]));
-				upTile[i] = static_cast<float>(std::floor(v * 1023.0 + 0.5) / 1023.0);
-			}
+			const std::vector<float> upTile = QuantizedTile10(upCont, 0.0, nullptr);
 
 			const TileScene natScene(0xB202ull, 1.8, 80, 0.004);
 			const std::vector<double> natCont = RenderContinuousTile(natScene, 1.0, 500, 500);
 			SplitMix64 rngNat(0xB203ull);
-			std::vector<float> natTile(static_cast<size_t>(kTile) * kTile);
-			for (size_t i = 0; i < natTile.size(); ++i)
-			{
-				const double v = (std::max)(0.0, (std::min)(1.0, natCont[i] + (2.0 / 255.0) * rngNat.Normal01()));
-				natTile[i] = static_cast<float>(std::floor(v * 1023.0 + 0.5) / 1023.0);
-			}
+			const std::vector<float> natTile = QuantizedTile10(natCont, 2.0 / 255.0, &rngNat);
 
 			SplitMix64 rngPer(0xB304ull);
 			std::vector<float> perTile(static_cast<size_t>(kTile) * kTile);
@@ -3270,8 +3314,7 @@ namespace Tests
 				{
 					const double v = 0.5 + 0.20 * std::cos(2.0 * C::kPi * x / 16.0)
 						+ 0.15 * std::cos(2.0 * C::kPi * y / 12.0) + 0.015 * rngPer.Normal01();
-					const double cl = (std::max)(0.0, (std::min)(1.0, v));
-					perTile[static_cast<size_t>(y) * kTile + x] = static_cast<float>(std::floor(cl * 1023.0 + 0.5) / 1023.0);
+					perTile[static_cast<size_t>(y) * kTile + x] = Quantize10(v);
 				}
 
 			// (a) Verify SourceResolution::Analyse mirror coherence & periodicity match direct reference to < 1e-11:
@@ -3317,11 +3360,11 @@ namespace Tests
 				const auto gotUp = SourceIdentity::FrameQuality::MeasureNoise(upTile.data(), kTile);
 				const auto refUp = naiveMeasureNoiseRef(upTile.data(), kTile);
 				Assert::AreEqual(refUp.valid, gotUp.valid);
-				if (gotUp.valid)
-				{
-					Assert::IsTrue(std::fabs(gotUp.sigma - refUp.sigma) < 1e-6);
-					Assert::IsTrue(std::fabs(gotUp.coverage - refUp.coverage) < 1e-6);
-				}
+				// A13 (LS-IN-SIDT1): the comparison sat inside "if (gotUp.valid)", so an invalid reading skipped it silently. The
+				// precondition is asserted instead: the smooth 2:1 upscaled tile has flat area (gradient < 3 codes) for a valid reading.
+				Assert::IsTrue(gotUp.valid, L"fixture: the upscaled tile yields a valid MeasureNoise reading");
+				Assert::IsTrue(std::fabs(gotUp.sigma - refUp.sigma) < 1e-6);
+				Assert::IsTrue(std::fabs(gotUp.coverage - refUp.coverage) < 1e-6);
 			}
 
 			// (c) Mandatory in-test negative controls (Rule 3):
@@ -3568,6 +3611,7 @@ namespace Tests
 			Assert::AreNotEqual(staleNn1, ws.Nn, L"changing axisLen forces workspace Nn rebuild");
 			const std::vector<int> rebuiltC0_4 = ws.c0;
 			const std::vector<double> rebuiltW4 = ws.w;
+			const int rebuiltJlo4 = ws.jlo;
 
 			// (5) Ratio & kernel change on same LineSet (ls4 + psAlt):
 			C::ProbeResult rc5, ru5;
@@ -3633,8 +3677,66 @@ namespace Tests
 					}
 					maxSampleDrift4 = (std::max)(maxSampleDrift4, std::fabs(staleAcc - trueAcc));
 				}
-				Assert::IsTrue(maxSampleDrift4 > 50.0,
-					L"negative control: reusing stale ls1 tap weights on axisLen-changed ls4 corrupts synthetic samples by > 50 codes");
+				// A10 (LS-IN-SIDT1): the old "> 50 codes" was an undeclared floor. Two derived checks replace it.
+				// (1) Coordinates, exact: PowerProbe builds output sample j at p = (jlo + j + 0.5) * N / Nn - 0.5 with Nn = round(N /
+				//     ratio) (PowerProbe.h workspace build). The bicubic (B = 0, C = 0.5) taps reproduce linear functions, so the
+				//     weighted centroid sum_s w_s * (c0 + s) of each table row IS that row's sample position, origin-relative. Each row
+				//     of both tables must sit on the position derived here from the LineSet geometry alone (1e-9 px); a 10-20 % error in
+				//     the step, the origin or jlo moves it by >> 1e-9. The stale ls1 rows applied to ls4 then sample ls4 at
+				//     p1 - 48 instead of p4 - 32: a drift growing from 0.15 to 0.54 px over the 1988 rows.
+				// (2) Values, from the generator: ls4 lines are iid native codes of sd sqrt(45^2 + 1/12) (SynthLine1D, nIn == nOut), and
+				//     both rows sum to 1, so row j's stale-minus-true difference has sd sigma * ||a_j - b_j|| (a, b: the two rows on a
+				//     common index grid). Over ~1988 rows the largest |difference| exceeds 1.5 x the largest per-row sd with
+				//     overwhelming probability (rows near the 0.54 px end alone give hundreds of draws; P(all < 1.5 sd) ~ 1e-4 or less).
+				const double probeRatio = psDefault.ratio;
+				const int radius = C::Kernel(psDefault.kernel).radius;
+				auto rowPosition = [&](const C::LineSet& lsG, int jlo, int j) -> double {
+					const int nn = static_cast<int>(std::floor(static_cast<double>(lsG.axisLen) / probeRatio + 0.5));
+					const double stepG = static_cast<double>(lsG.axisLen) / static_cast<double>(nn);
+					return (static_cast<double>(jlo + j) + 0.5) * stepG - 0.5 - static_cast<double>(lsG.origin);
+				};
+				auto rowCentroid = [&](const std::vector<double>& w, const std::vector<int>& c0, int j) -> double {
+					double cen = 0.0;
+					for (int s = 0; s < staleTaps1; ++s)
+						cen += w[static_cast<size_t>(j) * static_cast<size_t>(staleTaps1) + static_cast<size_t>(s)]
+							* static_cast<double>(c0[static_cast<size_t>(j)] + s);
+					return cen;
+				};
+				Assert::AreEqual(2 * radius, staleTaps1, L"fixture: bicubic taps = 2 x radius");
+				const double sigmaLine = std::sqrt(45.0 * 45.0 + 1.0 / 12.0);
+				double maxCoordDrift = 0.0;
+				double maxRowSd = 0.0;
+				int rowsChecked = 0;
+				for (int j = 0; j < rc4.syntheticLength; ++j)
+				{
+					const int cs = staleC0_1[static_cast<size_t>(j)];
+					const int ct = rebuiltC0_4[static_cast<size_t>(j)];
+					if (cs < 0 || cs + staleTaps1 > ls4.length)
+						continue;
+					++rowsChecked;
+					const double pStale = rowPosition(ls1, staleJlo1, j);
+					const double pTrue = rowPosition(ls4, rebuiltJlo4, j);
+					Assert::AreEqual(pStale, rowCentroid(staleW1, staleC0_1, j), 1e-9, L"stale ls1 row sits on its derived position");
+					Assert::AreEqual(pTrue, rowCentroid(rebuiltW4, rebuiltC0_4, j), 1e-9, L"rebuilt ls4 row sits on its derived position");
+					maxCoordDrift = (std::max)(maxCoordDrift, std::fabs(pStale - pTrue));
+					const int lo = (std::min)(cs, ct);
+					const int hi = (std::max)(cs, ct) + staleTaps1;
+					double sq = 0.0;
+					for (int k = lo; k < hi; ++k)
+					{
+						double dk = 0.0;
+						if (k >= cs && k < cs + staleTaps1)
+							dk += staleW1[static_cast<size_t>(j) * static_cast<size_t>(staleTaps1) + static_cast<size_t>(k - cs)];
+						if (k >= ct && k < ct + staleTaps1)
+							dk -= rebuiltW4[static_cast<size_t>(j) * static_cast<size_t>(staleTaps1) + static_cast<size_t>(k - ct)];
+						sq += dk * dk;
+					}
+					maxRowSd = (std::max)(maxRowSd, sigmaLine * std::sqrt(sq));
+				}
+				Assert::IsTrue(rowsChecked > 1000, L"fixture: the stale table covers most of ls4 (1988 rows by the geometry above)");
+				Assert::IsTrue(maxCoordDrift > 0.5, L"negative control: stale ls1 rows drift > 0.5 px on axisLen-changed ls4 (derived 0.54)");
+				Assert::IsTrue(maxSampleDrift4 > 1.5 * maxRowSd,
+					L"negative control: reusing stale ls1 tap weights on ls4 corrupts a sample by > 1.5 x the derived per-row sd");
 			}
 		}
 
@@ -3928,25 +4030,15 @@ namespace Tests
 			};
 
 			// Build 3 rich non-trivial synthetic 256x256 tiles: (0) 4K upscaled 1080p, (1) native 4K texture + noise,
-			// (2) dithered + periodic frame.
+			// (2) dithered + periodic frame. A14 (LS-IN-SIDT1): tile quantisation shared with test 11 (S3Fx::QuantizedTile10).
 			const TileScene upScene(0xF101ull, 0.0, 150, 0.013);
 			const std::vector<double> upCont = RenderContinuousTile(upScene, 0.5, 920, 640);
-			std::vector<float> upTile(static_cast<size_t>(kTile) * kTile);
-			for (size_t i = 0; i < upTile.size(); ++i)
-			{
-				const double v = (std::max)(0.0, (std::min)(1.0, upCont[i]));
-				upTile[i] = static_cast<float>(std::floor(v * 1023.0 + 0.5) / 1023.0);
-			}
+			const std::vector<float> upTile = QuantizedTile10(upCont, 0.0, nullptr);
 
 			const TileScene natScene(0xF202ull, 1.4, 120, 0.008);
 			const std::vector<double> natCont = RenderContinuousTile(natScene, 1.0, 480, 520);
 			SplitMix64 rngNat(0xF203ull);
-			std::vector<float> natTile(static_cast<size_t>(kTile) * kTile);
-			for (size_t i = 0; i < natTile.size(); ++i)
-			{
-				const double v = (std::max)(0.0, (std::min)(1.0, natCont[i] + (2.5 / 255.0) * rngNat.Normal01()));
-				natTile[i] = static_cast<float>(std::floor(v * 1023.0 + 0.5) / 1023.0);
-			}
+			const std::vector<float> natTile = QuantizedTile10(natCont, 2.5 / 255.0, &rngNat);
 
 			SplitMix64 rngDith(0xF304ull);
 			std::vector<float> dithPerTile(static_cast<size_t>(kTile) * kTile);
@@ -3956,8 +4048,7 @@ namespace Tests
 					const double v = 0.49 + 0.18 * std::cos(2.0 * C::kPi * x / 16.0)
 						+ 0.14 * std::sin(2.0 * C::kPi * y / 12.0)
 						+ (4.0 / 1023.0) * rngDith.TpdfUnit();
-					const double cl = (std::max)(0.0, (std::min)(1.0, v));
-					dithPerTile[static_cast<size_t>(y) * kTile + x] = static_cast<float>(std::floor(cl * 1023.0 + 0.5) / 1023.0);
+					dithPerTile[static_cast<size_t>(y) * kTile + x] = Quantize10(v);
 				}
 
 			// (a) SourceResolution::Analyse + ReadFrame bit-exact memcmp == 0 vs verbatim W1 (bfd055d1f):
@@ -4196,6 +4287,15 @@ namespace Tests
 			obs.rasterH = kUhdH;
 			C::EvidenceUpdate up;
 			Assert::IsTrue(ev.Submit(0, obs, up));
+			// A13 (LS-IN-SIDT1): with candidateCount == 0 the exclusion loop below checked nothing and passed. Preconditions: the
+			// evidence holds candidates and the promoted full-exact 1920 is among them, so the loop compares real entries and a
+			// Submit that dropped every candidate fails here instead of passing vacuously.
+			Assert::IsTrue(up.candidateCount > 0, L"fixture: ChainEvidence holds candidates for the exclusion check");
+			bool evidenceHas1920 = false;
+			for (int i = 0; i < up.candidateCount; ++i)
+				if (up.cand[i].n == 1920)
+					evidenceHas1920 = true;
+			Assert::IsTrue(evidenceHas1920, L"fixture: the promoted full-exact 1920 is in the evidence (positive twin of the exclusion)");
 			for (int i = 0; i < up.candidateCount; ++i)
 			{
 				for (size_t j = 0; j < vrTwo.candidates.size(); ++j)
@@ -4271,8 +4371,8 @@ namespace Tests
 			//   - without elevated empirical floor (with or without ladder), step=1 outputBits=10 classifies as N10;
 			//   - without 8-bit code ladder (grainy 10-bit), elevated empirical floor stays N10;
 			//   - 12-bit output link NEVER routes to N8 even with elevated floor and ladder flag.
-			Assert::IsTrue(C::ClassifyBitDepthFromStep(1, 10, 0.0, false) == C::BitDepthClass::N10,
-				L"negative control: step=1, outputBits=10, empFloor=0.0, ladder=false classifies as N10");
+			// A14 (LS-IN-SIDT1): (1, 10, 0.0, false) -> N10 was asserted here and in test 6 (a) as ClassifyBitDepthFromStep(1, 10)
+			// (the same call: empFloorCodes and the ladder flag default to 0.0 / false). Kept once, in test 6 (a).
 			Assert::IsTrue(C::ClassifyBitDepthFromStep(1, 10, 0.0, true) == C::BitDepthClass::N10,
 				L"negative control: step=1, outputBits=10, empFloor=0.0, ladder=true classifies as N10");
 			Assert::IsTrue(C::ClassifyBitDepthFromStep(1, 10, 0.289, false) == C::BitDepthClass::N10,
@@ -4378,29 +4478,34 @@ namespace Tests
 				}
 			}
 
-			double tSec = 0.0;
-			for (int f = 0; f < 24; ++f, tSec += 0.5)
-			{
-				const int shot = f / 8;
-				const int inShot = f % 8;
-				const double shift = 0.004 * static_cast<double>(inShot) - 0.014;
-				std::vector<std::vector<float>> frameTiles(kTilesPerFrame);
-				for (int ti = 0; ti < kTilesPerFrame; ++ti)
+			// A15 (LS-IN-SIDT1): the lock is a lambda so the starved-frame contrast below can lock a twin tracker on the same frames.
+			auto lockOnUpscale = [&](SR::Tracker& trk) -> double {
+				double tLock = 0.0;
+				for (int f = 0; f < 24; ++f, tLock += 0.5)
 				{
-					// Plain undithered 8-bit-in-10-bit quantization (no TPDF dither).
-					const std::vector<double>& cont = shotTiles[shot][static_cast<size_t>(ti)];
-					std::vector<float> q(cont.size());
-					for (size_t i = 0; i < cont.size(); ++i)
+					const int shot = f / 8;
+					const int inShot = f % 8;
+					const double shift = 0.004 * static_cast<double>(inShot) - 0.014;
+					std::vector<std::vector<float>> frameTiles(kTilesPerFrame);
+					for (int ti = 0; ti < kTilesPerFrame; ++ti)
 					{
-						const double cl = (std::max)(0.0, (std::min)(1.0, cont[i] + shift));
-						const int c8 = static_cast<int>(std::floor(cl * 255.0 + 0.5));
-						q[i] = static_cast<float>((c8 * 4) / 1023.0);
+						// Plain undithered 8-bit-in-10-bit quantization (no TPDF dither).
+						const std::vector<double>& cont = shotTiles[shot][static_cast<size_t>(ti)];
+						std::vector<float> q(cont.size());
+						for (size_t i = 0; i < cont.size(); ++i)
+						{
+							const double cl = (std::max)(0.0, (std::min)(1.0, cont[i] + shift));
+							const int c8 = static_cast<int>(std::floor(cl * 255.0 + 0.5));
+							q[i] = static_cast<float>((c8 * 4) / 1023.0);
+						}
+						frameTiles[static_cast<size_t>(ti)] = std::move(q);
 					}
-					frameTiles[static_cast<size_t>(ti)] = std::move(q);
+					const SR::FrameReading fr = BuildFrameFromTiles(frameTiles, 1023);
+					trk.Update(fr, tLock);
 				}
-				const SR::FrameReading fr = BuildFrameFromTiles(frameTiles, 1023);
-				tracker.Update(fr, tSec);
-			}
+				return tLock;
+			};
+			const double tSec = lockOnUpscale(tracker);
 			Assert::IsTrue(std::fabs(tracker.Ratio() - 0.5) < 0.05, L"fixture: tracker locked at ~0.5 on 1080p->4K");
 			Assert::AreEqual(0ULL, tracker.DitherFloorStarved());
 
@@ -4450,8 +4555,34 @@ namespace Tests
 			tracker.Update(unditheredNative, tSec);
 			Assert::AreEqual(0ULL, tracker.DitherFloorStarved(),
 				L"M8: undithered low-level native 4K frame must NOT be starved as dither");
+			// A15 (LS-IN-SIDT1): this Ratio() check is a FIXTURE check, not the M8 discriminator: while
+			// Gates::kDitherFloorNullCalibrated is closed a starved frame is only counted and still reverts the lock (SID fix M7), so the
+			// ratio reads 1.0 whether or not the frame was judged dither. The counter above is the discriminator; the twin below shows it
+			// CAN move on this tracker setup, so its 0 is not vacuous.
 			Assert::AreEqual(1.0, tracker.Ratio(), 1e-9,
 				L"M8: undithered low-level native 4K detail must clear the 0.5 upscale lock back to native");
+
+			// A15 starved-frame contrast: a twin tracker, locked on the same frames, gets the SAME frame except a flat dither-like far
+			// tail. Derivation (SourceResolutionDetector.cpp MeasureTpdfTailFloor / DitherAwareDetailAbove): the tail reads as white
+			// dither when its mean lies in [1.5, 4.5] x uniform AND the above band does not exceed 1.5 x the tail (no 1/f decay), so the
+			// tail must be >= 3.2 / 1.5 = 2.13 x uniform; 3.0 x is used. The measured floor is then capped at the TPDF level 2.0 x uniform,
+			// the starvation gate is 2.25 x 2.0 = 4.5 x uniform, and the 3.2 x above band sits under it: starved (counted once).
+			// The undithered frame's tail (1.0 x, below 1.5 x) is rejected as dither, which is exactly what M8 requires.
+			SR::Tracker twin(cfg);
+			const double tTwin = lockOnUpscale(twin);
+			Assert::IsTrue(std::fabs(twin.Ratio() - 0.5) < 0.05, L"fixture: twin tracker locked at ~0.5 on the same frames");
+			Assert::AreEqual(0ULL, twin.DitherFloorStarved());
+			SR::FrameReading ditherTailNative = unditheredNative;
+			for (size_t k = 102; k < 129; ++k)
+			{
+				ditherTailNative.verticalPower[k] = 3.0 * uniformFloor;
+				ditherTailNative.horizontalPower[k] = 3.0 * uniformFloor;
+			}
+			twin.Update(ditherTailNative, tTwin);
+			Assert::AreEqual(1ULL, twin.DitherFloorStarved(),
+				L"contrast: the same frame with a flat dither tail IS counted as dither-floor starved");
+			Assert::AreEqual(1.0, twin.Ratio(), 1e-9,
+				L"contrast: while the null is uncalibrated a starved frame still reverts the lock (why only the counter discriminates)");
 		}
 
 		// 18. L3 (LOW): SetEmpiricalFloorMode MUST NOT silently clear configured floor behavior across mode
@@ -4537,8 +4668,8 @@ namespace Tests
 			// Negative controls on ClassifyBitDepthFromStep: genuine 8-bit step or 8-bit output MUST stay N8.
 			Assert::IsTrue(C::ClassifyBitDepthFromStep(4, 10, 0.0) == C::BitDepthClass::N8,
 				L"negative control: step==4 on 10-bit link must classify as N8");
-			Assert::IsTrue(C::ClassifyBitDepthFromStep(1, 8, 0.0) == C::BitDepthClass::N8,
-				L"negative control: outputBits==8 with step==1 must classify as N8");
+			// A14 (LS-IN-SIDT1): (1, 8, 0.0) -> N8 was asserted here and in test 6 (a) as ClassifyBitDepthFromStep(1, 8) (the same
+			// call, defaults 0.0 / false; the HIGH-1 regression assert). Kept once, in test 6 (a).
 			Assert::IsTrue(C::ClassifyBitDepthFromStep(4, 12, 0.0) == C::BitDepthClass::N8,
 				L"negative control: step==4 on 12-bit link must classify as N8");
 

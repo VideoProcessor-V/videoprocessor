@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "ExtendedRangeStage.h"
 
@@ -42,10 +44,31 @@ namespace ExtendedRangeStage
 				(a.lut != nullptr) == (b.lut != nullptr);
 		}
 
+		// SCO-C-6: the reasons where a BTB/WTW carry is possible in principle but is refused (a switch, an
+		// unsupported transfer/LUT/primaries pairing, HDR mapping): the picture is clipped there, so it is a
+		// visible "not kept". Off, HdrSource and HdrOutput are design exclusions ("not needed", released).
+		bool IsRefusal(ExtendedRange::Reason reason)
+		{
+			switch (reason)
+			{
+			case ExtendedRange::Reason::CalibrationLut:
+			case ExtendedRange::Reason::SourceTransfer:
+			case ExtendedRange::Reason::OutputTransfer:
+			case ExtendedRange::Reason::SourcePrimaries:
+			case ExtendedRange::Reason::OutputPrimaries:
+			case ExtendedRange::Reason::HdrMapped:
+			case ExtendedRange::Reason::LutUnsupported:
+				return true;
+			default:
+				return false;
+			}
+		}
+
 		FallbackCatalog::BtbWtwClip BtbWtwClipKind(const ExtendedRange::Decision& d, bool mixClipsBtb)
 		{
 			return d.reason == ExtendedRange::Reason::HookFailed ? FallbackCatalog::BtbWtwClip::HookFailed :
 				d.reason == ExtendedRange::Reason::TemporalMix ? FallbackCatalog::BtbWtwClip::FrameMixing :
+				IsRefusal(d.reason) ? FallbackCatalog::BtbWtwClip::Refused :
 				mixClipsBtb ? FallbackCatalog::BtbWtwClip::MixClipsBtb : FallbackCatalog::BtbWtwClip::None;
 		}
 	}
@@ -221,6 +244,8 @@ namespace ExtendedRangeStage
 	void Stage::Release()
 	{
 		hooks.Release();
+		hookFailed = false;   // SCO-C-5: a rebuilt hook set starts clean (the next Prepare re-decides)
+		mixLogged = false;
 		hasDescribedDecision = false;
 		lastDescribeDecision = ExtendedRange::Decision{};
 		cachedDescription.clear();
@@ -243,12 +268,15 @@ namespace ExtendedRangeStage
 			if (hooks.Owns(disabled[i]))
 			{
 				hookFailed = true;
-				DebugLog::Log("Extended range (BTB/WTW): WARNING libplacebo disabled its hook; off until VP restarts (today's path)");
+				DebugLog::Log("Extended range (BTB/WTW): WARNING libplacebo disabled its hook; off until the hooks are rebuilt (today's path)");
 			}
 	}
 
 	FallbackCatalog::Decision Stage::Fallback(bool preserveRequested) const
 	{
-		return FallbackCatalog::BtbWtw(preserveRequested && slotRuns, BtbWtwClipKind(decision, mixClipsBtb));
+		const FallbackCatalog::BtbWtwClip clipKind = BtbWtwClipKind(decision, mixClipsBtb);
+		const std::string detail = clipKind != FallbackCatalog::BtbWtwClip::Refused ? std::string() :
+			hasDescribedDecision ? cachedDescription : ExtendedRange::Describe(decision);
+		return FallbackCatalog::BtbWtw(preserveRequested && slotRuns, clipKind, detail);
 	}
 }

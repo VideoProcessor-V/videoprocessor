@@ -13,7 +13,10 @@ Strict gate (exits 1 on any violation):
   - Any clip with duplicates != 0 (computed > 1 per (frame, variant))
   - Any clip with gpu-unattributed != 0
   - Any clip with gaps != 0, hidden-copies != 0, or gpu-hidden-copies != 0
-  - Any clip with gpu-private-rules-matched != 0 or not-instrumented > 1 (U14 is the sole allow-listed uninstrumented unit)
+  - Any clip with gpu-private-rules-matched != 0, or with either that field or not-instrumented missing (fail closed)
+  - Any clip whose logged `Compute-once not-instrumented <Unn> <name>:` units (or a replay row's not-instrumented-units=
+    list) differ from the units ComputeOnceReport.h NotInstrumented() declares, or whose summary count != units logged
+    (the declared list is read from --root; an unreadable list exits 2)
   - Any clip with gpu-passes <= 0 or gpu-rules-matched <= 0
   - Any clip with missing expected units (missing != none)
   - Any raw Compute-once DUPLICATE / gpu UNATTRIBUTED / HIDDEN-COPY / gap line
@@ -48,8 +51,35 @@ RAW_VIOLATION_PATTERNS = (
     ("gap", re.compile(r"Compute-once\s+gap\b")),
 )
 SKIP_MARKER_RE = re.compile(r"\b(SKIP-NO-FOOTAGE|SKIP-NO-HARDWARE|SKIP-NO-GPU)\b")
-# Derived from ComputeOnceReport::NotInstrumented(): U14 is the sole documented uninstrumented unit.
-MAX_ALLOWED_NOT_INSTRUMENTED = 1
+NOT_INSTRUMENTED_LINE_RE = re.compile(r"Compute-once\s+not-instrumented\s+(?P<unit>U\d+)\s+(?P<name>[A-Za-z0-9_]+):")
+DECLARED_HEADER = "src/VP-V/modules/control/diagnostics/ComputeOnceReport.h"
+DECLARED_ROW_RE = re.compile(r'\{\s*"(?P<unit>U\d+)"\s*,\s*"(?P<name>[A-Za-z0-9_]+)"\s*,')
+DECLARED_FN_RE = re.compile(r"NotInstrumented\(\)\s*\{(?P<body>.*?)return\s+list\s*;", re.S)
+
+
+def load_declared_units(root):
+    """Read the declared uninstrumented units from ComputeOnceReport::NotInstrumented() under root: {unit: name}."""
+    path = os.path.join(root, *DECLARED_HEADER.split("/"))
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    fn = DECLARED_FN_RE.search(text)
+    if not fn:
+        raise ValueError(f"NotInstrumented() not found in {path}")
+    units = {m.group("unit"): m.group("name") for m in DECLARED_ROW_RE.finditer(fn.group("body"))}
+    if not units:
+        raise ValueError(f"NotInstrumented() in {path} declares no units")
+    return units
+
+
+def _parse_units_field(value):
+    """`U14,U15` or `U14:trail_compose,U15:field_refine` -> {unit: name-or-None}; None when the field is absent."""
+    if value is None:
+        return None
+    out = {}
+    for item in [x for x in value.split(",") if x]:
+        unit, _, name = item.partition(":")
+        out[unit.strip()] = name.strip() or None
+    return out
 
 
 def _parse_kv_fields(text):
@@ -80,6 +110,7 @@ def parse_text_lines(lines, source_name):
     clips = []
     raw_violations = []
     skip_markers = []
+    window = {}  # units logged since the previous clip row: the log window of the next row
 
     for lineno, raw in enumerate(lines, start=1):
         line = raw.strip()
@@ -92,6 +123,9 @@ def parse_text_lines(lines, source_name):
                 {"marker": skip_m.group(1), "source": source_name, "line": lineno, "text": line}
             )
 
+        ni = NOT_INSTRUMENTED_LINE_RE.search(line)
+        if ni:
+            window[ni.group("unit")] = ni.group("name")
         for kind, pat in RAW_VIOLATION_PATTERNS:
             if pat.search(line):
                 raw_violations.append(
@@ -101,6 +135,7 @@ def parse_text_lines(lines, source_name):
         m = LDET_REPLAY_RE.search(line)
         if m:
             kv = _parse_kv_fields(m.group("fields"))
+            logged, window = window, {}
             clips.append(
                 {
                     "clip": kv.get("clip", f"unknown@{lineno}"),
@@ -116,8 +151,11 @@ def parse_text_lines(lines, source_name):
                     "hidden_copies": _to_int(kv.get("hidden-copies"), -1),
                     "gpu_hidden_copies": _to_int(kv.get("gpu-hidden-copies"), -1),
                     "gpu_rules_matched": _to_int(kv.get("gpu-rules-matched"), -1),
-                    "gpu_private_rules_matched": _to_int(kv.get("gpu-private-rules-matched"), 0),
-                    "not_instrumented": _to_int(kv.get("not-instrumented"), 0),
+                    "gpu_private_rules_matched": _to_int(kv.get("gpu-private-rules-matched"), -1),
+                    "not_instrumented": _to_int(kv.get("not-instrumented"), -1),
+                    "kind": "replay",
+                    "ni_units": _parse_units_field(kv.get("not-instrumented-units")),
+                    "ni_logged": logged,
                     "expected": kv.get("expected", "<missing-field>"),
                     "missing": kv.get("missing", "<missing-field>"),
                     "origin": source_name,
@@ -131,6 +169,7 @@ def parse_text_lines(lines, source_name):
             presented = cm.group("presented") == "yes"
             summary = cm.group("summary")
             s = _parse_summary_line(summary) if "NO SUMMARY" not in summary else {}
+            logged, window = window, {}
             clips.append(
                 {
                     "clip": f"compute-once:{tag}",
@@ -146,8 +185,10 @@ def parse_text_lines(lines, source_name):
                     "hidden_copies": s.get("hidden-copies", -1),
                     "gpu_hidden_copies": s.get("gpu-hidden-copies", -1),
                     "gpu_rules_matched": s.get("gpu-rules-matched", -1),
-                    "gpu_private_rules_matched": s.get("gpu-private-rules-matched", 0),
-                    "not_instrumented": s.get("not-instrumented", 0),
+                    "gpu_private_rules_matched": s.get("gpu-private-rules-matched", -1),
+                    "not_instrumented": s.get("not-instrumented", -1),
+                    "ni_units": None,
+                    "ni_logged": logged,
                     "expected": "acceptance",
                     "missing": "<missing-field>",
                     "origin": source_name,
@@ -232,7 +273,30 @@ def parse_input_file(path):
     return clips, raw_violations, skip_markers, failed_tests
 
 
-def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_skip=False, expected_clips=0):
+def _not_instrumented_failures(name, c, declared):
+    out = []
+    if c["not_instrumented"] < 0:
+        out.append(f"clip {name}: not-instrumented field missing")
+    # A replay row may carry the names itself; otherwise the units logged in its window are the evidence.
+    seen = c.get("ni_units")
+    source = "not-instrumented-units field"
+    if c.get("kind") == "replay" and seen is None:
+        out.append(f"clip {name}: not-instrumented-units field missing")
+    if seen is None:
+        seen, source = c.get("ni_logged", {}), "logged not-instrumented lines"
+    for unit in sorted(seen):
+        if unit not in declared:
+            out.append(f"clip {name}: {unit} in the {source} is not declared by NotInstrumented()")
+        elif seen[unit] and seen[unit] != declared[unit]:
+            out.append(f"clip {name}: {unit} named {seen[unit]} in the {source}, declared {declared[unit]}")
+    for unit in sorted(set(declared) - set(seen)):
+        out.append(f"clip {name}: declared unit {unit} {declared[unit]} is absent from the {source}")
+    if c["not_instrumented"] >= 0 and c["not_instrumented"] != len(seen):
+        out.append(f"clip {name}: not-instrumented={c['not_instrumented']} but {len(seen)} unit(s) in the {source}")
+    return out
+
+
+def evaluate_results(clips, raw_violations, skip_markers, failed_tests, declared, allow_skip=False, expected_clips=0):
     """Evaluate all L-DET replay invariants and return list of failure messages."""
     failures = []
 
@@ -271,16 +335,14 @@ def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_sk
             failures.append(
                 f"clip {name}: gpu-rules-matched={c['gpu_rules_matched']} (expected > 0)"
             )
-        gpu_priv = c.get("gpu_private_rules_matched", 0)
-        if gpu_priv != 0:
+        gpu_priv = c.get("gpu_private_rules_matched", -1)
+        if gpu_priv < 0:
+            failures.append(f"clip {name}: gpu-private-rules-matched field missing")
+        elif gpu_priv != 0:
             failures.append(
                 f"clip {name}: gpu-private-rules-matched={gpu_priv} (expected 0)"
             )
-        not_inst = c.get("not_instrumented", 0)
-        if not_inst < 0 or not_inst > MAX_ALLOWED_NOT_INSTRUMENTED:
-            failures.append(
-                f"clip {name}: not-instrumented={not_inst} (expected <= {MAX_ALLOWED_NOT_INSTRUMENTED})"
-            )
+        failures.extend(_not_instrumented_failures(name, c, declared))
         expected_val = c.get("expected", "<missing-field>")
         if expected_val in ("", "none", "<missing-field>"):
             failures.append(f"clip {name}: expected units missing/empty ({expected_val})")
@@ -313,7 +375,7 @@ def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_sk
     return failures
 
 
-def render_markdown_table(clips, skip_markers, failures):
+def render_markdown_table(clips, skip_markers, failures, declared):
     lines = [
         "| Clip | Dims | Rate | HDR | Presented | Duplicates | GPU Unattributed | GPU Passes | Hidden (CPU/GPU) | Gaps | Missing | Status |",
         "| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | --- | --- |",
@@ -328,8 +390,8 @@ def render_markdown_table(clips, skip_markers, failures):
             and c["gpu_hidden_copies"] == 0
             and c["gpu_passes"] > 0
             and c["gpu_rules_matched"] > 0
-            and c.get("gpu_private_rules_matched", 0) == 0
-            and 0 <= c.get("not_instrumented", 0) <= MAX_ALLOWED_NOT_INSTRUMENTED
+            and c.get("gpu_private_rules_matched", -1) == 0
+            and not _not_instrumented_failures(c["clip"], c, declared)
             and c.get("expected", "<missing-field>") not in ("", "none", "<missing-field>")
             and c["missing"] == "none"
         )
@@ -357,6 +419,8 @@ def main(argv=None):
         description="Verify L-DET real-clip replay outputs (computed <= 1, gpu-unattributed == 0)."
     )
     parser.add_argument("inputs", nargs="+", help="vstest .trx XML or plain text log files")
+    parser.add_argument("--root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."),
+                        help="source root holding the ComputeOnceReport.h that declares the uninstrumented units")
     parser.add_argument("--markdown", action="store_true", help="Print Markdown summary table")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON summary")
     parser.add_argument(
@@ -371,6 +435,12 @@ def main(argv=None):
         help="Minimum number of executed clip rows required when not skipped (0 = >=1)",
     )
     args = parser.parse_args(argv)
+
+    try:
+        declared = load_declared_units(args.root)
+    except (OSError, ValueError) as exc:
+        print(f"FAIL: cannot read the declared uninstrumented units: {exc}", file=sys.stderr)
+        return 2
 
     all_clips = []
     all_raw = []
@@ -392,6 +462,7 @@ def main(argv=None):
         all_raw,
         all_skips,
         all_failed,
+        declared,
         allow_skip=args.allow_skip,
         expected_clips=args.expected_clips,
     )
@@ -407,7 +478,7 @@ def main(argv=None):
         }
         print(json.dumps(payload, indent=2))
     elif args.markdown:
-        print(render_markdown_table(all_clips, all_skips, failures))
+        print(render_markdown_table(all_clips, all_skips, failures, declared))
     else:
         status = "PASS" if not failures else "FAIL"
         print(

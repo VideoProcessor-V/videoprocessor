@@ -40,10 +40,14 @@ public:
 	VpvRpcSidecarServer(const VpvRpcSidecarServer&) = delete;
 	VpvRpcSidecarServer& operator=(const VpvRpcSidecarServer&) = delete;
 
+	// allowLan false (the default, VpvRpcSidecarPolicy.h): listen on loopback only and close any non-loopback peer.
 	bool Start(void* dialogWindow, unsigned int requestMessage,
-		uint16_t tcpPort, std::string& error);
+		uint16_t tcpPort, std::string& error, bool allowLan = false);
 	void Stop();
 	uint16_t BoundTcpPort() const { return boundTcpPort_; }
+	bool AllowLan() const { return allowLan_; }
+	// Peers closed right after accept() because the policy refused them (counted for every refusal).
+	uint32_t RefusedPeerCount() const { return refusedPeers_.load(); }
 	std::shared_ptr<Pending> TakePending(uint64_t id);
 	void Complete(const std::shared_ptr<Pending>& pending);
 
@@ -64,4 +68,6 @@ private:
 	std::map<uint64_t, std::shared_ptr<Pending>> pending_;
 	bool socketsStarted_ = false;
 	uint16_t boundTcpPort_ = 0;
+	bool allowLan_ = false;
+	std::atomic<uint32_t> refusedPeers_{ 0 };
 };

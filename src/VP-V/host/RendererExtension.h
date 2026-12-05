@@ -6,6 +6,9 @@
  * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
  * You should have received a copy of the GNU General Public License along with this program. If not, see < https://www.gnu.org/licenses/>.
  */
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// VP-V seam file; Bill's notice kept from the regraft template.
 
 #pragma once
 
@@ -38,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -57,6 +61,15 @@ namespace RendererExtension
 	// ---- Lifecycle -------------------------------------------------------------------------
 	enum class Lifecycle { GpuCreated, GpuReleased, SettingsApplied, DisplayChange, StateAccepted, StateRefused, Shutdown,
 		QueueDepth /* value = frames the render-ahead plan keeps ahead of the present (a fact; change-only on the receiver) */ };
+	// CORE-3: the raw [vpv.skeleton] / [vpv.camera] section maps the renderer applied. A null LifecycleFacts::appliedSections means no
+	// applied sections were delivered (receivers fall back to one configuration file read). The SettingsApplied emitter always passes a
+	// non-null struct with non-null maps: an empty map = the section was applied with no keys (parsed to defaults, not a file read).
+	// Valid only during the synchronous SettingsApplied fan-out; receivers copy what they keep.
+	struct AppliedVpvSections
+	{
+		const std::map<std::string, std::string>* skeleton = nullptr;
+		const std::map<std::string, std::string>* camera = nullptr;
+	};
 	struct LifecycleFacts : Context
 	{
 		Lifecycle kind = Lifecycle::GpuCreated;
@@ -67,6 +80,7 @@ namespace RendererExtension
 		int32_t code = 0;
 		double value = 0;
 		int64_t detail = 0;
+		const void* appliedSections = nullptr; // SettingsApplied only: an AppliedVpvSections (null = none delivered)
 	};
 
 	// ---- Settings load ---------------------------------------------------------------------
@@ -470,10 +484,12 @@ namespace RendererExtension
 
 	// ---- One-line call-site helpers (build the context from plain arguments) -------------------
 	inline void NotifyLifecycle(Lifecycle kind, const void* host, pl_gpu gpu = nullptr, ID3D11Device* device = nullptr,
-		const void* subject = nullptr, const void* previous = nullptr, int32_t code = 0, void* hostView = nullptr, double value = 0) noexcept
+		const void* subject = nullptr, const void* previous = nullptr, int32_t code = 0, void* hostView = nullptr, double value = 0,
+		const AppliedVpvSections* appliedSections = nullptr) noexcept
 	{
 		if (!Any()) return;
 		LifecycleFacts f;
+		f.appliedSections = appliedSections;
 		f.host = host;
 		f.hostView = hostView;
 		f.kind = kind;

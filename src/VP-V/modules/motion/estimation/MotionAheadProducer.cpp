@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "MotionAheadProducer.h"
 
@@ -11,6 +13,7 @@
 #include <VP-V/core/GpuAttribution.h>
 
 #include <dxgi.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <chrono>
@@ -206,14 +209,24 @@ namespace MotionAhead
 		void OrderedPublishGate::Reset()
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			haveGeneration_ = false; generation_ = 0; havePublished_ = false; lastTo_ = 0;
+			haveGeneration_ = false;
+			generation_ = 0;
+			havePublished_ = false;
+			lastTo_ = 0;
 		}
 		void OrderedPublishGate::SetGeneration(uint64_t generation)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			haveGeneration_ = true; generation_ = generation; havePublished_ = false; lastTo_ = 0;
+			haveGeneration_ = true;
+			generation_ = generation;
+			havePublished_ = false;
+			lastTo_ = 0;
 		}
-		uint64_t OrderedPublishGate::Generation() const { std::lock_guard<std::mutex> lock(mutex_); return generation_; }
+		uint64_t OrderedPublishGate::Generation() const
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			return generation_;
+		}
 		uint64_t OrderedPublishGate::LastPublishedTo() const { std::lock_guard<std::mutex> lock(mutex_); return lastTo_; }
 		bool OrderedPublishGate::HasPublished() const { std::lock_guard<std::mutex> lock(mutex_); return havePublished_; }
 	}
@@ -231,7 +244,7 @@ namespace MotionAhead
 	}
 
 	Producer::Producer()
-		: p1ReleasedCount(0), stoppingAtomic(false)
+		: p1ReleasedCount(0), p1MissSkippedCount(0), stoppingAtomic(false)
 	{
 		// Camfix R1: the temporal hints are OFF by default (owner 2026-11-12 04:52, doc 91 A/H, register 115 #40); the diagnostic
 		// opt-in VP_NVOF_TEMPORAL_HINTS=1 (exactly "1") turns them on, and Ctrl+I shows it while it is in force.
@@ -255,6 +268,255 @@ namespace MotionAhead
 	Producer::~Producer()
 	{
 		Stop();
+	}
+
+	// ---- P-NVOF-SPLIT (owner decision 2026-12-05): the camera stream's own NVOF session ------------------------------------------
+	void Producer::SetCameraSessionState(CameraSessionState state, const std::string& why)
+	{
+		std::lock_guard<std::mutex> lock(cameraMutex);
+		cameraState = state;
+		cameraError = why;
+	}
+
+	Producer::CameraSessionState Producer::CameraSession() const
+	{
+		std::lock_guard<std::mutex> lock(cameraMutex);
+		return cameraState;
+	}
+
+	std::string Producer::CameraSessionError() const
+	{
+		std::lock_guard<std::mutex> lock(cameraMutex);
+		return cameraError;
+	}
+
+	void Producer::SetCameraConsumes(bool on)
+	{
+		const bool was = cameraConsumes.exchange(on, std::memory_order_acq_rel);
+		if (was == on)
+			return;
+		std::lock_guard<std::mutex> lock(cameraMutex);
+		cameraError.clear();
+		if (!on)
+		{
+			cameraState = CameraSessionState::NotWanted;   // the worker closes the session (engine, textures, VRAM) at its next pair
+			return;
+		}
+		// A false -> true change is a retry point (Producer.h): a failed open is tried again here, never every frame.
+		ApplyForcedCameraStateLocked();
+	}
+
+	// The test seams that force the open to fail: "forced by test" (FailCameraSessionOpenForTest) and the VRAM pre-open check
+	// refusing (ForceCameraVramShortForTest; the words name video memory exactly as the production refusal does).
+	bool Producer::ForcedCameraFailure(std::string& why) const
+	{
+		if (failCameraOpenForTest.load(std::memory_order_acquire))
+		{
+			why = "forced by test";
+			return true;
+		}
+		if (forceCameraVramShort.load(std::memory_order_acquire))
+		{
+			why = "video memory (VRAM) refused it: forced short by test";
+			return true;
+		}
+		return false;
+	}
+
+	// Under cameraMutex, camera wanted: the state a (re)start of the session has now (Failed when a seam forces it).
+	void Producer::ApplyForcedCameraStateLocked()
+	{
+		std::string why;
+		if (ForcedCameraFailure(why))
+		{
+			cameraState = CameraSessionState::Failed;
+			cameraError = why;
+		}
+		else
+		{
+			cameraError.clear();
+			cameraState = cpuOnlyForTest.load(std::memory_order_acquire) ? CameraSessionState::Open : CameraSessionState::Opening;
+		}
+	}
+
+	void Producer::FailCameraSessionOpenForTest(bool fail)
+	{
+		failCameraOpenForTest.store(fail, std::memory_order_release);
+		ReevaluateForcedCameraState();
+	}
+
+	void Producer::ForceCameraVramShortForTest(bool on)
+	{
+		forceCameraVramShort.store(on, std::memory_order_release);
+		ReevaluateForcedCameraState();
+	}
+
+	// A seam changed: a wanted session fails now (a session already open is closed by the worker at its next pair), or a failure the
+	// seam caused is forgotten (the retry point (d)).
+	void Producer::ReevaluateForcedCameraState()
+	{
+		std::lock_guard<std::mutex> lock(cameraMutex);
+		if (!cameraConsumes.load(std::memory_order_acquire))
+			return;
+		std::string why;
+		if (ForcedCameraFailure(why))
+		{
+			cameraState = CameraSessionState::Failed;
+			cameraError = why;
+		}
+		else if (cameraState == CameraSessionState::Failed && (cameraError == "forced by test" ||
+			cameraError == "video memory (VRAM) refused it: forced short by test"))
+			ApplyForcedCameraStateLocked();
+	}
+
+	// Start / StartForTest: the camera state follows what is wanted now, a failed open is forgotten (the retry point for a re-plan).
+	void Producer::RestartCameraSessionState()
+	{
+		cameraTriedW = cameraTriedH = 0;
+		camHintSequence = UINT64_MAX;
+		std::lock_guard<std::mutex> lock(cameraMutex);
+		cameraError.clear();
+		if (!cameraConsumes.load(std::memory_order_acquire))
+			cameraState = CameraSessionState::NotWanted;
+		else
+			ApplyForcedCameraStateLocked();
+	}
+
+	void Producer::FailCameraSession(const std::string& why)
+	{
+		SetCameraSessionState(CameraSessionState::Failed, why);
+		// VPV-FALLBACK nvof camera session: shown by VectorEngine (FallbackCatalog::NvofCameraSession); this line only logs the cause
+		DebugLog::Log("Motion ahead: the camera fit's own optical-flow session is unavailable: %s", why.c_str());
+	}
+
+	// Video memory: the camera session's textures against the render adapter's free budget (the governor's headroom view). A
+	// refusal names VRAM. When the adapter cannot be read the create calls decide (an out-of-memory there names VRAM too).
+	bool Producer::CameraVramRefused(uint64_t bytes, std::string& why)
+	{
+		CComPtr<IDXGIAdapter> adapter;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			adapter = renderAdapter;
+		}
+		CComPtr<IDXGIAdapter3> adapter3;
+		DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+		if (!adapter || FAILED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) ||
+			FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+			return false;
+		const uint64_t freeBytes = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
+		if (bytes <= freeBytes)
+			return false;
+		char text[200];
+		std::snprintf(text, sizeof(text), "video memory (VRAM) refused it: it needs %.1f MB, %.1f MB of the budget are free",
+			static_cast<double>(bytes) / 1048576.0, static_cast<double>(freeBytes) / 1048576.0);
+		why = text;
+		return true;
+	}
+
+	void Producer::CloseCameraSession(bool drain)
+	{
+		if (!cameraEngine && !camFlowTex[0] && !camFlowTex[1] && !camCostTex[0] && !camCostTex[1])
+		{
+			camHintSequence = UINT64_MAX;
+			return;
+		}
+		if (drain && context)
+			DrainStagingSets(false);   // in-flight sets already hold their camera copies; only the engine and its textures go
+		cameraEngine.reset();   // the session leaves Sessions (Camera) here
+		for (int i = 0; i < 2; ++i)
+		{
+			camFlowTex[i].Release();
+			camCostTex[i].Release();
+		}
+		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
+		camHintSequence = UINT64_MAX;
+	}
+
+	// Worker thread, once per job / request before its pair is submitted. True = the camera session is open for this size.
+	bool Producer::EnsureCameraSession(int halfW, int halfH)
+	{
+		if (!CameraConsumes())
+		{
+			CloseCameraSession(true);
+			return false;
+		}
+		const bool open = cameraEngine && cameraEngine->IsOpen();
+		if (open && CameraSession() != CameraSessionState::Failed && cameraTriedW == halfW && cameraTriedH == halfH)
+			return true;
+		if (open || camFlowTex[0])
+			CloseCameraSession(true);   // failed while open, or a new engine size (the size change is a retry point)
+		const bool failed = CameraSession() == CameraSessionState::Failed;
+		std::string forcedWhy;
+		const bool forced = ForcedCameraFailure(forcedWhy);
+		if (failed && (forced || (cameraTriedW == halfW && cameraTriedH == halfH)))
+			return false;   // not retried per frame (Producer.h retry policy)
+		cameraTriedW = halfW;
+		cameraTriedH = halfH;
+		if (forced)
+		{
+			FailCameraSession(forcedWhy);
+			return false;
+		}
+		// Bytes this session holds in video memory: its forward / backward flow and cost textures. NvOpticalFlow::RingBytes (MV7) is the
+		// producer-sized function: two sets of (input + flow + cost); the camera session shares the producer's two input textures
+		// (they are the producer's own, counted under its user), so its own bytes are RingBytes less the two input planes.
+		const uint64_t ringBytes = NvOpticalFlow::RingBytes(halfW, halfH, false, false);
+		const uint64_t inputBytes = 2ull * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH);
+		const uint64_t bytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
+		std::string why;
+		if (CameraVramRefused(bytes, why))
+		{
+			FailCameraSession(why);
+			return false;
+		}
+		const int gw = (halfW + 3) / 4, gh = (halfH + 3) / 4;
+		bool outOfMemory = false;
+		auto make = [&](DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = static_cast<UINT>(gw); desc.Height = static_cast<UINT>(gh);
+			desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format; desc.SampleDesc.Count = 1;
+			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+			const HRESULT hr = device->CreateTexture2D(&desc, nullptr, &tex);
+			if (hr == E_OUTOFMEMORY)
+				outOfMemory = true;
+			return SUCCEEDED(hr);
+		};
+		bool made = true;
+		for (int i = 0; i < 2 && made; ++i)
+			made = make(NvOpticalFlow::Engine::FlowFormat(), false, camFlowTex[i]) && make(NvOpticalFlow::Engine::CostFormat(), false, camCostTex[i]);
+		for (int k = 0; k < kStagingSets && made; ++k)
+			for (int i = 0; i < 2 && made; ++i)
+			{
+				if (!stagingSets[k].camFlowRead[i])
+					made = make(NvOpticalFlow::Engine::FlowFormat(), true, stagingSets[k].camFlowRead[i]);
+				if (made && !stagingSets[k].camCostRead[i])
+					made = make(NvOpticalFlow::Engine::CostFormat(), true, stagingSets[k].camCostRead[i]);
+			}
+		if (!made)
+		{
+			CloseCameraSession(false);
+			FailCameraSession(outOfMemory ? "video memory (VRAM) refused it: cannot create its textures" : "cannot create its textures");
+			return false;
+		}
+		cameraEngine = std::make_unique<NvOpticalFlow::Engine>();
+		if (!cameraEngine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Camera))
+		{
+			const std::string why2 = cameraEngine->LastError();
+			cameraEngine.reset();
+			CloseCameraSession(false);
+			FailCameraSession("a second optical-flow session could not open: " + why2);
+			return false;
+		}
+		// MV7: its textures are VRAM the governor counts: its own user, T1, sheddable (below the producer's fixed T0 user).
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
+		VpSkeleton::VramUsers::Instance().DeclareSheddable(this, VpSkeleton::kUserNvofCamera, bytes, VpSkeleton::Tier::T1);
+		camHintSequence = UINT64_MAX;
+		SetCameraSessionState(CameraSessionState::Open, std::string());
+		DebugLog::Log("Motion ahead: the camera fit's own optical-flow session is open (%dx%d, unhinted unless the camera hints setting is on)", halfW, halfH);
+		return true;
 	}
 
 	bool Producer::Start(ID3D11Device* renderDevice, NvOpticalFlow::Preset presetIn)
@@ -281,6 +543,9 @@ namespace MotionAhead
 		stoppingAtomic.store(false, std::memory_order_release);
 		jobs.clear();
 		requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b (Stop answered them already; never a broken promise)
+		FailLongPairsLocked("the producer was restarted");
+		longPairHintsWanted = false;
+		longPairHintsWhy.clear();
 		testEngine.reset();
 		havePrevious = false;
 		testPrevLuma.clear();
@@ -292,6 +557,8 @@ namespace MotionAhead
 		requestRunning = requestOwnsGeneration = false;
 		lastJobMs = 0;
 		adoptOverWalk = requestResetHints = false;
+		cpuOnlyForTest.store(false, std::memory_order_release);
+		RestartCameraSessionState();   // P-NVOF-SPLIT retry point (c): a (re)started producer tries the camera session again
 		recovery = ProducerRecovery();
 		stopError.clear();
 		slot->Clear();   // a fresh producer starts from an empty P2 slot (the pairs of an older one are not its own)
@@ -308,6 +575,7 @@ namespace MotionAhead
 				error = why;
 				running = false;
 				requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: never a broken promise
+				FailLongPairsLocked("the producer's device could not be created");
 				return;
 			}
 			Worker();
@@ -490,6 +758,18 @@ namespace MotionAhead
 		computeStampFn = std::move(fn);
 	}
 
+	void Producer::SetComputeEpochSource(ComputeEpochFn fn)
+	{
+		std::lock_guard<std::mutex> lock(computeStampMutex);
+		computeEpochFn = std::move(fn);
+	}
+
+	uint64_t Producer::CaptureComputeEpoch() const
+	{
+		std::lock_guard<std::mutex> lock(computeStampMutex);
+		return computeEpochFn ? computeEpochFn() : 0;
+	}
+
 	bool Producer::CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const
 	{
 		// B6 M-2: hold computeStampMutex across the lock-free callback (mirroring P2Slot::observerMutex_)
@@ -569,8 +849,11 @@ namespace MotionAhead
 				const bool entryIgnoreGen = entry.ignoreGeneration;
 				const bool general = item.generalRates;
 				const bool hinted = item.hinted;
+				const bool cameraRan = item.cameraRan, cameraHinted = item.cameraHinted;
+				const double cameraMs = item.cameraMs;
 				const bool hasComputeStamp = item.hasComputeStamp;
 				const VpIndicator::Stamp computeStamp = item.computeStamp;
+				const uint64_t computeEpoch = item.computeEpoch;
 				const auto submitTime = item.submitTime;
 				const StageSample baseStage = item.stage;
 				const std::thread::id submitter = std::this_thread::get_id();
@@ -579,7 +862,8 @@ namespace MotionAhead
 					backQueue.ReleaseExternalBusy();
 				});
 				r6ExtrasWorker.Submit([this, flow, fromSeq, toSeq, gen, entryGen, entryEpoch, entryIgnoreGen,
-						general, hinted, hasComputeStamp, computeStamp, submitTime, baseStage, submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
+						general, hinted, cameraRan, cameraHinted, cameraMs, hasComputeStamp, computeStamp, computeEpoch, submitTime, baseStage,
+						submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
 					(void)externalBusyToken;
 					if (!backQueue.IsLive(entryGen, entryEpoch, entryIgnoreGen))
 						return;
@@ -592,13 +876,18 @@ namespace MotionAhead
 					const double voteMs = std::chrono::duration<double, std::milli>(extrasStart - voteStart).count();
 					const double flowExtrasMs = std::chrono::duration<double, std::milli>(extrasEnd - extrasStart).count();
 					const double combinedExtrasMs = voteMs + flowExtrasMs;
+					if (flow->camera)   // P-NVOF-SPLIT: the camera stream's own extras, after the shared timing is taken (its accounting is unchanged)
+					{
+						FlowGlobals(*flow->camera, general);
+						FlowExtras(*flow->camera);
+					}
 					if (!backQueue.IsLive(entryGen, entryEpoch, entryIgnoreGen))
 						return;
 					if (std::this_thread::get_id() != submitter)
 						r6AsyncPublished.fetch_add(1, std::memory_order_release);
 					if (publishGate.Accept(gen, fromSeq, toSeq))
 					{
-						slot->Publish(fromSeq, toSeq, gen, flow, hasComputeStamp, computeStamp);   // P2: ordered publish
+						slot->Publish(fromSeq, toSeq, gen, flow, hasComputeStamp, computeStamp, computeEpoch);   // P2: ordered publish
 						const auto published = std::chrono::steady_clock::now();
 						StageSample stage = baseStage;
 						stage.voteMs = voteMs;
@@ -611,6 +900,13 @@ namespace MotionAhead
 						++stats.pairs;
 						if (hinted)
 							++stats.hintedPairs;
+						if (cameraRan)
+						{
+							++stats.cameraPairs;
+							stats.cameraPairMsSum += cameraMs;
+						}
+						if (cameraHinted)
+							++stats.cameraHintedPairs;
 						stats.extrasMs = combinedExtrasMs;
 						stats.lastPairMs = stage.serviceMs;
 						stats.pairMsSum += stats.lastPairMs;
@@ -632,6 +928,11 @@ namespace MotionAhead
 			const double voteMs = std::chrono::duration<double, std::milli>(extrasStart - voteStart).count();
 			const double flowExtrasMs = std::chrono::duration<double, std::milli>(extrasEnd - extrasStart).count();
 			const double combinedExtrasMs = voteMs + flowExtrasMs;
+			if (item.flow->camera)   // P-NVOF-SPLIT: the camera stream's own extras, after the shared timing is taken (its accounting is unchanged)
+			{
+				RunFlowGlobalsParallel(*item.flow->camera, item.generalRates);
+				FlowExtras(*item.flow->camera);
+			}
 
 			if (!backQueue.IsLive(entry.generation, entry.epoch, entry.ignoreGeneration))
 			{
@@ -650,7 +951,7 @@ namespace MotionAhead
 			{
 				if (publishGate.Accept(item.generation, item.fromSeq, item.toSeq))
 				{
-					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp);   // P2: ordered publish
+					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp, item.computeEpoch);   // P2: ordered publish
 					const auto published = std::chrono::steady_clock::now();
 					item.stage.voteMs = voteMs;
 					item.stage.extrasMs = flowExtrasMs;
@@ -662,6 +963,13 @@ namespace MotionAhead
 					++stats.pairs;
 					if (item.hinted)
 						++stats.hintedPairs;
+					if (item.cameraRan)
+					{
+						++stats.cameraPairs;
+						stats.cameraPairMsSum += item.cameraMs;
+					}
+					if (item.cameraHinted)
+						++stats.cameraHintedPairs;
 					stats.extrasMs = combinedExtrasMs;
 					stats.lastPairMs = item.stage.serviceMs;
 					stats.pairMsSum += stats.lastPairMs;
@@ -675,12 +983,20 @@ namespace MotionAhead
 				// publish directly into P2 (slot->Publish enforces generation == current && to > from)
 				// without advancing the walk's OrderedPublishGate::lastTo_ watermark.
 				if (item.publishToSlot && !item.forceOffChain)
-					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp);
+					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp, item.computeEpoch);
 				engineReady = true;
-				if (item.hinted)
+				if (item.hinted || item.cameraRan)
 				{
 					std::lock_guard<std::mutex> lock(mutex);
-					++stats.hintedPairs;
+					if (item.hinted)
+						++stats.hintedPairs;
+					if (item.cameraRan)
+					{
+						++stats.cameraPairs;
+						stats.cameraPairMsSum += item.cameraMs;
+					}
+					if (item.cameraHinted)
+						++stats.cameraHintedPairs;
 				}
 				OnDemand::PairResult res;
 				res.status = OnDemand::Status::Ready;
@@ -724,6 +1040,7 @@ namespace MotionAhead
 		}
 		stagingRing.UnbindEngineThread();
 		stagingRing.Clear();
+		CloseCameraSession(false);   // P-NVOF-SPLIT: the camera session goes with the engine (its state stays: the next pair reopens it)
 		engine.reset();
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofProducer);   // MV7: the ring textures go with the engine
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofProducer, false);
@@ -737,6 +1054,8 @@ namespace MotionAhead
 			{
 				stagingSets[k].flowRead[i].Release();
 				stagingSets[k].costRead[i].Release();
+				stagingSets[k].camFlowRead[i].Release();
+				stagingSets[k].camCostRead[i].Release();
 			}
 			stagingSets[k].eventQuery.Release();
 		}
@@ -744,6 +1063,7 @@ namespace MotionAhead
 			lumaTex[i].Release();
 		lumaRing.Clear();
 		ReleaseRequestTextures();   // W2-C5b
+		ReleaseLongPairTextures();   // CFA-4
 		sizeW = sizeH = 0;
 		havePrevious = false;
 		hintSequence = UINT64_MAX;
@@ -775,6 +1095,7 @@ namespace MotionAhead
 			stoppingAtomic.store(true, std::memory_order_release);
 			jobs.clear();
 			requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: every waiting request answered
+			FailLongPairsLocked("the producer is stopping");
 		}
 		backQueue.Close();   // wake BACK and unblock any Push on ENGINE before joining
 		wake.notify_all();
@@ -803,7 +1124,7 @@ namespace MotionAhead
 		return stats;
 	}
 
-	void Producer::Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore)
+	void Producer::Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore, int framesAhead)
 	{
 		if (!running.load(std::memory_order_acquire)) return;
 		{
@@ -825,7 +1146,7 @@ namespace MotionAhead
 			const int lead = pendingLead.load(std::memory_order_acquire);
 			const int depth = pendingDepth.load(std::memory_order_acquire);
 			const int activeLead = lead > 0 ? lead : depth;
-			const auto deadline = DeadlineFor(submitNow, activeLead, sourcePeriodMs.load(std::memory_order_acquire));
+			const auto deadline = DeadlineForFrame(submitNow, activeLead, framesAhead, sourcePeriodMs.load(std::memory_order_acquire));
 			jobs.push_back(Job{ sequence, generation, luma, breakBefore, submitNow, deadline });
 		}
 		lastSubmitted.store(sequence, std::memory_order_release);
@@ -852,6 +1173,7 @@ namespace MotionAhead
 		engineReady = false;
 		jobs.clear();
 		requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b
+		FailLongPairsLocked("the producer stopped (three failed jobs in a row)");
 		stopError = error.empty() ? std::string("three failed jobs in a row") : error;
 		for (;;)
 		{
@@ -882,6 +1204,7 @@ namespace MotionAhead
 		}
 		jobs.clear();
 		requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b
+		FailLongPairsLocked("the producer restarted");
 		consecutiveFailures = 0;
 		recovery.OnRestarted(NowMs());
 		error.clear();   // the next stop names its own failure
@@ -921,12 +1244,13 @@ namespace MotionAhead
 
 			Job job;
 			OnDemand::Pending request;   // W2-C5b: an on-demand request, taken after the waiting look-ahead (core) jobs
+			std::shared_ptr<LongPairWork> longPair;   // CFA-4: a long pair, taken only when neither a core job nor a request waits
 			bool isRequest = false;
 			bool hasWork = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
 				const bool canSubmit = testEngine || stagingRing.AcquireFree() != Pipeline::StagingRing<kStagingSets>::kNoSlot;
-				if (!stopping && !(canSubmit && (!requests.Empty() || !jobs.empty())))
+				if (!stopping && !(canSubmit && AnyWorkLocked()))
 				{
 					if (!testEngine && context && stagingRing.SubmittedCount() > 0)
 					{
@@ -955,13 +1279,13 @@ namespace MotionAhead
 						if (completed)
 							continue;
 						lock.lock();
-						if (!stopping && !(canSubmit && (!requests.Empty() || !jobs.empty())))
+						if (!stopping && !(canSubmit && AnyWorkLocked()))
 							wake.wait_for(lock, std::chrono::microseconds(500), [this, canSubmit] {
-								return stopping || (canSubmit && (!requests.Empty() || !jobs.empty()));
+								return stopping || (canSubmit && AnyWorkLocked());
 							});
 						continue;
 					}
-					wake.wait(lock, [this] { return stopping || !requests.Empty() || !jobs.empty(); });
+					wake.wait(lock, [this] { return stopping || AnyWorkLocked(); });
 				}
 				if (stopping) return;
 				if (!canSubmit)
@@ -970,10 +1294,24 @@ namespace MotionAhead
 				ProducerJobs::Queues queues;
 				queues.corePairs = jobs.size();
 				queues.onDemand = requests.Size();
+				queues.longPairs = longPairQueue.size();
 				const ProducerJobs::Choice choice = ProducerJobs::NextJob(queues);
 				if (!choice.any)
 					continue;   // woken with nothing to do: never touch an empty queue
-				if (choice.cls == ProducerJobs::JobClass::OnDemand)
+				if (choice.longPairDeferred)
+					for (const std::shared_ptr<LongPairWork>& waiting : longPairQueue)
+						if (!waiting->deferredCounted)
+						{
+							waiting->deferredCounted = true;   // once per long pair, however many core pairs pass it
+							++stats.longPairsDeferred;
+						}
+				if (choice.cls == ProducerJobs::JobClass::LongPair)
+				{
+					longPair = std::move(longPairQueue.front());
+					longPairQueue.pop_front();
+					hasWork = true;
+				}
+				else if (choice.cls == ProducerJobs::JobClass::OnDemand)
 				{
 					isRequest = requests.Pop(request);
 					requestRunning = isRequest;
@@ -996,8 +1334,14 @@ namespace MotionAhead
 			// Three failures IN A ROW stop the producer (audit 2026-10-16: three over a whole session did).
 			bool ok = false;
 			bool engineRan = true;   // W2-C5b: a request or job skipped without engine work leaves the failure count alone
-			try { ok = isRequest ? ProcessRequest(request, engineRan) : testEngine ? ProcessJobForTest(job) : Process(job, engineRan); }
+			try
+			{
+				ok = longPair ? ProcessLongPair(longPair) : isRequest ? ProcessRequest(request, engineRan) :
+					testEngine ? ProcessJobForTest(job) : Process(job, engineRan);
+			}
 			catch (...) { ok = false; }
+			if (longPair)
+				FinishLongPair(*longPair, false, "the producer's long-pair run failed unexpectedly", false);   // no-op once answered
 			if (isRequest && request.state && !request.state->fulfilled.load(std::memory_order_acquire))
 			{
 				OnDemand::PairResult failed;   // an exception before the answer: never a broken promise
@@ -1019,13 +1363,14 @@ namespace MotionAhead
 
 	bool Producer::EnsureSize(int halfW, int halfH)
 	{
-		if (halfW == sizeW && halfH == sizeH && engine && engine->IsOpen()) return true;
+		if (halfW == sizeW && halfH == sizeH && engine && engine->IsOpen() && engine->ExternalHints() == longPairHintsWanted) return true;
 		// Drain all in-flight staging sets and wait for BACK before destroying the old staging textures.
 		if (!DrainStagingSets(false))
 			return false;
 		backQueue.WaitIdle();
 		FlushR6ExtrasIfStarted();
 		stagingRing.Clear();
+		CloseCameraSession(false);   // P-NVOF-SPLIT: the staging sets are drained above; the camera session reopens at the new size (retry point b)
 		engine.reset();
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofProducer);   // MV7: re-declared below for the new size
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofProducer, true);
@@ -1039,6 +1384,8 @@ namespace MotionAhead
 			{
 				stagingSets[k].flowRead[i].Release();
 				stagingSets[k].costRead[i].Release();
+				stagingSets[k].camFlowRead[i].Release();
+				stagingSets[k].camCostRead[i].Release();
 			}
 			stagingSets[k].eventQuery.Release();
 			ReleaseStagingSetMeta(k);
@@ -1062,7 +1409,10 @@ namespace MotionAhead
 		auto make = [&](int tw, int th, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = static_cast<UINT>(tw); desc.Height = static_cast<UINT>(th);
-			desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format; desc.SampleDesc.Count = 1;
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = format;
+			desc.SampleDesc.Count = 1;
 			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
 			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
 			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
@@ -1086,8 +1436,24 @@ namespace MotionAhead
 			if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)))
 				return fail("cannot create its event query");
 		}
-		engine = std::make_unique<NvOpticalFlow::Engine>();
-		if (!engine->Open(device, context, halfW, halfH, preset, true))
+		// CFA-4: with external hints only once a long pair asked for them (longPairHintsWanted); a driver that refuses them keeps the plain
+		// session (the long pair then declines with the reason, visibly) and the producer is not failed for an optional feature.
+		bool opened = false;
+		for (int attempt = 0; attempt < 2 && !opened; ++attempt)
+		{
+			engine = std::make_unique<NvOpticalFlow::Engine>();
+			opened = engine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Engine, longPairHintsWanted);
+			if (opened || !longPairHintsWanted)
+				break;
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				longPairHintsWhy = engine->LastError();
+			}
+			DebugLog::Log("Motion ahead: the session could not open with external hints for the long pair (%s); it opens without",
+				longPairHintsWhy.c_str());
+			longPairHintsWanted = false;
+		}
+		if (!opened)
 			return fail(engine->LastError());
 		sizeW = halfW;
 		sizeH = halfH;
@@ -1119,6 +1485,8 @@ namespace MotionAhead
 		const double lumaMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 		if (!EnsureSize(halfW, halfH)) return false;
 		ReleaseStaleRequestTextures(halfW, halfH);   // W2-C5b
+		// P-NVOF-SPLIT: the camera fit's own session, only while it consumes pairs (no work at all otherwise).
+		const bool cameraOpen = EnsureCameraSession(halfW, halfH);
 		// A new continuity generation clears the P2 slot and the chain.
 		requestOwnsGeneration = false;
 		if (slot->Generation() != job.generation)
@@ -1155,7 +1523,7 @@ namespace MotionAhead
 		// R3 / S10J B-4: this frame's P1-derived 8-bit engine luma is kept (one shared plane per frame, declared on kP2VectorPair in
 		// core/Products.h AddTerm(p2, 1, 1)) only while the camera fit consumes the pair stream; the next pair reuses it as `lumaFrom`. No copy otherwise.
 		std::shared_ptr<const std::vector<uint8_t>> currentLuma; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
-		if (CameraConsumes())
+		if (cameraOpen)   // P-NVOF-SPLIT: kept for the camera stream's pair only while its own session is open
 			currentLuma = std::make_shared<const std::vector<uint8_t>>(lumaBuffer); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		// Slice 16 D1 (refs/105 s3.4): if this core job is already past its deadline (frame already shown),
 		// skip the NVOF pair run (counted `late`), keep its luma in the ring so (N, N+1) survives, and reset
@@ -1166,6 +1534,7 @@ namespace MotionAhead
 		if (pastDeadline)
 		{
 			hintSequence = UINT64_MAX;
+			camHintSequence = UINT64_MAX;
 			std::lock_guard<std::mutex> lock(mutex);
 			UpdateBehindLocked(true, 0.0);
 		}
@@ -1175,19 +1544,26 @@ namespace MotionAhead
 			// The temporal hints only when the engine's last pair ended at this pair's first frame
 			// (audit 2026-10-16: they carried across seeks, dropped jobs and size skips).
 			// Camfix R1: and only while the temporal hints are on (SetTemporalHints / SetTemporalHintsForTest; camera default off).
-			const bool continuous = HintsApply(hintSequence == previousSequence && hintGeneration == job.generation);
+			// P-NVOF-SPLIT: the SHARED stream's decision, never touched by the camera fit; the camera stream decides on its own chain.
+			const bool continuous = HintsApply(PairStream::Shared, hintSequence == previousSequence && hintGeneration == job.generation);
+			const bool cameraContinuous = cameraOpen &&
+				HintsApply(PairStream::Camera, camHintSequence == previousSequence && camHintGeneration == job.generation);
 			hintSequence = UINT64_MAX;
+			camHintSequence = UINT64_MAX;
 			VpIndicator::Stamp computeStamp{};
 			const bool hasComputeStamp = CaptureComputeStamp(job.sequence, computeStamp);
-			bool ran = false;
+			const uint64_t computeEpoch = CaptureComputeEpoch();
+			bool ran = false, cameraRan = false;
 			int setIdx = Pipeline::StagingRing<kStagingSets>::kNoSlot;
-			ok = SubmitPairAsync(lumaTex[prev], lumaTex[texIndex], halfW, halfH, continuous, job.sequence, ran, setIdx);
+			ok = SubmitPairAsync(lumaTex[prev], lumaTex[texIndex], halfW, halfH, continuous, cameraContinuous, job.sequence, ran, cameraRan, setIdx);
 			engineRan = ran;
 			if (ran)
 			{
 				hintSequence = job.sequence;
 				hintGeneration = job.generation;
 			}
+			if (cameraRan)
+				NoteCameraRan(job.sequence, job.generation);
 			if (ok && setIdx != Pipeline::StagingRing<kStagingSets>::kNoSlot)
 			{
 				StagingSet& s = stagingSets[setIdx];
@@ -1207,7 +1583,8 @@ namespace MotionAhead
 				s.hinted = continuous;
 				s.hasComputeStamp = hasComputeStamp;
 				s.computeStamp = computeStamp;
-				if (previousLuma && currentLuma && previousLuma->size() == currentLuma->size() &&
+				s.computeEpoch = computeEpoch;
+				if (s.cameraRan && previousLuma && currentLuma && previousLuma->size() == currentLuma->size() &&
 					currentLuma->size() == static_cast<size_t>(halfW) * static_cast<size_t>(halfH))
 				{
 					s.lumaFrom = previousLuma;
@@ -1260,6 +1637,14 @@ namespace MotionAhead
 				p1ReleasedCount.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
+			// MOA-1 (one computation per shared unit): a bound P1 reader whose product is not available (Unread) still has the
+			// lane making this frame's P1, so the pair is skipped, counted and shown, never decoded privately a second time.
+			// A tap-depth refusal (None) and no bound source keep the own decode: the lane product is not this unit's.
+			if (how == VpSkeleton::P1ReadKind::Unread)
+			{
+				p1MissSkippedCount.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			if (stoppingAtomic.load(std::memory_order_acquire))
 				return false;
 			if (!VpLaneProducts::ComputeEngine8Half(luma, buffer, halfW, halfH, &frontPool))
@@ -1297,8 +1682,11 @@ namespace MotionAhead
 		s.fromSeq = s.toSeq = s.generation = s.epoch = 0;
 		s.isRequest = s.publishToSlot = s.forceOffChain = false;
 		s.hinted = false;
+		s.cameraRan = s.cameraHinted = false;
+		s.cameraSubmitTime = std::chrono::steady_clock::time_point{};
 		s.hasComputeStamp = false;
 		s.computeStamp = VpIndicator::Stamp{};
+		s.computeEpoch = 0;
 		s.lumaFrom.reset();
 		s.lumaTo.reset();
 		s.queueWaitMs = s.lumaMs = s.requestQueuedMs = 0.0;
@@ -1320,10 +1708,11 @@ namespace MotionAhead
 		}
 	}
 
-	bool Producer::SubmitPairAsync(ID3D11Texture2D* a, ID3D11Texture2D* b, int halfW, int halfH, bool continuous, uint64_t timedSequence,
-		bool& ran, int& outSetIndex)
+	bool Producer::SubmitPairAsync(ID3D11Texture2D* a, ID3D11Texture2D* b, int halfW, int halfH, bool continuous, bool cameraContinuous,
+		uint64_t timedSequence, bool& ran, bool& cameraRan, int& outSetIndex)
 	{
 		ran = false;
+		cameraRan = false;
 		outSetIndex = Pipeline::StagingRing<kStagingSets>::kNoSlot;
 		stagingRing.AssertEngineThread();
 		VPV_COMPUTE_ONCE_AT("nvof.pair", timedSequence, 0);
@@ -1352,6 +1741,27 @@ namespace MotionAhead
 			context->CopyResource(s.flowRead[i], flowTex[i]);
 			context->CopyResource(s.costRead[i], costTex[i]);
 		}
+		// P-NVOF-SPLIT: the camera fit's own session runs the SAME two textures after the shared run (serial on this thread; the shared
+		// run, its deadlines and its late accounting are already settled). A camera failure is the camera's: shown (Failed), the
+		// shared pair above is unaffected and still published.
+		if (cameraEngine && cameraEngine->IsOpen() && CameraSession() != CameraSessionState::Failed)
+		{
+			const auto cameraStart = std::chrono::steady_clock::now();
+			if (cameraEngine->Run(a, b, camFlowTex[0], camFlowTex[1], camCostTex[0], camCostTex[1], nullptr, cameraContinuous))
+			{
+				for (int i = 0; i < 2; ++i)
+				{
+					context->CopyResource(s.camFlowRead[i], camFlowTex[i]);
+					context->CopyResource(s.camCostRead[i], camCostTex[i]);
+				}
+				cameraRan = true;
+				s.cameraSubmitTime = cameraStart;
+				s.cameraRan = true;
+				s.cameraHinted = cameraContinuous;
+			}
+			else
+				FailCameraSession("the camera session's pair failed: " + cameraEngine->LastError());
+		}
 		context->End(s.eventQuery);
 		context->Flush();
 		outSetIndex = setIdx;
@@ -1370,36 +1780,57 @@ namespace MotionAhead
 		flow->halfH = s.halfH;
 		flow->gridW = (s.halfW + 3) / 4;
 		flow->gridH = (s.halfH + 3) / 4;
-		const size_t cells = static_cast<size_t>(flow->gridW) * flow->gridH;
-		for (int i = 0; i < 2; ++i)
+		// Reads one stream's staging copies (flow, cost; forward then backward) into `f`; false (error set) on a map failure.
+		auto readStream = [&](Flow& f, CComPtr<ID3D11Texture2D>* flowRead, CComPtr<ID3D11Texture2D>* costRead) {
+			const size_t cells = static_cast<size_t>(f.gridW) * f.gridH;
+			for (int i = 0; i < 2; ++i)
+			{
+				std::vector<int16_t>& vectors = i == 0 ? f.forward : f.backward;
+				std::vector<uint8_t>& costs = i == 0 ? f.forwardCost : f.backwardCost;
+				vectors.resize(cells * 2);
+				costs.resize(cells);
+				D3D11_MAPPED_SUBRESOURCE map{};
+				if (FAILED(context->Map(flowRead[i], 0, D3D11_MAP_READ, 0, &map)))
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					error = "staging flow map failed";
+					return false;
+				}
+				for (int y = 0; y < f.gridH; ++y)
+					std::memcpy(&vectors[static_cast<size_t>(y) * f.gridW * 2],
+						static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
+						static_cast<size_t>(f.gridW) * 4);
+				context->Unmap(flowRead[i], 0);
+				if (FAILED(context->Map(costRead[i], 0, D3D11_MAP_READ, 0, &map)))
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					error = "staging cost map failed";
+					return false;
+				}
+				for (int y = 0; y < f.gridH; ++y)
+					std::memcpy(&costs[static_cast<size_t>(y) * f.gridW],
+						static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
+						static_cast<size_t>(f.gridW));
+				context->Unmap(costRead[i], 0);
+			}
+			return true;
+		};
+		if (!readStream(*flow, s.flowRead, s.costRead))
+			return false;
+		// P-NVOF-SPLIT: the camera stream's readback rides the same pair. Its failure is the camera's (shown), never the shared pair's.
+		std::shared_ptr<Flow> cameraFlow;
+		if (s.cameraRan)
 		{
-			std::vector<int16_t>& vectors = i == 0 ? flow->forward : flow->backward;
-			std::vector<uint8_t>& costs = i == 0 ? flow->forwardCost : flow->backwardCost;
-			vectors.resize(cells * 2);
-			costs.resize(cells);
-			D3D11_MAPPED_SUBRESOURCE map{};
-			if (FAILED(context->Map(s.flowRead[i], 0, D3D11_MAP_READ, 0, &map)))
+			cameraFlow = std::make_shared<Flow>();
+			cameraFlow->halfW = flow->halfW;
+			cameraFlow->halfH = flow->halfH;
+			cameraFlow->gridW = flow->gridW;
+			cameraFlow->gridH = flow->gridH;
+			if (!readStream(*cameraFlow, s.camFlowRead, s.camCostRead))
 			{
-				std::lock_guard<std::mutex> lock(mutex);
-				error = "staging flow map failed";
-				return false;
+				cameraFlow.reset();
+				FailCameraSession("the camera session's readback failed");
 			}
-			for (int y = 0; y < flow->gridH; ++y)
-				std::memcpy(&vectors[static_cast<size_t>(y) * flow->gridW * 2],
-					static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
-					static_cast<size_t>(flow->gridW) * 4);
-			context->Unmap(s.flowRead[i], 0);
-			if (FAILED(context->Map(s.costRead[i], 0, D3D11_MAP_READ, 0, &map)))
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				error = "staging cost map failed";
-				return false;
-			}
-			for (int y = 0; y < flow->gridH; ++y)
-				std::memcpy(&costs[static_cast<size_t>(y) * flow->gridW],
-					static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
-					static_cast<size_t>(flow->gridW));
-			context->Unmap(s.costRead[i], 0);
 		}
 		const double mapMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mapStart).count();
 
@@ -1410,9 +1841,24 @@ namespace MotionAhead
 				static_cast<uint64_t>(engineMs * 1e6 + 0.5));
 
 		BackItem item;
-		// S10J B-4: shared P1-derived engine-luma planes declared on kP2VectorPair (core/Products.h); null while camera is off.
-		flow->lumaFrom = std::move(s.lumaFrom);
-		flow->lumaTo = std::move(s.lumaTo);
+		// S10J B-4: shared P1-derived engine-luma planes declared on kP2VectorPair (core/Products.h); null while camera is off. P-NVOF-SPLIT:
+		// they belong to the camera stream's pair (the one the camera fit reads), so they ride Flow::camera, never the shared Flow.
+		if (cameraFlow)
+		{
+			cameraFlow->lumaFrom = std::move(s.lumaFrom);
+			cameraFlow->lumaTo = std::move(s.lumaTo);
+		}
+		else
+		{
+			s.lumaFrom.reset();
+			s.lumaTo.reset();
+		}
+		item.cameraRan = cameraFlow != nullptr;
+		// The camera stream's own cost, timed like the shared engineMs (wall, submit -> readback mapped): from the camera run's submit.
+		item.cameraMs = cameraFlow ? (std::max)(0.0,
+			std::chrono::duration<double, std::milli>(mapStart - s.cameraSubmitTime).count()) : 0.0;
+		item.cameraHinted = cameraFlow != nullptr && s.cameraHinted;
+		flow->camera = std::move(cameraFlow);
 		item.flow = std::move(flow);
 		item.fromSeq = s.fromSeq;
 		item.toSeq = s.toSeq;
@@ -1425,6 +1871,7 @@ namespace MotionAhead
 		item.hinted = s.hinted;
 		item.hasComputeStamp = s.hasComputeStamp;
 		item.computeStamp = s.computeStamp;
+		item.computeEpoch = s.computeEpoch;
 		item.submitTime = s.submitTime;
 		item.workStartTime = s.workStartTime;
 		item.stage.queueWaitMs = s.queueWaitMs;
@@ -1588,7 +2035,10 @@ namespace MotionAhead
 		ReleaseRequestTextures();
 		D3D11_TEXTURE2D_DESC desc{};
 		desc.Width = static_cast<UINT>(w); desc.Height = static_cast<UINT>(h);
-		desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = NvOpticalFlow::Engine::InputFormat(); desc.SampleDesc.Count = 1;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = NvOpticalFlow::Engine::InputFormat();
+		desc.SampleDesc.Count = 1;
 		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;   // as the chain's luma textures
 		for (int i = 0; i < 2; ++i)
@@ -1659,6 +2109,7 @@ namespace MotionAhead
 		s.p1Reads = p1ReadCount.load(std::memory_order_relaxed);
 		s.p1OwnReads = p1OwnReadCount.load(std::memory_order_relaxed);
 		s.p1Released = p1ReleasedCount.load(std::memory_order_relaxed);
+		s.p1MissSkipped = p1MissSkippedCount.load(std::memory_order_relaxed);
 		return s;
 	}
 
@@ -1750,6 +2201,7 @@ namespace MotionAhead
 			}
 			ReleaseStaleRequestTextures(w, h);
 		}
+		const bool cameraOpen = !testEngine && EnsureCameraSession(w, h);   // P-NVOF-SPLIT: the camera stream runs on-demand pairs too
 		engineRan = true;
 		// A newer generation with no walk clears the P2 slot and the chain, exactly as for a job.
 		if (rq.generation > slotGeneration && !forceOffChain)
@@ -1789,6 +2241,7 @@ namespace MotionAhead
 		{
 			VpIndicator::Stamp reqStamp{};
 			const bool hasReqStamp = CaptureComputeStamp(rq.to, reqStamp);
+			const uint64_t reqEpoch = CaptureComputeEpoch();
 			flow = std::make_shared<Flow>();
 			ok = testEngine->request ? testEngine->request(rq, mode, *flow) : true;
 			ran = ok;
@@ -1824,7 +2277,7 @@ namespace MotionAhead
 				FlushR6ExtrasIfStarted();
 				// On-demand requests publish without advancing the sequential walk's OrderedPublishGate::lastTo_
 				// watermark; slot->Publish enforces generation match and to > from atomically.
-				slot->Publish(rq.from, rq.to, rq.generation, flow, hasReqStamp, reqStamp);
+				slot->Publish(rq.from, rq.to, rq.generation, flow, hasReqStamp, reqStamp, reqEpoch);
 			}
 			engineReady = true;
 			result.flow = flow;
@@ -1907,18 +2360,26 @@ namespace MotionAhead
 		}
 		// The temporal hints only for an adjacent Chain pair right after the engine's last pair ended at `from`.
 		// Camfix R1: through HintsApply like the scheduled path, so the displayed hints state is the real one.
-		const bool continuous = HintsApply(mode == Mode::Chain && rq.Adjacent() && hintSequence == rq.from && hintGeneration == rq.generation);
+		const bool continuous = HintsApply(PairStream::Shared,
+			mode == Mode::Chain && rq.Adjacent() && hintSequence == rq.from && hintGeneration == rq.generation);
+		const bool cameraContinuous = cameraOpen &&
+			HintsApply(PairStream::Camera, mode == Mode::Chain && rq.Adjacent() && camHintSequence == rq.from && camHintGeneration == rq.generation);
+		camHintSequence = UINT64_MAX;
 		hintSequence = UINT64_MAX;   // any run here moves the engine's internal hint state
 		requestResetHints = true;    // a walk pair that would have used them runs without (counted in NoteWalkJob)
 		VpIndicator::Stamp reqStamp{};
 		const bool hasReqStamp = CaptureComputeStamp(rq.to, reqStamp);
+		const uint64_t reqEpoch = CaptureComputeEpoch();
 		int setIdx = Pipeline::StagingRing<kStagingSets>::kNoSlot;
-		ok = SubmitPairAsync(texFrom, texTo, w, h, continuous, rq.to, ran, setIdx);
+		bool cameraRan = false;
+		ok = SubmitPairAsync(texFrom, texTo, w, h, continuous, cameraContinuous, rq.to, ran, cameraRan, setIdx);
 		if (ran && mode != Mode::OffChain && rq.Adjacent())
 		{
 			hintSequence = rq.to;
 			hintGeneration = rq.generation;
 		}
+		if (cameraRan && mode != Mode::OffChain && rq.Adjacent())
+			NoteCameraRan(rq.to, rq.generation);
 		// W23-NEON-H2: only advance the chain (and update previousLuma) when SubmitPairAsync succeeded;
 		// on failure clear previousLuma so the next walk pair never mixes frame N with N+2.
 		if (mode != Mode::OffChain)
@@ -1928,7 +2389,7 @@ namespace MotionAhead
 				havePrevious = true;
 				previousSequence = rq.to;
 				previousGeneration = rq.generation;
-				previousLuma = CameraConsumes() ? std::make_shared<const std::vector<uint8_t>>(lumaBuffer) : nullptr; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+				previousLuma = cameraOpen ? std::make_shared<const std::vector<uint8_t>>(lumaBuffer) : nullptr; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 			}
 			else
 			{
@@ -1965,6 +2426,7 @@ namespace MotionAhead
 		s.hinted = continuous;
 		s.hasComputeStamp = hasReqStamp;
 		s.computeStamp = reqStamp;
+		s.computeEpoch = reqEpoch;
 		s.lumaFrom.reset();
 		s.lumaTo.reset();
 		s.requestTaken = taken;
@@ -2011,6 +2473,276 @@ namespace MotionAhead
 			ReleaseRequestTextures();
 	}
 
+	// ---- CFA-4: the long pair, the worker's third job class (core pair > on-demand request > long pair; ProducerJobs.h) ----------------
+
+	bool Producer::RunNvofLongPair(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound)
+	{
+		hintBound = false;
+		auto work = std::make_shared<LongPairWork>();
+		work->job = job;
+		work->out = &out;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			if (!running.load(std::memory_order_acquire) || stopping)
+			{
+				++stats.longPairsDeclined;
+				why = "the producer's NVOF session is not running (the producer is stopped or restarting)";
+				return false;
+			}
+			if (longPairQueue.size() >= static_cast<size_t>(kMaxLongPairs))
+			{
+				++stats.longPairsDeclined;
+				why = "the producer already holds the most long pairs it queues";
+				return false;
+			}
+			longPairQueue.push_back(work);
+		}
+		wake.notify_all();
+		std::unique_lock<std::mutex> waitLock(work->m);
+		work->cv.wait(waitLock, [&work] { return work->done; });
+		why = work->why;
+		hintBound = work->hintBound;
+		return work->ok;
+	}
+
+	std::string Producer::LongPairHintsUnavailable() const
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		return longPairHintsWhy;
+	}
+
+	void Producer::FinishLongPair(LongPairWork& work, bool ok, const std::string& why, bool hintBound)
+	{
+		{
+			std::lock_guard<std::mutex> lock(work.m);
+			if (work.done)
+				return;
+			work.ok = ok;
+			work.hintBound = ok && hintBound;
+			work.why = ok ? std::string() : why;
+			work.done = true;
+		}
+		work.cv.notify_all();
+	}
+
+	size_t Producer::FailLongPairsLocked(const char* why)
+	{
+		const size_t n = longPairQueue.size();
+		for (const std::shared_ptr<LongPairWork>& work : longPairQueue)
+			FinishLongPair(*work, false, why, false);
+		longPairQueue.clear();
+		stats.longPairsDeclined += n;
+		return n;
+	}
+
+	bool Producer::ProcessLongPair(const std::shared_ptr<LongPairWork>& work)
+	{
+		std::string why;
+		bool hintBound = false;
+		const bool ok = stoppingAtomic.load(std::memory_order_acquire) ? false :
+			RunLongPairOnSession(work->job, *work->out, why, hintBound);
+		if (stoppingAtomic.load(std::memory_order_acquire) && why.empty())
+			why = "the producer is stopping";
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			if (ok)
+				++stats.longPairs;
+			else
+				++stats.longPairsDeclined;
+		}
+		FinishLongPair(*work, ok, why, hintBound);
+		return true;   // a decline is the long pair's visible answer, never an engine failure (the core pairs' failure count is untouched)
+	}
+
+	// The pair on the ONE session: its inputs go through the request textures (the off-chain pair's), its outputs through the pair
+	// ring's flow / cost textures (the readback copy of an earlier pair is already queued on the same context, so reuse is ordered).
+	bool Producer::RunLongPairOnSession(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound)
+	{
+		hintBound = false;
+		auto resetChain = [this] {
+			if (hintSequence != UINT64_MAX)
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				++stats.longPairChainResets;   // the engine's previous execute is now the long pair's: the next core pair runs unhinted
+			}
+			hintSequence = UINT64_MAX;
+			requestResetHints = true;   // counted once by the walk's next job (RequestStats::hintsLost)
+		};
+		if (testEngine)
+		{
+			if (!testEngine->longPair)
+			{
+				why = "the test engine has no long-pair seam";
+				return false;
+			}
+			resetChain();
+			return testEngine->longPair(job, out, hintBound, why);
+		}
+		if (!context || !device || !engine || !engine->IsOpen() || sizeW <= 0 || sizeH <= 0)
+		{
+			why = "the producer's NVOF session is not open yet (it opens with the first frame)";
+			return false;
+		}
+		if (job.w != sizeW || job.h != sizeH)
+		{
+			why = "the pair is " + std::to_string(job.w) + "x" + std::to_string(job.h) + ", the producer's NVOF session is " +
+				std::to_string(sizeW) + "x" + std::to_string(sizeH);
+			return false;
+		}
+		const int gridW = (job.w + 3) / 4, gridH = (job.h + 3) / 4;
+		if (job.hint && job.hint->size() != static_cast<size_t>(gridW) * static_cast<size_t>(gridH) * 2)
+		{
+			why = "the hint is not on the session's 4x4 grid";
+			return false;
+		}
+		if (job.hint && !engine->ExternalHints())
+		{
+			// The first long pair with a hint reopens the session with external hints (once; the chain breaks, counted).
+			if (!longPairHintsWanted && LongPairHintsUnavailable().empty())
+			{
+				longPairHintsWanted = true;
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					++stats.longPairReopens;
+				}
+				const int w = sizeW, h = sizeH;
+				if (!EnsureSize(w, h))
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					why = "the session could not reopen with external hints: " + error;
+					return false;
+				}
+			}
+			if (!engine || !engine->IsOpen() || !engine->ExternalHints())
+			{
+				const std::string reason = LongPairHintsUnavailable();
+				why = "external hints are not available on the producer's session" + (reason.empty() ? std::string() : ": " + reason);
+				return false;
+			}
+		}
+		if (!WaitForRequestTexFree() || !EnsureRequestTextures(job.w, job.h) || !EnsureLongPairTextures(gridW, gridH))
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			why = error.empty() ? std::string("cannot create the long pair's textures") : error;
+			return false;
+		}
+		context->UpdateSubresource(requestTex[0], 0, nullptr, job.lumaA, static_cast<UINT>(job.w), 0);
+		context->UpdateSubresource(requestTex[1], 0, nullptr, job.lumaB, static_cast<UINT>(job.w), 0);
+		ID3D11Texture2D* hintTexture = nullptr;
+		if (job.hint)
+		{
+			context->UpdateSubresource(longPairHintTex, 0, nullptr, job.hint->data(), static_cast<UINT>(gridW * 4), 0);
+			hintTexture = longPairHintTex;
+		}
+		resetChain();
+		// Independent pair (disableTemporalHints): its distance is the GOP length, the previous execute is no predictor for it.
+		if (!engine->Run(requestTex[0], requestTex[1], flowTex[0], flowTex[1], costTex[0], costTex[1], nullptr, false, hintTexture))
+		{
+			why = engine->LastError();
+			return false;
+		}
+		for (int i = 0; i < 2; ++i)
+		{
+			context->CopyResource(longPairFlowRead[i], flowTex[i]);
+			context->CopyResource(longPairCostRead[i], costTex[i]);
+		}
+		context->End(longPairEvent);
+		context->Flush();
+		const auto waitStart = std::chrono::steady_clock::now();
+		for (;;)
+		{
+			const HRESULT hr = context->GetData(longPairEvent, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (hr == S_OK)
+				break;
+			if (FAILED(hr))
+			{
+				why = "the long pair's completion query failed";
+				return false;
+			}
+			if (stoppingAtomic.load(std::memory_order_acquire) || std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(10))
+			{
+				why = stoppingAtomic.load(std::memory_order_acquire) ? "the producer is stopping" : "the long pair did not finish within 10 s";
+				return false;
+			}
+			std::this_thread::yield();
+		}
+		// Read into a local field; `out` is only set when every Map succeeded (never half-filled data).
+		VpLongPair::Field tmp;
+		tmp.gridW = gridW;
+		tmp.gridH = gridH;
+		for (int i = 0; i < 2; ++i)
+		{
+			std::vector<int16_t>& vectors = i == 0 ? tmp.forward : tmp.backward;
+			std::vector<uint8_t>& costs = i == 0 ? tmp.forwardCost : tmp.backwardCost;
+			vectors.resize(static_cast<size_t>(gridW) * static_cast<size_t>(gridH) * 2);
+			costs.resize(static_cast<size_t>(gridW) * static_cast<size_t>(gridH));
+			HRESULT hr = S_OK;
+			if (!NvOpticalFlow::ReadStagingRows(context, longPairFlowRead[i], gridH, static_cast<size_t>(gridW) * 4,
+					reinterpret_cast<uint8_t*>(vectors.data()), hr) ||
+				!NvOpticalFlow::ReadStagingRows(context, longPairCostRead[i], gridH, static_cast<size_t>(gridW), costs.data(), hr))
+			{
+				char hex[16];
+				std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(hr));
+				why = std::string("cannot read the long pair's flow back (Map failed ") + hex + ")";
+				return false;
+			}
+		}
+		out = std::move(tmp);
+		hintBound = hintTexture != nullptr;
+		return true;
+	}
+
+	bool Producer::EnsureLongPairTextures(int gridW, int gridH)
+	{
+		if (longPairHintTex && longPairFlowRead[0] && longPairEvent && longPairGridW == gridW && longPairGridH == gridH)
+			return true;
+		ReleaseLongPairTextures();
+		auto make = [&](DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = static_cast<UINT>(gridW);
+			desc.Height = static_cast<UINT>(gridH);
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = format;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+			return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
+		};
+		D3D11_QUERY_DESC qd{};
+		qd.Query = D3D11_QUERY_EVENT;
+		bool ok = make(NvOpticalFlow::Engine::FlowFormat(), false, longPairHintTex) && SUCCEEDED(device->CreateQuery(&qd, &longPairEvent));
+		for (int i = 0; i < 2 && ok; ++i)
+			ok = make(NvOpticalFlow::Engine::FlowFormat(), true, longPairFlowRead[i]) && make(NvOpticalFlow::Engine::CostFormat(), true, longPairCostRead[i]);
+		if (!ok)
+		{
+			ReleaseLongPairTextures();
+			std::lock_guard<std::mutex> lock(mutex);
+			error = "cannot create its long-pair textures";
+			return false;
+		}
+		longPairGridW = gridW;
+		longPairGridH = gridH;
+		// The hint texture is video memory (one flow-sized texture: NvOpticalFlow::RingBytes' hint term); the readback copies are system RAM.
+		VpSkeleton::VramUsers::Instance().DeclareFixed(&longPairHintTex, VpSkeleton::kUserNvofProducer, static_cast<uint64_t>(gridW) * gridH * 4);
+		return true;
+	}
+
+	void Producer::ReleaseLongPairTextures()
+	{
+		if (longPairHintTex)
+			VpSkeleton::VramUsers::Instance().Withdraw(&longPairHintTex, VpSkeleton::kUserNvofProducer);
+		longPairHintTex.Release();
+		longPairEvent.Release();
+		for (int i = 0; i < 2; ++i)
+		{
+			longPairFlowRead[i].Release();
+			longPairCostRead[i].Release();
+		}
+		longPairGridW = longPairGridH = 0;
+	}
+
 	bool Producer::StartForTest(std::shared_ptr<TestEngine> seam)
 	{
 		Stop();
@@ -2020,6 +2752,9 @@ namespace MotionAhead
 		stoppingAtomic.store(false, std::memory_order_release);
 		jobs.clear();
 		requests.FailAll(OnDemand::Status::Unavailable);
+		FailLongPairsLocked("the producer was restarted");
+		longPairHintsWanted = false;
+		longPairHintsWhy.clear();
 		testEngine = seam ? std::move(seam) : std::make_shared<TestEngine>();
 		havePrevious = false;
 		testPrevLuma.clear();
@@ -2031,6 +2766,8 @@ namespace MotionAhead
 		requestRunning = requestOwnsGeneration = false;
 		lastJobMs = 0;
 		adoptOverWalk = requestResetHints = false;
+		cpuOnlyForTest.store(true, std::memory_order_release);   // no device: a camera "session" is simulated (CameraSession / FailCameraSessionOpenForTest)
+		RestartCameraSessionState();
 		recovery = ProducerRecovery();
 		stopError.clear();
 		slot->Clear();
@@ -2107,11 +2844,12 @@ namespace MotionAhead
 			}
 			return true;
 		}
-		const bool continuous = HintsApply(hintSequence == previousSequence && hintGeneration == job.generation);
+		const bool continuous = HintsApply(PairStream::Shared, hintSequence == previousSequence && hintGeneration == job.generation);
 		if (pairs && testEngine->onPairContinuous)
 			testEngine->onPairContinuous(job.sequence, continuous);
 		VpIndicator::Stamp pairStamp{};
 		const bool hasPairStamp = pairs && CaptureComputeStamp(job.sequence, pairStamp);
+		const uint64_t pairEpoch = pairs ? CaptureComputeEpoch() : 0;
 		const auto engineStart = std::chrono::steady_clock::now();
 		const bool ok = testEngine->job ? testEngine->job(job.sequence, job.generation) : true;
 		const auto engineEnd = std::chrono::steady_clock::now();
@@ -2172,7 +2910,8 @@ namespace MotionAhead
 			const bool general = generalRates.load(std::memory_order_acquire);
 			const auto submitTime = job.submitTime;
 			const bool asyncExtras = r6AsyncExtras.load(std::memory_order_acquire);
-			auto finishPair = [this, flow, fromSeq, toSeq, gen, general, started, submitTime, queueWaitMs, engineMs, continuous, hasPairStamp, pairStamp](bool fromAsyncWorker) {
+			auto finishPair = [this, flow, fromSeq, toSeq, gen, general, started, submitTime, queueWaitMs, engineMs, continuous,
+					hasPairStamp, pairStamp, pairEpoch](bool fromAsyncWorker) {
 				const auto extrasStart = std::chrono::steady_clock::now();
 				VPV_COMPUTE_ONCE_AT("U10", toSeq, 0);
 				FlowGlobals(*flow, general);
@@ -2183,7 +2922,7 @@ namespace MotionAhead
 					r6AsyncPublished.fetch_add(1, std::memory_order_release);
 				if (publishGate.Accept(gen, fromSeq, toSeq))
 				{
-					slot->Publish(fromSeq, toSeq, gen, flow, hasPairStamp, pairStamp);
+					slot->Publish(fromSeq, toSeq, gen, flow, hasPairStamp, pairStamp, pairEpoch);
 					const auto published = std::chrono::steady_clock::now();
 					StageSample stage;
 					stage.queueWaitMs = queueWaitMs;

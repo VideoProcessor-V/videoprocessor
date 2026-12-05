@@ -51,6 +51,7 @@
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include "CppUnitTest.h"
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/TargetShaderPolicy.h>
@@ -374,7 +375,6 @@ namespace VideoProcessorTest
                 { "intent_motion", { "off", "on" }, { "auto", "true", "1", "" } },
                 { "intent_motion_policy", { "display", "ease_fast", "ease_slow", "visibility", "metadata" },
                     { "on", "off", "ease", "Display only", "" } },
-                { "ambient_adapt", { "off", "on" }, { "auto", "yes", "" } },
                 { "intent_black", { "off", "report", "led_protect" }, { "on", "protect", "led", "" } },
                 { "intent_display", { "off", "report" }, { "on", "led_protect", "" } } };
             for (const auto& c : choices)
@@ -388,7 +388,7 @@ namespace VideoProcessorTest
             const Number numbers[] = {
                 { "intent_motion_min", 0.0, 1.0 }, { "intent_motion_min_shot_s", 0.5, 30.0 },
                 { "intent_ease_s", 0.0, 5.0 },
-                { "ambient_adapt_strength", 0.0, 1.0 }, { "ambient_screen_reflect", 0.0, 1.0 },
+                { "ambient_screen_reflect", 0.0, 1.0 },
                 { "ambient_max_black_nits", 0.0, 10.0 }, { "ambient_tau_up_s", 1.0, 600.0 },
                 { "ambient_tau_down_s", 1.0, 1800.0 } };
             for (const auto& n : numbers)
@@ -403,6 +403,21 @@ namespace VideoProcessorTest
                 for (const char* v : { "abc", "", "on" })
                     Assert::IsFalse(ValidateVpvProfileKey("input", key, v), wide(key.c_str()).c_str());
             }
+            // CF-C AMBIENT (owner 2026-11-12, 2026-12-05 10:18): ambient_adapt and ambient_adapt_strength are retired VP-V keys
+            // (RetiredSettings::FindVpvKey): an old file still loads with any value and the keys do nothing. Their choice /
+            // range rows above were removed with the live keys.
+            for (const char* key : { "ambient_adapt", "ambient_adapt_strength" })
+            {
+                const RetiredSettings::Key* retired = RetiredSettings::FindVpvKey(key);
+                Assert::IsNotNull(retired, wide(key).c_str());
+                Assert::AreEqual(std::string("retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap"),
+                    std::string(retired->replacement), wide(key).c_str());
+                for (const char* v : { "on", "off", "auto", "yes", "", "-1", "0.5" })
+                    Assert::IsTrue(ValidateVpvProfileKey("input", key, v), wide(key).c_str());
+            }
+            Assert::IsNull(RetiredSettings::FindVpvKey("ambient_screen_reflect"), L"negative control: the kept [ambient] keys stay live");
+            Assert::IsFalse(ValidateVpvProfileKey("input", "ambient_screen_reflect", "2"),
+                L"negative control: a kept [ambient] key still rejects an out-of-range value");
             // Unknown intent-like keys stay rejected.
             for (const char* key : { "intent_motion_policies", "ambient_adapt_mode", "intent_black_mode", "intent_displays" })
                 Assert::IsFalse(ValidateVpvProfileKey("input", key, "on"), wide(key).c_str());
@@ -1874,6 +1889,81 @@ namespace VideoProcessorTest
         }
 	};
 
+	// P-N4-VISIBLE (owner decision OD-2, 2026-12-05): on the VP-V pathway VP-V keeps replacing an
+	// EXPLICIT Bill chroma_upscaler / dithering with its own value, but visibly: the renderer's
+	// settings carry billChoicesReplaced ("<bill> replaced by <vpv> (VP-V)", joined by "; ",
+	// chroma first), which feeds the "bill settings replaced" Fallbacks-engaged entry.
+	// A Bill DEFAULT (key absent from VideoProcessor.cfg) is not a choice and gives no line.
+	namespace N4Visible
+	{
+		const char* const kChromaLine = "lanczos replaced by auto (VP-V)";
+		const char* const kDitherLine = "white_noise replaced by blue_noise (VP-V)";
+
+		// Bill's base profile with both choices explicit (the layout of the M-3 / N4 control).
+		const char* const kBillHostBoth =
+			"[general]\npersist_profile_selection: false\n"
+			"[vprenderer.Default]\nquality: high\n"
+			"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\ndithering: white_noise\n";
+
+		// The renderer DLL's settings dump, loaded once per test (pattern of the M-3 control).
+		class Dumper
+		{
+		public:
+			Dumper()
+			{
+				const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+					SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+				dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				Assert::IsNotNull(dll, L"Build VideoProcessorVPRenderer.dll before this test");
+				dumpFn = reinterpret_cast<DumpExport>(
+					GetProcAddress(dll, "VideoProcessorLibplaceboSettingsDumpForTest"));
+				Assert::IsNotNull(reinterpret_cast<void*>(dumpFn), L"SettingsDumpForTest export present");
+			}
+			~Dumper()
+			{
+				if (dll)
+					FreeLibrary(dll);
+			}
+			Dumper(const Dumper&) = delete;
+			Dumper& operator=(const Dumper&) = delete;
+
+			std::string Run(const std::string& hostText, const std::string& vpvText) const
+			{
+				SettingsTestSupport::ScopedSplitConfigDir cfg("vp-n4-visible", hostText, vpvText);
+				std::vector<char> buf(1u << 20, '\0');
+				const int n = dumpFn(cfg.hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, L"SettingsDumpForTest returned settings dump");
+				std::string out(buf.data());
+				out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+				return out;
+			}
+
+		private:
+			using DumpExport = int(__cdecl*)(const char*, char*, int);
+			HMODULE dll = nullptr;
+			DumpExport dumpFn = nullptr;
+		};
+
+		// The field must be present in the dump: an absent field is not "no line".
+		inline std::string Replaced(const std::string& dump)
+		{
+			bool found = false;
+			const std::string value = SettingsTestSupport::DescribeValue(dump, "billChoicesReplaced", &found);
+			Assert::IsTrue(found, L"P-N4-VISIBLE: the settings dump must carry billChoicesReplaced");
+			return value;
+		}
+
+		// Both forms of the expectation: the spec's literal text AND the one builder's text, so a
+		// builder returning other wording and a call site bypassing the builder both fail.
+		inline void AssertReplaced(const std::string& dump, const std::string& specText,
+			const std::string& builderText, const wchar_t* message)
+		{
+			const std::string actual = Replaced(dump);
+			Assert::AreEqual(specText, actual, message);
+			Assert::AreEqual(builderText, actual, message);
+		}
+	}
+
 	TEST_CLASS(ConfigFileTestsVpv)
 	{
 	public:
@@ -2143,9 +2233,6 @@ namespace VideoProcessorTest
             error.clear();
             Assert::IsFalse(Vpv::SidecarConfig::ValidateVpvConfig(badPort, error));
         }
-
-#if 0
-#endif
 
 		TEST_METHOD(DeckLinkYCbCr12CaptureChoice)
 		{
@@ -3150,6 +3237,8 @@ namespace VideoProcessorTest
 					L"M-3: corrupt vpv.cfg must record visible error in pipelineSettingsProblems");
 				Assert::IsTrue(problems.find("vpv.cfg") != std::string::npos,
 					L"M-3: pipelineSettingsProblems must identify vpv.cfg load/parse failure");
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE: failing closed onto Original keeps Bill's values, so no replaced line");
 			}
 
 			// Case 2: valid [vpv] pipeline_original_pathway: on followed by one stray malformed line
@@ -3173,6 +3262,37 @@ namespace VideoProcessorTest
 					L"M-3: stray malformed line must record visible error in pipelineSettingsProblems");
 				Assert::IsTrue(problems.find("vpv.cfg") != std::string::npos,
 					L"M-3: pipelineSettingsProblems must identify vpv.cfg parse warning");
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE: failing closed onto Original keeps Bill's values, so no replaced line");
+			}
+
+			// Cases 3 and 4 (P6 N4): the corrupt file itself asks for the VP-V pathway
+			// (pipeline_original_pathway: off). Cases 1-2 say "on", so a lenient loader that honours
+			// the readable lines of a corrupt vpv.cfg also yields 1 there; here it would yield 0.
+			// Only a loader that discards the whole corrupt file and fails closed yields 1.
+			const char* const corruptOffFixtures[] = {
+				"[vpv\npipeline_original_pathway: off\nbroken_header\n",
+				"[vpv]\npipeline_original_pathway: off\nstray_broken_line_without_separator\n",
+			};
+			for (const char* fixture : corruptOffFixtures)
+			{
+				const std::string dump = runDump(billHost, fixture);
+				Assert::AreEqual(std::string("1"),
+					SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"M-3/N4: a corrupt vpv.cfg that says pipeline_original_pathway: off must still fail closed to 1");
+				Assert::AreEqual(std::string("lanczos"),
+					SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"M-3/N4: a corrupt vpv.cfg saying off must preserve Bill's chromaUpscaler");
+				Assert::AreEqual(std::string("white_noise"),
+					SettingsTestSupport::DescribeValue(dump, "dithering"),
+					L"M-3/N4: a corrupt vpv.cfg saying off must preserve Bill's dithering");
+				bool problemsFound = false;
+				const std::string problems =
+					SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems", &problemsFound);
+				Assert::IsTrue(problemsFound && problems.find("vpv.cfg") != std::string::npos,
+					L"M-3/N4: a corrupt vpv.cfg saying off must name vpv.cfg in pipelineSettingsProblems");
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE: a corrupt vpv.cfg saying off fails closed; Bill's values kept, no replaced line");
 			}
 
 			// Negative control: replacing corrupt vpv.cfg with valid pipeline_original_pathway: off
@@ -3193,6 +3313,165 @@ namespace VideoProcessorTest
 					SettingsTestSupport::DescribeValue(validDump, "pipelineSettingsProblems", &problemsFound);
 				Assert::IsTrue(problemsFound && problems.empty(),
 					L"M-3 negative control: valid vpv.cfg must report empty pipelineSettingsProblems");
+				// P-N4-VISIBLE (OD-2): the explicit Bill lanczos / white_noise are still replaced by
+				// auto / blue_noise (asserted above), and now visibly; pipelineSettingsProblems stays
+				// empty because nothing was refused (asserted just above).
+				N4Visible::AssertReplaced(validDump,
+					std::string(N4Visible::kChromaLine) + "; " + N4Visible::kDitherLine,
+					FallbackCatalog::BillChoiceReplacedText("lanczos", "auto") + "; " +
+						FallbackCatalog::BillChoiceReplacedText("white_noise", "blue_noise"),
+					L"P-N4-VISIBLE: both explicit Bill choices replaced on VP-V must be listed, chroma first");
+			}
+		}
+
+		// P-N4-VISIBLE: only the explicit Bill chroma_upscaler gives a line. Bill's dithering is left
+		// at its default (key absent), so no dithering line although VP-V still sets blue_noise.
+		TEST_METHOD(N4VisibleExplicitChromaOnly)
+		{
+			const N4Visible::Dumper dumper;
+			const std::string dump = dumper.Run(
+				"[general]\npersist_profile_selection: false\n"
+				"[vprenderer.Default]\nquality: high\n"
+				"[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\n",
+				"[vpv]\npipeline_original_pathway: off\n");
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"));
+			Assert::AreEqual(std::string("auto"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+				L"P-N4-VISIBLE: behaviour unchanged, VP-V still replaces Bill's lanczos with auto");
+			Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(dump, "dithering"));
+			N4Visible::AssertReplaced(dump, N4Visible::kChromaLine,
+				FallbackCatalog::BillChoiceReplacedText("lanczos", "auto"),
+				L"P-N4-VISIBLE: explicit chroma only -> exactly the chroma line, no dithering line");
+		}
+
+		// P-N4-VISIBLE: only the explicit Bill dithering gives a line. Bill's chroma_upscaler is left
+		// at its default (bicubic), so no chroma line although VP-V still sets auto.
+		TEST_METHOD(N4VisibleExplicitDitherOnly)
+		{
+			const N4Visible::Dumper dumper;
+			const std::string dump = dumper.Run(
+				"[general]\npersist_profile_selection: false\n"
+				"[vprenderer.Default]\nquality: high\n"
+				"[vprenderer.scaling.Default]\ndithering: white_noise\n",
+				"[vpv]\npipeline_original_pathway: off\n");
+			Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"));
+			Assert::AreEqual(std::string("auto"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"));
+			Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(dump, "dithering"),
+				L"P-N4-VISIBLE: behaviour unchanged, VP-V still replaces Bill's white_noise with blue_noise");
+			N4Visible::AssertReplaced(dump, N4Visible::kDitherLine,
+				FallbackCatalog::BillChoiceReplacedText("white_noise", "blue_noise"),
+				L"P-N4-VISIBLE: explicit dithering only -> exactly the dithering line, no chroma line");
+		}
+
+		// P-N4-VISIBLE negative controls: a Bill DEFAULT is not a choice, and an explicit value equal
+		// to the final one was not replaced. Each negative is paired with the same vpv.cfg on a host
+		// where the choice IS explicit, so "no line" can only come from the explicit/default test.
+		TEST_METHOD(N4VisibleDefaultsNoLine)
+		{
+			const N4Visible::Dumper dumper;
+			const std::string billHostDefaults =
+				"[general]\npersist_profile_selection: false\n"
+				"[vprenderer.Default]\nquality: high\n";
+
+			// 1. Defaults on the host, VP-V defaults win: Bill bicubic (default) -> auto, no line.
+			{
+				const std::string dump = dumper.Run(billHostDefaults, "[vpv]\npipeline_original_pathway: off\n");
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"));
+				Assert::AreEqual(std::string("auto"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"P-N4-VISIBLE negative: VP-V still overrides the default chroma to auto");
+				Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(dump, "dithering"),
+					L"P-N4-VISIBLE negative: VP-V dithering is blue_noise");
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE negative: Bill defaults (keys absent) are not explicit choices -> no line");
+			}
+
+			// 2. VP-V values that differ from BOTH Bill defaults (bicubic, blue_noise): still no line on a
+			//    defaults host; the paired explicit host lists both, naming the vpv.cfg values.
+			const std::string vpvOwnValues =
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[vprenderer.scaling.Default]\nchroma_upscaler: catmull_rom\ndithering: ordered_lut\n";
+			{
+				const std::string dump = dumper.Run(billHostDefaults, vpvOwnValues);
+				Assert::AreEqual(std::string("catmull_rom"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"));
+				Assert::AreEqual(std::string("ordered_lut"), SettingsTestSupport::DescribeValue(dump, "dithering"));
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE negative: defaults differing from the VP-V values are still not choices -> no line");
+			}
+			{
+				const std::string dump = dumper.Run(N4Visible::kBillHostBoth, vpvOwnValues);
+				Assert::AreEqual(std::string("catmull_rom"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"));
+				Assert::AreEqual(std::string("ordered_lut"), SettingsTestSupport::DescribeValue(dump, "dithering"));
+				const std::string builderText = FallbackCatalog::BillChoiceReplacedText("lanczos", "catmull_rom") + "; " +
+					FallbackCatalog::BillChoiceReplacedText("white_noise", "ordered_lut");
+				Assert::AreEqual(builderText, N4Visible::Replaced(dump),
+					L"P-N4-VISIBLE paired positive: explicit Bill choices replaced by vpv.cfg values are listed");
+			}
+
+			// 3. Explicit host value EQUAL to the final one: vpv.cfg also says lanczos -> no chroma line;
+			//    the explicit white_noise is still replaced, so exactly the dithering line remains.
+			{
+				const std::string dump = dumper.Run(N4Visible::kBillHostBoth,
+					"[vpv]\npipeline_original_pathway: off\n[vprenderer.scaling.Default]\nchroma_upscaler: lanczos\n");
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"));
+				Assert::AreEqual(std::string("lanczos"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"P-N4-VISIBLE negative: fixture check, vpv.cfg chroma_upscaler lanczos is the final value");
+				Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(dump, "dithering"));
+				N4Visible::AssertReplaced(dump, N4Visible::kDitherLine,
+					FallbackCatalog::BillChoiceReplacedText("white_noise", "blue_noise"),
+					L"P-N4-VISIBLE negative: an explicit value equal to the final one is not replaced -> no chroma line");
+			}
+
+			// 4. Explicit dithering equal to the final one (blue_noise) -> no line at all.
+			{
+				const std::string dump = dumper.Run(
+					"[general]\npersist_profile_selection: false\n"
+					"[vprenderer.Default]\nquality: high\n"
+					"[vprenderer.scaling.Default]\ndithering: blue_noise\n",
+					"[vpv]\npipeline_original_pathway: off\n");
+				Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(dump, "dithering"));
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE negative: explicit dithering equal to the final value -> no line");
+			}
+
+			// 5. Legacy fallback (no vpv.cfg): only an actual change of an explicit value gives a line.
+			//    The expectation is derived from the final values the dump reports, per key.
+			{
+				const std::string dump = dumper.Run(N4Visible::kBillHostBoth, std::string());
+				const std::string chroma = SettingsTestSupport::DescribeValue(dump, "chromaUpscaler");
+				const std::string dither = SettingsTestSupport::DescribeValue(dump, "dithering");
+				std::string expected;
+				if (chroma != "lanczos")
+					expected = FallbackCatalog::BillChoiceReplacedText("lanczos", chroma);
+				if (dither != "white_noise")
+				{
+					if (!expected.empty())
+						expected += "; ";
+					expected += FallbackCatalog::BillChoiceReplacedText("white_noise", dither);
+				}
+				Assert::AreEqual(expected, N4Visible::Replaced(dump),
+					L"P-N4-VISIBLE legacy fallback: a line exactly for each explicit value that changed");
+			}
+		}
+
+		// P-N4-VISIBLE: the Original pathway is unchanged: Bill's explicit values are kept (even with
+		// VP-V values in vpv.cfg) and nothing is listed as replaced.
+		TEST_METHOD(N4VisibleOriginalPathwayKeepsBillNoLine)
+		{
+			const N4Visible::Dumper dumper;
+			const char* const originalFixtures[] = {
+				"[vpv]\npipeline_original_pathway: on\n",
+				"[vpv]\npipeline_original_pathway: on\n"
+				"[vprenderer.scaling.Default]\nchroma_upscaler: catmull_rom\ndithering: ordered_lut\n",
+			};
+			for (const char* vpvText : originalFixtures)
+			{
+				const std::string dump = dumper.Run(N4Visible::kBillHostBoth, vpvText);
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"));
+				Assert::AreEqual(std::string("lanczos"), SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"P-N4-VISIBLE: Original pathway keeps Bill's lanczos");
+				Assert::AreEqual(std::string("white_noise"), SettingsTestSupport::DescribeValue(dump, "dithering"),
+					L"P-N4-VISIBLE: Original pathway keeps Bill's white_noise");
+				Assert::IsTrue(N4Visible::Replaced(dump).empty(),
+					L"P-N4-VISIBLE: Original pathway lists nothing as replaced");
 			}
 		}
 

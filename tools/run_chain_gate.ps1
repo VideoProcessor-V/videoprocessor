@@ -42,6 +42,12 @@ passes natively, so the gate also fails on the SKIP-NO-FOOTAGE / SKIP-NO-CORPUS 
 requested category. The same selection as a queue line: filter from gen_test_filters.py --gpu --categories <Kind>,
 env= field from --job-env <Kind>.
 
+Multi-hour soak (P6 S5): Phase12b / Phase13 (Bench) log SKIP-SOAK-OPT-IN unless VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1.
+The soak is REQUESTED by -Soak (implies -Bench and sets VP_TEST_REQUIRE_SOAK=1, so the tests fail without their opt-in)
+or by VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1 in the caller's environment (also under -EvaluateTrx). When requested,
+a SKIP-SOAK-OPT-IN marker fails the gate; otherwise it stays a visible "evidence not run" line (routine -Bench runs).
+The soak's own bounds (VP_SOAK_MINUTES, VP_SOAK_HOURS / VP_SOAK_RUNS / VP_SOAK_RUN_INDEX) come from the caller.
+
 Reads the TRX (vstest prints no summary for some hosts here) and fails (exit 1) when any test
 not on the KNOWN FAILURES allow-list (below, with reasons) failed or did not run, when no test ran, or when a SKIP-NO-GPU marker appears (a hardware test
 that skipped). With an on-screen run requested (-OnScreen, or VP_TEST_HARNESS_ONSCREEN=1 in the
@@ -49,9 +55,14 @@ environment) a SKIP-NO-DISPLAY-TIMING marker also fails it: an on-screen test wh
 no frame statistics tested nothing (render-ahead follow-up 2026-10-17). Prints totals, failures
 and every SKIP-* marker.
 
+Skip markers: tools/skip_markers.json is the one list of known SKIP-<KIND> markers (shared with check_bespoke_skips.py).
+Only a named marker in that list is classified (GPU evidence or not run); any other SKIP text, including free-text "SKIPPED..."
+lines, is unclassified and fails the gate.
+
 Chain gate clip and rig labels:
   - VP_TEST_FILTER_CLIP (a path; default D:\testclips\gate\gate_h264.mp4) is the clip for the file-source test.
-    Absent or invalid: that test reports SKIP-NO-CLIP, which fails under VP_TEST_REQUIRE_GPU=1.
+    Absent or invalid: that test reports SKIP-NO-FOOTAGE (HardwarePrerequisites Kind::Footage; it fails under
+    VP_TEST_REQUIRE_FOOTAGE=1 and under the -Footage lane). SKIP-NO-CLIP is no longer emitted by that test.
   - tools/make_gate_clips.ps1 writes the synthetic testsrc2 gate clips (no film frames).
   - A WARNING is printed (console only; the adapter choice is not changed) when the primary display is not on the render adapter.
   - "rig: no display timing" failures are still counted; the label reads "(suspected, ...)" when only the test name matched.
@@ -66,6 +77,7 @@ param(
     [switch]$Footage,            # also run the Footage category with VP_TEST_REQUIRE_FOOTAGE=1 (a missing clip fails)
     [switch]$Corpus,             # also run the Corpus category with VP_TEST_REQUIRE_CORPUS=1 (a missing corpus fails)
     [switch]$Bench,              # also run the Bench category opted in (VP_TEST_BENCH=1) with VP_TEST_REQUIRE_BENCH=1
+    [switch]$Soak,               # the multi-hour soak job: implies -Bench, VP_TEST_REQUIRE_SOAK=1; SKIP-SOAK-OPT-IN fails (P6 S5)
     [switch]$Calibration,        # also run MeterHardware + ProjectorHardware with VP_TEST_REQUIRE_METER=1 / VP_TEST_REQUIRE_PROJECTOR=1 (W6 fix B2: a missing meter or projector fails)
     [switch]$NoHarness,          # skip the generated hardware set (harness and the other GpuHardware/GpuOnScreen tests)
     [switch]$GpuWarp,            # also run every GpuWarp test (manifest set) on the hardware GPU (VP_TEST_GPU=hardware)
@@ -131,6 +143,9 @@ if ($RunIdentityOnly) {
     Invoke-VpIdentityChecks -RepoRoot (Join-Path $PSScriptRoot "..") -ToolsDir $PSScriptRoot -Scripts $IdentityScripts
     exit 0
 }
+if ($Soak) { $Bench = [switch]::Present }
+# P6 S5: the soak counts as requested by -Soak or by the caller's own opt-in variables (read before any env change below).
+$soakRequested = [bool]$Soak -or $env:VP_SOAK_ENDURANCE -eq "1" -or $env:VP_SOAK_CHAOS -eq "1"
 $dedicatedJobs = @()
 if ($Footage) { $dedicatedJobs += 'Footage' }
 if ($Corpus) { $dedicatedJobs += 'Corpus' }
@@ -205,15 +220,15 @@ if (-not $NoPatternLibTests) {
     & $patternScript -OutDir (Join-Path $OutDir "pattern-lib") | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw "pattern library self test failed (run_pattern_lib_tests.ps1 exit $LASTEXITCODE)" }
 }
-$vstest = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vstest.console.exe -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -like "*TestPlatform*" } | Select-Object -First 1
-if (-not $vstest) { throw "vstest.console.exe not found" }
+. (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
+$vstestExe = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 $trx = Join-Path $OutDir "chain-gate.trx"
 Remove-Item $trx -ErrorAction SilentlyContinue
 $saved = @{}
 foreach ($k in "VP_TEST_GPU", "VP_TEST_ADAPTER", "VP_TEST_REQUIRE_GPU", "VP_TEST_REQUIRE_HARDWARE", "VP_TEST_HARNESS_ONSCREEN", "VP_TEST_HARNESS_FULLSCREEN", "VP_DELAY_GATE_STRICT", "VP_TEST_BASELINE_RENDERER_DLL", "VP_TEST_BILL_RENDERER_DLL", "VP_TEST_FILTER_CLIP", "VP_TEST_REQUIRE_FOOTAGE", "VP_TEST_REQUIRE_CORPUS", "VP_TEST_REQUIRE_BENCH", "VP_TEST_BENCH", "VP_TEST_REQUIRE_METER", "VP_TEST_REQUIRE_PROJECTOR", "VP_MV_BENCH_ONDEMAND_FRAMES", "VP_TEST_LED_CORRELATION") {
     $saved[$k] = [Environment]::GetEnvironmentVariable($k)
 }
+$saved["VP_TEST_REQUIRE_SOAK"] = [Environment]::GetEnvironmentVariable("VP_TEST_REQUIRE_SOAK")
 # WARNING when the primary display is not on the render adapter: timing tests are then invalid (2026-11-01:
 # 6 tests failed with "display timing state=unavailable" on Optimus, panel on Intel, VP on NVIDIA).
 . (Join-Path $PSScriptRoot "primary_display_adapter.ps1")
@@ -261,6 +276,7 @@ foreach ($job in $dedicatedJobs) {
 # - Bench: OnDemandServedShareAndStallPerMode requires VP_MV_BENCH_ONDEMAND_FRAMES > 0 (16 frames = 2^4 sample window).
 # - Footage: enable LedScriptCorrelationTests when VP_TEST_REAL_FOOTAGE is supplied.
 if ($Calibration) { $env:VP_TEST_REQUIRE_METER = "1"; $env:VP_TEST_REQUIRE_PROJECTOR = "1" }
+if ($Soak) { $env:VP_TEST_REQUIRE_SOAK = "1" }
 if ($Bench -and -not $env:VP_MV_BENCH_ONDEMAND_FRAMES) { $env:VP_MV_BENCH_ONDEMAND_FRAMES = "16" }
 if ($Footage -and $env:VP_TEST_REAL_FOOTAGE -and -not $env:VP_TEST_LED_CORRELATION) { $env:VP_TEST_LED_CORRELATION = "1" }
 if ($OnScreen) { $env:VP_TEST_HARNESS_ONSCREEN = "1" }
@@ -271,13 +287,17 @@ try {
     $gateClip = "D:\testclips\gate\gate_h264.mp4"
     if (-not $env:VP_TEST_FILTER_CLIP) {
         if (Test-Path $gateClip) { $env:VP_TEST_FILTER_CLIP = $gateClip }
-        else { "NOTE: $gateClip is absent and VP_TEST_FILTER_CLIP is unset: FileSourceLavVpRendererPlaysSeeksStepsAndStops cannot run (fails under VP_TEST_REQUIRE_GPU=1); run tools/make_gate_clips.ps1." }
+        else {
+            "NOTE: $gateClip is absent and VP_TEST_FILTER_CLIP is unset: " +
+                "FileSourceLavVpRendererPlaysSeeksStepsAndStops reports SKIP-NO-FOOTAGE (fails under VP_TEST_REQUIRE_FOOTAGE=1); " +
+                "run tools/make_gate_clips.ps1."
+        }
     }
     if ($env:VP_TEST_FILTER_CLIP -and -not (Test-Path $env:VP_TEST_FILTER_CLIP)) { "WARNING: VP_TEST_FILTER_CLIP=$($env:VP_TEST_FILTER_CLIP) does not exist; the clip test will fail" }
     # vstest writes "Test Run Failed." to stderr; under Stop that would end the script before the TRX
     # is read, so the run itself is not allowed to throw (the TRX decides).
     $ErrorActionPreference = "Continue"
-    & $vstest.FullName $Dll /Platform:x64 "/TestCaseFilter:$filter" "/Logger:trx;LogFileName=$trx" 2>&1 | ForEach-Object { "$_" }
+    & $vstestExe $Dll /Platform:x64 "/TestCaseFilter:$filter" "/Logger:trx;LogFileName=$trx" 2>&1 | ForEach-Object { "$_" }
     $ErrorActionPreference = "Stop"
 }
 finally {
@@ -328,8 +348,9 @@ foreach ($name in $knownFailures.Keys) {
 if ($rigNoTiming.Count -gt 0) {
     "Chain gate: $($rigNoTiming.Count) of those failure(s) (including suspected) are 'rig: no display timing' (the display gave VP no frame statistics; timing tests are invalid on this rig, see the WARNING at the start)"
 }
-# Markers: "SKIP-<KIND> <name>", the colon form "SKIP-<KIND>: <text>" (normalised to a space) and the "SKIPPED: <text>" lines
-# the net runner tests log. Extracted ONLY from <Output><StdOut> / <Output><DebugTrace> of Passed <UnitTestResult> elements
+# Markers: "SKIP-<KIND> <name>" and the colon form "SKIP-<KIND>: <text>" (normalised to a space). Free text "SKIPPED..." lines are
+# extracted too, but they are never a named marker: they fall through to $unknownMarkers and fail the gate (T-14).
+# Extracted ONLY from <Output><StdOut> / <Output><DebugTrace> of Passed <UnitTestResult> elements
 # (never <ErrorInfo><Message> of failed/known-red tests, so a known-red Assert::Fail("SKIP-NO-PQ-OUTPUT ...") is classified as
 # KNOWN and does not trip $noGpu, while any Passed test logging SKIP-NO-PQ-OUTPUT still fails $noGpu).
 $markerPattern = 'SKIP-[A-Z0-9-]+[ :]+[A-Za-z0-9_]+|SKIPPED[ :][^\r\n<]{0,80}'
@@ -348,21 +369,28 @@ $markers = @(
     } | Sort-Object -Unique
 )
 $markers | ForEach-Object { "  marker: $_" }
+# The one list of known markers (tools/skip_markers.json, shared with check_bespoke_skips.py); missing or malformed fails the gate.
+$skipMarkersFile = Join-Path $PSScriptRoot "skip_markers.json"
+$knownMarkerNames = @()
+try { $knownMarkerNames = @((Get-Content -LiteralPath $skipMarkersFile -Raw -Encoding UTF8 | ConvertFrom-Json).markers | ForEach-Object { [string]$_.name }) }
+catch { "  skip marker list unreadable: $skipMarkersFile ($($_.Exception.Message))" }
+if ($knownMarkerNames.Count -eq 0 -or @($knownMarkerNames | Where-Object { $_ -notmatch '^SKIP-[A-Z0-9]+(-[A-Z0-9]+)*$' }).Count -gt 0) {
+    "  skip marker list empty or malformed: $skipMarkersFile"
+    "Chain gate: FAILED"; exit 1
+}
 # A skipped GPU-required test passes natively (CppUnitTest has no Inconclusive), so the gate fails on every marker that means
 # GPU evidence was not produced: no GPU/hardware, no baseline renderer (identity-vs-baseline tests), incompatible baseline, no
-# PQ output, no original shader/motion engine/filter clip, occluded/failed readback, missing before timing reference, and
-# "SKIPPED" lines that name the GPU switch or timer queries.
+# PQ output, no original shader/motion engine/filter clip, occluded/failed readback, missing before timing reference.
 $gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "SKIP-INCOMPATIBLE-BASELINE *", "SKIP-NO-PQ-OUTPUT *",
-    "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *", "SKIP-READBACK *", "SKIP-NO-BEFORE *",
-    "SKIPPED*VP_TEST_GPU*", "SKIPPED*timer quer*")
+    "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *", "SKIP-READBACK *", "SKIP-NO-BEFORE *")
 $noGpu = @($markers | Where-Object { $m = $_; @($gpuEvidence | Where-Object { $m -like $_ }).Count -gt 0 })
 $noGpu | ForEach-Object { "  GPU evidence missing (skipped, fails the gate): $_" }
 # Inputs the rig may lack, display-limited checks and opt-ins: listed as not run, not failed.
 # SKIP-READBACK (DXGI occlusion / broken readback) and SKIP-NO-BEFORE (fails under VP_TEST_REQUIRE_HARDWARE=1 since B2 9ae9551be)
 # are in $gpuEvidence above. SKIP-FORK-ONLY-PL0004 (Beta-host evidence) and SKIP-PARKED-NETS (owner-parked) stay listed here.
 # tools/test_run_chain_gate_markers.py fails when a marker a test can emit is in neither list; runtime unclassified markers also fail closed.
-$notRunKinds = @("SKIP-NO-CORPUS *", "SKIP-NO-FOOTAGE *", "SKIP-NO-LOOPBACK *", "SKIP-NO-RECORDINGS *", "SKIP-NO-METER *", "SKIP-NO-PROJECTOR *",
-    "SKIP-OPT-IN *", "SKIP-SOAK-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *", "SKIPPED*")
+# Not-run kinds are every listed marker that is not GPU evidence (derived from the shared list, so the lists cannot disagree).
+$notRunKinds = @($knownMarkerNames | Where-Object { $n = $_; @($gpuEvidence | Where-Object { $_ -eq "$n *" }).Count -eq 0 } | ForEach-Object { "$_ *" })
 $unknownMarkers = @()
 $markers | Where-Object { $m = $_; $noGpu -notcontains $m } | ForEach-Object {
     $m = $_
@@ -376,6 +404,9 @@ $dedicatedMarkers = @{ Footage = "SKIP-NO-FOOTAGE *"; Corpus = "SKIP-NO-CORPUS *
 $noDedicated = @()
 foreach ($job in $dedicatedJobs) { $pat = $dedicatedMarkers[$job]; $noDedicated += @($markers | Where-Object { $_ -like $pat }) }
 if ($Calibration) { $noDedicated += @($markers | Where-Object { $_ -like "SKIP-NO-METER *" -or $_ -like "SKIP-NO-PROJECTOR *" }) }
+# P6 S5: a requested soak (-Soak, VP_SOAK_ENDURANCE=1 or VP_SOAK_CHAOS=1) that logged SKIP-SOAK-OPT-IN did not run: fail.
+# Not requested, the marker stays in $notRunKinds (listed as not run above), like any other opt-in.
+if ($soakRequested) { $noDedicated += @($markers | Where-Object { $_ -like "SKIP-SOAK-OPT-IN *" }) }
 $noDedicated | ForEach-Object { "  dedicated job evidence missing (skipped, fails the gate): $_" }
 $noTiming = @()
 if ($onScreenRequested) {

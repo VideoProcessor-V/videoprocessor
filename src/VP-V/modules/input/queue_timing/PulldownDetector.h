@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Pulldown detection (owner 2026-10-14; off by default): film carried inside a
@@ -6,7 +8,7 @@
 // 24p in 60 Hz (2:3), 24p in 30 Hz (one repeat in five, as Crave and the Apple
 // TV at 30 Hz sometimes send), 30p in 60, 25p in 50, 24p in 50 (2:2...2:3),
 // 25p in 60, 24p or 30p in 120. The capture marks each frame that repeats the
-// previous one bit for bit; this finds the shortest cycle the repeats follow,
+// previous one (a sampled-row signature: near-exact, see Signature); this finds the shortest cycle the repeats follow,
 // locks onto it, says which frames are only repeats (not queued) and gives the
 // unique frames an even film clock: film rate = signal rate x new / cycle.
 //
@@ -26,7 +28,9 @@
 // sustained contradictions - three within one second, as video after film
 // gives - a gap or the signal rate moving more than 0.5% drop the lock; the
 // next lock needs a fresh two seconds. Even a wrong lock never drops a new
-// picture: only bit-exact repeats are ever skipped.
+// picture: only near-exact repeats (equal sampled-row signature) are ever skipped.
+// Limit (CP-1): the signature reads a fixed number of evenly spaced rows, so a thin change that falls between the sampled
+// rows (a small overlay on an expected-repeat slot) is not seen and that frame can be dropped as a repeat while locked.
 //
 // Audit 2026-10-16 (docs/audit/pulldown-review-2026-10-16.md), each behind a
 // Settings switch, on by default, the old behaviour available:
@@ -37,7 +41,7 @@
 //    slip) re-phases in place: from a contradiction on, the rotations of the
 //    locked pattern that match every frame since are followed; while the
 //    locked phase is contradicted the frames are decided by those rotations
-//    (only exact repeats dropped), and after one full cycle with exactly one
+//    (only near-exact repeats dropped), and after one full cycle with exactly one
 //    rotation left it is adopted - the lock and film clock continue, no 2 s
 //    relock. A contradiction in the next cycle drops the lock.
 //  - D1: every lock change (gained, lost, restarted, re-phased) and every
@@ -61,9 +65,10 @@
 
 namespace Pulldown
 {
-	// A cheap content signature of a frame: a hash of evenly spaced rows. HDMI
-	// delivers a repeated frame bit for bit, so equal signatures are a repeat;
-	// a new picture (grain, noise, motion) changes the sampled rows.
+	// A cheap content signature of a frame: a hash of evenly spaced rows (sampleRows of them, default 64). HDMI
+	// delivers a repeated frame bit for bit, so equal signatures are a near-exact repeat; a new picture (grain, noise,
+	// motion) changes the sampled rows. Not a full-frame compare: a thin change between the sampled rows (a small
+	// overlay) leaves the signature equal, and on an expected-repeat slot of a lock that frame can be dropped.
 	uint64_t Signature(const void* data, size_t rowBytes, size_t height, size_t sampleRows = 64);
 
 	// The lowest film rate a lock may imply: below it, repeats are artistic

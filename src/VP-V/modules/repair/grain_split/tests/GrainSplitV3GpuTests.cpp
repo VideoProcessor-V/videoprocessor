@@ -9,7 +9,8 @@
 //   V3StepLoopEqualsCompute   Step(0..6) is bit-identical to Compute.
 //   V5ChunkedStatsEqualsUnit4 unit 5 (STATS per 16x16 chunk + REDUCE, refs/127 A1) against the unit-4 output: the FNV-1a 64 of the
 //                             product and blocks at every live block edge (8 / 16 / 32 / 64) pinned to the values the unit-4
-//                             kernel wrote on the WARP device; a hardware device logs only.
+//                             kernel wrote on the WARP device; a hardware device logs only. B 32 at its lane scale runs the
+//                             32x32 STATS (P-GRAIN-FASTPATH) and must hit the same unit-4 pins.
 // Every measured worst value is written to the test log. No assertion is loosened to fit a result (rule 28): a miss is reported
 // with its numbers.
 #include "pch.h"
@@ -20,6 +21,8 @@
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/repair/grain_split/tests/GrainSplitV3GpuShared.h>
 
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
@@ -30,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -162,24 +166,31 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		bool compact = false;
 		int w = 0, h = 0, bw = 0, bh = 0;
 		std::vector<float> a, b, blocks;
+		// P6-GRAIN-TESTS item 2: what the run really did, read before Release (Release resets both).
+		GrainSplit::Gpu::StatsPath statsPath = GrainSplit::Gpu::StatsPath::None;
+		size_t unit6Bytes = 0;
 	};
 
 	// One run on the device: Splitter::Compute, or (stepLoop) the six Step calls with the same arguments.
-	Product Run(GpuDevice& dev, pl_tex tex, int B, double scale, Storage storage, bool stepLoop = false, uint32_t component = 0)
+	Product Run(GpuDevice& dev, pl_tex tex, int B, double scale, Storage storage, bool stepLoop = false, uint32_t component = 0,
+		const GrainSplit::Params& params = GrainSplit::Params(), bool unit6SingleG1 = false,
+		GrainSplit::Gpu::StatsVariant variant = GrainSplit::Gpu::StatsVariant::Auto)
 	{
 		Product r;
 		pl_gpu gpu = dev.Gpu();
 		GrainSplit::Gpu::Splitter splitter;
 		GrainSplit::Gpu::Options o;
 		o.storage = storage;
+		o.unit6SingleG1 = unit6SingleG1;
+		o.statsVariant = variant;   // P-GRAIN-FASTPATH: Auto = production; ChunkedOnly = the pre-fast-path STATS kernel
 		bool ok = true;
 		if (stepLoop)
 		{
 			for (uint32_t s = 0; s < GrainSplit::Gpu::Splitter::StepCount() && ok; ++s)
-				ok = splitter.Step(gpu, dev.dispatch, tex, component, kCodeUnit, scale, B, GrainSplit::Params(), o, s);
+				ok = splitter.Step(gpu, dev.dispatch, tex, component, kCodeUnit, scale, B, params, o, s);
 		}
 		else
-			ok = splitter.Compute(gpu, dev.dispatch, tex, component, kCodeUnit, scale, B, GrainSplit::Params(), o);
+			ok = splitter.Compute(gpu, dev.dispatch, tex, component, kCodeUnit, scale, B, params, o);
 		r.ok = ok;
 		r.error = splitter.LastError();
 		if (ok)
@@ -191,9 +202,42 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			if (r.compact) r.b = DownloadRGBA(gpu, dev.dispatch, f.splitB);
 			r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 		}
+		r.statsPath = splitter.LastStatsPath();
+		r.unit6Bytes = splitter.Unit6ScratchBytes();
 		splitter.Release(gpu);
 		return r;
 	}
+
+	// P6-GRAIN-TESTS item 2 (FP M-13, TG #8): the STATS variant a private-texture Compute must take, from the gates of
+	// GrainSplitGpu.cpp step 2 (stated here as the expectation; the run's Splitter::LastStatsPath() is the observation).
+	// D3D11 compute shaders get at most 32768 B of groupshared memory (cs_5_0, on WARP and on hardware alike).
+	//   Unit-5 Whole32 ("grain level (32x32)"), P-GRAIN-FASTPATH: B == 32, subBlocks == 4, variant Auto and
+	//     4 (SY_N + 32 ap32 + 2 la32^2 + 1024) <= 32768 B with SY_N = max(ap32^2, 2048) (STATS32_BODY reuses s_y as two 1024-float
+	//     reduction arrays, indices 0..2047, so s_y is sized for both uses instead of gating on ap32 >= 46);
+	//     ap32 = 32 + 2 r1, la32 = 19, r1 = GaussRadius(sigmaFine scale) = ceil(3 sigmaFine scale).
+	//     At the lane pairing B = 32 / scale 2 with sigmaFine 1: r1 = 6, ap32 = 44, 4 (2048 + 1408 + 722 + 1024) = 20808 B: Whole32.
+	//     At scale 2.5: r1 = ceil(7.5) = 8, ap32 = 48, 4 (2304 + 1536 + 722 + 1024) = 22344 B: Whole32.
+	//     r1 = 16 (ap32 64): 31560 B fits; r1 = 17 (ap32 66): 32856 B > 32768: Chunked.
+	//   Unit-6 Unit6Whole32 ("grain level + G1V (32x32)"): B == 32, subBlocks == 4, variant Auto and
+	//     4 max(32 ap32, 4096) + 8 la32^2 <= 32768 (no ap32 gate). Otherwise the chunked variant of the same unit.
+	//   StatsVariant::ChunkedOnly (diagnostic / test) forces the chunked variant of either unit.
+	inline GrainSplit::Gpu::StatsPath ExpectedStatsPath(int B, double scale, const GrainSplit::Params& p, bool unit6,
+		GrainSplit::Gpu::StatsVariant variant = GrainSplit::Gpu::StatsVariant::Auto)
+	{
+		constexpr uint64_t kGroupShared = 32768u;
+		const uint64_t r1 = static_cast<uint64_t>(GrainSplit::Gpu::GaussRadius(p.sigmaFine * scale));
+		const uint64_t ap32 = 32u + 2u * r1, la32 = 32u / 2u + 3u;
+		const bool b32 = B == 32 && p.subBlocks == 4 && variant == GrainSplit::Gpu::StatsVariant::Auto;
+		if (unit6)
+		{
+			const uint64_t sh = 4u * (std::max)(ap32 * 32u, uint64_t(4096u)) + 8u * la32 * la32;
+			return b32 && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Unit6Whole32 : GrainSplit::Gpu::StatsPath::Unit6Chunked;
+		}
+		const uint64_t sy = (std::max)(ap32 * ap32, uint64_t(2048u));
+		const uint64_t sh = 4u * (sy + ap32 * 32u + 2u * la32 * la32 + 1024u);
+		return b32 && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Whole32 : GrainSplit::Gpu::StatsPath::Chunked;
+	}
+	inline int PathCode(GrainSplit::Gpu::StatsPath s) { return static_cast<int>(s); }
 
 	bool SameBits(const std::vector<float>& x, const std::vector<float>& y)
 	{
@@ -276,6 +320,480 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		const uint32_t word = static_cast<uint32_t>(m[RegionEvidence::kFlags] + 0.5);
 		return bits | (word << 8);
 	}
+
+	// ---- P6-GRAIN-TESTS item 3 (FP M-12): the FP32 error budget of the v3 kernel against GrainSplit::Compute -----------------
+	// Every bound below is derived from stated inputs, never from GPU output:
+	//   u = 2^-24 (FP32 unit roundoff); gamma(k) = k u / (1 - k u) (Higham: any-order sum of k terms); M = max |Y| of the plane
+	//   in codes (every Gaussian / mean / bilinear is a convex combination, so no intermediate band value exceeds M).
+	//   Format conversions: the D3D11 tolerance of 0.6 ULP / 0.6 unorm step (rounded up to 1 ULP for the r16 input read).
+	//   Y read: r16 unorm -> float (<= 1 ULP) times 1 / codeUnit (one rounding), plus the constant's own rounding: 3 u M.
+	//   One separable Gaussian pass of n taps (weights rounded, n products, n - 1 adds): (n + 2) u M on top of its input error.
+	//   G1 = 2 passes of n1 = 2 GaussRadius(sigmaFine s) + 1 taps at full resolution (GrainSplitGpu.cpp STATS / APPLY G1 loops).
+	//   Half plane: the U3 four-tap mean, 4 u M; base / G6 = 2 half passes of 2 V3HalfRadius + 1 taps, then the bilinear read
+	//   (three lerps, 6 u M). d1 = Y - G1, d2 = G1 - base, d3 = base - G6, D = d1 + d2: errors add, plus one rounding (2 u M).
+	//   Mean of k squares a^2 vs b^2 with |a - b| <= eps (Cauchy-Schwarz): 2 eps sqrt(mean a^2) + eps^2, plus gamma(k + 2) of it.
+	//   quiet = grainCal x mean of the q smallest sub-block energies: 1-Lipschitz in the max sub-block error (order statistics).
+	//   N = min over the neighbourhood, then the NLF cap: monotone non-decreasing in every quiet value once each block's luma bin
+	//   and boundary exclusion are certified identical (checked as a precondition), so N lies in [N(quiet_lo), N(quiet_hi)]
+	//   evaluated by the untouched CPU law (ApplyLevelCap), widened by the cap's luma slope x the base error.
+	//   f = clamp01(1 - kappa N / max(e, floor)) is decreasing in N and increasing in e: f in [f(N_hi, e_lo), f(N_lo, e_hi)].
+	//   s = f d: the interval product, plus the storage rounding (Full rgba32f: u |s|; Compact rg16f: 0.6 fp16 ULP; f and
+	//   base x codeUnit in rg16 unorm: 0.6 of 1/65535).
+	// The bound assumes nothing about summation order, FMA contraction or the chunking of STATS (all covered by gamma).
+	constexpr double kU = 1.0 / 16777216.0;
+	constexpr double kConvTol = 0.6;   // D3D11 float <-> unorm / half conversion tolerance, in ULP / unorm steps
+	inline double Gamma(double k) { return k * kU / (1.0 - k * kU); }
+
+	inline double Fp16StoreTol(double a)
+	{
+		a = std::fabs(a);
+		if (a < std::ldexp(1.0, -14))
+			return kConvTol * std::ldexp(1.0, -24);   // subnormal fp16: ULP 2^-24
+		int e = 0;
+		std::frexp(a, &e);                                // a = m 2^e, m in [0.5, 1): floor(log2 a) = e - 1
+		return kConvTol * std::ldexp(1.0, (e - 1) - 10);   // 10 fraction bits: ULP 2^(floor(log2 a) - 10)
+	}
+
+	inline double EnergyErr(double meanSq, double eps, double count)
+	{
+		const double r = std::sqrt((std::max)(0.0, meanSq));
+		const double data = 2.0 * r * eps + eps * eps;
+		return data + Gamma(count + 2.0) * (meanSq + data);
+	}
+
+	struct V3Budget { double y = 0, g1 = 0, base = 0, g6 = 0, d1 = 0, d2 = 0, d = 0, d3 = 0; };
+
+	inline V3Budget MakeV3Budget(double M, double scale, const GrainSplit::Params& p)
+	{
+		V3Budget b;
+		const double n1 = 2.0 * GrainSplit::Gpu::GaussRadius(p.sigmaFine * scale) + 1.0;
+		const double nb = 2.0 * GrainSplit::V3HalfRadius(p.sigmaBase * scale) + 1.0;
+		const double n6 = 2.0 * GrainSplit::V3HalfRadius(p.sigmaLow * scale) + 1.0;
+		b.y = 3.0 * kU * M;
+		b.g1 = b.y + 2.0 * (n1 + 2.0) * kU * M;
+		const double half = b.y + 4.0 * kU * M;
+		b.base = half + 2.0 * (nb + 2.0) * kU * M + 6.0 * kU * M;
+		b.g6 = half + 2.0 * (n6 + 2.0) * kU * M + 6.0 * kU * M;
+		b.d1 = b.y + b.g1 + 2.0 * kU * M;
+		b.d2 = b.g1 + b.base + 2.0 * kU * M;
+		b.d = b.d1 + b.d2 + 2.0 * kU * M;
+		b.d3 = b.base + b.g6 + 2.0 * kU * M;
+		return b;
+	}
+
+	struct V3BoundResult
+	{
+		bool precondition = true;
+		std::string preconditionMiss;
+		size_t checked = 0, violations = 0;
+		std::string firstViolation;
+		double worstRatio = 0.0;   // max |gpu - centre| / half-width over all checked values (diagnostic only)
+	};
+
+	// Checks one GPU product against the CPU law at the budget above. The CPU reference (GrainSplit::Compute) is untouched;
+	// the quiet values are re-derived here from its d1 + d2 with Compute's exact loop and verified to reproduce its N bit for
+	// bit before they are used (guards this re-derivation).
+	inline V3BoundResult CheckV3Bound(const Plane& y, double scale, int B, const GrainSplit::Params& p, const Product& g)
+	{
+		V3BoundResult res;
+		const GrainSplit::Split sp = GrainSplit::Compute(y, scale, B, p);
+		double M = 0.0;
+		for (double v : y.v) M = (std::max)(M, std::fabs(v));
+		const V3Budget bud = MakeV3Budget(M, scale, p);
+		const int w = y.w, h = y.h, bw = sp.bw, bh = sp.bh;
+		const size_t nb = static_cast<size_t>(bw) * bh;
+		auto note = [&](const char* what, double got, double lo, double hi, int a, int b) {
+			++res.checked;
+			const double centre = 0.5 * (lo + hi), half = (std::max)(0.5 * (hi - lo), 1e-300);
+			res.worstRatio = (std::max)(res.worstRatio, std::fabs(got - centre) / half);
+			if (got >= lo && got <= hi && std::isfinite(got))
+				return;
+			if (res.violations++ == 0)
+			{
+				char line[256];
+				std::snprintf(line, sizeof line, "%s at (%d,%d): gpu %.9g outside [%.9g, %.9g]", what, a, b, got, lo, hi);
+				res.firstViolation = line;
+			}
+		};
+
+		// quiet per block and its error, Compute's loop verbatim (sum order, sort, mean of the quietest).
+		std::vector<double> quiet(nb, 0.0), quietErr(nb, 0.0);
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				std::vector<double> e;
+				double worstErr = 0.0;
+				for (int sj = 0; sj < p.subBlocks; ++sj)
+					for (int si = 0; si < p.subBlocks; ++si)
+					{
+						const int x0 = bx * B + si * B / p.subBlocks, x1 = (std::min)(w, bx * B + (si + 1) * B / p.subBlocks);
+						const int y0 = by * B + sj * B / p.subBlocks, y1 = (std::min)(h, by * B + (sj + 1) * B / p.subBlocks);
+						if (x1 <= x0 || y1 <= y0) continue;
+						double sum = 0.0;
+						for (int yy = y0; yy < y1; ++yy)
+							for (int xx = x0; xx < x1; ++xx)
+							{
+								const double dv = sp.d1.at(xx, yy) + sp.d2.at(xx, yy);
+								sum += dv * dv;
+							}
+						const double cnt = static_cast<double>((x1 - x0) * (y1 - y0));
+						e.push_back(sum / cnt);
+						worstErr = (std::max)(worstErr, EnergyErr(sum / cnt, bud.d, cnt));
+					}
+				std::sort(e.begin(), e.end());
+				const size_t n = (std::min)(e.size(), static_cast<size_t>((std::max)(1, p.quietSubBlocks)));
+				double m = 0.0;
+				for (size_t i = 0; i < n; ++i) m += e[i];
+				const size_t bi = static_cast<size_t>(by) * bw + bx;
+				quiet[bi] = n ? p.grainCal * m / static_cast<double>(n) : 0.0;
+				quietErr[bi] = p.grainCal * worstErr + Gamma(static_cast<double>(n) + 3.0) * quiet[bi];
+			}
+		std::vector<double> blockLuma(nb, 0.0);
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+				blockLuma[static_cast<size_t>(by) * bw + bx] = sp.base.at((std::min)(bx * B + B / 2, w - 1), (std::min)(by * B + B / 2, h - 1));
+		auto neighbourhoodMin = [&](const std::vector<double>& q) {
+			std::vector<double> out(nb, 0.0);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					double m = 1e300;
+					for (int j = -p.neighbourhood; j <= p.neighbourhood; ++j)
+						for (int i = -p.neighbourhood; i <= p.neighbourhood; ++i)
+						{
+							const int cy = (std::max)(0, (std::min)(bh - 1, by + j)), cx = (std::max)(0, (std::min)(bw - 1, bx + i));
+							m = (std::min)(m, q[static_cast<size_t>(cy) * bw + cx]);
+						}
+					out[static_cast<size_t>(by) * bw + bx] = m;
+				}
+			return out;
+		};
+		{
+			std::vector<double> nSelf = neighbourhoodMin(quiet);
+			GrainSplit::ApplyLevelCap(nSelf, quiet, blockLuma, p);
+			Assert::IsTrue(nSelf == sp.N, L"the test's re-derived quiet reproduces GrainSplit::Compute's N bit for bit");
+		}
+		std::vector<double> qLo(nb), qHi(nb);
+		for (size_t i = 0; i < nb; ++i)
+		{
+			qLo[i] = (std::max)(0.0, quiet[i] - quietErr[i]);
+			qHi[i] = quiet[i] + quietErr[i];
+		}
+		// Precondition: every block's luma bin and boundary exclusion are the same at both ends of its error interval.
+		const double cs = GrainSplit::DepthScale(p.sourceBits), es = cs * cs;
+		for (size_t i = 0; i < nb && res.precondition; ++i)
+		{
+			const int binLo = GrainSplit::LevelBin((blockLuma[i] - bud.base) / cs, p);
+			const int binHi = GrainSplit::LevelBin((blockLuma[i] + bud.base) / cs, p);
+			const bool exLo = GrainSplit::LevelBlockExcluded(binLo, qLo[i] / es, p);
+			const bool exHi = GrainSplit::LevelBlockExcluded(binLo, qHi[i] / es, p);
+			if (binLo != binHi || exLo != exHi)
+			{
+				res.precondition = false;
+				res.preconditionMiss = "block " + std::to_string(i) + ": luma bin or boundary exclusion not certified by the error budget";
+			}
+		}
+		if (!res.precondition)
+			return res;
+		std::vector<double> nLo = neighbourhoodMin(qLo), nHi = neighbourhoodMin(qHi);
+		GrainSplit::ApplyLevelCap(nLo, qLo, blockLuma, p);
+		GrainSplit::ApplyLevelCap(nHi, qHi, blockLuma, p);
+		{
+			// cap(L) is piecewise linear between bin centres: slope <= max level x levelBins / 1024 per ten-bit code.
+			std::vector<double> level(static_cast<size_t>(p.levelBins));
+			std::unique_ptr<bool[]> valid(new bool[static_cast<size_t>(p.levelBins)]);
+			GrainSplit::GrainLevelTable(qHi, blockLuma, p, level.data(), valid.get());
+			double maxLevel = 0.0;
+			for (int j = 0; j < p.levelBins; ++j)
+				if (valid[j]) maxLevel = (std::max)(maxLevel, level[static_cast<size_t>(j)]);
+			const double capSlack = maxLevel * es * (p.levelBins / 1024.0) * (bud.base / cs);
+			for (size_t i = 0; i < nb; ++i)
+			{
+				nLo[i] = (std::max)(0.0, (nLo[i] - capSlack) * (1.0 - Gamma(8.0)));
+				nHi[i] = (nHi[i] + capSlack) * (1.0 + Gamma(8.0));
+			}
+		}
+
+		// Blocks: (N, e3, e1, e2); Full stores (N, e3, 0, 0).
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const size_t bi = static_cast<size_t>(by) * bw + bx;
+				const double cnt = static_cast<double>(((std::min)(w, (bx + 1) * B) - bx * B) * ((std::min)(h, (by + 1) * B) - by * B));
+				note("N", g.blocks[bi * 4], nLo[bi], nHi[bi], bx, by);
+				const double e3e = EnergyErr(sp.e3[bi], bud.d3, cnt) + kU * sp.e3[bi];
+				note("e3", g.blocks[bi * 4 + 1], sp.e3[bi] - e3e, sp.e3[bi] + e3e, bx, by);
+				if (g.compact)
+				{
+					const double e1e = EnergyErr(sp.e1[bi], bud.d1, cnt) + kU * sp.e1[bi];
+					const double e2e = EnergyErr(sp.e2[bi], bud.d2, cnt) + kU * sp.e2[bi];
+					note("e1", g.blocks[bi * 4 + 2], sp.e1[bi] - e1e, sp.e1[bi] + e1e, bx, by);
+					note("e2", g.blocks[bi * 4 + 3], sp.e2[bi] - e2e, sp.e2[bi] + e2e, bx, by);
+				}
+			}
+
+		// Pixels: base, f, s1, s2.
+		const double floorE = p.energyFloor * es;
+		auto fOf = [&](double n, double e) { return (std::min)(1.0, (std::max)(0.0, 1.0 - p.kappa * n / (std::max)(e, floorE))); };
+		const double unormTol = kConvTol / 65535.0;
+		for (int py = 0; py < h; ++py)
+			for (int px = 0; px < w; ++px)
+			{
+				const size_t i = static_cast<size_t>(py) * w + px;
+				const Texel t = Decode(g, i);
+				double e = 0.0;
+				for (int j = -1; j <= 1; ++j)
+					for (int k = -1; k <= 1; ++k)
+					{
+						const int cx = (std::max)(0, (std::min)(w - 1, px + k)), cy = (std::max)(0, (std::min)(h - 1, py + j));
+						const double dv = sp.d1.at(cx, cy) + sp.d2.at(cx, cy);
+						e += dv * dv;
+					}
+				e /= 9.0;
+				const double eErr = EnergyErr(e, bud.d, 9.0);
+				const size_t bi = static_cast<size_t>(py / B) * bw + static_cast<size_t>(px / B);
+				const double fStore = g.compact ? unormTol + kU : kU;
+				const double fLo = (std::max)(0.0, fOf(nHi[bi], (std::max)(0.0, e - eErr)) - 4.0 * kU);
+				const double fHi = (std::min)(1.0, fOf(nLo[bi], e + eErr) + 4.0 * kU);
+				note("f", t.f, fLo - fStore, fHi + fStore, px, py);
+
+				const double b0 = sp.base.at(px, py);
+				const double baseStore = g.compact ? unormTol / kCodeUnit + 2.0 * kU * std::fabs(b0) : kU * std::fabs(b0);
+				note("base", t.base, b0 - bud.base - baseStore, b0 + bud.base + baseStore, px, py);
+
+				auto sInterval = [&](double d, double dErr, double& lo, double& hi) {
+					const double c[4] = { fLo * (d - dErr), fLo * (d + dErr), fHi * (d - dErr), fHi * (d + dErr) };
+					lo = (std::min)((std::min)(c[0], c[1]), (std::min)(c[2], c[3]));
+					hi = (std::max)((std::max)(c[0], c[1]), (std::max)(c[2], c[3]));
+					const double mag = (std::max)(std::fabs(lo), std::fabs(hi));
+					const double store = g.compact ? Fp16StoreTol(mag) + kU * mag : kU * mag;
+					lo -= kU * mag + store;
+					hi += kU * mag + store;
+				};
+				double lo = 0.0, hi = 0.0;
+				sInterval(sp.d1.at(px, py), bud.d1, lo, hi);
+				note("s1", t.s1, lo, hi, px, py);
+				sInterval(sp.d2.at(px, py), bud.d2, lo, hi);
+				note("s2", t.s2, lo, hi, px, py);
+			}
+		return res;
+	}
+}
+
+// P-GRAIN-FASTPATH (tests): the helpers GrainSplitFastPathTimingTests.cpp reuses (GrainSplitV3GpuShared.h), thin wrappers so
+// the derived budget keeps one implementation.
+namespace GrainSplitV3GpuShared
+{
+	GrainSplit::Plane MakePlane(int w, int h, uint32_t seed) { return GrainSplitV3GpuTestsNs::MakePlane(w, h, seed); }
+	pl_tex UploadLuma(pl_gpu gpu, const GrainSplit::Plane& y) { return GrainSplitV3GpuTestsNs::UploadLuma(gpu, y); }
+	std::vector<float> DownloadRGBA(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
+	{
+		return GrainSplitV3GpuTestsNs::DownloadRGBA(gpu, dispatch, tex);
+	}
+
+	BoundCheck CheckAgainstCpuLaw(const GrainSplit::Plane& y, double scale, int B, const GrainSplit::Params& p, bool compact,
+		const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& blocks)
+	{
+		static_assert(kFixtureCodeUnit == GrainSplitV3GpuTestsNs::kCodeUnit, "one fixture code unit");
+		GrainSplitV3GpuTestsNs::Product g;
+		g.ok = true;
+		g.compact = compact;
+		g.w = y.w;
+		g.h = y.h;
+		g.a = a;
+		g.b = b;
+		g.blocks = blocks;
+		const GrainSplitV3GpuTestsNs::V3BoundResult r = GrainSplitV3GpuTestsNs::CheckV3Bound(y, scale, B, p, g);
+		BoundCheck c;
+		c.precondition = r.precondition;
+		c.preconditionMiss = r.preconditionMiss;
+		c.checked = r.checked;
+		c.violations = r.violations;
+		c.firstViolation = r.firstViolation;
+		c.worstRatio = r.worstRatio;
+		return c;
+	}
+}
+
+// P-REPAIR B2 (prepair-b2-spec.md s4, R-B2-a / R-B2-d / R-B2-f): the crop split's block lattice is anchored at the rect origin.
+// Picture law: content in picture-relative (u, v) whose grain amplitude is set per 16-px block of the PICTURE by an integer hash
+// class (neighbouring blocks differ in N by far more than 2x), so a one-block or sub-block misindex is visible; bars carry a strong
+// relative-hashed checker so leakage is visible. No expected value is hard-coded: every comparison is GPU vs GPU (another origin)
+// or GPU vs the CPU law on the cut-out.
+namespace GrainSplitB2Ns
+{
+	using namespace GrainSplitV3GpuTestsNs;
+	namespace G = GrainSplit::Gpu;
+
+	inline uint32_t Hash(int x, int y, uint32_t seed)
+	{
+		uint32_t h = seed * 0x9E3779B9u ^ static_cast<uint32_t>(x + 4096) * 0x85EBCA6Bu ^ static_cast<uint32_t>(y + 4096) * 0xC2B2AE35u;
+		h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+		return h;
+	}
+
+	// Integer codes at picture-relative (u, v): inside the picture a ramp + light texture + hashed grain whose amplitude is
+	// {2, 6, 18} codes by 16-px picture block class (bx + 2 by) % 3; outside (bars) a strong 4-px checker with hashed jitter.
+	inline double PictureCode(int u, int v, int pw, int ph, bool chroma, uint32_t seed)
+	{
+		const bool inside = u >= 0 && u < pw && v >= 0 && v < ph;
+		if (!inside)
+		{
+			const bool on = ((((u + 4096) >> 2) ^ ((v + 4096) >> 2)) & 1) != 0;
+			const int jitter = static_cast<int>(Hash(u, v, seed ^ 0xBA5u) % 5u) - 2;
+			return chroma ? (on ? 960.0 : 64.0) + jitter : (on ? 1000.0 : 8.0) + jitter;
+		}
+		static const int kAmp[3] = { 2, 6, 18 };
+		const int amp = kAmp[((u / 16) + 2 * (v / 16)) % 3];
+		const int noise = static_cast<int>(Hash(u, v, seed) % static_cast<uint32_t>(2 * amp + 1)) - amp;
+		const double texture = std::round(5.0 * std::sin(2.0 * kPi * u / 7.0) * std::cos(2.0 * kPi * v / 5.0));
+		const double ramp = chroma ? 512.0 + std::floor((u - v) / 4.0) : 300.0 + std::floor((u + v) / 2.0);
+		return (std::min)(1023.0, (std::max)(0.0, ramp + texture + noise));
+	}
+
+	// The picture placed at plane origin (ox, oy) in a W x H plane (the bars absorb the rest).
+	inline Plane Placed(int W, int H, int ox, int oy, int pw, int ph, bool chroma, uint32_t seed)
+	{
+		Plane p(W, H);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+				p.at(x, y) = PictureCode(x - ox, y - oy, pw, ph, chroma, seed);
+		return p;
+	}
+
+	// The picture alone (the rect as its own plane), optionally starting `skipRows` picture rows down.
+	inline Plane CutOut(int pw, int ph, bool chroma, uint32_t seed, int skipRows = 0)
+	{
+		Plane p(pw, ph - skipRows);
+		for (int v = 0; v < p.h; ++v)
+			for (int u = 0; u < pw; ++u)
+				p.at(u, v) = PictureCode(u, v + skipRows, pw, ph, chroma, seed);
+		return p;
+	}
+
+	// RG16: channel 0 = Cb, channel 1 = Cr.
+	inline pl_tex UploadPair(pl_gpu gpu, const Plane& cb, const Plane& cr)
+	{
+		std::vector<uint16_t> data(cb.v.size() * 2);
+		for (size_t i = 0; i < cb.v.size(); ++i)
+		{
+			data[i * 2] = static_cast<uint16_t>(std::lround(cb.v[i] * 64.0));
+			data[i * 2 + 1] = static_cast<uint16_t>(std::lround(cr.v[i] * 64.0));
+		}
+		pl_tex_params p{};
+		p.w = cb.w; p.h = cb.h; p.format = pl_find_named_fmt(gpu, "rg16"); p.sampleable = true; p.initial_data = data.data();
+		return pl_tex_create(gpu, &p);
+	}
+
+	struct Out
+	{
+		int w = 0, h = 0, bw = 0, bh = 0, blkStride = 0;
+		bool compact = false;
+		std::vector<float> a, b, blocks;
+		float Block(int i, int j, int c) const { return blocks[(static_cast<size_t>(j) * blkStride + i) * 4 + c]; }
+		Texel At(int x, int y) const
+		{
+			const size_t i = static_cast<size_t>(y) * w + x;
+			if (!compact) return { a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3] };
+			return { a[i * 4], a[i * 4 + 1], b[i * 4], b[i * 4 + 1] / kCodeUnit };
+		}
+	};
+	struct Result
+	{
+		bool ok = false;
+		std::string error;
+		int n = 0;
+		Out out[2];
+	};
+
+	inline Out Grab(GpuDevice& dev, const G::Frame& f)
+	{
+		Out o;
+		o.w = f.w; o.h = f.h; o.bw = f.bw; o.bh = f.bh;
+		o.compact = G::Compact(&f);
+		o.blkStride = f.blocks ? f.blocks->params.w : 0;
+		o.a = DownloadRGBA(dev.Gpu(), dev.dispatch, f.split);
+		if (o.compact) o.b = DownloadRGBA(dev.Gpu(), dev.dispatch, f.splitB);
+		o.blocks = DownloadRGBA(dev.Gpu(), dev.dispatch, f.blocks);
+		return o;
+	}
+
+	// One private-Splitter run: Compute on component 0, or (pair) ComputePair on an RG16 CbCr plane.
+	inline Result RunRect(GpuDevice& dev, pl_tex tex, int B, double scale, const G::Options& o, bool pair)
+	{
+		Result r;
+		G::Splitter s;
+		if (pair)
+		{
+			G::Frame cb, cr;
+			r.ok = s.ComputePair(dev.Gpu(), dev.dispatch, tex, kCodeUnit, scale, B, GrainSplit::Params(), o, cb, cr);
+			if (r.ok) { r.out[0] = Grab(dev, cb); r.out[1] = Grab(dev, cr); r.n = 2; }
+		}
+		else
+		{
+			r.ok = s.Compute(dev.Gpu(), dev.dispatch, tex, 0, kCodeUnit, scale, B, GrainSplit::Params(), o);
+			if (r.ok) { r.out[0] = Grab(dev, s.Out()); r.n = 1; }
+		}
+		r.error = s.LastError();
+		s.Release(dev.Gpu());
+		return r;
+	}
+
+	inline G::Options RectOptions(Storage storage, bool unit6, bool chroma, int x0, int y0, int x1, int y1)
+	{
+		G::Options o;
+		o.storage = storage;
+		o.unit6SingleG1 = unit6;
+		o.isChroma = chroma;
+		o.activeX0 = x0; o.activeY0 = y0; o.activeX1 = x1; o.activeY1 = y1;
+		return o;
+	}
+
+	struct Diff
+	{
+		size_t blockDiff = 0, blocks = 0, inDiff = 0, in = 0, barDiff = 0, bar = 0;
+	};
+
+	// Run A (picture at (ax, ay)) against run R (picture at (rx, ry)): every block (i, j) and every texel at the same
+	// picture-relative pixel present in both planes (picture and bars), bit for bit.
+	inline Diff CompareShifted(const Out& A, int ax, int ay, const Out& R, int rx, int ry, int pw, int ph)
+	{
+		Diff d;
+		for (int j = 0; j < (std::min)(A.bh, R.bh); ++j)
+			for (int i = 0; i < (std::min)(A.bw, R.bw); ++i)
+			{
+				++d.blocks;
+				for (int c = 0; c < 4; ++c)
+					if (std::memcmp(&A.blocks[(static_cast<size_t>(j) * A.blkStride + i) * 4 + c],
+						&R.blocks[(static_cast<size_t>(j) * R.blkStride + i) * 4 + c], sizeof(float)) != 0) { ++d.blockDiff; break; }
+			}
+		for (int y = 0; y < A.h; ++y)
+		{
+			const int v = y - ay, yr = v + ry;
+			if (yr < 0 || yr >= R.h) continue;
+			for (int x = 0; x < A.w; ++x)
+			{
+				const int u = x - ax, xr = u + rx;
+				if (xr < 0 || xr >= R.w) continue;
+				const size_t ia = (static_cast<size_t>(y) * A.w + x) * 4, ir = (static_cast<size_t>(yr) * R.w + xr) * 4;
+				bool diff = std::memcmp(&A.a[ia], &R.a[ir], 4 * sizeof(float)) != 0;
+				if (!diff && A.compact) diff = std::memcmp(&A.b[ia], &R.b[ir], 4 * sizeof(float)) != 0;
+				const bool inside = u >= 0 && u < pw && v >= 0 && v < ph;
+				if (inside) { ++d.in; if (diff) ++d.inDiff; }
+				else { ++d.bar; if (diff) ++d.barDiff; }
+			}
+		}
+		return d;
+	}
+
+	struct Mode { Storage storage; bool unit6; bool pair; const char* name; };
+	const Mode kModes[] = {
+		{ Storage::Full, false, false, "Full" },
+		{ Storage::Compact, false, false, "Compact" },
+		{ Storage::Full, true, false, "Full unit6" },
+		{ Storage::Compact, true, false, "Compact unit6" },
+		{ Storage::Full, false, true, "pair (CbCr)" },
+	};
 }
 
 TEST_CLASS(GrainSplitV3GpuTests)
@@ -450,9 +968,99 @@ public:
 		}
 	}
 
+	// P6-GRAIN-TESTS item 3 (FP M-12, sweep S03 N12): THE one pin of GrainSplit::Gpu::FullShaderFingerprint(), kept only
+	// together with an independent check in this same test that the pinned pass text computes the CPU law.
+	//   Pin history: 0x41cef8707edf809d (v2) -> 0x8949becef0aab5c9 (v3) -> 0x7fe213d86466cc12 (v4 LEVEL/NLF/depth)
+	//   -> 0xf33e0215cda77a66 (v5 STATS/REDUCE) -> 0x25867c1fa10f515b (GS-155 NaN/+Inf guard) -> 0xc36376ebb10388d7 (19d10c929)
+	//   -> 0xf87972fcfd6ff22c (432818710 + 3ad95bc94) -> 0xb91bc301c48fd99f: pin source commit 1c55a58a3 (test re-pin, after
+	//   dc96a08ae 0xb91b and c53234157 0x13cb), pass text of production commit 09c12c40a (Wave P3 32x32 STATS / APPLY kernels; owner-approved 2026-12-03)
+	//   -> 0xcd4e101fb33022dc (P-GRAIN-FASTPATH): the 4c5091603 pass text with the single STATS32_HEADER line
+	//   "shared float s_y[AP * AP];" replaced by "shared float s_y[SY_N];" (s_y sized max(AP^2, 2048) by the host, so the Unit-5
+	//   32x32 STATS also runs at the lane pairing B 32 / scale 2). Computed offline: a script reads the raw strings
+	//   R"GLSL(...)GLSL" of GrainSplitGpu.cpp at 4c5091603 by name, FNV-1a 64 over the 18 constants in FullShaderFingerprint()'s
+	//   order with '\r' skipped; on the unchanged text it reproduces 0xb91bc301c48fd99f (the script's control), then the one
+	//   line is replaced in STATS32_HEADER only (STATS_HEADER keeps its own s_y[AP * AP]).
+	//   Backing check (this test): the GPU product of the pinned text against GrainSplit::Compute (the untouched CPU law, doubles)
+	//   at the derived FP32 budget of CheckV3Bound, Full and Compact, block edges 16 / 17 / 32 at their lane scale and B = 32 at
+	//   scale 2.5. With the s_y sizing, B = 32 runs the Unit-5 32x32 STATS at scale 2 (the lane pairing, r1 = 6) and at scale 2.5
+	//   (r1 = 8) alike (ExpectedStatsPath; asserted per run below).
+	//   Negative controls: the same kernel run with kappa x 1.05 and with sigmaFine x 1.05 must violate the same budget.
+	// A re-pin needs this check green in the same change. The duplicate pins in GrainNodeTests, WaveP3GpuParityTests and
+	// LaneGpuGrainKernelWarpTests had no in-test check and were removed in favour of this one.
+	BEGIN_TEST_METHOD_ATTRIBUTE(V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		constexpr uint64_t kPinned = 0xcd4e101fb33022dcull;
+		Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint (see the pin history above)");
+
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int w = 257, h = 143;
+		struct Case { int B; double scale; };
+		const Case cases[] = { { 16, 1.0 }, { 17, 17.0 / 16.0 }, { 32, 2.0 }, { 32, 2.5 } };
+		const GrainSplit::Params nominal;
+		for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
+		{
+			const Case& cs = cases[ci];
+			const Plane y = MakePlane(w, h, 1501u + static_cast<uint32_t>(ci));
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				char head[160];
+				std::snprintf(head, sizeof head, "pinned text vs CPU law %s %dx%d B %d scale %.4f", GrainSplit::Token(storage), w, h, cs.B, cs.scale);
+				const std::wstring tag = Wide(head);
+				const Product p = Run(dev, tex, cs.B, cs.scale, storage);
+				Assert::IsTrue(p.ok, Wide(p.error).c_str());
+				Assert::IsTrue(!p.a.empty() && !p.blocks.empty() && (storage == Storage::Full || !p.b.empty()), L"downloaded");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.scale, nominal, false)), PathCode(p.statsPath),
+					(tag + L": STATS path of the checked pass text").c_str());
+				const V3BoundResult r = CheckV3Bound(y, cs.scale, cs.B, nominal, p);
+				Logger::WriteMessage(head);
+				LogF("  checked %.0f values, violations %.0f, worst |gpu - centre| / half-width %.4f", static_cast<double>(r.checked),
+					static_cast<double>(r.violations), r.worstRatio);
+				if (!r.firstViolation.empty())
+					Logger::WriteMessage(("  first violation: " + r.firstViolation).c_str());
+				Assert::IsTrue(r.precondition, (tag + L": fixture precondition: " + Wide(r.preconditionMiss)).c_str());
+				Assert::IsTrue(r.checked > 0u, (tag + L": nothing checked").c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r.violations, (tag + L": within the derived FP32 budget; first: " + Wide(r.firstViolation)).c_str());
+
+				// Negative controls through production: the kernel with a perturbed law against the nominal CPU law.
+				GrainSplit::Params badKappa = nominal;
+				badKappa.kappa *= 1.05;
+				GrainSplit::Params badSigma = nominal;
+				badSigma.sigmaFine *= 1.05;
+				const GrainSplit::Params* bads[2] = { &badKappa, &badSigma };
+				const wchar_t* badNames[2] = { L"kappa x 1.05", L"sigmaFine x 1.05" };
+				for (int k = 0; k < 2; ++k)
+				{
+					const Product bad = Run(dev, tex, cs.B, cs.scale, storage, false, 0, *bads[k]);
+					Assert::IsTrue(bad.ok, Wide(bad.error).c_str());
+					const V3BoundResult rb = CheckV3Bound(y, cs.scale, cs.B, nominal, bad);
+					LogF("  negative control %.0f: violations %.0f", static_cast<double>(k), static_cast<double>(rb.violations));
+					Assert::IsTrue(rb.precondition && rb.violations > 0u,
+						(tag + L": negative control " + badNames[k] + L" must violate the budget").c_str());
+				}
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
 	// (e) unit 5 against unit 4 (condition a): the chunked STATS + REDUCE leave every live block edge
 	// bit-identical. The pins are the FNV-1a 64 of (product, blocks) the unit-4 kernel (one workgroup per block) wrote for
 	// these planes on the WARP device, recorded at r2/job1-base f61d18823 with this test before the restructure.
+	// P6-GRAIN-TESTS item 2 (FP M-13): the claim is WARP-only. P-GRAIN-FASTPATH: it now covers BOTH Unit-5 STATS variants, the
+	// variant of every pinned case asserted per run through Splitter::LastStatsPath() against ExpectedStatsPath: B 8 / 16 / 64
+	// run Chunked (not 32), and the B 32 cases at their lane scale 2 (3840x2160 and 257x143; r1 = 6, ap32 = 44, s_y sized
+	// max(44^2, 2048), 20808 B of groupshared memory) run the 32x32 STATS (Whole32). The unit-4 pins are UNCHANGED: Whole32
+	// hitting them is the 0-ULP WARP proof that the fast path is picture-identical to unit 4 (its claimed summation order).
+	// An extra case, 257x143 B 32 at scale 2.5 (r1 = 8, ap32 = 48, 22344 B), is asserted Whole32 and checked against the CPU law
+	// at the derived FP32 budget (CheckV3Bound): there is no unit-4 pin for it. Hardware: see V5V6HardwareParityWithinDerivedFp32Bound.
 	TEST_METHOD(V5ChunkedStatsEqualsUnit4)
 	{
 		using namespace GrainSplitV3GpuTestsNs;
@@ -474,6 +1082,8 @@ public:
 			return h;
 		};
 		bool all = true;
+		const GrainSplit::Params nominalLaw;
+		int whole32Runs = 0;
 		for (const Case& cs : cases)
 		{
 			const Plane y = MakePlane(cs.w, cs.h, 401u + static_cast<uint32_t>(cs.B));
@@ -484,6 +1094,9 @@ public:
 				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
 				const Product p = Run(dev, tex, cs.B, cs.B / 16.0, storage, false);
 				Assert::IsTrue(p.ok, Wide(p.error).c_str());
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.B / 16.0, nominalLaw, false)), PathCode(p.statsPath),
+					L"every pinned unit-4 case runs the STATS variant its gate selects (B 32 at the lane scale 2: Whole32)");
+				whole32Runs += p.statsPath == GrainSplit::Gpu::StatsPath::Whole32 ? 1 : 0;
 				const uint64_t h = fnv(fnv(fnv(14695981039346656037ull, p.a), p.b), p.blocks);
 				const uint64_t pin = st == 0 ? cs.full : cs.compact;
 				if (warp)
@@ -510,6 +1123,414 @@ public:
 			pl_tex_destroy(gpu, &tex);
 		}
 		Assert::IsTrue(all, L"unit 5 output is bit-identical to the unit-4 output at every live block edge");
+		// The pinned set really exercised the 32x32 STATS: the two B 32 cases (3840x2160, 257x143) in both layouts.
+		Assert::AreEqual(4, whole32Runs, L"the unit-4 pins covered the 32x32 STATS at the lane pairing (2 cases x 2 layouts)");
+
+		// The 32x32 STATS fast path, on a geometry that provably satisfies its gate (derivation above).
+		{
+			const int w = 257, h = 143, B = 32;
+			const double scale = 2.5;
+			const GrainSplit::Params nominal;
+			Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Whole32), PathCode(ExpectedStatsPath(B, scale, nominal, false)),
+				L"precondition: B 32 at scale 2.5 satisfies the Unit-5 32x32 STATS gate");
+			const Plane y = MakePlane(w, h, 433u);
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				const Product p = Run(dev, tex, B, scale, storage, false);
+				Assert::IsTrue(p.ok, Wide(p.error).c_str());
+				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Whole32), PathCode(p.statsPath),
+					L"B 32 at scale 2.5 must run the 32x32 STATS path");
+				const V3BoundResult r = CheckV3Bound(y, scale, B, nominal, p);
+				LogF("v5 32x32 STATS layout %.0f (0 full, 1 compact) 257x143 B 32 scale 2.5: checked %.0f, violations %.0f", st == 0 ? 0.0 : 1.0,
+					static_cast<double>(r.checked), static_cast<double>(r.violations));
+				Assert::IsTrue(r.precondition, Wide("fixture precondition: " + r.preconditionMiss).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r.violations, Wide("32x32 STATS vs CPU law: " + r.firstViolation).c_str());
+				// Negative control: the same case forced to the chunked STATS (StatsVariant::ChunkedOnly) runs Chunked, so the path
+				// query distinguishes the two (P-GRAIN-FASTPATH: the lane scale 2 is no longer a Chunked case).
+				const Product forced = Run(dev, tex, B, scale, storage, false, 0, nominal, false, GrainSplit::Gpu::StatsVariant::ChunkedOnly);
+				Assert::IsTrue(forced.ok, Wide(forced.error).c_str());
+				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(forced.statsPath),
+					L"negative control: B 32 at scale 2.5 forced ChunkedOnly runs Chunked, not Whole32");
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// P6-GRAIN-TESTS item 2 (FP M-13, audit-td-grain #8, sweep S03 N3): the hardware twin. The 0-ULP claims (Unit-6 == Unit-5,
+	// chunked == unit 4) are proven on WARP only; a hardware driver may contract a * b + c into an FMA, reorder sums or use its
+	// own conversions, so 0 ULP is not assumable there. On the hardware adapter (VP_TEST_GPU=hardware; this test FAILS, never
+	// skips, without it):
+	//   - every run asserts the STATS variant its gate selects (ExpectedStatsPath) and, for Unit-6, the engaged scratch bytes;
+	//   - Unit-5 (chunked, and the 32x32 STATS at B 32 / scale 2.5) is held to the CPU law at the derived FP32 budget of
+	//     CheckV3Bound. That budget is order- and contraction-independent: an FMA rounds once where mul + add rounds twice, so
+	//     every per-operation term (k + 2) u M already covers it. The unit-4 kernel no longer exists, so on hardware the CPU law
+	//     stands in for it (the WARP pins of V5ChunkedStatsEqualsUnit4 stay the unit-4 reference);
+	//   - Unit-6 is held to the same budget, so |Unit-6 - Unit-5| <= the width of that interval per value (both lie in it): the
+	//     derived FP32-contraction bound of the Unit-6 vs Unit-5 comparison. The bit-differing value count is logged.
+	//   - P-GRAIN-FASTPATH: the lane pairing at 4K (3840x2160, B 32, scale 2) runs the Unit-5 32x32 STATS (Whole32). Wherever
+	//     Unit-5 runs Whole32, the same plane is also run forced to the chunked STATS (StatsVariant::ChunkedOnly, the pre-fast-path
+	//     kernel) and held to the same budget, so |Whole32 - Chunked| <= the interval width per value; the bit-differing count
+	//     between the two is logged.
+	// Negative control: the hardware Unit-6 run with kappa x 1.05 must violate the budget.
+	BEGIN_TEST_METHOD_ATTRIBUTE(V5V6HardwareParityWithinDerivedFp32Bound)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(V5V6HardwareParityWithinDerivedFp32Bound)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		Assert::IsTrue(ExtendedRangeGpuProbe::OnHardwareGpu(), L"GpuHardware test: set VP_TEST_GPU=hardware (a WARP run is not this test)");
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo hardware test device");
+		pl_gpu gpu = dev.Gpu();
+		struct Case { int w, h, B; double scale; };
+		const Case cases[] = { { 257, 143, 16, 1.0 }, { 137, 91, 17, 17.0 / 16.0 }, { 257, 143, 32, 2.0 }, { 257, 143, 32, 2.5 },
+			{ 3840, 2160, 32, 2.0 } };
+		const GrainSplit::Params nominal;
+		for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
+		{
+			const Case& cs = cases[ci];
+			const Plane y = MakePlane(cs.w, cs.h, 1601u + static_cast<uint32_t>(ci));
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				char head[192];
+				std::snprintf(head, sizeof head, "hardware %s %dx%d B %d scale %.4f", GrainSplit::Token(storage), cs.w, cs.h, cs.B, cs.scale);
+				const std::wstring tag = Wide(head);
+				const Product u5 = Run(dev, tex, cs.B, cs.scale, storage, false, 0, nominal, false);
+				const Product u6 = Run(dev, tex, cs.B, cs.scale, storage, false, 0, nominal, true);
+				Assert::IsTrue(u5.ok && u6.ok, Wide(u5.error + u6.error).c_str());
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.scale, nominal, false)), PathCode(u5.statsPath), (tag + L": Unit-5 STATS path").c_str());
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.scale, nominal, true)), PathCode(u6.statsPath), (tag + L": Unit-6 STATS path").c_str());
+				Assert::AreEqual(static_cast<size_t>(0), u5.unit6Bytes, (tag + L": Unit-5 holds no Unit-6 scratch").c_str());
+				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cs.w) * static_cast<size_t>(cs.h) * sizeof(float), u6.unit6Bytes,
+					(tag + L": Unit-6 engaged (2 R32F planes)").c_str());
+				const V3BoundResult r5 = CheckV3Bound(y, cs.scale, cs.B, nominal, u5);
+				const V3BoundResult r6 = CheckV3Bound(y, cs.scale, cs.B, nominal, u6);
+				size_t bitDiff = 0;
+				for (size_t i = 0; i < u5.a.size() && i < u6.a.size(); ++i) bitDiff += std::memcmp(&u5.a[i], &u6.a[i], sizeof(float)) != 0 ? 1u : 0u;
+				for (size_t i = 0; i < u5.b.size() && i < u6.b.size(); ++i) bitDiff += std::memcmp(&u5.b[i], &u6.b[i], sizeof(float)) != 0 ? 1u : 0u;
+				for (size_t i = 0; i < u5.blocks.size() && i < u6.blocks.size(); ++i)
+					bitDiff += std::memcmp(&u5.blocks[i], &u6.blocks[i], sizeof(float)) != 0 ? 1u : 0u;
+				Logger::WriteMessage(head);
+				LogF("  Unit-5 violations %.0f of %.0f, Unit-6 violations %.0f of %.0f, Unit-6 vs Unit-5 bit-differing values %.0f",
+					static_cast<double>(r5.violations), static_cast<double>(r5.checked), static_cast<double>(r6.violations),
+					static_cast<double>(r6.checked), static_cast<double>(bitDiff));
+				Assert::IsTrue(r5.precondition && r6.precondition, (tag + L": fixture precondition: " + Wide(r5.preconditionMiss)).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r5.violations, (tag + L": Unit-5 vs CPU law; first: " + Wide(r5.firstViolation)).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r6.violations, (tag + L": Unit-6 vs CPU law; first: " + Wide(r6.firstViolation)).c_str());
+
+				if (u5.statsPath == GrainSplit::Gpu::StatsPath::Whole32)
+				{
+					const Product u5c = Run(dev, tex, cs.B, cs.scale, storage, false, 0, nominal, false, GrainSplit::Gpu::StatsVariant::ChunkedOnly);
+					Assert::IsTrue(u5c.ok, Wide(u5c.error).c_str());
+					Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(u5c.statsPath), (tag + L": ChunkedOnly STATS path").c_str());
+					const V3BoundResult rc = CheckV3Bound(y, cs.scale, cs.B, nominal, u5c);
+					size_t wcDiff = 0;
+					for (size_t i = 0; i < u5.a.size() && i < u5c.a.size(); ++i) wcDiff += std::memcmp(&u5.a[i], &u5c.a[i], sizeof(float)) != 0 ? 1u : 0u;
+					for (size_t i = 0; i < u5.b.size() && i < u5c.b.size(); ++i) wcDiff += std::memcmp(&u5.b[i], &u5c.b[i], sizeof(float)) != 0 ? 1u : 0u;
+					for (size_t i = 0; i < u5.blocks.size() && i < u5c.blocks.size(); ++i)
+						wcDiff += std::memcmp(&u5.blocks[i], &u5c.blocks[i], sizeof(float)) != 0 ? 1u : 0u;
+					LogF("  Unit-5 ChunkedOnly violations %.0f of %.0f, Whole32 vs Chunked bit-differing values %.0f",
+						static_cast<double>(rc.violations), static_cast<double>(rc.checked), static_cast<double>(wcDiff));
+					Assert::IsTrue(rc.precondition, (tag + L": fixture precondition (ChunkedOnly): " + Wide(rc.preconditionMiss)).c_str());
+					Assert::AreEqual(static_cast<size_t>(0), rc.violations, (tag + L": ChunkedOnly vs CPU law; first: " + Wide(rc.firstViolation)).c_str());
+				}
+
+				GrainSplit::Params badKappa = nominal;
+				badKappa.kappa *= 1.05;
+				const Product bad = Run(dev, tex, cs.B, cs.scale, storage, false, 0, badKappa, true);
+				Assert::IsTrue(bad.ok, Wide(bad.error).c_str());
+				const V3BoundResult rb = CheckV3Bound(y, cs.scale, cs.B, nominal, bad);
+				Assert::IsTrue(rb.precondition && rb.violations > 0u, (tag + L": negative control kappa x 1.05 must violate the budget").c_str());
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// P-GRAIN-FASTPATH proof 1: the lane pairing takes the Unit-5 32x32 STATS. The Splitter is driven exactly as the lane kernel
+	// drives it (LaneGpuGrainKernel.cpp GrainSplitKernel::Step): Step(0..StepCount()-1) on an R16 plane, component 0, the kernel's
+	// code unit, B = RegionEvidence::BlockSizeFor(h), scale B / 16, GrainSplit::DefaultParams() with the kernel's sourceBits, no
+	// arena, the outputs supplied as targets in the kernel's own layout (GrainSplitKernel::Layout), Full and Compact. At 2160 lines
+	// that is B 32 / scale 2 (asserted first, derived from the lane law, so the case IS the lane pairing): r1 = 6, ap32 = 44,
+	// 20808 B of groupshared memory (ExpectedStatsPath). Before the fix the `ap32 >= 46` gate sent every 4K lane frame to the
+	// chunked STATS: Splitter::LastStatsPath() == Chunked there.
+	// Negative controls: the same 4K run with Options::statsVariant = ChunkedOnly reports Chunked; 1920x1080 (B 16) reports Chunked.
+	BEGIN_TEST_METHOD_ATTRIBUTE(LanePairingTakesWhole32Stats)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(LanePairingTakesWhole32Stats)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		using GrainSplit::Gpu::StatsPath;
+		using GrainSplit::Gpu::StatsVariant;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		Assert::IsTrue(VpLaneProducts::GrainSplitKernel::CodeUnit() == kCodeUnit, L"the fixture upload uses the lane kernel's code unit");
+
+		// One lane-form run (all steps) on `tex`; returns the STATS variant the Splitter reports.
+		auto laneRun = [&](pl_tex tex, int w, int h, Storage requested, StatsVariant variant) -> StatsPath {
+			const int B = RegionEvidence::BlockSizeFor(h);
+			const double scale = double(B) / 16.0;
+			GrainSplit::Params law = GrainSplit::DefaultParams();
+			law.sourceBits = VpLaneProducts::GrainSplitKernel::SourceBits();
+			const VpLaneProducts::GrainSplitKernel kernel(requested);
+			const VpSkeleton::Dims dims{ uint32_t(w), uint32_t(h) };
+			const VpSkeleton::ProductTexLayout layout = kernel.Layout(dims);
+			VpSkeleton::PlTexBackend backend(gpu);
+			std::vector<pl_tex> outs;
+			for (size_t i = 0; i < layout.terms.size(); ++i)
+				outs.push_back(backend.Create(layout.ShapeOf(i, dims)));
+			const bool compact = kernel.Granted() == Storage::Compact;
+			Assert::AreEqual(compact ? size_t(3) : size_t(2), outs.size(), L"the kernel's output terms");
+			for (pl_tex t : outs)
+				Assert::IsNotNull(t, L"lane output texture");
+			GrainSplit::Gpu::Options o;
+			o.storage = kernel.Granted();
+			o.arena = nullptr;
+			o.seq = 1;
+			o.statsVariant = variant;
+			o.targets.split = outs[0];
+			if (compact)
+			{
+				o.targets.splitB = outs[1];
+				o.targets.blocks = outs[2];
+			}
+			else
+				o.targets.blocks = outs[1];
+			GrainSplit::Gpu::Splitter sp;
+			bool ok = true;
+			for (uint32_t s = 0; s < GrainSplit::Gpu::Splitter::StepCount() && ok; ++s)
+				ok = sp.Step(gpu, dev.dispatch, tex, 0, VpLaneProducts::GrainSplitKernel::CodeUnit(), scale, B, law, o, s);
+			Assert::IsTrue(ok, Wide("lane-form step loop: " + sp.LastError()).c_str());
+			const StatsPath path = sp.LastStatsPath();
+			sp.Release(gpu);
+			for (pl_tex& t : outs)
+				backend.Destroy(t);
+			return path;
+		};
+
+		// The 4K lane pairing, derived from the lane law (not typed).
+		const int w4 = 3840, h4 = 2160;
+		const int B4 = RegionEvidence::BlockSizeFor(h4);
+		const double scale4 = double(B4) / 16.0;
+		GrainSplit::Params law = GrainSplit::DefaultParams();
+		law.sourceBits = VpLaneProducts::GrainSplitKernel::SourceBits();
+		Assert::AreEqual(32, B4, L"the lane law gives B 32 at 2160 lines");
+		Assert::IsTrue(scale4 == 2.0, L"the lane law gives scale B / 16 = 2 at 2160 lines");
+		Assert::AreEqual(4, law.subBlocks, L"the lane law has 4 x 4 sub-blocks");
+		Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(ExpectedStatsPath(B4, scale4, law, false)),
+			L"the gate derivation: the lane pairing fits the 32x32 STATS (20808 B <= 32768 B)");
+
+		pl_tex tex4 = UploadLuma(gpu, MakePlane(w4, h4, 1701u));
+		Assert::IsNotNull(tex4, L"4K upload");
+		for (Storage storage : { Storage::Full, Storage::Compact })
+		{
+			const std::wstring name = storage == Storage::Full ? L"Full" : L"Compact";
+			const StatsPath fast = laneRun(tex4, w4, h4, storage, StatsVariant::Auto);
+			LogF("lane pairing 3840x2160 B 32 scale 2 layout %.0f (0 Full, 1 Compact): STATS path %.0f (2 = Whole32)",
+				storage == Storage::Full ? 0.0 : 1.0, static_cast<double>(PathCode(fast)));
+			Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(fast), (name + L": the 4K lane pairing runs the 32x32 STATS").c_str());
+			const StatsPath forced = laneRun(tex4, w4, h4, storage, StatsVariant::ChunkedOnly);
+			Assert::AreEqual(PathCode(StatsPath::Chunked), PathCode(forced),
+				(name + L": negative control: StatsVariant::ChunkedOnly reports the chunked STATS").c_str());
+		}
+		pl_tex_destroy(gpu, &tex4);
+
+		// Negative control: 1080 lines, B 16 (not 32): the chunked STATS.
+		const int w2 = 1920, h2 = 1080;
+		Assert::AreEqual(16, RegionEvidence::BlockSizeFor(h2), L"the lane law gives B 16 at 1080 lines");
+		pl_tex tex2 = UploadLuma(gpu, MakePlane(w2, h2, 1702u));
+		Assert::IsNotNull(tex2, L"1080p upload");
+		for (Storage storage : { Storage::Full, Storage::Compact })
+			Assert::AreEqual(PathCode(StatsPath::Chunked), PathCode(laneRun(tex2, w2, h2, storage, StatsVariant::Auto)),
+				L"negative control: 1920x1080 (B 16) runs the chunked STATS");
+		pl_tex_destroy(gpu, &tex2);
+	}
+
+	// P-GRAIN-FASTPATH proof 2 (WARP): at the lane pairing (B 32, scale 2) the 32x32 STATS (Auto -> Whole32) and the forced
+	// chunked STATS (StatsVariant::ChunkedOnly, the pre-fast-path kernel) give a 0-ULP equal product (split A / B and blocks), at
+	// 3840x2160 and 257x143, Full and Compact; both lie within the derived FP32 budget of CheckV3Bound against GrainSplit::Compute
+	// (MakeV3Budget: per-operation (k + 2) u M terms, order- and FMA-independent; not refitted here). The unit-4 WARP pins of
+	// V5ChunkedStatsEqualsUnit4 are the independent 0-ULP reference for the same Whole32 runs.
+	// Negative controls: the Whole32 product with kappa x 1.05 violates CheckV3Bound and is not bit-equal to the chunked product
+	// (the comparator can fail).
+	BEGIN_TEST_METHOD_ATTRIBUTE(LaneWhole32EqualsForcedChunked)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(LaneWhole32EqualsForcedChunked)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		using GrainSplit::Gpu::StatsPath;
+		using GrainSplit::Gpu::StatsVariant;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int B = RegionEvidence::BlockSizeFor(2160);
+		const double scale = double(B) / 16.0;
+		Assert::AreEqual(32, B, L"the lane pairing: B 32 (lane law at 2160 lines)");
+		const GrainSplit::Params nominal;
+		const int sizes[2][2] = { { 3840, 2160 }, { 257, 143 } };
+		for (int si = 0; si < 2; ++si)
+		{
+			const int w = sizes[si][0], h = sizes[si][1];
+			const Plane y = MakePlane(w, h, 1711u + static_cast<uint32_t>(si));
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				char head[160];
+				std::snprintf(head, sizeof head, "Whole32 vs forced chunked %s %dx%d B %d scale %.2f", GrainSplit::Token(storage), w, h, B, scale);
+				const std::wstring tag = Wide(head);
+				const Product fast = Run(dev, tex, B, scale, storage, false, 0, nominal, false, StatsVariant::Auto);
+				const Product chunked = Run(dev, tex, B, scale, storage, false, 0, nominal, false, StatsVariant::ChunkedOnly);
+				Assert::IsTrue(fast.ok && chunked.ok, Wide(fast.error + chunked.error).c_str());
+				Assert::IsTrue(!fast.a.empty() && !fast.blocks.empty() && (storage == Storage::Full || !fast.b.empty()), L"downloaded");
+				Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(fast.statsPath), (tag + L": Auto runs the 32x32 STATS").c_str());
+				Assert::AreEqual(PathCode(StatsPath::Chunked), PathCode(chunked.statsPath), (tag + L": ChunkedOnly runs the chunked STATS").c_str());
+				const bool same = SameBits(fast.a, chunked.a) && SameBits(fast.b, chunked.b) && SameBits(fast.blocks, chunked.blocks);
+				const V3BoundResult rf = CheckV3Bound(y, scale, B, nominal, fast);
+				const V3BoundResult rc = CheckV3Bound(y, scale, B, nominal, chunked);
+				Logger::WriteMessage(head);
+				LogF("  0-ULP equal %.0f (1 = yes); Whole32 violations %.0f of %.0f, chunked violations %.0f of %.0f", same ? 1.0 : 0.0,
+					static_cast<double>(rf.violations), static_cast<double>(rf.checked), static_cast<double>(rc.violations), static_cast<double>(rc.checked));
+				Assert::IsTrue(same, (tag + L": the 32x32 STATS product is 0-ULP equal to the chunked STATS product").c_str());
+				Assert::IsTrue(rf.precondition && rc.precondition,
+					(tag + L": fixture precondition: " + Wide(rf.preconditionMiss + rc.preconditionMiss)).c_str());
+				Assert::IsTrue(rf.checked > 0u && rc.checked > 0u, (tag + L": nothing checked").c_str());
+				Assert::AreEqual(static_cast<size_t>(0), rf.violations, (tag + L": Whole32 vs CPU law; first: " + Wide(rf.firstViolation)).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), rc.violations, (tag + L": chunked vs CPU law; first: " + Wide(rc.firstViolation)).c_str());
+
+				GrainSplit::Params badKappa = nominal;
+				badKappa.kappa *= 1.05;
+				const Product bad = Run(dev, tex, B, scale, storage, false, 0, badKappa, false, StatsVariant::Auto);
+				Assert::IsTrue(bad.ok, Wide(bad.error).c_str());
+				Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(bad.statsPath), (tag + L": negative control runs the 32x32 STATS").c_str());
+				const V3BoundResult rb = CheckV3Bound(y, scale, B, nominal, bad);
+				Assert::IsTrue(rb.precondition && rb.violations > 0u, (tag + L": negative control kappa x 1.05 must violate the budget").c_str());
+				const bool badSame = SameBits(bad.a, chunked.a) && SameBits(bad.b, chunked.b) && SameBits(bad.blocks, chunked.blocks);
+				Assert::IsFalse(badSame, (tag + L": negative control: the comparator rejects a different product").c_str());
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// P-GRAIN-FASTPATH (no silent fallback, rule 16): a requested Options::unit6SingleG1 that Splitter::Begin refuses is visible.
+	// Splitter::Unit6Note() says why ("arena path", "caller intermediates supplied", ...) and Unit6Decision() is the
+	// FallbackCatalog entry "grain split unit6", engaged with the reason "Unit-6 single-G1 refused, using Unit-5: " + note
+	// (GrainSplit::Gpu::Unit6Fallback). The note is cleared at every Begin and by Release. The R32F-format and shared-memory
+	// declines cannot be provoked on WARP (it has r32f and 32768 B); their text is pinned through Unit6Fallback only.
+	// Negative controls: the private path with unit6SingleG1 = true is granted on WARP (Unit6ScratchBytes() > 0) and released;
+	// unit6SingleG1 = false (private or arena) is released with an empty note; Release() empties the note.
+	BEGIN_TEST_METHOD_ATTRIBUTE(Unit6DeclineIsVisible)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Unit6DeclineIsVisible)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		const std::string kId = "grain split unit6";
+		const std::string kPrefix = "Unit-6 single-G1 refused, using Unit-5: ";
+
+		// The free function (pure contract).
+		{
+			const FallbackCatalog::Decision released = GrainSplit::Gpu::Unit6Fallback(std::string());
+			Assert::IsTrue(released.id == kId && !released.engaged, L"Unit6Fallback(\"\"): released, id \"grain split unit6\"");
+			const FallbackCatalog::Decision engaged = GrainSplit::Gpu::Unit6Fallback("no r32f format");
+			Assert::IsTrue(engaged.id == kId && engaged.engaged, L"Unit6Fallback(why): engaged, id \"grain split unit6\"");
+			Assert::IsTrue(engaged.reason == kPrefix + "no r32f format", Wide("Unit6Fallback reason: " + engaged.reason).c_str());
+		}
+
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int w = 137, h = 91, B = 32;
+		const double scale = B / 16.0;
+		const GrainSplit::Params params;
+		pl_tex tex = UploadLuma(gpu, MakePlane(w, h, 1721u));
+		Assert::IsNotNull(tex, L"upload");
+
+		GrainSplit::Gpu::Splitter sp;
+		auto expectReleased = [&](const wchar_t* what) {
+			const FallbackCatalog::Decision d = sp.Unit6Decision();
+			Assert::IsTrue(sp.Unit6Note().empty(), (std::wstring(what) + L": Unit6Note() empty, got " + Wide(sp.Unit6Note())).c_str());
+			Assert::IsTrue(d.id == kId && !d.engaged, (std::wstring(what) + L": Unit6Decision() released").c_str());
+		};
+		auto expectDeclined = [&](const std::string& why, const wchar_t* what) {
+			const FallbackCatalog::Decision d = sp.Unit6Decision();
+			const std::wstring noteMsg = std::wstring(what) + L": Unit6Note() == \"" + Wide(why) + L"\", got \"" + Wide(sp.Unit6Note()) + L"\"";
+			Assert::IsTrue(sp.Unit6Note() == why, noteMsg.c_str());
+			Assert::IsTrue(d.id == kId && d.engaged, (std::wstring(what) + L": Unit6Decision() engaged").c_str());
+			Assert::IsTrue(d.reason.compare(0, kPrefix.size(), kPrefix) == 0 && d.reason == kPrefix + why,
+				(std::wstring(what) + L": reason " + Wide(d.reason)).c_str());
+			Assert::AreEqual(static_cast<size_t>(0), sp.Unit6ScratchBytes(), (std::wstring(what) + L": the declined run holds no Unit-6 scratch").c_str());
+		};
+		expectReleased(L"fresh Splitter");
+
+		GrainSplit::Gpu::Options priv6;
+		priv6.storage = Storage::Full;
+		priv6.unit6SingleG1 = true;
+		GrainSplit::Gpu::Options priv5 = priv6;
+		priv5.unit6SingleG1 = false;
+
+		// (1) Arena path: refused. Then the same Splitter on the private path: the note is cleared at Begin and Unit-6 is granted.
+		{
+			VpSkeleton::PlTexBackend backend(gpu);
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+				GrainSplit::Gpu::Splitter::ArenaRequests(gpu, w, h, B, Storage::Full), VpSkeleton::Tier::T2)), L"arena Reserve");
+			arena.BeginFrame();
+			GrainSplit::Gpu::Options arena6 = priv6;
+			arena6.arena = &arena;
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, arena6), Wide(sp.LastError()).c_str());
+			expectDeclined("arena path", L"arena path, unit6SingleG1");
+
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, priv6), Wide(sp.LastError()).c_str());
+			Assert::IsTrue(sp.Unit6ScratchBytes() > 0u, L"negative control: the private path grants Unit-6 on WARP");
+			expectReleased(L"private path after an arena decline (cleared at Begin)");
+
+			// Negative control: an arena run that did not request Unit-6 is not a decline.
+			arena.BeginFrame();
+			GrainSplit::Gpu::Options arena5 = priv5;
+			arena5.arena = &arena;
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, arena5), Wide(sp.LastError()).c_str());
+			expectReleased(L"arena path without unit6SingleG1");
+			sp.Release(gpu);
+		}
+
+		// (2) Caller-supplied intermediates: refused; Release() empties the note.
+		{
+			const GrainSplit::Gpu::ContextShapes shapes = GrainSplit::Gpu::ContextShapesOf(w, h, B, params);
+			Assert::IsTrue(shapes.Valid(), L"valid scratch shapes");
+			VpSkeleton::PlTexBackend backend(gpu);
+			GrainSplit::Gpu::Scratch scratch;
+			scratch.tmp = backend.Create(shapes.tmp);
+			scratch.low = backend.Create(shapes.low);
+			scratch.part = backend.Create(shapes.part);
+			scratch.quiet = backend.Create(shapes.quiet);
+			scratch.level = backend.Create(shapes.level);
+			Assert::IsTrue(scratch.All(), L"caller intermediates allocated");
+			GrainSplit::Gpu::Options caller6 = priv6;
+			caller6.scratch = scratch;
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, caller6), Wide(sp.LastError()).c_str());
+			expectDeclined("caller intermediates supplied", L"caller intermediates, unit6SingleG1");
+			sp.Release(gpu);
+			expectReleased(L"after Release()");
+			for (pl_tex* t : { &scratch.tmp, &scratch.low, &scratch.part, &scratch.quiet, &scratch.level })
+				backend.Destroy(*t);
+		}
+
+		// (3) Private path, Unit-6 not requested: released.
+		Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, priv5), Wide(sp.LastError()).c_str());
+		Assert::AreEqual(static_cast<size_t>(0), sp.Unit6ScratchBytes(), L"Unit-5 run holds no Unit-6 scratch");
+		expectReleased(L"private path without unit6SingleG1");
+		sp.Release(gpu);
+		pl_tex_destroy(gpu, &tex);
 	}
 
 	// S2-H7: Splitter::Release(nullptr) (detached/lost GPU) must null all 9 private texture handles AND reset the active
@@ -918,7 +1939,22 @@ public:
 		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
-		auto runOpts = [&](pl_tex tex, int component, double scale, int B, const GrainSplit::Params& params,
+		// P6-GRAIN-TESTS item 1 (S03 N2 = audit-td-grain #7): Unit-6 engagement. Splitter::Begin silently falls back to Unit-5
+		// when Options::arena or caller scratch is set, or when the R32F format / shared-memory gate refuses (GrainSplitGpu.cpp
+		// Begin, "Unit-6 Single-G1 (Option A, opt-in)"); a Unit-5 run compared with Unit-5 is 0-ULP equal, so the parity below
+		// was vacuous on such a device. The engaged run holds exactly the two full-res R32F scratch planes m_g1H + m_g1:
+		// 2 planes x w x h x 4 B (one R32F texel), the same law as WorkingBytes(..., unit6SingleG1 = true). The bar is exact
+		// (a byte count, no tolerance). lastUnit6Bytes is read BEFORE Release (Release zeroes it).
+		size_t lastUnit6Bytes = 0;
+		GrainSplit::Gpu::StatsPath lastStatsPath = GrainSplit::Gpu::StatsPath::None;
+		auto expectedUnit6Bytes = [](pl_tex tex) -> size_t {
+			return static_cast<size_t>(2) * static_cast<size_t>(tex->params.w) * static_cast<size_t>(tex->params.h) * sizeof(float);
+		};
+		auto unit6Engaged = [&](pl_tex tex, size_t heldBytes) -> bool {
+			return heldBytes != 0u && heldBytes == expectedUnit6Bytes(tex);
+		};
+
+		auto runOptsRaw = [&](pl_tex tex, int component, double scale, int B, const GrainSplit::Params& params,
 			const GrainSplit::Gpu::Options& opts, bool stepLoop) -> Product {
 			Product r;
 			GrainSplit::Gpu::Splitter sp;
@@ -943,7 +1979,30 @@ public:
 				if (r.compact) r.b = DownloadRGBA(gpu, dev.dispatch, f.splitB);
 				r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 			}
+			lastUnit6Bytes = sp.Unit6ScratchBytes();
+			lastStatsPath = sp.LastStatsPath();
 			sp.Release(gpu);
+			return r;
+		};
+
+		// Every run of this test: a requested Unit-6 run must have engaged Unit-6 (else the comparison below is Unit-5 vs
+		// Unit-5), and a Unit-5 run must hold no Unit-6 scratch (else it is not the Unit-5 reference).
+		auto runOpts = [&](pl_tex tex, int component, double scale, int B, const GrainSplit::Params& params,
+			const GrainSplit::Gpu::Options& opts, bool stepLoop) -> Product {
+			Product r = runOptsRaw(tex, component, scale, B, params, opts, stepLoop);
+			if (!r.ok)
+				return r;
+			char tag[192];
+			std::snprintf(tag, sizeof tag, "%s %dx%d B=%d scale=%.4f comp %d%s: Unit6ScratchBytes %llu, expected %llu",
+				GrainSplit::Token(opts.storage), tex->params.w, tex->params.h, B, scale, component, stepLoop ? " (steps)" : "",
+				static_cast<unsigned long long>(lastUnit6Bytes), static_cast<unsigned long long>(expectedUnit6Bytes(tex)));
+			if (opts.unit6SingleG1)
+				Assert::IsTrue(unit6Engaged(tex, lastUnit6Bytes), Wide(std::string("Unit-6 requested but not engaged: ") + tag).c_str());
+			else
+				Assert::AreEqual(static_cast<size_t>(0), lastUnit6Bytes, Wide(std::string("Unit-5 run holds Unit-6 scratch: ") + tag).c_str());
+			// P6-GRAIN-TESTS item 2: the STATS variant actually run is the one its gate selects (ExpectedStatsPath).
+			Assert::AreEqual(PathCode(ExpectedStatsPath(B, scale, params, opts.unit6SingleG1)), PathCode(lastStatsPath),
+				Wide(std::string("STATS path (0 None, 1 Chunked, 2 Whole32, 3 Unit6Chunked, 4 Unit6Whole32): ") + tag).c_str());
 			return r;
 		};
 
@@ -1044,6 +2103,43 @@ public:
 							L"negative control: perturbing 1 pixel of input must alter Compact splitB");
 					}
 				}
+			}
+		}
+
+		// (1b) Negative control of the engagement check (P6-GRAIN-TESTS item 1), through production: unit6SingleG1 = true WITH a
+		//      scratch arena is the documented private-path-only case, so Splitter::Begin runs Unit-5 instead (freeUnit6). That
+		//      forced Unit-5 run must report no Unit-6 scratch, so unit6Engaged() is false: the assert in runOpts would catch
+		//      it. Its output is bit-identical to Unit-5, which is why the old 0-ULP comparison alone could not.
+		{
+			const int nw = 137, nh = 91, B = 32;
+			const double scale = B / 16.0;
+			TexGuard texFb{ gpu, UploadLuma(gpu, MakePlane(nw, nh, 905u)) };
+			Assert::IsNotNull(texFb.tex, L"forced Unit-5 negative control upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				VpSkeleton::PlTexBackend backend(gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					GrainSplit::Gpu::Splitter::ArenaRequests(gpu, nw, nh, B, storage), VpSkeleton::Tier::T2)),
+					L"forced Unit-5 negative control: arena Reserve");
+				arena.BeginFrame();
+				GrainSplit::Gpu::Options o5, o6Arena;
+				o5.storage = storage; o5.unit6SingleG1 = false;
+				o6Arena.storage = storage; o6Arena.unit6SingleG1 = true; o6Arena.arena = &arena;
+				const Product forced = runOptsRaw(texFb.tex, 0, scale, B, nominalParams, o6Arena, false);
+				const size_t forcedBytes = lastUnit6Bytes;
+				const GrainSplit::Gpu::StatsPath forcedPath = lastStatsPath;
+				Assert::IsTrue(forced.ok, Wide("forced Unit-5 (arena) run failed: " + forced.error).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), forcedBytes,
+					L"negative control: the arena-forced Unit-5 run must report Unit6ScratchBytes() == 0");
+				Assert::IsFalse(unit6Engaged(texFb.tex, forcedBytes),
+					L"negative control: the engagement check must reject the arena-forced Unit-5 run");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(B, scale, nominalParams, false)), PathCode(forcedPath),
+					L"negative control: the arena-forced run took a Unit-5 STATS path, not a Unit-6 one");
+				const Product u5 = runOpts(texFb.tex, 0, scale, B, nominalParams, o5, false);
+				Assert::IsTrue(sameProductBits(forced, u5),
+					Wide("negative control: the forced Unit-5 run equals Unit-5 0-ULP (the old check passes it): " + diffReport(forced, u5)).c_str());
 			}
 		}
 
@@ -1243,9 +2339,21 @@ public:
 				o5.unit6SingleG1 = false;
 				Assert::IsTrue(refSplitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o5),
 					Wide("Unit5 cropped Compute failed: " + refSplitter.LastError()).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), refSplitter.Unit6ScratchBytes(), L"the cropped Unit-5 reference holds no Unit-6 scratch");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cc.B, scale, params, false)), PathCode(refSplitter.LastStatsPath()),
+					L"the cropped Unit-5 reference took the Unit-5 STATS variant its gate selects");
 				const std::vector<float> refA = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().split);
 				const std::vector<float> refB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> refBlocks = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().blocks);
+				// P-REPAIR B2 (rect-anchored lattice): the cropped blocks are the rect grid ceil(rw/B) x ceil(rh/B) from the rect
+				// origin (they were the plane grid); the split stays plane-sized. Bar pixels map to the edge blocks of that grid.
+				const int rectBw = (cc.ax1 - cc.ax0 + cc.B - 1) / cc.B, rectBh = (cc.ay1 - cc.ay0 + cc.B - 1) / cc.B;
+				Assert::AreEqual(rectBw, refSplitter.Out().bw, L"B2: cropped Unit-5 bw = ceil(rw / B)");
+				Assert::AreEqual(rectBh, refSplitter.Out().bh, L"B2: cropped Unit-5 bh = ceil(rh / B)");
+				Assert::AreEqual(cc.w, refSplitter.Out().w, L"B2: cropped split stays plane width");
+				Assert::AreEqual(cc.h, refSplitter.Out().h, L"B2: cropped split stays plane height");
+				Assert::AreEqual(static_cast<size_t>(rectBw) * static_cast<size_t>(rectBh) * 4u, refBlocks.size(),
+					L"B2: a fresh private Splitter's cropped blocks texture is the rect grid");
 
 				// Same-input negative control (first case): omitting activeRect on the exact same cropped plane alters the output,
 				// proving activeRect clamping/bar exclusion genuinely takes effect on this input.
@@ -1279,9 +2387,17 @@ public:
 				o6.unit6SingleG1 = true;
 				Assert::IsTrue(u6Splitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o6),
 					Wide("Unit6 cropped Compute failed: " + u6Splitter.LastError()).c_str());
+				// P6-GRAIN-TESTS item 1 (S03 N2, cropped variant): Unit-6 really ran (2 R32F planes x w x h x 4 B held; Unit-5
+				// holds 0), so the 0-ULP comparison below is Unit-6 vs Unit-5 and not Unit-5 vs Unit-5.
+				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cc.w) * static_cast<size_t>(cc.h) * sizeof(float),
+					u6Splitter.Unit6ScratchBytes(), L"cropped Unit-6 run must hold exactly 2 * w * h * 4 B of Unit-6 scratch (engaged)");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cc.B, scale, params, true)), PathCode(u6Splitter.LastStatsPath()),
+					L"cropped Unit-6 run took the Unit-6 STATS variant its gate selects");
 				const std::vector<float> gotA = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().split);
 				const std::vector<float> gotB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> gotBlocks = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().blocks);
+				Assert::AreEqual(rectBw, u6Splitter.Out().bw, L"B2: cropped Unit-6 bw = ceil(rw / B) after an uncropped run");
+				Assert::AreEqual(rectBh, u6Splitter.Out().bh, L"B2: cropped Unit-6 bh = ceil(rh / B) after an uncropped run");
 
 				Assert::AreEqual(refA.size(), gotA.size(), L"cropped split size");
 				Assert::AreEqual(refB.size(), gotB.size(), L"cropped splitB size");
@@ -1697,5 +2813,218 @@ public:
 		}
 
 		Logger::WriteMessage("Unit-6 lifecycle, WorkingBytes & Unit6ScratchBytes safety: default-OFF, WorkingBytes, Release, Arena, and true->false cleanup verified");
+	}
+
+	// R-B2-a (P-REPAIR B2): translation identity at 0 ULP. The same picture at an off-lattice origin (y0 = 138; x0 = 10) and at an
+	// aligned origin (y0 = 128; x0 = 0) in the same plane: the crop blocks (all four channels) at (i, j), and the split texels at
+	// every picture-relative pixel present in both planes (picture and bars), are bit-identical, in Full, Compact, both unit 6
+	// and the CbCr pair. The grid is the rect grid ceil(rw / B) x ceil(rh / B). Red under the plane-anchored lattice.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2CropSplitIsTranslationInvariantForEvenShifts)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2CropSplitIsTranslationInvariantForEvenShifts)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 320, B = 16;
+		const double scale = B / 16.0;
+		struct Case { int ax, ay, rx, ry, pw, ph; const char* name; };
+		const Case cases[] = {
+			{ 0, 138, 0, 128, 256, 152, "y0 138 vs 128" },
+			{ 10, 128, 0, 128, 168, 152, "x0 10 vs 0" },
+		};
+		for (const Case& cs : cases)
+		{
+			Assert::IsTrue((cs.ax - cs.rx) % 2 == 0 && (cs.ay - cs.ry) % 2 == 0, L"precondition: even shifts (half-plane pairing)");
+			for (const Mode& m : kModes)
+			{
+				pl_tex texA = nullptr, texR = nullptr;
+				if (m.pair)
+				{
+					texA = UploadPair(gpu, Placed(W, H, cs.ax, cs.ay, cs.pw, cs.ph, true, 71u), Placed(W, H, cs.ax, cs.ay, cs.pw, cs.ph, true, 72u));
+					texR = UploadPair(gpu, Placed(W, H, cs.rx, cs.ry, cs.pw, cs.ph, true, 71u), Placed(W, H, cs.rx, cs.ry, cs.pw, cs.ph, true, 72u));
+				}
+				else
+				{
+					texA = UploadLuma(gpu, Placed(W, H, cs.ax, cs.ay, cs.pw, cs.ph, false, 70u));
+					texR = UploadLuma(gpu, Placed(W, H, cs.rx, cs.ry, cs.pw, cs.ph, false, 70u));
+				}
+				Assert::IsNotNull(texA, L"upload A");
+				Assert::IsNotNull(texR, L"upload R");
+				const Result a = RunRect(dev, texA, B, scale, RectOptions(m.storage, m.unit6, m.pair, cs.ax, cs.ay, cs.ax + cs.pw, cs.ay + cs.ph), m.pair);
+				const Result r = RunRect(dev, texR, B, scale, RectOptions(m.storage, m.unit6, m.pair, cs.rx, cs.ry, cs.rx + cs.pw, cs.ry + cs.ph), m.pair);
+				pl_tex_destroy(gpu, &texA);
+				pl_tex_destroy(gpu, &texR);
+				Assert::IsTrue(a.ok, Wide(a.error).c_str());
+				Assert::IsTrue(r.ok, Wide(r.error).c_str());
+				for (int k = 0; k < a.n; ++k)
+				{
+					const Out& A = a.out[k];
+					const Out& R = r.out[k];
+					char tag[160];
+					std::snprintf(tag, sizeof tag, "R-B2-a %s %s plane %d: ", cs.name, m.name, k);
+					const std::wstring wt = Wide(tag);
+					Assert::IsTrue(!A.a.empty() && !A.blocks.empty() && !R.a.empty() && !R.blocks.empty(), (wt + L"downloaded").c_str());
+					Assert::AreEqual((cs.pw + B - 1) / B, A.bw, (wt + L"off-lattice bw = ceil(rw / B)").c_str());
+					Assert::AreEqual((cs.ph + B - 1) / B, A.bh, (wt + L"off-lattice bh = ceil(rh / B)").c_str());
+					Assert::AreEqual(A.bw, R.bw, (wt + L"same grid width at both origins").c_str());
+					Assert::AreEqual(A.bh, R.bh, (wt + L"same grid height at both origins").c_str());
+					const Diff d = CompareShifted(A, cs.ax, cs.ay, R, cs.rx, cs.ry, cs.pw, cs.ph);
+					LogF((std::string(tag) + "blocks %.0f / %.0f differ, picture texels %.0f / %.0f, bar texels %.0f / %.0f").c_str(),
+						double(d.blockDiff), double(d.blocks), double(d.inDiff), double(d.in), double(d.barDiff), double(d.bar));
+					Assert::IsTrue(d.blocks > 0 && d.in > 0 && d.bar > 0, (wt + L"blocks, picture and bar texels compared").c_str());
+					Assert::AreEqual(size_t(0), d.blockDiff, (wt + L"crop block (i, j) is bit-identical at both origins (N, e3, e1, e2)").c_str());
+					Assert::AreEqual(size_t(0), d.inDiff, (wt + L"split at picture pixel (u, v) is bit-identical at both origins").c_str());
+					Assert::AreEqual(size_t(0), d.barDiff, (wt + L"split at bar pixels (same relative position) is bit-identical").c_str());
+					if (k == 0 && !m.pair && m.storage == Storage::Full && !m.unit6)
+					{
+						// Input property (not an expected value): horizontally adjacent picture blocks differ in N by >= 2x, so a
+						// one-block misindex would be visible.
+						int pairs = 0, strong = 0;
+						for (int j = 0; j < R.bh; ++j)
+							for (int i = 0; i + 1 < R.bw; ++i)
+							{
+								const double n0 = R.Block(i, j, 0), n1 = R.Block(i + 1, j, 0);
+								++pairs;
+								if ((std::max)(n0, n1) >= 2.0 * (std::max)((std::min)(n0, n1), kRelFloor)) ++strong;
+							}
+						LogF("  hashed picture: %.0f of %.0f adjacent block pairs differ in N by >= 2x", strong, pairs);
+						Assert::IsTrue(strong * 4 >= pairs, L"control: the hashed picture makes neighbouring blocks differ in N (>= 2x)");
+					}
+				}
+			}
+		}
+	}
+
+	// R-B2-d (P-REPAIR B2): the CPU anchor for even origins. GrainSplit::Compute on the picture cut out of the plane (the rect
+	// as its own plane) agrees with the GPU crop split within the V3GpuMatchesCpuReference budget, texel (u, v) with plane
+	// pixel (x0 + u, y0 + v) and block (i, j) with CPU block (i, j). Negative control: a cut-out 6 rows lower (the old plane
+	// lattice row 144 for y0 = 138) misses the block budget, so the budget sees a lattice shift on this picture.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2CropSplitMatchesCpuOnTheCutOutAtEvenOrigins)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2CropSplitMatchesCpuOnTheCutOutAtEvenOrigins)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 320, B = 16;
+		const double scale = B / 16.0;
+		struct Case { int x0, y0, pw, ph; const char* name; };
+		const Case cases[] = { { 0, 138, 256, 152, "y0 138" }, { 10, 128, 168, 152, "x0 10" } };
+		for (const Case& cs : cases)
+		{
+			Assert::IsTrue(cs.x0 % 2 == 0 && cs.y0 % 2 == 0, L"precondition: even origin (R-B2-d excludes odd origins)");
+			const GrainSplit::Split ref = GrainSplit::Compute(CutOut(cs.pw, cs.ph, false, 70u), scale, B);
+			pl_tex tex = UploadLuma(gpu, Placed(W, H, cs.x0, cs.y0, cs.pw, cs.ph, false, 70u));
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				const Result res = RunRect(dev, tex, B, scale, RectOptions(storage, false, false, cs.x0, cs.y0, cs.x0 + cs.pw, cs.y0 + cs.ph), false);
+				Assert::IsTrue(res.ok, Wide(res.error).c_str());
+				const Out& g = res.out[0];
+				char head[160];
+				std::snprintf(head, sizeof head, "R-B2-d %s %s vs CPU cut-out %dx%d: ", cs.name, GrainSplit::Token(storage), cs.pw, cs.ph);
+				const std::wstring tag = Wide(head);
+				Assert::AreEqual(ref.bw, g.bw, (tag + L"crop grid width = the cut-out's").c_str());
+				Assert::AreEqual(ref.bh, g.bh, (tag + L"crop grid height = the cut-out's").c_str());
+				double worstS = 0, worstSrel = 0, worstBase = 0, worstF = 0;
+				for (int v = 0; v < cs.ph; ++v)
+					for (int u = 0; u < cs.pw; ++u)
+					{
+						const Texel t = g.At(cs.x0 + u, cs.y0 + v);
+						const double r1 = ref.s1.at(u, v), r2 = ref.s2.at(u, v);
+						const double e1 = std::fabs(t.s1 - r1), e2 = std::fabs(t.s2 - r2);
+						if (std::fabs(r1) <= 64.0) worstS = (std::max)(worstS, e1); else worstSrel = (std::max)(worstSrel, e1 / std::fabs(r1));
+						if (std::fabs(r2) <= 64.0) worstS = (std::max)(worstS, e2); else worstSrel = (std::max)(worstSrel, e2 / std::fabs(r2));
+						worstBase = (std::max)(worstBase, std::fabs(t.base - ref.base.at(u, v)));
+						worstF = (std::max)(worstF, std::fabs(t.f - ref.f.at(u, v)));
+					}
+				double worstN = 0, worstE3 = 0, worstE1 = 0, worstE2 = 0;
+				for (int j = 0; j < ref.bh; ++j)
+					for (int i = 0; i < ref.bw; ++i)
+					{
+						const size_t bi = static_cast<size_t>(j) * ref.bw + i;
+						worstN = (std::max)(worstN, Rel(g.Block(i, j, 0), ref.N[bi]));
+						worstE3 = (std::max)(worstE3, Rel(g.Block(i, j, 1), ref.e3[bi]));
+						if (storage == Storage::Compact)
+						{
+							worstE1 = (std::max)(worstE1, Rel(g.Block(i, j, 2), ref.e1[bi]));
+							worstE2 = (std::max)(worstE2, Rel(g.Block(i, j, 3), ref.e2[bi]));
+						}
+					}
+				Logger::WriteMessage(head);
+				LogF("  max |s1,s2| err %.5f codes (|s| <= 64), rel %.2e (|s| > 64), |base| err %.5f codes, |f| err %.6f", worstS, worstSrel, worstBase, worstF);
+				LogF("  block rel err: N %.2e, e3 %.2e, e1 %.2e, e2 %.2e (floor %.0e codes^2)", worstN, worstE3, worstE1, worstE2, kRelFloor);
+				Assert::IsTrue(worstS <= 0.05, (tag + L"|s1|,|s2| error within 0.05 code for |s| <= 64").c_str());
+				Assert::IsTrue(worstSrel <= 1.0 / 1024.0, (tag + L"|s1|,|s2| relative error within 2^-10 above 64 codes").c_str());
+				Assert::IsTrue(worstBase <= 0.05, (tag + L"max |base| error within 0.05 code").c_str());
+				Assert::IsTrue(worstF <= 1.0 / 255.0, (tag + L"max |f| error within 1/255").c_str());
+				Assert::IsTrue(worstN <= 1e-3, (tag + L"N relative error within 1e-3").c_str());
+				Assert::IsTrue(worstE3 <= 1e-3, (tag + L"e3 relative error within 1e-3").c_str());
+				if (storage == Storage::Compact)
+				{
+					Assert::IsTrue(worstE1 <= 1e-3, (tag + L"e1 relative error within 1e-3").c_str());
+					Assert::IsTrue(worstE2 <= 1e-3, (tag + L"e2 relative error within 1e-3").c_str());
+				}
+
+				if (st == 0 && cs.y0 % B != 0)
+				{
+					// Negative control: the plane-lattice cut-out (picture rows from the next plane block edge) misses the budget.
+					const int skip = (B - cs.y0 % B) % B;
+					const GrainSplit::Split mis = GrainSplit::Compute(CutOut(cs.pw, cs.ph, false, 70u, skip), scale, B);
+					double misN = 0;
+					for (int j = 0; j < (std::min)(mis.bh, g.bh); ++j)
+						for (int i = 0; i < (std::min)(mis.bw, g.bw); ++i)
+							misN = (std::max)(misN, Rel(g.Block(i, j, 0), mis.N[static_cast<size_t>(j) * mis.bw + i]));
+					LogF("  negative control: a cut-out %.0f rows lower: N rel err %.2e", skip, misN);
+					Assert::IsTrue(skip == 6, L"precondition: y0 138 is 6 rows above the plane lattice row 144");
+					Assert::IsTrue(misN > 1e-3, (tag + L"negative control: a misaligned cut-out fails the N budget").c_str());
+				}
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// R-B2-f (P-REPAIR B2): the uncropped split does not move. An empty rect (zeros) and the full-plane rect (0, 0, w, h) give
+	// the same bytes (split, splitB, blocks) in Full, Compact, both unit 6 and the CbCr pair, on the plane grid ceil(w / B) x
+	// ceil(h / B). The uncropped bytes and pass texts are pinned by the existing pins (V5ChunkedStatsEqualsUnit4 FNV pins,
+	// WaveP3GpuParityTests::FullShaderFingerprintLockedAgainstDrift, GrainNodeTests); this test adds no pasted value.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2UncroppedSplitIsTheSameForZerosAndTheFullRect)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2UncroppedSplitIsTheSameForZerosAndTheFullRect)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int sizes[2][3] = { { 257, 143, 16 }, { 320, 180, 32 } };
+		for (const auto& sz : sizes)
+		{
+			const int w = sz[0], h = sz[1], B = sz[2];
+			for (const Mode& m : kModes)
+			{
+				pl_tex tex = m.pair ? UploadPair(gpu, Placed(w, h, 0, 0, w, h, true, 81u), Placed(w, h, 0, 0, w, h, true, 82u))
+					: UploadLuma(gpu, Placed(w, h, 0, 0, w, h, false, 80u));
+				Assert::IsNotNull(tex, L"upload");
+				const Result z = RunRect(dev, tex, B, B / 16.0, RectOptions(m.storage, m.unit6, m.pair, 0, 0, 0, 0), m.pair);
+				const Result f = RunRect(dev, tex, B, B / 16.0, RectOptions(m.storage, m.unit6, m.pair, 0, 0, w, h), m.pair);
+				pl_tex_destroy(gpu, &tex);
+				Assert::IsTrue(z.ok && f.ok, Wide(z.error + f.error).c_str());
+				for (int k = 0; k < z.n; ++k)
+				{
+					const std::wstring tag = Wide(std::string("R-B2-f ") + m.name + " " + std::to_string(w) + "x" + std::to_string(h) + ": ");
+					Assert::AreEqual((w + B - 1) / B, z.out[k].bw, (tag + L"uncropped bw = ceil(w / B)").c_str());
+					Assert::AreEqual((h + B - 1) / B, z.out[k].bh, (tag + L"uncropped bh = ceil(h / B)").c_str());
+					Assert::IsTrue(SameBits(z.out[k].a, f.out[k].a) && SameBits(z.out[k].b, f.out[k].b) && SameBits(z.out[k].blocks, f.out[k].blocks),
+						(tag + L"the full-plane rect is the uncropped split, byte for byte").c_str());
+				}
+			}
+		}
 	}
 };

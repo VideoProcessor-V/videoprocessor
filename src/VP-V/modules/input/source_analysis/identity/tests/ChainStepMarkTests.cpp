@@ -7,6 +7,10 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include "ChainEstimatorFixtures.h"
+#include "SidSynthSnapshot.h"
+
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainStepMark.h>
 
 #include <cmath>
@@ -170,21 +174,15 @@ namespace Tests
 			uint64_t guardedCount = 0;
 			uint64_t falseReleases = 0;
 
-			// In-test negative control (Rule 3): a naive blind ABR-reset baseline (releasing & wiping credit on
-			// every |ratioStep| >= 0.10 mark without 2-eval confirmation) on the EXACT SAME 80 steady-state marks.
-			double naiveBlindCreditX = 0.0;
-			uint64_t naiveFalseReleases = 0;
-
+			// LS-IN-SIDT3 C7: the former "naive blind ABR-reset baseline" control was deleted. It counted its own increments and zeroed its own
+			// sum, so it could not fail whatever ChainStepMark did. The production-facing discriminators are the asserts below: a mark that
+			// released or voided on an unconfirmed step makes falseReleases > 0 or the merged-bucket sums differ from the reference path.
 			uint64_t seq = 1;
 			for (int m = 0; m < 80; ++m)
 			{
 				const int64_t tBase = static_cast<int64_t>(m) * 45;
 				const auto raised = sm.OnAbrStep(tBase * 1000000, 0.15);
 				Assert::IsTrue(raised.action == StepMarkAction::MarkPending);
-
-				// Naive blind baseline immediately drops latch & clears accumulated credit on every ABR mark!
-				++naiveFalseReleases;
-				naiveBlindCreditX = 0.0;
 
 				// Two non-contradicting post-t0 evaluations agreeing with 1920x1080.
 				for (int e = 0; e < 2; ++e)
@@ -196,8 +194,6 @@ namespace Tests
 					refCreditX += rec.creditX;
 					refCreditY += rec.creditY;
 					++refCount;
-
-					naiveBlindCreditX += rec.creditX;
 
 					// Guarded path routes through StepMark tentative bucket.
 					const auto out = sm.OnChainEvaluation(rec, ctx);
@@ -224,10 +220,6 @@ namespace Tests
 				}
 			}
 
-			// Negative-control proof: naive blind ABR reset breaks catastrophically on the exact same input!
-			Assert::AreEqual(uint64_t(80), naiveFalseReleases);
-			Assert::IsTrue(naiveBlindCreditX < 0.05 * refCreditX);
-
 			Assert::AreEqual(uint64_t(0), falseReleases);
 			Assert::AreEqual(uint64_t(80), sm.Counters().unconfirmedTimeouts);
 			Assert::AreEqual(refCount, guardedCount);
@@ -241,12 +233,6 @@ namespace Tests
 			using namespace StepMarkFx;
 			ChainStepMark sm(Enabled());
 
-			// Simulated accumulator with pre-t0 credits at t = 1..9 s (total = 18.0 >= c1 = 15.0).
-			struct Entry { int64_t timeUs; double credit; };
-			std::vector<Entry> committed;
-			for (int s = 1; s <= 9; ++s)
-				committed.push_back({ s * 1000000, 2.0 });
-
 			const int64_t t0 = 10 * 1000000;
 			sm.OnAbrStep(t0, 0.25);
 
@@ -257,26 +243,105 @@ namespace Tests
 			Assert::AreEqual(t0, out.actionFromTimeUs);
 			Assert::AreEqual(size_t(1), out.bucket.size());
 			Assert::AreEqual(int64_t(11 * 1000000), out.bucket[0].timeUs);
+			Assert::AreEqual(3.5, out.bucket[0].creditX, L"the post-t0 record is kept as delivered");
+			// LS-IN-SIDT3 C7 / C8: the former "naive unvoided total" control and the test's own std::remove_if "void" were deleted (they
+			// summed and erased the test's own vector, so they could not fail on any production change). The void is applied by the
+			// estimator: ConfirmedMarkVoidsPreStepEvidenceInsideTheRealChainEstimator below drives ChainEstimator itself.
+		}
 
-			// In-test negative control (Rule 3): without backward voiding to t0, stale pre-step credit leaks past c1 (15.0)!
-			double naiveUnvoidedTotal = 0.0;
-			for (const auto& e : committed)
-				naiveUnvoidedTotal += e.credit;
-			for (const auto& b : out.bucket)
-				naiveUnvoidedTotal += b.creditX;
-			Assert::IsTrue(naiveUnvoidedTotal >= 15.0, L"negative control: without backward voiding, stale pre-step credit crosses c1");
+		// LS-IN-SIDT3 C8: the backward void of a confirmed mark is applied by ChainEstimator (evidence.VoidBefore(actionFromTimeUs) in the
+		// step-mark stage), not by the test. Fixture: SourceIdStageS2Tests::High1AbrStepUpConfirmedByChainAloneWhenClassicalSilentWithNegativeControl
+		// part (a), sample for sample (SidSynthSnapshot.h reproduces S2Fx::MakeSynthSnapshot): chain-alone 1920x1080-in-4K latch over two shots,
+		// a spurious mark that times out, then a real step to native 4K that the chain confirms (immediate release). Classical A is silent.
+		// Observable: the latest evaluation's MEASURED hypothesis of the H axis (StatusInput().last.axis[0].measuredN / measuredLlr: ChainEvidence's
+		// best hypothesis with the two-axis prior, read AFTER the step-mark stage of the same evaluation).
+		// Bar (derived from ChainEvidence.h accumulation, defaults read from EvidenceSettings, not fitted): one shot adds at most
+		// shotCapFraction x c1 to a hypothesis and the pair prior adds at most agreementBonus, so evidence that starts at t0 (one shot here) can
+		// carry the 1920 hypothesis to at most ceiling = shotCapFraction x c1 + agreementBonus (0.5 x 14.87 + 2 = 9.44 nats). Before the step the
+		// 1920 hypothesis latched chain-alone, which needs >= c1 over two capped shots, so without the void it stays above the ceiling (the OFF twin).
+		// Fails if: the estimator stops calling evidence.VoidBefore on a confirmed mark (the ON run then keeps the OFF twin's evidence), or
+		// VoidBefore keeps closed shots / the open shot older than t0.
+		TEST_METHOD(ConfirmedMarkVoidsPreStepEvidenceInsideTheRealChainEstimator)
+		{
+			namespace C = SourceIdentity::Chain;
+			namespace Syn = SidSynth;
+			struct RunOut
+			{
+				int latchAfterStep = -1;
+				int measuredN = 0;
+				double measuredLlr = 0.0;
+				double c1 = 0.0;
+				C::EstimatorCounters counters;
+			};
+			auto run = [](bool enableStepMark) {
+				RunOut out;
+				ChainFx::ManualClock clk;
+				C::EstimatorSettings cfg;
+				cfg.safetyRules = true;
+				cfg.jointLatch.enabled = true;
+				cfg.stepMark.enabled = enableStepMark;
+				cfg.conventionDrivenProposals = true;
+				C::ChainEstimator est(cfg, clk.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::On);
+				est.SetClassicalFresh(false, 1.0, 1.0, false);
+				uint64_t seq = 10;
+				int s = 0;
+				for (int shot = 0; shot < 2; ++shot)
+				{
+					for (int k = 0; k < 5; ++k, ++s, ++seq)
+					{
+						clk.Set(static_cast<double>(s) * 1500.0);
+						const C::LineSnapshot up = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+							static_cast<int64_t>(s) * 1000000, 8001u + seq, k == 0);
+						Assert::IsTrue(est.SubmitLines(up));
+					}
+				}
+				Assert::AreEqual(1920, est.StatusInput().latchNx, L"fixture: latched 1920x1080 chain-alone (S2 High1 (a))");
+				const int64_t tSpuriousUs = static_cast<int64_t>(s) * 1000000;
+				est.NoteAbrStepEvent(tSpuriousUs, +0.25, seq);
+				for (int k = 0; k < 2; ++k, ++s, ++seq)
+				{
+					clk.Set(static_cast<double>(s) * 1500.0);
+					const C::LineSnapshot staticUp = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 8101u + seq, false);
+					Assert::IsTrue(est.SubmitLines(staticUp));
+				}
+				const int64_t tStepUs = static_cast<int64_t>(s) * 1000000;
+				est.SetClassicalFresh(false, 1.0, 1.0, false);
+				est.NoteAbrStepEvent(tStepUs, +0.50, seq);
+				for (int k = 0; k < 2; ++k, ++s, ++seq)
+				{
+					clk.Set(static_cast<double>(s) * 1500.0);
+					const C::LineSnapshot nat = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, Syn::kUhdW, Syn::kUhdH, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 8201u + seq, false);
+					Assert::IsTrue(est.SubmitLines(nat));
+				}
+				const C::ChainStatusInput st = est.StatusInput();
+				Assert::IsTrue(st.haveEval, L"fixture: the last evaluation is reported");
+				out.latchAfterStep = st.latchNx;
+				out.measuredN = st.last.axis[0].measuredN;
+				out.measuredLlr = st.last.axis[0].measuredLlr;
+				out.c1 = st.last.c1;
+				out.counters = est.GetCounters();
+				return out;
+			};
 
-			// Apply backward void to t0: remove all entries < actionFromTimeUs, keep only post-t0 bucket.
-			committed.erase(
-				std::remove_if(committed.begin(), committed.end(), [&](const Entry& e) { return e.timeUs < out.actionFromTimeUs; }),
-				committed.end());
-			for (const auto& b : out.bucket)
-				committed.push_back({ b.timeUs, b.creditX });
+			const C::EvidenceSettings ev;
+			const RunOut on = run(true);
+			const double ceiling = ev.shotCapFraction * on.c1 + ev.agreementBonus;
+			Assert::IsTrue(on.c1 > 0.0, L"fixture: c1 reported");
+			Assert::IsTrue(on.counters.stepMark.confirmedByChain >= 1, L"fixture: the step to native was confirmed by the chain");
+			Assert::AreEqual(0, on.latchAfterStep, L"fixture: the confirmed step-up released the latch (S2 High1 (a))");
+			Assert::IsFalse(on.measuredN == 1920 && on.measuredLlr > ceiling,
+				L"after the confirmed mark no pre-step 1920 evidence is left: the measured 1920 hypothesis carries at most one post-t0 shot");
 
-			Assert::AreEqual(size_t(1), committed.size());
-			Assert::AreEqual(int64_t(11 * 1000000), committed[0].timeUs);
-			Assert::AreEqual(3.5, committed[0].credit);
-			Assert::IsTrue(committed[0].credit < 15.0, L"post-step credit alone does not inherit stale pre-step c1");
+			// Negative control (the estimator without the step mark = the evidence a non-voiding estimator keeps): the same stream leaves the
+			// pre-step 1920 hypothesis as the measured best, above the one-shot ceiling.
+			const RunOut off = run(false);
+			Assert::AreEqual(uint64_t(0), off.counters.stepMark.confirmedByChain, L"control: no mark, nothing confirmed");
+			Assert::AreEqual(1920, off.measuredN, L"control: without the void the stale 1920 hypothesis is still the measured best");
+			Assert::IsTrue(off.measuredLlr > ceiling, L"control: without the void the stale 1920 evidence exceeds what one post-t0 shot can earn");
 		}
 
 		TEST_METHOD(ConfirmedStepToLargerTruthReleasesImmediatelyByClassicalOrChain)
@@ -506,10 +571,26 @@ namespace Tests
 				ChainStepMark sm(Enabled());
 				StepMarkLatchContext unlatched; // no latched pair
 				sm.OnAbrStep(20 * 1000000, 0.20);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(21, 1920, 1080), unlatched).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), unlatched).action == StepMarkAction::None);
+				// C1 (P6-SID-GATE): with the E1c gate closed OnClassicalFrame never acts, so action/confirmedByClassical cannot fail; the asserts
+				// below read the rule's own decision (classicalWouldConfirm), which a deleted MEDIUM-2 guard would flip.
+				const auto o21 = sm.OnClassicalFrame(ClassicalFrame(21, 1920, 1080), unlatched);
+				const auto o22 = sm.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), unlatched);
+				Assert::IsTrue(o21.action == StepMarkAction::None && o22.action == StepMarkAction::None);
+				Assert::IsFalse(o21.classicalWouldConfirm || o22.classicalWouldConfirm,
+					L"MEDIUM-2b: an unlatched steady 1080p reading never reaches a (would-be) confirmation");
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm);
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+
+				// Positive twin: the SAME two frames under a latched 960x540 context reach the would-be release decision.
+				ChainStepMark twin(Enabled());
+				twin.OnAbrStep(20 * 1000000, 0.20);
+				const StepMarkLatchContext latched = Latched540();
+				const auto t21 = twin.OnClassicalFrame(ClassicalFrame(21, 1920, 1080), latched);
+				const auto t22 = twin.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), latched);
+				Assert::IsFalse(t21.classicalWouldConfirm, L"twin: one frame is not a streak");
+				Assert::IsTrue(t22.classicalWouldConfirm, L"twin: latched, the same readings reach the would-be confirmation");
+				Assert::AreEqual(uint64_t(1), twin.Counters().classicalWouldConfirm);
 			}
 		}
 
@@ -532,12 +613,25 @@ namespace Tests
 				ChainStepMark sm(Enabled());
 				const StepMarkLatchContext ctx = Latched540();
 				sm.OnAbrStep(10 * 1000000, 0.25);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(11, 1600, 900), ctx).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(12, 1600, 900), ctx).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(13, 1440, 1080), ctx).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(14, 1440, 1080), ctx).action == StepMarkAction::None);
+				// C1 (P6-SID-GATE): with the E1c gate closed OnClassicalFrame never acts, so action/confirmedByClassical cannot fail; the asserts
+				// read the rule's own decision (classicalWouldConfirm), which a deleted AgreeingPair check would flip.
+				const int frameW[4] = { 1600, 1600, 1440, 1440 };
+				const int frameH[4] = { 900, 900, 1080, 1080 };
+				for (int i = 0; i < 4; ++i)
+				{
+					const auto o = sm.OnClassicalFrame(ClassicalFrame(11 + i, frameW[i], frameH[i]), ctx);
+					Assert::IsTrue(o.action == StepMarkAction::None);
+					Assert::IsFalse(o.classicalWouldConfirm, L"non-conventional / parked anamorphic pairs never reach a decision");
+				}
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm);
+
+				// Positive twin on the same pending mark: two conventional 1920x1080 frames reach the would-be confirmation.
+				Assert::IsFalse(sm.OnClassicalFrame(ClassicalFrame(15, 1920, 1080), ctx).classicalWouldConfirm);
+				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(16, 1920, 1080), ctx).classicalWouldConfirm,
+					L"twin: a conventional pair under the same latch reaches the would-be confirmation");
+				Assert::AreEqual(uint64_t(1), sm.Counters().classicalWouldConfirm);
 			}
 
 			// 3. Classical reading matching latched pair OR alternating different pairs must NOT confirm until 2 matching consecutive frames.
@@ -612,6 +706,10 @@ namespace Tests
 						const auto oCf = sm.OnClassicalFrame(blindNative, ctx);
 						Assert::IsTrue(oCf.action == StepMarkAction::None,
 							L"H1: blind-classical native (positiveDetailAbove=false) must never confirm pending ABR mark");
+						// C1 (P6-SID-GATE): action is None for any frame while the E1c gate is closed; the rule's own decision is
+						// classicalWouldConfirm (positive twin: part 2 below, the same frames with positiveDetailAbove = true).
+						Assert::IsFalse(oCf.classicalWouldConfirm,
+							L"H1: blind-classical native never reaches a (would-be) confirmation");
 						Assert::IsTrue(sm.IsPending());
 					}
 
@@ -625,6 +723,7 @@ namespace Tests
 				Assert::AreEqual(uint64_t(10), sm.Counters().marksRaised);
 				Assert::AreEqual(uint64_t(10), sm.Counters().unconfirmedTimeouts);
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm, L"C1: 20 blind-native frames, no would-be confirmation");
 				Assert::AreEqual(uint64_t(0), sm.Counters().immediateReleases);
 			}
 
@@ -667,8 +766,14 @@ namespace Tests
 				det1.positiveDetailAbove = true;
 				StepMarkClassicalFrame det2 = ClassicalFrame(52, 0, 0, true, false, true);
 				det2.positiveDetailAbove = true;
-				Assert::IsTrue(sm.OnClassicalFrame(det1, unlatched).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(det2, unlatched).action == StepMarkAction::None);
+				// C1 (P6-SID-GATE): action is None for any frame while the E1c gate is closed; the rule's own decision is
+				// classicalWouldConfirm (positive twin: part 2 above, the same frames under a latched context reach it).
+				const auto u1 = sm.OnClassicalFrame(det1, unlatched);
+				const auto u2 = sm.OnClassicalFrame(det2, unlatched);
+				Assert::IsTrue(u1.action == StepMarkAction::None && u2.action == StepMarkAction::None);
+				Assert::IsFalse(u1.classicalWouldConfirm || u2.classicalWouldConfirm,
+					L"unlatched: native + positive detail above never reaches a (would-be) confirmation");
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm);
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
 			}

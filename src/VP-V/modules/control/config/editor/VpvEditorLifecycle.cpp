@@ -5,7 +5,10 @@
 #include <VP-V/modules/control/config/editor/VpvConfigEditorAccess.h>
 #include <VP-V/modules/control/config/editor/VpvConfigEditorState.h>
 #include <VP-V/modules/control/config/editor/Helpers.h>
+#include <VP-V/modules/control/config/editor/RetiredChoiceMigration.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
+#include <VP-V/modules/control/config/editor/VpvShortcutValidation.h>
+#include <VP-V/modules/control/config/editor/VpvStandardShaderSettings.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/control/config/config_pages/VpvBothPathwayCards.h>
@@ -39,6 +42,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -64,6 +68,7 @@
 #include <QStringList>
 #include <QStyle>
 #include <QThread>
+#include <QShowEvent>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -422,6 +427,14 @@ public:
     VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBridge);
     ~VpvConfigDialog() override;
     void reject() override;
+    void showEvent(QShowEvent* event) override;
+
+    // The dialog's prompts run unless the host window is in test mode; a test turns them on with the dynamic
+    // property vpvPromptsForTesting = true (as Bill's window asks only when its testMode_ is off).
+    bool promptsEnabled() const;
+    bool sidecarChangedOnDisk() const;
+    bool reloadIfChangedOnDisk();
+    bool resolveUnsavedEdits(const QString& action);
 
     bool isLoaded() const { return loaded_ && vpvDoc_ != nullptr; }
     bool isDirty() const { return dirty_; }
@@ -437,6 +450,7 @@ public:
     bool saveChanges(QString* statusOut = nullptr);
     void discardEdits();
     void rebuildPages();
+    Vpv::UnitCard buildShaderSettingsCard();
     std::wstring loadedSidecarPath() const { return vpvDoc_ ? vpvDoc_->path : std::wstring(); }
 
 private:
@@ -488,6 +502,7 @@ private:
     bool loaded_ = false;
     bool dirty_ = false;
     bool migrating_ = false;
+    std::set<std::string> retiredChoiceNotesShown_;   // D11: each migration note is announced once per dialog session
     bool closingNotified_ = false;
     Vpv::FunctionFormApi formApi_;
     DialogPageDirectory pageDir_;
@@ -499,6 +514,7 @@ private:
     QWidget* stagingRoot_ = nullptr;
     QLabel* effectSummary_ = nullptr;
     QLabel* status_ = nullptr;
+    QLabel* migrationNotice_ = nullptr;   // vpv.migrationNotice: the D11 notice, shown again after every load that migrates
     QPushButton* discardBtn_ = nullptr;
     QPushButton* applyBtn_ = nullptr;
     QPushButton* okBtn_ = nullptr;
@@ -636,7 +652,12 @@ VpvConfigDialog::VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBri
     status_ = new QLabel(this);
     status_->setObjectName(QStringLiteral("vpv.configurationStatus"));
     status_->setWordWrap(true);
+    migrationNotice_ = new QLabel(this);
+    migrationNotice_->setObjectName(QStringLiteral("vpv.migrationNotice"));
+    migrationNotice_->setWordWrap(true);
+    migrationNotice_->setVisible(false);
     statusCol->addWidget(effectSummary_);
+    statusCol->addWidget(migrationNotice_);
     statusCol->addWidget(status_);
     footer->addLayout(statusCol, 1);
 
@@ -676,10 +697,70 @@ VpvConfigDialog::~VpvConfigDialog()
     vpvDoc_.reset();
 }
 
+bool VpvConfigDialog::promptsEnabled() const
+{
+    const bool testMode = hostBridge_.testMode && hostBridge_.testMode();
+    return !testMode || property("vpvPromptsForTesting").toBool();
+}
+
+bool VpvConfigDialog::sidecarChangedOnDisk() const
+{
+    if (!vpvDoc_ || !loaded_ || isRemoteTarget() || vpvDoc_->path.empty())
+        return false;
+    QFile file(QString::fromStdWString(vpvDoc_->path));
+    if (!file.exists()) return vpvDoc_->existedAtLoad;
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const QByteArray current = file.readAll();
+    if (!vpvDoc_->existedAtLoad) return true;
+    return current.size() != static_cast<qsizetype>(vpvDoc_->loadedBytes.size()) ||
+        std::memcmp(current.constData(), vpvDoc_->loadedBytes.data(), vpvDoc_->loadedBytes.size()) != 0;
+}
+
+bool VpvConfigDialog::reloadIfChangedOnDisk()
+{
+    if (dirty_ || !sidecarChangedOnDisk()) return false;
+    loadSidecarDocument();
+    rebuildPages();
+    setStatus(QStringLiteral("vpv.cfg changed outside Config; reloaded it."), false);
+    return true;
+}
+
+void VpvConfigDialog::showEvent(QShowEvent* event)
+{
+    QDialog::showEvent(event);
+    reloadIfChangedOnDisk();
+}
+
+bool VpvConfigDialog::resolveUnsavedEdits(const QString& action)
+{
+    if (!dirty_) return true;
+    if (!promptsEnabled())
+    {
+        discardEdits();
+        return true;
+    }
+    QMessageBox prompt(this);
+    prompt.setWindowTitle(QStringLiteral("Unsaved changes"));
+    prompt.setText(QStringLiteral("The VP-V settings (vpv.cfg) have unsaved changes."));
+    prompt.setInformativeText(QStringLiteral("Save them before %1, discard them, or keep editing?").arg(action));
+    prompt.setStandardButtons(QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+    prompt.button(QMessageBox::Cancel)->setText(QStringLiteral("Keep editing"));
+    prompt.setDefaultButton(QMessageBox::Save);
+    const int answer = prompt.exec();
+    if (answer == QMessageBox::Save)
+        return saveChanges() && !dirty_;
+    if (answer == QMessageBox::Discard)
+    {
+        discardEdits();
+        return true;
+    }
+    return false;
+}
+
 void VpvConfigDialog::reject()
 {
-    if (dirty_)
-        discardEdits();
+    if (!resolveUnsavedEdits(QStringLiteral("closing")))
+        return;
     QDialog::reject();
 }
 
@@ -1074,6 +1155,20 @@ void VpvConfigDialog::loadSidecarDocument()
     {
         Vpv::FoldLegacyInputPolicy(*vpvDoc_);
         Vpv::MigrateSharpResidualStabilise(*vpvDoc_);
+        // D11: interpolation_grain=blend and dither_vectors=own were removed; the file migrates to the defaults here (like
+        // the other load migrations: dirty, backup before the rewrite) and Config says so once.
+        std::vector<std::string> retiredNotes;
+        Vpv::MigrateRetiredChoices(*vpvDoc_, retiredNotes);
+        if (migrationNotice_)
+        {
+            migrationNotice_->setText(QString::fromStdString(Vpv::RetiredChoiceStatusText(retiredNotes)));
+            migrationNotice_->setVisible(!retiredNotes.empty());
+        }
+        std::vector<std::string> fresh;
+        for (const std::string& note : retiredNotes)
+            if (retiredChoiceNotesShown_.insert(note).second) fresh.push_back(note);
+        if (!fresh.empty())
+            setWarningStatus(QString::fromStdString(Vpv::RetiredChoiceStatusText(fresh)));
     }
     const bool providerMigrated = ConfigPageHost::MigrateOnLoad(formApi_);
     const std::string after = vpvDoc_->Serialize();
@@ -1670,7 +1765,8 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
                     configured = self->readHostBillFallback(defaultSec, field.key);
             }
             if (configured.isEmpty())
-                configured = Vpv::QueueFallback(original, field.key);
+                configured = Vpv::QueueFallback(original, field.key,
+                    Vpv::QueueOnLowLatencyPath(original, section, self->readSidecarValue(section, QStringLiteral("low_latency_path"))));
 
             field.widget->setProperty("profileSection", section);
             field.widget->setProperty("effectiveValue", configured);
@@ -2046,6 +2142,15 @@ void VpvConfigDialog::rebuildPages()
                 subs.push_back({ sub.name, sub.name, sub.description });
             return subs;
         };
+        vpvHost.useProfileLive = [self](const QString& section)
+        {
+            if (self && self->hostWin_)
+                VpvConfigEditorAccess::UseProfileLive(*self->hostWin_, QStringLiteral("vprenderer"), section);
+        };
+        vpvHost.liveTargetAvailable = [self]()
+        {
+            return self && self->hostWin_ && VpvConfigEditorAccess::LiveTargetAvailable(*self->hostWin_);
+        };
         vpvHost.openPage = [self](const QString& pageName)
         {
             if (self) self->selectPage(pageName);
@@ -2056,8 +2161,12 @@ void VpvConfigDialog::rebuildPages()
         };
         vpvHost.unitCards = [self](const QString& unitId)
         {
-            return self ? Vpv::WithGeneralPageCards(self->formApi_.kit, unitId, self->pageDir_.takeUnitCards(unitId))
-                : std::vector<Vpv::UnitCard>{};
+            if (!self) return std::vector<Vpv::UnitCard>{};
+            std::vector<Vpv::UnitCard> cards =
+                Vpv::WithGeneralPageCards(self->formApi_.kit, unitId, self->pageDir_.takeUnitCards(unitId));
+            if (unitId == QStringLiteral("output"))
+                cards.push_back(self->buildShaderSettingsCard());
+            return cards;
         };
 
         auto* vpvRoot = new QWidget;
@@ -2121,6 +2230,62 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         if (statusOut) *statusOut = msg;
         return true;
     }
+    if (sidecarChangedOnDisk() && vpvDoc_->existedAtLoad)
+    {
+        // The file changed after it was loaded (a hand edit, another tool): ask instead of silently overwriting it.
+        // Overwriting keeps the other version as vpv.cfg.before-overwrite.<stamp>.bak.
+        if (promptsEnabled())
+        {
+            QMessageBox prompt(this);
+            prompt.setWindowTitle(QStringLiteral("vpv.cfg changed on disk"));
+            prompt.setText(QStringLiteral("vpv.cfg changed outside Config after it was loaded."));
+            prompt.setInformativeText(QStringLiteral("Reload it (your unsaved edits are discarded), overwrite it "
+                "with your edits (the other version is kept as a backup), or cancel and keep editing."));
+            prompt.setStandardButtons(QMessageBox::Reset | QMessageBox::Save | QMessageBox::Cancel);
+            prompt.button(QMessageBox::Reset)->setText(QStringLiteral("Reload"));
+            prompt.button(QMessageBox::Save)->setText(QStringLiteral("Overwrite"));
+            prompt.setDefaultButton(QMessageBox::Cancel);
+            const int answer = prompt.exec();
+            if (answer == QMessageBox::Reset)
+            {
+                dirty_ = false;
+                loadSidecarDocument();
+                rebuildPages();
+                const QString msg = QStringLiteral("vpv.cfg changed outside Config; reloaded it.");
+                setStatus(msg, false);
+                if (statusOut) *statusOut = msg;
+                return false;
+            }
+            if (answer != QMessageBox::Save)
+            {
+                if (statusOut) *statusOut = QStringLiteral("Save cancelled: vpv.cfg changed on disk.");
+                return false;
+            }
+        }
+        const QString source = QString::fromStdWString(vpvDoc_->path);
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+        QFile::copy(source, source + QStringLiteral(".before-overwrite.") + stamp + QStringLiteral(".bak"));
+    }
+    // Shortcut conflicts block Apply (#55). The check runs on Bill's document (read only, for his fixed shortcuts) with
+    // vpv.cfg's [shortcuts] laid over a copy; only issues that name a shortcut VP-V's file sets are reported.
+    {
+        ConfigEditorCore::ConfigDocument merged;
+        if (const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr)
+            merged = *hostDoc;
+        std::set<QString> ownFields;
+        for (const auto& setting : vpvDoc_->SectionSettings("shortcuts"))
+        {
+            merged.SetKnown("shortcuts", setting.first.c_str(), setting.second);
+            ownFields.insert(QStringLiteral("config.shortcuts.") + QString::fromStdString(ConfigFile::NormalizeName(setting.first)));
+        }
+        for (const ConfigEditorShortcuts::ShortcutIssue& issue : ConfigEditorShortcuts::ShortcutIssues(merged))
+            if (ownFields.count(issue.field) || ownFields.count(issue.otherField))
+            {
+                setStatus(issue.message, true);
+                if (statusOut) *statusOut = issue.message;
+                return false;
+            }
+    }
     ConfigPageHost::BeforeSave(formApi_);
     const bool existedBefore = vpvDoc_->existedAtLoad;
     std::string error;
@@ -2148,6 +2313,77 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
             hostBridge_.notifyVideoProcessor();
     }
     return true;
+}
+
+// #53/#54: the settings of a shader profile of vpv.cfg ([shader.standard.*]), read from its shader file, and the list of
+// VP's add-ons for it. Everything is read from and written to vpv.cfg; Bill's shader page is not involved.
+Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
+{
+    auto* body = new QWidget;
+    auto* layout = new QVBoxLayout(body);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(8);
+    auto* profile = new QListWidget;
+    profile->setObjectName(QStringLiteral("vpv.shader.items"));
+    profile->setAccessibleName(QStringLiteral("Shader profiles (vpv.cfg)"));
+    profile->setMaximumHeight(120);
+    auto* glsl = new QLineEdit;
+    glsl->setObjectName(QStringLiteral("vpv.shader.glsl_file"));
+    glsl->setAccessibleName(QStringLiteral("VP Renderer shader file"));
+    glsl->setReadOnly(true);
+    auto* none = vpvHelpLabel(QStringLiteral("No shader profile ([shader.standard.*]) is set in vpv.cfg."));
+    none->setObjectName(QStringLiteral("vpv.shader.none"));
+    if (vpvDoc_)
+        for (const std::string& name : vpvDoc_->SectionNamesWithPrefix("shader.standard"))
+        {
+            auto* item = new QListWidgetItem(QString::fromStdString(name));
+            item->setData(Qt::UserRole, QString::fromStdString(name));
+            profile->addItem(item);
+        }
+    if (profile->count() > 0)
+        profile->setCurrentRow(0);
+    none->setVisible(profile->count() == 0);
+    layout->addWidget(none);
+    layout->addWidget(profile);
+    layout->addWidget(glsl);
+
+    QPointer<VpvConfigDialog> self(this);
+    ConfigEditorShaderSettings::StandardShaderSettingsArgs args;
+    args.receiver = body;
+    args.detailsLayout = layout;
+    args.glsl = glsl;
+    args.configPath = [self] { return self && self->hostBridge_.configPath ? self->hostBridge_.configPath() : QString(); };
+    args.isRemote = [self] { return !self || self->isRemoteTarget(); };
+    args.currentSection = [profile]
+    {
+        return profile->currentItem() ? profile->currentItem()->data(Qt::UserRole).toString() : QString();
+    };
+    args.isLoading = [] { return false; };
+    args.getDocument = [self] { return self && self->loaded_ ? self->vpvDoc_.get() : nullptr; };
+    args.getValue = [self](const QString& section, const QString& key)
+    {
+        return self ? self->readSidecarValue(section, key) : QString();
+    };
+    args.markDirty = [self] { if (self) self->markDirty(); };
+    args.refreshRawParameters = std::make_shared<std::function<void()>>([] {});
+    args.makeHelpLabel = [](const QString& text) { return vpvHelpLabel(text); };
+    ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel(args);
+    auto showProfile = [self, profile, glsl]
+    {
+        const QString section = profile->currentItem() ? profile->currentItem()->data(Qt::UserRole).toString() : QString();
+        glsl->setText(self && !section.isEmpty() ? self->readSidecarValue(section, QStringLiteral("glsl_file")) : QString());
+    };
+    QObject::connect(profile, &QListWidget::currentRowChanged, body, [showProfile](int) { showProfile(); });
+    showProfile();
+
+    Vpv::UnitCard card;
+    card.unit = QStringLiteral("output");
+    card.id = QStringLiteral("shader_settings");
+    card.title = QStringLiteral("Shader settings (VP-V shaders)");
+    card.help = QStringLiteral("The settings of a shader profile in vpv.cfg, read from its shader file, and VP's add-ons for it.");
+    card.body = body;
+    card.advanced = true;
+    return card;
 }
 
 void VpvConfigDialog::discardEdits()
@@ -2476,6 +2712,9 @@ bool VpvConfigEditorAccess::ConfigurationChangedOnDisk(const ConfigEditorWindow&
 bool VpvConfigEditorAccess::ReloadIfChangedOnDisk(ConfigEditorWindow& win)
 {
     auto* state = VpvEditorInternal::FindState(win);
+    if (QDialog* dlg = FindVpvDialog(win))
+        if (auto* vpv = dynamic_cast<VpvConfigDialog*>(dlg))
+            vpv->reloadIfChangedOnDisk();
     if (win.dirty_ || (state && state->remoteApplyThread) || !ConfigurationChangedOnDisk(win))
         return false;
     win.loadConfiguration();
@@ -2487,6 +2726,9 @@ bool VpvConfigEditorAccess::ReloadIfChangedOnDisk(ConfigEditorWindow& win)
 bool VpvConfigEditorAccess::ResolveUnsavedEdits(ConfigEditorWindow& win,
     const QString& action, bool reloadOnDiscard)
 {
+    if (QDialog* dlg = FindVpvDialog(win))
+        if (auto* vpv = dynamic_cast<VpvConfigDialog*>(dlg))
+            if (!vpv->resolveUnsavedEdits(action)) return false;
     if (!win.dirty_ || win.testMode_) return true;
     QMessageBox prompt(&win);
     prompt.setWindowTitle(QStringLiteral("Unsaved changes"));

@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -530,6 +531,332 @@ namespace ComputeOnceTestsNs
 			Assert::IsTrue(ComputeOnce::RefreshFromEnvironment(),
 				L"explicit SetEnabled(true) override must survive RefreshFromEnvironment() when env is 0");
 			Assert::IsTrue(ComputeOnce::Enabled());
+		}
+	};
+
+	// ---- Soak-detector fixes, section B (soak-detectors-spec.md, B-T1 .. B-T9) -----------------
+	// CPU tests on the real GpuAttribution::Registry and its seed rules. A seed Owner row must not take a pass away from the
+	// dispatch's own default owner (B-P1); "(unknown shader)" is no longer Bill's pathway (B-P3); the sigma-delta's own motion
+	// search is a hidden copy of the motion engine, unit U22 (B-P5, lead decision: U22 for all three passes).
+	uint64_t OwnerPasses(const GpuAttribution::Registry& g, const std::string& owner)
+	{
+		for (const GpuAttribution::OwnerRow& o : g.Owners())
+			if (o.owner == owner)
+				return o.passes;
+		return 0;
+	}
+
+	const GpuAttribution::StepRow* FindPrivate(const std::vector<GpuAttribution::StepRow>& rows, const std::string& step)
+	{
+		for (const GpuAttribution::StepRow& r : rows)
+			if (r.step == step)
+				return &r;
+		return nullptr;
+	}
+
+	std::string SummaryLine(const std::vector<std::string>& lines)
+	{
+		for (const std::string& l : lines)
+			if (l.compare(0, 21, "Compute-once summary ") == 0)
+				return l;
+		return std::string();
+	}
+
+	bool EndsWith(const std::string& s, const std::string& tail)
+	{
+		return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+	}
+
+	TEST_CLASS(SoakDetectorAttributionTests)
+	{
+	public:
+		// B-T1 (RED on c9a7edae8: the seed "(unknown shader)" row takes the pass to pathway:libplacebo_render).
+		TEST_METHOD(SoakDetB1UndescribedPassOnAWatchedDispatchStaysWithItsOwner)
+		{
+			GpuAttribution::Registry g;
+			g.Note(nullptr, 0, "(unknown shader)", 7000, "lane_gpu");
+			Assert::AreEqual<uint64_t>(1, g.Passes(), L"the pass was noted");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "lane_gpu"), L"a 0-step pass on a watched dispatch is its owner's");
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "pathway:libplacebo_render"), L"Bill's pathway row is not charged");
+			// Control on the same registry: a libplacebo step with no default owner still goes to the pathway row.
+			const char* dither[] = { "dithering" };
+			g.Note(dither, 1, "dithering", 1000, nullptr);
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "pathway:libplacebo_render"), L"control: the pathway rule is live");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "lane_gpu"));
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+		}
+
+		// B-T2 (RED on c9a7edae8): an undescribed 0-step pass with no owner and no scope gets its own visible row and summary
+		// field, appended at the END of the summary line (existing parsers keep working), and is not unattributed.
+		TEST_METHOD(SoakDetB2UndescribedPassHasItsOwnVisibleRowAndSummaryField)
+		{
+			EnabledScope on;
+			GpuAttribution::Registry& g = GpuAttribution::Global();
+			g.Note(nullptr, 0, "(unknown shader)", 7000, nullptr);
+			Assert::AreEqual<uint64_t>(1, g.Passes(), L"the pass was noted");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "pathway:libplacebo_undescribed"));
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "pathway:libplacebo_render"), L"not charged to Bill's pathway");
+			Assert::AreEqual<uint64_t>(0, g.UnattributedPasses(), L"counted on its own row, not as unattributed");
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+			const std::vector<std::string> lines = ComputeOnceReport::Lines();
+			Assert::IsTrue(AnyLineStarts(lines, "Compute-once gpu owner pathway:libplacebo_undescribed passes 1 ms 0.007"),
+				L"the ms row of the undescribed passes");
+			const std::string summary = SummaryLine(lines);
+			Assert::IsFalse(summary.empty(), L"the summary line is built");
+			Assert::IsTrue(summary.find(" gpu-passes 1 ") != std::string::npos, L"the parsers' gpu-passes field is unchanged");
+			Assert::IsTrue(summary.find(" gpu-unattributed 0 ") != std::string::npos, L"the parsers' gpu-unattributed field");
+			Assert::IsTrue(EndsWith(summary, " gpu-undescribed 1"), std::wstring(summary.begin(), summary.end()).c_str());
+		}
+
+		// B-T4 (RED on c9a7edae8: the seed "VideoProcessor sigma-delta" row renames the pass temporal_sigma_delta).
+		TEST_METHOD(SoakDetB4SigmaDeltaVectorsStayWithTheRenderedWarpField)
+		{
+			GpuAttribution::Registry g;
+			const char* step[] = { "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" };
+			g.Note(step, 1, step[0], 3000, "rendered_warp_field");
+			Assert::AreEqual<uint64_t>(1, g.Passes());
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "rendered_warp_field"), L"the Watch() owner of the dispatch");
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "temporal_sigma_delta"), L"no renamed owner");
+			Assert::AreEqual<size_t>(0, g.PrivateCopies().size(), L"a reuse of the engine field, not a private copy");
+			// Control on the same registry: a seed label with no default owner is still attributed by its rule.
+			const char* cam[] = { "VideoProcessor CAM16 appearance (colour.appearance)" };
+			g.Note(cam, 1, cam[0], 1000, nullptr);
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "cam16_appearance"), L"control: the seed rules are live");
+		}
+
+		// B-T5 (RED on c9a7edae8: the seed "VideoProcessor capture:" row merges the unpack owners into gpu_capture_unpack).
+		TEST_METHOD(SoakDetB5CaptureStepStaysWithTheWatchedUnpackOwner)
+		{
+			GpuAttribution::Registry g;
+			const char* step[] = { "VideoProcessor capture: x" };
+			g.Note(step, 1, step[0], 2000, "capture_rgb_unpack");
+			Assert::AreEqual<uint64_t>(1, g.Passes());
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "capture_rgb_unpack"));
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "gpu_capture_unpack"), L"the precise owner is not merged");
+			const char* cam[] = { "VideoProcessor CAM16 appearance (colour.appearance)" };
+			g.Note(cam, 1, cam[0], 1000, nullptr);
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "cam16_appearance"), L"control: the seed rules are live");
+		}
+
+		// B-T6 control (green before and after): a PrivateCopy rule still matches first, whatever the dispatch's owner.
+		TEST_METHOD(SoakDetB6PrivateCopyStillBeatsTheDefaultOwner)
+		{
+			GpuAttribution::Registry g;
+			const char* step[] = { "motion (D1 block match)" };
+			g.Note(step, 1, step[0], 4000, "x");
+			const std::vector<GpuAttribution::StepRow> copies = g.PrivateCopies();
+			Assert::AreEqual<size_t>(1, copies.size(), L"the hidden copy is listed");
+			Assert::AreEqual(std::string("dejudder"), copies[0].owner);
+			Assert::AreEqual(std::string("U10"), copies[0].unit);
+			Assert::AreEqual<uint64_t>(1, copies[0].passes);
+		}
+
+		// B-T7 (RED on c9a7edae8: no private rows; the passes are plain temporal_sigma_delta Owner work). Lead decision: U22 for
+		// all three OwnSearch passes. Control on the same registry: the reused "vectors" pass is not a private copy.
+		TEST_METHOD(SoakDetB7SigmaDeltaOwnSearchIsAHiddenCopyOfTheMotionEngine)
+		{
+			GpuAttribution::Registry g;
+			const char* const steps[] = { "VideoProcessor sigma-delta: quarter-resolution luma",
+				"VideoProcessor sigma-delta: coarse (1/16) luma", "VideoProcessor sigma-delta: block motion search" };
+			for (const char* s : steps)
+				g.Note(&s, 1, s, 1000, nullptr);
+			Assert::AreEqual<uint64_t>(3, g.Passes());
+			const std::vector<GpuAttribution::StepRow> copies = g.PrivateCopies();
+			Assert::AreEqual<size_t>(3, copies.size(), L"one hidden-copy row per OwnSearch pass");
+			for (const char* s : steps)
+			{
+				const GpuAttribution::StepRow* r = FindPrivate(copies, s);
+				const std::wstring name(s, s + std::strlen(s));
+				Assert::IsNotNull(r, name.c_str());
+				Assert::AreEqual(std::string("U22"), r->unit, name.c_str());
+				Assert::AreEqual(std::string("temporal_sigma_delta"), r->owner, name.c_str());
+				Assert::AreEqual<uint64_t>(1, r->passes, name.c_str());
+			}
+			Assert::AreEqual<uint64_t>(3, OwnerPasses(g, "temporal_sigma_delta"));
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+			const char* vectors[] = { "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" };
+			g.Note(vectors, 1, vectors[0], 1000, "rendered_warp_field");
+			Assert::AreEqual<size_t>(3, g.PrivateCopies().size(), L"control: the engine-field reuse is not a hidden copy");
+		}
+
+		// B-T8 controls (green before and after): no default owner -> the seed rules attribute as before.
+		TEST_METHOD(SoakDetB8SeedRulesStillAttributePassesWithoutADefaultOwner)
+		{
+			GpuAttribution::Registry g;
+			const char* cam[] = { "VideoProcessor CAM16 appearance (colour.appearance)" };
+			g.Note(cam, 1, cam[0], 1000, nullptr);
+			const char* dither[] = { "dithering" };
+			g.Note(dither, 1, dither[0], 1000, nullptr);
+			Assert::AreEqual<uint64_t>(2, g.Passes());
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "cam16_appearance"));
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "pathway:libplacebo_render"));
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+		}
+
+		// B-T9 control (green before and after): a lane's own AddRule Owner row beats the dispatch's default owner.
+		TEST_METHOD(SoakDetB9LaneRuleStillBeatsTheDefaultOwner)
+		{
+			GpuAttribution::Registry g;
+			g.AddRule("lane step X", "lane_owner");
+			const char* lane[] = { "lane step X: pass 1" };
+			g.Note(lane, 1, lane[0], 1000, "dispatch_owner");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "lane_owner"), L"the lane's precise row");
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "dispatch_owner"));
+			// Control on the same registry: a step no rule matches takes the default owner.
+			const char* other[] = { "unmatched lane work" };
+			g.Note(other, 1, other[0], 1000, "dispatch_owner");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "dispatch_owner"), L"control: the default owner is live");
+		}
+	};
+	// SW-HOSTCORE item 1 (CORE-4): a note more than kKeepFrames behind the row's newest wipes the row ONLY on an era change
+	// (a restart); in the same era it is counted in place, so an already-counted frame noted again stays a duplicate.
+	// Every bar is derived from the registry's own constants (ComputeOnce.h): the base wipes when seq + kKeepFrames < newest.
+	namespace BackwardJump
+	{
+		// The newest frame of the run: two keep windows ahead of frame 0, so kOld is well past the keep window behind it.
+		constexpr int64_t kNewest = 2 * ComputeOnce::kKeepFrames;
+		// An old frame that was counted: kOld + kKeepFrames < kNewest (the base's wipe condition holds by kKeepFrames - 10).
+		constexpr int64_t kOld = 10;
+		static_assert(kOld + ComputeOnce::kKeepFrames < kNewest, "the old note must be a backward jump past the keep window");
+		// All cells of the run stay below the registry's prune threshold, so pruning never removes a counted cell.
+		static_assert(kNewest + 1 < static_cast<int64_t>(ComputeOnce::kPruneAbove), "no prune inside the run");
+
+		ComputeOnce::Caller TestCaller(int id)
+		{
+			ComputeOnce::Caller c;
+			c.address = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1000 + id));
+			c.context = "test";
+			c.contextId = id;
+			return c;
+		}
+
+		// Frames from..to (inclusive, step `step`), one note each, era `era`.
+		void NoteRun(ComputeOnce::Registry& r, int64_t from, int64_t to, int64_t step, uint64_t era)
+		{
+			for (int64_t s = from; s <= to; s += step)
+				r.Note("U1.backward_jump", "v", s, TestCaller(1), era);
+		}
+
+		ComputeOnce::UnitRow OnlyRow(const ComputeOnce::Registry& r)
+		{
+			const std::vector<ComputeOnce::UnitRow> rows = r.Rows();
+			Assert::AreEqual<size_t>(1, rows.size(), L"one (unit, variant) row");
+			return rows[0];
+		}
+	}
+
+	TEST_CLASS(ComputeOnceBackwardJumpTests)
+	{
+	public:
+		// RED on e25669215: the old note wipes the row's cells, so it and the repeat of kNewest both count as first calls
+		// (dupFrames 0, frames kNewest + 3, LiveCells 2).
+		TEST_METHOD(SameEraOldNoteIsCountedInPlaceAndARepeatStaysADuplicate)
+		{
+			using namespace BackwardJump;
+			ComputeOnce::Registry r;
+			NoteRun(r, 0, kNewest, 1, 0);
+			const uint64_t distinct = static_cast<uint64_t>(kNewest + 1);
+			Assert::AreEqual<uint64_t>(distinct, OnlyRow(r).frames, L"the run: one note per frame");
+			r.Note("U1.backward_jump", "v", kOld, TestCaller(2), 0);      // an old, already-counted frame, same era
+			r.Note("U1.backward_jump", "v", kNewest, TestCaller(3), 0);   // the newest frame noted again
+			const ComputeOnce::UnitRow row = OnlyRow(r);
+			Assert::AreEqual<uint64_t>(distinct, row.frames, L"no frame is counted twice as a first call");
+			Assert::AreEqual<uint64_t>(2, row.dupFrames, L"kOld and kNewest are both duplicates (one second call each)");
+			Assert::AreEqual<uint32_t>(2, row.maxPerFrame);
+			Assert::AreEqual<uint64_t>(distinct + 2, row.calls);
+			Assert::AreEqual<size_t>(static_cast<size_t>(distinct), r.LiveCells(), L"the row's cells were not wiped");
+		}
+
+		// Guard (passes on e25669215): the same backward jump in a NEW era is a restart: the row's cells start fresh.
+		TEST_METHOD(NewEraOldNoteIsARestartWithFreshCells)
+		{
+			using namespace BackwardJump;
+			ComputeOnce::Registry r;
+			NoteRun(r, 0, kNewest, 1, 0);
+			r.Note("U1.backward_jump", "v", kOld, TestCaller(2), 1);
+			Assert::AreEqual<size_t>(1, r.LiveCells(), L"the restart wiped the row's old cells");
+			r.Note("U1.backward_jump", "v", kNewest, TestCaller(3), 1);
+			const ComputeOnce::UnitRow row = OnlyRow(r);
+			Assert::AreEqual<uint64_t>(0, row.dupFrames, L"a recompute after a restart is not a second consumer");
+			Assert::AreEqual<uint32_t>(1, row.maxPerFrame);
+			Assert::AreEqual<uint64_t>(static_cast<uint64_t>(kNewest + 1) + 2, row.frames);
+		}
+
+		// Negative control (passes on e25669215): an old frame that was never noted stays a first call in the same era.
+		TEST_METHOD(SameEraOldNeverNotedFrameStaysAFirstCall)
+		{
+			using namespace BackwardJump;
+			ComputeOnce::Registry r;
+			NoteRun(r, 0, kNewest, 2, 0);   // even frames only (kNewest is even)
+			const uint64_t evens = static_cast<uint64_t>(kNewest / 2 + 1);
+			const int64_t neverNoted = kOld + 1;   // odd: never noted, and still a backward jump past the keep window
+			static_assert((kOld + 1) % 2 == 1, "the frame must be one the run skipped");
+			r.Note("U1.backward_jump", "v", neverNoted, TestCaller(2), 0);
+			const ComputeOnce::UnitRow row = OnlyRow(r);
+			Assert::AreEqual<uint64_t>(evens + 1, row.frames, L"a new frame");
+			Assert::AreEqual<uint64_t>(0, row.dupFrames, L"not a duplicate");
+			Assert::AreEqual<uint32_t>(1, row.maxPerFrame);
+		}
+	};
+
+	// SW-HOSTCORE item 7 (SK-8): ComputeOnceModule resets the process-global registries only when the LAST active host is torn
+	// down; a second renderer's teardown must not erase the rows of a renderer that is still running.
+	namespace ModuleHosts
+	{
+		void Lifecycle(Vpv::Diagnostics::ComputeOnceModule& m, RendererExtension::Lifecycle kind, const void* host)
+		{
+			RendererExtension::LifecycleFacts f;
+			f.kind = kind;
+			f.host = host;
+			m.OnLifecycle(f);
+		}
+
+		// One unit row and one GPU pass, recorded after both hosts were created (GpuCreated resets the registries).
+		void RecordActivity()
+		{
+			ComputeOnce::Global().Note("U1.module_hosts", "v", 1, ComputeOnce::Caller());
+			const char* steps[] = { "module hosts pass" };
+			GpuAttribution::Global().Note(steps, 1, steps[0], 1000, "module_hosts");
+		}
+	}
+
+	TEST_CLASS(ComputeOnceModuleHostTests)
+	{
+	public:
+		// RED on e25669215: GpuReleased of host A (still one active host, B) resets both registries.
+		TEST_METHOD(TeardownOfOneOfTwoActiveHostsKeepsTheRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int hostA = 0;
+			int hostB = 0;
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostA);
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostB);
+			RecordActivity();
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostA);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(), L"B is still active: its rows survive A's teardown");
+			Assert::AreEqual<uint64_t>(1, GpuAttribution::Global().Passes(), L"B's GPU attribution survives A's teardown");
+			Lifecycle(module, RendererExtension::Lifecycle::Shutdown, &hostB);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the last active host's teardown resets");
+			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
+		}
+
+		// Negative control (passes on e25669215): one active host; its teardown resets both registries.
+		TEST_METHOD(TeardownOfTheOnlyActiveHostResetsTheRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int host = 0;
+			int stranger = 0;
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &host);
+			RecordActivity();
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &stranger);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(), L"a host that never started changes nothing");
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &host);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the only active host's teardown resets");
+			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
 		}
 	};
 }

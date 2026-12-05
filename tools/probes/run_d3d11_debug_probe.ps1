@@ -13,13 +13,15 @@
 [CmdletBinding()]
 param(
     [int]$MaxLines = 40,
-    [string]$VsTest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe',
+    [string]$VsTest = '',
     [string]$Filter = 'NearBlackTimelineVsPlainProbe'
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $dll = Join-Path $repo 'x64\Release\VideoProcessor-Test.dll'
 if (-not (Test-Path $dll)) { throw "Missing $dll (build x64 Release first)" }
+. (Join-Path $PSScriptRoot '..\lib\VpTestPlatform.ps1')
+if (-not $VsTest) { $VsTest = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform') }
 if (-not (Test-Path $VsTest)) { throw "Missing $VsTest" }
 $results = Join-Path $repo 'TestResults\d3d11-debug'
 New-Item -ItemType Directory -Force $results | Out-Null

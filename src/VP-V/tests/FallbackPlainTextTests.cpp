@@ -12,6 +12,9 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackPlainText.h>
 
+#include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -20,6 +23,20 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace FallbackPlainTextTest
 {
+	// PKG-INA1 T5: the repository root from this file's path (as SettingsTestSupport.h does), and a whole-file read.
+	inline std::string RepoRoot()
+	{
+		std::string path = __FILE__;
+		std::replace(path.begin(), path.end(), '/', '\\');
+		const size_t src = path.rfind("\\src\\");
+		return src == std::string::npos ? std::string() : path.substr(0, src + 1);
+	}
+	inline std::string ReadSource(const std::string& relative)
+	{
+		std::ifstream file(RepoRoot() + relative, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	}
+
 	TEST_CLASS(FallbackPlainTextTests)
 	{
 	public:
@@ -72,7 +89,8 @@ namespace FallbackPlainTextTest
 				"calibration LUT slope", "vector_engine_refined_field", "vector_engine_long_pair",
 				"grain_level_temporal", "Dolby Vision metadata", "Dolby Vision source range",
 				"Dolby Vision scene metadata", "Dolby Vision GPU unpack", "Dolby Vision trims",
-				"DV tone mapping", "VP deband", "4K route", "display repeat"
+				"DV tone mapping", "VP deband", "4K route", "display repeat",
+				"source range override"   // PKG-INA2 B1 (IN-A-03)
 			};
 			for (const char* id : extras)
 			{
@@ -87,6 +105,63 @@ namespace FallbackPlainTextTest
 			}
 		}
 
+		// PKG-INA1 T5: the lost-DV-metadata row is "Dolby Vision metadata" (mapped above, engaged by DvHostStage); the
+		// test-only id "dv_metadata_lost" is retired with its builder and the MetadataHolder adapter. No source in the
+		// signal module emits it as a string literal, it is not a catalog id, and it has no sentence of its own.
+		// Fails on c9a7edae8: DvFallbacks.h still returns "dv_metadata_lost" from DvMetadataLostId().
+		TEST_METHOD(RetiredDvMetadataLostIdAppearsNowhere)
+		{
+			const std::string quoted = "\"dv_metadata_lost\"";
+			const char* sources[] = { "src\\VP-V\\modules\\input\\signal\\DvFallbacks.h",
+				"src\\VP-V\\modules\\input\\signal\\DvResyncReader.h", "src\\VP-V\\modules\\input\\signal\\ResyncCore.cpp",
+				"src\\VP-V\\core\\FallbackCatalog.h", "src\\VP-V\\core\\FallbackPlainText.h" };
+			for (const char* relative : sources)
+			{
+				const std::string text = ReadSource(relative);
+				const std::wstring name(relative, relative + std::char_traits<char>::length(relative));
+				Assert::IsFalse(text.empty(), (L"source found from __FILE__: " + name).c_str());
+				Assert::IsTrue(text.find(quoted) == std::string::npos, (L"retired id still emitted in " + name).c_str());
+			}
+			// Negative control on the same reader: the live id is found where it is mapped.
+			Assert::IsTrue(ReadSource("src\\VP-V\\core\\FallbackPlainText.h").find("\"Dolby Vision metadata\"") != std::string::npos,
+				L"the live row's id is read from FallbackPlainText.h");
+			const std::vector<std::string> ids = FallbackCatalog::AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), "dv_metadata_lost") == ids.end(), L"not a catalog id");
+			Assert::AreEqual(std::string(""), std::string(FallbackPlainText::Sentence("dv_metadata_lost")), L"no sentence of its own");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence("Dolby Vision metadata")).empty(), L"the live row keeps its sentence");
+		}
+
+		TEST_METHOD(PRepairM3CropSuccessIdsAreCatalogued)
+		{
+			// P-REPAIR M3: the rect-anchored crop success lines have their own product ids with exact texts,
+			// distinct from the parent "shared split unavailable" entries, and they resolve to plain sentences.
+			struct Want { const char* id; const char* parent; const char* text; };
+			const Want wants[] = {
+				{ "product.detail_pulse.crop", "product.detail_pulse", "detail pulse reads the shared crop products of the active picture" },
+				{ "product.debander.crop", "product.debander", "debander reads the shared crop products of the active picture" },
+			};
+			const std::string unknownPrefix = "A processing step was switched off";
+			for (const Want& w : wants)
+			{
+				const FallbackCatalog::ProductEntry* e = FallbackCatalog::FindProductEntry(w.id);
+				Assert::IsTrue(e != nullptr, L"M3 crop id must be in ProductEntries");
+				Assert::AreEqual(std::string(w.text), std::string(e->text), L"M3 crop catalog text must be exact");
+				const FallbackCatalog::ProductEntry* parent = FallbackCatalog::FindProductEntry(w.parent);
+				Assert::IsTrue(parent != nullptr, L"parent product id stays catalogued");
+				Assert::IsTrue(std::string(parent->text) != std::string(e->text), L"crop line differs from the parent decline line");
+
+				const std::string note = "P11 crop rect (0,16)-(256,112) block 8: rect-anchored lattice";
+				const FallbackCatalog::Decision d = FallbackCatalog::ProductFallback(w.id, note);
+				Assert::IsTrue(d.engaged, L"ProductFallback engages the crop id");
+				Assert::AreEqual(std::string(w.id), std::string(d.id));
+				Assert::AreEqual(std::string(w.text) + ": " + note, std::string(d.reason), L"reason = catalog text + ': ' + note");
+
+				const std::string notice = FallbackNoticeText(w.id, std::string());
+				Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"crop id must not fall through to the default sentence");
+				Assert::IsTrue(notice.find(w.id) == std::string::npos, L"crop id must not leak verbatim");
+			}
+		}
+
 		TEST_METHOD(ReasonIsAppendedInBrackets)
 		{
 			const std::string plain = FallbackNoticeText("deband", std::string());
@@ -97,7 +172,7 @@ namespace FallbackPlainTextTest
 		{
 			const std::string heading = FallbackStatus::Format({
 				{ "skeleton_gpu_light_pending", "warming up (pass 1; wait)" },
-				{ "grain_sep.repeat_gate_off", "repeat gate disabled" },
+				{ "output.encoding_repair", "repair hook disabled" },
 				{ "global shortcuts", "hotkey hook refused" },
 				{ "projector framing", "" },
 			});
@@ -105,9 +180,9 @@ namespace FallbackPlainTextTest
 			Assert::IsTrue(light.find("skeleton_gpu_light_pending") == std::string::npos, L"raw snake_case id must not leak");
 			Assert::IsTrue(light.find("(warming up (pass 1; wait))") != std::string::npos, L"nested parens and '; ' preserved");
 
-			const std::string grain = FallbackPlainText::FormatHeadingNotice("grain_sep.repeat_gate_off", heading);
-			Assert::IsTrue(grain.find("grain_sep.repeat_gate_off") == std::string::npos, L"raw dotted id must not leak");
-			Assert::IsTrue(grain.find("(repeat gate disabled)") != std::string::npos, L"matching reason appended");
+			const std::string encoding = FallbackPlainText::FormatHeadingNotice("output.encoding_repair", heading);
+			Assert::IsTrue(encoding.find("output.encoding_repair") == std::string::npos, L"raw dotted id must not leak");
+			Assert::IsTrue(encoding.find("(repair hook disabled)") != std::string::npos, L"matching reason appended");
 
 			const std::string shortcuts = FallbackPlainText::FormatHeadingNotice("global shortcuts", heading);
 			Assert::AreEqual(std::string("Global keyboard shortcuts could not be registered (hotkey hook refused)"), shortcuts);
@@ -118,6 +193,78 @@ namespace FallbackPlainTextTest
 			// Negative control: unknown id in heading falls back to the generic template.
 			const std::string unknown = FallbackPlainText::FormatHeadingNotice("__unknown_heading_id__", heading);
 			Assert::AreEqual(std::string("A processing step was switched off: __unknown_heading_id__"), unknown);
+		}
+
+		// SW-FALLBACK item 2 (CB-A-5): the GUI re-parses ids from the heading text (FallbackStatus::Ids / Notices::Take and
+		// ExtractReasonFromHeading), so an unbalanced "(" in embedded external error text left the parser inside a reason
+		// for the rest of the heading: every later entry lost its one-time notice. The public path is unchanged: Registry ->
+		// Heading() -> Notices::Take / FormatHeadingNotice. RED on e25669215: Take returns only the first id.
+		TEST_METHOD(UnbalancedParenthesisInAReasonDoesNotHideLaterNotices)
+		{
+			FallbackStatus::Registry registry;
+			registry.Engage("capture GPU unpack", "CPU formatters for the session: foo (bar");
+			registry.Engage("vp deband", "shader failed");
+			FallbackStatus::Notices notices;
+			const std::string heading = registry.Heading();
+			const std::vector<std::string> fresh = notices.Take(heading);
+			Assert::AreEqual(size_t(2), fresh.size(), L"both engaged entries are announced");
+			Assert::AreEqual(std::string("capture GPU unpack"), fresh[0]);
+			Assert::AreEqual(std::string("vp deband"), fresh[1]);
+			Assert::AreEqual(FallbackNoticeText("vp deband", "shader failed"),
+				FallbackPlainText::FormatHeadingNotice("vp deband", heading), L"the later notice keeps its own reason");
+			const std::string first = FallbackPlainText::FormatHeadingNotice("capture GPU unpack", heading);
+			Assert::IsTrue(first.find("foo") != std::string::npos && first.find("bar") != std::string::npos,
+				L"the external error text still reaches the first notice");
+			// Entries engaged later are announced as well.
+			registry.Engage("dither", "shader did not load");
+			registry.Engage("geometry", "safe fit");
+			const std::vector<std::string> later = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(2), later.size(), L"entries after the unbalanced one are announced");
+			Assert::AreEqual(std::string("dither"), later[0]);
+			Assert::AreEqual(std::string("geometry"), later[1]);
+		}
+
+		// SW-FALLBACK item 2 negative control (passes on e25669215 and must stay green): balanced parentheses in a reason
+		// keep both notices and the exact reason text in the notice.
+		TEST_METHOD(BalancedParenthesesInAReasonKeepNoticesAndText)
+		{
+			FallbackStatus::Registry registry;
+			registry.Engage("capture GPU unpack", "CPU formatters for the session: foo (bar)");
+			registry.Engage("vp deband", "shader failed");
+			FallbackStatus::Notices notices;
+			const std::string heading = registry.Heading();
+			const std::vector<std::string> fresh = notices.Take(heading);
+			Assert::AreEqual(size_t(2), fresh.size());
+			Assert::AreEqual(std::string("capture GPU unpack"), fresh[0]);
+			Assert::AreEqual(std::string("vp deband"), fresh[1]);
+			Assert::AreEqual(FallbackNoticeText("capture GPU unpack", "CPU formatters for the session: foo (bar)"),
+				FallbackPlainText::FormatHeadingNotice("capture GPU unpack", heading), L"balanced text unchanged");
+			Assert::AreEqual(FallbackNoticeText("vp deband", "shader failed"),
+				FallbackPlainText::FormatHeadingNotice("vp deband", heading));
+			Assert::AreEqual(size_t(0), notices.Take(heading).size(), L"announced once");
+		}
+
+		// SW-DRIVE R4 MEDIUM: the runtime id LedDriveModule::kRestoreFallbackId
+		// (src/VP-V/modules/drive/led_compensation/LedDriveModule.h) has its own plain sentence.
+		// The literal is used here: that header pulls in the projector driver, LED controller and measurement modules.
+		// Fails on 7e3460057: FallbackPlainText.h has no "LED restore" row, so Sentence() returns "".
+		TEST_METHOD(LedRestoreHasItsOwnSentence)
+		{
+			const std::string id = "LED restore";
+			const std::string expected = "The projector LED could not be returned to its level from before VP started, "
+				"so it was set to the configured LED ceiling";
+			Assert::AreEqual(expected, std::string(FallbackPlainText::Sentence(id)), L"LED restore has its own sentence");
+
+			const std::string reason = "restored to led_ceiling (pre-VP level unknown)";
+			const std::string notice = FallbackNoticeText(id, reason);
+			const std::string unknownPrefix = "A processing step was switched off:";
+			Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"LED restore fell through to the default");
+			const std::string suffix = " (" + reason + ")";
+			Assert::IsTrue(notice.size() > suffix.size(), L"notice longer than its reason");
+			Assert::IsTrue(notice.compare(notice.size() - suffix.size(), suffix.size(), suffix) == 0, L"reason appended in brackets");
+
+			// Negative control (see also UnknownIdUsesTheDefaultSentence): a near-miss id has no sentence.
+			Assert::AreEqual(std::string(""), std::string(FallbackPlainText::Sentence("LED restored")), L"near-miss id is unmapped");
 		}
 
 		TEST_METHOD(UnknownIdUsesTheDefaultSentence)

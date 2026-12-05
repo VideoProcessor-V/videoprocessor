@@ -31,6 +31,7 @@
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/KernelTable.h>
+#include <VP-V/modules/scaling/output/tests/HybridWeightOracle.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <algorithm>
@@ -914,7 +915,7 @@ namespace VideoProcessorTest
 					Assert::IsTrue(HasSubstring(lines35, "0.35"),
 						(L"StatusLines() must visibly report motionStrength 0.35 in: " + Wide(joined35)).c_str());
 					const FallbackCatalog::Decision fb = stage.Fallback();
-					Assert::IsTrue(fb.engaged && fb.id == "output scaling" && fb.reason.find("no vectors") != std::string::npos,
+					Assert::IsTrue(fb.engaged && fb.id == "output scaling: missing input" && fb.reason.find("no vectors") != std::string::npos,
 						(L"Fallback() must engage output scaling no-vectors reason, got: " + Wide(fb.reason)).c_str());
 				}
 
@@ -1025,7 +1026,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(HasSubstring(lines, "ExternalView"),
 					(L"must never emit legacy ExternalView status line: " + Wide(joined)).c_str());
 				const FallbackCatalog::Decision fb = stage.Fallback();
-				Assert::IsTrue(fb.engaged && fb.id == "output scaling" && fb.reason.find("no vectors") != std::string::npos,
+				Assert::IsTrue(fb.engaged && fb.id == "output scaling: missing input" && fb.reason.find("no vectors") != std::string::npos,
 					(L"declined kP3AnalysisField must engage output scaling no-vectors fallback, got: " + Wide(fb.reason)).c_str());
 				Assert::IsTrue(fb.reason.find("ExternalView") == std::string::npos,
 					(L"Fallback() must not report ExternalView: " + Wide(fb.reason)).c_str());
@@ -1169,7 +1170,7 @@ namespace VideoProcessorTest
 					&& HasSubstring(lines, "kP3AnalysisField has no frame trust"),
 					(L"missing frameTrust must emit verbatim no-vectors + cause in: " + Wide(joined)).c_str());
 				const FallbackCatalog::Decision fb = stage.Fallback();
-				Assert::IsTrue(fb.engaged && fb.id == "output scaling"
+				Assert::IsTrue(fb.engaged && fb.id == "output scaling: missing input"
 					&& fb.reason.find("kP3AnalysisField has no frame trust") != std::string::npos,
 					(L"missing frameTrust must engage Fallback() with cause, got: " + Wide(fb.reason)).c_str());
 			}
@@ -2481,7 +2482,7 @@ namespace VideoProcessorTest
 				L"!nls.valid with nlsSubmitted must trigger motion discontinuity and floor fallback");
 			Assert::IsTrue(HasSubstring(withInvalidNls.statusLines, "upscale motion: no vectors (alias-safe weight)"),
 				(L"!nls.valid must emit verbatim no-vectors status: " + Wide(JoinLines(withInvalidNls.statusLines))).c_str());
-			Assert::IsTrue(withInvalidNls.fallback.engaged && withInvalidNls.fallback.id == "output scaling",
+			Assert::IsTrue(withInvalidNls.fallback.engaged && withInvalidNls.fallback.id == "output scaling: missing input",
 				L"!nls.valid must engage output scaling fallback");
 			Assert::AreEqual(0.0, MeasureSharpFraction(withInvalidNls.px, sharpRef, safeRef, ow, 372, 396, 12, oh - 12, active), 0.01,
 				L"!nls.valid must drop even center pixels to motionFloor");
@@ -2547,7 +2548,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(HasSubstring(gLines, "Adaptive upscale grain: no grain level") && HasSubstring(gLines, "NLS"),
 					(L"HIGH-2: StatusLines must report visible grain fallback for unknown NLS: " + Wide(JoinLines(gLines))).c_str());
 				const FallbackCatalog::Decision gFb = stage.Fallback();
-				Assert::IsTrue(gFb.engaged && gFb.id == "output scaling" && gFb.reason.find("no grain level") != std::string::npos,
+				Assert::IsTrue(gFb.engaged && gFb.id == "output scaling: missing input" && gFb.reason.find("no grain level") != std::string::npos,
 					(L"HIGH-2: Fallback() must engage output scaling grain fallback, got: " + Wide(gFb.reason)).c_str());
 				Assert::AreEqual(0.0, MeasureSharpFraction(grainFallbackPx, sharpRef, safeRef, ow, 372, 396, 12, oh - 12, active), 0.01,
 					L"HIGH-2: !nls.valid with motionStrength=0 must drop center pixels to grain_floor (0.0), not silently blend unmapped linear grain");
@@ -2697,10 +2698,12 @@ namespace VideoProcessorTest
 				const int sw = 192, sh = 96, bw = sw / 16, bh = sh / 16, ow = 384, oh = 192;   // 2x upscale
 				pl_tex trust = rig.Trust(1.0f);
 				// Spatially varying motion across each band: top steady, middle rigid pan (1.25 src px = 2.5 dst px), bottom shear!
-				pl_tex motionField = rig.Field(bw, bh, [](int, int y, float* c) {
+				// One definition of the field, read by the GPU texture and by the weight oracle of block (a).
+				auto motionCell = [](int, int y, float* c) {
 					c[0] = (y >= 4) ? 2.0f : ((y >= 2) ? 1.25f : 0.0f);
 					c[1] = 0.0f; c[2] = 0.75f; c[3] = 0.0f;
-				});
+				};
+				pl_tex motionField = rig.Field(bw, bh, motionCell);
 				pl_tex rigidPanField = rig.Field(bw, bh, [](int, int, float* c) {
 					c[0] = 1.25f; c[1] = 0.0f; c[2] = 1.0f; c[3] = 0.0f;
 				});
@@ -2760,6 +2763,13 @@ namespace VideoProcessorTest
 				// (a) Primary two-sided ground-truth retention test across motionStrength in {0.0, 0.35, 0.70, 1.0}.
 				// Deterministic high-frequency 2D film grain (32 harmonics spanning radial omega in [0.4*pi, 0.95*pi]
 				// rad/src-px) where real Lanczos3 sharp vs CatmullRom alias-safe diverge without any fake sharp hook.
+				// P6-SCALING-TESTS (S04 N1 / N8): wEff (regressed from the module's output) is asserted against the EXPECTED weight
+				// of the shared oracle (HybridWeightOracle.h: the production law re-implemented from the settings, the test's own
+				// source picture, the published N_b = 64 and the test's own motion field), at every strength; the retention
+				// denominator is the analytic mix at that EXPECTED weight. Negative controls through the production module's
+				// settings at strength 0: pure sharp (edge ramp a step at 0, w_base 1: w = 1) and pure alias-safe (adaptive_motion 1,
+				// motion_floor 0, vectors invalid: m = 0, w = 0 at w_base 0.85) must each fail the weight check against the shipped
+				// expectation and match the oracle at their own settings.
 				{
 					struct Harmonic { double wx; double wy; double ph[3]; };
 					Harmonic modes[32] = {};
@@ -2835,7 +2845,8 @@ namespace VideoProcessorTest
 					Assert::IsTrue(maxBranchDiff > 0.004,
 						(L"SC-08 precondition: real sharp vs alias-safe branches must diverge, maxDiff=" + std::to_wstring(maxBranchDiff)).c_str());
 
-					auto renderHighFreq = [&](float strength, float wBase, pl_tex f0, pl_tex f1, pl_tex f2, const pl_hook* postHook = nullptr) {
+					// The shipped settings of block (a), shared by the renders and by the weight oracle (one source of truth).
+					auto highFreqSettings = [](float strength) -> AdaptiveDownscale::Settings {
 						AdaptiveDownscale::Settings st;
 						st.float32Picture = true;
 						st.faithfulOrtho = false;
@@ -2846,7 +2857,10 @@ namespace VideoProcessorTest
 						st.motionFloor = 0.25f;
 						st.antiring = 0.8f;
 						SetMotionStrength(st, strength);
-
+						return st;
+					};
+					auto renderHighFreqWith = [&](const AdaptiveDownscale::Settings& st, float wBase, pl_tex f0, pl_tex f1, pl_tex f2,
+						const pl_hook* postHook, bool vectorsInvalid) {
 						AdaptiveDownscale::Module module;
 						const pl_tex seqTex[3] = { f0, f1, f2 };
 						std::vector<float> last;
@@ -2856,6 +2870,7 @@ namespace VideoProcessorTest
 							AdaptiveDownscale::Upscale up;
 							up.on = true; up.wBase = wBase; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
 							up.hasSafeFilter = true; up.safeFilter = safeSpec;
+							up.vectorsInvalid = vectorsInvalid;
 							module.SetUpscale(up);
 							AdaptiveDownscale::GrainLevelSource gl;
 							gl.level = grainPublished; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
@@ -2871,8 +2886,13 @@ namespace VideoProcessorTest
 						}
 						Assert::IsTrue(module.Active() && module.Failures() == 0);
 						Assert::IsTrue(module.StabilisedFrames() >= 2, L"residual stabilisation must execute on frames 2 & 3");
+						if (vectorsInvalid)
+							Assert::IsTrue(module.MotionFloorUsed(), L"pure alias-safe control: the module must take the motion floor");
 						module.Release();
 						return last;
+					};
+					auto renderHighFreq = [&](float strength, float wBase, pl_tex f0, pl_tex f1, pl_tex f2, const pl_hook* postHook = nullptr) {
+						return renderHighFreqWith(highFreqSettings(strength), wBase, f0, f1, f2, postHook, false);
 					};
 
 					// Real GPU negative-control hooks attached AFTER module.Blend() on the exact same AdaptiveDownscale::Module output:
@@ -2904,10 +2924,101 @@ namespace VideoProcessorTest
 					const std::vector<float> ampNoisyPx = renderHighFreq(0.0f, 0.85f, highFreqNoisy[0], highFreqNoisy[1], highFreqNoisy[2], gpuAmplifyHook);
 					const std::vector<float> pureSafeNoisy = renderHighFreq(0.0f, 0.0f, highFreqNoisy[0], highFreqNoisy[1], highFreqNoisy[2]);
 
+					// Negative controls through the production module's settings (strength 0 for the sharp one):
+					//   pure sharp: edge_lo = edge_hi = 0 makes hb_edge_ramp a step at 0, so e = 1, eg = 1 and, with w_base 1, w = 1;
+					//   pure alias-safe: adaptive_motion 1, motion_floor 0, vectors invalid: m = 1 - 1 (1 - 0) = 0, so w = 0 at w_base 0.85.
+					AdaptiveDownscale::Settings pureSharpSettings = highFreqSettings(0.0f);
+					pureSharpSettings.edgeLo = 0.0f;
+					pureSharpSettings.edgeHi = 0.0f;
+					AdaptiveDownscale::Settings pureSafeSettings = highFreqSettings(1.0f);
+					pureSafeSettings.motionFloor = 0.0f;
+					const std::vector<float> pureSharpModule = renderHighFreqWith(pureSharpSettings, 1.0f,
+						highFreqNoisy[0], highFreqNoisy[1], highFreqNoisy[2], nullptr, false);
+					const std::vector<float> pureSafeModule = renderHighFreqWith(pureSafeSettings, 0.85f,
+						highFreqNoisy[0], highFreqNoisy[1], highFreqNoisy[2], nullptr, true);
+
+					// The expected weight (HybridWeightOracle.h) from the settings, the published N_b = 64, the test's own last
+					// source frame (highFreqNoisy[2]: measure luma in 8-bit codes, BT.1886 = gamma measure domain, Y8 = 255 x grey
+					// value) and the test's own motion field (motionCell, frame trust 1.0 >= the default min trusted share 0.25).
+					const double publishedNb = 64.0;   // grainPublished above (x = N_b, 10-bit codes^2)
+					std::vector<double> noisyLuma8(static_cast<size_t>(sw) * sh, 0.0);
+					double maxLuma8 = 0.0;
+					for (int y = 0; y < sh; ++y)
+						for (int x = 0; x < sw; ++x)
+						{
+							const float v = baseAt(x, y) + evalHighFreqGrain(2, static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
+							noisyLuma8[static_cast<size_t>(y) * sw + x] = 255.0 * static_cast<double>(v);
+							maxLuma8 = (std::max)(maxLuma8, std::fabs(255.0 * static_cast<double>(v)));
+						}
+					std::vector<HybridWeightOracle::FieldBlock> fieldBlocks(static_cast<size_t>(bw) * bh);
+					for (int by = 0; by < bh; ++by)
+						for (int bx = 0; bx < bw; ++bx)
+						{
+							float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+							motionCell(bx, by, c);
+							HybridWeightOracle::FieldBlock& fb = fieldBlocks[static_cast<size_t>(by) * bw + bx];
+							fb.vx = c[0];
+							fb.vy = c[1];
+							fb.conf = c[2];
+						}
+					struct Expectation
+					{
+						HybridWeightOracle::Law law;
+						HybridWeightOracle::MotionLaw motionLaw;
+						double g = 1.0;
+						double floorTerm = 1.0;   // vectors invalid: the motion floor term; else the map is read
+						bool vectorsInvalid = false;
+						std::vector<double> edge;
+						std::vector<double> motionMap;
+						double modelBound = 0.0;
+					};
+					auto expectationOf = [&](const AdaptiveDownscale::Settings& s, float wBase, bool vectorsInvalid) -> Expectation {
+						Expectation x;
+						x.law.wBase = wBase;
+						x.law.edgeLo = s.edgeLo;
+						x.law.edgeHi = s.edgeHi;
+						x.law.grainLo = s.grainLo;
+						x.law.grainHi = s.grainHi;
+						x.law.grainFloor = s.grainFloor;
+						x.motionLaw.strength = s.motionStrength;
+						x.motionLaw.speedLo = s.motionSpeedLo;
+						x.motionLaw.speedHi = s.motionSpeedHi;
+						x.motionLaw.floor = s.motionFloor;
+						x.motionLaw.cropHeight = static_cast<double>(sh);
+						x.motionLaw.frameSeconds = static_cast<double>(1.0f / 24.0f);
+						x.motionLaw.blockPx = 16.0;
+						x.motionLaw.frameTrusted = true;
+						x.g = HybridWeightOracle::GrainTerm(publishedNb, x.law);
+						x.vectorsInvalid = vectorsInvalid;
+						x.floorTerm = HybridWeightOracle::MotionFloorTerm(s.motionFloor, s.motionStrength);
+						x.edge = HybridWeightOracle::EdgeTermMap(noisyLuma8, sw, sh, x.law);
+						std::wstring why;
+						Assert::IsTrue(HybridWeightOracle::SteadyMotionMap(fieldBlocks, bw, bh, x.motionLaw, x.motionMap, why), why.c_str());
+						x.modelBound = HybridWeightOracle::ModelBound(x.law, x.g, maxLuma8);
+						return x;
+					};
+					auto weightAt = [&](const Expectation& x) {
+						return [&x, sw, sh, bw, bh, ow, oh](int px, int py) -> double {
+							const double sx = (px + 0.5) * static_cast<double>(sw) / ow;
+							const double sy = (py + 0.5) * static_cast<double>(sh) / oh;
+							const double e = HybridWeightOracle::SampleBilinear(x.edge, sw, sh, sx, sy);
+							const double m = x.vectorsInvalid ? x.floorTerm : HybridWeightOracle::MotionTermAt(x.motionMap, bw, bh, x.motionLaw, sx, sy);
+							return HybridWeightOracle::Weight(x.law.wBase, e, x.g, m);
+						};
+					};
+					const Expectation sharpCtl = expectationOf(pureSharpSettings, 1.0f, false);
+					const Expectation safeCtl = expectationOf(pureSafeSettings, 0.85f, true);
+					// Precondition of the oracle: the residual hold (cnnResidualStabilise + residualGrainGuard) passes this frame's
+					// residual through where grainy = (1 - g) / (1 - grain_floor) >= 0.75 (smoothstep(0.25, 0.75, grainy) = 1,
+					// STABILISE_GUARD_DEFINE), so the output is the blend alone and adapt - safe = w (sharp - safe).
+					Assert::IsTrue((1.0 - sharpCtl.g) / (1.0 - sharpCtl.law.grainFloor) >= 0.75,
+						L"oracle precondition: N_b = 64 must make the grain guard pass the residual through");
+
 					for (float strength : { 0.0f, 0.35f, 0.70f, 1.0f })
 					{
 						const std::vector<float> guardedClean = renderHighFreq(strength, 0.85f, cleanBaseTex, cleanBaseTex, cleanBaseTex);
 						const std::vector<float> guardedNoisy = renderHighFreq(strength, 0.85f, highFreqNoisy[0], highFreqNoisy[1], highFreqNoisy[2]);
+						const Expectation shipped = expectationOf(highFreqSettings(strength), 0.85f, false);
 
 						double wEff[3] = {};
 						for (int bi = 0; bi < 3; ++bi)
@@ -2934,7 +3045,38 @@ namespace VideoProcessorTest
 								}
 							Assert::IsTrue(count > 0 && denW > 1e-10);
 							wEff[bi] = numW / denW;
-							const double bandDenom = mixAnalyticRms(wEff[bi]);
+							// (a) the applied weight against the oracle's expected weight within the derived tolerance.
+							const HybridWeightOracle::BandWeightFit fit = HybridWeightOracle::FitBandWeight(guardedNoisy, pureSafeNoisy,
+								sharpBranchPx, ow, b.x0, b.x1, 12, oh - 12, weightAt(shipped), shipped.modelBound);
+							Assert::IsTrue(fit.count == count && fit.sumD2 > 1e-10 && fit.Within(),
+								(std::wstring(b.name) + L" applied weight differs from the settings' expected weight at motionStrength=" +
+									std::to_wstring(strength) + L": " + fit.Describe()).c_str());
+							if (strength == 0.0f)
+							{
+								// Negative controls: each fails (a) against the shipped expectation and matches its own settings.
+								const HybridWeightOracle::BandWeightFit sharpVsShipped = HybridWeightOracle::FitBandWeight(pureSharpModule,
+									pureSafeNoisy, sharpBranchPx, ow, b.x0, b.x1, 12, oh - 12, weightAt(shipped), shipped.modelBound);
+								const HybridWeightOracle::BandWeightFit safeVsShipped = HybridWeightOracle::FitBandWeight(pureSafeModule,
+									pureSafeNoisy, sharpBranchPx, ow, b.x0, b.x1, 12, oh - 12, weightAt(shipped), shipped.modelBound);
+								Assert::IsFalse(sharpVsShipped.Within(),
+									(std::wstring(b.name) + L" pure-sharp module output must fail the weight check: " +
+										sharpVsShipped.Describe()).c_str());
+								Assert::IsFalse(safeVsShipped.Within(),
+									(std::wstring(b.name) + L" pure alias-safe module output must fail the weight check: " +
+										safeVsShipped.Describe()).c_str());
+								const HybridWeightOracle::BandWeightFit sharpOwn = HybridWeightOracle::FitBandWeight(pureSharpModule,
+									pureSafeNoisy, sharpBranchPx, ow, b.x0, b.x1, 12, oh - 12, weightAt(sharpCtl), sharpCtl.modelBound);
+								const HybridWeightOracle::BandWeightFit safeOwn = HybridWeightOracle::FitBandWeight(pureSafeModule,
+									pureSafeNoisy, sharpBranchPx, ow, b.x0, b.x1, 12, oh - 12, weightAt(safeCtl), safeCtl.modelBound);
+								Assert::IsTrue(sharpOwn.Within() && std::fabs(sharpOwn.expected - 1.0) < 1e-12,
+									(std::wstring(b.name) + L" oracle must follow the pure-sharp settings: " + sharpOwn.Describe()).c_str());
+								Assert::IsTrue(safeOwn.Within() && std::fabs(safeOwn.expected) < 1e-12,
+									(std::wstring(b.name) + L" oracle must follow the pure alias-safe settings: " + safeOwn.Describe()).c_str());
+							}
+							// (b) retention with the analytic denominator at the EXPECTED weight. The bars are the test's existing ones:
+							// minRetention 0.95 / 0.90 (SC-03 bands above) and derivedMaxRet = min(1.05, max|H_lanczos3|^2 + 0.01)
+							// (PRINCIPLE #35).
+							const double bandDenom = mixAnalyticRms(fit.expected);
 							const double retention = std::sqrt(ssGuard / count) / bandDenom;
 							Assert::IsTrue(retention >= b.minRetention && retention <= b.maxRetention,
 								(std::wstring(b.name) + L" weighted-mix grain retention out of [" +

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Out-of-line FallbackCatalog decision builders and trackers (see FallbackCatalog.h).
 #include <VP-V/core/FallbackCatalog.h>
+#include <VideoFrameEncoding.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -17,11 +19,42 @@ namespace FallbackCatalog
 		return Engaged("source resolution held", note + "; the native size is rendered");
 	}
 
+	Decision SourceResolutionGpu(const std::string& error)
+	{
+		if (error.empty())
+			return Released("source resolution GPU");
+		return Engaged("source resolution GPU", "the source-resolution monitor's GPU step failed (" + error +
+			"); no new reading for about a minute, then it tries again");
+	}
+
 	Decision GeometryDetectUnknown(const std::string& unknownIds)
 	{
 		if (unknownIds.empty())
 			return Released("source geometry detect");
 		return Engaged("source geometry detect", "source_geometry_detect: unknown entries ignored (" + unknownIds + ")");
+	}
+
+	Decision RetiredSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("retired setting value");
+		return Engaged("retired setting value", "a removed choice in the saved settings runs as its default: " + sessionText);
+	}
+
+	Decision InvalidSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("invalid setting value");
+		return Engaged("invalid setting value", "a saved value is not recognised, so the setting keeps its previous value: " + sessionText);
+	}
+
+	Decision SceneCutU7Unknown(bool persistent, const std::string& why)
+	{
+		const char* const id = "input.scene_cut_u7_unknown";
+		if (!persistent)
+			return Released(id);
+		return Engaged(id, "scene cuts: U7 has no answer (" + why +
+			"); NLS / crop / subtitle resets see no cuts; Bill's scene analysis is not run on the VP-V pathway");
 	}
 
 	Decision DitherNeed(bool requested, const std::string& missing)
@@ -46,6 +79,14 @@ namespace FallbackCatalog
 			drop == DitherDrop::ShaderNotLoaded ? "the shader did not load" : "disabled by libplacebo";
 		return Engaged("dither", std::string("libplacebo dither; sigma-delta dropped: ") + why +
 			(detail.empty() ? std::string() : ": " + detail));
+	}
+
+	Decision OutputEncodingRepairDisabled(bool disabled)
+	{
+		const char* const id = "output.encoding_repair";
+		if (!disabled)
+			return Released(id);
+		return Engaged(id, "output encoding repair disabled by libplacebo");
 	}
 
 	Decision DitherVectorsMatcherField(bool recent)
@@ -89,6 +130,8 @@ namespace FallbackCatalog
 	{
 		if (!preserveRequested || clip == BtbWtwClip::None)
 			return Released("BTB/WTW");
+		if (clip == BtbWtwClip::Refused)
+			return Engaged("BTB/WTW", detail.empty() ? std::string("not kept") : "not kept: " + detail);
 		const char* why = clip == BtbWtwClip::HookFailed ? "clipped: the carry hook was disabled by libplacebo" :
 			clip == BtbWtwClip::FrameMixing ? "clipped: libplacebo's frame mix" :
 			"BTB clipped on mixed refreshes (libplacebo smooth motion; VP's motion engine keeps both)";
@@ -114,6 +157,13 @@ namespace FallbackCatalog
 		std::snprintf(buffer, sizeof(buffer), "%.0f s", pauseSeconds);
 		return Engaged("re-base", std::string("paused after a failure: native frames for ") + buffer +
 			(error.empty() ? std::string() : " (" + error + ")"));
+	}
+
+	Decision RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause)
+	{
+		if (!rebaseWanted || !forced)
+			return Released("re-base factor");
+		return Engaged("re-base factor", "not applied while " + cause + " runs (the picture keeps its native size)");
 	}
 
 	Decision RebaseExtraNative(const std::string& error)
@@ -219,21 +269,48 @@ namespace FallbackCatalog
 		return Engaged("composed vectors", text.empty() ? std::string("composed vectors reach fewer frames than asked") : text);
 	}
 
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
+	std::string BillChoiceReplacedText(const std::string& billValue, const std::string& vpvValue)
 	{
-		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the whole shared pair stream (all consumers): ";
-		s += cameraActive ? "camera fit active, its setting governs every pair, de-judder and interpolation included"
-			: "camera fit inactive, the everyday setting governs";
+		return billValue + " replaced by " + vpvValue + " (VP-V)";
+	}
+
+	Decision BillChoicesReplaced(const std::string& replacements)
+	{
+		if (replacements.empty())
+			return Released("bill settings replaced");
+		return Engaged("bill settings replaced", replacements);
+	}
+
+	// Built from the state, never a fixed string: the shared stream's hints (the everyday setting, de-judder / interpolation / statistics,
+	// also while the camera fit is on) and the camera stream's own state (own session, unhinted / hinted by the diagnostic / unavailable).
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
+	{
+		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the shared pair stream (de-judder, interpolation and "
+			"every other consumer; the everyday setting governs it, also while the camera fit is on); camera fit: ";
+		if (!cameraActive)
+			s += "inactive, no second session";
+		else if (cameraUnavailable)
+			s += "its own optical-flow stream is unavailable (the second session could not open)";
+		else
+			s += std::string("its own optical-flow session, ") + (cameraOn ? "hinted by the diagnostic setting" : "unhinted");
 		s += std::string(" (settings: camera fit ") + (cameraOn ? "ON" : "off") + ", everyday " + (otherOn ? "ON" : "off") +
 			"; defaults camera off, everyday ON; VP_NVOF_TEMPORAL_HINTS=1 is the camera diagnostic opt-in)";
 		return s;
 	}
 
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
 	{
 		if (!cameraActive && inForce && !cameraOn && otherOn)
 			return Released("nvof temporal hints");
-		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn));
+		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn, cameraUnavailable));
+	}
+
+	Decision NvofCameraSession(bool wanted, bool open, const std::string& error)
+	{
+		if (!wanted || open)
+			return Released("nvof camera session");
+		return Engaged("nvof camera session", "camera fit needs its own optical-flow session: " + (error.empty() ? std::string("it is not open") : error) +
+			"; the camera fit is paused (it never reads the shared, hinted stream); the other motion consumers are unaffected");
 	}
 
 	Decision MotionEnginePressure(bool pressured)
@@ -358,13 +435,22 @@ namespace FallbackCatalog
 			engaged = false;
 		if (!engaged)
 			return Released(id);
-		return Engaged(id, std::string(without) + " (worker exception" + (what.empty() ? std::string() : ": " + what) +
-			"); retrying each batch");
+		return Engaged(id, std::string(without) + " (" + cause + (what.empty() ? std::string() : ": " + what) +
+			(showCount ? "; " + std::to_string(failures) + " so far" : std::string()) + "); " + retry);
 	}
 
 	LookAheadFailures MotionAheadWorker() { return LookAheadFailures("motion look-ahead", "no optical-flow look-ahead for some frames"); }
 	LookAheadFailures SourceResolutionWorker() { return LookAheadFailures("source resolution look-ahead", "resolution judged on arrival only"); }
 	LookAheadFailures PreEstimateHookFailures() { return LookAheadFailures("vector_engine_hook", "camera guidance skipped for some pairs"); }
+
+	LookAheadFailures DejudderPairUnpackFailures()
+	{
+		LookAheadFailures f("de-judder pair unpack", "de-judder pair unpack failed: frames shown without the GPU pair");
+		f.cause = "GPU unpack failed";
+		f.retry = "each pair is tried again";
+		f.showCount = true;
+		return f;
+	}
 
 	Decision DiagnosticOverrides(const std::vector<std::string>& names)
 	{
@@ -503,12 +589,6 @@ namespace FallbackCatalog
 		return ignored ? Engaged("appearance: L11 reference mode", "room light ignored: reference room (dim, no veil)") : Released("appearance: L11 reference mode");
 	}
 
-	Decision AmbientAdaptReplaced(bool replaced)
-	{
-		return replaced ? Engaged("ambient_adapt: replaced by appearance", "ambient_adapt is off while appearance is on (one owner of the room-light correction)")
-		                : Released("ambient_adapt: replaced by appearance");
-	}
-
 	Decision GammaBoostReplaced(bool replaced)
 	{
 		return replaced ? Engaged("gamma boost: replaced by appearance", "gamma_boost is not applied while appearance is on (one owner of the screen-brightness correction)")
@@ -541,9 +621,9 @@ namespace FallbackCatalog
 	{
 		if (!adaptiveRequested || (newFailures == 0 && !ssimShaderMissing))
 			return Released("output scaling");
-		return Engaged("output scaling", ssimShaderMissing ?
-			"libplacebo downscaler (SSimDownscaler not in the shader list)" :
-			"plain SSIM (adaptive downscale failed on the GPU)");
+		if (ssimShaderMissing)
+			return Engaged("output scaling", "libplacebo downscaler (SSimDownscaler not in the shader list)");
+		return Engaged("output scaling: GPU failure", "plain SSIM (adaptive downscale failed on the GPU)");
 	}
 
 	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
@@ -552,10 +632,10 @@ namespace FallbackCatalog
 		if (!requested)
 			return Released("output scaling");
 		if (failureHeld)
-			return Engaged("output scaling", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
+			return Engaged("output scaling: GPU failure", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
 				(scalerError.empty() ? std::string() : ": alias-safe ScalerPass: " + scalerError) + ")");
 		if (motionFloor)
-			return Engaged("output scaling", "adaptive upscale: no vectors, alias-safe weight (" +
+			return Engaged("output scaling: missing input", "adaptive upscale: no vectors, alias-safe weight (" +
 				(motionCause.empty() ? std::string("no motion map") : motionCause) + ")");
 		return Released("output scaling");
 	}
@@ -584,6 +664,20 @@ namespace FallbackCatalog
 	{
 		return requested && !open ? Engaged("early upload", "the render upload" +
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
+	}
+
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot)
+	{
+		if (framesWithoutSlot == 0)
+			return Released("early upload pool full");
+		return Engaged("early upload pool full", std::to_string(framesWithoutSlot) +
+			" frame(s) found every early-upload slot busy and took the render upload");
+	}
+
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
+	{
+		return timeouts > 0 ? Engaged("early upload reader detach",
+			"early upload: reader detach timed out (" + std::to_string(timeouts) + ")") : Released("early upload reader detach");
 	}
 
 	Decision EarlyUploadRenderUploads::Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs)
@@ -627,10 +721,13 @@ namespace FallbackCatalog
 	{
 		// Statistics consumers unserved only because the pairs are deliberately off (optical flow off / motion_ahead_frames 0) are a
 		// setting, like OpticalFlowOff: named in Ctrl+I (UnservedText / StatusLine), not a Fallbacks entry. A producer fault stays one.
-		const unsigned u = demand.unserved & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
+		// CFA-2: reuse-only consumers waiting for a vector user are the designed idle state (Ctrl+I status line), never an entry.
+		const unsigned u = demand.unserved & ~demand.reuseOnly & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
 		if (u == 0)
 			return Released("vector_engine");
-		return Engaged("vector_engine", VectorDemand::UnservedText(demand));
+		VectorDemand::Decision failing = demand;
+		failing.unserved = demand.unserved & ~demand.reuseOnly;   // the idle reuse consumers are named by the status line only
+		return Engaged("vector_engine", VectorDemand::UnservedText(failing));
 	}
 
 	Decision VectorEngineProducer(bool sizeSkipSustained)
@@ -938,6 +1035,32 @@ namespace FallbackCatalog
 			"and the render upload");
 	}
 
+	Decision RateAssumed(const std::vector<GeneralRate::AssumedRate>& assumed)
+	{
+		if (assumed.empty())
+			return Released("rate assumed");
+		std::vector<GeneralRate::AssumedRate> sorted(assumed);
+		std::stable_sort(sorted.begin(), sorted.end(),
+			[](const GeneralRate::AssumedRate& a, const GeneralRate::AssumedRate& b) { return a.site < b.site; });
+		std::string reason;
+		for (const GeneralRate::AssumedRate& rate : sorted)
+		{
+			char hz[32];
+			std::snprintf(hz, sizeof(hz), "%.3f", rate.hz);
+			if (!reason.empty())
+				reason += "; ";
+			reason += std::string("assuming ") + hz + " Hz for " + rate.site;
+		}
+		return Engaged("rate assumed", reason);
+	}
+
+	Decision TemporalDetailNotWired(bool settingOn)
+	{
+		if (!settingOn)
+			return Released("repair.temporal_detail.unwired");
+		return Engaged("repair.temporal_detail.unwired", "temporal detail: not wired in this build");
+	}
+
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged)
 	{
 		if (keyOff)
@@ -968,9 +1091,9 @@ namespace FallbackCatalog
 		return Engaged(id, (e ? std::string(e->text) : std::string("reduced form")) + ": " + why);
 	}
 
-	Decision AmbientAdaptLedShadowCapSaved(bool stale)
+	Decision LedShadowCapNoRoomLight(bool noReading)
 	{
-		return stale ? Engaged("room-light: LED shadow cap", "room-light: LED shadow cap uses saved ambient_adapt (off) while ambient_adapt is given back") : Released("room-light: LED shadow cap");
+		return noReading ? Engaged("room-light: LED shadow cap", "LED shadow cap: no room light reading, no ambient raise") : Released("room-light: LED shadow cap");
 	}
 
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail)
@@ -988,10 +1111,58 @@ namespace FallbackCatalog
 		return engaged ? Engaged("DV deband", reason.empty() ? std::string("off (fallback)") : reason) : Released("DV deband");
 	}
 
+	Decision HdrVetoUnsupported(bool unsupported, const std::string& encoding)
+	{
+		if (!unsupported)
+			return Released("input.hdr_veto_unsupported");
+		return Engaged("input.hdr_veto_unsupported",
+			"HDR SDR veto: picture statistics unavailable for " + encoding + "; the veto cannot act");
+	}
+
+	Decision HdrVetoCutLaw(bool engaged, unsigned long long count, const std::string& why)
+	{
+		if (!engaged)
+			return Released("input.hdr_veto_cut_law");
+		return Engaged("input.hdr_veto_cut_law", "HDR SDR veto: the shot-cut check used its local law " + std::to_string(count) +
+			" time(s) in this episode (" + (why.empty() ? std::string("no reason given") : why) + "); the shared scene verdict was not read");
+	}
+
+	Decision CrossfadeMix(bool vpMixFailed, bool frameMixerFailed, unsigned long long failures)
+	{
+		if (!vpMixFailed)
+			return Released("crossfade mix");
+		if (frameMixerFailed)
+			return Engaged("crossfade mix", "source-resolution change shown at once (no crossfade)");
+		std::string reason = "libplacebo frame mixer during the source-resolution crossfade: "
+			"below-black/above-white clipped while the fade runs";
+		if (failures)
+			reason += " (" + std::to_string(failures) + " failures)";
+		return Engaged("crossfade mix", reason);
+	}
+
+	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
+		bool nativeRgbIngestOn, bool gpuFailed)
+	{
+		if (!notApplied)
+			return Released("source range override");
+		const char* const name = encoding == VideoFrameEncoding::R210 ? "r210"
+			: encoding == VideoFrameEncoding::R10b ? "R10b"
+			: encoding == VideoFrameEncoding::R10l ? "R10l"
+			: encoding == VideoFrameEncoding::R12B ? "R12B"
+			: encoding == VideoFrameEncoding::R12L ? "R12L"
+			: encoding == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "BGRA";
+		std::string reason = "source_range " + setting + " is not applied: " + name +
+			" is converted on the CPU to 10-bit 4:2:0 with the format's own range";
+		if (!nativeRgbIngestOn)
+			reason += "; turn native_rgb_ingest on";
+		else if (gpuFailed)
+			reason += "; the GPU unpack failed this session";
+		return Engaged("source range override", reason);
+	}
+
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
-			"ambient_adapt: replaced by appearance",
 			"analysis_lane",
 			"analysis_lane_determinism",
 			"analysis_seal_lag_zero",
@@ -999,6 +1170,7 @@ namespace FallbackCatalog
 			"appearance: calibration LUT",
 			"appearance: L11 reference mode",
 			"appearance: output transfer",
+			"bill settings replaced",
 			"BTB/WTW",
 			"calibration LUT",
 			"calibration LUT: display mapping",
@@ -1007,6 +1179,7 @@ namespace FallbackCatalog
 			"capture extension",
 			"Colour appearance",
 			"composed vectors",
+			"crossfade mix",
 			"custom hooks",
 			"deband",
 			"detail pulse",
@@ -1023,9 +1196,15 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload pool full",
+			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"invalid setting value",
+			"input.hdr_veto_cut_law",
+			"input.hdr_veto_unsupported",
+			"input.scene_cut_u7_unknown",
 			"motion",
 			"motion ahead P1",
 			"motion consumers",
@@ -1037,17 +1216,25 @@ namespace FallbackCatalog
 			"motion_field_ahead",
 			"motion_lookahead_capped",
 			"native readback",
+			"native RGB CPU conversion",
+			"nvof camera session",
 			"nvof sessions",
 			"nvof temporal hints",
 			"occlusion mask",
 			"output range",
 			"output request",
 			"output scaling",
+			"output scaling: GPU failure",
+			"output scaling: missing input",
+			"output.encoding_repair",
 			"presentation",
 			"re-base",
+			"re-base factor",
 			"refresh rate",
+			"repair.temporal_detail.unwired",
 			"resync_seal",
 			"resync_storm",
+			"retired setting value",
 			"room light sensor",
 			"room-light: LED shadow cap",
 			"saturation: replaced by appearance",
@@ -1079,6 +1266,8 @@ namespace FallbackCatalog
 			"skeleton_vram_known",
 			"skeleton_vram_users",
 			"source geometry detect",
+			"source range override",
+			"source resolution GPU",
 			"source resolution held",
 			"source resolution look-ahead",
 			"source_stats_walk",
@@ -1092,7 +1281,34 @@ namespace FallbackCatalog
 			"vector_engine_global",
 			"vector_engine_hook",
 			"vector_engine_producer",
-			"vp deband"
+			"vp deband",
+			"de-judder pair unpack",
+			"4K route",
+			"S2 placeholder stage",
+			"calibration LUT BTB/WTW",
+			"entrance GPU drain",
+			"grain split fill",
+			"grain split storage",
+			"grain split unit6",
+			"libplacebo errors",
+			"light_level_display",
+			"light_level_frame",
+			"light_level_smoothing",
+			"motion long pair",
+			"motion refinement",
+			"motion warm-up",
+			"motion.u7_scene",
+			"picture precision",
+			"pipeline order",
+			"pipeline settings",
+			"product textures",
+			"rate assumed",
+			"re-base warm-up",
+			"region_stats_bands",
+			"region_stats_display",
+			"region_stats_source_bits",
+			"scratch_arena",
+			"skeleton_gpu"
 		};
 		std::vector<std::string> out;
 		out.reserve(sizeof(kIds) / sizeof(kIds[0]));

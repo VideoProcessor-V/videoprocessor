@@ -81,6 +81,9 @@ namespace Vpv
 			// Capture thread only (the pulldown runs in OnVideoFrame before the frame is queued).
 			VpResync::Drive::Cursor pulldownCursor;
 			uint32_t pulldownEra = 0;   // era of the Indicator the cursor latched on (0 = none)
+			uint64_t pulldownSeq = 0;   // cursor seq the pulldown last applied (the interval's exclusive start)
+			VpResync::ModeEdgeLatch pulldownModeEdge;   // on -> off/shadow edge: one reset
+			std::atomic<unsigned long long> pulldownAbsorbs{ 0 }, pulldownLockDrops{ 0 };   // status: seeks absorbed, locks dropped by a rate move
 			std::atomic<unsigned long long> faults{ 0 };   // exceptions the hub contained for this renderer
 
 			// Any thread.
@@ -102,7 +105,17 @@ namespace Vpv
 			// W6-CARBON BLK-01: Sealing() is true whenever the shared FrameSeal must run for the host
 			// (either Driving() under resync_event=on, OR non-Original analysis_lane seal demand under off/shadow).
 			// Driving() remains strictly shadow.Driving() (configuredMode == Mode::On && !originalPathway).
-			bool Sealing() const { return shadow.Driving() || (!originalPathway && sealDemanded.load(std::memory_order_acquire)); }
+			bool Sealing() const
+			{
+				if (!hostAlive.load(std::memory_order_acquire))
+					return false;   // torn down: the host's Shadow is gone
+				return shadow.Driving() || (!originalPathway && sealDemanded.load(std::memory_order_acquire));
+			}
+			// M1: false from the start of teardown. A stored copy used after that takes the neutral path and never touches the
+			// host's Shadow / Drive. inSection counts the reader sections now running (HostBinding waits for 0).
+			std::atomic<bool> hostAlive{ true };
+			std::atomic<int> inSection{ 0 };
+			bool HostAlive() const { return hostAlive.load(std::memory_order_acquire); }
 
 			// Source seconds of recently enqueued frames, by sequence (single writer: the ingress, under the
 			// renderer's queue mutex; reader: the render thread at the seal). A slot whose sequence does not
@@ -140,11 +153,14 @@ namespace Vpv
 		struct PulldownStep
 		{
 			bool driving = false;        // resync_event = on: the timing re-latch replaces the fixed 0.5% rule
-			bool reset = false;          // the renderer's reset request, or a FULL since the last frame
+			bool reset = false;          // the renderer's reset request, a non-seek FULL, or the on -> off edge
+			bool absorb = false;         // a seek-class FULL (LiveQueueReset only): keep the lock, mark a discontinuity
 			bool relatchTiming = false;  // a timing event: re-latch the signal rate
 		};
-		// Today's R3 pulldown cursor rules, moved out of the renderer unchanged (capture thread).
+		// Applies PulldownResyncPolicy (capture thread): seek absorb, on -> off/shadow edge reset, timing re-derive.
 		PulldownStep PulldownResyncStep(const void* host, bool resetRequest);
+		// The pulldown dropped its lock because the signal rate moved beyond the lock's resolution (status count).
+		void NotePulldownLockDrop(const void* host);
 
 		class ResyncExtension : public Hub::ISkeletonModule
 		{
@@ -177,6 +193,10 @@ namespace Vpv
 			// Bound hosts (tests / diagnostics) and bindings that found the slot table full.
 			static size_t BoundHosts();
 			static unsigned long long BindOverflows();
+			// IN-A-10: HostBinding destructors that hit the bounded drain with a snapshot copy still outstanding.
+			static uint64_t LeakedSnapshotsAtTeardown();
+			// Tests: clears the process-wide leaked-snapshot count (and so the "resync_leaked_snapshot" Fallbacks line).
+			static void ResetLeakedSnapshotsForTest();
 			// Exceptions the hub contained in this module for `host` (shown as a fallback line, never log-only).
 			static unsigned long long ContainedFaults(const void* host);
 		};

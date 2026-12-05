@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // VideoProcessorStreamRecorder: records what a DeckLink input actually delivers
 // (stream robustness, owner 2026-10-14) - every frame's hardware timestamp,
 // stream time, callback time, flags, buffered count and a hash of its pixels,

@@ -6,8 +6,170 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
+#include <cmath>
+#include <string>
+#include <vector>
+
 namespace VideoProcessorTest
 {
+	namespace
+	{
+		// ---- PKG-INA2 helpers (ina2-spec.md s6; the tests are at the end of CaptureUnpackHookTests) ----------------------
+		// The assumed commit-A names in one place (see the comment above the INA2 tests).
+		using Ina2Range = GpuRgbUnpack::RangeOverride;
+
+		// The spec's codes: black, either side of r210's 64 and 960, mid grey, R10's 940 white, the top code.
+		const int kIna2Codes[9] = { 0, 1, 63, 64, 512, 940, 960, 961, 1023 };
+
+		// r210's definition (Blackmagic: 64-960) on 16-bit limited levels 4096-60160, below-black and above-white kept,
+		// in floating point: an independent statement of the c9a7 texel (never a tie: the step is 438/7).
+		int Ina2R210LimitedTexel(int v)
+		{
+			return static_cast<int>(std::lround(4096.0 + (v - 64) * (60160.0 - 4096.0) / (960.0 - 64.0)));
+		}
+
+		std::wstring Ina2Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+		std::string Ina2Name(VideoFrameEncoding e)
+		{
+			switch (e)
+			{
+			case VideoFrameEncoding::R210: return "r210";
+			case VideoFrameEncoding::R10b: return "R10b";
+			case VideoFrameEncoding::R10l: return "R10l";
+			case VideoFrameEncoding::R12B: return "R12B";
+			case VideoFrameEncoding::R12L: return "R12L";
+			case VideoFrameEncoding::ARGB_8BIT: return "ARGB";
+			case VideoFrameEncoding::BGRA_8BIT: return "BGRA";
+			default: return "other";
+			}
+		}
+
+		std::vector<uint16_t> Ina2Download(pl_gpu gpu, pl_tex tex)
+		{
+			Assert::IsNotNull(tex, L"no texture to read back");
+			std::vector<uint16_t> samples(static_cast<size_t>(tex->params.w) * tex->params.h * tex->params.format->num_components);
+			pl_tex_transfer_params d{};
+			d.tex = tex;
+			d.ptr = samples.data();
+			Assert::IsTrue(pl_tex_download(gpu, &d), L"plane not host-readable");
+			return samples;
+		}
+
+		// A test frame in the encoding's DeckLink layout (row bytes from VideoState, as the capture gives them).
+		struct Ina2Frame
+		{
+			VideoFrameEncoding encoding = VideoFrameEncoding::R210;
+			int width = 0, height = 0;
+			size_t rowBytes = 0;
+			std::vector<BYTE> bytes;
+			std::vector<int> codes;   // AllCodes only: the 10-bit code per pixel and channel (R, G, B)
+
+			int Code(int x, int y, int c) const { return codes[(static_cast<size_t>(y) * width + x) * 3 + c]; }
+			// The column of row 1 whose channel c carries kIna2Codes[k] (row 1: R = codes[x % 9], G = codes[(x + 3) % 9],
+			// B = codes[(x + 6) % 9]).
+			static int TableColumn(int k, int c) { return c == 0 ? k : c == 1 ? (k + 6) % 9 : (k + 3) % 9; }
+
+			static Ina2Frame Make(VideoFrameEncoding e, int w, int h)
+			{
+				Ina2Frame f;
+				f.encoding = e;
+				f.width = w;
+				f.height = h;
+				VideoStateComPtr state = new VideoState();
+				state->valid = true;
+				state->displayMode = std::make_shared<DisplayMode>(w, h, false, 24000, 1001);
+				state->videoFrameEncoding = e;
+				state->colorspace = ColorSpace::REC_709;
+				f.rowBytes = static_cast<size_t>(state->BytesPerRow());
+				f.bytes.assign(static_cast<size_t>(state->BytesPerFrame()), 0);
+				return f;
+			}
+
+			// Every 10-bit code on every channel (r210 / R10b / R10l). Even rows: R = x, G = 1023 - x, B = 389 x mod 1024
+			// (a permutation); odd rows: the spec's nine codes rotated across the channels.
+			static Ina2Frame AllCodes(VideoFrameEncoding e)
+			{
+				Ina2Frame f = Make(e, 1024, 4);
+				f.codes.resize(static_cast<size_t>(f.width) * f.height * 3);
+				for (int y = 0; y < f.height; ++y)
+					for (int x = 0; x < f.width; ++x)
+					{
+						int v[3];
+						if (y % 2 == 0)
+						{
+							v[0] = x;
+							v[1] = 1023 - x;
+							v[2] = (x * 389) & 1023;
+						}
+						else
+						{
+							v[0] = kIna2Codes[x % 9];
+							v[1] = kIna2Codes[(x + 3) % 9];
+							v[2] = kIna2Codes[(x + 6) % 9];
+						}
+						for (int c = 0; c < 3; ++c)
+							f.codes[(static_cast<size_t>(y) * f.width + x) * 3 + c] = v[c];
+						f.Put(x, y, v[0], v[1], v[2]);
+					}
+				return f;
+			}
+
+			// Random bytes: every byte pattern is a legal code in R12B / R12L / ARGB / BGRA.
+			static Ina2Frame Random(VideoFrameEncoding e, uint32_t& seed)
+			{
+				Ina2Frame f = Make(e, 128, 4);
+				for (BYTE& b : f.bytes)
+				{
+					seed ^= seed << 13;
+					seed ^= seed >> 17;
+					seed ^= seed << 5;
+					b = static_cast<BYTE>(seed);
+				}
+				return f;
+			}
+
+			// One pixel by the format definitions: r210 [00 R10 G10 B10] big-endian; R10b / R10l [R10 G10 B10 00]
+			// big / little endian.
+			void Put(int x, int y, int r, int g, int b)
+			{
+				const bool r210 = encoding == VideoFrameEncoding::R210;
+				const uint32_t w = r210 ? (uint32_t(r) << 20) | (uint32_t(g) << 10) | uint32_t(b)
+					: (uint32_t(r) << 22) | (uint32_t(g) << 12) | (uint32_t(b) << 2);
+				BYTE* p = bytes.data() + static_cast<size_t>(y) * rowBytes + 4 * static_cast<size_t>(x);
+				const bool big = encoding != VideoFrameEncoding::R10l;
+				for (int k = 0; k < 4; ++k)
+					p[k] = static_cast<BYTE>(w >> (big ? 24 - 8 * k : 8 * k));
+			}
+		};
+
+		// Sets / clears one environment variable in both copies (Win32 block and CRT) and restores it afterwards.
+		class Ina2EnvGuard
+		{
+		public:
+			explicit Ina2EnvGuard(const char* variable) : name(variable)
+			{
+				char value[256] = {};
+				const DWORD n = GetEnvironmentVariableA(name, value, sizeof(value));
+				had = n > 0 && n < sizeof(value);
+				if (had) saved = value;
+			}
+			~Ina2EnvGuard() { Set(had ? saved.c_str() : nullptr); }
+			Ina2EnvGuard(const Ina2EnvGuard&) = delete;
+			Ina2EnvGuard& operator=(const Ina2EnvGuard&) = delete;
+			void Set(const char* value) const
+			{
+				SetEnvironmentVariableA(name, value);
+				_putenv_s(name, value ? value : "");
+			}
+
+		private:
+			const char* name;
+			bool had = false;
+			std::string saved;
+		};
+	}
+
 	TEST_CLASS(CaptureUnpackHookTests)
 	{
 	public:
@@ -117,9 +279,10 @@ namespace VideoProcessorTest
 		}
 
 		// IN-17: compact GpuWarp correctness check for pointer & host-mapped upload (bit-exact round-trip,
-		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control).
-		// 4K timing loop moved to CaptureUnpackBenchTests::PinnedUpload4KTimingBench (Category=Bench).
-		TEST_METHOD(PinnedUploadCapabilitiesAndTiming)
+		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control). No timing here: the
+		// 4K timing loop is CaptureUnpackBenchTests::PinnedUpload4KTimingBench in this file (Category Bench).
+		// LS-IN-CAP L11a: renamed from the stale PinnedUploadCapabilitiesAndTiming (it measures no timing).
+		TEST_METHOD(PinnedUploadRoundTripsBitExactAndMappedBuffersIdle)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
@@ -444,6 +607,61 @@ namespace VideoProcessorTest
 			} catch (const std::exception& e) { const std::string w = where + ": " + e.what(); Assert::Fail(std::wstring(w.begin(), w.end()).c_str()); }
 			catch (...) { Assert::Fail(L"non-std exception"); }
 		}
+
+		// LS-IN-CAP item 2 (IN-A-06). Contract (ls-in-cap-spec.md 2): GpuCaptureUnpack reads VP_TEST_CAPTURE_UNPACK_FAIL ONCE,
+		// in its constructor (as GpuDolbyVisionTunnelUnpack does for VP_TEST_DV_UNPACK_FAIL), and
+		// GpuCaptureUnpack::ForceFailEnvReads() counts those reads process-wide.
+		//   - set AFTER construction: no effect (the base reads it inside every Unpack, so `clean` fails there);
+		//   - set BEFORE construction: Unpack fails with the base's error text, "forced by VP_TEST_CAPTURE_UNPACK_FAIL";
+		//   - kCalls Unpack calls on two live objects add 0 reads (the base: one _dupenv_s per call, 2 * kCalls).
+		// Negative control: constructing an object adds exactly one read (the counter counts real reads, it is not stuck
+		// at 0), and only the value 1 forces the failure. RED on the base: ForceFailEnvReads does not exist; behaviourally
+		// the `clean` unpacks fail once the variable is set.
+		TEST_METHOD(GpuCaptureUnpackFailHookIsReadOnceAtConstruction)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			const Ina2EnvGuard guard("VP_TEST_CAPTURE_UNPACK_FAIL");
+			const int width = 64, height = 8;
+			const size_t rowBytes = static_cast<size_t>(width) * 2;   // UYVY: two bytes per pixel
+			std::vector<uint8_t> frame(rowBytes * height);
+			uint32_t seed = 0x6a09e667u;
+			for (uint8_t& b : frame) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; b = static_cast<uint8_t>(seed); }
+			pl_tex planes[2] = { nullptr, nullptr };
+			auto unpackWith = [&](GpuCaptureUnpack& u) {
+				return u.Unpack(VideoFrameEncoding::UYVY, frame.data(), rowBytes, width, height, planes); };
+			const std::string forcedText = "forced by VP_TEST_CAPTURE_UNPACK_FAIL";
+
+			guard.Set(nullptr);
+			GpuCaptureUnpack clean(fixture.Log(), gpu);
+			guard.Set("1");
+			GpuCaptureUnpack forced(fixture.Log(), gpu);
+			const uint64_t readsBefore = GpuCaptureUnpack::ForceFailEnvReads();
+			constexpr int kCalls = 6;
+			for (int call = 0; call < kCalls; ++call)
+			{
+				Assert::IsTrue(unpackWith(clean), Ina2Wide("set after construction: no effect, the unpack runs: " + clean.Error()).c_str());
+				Assert::IsFalse(unpackWith(forced), L"set before construction: the unpack fails");
+				Assert::AreEqual(forcedText, forced.Error(), L"the forced failure keeps its error text");
+			}
+			const uint64_t perCallReads = GpuCaptureUnpack::ForceFailEnvReads() - readsBefore;
+			Assert::AreEqual<uint64_t>(0, perCallReads,
+				(L"no environment read per Unpack call (" + std::to_wstring(2 * kCalls) + L" calls, the base reads once per call)").c_str());
+			guard.Set(nullptr);
+			Assert::IsFalse(unpackWith(forced), L"read once: clearing the variable later does not heal the forced object");
+			Assert::IsTrue(unpackWith(clean), Ina2Wide("cleared: the clean object still unpacks: " + clean.Error()).c_str());
+
+			// Negative control: a construction is one read; only the value 1 forces the failure.
+			guard.Set("0");
+			const uint64_t beforeConstruction = GpuCaptureUnpack::ForceFailEnvReads();
+			GpuCaptureUnpack zero(fixture.Log(), gpu);
+			Assert::AreEqual<uint64_t>(1, GpuCaptureUnpack::ForceFailEnvReads() - beforeConstruction,
+				L"negative control: constructing an object reads the variable exactly once");
+			Assert::IsTrue(unpackWith(zero), Ina2Wide("only the value 1 forces the failure: " + zero.Error()).c_str());
+			pl_tex_destroy(gpu, &planes[0]);
+			pl_tex_destroy(gpu, &planes[1]);
+		}
 	};
 
 	// IN-17 + IN-19: opt-in Bench-only 4K pinned upload and capture/RGB unpack timing benchmarks.
@@ -641,6 +859,232 @@ namespace VideoProcessorTest
 				pl_tex_destroy(gpu, &planes[0]);
 				pl_tex_destroy(gpu, &planes[1]);
 			}
+		}
+
+		// ---- PKG-INA2 (D:\codex\vp-handover\p3-audit\ina2-spec.md s6, red team) -----------------------------------------
+		// Assumed API (commit A; the one place to adapt if the coder's names differ is the alias block in the namespace above):
+		//   enum class GpuRgbUnpack::RangeOverride : uint8_t { Auto, Full, Limited };
+		//   struct GpuRgbUnpack::TextureRepr { bool full; int colorDepth; int bitShift; };   (sample depth always 16)
+		//   static TextureRepr GpuRgbUnpack::Repr(VideoFrameEncoding, RangeOverride);
+		//   static RangeOverride GpuRgbUnpack::ParseRangeOverride(const std::string&);   ("full", "limited", else Auto)
+		//   bool GpuRgbUnpack::Unpack(..., bool lumaOnly = false, pl_tex uploaded = nullptr, RangeOverride range = Auto);
+		// Expected texels come from the format definitions (r210 64-960 on 16-bit limited 4096-60160; a 10-bit code in a
+		// 16-bit container is the code << 6), never from the kernel's own integer form.
+
+		TEST_METHOD(Ina2R210FullRangeStoresTheTenBitCodeExactly)
+		{
+			// A1 (IN-A-02): r210 under source_range full. Every 10-bit code on every channel is stored as code << 6 (the
+			// spec's table: 0 -> 0, 1 -> 64, ..., 1023 -> 65472), and Repr(R210, Full) is { full, 10, 6 }, so the level
+			// libplacebo reads (texel / ((2^10 - 1) << 6)) is code / 1023: 0 is true black and 1023 full white.
+			// RED on c9a7edae8 by compile (the new API); the behavioural RED is Ina2R210FullRangeMatchesR10bThroughTheRenderer.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+			GpuRgbUnpack unpack(fixture.Log(), gpu);
+			unpack.SetHostReadableForTest(true);
+			const Ina2Frame frame = Ina2Frame::AllCodes(VideoFrameEncoding::R210);
+			pl_tex rgb = nullptr, luma = nullptr;
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R210, false, frame.bytes.data(), frame.rowBytes, frame.width, frame.height,
+				rgb, luma, false, nullptr, Ina2Range::Full), Ina2Wide("r210 full: " + unpack.Error()).c_str());
+			const std::vector<uint16_t> got = Ina2Download(gpu, rgb);
+			Assert::IsTrue(static_cast<size_t>(frame.width) * frame.height * 4 == got.size(), L"r210 full: an rgba16 picture");
+			const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(VideoFrameEncoding::R210, Ina2Range::Full);
+			Assert::IsTrue(repr.full, L"Repr(R210, Full): full range");
+			Assert::AreEqual(10, repr.colorDepth, L"Repr(R210, Full): a 10-bit code");
+			Assert::AreEqual(6, repr.bitShift, L"Repr(R210, Full): in the high bits of 16 (<< 6)");
+			const double top = static_cast<double>(((1 << repr.colorDepth) - 1) << repr.bitShift);
+			int checked = 0;
+			for (int y = 0; y < frame.height; ++y)
+				for (int x = 0; x < frame.width; ++x)
+					for (int c = 0; c < 3; ++c)
+					{
+						const int v = frame.Code(x, y, c);
+						const uint16_t texel = got[(static_cast<size_t>(y) * frame.width + x) * 4 + c];
+						if (texel != (v << 6))
+							Assert::Fail(Ina2Wide("r210 full: code " + std::to_string(v) + " stored as " + std::to_string(texel) +
+								", the format definition gives " + std::to_string(v << 6)).c_str());
+						const double level = texel / top;
+						if (std::fabs(level - v / 1023.0) > 1e-6)
+							Assert::Fail(Ina2Wide("r210 full: code " + std::to_string(v) + " reads as level " + std::to_string(level) +
+								", not v / 1023").c_str());
+						++checked;
+					}
+			// The spec's table rows, by code (row 1 of the frame carries them on each channel).
+			for (int k = 0; k < 9; ++k)
+				for (int c = 0; c < 3; ++c)
+				{
+					const int x = Ina2Frame::TableColumn(k, c);
+					Assert::AreEqual(kIna2Codes[k], frame.Code(x, 1, c), L"the table row is where the frame put it");
+					Assert::AreEqual(kIna2Codes[k] << 6, static_cast<int>(got[(static_cast<size_t>(frame.width) + x) * 4 + c]),
+						Ina2Wide("r210 full table: code " + std::to_string(kIna2Codes[k])).c_str());
+				}
+			Assert::AreEqual(0.0, got[Ina2Frame::TableColumn(0, 0) * 4 + static_cast<size_t>(frame.width) * 4] / top, L"code 0 is level 0");
+			Assert::AreEqual(1.0, got[Ina2Frame::TableColumn(8, 0) * 4 + static_cast<size_t>(frame.width) * 4] / top, L"code 1023 is level 1");
+			Assert::AreEqual(frame.width * frame.height * 3, checked, L"every sample checked");
+			pl_tex_destroy(gpu, &rgb);
+			pl_tex_destroy(gpu, &luma);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		TEST_METHOD(Ina2R210AutoLimitedAndTheOtherFormatsAreUnchanged)
+		{
+			// A2 (IN-A-02 negative controls, the same GpuRgbUnpack object throughout):
+			//  - r210 auto and limited: the c9a7 texels, 4096 + (v - 64) x (60160 - 4096) / (960 - 64) rounded, below-black
+			//    and above-white kept (all 1024 codes distinct, no clamp), and Repr { limited, 16, 0 };
+			//  - the default argument is Auto, texel for texel;
+			//  - r210 full keeps BTB/WTW too: all 1024 codes distinct and in order;
+			//  - the r210 matcher luma is byte-identical under auto, full and limited;
+			//  - R10b / R10l: the code << 6 in every mode, Repr { mode, 10, 6 };
+			//  - R12B / R12L / ARGB / BGRA: texels and luma identical in every mode, Repr depth/shift by the format
+			//    (12 / 4, 8 / 8), full under auto (their nominal range), full / limited as forced;
+			//  - ParseRangeOverride: "full", "limited", anything else Auto.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+			GpuRgbUnpack unpack(fixture.Log(), gpu);
+			unpack.SetHostReadableForTest(true);
+			pl_tex rgb = nullptr, luma = nullptr;
+			struct Pictures { std::vector<uint16_t> rgb, luma; };
+			auto unpackIn = [&](VideoFrameEncoding e, const Ina2Frame& f, int mode) -> Pictures
+			{
+				// mode: 0 Auto, 1 Full, 2 Limited, 3 the default argument (no range given).
+				const bool ok = mode == 3
+					? unpack.Unpack(e, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb, luma)
+					: unpack.Unpack(e, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb, luma, false, nullptr,
+						mode == 0 ? Ina2Range::Auto : mode == 1 ? Ina2Range::Full : Ina2Range::Limited);
+				Assert::IsTrue(ok, Ina2Wide(Ina2Name(e) + " mode " + std::to_string(mode) + ": " + unpack.Error()).c_str());
+				return Pictures{ Ina2Download(gpu, rgb), Ina2Download(gpu, luma) };
+			};
+			auto assertRepr = [](VideoFrameEncoding e, Ina2Range range, bool full, int depth, int shift)
+			{
+				const GpuRgbUnpack::TextureRepr r = GpuRgbUnpack::Repr(e, range);
+				const std::string what = Ina2Name(e) + " Repr mode " + std::to_string(static_cast<int>(range));
+				Assert::AreEqual(full, r.full, Ina2Wide(what + ": range").c_str());
+				Assert::AreEqual(depth, r.colorDepth, Ina2Wide(what + ": color depth").c_str());
+				Assert::AreEqual(shift, r.bitShift, Ina2Wide(what + ": bit shift").c_str());
+			};
+
+			// r210.
+			{
+				const Ina2Frame f = Ina2Frame::AllCodes(VideoFrameEncoding::R210);
+				const Pictures autoP = unpackIn(VideoFrameEncoding::R210, f, 0), fullP = unpackIn(VideoFrameEncoding::R210, f, 1);
+				const Pictures limP = unpackIn(VideoFrameEncoding::R210, f, 2), defP = unpackIn(VideoFrameEncoding::R210, f, 3);
+				for (int y = 0; y < f.height; ++y)
+					for (int x = 0; x < f.width; ++x)
+						for (int c = 0; c < 3; ++c)
+						{
+							const size_t i = (static_cast<size_t>(y) * f.width + x) * 4 + c;
+							const int v = f.Code(x, y, c), want = Ina2R210LimitedTexel(v);
+							if (autoP.rgb[i] != want || limP.rgb[i] != want)
+								Assert::Fail(Ina2Wide("r210 auto/limited: code " + std::to_string(v) + " gave " + std::to_string(autoP.rgb[i]) +
+									" / " + std::to_string(limP.rgb[i]) + ", the c9a7 law gives " + std::to_string(want)).c_str());
+						}
+				Assert::IsTrue(defP.rgb == autoP.rgb, L"r210: the default argument is Auto, texel for texel");
+				// The spec's auto/limited row: 0 -> 91, 1 -> 154, 63 -> 4033, 64 -> 4096, 960 -> 60160, 961 -> 60223, 1023 -> 64102
+				// (stated by the spec, cross-checked against the law here, so the law above is the one the spec means).
+				const int specAuto[9] = { 91, 154, 4033, 4096, 32128, 58909, 60160, 60223, 64102 };
+				for (int k = 0; k < 9; ++k)
+					Assert::AreEqual(specAuto[k], Ina2R210LimitedTexel(kIna2Codes[k]), L"the r210 law matches the spec's table");
+				// BTB / WTW: the top row carries code x on red, so red must rise strictly with every code in both laws.
+				for (int x = 1; x < 1024; ++x)
+				{
+					if (!(autoP.rgb[static_cast<size_t>(x) * 4] > autoP.rgb[static_cast<size_t>(x - 1) * 4]))
+						Assert::Fail(Ina2Wide("r210 auto: codes " + std::to_string(x - 1) + " and " + std::to_string(x) + " not kept apart").c_str());
+					if (!(fullP.rgb[static_cast<size_t>(x) * 4] > fullP.rgb[static_cast<size_t>(x - 1) * 4]))
+						Assert::Fail(Ina2Wide("r210 full: codes " + std::to_string(x - 1) + " and " + std::to_string(x) + " not kept apart").c_str());
+				}
+				Assert::IsTrue(autoP.rgb[0] < 4096 && autoP.rgb[1023 * 4] > 60160, L"r210 auto: below-black and above-white kept");
+				Assert::IsTrue(fullP.rgb != autoP.rgb, L"control: full and auto differ for r210 (the comparison can see a change)");
+				Assert::IsTrue(fullP.luma == autoP.luma && limP.luma == autoP.luma, L"r210: the matcher luma is the same in every mode");
+				assertRepr(VideoFrameEncoding::R210, Ina2Range::Auto, false, 16, 0);
+				assertRepr(VideoFrameEncoding::R210, Ina2Range::Limited, false, 16, 0);
+				assertRepr(VideoFrameEncoding::R210, Ina2Range::Full, true, 10, 6);
+			}
+			// R10b / R10l: the code << 6 in every mode.
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R10b, VideoFrameEncoding::R10l })
+			{
+				const Ina2Frame f = Ina2Frame::AllCodes(e);
+				for (int mode = 0; mode < 4; ++mode)
+				{
+					const Pictures p = unpackIn(e, f, mode);
+					for (int y = 0; y < f.height; ++y)
+						for (int x = 0; x < f.width; ++x)
+							for (int c = 0; c < 3; ++c)
+							{
+								const int v = f.Code(x, y, c);
+								if (p.rgb[(static_cast<size_t>(y) * f.width + x) * 4 + c] != (v << 6))
+									Assert::Fail(Ina2Wide(Ina2Name(e) + " mode " + std::to_string(mode) + ": code " + std::to_string(v)).c_str());
+							}
+				}
+				assertRepr(e, Ina2Range::Auto, false, 10, 6);
+				assertRepr(e, Ina2Range::Limited, false, 10, 6);
+				assertRepr(e, Ina2Range::Full, true, 10, 6);
+			}
+			// R12B / R12L / ARGB / BGRA: random bytes (all legal codes); every mode identical to auto.
+			uint32_t seed = 0x1a2b3c4du;
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R12B, VideoFrameEncoding::R12L, VideoFrameEncoding::ARGB_8BIT,
+				VideoFrameEncoding::BGRA_8BIT })
+			{
+				const Ina2Frame f = Ina2Frame::Random(e, seed);
+				const Pictures autoP = unpackIn(e, f, 0);
+				for (int mode = 1; mode < 4; ++mode)
+				{
+					const Pictures p = unpackIn(e, f, mode);
+					Assert::IsTrue(p.rgb == autoP.rgb, Ina2Wide(Ina2Name(e) + " mode " + std::to_string(mode) + ": texels as auto").c_str());
+					Assert::IsTrue(p.luma == autoP.luma, Ina2Wide(Ina2Name(e) + " mode " + std::to_string(mode) + ": luma as auto").c_str());
+				}
+				const bool eight = e == VideoFrameEncoding::ARGB_8BIT || e == VideoFrameEncoding::BGRA_8BIT;
+				const int depth = eight ? 8 : 12, shift = eight ? 8 : 4;
+				assertRepr(e, Ina2Range::Auto, true, depth, shift);
+				assertRepr(e, Ina2Range::Full, true, depth, shift);
+				assertRepr(e, Ina2Range::Limited, false, depth, shift);
+			}
+			// The setting's parser.
+			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("full") == Ina2Range::Full, L"parse full");
+			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("limited") == Ina2Range::Limited, L"parse limited");
+			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("auto") == Ina2Range::Auto, L"parse auto");
+			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("") == Ina2Range::Auto, L"parse empty");
+			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("bogus") == Ina2Range::Auto, L"parse anything else");
+			pl_tex_destroy(gpu, &rgb);
+			pl_tex_destroy(gpu, &luma);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		TEST_METHOD(Ina2RgbUnpackFailHookIsReadOncePerObject)
+		{
+			// C0 hook (IN-A-04 test hook): VP_TEST_RGB_UNPACK_FAIL=1 makes Unpack return false ("forced by
+			// VP_TEST_RGB_UNPACK_FAIL"), read once per GpuRgbUnpack object in its constructor, never per frame.
+			// Controls: an object made without it unpacks (also after the variable is set later), and the failing
+			// object keeps failing after the variable is cleared. RED on c9a7edae8 (no hook); GREEN from commit C0.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			const Ina2EnvGuard guard("VP_TEST_RGB_UNPACK_FAIL");
+			const Ina2Frame f = Ina2Frame::AllCodes(VideoFrameEncoding::R210);
+			pl_tex rgb = nullptr, luma = nullptr;
+			guard.Set("1");
+			GpuRgbUnpack forced(fixture.Log(), gpu);
+			guard.Set(nullptr);
+			GpuRgbUnpack clean(fixture.Log(), gpu);
+			auto unpackWith = [&](GpuRgbUnpack& u) {
+				return u.Unpack(VideoFrameEncoding::R210, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb, luma); };
+			Assert::IsTrue(unpackWith(clean), Ina2Wide("control: no variable, the unpack runs: " + clean.Error()).c_str());
+			Assert::IsFalse(unpackWith(forced), L"VP_TEST_RGB_UNPACK_FAIL=1 at construction: the unpack fails");
+			Assert::IsTrue(forced.Error().find("VP_TEST_RGB_UNPACK_FAIL") != std::string::npos,
+				Ina2Wide("the error names the hook: " + forced.Error()).c_str());
+			guard.Set("1");
+			Assert::IsTrue(unpackWith(clean), L"read once per object: setting it later does not break a running unpack");
+			guard.Set(nullptr);
+			Assert::IsFalse(unpackWith(forced), L"read once per object: clearing it later does not heal the forced object");
+			guard.Set("0");
+			GpuRgbUnpack zero(fixture.Log(), gpu);
+			Assert::IsTrue(unpackWith(zero), L"only the value 1 forces the failure");
+			pl_tex_destroy(gpu, &rgb);
+			pl_tex_destroy(gpu, &luma);
 		}
 	};
 }

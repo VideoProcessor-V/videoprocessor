@@ -57,7 +57,17 @@ namespace Tests
 {
 	namespace SidChain
 	{
-		struct SegInfo { int start = 0, frames = 0, bits = 10, codedBits = 0; std::string regime; };   // codedBits: dump v4 hint (0 = unknown)
+		// codedBits: dump v4 hint (0 = unknown). nativeCoded / truthX / truthY / pictureUnsureAllowed: the reel writer's segment TRUTH
+		// (make_identity_reels.py seg_truth: native_coded, truth_n {x, y}, picture_n_unsure_allowed). `regime` is only the segment kind
+		// (stream / black / menu, seg_truth: regime=kind), never a native flag.
+		struct SegInfo
+		{
+			int start = 0, frames = 0, bits = 10, codedBits = 0;
+			std::string regime;
+			bool nativeCoded = false;
+			int truthX = 0, truthY = 0;
+			bool pictureUnsureAllowed = false;
+		};
 		struct ReelSpec
 		{
 			std::string id;
@@ -160,12 +170,49 @@ namespace Tests
 						si.bits = g.Int("bits", 10);
 						si.codedBits = g.Int("coded_bits", 0);
 						si.regime = g.Str("regime");
+						si.nativeCoded = g.Flag("native_coded", false);
+						const RealClip::Json* truthN = g.Find("truth_n");
+						if (truthN)
+						{
+							si.truthX = truthN->Int("x");
+							si.truthY = truthN->Int("y");
+						}
+						si.pictureUnsureAllowed = g.Flag("picture_n_unsure_allowed", false);
 						s.segs.push_back(si);
 					}
 				if (!s.id.empty() && s.width > 0 && s.height > 0 && s.frames > 0 && !s.inputs.empty() && !s.filter.empty())
 					reels.push_back(std::move(s));
 			}
 			return reels;
+		}
+
+		// IN-15 (P6-SID-EVAL M2): a reel is NATIVE-ONLY when every segment's truth says the picture reaches the output at its own raster:
+		// the player chain did not scale the coded picture (native_coded: seg_truth sets it from the last stage's scale sx == sy == 1),
+		// the latent size equals the reel raster (truth_n == width x height, the master raster the writer puts in the reel) and no
+		// studio upscale is baked into the rung (picture_n_unsure_allowed: a latent-picture rung, where an upscale reading is allowed).
+		// Black and menu segments are generated at the reel raster (seg_truth defaults: native_coded, truth_n = W x H), so they keep a
+		// reel native. Any upscaled segment (a lower rung scaled to the canvas, a double scale) makes the reel not native-only.
+		inline bool IsNativeOnlyReel(const ReelSpec& reel)
+		{
+			if (reel.segs.empty())
+				return false;
+			for (const SegInfo& s : reel.segs)
+			{
+				if (!s.nativeCoded || s.pictureUnsureAllowed)
+					return false;
+				if (s.truthX != reel.width || s.truthY != reel.height)
+					return false;
+			}
+			return true;
+		}
+
+		inline int CountNativeOnlyReels(const std::vector<ReelSpec>& reels)
+		{
+			int n = 0;
+			for (const ReelSpec& r : reels)
+				if (IsNativeOnlyReel(r))
+					++n;
+			return n;
 		}
 
 		struct Lane
@@ -285,6 +332,59 @@ namespace Tests
 	TEST_CLASS(SourceIdChainEvalTests)
 	{
 	public:
+		// M2 control (no footage): the native-only key reads the segment fields make_identity_reels.py writes (seg_truth, :1286-1332).
+		// Fixture segments carry those exact keys and values: regime is the kind (stream / black / menu), native_coded is the scale
+		// test, truth_n the latent size, picture_n_unsure_allowed the latent-picture flag. Old form (every regime "native*") selects
+		// none of them, so the "native stream + black + menu" reel below is the case it fails on.
+		TEST_METHOD(NativeOnlyGateKeysOnTheReelWritersSegmentTruth)
+		{
+			using namespace SidChain;
+			const std::string seg = "{\"kind\":\"%K\",\"regime\":\"%K\",\"out_start_frame\":%S,\"out_frames\":48,\"bits\":10,"
+				"\"native_coded\":%N,\"truth_n\":{\"x\":%X,\"y\":%Y},\"picture_n_unsure_allowed\":%P}";
+			auto make = [&seg](const char* kind, int start, bool native, int x, int y, bool latent) {
+				std::string s = seg;
+				auto put = [&s](const std::string& key, const std::string& v) {
+					for (size_t at = s.find(key); at != std::string::npos; at = s.find(key, at + v.size()))
+						s.replace(at, key.size(), v);
+				};
+				put("%K", kind);
+				put("%S", std::to_string(start));
+				put("%N", native ? "true" : "false");
+				put("%X", std::to_string(x));
+				put("%Y", std::to_string(y));
+				put("%P", latent ? "true" : "false");
+				return s;
+			};
+			auto reel = [](const char* id, const std::string& segs) {
+				return std::string("{\"id\":\"") + id + "\",\"fps\":[24,1],\"width\":3840,\"height\":2160,\"frames\":144,"
+					"\"inputs\":[{\"path\":\"x.mkv\",\"ss\":\"\"}],\"filter_complex\":\"[0:v]null[vout]\",\"segments\":[" + segs + "]}";
+			};
+			const std::string json = std::string("{\"output_pix_fmt\":\"gray16le\",\"reels\":[") +
+				reel("native_with_menu", make("stream", 0, true, 3840, 2160, false) + "," + make("black", 48, true, 3840, 2160, false) + "," +
+					make("menu", 96, true, 3840, 2160, false)) + "," +
+				reel("upscaled_1080", make("stream", 0, false, 1920, 1080, false)) + "," +
+				reel("latent_picture", make("stream", 0, true, 3840, 2160, true)) + "," +
+				reel("native_then_upscaled", make("stream", 0, true, 3840, 2160, false) + "," + make("stream", 48, false, 1920, 1080, false)) +
+				"]}";
+			char tmp[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathA(MAX_PATH, tmp) > 0, L"fixture: temp folder");
+			const std::string path = std::string(tmp) + "vp_sid_m2_reels_" + std::to_string(GetCurrentProcessId()) + ".json";
+			{
+				std::ofstream out(path, std::ios::binary);
+				out << json;
+				Assert::IsTrue(out.good(), L"fixture: reels.json written");
+			}
+			std::string error;
+			const std::vector<ReelSpec> reels = ReadReels(path, error);
+			DeleteFileA(path.c_str());
+			Assert::AreEqual(static_cast<size_t>(4), reels.size(), L"fixture: all four reels parse");
+			Assert::IsTrue(IsNativeOnlyReel(reels[0]), L"native stream + black + menu (all at the reel raster) is native-only");
+			Assert::IsFalse(IsNativeOnlyReel(reels[1]), L"a 1080 rung scaled to the 2160 canvas is not native-only");
+			Assert::IsFalse(IsNativeOnlyReel(reels[2]), L"a latent-picture rung (studio upscale baked in) is not native-only");
+			Assert::IsFalse(IsNativeOnlyReel(reels[3]), L"one upscaled segment makes the reel not native-only");
+			Assert::AreEqual(1, CountNativeOnlyReels(reels), L"exactly the native reel qualifies");
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReplayTheIdentityReelsThroughTheClassicalMonitor)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -304,6 +404,11 @@ namespace Tests
 				Assert::Fail(L"VP_SOURCE_ID_REELS is set but holds no usable reels");
 				return;
 			}
+			// M2: the zero-false-latch gate must be able to fire: the manifest holds at least one native-only reel (by its truth).
+			const int nativeOnlyInManifest = CountNativeOnlyReels(all);
+			Logger::WriteMessage(("SourceIdChainEvalTests: " + std::to_string(nativeOnlyInManifest) + " native-only reels of " +
+				std::to_string(all.size()) + " in the manifest").c_str());
+			Assert::IsTrue(nativeOnlyInManifest > 0, L"IN-15: no native-only reel in the manifest: the zero false latch gate would never run");
 			std::string ffmpeg = Env("VP_SOURCE_ID_REELS_FFMPEG");
 			if (ffmpeg.empty()) ffmpeg = Env("VP_SOURCE_ID_EVAL_FFMPEG");
 			if (ffmpeg.empty()) ffmpeg = "D:\\tools\\ffmpeg\\bin\\ffmpeg.exe";
@@ -322,7 +427,7 @@ namespace Tests
 			if (newIndex)
 				index << "reel,frames_expected,frames_decoded,wall_s,ffmpeg_stderr_lines,state\n";
 
-			int ran = 0, skipped = 0, failures = 0;
+			int ran = 0, skipped = 0, failures = 0, nativeOnlyRan = 0;
 			bool stopped = false, warnedGpu = false;
 			std::string stopWhy;
 			for (const ReelSpec& reel : all)
@@ -406,6 +511,9 @@ namespace Tests
 					continue;
 				}
 
+				const bool isNativeOnlyReel = IsNativeOnlyReel(reel);
+				if (isNativeOnlyReel)
+					++nativeOnlyRan;
 				Lane off, on;
 				off.name = "off";
 				on.name = "on";
@@ -561,8 +669,6 @@ namespace Tests
 						l.monitor.AutoFactors(W, H, 0.8, why, nx, ny, t, seq);
 						Assert::IsTrue(std::isfinite(nx) && nx > 0.0 && nx <= 1.0 + 1e-9, L"IN-15: AutoFactors fx must be finite in (0, 1]");
 						Assert::IsTrue(std::isfinite(ny) && ny > 0.0 && ny <= 1.0 + 1e-9, L"IN-15: AutoFactors fy must be finite in (0, 1]");
-						const bool isNativeOnlyReel = !reel.segs.empty() && std::all_of(reel.segs.begin(), reel.segs.end(),
-							[](const SegInfo& s) { return s.regime == "native" || s.regime == "native_4k" || s.regime == "native_1080"; });
 						if (isNativeOnlyReel)
 						{
 							Assert::IsTrue(nx >= 1.0 - 1e-9 && ny >= 1.0 - 1e-9,
@@ -620,6 +726,7 @@ namespace Tests
 			}
 			Logger::WriteMessage(("SourceIdChainEvalTests: " + std::to_string(ran) + " reels run, " + std::to_string(skipped) + " already complete, " + std::to_string(failures) +
 								  " failures" + (stopped ? ", stopped: " + stopWhy : std::string()) + "; output " + outDir).c_str());
+			Logger::WriteMessage(("SourceIdChainEvalTests: zero false latch gate applied to " + std::to_string(nativeOnlyRan) + " native-only reels").c_str());
 			if (!stopped)
 				Assert::IsTrue(ran + skipped > 0, L"no reel matched VP_SOURCE_ID_REELS_ONLY");
 			Assert::IsTrue(index.good(), L"reels_done.csv write must remain healthy");

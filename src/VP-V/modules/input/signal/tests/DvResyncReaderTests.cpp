@@ -1,15 +1,21 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Item 16: the Dolby Vision metadata reader of the central Indicator (DvResyncReader.h), the adapter
-// around the real DvMetadataHold::Tracker, and the visible lost-metadata fallback (DvFallbacks.h).
+// Item 16: the Dolby Vision metadata reader of the central Indicator (DvResyncReader.h), driven through the real
+// Indicator and observed through the reader's own hooks (Reader::SetHooks), its counters and Take().
+//
+// PKG-INA1 (2026-12-05): the test-only MetadataHolder adapter, its Mode enum and the dv_metadata_lost builder are
+// retired (no production caller; test sweep area 1 L1: those tests passed on a stub). The tests that only drove the
+// adapter are gone; their production coverage is DvHostStageTests' DvBlackPictureRowTests (the black-picture row, on
+// the real formatter + DvTunnelMetadataExtension chain), the GPU harness DM-loss check, and DvFidelityTier2Tests NEW-01
+// (the FULL drop of the formatter's DM at a new queue generation). Assumed signatures (unchanged at c9a7edae8):
+//   void Reader::SetHooks(Hook onRelatch, Hook onHold);  Hook = std::function<void(const Reader::Act&)>
+//   void Reader::RegisterOn(const std::shared_ptr<VpIndicator::Indicator>&);  Reader::Pending Reader::Take();
 #include "pch.h"
-#include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 #include "CppUnitTest.h"
 
 #include <VP-V/core/Indicator.h>
 #include <VP-V/core/ResyncCause.h>
-#include <VP-V/modules/input/signal/DvFallbacks.h>
 #include <VP-V/modules/input/signal/DvResyncReader.h>
 
 #include <cstdint>
@@ -26,51 +32,33 @@ namespace Tests
 {
 	namespace DvResync
 	{
-		inline VpvDolbyVisionMetadata Dm(uint16_t scenePq)
-		{
-			VpvDolbyVisionMetadata md;
-			md.valid = true;
-			md.sourceMinPq = 62;
-			md.sourceMaxPq = 3079;
-			md.hasSceneMetadata = true;
-			md.sceneMaxPq = scenePq;
-			md.sceneAvgPq = 1200;
-			md.trimCount = 2;
-			md.trims[0].level = 2;
-			md.trims[1].level = 8;
-			return md;
-		}
-
 		inline std::wstring W(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
+		// The real Indicator and Reader; the host's hooks record every act they are handed.
 		struct Rig
 		{
 			std::shared_ptr<VpIndicator::Indicator> ind;
 			Reader reader;
-			MetadataHolder<> holder;
-			VpvDolbyVisionMetadata dm = Dm(2800);
+			std::vector<Reader::Act> relatches;
+			std::vector<Reader::Act> holds;
 			uint64_t next = 1;
 
-			explicit Rig(bool rate = true)
+			Rig()
 			{
 				ind = std::make_shared<VpIndicator::Indicator>(VpIndicator::NextEra(), 64);
-				if (rate)
-					holder.SetRate(50.0, 2.0);
-				holder.Bind(reader);
+				reader.SetHooks([this](const Reader::Act& a) { relatches.push_back(a); },
+					[this](const Reader::Act& a) { holds.push_back(a); });
 				reader.RegisterOn(ind);
 			}
+			Rig(const Rig&) = delete;
+			Rig& operator=(const Rig&) = delete;
 
-			// Seals the next frame (the reader acts inside), then the picture arrives with or without metadata.
-			MetadataHolder<>::Shown Frame(bool withDm)
-			{
-				const uint64_t seq = next++;
-				ind->SealAndObserve(seq);
-				return holder.OnPicture(withDm ? &dm : nullptr, seq);
-			}
+			// Seals the next frame: the reader acts inside, before that frame's picture.
+			void Frame() { ind->SealAndObserve(next++); }
 			void Run(unsigned frames)
 			{
 				for (unsigned i = 0; i < frames; ++i)
-					Frame(true);
+					Frame();
 			}
 		};
 	}
@@ -94,32 +82,27 @@ namespace Tests
 			Assert::AreEqual<std::string>("dv-metadata", r.ind->ReaderName(r.reader.ReaderId()));
 		}
 
-		TEST_METHOD(EveryFullCauseDropsTheHeldMetadataAndRelatchesFromTheNextValidPicture)
+		// Every FULL cause reaches the host as one Relatch act at its carrying frame (was: the adapter's drop).
+		TEST_METHOD(EveryFullCauseRelatchesThroughTheHostHook)
 		{
 			const Cause causes[] = { Cause::InPlaceSourceChange, Cause::RendererReset, Cause::LiveQueueReset, Cause::FileDiscontinuity,
 				Cause::QueueGenerationOther, Cause::SourceFormatChanged, Cause::CounterBackwards, Cause::TimestampBreakLarge,
 				Cause::StartAfterSourceChange, Cause::CalibrationStart, Cause::CalibrationEnd };
 			for (Cause c : causes)
 			{
+				const std::wstring name = DvResync::W(VpResync::Token(c));
 				DvResync::Rig r;
-				r.holder.AdvanceHdrInferenceEpoch();
-				r.Run(4);   // seq 1..4, metadata latched, tunnel detected
-				Assert::IsTrue(r.holder.HaveMetadata());
-				Assert::IsTrue(r.holder.TunnelDetected());
-				Assert::AreEqual<uint64_t>(0, r.holder.RelatchCount(), L"the latching first observe does not act");
+				r.Run(4);   // seq 1..4
+				Assert::AreEqual<size_t>(0, r.relatches.size(), (L"the latching first observe does not act: " + name).c_str());
 				r.ind->Advance(VpIndicator::kFull, c, 5);
-				r.ind->SealAndObserve(5);   // the reader acts here, before the picture
-				Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount(), DvResync::W(VpResync::Token(c)).c_str());
-				Assert::IsFalse(r.holder.HaveMetadata(), L"held metadata dropped");
-				Assert::IsFalse(r.holder.TunnelDetected(), L"tunnel detection dropped");
-				Assert::IsTrue(r.holder.AwaitingRelatch());
-				Assert::AreEqual<uint32_t>(1, r.holder.HdrInferenceEpoch(), L"the HDR inference epoch is kept");
-				const auto shown = r.holder.OnPicture(&r.dm, 5);
-				Assert::IsTrue(shown.haveMetadata);
-				Assert::IsTrue(r.holder.HaveMetadata() && r.holder.TunnelDetected());
-				Assert::IsFalse(r.holder.AwaitingRelatch());
-				Assert::AreEqual<uint64_t>(1, r.holder.Relatched());
-				Assert::AreEqual<uint32_t>(1, r.holder.HdrInferenceEpoch());
+				r.Frame();   // seq 5: the reader acts here, before the picture
+				Assert::AreEqual<size_t>(1, r.relatches.size(), name.c_str());
+				Assert::AreEqual<uint64_t>(5, r.relatches[0].seq, name.c_str());
+				Assert::IsTrue(r.relatches[0].action == Reader::Action::Relatch, name.c_str());
+				Assert::IsTrue((r.relatches[0].counters & VpIndicator::Bit(VpIndicator::kFull)) != 0, name.c_str());
+				Assert::AreEqual<size_t>(0, r.holds.size(), name.c_str());
+				r.Run(3);
+				Assert::AreEqual<size_t>(1, r.relatches.size(), (L"quiet frames do not act: " + name).c_str());
 			}
 		}
 
@@ -129,17 +112,17 @@ namespace Tests
 				Cause::GapOther, Cause::DriftDrop, Cause::PulldownRephase };
 			for (Cause c : causes)
 			{
+				const std::wstring name = DvResync::W(VpResync::Token(c));
 				DvResync::Rig r;
 				r.Run(4);
 				r.ind->Advance(VpIndicator::kContinuity, c, 5, 2);
 				r.ind->SealAndObserve(5);
-				Assert::AreEqual<uint64_t>(1, r.reader.Holds(), DvResync::W(VpResync::Token(c)).c_str());
+				Assert::AreEqual<uint64_t>(1, r.reader.Holds(), name.c_str());
 				Assert::AreEqual<uint64_t>(0, r.reader.Relatches());
-				Assert::AreEqual<uint64_t>(1, r.holder.HoldCount());
-				Assert::IsTrue(r.holder.HaveMetadata(), L"MINOR keeps the metadata");
-				Assert::IsTrue(r.holder.TunnelDetected());
-				Assert::IsFalse(r.holder.AwaitingRelatch());
-				Assert::AreEqual<uint16_t>(2800, r.holder.Retained().sceneMaxPq);
+				Assert::AreEqual<size_t>(1, r.holds.size(), (L"MINOR reaches the host as a Hold: " + name).c_str());
+				Assert::AreEqual<uint64_t>(5, r.holds[0].seq);
+				Assert::IsTrue(r.holds[0].action == Reader::Action::Hold);
+				Assert::AreEqual<size_t>(0, r.relatches.size(), (L"MINOR never relatches: " + name).c_str());
 			}
 		}
 
@@ -156,7 +139,11 @@ namespace Tests
 			Assert::AreEqual<uint64_t>(0, r.reader.Relatches());
 			Assert::AreEqual<uint64_t>(0, r.reader.Holds());
 			Assert::AreEqual<uint64_t>(1, r.reader.Calls(), L"only the latching first call");
-			Assert::IsTrue(r.holder.HaveMetadata());
+			Assert::IsTrue(r.relatches.empty() && r.holds.empty(), L"no act reached the host");
+			// Negative control on the same rig: a counter the reader reads does act.
+			r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, r.next);
+			r.Frame();
+			Assert::AreEqual<size_t>(1, r.relatches.size(), L"a FULL after the ignored counters acts");
 		}
 
 		TEST_METHOD(OutputSettingsRelatch)
@@ -164,10 +151,12 @@ namespace Tests
 			DvResync::Rig r;
 			r.Run(4);
 			r.ind->Advance(VpIndicator::kSettingsOutput, Cause::SettingsApply, 5);
-			r.Frame(true);
+			r.Frame();
 			Assert::AreEqual<uint64_t>(1, r.reader.Relatches());
-			Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount());
-			Assert::AreEqual<uint64_t>(1, r.holder.Relatched(), L"re-latched from the same frame's valid metadata");
+			Assert::AreEqual<size_t>(1, r.relatches.size());
+			Assert::AreEqual<uint64_t>(5, r.relatches[0].seq);
+			Assert::IsTrue((r.relatches[0].counters & VpIndicator::Bit(VpIndicator::kSettingsOutput)) != 0);
+			Assert::IsTrue((r.relatches[0].counters & VpIndicator::Bit(VpIndicator::kFull)) == 0, L"not a FULL");
 		}
 
 		TEST_METHOD(ActsExactlyOncePerCarryingFrame)
@@ -179,9 +168,11 @@ namespace Tests
 			r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 5);
 			r.ind->Advance(VpIndicator::kFull, Cause::InPlaceSourceChange, 5);
 			r.ind->Advance(VpIndicator::kContinuity, Cause::MissedFrames, 5);
-			r.Frame(true);
+			r.Frame();
 			Assert::AreEqual<uint64_t>(1, r.reader.Relatches());
 			Assert::AreEqual<uint64_t>(0, r.reader.Holds(), L"the relatch covers the continuity change");
+			Assert::AreEqual<size_t>(1, r.relatches.size(), L"one hook call for the storm");
+			Assert::AreEqual<size_t>(0, r.holds.size());
 			const Reader::Pending p = r.reader.Take();
 			Assert::IsTrue(p.relatch && !p.hold);
 			Assert::AreEqual<uint32_t>(1, p.relatches);
@@ -191,8 +182,10 @@ namespace Tests
 			r.Run(2);
 			Assert::AreEqual<uint64_t>(1, r.reader.Relatches(), L"quiet frames do not act");
 			r.ind->Advance(VpIndicator::kFull, Cause::FileDiscontinuity, 8);
-			r.Frame(true);
+			r.Frame();
 			Assert::AreEqual<uint64_t>(2, r.reader.Relatches(), L"the next carrying frame acts once more");
+			Assert::AreEqual<size_t>(2, r.relatches.size());
+			Assert::AreEqual<uint64_t>(8, r.relatches[1].seq);
 			Assert::AreEqual<uint64_t>(0, r.reader.Duplicates());
 		}
 
@@ -201,7 +194,7 @@ namespace Tests
 			DvResync::Rig r;
 			r.Run(3);
 			r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 4);
-			r.Frame(true);
+			r.Frame();
 			Assert::AreEqual<uint64_t>(1, r.reader.Relatches());
 			r.reader.Take();
 
@@ -218,14 +211,16 @@ namespace Tests
 			Assert::AreEqual<uint64_t>(1, r.reader.Relatches(), L"no spurious FULL on the new era");
 			Assert::AreEqual<uint64_t>(0, r.reader.Holds());
 			Assert::IsFalse(r.reader.Peek().relatch);
-			Assert::IsTrue(r.holder.HaveMetadata(), L"the holder is untouched by the latch");
+			Assert::AreEqual<size_t>(1, r.relatches.size(), L"the host hook was not called by the latch");
+			Assert::AreEqual<size_t>(0, r.holds.size());
 			// but a real change on the new era acts
 			era2->Advance(VpIndicator::kFull, Cause::InPlaceSourceChange, 102);
 			era2->SealAndObserve(101);
 			Assert::AreEqual<uint64_t>(1, r.reader.Relatches());
 			era2->SealAndObserve(102);
 			Assert::AreEqual<uint64_t>(2, r.reader.Relatches());
-			Assert::IsFalse(r.holder.HaveMetadata());
+			Assert::AreEqual<size_t>(2, r.relatches.size());
+			Assert::AreEqual<uint64_t>(102, r.relatches[1].seq);
 		}
 
 		// Audit 2 SHOULD: a relatch owed from the old era is still owed after a new era registers.
@@ -234,7 +229,7 @@ namespace Tests
 			DvResync::Rig r;
 			r.Run(3);
 			r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 4);
-			r.Frame(true);
+			r.Frame();
 			Assert::IsTrue(r.reader.Peek().relatch);
 			auto era2 = std::make_shared<VpIndicator::Indicator>(VpIndicator::NextEra(), 64);
 			r.reader.RegisterOn(era2);
@@ -244,276 +239,30 @@ namespace Tests
 			Assert::IsFalse(r.reader.Peek().relatch, L"Take clears it");
 		}
 
+		// The host moves tunnel -> lldv -> hdr10 -> sdr -> lldv: each switch is a FULL (SourceFormatChanged) and reaches
+		// the host hook once at its carrying frame; the frames between switches never act, however long they last.
 		TEST_METHOD(DvSwitchSequenceThroughTheHostHooks)
 		{
 			DvResync::Rig r;
 			r.Run(3);
-			const Mode order[] = { Mode::Tunnel, Mode::Lldv, Mode::Hdr10, Mode::Sdr };
-			// the host moves tunnel -> lldv -> hdr10 -> sdr: each switch is a FULL and the new mode is set first
-			uint64_t relatches = 0;
-			for (size_t i = 1; i < 4; ++i)
+			for (size_t i = 1; i <= 4; ++i)
 			{
-				r.holder.SetMode(order[i]);
-				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, r.next);
-				const bool carries = ModeCarriesMetadata(order[i]);
-				const auto shown = r.Frame(carries);
-				++relatches;
-				Assert::AreEqual<uint64_t>(relatches, r.holder.RelatchCount(), DvResync::W(ModeName(order[i])).c_str());
-				Assert::AreEqual<bool>(carries, shown.haveMetadata);
-				Assert::AreEqual<bool>(carries, r.holder.HaveMetadata());
-				Assert::IsFalse(r.holder.Lost());
-				Assert::IsFalse(r.holder.Fallback().engaged);
+				const uint64_t seq = r.next;
+				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, seq);
+				r.Frame();
+				Assert::AreEqual<size_t>(i, r.relatches.size(), L"one relatch per switch");
+				Assert::AreEqual<uint64_t>(seq, r.relatches.back().seq, L"at the switch's carrying frame");
+				r.Run(i == 3 ? 200 : 2);   // hdr10 / sdr without metadata: no act
+				Assert::AreEqual<size_t>(i, r.relatches.size(), L"no act between switches");
 			}
-			Assert::IsTrue(r.holder.GetMode() == Mode::Sdr);
-			// hdr10 / sdr without metadata is not a loss, however long it lasts
-			for (int i = 0; i < 200; ++i)
-				Assert::IsFalse(r.Frame(false).lost);
-			Assert::AreEqual<uint32_t>(0, r.holder.LostFrames());
-			Assert::IsFalse(r.holder.Fallback().engaged);
-			// and back to a mode with metadata relatches from the first valid picture
-			r.holder.SetMode(Mode::Lldv);
-			r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, r.next);
-			r.Frame(true);
-			Assert::IsTrue(r.holder.HaveMetadata());
-			Assert::AreEqual<uint64_t>(4, r.holder.RelatchCount());
-		}
-
-		TEST_METHOD(RpuLossHoldsThenShowsTheVisibleFallbackThenReturnRelatches)
-		{
-			DvResync::Rig r;
-			r.Run(5);
-			const uint32_t hold = r.holder.Hold().HoldPictures();
-			Assert::AreEqual<uint32_t>(13, hold, L"0.25 s at the measured 50 Hz");
-			for (uint32_t i = 1; i <= hold; ++i)
-			{
-				const auto s = r.Frame(false);
-				Assert::IsFalse(s.lost, L"inside the hold");
-				Assert::IsTrue(s.phase == DvMetadataHold::Phase::Held);
-				Assert::IsTrue(s.haveMetadata && s.metadata.reusedPreviousDm);
-				Assert::IsTrue(s.metadata.hasSceneMetadata, L"the held DM is whole inside the hold");
-				Assert::IsFalse(r.holder.Fallback().engaged);
-			}
-			const auto lost = r.Frame(false);
-			Assert::IsTrue(lost.lost);
-			Assert::AreEqual<uint32_t>(hold + 1, lost.lostFrames);
-			Assert::IsTrue(lost.phase == DvMetadataHold::Phase::Static);
-			Assert::IsTrue(lost.haveMetadata);
-			Assert::IsFalse(lost.metadata.hasSceneMetadata, L"static part only: no scene L1");
-			Assert::AreEqual<uint8_t>(0, lost.metadata.trimCount);
-			Assert::IsTrue(r.holder.Retained().hasSceneMetadata, L"the retained DM stays whole");
-			const FallbackCatalog::Decision d = r.holder.Fallback();
-			Assert::IsTrue(d.engaged);
-			Assert::AreEqual<std::string>("dv_metadata_lost", d.id);
-			Assert::IsTrue(d.reason.find("no Dolby Vision metadata for 14 pictures") != std::string::npos, DvResync::W(d.reason).c_str());
-			Assert::IsTrue(r.holder.StatusText().find("LOST for 14") != std::string::npos, DvResync::W(r.holder.StatusText()).c_str());
-
-			// the RPU returns: latched from the next valid picture, the fallback released
-			r.dm = DvResync::Dm(2500);
-			const auto back = r.Frame(true);
-			Assert::IsFalse(back.lost);
-			Assert::IsTrue(back.phase == DvMetadataHold::Phase::Own);
-			Assert::IsFalse(back.metadata.reusedPreviousDm);
-			Assert::AreEqual<uint16_t>(2500, back.metadata.sceneMaxPq);
-			Assert::AreEqual<uint16_t>(2500, r.holder.Retained().sceneMaxPq);
-			Assert::AreEqual<uint32_t>(0, r.holder.LostFrames());
-			const FallbackCatalog::Decision released = r.holder.Fallback();
-			Assert::IsFalse(released.engaged);
-			Assert::AreEqual<std::string>("dv_metadata_lost", released.id);
-		}
-
-		TEST_METHOD(AFullDuringAnRpuLossKeepsTheLossVisibleUntilTheReturnRelatches)
-		{
-			DvResync::Rig r;
-			r.Run(5);
-			const uint32_t hold = r.holder.Hold().HoldPictures();
-			for (uint32_t i = 0; i < hold + 3; ++i)
-				r.Frame(false);
-			Assert::IsTrue(r.holder.Lost());
-			r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, r.next);
-			const auto s = r.Frame(false);
-			Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount());
-			Assert::IsFalse(s.haveMetadata, L"nothing retained after the relatch: black");
-			Assert::IsTrue(s.lost, L"the loss in progress stays visible");
-			Assert::IsTrue(r.holder.Fallback().engaged);
-			const auto back = r.Frame(true);
-			Assert::IsTrue(back.haveMetadata && !back.lost);
-			Assert::AreEqual<uint64_t>(1, r.holder.Relatched());
-			Assert::IsFalse(r.holder.Fallback().engaged);
-		}
-
-		// Pack 1 Item 6B:
-		// (1) Gap-induced loss (m_lostFrames <= HoldPictures yet RunSpan > HoldPictures) stays visible across FULL relatch.
-		// (2) Mode-switch isolation (Tunnel loss -> Hdr10 -> Lldv) clears loss cleanly so re-entering Lldv starts fresh.
-		// (3) Same-input negative control (Rule 3): FULL with NO active loss does not spuriously engage Lost().
-		TEST_METHOD(AFullDuringAGapInducedLossKeepsLossVisibleWhileModeSwitchClearsIt)
-		{
-			// Leg 1: Gap-induced loss + FULL relatch keeps loss visible until a valid picture arrives.
-			{
-				DvResync::Rig r;
-				r.holder.SetRate(24.0, 2.0);
-				Assert::AreEqual<uint32_t>(6, r.holder.Hold().HoldPictures(), L"0.25 s at 24 Hz");
-				r.Run(5);
-				const auto g1 = r.holder.OnPicture(nullptr, 100);
-				Assert::IsFalse(g1.lost);
-				const auto g2 = r.holder.OnPicture(nullptr, 110);
-				Assert::AreEqual<uint32_t>(2, r.holder.LostFrames(), L"gap loss has only 2 rejected frames (<= 6)");
-				Assert::IsTrue(g2.lost && r.holder.Lost(), L"gap span 11 > 6 engages loss");
-
-				r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 111);
-				r.ind->SealAndObserve(111);
-				const auto afterFull = r.holder.OnPicture(nullptr, 111);
-				Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount());
-				Assert::IsTrue(afterFull.lost, L"gap-induced loss stays visible across FULL relatch");
-				Assert::IsTrue(r.holder.Lost());
-				Assert::IsTrue(r.holder.Fallback().engaged);
-
-				const auto back = r.holder.OnPicture(&r.dm, 112);
-				Assert::IsTrue(back.haveMetadata && !back.lost);
-				Assert::IsFalse(r.holder.Lost());
-				Assert::IsFalse(r.holder.Fallback().engaged);
-			}
-
-			// Leg 2: Mode-switch isolation (Tunnel active loss -> Hdr10 + FULL -> Lldv + FULL) clears carried loss.
-			{
-				DvResync::Rig r;
-				r.holder.SetRate(24.0, 2.0);
-				r.holder.SetMode(Mode::Tunnel);
-				r.Run(5);
-				r.holder.OnPicture(nullptr, 100);
-				r.holder.OnPicture(nullptr, 110);
-				Assert::IsTrue(r.holder.Lost(), L"setup: active loss in Tunnel mode");
-
-				r.holder.SetMode(Mode::Hdr10);
-				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, 120);
-				r.ind->SealAndObserve(120);
-				for (uint64_t seq = 120; seq < 130; ++seq)
-					r.holder.OnPicture(nullptr, seq);
-				Assert::IsFalse(r.holder.Lost(), L"Hdr10 carries no DV metadata");
-
-				r.holder.SetMode(Mode::Lldv);
-				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, 200);
-				r.ind->SealAndObserve(200);
-				const auto firstLldv = r.holder.OnPicture(nullptr, 200);
-				Assert::AreEqual<uint32_t>(1, r.holder.LostFrames(), L"fresh Lldv session starts at 1 lost frame");
-				Assert::IsFalse(firstLldv.lost, L"prior Tunnel loss must not leak across Hdr10 into fresh Lldv session");
-				Assert::IsFalse(r.holder.Lost());
-				Assert::IsFalse(r.holder.Fallback().engaged);
-			}
-
-			// Leg 2b: Reverse mode-switch ordering (FULL observed BEFORE SetMode(Hdr10) -> Lldv) also clears carried loss.
-			{
-				DvResync::Rig r;
-				r.holder.SetRate(24.0, 2.0);
-				r.holder.SetMode(Mode::Tunnel);
-				r.Run(5);
-				r.holder.OnPicture(nullptr, 100);
-				r.holder.OnPicture(nullptr, 110);
-				Assert::IsTrue(r.holder.Lost(), L"setup: active loss in Tunnel mode");
-
-				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, 120);
-				r.ind->SealAndObserve(120);
-				r.holder.SetMode(Mode::Hdr10);
-				r.holder.OnPicture(nullptr, 120);
-				Assert::IsFalse(r.holder.Lost(), L"Hdr10 carries no DV metadata after reverse-ordered FULL");
-
-				r.holder.SetMode(Mode::Lldv);
-				const auto firstLldv = r.holder.OnPicture(nullptr, 200);
-				Assert::AreEqual<uint32_t>(1, r.holder.LostFrames(), L"fresh Lldv session starts at 1 lost frame after reverse-ordered switch");
-				Assert::IsFalse(firstLldv.lost, L"carried loss must not leak after FULL-before-SetMode(Hdr10)");
-				Assert::IsFalse(r.holder.Lost());
-				Assert::IsFalse(r.holder.Fallback().engaged);
-			}
-
-			// Same-input negative control (Rule 3): healthy stream (no prior loss) + FULL + single rejected frame
-			// MUST NOT spuriously engage Lost() or Fallback().
-			{
-				DvResync::Rig r;
-				r.holder.SetRate(24.0, 2.0);
-				r.holder.SetMode(Mode::Tunnel);
-				r.Run(5);
-				Assert::IsFalse(r.holder.Lost(), L"negative control setup: healthy before FULL");
-
-				r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 100);
-				r.ind->SealAndObserve(100);
-				const auto afterFull = r.holder.OnPicture(nullptr, 100);
-				Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount());
-				Assert::AreEqual<uint32_t>(1, r.holder.LostFrames());
-				Assert::IsFalse(afterFull.lost, L"negative control: healthy FULL must not spuriously engage Lost()");
-				Assert::IsFalse(r.holder.Fallback().engaged);
-			}
-		}
-
-		// GEM-007 ([C]:120): a run of rejected pictures that outlasts the hold is LOST and listed even when the drops left a
-		// gap in the picture counter (counters 100 and 110, HoldPictures 6). Before the fix the run's span was not kept when no
-		// metadata was held, and "lost" counted only the rejected pictures seen (2 here), so the gap read as healthy.
-		TEST_METHOD(GapBeyondTheHoldIsLostAndListed)
-		{
-			// (a) Metadata held: the rejected picture at 100 is inside the hold, the one at 110 (span 11 > 6) is static.
-			{
-				DvResync::Rig r;
-				r.holder.SetRate(24.0, 2.0);
-				Assert::AreEqual<uint32_t>(6, r.holder.Hold().HoldPictures(), L"0.25 s at 24 Hz");
-				r.Run(5);
-				const auto first = r.holder.OnPicture(nullptr, 100);
-				Assert::IsTrue(first.phase == DvMetadataHold::Phase::Held);
-				Assert::IsFalse(first.lost, L"inside the hold");
-				Assert::IsFalse(r.holder.Fallback().engaged);
-				const auto shown = r.holder.OnPicture(nullptr, 110);
-				Assert::IsTrue(shown.phase == DvMetadataHold::Phase::Static, L"the gap is beyond the hold");
-				Assert::IsTrue(shown.lost);
-				Assert::IsTrue(r.holder.Lost());
-				const FallbackCatalog::Decision d = r.holder.Fallback();
-				Assert::IsTrue(d.engaged, L"listed under Fallbacks engaged");
-				Assert::AreEqual<std::string>("dv_metadata_lost", d.id);
-			}
-			// (b) Nothing held (no valid picture yet): the span still counts, so the gap is lost and listed.
-			{
-				DvResync::Rig r;
-				r.holder.SetRate(24.0, 2.0);
-				const auto first = r.holder.OnPicture(nullptr, 100);
-				Assert::IsFalse(first.haveMetadata);
-				Assert::IsFalse(first.lost, L"span 1 is inside the hold");
-				Assert::IsFalse(r.holder.Fallback().engaged);
-				const auto shown = r.holder.OnPicture(nullptr, 110);
-				Assert::IsFalse(shown.haveMetadata, L"still nothing to show");
-				Assert::AreEqual<uint32_t>(2, shown.lostFrames, L"only two rejected pictures were seen");
-				Assert::IsTrue(shown.lost, L"but the run spans 11 pictures, beyond the hold of 6");
-				Assert::IsTrue(r.holder.Lost());
-				const FallbackCatalog::Decision d = r.holder.Fallback();
-				Assert::IsTrue(d.engaged, L"listed under Fallbacks engaged");
-				Assert::AreEqual<std::string>("dv_metadata_lost", d.id);
-				// A valid picture ends the run: released.
-				const auto back = r.holder.OnPicture(&r.dm, 111);
-				Assert::IsFalse(back.lost);
-				Assert::IsFalse(r.holder.Fallback().engaged);
-			}
-		}
-
-		TEST_METHOD(AnUnmeasuredRateIsSaidSo)
-		{
-			DvResync::Rig r(false);
-			Assert::IsFalse(r.holder.RateKnown());
-			r.Run(2);
-			r.Frame(false);
-			Assert::IsTrue(r.holder.StatusText().find("frame rate not measured") != std::string::npos);
-		}
-
-		TEST_METHOD(FallbackBuilder)
-		{
-			const FallbackCatalog::Decision off = DvMetadataLost(false, 99);
-			Assert::IsFalse(off.engaged);
-			Assert::AreEqual<std::string>("dv_metadata_lost", off.id);
-			Assert::IsTrue(off.reason.empty());
-			const FallbackCatalog::Decision on = DvMetadataLost(true, 40);
-			Assert::IsTrue(on.engaged);
-			Assert::AreEqual<std::string>("dv_metadata_lost", on.id);
-			Assert::IsTrue(on.reason.find("40 pictures") != std::string::npos);
-			Assert::IsTrue(DvMetadataLost(true, -5).reason.find("for 0 pictures") != std::string::npos);
+			Assert::AreEqual<size_t>(0, r.holds.size());
+			Assert::AreEqual<uint64_t>(4, r.reader.Relatches());
+			Assert::AreEqual<uint64_t>(0, r.reader.Duplicates());
 		}
 
 		TEST_METHOD(GenericHooksActObserverAndRefusedRegistration)
 		{
-			DvResync::Rig r;   // holder bound; replace the hooks with a plain recorder
+			DvResync::Rig r;   // the rig's hooks, then replaced with a plain recorder
 			std::vector<std::pair<Reader::Action, uint64_t>> got;
 			std::vector<std::pair<std::string, uint64_t>> acks;
 			r.reader.SetHooks([&](const Reader::Act& a) { got.emplace_back(a.action, a.seq); },
@@ -529,7 +278,7 @@ namespace Tests
 			Assert::AreEqual<size_t>(2, acks.size());
 			Assert::AreEqual<std::string>("dv-metadata", acks[0].first);
 			Assert::AreEqual<uint64_t>(6, acks[1].second);
-			Assert::IsFalse(r.holder.AwaitingRelatch(), L"the replaced hook did not reach the holder");
+			Assert::IsTrue(r.relatches.empty() && r.holds.empty(), L"the replaced hooks are no longer called");
 
 			// an Indicator that has already observed refuses the registration: said, never silent
 			auto late = std::make_shared<VpIndicator::Indicator>(VpIndicator::NextEra(), 64);

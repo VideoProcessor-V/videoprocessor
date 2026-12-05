@@ -26,6 +26,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 #include <libplacebo/d3d11.h>
@@ -34,6 +35,7 @@
 #undef small
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -252,6 +254,124 @@ namespace SkeletonAcquireTestsNs
 		}
 	};
 
+	// Bug #6 (p3-audit/bug6-diagnosis.md): compute-once accounting of zero-work frame-scoped VIEWS. A scope that turns the
+	// detector on (or off) for one test, from an empty registry, and restores the previous state.
+	struct ComputeOnceScope
+	{
+		bool prevEnabled = false;
+		ComputeOnce::ThreadFrame prevFrame;
+		explicit ComputeOnceScope(bool on)
+			: prevEnabled(ComputeOnce::Enabled())
+			, prevFrame(ComputeOnce::Current())
+		{
+			ComputeOnce::SetEnabled(on);
+			ComputeOnce::Global().Reset();
+			ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+		}
+		~ComputeOnceScope()
+		{
+			ComputeOnce::Global().Reset();
+			ComputeOnce::Current() = prevFrame;
+			ComputeOnce::SetEnabled(prevEnabled);
+		}
+	};
+
+	// The registry rows of the memo's own once-accounting ("acquire:<product name>"). Names are read, never hard-coded.
+	std::vector<ComputeOnce::UnitRow> AcquireRows()
+	{
+		std::vector<ComputeOnce::UnitRow> out;
+		for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
+			if (r.unit.compare(0, 8, "acquire:") == 0)
+				out.push_back(r);
+		return out;
+	}
+	// The unit of the only acquire row so far (taken right after a product's first fill).
+	std::string OnlyAcquireUnit()
+	{
+		const std::vector<ComputeOnce::UnitRow> rows = AcquireRows();
+		Assert::AreEqual<size_t>(1u, rows.size(), L"exactly one acquire row after the first fill");
+		return rows[0].unit;
+	}
+	// The one row of `unit`. Exactly one: a fix that re-keys the variant by caller or render frame would split it in two.
+	ComputeOnce::UnitRow AcquireRowOf(const std::string& unit)
+	{
+		ComputeOnce::UnitRow found;
+		size_t n = 0;
+		for (const ComputeOnce::UnitRow& r : AcquireRows())
+			if (r.unit == unit) {
+				found = r;
+				++n;
+			}
+		Assert::AreEqual<size_t>(1u, n, L"exactly one compute-once row for the product (one variant, one key)");
+		return found;
+	}
+	void ExpectRow(const std::string& unit, uint64_t calls, uint64_t frames, uint64_t dupFrames, uint64_t maxPerFrame, const wchar_t* what)
+	{
+		const ComputeOnce::UnitRow r = AcquireRowOf(unit);
+		Assert::AreEqual<uint64_t>(calls, r.calls, what);
+		Assert::AreEqual<uint64_t>(frames, r.frames, what);
+		Assert::AreEqual<uint64_t>(dupFrames, r.dupFrames, what);
+		Assert::AreEqual<uint64_t>(maxPerFrame, uint64_t(r.maxPerFrame), what);
+	}
+
+	// The real P13 owner fill (SourcePlanes::MakeOwnerFill, Case (i): a 0-byte Scope::Frame view of an offered texture, no
+	// allocation) on a memo with no dispatcher and no grant, like the soak. Textures are plain structs (no device).
+	struct P13Rig
+	{
+		int host = 0;
+		std::array<pl_tex_t, 3> tex{};
+		SkeletonMemo m;
+		P13Rig()
+		{
+			for (pl_tex_t& t : tex) {
+				t.params.w = int(kW);
+				t.params.h = int(kH);
+			}
+			m.SetHost(&host);
+			m.SetRenderThread(std::this_thread::get_id());
+			const SkeletonMemo::Registration r = m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill());
+			Assert::IsTrue(r == SkeletonMemo::Registration::Registered, L"P13 owner registered");
+		}
+		~P13Rig() { Vpv::Capture::SourcePlanes::Forget(&host); }
+		// Begin of render frame n: the previous render frame's offers are dropped (SourcePlanesModule) and the memo seals n.
+		void Begin(uint64_t n)
+		{
+			Vpv::Capture::SourcePlanes::BeginFrame(&host);
+			m.OnSeal(n);
+		}
+		// The matcher's B upload of frame n offered as a P13 view (VectorEngineEstimate OfferMatcherPlanes, generation -1).
+		void OfferMatcher(uint64_t n, size_t t)
+		{
+			Vpv::Capture::SourcePlaneSet s;
+			s.seq = n;
+			s.generation = -1;
+			s.planes = 1;
+			s.tex[0] = &tex[t];
+			s.components[0] = 1;
+			s.origin = "matcher";
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&host, s), L"matcher planes offered");
+		}
+		// The Entrance image of frame n (SourcePlanesModule OfferFrame, generation 1).
+		void OfferEntrance(uint64_t n, size_t t)
+		{
+			pl_frame image{};
+			image.num_planes = 1;
+			image.planes[0].texture = &tex[t];
+			image.planes[0].components = 1;
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&host, n, 1, image), L"Entrance image offered");
+		}
+		AcquireResult Acquire(uint64_t n) { return m.Acquire(kP13SourceRing, n, AcquireForm::Gpu); }
+		AcquireCounters Counters() const { return m.CountersOf(kP13SourceRing); }
+	};
+
+	// One fill ran now and published a 0-byte view of `resource`.
+	void ExpectFilledView(const AcquireResult& r, const void* resource, const wchar_t* what)
+	{
+		Assert::IsTrue(r.status == AcquireStatus::FilledAtRead, what);
+		Assert::IsTrue(r.gpu.resource == resource && r.gpu.bytes == 0u, what);
+	}
+
 	TEST_CLASS(SkeletonAcquireTests)
 	{
 	public:
@@ -371,6 +491,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(DeviceBudgetGrantAndFenceRetire)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			m.SetGpuDispatcherPresent(true);
 			int calls = 0;
@@ -412,6 +533,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(NoDispatcherOwnershipAndCausesAreVisible)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			int gpuCalls = 0;
 			Assert::IsTrue(SkeletonMemo::OwnerUnitOf(kP1HalfLuma) == kLaneUnit, L"P1 is owned by the lane unit (catalog)");
@@ -470,6 +592,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(ReentrancyAndLaneCauses)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			AcquireCause inner = AcquireCause::None;
 			OwnerFill f;
 			f.fill = [&inner](const OwnerFillRequest& r, SkeletonMemo& memo, OwnerFillOutput& out) {
@@ -500,6 +623,7 @@ namespace SkeletonAcquireTestsNs
 			LaneRig r;
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(&r.reg);
 			BindLaneToMemo(r.lane, m);
 			Assert::IsTrue(m.HasOwnerFill(kP1HalfLuma, AcquireForm::Cpu) && m.HasOwnerFill(kP4SourceStats, AcquireForm::Cpu) && m.Refusals() == 0,
@@ -536,6 +660,7 @@ namespace SkeletonAcquireTestsNs
 			LaneRig r;
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));   // the lane has not run (no pump)
 			const AcquireResult a = m.Acquire(kP4SourceStats, 0, AcquireForm::Cpu);
@@ -565,6 +690,7 @@ namespace SkeletonAcquireTestsNs
 			r.AddLaggedCpuProduct();
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));
 			const AcquireResult a = m.Acquire(kP5MonitorTiles, 0, AcquireForm::Cpu);
@@ -607,6 +733,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(r.Configure(), L"built");
 			Assert::IsFalse(r.lane.HasGpuDispatcher(), L"the lane has no GPU dispatcher");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDevice(&device);
 			Assert::IsTrue(m.HasGpuDevice(), L"the owner device is attached");
 			m.SetGpuBudget(true, 1u << 20);
@@ -627,6 +754,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(r.Configure(), L"built");
 			Assert::IsFalse(r.lane.HasGpuDispatcher(), L"the lane has no GPU dispatcher");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsFalse(m.HasGpuDevice(), L"no owner device");
 			m.SetGpuBudget(true, 1u << 20);
 			int gpuCalls = 0;
@@ -700,11 +828,13 @@ namespace SkeletonAcquireTestsNs
 				Assert::AreEqual<uint64_t>(0, fmOff.memo->Seals(), L"no Begin seal yet");
 				Assert::IsFalse(fmOff.memo->GpuGranted(),
 					L"negative control: off-thread MemoFor MUST NOT run PlanNoLaneGpu / QueryCard");
-				Assert::IsTrue(rOff.status == AcquireStatus::Unavailable && rOff.cause == AcquireCause::NoGpuDispatcher,
-					L"negative control: off-thread MemoFor leaves SetGpuDispatcherPresent(false) -> NoGpuDispatcher");
+				// CORE-7: the worker is not the recorded render tid, so MemoFor leaves the memo undeclared and the GPU form is refused
+				// as WrongThread (checked before the dispatcher); the no-grant / no-fill checks above and below are unchanged.
+				Assert::IsTrue(rOff.status == AcquireStatus::Unavailable && rOff.cause == AcquireCause::WrongThread,
+					L"negative control: a GPU Acquire on the off-thread MemoFor is WrongThread");
 				Assert::AreEqual(0, gpuCalls, L"off-thread MemoFor must not run GPU owner fill");
-				Assert::AreEqual<uint64_t>(1, fmOff.memo->CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::NoGpuDispatcher)]);
-				Assert::IsTrue(AnyLine(fmOff.memo->StatusLines(), "no GPU dispatcher 1"));
+				Assert::AreEqual<uint64_t>(1, fmOff.memo->CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::WrongThread)]);
+				Assert::IsTrue(AnyLine(fmOff.memo->StatusLines(), "asked off the render thread 1"));
 			}
 
 			// ---- 2. Protected Path: Render-thread MemoFor(host, 1) plans GPU on frame 1 with ZERO NoGpuDispatcher fallback ----
@@ -1076,6 +1206,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(OnSealSinglePassMatchesAllThreePredicates)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetKeepFrames(2u);   // back = 2 -> EdgeLocked(10, 0) = 8; EdgeLocked(10, 6) = 4
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -1163,6 +1294,332 @@ namespace SkeletonAcquireTestsNs
 			Assert::AreEqual<size_t>(0u, m.RetiredPending(), L"retired GPU spot drains once fence 100 completes");
 			Assert::AreEqual<size_t>(2u, m.MemoCount());
 			Assert::AreEqual<uint64_t>(112u, m.CpuBytes());
+		}
+
+		// ---- Bug #6 (p3-audit/bug6-diagnosis.md s6): compute-once of zero-work frame-scoped views (red team) ----
+		// The once-accounting is read from the ComputeOnce registry (calls / frames / dupFrames per row), never from log text.
+
+		// Bug #6 shape: the matcher's P13(N) view (frame N-1), released at OnSeal(N), re-acquired at Entrance of N on the SAME
+		// texture (the upload was shared). The second fill is a re-publication, not a computation: not a duplicate. In the same
+		// memo and registry an OWNED frame-scoped CPU refill of another product across the same seal stays a duplicate.
+		TEST_METHOD(ComputeOnceViewRepublishedAcrossSealIsNotADuplicate)
+		{
+			ComputeOnceScope co(true);
+			P13Rig rig;
+			std::atomic<int> cpuCalls{ 0 };
+			OwnerFill owned = CountingFill(&cpuCalls);
+			owned.frameScoped = true;
+			rig.m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, owned);
+			const uint64_t n = 41;
+			rig.Begin(n - 1);
+			rig.OfferEntrance(n - 1, 0);
+			rig.OfferMatcher(n, 1);
+			const AcquireResult matcher = rig.Acquire(n);
+			ExpectFilledView(matcher, &rig.tex[1], L"frame N-1: the matcher's P13(N) view filled");
+			const std::string p13 = OnlyAcquireUnit();
+			Assert::IsTrue(rig.m.Acquire(kP10GrainSplit, n, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"owned CPU(N)");
+
+			rig.Begin(n);
+			Assert::AreEqual<size_t>(0u, rig.m.MemoCount(), L"OnSeal(N) still releases every frame-scoped spot (s2.3)");
+			rig.OfferEntrance(n, 1);
+			const AcquireResult entrance = rig.Acquire(n);
+			ExpectFilledView(entrance, matcher.gpu.resource, L"Entrance N: the fill ran again, on the matcher's texture");
+			Assert::IsTrue(rig.m.Acquire(kP10GrainSplit, n, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"owned refill");
+			Assert::AreEqual(2, cpuCalls.load(), L"the owned CPU fill really ran twice");
+
+			const AcquireCounters c = rig.Counters();
+			Assert::IsTrue(c.filledAtRead == 2 && c.ownerFillCalls == 2 && c.reusedMemo == 0, L"counters unchanged by the fix");
+			std::string p10;
+			for (const ComputeOnce::UnitRow& r : AcquireRows())
+				if (r.unit != p13)
+					p10 = r.unit;
+			Assert::IsFalse(p10.empty(), L"the owned product has its own acquire row");
+			ExpectRow(p10, 2, 1, 1, 2, L"control: an owned refill across the seal is still a duplicate");
+			ExpectRow(p13, 1, 1, 0, 1, L"Bug #6: the same zero-work view re-published across the seal is noted once");
+		}
+
+		// The rule is generic: a plain VIEW owner of another product (view = true, per-result Scope::Frame, caller-controlled
+		// resource) gets the same treatment, and a different resource for the same key is still flagged.
+		TEST_METHOD(ComputeOnceViewOfAnyOwnerRepublishedAcrossSealIsNotADuplicate)
+		{
+			ComputeOnceScope co(true);
+			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
+			int texA = 0;
+			int texB = 0;
+			void* current = &texA;
+			int calls = 0;
+			OwnerFill view;
+			view.view = true;
+			view.fill = [&current, &calls](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+				++calls;
+				out.scope = OwnerFillOutput::Scope::Frame;
+				out.gpu.resource = current;
+				out.gpu.bytes = 0;
+				return true;
+			};
+			Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, kGrainUnit, view)
+				== SkeletonMemo::Registration::Registered, L"view owner registered");
+			const uint64_t n = 12;
+			m.OnSeal(n - 1);
+			ExpectFilledView(m.Acquire(kP10GrainSplit, n, AcquireForm::Gpu), &texA, L"view of N in frame N-1");
+			const std::string unit = OnlyAcquireUnit();
+			m.OnSeal(n);
+			Assert::AreEqual<size_t>(0u, m.MemoCount(), L"the view went with its render frame");
+			ExpectFilledView(m.Acquire(kP10GrainSplit, n, AcquireForm::Gpu), &texA, L"view of N again in frame N, same texture");
+			ExpectRow(unit, 1, 1, 0, 1, L"same resource re-published: noted once");
+
+			ExpectFilledView(m.Acquire(kP10GrainSplit, n + 1, AcquireForm::Gpu), &texA, L"view of N+1 in frame N");
+			m.OnSeal(n + 1);
+			current = &texB;
+			ExpectFilledView(m.Acquire(kP10GrainSplit, n + 1, AcquireForm::Gpu), &texB, L"N+1 again, a DIFFERENT texture");
+			Assert::AreEqual(4, calls, L"every fill ran");
+			Assert::AreEqual<uint64_t>(4u, m.CountersOf(kP10GrainSplit).filledAtRead, L"filledAtRead unchanged");
+			ExpectRow(unit, 3, 2, 1, 2, L"only the different-resource refill of N+1 is a duplicate");
+		}
+
+		// A steady run (two upload textures reused alternately, as a double buffer) with one reuse miss: frame kMiss is uploaded
+		// again into a third texture. Only that frame is a duplicate.
+		TEST_METHOD(ComputeOnceViewSteadyRunFlagsOnlyTheReuseMiss)
+		{
+			ComputeOnceScope co(true);
+			P13Rig rig;
+			const uint64_t frames = 400;
+			const uint64_t kMiss = 200;
+			std::string unit;
+			uint64_t filled = 0;
+			for (uint64_t n = 1; n <= frames; ++n) {
+				rig.Begin(n);
+				rig.OfferEntrance(n, n == kMiss ? 2u : size_t(n % 2u));
+				filled += rig.Acquire(n).status == AcquireStatus::FilledAtRead ? 1u : 0u;
+				if (n == 1)
+					unit = OnlyAcquireUnit();
+				rig.OfferMatcher(n + 1, size_t((n + 1) % 2u));
+				filled += rig.Acquire(n + 1).status == AcquireStatus::FilledAtRead ? 1u : 0u;
+			}
+			Assert::AreEqual<uint64_t>(2u * frames, filled, L"every acquire ran its fill (the views are frame-scoped)");
+			Assert::AreEqual<uint64_t>(2u * frames, rig.Counters().filledAtRead, L"filledAtRead unchanged");
+			ExpectRow(unit, frames + 2u, frames + 1u, 1, 2, L"one note per frame, plus the one real reuse miss");
+		}
+
+		// NEGATIVE CONTROL (a): the Bug #6 sequence, but the Entrance view is a DIFFERENT texture (a second upload of frame N).
+		// It must stay a duplicate, whatever the callers.
+		TEST_METHOD(ComputeOnceViewOfADifferentResourceStaysADuplicate)
+		{
+			ComputeOnceScope co(true);
+			P13Rig rig;
+			const uint64_t n = 9;
+			rig.Begin(n - 1);
+			rig.OfferMatcher(n, 0);
+			const AcquireResult matcher = rig.Acquire(n);
+			ExpectFilledView(matcher, &rig.tex[0], L"matcher view of N");
+			const std::string unit = OnlyAcquireUnit();
+			rig.Begin(n);
+			rig.OfferEntrance(n, 2);
+			const AcquireResult entrance = rig.Acquire(n);
+			ExpectFilledView(entrance, &rig.tex[2], L"Entrance view of N on another texture");
+			Assert::IsTrue(entrance.gpu.resource != matcher.gpu.resource, L"two different resources for one key");
+			Assert::AreEqual<uint64_t>(2u, rig.Counters().filledAtRead, L"both fills ran");
+			ExpectRow(unit, 2, 1, 1, 2, L"a real second upload of frame N is still flagged");
+		}
+
+		// NEGATIVE CONTROL: OWNED fills refilled for the same key after the seal stay duplicates even on the same resource:
+		// (a) a fill with bytes (an owned texture, Scope::Frame); (b) a 0-byte result whose fill ALLOCATED through its context.
+		TEST_METHOD(ComputeOnceViewOwnedRefillStaysADuplicate)
+		{
+			ComputeOnceScope co(true);
+			const uint64_t n = 21;
+			{
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
+				m.SetGpuDispatcherPresent(true);
+				m.SetGpuBudget(true, 1u << 20);
+				static int ownedTex = 0;
+				int calls = 0;
+				OwnerFill f;
+				f.reserveBytes = 4096;
+				f.fill = [&calls](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+					++calls;
+					out.scope = OwnerFillOutput::Scope::Frame;
+					out.gpu.resource = &ownedTex;
+					out.gpu.bytes = 4096;
+					out.gpu.keepAlive = std::make_shared<int>(calls);
+					return true;
+				};
+				m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, kGrainUnit, f);
+				m.OnSeal(n - 1);
+				const AcquireResult a = m.Acquire(kP10GrainSplit, n, AcquireForm::Gpu);
+				Assert::IsTrue(a.status == AcquireStatus::FilledAtRead && a.gpu.bytes == 4096u, L"owned fill of N (ahead)");
+				const std::string unit = OnlyAcquireUnit();
+				m.OnSeal(n);
+				const AcquireResult b = m.Acquire(kP10GrainSplit, n, AcquireForm::Gpu);
+				Assert::IsTrue(b.status == AcquireStatus::FilledAtRead && b.gpu.resource == a.gpu.resource, L"refilled, same resource");
+				Assert::AreEqual(2, calls, L"the owned fill ran twice");
+				ExpectRow(unit, 2, 1, 1, 2, L"(a) owned bytes refilled: a duplicate");
+			}
+			ComputeOnce::Global().Reset();
+			{
+				struct FakeDevice : IOwnerGpuDevice
+				{
+					int gpu = 0, dispatch = 0, texture = 0;
+					void* OwnerGpu() const override { return const_cast<int*>(&gpu); }
+					void* OwnerDispatch() const override { return const_cast<int*>(&dispatch); }
+					bool CreateOwnerTexture(const TexShape& shape, GpuMemoHandle& out, std::string&) override
+					{
+						out.resource = &texture;
+						out.width = shape.w;
+						out.height = shape.h;
+						out.keepAlive = std::make_shared<int>(1);
+						return true;
+					}
+				} device;
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
+				m.SetGpuDispatcherPresent(true);
+				m.SetGpuBudget(true, 1u << 20);
+				m.SetGpuDevice(&device);
+				static int published = 0;
+				OwnerFill f;
+				f.hybridViewOrOwned = true;
+				f.frameScoped = true;
+				f.fill = [](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& out) {
+					GpuMemoHandle scratch;
+					std::string why;
+					if (r.gpu == nullptr || !r.gpu->Allocate(TexShape{ 16, 8, TexFormat::R16 }, scratch, why))
+						return false;
+					out.scope = OwnerFillOutput::Scope::Frame;
+					out.gpu.resource = &published;
+					out.gpu.bytes = 0;
+					out.gpu.keepAlive = scratch.keepAlive;
+					return true;
+				};
+				m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, kGrainUnit, f);
+				m.OnSeal(n - 1);
+				ExpectFilledView(m.Acquire(kP10GrainSplit, n, AcquireForm::Gpu), &published, L"0-byte result of an allocating fill");
+				const std::string unit = OnlyAcquireUnit();
+				m.OnSeal(n);
+				ExpectFilledView(m.Acquire(kP10GrainSplit, n, AcquireForm::Gpu), &published, L"refilled, same resource");
+				Assert::AreEqual<uint64_t>(2u, m.CountersOf(kP10GrainSplit).gpuAllocMade, L"each fill allocated a texture");
+				ExpectRow(unit, 2, 1, 1, 2, L"(b) a fill that allocated is work: a duplicate");
+				m.SetGpuDevice(nullptr);
+			}
+		}
+
+		// NEGATIVE CONTROL (b): the same zero-work view on the same texture after a discontinuity (BumpEpoch) is a new view and
+		// is noted again (fail closed): across the seal, and within one render frame.
+		TEST_METHOD(ComputeOnceViewAfterEpochBumpIsNotedAgain)
+		{
+			ComputeOnceScope co(true);
+			P13Rig rig;
+			const uint64_t n = 30;
+			rig.Begin(n - 1);
+			rig.OfferMatcher(n, 1);
+			ExpectFilledView(rig.Acquire(n), &rig.tex[1], L"matcher view of N");
+			const std::string unit = OnlyAcquireUnit();
+			rig.m.BumpEpoch(SkeletonMemo::InvalidateCause::Discontinuity);
+			rig.Begin(n);
+			rig.OfferEntrance(n, 1);
+			ExpectFilledView(rig.Acquire(n), &rig.tex[1], L"Entrance view of N in the new epoch, same texture");
+			Assert::AreEqual<uint64_t>(1u, rig.Counters().invalidatedRecompute, L"the refill is after the invalidation");
+			ExpectRow(unit, 2, 1, 1, 2, L"across the seal: a new epoch is a new view");
+
+			ComputeOnce::Global().Reset();
+			const uint64_t k = n + 5;
+			rig.Begin(k);
+			rig.OfferEntrance(k, 0);
+			ExpectFilledView(rig.Acquire(k), &rig.tex[0], L"view of K");
+			rig.m.BumpEpoch(SkeletonMemo::InvalidateCause::Discontinuity);
+			ExpectFilledView(rig.Acquire(k), &rig.tex[0], L"view of K after the bump, same frame, same texture");
+			ExpectRow(unit, 2, 1, 1, 2, L"within the frame: a new epoch is a new view");
+		}
+
+		// Pruning: the record of a view of N goes at OnSeal(N+1); a later view of N on the same texture (kept frames) is noted again.
+		TEST_METHOD(ComputeOnceViewRecordIsPrunedBySeal)
+		{
+			ComputeOnceScope co(true);
+			P13Rig rig;
+			rig.m.SetKeepFrames(1);
+			const uint64_t n = 50;
+			rig.Begin(n);
+			rig.OfferEntrance(n, 0);
+			ExpectFilledView(rig.Acquire(n), &rig.tex[0], L"Entrance view of N");
+			const std::string unit = OnlyAcquireUnit();
+			rig.Begin(n + 1);
+			Assert::AreEqual<size_t>(0u, rig.m.MemoCount(), L"the frame-scoped view released at OnSeal(N+1)");
+			rig.OfferMatcher(n, 0);
+			ExpectFilledView(rig.Acquire(n), &rig.tex[0], L"N (a kept frame) viewed again in frame N+1, same texture");
+			ExpectRow(unit, 2, 1, 1, 2, L"the record was pruned by OnSeal(N+1): noted again");
+		}
+
+		// NEGATIVE CONTROL (c): a real duplicate compute of ANOTHER product (an owned frame-scoped CPU fill refilled after the seal)
+		// stays flagged: the detector is not weakened globally.
+		TEST_METHOD(ComputeOnceViewRealDuplicateOfAnotherProductStaysFlagged)
+		{
+			ComputeOnceScope co(true);
+			SkeletonMemo m;
+			std::atomic<int> calls{ 0 };
+			OwnerFill f = CountingFill(&calls);
+			f.frameScoped = true;
+			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, f);
+			const uint64_t n = 7;
+			m.OnSeal(n - 1);
+			const AcquireResult a = m.Acquire(kP10GrainSplit, n, AcquireForm::Cpu);
+			Assert::IsTrue(a.status == AcquireStatus::FilledAtRead, L"CPU fill of N");
+			const std::string unit = OnlyAcquireUnit();
+			m.OnSeal(n);
+			const AcquireResult b = m.Acquire(kP10GrainSplit, n, AcquireForm::Cpu);
+			Assert::IsTrue(b.status == AcquireStatus::FilledAtRead, L"CPU refill of N");
+			Assert::AreEqual(2, calls.load(), L"computed twice");
+			Assert::AreEqual<uint64_t>(2u, m.CountersOf(kP10GrainSplit).filledAtRead);
+			ExpectRow(unit, 2, 1, 1, 2, L"a real duplicate compute is flagged");
+		}
+
+		// Off path: with the detector off nothing is recorded, and the Bug #6 sequence gives the same results and counters as
+		// with it on (the fix changes only whether a diagnostic Note is emitted).
+		TEST_METHOD(ComputeOnceViewOffPathIsUnchanged)
+		{
+			const uint64_t n = 17;
+			AcquireCounters off;
+			AcquireCounters on;
+			for (int pass = 0; pass < 2; ++pass) {
+				ComputeOnceScope co(pass == 1);
+				P13Rig rig;
+				rig.Begin(n - 1);
+				rig.OfferMatcher(n, 1);
+				ExpectFilledView(rig.Acquire(n), &rig.tex[1], L"matcher view of N");
+				rig.Begin(n);
+				rig.OfferEntrance(n, 1);
+				ExpectFilledView(rig.Acquire(n), &rig.tex[1], L"Entrance view of N");
+				if (pass == 0) {
+					Assert::IsTrue(ComputeOnce::Global().Rows().empty() && ComputeOnce::Global().Gaps().empty(), L"off: nothing recorded");
+					off = rig.Counters();
+				} else {
+					Assert::IsFalse(AcquireRows().empty(), L"on: the detector saw the fills (not vacuous)");
+					on = rig.Counters();
+				}
+			}
+			Assert::IsTrue(off.filledAtRead == 2 && off.ownerFillCalls == 2, L"off: both fills ran");
+			Assert::IsTrue(off.filledAtRead == on.filledAtRead && off.ownerFillCalls == on.ownerFillCalls, L"same fills");
+			Assert::IsTrue(off.reusedMemo == on.reusedMemo && off.released == on.released, L"same reuse / release");
+			Assert::IsTrue(off.aheadFilled == on.aheadFilled && off.Unavailable() == on.Unavailable(), L"same ahead / causes");
+		}
+
+		// Within one render frame: the second acquire is Reused, one fill and one note, as before.
+		TEST_METHOD(ComputeOnceViewWithinFrameIsReusedAndNotedOnce)
+		{
+			ComputeOnceScope co(true);
+			P13Rig rig;
+			const uint64_t n = 5;
+			rig.Begin(n);
+			rig.OfferEntrance(n, 0);
+			const AcquireResult a = rig.Acquire(n);
+			ExpectFilledView(a, &rig.tex[0], L"first acquire fills");
+			const std::string unit = OnlyAcquireUnit();
+			const AcquireResult b = rig.Acquire(n);
+			Assert::IsTrue(b.status == AcquireStatus::Reused && b.gpu.resource == a.gpu.resource, L"second acquire reused");
+			const AcquireCounters c = rig.Counters();
+			Assert::IsTrue(c.ownerFillCalls == 1 && c.filledAtRead == 1 && c.reusedMemo == 1, L"one fill, one reuse");
+			ExpectRow(unit, 1, 1, 0, 1, L"one note");
 		}
 	};
 
@@ -1469,6 +1926,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::AreEqual<uint64_t>(256, planeBytes);
 
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -1871,6 +2329,7 @@ namespace SkeletonAcquireTestsNs
 			// 3. POD1-M2: stale GPU spot with readFence > completed defers destruction via retired_ at OnSeal().
 			{
 				SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				memo.SetGpuDispatcherPresent(true);
 				memo.SetGpuBudget(true, 1024);
 				uint64_t completedFence = 0;
@@ -1966,6 +2425,118 @@ namespace SkeletonAcquireTestsNs
 			const AcquireResult r3 = memo.Acquire(kP10GrainSplit, 43u, AcquireForm::Cpu);
 			Assert::IsTrue(r3.Ok() && r3.status == AcquireStatus::FilledAtRead, L"negative control: non-discarded seq fills");
 			Assert::AreEqual(2, starts.load());
+		}
+	};
+	// SW-HOSTCORE item 3 (CORE-7): before the skeleton declares the render thread (SetRenderThread, every Begin), NO thread is the
+	// render thread: a GPU form and a renderThreadOnly fill are Unavailable(WrongThread) on every thread, visible and counted.
+	// After the declaration only the declared thread is served; CPU forms stay Acquire-able from any thread throughout.
+	namespace UndeclaredRenderThread
+	{
+		// A memo whose GPU form of P1 (the lane unit's product) would be served on the render thread: an owner fill, a
+		// dispatcher and a ledger grant large enough for the fill (64 bytes of 1 MiB), so WrongThread is the only refusal left.
+		void ArmGpu(SkeletonMemo& m, int* gpuCalls)
+		{
+			Assert::IsTrue(m.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Gpu, kLaneUnit, GpuFill(gpuCalls, 64))
+				== SkeletonMemo::Registration::Registered, L"GPU owner registered");
+			m.SetGpuDispatcherPresent(true);
+			m.SetGpuBudget(true, 1u << 20);
+		}
+
+		// A render-thread-bound CPU fill (OwnerFill::renderThreadOnly, the lane's CPU live computes).
+		OwnerFill RenderThreadOnlyFill(std::atomic<int>* calls)
+		{
+			OwnerFill f = CountingFill(calls);
+			f.renderThreadOnly = true;
+			return f;
+		}
+
+		AcquireResult OnWorker(SkeletonMemo& m, ProductId id, uint64_t seq, AcquireForm form)
+		{
+			AcquireResult r;
+			std::thread worker([&]() { r = m.Acquire(id, seq, form); });
+			worker.join();
+			return r;
+		}
+
+		bool OnRenderThreadOnWorker(const SkeletonMemo& m)
+		{
+			bool on = true;
+			std::thread worker([&]() { on = m.OnRenderThread(); });
+			worker.join();
+			return on;
+		}
+
+		bool IsWrongThread(const AcquireResult& r)
+		{
+			return r.status == AcquireStatus::Unavailable && r.cause == AcquireCause::WrongThread;
+		}
+	}
+
+	TEST_CLASS(SkeletonAcquireUndeclaredRenderThreadTests)
+	{
+	public:
+		// RED on e25669215: "none declared = every thread counts as the render thread", so both GPU Acquires are FilledAtRead.
+		TEST_METHOD(GpuFormBeforeSetRenderThreadIsWrongThreadOnEveryThread)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			int gpuCalls = 0;
+			ArmGpu(m, &gpuCalls);
+			Assert::IsFalse(m.OnRenderThread(), L"undeclared: this thread is not the render thread");
+			Assert::IsFalse(OnRenderThreadOnWorker(m), L"undeclared: a worker is not the render thread");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP1HalfLuma, 1, AcquireForm::Gpu)), L"worker GPU Acquire: WrongThread");
+			Assert::IsTrue(IsWrongThread(m.Acquire(kP1HalfLuma, 2, AcquireForm::Gpu)), L"this thread, undeclared: WrongThread");
+			Assert::AreEqual(0, gpuCalls, L"no GPU fill ran off a declared render thread");
+			Assert::IsTrue(m.CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::WrongThread)] == 2, L"both refusals counted");
+		}
+
+		// RED on e25669215: the renderThreadOnly fill runs (FilledAtRead) on a worker and on this thread while undeclared.
+		TEST_METHOD(RenderThreadOnlyFillBeforeSetRenderThreadIsWrongThreadOnEveryThread)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			std::atomic<int> calls{ 0 };
+			Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, RenderThreadOnlyFill(&calls))
+				== SkeletonMemo::Registration::Registered, L"render-thread-bound owner registered");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP10GrainSplit, 1, AcquireForm::Cpu)), L"worker: WrongThread");
+			Assert::IsTrue(IsWrongThread(m.Acquire(kP10GrainSplit, 2, AcquireForm::Cpu)), L"this thread, undeclared: WrongThread");
+			Assert::AreEqual(0, calls.load(), L"the render-thread-bound fill never ran undeclared");
+		}
+
+		// Guard (passes on e25669215): after SetRenderThread the declared thread is served and a worker is still WrongThread.
+		TEST_METHOD(DeclaredRenderThreadIsServedAndAWorkerStaysWrongThread)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			int gpuCalls = 0;
+			ArmGpu(m, &gpuCalls);
+			std::atomic<int> calls{ 0 };
+			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, RenderThreadOnlyFill(&calls));
+			m.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(m.OnRenderThread(), L"declared: this thread is the render thread");
+			Assert::IsFalse(OnRenderThreadOnWorker(m), L"declared: a worker is not");
+			const AcquireResult g = m.Acquire(kP1HalfLuma, 1, AcquireForm::Gpu);
+			Assert::IsTrue(g.status == AcquireStatus::FilledAtRead && g.gpu.Valid(), L"render thread: GPU form served");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP1HalfLuma, 2, AcquireForm::Gpu)), L"worker GPU Acquire: WrongThread");
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 1, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"render thread fill");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP10GrainSplit, 2, AcquireForm::Cpu)), L"worker: WrongThread");
+			Assert::AreEqual(1, gpuCalls);
+			Assert::AreEqual(1, calls.load());
+		}
+
+		// Negative control (passes on e25669215): a plain CPU form is served on any thread, declared or not.
+		TEST_METHOD(CpuFormsAreServedOnAnyThreadBeforeAndAfterTheDeclaration)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			std::atomic<int> calls{ 0 };
+			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CountingFill(&calls));
+			Assert::IsTrue(OnWorker(m, kP10GrainSplit, 1, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"worker, undeclared");
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 2, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"this thread, undeclared");
+			m.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(OnWorker(m, kP10GrainSplit, 3, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"worker, declared");
+			Assert::AreEqual(3, calls.load());
+			Assert::IsTrue(m.CountersOf(kP10GrainSplit).unavailable[size_t(AcquireCause::WrongThread)] == 0, L"no WrongThread");
 		}
 	};
 }

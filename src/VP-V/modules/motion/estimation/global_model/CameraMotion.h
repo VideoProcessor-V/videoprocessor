@@ -207,6 +207,16 @@ namespace CameraModel
 		uint32_t finalRefineCells = 0;
 		// Fit's absolute agreement threshold (3*sigma, source px; copied from BlockData::absThresholdPx and serialized in CRD2 P7 POD).
 		double absThresholdPx = 0.0;
+		// The block grid the fit's `blocks` has (the label texture is gridW x gridH). `blocks` is in the P7 slot only from CRD4, so
+		// DecodeRecordPod (CRD3 / CRD4) restores the grid here (CRD4 also rebuilds `blocks` from the slot);
+		// 0 = no blocks when encoded, or an older (CRD1 / CRD2) record.
+		int32_t blockGridW = 0, blockGridH = 0;
+		// CRD4 on-time block (CameraRecordPool.h), written by the P7 owner at the publish and decoded from the P7 slot: the verdict inputs a
+		// consumer needs without reading the owner's pool. Bit 0 = published into the on-time target, bit 1 = the fit's field origin was Ahead
+		// (CameraLink::kOnTimeFlag*). p2Epoch = the vectors-valid epoch (FlowOf) the fit used, meaningful for an Ahead field.
+		// 0 / 0 on a record that was not read from a CRD4 slot (or whose owner had no such fact).
+		uint8_t onTimeFlags = 0;
+		uint64_t p2Epoch = 0;
 	};
 
 	// Map a point (picture-centred, source px) through Params.

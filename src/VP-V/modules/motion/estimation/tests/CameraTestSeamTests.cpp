@@ -54,7 +54,9 @@ namespace VideoProcessorTest
 
 			ReadFitFieldRig()
 			{
-				Assert::IsTrue(lane.Build(1920, 1080, true, indicator), L"CameraLane::Build with labels must succeed");
+				// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the fit's blocks (PanJob: 240 x 135 blocks of 16 px): built for that picture.
+				const VpSkeleton::Dims d = CameraLinkTest::SynthDims();
+				Assert::IsTrue(lane.Build(d.width, d.height, true, indicator), L"CameraLane::Build with labels must succeed");
 				CameraLink::CameraLinkSettings s;
 				s.p7Wanted = true;
 				s.deterministic = true;
@@ -67,6 +69,8 @@ namespace VideoProcessorTest
 				core.Producer()->NoteTiming();
 				fill.reset(new CameraLink::CameraLabelFill(lane.Source(VpSkeleton::kP8CameraLabels), *core.Link(), device));
 				fill->SetFieldSource(lane.Source(VpSkeleton::kCameraFitField));
+				// P-CAMERA-ACQUIRE: P8 reads the P7 record from the P7 slot (CameraLabelFill::SetP7Source; no-op at base).
+				CameraLinkTest::TrySetP7Source(*fill, lane.Source(VpSkeleton::kP7CameraFit), 0);
 			}
 
 			void PrepareAndFit(uint64_t seq)

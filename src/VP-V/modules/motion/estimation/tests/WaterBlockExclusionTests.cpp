@@ -136,7 +136,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(WaterBlockExclusionTests)
 	{
 	public:
-		TEST_METHOD(DefaultOffIsByteIdenticalToSingleLayerFitter)
+		TEST_METHOD(DefaultOffKeepsTheWaterInTheFitAndOnExcludesIt)
 		{
 			CameraModel::Config def;
 			Assert::IsFalse(def.waterBlockExclude, L"CE-WATER-C1 defaults to OFF");
@@ -196,7 +196,13 @@ namespace VideoProcessorTest
 				L"default OFF keeps water blocks in the single-layer RANSAC pool (locks onto 60% water drift)");
 			Assert::IsTrue(std::fabs(lastDef.params.h[2] - lastOn.params.h[2]) > 35.0,
 				L"default OFF and waterBlockExclude=true genuinely diverge on water-dominated scenes");
-			Assert::IsFalse(CameraLink::Usable(lastDef), L"default OFF single-layer fit is unusable on 60% drifting water");
+			// Re-derived for owner option (c) (2026-11-29; was "unusable"): one sample per block (32 x 20 <= targetCells), the drifting
+			// water holds 12 of 20 rows (384 samples) against the shore's 256, z = 128 / sqrt(640) = 5.1 >= layerSplitSigmas, and its
+			// +-0.58 px ripple lies inside the 0.75 px band, so both are coherent rigid layers. Unprotected, the water is the larger
+			// coherent layer: it is published confidently as the camera (the hazard: a confident WRONG camera) with the shore as
+			// its objectLayer.
+			Assert::IsTrue((lastDef.verdictFlags & CameraModel::kVerdictLargerLayer) != 0 && lastDef.haveObjectLayer,
+				L"default OFF: the 60% drifting water wins as the larger coherent layer (option (c)), the shore is the objectLayer");
 			Assert::IsTrue(CameraLink::Usable(lastOn), L"waterBlockExclude=true recovers usable shoreline pan");
 		}
 
@@ -341,7 +347,12 @@ namespace VideoProcessorTest
 				double offDx = 0.0, offDy = 0.0;
 				CameraModel::Displacement(lastOff.params, 0.0, 0.0, &offDx, &offDy);
 				const double offErrPx = std::hypot(offDx - 8.0, offDy - (-3.0));
-				Assert::IsFalse(CameraLink::Usable(lastOff), L"unprotected fitter fails to recover usable camera pan");
+				// Re-derived for owner option (c) (2026-11-29; was "fails Usable"): the same 60 / 40 layout as
+				// DefaultOffKeepsTheWaterInTheFitAndOnExcludesIt (z = 5.1, both coherent): unprotected, the drifting water is the larger
+				// coherent layer and is published as a confident WRONG camera, the shore pan only as its objectLayer.
+				Assert::IsTrue((lastOff.verdictFlags & CameraModel::kVerdictLargerLayer) != 0 && lastOff.haveObjectLayer,
+					L"unprotected fitter publishes the 60% drifting water as the larger layer (the shore is only the objectLayer)");
+				Assert::AreEqual(-32.0, lastOff.params.h[2], 1.0, L"unprotected fitter's camera is the water drift");
 				Assert::IsTrue(offErrPx > 0.5, L"unprotected fitter drifts / locks onto coherent-drift water (> 0.5 px error)");
 
 				// Protected fitter: excludes water cleanly and recovers exact camera pan on the exact same input.
@@ -557,8 +568,12 @@ namespace VideoProcessorTest
 
 				double offDx = 0.0, offDy = 0.0;
 				CameraModel::Displacement(lastOff.params, 0.0, 0.0, &offDx, &offDy);
-				Assert::IsFalse(CameraLink::Usable(lastOff),
-					L"negative control: unprotected fitter fails Usable on 55% coherent-drift water + 10% boat + 35% shore");
+				// Re-derived for owner option (c) (2026-11-29; was "fails Usable"): one sample per block, the drifting water holds
+				// 13 x 32 - 48 = 368 samples against the shore's 7 x 32 = 224, z = 144 / sqrt(592) = 5.9 >= layerSplitSigmas, both
+				// coherent; the 48-sample boat is a third motion of 48 / 368 = 0.13 of the camera's support, thirdAmb = 1 - 0.13 / 0.5 =
+				// 0.74 >= the 0.35 ambiguity gate. Unprotected, the water is published as a confident WRONG camera (larger layer).
+				Assert::IsTrue((lastOff.verdictFlags & CameraModel::kVerdictLargerLayer) != 0,
+					L"negative control: unprotected fitter publishes the 55% drifting water as the larger layer");
 				Assert::IsTrue(std::hypot(offDx - 6.0, offDy - 1.0) > 20.0,
 					L"negative control: unprotected fitter misses (6, 1) shore pan and locks onto -32 px water drift");
 
@@ -714,12 +729,14 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rLR.signals.dipoleTB < 0.15, L"top-bottom dipole stays near zero on symmetric columns");
 			}
 
-			// (b) C4 shear-dipole overfit guard + Rule 3 same-input zero-dipole negative control:
-			// Top 50% (rawShare = 0.50 < inlierShareHi = 0.55) has a horizontal shear (dx = 2 + 0.015*(y + 80), dy = 0)
-			// whose Affine fit has shearEnergy ~ 1.82 px > absThr (0.75 px).
-			//  * With a bottom-half water dipole (dipoleTB > 0.75 px), C4 steps back to Similarity/Translation (shearEnergy == 0).
-			//  * Without the dipole (zero-mean symmetric bottom outliers, same top-50% shear field), Affine wins and
-			//    shearEnergy > 1.0 is populated on CameraMotion::Signals.
+			// (b) the removed C4 shear-dipole guard (ported from r2/fix-camera 94d4b2846 + 1757b900c; H1 / R-L1, camera audit
+			// 2026-11-28: the old test certified the WRONG model; owner 2026-11-28 15:00: the shear guard stays REMOVED). The top 50 %
+			// is a TRUE camera with horizontal shear (dx = 2 + 0.015*(y + 80), dy = 0; rawShare 0.50 < inlierShareHi; Affine
+			// shearEnergy ~ 1.82 px > absThr 0.75 px); the bottom half is water / movers far from it. Truth is the shear field, so the
+			// answer is judged by its ERROR against that truth over the true-camera half, not by its type:
+			//  * the ladder's Affine stands and reproduces the true shear exactly (the removed C4 guard stepped back to Similarity
+			//    here: 1.04 px error over the true-camera half).
+			//  * negative control (zero-mean symmetric bottom outliers): Affine with populated shearEnergy, as before.
 			{
 				SyntheticGrid gDipole(32, 20);
 				SyntheticGrid gNoDipole(32, 20);
@@ -753,6 +770,23 @@ namespace VideoProcessorTest
 				CameraModel::Fitter fDipole, fNoDipole;
 				const CameraModel::CameraMotion rDipole = fDipole.Fit(gDipole.Input(1));
 				const CameraModel::CameraMotion rNoDipole = fNoDipole.Fit(gNoDipole.Input(1));
+				// Max error of a record against the true shear over the true-camera (top) half.
+				auto topHalfErr = [&](const CameraModel::CameraMotion& m)
+				{
+					double e = 0.0;
+					for (int by = 0; by < 10; ++by)
+						for (int bx = 0; bx < gDipole.gw; ++bx)
+						{
+							double cx = 0.0, cy = 0.0;
+							CameraModel::BlockCentre(bx, by, gDipole.blockSize, gDipole.pic, &cx, &cy);
+							const double* h = m.params.h;
+							const double w = h[6] * cx + h[7] * cy + h[8];
+							const double dx = (h[0] * cx + h[1] * cy + h[2]) / w - cx;
+							const double dy = (h[3] * cx + h[4] * cy + h[5]) / w - cy;
+							e = (std::max)(e, std::hypot(dx - (2.0 + 0.015 * (cy + 80.0)), dy));
+						}
+					return e;
+				};
 
 				// Negative control (same top-50% shear without bottom dipole): Affine wins and populates shearEnergy > 1.0.
 				Assert::IsTrue(rNoDipole.valid, L"no-dipole shear fit is valid");
@@ -763,14 +797,12 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rNoDipole.signals.dipoleTB < 0.5, L"zero-mean bottom outliers produce low dipoleTB");
 				Assert::IsTrue(rNoDipole.signals.rawShare <= 0.52, L"rawShare stays below inlierShareHi (0.55)");
 
-				// Protected case (same top-50% shear WITH bottom dipole): C4 steps back cleanly from Affine/Homography.
+				// The true camera, judged against truth.
 				Assert::IsTrue(rDipole.valid, L"dipole shear fit is valid");
-				Assert::IsTrue(rDipole.params.type == CameraModel::ModelType::Translation
-					|| rDipole.params.type == CameraModel::ModelType::Similarity,
-					L"C4 shear-dipole guard steps back to Translation/Similarity on water-below-horizon dipole");
-				Assert::AreEqual(0.0, rDipole.signals.shearEnergy, 1e-12,
-					L"stepped-back Similarity/Translation has zero shearEnergy");
-				Assert::IsTrue(rDipole.signals.dipoleTB > 0.75, L"dipoleTB exceeds absThr on half-frame dipole");
+				Assert::IsTrue(topHalfErr(rDipole) < 0.05, L"the fit reproduces the true shear over the true-camera half (< 0.05 px)");
+				Assert::IsTrue(rDipole.signals.shearEnergy > 1.0, L"the true shear is kept (Affine / Homography)");
+				Assert::IsTrue(rDipole.signals.dipoleTB > 0.75,
+					L"the record's (all-sample) dipole signal still reports the half-frame dipole");
 				Assert::IsTrue(rDipole.signals.rawShare < 0.55, L"rawShare is below inlierShareHi");
 			}
 		}

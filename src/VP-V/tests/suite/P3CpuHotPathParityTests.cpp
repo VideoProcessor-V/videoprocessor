@@ -1479,7 +1479,7 @@ namespace P3CpuHotPathParityTestsNs
 					W("Shuffled permutation #" + std::to_string(p) + " disagreed with fast-path ordered key").c_str());
 			}
 
-			// 1-ULP sensitivity on EVERY SINGLE ONE of the 48 parameters (0..47, explicitly covering 20, 21, 22, 28!).
+			// 1-ULP sensitivity on EVERY SINGLE ONE of the 44 baked parameters; P6-CAM16: 20, 21, 22, 28 explicitly insensitive.
 			for (size_t idx = 0; idx < AppearanceStage::LutCacheKey::kParamCount; ++idx)
 			{
 				AppearanceStage::ParameterList mutated = params;
@@ -1493,8 +1493,14 @@ namespace P3CpuHotPathParityTestsNs
 
 				const Cam16LutCache::Key mutOrderedKey = Cam16LutCache::KeyFromParameters(mutated, 42u);
 				Assert::IsTrue(mutOrderedKey.valid);
-				Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, mutOrderedKey),
-					W("1-ULP flip went undetected at index " + std::to_string(idx) + " (" + params[idx].first + ")").c_str());
+				// P6-CAM16: the 4 per-pixel slots (20, 21, 22, 28) are not baked, so their flip must leave the key unchanged.
+				const bool perPixelSlot = idx == 20 || idx == 21 || idx == 22 || idx == 28;
+				if (perPixelSlot)
+					Assert::IsTrue(Cam16LutCache::KeyEqual(baseKey, mutOrderedKey),
+						W("1-ULP flip of per-pixel slot " + std::to_string(idx) + " (" + params[idx].first + ") changed the key").c_str());
+				else
+					Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, mutOrderedKey),
+						W("1-ULP flip went undetected at index " + std::to_string(idx) + " (" + params[idx].first + ")").c_str());
 
 				// Also verify 1-ULP sensitivity through the out-of-order fallback path!
 				std::reverse(mutated.begin(), mutated.end());
@@ -1504,11 +1510,12 @@ namespace P3CpuHotPathParityTestsNs
 			}
 
 			// IEEE-754 +0.0 vs -0.0 bit-pattern preservation on both fast path and fallback path.
+			// P6-CAM16: on a baked slot (27 apx_trc_param); slot 28 (apx_knee) is per-pixel and no longer keyed.
 			{
 				AppearanceStage::ParameterList posZero = params;
 				AppearanceStage::ParameterList negZero = params;
-				posZero[28].second = 0.0;
-				negZero[28].second = -0.0;
+				posZero[27].second = 0.0;
+				negZero[27].second = -0.0;
 				const Cam16LutCache::Key kPos = Cam16LutCache::KeyFromParameters(posZero, 1u);
 				const Cam16LutCache::Key kNeg = Cam16LutCache::KeyFromParameters(negZero, 1u);
 				Assert::IsFalse(Cam16LutCache::KeyEqual(kPos, kNeg), L"-0.0f and +0.0f have distinct float bit patterns");
@@ -1785,6 +1792,162 @@ namespace P3CpuHotPathParityTestsNs
 				Assert::IsFalse(stage.Prepare(f, src, dstBt709G24, hooks));
 				Assert::AreEqual(std::string(""), stage.StatusShown(nullptr));
 				Assert::IsTrue(stage.HookFailed());
+			}
+		}
+
+		// SW-COLOUR SCO-C-5 (+ S05 N10; Gemini G9e: defect). Contract (sw-colour-spec.md): Stage::Release() clears
+		// `hookFailed`. Before the fix one libplacebo hook disable switched BTB/WTW preservation off for the life of the
+		// process: Release() (GPU teardown, a device rebuild) kept the latch, so the rebuilt hooks never ran again.
+		// Fails at e25669215: HookFailed() is still true after Release() and the rebuilt frame decides HookFailed (no hooks).
+		// Negative control (same stage, same inputs): WITHOUT Release() the latch must hold (a plain next frame is not a
+		// rebuild), and after the reset a second disable latches again (the reset did not disable the detector).
+		TEST_METHOD(ExtendedRangeStageReleaseClearsHookFailedAndTheRebuiltHookRunsAgain)
+		{
+			ExtendedRangeStage::Stage stage;
+			const pl_color_space dst = MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			ExtendedRangeStage::Frame f;
+			f.preserve = true;
+			f.moreCases = true;
+			f.slotRuns = true;
+			auto prepare = [&stage, &f, &dst](std::vector<const pl_hook*>& hooks)
+			{
+				pl_color_space src = MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+				hooks.clear();
+				return stage.Prepare(f, src, dst, hooks);
+			};
+			auto carryPlaced = [&stage](const std::vector<const pl_hook*>& hooks)
+			{
+				return std::find(hooks.begin(), hooks.end(), stage.CarryHooks().Carry()) != hooks.end();
+			};
+
+			// Precondition: an active SDR gamma 2.2 -> 2.4 frame places the carry hook.
+			std::vector<const pl_hook*> hooks;
+			Assert::IsTrue(prepare(hooks), L"precondition: the SDR frame is carried");
+			Assert::IsTrue(carryPlaced(hooks), L"precondition: the carry hook is placed");
+
+			// libplacebo disables the carry hook: latched, visible.
+			const uint64_t carrySig = stage.CarryHooks().Carry()->signature;
+			stage.NoteDisabledHooks(&carrySig, 1);
+			Assert::IsTrue(stage.HookFailed());
+
+			// Negative control: no Release() -> the next frame stays off (the latch is not cleared by a frame).
+			Assert::IsFalse(prepare(hooks));
+			Assert::IsTrue(hooks.empty(), L"latched: no hooks without a rebuild");
+			Assert::IsTrue(stage.LastDecision().reason == ExtendedRange::Reason::HookFailed);
+			Assert::IsTrue(stage.Fallback(true).engaged, L"latched: the visible BTB/WTW entry is engaged");
+			Assert::IsTrue(stage.HookFailed());
+
+			// The device is released (GPU teardown); the next frame rebuilds the hooks.
+			stage.Release();
+			Assert::IsFalse(stage.HookFailed(), L"SCO-C-5: Release() clears the hook-failure latch");
+			Assert::IsTrue(prepare(hooks), L"SCO-C-5: the rebuilt frame is carried again");
+			Assert::IsTrue(carryPlaced(hooks), L"SCO-C-5: the rebuilt carry hook is placed again");
+			Assert::IsTrue(stage.LastDecision().Active());
+			Assert::IsFalse(stage.Fallback(true).engaged, L"SCO-C-5: the BTB/WTW entry is released after the rebuild");
+			Assert::AreEqual(std::string("kept (cost not measured yet)"), stage.StatusShown(nullptr));
+
+			// The detector still works after the reset: a second disable latches again.
+			const uint64_t rebuiltSig = stage.CarryHooks().Carry()->signature;
+			stage.NoteDisabledHooks(&rebuiltSig, 1);
+			Assert::IsTrue(stage.HookFailed(), L"a second disable after the rebuild latches again");
+			Assert::IsFalse(prepare(hooks));
+			Assert::IsTrue(hooks.empty());
+		}
+
+		// SW-COLOUR SCO-C-6 (owner rule: BTB/WTW kept in all cases, every downgrade visible). Contract
+		// (sw-colour-spec.md): a refusal that clips BTB/WTW is worded "not kept: <Describe text>" and engages the BtbWtw
+		// catalog entry (FallbackCatalog::BtbWtwClip::Refused): Stage::Fallback(true) returns an engaged decision whose
+		// reason contains the Describe text while the refusal is in force. The refusals the spec names: HdrMapped,
+		// LutUnsupported, and other primaries with more_cases off (SourcePrimaries, OutputPrimaries).
+		// Fails at e25669215: BtbWtwClip::Refused does not exist (compile), and the base status reads
+		// "not needed: off: ..." with the entry released.
+		// Negative controls on the same stage: Fallback(false) (Original pathway) stays released for a refusal; a clean
+		// active frame between refusals releases it again ("kept"); the not-needed design exclusion this suite already pins
+		// as "not needed:" (SDR source on an HDR PQ output, ExtendedRangeStageStatusTransitionsHookFailureAndReleaseReset
+		// case 4) stays "not needed:" and released.
+		TEST_METHOD(ExtendedRangeStageRefusalsAreNotKeptAndEngageTheBtbWtwFallback)
+		{
+			ExtendedRangeStage::Stage stage;
+			const std::vector<float> lutData(static_cast<size_t>(2 * 2 * 2 * 3), 0.5f);
+			pl_custom_lut conversionLut{};
+			conversionLut.signature = 0x5C06;
+			conversionLut.size[0] = conversionLut.size[1] = conversionLut.size[2] = 2;
+			conversionLut.data = lutData.data();
+
+			struct Refusal
+			{
+				const char* name;
+				ExtendedRange::Reason reason;
+				bool moreCases;
+				bool dynamicToneMapping;
+				pl_color_space source;
+				pl_color_space target;
+				bool withLut;
+			};
+			const Refusal refusals[] = {
+				{ "HdrMapped (dynamic tone mapping, equal HDR spaces)", ExtendedRange::Reason::HdrMapped, true, true,
+					MakeColorSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ), MakeColorSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ), false },
+				{ "HdrMapped (BT.2020 PQ source on a P3 PQ output)", ExtendedRange::Reason::HdrMapped, true, false,
+					MakeColorSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ), MakeColorSpace(PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_TRC_PQ), false },
+				{ "LutUnsupported (a conversion LUT, not PL_LUT_NORMALIZED)", ExtendedRange::Reason::LutUnsupported, true, false,
+					MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22), MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24), true },
+				{ "SourcePrimaries (SDR BT.2020 source, more_cases off)", ExtendedRange::Reason::SourcePrimaries, false, false,
+					MakeColorSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_GAMMA22), MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24), false },
+				{ "OutputPrimaries (SMPTE-C output, more_cases off)", ExtendedRange::Reason::OutputPrimaries, false, false,
+					MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22), MakeColorSpace(PL_COLOR_PRIM_BT_601_525, PL_COLOR_TRC_GAMMA24), false },
+			};
+
+			for (const Refusal& r : refusals)
+			{
+				const std::wstring name = W(r.name);
+				ExtendedRangeStage::Frame f;
+				f.preserve = true;
+				f.slotRuns = true;
+				f.moreCases = r.moreCases;
+				f.hdrDynamicToneMapping = r.dynamicToneMapping;
+				f.targetLut = r.withLut ? &conversionLut : nullptr;
+				f.targetLutType = r.withLut ? PL_LUT_CONVERSION : PL_LUT_UNKNOWN;
+				pl_color_space src = r.source;
+				std::vector<const pl_hook*> hooks;
+				Assert::IsFalse(stage.Prepare(f, src, r.target, hooks), name.c_str());
+				Assert::IsTrue(hooks.empty(), name.c_str());
+				Assert::IsTrue(stage.LastDecision().reason == r.reason, (L"precondition (decision): " + name).c_str());
+
+				const std::string describe = ExtendedRange::Describe(stage.LastDecision());
+				Assert::AreEqual(std::string("not kept: ") + describe, stage.StatusShown(nullptr),
+					(L"SCO-C-6: refusal worded 'not kept: <Describe text>': " + name).c_str());
+				const FallbackCatalog::Decision fb = stage.Fallback(true);
+				Assert::IsTrue(fb.engaged, (L"SCO-C-6: refusal engages the BTB/WTW entry: " + name).c_str());
+				Assert::AreEqual(std::string("BTB/WTW"), fb.id, name.c_str());
+				Assert::IsTrue(fb.reason.find(describe) != std::string::npos,
+					(L"SCO-C-6: the entry names the refusal (" + W(describe) + L"), got: " + W(fb.reason)).c_str());
+				// Negative control: preserve off (Original pathway) promises nothing.
+				Assert::IsFalse(stage.Fallback(false).engaged, (L"preserve off: released: " + name).c_str());
+
+				// Negative control: a clean active frame releases the entry again.
+				ExtendedRangeStage::Frame clean;
+				clean.preserve = true;
+				clean.moreCases = true;
+				clean.slotRuns = true;
+				pl_color_space sdr = MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+				Assert::IsTrue(stage.Prepare(clean, sdr, MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24), hooks));
+				Assert::IsFalse(stage.Fallback(true).engaged, (L"active again: released after " + name).c_str());
+				Assert::AreEqual(std::string("kept (cost not measured yet)"), stage.StatusShown(nullptr));
+			}
+
+			// Negative control: the not-needed design exclusion (SDR source on an HDR PQ output) stays released.
+			{
+				ExtendedRangeStage::Frame f;
+				f.preserve = true;
+				f.moreCases = true;
+				f.slotRuns = true;
+				pl_color_space src = MakeColorSpace(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+				std::vector<const pl_hook*> hooks;
+				Assert::IsFalse(stage.Prepare(f, src, MakeColorSpace(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ), hooks));
+				Assert::IsTrue(stage.LastDecision().reason == ExtendedRange::Reason::HdrOutput);
+				const std::string status = stage.StatusShown(nullptr);
+				Assert::IsTrue(status.find("not needed: ") == 0u, W("not-needed stays 'not needed:', got: " + status).c_str());
+				Assert::IsFalse(stage.Fallback(true).engaged, L"not needed: released");
 			}
 		}
 	};

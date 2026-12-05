@@ -6,6 +6,9 @@
 #endif
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 
+#include <DebugLog.h>
+
+#include <cassert>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -94,8 +97,27 @@ namespace LedDrive
 		return issued;
 	}
 
+	std::atomic<unsigned long long>& NativeTexReadback::LeakedCounter()
+	{
+		static std::atomic<unsigned long long> leaked{ 0 };
+		return leaked;
+	}
+
+	unsigned long long NativeTexReadback::LeakedOnDestroyCount()
+	{
+		return LeakedCounter().load(std::memory_order_relaxed);
+	}
+
 	NativeTexReadback::~NativeTexReadback()
 	{
+		// SCO-D-5: Release(gpu) clears `owner`; still set here means the pl_d3d11_wrap wrappers were never
+		// destroyed (ReleaseNative alone cannot do it without the gpu).
+		if (owner)
+		{
+			LeakedCounter().fetch_add(1, std::memory_order_relaxed);
+			DebugLog::Log("native readback destroyed without Release(gpu): D3D11 wrappers leaked");
+			assert(!"native readback destroyed without Release(gpu): D3D11 wrappers leaked");
+		}
 		ReleaseNative();
 	}
 

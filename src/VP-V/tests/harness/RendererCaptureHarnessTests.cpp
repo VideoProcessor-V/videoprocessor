@@ -24,6 +24,8 @@
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/BaselineRenderer.h>
+#include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>   // PKG-INA1: the DM-loss fixture precondition
+#include <VP-V/modules/input/capture/GpuRgbUnpack.h>   // X1: the kernel texture's repr (the expected value of the repeat test)
 
 #include <DisplayMode.h>
 #include <IRenderer.h>
@@ -367,6 +369,47 @@ namespace
 				if (line.find(text) != std::string::npos) return true;
 			return false;
 		}
+		// PKG-INA1: both texts on ONE log line (a "Fallbacks engaged: " heading names its rows on its own line).
+		bool LoggedOnOneLine(const std::string& a, const std::string& b) const
+		{
+			for (const std::string& line : log)
+				if (line.find(a) != std::string::npos && line.find(b) != std::string::npos) return true;
+			return false;
+		}
+		// PKG-INA1 T3: the last DV black episode ("presenting black" followed by "trusted DV picture restored") and
+		// whether a "Fallbacks engaged: " heading naming "Dolby Vision metadata (" was logged inside it. PlanOutputs runs
+		// before RenderLocked, so the engaging heading of the first black frame comes just BEFORE that frame's "presenting
+		// black" line, and the releasing heading just before "restored": the episode is counted from the previous trusted
+		// picture (or the DV lock, whichever is later) to the restore line.
+		struct DvBlackEpisode { bool found = false, listed = false; size_t begin = 0, black = 0, restore = 0; };
+		DvBlackEpisode LastDvBlackEpisode() const
+		{
+			DvBlackEpisode e;
+			const size_t none = static_cast<size_t>(-1);
+			size_t black = none;
+			for (size_t i = 0; i < log.size(); ++i)
+			{
+				if (log[i].find("Dolby Vision transition: presenting black") != std::string::npos)
+					black = i;
+				else if (black != none && log[i].find("Dolby Vision transition: trusted DV picture restored") != std::string::npos)
+				{
+					e.found = true;
+					e.black = black;
+					e.restore = i;
+					black = none;
+				}
+			}
+			if (!e.found)
+				return e;
+			for (size_t i = 0; i < e.black; ++i)
+				if (log[i].find("Dolby Vision transition: trusted") != std::string::npos ||
+					log[i].find("Dolby Vision RGB tunnel: CRC-validated") != std::string::npos)
+					e.begin = i + 1;
+			for (size_t i = e.begin; i < e.restore && !e.listed; ++i)
+				e.listed = log[i].find("Fallbacks engaged: ") != std::string::npos &&
+					log[i].find("Dolby Vision metadata (") != std::string::npos;
+			return e;
+		}
 		std::wstring Tail() const
 		{
 			std::string text;
@@ -589,10 +632,12 @@ namespace
 		return holds;
 	}
 
-	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_SCREENSHOT_DIR", L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
+	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
 		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
 		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
-		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR" };
+		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR",
+		L"VP_TEST_RGB_UNPACK_FAIL",   // PKG-INA2: the forced native RGB GPU unpack failure
+		L"VP_TEST_RGB_CPU_FAIL" };   // X5 (B-FC2): the forced native RGB CPU conversion failure (throw:N / false:N)
 
 	// Both copies of the environment: the tests set these through the Win32 block
 	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
@@ -700,16 +745,6 @@ namespace
 		bool started = false;
 		HWND hwnd = nullptr;
 	};
-
-	// A writable folder for rendered-output captures (the test runner lives in Program Files).
-	std::wstring HarnessTempFolder(const wchar_t* name)
-	{
-		wchar_t tempPath[MAX_PATH] = {};
-		GetTempPathW(MAX_PATH, tempPath);
-		const std::wstring folder = std::wstring(tempPath) + name;
-		CreateDirectoryW(folder.c_str(), nullptr);
-		return folder;
-	}
 
 	// The capture's raw_r10_sha256 (VP-0133 sidecar); empty when missing.
 	std::string CaptureHash(const RunResult& r)
@@ -1260,42 +1295,6 @@ namespace
 		}
 		return out;
 	}
-
-	// A scratch folder for the rendered-output captures, handed to the renderer through
-	// VP_TEST_SCREENSHOT_DIR; emptied and removed again when it goes out of scope (also on a failure).
-	struct ScratchCaptureFolder
-	{
-		explicit ScratchCaptureFolder(const wchar_t* name)
-		{
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			path = std::wstring(tempPath) + name;
-			CreateDirectoryW(path.c_str(), nullptr);
-			Clear();
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", path.c_str());
-		}
-		ScratchCaptureFolder(const ScratchCaptureFolder&) = delete;
-		ScratchCaptureFolder& operator=(const ScratchCaptureFolder&) = delete;
-		~ScratchCaptureFolder()
-		{
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
-			Clear();
-			RemoveDirectoryW(path.c_str());
-		}
-		void Clear() const
-		{
-			WIN32_FIND_DATAW data{};
-			HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
-			if (find == INVALID_HANDLE_VALUE) return;
-			do
-			{
-				if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-					DeleteFileW((path + L"\\" + data.cFileName).c_str());
-			} while (FindNextFileW(find, &data));
-			FindClose(find);
-		}
-		std::wstring path;
-	};
 
 	// One still-picture run (5 s, capture from 2.5 s) and the capture's raw R10 hash ("" = no capture).
 	// RTX run 2026-10-31: a start-up slower than 2.5 s refused the request ("requires an active VP
@@ -1883,7 +1882,6 @@ namespace Tests
 			if (!HardwarePrerequisites::BaselineRendererOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff",
 				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
 				return;
-			const ScratchCaptureFolder shots(L"vp-byte-identity");
 			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
@@ -1987,7 +1985,6 @@ namespace Tests
 				slots.resize(2);
 			for (const std::string& slot : slots)
 				configs.push_back({ "slot off " + slot, "pipeline_slots_off: " + slot + "\n" });
-			const ScratchCaptureFolder shots(L"vp-determinism");
 			auto extraFor = [](const Config& c, const char* drain) {
 				return std::string(kStillPictureSettings) + "[vpv]\nentrance_gpu_drain: " + drain + "\n" + c.vpv;
 			};
@@ -2046,7 +2043,6 @@ namespace Tests
 					if (testCase == f.testCase) return true;
 				return false;
 			};
-			const ScratchCaptureFolder shots(L"vp-original-vs-bill");
 			const std::string ours = std::string(kStillPictureSettings) + "[vpv]\npipeline_original_pathway: on\n";
 			const std::string theirs = StripVpOnlyConfig(ours);
 			struct Case
@@ -2221,7 +2217,6 @@ namespace Tests
 			// with the slot's own override value when it has one, else "finish". Failures are collected
 			// and asserted once.
 			if (!RequireHardwareOrSkip("EverySlotOffEqualsItsOriginalOverrides")) return;
-			const ScratchCaptureFolder shots(L"vp-slot-overrides");
 			const std::vector<std::string> slots = SwitchableSlotNames();
 			const std::string drain = "[vpv]\nentrance_gpu_drain: finish\n";
 			std::string failures;
@@ -2850,12 +2845,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			// Captures into a writable temporary folder (the test runner lives in Program Files).
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-pixel-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -2887,7 +2876,6 @@ namespace Tests
 			Assert::AreEqual(base, hashOf("deband_vp: off\nlow_bitrate_handling: off\ncnn_residual_stabilise: off\n"
 				"ssim_residual_stabilise: off\nssim_bitrate_aware: off\n", L"new settings off"), L"every new setting off: identical");
 			Assert::AreNotEqual(base, hashOf("source_resolution: 1080\n", L"re-based 1080"), L"a re-base changes the codes (the check sees changes)");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -2905,11 +2893,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-resync-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -2932,7 +2915,6 @@ namespace Tests
 			Assert::IsFalse(fullLogged, L"off: no shadow event is logged");
 			Assert::AreEqual(base, hashOf("[vpv]\nresync_event: shadow\n", L"resync_event shadow"), L"shadow: identical pixels");
 			Assert::IsTrue(fullLogged, L"shadow: the start FULL event is logged");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -2952,11 +2934,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-resync-on";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -3023,7 +3000,6 @@ namespace Tests
 					(std::wstring(a.name) + L": on: the capture follows the re-base's start (not a held native frame)\n" + last.Tail()).c_str());
 				Assert::IsTrue(last.Logged(a.logged), (std::wstring(a.name) + L": the moved axes are stamped\n" + last.Tail()).c_str());
 			}
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -3042,11 +3018,6 @@ namespace Tests
 			// (48 frames) and the capture is taken mid-segment (3 s), so every frame around it is the
 			// same picture (dithering off): a reuse showing stale or wrong planes would differ from off.
 			if (!RequireHardwareOrSkip("EfficiencyFixesArePixelIdentical")) return;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-efficiency-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 3.0;
 			plan.step = [](int n) { return FrameStep{ true, n / 48, 0 }; };
@@ -3092,7 +3063,6 @@ namespace Tests
 				Assert::IsTrue(on.reused, (route + L": on reuses the next frame's planes").c_str());
 				Assert::AreEqual(off.hash, on.hash, (route + L": identical presented codes").c_str());
 			}
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisRebaseKeepsTheAspectRatio)
@@ -3109,11 +3079,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-aspect";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
@@ -3317,11 +3282,6 @@ namespace Tests
 			g_harnessHeight = 2160;
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-layout";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			// NLS.glsl from the build's shaders folder (the runner's executable lives elsewhere).
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
@@ -3558,21 +3518,34 @@ namespace Tests
 		}
 
 		// W2-C8 (sigma-delta with motion compensation through the real renderer): the shader list rule of the C8 runs.
-		static std::string C8SigmaRule(const char* ditherVectors)
+		// P-CONFIG D11 (owner 12-05): dither_vectors=own is removed; the sigma-delta's own output-domain search is the visible
+		// vector_source=0 fallback it runs when no motion starter serves it vectors (MOB-5), so the rule names no dither_vectors.
+		static std::string C8SigmaRule()
 		{
-			return std::string("temporal_dither: auto\ndither_vectors: ") + ditherVectors + "\n"
-				"[shader.standard]\ntype: multi\nlabel: Off\n"
+			return std::string("temporal_dither: auto\n")
+				+ "[shader.standard]\ntype: multi\nlabel: Off\n"
 				"[shader.standard.sigma_delta]\nshader_type: custom\nlabel: Temporal sigma-delta\nstage: post_resize\norder: 90\n"
 				"glsl_file: Temporal sigma-delta.glsl\nparam_motion_compensation: 1\n";
 		}
 
+		// SW-OUTPUT SCO-O-9 (Gemini G7b; integrator ruling 2026-12-05, option 2): what backs the sigma-delta's codes
+		// independently. This capture test and the expanded-shader byte golden (OutputDomainSearchTests.cpp, re-pinned four times
+		// under waivers) are both A/B or text forms: neither derives a code from first principles, and the capture hashes cannot
+		// be re-derived from a CPU model here (the capture is post-quantiser; the model needs the pre-quantiser float input, the
+		// per-refresh noise phase and the carried residual, and the harness has no tap for them). The independent derivation is
+		// DitherNeedWarpTests::DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel (SigmaDeltaHookTests.cpp, WARP): the CPU
+		// model SigmaDeltaDomain::QuantiseStep + Ign (P6-DITHERMODEL: mirrors the shader's code_min black clamp and exact-code
+		// zeroing) fitted once per grey (phase, arrival x), then equal code-for-code on the plain and three raised-amplitude runs.
+		// Its shader-mutant control, DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel, shows the equality can fail (the noise
+		// scaled by 1.5 in a loaded copy leaves the model). A shader change that moves this capture must keep both passing.
 		BEGIN_TEST_METHOD_ATTRIBUTE(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 		{
 			const HarnessScope harnessScope;
-			// W2-C8 step 1, GPU form: dither_vectors own (the moved output-domain search) renders the same codes from the split
+			// W2-C8 step 1, GPU form: the sigma-delta's own search (the moved output-domain search; with no motion starter the
+			// sigma-delta is not served and searches itself, the D11 end state of the removed dither_vectors=own) renders the same codes from the split
 			// shader (this build's shaders folder: `// VP_INCLUDE motion.output_domain_search`) and from the b5ae6eda5 file + the
 			// GEM-W1B MUST-1 quantiser hunk (a folder VP_C8_ORIG_SHADER_DIR holding shaders\ with that unsplit file). With the sigma-delta on the capture is
 			// temporal, so the two folders are compared at the same captured source frame (see the loop: FAIL, never REPORT,
@@ -3585,7 +3558,6 @@ namespace Tests
 			const std::string here = Here();
 			const std::vector<std::string> saved = g_harnessShaderProfiles;
 			g_harnessShaderProfiles = { "standard.sigma_delta" };
-			const ScratchCaptureFolder shots(L"vp-c8-own");
 			// Lead 19 fix-D: the comparison is void unless both folders really load their sigma-delta. The renderer reads
 			// <VP_TEST_SHADER_DIR>\shaders\<glsl_file> (MadVRShaderLoader::ResolveShaderFilename), so VP_C8_ORIG_SHADER_DIR must
 			// name a folder HOLDING shaders\Temporal sigma-delta.glsl, the b5ae6eda5 file with the GEM-W1B V1 sigma-delta MUST-1
@@ -3615,7 +3587,7 @@ namespace Tests
 				for (const std::string& folder : { splitFolder, original })
 				{
 					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", folder.c_str());
-					const RunResult probe = Run(VideoFrameEncoding::V210, "standard", 3.0, false, C8SigmaRule("own"));
+					const RunResult probe = Run(VideoFrameEncoding::V210, "standard", 3.0, false, C8SigmaRule());
 					bool loaded = false, refused = false;
 					for (const std::string& line : probe.log)
 					{
@@ -3660,7 +3632,7 @@ namespace Tests
 				std::string droppedFailures;
 				auto sampleWith = [&](const std::string& dir, const char* role, int tryIndex) {
 					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", dir.c_str());
-					const RunResult r = Run(c.encoding, c.path, 4.0, c.film, C8SigmaRule("own"), false, &plan);
+					const RunResult r = Run(c.encoding, c.path, 4.0, c.film, C8SigmaRule(), false, &plan);
 					static const std::string kDonePrefix = "Rendered-output capture complete";
 					std::vector<std::string> completionLines;
 					for (const std::string& logLine : r.log)
@@ -3800,7 +3772,6 @@ namespace Tests
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			const std::vector<std::string> saved = g_harnessShaderProfiles;
 			g_harnessShaderProfiles = { "standard.sigma_delta" };
-			const ScratchCaptureFolder shots(L"vp-c8-mc");
 			auto rule = [](bool before) {
 				return std::string("temporal_dither: auto\n"
 					"[shader.standard]\ntype: multi\nlabel: Off\n"
@@ -3849,7 +3820,8 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			// W2-C8 step 7 (the owner's default decision, doc 93 :280): the sigma-delta with motion compensation, the moving
-			// pattern, dither_vectors auto vs own, at VP_C8_W x VP_C8_H and VP_C8_FPS (1080p60 / 4K30 by the run script). REPORT
+			// pattern, shared vectors (auto) vs the sigma-delta's own search (D11: unserved, no starter),
+			// at VP_C8_W x VP_C8_H and VP_C8_FPS (1080p60 / 4K30 by the run script). REPORT
 			// only: the chain's step shares (status segment), the sigma-delta pass GPU times (the pass-timer readout lines) and
 			// the "Fallbacks engaged" line. Assertions: both runs present, own never reuses, the status line exists.
 			if (!RequireHardwareOrSkip("C8DitherVectorsAutoVersusOwn")) return;
@@ -3873,7 +3845,11 @@ namespace Tests
 			{
 				// A starter (the de-judder's standing demand) runs the engine: the sigma-delta is a reuse-only consumer (doc 91 D
 				// 2026-11-11 06:30), so without one the chain is never asked (it searches itself, "not served").
-				const std::string starter = HarnessEnvText("VP_C8_NO_STARTER") == "1" ? std::string() : std::string("dejudder_strength: 0.25\n");
+				// P-CONFIG D11 (owner 12-05): dither_vectors=own is removed, so "own" is now the unserved run (no starter): the
+				// sigma-delta's own search, the visible vector_source=0 fallback. "auto" keeps the starter unless VP_C8_NO_STARTER.
+				const bool ownSearch = std::string(mode) == "own";
+				const bool noStarter = ownSearch || HarnessEnvText("VP_C8_NO_STARTER") == "1";
+				const std::string starter = noStarter ? std::string() : std::string("dejudder_strength: 0.25\n");
 				// VPVEC can be bound only on the Beta flavour (libplacebo with the fork's set-texture call; the default flavour
 				// searches itself: "no fork patch 0004"), as VectorEngineSmoothMotionKeepsAnalysis. A 24p source on the ~60 Hz
 				// harness display is cadence-eligible, so the de-judder's standing demand starts the engine.
@@ -3881,7 +3857,7 @@ namespace Tests
 				if (beta)
 					_putenv_s("VP_TEST_HARNESS_BETA", "1");
 				const bool film = fps > 0 && fps < 30;
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", seconds, film, starter + C8SigmaRule(mode), false, &plan);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", seconds, film, starter + C8SigmaRule(), false, &plan);
 				if (beta)
 					_putenv_s("VP_TEST_HARNESS_BETA", "");
 				if (!r.presented)
@@ -4095,11 +4071,6 @@ namespace Tests
 			const std::vector<std::string> savedShaders = g_harnessShaderProfiles;
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-chain";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			FramePlan plan;
@@ -4548,13 +4519,22 @@ namespace Tests
 			picture.Embed(Tests::DvSender::Packetize(Tests::DvSender::DmBody()));
 			Tests::DvSender::SenderPicture damaged = picture;
 			damaged.CorruptAllCopies(0);
+			{
+				// PKG-INA1 fixture precondition (CPU): after the lock, the production formatter finds no CRC-valid header in
+				// the damaged picture (bit 17 of all three copies flipped: every copy and the 2-of-3 vote fail the CRC), so
+				// requiresBlackFrame is set and RenderLocked must present it black. If this holds and "presenting black" is
+				// missing below, the damaged frames did not reach the formatter after its lock: not a fixture fault.
+				VpvDolbyVisionTunnelFormatter formatter;
+				formatter.OnVideoState(picture.state);
+				formatter.AnalyzeFrame(VideoFrame(picture.input.data(), 1, 0, nullptr));
+				const VpvDolbyVisionMetadata locked = formatter.GetVpvDolbyVisionMetadata();
+				Assert::IsTrue(locked.valid && !locked.requiresBlackFrame, L"precondition: the sender picture locks");
+				formatter.AnalyzeFrame(VideoFrame(damaged.input.data(), 2, 0, nullptr));
+				Assert::IsTrue(formatter.GetVpvDolbyVisionMetadata().requiresBlackFrame,
+					L"precondition: the damaged picture has no CRC-valid header (black after the lock)");
+			}
 			g_harnessDolbyVision = true;
 			g_harnessDvFrames = { picture.input, damaged.input };
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-gpu-unpack";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
 			const std::string gpuLine = "Dolby Vision RGB tunnel: picture unpacked on the GPU";
 			const std::string failLine = "Dolby Vision RGB tunnel: the GPU unpack failed";
@@ -4625,15 +4605,50 @@ namespace Tests
 				const wchar_t* name = mode == 0 ? L"loss, CPU" : mode == 1 ? L"loss, GPU" : L"loss, GPU failing";
 				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 12.0, true,
 					std::string(mode == 0 ? "dv_tunnel_gpu_unpack: off\n" : "dv_tunnel_gpu_unpack: on\n") + settings, false, &loss);
+				{
+					// PKG-INA1 diagnosis (written before the checks, so a failing run says where the loss went): how often the
+					// formatter (re)locked, reached its loss limit, left for SDR, and the renderer went black / restored.
+					const char* keys[] = { "Dolby Vision RGB tunnel: CRC-validated", "pictures without usable metadata",
+						"treating source as SDR", "EOS boundary", "Dolby Vision transition: presenting black",
+						"Dolby Vision transition: trusted" };
+					std::string counts = std::string(name, name + wcslen(name)) + ": log counts";
+					for (const char* key : keys)
+					{
+						const auto hits = std::count_if(r.log.begin(), r.log.end(),
+							[key](const std::string& line) { return line.find(key) != std::string::npos; });
+						counts += std::string(" | ") + key + " = " + std::to_string(hits);
+					}
+					Logger::WriteMessage((counts + "\n").c_str());
+				}
 				Assert::IsTrue(r.presented, (std::wstring(name) + L": frames presented\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: CRC-validated"), (std::wstring(name) + L": the DV lock before the loss window\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision transition: presenting black"), (std::wstring(name) + L": black on DM loss\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision transition: trusted DV picture restored"), (std::wstring(name) + L": picture restored\n" + r.Tail()).c_str());
 				Assert::IsFalse(r.Logged("Alpha conversion failed"), (std::wstring(name) + L": no conversion failure\n" + r.Tail()).c_str());
 				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), (std::wstring(name) + L": no unrecoverable picture\n" + r.Tail()).c_str());
+				// PKG-INA1 T3 (no silent fallbacks): while the picture is black for the lost header / DM, the row is
+				// listed by the renderer's per-frame call site (PlanOutputs), on one heading line, inside the episode;
+				// it is released by the end of the run. This is the only check that PlanOutputs runs on black frames.
+				const RunResult::DvBlackEpisode episode = r.LastDvBlackEpisode();
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": black episode lines " + std::to_string(episode.begin) +
+					".." + std::to_string(episode.black) + ".." + std::to_string(episode.restore) + ", final '" + r.fallbacksStatus + "'\n").c_str());
+				Assert::IsTrue(episode.found, (std::wstring(name) + L": a black episode with its restore\n" + r.Tail()).c_str());
+				Assert::IsTrue(episode.listed,
+					(std::wstring(name) + L": \"Dolby Vision metadata\" listed under Fallbacks engaged while black\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("Fallbacks engaged") != std::string::npos,
+					(std::wstring(name) + L": the final status was read\n" + r.Tail()).c_str());
+				const std::wstring finalStatus(r.fallbacksStatus.begin(), r.fallbacksStatus.end());
+				Assert::IsTrue(r.fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
+					(std::wstring(name) + L": released after the restore: " + finalStatus).c_str());
+			}
+			// PKG-INA1 T3 negative control: the clean still-picture runs end with nothing listed for the DM.
+			for (const RunResult* clean : { &off, &on })
+			{
+				const std::wstring cleanStatus(clean->fallbacksStatus.begin(), clean->fallbacksStatus.end());
+				Assert::IsTrue(clean->fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
+					(L"clean run: no DM row at the end: " + cleanStatus).c_str());
 			}
 			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessDolbyVision = false;
 			g_harnessDvFrames.clear();
 			g_harnessWidth = savedW;
@@ -4673,11 +4688,6 @@ namespace Tests
 				g_harnessDvFrames.push_back(bytes);
 			}
 			g_harnessDolbyVision = true;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-autotest";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
 			FramePlan stream;
 			stream.rateNumerator = 24000;
@@ -4743,11 +4753,6 @@ namespace Tests
 			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
 			g_harnessDvFrames = { bytes };
 			g_harnessDolbyVision = true;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-autotest";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan still;
 			still.rateNumerator = 24000;
 			still.captureAtSeconds = 2.5;
@@ -4828,7 +4833,6 @@ namespace Tests
 			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
 			g_harnessDvFrames = { bytes };
 			g_harnessDolbyVision = true;
-			const ScratchCaptureFolder shots(L"vp-dv-fidelity-defaults");
 			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			auto shaderDirForDll = [](const std::string& dllPath) -> std::string
 			{
@@ -4981,11 +4985,6 @@ namespace Tests
 			const VideoFrameEncoding replayEncoding = seg.ReplayEncoding(true);
 			g_harnessDolbyVision = true;
 			CreateDirectoryA(out.c_str(), nullptr);
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-render";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			size_t rendered = 0;
 			for (size_t j = 0; j < seg.frames.size(); j += static_cast<size_t>(every))
 			{
@@ -5245,8 +5244,6 @@ namespace Tests
 				return;
 			if (!RequireHardwareOrSkip("DvSynthGpuRendersJobs")) return;
 			CreateDirectoryA(out.c_str(), nullptr);
-			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			// The shaders beside the test DLL (dv_trims' DV trims.glsl), as beside VP's exe.
 			{
 				const std::string here = Here();
@@ -5415,8 +5412,6 @@ namespace Tests
 				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
 				return;
 			if (!RequireHardwareOrSkip(testName)) return;
-			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth-cuts");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string settings = std::string("[vprenderer.Default]\n") + (faithful ? DvSynthFaithfulSettings() : "dithering: off\n") +
 				"tone_mapping: spline\npeak_detection: off\nsdr_target_nits: 100\ncontrast_recovery: 0\n" + DvSynthEnv("VP_TEST_DV_SYNTH_EXTRA");
 			auto checkFaithful = [faithful](const RunResult& r, const std::string& what)
@@ -5628,7 +5623,8 @@ namespace Tests
 				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name).c_str());
 				Assert::IsTrue(r.Logged("EOS boundary; allowing SDR RGB passthrough"), (HarnessWide(name) + L": EOS -> SDR\n" + r.Tail()).c_str());
 				// Owner rule (no silent fallbacks): the DM loss is listed while it lasts and released after.
-				Assert::IsTrue(r.Logged("Fallbacks engaged: ") && r.Logged("Dolby Vision metadata"),
+				// PKG-INA1: the same heading line names the row (two separate lines proved nothing).
+				Assert::IsTrue(r.LoggedOnOneLine("Fallbacks engaged: ", "Dolby Vision metadata ("),
 					(HarnessWide(name) + L": the DM loss under Fallbacks engaged\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
 					HarnessWide(std::string(name) + ": released after recovery: " + r.fallbacksStatus).c_str());
@@ -6144,11 +6140,6 @@ namespace Tests
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"NearBlackTimelineVsPlainProbe", LoadClipV210("tos_1920x800_24p", 48, clip, error), error))
 				return;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-near-black";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			g_harnessWindowWidth = 1920;
 			g_harnessWindowHeight = 1080;
 			g_harnessDvFrames = { clip[clip.size() / 2] };
@@ -6220,7 +6211,6 @@ namespace Tests
 				Logger::WriteMessage(("   plain: " + drawDebugOf(json) + "\n").c_str());
 			Logger::WriteMessage(("== near-black probe [" + profile + " | " + defaults + "]: timeline pictures differing from the plain draw (pixels): " +
 				counts + "\n").c_str());
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			Assert::IsFalse(plain.empty() || timeline.empty(), L"captures");
 			Assert::IsTrue(pw == 1920 && ph == 1080, L"reference capture must be 1920x1080");
 			Assert::IsTrue(worst != static_cast<size_t>(-1), L"every timeline capture must match reference dimensions");
@@ -6592,6 +6582,24 @@ namespace Tests
 				const long long hidden = field("hidden-copies");
 				const long long gpuHidden = field("gpu-hidden-copies");
 				const long long rulesMatched = field("gpu-rules-matched");
+				// P-TOOLS Item 3: the replay row carries the summary's private-rule and not-instrumented counts and the
+				// logged not-instrumented unit names, so tools/check_ldet_replay.py judges them on replay rows too.
+				const long long privateRulesMatched = field("gpu-private-rules-matched");
+				const long long notInstrumented = field("not-instrumented");
+				std::string notInstrumentedUnits;
+				long long notInstrumentedLines = 0;
+				const std::string notInstrumentedKey = "Compute-once not-instrumented ";
+				for (size_t i = from; i < r.log.size(); ++i)
+				{
+					const size_t at = r.log[i].find(notInstrumentedKey);
+					if (at == std::string::npos)
+						continue;
+					const size_t unitAt = at + notInstrumentedKey.size();
+					const size_t unitEnd = r.log[i].find_first_of(" :", unitAt);
+					const std::string unit = r.log[i].substr(unitAt, unitEnd == std::string::npos ? std::string::npos : unitEnd - unitAt);
+					notInstrumentedUnits += (notInstrumentedUnits.empty() ? "" : ",") + unit;
+					++notInstrumentedLines;
+				}
 
 				const std::string expect = RealClip::Env("VP_COMPUTE_ONCE_EXPECT").empty()
 					? std::string(c.expectUnits) : RealClip::Env("VP_COMPUTE_ONCE_EXPECT");
@@ -6632,6 +6640,9 @@ namespace Tests
 					+ " hidden-copies=" + std::to_string(hidden)
 					+ " gpu-hidden-copies=" + std::to_string(gpuHidden)
 					+ " gpu-rules-matched=" + std::to_string(rulesMatched)
+					+ " gpu-private-rules-matched=" + std::to_string(privateRulesMatched)
+					+ " not-instrumented=" + std::to_string(notInstrumented)
+					+ " not-instrumented-units=" + (notInstrumentedUnits.empty() ? std::string("none") : notInstrumentedUnits)
 					+ " expected=" + (checkedList.empty() ? std::string("none") : checkedList)
 					+ " missing=" + (missing.empty() ? std::string("none") : missing) + "\n").c_str());
 
@@ -6648,6 +6659,9 @@ namespace Tests
 				Assert::AreEqual(0LL, gaps, (wTag + L"Compute-once gaps must be 0").c_str());
 				Assert::AreEqual(0LL, hidden, (wTag + L"CPU hidden-copies must be 0").c_str());
 				Assert::AreEqual(0LL, gpuHidden, (wTag + L"GPU hidden-copies must be 0").c_str());
+				Assert::AreEqual(0LL, privateRulesMatched, (wTag + L"GPU private-copy rules matched must be 0").c_str());
+				Assert::AreEqual(notInstrumentedLines, notInstrumented,
+					(wTag + L"summary not-instrumented count must equal the logged not-instrumented lines").c_str());
 			}
 			computeOnceEnv.Clear();
 			if (executed == 0)
@@ -6682,7 +6696,6 @@ namespace Tests
 			GetTempPathW(MAX_PATH, tempPath);
 			const std::wstring shots = std::wstring(tempPath) + L"vp-b3-acceptance";
 			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			g_harnessWindowWidth = 1920;
 			g_harnessWindowHeight = 1080;
 			const std::string stages = "source_resolution: 720\ndeband_vp: on\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
@@ -6824,7 +6837,6 @@ namespace Tests
 				}
 			}
 			g_harnessDvFrames.clear();
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
 		}
 
@@ -7268,8 +7280,6 @@ namespace Tests
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
 			g_harnessBarRows = 276;
-			const std::wstring shots = HarnessTempFolder(L"vp-gate-verify-crop");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			auto firstNumber = [](const RunResult& r, const std::string& marker, const char* need) -> long long {
@@ -7762,8 +7772,6 @@ namespace Tests
 			// interpolation: auto are identical.
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("InterpolationOffIsPixelIdenticalAtAWholeRatio")) return;
-			const std::wstring shots = HarnessTempFolder(L"vp-interpolation-off");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan = RatePlan(HarnessMonitorHz());
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -7805,8 +7813,6 @@ namespace Tests
 			for (int y = 0; y < h; ++y)
 				for (int x = 0; x < w; ++x)
 					g_harnessLumaPicture[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(codes[(std::min)(3, x * 4 / w)]);
-			const std::wstring shots = HarnessTempFolder(L"vp-btb-wtw");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
@@ -8873,11 +8879,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-vector-demand-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -8893,7 +8894,6 @@ namespace Tests
 			// No vector consumer in either run (the debander off): demand off and on are the same picture.
 			const std::string demandOff = hashOf("vector_demand: off\ndeband_vp: off\ndetail_pulse_stabilise: off\nlow_bitrate_handling: off\n", L"vector_demand off");
 			const std::string demandOn = hashOf("vector_demand: on\ndeband_vp: off\ndetail_pulse_stabilise: off\nlow_bitrate_handling: off\n", L"vector_demand on, no consumer");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 			Assert::AreEqual(demandOff, demandOn, L"vector_demand off is pixel-identical to a default run with no vector consumer");
@@ -8963,6 +8963,697 @@ namespace Tests
 			Assert::IsTrue(sourceNamedWithout, (L"the source consumers are named as without vectors under smooth motion (no starter)\n" + r.Tail()).c_str());
 			Assert::IsTrue(r.Logged("output dither without vectors") || r.fallbacksStatus.find("output dither") != std::string::npos,
 				(L"output dither is named as without vectors\n" + r.Tail() + HarnessWide(r.fallbacksStatus)).c_str());
+		}
+
+		// ---- PKG-INA2 (D:\codex\vp-handover\p3-audit\ina2-spec.md s6, red team): r210 full range, the source range
+		// override row, in-flight raw RGB after a GPU-unpack failure. GPU (hardware, under the opt-p3 lock); all VP stages
+		// that read the matcher luma or add temporal noise are off (Ina2Quiet), so two runs differ only by their upload.
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2R210FullRangeMatchesR10bThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2R210FullRangeMatchesR10bThroughTheRenderer)
+		{
+			// A3 (IN-A-02): the same RGB codes as r210 and as R10b, native_rgb_ingest on, source_range full. A full-range
+			// 10-bit code means the same level in both formats, so the presented codes must match within 1 code.
+			// RED on c9a7edae8: r210 is remapped to 16-bit limited and only relabelled full (black lifted, white ~2.2 % low).
+			// Control 1: under auto the two differ (nominal 64-960 against 64-940), so the comparison sees a difference.
+			// Control 2: r210 limited presents exactly r210 auto (no change).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2R210FullRangeMatchesR10bThroughTheRenderer")) return;
+			auto present = [&](VideoFrameEncoding e, const char* range) -> std::vector<int>
+			{
+				const std::string name = Ina2EncodingName(e) + " " + range;
+				g_harnessDvFrames = { Ina2CodePicture(e) };
+				const RunResult r = Ina2StillRun(e, std::string("native_rgb_ingest: on\nsource_range: ") + range + "\n" + Ina2Quiet());
+				Assert::IsTrue(r.presented, HarnessWide(name + ": frames presented\n").c_str());
+				Assert::IsTrue(r.Logged("Native RGB ingest: " + Ina2EncodingName(e) + " unpacked on the GPU"),
+					(HarnessWide(name + ": the GPU unpack ran\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Native RGB ingest: the GPU unpack failed"), (HarnessWide(name + ": no fallback\n") + r.Tail()).c_str());
+				int w = 0, h = 0;
+				const std::vector<int> codes = LoadCaptureCodesExact(r.captureMetadata, w, h);
+				Assert::IsFalse(codes.empty(), (HarnessWide(name + ": capture read\n") + r.Tail()).c_str());
+				return codes;
+			};
+			const std::vector<int> r210Full = present(VideoFrameEncoding::R210, "full");
+			const std::vector<int> r10bFull = present(VideoFrameEncoding::R10b, "full");
+			const std::vector<int> r210Auto = present(VideoFrameEncoding::R210, "auto");
+			const std::vector<int> r10bAuto = present(VideoFrameEncoding::R10b, "auto");
+			const std::vector<int> r210Limited = present(VideoFrameEncoding::R210, "limited");
+			// Non-trivial picture: the bands span black to white, so the output spans at least half a limited range.
+			const auto span = std::minmax_element(r10bFull.begin(), r10bFull.end());
+			Assert::IsTrue(*span.second - *span.first >= 438, L"the code picture reached the output (span < 438 codes)");
+			const int autoDiff = Ina2MaxCodeDiff(r210Auto, r10bAuto);
+			Logger::WriteMessage(("INA2 A3: auto r210 vs R10b max diff " + std::to_string(autoDiff) + "\n").c_str());
+			Assert::IsTrue(autoDiff > 1, L"control 1: under auto r210 and R10b differ by more than the tolerance");
+			Assert::AreEqual(0, Ina2MaxCodeDiff(r210Auto, r210Limited), L"control 2: r210 limited presents exactly r210 auto");
+			const int fullDiff = Ina2MaxCodeDiff(r210Full, r10bFull);
+			Logger::WriteMessage(("INA2 A3: full r210 vs R10b max diff " + std::to_string(fullDiff) + "\n").c_str());
+			Assert::IsTrue(fullDiff >= 0 && fullDiff <= 1, HarnessWide("r210 full must present the R10b full codes within 1 code; max diff " +
+				std::to_string(fullDiff)).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath)
+		{
+			// B2 (IN-A-03): r210 with native_rgb_ingest off and source_range full / limited, and R12B with full: the
+			// override is not applied on the CPU conversion, so "source range override" is listed (RED on c9a7edae8:
+			// log-only). The picture is unchanged: full and limited present exactly the auto codes. Then the Original
+			// pathway with the same settings lists nothing of it (no leak from the VP-V runs before it).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath")) return;
+			const std::string id = "source range override";
+			auto run = [&](VideoFrameEncoding e, const std::string& settings, const std::string& name) -> RunResult
+			{
+				g_harnessDvFrames.clear();
+				if (e == VideoFrameEncoding::R210) g_harnessDvFrames = { Ina2CodePicture(e) };
+				RunResult r = Ina2StillRun(e, settings);
+				Logger::WriteMessage(("INA2 B2 " + name + ": " + r.fallbacksStatus + "\n").c_str());
+				Assert::IsTrue(r.presented, (HarnessWide(name + ": frames presented\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Native RGB ingest:"), (HarnessWide(name + ": the CPU conversion ran\n") + r.Tail()).c_str());
+				Assert::IsFalse(CaptureHash(r).empty(), (HarnessWide(name + ": capture hash written\n") + r.Tail()).c_str());
+				return r;
+			};
+			const std::string off = "native_rgb_ingest: off\n";
+			const RunResult autoRun = run(VideoFrameEncoding::R210, off + "source_range: auto\n" + Ina2Quiet(), "r210 auto");
+			Assert::IsTrue(autoRun.fallbacksStatus.find(id) == std::string::npos,
+				HarnessWide("control: auto lists no override: " + autoRun.fallbacksStatus).c_str());
+			for (const char* range : { "full", "limited" })
+			{
+				const std::string name = std::string("r210 ") + range;
+				const RunResult r = run(VideoFrameEncoding::R210, off + "source_range: " + range + "\n" + Ina2Quiet(), name);
+				Assert::IsTrue(r.fallbacksStatus.find(id) != std::string::npos, HarnessWide(name + ": listed: " + r.fallbacksStatus).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find(std::string("source_range ") + range + " is not applied") != std::string::npos,
+					HarnessWide(name + ": the reason names the setting: " + r.fallbacksStatus).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("turn native_rgb_ingest on") != std::string::npos,
+					HarnessWide(name + ": the remedy: " + r.fallbacksStatus).c_str());
+				Assert::AreEqual(CaptureHash(autoRun), CaptureHash(r), HarnessWide(name + ": no picture change against auto").c_str());
+			}
+			{
+				const RunResult r = run(VideoFrameEncoding::R12B, off + "source_range: full\n" + Ina2Quiet(), "R12B full");
+				Assert::IsTrue(r.fallbacksStatus.find(id) != std::string::npos && r.fallbacksStatus.find("R12B") != std::string::npos,
+					HarnessWide("R12B full: listed with its format: " + r.fallbacksStatus).c_str());
+			}
+			{
+				const RunResult r = run(VideoFrameEncoding::R210, off + "source_range: full\n" + Ina2Quiet() +
+					"[vpv]\npipeline_original_pathway: on\n", "Original r210 full");
+				Assert::IsTrue(r.fallbacksStatus.find(id) == std::string::npos,
+					HarnessWide("Original pathway: no override row (and none leaked): " + r.fallbacksStatus).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2SourceRangeOverrideIsNotListedElsewhere)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2SourceRangeOverrideIsNotListedElsewhere)
+		{
+			// B3 (IN-A-03 negative controls): no "source range override" for source_range auto, the GPU unpack with full
+			// (honoured there), V210 and P010 with full, Bill's native BGRA upload with full, the Dolby Vision tunnel with
+			// full, and the Original pathway. Each leg proves its route ran. Last, the positive on the same detector
+			// (r210, ingest off, full) so this test can see the row at all (RED on c9a7edae8 at that last leg only).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsNotListedElsewhere")) return;
+			const std::string id = "source range override";
+			std::string failures;
+			auto leg = [&](VideoFrameEncoding e, const std::string& settings, const std::string& name, const std::string& mustLog)
+			{
+				const RunResult r = Run(e, "standard", 2.5, true, settings);
+				Logger::WriteMessage(("INA2 B3 " + name + ": " + r.fallbacksStatus + "\n").c_str());
+				if (!r.presented) failures += name + ": not presented; ";
+				if (!mustLog.empty() && !r.Logged(mustLog)) failures += name + ": its route did not run (" + mustLog + "); ";
+				if (r.fallbacksStatus.find(id) != std::string::npos) failures += name + ": listed: " + r.fallbacksStatus + "; ";
+				return r;
+			};
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+			leg(VideoFrameEncoding::R210, "native_rgb_ingest: off\nsource_range: auto\n" + Ina2Quiet(), "r210 off auto", "");
+			leg(VideoFrameEncoding::R210, "native_rgb_ingest: on\nsource_range: full\n" + Ina2Quiet(), "r210 on full",
+				"Native RGB ingest: r210 unpacked on the GPU");
+			leg(VideoFrameEncoding::R210, "native_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet() + "[vpv]\npipeline_original_pathway: on\n",
+				"Original r210 full", "");
+			g_harnessDvFrames.clear();
+			leg(VideoFrameEncoding::V210, "source_range: full\n" + Ina2Quiet(), "V210 full", "");
+			leg(VideoFrameEncoding::P010, "source_range: full\n" + Ina2Quiet(), "P010 full", "");
+			leg(VideoFrameEncoding::BGRA_8BIT, "native_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet(), "BGRA off full (Bill's native)",
+				"ingress=Native BGRA -> RGB");
+			{
+				// The Dolby Vision tunnel (the CPU unpack): r210 words that carry the tunnel, source_range full.
+				Tests::DvSender::SenderPicture picture(false, g_harnessWidth, g_harnessHeight);
+				for (size_t i = 0; i < picture.intensity.size(); ++i)
+				{
+					const size_t x = i % static_cast<size_t>(g_harnessWidth), y = i / static_cast<size_t>(g_harnessWidth);
+					picture.intensity[i] = static_cast<uint16_t>(256 + (x * 3000) / static_cast<size_t>(g_harnessWidth) + (y & 63));
+					picture.chroma[i] = static_cast<uint16_t>(2048 + ((x / 8 + y / 8) & 255) - 128);
+					picture.Pack(i);
+				}
+				picture.Embed(Tests::DvSender::Packetize(Tests::DvSender::DmBody()));
+				g_harnessDolbyVision = true;
+				g_harnessDvFrames = { picture.input };
+				leg(VideoFrameEncoding::R210, "dv_tunnel_gpu_unpack: off\nnative_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet(),
+					"DV tunnel full", "Dolby Vision RGB tunnel: CRC-validated");
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+			}
+			Assert::IsTrue(failures.empty(), HarnessWide("negative controls: " + failures).c_str());
+			// The detector itself: the same id is found where the row belongs.
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+			const RunResult positive = Run(VideoFrameEncoding::R210, "standard", 2.5, true,
+				"native_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet());
+			Assert::IsTrue(positive.presented && positive.fallbacksStatus.find(id) != std::string::npos,
+				HarnessWide("positive on the same detector (r210, ingest off, full): " + positive.fallbacksStatus).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2SourceRangeOverrideIsListedAfterTheGpuUnpackSessionFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2SourceRangeOverrideIsListedAfterTheGpuUnpackSessionFallback)
+		{
+			// B4 (IN-A-03 after a session fallback): VP_TEST_RGB_UNPACK_FAIL=1, r210, native_rgb_ingest on, full. Both
+			// "native RGB GPU unpack" and "source range override" are listed, the latter with the GPU-failure suffix.
+			// Control first, the same configuration without the hook: neither row (the override is honoured on the GPU).
+			// RED on c9a7edae8 (no hook: no fallback) and on c9a7 + C0 (no row); GREEN with B and C.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsListedAfterTheGpuUnpackSessionFallback")) return;
+			const std::string settings = "native_rgb_ingest: on\nsource_range: full\n" + Ina2Quiet();
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+			{
+				const RunResult control = Run(VideoFrameEncoding::R210, "standard", 2.5, true, settings);
+				Assert::IsTrue(control.presented && control.Logged("Native RGB ingest: r210 unpacked on the GPU"),
+					(L"control: the GPU unpack ran\n" + control.Tail()).c_str());
+				Assert::IsTrue(control.fallbacksStatus.find("source range override") == std::string::npos &&
+					control.fallbacksStatus.find("native RGB GPU unpack") == std::string::npos,
+					HarnessWide("control: nothing listed: " + control.fallbacksStatus).c_str());
+			}
+			const std::wstring one = L"1";
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+			const RunResult r = Run(VideoFrameEncoding::R210, "standard", 2.5, true, settings);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+			Logger::WriteMessage(("INA2 B4: " + r.fallbacksStatus + "\n").c_str());
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("Native RGB ingest: the GPU unpack failed"), (L"the forced failure ran\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("native RGB GPU unpack") != std::string::npos,
+				HarnessWide("the session fallback is listed: " + r.fallbacksStatus).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("source range override") != std::string::npos,
+				HarnessWide("the override row is listed: " + r.fallbacksStatus).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("the GPU unpack failed this session") != std::string::npos,
+				HarnessWide("the row says why: " + r.fallbacksStatus).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure)
+		{
+			// C1 / C2 / C3 (IN-A-04): VP_TEST_RGB_UNPACK_FAIL=1 with native_rgb_ingest on. The frames already queued as
+			// raw RGB when the GPU unpack fails are converted (r210: the CPU formatter; BGRA: Bill's native upload), not
+			// dropped: zero "aborting frame upload" lines, the session row engaged, and the presented picture equals the
+			// native_rgb_ingest off run exactly. C3: without the variable the GPU route runs (a different ingress than
+			// the CPU route, no failure). RED on c9a7edae8 (no hook) and on c9a7 + C0 (aborts); GREEN with C.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure")) return;
+			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
+			const std::wstring one = L"1";
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R210, VideoFrameEncoding::BGRA_8BIT })
+			{
+				const std::string name = Ina2EncodingName(e);
+				g_harnessDvFrames = { Ina2CodePicture(e) };
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const RunResult control = Ina2StillRun(e, "native_rgb_ingest: off\n" + Ina2Quiet());
+				const RunResult gpu = Ina2StillRun(e, "native_rgb_ingest: on\n" + Ina2Quiet());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+				const RunResult forced = Ina2StillRun(e, "native_rgb_ingest: on\n" + Ina2Quiet());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const std::string controlIngress = Ina2SidecarField(control, "ingress");
+				const std::string gpuIngress = Ina2SidecarField(gpu, "ingress"), forcedIngress = Ina2SidecarField(forced, "ingress");
+				Logger::WriteMessage(("INA2 C " + name + ": aborts " + std::to_string(Ina2CountLogged(forced, abortLine)) + ", ingress off '" +
+					controlIngress + "' gpu '" + gpuIngress + "' forced '" + forcedIngress + "'; " + forced.fallbacksStatus + "\n").c_str());
+				// The control (CPU / Bill's route) and C3 (the GPU route, no variable).
+				Assert::IsTrue(control.presented && !control.Logged("Native RGB ingest:"), HarnessWide(name + " off: the CPU / native route").c_str());
+				Assert::IsTrue(gpu.presented && gpu.Logged("Native RGB ingest: " + name + " unpacked on the GPU"),
+					(HarnessWide(name + " C3: the GPU route ran\n") + gpu.Tail()).c_str());
+				Assert::IsFalse(gpu.Logged("Native RGB ingest: the GPU unpack failed"), HarnessWide(name + " C3: no failure").c_str());
+				Assert::IsTrue(!gpuIngress.empty() && !controlIngress.empty() && gpuIngress != controlIngress,
+					HarnessWide(name + " C3: the GPU route's ingress is not the CPU route's").c_str());
+				// The forced failure.
+				Assert::IsTrue(forced.presented, (HarnessWide(name + " forced: frames presented\n") + forced.Tail()).c_str());
+				Assert::IsTrue(forced.Logged("Native RGB ingest: the GPU unpack failed"),
+					(HarnessWide(name + " forced: the hook made the unpack fail\n") + forced.Tail()).c_str());
+				Assert::IsTrue(forced.fallbacksStatus.find("native RGB GPU unpack") != std::string::npos,
+					HarnessWide(name + " forced: the session row: " + forced.fallbacksStatus).c_str());
+				Assert::AreEqual(0, Ina2CountLogged(forced, abortLine),
+					(HarnessWide(name + " forced: in-flight raw frames converted, none aborted\n") + forced.Tail()).c_str());
+				Assert::AreEqual(0, Ina2CountLogged(control, abortLine), HarnessWide(name + " off: no aborts").c_str());
+				Assert::AreEqual(controlIngress, forcedIngress, HarnessWide(name + " forced: the session route is the off route").c_str());
+				int cw = 0, ch = 0, fw = 0, fh = 0;
+				const std::vector<int> want = LoadCaptureCodesExact(control.captureMetadata, cw, ch);
+				const std::vector<int> got = LoadCaptureCodesExact(forced.captureMetadata, fw, fh);
+				Assert::IsFalse(want.empty() || got.empty(), HarnessWide(name + ": both captures read").c_str());
+				Assert::AreEqual(0, Ina2MaxCodeDiff(want, got), HarnessWide(name + " forced: the picture equals the off run's").c_str());
+			}
+		}
+
+		// ---- X5 = B-FC2 reopened (red team): a failed CPU conversion of an in-flight native RGB frame after the GPU unpack
+		// session fallback is listed under its own id "native RGB CPU conversion", released by the next good conversion, and
+		// never overwrites the GPU session row "native RGB GPU unpack".
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow)
+		{
+			// The INA2 C1-C3 setup: r210 still picture, native_rgb_ingest on, VP_TEST_RGB_UNPACK_FAIL=1. The first draw's GPU
+			// unpack fails (FinishSession engages the session row), new frames take Bill's CPU route (ChooseRoute sees
+			// rgbGpuFailed), and every frame already converted as raw RGB, the failing one included, reaches
+			// ImplState::UnpackRgbOnCpu through RgbCpuFallbackUpload. Those frames were all converted before the first draw,
+			// so their count K is the largest "Capture raw route: up to K capture buffers held" logged before the GPU failure
+			// line (nothing is released before the first draw). The seam fails the first N calls that reach the formatter;
+			// N = 1 (the smallest the contract allows) leaves K - 1 later calls to succeed, so K >= 2 is a precondition.
+			// For VP_TEST_RGB_CPU_FAIL=throw:1 and =false:1: a "Fallbacks engaged: " line names "native RGB CPU conversion (";
+			// a later heading of the same registry (it still names the GPU row) no longer does, nor does the final status;
+			// every heading naming the GPU row carries the control's session reason; exactly N frames are aborted.
+			// Negative control (run first): the same run without VP_TEST_RGB_CPU_FAIL never names the CPU-conversion row.
+			// RED at e439a276e: the seam is absent, so the variable is inert and no "native RGB CPU conversion" row is ever
+			// engaged (the throw exit only logs, the false exit is silent). The c5c045cf0 variant (no seam either) engaged the
+			// GPU id from the catch, which the session-reason check below rejects.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow")) return;
+			const std::string cpuId = "native RGB CPU conversion", gpuId = "native RGB GPU unpack";
+			const std::string heading = "Fallbacks engaged: ", gpuFailed = "Native RGB ingest: the GPU unpack failed";
+			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
+			const std::string settings = "native_rgb_ingest: on\n" + Ina2Quiet();
+			const std::wstring one = L"1";
+			const int failures = 1;
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+
+			SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", nullptr);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+			const RunResult control = Ina2StillRun(VideoFrameEncoding::R210, settings);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+			const int inFlight = X5RawFramesHeldBefore(control, gpuFailed);
+			const std::string sessionReason = X5ReasonOf(control.fallbacksStatus, gpuId);
+			Logger::WriteMessage(("X5 control: K " + std::to_string(inFlight) + "; " + control.fallbacksStatus + "\n").c_str());
+			Assert::IsTrue(control.presented && control.Logged(gpuFailed), (L"control: the forced GPU failure ran\n" + control.Tail()).c_str());
+			Assert::IsFalse(control.Logged(cpuId), (L"control: the CPU-conversion row never appears\n" + control.Tail()).c_str());
+			Assert::IsTrue(control.fallbacksStatus.find(cpuId) == std::string::npos,
+				HarnessWide("control: not in the final status: " + control.fallbacksStatus).c_str());
+			Assert::AreEqual(0, Ina2CountLogged(control, abortLine), (L"control: no frame aborted\n" + control.Tail()).c_str());
+			Assert::IsFalse(sessionReason.empty(), HarnessWide("control: the GPU session row: " + control.fallbacksStatus).c_str());
+			Assert::IsTrue(inFlight >= failures + 1, HarnessWide("precondition: K = " + std::to_string(inFlight) +
+				" raw frames reach the CPU conversion; N + 1 = " + std::to_string(failures + 1) + " are needed").c_str());
+
+			for (const std::string mode : { "throw", "false" })
+			{
+				const std::string spec = mode + ":" + std::to_string(failures);
+				const std::wstring value(spec.begin(), spec.end());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+				SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", &value);
+				const RunResult r = Ina2StillRun(VideoFrameEncoding::R210, settings);
+				SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", nullptr);
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const std::string name = "X5 " + spec;
+				Logger::WriteMessage((name + ": aborts " + std::to_string(Ina2CountLogged(r, abortLine)) + "; " + r.fallbacksStatus + "\n").c_str());
+				Assert::IsTrue(r.presented && r.Logged(gpuFailed), (HarnessWide(name + ": the forced GPU failure ran\n") + r.Tail()).c_str());
+				size_t engaged = r.log.size();
+				for (size_t i = 0; i < r.log.size(); ++i)
+				{
+					if (r.log[i].find(heading) == std::string::npos || r.log[i].find(cpuId + " (") == std::string::npos)
+						continue;
+					engaged = i;
+					break;
+				}
+				Assert::IsTrue(engaged < r.log.size(), (HarnessWide(name + ": a heading names " + cpuId + " (\n") + r.Tail()).c_str());
+				bool released = false;
+				for (size_t i = engaged + 1; i < r.log.size(); ++i)
+				{
+					const std::string& line = r.log[i];
+					const bool sameRegistry = line.find(heading) != std::string::npos && line.find(gpuId + " (") != std::string::npos;
+					released = released || (sameRegistry && line.find(cpuId) == std::string::npos);
+				}
+				Assert::IsTrue(released, (HarnessWide(name + ": a later heading no longer names the row\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find(cpuId) == std::string::npos,
+					HarnessWide(name + ": released in the final status: " + r.fallbacksStatus).c_str());
+				for (const std::string& line : r.log)
+				{
+					if (line.find(heading) == std::string::npos || line.find(gpuId + " (") == std::string::npos)
+						continue;
+					Assert::AreEqual(sessionReason, X5ReasonOf(line, gpuId), HarnessWide(name + ": the GPU row keeps its reason: " + line).c_str());
+				}
+				Assert::AreEqual(sessionReason, X5ReasonOf(r.fallbacksStatus, gpuId),
+					HarnessWide(name + ": the final GPU row: " + r.fallbacksStatus).c_str());
+				Assert::AreEqual(failures, Ina2CountLogged(r, abortLine), (HarnessWide(name + ": only the forced frames dropped\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name + ": no unrecoverable picture").c_str());
+			}
+		}
+
+		// ---- X1 / A-1 (red team): Bill's SourceUploadBatch::Restore hands VP-V's GPU-unpacked RGB texture to a repeated
+		// temporal output; that output must still be described by the kernel's repr (GpuRgbUnpack::Repr), not Bill's.
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(A1RepeatedTemporalOutputKeepsTheKernelRgbRepr)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A1RepeatedTemporalOutputKeepsTheKernelRgbRepr)
+		{
+			// libplacebo smooth motion with the source at 0.4 x the display rate (2.5 outputs per source frame; 24p into 60 Hz
+			// on a 60 Hz panel): Bill's output loop draws each source frame more than once, and every draw after the first is a
+			// repeatedTemporalOutput whose planes SourceUploadBatch::Restore brings back (TryUploadRawOrDv is not called).
+			// A capture is asked for at every draw of a 1 s window, so draws of both kinds are captured; each sidecar records the
+			// repr of that draw's own source image (CaptureRenderedOutput's sourceImage = RenderLocked's image).
+			// RED at 7f7640ac0: FinishUploadedImageRepr re-applies the kernel repr only when this draw uploaded
+			// (drawUploadAttempted && drawUploadedRgbRaw, both reset for every draw in AnalyzeScene), so a restored draw keeps
+			// Bill's lines for nativeRgbUpload (sample and colour depth 10, shift 0, levels from the default AlphaNativeRgbLayout =
+			// FULL). r210: the kernel wrote 16-bit limited (depth 16/16, shift 0, LIMITED); R12B: 12 bits in 16 (shift 4).
+			// Negative control: native_rgb_ingest off (Bill's CPU formatter, two planes, repr rebuilt every draw from the
+			// formatter contract): the restored draws report the same repr as the uploaded ones, at the tip too.
+			// The presented codes of all captures of the still picture agree within 1 code (frame mixing of identical frames
+			// differs only by float rounding). Bill's temporal history keeps the first draw's frame, so this part holds at the
+			// tip as well: it guards the fix (the repeat must not present differently), the repr check is what is red.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("A1RepeatedTemporalOutputKeepsTheKernelRgbRepr")) return;
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R210, VideoFrameEncoding::R12B })
+			{
+				const std::string name = e == VideoFrameEncoding::R210 ? "r210" : "R12B";
+				// r210: the INA2 code picture (limited-range codes, below black and above white too); R12B: the harness picture.
+				g_harnessDvFrames.clear();
+				if (e == VideoFrameEncoding::R210)
+					g_harnessDvFrames = { Ina2CodePicture(e) };
+				const A1RepeatRun control = A1RunRepeats(e, "native_rgb_ingest: off\n", name + " ingest off (control)");
+				A1AssertRepeatsSampled(control);
+				Assert::IsFalse(control.r.Logged("Native RGB ingest: " + name + " unpacked on the GPU"),
+					HarnessWide(control.name + ": the CPU route ran").c_str());
+				for (const A1Capture& c : control.captures)
+				{
+					Assert::IsTrue(A1SameRepr(c, control.captures.front()), HarnessWide(control.name + ": every output reports one repr; " +
+						A1Describe(c) + " vs " + A1Describe(control.captures.front())).c_str());
+				}
+				const A1RepeatRun gpu = A1RunRepeats(e, "native_rgb_ingest: on\n", name + " ingest on");
+				A1AssertRepeatsSampled(gpu);
+				Assert::IsTrue(gpu.r.Logged("Native RGB ingest: " + name + " unpacked on the GPU"),
+					(HarnessWide(gpu.name + ": the GPU unpack ran\n") + gpu.r.Tail()).c_str());
+				Assert::IsFalse(gpu.r.Logged("Native RGB ingest: the GPU unpack failed"), HarnessWide(gpu.name + ": no fallback").c_str());
+				// The expected repr: what SetKernelRgbRepr writes for the kernel's rgba16 texture under source_range auto.
+				const GpuRgbUnpack::TextureRepr kernel = GpuRgbUnpack::Repr(e, GpuRgbUnpack::RangeOverride::Auto);
+				A1Capture want;
+				want.sampleDepth = 16;
+				want.colorDepth = kernel.colorDepth;
+				want.bitShift = kernel.bitShift;
+				want.levels = kernel.full ? "full" : "limited";
+				size_t wrong = 0;
+				std::string firstWrong;
+				for (const A1Capture& c : gpu.captures)
+				{
+					if (A1SameRepr(c, want))
+						continue;
+					if (wrong++ == 0)
+						firstWrong = A1Describe(c);
+				}
+				Logger::WriteMessage(("X1 " + gpu.name + ": " + std::to_string(wrong) + " of " + std::to_string(gpu.captures.size()) +
+					" captures without the kernel repr (" + A1Describe(want) + ")" + (wrong ? "; first: " + firstWrong : "") + "\n").c_str());
+				Assert::IsTrue(wrong == 0, HarnessWide(gpu.name + ": every output, restored repeats included, carries the kernel repr " +
+					A1Describe(want) + "; first wrong: " + firstWrong).c_str());
+				int w0 = 0, h0 = 0;
+				const std::vector<int> first = LoadCaptureCodesExact(gpu.captures.front().json, w0, h0);
+				Assert::IsFalse(first.empty(), HarnessWide(gpu.name + ": first capture read").c_str());
+				for (const A1Capture& c : gpu.captures)
+				{
+					int w = 0, h = 0;
+					const int diff = Ina2MaxCodeDiff(first, LoadCaptureCodesExact(c.json, w, h));
+					Assert::IsTrue(diff >= 0 && diff <= 1, HarnessWide(gpu.name + ": a repeated output presents the first output's codes within 1; " +
+						A1Describe(c) + " max diff " + std::to_string(diff)).c_str());
+				}
+			}
+		}
+
+	private:
+		// X1 helpers: one capture's sidecar facts, and one smooth-motion run with a capture asked for at every draw.
+		struct A1Capture
+		{
+			std::string json;
+			unsigned long long sequence = 0;
+			long long sampleDepth = -1, colorDepth = -1, bitShift = -1;
+			std::string levels;
+		};
+		struct A1RepeatRun
+		{
+			std::string name;
+			RunResult r;
+			std::vector<A1Capture> captures;
+			unsigned long long reusedOutputs = 0;   // Bill's "reused_outputs" (restored uploads), summed over the run's log
+			size_t repeatedCaptures = 0;            // captures of a source frame that an earlier capture already showed
+		};
+
+		static bool A1SameRepr(const A1Capture& a, const A1Capture& b)
+		{
+			return a.sampleDepth == b.sampleDepth && a.colorDepth == b.colorDepth && a.bitShift == b.bitShift && a.levels == b.levels;
+		}
+
+		static std::string A1Describe(const A1Capture& c)
+		{
+			return "source " + std::to_string(c.sequence) + " depth " + std::to_string(c.sampleDepth) + "/" + std::to_string(c.colorDepth) +
+				" shift " + std::to_string(c.bitShift) + " levels " + c.levels;
+		}
+
+		// A number field of a sidecar's text (-1 when missing).
+		static long long A1JsonNumber(const std::string& text, const std::string& field)
+		{
+			const std::string key = "\"" + field + "\": ";
+			const size_t k = text.find(key);
+			return k == std::string::npos ? -1 : std::atoll(text.c_str() + k + key.size());
+		}
+
+		static std::string A1JsonText(const std::string& text, const std::string& field)
+		{
+			const std::string key = "\"" + field + "\": \"";
+			const size_t k = text.find(key);
+			if (k == std::string::npos)
+				return std::string();
+			const size_t end = text.find('"', k + key.size());
+			return end == std::string::npos ? std::string() : text.substr(k + key.size(), end - k - key.size());
+		}
+
+		static A1Capture A1ReadCapture(const std::string& json)
+		{
+			A1Capture c;
+			c.json = json;
+			std::ifstream in(std::wstring(json.begin(), json.end()));
+			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			const long long sequence = A1JsonNumber(text, "source_sequence");
+			c.sequence = sequence < 0 ? 0 : static_cast<unsigned long long>(sequence);
+			c.sampleDepth = A1JsonNumber(text, "source_sample_depth");
+			c.colorDepth = A1JsonNumber(text, "source_color_depth");
+			c.bitShift = A1JsonNumber(text, "source_bit_shift");
+			c.levels = A1JsonText(text, "source_levels");
+			return c;
+		}
+
+		// Bill's per-interval "reused_outputs" line is an enhanced-log line: switched on in the loaded renderer DLL for the run.
+		static void A1SetRendererEnhancedLogging(bool on)
+		{
+			const HMODULE dll = GetModuleHandleA("VideoProcessorVPRenderer.dll");
+			const FARPROC proc = dll ? GetProcAddress(dll, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT) : nullptr;
+			if (proc)
+				reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(proc)(on);
+		}
+
+		static A1RepeatRun A1RunRepeats(VideoFrameEncoding e, const std::string& ingest, const std::string& name)
+		{
+			// 0.4 x the display rate: 2.5 outputs per source frame, so most draws are repeats (no fixed rate).
+			const double sourceHz = HarnessMonitorHz() * 0.4;
+			FramePlan plan = RatePlan(sourceHz);
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // a still picture: every output shows the same codes
+			// The window starts where the INA2 still runs capture (start-up and shader compiles done) and lasts 1 s.
+			const double windowStart = 2.5, windowEnd = 3.5;
+			// One tick per source frame; each asks again for 0.6 of a source period, so any draw in the window may take one.
+			const auto pollFor = std::chrono::microseconds(static_cast<int64_t>(0.6e6 / sourceHz));
+			bool enhancedSet = false;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!enhancedSet)
+				{
+					A1SetRendererEnhancedLogging(true);
+					enhancedSet = true;
+				}
+				if (t < windowStart || t >= windowEnd)
+					return;
+				const auto until = std::chrono::steady_clock::now() + pollFor;
+				do
+				{
+					CString status;
+					renderer.RequestRenderedOutputCapture(status);   // refused while one is queued: one capture per draw at most
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				} while (std::chrono::steady_clock::now() < until);
+			};
+			const std::string extra = ingest + Ina2Quiet() + "[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n";
+			A1RepeatRun run;
+			run.name = name;
+			run.r = Run(e, "standard", windowEnd + 1.0, true, extra, false, &plan);
+			A1SetRendererEnhancedLogging(false);
+			std::set<unsigned long long> seen;
+			const std::string reusedKey = "reused_outputs=";
+			for (const std::string& line : run.r.log)
+			{
+				const size_t reused = line.find("Alpha source upload diagnostic:") == std::string::npos ? std::string::npos : line.find(reusedKey);
+				if (reused != std::string::npos)
+					run.reusedOutputs += std::strtoull(line.c_str() + reused + reusedKey.size(), nullptr, 10);
+				const size_t done = line.find("Rendered-output capture complete");
+				const size_t m = done == std::string::npos ? std::string::npos : line.find("metadata=", done);
+				if (m == std::string::npos)
+					continue;
+				const size_t end = line.find(" raw_bytes=", m);
+				const A1Capture c = A1ReadCapture(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+				if (!seen.insert(c.sequence).second)
+					++run.repeatedCaptures;
+				run.captures.push_back(c);
+			}
+			Logger::WriteMessage(("X1 " + name + ": captures " + std::to_string(run.captures.size()) + ", of a source frame already captured " +
+				std::to_string(run.repeatedCaptures) + ", Bill's restored uploads " + std::to_string(run.reusedOutputs) + "\n").c_str());
+			return run;
+		}
+
+		// The premise of every X1 run: smooth motion drew repeats, Bill restored uploads, and repeats were captured.
+		static void A1AssertRepeatsSampled(const A1RepeatRun& run)
+		{
+			Assert::IsTrue(run.r.presented, (HarnessWide(run.name + ": frames presented\n") + run.r.Tail()).c_str());
+			Assert::IsTrue(run.r.Logged("Motion engine: libplacebo smooth motion"),
+				(HarnessWide(run.name + ": smooth motion is the engine\n") + run.r.Tail()).c_str());
+			Assert::IsTrue(run.reusedOutputs > 0, (HarnessWide(run.name + ": Bill's SourceUploadBatch restored uploads (reused_outputs > 0)\n") +
+				run.r.Tail()).c_str());
+			Assert::IsTrue(run.captures.size() >= 2 && run.repeatedCaptures > 0,
+				HarnessWide(run.name + ": a repeated output of a source frame was captured").c_str());
+			for (const A1Capture& c : run.captures)
+			{
+				Assert::IsTrue(c.sampleDepth > 0 && c.colorDepth > 0 && c.bitShift >= 0 && !c.levels.empty(),
+					HarnessWide(run.name + ": sidecar read: " + c.json).c_str());
+			}
+		}
+
+		// PKG-INA2 helpers.
+		static std::string Ina2EncodingName(VideoFrameEncoding e)
+		{
+			return e == VideoFrameEncoding::R210 ? "r210" : e == VideoFrameEncoding::R10b ? "R10b" : e == VideoFrameEncoding::R10l ? "R10l"
+				: e == VideoFrameEncoding::BGRA_8BIT ? "BGRA" : e == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "other";
+		}
+
+		// Every VP stage that reads the matcher luma or varies over time off, so two runs differ only by their upload.
+		static std::string Ina2Quiet()
+		{
+			return std::string("[vprenderer.Default]\n") + DvSynthFaithfulSettings() +
+				"vector_demand: off\noptical_flow: off\nmotion_ahead_frames: 0\n";
+		}
+
+		// A still picture (one frame repeated at 23.976), captured from 2.5 s (asked again until accepted).
+		static RunResult Ina2StillRun(VideoFrameEncoding e, const std::string& extra)
+		{
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.retryRefusedCapture = true;
+			still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			return Run(e, "standard", 3.5, true, extra, false, &still);
+		}
+
+		// The spec's codes as an r210 / R10b / R10l / BGRA picture at the harness size, by the format definitions.
+		// Top half: neutral bands (all channels the band's code); bottom half: the codes rotated across the channels.
+		static std::vector<BYTE> Ina2CodePicture(VideoFrameEncoding e)
+		{
+			static const int codes[9] = { 0, 1, 63, 64, 512, 940, 960, 961, 1023 };
+			const int width = g_harnessWidth, height = g_harnessHeight;
+			VideoStateComPtr state = new VideoState();
+			state->valid = true;
+			state->displayMode = std::make_shared<DisplayMode>(width, height, false, 24000, 1001);
+			state->videoFrameEncoding = e;
+			const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
+			std::vector<BYTE> frame(static_cast<size_t>(state->BytesPerFrame()), 0);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					const int band = x * 9 / width;
+					const bool top = y < height / 2;
+					const uint32_t r = codes[band];
+					const uint32_t g = top ? r : codes[(band + 3) % 9], b = top ? r : codes[(band + 6) % 9];
+					BYTE* p = frame.data() + static_cast<size_t>(y) * rowBytes + 4 * static_cast<size_t>(x);
+					if (e == VideoFrameEncoding::BGRA_8BIT)
+					{
+						p[0] = static_cast<BYTE>(b >> 2);
+						p[1] = static_cast<BYTE>(g >> 2);
+						p[2] = static_cast<BYTE>(r >> 2);
+						p[3] = 255;
+						continue;
+					}
+					const uint32_t w = e == VideoFrameEncoding::R210 ? (r << 20) | (g << 10) | b : (r << 22) | (g << 12) | (b << 2);
+					const bool big = e != VideoFrameEncoding::R10l;
+					for (int k = 0; k < 4; ++k)
+						p[k] = static_cast<BYTE>(w >> (big ? 24 - 8 * k : 8 * k));
+				}
+			return frame;
+		}
+
+		// The largest absolute code difference of two captures; -1 when they are empty or differ in size.
+		static int Ina2MaxCodeDiff(const std::vector<int>& a, const std::vector<int>& b)
+		{
+			if (a.empty() || a.size() != b.size())
+				return -1;
+			int most = 0;
+			for (size_t i = 0; i < a.size(); ++i)
+				most = (std::max)(most, std::abs(a[i] - b[i]));
+			return most;
+		}
+
+		// X5: the largest "Capture raw route: up to <n> capture buffers held at once" logged before the first line holding
+		// `marker` (0: none). Before the first draw no raw frame has been drawn, so it counts the raw frames in flight.
+		static int X5RawFramesHeldBefore(const RunResult& r, const std::string& marker)
+		{
+			const std::string key = "Capture raw route: up to ";
+			int most = 0;
+			for (const std::string& line : r.log)
+			{
+				if (line.find(marker) != std::string::npos)
+					break;
+				const size_t at = line.find(key);
+				if (at != std::string::npos)
+					most = (std::max)(most, std::atoi(line.c_str() + at + key.size()));
+			}
+			return most;
+		}
+
+		// X5: the parenthesised reason of `id` in a "Fallbacks engaged: " heading, nested parentheses kept ("": not named).
+		static std::string X5ReasonOf(const std::string& heading, const std::string& id)
+		{
+			const size_t at = heading.find(id + " (");
+			if (at == std::string::npos)
+				return std::string();
+			const size_t start = at + id.size() + 2;
+			int depth = 1;
+			for (size_t i = start; i < heading.size(); ++i)
+			{
+				depth += heading[i] == '(' ? 1 : heading[i] == ')' ? -1 : 0;
+				if (depth == 0)
+					return heading.substr(start, i - start);
+			}
+			return std::string();
+		}
+
+		static int Ina2CountLogged(const RunResult& r, const std::string& text)
+		{
+			int n = 0;
+			for (const std::string& line : r.log)
+				n += line.find(text) != std::string::npos ? 1 : 0;
+			return n;
+		}
+
+		// A string field of the capture's JSON sidecar ("" when missing).
+		static std::string Ina2SidecarField(const RunResult& r, const std::string& field)
+		{
+			if (r.captureMetadata.empty())
+				return std::string();
+			std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			const std::string key = "\"" + field + "\": \"";
+			const size_t k = text.find(key);
+			if (k == std::string::npos)
+				return std::string();
+			const size_t end = text.find('"', k + key.size());
+			return end == std::string::npos ? std::string() : text.substr(k + key.size(), end - k - key.size());
 		}
 	};
 }

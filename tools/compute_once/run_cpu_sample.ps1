@@ -37,7 +37,8 @@ try {
 	New-Item -ItemType Directory -Force $ResultsDir | Out-Null
 	$dll = Join-Path $Repo 'x64\Release\VideoProcessor-Test.dll'
 	if (-not (Test-Path $dll)) { Out-Line "no test DLL at $dll"; $status = 'FAIL'; return }
-	$vstest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
+	. (Join-Path $PSScriptRoot '..\lib\VpTestPlatform.ps1')
+	$vstest = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 	if (-not (Test-Path $vstest)) { Out-Line 'vstest.console.exe not found'; $status = 'FAIL'; return }
 	$deadline = (Get-Date).AddMinutes(60)
 	while (-not $held) {

@@ -18,6 +18,7 @@
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
+#include <VP-V/modules/motion/estimation/DejudderExtrasGate.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
@@ -274,11 +275,16 @@ namespace Vpv
 					timedHold = why;
 				return false;
 			};
-			if (dejudderEstimatedSequence != f.sourceSequence && holdKeepsTiming("no motion estimate for this frame")) return false;
-			if (dejudderExtras.dejudderNlsRetrySequence != 0 && dejudderExtras.dejudderNlsRetrySequence == f.sourceSequence &&
+			if (DejudderExtrasGate::NoEstimateForFrame(dejudderEstimatedSequence, f.sourceSequence) &&
+				holdKeepsTiming("no motion estimate for this frame")) return false;
+			if (DejudderExtrasGate::NlsRecoveryRedrew(dejudderExtras.dejudderNlsRetrySequence, f.sourceSequence) &&
 				holdKeepsTiming("NLS hook recovery redrew the frame")) return false;
 			// MotionValidity: the estimate's epoch is over (a discontinuity since).
-			if (!motionValidity.Current(dejudderEstimatedEpoch) && holdKeepsTiming(MotionValidity::Describe(motionValidity.LastCause()))) return false;
+			if (DejudderExtrasGate::EpochOver(motionValidity, dejudderEstimatedEpoch) &&
+				holdKeepsTiming(MotionValidity::Describe(motionValidity.LastCause()))) return false;
+			// A stamp change inside the estimate's pair span in the same epoch (settings[motion], FULL, continuity, confirmed cut).
+			if (DejudderExtrasGate::SpanStampChanged(motionValidity, dejudderEstimatedSequence, dejudderEstimatedEpoch) &&
+				holdKeepsTiming("a motion change was stamped inside the estimate's span")) return false;
 			// The rendered warp's settings for this output (general scaling).
 			const int outputHeight = f.target && f.target->num_planes > 0 && f.target->planes[0].texture ?
 				f.target->planes[0].texture->params.h : 0;
@@ -655,7 +661,7 @@ namespace Vpv
 				withoutRepair.erase(withoutRepair.begin() + (repair - hooks.begin()));
 				const pl_render_errors errors = pl_renderer_get_errors(renderer);
 				if (!OutputEncodingRepair::Needed(withoutRepair, &errors,
-					f.target->lut ? f.target->lut_type : PL_LUT_UNKNOWN))
+					f.target->lut ? f.target->lut_type : PL_LUT_UNKNOWN, host.repairLatch))
 					hooks = std::move(withoutRepair);
 			}
 			pl_render_params params = *f.params;
@@ -693,7 +699,8 @@ namespace Vpv
 					withoutRepair.erase(withoutRepair.begin() + (repairHook - outputHooks.begin()));
 					const pl_render_errors errors = pl_renderer_get_errors(renderer);
 					// The cached picture renders without the target LUT (Bug hunt 2026-10-17).
-					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN))
+					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN,
+						host.repairLatch))
 						outputHooks = std::move(withoutRepair);
 					renderedParams.hooks = outputHooks.empty() ? nullptr : outputHooks.data();
 					renderedParams.num_hooks = static_cast<int>(outputHooks.size());
@@ -719,9 +726,7 @@ namespace Vpv
 			float previousShift = 0.0f;   // A, shown at shift 0 (delta 8 R1)
 			DejudderPolicy::Stop stop = DejudderPolicy::Stop::None;
 			const char* failure = nullptr;
-			// The ladder's L1 (render-ahead gate): the sigma-delta takes the de-judder's vectors
-			// on the extras instead of its own search (dither_vectors own otherwise kept).
-			const bool ditherOwnOnExtras = activeSettings.ditherVectorsOwn && !renderAheadPresenter.l1;
+			// D11: the sigma-delta always takes the de-judder's vectors on the extras (dither_vectors own was removed).
 			// W4-6.2 / W4-6.8: acquire pair (A, B) P9/P7 camera homography + P8 GPU labels once for all extras
 			// (FrameInterpolator, RenderedWarp, VectorField, and NextVectorField) and keep the P8 slot pinned.
 			const Vpv::Skeleton::FrameMemo extraCameraMemo = Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence);
@@ -878,7 +883,7 @@ namespace Vpv
 				// With M6 the picture moves per pixel: the sigma-delta follows the
 				// warp's own per-pixel displacement (the step since the previous
 				// present) instead of block vectors.
-				const bool pixelVectors = warpMask != nullptr && !ditherOwnOnExtras && DitherVectorsSupported() &&
+				const bool pixelVectors = warpMask != nullptr && DitherVectorsSupported() &&
 					shift > 0.0f;
 				if (cached && dejudderExtras.dejudderRenderedWarp)
 				{
@@ -946,7 +951,12 @@ namespace Vpv
 							interpOk = frameInterpolator->Run(processedA, processedB, motion, shift, activeSettings.interpolationFallback, warped,
 								a.luma->params.w, a.luma->params.h);
 							// W23-IR-H4: processed S1 planes intentionally carry post-entrance luma -> release stale product.interpolator.
-							calls.SyncFallback(FallbackCatalog::Released("product.interpolator"));
+							// LS-MO-CONS item 2 (MOB-9): a private low band (the shared band memo declined) is posted with its reason.
+							const std::string& bandWhy = frameInterpolator->LastBandMemoFallback();
+							calls.SyncFallback(bandWhy.empty()
+								? FallbackCatalog::Released("product.interpolator")
+								: FallbackCatalog::ProductFallback("product.interpolator",
+									std::string("processed planes: private low band (") + bandWhy + ")"));
 						}
 						else
 						{
@@ -1027,7 +1037,7 @@ namespace Vpv
 				} vectorGuard;
 				{
 					const bool patch = DitherVectorsSupported();
-					const bool use = DejudderRendered::UseExternalVectors(ditherOwnOnExtras, patch,
+					const bool use = DejudderRendered::UseExternalVectors(false, patch,
 						warpField != nullptr, dejudderExtras.dejudderGeometryValid);
 					pl_tex vectors = nullptr;
 					if (use)
@@ -1062,14 +1072,14 @@ namespace Vpv
 								CustomHookChain::SetHookParameter(hook, "vector_source", 0.0);
 						}
 					}
-					const int state = !use ? (ditherOwnOnExtras ? 0 : patch ? 1 : 2) :
+					const int state = !use ? (patch ? 1 : 2) :
 						(vectors && !vectorGuard.hooks.empty() ? 3 : 4);
 					if (state == 3)
 						++dejudderExtras.ditherVectorsExternal;
 					if (state != dejudderExtras.ditherVectorsLogged && (state == 3 || state == 2 || state == 4))
 					{
 						dejudderExtras.ditherVectorsLogged = state;
-						static const char* const names[] = { "own (dither_vectors own)", "own", "own (this libplacebo has no fork patch 0004)",
+						static const char* const names[] = { "own (unused: dither_vectors own was removed)", "own", "own (this libplacebo has no fork patch 0004)",
 							"de-judder vectors on the extras", "own (vector field or the sigma-delta hook not available)" };
 						DebugLog::Log("Sigma-delta vectors on de-judder extras: %s (%llu extras so far)", names[state],
 							dejudderExtras.ditherVectorsExternal);
@@ -1293,7 +1303,7 @@ namespace Vpv
 			// Hunt 2 09-L4: not after a failed extra. The fallback showed A at shift 0 (or
 			// nothing was presented), so vectors from previousShift would carry from the
 			// wrong place; the sigma-delta's own search covers B (vector validity rule).
-			if (!failure && !activeSettings.ditherVectorsOwn && DitherVectorsSupported() &&
+			if (!failure && DitherVectorsSupported() &&
 				warpField && warpTrust &&
 				dejudderExtras.dejudderGeometryValid && f.nextSourceSequence != 0)
 			{

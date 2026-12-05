@@ -20,6 +20,7 @@ namespace Vpv
 	class ManagedBillGrey final : public ConfigPageHost::IConfigPageProvider
 	{
 	public:
+		const char* ProviderName() const override { return "VP-V managed Bill grey-out"; }
 		void OnBillField(const QString& sectionPrefix, const QString& key, QWidget* widget,
 			ConfigPageHost::ConfigFormApi& api) override;
 	};

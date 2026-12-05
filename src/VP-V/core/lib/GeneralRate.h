@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <algorithm>
@@ -139,6 +141,7 @@ namespace GeneralRate
 			return true;
 		}
 		uint64_t Uses() const { return uses.load(std::memory_order_relaxed); }
+		bool InFallback() const { return inFallback.load(std::memory_order_relaxed); }
 
 	private:
 		std::atomic<bool> inFallback{ false };

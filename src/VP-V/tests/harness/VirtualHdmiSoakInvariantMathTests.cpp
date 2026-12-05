@@ -89,6 +89,199 @@ namespace
 		}
 		return img;
 	}
+
+	// P-LATENCY L1 helper: one harness-style latency read (renderer counter + gauge value at that sample).
+	struct LatencyRead
+	{
+		int frameIndex;
+		double elapsedMs;
+		bool counterAvailable;
+		uint64_t counter;
+		double gaugeMs;
+		size_t queueDepth;
+	};
+
+	// Classifies reads exactly like SoakCommon::TakeLatencySample: each read against the previous one, the first
+	// against the baseline taken at the leg's main-loop start.
+	std::vector<LatencyGaugeSample> ClassifyLatencyReads(uint64_t baselineCounter, double baselineGaugeMs,
+		const std::vector<LatencyRead>& reads)
+	{
+		std::vector<LatencyGaugeSample> out;
+		uint64_t prevCounter = baselineCounter;
+		double prevGauge = baselineGaugeMs;
+		for (const LatencyRead& r : reads)
+		{
+			LatencyGaugeSample s;
+			s.frameIndex = r.frameIndex;
+			s.elapsedMs = r.elapsedMs;
+			s.counterAvailable = r.counterAvailable;
+			s.submissionCounter = r.counterAvailable ? r.counter : 0u;
+			s.exitLatencyMs = r.gaugeMs;
+			s.queueDepth = r.queueDepth;
+			ClassifyLatencyGaugeSample(s, prevCounter, prevGauge);
+			prevCounter = s.submissionCounter;
+			prevGauge = s.exitLatencyMs;
+			out.push_back(s);
+		}
+		return out;
+	}
+
+	// P-LATENCY rework (R1-B1): n fresh reads at a 20-frame / 333 ms stride (60p), the counter advancing by 10 per read
+	// from baseline 2 and every gauge value differing from the previous one (baseline gauge 95 ms).
+	std::vector<LatencyRead> FreshWindowReads(size_t n, double baseMs)
+	{
+		std::vector<LatencyRead> reads;
+		for (size_t i = 0; i < n; ++i)
+		{
+			const double gauge = baseMs + static_cast<double>(i % 3u) * 1.5 + static_cast<double>(i) * 0.01;
+			const uint64_t counter = 12u + 10u * static_cast<uint64_t>(i);
+			reads.push_back({ static_cast<int>(i) * 20, 167.0 + 333.0 * static_cast<double>(i), true, counter, gauge, 4u });
+		}
+		return reads;
+	}
+
+	constexpr uint64_t kWindowBaselineCounter = 2u;
+	constexpr double kWindowBaselineGaugeMs = 95.0;
+
+	// Makes read k stale in one of the two ways the classifier recognises: the renderer counter did not advance
+	// (gauge given an outlying value that must never reach the median) or the gauge was not rewritten.
+	void MakeReadStale(std::vector<LatencyRead>& reads, size_t k, bool counterStuck)
+	{
+		const uint64_t prevCounter = k == 0u ? kWindowBaselineCounter : reads[k - 1u].counter;
+		const double prevGauge = k == 0u ? kWindowBaselineGaugeMs : reads[k - 1u].gaugeMs;
+		if (counterStuck)
+		{
+			reads[k].counter = prevCounter;
+			reads[k].gaugeMs = 9999.0;
+		}
+		else
+		{
+			reads[k].gaugeMs = prevGauge;
+		}
+		// Keep the following read fresh relative to the modified one.
+		if (k + 1u < reads.size() && reads[k + 1u].gaugeMs == reads[k].gaugeMs)
+			reads[k + 1u].gaugeMs += 0.5;
+	}
+
+	std::vector<LatencyGaugeSample> ClassifyWindow(const std::vector<LatencyRead>& reads)
+	{
+		return ClassifyLatencyReads(kWindowBaselineCounter, kWindowBaselineGaugeMs, reads);
+	}
+
+	bool LatencyMessageStartsWith(const std::string& haystack, const std::string& prefix)
+	{
+		return haystack.compare(0, prefix.size(), prefix) == 0;
+	}
+
+	// Whole-file read of a sibling harness source (the directory of this file, as FallbackPlainTextTests does).
+	std::string ReadHarnessSource(const char* fileName)
+	{
+		std::string path = __FILE__;
+		std::replace(path.begin(), path.end(), '/', '\\');
+		const size_t slash = path.rfind('\\');
+		const std::string dir = slash == std::string::npos ? std::string() : path.substr(0, slash + 1u);
+		std::ifstream file(dir + fileName, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	}
+
+	// R5-M1: source text of RequireStallFreeLatencyWindow (VirtualHdmiSoakCommon.h), split into the signature (from the
+	// function name to the opening brace) and the body (between the braces). Empty strings when not found.
+	struct StallFreeWindowSource
+	{
+		std::string signature;
+		std::string body;
+	};
+
+	StallFreeWindowSource ExtractStallFreeWindowSource(const std::string& text)
+	{
+		StallFreeWindowSource out;
+		const size_t name = text.find("& RequireStallFreeLatencyWindow(");
+		if (name == std::string::npos)
+			return out;
+		const size_t lineStart = text.rfind('\n', name);
+		const size_t open = text.find('{', name);
+		if (open == std::string::npos)
+			return out;
+		size_t depth = 0;
+		for (size_t i = open; i < text.size(); ++i)
+		{
+			if (text[i] == '{')
+				++depth;
+			else if (text[i] == '}' && --depth == 0u)
+			{
+				out.signature = text.substr(lineStart == std::string::npos ? 0u : lineStart + 1u, open - lineStart);
+				out.body = text.substr(open + 1u, i - open - 1u);
+				break;
+			}
+		}
+		return out;
+	}
+
+	size_t CountOccurrences(const std::string& text, const std::string& token)
+	{
+		size_t n = 0;
+		for (size_t at = text.find(token); at != std::string::npos; at = text.find(token, at + token.size()))
+			++n;
+		return n;
+	}
+
+	// Returns why the helper could filter, return a subset, or let a non-pass verdict through ("" = sound). The rule:
+	// - signature takes the window by const reference and returns a const reference (so it can only hand back the
+	//   caller's own vector, never a filtered copy);
+	// - the verdict comes from EvaluateLatencyWindow over exactly `samples`;
+	// - an unconditional Assert::IsTrue(v.Passed(), ...) statement, before the single return;
+	// - the only return is `return samples;`;
+	// - no nested block, loop or filtering/copying construct in the body.
+	std::string StallFreeWindowDefect(const StallFreeWindowSource& src)
+	{
+		if (src.signature.empty() || src.body.empty())
+			return "RequireStallFreeLatencyWindow not found";
+		if (src.signature.find("inline const std::vector<LatencySample>& RequireStallFreeLatencyWindow(") == std::string::npos)
+			return "must return the caller's window by const reference";
+		if (src.signature.find("(const std::vector<LatencySample>& samples,") == std::string::npos)
+			return "must take the window by const reference as `samples`";
+		const std::string& b = src.body;
+		if (b.find("const SoakInvariants::LatencyGaugeVerdict v =") == std::string::npos ||
+			b.find("SoakInvariants::EvaluateLatencyWindow(samples, spec, legName,") == std::string::npos)
+			return "verdict v must come from EvaluateLatencyWindow over samples";
+		const std::string assertCall = "Assert::IsTrue(v.Passed(),";
+		if (CountOccurrences(b, assertCall) != 1u)
+			return "exactly one Assert::IsTrue(v.Passed(), ...) required";
+		if (CountOccurrences(b, "return") != 1u || CountOccurrences(b, "return samples;") != 1u)
+			return "the only return must be `return samples;`";
+		const size_t assertAt = b.find(assertCall);
+		if (assertAt > b.find("return samples;"))
+			return "the Assert must precede the return";
+		// The Assert must be its own statement: the previous non-blank text must end a statement (';').
+		const size_t prev = b.find_last_not_of(" \t\r\n", assertAt == 0u ? 0u : assertAt - 1u);
+		if (assertAt == 0u || prev == std::string::npos || b[prev] != ';')
+			return "the Assert must be unconditional (its own statement)";
+		for (const char* banned : { "{", "for (", "while (", "push_back", "erase", "remove_if", "copy_if", "Fresh", "std::vector<",
+			"else", "?", "try", "catch", "goto" })
+		{
+			if (b.find(banned) != std::string::npos)
+				return std::string("forbidden construct in the body: ") + banned;
+		}
+		return std::string();
+	}
+
+	std::string ReplaceOnce(std::string text, const std::string& from, const std::string& to)
+	{
+		const size_t at = text.find(from);
+		if (at != std::string::npos)
+			text.replace(at, from.size(), to);
+		return text;
+	}
+
+	bool LatencyMessageContains(const std::string& haystack, const char* needle)
+	{
+		return haystack.find(needle) != std::string::npos;
+	}
+
+	std::wstring LatencyWide(const std::string& s)
+	{
+		return std::wstring(s.begin(), s.end());
+	}
 }
 
 namespace VideoProcessorTest
@@ -989,6 +1182,398 @@ namespace VideoProcessorTest
 			Assert::IsFalse(serverError.load(), L"L5: loopback server thread encountered unexpected I/O error");
 			Assert::IsFalse(p2->ReadLine(200, line), L"L5: ReadLine after peer disconnect must return false");
 			Assert::IsFalse(p2->IsOpen(), L"L5: peer disconnect must close NamedPipeLoopbackPort (IsOpen() == false)");
+		}
+
+		// P-LATENCY L1: per-sample freshness needs BOTH a renderer-counter advance and a rewritten gauge.
+		TEST_METHOD(LatencyGaugeFreshnessNeedsCounterAdvanceAndGaugeRewrite)
+		{
+			LatencyGaugeSample s;
+			s.counterAvailable = true;
+			s.submissionCounter = 12;
+			s.exitLatencyMs = 118.5;
+			ClassifyLatencyGaugeSample(s, 10u, 110.0);
+			Assert::IsTrue(s.counterAdvanced && s.gaugeRewritten && s.fresh, L"counter advanced + gauge rewritten must be fresh");
+
+			// A render STARTED (counter moved) but is still compiling: the gauge still holds the previous submit.
+			s.exitLatencyMs = 110.0;
+			ClassifyLatencyGaugeSample(s, 10u, 110.0);
+			Assert::IsTrue(s.counterAdvanced, L"counter moved");
+			Assert::IsFalse(s.gaugeRewritten || s.fresh, L"unchanged gauge must be stale even when the counter moved");
+
+			// Gauge changed without renderer-counter corroboration: not fresh (fail closed).
+			s.submissionCounter = 10;
+			s.exitLatencyMs = 118.5;
+			ClassifyLatencyGaugeSample(s, 10u, 110.0);
+			Assert::IsTrue(s.gaugeRewritten, L"gauge changed");
+			Assert::IsFalse(s.counterAdvanced || s.fresh, L"no counter advance must be stale");
+
+			// Counter unreadable: never fresh, whatever the gauge does.
+			s.counterAvailable = false;
+			s.submissionCounter = 0;
+			ClassifyLatencyGaugeSample(s, 0u, 110.0);
+			Assert::IsFalse(s.counterAdvanced || s.fresh, L"unavailable counter must never classify fresh");
+
+			// A previously unreadable counter (baseline 0) that is now readable counts as advanced.
+			s.counterAvailable = true;
+			s.submissionCounter = 1;
+			ClassifyLatencyGaugeSample(s, 0u, 0.0);
+			Assert::IsTrue(s.fresh, L"first readable counter after an unreadable baseline with a rewritten gauge is fresh");
+		}
+
+		// Spec case (a): all samples fresh -> median of them; pass/fail decided only by the (unchanged) ceiling.
+		TEST_METHOD(B1AllFreshSamplesMedianPassesOrFailsByCeiling)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			Assert::AreEqual(160.0, ceilingMs, 1e-9, L"60p rate-aware ceiling (bar unchanged)");
+			const std::vector<LatencyGaugeSample> samples = ClassifyLatencyReads(2u, 7874.0, {
+				{ 0, 167.0, true, 12u, 110.2, 4u }, { 20, 500.0, true, 22u, 118.7, 4u }, { 40, 833.0, true, 32u, 105.3, 5u },
+				{ 60, 1167.0, true, 42u, 121.9, 4u }, { 80, 1500.0, true, 52u, 112.4, 4u } });
+			const LatencyGaugeVerdict pass = EvaluateLatencyGaugeSamples(samples, ceilingMs, "Unit (B1)");
+			Assert::IsTrue(pass.Passed(), LatencyWide(pass.message).c_str());
+			Assert::AreEqual(size_t{ 5 }, pass.freshCount);
+			Assert::AreEqual(size_t{ 0 }, pass.staleCount);
+			Assert::AreEqual(112.4, pass.freshMedianMs, 1e-9, L"median of the fresh samples");
+			Assert::IsTrue(pass.message.empty(), L"pass carries no failure message");
+
+			const LatencyGaugeVerdict over = EvaluateLatencyGaugeSamples(samples, 100.0, "Unit (B1)");
+			Assert::IsTrue(over.kind == LatencyGaugeVerdictKind::Latency, L"same fresh samples above a 100 ms ceiling fail as latency");
+			Assert::IsTrue(LatencyMessageContains(over.message, "median ExitLatencyMs=112.4"), LatencyWide(over.message).c_str());
+		}
+
+		// Spec case (b), replaying the 12-05 evidence (Phase13 seed 12186967760400 run 0): the first frame stored 7874 ms,
+		// frame 2's render began (counter 1 -> 2) and compiled for ~1.6 s across all five B1 samples.
+		TEST_METHOD(B1StaleRunIsStallVerdictNeverLatency)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			const std::vector<LatencyRead> stalled = {
+				{ 0, 167.0, true, 2u, 7874.0, 2u }, { 20, 500.0, true, 2u, 7874.0, 2u }, { 40, 833.0, true, 2u, 7874.0, 3u },
+				{ 60, 1167.0, true, 2u, 7874.0, 3u }, { 80, 1500.0, true, 2u, 7874.0, 3u } };
+			const std::vector<LatencyGaugeSample> samples = ClassifyLatencyReads(1u, 7874.0, stalled);
+
+			// The old B1 took the raw median of these and reported a 7.9 s "latency".
+			std::vector<double> raw;
+			for (const LatencyRead& r : stalled)
+				raw.push_back(r.gaugeMs);
+			Assert::IsTrue(ComputeTimingStats(raw).p50 > ceilingMs, L"precondition: the raw gauge median exceeds the ceiling");
+
+			const LatencyGaugeVerdict v = EvaluateLatencyGaugeSamples(samples, ceilingMs, "Phase13-Run-0 (B1)");
+			Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::Stall, LatencyWide(v.message).c_str());
+			Assert::AreEqual(size_t{ 0 }, v.freshCount);
+			Assert::AreEqual(size_t{ 5 }, v.staleCount);
+			Assert::AreEqual(size_t{ 5 }, v.longestStaleRun);
+			Assert::AreEqual(1500.0, v.longestStaleRunMs, 1e-9, L"run measured from the baseline to the last stale sample");
+			Assert::IsTrue(v.freshLatenciesMs.empty() && v.freshMedianMs == 0.0, L"stale values never enter the median");
+			Assert::IsTrue(LatencyMessageContains(v.message,
+				"Phase13-Run-0 (B1) render stall in the measured window: no frame submitted for 5 consecutive samples (~1500.0 ms"),
+				LatencyWide(v.message).c_str());
+			Assert::IsTrue(LatencyMessageContains(v.message, "latency gauge stale"), LatencyWide(v.message).c_str());
+			Assert::IsFalse(LatencyMessageContains(v.message, "median ExitLatencyMs="), L"a stall must never be reported as a latency");
+			Assert::IsTrue(LatencyMessageContains(v.message, "frame=40 t=833.0ms latency=7874.0ms fresh=0 queue=3 counter=2"),
+				LatencyWide(v.message).c_str());
+
+			// Baseline race: the harness read the gauge before frame 1 stored it, so sample 0 is genuinely rewritten
+			// (fresh 7874 ms) and only the remaining four are stale. Still a stall verdict, never a latency verdict.
+			const LatencyGaugeVerdict race = EvaluateLatencyGaugeSamples(ClassifyLatencyReads(1u, 0.0, stalled), ceilingMs, "Phase13-Run-0 (B1)");
+			Assert::IsTrue(race.kind == LatencyGaugeVerdictKind::Stall, LatencyWide(race.message).c_str());
+			Assert::AreEqual(size_t{ 1 }, race.freshCount);
+			Assert::AreEqual(size_t{ 4 }, race.longestStaleRun);
+			Assert::AreEqual(1333.0, race.longestStaleRunMs, 1e-9, L"run measured from the last fresh sample");
+			Assert::IsTrue(LatencyMessageContains(race.message, "4 consecutive samples (~1333.0 ms, frames 20..80)"), LatencyWide(race.message).c_str());
+		}
+
+		// Spec case (c) NEGATIVE CONTROL: fresh samples with a genuine 400 ms latency must still fail B1 as LATENCY.
+		TEST_METHOD(B1NegativeControlFreshHighLatencyStillFailsAsLatency)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			const std::vector<LatencyGaugeSample> samples = ClassifyLatencyReads(2u, 395.0, {
+				{ 0, 167.0, true, 12u, 401.3, 24u }, { 20, 500.0, true, 22u, 398.8, 24u }, { 40, 833.0, true, 32u, 400.0, 24u },
+				{ 60, 1167.0, true, 42u, 402.6, 24u }, { 80, 1500.0, true, 52u, 399.1, 24u } });
+			const LatencyGaugeVerdict v = EvaluateLatencyGaugeSamples(samples, ceilingMs, "Phase13-Run-0 (B1)");
+			Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::Latency, LatencyWide(v.message).c_str());
+			Assert::AreEqual(size_t{ 5 }, v.freshCount);
+			Assert::AreEqual(400.0, v.freshMedianMs, 1e-9);
+			Assert::IsTrue(LatencyMessageContains(v.message, "Phase13-Run-0 (B1): median ExitLatencyMs=400.0 ms over 5 fresh samples"),
+				LatencyWide(v.message).c_str());
+			Assert::IsFalse(LatencyMessageContains(v.message, "render stall"), L"real latency must not be relabelled as a stall");
+		}
+
+		// Spec case (d): one stale sample among fresh ones still fails as a stall, and its value is excluded from the median.
+		TEST_METHOD(B1SingleStaleAmongFreshFailsAsStallAndIsExcludedFromMedian)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			const std::vector<LatencyGaugeSample> samples = ClassifyLatencyReads(2u, 100.0, {
+				{ 0, 167.0, true, 12u, 110.0, 4u }, { 20, 500.0, true, 22u, 120.0, 4u }, { 40, 833.0, true, 23u, 120.0, 6u },
+				{ 60, 1167.0, true, 33u, 130.0, 4u }, { 80, 1500.0, true, 43u, 115.0, 4u } });
+			Assert::IsFalse(samples[2].fresh, L"sample 2 repeats the previous gauge value: stale");
+			const LatencyGaugeVerdict v = EvaluateLatencyGaugeSamples(samples, ceilingMs, "Phase13-Run-0 (B1)");
+			Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::Stall, LatencyWide(v.message).c_str());
+			Assert::AreEqual(size_t{ 4 }, v.freshCount);
+			Assert::AreEqual(size_t{ 1 }, v.staleCount);
+			Assert::AreEqual(size_t{ 1 }, v.longestStaleRun);
+			Assert::AreEqual(size_t{ 4 }, v.freshLatenciesMs.size());
+			Assert::AreEqual(117.5, v.freshMedianMs, 1e-9, L"median over {110,120,130,115}; the stale 120 is excluded");
+			Assert::IsTrue(LatencyMessageContains(v.message, "1 consecutive samples (~333.0 ms, frames 40..40)"), LatencyWide(v.message).c_str());
+			Assert::IsTrue(LatencyMessageContains(v.message, "fresh median=117.5 ms over 4 fresh"), LatencyWide(v.message).c_str());
+
+			// R1-B1: the stale-sample filter (FreshLatencyGaugeSamples) no longer exists; the verdict's own fresh list is the
+			// only place fresh values are collected, and it excludes the stale sample.
+			const std::vector<double> expectedFresh = { 110.0, 120.0, 130.0, 115.0 };
+			Assert::IsTrue(v.freshLatenciesMs == expectedFresh, L"fresh list = samples 0, 1, 3, 4 in order; the stale sample is excluded");
+		}
+
+		// Fail-closed edges: an unreadable counter gets its own verdict (before any stall/latency claim); no samples fails.
+		TEST_METHOD(B1CounterUnavailableAndNoSamplesFailClosed)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			const std::vector<LatencyGaugeSample> samples = ClassifyLatencyReads(2u, 100.0, {
+				{ 0, 167.0, true, 12u, 110.0, 4u }, { 20, 500.0, false, 0u, 112.0, 4u }, { 40, 833.0, true, 32u, 114.0, 4u } });
+			const LatencyGaugeVerdict v = EvaluateLatencyGaugeSamples(samples, ceilingMs, "Phase13-Run-0 (B1)");
+			Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::CounterUnavailable, LatencyWide(v.message).c_str());
+			Assert::AreEqual(size_t{ 1 }, v.unavailableCount);
+			Assert::IsTrue(LatencyMessageContains(v.message, "renderer submission counter unavailable at 1 of 3 samples"), LatencyWide(v.message).c_str());
+			Assert::IsFalse(LatencyMessageContains(v.message, "render stall") || LatencyMessageContains(v.message, "median ExitLatencyMs="),
+				L"an unprovable sample set must not claim a stall or a latency");
+
+			const LatencyGaugeVerdict none = EvaluateLatencyGaugeSamples({}, ceilingMs, "Phase13-Run-0 (B1)");
+			Assert::IsTrue(none.kind == LatencyGaugeVerdictKind::NoSamples && !none.Passed(), L"no samples must fail closed");
+			Assert::IsTrue(LatencyMessageContains(none.message, "latency unproven"), LatencyWide(none.message).c_str());
+		}
+
+		// ---------------------------------------------------------------------------------------------------------
+		// P-LATENCY rework (R1-B1): every soak latency window (Phases 10a, 10b, 11 ON/OFF, 12a A1/A2, 12b B1/B2, Phase 13
+		// canonical) fails on ANY stale sample as a render stall; nothing is filtered. On 151bf3f0f these windows went
+		// through RequireFreshLatencySamples, which dropped stale samples and passed with minFresh fresh ones left.
+		// ---------------------------------------------------------------------------------------------------------
+
+		// The phase table: one window per consumer, labels distinct, minSamples = 151bf3f0f's minFresh per phase (unchanged).
+		TEST_METHOD(SoakLatencyWindowsCoverEveryPhaseWithUnchangedSampleNeeds)
+		{
+			struct Expected { const char* phase; size_t minSamples; };
+			const std::vector<Expected> expected = {
+				{ "Phase 10a dither_need cycle", 1u }, { "Phase 10a post-flip Original", 1u }, { "Phase 10b latency drift", 3u },
+				{ "Phase 11 InputQueueTiming ON", 1u }, { "Phase 11 InputQueueTiming OFF", 1u }, { "Phase 12a A1", 3u },
+				{ "Phase 12a A2", 1u }, { "Phase 12b B1", 10u }, { "Phase 12b B2", 1u }, { "Phase 13 B1 canonical", 1u } };
+			Assert::AreEqual(expected.size(), kSoakLatencyWindows.size(), L"one window spec per latency consumer");
+			std::set<std::string> labels;
+			for (size_t i = 0; i < expected.size(); ++i)
+			{
+				const LatencyWindowSpec& spec = kSoakLatencyWindows[i];
+				Assert::AreEqual(std::string(expected[i].phase), std::string(spec.phase));
+				Assert::AreEqual(expected[i].minSamples, spec.minSamples, LatencyWide(spec.phase).c_str());
+				Assert::IsTrue(labels.insert(spec.phase).second, L"phase labels must be distinct");
+			}
+			Assert::AreEqual(std::string("Phase 12b B1 [leg]"), LatencyWindowLabel(kLatencyWindowPhase12bB1, "leg"));
+			Assert::AreEqual(std::string("Phase 12b B1"), LatencyWindowLabel(kLatencyWindowPhase12bB1, ""));
+		}
+
+		// (a) All fresh: the window passes untouched (all samples returned to the phase's own bar); with a finite
+		// ceiling it passes or fails by that ceiling only.
+		TEST_METHOD(LatencyWindowAllFreshPassesUnfilteredOrFailsByCeiling)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			for (const LatencyWindowSpec& spec : kSoakLatencyWindows)
+			{
+				const size_t n = spec.minSamples + 2u;
+				const std::vector<LatencyGaugeSample> samples = ClassifyWindow(FreshWindowReads(n, 110.0));
+				const LatencyGaugeVerdict open = EvaluateLatencyWindow(samples, spec, "leg", std::numeric_limits<double>::infinity());
+				Assert::IsTrue(open.Passed(), LatencyWide(open.message).c_str());
+				Assert::AreEqual(n, open.freshCount, LatencyWide(spec.phase).c_str());
+				Assert::AreEqual(n, open.freshLatenciesMs.size(), L"a passing window keeps every sample");
+				Assert::IsTrue(open.message.empty(), L"pass carries no failure message");
+
+				const LatencyGaugeVerdict under = EvaluateLatencyWindow(samples, spec, "leg", ceilingMs);
+				Assert::IsTrue(under.Passed(), LatencyWide(under.message).c_str());
+				const LatencyGaugeVerdict over = EvaluateLatencyWindow(samples, spec, "leg", 100.0);
+				Assert::IsTrue(over.kind == LatencyGaugeVerdictKind::Latency, LatencyWide(over.message).c_str());
+				Assert::IsTrue(LatencyMessageStartsWith(over.message, LatencyWindowLabel(spec, "leg") + ": median ExitLatencyMs="),
+					LatencyWide(over.message).c_str());
+			}
+		}
+
+		// (b) NEGATIVE CONTROL: a genuine 400 ms latency on fresh samples is a LATENCY verdict for every phase, never a
+		// stall; with the phase's relative bar (+infinity here) the stall detector stays quiet on it.
+		TEST_METHOD(LatencyWindowNegativeControlFresh400MsIsLatencyNotStall)
+		{
+			const double ceilingMs = RateAwareMaxMedianLatencyMs(60, 1);
+			for (const LatencyWindowSpec& spec : kSoakLatencyWindows)
+			{
+				const std::vector<LatencyGaugeSample> samples = ClassifyWindow(FreshWindowReads(spec.minSamples + 2u, 400.0));
+				const LatencyGaugeVerdict v = EvaluateLatencyWindow(samples, spec, "leg", ceilingMs);
+				Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::Latency, LatencyWide(v.message).c_str());
+				Assert::IsTrue(v.freshMedianMs >= 400.0 && v.freshMedianMs <= 403.1, LatencyWide(v.message).c_str());
+				Assert::IsFalse(LatencyMessageContains(v.message, "render stall"), L"real latency must not be relabelled as a stall");
+				const LatencyGaugeVerdict open = EvaluateLatencyWindow(samples, spec, "leg", std::numeric_limits<double>::infinity());
+				Assert::IsTrue(open.Passed(), L"fresh high latency is for the phase's own bar, not a stall");
+			}
+		}
+
+		// (c) One stale sample (first, middle or last; counter stuck or gauge not rewritten) fails EVERY phase window as
+		// a render stall, even though at least minSamples fresh samples remain, i.e. a window 151bf3f0f passed.
+		TEST_METHOD(LatencyWindowOneStaleSampleFailsAsStallForEveryPhase)
+		{
+			for (const LatencyWindowSpec& spec : kSoakLatencyWindows)
+			{
+				const size_t n = spec.minSamples + 2u;
+				for (const size_t k : { size_t{ 0 }, n / 2u, n - 1u })
+				{
+					for (const bool counterStuck : { true, false })
+					{
+						std::vector<LatencyRead> reads = FreshWindowReads(n, 110.0);
+						MakeReadStale(reads, k, counterStuck);
+						const std::vector<LatencyGaugeSample> samples = ClassifyWindow(reads);
+						Assert::IsFalse(samples[k].fresh, L"premise: injected sample is stale");
+						const LatencyGaugeVerdict v =
+							EvaluateLatencyWindow(samples, spec, "leg", std::numeric_limits<double>::infinity());
+						Assert::AreEqual(n - 1u, v.freshCount, LatencyWide(v.message).c_str());
+						Assert::IsTrue(v.freshCount >= spec.minSamples,
+							L"premise: enough fresh samples remain (151bf3f0f's RequireFreshLatencySamples passed this window)");
+						Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::Stall, LatencyWide(v.message).c_str());
+						Assert::IsFalse(v.Passed(), LatencyWide(spec.phase).c_str());
+						const std::string prefix = LatencyWindowLabel(spec, "leg") +
+							" render stall in the measured window: no frame submitted for 1 consecutive samples (~";
+						Assert::IsTrue(LatencyMessageStartsWith(v.message, prefix), LatencyWide(v.message).c_str());
+						const std::string run = std::to_string(static_cast<int>(k) * 20);
+						Assert::IsTrue(LatencyMessageContains(v.message, (" ms, frames " + run + ".." + run + ")").c_str()),
+							LatencyWide(v.message).c_str());
+						const std::string staleRow = "frame=" + std::to_string(static_cast<int>(k) * 20) + " t=";
+						const size_t row = v.message.find(staleRow);
+						Assert::IsTrue(row != std::string::npos, LatencyWide(v.message).c_str());
+						Assert::IsTrue(v.message.find("fresh=0", row) != std::string::npos, L"per-sample list marks the stale sample");
+						Assert::IsFalse(LatencyMessageContains(v.message, "median ExitLatencyMs="), L"a stall is never a latency value");
+					}
+				}
+			}
+		}
+
+		// (d) The stale value never enters the fresh median or the fresh list, in any phase window.
+		TEST_METHOD(LatencyWindowStaleValueNeverEntersTheMedian)
+		{
+			for (const LatencyWindowSpec& spec : kSoakLatencyWindows)
+			{
+				const size_t n = spec.minSamples + 2u;
+				std::vector<LatencyRead> reads = FreshWindowReads(n, 110.0);
+				MakeReadStale(reads, n / 2u, true);
+				const LatencyGaugeVerdict v =
+					EvaluateLatencyWindow(ClassifyWindow(reads), spec, "leg", RateAwareMaxMedianLatencyMs(60, 1));
+				Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::Stall, LatencyWide(v.message).c_str());
+				for (const double ms : v.freshLatenciesMs)
+					Assert::IsTrue(ms < 9999.0, L"the stale 9999 ms gauge must not be in the fresh list");
+				Assert::IsTrue(v.freshMedianMs < 120.0, LatencyWide(v.message).c_str());
+			}
+		}
+
+		// Fail closed: no samples, an unreadable counter and too few (all-fresh) samples never pass any phase window.
+		TEST_METHOD(LatencyWindowFailsClosedWithoutEvidence)
+		{
+			for (const LatencyWindowSpec& spec : kSoakLatencyWindows)
+			{
+				const LatencyGaugeVerdict none = EvaluateLatencyWindow({}, spec, "leg", std::numeric_limits<double>::infinity());
+				Assert::IsTrue(none.kind == LatencyGaugeVerdictKind::NoSamples, LatencyWide(none.message).c_str());
+
+				std::vector<LatencyRead> reads = FreshWindowReads(spec.minSamples + 2u, 110.0);
+				reads[1].counterAvailable = false;
+				const LatencyGaugeVerdict blind =
+					EvaluateLatencyWindow(ClassifyWindow(reads), spec, "leg", std::numeric_limits<double>::infinity());
+				Assert::IsTrue(blind.kind == LatencyGaugeVerdictKind::CounterUnavailable, LatencyWide(blind.message).c_str());
+
+				if (spec.minSamples > 1u)
+				{
+					const std::vector<LatencyGaugeSample> few = ClassifyWindow(FreshWindowReads(spec.minSamples - 1u, 110.0));
+					const LatencyGaugeVerdict v = EvaluateLatencyWindow(few, spec, "leg", std::numeric_limits<double>::infinity());
+					Assert::IsTrue(v.kind == LatencyGaugeVerdictKind::TooFewSamples && !v.Passed(), LatencyWide(v.message).c_str());
+					Assert::IsTrue(LatencyMessageContains(v.message, ("(need " + std::to_string(spec.minSamples) + ")").c_str()),
+						LatencyWide(v.message).c_str());
+				}
+			}
+		}
+
+		// Structure guard: every ExitLatencyMs sample consumer in the soak sources goes through the stall-free window
+		// (or the Phase 13 per-run B1 EvaluateLegLatency); emptiness/size checks are the only other permitted reads, and
+		// the stale-dropping helpers are gone. 151bf3f0f's sources hold ten RequireFreshLatencySamples consumers.
+		TEST_METHOD(EverySoakLatencyConsumerUsesTheStallFreeWindow)
+		{
+			const std::vector<std::string> windowNames = {
+				"kLatencyWindowPhase10aCycle", "kLatencyWindowPhase10aPostFlipOriginal", "kLatencyWindowPhase10bDrift",
+				"kLatencyWindowPhase11QueueTimingOn", "kLatencyWindowPhase11QueueTimingOff", "kLatencyWindowPhase12aA1",
+				"kLatencyWindowPhase12aA2", "kLatencyWindowPhase12bB1", "kLatencyWindowPhase12bB2", "kLatencyWindowPhase13Canonical" };
+			size_t windowCalls = 0;
+			size_t perRunB1Calls = 0;
+			std::string allSources;
+			for (const char* fileName : { "VirtualHdmiExhaustiveSoakTests.cpp", "VirtualHdmiSoakTests.cpp" })
+			{
+				const std::string text = ReadHarnessSource(fileName);
+				Assert::IsFalse(text.empty(), LatencyWide(std::string("source not found next to this file: ") + fileName).c_str());
+				allSources += text;
+				std::istringstream lines(text);
+				std::string line;
+				int lineNo = 0;
+				while (std::getline(lines, line))
+				{
+					++lineNo;
+					const size_t code = line.find_first_not_of(" \t");
+					if (code == std::string::npos || line.compare(code, 2, "//") == 0 || line.find("latencySamples") == std::string::npos)
+						continue;
+					if (line.find("RequireStallFreeLatencyWindow(") != std::string::npos)
+						++windowCalls;
+					else if (line.find("EvaluateLegLatency(") != std::string::npos)
+						++perRunB1Calls;
+					else
+					{
+						const bool countOnly = line.find("latencySamples.empty()") != std::string::npos ||
+							line.find("latencySamples.size()") != std::string::npos;
+						Assert::IsTrue(countOnly, LatencyWide(std::string(fileName) + ":" + std::to_string(lineNo) +
+							" reads latency samples outside the stall-free window: " + line).c_str());
+					}
+				}
+			}
+			Assert::AreEqual(size_t{ 10 }, windowCalls, L"ten latency windows go through RequireStallFreeLatencyWindow");
+			Assert::AreEqual(size_t{ 1 }, perRunB1Calls, L"the Phase 13 per-run B1 keeps its ceiling verdict");
+			Assert::IsTrue(allSources.find("RequireFreshLatencySamples") == std::string::npos, L"stale-dropping helper must not be used");
+			Assert::IsTrue(allSources.find("FreshLatencyGaugeSamples") == std::string::npos, L"stale filter must not be used");
+			for (const std::string& name : windowNames)
+				Assert::IsTrue(allSources.find(name) != std::string::npos, LatencyWide(name + " is not used by any soak phase").c_str());
+		}
+
+		// R5-M1: pins the BODY of SoakCommon::RequireStallFreeLatencyWindow. A source rule, not a call: the helper lives in
+		// VirtualHdmiSoakCommon.h (renderer/Logger dependencies, compiled into the GPU soak TU) and its failure path is a
+		// CppUnitTest Assert, which records the failure in the framework before unwinding, so a CPU test cannot catch it
+		// and still pass. The const-reference signature plus `return samples;` is the source form of "returns the caller's
+		// own object". Negative controls: each forbidden edit applied to the REAL body text must be rejected.
+		TEST_METHOD(StallFreeLatencyWindowBodyAssertsAndNeverFilters)
+		{
+			const StallFreeWindowSource real = ExtractStallFreeWindowSource(ReadHarnessSource("VirtualHdmiSoakCommon.h"));
+			Assert::IsFalse(real.body.empty(), L"RequireStallFreeLatencyWindow body not found in VirtualHdmiSoakCommon.h");
+			const std::string defect = StallFreeWindowDefect(real);
+			Assert::IsTrue(defect.empty(), LatencyWide("RequireStallFreeLatencyWindow: " + defect + "\nbody:" + real.body).c_str());
+
+			const std::string assertStmt = "Assert::IsTrue(v.Passed(), WideOf(v.message).c_str());";
+			Assert::IsTrue(real.body.find(assertStmt) != std::string::npos, L"premise: mutations below edit the real Assert");
+			struct Mutation { const char* what; StallFreeWindowSource src; };
+			const std::vector<Mutation> mutations = {
+				{ "log only, Assert removed", { real.signature, ReplaceOnce(real.body, assertStmt, "") } },
+				{ "Assert skipped on a stall", { real.signature, ReplaceOnce(real.body, assertStmt,
+					"if (v.kind != SoakInvariants::LatencyGaugeVerdictKind::Stall)\n\t\t\t" + assertStmt) } },
+				{ "Assert weakened", { real.signature, ReplaceOnce(real.body, "Assert::IsTrue(v.Passed(),",
+					"Assert::IsTrue(v.Passed() || v.freshCount > 0u,") } },
+				{ "returns a filtered subset", { real.signature, ReplaceOnce(real.body, "return samples;",
+					"return SoakInvariants::FreshLatencyGaugeSamples(samples);") } },
+				{ "filters before returning", { real.signature, ReplaceOnce(real.body, "return samples;",
+					"static std::vector<LatencySample> kept;\n\t\tfor (const LatencySample& s : samples)\n\t\t\tif (s.fresh)\n"
+					"\t\t\t\tkept.push_back(s);\n\t\treturn kept;") } },
+				{ "early return before the Assert", { real.signature, ReplaceOnce(real.body, assertStmt,
+					"if (v.kind == SoakInvariants::LatencyGaugeVerdictKind::Stall)\n\t\t\treturn samples;\n\t\t" + assertStmt) } },
+				{ "verdict over another window", { real.signature, ReplaceOnce(real.body, "EvaluateLatencyWindow(samples,",
+					"EvaluateLatencyWindow(std::vector<LatencySample>{},") } },
+				{ "returns by value", { ReplaceOnce(real.signature, "inline const std::vector<LatencySample>& Require",
+					"inline std::vector<LatencySample> Require"), real.body } },
+			};
+			for (const Mutation& m : mutations)
+			{
+				Assert::IsTrue(m.src.body != real.body || m.src.signature != real.signature,
+					LatencyWide(std::string("mutation did not apply: ") + m.what).c_str());
+				Assert::IsFalse(StallFreeWindowDefect(m.src).empty(),
+					LatencyWide(std::string("negative control accepted: ") + m.what).c_str());
+			}
 		}
 	};
 }
