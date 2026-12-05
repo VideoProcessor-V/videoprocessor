@@ -2136,6 +2136,7 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 			ahead.frame.SourceBufferRelease();
 		rs->m_sourceAheadFrames.clear();
 	}
+	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark
 }
 
 // VPV-GATED
@@ -3820,6 +3821,7 @@ void VpvHostAccess::AfterPresent(
 	if (bool* attached = s.bill.bridge.calibrationLutAttached)
 		*attached = *attached || s.calibrationHost.LutAttached(rendered, false);
 	s.dejudderExtrasSpentTime = false;
+	s.shaderCompile.Mark(s.cache, "post-render before after_present");   // L2 stage A gap mark
 
 	LARGE_INTEGER qpcFreq{};
 	QueryPerformanceFrequency(&qpcFreq);
@@ -3885,6 +3887,7 @@ void VpvHostAccess::AfterPresent(
 				s.dejudderNextSourceSequence);
 		}
 	}
+	s.shaderCompile.Mark(s.cache, "after_present extras/vectors");   // L2 stage A gap mark
 
 	const auto kind = !(rendered && submitted) ?
 		RendererExtension::AfterPresentKind::Plain :
@@ -3915,6 +3918,7 @@ void VpvHostAccess::AfterPresent(
 		presentationTargetLeadMs,
 		s.lastRenderMs,
 		captureRateHz);
+	s.shaderCompile.Mark(s.cache, "after_present presenter");   // L2 stage A gap mark
 }
 
 // =========================================================================
