@@ -24,9 +24,10 @@
 //   R-B2-c   P11 nesting read: each P11 crop cell's re_s2.xyz / re_s4.w is the .zwyx swizzle of P10 crop block (blk * Bp) / B
 //            of the same rect (a copy, 0 ULP); control: the neighbouring P10 block row does not match.
 //   R-B2-g   M3: the readers' crop notes (DetailPulse::LastP11CropNote, VpDebander::LastCropProductNote) carry the rect, the
-//            P11 block edge and the products' notes; empty on a decline / uncropped run; the entrance segment engages
-//            "product.debander.crop" with the catalogue text + the note (control: released uncropped; on a decline the parent
-//            "product.debander" is engaged and the .crop id is not).
+//            P11 block edge and the products' notes; empty on a decline / uncropped run. C4 engage rule: the entrance segment
+//            engages "product.debander.crop" ONLY for a crop read without bands (LastCropBandsMissing; catalogue text + the
+//            missing-bands note); not on an ordinary letterboxed frame with bands, not uncropped; on a decline the parent
+//            "product.debander" is engaged and the .crop id is not. The pulse's no-bands control: LastP11CropBandsMissing.
 //   E3b-R11  readers: the debander takes P10 + P11 (GrainGuardHits), the P12 crop variant (JndHits) and kEdgeMap; DetailPulse takes
 //            the P11 crop variant WITH bands (P11EnergyHits, not a decline; control: no bands -> visible decline); one P11 compute.
 //   E3b-T12  P12 crop one-pole: the same rect on the next frame continues (smoothed; bytes differ from a fresh owner's: the state
@@ -510,6 +511,26 @@ namespace VideoProcessorTest
 				+ std::to_string(r.y1) + ") block " + std::to_string(block) + ": ";
 		}
 
+		// P-REPAIR M3 (C4) note grammar: "<prefix>grain-split bands from the P10 crop blocks of this rect (rect-anchored lattice,
+		// P10 edge <N>); default display facts ..." with bands, "<prefix>no grain-split bands for the crop grid (<why>); default
+		// display facts ..." without.
+		const char* const kBandsLead = "grain-split bands from the P10 crop blocks of this rect (rect-anchored lattice, P10 edge ";
+		const char* const kNoBandsLead = "no grain-split bands for the crop grid (";
+		const char* const kNoteTail = "); default display facts for terms 3 zw / 4 z";
+
+		bool EndsWith(const std::string& s, const std::string& tail)
+		{
+			return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+		}
+
+		// `note` = prefix + lead + <something nonempty> + ...tail (the parenthesised part is not empty).
+		bool NoteHasForm(const std::string& note, const std::string& prefix, const std::string& lead)
+		{
+			const std::string head = prefix + lead;
+			return note.compare(0, head.size(), head) == 0 && EndsWith(note, kNoteTail)
+				&& note.size() > head.size() + std::strlen(kNoteTail);
+		}
+
 		// E3b-L12 (AMENDMENT 3): one lifecycle `kind` for host H between frame A and the next frame B (consecutive seqs, one rect, B
 		// lifted: without the event the one-pole continues). Host K sees the same frames and no event (control); F is fresh.
 		void CheckLifecycleDropsTheP12Pole(RendererExtension::Lifecycle kind, const std::wstring& what)
@@ -705,6 +726,14 @@ namespace VideoProcessorTest
 			Assert::AreEqual(prefix + used.note + "; P12 crop: " + jnd.note, d.mod.LastCropProductNote(),
 				L"VpDebander::LastCropProductNote = rect, block, the P11 note; the P12 note");
 			Assert::IsTrue(p.mod.LastP11CropNote().find("rect-anchored lattice") != std::string::npos, L"the pulse note says the lattice");
+			// C4: the success note grammar (the status-line suffix's note), and no missing-bands fallback on a crop with bands.
+			Assert::IsTrue(NoteHasForm(p.mod.LastP11CropNote(), prefix, kBandsLead),
+				ExtendedRangeGpuProbe::ToWide("C4 pulse note form: " + p.mod.LastP11CropNote()).c_str());
+			Assert::IsTrue(d.mod.LastCropProductNote().compare(0, prefix.size() + std::strlen(kBandsLead), prefix + kBandsLead) == 0
+				&& d.mod.LastCropProductNote().find(std::string(kNoteTail) + "; P12 crop: ") != std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("C4 debander note form: " + d.mod.LastCropProductNote()).c_str());
+			Assert::IsFalse(p.mod.LastP11CropBandsMissing(), L"C4: a crop with bands is not the pulse's missing-bands case");
+			Assert::IsFalse(d.mod.LastCropBandsMissing(), L"C4: a crop with bands is not the debander's missing-bands case");
 			ReadP11(w, *x.side, kSeqA, OddRect());
 			Assert::AreEqual(p11Fills + 1, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"control: another rect is a new P11 fill");
 
@@ -716,7 +745,12 @@ namespace VideoProcessorTest
 			q.Apply(w, *nb.side, a.luma, kSeqA, true);
 			Assert::AreEqual(0ull, q.mod.P11EnergyHits(), L"control: a P11 crop product without bands is not used by the pulse");
 			Assert::IsFalse(q.mod.LastP11EnergyFallback().empty(), L"control: that decline is visible");
-			Assert::IsTrue(q.mod.LastP11CropNote().empty(), L"M3 control: a declined P11 crop leaves no success note");
+			// C4: the no-bands crop is the pulse's missing-bands case; its note is the missing-bands note of the same rect.
+			Assert::IsTrue(q.mod.LastP11CropBandsMissing(), L"C4 control: a P11 crop without bands sets LastP11CropBandsMissing");
+			Assert::IsTrue(NoteHasForm(q.mod.LastP11CropNote(), CropPrefix(LetterboxRect(), BlockEdge()), kNoBandsLead),
+				ExtendedRangeGpuProbe::ToWide("C4 control: the missing-bands note: " + q.mod.LastP11CropNote()).c_str());
+			Assert::IsTrue(q.mod.LastP11CropNote().find("rect-anchored lattice") == std::string::npos,
+				L"C4 control: the missing-bands note is not the success note");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropOnePoleContinuesOnTheSameRectAndResetsVisiblyOnARectChangeOrAGap)
@@ -888,6 +922,7 @@ namespace VideoProcessorTest
 			du.Apply(w, *x.side, LumaFrame(u.luma), kSeqPad);
 			Assert::IsTrue(lane.Total() >= 1, L"control: the uncropped debander asks the lane slot (the count is live)");
 			Assert::IsTrue(du.mod.LastCropProductNote().empty(), L"M3: an uncropped debander run has no crop note");
+			Assert::IsFalse(du.mod.LastCropBandsMissing(), L"C4: an uncropped debander run is not the missing-bands case");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(B2P10AndP11CropProductsAreTranslationInvariantAtOddOrigins)
@@ -1005,15 +1040,16 @@ namespace VideoProcessorTest
 			}
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(B2M3EntranceSaysTheDebandersCropProductsOnItsOwnFallbacksId)
+		BEGIN_TEST_METHOD_ATTRIBUTE(B2M3EntranceEngagesTheDebandersCropIdOnlyWhenBandsAreMissing)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(B2M3EntranceSaysTheDebandersCropProductsOnItsOwnFallbacksId)
+		TEST_METHOD(B2M3EntranceEngagesTheDebandersCropIdOnlyWhenBandsAreMissing)
 		{
-			// R-B2-g (M3, host level): a letterboxed main frame through the entrance segment engages "product.debander.crop" with
-			// FallbackCatalog::ProductFallback's reason (the catalogue text + the debander's crop note). Controls: uncropped ->
-			// the .crop id is not engaged; a decline (no crop products at all) -> the parent "product.debander" is engaged and
-			// the .crop id is not.
+			// R-B2-g (M3, host level; C4 engage rule): "product.debander.crop" is a fallback ONLY for a crop product read without
+			// grain-split bands. (a) An ordinary letterboxed frame with bands: success note, the .crop id is NOT engaged.
+			// (b) The same frame with no P10 owner (P11 crop without bands): LastCropBandsMissing, the .crop id is engaged with
+			// FallbackCatalog::ProductFallback's reason (catalogue text + the missing-bands note). (c) Uncropped: not engaged.
+			// (d) A decline (no crop products at all): the parent "product.debander" is engaged and the .crop id is not.
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w);
@@ -1023,18 +1059,39 @@ namespace VideoProcessorTest
 			x.side->ServeBandMemo();
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
 			x.side->Offer(a);
+			const std::string prefix = CropPrefix(LetterboxRect(), BlockEdge());
 			{
 				RecordingEntranceHost host(w.gpu, w.dispatch);
 				DebandSegment ds;
 				RunEntrance(w, host, ds, *x.side, Letterboxed(a.luma), kSeqA);
 				const std::string note = ds.debander.LastCropProductNote();
 				Assert::IsTrue(note.find("rect-anchored lattice") != std::string::npos, ExtendedRangeGpuProbe::ToWide("the crop note: " + note).c_str());
+				Assert::IsTrue(note.compare(0, prefix.size() + std::strlen(kBandsLead), prefix + kBandsLead) == 0,
+					ExtendedRangeGpuProbe::ToWide("C4 success note form: " + note).c_str());
+				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"bands: not the missing-bands case");
+				Assert::IsFalse(host.Engaged("product.debander.crop"), L"bands: an ordinary letterboxed frame does not engage product.debander.crop");
+			}
+			{
+				RegionSide nb;
+				nb.Init(w, false);   // P11 / P12 crop owners without the P10 owner: the P11 crop product has bands == false
+				nb.side->ServeEdgeMap();
+				nb.side->ServeBandMemo();
+				nb.side->Offer(a);
+				RecordingEntranceHost host(w.gpu, w.dispatch);
+				DebandSegment ds;
+				RunEntrance(w, host, ds, *nb.side, Letterboxed(a.luma), kSeqA);
+				Assert::IsTrue(ds.debander.LastCropBandsMissing(), L"no bands: LastCropBandsMissing");
+				const std::string note = ds.debander.LastCropProductNote();
+				Assert::IsTrue(note.compare(0, prefix.size() + std::strlen(kNoBandsLead), prefix + kNoBandsLead) == 0
+					&& note.find(kNoteTail) != std::string::npos,
+					ExtendedRangeGpuProbe::ToWide("C4 missing-bands note form: " + note).c_str());
 				const RecordingEntranceHost::Call* crop = host.Last("product.debander.crop");
-				Assert::IsTrue(crop != nullptr && crop->engaged, L"cropped: product.debander.crop is engaged");
+				Assert::IsTrue(crop != nullptr && crop->engaged, L"no bands: product.debander.crop is engaged");
 				const FallbackCatalog::Decision expect = FallbackCatalog::ProductFallback("product.debander.crop", note);
 				Assert::AreEqual(expect.reason, crop->text, L"the entry is the catalogue text + the debander's crop note");
-				Assert::IsTrue(crop->text.find("debander reads the shared crop products of the active picture: ") == 0,
-					ExtendedRangeGpuProbe::ToWide("the catalogue sentence leads: " + crop->text).c_str());
+				const std::string lead = "debander reads a crop product without grain-split bands for the active picture: " + prefix + kNoBandsLead;
+				Assert::IsTrue(crop->text.compare(0, lead.size(), lead) == 0,
+					ExtendedRangeGpuProbe::ToWide("the catalogue sentence + the missing-bands note lead: " + crop->text).c_str());
 			}
 			{
 				const FrameTex& u = w.Frame(kSeqPad, Bars::Flat);
@@ -1043,6 +1100,7 @@ namespace VideoProcessorTest
 				DebandSegment ds;
 				RunEntrance(w, host, ds, *x.side, LumaFrame(u.luma), kSeqPad);
 				Assert::IsTrue(ds.debander.LastCropProductNote().empty(), L"uncropped: no crop note");
+				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"uncropped: not the missing-bands case");
 				Assert::IsFalse(host.Engaged("product.debander.crop"), L"uncropped: product.debander.crop is not engaged");
 			}
 			{
@@ -1054,6 +1112,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(host.Engaged("product.debander"), L"decline: the parent product.debander is engaged (private path)");
 				Assert::IsFalse(host.Engaged("product.debander.crop"), L"decline: product.debander.crop is not engaged");
 				Assert::IsTrue(ds.debander.LastCropProductNote().empty(), L"decline: no crop note");
+				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"decline: no crop product read, not the missing-bands case");
 			}
 		}
 	};

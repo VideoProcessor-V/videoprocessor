@@ -131,14 +131,15 @@ namespace FallbackPlainTextTest
 			Assert::IsFalse(std::string(FallbackPlainText::Sentence("Dolby Vision metadata")).empty(), L"the live row keeps its sentence");
 		}
 
-		TEST_METHOD(PRepairM3CropSuccessIdsAreCatalogued)
+		TEST_METHOD(PRepairM3CropBandsMissingIdsAreCatalogued)
 		{
-			// P-REPAIR M3: the rect-anchored crop success lines have their own product ids with exact texts,
-			// distinct from the parent "shared split unavailable" entries, and they resolve to plain sentences.
+			// P-REPAIR M3 (C4): the crop success is a status-line suffix, not a fallback. The .crop product ids are fallbacks for
+			// the one degraded case, a crop product read WITHOUT grain-split bands; their catalogue texts say so, they differ
+			// from the parent entries, and they resolve to plain sentences.
 			struct Want { const char* id; const char* parent; const char* text; };
 			const Want wants[] = {
-				{ "product.detail_pulse.crop", "product.detail_pulse", "detail pulse reads the shared crop products of the active picture" },
-				{ "product.debander.crop", "product.debander", "debander reads the shared crop products of the active picture" },
+				{ "product.detail_pulse.crop", "product.detail_pulse", "detail pulse reads a crop product without grain-split bands for the active picture" },
+				{ "product.debander.crop", "product.debander", "debander reads a crop product without grain-split bands for the active picture" },
 			};
 			const std::string unknownPrefix = "A processing step was switched off";
 			for (const Want& w : wants)
@@ -146,11 +147,14 @@ namespace FallbackPlainTextTest
 				const FallbackCatalog::ProductEntry* e = FallbackCatalog::FindProductEntry(w.id);
 				Assert::IsTrue(e != nullptr, L"M3 crop id must be in ProductEntries");
 				Assert::AreEqual(std::string(w.text), std::string(e->text), L"M3 crop catalog text must be exact");
+				Assert::IsTrue(std::string(e->text).find("reads the shared crop products") == std::string::npos,
+					L"the catalogue text is the missing-bands case, not the success wording");
 				const FallbackCatalog::ProductEntry* parent = FallbackCatalog::FindProductEntry(w.parent);
 				Assert::IsTrue(parent != nullptr, L"parent product id stays catalogued");
 				Assert::IsTrue(std::string(parent->text) != std::string(e->text), L"crop line differs from the parent decline line");
 
-				const std::string note = "P11 crop rect (0,16)-(256,112) block 8: rect-anchored lattice";
+				const std::string note = "P11 crop rect (0,16)-(256,112) block 8: no grain-split bands for the crop grid (no P10 crop blocks); "
+					"default display facts for terms 3 zw / 4 z";
 				const FallbackCatalog::Decision d = FallbackCatalog::ProductFallback(w.id, note);
 				Assert::IsTrue(d.engaged, L"ProductFallback engages the crop id");
 				Assert::AreEqual(std::string(w.id), std::string(d.id));
