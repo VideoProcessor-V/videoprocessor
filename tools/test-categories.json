@@ -1184,14 +1184,14 @@
    "value": "CapturePolicyTests::MagewellRecoverFaultsDefaultsFalseOnOriginalAndTogglesOnVpv",
    "category": "ParkedCode",
    "file": "src/VP-V/modules/input/capture/tests/CapturePolicyTests.cpp",
-   "note": "ParkedCode (P-LOST A14, OD-18 a): unit=MagewellCapturePolicy.cpp recovery setters/getters (SetRecoverFaults, RecoverFaults, SetFaultRecoveryDisabled, IsFaultRecoveryDisabled, SetOriginalPathway); register=DIV-CAP-PARK-MWREC. No production caller after A14 (Bill's MagewellCaptureDevice never read them); upstream-PR candidate; runs in the CPU lane."
+   "note": "ParkedCode (P-LOST A14, OD-18 a): unit=MagewellCapturePolicy.cpp recovery setters/getters (SetRecoverFaults, RecoverFaults, SetFaultRecoveryDisabled, IsFaultRecoveryDisabled, SetOriginalPathway); register=DIV-CAP-PARK-MWREC; symbols=SetRecoverFaults,RecoverFaults,SetFaultRecoveryDisabled,IsFaultRecoveryDisabled,SetOriginalPathway. No production caller after A14 (Bill's MagewellCaptureDevice never read them); upstream-PR candidate; runs in the CPU lane."
   },
   {
    "kind": "method",
    "value": "CaptureLayerAuditTests::MagewellRecoverFaultsDefaultsFalseOnOriginalAndTogglesCleanlyOnVpv",
    "category": "ParkedCode",
    "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
-   "note": "ParkedCode (P-LOST A14, OD-18 a): unit=MagewellCapturePolicy.cpp recovery setters/getters (SetRecoverFaults, RecoverFaults, SetFaultRecoveryDisabled, IsFaultRecoveryDisabled, SetOriginalPathway); register=DIV-CAP-PARK-MWREC. No production caller after A14 (Bill's MagewellCaptureDevice never read them); upstream-PR candidate; runs in the CPU lane."
+   "note": "ParkedCode (P-LOST A14, OD-18 a): unit=MagewellCapturePolicy.cpp recovery setters/getters (SetRecoverFaults, RecoverFaults, SetFaultRecoveryDisabled, IsFaultRecoveryDisabled, SetOriginalPathway); register=DIV-CAP-PARK-MWREC; symbols=SetRecoverFaults,RecoverFaults,SetFaultRecoveryDisabled,IsFaultRecoveryDisabled,SetOriginalPathway. No production caller after A14 (Bill's MagewellCaptureDevice never read them); upstream-PR candidate; runs in the CPU lane."
   }
  ]
 }
