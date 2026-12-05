@@ -420,8 +420,8 @@ namespace VideoProcessorTest
 					++asks[id];
 					if (!answer || sentinel == nullptr)
 						return VpSkeleton::LaneSlotSource::State::Absent;
-					out->gpu.resource = sentinel;
-					out->gpu.view = sentinel;
+					out->gpu.resource = const_cast<void*>(static_cast<const void*>(sentinel));   // pl_tex is const (C2440 without it)
+					out->gpu.view = out->gpu.resource;
 					out->gpu.width = static_cast<uint32_t>(sentinel->params.w);
 					out->gpu.height = static_cast<uint32_t>(sentinel->params.h);
 					return VpSkeleton::LaneSlotSource::State::Present;
