@@ -2470,6 +2470,47 @@ bool VpvHostAccess::PrepareRawPayload(
 	return true;
 }
 
+namespace
+{
+	constexpr uint16_t kSceneSeamConsumerId = 0x5343u;   // "SC": unique consumer id for the scene seam's U7 demand (0x444E dither, 0x0600 LED)
+
+	// P6-CUTLAW (prod): on default config (analysis_lane off) U7 has no lane, so the seam raises one (never changes the configuration).
+	void EnsureSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* host, const void* owner)
+	{
+		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+		if (!host || !demand)
+			return;
+		const uint64_t erasures = demand->ExternalErasures(host);
+		if (sa.billSceneDemandActive && sa.billSceneDemandHost == host && sa.billSceneDemandErasures == erasures)
+			return;
+		if (sa.billSceneDemandActive && sa.billSceneDemandHost != nullptr && sa.billSceneDemandHost != host)
+			demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		VpSkeleton::ConsumerDecl c;
+		c.id = kSceneSeamConsumerId;
+		c.name = "input.scene (scene cuts for Bill resets)";
+		VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 0);
+		VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 1);
+		const uint64_t before = demand->ExternalErasures(host);
+		demand->SetRaisingExternalDemand(host, owner, std::vector<VpSkeleton::ConsumerDecl>(1, c),
+			std::vector<VpSkeleton::ProductId>(), std::string("scene cuts (Bill resets)"));
+		sa.billSceneDemandActive = true;
+		sa.billSceneDemandHost = host;
+		sa.billSceneDemandErasures = before;
+	}
+
+	void ClearSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* owner)
+	{
+		if (!sa.billSceneDemandActive)
+			return;
+		if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+			if (sa.billSceneDemandHost != nullptr)
+				demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		sa.billSceneDemandActive = false;
+		sa.billSceneDemandHost = nullptr;
+		sa.billSceneDemandErasures = 0;
+	}
+}
+
 // VPV-GATED
 SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	void* h,
@@ -2488,7 +2529,11 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
+	{
+		if (ImplState* os = VpvHostStore::FindImpl(h))
+			ClearSceneSeamDemand(os->vpv.sourceAnalysis, os);
 		return SceneDetectorResult();
+	}
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return SceneDetectorResult{};
@@ -2511,6 +2556,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	static_cast<void>(timingTimestamp);
 	static_cast<void>(enabled);
 	sa.sceneDetectorSentinelArmed = true;
+	EnsureSceneSeamDemand(sa, h, s);
 	const bool resyncFull = sa.sceneDetector12.ApplyResyncMask(
 		VpResync::TakeIfDriving(s->resync, s->resyncDrive, VpResync::Reader::SceneDetector),
 		sceneDetectorGeneration);
@@ -3672,6 +3718,8 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 					// still live (render/conversion threads already joined above), so SkeletonModule never
 					// retains a stale pl_gpu pointer across ImplState address reuse and ComputeOnce logs
 					// its shutdown summary cleanly. Base RetireOutput()'s OnGpuReleased is then an idempotent no-op.
+					if (ImplState* bound = VpvHostStore::FindImpl(static_cast<void*>(rs->m_boundImpl)))
+						ClearSceneSeamDemand(bound->vpv.sourceAnalysis, bound);
 					VpvHostAccess::OnGpuReleased(static_cast<void*>(rs->m_boundImpl));
 				}
 				else
