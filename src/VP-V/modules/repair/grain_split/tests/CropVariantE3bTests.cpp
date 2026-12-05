@@ -8,7 +8,8 @@
 //   Vpv::Regions::EdgeMapVariantFor(w, h, rect) (EdgeMapFill.h), Vpv::GrainBand::BandMemoVariantFor(bandKey, rect) (BandMemoFill.h;
 //   "...existing args..." resolved as the BandKey the readers already build, the rect in that key's plane pixels).
 // Layout (binding): kEdgeMap and GPU kBandMemo crop products are WHOLE-PLANE sized, exactly 0 outside the rect, taps clamp-replicate
-// at the rect edge; every product stamps its rect and a reader declines a mismatch visibly. Uncropped frames: no new key.
+// at the rect edge. Stamp (INTEGRATOR AMENDMENT 2): these crop products have ONE producer, the owner; the served memo key IS the
+// stamp, and the lane slot never answers a crop key (G1). Uncropped frames: no new key.
 //   E3b-K  key builders: a full rect (zeros or (0, 0, w, h)) adds no crop axis; a crop key's fields are the rect exactly; RectOfKey
 //          inverts them; both owners serve kAxisCrop.
 //   E3b-E  kEdgeMap owner: crop key -> whole plane, 0 outside, inside = the plain law on a frame whose bars replicate the rect edge
@@ -16,13 +17,14 @@
 //   E3b-B  GPU kBandMemo owner: the same four invariants (Full-resolution Taps band; the counters' fills prove compute-once).
 //   E3b-R  readers: the debander takes the kEdgeMap and kBandMemo crop variants (hits, reuse of the crop spot, bars byte-exact);
 //          its kEdgeMap / P12 crop declines are visible; DetailPulse takes the kBandMemo crop variant and declines visibly.
-//   E3b-S  stamp: a product made under another rect (forwarded from a second memo's real owner) is declined visibly by the
-//          reader; control: the same forward under the asked rect is a hit.
+//   E3b-S  stamp = the memo key: a crop key is never answered by the lane slot (only the owner serves it), directly and through
+//          the debander / detail pulse on a letterboxed frame; control: the same lane slot answers the plain key, and an uncropped
+//          frame does ask it.
 //   E3b-M  measured picture path (Lead 2): bars byte-exact, uncropped frames bit-identical to a c9a7edae8-equivalent owner set
 //          (forwards plain keys only: no crop axis), inside the rect max/mean diff vs the private crop path logged, bound = the
 //          deband threshold; compute-once per (frame, rect); perturbed bars leave the picture unchanged.
 // RED at the current base by construction (RectOfKey, EdgeMapVariantFor, BandMemoVariantFor, ActiveRect do not exist; at c9a7edae8
-// the readers skip before acquiring and the GPU band fill declines crop keys).
+// the readers skip before acquiring and the GPU band fill declines crop keys). Names as committed by blue E3b (6d9321509).
 #include "pch.h"
 #include <VP-V/tests/support/CropVariantE3bRig.h>
 
@@ -295,48 +297,63 @@ namespace VideoProcessorTest
 			Assert::IsTrue(band.cropAsks == bandAsks && p11.cropAsks == p11Asks, L"control: a whole picture asks no crop variant");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(EdgeMapAndBandMemoReadersDeclineAProductStampedWithAnotherRect)
+		BEGIN_TEST_METHOD_ATTRIBUTE(EdgeMapAndBandMemoCropKeysAreNeverAnsweredByTheLaneSlot)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(EdgeMapAndBandMemoReadersDeclineAProductStampedWithAnotherRect)
+		TEST_METHOD(EdgeMapAndBandMemoCropKeysAreNeverAnsweredByTheLaneSlot)
 		{
-			// E3b-S: the reader's memo forwards the source memo's REAL crop products. Frame A: the asked rect (control: a hit).
-			// Frame B: the rect moved kShift rows inward, so the product carries another rect's stamp -> visible decline.
+			// E3b-S (INTEGRATOR AMENDMENT 2): the lane slot (bound, answering kEdgeMap / kBandMemo with its plain product) is never
+			// asked for a crop key; the owner serves it. Negative control: the same lane slot answers the plain key.
+			LaneStub lane;
+			lane.watched = { VpSkeleton::kEdgeMap, VpSkeleton::kBandMemo };
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
-			Side& src = w.AddSide();
-			src.ServeHalfLuma();
-			src.ServeEdgeMap();
-			src.ServeBandMemo();
-			Side& rd = w.AddSide();
-			Forward edge, band;
-			edge.source = &src;
-			edge.id = VpSkeleton::kEdgeMap;
-			edge.shiftedSeq = kSeqB;
-			band.source = &src;
-			band.id = VpSkeleton::kBandMemo;
-			band.shiftedSeq = kSeqB;
-			rd.Register(VpSkeleton::kEdgeMap, R::kEdgeMapUnit, ForwardFill(R::MakeEdgeMapOwnerFill(0), edge));
-			rd.Register(VpSkeleton::kBandMemo, GB::kBandMemoUnit, ForwardFill(GB::MakeBandMemoOwnerFill(0), band));
+			Side& s = w.AddSide();
+			s.ServeHalfLuma();
+			s.ServeEdgeMap();
+			s.ServeBandMemo();
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
 			const FrameTex& b = w.Frame(kSeqB, Bars::Flat);
-			for (Side* s : { &src, &rd })
+			s.Offer(a);
+			s.Offer(b);
+			lane.sentinel = a.half;
+			lane.Bind(*s.memo);
+			const G::ActiveRect r = LetterboxRect();
+			const VK edgeCrop = R::EdgeMapVariantFor(kW, kH, r);
+			const VK bandCrop = GB::BandMemoVariantFor(FullBand(), r);
+			const std::pair<VpSkeleton::ProductId, VK> cases[] = { { VpSkeleton::kEdgeMap, edgeCrop }, { VpSkeleton::kBandMemo, bandCrop } };
+			for (const auto& c : cases)
 			{
-				s->Offer(a);
-				s->Offer(b);
+				const uint64_t fills = s.Fills(c.first);
+				const VpSkeleton::AcquireResult cr = s.Get(c.first, kSeqA, c.second);
+				Assert::IsTrue(cr.Ok() && cr.source == VpSkeleton::AcquireSource::Memo, L"a crop key is served by the owner (memo spot)");
+				Assert::IsTrue(TexOf(cr) != a.half, L"the crop product is not the lane's plain product");
+				Assert::AreEqual(fills + 1, s.Fills(c.first), L"the owner filled the crop key");
+				Assert::AreEqual(0, lane.Asks(c.first), L"the lane slot was never asked for the crop key");
+				// Negative control: the plain (default) key of the same product IS answered by the lane slot.
+				const VpSkeleton::AcquireResult pr = s.Get(c.first, kSeqA, VK{});
+				Assert::IsTrue(pr.Ok() && pr.source == VpSkeleton::AcquireSource::LaneSlot && TexOf(pr) == a.half,
+					L"control: the bound lane slot answers the plain key");
+				Assert::AreEqual(1, lane.Asks(c.first), L"control: the lane slot is live for this product");
 			}
-			DebandRun same(w.gpu);
-			same.Apply(w, rd, Letterboxed(a.luma), kSeqA);
-			Assert::AreEqual(1ull, same.mod.EdgeMapHits(), ExtendedRangeGpuProbe::ToWide("control kEdgeMap: " + same.mod.LastEdgeMapFallback()).c_str());
-			Assert::AreEqual(1ull, same.mod.BandMemoHits(), ExtendedRangeGpuProbe::ToWide("control kBandMemo: " + same.mod.LastBandMemoFallback()).c_str());
-			Assert::IsTrue(edge.cropAsks >= 1 && band.cropAsks >= 1, L"control: the crop keys reached the forwarding fills");
 
-			DebandRun moved(w.gpu);
-			moved.Apply(w, rd, Letterboxed(b.luma), kSeqB);
-			Assert::AreEqual(0ull, moved.mod.EdgeMapHits(), L"a kEdgeMap stamped with another rect is not read");
-			Assert::AreEqual(0ull, moved.mod.BandMemoHits(), L"a kBandMemo stamped with another rect is not read");
-			Assert::IsFalse(moved.mod.LastEdgeMapFallback().empty(), L"the kEdgeMap stamp mismatch is visible");
-			Assert::IsFalse(moved.mod.LastBandMemoFallback().empty(), L"the kBandMemo stamp mismatch is visible");
+			// Through the readers on a letterboxed frame: hits, and no ask reaches the lane slot.
+			lane.answer = false;
+			lane.asks.clear();
+			DebandRun d(w.gpu);
+			d.Apply(w, s, Letterboxed(b.luma), kSeqB);
+			PulseRun p(w.gpu);
+			p.Apply(w, s, b.luma, kSeqB, true);
+			Assert::AreEqual(1ull, d.mod.EdgeMapHits(), ExtendedRangeGpuProbe::ToWide("kEdgeMap: " + d.mod.LastEdgeMapFallback()).c_str());
+			Assert::AreEqual(1ull, d.mod.BandMemoHits(), ExtendedRangeGpuProbe::ToWide("kBandMemo: " + d.mod.LastBandMemoFallback()).c_str());
+			Assert::AreEqual(1ull, p.mod.BandMemoHits(), ExtendedRangeGpuProbe::ToWide("pulse kBandMemo: " + p.mod.LastBandMemoFallback()).c_str());
+			Assert::AreEqual(0, lane.Total(), L"letterboxed readers: no kEdgeMap / kBandMemo ask reached the lane slot");
+			// Control: an uncropped frame asks the plain kEdgeMap, which the lane slot is asked for first.
+			const FrameTex& u = w.Frame(kSeqPad, Bars::Flat);
+			s.Offer(u);
+			DebandRun du(w.gpu);
+			du.Apply(w, s, LumaFrame(u.luma), kSeqPad);
+			Assert::IsTrue(lane.Asks(VpSkeleton::kEdgeMap) >= 1, L"control: the uncropped debander asks the lane slot (the count is live)");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(LetterboxedPicturePathIsMeasuredAgainstThePrivateCropPath)
