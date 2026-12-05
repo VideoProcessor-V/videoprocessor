@@ -54,6 +54,10 @@ struct HdrInferenceSignal
 	uint64_t signalKey = 0;             // signal contract identity; change starts a new epoch
 };
 
+// HI-2: the colorimetry of a signal (colorspace, EOTF, HDR InfoFrame, LLDV indication, DV tunnel); NOT the signal key, rate,
+// mode or bit depth. An SDR veto carries across an epoch change (and a signal gap) while this stays the same.
+uint64_t HdrColorimetryKey(const HdrInferenceSignal& signal);
+
 struct HdrInferenceEligibility
 {
 	bool eligible = false;
@@ -157,7 +161,7 @@ private:
 	// The SDR veto is VP's; Bill's original heuristic has none.
 	bool VetoOn() const { return m_options.sdrVeto && !m_options.originalHeuristic; }
 	HdrInferenceUpdate Flip(HdrInferenceEvent event);
-	void StartEpoch(uint64_t nowMs, uint64_t signalKey);
+	void StartEpoch(uint64_t nowMs, uint64_t signalKey, uint64_t colorKey);
 	void ResetShots();
 
 	HdrInferenceOptions m_options;
@@ -165,6 +169,8 @@ private:
 	const char* m_reason = "newlldv off";
 	uint64_t m_epoch = 0;
 	uint64_t m_signalKey = 0;
+	uint64_t m_colorKey = 0;   // HI-2: HdrColorimetryKey of the current epoch's signal
+	HdrInferenceState m_suspendedFrom = HdrInferenceState::InferredPq;   // HI-2: the state a signal gap suspended
 	uint64_t m_candidateSinceMs = 0;
 	// Veto bookkeeping for the current shot and epoch.
 	uint64_t m_lastPictureMs = 0;
