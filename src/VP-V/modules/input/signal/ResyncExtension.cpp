@@ -662,6 +662,10 @@ namespace Vpv
 						if (!h->driveStatus.empty())
 							events += " | " + h->driveStatus;
 					}
+					const unsigned long long absorbs = h->pulldownAbsorbs.load(std::memory_order_relaxed);
+					const unsigned long long drops = h->pulldownLockDrops.load(std::memory_order_relaxed);
+					if (h->shadow.Driving() && (absorbs != 0 || drops != 0))
+						events += " | pulldown: " + std::to_string(absorbs) + " seek(s) absorbed, " + std::to_string(drops) + " rate lock drop(s)";
 					const unsigned long long noEngine = h->motionNoEngine.load(std::memory_order_relaxed);
 					if (h->shadow.Driving() && noEngine != 0)
 						events += " | motion: " + std::to_string(noEngine) + " era(s) with no vector engine";
@@ -745,9 +749,12 @@ namespace Vpv
 			PulldownStep step;
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			VpIndicator::CounterMask changed = 0;
+			VpResync::PulldownResyncAction action;
+			bool edge = false;
 			if (h)
 			{
 				step.driving = h->shadow.Driving();
+				edge = h->pulldownModeEdge.Consume(step.driving);   // left `on` (off or shadow): one reset
 				const uint64_t cursorSeq = h->shadow.PulldownCursorSeq();
 				if (step.driving && cursorSeq != 0)
 				{
@@ -761,15 +768,24 @@ namespace Vpv
 							h->pulldownEra = indicator->Era();
 						}
 						const bool latched = h->pulldownCursor.Has();
+						const uint64_t fromSeq = h->pulldownSeq;
 						changed = h->pulldownCursor.Advance(*indicator, cursorSeq);
+						h->pulldownSeq = cursorSeq;
 						if (!latched)
 							changed = 0;   // the first read only latches (no action on entering `on`)
+						else if (changed != 0)
+						{
+							// The cadence-class row is the detector's own lock-resolution law (RelatchSignalHz), so the
+							// policy gets no class function: a timing event only re-derives the rate (P6-PULLDOWN).
+							action = VpResync::PulldownResyncPolicy::DecideFromIndicator(*indicator, fromSeq, cursorSeq, changed,
+								false, 0.0, 0.0, VpResync::PulldownResyncPolicy::ClassFn());
+						}
 					}
 				}
 				else if (h->pulldownCursor.Has())
 					h->pulldownCursor.Reset();   // left `on`: a later `on` latches afresh
 			}
-			if (resetRequest || (changed & VpIndicator::Bit(VpIndicator::kFull)) != 0)
+			if (resetRequest || edge || action.reset)
 			{
 				step.reset = true;
 				// The request's own FULL (the new generation's first frame) must not reset it again.
@@ -777,8 +793,21 @@ namespace Vpv
 					h->pulldownCursor.Reset();
 				return step;
 			}
-			step.relatchTiming = (changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
+			if (action.absorb)
+			{
+				step.absorb = true;
+				if (h)
+					h->pulldownAbsorbs.fetch_add(1, std::memory_order_relaxed);
+				return step;
+			}
+			step.relatchTiming = action.rederiveHz;
 			return step;
+		}
+
+		void NotePulldownLockDrop(const void* host)
+		{
+			if (const std::shared_ptr<HostResync> h = SnapshotFor(host))
+				h->pulldownLockDrops.fetch_add(1, std::memory_order_relaxed);
 		}
 
 		void RegisterResyncExtension()

@@ -241,8 +241,15 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 		const int previousCycle = m_pulldown.Cycle();
 		const int previousUnique = m_pulldown.Unique();
 
+		if (pulldownResync.absorb)
+		{
+			// A seek-class FULL: keep the lock, re-phase in place (P6-PULLDOWN).
+			m_pulldown.MarkDiscontinuity();
+			m_pulldownForceGap = true;
+		}
 		if (pulldownResync.relatchTiming && m_pulldown.RelatchSignalHz(signalHz))
 		{
+			Vpv::Resync::NotePulldownLockDrop(impl);
 			DebugLog::Log(
 				"Pulldown: signal rate moved to %.3f Hz beyond the lock's resolution "
 				"(resync timing); lock dropped",

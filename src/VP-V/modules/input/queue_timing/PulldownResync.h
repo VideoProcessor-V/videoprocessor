@@ -10,8 +10,8 @@
 #include <cstdint>
 #include <functional>
 
-// Pulldown reader policy for resync_event = on (Q0-A). Pure helpers; INERT until the renderer's
-// pulldown call site uses them. The detector itself (PulldownDetector.h, incl. its 0.5% signal-rate
+// Pulldown reader policy for resync_event = on (Q0-A). Pure helpers; WIRED: ResyncExtension's
+// PulldownResyncStep (resync_event = on) applies them (P6-PULLDOWN). The detector itself (PulldownDetector.h, incl. its 0.5% signal-rate
 // backstop) is not touched. No rate, cadence or resolution is fixed here: the cadence class is a
 // function the caller supplies, the rates are measured.
 namespace VpResync {
