@@ -909,65 +909,289 @@
   {
    "kind": "method",
    "value": "CaptureLayerAuditTests::DisplayModeConstructorFollowsRefreshPolicy",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-RATE-01): asserts 144/240/15 Hz acceptance on untouched Bill DisplayMode.cpp (Bill-Reset 0); Vpv::DisplayModePolicy and ValidateDisplayModeRefreshRatePolicy remain active in CPU lane."
+   "note": "UpstreamPrPending (ruling #798, DIV-RATE-01): asserts 144/240/15 Hz acceptance on untouched Bill DisplayMode.cpp (Bill-Reset 0); Vpv::DisplayModePolicy and ValidateDisplayModeRefreshRatePolicy (DisplayModeRateLog.cpp) are ParkedCode: tested in the CPU lane, not in the shipping build. upstreamPr=Bill DisplayMode.cpp; register=DIV-RATE-01."
   },
   {
    "kind": "method",
    "value": "CaptureLayerAuditTests::BitsPerPixelCoversEveryDeckLinkRgbPacking",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-CAP-07): asserts R10b/R10l/R12L bpp on untouched Bill VideoFrameEncoding.cpp (Bill-Reset 0); Vpv::FileEncoding::BitsPerPixel covers them in CPU lane."
+   "note": "UpstreamPrPending (ruling #798, DIV-CAP-07): asserts R10b/R10l/R12L bpp on untouched Bill VideoFrameEncoding.cpp (Bill-Reset 0); Vpv::FileEncoding::BitsPerPixel (VpvTwoPlaneEncoding.h) covers them in the CPU lane; that helper has no production caller (the FileEncoding namespace itself ships). upstreamPr=Bill VideoFrameEncoding.cpp; register=DIV-CAP-07."
   },
   {
    "kind": "method",
    "value": "FileFrameFormatterTests::NoopFormatterDeclaresTheFileContracts",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/FileFrameTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-CAP-08): asserts NV12/P010/P016 contracts on untouched Bill CNoopVideoFrameFormatter.cpp (Bill-Reset 0); VP-V CTwoPlane420VideoFrameFormatter tests remain active in CPU lane."
+   "note": "UpstreamPrPending (ruling #798, DIV-CAP-08): asserts NV12/P010/P016 contracts on untouched Bill CNoopVideoFrameFormatter.cpp (Bill-Reset 0); VP-V CTwoPlane420VideoFrameFormatter (ships: LvrHostAccess.inl creates it) keeps its own tests in the CPU lane. upstreamPr=Bill CNoopVideoFrameFormatter.cpp; register=DIV-CAP-08."
   },
   {
    "kind": "method",
    "value": "DisplayRuleExpressionAuditTests::UnknownVariableIsConsistentAcrossNotEqualAndNegation",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts Kleene 3-valued negation on untouched Bill DisplayRuleExpression.h evaluator (Bill-Reset 0)."
+   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts Kleene 3-valued negation on untouched Bill DisplayRuleExpression.h evaluator (Bill-Reset 0). upstreamPr=Bill DisplayRuleExpression.h; register=DIV-RULE-01."
   },
   {
    "kind": "method",
    "value": "DisplayRuleExpressionAuditTests::ExponentNumbersAreNotSplitAsRanges",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01 / DR-P3-RANGE): asserts 1e-3 exponent parsing on untouched Bill DisplayRuleExpression.h (Bill-Reset 0)."
+   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01 / DR-P3-RANGE): asserts 1e-3 exponent parsing on untouched Bill DisplayRuleExpression.h (Bill-Reset 0). upstreamPr=Bill DisplayRuleExpression.h; register=DIV-RULE-01."
   },
   {
    "kind": "method",
    "value": "DisplayRuleExpressionAuditTests::SourceRateRoundsToTheNearestWholeRate",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts StateVariables::LookupVideoState rounding on untouched Bill StateVariables.cpp (Bill-Reset 0)."
+   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts StateVariables::LookupVideoState rounding on untouched Bill StateVariables.cpp (Bill-Reset 0). upstreamPr=Bill StateVariables.cpp; register=DIV-RULE-01."
   },
   {
    "kind": "method",
    "value": "BugHunt20261017CaptureTests::DeckLinkRec601MapsActiveLinesToTheStandard",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/BugHunt20261017CaptureTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-CAP-04): asserts 2-arg Rec.601 Translate on untouched Bill BlackMagicDeckLinkTranslate.cpp (Bill-Reset 0); VP-V 3/4-arg Translate tests remain active in CPU lane."
+   "note": "UpstreamPrPending (ruling #798, DIV-CAP-04): asserts 2-arg Rec.601 Translate on untouched Bill BlackMagicDeckLinkTranslate.cpp (Bill-Reset 0); VP-V 3/4/5-arg Translate (DeckLinkTranslatePolicy.cpp) is ParkedCode: tested in the CPU lane, not in the shipping build. upstreamPr=Bill BlackMagicDeckLinkTranslate.cpp; register=DIV-CAP-04."
   },
   {
    "kind": "method",
    "value": "BugHunt2CaptureTests::TimingClockDiffKeepsSubMillisecondPrecision",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/BugHunt2CaptureTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0)."
+   "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0). upstreamPr=Bill TimingClock.cpp; register=DIV-TIM-02."
   },
   {
    "kind": "method",
    "value": "QueueTimingFixesTests::TimingClockDiffKeepsTheFraction",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
-   "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0)."
+   "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0). upstreamPr=Bill TimingClock.cpp; register=DIV-TIM-02."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt20261017CaptureTests::Rec601AtHdTakesTheSamePrimariesOnBothCaptureCards",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/BugHunt20261017CaptureTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp+CaptureColorimetry.cpp; register=DIV-CAP-PARK-DLT+DIV-CAP-PARK-CC. Code compiled only into the Test project (no production caller); the test links Translate(5-arg), Rec601ColorSpace, RateIs625Family from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt20261017CaptureTests::CaptureDisplayFixesOffRestoresTheEarlierBehaviour",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/BugHunt20261017CaptureTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links Translate(3/4-arg) from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt20261017CaptureTests::Rec601FlagAndAviColorimetryDecideTheMatrix",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/BugHunt20261017CaptureTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=CaptureColorimetry.cpp; register=DIV-CAP-PARK-CC. Code compiled only into the Test project (no production caller); the test links DecodeAviColorimetry, Rec601ColorSpace from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt2CaptureTests::DeckLinkRec601OnHdAndUhdRastersIsCarriedThrough",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/BugHunt2CaptureTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links Translate(4/5-arg) from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt2CaptureTests::DeckLinkRateFamilyIsDerivedFromTheMeasuredRate",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/BugHunt2CaptureTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links DeckLinkRateIs625Family from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt2CaptureTests::DeckLinkYCbCr12DefaultKeepsBtbWtw",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/BugHunt2CaptureTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links DeckLinkIsYCbCr12, DeckLinkYCbCr12AsRgb12/AsV210, ParseDeckLinkYCbCr12Capture from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DeckLinkDci2997IsThirtyThousandOver1001",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links TranslateDeckLinkDisplayMode from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DeckLinkDci60IsInTheTable",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links TranslateDeckLinkDisplayMode from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DeckLinkTableRatesMatchTheirModeNames",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links DeckLinkModeTableFrameRate, TranslateDeckLinkDisplayMode from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DeckLinkModeMissingFromTableIsBuiltFromTheCard",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links DeckLinkModeTableFrameRate, TranslateDeckLinkDisplayMode from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DeckLinkModeMissingFromTableWithoutRateIsRejected",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links TranslateDeckLinkDisplayMode from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DeckLinkTableStaysAuthoritativeForKnownModes",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links TranslateDeckLinkDisplayMode from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::RefreshPolicyAcceptsTenTo240Hz",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DisplayModeRateLog.cpp; register=DIV-CAP-PARK-DMR. Code compiled only into the Test project (no production caller); the test links Vpv::DisplayModePolicy::IsRefreshRateSupported/IsRefreshRateUnusual from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::NanosecondsPerFrameReturnsTheRoundedPeriod",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DisplayModeRateLog.cpp; register=DIV-CAP-PARK-DMR. Code compiled only into the Test project (no production caller); the test links Vpv::DisplayModePolicy::NanosecondsPerFrame from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CapturePolicyTests::DeckLinkDeliveryModeFpsPrefersCardRateAndFallsBackCleanly",
+   "category": "ParkedCode",
+   "file": "src/VP-V/modules/input/capture/tests/CapturePolicyTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkCapturePolicy.cpp; register=DIV-CAP-PARK-DLC. Code compiled only into the Test project (no production caller); the test links VpvCapturePolicy::DeckLinkDeliveryModeFps from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CapturePolicyTests::DeckLinkTranslatePolicyYCbCr12EotfAndColorSpaceRules",
+   "category": "ParkedCode",
+   "file": "src/VP-V/modules/input/capture/tests/CapturePolicyTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links DeckLinkIsYCbCr12, DeckLinkYCbCr12AsRgb12/AsV210, ParseDeckLinkYCbCr12Capture, ReadDeckLinkYCbCr12Preference, Translate(5-arg) from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CapturePolicyTests::DeckLinkDisplayModeAndPixelFormatFallbackTables",
+   "category": "ParkedCode",
+   "file": "src/VP-V/modules/input/capture/tests/CapturePolicyTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links TranslateDeckLinkDisplayMode (both overloads) from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "ConfigFileTestsVpv::DeckLinkYCbCr12CaptureChoice",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/ConfigFileVpvTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DeckLinkTranslatePolicy.cpp; register=DIV-CAP-PARK-DLT. Code compiled only into the Test project (no production caller); the test links DeckLinkIsYCbCr12, DeckLinkYCbCr12AsRgb12/AsV210, ReadVpvDeckLinkCaptureFormatPreferences from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "VpvDolbyVisionTunnelFormatterAvx2Tests::DisplayModeRateLogPolicyBoundsAndNanoseconds",
+   "category": "ParkedCode",
+   "file": "src/VP-V/modules/input/signal/tests/VpvDolbyVisionTunnelFormatterAvx2Tests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DisplayModeRateLog.cpp; register=DIV-CAP-PARK-DMR. Code compiled only into the Test project (no production caller); the test links Vpv::DisplayModePolicy::*, ValidateDisplayModeRefreshRatePolicy from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "DirectShowRateMatrix::DefaultQueueIsFiveAtEveryRate",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/GeneralRateMatrixTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DirectShowRatePolicy.cpp; register=DIV-CAP-PARK-DSR. Code compiled only into the Test project (no production caller); the test links DirectShowRatePolicy::StartupBufferingFrames from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "DirectShowRateMatrix::NominalZeroMatchesLegacyBelow30",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/GeneralRateMatrixTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DirectShowRatePolicy.cpp; register=DIV-CAP-PARK-DSR. Code compiled only into the Test project (no production caller); the test links DirectShowRatePolicy::StartupBufferingFrames from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "DirectShowRateMatrix::DeliberateDifferences",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/GeneralRateMatrixTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DirectShowRatePolicy.cpp; register=DIV-CAP-PARK-DSR. Code compiled only into the Test project (no production caller); the test links DirectShowRatePolicy::StartupBufferingFrames from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "DirectShowRateMatrix::DeliveryHold",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/GeneralRateMatrixTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=DirectShowRatePolicy.cpp; register=DIV-CAP-PARK-DSR. Code compiled only into the Test project (no production caller); the test links DirectShowRatePolicy::DeliveryHoldTimeoutUs from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "H3TimingTests::F3ArrivalRateRecoversWithinSecondsOfALockChange",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/H3TimingTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links AlphaArrivalRateEstimator::Add/RateHz from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::CadenceCorrectionComparesRatesOnOneClock",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links VpvAlphaCadenceCorrectionPolicy::Evaluate from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::ArrivalRateCountsMissedFramesAndIgnoresUpdates",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links AlphaArrivalRateEstimator::Add/RateHz from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::CadencePhaseIsBounded",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links VpvAlphaCadenceCorrectionPolicy::Evaluate from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::NominalFallbackRateDoesNotFeedTheFilter",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links VpvAlphaCadenceCorrectionPolicy::Evaluate from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::CadenceTimingsAreSeconds",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links Vpv::CadencePolicy::FilterAlpha/FramesFor from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::DisabledCadencePolicyForgetsItsPhase",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "ParkedCode (P-LOST A11b, owner Q3 a): unit=AlphaArrivalRate.cpp; register=DIV-CAP-PARK-AAR. Code compiled only into the Test project (no production caller); the test links VpvAlphaCadenceCorrectionPolicy::Evaluate from that unit (dumpbin UNDEF evidence). Bill PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CapturePolicyTests::MagewellRecoverFaultsDefaultsFalseOnOriginalAndTogglesOnVpv",
+   "category": "ParkedCode",
+   "file": "src/VP-V/modules/input/capture/tests/CapturePolicyTests.cpp",
+   "note": "ParkedCode (P-LOST A14, OD-18 a): unit=MagewellCapturePolicy.cpp recovery setters/getters (SetRecoverFaults, RecoverFaults, SetFaultRecoveryDisabled, IsFaultRecoveryDisabled, SetOriginalPathway); register=DIV-CAP-PARK-MWREC; symbols=SetRecoverFaults,RecoverFaults,SetFaultRecoveryDisabled,IsFaultRecoveryDisabled,SetOriginalPathway. No production caller after A14 (Bill's MagewellCaptureDevice never read them); upstream-PR candidate; runs in the CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::MagewellRecoverFaultsDefaultsFalseOnOriginalAndTogglesCleanlyOnVpv",
+   "category": "ParkedCode",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "ParkedCode (P-LOST A14, OD-18 a): unit=MagewellCapturePolicy.cpp recovery setters/getters (SetRecoverFaults, RecoverFaults, SetFaultRecoveryDisabled, IsFaultRecoveryDisabled, SetOriginalPathway); register=DIV-CAP-PARK-MWREC; symbols=SetRecoverFaults,RecoverFaults,SetFaultRecoveryDisabled,IsFaultRecoveryDisabled,SetOriginalPathway. No production caller after A14 (Bill's MagewellCaptureDevice never read them); upstream-PR candidate; runs in the CPU lane."
   }
  ]
 }
