@@ -12,13 +12,16 @@
 
 #include "DelayBudget.h"
 
+#include <VP-V/core/lib/GeneralRate.h>
+
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace DelayBudget
 {
 	// The display refresh used where VP has not measured one (the Config card before VP has run,
-	// the CPU tests): the owner's FL35 mode. The renderer always passes its measured refresh.
+	// the CPU tests): the owner's 60 Hz display mode. The renderer always passes its measured refresh.
 	constexpr double kReferenceRefreshHz = 60.0;
 
 	struct Model
@@ -50,9 +53,28 @@ namespace DelayBudget
 	}
 
 	// 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 / 60.
+	// GENERAL-REF: reference table, used only before VP has measured a source rate (see LadderRates)
 	inline std::vector<double> StandardRates()
 	{
 		return { 24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0, 50.0, 60000.0 / 1001.0, 60.0 };
+	}
+
+	// The rates the delay card plans with (CF-U1): the measured source rates (finite, > 0, de-duplicated
+	// within GeneralRate::kRateTolerance, ascending), reference = false. With none measured: StandardRates()
+	// and reference = true, so the caller says the plan uses reference rates.
+	inline std::vector<double> LadderRates(const std::vector<double>& measuredRates, bool& reference)
+	{
+		std::vector<double> rates;
+		for (double fps : measuredRates)
+			if (GeneralRate::Measured(fps))
+				rates.push_back(fps);
+		std::sort(rates.begin(), rates.end());
+		std::vector<double> distinct;
+		for (double fps : rates)
+			if (distinct.empty() || fps > distinct.back() * (1.0 + GeneralRate::kRateTolerance))
+				distinct.push_back(fps);
+		reference = distinct.empty();
+		return reference ? StandardRates() : distinct;
 	}
 
 	// The smallest whole-millisecond total that gives `frames` queued frames at every rate in

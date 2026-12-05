@@ -1154,13 +1154,19 @@ namespace Vpv
 
 		QString DelaySummary(const Host& host, const Table& table)
 		{
-			const std::vector<double> rates = DelayBudget::StandardRates();
+			// CF-U1: no live renderer channel carries measured rates or the refresh to the Config (the status lines
+			// mirror the fallback heading only), so none are passed: the plan uses the labelled reference rates.
+			bool referenceRates = false;
+			const std::vector<double> rates = DelayBudget::LadderRates(std::vector<double>(), referenceRates);
 			const double recommended = DelayBudget::BudgetForFrames(table.recommendedFrames, rates);
 			QString text = QStringLiteral(
 				"<b>Total delay.</b> One value, the same at every frame rate, so your AVR's fixed audio delay always matches. "
 				"<b>Recommended: %1 ms</b> (4 queued frames at 23.976p, the slowest rate, on a %2 Hz display; VP plans with "
 				"the display refresh it measures, so a faster display needs less). Shorter settings still work: the "
 				"look-ahead features fall back to 3 or 2 frames.").arg(recommended, 0, 'f', 0).arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
+			if (referenceRates)
+				text += QStringLiteral("<br>Planned at the reference rates (VP has not measured a source yet), on the "
+					"reference %1 Hz refresh.").arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
 			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
 			const QString delayRoot = Q(table.delaySection);
 			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();
