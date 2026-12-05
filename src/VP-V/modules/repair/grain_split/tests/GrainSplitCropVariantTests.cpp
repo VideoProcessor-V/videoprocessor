@@ -18,8 +18,11 @@
 // RED at c9a7edae8 by construction (ActiveRect, Frame::active, CheckFit's rect, VariantFor's rect, LocalSplitRuns).
 // P-REPAIR B2 (prepair-b2-spec.md s4): a crop Frame's block grid is ceil(rw/B) x ceil(rh/B) (was ceil(w/B) x ceil(h/B)).
 #include "pch.h"
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/PRepairTextureFixtures.h>
+#include <VP-V/tests/support/DispatchPassCensus.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/VariantKey.h>
@@ -367,13 +370,20 @@ namespace VideoProcessorTest
 			p.grainSplit = true;
 			p.memo = rig.memo.get();
 			p.sequence = CropRig::kSeq;
+			// CF-D A: the split needs the shared P11 too (no private tensor): the P11 owner serves the crop variant of the active rect.
+			Assert::IsTrue(rig.memo->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+				Vpv::Regions::kP11CropUnit, Vpv::Regions::MakeP11CropOwnerFill()) == VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"P11 owner registered");
 			pl_frame out{};
+			VpvTestSupport::PassCensus census(rig.dispatch);   // CF-D: the private-pass check reads the passes run (accessor deleted)
 			Assert::IsTrue(deband.Apply(rig.gpu, rig.dispatch, frame, p, out), ExtendedRangeGpuProbe::ToWide(deband.LastError()).c_str());
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"the owner computed P10 for the debander (the crop variant)");
 			const G::Frame* crop = rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10, LetterboxRect()));
 			Assert::IsNotNull(crop);
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"... under the crop key (reused, not recomputed)");
-			Assert::IsNull(deband.SplitLowTextureForTest(0, 0), L"no private low-band pass");
+			Assert::AreEqual(0, census.Count("VideoProcessor deband: grain split (half"), L"no private low-band pass");
+			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(),
+				ExtendedRangeGpuProbe::ToWide("served by the P10 + P11 crop variants: " + VpvTestSupport::PauseReason(deband)).c_str());
 
 			const std::vector<uint8_t> outBytes = RawBytes(rig.gpu, out.planes[0].texture);
 			Assert::AreEqual(static_cast<size_t>(kCw) * kCh * 2, outBytes.size(), L"r16 output");
@@ -488,7 +498,9 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireResult r = rig.memo->Acquire(VpSkeleton::kP10GrainSplit, seqRgb, VpSkeleton::AcquireForm::Gpu, key);
 			Assert::IsFalse(r.Ok(), L"RE-G2: an RGB source has no luma plane; the luma variant must decline (served at e25669215)");
 			Assert::IsTrue(r.cause == VpSkeleton::AcquireCause::OwnerDeclined, L"RE-G2: the decline is the owner's (visible)");
-			Assert::AreEqual(std::string("grain split variant: RGB source has no luma plane"), rig.owner.LastError(),
+			// CF-D D3 (blue df5bff141): an RGB frame is split per component (plane 1..3); the luma key (plane 0) still declines, saying so.
+			Assert::AreEqual(std::string("grain split variant: RGB source has no luma plane (ask plane 1..3 = the R, G, B component)"),
+				rig.owner.LastError(),
 				L"RE-G2: the pinned decline cause");
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"RE-G2: no split is computed for the declined RGB request");
 			rig.memo->OnSeal(seqRgb);

@@ -5,6 +5,7 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 
 namespace VideoProcessorTest
 {
@@ -234,7 +235,16 @@ namespace VideoProcessorTest
 			VpDebander::Module deband;
 			pl_frame lumaOnly = source;
 			lumaOnly.num_planes = 1;
+			// CF-D A: the split runs on the shared products only (P10 + P11 from their owners, made once per frame by the memo, then
+			// reused by every timed call: the line is the debander's own cost on top of products other readers share).
+			VpvTestSupport::DebandSharedProducts products(gpu, VpvTestSupport::DebandSharedProducts::kP10
+				| VpvTestSupport::DebandSharedProducts::kP11, W, H);
+			products.Offer(1u, lumaOnly);
+			params.memo = products.Memo();
+			params.sequence = 1u;
 			timed("VP debander (luma, 4K), grain split (default)", [&] { return deband.Apply(gpu, dispatch, lumaOnly, params, out); });
+			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(),
+				ExtendedRangeGpuProbe::ToWide("grain split served by the shared products: " + VpvTestSupport::PauseReason(deband)).c_str());
 			Assert::IsTrue(out.planes[0].texture && out.planes[0].texture != lumaTex &&
 				out.planes[0].texture->params.w == W && out.planes[0].texture->params.h == H,
 				L"VP debander (grain split) produced a 4K output texture");
