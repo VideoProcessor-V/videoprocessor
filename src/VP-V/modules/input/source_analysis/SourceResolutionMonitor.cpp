@@ -1214,8 +1214,16 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SetSourceIdSafetyRules(bool on) { chainEst->SetSafetyRules(on); }
 	void Monitor::SetSourceIdLatchAbrTrigger(bool on) { chainEst->SetLatchAbrStepTrigger(on); }
-	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s) { chainEst->SetJointLatchSettings(s); }
-	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s) { chainEst->SetStepMarkSettings(s); }
+	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s)
+	{
+		chainEst->SetJointLatchSettings(s);
+		chainJointLatchOn.store(chainEst->GetJointLatchSettings().enabled, std::memory_order_release);   // the gated value the estimator keeps
+	}
+	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s)
+	{
+		chainEst->SetStepMarkSettings(s);
+		chainStepMarkOn.store(chainEst->GetStepMarkSettings().enabled, std::memory_order_release);
+	}
 	void Monitor::SetChainConventionProposals(bool on) { chainEst->SetConventionDrivenProposals(on); }
 	void Monitor::SetChainEdgeStats(const SourceIdentity::Chain::EdgeStatsSettings& s, bool empiricalFloor)
 	{
@@ -2154,7 +2162,9 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceResolution::FrameReading frameH = SourceResolution::AxisFrame(frame, false);
 		// NEW-H1: snapshot tracker ReferenceDetail BEFORE tracker.Update() runs so Shadow mode's window.clear()
 		// on the first native 4K frame does not wipe the observed upscale reference before BuildClassicalFreshForChain.
-		ClassicalRefDetailSnapshot refsForChain = (idOn && chainEnabled.load(std::memory_order_acquire))
+		// Only ChainJointLatch / ChainStepMark read the per-frame classical snapshot: capture and build it only while one is enabled.
+		const bool chainSnapshotWanted = chainJointLatchOn.load(std::memory_order_acquire) || chainStepMarkOn.load(std::memory_order_acquire);
+		ClassicalRefDetailSnapshot refsForChain = (idOn && chainEnabled.load(std::memory_order_acquire) && chainSnapshotWanted)
 			? CaptureTrackerReferenceDetails(tracker, trackerH, trackerV, j.nativeWidth, j.nativeHeight,
 				chainContradicts, &lastUpscaleRefTable)
 			: ClassicalRefDetailSnapshot();
@@ -2205,7 +2215,7 @@ if (tile < int(tiles) && g.y < ts) {
 			if (bound) workerReset = true;
 			else autoReset.store(true, std::memory_order_release);
 		}
-		else if (idOn && chainEnabled.load(std::memory_order_acquire) &&
+		else if (idOn && chainEnabled.load(std::memory_order_acquire) && chainSnapshotWanted &&
 			frame.informative() && (frame.ratio < 1.0 || frame.ratioH < 1.0 || frame.ratioV < 1.0))
 		{
 			// An upscaled frame adds samples to the tracker windows without clearing them; refresh refsForChain
@@ -2435,9 +2445,13 @@ if (tile < int(tiles) && g.y < ts) {
 				snapshot.axisRatioY < 1.0 ? snapshot.axisRatioY : snapshot.declaredRatio);
 			// Stage S2 (B1 / M1 / NEW-H1): forward fresh per-frame informative classical reading via the exact
 			// public production helper (pre-update & latch-retained ReferenceDetail + PositiveDetailAboveNoRef fallback).
-			chainEst->SetClassicalFresh(BuildClassicalFreshForChain(
-				frame, refsForChain, mixedNow, rowSequence,
-				static_cast<int64_t>(std::llround(j.seconds * 1e6)), intervalSeconds));
+			if (chainSnapshotWanted)
+			{
+				chainEst->SetClassicalFresh(BuildClassicalFreshForChain(
+					frame, refsForChain, mixedNow, rowSequence,
+					static_cast<int64_t>(std::llround(j.seconds * 1e6)), intervalSeconds));
+				chainSnapshotsBuilt.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 		bool haveRecord = false;
 		SourceIdentity::Record rec;
