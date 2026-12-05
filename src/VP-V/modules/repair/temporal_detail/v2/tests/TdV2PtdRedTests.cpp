@@ -514,6 +514,174 @@ namespace TdV2PtdRedNs
 		}
 
 		// =========================================================================
+		// C7: an isolated violating cell keeps >= 0.98 retention; ring cells monotone and never above the input;
+		// applied fraction field keeps the bilinear slope bound (block path negative control); ring deviation invisible.
+		// RED at c9a7edae8: the bilinear tent gives the isolated cell mean (3/4)^2 = 0.5625 of its fraction.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd_C7_IsolatedViolatingCellKeepsRetentionRingMonotoneSeamFreeAndInvisible)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd_C7_IsolatedViolatingCellKeepsRetentionRingMonotoneSeamFreeAndInvisible)
+		{
+			WarpCtx ctx;
+			const int cellsW = 6;
+			const int cellsH = 6;
+			const int vcx = 2;
+			const int vcy = 2;
+			const double sigma = 4.0;
+			DecorrelatedFixture f = MakeDecorrelatedFixture(cellsW, cellsH, sigma, 10, 7100u);
+			// Only cell (2, 2) reports leaked grain: with ownGrain == 0 every other cell is skipped by the guard.
+			const size_t vIdx = static_cast<size_t>(vcy) * cellsW + vcx;
+			std::fill(f.retainedGrainVar.begin(), f.retainedGrainVar.end(), 0.0);
+			f.retainedGrainVar[vIdx] = 2.0 * sigma * sigma;
+			const FrameProcessInput in = MakeDecorrelatedInput(f, 10);
+
+			const Config cfg = DecorrelatedConfig(10, true);
+			TdV2ReferenceEngine cpu(cfg);
+			StandInRegistry si;
+			const FrameProcessResult r = cpu.ProcessFrame(in, &si);
+			Fmt("C7: refs %.0f, guard cells %.0f, fused RMSE %.4f", static_cast<double>(r.activeRefCount),
+				static_cast<double>(r.guardViolationCells), Rmse(r.outputClean, f.receivedY));
+			Assert::AreEqual(static_cast<size_t>(1), r.guardViolationCells, L"C7: exactly the isolated cell must violate");
+			const TdV2Plane candOut = r.outputClean;
+			const double dMeas = MeasureBandBias(f.grain);
+			const double bar = kRetentionStd * (1.0 - dMeas);
+			const RetentionField rf = MeasureRetention(f.receivedY, candOut, r.outputY, cellsW, cellsH, f.cellPx);
+
+			// Ring cells: never above the input (+ measurement bias) and never below their no-add-back value (monotone).
+			for (int dy = -1; dy <= 1; ++dy)
+			{
+				for (int dx = -1; dx <= 1; ++dx)
+				{
+					if (dx == 0 && dy == 0)
+						continue;
+					const size_t ci = static_cast<size_t>(vcy + dy) * cellsW + (vcx + dx);
+					Assert::IsTrue(rf.rho[ci] <= 1.0 + dMeas,
+						Fmt("C7 ring cell (%.0f,%.0f): retention %.4f above the input (1 + d_meas)", vcx + dx, vcy + dy, rf.rho[ci]).c_str());
+					Assert::IsTrue(rf.rho[ci] >= rf.rhoNoGuard[ci],
+						Fmt("C7 ring cell: retention %.4f below its no-add-back value %.4f", rf.rho[ci], rf.rhoNoGuard[ci]).c_str());
+				}
+			}
+
+			// Seam: per-pixel applied fraction f(p) = (outputY - candOut) / (inH - outH) (production bands).
+			const ActiveRect full = ActiveRect::Full(f.w, f.h);
+			const ThreeBandPlanes inB = DecomposeActiveBands(f.receivedY, full, nullptr);
+			const ThreeBandPlanes outB = DecomposeActiveBands(candOut, full, nullptr);
+			auto fractionSlope = [&](const TdV2Plane& outY, double& fMin, double& fMax) -> double
+			{
+				TdV2Plane frac(f.w, f.h, std::numeric_limits<double>::quiet_NaN());
+				fMin = 1e9;
+				fMax = -1e9;
+				for (size_t i = 0; i < frac.v.size(); ++i)
+				{
+					const double op = inB.H.v[i] - outB.H.v[i];
+					if (std::fabs(op) > 1e-6)
+					{
+						frac.v[i] = (outY.v[i] - candOut.v[i]) / op;
+						fMin = (std::min)(fMin, frac.v[i]);
+						fMax = (std::max)(fMax, frac.v[i]);
+					}
+				}
+				double g = 0.0;
+				for (int y = 0; y < f.h; ++y)
+				{
+					for (int x = 0; x + 1 < f.w; ++x)
+					{
+						if (std::isfinite(frac.at(x, y)) && std::isfinite(frac.at(x + 1, y)))
+							g = (std::max)(g, std::fabs(frac.at(x + 1, y) - frac.at(x, y)));
+					}
+				}
+				for (int y = 0; y + 1 < f.h; ++y)
+				{
+					for (int x = 0; x < f.w; ++x)
+					{
+						if (std::isfinite(frac.at(x, y)) && std::isfinite(frac.at(x, y + 1)))
+							g = (std::max)(g, std::fabs(frac.at(x, y + 1) - frac.at(x, y)));
+					}
+				}
+				return g;
+			};
+			double fMin = 0.0;
+			double fMax = 0.0;
+			const double slope = fractionSlope(r.outputY, fMin, fMax);
+			// Bilinear slope bound: |grad| <= (max cell fraction - min cell fraction) / cellPx, times (1 + 1e-9) for FP64.
+			const double slopeBound = (fMax - (std::min)(0.0, fMin)) / static_cast<double>(f.cellPx) * (1.0 + 1e-9);
+			Assert::IsTrue(fMax > 0.0, L"C7 engagement: the applied fraction field must be non-zero");
+			Assert::IsTrue(slope <= slopeBound, Fmt("C7 seam: max fraction step %.6f > bilinear bound %.6f", slope, slopeBound).c_str());
+			{
+				// Negative control: the block (non-smooth) path on the same input steps by the whole fraction at the cell edge.
+				TdV2ReferenceEngine blockEng(DecorrelatedConfig(10, false));
+				const FrameProcessResult rb = blockEng.ProcessFrame(in, nullptr);
+				double bMin = 0.0;
+				double bMax = 0.0;
+				const double blockSlope = fractionSlope(rb.outputY, bMin, bMax);
+				Assert::IsTrue(blockSlope > slopeBound,
+					Fmt("C7 seam negative control: block path step %.6f must exceed the bound %.6f", blockSlope, slopeBound).c_str());
+			}
+
+			// Owner before/after visibility of the ring deviation: "before" = the pre-fix smooth law (bilinear tent of the
+			// isolated cell's own fraction, production SpatialBilinearWeight) on the same operands; "after" = production.
+			{
+				std::vector<double> cellFrac(static_cast<size_t>(cellsW * cellsH), 0.0);
+				const int cxPx = vcx * f.cellPx + f.cellPx / 2;
+				const int cyPx = vcy * f.cellPx + f.cellPx / 2;
+				double fCell = 0.0;
+				int nC = 0;
+				for (int y = cyPx - 1; y <= cyPx; ++y)
+				{
+					for (int x = cxPx - 1; x <= cxPx; ++x)
+					{
+						const size_t i = static_cast<size_t>(y) * f.w + x;
+						const double op = inB.H.v[i] - outB.H.v[i];
+						if (std::fabs(op) > 1e-6)
+						{
+							fCell += (r.outputY.v[i] - candOut.v[i]) / op;
+							++nC;
+						}
+					}
+				}
+				Assert::IsTrue(nC > 0, L"C7 visibility: no measurable centre fraction");
+				cellFrac[vIdx] = fCell / static_cast<double>(nC);
+				TdV2Plane before = candOut;
+				for (int y = 0; y < f.h; ++y)
+				{
+					for (int x = 0; x < f.w; ++x)
+					{
+						const double fr = SpatialBilinearWeight(cellFrac.data(), cellsW, cellsH, x, y, f.cellPx);
+						before.at(x, y) += fr * (inB.H.at(x, y) - outB.H.at(x, y));
+					}
+				}
+				using namespace VpvTestSupport::GrainVisibility;
+				for (Transfer t : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+				{
+					const VisibilityResult uhd = PooledDeltaE(r.outputY.v, before.v, f.w, f.h, t, kUhdLines, kUhdHeights);
+					const VisibilityResult hd = PooledDeltaE(r.outputY.v, before.v, f.w, f.h, t, kHdLines, kHdHeights);
+					// Negative control: a 1.5x grain gain on the same picture must be visible at the same distances.
+					const TdV2Plane loud = Add(f.receivedY, f.grain, 0.5);
+					const VisibilityResult ctlU = PooledDeltaE(loud.v, f.receivedY.v, f.w, f.h, t, kUhdLines, kUhdHeights);
+					const VisibilityResult ctlH = PooledDeltaE(loud.v, f.receivedY.v, f.w, f.h, t, kHdLines, kHdHeights);
+					Logger::WriteMessage(TransferName(t));
+					Fmt("C7 ring visibility p99 dE ITP: 4K@1.5H %.4f, HD@3H %.4f; 1.5x grain control %.4f / %.4f",
+						uhd.p99, hd.p99, ctlU.p99, ctlH.p99);
+					if (!(ctlU.p99 >= kOneJndDeltaEItp && ctlH.p99 >= kOneJndDeltaEItp))
+						Assert::Fail(L"C7 visibility measurement is NON-DISCRIMINATING (1.5x grain control below 1 JND): no pass claimed");
+					Assert::IsTrue(uhd.p99 < kOneJndDeltaEItp && hd.p99 < kOneJndDeltaEItp, L"C7: ring deviation visible (p99 >= 1 JND)");
+				}
+			}
+
+			// The isolated violating cell itself (the defect; asserted last so the controls above report first).
+			Assert::IsTrue(rf.rho[vIdx] >= bar,
+				Fmt("C7 isolated cell: retention %.4f < 0.98 * (1 - d_meas) = %.4f (bilinear tent dilutes it)", rf.rho[vIdx], bar).c_str());
+
+			// GPU parity on WARP.
+			GpuEng g(ctx.gpu, cfg);
+			const GpuProcessResult gr = RunGpu(ctx, g, in, nullptr);
+			Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7: guard cell count CPU vs GPU");
+			const double par = MaxAbsDiff(r.outputY, gr.outputY);
+			Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+		}
+
+		// =========================================================================
 		// C8: no split -> no carry, anchor or bank writes; frame t+1 carries no foreign grain G_t. CPU + WARP.
 		// RED at c9a7edae8: curClean = receivedY (grain included) seeds carry/anchor and feeds frame t+1.
 		// =========================================================================
