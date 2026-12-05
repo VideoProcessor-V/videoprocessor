@@ -4,29 +4,35 @@
 // P-REPAIR E3b red tests, P11 / P12 half (prepair-e3b-api.md + INTEGRATOR DECISIONS + INTEGRATOR AMENDMENT 2): the crop variants of
 // kP11RegionBlockStats and kP12LightLevel, their readers on letterboxed frames and the lane-slot rule. kEdgeMap / GPU kBandMemo /
 // the measured picture path are in grain_split/tests/CropVariantE3bTests.cpp.
-// Names as committed (regions/P11CropFill.h, blue b4fec6a91): Vpv::Regions::P11VariantFor / P12VariantFor(w, h, rect),
-// MakeP11CropOwnerFill(), kP11CropUnit, P11CropProduct (rect = the stamp, block, gw, gh, terms[6], bands, note), P11CropOf,
-// P11CropMatches; GrainSplit::Gpu::RectOfKey / ApplyRectToKey (GrainSplitGpu.h).
-// ASSUMED for blue E3b-2 (AMENDMENT 2 names no P12 owner entry; the integrator aligns these with blue if they differ), in the same
-// header, mirroring the P11 crop owner:
-//   VpSkeleton::OwnerFill Vpv::Regions::MakeP12CropOwnerFill();   (the kP12LightLevel crop owner, computed from the P11 crop product)
-//   struct Vpv::Regions::P12CropProduct { GrainSplit::Gpu::ActiveRect rect; int gw, gh; pl_tex tex; bool stateReset; std::string note; };
-//   const P12CropProduct* Vpv::Regions::P12CropOf(const VpSkeleton::AcquireResult&);
-//   stateReset = this product's one-pole state was reset (its rect differs from the previous frame's); note non-empty when it was.
+// Names as committed (blue b4fec6a91 / e1138819a):
+//   regions/P11CropFill.h: Vpv::Regions::P11VariantFor / P12VariantFor(w, h, rect), MakeP11CropOwnerFill(), kP11CropUnit,
+//     P11CropProduct (rect = the stamp, block, gw, gh, terms[6], bands, note), P11CropOf, P11CropMatches, BandTexturesOf.
+//   regions/P12CropFill.h: MakeP12CropOwnerFill(), kP12CropUnit, P12CropProduct (rect, block, gw, gh, light, smoothed, note),
+//     P12CropOf, P12CropMatches, P12CropModule (its Fallbacks status shows "p12_crop_smoothing_reset: ..." per host).
+//   Skeleton::IExternalDemand::LightLevelKernelOf(host) (SkeletonFacts.h): the P12 crop owner's law / LUT; here a real
+//     LightLevelKernel prepared on the test device behind a hub stand-in for the skeleton (LightRig).
+//   GrainSplit::Gpu::RectOfKey / ApplyRectToKey (GrainSplitGpu.h).
 //   E3b-K11  builders: a full rect adds no crop axis; crop fields == rect; RectOfKey / ApplyRectToKey are each other's inverse.
-//   E3b-P11  P11 owner: grid RECT-anchored (ceil(rectW / B) x ceil(rectH / B)), re_s4 in_pic = 1 on every cell, the product is for
-//            the asked rect; E3b-2: grain-split bands bound from the P10 crop blocks of the same rect (bands, re_s4.w != -1; control:
-//            no P10 owner -> no bands, w = -1, a visible note); perturbed bars -> same bytes (control: a rect reaching into the bars);
-//            compute-once. P12 from the same rect's P11 (no second P11), rect-anchored, bar-blind, compute-once.
+//   E3b-P11  P11 owner: grid RECT-anchored (ceil(rectW / B) x ceil(rectH / B), off-lattice rect), re_s4 in_pic = 1 on every cell;
+//            bands from the P10 crop blocks of the same rect, exact on a block-aligned rect origin (bands, BandTexturesOf, re_s4.w
+//            != -1, one P10 compute; control: no P10 owner -> no bands, w = -1); an off-multiple origin only changes the note;
+//            perturbed bars -> same bytes (control: a rect reaching into the bars); compute-once. P12 from the same rect's P11
+//            (no second P11), rect-anchored, bar-blind, compute-once.
 //   E3b-R11  readers: the debander takes P10 + P11 (GrainGuardHits), the P12 crop variant (JndHits) and kEdgeMap; DetailPulse takes
 //            the P11 crop variant WITH bands (P11EnergyHits, not a decline; control: no bands -> visible decline); one P11 compute.
-//   E3b-T12  P12 crop state: the same rect carries the one-pole (bytes differ from a fresh owner's); a rect change resets it
-//            visibly (stateReset, a note) and its product equals a fresh owner's.
+//   E3b-T12  P12 crop one-pole: the same rect on the next frame continues (smoothed; bytes differ from a fresh owner's: the state
+//            is observable); a rect change or a frame gap resets it (not smoothed, equal to a fresh owner's) and the reset is a
+//            Fallbacks status line of that host (control: none on the host that continued).
 //   E3b-S11  stamp = the memo key: a P11 / P12 crop key is never answered by the lane slot (control: the plain key is).
-// RED at the current base by construction; after blue E3b (b4fec6a91) still RED where E3b-2 is required (bands, the P12 owner).
 #include "pch.h"
 #include <VP-V/tests/support/CropVariantE3bRig.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/host/RendererExtension.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P12CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 
 namespace VideoProcessorTest
@@ -35,6 +41,11 @@ namespace VideoProcessorTest
 	{
 		constexpr int kOddBar = 13;   // a rect edge off the block lattice (13 is not a multiple of B = 8)
 		constexpr int kLift = 16;     // the picture lift of the second frame (another light level for the P12 one-pole)
+		constexpr uint64_t kSeqGap = 5105u;   // not the frame after kSeqB: a frame gap for the P12 one-pole
+		const char* const kResetPrefix = "p12_crop_smoothing_reset: ";
+
+		int BlockEdge() { return RegionEvidence::BlockSizeFor(kH); }
+		int CellsOf(int extent) { return (extent + BlockEdge() - 1) / BlockEdge(); }
 
 		G::ActiveRect OddRect()
 		{
@@ -46,7 +57,113 @@ namespace VideoProcessorTest
 			return r;
 		}
 
-		int CellsOf(int extent) { return (extent + RegionEvidence::BlockSizeFor(kH) - 1) / RegionEvidence::BlockSizeFor(kH); }
+		// The light-level kernel's texture store (the dispatcher's role: the kernel creates no textures; as SkeletonGpuDispatcher's
+		// StaticStore: sampleable rgba32f, (owner, slot) keyed).
+		struct TestStaticTextures : VpLaneProducts::IStaticTextures
+		{
+			pl_gpu gpu = nullptr;
+			std::map<std::pair<const void*, int>, pl_tex> tex;
+			std::string error;
+			pl_tex Rgba32f(const void* owner, int slot, int w, int h, const float* rgba, bool replace) override
+			{
+				const auto key = std::make_pair(owner, slot);
+				const auto it = tex.find(key);
+				if (it != tex.end())
+				{
+					if (!replace)
+						return it->second;
+					pl_tex_destroy(gpu, &it->second);
+					tex.erase(it);
+				}
+				pl_tex_params p{};
+				p.w = w;
+				p.h = h;
+				p.format = pl_find_named_fmt(gpu, "rgba32f");
+				p.sampleable = true;
+				p.initial_data = rgba;
+				const pl_tex t = p.format != nullptr ? pl_tex_create(gpu, &p) : nullptr;
+				if (t == nullptr)
+				{
+					error = "test store: rgba32f texture refused";
+					return nullptr;
+				}
+				tex[key] = t;
+				return t;
+			}
+			void Forget(const void* owner) override
+			{
+				for (auto it = tex.begin(); it != tex.end();)
+				{
+					if (it->first.first != owner)
+					{
+						++it;
+						continue;
+					}
+					pl_tex_destroy(gpu, &it->second);
+					it = tex.erase(it);
+				}
+			}
+			std::string LastError() const override { return error; }
+			void Clear()
+			{
+				for (auto& t : tex)
+					pl_tex_destroy(gpu, &t.second);
+				tex.clear();
+			}
+		};
+
+		// The skeleton's external demand as the P12 crop owner sees it: only the host's lane P12 kernel.
+		struct LightDemand : Vpv::Skeleton::IExternalDemand
+		{
+			VpLaneProducts::LightLevelKernel* kernel = nullptr;
+			void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+				const std::vector<VpSkeleton::ProductId>&) override {}
+			void ClearExternalDemand(const void*, const void*) override {}
+			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void*) override { return kernel; }
+		};
+
+		struct LightSkeleton : Vpv::Hub::ISkeletonModule
+		{
+			LightDemand demand;
+			const char* Name() const override { return "test.p_repair_e3b.light_skeleton"; }
+			void* Query(const char* id) override
+			{
+				return id != nullptr && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId
+					? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
+			}
+		};
+
+		// A real LightLevelKernel prepared on the World's device, handed out by a hub stand-in for the skeleton. Declare it AFTER
+		// the World (it goes first: the hub is reset, the kernel and its store released while the device lives).
+		struct LightRig
+		{
+			pl_gpu gpu = nullptr;
+			TestStaticTextures store;
+			VpLaneProducts::LightLevelKernel kernel;
+			explicit LightRig(World& w)
+			{
+				gpu = w.gpu;
+				store.gpu = w.gpu;
+				kernel.SetStaticTextures(&store);
+				VpSkeleton::Dims d;
+				d.width = kW;
+				d.height = kH;
+				const bool prepared = kernel.Prepare(w.gpu, w.dispatch, d);
+				Assert::IsTrue(prepared, ExtendedRangeGpuProbe::ToWide("P12 kernel: " + kernel.LastError() + " / " + store.error).c_str());
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				std::unique_ptr<LightSkeleton> skeleton(new LightSkeleton());
+				skeleton->demand.kernel = &kernel;
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(skeleton));
+			}
+			~LightRig()
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				kernel.Release(gpu);
+				store.Clear();
+			}
+			LightRig(const LightRig&) = delete;
+			LightRig& operator=(const LightRig&) = delete;
+		};
 
 		// A side with P13, the half plane, optionally the P10 variant owner (E3a), and the P11 / P12 crop owners.
 		struct RegionSide
@@ -59,10 +176,23 @@ namespace VideoProcessorTest
 				if (withP10)
 					side->ServeP10();
 				side->Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
-				side->Register(VpSkeleton::kP12LightLevel, VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP12LightLevel),
-					R::MakeP12CropOwnerFill());
+				side->Register(VpSkeleton::kP12LightLevel, R::kP12CropUnit, R::MakeP12CropOwnerFill());
 			}
 		};
+
+		// The P12 crop module's Fallbacks status lines of one host: whether one reports a one-pole reset.
+		bool ShowsP12Reset(Side& s)
+		{
+			R::P12CropModule module;
+			RendererExtension::Context ctx;
+			ctx.host = &s.hostTag;
+			std::vector<std::string> lines;
+			module.OnStatus(ctx, RendererExtension::StatusKind::Fallbacks, lines, nullptr, nullptr);
+			for (const std::string& l : lines)
+				if (l.compare(0, std::strlen(kResetPrefix), kResetPrefix) == 0)
+					return true;
+			return false;
+		}
 
 		std::vector<float> FloatsOf(const std::vector<uint8_t>& bytes)
 		{
@@ -75,6 +205,7 @@ namespace VideoProcessorTest
 		{
 			int gw = 0, gh = 0;
 			bool bands = false;
+			bool bandTextures = false;   // BandTexturesOf: s2 / s4 handed out with hasBands
 			std::string note;
 			std::vector<uint8_t> s2;
 			std::vector<float> s4;
@@ -100,6 +231,8 @@ namespace VideoProcessorTest
 			b.gw = p->gw;
 			b.gh = p->gh;
 			b.bands = p->bands;
+			const VpLaneProducts::P11BandTextures bt = R::BandTexturesOf(*p);
+			b.bandTextures = bt.hasBands && bt.s2 != nullptr && bt.s4 != nullptr;
 			b.note = p->note;
 			b.s2 = RawBytes(w.gpu, p->terms[2]);
 			b.s4 = FloatsOf(RawBytes(w.gpu, p->terms[4]));
@@ -110,7 +243,7 @@ namespace VideoProcessorTest
 		struct P12Bytes
 		{
 			int gw = 0, gh = 0;
-			bool stateReset = false;
+			bool smoothed = false;
 			std::string note;
 			std::vector<uint8_t> bytes;
 		};
@@ -120,14 +253,13 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireResult r = s.Get(VpSkeleton::kP12LightLevel, seq, R::P12VariantFor(kW, kH, rect));
 			const R::P12CropProduct* p = R::P12CropOf(r);
 			Assert::IsNotNull(p, ExtendedRangeGpuProbe::ToWide("P12 crop: " + s.memo->LastCause(VpSkeleton::kP12LightLevel)).c_str());
-			Assert::IsTrue(SameRect(p->rect, rect), L"P12 crop: the product is for the asked rect");
-			Assert::IsNotNull(p->tex, L"P12 crop: a texture");
+			Assert::IsTrue(R::P12CropMatches(*p, rect), L"P12 crop: the product is for the asked rect");
 			P12Bytes b;
 			b.gw = p->gw;
 			b.gh = p->gh;
-			b.stateReset = p->stateReset;
+			b.smoothed = p->smoothed;
 			b.note = p->note;
-			b.bytes = RawBytes(w.gpu, p->tex);
+			b.bytes = RawBytes(w.gpu, p->light);
 			return b;
 		}
 	}
@@ -172,9 +304,11 @@ namespace VideoProcessorTest
 		TEST_METHOD(P11AndP12CropVariantsAreRectAnchoredCarryBandsReadNothingOutsideAndAreComputedOnce)
 		{
 			// E3b-P11. Memos with fresh owners (no temporal state of one reaches another) see the same picture under the same seq:
-			// flat bars on X and N (N: no P10 owner, the bands control), noisy bars on Y.
+			// flat bars on X and N (N: no P10 owner, the bands control), noisy bars on Y. Exactness claims on the block-aligned
+			// letterbox rect (origin kBar, a multiple of B); the off-lattice rect pins the grid anchoring and the note only.
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
 			RegionSide x, y, n;
 			x.Init(w);
 			y.Init(w);
@@ -182,38 +316,47 @@ namespace VideoProcessorTest
 			x.side->Offer(w.Frame(kSeqA, Bars::Flat));
 			y.side->Offer(w.Frame(kSeqA, Bars::Noisy));
 			n.side->Offer(w.Frame(kSeqA, Bars::Flat));
-			const G::ActiveRect r = OddRect();
-			const int B = RegionEvidence::BlockSizeFor(kH);
-			const int gw = CellsOf(r.x1 - r.x0), gh = CellsOf(r.y1 - r.y0);
+			const int B = BlockEdge();
+			const G::ActiveRect r = LetterboxRect();
+			const G::ActiveRect odd = OddRect();
+			Assert::IsTrue(r.y0 % B == 0 && odd.y0 % B != 0, L"precondition: one rect origin on the block lattice, one off it");
 			const RegionEvidence::Grid frameGrid = RegionEvidence::MakeGrid(kW, kH, B);
-			Assert::IsTrue(frameGrid.gh != gh, L"precondition: the frame grid and the rect grid differ (the anchoring is observable)");
+			Assert::IsTrue(frameGrid.gh != CellsOf(odd.y1 - odd.y0), L"precondition: the frame grid and the rect grid differ");
 
 			const P11Bytes a = ReadP11(w, *x.side, kSeqA, r);
-			Assert::IsTrue(a.gw == gw && a.gh == gh, L"P11 grid = ceil(rectW / B) x ceil(rectH / B) (rect-anchored)");
+			Assert::IsTrue(a.gw == CellsOf(kW) && a.gh == CellsOf(r.y1 - r.y0), L"P11 grid = the rect's cells");
 			int notInPic = 0;
 			for (size_t c = 0; c < a.s4.size(); c += 4)
 				notInPic += a.s4[c] != 1.0f ? 1 : 0;
 			Assert::AreEqual(0, notInPic, L"re_s4 in_pic = 1 on every cell (no cell outside the rect exists)");
 			// E3b-2: the grain-split bands of the same rect are bound (the P10 crop blocks).
 			Assert::IsTrue(a.bands, ExtendedRangeGpuProbe::ToWide("P11 crop carries grain-split bands: " + a.note).c_str());
+			Assert::IsTrue(a.bandTextures, L"BandTexturesOf hands the readers the band terms");
 			Assert::AreEqual(0, a.NoBandCells(), L"re_s4.w carries the band on every cell (no -1 'no bands' marker)");
 			Assert::AreEqual(uint64_t(1), x.side->p10.Computes(), L"the bands are the P10 crop blocks of this rect (one P10 compute)");
-			// Negative control: without a P10 owner the product says so visibly and term 4 w carries the -1 marker.
+			// Negative control: without a P10 owner the product says so and term 4 w carries the -1 marker.
 			const P11Bytes nb = ReadP11(w, *n.side, kSeqA, r);
-			Assert::IsFalse(nb.bands, L"control: no P10 owner -> no bands");
+			Assert::IsFalse(nb.bands || nb.bandTextures, L"control: no P10 owner -> no bands");
 			Assert::IsFalse(nb.note.empty(), L"control: the missing bands are visible on the product");
 			Assert::AreEqual(nb.Cells(), nb.NoBandCells(), L"control: without bands every cell carries w = -1 (the marker is observable)");
 			Assert::IsFalse(nb.s2 == a.s2, L"control: the bands change re_s2");
+			Assert::IsFalse(nb.note == a.note, L"control: the note tells the two apart");
+
+			// Off the block lattice: the grid is rect-anchored (ceil), and the inexact band mapping is said on the note.
+			const P11Bytes o = ReadP11(w, *x.side, kSeqA, odd);
+			Assert::IsTrue(o.gw == CellsOf(kW) && o.gh == CellsOf(odd.y1 - odd.y0), L"P11 grid = ceil(rectW / B) x ceil(rectH / B)");
+			Assert::IsFalse(o.note == a.note, L"an off-multiple rect origin is said on the note (inexact bands)");
 
 			const uint64_t p11Fills = x.side->Fills(VpSkeleton::kP11RegionBlockStats);
+			const uint64_t p10Computes = x.side->p10.Computes();
 			const P11Bytes again = ReadP11(w, *x.side, kSeqA, r);
 			Assert::AreEqual(p11Fills, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"P11 compute-once per (frame, rect)");
-			Assert::AreEqual(uint64_t(1), x.side->p10.Computes(), L"P10 crop compute-once");
+			Assert::AreEqual(p10Computes, x.side->p10.Computes(), L"P10 crop compute-once");
 			Assert::IsTrue(again.s2 == a.s2, L"the same product");
 
 			const P11Bytes b = ReadP11(w, *y.side, kSeqA, r);
 			Assert::IsTrue(b.s2 == a.s2 && b.s4 == a.s4, L"P11: perturbed bars leave the crop product unchanged");
-			// Negative control: a rect reaching 8 rows into the bars (still a crop) sees the perturbation.
+			// Negative control: a rect reaching 8 rows into the bars (still a crop, still aligned) sees the perturbation.
 			const G::ActiveRect reach{ 0, kBar - 8, kW, kH - kBar + 8 };
 			const P11Bytes ra = ReadP11(w, *x.side, kSeqA, reach);
 			const P11Bytes rb = ReadP11(w, *y.side, kSeqA, reach);
@@ -224,7 +367,7 @@ namespace VideoProcessorTest
 			const uint64_t p11Before = x.side->Fills(VpSkeleton::kP11RegionBlockStats);
 			const P12Bytes la = ReadP12(w, *x.side, kSeqA, r);
 			Assert::AreEqual(p11Before, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"P12 reuses the crop P11 of its rect");
-			Assert::IsTrue(la.gw == gw && la.gh == gh, L"P12 grid = the rect-anchored P11 grid");
+			Assert::IsTrue(la.gw == a.gw && la.gh == a.gh, L"P12 grid = the rect-anchored P11 grid");
 			const uint64_t p12Fills = x.side->Fills(VpSkeleton::kP12LightLevel);
 			ReadP12(w, *x.side, kSeqA, r);
 			Assert::AreEqual(p12Fills, x.side->Fills(VpSkeleton::kP12LightLevel), L"P12 compute-once per (frame, rect)");
@@ -243,6 +386,7 @@ namespace VideoProcessorTest
 			// E3b-R11 (E3b-2: DetailPulse takes the P11 crop variant because it carries bands; the debander's JND takes P12 crop).
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
 			RegionSide x;
 			x.Init(w);
 			x.side->ServeEdgeMap();
@@ -269,7 +413,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, BarChanges(pulse, a.codes), L"pulse: bars as the source");
 			const P11Bytes used = ReadP11(w, *x.side, kSeqA, LetterboxRect());
 			Assert::AreEqual(p11Fills, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"the readers' P11 WAS the letterbox crop variant");
-			Assert::IsTrue(used.bands, L"the P11 the pulse read carries bands");
+			Assert::IsTrue(used.bands && used.bandTextures, L"the P11 the pulse read carries bands");
 			ReadP11(w, *x.side, kSeqA, OddRect());
 			Assert::AreEqual(p11Fills + 1, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"control: another rect is a new P11 fill");
 
@@ -283,41 +427,51 @@ namespace VideoProcessorTest
 			Assert::IsFalse(q.mod.LastP11EnergyFallback().empty(), L"control: that decline is visible");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropStateCarriesOnTheSameRectAndResetsVisiblyOnARectChange)
+		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropOnePoleContinuesOnTheSameRectAndResetsVisiblyOnARectChangeOrAGap)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(P12CropStateCarriesOnTheSameRectAndResetsVisiblyOnARectChange)
+		TEST_METHOD(P12CropOnePoleContinuesOnTheSameRectAndResetsVisiblyOnARectChangeOrAGap)
 		{
-			// E3b-T12. Frame A, then frame B with the picture lifted kLift codes (another light level; bars unchanged). Four fresh
-			// owners: X (A then B, same rect), Y (A, then B under another rect), FA / FB (B only, under each rect: no history).
+			// E3b-T12. Frame A, then frame B (the next frame) with the picture lifted kLift codes (another light level; bars
+			// unchanged), then frame G after a gap. Four fresh owners (one host each): X (A, B, G on one rect), Y (A, then B under
+			// another rect), FA / FB (B only, under each rect: no history).
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
 			RegionSide x, y, fa, fb;
 			for (RegionSide* s : { &x, &y, &fa, &fb })
 				s->Init(w);
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
 			const FrameTex& b = w.Frame(kSeqB, Bars::Flat, kLift);
+			const FrameTex& g = w.Frame(kSeqGap, Bars::Flat);
 			for (RegionSide* s : { &x, &y, &fa, &fb })
 			{
 				s->side->Offer(a);
 				s->side->Offer(b);
 			}
+			x.side->Offer(g);
 			const G::ActiveRect r1 = LetterboxRect();
 			const G::ActiveRect r2 = OddRect();
-			ReadP12(w, *x.side, kSeqA, r1);
+			const P12Bytes startX = ReadP12(w, *x.side, kSeqA, r1);
 			ReadP12(w, *y.side, kSeqA, r1);
 			const P12Bytes same = ReadP12(w, *x.side, kSeqB, r1);
 			const P12Bytes moved = ReadP12(w, *y.side, kSeqB, r2);
 			const P12Bytes freshSame = ReadP12(w, *fa.side, kSeqB, r1);
 			const P12Bytes freshMoved = ReadP12(w, *fb.side, kSeqB, r2);
 
-			// Control (non-vacuous): on the same rect the one-pole carries frame A, so B differs from a fresh owner's B.
-			Assert::IsFalse(same.stateReset, L"same rect: no reset");
+			// The same rect on the next frame continues the one-pole; it is observable (B differs from a fresh owner's B).
+			Assert::IsFalse(startX.smoothed, L"the first frame of a rect is a start (not smoothed)");
+			Assert::IsTrue(same.smoothed, L"same rect, next frame: the one-pole continues");
 			Assert::IsFalse(same.bytes == freshSame.bytes, L"control: the P12 crop state is observable (A carried into B on one rect)");
-			// A rect change resets the state: visible, and the product equals a fresh owner's.
-			Assert::IsTrue(moved.stateReset, L"a rect change resets the P12 crop state");
-			Assert::IsFalse(moved.note.empty(), L"the reset is visible on the product");
+			Assert::IsFalse(ShowsP12Reset(*x.side), L"control: a host whose pole continued shows no reset line");
+			// A rect change resets it: not smoothed, nothing of the old rect remains, and the reset is a status line.
+			Assert::IsFalse(moved.smoothed, L"a rect change resets the P12 crop one-pole");
 			Assert::IsTrue(moved.bytes == freshMoved.bytes, L"after the reset nothing of the old rect's state remains");
+			Assert::IsTrue(ShowsP12Reset(*y.side), L"the rect-change reset is on the Fallbacks status lines");
+			// A frame gap on the same rect resets it too (visible).
+			const P12Bytes gap = ReadP12(w, *x.side, kSeqGap, r1);
+			Assert::IsFalse(gap.smoothed, L"a frame gap resets the P12 crop one-pole");
+			Assert::IsTrue(ShowsP12Reset(*x.side), L"the frame-gap reset is on the Fallbacks status lines");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(P11AndP12CropKeysAreNeverAnsweredByTheLaneSlot)
@@ -332,6 +486,7 @@ namespace VideoProcessorTest
 			lane.watched = { VpSkeleton::kP11RegionBlockStats, VpSkeleton::kP12LightLevel };
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
 			RegionSide x;
 			x.Init(w);
 			x.side->ServeEdgeMap();
@@ -349,7 +504,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(R::P11CropOf(c11) != nullptr && R::P11CropMatches(*R::P11CropOf(c11), r), L"P11: the owner's product for the rect");
 			const VpSkeleton::AcquireResult c12 = x.side->Get(VpSkeleton::kP12LightLevel, kSeqA, R::P12VariantFor(kW, kH, r));
 			Assert::IsTrue(c12.Ok() && c12.source == VpSkeleton::AcquireSource::Memo, L"P12: a crop key is served by the owner");
-			Assert::IsTrue(R::P12CropOf(c12) != nullptr && SameRect(R::P12CropOf(c12)->rect, r), L"P12: the owner's product for the rect");
+			Assert::IsTrue(R::P12CropOf(c12) != nullptr && R::P12CropMatches(*R::P12CropOf(c12), r), L"P12: the owner's product for the rect");
 			Assert::AreEqual(0, lane.Total(), L"the lane slot was never asked for a P11 / P12 crop key");
 			// Negative control: the plain (default) keys ARE answered by the lane slot.
 			const VpSkeleton::ProductId plainIds[] = { VpSkeleton::kP11RegionBlockStats, VpSkeleton::kP12LightLevel };
