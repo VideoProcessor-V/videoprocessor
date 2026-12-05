@@ -71,7 +71,7 @@ namespace VpLaneProducts
 				return false;
 			std::lock_guard<std::mutex> lock(SlotBandsMutex());
 			const auto it = SlotBandsRegistry().find(s2Tex);
-			return it == SlotBandsRegistry().end() ? true : it->second;
+			return it == SlotBandsRegistry().end() ? false : it->second; // LN-2: never recorded -> no bands (zeros are not bands)
 		}
 	}
 
