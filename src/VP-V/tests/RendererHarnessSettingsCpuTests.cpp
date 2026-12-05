@@ -373,5 +373,43 @@ namespace Tests
 			Assert::AreEqual(std::string("1.5"), line(call(describe, head + "texture_restore_cap: 0.5\n"), "texture_restore_cap"), L"cap below the range");
 			Assert::AreEqual(std::string("off"), line(call(describe, head + "texture_restore: neural\n"), "texture_restore"), L"not a choice");
 		}
+
+		// LS-MO-CONS item 7 (FC #10): the fast-object dormant storm ceiling is a visible VP-V setting,
+		// fast_object_storm_ceiling, read from the profile and dumped like every other key. Its default is today's literal,
+		// FastObjectTracker::kMaxDormantScoutClusters / 2 = 8 / 2 = 4 (FastObjectTracker.cpp: strongBallCount > 4 stays
+		// asleep). A written value round-trips and changes the settings fingerprint. Base: the key does not exist (the dump
+		// has no line: red).
+		TEST_METHOD(FastObjectStormCeilingKeyReachesTheSettingsWithTodaysDefault)
+		{
+			const std::string folder = SettingsTestSupport::Here();
+			const ScopedRendererDll dll(SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\\VideoProcessorVPRenderer.dll"));
+			Assert::IsNotNull(dll.handle, L"the renderer DLL");
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
+			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-storm-ceiling-key-test", text);
+			};
+			auto line = [](const std::string& dump, const std::string& key) {
+				const size_t at = dump.find("\n" + key + "=");
+				if (at == std::string::npos) return std::string("<missing>");
+				const size_t start = at + key.size() + 2;
+				return dump.substr(start, dump.find('\n', start) - start);
+			};
+			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control (06-NEW-02): identical settings in two distinct temp files compare equal after stripping.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
+			Assert::AreEqual(std::string("4"), line(call(describe, head), "fast_object_storm_ceiling"),
+				L"default: today's storm ceiling kMaxDormantScoutClusters / 2 = 4");
+			const std::string written = head + "fast_object_storm_ceiling: 6\n";
+			Assert::AreEqual(std::string("6"), line(call(describe, written), "fast_object_storm_ceiling"), L"round trip: 6");
+			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, written)), L"fingerprint: fast_object_storm_ceiling 6");
+			// Negative control: writing the default value leaves the settings fingerprint unchanged.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "fast_object_storm_ceiling: 4\n")),
+				L"negative control: the default written explicitly is the same setting");
+		}
 	};
 }
