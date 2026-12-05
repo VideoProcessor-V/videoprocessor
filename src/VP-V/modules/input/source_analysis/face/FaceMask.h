@@ -55,9 +55,10 @@ namespace FaceMask
 		NoModel,           // the YuNet model file is missing or will not load
 		NoDevice,          // no DirectML adapter could open the model
 		InferenceFailed,   // the run threw (the message is kept for the status line)
-		NotRun,            // the detector had not reached this frame (busy; latest-frame-wins mailbox) or the frame was evicted
+		NotRun,            // the detector had not reached this frame (busy; latest-frame-wins mailbox)
 		NoSource,          // no decoded luma reached the unit for this frame
 		BadGeometry,       // the frame size is outside the supported range
+		Evicted,           // a served frame left the result ring before it was read (the reader was more than kRingFrames behind)
 		Count
 	};
 
@@ -73,6 +74,7 @@ namespace FaceMask
 		case Absence::NotRun: return "detector did not reach this frame";
 		case Absence::NoSource: return "no source luma";
 		case Absence::BadGeometry: return "unsupported frame size";
+		case Absence::Evicted: return "frame left the result ring before it was read";
 		default: return "?";
 		}
 	}

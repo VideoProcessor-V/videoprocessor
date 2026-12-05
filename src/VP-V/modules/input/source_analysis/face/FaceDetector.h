@@ -78,6 +78,9 @@ namespace FaceMask
 
 		// One inference on a prepared input. False = InferenceFailed (LastError has the runtime's message).
 		bool RunRaw(const ModelInput& in, RawHeads& out);
+		// Thread-safe, callable from any thread: cuts the run in flight short (ORT RunOptionsSetTerminate; that run then fails) and
+		// makes every later run fail at once. It cannot interrupt Open(). Used when the unit retires (FaceMask::Retire).
+		void RequestTerminate();
 		// RunRaw + DecodeYuNet + MapToSource: the kept faces in SOURCE pixels.
 		bool Detect(const ModelInput& in, int srcW, int srcH, std::vector<Box>& faces, bool* truncated = nullptr);
 

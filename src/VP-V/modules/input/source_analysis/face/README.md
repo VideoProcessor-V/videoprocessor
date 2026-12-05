@@ -28,7 +28,7 @@ Layout and the reader's `View` (magic, version, grid check): `FaceMask.h`. Unit 
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `face_detect` | [vpv.skeleton] | enum | off, on | off | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached); Ctrl+I `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
+| `face_detect` | [vpv.skeleton] | enum | off, on | off | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached or evicted; stopping); Ctrl+I `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
 
 `face_detect = on` needs the analysis lane (`analysis_lane = on`). An invalid value keeps off and is listed with the lane's key problems.
 
@@ -40,7 +40,10 @@ Layout and the reader's `View` (magic, version, grid check): `FaceMask.h`. Unit 
 | runtime / DirectML / model missing, no DirectML device | declined, `Faces: not detected (<reason>)` | Fallbacks `product.face_mask`, Ctrl+I `faces:` line, Config status |
 | run failed for a frame | declined for that frame (not latched) | as above |
 | frame not reached yet | non-latched pending (`ReadbackPending`), retried at the next Acquire | memo line while it lasts |
-| frame skipped by the mailbox / older than the ring | declined, `Faces: not detected (detector did not reach this frame)` | as above |
+| frame skipped by the mailbox | declined, `Faces: not detected (detector did not reach this frame)` (`NotRun`) | as above |
+| frame had a result but left the 16-entry ring before it was read | declined, `Faces: not detected (frame left the result ring before it was read)` (`Evicted`) | as above |
+| resync / sequence restart (`Reset`) | ring, mailbox, last run error and the last-run / last-asked absences are cleared: a stale failure no longer keeps `product.face_mask` engaged; a run that was in flight across the reset writes nothing | status released until the next run |
+| face_detect turned off / lane torn down while the detector is busy | `Retire`: stop is signalled and a running ORT Run is cut short (RunOptionsSetTerminate); a reaper thread joins and destroys the producer, so Reconcile / Teardown never wait on a detector stuck in `Open` | `Faces: stopping (detector busy)` while pending; a Shutdown wait over its bound (2 s) is logged and counted in the status |
 | detector ran, no face | a VALID product with zero cells (flag `kDetectorRan`) | `faces:` line shows 0 faces |
 
 Consumers that asked and did not get the product run without face protection and say so (`product.face_mask` text).
@@ -49,7 +52,7 @@ Consumers that asked and did not get the product run without face protection and
 
 - `FaceMask.h` - the contract and every CPU stage (model input, decode + NMS, mapping, rasterisation, payload, View).
 - `FaceDetector.h/.cpp` - the ONNX Runtime runner (CPU / DirectML / DirectML on WARP).
-- `FaceMaskFill.h` - the producer (mailbox, worker, ring), the owner fill, the Fallbacks decision and the status line.
+- `FaceMaskFill.h` - the producer (mailbox, worker, ring; optional detector factory for tests), the retire reaper, the owner fill, the Fallbacks decision and the status line.
 - `tests/FaceMaskTests.cpp` (CPU), `tests/FaceMaskWarpTests.cpp` (WARP), `tests/FaceFixture.h` (procedural fixtures; no footage).
 - Model: `face_detection_yunet_2026may.onnx` (OpenCV Zoo commit 26cc381e4, MIT, sha256 ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0, 229738 B). Owner decision 2026-11-29: PACKAGED, never committed. It is kept outside the source tree (a local model directory with LICENSE-YuNet.txt); packaging copies the model and its licence beside the exe from a configured source path (VP_FACE_MODEL_DIR) and verifies the sha256 recorded in the release manifest. The runtime looks for it beside the exe; the tests take `VP_FACE_MODEL` (absolute path). A missing model is the `face model not found` absence.
 

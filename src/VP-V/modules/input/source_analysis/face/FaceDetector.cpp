@@ -13,6 +13,7 @@
 #include <dml_provider_factory.h>
 #include <onnxruntime_c_api.h>
 
+#include <mutex>
 #include <stdexcept>
 
 namespace FaceMask
@@ -59,8 +60,33 @@ namespace FaceMask
 		std::string lastError;
 		std::string deviceName;
 		DetectorConfig cfg;
+		std::mutex runMu;                        // guards runOptions / terminateRequested (RequestTerminate comes from another thread)
+		OrtRunOptions* runOptions = nullptr;     // created on the first run; carries the terminate flag for the run in flight
+		bool terminateRequested = false;         // sticky: a retiring detector never starts another full run
 
-		~Impl() { Close(); }
+		~Impl()
+		{
+			if (api && runOptions) api->ReleaseRunOptions(runOptions);
+			Close();
+		}
+
+		void RequestTerminate()
+		{
+			std::lock_guard<std::mutex> lk(runMu);
+			terminateRequested = true;
+			if (api && runOptions)
+				if (OrtStatus* st = api->RunOptionsSetTerminate(runOptions)) api->ReleaseStatus(st);
+		}
+
+		OrtRunOptions* AcquireRunOptions()
+		{
+			std::lock_guard<std::mutex> lk(runMu);
+			if (!runOptions)
+				Check(api->CreateRunOptions(&runOptions));
+			if (terminateRequested)
+				Check(api->RunOptionsSetTerminate(runOptions));
+			return runOptions;
+		}
 
 		void Close()
 		{
@@ -281,7 +307,7 @@ namespace FaceMask
 				const char* inNames[1] = { inputName.c_str() };
 				std::vector<const char*> outNames;
 				for (const std::string& n : outputNames) outNames.push_back(n.c_str());
-				Check(api->Run(session, nullptr, inNames, &input, 1, outNames.data(), outNames.size(), outs.data()));
+				Check(api->Run(session, AcquireRunOptions(), inNames, &input, 1, outNames.data(), outNames.size(), outs.data()));
 				out.modelW = in.width;
 				out.modelH = in.height;
 				for (size_t k = 0; k < outs.size(); ++k)
@@ -326,6 +352,7 @@ namespace FaceMask
 	const std::string& Detector::LastError() const { return impl_->lastError; }
 	std::string Detector::DeviceName() const { return impl_->deviceName; }
 	bool Detector::RunRaw(const ModelInput& in, RawHeads& out) { return impl_->RunRaw(in, out); }
+	void Detector::RequestTerminate() { impl_->RequestTerminate(); }
 
 	bool Detector::Detect(const ModelInput& in, int srcW, int srcH, std::vector<Box>& faces, bool* truncated)
 	{
