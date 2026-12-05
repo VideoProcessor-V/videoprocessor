@@ -13,6 +13,12 @@
 // not reached yet gets a NON-latched pending (AcquireCause::ReadbackPending, retried at the next Acquire); a frame the worker
 // skipped, or one older than the ring, is declined with its reason. Every decline names its Absence token.
 //
+// Retiring (face_detect off, Teardown): FaceMask::Retire(producer) never joins on the calling (Reconcile / lifecycle) thread: it signals
+// stop, cuts a running ORT Run short, and hands the producer to a module-level reaper thread that joins and destroys it. A worker stuck
+// in Detector::Open (session + DirectML compile) cannot be interrupted, so the reaper waits it out; ShutdownReaper (the SkeletonModule
+// Shutdown path, never DllMain / the loader lock) waits a bounded time and counts an overrun. While a retire is pending the status says
+// "Faces: stopping (detector busy)".
+//
 // Default OFF (face_detect = off): the SkeletonModule registers neither the sink nor the fill, so nothing is decoded, no thread
 // exists and the product is never made (no cost); an Acquire then answers NoOwnerFill, and the Fallbacks line says
 // "Faces: not detected (face_detect off)" only while a reader asked for it.
@@ -26,10 +32,12 @@
 #include <VP-V/core/LaneInterfaces.h>
 #include <VP-V/core/SkeletonAcquire.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,6 +65,40 @@ namespace FaceMask
 		std::atomic<uint8_t> lastRunAbsence{ uint8_t(Absence::None) };   // of the latest producer run (visible even before any reader wires up)
 	};
 
+	// What the Producer needs of a detector. The real one wraps FaceMask::Detector; tests inject one that blocks in Open / Detect.
+	class DetectorInterface
+	{
+	public:
+		virtual ~DetectorInterface() {}
+		virtual bool Open(const DetectorConfig& cfg) = 0;
+		virtual bool IsOpen() const = 0;
+		virtual Absence State() const = 0;
+		virtual std::string LastError() const = 0;
+		virtual std::string DeviceName() const = 0;
+		virtual bool Detect(const ModelInput& in, int srcW, int srcH, std::vector<Box>& faces, bool* truncated) = 0;
+		virtual void RequestTerminate() = 0;   // any thread: cut the run in flight short (the detector may ignore it)
+	};
+
+	class RealDetector final : public DetectorInterface
+	{
+	public:
+		bool Open(const DetectorConfig& cfg) override { return det_.Open(cfg); }
+		bool IsOpen() const override { return det_.IsOpen(); }
+		Absence State() const override { return det_.State(); }
+		std::string LastError() const override { return det_.LastError(); }
+		std::string DeviceName() const override { return det_.DeviceName(); }
+		bool Detect(const ModelInput& in, int srcW, int srcH, std::vector<Box>& faces, bool* truncated) override
+		{
+			return det_.Detect(in, srcW, srcH, faces, truncated);
+		}
+		void RequestTerminate() override { det_.RequestTerminate(); }
+
+	private:
+		Detector det_;
+	};
+
+	using DetectorFactory = std::function<std::unique_ptr<DetectorInterface>()>;
+
 	class Producer
 	{
 	public:
@@ -68,7 +110,9 @@ namespace FaceMask
 		};
 
 		// `threaded` false: no worker; Offer() runs the frame synchronously (tests, and the CPU reference).
-		Producer(const DetectorConfig& cfg, bool threaded) : cfg_(cfg), threaded_(threaded)
+		// `factory` (optional, tests): makes the detector; empty or returning null = the real Detector.
+		Producer(const DetectorConfig& cfg, bool threaded, DetectorFactory factory = DetectorFactory())
+			: cfg_(cfg), threaded_(threaded), det_(MakeDetector(factory))
 		{
 			if (threaded_)
 				worker_ = std::thread([this]() { Run(); });
@@ -77,13 +121,22 @@ namespace FaceMask
 		Producer(const Producer&) = delete;
 		Producer& operator=(const Producer&) = delete;
 
-		void Stop()
+		// Signals stop and cuts a running detector Run short; returns at once (never joins).
+		void RequestStop()
 		{
 			{
 				std::lock_guard<std::mutex> lk(mu_);
 				stop_ = true;
 			}
+			stopFlag_.store(true, std::memory_order_release);
 			cv_.notify_all();
+			det_->RequestTerminate();
+		}
+
+		// Blocking: RequestStop + join the worker (waits out a worker inside Detector::Open). Production retires via FaceMask::Retire.
+		void Stop()
+		{
+			RequestStop();
 			if (worker_.joinable())
 				worker_.join();
 		}
@@ -101,6 +154,11 @@ namespace FaceMask
 			anyOffered_ = false;
 			latestOffered_ = 0;
 			ring_.clear();
+			evicted_.clear();
+			// A stale failure must not keep product.face_mask engaged after a resync: the next run (or reader) states the truth again.
+			lastRunError_.clear();
+			stats_->lastRunAbsence.store(uint8_t(Absence::None));
+			stats_->lastAbsence.store(uint8_t(Absence::None));
 		}
 
 		// The tap sink (frame-analysis worker): never blocks on the detector.
@@ -142,6 +200,11 @@ namespace FaceMask
 			const bool pending = !openFailed() && ((inFlight_ && inFlightSeq_ == seq) || (hasMail_ && mail_.seq == seq) ||
 			                                      (!anyOffered_ || seq > latestOffered_));
 			if (pending) return false;
+			if (!openFailed() && std::find(evicted_.begin(), evicted_.end(), seq) != evicted_.end())
+			{
+				out = Absent(seq, Absence::Evicted);   // it had a result and left the ring before this read
+				return true;
+			}
 			out = Absent(seq, openFailed() ? openAbsence_ : (anyOffered_ && seq <= latestOffered_ ? Absence::NotRun : Absence::NoSource));
 			return true;
 		}
@@ -157,6 +220,12 @@ namespace FaceMask
 	private:
 		bool openFailed() const { return openAbsence_ != Absence::None; }   // under mu_
 
+		static std::unique_ptr<DetectorInterface> MakeDetector(const DetectorFactory& factory)
+		{
+			std::unique_ptr<DetectorInterface> d = factory ? factory() : std::unique_ptr<DetectorInterface>();
+			return d ? std::move(d) : std::unique_ptr<DetectorInterface>(new RealDetector());
+		}
+
 		static Result Absent(uint64_t seq, Absence a)
 		{
 			Result r;
@@ -171,7 +240,15 @@ namespace FaceMask
 				if (old.seq == r.seq) { old = std::move(r); return; }
 			ring_.push_back(std::move(r));
 			while (ring_.size() > kRingFrames)
+			{
+				if (ring_.front().absence != Absence::NotRun)   // a skipped frame stays NotRun: it never had a result to lose
+				{
+					evicted_.push_back(ring_.front().seq);
+					if (evicted_.size() > kEvictedMemory)
+						evicted_.pop_front();
+				}
 				ring_.pop_front();
+			}
 		}
 
 		void Process(const VpSkeleton::SourceFrameView& v, uint64_t gen)
@@ -190,17 +267,20 @@ namespace FaceMask
 				r.absence = Absence::BadGeometry;
 			else
 			{
-				if (!opened_)
+				const bool retiring = stopFlag_.load(std::memory_order_acquire);   // no new session is built for a unit that is going away
+				if (!retiring && !opened_)
 				{
 					opened_ = true;
-					const bool ok = det_.Open(cfg_);
+					const bool ok = det_->Open(cfg_);
 					std::lock_guard<std::mutex> lk(mu_);
-					openAbsence_ = ok ? Absence::None : det_.State();
-					openError_ = det_.LastError();
-					device_ = det_.DeviceName();
+					openAbsence_ = ok ? Absence::None : det_->State();
+					openError_ = det_->LastError();
+					device_ = det_->DeviceName();
 				}
-				if (!det_.IsOpen())
-					r.absence = det_.State() == Absence::None ? Absence::NoRuntime : det_.State();
+				if (retiring)
+					r.absence = Absence::NotRun;
+				else if (!det_->IsOpen())
+					r.absence = det_->State() == Absence::None ? Absence::NoRuntime : det_->State();
 				else
 				{
 					const auto t0 = std::chrono::steady_clock::now();
@@ -209,11 +289,11 @@ namespace FaceMask
 					bool truncated = false;
 					if (!BuildModelInput(v, cfg_.maxModelWidth, in))
 						r.absence = Absence::BadGeometry;
-					else if (!det_.Detect(in, r.width, r.height, faces, &truncated))
+					else if (!det_->Detect(in, r.width, r.height, faces, &truncated))
 					{
 						r.absence = Absence::InferenceFailed;
 						++stats_->failed;
-						runError = det_.LastError();
+						runError = det_->LastError();
 					}
 					else
 					{
@@ -225,11 +305,11 @@ namespace FaceMask
 					stats_->lastRunUs.store(uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()));
 				}
 			}
-			stats_->lastRunAbsence.store(uint8_t(r.absence));
 			std::lock_guard<std::mutex> lk(mu_);
-			lastRunError_ = runError;
 			if (gen != generation_)
-				return;   // superseded by Reset() while in flight: do not pollute the restarted sequence
+				return;   // superseded by Reset() while in flight: neither the ring nor the run telemetry of the restarted sequence changes
+			stats_->lastRunAbsence.store(uint8_t(r.absence));
+			lastRunError_ = runError;
 			if (!threaded_)
 			{
 				if (v.seq > latestOffered_ || !anyOffered_) latestOffered_ = v.seq;
@@ -262,9 +342,12 @@ namespace FaceMask
 			}
 		}
 
+		static constexpr size_t kEvictedMemory = 256;   // evicted seqs remembered (bounded)
+
 		const DetectorConfig cfg_;
 		const bool threaded_;
-		Detector det_;                       // worker thread only
+		std::unique_ptr<DetectorInterface> det_;   // worker thread only, except RequestTerminate() (thread-safe by contract)
+		std::atomic<bool> stopFlag_{ false };
 		bool opened_ = false;                // worker thread only
 		mutable std::mutex mu_;
 		std::condition_variable cv_;
@@ -277,6 +360,7 @@ namespace FaceMask
 		bool anyOffered_ = false;
 		uint64_t latestOffered_ = 0;
 		std::deque<Result> ring_;
+		std::deque<uint64_t> evicted_;       // seqs of results that left the full ring (under mu_)
 		Absence openAbsence_ = Absence::None;
 		std::string openError_;
 		std::string lastRunError_;
@@ -284,6 +368,127 @@ namespace FaceMask
 		std::shared_ptr<ProducerStats> stats_ = std::make_shared<ProducerStats>();
 		std::thread worker_;                 // last: started after every member above exists
 	};
+
+	// ---- the reaper: joins and destroys retired producers off the calling thread ------------------------------------------------
+	// One module-level thread, created on the first Retire and exiting when the queue drains (a later Retire starts a new one). It owns a
+	// shared_ptr to every pending producer, so the worker's state outlives the renderer / host that retired it. The state itself is
+	// shared_ptr-owned so a thread detached after a shutdown overrun still has valid state.
+	struct ReaperState {
+		std::mutex mu;
+		std::condition_variable idle;
+		std::deque<std::shared_ptr<Producer>> queue;
+		std::thread thread;
+		bool running = false;                 // under mu
+		std::atomic<size_t> pending{ 0 };     // retired, not yet joined
+		std::atomic<uint64_t> overdue{ 0 };   // shutdown waits that exceeded their bound
+		std::atomic<int> liveThreads{ 0 };
+	};
+
+	inline const std::shared_ptr<ReaperState>& Reaper()
+	{
+		static const std::shared_ptr<ReaperState> state = std::make_shared<ReaperState>();
+		return state;
+	}
+
+	inline void ReaperLoop(std::shared_ptr<ReaperState> rs)
+	{
+		std::unique_lock<std::mutex> lk(rs->mu);
+		for (;;)
+		{
+			if (rs->queue.empty())
+			{
+				rs->running = false;
+				rs->liveThreads.fetch_sub(1);
+				rs->idle.notify_all();
+				return;
+			}
+			std::shared_ptr<Producer> p = std::move(rs->queue.front());
+			rs->queue.pop_front();
+			lk.unlock();
+			p->Stop();    // joins the worker (it was already told to stop; a worker inside Open finishes it first)
+			p.reset();    // the last reference goes here unless the memo's fill still holds one
+			lk.lock();
+			rs->pending.fetch_sub(1);
+		}
+	}
+
+	// Non-blocking retire (pinned). Signals stop, cuts a running Run short and hands the producer to the reaper.
+	inline void Retire(std::shared_ptr<Producer> p)
+	{
+		if (!p)
+			return;
+		p->RequestStop();
+		const std::shared_ptr<ReaperState> rs = Reaper();
+		{
+			std::lock_guard<std::mutex> lk(rs->mu);
+			rs->queue.push_back(p);
+			rs->pending.fetch_add(1);
+			if (rs->running)
+				return;
+			if (rs->thread.joinable())
+				rs->thread.join();   // the previous reaper thread already left its loop
+			rs->running = true;
+			rs->liveThreads.fetch_add(1);
+			try
+			{
+				rs->thread = std::thread([rs]() { ReaperLoop(rs); });
+				return;
+			}
+			catch (...)
+			{
+				rs->running = false;
+				rs->liveThreads.fetch_sub(1);
+				rs->queue.pop_back();
+				rs->pending.fetch_sub(1);
+			}
+		}
+		p->Stop();   // no thread could be made (resource exhaustion): join here rather than leak a running worker
+	}
+
+	// Waits (bounded) for the reaper to drain; call from the SkeletonModule Shutdown path, never from DllMain. False = it overran the
+	// bound: counted (RetireStatus().overdue) and the reaper thread is detached, still finishing in the background.
+	inline bool ShutdownReaper(std::chrono::milliseconds bound)
+	{
+		const std::shared_ptr<ReaperState> rs = Reaper();
+		std::unique_lock<std::mutex> lk(rs->mu);
+		if (!rs->idle.wait_for(lk, bound, [&rs]() { return !rs->running; }))
+		{
+			rs->overdue.fetch_add(1);
+			if (rs->thread.joinable())
+				rs->thread.detach();
+			return false;
+		}
+		if (rs->thread.joinable())
+			rs->thread.join();
+		return true;
+	}
+
+	struct RetireState {
+		size_t pending = 0;     // producers retired and not yet joined
+		uint64_t overdue = 0;   // shutdown waits that exceeded their bound
+		int threads = 0;        // reaper threads alive (0 once drained)
+	};
+
+	inline RetireState RetireStatus()
+	{
+		const std::shared_ptr<ReaperState>& rs = Reaper();
+		RetireState s;
+		s.pending = rs->pending.load();
+		s.overdue = rs->overdue.load();
+		s.threads = rs->liveThreads.load();
+		return s;
+	}
+
+	// The status text while a retire is pending or a shutdown wait overran; empty when neither.
+	inline std::string RetireNote()
+	{
+		const RetireState s = RetireStatus();
+		if (s.pending != 0)
+			return "Faces: stopping (detector busy)" + (s.overdue != 0 ? "; " + std::to_string(s.overdue) + " shutdown wait(s) exceeded the bound" : std::string());
+		if (s.overdue != 0)
+			return "Faces: " + std::to_string(s.overdue) + " shutdown wait(s) for the detector exceeded the bound";
+		return std::string();
+	}
 
 	// The owner fill of kFaceMask, CPU form. Default variant only; the bytes are the Pack() layout of FaceMask.h.
 	inline VpSkeleton::OwnerFill MakeOwnerFill(std::shared_ptr<Producer> producer)
@@ -333,6 +538,9 @@ namespace FaceMask
 	inline FallbackCatalog::Decision StatusDecision(bool enabled, const Producer* p, bool registered, bool askedWhileOff,
 	                                                const std::string& registrationWhy = std::string())
 	{
+		const std::string retiring = RetireNote();
+		if (!retiring.empty())
+			return FallbackCatalog::Engaged(kFallbackId, retiring + ": readers that asked for the face mask run without face protection");
 		if (!enabled)
 			return askedWhileOff ? NotDetected(Token(Absence::Off)) : FallbackCatalog::Released(kFallbackId);
 		if (!registered)
@@ -360,8 +568,9 @@ namespace FaceMask
 	// The Ctrl+I / Config status line ("faces: ...").
 	inline std::string StatusLine(bool enabled, const Producer* p)
 	{
+		const std::string retiring = RetireNote();
 		if (!enabled)
-			return "faces: off (face_detect off)";
+			return retiring.empty() ? std::string("faces: off (face_detect off)") : "faces: off (face_detect off); " + retiring;
 		if (!p)
 			return "faces: not detected (no source luma)";
 		const Absence det = p->DetectorState();
@@ -384,6 +593,8 @@ namespace FaceMask
 		}
 		if (last != Absence::None && last != lastRun)
 			line += std::string("; last asked frame not detected (") + Token(last) + ")";
+		if (!retiring.empty())
+			line += "; " + retiring;
 		return line;
 	}
 }

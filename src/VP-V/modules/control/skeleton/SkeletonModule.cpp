@@ -2147,6 +2147,8 @@ namespace Vpv
 				}
 				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
 				records_.Remove(f.host, true);
+				if (f.kind == RE::Lifecycle::Shutdown && !FaceMask::ShutdownReaper(std::chrono::milliseconds(2000)))   // bounded; never from DllMain
+					DebugLog::Log("Skeleton: a retired face detector was still busy 2000 ms into Shutdown; its reaper thread keeps running (counted in the faces status)");
 				EraseExternal(f.host);   // a renderer recreated at this address never inherits the old one's external demand
 				// 15c-c8 + P-11: with the demand goes its raise of the store & FrameSeal; erasing raiseSeen_ keeps multi-host churn O(active hosts).
 				VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());
@@ -2396,7 +2398,8 @@ namespace Vpv
 
 		// brief C (face.mask): on = one producer per renderer (its own worker; the detector opens on that worker at the first frame),
 		// the tap sink "face" and the owner fill of kFaceMask in the renderer's memo (replaced, so a re-apply keeps one fill); off =
-		// all three removed (the worker joins). The registration result is shown (FaceMask::StatusDecision), never silent.
+		// all three removed (the worker is retired: stopped here, joined by the reaper thread).
+		// The registration result is shown (FaceMask::StatusDecision), never silent.
 		void SkeletonModule::ApplyFace(HostState& st, bool wanted)
 		{
 			const void* host = st.host;
@@ -2412,9 +2415,9 @@ namespace Vpv
 					memo->UnregisterOwnerFill(VpSkeleton::kFaceMask, VpSkeleton::AcquireForm::Cpu, FaceMask::kUnitPath);
 				st.faceRegistered = false;
 				st.faceRegistrationWhy.clear();
-				const std::shared_ptr<FaceMask::Producer> prev = std::atomic_exchange(&st.face, std::shared_ptr<FaceMask::Producer>());
+				std::shared_ptr<FaceMask::Producer> prev = std::atomic_exchange(&st.face, std::shared_ptr<FaceMask::Producer>());
 				if (prev)
-					prev->Stop();   // joins the worker before returning
+					FaceMask::Retire(std::move(prev));   // stop signalled here; the reaper thread joins the worker (a detector stuck in Open never stalls this one)
 				return;
 			}
 			// D7: the detector runs on the renderer's adapter only. A changed LUID (renderer rebuilt on another adapter, or the device
@@ -2485,7 +2488,7 @@ namespace Vpv
 				VpFrameAnalysis::SourceFrameTap::Unregister(host);
 				st->tapOn = false;
 			}
-			ApplyFace(*st, false);   // brief C: the face producer stops with the lane (its thread joins here)
+			ApplyFace(*st, false);   // brief C: the face producer is retired with the lane (stop signalled here; the reaper thread joins it)
 			if (st->engine != nullptr && gpuAlive && st->fitWantedPushed)
 				st->engine->SetCameraFitWanted(false);   // the engine is still valid at GpuReleased / Shutdown; not for a dead renderer's address
 			const std::shared_ptr<P2LaneFeed> prevFeed = std::atomic_load(&st->p2Feed);
@@ -5024,10 +5027,10 @@ namespace Vpv
 			for (const std::string& p : st.settings.laneProblems)
 				problems += (problems.empty() ? "" : "; ") + p;
 			addDecision(FallbackCatalog::SkeletonKeys(problems));
-			if (st.settings.FaceWanted())   // brief C: face.mask registration / detector state ("Faces: not detected (<reason>)")
+			if (st.settings.FaceWanted() || !FaceMask::RetireNote().empty())   // brief C: face.mask registration / detector state; also while a retire is pending
 			{
 				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
-				addDecision(FaceMask::StatusDecision(true, fp.get(), st.faceRegistered, false, st.faceRegistrationWhy));
+				addDecision(FaceMask::StatusDecision(st.settings.FaceWanted(), fp.get(), st.faceRegistered, false, st.faceRegistrationWhy));
 			}
 			addDecision(QueueDecision(queueWired));   // visible: the record histories sit at their floors until the queue is delivered
 			{
@@ -5196,10 +5199,10 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				line += "; frame-analysis store on (demand: " + storeDemand + ")";
 				full.push_back("Frame-analysis store: on (demand: " + storeDemand + "; frame_analysis_store = off in the configuration, unchanged)");
 			}
-			if (st.settings.FaceWanted())
+			if (st.settings.FaceWanted() || !FaceMask::RetireNote().empty())
 			{
 				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
-				full.push_back(FaceMask::StatusLine(true, fp.get()));   // brief C: Ctrl+I / Config status, only while face_detect = on
+				full.push_back(FaceMask::StatusLine(st.settings.FaceWanted(), fp.get()));   // brief C: Ctrl+I / Config status (on, or a retire pending)
 			}
 			full.push_back(st.budgetFeed.StatusLine());   // S0: the spare slot budget, never silent (rule 5)
 			full.push_back(overloadLine);   // W4-1 / G3: the ONE OverloadArbiter state (Ctrl+Alt+D / skeleton status)
