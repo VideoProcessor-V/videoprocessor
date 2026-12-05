@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP-V Config organisation (organisation passes 1 and 2, 2026-10-24; docs/settings/organisation.md).

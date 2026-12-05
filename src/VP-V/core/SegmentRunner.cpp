@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // DRAFT (2026-10-24, not integrated): see SegmentRunner.h. Pure C++14, no precompiled header.
 #include "SegmentRunner.h"
 

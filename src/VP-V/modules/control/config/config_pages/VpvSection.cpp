@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // First, before any Qt header: the core headers use "slots" as a name, which Qt defines as a macro.
 #include <VP-V/core/SlotRegistry.h>
 

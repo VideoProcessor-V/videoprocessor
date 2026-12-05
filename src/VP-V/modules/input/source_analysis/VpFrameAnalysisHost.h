@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // The renderer's ONE handle on the frame analysis store (WP-23). VP-ONLY. The host

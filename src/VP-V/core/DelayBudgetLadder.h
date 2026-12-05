@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Helpers around DelayBudget.h (the skeleton's total-delay rule, ADR-0020) for the places that
