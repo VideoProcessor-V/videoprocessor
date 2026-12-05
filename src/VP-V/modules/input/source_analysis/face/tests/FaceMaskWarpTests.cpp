@@ -20,9 +20,16 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 #include <VP-V/modules/input/source_analysis/face/tests/FaceFixture.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#pragma comment(lib, "dxgi.lib")
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -59,6 +66,64 @@ namespace VideoProcessorTest
 			FaceMask::Grid g; g.width = plane.width; g.height = plane.height;
 			FaceMask::Pack(g, r.faces, FaceMask::kDetectorRan, r.bytes);
 			return r;
+		}
+
+		// D7: the DXGI LUID packed into DetectorConfig::adapterLuid as (HighPart << 32) | LowPart (0 = unknown).
+		uint64_t PackLuid(const LUID& l)
+		{
+			return (static_cast<uint64_t>(static_cast<uint32_t>(l.HighPart)) << 32) | static_cast<uint64_t>(l.LowPart);
+		}
+
+		// The WARP adapter's packed LUID and description (the render adapter of a WARP-only rig).
+		bool WarpAdapter(uint64_t* luid, std::string* description)
+		{
+			Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+			if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(factory.GetAddressOf()))))
+				return false;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> warp;
+			DXGI_ADAPTER_DESC desc = {};
+			if (FAILED(factory->EnumWarpAdapter(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(warp.GetAddressOf())))
+				|| FAILED(warp->GetDesc(&desc)))
+				return false;
+			*luid = PackLuid(desc.AdapterLuid);
+			description->clear();
+			for (const wchar_t* p = desc.Description; *p; ++p)
+				description->push_back(*p < 128 ? static_cast<char>(*p) : '?');
+			return true;
+		}
+
+		// A LUID that no adapter of this machine has (derived from the enumeration, not assumed): the largest packed value not taken.
+		uint64_t UnusedLuid()
+		{
+			std::vector<uint64_t> taken;
+			Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+			if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(factory.GetAddressOf()))))
+			{
+				Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
+				for (UINT i = 0; factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
+				{
+					DXGI_ADAPTER_DESC1 d = {};
+					if (SUCCEEDED(ad->GetDesc1(&d)))
+						taken.push_back(PackLuid(d.AdapterLuid));
+				}
+				Microsoft::WRL::ComPtr<IDXGIAdapter> warp;
+				DXGI_ADAPTER_DESC wd = {};
+				if (SUCCEEDED(factory->EnumWarpAdapter(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(warp.GetAddressOf())))
+					&& SUCCEEDED(warp->GetDesc(&wd)))
+					taken.push_back(PackLuid(wd.AdapterLuid));
+			}
+			uint64_t v = ~uint64_t(0);
+			while (std::find(taken.begin(), taken.end(), v) != taken.end())
+				--v;
+			return v;
+		}
+
+		std::string ReadSource(const std::wstring& path)
+		{
+			std::ifstream in(path.c_str(), std::ios::binary);
+			std::ostringstream ss;
+			ss << in.rdbuf();
+			return ss.str();
 		}
 
 		void AssertCpuWarpParity(const ParityRun& cpu, const ParityRun& warp, const wchar_t* what)
@@ -112,6 +177,74 @@ namespace VideoProcessorTest
 			const ParityRun wRun = ExecuteDetectorRun(warp, plane, 128);
 			Assert::AreEqual(size_t(2), cRun.faces.size(), L"synthetic graph emits two faces");
 			AssertCpuWarpParity(cRun, wRun, L"synthetic two-face stub");
+		}
+
+		// D7 (P-MOTION 2026-12-05): the production DirectML backend opens ONLY on the render adapter, named by its LUID
+		// (DetectorConfig::adapterLuid, 0 = unknown). On a WARP-only rig the render adapter is WARP: the session opens there and is
+		// named by the adapter's own description; an unknown (0) or absent LUID is a visible absence with no session, never a walk
+		// to another adapter (FaceDetector.h: no silent CPU run); a rebind re-opens on the LUID given. The 0..7 device-index probe
+		// is gone (structural check on the source: the index-based EP export is never looked up, the adapter is found by LUID).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DirectMlOpensOnlyOnTheRenderAdapterLuidAndNeverProbesAnother)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DirectMlOpensOnlyOnTheRenderAdapterLuidAndNeverProbesAnother)
+		{
+			uint64_t warpLuid = 0;
+			std::string warpDescription;
+			Assert::IsTrue(WarpAdapter(&warpLuid, &warpDescription) && warpLuid != 0 && !warpDescription.empty(),
+				L"premise: the WARP adapter and its LUID");
+			const uint64_t absentLuid = UnusedLuid();
+			Assert::IsTrue(absentLuid != 0 && absentLuid != warpLuid, L"premise: a LUID no adapter has");
+
+			const FaceFixture::TempStubModel stub(128, 128, FaceFixture::StubKind::ValidTwoFaces);
+			FaceMask::Detector cpu;
+			Assert::IsTrue(cpu.Open(WarpTestConfig(FaceMask::Backend::Cpu, stub.path, 128)),
+				WarpWide("CPU stub opens: " + cpu.LastError()).c_str());
+			FaceMask::DetectorConfig onWarp = WarpTestConfig(FaceMask::Backend::DirectMl, stub.path, 128);
+			onWarp.adapterLuid = warpLuid;
+			FaceMask::DetectorConfig unknown = onWarp;
+			unknown.adapterLuid = 0;
+			FaceMask::DetectorConfig absent = onWarp;
+			absent.adapterLuid = absentLuid;
+			Assert::AreEqual(uint64_t(0), FaceMask::DetectorConfig().adapterLuid, L"the default is unknown (0)");
+
+			// (1) The render adapter's LUID: the production backend opens on it and names it.
+			FaceMask::Detector d;
+			Assert::IsTrue(d.Open(onWarp), WarpWide("DirectML on the render adapter (WARP) opens: " + d.LastError()).c_str());
+			Assert::IsTrue(d.IsOpen() && d.State() == FaceMask::Absence::None);
+			Assert::IsTrue(d.DeviceName().find(warpDescription) != std::string::npos,
+				WarpWide("the device is named by the adapter's description, got: " + d.DeviceName()).c_str());
+			const FaceFixture::Plane plane = FaceFixture::UniformPlane(256, 256, 502u);
+			AssertCpuWarpParity(ExecuteDetectorRun(cpu, plane, 128), ExecuteDetectorRun(d, plane, 128), L"DirectML on the render LUID");
+
+			// (2) Unknown (0) and (3) absent LUIDs: Open fails visibly, no session, never another adapter. The same Detector that was
+			// open on WARP is closed by a rebind it cannot honour (it never stays on the old adapter).
+			const FaceMask::DetectorConfig* refused[2] = { &unknown, &absent };
+			const wchar_t* refusedWhat[2] = { L"LUID 0 (render adapter unknown)", L"a LUID no adapter has (render adapter not found)" };
+			for (int k = 0; k < 2; ++k)
+			{
+				Assert::IsFalse(d.Open(*refused[k]), refusedWhat[k]);
+				Assert::IsFalse(d.IsOpen(), (std::wstring(refusedWhat[k]) + L": no session").c_str());
+				Assert::IsTrue(d.State() != FaceMask::Absence::None, (std::wstring(refusedWhat[k]) + L": a visible absence").c_str());
+				Assert::IsTrue(d.LastError().find("render adapter") != std::string::npos,
+					WarpWide("the reason names the render adapter, got: " + d.LastError()).c_str());
+				FaceMask::Detector fresh;
+				Assert::IsFalse(fresh.Open(*refused[k]), refusedWhat[k]);
+				Assert::IsFalse(fresh.IsOpen(), (std::wstring(refusedWhat[k]) + L": a fresh detector opens nothing either").c_str());
+			}
+
+			// (4) Rebind: the same Detector re-opens on the LUID it is given.
+			Assert::IsTrue(d.Open(onWarp), WarpWide("rebind to the render adapter re-opens: " + d.LastError()).c_str());
+			Assert::IsTrue(d.IsOpen() && d.DeviceName().find(warpDescription) != std::string::npos, L"re-opened on that adapter");
+
+			// (5) Structural: no device-index probe remains. The index-based DirectML EP entry point is the only way to bind a device by
+			// its DXGI enumeration index, so the production source never looks it up; the adapter is found by its LUID.
+			const std::wstring src = FaceFixture::RepoRoot() + L"\\src\\VP-V\\modules\\input\\source_analysis\\face\\FaceDetector.cpp";
+			const std::string text = ReadSource(src);
+			Assert::IsFalse(text.empty(), L"premise: FaceDetector.cpp is readable from the repo tree");
+			Assert::IsTrue(text.find("\"OrtSessionOptionsAppendExecutionProvider_DML\"") == std::string::npos,
+				L"the index-based DirectML EP export is never looked up (no 0..7 probe)");
+			Assert::IsTrue(text.find("EnumAdapterByLuid") != std::string::npos, L"the adapter is found by its LUID");
 		}
 	};
 

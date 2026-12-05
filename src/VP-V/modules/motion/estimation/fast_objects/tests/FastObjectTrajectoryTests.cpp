@@ -3374,5 +3374,289 @@ namespace VideoProcessorTest
 			verifyBoundedHoldAtRate(1.0 / 24.0);
 			verifyBoundedHoldAtRate(1.0 / 60.0);
 		}
+
+		// =========================================================================
+		// D2 (P-MOTION 2026-12-05): the streaked fast ball. A fast ball at 24p / 25p is a motion-blur streak, not a disc: its
+		// circularity falls below kLargeBallMinCircularity while Stage A still measures its deconvolved streak length
+		// (streakLenPx > radiusPx). A strong (>= kIsolatedWakeSigma) open-air streak is ball-like at the three sites that decide a
+		// ball (Dormant wake scan, the tentative hold, birth priority), so among >= 20 player fragments it wakes the tracker, holds
+		// Active through Stage B's three-sighting confirmation, is born before the fragments, and confirms. A storm of more than
+		// kMaxDormantScoutClusters / 2 such streaks stays asleep through the existing clutter-storm ceiling.
+		// =========================================================================
+
+		// The streak: 3 rows x 9 columns of half-res px (sourceScale 2). With uniform weights its second moments are
+		// mxx = s^2 (9^2 - 1) / 12 + s^2 / 12 = 27 and myy = s^2 (3^2 - 1) / 12 + s^2 / 12 = 3 (src px^2), so lambda1 = 27, lambda2 = 3:
+		// radius 2 sqrt(3) = 3.46 px, streak length sqrt(12 * 24) = 17.0 px > radius, axis ratio sqrt(3 / 27) = 1/3, fill
+		// 108 / (12 pi + 2 * 3.46 * 17.0) = 0.70: circularity 1/3, inside [0.5 * kLargeBallMinCircularity, kLargeBallMinCircularity).
+		// The test checks these on Stage A's own blob (premises), never assumes them.
+		static constexpr int kStreakRows = 3;
+		static constexpr int kStreakCols = 9;
+
+		static bool IsStrongOpenAirStreak(const FastObjects::BlobCandidate& b)
+		{
+			using namespace FastObjects;
+			return !b.nearLargeObject && !b.overlapsOverlay && !b.overlapsWater
+				&& b.circularity < static_cast<float>(kLargeBallMinCircularity)
+				&& b.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity)
+				&& b.streakLenPx > b.radiusPx
+				&& b.peakSnr >= static_cast<float>(kIsolatedWakeSigma);
+		}
+
+		TEST_METHOD(StreakedFastBallAmongPlayerFragmentsWakesHoldsIsBornFirstAndConfirmsAt24pAnd25p)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const int hw = 480;
+			const int hh = 270;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const int guardW = 60;
+			const int guardH = 34;
+			const size_t guardN = static_cast<size_t>(guardW) * static_cast<size_t>(guardH);
+			const double grainSigma = 0.005;
+
+			// 24 disjoint 2x2-block P8 Label::Object players (4 rows x 6), each with a 4x4 half-px residual fragment articulating in
+			// its 1-block outer ring (nearLargeObject): more fragments than the live-track birth cap (2 * kMaxTracksDefault).
+			std::vector<uint8_t> guardLabels(guardN, static_cast<uint8_t>(CameraModel::Label::Camera));
+			const int playerGx[6] = { 1, 10, 19, 28, 37, 46 };
+			const int playerGy[4] = { 1, 7, 22, 28 };
+			for (int ry = 0; ry < 4; ++ry)
+				for (int rx = 0; rx < 6; ++rx)
+					for (int dy = 0; dy < 2; ++dy)
+						for (int dx = 0; dx < 2; ++dx)
+						{
+							const size_t gidx = static_cast<size_t>(playerGy[ry] + dy) * static_cast<size_t>(guardW)
+								+ static_cast<size_t>(playerGx[rx] + dx);
+							guardLabels[gidx] = static_cast<uint8_t>(CameraModel::Label::Object);
+						}
+			const uint32_t fragmentCount = 24u;
+			Assert::IsTrue(fragmentCount >= 20u && fragmentCount > 2u * kMaxTracksDefault,
+				L"premise: >= 20 player fragments, more than the live-track birth cap");
+
+			// Fragments brighter in integrated SNR than the streak (12 sigma x 16 px vs 8 sigma x 27 px), so the streak ranks LAST in
+			// Stage A's intSnr order and only a ball-first birth pass can give it a slot.
+			const float playerDelta = static_cast<float>(12.0 * kSqrt2 * grainSigma);
+			const float streakDelta = static_cast<float>(8.0 * kSqrt2 * grainSigma);
+			const int playerXOff[4] = { 0, 12, 5, 19 };
+			const int wakeFrame = 6;
+			const int streakHx0 = 60;
+			const int streakHy0 = 140;          // block row 17: two block rows clear of every player and its ring
+			const int streakStepHx = 12;        // +24 src px per frame: a fast ball at 24p / 25p (no overlap with the previous streak)
+			const int totalFrames = 12;
+			std::vector<std::vector<float>> planes(static_cast<size_t>(totalFrames), std::vector<float>(n, 0.30f));
+			for (int fi = 3; fi < totalFrames; ++fi)
+			{
+				std::vector<float>& img = planes[static_cast<size_t>(fi)];
+				const int xStep = playerXOff[fi & 3];
+				for (int ry = 0; ry < 4; ++ry)
+				{
+					const int hy0 = (playerGy[ry] + 2) * 8 + 2;
+					for (int rx = 0; rx < 6; ++rx)
+					{
+						const int hx0 = (playerGx[rx] - 1) * 8 + 2 + xStep;
+						for (int dy = 0; dy < 4; ++dy)
+							for (int dx = 0; dx < 4; ++dx)
+								img[static_cast<size_t>(hy0 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(hx0 + dx)] = 0.30f + playerDelta;
+					}
+				}
+				if (fi >= wakeFrame)
+				{
+					const int hx0 = streakHx0 + (fi - wakeFrame) * streakStepHx;
+					for (int dy = 0; dy < kStreakRows; ++dy)
+						for (int dx = 0; dx < kStreakCols; ++dx)
+							img[static_cast<size_t>(streakHy0 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(hx0 + dx)] = 0.30f + streakDelta;
+				}
+			}
+
+			auto runAtRate = [&](double dt)
+			{
+				const std::wstring rate = L" (" + std::to_wstring(static_cast<int>(std::lround(1.0 / dt))) + L"p)";
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				cfg.enableChromaResidual = false;
+				cfg.enableDormantScheduler = true;
+				cfg.enableDormantP7Scout = false;   // the direct Stage-A pixel Dormant path
+				cfg.quantizationStepOverride = 1e-6;
+				const uint32_t idleFrames = FastObjectTracker::DormantIdleFramesFor(cfg, dt);
+				Assert::IsTrue(idleFrames >= 1u && idleFrames < 3u,
+					(L"premise: at 24p / 25p the idle window is shorter than Stage B's 3-sighting confirmation" + rate).c_str());
+
+				auto makeInput = [&](int fi)
+				{
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(fi);
+					tfi.timestampSec = static_cast<double>(fi) * dt;
+					tfi.dtFromPrevSec = dt;
+					tfi.residual.lumaPrev = planes[static_cast<size_t>(std::max(0, fi - 1))].data();
+					tfi.residual.lumaCur = planes[static_cast<size_t>(fi)].data();
+					tfi.residual.lumaNext = planes[static_cast<size_t>(fi + 1)].data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = grainSigma;
+					tfi.residual.blockLabels = guardLabels.data();
+					tfi.residual.guardGridW = guardW;
+					tfi.residual.guardGridH = guardH;
+					tfi.residual.guardBlockSrcPx = 16.0;
+					return tfi;
+				};
+
+				auto trkPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trk = *trkPtr;
+				for (int fi = 0; fi <= 2; ++fi)
+					Assert::IsTrue(trk.PushFrame(cfg, makeInput(fi), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trk.CurrentMode()),
+					(L"quiet frames send the tracker to Dormant" + rate).c_str());
+
+				// Fragments only: 24 nearLargeObject blobs, no ball: stays Dormant.
+				for (int fi = 3; fi < wakeFrame; ++fi)
+				{
+					ResidualOutput stA;
+					Assert::IsTrue(trk.PushFrame(cfg, makeInput(fi), &stA));
+					Assert::AreEqual(fragmentCount, stA.blobCount, (L"premise: one Stage-A blob per player fragment" + rate).c_str());
+					for (uint32_t bi = 0u; bi < stA.blobCount; ++bi)
+						Assert::IsTrue(stA.blobs[bi].nearLargeObject, (L"premise: every fragment is nearLargeObject" + rate).c_str());
+					Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trk.CurrentMode()),
+						(L"player fragments alone never wake Dormant" + rate).c_str());
+				}
+
+				// Wake frame: the streak enters among the 24 fragments.
+				ResidualOutput wakeA;
+				Assert::IsTrue(trk.PushFrame(cfg, makeInput(wakeFrame), &wakeA));
+				Assert::AreEqual(fragmentCount + 1u, wakeA.blobCount, (L"premise: the fragments plus the streak" + rate).c_str());
+				int streakIdx = -1;
+				for (uint32_t bi = 0u; bi < wakeA.blobCount; ++bi)
+					if (!wakeA.blobs[bi].nearLargeObject)
+						streakIdx = static_cast<int>(bi);
+				Assert::IsTrue(streakIdx >= 0, (L"premise: the streak is the one open-air blob" + rate).c_str());
+				const BlobCandidate& sb = wakeA.blobs[static_cast<size_t>(streakIdx)];
+				Assert::IsTrue(IsStrongOpenAirStreak(sb),
+					(L"premise: Stage A measures a strong streak (circularity in [0.25, 0.5), streakLenPx > radiusPx, >= 6 sigma)" + rate).c_str());
+				Assert::AreEqual(static_cast<int>(fragmentCount), streakIdx,
+					(L"premise: the streak ranks behind every fragment in Stage A's intSnr order" + rate).c_str());
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(trk.CurrentMode()),
+					(L"a strong open-air streak wakes Dormant despite 24 player fragments" + rate).c_str());
+
+				// Second sighting: not confirmed yet, the streak's 2-point track is the promising tentative track that holds Active.
+				Assert::IsTrue(trk.PushFrame(cfg, makeInput(wakeFrame + 1), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(trk.CurrentMode()),
+					(L"the tentative hold keeps Active on the 2nd sighting (idle window < 3 sightings)" + rate).c_str());
+				Assert::IsFalse(trk.Trajectory().HasConfirmedOrCoastingTracks(), (L"2 sightings: not confirmed yet" + rate).c_str());
+				Assert::IsTrue(trk.Trajectory().HasPromisingTentativeTrack(),
+					(L"the strong streak's 2-point track is a promising tentative track" + rate).c_str());
+
+				// Third sighting: confirmed within the existing 3-sighting window.
+				Assert::IsTrue(trk.PushFrame(cfg, makeInput(wakeFrame + 2), nullptr));
+				Assert::IsTrue(trk.Trajectory().HasConfirmedOrCoastingTracks(), (L"the 3rd sighting confirms the streaked ball" + rate).c_str());
+				for (int fi = wakeFrame + 3; fi <= wakeFrame + 4; ++fi)
+				{
+					Assert::IsTrue(trk.PushFrame(cfg, makeInput(fi), nullptr));
+					Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(trk.CurrentMode()),
+						(L"Active while the ball is tracked" + rate).c_str());
+				}
+
+				const int resolveFrame = wakeFrame + 2;
+				FastObjectTrackSet ts;
+				Assert::IsTrue(trk.ResolveAt(cfg, static_cast<uint64_t>(resolveFrame), nullptr, ts));
+				Assert::AreEqual(1u, ts.diag.validTracks, (L"exactly the ball is published Valid (fragments are not)" + rate).c_str());
+				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(ts.tracks[0].state));
+				const int hx0 = streakHx0 + (resolveFrame - wakeFrame) * streakStepHx;
+				const float gtCx = static_cast<float>((hx0 + 0.5 * kStreakCols) * 2.0);
+				const float gtCy = static_cast<float>((streakHy0 + 0.5 * kStreakRows) * 2.0);
+				Assert::IsTrue(std::hypot(ts.tracks[0].cx - gtCx, ts.tracks[0].cy - gtCy) <= 2.5f,
+					(L"the confirmed track is the streak's centroid" + rate).c_str());
+				Assert::IsTrue(std::hypot(ts.tracks[0].vx - 2.0f * streakStepHx, ts.tracks[0].vy) <= 2.5f,
+					(L"the confirmed track moves with the streak (+24 src px per frame)" + rate).c_str());
+			};
+
+			runAtRate(1.0 / 24.0);
+			runAtRate(1.0 / 25.0);
+		}
+
+		// Negative control: a spark / confetti storm of kMaxDormantScoutClusters / 2 + 1 strong open-air streaks, scattered anew every
+		// frame, stays Dormant: once strong streaks are ball candidates they also count toward the existing clutter-storm ceiling
+		// (strongBallCount > kMaxDormantScoutClusters / 2), so the ceiling, not a new constant, keeps the storm asleep.
+		TEST_METHOD(StrongStreakStormAboveHalfTheScoutClustersStaysDormant)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const int hw = 480;
+			const int hh = 270;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const double grainSigma = 0.005;
+			const uint32_t stormCount = FastObjectTracker::kMaxDormantScoutClusters / 2u + 1u;
+			const float streakDelta = static_cast<float>(8.0 * kSqrt2 * grainSigma);
+			const int totalFrames = 12;
+			const int stormFrom = 3;
+			// Column slots 480 / stormCount wide hold one streak each (9 columns + up to 40 columns of jitter); rows jump by 29 (mod 180)
+			// every frame, so no streak overlaps its own previous position (Stage A sees a fresh blob, never a moving one).
+			const int slotW = hw / static_cast<int>(stormCount);
+			Assert::IsTrue(slotW >= kStreakCols + 40, L"premise: the storm's streaks never touch each other");
+			std::vector<std::vector<float>> planes(static_cast<size_t>(totalFrames), std::vector<float>(n, 0.30f));
+			for (int fi = stormFrom; fi < totalFrames; ++fi)
+				for (uint32_t k = 0u; k < stormCount; ++k)
+				{
+					const int ki = static_cast<int>(k);
+					const int hx0 = ki * slotW + ((fi * 37 + ki * 53) % 40);
+					const int hy0 = 40 + ((fi * 29 + ki * 71) % 180);
+					for (int dy = 0; dy < kStreakRows; ++dy)
+						for (int dx = 0; dx < kStreakCols; ++dx)
+							planes[static_cast<size_t>(fi)][static_cast<size_t>(hy0 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(hx0 + dx)] =
+								0.30f + streakDelta;
+				}
+
+			for (const double dt : { 1.0 / 24.0, 1.0 / 25.0 })
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				cfg.enableChromaResidual = false;
+				cfg.enableDormantScheduler = true;
+				cfg.enableDormantP7Scout = false;
+				cfg.quantizationStepOverride = 1e-6;
+				auto trkPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trk = *trkPtr;
+				auto makeInput = [&](int fi)
+				{
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(fi);
+					tfi.timestampSec = static_cast<double>(fi) * dt;
+					tfi.dtFromPrevSec = dt;
+					tfi.residual.lumaPrev = planes[static_cast<size_t>(std::max(0, fi - 1))].data();
+					tfi.residual.lumaCur = planes[static_cast<size_t>(fi)].data();
+					tfi.residual.lumaNext = planes[static_cast<size_t>(fi + 1)].data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = grainSigma;
+					return tfi;
+				};
+				for (int fi = 0; fi < stormFrom; ++fi)
+					Assert::IsTrue(trk.PushFrame(cfg, makeInput(fi), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trk.CurrentMode()), L"quiet frames: Dormant");
+				for (int fi = stormFrom; fi + 1 < totalFrames; ++fi)
+				{
+					ResidualOutput stA;
+					Assert::IsTrue(trk.PushFrame(cfg, makeInput(fi), &stA));
+					uint32_t strong = 0u;
+					for (uint32_t bi = 0u; bi < stA.blobCount; ++bi)
+						if (IsStrongOpenAirStreak(stA.blobs[bi]))
+							++strong;
+					Assert::AreEqual(stormCount, strong, L"premise: every storm streak is a strong open-air streak in Stage A");
+					Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trk.CurrentMode()),
+						L"a storm of more than kMaxDormantScoutClusters / 2 strong streaks stays Dormant");
+				}
+			}
+		}
 	};
 }

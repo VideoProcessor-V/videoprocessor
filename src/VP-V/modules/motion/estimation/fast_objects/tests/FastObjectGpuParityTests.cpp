@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -2444,15 +2445,18 @@ namespace VideoProcessorTest
 
 					const double gPrev = 0.78, oPrev = -0.02;
 					const double gNext = 0.80, oNext = -0.02;
+					// D3 (P-MOTION 2026-12-05; re-expected): a fade moves luma by g * Y + o but neutral-centred chroma by g * C only (a fade
+					// to black / grey scales colour difference toward neutral, it never adds the luma offset to it). The planar chroma here is
+					// zero-centred, so the faded chroma is g * C (was g * C + o: the luma offset applied to chroma, the defect D3 removes).
 					std::vector<float> fYPrev(n), fYNext(n), fCbPrev(n), fCbNext(n), fCrPrev(n), fCrNext(n);
 					for (size_t i = 0; i < n; ++i)
 					{
 						fYPrev[i] = static_cast<float>(gPrev * baseScene.yPrev[i] + oPrev);
 						fYNext[i] = static_cast<float>(gNext * baseScene.yNext[i] + oNext);
-						fCbPrev[i] = static_cast<float>(gPrev * baseScene.cbPrev[i] + oPrev);
-						fCbNext[i] = static_cast<float>(gNext * baseScene.cbNext[i] + oNext);
-						fCrPrev[i] = static_cast<float>(gPrev * baseScene.crPrev[i] + oPrev);
-						fCrNext[i] = static_cast<float>(gNext * baseScene.crNext[i] + oNext);
+						fCbPrev[i] = static_cast<float>(gPrev * baseScene.cbPrev[i]);
+						fCbNext[i] = static_cast<float>(gNext * baseScene.cbNext[i]);
+						fCrPrev[i] = static_cast<float>(gPrev * baseScene.crPrev[i]);
+						fCrNext[i] = static_cast<float>(gNext * baseScene.crNext[i]);
 					}
 
 					ResidualInput fadeIn = baseScene.ToResidualInput();
@@ -2475,8 +2479,6 @@ namespace VideoProcessorTest
 					Assert::IsTrue(uploader.Upload(be->context.Get(), chromaCfg, fadeIn, unnormGpuIn, &why));
 					GpuReadbackResult unnormRb;
 					Assert::IsTrue(gpu.RunSync(be->context.Get(), chromaCfg, unnormGpuIn, unnormRb, 210));
-					Assert::IsTrue(unnormRb.clutterOverflow || unnormRb.totalActiveCells > 200u,
-						L"L1 negative control: un-normalized fade must flood residual cells");
 
 					// Enabled P4 Fade Normalization on CPU & GPU (csResidualChromaTile + CSComputeMadAndClear):
 					fadeIn.fadePrev = true;
@@ -2496,6 +2498,13 @@ namespace VideoProcessorTest
 					GpuReadbackResult fadeRb;
 					Assert::IsTrue(gpu.RunSync(be->context.Get(), chromaCfg, fadeGpuIn, fadeRb, 211));
 					Assert::IsFalse(fadeRb.clutterOverflow);
+					// The un-normalized negative control, judged after the normalized run (D3 re-expectation: with physically faded,
+					// neutral-centred chroma the global step no longer floods the chroma cells). The hazard is still real: the fade step
+					// either floods the residual or, absorbed by the MAD noise estimate, inflates it more than 3-fold over the normalized
+					// estimate of the same frames (a detector 3x less sensitive).
+					Assert::IsTrue(unnormRb.clutterOverflow || unnormRb.totalActiveCells > 200u
+						|| unnormRb.noiseSigmaEst > 3.0f * fadeRb.noiseSigmaEst,
+						L"L1 negative control: an un-normalized fade floods the residual or blows up the noise estimate");
 					Assert::AreEqual(fadeCpuOut.activeCells, fadeRb.totalActiveCells,
 						L"L1: P4 fadePrev/fadeNext GPU activeCells must match CPU exactly");
 					Assert::IsTrue(ExtractBlobsFromGpuCells(chromaCfg, fadeIn, fadeRb, gpuWs, fadeGpuOut));
@@ -7072,6 +7081,352 @@ namespace VideoProcessorTest
 						L"Active-Tile flags=0 (chromaUsed=false) -> flags=1 (chromaUsed=true) must compute fresh chroma MAD");
 					Assert::IsFalse(rb->clutterOverflow);
 					Assert::IsTrue(rb->totalActiveCells >= 1u);
+				}
+			}
+		}
+
+		// =========================================================================
+		// D3 (P-MOTION 2026-12-05): chroma under fades, planar / packed / CPU. A fade moves luma by g * Y + o but chroma by
+		// g * C around its NEUTRAL value n, so the chroma normalisation is (v - n) / g + n, applied through the existing
+		// (v - off) / g helpers as offC = n * (1 - g): n = 0 for zero-centred planar chroma (the luma offset is never applied to
+		// chroma), n = GpuResidualInput::packedChromaNeutral for packed semi-planar CbCr (NV12 128/255, P010 32768/65535, float
+		// formats the caller's convention, 0.5 here). Contract:
+		//  (a) a static textured scene with a chroma pattern under g = 0.8, o != 0: zero active cells and zero blobs on the CPU
+		//      reference, the planar GPU and the packed GPU (NV12, P010, RG32F), packed == planar == CPU (red before: packed chroma
+		//      gained 0.5 * (1/g - 1) = 0.125 frame-wide, planar chroma -o/g);
+		//  (b) negative control: an iso-luma chroma mover under the same fade is still detected, packed == planar == CPU;
+		//  (c) the offset law at g = 1, o = 0 is bit-identical to no fade on every path.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(PackedAndPlanarChromaFadeIsNeutralCentredStaticSceneHasNoChromaCells)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PackedAndPlanarChromaFadeIsNeutralCentredStaticSceneHasNoChromaCells)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+			const auto backends = ActiveBackends(rig);
+
+			const int hw = 320;
+			const int hh = 192;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const CameraModel::Rect pic{ 0, 0, hw * 2, hh * 2 };
+			const double g = 0.8;            // the fade gain of the contract, prev and next
+			const double o = -0.05;          // a fade offset: chroma would move by -o / g = 0.0625 if the luma offset reached it
+			const double sigma = 0.005;      // the fixed luma and chroma grain sigma of every path
+			Assert::IsTrue(std::fabs(o / g) > 8.0 * std::sqrt(2.0) * sigma,
+				L"premise: the luma offset applied to chroma would be an 8-sigma difference (the defect is visible, not marginal)");
+
+			enum class Mode : int { Nv12Rg8 = 0, P010Rg16 = 1, FloatRg32 = 2 };
+			auto neutralOf = [](Mode m) -> double {
+				if (m == Mode::Nv12Rg8) return 128.0 / 255.0;
+				if (m == Mode::P010Rg16) return 32768.0 / 65535.0;
+				return 0.5;
+			};
+			// The value a packed texture of the mode returns for a stored normalised value v (UNORM quantisation; float exact).
+			auto storedOf = [](Mode m, double v) -> double {
+				const double u = std::fmin(1.0, std::fmax(0.0, v));
+				if (m == Mode::Nv12Rg8) return std::lround(u * 255.0) / 255.0;
+				if (m == Mode::P010Rg16) return static_cast<double>(static_cast<uint16_t>(std::lround(u * 1023.0) << 6)) / 65535.0;
+				return static_cast<double>(static_cast<float>(v));
+			};
+
+			struct Scene
+			{
+				std::vector<float> y[3], cb[3], cr[3];   // prev, cur, next; chroma zero-centred (the scene's own colour difference)
+			};
+			// Static texture (identical in all three frames) plus an optional iso-luma chroma disc moving +15 half-px per frame.
+			auto render = [&](bool withMover, Scene& sc)
+			{
+				for (int t = 0; t < 3; ++t)
+				{
+					sc.y[t].resize(n);
+					sc.cb[t].resize(n);
+					sc.cr[t].resize(n);
+					const double moverX = 130.0 + 15.0 * (t - 1);
+					for (int yy = 0; yy < hh; ++yy)
+						for (int xx = 0; xx < hw; ++xx)
+						{
+							const size_t i = static_cast<size_t>(yy) * static_cast<size_t>(hw) + static_cast<size_t>(xx);
+							double cbv = 0.06 * std::sin(0.05 * xx + 0.3) * std::cos(0.09 * yy);
+							double crv = -0.05 * std::cos(0.06 * xx) * std::sin(0.04 * yy + 0.2);
+							if (withMover && std::hypot(xx + 0.5 - moverX, yy + 0.5 - 96.0) <= 6.0)
+							{
+								cbv += -0.20;
+								crv += 0.18;
+							}
+							sc.y[t][i] = static_cast<float>(0.45 + 0.08 * std::sin(0.11 * xx) * std::cos(0.07 * yy));
+							sc.cb[t][i] = static_cast<float>(cbv);
+							sc.cr[t][i] = static_cast<float>(crv);
+						}
+				}
+			};
+
+			// One faded input per mode: luma g * Y + o (prev, next); packed CbCr stored as n + g * C (prev, next) or n + C (cur) in the
+			// mode's texture format; the planar / CPU chroma is exactly the stored value minus n (the same quantised colour, zero-centred).
+			struct Faded
+			{
+				std::vector<float> y[3], cb[3], cr[3];
+				std::vector<uint8_t> raw[3];
+				ComPtr<ID3D11Texture2D> tex[3];
+				ComPtr<ID3D11ShaderResourceView> srv[3];
+			};
+			auto buildFaded = [&](ID3D11Device* dev, Mode m, const Scene& sc, double gain, double offset, Faded& fd)
+			{
+				const double nn = neutralOf(m);
+				for (int t = 0; t < 3; ++t)
+				{
+					const double gt = (t == 1) ? 1.0 : gain;
+					const double ot = (t == 1) ? 0.0 : offset;
+					fd.y[t].resize(n);
+					fd.cb[t].resize(n);
+					fd.cr[t].resize(n);
+					const size_t texel = (m == Mode::Nv12Rg8) ? 2u : (m == Mode::P010Rg16 ? 4u : 8u);
+					fd.raw[t].assign(n * texel, 0u);
+					for (size_t i = 0; i < n; ++i)
+					{
+						fd.y[t][i] = static_cast<float>(gt * sc.y[t][i] + ot);
+						const double vb = storedOf(m, nn + gt * sc.cb[t][i]);
+						const double vr = storedOf(m, nn + gt * sc.cr[t][i]);
+						fd.cb[t][i] = static_cast<float>(vb - nn);
+						fd.cr[t][i] = static_cast<float>(vr - nn);
+						if (m == Mode::Nv12Rg8)
+						{
+							fd.raw[t][2u * i + 0u] = static_cast<uint8_t>(std::lround(vb * 255.0));
+							fd.raw[t][2u * i + 1u] = static_cast<uint8_t>(std::lround(vr * 255.0));
+						}
+						else if (m == Mode::P010Rg16)
+						{
+							uint16_t* p16 = reinterpret_cast<uint16_t*>(fd.raw[t].data());
+							p16[2u * i + 0u] = static_cast<uint16_t>(std::lround(vb * 65535.0));
+							p16[2u * i + 1u] = static_cast<uint16_t>(std::lround(vr * 65535.0));
+						}
+						else
+						{
+							float* pf = reinterpret_cast<float*>(fd.raw[t].data());
+							pf[2u * i + 0u] = static_cast<float>(vb);
+							pf[2u * i + 1u] = static_cast<float>(vr);
+						}
+					}
+					D3D11_TEXTURE2D_DESC td = {};
+					td.Width = static_cast<UINT>(hw);
+					td.Height = static_cast<UINT>(hh);
+					td.MipLevels = 1;
+					td.ArraySize = 1;
+					td.SampleDesc.Count = 1;
+					td.Usage = D3D11_USAGE_IMMUTABLE;
+					td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+					td.Format = (m == Mode::Nv12Rg8) ? DXGI_FORMAT_R8G8_UNORM
+						: (m == Mode::P010Rg16 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R32G32_FLOAT);
+					D3D11_SUBRESOURCE_DATA sd = {};
+					sd.pSysMem = fd.raw[t].data();
+					sd.SysMemPitch = static_cast<UINT>(static_cast<size_t>(hw) * texel);
+					Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, fd.tex[t].ReleaseAndGetAddressOf())), L"packed CbCr texture");
+					Assert::IsTrue(SUCCEEDED(dev->CreateShaderResourceView(fd.tex[t].Get(), nullptr, fd.srv[t].ReleaseAndGetAddressOf())),
+						L"packed CbCr SRV");
+				}
+			};
+
+			auto cpuInputOf = [&](const Faded& fd, bool fade, double gain, double offset)
+			{
+				ResidualInput in;
+				in.lumaPrev = fd.y[0].data();
+				in.lumaCur = fd.y[1].data();
+				in.lumaNext = fd.y[2].data();
+				in.cbPrev = fd.cb[0].data();
+				in.cbCur = fd.cb[1].data();
+				in.cbNext = fd.cb[2].data();
+				in.crPrev = fd.cr[0].data();
+				in.crCur = fd.cr[1].data();
+				in.crNext = fd.cr[2].data();
+				in.width = hw;
+				in.height = hh;
+				in.sourceScale = 2.0f;
+				in.camPrevToCur = IdentityHomography();
+				in.camCurToNext = IdentityHomography();
+				in.camPrevUsable = true;
+				in.camNextUsable = true;
+				in.picture = pic;
+				in.uniformGrainSigma = sigma;
+				in.uniformChromaGrainSigma = sigma;
+				in.fadePrev = fade;
+				in.fadeGainPrev = gain;
+				in.fadeOffsetPrev = offset;
+				in.fadeNext = fade;
+				in.fadeGainNext = gain;
+				in.fadeOffsetNext = offset;
+				return in;
+			};
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableChromaResidual = true;
+
+			Scene staticScene, moverScene;
+			render(false, staticScene);
+			render(true, moverScene);
+			const Mode kModes[3] = { Mode::Nv12Rg8, Mode::P010Rg16, Mode::FloatRg32 };
+			const wchar_t* kModeNames[3] = { L"NV12 RG8", L"P010 RG16", L"RG32F" };
+
+			for (const D3D11Backend* be : backends)
+			{
+				FastObjectGpu gpu;
+				FastObjectGpuUploader uploader;
+				std::string why;
+				Assert::IsTrue(gpu.Init(be->device.Get(), &why));
+				Assert::IsTrue(uploader.Init(be->device.Get(), &why));
+				std::unique_ptr<GpuReadbackResult> rbPlanar(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rbPacked(new GpuReadbackResult());
+				uint64_t fidx = 5000u;
+
+				// Runs the CPU reference, the planar GPU and the packed GPU on one faded input (harness failures assert).
+				struct Run
+				{
+					ResidualOutput cpu, planar, packed;
+				};
+				auto runAll = [&](Mode m, const Faded& fd, bool fade, double gain, double offset, Run& out,
+					std::unique_ptr<GpuReadbackResult>& planarRb, std::unique_ptr<GpuReadbackResult>& packedRb)
+				{
+					const ResidualInput in = cpuInputOf(fd, fade, gain, offset);
+					ResidualWorkspace cpuWs, planarWs, packedWs;
+					Assert::IsTrue(DetectFastObjectBlobs(cfg, in, cpuWs, out.cpu));
+					GpuResidualInput planarIn;
+					Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, in, planarIn, &why));
+					GpuResidualInput packedIn = planarIn;
+					packedIn.cbPrevSrv = nullptr;
+					packedIn.cbCurSrv = nullptr;
+					packedIn.cbNextSrv = nullptr;
+					packedIn.crPrevSrv = nullptr;
+					packedIn.crCurSrv = nullptr;
+					packedIn.crNextSrv = nullptr;
+					packedIn.cbCrPrevSrv = fd.srv[0].Get();
+					packedIn.cbCrCurSrv = fd.srv[1].Get();
+					packedIn.cbCrNextSrv = fd.srv[2].Get();
+					packedIn.packedChromaNeutral = static_cast<float>(neutralOf(m));
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, planarIn, *planarRb, fidx++));
+					Assert::IsTrue(planarRb->chromaUsed && !planarRb->packedChromaUsed, L"premise: the planar chroma path ran");
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, packedIn, *packedRb, fidx++));
+					Assert::IsTrue(packedRb->chromaUsed && packedRb->packedChromaUsed, L"premise: the packed chroma path ran");
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, in, *planarRb, planarWs, out.planar));
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, in, *packedRb, packedWs, out.packed));
+				};
+				// Packed == planar == CPU within the existing parity tolerances (exact cells and flags, |maxAbsZ| 1e-3, noise 1e-6).
+				auto assertParity = [&](const Run& r, const GpuReadbackResult& pl, const GpuReadbackResult& pk, const std::wstring& what)
+				{
+					Assert::AreEqual(r.cpu.activeCells, pl.totalActiveCells, (what + L": planar GPU active cells == CPU").c_str());
+					Assert::AreEqual(pl.totalActiveCells, pk.totalActiveCells, (what + L": packed GPU active cells == planar").c_str());
+					Assert::AreEqual(pl.cellCount, pk.cellCount, (what + L": packed cell count == planar").c_str());
+					for (uint32_t ci = 0; ci < pk.cellCount; ++ci)
+					{
+						Assert::AreEqual(pl.cells[ci].cellXY, pk.cells[ci].cellXY, (what + L": cell order").c_str());
+						Assert::AreEqual(pl.cells[ci].flagsGrow, pk.cells[ci].flagsGrow, (what + L": cell flags").c_str());
+						Assert::AreEqual(pl.cells[ci].maxAbsZ, pk.cells[ci].maxAbsZ, 1e-3f, (what + L": cell |z|").c_str());
+					}
+					Assert::AreEqual(pl.noiseSigmaCbEst, pk.noiseSigmaCbEst, 1e-6f, (what + L": Cb sigma").c_str());
+					Assert::AreEqual(pl.noiseSigmaCrEst, pk.noiseSigmaCrEst, 1e-6f, (what + L": Cr sigma").c_str());
+					Assert::AreEqual(r.cpu.blobCount, r.planar.blobCount, (what + L": planar blobs == CPU").c_str());
+					Assert::AreEqual(r.cpu.blobCount, r.packed.blobCount, (what + L": packed blobs == CPU").c_str());
+					for (uint32_t bi = 0; bi < r.cpu.blobCount; ++bi)
+					{
+						Assert::IsTrue(std::hypot(r.cpu.blobs[bi].cx - r.planar.blobs[bi].cx, r.cpu.blobs[bi].cy - r.planar.blobs[bi].cy) <= 0.05,
+							(what + L": planar centroid == CPU within 0.05 px").c_str());
+						Assert::IsTrue(std::hypot(r.cpu.blobs[bi].cx - r.packed.blobs[bi].cx, r.cpu.blobs[bi].cy - r.packed.blobs[bi].cy) <= 0.05,
+							(what + L": packed centroid == CPU within 0.05 px").c_str());
+					}
+				};
+
+				for (int mi = 0; mi < 3; ++mi)
+				{
+					const Mode m = kModes[mi];
+					const std::wstring mode = kModeNames[mi];
+
+					// (a) Static textured scene, g = 0.8, o != 0: nothing moves, so nothing may trigger.
+					{
+						Faded fd;
+						buildFaded(be->device.Get(), m, staticScene, g, o, fd);
+						Run r;
+						runAll(m, fd, true, g, o, r, rbPlanar, rbPacked);
+						Assert::AreEqual(0u, r.cpu.activeCells, (mode + L" static fade: CPU reference has zero chroma-triggered cells").c_str());
+						Assert::AreEqual(0u, r.cpu.blobCount, (mode + L" static fade: CPU reference has zero blobs (births)").c_str());
+						Assert::IsFalse(rbPlanar->clutterOverflow || rbPacked->clutterOverflow, (mode + L" static fade: no overflow").c_str());
+						Assert::AreEqual(0u, rbPlanar->totalActiveCells, (mode + L" static fade: planar GPU has zero cells").c_str());
+						Assert::AreEqual(0u, rbPacked->totalActiveCells, (mode + L" static fade: packed GPU has zero cells").c_str());
+						Assert::AreEqual(0u, r.planar.blobCount + r.packed.blobCount, (mode + L" static fade: zero GPU blobs").c_str());
+						assertParity(r, *rbPlanar, *rbPacked, mode + L" static fade");
+					}
+
+					// (b) Negative control: the iso-luma chroma mover under the same fade is still detected on every path.
+					{
+						Faded fd;
+						buildFaded(be->device.Get(), m, moverScene, g, o, fd);
+						Run r;
+						runAll(m, fd, true, g, o, r, rbPlanar, rbPacked);
+						Assert::AreEqual(1u, r.cpu.blobCount, (mode + L" faded iso-luma mover: CPU reference detects it").c_str());
+						const float gtCx = static_cast<float>(130.0 * 2.0);
+						const float gtCy = static_cast<float>(96.0 * 2.0);
+						Assert::IsTrue(std::hypot(r.cpu.blobs[0].cx - gtCx, r.cpu.blobs[0].cy - gtCy) < 3.0,
+							(mode + L" faded iso-luma mover: at the disc (radius 6 half-px = 12 src px)").c_str());
+						assertParity(r, *rbPlanar, *rbPacked, mode + L" faded iso-luma mover");
+					}
+
+					// (c) The offset law at g = 1, o = 0: bit-identical to no fade on every path (offC = n * (1 - 1) = 0 exactly).
+					{
+						Faded fd;
+						buildFaded(be->device.Get(), m, moverScene, 1.0, 0.0, fd);
+						Run off, unit;
+						std::unique_ptr<GpuReadbackResult> offPl(new GpuReadbackResult()), offPk(new GpuReadbackResult());
+						runAll(m, fd, false, 1.0, 0.0, off, offPl, offPk);
+						runAll(m, fd, true, 1.0, 0.0, unit, rbPlanar, rbPacked);
+						Assert::AreEqual(off.cpu.activeCells, unit.cpu.activeCells, (mode + L" g = 1: CPU cells identical").c_str());
+						Assert::AreEqual(off.cpu.blobCount, unit.cpu.blobCount, (mode + L" g = 1: CPU blobs identical").c_str());
+						for (uint32_t bi = 0; bi < off.cpu.blobCount; ++bi)
+							Assert::IsTrue(off.cpu.blobs[bi].cx == unit.cpu.blobs[bi].cx && off.cpu.blobs[bi].cy == unit.cpu.blobs[bi].cy,
+								(mode + L" g = 1: CPU centroids bit-identical").c_str());
+						const GpuReadbackResult* offRb[2] = { offPl.get(), offPk.get() };
+						const GpuReadbackResult* unitRb[2] = { rbPlanar.get(), rbPacked.get() };
+						for (int k = 0; k < 2; ++k)
+						{
+							Assert::AreEqual(offRb[k]->cellCount, unitRb[k]->cellCount, (mode + L" g = 1: GPU cell count identical").c_str());
+							for (uint32_t ci = 0; ci < offRb[k]->cellCount; ++ci)
+							{
+								Assert::AreEqual(offRb[k]->cells[ci].cellXY, unitRb[k]->cells[ci].cellXY, (mode + L" g = 1: cells").c_str());
+								Assert::AreEqual(offRb[k]->cells[ci].flagsGrow, unitRb[k]->cells[ci].flagsGrow, (mode + L" g = 1: flags").c_str());
+								Assert::IsTrue(offRb[k]->cells[ci].maxAbsZ == unitRb[k]->cells[ci].maxAbsZ,
+									(mode + L" g = 1: |z| bit-identical").c_str());
+							}
+						}
+					}
+				}
+
+				// Rule 4: a packed neutral that is not a finite value in [0, 1] is refused visibly (GpuFailure::InvalidInput).
+				{
+					Faded fd;
+					buildFaded(be->device.Get(), Mode::FloatRg32, staticScene, g, o, fd);
+					const ResidualInput in = cpuInputOf(fd, true, g, o);
+					GpuResidualInput good;
+					Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, in, good, &why));
+					good.cbPrevSrv = nullptr;
+					good.cbCurSrv = nullptr;
+					good.cbNextSrv = nullptr;
+					good.crPrevSrv = nullptr;
+					good.crCurSrv = nullptr;
+					good.crNextSrv = nullptr;
+					good.cbCrPrevSrv = fd.srv[0].Get();
+					good.cbCrCurSrv = fd.srv[1].Get();
+					good.cbCrNextSrv = fd.srv[2].Get();
+					good.packedChromaNeutral = 0.5f;
+					for (const float bad : { std::numeric_limits<float>::quiet_NaN(), -0.25f, 1.25f })
+					{
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, good, *rbPacked, fidx++));
+						Assert::AreEqual(static_cast<int>(GpuFailure::None), static_cast<int>(gpu.LastFailure()));
+						GpuResidualInput badIn = good;
+						badIn.packedChromaNeutral = bad;
+						Assert::IsFalse(gpu.RunSync(be->context.Get(), cfg, badIn, *rbPacked, fidx++), L"an invalid packed neutral is refused");
+						Assert::AreEqual(static_cast<int>(GpuFailure::InvalidInput), static_cast<int>(gpu.LastFailure()));
+						Assert::IsFalse(gpu.LastError().empty(), L"with a visible reason");
+					}
 				}
 			}
 		}
