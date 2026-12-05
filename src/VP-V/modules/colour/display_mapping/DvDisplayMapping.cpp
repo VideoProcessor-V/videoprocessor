@@ -1397,7 +1397,7 @@ std::string DvHostStage::AppearanceStatusShown() const
 }
 
 const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
-	uint64_t displayedCuts, pl_gpu gpu, bool dvSceneRefresh)
+	uint64_t displayedCuts, pl_gpu gpu, bool dvSceneRefresh, int outputBits)
 {
 	in.atCut = (displayedCuts != m_cutsSeen) || dvSceneRefresh;
 	m_cutsSeen = displayedCuts;
@@ -1412,7 +1412,7 @@ const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage:
 			m_appearanceConfigured = true;
 		}
 		m_appearanceHook.Ensure(hookTemplates);
-		if (gpu) m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters);
+		if (gpu) m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters, in.atCut, outputBits);
 	}
 	m_appearanceWanted = in.on;
 	return m_appearanceDecision;
@@ -1438,24 +1438,29 @@ void DvHostStage::FinishAppearance(size_t collected)
 	const std::string& lutFb = m_appearanceLut.LastFallbackReason(); // VPV-FALLBACK appearance: 3D LUT
 	const bool lutFallback = live && !lutFb.empty();
 	sync(FallbackCatalog::AppearanceLut(lutFallback, lutFb));
+	std::string baseStatus;
 	if (shaderMissing)
-		m_appearanceStatus = "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)";
+		baseStatus = "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)";
 	else if (m_appearanceWanted)
 	{
-		m_appearanceStatus = lutFallback
+		baseStatus = lutFallback
 			? m_appearanceDecision.status + " [analytic fallback: " + lutFb + "]"
 			: m_appearanceDecision.status;
 	}
 	else
-		m_appearanceStatus = "appearance: off";
-	if (m_appearanceStatus != m_appearanceLogged)   // on change only
+		baseStatus = "appearance: off";
+	// P6-CAM16: the 3D LUT's rebakes per second and baked-key age ride on the shown status (never in the change log).
+	const std::string shownStatus = (m_appearanceWanted && live && !lutFallback) ? baseStatus + m_appearanceLut.StatusSuffix() : baseStatus;
+	if (shownStatus != m_appearanceStatus)
 	{
-		{
-			std::lock_guard<std::mutex> guard(m_appearanceShownMutex);
-			m_appearanceShown = m_appearanceStatus;
-		}
-		m_appearanceLogged = m_appearanceStatus;
-		DebugLog::Log("%s%s", m_appearanceStatus.c_str(), m_appearanceWanted ? " (replaces the gamma boost and saturation steps)" : "");
+		m_appearanceStatus = shownStatus;
+		std::lock_guard<std::mutex> guard(m_appearanceShownMutex);
+		m_appearanceShown = m_appearanceStatus;
+	}
+	if (baseStatus != m_appearanceLogged)   // on change only
+	{
+		m_appearanceLogged = baseStatus;
+		DebugLog::Log("%s%s", baseStatus.c_str(), m_appearanceWanted ? " (replaces the gamma boost and saturation steps)" : "");
 	}
 }
 

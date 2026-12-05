@@ -4,7 +4,12 @@
 
 #include <libplacebo/shaders/custom.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace Cam16LutCache
 {
@@ -311,6 +316,296 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 }
 )GLSL";
 
+		// P6-CAM16: indices of the shader parameters that are applied per pixel AFTER the lookup (not baked).
+		constexpr double kRateWindowSeconds = 5.0;   // rolling window of the rebakes-per-second figure
+		constexpr bool IsUnbaked(size_t i) { return i == 20 || i == 21 || i == 22 || i == 28; }
+		// The slewed set: the screen-side viewing conditions (aps_*, indices 10..19: the room's surround F, c, Nc and the veil
+		// in the adapting field move them continuously) and apx_hunt_scale (47: it follows the screen side under a trim).
+		// Every other baked index (reference side, output transfer, primaries) changes only on a settings or device event.
+		constexpr bool IsSlewed(size_t i) { return (i >= 10 && i <= 19) || i == 47; }
+
+		// CPU transcription of ap_eval_core (the bake's shader) in double, from the key alone: the "CPU reference".
+		struct SideModel { double dc[3], fl, nbb, aw, cz, nc, t, flq; };
+		struct Model
+		{
+			SideModel ref, scr;
+			double refNits, pq, gamma, trcKind, trcParam, toXyz[9], fromXyz[9], hunt;
+		};
+
+		double KeyValue(const Key& k, size_t i)
+		{
+			float f = 0.0f;
+			std::memcpy(&f, &k.bits[i], sizeof(f));
+			return static_cast<double>(f);
+		}
+
+		SideModel DecodeSide(const Key& k, size_t o)
+		{
+			SideModel s{};
+			for (size_t i = 0; i < 3; ++i)
+				s.dc[i] = KeyValue(k, o + i);
+			s.fl = KeyValue(k, o + 3);
+			s.nbb = KeyValue(k, o + 4);
+			s.aw = KeyValue(k, o + 5);
+			s.cz = KeyValue(k, o + 6);
+			s.nc = KeyValue(k, o + 7);
+			s.t = KeyValue(k, o + 8);
+			s.flq = KeyValue(k, o + 9);
+			return s;
+		}
+
+		Model DecodeModel(const Key& k)
+		{
+			Model m{};
+			m.ref = DecodeSide(k, 0);
+			m.scr = DecodeSide(k, 10);
+			m.refNits = KeyValue(k, 23);
+			m.pq = KeyValue(k, 24);
+			m.gamma = KeyValue(k, 25);
+			m.trcKind = KeyValue(k, 26);
+			m.trcParam = KeyValue(k, 27);
+			for (size_t i = 0; i < 9; ++i)
+			{
+				m.toXyz[i] = KeyValue(k, 29 + i);
+				m.fromXyz[i] = KeyValue(k, 38 + i);
+			}
+			m.hunt = KeyValue(k, 47);
+			return m;
+		}
+
+		constexpr double kPi = 3.14159265358979323846;
+		constexpr double kM16[9] = { 0.401288, 0.650173, -0.051461, -0.250268, 1.204414, 0.045854, -0.002079, 0.048952, 0.953127 };
+		constexpr double kM16Inv[9] = { 1.862067855087233, -1.011254630531685, 0.149186775444452,
+			0.387526542878237, 0.621447441346826, -0.008973984225064, -0.015841498849333, -0.034122938028909, 1.049964436878243 };
+
+		void Mul3(const double m[9], const double v[3], double o[3])
+		{
+			for (int i = 0; i < 3; ++i)
+				o[i] = m[3 * i] * v[0] + m[3 * i + 1] * v[1] + m[3 * i + 2] * v[2];
+		}
+
+		double PqFromNits(double nits)
+		{
+			const double p = std::pow((std::max)(nits, 0.0) / 10000.0, 2610.0 / 16384.0);
+			return std::pow((3424.0 / 4096.0 + 2413.0 / 4096.0 * 32.0 * p) / (1.0 + 2392.0 / 4096.0 * 32.0 * p), 2523.0 / 4096.0 * 128.0);
+		}
+
+		double NitsFromPq(double pq)
+		{
+			const double e = std::pow((std::max)(pq, 0.0), 1.0 / (2523.0 / 4096.0 * 128.0));
+			const double den = 2413.0 / 4096.0 * 32.0 - 2392.0 / 4096.0 * 32.0 * e;
+			return 10000.0 * std::pow((std::max)(e - 3424.0 / 4096.0, 0.0) / (std::max)(den, 1e-4), 1.0 / (2610.0 / 16384.0));
+		}
+
+		double TrcLin(const Model& m, double v)
+		{
+			const double a = std::fabs(v);
+			double r;
+			if (m.trcKind < 1.5)
+			{
+				const double b = (std::max)(m.trcParam, 0.0);
+				const double k = std::pow(b, 2.4);
+				r = (std::pow(a + b, 2.4) - k) / (std::max)(std::pow(1.0 + b, 2.4) - k, 1e-6);
+			}
+			else
+				r = a <= 0.04045 ? a * (1.0 / 12.92) : std::pow((a + 0.055) * (1.0 / 1.055), 2.4);
+			return v < 0.0 ? -r : r;
+		}
+
+		double TrcEnc(const Model& m, double l)
+		{
+			const double a = std::fabs(l);
+			double r;
+			if (m.trcKind < 1.5)
+			{
+				const double b = (std::max)(m.trcParam, 0.0);
+				const double k = std::pow(b, 2.4);
+				r = std::pow(a * (std::pow(1.0 + b, 2.4) - k) + k, 1.0 / 2.4) - b;
+			}
+			else
+				r = a <= 0.0031308 ? a * 12.92 : 1.055 * std::pow(a, 1.0 / 2.4) - 0.055;
+			return l < 0.0 ? -r : r;
+		}
+
+		double ToRel(const Model& m, double v)
+		{
+			if (m.pq > 0.5)
+				return NitsFromPq(v) / (std::max)(m.refNits, 1e-6);
+			if (m.trcKind > 0.5)
+				return TrcLin(m, v);
+			return std::pow((std::max)(v, 0.0), m.gamma);
+		}
+
+		double FromRel(const Model& m, double r)
+		{
+			r = (std::max)(r, 0.0);
+			if (m.pq > 0.5)
+				return PqFromNits(r * (std::max)(m.refNits, 1e-6));
+			if (m.trcKind > 0.5)
+				return TrcEnc(m, r);
+			return std::pow(r, 1.0 / m.gamma);
+		}
+
+		double Compress(double fl, double x)
+		{
+			const double p = std::pow(fl * std::fabs(x) / 100.0, 0.42);
+			const double v = 400.0 * p / (27.13 + p);
+			return (x < 0.0 ? -v : v) + 0.1;
+		}
+
+		double Uncompress(double fl, double ra)
+		{
+			const double d = ra - 0.1;
+			const double ad = std::fabs(d);
+			const double p = std::pow(27.13 * ad / (std::max)(400.0 - ad, 1e-12), 1.0 / 0.42);
+			const double v = 100.0 / (std::max)(fl, 1e-12) * p;
+			return d < 0.0 ? -v : v;
+		}
+
+		double Ecc(double h) { return 0.25 * (std::cos(h + 2.0) + 3.8); }
+
+		void CamForward(const SideModel& s, const double xyz[3], double jmh[3])
+		{
+			double r[3];
+			Mul3(kM16, xyz, r);
+			const double ra = Compress(s.fl, s.dc[0] * r[0]);
+			const double ga = Compress(s.fl, s.dc[1] * r[1]);
+			const double ba = Compress(s.fl, s.dc[2] * r[2]);
+			const double a = ra - 12.0 * ga / 11.0 + ba / 11.0;
+			const double b = (ra + ga - 2.0 * ba) / 9.0;
+			const double aa = (2.0 * ra + ga + 0.05 * ba - 0.305) * s.nbb;
+			double h = (a == 0.0 && b == 0.0) ? 0.0 : std::atan2(b, a);
+			if (h < 0.0)
+				h += 2.0 * kPi;
+			const double J = 100.0 * std::pow((std::max)(aa / (std::max)(s.aw, 1e-12), 0.0), s.cz);
+			const double denom = ra + ga + 1.05 * ba;
+			const double t = std::fabs(denom) > 1e-12 ? (50000.0 / 13.0 * s.nc * s.nbb * Ecc(h) * std::sqrt(a * a + b * b)) / denom : 0.0;
+			const double C = std::pow((std::max)(t, 0.0), 0.9) * std::sqrt(J / 100.0) * s.t;
+			jmh[0] = J;
+			jmh[1] = C * s.flq;
+			jmh[2] = h;
+		}
+
+		void CamInverse(const SideModel& s, double J, double M, double h, double xyz[3])
+		{
+			const double C = M / (std::max)(s.flq, 1e-12);
+			const double jr = (std::max)(J, 0.0) / 100.0;
+			const double k = std::sqrt(jr) * s.t;
+			const double t = (k > 1e-12 && C > 0.0) ? std::pow(C / k, 1.0 / 0.9) : 0.0;
+			const double et = Ecc(h);
+			const double aa = s.aw * std::pow(jr, 1.0 / (std::max)(s.cz, 1e-12));
+			const double p1 = t > 1e-12 ? (50000.0 / 13.0 * s.nc * s.nbb * et) / t : 0.0;
+			const double p2 = aa / (std::max)(s.nbb, 1e-12) + 0.305;
+			const double p3 = 21.0 / 20.0;
+			const double sn = std::sin(h), cs = std::cos(h);
+			double a = 0.0, b = 0.0;
+			if (t > 1e-12)
+			{
+				if (std::fabs(sn) >= std::fabs(cs))
+				{
+					const double p4 = p1 / sn;
+					b = p2 * (2.0 + p3) * (460.0 / 1403.0) /
+						(p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0));
+					a = b * (cs / sn);
+				}
+				else
+				{
+					const double p5 = p1 / cs;
+					a = p2 * (2.0 + p3) * (460.0 / 1403.0) /
+						(p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs));
+					b = a * (sn / cs);
+				}
+			}
+			const double ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
+			const double ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
+			const double ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
+			const double rgb[3] = { Uncompress(s.fl, ra) / (std::max)(s.dc[0], 1e-12), Uncompress(s.fl, ga) / (std::max)(s.dc[1], 1e-12),
+				Uncompress(s.fl, ba) / (std::max)(s.dc[2], 1e-12) };
+			Mul3(kM16Inv, rgb, xyz);
+		}
+
+		bool OutOfRange(const double c[3], double upper)
+		{
+			for (int i = 0; i < 3; ++i)
+				if (!(c[i] >= -1e-4 && c[i] <= upper + 1e-4))
+					return true;
+			return false;
+		}
+
+		void InverseToLinear(const Model& m, double J, double M, double h, double out[3])
+		{
+			double xyz[3];
+			CamInverse(m.scr, J, M, h, xyz);
+			Mul3(m.fromXyz, xyz, out);
+			for (int i = 0; i < 3; ++i)
+				out[i] *= 0.01;
+		}
+
+		// ap_eval_core: encoded input in 0..1 -> encoded output (the LUT value at that point).
+		void EvalCore(const Model& m, const double in[3], double out[3])
+		{
+			const double lin[3] = { ToRel(m, in[0]) * 100.0, ToRel(m, in[1]) * 100.0, ToRel(m, in[2]) * 100.0 };
+			double xyz[3], jmh[3], outLin[3];
+			Mul3(m.toXyz, lin, xyz);
+			CamForward(m.ref, xyz, jmh);
+			jmh[1] *= m.hunt;
+			InverseToLinear(m, jmh[0], jmh[1], jmh[2], outLin);
+			const double upper = m.pq > 0.5 ? 10000.0 / (std::max)(m.refNits, 1e-6) : 1.0;
+			if (OutOfRange(outLin, upper))
+			{
+				double lo = 0.0, hi = jmh[1], t[3];
+				InverseToLinear(m, jmh[0], 0.0, jmh[2], t);
+				bool found = !OutOfRange(t, upper);
+				for (int i = 0; i < 6; ++i)
+				{
+					const double mid = 0.5 * (lo + hi);
+					InverseToLinear(m, jmh[0], mid, jmh[2], t);
+					if (OutOfRange(t, upper))
+						hi = mid;
+					else
+					{
+						lo = mid;
+						found = true;
+					}
+				}
+				double bis[3];
+				InverseToLinear(m, jmh[0], lo, jmh[2], bis);
+				bool origFinite = true;
+				for (int i = 0; i < 3; ++i)
+					origFinite = origFinite && outLin[i] >= -1e30 && outLin[i] <= 1e30;
+				for (int i = 0; i < 3; ++i)
+					outLin[i] = found ? bis[i] : (std::min)((std::max)(origFinite ? outLin[i] : bis[i], 0.0), upper);
+			}
+			for (int i = 0; i < 3; ++i)
+				out[i] = FromRel(m, outLin[i]);
+		}
+
+		// Probe points of the grid domain: the 5^3 lattice (all 8 corners, every face centre), the 33 neutral-axis nodes,
+		// and the odd eighths along the three primary and three secondary edges (where chroma, hence the surround, acts most).
+		const std::vector<std::array<double, 3>>& ProbePoints()
+		{
+			static const std::vector<std::array<double, 3>> pts = [] {
+				std::vector<std::array<double, 3>> v;
+				for (int r = 0; r <= 4; ++r)
+					for (int g = 0; g <= 4; ++g)
+						for (int b = 0; b <= 4; ++b)
+							v.push_back({ r / 4.0, g / 4.0, b / 4.0 });
+				for (int i = 0; i < kLutSize; ++i)
+					if (i % 8 != 0)
+						v.push_back({ i / 32.0, i / 32.0, i / 32.0 });
+				for (int e = 1; e <= 7; e += 2)
+					for (int c = 1; c <= 6; ++c)
+						v.push_back({ (c & 1) ? e / 8.0 : 0.0, (c & 2) ? e / 8.0 : 0.0, (c & 4) ? e / 8.0 : 0.0 });
+				return v;
+			}();
+			return pts;
+		}
+
+		bool BakedIndexDiffers(const Key& a, const Key& b, size_t i)
+		{
+			return !IsUnbaked(i) && a.bits[i] != b.bits[i];
+		}
+
 		bool EnsureLut3dTexture(pl_gpu gpu, pl_tex& tex)
 		{
 			if (!gpu || gpu->limits.max_tex_3d_dim < static_cast<uint32_t>(kLutSize))
@@ -365,8 +660,65 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 
 	bool KeyEqual(const Key& a, const Key& b)
 	{
-		return a.valid == b.valid && a.deviceEpoch == b.deviceEpoch &&
-			std::memcmp(a.bits, b.bits, sizeof(a.bits)) == 0;
+		if (a.valid != b.valid || a.deviceEpoch != b.deviceEpoch)
+			return false;
+		for (size_t i = 0; i < Key::kParamCount; ++i)
+			if (BakedIndexDiffers(a, b, i))
+				return false;
+		return true;
+	}
+
+	double KeepBound(int outputBits)
+	{
+		if (outputBits < 1 || outputBits > 24)
+			return 0.0;
+		return 0.25 / static_cast<double>(1u << outputBits);
+	}
+
+	// Derivation (P6-CAM16). The baked LUT is L(x; p) = ap_eval_core(x) for the baked key p; the lookup of the next frame
+	// would be L(x; q). Per pixel the shader's own result differs by at most max_x |L(x;q) - L(x;p)| (the lookup is the same
+	// interpolation of both). A Lipschitz bound per slewed parameter would need one derivative per parameter; the
+	// difference itself is cheaper and exact, so it is evaluated directly: ProbePoints() (corners, face centres, the neutral
+	// axis, the primary/secondary edges) through the CPU transcription of ap_eval_core for BOTH keys, in double. The
+	// comparison is always against the BAKED key (never frame to frame), so slew error cannot accumulate: the first frame
+	// whose predicted difference passes 1/4 output code re-bakes. 1/4 code is below the 0.25 code interior tolerance the
+	// certification pass already grants the tetrahedral interpolation, and is derived from the target depth.
+	// A parameter outside IsSlewed() has no predictor here and re-bakes bit-exactly, as before this change.
+	RebakeDecision Decide(const Key& baked, const Key& next, bool atCut, int outputBits)
+	{
+		if (!baked.valid || !next.valid || baked.deviceEpoch != next.deviceEpoch)
+			return RebakeDecision::Rebake;
+		bool anySlewed = false;
+		for (size_t i = 0; i < Key::kParamCount; ++i)
+		{
+			if (!BakedIndexDiffers(baked, next, i))
+				continue;
+			if (!IsSlewed(i))
+				return RebakeDecision::Rebake;
+			anySlewed = true;
+		}
+		if (!anySlewed)
+			return RebakeDecision::Keep;
+		const double bound = KeepBound(outputBits);
+		if (atCut || !(bound > 0.0))
+			return RebakeDecision::Rebake;
+		const Model mb = DecodeModel(baked);
+		const Model mn = DecodeModel(next);
+		double worst = 0.0;
+		for (const auto& p : ProbePoints())
+		{
+			double ob[3], on[3];
+			EvalCore(mb, p.data(), ob);
+			EvalCore(mn, p.data(), on);
+			for (int c = 0; c < 3; ++c)
+			{
+				const double d = std::fabs(ob[c] - on[c]);
+				if (!std::isfinite(d))
+					return RebakeDecision::Rebake;
+				worst = (std::max)(worst, d);
+			}
+		}
+		return worst > bound ? RebakeDecision::Rebake : RebakeDecision::Keep;
 	}
 
 	Key KeyFromParameters(const AppearanceStage::ParameterList& params, uint64_t deviceEpoch)
@@ -393,6 +745,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			if (positional)
 			{
 				k.valid = true;
+				for (size_t i = 0; i < Key::kParamCount; ++i)
+					if (IsUnbaked(i))
+						k.bits[i] = 0;
 				return k;
 			}
 			std::memset(k.bits, 0, sizeof(k.bits));
@@ -418,6 +773,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			}
 		}
 		k.valid = (foundCount == Key::kParamCount);
+		for (size_t i = 0; i < Key::kParamCount; ++i)
+			if (IsUnbaked(i))
+				k.bits[i] = 0;
 		return k;
 	}
 
@@ -437,7 +795,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		Release();
 	}
 
-	pl_tex Cache::Ensure(pl_gpu gpu, const AppearanceStage::ParameterList& params)
+	pl_tex Cache::Ensure(pl_gpu gpu, const AppearanceStage::ParameterList& params, bool atCut, int outputBits)
 	{
 		if (!gpu)
 		{
@@ -456,8 +814,17 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			RecordFallback("CAM16 3D LUT skipped: incomplete uniform parameters");
 			return nullptr;
 		}
-		if (m_hasKey && m_lut != nullptr && KeyEqual(key, m_key))
-			return m_lut;
+		if (m_hasKey && m_lut != nullptr)
+		{
+			if (KeyEqual(key, m_key))
+				return m_lut;
+			// A baked parameter slewed: keep the baked key (and its LUT) while the predicted change stays within budget.
+			if (Decide(m_key, key, atCut, outputBits) == RebakeDecision::Keep)
+			{
+				++m_keeps;
+				return m_lut;
+			}
+		}
 
 		if (!m_dispatch)
 		{
@@ -482,12 +849,12 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			std::memcpy(&vals[i], &key.bits[i], sizeof(float));
 
 		// Bind the 44 uniforms read by ap_eval_core (skipping apx_strength, apx_veil, apx_screen_nits, apx_knee
-		// which are applied analytically per-pixel after LUT lookup and still tracked in Key for invalidation).
+		// which are applied analytically per-pixel after LUT lookup and are not part of the Key).
 		pl_shader_var vars[Key::kParamCount];
 		int nvars = 0;
 		for (size_t i = 0; i < Key::kParamCount; ++i)
 		{
-			if (i == 20 || i == 21 || i == 22 || i == 28)
+			if (IsUnbaked(i))
 				continue;
 			vars[nvars++] = { pl_var_float(kParamNames[i]), &vals[i], true };
 		}
@@ -535,6 +902,10 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		m_key = key;
 		m_hasKey = true;
 		++m_rebuilds;
+		m_bakedAt = Clock::now();
+		m_bakeTimes.push_back(m_bakedAt);
+		while (!m_bakeTimes.empty() && std::chrono::duration<double>(m_bakedAt - m_bakeTimes.front()).count() > kRateWindowSeconds)
+			m_bakeTimes.pop_front();
 		m_lastFallbackReason.clear();
 		return m_lut;
 	}
@@ -592,6 +963,32 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 	pl_tex Cache::Texture() const { return m_hasKey ? m_lut : nullptr; }
 	uint64_t Cache::DeviceEpoch() const { return m_deviceEpoch; }
 	unsigned long long Cache::Rebuilds() const { return m_rebuilds; }
+	unsigned long long Cache::Keeps() const { return m_keeps; }
+
+	double Cache::RebakesPerSecond() const
+	{
+		const Clock::time_point now = Clock::now();
+		size_t n = 0;
+		for (const auto& t : m_bakeTimes)
+			if (std::chrono::duration<double>(now - t).count() <= kRateWindowSeconds)
+				++n;
+		const double elapsed = (std::min)(kRateWindowSeconds, std::chrono::duration<double>(now - m_created).count());
+		return static_cast<double>(n) / (std::max)(elapsed, 1.0);
+	}
+
+	double Cache::BakedKeyAgeSeconds() const
+	{
+		return m_hasKey ? std::chrono::duration<double>(Clock::now() - m_bakedAt).count() : 0.0;
+	}
+
+	std::string Cache::StatusSuffix() const
+	{
+		if (m_rebuilds == 0)
+			return std::string();
+		char buf[96];
+		const int n = std::snprintf(buf, sizeof(buf), " [3D LUT: %.1f rebakes/s, baked key %.0f s old]", RebakesPerSecond(), BakedKeyAgeSeconds());
+		return n > 0 ? std::string(buf, static_cast<size_t>((std::min)(n, static_cast<int>(sizeof(buf) - 1)))) : std::string();
+	}
 	unsigned long long Cache::LutFallbackCount() const { return m_lutFallbackCount; }
 	const std::string& Cache::LastFallbackReason() const { return m_lastFallbackReason; }
 	void Cache::RecordFallback(const std::string& reason)
