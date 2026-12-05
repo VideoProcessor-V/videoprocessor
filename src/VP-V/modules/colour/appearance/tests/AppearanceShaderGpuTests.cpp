@@ -16,7 +16,6 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
-#include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>
 #include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
@@ -2206,21 +2205,22 @@ if (g.y == 0 && g.x < ap_px_count) {
 		// P7-18 (05-#25), rewritten by P6-APPEARANCE-TESTS (S05 N3 b): the 4-stage pipeline (display mapping BT.2390
 		// PQ -> BT.1886, colour.appearance CAM16 with the room veil, drive.led_compensation, output.calibration_lut) on WARP,
 		// every stage configured through the production path the host uses each frame:
-		//   settings          VpvRendererSettings::PostLoad (ambient_adapt replaced by appearance)
+		//   settings          VpvRendererSettings::PostLoad
 		//   appearance        DvHostStage::PrepareAppearance (the room veil from appearance_room auto + the sensor record)
-		//   ambient black     Vpv::LedIntent::ConfigureAmbient(.., dvStage.AppearanceDecision().active) -> IntentInterpreter::AmbientStep
-		//                     (a cut frame) -> LibplaceboRenderParameters::ApplyTargetLuminance (the host's target black)
+		//   target black      the owner's black (CF-C AMBIENT: ambient_adapt is retired, the render target black is the
+		//                     owner's sdr_black_nits exactly; the compiled proof is AmbientRetiredTests) ->
+		//                     LibplaceboRenderParameters::ApplyTargetLuminance (the host's target black)
 		//   LED               LedDrive::DynamicDriveFrame::DecideFrame (gamma_boost configured, appearanceActive from the stage)
 		//   hooks + uniforms  OutputSegments::OutputColourSegment::Collect (the only emitter of the S2 hooks and their parameters)
 		// The LED is NON-identity: shadow_lift_ansi is a published DynamicDriveParams value, and the module's CompensationGain
 		// (gain, veil) is substituted at the CompensationGain -> CompensationParams boundary because a live module needs a
 		// projector loop; everything downstream of that boundary is production.
-		// P (the owner configured ambient_adapt AND gamma_boost, both replaced by appearance) must render exactly like R (the
-		// owner configured neither: the room veil and the screen-brightness correction have one owner by construction).
-		// Negative controls (production code with a broken hand-off, each must violate the bar): the ambient consumer is handed
-		// "appearance idle" while the pass still acts (room veil applied twice: appearance + the raised render black), and the
-		// LED is handed "appearance idle" (headroom applied twice: appearance + gamma boost). A live-LED control proves the
-		// LED stage is not an identity in P.
+		// P (the owner configured gamma_boost, replaced by appearance) must render exactly like R (the owner did not: the
+		// screen-brightness correction has one owner by construction).
+		// Negative control (production code with a broken hand-off, it must violate the bar): the LED is handed "appearance
+		// idle" (headroom applied twice: appearance + gamma boost). A live-LED control proves the LED stage is not an identity
+		// in P. CF-C AMBIENT re-alignment: the ambient_adapt half (P also configured ambient_adapt; the "room veil applied
+		// twice" negative control handed the ambient consumer "appearance idle") tested the retired key and is removed.
 		// Bar (derived, not fitted): P and R may differ only in settings the coordination must absorb BEFORE any GPU stage; the
 		// test asserts both exactly (render black == the owner's black, LED boost exponent == 1). Each render's quantising stages
 		// are (1) libplacebo's intermediate FBO between hooks (FP16 or FP32 by lane), (2) the identity 17^3 LUT lookup, (3) the
@@ -2369,11 +2369,9 @@ if (g.y == 0 && g.x < ap_px_count) {
 				bool boostReplacedListed = false;
 				OutputSegments::ColourCounts counts;
 			};
-			// One frame the way the host runs it. ambientSeesDecision / ledSeesDecision false = the broken hand-off of the
-			// negative controls (the consumer is told "appearance idle" while the pass acts); moduleLive false = the module's
-			// CompensationGain at identity.
-			auto runFrame = [&](VpvRenderer::Fields s, double gammaBoost, bool ambientSeesDecision, bool ledSeesDecision,
-				bool moduleLive) -> FrameRun
+			// One frame the way the host runs it. ledSeesDecision false = the broken hand-off of the negative control (the LED
+			// is told "appearance idle" while the pass acts); moduleLive false = the module's CompensationGain at identity.
+			auto runFrame = [&](VpvRenderer::Fields s, double gammaBoost, bool ledSeesDecision, bool moduleLive) -> FrameRun
 			{
 				FrameRun run;
 				(void)VpvRendererSettings::PostLoad(s, false);
@@ -2412,12 +2410,8 @@ if (g.y == 0 && g.x < ap_px_count) {
 				run.appearanceActive = active;
 				run.veilNits = stage.AppearanceDecision().room.veilNits;
 
-				// The ambient consumer and the black it renders to (a cut frame: the step is taken at once).
-				Vpv::LedIntentState ledIntent;
-				Vpv::LedIntent::ConfigureAmbient(ledIntent, s, ambientSeesDecision ? active : false);
-				ledIntent.ambientFilter.AddReading(kRoomLux, 0.0);
-				run.renderBlackNits = IntentInterpreter::AmbientStep(ledIntent.ambientApply, ledIntent.ambientSettings,
-					ledIntent.ambientFilter.Valid(), ledIntent.ambientFilter.SmoothedLux(), kOwnerBlackNits, true, 0.0);
+				// The black it renders to: the owner's (CF-C AMBIENT: no ambient lift exists any more).
+				run.renderBlackNits = kOwnerBlackNits;
 
 				// The LED: published parameters, this frame's decision.
 				std::shared_ptr<QueuedFrameStatistics::IObserver> observer;
@@ -2475,27 +2469,24 @@ if (g.y == 0 && g.x < ap_px_count) {
 				return diff;
 			};
 
-			// P: the owner's ambient_adapt and gamma_boost, both replaced by an acting appearance (room auto, 40 lux).
+			// P: the owner's gamma_boost, replaced by an acting appearance (room auto, 40 lux).
 			VpvRenderer::Fields owner;
 			owner.appearance = true;
 			owner.appearanceStrength = 1.0;
 			owner.appearanceRoom = "auto";
 			owner.appearanceScreenWhiteNits = 100.0;
-			owner.ambientAdapt = true;
 			owner.pipelineOriginalPathway = false;
-			// R: the same picture settings, ambient_adapt and gamma_boost never configured (one owner by construction).
-			VpvRenderer::Fields single = owner;
-			single.ambientAdapt = false;
+			// R: the same picture settings, gamma_boost never configured (one owner by construction).
+			const VpvRenderer::Fields single = owner;
 
-			const FrameRun p = runFrame(owner, kConfiguredGammaBoost, true, true, true);
-			const FrameRun r = runFrame(single, 0.0, true, true, true);
+			const FrameRun p = runFrame(owner, kConfiguredGammaBoost, true, true);
+			const FrameRun r = runFrame(single, 0.0, true, true);
 			Assert::IsTrue(p.appearanceActive && r.appearanceActive, L"premise: appearance acts in both frames");
 			Assert::IsTrue(p.veilNits > 0.0, L"premise: 40 lux in room auto gives a non-zero room veil");
 			Assert::AreEqual(p.veilNits, r.veilNits, 0.0, L"premise: the same room veil in both");
 			Assert::AreEqual(size_t{ 1 }, p.counts.appearance, L"S2 collected the appearance hook");
 			Assert::AreEqual(size_t{ 1 }, p.counts.ledCompensation, L"S2 collected the (non-identity) LED hook");
 			Assert::AreEqual(size_t{ 1 }, p.counts.lut, L"S2 collected the calibration LUT hook");
-			Assert::AreEqual(kOwnerBlackNits, p.renderBlackNits, 0.0, L"P: the replaced ambient_adapt leaves the owner's black exactly");
 			Assert::AreEqual(1.0, p.ledBoost, 0.0, L"P: the replaced gamma boost leaves the LED exponent at exactly 1");
 			Assert::IsTrue(p.boostReplacedListed, L"P: the replaced gamma boost is listed, never silent");
 			const int conservation = maxCodeDiff(p, r);
@@ -2503,22 +2494,14 @@ if (g.y == 0 && g.x < ap_px_count) {
 				(L"veil and headroom applied once: P vs R max diff " + std::to_wstring(conservation) + L" codes (bar 0)").c_str());
 
 			// Live-LED control: the module at identity drops the LED pass; P must differ, or the LED proved nothing.
-			const FrameRun pIdentityLed = runFrame(owner, kConfiguredGammaBoost, true, true, false);
+			const FrameRun pIdentityLed = runFrame(owner, kConfiguredGammaBoost, true, false);
 			Assert::AreEqual(size_t{ 0 }, pIdentityLed.counts.ledCompensation, L"premise: an identity LED frame pushes no pass");
 			const int ledEffect = maxCodeDiff(p, pIdentityLed);
 			Assert::IsTrue(ledEffect > kBarCodes10,
 				(L"control: the LED stage is not an identity in P; got " + std::to_wstring(ledEffect) + L" codes").c_str());
 
-			// Negative control 1, the room veil applied twice: the ambient consumer is told "appearance idle" while the pass
-			// acts, so ambient_adapt is given back and raises the render black on top of the appearance veil.
-			const FrameRun veilTwice = runFrame(owner, kConfiguredGammaBoost, false, true, true);
-			Assert::IsTrue(veilTwice.renderBlackNits > kOwnerBlackNits, L"premise: the given-back ambient_adapt raises the render black");
-			const int veilTwiceDiff = maxCodeDiff(veilTwice, r);
-			Assert::IsTrue(veilTwiceDiff > kBarCodes10,
-				(L"negative control: room veil applied twice must violate the bar; got " + std::to_wstring(veilTwiceDiff)).c_str());
-
-			// Negative control 2, the headroom applied twice: the LED is told "appearance idle", so the gamma boost runs too.
-			const FrameRun boostTwice = runFrame(owner, kConfiguredGammaBoost, true, false, true);
+			// Negative control, the headroom applied twice: the LED is told "appearance idle", so the gamma boost runs too.
+			const FrameRun boostTwice = runFrame(owner, kConfiguredGammaBoost, false, true);
 			Assert::IsTrue(boostTwice.ledBoost != 1.0, L"premise: the given-back gamma boost is not an identity");
 			const int boostTwiceDiff = maxCodeDiff(boostTwice, r);
 			Assert::IsTrue(boostTwiceDiff > kBarCodes10,

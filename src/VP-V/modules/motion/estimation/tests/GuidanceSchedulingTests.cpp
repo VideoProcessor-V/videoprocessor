@@ -37,6 +37,13 @@ namespace VideoProcessorTest
 			bool LabelsFor(uint64_t, CameraLink::CameraConsumer, CameraLink::CameraLabelsView&) override { return false; }
 			std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t) override { return nullptr; }
 
+			// P-CAMERA-ACQUIRE Addendum 2: the scheduler reads camera(N) and its on-time verdict from the P7 SLOT. Every record of this
+			// fake is mirrored there (published on time from an ahead field, as the link's default OnTimeRecord treats it); each scheduler
+			// gets the slot through Wire(). At the base the scheduler has no slot seam and keeps reading the fake (unchanged).
+			CameraLinkTest::P7SlotFeed feed;
+			void Sync(uint64_t seq) { Assert::IsTrue(feed.Put(seq, *records[seq]), L"premise: camera(seq) mirrored into the P7 slot"); }
+			void Wire(CameraLink::GuidanceScheduler& s) { CameraLinkTest::TrySetP7Source(s, feed.Source(), 0); }
+
 			// A real fitted pan record at `seq`.
 			void AddPan(uint64_t seq, double tx = 12)
 			{
@@ -46,6 +53,7 @@ namespace VideoProcessorTest
 				CameraModel::PairInput in = f.Input(1.0 / 24, seq);
 				CameraModel::Fitter fitter;
 				records[seq] = std::make_shared<const CameraModel::CameraMotion>(fitter.Fit(in));
+				Sync(seq);
 			}
 
 			// The camera measured pair `seq` over `seconds` (the same pair the matcher is asked about: SameCameraPair).
@@ -54,6 +62,7 @@ namespace VideoProcessorTest
 				auto r = std::make_shared<CameraModel::CameraMotion>(*records[seq]);
 				r->pairSeconds = seconds;
 				records[seq] = r;
+				Sync(seq);
 			}
 		};
 
@@ -91,6 +100,7 @@ namespace VideoProcessorTest
 			FakeLink link;
 			link.AddPan(5);   // camera(5): the fit of pair 5 itself, 1/24 s
 			CameraLink::GuidanceScheduler sched(link, On());
+			link.Wire(sched);
 			Assert::IsTrue(sched.Guide(5, 1.0 / 24).frame != nullptr, L"d = 0: pair 5 is guided by camera(5)");
 			CameraLink::GuideResult r = sched.Guide(6, 1.0 / 24);
 			Assert::IsTrue(r.frame == nullptr && r.refusal == Refusal::NotOnTime, L"camera(6) absent: unguided, never camera(5)");
@@ -116,6 +126,7 @@ namespace VideoProcessorTest
 			FakeLink link;
 			link.AddPan(5);
 			CameraLink::GuidanceScheduler sched(link, On());
+			link.Wire(sched);
 			CameraLink::CameraGuidanceHook hook(sched, nullptr, link);
 			FakeSink sink;
 			const uint64_t from = link.records[5]->pairFrom;
@@ -142,6 +153,7 @@ namespace VideoProcessorTest
 				link.AddPan(q);
 			CameraLink::GuidanceSettings off;   // every switch false
 			CameraLink::GuidanceScheduler sched(link, off);
+			link.Wire(sched);
 			CameraLink::CameraGuidanceHook hook(sched, nullptr, link);
 			FakeSink sink;
 			for (uint64_t pair = 3; pair < 12; ++pair)
@@ -164,6 +176,7 @@ namespace VideoProcessorTest
 			FakeLink link;
 			link.AddPan(3);   // d = 0: pair 3 reads camera(3) = P7(3)
 			CameraLink::GuidanceScheduler sched(link, On());
+			link.Wire(sched);
 			// guided
 			CameraLink::GuideResult r = sched.Guide(3);
 			Assert::IsTrue(r.frame != nullptr && r.refusal == Refusal::None, L"the happy path really guides");
@@ -180,6 +193,7 @@ namespace VideoProcessorTest
 			auto amb = std::make_shared<CameraModel::CameraMotion>(*link.records[3]);
 			amb->reason = CameraModel::Reason::Ambiguous;
 			link.records[3] = amb;
+			link.Sync(3);
 			r = sched.Guide(3);
 			Assert::IsTrue(r.frame == nullptr && r.refusal == Refusal::NotUsable);
 			// low confidence (usable by reason, below the plan floor)
@@ -187,6 +201,7 @@ namespace VideoProcessorTest
 			low->reason = CameraModel::Reason::Ok;
 			low->confidence = 0.6;
 			link.records[3] = low;
+			link.Sync(3);
 			r = sched.Guide(3);
 			Assert::IsTrue(r.frame == nullptr && r.refusal == Refusal::LowConfidence);
 			// d = 0: pair 2 reads camera(2) only, absent (never an older or newer record)
@@ -211,6 +226,7 @@ namespace VideoProcessorTest
 			CameraLink::GuidanceSettings s;
 			s.switches.narrowWindow = true;   // narrow only
 			CameraLink::GuidanceScheduler sched(link, s);
+			link.Wire(sched);
 			uint64_t pair = 3;
 			link.Retime(pair, dts[0]);
 			Assert::IsTrue(sched.Guide(pair, dts[0]).frame != nullptr, L"guided before the trip");
@@ -251,6 +267,7 @@ namespace VideoProcessorTest
 			link.AddPan(3);
 			CameraLink::GuidanceSettings s = On();
 			CameraLink::GuidanceScheduler sched(link, s);
+			link.Wire(sched);
 			FakeCounts counts;
 			CameraLink::CameraGuidanceHook hook(sched, &counts, link);
 			FakeSink sink;
@@ -281,6 +298,7 @@ namespace VideoProcessorTest
 			link.AddPan(3);   // d = 0: pair 3 reads camera(3)
 			CameraLink::GuidanceSettings s = On();
 			CameraLink::GuidanceScheduler sched(link, s);
+			link.Wire(sched);
 			FakeCounts counts;
 			CameraLink::CameraGuidanceHook hook(sched, &counts, link);
 			FakeSink sink;

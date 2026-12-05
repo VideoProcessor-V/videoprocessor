@@ -10,6 +10,7 @@
 #include <VP-V/modules/motion/estimation/global_model/MatcherGlobalD1.h>
 #include <VP-V/modules/motion/estimation/global_model/PairGlobalGpu.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -483,10 +484,12 @@ namespace VideoProcessorTest
 
 		// F-24 / HIGH-3: Real libplacebo WARP shader compilation & execution of all 14 MatcherGlobalD1 compute shaders
 		// (serial + parallel RunSingle with/without GLOBAL_TWO, and RunBoth with/without GLOBAL_TWO) + broken-GLSL negative control.
-		BEGIN_TEST_METHOD_ATTRIBUTE(AllFourteenD1ShadersCompileAndExecuteCleanlyOnWarp)
+		// N-23: renamed from AllFourteenD1ShadersCompileAndExecuteCleanlyOnWarp; step 4 adds a readback of the D1 vector on a
+		// known pan (serial and parallel RunSingle, RunBoth both directions). Behaviour parity stays in GapSeedWarpTests.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AllFourteenD1ShadersCompileExecuteAndRecoverAKnownPanOnWarp)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(AllFourteenD1ShadersCompileAndExecuteCleanlyOnWarp)
+		TEST_METHOD(AllFourteenD1ShadersCompileExecuteAndRecoverAKnownPanOnWarp)
 		{
 			using namespace VpMotion::MatcherGlobalD1;
 
@@ -574,7 +577,94 @@ namespace VideoProcessorTest
 				dispatchPerBlockFn, error), L"RunBoth (GLOBAL_TWO) D1 shaders must compile and run on WARP");
 			pl_gpu_finish(gpu);
 
-			// 4. Negative control: syntactically invalid GLSL body is rejected by libplacebo compute compiler.
+			// 4. N-23: one readback on a KNOWN PAN (steps 1-3 run on uninitialised textures and read nothing back).
+			//    Both levels hold an independent per-texel hash texture (values k / 256, exact in r16f); B is A moved by
+			//    d2 = (2, -1) texels at 1/32 and d1 = 4 x d2 = (8, -4) texels at 1/8. D1 compares from(p) with to(p + v),
+			//    so to(p + d) = from(p) everywhere: the 1/32 MAD at d2 is exactly 0 (texelFetch), and the 1/8 stage then
+			//    lands on 4 x d2 + 0 half steps = d1. Expected (in 1/8 texels): A to B (+8, -4), B to A (-8, +4).
+			//    z = (best + 0.05) / (second + 0.05) with best = 0: for independent uniform texels a non-matching MAD is
+			//    about 1/3, so z is about 0.13; the bar z < 0.5 only needs every non-matching candidate's MAD above 0.05.
+			//    A wrong level scale (e.g. vb * 2 for vb * 4 in the 1/8 stage) or a sign flip lands elsewhere.
+			{
+				const int d2x = 2, d2y = -1;
+				auto levelValue = [](int x, int y, unsigned seed) -> float {
+					const unsigned h = (static_cast<unsigned>(x) * 73856093u) ^ (static_cast<unsigned>(y) * 19349663u) ^
+						(seed * 83492791u);
+					return static_cast<float>((h * 2654435761u) >> 24) / 256.0f;
+				};
+				auto makeLevel = [&](int w, int h, int dx, int dy, unsigned seed) -> pl_tex {
+					std::vector<uint16_t> halfs(static_cast<size_t>(w) * h);
+					for (int y = 0; y < h; ++y)
+						for (int x = 0; x < w; ++x)
+							halfs[static_cast<size_t>(y) * w + x] = FloatToHalf(levelValue(x - dx, y - dy, seed));
+					pl_tex_params p{};
+					p.w = w;
+					p.h = h;
+					p.format = r16f;
+					p.sampleable = true;
+					p.storable = true;
+					p.initial_data = halfs.data();
+					pl_tex t = pl_tex_create(gpu, &p);
+					Assert::IsNotNull(t, L"known-pan level texture");
+					return t;
+				};
+				auto makeReadable = [&]() -> pl_tex {
+					pl_tex_params p{};
+					p.w = 1;
+					p.h = 1;
+					p.format = rgba32f;
+					p.sampleable = true;
+					p.storable = true;
+					p.host_readable = true;
+					pl_tex t = pl_tex_create(gpu, &p);
+					Assert::IsNotNull(t, L"host-readable D1 output");
+					return t;
+				};
+				auto readVector = [&](pl_tex tex) -> std::array<float, 4> {
+					std::array<float, 4> v{};
+					pl_tex_transfer_params dl{};
+					dl.tex = tex;
+					dl.ptr = v.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl), L"D1 output download");
+					return v;
+				};
+				auto expectPan = [](const std::array<float, 4>& v, float ex, float ey, const wchar_t* what) {
+					Assert::AreEqual(ex, v[0], 1e-4f, what);
+					Assert::AreEqual(ey, v[1], 1e-4f, what);
+					Assert::IsTrue(v[2] >= 0.0f && v[2] < 0.5f, L"known pan: z = best / second well below 1 (an unambiguous match)");
+					Assert::AreEqual(1.0f, v[3], 1e-6f, what);
+				};
+				pl_tex panL1A = makeLevel(48, 32, 0, 0, 41u);
+				pl_tex panL1B = makeLevel(48, 32, 4 * d2x, 4 * d2y, 41u);
+				pl_tex panL2A = makeLevel(24, 16, 0, 0, 43u);
+				pl_tex panL2B = makeLevel(24, 16, d2x, d2y, 43u);
+				pl_tex panOut[2] = { makeReadable(), makeReadable() };
+				pl_tex panSec[2] = { makeReadable(), makeReadable() };
+				const float e1x = static_cast<float>(4 * d2x), e1y = static_cast<float>(4 * d2y);
+
+				Assert::IsTrue(RunSingle(gpu, true, panL1A, panL1B, panL2A, panL2B, panOut[0], nullptr, sad2, sad1, pick,
+					dispatchFn, dispatchPerBlockFn, error), L"serial RunSingle on the known pan");
+				expectPan(readVector(panOut[0]), e1x, e1y, L"serial RunSingle recovers the known pan (+8, -4)");
+				Assert::IsTrue(RunSingle(gpu, false, panL1A, panL1B, panL2A, panL2B, panOut[1], panSec[0], sad2, sad1, pick,
+					dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle on the known pan");
+				expectPan(readVector(panOut[1]), e1x, e1y, L"parallel RunSingle (GLOBAL_TWO) recovers the known pan (+8, -4)");
+				Assert::IsTrue(RunBoth(gpu, panL1A, panL1B, panL2A, panL2B, panOut, panSec, bothSad2, bothSad1, bothPick,
+					dispatchPerBlockFn, error), L"RunBoth on the known pan");
+				expectPan(readVector(panOut[0]), e1x, e1y, L"RunBoth A to B recovers (+8, -4)");
+				expectPan(readVector(panOut[1]), -e1x, -e1y, L"RunBoth B to A recovers (-8, +4)");
+
+				pl_tex_destroy(gpu, &panL1A);
+				pl_tex_destroy(gpu, &panL1B);
+				pl_tex_destroy(gpu, &panL2A);
+				pl_tex_destroy(gpu, &panL2B);
+				for (int k = 0; k < 2; ++k)
+				{
+					pl_tex_destroy(gpu, &panOut[k]);
+					pl_tex_destroy(gpu, &panSec[k]);
+				}
+			}
+
+			// 5. Negative control: syntactically invalid GLSL body is rejected by libplacebo compute compiler.
 			const pl_shader_desc badDesc[1] = { Storage("dst", outPair[0]) };
 			Assert::IsFalse(runCustom("invalid D1 negative control", "", "THIS_IS_NOT_VALID_GLSL(;;;\n",
 				badDesc, 1, nullptr, 0, 1, 1, 1, 1),

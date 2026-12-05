@@ -137,6 +137,12 @@ constexpr ProductId kTdAdmission = kTdAnchorPass;
 // Frames of look-ahead P9 reads from P7 at film depth (the declared lead; the effective lead is
 // capped by the lane lead of the graph).
 constexpr uint8_t kMaxCameraLead = 2;
+// P7's block section (CameraLink CRD4, link/CameraRecordPool.h): one record block per 2^kCameraRecordBlockShift source px. This is the camera
+// fit's block size: the fit runs on the 16-px source-block grid (link/FieldCopy.h kSourceBlockPx; an ahead field fitted on a finer native
+// cell grid is regridded to it before the record is stored: link/AheadFlow.h RegridToConsumerGrid, link/CameraFitWorker.cpp), so no stored
+// record has more than one block per 16 x 16 px. CameraRecordPool.h static_asserts both constants against the codec.
+constexpr uint8_t kCameraRecordBlockShift = 4;
+constexpr uint16_t kP7BlockBytesPerCell = 20;   // label 1 + resX/resY/modelX/modelY 4 x 4 + objectId 1 + tinyMover 1 + excluded 1
 
 enum class Backend : uint8_t { Ofa, GpuCompute, Cpu, RenderOnly };
 enum class Tier : uint8_t { T0, T1, T2 };
@@ -801,7 +807,8 @@ inline void AppendCameraProducts(std::vector<ProductDecl>& decls)
     AddInput(p7, kP4SourceStats, 0);
     p7.residency = Residency::SystemRam;
     p7.spanMask = content;
-    p7.size.fixedBytes = 1024;        // per-block object arrays only with `objects` (stays off)
+    p7.size.fixedBytes = 1024;        // the CRD4 fixed part (620 B) + the block-section header (25 B) + up to 3 objects (94 B each)
+    AddTerm(p7, kCameraRecordBlockShift, kP7BlockBytesPerCell);   // the block section: every per-block array of the record (BlockData), 20 B per block
     p7.refRenderMs = 0.5f;
     decls.push_back(p7);
 

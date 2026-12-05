@@ -44,6 +44,34 @@ namespace Tests
 		constexpr int kUhdH = 2160;
 		constexpr int kBilinear = 0;
 
+		// LS-IN-SIDT2 B13: the REAL pre-fix mapping, copied verbatim (as a test-only control) from SourceGeometry::ReasonWords at
+		// fdffe166b^ (the parent of "SID-MINORS (prod): close Carbon final audit LOW-A"), i.e. before the four S2/S3 bits got words.
+		// The old control (`ReasonWords(bit & ~mask)`) evaluated ReasonWords(0) and so could not tell the fixed mapping from the old one.
+		inline std::string PreLowAReasonWords(uint32_t bits)
+		{
+			std::string w;
+			auto add = [&](uint32_t bit, const char* text) {
+				if ((bits & bit) == 0)
+					return;
+				if (!w.empty())
+					w += ", ";
+				w += text;
+			};
+			add(SourceIdentity::Chain::kReasonDark, "dark");
+			add(SourceIdentity::Chain::kReasonFlat, "flat");
+			add(SourceIdentity::Chain::kReasonSoft, "soft");
+			add(SourceIdentity::Chain::kReasonNoPower, "no power");
+			add(SourceIdentity::Chain::kReasonLowDetail, "low detail");
+			add(SourceIdentity::Chain::kReasonMixed, "overlay");
+			// SID r2 (M4): the safety-rule bits (zero while the rules are off).
+			add(SourceIdentity::Chain::kReasonNonConventional, "not a conventional size");
+			add(SourceIdentity::Chain::kReasonLatchBar, "latch bar");
+			add(SourceIdentity::Chain::kReasonLatchRelease, "latch released");
+			add(SourceIdentity::Chain::kReasonMenuHold, "menu");
+			add(SourceIdentity::Chain::kReasonAbrStep, "rendition step");
+			return w;
+		}
+
 		struct SplitMix64
 		{
 			uint64_t state;
@@ -397,10 +425,12 @@ namespace Tests
 				Assert::IsTrue(words[i].find(',') == std::string::npos,
 					L"LOW-A: a single S2/S3 reason bit must format as a single phrase without commas");
 
-				// Rule 3 in-test negative control: stripping S2/S3 bits (pre-LOW-A coverage) silently drops it to "".
-				const std::string preFixUnmapped = SourceGeometry::ReasonWords(s2s3Bits[i] & ~s2s3Mask);
+				// Rule 3 in-test negative control (LS-IN-SIDT2 B13): the real pre-LOW-A mapping drops each S2/S3 bit silently to "",
+				// and the live mapping differs from it on that bit (so the asserts above can tell the fix from the old code).
+				const std::string preFixUnmapped = PreLowAReasonWords(s2s3Bits[i]);
 				Assert::AreEqual(std::string(""), preFixUnmapped,
-					L"negative control: without S2/S3 bit formatting, each S2/S3 bit collapses silently to empty string");
+					L"negative control: the pre-LOW-A mapping formats an S2/S3 bit as the empty string");
+				Assert::AreNotEqual(preFixUnmapped, words[i], L"LOW-A: the live mapping must differ from the pre-fix mapping on an S2/S3 bit");
 
 				for (int j = 0; j < i; ++j)
 					Assert::AreNotEqual(words[j], words[i], L"LOW-A: S2/S3 reason words must be pairwise distinct");
@@ -409,6 +439,9 @@ namespace Tests
 				{
 					const std::string legacyWord = SourceGeometry::ReasonWords(legacyBits[k]);
 					Assert::IsFalse(legacyWord.empty());
+					// The control copy is faithful: on every legacy bit it formats exactly as the live mapping.
+					Assert::AreEqual(legacyWord, PreLowAReasonWords(legacyBits[k]),
+						L"control: the pre-LOW-A copy must match the live mapping on every legacy bit");
 					Assert::AreNotEqual(legacyWord, words[i],
 						L"LOW-A: S2/S3 reason word must not alias any existing legacy reason word");
 				}
@@ -775,7 +808,7 @@ namespace Tests
 			Assert::AreEqual(capOff.finalPlan.costMs, capOn.finalPlan.costMs, 0.0);
 			Assert::AreEqual(capOff.finalPlan.intervalSec, capOn.finalPlan.intervalSec, 0.0);
 
-			// Parse emitted b_evals.csv and verify both rows against the 76-column Dump v4 contract:
+			// Parse emitted b_evals.csv and verify both rows against the 77-column Dump v4 contract:
 			const std::string csvPath = dumpGuard.Dir() + "\\minors_lowb.b_evals.csv";
 			std::ifstream in(csvPath);
 			Assert::IsTrue(in.good(), L"b_evals.csv must be written when VP_SID_DUMP_V4_DIR is set");

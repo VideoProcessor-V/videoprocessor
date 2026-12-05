@@ -109,7 +109,7 @@ Run single-threaded (CPU only):
 | `detail_pulse_cap` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 1.5 | 1.35 | VP-V > Repair > Advanced > Texture restore and detail pulse: limits | n/a (VP-only): unchanged by the Original pathway | The most a frame's detail is raised (safety limit) | same on all (not tiered) |
 | `detail_pulse_fast` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | VP Renderer > Rendering > Experimental content-adaptive settings; also VP-V > Proposed retirement > VP-V switches proposed for retirement (retirement-C toggle) | n/a (VP-only): unchanged by the Original pathway | The same pulse in about half the GPU time (fewer passes); off = the original passes, for A/B. proposed for retirement (group C); status line: Texture restore: inactive (<reason>) | same on all (not tiered) |
 | `detail_pulse_stabilise` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | VP-V > Repair > Advanced > Set by the Repair tier | Original pathway sets `off` (ADR-0019) | Fine detail and grain "breathe" with the encoder's group of pictures: scales each frame's own detail towards its best-coded recent neighbour (never beyond it, capped by detail_pulse_cap); runs after VP's debander before scaling | Repair Classic=off; Repair Low=off; Repair Mid=off; Repair Upper=off |
-| `texture_restore` | profile ([vprenderer.Default] and matching profiles) | enum | off, statistical | off | VP-V > Repair > Advanced > Set by the Repair tier | Original pathway sets `off` (ADR-0019) | Experimental: separates grain from scene texture per area and raises both towards the best-coded reference along the motion (about 2 s memory); high GPU cost | Repair Classic=off; Repair Low=off; Repair Mid=off; Repair Upper=statistical |
+| `texture_restore` | profile ([vprenderer.Default] and matching profiles) | enum | off, statistical | off | VP-V > Repair > Advanced > Set by the Repair tier | Original pathway sets `off` (ADR-0019) | Experimental: separates grain from scene texture per area and raises both towards the best-coded reference along the motion (about 2 s memory); high GPU cost | Repair Classic=off; Repair Low=off; Repair Mid=off; Repair Upper=off |
 | `texture_restore_cap` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 2.0 | 1.5 | VP-V > Repair > Advanced > Texture restore and detail pulse: limits | n/a (VP-only): unchanged by the Original pathway | The most texture is raised (safety limit) | same on all (not tiered) |
 
 
@@ -117,7 +117,7 @@ Dependency: `detail_pulse_stabilise` and `texture_restore` keep their history on
 
 - Existing keys: `texture_restore`, `texture_restore_cap`, `detail_pulse_stabilise`, `detail_pulse_cap`, `detail_pulse_fast`, `cut_soft_reset`
 - Planned keys: (none)
-- Tiers: Upper only (after the efficiency pass)
+- Tiers: none (off in every tier including Upper; on only by explicit choice). P-REPAIR E1 order: deband, then detail pulse, then texture restore; texture restore reads the shared SOURCE products for a deband-processed plane (never re-estimates grain from it) and yields to detail pulse when pulse ran this frame (status "Texture restore: yields to detail pulse (same bands)", not a fallback).
 
 ## Fallbacks
 
