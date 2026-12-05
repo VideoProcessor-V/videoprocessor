@@ -318,7 +318,11 @@ namespace Vpv
 
 		private:
 			std::atomic<bool> regulatorGate_{ false };   // B4 S2: false = RegulatorGate::Observe (default)
-			void Reconcile(const void* host, int originalFlag, bool onRenderThread = true);
+			// `applied` = the settings the renderer delivered with SettingsApplied (parsed from its own section maps: no file access).
+			// `refreshFile` = SettingsApplied without sections (tests, standalone): re-read the file once and cache it. Otherwise the
+			// host's cached settings are used (CORE-3); the file is read only while no cache exists (the documented fallback).
+			void Reconcile(const void* host, int originalFlag, bool onRenderThread = true, const Settings* applied = nullptr,
+				bool refreshFile = false);
 			void Teardown(const std::shared_ptr<HostState>& st, bool releaseSlot, bool gpuAlive = true);
 			void ApplyFace(HostState& st, bool wanted);   // brief C: face.mask producer / tap sink / owner fill (SkeletonModule.cpp)
 			size_t EraseExternal(const void* host);   // every external-demand entry of `host` (returns how many)
@@ -387,6 +391,10 @@ namespace Vpv
 				int originalFlag = -1;   // -1 = no SettingsApplied seen yet
 				std::string applied;     // the raise reason the last Reconcile applied (empty = none)
 				bool appliedWantsGpu = false;   // W23-4p: whether the last applied raise included a GPU product consumer
+				// CORE-3: the settings this host last applied (from its sections or one file read), before the pathway/raise overrides.
+				bool haveSettings = false;
+				Settings settings;
+				std::string settingsProblem;   // the fail-closed vpv.cfg error of the file read that made the cache (empty = none)
 			};
 			std::atomic<uint64_t> raiseVersion_{ 1 };
 			std::vector<RaiseSeen> raiseSeen_;   // under externalMutex_
@@ -397,6 +405,9 @@ namespace Vpv
 			void NoteRaiseApplied(const void* host, uint64_t version, const std::string& applied, bool wantsGpu);
 			void NotePathway(const void* host, int originalFlag);
 			int RecordedPathway(const void* host) const;
+			bool CachedSettings(const void* host, Settings& out, std::string& problem) const;
+			void StoreSettings(const void* host, const Settings& settings, const std::string& problem);
+			void ClearCachedSettings(const void* host);
 			void ReconcileIfRaiseMoved(const void* host);
 			EngineProvider engineProvider_;
 			std::atomic<VpSkeleton::ILaneProducer*> qualityP15_{ nullptr };    // see SetQualityPatternProducers (null = none, the lane is unchanged)

@@ -10,6 +10,7 @@
 // destruction order. The loader, fingerprint, live-copy and delta code that reads and writes these fields
 // lives in VpvRendererSettings.{h,cpp} next to this header.
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -460,5 +461,10 @@ namespace VpvRenderer
 		// W23-CFG-H1: canonicalized snapshots of [vpv.camera] and [vpv.skeleton] so live edits trigger SettingsApplied.
 		std::string vpvCameraSnapshot;
 		std::string vpvSkeletonSnapshot;
+		// CORE-3: the verbatim [vpv.skeleton] / [vpv.camera] section maps this load applied (empty when absent). They carry
+		// the values to the skeleton and camera link through SettingsApplied; the snapshots above stay the change key and
+		// these are not part of Fingerprint, Delta or CopyLive.
+		std::map<std::string, std::string> vpvSkeletonValues;
+		std::map<std::string, std::string> vpvCameraValues;
 	};
 }

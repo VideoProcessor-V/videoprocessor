@@ -1069,6 +1069,10 @@ namespace VpvRendererSettings
 		};
 		settings.vpvCameraSnapshot = snapshotSection("vpv.camera");
 		settings.vpvSkeletonSnapshot = snapshotSection("vpv.skeleton");
+		const auto* skeletonValues = config.GetSectionValues("vpv.skeleton");
+		const auto* cameraValues = config.GetSectionValues("vpv.camera");
+		settings.vpvSkeletonValues = skeletonValues ? *skeletonValues : std::map<std::string, std::string>();
+		settings.vpvCameraValues = cameraValues ? *cameraValues : std::map<std::string, std::string>();
 	}
 
 	// ---- ReadGlobal: the global pipeline keys ([vpv] first, then [vprenderer]) ----

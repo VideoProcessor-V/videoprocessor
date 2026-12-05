@@ -174,10 +174,9 @@ namespace Vpv
 		}
 
 		// The settings of the [vpv.camera] section; `originalPathway` is left false (the caller knows the pathway).
-		inline CameraSettings Parse(const ConfigFile& config)
+		inline CameraSettings ParseSection(const std::map<std::string, std::string>* values)
 		{
 			CameraSettings s;
-			const std::map<std::string, std::string>* values = config.GetSectionValues(kSection);
 			if (!values)
 				return s;
 			for (const std::pair<const std::string, std::string>& kv : *values)
@@ -203,6 +202,11 @@ namespace Vpv
 				}
 			}
 			return s;
+		}
+
+		inline CameraSettings Parse(const ConfigFile& config)
+		{
+			return ParseSection(config.GetSectionValues(kSection));
 		}
 
 		// A loader of the configuration file (the same type as Skeleton::ConfigLoader; this header stays free of the skeleton so the

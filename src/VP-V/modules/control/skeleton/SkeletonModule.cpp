@@ -2071,7 +2071,14 @@ namespace Vpv
 			case RE::Lifecycle::SettingsApplied:
 				PublishLookAheadWalk(f.host, f.value);   // the host passes the motion look-ahead depth (frames) here: the one queue term it delivers
 				NotePathway(f.host, f.code != 0 ? 1 : 0);   // 15c-c8: kept for the demand-driven reconciles (never a raise in Original)
-				Reconcile(f.host, f.code != 0 ? 1 : 0);   // code != 0: the Original pathway
+				if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
+				{
+					// CORE-3: the renderer's own [vpv.skeleton] values, not a re-read of the file; cached for every later reconcile.
+					const Settings applied = Skeleton::ParseSection(sections->skeleton);
+					Reconcile(f.host, f.code != 0 ? 1 : 0, true, &applied);   // code != 0: the Original pathway
+				}
+				else
+					Reconcile(f.host, f.code != 0 ? 1 : 0, true, nullptr, true);   // no sections delivered: the file fallback, read once
 				PublishLookAheadWalk(f.host, f.value);   // change-only CAS no-op normally; preserves f.value if Reconcile recycled a dead-renderer HostState
 				break;
 			case RE::Lifecycle::QueueDepth:
@@ -2138,30 +2145,8 @@ namespace Vpv
 		}
 
 		// Reads the settings and brings this renderer's state in line: build, update or tear down.
-		void SkeletonModule::Reconcile(const void* host, int originalFlag, bool onRenderThread)
+		void SkeletonModule::Reconcile(const void* host, int originalFlag, bool onRenderThread, const Settings* applied, bool refreshFile)
 		{
-			ConfigFile loadedConfig;
-			std::string sidecarErr;
-			bool configOk = false;
-			if (loader_)
-			{
-				ConfigFile rawConfig;
-				configOk = loader_(rawConfig) &&
-					Vpv::SidecarConfig::LoadEffective(rawConfig, loadedConfig, nullptr, &sidecarErr);
-			}
-			else
-			{
-				configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
-			}
-			Settings s = configOk ? Skeleton::Parse(loadedConfig) : Settings();
-			if (originalFlag >= 0)
-				s.originalPathway = originalFlag != 0;   // the renderer's own word beats the file
-			if (!configOk && !sidecarErr.empty() && !s.originalPathway)
-			{
-				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
-				DebugLog::Log("Skeleton: vpv.cfg rejected (fail-closed): %s", sidecarErr.c_str());
-				s.laneProblems.push_back(sidecarErr);
-			}
 			std::shared_ptr<HostRecord> rec = records_.Find(host);
 			std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			if (st && st->ownerGen != VpFrameAnalysis::SourceFrameTap::Generation(host))
@@ -2188,7 +2173,49 @@ namespace Vpv
 				std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
 				std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
 				EraseExternal(host);          // nor is its external demand (declared for the dead renderer)
+				ClearCachedSettings(host);    // CORE-3: nor are its settings (a new renderer at this address applies its own)
 				st.reset();
+			}
+			Settings s;
+			std::string cachedProblem;
+			const bool fromCache = applied == nullptr && !refreshFile && CachedSettings(host, s, cachedProblem);
+			if (applied)
+			{
+				s = *applied;
+				StoreSettings(host, s, std::string());
+			}
+			else if (!fromCache)
+			{
+				// VPV-FALLBACK skeleton-settings-file: no applied sections were delivered (tests, standalone): the file is read ONCE and
+				// cached; later reconciles reuse it, so a later edit of the file is never applied except by the next SettingsApplied.
+				DebugLog::Log("Skeleton: settings read from the configuration file (no applied sections delivered)");
+				ConfigFile loadedConfig;
+				std::string sidecarErr;
+				bool configOk = false;
+				if (loader_)
+				{
+					ConfigFile rawConfig;
+					configOk = loader_(rawConfig) &&
+						Vpv::SidecarConfig::LoadEffective(rawConfig, loadedConfig, nullptr, &sidecarErr);
+				}
+				else
+				{
+					configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
+				}
+				s = configOk ? Skeleton::Parse(loadedConfig) : Settings();
+				if (!configOk && !sidecarErr.empty())
+					cachedProblem = sidecarErr;
+				StoreSettings(host, s, cachedProblem);
+			}
+			if (originalFlag >= 0)
+				s.originalPathway = originalFlag != 0;   // the renderer's own word beats the file
+			else if (fromCache && RecordedPathway(host) >= 0)
+				s.originalPathway = RecordedPathway(host) != 0;   // the word it last gave at SettingsApplied
+			if (!cachedProblem.empty() && !s.originalPathway)
+			{
+				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
+				DebugLog::Log("Skeleton: vpv.cfg rejected (fail-closed): %s", cachedProblem.c_str());
+				s.laneProblems.push_back(cachedProblem);
 			}
 			// GF-P2b S1 (ADR-0019: Original == Bill, zero cost): a live switch to the Original pathway ends the renderer's memo too. MemoHostOf
 			// returns an existing memo before its Original check, so a kept memo would still be sealed, windowed, planned (card query) and
@@ -2628,6 +2655,49 @@ namespace Vpv
 				flag = seen->originalFlag;
 			}
 			Reconcile(host, flag);
+		}
+
+		bool SkeletonModule::CachedSettings(const void* host, Settings& out, std::string& problem) const
+		{
+			std::lock_guard<std::mutex> lock(externalMutex_);
+			for (const RaiseSeen& r : raiseSeen_)
+				if (r.host == host && r.haveSettings)
+				{
+					out = r.settings;
+					problem = r.settingsProblem;
+					return true;
+				}
+			return false;
+		}
+
+		void SkeletonModule::StoreSettings(const void* host, const Settings& settings, const std::string& problem)
+		{
+			std::lock_guard<std::mutex> lock(externalMutex_);
+			RaiseSeen* seen = nullptr;
+			for (RaiseSeen& r : raiseSeen_)
+				if (r.host == host)
+					seen = &r;
+			if (!seen)
+			{
+				raiseSeen_.emplace_back();
+				seen = &raiseSeen_.back();
+				seen->host = host;
+			}
+			seen->haveSettings = true;
+			seen->settings = settings;
+			seen->settingsProblem = problem;
+		}
+
+		void SkeletonModule::ClearCachedSettings(const void* host)
+		{
+			std::lock_guard<std::mutex> lock(externalMutex_);
+			for (RaiseSeen& r : raiseSeen_)
+				if (r.host == host)
+				{
+					r.haveSettings = false;
+					r.settings = Settings();
+					r.settingsProblem.clear();
+				}
 		}
 
 		void SkeletonModule::EraseRaiseSeen(const void* host)

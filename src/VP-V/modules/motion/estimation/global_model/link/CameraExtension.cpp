@@ -409,7 +409,10 @@ namespace Vpv
 				Reconcile(f.host, -1, f.gpu);
 				break;
 			case RE::Lifecycle::SettingsApplied:
-				Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr);
+				if (const RE::AppliedVpvSections* sections = static_cast<const RE::AppliedVpvSections*>(f.appliedSections))
+					Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr, sections);   // CORE-3: the renderer's own values, no file access
+				else
+					Reconcile(f.host, f.code != 0 ? 1 : 0, nullptr, nullptr, true);   // no sections delivered: the file fallback, read once
 				break;
 			case RE::Lifecycle::GpuReleased:
 			case RE::Lifecycle::Shutdown:
@@ -419,6 +422,7 @@ namespace Vpv
 					Teardown(st, true);
 				else
 					hosts_.Remove(f.host, true);
+				ClearCachedSettings(f.host);
 				break;
 			}
 			default:
@@ -700,33 +704,39 @@ namespace Vpv
 			st.core->OnFrameStart(facts);   // not live (yet): the plain report-mode frame start (inert without a graph)
 		}
 
-		void CameraExtension::Reconcile(const void* host, int originalFlag, pl_gpu gpu)
+		bool CameraExtension::CachedSettings(const void* host, SettingsCache& out) const
 		{
-			ConfigFile loadedConfig;
-			std::string sidecarErr;
-			bool configOk = false;
-			if (loader_)
-			{
-				ConfigFile rawConfig;
-				configOk = loader_(rawConfig) &&
-					Vpv::SidecarConfig::LoadEffective(rawConfig, loadedConfig, nullptr, &sidecarErr);
-			}
-			else
-			{
-				configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
-			}
-			Skeleton::Settings s = configOk ? Skeleton::Parse(loadedConfig) : Skeleton::Settings();
-			if (originalFlag >= 0)
-				s.originalPathway = originalFlag != 0;
-			if (!configOk && !sidecarErr.empty() && !s.originalPathway)
-			{
-				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
-				DebugLog::Log("Camera: vpv.cfg rejected (fail-closed): %s", sidecarErr.c_str());
-				s.cameraProblems.push_back(sidecarErr);
-			}
-			// [vpv.camera] (K3): parsed from the same effective sidecar config.
-			CameraSettings cam = configOk ? Parse(loadedConfig) : CameraSettings();
-			cam.originalPathway = s.originalPathway;
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			const auto it = cache_.find(host);
+			if (it == cache_.end())
+				return false;
+			out = it->second;
+			return true;
+		}
+
+		void CameraExtension::StoreSettings(const void* host, const SettingsCache& cache)
+		{
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			cache_[host] = cache;
+		}
+
+		void CameraExtension::NoteOriginalFlag(const void* host, int originalFlag)
+		{
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			const auto it = cache_.find(host);
+			if (it != cache_.end())
+				it->second.originalFlag = originalFlag;
+		}
+
+		void CameraExtension::ClearCachedSettings(const void* host)
+		{
+			std::lock_guard<std::mutex> lock(cacheMutex_);
+			cache_.erase(host);
+		}
+
+		void CameraExtension::Reconcile(const void* host, int originalFlag, pl_gpu gpu, const RE::AppliedVpvSections* sections,
+			bool refreshFile)
+		{
 			if (!gpu)
 				gpu = static_cast<pl_gpu>(hosts_.Aux(host));
 			std::shared_ptr<CameraHostState> st = hosts_.Find(host);
@@ -735,8 +745,58 @@ namespace Vpv
 				// A new renderer at the address of one that died without GpuReleased: its core's store is gone.
 				Teardown(st, false);
 				hosts_.Remove(host, false);
+				ClearCachedSettings(host);   // CORE-3: nor are its settings (a new renderer at this address applies its own)
 				st.reset();
 			}
+			SettingsCache cache;
+			const bool fromCache = sections == nullptr && !refreshFile && CachedSettings(host, cache);
+			if (sections)
+			{
+				cache.skeleton = Skeleton::ParseSection(sections->skeleton);
+				cache.camera = ParseSection(sections->camera);
+				StoreSettings(host, cache);
+			}
+			else if (!fromCache)
+			{
+				// VPV-FALLBACK camera-settings-file: no applied sections were delivered (tests, standalone): the file is read ONCE and
+				// cached; later reconciles reuse it, so a later edit of the file is never applied except by the next SettingsApplied.
+				DebugLog::Log("Camera: settings read from the configuration file (no applied sections delivered)");
+				ConfigFile loadedConfig;
+				std::string sidecarErr;
+				bool configOk = false;
+				if (loader_)
+				{
+					ConfigFile rawConfig;
+					configOk = loader_(rawConfig) &&
+						Vpv::SidecarConfig::LoadEffective(rawConfig, loadedConfig, nullptr, &sidecarErr);
+				}
+				else
+				{
+					configOk = Skeleton::LoadDefaultEffective(loadedConfig, &sidecarErr);
+				}
+				cache.skeleton = configOk ? Skeleton::Parse(loadedConfig) : Skeleton::Settings();
+				// [vpv.camera] (K3): parsed from the same effective sidecar config.
+				cache.camera = configOk ? Parse(loadedConfig) : CameraSettings();
+				if (!configOk && !sidecarErr.empty())
+					cache.problem = sidecarErr;
+				StoreSettings(host, cache);
+			}
+			Skeleton::Settings s = cache.skeleton;
+			CameraSettings cam = cache.camera;
+			if (originalFlag >= 0)
+			{
+				s.originalPathway = originalFlag != 0;
+				NoteOriginalFlag(host, originalFlag);
+			}
+			else if (fromCache && cache.originalFlag >= 0)
+				s.originalPathway = cache.originalFlag != 0;   // the word it last gave at SettingsApplied
+			if (!cache.problem.empty() && !s.originalPathway)
+			{
+				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
+				DebugLog::Log("Camera: vpv.cfg rejected (fail-closed): %s", cache.problem.c_str());
+				s.cameraProblems.push_back(cache.problem);
+			}
+			cam.originalPathway = s.originalPathway;
 			const bool linkWanted = s.CameraWanted();
 			if (!linkWanted && !cam.Wanted())
 			{
