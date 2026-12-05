@@ -170,5 +170,117 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(N2.main(["--selftest"]), 0)
 
 
+# P6-CHECKERS T-9: sub-12-bit format spellings the c9a7 regex missed (half float, 11/11/10, 8-bit UNORM, sRGB across
+# DXGI_FORMAT_ / VK_FORMAT_ / libplacebo names / TexFormat enums, any case), and shader sources (.glsl/.hlsl/.hook/.comp,
+# the top-level shaders/ folder) besides C++.
+MISSED_SPELLINGS = (
+    "DXGI_FORMAT_R16G16B16A16_FLOAT",
+    "DXGI_FORMAT_R11G11B10_FLOAT",
+    "DXGI_FORMAT_R8G8B8A8_UNORM_SRGB",
+    "DXGI_FORMAT_B8G8R8A8_UNORM_SRGB",
+    "VK_FORMAT_R16G16B16A16_SFLOAT",
+    "VK_FORMAT_R16_SFLOAT",
+    "VK_FORMAT_R8_UNORM",
+    "VK_FORMAT_R8G8B8A8_UNORM",
+    "VK_FORMAT_R8G8B8A8_SRGB",
+    "VK_FORMAT_B10G11R11_UFLOAT_PACK32",
+    '"rgba16f"',
+    '"rg16f"',
+    '"r16hf"',
+    "TexFormat::Rgba16f",
+    "TexFormat::R16f",
+    # mixed / other case of the same spellings
+    '"RGBA16F"',
+    '"Rg16F"',
+    "TexFormat::RGBA16f",
+    "dxgi_format_r11g11b10_float",
+    "Vk_Format_R16G16B16A16_Sfloat",
+)
+# 32-bit float and 16-bit UNORM keep 12-bit precision: never flagged (negative controls).
+FULL_PRECISION = (
+    "DXGI_FORMAT_R32G32B32A32_FLOAT",
+    "DXGI_FORMAT_R16G16B16A16_UNORM",
+    "VK_FORMAT_R32G32B32A32_SFLOAT",
+    "VK_FORMAT_R16G16B16A16_UNORM",
+    '"rgba32f"',
+    '"rgba16"',
+    "TexFormat::Rgba32f",
+    "TexFormat::RGBA32F",
+    "TexFormat::RGBA16",
+    "TexFormat::R16Unorm",
+)
+
+
+class FormatSpellingTests(unittest.TestCase):
+    def test_each_missed_spelling_is_a_format_hit(self):
+        for sp in MISSED_SPELLINGS:
+            with self.subTest(spelling=sp):
+                self.assertEqual(N2.classify_line("auto f = %s;" % sp), ["fmt"])
+
+    def test_negative_control_full_precision_formats_are_not_hits(self):
+        for sp in FULL_PRECISION:
+            with self.subTest(spelling=sp):
+                self.assertEqual(N2.classify_line("auto f = %s;" % sp), [])
+
+    def _tree_run(self, files):
+        """Baseline a tree holding only benign files, then add `files` ({rel: text}); return the checker output."""
+        with tempfile.TemporaryDirectory() as r:
+            _w(r, "src/VP-V/a/Ok.cpp", "int ok;\n")
+            _w(r, "shaders/ok.glsl", "vec4 hook() { return vec4(0.0); }\n")
+            self.assertEqual(_run(r, "--write-baseline")[0], 0)
+            for rel, text in files.items():
+                _w(r, rel, text)
+            return _run(r)
+
+    def test_each_missed_spelling_grows_a_cpp_and_a_glsl_file(self):
+        files, spelling_of = {}, {}
+        for i, sp in enumerate(MISSED_SPELLINGS):
+            cpp, glsl = "src/VP-V/a/Fmt%02d.cpp" % i, "shaders/fmt%02d.glsl" % i
+            files[cpp] = "auto f = %s;\n" % sp
+            files[glsl] = "const int f = %s;\n" % sp
+            spelling_of[cpp] = spelling_of[glsl] = sp
+        rc, out = self._tree_run(files)
+        self.assertEqual(rc, 1, out)
+        for rel in files:
+            with self.subTest(file=rel, spelling=spelling_of[rel]):
+                self.assertIn("GREW " + rel + ":", out)
+
+    def test_negative_control_full_precision_files_do_not_grow(self):
+        files = {}
+        for i, sp in enumerate(FULL_PRECISION):
+            files["src/VP-V/a/Full%02d.cpp" % i] = "auto f = %s;\n" % sp
+            files["shaders/full%02d.glsl" % i] = "const int f = %s;\n" % sp
+        files["shaders/sdr.glsl"] = "//!HOOK MAIN\n//!FORMAT rgba32f\n//!SAVE X\nvec4 hook() { return vec4(0.0); }\n"
+        rc, out = self._tree_run(files)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("GREW", out)
+
+    def test_shader_extensions_and_vpv_shader_files_are_scanned(self):
+        files = {
+            "shaders/a.hlsl": "static const int kFmt = DXGI_FORMAT_R11G11B10_FLOAT;\n",
+            "shaders/b.hook": "const int f = \"rgba16f\";\n",
+            "shaders/c.comp": "layout(rgba16f, binding = 0) uniform writeonly image2D outImg;\n",
+            "src/VP-V/modules/x/shared/d.glsl": "layout(rg16f, binding = 1) uniform readonly image2D vec;\n",
+        }
+        rc, out = self._tree_run(files)
+        self.assertEqual(rc, 1, out)
+        for rel in files:
+            with self.subTest(file=rel):
+                self.assertIn("GREW " + rel + ":", out)
+
+    def test_glsl_image_layout_format_is_a_hit(self):
+        rc, out = self._tree_run({"shaders/img.glsl": "layout(rgba16f) uniform image2D outImg;\n"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("GREW shaders/img.glsl:", out)
+
+    def test_hook_format_directive_is_a_hit_and_prose_comments_are_not(self):
+        # libplacebo / mpv user shaders declare a texture's storage as `//!FORMAT <name>`: a directive, not a comment.
+        rc, out = self._tree_run({"shaders/save.glsl": "//!HOOK MAIN\n//!FORMAT rgba16f\n//!SAVE X\nvec4 hook() { return vec4(0.0); }\n",
+                                  "shaders/prose.glsl": "// the output is rgba16f here\n/* r8 placeholder, rgba16hf */\nint ok;\n"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("GREW shaders/save.glsl:", out)
+        self.assertNotIn("shaders/prose.glsl", out)
+
+
 if __name__ == "__main__":
     unittest.main()
