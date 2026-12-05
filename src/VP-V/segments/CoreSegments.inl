@@ -363,7 +363,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         }
         if (h.vpvSettings.intentBlack != BlackIntentMode::Off ||
             h.vpvSettings.intentDisplay ||
-            h.vpvSettings.ambientAdapt ||
             h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare != 0.0 ||
             h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits != 0.0)
         {
@@ -1035,19 +1034,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     }
     // SR-13: an unrecognised saved value keeps the base setting (SessionText is an atomic check while none was reported)
     h.SyncFallback(FallbackCatalog::InvalidSettingValues(InvalidChoice::SessionText()));
-    h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(
-        h.vpvSettings.ambientAdaptReplaced &&
-        !AppearanceStage::AmbientAdaptGivenBack(
-            h.vpvSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)));
-    h.SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(
-        AppearanceStage::LedShadowCapUsesSavedAmbient(
-            AppearanceStage::AmbientAdaptGivenBack(
-                h.vpvSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active),
-            h.vpvSettings.ambientAdapt,
-            h.vpvSettings.intentBlack != BlackIntentMode::Off,
-            h.vpvSettings.intentDisplay,
-            h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare,
-            h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits)));
+    h.SyncFallback(FallbackCatalog::LedShadowCapNoRoomLight(
+        h.vpvSettings.intentBlack == BlackIntentMode::LedProtect &&
+        h.vpv.led.intent.ledShadowCapNoRoomLight));
     if (saturationGivenBack || h.vpv.led.sdrLift.ambientSdrLift)
     {
         h.frameColorAdjustment =

@@ -234,7 +234,6 @@ namespace FallbackCatalog
 	Decision AppearanceShader(bool missing, const std::string& path = "shaders\\vp_cam16_appearance.glsl");
 	Decision RoomLightSensor(bool held, bool decaying, bool missing);
 	Decision AppearanceL11Reference(bool ignored);
-	Decision AmbientAdaptReplaced(bool replaced);
 	Decision GammaBoostReplaced(bool replaced);
 	Decision SaturationReplaced(bool replaced, int configured);
 	Decision AppearanceCalibrationLut(bool conflict);
@@ -333,7 +332,7 @@ namespace FallbackCatalog
 	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest);
 	std::string GrainSepRepeatDiagLine(bool keyOff, int offered, int droppedByFacts, int droppedByBlockTest, int blockTestRuns);
 	Decision ProductFallback(const char* id, const std::string& why);
-	Decision AmbientAdaptLedShadowCapSaved(bool stale);
+	Decision LedShadowCapNoRoomLight(bool noReading);   // led_protect on but room_light has no usable record
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail = std::string());
 	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());

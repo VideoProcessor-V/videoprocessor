@@ -12,10 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 450 |
-| VP-V keys in code (outside Bill's schema lists) | 444 |
-| of which documented | 444 |
-| of which undocumented (appendix A) | 0 |
+| Documented rows | 448 |
+| VP-V keys in code (outside Bill's schema lists) | 443 |
+| of which documented | 442 |
+| of which undocumented (appendix A) | 1 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -59,7 +59,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Colour | `colour.display_mapping` | draft | [README](../../src/VP-V/modules/colour/display_mapping/README.md) | 0 | 0 | 0/0 |
 | Colour | `colour.sdr_tone_shape` | built | [README](../../src/VP-V/modules/colour/sdr_tone_shape/README.md) | 7 | 5 | 5/5 |
 | Colour | `colour.dm_trims` | built | [README](../../src/VP-V/modules/colour/dm_trims/README.md) | 5 | 7 | 5/7 |
-| Colour | `colour.appearance` | built | [README](../../src/VP-V/modules/colour/appearance/README.md) | 20 | 7 | 7/7 |
+| Colour | `colour.appearance` | built | [README](../../src/VP-V/modules/colour/appearance/README.md) | 18 | 7 | 7/7 |
 | Dynamic drive | `drive.led_measure` | built | [README](../../src/VP-V/modules/drive/led_measure/README.md) | 0 | 13 | 0/13 |
 | Dynamic drive | `drive.led_compensation` | built | [README](../../src/VP-V/modules/drive/led_compensation/README.md) | 86 | 6 | 1/6 |
 | Dynamic drive | `drive.black_level` | placeholder | [README](../../src/VP-V/modules/drive/black_level/README.md) | 0 | 1 | 0/1 |
@@ -332,12 +332,10 @@ Modules: `colour.dm_pre`, `colour.tone_gamut`, `colour.dm_curve`, `colour.extend
 | `ambient.mode` | `colour.appearance` | [ambient] | enum | off, manual, sensor | off |  | Config > VP-V page > On both pathways > Room lights > Room lights | n/a (VP-only) | off: rules see no room state; manual: the room set by room; sensor: a serial light sensor decides, falling back to room without readings. | not tiered |
 | `ambient.port` | `colour.appearance` | [ambient] | string | COM1 to COM256 (sensor mode) | empty |  | Config > VP-V page > On both pathways > Room lights > Sensor port | n/a (VP-only); feeds the profile rules' ambient variable, not a renderer setting | The light sensor's own serial port; refused when equal to the projector's port. | not tiered |
 | `ambient.room` | `colour.appearance` | [ambient] | enum | dark, lit | dark |  | Config > VP-V page > On both pathways > Room lights > Room | n/a (VP-only); feeds the profile rules' ambient variable, not a renderer setting | The room in manual mode and the fallback when the sensor is not reporting. | not tiered |
-| `ambient_adapt` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | off | VP-V > Colour > Main > Room-light adaptation (experimental) | Original pathway sets `off` (ADR-0019) | Experimental ambient adaptation: renders to the black the room light leaves visible (screen reflection of the room light adds to the display's black), using the [ambient] light sensor (or manual lux_lit), applied at cuts with slow time constants; never moves code 0 or below-black. status line: Appearance: off (shader failed) | same on all (not tiered) |
-| `ambient_adapt_strength` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 1 | 1 | VP-V > Colour > Advanced > Room-light adaptation: values | n/a (VP-only): unchanged by the Original pathway | How much of the room light's veil is rendered into the black (0 changes nothing) | same on all (not tiered) |
-| `ambient_max_black_nits` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 10.0 | 1 | 1 | VP-V > Colour > Advanced > Room-light adaptation: values | n/a (VP-only): unchanged by the Original pathway | The black level (nits) the adaptation never exceeds | same on all (not tiered) |
-| `ambient_screen_reflect` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.01 | 0.01 | VP-V > Colour > Advanced > Room-light adaptation: values | n/a (VP-only): unchanged by the Original pathway | Light the screen reflects back, cd/m2 per lux of room light; effective black = display black + strength x lux x this | same on all (not tiered) |
-| `ambient_tau_down_s` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 1800.0 | 90 | 90 | VP-V > Colour > Advanced > Room-light adaptation: values | n/a (VP-only): unchanged by the Original pathway | Seconds the target takes to follow a falling room light | same on all (not tiered) |
-| `ambient_tau_up_s` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 600.0 | 15 | 15 | VP-V > Colour > Advanced > Room-light adaptation: values | n/a (VP-only): unchanged by the Original pathway | Seconds the target takes to follow a rising room light | same on all (not tiered) |
+| `ambient_max_black_nits` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 10.0 | 1 | 1 | VP-V > Colour > Advanced > Room light: values | n/a (VP-only): unchanged by the Original pathway | The black level (nits) the adaptation never exceeds | same on all (not tiered) |
+| `ambient_screen_reflect` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.01 | 0.01 | VP-V > Colour > Advanced > Room light: values | n/a (VP-only): unchanged by the Original pathway | Light the screen reflects back, cd/m2 per lux of room light; effective black = display black + strength x lux x this | same on all (not tiered) |
+| `ambient_tau_down_s` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 1800.0 | 90 | 90 | VP-V > Colour > Advanced > Room light: values | n/a (VP-only): unchanged by the Original pathway | Seconds the target takes to follow a falling room light | same on all (not tiered) |
+| `ambient_tau_up_s` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 600.0 | 15 | 15 | VP-V > Colour > Advanced > Room light: values | n/a (VP-only): unchanged by the Original pathway | Seconds the target takes to follow a rising room light | same on all (not tiered) |
 | `appearance` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | off | VP-V > Colour > Main > Room and appearance (experimental) | Original pathway sets `off` (ADR-0019) | CAM16 room and screen adaptation; replaces the gamma boost and saturation steps and takes over from `ambient_adapt` while on. OFF is shown on the Config card; a lost shader, a lost room sensor, L11 reference mode and the `ambient_adapt` exclusion are listed under Fallbacks engaged | same on all (not tiered) |
 | `appearance_honour_l11` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Colour > Advanced > Room and appearance: tuning | n/a (VP-only): unchanged by the Original pathway | A picture that carries the L11 reference-mode flag keeps reference viewing conditions: the room is ignored (listed under Fallbacks engaged) | same on all (not tiered) |
 | `appearance_room` | `colour.appearance` | profile ([vprenderer.Default] and matching profiles) | enum | cinema, living_low, living_lit, auto | cinema | cinema | VP-V > Colour > Main > Room and appearance (experimental) | Original pathway sets `cinema` (ADR-0019) | The room the picture is adapted to; auto follows the room light sensor (no reading: dark assumed, listed under Fallbacks engaged) | same on all (not tiered) |
@@ -535,7 +533,7 @@ Modules: `output.calibration_lut`, `output.dither`, `output.presentation`.
 | `render_ahead_utilisation` | `output.presentation` | profile ([vprenderer.Default] and matching profiles) | float | 0.5 - 1.0 | 0.85 | 0.85 | VP-V > Motion > Advanced > Render ahead: tuning | n/a (VP-only): unchanged by the Original pathway | The GPU share of a source period the render-ahead gate budgets | same on all (not tiered) |
 | `repeat_render_reuse` | `output.presentation` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off |  | VP-V > Developer > Output reuse (developer) | Original pathway sets `off` (ADR-0019) | WP-24: a captured repeat (24p in 30, 30p in 60) is drawn from the rendered-picture cache with only the output stage; anything that changes the picture refuses it | same on all (not tiered) |
 | `shaders.cinema_only` | `output.dither` | shader rule section [shader.<name>] (per rule) | bool | true, false | false |  | not exposed in Config (cfg only) | Bill's custom hook entries; cinema_only is VP's addition | libplacebo backend only (custom GLSL hook rules): true skips the hook in the Low_Latency queue; a value that is not true/false marks the rule invalid. | not tiered |
-| `temporal_dither` | `output.dither` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off, libplacebo, sigma_delta | auto | auto | VP-V > Output > Advanced > Set by the Output tier | Original pathway sets `libplacebo` (ADR-0019) | The dither as one choice per profile: off, libplacebo's, or VP's temporal sigma-delta (loaded by the renderer itself); auto = the shader list and the dithering setting decide. Spreads steps finer than the output depth over time along the motion (keeps 10-bit smoothness through an 8-bit link) | Output Classic=libplacebo; Output Low=auto; Output Mid=sigma_delta |
+| `temporal_dither` | `output.dither` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off, libplacebo, sigma_delta | auto | auto | VP-V > Output > Advanced > Set by the Output tier | Original pathway sets `libplacebo` (ADR-0019) | The dither as one choice per profile: off, libplacebo's, or VP's temporal sigma-delta (loaded by the renderer itself); auto (the VP-V default since owner 2026-12-05) = VP's sigma-delta, added to the shader list like sigma_delta, and Ctrl+I says so ("Dither: VP temporal sigma-delta (VP-V default: ...)"). Spreads steps finer than the output depth over time along the motion (keeps 10-bit smoothness through an 8-bit link) | Output Classic=libplacebo; Output Low=auto; Output Mid=sigma_delta |
 
 ## Control
 
@@ -621,7 +619,7 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
-| (none) | | | | |
+| `logging.debug_log_retention` | unassigned |  |  | LogSizeGuard.cpp |
 
 ## Appendix B: documented keys with no entry in code
 

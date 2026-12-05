@@ -391,7 +391,6 @@ namespace VpvRendererSettings
 			std::make_tuple("intent_motion_min", 0.0, 1.0, &settings.intentMotionMin),
 			std::make_tuple("intent_motion_min_shot_s", 0.5, 30.0, &settings.intentMotionMinShotSeconds),
 			std::make_tuple("intent_ease_s", 0.0, 5.0, &settings.intentEaseSeconds),
-			std::make_tuple("ambient_adapt_strength", 0.0, 1.0, &settings.ambientAdaptStrength),
 			std::make_tuple("ambient_screen_reflect", 0.0, 1.0, &settings.ambientScreenReflect),
 			std::make_tuple("ambient_max_black_nits", 0.0, 10.0, &settings.ambientMaxBlackNits),
 			std::make_tuple("ambient_tau_up_s", 1.0, 600.0, &settings.ambientTauUpSeconds),
@@ -435,6 +434,9 @@ namespace VpvRendererSettings
 			else if (raw != "auto")
 				DebugLog::Log("profile '%s': invalid dither_vectors '%s'; keeping auto", rule.section.c_str(), raw.c_str());
 		}
+		// ambient_adapt is retired (owner 2026-11-12): it does nothing; a saved "on" raises the one-time notice (RetiredChoice).
+		if (tryChoice("ambient_adapt", raw) && RetiredChoice::Find("ambient_adapt", raw))
+			RetiredChoice::Report(rule.section, "ambient_adapt", raw);
 		if (tryChoice("fbo_float32", raw))
 		{
 			if (raw == "auto" || raw == "on" || raw == "off")
@@ -794,7 +796,6 @@ namespace VpvRendererSettings
 		}
 		// Intent interpreter items 2-5 (2026-10-17).
 		for (const auto& toggle : { std::make_pair("intent_motion", &settings.intentMotion),
-			std::make_pair("ambient_adapt", &settings.ambientAdapt),
 			std::make_pair("appearance", &settings.appearance),   // CF-1 CAM-4
 			std::make_pair("appearance_screen_white_measured", &settings.appearanceScreenWhiteMeasured),
 			std::make_pair("appearance_honour_l11", &settings.appearanceHonourL11) })
@@ -1201,17 +1202,14 @@ namespace VpvRendererSettings
 		settings.calibrationLutStage = CalibrationLutHost::ResolveStage(settings.calibrationLutStageConfigured,
 			CalibrationLutHost::DisplayMappingStepsRun(settings.pipelineOriginalPathway, settings.dvDisplayMapping,
 				settings.dvTrims, settings.appearance, settings.pipelineSlotsOff));
-		// CF-1 CAM-4: colour.appearance owns the room-light correction (doc 115 A2): while it runs (appearance on, the slot not in
-		// pipeline_slots_off, never on the Original pathway) ambient_adapt is forced off, and the Fallbacks line says so.
+		// CF-1 CAM-4: colour.appearance replaces the saturation step while it runs (appearance on, the slot not in
+		// pipeline_slots_off, never on the Original pathway). ambient_adapt is retired (owner 2026-11-12): nothing lifts the black.
 		{
 			const bool appearanceSlotOff = CalibrationLutHost::ContainsSlotToken(settings.pipelineSlotsOff, "colour.appearance");
 			// CF1-FIN SHOULD B: strength 0 is the identity (the pass is not active), so it replaces nothing. A calibration LUT
 			// before the pass (lutConflict) is per frame: the colour segment gives saturation back on such frames.
 			const bool appearanceRuns = settings.appearance && settings.appearanceStrength > 0.0 && !settings.pipelineOriginalPathway &&
 				!appearanceSlotOff;
-			settings.ambientAdaptReplaced = appearanceRuns && settings.ambientAdapt;
-			if (settings.ambientAdaptReplaced)
-				settings.ambientAdapt = false;
 			// FIX1 MUST 6 (refs/125 s4 "replaces gamma boost + saturation"; doc 115 B15): the saturation step is the
 			// appearance model's job while it runs (its M), so the step is off, visibly; the user's value is kept for the line.
 			settings.saturationReplaced = appearanceRuns && settings.saturation != 0;
@@ -1317,7 +1315,6 @@ namespace VpvRendererSettings
 		settings.intentMotion = false;                     // key=intent_motion
 		settings.intentDisplay = false;                    // key=intent_display
 		settings.intentBlack = BlackIntentMode::Off;       // key=intent_black
-		settings.ambientAdapt = false;                     // key=ambient_adapt
 		settings.appearance = false;                       // key=appearance
 		settings.appearanceRoom = "cinema";                // key=appearance_room
 		settings.temporalDither = "libplacebo";            // key=temporal_dither
@@ -1508,8 +1505,6 @@ namespace VpvRendererSettings
 			<< settings.intentMotionMin << '|'
 			<< settings.intentMotionMinShotSeconds << '|'
 			<< settings.intentEaseSeconds << '|'
-			<< settings.ambientAdapt << '|'
-			<< settings.ambientAdaptStrength << '|'
 			<< settings.ambientScreenReflect << '|'
 			<< settings.ambientMaxBlackNits << '|'
 			<< settings.ambientLuxDark << '|'
@@ -1543,7 +1538,6 @@ namespace VpvRendererSettings
 			<< settings.vectorDemand << '|'
 			<< settings.engineOffForced << '|'
 			<< settings.presentEveryVsyncWithheld << '|'
-			<< settings.ambientAdaptReplaced << '|'
 			<< settings.saturationReplaced << '|'
 			<< settings.saturationConfigured << '|'
 			<< settings.queueTimingFixes << '|'
@@ -1779,8 +1773,6 @@ namespace VpvRendererSettings
 		currentTransport.intentMotionMin = next.intentMotionMin;
 		currentTransport.intentMotionMinShotSeconds = next.intentMotionMinShotSeconds;
 		currentTransport.intentEaseSeconds = next.intentEaseSeconds;
-		currentTransport.ambientAdapt = next.ambientAdapt;
-		currentTransport.ambientAdaptStrength = next.ambientAdaptStrength;
 		currentTransport.ambientScreenReflect = next.ambientScreenReflect;
 		currentTransport.ambientMaxBlackNits = next.ambientMaxBlackNits;
 		currentTransport.ambientLuxDark = next.ambientLuxDark;
@@ -1814,7 +1806,6 @@ namespace VpvRendererSettings
 		currentTransport.vectorDemand = next.vectorDemand;
 		currentTransport.engineOffForced = next.engineOffForced;
 		currentTransport.presentEveryVsyncWithheld = next.presentEveryVsyncWithheld;
-		currentTransport.ambientAdaptReplaced = next.ambientAdaptReplaced;
 		currentTransport.queueTimingFixes = next.queueTimingFixes;
 		currentTransport.generalRateFixes = next.generalRateFixes;
 		currentTransport.efficiencyFixes = next.efficiencyFixes;
@@ -1842,7 +1833,6 @@ namespace VpvRendererSettings
 		changed(current.billChoicesReplaced != next.billChoicesReplaced, "bill_choices_replaced");
 		changed(current.engineOffForced != next.engineOffForced, "engine_off_forced");
 		changed(current.presentEveryVsyncWithheld != next.presentEveryVsyncWithheld, "present_every_vsync_withheld");
-		changed(current.ambientAdaptReplaced != next.ambientAdaptReplaced, "ambient_adapt_replaced");
 		changed(current.captureUpload != next.captureUpload, "capture_upload");
 		changed(current.sourceRange != next.sourceRange, "source_range");
 		changed(current.sourceResolution != next.sourceResolution ||
@@ -1917,11 +1907,10 @@ namespace VpvRendererSettings
 			current.intentMotionMin != next.intentMotionMin ||
 			current.intentMotionMinShotSeconds != next.intentMotionMinShotSeconds ||
 			current.intentEaseSeconds != next.intentEaseSeconds, "intent_motion");
-		changed(current.ambientAdapt != next.ambientAdapt || current.ambientAdaptStrength != next.ambientAdaptStrength ||
-			current.ambientScreenReflect != next.ambientScreenReflect || current.ambientMaxBlackNits != next.ambientMaxBlackNits ||
+		changed(current.ambientScreenReflect != next.ambientScreenReflect || current.ambientMaxBlackNits != next.ambientMaxBlackNits ||
 			current.ambientLuxDark != next.ambientLuxDark || current.ambientLuxLit != next.ambientLuxLit ||
 			current.ambientTauUpSeconds != next.ambientTauUpSeconds ||
-			current.ambientTauDownSeconds != next.ambientTauDownSeconds, "ambient_adapt");
+			current.ambientTauDownSeconds != next.ambientTauDownSeconds, "room_light_filter");
 		changed(current.appearance != next.appearance || current.appearanceStrength != next.appearanceStrength ||
 			current.appearanceRoom != next.appearanceRoom || current.appearanceScreenWhiteNits != next.appearanceScreenWhiteNits ||
 			current.appearanceScreenWhiteMeasured != next.appearanceScreenWhiteMeasured ||
@@ -2109,8 +2098,6 @@ namespace VpvRendererSettings
 		<< "intent_motion_min=" << s.intentMotionMin << "\n"
 		<< "intent_motion_min_shot_s=" << s.intentMotionMinShotSeconds << "\n"
 		<< "intent_ease_s=" << s.intentEaseSeconds << "\n"
-		<< "ambient_adapt=" << (s.ambientAdapt ? "on" : "off") << "\n"
-		<< "ambient_adapt_strength=" << s.ambientAdaptStrength << "\n"
 		<< "ambient_screen_reflect=" << s.ambientScreenReflect << "\n"
 		<< "ambient_max_black_nits=" << s.ambientMaxBlackNits << "\n"
 		<< "ambient_lux_dark=" << s.ambientLuxDark << "\n"
