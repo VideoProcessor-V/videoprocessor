@@ -226,6 +226,10 @@ namespace VpMotion
 		virtual bool PairSpansSlip(uint64_t from, uint64_t to) const = 0;
 		virtual bool FlowIsCpuResident() const = 0;
 		virtual bool FlowOf(uint64_t seq, FlowView& out) const = 0;
+		// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit's OWN pair (its own unhinted optical-flow session), same view and same
+		// rules as FlowOf (render thread, valid until the next FlowOf / CameraFlowOf of another pair). False = no camera pair: the camera
+		// session is not open, or the pair was made without it (never the shared, hinted pair). Default: FlowOf (fakes with one stream).
+		virtual bool CameraFlowOf(uint64_t seq, FlowView& out) const { return FlowOf(seq, out); }
 		// The camera link registers its hook here (null = none). One hook per engine.
 		virtual void SetPreEstimateHook(IPreEstimateHook* hook) = 0;
 

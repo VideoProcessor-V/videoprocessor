@@ -400,6 +400,7 @@ namespace VpMotion
 		// only a FlowOf call evicts, never another pair's FlowOf by itself. Without a board: until the next FlowOf of another pair.
 		// (The earlier text said "until the NEXT FlowOf call": that was the single lease.)
 		bool FlowOf(uint64_t seq, FlowView& out) const override;
+		bool CameraFlowOf(uint64_t seq, FlowView& out) const override;   // P-NVOF-SPLIT: the same lease path over the pair's camera stream (Flow::camera)
 		// The source raster size (and optionally the expected engine luma size from SizeFor) the producer was sized for, recorded
 		// atomically under flowMutex_ so a resolution switch (e.g. 1080p -> 4K) never exposes a torn (width, height) or (source, target)
 		// snapshot. Until a positive width is noted, FlowOf answers "size unknown" (unscaled) rather than guess a scale; when a positive
@@ -638,7 +639,8 @@ namespace VpMotion
 			int targetEngineW = 0, targetEngineH = 0;
 		};
 		FlowSourceSize flowSize_;   // under flowMutex_: atomic (sourceW, sourceH, targetEngineW, targetEngineH) snapshot (ServeStatistics / RunDejudderEstimate)
-		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double>;   // (from, to, scaleX, scaleY)
+		bool FlowOfImpl(uint64_t seq, FlowView& out, bool camera) const;   // FlowOf (camera false) / CameraFlowOf (true)
+		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double, bool>;   // (from, to, scaleX, scaleY, camera stream)
 		mutable std::map<LeaseKey, std::shared_ptr<FlowLease>> flowLeases_;
 		std::atomic<const VpSkeleton::QueueWindowBoard*> queueBoard_{ nullptr };
 		mutable LeaseCounters leaseCounters_;

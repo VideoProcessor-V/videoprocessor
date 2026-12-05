@@ -89,7 +89,11 @@ namespace VpMotion
 		bool motionOpticalFlow = true;                    // the optical_flow setting as PlanProducer last saw it
 		bool motionLowLatency = false;                    // the low-latency path as PlanProducer last saw it
 		bool motionVramRelease = false;                   // the idle keeper is pressured (set by the keeper, NoteVramRelease)
-		bool motionCameraGated = false;                   // the camera fit wanted the engine but optical flow is off or did not start
+		bool motionCameraGated = false;                   // the camera fit wanted the engine but optical flow is off or did not start (or P-NVOF-SPLIT: its own session failed)
+		bool motionCameraSessionFailed = false;           // P-NVOF-SPLIT: the camera fit's own optical-flow session could not open / died (the gate's cause)
+		std::string motionCameraGateWhy;                  // P-NVOF-SPLIT: "camera fit needs its own optical-flow session: <error>" while that gates the camera fit
+		bool motionCameraSessionShown = false;            // P-NVOF-SPLIT: the NvofCameraSession entry as last synced (failed, error)
+		std::string motionCameraSessionShownError;
 		uint64_t motionStatusEpoch = 0;                   // the validity epoch last seen by the status (resync window)
 		ULONGLONG motionStatusEpochAtMs = 0;              // ... and when it moved
 		FallbackCatalog::MotionEngineEntry motionEngineEntry;   // the "motion engine" entry, rebuilt only on a change
@@ -158,7 +162,7 @@ namespace VpMotion
 		// for Ctrl+I, refreshed every 5 s by PlanProducer. Render thread.
 		std::string motionStandingLine;
 		bool motionStandingHookSeen = false;   // the host has set ProducerInputs::dejudderCanEngage at least once
-		int motionHintsShown = 10;             // camfix R1 + audit MUST 1: hints state last shown (bit 0 camera setting on, bit 1 everyday setting on, bit 2 camera fit active, bit 3 in force on; released default 10), synced on change only
+		int motionHintsShown = 10;             // camfix R1 + audit MUST 1: hints state last shown (bit 0 camera setting on, bit 1 everyday setting on, bit 2 camera fit active, bit 3 in force on, bits 4-5 the camera session state (P-NVOF-SPLIT); released default 10), synced on change only
 		std::chrono::steady_clock::time_point motionStandingAt{};
 		unsigned long long motionStandingPairs = 0;
 		double motionStandingMsSum = 0.0;

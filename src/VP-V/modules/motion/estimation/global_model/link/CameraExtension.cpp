@@ -265,7 +265,9 @@ namespace Vpv
 				// provenance is unknown: refused and counted (aheadEpochRace), never stamped with a guess.
 				const uint64_t e0 = engine.FieldEra();
 				VpMotion::FlowView v;
-				if (!engine.FlowOf(seq, v))
+				// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads its OWN optical-flow pair (CameraFlowOf: its own unhinted
+				// session), never the shared hinted one the de-judder reads; a pair without a camera stream is NoPair, shown.
+				if (!engine.CameraFlowOf(seq, v))
 					return CameraLink::AheadRefusal::NoPair;
 				const uint64_t e1 = engine.FieldEra();
 				if (e0 != e1)
