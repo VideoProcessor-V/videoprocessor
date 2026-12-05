@@ -5060,6 +5060,8 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				{
 					// The measured device cost of the GPU products (every pass of a frame; P10 is five passes), written by the dispatcher
 					// as the lane job runs; read-only, no behaviour depends on it.
+					for (const std::string& note : gd->StatusNotes())
+						full.push_back(note);   // CE-1: "P16 GPU pass idle: no consumer" (nothing degraded, so not a fallback)
 					const VpSkeleton::ProductId costIds[] = { VpSkeleton::kP10GrainSplit, VpSkeleton::kP11RegionBlockStats, VpSkeleton::kP12LightLevel };
 					const char* costNames[] = { "P10 grain split", "P11 region block stats", "P12 light level" };
 					for (size_t i = 0; i < 3; ++i)
