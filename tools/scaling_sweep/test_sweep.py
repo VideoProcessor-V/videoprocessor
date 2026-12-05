@@ -40,11 +40,16 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(len(sweep.variants_down()), 2 * 7 + 2)
         self.assertEqual(len(sweep.variants_up(2, "0.2")), 1 + 1 + 5 * 2 * 2 * 2)   # controls + (direct, route) x grid
         self.assertEqual(len(sweep.variants_up(3, "0.2")), 1 + 2 * 2)
-        # Sweep 4 is the CF-D M2b one-at-a-time set (no longer a cross grid): covered by test_cfd_m2b.py.
+        m = sweep.variants_motion("down", "0.2")
+        self.assertEqual(len(m), 1 + 3 * 2 * 2)
+        self.assertEqual(m[0]["stages"][0][0]["adaptive_motion"], "off")
+        for v in m[1:]:
+            s = v["stages"][0][0]
+            self.assertLess(float(s["adaptive_motion_speed_lo"]), float(s["adaptive_motion_speed_hi"]))
         n = {}
         for g in sweep.geometries(self.args()):
             n[g["sweep"]] = n.get(g["sweep"], 0) + 1
-        self.assertEqual({k: v for k, v in n.items() if k != 4}, {1: 2, 2: 4, 3: 3})
+        self.assertEqual(n, {1: 2, 2: 4, 3: 3, 4: 6})
 
     def test_variant_settings(self):
         up = {v["id"]: v for v in sweep.variants_up(2, "0.35")}
