@@ -5,8 +5,9 @@
 //   SharedCodingGridSource: TD's ICodingGridSource over the P16 frame summary. Present -> the SAME law the P15 producer applies to the
 //     same summary (QualityPatternProducer::BuildEvidence: one computation per shared unit, so the bar is that function's output, not a
 //     pasted number) and StandInKind::P16BlockGrid NOT engaged; absent / marked missing -> P16BlockGrid engaged, nothing valid.
-//   FocusCellsFrom: kFocusMap blocks -> TD cells. Focus-change blocks are a hard veto (owner rule OD:637-638); defocused blocks too
-//     (option A of Q1, threshold TdV2::kDefocusedLevelThreshold). Absent / wrong size -> StandInKind::FocusMapK32.
+//   FocusCellsFrom: kFocusMap blocks -> TD cells. Focus-change blocks are a hard veto (owner rule OD:637-638). A defocused block
+//     WITHOUT a change vetoes nothing (owner ruling 12-05: TD's behaviour unchanged, no defocus / bokeh classification in FP4).
+//     Absent / wrong size -> StandInKind::FocusMapK32.
 //   FaceMaskCellsFrom: kFaceMask cells -> TD cells (masked = confidence above half the u8 span, the GPU "> 0.5" convention). Faces present
 //     -> StandInKind::FaceNonRigidMask; a view that does not match its bytes -> FaceMaskSizeMismatch; absent with face_detect off ->
 //     the visible "face mask: off" (no stand-in); absent with face_detect on -> a named stand-in (integrator ruling 12-05).
@@ -149,7 +150,8 @@ namespace TdAdapterTestsNs
 		TEST_METHOD(SharedCodingGridSourceAbsentOrMissingEngagesTheP16StandIn)
 		{
 			StandInRegistry absent;
-			const TdV2::CodingGridSummary a = TdV2::SharedCodingGridSource(nullptr, nullptr, nullptr).Measure(nullptr, nullptr, nullptr, 1920, 1080, 10, &absent);
+			const TdV2::SharedCodingGridSource none16(nullptr, nullptr, nullptr);
+			const TdV2::CodingGridSummary a = none16.Measure(nullptr, nullptr, nullptr, 1920, 1080, 10, &absent);
 			Assert::IsFalse(a.valid, L"absent -> nothing valid");
 			Assert::IsTrue(absent.IsActive(StandInKind::P16BlockGrid), L"absent -> P16 stand-in engaged (visible)");
 
@@ -179,7 +181,7 @@ namespace TdAdapterTestsNs
 			Assert::IsFalse(clean.IsActive(StandInKind::P16BlockGrid));
 		}
 
-		TEST_METHOD(FocusCellsVetoFocusChangeAndDefocusedBlocksAtTwoRasterSizes)
+		TEST_METHOD(FocusCellsVetoFocusChangeBlocksOnlyAtTwoRasterSizes)
 		{
 			const int sizes[][2] = { { 1920, 1080 }, { 3840, 2160 } };
 			for (const auto& sz : sizes)
@@ -198,28 +200,18 @@ namespace TdAdapterTestsNs
 				Assert::AreEqual(td.cellsW, r.focusChange.cellsW, L"on the TD grid");
 				Assert::AreEqual(td.cellsH, r.focusChange.cellsH, L"on the TD grid");
 				AssertMaskCoversBlock(r.focusChange, g, bx, by);
-				Assert::AreEqual(size_t(0), r.defocused.Count(), L"a sharp changed block is not 'defocused'");
 				if (g.block == int(QualityPattern::kBlockGridCellEdge))
 				{
 					Assert::AreEqual(size_t(1), r.focusChange.Count(), L"ratio 1: exactly the block's own cell");
 					Assert::AreEqual(uint8_t(1), r.focusChange.cells[size_t(by) * size_t(td.cellsW) + size_t(bx)]);
 				}
 
-				// A defocused block (level above the open-question threshold) without a change: vetoed too (option A).
-				const float deep = (TdV2::kDefocusedLevelThreshold + 1.0f) * 0.5f;      // midway between the threshold and fully defocused
-				const std::vector<uint8_t> blurred = FocusBytes(g, bx, by, uint16_t(FocusMap::kValid), deep);
+				// Negative control: a FULLY defocused block (defocus 1, the top of the unorm span) without a change flag vetoes nothing -
+				// FP4 adds no defocus / bokeh classification (owner ruling 12-05); only the focus-change flag is read.
+				const std::vector<uint8_t> blurred = FocusBytes(g, bx, by, uint16_t(FocusMap::kValid), 1.0f);
 				const TdV2::FocusCellsResult d = TdV2::FocusCellsFrom(g, blurred.data(), blurred.size(), td, nullptr);
-				Assert::AreEqual(size_t(0), d.focusChange.Count(), L"no change flag -> no focus-change cell");
-				AssertMaskCoversBlock(d.defocused, g, bx, by);
-
-				// Negative controls: a slightly defocused block (below the threshold) and a low-confidence block veto nothing.
-				const float shallow = TdV2::kDefocusedLevelThreshold * 0.5f;
-				const std::vector<uint8_t> soft = FocusBytes(g, bx, by, uint16_t(FocusMap::kValid), shallow);
-				const TdV2::FocusCellsResult s = TdV2::FocusCellsFrom(g, soft.data(), soft.size(), td, nullptr);
-				Assert::AreEqual(size_t(0), s.defocused.Count() + s.focusChange.Count(), L"below the threshold: nothing vetoed");
-				const std::vector<uint8_t> weak = FocusBytes(g, bx, by, uint16_t(FocusMap::kValid | FocusMap::kLowConfidence), deep);
-				const TdV2::FocusCellsResult wk = TdV2::FocusCellsFrom(g, weak.data(), weak.size(), td, nullptr);
-				Assert::AreEqual(size_t(0), wk.defocused.Count(), L"low confidence: no defocus veto");
+				Assert::IsTrue(d.produced, L"the map is present");
+				Assert::AreEqual(size_t(0), d.focusChange.Count(), L"defocused without a change: no veto cell");
 
 				// Absent / wrong size -> the named stand-in.
 				StandInRegistry none;

@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -143,15 +144,26 @@ namespace TdHostConnectionTestsNs
 		// No allocation: no cell buffer was ever sized (capacity, not size: a cleared vector keeps its storage).
 		Assert::AreEqual(size_t(0), in.faceMask.cells.capacity(), why);
 		Assert::AreEqual(size_t(0), in.focusChange.cells.capacity(), why);
-		Assert::AreEqual(size_t(0), in.defocused.cells.capacity(), why);
 		Assert::AreEqual(size_t(0), in.codingGrid.cells.capacity(), why);
 		Assert::IsNull(in.FaceMaskCells(), why);
 		Assert::IsNull(in.FocusChangeCells(), why);
-		Assert::IsNull(in.DefocusedCells(), why);
 		Assert::IsFalse(c.Snapshot().engineRequested, why);
 		Assert::IsTrue(c.Snapshot().View() == TdProducts::PlaceholderSnapshot(), why);
 		Assert::IsFalse(TdProducts::EngineRequested(), why);
 	}
+
+	// Detects a member the engine would read as a defocused-cell input (TdV2Gpu.h TryGetExplicitDefocusedImpl reads
+	// explicitDefocusedCells) or the removed FP4 field names (defocused / DefocusedCells).
+	template <class T> auto HasExplicitDefocused(int) -> decltype(void(&T::explicitDefocusedCells), std::true_type());
+	template <class T> std::false_type HasExplicitDefocused(...);
+	template <class T> auto HasDefocusedField(int) -> decltype(void(&T::defocused), std::true_type());
+	template <class T> std::false_type HasDefocusedField(...);
+	template <class T> auto HasDefocusedAccessor(int) -> decltype(void(&T::DefocusedCells), std::true_type());
+	template <class T> std::false_type HasDefocusedAccessor(...);
+	template <class T> struct HasDefocusedMember
+		: std::integral_constant<bool, decltype(HasExplicitDefocused<T>(0))::value || decltype(HasDefocusedField<T>(0))::value ||
+			decltype(HasDefocusedAccessor<T>(0))::value> {};
+	struct DefocusProbe { std::vector<uint8_t> defocused; };
 
 	// Frames of an ordinary stretch: consecutive seqs, a seq jump (seek) and a repeat.
 	const uint64_t kSeqs[] = { 100, 101, 102, 140, 140, 141 };
@@ -459,6 +471,41 @@ namespace TdHostConnectionTestsNs
 			b.OnFrame(fb);
 			Assert::IsFalse(TdProducts::EngineRequested(), L"both inactive: not requested");
 			AssertEveryReadIsTheBaseRead(L"no active host: every TD consumer read is the base read again");
+		}
+
+		TEST_METHOD(AFocusMapFillsFocusChangeCellsOnlyAndNoDefocusedField)
+		{
+			// Owner ruling 12-05: TD's behaviour is unchanged; option A (a defocus / bokeh veto) is NOT built. The per-frame input carries the
+			// focus-change cells and no member the engine would read as explicitDefocusedCells (TdV2Gpu.h TryGetExplicitDefocusedImpl) nor the
+			// removed FP4 names (defocused / DefocusedCells), so the engine's defocused input stays null as on the base.
+			static_assert(!HasDefocusedMember<TdV2::TdHostFrameInput>::value, "TdHostFrameInput carries no defocused / bokeh cells");
+			static_assert(!HasDefocusedMember<TdV2::FocusCellsResult>::value, "FocusCellsFrom classifies no defocused cells");
+			static_assert(HasDefocusedMember<DefocusProbe>::value, "negative control: the trait sees such a member");
+
+			const VpvRenderer::Fields shadow = FieldsWith("shadow");
+			RecordingDemand demand;
+			RecordingProducts products;
+			PublishAll(products, 30);
+			// Block (3, 4) changed focus; block (6, 4) is fully defocused without a change. At 1080 lines the P11 block is 16 px = one TD
+			// cell (RegionEvidence::BlockSizeFor(1080) == kBlockGridCellEdge), so a block index is its TD cell index.
+			const FocusMap::Geometry g = FocusMap::Geometry::Make(kW, kH);
+			Assert::AreEqual(int(QualityPattern::kBlockGridCellEdge), g.block, L"fixture: ratio 1 at 1080 lines");
+			std::vector<uint8_t> focus = TdHostTestSupport::FocusBytes(kW, kH, 3, 4, uint16_t(FocusMap::kValid | FocusMap::kChanged), 0.0f);
+			FocusMap::Block blurred;
+			blurred.confidence = 1.0f;
+			blurred.defocus = 1.0f;
+			blurred.flags = FocusMap::kValid;
+			FocusMap::Pack(blurred, focus.data() + (size_t(4) * size_t(g.gw) + size_t(6)) * size_t(FocusMap::kBytesPerBlock));
+			products.focus[30] = focus;
+			TdHostConnection conn;
+			conn.OnFrame(FrameOf(shadow, false, 30, demand, products));
+			const TdV2::TdHostFrameInput& in = conn.LastInput();
+			Assert::IsTrue(in.FocusChangeCells() != nullptr, L"negative control: the focus-change cells ARE filled");
+			Assert::AreEqual(size_t(1), in.focusChange.Count(), L"exactly the changed block's cell");
+			Assert::AreEqual(uint8_t(1), in.focusChange.cells[size_t(4) * size_t(in.grid.cellsW) + size_t(3)]);
+			Assert::AreEqual(uint8_t(0), in.focusChange.cells[size_t(4) * size_t(in.grid.cellsW) + size_t(6)],
+				L"the defocused-only block is not vetoed");
+			conn.Release();
 		}
 
 		TEST_METHOD(SnapshotValidityFollowsEachProductsPresence)
