@@ -10,12 +10,14 @@
 // repair.grain_split: the kP10gGrainLevel OWNER FILL (GrainLevelGpu.h, P10g T3) on the CPU tier, no GPU object touched (textures
 // are plain structs, the device is a test double that makes no texture):
 //   1. the reserve is DERIVED from kP10gGrainLevel's declared size rule (one RGBA32F texel per 16-px block) at the source luma size;
-//   2. the fill is Derived, frame-scoped, default variant; the module registers BOTH fills (the P10 variant owner once, P10g at the
-//      largest live size) under the catalog's owning unit, re-registers P10g only on a size change, never the P10 owner twice;
+//   2. the fill is Derived, frame-scoped, default variant; the module registers ONLY the P10g fill (at the largest live size)
+//      under the catalog's owning unit and re-registers it only on a size change; it never registers the P10 split owner
+//      (P-REPAIR E3a / RE-G3 "one owner": GrainSplitOwnerModule is the single P10 owner, and tests register it explicitly);
 //   3. the visible declines: no GPU context, no source plane (P13), the P10 split unavailable; each is counted for the status line;
 //   4. the Fallbacks texts (the route that reaches Ctrl+I, Config status, Ctrl+Alt+D) say the single-frame law is in use, name the
 //      declines with the last reason while the most recent fill declined (released after a successful fill), and show a missing
-//      registration (again when a forgotten host's size returns); an AlreadyRegistered P10 owner (15b A1) is benign.
+//      registration (again when a forgotten host's size returns); the P10 owner's refusal / AlreadyRegistered handling is
+//      GrainSplitOwnerModule's (an AlreadyRegistered P10 owner is benign).
 // The GPU parity test (fill vs GrainSplit's CPU blocks and the f^2 block mean) is part of the T5 GPU run (not run here: CODE ONLY).
 
 #include <VP-V/core/GpuAllocator.h>
@@ -196,15 +198,17 @@ namespace VideoProcessorTest
 			PlTexGuard& operator=(const PlTexGuard&) = delete;
 		};
 
-		// Production-path memo rig: P13 SourcePlanes + GrainLevelModule (which registers both kP10GrainSplit VariantOwner
-		// and kP10gGrainLevel MakeOwnerFill) backed by ReadableOwnerDevice. Destruction order releases memo spots and
-		// SourcePlanes offers before ReadableOwnerDevice destroys owner textures and dispatch.
+		// Production-path memo rig: P13 SourcePlanes + GrainSplitOwnerModule (the single kP10GrainSplit owner, registered
+		// explicitly first as in HubBootstrap; RE-G3) + GrainLevelModule (kP10gGrainLevel MakeOwnerFill only) backed by
+		// ReadableOwnerDevice. Destruction order releases memo spots and SourcePlanes offers before ReadableOwnerDevice
+		// destroys owner textures and dispatch.
 		struct GrainLevelGpuRig
 		{
 			pl_gpu gpu = nullptr;
 			ReadableOwnerDevice device;
 			VpSkeleton::SkeletonMemo memo;
 			GrainMemoDemand demand;
+			GrainSplit::Gpu::GrainSplitOwnerModule splitModule;
 			GrainSplit::LevelGpu::GrainLevelModule module;
 
 			explicit GrainLevelGpuRig(pl_gpu g) : gpu(g), device(g)
@@ -230,8 +234,10 @@ namespace VideoProcessorTest
 
 			void Observe(int w, int h)
 			{
-				Assert::IsTrue(module.Observe(this, GrainDims(static_cast<uint32_t>(w), static_cast<uint32_t>(h)), &demand),
-					L"GrainLevelModule registers both P10 and P10g owner fills for the frame size");
+				const VpSkeleton::Dims luma = GrainDims(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+				Assert::IsTrue(splitModule.Observe(this, luma, VpSkeleton::Dims{}, &demand),
+					L"GrainSplitOwnerModule registers the P10 owner fill for the frame size");
+				Assert::IsTrue(module.Observe(this, luma, &demand), L"GrainLevelModule registers the P10g owner fill for the frame size");
 			}
 
 			void OfferLuma(uint64_t seq, pl_tex tex, int sampleDepth, int colorDepth, int bitShift,
@@ -454,7 +460,9 @@ namespace VideoProcessorTest
 				== SkeletonMemo::Registration::NotOwner, L"another unit is refused");
 		}
 
-		TEST_METHOD(ModuleRegistersBothFillsAndTracksTheLargestLiveSize)
+		// RE-G3 "one owner" (P-REPAIR E3a): GrainLevelModule registers only kP10gGrainLevel; kP10GrainSplit belongs to
+		// GrainSplitOwnerModule alone. Fails on the pre-E3a module, which also registered a fallback P10 owner.
+		TEST_METHOD(ModuleRegistersOnlyTheP10gFillAndTracksTheLargestLiveSize)
 		{
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
@@ -466,49 +474,50 @@ namespace VideoProcessorTest
 
 			Assert::IsFalse(module.Observe(&hostA, GrainDims(0, 0), &demand), L"no size: nothing registered");
 			Assert::AreEqual(0, demand.registers, L"no registration without a size");
-			Assert::IsFalse(module.SplitOwnerRegistered(), L"nor the P10 owner");
 
 			Assert::IsTrue(module.Observe(&hostA, GrainDims(1920, 1080), &demand), L"registered on the first size");
-			Assert::AreEqual(2, demand.registers, L"the P10 variant owner and the P10g fill");
-			Assert::AreEqual(1, demand.splitRegisters, L"the P10 owner once");
-			Assert::IsTrue(module.SplitOwnerRegistered(), L"P10 variant owner registered");
-			Assert::IsTrue(m.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"the memo holds the P10 fill");
+			Assert::AreEqual(1, demand.registers, L"the P10g fill only");
+			Assert::AreEqual(0, demand.splitRegisters, L"RE-G3: GrainLevelModule never registers the P10 owner");
+			Assert::IsFalse(m.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"RE-G3: no P10 fill from GrainLevelModule");
 			Assert::IsTrue(m.HasOwnerFill(kP10gGrainLevel, AcquireForm::Gpu), L"the memo holds the P10g fill");
 			Assert::AreEqual(L::ReserveBytes(GrainDims(1920, 1080)), module.RegisteredReserveBytes(), L"1080p reserve");
-			Assert::AreEqual(L::SplitReserveBytes(GrainDims(1920, 1080)), module.SplitRegisteredReserveBytes(), L"1080p P10 reserve");
-			Assert::IsFalse(module.SplitOwnerServedElsewhere(), L"the P10 owner is ours here");
-			Assert::IsTrue(module.FallbackLines().empty(), L"both registered, no fill yet: no Fallbacks line");
+			Assert::IsTrue(module.FallbackLines().empty(), L"P10g registered, no fill yet: no Fallbacks line (no P10 owner line either)");
+
+			// Non-vacuous control: the same demand forwards a P10 registration when the single owner makes one.
+			GrainSplit::Gpu::GrainSplitOwnerModule owner;
+			Assert::IsTrue(owner.Observe(&hostA, GrainDims(1920, 1080), Dims{}, &demand), L"the single P10 owner registers");
+			Assert::AreEqual(1, demand.splitRegisters, L"control: a P10 registration through this demand is counted");
+			Assert::IsTrue(m.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"control: the memo now holds the P10 fill");
+			Assert::AreEqual(2, demand.registers, L"control: P10g + the owner's P10");
 
 			Assert::IsTrue(module.Observe(&hostA, GrainDims(1920, 1080), &demand), L"same size");
 			Assert::AreEqual(2, demand.registers, L"same size: no re-registration");
 
 			Assert::IsTrue(module.Observe(&hostB, GrainDims(3840, 2160), &demand), L"a larger host");
-			Assert::AreEqual(2, demand.unregisters, L"old P10 (via default ReplaceOwnerFill) and old P10g fills removed");
-			Assert::AreEqual(4, demand.registers, L"P10 replaced and P10g re-registered once for 4K");
-			Assert::AreEqual(2, demand.splitRegisters, L"S2-M4: P10 owner reserve updated on upward 1080p -> 4K growth");
+			Assert::AreEqual(1, demand.unregisters, L"the old P10g fill removed (default ReplaceOwnerFill)");
+			Assert::AreEqual(3, demand.registers, L"P10g re-registered once for 4K");
+			Assert::AreEqual(1, demand.splitRegisters, L"RE-G3: a size change never makes GrainLevelModule register P10");
 			Assert::AreEqual(L::ReserveBytes(GrainDims(3840, 2160)), module.RegisteredReserveBytes(), L"the largest live size");
-			Assert::AreEqual(L::SplitReserveBytes(GrainDims(3840, 2160)), module.SplitRegisteredReserveBytes(), L"4K P10 reserve");
-			Assert::IsTrue(module.SplitRegisteredReserveBytes() > L::SplitReserveBytes(GrainDims(1920, 1080)),
-				L"4K P10 reserve strictly exceeds 1080p P10 reserve");
 
 			module.Forget(&hostB, &demand);
-			Assert::AreEqual(3, demand.unregisters, L"only P10g unregistered while hostA remains live");
-			Assert::AreEqual(5, demand.registers, L"the largest host left: P10g re-registered for hostA");
-			Assert::AreEqual(2, demand.splitRegisters, L"P10 high-water reserve kept while a live host remains");
+			Assert::AreEqual(2, demand.unregisters, L"only P10g unregistered while hostA remains live");
+			Assert::AreEqual(4, demand.registers, L"the largest host left: P10g re-registered for hostA");
+			Assert::AreEqual(1, demand.splitRegisters, L"RE-G3: no P10 registration on Forget");
 			Assert::AreEqual(L::ReserveBytes(GrainDims(1920, 1080)), module.RegisteredReserveBytes(), L"the remaining host's size");
-			Assert::AreEqual(L::SplitReserveBytes(GrainDims(3840, 2160)), module.SplitRegisteredReserveBytes(),
-				L"P10 reserve stays at 4K until all hosts detach");
+			Assert::IsTrue(m.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"the single owner's P10 fill is untouched");
 		}
 
-		// S2-M4: GrainLevelModule must grow kP10GrainSplit's ahead-planner reserve atomically via ReplaceOwnerFill
+		// S2-M4: the P10 owner must grow kP10GrainSplit's ahead-planner reserve atomically via ReplaceOwnerFill
 		// when source resolution grows (e.g. 720p -> 4K, avoiding the ~9x reserve underestimate hazard), preserve the
 		// active registration and report visibly on FallbackLines()/OnStatus(Fallbacks) if ReplaceOwnerFill fails
 		// (Rule 4), and re-baseline cleanly to a smaller resolution after all hosts detach (Forget) while treating
 		// a same-resolution return as a no-op.
+		// RE-G3 (P-REPAIR E3a): the single P10 owner is GrainSplitOwnerModule (GrainLevelModule no longer registers P10), so the
+		// invariant is asserted on it; same sequence, same counts and lines (its luma slot uses the same label and id text).
 		TEST_METHOD(SplitOwnerReserveGrowsAtomicallyFrom720pTo4KAndRebaselinesAfterDetach)
 		{
 			using namespace VpSkeleton;
-			namespace L = GrainSplit::LevelGpu;
+			namespace G = GrainSplit::Gpu;
 			namespace RE = RendererExtension;
 
 			struct AtomicSplitDemand : Vpv::Skeleton::IExternalDemand
@@ -568,9 +577,9 @@ namespace VideoProcessorTest
 			const Dims d720 = GrainDims(1280, 720);
 			const Dims d1080 = GrainDims(1920, 1080);
 			const Dims d4k = GrainDims(3840, 2160);
-			const uint64_t r720 = L::SplitReserveBytes(d720);
-			const uint64_t r1080 = L::SplitReserveBytes(d1080);
-			const uint64_t r4k = L::SplitReserveBytes(d4k);
+			const uint64_t r720 = G::LumaReserveBytes(d720);
+			const uint64_t r1080 = G::LumaReserveBytes(d1080);
+			const uint64_t r4k = G::LumaReserveBytes(d4k);
 
 			Assert::IsTrue(r720 > uint64_t(0), L"720p split reserve is positive");
 			Assert::IsTrue(r1080 > r720 && r4k > r1080, L"split reserve grows strictly with luma dimensions");
@@ -585,22 +594,22 @@ namespace VideoProcessorTest
 			const uint64_t baselineReserve = memoSplitReserve(baselineMemo);
 			Assert::AreEqual(r720, baselineReserve, L"negative control: baseline memo carries 720p ahead-planner reserve");
 			Assert::IsTrue(r720 * uint64_t(8) < r4k,
-				L"negative control: SplitReserveBytes(1280x720) * 8 < SplitReserveBytes(3840x2160) (~9x underestimate hazard)");
+				L"negative control: LumaReserveBytes(1280x720) * 8 < LumaReserveBytes(3840x2160) (~9x underestimate hazard)");
 			Assert::IsTrue(baselineReserve * uint64_t(8) < r4k,
 				L"negative control: pre-fix 720p-pinned memo reserve violates 4K ahead-planner reserve by >8x");
 
 			SkeletonMemo memo;
 			AtomicSplitDemand demand;
 			demand.memo = &memo;
-			L::GrainLevelModule module;
+			G::GrainSplitOwnerModule module;
 			int host = 0;
 			RE::Context ctx{};
 			ctx.host = &host;
 
 			// 1. Initial registration at 1280x720.
-			Assert::IsTrue(module.Observe(&host, d720, &demand), L"initial 720p registration succeeds");
-			Assert::IsTrue(module.SplitOwnerRegistered(), L"P10 owner registered at 720p");
-			Assert::AreEqual(r720, module.SplitRegisteredReserveBytes(), L"SplitRegisteredReserveBytes matches 720p");
+			Assert::IsTrue(module.Observe(&host, d720, Dims{}, &demand), L"initial 720p registration succeeds");
+			Assert::IsTrue(module.LumaRegistered(), L"P10 owner registered at 720p");
+			Assert::AreEqual(r720, module.LumaRegisteredReserveBytes(), L"LumaRegisteredReserveBytes matches 720p");
 			Assert::IsTrue(memo.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"memo holds kP10GrainSplit fill at 720p");
 			Assert::AreEqual(r720, memoSplitReserve(memo), L"memo ahead-planner reserve matches 720p");
 			Assert::AreEqual(1, demand.splitRegisters, L"initial P10 registration calls RegisterOwnerFill once");
@@ -614,21 +623,21 @@ namespace VideoProcessorTest
 				L"negative control: real memo refuses second RegisterOwnerFill with AlreadyRegistered");
 			Assert::AreEqual(r720, memoSplitReserve(memo), L"negative control: refused RegisterOwnerFill leaves 720p reserve");
 
-			// 2. Failed ReplaceOwnerFill on upward growth 720p -> 4K must keep SplitOwnerRegistered() == true and
+			// 2. Failed ReplaceOwnerFill on upward growth 720p -> 4K must keep LumaRegistered() == true and
 			//    the prior valid 720p reserve intact (both in module and memo), while visibly reporting on FallbackLines()
 			//    and OnStatus(Fallbacks) (Rule 4) and latching against per-frame retries.
 			demand.refuseSplitReplace = true;
-			Assert::IsTrue(module.Observe(&host, d4k, &demand), L"P10g succeeds while P10 replace is refused");
+			Assert::IsTrue(module.Observe(&host, d4k, Dims{}, &demand), L"the owner keeps its 720p registration while the P10 replace is refused");
 			Assert::AreEqual(1, demand.splitRegisters, L"failed replace does not call RegisterOwnerFill");
 			Assert::AreEqual(1, demand.splitReplaces, L"4K growth invokes ReplaceOwnerFill once");
 			Assert::AreEqual(0, demand.splitUnregisters, L"failed replace never unregisters the prior P10 fill");
 			Assert::AreEqual(r4k, demand.lastSplitReserveBytes, L"attempted replace carried 4K reserve");
-			Assert::IsTrue(module.SplitOwnerRegistered(), L"SplitOwnerRegistered stays true after failed ReplaceOwnerFill");
-			Assert::AreEqual(r720, module.SplitRegisteredReserveBytes(), L"prior valid 720p split reserve preserved on failure");
+			Assert::IsTrue(module.LumaRegistered(), L"LumaRegistered stays true after failed ReplaceOwnerFill");
+			Assert::AreEqual(r720, module.LumaRegisteredReserveBytes(), L"prior valid 720p split reserve preserved on failure");
 			Assert::IsTrue(memo.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"memo still holds prior 720p P10 fill");
 			Assert::AreEqual(r720, memoSplitReserve(memo), L"memo ahead-planner reserve stays at prior 720p on failure");
 
-			const std::string wantRefusal = std::string(L::kSplitUnregisteredId)
+			const std::string wantRefusal = std::string(G::kP10UnregisteredId)
 				+ ": P10 variant owner refused: bad defaults (reserve " + std::to_string(r4k)
 				+ " B; retried at the next size change)";
 			const std::vector<std::string> fbFail = module.FallbackLines();
@@ -641,57 +650,57 @@ namespace VideoProcessorTest
 
 			// Latch check: re-observing the same refused 4K size does not spam ReplaceOwnerFill every frame.
 			demand.refuseSplitReplace = false;
-			Assert::IsTrue(module.Observe(&host, d4k, &demand), L"latched 4K keeps P10g registered");
+			Assert::IsTrue(module.Observe(&host, d4k, Dims{}, &demand), L"latched 4K keeps the 720p P10 registration");
 			Assert::AreEqual(1, demand.splitReplaces, L"refused 4K reserve is latched and not retried every frame");
-			Assert::AreEqual(r720, module.SplitRegisteredReserveBytes(), L"reserve remains 720p while latched");
+			Assert::AreEqual(r720, module.LumaRegisteredReserveBytes(), L"reserve remains 720p while latched");
 			Assert::AreEqual(size_t(1), module.FallbackLines().size(), L"failure line persists while latched at refused size");
 
-			// Returning to the active 720p size clears splitProblem_ and resets splitTriedReserve_ without replacing.
-			Assert::IsTrue(module.Observe(&host, d720, &demand), L"returning to active 720p succeeds");
+			// Returning to the active 720p size clears the luma slot problem and resets its triedReserve without replacing.
+			Assert::IsTrue(module.Observe(&host, d720, Dims{}, &demand), L"returning to active 720p succeeds");
 			Assert::AreEqual(1, demand.splitReplaces, L"returning to active 720p needs no ReplaceOwnerFill");
 			Assert::IsTrue(module.FallbackLines().empty(), L"returning to active 720p clears split failure line");
 
 			// 3. Successful atomic growth from 1280x720 -> 3840x2160 (>8x reserve growth, zero unregister gap).
-			Assert::IsTrue(module.Observe(&host, d4k, &demand), L"upward 720p -> 4K growth succeeds");
+			Assert::IsTrue(module.Observe(&host, d4k, Dims{}, &demand), L"upward 720p -> 4K growth succeeds");
 			Assert::AreEqual(1, demand.splitRegisters, L"growth never calls RegisterOwnerFill again");
 			Assert::AreEqual(2, demand.splitReplaces, L"4K growth atomically invokes ReplaceOwnerFill");
 			Assert::AreEqual(0, demand.splitUnregisters, L"atomic growth has zero unregister gap");
-			Assert::IsTrue(module.SplitOwnerRegistered(), L"P10 owner remains registered at 4K");
-			Assert::AreEqual(r4k, module.SplitRegisteredReserveBytes(), L"SplitRegisteredReserveBytes grows to 4K");
-			Assert::IsTrue(module.SplitRegisteredReserveBytes() > r720 * uint64_t(8),
+			Assert::IsTrue(module.LumaRegistered(), L"P10 owner remains registered at 4K");
+			Assert::AreEqual(r4k, module.LumaRegisteredReserveBytes(), L"LumaRegisteredReserveBytes grows to 4K");
+			Assert::IsTrue(module.LumaRegisteredReserveBytes() > r720 * uint64_t(8),
 				L"4K P10 reserve exceeds 8x the 720p reserve (eliminates ~9x underestimate)");
 			Assert::IsTrue(memo.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"memo holds kP10GrainSplit fill at 4K");
 			Assert::AreEqual(r4k, memoSplitReserve(memo), L"memo ahead-planner reserve updated to 4K");
 			Assert::IsTrue(module.FallbackLines().empty(), L"successful 4K growth leaves FallbackLines empty");
 
 			// Same-size 4K repeat is a no-op.
-			Assert::IsTrue(module.Observe(&host, d4k, &demand), L"same 4K size");
+			Assert::IsTrue(module.Observe(&host, d4k, Dims{}, &demand), L"same 4K size");
 			Assert::AreEqual(2, demand.splitReplaces, L"steady 4K triggers no redundant ReplaceOwnerFill");
 
 			// 4. Detach (want == 0) followed by returning at the EXACT same resolution (4K) is a no-op.
 			module.Forget(&host, &demand);
-			Assert::IsTrue(module.SplitOwnerRegistered(), L"P10 owner stays registered across detach");
+			Assert::IsTrue(module.LumaRegistered(), L"P10 owner stays registered across detach");
 			Assert::AreEqual(0, demand.splitUnregisters, L"detach does not unregister P10 owner");
-			Assert::IsTrue(module.Observe(&host, d4k, &demand), L"returning at the same 4K resolution succeeds");
+			Assert::IsTrue(module.Observe(&host, d4k, Dims{}, &demand), L"returning at the same 4K resolution succeeds");
 			Assert::AreEqual(2, demand.splitReplaces, L"returning at exact same resolution after detach is a no-op");
-			Assert::AreEqual(r4k, module.SplitRegisteredReserveBytes(), L"same-resolution return keeps 4K reserve");
+			Assert::AreEqual(r4k, module.LumaRegisteredReserveBytes(), L"same-resolution return keeps 4K reserve");
 			Assert::AreEqual(r4k, memoSplitReserve(memo), L"memo ahead-planner reserve stays 4K on same-resolution return");
 
 			// 5. Detach (want == 0) followed by a SMALLER returning resolution (1920x1080) re-baselines cleanly to 1080p.
 			module.Forget(&host, &demand);
-			Assert::IsTrue(module.Observe(&host, d1080, &demand), L"smaller 1080p session after detach succeeds");
+			Assert::IsTrue(module.Observe(&host, d1080, Dims{}, &demand), L"smaller 1080p session after detach succeeds");
 			Assert::AreEqual(1, demand.splitRegisters, L"post-detach re-baseline uses ReplaceOwnerFill, not RegisterOwnerFill");
 			Assert::AreEqual(3, demand.splitReplaces, L"post-detach smaller resolution atomically replaces P10 fill");
 			Assert::AreEqual(0, demand.splitUnregisters, L"post-detach re-baseline has zero unregister gap");
-			Assert::IsTrue(module.SplitOwnerRegistered(), L"P10 owner stays registered after re-baseline");
-			Assert::AreEqual(r1080, module.SplitRegisteredReserveBytes(), L"SplitRegisteredReserveBytes re-baselines cleanly to 1080p");
-			Assert::IsTrue(module.SplitRegisteredReserveBytes() < r4k, L"re-baselined 1080p reserve is strictly smaller than 4K");
+			Assert::IsTrue(module.LumaRegistered(), L"P10 owner stays registered after re-baseline");
+			Assert::AreEqual(r1080, module.LumaRegisteredReserveBytes(), L"LumaRegisteredReserveBytes re-baselines cleanly to 1080p");
+			Assert::IsTrue(module.LumaRegisteredReserveBytes() < r4k, L"re-baselined 1080p reserve is strictly smaller than 4K");
 			Assert::IsTrue(memo.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"memo holds re-baselined 1080p P10 fill");
 			Assert::AreEqual(r1080, memoSplitReserve(memo), L"memo ahead-planner reserve re-baselines cleanly to 1080p");
 			Assert::IsTrue(module.FallbackLines().empty(), L"re-baseline leaves FallbackLines empty");
 
 			// Steady 1080p after re-baseline is a no-op.
-			Assert::IsTrue(module.Observe(&host, d1080, &demand), L"steady 1080p after re-baseline");
+			Assert::IsTrue(module.Observe(&host, d1080, Dims{}, &demand), L"steady 1080p after re-baseline");
 			Assert::AreEqual(3, demand.splitReplaces, L"steady 1080p after re-baseline triggers no extra ReplaceOwnerFill");
 		}
 
@@ -707,9 +716,10 @@ namespace VideoProcessorTest
 			L::GrainLevelModule module;
 			int host = 0;
 			Assert::IsFalse(module.Observe(&host, GrainDims(1920, 1080), &demand), L"P10g refused: not registered");
-			Assert::AreEqual(2, demand.registers, L"one P10 and one P10g attempt");
+			Assert::AreEqual(1, demand.registers, L"one P10g attempt (RE-G3: no P10 attempt from GrainLevelModule)");
+			Assert::AreEqual(0, demand.splitRegisters, L"RE-G3: GrainLevelModule never registers the P10 owner");
 			Assert::IsFalse(module.Observe(&host, GrainDims(1920, 1080), &demand), L"the same size again");
-			Assert::AreEqual(2, demand.registers, L"not retried every frame");
+			Assert::AreEqual(1, demand.registers, L"not retried every frame");
 			Assert::AreEqual(uint64_t(0), module.RegisteredReserveBytes(), L"nothing of ours registered for P10g");
 		}
 
@@ -729,7 +739,7 @@ namespace VideoProcessorTest
 
 			Assert::IsFalse(module.Observe(&host, GrainDims(1920, 1080), &demand), L"P10g refused");
 			const std::vector<std::string> lines = module.FallbackLines();
-			Assert::AreEqual(size_t(1), lines.size(), L"exactly the missing P10g registration (P10 is ours; no fill, no decline)");
+			Assert::AreEqual(size_t(1), lines.size(), L"exactly the missing P10g registration (no P10 owner line: RE-G3; no fill, no decline)");
 			const std::string want = std::string(L::kUnregisteredId) + ": P10g owner fill refused: another fill is already registered (reserve "
 				+ std::to_string(L::ReserveBytes(GrainDims(1920, 1080))) + " B; retried at the next size change)";
 			Assert::AreEqual(want, lines[0], L"the refusal in words, on a Fallbacks line");
@@ -738,53 +748,62 @@ namespace VideoProcessorTest
 			Assert::IsTrue(module.FallbackLines().empty(), L"the host left: no size, nothing owed");
 
 			// The same size returns (GpuReleased, then the same source): still refused, so the line must be back (r2 MUST-1).
-			Assert::AreEqual(2, demand.registers, L"before the size returns: one P10 and one P10g attempt");
+			Assert::AreEqual(1, demand.registers, L"before the size returns: one P10g attempt");
 			Assert::IsFalse(module.Observe(&host, GrainDims(1920, 1080), &demand), L"the same size returns: P10g still refused");
-			Assert::AreEqual(3, demand.registers, L"the returned size retries the P10g registration once (the P10 owner is not retried)");
-			Assert::AreEqual(1, demand.splitRegisters, L"the P10 owner is still registered once");
+			Assert::AreEqual(2, demand.registers, L"the returned size retries the P10g registration once");
+			Assert::AreEqual(0, demand.splitRegisters, L"RE-G3: GrainLevelModule never registers the P10 owner");
 			const std::vector<std::string> again = module.FallbackLines();
 			Assert::AreEqual(size_t(1), again.size(), L"the missing P10g registration is shown again");
 			Assert::AreEqual(want, again[0], L"the same refusal line is back");
 			Assert::IsFalse(module.Observe(&host, GrainDims(1920, 1080), &demand), L"the same size again");
-			Assert::AreEqual(3, demand.registers, L"and not retried every frame after the return");
+			Assert::AreEqual(2, demand.registers, L"and not retried every frame after the return");
 		}
 
+		// RE-G3 (P-REPAIR E3a): the P10 owner's refusal / AlreadyRegistered handling lives on the single owner,
+		// GrainSplitOwnerModule; GrainLevelModule neither attempts P10 nor shows a P10 owner line.
 		TEST_METHOD(ModuleShowsARefusedP10OwnerButNotAnAlreadyRegisteredOne)
 		{
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
+			namespace G = GrainSplit::Gpu;
 			int host = 0;
 			{
 				SkeletonMemo m;
 				GrainMemoDemand demand;
 				demand.memo = &m;
 				demand.refuseSplit = true;
-				L::GrainLevelModule module;
-				Assert::IsTrue(module.Observe(&host, GrainDims(1920, 1080), &demand), L"P10g registered");
-				Assert::IsFalse(module.SplitOwnerRegistered(), L"the P10 owner refused");
-				Assert::IsFalse(module.SplitOwnerServedElsewhere(), L"a refusal is not 'served elsewhere'");
-				const std::vector<std::string> lines = module.FallbackLines();
+				G::GrainSplitOwnerModule owner;
+				Assert::IsFalse(owner.Observe(&host, GrainDims(1920, 1080), Dims{}, &demand), L"the P10 owner refused");
+				Assert::IsFalse(owner.LumaRegistered(), L"the P10 owner refused");
+				Assert::IsFalse(owner.LumaServedElsewhere(), L"a refusal is not 'served elsewhere'");
+				const std::vector<std::string> lines = owner.FallbackLines();
 				Assert::AreEqual(size_t(1), lines.size(), L"exactly the refused P10 owner");
-				Assert::AreEqual(std::string(L::kSplitUnregisteredId) + ": P10 variant owner refused: not the catalog's owning unit"
-					" (P10 variant Acquires stay NoOwnerFill; not retried)", lines[0], L"the refusal in words");
-				Assert::IsTrue(module.Observe(&host, GrainDims(3840, 2160), &demand), L"a size change");
+				Assert::AreEqual(std::string(G::kP10UnregisteredId) + ": P10 variant owner refused: not the catalog's owning unit"
+					" (variant Acquires stay NoOwnerFill; not retried)", lines[0], L"the refusal in words");
+				Assert::IsFalse(owner.Observe(&host, GrainDims(3840, 2160), Dims{}, &demand), L"a size change");
 				Assert::AreEqual(1, demand.splitRegisters, L"a refused P10 owner is not retried");
+
+				// GrainLevelModule on the same refusing demand: P10g registers, no P10 attempt, no P10 owner line.
+				L::GrainLevelModule level;
+				Assert::IsTrue(level.Observe(&host, GrainDims(1920, 1080), &demand), L"P10g registered");
+				Assert::AreEqual(1, demand.splitRegisters, L"RE-G3: GrainLevelModule makes no P10 attempt");
+				Assert::IsTrue(level.FallbackLines().empty(), L"RE-G3: the P10 owner's refusal is shown once, by its owner");
 			}
 			{
-				// 15b A1 (or anyone) registered the P10 owner first: benign, nothing shown, never retried.
+				// Anyone registered the P10 owner first: benign, nothing shown, never retried.
 				SkeletonMemo m;
-				GrainSplit::Gpu::VariantOwner a1;
+				G::VariantOwner a1;
 				Assert::IsTrue(a1.Register(m) == SkeletonMemo::Registration::Registered, L"the other P10 owner first");
 				GrainMemoDemand demand;
 				demand.memo = &m;
-				L::GrainLevelModule module;
-				Assert::IsTrue(module.Observe(&host, GrainDims(1920, 1080), &demand), L"P10g still registered");
+				G::GrainSplitOwnerModule owner;
+				Assert::IsTrue(owner.Observe(&host, GrainDims(1920, 1080), Dims{}, &demand), L"served elsewhere counts as served");
 				Assert::AreEqual(1, demand.splitRegisters, L"one P10 attempt");
-				Assert::IsFalse(module.SplitOwnerRegistered(), L"not ours");
-				Assert::IsTrue(module.SplitOwnerServedElsewhere(), L"served by the other registration");
+				Assert::IsFalse(owner.LumaRegistered(), L"not ours");
+				Assert::IsTrue(owner.LumaServedElsewhere(), L"served by the other registration");
 				Assert::IsTrue(m.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"P10 is served");
-				Assert::IsTrue(module.FallbackLines().empty(), L"AlreadyRegistered is benign: no Fallbacks line");
-				Assert::IsTrue(module.Observe(&host, GrainDims(3840, 2160), &demand), L"a size change");
+				Assert::IsTrue(owner.FallbackLines().empty(), L"AlreadyRegistered is benign: no Fallbacks line");
+				Assert::IsTrue(owner.Observe(&host, GrainDims(3840, 2160), Dims{}, &demand), L"a size change");
 				Assert::AreEqual(1, demand.splitRegisters, L"never retried");
 			}
 		}
@@ -897,8 +916,9 @@ namespace VideoProcessorTest
 				L"a count without a recorded reason still shows");
 			Assert::IsTrue(L::UnregisteredLine(L::kUnregisteredId, std::string()).empty(), L"no problem: no line");
 			Assert::AreEqual(std::string("grain_level_unregistered: why"), L::UnregisteredLine(L::kUnregisteredId, "why"), L"P10g id");
-			Assert::AreEqual(std::string("grain_split_owner_unregistered: why"), L::UnregisteredLine(L::kSplitUnregisteredId, "why"),
-				L"P10 owner id");
+			// RE-G3 "one owner": the P10 owner's Fallbacks id is GrainSplitOwnerModule's (GrainLevelModule has none now).
+			Assert::AreEqual(std::string("grain_split_owner_unregistered"), std::string(GrainSplit::Gpu::kP10UnregisteredId),
+				L"P10 owner id (single owner)");
 			Assert::AreEqual(std::string("refused: another fill is already registered"),
 				L::RegistrationText(SkeletonMemo::Registration::AlreadyRegistered), L"worded");
 			Assert::AreEqual(std::string("refused: not in the catalog"), L::RegistrationText(SkeletonMemo::Registration::NotInCatalog), L"worded");
@@ -1339,7 +1359,7 @@ namespace VideoProcessorTest
 
 		// W23-B3 M2#5 (15b A1): CPU unit contract for kP10cGrainSplitChroma variant key/reserve encoding,
 		// GrainSplitOwnerModule dual P10 + P10c registration/atomic ReplaceOwnerFill resize/detach/refusal,
-		// and benign handoff with GrainLevelModule (SplitOwnerServedElsewhere() == true, zero false alarms).
+		// and the RE-G3 single-owner handoff with GrainLevelModule (it registers P10g only; zero false alarms).
 		TEST_METHOD(P10cChromaVariantOwnerContractAndModuleRegistration)
 		{
 			using namespace VpSkeleton;
@@ -1498,24 +1518,35 @@ namespace VideoProcessorTest
 			Assert::AreEqual(G::ChromaReserveBytes(c540), ownerMod.ChromaRegisteredReserveBytes());
 			Assert::IsTrue(ownerMod.FallbackLines().empty());
 
-			// 3. Handoff: GrainSplitOwnerModule registered first, GrainLevelModule observes second.
+			// 3. Handoff (RE-G3 "one owner"): GrainSplitOwnerModule registered first, GrainLevelModule observes second and
+			//    touches only P10g; P10 stays exactly the owner's registration.
 			{
+				const int lumaRegistersBefore = demand.lumaRegisters;
+				const int lumaReplacesBefore = demand.lumaReplaces;
+				const int lumaUnregistersBefore = demand.lumaUnregisters;
 				L::GrainLevelModule levelMod;
 				Assert::IsTrue(levelMod.Observe(&host, l1080, &demand), L"GrainLevelModule registers P10g cleanly");
 				Assert::IsTrue(levelMod.Registered(), L"P10g registered");
-				Assert::IsFalse(levelMod.SplitOwnerRegistered(), L"P10 owned by GrainSplitOwnerModule, not GrainLevelModule");
-				Assert::IsTrue(levelMod.SplitOwnerServedElsewhere(), L"GrainLevelModule recognizes P10 served elsewhere");
-				Assert::IsTrue(levelMod.FallbackLines().empty(), L"benign handoff produces zero false alarms in GrainLevelModule");
-				Assert::IsTrue(ownerMod.FallbackLines().empty(), L"benign handoff produces zero false alarms in GrainSplitOwnerModule");
+				Assert::AreEqual(lumaRegistersBefore, demand.lumaRegisters, L"RE-G3: GrainLevelModule makes no P10 registration attempt");
+				Assert::AreEqual(lumaReplacesBefore, demand.lumaReplaces, L"RE-G3: GrainLevelModule makes no P10 replace");
+				Assert::AreEqual(lumaUnregistersBefore, demand.lumaUnregisters, L"RE-G3: GrainLevelModule never unregisters P10");
+				Assert::AreEqual(G::LumaReserveBytes(l1080), memoReserveOf(memo, kP10GrainSplit), L"P10 is still the owner's fill");
+				Assert::IsTrue(levelMod.FallbackLines().empty(), L"handoff produces zero false alarms in GrainLevelModule");
+				Assert::IsTrue(ownerMod.FallbackLines().empty(), L"handoff produces zero false alarms in GrainSplitOwnerModule");
 
-				// Negative control: standalone GrainLevelModule without prior GrainSplitOwnerModule registers P10 itself.
+				// Standalone GrainLevelModule (no GrainSplitOwnerModule): P10 stays unregistered (no fallback owner, RE-G3);
+				// control: the same demand type does count and forward a P10 registration when the owner makes one.
 				SkeletonMemo soloMemo;
 				DualOwnerDemand soloDemand;
 				soloDemand.memo = &soloMemo;
 				L::GrainLevelModule soloLevel;
-				Assert::IsTrue(soloLevel.Observe(&host, l1080, &soloDemand));
-				Assert::IsTrue(soloLevel.SplitOwnerRegistered(), L"negative control: without ownerMod, GrainLevelModule owns P10");
-				Assert::IsFalse(soloLevel.SplitOwnerServedElsewhere(), L"negative control: SplitOwnerServedElsewhere is false standalone");
+				Assert::IsTrue(soloLevel.Observe(&host, l1080, &soloDemand), L"standalone P10g registers");
+				Assert::AreEqual(0, soloDemand.lumaRegisters, L"RE-G3: standalone GrainLevelModule registers no P10 fallback owner");
+				Assert::IsFalse(soloMemo.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"RE-G3: no P10 fill without its owner");
+				G::GrainSplitOwnerModule soloOwner;
+				Assert::IsTrue(soloOwner.Observe(&host, l1080, c540, &soloDemand), L"control: the single owner registers");
+				Assert::AreEqual(1, soloDemand.lumaRegisters, L"control: the owner's P10 registration is counted");
+				Assert::IsTrue(soloMemo.HasOwnerFill(kP10GrainSplit, AcquireForm::Gpu), L"control: P10 served once its owner registers");
 			}
 
 			// 4. Negative control (Rule 4): refused P10c registration visibly reports in FallbackLines() and OnStatus(Fallbacks).
