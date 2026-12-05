@@ -656,5 +656,147 @@ class BicubicNearDupD5Test(unittest.TestCase):
             self.assertNotEqual(role.get(2), "duplicate")
 
 
+
+def _file_roles(root, uid, rel, baseline=None):
+    """{line: role} of one unit's hits in one file (no baseline: nothing is a known false positive)."""
+    r = csu.scan(root, baseline={"units": {}} if baseline is None else baseline)
+    return {h["line"]: h["role"] for h in _unit(r, uid)["hits"] if h["file"] == rel}
+
+
+class Gates2PrecisionTest(unittest.TestCase):
+    """P3-GATES-2 job 2A, rules R1-R7: each re-classifies a hit that only NAMES something (declaration) or reads a unit's own
+    answer (consumer). None drops a hit, and a real copy beside the named thing stays a duplicate (negative controls)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = self.td.name
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _roles(self, uid, rel, lines, baseline=None):
+        _w(self.root, rel, "".join(l + "\n" for l in lines))
+        return _file_roles(self.root, uid, rel, baseline)
+
+    def test_r1_signature_only_in_a_trailing_comment_is_a_declaration(self):
+        # Route4k.h:82 (U1): the code part names no grain computation; only the trailing comment says "grain level".
+        rel = "src/VP-V/modules/scaling/route_4k/Route4k.h"
+        roles = self._roles("U1", rel, [
+            "\t\tint p10gOriginPx[2] = { 0, 0 };   // B2: the grain level grid's origin in delivered-raster pixels",
+            "\t\tint a = Use(\"k\", 1);   // the grain level knob",                # even quote count before //: a comment
+            "\t\tint b = Use(\"a\\\"b\", 2);   // the grain level knob",          # an escaped quote is not counted
+            "\t\tfloat g = grainLevel * k; // note",                             # control: the code part computes it
+            "\t\tconst char* u = \"x//y\"; float grain_level = a * b;",          # control: // inside a string is no comment
+            "\t\tconst char* v = \"see // grain level\";",                       # control: the signature sits in a string, not a comment
+        ])
+        self.assertEqual(roles, {1: "declaration", 2: "declaration", 3: "declaration",
+                                 4: "duplicate", 5: "duplicate", 6: "duplicate"})
+
+    def test_r1_known_false_positive_still_matches_the_full_line(self):
+        # "kfp matching keeps the full text": an anchor written against the comment still covers a code-part hit.
+        rel = "src/VP-V/modules/repair/other/Kfp.h"
+        kfp = {"file": rel, "pattern": r"anchored-note", "reason": "test anchor"}
+        roles = self._roles("U1", rel, [
+            "float grain_level = a * b; // anchored-note",
+            "float grain_level = a * b; // other note",
+        ], baseline={"units": {"U1": {"known_false_positive": [kfp]}}})
+        self.assertEqual(roles, {1: "known_false_positive", 2: "duplicate"})
+
+    def test_r2_string_table_rows_are_declarations(self):
+        # FallbackPlainText.h rows: only string literals, commas and braces, opening with '{'.
+        rel = "src/VP-V/modules/repair/other/PlainText.h"
+        u1 = self._roles("U1", rel, [
+            "\t\t\t{ \"grain.level_view\", \"Grain level guidance is unavailable for this frame\" },",
+            "\t\t\t{ \"grain_level\" }",
+            "\t\t\t{ \"grain_level\", \"noise level\",",                         # open row continued on the next line
+            "\t\t\t{\"grain_level\",\"x\"}, // a row with a comment",
+            "\t\t\"float grain_level = a*b;\"",                                   # control: GLSL text, not a row
+            "\t\t\t{ x, \"grain_level\" },",                                     # control: a non-literal item
+            "\t\t\t{ \"grain_level\" }, wiener(x),",                             # control: code after the row
+        ])
+        self.assertEqual(u1, {1: "declaration", 2: "declaration", 3: "declaration", 4: "declaration",
+                              5: "duplicate", 6: "duplicate", 7: "duplicate"})
+        rel7 = "src/VP-V/modules/repair/other/PlainText7.h"
+        u7 = self._roles("U7", rel7, [
+            "\t\t\t{ \"motion.u7_scene\", \"Scene cut guidance is temporarily unavailable\" },",
+            "\t\t\t{ \"scene_cut\", sceneCutText },",                            # control: a non-literal item
+        ])
+        self.assertEqual(u7, {1: "declaration", 2: "duplicate"})
+
+    def test_r3_hub_registration_rows_are_declarations(self):
+        # HubBootstrap.h:52 (U1): X(module id, register fn) names a module; it computes nothing.
+        rel = "src/VP-V/core/hub/HubRows.h"
+        roles = self._roles("U1", rel, [
+            "\tX(\"repair.grain_split.grain_level\", GrainSplit::LevelGpu::RegisterGrainLevelModule) \\",
+            "\tX( \"repair.grain_level\" , RegisterGrainLevel )",
+            "\tX(\"a.b\", F) + grain_level",                                     # control: code after the row
+            "\tX(\"repair.grain_level\", Make(grain_level))",                     # control: the second item is a call
+            "\tY(\"repair.grain_level\", RegisterGrainLevel) \\",                 # control: not the X-macro
+        ])
+        self.assertEqual(roles, {1: "declaration", 2: "declaration", 3: "duplicate", 4: "duplicate", 5: "duplicate"})
+
+    def test_r4_field_name_lists_are_declarations(self):
+        # MotionWarmup.h:114 (U6) and :122 (U8): settings fields listed into a sink loop compute nothing.
+        rel = "src/VP-V/modules/repair/other/Warmup.h"
+        u6 = self._roles("U6", rel, [
+            "\t\t\t\tm.textureTolerance, m.cutHistogram, m.fadeFloor, m.verifyShare,",
+            "\t\t\t\tm.pixelFastFrom, m.cutHistogram })",
+            "\t\t\t\tm.cutHistogram, h[i] += 1,",                                # control: an operator
+            "\t\t\t\ta.histogram = Build(x),",                                   # control: an assignment and a call
+            "\t\t\t\tm.cutHistogram, Histogram(x),",                             # control: a call item
+        ])
+        self.assertEqual(u6, {1: "declaration", 2: "declaration", 3: "duplicate", 4: "duplicate", 5: "duplicate"})
+        rel8 = "src/VP-V/modules/repair/other/Warmup8.h"
+        u8 = self._roles("U8", rel8, [
+            "\t\t\t\tm.sourceWarpCatmull, m.generalRates, m.pictureArea, m.opticalFlow,",
+            "\t\t\t\tm.pictureArea }",
+            "\t\t\t\tm.pictureArea, PictureArea(r),",                            # control: a call
+        ])
+        self.assertEqual(u8, {1: "declaration", 2: "declaration", 3: "duplicate"})
+
+    def test_r5_last_cause_of_the_block_stats_product_is_a_consumer(self):
+        # VpDebander.cpp / DetailPulse.cpp: the skeleton's decline text for kP11RegionBlockStats reads the product's state.
+        rel = "src/VP-V/modules/repair/other/Crop.cpp"
+        roles = self._roles("U4", rel, [
+            "\t\t\t\t\tconst std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);",
+            "\t\t\t\tconst std::string d = cropped ? memo.LastCause(kP11RegionBlockStats) : std::string();",
+            "\t\tauto s = LastCause(kP11RegionBlockStats) + BlockMean(x);",      # control: a block mean beside it
+            "\t\tauto t = FirstCause(kP11RegionBlockStats);",                    # control: not a skeleton call of the list
+        ])
+        self.assertEqual(roles, {1: "consumer", 2: "consumer", 3: "duplicate", 4: "duplicate"})
+
+    def test_r6_plural_scene_cuts_names_no_judge_singular_forms_still_hit(self):
+        # StatusText.h, LvrHostAccess.inl, HdrInference.cpp, VectorEngine.cpp: "scene cuts" names a count / line / label of U7's answers.
+        rel = "src/VP-V/modules/repair/other/Status.h"
+        roles = self._roles("U7", rel, [
+            "\tconstexpr const char* kSceneCuts = \"scene_cuts\";",
+            "\t\tLine<Char> sceneCuts;",
+            "\t\tc.name = \"input.scene (scene cuts for Bill resets)\";",
+            "\t\t\tsceneDemand_.Ensure(host, this, kSceneDemandMotionCutVeto, \"motion.cut_veto (scene cuts)\",",
+            "\t\tconst bool sceneCut = d > t;",                                  # controls: the singular judge forms
+            "\t\tscene_cut_detect(x);",
+            "\t\tSceneCutState state;",
+            "\t\tbool sceneCutDetected = Judge(x);",
+            "\t\tint sceneCutsSeen = 0;",                                        # (?!s\b): 's' inside a longer word still hits
+        ])
+        for line in (1, 2, 3, 4):
+            self.assertNotIn(line, roles, "a plural 'scene cuts' line is no U7 hit")
+        self.assertEqual({k: v for k, v in roles.items() if k >= 5},
+                         {5: "duplicate", 6: "duplicate", 7: "duplicate", 8: "duplicate", 9: "duplicate"})
+        u7 = next(u for u in csu.REGISTRY if u["id"] == "U7")
+        self.assertTrue(any(s.search("SceneCutState") for s in u7["signatures"]))
+
+    def test_r7_u7_own_unavailability_entry_is_a_consumer(self):
+        # LvrHostAccess.inl:1656 / :2887: U7's own fallback entry (product-id class, like kP10gGrainLevel).
+        rel = "src/VP-V/modules/repair/other/Host.inl"
+        roles = self._roles("U7", rel, [
+            "\ts->SyncFallback(FallbackCatalog::SceneCutU7Unknown(persistent, answer.why));",
+            "\tu7UnknownFallbackEngaged = s->fallbacks.Engaged(\"input.scene_cut_u7_unknown\");",
+            "\tbool b = FallbackCatalog::SceneCutU7Unknown(a, w) || fadeDetect(x);",   # control: a fade judge beside it
+            "\tbool c = OtherCatalog::SceneCutU7Unknown(a, w);",                      # control: not the fallback catalog
+            "\tbool e = s->fallbacks.Engaged(\"input.scene_cut_u7_unknown_v2\");",      # control: not the entry's exact id
+        ])
+        self.assertEqual(roles, {1: "consumer", 2: "consumer", 3: "duplicate", 4: "duplicate", 5: "duplicate"})
+
 if __name__ == "__main__":
     unittest.main()
