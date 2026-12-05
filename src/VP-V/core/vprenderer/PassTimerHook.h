@@ -4,6 +4,7 @@
 
 #include <VP-V/core/PassTimerInbox.h>   // the motion jobs' posted timings (the one host call in LibplaceboVideoRenderer drains it)
 #include <VP-V/core/PassTimers.h>
+#include <VP-V/core/ShaderCompileCounter.h>   // L2 stage A: names the pass that compiled a shader on the render thread
 #include <VP-V/core/GpuAttributionPl.h>   // compute-once detector 3: pass owners (only while VP_DEBUG_COMPUTE_ONCE is on)
 
 #include <libplacebo/renderer.h>
@@ -29,7 +30,10 @@
 //   AddCpu                  a separately timed CPU interval (upload, an extra's vblank wait)
 //   DueReadout(now)         the readout every intervalSeconds while frames are timed (the host logs
 //                           it; the Ctrl+Alt+D bundle's log excerpt carries it)
-// Off the timed refreshes every call returns at once. Nothing here changes a pixel.
+// Off the timed refreshes every call returns at once, EXCEPT the shader-compile attribution (L2 stage A): when a
+// ShaderCompileCounter is attached, Install chains the callback on every render call and the callback charges each pass's
+// cache growth to the pass (one pl_cache read per pass; the timing work still runs only on timed refreshes).
+// Nothing here changes a pixel.
 namespace PassTimerHook
 {
 	class Hook
@@ -38,6 +42,10 @@ namespace PassTimerHook
 		PassTimers::Accumulator acc;
 		PassTimers::Sampler sampler{ 8 };
 		double intervalSeconds = 30.0;
+
+		Hook() = default;
+		// `compile` is the renderer's counter; it must outlive the hook (both are members of the host state).
+		explicit Hook(ShaderCompileCounter* compile) : compileCounter(compile) {}
 
 		bool BeginFrame()
 		{
@@ -58,7 +66,8 @@ namespace PassTimerHook
 		// Chains this hook in front of the params' callback for this render call.
 		void Install(pl_render_params& params)
 		{
-			if (!sampling)
+			const bool attribute = compileCounter && compileCounter->Tracking();
+			if (!sampling && !attribute)
 				return;
 			if (params.info_callback == &Callback && params.info_priv == this)
 				return;
@@ -73,9 +82,12 @@ namespace PassTimerHook
 			Hook* self = static_cast<Hook*>(priv);
 			if (!self)
 				return;
-			if (info && info->pass && info->pass->shader)
+			if (self->compileCounter)
+				self->compileCounter->NoteRenderPass(info);
+			if (self->sampling && info && info->pass && info->pass->shader)
 				self->acc.AddGpuPassNs(info->pass->shader->description, info->pass->last);
-			GpuAttribution::NoteRenderPass(info);
+			if (self->sampling)
+				GpuAttribution::NoteRenderPass(info);
 			if (self->chainCallback)
 				self->chainCallback(self->chainPriv, info);
 		}
@@ -156,6 +168,7 @@ namespace PassTimerHook
 		std::atomic<uint32_t> readoutServed{ 0 };
 		std::mutex readoutMutex;
 		std::string readoutText;
+		ShaderCompileCounter* compileCounter = nullptr;
 		void (*chainCallback)(void*, const struct pl_render_info*) = nullptr;
 		void* chainPriv = nullptr;
 		PassTimers::CpuSplit split;

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 
@@ -20,6 +21,7 @@ namespace VpShaderCompile
 		uint64_t workerCompiles = 0;      // objects the worker's own jobs added
 		int objects = 0;                  // the cache's object count at the last frame end
 		uint64_t lastGrowthSeq = 0;       // the source sequence of the last frame with render-thread growth
+		std::string lastGrowthOwners;     // L2 stage A: the owners of that growth ("render_image pass '...' +n; entrance stage ... +m")
 	};
 
 
@@ -33,7 +35,9 @@ namespace VpShaderCompile
 			static_cast<unsigned long long>(s.renderCompiles), static_cast<unsigned long long>(s.ambiguousCompiles), s.objects,
 			static_cast<unsigned long long>(s.workerCompiles), static_cast<unsigned long long>(s.renderCompileFrames),
 			static_cast<unsigned long long>(s.lastGrowthSeq));
-		return text;
+		std::string owners = s.lastGrowthOwners;
+		std::replace(owners.begin(), owners.end(), '\n', ' ');   // one key=value per line
+		return std::string(text) + "last_growth_owners=" + owners + "\n";
 	}
 
 	inline bool ParseStats(const std::string& text, Stats& out)
@@ -52,6 +56,12 @@ namespace VpShaderCompile
 			if (eq == std::string::npos)
 				continue;
 			const std::string key = line.substr(0, eq);
+			if (key == "last_growth_owners")
+			{
+				parsed.lastGrowthOwners = line.substr(eq + 1);
+				any = true;
+				continue;
+			}
 			const unsigned long long value = std::strtoull(line.c_str() + eq + 1, nullptr, 10);
 			any = true;
 			if (key == "render_compiles") parsed.renderCompiles = value;
