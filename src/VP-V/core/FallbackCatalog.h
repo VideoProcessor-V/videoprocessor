@@ -2,13 +2,15 @@
 
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
-#include <VideoFrameEncoding.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
+
+// Opaque forward declaration: the Bill header pulls in Windows.h without NOMINMAX (breaks std::min/max in includers).
+enum class VideoFrameEncoding;
 
 // The "Fallbacks engaged" entries of the renderer's automatic downgrades, built in ONE place
 // (module findings 2026-10-24, the silent-fallbacks batch; ADR-0001 no silent fallbacks).

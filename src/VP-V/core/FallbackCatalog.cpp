@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Out-of-line FallbackCatalog decision builders and trackers (see FallbackCatalog.h).
 #include <VP-V/core/FallbackCatalog.h>
+#include <VideoFrameEncoding.h>
 
 #include <cmath>
 #include <cstdio>
