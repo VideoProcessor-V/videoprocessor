@@ -27,6 +27,7 @@ namespace FallbackPlainText
 			{ "BTB/WTW", "Blacker-than-black and whiter-than-white detail is being clipped" },
 			{ "re-base", "Picture scaling is using the native frame for now" },
 			{ "re-base factor", "The source-resolution re-base is not applied while smooth motion or deinterlacing runs" },
+			{ "source resolution GPU", "The source-resolution measurement hit a graphics-card error and is paused for a minute at a time" },
 			{ "source resolution held", "An unusual source size was found; the picture keeps its native size instead of re-scaling" },
 			{ "invalid setting value", "A saved setting has a value VP-V does not recognise, so the previous value is kept; open Config and fix it" },
 			{ "retired setting value", "A saved setting used a choice that was removed, so its default is used; open Config and save to update the file" },
@@ -77,6 +78,7 @@ namespace FallbackPlainText
 			{ "early upload reader detach", "The second reader of the early-upload frames did not finish in time when it stopped, "
 				"so those frames stay held until the graphics card is done with them" },
 			{ "early upload frames", "Early upload is holding fewer frames than requested" },
+			{ "early upload pool full", "Some frames found every early-upload slot busy and were uploaded at render time instead" },
 			{ "picture precision", "The picture is processed in 16-bit float steps (below 12-bit precision)" },
 			{ "libplacebo errors", "The graphics library hit an internal error and is drawing a simpler picture" },
 			{ "capture extension", "The capture card's frames are converted on the processor instead of the graphics card" },

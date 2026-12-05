@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // The VP-V Config section (settings agent, 2026-10-24; owner decisions 2026-10-24).

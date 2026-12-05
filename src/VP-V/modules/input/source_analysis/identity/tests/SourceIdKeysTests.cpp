@@ -380,7 +380,7 @@ namespace Tests
 			{
 				const OriginalPathway::Override* found = nullptr;
 				for (const OriginalPathway::Override& o : OriginalPathway::Overrides())
-					if (std::strcmp(o.key, k.key) == 0) found = &o;
+					if (o.key != nullptr && std::strcmp(o.key, k.key) == 0) found = &o;   // a value-initialised spare row has no key
 				Assert::IsNotNull(found, W(std::string("Original table entry for ") + k.key).c_str());
 				Assert::AreEqual(std::string("off"), std::string(found->value), W(std::string("Original value of ") + k.key).c_str());
 				Assert::AreEqual(std::string("input.source_analysis"), std::string(found->slot), W(std::string("slot of ") + k.key).c_str());

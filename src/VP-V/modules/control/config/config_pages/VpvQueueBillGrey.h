@@ -89,6 +89,7 @@ namespace Vpv
 	class QueueBillGrey final : public ConfigPageHost::IConfigPageProvider
 	{
 	public:
+		const char* ProviderName() const override { return "VP-V queue grey-out"; }
 		void OnBillField(const QString& sectionPrefix, const QString& key, QWidget* widget,
 			ConfigPageHost::ConfigFormApi& api) override
 		{

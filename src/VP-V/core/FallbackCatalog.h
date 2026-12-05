@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/core/FallbackStatus.h>
@@ -57,6 +59,8 @@ namespace FallbackCatalog
 
 	// ---- input.source_resolution: a held re-base (SID r2) ----------------------------------------
 	Decision SourceResolutionHeld(const std::string& note);
+	// IN-S17: the source-resolution monitor's GPU step failed (its Snapshot::error; empty = no failure).
+	Decision SourceResolutionGpu(const std::string& error);
 
 	// ---- input.source_analysis: source_geometry_detect named unknown entries (SID r2) -----------
 	Decision GeometryDetectUnknown(const std::string& unknownIds);
@@ -256,6 +260,8 @@ namespace FallbackCatalog
 	Decision NativeReadback(unsigned liveWithoutFence, unsigned long long copiesIssuedLate, unsigned long long signalsRefused = 0,
 		unsigned long long framesNotEnded = 0);
 	Decision EarlyUpload(bool requested, bool open, const std::string& error);
+	// IN-C3: every frame that found no free early-upload slot (cumulative since the early upload opened).
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot);
 	// IN-A-09: engaged while the early-upload pool has counted reader-detach timeouts (the reader's GPU work had not
 	// completed within the bounded wait, so its slots stay held until its fence completes).
 	Decision EarlyUploadReaderDetach(unsigned long long timeouts);

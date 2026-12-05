@@ -404,10 +404,25 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
 		self.earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
 		self.SyncFallback(self.earlyRenderUploads.last);
+		self.earlyPoolFullShown = 0;
+		self.earlyPoolFullAtMs = 0;
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
 		return;
 	}
 
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
+	// IN-C3: Stats::noFreeSlot is cumulative since the early upload opened (EarlyUpload::Open resets it).
+	// The reason text carries the count: published at once on the first engage, then when the count changed and
+	// at least 10 s passed since the last publish (the heading is not re-logged on every frame).
+	const unsigned long long noSlot = self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().noFreeSlot : 0;
+	const unsigned long long nowMs = GetTickCount64();
+	if (noSlot == 0 || self.earlyPoolFullShown == 0 ||
+		(noSlot != self.earlyPoolFullShown && nowMs - self.earlyPoolFullAtMs >= 10000))
+	{
+		self.earlyPoolFullShown = noSlot;
+		self.earlyPoolFullAtMs = nowMs;
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(noSlot));
+	}
 	// IN-A-09: reader-detach timeouts of the open pool (the counter restarts with the pool, so a closed pool releases).
 	self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(
 		self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().readerDetachTimeouts : 0));

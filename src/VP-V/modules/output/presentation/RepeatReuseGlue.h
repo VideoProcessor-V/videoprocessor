@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP's IRepeatReuse implementation (WP-24, VP-ONLY; audit M5 2026-10-25): every piece of VP logic

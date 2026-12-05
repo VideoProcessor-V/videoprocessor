@@ -340,7 +340,7 @@ Decisions (provenance: decision log = `D:/codex/vp-handover/refs/owner-decisions
   only while it is registered; nothing turns on without a consumer; the configuration defaults are not changed (COORDINATOR
   2026-11-15 13:53 EST, log:831 "an ENABLED LED drive's demand turns them on (consumer-driven, visible)", applying OWNER 2026-11-15
   06:58 EST, log:788, the TD rule "filled only if another active consumer depends on them"). Same shape as the TD fill rule in
-  `core/AdmissionTable.h` (`Admit`, `filledForConsumer`); no second pattern. The raise is opt-in per declaration
+  `core/AdmissionTable.h` (`Admit`, `filledForConsumer`; removed, owner Q1 2026-12-05); no second pattern. The raise is opt-in per declaration
   (`SetRaisingExternalDemand`), so the camera's existing declaration is unchanged.
 Times are EST (UTC = EST + 5 h); transcript session cf1d27fa-e9e0-4e7a-b3a8-9416d0edfd34 (D:/codex/vp-handover/TRANSCRIPT-INDEX.md).
 

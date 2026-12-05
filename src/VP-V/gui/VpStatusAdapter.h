@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP-V GUI adapter (WP-11): the ONE place the dialog and the stats overlay get VP's status

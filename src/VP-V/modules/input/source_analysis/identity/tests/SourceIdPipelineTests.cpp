@@ -652,6 +652,7 @@ namespace Tests
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeqNoisy = 77u;
 			const uint64_t kSeqClean = 78u;
 
@@ -696,6 +697,7 @@ namespace Tests
 
 			// Negative control: unregistered memo visibly reports fallback and still matches reference.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const FrameQuality::TileNoise unreg = FrameQuality::MeasureNoise(noisyTile.data(), T, &emptyMemo, kSeqNoisy);
 			Assert::IsTrue(unreg.valid, L"unregistered memo falls back gracefully");
 			Assert::IsFalse(unreg.usedBandMemo, L"unregistered memo reports usedBandMemo == false");
@@ -743,6 +745,7 @@ namespace Tests
 			}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 88u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;

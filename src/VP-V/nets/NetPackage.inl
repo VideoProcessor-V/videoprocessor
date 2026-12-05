@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Template part of NetPackage.h (the RPN size evaluator). Mirrors libplacebo's eval_shexpr

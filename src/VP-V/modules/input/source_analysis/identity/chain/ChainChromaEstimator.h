@@ -320,7 +320,7 @@ namespace SourceIdentity
 				fftTwIm.assign(n > 0 ? n - 1 : 0, 0.0);
 				if (n == 0)
 					return;
-				// SID fix M4: the shared U27 unit (core/Radix2Fft.h) builds the tables.
+				// SID fix M4: the shared U28 unit (core/Radix2Fft.h) builds the tables.
 				VpCore::Radix2Fft::BuildBitReverse(n, fftBitRev.data());
 				VpCore::Radix2Fft::BuildStageTwiddles(n, fftTwRe.data(), fftTwIm.data());
 			}
@@ -483,7 +483,7 @@ namespace SourceIdentity
 						for (size_t si = 0; si < segStarts.size(); ++si)
 						{
 							const int start = segStarts[si];
-							// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+							// Review M5: the shared U28 segment transform and PSD accumulation (core/Radix2Fft.h).
 							VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, curWinLen, win.data(), re.size(), ws.fftBitRev.data(),
 								ws.fftTwRe.data(), ws.fftTwIm.data(), re.data(), im.data());
 							VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, psd.data());
@@ -1617,7 +1617,7 @@ namespace SourceIdentity
 								const double* line = ls.Line(li);
 								for (int start = 0; start + curWinLen <= ls.length; start += curWinLen)
 								{
-									// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+									// Review M5: the shared U28 segment transform and PSD accumulation (core/Radix2Fft.h).
 									VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, curWinLen, win.data(), re.size(), ws.fftBitRev.data(),
 										ws.fftTwRe.data(), ws.fftTwIm.data(), re.data(), im.data());
 									VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, psd.data());
