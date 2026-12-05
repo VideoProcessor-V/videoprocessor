@@ -211,9 +211,27 @@ namespace ProductCatalogTestsNs
 				{ kP10gGrainLevel, "adaptive downscale (grain map)" },
 			};
 			const Registry reg = SkeletonProducts();
-			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 6u, sizeof(expected) / sizeof(expected[0]),
+			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),
 				L"every product but the matcher pair, the three held-state records (source identity, source geometry, room light), "
-				L"the causal quality pattern and the camera fit field (read only by P8, as P8's declared input) has an expectation");
+				L"the causal quality pattern, the camera fit field (read only by P8, as P8's declared input) and the re-based planes "
+				L"(read only as the DECLARED input of P10, P10c, P11 and kBandMemo, asserted below) has an expectation");
+			// CF-D D1/D2: rebased_planes (id 38) is in the camera fit field's category: no consumer row reads it, its readers are the grain
+			// owners whose fills acquire it for a stage > 0 key. The exemption above holds ONLY with those reads declared on the graph
+			// (AddInput(kRebasedPlanes, 0)); an undeclared read is a catalog gap and fails here.
+			Assert::IsNull(LiveFillOwner(kRebasedPlanes), L"the re-based planes have no live-fill owner (published by the re-base stage)");
+			Assert::IsTrue(ConsumersOf(kRebasedPlanes).empty(), L"no consumer row reads the re-based planes; the grain owners do");
+			for (const ProductId reader : { ProductId(kP10GrainSplit), ProductId(kP10cGrainSplitChroma), ProductId(kP11RegionBlockStats),
+				ProductId(kBandMemo) }) {
+				const ProductDecl& d = reg.Get(reader);
+				bool declared = false, otherDeclared = false;
+				for (uint8_t k = 0; k < d.inputCount; ++k) {
+					declared = declared || (d.inputs[k].product == kRebasedPlanes && d.inputs[k].lag == 0);
+					otherDeclared = otherDeclared || d.inputs[k].product != kRebasedPlanes;
+				}
+				const std::wstring at = L"product " + std::to_wstring(reader) + L": ";
+				Assert::IsTrue(otherDeclared, (at + L"control: the scan reads its declared inputs (P13 / P1 / P10 reads)").c_str());
+				Assert::IsTrue(declared, (at + L"declares kRebasedPlanes at lag 0 (its owner fill reads it for a stage > 0 key)").c_str());
+			}
 			// CP-A1-D4-CAMLABEL-FIELDCOPY: p7f_camera_fit_field is written by the camera worker BEFORE P7 is published and read only by P8 (a
 			// declared product input, no consumer row): no consumer can fill it live, so it has no live-fill owner and no consumer.
 			Assert::IsNull(LiveFillOwner(kCameraFitField), L"the camera fit field has no live-fill owner (camera worker publishes it with P7)");

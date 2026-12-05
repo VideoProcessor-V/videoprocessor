@@ -406,6 +406,15 @@
     <ClCompile Include="..\VP-V\modules\repair\deband\tests\VpDebanderPRepairStatusTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\deband\tests\DebandSharedGrainOnlyTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\deband\tests\DebandRgbSharedProductsTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\deband\tests\DebandRebasedSlotPlanesTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\temporal_detail\tests\TemporalDetailModelTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -1300,10 +1309,16 @@
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanScenarios.h" />
     <ClInclude Include="..\VP-V\tests\support\RealClipLibrary.h" />
     <ClInclude Include="..\VP-V\tests\support\NvmlTelemetry.h" />
+    <ClInclude Include="..\VP-V\tests\support\DispatchPassCensus.h" />
+    <ClInclude Include="..\VP-V\tests\support\LightLevelKernelRig.h" />
+    <ClInclude Include="..\VP-V\tests\support\DebandSharedProductsRig.h" />
+    <ClInclude Include="..\VP-V\tests\support\DebandRgbRebasedRig.h" />
+    <ClInclude Include="..\VP-V\modules\repair\deband\tests\DebanderFrozen953515e85.h" />
     <ClInclude Include="..\VP-V\tests\support\DvTrimsContractReference.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelGolden.generated.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelCrossCheck.generated.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\identity\tests\SidStageTestSupport.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\identity\tests\QualityPatternTakeoverRig.h" />
   </ItemGroup>
   <!-- Build order only: CalibrationMeterTests runs x64/Release/test-tools/fake_spotread.exe.
        Invoked via <MSBuild> instead of <ProjectReference> so Bill's untouched VideoProcessor.sln
@@ -1954,6 +1969,14 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\QualityPatternProducerTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\QualityPatternTakeoverTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\QualityPatternTakeoverBlueTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

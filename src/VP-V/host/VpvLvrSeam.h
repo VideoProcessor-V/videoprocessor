@@ -178,6 +178,19 @@ struct VpvHostAccess
 	template<class HostImpl>
 	static void OnGpuReleased(HostImpl& h);
 
+	// ---- Downgrade notify hooks (grant HOOK-P3-CFD-SWEEP-NOTIFY): notify-only, no-ops on the Original pathway ----
+	// After Bill's refresh-rate switch attempt: input rate, interlaced flag and whether the switch was asked for.
+	static void OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted);
+
+	template<class HostImpl, class StateT>
+	static void OnRefreshSwitchDone(HostImpl& h, const StateT& state, bool switchWanted);
+
+	// A copy of the counters Bill's own TakeDiagnostics just returned (VP-V never calls TakeDiagnostics itself).
+	static void OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired);
+
+	template<class HostImpl>
+	static void OnSubtitleWorkerWindow(HostImpl& h, uint64_t failed, uint64_t dropped, uint64_t expired);
+
 	// CF-C LUT: ConfigureDisplayLutForTarget, right after Bill's target.lut resets. True = VP's calibration LUT stage
 	// takes the LUT this frame (target.lut stays empty; the caller returns). False on the Original pathway before
 	// anything is touched, and whenever libplacebo's target LUT applies.

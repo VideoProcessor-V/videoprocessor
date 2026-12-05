@@ -1288,6 +1288,13 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.vpvSettings.fboFloat32));
     // SW-REPAIR TD-12(b): temporal_detail on/shadow does nothing at runtime in this build; say so (released when off).
     h.SyncFallback(FallbackCatalog::TemporalDetailNotWired(h.vpvSettings.temporalDetail != "off"));
+    // Bill's output negotiation, observed from VP-V (no Bill edit): the composed fallback is a blit swapchain created with Limited suppressed;
+    // a request that is not honoured leaves requestedEncodingActive false with a reason while rendering stays safe.
+    const bool composedLimited = h.swapchainBlit && h.suppressLimitedNegotiation;
+    h.SyncFallback(FallbackCatalog::OutputRangeComposed(composedLimited, h.actualOutput.reason));
+    const bool requestRejected = !composedLimited && h.actualOutput.safeToRender && !h.actualOutput.requestedEncodingActive &&
+        !h.actualOutput.reason.empty();
+    h.SyncFallback(FallbackCatalog::OutputRequestRejected(requestRejected, std::string(), h.actualOutput.reason));
     const uint64_t rateGeneration = GeneralRate::AssumedRatesGeneration();
     if (rateGeneration != h.rateAssumedSynced)
     {

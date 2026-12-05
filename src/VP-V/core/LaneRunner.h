@@ -230,7 +230,7 @@ public:
             const ComputeOnce::FrameScope frameScope(static_cast<int64_t>(st.job.seq), "lane", static_cast<int64_t>(st.node->id));
             for (;;) {
                 const uint64_t t0 = Now();
-                const ChunkResult r = st.producer->RunChunk(st.job, ~uint32_t(0));
+                const ChunkResult r = st.producer->RunChunk(st.job, kTakeoverBudgetUs);
                 const uint64_t t1 = Now();
                 const uint64_t dt = t1 > t0 ? t1 - t0 : uint64_t(0);
                 st.costUs += dt;
