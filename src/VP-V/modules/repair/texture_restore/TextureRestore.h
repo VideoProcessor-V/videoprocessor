@@ -35,9 +35,7 @@ namespace TextureRestore
 	// constants are repair.grain_split's ONE law (GrainSplit::DefaultParams: 16 px tile, 4 sub-blocks, 4 quiet, 2,
 	// 2.2 / 3.8, kappa 2). Read here by name, never copied; the values are unchanged.
 	constexpr GrainSplit::Params kGrainLaw = GrainSplit::DefaultParams();
-	// band splits (px at <= 2160 lines)
-	constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase;
-	constexpr double kSigma3 = VpUnit::BandFromBase::kSigmaLow;
+	// band splits: read VpUnit::BandFromBase::kSigmaFine / kSigmaBase / kSigmaLow directly (px at <= 2160 lines)
 	constexpr double kTilePx = kGrainLaw.blockPx;                     // tile size at <= 2160 lines (x GrainScale)
 	constexpr int kSubBlocks = kGrainLaw.subBlocks;                   // per tile axis (16 sub-blocks)
 	constexpr int kQuietSubBlocks = kGrainLaw.quietSubBlocks;         // the quietest sub-blocks averaged for the grain level

@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -187,6 +188,9 @@ namespace CodingEvidence
 
 		static bool ExactCopyOf(uint32_t a, uint32_t b);
 	};
+
+	// The summary's blockiness with a non-finite value read as neutral (1 = no coding grid): the one fail-closed read of the field.
+	inline double BlockinessOrNeutral(const GpuFrameSummary& s) { return std::isfinite(s.blockiness) ? s.blockiness : 1.0; }
 
 	// Deterministic row-major CPU reduction of the fused P16 u6/u7 rgba32f textures.
 	GpuFrameSummary ReduceGpuBlocks(const float* blockRgba32f, const float* periodRgba32f,

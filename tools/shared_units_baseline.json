@@ -200,12 +200,6 @@
      "reason": "temporal weight law of the camera fit, not a spatial band split"
     },
     {
-     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
-     "pattern": "kSigma1 = 1\\.0",
-     "kind": "false_positive",
-     "reason": "the sigma constants themselves; the Gaussian law now lives in the unit"
-    },
-    {
      "file": "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp",
      "pattern": "gp_w\\(i\\)",
      "kind": "residual",
@@ -276,12 +270,6 @@
      "pattern": "^#include <VP-V/modules/repair/grain_split/GrainSplit\\.h>$",
      "kind": "false_positive",
      "reason": "include of the U1 grain law header: TR reads tile/sub-blocks/calibration/kappa, no band-split copy (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
-    },
-    {
-     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
-     "pattern": "^\\s*constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase, kSigma3 = VpUnit::BandFromBase::kSigmaLow;",
-     "kind": "false_positive",
-     "reason": "reads the U2 unit sigma table; band splits is a trailing comment (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
     },
     {
      "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",

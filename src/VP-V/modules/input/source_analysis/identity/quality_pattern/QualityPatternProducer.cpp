@@ -66,9 +66,8 @@ namespace QualityPattern
 		using VpUnit::CodingEvidence::GpuFrameSummary;
 		FrameRoleEvidence ev;
 		ev.seq = seq;
-		const double blockiness = std::isfinite(summary.blockiness) ? summary.blockiness : 1.0;
-		ev.qualityScore = RampMath::Clamp01(1.0 / (std::max)(blockiness, 1.0));
-		const double excess = (std::max)(blockiness - 1.0, 0.0);
+		ev.qualityScore = RampMath::Clamp01(1.0 / (std::max)(VpUnit::CodingEvidence::BlockinessOrNeutral(summary), 1.0));
+		const double excess = (std::max)(VpUnit::CodingEvidence::BlockinessOrNeutral(summary) - 1.0, 0.0);
 		ev.stepMean = excess;
 		ev.stepP90 = excess;
 		ev.stepMax = excess;
