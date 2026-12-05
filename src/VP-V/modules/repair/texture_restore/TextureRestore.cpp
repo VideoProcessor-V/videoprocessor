@@ -729,8 +729,9 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		// B7 M-2 / RP-04 / HIGH-NEW-01 (REPAIR #33) / P3-OPPORTUNITY-1b: when P11 cannot serve an uncropped rebased/non-P11 plane,
 		// acquire shared P10 (kP10GrainSplit) whose blocks texture carries (N, e3, e1, e2) with zero duplicate band pass.
-		// Refuses any cropped active-picture plane (kP10GrainSplit VariantKey has no crop axis and LaneSlot P10 is always
-		// uncropped, mirroring TemporalDetailGpu), any upstreamProcessed (deband/pulse) plane, and any non-rebased upstreamModified plane.
+		// E3a: on a cropped active-picture plane it asks the owner for the CROP variant of that picture rect (the lane's P10 is
+		// always uncropped and never fits; CheckFit demands the same rect), so the bars never enter the grain measure.
+		// Refuses any upstreamProcessed (deband/pulse) plane, and any non-rebased upstreamModified plane.
 		// On uncropped 8-bit/12-bit limited-range UNORM planes, reuses Q6-normalised LaneSlot P10 and sets `fromLaneQ6Out = true`
 		// so the caller scales block energies by (cu * GrainSplit::DepthScale(colorDepth))^2 (exact 0% error for R8 and R16).
 		bool TryAcquireP10Blocks(const Params& params, const pl_frame& source, pl_tex luma, int w, int h, double scale, double cu,
@@ -739,8 +740,14 @@ if (p.x < sz.x && p.y < sz.y) {
 			p10Out = nullptr;
 			fromLaneQ6Out = false;
 			int picBounds[4] = {};
+			GrainSplit::Gpu::ActiveRect picRect;
 			if (PictureBounds(params.picture, w, h, picBounds))
-				return false;
+			{
+				picRect.x0 = picBounds[0];
+				picRect.y0 = picBounds[1];
+				picRect.x1 = picBounds[2] + 1;
+				picRect.y1 = picBounds[3] + 1;
+			}
 			if (params.upstreamProcessed || (upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
 				return false;
 			const bool unorm1 = luma != nullptr && luma->params.format != nullptr
@@ -758,17 +765,18 @@ if (p.x < sz.x && p.y < sz.y) {
 
 			auto tryScale = [&](double candScale) -> bool {
 				const int candB = GrainSplit::Gpu::BlockFor(candScale);
-				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth);
+				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth, picRect);
 				VpSkeleton::AcquireResult res = params.memo->Acquire(
 					VpSkeleton::kP10GrainSplit, params.sequence, VpSkeleton::AcquireForm::Gpu, key);
 				if (!res.Ok() || res.gpu.resource == nullptr)
 					return false;
 				const GrainSplit::Gpu::Frame* f = GrainSplit::Gpu::FrameOf(res);
 				bool laneQ6 = false;
-				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence) != GrainSplit::Gpu::FitResult::Fits)
+				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence, picRect) != GrainSplit::Gpu::FitResult::Fits)
 				{
 					if (!(res.source == VpSkeleton::AcquireSource::LaneSlot && q6DepthLayoutOk
-						&& GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, kLaneQ6CodeUnit, 0, params.sequence) == GrainSplit::Gpu::FitResult::Fits))
+						&& GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, kLaneQ6CodeUnit, 0, params.sequence, picRect)
+							== GrainSplit::Gpu::FitResult::Fits))
 						return false;
 					laneQ6 = true;
 				}
@@ -1300,11 +1308,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			if (!useP11 || p11Tex.s4 == nullptr)
 			{
 				memoP11 = VpSkeleton::AcquireResult();
-				// HIGH-NEW-01: mirror TemporalDetailGpu — kP10GrainSplit VariantKey has no crop axis and LaneSlot
-				// P10 is always uncropped (and SourcePlanes lacks P5 letterbox/pillarbox bounds), so skip shared
-				// P10 whenever PictureBounds excludes bars.
-				if (!hasCrop)
-					useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame, p10FromLaneQ6);
+				// E3a: a cropped picture asks for the P10 crop variant of its PictureBounds rect (inside TryAcquireP10Blocks).
+				useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame, p10FromLaneQ6);
 			}
 			const bool memoHasP10Source = params.memo != nullptr && params.sequence != 0u
 				&& (params.memo->LaneBound() || params.memo->HasOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu));

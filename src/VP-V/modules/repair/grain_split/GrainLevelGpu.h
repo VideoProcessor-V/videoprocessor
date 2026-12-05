@@ -36,14 +36,9 @@
 // Declines (visible, OwnerDeclined with the cause): no GPU context, no source facts, an RGB source (no luma plane), the P10
 // variant refused or not fitting, the texture refused / over the reserve, shader or dispatch failed.
 //
-// The module also registers the P10 variant owner's fill in production (it had no production registration: every variant
-// Acquire was a visible NoOwnerFill; this also means TD's P10 variant Acquires are now served). Both registrations go through
-// the skeleton's external demand (SkeletonModule::Query answers whenever the skeleton module is registered, on or off), so nothing
-// is registered before the skeleton module is, and nothing in the Original pathway.
-// MERGE NOTE (15b A1 landed): GrainSplit::Gpu::GrainSplitOwnerModule (GrainSplitVariantOwner.h, registered ahead of this module
-// in HubBootstrap.cpp) is the primary production owner of BOTH kP10GrainSplit and kP10cGrainSplitChroma. In production this
-// module's fallback P10 registration receives AlreadyRegistered (benign: SplitOwnerServedElsewhere() == true, nothing shown, never
-// retried), while standalone GrainLevelModule unit tests continue to register P10 cleanly without requiring a second module.
+// E3a / RE-G3: this module registers ONLY its own kP10gGrainLevel fill. The kP10GrainSplit / kP10cGrainSplitChroma variant owner
+// is GrainSplit::Gpu::GrainSplitOwnerModule's alone (one owner: a second registration would carry the same VariantKey content
+// rules twice). A reader of this module's nested P10 Acquire without that module registered gets the memo's visible NoOwnerFill.
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -392,7 +387,6 @@ if (gv_li == 0u)
 
 		constexpr const char* kDeclinedId = "grain_level_declined";                     // Fallbacks id: a fill declined
 		constexpr const char* kUnregisteredId = "grain_level_unregistered";             // Fallbacks id: no P10g owner fill of ours
-		constexpr const char* kSplitUnregisteredId = "grain_split_owner_unregistered";  // Fallbacks id: the P10 owner refused
 
 		// A registration answer in words (the Fallbacks lines quote it).
 		inline std::string RegistrationText(VpSkeleton::SkeletonMemo::Registration r)
@@ -425,8 +419,7 @@ if (gv_li == 0u)
 		{
 			return DeclineLine(c.declines.load(std::memory_order_relaxed), c.LastDecline(), c.lastDeclined.load(std::memory_order_acquire));
 		}
-		// A missing registration after a source size was seen (`problem` empty = none): `id` is kUnregisteredId (P10g) or
-		// kSplitUnregisteredId (the P10 variant owner).
+		// A missing registration after a source size was seen (`problem` empty = none): `id` is kUnregisteredId (P10g).
 		inline std::string UnregisteredLine(const char* id, const std::string& problem)
 		{
 			if (problem.empty())
@@ -442,9 +435,7 @@ if (gv_li == 0u)
 			return std::string(kFallbackId) + ": grain level runs the single-frame law (temporal grain passes not built yet)";
 		}
 
-		// Registers, through the skeleton found by the hub (tests pass their own demand): the P10 variant owner's fill (registered
-		// initially via RegisterThrough and atomically replaced via ReplaceOwnerFill when the largest observed source luma reserve
-		// grows or a new session re-attaches after full detach; S2-M4) and the P10g fill with a reserve derived from the LARGEST
+		// Registers, through the skeleton found by the hub (tests pass their own demand): the P10g fill with a reserve derived from the LARGEST
 		// source luma size over the live hosts, observed at Entrance; the P10g fill is re-registered only when that size changes
 		// (as EdgeMapModule). A host is forgotten at GpuReleased / Shutdown. Cost per frame: one short lock and a lookup in at most
 		// sixteen entries.
@@ -480,16 +471,14 @@ if (gv_li == 0u)
 			// and each missing registration. Empty when none applies.
 			std::vector<std::string> FallbackLines() const
 			{
-				std::string level, split;
+				std::string level;
 				{
 					std::lock_guard<std::mutex> g(mutex_);
 					level = levelProblem_;
-					split = splitProblem_;
 				}
 				std::vector<std::string> out;
-				const std::string texts[4] = { FallbackLine(counters_->fills.load(std::memory_order_relaxed)),
-					DeclineLineOf(*counters_),
-					UnregisteredLine(kUnregisteredId, level), UnregisteredLine(kSplitUnregisteredId, split) };
+				const std::string texts[3] = { FallbackLine(counters_->fills.load(std::memory_order_relaxed)),
+					DeclineLineOf(*counters_), UnregisteredLine(kUnregisteredId, level) };
 				for (const std::string& t : texts)
 					if (!t.empty())
 						out.push_back(t);
@@ -509,7 +498,6 @@ if (gv_li == 0u)
 						{
 							h.luma = luma;
 							h.bytes = ReserveBytes(luma);
-							h.splitBytes = SplitReserveBytes(luma);
 						}
 						found = true;
 						break;
@@ -521,7 +509,6 @@ if (gv_li == 0u)
 					h.host = host;
 					h.luma = luma;
 					h.bytes = ReserveBytes(luma);
-					h.splitBytes = SplitReserveBytes(luma);
 					hosts_.push_back(h);
 				}
 				return UpdateLocked(demand);
@@ -540,18 +527,10 @@ if (gv_li == 0u)
 				UpdateLocked(demand);
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
-			bool SplitOwnerRegistered() const { return splitRegistered_.load(std::memory_order_acquire); }
-			// The P10 owner was already registered by someone else (15b A1): benign, P10 is served by that registration.
-			bool SplitOwnerServedElsewhere() const { return splitElsewhere_.load(std::memory_order_acquire); }
 			uint64_t RegisteredReserveBytes() const
 			{
 				std::lock_guard<std::mutex> g(mutex_);
 				return registered_.load(std::memory_order_acquire) ? reserve_ : uint64_t(0);
-			}
-			uint64_t SplitRegisteredReserveBytes() const
-			{
-				std::lock_guard<std::mutex> g(mutex_);
-				return splitRegistered_.load(std::memory_order_acquire) ? splitReserve_ : uint64_t(0);
 			}
 			const Counters& Stats() const { return *counters_; }
 		private:
@@ -561,112 +540,35 @@ if (gv_li == 0u)
 				const void* host = nullptr;
 				VpSkeleton::Dims luma;
 				uint64_t bytes = 0;        // ReserveBytes(luma)
-				uint64_t splitBytes = 0;   // SplitReserveBytes(luma)
 			};
 			bool UpdateLocked(Skeleton::IExternalDemand* demand)
 			{
 				uint64_t want = 0;
-				uint64_t wantSplit = 0;
-				VpSkeleton::Dims wantSplitLuma{};
 				for (const HostSize& h : hosts_)
 				{
 					if (h.bytes > want)
 						want = h.bytes;
-					if (h.splitBytes > wantSplit)
-					{
-						wantSplit = h.splitBytes;
-						wantSplitLuma = h.luma;
-					}
 				}
 				const bool ok = registered_.load(std::memory_order_acquire);
-				const bool splitOk = splitRegistered_.load(std::memory_order_acquire);
 				const bool levelDone = (ok && want == reserve_) || want == tried_;
 				if (want == 0)
 				{
-					// No live size: nothing is owed. Reset tried_ and splitTriedReserve_ so a refused size is retried (and shown
-					// again) when it returns (review-cb-p10g-r2 MUST-1); an active registration stays short-circuited on exact
-					// match via ok && want == reserve_ (and splitReserve_ for P10), while splitDetached_ lets a new session at a
-					// different resolution re-baseline P10's ahead-planner reserve cleanly (S2-M4).
+					// No live size: nothing is owed. Reset tried_ so a refused size is retried (and shown again) when it
+					// returns (review-cb-p10g-r2 MUST-1); an active registration stays short-circuited on an exact match.
 					levelProblem_.clear();
 					tried_ = 0;
-					splitTriedReserve_ = 0;
-					if (splitOk)
-					{
-						splitProblem_.clear();
-						splitDetached_ = true;
-					}
 					return ok;
 				}
-				// P10 variant owner ahead-planner reserve tracking (S2-M4):
-				//   - initial registration (!splitTried_): atomic RegisterThrough (preserves AlreadyRegistered for 15b A1);
-				//   - when owned by us (splitOk): atomic ReplaceOwnerFill whenever wantSplit grows above splitReserve_
-				//     (or differs from splitReserve_ on the first size after a full detach), skipping repeated retries of an
-				//     already-refused reserve until the requested size changes or detaches.
-				if (splitOk && wantSplit > 0 && !splitDetached_ && wantSplit <= splitReserve_)
-				{
-					splitProblem_.clear();
-					splitTriedReserve_ = splitReserve_;
-				}
-				else if (splitOk && wantSplit > 0 && splitDetached_ && wantSplit == splitReserve_)
-				{
-					splitProblem_.clear();
-					splitTriedReserve_ = splitReserve_;
-					splitDetached_ = false;
-				}
-				const bool splitNeedInit = !splitTried_ && wantSplit > 0;
-				const bool splitNeedReplace = splitOk && wantSplit > 0
-					&& (wantSplit > splitReserve_ || (splitDetached_ && wantSplit != splitReserve_))
-					&& wantSplit != splitTriedReserve_;
-				const bool splitNeedWork = splitNeedInit || splitNeedReplace;
-				if (levelDone && !splitNeedWork)
+				if (levelDone)
 					return ok;
 				if (demand == nullptr)
 					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
 				{
 					// No skeleton yet: retried at the next Entrance, shown meanwhile (a size has been seen).
-					if (!levelDone)
-						levelProblem_ = "no skeleton to register with (the skeleton module is not registered yet); retried at the next frame";
-					if (splitNeedWork && levelDone)
-						splitProblem_ = "no skeleton to register with (the skeleton module is not registered yet); retried at the next frame";
+					levelProblem_ = "no skeleton to register with (the skeleton module is not registered yet); retried at the next frame";
 					return ok;
 				}
-				if (splitNeedInit)
-				{
-					splitTried_ = true;   // initial P10 owner registration: an initial refusal / AlreadyRegistered is not retried
-					using R = VpSkeleton::SkeletonMemo::Registration;
-					const R rs = splitOwner_.RegisterThrough(*demand, static_cast<int>(wantSplitLuma.width), static_cast<int>(wantSplitLuma.height));
-					const bool reg = rs == R::Registered;
-					splitReserve_ = reg ? wantSplit : uint64_t(0);
-					splitTriedReserve_ = reg ? wantSplit : uint64_t(0);
-					splitDetached_ = false;
-					splitRegistered_.store(reg, std::memory_order_release);
-					splitElsewhere_.store(rs == R::AlreadyRegistered, std::memory_order_release);   // benign: see MERGE NOTE
-					splitProblem_ = reg || rs == R::AlreadyRegistered ? std::string()
-						: "P10 variant owner " + RegistrationText(rs) + " (P10 variant Acquires stay NoOwnerFill; not retried)";
-				}
-				else if (splitNeedReplace)
-				{
-					// S2-M4: atomic ReplaceOwnerFill keeps the ahead-planner reserve tracking the largest observed luma
-					// with zero unregistered gap. A failed replace preserves the active registration and reports visibly.
-					splitTriedReserve_ = wantSplit;
-					using R = VpSkeleton::SkeletonMemo::Registration;
-					const R rs = demand->ReplaceOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu, kOwnerUnit,
-						splitOwner_.MakeOwnerFill(static_cast<int>(wantSplitLuma.width), static_cast<int>(wantSplitLuma.height)));
-					if (rs == R::Replaced || rs == R::Registered)
-					{
-						splitReserve_ = wantSplit;
-						splitDetached_ = false;
-						splitProblem_.clear();
-					}
-					else
-					{
-						splitProblem_ = "P10 variant owner " + RegistrationText(rs)
-							+ " (reserve " + std::to_string(wantSplit) + " B; retried at the next size change)";
-					}
-				}
-				if (levelDone)
-					return ok;
 				tried_ = want;   // a refused registration is retried at the next size change, not every frame
 				using R = VpSkeleton::SkeletonMemo::Registration;
 				if (ok)
@@ -693,19 +595,11 @@ if (gv_li == 0u)
 			}
 			mutable std::mutex mutex_;
 			std::vector<HostSize> hosts_;
-			Gpu::VariantOwner splitOwner_;   // the P10 variant owner (outlives its registration: the module lives for the process)
 			std::shared_ptr<Counters> counters_;
 			uint64_t reserve_ = 0;
 			uint64_t tried_ = 0;
-			uint64_t splitReserve_ = 0;        // ahead-planner reserveBytes of our registered kP10GrainSplit fill
-			uint64_t splitTriedReserve_ = 0;   // last kP10GrainSplit reserve attempted (avoids per-frame retry on refused replace)
-			bool splitTried_ = false;
-			bool splitDetached_ = false;       // set when all hosts detach (want == 0) so the next session can re-baseline splitReserve_
 			std::string levelProblem_;   // the P10g registration's missing state in words (empty = none); guarded by mutex_
-			std::string splitProblem_;   // the P10 owner's refusal in words (empty = registered or served elsewhere); guarded by mutex_
 			std::atomic<bool> registered_{ false };
-			std::atomic<bool> splitRegistered_{ false };
-			std::atomic<bool> splitElsewhere_{ false };
 		};
 
 		// Start-up only (HubBootstrap), after the skeleton module and the P13 source planes; idempotent.

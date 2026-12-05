@@ -52,6 +52,31 @@ namespace GrainSplit
 		// Scratch-arena scope of one Compute (one render stage = one scope; GpuAllocator.h).
 		constexpr uint16_t kArenaScope = 0x0201;
 
+		// The active picture rect a split was computed under, in the plane's own pixels ([x0, x1) x [y0, y1)). All zero =
+		// the full plane. E3a: the rect is part of what a Frame IS, so two splits of one plane under one (size, scale, depth)
+		// key but different rects can never be mistaken for each other (CheckFit compares it).
+		struct ActiveRect
+		{
+			int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+		};
+
+		// Zeros, or exactly (0, 0, w, h): the full plane. A rect with a non-positive side is also no crop.
+		inline bool IsFull(const ActiveRect& r, int w, int h)
+		{
+			if (r.x1 <= r.x0 || r.y1 <= r.y0)
+				return true;
+			return r.x0 <= 0 && r.y0 <= 0 && r.x1 >= w && r.y1 >= h;
+		}
+
+		inline bool SameRect(const ActiveRect& a, const ActiveRect& b, int w, int h)
+		{
+			const bool af = IsFull(a, w, h);
+			const bool bf = IsFull(b, w, h);
+			if (af || bf)
+				return af && bf;
+			return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
+		}
+
 		// The product of one frame of one plane (valid until the next Compute of the same Splitter).
 		// Owner rule (2026-10-31): ONE producer, many readers. The host computes it once, early, on the decoded source
 		// (its active picture), publishes it as the shared `grain.split` product (RegionEvidence::GrainProduct::gpu, read through GrainView), and every repair
@@ -72,6 +97,7 @@ namespace GrainSplit
 			pl_tex splitB = nullptr;   // Compact only (texture B)
 			uint64_t seq = 0;          // the source frame it was computed for (Options::seq)
 			uint32_t version = 0;      // GrainSplit::kUnitVersion of the unit that made it (0 = not made by a Splitter)
+			ActiveRect active;         // the active rect it was computed under (zeros = full plane; every producer stamps it)
 			pl_tex low = nullptr;      // optional half-res (Gb, G6) in codes (stamped only when Options::keepLow || Options::targets.low)
 		};
 
@@ -84,9 +110,10 @@ namespace GrainSplit
 		// Whether a published product fits a reader's plane: same unit version, the expected source frame (kAnySeq = the
 		// reader does not know it), size, block, scale, code unit and component. Else the reader falls back visibly (a
 		// product of another bit depth, chroma channel, frame or unit version is never accepted silently):
-		// Missing = nothing usable, Stale = another frame or version, WrongSize = another geometry/unit/component.
+		// Missing = nothing usable, Stale = another frame or version, WrongSize = another geometry/unit/component/active
+		// rect (E3a: `expectedRect` defaults to the full plane, so a cropped split never fits a full-plane reader or back).
 		inline FitResult CheckFit(const Frame* f, int w, int h, int B, double scale, double codeUnit, int component,
-			uint64_t expectedSeq = kAnySeq)
+			uint64_t expectedSeq = kAnySeq, const ActiveRect& expectedRect = ActiveRect{})
 		{
 			if (!f || !f->split || !f->blocks || (f->storage == GrainSplit::Storage::Compact && !f->splitB))
 				return FitResult::Missing;
@@ -94,13 +121,15 @@ namespace GrainSplit
 				return FitResult::Stale;
 			if (f->w != w || f->h != h || f->B != B || f->scale != scale || f->codeUnit != codeUnit || f->component != component)
 				return FitResult::WrongSize;
+			if (!SameRect(f->active, expectedRect, w, h))
+				return FitResult::WrongSize;
 			return FitResult::Fits;
 		}
 
 		inline bool Fits(const Frame* f, int w, int h, int B, double scale, double codeUnit, int component,
-			uint64_t expectedSeq = kAnySeq)
+			uint64_t expectedSeq = kAnySeq, const ActiveRect& expectedRect = ActiveRect{})
 		{
-			return CheckFit(f, w, h, B, scale, codeUnit, component, expectedSeq) == FitResult::Fits;
+			return CheckFit(f, w, h, B, scale, codeUnit, component, expectedSeq, expectedRect) == FitResult::Fits;
 		}
 
 		// The storage a Compute really uses. Compact is refused (Full instead, visibly) when it would be wrong:
