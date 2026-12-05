@@ -199,6 +199,7 @@ namespace VpMotion
 			int motionAheadFrames = 0;          // the motion_ahead_frames setting
 			bool generalRateFixes = true;       // the general_rate_fixes setting
 			bool dejudderPresent = false;       // the de-judder's matcher exists
+			bool vectorDemand = true;           // MOA-9: the vector_demand setting; false = no producer, whatever the de-judder holds
 			bool dejudderEstimating = false;    // its reason is Active / NoNextFrame / NextFrameDiffers
 			// SK-MV: the de-judder can engage on this source (DejudderPolicy::CanEngage: also UnknownRates / PlaneFormat). Set by the host's
 			// hook block (one line, with the Z3 turn); until then false, and dejudderEstimating alone keeps the engine warm for the three

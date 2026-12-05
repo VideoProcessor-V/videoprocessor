@@ -195,6 +195,7 @@ namespace VpMotion
 		motionOpticalFlow = in.opticalFlow;
 		motionLowLatency = life.lowLatency;
 		life.dejudderPresent = in.dejudderPresent;
+		life.vectorDemandOn = in.vectorDemand;   // MOA-9
 		const ProducerSnapshot producerSnap = SnapshotProducer(motionProducer, /*readError=*/true);
 		life.producerExists = producerSnap.exists;
 		life.producerRunning = producerSnap.running;
@@ -393,6 +394,7 @@ namespace VpMotion
 		depth.sourceHz = in.sourceHz;
 		depth.vectorLowLatencyAllowed = vectorDemand.lowLatencyAllowed;
 		depth.vectorProducer = vectorDemand.producer;
+		depth.vectorDemandOn = in.vectorDemand;   // MOA-9
 		depth.dejudderEstimating = in.dejudderEstimating;
 		// SK-MV: the standing demand while the de-judder is enabled AND eligible (DejudderPolicy::CanEngage). The estimating reasons
 		// (Active / NoNextFrame / NextFrameDiffers) are already a consumer through dejudderEstimating; this widens it to the reasons
