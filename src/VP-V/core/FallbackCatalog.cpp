@@ -985,6 +985,26 @@ namespace FallbackCatalog
 		return engaged ? Engaged("DV deband", reason.empty() ? std::string("off (fallback)") : reason) : Released("DV deband");
 	}
 
+	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
+		bool optionNativeOff, bool gpuFailed)
+	{
+		if (!notApplied)
+			return Released("source range override");
+		const char* const name = encoding == VideoFrameEncoding::R210 ? "r210"
+			: encoding == VideoFrameEncoding::R10b ? "R10b"
+			: encoding == VideoFrameEncoding::R10l ? "R10l"
+			: encoding == VideoFrameEncoding::R12B ? "R12B"
+			: encoding == VideoFrameEncoding::R12L ? "R12L"
+			: encoding == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "BGRA";
+		std::string reason = "source_range " + setting + " is not applied: " + name +
+			" is converted on the CPU to 10-bit 4:2:0 with the format's own range";
+		if (optionNativeOff)
+			reason += "; turn native_rgb_ingest on to apply it";
+		else if (gpuFailed)
+			reason += "; the GPU unpack failed this session";
+		return Engaged("source range override", reason);
+	}
+
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
@@ -1076,6 +1096,7 @@ namespace FallbackCatalog
 			"skeleton_vram_known",
 			"skeleton_vram_users",
 			"source geometry detect",
+			"source range override",
 			"source resolution held",
 			"source resolution look-ahead",
 			"source_stats_walk",

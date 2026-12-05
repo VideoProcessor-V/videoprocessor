@@ -52,6 +52,10 @@ void VpvHostAccess::ImplState::CaptureApplySettings()
 		ReleaseFallback("Dolby Vision GPU unpack");
 	}
 
+	// The source range row follows the frames (FinishUploadedImageRepr); the Original pathway and auto never carry it.
+	if (original || vpvSettings.sourceRange == "auto")
+		ReleaseFallback("source range override");
+
 	dvUnpack.Tunnel().ApplySettings(!original && vpvSettings.dvTunnelFixes, formatterMutex);
 	const bool dvFidelityScope = !original && vpvSettings.dvDisplayMapping != "original";
 	dvUnpack.Tunnel().ApplyFidelity(dvFidelityScope && vpvSettings.dvFidelity.Any());

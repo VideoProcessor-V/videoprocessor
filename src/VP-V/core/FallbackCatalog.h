@@ -2,6 +2,7 @@
 
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
+#include <VideoFrameEncoding.h>
 
 #include <cmath>
 #include <cstdint>
@@ -297,6 +298,11 @@ namespace FallbackCatalog
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail = std::string());
 	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());
+
+	// ---- input.capture: source_range full / limited not applied to an RGB format converted on the CPU ------------------
+	// setting: the source_range value; optionNativeOff: native_rgb_ingest is off; gpuFailed: the GPU unpack failed this session.
+	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
+		bool optionNativeOff = false, bool gpuFailed = false);
 
 	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
 	std::vector<std::string> AllIds();
