@@ -1191,6 +1191,34 @@ namespace Vpv
 			return text;
 		}
 
+		// H3: one control per key. The staged host builds every renderer-profile row (hidden, "managed") that a VP-V
+		// card then builds again as its own switch, text row or number row. Before a card builds its control, the
+		// staged row of the same key leaves the dialog: its widgets move to a parentless holder (the staged build's
+		// own callbacks keep valid pointers; the holder dies with the dialog) so exactly one widget carries the key.
+		void DetachStagedDuplicate(const std::shared_ptr<State>& state, const QString& key)
+		{
+			QWidget* const root = state->host.upstreamRoot;
+			if (!root) return;
+			for (QWidget* field : RowFields(root, key, &state->upstreamIndex))
+			{
+				if (!field || !field->parentWidget()) continue;
+				auto* form = qobject_cast<QFormLayout*>(field->parentWidget()->layout());
+				if (!form) continue;
+				int row = -1;
+				QFormLayout::ItemRole role = QFormLayout::LabelRole;
+				form->getWidgetPosition(field, &row, &role);
+				if (row < 0) continue;
+				const QFormLayout::TakeRowResult taken = form->takeRow(row);
+				QWidget* label = taken.labelItem ? taken.labelItem->widget() : nullptr;
+				delete taken.labelItem;
+				delete taken.fieldItem;
+				auto* holder = new QWidget;
+				QObject::connect(root, &QObject::destroyed, holder, &QObject::deleteLater);
+				field->setParent(holder);
+				if (label) label->setParent(holder);
+			}
+		}
+
 		// Schema-coverage alias for VP-V-only renderer-profile controls (Rule 32):
 		// these live solely on the VP-V master page ("vpv.<unit>.<key>") with no duplicate
 		// Bill-page widget. Attach a non-widget QObject alias named "config.vprenderer.<key>"
@@ -1199,6 +1227,8 @@ namespace Vpv
 		void AttachCoverageAlias(const std::shared_ptr<State>& state, QWidget* control, const QString& key)
 		{
 			if (!control) return;
+			// H3: the card control is the key's one control; the Original pathway disables it (applyOrigOnly).
+			if (IsVpvOnlyKey(key)) control->setProperty("vpvOrigKey", key);
 			const QString aliasName = state->host.upstreamControlName
 				? state->host.upstreamControlName(key)
 				: (QStringLiteral("config.vprenderer.") + key);
@@ -1577,6 +1607,12 @@ namespace Vpv
 				// Q2-B3 / C2 H-3 (scaling.output / scaling.route_4k): sharp-branch anti-ringing for the hybrid upscaler.
 				{ "upscale_sharp_antiring", "Sharp branch anti-ringing", 0.0, 1.0, 2, 0.05, 0.5, nullptr,
 					"Default 0.5: anti-ringing strength for the sharp hybrid upscaler branch (0 = off, 1 = full clamp; active when grain-aware upscale or 4K route pre-render upscale is on)." },
+				// Hunt 2 (2026-10-17): the subtitle detection keys every profile reads; runtime defaults 250 ms / 20 px.
+				{ "subtitle_hold_ms", "Subtitle detection hold", 0.0, 1000.0, 0, 10.0, 250.0, " ms",
+					"Default 250: how long a detected subtitle box is kept after detection loses it (0-1000 ms), "
+					"so a flicker in detection does not drop the box for a frame or two." },
+				{ "subtitle_near_bar_px", "Subtitle near-bar distance", 0.0, 200.0, 0, 1.0, 20.0, " source pixels",
+					"Default 20: how close to the black bar subtitle text must be to count as a bar subtitle (0-200 source pixels)." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;
@@ -2109,6 +2145,7 @@ namespace Vpv
 					placedToggles.insert(t->key);
 					// Owner: retirement candidates only on the Proposed retirement tab.
 					if (table.FindRetirement(t->key, "vprenderer")) break;
+					DetachStagedDuplicate(state, id);
 					AddToggleRow(state, unitId, *t, card.Form());
 					AddFieldNote(state, card.body->findChild<QComboBox*>(ObjectName(unitId + QLatin1Char('.') + Q(t->key))), Q(t->key), itemLock(t->key));
 					break;
@@ -2142,6 +2179,7 @@ namespace Vpv
 				{
 					const TextRowSpec* textSpec = FindTextRow(item.id);
 					if (!textSpec) { state->missing << QStringLiteral("text %1 (%2)").arg(id, unitId); break; }
+					DetachStagedDuplicate(state, id);
 					QWidget* rowField = AddTextRow(state, unitId, *textSpec, card.Form());
 					AddFieldNote(state, rowField, id, itemLock(item.id));
 					lock->keys << id;
@@ -2151,6 +2189,7 @@ namespace Vpv
 				{
 					const NumberRowSpec* numSpec = FindNumberRow(item.id);
 					if (!numSpec) { state->missing << QStringLiteral("number %1 (%2)").arg(id, unitId); break; }
+					DetachStagedDuplicate(state, id);
 					QWidget* rowField = AddNumberRow(state, unitId, *numSpec, card.Form());
 					AddFieldNote(state, rowField, id, itemLock(item.id));
 					lock->keys << id;
@@ -3368,7 +3407,6 @@ namespace Vpv
 		{
 			QStringList keys = state->hidden;
 			for (const std::string& key : ManagedKeys(TierTable())) keys << QString::fromStdString(key);
-			keys << QStringLiteral("upscale_sharp_antiring");
 			const std::pair<QWidget*, const WidgetNameIndex*> targets[] = {
 				{ state->host.upstreamRoot, upstreamIdx },
 				{ state->root, rootIdx },
@@ -4236,15 +4274,16 @@ namespace Vpv
 				localIdx.Rebuild(root);
 				index = &localIdx;
 			}
-			// W23-REG-H5 / W23-C2-S5-M1: include upscale_sharp_antiring AND order Original-only restore BEFORE
-			// managed-apply when switching Original -> VP-V (and managed-restore BEFORE Original-only disable
-			// when switching VP-V -> Original), skipping tier-owned InKeyHome controls.
+			// W23-REG-H5 / W23-C2-S5-M1: order Original-only restore BEFORE managed-apply when switching
+			// Original -> VP-V (and managed-restore BEFORE Original-only disable when switching VP-V -> Original),
+			// skipping tier-owned InKeyHome controls. H3: the VP-V card controls (switch, text and number rows)
+			// carry vpvOrigKey themselves: each VP-V key has one control, so the card control gets the tooltip.
 			const QString origPrefix = QStringLiteral("Disabled on the Original pathway (VP-V addition; overridden at runtime).");
 			auto applyOrigOnly = [&](bool restore)
 			{
 				for (QWidget* w : root->findChildren<QWidget*>())
 				{
-					if (!w || w->objectName().startsWith(QStringLiteral("vpv.")) || InKeyHome(w)) continue;
+					if (!w || InKeyHome(w)) continue;
 					const QVariant kProp = w->property("vpvOrigKey");
 					if (!kProp.isValid()) continue;
 					const bool origDis = w->property("vpvOrigDisabled").toBool();
@@ -4267,7 +4306,6 @@ namespace Vpv
 			};
 			if (vpvOn) applyOrigOnly(true);
 			std::set<std::string> keys = ManagedKeys(TierTable());
-			keys.insert("upscale_sharp_antiring");
 			for (const std::string& key : keys)
 			{
 				const QString name = host.upstreamControlName(QString::fromStdString(key));
@@ -4553,6 +4591,25 @@ namespace Vpv
 		profileLabel->setToolTip(QStringLiteral("One renderer profile for both pages: choosing it here selects it in VP Renderer > Rendering, and the other way round."));
 		strip->addWidget(profileLabel);
 		strip->addWidget(profile, 1);
+		if (host.useProfileLive)
+		{
+			// Live switch (#4): the profile picker's own "Use in VP" button; it selects the shown profile in the running VP.
+			auto* liveToggle = new QPushButton(QStringLiteral("Use in VP"));
+			liveToggle->setObjectName(ObjectName(QStringLiteral("profile.live_toggle")));
+			liveToggle->setAccessibleDescription(QStringLiteral(
+				"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
+			liveToggle->setToolTip(QStringLiteral(
+				"Takes effect in VideoProcessor at once and is remembered when VP restarts. Needs a running target."));
+			strip->addWidget(liveToggle);
+			QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [state, host]()
+			{
+				if (host.useProfileLive) host.useProfileLive(state->profile);
+			});
+			state->refreshers.push_back([liveToggle, host](const std::shared_ptr<State>&)
+			{
+				liveToggle->setEnabled(host.liveTargetAvailable ? host.liveTargetAvailable() : true);
+			});
+		}
 		auto* devToggle = new QCheckBox(QStringLiteral("Show developer tools"));
 		devToggle->setObjectName(ObjectName(QStringLiteral("developer.toggle")));
 		devToggle->setChecked(false);
@@ -5274,8 +5331,6 @@ namespace Vpv
 				for (const Preset& p : u.presets)
 					for (const KeyValue& kv : p.set)
 						keys.erase(kv.key);
-			// W23-CFG-M2: upscale_sharp_antiring has its authoritative spinbox on VP-V > Scaling > Advanced.
-			keys.insert("upscale_sharp_antiring");
 			return keys;
 		}();
 		const bool vpvOn = !ConfigOriginalPathwayOn(

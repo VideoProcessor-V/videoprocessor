@@ -9,6 +9,8 @@
 #include <ConfigEditorCore.h>
 #include <ConfigFile.h>
 #include <VP-V/core/lib/RefreshKey.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
+#include <VP-V/modules/control/config/editor/RetiredChoiceMigration.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
 
 #include <QDir>
@@ -165,6 +167,36 @@ namespace Vpv
 		}
 		return migrated;
 	}
+
+	bool MigrateRetiredChoices(ConfigEditorCore::ConfigDocument& document, std::vector<std::string>& notes)
+	{
+		bool migrated = false;
+		for (const auto& section : document.SectionNames())
+		{
+			const std::string normSection = ConfigFile::NormalizeName(section);
+			if (normSection != "vprenderer" && normSection.compare(0, 11, "vprenderer.") != 0)
+				continue;
+			for (const auto& setting : document.SectionSettings(section))
+			{
+				const std::string key = ConfigFile::NormalizeName(setting.first);
+				const RetiredChoice::Migration* retired = RetiredChoice::Find(key, setting.second);
+				if (retired == nullptr)
+					continue;
+				document.SetKnown(section, key.c_str(), retired->newValue);
+				notes.push_back(RetiredChoice::Note(section, *retired));
+				migrated = true;
+			}
+		}
+		return migrated;
+	}
+
+	std::string RetiredChoiceStatusText(const std::vector<std::string>& notes)
+	{
+		std::string text = "Retired choices were replaced by their defaults (saving Config rewrites the file, with a backup): ";
+		for (size_t i = 0; i < notes.size(); ++i)
+			text += (i ? "; " : "") + notes[i];
+		return text;
+	}
 }
 
 void VpvConfigEditorAccess::MigrateRefreshKeys(ConfigEditorWindow& win)
@@ -310,6 +342,12 @@ void VpvConfigEditorAccess::MigrateProfileValueNormalisations(ConfigEditorWindow
 			win.document_->RemoveKnown(section.toStdString(), key);
 			migrated = true;
 		}
+	std::vector<std::string> retiredNotes;
+	if (Vpv::MigrateRetiredChoices(*win.document_, retiredNotes))
+	{
+		migrated = true;
+		win.setStatus(QString::fromStdString(Vpv::RetiredChoiceStatusText(retiredNotes)));
+	}
 	if (!Vpv::MigrateSharpResidualStabilise(*win.document_) && !migrated) return;
 	win.dirty_ = true;
 	win.hasPendingMigrations_ = true;

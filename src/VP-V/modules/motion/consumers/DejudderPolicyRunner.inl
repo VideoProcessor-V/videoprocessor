@@ -198,7 +198,6 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 				DV::Facts vf;
 				vf.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::OutputDither);
 				vf.patch = SigmaDeltaVectorsSupported();
-				vf.ownSetting = vpvSettings.ditherVectorsOwn;
 				vf.motionCompensation = cf.configured;
 				vf.served = false;
 				tracker.Note(DV::Choose(vf), false, nowMs);
@@ -217,7 +216,6 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	VpMotion::VectorEngine::UpdateFacts vectorFacts;
 	vectorFacts.vectorDemandSetting = vpvSettings.vectorDemand;
 	vectorFacts.sigmaDeltaRanLast = sigmaDeltaRanLast;
-	vectorFacts.ditherVectorsOwn = vpvSettings.ditherVectorsOwn;
 	vectorFacts.opticalFlow = vpvSettings.opticalFlow;
 	// Batch B (plan-motion-engine-switch.md): the engine is ONE switch (vector_demand); any registered want is served, there is no
 	// starter. The wants are previous-frame state (VectorDemandInput).

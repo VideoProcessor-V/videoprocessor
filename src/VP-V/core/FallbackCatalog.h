@@ -57,6 +57,10 @@ namespace FallbackCatalog
 	// ---- input.source_analysis: source_geometry_detect named unknown entries (SID r2) -----------
 	Decision GeometryDetectUnknown(const std::string& unknownIds);
 
+	// ---- control.config: a saved choice that was removed runs as its default (D11, RetiredChoiceNotice.h) -----------
+	// `sessionText` = RetiredChoice::SessionText(): empty releases the entry.
+	Decision RetiredSettingValues(const std::string& sessionText);
+
 	// ---- output.dither: dither need (dither_need = auto) ----------------------------------------
 	Decision DitherNeed(bool requested, const std::string& missing);
 	Decision DitherNeedInactive(bool requested, const std::string& reason);

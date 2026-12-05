@@ -8,6 +8,7 @@
 // Render thread (renderMutex held; Initialize and ApplyProfileSettingsLiveLocked), as before.
 #pragma once
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
@@ -1017,6 +1018,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.SyncFallback(FallbackCatalog::SaturationReplaced(
         h.vpvSettings.saturationReplaced && !saturationGivenBack,
         h.vpvSettings.saturationConfigured));
+    h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));   // D11: a removed saved choice runs as its default
     h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(
         h.vpvSettings.ambientAdaptReplaced &&
         !AppearanceStage::AmbientAdaptGivenBack(

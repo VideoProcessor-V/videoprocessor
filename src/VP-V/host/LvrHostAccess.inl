@@ -260,7 +260,7 @@ int VpvHostAccess::ImplState::UpdateRenderAheadGate(
 		maxExtras,
 		vpvSettings.renderAheadUtilisation,
 		vpOwnedSwapchain != nullptr,
-		vpvSettings.ditherVectorsOwn && DitherVectorsSupported(),
+		false,   // D11: the sigma-delta no longer searches for itself by choice (dither_vectors own was removed)
 		dejudderExtras.dejudderExtraStats.ditherMsOwn,
 		dejudderExtras.dejudderExtraStats.ditherMsExternal);
 }

@@ -14,8 +14,8 @@ module README (the doc-70 `## Settings` tables, template: docs/settings/README.m
   2. a documented key that sits on a card carries that card's placement text:
          VP-V > <Unit> > <Main|Advanced> > <card title>
      (the Proposed retirement tab has no sub-page: VP-V > Proposed retirement > <card title>).
-     Text after the canonical placement ("; ...", " (...)") is allowed: it names a second,
-     Bill-owned place for a managed duplicate;
+     Only a note in parentheses may follow the canonical placement (" (toggle)"); a second place
+     ("; ...") is an error, and so is any text naming a Bill page (one control per VP-V key, H3);
   3. a key on a card of unit U is owned by a module of unit U (the owner row is in that module's
      README); Proposed retirement cards are exempt (a retired key keeps its unit's owner);
   4. every key on a Motion card that code accepts has exactly one owner row (doc-70) in a motion
@@ -209,8 +209,17 @@ def build_table(root, known_keys):
     return cards, placement, section_card, errors
 
 
+# Bill's page and section titles: a VP-V key's placement never names one (H3: the VP-V card is its one place).
+BILL_PAGE_NAMES = ("Tone Mapping", "Profile details", "Rendering page", "Processing page")
+
+
 def allowed(cell, canonical):
-    return cell == canonical or cell.startswith((canonical + " (", canonical + ";"))
+    if cell == canonical:
+        return True
+    if not cell.startswith(canonical + " ("):
+        return False
+    note = cell[len(canonical):]
+    return ";" not in note and not any(name in note for name in BILL_PAGE_NAMES)
 
 
 def cell_split(line):

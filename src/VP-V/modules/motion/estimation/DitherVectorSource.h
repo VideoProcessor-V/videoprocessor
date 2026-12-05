@@ -112,7 +112,7 @@ namespace DitherVectors
 	{
 		bool slotRuns = false;             // the sigma-delta runs (output.dither slot, DitherSlot::VectorsWanted's first term)
 		bool patch = false;                // VPVEC can be bound (SigmaDeltaVectors::Supported)
-		bool ownSetting = false;           // dither_vectors own
+		bool ownSetting = false;           // dither_vectors own (the choice was removed, D11: config never sets it; the decision input stays)
 		bool motionCompensation = false;   // the CONFIGURED motion_compensation >= 0.5 (rule default 1, owner 2026-11-11 22:39)
 		bool served = false;               // VectorDemand::Serves(Consumer::SigmaDelta)
 		bool engineStateOff = false;       // IVectorEngine::State().state == MotionEngineState::Off (W2-C1)

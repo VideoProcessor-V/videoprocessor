@@ -61,6 +61,10 @@ struct VpvConfigEditorAccess
 		const QListWidgetItem* item, QString& group, QString& name, bool& enabled, QString& label);
 	static QPushButton* AddLiveToggle(ConfigEditorWindow& win, QListWidget* list, const QString& sectionPrefix);
 	static void RefreshLiveToggles(ConfigEditorWindow& win);
+	// The VP-V dialog's own profile picker (vpv.cfg profiles): select `section` of `sectionPrefix` in the running VP,
+	// and whether a target is available to do it.
+	static void UseProfileLive(ConfigEditorWindow& win, const QString& sectionPrefix, const QString& section);
+	static bool LiveTargetAvailable(const ConfigEditorWindow& win);
 
 	// Relocated remote-apply and shortcut helpers (defined in VpvRemoteApply.cpp / VpvShortcutValidation.cpp).
 	static void SetRemoteApplyBusy(ConfigEditorWindow& win, bool busy);

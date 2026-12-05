@@ -18,7 +18,7 @@ Keep below-black and above-white codes through every conversion (owner rule: bot
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `extended_range_more_cases` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` | VP-V > Proposed retirement > Proven fixes (all on by default); built beside Bill's Processing rows; moved to Proven fixes | n/a (VP-only) | fix under test, proposed for retirement (group A); `off` = the Stage 10 eligibility; the Original pathway sets it `off` | same on all (not tiered) |
+| `extended_range_more_cases` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` | VP-V > Proposed retirement > Proven fixes (all on by default) | n/a (VP-only) | fix under test, proposed for retirement (group A); `off` = the Stage 10 eligibility; the Original pathway sets it `off` | same on all (not tiered) |
 
 ## Fallbacks
 

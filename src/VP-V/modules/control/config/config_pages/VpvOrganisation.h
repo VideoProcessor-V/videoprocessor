@@ -84,6 +84,10 @@ namespace Vpv
 				{ K::Toggle, "source_range" }, { K::Toggle, "intent_content" } } },
 			{ "input", "plumbing", "Capture plumbing (expert)", "When each captured frame is copied to the GPU. Normal viewing never needs it.", true, false, {
 				{ K::Toggle, "capture_upload" } } },
+			{ "input", "subtitles", "Subtitle detection",
+				"How long a detected subtitle box is kept, and how near a black bar its text must be to count as a bar subtitle.",
+				true, false, {
+				{ K::Number, "subtitle_hold_ms" }, { K::Number, "subtitle_near_bar_px" } } },
 			{ "input", "content_tuning", "Content labels: tuning", "How long a label (film, video, sports) is held before it may change.", true, false, {
 				{ K::Row, "intent_content_hold_seconds" } },
 				{ L::Feature, "Content labels", "intent_content", nullptr, "off", "off" } },
@@ -291,7 +295,7 @@ namespace Vpv
 				{ L::Defaults, "the proven-fixes setting (all on)", nullptr, nullptr, nullptr, "on" } },
 			{ "retirement", "experiments", "Experiments that lost, and superseded switches",
 				"Each still works as before until you decide.", false, true, {
-				{ K::Row, "optical_flow_cost_trust" }, { K::Row, "interpolation_grain" }, { K::Row, "dejudder_source_warp_filter" },
+				{ K::Row, "optical_flow_cost_trust" }, { K::Row, "dejudder_source_warp_filter" },
 				{ K::Row, "nls_sampling" }, { K::Row, "deband_grain" },
 				{ K::Section, "dejudderExperiments" } } },
 		};

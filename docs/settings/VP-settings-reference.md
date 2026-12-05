@@ -242,7 +242,7 @@ areas meet. Change one only to reproduce a bug report.
 | `interpolation_fill_gaps` | **Hiccup repair.** When a stream loses up to about 1/6 s of frames, the missing frames are filled from the frames either side. | Streams drop frames. A filled gap reads as smooth; a repeated frame reads as a stutter. | on | low, only on a gap |
 | `interpolation` | VP's own frame interpolation for video sources, from the motion vectors. *Auto* = only where the rate does not divide the display (50p on 60 Hz). | It is HDR-safe, unlike frame blending. | off | medium |
 | `interpolation_fallback` | Where motion is not trusted: *hold* the nearest frame (never a double image) or *blend*. | hold keeps the picture clean. | hold | none |
-| `interpolation_grain` | An interpolated picture keeps the grain of the nearer frame, rather than averaging two grains away. | Faithful grain. | preserve | none |
+| `interpolation_grain` | An interpolated picture keeps the grain of the nearer frame, rather than averaging two grains away. Only `preserve` remains; a saved `blend` migrates to it with a one-time notice (D11). | Faithful grain. | preserve | none |
 | `source_class` | Which sources count as film (de-judder) and which as video (interpolation): the fixed-rate rule or the measured one. | Odd rates need the measured rule. | legacy (fixed rates) | none |
 | `render_ahead` | The de-judder's in-between pictures are queued straight after their frame, so the next frame starts rendering at once. | It gives a slow GPU more time per frame. It runs only inside the delay budget, and is listed under "Fallbacks engaged" when it cannot fit. | off (under test) | none (more latency) |
 | `render_ahead_queue_credit` | Shortens the input queue by render-ahead's lead, so the total delay stays the same. | Lip sync. | off (under test) | none |
@@ -424,7 +424,7 @@ CNTR change. Not yet implemented.
 | `occlusion_mask` | Tells the sigma-delta where new picture appears, so it does not carry a residual into it. | No smears at edges of moving objects. | off | low |
 | `repeat_render_reuse` | Draft (WP-24): a captured repeat (24p in 30, 30p in 60) is drawn from the first present's cached picture with only the output stage; anything that changes the picture refuses it (Ctrl+I, Fallbacks engaged). Off in the Original pathway and with output.presentation off. | Saves GPU time on repeats; the picture stays the same (the dither keeps moving). | off | low |
 | `dither_grain_tolerance_scale` | The sigma-delta's motion match tolerates grain this many times more. | Keeps the 10-bit averaging alive on grain. | 3 | none |
-| `dither_vectors` | The dither takes the de-judder's motion on in-between pictures (auto) or always searches itself (own). | Saves about 1 ms per in-between. | auto | saves time |
+| `dither_vectors` | The dither takes the de-judder's motion on in-between pictures (auto). Only `auto` remains; a saved `own` migrates to it with a one-time notice (D11). | Saves about 1 ms per in-between. | auto | saves time |
 | Calibration LUT (Color / Output page) | The projector calibration LUT. | By default libplacebo applies it before VP's output hooks; `calibration_lut_stage vp` (Pipeline, expert) moves it to VP's last step. A LUT file edited in place is reloaded automatically; planned `calibration_lut_reload` (`auto` or `apply`: reload only on a Config Apply, as upstream does) makes that a choice. | | low |
 | `render_ahead` and its companions | See 3.3. | | off | |
 
@@ -551,7 +551,7 @@ Retire each after one clean chain gate with it on.
 - `optical_flow_cost_trust`: no measurable difference.
 - `dejudder_warp_stage=source`: the old path, kept only for A/B.
 - `dejudder_occlusion_fill`, `dejudder_block_taper`, `dejudder_taper_sad`: off, experimental.
-- `interpolation_grain=blend`, `dejudder_source_warp_filter=bilinear`, `nls_sampling=bilinear`:
+- `interpolation_grain=blend` (removed, D11), `dejudder_source_warp_filter=bilinear`, `nls_sampling=bilinear`:
   options that lose grain.
 - `deband_grain`: VP's dither does that job.
 - `adaptive_faithful=polar` (the explicit value): already runs as Auto; remove it from the list.
@@ -561,7 +561,7 @@ Retire each after one clean chain gate with it on.
 - `motion_ahead_frames`: becomes time-based (planned `motion_ahead_ms`).
 - `target_frames` for normal profiles: one total delay replaces it.
 - `detail_pulse_fast`: the picture is identical, so it can always be on.
-- `dither_vectors`: auto always does the right thing.
+- `dither_vectors`: auto always does the right thing (`own` removed, D11).
 
 **D. Keep, but hide as diagnostics.**
 The "measured - leave alone" motion estimator internals (3.1), the adaptive-scaler thresholds

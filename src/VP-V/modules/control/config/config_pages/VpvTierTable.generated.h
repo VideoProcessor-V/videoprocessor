@@ -204,7 +204,6 @@ namespace Vpv
                 u.toggles.push_back({ "interpolation", "Frame interpolation", { "off", "auto", "always" }, "motion.consumers" });
                 u.toggles.push_back({ "dejudder_estimate_ahead", "Estimate motion ahead", { "on", "off" }, "motion.estimation" });
                 u.toggles.push_back({ "vector_demand", "Motion engine", { "on", "off" }, "motion.estimation" });
-                u.toggles.push_back({ "dither_vectors", "Dither reuses the de-judder's motion", { "auto", "own" }, "motion.consumers" });
                 u.toggles.push_back({ "render_ahead", "De-judder: render ahead (default off, under test)", { "off", "on" }, "output.presentation" });
                 u.toggles.push_back({ "interpolation_fallback", "Where motion is not trusted: hold or blend", { "hold", "blend" }, "motion.consumers" });
                 u.toggles.push_back({ "intent_motion", "Ease the de-judder per shot (only ever lower)", { "on", "off" }, "motion.consumers" });
@@ -429,12 +428,10 @@ namespace Vpv
             t.retirements.push_back({ "vprenderer", "dejudder_occlusion_fill", "B", "Experiment that lost: off and experimental." });
             t.retirements.push_back({ "vprenderer", "dejudder_block_taper", "B", "Experiment that lost: off and experimental." });
             t.retirements.push_back({ "vprenderer", "dejudder_taper_sad", "B", "Experiment that lost: off and experimental." });
-            t.retirements.push_back({ "vprenderer", "interpolation_grain", "B", "Experiment that lost: the 'blend' value loses grain." });
             t.retirements.push_back({ "vprenderer", "dejudder_source_warp_filter", "B", "Experiment that lost: the 'bilinear' value loses grain." });
             t.retirements.push_back({ "vprenderer", "nls_sampling", "B", "Experiment that lost: the 'bilinear' value loses grain." });
             t.retirements.push_back({ "vprenderer", "deband_grain", "B", "Experiment that lost: VP's dither does that job." });
             t.retirements.push_back({ "vprenderer", "detail_pulse_fast", "C", "Superseded: the picture is identical, so the fast path can always be on." });
-            t.retirements.push_back({ "vprenderer", "dither_vectors", "C", "Superseded: auto always does the right thing." });
             t.retirements.push_back({ "queue", "target_frames", "C", "Superseded for normal profiles: one total delay (target_latency_ms) replaces it." });
             t.retirements.push_back({ "vprenderer", "dejudder_verify", "D", "Keep, but hide as a diagnostic (testing only)." });
             t.retirements.push_back({ "vprenderer", "dejudder_verify_share", "D", "Keep, but hide as a diagnostic (testing only)." });

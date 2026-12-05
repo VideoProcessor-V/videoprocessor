@@ -310,15 +310,6 @@
           "slot": "motion.estimation"
         },
         {
-          "key": "dither_vectors",
-          "label": "Dither reuses the de-judder's motion",
-          "values": [
-            "auto",
-            "own"
-          ],
-          "slot": "motion.consumers"
-        },
-        {
           "key": "render_ahead",
           "label": "De-judder: render ahead (default off, under test)",
           "values": [
@@ -1338,12 +1329,6 @@
       },
       {
         "section": "vprenderer",
-        "key": "interpolation_grain",
-        "group": "B",
-        "reason": "Experiment that lost: the 'blend' value loses grain."
-      },
-      {
-        "section": "vprenderer",
         "key": "dejudder_source_warp_filter",
         "group": "B",
         "reason": "Experiment that lost: the 'bilinear' value loses grain."
@@ -1365,12 +1350,6 @@
         "key": "detail_pulse_fast",
         "group": "C",
         "reason": "Superseded: the picture is identical, so the fast path can always be on."
-      },
-      {
-        "section": "vprenderer",
-        "key": "dither_vectors",
-        "group": "C",
-        "reason": "Superseded: auto always does the right thing."
       },
       {
         "section": "queue",

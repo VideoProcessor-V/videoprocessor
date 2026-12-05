@@ -20,6 +20,7 @@
 #include <ConfigFile.h>
 #include <ConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 
@@ -172,7 +173,7 @@ namespace ProfileSchemaHooks
 			if (key == "interpolation_fallback") return V(IsChoice(value, { "hold", "blend" }));
 			if (key == "interpolation_fill_gaps") return V(IsChoice(value, { "off", "on" }));
 			// Film grain (owner 2026-10-17; docs/audit/grain-audit-2026-10-17.md).
-			if (key == "interpolation_grain") return V(IsChoice(value, { "preserve", "blend" }));
+			if (key == "interpolation_grain") return V(IsChoice(value, { "preserve" }) || RetiredChoice::Find(key, value));   // D11: blend migrates
 			if (key == "dejudder_source_warp_filter") return V(IsChoice(value, { "catmull", "bilinear" }));
 			if (key == "nls_sampling") return V(IsChoice(value, { "catmull", "bilinear" }));   // hunt 2 M1
 			if (key == "residual_stabilise_grain_guard") return V(IsChoice(value, { "on", "off" }));
@@ -261,7 +262,7 @@ namespace ProfileSchemaHooks
 			if (key == "dejudder_motion_scale_hi") return V(IsNumberInRange(value, 0.0, 32.0));
 			if (key == "dejudder_trust_scale") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "dither_grain_tolerance_scale") return V(IsNumberInRange(value, 1.0, 8.0));
-			if (key == "dither_vectors") return V(IsChoice(value, { "auto", "own" }));   // delta 8 R1
+			if (key == "dither_vectors") return V(IsChoice(value, { "auto" }) || RetiredChoice::Find(key, value));   // D11: own migrates
 			// S2: every FBO in 32-bit float (auto: on, off with Low_Latency).
 			if (key == "fbo_float32") return V(IsChoice(value, { "auto", "on", "off" }));
 			// Stage 8-2 / Q2-B3: adaptive downscale and hybrid upscaler keys.

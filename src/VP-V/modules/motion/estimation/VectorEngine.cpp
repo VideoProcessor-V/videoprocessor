@@ -523,12 +523,12 @@ namespace VpMotion
 		// What decides the output dither's want, logged when it changes (a dither that runs but is not served
 		// is explained by one of the three).
 		{
-			const int ditherKey = (facts.sigmaDeltaRanLast ? 1 : 0) | (facts.ditherVectorsOwn ? 2 : 0) | (host.DitherVectorsSupported() ? 4 : 0);
+			const int ditherKey = (facts.sigmaDeltaRanLast ? 1 : 0) | (host.DitherVectorsSupported() ? 4 : 0);
 			if (ditherKey != vectorDitherKeyLogged)
 			{
 				vectorDitherKeyLogged = ditherKey;
-				DebugLog::Log("Vector engine: output dither inputs: sigma-delta ran %s, own search requested %s, vectors supported %s",
-					(ditherKey & 1) ? "yes" : "no", (ditherKey & 2) ? "yes" : "no", (ditherKey & 4) ? "yes" : "no");
+				DebugLog::Log("Vector engine: output dither inputs: sigma-delta ran %s, vectors supported %s",
+					(ditherKey & 1) ? "yes" : "no", (ditherKey & 4) ? "yes" : "no");
 			}
 		}
 		// refs/109 F1 + R3 (lead 12): while the forward look-ahead runs, the lead at the ceiling with more queued (sustained) is the
