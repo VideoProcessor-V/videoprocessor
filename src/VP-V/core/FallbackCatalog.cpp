@@ -993,6 +993,14 @@ namespace FallbackCatalog
 			"HDR SDR veto: picture statistics unavailable for " + encoding + "; the veto cannot act");
 	}
 
+	Decision HdrVetoCutLaw(bool engaged, unsigned long long count, const std::string& why)
+	{
+		if (!engaged)
+			return Released("input.hdr_veto_cut_law");
+		return Engaged("input.hdr_veto_cut_law", "HDR SDR veto: the shot-cut check used its local law " + std::to_string(count) +
+			" time(s) in this episode (" + (why.empty() ? std::string("no reason given") : why) + "); the shared scene verdict was not read");
+	}
+
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
@@ -1031,6 +1039,7 @@ namespace FallbackCatalog
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
 			"motion",
 			"motion ahead P1",

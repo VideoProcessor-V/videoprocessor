@@ -281,14 +281,13 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 		// BLOCKER-2: NEVER pass raw capture driver frame.GetCounter() as
 		// renderer sourceSequence. Translate (counter, timestamp) to the
 		// renderer-local sourceSequence recorded at Ingress when unarmed.
+		// HI-3: resolved while armed too (the only time a cut matters); the local law remains only when
+		// resolution fails (rendererSequence stays 0: a truly unkeyed frame).
 		uint64_t rendererSequence = 0;
-		if (!s.hdrVetoGate.Armed(generation))
-		{
-			VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
-				frame.GetCounter(),
-				static_cast<int64_t>(frame.GetTimingTimestamp()),
-				rendererSequence);
-		}
+		VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
+			frame.GetCounter(),
+			static_cast<int64_t>(frame.GetTimingTimestamp()),
+			rendererSequence);
 		const HdrVetoCaptureGate::Observation observed =
 			s.hdrVetoGate.Observe(generation, stats, rendererSequence);
 		message->observation.cut = observed.cut;
@@ -356,6 +355,11 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 		}
 		return 0;
 	}
+	// HI-3: the local cut law used in the armed episode is shown (raised by a fallback frame, released when disarmed).
+	const bool armedNow = s.hdrVetoGate.Armed(message->generation);
+	const bool cutLawShown = armedNow && (message->cutUsedFallback || HostFallbacks::Registry().Engaged("input.hdr_veto_cut_law"));
+	const char* const cutLawWhy = s.hdrVetoGate.LastFallbackReason();
+	HostFallbacks::Sync(FallbackCatalog::HdrVetoCutLaw(cutLawShown, s.hdrVetoGate.FallbackCutCount(), cutLawWhy ? cutLawWhy : ""));
 	const HdrPictureObservation& picture = message->observation;
 	if (picture.cut && DebugLog::IsEnhancedLoggingEnabled())
 	{

@@ -302,6 +302,10 @@ namespace FallbackCatalog
 	// `encoding` is the capture format the picture statistics are unavailable for; empty = it can act.
 	Decision HdrVetoUnsupported(bool unsupported, const std::string& encoding);
 
+	// ---- input.hdr_veto_cut_law: the armed veto used its local shot-cut law, not the shared verdict (HI-3) ----
+	// `engaged` = the fallback was used in the current armed episode; `count` / `why` as the capture gate counted them.
+	Decision HdrVetoCutLaw(bool engaged, unsigned long long count, const std::string& why);
+
 	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
 	std::vector<std::string> AllIds();
 }
