@@ -6,7 +6,8 @@ S4: every VP-V-authored production source (.h/.hpp/.cpp/.inl/.glsl/.py) under sr
 projects (VideoProcessor-VPRendererFilter, -DvLoopback, -StreamRecorder, -FakeSpotread) carries
 "Copyright(C) 2026 VP-V contributors" in its first 15 lines. Tests are excluded (any "tests" directory,
 *Tests.cpp/.inl/.h/.hpp, test_*.py, conftest.py). A file that exists in Bill's tree at 246353416 is Bill's and is
-listed in tools/vpv_header_exemptions.txt (a missing list is empty); every listed path must really exist there.
+listed in tools/vpv_header_exemptions.txt (a missing list is empty); every listed path must really exist there, or (a
+vendored copy) its comment names "Bill file at 246353416: <bill path>", that path exists there and has the same basename.
 S5: shipped shaders (shaders/*.glsl) name no projector model: the owner-display rule of tools/check_public_hygiene.py
 (case-insensitive "fl", optional space/hyphen, "35").
 Run: python -I -m pytest tools/test_vpv_headers.py
@@ -64,18 +65,28 @@ def has_mark(path):
     return False
 
 
-def load_exemptions(root):
-    """Paths in tools/vpv_header_exemptions.txt (one per line, '#' starts a comment); missing file = empty."""
+# A vendored copy names the Bill path it came from: "<repo path>  # ...; Bill file at 246353416: <bill path>".
+BILL_PATH_NOTE = re.compile(r"Bill file at " + BILL_COMMIT + r":\s*(\S.*?)\s*$")
+
+
+def load_exemption_entries(root):
+    """(path, comment) pairs of tools/vpv_header_exemptions.txt ('#' starts the comment); missing file = empty."""
     path = os.path.join(root, "tools", "vpv_header_exemptions.txt")
     if not os.path.exists(path):
         return []
     out = []
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            entry = line.split("#", 1)[0].strip().replace("\\", "/")
+            parts = line.split("#", 1)
+            entry = parts[0].strip().replace("\\", "/")
             if entry:
-                out.append(entry)
+                out.append((entry, parts[1].strip() if len(parts) > 1 else ""))
     return out
+
+
+def load_exemptions(root):
+    """The exempted paths of tools/vpv_header_exemptions.txt."""
+    return [entry for entry, _comment in load_exemption_entries(root)]
 
 
 def missing_headers(root, exemptions):
@@ -84,13 +95,24 @@ def missing_headers(root, exemptions):
             if rel not in exempt and not has_mark(os.path.join(root, rel))]
 
 
-def not_in_bill(root, paths):
-    """The exemption paths that do NOT exist in Bill's tree at BILL_COMMIT."""
+def in_bill_tree(root, rel):
+    r = subprocess.run(["git", "-C", root, "cat-file", "-e", BILL_COMMIT + ":" + rel], capture_output=True)
+    return r.returncode == 0
+
+
+def not_in_bill(root, entries):
+    """The exemption paths (from (path, comment) pairs) that are not Bill's at BILL_COMMIT: the path itself is not in
+    Bill's tree, and no "Bill file at BILL_COMMIT: <bill path>" note names an existing Bill file with the same basename."""
     bad = []
-    for rel in paths:
-        r = subprocess.run(["git", "-C", root, "cat-file", "-e", BILL_COMMIT + ":" + rel], capture_output=True)
-        if r.returncode != 0:
-            bad.append(rel)
+    for rel, comment in entries:
+        if in_bill_tree(root, rel):
+            continue
+        note = BILL_PATH_NOTE.search(comment)
+        if note:
+            bill = note.group(1).replace("\\", "/")
+            if bill.rsplit("/", 1)[-1] == rel.rsplit("/", 1)[-1] and in_bill_tree(root, bill):
+                continue
+        bad.append(rel)
     return bad
 
 
@@ -121,7 +143,7 @@ class VpvHeaderTests(unittest.TestCase):
                          % (len(missing), MARK, HEAD_LINES, "\n".join(missing)))
 
     def test_every_exemption_is_a_bill_file_at_246353416(self):
-        bad = not_in_bill(REPO, load_exemptions(REPO))
+        bad = not_in_bill(REPO, load_exemption_entries(REPO))
         self.assertEqual([], bad, "exempted paths that are not in Bill's tree at %s:\n%s" % (BILL_COMMIT, "\n".join(bad)))
 
     def test_the_scan_covers_every_vpv_project(self):
@@ -151,10 +173,27 @@ class VpvHeaderTests(unittest.TestCase):
             _write(tmp, "tools/vpv_header_exemptions.txt",
                    "# header comment\n\nsrc/VP-V/a.h  # Bill file at 246353416\nsrc\\VP-V\\b.cpp\n")
             self.assertEqual(["src/VP-V/a.h", "src/VP-V/b.cpp"], load_exemptions(tmp))
+            self.assertEqual([("src/VP-V/a.h", "Bill file at 246353416"), ("src/VP-V/b.cpp", "")],
+                             load_exemption_entries(tmp))
         # A path Bill's tree has passes; a VP-V-only path (VideoProcessor-VPRendererFilter is not in Bill's tree) fails.
-        self.assertEqual([], not_in_bill(REPO, ["src/VideoProcessor-Lib"]))
+        self.assertEqual([], not_in_bill(REPO, [("src/VideoProcessor-Lib/ACaptureDevice.h", "")]))
         fake = "src/VideoProcessor-VPRendererFilter/VPRendererFilter.cpp"
-        self.assertEqual([fake], not_in_bill(REPO, [fake]))
+        self.assertEqual([fake], not_in_bill(REPO, [(fake, "")]))
+
+    def test_negative_control_vendored_exemption_names_an_existing_bill_path(self):
+        vendored = "src/VP-V/third_party/planted/ACaptureDevice.h"   # not in Bill's tree at this path
+        note = "vendored third party; Bill file at 246353416: "
+        self.assertEqual([], not_in_bill(REPO, [(vendored, note + "src/VideoProcessor-Lib/ACaptureDevice.h")]),
+                         "a vendored copy whose note names an existing Bill file with the same basename passes")
+        self.assertEqual([vendored], not_in_bill(REPO, [(vendored, note + "src/VideoProcessor-Lib/NoSuchBillFile.h")]),
+                         "a note naming a non-existent Bill path fails")
+        self.assertEqual([vendored], not_in_bill(REPO, [(vendored, note + "src/VideoProcessor-Lib/ACaptureDevice.cpp")]),
+                         "a note naming a Bill file with another basename fails")
+        self.assertEqual([vendored], not_in_bill(REPO, [(vendored, "vendored third party")]),
+                         "no note and not in Bill's tree fails")
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(tmp, "tools/vpv_header_exemptions.txt", vendored + "  # " + note + "src/VideoProcessor-Lib/ACaptureDevice.h\n")
+            self.assertEqual([], not_in_bill(REPO, load_exemption_entries(tmp)), "the file line format parses")
 
     def test_shipped_shaders_name_no_projector_model(self):
         hits = shaders_naming(REPO, PROJECTOR_MODEL)
