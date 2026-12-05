@@ -170,21 +170,15 @@ namespace Tests
 			uint64_t guardedCount = 0;
 			uint64_t falseReleases = 0;
 
-			// In-test negative control (Rule 3): a naive blind ABR-reset baseline (releasing & wiping credit on
-			// every |ratioStep| >= 0.10 mark without 2-eval confirmation) on the EXACT SAME 80 steady-state marks.
-			double naiveBlindCreditX = 0.0;
-			uint64_t naiveFalseReleases = 0;
-
+			// LS-IN-SIDT3 C7: the former "naive blind ABR-reset baseline" control was deleted. It counted its own increments and zeroed its own
+			// sum, so it could not fail whatever ChainStepMark did. The production-facing discriminators are the asserts below: a mark that
+			// released or voided on an unconfirmed step makes falseReleases > 0 or the merged-bucket sums differ from the reference path.
 			uint64_t seq = 1;
 			for (int m = 0; m < 80; ++m)
 			{
 				const int64_t tBase = static_cast<int64_t>(m) * 45;
 				const auto raised = sm.OnAbrStep(tBase * 1000000, 0.15);
 				Assert::IsTrue(raised.action == StepMarkAction::MarkPending);
-
-				// Naive blind baseline immediately drops latch & clears accumulated credit on every ABR mark!
-				++naiveFalseReleases;
-				naiveBlindCreditX = 0.0;
 
 				// Two non-contradicting post-t0 evaluations agreeing with 1920x1080.
 				for (int e = 0; e < 2; ++e)
@@ -196,8 +190,6 @@ namespace Tests
 					refCreditX += rec.creditX;
 					refCreditY += rec.creditY;
 					++refCount;
-
-					naiveBlindCreditX += rec.creditX;
 
 					// Guarded path routes through StepMark tentative bucket.
 					const auto out = sm.OnChainEvaluation(rec, ctx);
@@ -223,10 +215,6 @@ namespace Tests
 					}
 				}
 			}
-
-			// Negative-control proof: naive blind ABR reset breaks catastrophically on the exact same input!
-			Assert::AreEqual(uint64_t(80), naiveFalseReleases);
-			Assert::IsTrue(naiveBlindCreditX < 0.05 * refCreditX);
 
 			Assert::AreEqual(uint64_t(0), falseReleases);
 			Assert::AreEqual(uint64_t(80), sm.Counters().unconfirmedTimeouts);
