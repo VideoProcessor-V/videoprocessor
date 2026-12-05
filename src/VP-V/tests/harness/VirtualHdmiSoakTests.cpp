@@ -755,6 +755,9 @@ namespace
 		int logErrorsOrNans = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		std::string errorDetail;
+		// SW-HARNESS item 4: the shared parser's tokens and its fail-closed verdict on them (empty = healthy).
+		SoakCommon::ExactLogTokenCounts exactTokens;
+		std::string logTokenFailures;
 	};
 
 	struct SoakRendererHandle
@@ -898,124 +901,38 @@ namespace
 		}
 	}
 
-	std::string ParseAdapterNameFromLog(const std::vector<std::string>& log)
-	{
-		const std::string dxgiKey = "libplacebo DXGI adapter: name=";
-		const std::string initKey = "libplacebo initialized: D3D11 on ";
-		for (const std::string& line : log)
-		{
-			const size_t at = line.find(dxgiKey);
-			if (at != std::string::npos)
-			{
-				const size_t from = at + dxgiKey.size();
-				const size_t end = line.find(" luid=", from);
-				return line.substr(from, end == std::string::npos ? std::string::npos : end - from);
-			}
-		}
-		for (const std::string& line : log)
-		{
-			const size_t at = line.find(initKey);
-			if (at != std::string::npos)
-			{
-				const size_t from = at + initKey.size();
-				const size_t comma = line.find(',', from);
-				return line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
-			}
-		}
-		return std::string();
-	}
-
+	// SW-HARNESS item 4 (audit S07 S11): this suite parses a leg's log through the exhaustive suite's parser
+	// (VirtualHdmiSoakDetectors.h SoakCommon::ScanLegLog) instead of its own copy, so it also counts the fail-closed
+	// tokens (compute-once DUPLICATE, gpu UNATTRIBUTED lines, ignored/rejected configuration) the copy never saw.
 	void ParseLogDiagnostics(const std::vector<std::string>& log, size_t warmupLogMark, SoakLegResult& out)
 	{
-		out.adapterName = ParseAdapterNameFromLog(log);
-		SoakCommon::LibplaceboErrorScan libplaceboErrors;
-		for (size_t i = 0; i < log.size(); ++i)
+		const SoakCommon::LegLogScan scan = SoakCommon::ScanLegLog(log, warmupLogMark);
+		out.adapterName = scan.adapterName;
+		out.shaderCacheLoadedObjects = scan.shaderCacheLoadedObjects;
+		out.shaderCacheSavedObjects = scan.shaderCacheSavedObjects;
+		out.diagReadbackObjects = scan.diagReadbackObjects;
+		out.gpuPasses = scan.gpuPasses;
+		out.gpuUnattributed = scan.gpuUnattributed;
+		out.gpuUnattributedDetail += scan.gpuUnattributedDetail;
+		out.exactTokens = scan.exactTokens;
+		out.logTokenFailures = SoakCommon::LegLogTokenFailures(scan);
+		out.captureJsons.insert(out.captureJsons.end(), scan.captureJsons.begin(), scan.captureJsons.end());
+		out.postWarmupShaderCompiles += scan.postWarmupLogCompiles;
+		out.logErrorsOrNans += scan.logErrorsOrNans;
+		if (out.errorDetail.empty())
+			out.errorDetail = scan.errorDetail;
+		out.allowedKnownPreOutputErrors = scan.allowedKnownPreOutputErrors;
 		{
-			const std::string& line = log[i];
-			size_t at = line.find("libplacebo persistent shader cache loaded: ");
-			if (at != std::string::npos)
-				out.shaderCacheLoadedObjects = std::atoi(line.c_str() + at + 43);
-
-			at = line.find("libplacebo persistent shader cache saved: ");
-			if (at != std::string::npos)
-				out.shaderCacheSavedObjects = std::atoi(line.c_str() + at + 42);
-
-			at = line.find("libplacebo output diagnostic readback:");
-			if (at != std::string::npos)
-			{
-				const size_t objAt = line.find(" objects=", at);
-				if (objAt != std::string::npos)
-					out.diagReadbackObjects = std::atoi(line.c_str() + objAt + 9);
-			}
-
-			at = line.find("Compute-once gpu UNATTRIBUTED ");
-			if (at != std::string::npos)
-				out.gpuUnattributedDetail += line.substr(at) + "; ";
-
-			at = line.find("Compute-once summary ");
-			if (at != std::string::npos)
-			{
-				const size_t gp = line.find(" gpu-passes ", at);
-				const size_t gu = line.find(" gpu-unattributed ", at);
-				if (gp != std::string::npos)
-					out.gpuPasses = std::atoll(line.c_str() + gp + 12);
-				if (gu != std::string::npos)
-					out.gpuUnattributed = std::atoll(line.c_str() + gu + 18);
-			}
-
-			at = line.find("Rendered-output capture complete");
-			if (at != std::string::npos)
-			{
-				const size_t m = line.find("metadata=", at);
-				if (m != std::string::npos)
-				{
-					const size_t end = line.find(" raw_bytes=", m);
-					out.captureJsons.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
-				}
-			}
-
-			// Detect post-warmup shader recompilations or pipeline rebuilds
-			if (i >= warmupLogMark)
-			{
-				const bool isCompile =
-					(line.find("Spent ") != std::string::npos &&
-					 (line.find("compiling") != std::string::npos ||
-					  line.find("translating") != std::string::npos ||
-					  line.find("creating pipeline") != std::string::npos ||
-					  line.find("shader") != std::string::npos)) ||
-					line.find("Re-base shader warm-up") != std::string::npos ||
-					line.find("Compiling shader") != std::string::npos;
-				if (isCompile)
-					++out.postWarmupShaderCompiles;
-			}
-
-			// Detect fatal GPU/device/NaN errors in log
-			if (line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos ||
-				line.find("DXGI_ERROR_DEVICE_RESET") != std::string::npos ||
-				line.find("E_OUTOFMEMORY") != std::string::npos ||
-				line.find("pl_pass_run failed") != std::string::npos ||
-				line.find("NaN") != std::string::npos ||
-				line.find("-nan") != std::string::npos)
+			// soak-shader S1 (tip): accepted known-bug lines are bounded by the leg's render attempts.
+			SoakCommon::LibplaceboErrorScan knownBugBudget;
+			knownBugBudget.allowedKnownBug = out.allowedKnownPreOutputErrors;
+			if (knownBugBudget.BudgetExceeded(out.renderAttempts))
 			{
 				++out.logErrorsOrNans;
 				if (out.errorDetail.empty())
-					out.errorDetail = line;
+					out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
+						") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
 			}
-
-			if (libplaceboErrors.Fails(line))
-			{
-				++out.logErrorsOrNans;
-				if (out.errorDetail.empty())
-					out.errorDetail = line;
-			}
-		}
-		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
-		if (libplaceboErrors.BudgetExceeded(out.renderAttempts))
-		{
-			++out.logErrorsOrNans;
-			if (out.errorDetail.empty())
-				out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
-					") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
 		}
 	}
 
@@ -1523,6 +1440,9 @@ namespace VideoProcessorTest
 				totalLogErrors += leg.logErrorsOrNans;
 				if (leg.logErrorsOrNans != 0)
 					recordFailure(phaseLabel + ": fatal GPU/NaN error logged: " + leg.errorDetail);
+				// SW-HARNESS item 4: the shared parser's fail-closed tokens (duplicate / unattributed / ignored config).
+				if (!leg.logTokenFailures.empty())
+					recordFailure(phaseLabel + ": " + leg.logTokenFailures);
 
 				if (checkGpuAttribution)
 				{
@@ -2432,6 +2352,8 @@ namespace VideoProcessorTest
 					WideOf(tag + ": non-NVIDIA adapter bound: " + leg.adapterName).c_str());
 				Assert::AreEqual(0, leg.logErrorsOrNans,
 					WideOf(tag + ": fatal GPU/NaN error logged: " + leg.errorDetail).c_str());
+				// SW-HARNESS item 4: the shared parser's fail-closed tokens (duplicate / unattributed / ignored config).
+				Assert::IsTrue(leg.logTokenFailures.empty(), WideOf(tag + ": " + leg.logTokenFailures).c_str());
 				Assert::IsTrue(leg.gpuPasses > 0,
 					WideOf(tag + ": missing Compute-once summary or 0 GPU passes (gpuPasses=" +
 						std::to_string(leg.gpuPasses) + ")\n" + LogTail(leg.log)).c_str());

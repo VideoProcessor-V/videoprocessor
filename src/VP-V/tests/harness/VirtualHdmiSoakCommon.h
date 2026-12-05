@@ -1739,17 +1739,7 @@ namespace SoakCommon
 		return samples;
 	}
 
-	struct ExactLogTokenCounts
-	{
-		int slotReleaseExactOrderErrors = 0;   // "slot-release exact-order errors"
-		int orderError = 0;                    // "order_error"
-		int fillDeclined = 0;                  // "fill_declined"
-		int computeOnceDuplicate = 0;          // "Compute-once DUPLICATE"
-		int computeOnceGpuUnattributed = 0;    // "Compute-once gpu UNATTRIBUTED"
-		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: dither_need"
-		int compatibleLiveUpdates = 0;         // "compatible live update queued" (HIGH-1)
-		int configIgnoredOrWarned = 0;         // DELTA-BLOCKER-1 hard schema/warning watchdog
-	};
+	// ExactLogTokenCounts: VirtualHdmiSoakDetectors.h (SW-HARNESS item 4, shared with VirtualHdmiSoakTests.cpp).
 
 	struct SoakLegResult
 	{
@@ -1757,6 +1747,9 @@ namespace SoakCommon
 		bool presented = false;
 		int framesSent = 0;
 		int restarts = 0;
+		// SW-HARNESS item 10 (audit L-8): mid-leg renderer rebuilds the runner performed because OnVideoState returned
+		// false (FrameAction::rebuildRendererForState). Callers that script format switches assert the expected count.
+		int stateRebuilds = 0;
 		double stopAndDestroyMs = 0.0;
 		std::chrono::steady_clock::time_point legOriginTime;
 		std::string adapterName;
@@ -1802,32 +1795,7 @@ namespace SoakCommon
 		std::string errorDetail;
 	};
 
-	inline std::string ParseAdapterNameFromLog(const std::vector<std::string>& log)
-	{
-		const std::string dxgiKey = "libplacebo DXGI adapter: name=";
-		const std::string initKey = "libplacebo initialized: D3D11 on ";
-		for (const std::string& line : log)
-		{
-			const size_t at = line.find(dxgiKey);
-			if (at != std::string::npos)
-			{
-				const size_t from = at + dxgiKey.size();
-				const size_t end = line.find(" luid=", from);
-				return line.substr(from, end == std::string::npos ? std::string::npos : end - from);
-			}
-		}
-		for (const std::string& line : log)
-		{
-			const size_t at = line.find(initKey);
-			if (at != std::string::npos)
-			{
-				const size_t from = at + initKey.size();
-				const size_t comma = line.find(',', from);
-				return line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
-			}
-		}
-		return std::string();
-	}
+	// ParseAdapterNameFromLog: VirtualHdmiSoakDetectors.h (SW-HARNESS item 4).
 
 	// MUST-4: Parses "picture gain on <G>" (DynamicDriveHost.cpp:896).
 	inline bool ParseLedDrivePictureGain(const std::string& ledStatus, double& outGain, bool& outOn)
@@ -1871,129 +1839,55 @@ namespace SoakCommon
 		return false;
 	}
 
+	// SW-HARNESS item 4: the shared scanner (VirtualHdmiSoakDetectors.h ScanLegLog) reads the log; this runner adds
+	// only what it alone has (the render time of each capture from the log's arrival times).
 	inline void ParseLogDiagnostics(const std::vector<std::string>& log,
 		const std::vector<std::chrono::steady_clock::time_point>& logTimes,
 		size_t warmupLogMark, SoakLegResult& out)
 	{
-		out.adapterName = ParseAdapterNameFromLog(log);
-		LibplaceboErrorScan libplaceboErrors;
-		for (size_t i = 0; i < log.size(); ++i)
+		const LegLogScan scan = ScanLegLog(log, warmupLogMark);
+		out.adapterName = scan.adapterName;
+		out.shaderCacheLoadedObjects = scan.shaderCacheLoadedObjects;
+		out.shaderCacheSavedObjects = scan.shaderCacheSavedObjects;
+		out.gpuPasses = scan.gpuPasses;
+		out.gpuUnattributed = scan.gpuUnattributed;
+		out.computeOnceDuplicateDetail += scan.computeOnceDuplicateDetail;
+		out.gpuUnattributedDetail += scan.gpuUnattributedDetail;
+		if (out.configWarningDetail.empty())
+			out.configWarningDetail = scan.configWarningDetail;
+		out.exactTokens = scan.exactTokens;
+		out.postWarmupShaderCompiles += scan.postWarmupLogCompiles;
+		out.logErrorsOrNans += scan.logErrorsOrNans;
+		if (out.errorDetail.empty())
+			out.errorDetail = scan.errorDetail;
+		out.allowedKnownPreOutputErrors = scan.allowedKnownPreOutputErrors;
+		for (size_t c = 0; c < scan.captureJsons.size(); ++c)
 		{
+			const size_t i = scan.captureLineIndex[c];
 			const std::string& line = log[i];
-			size_t at = line.find("libplacebo persistent shader cache loaded: ");
-			if (at != std::string::npos)
-				out.shaderCacheLoadedObjects = std::atoi(line.c_str() + at + 43);
-
-			at = line.find("libplacebo persistent shader cache saved: ");
-			if (at != std::string::npos)
-				out.shaderCacheSavedObjects = std::atoi(line.c_str() + at + 42);
-
-			// SHOULD-4 exact token scanners
-			if (line.find("slot-release exact-order errors") != std::string::npos)
-				++out.exactTokens.slotReleaseExactOrderErrors;
-			if (line.find("order_error") != std::string::npos)
-				++out.exactTokens.orderError;
-			if (line.find("fill_declined") != std::string::npos)
-				++out.exactTokens.fillDeclined;
-			if (line.find("Compute-once DUPLICATE") != std::string::npos)
+			out.captureJsons.push_back(scan.captureJsons[c]);
+			double renderMs = 0.0;
+			if (i < logTimes.size())
 			{
-				++out.exactTokens.computeOnceDuplicate;
-				out.computeOnceDuplicateDetail += line.substr(line.find("Compute-once DUPLICATE")) + "\n";
+				double elapsedMs = 0.0;
+				const size_t el = line.find("elapsed_ms=", line.find("metadata="));
+				if (el != std::string::npos)
+					elapsedMs = std::strtod(line.c_str() + el + 11, nullptr);
+				renderMs = std::chrono::duration<double, std::milli>(logTimes[i] - out.legOriginTime).count() - elapsedMs;
 			}
-			if (line.find("Compute-once gpu UNATTRIBUTED") != std::string::npos)
-			{
-				++out.exactTokens.computeOnceGpuUnattributed;
-				out.gpuUnattributedDetail += line.substr(line.find("Compute-once gpu UNATTRIBUTED")) + "; ";
-			}
-			if (i >= warmupLogMark && line.find("Fallbacks engaged: dither_need") != std::string::npos)
-				++out.exactTokens.ditherNeedFallbackTransitions;
-			if (line.find("compatible live update queued") != std::string::npos)
-				++out.exactTokens.compatibleLiveUpdates;
-
-			// DELTA-BLOCKER-1 hard watchdog: never allow silently ignored or rejected unified profiles!
-			if (line.find("unified renderer configuration ignored") != std::string::npos ||
-				line.find("unified renderer profile selection failed") != std::string::npos ||
-				line.find("configuration warning") != std::string::npos ||
-				line.find("configuration rejected") != std::string::npos ||
-				line.find("Dynamic Drive: WARNING") != std::string::npos)
-			{
-				++out.exactTokens.configIgnoredOrWarned;
-				if (out.configWarningDetail.empty())
-					out.configWarningDetail = line;
-			}
-
-			at = line.find("Compute-once summary ");
-			if (at != std::string::npos)
-			{
-				const size_t gp = line.find(" gpu-passes ", at);
-				const size_t gu = line.find(" gpu-unattributed ", at);
-				if (gp != std::string::npos)
-					out.gpuPasses = std::atoll(line.c_str() + gp + 12);
-				if (gu != std::string::npos)
-					out.gpuUnattributed = std::atoll(line.c_str() + gu + 18);
-			}
-
-			at = line.find("Rendered-output capture complete");
-			if (at != std::string::npos)
-			{
-				const size_t m = line.find("metadata=", at);
-				if (m != std::string::npos)
-				{
-					const size_t end = line.find(" raw_bytes=", m);
-					out.captureJsons.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
-					double renderMs = 0.0;
-					if (i < logTimes.size())
-					{
-						double elapsedMs = 0.0;
-						const size_t el = line.find("elapsed_ms=", m);
-						if (el != std::string::npos)
-							elapsedMs = std::strtod(line.c_str() + el + 11, nullptr);
-						renderMs = std::chrono::duration<double, std::milli>(logTimes[i] - out.legOriginTime).count() - elapsedMs;
-					}
-					out.captureRenderTimesMs.push_back(renderMs);
-				}
-			}
-
-			if (i >= warmupLogMark)
-			{
-				const bool isCompile =
-					(line.find("Spent ") != std::string::npos &&
-					 (line.find("compiling") != std::string::npos ||
-					  line.find("translating") != std::string::npos ||
-					  line.find("creating pipeline") != std::string::npos ||
-					  line.find("shader") != std::string::npos)) ||
-					line.find("Re-base shader warm-up") != std::string::npos ||
-					line.find("Compiling shader") != std::string::npos;
-				if (isCompile)
-					++out.postWarmupShaderCompiles;
-			}
-
-			if (line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos ||
-				line.find("DXGI_ERROR_DEVICE_RESET") != std::string::npos ||
-				line.find("E_OUTOFMEMORY") != std::string::npos ||
-				line.find("pl_pass_run failed") != std::string::npos ||
-				line.find("NaN") != std::string::npos ||
-				line.find("-nan") != std::string::npos)
-			{
-				++out.logErrorsOrNans;
-				if (out.errorDetail.empty())
-					out.errorDetail = line;
-			}
-
-			if (libplaceboErrors.Fails(line))
-			{
-				++out.logErrorsOrNans;
-				if (out.errorDetail.empty())
-					out.errorDetail = line;
-			}
+			out.captureRenderTimesMs.push_back(renderMs);
 		}
-		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
-		if (libplaceboErrors.BudgetExceeded(out.renderAttempts))
 		{
-			++out.logErrorsOrNans;
-			if (out.errorDetail.empty())
-				out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
-					") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
+			// soak-shader S1 (tip): accepted known-bug lines are bounded by the leg's render attempts.
+			SoakCommon::LibplaceboErrorScan knownBugBudget;
+			knownBugBudget.allowedKnownBug = out.allowedKnownPreOutputErrors;
+			if (knownBugBudget.BudgetExceeded(out.renderAttempts))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
+						") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
+			}
 		}
 	}
 
@@ -2282,6 +2176,7 @@ namespace SoakCommon
 
 			if (action.rebuildRendererForState)
 			{
+				++res.stateRebuilds;
 				// Mirror CVideoProcessorDlg's real HDMI resolution/encoding switch lifecycle:
 				// when OnVideoState returns false, tear down and rebuild the renderer on the
 				// existing HWND while preserving accumulated LogLines() across both instances.
