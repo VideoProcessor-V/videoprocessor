@@ -811,6 +811,43 @@ namespace SegmentRunnerTestsNs
 			Assert::IsTrue(s3.OcclusionMaskDisabled());
 		}
 
+		// soak-shader B1 (spec 5c "B1 outcome"): libplacebo disabling the output-encoding repair is a visible fallback
+		// ("output encoding repair"), latched once per segment, like the occlusion mask above. The two latches are
+		// independent: one hook's signature never latches the other.
+		TEST_METHOD(OutputFinishNoteRepairDisabledLatchesOnceAndOnlyForTheRepair)
+		{
+			OutputEncodingRepair::Hook repair;
+			OcclusionMask::Hook mask;
+			OutputSegments::OutputFinishSegment s3(repair, mask);
+			Assert::IsFalse(s3.RepairDisabled(), L"a new segment has not seen the repair disabled");
+			const uint64_t repairSig = repair.Get()->signature;
+			const uint64_t maskSig = mask.Get()->signature;
+			const uint64_t other = repairSig ^ 0x5a5a5a5aULL;
+			Assert::AreNotEqual(repairSig, maskSig, L"precondition: distinct hook signatures");
+
+			Assert::IsFalse(s3.NoteRepairDisabled(nullptr, 1), L"null signatures pointer");
+			Assert::IsFalse(s3.NoteRepairDisabled(&repairSig, 0), L"zero count: nothing disabled");
+			Assert::IsFalse(s3.NoteRepairDisabled(&other, 1), L"another hook's signature does not latch the repair");
+			Assert::IsFalse(s3.NoteRepairDisabled(&maskSig, 1), L"the occlusion mask's signature does not latch the repair");
+			Assert::IsFalse(s3.RepairDisabled());
+
+			const uint64_t list[3] = { other, maskSig, repairSig };
+			Assert::IsTrue(s3.NoteRepairDisabled(list, 3), L"the repair's own signature latches and reports it once");
+			Assert::IsTrue(s3.RepairDisabled());
+			Assert::IsFalse(s3.NoteRepairDisabled(list, 3), L"latched: a repeat call does not report it again");
+			Assert::IsTrue(s3.RepairDisabled(), L"the latch holds");
+			Assert::IsFalse(s3.OcclusionMaskDisabled(), L"the repair's latch is not the mask's");
+
+			// The mask's latch is unaffected by the repair's, and vice versa.
+			Assert::IsTrue(s3.NoteDisabledHooks(list, 3), L"the mask still latches on its own signature");
+			Assert::IsTrue(s3.OcclusionMaskDisabled());
+
+			// Same-object control on a fresh segment: the mask's latch alone never sets the repair's.
+			OutputSegments::OutputFinishSegment fresh(repair, mask);
+			Assert::IsTrue(fresh.NoteDisabledHooks(&maskSig, 1));
+			Assert::IsFalse(fresh.RepairDisabled(), L"the mask being disabled does not mark the repair disabled");
+		}
+
 		// GEM-025(b) (G-T3): BeginFrameDraws / OnDraw (1st/2nd/3rd) / EndFrameDraws / empty-cb Original no-op.
 		TEST_METHOD(OutputFinishNlsRetryOnDrawReleasesVectorsOnce)
 		{

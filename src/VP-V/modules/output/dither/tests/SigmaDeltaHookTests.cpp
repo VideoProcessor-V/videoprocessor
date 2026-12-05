@@ -374,6 +374,101 @@ namespace VideoProcessorTest
 #endif
 		}
 
+		// soak-shader B1 (spec 5c "B1 outcome"): the extension of the test above to VP's real output contract,
+		// measured by readback, not inferred from the log. 10-bit limited YCbCr greys INCLUDING below-black
+		// and above-white codes go through a texture-input PRE_OUTPUT hook (the LED measurement hook), with the
+		// repair inserted by the host's own seam (OutputFinishSegment::Repair), into a 10-bit limited RGB
+		// target with VP's extended-range restore on. Every column must come out at its source code (same
+		// primaries and gamma: the identity), BTB below black and WTW above white, as without the hook.
+		// libplacebo 7.360.1 still logs "Attempted to modify an immutable shader!" here: that is its own
+		// symptom of the bug the repair compensates for, so this test does not demand a clean log.
+		TEST_METHOD(PreOutputHookWithTheRepairKeepsTenBitLimitedCodesIncludingBtbAndWtw)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			const std::vector<int> codes = { 4, 16, 40, 64, 100, 300, 502, 700, 900, 940, 980, 1019 };
+			const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
+			ExtendedRangeGpuProbe::Case c;
+			c.sourcePrimaries = PL_COLOR_PRIM_BT_709;
+			c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+			c.sourceTransfer = PL_COLOR_TRC_GAMMA22;
+			c.outputTransfer = PL_COLOR_TRC_GAMMA22;
+			c.on = true;   // preserve_extended_range: BTB/WTW kept (owner rule)
+
+			std::string log;
+			fixture.CaptureLog(&log);
+			const ExtendedRangeGpuProbe::Result plain = ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, c);
+			fixture.CaptureLog(nullptr);
+			Assert::IsTrue(plain.ok, ExtendedRangeGpuProbe::ToWide("reference render: " + plain.error).c_str());
+			const std::vector<int> reference = ExtendedRangeGpuProbe::Columns(plain, static_cast<int>(codes.size()), 1.0);
+
+			LedDrive::MeasurementHook measurement;
+			const double weights[3] = { 0.2126, 0.7152, 0.0722 };
+			measurement.SetFrame({}, weights);
+			OutputEncodingRepair::Hook repair;
+			OcclusionMask::Hook mask;
+			OutputSegments::OutputFinishSegment s3(repair, mask);
+			pl_color_repr targetRepr{};
+			targetRepr.sys = PL_COLOR_SYSTEM_RGB;
+			targetRepr.levels = PL_COLOR_LEVELS_LIMITED;
+			targetRepr.bits.sample_depth = 10;
+			targetRepr.bits.color_depth = 10;
+
+			std::vector<const pl_hook*> hooks = { measurement.Hook() };
+			s3.BeginFrame();
+			const pl_render_errors before = pl_renderer_get_errors(fixture.Renderer());
+			const bool inserted = s3.Repair(hooks, &before, PL_LUT_UNKNOWN, targetRepr);
+#if PL_API_VER < 377
+			Assert::IsTrue(inserted, L"7.360.1: a texture-input PRE_OUTPUT hook must bring the repair");
+			Assert::IsTrue(hooks.front() == repair.Get(), L"the repair runs first at OUTPUT");
+#else
+			Assert::IsFalse(inserted, L"API 377 encodes after PRE_OUTPUT itself: no repair (it would encode twice)");
+#endif
+			const unsigned long long appliedBefore = repair.Applied();
+			c.extraHooks = hooks;
+			fixture.CaptureLog(&log);
+			const ExtendedRangeGpuProbe::Result hooked = ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, c);
+			fixture.CaptureLog(nullptr);
+			Assert::IsTrue(hooked.ok, ExtendedRangeGpuProbe::ToWide("hooked render: " + hooked.error).c_str());
+			const pl_render_errors after = pl_renderer_get_errors(fixture.Renderer());
+			Assert::AreEqual(0, after.num_disabled_hooks, L"libplacebo disabled a hook: the repair cannot be judged");
+#if PL_API_VER < 377
+			Assert::IsTrue(repair.Applied() > appliedBefore, L"the repair hook really ran (readback below is not vacuous)");
+#endif
+			const std::vector<int> repaired = ExtendedRangeGpuProbe::Columns(hooked, static_cast<int>(codes.size()), 1.0);
+			const std::string text = "codes " + ExtendedRangeGpuProbe::Join(codes) + " | plain " +
+				ExtendedRangeGpuProbe::Join(reference) + " | PRE_OUTPUT hook + repair " + ExtendedRangeGpuProbe::Join(repaired);
+			Logger::WriteMessage((text + "\n").c_str());
+			for (size_t i = 0; i < codes.size(); ++i)
+			{
+				const int ideal = ExtendedRangeGpuProbe::Ideal(codes[i], 2.2, 2.2);
+				const std::string at = "code " + std::to_string(codes[i]) + ": " + text;
+				Assert::IsTrue(std::abs(repaired[i] - ideal) <= 1,
+					ExtendedRangeGpuProbe::ToWide("target encoding/range contract (10-bit limited) broken at " + at).c_str());
+				Assert::IsTrue(std::abs(repaired[i] - reference[i]) <= 1,
+					ExtendedRangeGpuProbe::ToWide("differs from the same render without the hook at " + at).c_str());
+			}
+			const size_t black = 3, white = 9;   // codes 64 and 940
+			Assert::IsTrue(repaired[0] < repaired[black] && repaired[2] < repaired[black],
+				ExtendedRangeGpuProbe::ToWide("below-black codes must stay below black: " + text).c_str());
+			Assert::IsTrue(repaired[10] > repaired[white] && repaired[11] > repaired[white],
+				ExtendedRangeGpuProbe::ToWide("above-white codes must stay above white: " + text).c_str());
+			AssertCleanLibplaceboLogExceptPreOutputBug(log, "PRE_OUTPUT hook + repair readback");
+
+#if PL_API_VER < 377
+			// Same-object negative control: the very same hook and frame WITHOUT the repair is broken on 7.360.1
+			// (the range is dropped), so the readback above is what the repair puts back.
+			c.extraHooks = { measurement.Hook() };
+			const ExtendedRangeGpuProbe::Result broken = ExtendedRangeGpuProbe::Render(fixture.Gpu(), fixture.Renderer(), planes, c);
+			Assert::IsTrue(broken.ok);
+			const std::vector<int> dropped = ExtendedRangeGpuProbe::Columns(broken, static_cast<int>(codes.size()), 1.0);
+			Assert::IsTrue(std::abs(dropped[black] - reference[black]) > 8 || std::abs(dropped[white] - reference[white]) > 8,
+				ExtendedRangeGpuProbe::ToWide("without the repair 7.360.1 should drop the limited range: plain " +
+					ExtendedRangeGpuProbe::Join(reference) + " | unrepaired " + ExtendedRangeGpuProbe::Join(dropped)).c_str());
+#endif
+			measurement.Release();
+		}
+
 		// The cinema path (stage 6a re-audit): limited range on a 10-bit
 		// swapchain with colour depth 8. libplacebo hands the OUTPUT stage code
 		// k as 4k/1023 (= k/255.75), and the sigma-delta must read it so: with

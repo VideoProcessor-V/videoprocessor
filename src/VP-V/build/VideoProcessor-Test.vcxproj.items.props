@@ -1689,6 +1689,17 @@
     <ClCompile Include="..\VP-V\modules\scaling\rebase\tests\RebaseWarmupJobTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <!-- soak-shader (red tests): render-thread shader-compile counter + motion warm-up key/gate -->
+    <ClCompile Include="..\VP-V\core\tests\ShaderCompileCounterTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\tests\MotionWarmupTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\tests\MotionWarmupJobTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\scaling\geometry\tests\SourceGeometrySetTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -1860,6 +1871,7 @@
     <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackHarness.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelBlocksGolden.generated.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakCommon.h" />
+    <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakDetectors.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariants.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTypes.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.h" />

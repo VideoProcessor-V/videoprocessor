@@ -36,6 +36,7 @@
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
 
 #include <algorithm>
 #include <atomic>
@@ -740,6 +741,13 @@ namespace
 		long long gpuUnattributed = -1;
 		std::string gpuUnattributedDetail;
 		int postWarmupShaderCompiles = 0;
+		// soak-shader: as in VirtualHdmiSoakCommon.h, postWarmupShaderCompiles also charges the renderer's compile
+		// counter (SoakCommon::ChargeShaderCompileWindow); the log scan stays as the second signal.
+		int postWarmupLogCompiles = 0;
+		long long postWarmupRenderCompiles = -1;
+		long long postWarmupAmbiguousCompiles = -1;
+		std::string shaderCompileDetail;
+		int allowedKnownPreOutputErrors = 0;
 		int logErrorsOrNans = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		std::string errorDetail;
@@ -916,6 +924,7 @@ namespace
 	void ParseLogDiagnostics(const std::vector<std::string>& log, size_t warmupLogMark, SoakLegResult& out)
 	{
 		out.adapterName = ParseAdapterNameFromLog(log);
+		SoakCommon::LibplaceboErrorScan libplaceboErrors;
 		for (size_t i = 0; i < log.size(); ++i)
 		{
 			const std::string& line = log[i];
@@ -988,7 +997,15 @@ namespace
 				if (out.errorDetail.empty())
 					out.errorDetail = line;
 			}
+
+			if (libplaceboErrors.Fails(line))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = line;
+			}
 		}
+		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
 	}
 
 	size_t CurrentLogCount()
@@ -1036,6 +1053,10 @@ namespace
 		bool subtitleRelocation = false;
 		bool applySnapshotBeforeBuild = false;
 		bool plainConfig = false;
+		// soak-shader: see VirtualHdmiSoakCommon.h SoakLegOptions (false ONLY for Original-pathway legs / legs
+		// that expect preparation-worker warm-ups after the mark).
+		bool expectShaderCounter = true;
+		bool expectWorkerWarmups = false;
 		bool allowOccludedOffscreen = false; // opt-in for isolated desktop where DXGI Present returns OCCLUDED while GPU renders & captures normally
 		std::string customDllPath;
 		HWND reuseHwnd = nullptr;
@@ -1157,11 +1178,25 @@ namespace
 		uint64_t lastGpuSeq = 0;
 		size_t capturesRequested = 0;
 		size_t warmupLogMark = 0;
+		// soak-shader 4b.5: the warm-up mark on the RENDERER's clock (presented / GPU-completed warmupFrames
+		// frames of this leg), and the compile-counter window from it to the leg's end.
+		const uint64_t firstMainLoopSeq = seq + 1;
+		const bool measuresPostWarmup = opt.totalFrames > opt.warmupFrames;
+		const uint64_t warmupTargetSeq = firstMainLoopSeq + static_cast<uint64_t>((std::max)(0, opt.warmupFrames));
+		bool warmupMarked = false;
+		SoakCommon::ShaderCompileWindow compileWindow;
+		auto takeWarmupMark = [&]() {
+			if (warmupMarked || !SoakCommon::RendererReachedSourceSeq(handle.renderer, warmupTargetSeq))
+				return;
+			warmupMarked = true;
+			warmupLogMark = CurrentLogCount();
+			compileWindow.Open(SoakCommon::SampleShaderCompiles(handle.extension), "the warm-up mark");
+		};
 
 		for (int f = 0; f < opt.totalFrames; ++f)
 		{
-			if (f == opt.warmupFrames)
-				warmupLogMark = CurrentLogCount();
+			if (measuresPostWarmup && f >= opt.warmupFrames)
+				takeWarmupMark();
 
 			const size_t slot = static_cast<size_t>(logicalTick) % ringCount;
 			std::vector<BYTE>& slotBuf = ring[slot];
@@ -1317,12 +1352,46 @@ namespace
 		if (VpvCalls::GetFallbacksStatus(handle.extension, status))
 			res.fallbacksStatus = CStringA(status).GetString();
 
+		if (measuresPostWarmup)
+		{
+			const auto markDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (!warmupMarked && std::chrono::steady_clock::now() < markDeadline)
+			{
+				takeWarmupMark();
+				PumpWindowMessages();
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			compileWindow.Close(SoakCommon::SampleShaderCompiles(handle.extension), "the leg's end");
+			if (!warmupMarked)
+				compileWindow.Fail("the renderer never reached the warm-up mark (source seq " + std::to_string(warmupTargetSeq) + ")");
+		}
+
 		handle.Close();
 		{
 			std::lock_guard<std::mutex> guard(g_soakLogMutex);
 			res.log = g_soakLog;
 		}
 		ParseLogDiagnostics(res.log, warmupLogMark, res);
+		res.postWarmupLogCompiles = res.postWarmupShaderCompiles;
+		if (measuresPostWarmup)
+		{
+			res.postWarmupRenderCompiles = compileWindow.broken ? -1 : compileWindow.render;
+			res.postWarmupAmbiguousCompiles = compileWindow.broken ? -1 : compileWindow.ambiguous;
+			res.shaderCompileDetail = compileWindow.detail;
+			std::string why;
+			const long long charged =
+				SoakCommon::ChargeShaderCompileWindow(compileWindow, opt.expectShaderCounter, opt.expectWorkerWarmups, why);
+			if (!why.empty())
+				res.shaderCompileDetail += (res.shaderCompileDetail.empty() ? "" : "; ") + why;
+			res.postWarmupShaderCompiles += static_cast<int>((std::min)(charged, 1000000LL));
+			if (!opt.expectShaderCounter && !compileWindow.broken)
+			{
+				Assert::AreEqual(0LL, compileWindow.render,
+					WideOf(opt.name + ": shader-compile counter reported render compiles on a leg that expects it inactive").c_str());
+				Assert::AreEqual(0LL, compileWindow.ambiguous,
+					WideOf(opt.name + ": shader-compile counter reported ambiguous compiles on a leg that expects it inactive").c_str());
+			}
+		}
 		return res;
 	}
 
@@ -1951,6 +2020,7 @@ namespace VideoProcessorTest
 				bool p4FlipToVpvRestart = false;
 				SoakLegOptions opt4a;
 				opt4a.name = "Phase4a Original Baseline";
+				opt4a.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 				opt4a.configText = kP4OrigBody;
 				opt4a.width = 1920;
 				opt4a.height = 1080;
@@ -1990,6 +2060,7 @@ namespace VideoProcessorTest
 				bool p4FlipToOrigRestart = false;
 				SoakLegOptions opt4b = opt4a;
 				opt4b.name = "Phase4b VP-V Active";
+				opt4b.expectShaderCounter = true;   // soak-shader: VP-V (copied from an Original leg)
 				opt4b.configText = kP4VpvBody;
 				opt4b.totalFrames = 24;
 				opt4b.captureAtFrames = { 18 };

@@ -54,6 +54,7 @@
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
 #include <VP-V/tests/support/DolbyVisionTunnelSender.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
@@ -1885,7 +1886,18 @@ namespace SoakCommon
 		std::string computeOnceDuplicateDetail;
 		std::string gpuUnattributedDetail;
 		int postWarmupShaderCompiles = 0;
+		// soak-shader: postWarmupShaderCompiles is the SUM of two independent signals, so every existing
+		// "== 0" assertion requires both to be 0: the log-text scan (kept below, duration/log-level bound)
+		// and the renderer's own pl_cache compile counter (VpvCalls::GetShaderCompileStats), read at the
+		// renderer-side warm-up mark and at the leg's end. A counter that cannot be read fails closed.
+		int postWarmupLogCompiles = 0;
+		long long postWarmupRenderCompiles = -1;
+		long long postWarmupAmbiguousCompiles = -1;
+		bool shaderCompileCounterBroken = false;
+		std::string shaderCompileDetail;
 		int logErrorsOrNans = 0;
+		// soak-shader B1: libplacebo 7.360.1 PRE_OUTPUT-bug lines accepted because the repair was active.
+		int allowedKnownPreOutputErrors = 0;
 		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
@@ -1968,6 +1980,7 @@ namespace SoakCommon
 		size_t warmupLogMark, SoakLegResult& out)
 	{
 		out.adapterName = ParseAdapterNameFromLog(log);
+		LibplaceboErrorScan libplaceboErrors;
 		for (size_t i = 0; i < log.size(); ++i)
 		{
 			const std::string& line = log[i];
@@ -2070,7 +2083,15 @@ namespace SoakCommon
 				if (out.errorDetail.empty())
 					out.errorDetail = line;
 			}
+
+			if (libplaceboErrors.Fails(line))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = line;
+			}
 		}
+		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
 	}
 
 	inline std::string LogTail(const std::vector<std::string>& log, size_t maxLines = 25)
@@ -2127,6 +2148,13 @@ namespace SoakCommon
 		bool overrideResetLatchAfter = false;
 		bool resetLatchAfterRun = true;
 		bool allowOccludedOffscreen = false;
+		// soak-shader: true only for a leg that EXPECTS preparation-worker warm-ups after the warm-up mark;
+		// then compiles in frame windows that overlap a worker job are reported but not charged.
+		bool expectWorkerWarmups = false;
+		// soak-shader: the VP-V render-thread compile counter must be readable and is charged (true, the
+		// default). False ONLY for Original-pathway legs: the counter is expected inactive there and is checked
+		// as a positive control (no growth); the log scan still applies.
+		bool expectShaderCounter = true;
 		std::string customDllPath;
 		HWND reuseHwnd = nullptr;
 		bool keepHwndOnClose = false;
@@ -2282,14 +2310,36 @@ namespace SoakCommon
 		size_t capturesRequested = 0;
 		size_t warmupLogMark = 0;
 		res.firstMainLoopSeq = seq + 1;
+		// soak-shader 4b.5: the warm-up mark is taken on the RENDERER's clock (it has presented or GPU-completed
+		// warmupFrames frames of this leg), not on the harness's sends; the budget stays warmupFrames frames.
+		const bool measuresPostWarmup = opt.totalFrames > opt.warmupFrames;
+		const uint64_t warmupTargetSeq = res.firstMainLoopSeq + static_cast<uint64_t>((std::max)(0, opt.warmupFrames));
+		bool warmupMarked = false;
+		ShaderCompileWindow compileWindow;
+		bool compileRebaselinePending = false;
+		uint64_t compileRebaselineAfterSeq = 0;
+		auto takeWarmupMark = [&]() {
+			if (warmupMarked || !RendererReachedSourceSeq(handle.renderer, warmupTargetSeq))
+				return;
+			warmupMarked = true;
+			warmupLogMark = CurrentLogCount();
+			compileWindow.Open(SampleShaderCompiles(handle.extension), "the warm-up mark");
+		};
 
 		for (int f = 0; f < opt.totalFrames; ++f)
 		{
 			if (f == opt.warmupFrames)
 			{
-				warmupLogMark = CurrentLogCount();
 				if (opt.onWarmupComplete)
 					opt.onWarmupComplete();
+			}
+			if (measuresPostWarmup && f >= opt.warmupFrames)
+				takeWarmupMark();
+			if (compileRebaselinePending && RendererReachedSourceSeq(handle.renderer, compileRebaselineAfterSeq + 1))
+			{
+				// The rebuilt renderer has rendered its first frame of this leg: measure it from here on.
+				compileRebaselinePending = false;
+				compileWindow.Open(SampleShaderCompiles(handle.extension), "the first frame after a mid-leg rebuild");
 			}
 
 			const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
@@ -2329,6 +2379,14 @@ namespace SoakCommon
 				// existing HWND while preserving accumulated LogLines() across both instances.
 				const HWND keptHwnd = handle.hwnd;
 				const bool prevOwnsHwnd = handle.ownsHwnd;
+				// soak-shader: close the old instance's counter window; the new instance is measured from its
+				// first rendered frame of this leg (its counter starts at zero with its own pl_cache).
+				if (compileWindow.open)
+				{
+					compileWindow.Close(SampleShaderCompiles(handle.extension), "a mid-leg rebuild");
+					compileRebaselinePending = true;
+					compileRebaselineAfterSeq = seq;
+				}
 				handle.ownsHwnd = false;
 				const auto rebuildCloseStart = std::chrono::steady_clock::now();
 				handle.Close();
@@ -2580,6 +2638,29 @@ namespace SoakCommon
 		if (VpvCalls::GetModuleStatus(handle.extension, "vp", status))
 			res.vpModuleStatus = CStringA(status).GetString();
 
+		// soak-shader: a renderer that lags its sends reaches the mark late; give it a bounded chance,
+		// then close the window after the last frame. A window that never opened fails closed.
+		if (measuresPostWarmup)
+		{
+			const auto markDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (!warmupMarked && std::chrono::steady_clock::now() < markDeadline)
+			{
+				takeWarmupMark();
+				PumpWindowMessages();
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			if (compileRebaselinePending && RendererReachedSourceSeq(handle.renderer, compileRebaselineAfterSeq + 1))
+			{
+				compileRebaselinePending = false;
+				compileWindow.Open(SampleShaderCompiles(handle.extension), "the first frame after a mid-leg rebuild");
+			}
+			compileWindow.Close(SampleShaderCompiles(handle.extension), "the leg's end");
+			if (!warmupMarked)
+				compileWindow.Fail("the renderer never reached the warm-up mark (source seq " + std::to_string(warmupTargetSeq) + ")");
+			if (compileRebaselinePending)
+				compileWindow.Fail("the rebuilt renderer never rendered a frame of this leg");
+		}
+
 		const auto closeStart = std::chrono::steady_clock::now();
 		handle.Close();
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(
@@ -2596,6 +2677,28 @@ namespace SoakCommon
 			logTimes = LogTimes();
 		}
 		ParseLogDiagnostics(res.log, logTimes, warmupLogMark, res);
+		res.postWarmupLogCompiles = res.postWarmupShaderCompiles;
+		if (measuresPostWarmup)
+		{
+			res.shaderCompileCounterBroken = compileWindow.broken;
+			res.postWarmupRenderCompiles = compileWindow.broken ? -1 : compileWindow.render;
+			res.postWarmupAmbiguousCompiles = compileWindow.broken ? -1 : compileWindow.ambiguous;
+			res.shaderCompileDetail = compileWindow.detail;
+			std::string why;
+			const long long charged = ChargeShaderCompileWindow(compileWindow, opt.expectShaderCounter, opt.expectWorkerWarmups, why);
+			if (!why.empty())
+				res.shaderCompileDetail += (res.shaderCompileDetail.empty() ? "" : "; ") + why;
+			res.postWarmupShaderCompiles += static_cast<int>((std::min)(charged, 1000000LL));
+			if (!opt.expectShaderCounter && !compileWindow.broken)
+			{
+				// Positive control for a leg that expects the counter inactive (the Original pathway): a readable
+				// counter must report no growth at all after the warm-up mark.
+				Assert::AreEqual(0LL, compileWindow.render,
+					WideOf(opt.name + ": shader-compile counter reported render compiles on a leg that expects it inactive").c_str());
+				Assert::AreEqual(0LL, compileWindow.ambiguous,
+					WideOf(opt.name + ": shader-compile counter reported ambiguous compiles on a leg that expects it inactive").c_str());
+			}
+		}
 		return res;
 	}
 

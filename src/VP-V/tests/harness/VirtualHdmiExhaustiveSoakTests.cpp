@@ -2064,6 +2064,7 @@ namespace VideoProcessorTest
 				// Clean Original reference hash
 				SoakLegOptions optRefOrig;
 				optRefOrig.name = "Phase10a-CleanOrigRef";
+				optRefOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 				optRefOrig.plainConfig = true;
 				optRefOrig.configText = ReadFileText(cfgCleanOrig);
 				optRefOrig.width = 1920; optRefOrig.height = 1080;
@@ -2185,6 +2186,7 @@ namespace VideoProcessorTest
 				// Step 4: Live return Original -> VP-V in same process and confirm VP-V genuinely re-engages!
 				SoakLegOptions optReturnVpv = optRefOrig;
 				optReturnVpv.name = "Phase10a-ReturnToVpv";
+				optReturnVpv.expectShaderCounter = true;   // soak-shader: back on VP-V (copied from an Original leg)
 				optReturnVpv.configText = ReadFileText(cfgDnOn);
 				optReturnVpv.resetLatchAroundRun = false;
 				optReturnVpv.overrideResetLatchAfter = true;
@@ -4048,6 +4050,7 @@ namespace VideoProcessorTest
 					{
 						SoakLegOptions optCleanOrig;
 						optCleanOrig.name = "Phase13-Run-" + std::to_string(runIdx) + "-CleanOrigBaseline";
+						optCleanOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 						optCleanOrig.plainConfig = true;
 						optCleanOrig.configText = ReadFileText(origCfgPath);
 						optCleanOrig.width = plan.width; optCleanOrig.height = plan.height;
@@ -4347,6 +4350,7 @@ namespace VideoProcessorTest
 
 						SoakLegOptions optOrig;
 						optOrig.name = opt.name + "-PostFlipOriginal";
+						optOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 						optOrig.plainConfig = true;
 						optOrig.configText = ReadFileText(origCfgPath);
 						optOrig.width = plan.width; optOrig.height = plan.height;
@@ -4373,6 +4377,7 @@ namespace VideoProcessorTest
 						// Real same-process return Original -> VP-V (reset latch only AFTER return completes!)
 						SoakLegOptions optReturnVpv = optOrig;
 						optReturnVpv.name = opt.name + "-ReturnToVpv";
+						optReturnVpv.expectShaderCounter = true;   // soak-shader: back on VP-V (copied from an Original leg)
 						optReturnVpv.configText = plan.BuildConfigText(capPath);
 						optReturnVpv.resetLatchAroundRun = false;
 						optReturnVpv.overrideResetLatchAfter = true;
@@ -4451,6 +4456,264 @@ namespace VideoProcessorTest
 
 			// B2: Session succeeded cleanly — allow %TEMP% manifest cleanup unless keep/custom dir requested!
 			manifestScope.MarkSessionPassed();
+		}
+	};
+}
+
+// soak-shader (spec D:\codex\vp-handover\p3-audit\soak-shader-spec.md 4b harness side): CPU tests of the
+// detector's counter windows. The soak legs charge postWarmupShaderCompiles with the renderer's own compile
+// counter (any duration, any log level) on top of the log scan; these prove the accumulation is exact across
+// mid-leg rebuilds and that every unmeasurable window fails closed instead of reading as zero.
+namespace SoakShaderCompileWindowTest
+{
+	inline bool FakeStatsAnswer(IVideoRenderer*, unsigned int& render, unsigned long long& ambiguous, int& objects)
+	{
+		render = 7u;
+		ambiguous = 2ull;
+		objects = 41;
+		return true;
+	}
+
+	inline bool FakeStatsRefuse(IVideoRenderer*, unsigned int& render, unsigned long long& ambiguous, int& objects)
+	{
+		render = 99u;
+		ambiguous = 99ull;
+		objects = 99;
+		return false;
+	}
+
+	inline ShaderCompileSample Sample(long long render, long long ambiguous)
+	{
+		ShaderCompileSample sample;
+		sample.valid = true;
+		sample.render = render;
+		sample.ambiguous = ambiguous;
+		sample.objects = 100 + render + ambiguous;
+		return sample;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakShaderCompileWindowTests)
+	{
+	public:
+		TEST_METHOD(DeltaFromTheMarkToTheEndIsCharged)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(12, 3), "mark");
+			window.Close(Sample(15, 4), "end");
+			Assert::IsFalse(window.broken);
+			Assert::AreEqual(3LL, window.render, L"only compiles after the mark are charged");
+			Assert::AreEqual(1LL, window.ambiguous);
+			Assert::IsFalse(window.detail.empty(), L"a charged window explains itself");
+		}
+
+		TEST_METHOD(QuietWindowChargesNothing)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(40, 0), "mark");
+			window.Close(Sample(40, 0), "end");
+			Assert::IsFalse(window.broken);
+			Assert::AreEqual(0LL, window.render);
+			Assert::AreEqual(0LL, window.ambiguous);
+		}
+
+		TEST_METHOD(RebuildSplitsTheWindowAndBothHalvesAreCharged)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(5, 0), "mark");
+			window.Close(Sample(7, 0), "rebuild");
+			window.Open(Sample(0, 0), "first frame after rebuild");   // a new instance counts from zero
+			window.Close(Sample(1, 2), "end");
+			Assert::IsFalse(window.broken, L"a rebuild with a re-opened window is measurable");
+			Assert::AreEqual(3LL, window.render, L"2 before the rebuild + 1 after it");
+			Assert::AreEqual(2LL, window.ambiguous);
+		}
+
+		TEST_METHOD(UnreadableOrBackwardCounterFailsClosed)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			{
+				ShaderCompileWindow window;
+				window.Open(ShaderCompileSample{}, "mark");
+				window.Close(Sample(0, 0), "end");
+				Assert::IsTrue(window.broken, L"no counter at the mark: fail closed");
+				Assert::IsFalse(window.detail.empty());
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(3, 0), "mark");
+				window.Close(ShaderCompileSample{}, "end");
+				Assert::IsTrue(window.broken, L"no counter at the end: fail closed");
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(9, 1), "mark");
+				window.Close(Sample(2, 1), "end");
+				Assert::IsTrue(window.broken, L"a counter that went backwards (an unnoticed reset) is not a zero");
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(9, 4), "mark");
+				window.Close(Sample(9, 0), "end");
+				Assert::IsTrue(window.broken, L"an ambiguous counter that went backwards fails closed too");
+			}
+		}
+
+		TEST_METHOD(ReadShaderCompileStatsMapsAnswerAndRefusal)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			int anchor = 0;
+			IVideoRenderer* fake = reinterpret_cast<IVideoRenderer*>(&anchor);   // never dereferenced by the fakes
+			const ShaderCompileSample answered = ReadShaderCompileStats(&FakeStatsAnswer, fake);
+			Assert::IsTrue(answered.valid);
+			Assert::AreEqual(7LL, answered.render);
+			Assert::AreEqual(2LL, answered.ambiguous);
+			Assert::AreEqual(41LL, answered.objects);
+			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsRefuse, fake).valid, L"a refusing renderer is not a zero");
+			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsAnswer, nullptr).valid, L"no renderer is not a zero");
+			Assert::IsFalse(SampleShaderCompiles(nullptr).valid, L"the real export path: no renderer, no sample");
+		}
+	};
+}
+
+// soak-shader B1 (spec 5c "B1 outcome"): the soak's error scanner fails on every libplacebo error, with ONE
+// documented exception (libplacebo 7.360.1's PRE_OUTPUT-bug line, exactly, after the repair is active).
+namespace SoakLibplaceboErrorScanTest
+{
+	const char* const kRepairLine = "P 4502 | libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=2)";
+	const char* const kKnownBugLine = "P 4621 | libplacebo [error]: Attempted to modify an immutable shader!";
+
+	inline SoakLegResult Scan(const std::vector<std::string>& log)
+	{
+		SoakLegResult res;
+		const std::vector<std::chrono::steady_clock::time_point> noTimes;
+		ParseLogDiagnostics(log, noTimes, 0, res);
+		return res;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakLibplaceboErrorScanTests)
+	{
+	public:
+		TEST_METHOD(KnownPreOutputBugLineIsAcceptedOnlyWithTheRepairActive)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult withRepair = Scan({ kRepairLine, kKnownBugLine, kKnownBugLine });
+			Assert::AreEqual(0, withRepair.logErrorsOrNans, L"the documented 7.360.1 symptom is accepted with the repair active");
+			Assert::AreEqual(2, withRepair.allowedKnownPreOutputErrors, L"and counted, not ignored");
+
+			// Negative control: the same message in a leg where the repair never became active fails.
+			const SoakLegResult withoutRepair = Scan({ kKnownBugLine });
+			Assert::AreEqual(1, withoutRepair.logErrorsOrNans, L"without an active repair the message is a real error");
+			Assert::AreEqual(0, withoutRepair.allowedKnownPreOutputErrors);
+			Assert::IsFalse(withoutRepair.errorDetail.empty(), L"the failing line is reported");
+		}
+
+		TEST_METHOD(KnownBugLineBeforeTheRepairBecomesActiveFails)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kKnownBugLine, kRepairLine, kKnownBugLine });
+			Assert::AreEqual(1, res.logErrorsOrNans, L"only lines after the repair-active line are accepted");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(AnyOtherLibplaceboErrorFailsEvenWithTheRepairActive)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const std::vector<std::string> others = {
+				"P 5000 | libplacebo [error]: Failed creating render pass for dispatch",
+				"P 5001 | libplacebo [error]: Attempted to modify an immutable shader! (and something else)",
+				"P 5002 | libplacebo [error]: attempted to modify an immutable shader!",
+				"P 5003 | libplacebo [fatal]: Attempted to modify an immutable shader!",
+			};
+			for (const std::string& other : others)
+			{
+				const SoakLegResult res = Scan({ kRepairLine, other });
+				Assert::AreEqual(1, res.logErrorsOrNans, WideOf("must fail: " + other).c_str());
+				Assert::AreEqual(0, res.allowedKnownPreOutputErrors, WideOf("not the documented entry: " + other).c_str());
+			}
+		}
+
+		TEST_METHOD(TrailingCarriageReturnStillMatchesTheExactEntry)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kRepairLine, std::string(kKnownBugLine) + "\r" });
+			Assert::AreEqual(0, res.logErrorsOrNans);
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(LegWithoutLibplaceboErrorsIsClean)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kRepairLine, "P 4700 | libplacebo [warn]: something harmless" });
+			Assert::AreEqual(0, res.logErrorsOrNans, L"warnings are not errors for this scanner");
+			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+	};
+}
+
+// soak-shader: SoakLegOptions::expectShaderCounter (integrator ruling). VP-V legs fail closed on an unmeasurable
+// counter; Original-pathway legs expect it inactive and check that as a positive control.
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakShaderCounterExpectationTests)
+	{
+	public:
+		TEST_METHOD(VpvLegChargesGrowthAndFailsClosedWhenUnmeasurable)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			std::string why;
+			ShaderCompileWindow quiet;
+			quiet.Open(Sample(4, 0), "mark");
+			quiet.Close(Sample(4, 0), "end");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(quiet, true, false, why));
+			Assert::IsTrue(why.empty());
+
+			ShaderCompileWindow grew;
+			grew.Open(Sample(4, 1), "mark");
+			grew.Close(Sample(6, 3), "end");
+			Assert::AreEqual(4LL, ChargeShaderCompileWindow(grew, true, false, why), L"render + ambiguous are charged");
+			Assert::AreEqual(2LL, ChargeShaderCompileWindow(grew, true, true, why), L"a worker-warm-up leg is charged render only");
+
+			ShaderCompileWindow unreadable;
+			unreadable.Open(ShaderCompileSample{}, "mark");
+			Assert::AreEqual(1LL, ChargeShaderCompileWindow(unreadable, true, false, why), L"VP-V leg: unreadable fails closed");
+			Assert::IsFalse(why.empty());
+		}
+
+		TEST_METHOD(OriginalLegAcceptsAnInactiveCounterAndRejectsGrowth)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			std::string why;
+			ShaderCompileWindow unreadable;
+			unreadable.Open(ShaderCompileSample{}, "mark");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(unreadable, false, false, why), L"Original: an unreadable counter is inactive");
+			Assert::IsTrue(why.empty());
+
+			ShaderCompileWindow zero;
+			zero.Open(Sample(0, 0), "mark");
+			zero.Close(Sample(0, 0), "end");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(zero, false, false, why), L"Original: a readable counter without growth passes");
+
+			// Positive control: a counter that DOES count on an Original leg is not "inactive".
+			ShaderCompileWindow active;
+			active.Open(Sample(2, 0), "mark");
+			active.Close(Sample(3, 1), "end");
+			Assert::AreEqual(2LL, ChargeShaderCompileWindow(active, false, false, why), L"Original: growth is charged");
+			Assert::IsFalse(why.empty());
+
+			ShaderCompileWindow backwards;
+			backwards.Open(Sample(5, 0), "mark");
+			backwards.Close(Sample(1, 0), "end");
+			Assert::IsTrue(backwards.wentBackwards);
+			Assert::AreEqual(1LL, ChargeShaderCompileWindow(backwards, false, false, why), L"a backward counter always fails");
 		}
 	};
 }
