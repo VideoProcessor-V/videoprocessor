@@ -35,6 +35,13 @@ namespace VideoProcessorTest
 			}
 			bool LabelsFor(uint64_t, CameraLink::CameraConsumer, CameraLink::CameraLabelsView&) override { return false; }
 			std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t) override { return nullptr; }
+
+			// P-CAMERA-ACQUIRE Addendum 2: the scheduler reads camera(N) and its on-time verdict from the P7 SLOT. `rec` is mirrored there
+			// for the frames these tests guide (as CausalRecord serves it for every s >= 1; frame 0 stays empty). Wire() gives a scheduler
+			// the slot; at the base it has no slot seam and keeps reading this link (unchanged).
+			static constexpr uint64_t kLastFrame = 4;
+			CameraLinkTest::P7SlotFeed feed;
+			void Wire(CameraLink::GuidanceScheduler& s) { CameraLinkTest::TrySetP7Source(s, feed.Source(), 0); }
 		};
 
 		void Fill(Link& l)
@@ -45,6 +52,8 @@ namespace VideoProcessorTest
 			l.field = CameraLinkTest::CopyOf(f, 1);
 			CameraModel::Fitter fitter;
 			l.rec = std::make_shared<const CameraModel::CameraMotion>(fitter.Fit(f.Input(1.0 / 24, 1)));
+			for (uint64_t s = 1; s <= Link::kLastFrame; ++s)
+				Assert::IsTrue(l.feed.Put(s, *l.rec), L"premise: camera(s) mirrored into the P7 slot");
 		}
 
 		CameraLink::GuidanceSettings Settings()
@@ -113,7 +122,9 @@ namespace VideoProcessorTest
 			Link link;
 			Fill(link);
 			CameraLink::GuidanceScheduler lane(link, Settings());
+			link.Wire(lane);
 			CameraLink::GuidanceScheduler live(link, Settings());
+			link.Wire(live);
 			Assert::IsTrue(lane.PublishLane(3), L"the worker published first");
 			const CameraLink::GuideResult a = lane.Guide(3);
 			const CameraLink::GuideResult b = live.Guide(3);
@@ -130,6 +141,7 @@ namespace VideoProcessorTest
 			Link link;
 			Fill(link);
 			CameraLink::GuidanceScheduler s(link, Settings());
+			link.Wire(s);
 			const CameraLink::GuideResult live = s.Guide(3);
 			Assert::IsTrue(live.frame != nullptr && !live.fromLane);
 			Assert::IsFalse(s.PublishLane(3), L"the render asked first");
@@ -165,7 +177,9 @@ namespace VideoProcessorTest
 			Fill(link);
 			CameraLink::GuidanceSettings st = Settings();
 			CameraLink::GuidanceScheduler lane(link, st);
+			link.Wire(lane);
 			CameraLink::GuidanceScheduler live(link, st);
+			link.Wire(live);
 			// Trip both governors (narrow + E1 off, model global / static stay).
 			const float bad[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 			for (CameraLink::GuidanceScheduler* s : { &lane, &live })
@@ -189,6 +203,7 @@ namespace VideoProcessorTest
 			Link link;
 			Fill(link);
 			CameraLink::GuidanceScheduler s(link, Settings());
+			link.Wire(s);
 			Assert::IsFalse(s.PublishLane(0), L"no camera(0): nothing to build, nothing stored");
 			Assert::AreEqual(uint64_t(0), s.Counters().lanePublished);
 			Assert::IsTrue(s.PublishLane(4));   // built with narrow + E1 on

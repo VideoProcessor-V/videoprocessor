@@ -74,6 +74,30 @@ namespace VideoProcessorTest
 			bool LabelsFor(uint64_t, CameraLink::CameraConsumer, CameraLink::CameraLabelsView&) override { return false; }
 			std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t) override { return nullptr; }
 
+			// P-CAMERA-ACQUIRE Addendum 2: the scheduler and the lane job read camera(N) and its on-time verdict from the P7 SLOT. Every
+			// record of this fake is mirrored there with the on-time block that gives the cause `late` names (none: on time from an ahead
+			// field; NoAheadPair: a seed record; Bridged: the on-time bit clear; Stale: published under a stamp a resync has since moved;
+			// NotPublished: not in the slot). Set `late` BEFORE the record is added (the header's stamp is the publish's). Each scheduler
+			// and lane job gets the slot through Wire(). At the base they have no slot seam and keep reading this fake (unchanged).
+			CameraLinkTest::P7SlotFeed feed;
+			void Sync(uint64_t seq)
+			{
+				auto it = late.find(seq);
+				const CameraLink::OnTimeMiss m = it == late.end() ? CameraLink::OnTimeMiss::None : it->second;
+				if (m == CameraLink::OnTimeMiss::NotPublished)
+				{
+					Assert::IsFalse(feed.Has(seq), L"premise: a NotPublished camera(seq) was never put into the P7 slot");
+					return;
+				}
+				const uint8_t flags = m == CameraLink::OnTimeMiss::NoAheadPair ? CameraLinkTest::kOnTimeFlagOnTime
+					: m == CameraLink::OnTimeMiss::Bridged ? CameraLinkTest::kOnTimeFlagOriginAhead : CameraLinkTest::kOnTimeAhead;
+				const bool honoured = m != CameraLink::OnTimeMiss::Stale;
+				Assert::IsTrue(honoured || !feed.Has(seq), L"premise: a Stale camera(seq) is marked before its first publish");
+				Assert::IsTrue(feed.Put(seq, *records[seq], flags, honoured), L"premise: camera(seq) mirrored into the P7 slot");
+			}
+			template <class T>
+			void Wire(T& target) { CameraLinkTest::TrySetP7Source(target, feed.Source(), 0); }
+
 			void AddPan(uint64_t seq, double tx = 12)
 			{
 				CameraSynth::Field f(CameraSynth::Grid4K());
@@ -82,6 +106,7 @@ namespace VideoProcessorTest
 				CameraModel::PairInput in = f.Input(1.0 / 24, seq);
 				CameraModel::Fitter fitter;
 				records[seq] = std::make_shared<const CameraModel::CameraMotion>(fitter.Fit(in));
+				Sync(seq);
 			}
 
 			// camera(seq) measured its pair over `seconds` (SameCameraPair compares it with the matcher's pair duration).
@@ -90,6 +115,7 @@ namespace VideoProcessorTest
 				auto r = std::make_shared<CameraModel::CameraMotion>(*records[seq]);
 				r->pairSeconds = seconds;
 				records[seq] = r;
+				Sync(seq);
 			}
 		};
 
@@ -253,9 +279,11 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			bool p4Published = false;
 			sched.SetContextProvider([&p4Published](uint64_t, CameraLink::PairContext&) { return p4Published; });
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(1), job.Pending(), L"d = 0: the pair the camera just fitted is wanted");
 			Assert::AreEqual(size_t(0), job.Pump(), L"P4(2) is not published yet");
@@ -273,10 +301,12 @@ namespace VideoProcessorTest
 		TEST_METHOD(AFitThatIsNotOnTimeWantsNothingAndThePairRunsUnguidedWithItsCause)
 		{
 			WireLink link;
+			link.late[2] = CameraLink::OnTimeMiss::Bridged;   // Addendum 2: set before the record is mirrored into the P7 slot
 			PansAt(link, { 1, 2 });
-			link.late[2] = CameraLink::OnTimeMiss::Bridged;
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(0), job.Pending(), L"camera(2) was not on time: no lane work");
 			Assert::AreEqual(uint64_t(0), job.GetStats().wanted);
@@ -292,12 +322,13 @@ namespace VideoProcessorTest
 		{
 			using CameraLink::OnTimeMiss;
 			WireLink link;
-			PansAt(link, { 1, 2, 3, 4, 5, 6 });
-			link.late[1] = OnTimeMiss::NoAheadPair;
+			link.late[1] = OnTimeMiss::NoAheadPair;   // Addendum 2: the causes are set before the records are mirrored into the P7 slot
 			link.late[2] = OnTimeMiss::NotPublished;
 			link.late[3] = OnTimeMiss::Bridged;
 			link.late[4] = OnTimeMiss::Stale;
+			PansAt(link, { 1, 2, 3, 4, 5, 6 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			for (uint64_t q = 1; q <= 4; ++q)
 				Assert::IsTrue(sched.Guide(q, 1.0 / 24).miss == link.late[q], L"causes a to d");
 			Assert::IsTrue(sched.Guide(5, 2.0 / 24).miss == OnTimeMiss::NotThePair, L"cause e: a fill pair over two camera pairs");
@@ -349,10 +380,13 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2, 3, 5, 6 });   // 4 was a repeat (24p in 30): no field, no record
 			CameraLink::GuidanceScheduler live(link, GuideOn());
+			link.Wire(live);
 			CameraLink::GuidanceScheduler lane(link, GuideOn());
+			link.Wire(lane);
 			const CameraLink::GuideResult b = live.Guide(6);
 			Assert::IsTrue(b.frame != nullptr && b.refusal == CameraLink::Refusal::None);
 			CameraLink::GuideLaneJob job(lane, link);
+			link.Wire(job);
 			job.OnFitDone(6);
 			Assert::AreEqual(size_t(1), job.Pump());
 			const CameraLink::GuideResult a = lane.Guide(6);
@@ -368,10 +402,17 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(1), job.Pump());
-			link.records[2] = std::make_shared<const CameraModel::CameraMotion>(*link.records[2]);   // camera(2) re-published: another record
+			// camera(2) re-published: another record. Addendum 2 keys a lane result on the slot record's id (seq, honoured stamp, content
+			// hash), so the other record is another fit of the pair (other content), not a copy of the same bytes.
+			auto other = std::make_shared<CameraModel::CameraMotion>(*link.records[2]);
+			other->params.h[2] += 0.5;
+			link.records[2] = other;
+			link.Sync(2);
 			const CameraLink::GuideResult r = sched.Guide(2);
 			Assert::IsFalse(r.fromLane, L"another record: the render computes live");
 			Assert::IsTrue(r.frame != nullptr);
@@ -383,6 +424,7 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 3, 4 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			Assert::IsTrue(sched.Guide(3, 1.0 / 24).frame != nullptr);
 			Assert::IsTrue(sched.Guide(4, 1.0 / 24).frame != nullptr);
 			sched.PollSeals();
@@ -416,7 +458,9 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			const CameraLink::GuideResult live = sched.Guide(2);
 			Assert::IsTrue(live.frame != nullptr && !live.fromLane);
 			job.OnFitDone(2);
@@ -431,7 +475,9 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, CameraLink::GuidanceSettings());
+			link.Wire(sched);
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			Assert::IsFalse(sched.LaneWanted());
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(0), job.Pending());
@@ -444,8 +490,10 @@ namespace VideoProcessorTest
 		{
 			WireLink link;
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			sched.SetContextProvider([](uint64_t, CameraLink::PairContext&) { return false; });
 			CameraLink::GuideLaneJob job(sched, link, 2);
+			link.Wire(job);
 			link.AddPan(1);
 			job.OnFitDone(1);
 			job.OnFitDone(1);
@@ -467,7 +515,9 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(1), job.Pump());
 			CameraLink::GuidanceSettings s = GuideOn();
@@ -488,8 +538,10 @@ namespace VideoProcessorTest
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceSettings s = GuideOn();
 			CameraLink::GuidanceScheduler sched(link, s);
+			link.Wire(sched);
 			// A real guide for pair 2 (the same function the lane runs), stored WITHOUT SetSettings: nothing clears the store.
 			CameraLink::GuidanceScheduler maker(link, s);
+			link.Wire(maker);
 			const CameraLink::GuideResult made = maker.Guide(2);
 			Assert::IsTrue(made.frame != nullptr);
 			// Control: stored as built under the scheduler's own thresholds, it is used.
@@ -510,7 +562,9 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::GuideLaneJob job(sched, link);
+			link.Wire(job);
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(1), job.Pump());
 			uint64_t from = 0, to = 0;
@@ -529,6 +583,7 @@ namespace VideoProcessorTest
 			WireLink link;
 			PansAt(link, { 1, 2 });
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			std::atomic<int> calls(0);
 			std::promise<void> inside, release;
 			std::shared_future<void> releaseFuture = release.get_future().share();
@@ -577,7 +632,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TheCoreCallsTheFitObserverAfterThePublishAndKeepsTheTimersHonest)
 		{
-			CameraLinkTest::Rig rig;
+			CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: the slot holds the fit's 240 x 135 blocks
 			FrameAnalysis::Store store;
 			CameraLink::CameraLinkCore core(store);
 			CameraLink::CameraLinkSettings on;
@@ -803,12 +858,15 @@ namespace VideoProcessorTest
 			CameraLink::GuidanceSettings s = GuideOn();
 			s.switches.cutSkip = true;
 			CameraLink::GuidanceScheduler lane(link, s), live(link, s);
+			link.Wire(lane);
+			link.Wire(live);
 			bool render = false;
 			for (CameraLink::GuidanceScheduler* g : { &lane, &live })
 				g->SetContextProvider(CameraLink::MakeContextProvider(&engine, link,
 					[](uint64_t, CameraLink::PairContext& out) { out.cut = true; out.nextPairSeconds = 1.0 / 24; return true; },
 					[&render]() { return render; }, []() { return false; }));
 			CameraLink::GuideLaneJob job(lane, link);
+			link.Wire(job);
 			job.OnFitDone(2);
 			Assert::AreEqual(size_t(1), job.Pump(), L"the lane (worker side: no engine facts) stored it");
 			render = true;
@@ -911,6 +969,7 @@ namespace VideoProcessorTest
 		{
 			WireLink link;
 			CameraLink::GuidanceScheduler sched(link, CameraLink::GuidanceSettings());
+			link.Wire(sched);
 			for (uint64_t p = 3; p < 20; ++p)
 				sched.Guide(p, 1.0 / 24);
 			const std::vector<FallbackCatalog::Decision> d = sched.CollectDecisions();
@@ -929,8 +988,10 @@ namespace VideoProcessorTest
 			auto low = std::make_shared<CameraModel::CameraMotion>(*good);
 			low->confidence = 0.6;
 			link.records[3] = low;
+			link.Sync(3);
 			const uint64_t from = good->pairFrom;   // the matcher's A: the same pair whatever the measured duration
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			Assert::IsTrue(sched.Guide(3, dts[0], from).refusal == CameraLink::Refusal::LowConfidence);
 			std::vector<FallbackCatalog::Decision> d = sched.CollectDecisions();
 			Assert::IsTrue(IsEngaged(d, CameraLink::kIdGuidanceRefused));
@@ -938,6 +999,7 @@ namespace VideoProcessorTest
 				if (x.id == CameraLink::kIdGuidanceRefused)
 					Assert::IsTrue(x.reason.find("camera confidence too low") != std::string::npos, L"the reason is named");
 			link.records[3] = good;
+			link.Sync(3);
 			double elapsed = 0, last = 0;
 			size_t n = 0;
 			while (IsEngaged(sched.CollectDecisions(), CameraLink::kIdGuidanceRefused) && n < 400)
@@ -984,6 +1046,7 @@ namespace VideoProcessorTest
 			CameraLink::GuidanceSettings s;
 			s.switches.narrowWindow = true;
 			CameraLink::GuidanceScheduler sched(link, s);
+			link.Wire(sched);
 			uint64_t pair = 3;
 			sched.Guide(pair, 1.0 / 24);
 			const float bad[4] = { 1.0f, 1.0f, -1.0f, -1.0f };
@@ -1008,6 +1071,7 @@ namespace VideoProcessorTest
 			WireLink link;
 			link.AddPan(3);
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			WireCounts counts;
 			CameraLink::CameraGuidanceHook hook(sched, &counts, link);
 			WireSink sink;
@@ -1037,6 +1101,7 @@ namespace VideoProcessorTest
 			link.AddPan(3);
 			link.Retime(3, 1.0 / 50);
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::CameraGuidanceHook hook(sched, nullptr, link);
 			WireSink sink;
 			VpMotion::EstimateContext c;
@@ -1060,6 +1125,7 @@ namespace VideoProcessorTest
 			link.AddPan(3);
 			link.Retime(3, 1.0 / 50);   // camera(3) measured the 50p pair the matcher is asked about
 			CameraLink::GuidanceScheduler sched(link, GuideOn());
+			link.Wire(sched);
 			CameraLink::CameraGuidanceHook hook(sched, nullptr, link);
 			WireSink sink;
 			VpMotion::EstimateContext c;
@@ -1123,6 +1189,7 @@ namespace VideoProcessorTest
 				CameraLink::MotionBenchWriter bench;
 				bench.Open(p.string().c_str());
 				CameraLink::GuidanceScheduler sched(link, GuideOn());
+				link.Wire(sched);
 				sched.SetBench(&bench);
 				Assert::IsTrue(sched.Guide(3, 1.0 / 24).frame != nullptr);
 				sched.NoteGpuMs(3, 1.5);
