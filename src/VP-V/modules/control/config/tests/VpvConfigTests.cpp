@@ -7534,11 +7534,25 @@ namespace
 			QStringLiteral("td_bokeh_match_delta"),
 			QStringLiteral("td_region_deband"),
 		};
+		// FP2 sid-keys (p3-audit/features/fp2-spec.md): these Source-ID tokens are MERGED - FP2 plumbs the four
+		// keys end to end (parse, schema, Original force, stamp, ApplySourceIdKeys) and gives them live controls on two Input cards
+		// (card ids source_identity and source_identity_rules, which appear as objectName segments "card.<id>"). Exactly these six
+		// tokens; every other source_id* / sid_* key (e.g. source_id_evidence, still setter-only) stays caught. Note that
+		// source_identity_abr_relatch and both card ids DO start with "source_id", so they must be listed here too.
+		// source_resolution_single_axis does not match either prefix and needs no entry.
+		static const QSet<QString> kMergedSidTokens = {
+			QStringLiteral("source_id_consensus"),
+			QStringLiteral("source_id_abr_notice"),
+			QStringLiteral("source_id_safety_rules"),
+			QStringLiteral("source_identity_abr_relatch"),
+			QStringLiteral("source_identity"),
+			QStringLiteral("source_identity_rules"),
+		};
 		auto isUnmergedTdOrSidKey = [](const QString& rawKey) -> bool
 		{
 			const QString k = rawKey.trimmed().toLower();
 			if (k.startsWith(QStringLiteral("sid_")) || k.startsWith(QStringLiteral("source_id")))
-				return true;
+				return !kMergedSidTokens.contains(k);
 			if (k.startsWith(QStringLiteral("td_")) || k.startsWith(QStringLiteral("temporal_detail")))
 				return !kMergedTdV2Tokens.contains(k);
 			return false;
@@ -7546,13 +7560,19 @@ namespace
 		require(isUnmergedTdOrSidKey(QStringLiteral("td_strength")) &&
 			isUnmergedTdOrSidKey(QStringLiteral("temporal_detail_v2")) &&
 			isUnmergedTdOrSidKey(QStringLiteral("sid_s1_mode")) &&
-			isUnmergedTdOrSidKey(QStringLiteral("source_id_consensus")),
+			isUnmergedTdOrSidKey(QStringLiteral("source_id_evidence")) &&
+			isUnmergedTdOrSidKey(QStringLiteral("source_identity_zzz")),
 			"W6-4a Q-1 negative control: scanner must catch unmerged TD and Source-ID S1-S5 keys");
 		require(!isUnmergedTdOrSidKey(QStringLiteral("source_geometry_detect")) &&
 			!isUnmergedTdOrSidKey(QStringLiteral("texture_restore")) &&
 			!isUnmergedTdOrSidKey(QStringLiteral("cut_soft_reset")) &&
 			!isUnmergedTdOrSidKey(QStringLiteral("temporal_detail")) &&
-			!isUnmergedTdOrSidKey(QStringLiteral("td_solver")),
+			!isUnmergedTdOrSidKey(QStringLiteral("td_solver")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("source_id_consensus")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("source_id_abr_notice")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("source_id_safety_rules")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("source_identity_abr_relatch")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("source_identity_rules")),
 			"W6-4a Q-1 negative control: scanner must allow core keys and merged TD v2 keys");
 
 		const Vpv::Table& table = Vpv::TierTable();
@@ -7592,8 +7612,9 @@ namespace
 				return false;
 			};
 			require(hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.card.td_v2.title")) &&
-				hasUnmergedTdOrSidSegment(QStringLiteral("config.vprenderer.source_id_consensus.buttons")) &&
-				!hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.cut_soft_reset")),
+				hasUnmergedTdOrSidSegment(QStringLiteral("config.vprenderer.source_id_evidence.buttons")) &&
+				!hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.cut_soft_reset")) &&
+				!hasUnmergedTdOrSidSegment(QStringLiteral("vpv.input.card.source_identity_rules.body")),
 				"W6-4a Q-1 negative control: multi-segment widget scanner must catch nested TD/SID tokens");
 			auto* vpvRoot = control<QWidget>(dlg, Vpv::ObjectName("section"));
 			(void)vpvRoot;
