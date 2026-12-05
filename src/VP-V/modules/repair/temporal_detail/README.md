@@ -253,8 +253,8 @@ consumer of TD), `VectorDemand::Consumer::TemporalDetail` wanted, then per pictu
 (`SharedCodingGridSource` over `CodingEvidence::SummaryRegistry`), the focus map (`FocusCellsFrom`) and the face mask
 (`FaceMaskCellsFrom`) are read into `TdHostFrameInput` (CPU fields of `GpuFrameInput`; cell grids resampled by a derived ratio) and
 `LiveTdProductSnapshot` (real validity). Each absent product engages its named stand-in (`P15FramePattern`, `P16BlockGrid`,
-`FocusMapK32`, `FaceMaskSizeMismatch`); the Ctrl+I line says "picture pass not connected". Focus rule: focus-change cells and defocused
-cells (>= `kDefocusedLevelThreshold`, open owner question Q1, option A) are hard vetoes at the picture pass, once connected.
+`FocusMapK32`, `FaceMaskSizeMismatch`); the Ctrl+I line says "picture pass not connected". Focus: the focus-change cells feed `explicitFocusChangeCells`
+(TD's existing hard veto); `explicitDefocusedCells` stays null, and the bokeh rule stays TD's own `bokehMode`.
 
 ## Environment and diagnostics
 

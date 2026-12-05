@@ -53,10 +53,8 @@ namespace TdV2
 		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
 		bool hasFocus = false;
 		CellMask focusChange;            // GpuFrameInput::explicitFocusChangeCells
-		CellMask defocused;              // GpuFrameInput::explicitDefocusedCells
 		const std::vector<uint8_t>* FaceMaskCells() const { return hasFaceMask ? &faceMask.cells : nullptr; }
 		const std::vector<uint8_t>* FocusChangeCells() const { return hasFocus ? &focusChange.cells : nullptr; }
-		const std::vector<uint8_t>* DefocusedCells() const { return hasFocus ? &defocused.cells : nullptr; }
 	};
 
 	// The shared products of one frame as bytes / records (what the renderer's memo and registries hold). Injectable: tests feed synthetic ones.

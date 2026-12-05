@@ -149,7 +149,7 @@ namespace TdV2
 		input_.codingGrid = grid.Measure(nullptr, nullptr, nullptr, f.width, f.height, haveCur ? cur.sourceBits : 0, &standIns_);
 		input_.hasStepPrior = false;
 
-		// Focus map: hard veto of focus-change cells (owner rule), defocused cells too (option A, TdV2SharedProducts.h).
+		// Focus map: focus-change cells = TD's existing hard veto (explicitFocusChangeCells); explicitDefocusedCells stays null (TD's bokehMode).
 		std::vector<uint8_t> focusBytes;
 		const bool haveFocus = products != nullptr && f.width > 0 && f.height > 0 && products->ReadFocus(f.seq, focusBytes);
 		const FocusMap::Geometry geometry = FocusMap::Geometry::Make((std::max)(f.width, 0), (std::max)(f.height, 0));
@@ -157,7 +157,6 @@ namespace TdV2
 			input_.grid, &standIns_);
 		input_.hasFocus = focus.produced;
 		input_.focusChange = focus.focusChange;
-		input_.defocused = focus.defocused;
 
 		// Face mask: read only while face_detect is on (the demand names it only then).
 		std::vector<uint8_t> faceBytes;

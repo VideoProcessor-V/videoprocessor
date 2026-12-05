@@ -10,7 +10,7 @@
 //   FaceMaskCellsFrom       FaceMask::View (kFaceMask CPU form, 16-px cells) -> the TD cell mask (GpuFrameInput::faceMask semantics:
 //                           non-zero = masked, delta 0). Absent -> no mask and a visible note; a view that does not match its own grid
 //                           -> StandInKind::FaceMaskSizeMismatch; faces present -> StandInKind::FaceNonRigidMask.
-//   FocusCellsFrom          kFocusMap CPU form (FocusMap blocks) -> explicitFocusChangeCells + explicitDefocusedCells. Absent / wrong size
+//   FocusCellsFrom          kFocusMap CPU form (FocusMap blocks) -> explicitFocusChangeCells only (TD's existing hard veto). Absent / wrong size
 //                           -> StandInKind::FocusMapK32.
 //
 // Every product grid is resampled to the TD cell grid by a DERIVED ratio (source cells covered by one TD cell, never a fixed resolution);
@@ -38,11 +38,6 @@ namespace TdV2
 	// A face-mask cell is masked when its confidence exceeds half of the u8 span: the GPU convention of GpuFrameInput::faceMaskTex
 	// ("> 0.5 => strict delta=0 passthrough") on the u8 scale (ceil(0.5 * 255) = 128).
 	constexpr uint8_t kFaceCellMaskedU8 = 128;
-
-	// OPEN QUESTION (OD:637-638, owner question Q1; the TD focus study answers it): a block with defocus at or above half of the unorm
-	// span [0 sharp .. 1 defocused] is "defocused" and vetoes blending like a focus change (option A: faithful, safe). The half span is
-	// the same derivation as the matched-bokeh tolerance bound (TdV2Config.h bokehMatchDelta upper bound 0.5). One constant, no setting.
-	constexpr float kDefocusedLevelThreshold = 0.5f;
 
 	// The TD per-frame cell grid of a frame: 16-px cells (QualityPattern::kBlockGridCellEdge), derived from the delivered size.
 	struct TdCellGrid
@@ -210,7 +205,6 @@ namespace TdV2
 	struct FocusCellsResult
 	{
 		CellMask focusChange;   // hard veto: the focus state changed along the motion (owner rule OD:637-638)
-		CellMask defocused;     // veto too (option A of owner question Q1; kDefocusedLevelThreshold)
 		bool produced = false;
 		std::string note;
 	};
@@ -236,15 +230,9 @@ namespace TdV2
 			const uint16_t f = blocks[size_t(y) * size_t(g.gw) + size_t(x)].flags;
 			return (f & FocusMap::kValid) != 0 && (f & FocusMap::kChanged) != 0 && (f & FocusMap::kLowConfidence) == 0;
 		};
-		const auto defocused = [&](int x, int y)
-		{
-			const FocusMap::Block& b = blocks[size_t(y) * size_t(g.gw) + size_t(x)];
-			return (b.flags & FocusMap::kValid) != 0 && (b.flags & FocusMap::kLowConfidence) == 0 && b.defocus >= kDefocusedLevelThreshold;
-		};
 		r.focusChange = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, changed);
-		r.defocused = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, defocused);
-		r.produced = r.focusChange.Valid() && r.defocused.Valid();
-		r.note = "focus map: " + std::to_string(r.focusChange.Count()) + " focus-change cells, " + std::to_string(r.defocused.Count()) + " defocused cells";
+		r.produced = r.focusChange.Valid();
+		r.note = "focus map: " + std::to_string(r.focusChange.Count()) + " focus-change cells";
 		return r;
 	}
 }
