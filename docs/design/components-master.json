@@ -624,8 +624,6 @@
         "src/VP-V/modules/motion/estimation/longpair/LongPairTypes.h",
         "src/VP-V/modules/motion/estimation/longpair/SeededSearch.h",
         "src/VP-V/modules/motion/estimation/longpair/LongPairNvof.h",
-        "src/VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.h",
-        "src/VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.cpp",
         "src/VP-V/modules/motion/estimation/longpair/LongPairService.h",
         "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp",
         "src/VP-V/modules/motion/estimation/longpair/README.md",

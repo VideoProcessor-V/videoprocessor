@@ -72,12 +72,8 @@ ALLOW = [
 MOTION_NVOF_ALLOW = [
     {"file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-1",
      "reason": "THE sole production NVOF session (MotionAhead::Producer, doc 91:21 one motion source); ceiling 1 prevents a second session."},
-    {"file": "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-2",
-     "reason": "Unwired long-pair service HintedEngine construction; tracked against doc 91 G (one NVOF session) pending TD consolidation."},
     {"file": "src/VP-V/modules/motion/estimation/NvOpticalFlow.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-3",
      "reason": "NvOpticalFlow::Engine runtime DLL loader (NvOFAPICreateInstanceD3D11) implementing the one production NVOF wrapper."},
-    {"file": "src/VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-4",
-     "reason": "NvOpticalFlow::HintedEngine runtime DLL loader (NvOFAPICreateInstanceD3D11); unwired, tracked against doc 91 G."},
 ]
 
 
