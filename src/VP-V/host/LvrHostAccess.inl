@@ -2300,9 +2300,10 @@ void VpvHostAccess::OnFrameDequeued(
 	if (!s->pipelineSlots.OriginalPathway())
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 	// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
+	s->passTimerHook.AttachCompileCounter(&s->shaderCompile, s->cache);
 	const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache);
 	if (gapCompile.logLine)
-		DebugLog::Log("%s", ShaderCompileCounter::FormatEventLine(gapCompile, sourceSequence, true).c_str());
+		DebugLog::Log("%s", ShaderCompileCounter::FormatGapLine(gapCompile.added, sourceSequence, gapCompile.stages).c_str());
 	if (gapCompile.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 			static_cast<unsigned long long>(s->shaderCompile.Snapshot().renderCompiles));
@@ -3634,7 +3635,7 @@ void VpvHostAccess::AfterRender(
 	// (the worker's own jobs are told apart by their bracket); logged with the source sequence, the first kMaxLogged only.
 	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
 	if (compiled.logLine)   // L2 stage A: the owners of the growth (render_image passes, marked stages, the unmarked rest)
-		DebugLog::Log("%s", ShaderCompileCounter::FormatEventLine(compiled, sourceSequence, false).c_str());
+		DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(compiled.added, sourceSequence, compiled.stages).c_str());
 	if (compiled.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));

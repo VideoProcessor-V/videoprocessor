@@ -171,17 +171,17 @@ namespace EntranceSegment
 		void OnStagesRun() override { r.entranceDrain.NoteEntranceRun(); }
 		int BeginStageSpan(const char* name) override
 		{
-			stageName = name;
+			stageMark = std::string("entrance stage ") + (name ? name : "?");
 			return r.passTimerHook.Sampling() && r.d3d11 ? r.entranceSpans.Begin(r.d3d11->device, name) : -1;
 		}
 		void EndStageSpan(int span) override
 		{
 			r.entranceSpans.End(span);
-			r.shaderCompile.Mark(r.cache, "entrance stage", stageName);   // L2 stage A mark: this stage's shader compiles
+			r.shaderCompile.Mark(r.cache, stageMark.c_str());   // L2 stage A mark: this stage's shader compiles
 		}
 
 	private:
-		const char* stageName = nullptr;   // the slot name of the stage between Begin and End (a static string)
+		std::string stageMark;   // "entrance stage <slot name>" for the stage between Begin and End
 	};
 
 	// The host-owned modules and per-frame parameters the stages read (commit 1: not moved).
