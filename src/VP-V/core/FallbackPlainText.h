@@ -26,6 +26,7 @@ namespace FallbackPlainText
 			{ "dither vectors unvalidated", "The smooth-gradient dither reuses motion that could not be fully checked" },
 			{ "BTB/WTW", "Blacker-than-black and whiter-than-white detail is being clipped" },
 			{ "re-base", "Picture scaling is using the native frame for now" },
+			{ "source resolution GPU", "The source-resolution measurement hit a graphics-card error and is paused for a minute at a time" },
 			{ "source resolution held", "An unusual source size was found; the picture keeps its native size instead of re-scaling" },
 			{ "retired setting value", "A saved setting used a choice that was removed, so its default is used; open Config and save to update the file" },
 			{ "source geometry detect", "Some source sizes named in the detection setting are unknown and were ignored" },

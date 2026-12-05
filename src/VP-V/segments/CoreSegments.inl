@@ -73,6 +73,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (vpv.sourceAnalysis.sourceMonitor.SetGeometryDetect(settings.sourceGeometryDetect)) SyncFallback(vpv.sourceAnalysis.sourceMonitor.GeometryDetectFallback());
 	if (settings.sourceResolution != "auto") {
 		SyncFallback(FallbackCatalog::SourceResolutionHeld(std::string()));
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(std::string()));
 		vpv.sourceAnalysis.sourceMonitor.ForgetConventionHold();
 		sourceAheadFailures = FallbackCatalog::SourceResolutionWorker();
 		ReleaseFallback("source-resolution worker");
@@ -107,6 +108,8 @@ void VpvHostAccess::ImplState::OrderFrameSlotHooks()
 	FallbackCatalog::Decision held;
 	if (sourceAutoActive.load(std::memory_order_acquire) && vpv.sourceAnalysis.sourceMonitor.ConventionHoldChanged(held))
 		SyncFallback(held);
+	if (sourceAutoActive.load(std::memory_order_acquire))   // IN-S17: the monitor's GPU failure (stable text, no per-frame churn)
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(vpv.sourceAnalysis.sourceMonitor.Read().error));
 	OutputSegments::OrderSlotHooksInPlace(frameHooks, frameSlotHooks, pipelineSlots);
 }
 
