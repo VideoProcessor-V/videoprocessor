@@ -524,5 +524,97 @@ class CameraAcquireDetectorControls(unittest.TestCase):
             self.assertIn("kPb<-kPa is " + want, out.getvalue())
 
 
+# P-CAMERA-ACQUIRE Addendum 2 (red at blue 27856214d + red 064d540c4; spec p3-audit/p-camera-acquire-spec.md "Addendum 2" design 6): P8
+# (CameraLabelFill FitEntryOf) and P7g (GuidanceScheduler / GuidanceContext / GuideLaneJob OnTimeRecord) still read P7's private pool
+# outside Acquire, and no bypass signature saw it. The package adds one (a strengthening: no other regex changes) and must then pass
+# --check because the reads are gone, not because they are hidden.
+ADDENDUM2_BYPASS = {"input": "kP7CameraFit", "products": ["kP8CameraLabels", "kP7gCameraGuide"],
+                    "regex": "\\b(FitEntryOf|OnTimeRecord|CausalRecord|SealedRecord)\\(", "kind": "outside-acquire"}
+LINK = "motion/estimation/global_model/link/"
+# The P7g file list must cover every file that builds the guide (design 6); the P7 owner and P9 files stay out of the P8 / P7g lists.
+P7G_REQUIRED_FILES = (LINK + "GuidanceContext.h", LINK + "GuideLaneJob.cpp")
+OWNER_FILES = (LINK + "CameraLinkCore.cpp", LINK + "CameraSmoother.cpp")
+
+
+class CameraAcquireAddendum2RepoTests(unittest.TestCase):
+    """The real map at the package tip (Addendum 2)."""
+
+    def test_pool_read_bypass_entry_is_pinned(self):
+        # Fails at base: the map has no signature for FitEntryOf / OnTimeRecord / CausalRecord / SealedRecord in P8 / P7g files.
+        cmap = load_map()
+        self.assertEqual(missing_bypass(cmap, (ADDENDUM2_BYPASS,)), [], "the Addendum 2 bypass entry, verbatim")
+        # The earlier signatures stay as they were (a strengthening, not a replacement).
+        self.assertEqual(missing_bypass(cmap, PINNED_BYPASS + OTHER_BASE_BYPASS), [])
+        # Negative control: a narrowed entry (one name dropped, or P7g left out) is reported missing.
+        narrowed = dict(ADDENDUM2_BYPASS, regex="\\b(FitEntryOf|CausalRecord|SealedRecord)\\(")
+        partial = dict(ADDENDUM2_BYPASS, products=["kP8CameraLabels"])
+        self.assertEqual(missing_bypass({"bypass": [narrowed, partial]}, (ADDENDUM2_BYPASS,)), [ADDENDUM2_BYPASS])
+
+    def test_guide_and_label_file_lists(self):
+        # Fails at base: P7g lists GuideLaneJob.cpp only (GuidanceContext.h builds the guide's context and reads P7 too).
+        prods = load_map()["products"]
+        p7g, p8 = prods["kP7gCameraGuide"]["files"], prods["kP8CameraLabels"]["files"]
+        for f in P7G_REQUIRED_FILES:
+            self.assertIn(f, p7g, "P7g's producer files must include " + f)
+        for f in OWNER_FILES:
+            self.assertNotIn(f, p7g, "the P7 owner / P9 file stays out of the P7g list: " + f)
+            self.assertNotIn(f, p8, "the P7 owner / P9 file stays out of the P8 list: " + f)
+        # Negative control: the membership check sees a list without the context header.
+        self.assertNotIn(LINK + "GuidanceContext.h", [x for x in p7g if not x.endswith("GuidanceContext.h")])
+
+
+class CameraAcquireAddendum2DetectorControls(unittest.TestCase):
+    """Negative controls through the REAL map's file lists: a pool read in a P8 / P7g file is X (fails at base: no signature)."""
+
+    def setUp(self):
+        self.dirs = []
+
+    def tearDown(self):
+        for d in self.dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def doc_with(self, files_text):
+        root = real_tree_with_modules(files_text)
+        self.dirs.append(root)
+        return PC.build(root)
+
+    def assert_x_then_r(self, pid, code, pool_line):
+        files = load_map()["products"][pid]["files"]
+        self.assertTrue(files, "the map names %s's producer files" % pid)
+        self.assertIn(pool_line, code)
+        e = edge(self.doc_with({f: code for f in files}), pid, "kP7CameraFit")
+        self.assertEqual(e["status"], "X", "%s<-kP7CameraFit with a pool read: %r" % (pid, e))
+        self.assertEqual(e["kind"], "outside-acquire")
+        # The same files without the pool read: the slot read alone is R (the X above is the pool read, not the fixture).
+        clean = {f: code.replace(pool_line, "") for f in files}
+        self.assertEqual(edge(self.doc_with(clean), pid, "kP7CameraFit")["status"], "R")
+
+    def test_fit_entry_read_in_p8_file_is_X(self):
+        line = "    m_link.FitEntryOf(seq, rec);\n"
+        code = ("void Fill(const VpSkeleton::LaneLease& lease, uint64_t seq) {\n"
+                "    VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);\n"
+                "    std::shared_ptr<const CameraModel::CameraMotion> rec;\n" + line + "}\n")
+        self.assert_x_then_r("kP8CameraLabels", code, line)
+
+    # The slot-read shapes the guide may use (the default Find / Acquire reads and the pinned ReadP7Slot helper), so the clean control
+    # is R whichever of them the package's P7g<-P7 read override names.
+    P7G_SLOT_READS = ("    VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);\n"
+                      "    memo.Acquire(VpSkeleton::kP7CameraFit, seq, Backend::Cpu);\n"
+                      "    CameraLink::P7SlotRead slot;\n"
+                      "    ReadP7Slot(lease, seq, slot);\n")
+
+    def test_on_time_record_in_p7g_file_is_X(self):
+        line = "    const auto rec = m_link.OnTimeRecord(seq, OnTimeCheck::PublishOnly, why);\n"
+        code = ("bool Lane(const VpSkeleton::LaneLease& lease, SkeletonMemo& memo, uint64_t seq) {\n" + self.P7G_SLOT_READS
+                + "    OnTimeMiss why = OnTimeMiss::None;\n" + line + "    return true;\n}\n")
+        self.assert_x_then_r("kP7gCameraGuide", code, line)
+
+    def test_sealed_and_causal_record_reads_are_X_too(self):
+        # Every name of the signature: SealedRecord / CausalRecord through any link object, in a P7g file.
+        for line in ("    auto a = l->SealedRecord(seq);\n", "    auto b = link.CausalRecord(seq);\n"):
+            code = "void G(const VpSkeleton::LaneLease& lease, SkeletonMemo& memo, uint64_t seq) {\n" + self.P7G_SLOT_READS + line + "}\n"
+            self.assert_x_then_r("kP7gCameraGuide", code, line)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
