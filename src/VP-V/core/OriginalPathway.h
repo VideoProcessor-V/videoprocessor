@@ -3,6 +3,8 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <utility>
 #include <string>
 
 // The ORIGINAL PATHWAY baseline as data (ADR-0019; skeleton audit item 7, 2026-10-24).
@@ -32,9 +34,29 @@ namespace OriginalPathway
 		const char* slot;   // the slot whose VP additions it removes (slots.json id)
 	};
 
-	inline const std::array<Override, 95>& Overrides()
+	namespace Detail
 	{
-		static const std::array<Override, 95> table = { {
+		// True when any row has a null key, value or slot (a value-initialised row from a size/row mismatch).
+		template <size_t N>
+		constexpr bool HasNullField(const Override (&rows)[N])
+		{
+			for (size_t i = 0; i < N; ++i)
+				if (rows[i].key == nullptr || rows[i].value == nullptr || rows[i].slot == nullptr)
+					return true;
+			return false;
+		}
+
+		template <size_t N, size_t... I>
+		constexpr std::array<Override, N> ToArray(const Override (&rows)[N], std::index_sequence<I...>)
+		{
+			return std::array<Override, N>{ { rows[I]... } };
+		}
+	}
+
+	// The table's size is the number of rows written below (deduced, never declared), and a null field fails to compile.
+	inline const auto& Overrides()
+	{
+		static constexpr Override rows[] = {
 			{ "capture_path", "standard", "input.capture" },
 			{ "capture_upload", "render", "input.capture" },
 			{ "native_rgb_ingest", "off", "input.capture" },
@@ -129,7 +151,9 @@ namespace OriginalPathway
 			{ "dejudder_estimate_ahead", "off", "motion.estimation" },
 			{ "dejudder_est_still_zero", "off", "motion.estimation" },
 			{ "interpolation_fallback", "hold", "motion.consumers" },
-		} };
+		};
+		static_assert(!Detail::HasNullField(rows), "OriginalPathway::Overrides(): a row has a null key, value or slot");
+		static const auto table = Detail::ToArray(rows, std::make_index_sequence<sizeof(rows) / sizeof(rows[0])>());
 		return table;
 	}
 
