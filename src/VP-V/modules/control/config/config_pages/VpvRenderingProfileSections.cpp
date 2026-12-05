@@ -4,6 +4,7 @@
 #include "VpvRenderingProfileSections.h"
 #include "VpvConfigFormApi.h"
 #include <DisplayRuleExpression.h>
+#include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 
 #include <QAction>
 #include <QBoxLayout>
@@ -1568,7 +1569,7 @@ namespace Vpv
             "Under test (default libplacebo). dolby_style: for Dolby Vision pictures, a Dolby-style curve driven by the "
             "scene metadata (L1) and your tone-mapping target, with the L2/L8 trims applied in ICtCp. An approximation of "
             "the published structure, not certified and not Dolby display management; to be judged against LLDV. "
-            "When it cannot run (e.g. a calibration 3D LUT) VP uses bt2390 + trims and lists it under Fallbacks engaged."));
+            "When it cannot run (e.g. a calibration 3D LUT) VP keeps the configured libplacebo curve (+ trims) and lists it under Fallbacks engaged."));
         auto* dvDeband = addChoice(QStringLiteral("Dolby Vision post-decode deband"),
             QStringLiteral("dv_post_decode_deband"), { QStringLiteral("auto"), QStringLiteral("off") });
         dvDeband->setItemText(dvDeband->findData(QStringLiteral("auto")), QStringLiteral("Auto"));
@@ -1804,38 +1805,25 @@ namespace Vpv
                 wireIntentToggle(motion, { policyBox, motionMin, motionShot });
             }
 
-            // Ambient adaptation.
+            // Room light (the [ambient] sensor values; ambient_adapt is retired, owner 2026-11-12).
             {
-                const auto ambient = addIntentToggle(QStringLiteral("Ambient adaptation"), QStringLiteral("ambient_adapt"),
-                    QStringLiteral(
-                        "Experimental, default off. For rooms that are not dark theatres: VP renders to the black "
-                        "the room light leaves visible (screen reflection of the room light adds to the display's "
-                        "black), using the [ambient] light sensor (or, in manual mode, the lit room's lux_lit), "
-                        "applied at cuts with slow time constants. It never moves code 0 or BTB. "
-                        "Off: no change. (Key: ambient_adapt.)"),
-                    { QStringLiteral("off"), QStringLiteral("on") }, QStringLiteral("on"));
-                auto* strength = addIntentNumber(QStringLiteral("Strength"), QStringLiteral("ambient_adapt_strength"),
-                    QString(), 0.0, 1.0, 2, QStringLiteral("1"), QStringLiteral(
-                        "Experimental. How much of the room light's veil is rendered into the black (0-1, default 1 = "
-                        "all of it; 0 changes nothing). (Key: ambient_adapt_strength.)"));
-                auto* reflect = addIntentNumber(QStringLiteral("Screen reflectance"), QStringLiteral("ambient_screen_reflect"),
+                addIntentNumber(QStringLiteral("Screen reflectance"), QStringLiteral("ambient_screen_reflect"),
                     QStringLiteral("cd/m2 per lux"), 0.0, 1.0, 4, QStringLiteral("0.01"), QStringLiteral(
                         "Experimental. How much light the screen reflects back per lux of room light (0-1 cd/m2 per "
-                        "lux, default 0.01). Effective black = display black + strength x lux x this. "
+                        "lux, default 0.01). Veil = lux x this (read by CAM16 appearance and the LED shadow cap). "
                         "(Key: ambient_screen_reflect.)"));
-                auto* maxBlack = addIntentNumber(QStringLiteral("Maximum effective black"), QStringLiteral("ambient_max_black_nits"),
+                addIntentNumber(QStringLiteral("Maximum effective black"), QStringLiteral("ambient_max_black_nits"),
                     QStringLiteral("nits"), 0.0, 10.0, 2, QStringLiteral("1"), QStringLiteral(
-                        "Experimental. The black level the adaptation never exceeds (0-10 nits, default 1). "
+                        "Experimental. The largest screen veil the room light may add (0-10 nits, default 1). "
                         "(Key: ambient_max_black_nits.)"));
-                auto* tauUp = addIntentNumber(QStringLiteral("Brighten time constant"), QStringLiteral("ambient_tau_up_s"),
+                addIntentNumber(QStringLiteral("Brighten time constant"), QStringLiteral("ambient_tau_up_s"),
                     QStringLiteral("s"), 1.0, 600.0, 1, QStringLiteral("15"), QStringLiteral(
-                        "Experimental. How slowly the target follows a rising room light (seconds, 1-600, default 15). "
+                        "Experimental. How slowly the room light reading follows a rising room (seconds, 1-600, default 15). "
                         "(Key: ambient_tau_up_s.)"));
-                auto* tauDown = addIntentNumber(QStringLiteral("Darken time constant"), QStringLiteral("ambient_tau_down_s"),
+                addIntentNumber(QStringLiteral("Darken time constant"), QStringLiteral("ambient_tau_down_s"),
                     QStringLiteral("s"), 1.0, 1800.0, 1, QStringLiteral("90"), QStringLiteral(
-                        "Experimental. How slowly the target follows a falling room light (seconds, 1-1800, default 90). "
+                        "Experimental. How slowly the room light reading follows a falling room (seconds, 1-1800, default 90). "
                         "(Key: ambient_tau_down_s.)"));
-                wireIntentToggle(ambient, { strength, reflect, maxBlack, tauUp, tauDown });
             }
 
             // Black protection.
@@ -1973,7 +1961,7 @@ namespace Vpv
         form = addCollapsibleSection(QStringLiteral("temporalDither"), QStringLiteral("Temporal dither"),
             // audit 2026-10-16: VP's temporal choice loads the sigma-delta itself.
             QStringLiteral("Which dither runs, and how VP's motion-aware dither (sigma-delta) uses the de-judder's motion. "
-                "Choosing VP's dither loads it whatever the shader list says. ") +
+                "Auto (the VP-V default) and VP's own choice load it whatever the shader list says. ") +
             QString::fromLatin1(kGpuCostLegend), false);
         // Owner 2026-10-16: the dither as one choice - Off, libplacebo's, or VP's temporal sigma-delta
         // (mutually exclusive buttons; the drop-down holds the value). Not set: as before, the shader
@@ -1981,7 +1969,7 @@ namespace Vpv
         auto* temporalDither = addChoice(QStringLiteral("Dither"), QStringLiteral("temporal_dither"),
             { QStringLiteral("auto"), QStringLiteral("off"), QStringLiteral("libplacebo"), QStringLiteral("sigma_delta") });
         // One "Not set" (the unspecified item); an explicit auto is Auto (audit 2026-10-17).
-        temporalDither->setItemText(temporalDither->findData(QStringLiteral("auto")), QStringLiteral("Auto (the shader list decides)"));
+        temporalDither->setItemText(temporalDither->findData(QStringLiteral("auto")), QStringLiteral("Auto (VP-V default: VP's sigma-delta)"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("off")), QStringLiteral("Off"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("libplacebo")), QStringLiteral("libplacebo"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("sigma_delta")), QStringLiteral("VP's motion-aware dither (sigma-delta)"));   // audit 2026-10-16
@@ -1994,8 +1982,10 @@ namespace Vpv
             auto* group = new QButtonGroup(ditherButtons);
             group->setExclusive(true);
             struct Choice { const char* value; const char* label; const char* tip; };
-            static const Choice choices[] = {
-                { "auto", "Auto", "As before: the shader list and the Dithering setting decide." },
+            static const std::string autoNote = std::string("VP's temporal sigma-delta runs (") +
+                TemporalDitherDefault::kReason + "). Choose libplacebo for libplacebo's dither.";
+            const Choice choices[] = {
+                { "auto", "Auto", autoNote.c_str() },
                 { "off", "Off", "No dither at all (libplacebo's off, the sigma-delta not loaded)." },
                 { "libplacebo", "libplacebo", "libplacebo's own dither, with the Dithering method on the Processing section "
                     "(Auto = blue noise; Off there = none). The sigma-delta is left out even if the shader list selects it." },
@@ -2044,7 +2034,7 @@ namespace Vpv
                         set = true;
                     }
                 const bool autoMode = !set || v == QStringLiteral("auto");
-                note->setText(autoMode ? QStringLiteral("Auto: the shader list and the Dithering setting decide (as before).") : QString());
+                note->setText(autoMode ? QString::fromStdString(autoNote) : QString());
                 note->setVisible(autoMode);
                 markChoiceButtons(temporalDither, QList<QRadioButton*>(radios.begin(), radios.end()), unset);
             };

@@ -38,7 +38,10 @@ namespace CameraLink
 	{
 		P4Reader p4;                                               // P4(N) scene facts from a PUBLISHED slot (required)
 		std::function<bool()> onRenderThread;                      // true on the render thread (the engine is render-thread only, P5a contract)
-		VpSkeleton::LaneLeaseSource p7;                            // the P7 product's bytes lease (Lease(kP7CameraFit)): the guide reads P7 from its slot
+		// The P7 product's bytes lease (Lease(kP7CameraFit)) of the lane the on-time record is published into: the guide reads P7 from its slot.
+		VpSkeleton::LaneLeaseSource p7;
+		// Optional: the lag bridge's lane, read only when the on-time slot is empty (so a bridged record is named Bridged).
+		VpSkeleton::LaneLeaseSource p7Bridge;
 	};
 
 	class CameraGuidanceAdapter

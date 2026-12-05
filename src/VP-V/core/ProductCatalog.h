@@ -660,9 +660,10 @@ inline const std::vector<ProductFlag>& ProductFlags()
         	"behind the declared p7f_camera_fit_field (P7's fit field, same stamp): the P2 pair via FlowOf (ahead fit) or the optical-flow seed via SeedFieldOf (bridge); never P3" },
         // P-CAMERA-ACQUIRE: P3's ahead seed takes the P2 pair as a hand-off, not an Acquire: the engine's P2View is passed to the matcher
         // (MotionWarp::SetExternalFlow) and uploaded into the optical-flow textures (OpticalFlowSearch, matcher/DejudderWarp.cpp). The
-        // declaration is right (P3 runs after P2) and stays; the read is the same kind as P7's, so it is flagged the same way.
-        { kP3AnalysisField, kP2VectorPair, FlagKind::ExternalView, "C3",
-        	"external view: P2 pair handed to the matcher (MotionWarp::SetExternalFlow, uploaded in OpticalFlowSearch, matcher/DejudderWarp.cpp); declared, read outside Acquire" },
+        // declaration is right (P3 runs after P2) and stays. P3 DECLARES P2, so this is not ExternalView ("not declared"): the declared
+        // input is read through another view (the hand-off), which is ViewIsActual.
+        { kP3AnalysisField, kP2VectorPair, FlagKind::ViewIsActual, "C3",
+        	"actual input is a view: P2 pair handed to the matcher (MotionWarp::SetExternalFlow, uploaded in OpticalFlowSearch, matcher/DejudderWarp.cpp); declared, read outside Acquire" },
     };
     return flags;
 }

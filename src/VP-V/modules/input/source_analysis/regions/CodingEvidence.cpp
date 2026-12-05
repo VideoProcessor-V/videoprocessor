@@ -871,7 +871,8 @@ namespace CodingEvidence
 				const int a1x = (std::min)(f1x, hiX);
 				if (a1x <= a0x || a1y <= a0y)
 					continue;
-				float sumAll = 0.0f, sumB8 = 0.0f, sumB12 = 0.0f, sumB16 = 0.0f, sumB24 = 0.0f, sumB48 = 0.0f;
+				uint32_t sumAll = 0u; // CE-3: exact integer law, same as the GLSL p16_sum_all (float loses integers past 2^24)
+				float sumB8 = 0.0f, sumB12 = 0.0f, sumB16 = 0.0f, sumB24 = 0.0f, sumB48 = 0.0f;
 				uint32_t hash = 2166136261u;
 				for (int y = a0y; y < a1y; ++y)
 				{
@@ -885,7 +886,7 @@ namespace CodingEvidence
 						{
 							const int cr = NativeCodeFromQ6(sampleQ6(x + 1, y), law.scaleFromQ6, law.codeMax);
 							const float dh = std::fabs(static_cast<float>(cr - cc));
-							sumAll += dh;
+							sumAll += static_cast<uint32_t>(dh);
 							if ((upx & 7u) == 7u) sumB8 += dh;
 							if ((upx % 12u) == 11u) sumB12 += dh;
 							if ((upx & 15u) == 15u) sumB16 += dh;
@@ -896,7 +897,7 @@ namespace CodingEvidence
 						{
 							const int cd = NativeCodeFromQ6(sampleQ6(x, y + 1), law.scaleFromQ6, law.codeMax);
 							const float dv = std::fabs(static_cast<float>(cd - cc));
-							sumAll += dv;
+							sumAll += static_cast<uint32_t>(dv);
 							if ((upy & 7u) == 7u) sumB8 += dv;
 							if ((upy % 12u) == 11u) sumB12 += dv;
 							if ((upy & 15u) == 15u) sumB16 += dv;
@@ -939,7 +940,7 @@ namespace CodingEvidence
 					}
 				}
 				const size_t idx = (static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx)) * 4u;
-				outBlockRgba32f[idx + 0] = sumAll;
+				outBlockRgba32f[idx + 0] = static_cast<float>(sumAll);
 				outBlockRgba32f[idx + 1] = sumB16;
 				outBlockRgba32f[idx + 2] = static_cast<float>(bandEdges * 256 + flatBlocks);
 				outBlockRgba32f[idx + 3] = static_cast<float>(hash & 0x00FFFFFFu);

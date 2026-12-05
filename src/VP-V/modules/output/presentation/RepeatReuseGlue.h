@@ -33,6 +33,7 @@ namespace VpRepeatReuse
 		DejudderRendered::Cache* cache = nullptr;    // the 6d rendered-picture cache (shared with the extras)
 		pl_gpu gpu = nullptr;
 		const pl_hook* encodingRepair = nullptr;
+		const OutputEncodingRepair::DisableLatch* repairLatch = nullptr;   // SCO-O-1
 		std::array<KnownHook, 12> known{};           // registered hooks (no per-refresh allocation)
 		int knownCount = 0;
 		std::array<const pl_hook*, 4> exclude{};     // picture-neutral hooks left out of the reuse draw
@@ -139,7 +140,7 @@ namespace VpRepeatReuse
 			// refresh would run (e.g. with output_segments_merged the merged S3 hook - WP-6).
 			const std::vector<const pl_hook*> drawHooks(params.hooks, params.hooks + (params.hooks ? params.num_hooks : 0));
 			if (m_adapter.DrawFromCache(renderer, m_ctx.cache->Texture(m_key.sourceSequence), m_ctx.cache->Repr(),
-				m_ctx.cache->Color(), m_cacheTargetCrop, params, drawHooks, exclude, m_ctx.encodingRepair, destination))
+				m_ctx.cache->Color(), m_cacheTargetCrop, params, drawHooks, exclude, m_ctx.encodingRepair, destination, m_ctx.repairLatch))
 				return true;
 			m_failed = true;
 			m_policy.NoteDrawFailed();

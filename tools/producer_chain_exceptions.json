@@ -17,11 +17,6 @@
       "register": "ProductCatalog.h ProductFlags NotYetConsumed C9 (102b slot C9 / P13-E C9 lane; CP-A1-D6-C9-PRODUCER-DECODE)"
     },
     {
-      "consumer": "kP11RegionBlockStats", "product": "kP13SourceRing", "kind": "N",
-      "reason": "Interim declaration: P10/P11 GPU passes read the lane tap plane, not the P13 source-ring view; Registry::Validate still orders on the declaration (P13 has no inputs, order unchanged). Removal owner: P13-MOVE / CP-A1-D5-P10-CPU-DECODE.",
-      "register": "tools/producer_chain_map.json edge kP11RegionBlockStats<-kP13SourceRing interim tag; refs/128 item 2; 102b JPROD-HELD-SLICES"
-    },
-    {
       "consumer": "kSourceGeometry", "product": "kP5MonitorTiles", "kind": "N",
       "reason": "P14g takes its pixel evidence from the SourceFrameTap view (identity/chain/ChainEstimator.cpp UpdateTap); P5 stays the declared monitor snapshot, so the declared input is a view, not read as the product.",
       "register": "ProductCatalog.h ProductFlags ViewIsActual C9b (kSourceGeometry <- kP5MonitorTiles)"

@@ -17,6 +17,13 @@
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
 #pragma warning(pop)
 #include <VP-V/tests/SettingsTestSupport.h>
+// LS-IN-CAP item 7: the hub bootstrap's registered module order (VP-V seam; header path as blue adds it next to
+// core/hub/HubBootstrap.cpp) and the four modules whose names it is checked against.
+#include <VP-V/core/hub/HubBootstrap.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/capture/CaptureExtension.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/motion/estimation/VectorEngineExtension.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkCaptureDevice.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <magewell/MagewellBackend.h>
@@ -25,6 +32,7 @@
 #endif
 #include <ConfigFile.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -330,24 +338,58 @@ namespace Tests
 		// Interconnect LOW-3 (Item 14): ExtensionHub::OnLifecycle iterates modules in forward order, so
 		// HubBootstrap MUST register CaptureExtension AFTER VectorEngineExtension and SkeletonModule
 		// (ensuring MotionAheadProducer stops and SkeletonModule joins its lane worker before EarlyUpload::Close()).
+		// LS-IN-CAP item 7 (S01 L13): the order is the hub bootstrap's REGISTERED module order, queried at run time through
+		// the VP-V seam HubBootstrap::RegisteredModuleOrderForTest() (ls-in-cap-spec.md 7), no longer a grep of the source
+		// text (which needed the source tree at test time and passed on comments or dead code). The module names come from
+		// the modules themselves (kName / Name()), not restated here: the seam's table (VPV_HUB_MODULE_TABLE in
+		// core/hub/HubBootstrap.h) holds literal copies of those names, so a table name that drifts from its module's
+		// Name() is caught as a missing module.
+		// Negative control: the same order check rejects the runtime order with CaptureExtension swapped before
+		// SkeletonModule, and with VectorEngineExtension swapped after CaptureExtension.
+		// RED on the base: the seam does not exist.
 		TEST_METHOD(HubBootstrapOrdersCaptureExtensionAfterVectorEngineAndSkeleton)
 		{
-			const std::string boot = SettingsTestSupport::ReadFile(
-				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.cpp");
-			Assert::IsFalse(boot.empty(), L"HubBootstrap.cpp must be readable");
-			const size_t posVec = boot.find("VpMotion::RegisterVectorEngineExtension();");
-			const size_t posPlanes = boot.find("Vpv::Capture::RegisterSourcePlanesModule();");
-			const size_t posSkel = boot.find("Vpv::Skeleton::RegisterSkeletonModule();");
-			const size_t posCap = boot.find("Vpv::Capture::RegisterCaptureExtension();");
-			Assert::IsTrue(posVec != std::string::npos && posPlanes != std::string::npos &&
-				posSkel != std::string::npos && posCap != std::string::npos,
-				L"All required hub registrations must exist in HubBootstrap.cpp");
-			Assert::IsTrue(posPlanes < posSkel,
-				L"SourcePlanesModule must remain strictly before SkeletonModule (H-01)");
-			Assert::IsTrue(posVec < posCap,
-				L"LOW-3: VectorEngineExtension must precede CaptureExtension so MotionAheadProducer stops before EarlyUpload::Close()");
-			Assert::IsTrue(posSkel < posCap,
-				L"LOW-3: SkeletonModule must precede CaptureExtension so lane workers join before EarlyUpload::Close()");
+			using namespace Vpv::Hub;
+			const std::vector<std::string> order = HubBootstrap::RegisteredModuleOrderForTest();
+			const std::string vectorEngine = VpMotion::VectorEngineExtension::kName;
+			const std::string planes = Vpv::Capture::SourcePlanesModule().Name();
+			const std::string skeleton = Vpv::Skeleton::SkeletonModule::kName;
+			const std::string capture = Vpv::Capture::CaptureExtension().Name();
+			auto position = [](const std::vector<std::string>& names, const std::string& name)
+			{
+				const auto it = std::find(names.begin(), names.end(), name);
+				return it == names.end() ? std::string::npos : static_cast<size_t>(it - names.begin());
+			};
+			// The three LOW-3 / H-01 rules on any order; the reason of the first broken one, empty when all hold.
+			auto broken = [&](const std::vector<std::string>& names) -> std::wstring
+			{
+				const size_t posVec = position(names, vectorEngine), posPlanes = position(names, planes);
+				const size_t posSkel = position(names, skeleton), posCap = position(names, capture);
+				if (posVec == std::string::npos || posPlanes == std::string::npos || posSkel == std::string::npos ||
+					posCap == std::string::npos)
+					return L"all four modules must be in the hub bootstrap table under their own Name() (missing or drifted name)";
+				if (!(posPlanes < posSkel))
+					return L"SourcePlanesModule must remain strictly before SkeletonModule (H-01)";
+				if (!(posVec < posCap))
+					return L"LOW-3: VectorEngineExtension must precede CaptureExtension so MotionAheadProducer stops before EarlyUpload::Close()";
+				if (!(posSkel < posCap))
+					return L"LOW-3: SkeletonModule must precede CaptureExtension so lane workers join before EarlyUpload::Close()";
+				return std::wstring();
+			};
+			const std::wstring why = broken(order);
+			Assert::IsTrue(why.empty(), why.c_str());
+
+			// Negative controls on the runtime order itself.
+			auto swapped = [&](const std::string& first, const std::string& second)
+			{
+				std::vector<std::string> names = order;
+				std::iter_swap(names.begin() + static_cast<std::ptrdiff_t>(position(names, first)),
+					names.begin() + static_cast<std::ptrdiff_t>(position(names, second)));
+				return names;
+			};
+			Assert::IsFalse(broken(swapped(skeleton, capture)).empty(), L"negative control: CaptureExtension before SkeletonModule is caught");
+			Assert::IsFalse(broken(swapped(vectorEngine, capture)).empty(),
+				L"negative control: CaptureExtension before VectorEngineExtension is caught");
 		}
 	};
 }

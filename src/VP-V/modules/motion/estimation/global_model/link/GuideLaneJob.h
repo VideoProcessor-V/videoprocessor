@@ -6,7 +6,7 @@
 // P4(N) is published. The live fill is the render thread's own GuidanceScheduler::Guide(N); both run the SAME unit (BuildGuide), so
 // their results are identical (GuideProductTests, GuidanceWiringTests pin it byte for byte).
 //   OnFitDone(seq)   the camera worker, after the record of `seq` was published: pair `seq` becomes WANTED when that record was
-//                    published ON TIME (ICameraLink::OnTimeRecord, the publish-side checks). A record that is not on time wants
+//                    published ON TIME (OnTimeVerdictOfSlot over the P7 slot, the publish-side checks). A record that is not on time wants
 //                    nothing: the render runs that pair unguided and counts the cause. A lane result can never be WRONG: the render
 //                    uses it only for the very record, thresholds and switches it reads itself.
 //   Pump()           tries every wanted pair through GuidanceScheduler::TryPublishLane:
@@ -40,6 +40,9 @@ namespace CameraLink
 		GuideLaneJob(GuidanceScheduler& scheduler, ICameraLink& link, size_t capacity = 16)
 			: m_sched(scheduler), m_link(link), m_cap(capacity < 2 ? 2 : capacity) {}
 
+		// The P7 product's bytes of the lane the on-time record is published into (Lease(kP7CameraFit) of the on-time target): the job reads the
+		// on-time verdict from that slot, never from the link's pool. Null = no slot: no pair is wanted. Set before the observer is registered.
+		void SetP7Source(VpSkeleton::LaneLeaseSource source) { m_p7Source = std::move(source); }
 		void OnFitDone(uint64_t fitSeq);
 		// Returns the number of pairs stored this call.
 		size_t Pump();
@@ -51,6 +54,7 @@ namespace CameraLink
 	private:
 		GuidanceScheduler& m_sched;
 		ICameraLink& m_link;
+		VpSkeleton::LaneLeaseSource m_p7Source;
 		size_t m_cap;
 		mutable std::mutex m_mutex;   // m_wanted, m_stats
 		std::mutex m_pumpMutex;       // one pumper at a time

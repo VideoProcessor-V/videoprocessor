@@ -4,7 +4,8 @@
 // SC-16 (scaling.rebase): CPU + WARP unit and negative-control tests for RebaseWarmupJob.h:
 //  - RebaseWarmupJobCpuTests (Cpu): MakeContractKey / TargetSuffix / MakeKey / Label determinism and
 //    sensitivity to every contract axis (revision, kernel, format, size, siting, LUT, HDR transfer,
-//    null-texture refusal), plus Controller::Frame idle / cache-disabled / EnterOriginalPathway seams.
+//    null-texture refusal), plus Controller::Frame idle / cache-disabled / EnterOriginalPathway seams and the
+//    0.25 s submit hold-off counted on an injected clock (SW-SCALE S04 N5: SubmitAttempts(), no wall-clock sleep).
 //  - RebaseWarmupJobWarpTests (GpuWarp): Job::Compile(sharedCache) populates libplacebo's shared
 //    pl_cache through main slot 0 + kSlotCrossfade + pl_render_image on WARP, plus nullptr-device
 //    Submit negative control.
@@ -18,6 +19,7 @@
 #include <libplacebo/d3d11.h>
 
 #include <chrono>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -231,20 +233,52 @@ namespace VideoProcessorTest
 				Assert::IsFalse(fip.Covers(0.5, 0.5, 42ull), L"Clear() resets FactorsInForce");
 
 				// 0.25 s submitHoldoff path: Stop() makes worker.Submit refuse (return false), engaging holdoff cleanly.
-				Controller stoppedCtrl;
+				// SW-SCALE S04 N5: the old form asserted the same outcome inside and after the window (hold + pending both
+				// times) and waited on the wall clock, so a controller with NO hold-off passed it. The window is now read
+				// on an injected clock (contract: explicit Controller(std::function<double()> now)) and counted with the
+				// read-only SubmitAttempts() (every Submit() the controller makes, accepted or refused).
+				// Expected counts, derived from the code under test (not fitted):
+				//  - a stopped worker refuses every Submit (NlsPipelinePreparation::Submit returns false once `stopping`)
+				//    and Get() stays Missing (Stop() clears `current` and `completed`), so the gate asks for a submit on
+				//    EVERY frame (RebaseWarmup.h: status Missing -> step.submit = true);
+				//  - each refusal sets submitHoldoff = now + 0.25 (RebaseWarmupJob.h, Controller::Frame), so the ONLY thing
+				//    that can suppress an attempt is the hold-off: 1 attempt at t0, none at t0 + 0.10 and t0 + 0.24,
+				//    exactly one more at t0 + 0.26 (the first frame at or after t0 + 0.25), none at t0 + 0.30 (inside
+				//    the new window t0 + 0.26 .. t0 + 0.51), one more at t0 + 0.52;
+				//  - every time stays far inside the gate's own clocks (kTimeoutSeconds 45 s, hold budget 135 s, epoch
+				//    grace 10 s), so the gate's state cannot be what moves the count.
+				// Negative control (rule 14): a controller without the hold-off attempts on every frame; its count after
+				// the t0 + 0.10 frame is 2, not 1, and the first "inside the window" assertion fails. On the steady clock
+				// the t0 + 0.26 step would depend on the machine's speed: that is why the clock is injected, not slept on.
+				double fakeNow = 1000.0;   // t0: any value > 0 (submitHoldoff starts at 0.0, so the first frame may submit)
+				Controller stoppedCtrl([&fakeNow] { return fakeNow; });
 				stoppedCtrl.Stop();
+				Assert::AreEqual(0ull, stoppedCtrl.SubmitAttempts(), L"N5: no Submit before the first frame");
 				Context cacheOnCtx{ f.src, f.dst, rp, nullptr, nullptr, true, 1ull, false, -1 };
 				const Controller::Outcome h1 = stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
 				Assert::IsTrue(h1.hold, L"refused submit must hold on native path");
 				Assert::IsTrue(h1.fallbackChanged && h1.fallback.engaged, L"refused submit must engage warmup fallback visibly");
 				Assert::IsTrue(stoppedCtrl.Pending(), L"refused submit stays pending within hold budget");
-				// Immediate repeat inside 0.25 s holdoff window stays held without re-publishing.
+				Assert::AreEqual(1ull, stoppedCtrl.SubmitAttempts(), L"N5: the first wanted frame makes exactly one Submit");
+				// Inside the 0.25 s window: held, no status churn, and NO further Submit.
+				fakeNow = 1000.10;
 				const Controller::Outcome h2 = stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
 				Assert::IsTrue(h2.hold && !h2.fallbackChanged, L"inside 0.25 s submitHoldoff: holds cleanly without status churn");
-				// After > 0.25 s holdoff expires, retry attempt stays cleanly held without throwing.
-				std::this_thread::sleep_for(std::chrono::milliseconds(265));
+				Assert::AreEqual(1ull, stoppedCtrl.SubmitAttempts(), L"N5: no Submit at t0 + 0.10 (inside the hold-off)");
+				fakeNow = 1000.24;
+				(void)stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
+				Assert::AreEqual(1ull, stoppedCtrl.SubmitAttempts(), L"N5: no Submit at t0 + 0.24 (still inside the hold-off)");
+				// After the window: exactly one retry, then a new window.
+				fakeNow = 1000.26;
 				const Controller::Outcome h3 = stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
 				Assert::IsTrue(h3.hold && stoppedCtrl.Pending(), L"after 0.25 s holdoff expiry: controller stays cleanly held");
+				Assert::AreEqual(2ull, stoppedCtrl.SubmitAttempts(), L"N5: exactly one retry at t0 + 0.26 (window expired)");
+				fakeNow = 1000.30;
+				(void)stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
+				Assert::AreEqual(2ull, stoppedCtrl.SubmitAttempts(), L"N5: the refused retry opens a new window (none at t0 + 0.30)");
+				fakeNow = 1000.52;
+				(void)stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
+				Assert::AreEqual(3ull, stoppedCtrl.SubmitAttempts(), L"N5: one retry per expired window (t0 + 0.52)");
 			}
 
 			ctrl.Stop();
