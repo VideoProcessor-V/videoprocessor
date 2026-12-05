@@ -828,11 +828,13 @@ namespace SkeletonAcquireTestsNs
 				Assert::AreEqual<uint64_t>(0, fmOff.memo->Seals(), L"no Begin seal yet");
 				Assert::IsFalse(fmOff.memo->GpuGranted(),
 					L"negative control: off-thread MemoFor MUST NOT run PlanNoLaneGpu / QueryCard");
-				Assert::IsTrue(rOff.status == AcquireStatus::Unavailable && rOff.cause == AcquireCause::NoGpuDispatcher,
-					L"negative control: off-thread MemoFor leaves SetGpuDispatcherPresent(false) -> NoGpuDispatcher");
+				// CORE-7: the worker is not the recorded render tid, so MemoFor leaves the memo undeclared and the GPU form is refused
+				// as WrongThread (checked before the dispatcher); the no-grant / no-fill checks above and below are unchanged.
+				Assert::IsTrue(rOff.status == AcquireStatus::Unavailable && rOff.cause == AcquireCause::WrongThread,
+					L"negative control: a GPU Acquire on the off-thread MemoFor is WrongThread");
 				Assert::AreEqual(0, gpuCalls, L"off-thread MemoFor must not run GPU owner fill");
-				Assert::AreEqual<uint64_t>(1, fmOff.memo->CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::NoGpuDispatcher)]);
-				Assert::IsTrue(AnyLine(fmOff.memo->StatusLines(), "no GPU dispatcher 1"));
+				Assert::AreEqual<uint64_t>(1, fmOff.memo->CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::WrongThread)]);
+				Assert::IsTrue(AnyLine(fmOff.memo->StatusLines(), "asked off the render thread 1"));
 			}
 
 			// ---- 2. Protected Path: Render-thread MemoFor(host, 1) plans GPU on frame 1 with ZERO NoGpuDispatcher fallback ----
