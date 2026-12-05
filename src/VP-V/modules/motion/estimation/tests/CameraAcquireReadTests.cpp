@@ -1006,5 +1006,39 @@ namespace VideoProcessorTest
 					Assert::IsTrue(g.fromLane, L"control: the same slot record: the lane result is used");
 			}
 		}
+
+		// RED (fails at the base, where Guide asks m_link.OnTimeRecord, which says camera(1) is on time): the scheduler reads the on-time
+		// lane's P7 first and the lag bridge's P7 only when the on-time slot is empty (SetP7Source(source, bridge), pinned 2026-12-05).
+		//   on-time slot: the on-time record; bridge: a bridged record  -> guided (the on-time slot wins; control, passes at the base too)
+		//   on-time slot empty; bridge: the bridged record              -> unguided, miss Bridged (the bridge was read)
+		//   both empty                                                  -> unguided, miss NotPublished
+		TEST_METHOD(GuideReadsTheBridgeSlotOnlyWhenTheOnTimeSlotIsEmpty)
+		{
+			for (int c = 0; c < 3; ++c)
+			{
+				PoolLink link;
+				link.AddPan(1);
+				CameraLinkTest::Rig onTime(2, CameraLinkTest::SynthDims()), bridge(2, CameraLinkTest::SynthDims());
+				if (c == 0)
+					Assert::IsTrue(CameraLinkTest::PublishP7Record(onTime, 1, *link.records[1], CameraLinkTest::kOnTimeAhead), L"premise: on time");
+				if (c <= 1)
+					Assert::IsTrue(CameraLinkTest::PublishP7Record(bridge, 1, *link.records[1], CameraLinkTest::kOnTimeFlagOriginAhead),
+						L"premise: the bridged record in the lag bridge");
+				CameraLink::GuidanceSettings s;
+				s.switches.modelGlobal = true;
+				CameraLink::GuidanceScheduler sched(link, s);
+				const bool seam = CameraLinkTest::TrySetP7Sources(sched, CameraLinkTest::P7SourceOf(onTime), CameraLinkTest::P7SourceOf(bridge), 0);
+				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam GuidanceScheduler::SetP7Source(source, bridge) not present]";
+				const CameraLink::GuideResult g = sched.Guide(1, 1.0 / 24);
+				if (c == 0)
+					Assert::IsTrue(g.frame != nullptr, L"control: the on-time slot holds camera(1): guided");
+				else if (c == 1)
+					Assert::IsTrue(g.frame == nullptr && g.miss == CameraLink::OnTimeMiss::Bridged,
+						(L"on-time slot empty: the bridge's record is read, bridged" + seamNote).c_str());
+				else
+					Assert::IsTrue(g.frame == nullptr && g.miss == CameraLink::OnTimeMiss::NotPublished,
+						(L"both slots empty: not published" + seamNote).c_str());
+			}
+		}
 	};
 }
