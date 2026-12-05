@@ -4054,5 +4054,172 @@ namespace VideoProcessorTest
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}
+
+		// LS-MO-CONS item 1 (MOB-8): the rendered warp's P8 camera-label pitch is the label grid's own cell size,
+		// derived from the picture and grid sizes as FrameInterpolator's DeriveGridPitch does, not 16 x field / labels.
+		// Fixture: a 264 x 136 source (264 = 16 x 16 + 8, 136 = 16 x 8 + 8, so W mod 16 and H mod 16 lie in (0, 8]).
+		// The matcher field is ceil(W / 16) x ceil(H / 16) = 17 x 9. A label grid built at 8 px is ceil(W / 8) x ceil(H / 8)
+		// = 33 x 17, so its cell is exactly 8 x 8 source px. The old formula gives 16 x 17 / 33 = 8.24 and 16 x 9 / 17 = 8.47,
+		// so the label looked up drifts by up to 7.8 px (x) and 7.5 px (y) at the far edge and the camera/object split lands
+		// on the wrong pixels (red on the base). Negative control: a 16 px label grid (17 x 9) gives 16 by both formulas,
+		// so the output is the same as today's, pixel for pixel.
+		// Picture: a ramp code(x, y) = 2000 + 150 x + 97 y (16-bit codes; at most 54545 < 65535). Camera pixels move by
+		// shift x the homography's translation = 0.5 x (4, 2) = (2, 1) px (strength_scale = trust.g = 1, slope 1 at 1:1), an
+		// exact texel offset (Catmull-Rom weights 0, 1, 0, 0), so a camera pixel shows code(x - 2, y - 1) and a non-camera
+		// pixel (zero field vector) keeps code(x, y). The two candidates differ by 2 x 150 + 97 = 397 codes; a pixel is
+		// classified when it lies within a quarter of that (99 codes, well above the 32-code rgba16f step near the top
+		// of the ramp) of one candidate. The vector field (one texel per 16 x 16 block, centre 16 b + 8) is checked the
+		// same way: a camera block carries (2, 1) output px, a non-camera block (0, 0).
+		BEGIN_TEST_METHOD_ATTRIBUTE(RenderedWarpCameraLabelPitchFollowsTheLabelGrid)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RenderedWarpCameraLabelPitchFollowsTheLabelGrid)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int width = 264, height = 136;
+			const int fieldW = (width + 15) / 16, fieldH = (height + 15) / 16;   // 17 x 9, the matcher's 16 px grid
+			Assert::IsTrue(width % 16 > 0 && width % 16 <= 8 && height % 16 > 0 && height % 16 <= 8,
+				L"fixture: W mod 16 and H mod 16 in (0, 8], where ceil(W / 8) != 2 ceil(W / 16)");
+			auto code = [](int x, int y) { return 2000.0 + 150.0 * x + 97.0 * y; };
+			const double separation = 150.0 * 2.0 + 97.0 * 1.0;   // code(x, y) - code(x - 2, y - 1)
+			const double tolerance = 0.25 * separation;
+
+			std::vector<float> cachedRgba(static_cast<size_t>(width) * height * 4u, 1.0f);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					const float v = static_cast<float>(code(x, y) / 65535.0);
+					const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
+					cachedRgba[i] = cachedRgba[i + 1] = cachedRgba[i + 2] = v;
+				}
+			pl_tex cachedTex = MakeFloatTexture(gpu, width, height, cachedRgba);
+			InterpolatorField field;
+			MakeInterpolatorField(gpu, width, height, 1.0f,
+				[](int, int) { return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 0.0f }; }, field);
+			Assert::IsTrue(field.field->params.w == fieldW && field.field->params.h == fieldH, L"fixture: the 16 px field grid");
+			const float homography[9] = { 1.0f, 0.0f, 4.0f, 0.0f, 1.0f, 2.0f, 0.0f, 0.0f, 1.0f };
+			const float shift = 0.5f;
+			const double moveX = 0.5 * 4.0, moveY = 0.5 * 2.0;
+			DejudderRendered::Geometry geometry;
+			geometry.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+			geometry.targetCrop = geometry.sourceCrop;
+
+			// Label code: Camera (1) where F(lx) == F(ly), Object (2) elsewhere; F(l) = (l mod 4 in {1, 2}) gives runs of
+			// two cells, so both camera and object regions are two cells wide and the boundaries cross the drift.
+			auto runOf = [](int l) { const int m = l % 4; return m == 1 || m == 2; };
+			auto cameraAt = [&](double sx, double sy, double pitchX, double pitchY, int gridW, int gridH) {
+				const int lx = (std::min)(gridW - 1, (std::max)(0, static_cast<int>(std::floor(sx / pitchX))));
+				const int ly = (std::min)(gridH - 1, (std::max)(0, static_cast<int>(std::floor(sy / pitchY))));
+				return runOf(lx) == runOf(ly);
+			};
+			auto download = [&](pl_tex t) {
+				Assert::IsNotNull(t);
+				const size_t texels = static_cast<size_t>(t->params.w) * t->params.h;
+				std::vector<float> out(texels * 4u, 0.0f);
+				pl_tex_transfer_params d{};
+				d.tex = t;
+				if (t->params.format->component_depth[0] == 32)
+				{
+					d.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &d));
+				}
+				else
+				{
+					std::vector<uint16_t> halfs(texels * 4u);
+					d.ptr = halfs.data();
+					Assert::IsTrue(pl_tex_download(gpu, &d));
+					for (size_t i = 0; i < halfs.size(); ++i)
+						out[i] = HalfBits(halfs[i]);
+				}
+				return out;
+			};
+
+			for (const int labelBlock : { 8, 16 })
+			{
+				const int gridW = (width + labelBlock - 1) / labelBlock, gridH = (height + labelBlock - 1) / labelBlock;
+				// The grid is built as ceil(size / block), so its cell is exactly `labelBlock` source px on both axes.
+				const double pitch = static_cast<double>(labelBlock);
+				// Today's formula, in float as RenderedWarp computes it (for the discrimination check only).
+				const double oldPitchX = 16.0f * static_cast<float>(fieldW) / static_cast<float>(gridW);
+				const double oldPitchY = 16.0f * static_cast<float>(fieldH) / static_cast<float>(gridH);
+				std::vector<float> labelData(static_cast<size_t>(gridW) * gridH * 4u, 0.0f);
+				for (int ly = 0; ly < gridH; ++ly)
+					for (int lx = 0; lx < gridW; ++lx)
+						labelData[(static_cast<size_t>(ly) * gridW + lx) * 4u + 3u] = runOf(lx) == runOf(ly) ? 1.0f : 2.0f;
+				pl_tex labelsTex = MakeFloatTexture(gpu, gridW, gridH, labelData);
+				const std::wstring grid = L"label grid " + std::to_wstring(gridW) + L" x " + std::to_wstring(gridH) +
+					L" (" + std::to_wstring(labelBlock) + L" px cells)";
+
+				DejudderRendered::Warp warp(fixture.Log(), gpu, true);
+				pl_tex out = nullptr;
+				Assert::IsTrue(warp.Run(cachedTex, field.field, field.trust, 0.25f, shift, geometry, out,
+					nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1.0f, homography, labelsTex),
+					ExtendedRangeGpuProbe::ToWide(warp.Error()).c_str());
+				DejudderRendered::VectorField vectorField(fixture.Log(), gpu, true);
+				pl_tex vectors = nullptr;
+				Assert::IsTrue(vectorField.Run(field.field, field.trust, 0.25f, shift, geometry, width, height, vectors,
+					nullptr, nullptr, nullptr, false, homography, labelsTex),
+					ExtendedRangeGpuProbe::ToWide(vectorField.Error()).c_str());
+				pl_gpu_finish(gpu);
+				const std::vector<float> picture = download(out);
+				const std::vector<float> blocks = download(vectors);
+
+				int wrong = 0, unclassified = 0, camera = 0, object = 0, oldDiffers = 0;
+				for (int y = 4; y < height; ++y)
+					for (int x = 4; x < width; ++x)
+					{
+						const double sx = x + 0.5, sy = y + 0.5;
+						const bool expectCamera = cameraAt(sx, sy, pitch, pitch, gridW, gridH);
+						if (expectCamera != cameraAt(sx, sy, oldPitchX, oldPitchY, gridW, gridH))
+							++oldDiffers;
+						const double seen = picture[(static_cast<size_t>(y) * width + x) * 4u] * 65535.0;
+						const bool movedLike = std::fabs(seen - code(x - static_cast<int>(moveX), y - static_cast<int>(moveY))) < tolerance;
+						const bool heldLike = std::fabs(seen - code(x, y)) < tolerance;
+						if (movedLike == heldLike)
+							++unclassified;
+						else if (movedLike != expectCamera)
+							++wrong;
+						expectCamera ? ++camera : ++object;
+					}
+				Assert::IsTrue(camera > 0 && object > 0, (L"fixture: both labels present; " + grid).c_str());
+				if (labelBlock == 16)
+					Assert::AreEqual(0, oldDiffers, (L"negative control: at 16 px cells both pitches are 16; " + grid).c_str());
+				else
+					Assert::IsTrue(oldDiffers > 0, (L"fixture discriminates: 16 x field / labels mislabels pixels; " + grid).c_str());
+				Assert::AreEqual(0, unclassified, (L"every pixel is either moved by (2, 1) or held; " + grid).c_str());
+				Assert::AreEqual(0, wrong, (L"rendered warp: camera pixels follow the label grid's own cell (" +
+					std::to_wstring(oldDiffers) + L" pixels differ under 16 x field / labels); " + grid).c_str());
+
+				// The vector field: block centres inside the picture (16 b + 8 < size).
+				const int blocksX = vectors->params.w;
+				int wrongBlocks = 0, oldDiffersBlocks = 0;
+				for (int by = 0; by * 16 + 8 < height; ++by)
+					for (int bx = 0; bx * 16 + 8 < width; ++bx)
+					{
+						const double cxp = bx * 16.0 + 8.0, cyp = by * 16.0 + 8.0;
+						const bool expectCamera = cameraAt(cxp, cyp, pitch, pitch, gridW, gridH);
+						if (expectCamera != cameraAt(cxp, cyp, oldPitchX, oldPitchY, gridW, gridH))
+							++oldDiffersBlocks;
+						const size_t i = (static_cast<size_t>(by) * blocksX + bx) * 4u;
+						const double wantX = expectCamera ? moveX : 0.0, wantY = expectCamera ? moveY : 0.0;
+						if (std::fabs(blocks[i] - wantX) > 0.01 || std::fabs(blocks[i + 1] - wantY) > 0.01)
+							++wrongBlocks;
+					}
+				if (labelBlock == 16)
+					Assert::AreEqual(0, oldDiffersBlocks, (L"negative control (vector field): both pitches agree; " + grid).c_str());
+				else
+					Assert::IsTrue(oldDiffersBlocks > 0, (L"fixture discriminates at block centres; " + grid).c_str());
+				Assert::AreEqual(0, wrongBlocks, (L"vector field: camera blocks follow the label grid's own cell; " + grid).c_str());
+				pl_tex_destroy(gpu, &labelsTex);
+			}
+			pl_tex_destroy(gpu, &cachedTex);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
 	};
 }
