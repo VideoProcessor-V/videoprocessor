@@ -9,6 +9,8 @@
 //   C8b No split -> fine (H) band untouched, i.e. exactly the per-frame L+M-only result (CPU + WARP; split control).
 //   C6  Layer-4 add-back law in quadrature: decorrelated grain retention >= 0.98 (CPU + WARP parity).
 //   C7  Smooth Layer-4 guard must not dilute an isolated violating cell; ring monotone; seam bound; ring visibility.
+//   P-TD2 C7m  the same for a slowly moving object on a static background.
+//   P-TD2 D2-counter  chroma guard counter == brute-force unique Cb-or-Cr cell union (OD-10; green at baseline expected).
 // Kind (b) (new API names) lives in TdV2PtdContractTests.cpp and builds only after blue lands.
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +23,8 @@
 
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2BlendMath.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
@@ -127,6 +131,25 @@ namespace TdV2PtdRedNs
 
 		GpuEng(const GpuEng&) = delete;
 		GpuEng& operator=(const GpuEng&) = delete;
+	};
+
+	struct ChromaGpuEng
+	{
+		pl_gpu gpu = nullptr;
+		TdV2ChromaGpuEngine engine;
+
+		ChromaGpuEng(pl_gpu g, const Config& cfg)
+			: gpu(g), engine(cfg)
+		{
+		}
+
+		~ChromaGpuEng()
+		{
+			engine.Release(gpu);
+		}
+
+		ChromaGpuEng(const ChromaGpuEng&) = delete;
+		ChromaGpuEng& operator=(const ChromaGpuEng&) = delete;
 	};
 
 	struct OwnedTex
@@ -812,6 +835,202 @@ namespace TdV2PtdRedNs
 			Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7m: guard cell count CPU vs GPU");
 			const double par = MaxAbsDiff(r.outputY, gr.outputY);
 			Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7m: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+		}
+
+		// =========================================================================
+		// P-TD2 D2-counter (OD-10): chroma guardViolationCells = number of UNIQUE luma-grid cells where Cb OR Cr violated
+		// (CPU since 265b1daef; GPU from the per-cell Cb/Cr guard flags). Independent oracle, counted by brute force in
+		// the test: the per-cell, per-channel guard flag F_X(c) is MEASURED one cell at a time (a fixture whose only
+		// grained cell is c on channel X; the engine's count on it is that cell's flag, 0 or 1, where unique-vs-sum
+		// semantics cannot differ). The joint fixture's count must equal sum_c (F_Cb(c) | F_Cr(c)), computed here.
+		// Note: the per-cell guard flags (guard_cell .y / .w) are not exported by any public API (ChromaGpuOutput only
+		// carries the counts), hence flags measured through isolated-cell runs instead of a texture readback.
+		// Fixture (same construction as the P6 counter oracle, TdV2P6OracleTests.cpp on claude/p6-td-tests): smooth
+		// zero-motion references; a grained cell has leaked + coded grain in clean (5 + 5) and own grain in received (3)
+		// with retainedGrainVar 25, so the guard target equals its input fine energy and any repair removing more than
+		// ~2.4 % of the clean H amplitude violates (kMinVarianceRetention 0.9604); ungrained cells have received == clean
+		// == the references and retainedGrainVar 0, which the guard skips. explicitFocusChangeCells all-zero removes the
+		// cross-channel focus veto so channels are independent. Cb set A (4 cells), Cr set B (3 cells), overlap 2.
+		// Negative controls: (i) Cr-only joint fixture: count == sum_c F_Cr(c) > 0 (a counter reading only the Cb flag
+		// gives 0); (ii) the old per-channel sum differs from the joint count (fail closed: the measured flags must overlap).
+		// Bar: integer equality.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd2_D2_ChromaGuardCounterEqualsBruteForceUniqueCellUnionCpuAndWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd2_D2_ChromaGuardCounterEqualsBruteForceUniqueCellUnionCpuAndWarp)
+		{
+			WarpCtx ctx;
+			const int lumaW = 96;
+			const int lumaH = 96;
+			const int cellPx = kCanonicalBlockPx;
+			const int cw = lumaW / cellPx;
+			const int ch = lumaH / cellPx;
+			const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+			std::vector<uint8_t> setA(nCells, 0u);
+			std::vector<uint8_t> setB(nCells, 0u);
+			const int aCells[4][2] = { { 1, 1 }, { 4, 1 }, { 1, 4 }, { 4, 4 } };
+			const int bCells[3][2] = { { 4, 1 }, { 4, 4 }, { 2, 3 } };
+			for (const auto& c : aCells)
+				setA[static_cast<size_t>(c[1] * cw + c[0])] = 1u;
+			for (const auto& c : bCells)
+				setB[static_cast<size_t>(c[1] * cw + c[0])] = 1u;
+
+			TdV2Plane smoothCb(lumaW, lumaH, 0.0);
+			TdV2Plane smoothCr(lumaW, lumaH, 0.0);
+			for (int y = 0; y < lumaH; ++y)
+			{
+				for (int x = 0; x < lumaW; ++x)
+				{
+					smoothCb.at(x, y) = 505.0 + 0.30 * x + 0.20 * y;
+					smoothCr.at(x, y) = 515.0 - 0.25 * x + 0.15 * y;
+				}
+			}
+			const CellMotionField zeroMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+			const std::vector<uint8_t> noFocusChange(nCells, 0u);
+			const std::vector<uint8_t> none(nCells, 0u);
+
+			// Full-plane grain fields drawn once per channel, so a cell's grain is the SAME in its one-cell run and in the
+			// joint run (the measured flag is taken on the same grain pixels as the joint fixture).
+			struct GrainFields
+			{
+				TdV2Plane leakCode;
+				TdV2Plane own;
+			};
+			auto makeGrain = [&](uint32_t seed) -> GrainFields
+			{
+				GrainFields gf{ TdV2Plane(lumaW, lumaH, 0.0), TdV2Plane(lumaW, lumaH, 0.0) };
+				std::mt19937 rng(seed);
+				std::normal_distribution<double> leak(0.0, 5.0);
+				std::normal_distribution<double> code(0.0, 5.0);
+				std::normal_distribution<double> own(0.0, 3.0);
+				for (size_t i = 0; i < gf.own.v.size(); ++i)
+				{
+					gf.leakCode.v[i] = leak(rng) + code(rng);
+					gf.own.v[i] = own(rng);
+				}
+				return gf;
+			};
+			const GrainFields grainCb = makeGrain(41100u);
+			const GrainFields grainCr = makeGrain(41200u);
+
+			auto grainify = [&](const TdV2Plane& base, const std::vector<uint8_t>& set, const GrainFields& gf,
+			                    TdV2Plane& clean, TdV2Plane& rec, std::vector<double>& retained)
+			{
+				clean = base;
+				rec = base;
+				retained.assign(nCells, 0.0);
+				for (int y = 0; y < lumaH; ++y)
+				{
+					for (int x = 0; x < lumaW; ++x)
+					{
+						const size_t ci = static_cast<size_t>((y / cellPx) * cw + (x / cellPx));
+						if (set[ci] == 0u)
+							continue;
+						clean.at(x, y) = base.at(x, y) + gf.leakCode.at(x, y);
+						rec.at(x, y) = clean.at(x, y) + gf.own.at(x, y);
+					}
+				}
+				for (size_t ci = 0; ci < nCells; ++ci)
+					retained[ci] = set[ci] != 0u ? 25.0 : 0.0;
+			};
+
+			Config cfg = MakePreset(Preset::Reference, Mode::On);
+			cfg.enableLongAnchor = false;
+			cfg.enableCarryForward = false;
+			cfg.enableA2eEmpiricalPrior = false;
+			cfg.enableSmoothLayer4Guard = false;
+			cfg.chromaReuseLumaWeights = false;
+
+			struct Counts
+			{
+				size_t cpu = 0;
+				size_t gpu = 0;
+			};
+			auto runBoth = [&](const std::vector<uint8_t>& cbSet, const std::vector<uint8_t>& crSet, uint64_t seq) -> Counts
+			{
+				ChromaProcessInput in{};
+				in.seq = seq;
+				in.deliveredFormat = DeliveredChromaFormat::Yuv444;
+				in.codedSubsampling = ChromaSubsampling::Yuv444;
+				in.siting = SitingSpec::Left();
+				in.lumaW = lumaW;
+				in.lumaH = lumaH;
+				in.activeRect = ActiveRect::Full(lumaW, lumaH);
+				grainify(smoothCb, cbSet, grainCb, in.cleanCb, in.receivedCb, in.retainedGrainVarCb);
+				grainify(smoothCr, crSet, grainCr, in.cleanCr, in.receivedCr, in.retainedGrainVarCr);
+				in.hasCleanSplit = true;
+				in.prevPeak = { &smoothCb, &smoothCr, &zeroMf, false };
+				in.nextPeak = { &smoothCb, &smoothCr, &zeroMf, false };
+				in.hasStepPrior = true;
+				in.estimatedStepDelta = 24.0;
+				in.explicitFocusChangeCells = &noFocusChange;
+				TdV2ChromaEngine cpu(cfg);
+				const ChromaProcessResult cRes = cpu.ProcessFrame(in, nullptr);
+				ChromaGpuEng g(ctx.gpu, cfg);
+				const ChromaGpuProcessResult gRes = g.engine.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, in, nullptr, nullptr);
+				Assert::IsTrue(gRes.succeeded, W("GPU ProcessChromaPlanes failed: " + gRes.lastError).c_str());
+				Assert::AreEqual(static_cast<size_t>(2), cRes.activeRefCount, L"D2-counter: CPU K must be 2");
+				Assert::AreEqual(static_cast<size_t>(2), gRes.activeRefCount, L"D2-counter: GPU K must be 2");
+				Counts c;
+				c.cpu = cRes.guardViolationCells;
+				c.gpu = gRes.guardViolationCells;
+				return c;
+			};
+
+			// Brute force: measure every cell's per-channel flag on CPU and GPU. Cells outside a channel's set carry no
+			// grain on that channel in the joint fixture either; the all-clean run shows their flag is 0.
+			const Counts clean = runBoth(none, none, 4100u);
+			Assert::AreEqual(static_cast<size_t>(0), clean.cpu, L"D2-counter: no grained cell -> CPU count 0");
+			Assert::AreEqual(static_cast<size_t>(0), clean.gpu, L"D2-counter: no grained cell -> GPU count 0");
+			std::vector<uint8_t> fCbCpu(nCells, 0u), fCrCpu(nCells, 0u), fCbGpu(nCells, 0u), fCrGpu(nCells, 0u);
+			uint64_t seq = 4101u;
+			for (size_t ci = 0; ci < nCells; ++ci)
+			{
+				std::vector<uint8_t> one(nCells, 0u);
+				one[ci] = 1u;
+				if (setA[ci] != 0u)
+				{
+					const Counts c = runBoth(one, none, seq++);
+					Assert::IsTrue(c.cpu <= 1u && c.gpu <= 1u, L"D2-counter: a one-cell fixture must count 0 or 1");
+					fCbCpu[ci] = static_cast<uint8_t>(c.cpu);
+					fCbGpu[ci] = static_cast<uint8_t>(c.gpu);
+				}
+				if (setB[ci] != 0u)
+				{
+					const Counts c = runBoth(none, one, seq++);
+					Assert::IsTrue(c.cpu <= 1u && c.gpu <= 1u, L"D2-counter: a one-cell fixture must count 0 or 1");
+					fCrCpu[ci] = static_cast<uint8_t>(c.cpu);
+					fCrGpu[ci] = static_cast<uint8_t>(c.gpu);
+				}
+			}
+			size_t unionCpu = 0, unionGpu = 0, sumCbCpu = 0, sumCrCpu = 0, sumCrGpu = 0, bothCpu = 0;
+			for (size_t ci = 0; ci < nCells; ++ci)
+			{
+				unionCpu += static_cast<size_t>(fCbCpu[ci] | fCrCpu[ci]);
+				unionGpu += static_cast<size_t>(fCbGpu[ci] | fCrGpu[ci]);
+				sumCbCpu += fCbCpu[ci];
+				sumCrCpu += fCrCpu[ci];
+				sumCrGpu += fCrGpu[ci];
+				bothCpu += static_cast<size_t>(fCbCpu[ci] & fCrCpu[ci]);
+			}
+			Fmt("D2-counter brute force: CPU union %.0f (Cb %.0f, Cr %.0f, both %.0f)", static_cast<double>(unionCpu),
+				static_cast<double>(sumCbCpu), static_cast<double>(sumCrCpu), static_cast<double>(bothCpu));
+			// Engagement (fail closed): flags measured on both channels, overlapping at least once.
+			Assert::IsTrue(sumCbCpu > 0u && sumCrCpu > 0u && sumCrGpu > 0u, L"D2-counter engagement: no measured Cb/Cr guard flags");
+			Assert::IsTrue(bothCpu > 0u, L"D2-counter engagement: measured Cb and Cr flags must overlap (else union == sum)");
+
+			// The oracle comparison: engine joint count == brute-force unique-cell union.
+			const Counts joint = runBoth(setA, setB, 4190u);
+			Assert::AreEqual(unionCpu, joint.cpu, L"D2-counter: CPU joint count must equal the brute-force unique-cell union");
+			Assert::AreEqual(unionGpu, joint.gpu, L"D2-counter: GPU joint count must equal the brute-force unique-cell union");
+			// Negative control (ii): the old per-channel semantic gives a different number on this fixture.
+			Assert::AreNotEqual(sumCbCpu + sumCrCpu, joint.cpu, L"D2-counter negative control: per-channel sum must differ");
+
+			// Negative control (i): only Cr violates -> count == brute-force Cr flags (> 0); a Cb-only reader gives 0.
+			const Counts crOnly = runBoth(none, setB, 4191u);
+			Assert::AreEqual(sumCrCpu, crOnly.cpu, L"D2-counter Cr-only: CPU count must equal the measured Cr flags");
+			Assert::AreEqual(sumCrGpu, crOnly.gpu, L"D2-counter Cr-only: GPU count must equal the measured Cr flags");
 		}
 
 		// =========================================================================
