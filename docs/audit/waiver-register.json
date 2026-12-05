@@ -5665,6 +5665,15 @@
    "finding": "see waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md",
    "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-A6-DEBANDYIELD",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "X4 A-6 deletes the source-scraping DebandYieldTests::HostCallsTheYieldProducer...; backed by the real-host GpuHardware test 0b2263c2e (aboard as 9192c13dd) that fails when RefreshDebandYield moves after the grain block.",
+   "finding": "see waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md",
+   "status": "granted"
   }
  ]
 }
