@@ -23,7 +23,8 @@
 //         (c) face_detect = on + analysis_lane = on + Original pathway -> forced OFF;
 //         (d) live on -> off & teardown -> removes tap sink and owner fill, joins worker cleanly;
 //         (e) SkeletonModule::OnQueue Reset clears face producer monotonic seq tracking across restarts;
-//         (f) VpvSchemaValidation (face_detect valid/invalid) & VpvSection.cpp ("expert.face_detect") wiring.
+//         (f) VpvSchemaValidation (face_detect valid/invalid) & the settings model the "expert.face_detect" control drives
+//             (on / key removed / Original; the dialog itself is VpvConfigTests testFaceDetectDeveloperControl).
 //   - FaceMaskModelCorpusTests (Category "Corpus", guarded 1:1 by HardwarePrerequisites::RequireOrSkip(Kind::Corpus)):
 //       * Real YuNet ONNX weights (VP_FACE_MODEL) on procedural two-face and no-face 1080p fixtures, OwnerFill, and
 //         threaded skip non-vacuity.
@@ -121,15 +122,6 @@ namespace VideoProcessorTest
 				if (l.compare(0, prefix.size(), prefix) == 0)
 					return true;
 			return false;
-		}
-
-		std::string ReadWholeUtf8File(const std::wstring& path)
-		{
-			std::ifstream in(path, std::ios::binary);
-			if (!in) return std::string();
-			std::ostringstream ss;
-			ss << in.rdbuf();
-			return ss.str();
 		}
 
 		// Synthetic head buffers: every anchor score 0 except explicitly populated anchors.
@@ -934,17 +926,25 @@ namespace VideoProcessorTest
 				Assert::IsFalse(Vpv::Schema::ValidateVpvConfig(cfg, err), L"invalid face_detect must fail ValidateVpvConfig");
 			}
 
-			// VpvSection.cpp Developer control contract ("expert.face_detect" -> [vpv.skeleton] face_detect, Original greyed).
-			const std::wstring vpvSectionPath = FaceFixture::RepoRoot() + L"\\src\\VP-V\\modules\\control\\config\\config_pages\\VpvSection.cpp";
-			const std::string src = ReadWholeUtf8File(vpvSectionPath);
-			Assert::IsFalse(src.empty(), L"VpvSection.cpp readable");
-			Assert::IsTrue(src.find("ObjectName(QStringLiteral(\"expert.face_detect\"))") != std::string::npos,
-				L"VpvSection.cpp declares expert.face_detect control");
-			Assert::IsTrue(src.find("setValue(skelSection, QStringLiteral(\"face_detect\"), on ? QStringLiteral(\"on\") : QString())") != std::string::npos,
-				L"expert.face_detect writes [vpv.skeleton] face_detect = on and removes key when off");
-			Assert::IsTrue(src.find("getSec(skelSection, \"face_detect\")") != std::string::npos);
-			Assert::IsTrue(src.find("faceDetect->setEnabled(!original)") != std::string::npos,
-				L"expert.face_detect is disabled on the Original pathway");
+			// LS-IN-SIDT3 C11: the VpvSection.cpp SOURCE GREP was replaced by the model the control drives. The Developer control
+			// "expert.face_detect" writes [vpv.skeleton] face_detect = on when checked, REMOVES the key when unchecked, and is greyed on
+			// the Original pathway; the dialog itself (checkbox, save, reopen, Original grey reason) is exercised by VpvConfigTests
+			// testFaceDetectDeveloperControl (Qt, run_config_tests.ps1). Here: the states that control can leave in the file read back
+			// as the settings model says, through the same parser the skeleton uses (Vpv::Skeleton::Parse).
+			// Fails if: the parser ignores face_detect = on, treats the removed key as on, reports the key as unknown, or lets the
+			// Original pathway produce faces.
+			const Vpv::Skeleton::Settings checkedState = ParseFaceSkeletonCfg("[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
+			Assert::IsTrue(checkedState.faceDetect, L"checked: face_detect = on reads as on");
+			Assert::IsTrue(checkedState.FaceWanted(), L"checked with the lane on: faces are produced");
+			Assert::IsTrue(checkedState.laneProblems.empty(), L"face_detect is a known [vpv.skeleton] key (no problem line)");
+			const Vpv::Skeleton::Settings uncheckedState = ParseFaceSkeletonCfg("[vpv.skeleton]\nanalysis_lane = on\n");
+			Assert::IsFalse(uncheckedState.faceDetect, L"unchecked: the removed key reads as off (default)");
+			Assert::IsFalse(uncheckedState.FaceWanted());
+			Assert::IsTrue(uncheckedState.laneProblems.empty());
+			const Vpv::Skeleton::Settings originalState =
+				ParseFaceSkeletonCfg("[vpv]\npipeline_original_pathway = on\n[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
+			Assert::IsTrue(originalState.originalPathway, L"fixture: the Original pathway is read");
+			Assert::IsFalse(originalState.FaceWanted(), L"Original pathway: no faces whatever the (greyed) control left in the file");
 		}
 	};
 
