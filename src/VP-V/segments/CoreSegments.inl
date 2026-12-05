@@ -108,8 +108,11 @@ void VpvHostAccess::ImplState::OrderFrameSlotHooks()
 	FallbackCatalog::Decision held;
 	if (sourceAutoActive.load(std::memory_order_acquire) && vpv.sourceAnalysis.sourceMonitor.ConventionHoldChanged(held))
 		SyncFallback(held);
-	if (sourceAutoActive.load(std::memory_order_acquire))   // IN-S17: the monitor's GPU failure (stable text, no per-frame churn)
-		SyncFallback(FallbackCatalog::SourceResolutionGpu(vpv.sourceAnalysis.sourceMonitor.Read().error));
+	if (sourceAutoActive.load(std::memory_order_acquire))   // IN-S17: engaged only while not reading with an error (as Describe)
+	{
+		const SourceResolutionMonitor::Snapshot gpuSnap = vpv.sourceAnalysis.sourceMonitor.Read();
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(gpuSnap.reading ? std::string() : gpuSnap.error));
+	}
 	OutputSegments::OrderSlotHooksInPlace(frameHooks, frameSlotHooks, pipelineSlots);
 }
 
