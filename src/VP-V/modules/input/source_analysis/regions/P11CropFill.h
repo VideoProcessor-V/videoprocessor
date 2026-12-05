@@ -14,8 +14,9 @@
 // every non-crop key decline (the lane slot serves those). Visible limits, on the product (`note`): the stats pass runs
 // with the default display facts (terms 3 zw / 4 z; the tensor, term 1, which the readers use, does not depend on them).
 // E3b-2: the grain-split bands (re_s2 band energies, re_s4.w grain level) come from the P10 CROP blocks of the SAME rect (the E3a
-// owner variant, GrainSplit::Gpu::VariantFor(..., rect), no split of its own): each crop block reads the plane-anchored P10 block that
-// holds its centre pixel (exact when the rect origin is a multiple of the block edge). A rect with no usable P10 crop blocks keeps
+// owner variant, GrainSplit::Gpu::VariantFor(..., rect), no split of its own): the P10 crop blocks are anchored at the rect origin (B2),
+// so each crop block reads the P10 block that CONTAINS it (nesting: the P10 edge is a multiple of this edge, both lattices start at the
+// rect origin; no centre-pixel approximation). A rect with no usable P10 crop blocks keeps
 // re_have_split 0 and says why on the product note (P11CropProduct::bands false). BandTexturesOf hands the readers the band terms.
 // kP12LightLevel's crop owner is regions/P12CropFill.h (computed from this product).
 
@@ -123,9 +124,9 @@ namespace Vpv
 					"ivec2 grid = (re_rect_hi - re_rect_lo + ivec2(re_block - 1)) / re_block;");
 				s = GlslReplaceOnce(s, "ivec2 f0 = blk * re_block;", "ivec2 f0 = re_rect_lo + blk * re_block;");
 				s = GlslReplaceOnce(s, "ivec2 f1 = min(f0 + ivec2(re_block), re_frame);", "ivec2 f1 = min(f0 + ivec2(re_block), re_rect_hi);");
-				// The P10 block (plane-anchored, edge re_band_block) that holds this crop block's centre pixel; the .zwyx swizzle stays.
-				return GlslReplaceOnce(s, "texelFetch(re_bands, blk, 0)", "texelFetch(re_bands, clamp((re_rect_lo + blk * re_block"
-					" + ivec2(re_block / 2)) / re_band_block, ivec2(0), re_band_grid - ivec2(1)), 0)");
+				// The P10 block (rect-anchored, edge re_band_block, a multiple of re_block) that contains this crop block; .zwyx stays.
+				return GlslReplaceOnce(s, "texelFetch(re_bands, blk, 0)",
+					"texelFetch(re_bands, clamp((blk * re_block) / re_band_block, ivec2(0), re_band_grid - ivec2(1)), 0)");
 			}
 
 			struct Held
@@ -197,6 +198,8 @@ namespace Vpv
 					else if (gs->blocks == nullptr || !gs->blocks->params.sampleable || gs->blocks->params.format == nullptr
 						|| gs->blocks->params.format->num_components < 4 || gs->bw <= 0 || gs->bh <= 0 || gs->B <= 0)
 						bandsWhy = "the P10 crop block energy texture is missing or unusable";
+					else if (gs->B % B != 0 || gs->bw != CellsOf(rect.x1 - rect.x0, gs->B) || gs->bh != CellsOf(rect.y1 - rect.y0, gs->B))
+						bandsWhy = "the P10 crop split is on another block lattice (edge " + std::to_string(gs->B) + " vs " + std::to_string(B) + ")";
 					else
 					{
 						p10Blocks = gs->blocks;
@@ -264,7 +267,8 @@ namespace Vpv
 				held->product.gh = gh;
 				held->product.bands = p10Blocks != nullptr;
 				held->product.note = p10Blocks != nullptr
-					? std::string("grain-split bands from the P10 crop blocks of this rect; default display facts for terms 3 zw / 4 z")
+					? std::string("grain-split bands from the P10 crop blocks of this rect (rect-anchored lattice, P10 edge " + std::to_string(p10B)
+						+ "); default display facts for terms 3 zw / 4 z")
 					: "no grain-split bands for the crop grid (" + bandsWhy + "); default display facts for terms 3 zw / 4 z";
 				out.gpu.resource = &held->product;
 				out.gpu.width = uint32_t(gw);

@@ -137,7 +137,7 @@ namespace TextureRestore
 	};
 
 	// Status line shown while texture restore yields to detail pulse (an honest non-fallback state).
-	inline constexpr const char* kPulseYieldStatus = "Texture restore: yields to detail pulse (same bands)";
+	constexpr const char* kPulseYieldStatus = "Texture restore: yields to detail pulse (same bands)";
 
 	// W23-IR-H1: active picture in plane px, inclusive (x0, y0, x1, y1), matching DetailPulse::PictureBounds.
 	bool PictureBounds(const pl_rect2df& r, int w, int h, int out[4]);
