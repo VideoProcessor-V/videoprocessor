@@ -231,7 +231,7 @@ namespace MotionAhead
 	}
 
 	Producer::Producer()
-		: p1ReleasedCount(0), stoppingAtomic(false)
+		: p1ReleasedCount(0), p1MissSkippedCount(0), stoppingAtomic(false)
 	{
 		// Camfix R1: the temporal hints are OFF by default (owner 2026-11-12 04:52, doc 91 A/H, register 115 #40); the diagnostic
 		// opt-in VP_NVOF_TEMPORAL_HINTS=1 (exactly "1") turns them on, and Ctrl+I shows it while it is in force.
@@ -1260,6 +1260,14 @@ namespace MotionAhead
 				p1ReleasedCount.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
+			// MOA-1 (one computation per shared unit): a bound P1 reader whose product is not available (Unread) still has the
+			// lane making this frame's P1, so the pair is skipped, counted and shown, never decoded privately a second time.
+			// A tap-depth refusal (None) and no bound source keep the own decode: the lane product is not this unit's.
+			if (how == VpSkeleton::P1ReadKind::Unread)
+			{
+				p1MissSkippedCount.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			if (stoppingAtomic.load(std::memory_order_acquire))
 				return false;
 			if (!VpLaneProducts::ComputeEngine8Half(luma, buffer, halfW, halfH, &frontPool))
@@ -1659,6 +1667,7 @@ namespace MotionAhead
 		s.p1Reads = p1ReadCount.load(std::memory_order_relaxed);
 		s.p1OwnReads = p1OwnReadCount.load(std::memory_order_relaxed);
 		s.p1Released = p1ReleasedCount.load(std::memory_order_relaxed);
+		s.p1MissSkipped = p1MissSkippedCount.load(std::memory_order_relaxed);
 		return s;
 	}
 

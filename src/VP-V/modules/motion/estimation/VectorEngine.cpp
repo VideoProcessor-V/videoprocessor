@@ -565,6 +565,13 @@ namespace VpMotion
 					static_cast<int64_t>(p1Stats.p1OwnReads), static_cast<int64_t>(p1Stats.p1Reads), 0.0, 0.0);
 				host.PublishStatus(true);
 			}
+			if (p1Stats.p1MissSkipped != producerP1MissLogged)   // MOA-1: a bound P1 missed; the pair was skipped (never silent)
+			{
+				producerP1MissLogged = p1Stats.p1MissSkipped;
+				DiagnosticHistory::Global().RecordDecision("vector-engine", "P1 miss: pair skipped, no private decode",
+					static_cast<int64_t>(p1Stats.p1MissSkipped), static_cast<int64_t>(p1Stats.p1Reads), 0.0, 0.0);
+				host.PublishStatus(true);
+			}
 		}
 		// The look-ahead stores nothing for this size while pairs are submitted: sustained = visible.
 		MotionAhead::Producer::Stats producerStats;
@@ -2186,6 +2193,8 @@ namespace VpMotion
 			}
 			if (s.p1Released != 0)   // R22: frame invalidated/flushed before or mid-P1 fill; skipped without private decode (never silent)
 				append("P1 flushed/released skips " + std::to_string(s.p1Released));
+			if (s.p1MissSkipped != 0)   // MOA-1: a bound P1 missed (not available at read); the pair is skipped, no private decode
+				append("P1 miss: " + std::to_string(s.p1MissSkipped) + " pair(s) skipped");
 			const MotionAhead::Producer::Stats ps = motionProducer->GetStats();
 			if (ps.behind)
 			{
