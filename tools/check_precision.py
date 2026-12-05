@@ -59,8 +59,17 @@ DIRECTIVE = re.compile(r"^([ \t]*)//![ \t]*(?=FORMAT\b)", re.M)
 SHADER_EXTS = (".glsl", ".hlsl", ".hlsli", ".hook", ".comp", ".vert", ".frag", ".fx")
 
 
+class _FormatRule:
+    """The one format rule: a line is a sub-12-bit format when the case-insensitive spellings or the bare tokens match."""
+    def search(self, line):
+        return FMT_CI.search(line) or FMT_BARE.search(line)
+
+
+FMT = _FormatRule()
+
+
 def has_format(line):
-    return bool(FMT_CI.search(line) or FMT_BARE.search(line))
+    return bool(FMT.search(line))
 SHIFT = re.compile(r">>\s*(2|4|6)\b")
 # A named constant equal to an axis shift (2/4/6) counts exactly like the literal (rule 19: renaming the
 # literal to a constant of the same value is not a fix). Handles static/inline either before or after constexpr/const.
