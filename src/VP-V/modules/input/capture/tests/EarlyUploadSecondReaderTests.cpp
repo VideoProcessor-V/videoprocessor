@@ -320,5 +320,110 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, badErrors.load(), L"concurrent LastError() snapshots stayed valid");
 			Assert::IsFalse(early.IsOpen());
 		}
+
+		// LS-IN-CAP item 4 (IN-A-09). Contract (ls-in-cap-spec.md 4): when DetachReader's bounded wait runs out, a slot the
+		// reader may still read stays out of the pool until the reader's final release fence completes (SlotReusable);
+		// Stats::readerDetachTimeouts counts the timeouts.
+		// The reader "that never signals in time" is real GPU queue order, not a mock: after AcquireReader the reader's
+		// immediate context queues a Wait on a fence that only a THIRD device signals, so DetachReader's final release
+		// (queued behind that Wait) cannot complete within its bounded wait. The test signals the fence afterwards (and an
+		// RAII guard always does, so the reader device never stays blocked).
+		// Bars: readerDetachTimeouts rises by exactly 1 per timed-out detach (one detach, one timeout) and by 0 for a reader
+		// that signals in time; "not handed out" = no slot for StaysHeld's 150 ms window (WARP completes any queued signal
+		// within a few ms, so a free slot would show; the reader stays blocked for the whole window).
+		// Negative control (first): a dead reader whose detach completes in time - no timeout, the slot comes straight back.
+		// RED on the base: DetachReaderLocked releases every slot after the timeout (readerReleaseValue = 0 and the reader
+		// fence dropped), so the next Upload hands the slot out while the reader's GPU may still read it.
+		// Not covered here (no pinned name in the spec): the visible "early upload: reader detach timed out (N)" entry.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetachTimeoutKeepsTheSlotUntilTheReaderFenceCompletes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetachTimeoutKeepsTheSlotUntilTheReaderFenceCompletes)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			EarlyUpload early;
+			auto wide = [&early]() { const std::string err = early.LastError(); return std::wstring(err.begin(), err.end()); };
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1), wide().c_str());
+			CComPtr<ID3D11Device> reader = ReaderDeviceOn(fixture.Device());
+			CComPtr<ID3D11Device> unblocker = ReaderDeviceOn(fixture.Device());
+			Assert::IsNotNull(reader.p, L"no reader device on the fixture adapter");
+			Assert::IsNotNull(unblocker.p, L"no third device on the fixture adapter");
+			CComPtr<ID3D11Device5> reader5, unblocker5;
+			CComPtr<ID3D11DeviceContext> readerImmediate, unblockerImmediate;
+			CComPtr<ID3D11DeviceContext4> readerContext, unblockerContext;
+			reader->GetImmediateContext(&readerImmediate);
+			unblocker->GetImmediateContext(&unblockerImmediate);
+			Assert::IsTrue(SUCCEEDED(reader->QueryInterface(IID_PPV_ARGS(&reader5))) &&
+				SUCCEEDED(unblocker->QueryInterface(IID_PPV_ARGS(&unblocker5))) &&
+				SUCCEEDED(readerImmediate->QueryInterface(IID_PPV_ARGS(&readerContext))) &&
+				SUCCEEDED(unblockerImmediate->QueryInterface(IID_PPV_ARGS(&unblockerContext))), L"D3D11.4 fences");
+			// The blocker: made on the third device, opened on the reader device.
+			CComPtr<ID3D11Fence> blocker, blockerOnReader;
+			HANDLE blockerHandle = nullptr;
+			const bool blockerMade = SUCCEEDED(unblocker5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&blocker))) &&
+				SUCCEEDED(blocker->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &blockerHandle)) &&
+				SUCCEEDED(reader5->OpenSharedFence(blockerHandle, IID_PPV_ARGS(&blockerOnReader)));
+			if (blockerHandle)
+				CloseHandle(blockerHandle);
+			Assert::IsTrue(blockerMade, L"the blocker fence shared with the reader device");
+			// Always lets the reader's queue go before the devices are released (also when an assert throws).
+			struct Release
+			{
+				ID3D11DeviceContext4* context;
+				ID3D11Fence* fence;
+				bool done = false;
+				void Now()
+				{
+					if (done)
+						return;
+					done = true;
+					context->Signal(fence, 1);
+					context->Flush();
+				}
+				~Release() { Now(); }
+			} release{ unblockerContext, blocker };
+
+			uint32_t seed = 0x51ab0e7u;
+			auto next = [&seed]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+			const int height = 64;
+			const size_t rowBytes = 1920 * 2;
+			std::vector<uint8_t> frames[4];
+			for (auto& f : frames) { f.resize(rowBytes * height); for (uint8_t& b : f) b = static_cast<uint8_t>(next()); }
+
+			// 1. Negative control: a dead reader whose detach completes in time.
+			Assert::IsTrue(early.AttachReader(reader), wide().c_str());
+			EarlyUpload::SlotHandle a = early.Upload(frames[0].data(), rowBytes, height);
+			Assert::IsTrue(a != nullptr, L"the one slot");
+			Assert::IsNotNull(early.AcquireReader(*a), wide().c_str());
+			a.reset();
+			const uint64_t timeoutsBefore = early.GetStats().readerDetachTimeouts;
+			early.DetachReader();
+			Assert::AreEqual<uint64_t>(timeoutsBefore, early.GetStats().readerDetachTimeouts,
+				L"negative control: a reader that signals in time is no timeout");
+			EarlyUpload::SlotHandle b = UploadWhenFree(early, frames[1], rowBytes, height);
+			Assert::IsTrue(b != nullptr, L"negative control: detached in time, the slot comes back");
+
+			// 2. A reader that never signals in time: its queue waits on the blocker after acquiring the slot.
+			Assert::IsTrue(early.AttachReader(reader), wide().c_str());
+			Assert::IsNotNull(early.AcquireReader(*b), wide().c_str());
+			readerContext->Wait(blockerOnReader, 1);
+			readerContext->Flush();
+			b.reset();
+			early.DetachReader();
+			Assert::AreEqual<uint64_t>(timeoutsBefore + 1, early.GetStats().readerDetachTimeouts,
+				L"the detach's bounded wait ran out once (counted)");
+			Assert::IsFalse(early.HasReader(), L"the reader is detached");
+			Assert::IsTrue(StaysHeld(early, frames[2], rowBytes, height),
+				L"timed-out detach: the slot is not handed out before the reader's release fence completes");
+
+			// 3. The reader's queue goes on: its final release completes and the slot comes back.
+			release.Now();
+			EarlyUpload::SlotHandle c = UploadWhenFree(early, frames[3], rowBytes, height);
+			Assert::IsTrue(c != nullptr, L"the reader's fence completed: the slot comes back");
+			Assert::AreEqual<uint64_t>(timeoutsBefore + 1, early.GetStats().readerDetachTimeouts, L"no further timeout");
+			c.reset();
+			early.Close();
+		}
 	};
 }
