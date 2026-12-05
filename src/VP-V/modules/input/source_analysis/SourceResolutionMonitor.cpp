@@ -812,11 +812,12 @@ if (tile < int(tiles) && g.y < ts) {
 			u7AheadHistory.clear();
 		}
 		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text);   // any thread: a leaf lock
+		// A new era (results and jobs of the old one are dropped), taking effect at the render thread's next Frame / AutoFactor.
+		// SR-4: the epoch moves BEFORE the cause is published, so a worker that sees the cause also sees the new epoch.
+		const uint64_t newEpoch = epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+		discontinuityEpoch.store(newEpoch, std::memory_order_release);
 		discontinuityCause.store(text, std::memory_order_release);
-		// Frame-bound: a new era (results and jobs of the old one are dropped), taking effect at the
-		// render thread's next Frame / AutoFactor.
 		lastRenderCause.store(text, std::memory_order_release);
-		epoch.fetch_add(1, std::memory_order_acq_rel);
 		autoReset.store(true, std::memory_order_release);
 		wake.notify_all();
 	}
@@ -1814,9 +1815,8 @@ if (tile < int(tiles) && g.y < ts) {
 				FinishSequence(current.sequence);
 				continue;
 			}
-			// Frame-bound: a copy taken before a Discontinuity() (its reset ran above) is not evidence
-			// of the new era.
-			if (frameBound.load(std::memory_order_acquire) && current.epoch != epoch.load(std::memory_order_acquire))
+			// SR-4: a copy taken before a Discontinuity() (its reset ran above) is not evidence of the new era, in every mode.
+			if (current.epoch != epoch.load(std::memory_order_acquire))
 			{
 				heldStale.fetch_add(1, std::memory_order_relaxed);
 				FinishSequence(current.sequence);
@@ -1867,6 +1867,7 @@ if (tile < int(tiles) && g.y < ts) {
 		snapshot.confidence = 0.0;
 		snapshot.discontinuities = tracker.Discontinuities();
 		snapshot.lastDiscontinuity = cause;
+		snapshot.evidenceEpoch = epoch.load(std::memory_order_acquire);   // SR-4: read after the cause was taken
 		Record(std::string("discontinuity,,,,,1,0,,,,,") + "1," + SourceHistory::Field(cause));
 	}
 
@@ -2636,10 +2637,16 @@ if (tile < int(tiles) && g.y < ts) {
 			clockSequence = 0;
 			panSequence = 0;
 			autoApplied = autoPending = 1.0;
+			axisApplied[0] = axisApplied[1] = axisPending[0] = axisPending[1] = 1.0;   // SR-4: the per-axis state too, at once
 			disengagePending = false;
+			// SR-4 (live mode): after a Discontinuity() the snapshot read above can still be the old era's until the worker's reset
+			// has run: nothing is wished until a snapshot from the new evidence era arrives.
+			if (!bound && resetFlagged) awaitEvidenceEpoch = discontinuityEpoch.load(std::memory_order_acquire);
+			awaitNoted = false;
 			nextFadeSeconds = 0.0;   // a discontinuity: the old picture is not faded from
 			if (before < 1.0) why = "native at once (" + (s.lastDiscontinuity.empty() ? std::string("discontinuity") : s.lastDiscontinuity) + ")";
 		}
+		uniformAwaitingEvidence = !bound && s.evidenceEpoch < awaitEvidenceEpoch;
 		double wanted = s.reading && s.declaredRatio < 1.0 && s.confidence >= minimumConfidence ? s.declaredRatio : 1.0;
 		// Source identity (doc 78 section 5, N1): with source_id_consensus On and a fresh record, WHAT is wanted is the CONSENSUS's
 		// value (chain + classical voters) IN PLACE OF the tracker's declared value: a latched uniform ratio below native is the
@@ -2676,6 +2683,12 @@ if (tile < int(tiles) && g.y < ts) {
 				gateH = gate.ratioH;
 				gateV = gate.ratioV;
 			}
+		}
+		if (uniformAwaitingEvidence)
+		{
+			wanted = 1.0;
+			if (!awaitNoted && why.empty()) why = "native (waiting for the new source's first reading)";
+			awaitNoted = true;
 		}
 		// SID r2 (owner 2026-11-11): only a TWO-AXIS CONVENTIONAL pair is re-based, the classical tracker's value (uniform: the same
 		// ratio on both axes) and the consensus's uniform wish (its two latched ratios) alike; anything else is held (shown by
@@ -2938,7 +2951,7 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		int heldKind = 0;
 		double heldH = 1.0, heldV = 1.0;
-		if (gate.fresh || (s.reading && s.axisConfidence >= minimumConfidence))
+		if (!uniformAwaitingEvidence && (gate.fresh || (s.reading && s.axisConfidence >= minimumConfidence)))
 		{
 			const int sizes[2] = { nativeWidth, nativeHeight };
 			double ratios[2] = { 1.0, 1.0 };
@@ -3261,9 +3274,11 @@ if (tile < int(tiles) && g.y < ts) {
 			std::lock_guard<std::mutex> evidenceGuard(evidenceMutex);
 			std::lock_guard<std::mutex> lock(mutex);
 			const std::string notRead = snapshot.notRead, error = snapshot.error;
+			const uint64_t evidenceEpoch = snapshot.evidenceEpoch;
 			snapshot = result;
 			snapshot.notRead = notRead;
 			snapshot.error = error;
+			snapshot.evidenceEpoch = evidenceEpoch;
 			if (!frameBound.load(std::memory_order_acquire)) return;
 			Job j;
 			j.sequence = sequence;

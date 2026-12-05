@@ -115,6 +115,7 @@ namespace SourceResolutionMonitor
 		double evidenceSeconds = 0.0;
 		unsigned long long flashes = 0, coveredSteps = 0;
 		std::string lastDiscontinuity;
+		uint64_t evidenceEpoch = 0;    // SR-4: the monitor epoch when the evidence was last reset (a reset after a Discontinuity() reads the new one)
 		double analyseMs = 0.0;        // worker time for the last frame
 		int tiles = 0;                 // tiles in the last analysed frame (8 = base grid, 16 = dense)
 		std::string error;             // the last GPU-side failure (empty when none)
@@ -756,6 +757,10 @@ namespace SourceResolutionMonitor
 		std::atomic<bool> frameBound{ false };
 		std::atomic<uint32_t> frameLead{ 0 };
 		std::atomic<uint64_t> epoch{ 0 };
+		std::atomic<uint64_t> discontinuityEpoch{ 0 };   // SR-4: the epoch the last Discontinuity() moved to (its worker reset is owed)
+		uint64_t awaitEvidenceEpoch = 0;                 // render thread (live mode): no wish until a snapshot with evidenceEpoch >= this
+		bool awaitNoted = false;                         // the wait's status text was given once for this reset
+		bool uniformAwaitingEvidence = false;            // AutoFactor's verdict for the call, read by AutoFactors
 		std::atomic<const char*> lastRenderCause{ nullptr };
 		std::atomic<uint64_t> analysedThrough{ 0 };
 		std::atomic<uint64_t> releasedThrough{ 0 };   // the last release point (s - D) of ReleaseHeldFor; a result at or before it is late
