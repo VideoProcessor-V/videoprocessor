@@ -3,7 +3,8 @@
 //
 // Stage 8b one-axis (N9-P12) and the motion-adapted scaler blend (owner 2026-10-31):
 //  - AdaptiveScalingOneAxisMotionTests (CPU): the either-axis gate, the motion weight's CPU mirror,
-//    the LUMA prescaler recognition, and the stage's hook list / status lines.
+//    the LUMA prescaler recognition, and the stage's hook list / status lines; SW-SCALE S-9: no production string
+//    literal names the removed ExternalView fallback (source scan).
 //  - AdaptiveScalingMotionHookTests (GpuWarp, WARP unless VP_TEST_GPU=hardware): the motion map on
 //    the GPU, the blend on fast / steady motion and the one-axis upscale = the faithful branch.
 #include "pch.h"
@@ -24,6 +25,8 @@
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -94,6 +97,98 @@ namespace VideoProcessorTest
 				stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
 			}
 		};
+	}
+
+	// SW-SCALE S-9: a minimal source scan for user text (string literals) holding a word. Win32 directory walk: this file
+	// builds as C++14 (no std::filesystem).
+	namespace OneAxisSourceScan
+	{
+		// The number of occurrences of `word` that lie inside a string literal on one source line. A `//` outside a literal
+		// ends the scan (a comment); a backslash escapes the next character inside a literal.
+		inline int LiteralHits(const std::string& line, const char* word)
+		{
+			const size_t wordSize = std::strlen(word);
+			int hits = 0;
+			bool inLiteral = false;
+			size_t literalStart = 0;
+			for (size_t i = 0; i < line.size(); ++i)
+			{
+				const char c = line[i];
+				if (inLiteral)
+				{
+					if (c == '\\')
+					{
+						++i;
+						continue;
+					}
+					if (c != '"')
+						continue;
+					const std::string literal = line.substr(literalStart, i - literalStart);
+					for (size_t at = literal.find(word); at != std::string::npos; at = literal.find(word, at + wordSize))
+						++hits;
+					inLiteral = false;
+					continue;
+				}
+				if (c == '/' && i + 1 < line.size() && line[i + 1] == '/')
+					break;
+				if (c == '\'')
+				{
+					// A character literal ('"' or '\\'): skip it whole.
+					const size_t close = line.find('\'', i + (i + 1 < line.size() && line[i + 1] == '\\' ? 3 : 2));
+					i = close == std::string::npos ? line.size() : close;
+					continue;
+				}
+				if (c == '"')
+				{
+					inLiteral = true;
+					literalStart = i + 1;
+				}
+			}
+			return hits;
+		}
+
+		inline std::string RepositoryRoot()
+		{
+			std::string root = __FILE__;
+			std::replace(root.begin(), root.end(), '/', '\\');
+			root.resize(root.rfind("\\src\\VP-V\\"));
+			return root;
+		}
+
+		inline bool IsSourceFile(const std::string& name)
+		{
+			const size_t dot = name.rfind('.');
+			if (dot == std::string::npos)
+				return false;
+			std::string ext = name.substr(dot);
+			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+			return ext == ".cpp" || ext == ".h" || ext == ".inl" || ext == ".hpp";
+		}
+
+		// Every production source file below `dir` (test folders and vendored third_party skipped).
+		inline void CollectSources(const std::string& dir, std::vector<std::string>& out)
+		{
+			WIN32_FIND_DATAA found{};
+			HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &found);
+			if (h == INVALID_HANDLE_VALUE)
+				return;
+			do
+			{
+				const std::string name = found.cFileName;
+				if (name == "." || name == "..")
+					continue;
+				std::string lower = name;
+				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				{
+					if (lower != "tests" && lower != "test" && lower != "third_party")
+						CollectSources(dir + "\\" + name, out);
+				}
+				else if (IsSourceFile(name))
+					out.push_back(dir + "\\" + name);
+			} while (FindNextFileA(h, &found));
+			FindClose(h);
+		}
 	}
 
 	TEST_CLASS(AdaptiveScalingOneAxisMotionTests)
@@ -986,13 +1081,60 @@ namespace VideoProcessorTest
 			Assert::IsTrue(d.engaged && d.id == "output scaling", L"S4: edgeMapStatus engages output scaling");
 			Assert::AreEqual(std::string("adaptive upscale: edge map computed in the module (no skeleton memo)"), d.reason);
 
+			// SW-SCALE S-9 (= S04 N4, Gemini G8): the M4 "P3 read through the ExternalView" entry was dead (its stage flag
+			// upscaleMotionExternalView was only ever assigned false) and is removed; this pin is now "never engaged". With
+			// every cause clear, a requested upscale engages nothing on either form and no reason names the ExternalView.
+			// It deliberately does not name the removed input; the source-level proof that no production text can still
+			// produce it is UpscaleFallbackNeverNamesTheExternalView below (red at e25669215).
 			in.edgeMapStatus.clear();
-			in.motionExternalView = true;
 			d = UpscaleScalingFallback(in);
-			Assert::IsTrue(d.engaged && d.id == "output scaling", L"M4: ExternalView motion engages output scaling");
-			Assert::AreEqual(std::string("motion: P3 read through the ExternalView (P3 has no GPU publication)"), d.reason);
+			Assert::IsFalse(d.engaged, L"S-9: no cause, no 'output scaling' entry (the ExternalView entry is never engaged)");
+			Assert::IsTrue(d.reason.find("ExternalView") == std::string::npos, L"S-9: no reason names the ExternalView");
 			in.oneAxis = true;
-			Assert::IsFalse(UpscaleScalingFallback(in).engaged, L"one-axis is faithful only: no ExternalView motion fallback");
+			d = UpscaleScalingFallback(in);
+			Assert::IsFalse(d.engaged, L"one-axis is faithful only: nothing engaged");
+			Assert::IsTrue(d.reason.find("ExternalView") == std::string::npos, L"S-9: no one-axis reason names the ExternalView");
+		}
+
+		// SW-SCALE S-9 contract: no status or reason text containing "ExternalView" can be produced anywhere in production.
+		// The only producers at e25669215 are two string literals in scaling/output/AdaptiveDownscaleStage.cpp (the
+		// UpscaleScalingFallback reason and the status line behind the dead flag), so a scan of every production source file
+		// under src/VP-V for a STRING LITERAL holding the word is the complete check: an identifier (FlagKind::ExternalView,
+		// ProductCatalog.h) or a comment is not text that reaches a user. Test folders and vendored third_party are skipped.
+		// Fails at e25669215 (both literals present). Negative control (rule 14): the scanner is first run on planted text and
+		// must find a literal, and must ignore an identifier and a comment, so a blind scanner cannot pass.
+		TEST_METHOD(UpscaleFallbackNeverNamesTheExternalView)
+		{
+			const char* const word = "ExternalView";
+			// Negative controls of the scanner itself.
+			Assert::AreEqual(1, OneAxisSourceScan::LiteralHits("return Engaged(\"output scaling\", \"motion: P3 read through the ExternalView\");", word),
+				L"scanner control: a string literal holding the word must be found");
+			Assert::AreEqual(0, OneAxisSourceScan::LiteralHits("case FlagKind::ExternalView: return \"external view (not declared)\";", word),
+				L"scanner control: an identifier is not user text");
+			Assert::AreEqual(0, OneAxisSourceScan::LiteralHits("x = 1; // M4: P3 read via \"host.motion\" ExternalView", word),
+				L"scanner control: a comment is not user text");
+			Assert::AreEqual(1, OneAxisSourceScan::LiteralHits("s = \"a \\\" b ExternalView\"; // \"ExternalView\"", word),
+				L"scanner control: an escaped quote stays inside the literal; the comment after it is ignored");
+
+			std::vector<std::string> files;
+			const std::string root = OneAxisSourceScan::RepositoryRoot() + "\\src\\VP-V";
+			OneAxisSourceScan::CollectSources(root, files);
+			Assert::IsTrue(files.size() > 100, L"scan precondition: the production tree was found and walked");
+			std::string hits;
+			for (const std::string& path : files)
+			{
+				std::ifstream in(path, std::ios::binary);
+				std::string line;
+				int number = 0;
+				while (std::getline(in, line))
+				{
+					++number;
+					if (OneAxisSourceScan::LiteralHits(line, word) > 0)
+						hits += path.substr(root.size()) + ":" + std::to_string(number) + "\n";
+				}
+			}
+			Assert::IsTrue(hits.empty(),
+				(L"S-9: production text naming the ExternalView can still be produced at:\n" + std::wstring(hits.begin(), hits.end())).c_str());
 		}
 	};
 
