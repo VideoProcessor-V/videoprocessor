@@ -176,12 +176,30 @@ class CheckTests(Fixture):
         self.assertIn("| VP-V > Motion > Advanced > Shaping |", text)
         self.assertIn("| VP-V > Advanced |", text)       # intent_motion_min: no card, untouched
 
-    def test_second_place_after_the_canonical_text_is_allowed(self):
-        self.readmes(motion=row("dejudder_fade_match", "VP-V > Motion > Advanced > Shaping; Tone Mapping > Profile details") +
-                     row("dejudder_strength", "VP-V > Motion > Advanced > Set by the amount (and Bill's page)", typ="float", rng="0..1", default="0.5") +
+    # P-CONFIG H3 (end state): a VP-V key has one control, on its VP-V card; a placement that also names a Bill page
+    # (a managed duplicate) is an error, before or after the canonical text. A non-placement note stays allowed.
+    def _fade_match_placed(self, placement):
+        self.readmes(motion=row("dejudder_fade_match", placement) +
+                     row("dejudder_strength", "VP-V > Motion > Advanced > Set by the amount", typ="float", rng="0..1", default="0.5") +
                      row("intent_motion", "VP-V > Motion > Main > Per-shot easing", typ="enum") +
                      row("intent_motion_min", "VP-V > Advanced", typ="float", rng="0..1", default="0.5"))
-        self.assertEqual(_run(["--root", self.root])[0], 0)
+        return _run(["--root", self.root])
+
+    def test_a_bill_page_after_the_canonical_text_is_an_error(self):
+        rc, out = self._fade_match_placed("VP-V > Motion > Advanced > Shaping; Tone Mapping > Profile details")
+        self.assertEqual(rc, 1)
+        self.assertIn("dejudder_fade_match", out)
+
+    def test_a_bill_page_before_the_vpv_placement_is_an_error(self):
+        rc, out = self._fade_match_placed("Tone Mapping > Profile details; VP-V > Motion > Advanced > Shaping")
+        self.assertEqual(rc, 1)
+        self.assertIn("dejudder_fade_match", out)
+
+    def test_a_non_placement_note_after_the_canonical_text_is_allowed(self):
+        self.assertEqual(self._fade_match_placed("VP-V > Motion > Advanced > Shaping (toggle)")[0], 0)
+
+    def test_the_canonical_vpv_only_placement_passes(self):
+        self.assertEqual(self._fade_match_placed("VP-V > Motion > Advanced > Shaping")[0], 0)
 
     def test_key_on_two_cards_is_an_error(self):
         _w(self.root, chk.ORG_REL, ORG.replace('{ K::Row, "dejudder_strength" }', '{ K::Row, "dejudder_strength" }, { K::Row, "intent_motion" }'))
