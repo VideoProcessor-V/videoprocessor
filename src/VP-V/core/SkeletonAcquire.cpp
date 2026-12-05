@@ -716,6 +716,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     if (out.scope != OwnerFillOutput::Scope::FillDefault)
         e->frameScoped = out.scope == OwnerFillOutput::Scope::Frame;   // per-result lifetime (design s2.3)
+    // A zero-work view fill: a frame-scoped GPU view that allocated nothing and names the resource it views.
+    const bool zeroWorkView = form == AcquireForm::Gpu && out.gpu.bytes == 0 && out.gpu.resource != nullptr
+                           && (!gpuContext || gpuContext->Made() == 0) && e->frameScoped;
+    const void* const viewedResource = out.gpu.resource;
     e->bytes = std::move(out.bytes);
     e->gpu = std::move(out.gpu);
     if (!e->orphaned) {
@@ -726,8 +730,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         cpuBytes_ += e->bytes.size();
     }
     e->state = Entry::Ready;
-    if (!acquireUnitName.empty())   // compute-once detector 2 (B1 fold-in): one owner fill per (product, form, variant, frame), recorded only when filled
-        ComputeOnce::Note(acquireUnitName.c_str(), int64_t(seq), ComputeOnce::Variant(int64_t(form) + 1, int64_t(v.plane) | (int64_t(v.scale) << 8) | (int64_t(v.codeUnit) << 16) | (int64_t(v.precision) << 24), (int64_t(v.width) << 32) | v.height, v.sigmaMilli), nullptr, acquireCaller);
+    if (!acquireUnitName.empty() && NoteThisFillLocked(key, zeroWorkView, viewedResource, e->epoch))
+        NoteAcquireFill(acquireUnitName, seq, form, v, acquireCaller);   // compute-once detector 2 (B1 fold-in): recorded only when filled
     ++c2.filledAtRead;
     if (e->ahead)
         ++c2.aheadFilled;
@@ -768,6 +772,29 @@ bool SkeletonMemo::HasReadyCpu(ProductId id, uint64_t seq, VariantKey v, size_t*
     return ok;
 }
 
+void SkeletonMemo::NoteAcquireFill(const std::string& unit, uint64_t seq, AcquireForm form, const VariantKey& v, const void* caller)
+{
+    const int64_t a = int64_t(form) + 1;
+    const int64_t b = int64_t(v.plane) | (int64_t(v.scale) << 8) | (int64_t(v.codeUnit) << 16) | (int64_t(v.precision) << 24);
+    const int64_t c = (int64_t(v.width) << 32) | v.height;
+    ComputeOnce::Note(unit.c_str(), int64_t(seq), ComputeOnce::Variant(a, b, c, v.sigmaMilli), nullptr, caller);
+}
+
+// A zero-work view of the same resource, in the same epoch, for one key is a re-publication across a frame-scope
+// boundary, not a computation, so it is not noted. A view of a different resource (a second upload) is still noted.
+bool SkeletonMemo::NoteThisFillLocked(const Key& key, bool zeroWorkView, const void* resource, uint64_t epoch)
+{
+    if (!zeroWorkView)
+        return true;
+    const auto it = viewRecords_.find(key);
+    if (it != viewRecords_.end() && it->second.resource == resource && it->second.epoch == epoch)
+        return false;
+    viewRecords_[key] = ViewRecord{ resource, epoch };
+    while (viewRecords_.size() > kMaxViewRecords)
+        viewRecords_.erase(viewRecords_.begin());   // the map is ordered by (id, seq, ...): bounded, never unbounded growth
+    return true;
+}
+
 void SkeletonMemo::OnSeal(uint64_t seq)
 {
     std::vector<std::shared_ptr<Entry>> drop;
@@ -779,9 +806,16 @@ void SkeletonMemo::OnSeal(uint64_t seq)
                 haveReleased_ = false;
                 releasedThrough_ = 0;
             }
+            viewRecords_.clear();   // the old numbering: no view record can match a new frame
             presented_ = 0;   // POD1-H3: backward sequence restart invalidates monotonic presented_
             presentKnown_ = false;
             presentNoted_ = false;
+        }
+        for (auto vr = viewRecords_.begin(); vr != viewRecords_.end();) {   // older frames cannot be re-acquired
+            if (vr->first.seq < seq)
+                vr = viewRecords_.erase(vr);
+            else
+                ++vr;
         }
         numberingMayRestart_ = false;   // after a BumpEpoch the older epoch's spots go below; this epoch's fills stay
         stalledAcrossBump_ = false;
@@ -829,6 +863,7 @@ void SkeletonMemo::Clear()
     {
         std::lock_guard<std::mutex> g(mutex_);
         ReleaseIfLocked([](const Entry&) { return true; }, drop);
+        viewRecords_.clear();
         if (!stale_.empty()) {
             const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;
             for (auto& s : stale_) {
