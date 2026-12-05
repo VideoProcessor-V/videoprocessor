@@ -3,11 +3,12 @@
 #pragma once
 
 // The P15 / P15c frame-pattern record (unit QualityPattern, version 1): the layout of the ONE 64-byte record per unique source
-// frame that the live frame-role detector (quality_pattern, and its causal short-queue substitute quality_pattern.causal) will
-// publish. DECLARATION ONLY (P15-DECL): nothing here computes a role; no producer is registered, so every reader finds the record
-// absent and says so (QualityPatternView.h, "frame pattern: not produced"). The detector (owner 2026-11-12: a CENTRAL, mandatory part
-// of temporal detail; picture-only, no encoder side data, since the live input is an HDMI stream from a streaming app) drops into
-// this layout later without a skeleton, catalog or hook change. Fields per refs/99c A3 items 3 and 8.
+// frame that the live frame-role detector (quality_pattern, and its causal short-queue substitute quality_pattern.causal) publishes.
+// The layout is pure data (nothing here computes a role). The detector is FrameRoleDetector.h and its lane producer is
+// QualityPatternProducer.h (FP3; owner 2026-11-12: a CENTRAL, mandatory part of temporal detail; picture-only, no encoder side data,
+// since the live input is an HDMI stream from a streaming app). It runs only when a consumer puts P15 / P15c in the lane graph (none in
+// production before the FP plan's consumer step); until then every reader finds the record absent and says so (QualityPatternView.h,
+// "frame pattern: not produced"). Fields per refs/99c A3 items 3 and 8.
 //
 // Layout: fixed, natural alignment, no padding (offsets pinned by static_assert and by QualityPatternRecordTests). Little-endian host
 // (x64). The record is a CPU POD kept in system RAM (Products.h kQualityPatternBytes, residency SystemRam); zero-initialised =

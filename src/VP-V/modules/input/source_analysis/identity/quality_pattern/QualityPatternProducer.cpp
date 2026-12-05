@@ -1,0 +1,266 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// See QualityPatternProducer.h.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
+
+#include <VP-V/core/Ramp.h>
+#include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace QualityPattern
+{
+	namespace
+	{
+		// Records remembered by seq: the detector's whole window plus the frames it can flush at once (a cut flushes every pending frame).
+		constexpr size_t kRecordsKept = FrameRoleDetector::kMaxWindowFrames + FrameRoleDetector::kMaxLeadFrames + 1u;
+
+		// The declared input of `node` for (product, lag, lead) as the graph clamped it; -1 when the node has none.
+		int InputIndex(const VpSkeleton::Node& node, VpSkeleton::ProductId product, uint8_t lag, uint8_t lead)
+		{
+			for (size_t k = 0; k < size_t(node.inputCount) && k < node.inputs.size(); ++k)
+				if (node.inputs[k].product == product && node.inputs[k].lag == lag && node.inputs[k].lead == lead)
+					return int(k);
+			return -1;
+		}
+
+		// P4 record of the frame at `offset` from the job's own (-1 = lag 1, 0 = lag 0, k > 0 = lead k); false when the lane has none.
+		bool P4RecordAt(const VpSkeleton::LaneJobContext& job, int offset, VpUnit::SourceStats::Record& out)
+		{
+			const int idx = offset < 0 ? InputIndex(*job.node, VpSkeleton::kP4SourceStats, 1, 0)
+			                           : InputIndex(*job.node, VpSkeleton::kP4SourceStats, 0, uint8_t(offset));
+			if (idx < 0 || size_t(idx) >= job.inputData.size() || job.inputData[size_t(idx)] == nullptr)
+				return false;
+			return VpUnit::SourceStats::ReadRecord(job.inputData[size_t(idx)], VpUnit::SourceStats::kRecordBytes, &out);
+		}
+
+		// A frame is late when its summary is absent and the registry's newest seq is a readback ring depth ahead of it: the readback
+		// slots of that frame were reused, so it can never arrive. (The ring depth is SummaryReadback::WaitFrames == the registry capacity.)
+		bool IsLate(const void* host, uint64_t seq)
+		{
+			uint64_t newest = 0;
+			if (!VpUnit::CodingEvidence::SummaryRegistry::Instance().NewestSeq(host, &newest))
+				return false;
+			return newest >= seq + VpUnit::CodingEvidence::SummaryRegistry::CapacityPerHost();
+		}
+	}
+
+	QualityPatternProducer::QualityPatternProducer(const void* host, VpSkeleton::ProductId product)
+		: host_(host)
+		, product_(product)
+		, detector_(product == VpSkeleton::kQualityPattern ? FrameRoleDetector::kMaxLeadFrames : uint8_t(0))
+	{
+	}
+
+	FrameRoleEvidence QualityPatternProducer::BuildEvidence(uint64_t seq, const VpUnit::CodingEvidence::GpuFrameSummary& summary, int sourceBits,
+		uint32_t prev1Hash, uint32_t prev2Hash)
+	{
+		using VpUnit::CodingEvidence::GpuFrameSummary;
+		FrameRoleEvidence ev;
+		ev.seq = seq;
+		const double blockiness = std::isfinite(summary.blockiness) ? summary.blockiness : 1.0;
+		ev.qualityScore = RampMath::Clamp01(1.0 / (std::max)(blockiness, 1.0));
+		const double excess = (std::max)(blockiness - 1.0, 0.0);
+		ev.stepMean = excess;
+		ev.stepP90 = excess;
+		ev.stepMax = excess;
+		const double period = std::isfinite(summary.dominantPeriod) && summary.dominantPeriod > 0.0 ? summary.dominantPeriod : 0.0;
+		ev.periodX = static_cast<uint16_t>((std::min)(period, 65535.0));
+		ev.periodY = ev.periodX;
+		ev.exactCopyFracPrev1 = GpuFrameSummary::ExactCopyOf(summary.frameHash32, prev1Hash) ? 1.0 : 0.0;
+		ev.exactCopyFracPrev2 = GpuFrameSummary::ExactCopyOf(summary.frameHash32, prev2Hash) ? 1.0 : 0.0;
+		ev.sourceBits = sourceBits;
+		return ev;
+	}
+
+	bool QualityPatternProducer::Begin(const VpSkeleton::LaneJobContext& job)
+	{
+		if (job.node == nullptr || job.node->id != product_ || job.out == nullptr || job.outBytes < sizeof(Record))
+			return false;
+		// A reader with no summary source cannot make evidence: refused visibly (the runner counts the failed Begin) rather than waiting forever.
+		if (!VpUnit::CodingEvidence::SummaryRegistry::Instance().Active(host_))
+		{
+			++counters_.noSummarySource;
+			return false;
+		}
+		return true;
+	}
+
+	void QualityPatternProducer::Remember(const FrameRoleDecision& dec)
+	{
+		if (!dec.produced)
+			return;
+		for (Record& r : records_)
+			if (r.seq == dec.record.seq)
+			{
+				r = dec.record;
+				return;
+			}
+		records_.push_back(dec.record);
+		while (records_.size() > kRecordsKept)
+			records_.pop_front();
+	}
+
+	bool QualityPatternProducer::FindRecord(uint64_t seq, Record& out) const
+	{
+		for (auto it = records_.rbegin(); it != records_.rend(); ++it)
+			if (it->seq == seq)
+			{
+				out = *it;
+				return true;
+			}
+		return false;
+	}
+
+	VpSkeleton::ChunkResult QualityPatternProducer::RunChunk(const VpSkeleton::LaneJobContext& job, uint32_t)
+	{
+		using VpUnit::CodingEvidence::SummaryEntry;
+		using VpUnit::CodingEvidence::SummaryRegistry;
+		if (job.node == nullptr || job.out == nullptr || job.outBytes < sizeof(Record))
+			return VpSkeleton::ChunkResult::Failed;
+		const uint64_t seq = job.seq;
+		const uint8_t lead = product_ == VpSkeleton::kQualityPattern ? (std::min)(job.node->lead, FrameRoleDetector::kMaxLeadFrames) : uint8_t(0);
+
+		// Where the evidence starts: the next frame after the last pushed one when the chain is continuous, else a chain start at `seq`.
+		const bool continuous = havePushed_ && pushedThrough_ + 1u == seq + lead;
+		const bool alreadyPushed = havePushed_ && pushedThrough_ >= seq + lead;
+		const bool resyncFirst = !alreadyPushed && (job.chainReduced || !continuous);
+		const uint64_t first = alreadyPushed ? seq + lead + 1u : (continuous ? seq + lead : seq);
+
+		// Read every summary this job needs BEFORE touching the detector: a wait (More) must change nothing.
+		struct Frame
+		{
+			uint64_t seq = 0;
+			SummaryEntry entry;
+			bool present = false;   // entry holds a real summary
+		};
+		std::vector<Frame> frames;
+		for (uint64_t f = first; f <= seq + lead; ++f)
+		{
+			Frame fr;
+			fr.seq = f;
+			const bool found = SummaryRegistry::Instance().FindSeq(host_, f, &fr.entry);
+			if (found && !fr.entry.missing)
+				fr.present = true;
+			else if (!found && !IsLate(host_, f))
+			{
+				++counters_.waitedChunks;
+				return VpSkeleton::ChunkResult::More;
+			}
+			frames.push_back(fr);
+		}
+
+		if (lead != detector_.LeadFrames())
+		{
+			std::vector<FrameRoleDecision> flushed;
+			detector_.SetLeadFrames(lead, &flushed);
+			for (const FrameRoleDecision& d : flushed)
+				Remember(d);
+		}
+		if (resyncFirst)
+		{
+			++counters_.chainStarts;
+			h1_ = HashMemo();
+			h2_ = HashMemo();
+		}
+		for (size_t i = 0; i < frames.size(); ++i)
+		{
+			const Frame& fr = frames[i];
+			const int offset = int(fr.seq - seq);
+			FrameRoleDecision dec;
+			if (fr.present)
+			{
+				const uint32_t p1 = (h1_.hash != 0u && h1_.seq + 1u == fr.seq) ? h1_.hash : 0u;
+				const uint32_t p2 = (h2_.hash != 0u && h2_.seq + 2u == fr.seq) ? h2_.hash : 0u;
+				FrameRoleEvidence ev = BuildEvidence(fr.seq, fr.entry.summary, fr.entry.sourceBits, p1, p2);
+				VpUnit::SourceStats::Record cur, prev;
+				if (P4RecordAt(job, offset, cur) && P4RecordAt(job, offset - 1, prev))
+				{
+					const VpUnit::CutFadeJudge::EventSignals e = VpUnit::CutFadeJudge::ClassifyEvents(prev, cur, false, false);
+					ev.isCut = e.cut;
+					ev.isFade = e.fade;
+					ev.isFlash = e.flash;
+				}
+				else
+					++counters_.scenePairMissing;
+				ev.isResyncOrDiscontinuity = resyncFirst && i == 0;
+				dec = detector_.PushAndClassify(ev);
+				h2_ = h1_;
+				h1_.seq = fr.seq;
+				h1_.hash = fr.entry.summary.frameHash32;
+			}
+			else
+			{
+				++counters_.codingEvidenceLate;
+				if (resyncFirst && i == 0)
+					detector_.Reset();   // a cold start has no summary to carry the resync flag: the window is wiped here (counted as dropped)
+				dec = detector_.PushMissingEvidence(fr.seq, fr.entry.sourceBits > 0 ? fr.entry.sourceBits : 10);
+				h2_ = h1_;
+				h1_.seq = fr.seq;
+				h1_.hash = 0u;
+			}
+			++counters_.evidencePushed;
+			for (const FrameRoleDecision& d : dec.flushedBeforeCut)
+				Remember(d);
+			Remember(dec);
+		}
+		if (!frames.empty())
+		{
+			havePushed_ = true;
+			pushedThrough_ = seq + lead;
+		}
+
+		Record rec;
+		if (!FindRecord(seq, rec))
+		{
+			++counters_.recordAbsent;
+			std::memset(&rec, 0, sizeof(rec));
+			rec.unit = kUnitVersion;
+			rec.seq = seq;
+			rec.role = static_cast<uint8_t>(FrameRole::Unknown);
+			rec.leadUsed = lead;
+			rec.causal = lead == 0 ? 1u : 0u;
+			rec.validityBits = kProvisional;
+		}
+		std::memcpy(job.out, &rec, sizeof(rec));
+		++counters_.jobs;
+		return VpSkeleton::ChunkResult::Done;
+	}
+
+	std::string QualityPatternProducer::StatusLine() const
+	{
+		std::string s;
+		if (counters_.codingEvidenceLate > 0)
+			s += "frame pattern: coding evidence late " + std::to_string(counters_.codingEvidenceLate);
+		if (counters_.scenePairMissing > 0)
+		{
+			if (!s.empty())
+				s += "; ";
+			s += "frame pattern: scene facts missing " + std::to_string(counters_.scenePairMissing);
+		}
+		if (counters_.noSummarySource > 0)
+		{
+			if (!s.empty())
+				s += "; ";
+			s += "frame pattern: no coding evidence source " + std::to_string(counters_.noSummarySource);
+		}
+		return s;
+	}
+
+	ProducerFactory DefaultProducerFactory()
+	{
+		return [](const void* host, VpSkeleton::ProductId product) -> std::unique_ptr<VpSkeleton::ILaneProducer> {
+			if (product != VpSkeleton::kQualityPattern && product != VpSkeleton::kQualityPatternCausal)
+				return nullptr;
+			return std::unique_ptr<VpSkeleton::ILaneProducer>(new QualityPatternProducer(host, product));
+		};
+	}
+}

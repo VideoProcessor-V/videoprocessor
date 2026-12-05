@@ -98,6 +98,7 @@ namespace Vpv
 		pl_custom_lut** displayLut = nullptr;
 		LibplaceboDisplayLut::AppliedCache* displayLutCache = nullptr;
 		bool* displayLutParsed = nullptr;
+		bool* calibrationLutAttached = nullptr;   // CF-C LUT: Bill's per-frame "attached" flag; AfterPresent ORs in the VP stage
 		std::string* displayLutPath = nullptr;
 		std::string* displayLutStatus = nullptr;
 		std::unique_ptr<IVideoFrameFormatter>* formatter = nullptr;

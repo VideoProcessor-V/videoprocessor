@@ -91,6 +91,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			vpv.sourceAnalysis.sourceMonitorDvLogged = true;
 		}
 	}
+	// U7 demand-driven (owner 2026-12-05 10:18): the monitor is fed on the VP-V pathway, so its latch reads U7 (store raised by demand).
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, vpv.sourceAnalysis.sourceMonitorSequence != 0);
 	double wanted = 1.0, wantedX = 1.0;
 	vpv.sourceAnalysis.sourceMonitor.SetSelection(vpvSettings.sourceResolution);
 	vpv.sourceAnalysis.sourceMonitor.SetTextGuard(vpvSettings.sourceResolutionTextGuard);
@@ -98,6 +100,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	vpv.sourceAnalysis.sourceMonitor.SetCodingFixes(vpvSettings.sourceCodingFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetLatchFixes(vpvSettings.sourceResolutionLatchFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetCutFixes(vpvSettings.sourceResolutionCutFixes);
+	vpv.sourceAnalysis.sourceMonitor.SetKernelMatch(vpvSettings.rebaseKernelMatch);
 	vpv.sourceAnalysis.sourceMonitor.SetEngageTiming(
 		vpvSettings.sourceResolutionEngageMaxWait,
 		vpvSettings.sourceResolutionCrossfade,
@@ -251,6 +254,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		DiagnosticHistory::Global().RecordDecision("srcres-factor", vpvSettings.sourceResolution.c_str(),
 			nativeHeight, static_cast<int64_t>(sourceSequence), rebaseFactorX, rebaseFactor);
 	}
+	// CB-B-8: visible, not only logged (motion-engine exclusivity is unchanged).
+	SyncFallback(FallbackCatalog::RebaseForcedToOne(wanted < 1.0 || wantedX < 1.0, temporal,
+		temporalRenderer.Mixing() ? "smooth motion" : "deinterlace"));
 	std::string state;
 	if ((wanted < 1.0 || wantedX < 1.0) && rebasePaused)
 		state = "Re-base: paused " + std::to_string(rebasePauseSeconds) + " s after a failure (" + sourceRebase.LastError() +
@@ -486,6 +492,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 void VpvHostAccess::ImplState::ResetEntrancePlan()
 {
 	sourceAutoActive.store(false, std::memory_order_release);
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, false);   // Original pathway: the U7 raise is withdrawn
 	if (sourceRebase.Kernel() != -1)
 		sourceRebase.SetKernel(-1);
 	if (vpv.sourceAnalysis.sourceMonitorSequence != 0)

@@ -12,6 +12,8 @@
 // VP_TEST_REAL_FOOTAGE names that folder; otherwise it logs and passes.
 
 #include <VP-V/core/lib/AviInfoFrameColorimetry.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
@@ -694,6 +696,129 @@ namespace Tests
 			Assert::AreEqual(0, pqEvidence);
 		}
 
+		// LS-IN-SRM HI-4 (red only; spec D:\codex\vp-handover\p3-audit\ls-in-srm-spec.md item 7). Tier: CPU.
+		// A 10,000-nit PQ grade with speculars never arms the SDR veto; SDR in a BT.2020 container still does (negative control).
+		// The scenes are VetoStatisticsSeparateSdrFromSyntheticPq's own (SceneLinear, the same 1% highlight share that makes every
+		// SDR scene evidence), graded with BT.2408 diffuse white 203 nits and the PQ ceiling 10,000 nits as the peak (PqGrid; the
+		// existing tests stop at 4,000). Each scene is one shot of 1000 ms at 20 Hz (twice shotEvidenceMs = 500, so a shot with
+		// evidence counts; shotsRequired = 2 shots arm it), with a cut on its first picture; 20 scenes.
+		// Red prediction for the base (HdrVetoThresholds: highCode 880 ~ 5,209 nits, p999Code 870 ~ 4,683 nits): the clipped
+		// highlights reach PqCode(10000) = 940 >= 880 on ~1% of the 14,400 grid samples (>= 0.2% highFraction), so every picture is
+		// SDR evidence; shot 1 counts at 500 ms, shot 2 arms at 500 ms, shot 3's leading cut flips to VetoedSdr: this test FAILS on
+		// the base at "never arms". A threshold change is an owner decision via the integrator (not changed in this package).
+		TEST_METHOD(TenThousandNitGradeWithSpecularsNeverArmsTheVeto)
+		{
+			struct Result
+			{
+				int evidencePictures = 0, pictures = 0;
+				bool everArmed = false;
+				HdrInferenceState state = HdrInferenceState::Off;
+				uint32_t shots = 0;
+			};
+			auto run = [](bool sdr) {
+				uint64_t now = 0;
+				HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+				Result r;
+				for (uint32_t seed = 1; seed <= 20; ++seed)
+				{
+					const auto linear = SceneLinear(seed, 1.0 + (seed % 3) * 0.6, 0.01);
+					const HdrVetoFrameStats stats = Measure(sdr ? SdrGrid(linear) : PqGrid(linear, 203.0, 10000.0));
+					for (uint64_t t = 0; t < 1000; t += 50)
+					{
+						HdrPictureObservation picture;
+						picture.measured = stats.measured;
+						picture.activePicture = stats.activePicture;
+						picture.sdrEvidence = stats.sdrEvidence;
+						picture.cut = t == 0;
+						picture.fractionAt880 = stats.fractionAtHigh;
+						picture.p999 = stats.p999;
+						tracker.OnPicture(picture, now);
+						now += 50;
+						++r.pictures;
+						r.evidencePictures += stats.sdrEvidence ? 1 : 0;
+						r.everArmed = r.everArmed || tracker.VetoArmed() || tracker.State() == HdrInferenceState::VetoedSdr;
+					}
+				}
+				r.state = tracker.State();
+				r.shots = tracker.ShotsWithEvidence();
+				return r;
+			};
+			const Result sdr = run(true);
+			const Result pq = run(false);
+			char line[256];
+			snprintf(line, sizeof(line), "SDR in BT.2020: %d/%d evidence pictures, armed %d, state %s; PQ 10000: %d/%d, armed %d, state %s, shots %u\n",
+				sdr.evidencePictures, sdr.pictures, sdr.everArmed ? 1 : 0, ToString(sdr.state), pq.evidencePictures, pq.pictures,
+				pq.everArmed ? 1 : 0, ToString(pq.state), pq.shots);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(sdr.state == HdrInferenceState::VetoedSdr, L"control: SDR in a BT.2020 container still vetoes");
+			Assert::IsFalse(pq.everArmed, L"a 10,000-nit grade with speculars never arms the SDR veto");
+			Assert::IsTrue(pq.state == HdrInferenceState::InferredPq, L"the 10,000-nit grade stays PQ");
+			Assert::AreEqual(0u, pq.shots, L"no shot of the 10,000-nit grade counts as SDR evidence");
+		}
+
+		// LS-IN-SRM HI-4, owner ruling R2 (ls-inmo-owner-rulings-spec.md). Tier: CPU. The boundary case: a PQ grade whose diffuse
+		// picture sits at BT.2408 reference white (203 nits, PqCode(203) ~ 573 limited) with exactly 1% of the grid at the PQ ceiling
+		// (10,000 nits = code 940), against its negative control: the same scene as SDR in a BT.2020 container (SDR white = code 940)
+		// with the SAME highlight positions and fraction. Bars: 1% = 144 of the 160 x 90 grid, five times the 0.2% highFraction
+		// (so the ceiling share alone is evidence on the base); every shot 1000 ms at 20 Hz (twice shotEvidenceMs), cut on its
+		// first picture, 20 shots. Old behaviour that fails it: the veto judges only the highlight share / p99.9, which is the same
+		// code 940 in both grids, so the PQ grade arms and flips to VetoedSdr. The SDR control must still end VetoedSdr.
+		TEST_METHOD(TenThousandNitBoundaryDiffuseAtReferenceWhiteWithOnePercentAtTheCeiling)
+		{
+			const size_t samples = static_cast<size_t>(COLUMNS) * ROWS;
+			const size_t highlights = samples / 100;   // exactly 1%
+			auto grid = [&](uint32_t seed, bool sdr) {
+				const auto linear = SceneLinear(seed, 1.0, 0.0);   // the scene without its own highlights
+				std::vector<uint16_t> g(samples);
+				for (size_t i = 0; i < samples; ++i)
+				{
+					const double l = std::min(linear[i], 1.0);
+					g[i] = sdr ? SdrCode(l) : PqCode(l * 203.0);   // PQ: linear 1 = BT.2408 diffuse white, 203 nits
+				}
+				// The same highlight positions in both grids (a stride coprime with the grid size: distinct positions).
+				for (size_t k = 0; k < highlights; ++k)
+					g[(k * 7919u + seed) % samples] = sdr ? SdrCode(1.0) : PqCode(10000.0);
+				return g;
+			};
+			auto run = [&](bool sdr, int& evidence) {
+				uint64_t now = 0;
+				HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+				bool armed = false;
+				evidence = 0;
+				for (uint32_t seed = 1; seed <= 20; ++seed)
+				{
+					const HdrVetoFrameStats stats = Measure(grid(seed, sdr));
+					evidence += stats.sdrEvidence ? 1 : 0;
+					for (uint64_t t = 0; t < 1000; t += 50)
+					{
+						HdrPictureObservation picture;
+						picture.measured = stats.measured;
+						picture.activePicture = stats.activePicture;
+						picture.sdrEvidence = stats.sdrEvidence;
+						picture.cut = t == 0;
+						picture.fractionAt880 = stats.fractionAtHigh;
+						picture.p999 = stats.p999;
+						tracker.OnPicture(picture, now);
+						now += 50;
+						armed = armed || tracker.VetoArmed() || tracker.State() == HdrInferenceState::VetoedSdr;
+					}
+				}
+				return std::make_pair(armed, tracker.State());
+			};
+			Assert::AreEqual(940, static_cast<int>(PqCode(10000.0)), L"fixture: the PQ ceiling is code 940");
+			Assert::AreEqual(940, static_cast<int>(SdrCode(1.0)), L"fixture: SDR nominal white is code 940");
+			int sdrEvidence = 0, pqEvidence = 0;
+			const auto sdr = run(true, sdrEvidence);
+			const auto pq = run(false, pqEvidence);
+			char line[200];
+			snprintf(line, sizeof(line), "boundary: SDR %d/20 evidence scenes, state %s; PQ 203-nit diffuse + 1%% at 10000: %d/20, state %s\n",
+				sdrEvidence, ToString(sdr.second), pqEvidence, ToString(pq.second));
+			Logger::WriteMessage(line);
+			Assert::IsTrue(sdr.second == HdrInferenceState::VetoedSdr, L"control: SDR in BT.2020 with the same 1% highlights still vetoes");
+			Assert::IsFalse(pq.first, L"a 203-nit diffuse PQ grade with 1% at the 10,000-nit ceiling never arms the veto");
+			Assert::IsTrue(pq.second == HdrInferenceState::InferredPq, L"the PQ grade stays PQ");
+		}
+
 		TEST_METHOD(VetoStatisticsThresholdsAndLetterboxCrop)
 		{
 			// 0.2% of the active area at 940 is evidence; 0.1% is not.
@@ -1305,6 +1430,24 @@ namespace Tests
 	TEST_CLASS(HdrVetoVisibilityTests)
 	{
 	public:
+		// HI-3 visibility: the fallback cut law is a catalog entry (input.hdr_veto_cut_law) with its count and reason, released when unused.
+		TEST_METHOD(HI3FallbackCutLawCatalogEntryNamesCountAndReason)
+		{
+			const std::string why = "armed before renderer ingress (u7 not yet sealed)";
+			const unsigned long long count = 7;
+			const FallbackCatalog::Decision on = FallbackCatalog::HdrVetoCutLaw(true, count, why);
+			Assert::IsTrue(on.engaged, L"engaged while the local law decides");
+			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), on.id);
+			Assert::IsTrue(on.reason.find(std::to_string(count)) != std::string::npos, (L"names the count: " + std::wstring(on.reason.begin(), on.reason.end())).c_str());
+			Assert::IsTrue(on.reason.find(why) != std::string::npos, L"names the reason");
+			const FallbackCatalog::Decision off = FallbackCatalog::HdrVetoCutLaw(false, count, why);
+			Assert::IsFalse(off.engaged, L"released when the shared U7 decision is used");
+			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), off.id);
+			const std::string sentence = FallbackPlainText::Sentence("input.hdr_veto_cut_law");
+			Assert::IsFalse(sentence.empty(), L"a plain-language sentence for the owner");
+			Assert::IsTrue(sentence.find("input.hdr_veto_cut_law") == std::string::npos, L"the sentence does not show the raw id");
+		}
+
 		// HI-1 (red at c9a7edae8: DebugLog only): an unsupported capture format raises a visible fallback while it lasts and releases it.
 		TEST_METHOD(HI1UnsupportedCaptureFormatIsAVisibleFallbackNotLogOnly)
 		{

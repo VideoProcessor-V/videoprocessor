@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+namespace VpLaneProducts { class LightLevelKernel; }   // lane/LaneGpuLightKernel.h (not included here)
+
 namespace Vpv
 {
 	namespace Skeleton
@@ -168,6 +170,22 @@ namespace Vpv
 			double llSdrToneHeadroom = 0.0, llSdrToneKneeStart = 0.75, llSdrToneKneeStrength = 0.5;
 			std::string llToneMapping = "auto", llQuality = "high";
 		};
+		// CB-C-4: exact field-by-field equality (strings in full, doubles compared by value; two NaNs count as equal so a NaN fact
+		// does not read as a change every frame). Replaces a fixed-size snprintf key whose tail (the tone-mapping / quality strings)
+		// was truncated and collided.
+		inline bool SameDisplayFactsKey(const DitherNeedDisplayFacts& a, const DitherNeedDisplayFacts& b)
+		{
+			const auto same = [](double x, double y) { return x == y || (x != x && y != y); };
+			return a.regionTransfer == b.regionTransfer && a.llContextKind == b.llContextKind && a.llTransfer == b.llTransfer &&
+				a.llFullRange == b.llFullRange && a.llSdrToneKnee == b.llSdrToneKnee && same(a.sdrWhiteNits, b.sdrWhiteNits) &&
+				same(a.displayPeakNits, b.displayPeakNits) && same(a.displayBlackNits, b.displayBlackNits) &&
+				same(a.ambientNits, b.ambientNits) && same(a.weber, b.weber) && same(a.sdrGamma, b.sdrGamma) &&
+				same(a.llSourcePeakNits, b.llSourcePeakNits) && same(a.llSourceMinNits, b.llSourceMinNits) &&
+				same(a.llDynamicPeakNits, b.llDynamicPeakNits) && same(a.llSdrTargetNits, b.llSdrTargetNits) &&
+				same(a.llSdrBlackNits, b.llSdrBlackNits) && same(a.llGammaPower, b.llGammaPower) &&
+				same(a.llSdrToneHeadroom, b.llSdrToneHeadroom) && same(a.llSdrToneKneeStart, b.llSdrToneKneeStart) &&
+				same(a.llSdrToneKneeStrength, b.llSdrToneKneeStrength) && a.llToneMapping == b.llToneMapping && a.llQuality == b.llQuality;
+		}
 
 		struct IExternalDemand
 		{
@@ -234,6 +252,9 @@ namespace Vpv
 			virtual DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* /*host*/, uint64_t /*seq*/) const { return DitherNeedGpuInputs(); }
 			// W23-4p (G-T1): render-thread sync of resolved display facts to P11 (RegionStatsKernel) and P12 (LightLevelKernel). Change-only.
 			virtual void SyncDitherNeedDisplayFacts(const void* /*host*/, const DitherNeedDisplayFacts& /*facts*/) {}
+			// E3b-2: the host's lane P12 kernel (the law, LUT and display context the crop owner reuses; regions/P12CropFill.h). RENDER
+			// THREAD ONLY (the kernel is the dispatcher's, the same thread as the lane's Step). Null when the host has no lane / kernel.
+			virtual VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void* /*host*/) { return nullptr; }
 			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal with zero SkeletonModule locks held; observer must never
 			// re-enter SkeletonModule) and external live-fill hook (invoked by AnalysisLane::LiveFillOf for externalIds_). Null = inert.
 			using SealObserver = std::function<void(uint64_t seq, const std::vector<VpSkeleton::ProductFrameResult>& results)>;

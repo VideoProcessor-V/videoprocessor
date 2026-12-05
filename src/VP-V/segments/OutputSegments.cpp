@@ -578,6 +578,7 @@ namespace OutputSegments
 
 	void OutputFinishSegment::ReleaseGpu(pl_gpu releaseGpu)
 	{
+		repairLatch.Reset();
 		if (!ditherNeedGpu)
 			return;
 		DitherNeedGpuState& st = *ditherNeedGpu;
@@ -932,7 +933,7 @@ namespace OutputSegments
 				{
 					CameraModel::CameraMotion cam;
 					const double minConfidence = CameraModel::Policy().floor;
-					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam) &&
+					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam, /*withBlocks=*/false) &&
 						cam.valid && CameraModel::ReasonUsable(cam.reason) &&
 						std::isfinite(cam.confidence) && cam.confidence >= minConfidence &&
 						((cam.pairTo == 0 && cam.seq == req.sourceSequence) || cam.pairTo == req.sourceSequence))
@@ -1171,7 +1172,7 @@ namespace OutputSegments
 	bool OutputFinishSegment::Repair(std::vector<const pl_hook*>& hooks, const pl_render_errors* errors,
 		enum pl_lut_type targetLut, const pl_color_repr& targetRepr)
 	{
-		if (!OutputEncodingRepair::Needed(hooks, errors, targetLut))
+		if (!OutputEncodingRepair::Needed(hooks, errors, targetLut, &repairLatch))
 			return false;
 		repair.SetTarget(targetRepr);
 		hooks.insert(hooks.begin(), repair.Get());
@@ -1288,7 +1289,6 @@ namespace OutputSegments
 			out.fallbacks.push_back(FallbackCatalog::Engaged(PresentationOwner::FallbackId(), PresentationOwner::WithheldText()));
 		else
 			out.fallbacks.push_back(FallbackCatalog::Released(PresentationOwner::FallbackId()));
-		out.fallbacks.push_back(FallbackCatalog::AmbientAdaptReplaced(settings.ambientAdaptReplaced));
 		out.fallbacks.push_back(FallbackCatalog::SaturationReplaced(settings.saturationReplaced, settings.saturationConfigured));
 		out.next.SetEntranceOnce(settings.pipelineEntranceOnce && !settings.pipelineOriginalPathway);
 		(void)out.next.ActiveEntrance();

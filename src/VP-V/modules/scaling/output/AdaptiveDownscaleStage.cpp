@@ -206,13 +206,12 @@ namespace AdaptiveDownscaleStage
 		if (base.engaged || !in.requested)
 			return base;
 		if (!in.cutAvailable)
-			return FallbackCatalog::Engaged("output scaling", "adaptive downscale: no cut verdict this frame (" + in.cutCause + ")");
+			return FallbackCatalog::Engaged("output scaling: missing input", "adaptive downscale: no cut verdict this frame (" + in.cutCause + ")");
 		if (!in.oneAxis && !in.grainCause.empty())
-			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: no grain level, alias-safe grain weight (" + in.grainCause + ")");
+			return FallbackCatalog::Engaged("output scaling: missing input",
+				"adaptive upscale: no grain level, alias-safe grain weight (" + in.grainCause + ")");
 		if (!in.edgeMapStatus.empty())
 			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + in.edgeMapStatus);
-		if (!in.oneAxis && in.motionExternalView)
-			return FallbackCatalog::Engaged("output scaling", "motion: P3 read through the ExternalView (P3 has no GPU publication)");
 		return base;
 	}
 
@@ -262,7 +261,6 @@ namespace AdaptiveDownscaleStage
 		{
 			module.ClearMotion();       // M1#1: do not hold an upscale P3 motion pin past the upscale form
 			upscaleMotionCause.clear();
-			upscaleMotionExternalView = false;
 			haveMotionSequence = false;   // the next upscale run starts a new motion history
 		}
 		// Findings 2026-10-25 #1: what Fallback() reports (no effect on the picture).
@@ -354,7 +352,6 @@ namespace AdaptiveDownscaleStage
 			UpscaleMotionRead um;
 			if (!oneAxis && frame.vectorsRun && !nlsUnknown)
 				um = ReadUpscaleMotion(frame, host);
-			upscaleMotionExternalView = false;
 			const bool motionLive = um.motion.live && um.motion.field && um.motion.frameTrust;
 			if (!(haveMotionSequence && frame.sourceSequence == motionSequenceSeen))
 			{
@@ -511,9 +508,6 @@ namespace AdaptiveDownscaleStage
 				lines.push_back("Adaptive upscale grain: no grain level (alias-safe weight; " + grainTerm.cause + ")");
 			else if (!oneAxisThisFrame && module.PublishedGrainDomainRefused())
 				lines.push_back("Adaptive upscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)");
-			// M4 (CF-2): P3 motion read via host.motion ExternalView (no GPU Acquire publication yet) — visible, never silent.
-			if (!oneAxisThisFrame && upscaleMotionExternalView)
-				lines.push_back("Adaptive upscale motion: P3 read through the ExternalView (P3 has no GPU publication)");
 			// N1.4: no / invalid vectors with adaptive_motion > 0: the motion floor, with the cause (one-axis: faithful only already).
 			if (motionAdaptiveOn && !oneAxisThisFrame && !upscaleMotionCause.empty())
 				lines.push_back("Adaptive upscale motion: no vectors (alias-safe weight) (" + upscaleMotionCause + ")");
@@ -628,7 +622,6 @@ namespace AdaptiveDownscaleStage
 				(!grainTerm.published ? grainTerm.cause :
 				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string()));
 			in.edgeMapStatus = module.EdgeMapStatus();
-			in.motionExternalView = upscaleMotionExternalView;
 			const FallbackCatalog::Decision up = UpscaleScalingFallback(in);
 			if (!up.engaged && requested && !branchNote.empty())
 				return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + branchNote);
@@ -639,7 +632,8 @@ namespace AdaptiveDownscaleStage
 		const FallbackCatalog::Decision base = FallbackCatalog::OutputScaling(requested, failureHeld ? 1u : 0u, ssimMissing);
 		// FIX-X5-CUT-P4 / C5: no scene group (the skeleton's scene product) for this frame: no cut verdict this frame (also on StatusLines()).
 		if (!base.engaged && requested && !module.CutAvailable())
-			return FallbackCatalog::Engaged("output scaling", "adaptive downscale: no cut verdict this frame (" + module.CutCause() + ")");
+			return FallbackCatalog::Engaged("output scaling: missing input",
+				"adaptive downscale: no cut verdict this frame (" + module.CutCause() + ")");
 		// GEM-W1B V3 MUST-6 (audit-W1B SHOULD-1): the 32 -> 16-bit float picture fallback reaches Config status and the
 		// problem report too, not only StatusLines().
 		if (!base.engaged && requested && module.HalfFloatPictureFallback())
@@ -650,7 +644,7 @@ namespace AdaptiveDownscaleStage
 			const std::string downscaleGrainCause = !grainTerm.published ? grainTerm.cause :
 				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string());
 			if (!downscaleGrainCause.empty())
-				return FallbackCatalog::Engaged("output scaling",
+				return FallbackCatalog::Engaged("output scaling: missing input",
 					"adaptive downscale: no grain level, alias-safe grain weight (" + downscaleGrainCause + ")");
 		}
 		return base;

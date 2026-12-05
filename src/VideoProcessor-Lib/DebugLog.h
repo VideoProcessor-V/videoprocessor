@@ -53,7 +53,8 @@ public:
 	{
 		ExternalSink sink = GetExternalSink().load(std::memory_order_acquire);
 		const auto vpvObserver = Vpv::CrashLogObserver::Load(); // VPV-HOOK
-		if (!sink && !vpvObserver && !GetLoggingEnabled().load(std::memory_order_acquire)) // VPV-HOOK
+		if (!vpvObserver) // VPV-HOOK: the crash-log observer needs the formatted line even with logging off
+		if (!sink && !GetLoggingEnabled().load(std::memory_order_acquire))
 			return;
 		// Preserve printf and plugin callback lifetimes: pointer arguments cannot
 		// be deferred safely. Formatted output is capped at 4096 bytes; timestamp

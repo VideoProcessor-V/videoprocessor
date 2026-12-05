@@ -126,5 +126,18 @@ class GuardLogic(unittest.TestCase):
             self.assertIn("SystemExit", problem(os.path.join(d, "test_unlisted_crash.py"), 998))
 
 
+class ExclusionsNameRealFiles(unittest.TestCase):
+    """SW-TOOLS S07 P7: an exclusion naming no file is dead, and it would silently exempt a future file of that name from the
+    PY lane. Base lists test_libplacebo_variants.py, which is not in tools/ (the live suite is test_vpv_libplacebo_variants.py)."""
+
+    def test_every_excluded_top_level_test_exists_in_tools(self):
+        missing = sorted(n for n in EXCLUDED_TOP_LEVEL_TESTS if not os.path.isfile(os.path.join(_dir, n)))
+        self.assertEqual(missing, [])
+
+    def test_negative_control_the_live_libplacebo_suite_is_not_excluded(self):
+        self.assertTrue(os.path.isfile(os.path.join(_dir, "test_vpv_libplacebo_variants.py")))
+        self.assertNotIn("test_vpv_libplacebo_variants.py", EXCLUDED_TOP_LEVEL_TESTS)
+
+
 if __name__ == "__main__":
     unittest.main()

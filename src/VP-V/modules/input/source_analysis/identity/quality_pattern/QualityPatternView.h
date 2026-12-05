@@ -3,8 +3,9 @@
 #pragma once
 
 // The ONE read API of the P15 / P15c frame-pattern record for its consumers (temporal-detail engine status, dither need): pure,
-// header-only, like SourceQualityView.h. DECLARATION ONLY (P15-DECL): no producer exists, so today every call finds the record
-// absent and returns the VISIBLE "frame pattern: not produced" (engaged FallbackCatalog "product.quality_pattern"; never silent).
+// header-only, like SourceQualityView.h. The producer (QualityPatternProducer.h, FP3) writes the record only when a consumer puts P15 /
+// P15c in the lane graph; a call that finds no record returns the VISIBLE "frame pattern: not produced" (engaged FallbackCatalog
+// "product.quality_pattern"; never silent).
 //
 //   record null / unit 0 / other unit version  -> available = false, reason, engaged decision, status "frame pattern: not produced"
 //   record from P15c (causal flag, or lead 0)  -> available, provisional = true, status "frame pattern: provisional"

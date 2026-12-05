@@ -130,7 +130,17 @@ namespace VideoProcessorTest
 			Vpv::PresentationHost::UpdateRenderAheadBudget(host, 24.0);
 			Assert::IsFalse(veto);
 			Assert::AreEqual(size_t{ 0 }, credit);
-			Assert::IsTrue(releasedIds.size() >= 2, L"disabling render-ahead must release both fallback IDs");
+			// SW-OUTPUT S05 N13: the exact ids, in order (was `size() >= 2`, which a wrong or repeated id passed). The two
+			// entries this budget step can engage: "render-ahead" (the delay-budget veto, step 2 above) and
+			// "queue analysis floor" (the queue floor of the same step, engageFallback in UpdateRenderAheadBudget).
+			const std::vector<std::string> expectedReleased = { "render-ahead", "queue analysis floor" };
+			Assert::IsTrue(releasedIds == expectedReleased,
+				(L"disabling render-ahead must release exactly the two budget entries; released " +
+					std::to_wstring(releasedIds.size()) + L" id(s)").c_str());
+			// Negative controls of the comparison: a wrong id, a missing id or a repeated id fail it.
+			Assert::IsFalse(std::vector<std::string>{ "render-ahead", "queue floor" } == expectedReleased);
+			Assert::IsFalse(std::vector<std::string>{ "render-ahead" } == expectedReleased);
+			Assert::IsFalse(std::vector<std::string>{ "render-ahead", "render-ahead" } == expectedReleased);
 		}
 
 		TEST_METHOD(DispatchAfterPresentOriginalPathwayReturnsHostLeadUntouched)
@@ -213,7 +223,15 @@ namespace VideoProcessorTest
 			pl_render_params dummyParams{};
 			Assert::IsFalse(glue.TryDrawRepeat(hostKey, nullptr, dummyDest, dummyParams));
 			glue.Release();
-			Assert::IsFalse(glue.StatusLine().empty());
+			// SW-OUTPUT S05 N13: the exact status text (was only non-empty). No refresh was drawn or reused through the
+			// glue (no cache: TryDrawRepeat refused before counting), so the stats line reads zero of zero
+			// (RepeatRenderReuse::Stats::Line: "Repeats reused: <reused> of <repeats>", no refusal part when equal).
+			Assert::AreEqual(std::string("Repeats reused: 0 of 0"), glue.StatusLine());
+			// Negative control: a line with counted repeats differs (a wrong count fails the exact check).
+			RepeatRenderReuse::Stats counted;
+			counted.repeats = 2;
+			counted.reused = 2;
+			Assert::AreNotEqual(glue.StatusLine(), counted.Line());
 		}
 
 		TEST_METHOD(DisplayTopologyPolicyCanonicalizesRatesAndPrefersNativeProgressive)

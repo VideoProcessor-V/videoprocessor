@@ -18,7 +18,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_run_chain_gate_markers import (
-    GATE, HARNESS, PREREQ, ROOT, function_body, gate_list, matches, read, strip_comments,
+    GATE, HARNESS, PREREQ, ROOT, function_body, gate_classes, read, strip_comments, strip_comments_and_strings,
 )
 
 METER_TESTS = (
@@ -57,6 +57,17 @@ def make_trx(results_xml):
     )
 
 
+# S07 P8: the HdrLeg pin must see the assertion as CODE. function_body() strips comments but keeps string literals, so the old
+# substring pin was met by the text inside any string (or, before comment stripping, a comment). The token is matched on the
+# body with comments and strings blanked: an operator expression `toneCurveCount >= 2`, not a word inside text.
+TONE_CURVE_PIN = re.compile(r"\btoneCurveCount\s*>=\s*2\b")
+
+
+def pins_code_token(source, signature, pattern):
+    """True when `pattern` matches the code (comments and string literals blanked) of the body after `signature`."""
+    return bool(pattern.search(strip_comments_and_strings(function_body(source, signature))))
+
+
 def case_returns(cpp, function, kind):
     """The env name `function`'s switch returns for Kind::<kind> (fall-through case labels included)."""
     body = function_body(cpp, function)
@@ -76,8 +87,9 @@ class HdrLegIsKnownRed(unittest.TestCase):
         self.assertTrue(body, "HdrLeg test not found")
         self.assertRegex(body, r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::PqOutput")
         self.assertNotIn("SKIP-PQ-OUTPUT", body, "a bare SKIP-PQ-OUTPUT log line passes the gate")
-        # The leg's assertions after the prerequisite are still reached on a PQ output.
-        self.assertIn("toneCurveCount >= 2", body)
+        # The leg's assertions after the prerequisite are still reached on a PQ output (code, not comment or string text).
+        self.assertTrue(pins_code_token(read(HARNESS), "TEST_METHOD(" + HDR_LEG + ")", TONE_CURVE_PIN),
+                        "the HdrLeg no longer asserts toneCurveCount >= 2 in code")
 
     def test_gate_lists_the_leg_as_known_red_and_fails_a_stray_marker(self):
         gate = read(GATE)
@@ -88,9 +100,36 @@ class HdrLegIsKnownRed(unittest.TestCase):
         self.assertIn("S5-HIGH-01", entry.group(1))
         self.assertIn("KNOWN FAILURE", gate)
         self.assertIn("known failure now PASSES", gate)
-        self.assertTrue(matches("SKIP-NO-PQ-OUTPUT", gate_list(gate, "gpuEvidence")))
-        self.assertFalse(matches("SKIP-PQ-OUTPUT", gate_list(gate, "notRunKinds")),
+        classes = gate_classes(["SKIP-NO-PQ-OUTPUT", "SKIP-PQ-OUTPUT"])
+        self.assertEqual(classes["SKIP-NO-PQ-OUTPUT"], ["gpu"])
+        self.assertNotIn("not_run", classes["SKIP-PQ-OUTPUT"],
                          "the stale SKIP-PQ-OUTPUT pattern would list a bare skip as not run")
+
+
+class ToneCurvePinNeedsCode(unittest.TestCase):
+    """S07 P8 negative controls for the HdrLeg pin: the token only in a comment or only in a string literal does not satisfy
+    it; the same token as an expression does."""
+
+    SIG = "TEST_METHOD(Leg)"
+
+    def body(self, inner):
+        return "TEST_CLASS(T)\n{\n\t" + self.SIG + "\n\t{\n" + inner + "\t}\n};\n"
+
+    def test_the_token_only_in_a_comment_fails_the_pin(self):
+        for inner in ("\t\t// Assert::IsTrue(info.toneCurveCount >= 2);\n",
+                      "\t\t/* toneCurveCount >= 2 */ Assert::IsTrue(ok);\n"):
+            with self.subTest(inner=inner):
+                self.assertFalse(pins_code_token(self.body(inner), self.SIG, TONE_CURVE_PIN))
+
+    def test_the_token_only_in_a_string_fails_the_pin(self):
+        # Base's pin (assertIn on the comment-stripped body) accepted this one.
+        inner = '\t\tLogger::WriteMessage("expects toneCurveCount >= 2 on PQ");\n'
+        self.assertIn("toneCurveCount >= 2", function_body(self.body(inner), self.SIG))
+        self.assertFalse(pins_code_token(self.body(inner), self.SIG, TONE_CURVE_PIN))
+
+    def test_negative_control_the_token_in_code_satisfies_the_pin(self):
+        inner = "\t\tAssert::IsTrue(info.toneCurveCount >= 2 && info.toneCurveCount <= Max);\n"
+        self.assertTrue(pins_code_token(self.body(inner), self.SIG, TONE_CURVE_PIN))
 
 
 class CalibrationJob(unittest.TestCase):

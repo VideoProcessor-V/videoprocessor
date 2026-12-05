@@ -45,6 +45,7 @@ void VpvHostAccess::ImplState::CaptureApplySettings()
 		rgbGpuFailed.store(false, std::memory_order_release);
 		rgbGpuLogged = false;
 		ReleaseFallback("native RGB GPU unpack");
+		ReleaseRgbCpuConversionRow();
 	}
 	if (!dvGpu)
 	{
@@ -86,6 +87,7 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 	rgbGpuFailed.store(false, std::memory_order_release);
 	rgbGpuLogged = false;
 	ReleaseFallback("native RGB GPU unpack");
+	ReleaseRgbCpuConversionRow();
 	dvGpuFailed.store(false, std::memory_order_release);
 	ReleaseFallback("Dolby Vision GPU unpack");
 	pl_tex_destroy(d3d11->gpu, &rgbIngestLuma);
@@ -399,12 +401,16 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		self.earlyGuardChecked = false;
 		self.earlyGuardBlocked.store(false, std::memory_order_release);
 		self.SyncFallback(FallbackCatalog::EarlyUpload(false, false, std::string()));
+		self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
 		self.earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
 		self.SyncFallback(self.earlyRenderUploads.last);
 		return;
 	}
 
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
+	// IN-A-09: reader-detach timeouts of the open pool (the counter restarts with the pool, so a closed pool releases).
+	self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(
+		self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().readerDetachTimeouts : 0));
 	if (self.earlyUpload->IsOpen())
 		return;
 	const SteadyClock::time_point now = SteadyClock::now();
@@ -610,10 +616,29 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 
 // Raw packed RGB (r210 / R10b / R10l / R12B / R12L) converted by Bill's formatter into rgbCpuPixels (P010), as the
 // session's CPU route does. Render thread. The formatter is created lazily and told the state when it changes.
+void VpvHostAccess::ImplState::EngageRgbCpuConversionRow()
+{
+	rgbCpuConvEngaged = true;
+	EngageFallback("native RGB CPU conversion", "the CPU conversion of a native RGB frame failed: frame dropped");
+}
+
+// Released on the next successful conversion, on Original, at a capture-setting change and at the GPU release.
+void VpvHostAccess::ImplState::ReleaseRgbCpuConversionRow()
+{
+	rgbCpuFalseLogged = false;
+	if (!rgbCpuConvEngaged)
+		return;
+	rgbCpuConvEngaged = false;
+	ReleaseFallback("native RGB CPU conversion");
+}
+
 bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state)
 {
 	if (pipelineSlots.OriginalPathway())
+	{
+		ReleaseRgbCpuConversionRow();
 		return false;
+	}
 	const Vpv::Capture::PayloadExtension* const raw = Vpv::Capture::RawOf(payload);
 	if (!raw || !raw->rawFrame || GpuRgbUnpack::Is8Bit(raw->rawEncoding) || !GpuRgbUnpack::Supports(raw->rawEncoding))
 		return false;
@@ -635,15 +660,30 @@ bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, c
 			rgbCpuFormatterSignature = signature;
 		}
 		rgbCpuPixels.resize(static_cast<size_t>(rgbCpuFormatter->GetOutFrameSize()));
-		if (!rgbCpuFormatter->FormatVideoFrame(*raw->rawFrame, rgbCpuPixels.data()))
+		const bool testFail = rgbCpuTestFailMode != 0 && rgbCpuTestFailLeft > 0;
+		if (testFail)
+			--rgbCpuTestFailLeft;
+		if (testFail && rgbCpuTestFailMode == 1)
+			throw std::runtime_error("VP_TEST_RGB_CPU_FAIL throw");
+		if (testFail || !rgbCpuFormatter->FormatVideoFrame(*raw->rawFrame, rgbCpuPixels.data()))
+		{
+			// VPV-FALLBACK native-rgb-cpu-conversion: the row is engaged on the next line; the log is once per episode
+			if (!rgbCpuFalseLogged)
+				DebugLog::Log("VP-V native RGB CPU conversion failed (formatter returned false): frame dropped");
+			rgbCpuFalseLogged = true;
+			EngageRgbCpuConversionRow();
 			return false;
+		}
 		drawRgbCpuContract = rgbCpuFormatter->GetOutputContract();
+		ReleaseRgbCpuConversionRow();
 		return true;
 	}
 	catch (const std::exception& e)
 	{
 		rgbCpuFormatterSignature.clear();
+		// VPV-FALLBACK native-rgb-cpu-conversion: the row is engaged below with a constant reason (no per-frame text)
 		DebugLog::Log("VP-V native RGB CPU fallback failed: %s", e.what());
+		EngageRgbCpuConversionRow();
 		return false;
 	}
 }
@@ -746,8 +786,12 @@ bool VpvHostAccess::ImplState::UnpackRawPayload(
 		return false;
 	if (raw->dvTunnelRaw)
 	{
-		return VpvImpl::UnpackDolbyVisionPayload(
+		const bool dvUnpacked = VpvImpl::UnpackDolbyVisionPayload(
 			*this, payload, width, height, planes, sessionFallback);
+		// CB-A-4: a de-judder pair's result (sessionFallback false) feeds the exported failure entry.
+		if (!sessionFallback)
+			NoteDejudderPairUnpack(!dvUnpacked, dvUnpacked ? std::string() : dvUnpack.Unpacker(log, d3d11->gpu).Error());
+		return dvUnpacked;
 	}
 	if (!captureUnpack)
 		captureUnpack = std::make_unique<GpuCaptureUnpack>(log, d3d11->gpu);
@@ -777,7 +821,7 @@ bool VpvHostAccess::ImplState::UnpackRawPayload(
 			height,
 			planes);
 	}
-	return captureUnpack->FinishSession(
+	const bool finished = captureUnpack->FinishSession(
 		unpacked,
 		raw->rawEncoding,
 		width,
@@ -789,4 +833,8 @@ bool VpvHostAccess::ImplState::UnpackRawPayload(
 		{
 			EngageFallback(id, reason);
 		});
+	// CB-A-4: a de-judder pair's result (sessionFallback false) feeds the exported failure entry.
+	if (!sessionFallback)
+		NoteDejudderPairUnpack(!finished, finished ? std::string() : captureUnpack->Error());
+	return finished;
 }

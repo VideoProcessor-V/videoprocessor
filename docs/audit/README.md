@@ -113,6 +113,11 @@ can see what was covered, not only what was wrong)
    (`VP_TEST_GPU=hardware`): the Beta suite and the native GPU tests. It is
    the hardware family the projector sees; 1-code WARP-vs-GPU rounding
    differences are expected.
+10. **The expected-red lane** (upstream PR pending): `tools/run_expected_red.ps1` runs the
+    `UpstreamPrExpectedRed` tests (they assert a fix Bill has not merged, so they must fail with
+    an assertion) and `tools/expected_red_verdict.py` judges them: exit 0 only when the count
+    matches the manifest and every test failed with an assertion. A pass means Bill fixed it
+    upstream: move the test to Cpu. The CPU and default GPU runs never select the category.
 
 ## 5. Step-specific checks
 

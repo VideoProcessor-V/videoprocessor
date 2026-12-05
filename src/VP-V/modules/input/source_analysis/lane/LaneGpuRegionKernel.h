@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace VpSkeleton { struct AcquireResult; }
+namespace VpUnit { namespace CodingEvidence { class SummaryReadback; } }   // FP3: defined in CodingEvidenceSummaryReadback.h (D3D11), included by the .cpp only
 
 namespace VpLaneProducts
 {
@@ -28,6 +29,7 @@ namespace VpLaneProducts
 	class RegionStatsKernel : public IProductKernel
 	{
 	public:
+		RegionStatsKernel();   // out of line: m_summary holds an incomplete SummaryReadback here
 		~RegionStatsKernel() override;
 		VpSkeleton::ProductId Product() const override { return VpSkeleton::kP11RegionBlockStats; }
 		// 6 absolute rgba32f terms at shift 4 (bw x bh): the declaration's 96 B per cell (ProductTexLayout::MatchesDecl).
@@ -45,6 +47,11 @@ namespace VpLaneProducts
 		std::vector<FallbackCatalog::Decision> Fallbacks() const override;
 		// CE-1: false = a P11-only pass (u0..u5 unchanged), no P16 slot, nothing published; the pool is released at once.
 		void SetOptionalOutputDemand(bool wanted) override;
+		// FP3: also read the fused P16 grids back and reduce them to the per-frame CPU summary (SummaryRegistry); only while the P16 pass runs.
+		void SetSummaryDemand(bool wanted) override;
+		bool SummaryWanted() const { return m_summaryDemand; }
+		// The summary readback (null when not demanded / not yet prepared): counters for the status and the tests.
+		const VpUnit::CodingEvidence::SummaryReadback* Summary() const { return m_summary.get(); }
 		std::string StatusNote() const override;
 		bool P16Wanted() const { return m_p16Demand; }
 
@@ -99,6 +106,8 @@ namespace VpLaneProducts
 		std::vector<const void*> m_recordedS2;   // P11 re_s2 slot handles tracked in the bands-validity registry
 		std::string m_header, m_body;
 		bool m_p16Demand = true;   // CE-1: a consumer reads the fused P16 output (true until the dispatcher says otherwise)
+		bool m_summaryDemand = false;   // FP3: a P15 / P15c node wants the per-frame CPU summary of the P16 grids
+		std::unique_ptr<VpUnit::CodingEvidence::SummaryReadback> m_summary;   // render thread; created at the first demanded Step
 		std::string m_error;
 		std::string m_bandsWhy;
 		bool m_noBands = false;

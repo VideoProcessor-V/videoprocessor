@@ -491,9 +491,10 @@ namespace OriginalPathwayV211KeysTest
 
 		TEST_METHOD(OriginalPathwayOverridesHaveZeroConflictsWithBillV211Keys)
 		{
-			// FP2 sid-keys: 95 + the five Source-ID keys (source_id_consensus, source_id_abr_notice, source_id_safety_rules,
-			// source_identity_abr_relatch, source_resolution_single_axis), each forced off on the Original pathway.
-			Assert::AreEqual(size_t(100), OriginalPathway::Overrides().size());
+			// CF-C AMBIENT: 95 - the retired "ambient_adapt" row (the key does nothing on either pathway now).
+			// FP2 sid-keys: + the five Source-ID keys (source_id_consensus, source_id_abr_notice, source_id_safety_rules,
+			// source_identity_abr_relatch, source_resolution_single_axis), each forced off on the Original pathway: 94 + 5.
+			Assert::AreEqual(size_t(99), OriginalPathway::Overrides().size());
 
 			const char* const billV211Keys[] = {
 				"auto_raster_diagnostics",

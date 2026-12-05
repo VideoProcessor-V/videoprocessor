@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The SECOND NVOF session of the vector engine: external hints on (NV_OF_INIT_PARAMS::enableExternalHints = TRUE, hint
+// RETIRED by CFA-4 (deleted in the next commit; nothing includes it): the SECOND NVOF session of the vector engine: external hints on (NV_OF_INIT_PARAMS::enableExternalHints = TRUE, hint
 // grid 4x4 = the output grid), for the I-to-I long pair. NvOpticalFlow::Engine (the first session: hints off, temporal
 // hints on, used by the look-ahead producer and the render-time engine) is untouched. This class has its own handle
 // and registered-texture map; the driver library is loaded once per process either way.
@@ -47,6 +47,8 @@ namespace NvOpticalFlow
 			ID3D11Texture2D* backward, ID3D11Texture2D* forwardCost, ID3D11Texture2D* backwardCost);
 
 		const std::string& LastError() const { return error; }
+		// MOA-7: how many textures this engine has registered with the driver (a reused texture adds none; a recreated one adds one).
+		uint64_t Registrations() const { return registrations; }
 
 	private:
 		void* Registered(ID3D11Texture2D* texture);
@@ -59,14 +61,10 @@ namespace NvOpticalFlow
 		CComPtr<ID3D11Query> eventQuery;
 		std::chrono::steady_clock::time_point timingSubmitAt{};
 		bool timingPending = false;
-		std::map<ID3D11Texture2D*, void*> registered;
+		std::map<NvOpticalFlow::TextureKey, void*> registered;   // MOA-7: (pointer, texture generation) -> registered buffer
+		uint64_t registrations = 0;                              // MOA-7: driver registrations made over this engine's life
 		uint64_t sessionAdapter = 0;   // the GPU this session is counted under while its handle is open (NvOpticalFlow::Sessions)
 		int width = 0, height = 0;
 		std::string error;
 	};
-
-	// Copies `rows` rows of `rowBytes` bytes from a D3D11_USAGE_STAGING / CPU_ACCESS_READ texture into dst (tightly packed).
-	// A failed Map returns false with hr set, leaves dst untouched and never leaves the texture mapped: the caller latches
-	// the session (a failed readback must never fall through to stale or half-filled data).
-	bool ReadStagingRows(ID3D11DeviceContext* context, ID3D11Texture2D* staging, int rows, size_t rowBytes, uint8_t* dst, HRESULT& hr);
 }

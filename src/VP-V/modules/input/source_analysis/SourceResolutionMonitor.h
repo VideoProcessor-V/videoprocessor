@@ -1,7 +1,9 @@
 #pragma once
 
+#include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/CodedLumaSampler.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainWindowPolicy.h>
@@ -153,6 +155,7 @@ namespace SourceResolutionMonitor
 		bool nativeReadbackFailed = false;   // W23-NEON-M5: D3D11 staging creation failed -> blocking libplacebo readback
 		unsigned long long aheadReWalkFrames = 0;   // queued frames walked again in the current look-ahead era (after a reset)
 		std::string aheadReWalkCause;               // why that era began (the discontinuity cause or "frame-bound mode changed")
+		unsigned long long postedDropped = 0;       // PostDiscontinuity causes dropped by the queue bound (no frame ran to apply them); shown by Describe
 	};
 
 	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
@@ -239,8 +242,19 @@ namespace SourceResolutionMonitor
 		// measured on its decoded intensity (I) plane, planes[0] (12-bit IPT-PQ,
 		// the tunnel's luma-like channel), as any YCbCr luma.
 		static std::string NotReadReason(const pl_frame& source);
+		// U7 demand-driven (owner 2026-12-05 10:18): `running` = the monitor is fed on the VP-V pathway. True holds the frame-analysis
+		// store raise (reason "source-resolution latch") for renderer `host`, so the shared U7 read below answers on the default
+		// configuration; false (Original pathway, stopped, teardown) withdraws it. Idempotent every frame; any thread.
+		void SyncSceneDemand(const void* host, bool running);
+		bool SceneDemandActive() const { return sceneDemand.Active(); }
 		// Any thread: what came before no longer describes the source.
 		void Discontinuity(const char* cause);
+		// Test seam: exactly Discontinuity(cause), calling inWindow() just before autoReset is stored (epoch and cause already published).
+		void DiscontinuityWithWindowForTest(const char* cause, const std::function<void()>& inWindow);
+		// SR-6: for a NON-render thread (the capture / graph thread). The cause is queued (text copied) and applied, in post order, on the
+		// render thread at the start of its next frame boundary (Frame, FrameBegin, LookAheadFrameCoded), so the era change lands between
+		// frames and not at whatever point of a frame the other thread happened to run. Render-thread callers keep Discontinuity().
+		void PostDiscontinuity(const char* cause);
 
 		// ---- Frame-bound mode (resync Q3; default off = the behaviour before, exactly) ----
 		// On: the decision for render sequence s (AutoFactor / AutoFactors renderSequence) uses only
@@ -329,7 +343,8 @@ namespace SourceResolutionMonitor
 		// Tests: one analysed result as the worker would publish it (frame-bound: held for `sequence`;
 		// off: published at once), and the frame is no longer in flight.
 		void InjectResultForTest(const Snapshot& result, uint64_t sequence);
-		static constexpr size_t kHeldCap = 16;
+		// SR-7: the ring holds the frame-bound lead at every accepted source rate (FrameQuiet::MaxLeadFrames, from CaptureRateBounds).
+		static constexpr size_t kHeldCap = FrameQuiet::MaxLeadFrames();
 		static constexpr size_t kJobQueueCap = 4;
 		// The worker's lag behind the renderer in FRAMES, derived from the queue depth: a frame waits behind up to kJobQueueCap queued
 		// jobs, is analysed as one more, and the memo releases a frame at the Begin after keepFrames (+1). Used as the keepFrames of
@@ -366,6 +381,9 @@ namespace SourceResolutionMonitor
 		// takes effect again when the Original pathway is left. Status line: "Source identity: off (Original pathway)".
 		void SetOriginalPathway(bool on);
 		bool OriginalPathway() const { return originalPathway.load(std::memory_order_acquire); }
+		// SR-9: the chain (source-ID) estimator is switched on (the env-only VP_SOURCE_ID_CONSENSUS chain or SetChainEnabled) AND the
+		// effective mode is not Off. The Original pathway forces Off, so it is false there: no estimator work, no frame feed.
+		bool SourceIdEstimatorRunning() const { return chainEnabled.load(std::memory_order_acquire) && GetSourceIdMode() != SourceIdMode::Off; }
 		void SetSourceIdConsensus(bool on) { SetSourceIdMode(on ? SourceIdMode::On : SourceIdMode::Off); }
 		// True only in On: the consensus decides. (Shadow computes it but does not decide.)
 		bool SourceIdConsensus() const { return GetSourceIdMode() == SourceIdMode::On; }
@@ -451,6 +469,9 @@ namespace SourceResolutionMonitor
 		void SetRebaseConventionOnly(bool on) { rebaseConventionOnly.store(on, std::memory_order_release); }
 		bool RebaseConventionOnly() const { return rebaseConventionOnly.load(std::memory_order_acquire); }
 		bool ChainEnabled() const { return chainEnabled.load(std::memory_order_acquire); }
+		// Frames for which the chain's per-frame classical snapshot (tracker reference details + the shared frame copy behind
+		// detailAboveAtRatio) was built. Stays 0 while no consumer of it (ChainJointLatch, ChainStepMark) is enabled.
+		uint64_t ChainSnapshotsBuilt() const { return chainSnapshotsBuilt.load(std::memory_order_relaxed); }
 		// The renderer identity (the owner key of VpFrameAnalysis::Host::Owner) whose source frames the estimator reads; nullptr
 		// detaches. Idempotent: a lost registration is made again. OPTIONAL: while no owner was given, Frame() finds it itself (once a
 		// second): the owner is the only renderer with a registered store (VpFrameAnalysis::Host::Owner). With none or several, nothing
@@ -582,6 +603,12 @@ namespace SourceResolutionMonitor
 		// shape-aware cuts, the real-black engage, the look-ahead preferred, the tile a fraction of the
 		// picture height, tracker gaps routed as discontinuities. false: the behaviour before.
 		void SetLatchFixes(bool on) { latchFixes.store(on, std::memory_order_release); }
+		// SR-8: the kernel fits (~25 ms each, at a 2:1 reading) run only when rebase_kernel_match is on OR source identity is running
+		// (Shadow / On: the chain input carries the classical kernel). Default on (a monitor nobody told keeps its behaviour); the host
+		// passes settings.rebaseKernelMatch each render (EntrancePlanner). KernelFits() = the fits performed (tests, status).
+		void SetKernelMatch(bool on) { kernelMatchWanted.store(on, std::memory_order_release); }
+		bool KernelMatch() const { return kernelMatchWanted.load(std::memory_order_acquire); }
+		uint64_t KernelFits() const { return kernelFitsDone.load(std::memory_order_acquire); }
 		bool LatchFixes() const { return latchFixes.load(std::memory_order_acquire); }
 		// [vprenderer] source_resolution_cut_fixes (h3-latch 2026-10-18, default on; needs the latch fixes):
 		// the cut judge tells camera moves, scrolls, dark passes and flashes from cuts (the look-ahead's
@@ -830,7 +857,12 @@ namespace SourceResolutionMonitor
 		bool workerPausedForTest;   // guarded by `mutex` (initialized false in Monitor::Monitor)
 		Job job;
 		std::atomic<bool> discontinuityPending{ false };   // SR-10: a Discontinuity() cause waits for the worker (text in pendingCauseText)
-		std::mutex causeMutex;                              // leaf lock: the owned cause texts below
+		mutable std::mutex causeMutex;                              // leaf lock: the owned cause texts below
+		std::mutex postMutex;                               // leaf lock: postedCauses (PostDiscontinuity)
+		std::vector<std::string> postedCauses;
+		std::atomic<bool> postedAny{ false };
+		std::atomic<unsigned long long> postedDropped{ 0 };   // causes dropped by the queue bound (shown by Describe, never silent)
+		void ApplyPostedDiscontinuities();                  // render thread, at a frame boundary
 		std::string pendingCauseText, renderCauseText;
 		bool haveRenderCause = false;
 		std::atomic<uint64_t> streamKey{ 0 };                       // R3 (SetStreamKey)
@@ -902,6 +934,9 @@ namespace SourceResolutionMonitor
 		const char* NamedHold(double rH, double rV, bool count);
 		std::string ConventionNote() const;              // the Snapshot::conventionNote text ("" = nothing held)
 		std::atomic<bool> chainEnabled{ false };
+		std::atomic<bool> chainJointLatchOn{ false };   // the estimator's effective (gated) joint-latch request, mirrored by SetChainJointLatch
+		std::atomic<bool> chainStepMarkOn{ false };     // the estimator's step-mark request, mirrored by SetChainStepMark
+		std::atomic<uint64_t> chainSnapshotsBuilt{ 0 };
 		std::atomic<unsigned long long> nativeHeldByChain{ 0 };
 		std::string chainHistoryFolder;      // SetHistoryFolder's folder (guarded by `mutex`)
 		std::string chainEvidenceFolder;     // SetChainEvidence's folder ("" = beside the history CSV)
@@ -954,20 +989,23 @@ namespace SourceResolutionMonitor
 		std::vector<float> aheadTiles;   // the target frame's tiles, normalised
 		int aheadTileCount = 0;
 		int aheadTileSize = kTile;
+		double aheadBlackLevel = 64.0 / 1023.0;   // SR-5: the queued job's black (normalised), carried like Job::blackLevel
 		int aheadCodeMaximum = static_cast<int>(Vpv::AnalysisDomain::kAxisMax);   // W21-2: the queued tiles' declared code range (their spectra's step law)
 		AheadState ahead;
 		uint64_t aheadSeenEpoch = 0;
 		uint64_t aheadLastSequence = 0;
 		uint64_t aheadPrevEraHigh = 0;   // the highest sequence walked before the last era change (frames at or below it are re-walks)
 		std::atomic<unsigned long long> aheadReWalkFrames{ 0 };
-		std::atomic<const char*> aheadReWalkCause{ nullptr };
+		std::string aheadReWalkCauseText;   // guarded by causeMutex (a leaf lock): written once per ahead era, read for the status text
 		void BeginAheadEra(uint64_t newEpoch);
+		void DiscontinuityImpl(const char* cause, const std::function<void()>* inWindow);   // the one Discontinuity body
 		void NoteAheadReWalk();
 		std::string ReWalkCauseText() const;
 		double aheadLastMean = -1.0;
 		std::vector<double> aheadLastPattern;   // latch fixes: the last ahead frame with a shape
 		SourceResolution::Tracker::CutJudge aheadCutJudge;
 		// Cut fixes: the per-frame judge (render thread writes, worker reads Evidence) under its mutex.
+		Vpv::Skeleton::SceneDemand sceneDemand;   // the U7 raise (SyncSceneDemand); owner key = this
 		SourceResolution::FrameCutJudge frameJudge;
 		struct U7AheadEntry
 		{
@@ -987,6 +1025,8 @@ namespace SourceResolutionMonitor
 		struct KernelVote { double seconds; int candidate; unsigned long long shot; };
 		std::deque<KernelVote> kernelVotes;
 		unsigned long long kernelFitCounter = 0;
+		std::atomic<bool> kernelMatchWanted{ true };
+		std::atomic<uint64_t> kernelFitsDone{ 0 };
 		// Per-axis trackers and their coherence history (worker side).
 		SourceResolution::Tracker trackerV{ AxisSettings() }, trackerH{ AxisSettings() };
 		std::deque<std::pair<double, double>> coherenceV, coherenceH;
