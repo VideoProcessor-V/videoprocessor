@@ -4,7 +4,8 @@
 // SK-MV (doc 83 section 5, guard 1): the runtime ONE-ENGINE GUARD. NvOpticalFlow::Sessions (NvOpticalFlow.h) counts every open
 // Engine / HintedEngine per GPU. The CPU test pins the counting rules; the hardware test (VP_TEST_GPU=hardware, NVIDIA) runs the
 // look-ahead producer, the de-judder's matcher (with and without a pair) and the long-pair service and asserts that exactly one
-// NvOpticalFlow::Engine is open on the GPU throughout and that no second one was ever opened.
+// NvOpticalFlow::Engine is open on the GPU throughout and that no second one was ever opened. CFA-4 (owner 2026-12-05, OD:1176): the
+// long pair runs on that one session (no Hinted session; LongPairOneSessionTests.cpp).
 // Owner decision P-NVOF-SPLIT 2026-12-05: the camera fit's own unhinted session is counted apart (SessionKind::Camera); the hardware
 // proofs of the split (camera stream unhinted, shared stream hinted, visible session failure, session counts) are in NvofCameraStreamTests.cpp.
 #include "pch.h"
@@ -572,7 +573,9 @@ namespace VideoProcessorTest
 			}
 
 			{
-				// The long-pair service: its own (hinted) session is counted apart; the Engine count must not move.
+				// CFA-4 (owner 2026-12-05, OD:1176): the long pair runs on the producer's ONE session. Adapted from the old step (a standalone
+				// service with its own hinted session, Peak(Hinted) == 1 accepted): the service is bound to the producer, needs no adapter of
+				// its own, and the pair must run on the producer's Engine session (NVOF path, no seeded search here: the session is open).
 				std::vector<uint8_t> hl(static_cast<size_t>(W / 2) * (H / 2)), hr(hl.size());
 				for (int y = 0; y < H / 2; ++y)
 					for (int x = 0; x < W / 2; ++x)
@@ -581,32 +584,36 @@ namespace VideoProcessorTest
 						hr[static_cast<size_t>(y) * (W / 2) + x] = lumaAt(1, 2 * x, 2 * y);
 					}
 				VpLongPair::Service service;
-				service.SetAdapter(nvidia);
-				const VpLongPair::Result r = service.RunNow(hl.data(), hr.data(), W / 2, H / 2, nullptr);
-				Assert::IsTrue(r.ok, L"the long pair produced a field (hinted session or the visible seeded search)");
-				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the long-pair service opened no Engine");
-				// The step must PROVE a hinted session or say why not: a pair that ran on the NVOF session was counted (peak 1 on this GPU);
-				// a pair that took the seeded search must carry the reason the session did not open (never an unexplained skip).
-				if (r.path == VpLongPair::Path::NvofHinted || r.path == VpLongPair::Path::NvofUnhinted)
+				service.BindProducer(std::shared_ptr<MotionAhead::Producer>(&producer, [](MotionAhead::Producer*) {}));   // non-owning
+				const uint64_t ticket = service.SubmitLongPair(hl.data(), hr.data(), W / 2, H / 2, nullptr);
+				Assert::IsTrue(ticket > 0, L"the long pair was accepted");
+				VpLongPair::Result r;
+				bool taken = false;
+				for (int k = 0; k < 2000 && !taken; ++k)
 				{
-					Assert::AreEqual(1, Sessions::Peak(SessionKind::Hinted, gpu), L"the long pair ran on a hinted session and the guard counted it");
-					// Both rings are in the governor's ledger, each under its own user: the producer's (protected, fixed T0) and the long pair's
-					// (T2, sheddable).
-					const VpSkeleton::VramUsers::Snapshot held = VpSkeleton::VramUsers::Instance().Take();
-					uint64_t nvof = 0, longPair = 0;
-					for (const auto& h : held.heldById)
-					{
-						if (h.first == VpSkeleton::kUserNvofProducer) nvof = h.second;
-						if (h.first == VpSkeleton::kUserLongPair) longPair = h.second;
-					}
-					Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, false), nvof, L"the producer's ring");
-					Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, true), longPair, L"the long pair's ring, its own user");
-					Assert::IsTrue(held.unpopulated.empty(), L"no active optical-flow user is undeclared");
+					taken = service.TryTake(ticket, r);
+					if (!taken) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				}
-				else
-					Assert::IsFalse(r.why.reason.empty(), L"seeded search without a reason for the session not opening");
-				Logger::WriteMessage(("long-pair path " + std::string(VpLongPair::PathName(r.path)) + ", hinted sessions at peak: " +
+				Assert::IsTrue(taken, L"the long pair finished");
+				Assert::IsTrue(r.ok && r.path == VpLongPair::Path::NvofUnhinted,
+					L"no hint: the producer's session ran the pair unhinted (never a second session, never the seeded search here)");
+				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the long pair opened no Engine");
+				Assert::AreEqual(0, Sessions::Peak(SessionKind::Hinted, gpu), L"and no Hinted session: the long pair has none of its own");
+				Assert::AreEqual(1ull, producer.GetStats().longPairs, L"the producer served it");
+				// The producer's ring stays in the governor's ledger (protected, fixed T0); every active optical-flow user is declared.
+				const VpSkeleton::VramUsers::Snapshot held = VpSkeleton::VramUsers::Instance().Take();
+				uint64_t nvof = 0, longPair = 0;
+				for (const auto& h : held.heldById)
+				{
+					if (h.first == VpSkeleton::kUserNvofProducer) nvof = h.second;
+					if (h.first == VpSkeleton::kUserLongPair) longPair = h.second;
+				}
+				Assert::IsTrue(nvof >= NvOpticalFlow::RingBytes(W / 2, H / 2, false, false), L"the producer's ring");
+				Assert::IsTrue(held.unpopulated.empty(), L"no active optical-flow user is undeclared");
+				Logger::WriteMessage(("long-pair path " + std::string(VpLongPair::PathName(r.path)) + ", producer ring " + std::to_string(nvof) +
+					" B, long-pair user " + std::to_string(longPair) + " B, hinted sessions at peak: " +
 					std::to_string(Sessions::Peak(SessionKind::Hinted, gpu)) + "\n").c_str());
+				service.BindProducer(nullptr);
 			}
 
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations(), L"a second Engine was never opened");

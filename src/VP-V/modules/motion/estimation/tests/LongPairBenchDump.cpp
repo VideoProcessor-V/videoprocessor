@@ -15,6 +15,10 @@
 // 4x4 half-luma cell), in half-luma px, NaN where any step was occluded or left the frame. The hint is that truth plus an
 // independent random-walk drift (drift_field), so the reference is independent of the seed; the old form scored against
 // the hint itself, which a hinted run is trivially close to.
+// CFA-4 (owner 2026-12-05, OD:1176): the long pair runs on the look-ahead producer's ONE NVOF session (no second, hinted session).
+// The dump starts a producer on the render adapter, opens its session at the bench size (two frames of 2w x 2h whose half luma is
+// the first pair's frame) and binds the service to it; the pairs are submitted and taken asynchronously (the producer's worker).
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
@@ -30,7 +34,11 @@
 #include <vector>
 #include <windows.h>
 #include <atlbase.h>
+#include <d3d11.h>
 #include <dxgi.h>
+#include <chrono>
+#include <memory>
+#include <thread>
 
 #pragma comment(lib, "dxgi.lib")
 
@@ -51,7 +59,7 @@ namespace VideoProcessorTest
 
 		void MakeDir(const std::string& path) { CreateDirectoryA(path.c_str(), nullptr); }
 
-		// The render adapter for the service (SetAdapter is required): the first NVIDIA hardware adapter, else the first hardware one.
+		// The render adapter for the producer: the first NVIDIA hardware adapter, else the first hardware one.
 		CComPtr<IDXGIAdapter> HardwareAdapter()
 		{
 			CComPtr<IDXGIFactory1> factory;
@@ -202,6 +210,44 @@ namespace VideoProcessorTest
 				return it->second;
 			};
 			MakeDir(dir + "\\out");
+			// The producer whose ONE session runs the long pairs, opened at the bench size w x h: two P010 frames of 2w x 2h whose 2x2
+			// blocks repeat the first pair's half frame (any content opens the session; this keeps it the bench's own picture).
+			CComPtr<IDXGIAdapter> adapter = HardwareAdapter();
+			Assert::IsTrue(adapter != nullptr, L"no hardware adapter for the producer");
+			CComPtr<ID3D11Device> device;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+				nullptr, nullptr)), L"D3D11 device on the render adapter");
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			Assert::IsTrue(producer->Start(device, NvOpticalFlow::Preset::Slow), L"the producer starts");
+			{
+				const std::vector<uint8_t>& half = frame(list.front().first);
+				const int sw = 2 * w, sh = 2 * h;
+				auto buffer = std::make_shared<std::vector<uint16_t>>(static_cast<size_t>(sw) * sh * 3 / 2, static_cast<uint16_t>(512 << 6));
+				for (int y = 0; y < sh; ++y)
+					for (int x = 0; x < sw; ++x)
+						(*buffer)[static_cast<size_t>(y) * sw + x] = static_cast<uint16_t>(half[static_cast<size_t>(y / 2) * w + x / 2] << 8);
+				AnalysisLumaSource s;
+				s.data = reinterpret_cast<const uint8_t*>(buffer->data());
+				s.dataBytes = buffer->size() * 2;
+				s.width = sw;
+				s.height = sh;
+				s.rowBytes = static_cast<size_t>(sw) * 2;
+				s.chromaRowBytes = static_cast<size_t>(sw) * 2;
+				s.format = AnalysisLumaFormat::P010;
+				s.backingOwner = buffer;
+				producer->Submit(1, 1, s);
+				producer->Submit(2, 1, s);
+				MotionAhead::FlowPtr opened;
+				for (int k = 0; k < 2000 && !opened && producer->Running(); ++k)
+				{
+					opened = producer->Take(1, 2);
+					if (!opened)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				const std::string err = producer->Error();
+				Assert::IsTrue(opened != nullptr, (L"the producer's session did not open: " + std::wstring(err.begin(), err.end())).c_str());
+				Assert::IsTrue(opened->halfW == w && opened->halfH == h, L"the session runs at the bench size");
+			}
 			int nvofPairs = 0, fallbackPairs = 0;
 			std::map<std::pair<int, int>, double> epeNoHintByPair, epeHintByPair;
 			int largeDispPairs = 0, hintBetterOrEqualLargeDisp = 0;
@@ -211,7 +257,7 @@ namespace VideoProcessorTest
 				VpLongPair::Config cfg;
 				cfg.useNvof = true;
 				VpLongPair::Service svc(cfg);
-				svc.SetAdapter(HardwareAdapter());
+				svc.BindProducer(producer);
 				VpLongPair::Path last = VpLongPair::Path::None;
 				for (const auto& p : list)
 				{
@@ -249,7 +295,17 @@ namespace VideoProcessorTest
 					Assert::IsTrue(truthShape.size() == 3 && truthShape[2] == 2, L"truth field shape (gridH, gridW, 2)");
 					const int truthW = static_cast<int>(truthShape[1]), truthH = static_cast<int>(truthShape[0]);
 					const int truthCellPx = VpLongPair::kGrid;   // prep: 8x8 source px cell == 4x4 half-luma cell
-					const VpLongPair::Result r = svc.RunNow(frame(p.first).data(), frame(p.second).data(), w, h, useHint ? &hf : nullptr);
+					const uint64_t ticket = svc.SubmitLongPair(frame(p.first).data(), frame(p.second).data(), w, h, useHint ? &hf : nullptr);
+					Assert::IsTrue(ticket > 0, L"the long pair was accepted");
+					VpLongPair::Result r;
+					bool taken = false;
+					for (int k = 0; k < 4000 && !taken; ++k)
+					{
+						taken = svc.TryTake(ticket, r);
+						if (!taken)
+							std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+					Assert::IsTrue(taken, L"the long pair finished");
 					Assert::IsTrue(r.ok, L"no path produced a field");
 					Assert::AreEqual(VpLongPair::GridOf(w), r.field.gridW, L"field grid: 4 half-luma px per cell across");
 					Assert::AreEqual(VpLongPair::GridOf(h), r.field.gridH, L"field grid: 4 half-luma px per cell down");
@@ -327,7 +383,9 @@ namespace VideoProcessorTest
 						Logger::WriteMessage((std::string("LONGPAIR_BENCH fallback: ") + svc.StatusLine() + "\n").c_str());
 				}
 				std::ofstream(dir + "\\out\\" + mode + "\\path.txt") << VpLongPair::PathName(last) << "\n";
+				svc.BindProducer(nullptr);
 			}
+			producer->Stop();
 			// F-20: verify NVOF actually ran and seeded hints do not degrade large-displacement pairs vs unseeded control.
 			Assert::IsTrue(nvofPairs > 0, L"LongPairBenchDump must exercise NVOF pairs (nvofPairs > 0)");
 			// Both modes are scored against the same truth; nohint (the same service, no hint buffer) is the control.
