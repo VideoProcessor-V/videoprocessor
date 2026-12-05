@@ -578,43 +578,27 @@ namespace VideoProcessorTest
 			// S3-B1: Convolve synthetic 2D passband film grain patches through real KernelTable.h scalers
 			// (Lanczos(3) sharp vs Hermite & CatmullRom alias-safe via ScalerReference::Resample, zero invented
 			// safeGain literals!) across flat, dark-flat, and texture zones and across BOTH static (m = 1.0)
-			// and fast-motion / missing-vector (m = motionFloor, m = 0.0) weights. Verify two-sided ground-truth
-			// retention ([0.95, 1.05] on flat/dark-flat, [0.90, 1.10] on texture) against analytical 2x Nyquist
-			// ground truth, plus a box-blur grain-wiping negative control.
+			// and fast-motion / missing-vector (m = motionFloor, m = 0.0) weights. Verify two-sided retention
+			// against the analytical weighted branch mix: [0.95, maxRet] on flat / dark-flat, [0.90, maxRet] on texture,
+			// maxRet = min(1.05, peak sharp passband power + 0.01) (derived below), plus a box-blur grain-wiping
+			// negative control.
+			// SW-SCALE S04 F2 (follow-up row 2): the grain used to sit at [0.083 pi, 0.208 pi], where Lanczos(3), Hermite and
+			// Catmull-Rom are all near unit gain, so the blend weight did not matter and a module blending at the wrong
+			// weight passed; the "1.08x mutant" scaled the test's own number. Now:
+			//  - the grain band is DERIVED from the kernel responses: the frequencies where the sharp kernel still passes the
+			//    grain (1-D power >= 0.95, the flat retention floor) and BOTH alias-safe kernels keep at most 0.95 of the
+			//    sharp kernel's 1-D power, so that a pure alias-safe blend where the law asks for the sharp branch lands
+			//    below the floor on a 2-D mode (amplitude ratio <= 0.95);
+			//  - the frequencies are whole cycles over the measured interior (period = its span in source pixels), so
+			//    the cross terms of different modes cancel exactly over it and the analytic mix is the right denominator;
+			//  - the expected weight comes from the test-side oracle HybridWeightOracle.h (the law re-implemented in double
+			//    from the settings, never calling HybridBlend), and the mutant is a PRODUCTION-SETTINGS mutation: the blend
+			//    run through HybridBlend::Weight with the upscale weight setting w_base at 0 (pure alias-safe), normalised by
+			//    the oracle's expectation for the true settings. It must leave the bars at some grid point of every zone.
 			using namespace HybridBlend;
 			const int sw = 48, sh = 48, ow = 96, oh = 96;
-
-			struct Harmonic { double wx; double wy; double ph; };
-			Harmonic modes[16] = {};
-			uint32_t rng = 0x9e3779b9u;
-			for (int k = 0; k < 16; ++k)
-			{
-				rng = rng * 1664525u + 1013904223u;
-				const int mx = 2 + (k % 4);        // [2..5] cycles / 48 px -> omega in [0.083*pi, 0.208*pi]
-				const int my = 2 + ((k / 4) % 4);
-				modes[k].wx = 6.28318530717958647692 * static_cast<double>(mx) / static_cast<double>(sw);
-				modes[k].wy = 6.28318530717958647692 * static_cast<double>(my) / static_cast<double>(sh);
-				modes[k].ph = 6.28318530717958647692 * ((static_cast<double>(rng >> 8) + 0.5) / 16777216.0);
-			}
-			const double sigmaGrain = 4.0 / 1023.0;
-			const double ampScale = sigmaGrain / std::sqrt(8.0);   // 16 cosines -> variance = 16/2 = 8
-			auto evalGrain = [&](double sxPos, double syPos) -> double {
-				double s = 0.0;
-				for (int k = 0; k < 16; ++k)
-					s += std::cos(modes[k].wx * sxPos + modes[k].wy * syPos + modes[k].ph);
-				return s * ampScale;
-			};
-
-			ScalerReference::Image gtGrain2x(ow, oh);
-			double gtEnergy = 0.0;
-			for (int qy = 8; qy < oh - 8; ++qy)
-				for (int qx = 8; qx < ow - 8; ++qx)
-				{
-					const double g = evalGrain((qx + 0.5) * 0.5, (qy + 0.5) * 0.5);
-					gtGrain2x.at(qx, qy) = g;
-					gtEnergy += g * g;
-				}
-			Assert::IsTrue(gtEnergy > 0.0);
+			const int margin = 8;                     // output pixels skipped at each edge (> Lanczos(3) reach x 2)
+			const int period = (ow - 2 * margin) / 2;  // the measured interior's span in source pixels (40)
 
 			ScalerKernels::Spec sharpSpec;
 			sharpSpec.kind = ScalerKernels::Kind::Lanczos;
@@ -641,30 +625,79 @@ namespace VideoProcessorTest
 				}
 				return { re / wsum, im / wsum };
 			};
+			auto power1D = [&](const ScalerKernels::Spec& spec, double omega) {
+				const ComplexGain g = gain1DComplex(spec, omega);
+				return g.re * g.re + g.im * g.im;
+			};
 			auto mulC = [](ComplexGain a, ComplexGain b) -> ComplexGain {
 				return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
 			};
 			double maxSharpPassband = 0.0;
 			for (int wi = 0; wi <= 40; ++wi)
-			{
-				const ComplexGain g1 = gain1DComplex(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
-				const double mag = std::hypot(g1.re, g1.im);
-				maxSharpPassband = (std::max)(maxSharpPassband, mag * mag);
-			}
+				maxSharpPassband = (std::max)(maxSharpPassband, power1D(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0));
 			const double derivedMaxRet = (std::min)(1.05, maxSharpPassband + 0.01);
 			Assert::IsTrue(derivedMaxRet <= 1.05 && derivedMaxRet > 1.0,
 				L"SC-02: derived passband ceiling must be <= 1.05 (PRINCIPLE #35)");
 
+			// F2: the grain band, from the kernel responses (whole cycles per `period` source pixels, below Nyquist).
+			const double kFloor = 0.95;   // the flat / dark-flat retention floor
+			std::vector<int> band;
+			for (int m = 1; 2 * m < period; ++m)
+			{
+				const double om = 6.28318530717958647692 * static_cast<double>(m) / static_cast<double>(period);
+				const double ps = power1D(sharpSpec, om);
+				bool differs = ps >= kFloor;
+				for (const ScalerKernels::Spec& safeSpec : safeSpecs)
+					differs = differs && power1D(safeSpec, om) <= kFloor * ps;
+				if (differs)
+					band.push_back(m);
+			}
+			Assert::IsTrue(band.size() >= 4, L"F2: the kernels must differ on at least four whole-cycle frequencies");
+			int pick[4] = {};
+			for (int j = 0; j < 4; ++j)
+				pick[j] = band[static_cast<size_t>(std::lround(j * (band.size() - 1) / 3.0))];
+
+			struct Harmonic { double wx; double wy; double ph; };
+			Harmonic modes[16] = {};
+			uint32_t rng = 0x9e3779b9u;
+			for (int k = 0; k < 16; ++k)
+			{
+				rng = rng * 1664525u + 1013904223u;
+				modes[k].wx = 6.28318530717958647692 * static_cast<double>(pick[k % 4]) / static_cast<double>(period);
+				modes[k].wy = 6.28318530717958647692 * static_cast<double>(pick[(k / 4) % 4]) / static_cast<double>(period);
+				modes[k].ph = 6.28318530717958647692 * ((static_cast<double>(rng >> 8) + 0.5) / 16777216.0);
+			}
+			const double sigmaGrain = 4.0 / 1023.0;
+			const double ampScale = sigmaGrain / std::sqrt(8.0);   // 16 cosines -> variance = 16/2 = 8
+			auto evalGrain = [&](double sxPos, double syPos) -> double {
+				double s = 0.0;
+				for (int k = 0; k < 16; ++k)
+					s += std::cos(modes[k].wx * sxPos + modes[k].wy * syPos + modes[k].ph);
+				return s * ampScale;
+			};
+
+			ScalerReference::Image gtGrain2x(ow, oh);
+			double gtEnergy = 0.0;
+			for (int qy = margin; qy < oh - margin; ++qy)
+				for (int qx = margin; qx < ow - margin; ++qx)
+				{
+					const double g = evalGrain((qx + 0.5) * 0.5, (qy + 0.5) * 0.5);
+					gtGrain2x.at(qx, qy) = g;
+					gtEnergy += g * g;
+				}
+			Assert::IsTrue(gtEnergy > 0.0);
+
 			struct Band { const wchar_t* name; double base; double texture; double minRet; double maxRet; };
 			const Band bands[] = {
-				{ L"flat", 512.0 / 1023.0, 0.0, 0.95, derivedMaxRet },
-				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95, derivedMaxRet },
+				{ L"flat", 512.0 / 1023.0, 0.0, kFloor, derivedMaxRet },
+				{ L"dark flat", 80.0 / 1023.0, 0.0, kFloor, derivedMaxRet },
 				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, derivedMaxRet }
 			};
 
-			// Sobel edge gradient (8-bit codes) on a source image so blend weights w(x,y) are content-adaptive
-			// per pixel (preventing fixed-w linear outNoisy - outClean cancellation!).
-			auto sobelEdgeAt = [](const ScalerReference::Image& img, int sx, int sy) -> float {
+			// Sobel gradient (8-bit codes) of a source image, so blend weights w(x,y) are content-adaptive per pixel
+			// (preventing fixed-w linear outNoisy - outClean cancellation!). The production edge term is EdgeRamp of it;
+			// the oracle's is HybridWeightOracle::Smoothstep of the same gradient, in double.
+			auto sobelGrad8 = [](const ScalerReference::Image& img, int sx, int sy) -> double {
 				auto atC = [&](int x, int y) {
 					return img.at((std::max)(0, (std::min)(img.w - 1, x)), (std::max)(0, (std::min)(img.h - 1, y)));
 				};
@@ -672,9 +705,13 @@ namespace VideoProcessorTest
 					+ atC(sx + 1, sy - 1) + 2.0 * atC(sx + 1, sy) + atC(sx + 1, sy + 1);
 				const double gy = -atC(sx - 1, sy - 1) - 2.0 * atC(sx, sy - 1) - atC(sx + 1, sy - 1)
 					+ atC(sx - 1, sy + 1) + 2.0 * atC(sx, sy + 1) + atC(sx + 1, sy + 1);
-				const float grad8 = static_cast<float>(0.25 * std::hypot(gx, gy) * 255.0);
-				return EdgeRamp(grad8, 8.0f, 40.0f);
+				return 0.25 * std::hypot(gx, gy) * 255.0;
 			};
+
+			// The settings (AdaptiveDownscale defaults the oracle mirrors) and the production-settings mutant.
+			HybridWeightOracle::Law law;   // wBase 1, edge 8 .. 40
+			const float kMotionFloor = 0.25f;
+			const float kMutantWBase = 0.0f;   // the upscale weight setting at 0: the alias-safe branch alone
 
 			float wMin = 1.0f, wMax = 0.0f;
 			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
@@ -709,8 +746,8 @@ namespace VideoProcessorTest
 
 					// Negative control 1: heavy 11x11 spatial box wipe fails lower bound (< minRet - 0.15).
 					double wipedEnergy = 0.0;
-					for (int qy = 8; qy < oh - 8; ++qy)
-						for (int qx = 8; qx < ow - 8; ++qx)
+					for (int qy = margin; qy < oh - margin; ++qy)
+						for (int qx = margin; qx < ow - margin; ++qx)
 						{
 							double boxDiff = 0.0;
 							for (int dy = -5; dy <= 5; ++dy)
@@ -722,49 +759,72 @@ namespace VideoProcessorTest
 					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
 						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
 
-					// Content-adaptive per-pixel weights (noisy vs clean Sobel edges) + real 1.08x amplification mutant.
+					// Content-adaptive per-pixel weights (noisy vs clean Sobel edges) + the production-settings mutant.
+					bool mutantCaught = false;
+					std::wstring mutantSeen;
 					for (int gi = 0; gi <= 4; ++gi)
 						for (int mi = 0; mi <= 4; ++mi)
 						{
-							double blendEnergy = 0.0, mutantEnergy = 0.0, sumW = 0.0;
+							const double g = gi * 0.25;
+							const double mOracle = mi < 4 ? HybridWeightOracle::Unit(mi / 3.0) :
+								HybridWeightOracle::MotionFloorTerm(kMotionFloor, 1.0);
+							double blendEnergy = 0.0, mutantEnergy = 0.0, sumW = 0.0, sumOracle = 0.0;
 							int count = 0;
-							for (int qy = 8; qy < oh - 8; ++qy)
-								for (int qx = 8; qx < ow - 8; ++qx)
+							for (int qy = margin; qy < oh - margin; ++qy)
+								for (int qx = margin; qx < ow - margin; ++qx)
 								{
 									const int sx = qx / 2, sy = qy / 2;
+									const double gradN = sobelGrad8(noisySrc, sx, sy);
+									const double gradC = sobelGrad8(cleanSrc, sx, sy);
 									Terms tNoisy, tClean;
-									tNoisy.edge = sobelEdgeAt(noisySrc, sx, sy);
-									tClean.edge = sobelEdgeAt(cleanSrc, sx, sy);
-									tNoisy.grain = tClean.grain = gi * 0.25f;
-									tNoisy.motion = tClean.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
+									tNoisy.wBase = tClean.wBase = static_cast<float>(law.wBase);
+									tNoisy.edge = EdgeRamp(static_cast<float>(gradN), static_cast<float>(law.edgeLo), static_cast<float>(law.edgeHi));
+									tClean.edge = EdgeRamp(static_cast<float>(gradC), static_cast<float>(law.edgeLo), static_cast<float>(law.edgeHi));
+									tNoisy.grain = tClean.grain = static_cast<float>(g);
+									tNoisy.motion = tClean.motion = MotionTerm(mi < 4, mi / 3.0f, kMotionFloor);
 									const float wN = Weight(tNoisy);
 									const float wC = Weight(tClean);
+									Terms mNoisy = tNoisy, mClean = tClean;
+									mNoisy.wBase = mClean.wBase = kMutantWBase;
+									const float wMutN = Weight(mNoisy);
+									const float wMutC = Weight(mClean);
 									wMin = (std::min)(wMin, wN);
 									wMax = (std::max)(wMax, wN);
 									sumW += static_cast<double>(wN);
-									const float outNoisy = BlendLuma(
-										static_cast<float>(sharpNoisy.at(qx, qy)),
-										static_cast<float>(safeNoisy.at(qx, qy)), wN);
-									const float outClean = BlendLuma(
-										static_cast<float>(sharpClean.at(qx, qy)),
-										static_cast<float>(safeClean.at(qx, qy)), wC);
-									const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
-									const double gMut = 1.08 * gOut;
+									sumOracle += HybridWeightOracle::Weight(law.wBase,
+										HybridWeightOracle::Smoothstep(law.edgeLo, law.edgeHi, gradN), g, mOracle);
+									const float sN = static_cast<float>(sharpNoisy.at(qx, qy));
+									const float fN = static_cast<float>(safeNoisy.at(qx, qy));
+									const float sC = static_cast<float>(sharpClean.at(qx, qy));
+									const float fC = static_cast<float>(safeClean.at(qx, qy));
+									const double gOut = static_cast<double>(BlendLuma(sN, fN, wN)) - static_cast<double>(BlendLuma(sC, fC, wC));
+									const double gMut = static_cast<double>(BlendLuma(sN, fN, wMutN)) - static_cast<double>(BlendLuma(sC, fC, wMutC));
 									blendEnergy += gOut * gOut;
 									mutantEnergy += gMut * gMut;
 									++count;
 								}
 							const double meanW = sumW / static_cast<double>(count);
-							const double denom = mixAnalyticRms(meanW);
+							const double meanOracle = sumOracle / static_cast<double>(count);
+							// The production law at the true settings agrees with the oracle (fp32 law: <= 8 roundings of unit-range
+							// values, 4.8e-7; the float gradient moves the ramp by < 1e-6): 1e-5 bounds it.
+							Assert::IsTrue(std::fabs(meanW - meanOracle) <= 1e-5,
+								(std::wstring(b.name) + L": production mean weight " + std::to_wstring(meanW) + L" vs oracle " +
+									std::to_wstring(meanOracle)).c_str());
+							const double denom = mixAnalyticRms(meanOracle);
 							const double retention = std::sqrt(blendEnergy / static_cast<double>(count)) / denom;
 							const double mutantRet = std::sqrt(mutantEnergy / static_cast<double>(count)) / denom;
 							Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
 								(std::wstring(b.name) + L" content-adaptive grain retention out of bounds: " +
 									std::to_wstring(retention) + L" at meanW=" + std::to_wstring(meanW)).c_str());
-							if (b.texture == 0.0)
-								Assert::IsTrue(mutantRet > b.maxRet,
-									L"HIGH #7 negative control: 1.08x grain amplification mutant must violate <= 1.05 ceiling");
+							if (mutantRet < b.minRet || mutantRet > b.maxRet)
+								mutantCaught = true;
+							else
+								mutantSeen += L" " + std::to_wstring(mutantRet);
 						}
+					// Negative control (rule 14): the production-settings mutant (w_base 0) leaves the bars in this zone.
+					Assert::IsTrue(mutantCaught,
+						(L"F2 negative control: the w_base = 0 production-settings mutant must fail the " + std::wstring(b.name) +
+							L" retention bars at some grid point (retentions:" + mutantSeen + L")").c_str());
 				}
 			}
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
