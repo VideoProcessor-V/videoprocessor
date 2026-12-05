@@ -131,13 +131,13 @@ class CheckMotionBypassTest(unittest.TestCase):
                     self.assertEqual(rc, 1, out)
                     self.assertIn("NEW nvof_session", out)
 
-        # Ceiling enforcement on allowed in-motion session owners (MotionAheadProducer.cpp = 1, LongPairService.cpp = 1).
-        for entry in cmb.MOTION_NVOF_ALLOW[:2]:
+        # Ceiling enforcement on the allowed in-motion session owners (MotionAheadProducer.cpp = 1, NvOpticalFlow.cpp = 1). CFA-4
+        # (owner 2026-12-05, OD:1176): the long pair runs on the producer's ONE session; the HintedEngine rows are gone with its files.
+        for entry in cmb.MOTION_NVOF_ALLOW:
             with self.subTest(file=entry["file"]):
                 with tempfile.TemporaryDirectory() as td:
-                    ctor = "HintedEngine" if "LongPairService" in entry["file"] else "Engine"
                     lines = "\n".join(
-                        "auto e%d = std::make_unique<NvOpticalFlow::%s>();" % (i, ctor)
+                        "auto e%d = std::make_unique<NvOpticalFlow::Engine>();" % i
                         for i in range(entry["max_hits"] + 1)
                     ) + "\n"
                     _w(td, entry["file"], lines)
@@ -178,7 +178,13 @@ class CheckMotionBypassTest(unittest.TestCase):
 
     def test_allow_list_entries_are_documented_and_the_not_motion_rows_never_hit(self):
         self.assertEqual(len(cmb.ALLOW), 2)
-        self.assertEqual(len(cmb.MOTION_NVOF_ALLOW), 4)
+        # CFA-4 (tests), derived: the two remaining NVOF session owners in motion/ are the producer (the ONE session, its camera
+        # sub-session through the same factory) and the NvOpticalFlow::Engine wrapper's loader; the long-pair rows S10J-B1-2
+        # (LongPairService.cpp) and S10J-B1-4 (NvOpticalFlowHinted.cpp) go with the second session (was 4).
+        self.assertEqual(len(cmb.MOTION_NVOF_ALLOW), 2)
+        self.assertEqual(sorted(e["row"] for e in cmb.MOTION_NVOF_ALLOW), ["S10J-B1-1", "S10J-B1-3"])
+        self.assertEqual(sorted(e["file"].rsplit("/", 1)[-1] for e in cmb.MOTION_NVOF_ALLOW),
+                         ["MotionAheadProducer.cpp", "NvOpticalFlow.cpp"])
         for e in cmb.ALLOW + cmb.MOTION_NVOF_ALLOW:
             for key in ("file", "patterns", "max_hits", "row", "reason"):
                 self.assertTrue(e.get(key), (e, key))
