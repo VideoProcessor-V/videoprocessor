@@ -255,6 +255,7 @@ namespace QualityPattern
 		uint64_t fadeCadenceSuspended = 0;      // fade frames with the forensic cadence lock suspended (forensic config on only)
 		uint64_t endOfStreamFlushes = 0;        // FlushEndOfStream calls
 		uint64_t causalFlushes = 0;             // ClassifyLatestCausal calls
+		uint64_t leadReduced = 0;               // records emitted with fewer frames ahead than leadFrames_ (flush at a short queue / stream end)
 	};
 
 	class FrameRoleDetector

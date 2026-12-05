@@ -31,6 +31,7 @@
 // non-finite closure, FrameRoleDetector::PushMissingEvidence) and is counted: "frame pattern: coding evidence late N".
 // C++14, no GPU or Windows headers.
 
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/LaneInterfaces.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/FrameRoleDetector.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
@@ -41,6 +42,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace QualityPattern
 {
@@ -55,6 +57,11 @@ namespace QualityPattern
 		std::atomic<uint64_t> scenePairMissing{ 0 };      // frames whose P4 pair was not available (cut / fade unknown, taken as none)
 		std::atomic<uint64_t> recordAbsent{ 0 };          // the detector had no record for the job's own frame: an Unknown record was written
 		std::atomic<uint64_t> waitedChunks{ 0 };          // RunChunk calls that waited for a summary (More)
+		std::atomic<uint64_t> leadClamped{ 0 };           // P15 jobs whose graph lead was above FrameRoleDetector::kMaxLeadFrames (clamped)
+		std::atomic<uint64_t> leadShort{ 0 };             // P15 jobs run with a lead below kMaxLeadFrames (short queue): roles are provisional
+		std::atomic<uint64_t> detectorLeadReduced{ 0 };   // the detector's DetectorCounters::leadReduced, mirrored for the status reader
+		std::atomic<uint32_t> lastLeadUsed{ 0 };          // the lead of the newest P15 job (the lead the records were made with)
+		std::atomic<uint64_t> lastReductionJob{ 0 };      // value of `jobs` when any of the three above last grew
 	};
 
 	class QualityPatternProducer : public VpSkeleton::ILaneProducer
@@ -72,6 +79,10 @@ namespace QualityPattern
 		const FrameRoleDetector& Detector() const { return detector_; }
 		// The visible status text: "" when nothing is degraded, else the lines "frame pattern: coding evidence late N" and the others.
 		std::string StatusLine() const;
+		// FP3-FBCOV: the visible lead reduction (never log-only): Engaged "frame_pattern_lead_reduced" while a reduction happened within the
+		// last kReductionWindowJobs jobs (detector leadReduced, a graph lead clamp or a short-lead job), Released otherwise. Any thread.
+		std::vector<FallbackCatalog::Decision> Fallbacks() const;
+		static constexpr uint64_t kReductionWindowJobs = 240;
 
 		// The evidence of one frame from its P16 summary (pure; the test seam of the reduction documented above).
 		// `prev1Hash` / `prev2Hash` = frameHash32 of frame N-1 / N-2 (0 = not known).
@@ -96,6 +107,7 @@ namespace QualityPattern
 		HashMemo h1_, h2_;                  // frameHash32 of the last two pushed frames (h1_ = the newest)
 		std::deque<Record> records_;        // bounded by kRecordsKept, ascending emission order
 		ProducerCounters counters_;
+		uint64_t reductionSeen_ = 0;        // lane thread: sum of the three reduction counters at the last job
 	};
 
 	// Builds the producer of `product` for the lane bundle of `host`; nullptr for any product that is not P15 / P15c.

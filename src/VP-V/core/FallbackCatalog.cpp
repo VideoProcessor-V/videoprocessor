@@ -918,6 +918,14 @@ namespace FallbackCatalog
 		return note.empty() ? Released("skeleton_lane_lead") : Engaged("skeleton_lane_lead", note);
 	}
 
+	Decision FramePatternLeadReduced(uint64_t reducedRecords, int leadUsed, int leadWanted)
+	{
+		if (reducedRecords == 0)
+			return Released("frame_pattern_lead_reduced");
+		return Engaged("frame_pattern_lead_reduced", "frame-role detection looked " + std::to_string(leadUsed) + " frame(s) ahead where " +
+			std::to_string(leadWanted) + " are needed (" + std::to_string(reducedRecords) + " record(s)); roles are provisional");
+	}
+
 	Decision SkeletonRegulatorInput(bool derived, uint64_t noted, double lastNotedMs)
 	{
 		if (!derived)
@@ -1198,6 +1206,7 @@ namespace FallbackCatalog
 			"early upload frames",
 			"early upload pool full",
 			"early upload reader detach",
+			"frame_pattern_lead_reduced",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"invalid setting value",

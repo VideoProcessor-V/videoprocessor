@@ -5198,6 +5198,11 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 					addDecision(d);
 				for (const FallbackCatalog::Decision& d : b->memo->Decisions())
 					addDecision(d);   // B1 G5: "skeleton acquire <product>" (cause, frame) while a product is not served
+				// FP3-FBCOV: the frame-role producers (P15) are not kernels of the dispatcher; their lead reduction is shown here (no P15 node = no entry).
+				for (const std::unique_ptr<VpSkeleton::ILaneProducer>* p : { &b->qualityP15, &b->qualityP15c })
+					if (const QualityPattern::QualityPatternProducer* q = dynamic_cast<const QualityPattern::QualityPatternProducer*>(p->get()))
+						for (const FallbackCatalog::Decision& d : q->Fallbacks())
+							addDecision(d);
 				addDecision(FocusMap::StatusDecision(b->focusStats.get(), b->focusRegistered, b->focusRegistrationWhy));   // L-FOCUS: registration + retention
 				addDecision(FallbackCatalog::SkeletonGpuMemory(st.gpuMemoryNote));
 				if (gd != nullptr && st.gpuMemoryNote.empty())

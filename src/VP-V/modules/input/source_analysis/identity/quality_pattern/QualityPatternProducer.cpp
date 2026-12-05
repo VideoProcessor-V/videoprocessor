@@ -127,6 +127,7 @@ namespace QualityPattern
 		if (job.node == nullptr || job.out == nullptr || job.outBytes < sizeof(Record))
 			return VpSkeleton::ChunkResult::Failed;
 		const uint64_t seq = job.seq;
+		// VPV-FALLBACK frame_pattern_lead_reduced: the clamp and the short lead are counted and engaged through Fallbacks()
 		const uint8_t lead = product_ == VpSkeleton::kQualityPattern ? (std::min)(job.node->lead, FrameRoleDetector::kMaxLeadFrames) : uint8_t(0);
 
 		// Where the evidence starts: the next frame after the last pushed one when the chain is continuous, else a chain start at `seq`.
@@ -232,6 +233,21 @@ namespace QualityPattern
 		}
 		std::memcpy(job.out, &rec, sizeof(rec));
 		++counters_.jobs;
+		if (product_ == VpSkeleton::kQualityPattern)
+		{
+			if (job.node->lead > FrameRoleDetector::kMaxLeadFrames)
+				++counters_.leadClamped;
+			if (lead < FrameRoleDetector::kMaxLeadFrames)
+				++counters_.leadShort;
+			counters_.lastLeadUsed.store(lead, std::memory_order_relaxed);
+			counters_.detectorLeadReduced.store(detector_.Counters().leadReduced, std::memory_order_relaxed);
+			const uint64_t total = counters_.leadClamped.load() + counters_.leadShort.load() + detector_.Counters().leadReduced;
+			if (total > reductionSeen_)
+			{
+				reductionSeen_ = total;
+				counters_.lastReductionJob.store(counters_.jobs.load(), std::memory_order_relaxed);
+			}
+		}
 		return VpSkeleton::ChunkResult::Done;
 	}
 
@@ -253,6 +269,21 @@ namespace QualityPattern
 			s += "frame pattern: no coding evidence source " + std::to_string(counters_.noSummarySource);
 		}
 		return s;
+	}
+
+	std::vector<FallbackCatalog::Decision> QualityPatternProducer::Fallbacks() const
+	{
+		std::vector<FallbackCatalog::Decision> out;
+		if (product_ != VpSkeleton::kQualityPattern)
+			return out;
+		const uint64_t reduced = counters_.detectorLeadReduced.load(std::memory_order_relaxed) + counters_.leadClamped.load(std::memory_order_relaxed) +
+			counters_.leadShort.load(std::memory_order_relaxed);
+		const uint64_t jobs = counters_.jobs.load(std::memory_order_relaxed);
+		const bool recent = reduced > 0 && jobs - counters_.lastReductionJob.load(std::memory_order_relaxed) < kReductionWindowJobs;
+		const int wanted = static_cast<int>(FrameRoleDetector::kMaxLeadFrames);
+		const int used = static_cast<int>(counters_.lastLeadUsed.load(std::memory_order_relaxed));
+		out.push_back(FallbackCatalog::FramePatternLeadReduced(recent ? reduced : 0u, used, wanted));
+		return out;
 	}
 
 	ProducerFactory DefaultProducerFactory()
