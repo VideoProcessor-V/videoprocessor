@@ -12,6 +12,8 @@
 // VP_TEST_REAL_FOOTAGE names that folder; otherwise it logs and passes.
 
 #include <VP-V/core/lib/AviInfoFrameColorimetry.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
@@ -1305,6 +1307,24 @@ namespace Tests
 	TEST_CLASS(HdrVetoVisibilityTests)
 	{
 	public:
+		// HI-3 visibility: the fallback cut law is a catalog entry (input.hdr_veto_cut_law) with its count and reason, released when unused.
+		TEST_METHOD(HI3FallbackCutLawCatalogEntryNamesCountAndReason)
+		{
+			const std::string why = "armed before renderer ingress (u7 not yet sealed)";
+			const unsigned long long count = 7;
+			const FallbackCatalog::Decision on = FallbackCatalog::HdrVetoCutLaw(true, count, why);
+			Assert::IsTrue(on.engaged, L"engaged while the local law decides");
+			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), on.id);
+			Assert::IsTrue(on.reason.find(std::to_string(count)) != std::string::npos, (L"names the count: " + std::wstring(on.reason.begin(), on.reason.end())).c_str());
+			Assert::IsTrue(on.reason.find(why) != std::string::npos, L"names the reason");
+			const FallbackCatalog::Decision off = FallbackCatalog::HdrVetoCutLaw(false, count, why);
+			Assert::IsFalse(off.engaged, L"released when the shared U7 decision is used");
+			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), off.id);
+			const std::string sentence = FallbackPlainText::Sentence("input.hdr_veto_cut_law");
+			Assert::IsFalse(sentence.empty(), L"a plain-language sentence for the owner");
+			Assert::IsTrue(sentence.find("input.hdr_veto_cut_law") == std::string::npos, L"the sentence does not show the raw id");
+		}
+
 		// HI-1 (red at c9a7edae8: DebugLog only): an unsupported capture format raises a visible fallback while it lasts and releases it.
 		TEST_METHOD(HI1UnsupportedCaptureFormatIsAVisibleFallbackNotLogOnly)
 		{
