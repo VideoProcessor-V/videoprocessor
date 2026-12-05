@@ -151,6 +151,9 @@ namespace MotionAhead
 		std::shared_ptr<VpMotion::P2Slot> Slot() const { return slot; }
 		using ComputeStampFn = std::function<bool(uint64_t toSeq, VpIndicator::Stamp& out)>;
 		void SetComputeStampSource(ComputeStampFn fn);
+		// MOA-4: the motion-validity epoch read at each pair's compute start (the P2 entry records it; 0 without a source).
+		using ComputeEpochFn = std::function<uint64_t()>;
+		void SetComputeEpochSource(ComputeEpochFn fn);
 		void Stop();
 		bool Running() const { return running.load(std::memory_order_acquire); }
 		// The engine opened and ran at least one pair (the depth decision's "engine").
@@ -402,6 +405,7 @@ namespace MotionAhead
 			bool hinted = false;
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
+			uint64_t computeEpoch = 0;   // MOA-4
 			std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
@@ -422,6 +426,7 @@ namespace MotionAhead
 			bool hinted = false;
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
+			uint64_t computeEpoch = 0;   // MOA-4
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
 			StageSample stage;
@@ -518,6 +523,8 @@ namespace MotionAhead
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
 		mutable std::mutex computeStampMutex;               // B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
 		ComputeStampFn computeStampFn;
+		ComputeEpochFn computeEpochFn;   // guarded by computeStampMutex
+		uint64_t CaptureComputeEpoch() const;
 		bool CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const;
 		std::vector<uint8_t> quarterBuffer;
 		std::string error;

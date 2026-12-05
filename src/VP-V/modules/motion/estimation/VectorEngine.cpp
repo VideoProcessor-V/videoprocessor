@@ -112,8 +112,8 @@ namespace VpMotion
 			why = "p2 cpu form: no pair store";
 			return false;
 		}
-		uint64_t from = 0, pairGeneration = 0;
-		const MotionAhead::FlowPtr flow = view.FindTo(to, from, pairGeneration);
+		uint64_t from = 0, pairGeneration = 0, computeEpoch = 0;
+		const MotionAhead::FlowPtr flow = view.FindTo(to, from, pairGeneration, computeEpoch);
 		if (!flow)
 		{
 			why = "p2 cpu form: no pair ahead for frame " + std::to_string(to) + " (generation " + std::to_string(view.Generation()) + ")";
@@ -125,6 +125,12 @@ namespace VpMotion
 		{
 			why = "p2 cpu form: pair from generation " + std::to_string(pairGeneration) + " (current "
 				+ std::to_string(motionValidity.StreamGeneration()) + ")";
+			return false;
+		}
+		// MOA-4: a setting / source / mix / re-base move since the pair's compute start refuses it too.
+		if (!motionValidity.PairEpochCurrent(computeEpoch))
+		{
+			why = "p2 cpu form: pair for frame " + std::to_string(to) + " computed before a motion setting / source change";
 			return false;
 		}
 		// GF-P4 S7 (b): the vector-validity rule for a P2 CPU reader (camera / C8-10). An adjacent pair is asked the one stamp form
@@ -222,6 +228,7 @@ namespace VpMotion
 			// B6 M-2 / HIGH-3: capture the compute-start Indicator stamp BEFORE pair estimation begins.
 			{
 				const void* stampHost = host_;
+				producer->SetComputeEpochSource([this]() { return motionValidity.Epoch(); });   // MOA-4: the epoch at compute start
 				producer->SetComputeStampSource([this, stampHost](uint64_t toSeq, VpIndicator::Stamp& out) {
 					if (motionValidity.StampAt(toSeq, out))
 						return true;
@@ -290,6 +297,7 @@ namespace VpMotion
 				? (motionProducer->Error().empty() ? std::string("producer stopped before running") : motionProducer->Error())
 				: std::string();
 			motionEnginePairsBase += motionProducer->GetStats().pairs;   // W2-C1: Work().producerPairs keeps them
+			motionProducer->SetComputeEpochSource(nullptr);
 			motionProducer->SetComputeStampSource(nullptr);   // B6 M-2: detach raw `this` before Stop / release
 			motionProducer->Stop();
 			PublishProducer(nullptr);   // hardening: a loop copy keeps the stopped producer alive until its use ends
@@ -1191,7 +1199,7 @@ namespace VpMotion
 		p2Slot->SetObserver([this, sink](const VpMotion::P2Published& info, const MotionAhead::FlowPtr& flow)
 		{
 			VpMotion::P2Published out = info;
-			out.epoch = motionValidity.Epoch();
+			out.epoch = info.epoch != 0 ? info.epoch : motionValidity.Epoch();   // MOA-4: the compute-start epoch the slot recorded
 			out.globalUsable = flow != nullptr && flow->globalSet && OpticalFlowTrust::GlobalUsable(flow->global[0]);
 			sink(out);
 		});

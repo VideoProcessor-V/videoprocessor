@@ -137,9 +137,10 @@ namespace VpMotion
 		// was found and refused.
 		MotionAhead::FlowPtr FindCurrent(uint64_t from, uint64_t to, bool* stale = nullptr) const
 		{
-			uint64_t pairGeneration = 0;
-			MotionAhead::FlowPtr flow = P2().Find(from, to, pairGeneration);
-			const bool refused = flow && !motionValidity.PairGenerationCurrent(pairGeneration);
+			uint64_t pairGeneration = 0, computeEpoch = 0;
+			MotionAhead::FlowPtr flow = P2().Find(from, to, pairGeneration, computeEpoch);
+			// MOA-4: and only when no setting / source / mix / re-base move happened since the pair's compute start.
+			const bool refused = flow && (!motionValidity.PairGenerationCurrent(pairGeneration) || !motionValidity.PairEpochCurrent(computeEpoch));
 			if (stale)
 				*stale = refused;
 			return refused ? MotionAhead::FlowPtr() : flow;

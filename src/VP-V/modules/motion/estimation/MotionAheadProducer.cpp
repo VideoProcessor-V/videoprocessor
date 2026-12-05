@@ -490,6 +490,18 @@ namespace MotionAhead
 		computeStampFn = std::move(fn);
 	}
 
+	void Producer::SetComputeEpochSource(ComputeEpochFn fn)
+	{
+		std::lock_guard<std::mutex> lock(computeStampMutex);
+		computeEpochFn = std::move(fn);
+	}
+
+	uint64_t Producer::CaptureComputeEpoch() const
+	{
+		std::lock_guard<std::mutex> lock(computeStampMutex);
+		return computeEpochFn ? computeEpochFn() : 0;
+	}
+
 	bool Producer::CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const
 	{
 		// B6 M-2: hold computeStampMutex across the lock-free callback (mirroring P2Slot::observerMutex_)
@@ -571,6 +583,7 @@ namespace MotionAhead
 				const bool hinted = item.hinted;
 				const bool hasComputeStamp = item.hasComputeStamp;
 				const VpIndicator::Stamp computeStamp = item.computeStamp;
+				const uint64_t computeEpoch = item.computeEpoch;
 				const auto submitTime = item.submitTime;
 				const StageSample baseStage = item.stage;
 				const std::thread::id submitter = std::this_thread::get_id();
@@ -579,7 +592,7 @@ namespace MotionAhead
 					backQueue.ReleaseExternalBusy();
 				});
 				r6ExtrasWorker.Submit([this, flow, fromSeq, toSeq, gen, entryGen, entryEpoch, entryIgnoreGen,
-						general, hinted, hasComputeStamp, computeStamp, submitTime, baseStage, submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
+						general, hinted, hasComputeStamp, computeStamp, computeEpoch, submitTime, baseStage, submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
 					(void)externalBusyToken;
 					if (!backQueue.IsLive(entryGen, entryEpoch, entryIgnoreGen))
 						return;
@@ -598,7 +611,7 @@ namespace MotionAhead
 						r6AsyncPublished.fetch_add(1, std::memory_order_release);
 					if (publishGate.Accept(gen, fromSeq, toSeq))
 					{
-						slot->Publish(fromSeq, toSeq, gen, flow, hasComputeStamp, computeStamp);   // P2: ordered publish
+						slot->Publish(fromSeq, toSeq, gen, flow, hasComputeStamp, computeStamp, computeEpoch);   // P2: ordered publish
 						const auto published = std::chrono::steady_clock::now();
 						StageSample stage = baseStage;
 						stage.voteMs = voteMs;
@@ -650,7 +663,7 @@ namespace MotionAhead
 			{
 				if (publishGate.Accept(item.generation, item.fromSeq, item.toSeq))
 				{
-					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp);   // P2: ordered publish
+					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp, item.computeEpoch);   // P2: ordered publish
 					const auto published = std::chrono::steady_clock::now();
 					item.stage.voteMs = voteMs;
 					item.stage.extrasMs = flowExtrasMs;
@@ -675,7 +688,7 @@ namespace MotionAhead
 				// publish directly into P2 (slot->Publish enforces generation == current && to > from)
 				// without advancing the walk's OrderedPublishGate::lastTo_ watermark.
 				if (item.publishToSlot && !item.forceOffChain)
-					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp);
+					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp, item.computeEpoch);
 				engineReady = true;
 				if (item.hinted)
 				{
@@ -1179,6 +1192,7 @@ namespace MotionAhead
 			hintSequence = UINT64_MAX;
 			VpIndicator::Stamp computeStamp{};
 			const bool hasComputeStamp = CaptureComputeStamp(job.sequence, computeStamp);
+			const uint64_t computeEpoch = CaptureComputeEpoch();
 			bool ran = false;
 			int setIdx = Pipeline::StagingRing<kStagingSets>::kNoSlot;
 			ok = SubmitPairAsync(lumaTex[prev], lumaTex[texIndex], halfW, halfH, continuous, job.sequence, ran, setIdx);
@@ -1207,6 +1221,7 @@ namespace MotionAhead
 				s.hinted = continuous;
 				s.hasComputeStamp = hasComputeStamp;
 				s.computeStamp = computeStamp;
+				s.computeEpoch = computeEpoch;
 				if (previousLuma && currentLuma && previousLuma->size() == currentLuma->size() &&
 					currentLuma->size() == static_cast<size_t>(halfW) * static_cast<size_t>(halfH))
 				{
@@ -1307,6 +1322,7 @@ namespace MotionAhead
 		s.hinted = false;
 		s.hasComputeStamp = false;
 		s.computeStamp = VpIndicator::Stamp{};
+		s.computeEpoch = 0;
 		s.lumaFrom.reset();
 		s.lumaTo.reset();
 		s.queueWaitMs = s.lumaMs = s.requestQueuedMs = 0.0;
@@ -1433,6 +1449,7 @@ namespace MotionAhead
 		item.hinted = s.hinted;
 		item.hasComputeStamp = s.hasComputeStamp;
 		item.computeStamp = s.computeStamp;
+		item.computeEpoch = s.computeEpoch;
 		item.submitTime = s.submitTime;
 		item.workStartTime = s.workStartTime;
 		item.stage.queueWaitMs = s.queueWaitMs;
@@ -1798,6 +1815,7 @@ namespace MotionAhead
 		{
 			VpIndicator::Stamp reqStamp{};
 			const bool hasReqStamp = CaptureComputeStamp(rq.to, reqStamp);
+			const uint64_t reqEpoch = CaptureComputeEpoch();
 			flow = std::make_shared<Flow>();
 			ok = testEngine->request ? testEngine->request(rq, mode, *flow) : true;
 			ran = ok;
@@ -1833,7 +1851,7 @@ namespace MotionAhead
 				FlushR6ExtrasIfStarted();
 				// On-demand requests publish without advancing the sequential walk's OrderedPublishGate::lastTo_
 				// watermark; slot->Publish enforces generation match and to > from atomically.
-				slot->Publish(rq.from, rq.to, rq.generation, flow, hasReqStamp, reqStamp);
+				slot->Publish(rq.from, rq.to, rq.generation, flow, hasReqStamp, reqStamp, reqEpoch);
 			}
 			engineReady = true;
 			result.flow = flow;
@@ -1921,6 +1939,7 @@ namespace MotionAhead
 		requestResetHints = true;    // a walk pair that would have used them runs without (counted in NoteWalkJob)
 		VpIndicator::Stamp reqStamp{};
 		const bool hasReqStamp = CaptureComputeStamp(rq.to, reqStamp);
+		const uint64_t reqEpoch = CaptureComputeEpoch();
 		int setIdx = Pipeline::StagingRing<kStagingSets>::kNoSlot;
 		ok = SubmitPairAsync(texFrom, texTo, w, h, continuous, rq.to, ran, setIdx);
 		if (ran && mode != Mode::OffChain && rq.Adjacent())
@@ -1974,6 +1993,7 @@ namespace MotionAhead
 		s.hinted = continuous;
 		s.hasComputeStamp = hasReqStamp;
 		s.computeStamp = reqStamp;
+		s.computeEpoch = reqEpoch;
 		s.lumaFrom.reset();
 		s.lumaTo.reset();
 		s.requestTaken = taken;
@@ -2121,6 +2141,7 @@ namespace MotionAhead
 			testEngine->onPairContinuous(job.sequence, continuous);
 		VpIndicator::Stamp pairStamp{};
 		const bool hasPairStamp = pairs && CaptureComputeStamp(job.sequence, pairStamp);
+		const uint64_t pairEpoch = pairs ? CaptureComputeEpoch() : 0;
 		const auto engineStart = std::chrono::steady_clock::now();
 		const bool ok = testEngine->job ? testEngine->job(job.sequence, job.generation) : true;
 		const auto engineEnd = std::chrono::steady_clock::now();
@@ -2181,7 +2202,7 @@ namespace MotionAhead
 			const bool general = generalRates.load(std::memory_order_acquire);
 			const auto submitTime = job.submitTime;
 			const bool asyncExtras = r6AsyncExtras.load(std::memory_order_acquire);
-			auto finishPair = [this, flow, fromSeq, toSeq, gen, general, started, submitTime, queueWaitMs, engineMs, continuous, hasPairStamp, pairStamp](bool fromAsyncWorker) {
+			auto finishPair = [this, flow, fromSeq, toSeq, gen, general, started, submitTime, queueWaitMs, engineMs, continuous, hasPairStamp, pairStamp, pairEpoch](bool fromAsyncWorker) {
 				const auto extrasStart = std::chrono::steady_clock::now();
 				VPV_COMPUTE_ONCE_AT("U10", toSeq, 0);
 				FlowGlobals(*flow, general);
@@ -2192,7 +2213,7 @@ namespace MotionAhead
 					r6AsyncPublished.fetch_add(1, std::memory_order_release);
 				if (publishGate.Accept(gen, fromSeq, toSeq))
 				{
-					slot->Publish(fromSeq, toSeq, gen, flow, hasPairStamp, pairStamp);
+					slot->Publish(fromSeq, toSeq, gen, flow, hasPairStamp, pairStamp, pairEpoch);
 					const auto published = std::chrono::steady_clock::now();
 					StageSample stage;
 					stage.queueWaitMs = queueWaitMs;
