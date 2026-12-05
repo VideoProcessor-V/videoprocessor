@@ -28,7 +28,8 @@
 //   without a valid header clear it at the formatter's loss limit (~1 s), as before.
 // Every rejected picture is counted (RejectedPictures, shown with the DV status); the
 // renderer lists "DV metadata" under "Fallbacks engaged" while Held or Static lasts (the
-// GUI's one-time notice comes with the first engagement).
+// GUI's one-time notice comes with the first engagement). Once the DM is cleared and the picture is
+// black, "DV metadata" is released and "Dolby Vision metadata" is listed instead (DvFallbacks.h).
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 
 #include <cmath>
