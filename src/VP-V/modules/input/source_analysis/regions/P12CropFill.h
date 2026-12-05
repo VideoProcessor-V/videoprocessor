@@ -83,6 +83,7 @@ namespace Vpv
 				GrainSplit::Gpu::ActiveRect rect;
 				uint64_t seq = 0;
 				std::shared_ptr<Held> prev;
+				const void* gpu = nullptr;   // the pl_gpu `prev` was made on (a different device never continues the pole)
 				std::string resetWhy;   // non-empty while the last frame RESET the pole for a reason (cleared when it continues)
 				uint64_t resets = 0;
 			};
@@ -146,11 +147,14 @@ namespace Vpv
 				// The per-rect one-pole: continue only for the same rect on the very next frame and the same grid.
 				std::shared_ptr<Held> prev;
 				std::string resetWhy;
+				const void* const gpuKey = static_cast<const void*>(req.gpu->Gpu());
 				{
 					std::lock_guard<std::mutex> g(StateMutex());
 					HostState& st = States()[req.host];
 					if (st.have && !SameRect(st.rect, rect))
 						resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
+					else if (st.have && st.gpu != gpuKey)
+						resetWhy = "the GPU device changed; the surround restarts unsmoothed";
 					else if (st.have && st.seq + 1 != req.seq)
 						resetWhy = "frame gap (last frame " + std::to_string(st.seq) + ", now " + std::to_string(req.seq)
 							+ "); the surround restarts unsmoothed";
@@ -187,6 +191,7 @@ namespace Vpv
 					st.rect = rect;
 					st.seq = req.seq;
 					st.prev = held;
+					st.gpu = gpuKey;
 					if (!resetWhy.empty())
 					{
 						st.resetWhy = resetWhy;
@@ -222,6 +227,23 @@ namespace Vpv
 		{
 		public:
 			const char* Name() const override { return "input.source_analysis.p12_crop_owner"; }
+			// The per-host one-pole state pins a crop product of the host's GPU: drop it when the device goes (GpuReleased), is
+			// created anew (a renderer may never have sent GpuReleased) or the host ends; also on the Original pathway.
+			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
+			{
+				if (f.host == nullptr || (f.kind != RendererExtension::Lifecycle::GpuReleased
+					&& f.kind != RendererExtension::Lifecycle::GpuCreated && f.kind != RendererExtension::Lifecycle::Shutdown))
+					return;
+				P12CropDetail::HostState dropped;
+				{
+					std::lock_guard<std::mutex> g(P12CropDetail::StateMutex());
+					const auto it = P12CropDetail::States().find(f.host);
+					if (it == P12CropDetail::States().end())
+						return;
+					dropped = std::move(it->second);
+					P12CropDetail::States().erase(it);
+				}
+			}
 			bool OnFrame(RendererExtension::FrameContext& c) override
 			{
 				if (c.phase != RendererExtension::FramePhase::Entrance || registered_.load(std::memory_order_acquire)
