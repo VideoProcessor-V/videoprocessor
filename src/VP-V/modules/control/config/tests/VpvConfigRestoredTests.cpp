@@ -54,7 +54,7 @@
 // 38  pages are addressed by name (10814)                                   BOTH FILES   Restored2
 // 39  pathway flip refreshes the queue page (3104)                          BILL-WINDOW  Restored2
 // 40  picture slider presets (1856)                                         DIALOG       here
-// 41  profile boolean can be unset (11766)                                  BILL-WINDOW  here
+// 41  profile boolean can be unset (11766)                                  DIALOG       here
 // 42  profile rewrites are backed-up load migrations (12009)                BOTH FILES   Restored2
 // 43  queue frame-rate rule is a plain control (2806)                       DIALOG       Restored2
 // 44  queue target by frames or time (2400)                                 DIALOG       Restored2
@@ -1319,31 +1319,29 @@ namespace
 
 	void testProfileBooleanCanBeUnset()
 	{
-		// Bug 9: a named profile's own tick can be removed again ("Not set"): Bill's Subtitles profile boolean on his
-		// window, with the VP-V hooks active (the fix VP-V carried in Bill's editor until the re-graft).
+		// Bug 9: a named profile's own tick can be removed again ("Not set"). Retargeted (P-CONFIG round 2) to a VP-V profile
+		// boolean in the VP-V dialog (the display mapping readout, intent_display): Bill's own booleans are his behaviour.
 		QTemporaryDir dir;
-		const QString path = writeSplit(dir, "[vprenderer.Cinema]\nquality: high\n[vprenderer.subtitles.Classic]\ntype: classic\n"
-			"rounded_corners: false\n[vprenderer.subtitles.Black]\ntype: black\nrounded_corners: true\n");
+		const QString path = writeSplit(dir, "[vprenderer.Cinema]\nquality: high\n[vprenderer.Other]\nintent_display: report\n");
+		const QString vpv = vpvPathFor(path);
+		const QByteArray hostBefore = readBytes(path);
+		require(readText(vpv).contains("intent_display: report"), "fixture: the named profile's own tick is in vpv.cfg");
 		{
 			ConfigEditorWindow window(path, 0, true);
-			(void)openVpv(window);
-			auto* profiles = requireControl<QListWidget>(window, QStringLiteral("config.vprenderer.subtitles.profiles"));
-			auto* rounded = requireControl<QCheckBox>(window, QStringLiteral("config.vprenderer.subtitles.rounded_corners"));
-			auto* unset = requireControl<QToolButton>(window, QStringLiteral("config.vprenderer.subtitles.rounded_corners.unset"));
-			profiles->setCurrentRow(0);
-			QCoreApplication::processEvents();
+			QDialog& dlg = openVpv(window);
+			auto* check = requireControl<QCheckBox>(dlg, QStringLiteral("config.vprenderer.intent_display.check"));
+			auto* unset = requireControl<QToolButton>(dlg, QStringLiteral("config.vprenderer.intent_display.unset"));
+			selectProfileRow(dlg, 0);
 			require(unset->isHidden(), "The default profile offers Not set");
-			profiles->setCurrentRow(1);
-			QCoreApplication::processEvents();
-			require(rounded->isChecked() && !unset->isHidden(), "A named profile's own tick offers no Not set");
+			selectProfileRow(dlg, 1);
+			require(check->isChecked() && !unset->isHidden(), "A named profile's own tick offers no Not set");
 			unset->click();
 			QCoreApplication::processEvents();
-			require(!rounded->isChecked() && unset->isHidden(), "Not set does not show the default profile's value");
-			saveBill(window);
+			require(!check->isChecked() && unset->isHidden(), "Not set does not show the default profile's value (off)");
+			saveVpv(dlg);
 		}
-		const QByteArray saved = readText(path);
-		require(saved.count("rounded_corners") == 1 && saved.contains("rounded_corners: false"),
-			("Not set did not remove the named profile's key: " + saved).constData());
+		require(!readText(vpv).contains("intent_display"), ("Not set did not remove the named profile's key: " + readText(vpv)).constData());
+		require(readBytes(path) == hostBefore, "the VP-V save changed VideoProcessor.cfg");
 	}
 }
 

@@ -276,7 +276,6 @@ dejudderHoldHysteresis=2
 dejudderBlockTaper=0
 dejudderTaperSad=0
 ditherGrainToleranceScale=3
-ditherVectorsOwn=0
 fboFloat32=-1
 preserveExtendedRange=1
 extendedRangeMoreCases=1

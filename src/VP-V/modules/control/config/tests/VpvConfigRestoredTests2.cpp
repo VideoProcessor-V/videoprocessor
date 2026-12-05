@@ -1826,6 +1826,8 @@ namespace
 			{ "vpv-global:retirement_b", "the owner's Approve / Keep record of retirement group B (vpv.retirement.decision_B)" },
 			{ "vpv-global:retirement_c", "the owner's Approve / Keep record of retirement group C (vpv.retirement.decision_C)" },
 			{ "vpv-global:retirement_d", "the owner's Approve / Keep record of retirement group D (vpv.retirement.decision_D)" },
+			{ "vpv-profile:dither_vectors", "D11 owner 12-05: retired values migrate; no choice left" },
+			{ "vpv-profile:interpolation_grain", "D11 owner 12-05: retired values migrate; no choice left" },
 			{ "vpv-global:pipeline_original_pathway", "the pathway: vpv.pathway (a choice, not a key-named control)" },
 		};
 		return allowList;

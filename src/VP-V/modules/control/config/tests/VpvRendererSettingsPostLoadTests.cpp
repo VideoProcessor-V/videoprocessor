@@ -10,6 +10,8 @@
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/host/MainSchemaHooks.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
@@ -792,6 +794,58 @@ namespace VideoProcessorTest
 				L"D11 negative control: an invalid interpolation_grain value is still a validation fault");
 			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "dither_vectors", "foo") == Verdict::Invalid,
 				L"D11 negative control: an invalid dither_vectors value is still a validation fault");
+		}
+
+		// P-CONFIG D11 runtime notice: parsing a file that still holds a removed value raises exactly ONE visible notice per
+		// key per session (RetiredChoice, shown through the FallbackCatalog entry "retired setting value"); re-parsing the
+		// same profile adds none. Negative controls: the default values and an invalid value raise no notice, and the
+		// invalid value is still a validation fault.
+		TEST_METHOD(D11RetiredValuesRaiseOneVisibleNoticePerKeyPerSession)
+		{
+			RetiredChoice::ResetSessionForTests();
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11: the session starts with no notice");
+			Assert::IsTrue(!!RetiredChoice::Find("interpolation_grain", "blend"), L"D11: blend is a retired interpolation_grain value");
+			Assert::IsTrue(!!RetiredChoice::Find("dither_vectors", "own"), L"D11: own is a retired dither_vectors value");
+			Assert::IsFalse(!!RetiredChoice::Find("interpolation_grain", "preserve"), L"D11 negative control: the default is not retired");
+			Assert::IsFalse(!!RetiredChoice::Find("interpolation_grain", "foo"), L"D11 negative control: an invalid value is not retired");
+			auto parse = [](const std::string& body)
+			{
+				VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_d11_notice", ".cfg"));
+				{
+					std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"D11: failed to write the fixture");
+					out << "[vprenderer.Cinema]\n" << body;
+				}
+				ConfigFile config;
+				Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"D11: the fixture loads");
+				VpvRenderer::Fields fields;
+				VpvRendererSettings::ReadProfile(config, "vprenderer.cinema", "Cinema", false, fields);
+			};
+			parse("interpolation_grain: preserve\ndither_vectors: auto\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11 negative control: the defaults raise a notice");
+			parse("interpolation_grain: foo\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11 negative control: an invalid value raises a retired-value notice");
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "interpolation_grain", "foo") ==
+				RendererProfileConfig::ProfileSchemaHooks::Verdict::Invalid, L"D11 negative control: foo is still a validation fault");
+			parse("interpolation_grain: blend\ndither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 2, L"D11: one notice per retired key");
+			const std::string text = RetiredChoice::SessionText();
+			Assert::IsTrue(text.find("interpolation_grain") != std::string::npos && text.find("dither_vectors") != std::string::npos,
+				L"D11: the session notice names both keys");
+			parse("interpolation_grain: blend\ndither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 2, L"D11: re-parsing the same profile raised a second notice");
+			Assert::IsTrue(RetiredChoice::SessionText() == text, L"D11: re-parsing changed the session notice");
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"),
+				L"D11: a second report of the same key in the session was not refused");
+			const FallbackCatalog::Decision shown = FallbackCatalog::RetiredSettingValues(text);
+			Assert::IsTrue(shown.engaged && shown.id == "retired setting value" && shown.reason.find("interpolation_grain") != std::string::npos,
+				L"D11: the notice is not the visible \"retired setting value\" entry naming the key");
+			Assert::IsFalse(FallbackCatalog::RetiredSettingValues(std::string()).engaged,
+				L"D11 negative control: no retired value, no visible entry");
+			const std::vector<std::string> ids = FallbackCatalog::AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string("retired setting value")) != ids.end(),
+				L"D11: \"retired setting value\" is not in FallbackCatalog::AllIds");
+			RetiredChoice::ResetSessionForTests();
 		}
 	};
 }
