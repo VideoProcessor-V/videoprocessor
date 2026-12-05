@@ -271,7 +271,7 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 - C5 (`DebugLog::Log`): Bill's `if (!sink && !GetLoggingEnabled()...)` is verbatim; a tagged `if (!vpvObserver)` before it keeps the crash-log observer fed with logging off.
 - C6, C7 (`TemporalRenderer.h` ProcessSource cache and held branch): Bill's conditions are verbatim; a tagged line before each invalidates an entry recorded with a different history colour (Bill's miss path then reprocesses).
 - C8 (`TemporalRenderer::Render`): Bill's Render is verbatim; only the `historyColorOverride` member is added. VP-V callers use `Vpv::TemporalHistoryColor::RenderWithHistoryColor`, which scopes the override around Bill's Render.
-- C9 (cosmetic): the unmarked blank line after `SetPostStallResetTelemetrySuppressedUntil` removed; `Directory.Build.targets` adds a tagged `VpvBuildTargets` property and a tagged Import that uses it.
+- C9 (cosmetic): the unmarked blank line after `SetPostStallResetTelemetrySuppressedUntil` removed; `Directory.Build.targets` has one tagged `<Import>` of Vpv.Directory.Build.targets, without a Condition (the file always exists; a missing file must fail visibly).
 - Removed from docs/audit/bill-line-edits.json (10 rows): DebugLog.h sink gate, nativeRgbUpload first and last lines, the Begin first line, the `presentEveryVsync,...Mixing());` line, the two PrefillTargetLocked lines, and three TemporalRenderer.h lines. Six rows remain.
 
 ## Open (not yet a row)

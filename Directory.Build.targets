@@ -8,6 +8,5 @@
           Condition="'$(Configuration)' == 'Release' and '$(Platform)' == 'x64' and ('$(ConfigurationType)' == 'Application' or '$(ConfigurationType)' == 'DynamicLibrary')">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\record_runtime_requirement.ps1&quot; -BinaryPath &quot;$(TargetPath)&quot; -ToolsetVersion &quot;$(VCToolsVersion)&quot;" />
   </Target>
-  <PropertyGroup><VpvBuildTargets>$(MSBuildThisFileDirectory)src\VP-V\build\Vpv.Directory.Build.targets</VpvBuildTargets></PropertyGroup> <!-- VPV-HOOK -->
-  <Import Project="$(VpvBuildTargets)" Condition="Exists('$(VpvBuildTargets)')" /> <!-- VPV-HOOK -->
+  <Import Project="$(MSBuildThisFileDirectory)src\VP-V\build\Vpv.Directory.Build.targets" /> <!-- VPV-HOOK -->
 </Project>
