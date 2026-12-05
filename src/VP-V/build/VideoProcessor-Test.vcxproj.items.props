@@ -1978,6 +1978,10 @@
   </ItemGroup>
   <!-- Wave P2 (REP-01): compiled TD v2 implementation units -->
   <ItemGroup>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\quality_pattern\FrameRoleDetector.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\temporal_detail\v2\TdV2FrameRole.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
