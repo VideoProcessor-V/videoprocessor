@@ -1,0 +1,586 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// P-TD red tests, kind (a): BEHAVIOURAL tests that use only APIs present at c9a7edae8
+// (contract: D:\codex\vp-handover\p3-audit\ptd-spec.md; "DECISIONS 12-05", C8b and API CONTRACT override earlier text).
+// Each test must build at baseline and FAIL there for the defect it targets; its controls pass at baseline.
+//   C1  Pass-4 smooth-guard scratch aliases the DPB Kalman reference at K = 1 (WARP; K = 2 control).
+//   C8  No carry / anchor / bank writes without an upstream split (CPU + WARP; split control).
+//   C8b No split -> fine (H) band untouched, i.e. exactly the per-frame L+M-only result (CPU + WARP; split control).
+//   C6  Layer-4 add-back law in quadrature: decorrelated grain retention >= 0.98 (CPU + WARP parity).
+//   C7  Smooth Layer-4 guard must not dilute an isolated violating cell; ring monotone; seam bound; ring visibility.
+// Kind (b) (new API names) lives in TdV2PtdContractTests.cpp and builds only after blue lands.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+#include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/log.h>
+
+#include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2BlendMath.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+#include <VP-V/tests/support/GrainVisibilityMeasure.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests
+{
+namespace TdV2PtdRedNs
+{
+	using namespace TdV2;
+	using namespace TdV2::Gpu;
+
+	constexpr double kPi = 3.14159265358979323846;
+	// Existing derived CPU/GPU parity bound of the TD v2 luma path: 1e-3 of a 10-bit code (plan s3.2 TD-S5;
+	// TdV2GpuWarpTests.cpp kGpuCpuParityTol). RealTime compact bands use it on the RMSE (TdV2GpuWarpTests H7a, PROD-9.3).
+	constexpr double kGpuCpuParityTol = 1e-3;
+	// Zero-copy ProcessFrameGpu vs CPU-upload ProcessFrame wrapper on the SAME GPU engine code (TdV2GpuWarpTests test 8).
+	constexpr double kZeroCopyWrapperTol = 1e-4;
+	// The guard's own retention law (TdGuardPort::kMinVarianceRetention = 0.98^2: refs/111 s7.3 RMS within 2 %).
+	constexpr double kRetentionStd = 0.98;
+	// Production U2 fine split: H = clean - G(kSigmaFine = 1.0 px) clean (TdV2ReferenceEngine.h ThreeBandPlanes).
+	// The test re-implements that stated cut-off independently (separable Gaussian, clamped edges).
+	constexpr double kTestFineCutSigma = 1.0;
+
+	static std::wstring W(const std::string& s)
+	{
+		return std::wstring(s.begin(), s.end());
+	}
+
+	static std::wstring Fmt(const char* fmt, double a = 0.0, double b = 0.0, double c = 0.0, double d = 0.0)
+	{
+		char buf[512];
+		std::snprintf(buf, sizeof(buf), fmt, a, b, c, d);
+		Logger::WriteMessage(buf);
+		return W(buf);
+	}
+
+	// ---- Deterministic D3D11 WARP context (zero silent skips) ----
+	struct WarpCtx
+	{
+		pl_log log = nullptr;
+		pl_d3d11 d3d11 = nullptr;
+		pl_gpu gpu = nullptr;
+		pl_dispatch dispatch = nullptr;
+
+		WarpCtx()
+		{
+			pl_log_params lp = pl_log_default_params;
+			lp.log_level = PL_LOG_ERR;
+			log = pl_log_create(PL_API_VER, &lp);
+			Assert::IsNotNull(log, L"pl_log_create failed");
+			pl_d3d11_params dp = pl_d3d11_default_params;
+			dp.force_software = true;
+			dp.allow_software = true;
+			d3d11 = pl_d3d11_create(log, &dp);
+			Assert::IsNotNull(d3d11, L"WARP pl_d3d11_create failed");
+			gpu = d3d11->gpu;
+			Assert::IsNotNull(gpu, L"WARP gpu null");
+			dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+		}
+
+		~WarpCtx()
+		{
+			if (dispatch != nullptr)
+				pl_dispatch_destroy(&dispatch);
+			if (d3d11 != nullptr)
+				pl_d3d11_destroy(&d3d11);
+			if (log != nullptr)
+				pl_log_destroy(&log);
+		}
+
+		WarpCtx(const WarpCtx&) = delete;
+		WarpCtx& operator=(const WarpCtx&) = delete;
+	};
+
+	struct GpuEng
+	{
+		pl_gpu gpu = nullptr;
+		TdV2GpuEngine engine;
+
+		GpuEng(pl_gpu g, const Config& cfg)
+			: gpu(g), engine(cfg)
+		{
+		}
+
+		~GpuEng()
+		{
+			engine.Release(gpu);
+		}
+
+		GpuEng(const GpuEng&) = delete;
+		GpuEng& operator=(const GpuEng&) = delete;
+	};
+
+	struct OwnedTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+
+		explicit OwnedTex(pl_gpu g)
+			: gpu(g)
+		{
+		}
+
+		~OwnedTex()
+		{
+			if (gpu != nullptr && tex != nullptr)
+				pl_tex_destroy(gpu, &tex);
+		}
+
+		OwnedTex(const OwnedTex&) = delete;
+		OwnedTex& operator=(const OwnedTex&) = delete;
+	};
+
+	// ---- Fixtures ----
+	static double TexturedSample(double x, double y)
+	{
+		const double base = 460.0 + 85.0 * std::sin(2.0 * kPi * x / 67.0 + 0.3) * std::cos(2.0 * kPi * y / 59.0 - 0.2);
+		const double mid = 24.0 * std::sin(2.0 * kPi * (x / 11.0 + y / 15.0) + 0.7);
+		const double fine = 15.0 * std::sin(2.0 * kPi * (x / 4.3 + y / 6.7) + 0.4);
+		return base + mid + fine;
+	}
+
+	static TdV2Plane TexturedScene(int w, int h, double scale)
+	{
+		TdV2Plane p(w, h, 0.0);
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+				p.at(x, y) = scale * TexturedSample(static_cast<double>(x), static_cast<double>(y));
+		}
+		return p;
+	}
+
+	// A smooth wall: no fine-band texture, so the fine band of the fixture is its grain alone.
+	static TdV2Plane SmoothScene(int w, int h, double scale)
+	{
+		TdV2Plane p(w, h, 0.0);
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+				p.at(x, y) = scale * (420.0 + 0.4 * static_cast<double>(x) + 0.3 * static_cast<double>(y));
+		}
+		return p;
+	}
+
+	// Known synthetic grain field: Gaussian, white (delta correlation kernel), exact sample RMS sigma.
+	static TdV2Plane WhiteGrain(int w, int h, double sigma, uint32_t seed)
+	{
+		TdV2Plane g(w, h, 0.0);
+		std::mt19937 rng(seed);
+		std::normal_distribution<double> nd(0.0, 1.0);
+		for (double& v : g.v)
+			v = nd(rng);
+		double mean = 0.0;
+		for (double v : g.v)
+			mean += v;
+		mean /= static_cast<double>(g.v.size());
+		double sq = 0.0;
+		for (double& v : g.v)
+		{
+			v -= mean;
+			sq += v * v;
+		}
+		const double s = std::sqrt(sq / static_cast<double>(g.v.size()));
+		for (double& v : g.v)
+			v *= sigma / s;
+		return g;
+	}
+
+	static TdV2Plane Add(const TdV2Plane& a, const TdV2Plane& b, double kb = 1.0)
+	{
+		TdV2Plane o = a;
+		for (size_t i = 0; i < o.v.size(); ++i)
+			o.v[i] += kb * b.v[i];
+		return o;
+	}
+
+	static TdV2Plane Sub(const TdV2Plane& a, const TdV2Plane& b)
+	{
+		return Add(a, b, -1.0);
+	}
+
+	static double MaxAbsDiff(const TdV2Plane& a, const TdV2Plane& b)
+	{
+		if (a.w != b.w || a.h != b.h)
+			return std::numeric_limits<double>::infinity();
+		double m = 0.0;
+		for (size_t i = 0; i < a.v.size(); ++i)
+		{
+			const double d = std::fabs(a.v[i] - b.v[i]);
+			if (!std::isfinite(d))
+				return std::numeric_limits<double>::infinity();
+			m = (std::max)(m, d);
+		}
+		return m;
+	}
+
+	static double Rmse(const TdV2Plane& a, const TdV2Plane& b)
+	{
+		if (a.w != b.w || a.h != b.h)
+			return std::numeric_limits<double>::infinity();
+		double s = 0.0;
+		for (size_t i = 0; i < a.v.size(); ++i)
+			s += (a.v[i] - b.v[i]) * (a.v[i] - b.v[i]);
+		return std::sqrt(s / static_cast<double>(a.v.size()));
+	}
+
+	// Independent test-side fine band: x - G(sigma) x, separable Gaussian radius ceil(4 sigma), clamped edges.
+	static TdV2Plane TestHighPass(const TdV2Plane& p, double sigma)
+	{
+		const int r = (std::max)(1, static_cast<int>(std::ceil(4.0 * sigma)));
+		std::vector<double> k(static_cast<size_t>(2 * r + 1));
+		double sum = 0.0;
+		for (int i = -r; i <= r; ++i)
+		{
+			k[static_cast<size_t>(i + r)] = std::exp(-0.5 * i * i / (sigma * sigma));
+			sum += k[static_cast<size_t>(i + r)];
+		}
+		for (double& v : k)
+			v /= sum;
+		TdV2Plane t(p.w, p.h, 0.0);
+		TdV2Plane o(p.w, p.h, 0.0);
+		for (int y = 0; y < p.h; ++y)
+		{
+			for (int x = 0; x < p.w; ++x)
+			{
+				double acc = 0.0;
+				for (int i = -r; i <= r; ++i)
+					acc += k[static_cast<size_t>(i + r)] * p.at((std::max)(0, (std::min)(p.w - 1, x + i)), y);
+				t.at(x, y) = acc;
+			}
+		}
+		for (int y = 0; y < p.h; ++y)
+		{
+			for (int x = 0; x < p.w; ++x)
+			{
+				double acc = 0.0;
+				for (int i = -r; i <= r; ++i)
+					acc += k[static_cast<size_t>(i + r)] * t.at(x, (std::max)(0, (std::min)(p.h - 1, y + i)));
+				o.at(x, y) = p.at(x, y) - acc;
+			}
+		}
+		return o;
+	}
+
+	static double CellMeanSquare(const TdV2Plane& p, int cx, int cy, int cellPx)
+	{
+		double s = 0.0;
+		size_t n = 0;
+		for (int y = cy * cellPx; y < (std::min)(p.h, (cy + 1) * cellPx); ++y)
+		{
+			for (int x = cx * cellPx; x < (std::min)(p.w, (cx + 1) * cellPx); ++x)
+			{
+				s += p.at(x, y) * p.at(x, y);
+				++n;
+			}
+		}
+		return n > 0 ? s / static_cast<double>(n) : 0.0;
+	}
+
+	// Measurement bias of the independent test band vs the production band on the fixture grain:
+	// d_meas = |1 - std(H_test(G)) / std(H_prod(G))| (H_prod = production DecomposeActiveBands(G).H).
+	static double MeasureBandBias(const TdV2Plane& grain)
+	{
+		const ThreeBandPlanes prod = DecomposeActiveBands(grain, ActiveRect::Full(grain.w, grain.h), nullptr);
+		const TdV2Plane test = TestHighPass(grain, kTestFineCutSigma);
+		double ep = 0.0;
+		double et = 0.0;
+		for (size_t i = 0; i < grain.v.size(); ++i)
+		{
+			ep += prod.H.v[i] * prod.H.v[i];
+			et += test.v[i] * test.v[i];
+		}
+		return std::fabs(1.0 - std::sqrt(et / ep));
+	}
+
+	// The spec's literal measurement bias |1 - std(H(H(G))) / std(H(G))| (logged only; see report question).
+	static double SpecIdempotenceBias(const TdV2Plane& grain)
+	{
+		const TdV2Plane h1 = TestHighPass(grain, kTestFineCutSigma);
+		const TdV2Plane h2 = TestHighPass(h1, kTestFineCutSigma);
+		double e1 = 0.0;
+		double e2 = 0.0;
+		for (size_t i = 0; i < h1.v.size(); ++i)
+		{
+			e1 += h1.v[i] * h1.v[i];
+			e2 += h2.v[i] * h2.v[i];
+		}
+		return std::fabs(1.0 - std::sqrt(e2 / e1));
+	}
+
+	// Per-cell Layer-4 retention as the guard defines it: the add-back (outputY - candOut) is already a fine-band
+	// operand f * (inH - outH), so it is NOT re-filtered: restoredH = H_test(candOut) + (outputY - candOut).
+	// rho_cell = sqrt(E_cell[restoredH^2] / E_cell[H_test(receivedY)^2]).
+	struct RetentionField
+	{
+		std::vector<double> rho;
+		std::vector<double> rhoNoGuard;
+	};
+
+	static RetentionField MeasureRetention(const TdV2Plane& receivedY, const TdV2Plane& candOut, const TdV2Plane& outputY,
+	                                       int cellsW, int cellsH, int cellPx)
+	{
+		const TdV2Plane hIn = TestHighPass(receivedY, kTestFineCutSigma);
+		const TdV2Plane hCand = TestHighPass(candOut, kTestFineCutSigma);
+		const TdV2Plane restored = Add(hCand, Sub(outputY, candOut));
+		RetentionField rf;
+		rf.rho.assign(static_cast<size_t>(cellsW * cellsH), 0.0);
+		rf.rhoNoGuard.assign(static_cast<size_t>(cellsW * cellsH), 0.0);
+		for (int cy = 0; cy < cellsH; ++cy)
+		{
+			for (int cx = 0; cx < cellsW; ++cx)
+			{
+				const double ein = CellMeanSquare(hIn, cx, cy, cellPx);
+				const size_t ci = static_cast<size_t>(cy) * cellsW + cx;
+				rf.rho[ci] = std::sqrt(CellMeanSquare(restored, cx, cy, cellPx) / ein);
+				rf.rhoNoGuard[ci] = std::sqrt(CellMeanSquare(hCand, cx, cy, cellPx) / ein);
+			}
+		}
+		return rf;
+	}
+
+	static GpuProcessResult RunGpu(WarpCtx& ctx, GpuEng& eng, const FrameProcessInput& in, StandInRegistry* si)
+	{
+		GpuProcessResult r = eng.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in, nullptr, si);
+		Assert::IsTrue(r.succeeded, W("GPU ProcessFrame failed: " + r.lastError).c_str());
+		return r;
+	}
+
+	// =====================================================================================
+	// C6 / C7 decorrelated-grain fixture (split mode, so C8b does not apply):
+	//   receivedY = cleanY = S + G (all grain leaked into the "clean" plane, ownGrain = 0),
+	//   retainedGrainVar reports that leaked grain (white-noise variance, generous so the guard target is the input's
+	//   own fine energy T = min(inFineE, leakedFineE) = inFineE), and the peak references carry INDEPENDENT grain
+	//   (G_prev, G_next): TD fuses them, so its fine band carries foreign, decorrelated grain.
+	// =====================================================================================
+	struct DecorrelatedFixture
+	{
+		int w = 0;
+		int h = 0;
+		int cellPx = kCanonicalBlockPx;
+		int cellsW = 0;
+		int cellsH = 0;
+		TdV2Plane scene;
+		TdV2Plane grain;
+		TdV2Plane receivedY;
+		TdV2Plane prevRef;
+		TdV2Plane nextRef;
+		CellMotionField still;
+		std::vector<double> retainedGrainVar;
+	};
+
+	static DecorrelatedFixture MakeDecorrelatedFixture(int cellsW, int cellsH, double sigma, int sourceBits, uint32_t seed)
+	{
+		DecorrelatedFixture f;
+		f.cellsW = cellsW;
+		f.cellsH = cellsH;
+		f.w = cellsW * f.cellPx;
+		f.h = cellsH * f.cellPx;
+		f.scene = SmoothScene(f.w, f.h, DepthScale(sourceBits));
+		f.grain = WhiteGrain(f.w, f.h, sigma, seed);
+		f.receivedY = Add(f.scene, f.grain);
+		// Better-coded peaks: their independent grain is 0.6 of the current RMS, so TD trusts them and its fused fine band
+		// carries mostly FOREIGN grain (decorrelated from inH) at well below the input's energy.
+		f.prevRef = Add(f.scene, WhiteGrain(f.w, f.h, 0.6 * sigma, seed + 101u));
+		f.nextRef = Add(f.scene, WhiteGrain(f.w, f.h, 0.6 * sigma, seed + 202u));
+		f.still = CellMotionField::Uniform(cellsW, cellsH, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+		// Leaked grain report: twice the true white variance, so T = min(inFineE, 2 sigma^2 * gainFine) = inFineE.
+		f.retainedGrainVar.assign(static_cast<size_t>(cellsW * cellsH), 2.0 * sigma * sigma);
+		return f;
+	}
+
+	static FrameProcessInput MakeDecorrelatedInput(const DecorrelatedFixture& f, int sourceBits)
+	{
+		FrameProcessInput in;
+		in.seq = 1;
+		in.receivedY = f.receivedY;
+		in.hasCleanSplit = true;
+		in.cleanY = f.receivedY;
+		in.retainedGrainVar = f.retainedGrainVar;
+		in.activeRect = ActiveRect::Full(f.w, f.h);
+		in.hasStepPrior = true;
+		in.estimatedStepDelta = 24.0 * DepthScale(sourceBits);
+		in.deadZonePhi = kDeadZonePhiInter;
+		in.zeroCoeffFraction = 0.35;
+		in.prevPeak.cleanPlane = &f.prevRef;
+		in.prevPeak.motion = &f.still;
+		in.nextPeak.cleanPlane = &f.nextRef;
+		in.nextPeak.motion = &f.still;
+		return in;
+	}
+
+	static Config DecorrelatedConfig(int sourceBits, bool smoothGuard)
+	{
+		Config cfg = MakePreset(Preset::Reference, Mode::On);
+		cfg.enableLongAnchor = false;
+		cfg.enableCarryForward = false;
+		cfg.enableA2eEmpiricalPrior = false;
+		cfg.sourceBits = sourceBits;
+		cfg.enableSmoothLayer4Guard = smoothGuard;
+		// A2 skips the Layer-2/3 leak budget, so the blend really removes the leaked grain and Layer 4 must restore it
+		// (precedent: TdV2ReferenceEngineTests HonestFourLayer sub-case C "force blend so Layer-4 guard genuinely fires").
+		cfg.estimator = VarianceEstimator::A2_RoundingCells;
+		return cfg;
+	}
+
+	TEST_CLASS(TdV2PtdRedTests)
+	{
+	public:
+		// =========================================================================
+		// C1: K = 1 (anchoredCarryRefIdx == 0), RealTime compact FP32 bands, zero-copy (no tdDeltaTex), smooth guard ON,
+		// DPB bank v2 + Kalman + anchored carry: the Kalman update must read the anchor's bands, not P4's scratch.
+		// RED at c9a7edae8: P4 writes (candOut, fineDiff) into refBandsMH[0], which the Kalman pass then reads.
+		// Control: K = 2 (anchor at idx 1) is green at baseline.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd_C1_KalmanBankAtK1NotAliasedByPass4SmoothScratchZeroCopyWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd_C1_KalmanBankAtK1NotAliasedByPass4SmoothScratchZeroCopyWarp)
+		{
+			WarpCtx ctx;
+			const int w = 64;
+			const int h = 64;
+			const int cw = w / kCanonicalBlockPx;
+			const int ch = h / kCanonicalBlockPx;
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			Assert::IsNotNull(fmtR32, L"R32F unsupported on WARP");
+
+			const TdV2Plane master = TexturedScene(w, h, 1.0);
+			const CellMotionField still = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			// Frames: 0 confirmed peak (seed bank), 1 valley, 2 confirmed peak (Kalman update), 3 valley (bank-fed output).
+			TdV2Plane frames[4];
+			frames[0] = Add(master, WhiteGrain(w, h, 0.6, 9100u));
+			frames[1] = Add(master, WhiteGrain(w, h, 8.0, 9101u));
+			frames[2] = Add(master, WhiteGrain(w, h, 1.5, 9102u));
+			frames[3] = Add(master, WhiteGrain(w, h, 8.0, 9103u));
+			const TdV2Plane peakRef = Add(master, WhiteGrain(w, h, 0.6, 9104u));
+
+			Config cfg = MakePreset(Preset::RealTime, Mode::On);
+			cfg.enableLongAnchor = false;
+			cfg.enableCarryForward = false;
+			cfg.enableA2eEmpiricalPrior = false;
+			cfg.enableNorm16RealTimeBands = false;
+			cfg.enableSmoothLayer4Guard = true;
+			cfg.enableAnchoredCarry = true;
+			cfg.enableDpbDetailBankV2 = true;
+			cfg.enableDpbKalmanAccum = true;
+			Assert::IsTrue(cfg.enableSmoothLayer4Guard && !cfg.realTimeLmOnly, L"C1 engagement: smooth Layer-4 guard path");
+
+			for (int refK : { 2, 1 })
+			{
+				TdV2ReferenceEngine cpu(cfg);
+				GpuEng zc(ctx.gpu, cfg);
+				GpuEng wrap(ctx.gpu, cfg);
+				OwnedTex recTex(ctx.gpu);
+				OwnedTex peakTex(ctx.gpu);
+				OwnedTex outY(ctx.gpu);
+				OwnedTex outClean(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, recTex.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, peakTex.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outY.tex, w, h, fmtR32, true, true, true, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outClean.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, peakTex.tex, peakRef));
+
+				for (int t = 0; t < 4; ++t)
+				{
+					const bool peak = (t == 0 || t == 2);
+					const bool withPrev = (refK == 2 && t == 2);
+					FrameProcessInput in;
+					in.seq = static_cast<uint64_t>(40 + t);
+					in.receivedY = frames[t];
+					in.hasCleanSplit = true;
+					in.cleanY = frames[t];
+					in.activeRect = full;
+					in.hasStepPrior = true;
+					in.estimatedStepDelta = 24.0;
+					in.deadZonePhi = kDeadZonePhiInter;
+					in.zeroCoeffFraction = 0.35;
+					in.isConfirmedPeak = peak;
+					in.hasAnchorComposedMotion = true;
+					in.anchorComposedMotion = still;
+					if (withPrev)
+						in.prevPeak = { &peakRef, &still, false };
+
+					const FrameProcessResult cr = cpu.ProcessFrame(in, nullptr);
+					const GpuProcessResult wr = RunGpu(ctx, wrap, in, nullptr);
+
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, recTex.tex, frames[t]));
+					GpuFrameInput zi;
+					zi.seq = in.seq;
+					zi.w = w;
+					zi.h = h;
+					zi.receivedYTex = recTex.tex;
+					zi.cleanYTex = recTex.tex;
+					zi.hasCleanSplit = true;
+					zi.activeRect = full;
+					zi.hasStepPrior = true;
+					zi.estimatedStepDelta = 24.0;
+					zi.deadZonePhi = kDeadZonePhiInter;
+					zi.zeroCoeffFraction = 0.35;
+					zi.isConfirmedPeak = peak;
+					zi.hasAnchorComposedMotion = true;
+					zi.anchorComposedMotion = still;
+					if (withPrev)
+						zi.prevPeak = { peakTex.tex, &still, false };
+					GpuFrameOutput zo;
+					zo.outputYTex = outY.tex;
+					zo.outputCleanTex = outClean.tex;
+					zo.tdDeltaTex = nullptr; // zero-copy RealTime: P4 smooth scratch comes from the compact arena
+					zo.readbackCellDiagnostics = true;
+					Assert::IsTrue(zc.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, zi, zo, nullptr, nullptr),
+						W("C1 ProcessFrameGpu failed: " + zo.lastError).c_str());
+					TdV2Plane zoY;
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, outY.tex, w, h, zoY));
+
+					if (t == 2)
+					{
+						// Engagement (fail closed): anchored carry is the last ref -> anchoredCarryRefIdx == activeRefCount - 1.
+						Assert::IsTrue(zo.anchoredCarryUsed && cr.anchoredCarryUsed, L"C1: anchored carry must serve on the Kalman frame");
+						Assert::AreEqual(static_cast<size_t>(refK), zo.activeRefCount,
+							Fmt("C1: Kalman frame must fuse K = %.0f refs (anchor idx = K - 1)", refK).c_str());
+						Assert::IsTrue(zo.dpbKalmanUpdatedCells > 0, L"C1: the GPU Kalman bank update must run");
+						Assert::IsTrue(cr.dpbKalmanUpdatedCells > 0, L"C1: the CPU Kalman bank update must run");
+					}
+					if (t == 3)
+					{
+						Assert::IsTrue(zo.anchoredCarryUsed && cr.anchoredCarryUsed, L"C1: frame 3 must be fed by the bank");
+						const double zcVsWrap = MaxAbsDiff(zoY, wr.outputY);
+						const double zcVsCpu = Rmse(zoY, cr.outputY);
+						const double wrapVsCpu = Rmse(wr.outputY, cr.outputY);
+						const double bankEffect = Rmse(cr.outputY, frames[3]);
+						Fmt("C1 K=%.0f frame 3: |zc - wrapper| %.6f, RMSE zc-CPU %.6f, RMSE wrapper-CPU %.6f", refK, zcVsWrap, zcVsCpu, wrapVsCpu);
+						Assert::IsTrue(bankEffect > 1.0, Fmt("C1 non-vacuity: bank-fed repair only %.4f codes", bankEffect).c_str());
+						// Control oracle: the wrapper path (no aliasing: its own outDeltaTex_) matches the CPU oracle.
+						Assert::IsTrue(wrapVsCpu <= kGpuCpuParityTol, Fmt("C1 K=%.0f: wrapper vs CPU RMSE %.6f", refK, wrapVsCpu).c_str());
+						Assert::IsTrue(zcVsCpu <= kGpuCpuParityTol,
+							Fmt("C1 K=%.0f: zero-copy bank-fed output vs CPU oracle RMSE %.6f > %.6f (Kalman read P4 scratch)",
+								refK, zcVsCpu, kGpuCpuParityTol).c_str());
+						Assert::IsTrue(zcVsWrap <= kZeroCopyWrapperTol,
+							Fmt("C1 K=%.0f: zero-copy vs wrapper %.6f > %.6f", refK, zcVsWrap, kZeroCopyWrapperTol).c_str());
+					}
+				}
+			}
+		}
+	};
+}
+}
