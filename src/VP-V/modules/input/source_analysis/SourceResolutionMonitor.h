@@ -372,6 +372,9 @@ namespace SourceResolutionMonitor
 		// takes effect again when the Original pathway is left. Status line: "Source identity: off (Original pathway)".
 		void SetOriginalPathway(bool on);
 		bool OriginalPathway() const { return originalPathway.load(std::memory_order_acquire); }
+		// SR-9: the chain (source-ID) estimator is switched on (the env-only VP_SOURCE_ID_CONSENSUS chain or SetChainEnabled) AND the
+		// effective mode is not Off. The Original pathway forces Off, so it is false there: no estimator work, no frame feed.
+		bool SourceIdEstimatorRunning() const { return chainEnabled.load(std::memory_order_acquire) && GetSourceIdMode() != SourceIdMode::Off; }
 		void SetSourceIdConsensus(bool on) { SetSourceIdMode(on ? SourceIdMode::On : SourceIdMode::Off); }
 		// True only in On: the consensus decides. (Shadow computes it but does not decide.)
 		bool SourceIdConsensus() const { return GetSourceIdMode() == SourceIdMode::On; }

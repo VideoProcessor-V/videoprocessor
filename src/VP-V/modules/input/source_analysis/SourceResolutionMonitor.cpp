@@ -1603,7 +1603,7 @@ if (tile < int(tiles) && g.y < ts) {
 			std::lock_guard<std::mutex> lock(mutex);
 			snapshot.notRead = shown;
 		}
-		if (luma && chainEnabled.load(std::memory_order_acquire))
+		if (luma && chainEnabled.load(std::memory_order_acquire) && !originalPathway.load(std::memory_order_acquire))   // SR-9: Original feeds no estimator
 		{
 			// The frame's source time and active rectangle for the chain estimator (a short leaf lock, nothing else).
 			const float ax0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));

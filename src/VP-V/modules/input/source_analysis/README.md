@@ -246,7 +246,7 @@ Code defaults of the history CSV that are not config keys (each fixed in code):
 | Name | Purpose | Default | Scope (test/debug/runtime) |
 |---|---|---|---|
 | history CSV | `source-resolution <stamp>[-NNN].csv` beside vp.log (the replay input) | on when the log folder is set | debug |
-| `VP_SOURCE_ID_CONSENSUS` / `VP_SOURCE_ID_EVIDENCE` | read once by the Monitor constructor: `shadow` / `on` sets `source_id_consensus` and switches the chain estimator on; `off`, `log`, `log+lines`, `log+lines+frames` for the evidence log (see identity/chain/README.md) | unset | test / debug |
+| `VP_SOURCE_ID_CONSENSUS` / `VP_SOURCE_ID_EVIDENCE` | read once by the Monitor constructor: `shadow` / `on` sets `source_id_consensus` and switches the chain estimator on; `off`, `log`, `log+lines`, `log+lines+frames` for the evidence log (see identity/chain/README.md) | unset | test / debug; dormant, env-only: no setting reaches it, and the Original pathway stops the estimator (`SourceIdEstimatorRunning()` is false there) |
 
 ## Status lines (history CSV)
 
