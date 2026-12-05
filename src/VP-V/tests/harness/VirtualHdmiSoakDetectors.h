@@ -5,13 +5,18 @@
 // soak-shader: the soak detectors shared by BOTH soak harnesses (VirtualHdmiSoakCommon.h for the exhaustive
 // suite and VirtualHdmiSoakTests.cpp), so no weaker copy survives in either: the render-thread shader-compile
 // counter windows (VpvCalls::GetShaderCompileStats) and the libplacebo error scan. Header-only, no test framework.
+// SW-HARNESS item 4 (audit S07 S11): the leg log parser too (ScanLegLog): both suites parse a leg's log through it,
+// so the old suite gets the exhaustive suite's fail-closed tokens (compute-once DUPLICATE, gpu UNATTRIBUTED lines,
+// ignored/rejected configuration) instead of its own weaker copy.
 
 #include <IRenderer.h>
 #include <VP-V/abi/VpvHostCalls.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace SoakCommon
 {
@@ -46,7 +51,9 @@ namespace SoakCommon
 
 	inline ShaderCompileSample SampleShaderCompiles(IVideoRenderer* extension)
 	{
-		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats, extension);
+		// VpvCalls::GetShaderCompileStats is a function template: its address names no single function, so the counter
+		// types are given here (a template's address is a non-deduced context, C2672 without them).
+		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats<long long, long long, long long>, extension);
 	}
 
 	// The renderer itself (not the harness's send count) has reached `targetSeq`: presented, or GPU-completed
@@ -201,4 +208,206 @@ namespace SoakCommon
 			return true;
 		}
 	};
+
+	// -------------------------------------------------------------------------
+	// SW-HARNESS item 4: the one leg log parser of both soak suites
+	// -------------------------------------------------------------------------
+	struct ExactLogTokenCounts
+	{
+		int slotReleaseExactOrderErrors = 0;   // "slot-release exact-order errors"
+		int orderError = 0;                    // "order_error"
+		int fillDeclined = 0;                  // "fill_declined"
+		int computeOnceDuplicate = 0;          // "Compute-once DUPLICATE"
+		int computeOnceGpuUnattributed = 0;    // "Compute-once gpu UNATTRIBUTED"
+		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: dither_need"
+		int compatibleLiveUpdates = 0;         // "compatible live update queued" (HIGH-1)
+		int configIgnoredOrWarned = 0;         // DELTA-BLOCKER-1 hard schema/warning watchdog
+	};
+
+	inline std::string ParseAdapterNameFromLog(const std::vector<std::string>& log)
+	{
+		const std::string dxgiKey = "libplacebo DXGI adapter: name=";
+		const std::string initKey = "libplacebo initialized: D3D11 on ";
+		for (const std::string& line : log)
+		{
+			const size_t at = line.find(dxgiKey);
+			if (at != std::string::npos)
+			{
+				const size_t from = at + dxgiKey.size();
+				const size_t end = line.find(" luid=", from);
+				return line.substr(from, end == std::string::npos ? std::string::npos : end - from);
+			}
+		}
+		for (const std::string& line : log)
+		{
+			const size_t at = line.find(initKey);
+			if (at != std::string::npos)
+			{
+				const size_t from = at + initKey.size();
+				const size_t comma = line.find(',', from);
+				return line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+			}
+		}
+		return std::string();
+	}
+
+	// Everything one leg's log says. Defaults are the fail-closed "not seen" values (-1 = no summary / no line).
+	struct LegLogScan
+	{
+		std::string adapterName;
+		int shaderCacheLoadedObjects = -1;
+		int shaderCacheSavedObjects = -1;
+		int diagReadbackObjects = -1;
+		long long gpuPasses = -1;
+		long long gpuUnattributed = -1;
+		std::string computeOnceDuplicateDetail;
+		std::string gpuUnattributedDetail;
+		std::string configWarningDetail;
+		ExactLogTokenCounts exactTokens;
+		std::vector<std::string> captureJsons;
+		std::vector<size_t> captureLineIndex;   // the log line of each capture (the exhaustive runner times them)
+		int postWarmupLogCompiles = 0;
+		int logErrorsOrNans = 0;
+		std::string errorDetail;
+		int allowedKnownPreOutputErrors = 0;
+	};
+
+	inline LegLogScan ScanLegLog(const std::vector<std::string>& log, size_t warmupLogMark)
+	{
+		LegLogScan out;
+		out.adapterName = ParseAdapterNameFromLog(log);
+		LibplaceboErrorScan libplaceboErrors;
+		for (size_t i = 0; i < log.size(); ++i)
+		{
+			const std::string& line = log[i];
+			size_t at = line.find("libplacebo persistent shader cache loaded: ");
+			if (at != std::string::npos)
+				out.shaderCacheLoadedObjects = std::atoi(line.c_str() + at + 43);
+
+			at = line.find("libplacebo persistent shader cache saved: ");
+			if (at != std::string::npos)
+				out.shaderCacheSavedObjects = std::atoi(line.c_str() + at + 42);
+
+			at = line.find("libplacebo output diagnostic readback:");
+			if (at != std::string::npos)
+			{
+				const size_t objAt = line.find(" objects=", at);
+				if (objAt != std::string::npos)
+					out.diagReadbackObjects = std::atoi(line.c_str() + objAt + 9);
+			}
+
+			// SHOULD-4 exact token scanners
+			if (line.find("slot-release exact-order errors") != std::string::npos)
+				++out.exactTokens.slotReleaseExactOrderErrors;
+			if (line.find("order_error") != std::string::npos)
+				++out.exactTokens.orderError;
+			if (line.find("fill_declined") != std::string::npos)
+				++out.exactTokens.fillDeclined;
+			at = line.find("Compute-once DUPLICATE");
+			if (at != std::string::npos)
+			{
+				++out.exactTokens.computeOnceDuplicate;
+				out.computeOnceDuplicateDetail += line.substr(at) + "\n";
+			}
+			at = line.find("Compute-once gpu UNATTRIBUTED");
+			if (at != std::string::npos)
+			{
+				++out.exactTokens.computeOnceGpuUnattributed;
+				out.gpuUnattributedDetail += line.substr(at) + "; ";
+			}
+			if (i >= warmupLogMark && line.find("Fallbacks engaged: dither_need") != std::string::npos)
+				++out.exactTokens.ditherNeedFallbackTransitions;
+			if (line.find("compatible live update queued") != std::string::npos)
+				++out.exactTokens.compatibleLiveUpdates;
+
+			// DELTA-BLOCKER-1 hard watchdog: never allow silently ignored or rejected unified profiles!
+			if (line.find("unified renderer configuration ignored") != std::string::npos ||
+				line.find("unified renderer profile selection failed") != std::string::npos ||
+				line.find("configuration warning") != std::string::npos ||
+				line.find("configuration rejected") != std::string::npos ||
+				line.find("Dynamic Drive: WARNING") != std::string::npos)
+			{
+				++out.exactTokens.configIgnoredOrWarned;
+				if (out.configWarningDetail.empty())
+					out.configWarningDetail = line;
+			}
+
+			at = line.find("Compute-once summary ");
+			if (at != std::string::npos)
+			{
+				const size_t gp = line.find(" gpu-passes ", at);
+				const size_t gu = line.find(" gpu-unattributed ", at);
+				if (gp != std::string::npos)
+					out.gpuPasses = std::atoll(line.c_str() + gp + 12);
+				if (gu != std::string::npos)
+					out.gpuUnattributed = std::atoll(line.c_str() + gu + 18);
+			}
+
+			at = line.find("Rendered-output capture complete");
+			if (at != std::string::npos)
+			{
+				const size_t m = line.find("metadata=", at);
+				if (m != std::string::npos)
+				{
+					const size_t end = line.find(" raw_bytes=", m);
+					out.captureJsons.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+					out.captureLineIndex.push_back(i);
+				}
+			}
+
+			// Post-warmup shader recompilations or pipeline rebuilds named in the log.
+			if (i >= warmupLogMark)
+			{
+				const bool isCompile =
+					(line.find("Spent ") != std::string::npos &&
+					 (line.find("compiling") != std::string::npos ||
+					  line.find("translating") != std::string::npos ||
+					  line.find("creating pipeline") != std::string::npos ||
+					  line.find("shader") != std::string::npos)) ||
+					line.find("Re-base shader warm-up") != std::string::npos ||
+					line.find("Compiling shader") != std::string::npos;
+				if (isCompile)
+					++out.postWarmupLogCompiles;
+			}
+
+			// Fatal GPU/device/NaN errors in the log.
+			if (line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos ||
+				line.find("DXGI_ERROR_DEVICE_RESET") != std::string::npos ||
+				line.find("E_OUTOFMEMORY") != std::string::npos ||
+				line.find("pl_pass_run failed") != std::string::npos ||
+				line.find("NaN") != std::string::npos ||
+				line.find("-nan") != std::string::npos)
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = line;
+			}
+
+			if (libplaceboErrors.Fails(line))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = line;
+			}
+		}
+		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
+		return out;
+	}
+
+	// The leg-health verdict on a scan that BOTH suites apply (fail closed): compute-once duplicates, gpu-unattributed
+	// lines and ignored/rejected configuration each fail a leg. Returns the reasons; empty = healthy on these tokens.
+	inline std::string LegLogTokenFailures(const LegLogScan& scan)
+	{
+		std::string why;
+		if (scan.exactTokens.computeOnceDuplicate != 0)
+			why += "Compute-once DUPLICATE x" + std::to_string(scan.exactTokens.computeOnceDuplicate) + ": " +
+				scan.computeOnceDuplicateDetail + "; ";
+		if (scan.exactTokens.computeOnceGpuUnattributed != 0)
+			why += "Compute-once gpu UNATTRIBUTED x" + std::to_string(scan.exactTokens.computeOnceGpuUnattributed) + ": " +
+				scan.gpuUnattributedDetail + "; ";
+		if (scan.exactTokens.configIgnoredOrWarned != 0)
+			why += "configuration ignored/warned/rejected x" + std::to_string(scan.exactTokens.configIgnoredOrWarned) + ": " +
+				scan.configWarningDetail + "; ";
+		return why;
+	}
 }

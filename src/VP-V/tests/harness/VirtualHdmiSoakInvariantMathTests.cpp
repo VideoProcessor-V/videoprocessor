@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1190,6 +1191,108 @@ namespace VideoProcessorTest
 			const LatencyGaugeVerdict none = EvaluateLatencyGaugeSamples({}, ceilingMs, "Phase13-Run-0 (B1)");
 			Assert::IsTrue(none.kind == LatencyGaugeVerdictKind::NoSamples && !none.Passed(), L"no samples must fail closed");
 			Assert::IsTrue(LatencyMessageContains(none.message, "latency unproven"), LatencyWide(none.message).c_str());
+		}
+
+		// SW-HARNESS item 1 (audit S07 S8): the Phase 13 static-twin bar follows the enabled features' stated maxima.
+		// Fails on the old fixed bar (active within 0.30x..2.50x of the twin + 20 codes): it accepted 155 and 700 codes
+		// against a 500-code twin with every feature off, which this test requires to fail.
+		TEST_METHOD(StaticTwinBarIsDerivedFromTheEnabledFeatures)
+		{
+			const double black = 64.0, white = 940.0, twin = 500.0;
+			const double x = (twin - black) / (white - black);
+			const ChaosFeatureVector allOff;
+
+			const StaticTwinLumaBar off = DeriveStaticTwinLumaBar(twin, black, white, allOff, 1.0);
+			Assert::IsTrue(off.valid);
+			Assert::AreEqual(twin - kStaticTwinToleranceCodes, off.minCode, 1e-9, L"all off: twin - tolerance");
+			Assert::AreEqual(twin + kStaticTwinToleranceCodes, off.maxCode, 1e-9, L"all off: twin + tolerance");
+			Assert::IsTrue(off.Contains(twin) && off.Contains(twin + 2.9) && off.Contains(twin - 2.9));
+			// Negative controls: a 4-code shift with nothing enabled, a collapse and a blow-up the old bar accepted.
+			Assert::IsFalse(off.Contains(twin + 4.0), L"all off: +4 codes is outside the rounding/dither tolerance");
+			Assert::IsFalse(off.Contains(155.0), L"old bar accepted 0.31x (a collapse)");
+			Assert::IsFalse(off.Contains(700.0), L"old bar accepted 1.4x (a blow-up)");
+
+			ChaosFeatureVector tone;
+			tone.sdrToneShape = true;
+			const StaticTwinLumaBar knee = DeriveStaticTwinLumaBar(twin, black, white, tone, 1.0);
+			// Knee: x_out in [k x, x], k = sdr_knee_start the plan writes.
+			Assert::AreEqual(black + kChaosSdrKneeStart * x * (white - black) - kStaticTwinToleranceCodes, knee.minCode, 1e-9);
+			Assert::AreEqual(twin + kStaticTwinToleranceCodes, knee.maxCode, 1e-9, L"the knee never brightens");
+			Assert::IsTrue(knee.Contains(440.0));
+			Assert::IsFalse(knee.Contains(420.0), L"below k x: more than the knee can take");
+			Assert::IsFalse(knee.Contains(505.0), L"the knee never lifts the mean");
+
+			ChaosFeatureVector app;
+			app.appearanceOn = true;
+			const StaticTwinLumaBar cam = DeriveStaticTwinLumaBar(twin, black, white, app, 1.0);
+			// E = 1 + 0.70 x (0.69 / 0.525 - 1) = 1 + 0.70 x 0.3142857 = 1.22 (CIE average / dark surround c).
+			Assert::AreEqual(1.22, cam.exponent, 1e-9);
+			const double camLow = black + std::pow(x, 1.22) * (white - black) - kStaticTwinToleranceCodes;
+			const double camHigh = black + std::pow(x, 1.0 / 1.22) * (white - black) + kStaticTwinToleranceCodes;
+			Assert::AreEqual(camLow, cam.minCode, 1e-9);
+			Assert::AreEqual(camHigh, cam.maxCode, 1e-9);
+			Assert::IsFalse(cam.Contains(camLow - 1.0) || cam.Contains(camHigh + 1.0), L"just outside the surround exponent");
+
+			ChaosFeatureVector led;
+			led.ledDrive = true;
+			const StaticTwinLumaBar ledFloorBound = DeriveStaticTwinLumaBar(twin, black, white, led, 1.3);
+			// G <= led_ceiling / led_floor = 255 / 120 = 2.125 (above the reported 1.3); code factor G^(1/2).
+			Assert::AreEqual(std::sqrt(2.125), ledFloorBound.gainHighCode, 1e-9);
+			Assert::AreEqual(1.0, ledFloorBound.gainLowCode, 1e-9, L"a gain >= 1 never darkens");
+			const StaticTwinLumaBar ledReported = DeriveStaticTwinLumaBar(twin, black, white, led, 2.5);
+			Assert::AreEqual(std::sqrt(2.5), ledReported.gainHighCode, 1e-9, L"a larger reported gain widens the bar");
+			const StaticTwinLumaBar ledBelowOne = DeriveStaticTwinLumaBar(twin, black, white, led, 0.8);
+			Assert::AreEqual(std::sqrt(0.8), ledBelowOne.gainLowCode, 1e-9);
+			Assert::IsTrue(ledFloorBound.maxCode < white + kStaticTwinToleranceCodes + 1e-9, L"never above white");
+
+			// The bar uses the same values the plan writes.
+			ChaosRunPlan plan;
+			plan.features.appearanceOn = true;
+			plan.features.sdrToneShape = true;
+			plan.features.ledDrive = true;
+			const std::string text = plan.BuildConfigText("gpu");
+			std::ostringstream strength, knee2;
+			strength << std::fixed << std::setprecision(2) << kChaosAppearanceStrength;
+			knee2 << std::fixed << std::setprecision(2) << kChaosSdrKneeStart;
+			Assert::IsTrue(text.find("appearance_strength: " + strength.str() + "\n") != std::string::npos);
+			Assert::IsTrue(text.find("sdr_knee_start: " + knee2.str() + "\n") != std::string::npos);
+			Assert::IsTrue(text.find("led_floor: " + std::to_string(kChaosLedFloor) + "\n") != std::string::npos);
+			Assert::IsTrue(text.find("led_ceiling") == std::string::npos, L"led_ceiling stays at its default (255)");
+
+			// A twin that is itself black is not a reference: fail closed.
+			const StaticTwinLumaBar dead = DeriveStaticTwinLumaBar(black + 1.0, black, white, allOff, 1.0);
+			Assert::IsFalse(dead.valid);
+			Assert::IsFalse(dead.Contains(black + 1.0));
+		}
+
+		// SW-HARNESS item 2 (audit S07 S9): Phase 12a/12b budgets follow the source frame period, not a card label.
+		// Fails on the old fixed 8.0/13.5/16.0 + 2.5/6.0/10.0 ms: those do not scale with the rate (the 24p and
+		// 119.88p checks below) and do not equal the period-derived values at 59.94.
+		TEST_METHOD(FramePeriodBudgetIsDerivedFromTheSourceRate)
+		{
+			const FramePeriodTimingBudget b60 = DeriveFramePeriodTimingBudget(60000, 1001);
+			const double t60 = 1001.0 / 60.0;   // 16.6833 ms
+			Assert::AreEqual(t60, b60.periodMs, 1e-9);
+			Assert::AreEqual(t60, b60.gpuP99, 1e-9);
+			Assert::AreEqual(0.85 * t60, b60.gpuP95, 1e-9);
+			Assert::AreEqual(0.85 * t60 / 1.30, b60.gpuP50, 1e-9);
+			Assert::AreEqual(0.15 * t60, b60.cpuP50, 1e-9);
+			Assert::AreEqual(t60 - 0.85 * t60 / 1.30, b60.cpuP95, 1e-9);
+			Assert::AreEqual(0.85 * t60, b60.cpuP99, 1e-9);
+			Assert::IsTrue(b60.gpuP50 < b60.gpuP95 && b60.gpuP95 < b60.gpuP99, L"percentile budgets are ordered");
+			Assert::IsTrue(b60.cpuP50 < b60.cpuP95 && b60.cpuP95 < b60.cpuP99, L"percentile budgets are ordered");
+
+			// General, not fixed: 23.976 gets 2.5x the 59.94 budget, 119.88 half of it.
+			const FramePeriodTimingBudget b24 = DeriveFramePeriodTimingBudget(24000, 1001);
+			const FramePeriodTimingBudget b120 = DeriveFramePeriodTimingBudget(120000, 1001);
+			Assert::AreEqual(2.5 * b60.gpuP50, b24.gpuP50, 1e-9);
+			Assert::AreEqual(0.5 * b60.gpuP99, b120.gpuP99, 1e-9);
+			Assert::IsTrue(20.0 <= b24.gpuP99, L"a 20 ms render fits a 23.976 period (the fixed 16.0 failed it)");
+			Assert::IsFalse(16.0 <= b120.gpuP99, L"a 16 ms render is a late frame at 119.88 (the fixed 16.0 passed it)");
+			Assert::IsFalse(17.0 <= b60.gpuP99, L"17 ms is longer than a 59.94 period");
+
+			const FramePeriodTimingBudget none = DeriveFramePeriodTimingBudget(0, 1001);
+			Assert::AreEqual(0.0, none.gpuP99, 0.0, L"no rate: no budget, every sample fails");
 		}
 	};
 }

@@ -240,7 +240,7 @@ namespace
 		{
 			const std::string why = !onAc ? "battery power" : unsteadyWhy;
 			Logger::WriteMessage(("GPU-TIMING-REPORT-ONLY (" + label + "): " + why +
-				" — RTX 3050 Ti ms budget held in report-only mode\n").c_str());
+				" — frame-period ms budget held in report-only mode\n").c_str());
 			return;
 		}
 		Assert::IsTrue(gpuTs.p50 <= maxP50 && gpuTs.p95 <= maxP95 && gpuTs.p99 <= maxP99,
@@ -3328,8 +3328,13 @@ namespace VideoProcessorTest
 				// H4 & MEDIUM-3: Thermal/AC-gated GPU percentile budgets + CPU budgets + ExitLatencyMs accuracy!
 				const TimingStats gpuTs = ComputeTimingStats(legA1.gpuMs);
 				const TimingStats cpuTs = ComputeTimingStats(legA1.cpuRenderMs);
-				VerifyGpuTimingBudgetWithThermalGate("Phase 12a A1", gpuTs, 20u, 8.0, 13.5, 16.0, pwrSnap, gpuWarmup, gpuEnd);
-				Assert::IsTrue(cpuTs.count >= 20u && cpuTs.p50 <= 2.5 && cpuTs.p95 <= 6.0 && cpuTs.p99 <= 10.0,
+				// SW-HARNESS item 2 (audit S07 S9): budgets derived from this leg's source frame period
+				// (SoakInvariants::DeriveFramePeriodTimingBudget; were fixed "RTX 3050 Ti" 8.0/13.5/16.0 and 2.5/6.0/10.0 ms).
+				const FramePeriodTimingBudget budget = DeriveFramePeriodTimingBudget(optA1.rateNum, optA1.rateDen);
+				VerifyGpuTimingBudgetWithThermalGate("Phase 12a A1", gpuTs, 20u, budget.gpuP50, budget.gpuP95, budget.gpuP99,
+					pwrSnap, gpuWarmup, gpuEnd);
+				Assert::IsTrue(cpuTs.count >= 20u && cpuTs.p50 <= budget.cpuP50 && cpuTs.p95 <= budget.cpuP95 &&
+					cpuTs.p99 <= budget.cpuP99,
 					WideOf("Phase 12a A1 CPU budget exceeded (p50=" + std::to_string(cpuTs.p50) +
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 				Assert::IsTrue(legA1.latencySamples.size() >= 3u, L"Phase 12a A1: missing latency samples");
@@ -3594,8 +3599,13 @@ namespace VideoProcessorTest
 				// H4 & MEDIUM-3: Thermal/AC-gated GPU percentile budgets + CPU budgets + ExitLatencyMs accuracy!
 				const TimingStats gpuTs = ComputeTimingStats(legB1.gpuMs);
 				const TimingStats cpuTs = ComputeTimingStats(legB1.cpuRenderMs);
-				VerifyGpuTimingBudgetWithThermalGate("Phase 12b B1", gpuTs, 100u, 8.0, 13.5, 16.0, pwrSnap, gpuWarmup, gpuEnd);
-				Assert::IsTrue(cpuTs.count >= 100u && cpuTs.p50 <= 2.5 && cpuTs.p95 <= 6.0 && cpuTs.p99 <= 10.0,
+				// SW-HARNESS item 2 (audit S07 S9): budgets derived from this leg's source frame period
+				// (SoakInvariants::DeriveFramePeriodTimingBudget; were fixed "RTX 3050 Ti" 8.0/13.5/16.0 and 2.5/6.0/10.0 ms).
+				const FramePeriodTimingBudget budget = DeriveFramePeriodTimingBudget(optB1.rateNum, optB1.rateDen);
+				VerifyGpuTimingBudgetWithThermalGate("Phase 12b B1", gpuTs, 100u, budget.gpuP50, budget.gpuP95, budget.gpuP99,
+					pwrSnap, gpuWarmup, gpuEnd);
+				Assert::IsTrue(cpuTs.count >= 100u && cpuTs.p50 <= budget.cpuP50 && cpuTs.p95 <= budget.cpuP95 &&
+					cpuTs.p99 <= budget.cpuP99,
 					WideOf("Phase 12b B1 CPU budget exceeded (p50=" + std::to_string(cpuTs.p50) +
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 
@@ -4196,6 +4206,19 @@ namespace VideoProcessorTest
 					bool hadLiveSettingsOrFormatChange = false;
 					bool flipScheduled = plan.features.liveOriginalToggle;
 					bool flipRestartRequested = false;
+					// SW-HARNESS item 10 (audit L-8): OnVideoState(false) is answered with a renderer rebuild, so the rebuild
+					// count is the assertion. Derivation of the expected count from the scripted switches: Bill's IRenderer
+					// contract (LibplaceboVideoRenderer::OnVideoState) returns false, "requesting fresh construction", for a
+					// change of display mode (size or rate) or frame encoding against the state the renderer holds, and
+					// accepts a state equal in both. A frame whose scripted ResolutionFormatSwitch(es) present a (width, height,
+					// encoding) other than the held one therefore needs exactly one rebuild (two switches clamped onto one frame
+					// still rebuild once, with the last state); a switch back to the held source needs none. The rate never
+					// changes inside a run. heldW/H/Enc follow what the renderer holds: an accepted state, or the rebuild's.
+					int expectedFormatRebuilds = 0;
+					int formatRebuildsRequested = 0;
+					VideoFrameEncoding heldEnc = enc;
+					int heldSrcW = plan.width;
+					int heldSrcH = plan.height;
 					size_t evCursor = 0;
 					static const std::array<std::pair<int, int>, 4> kResizeCycle = { {
 						{ 1920, 1080 }, { 1280, 720 }, { 2561, 1441 }, { 1920, 1080 }
@@ -4204,6 +4227,7 @@ namespace VideoProcessorTest
 
 					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& st, std::vector<BYTE>& slotBuf) -> FrameAction {
 						FrameAction act;
+						bool expectRebuildThisFrame = false;
 						while (evCursor < plan.events.size() && plan.events[evCursor].atFrame <= f)
 						{
 							const ChaosEvent& ev = plan.events[evCursor++];
@@ -4246,10 +4270,20 @@ namespace VideoProcessorTest
 									{
 										curEnc = VideoFrameEncoding::R12L; curSrcW = 1920; curSrcH = 1080;
 									}
+									if (curEnc != heldEnc || curSrcW != heldSrcW || curSrcH != heldSrcH)
+										expectRebuildThisFrame = true;
 									st = MakeVideoState(curSrcW, curSrcH, curEnc, plan.rateNum, plan.rateDen,
 										eotf, cs, 1000.0, 250.0, false);
 									if (!h.renderer->OnVideoState(st))
+									{
 										act.rebuildRendererForState = true;
+									}
+									else
+									{
+										heldEnc = curEnc;
+										heldSrcW = curSrcW;
+										heldSrcH = curSrcH;
+									}
 									hadLiveSettingsOrFormatChange = true;
 								}
 								break;
@@ -4277,6 +4311,16 @@ namespace VideoProcessorTest
 							default:
 								break;
 							}
+						}
+						if (expectRebuildThisFrame)
+							++expectedFormatRebuilds;
+						if (act.rebuildRendererForState)
+						{
+							// The runner rebuilds once, with the frame's last state (st).
+							++formatRebuildsRequested;
+							heldEnc = curEnc;
+							heldSrcW = curSrcW;
+							heldSrcH = curSrcH;
 						}
 						if (f == finalCapFrame)
 						{
@@ -4331,6 +4375,13 @@ namespace VideoProcessorTest
 
 					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
 					AssertLegHealthy(opt.name, leg, 2u);
+					// SW-HARNESS item 10 (audit L-8): every material format switch was answered by exactly one rebuild, and the
+					// runner performed each one the switches requested (a renderer that accepted a size/encoding change live,
+					// or rejected an identical source, or a runner that dropped the rebuild, fails here).
+					Assert::AreEqual(expectedFormatRebuilds, formatRebuildsRequested,
+						WideOf(opt.name + " (L-8): OnVideoState(false) count differs from the scripted material format switches").c_str());
+					Assert::AreEqual(expectedFormatRebuilds, leg.stateRebuilds,
+						WideOf(opt.name + " (L-8): renderer rebuilds performed differ from the scripted material format switches").c_str());
 					Assert::AreEqual(0, leg.exactTokens.slotReleaseExactOrderErrors);
 					Assert::AreEqual(0, leg.exactTokens.orderError);
 					Assert::AreEqual(0, leg.exactTokens.fillDeclined);
@@ -4391,9 +4442,23 @@ namespace VideoProcessorTest
 							(plan.windowWidth * 3) / 4, (plan.windowHeight * 3) / 4 };
 						const double meanActive = MeasureMeanLuma10(cleanImg, midRoi, cs == ColorSpace::BT_2020);
 						const double meanTwin = MeasureMeanLuma10(twinImg, midRoi, cs == ColorSpace::BT_2020);
-						Assert::IsTrue(meanTwin > 5.0 && meanActive >= 0.30 * meanTwin && meanActive <= 2.50 * meanTwin + 20.0,
-							WideOf(opt.name + " (H6) static-twin luminance sanity failed (active=" +
-								std::to_string(meanActive) + " vs twin=" + std::to_string(meanTwin) + ")").c_str());
+						// SW-HARNESS item 1 (audit S07 S8): the bar is derived from the features this run enabled
+						// (SoakInvariants::DeriveStaticTwinLumaBar; was a fixed 0.30x..2.50x + 20 codes). The output's code
+						// range comes from the capture's own DXGI encoding: studio (64..940) or full (0..1023) 10-bit.
+						const bool studioOut = (UpperOf(cvClean.actualDxgiEncoding).find("STUDIO_") != std::string::npos);
+						const double blackCode = studioOut ? 64.0 : 0.0;
+						const double whiteCode = studioOut ? 940.0 : 1023.0;
+						double reportedLedGain = 1.0;
+						bool ledGainOn = false;
+						if (plan.features.ledDrive && !ParseLedDrivePictureGain(leg.ledStatus, reportedLedGain, ledGainOn))
+							reportedLedGain = 1.0;
+						const StaticTwinLumaBar twinBar = DeriveStaticTwinLumaBar(meanTwin, blackCode, whiteCode, plan.features,
+							ledGainOn ? reportedLedGain : 1.0);
+						Assert::IsTrue(twinBar.valid,
+							WideOf(optTwin.name + " (H6) all-off twin is not a picture: " + twinBar.derivation).c_str());
+						Assert::IsTrue(twinBar.Contains(meanActive),
+							WideOf(opt.name + " (H6) static-twin luminance outside the derived bar (active=" +
+								std::to_string(meanActive) + " vs twin=" + std::to_string(meanTwin) + "; " + twinBar.derivation + ")").c_str());
 					}
 
 					const CaptureVerification cvFinal = VerifyCaptureJson(leg.captureJsons[1], capExpectedW, capExpectedH);
@@ -4784,6 +4849,82 @@ namespace VideoProcessorTest
 			backwards.Close(Sample(1, 0), "end");
 			Assert::IsTrue(backwards.wentBackwards);
 			Assert::AreEqual(1LL, ChargeShaderCompileWindow(backwards, false, false, why), L"a backward counter always fails");
+		}
+	};
+}
+
+// SW-HARNESS item 4 (audit S07 S11): both soak suites parse a leg's log through SoakCommon::ScanLegLog
+// (VirtualHdmiSoakDetectors.h); VirtualHdmiSoakTests.cpp fails a leg on LegLogTokenFailures. These tests fail on
+// that suite's former private parser, which never counted a compute-once DUPLICATE or an ignored configuration
+// (a leg logging either passed), and on a LegLogTokenFailures that drops any of the three tokens.
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakSharedLegLogScanTests)
+	{
+	public:
+		TEST_METHOD(DuplicateUnattributedAndIgnoredConfigurationFailTheLeg)
+		{
+			const std::vector<std::string> log = {
+				"P 100 | libplacebo DXGI adapter: name=NVIDIA GeForce RTX 3050 Ti Laptop GPU luid=0x1",
+				"P 200 | Compute-once DUPLICATE U3 seq 41 callers a,b",
+				"P 210 | Compute-once gpu UNATTRIBUTED pass 'x' 3 times",
+				"P 220 | unified renderer configuration ignored: unknown key 'foo'",
+				"P 300 | Compute-once summary rows 9 gpu-passes 120 gpu-unattributed 3",
+			};
+			const SoakCommon::LegLogScan scan = SoakCommon::ScanLegLog(log, 0);
+			Assert::AreEqual(std::string("NVIDIA GeForce RTX 3050 Ti Laptop GPU"), scan.adapterName);
+			Assert::AreEqual(1, scan.exactTokens.computeOnceDuplicate);
+			Assert::AreEqual(1, scan.exactTokens.computeOnceGpuUnattributed);
+			Assert::AreEqual(1, scan.exactTokens.configIgnoredOrWarned);
+			Assert::AreEqual(120LL, scan.gpuPasses);
+			Assert::AreEqual(3LL, scan.gpuUnattributed);
+			const std::string why = SoakCommon::LegLogTokenFailures(scan);
+			Assert::IsTrue(why.find("Compute-once DUPLICATE x1") != std::string::npos, WideOf(why).c_str());
+			Assert::IsTrue(why.find("Compute-once gpu UNATTRIBUTED x1") != std::string::npos, WideOf(why).c_str());
+			Assert::IsTrue(why.find("configuration ignored/warned/rejected x1") != std::string::npos, WideOf(why).c_str());
+
+			// Each token alone fails the leg.
+			for (size_t only = 1; only <= 3; ++only)
+			{
+				const SoakCommon::LegLogScan one = SoakCommon::ScanLegLog({ log[0], log[only] }, 0);
+				Assert::IsFalse(SoakCommon::LegLogTokenFailures(one).empty(), WideOf("alone: " + log[only]).c_str());
+			}
+
+			// Negative control: a clean leg log has no token failures and keeps the fail-closed defaults where unseen.
+			const SoakCommon::LegLogScan clean = SoakCommon::ScanLegLog({ log[0], log[4] }, 0);
+			Assert::IsTrue(SoakCommon::LegLogTokenFailures(clean).empty());
+			const SoakCommon::LegLogScan empty = SoakCommon::ScanLegLog({}, 0);
+			Assert::AreEqual(-1LL, empty.gpuPasses, L"no summary stays -1 (fail closed in the callers)");
+			Assert::AreEqual(-1, empty.shaderCacheLoadedObjects);
+		}
+
+		TEST_METHOD(BothRunnersReadTheSameScan)
+		{
+			// The exhaustive runner's ParseLogDiagnostics is a copy of the shared scan plus capture timing: the fields
+			// both suites read agree with ScanLegLog for the same log.
+			const std::vector<std::string> log = {
+				"P 100 | libplacebo persistent shader cache loaded: 37 objects",
+				"P 110 | Spent 12.0 ms compiling shader",
+				"P 120 | Rendered-output capture complete: source=9 metadata=C:/t/cap.json raw_bytes=10 elapsed_ms=1.0",
+				"P 130 | Compute-once DUPLICATE U8 seq 3",
+				"P 140 | libplacebo [error]: something else",
+			};
+			const SoakCommon::LegLogScan scan = SoakCommon::ScanLegLog(log, 1);
+			SoakLegResult res;
+			const std::vector<std::chrono::steady_clock::time_point> noTimes;
+			ParseLogDiagnostics(log, noTimes, 1, res);
+			Assert::AreEqual(37, scan.shaderCacheLoadedObjects);
+			Assert::AreEqual(scan.shaderCacheLoadedObjects, res.shaderCacheLoadedObjects);
+			Assert::AreEqual(1, scan.postWarmupLogCompiles);
+			Assert::AreEqual(scan.postWarmupLogCompiles, res.postWarmupShaderCompiles);
+			Assert::AreEqual(size_t{ 1 }, scan.captureJsons.size());
+			Assert::AreEqual(std::string("C:/t/cap.json"), scan.captureJsons[0]);
+			Assert::AreEqual(size_t{ 2 }, scan.captureLineIndex[0]);
+			Assert::AreEqual(scan.captureJsons.size(), res.captureJsons.size());
+			Assert::AreEqual(scan.captureJsons.size(), res.captureRenderTimesMs.size());
+			Assert::AreEqual(scan.exactTokens.computeOnceDuplicate, res.exactTokens.computeOnceDuplicate);
+			Assert::AreEqual(1, scan.logErrorsOrNans);
+			Assert::AreEqual(scan.logErrorsOrNans, res.logErrorsOrNans);
 		}
 	};
 }
