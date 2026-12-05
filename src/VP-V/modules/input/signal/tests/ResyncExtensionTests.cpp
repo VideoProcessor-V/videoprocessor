@@ -282,7 +282,10 @@ namespace Tests
 			// StormHeld / status reads) hold a snapshot for one short locked update, far below one frame at the lowest
 			// capture rate the renderer runs (1 / 23.976 Hz = 41.7 ms), so any stated teardown bound is of that order; 5 s
 			// is over 100 times that, short of the test host's timeout. The base never returns while the copy is held.
-			// Negative control: a binding destroyed with no outstanding copy leaves the counter unchanged.
+			// Visible (round 2, blue's names): while the count is non-zero the module's Fallbacks status carries a line
+			// beginning "resync_leaked_snapshot" (read through a live renderer's OnStatus); ResetLeakedSnapshotsForTest()
+			// clears it, before (a clean start) and after (no pollution of later tests).
+			// Negative control: a binding destroyed with no outstanding copy leaves the counter unchanged and shows no line.
 			// RED on the base: LeakedSnapshotsAtTeardown does not exist; behaviourally ~HostBinding spins on
 			// use_count() > 1 until the copy is dropped.
 			TEST_METHOD(HostBindingTeardownWithALeakedSnapshotIsBoundedAndCounted)
@@ -290,6 +293,19 @@ namespace Tests
 				constexpr std::chrono::milliseconds kTeardownLimit(5000);
 				// Runs `teardown` on its own thread; true when it returned within the limit. Otherwise `unstick` runs
 				// first (so the thread can finish) and the result is false.
+				ResyncExtension ext;
+				FakeRenderer live;
+				auto leakLineShown = [&]()
+				{
+					const std::string prefix = "resync_leaked_snapshot";
+					for (const std::string& line : StatusLines(ext, &live, RE::StatusKind::Fallbacks))
+						if (line.compare(0, prefix.size(), prefix) == 0)
+							return true;
+					return false;
+				};
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				Assert::IsFalse(leakLineShown(), L"clean start: no leaked-snapshot line");
+				struct ResetAtExit { ~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); } } resetAtExit;   // also when an assert throws
 				auto boundedTeardown = [&kTeardownLimit](const std::function<void()>& teardown, const std::function<void()>& unstick)
 				{
 					std::atomic<bool> returned{ false };
@@ -315,6 +331,7 @@ namespace Tests
 					Assert::IsTrue(boundedTeardown([&]() { binding.reset(); }, []() {}), L"no copy: the destructor returns");
 					Assert::AreEqual<uint64_t>(before, ResyncExtension::LeakedSnapshotsAtTeardown(),
 						L"negative control: no outstanding copy, nothing counted");
+					Assert::IsFalse(leakLineShown(), L"negative control: no leak, no Fallbacks line");
 				}
 
 				// A snapshot copy that is never released before the teardown.
@@ -331,7 +348,10 @@ namespace Tests
 				Assert::AreEqual<uint64_t>(before + 1, ResyncExtension::LeakedSnapshotsAtTeardown(),
 					L"the destructor that met an outstanding copy is counted once");
 				Assert::IsNull(ResyncExtension::For(&key), L"the host is unregistered all the same");
+				Assert::IsTrue(leakLineShown(), L"the leak is a visible Fallbacks line (resync_leaked_snapshot ...)");
 				leaked.reset();
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				Assert::IsFalse(leakLineShown(), L"reset for the following tests");
 			}
 
 			TEST_METHOD(SignalRateIsBillsValueUnlessDriving)
