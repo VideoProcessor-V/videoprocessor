@@ -604,7 +604,10 @@ namespace Tests
 				}
 			}
 			Assert::IsTrue(foundHdr, L"ChainEstimator hdrNoise=true must judge exact n=1920 in ChainEvidence");
-			Assert::IsTrue(!foundNaive || evHdr1920 < evNaive1920 - 0.25,
+			// LS-IN-SIDT2 B9: the comparison is unconditional. `!foundNaive || ...` skipped it whenever the naive run stopped reporting
+			// a judged 1920 candidate, so the improvement claim could pass with nothing compared.
+			Assert::IsTrue(foundNaive, L"negative control: the naive code-space run must also judge n ~= 1920 in ChainEvidence");
+			Assert::IsTrue(evHdr1920 < evNaive1920 - 0.25,
 				L"ChainEvidence::Judge evStat on HDR PQ stream must reflect Gauss-Markov linearized WLS improvement over naive code-space descale");
 			Assert::IsTrue(recHdr.measured[0].llr > recNaive.measured[0].llr ||
 				(recHdr.applied[0].state == G::LatchState::Latched && recHdr.applied[0].n == 1920),
