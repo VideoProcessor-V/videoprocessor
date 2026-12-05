@@ -178,6 +178,13 @@ struct VpvHostAccess
 	template<class HostImpl>
 	static void OnGpuReleased(HostImpl& h);
 
+	// ---- Downgrade notify hooks (grant HOOK-P3-CFD-SWEEP-NOTIFY): notify-only, no-ops on the Original pathway ----
+	// After Bill's refresh-rate switch attempt: input rate, interlaced flag and whether the switch was asked for.
+	static void OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted);
+
+	template<class HostImpl, class StateT>
+	static void OnRefreshSwitchDone(HostImpl& h, const StateT& state, bool switchWanted);
+
 	static void OnQueueFlush(
 		LibplaceboVideoRenderer& r,
 		uint64_t generation,

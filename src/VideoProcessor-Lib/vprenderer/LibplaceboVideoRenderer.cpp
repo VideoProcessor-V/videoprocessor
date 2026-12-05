@@ -8859,6 +8859,7 @@ struct LibplaceboVideoRenderer::Impl
 			settings.refreshRateSwitchMode))
 		{
 			displayRefreshRate.Switch(videoHwnd, *state, settings);
+			VpvHostAccess::OnRefreshSwitchDone(*this, *state, settings.switchRefreshRate); // VPV-HOOK
 		}
 		else if (settings.refreshRateSwitchMode == RefreshRateSwitchMode::FullscreenOnly)
 		{

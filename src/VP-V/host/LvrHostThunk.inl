@@ -386,6 +386,18 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 }
 
 // VPV-GATED
+template<class HostImpl, class StateT>
+void VpvHostAccess::OnRefreshSwitchDone(HostImpl& h, const StateT& state, bool switchWanted)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return;
+	const bool haveMode = static_cast<bool>(state.displayMode);
+	const double inputHz = haveMode ? state.displayMode->RefreshRateHz() : 0.0;
+	const bool interlaced = haveMode && state.displayMode->IsInterlaced();
+	OnRefreshSwitchDone(static_cast<void*>(&h), inputHz, interlaced, switchWanted);
+}
+
+// VPV-GATED
 template<class VideoStatePtrT>
 bool VpvHostAccess::DecideIngress(LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const VideoStatePtrT& frameState)
 {
