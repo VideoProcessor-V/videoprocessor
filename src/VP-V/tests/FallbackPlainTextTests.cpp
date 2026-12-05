@@ -87,6 +87,37 @@ namespace FallbackPlainTextTest
 			}
 		}
 
+		TEST_METHOD(PRepairM3CropSuccessIdsAreCatalogued)
+		{
+			// P-REPAIR M3: the rect-anchored crop success lines have their own product ids with exact texts,
+			// distinct from the parent "shared split unavailable" entries, and they resolve to plain sentences.
+			struct Want { const char* id; const char* parent; const char* text; };
+			const Want wants[] = {
+				{ "product.detail_pulse.crop", "product.detail_pulse", "detail pulse reads the shared crop products of the active picture" },
+				{ "product.debander.crop", "product.debander", "debander reads the shared crop products of the active picture" },
+			};
+			const std::string unknownPrefix = "A processing step was switched off";
+			for (const Want& w : wants)
+			{
+				const FallbackCatalog::ProductEntry* e = FallbackCatalog::FindProductEntry(w.id);
+				Assert::IsTrue(e != nullptr, L"M3 crop id must be in ProductEntries");
+				Assert::AreEqual(std::string(w.text), std::string(e->text), L"M3 crop catalog text must be exact");
+				const FallbackCatalog::ProductEntry* parent = FallbackCatalog::FindProductEntry(w.parent);
+				Assert::IsTrue(parent != nullptr, L"parent product id stays catalogued");
+				Assert::IsTrue(std::string(parent->text) != std::string(e->text), L"crop line differs from the parent decline line");
+
+				const std::string note = "P11 crop rect (0,16)-(256,112) block 8: rect-anchored lattice";
+				const FallbackCatalog::Decision d = FallbackCatalog::ProductFallback(w.id, note);
+				Assert::IsTrue(d.engaged, L"ProductFallback engages the crop id");
+				Assert::AreEqual(std::string(w.id), std::string(d.id));
+				Assert::AreEqual(std::string(w.text) + ": " + note, std::string(d.reason), L"reason = catalog text + ': ' + note");
+
+				const std::string notice = FallbackNoticeText(w.id, std::string());
+				Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"crop id must not fall through to the default sentence");
+				Assert::IsTrue(notice.find(w.id) == std::string::npos, L"crop id must not leak verbatim");
+			}
+		}
+
 		TEST_METHOD(ReasonIsAppendedInBrackets)
 		{
 			const std::string plain = FallbackNoticeText("deband", std::string());
