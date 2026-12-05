@@ -11,6 +11,10 @@
 //            engaged nor released by the extra.
 //   R-DB2-c  A's hold (HoldSequence) is unchanged by the extra.
 // Existing API only (compiles at c9a7edae8); RED there: the extra reads A's products (p.sequence = A) and has no status id.
+// CF-D red A (cf-d-spec.md Item 1, R-A4 segment level): a main frame whose plane lacks the shared grain products is returned
+// unchanged and engages the catalog row "deband.grain_products_missing" with a non-empty reason (the debander's own reason in it);
+// the next served frame releases the row and is debanded. RED at 953515e85: the plane is debanded privately and the row does not
+// exist.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
@@ -431,6 +435,55 @@ namespace VideoProcessorTest
 			debander.Release(world.gpu);
 			privateB.Release(world.gpu);
 			withAProducts.Release(world.gpu);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MainFrameWithoutGrainProductsEngagesTheCatalogRowAndTheNextServedFrameReleasesIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MainFrameWithoutGrainProductsEngagesTheCatalogRowAndTheNextServedFrameReleasesIt)
+		{
+			// CF-D R-A4 (segment). P11 for A and B, P10 for B only, no kBandMemo: A's plane has no (P10 or kBandMemo) -> paused; B is
+			// served. Luma-only frames (every plane of the served frame must be served for the row to release).
+			const char* const kRow = "deband.grain_products_missing";
+			ExtraWorld world;
+			Assert::IsTrue(world.Create({ kSeqB }), L"WARP device, frames and memo");
+			VpDebander::Module debander;
+			RecordingEntranceHost host(world.gpu, world.dispatch);
+			EntranceSegment::Segment segment(host, world.Bind(debander));
+			segment.BindHost(&world.rig->hostTag);
+
+			pl_frame a = world.FrameA();
+			a.num_planes = 1;
+			world.debandParams.sequence = kSeqA;
+			const EntranceSegment::OwnedEntrance* ownedA = segment.ProcessedA(a, kSeqA, kSeqB, &a);
+			const std::vector<int> srcA = Staircase(0);
+			if (ownedA != nullptr && !ownedA->identity)
+			{
+				const std::vector<double> got = DownloadCodes(world.gpu, ownedA->frame.planes[0].texture);
+				int changed = 0;
+				for (size_t i = 0; i < got.size(); ++i)
+					changed += got[i] != static_cast<double>(srcA[i]) ? 1 : 0;
+				Assert::AreEqual(0, changed, L"the paused plane is the input, bit for bit (never debanded without the shared grain split)");
+			}
+			const std::string why = !debander.LastGrainGuardFallback().empty() ? debander.LastGrainGuardFallback() : debander.LastBandMemoFallback();
+			Assert::IsFalse(why.empty(), L"the debander says why the plane was paused");
+			const RecordingEntranceHost::Call* engaged = host.Last(kRow);
+			Assert::IsNotNull(engaged, L"the catalog row deband.grain_products_missing was synced");
+			Assert::IsTrue(engaged->engaged, L"engaged on the paused frame");
+			Assert::IsTrue(!engaged->text.empty() && engaged->text.find(why) != std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("its text names the debander's reason: " + engaged->text + " / " + why).c_str());
+
+			pl_frame b = world.FrameB();
+			b.num_planes = 1;
+			world.debandParams.sequence = kSeqB;
+			const EntranceSegment::OwnedEntrance* ownedB = segment.ProcessedA(b, kSeqB, kSeqB + 1u, &b);
+			Assert::IsNotNull(ownedB, L"the served frame was processed");
+			Assert::IsFalse(ownedB->identity, L"control: the served frame is debanded (the bit-exact check above can fail)");
+			const RecordingEntranceHost::Call* released = host.Last(kRow);
+			Assert::IsNotNull(released, L"the row was synced on the served frame");
+			Assert::IsFalse(released->engaged, L"released on the next served frame");
+			segment.ReleaseDevice(world.gpu);
+			debander.Release(world.gpu);
 		}
 	};
 }
