@@ -24,6 +24,7 @@
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/estimation/matcher/MatcherPyramidSource.h>
 #include <VP-V/modules/motion/estimation/VectorEngineState.h>
+#include <VP-V/modules/motion/estimation/VectorEngineLaneAhead.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 // VectorEngineHookTests.cpp:83 calls std::make_shared<CameraModel::GuidanceFrame>() without directly
@@ -463,6 +464,30 @@ namespace VpMotion
 		std::string LeaseWindowLine() const;
 		// The host's window board (core/QueueWindow.h); null = not fed. Set and clear on the render thread; outlives the engine's use.
 		void SetQueueWindowBoard(const VpSkeleton::QueueWindowBoard* board);
+
+		// ---- CFA-3B: P3 made once per queued pair in the post-present slot (LaneAheadSpareWork.h, VectorEngineLaneAhead.h) ----------
+		// Render thread. The host notes the key (motion_estimate_ahead_spare) and the pathway once per frame from ResolveMotionEngine
+		// (NoteHostLaneAhead builds the policy facts from the engine's own state and the queue window board, then UpdateLaneAhead decides).
+		// UpdateLaneAhead: registers the job with the host's SpareHost on a decision of Ahead, withdraws it otherwise (never twice), and holds
+		// the analysis-lane raise "P3 ahead" only while the key resolves on, the matcher runs and the pathway is VP-V.
+		void NoteHostLaneAhead(const std::string& key, bool originalPathway);
+		void UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway);
+		// The render frame's estimate of (from, to): true = the slot made it (taken from the ring; `*slot` is its host slot; the render skips
+		// ONLY the estimate), false = estimate now (counted with the slot's last reason). False and uncounted for a pair the slot did not make.
+		bool ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot = nullptr);
+		bool LaneAheadRegistered() const;
+		LaneAhead::P3AheadTally P3AheadCounts() const;
+		// "P3 ahead: N made in the slot, M at render (<top cause>)" (+ held-back / refusal words); empty until the job was first wanted.
+		std::string P3AheadStatusLine() const;
+		// True while the slot owns the pairs (registered, last slot decision Ahead / RingFull): the render-side ahead (AheadSchedule::TryAhead)
+		// is held back, counted, and runs again as the visible fallback the moment the slot stops producing.
+		bool LaneAheadSupersedesPrivate();
+		// The renderer's matcher (RunDejudderEstimate on the P13 luma views) and its one chain ring (Dejudder::AheadSchedule).
+		void BindLaneAheadEstimate(LaneAhead::EstimateFn estimate);
+		bool LaneAheadEstimateBound() const;
+		void BindLaneAheadRing(LaneAhead::AheadRing* ring);
+		// TEST SEAM: stands in for SpareOf(host), the memo's Acquire and the matcher; the product graph is the catalog's. Never used in the product.
+		void BindLaneAheadForTesting(VpSkeleton::SpareHost* spare, LaneAhead::AcquireFn acquire, LaneAhead::EstimateFn estimate);
 		// Contract: set AND clear on the render thread or under renderMutex (an estimate reads the pointer once and
 		// calls it without a lock); the hook object may be destroyed only after the clear has returned.
 		void SetPreEstimateHook(IPreEstimateHook* hook) override;
@@ -632,6 +657,14 @@ namespace VpMotion
 
 		Vpv::Skeleton::SceneDemand sceneDemand_;   // the U7 raise (SyncSceneDemand); owner key = this
 		const void* host_ = nullptr;
+		// CFA-3B: the slot job's state (made on first use) and its helpers (VectorEngine.cpp).
+		std::unique_ptr<LaneAhead::LaneAheadState> laneAhead_;
+		LaneAhead::LaneAheadState& LaneAheadStateOf();
+		LaneAhead::Input LaneAheadFactsNow(const std::string& key);
+		bool LaneAheadPairFrom(uint64_t from, LaneAhead::EntryKey* out) const;
+		VpSkeleton::SpareHost* LaneAheadSpare(LaneAhead::LaneAheadState& s) const;
+		void SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want);
+		void WithdrawLaneAhead(LaneAhead::LaneAheadState& s);
 		void SyncP1AheadDemand(uint8_t aheadDepth);
 		void ClearP1AheadDemand();
 		bool p1AheadDeclared_ = false;

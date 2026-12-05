@@ -586,6 +586,9 @@ namespace Vpv
 			const std::string producerSegment = h.vectorEngine.ProducerStatusSegment();
 			if (!producerSegment.empty())
 				text += (text.empty() ? std::string() : std::string("; ")) + producerSegment;
+			const std::string p3AheadLine = h.vectorEngine.P3AheadStatusLine();   // CFA-3B: the post-present slot's P3, never log-only
+			if (!p3AheadLine.empty())
+				text += (text.empty() ? std::string() : std::string("; ")) + p3AheadLine;
 			return text;
 		}
 	}

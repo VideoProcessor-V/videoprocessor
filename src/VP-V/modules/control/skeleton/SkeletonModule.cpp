@@ -1586,6 +1586,15 @@ namespace Vpv
 			return st && st->settings.FaceWanted();
 		}
 		bool SkeletonModule::TapRegistered(const void* host) const { return VpFrameAnalysis::SourceFrameTap::Wants(host); }
+		std::shared_ptr<const VpSkeleton::Graph> SkeletonModule::LaneGraphOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
+			const std::shared_ptr<VpSkeleton::LaneState> ls = b ? b->lane.State() : nullptr;
+			if (!ls || !ls->graph.valid)
+				return nullptr;
+			return std::shared_ptr<const VpSkeleton::Graph>(ls, &ls->graph);   // aliasing: the graph lives as long as its lane state
+		}
 		size_t SkeletonModule::HostStates() const
 		{
 			size_t n = 0;

@@ -242,6 +242,7 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "opticalFlowCostTrust", e.opticalFlowCostTrust);
 	Put(o, "opticalFlowFbCheck", e.opticalFlowFbCheck);
 	Put(o, "opticalFlowOnDemand", e.opticalFlowOnDemand);
+	Put(o, "motionEstimateAheadSpare", e.motionEstimateAheadSpare);
 	Put(o, "interpolation", e.interpolation);
 	Put(o, "interpolationFallback", e.interpolationFallback);
 	Put(o, "interpolationFillGaps", e.interpolationFillGaps);

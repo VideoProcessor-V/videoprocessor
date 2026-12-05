@@ -88,6 +88,7 @@ namespace Vpv
             t.defaults.push_back({ "appearance_screen_white_measured", "off" });
             t.defaults.push_back({ "occlusion_mask", "off" });
             t.defaults.push_back({ "optical_flow_on_demand", "auto" });
+            t.defaults.push_back({ "motion_estimate_ahead_spare", "auto" });
             t.defaults.push_back({ "source_resolution_frame_bound", "on" });
             t.defaults.push_back({ "temporal_detail", "off" });
             t.defaults.push_back({ "td_limit_kappa", "1.0" });
@@ -210,6 +211,7 @@ namespace Vpv
                 u.toggles.push_back({ "interpolation_fallback", "Where motion is not trusted: hold or blend", { "hold", "blend" }, "motion.consumers" });
                 u.toggles.push_back({ "intent_motion", "Ease the de-judder per shot (only ever lower)", { "on", "off" }, "motion.consumers" });
                 u.toggles.push_back({ "optical_flow_on_demand", "Optical flow on demand (when look-ahead misses)", { "auto", "on", "off" }, "motion.estimation" });
+                u.toggles.push_back({ "motion_estimate_ahead_spare", "Motion estimate ahead in the slot", { "auto", "on", "off" }, "motion.estimation" });
                 u.planned.push_back({ "motion_ahead_ms", "Motion look-ahead in milliseconds (time-based)", "motion.estimation" });
                 t.units.push_back(u);
             }

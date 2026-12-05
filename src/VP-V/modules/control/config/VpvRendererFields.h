@@ -211,6 +211,9 @@ namespace VpvRenderer
 		bool opticalFlowCostTrust = false;
 		bool opticalFlowFbCheck = false;
 		std::string opticalFlowOnDemand = "auto";   // optical_flow_on_demand (W2-C5b): auto | on | off
+		// motion_estimate_ahead_spare (CFA-3B): P3 made once per queued pair in the post-present slot. auto = off until the owner accepts the S1
+		// acceptance row (LaneAheadPolicy.h KeyOn); on = the slot runs (and raises the analysis lane while it does); off = never.
+		std::string motionEstimateAheadSpare = "auto";
 		// VP's 50/60p frame interpolation (docs/VP-interpolator-50-60-plan.md; owner
 		// defaults 2026-10-16, open for confirmation): off | auto (a non-integer
 		// source/display ratio only) | always (smooth-motion parity for video-class

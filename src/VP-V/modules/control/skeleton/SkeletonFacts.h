@@ -19,6 +19,7 @@
 #include <vector>
 
 namespace VpLaneProducts { class LightLevelKernel; }   // lane/LaneGpuLightKernel.h (not included here)
+namespace VpSkeleton { class SpareHost; struct Graph; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B)
 
 namespace Vpv
 {
@@ -265,6 +266,11 @@ namespace Vpv
 			// re-enter SkeletonModule) and external live-fill hook (invoked by AnalysisLane::LiveFillOf for externalIds_). Null = inert.
 			using SealObserver = std::function<void(uint64_t seq, const std::vector<VpSkeleton::ProductFrameResult>& results)>;
 			using ExternalLiveFill = std::function<bool(const VpSkeleton::Node& n, uint64_t seq, int liveIndex, VpAncestry::Header& hdr, uint32_t missing)>;
+			// CFA-3B (P3 in the post-present slot): the host's spare slot and the product graph of its lane, for a component that registers a
+			// slot job (JobRegistry). RENDER THREAD ONLY. Null = no lane (analysis_lane off and no raising demand) or the Original pathway:
+			// the caller shows that visibly and keeps its own path. The graph is held by the lane's state; a rebuild leaves the old one alive.
+			virtual VpSkeleton::SpareHost* SpareHostOf(const void* /*host*/) { return nullptr; }
+			virtual std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* /*host*/) const { return nullptr; }
 			virtual void SetSealObserver(const void* /*host*/, SealObserver /*observer*/) {}
 			virtual void SetExternalLiveFill(const void* /*host*/, ExternalLiveFill /*fill*/) {}
 		protected:

@@ -176,6 +176,9 @@ namespace Vpv
 			// The host lane's current lease of `product` (IExternalDemand::LeaseFor); empty without a lane or the product. Any thread.
 			VpSkeleton::LaneLease LeaseFor(const void* host, VpSkeleton::ProductId product) override;
 			bool LaneExpected(const void* host) const override { return Active(host); }
+			// CFA-3B: IExternalDemand::SpareHostOf (the SpareOf slot) and LaneGraphOf (the lane's current product graph). Render thread.
+			VpSkeleton::SpareHost* SpareHostOf(const void* host) override { return SpareOf(host); }
+			std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* host) const override;
 			// External-demand entries held for `host` (tests / diagnostics). Every entry of a host is erased at its GpuReleased / Shutdown and when
 			// a new renderer is found at the address of a dead one, so a renderer recreated at the same pointer never inherits a stale demand.
 			size_t ExternalEntriesOf(const void* host) const;
