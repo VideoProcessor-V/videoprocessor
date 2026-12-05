@@ -233,12 +233,15 @@ namespace Tests
 			Assert::IsTrue(evalSotaRan > 0, L"control: given at construction, the SOTA detectors run on the same frames");
 		}
 
-		// ---- H2 / E1c criterion (4): classical frames never confirm an ABR step mark -----------------------------------------------
+		// ---- H2 / E1c criterion (4): classical frames never confirm an ABR step mark in the product configuration ----------------------
+		// LS-IN-SIDT3 A18: the switch is left at its product default (classicalPairConfirm = false). With the switch on, the classical-pair
+		// confirm is reachable again in this evaluation build (Gemini F6; ChainStepMarkTests::A18_ClassicalPairConfirmIsReachableWhenItsSwitchIsOn),
+		// so "switched on and still held" no longer describes the contract; what the product runs is pinned here.
 		TEST_METHOD(H2_StepMarkClassicalPairNeverConfirms)
 		{
 			C::StepMarkSettings s;
 			s.enabled = true;
-			s.classicalPairConfirm = true;   // even switched on, the closed E1c gate holds it
+			Assert::IsFalse(s.classicalPairConfirm, L"fixture: the product default keeps the classical-pair confirm off");
 			C::ChainStepMark sm(s);
 			C::StepMarkLatchContext ctx;
 			ctx.latched = true;
