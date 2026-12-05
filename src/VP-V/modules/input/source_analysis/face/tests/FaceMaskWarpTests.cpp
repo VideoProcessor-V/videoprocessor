@@ -3,9 +3,12 @@
 //
 // input.source_analysis/face (brief C): CPU reference (ONNX Runtime CPU EP) vs DirectML EP on a D3D12 device created on the
 // WARP software adapter (no hardware adapter touched):
-//   - FaceMaskWarpTests (Category "GpuWarp", runs in every default WARP sweep without VP_FACE_MODEL): verifies DirectML-WARP
-//     session creation, WARP adapter selection, raw head parity, box IoU/score parity, and packed payload parity against CPU EP
-//     on a programmatic 9-head YuNet stub graph.
+//   - FaceMaskWarpTests (Category "GpuWarp", runs in every default WARP sweep without VP_FACE_MODEL):
+//       * a PLUMBING smoke on the constant-head stub (StubKind::ValidTwoFaces: every head is a constant plus ReduceMean(input) * 0,
+//         so no head depends on the input): DirectML-WARP session creation, WARP adapter selection, decode / map / pack. It is
+//         NOT a parity check: identical constants on both backends say nothing about the arithmetic;
+//       * the real CPU-vs-WARP parity on StubKind::InputDependentHeads (every head = Sigmoid(Conv(input))): both backends match
+//         an analytical double-precision reference within a derived float32 bound, on two inputs whose heads differ.
 //   - FaceMaskWarpCorpusTests (Category "Corpus", guarded 1:1 by HardwarePrerequisites::RequireOrSkip(Kind::Corpus)): verifies
 //     CPU EP vs DirectML-WARP parity on the full YuNet 2026may ONNX model across the procedural two-face and no-face 1080p fixtures.
 
@@ -89,15 +92,92 @@ namespace VideoProcessorTest
 				worst = (std::max)(worst, std::abs(int(cpu.bytes[i]) - int(warp.bytes[i])));
 			Assert::IsTrue(worst <= 1, (std::wstring(what) + L": cells and soft mask within one code").c_str());
 		}
+
+		// ---- StubKind::InputDependentHeads: analytical reference and its derived float32 bound ---------------------------------
+		const int kDependentStrides[3] = { 8, 16, 32 };
+
+		const std::vector<float>& Head(const FaceMask::RawHeads& r, int head, int si)
+		{
+			return head == 0 ? r.cls[si] : head == 1 ? r.obj[si] : r.bbox[si];
+		}
+
+		// The law of FaceFixture::DependentLaw evaluated in double on the exact float32 input and float32 weights the sessions get.
+		std::vector<double> DependentReference(const FaceMask::ModelInput& in, int head, int si)
+		{
+			const int s = kDependentStrides[si];
+			const int cols = in.width / s, rows = in.height / s, m = FaceFixture::DependentHeadChannels(head);
+			const size_t plane = size_t(in.width) * size_t(in.height);
+			std::vector<double> out(size_t(m) * size_t(rows) * size_t(cols));
+			for (int ch = 0; ch < m; ++ch)
+			{
+				const double w = double(FaceFixture::DependentWeight(head, ch, s));
+				const double b = double(FaceFixture::DependentLaw(head, ch).bias);
+				for (int r = 0; r < rows; ++r)
+					for (int c = 0; c < cols; ++c)
+					{
+						double sum = 0.0;
+						for (int p = 0; p < 3; ++p)
+							for (int y = 0; y < s; ++y)
+								for (int x = 0; x < s; ++x)
+									sum += w * double(in.planes[size_t(p) * plane + size_t(r * s + y) * size_t(in.width) + size_t(c * s + x)]);
+						const double z = sum + b;
+						out[(size_t(ch) * size_t(rows) + size_t(r)) * size_t(cols) + size_t(c)] = 1.0 / (1.0 + std::exp(-z));
+					}
+			}
+			return out;
+		}
+
+		// Derived bound for |backend - reference| on one head (one backend; not fitted to any run):
+		//   pre-activation z = sum of N = 3 s^2 products w * x plus the bias. Any float32 evaluation order (sequential, pairwise,
+		//   blocked GEMM, FMA) is within (N + 2) u (sum |w x| + |b|) of the exact value (first-order bound: N - 1 additions,
+		//   one rounding per product, the bias add), u = 2^-24 the float32 unit roundoff. sum |w x| <= |gain| * max(x), because
+		//   every weight is gain / (3 s^2) and x <= max over both inputs (<= 255).
+		//   Sigmoid has slope <= 1/4, so the output error is <= errZ / 4, plus the activation's own approximation error.
+		//   kActivationBudget = 2^-16 (~256 ulp at 1.0) is the assumed ceiling for the approximated float32 logistic
+		//   implementations (ORT MLAS on CPU, DirectML on WARP); it is an assumption stated here, not a value read from a run.
+		double DependentBound(const FaceMask::ModelInput& a, const FaceMask::ModelInput& b, int head, int si)
+		{
+			const double u = std::ldexp(1.0, -24);
+			const double kActivationBudget = std::ldexp(1.0, -16);
+			const int s = kDependentStrides[si];
+			const double n = 3.0 * double(s) * double(s);
+			double maxX = 0.0;
+			for (float v : a.planes) maxX = (std::max)(maxX, double(std::fabs(v)));
+			for (float v : b.planes) maxX = (std::max)(maxX, double(std::fabs(v)));
+			double bound = 0.0;
+			for (int ch = 0; ch < FaceFixture::DependentHeadChannels(head); ++ch)
+			{
+				const FaceFixture::DependentHeadLaw law = FaceFixture::DependentLaw(head, ch);
+				const double zMag = std::fabs(double(law.gain)) * maxX + std::fabs(double(law.bias));
+				const double errZ = (n + 2.0) * u * zMag;
+				bound = (std::max)(bound, 0.25 * errZ + kActivationBudget);
+			}
+			return bound;
+		}
+
+		void AssertHeadNearReference(const std::vector<float>& got, const std::vector<double>& ref, double bound, const std::wstring& what)
+		{
+			Assert::AreEqual(ref.size(), got.size(), (what + L": head size").c_str());
+			double worst = 0.0;
+			for (size_t k = 0; k < ref.size(); ++k)
+				worst = (std::max)(worst, std::fabs(double(got[k]) - ref[k]));
+			Logger::WriteMessage((std::string("face.mask input-dependent stub |head - reference| = ") + std::to_string(worst) +
+				" (bound " + std::to_string(bound) + ")").c_str());
+			Assert::IsTrue(worst <= bound, (what + L": within the derived float32 bound of the reference").c_str());
+		}
 	}
 
 	TEST_CLASS(FaceMaskWarpTests)
 	{
 	public:
-		BEGIN_TEST_METHOD_ATTRIBUTE(SyntheticYuNetHeadsMatchBetweenCpuAndDirectMlOnWarp)
+		// Plumbing smoke only (formerly SyntheticYuNetHeadsMatchBetweenCpuAndDirectMlOnWarp, which claimed a parity it could not
+		// test): the ValidTwoFaces stub's heads are constants (Add(const, ReduceMean(input) * 0)), so equal heads on CPU and WARP
+		// prove the sessions open on the right adapters and the decode / map / pack path runs, not that the arithmetic agrees.
+		// The parity check is InputDependentStubHeadsMatchCpuReferenceAndDirectMlOnWarp below.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConstantHeadStubOpensAndDecodesOnCpuAndDirectMlWarpPlumbingSmoke)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(SyntheticYuNetHeadsMatchBetweenCpuAndDirectMlOnWarp)
+		TEST_METHOD(ConstantHeadStubOpensAndDecodesOnCpuAndDirectMlWarpPlumbingSmoke)
 		{
 			const FaceFixture::TempStubModel stub(128, 128, FaceFixture::StubKind::ValidTwoFaces);
 			FaceMask::Detector cpu, warp;
@@ -111,7 +191,71 @@ namespace VideoProcessorTest
 			const ParityRun cRun = ExecuteDetectorRun(cpu, plane, 128);
 			const ParityRun wRun = ExecuteDetectorRun(warp, plane, 128);
 			Assert::AreEqual(size_t(2), cRun.faces.size(), L"synthetic graph emits two faces");
-			AssertCpuWarpParity(cRun, wRun, L"synthetic two-face stub");
+			AssertCpuWarpParity(cRun, wRun, L"synthetic two-face stub (plumbing: constant heads)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InputDependentStubHeadsMatchCpuReferenceAndDirectMlOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InputDependentStubHeadsMatchCpuReferenceAndDirectMlOnWarp)
+		{
+			const FaceFixture::TempStubModel stub(128, 128, FaceFixture::StubKind::InputDependentHeads);
+			FaceMask::Detector cpu, warp;
+			Assert::IsTrue(cpu.Open(WarpTestConfig(FaceMask::Backend::Cpu, stub.path, 128)),
+				WarpWide("CPU input-dependent stub opens: " + cpu.LastError()).c_str());
+			Assert::IsTrue(warp.Open(WarpTestConfig(FaceMask::Backend::DirectMlWarp, stub.path, 128)),
+				WarpWide("DirectML on WARP opens: " + warp.LastError()).c_str());
+			Assert::IsTrue(warp.DeviceName().find("WARP") != std::string::npos, L"the WARP adapter, never a hardware one");
+
+			// Two inputs with different content: a flat mid-grey and a noisy diagonal gradient (both 256x256 -> model 128x128).
+			const FaceFixture::Plane flat = FaceFixture::UniformPlane(256, 256, 502u);
+			FaceFixture::Canvas canvas(256, 256, 0.0);
+			canvas.Gradient(20.0, 230.0);
+			canvas.Noise(16.0, 777u);
+			const FaceFixture::Plane ramp = canvas.ToLuma10();
+			FaceMask::ModelInput inFlat, inRamp;
+			Assert::IsTrue(FaceMask::BuildModelInput(flat.View(1), 128, inFlat));
+			Assert::IsTrue(FaceMask::BuildModelInput(ramp.View(2), 128, inRamp));
+
+			FaceMask::RawHeads cFlat, wFlat, cRamp, wRamp;
+			Assert::IsTrue(cpu.RunRaw(inFlat, cFlat), WarpWide("cpu run: " + cpu.LastError()).c_str());
+			Assert::IsTrue(warp.RunRaw(inFlat, wFlat), WarpWide("warp run: " + warp.LastError()).c_str());
+			Assert::IsTrue(cpu.RunRaw(inRamp, cRamp), WarpWide("cpu run: " + cpu.LastError()).c_str());
+			Assert::IsTrue(warp.RunRaw(inRamp, wRamp), WarpWide("warp run: " + warp.LastError()).c_str());
+
+			for (int head = 0; head < 3; ++head)
+				for (int si = 0; si < 3; ++si)
+				{
+					const std::vector<double> refFlat = DependentReference(inFlat, head, si);
+					const std::vector<double> refRamp = DependentReference(inRamp, head, si);
+					const double bound = DependentBound(inFlat, inRamp, head, si);
+					const std::wstring what = L"head " + std::to_wstring(head) + L" stride index " + std::to_wstring(si);
+
+					// Negative control (input dependence): the two references differ by more than twice the bound somewhere, so a
+					// backend whose heads ignored the input could not stay within the bound of both references.
+					double interInput = 0.0;
+					for (size_t k = 0; k < refFlat.size(); ++k)
+						interInput = (std::max)(interInput, std::fabs(refFlat[k] - refRamp[k]));
+					Assert::IsTrue(interInput > 2.0 * bound, (what + L": the two inputs give different heads").c_str());
+
+					AssertHeadNearReference(Head(cFlat, head, si), refFlat, bound, what + L" cpu flat");
+					AssertHeadNearReference(Head(wFlat, head, si), refFlat, bound, what + L" warp flat");
+					AssertHeadNearReference(Head(cRamp, head, si), refRamp, bound, what + L" cpu ramp");
+					AssertHeadNearReference(Head(wRamp, head, si), refRamp, bound, what + L" warp ramp");
+				}
+
+			// Negative control (why the old test was only plumbing): the constant-head stub gives bit-identical heads for these
+			// two different inputs, so a parity check on it cannot see the arithmetic.
+			const FaceFixture::TempStubModel constant(128, 128, FaceFixture::StubKind::ValidTwoFaces);
+			FaceMask::Detector constCpu;
+			Assert::IsTrue(constCpu.Open(WarpTestConfig(FaceMask::Backend::Cpu, constant.path, 128)),
+				WarpWide("CPU constant stub opens: " + constCpu.LastError()).c_str());
+			FaceMask::RawHeads kFlat, kRamp;
+			Assert::IsTrue(constCpu.RunRaw(inFlat, kFlat), WarpWide("constant stub run: " + constCpu.LastError()).c_str());
+			Assert::IsTrue(constCpu.RunRaw(inRamp, kRamp), WarpWide("constant stub run: " + constCpu.LastError()).c_str());
+			for (int head = 0; head < 3; ++head)
+				for (int si = 0; si < 3; ++si)
+					Assert::IsTrue(Head(kFlat, head, si) == Head(kRamp, head, si), L"the constant-head stub ignores its input");
 		}
 	};
 
