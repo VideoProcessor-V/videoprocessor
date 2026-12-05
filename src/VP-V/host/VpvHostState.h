@@ -1219,19 +1219,6 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	void WaitForDequeueLocked(
 		std::unique_lock<std::mutex>& lock,
 		bool wakeOnCalibrationPattern = false);
-	static bool WaitForDequeueBillFallback(
-		LibplaceboVideoRenderer& r,
-		std::unique_lock<std::mutex>& lock,
-		bool alreadyReady)
-	{
-		if (!alreadyReady)
-		{
-			r.m_queueChanged.wait(lock, [&r]() {
-				return r.m_stopRequested || r.CanDequeueLocked();
-			});
-		}
-		return false;
-	}
 	void OnTimedVideoFrame(VideoFrame& videoFrame, const FileFrameTiming& timing);
 	bool FileFrameSlotFreeLocked() const;
 	bool WaitForFileFrameSlot(uint32_t timeoutMs);

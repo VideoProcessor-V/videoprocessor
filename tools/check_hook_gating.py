@@ -156,7 +156,7 @@ ALLOW_CALLEES = [
                r"OnProfileRuleApplied|OnSettingsLoaded|PrepareGpuDevice|OnGpuReleased|OnQueueFlush|"
                r"OnStateAccepted|IsOriginalPathway|PlanPresentInterval|TryCreateAlphaFormatter|FillNativeAnalysisBytes)",
      "reason": "Re-graft minimal host seams (host\\VpvLvrSeam.h, host\\LvrHostAccess.inl, segments\\CoreSegments.inl, "
-               "segments\\EntranceHostMembers.inl): pathway-plumbing / lifecycle seams + VP-V-only NV12/P016 file-source encoding dispatch (no-op for all Bill encodings; all 16 runtime hooks are verified // VPV-GATED directly). "
+               "segments\\EntranceHostMembers.inl): pathway-plumbing / lifecycle seams + VP-V-only NV12/P016 file-source encoding dispatch (VP-V-only encodings; Bill encodings fall through to Bill's lines; all 16 runtime hooks are verified // VPV-GATED directly). "
                "Proof: OriginalPathwayByteIdenticalToBill, OriginalPathwayMatrixTests, EntranceHookTests, VectorEngineHookTests, FileFrameTests."},
     {"callee": r"(?:Vpv::TemporalHistoryColor::(?:Apply|MakeScope|Scope)|(?:cached\.|processed->)?vpColor\.(?:Matches|Record))",
      "reason": "TemporalRenderer.h Extended Range history-color seam (host\\VpvTemporalHistoryColor.h, Hunt 2 08 #1, ruling #798): "

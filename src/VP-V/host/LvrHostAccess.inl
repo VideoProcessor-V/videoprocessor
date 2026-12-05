@@ -2326,8 +2326,11 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	bool wakeOnCalibrationPattern)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
+	// Bill's own wait statements follow this call at both sites (the Original pathway runs exactly those).
+	// A false return on the VP-V pathway leaves m_stopRequested || CanDequeueLocked() true under the same lock
+	// (the checks at the end of this function), so Bill's wait predicate is already satisfied and never blocks.
 	if (originalPathway)
-		return RendererState::WaitForDequeueBillFallback(r, lock, alreadyReady);
+		return false;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	const bool isPreviewSite = alreadyReady || r.m_previewWaiting;
 	if (isPreviewSite)
@@ -2553,6 +2556,7 @@ void VpvHostAccess::ApplyRenderParameters(void* h, const std::string& chromaUpsc
 	}
 }
 
+// VP-V-only encodings; Bill encodings fall through to Bill's lines (nullptr: Bill's own throw follows the call).
 std::unique_ptr<IVideoFrameFormatter> VpvHostAccess::TryCreateAlphaFormatter(
 	VideoFrameEncoding encoding,
 	bool dolbyVisionTunnel)
@@ -2562,16 +2566,24 @@ std::unique_ptr<IVideoFrameFormatter> VpvHostAccess::TryCreateAlphaFormatter(
 	{
 		return std::unique_ptr<IVideoFrameFormatter>(new CTwoPlane420VideoFrameFormatter());
 	}
-	throw std::runtime_error("libplacebo does not support this capture format");
+	return nullptr;
 }
 
-void VpvHostAccess::FillNativeAnalysisBytes(
+// True (both sizes set) only for the VP-V two-plane file encodings; false leaves both untouched so
+// Bill's own two lines run (Bill's VideoState::BytesPerRow throws for Nv12, hence the guard comes first).
+bool VpvHostAccess::FillNativeAnalysisBytes(
 	const VideoState& state,
 	size_t& nativeBytes,
 	size_t& nativeRowBytes)
 {
+	if (state.videoFrameEncoding != Vpv::FileEncoding::kNv12 &&
+		state.videoFrameEncoding != Vpv::FileEncoding::kP016)
+	{
+		return false;
+	}
 	nativeBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(state));
 	nativeRowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(state));
+	return true;
 }
 
 // VPV-GATED
