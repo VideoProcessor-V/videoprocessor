@@ -471,6 +471,7 @@ if (tile < int(tiles) && g.y < ts) {
 		// The host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive) and every such render
 		// calls AutoFactors, so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed
 		// before the next walk. Both epoch and aheadSeenEpoch start at 0, so the first walk runs without a consumer.
+		ApplyPostedDiscontinuities();   // SR-6: a capture-thread cause lands before this frame is walked
 		const uint64_t curEpoch = epoch.load(std::memory_order_acquire);
 		if (autoReset.load(std::memory_order_acquire) || aheadSeenEpoch != curEpoch) return;
 		// The within-era dedup: a sequence at or below the last walked one was already judged in this era. A new era (a
@@ -815,6 +816,26 @@ if (tile < int(tiles) && g.y < ts) {
 		nativeTried = false;
 		nativeReadbackFailed.store(false, std::memory_order_release);
 		gpu = nullptr;
+	}
+
+	void Monitor::PostDiscontinuity(const char* cause)
+	{
+		std::lock_guard<std::mutex> lock(postMutex);
+		if (postedCauses.size() >= 64) postedCauses.erase(postedCauses.begin());   // bounded while no frame runs; each cause is one era change, the newest are kept
+		postedCauses.emplace_back(cause ? cause : "discontinuity");
+		postedAny.store(true, std::memory_order_release);
+	}
+
+	void Monitor::ApplyPostedDiscontinuities()
+	{
+		if (!postedAny.load(std::memory_order_acquire)) return;
+		std::vector<std::string> causes;
+		{
+			std::lock_guard<std::mutex> lock(postMutex);
+			causes.swap(postedCauses);
+			postedAny.store(false, std::memory_order_release);
+		}
+		for (const std::string& text : causes) Discontinuity(text.c_str());
 	}
 
 	void Monitor::Discontinuity(const char* cause)
@@ -1610,6 +1631,7 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::Frame(pl_gpu g, pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double seconds)
 	{
 		if (!g || !dispatch) return;
+		ApplyPostedDiscontinuities();
 		// One call, in the order the monitor always had: clock and release, GPU set-up, collect the finished
 		// copies, what the source is, then the tile copy. (The renderer uses FrameBegin / FrameSubmit instead.)
 		const bool bound = frameBound.load(std::memory_order_acquire);
@@ -1624,6 +1646,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::FrameBegin(const pl_frame& source, uint64_t sourceSequence, double seconds)
 	{
+		ApplyPostedDiscontinuities();
 		// CPU only, no GPU call: the frame-bound clock and release (the decision of this frame may see
 		// the results released here), then what the source is. The GPU work follows in FrameSubmit.
 		const bool bound = frameBound.load(std::memory_order_acquire);

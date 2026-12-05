@@ -243,6 +243,10 @@ namespace SourceResolutionMonitor
 		void Discontinuity(const char* cause);
 		// Test seam: exactly Discontinuity(cause), calling inWindow() just before autoReset is stored (epoch and cause already published).
 		void DiscontinuityWithWindowForTest(const char* cause, const std::function<void()>& inWindow);
+		// SR-6: for a NON-render thread (the capture / graph thread). The cause is queued (text copied) and applied, in post order, on the
+		// render thread at the start of its next frame boundary (Frame, FrameBegin, LookAheadFrameCoded), so the era change lands between
+		// frames and not at whatever point of a frame the other thread happened to run. Render-thread callers keep Discontinuity().
+		void PostDiscontinuity(const char* cause);
 
 		// ---- Frame-bound mode (resync Q3; default off = the behaviour before, exactly) ----
 		// On: the decision for render sequence s (AutoFactor / AutoFactors renderSequence) uses only
@@ -833,6 +837,10 @@ namespace SourceResolutionMonitor
 		Job job;
 		std::atomic<bool> discontinuityPending{ false };   // SR-10: a Discontinuity() cause waits for the worker (text in pendingCauseText)
 		mutable std::mutex causeMutex;                              // leaf lock: the owned cause texts below
+		std::mutex postMutex;                               // leaf lock: postedCauses (PostDiscontinuity)
+		std::vector<std::string> postedCauses;
+		std::atomic<bool> postedAny{ false };
+		void ApplyPostedDiscontinuities();                  // render thread, at a frame boundary
 		std::string pendingCauseText, renderCauseText;
 		bool haveRenderCause = false;
 		std::atomic<uint64_t> streamKey{ 0 };                       // R3 (SetStreamKey)
