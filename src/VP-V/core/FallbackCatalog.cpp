@@ -3,6 +3,7 @@
 // Out-of-line FallbackCatalog decision builders and trackers (see FallbackCatalog.h).
 #include <VP-V/core/FallbackCatalog.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -940,6 +941,25 @@ namespace FallbackCatalog
 			return Released("capture extension");
 		return Engaged("capture extension", "capture routes off for this renderer (no extension slot): the CPU formatters "
 			"and the render upload");
+	}
+
+	Decision RateAssumed(const std::vector<GeneralRate::AssumedRate>& assumed)
+	{
+		if (assumed.empty())
+			return Released("rate assumed");
+		std::vector<GeneralRate::AssumedRate> sorted(assumed);
+		std::stable_sort(sorted.begin(), sorted.end(),
+			[](const GeneralRate::AssumedRate& a, const GeneralRate::AssumedRate& b) { return a.site < b.site; });
+		std::string reason;
+		for (const GeneralRate::AssumedRate& rate : sorted)
+		{
+			char hz[32];
+			std::snprintf(hz, sizeof(hz), "%.3f", rate.hz);
+			if (!reason.empty())
+				reason += "; ";
+			reason += std::string("assuming ") + hz + " Hz for " + rate.site;
+		}
+		return Engaged("rate assumed", reason);
 	}
 
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged)

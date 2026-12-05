@@ -139,6 +139,7 @@ namespace GeneralRate
 			return true;
 		}
 		uint64_t Uses() const { return uses.load(std::memory_order_relaxed); }
+		bool InFallback() const { return inFallback.load(std::memory_order_relaxed); }
 
 	private:
 		std::atomic<bool> inFallback{ false };

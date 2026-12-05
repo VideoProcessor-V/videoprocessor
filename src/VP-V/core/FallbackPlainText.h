@@ -150,6 +150,8 @@ namespace FallbackPlainText
 			{ "projector framing", "Projector command framing fell back to script mode after no response" },
 			{ "nets: bypassed", "One or more neural-network passes were bypassed" },
 			{ "nets: degraded", "One or more neural-network passes are running in a degraded mode" },
+			{ "rate assumed in the player", "A frame rate in the player is not measured yet, so a typical rate is assumed until it is" },
+			{ "rate assumed", "A frame rate is not measured yet, so a typical rate is assumed until it is" },
 			{ "capture GPU unpack", "Capture-card frames are being unpacked on the processor instead of the graphics card" },
 			{ "native RGB GPU unpack", "Native RGB capture frames are being converted on the processor instead of the graphics card" },
 			{ "delay budget", "Playback queue timing was adjusted to stay within the delay budget" },

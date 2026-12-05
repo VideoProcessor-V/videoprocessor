@@ -120,6 +120,7 @@
     <ClInclude Include="..\VP-V\modules\motion\estimation\ProducerStages.h" />
     <ClInclude Include="..\VP-V\modules\control\config\VpvProfileQueueAdvice.h" />
     <ClInclude Include="..\VP-V\core\lib\GeneralRate.h" />
+    <ClInclude Include="..\VP-V\core\lib\GeneralRateAssumed.h" />
     <ClInclude Include="..\VP-V\core\lib\GeneralRateLog.h" />
     <ClInclude Include="..\VP-V\core\lib\RefreshKey.h" />
     <ClInclude Include="..\VP-V\modules\input\queue_timing\DirectShowRatePolicy.h" />

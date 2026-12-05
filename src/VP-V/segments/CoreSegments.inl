@@ -1266,6 +1266,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 #endif
     h.SyncFallback(PicturePrecision::Precision(
         h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.vpvSettings.fboFloat32));
+    const uint64_t rateGeneration = GeneralRate::AssumedRatesGeneration();
+    if (rateGeneration != h.rateAssumedSynced)
+    {
+        h.rateAssumedSynced = rateGeneration;   // P6-RATE: the unmeasured-rate fallbacks in force (CB-A-3)
+        h.SyncFallback(FallbackCatalog::RateAssumed(GeneralRate::AssumedRatesSnapshot()));
+    }
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
     frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.vpvSettings.fboFloat32);
 #endif
