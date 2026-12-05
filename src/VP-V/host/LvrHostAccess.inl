@@ -2391,10 +2391,12 @@ void VpvHostAccess::OnFrameDequeued(
 
 	// Fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows, on the VP-V pathway only (this spot also runs on
 	// the Original pathway; the blob stays published until the first VP-V frame after a return).
-	if (!s->pipelineSlots.OriginalPathway())
+	const bool originalOnDequeue = s->pipelineSlots.OriginalPathway();
+	if (!originalOnDequeue)
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 	// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
-	s->passTimerHook.AttachCompileCounter(&s->shaderCompile, s->cache);
+	// L2-A-M1: attach compile attribution to PassTimerHook on the VP-V pathway only so Original does zero extra pl_cache reads.
+	s->passTimerHook.AttachCompileCounter(originalOnDequeue ? nullptr : &s->shaderCompile, originalOnDequeue ? nullptr : s->cache);
 	const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache);
 	if (gapCompile.logLine)
 		DebugLog::Log("%s", ShaderCompileCounter::FormatGapLine(gapCompile.added, sourceSequence, gapCompile.stages).c_str());
@@ -3767,14 +3769,19 @@ void VpvHostAccess::AfterRender(
 	}
 	s.ReportRenderErrors();
 	s.dynamicDrive.CollectMeasurements();
-	// Fix soak-shader: the frame window closes. Growth of the shared pl_cache inside it is a shader compile on this thread
-	// (the worker's own jobs are told apart by their bracket); logged with the source sequence, the first kMaxLogged only.
-	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
-	if (compiled.logLine)   // L2 stage A: the owners of the growth (render_image passes, marked stages, the unmarked rest)
-		DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(compiled.added, sourceSequence, compiled.stages).c_str());
-	if (compiled.summaryLine)
-		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
-			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
+	// Fix soak-shader / L2: on Original or failed renders (where AfterPresent does not run), close the frame window here.
+	// On rendered VP-V frames, close it at the end of AfterPresent so Frame 1's own deferred FrameQuiet work
+	// (SourceResolutionMonitor::SubmitTiles) is billed to Frame 1 rather than falsely counted as after Frame 1.
+	// Frame 2..N AfterPresent compiles are still 100% counted as after-first-frame because firstClosed_ is already true.
+	if (s.pipelineSlots.OriginalPathway() || !rendered)
+	{
+		const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
+		if (compiled.logLine)   // L2 stage A: the owners of the growth (render_image passes, marked stages, the unmarked rest)
+			DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(compiled.added, sourceSequence, compiled.stages).c_str());
+		if (compiled.summaryLine)
+			DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+				static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
+	}
 	RendererExtension::NotifyAfterRender(
 		&s,
 		static_cast<int64_t>(sourceSequence),
@@ -3919,6 +3926,12 @@ void VpvHostAccess::AfterPresent(
 		s.lastRenderMs,
 		captureRateHz);
 	s.shaderCompile.Mark(s.cache, "after_present presenter");   // L2 stage A gap mark
+	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
+	if (compiled.logLine)
+		DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(compiled.added, sourceSequence, compiled.stages).c_str());
+	if (compiled.summaryLine)
+		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
 }
 
 // =========================================================================

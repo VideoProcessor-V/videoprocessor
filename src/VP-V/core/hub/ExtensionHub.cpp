@@ -481,6 +481,27 @@ namespace Vpv
 			if (c.seq >= 0)
 				ComputeOnce::SetThreadFrame(c.seq, "hub", static_cast<int64_t>(c.phase));   // compute-once frame scope (no-op when off)
 			bool handled = false;
+			if (c.phase == RE::FramePhase::Entrance)
+			{
+				// L2: let product fill owners observe c.image and register on Frame 1 BEFORE SkeletonModule::OnFrame(Entrance)
+				// calls RunDeferredLive(c.seq), so Frame 1 compiles its own fills instead of spilling them onto Frame 2.
+				ISkeletonModule* deferredSkeleton = nullptr;
+				for (auto& m : modules_)
+				{
+					const char* const name = m->Name();
+					if (name && std::strcmp(name, "control.skeleton") == 0)
+					{
+						deferredSkeleton = m.get();
+						continue;
+					}
+					try { if (DispatchPhase(*m, c)) handled = true; } catch (...) { Contain(c, m->Name()); }
+				}
+				if (deferredSkeleton)
+				{
+					try { if (DispatchPhase(*deferredSkeleton, c)) handled = true; } catch (...) { Contain(c, deferredSkeleton->Name()); }
+				}
+				return handled;
+			}
 			for (auto& m : modules_)
 				if (fanOut || !handled) { try { if (DispatchPhase(*m, c)) handled = true; } catch (...) { Contain(c, m->Name()); } }
 			return handled;
