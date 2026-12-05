@@ -1998,17 +1998,61 @@ namespace Tests
 					Assert::AreEqual(std::string("invalid_table_params_fallback_placeholder"), std::string(res.fallbackReason), label);
 				};
 
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = 0.0; checkForgedInvalidParams(b, L"sampleHours == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = -3.0; checkForgedInvalidParams(b, L"sampleHours < 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = nan; checkForgedInvalidParams(b, L"sampleHours == NaN"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.sampleHours = inf; checkForgedInvalidParams(b, L"sampleHours == Inf"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.nativeShots = 0; checkForgedInvalidParams(b, L"nativeShots == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.nativeShots = -10; checkForgedInvalidParams(b, L"nativeShots < 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.nul[C::kClassK8].sd = 0.0; checkForgedInvalidParams(b, L"nul sd == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.nul[C::kClassK16].sd = -0.05; checkForgedInvalidParams(b, L"nul sd < 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.alt[C::kClassRational].sd = 0.0; checkForgedInvalidParams(b, L"alt sd == 0"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.nul[C::kClassGeneric].mean = nan; checkForgedInvalidParams(b, L"nul mean == NaN"); }
-				{ C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10); b.tables.alt[C::kClassGeneric].mean = inf; checkForgedInvalidParams(b, L"alt mean == Inf"); }
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = 0.0;
+					checkForgedInvalidParams(b, L"sampleHours == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = -3.0;
+					checkForgedInvalidParams(b, L"sampleHours < 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = nan;
+					checkForgedInvalidParams(b, L"sampleHours == NaN");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.sampleHours = inf;
+					checkForgedInvalidParams(b, L"sampleHours == Inf");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.nativeShots = 0;
+					checkForgedInvalidParams(b, L"nativeShots == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.nativeShots = -10;
+					checkForgedInvalidParams(b, L"nativeShots < 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.nul[C::kClassK8].sd = 0.0;
+					checkForgedInvalidParams(b, L"nul sd == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.nul[C::kClassK16].sd = -0.05;
+					checkForgedInvalidParams(b, L"nul sd < 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.alt[C::kClassRational].sd = 0.0;
+					checkForgedInvalidParams(b, L"alt sd == 0");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.nul[C::kClassGeneric].mean = nan;
+					checkForgedInvalidParams(b, L"nul mean == NaN");
+				}
+				{
+					C::DepthNullTable b = MakeValidCalibratedTable(C::BitDepthClass::N10);
+					b.tables.alt[C::kClassGeneric].mean = inf;
+					checkForgedInvalidParams(b, L"alt mean == Inf");
+				}
 
 				// Contradictory metadata (tables.placeholder == true or mismatched depthClass) must also refuse calibrated status:
 				{

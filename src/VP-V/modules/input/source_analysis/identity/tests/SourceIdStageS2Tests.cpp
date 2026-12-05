@@ -1207,8 +1207,22 @@ namespace Tests
 						for (int k = 0; k < 4; ++k, ++tSec)
 						{
 							C::AxisObservation ox, oy;
-							ox.verify = &vx; ox.axisLen = kUhdW; ox.floorCodes = 0.29; ox.probeRan = true; ox.shotId = shot; ox.timeUs = tSec * 1000000; ox.rasterW = kUhdW; ox.rasterH = kUhdH;
-							oy.verify = &vy; oy.axisLen = kUhdH; oy.floorCodes = 0.29; oy.probeRan = true; oy.shotId = shot; oy.timeUs = tSec * 1000000; oy.rasterW = kUhdW; oy.rasterH = kUhdH;
+							ox.verify = &vx;
+							ox.axisLen = kUhdW;
+							ox.floorCodes = 0.29;
+							ox.probeRan = true;
+							ox.shotId = shot;
+							ox.timeUs = tSec * 1000000;
+							ox.rasterW = kUhdW;
+							ox.rasterH = kUhdH;
+							oy.verify = &vy;
+							oy.axisLen = kUhdH;
+							oy.floorCodes = 0.29;
+							oy.probeRan = true;
+							oy.shotId = shot;
+							oy.timeUs = tSec * 1000000;
+							oy.rasterW = kUhdW;
+							oy.rasterH = kUhdH;
 							ev.Submit(0, ox, u);
 							ev.Submit(1, oy, u);
 						}
