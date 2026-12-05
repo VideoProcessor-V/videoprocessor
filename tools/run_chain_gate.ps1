@@ -205,9 +205,8 @@ if (-not $NoPatternLibTests) {
     & $patternScript -OutDir (Join-Path $OutDir "pattern-lib") | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw "pattern library self test failed (run_pattern_lib_tests.ps1 exit $LASTEXITCODE)" }
 }
-$vstest = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vstest.console.exe -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -like "*TestPlatform*" } | Select-Object -First 1
-if (-not $vstest) { throw "vstest.console.exe not found" }
+. (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
+$vstestExe = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 $trx = Join-Path $OutDir "chain-gate.trx"
 Remove-Item $trx -ErrorAction SilentlyContinue
 $saved = @{}
@@ -277,7 +276,7 @@ try {
     # vstest writes "Test Run Failed." to stderr; under Stop that would end the script before the TRX
     # is read, so the run itself is not allowed to throw (the TRX decides).
     $ErrorActionPreference = "Continue"
-    & $vstest.FullName $Dll /Platform:x64 "/TestCaseFilter:$filter" "/Logger:trx;LogFileName=$trx" 2>&1 | ForEach-Object { "$_" }
+    & $vstestExe $Dll /Platform:x64 "/TestCaseFilter:$filter" "/Logger:trx;LogFileName=$trx" 2>&1 | ForEach-Object { "$_" }
     $ErrorActionPreference = "Stop"
 }
 finally {

@@ -40,11 +40,11 @@ $repo = Split-Path -Parent $PSScriptRoot
 if (-not $TestDll) { $TestDll = Join-Path $repo "x64\Release\VideoProcessor-Test.dll" }
 if (-not $Out) { $Out = Join-Path (Split-Path -Parent $Tunnel) ("lldv-vs-tunnel-" + (Get-Date -Format "yyyyMMdd-HHmmss")) }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
-$vstest = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe" | Select-Object -First 1
-if (-not $vstest) { throw "vstest.console.exe not found" }
+. (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
+$vstestExe = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 
 function Run-Test([string]$filter, [string]$trx) {
-    & $vstest.FullName $TestDll "/TestCaseFilter:$filter" "/Logger:trx;LogFileName=$trx" "/ResultsDirectory:$Out" | Out-Null
+    & $vstestExe $TestDll "/TestCaseFilter:$filter" "/Logger:trx;LogFileName=$trx" "/ResultsDirectory:$Out" | Out-Null
     $xml = Get-Content (Join-Path $Out $trx) -Raw
     if ($xml -match '<Counters total="(\d+)" executed="(\d+)" passed="(\d+)" failed="(\d+)"') {
         Write-Host "  $filter : passed $($Matches[3]) of $($Matches[1]), failed $($Matches[4])"

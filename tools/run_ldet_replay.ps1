@@ -32,21 +32,11 @@ if (-not $dll) {
 
 $vstest = $VsTestExe
 if (-not $vstest) {
-	$defaultVsTest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
-	if (Test-Path $defaultVsTest) {
-		$vstest = $defaultVsTest
-	} else {
-		$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-		if (Test-Path $vswhere) {
-			$found = & $vswhere -latest -products * -find 'Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe' 2>$null | Select-Object -First 1
-			if ($found -and (Test-Path $found)) {
-				$vstest = $found
-			}
-		}
-	}
+	. (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
+	$vstest = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 }
 if (-not $vstest -or -not (Test-Path $vstest)) {
-	Write-Error "vstest.console.exe not found (pass -VsTestExe or install Visual Studio TestWindow)"
+	Write-Error "vstest.console.exe not found (pass -VsTestExe or install Visual Studio with TestPlatform)"
 	exit 1
 }
 

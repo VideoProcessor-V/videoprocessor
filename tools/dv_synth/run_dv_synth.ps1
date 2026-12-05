@@ -35,10 +35,11 @@ if ($Regenerate -or -not (Test-Path (Join-Path $Corpus "robust-1080p24\truth.txt
 }
 $jobs = Join-Path $Out "jobs.txt"
 & $python -I (Join-Path $here "run_dv_synth.py") jobs $Corpus $jobs
-$vstest = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\Common7\IDE\Extensions\TestPlatform\vstest.console.exe" | Select-Object -First 1
+. (Join-Path $PSScriptRoot '..\lib\VpTestPlatform.ps1')
+$vstestExe = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 $dll = Join-Path $Build "VideoProcessor-Test.dll"
 $env:VP_TEST_DV_SYNTH_CORPUS = $Corpus
-& $vstest.FullName $dll "/TestCaseFilter:$cpu" "/Logger:trx;LogFileName=dv-synth-cpu.trx" "/ResultsDirectory:$Out"
+& $vstestExe $dll "/TestCaseFilter:$cpu" "/Logger:trx;LogFileName=dv-synth-cpu.trx" "/ResultsDirectory:$Out"
 if (-not $SkipGpu) {
     if ((Get-CimInstance Win32_Battery).BatteryStatus -ne 2) { throw "GPU tests need mains power" }
     $env:VP_TEST_GPU = "hardware"
@@ -48,6 +49,6 @@ if (-not $SkipGpu) {
     $env:VP_TEST_DV_RENDER_CORPUS = Join-Path $Corpus "acc-1080p24-p5-r210-low8"
     $env:VP_TEST_DV_RENDER_OUT = Join-Path $Out "corpus-render"
     $env:VP_TEST_DV_RENDER_EVERY = "2"
-    & $vstest.FullName $dll "/TestCaseFilter:$gpu" "/Logger:trx;LogFileName=dv-synth-gpu.trx" "/ResultsDirectory:$Out"
+    & $vstestExe $dll "/TestCaseFilter:$gpu" "/Logger:trx;LogFileName=dv-synth-gpu.trx" "/ResultsDirectory:$Out"
     & $python -I (Join-Path $here "run_dv_synth.py") analyze $Corpus $jobs (Join-Path $Out "renders") (Join-Path $Out "report.json")
 }
