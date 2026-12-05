@@ -8,6 +8,7 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
+#include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -1433,11 +1434,6 @@ for (int q = 0; q < 4; q++) {
 				why = "RGB/multi-component plane (band_memo serves YCbCr luma only)";
 				return false;
 			}
-			if (c.pict)
-			{
-				why = "cropped active-picture border (band_memo blurs full plane)";
-				return false;
-			}
 			if (params.memo == nullptr || seq == 0u)
 			{
 				why = params.memo == nullptr ? "no skeleton memo bound" : "frame sequence 0 (unkeyed)";
@@ -1452,8 +1448,23 @@ for (int q = 0; q < 4; q++) {
 			key.sigmaPx = WideSigma(c.geometry.scale);
 			key.law = VpUnit::BandMemo::Law::Low;
 			key.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
+			// E3b: a cropped picture asks for the crop variant over the half samples wholly inside the picture
+			// (the shader masks the others with PIC_HALF_IN); the texture stays half-plane sized, 0 outside the rect.
+			GrainSplit::Gpu::ActiveRect halfRect;
+			if (c.pict)
+			{
+				halfRect.x0 = (static_cast<int>(c.picRect[0]) + 1) / 2;
+				halfRect.y0 = (static_cast<int>(c.picRect[1]) + 1) / 2;
+				halfRect.x1 = (std::min)(c.halfW, (static_cast<int>(c.picRect[2]) + 1) / 2);
+				halfRect.y1 = (std::min)(c.halfH, (static_cast<int>(c.picRect[3]) + 1) / 2);
+				if (halfRect.x1 <= halfRect.x0 || halfRect.y1 <= halfRect.y0)
+				{
+					why = "active-picture crop leaves no half-resolution samples for band_memo";
+					return false;
+				}
+			}
 			pin = params.memo->Acquire(VpSkeleton::kBandMemo, seq, VpSkeleton::AcquireForm::Gpu,
-				VpUnit::BandMemo::ToVariant(key));
+				c.pict ? Vpv::GrainBand::BandMemoVariantFor(key, halfRect) : VpUnit::BandMemo::ToVariant(key));
 			if (!pin.Ok() || !pin.gpu.Valid() || pin.gpu.resource == nullptr)
 			{
 				const std::string detail = params.memo->LastCause(VpSkeleton::kBandMemo);
@@ -1497,7 +1508,8 @@ for (int q = 0; q < 4; q++) {
 			}
 			if (c.pict)
 			{
-				why = "cropped active-picture border (P11 spans frame rect)";
+				// E3b: the P11 crop product carries no grain-split bands (re_s2/re_s4.w), which this reader requires.
+				why = "active-picture crop: the P11 crop variant carries no grain-split band energies; private path";
 				return false;
 			}
 			if (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0))
