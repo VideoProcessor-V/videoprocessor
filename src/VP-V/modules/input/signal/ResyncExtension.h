@@ -183,6 +183,8 @@ namespace Vpv
 			// Bound hosts (tests / diagnostics) and bindings that found the slot table full.
 			static size_t BoundHosts();
 			static unsigned long long BindOverflows();
+			// IN-A-10: HostBinding destructors that hit the bounded drain with a snapshot copy still outstanding.
+			static uint64_t LeakedSnapshotsAtTeardown();
 			// Exceptions the hub contained in this module for `host` (shown as a fallback line, never log-only).
 			static unsigned long long ContainedFaults(const void* host);
 		};

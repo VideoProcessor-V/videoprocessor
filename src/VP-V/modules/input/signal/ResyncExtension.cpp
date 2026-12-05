@@ -66,6 +66,11 @@ namespace Vpv
 				static std::atomic<unsigned long long> n{ 0 };
 				return n;
 			}
+			std::atomic<uint64_t>& LeakedSnapshots()
+			{
+				static std::atomic<uint64_t> n{ 0 };
+				return n;
+			}
 			std::atomic<unsigned long long>& Faults()
 			{
 				static std::atomic<unsigned long long> n{ 0 };
@@ -306,8 +311,27 @@ namespace Vpv
 			}
 			// Drain any in-flight off-render-thread readers holding a shared_ptr snapshot so neither
 			// HostResync nor its host-owned Shadow/Drive references can be destroyed while in use.
+			//
+			// IN-A-10: the drain is BOUNDED. The longest legitimate off-render-thread reader section is one hook or
+			// status call on a capture or status thread (a handful of map lookups and one status string: well under
+			// a frame, so under 50 ms even when descheduled); kDrainBoundMs = 2000 is about 40x that, long enough
+			// that a healthy reader is never cut short, short enough that a LEAKED snapshot cannot hang shutdown.
+			// On expiry the leak is counted, logged and shown as a Fallbacks line; the leaked copy keeps only the
+			// HostResync object alive and is never used by a live reader, so the destructor goes on.
+			constexpr std::chrono::milliseconds kDrainBoundMs(2000);
+			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + kDrainBoundMs;
 			while (state_.use_count() > 1)
+			{
+				if (std::chrono::steady_clock::now() >= deadline)
+				{
+					LeakedSnapshots().fetch_add(1, std::memory_order_relaxed);
+					DebugLog::Log("Resync: a resync snapshot of a renderer was still held %lld ms after teardown began "
+						"(a leaked reader copy); teardown continues without it",
+						static_cast<long long>(kDrainBoundMs.count()));
+					break;
+				}
 				std::this_thread::yield();
+			}
 		}
 
 		// ---- Lookup --------------------------------------------------------------------------------
@@ -398,6 +422,7 @@ namespace Vpv
 			return n;
 		}
 
+		uint64_t ResyncExtension::LeakedSnapshotsAtTeardown() { return LeakedSnapshots().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::BindOverflows() { return Overflows().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::ContainedFaults(const void* host)
 		{
@@ -635,6 +660,10 @@ namespace Vpv
 				const unsigned long long faults = h ? h->faults.load(std::memory_order_relaxed) : Faults().load(std::memory_order_relaxed);
 				if (faults != 0)
 					lines.push_back("resync_fault (" + std::to_string(faults) + " resync callback exception(s) contained; resync may be incomplete)");   // W1-C2a A5: one FallbackStatus id
+				const uint64_t leaked = LeakedSnapshots().load(std::memory_order_relaxed);
+				if (leaked != 0)
+					lines.push_back("resync_leaked_snapshot (" + std::to_string(leaked) +
+						" renderer teardown(s) ended with a resync snapshot still held; a reader leaked it)");
 				if (Overflows().load(std::memory_order_relaxed) != 0 && ctx.host && !h)
 					lines.push_back("resync_host_table: no resync state for this renderer (host table full); resync is off");
 			}
