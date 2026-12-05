@@ -122,6 +122,7 @@ namespace Gpu
 
 		// ---- PASS C4B (L-3 / CHR-MEDIUM-1): Bilinear Smooth Layer-4 Add-Back Apply on Coded Chroma Grid ----
 		extern const char* const kPassChromaSmoothGuard;
+		extern const char* const kPassChromaDilateGuard;
 
 		// ---- PASS C4-LM-ONLY (Pass 4 SC-11 realTimeLmOnly): Ultra-light 0-LDS L+M apply skipping Layer-4 blur & smooth guard ----
 		extern const char* const kPassChromaApplyLmOnly;
@@ -133,6 +134,13 @@ namespace Gpu
 		// ---- HIGH-NEW-01: Compact 2-Texel (8-Float / 32-Byte) Live Zero-Copy Chroma GPU Counter Summary Reduction ----
 		extern const char* const kPassChromaCounterSummaryHeader;
 		extern const char* const kPassChromaCounterSummary;
+
+		// ---- P-TD2 D1: GPU mirror of the CPU CHR-HIGH-4 anchor held-out veto (Cb only, like the CPU) + its cell counter ----
+		extern const char* const kPassChromaAnchorVetoHeader;
+		extern const char* const kPassChromaAnchorVeto;
+		extern const char* const kPassChromaGateCopy;
+		extern const char* const kPassChromaAnchorVetoCountHeader;
+		extern const char* const kPassChromaAnchorVetoCount;
 
 		// ---- Pillar-2 Speedup #2 + BLOCKER-2: 100% GPU-Resident 32-Slot Chroma Rolling-Median A2ePriorHistory ----
 		extern const char* const kPassChromaEbHistoryUpdate;
@@ -263,6 +271,8 @@ namespace Gpu
 		size_t activeRefCount = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
+		size_t anchorHeldOutVetoCells = 0; // P-TD2 D1: anchor-ref cells vetoed by the CHR-HIGH-4 held-out structure check
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -284,6 +294,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
 		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -308,6 +321,8 @@ namespace Gpu
 		size_t activeRefCount = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
+		size_t anchorHeldOutVetoCells = 0; // P-TD2 D1: anchor-ref cells vetoed by the CHR-HIGH-4 held-out structure check
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -329,6 +344,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
 		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -554,6 +572,7 @@ namespace Gpu
 		pl_tex outDelivDeltaTex_ = nullptr;
 		pl_tex outDiagFlagsTex_ = nullptr;
 		pl_tex outGuardCellTex_ = nullptr;
+		pl_tex guardDilUvTex_ = nullptr; // P-TD C7: 3x3 max-dilated per-channel add-back fractions (RG32F cell grid)
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex chCounterSummaryTex_ = nullptr;
 		pl_tex ebPriorTex_ = nullptr;
@@ -676,6 +695,8 @@ namespace Gpu
 			std::string c4GeomSitedHdr;
 			std::array<std::string, 4> c4Hdr;
 			std::string csumHdr;
+			std::string anchorVetoHdr;
+			std::string anchorVetoCountHdr;
 
 			void Clear() { *this = ChromaCoreHeaderCache{}; }
 		};

@@ -4,7 +4,8 @@
 // The P7 slot byte form is CameraLink::EncodeRecordPod / DecodeRecordPod (global_model/link/CameraRecordPool.h, magic CRD1),
 // the codec the producer writes (CameraFitWorker / CameraFitProducer). These tests pin what a P9 / FixedLagSmoother consumer
 // reads through it (L-B4 audit MUST 1: coverage of the removed duplicate P7SlotCodec moved here):
-//   1. round-trip: every field the codec carries survives; blocks / objects stay off the slot;
+//   1. round-trip: every field the codec carries survives (P-CAMERA-ACQUIRE Addendum 2: CRD4 also carries `blocks` and the on-time
+//      block, pinned by the Crd4 tests below);
 //   2. refusal: a short output buffer encodes nothing, a short input or a bad magic decodes nothing (the target is untouched);
 //   3. smoother parity: a FixedLagSmoother fed decoded records smooths exactly like one fed the originals.
 // CPU only.
@@ -13,9 +14,12 @@
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelTemporal.h>
 #include <VP-V/core/Products.h>
 #include "CppUnitTest.h"
+#include "CameraLinkTestSupport.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -68,10 +72,97 @@ namespace VideoProcessorTest
 		template <class M>
 		std::pair<int64_t, int64_t> GridOf(const M&, long) { return std::make_pair(int64_t(-1), int64_t(-1)); }
 
+		// P-CAMERA-ACQUIRE Addendum 2: a CRD4 record carries its block section, so the encode buffer is no longer the 1 KB fixed part.
+		// 1 MiB holds every record these tests encode (the largest is a 240 x 135 grid with all eight arrays: 32400 x 20 B + the fixed part).
+		constexpr size_t kPodTestBuffer = size_t(1) << 20;
+
 		size_t PodEncode(const CameraMotion& m, std::vector<uint8_t>& buf)
 		{
-			buf.assign(CameraLink::kRecordPodMaxBytes, 0);
+			buf.assign(kPodTestBuffer, 0);
 			return CameraLink::EncodeRecordPod(m, buf.data(), buf.size());
+		}
+
+		// ---- P-CAMERA-ACQUIRE Addendum 2 (pinned contract), detected so this file compiles on the base ------------------------------
+		// CameraLink::kRecordPodMagic == 0x43524434 ("CRD4"); CRD3 = 0x43524433 still decodes (kRecordPodMagicV3: a namespace-scope constant
+		// cannot be detected without breaking the base build, so the tests use its pinned VALUE).
+		constexpr uint32_t kCrd4Magic = 0x43524434u;
+		constexpr uint32_t kCrd3Magic = 0x43524433u;
+		constexpr uint32_t kCrd2Magic = 0x43524432u;
+		// The array mask, LSB first: label, resX, resY, modelX, modelY, objectId, tinyMover, excluded; bytes per cell of each array.
+		constexpr uint8_t kMaskAll = 0xFF;
+		constexpr uint8_t kMaskExcluded = 0x80;
+		constexpr size_t kArrayCellBytes[8] = { 1, 4, 4, 4, 4, 1, 1, 1 };
+		// The CRD4 parts after CRD3 (design 1a / 1b): the on-time block (uint8 onTimeFlags + uint64 p2Epoch) and the block section header
+		// (int32 gridW, int32 gridH, double blockSize, float absThresholdPx, float relThreshold, uint8 arrayMask).
+		constexpr size_t kOnTimeBlockBytes = 1 + 8;
+		constexpr size_t kBlockSectionHeaderBytes = 4 + 4 + 8 + 4 + 4 + 1;
+		constexpr size_t kCrd3BytesPinned = 611;
+
+		namespace Crd4Probe
+		{
+			using namespace ::CameraLink;
+			// CONTRACT: size_t CameraLink::RecordPodBytesFor(int gridW, int gridH, uint8_t arrayMask, size_t objects). The call is dependent
+			// (its first argument's type is a template parameter), so the name is looked up when the template is used: absent at the base,
+			// where the fallback answers 0.
+			template <class W>
+			auto BytesFor(W gridW, int gridH, uint8_t mask, size_t objects, int) -> decltype(size_t(RecordPodBytesFor(gridW, gridH, mask, objects)))
+			{
+				return RecordPodBytesFor(gridW, gridH, mask, objects);
+			}
+			template <class W>
+			size_t BytesFor(W, int, uint8_t, size_t, long) { return 0; }
+		}
+		size_t PodBytesFor(int gridW, int gridH, uint8_t mask, size_t objects) { return Crd4Probe::BytesFor(gridW, gridH, mask, objects, 0); }
+
+		// A grid of `w` x `h` blocks of 16 px. allArrays: the eight per-block arrays (Upload mode: CPU labels); else `excluded` only (a
+		// labelsOnGpu record: the GPU label pass computes the rest, CameraMotion.h). Every value differs from its neighbours, signs and -0
+		// included, so a swapped, shifted or rounded array cannot compare equal.
+		std::shared_ptr<BlockData> TestBlocks(int w, int h, bool allArrays)
+		{
+			auto b = std::make_shared<BlockData>();
+			b->gridW = w;
+			b->gridH = h;
+			b->blockSize = 16.0;
+			b->absThresholdPx = 0.8125f;
+			b->relThreshold = 0.0625f;
+			const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+			b->excluded.resize(n);
+			for (size_t i = 0; i < n; ++i)
+				b->excluded[i] = uint8_t(i % 3 == 0 ? 1 : 0);
+			if (!allArrays)
+				return b;
+			b->label.resize(n);
+			b->resX.resize(n);
+			b->resY.resize(n);
+			b->modelX.resize(n);
+			b->modelY.resize(n);
+			b->objectId.resize(n);
+			b->tinyMover.resize(n);
+			for (size_t i = 0; i < n; ++i)
+			{
+				const float f = static_cast<float>(i);
+				b->label[i] = uint8_t(i % 4);
+				b->resX[i] = i == 0 ? -0.0f : 0.125f * f - 1.5f;
+				b->resY[i] = -0.375f * f + 0.0009765625f;
+				b->modelX[i] = 12.25f + 1.0e-3f * f;
+				b->modelY[i] = -3.5f - 2.5e5f * f;
+				b->objectId[i] = uint8_t((i * 7u) % 251u);
+				b->tinyMover[i] = uint8_t(i % 2);
+			}
+			return b;
+		}
+
+		template <class T>
+		bool SameBytes(const std::vector<T>& a, const std::vector<T>& b)
+		{
+			return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+		}
+
+		uint32_t MagicOf(const std::vector<uint8_t>& buf)
+		{
+			uint32_t m = 0;
+			std::memcpy(&m, buf.data(), sizeof(m));
+			return m;
 		}
 	}
 
@@ -110,7 +201,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(a.samples, b.samples); Assert::AreEqual(a.hypotheses, b.hypotheses); Assert::AreEqual(a.costMicros, b.costMicros);
 			Assert::AreEqual(a.picture.left, b.picture.left); Assert::AreEqual(a.picture.top, b.picture.top);
 			Assert::AreEqual(a.picture.right, b.picture.right); Assert::AreEqual(a.picture.bottom, b.picture.bottom);
-			Assert::IsTrue(!b.blocks && b.objects.empty(), L"per-block arrays and objects stay in the camera store, not the slot");
+			Assert::IsTrue(b.objects.empty(), L"the record has no objects");
 		}
 
 		TEST_METHOD(ShortBufferAndBadMagicAreRefused)
@@ -200,14 +291,16 @@ namespace VideoProcessorTest
 		// signals, layerRisk, haveObjectLayer, objectLayer, the 6 CE-WATER/C4 signal doubles, plus POD1-H2 absThresholdPx (603 B)
 		// while still decoding legacy 366-byte CRD1 payloads and refusing corrupt magic, truncated CRD2 tails, or out-of-range
 		// objectLayer.type without touching target.
-		// P-CAMERA-ACQUIRE (B2, pinned contract): the encoder now writes CRD3 = CRD2 + blockGridW / blockGridH (611 B; P8 reads its label
-		// grid from the P7 slot instead of the camera pool). kRecordPodMagicV2 names CRD2, which still decodes (control below).
+		// P-CAMERA-ACQUIRE (B2, pinned contract): CRD3 = CRD2 + blockGridW / blockGridH (611 B; P8 reads its label grid from the P7 slot
+		// instead of the camera pool). kRecordPodMagicV2 names CRD2, which still decodes (control below).
+		// P-CAMERA-ACQUIRE Addendum 2 (pinned contract): the encoder now writes CRD4 = CRD3 + the on-time block + the block section; its
+		// length is RecordPodBytesFor(grid, array mask, objects). The record below is a labelsOnGpu record, so it carries `excluded` only.
+		// CRD3 (611 B) still decodes, with blocks == nullptr (control below), like CRD2 and CRD1.
 		TEST_METHOD(Crd2PreservesVerdictFlagsSignalsAndDecodesLegacyCrd1)
 		{
 			constexpr size_t kCrd1Bytes = 366;
 			constexpr size_t kCrd2Bytes = 603;
-			constexpr size_t kCrd3Bytes = 611;   // CRD2 + two 4-byte grid sizes
-			constexpr uint32_t kCrd2Magic = 0x43524432u;   // "CRD2" (CameraLink::kRecordPodMagicV2 at the package tip)
+			constexpr size_t kCrd3Bytes = kCrd3BytesPinned;   // CRD2 + two 4-byte grid sizes
 			constexpr size_t kObjectLayerTypeOffset = 454;
 
 			CameraMotion a = PodRec(108);
@@ -241,20 +334,27 @@ namespace VideoProcessorTest
 			a.objectLayer.cx = -142.5;
 			a.objectLayer.cy = 88.25;
 			Assert::IsTrue(SetGrid(a, 240, 135, 0), L"CONTRACT: CameraMotion::blockGridW / blockGridH exist");
+			std::shared_ptr<BlockData> aBlocks = TestBlocks(240, 135, false);
+			aBlocks->absThresholdPx = static_cast<float>(a.absThresholdPx);   // the CRD2 tail writes the blocks' threshold when it is set
+			a.blocks = aBlocks;
+			const size_t kCrd4Bytes = PodBytesFor(240, 135, kMaskExcluded, 0);
+			Assert::IsTrue(kCrd4Bytes > 0, L"CONTRACT: CameraLink::RecordPodBytesFor exists");
 
 			std::vector<uint8_t> buf;
 			const size_t n = PodEncode(a, buf);
-			Assert::AreEqual(kCrd3Bytes, n, L"CRD3 encoded byte length");
-			Assert::IsTrue(n <= CameraLink::kRecordPodMaxBytes, L"CRD3 fits the 1 KB P7 slot");
+			Assert::AreEqual(kCrd4Bytes, n, L"CRD4 encoded byte length = RecordPodBytesFor(240, 135, excluded only, no objects)");
+			Assert::IsTrue(PodBytesFor(0, 0, 0, 0) <= CameraLink::kRecordPodMaxBytes,
+				L"the CRD4 fixed part still fits the declared 1 KB (the block section is the P7 SizeRule's per-cell term)");
 			uint32_t magic = 0;
 			std::memcpy(&magic, buf.data(), sizeof(magic));
-			Assert::AreEqual<uint32_t>(CameraLink::kRecordPodMagic, magic, L"EncodeRecordPod writes CRD3 magic");
-			Assert::AreEqual<uint32_t>(0x43524433u, magic, L"CRD3 magic value");
+			Assert::AreEqual<uint32_t>(CameraLink::kRecordPodMagic, magic, L"EncodeRecordPod writes CRD4 magic");
+			Assert::AreEqual<uint32_t>(kCrd4Magic, magic, L"CRD4 magic value");
 
-			// Encode must refuse buffers shorter than CRD3 (including exact CRD2 / CRD1 size: never silently downgrade).
-			std::vector<uint8_t> shortOut(kCrd3Bytes - 1, 0);
-			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), shortOut.size()), L"1 byte short of CRD3 encodes nothing");
-			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), kCrd2Bytes), L"CRD2-sized buffer must not silently truncate CRD3");
+			// Encode must refuse buffers shorter than CRD4 (including exact CRD3 / CRD2 / CRD1 size: never silently downgrade).
+			std::vector<uint8_t> shortOut(kCrd4Bytes - 1, 0);
+			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), shortOut.size()), L"1 byte short of CRD4 encodes nothing");
+			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), kCrd3Bytes), L"CRD3-sized buffer must not silently truncate CRD4");
+			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), kCrd2Bytes), L"CRD2-sized buffer must not silently truncate CRD4");
 			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), kCrd1Bytes), L"CRD1-sized buffer must not silently truncate CRD2");
 
 			// (a) Full CRD2 round-trip into a pre-dirtied target preserves every v2 field and v1 prefix.
@@ -271,8 +371,9 @@ namespace VideoProcessorTest
 			b.haveObjectLayer = false;
 			b.absThresholdPx = 99.0;
 			SetGrid(b, 1, 1, 0);
-			Assert::IsTrue(CameraLink::DecodeRecordPod(buf.data(), n, b), L"CRD3 decode succeeds");
-			Assert::IsTrue(GridOf(a, 0) == GridOf(b, 0), L"CRD3: the block grid round-trips");
+			Assert::IsTrue(CameraLink::DecodeRecordPod(buf.data(), n, b), L"CRD4 decode succeeds");
+			Assert::IsTrue(GridOf(a, 0) == GridOf(b, 0), L"CRD4: the CRD3 block grid round-trips");
+			Assert::IsTrue(b.blocks != nullptr && SameBytes(a.blocks->excluded, b.blocks->excluded), L"CRD4: the excluded mask round-trips");
 			Assert::AreEqual(a.seq, b.seq);
 			Assert::AreEqual(a.absThresholdPx, b.absThresholdPx, 0.0, L"POD1-H2: absThresholdPx round-trips in CRD2");
 			Assert::IsTrue(a.reason == b.reason);
@@ -321,6 +422,21 @@ namespace VideoProcessorTest
 				const CameraMotion gridDefaults;
 				Assert::IsTrue(GridOf(c2, 0) == GridOf(gridDefaults, 0), L"CRD2 carries no block grid");
 				Assert::IsFalse(GridOf(a, 0) == GridOf(c2, 0), L"control: CRD3 preserves the grid CRD2 drops");
+				Assert::IsTrue(c2.blocks == nullptr, L"CRD2 carries no block section");
+			}
+
+			// (a3) Backward compatibility: a CRD3 payload (the first 611 B with the CRD3 magic) still decodes with the CRD3 grid and no block
+			// section (blocks == nullptr: a consumer of the blocks fails closed and counts the miss).
+			{
+				std::vector<uint8_t> crd3Buf(buf.begin(), buf.begin() + kCrd3Bytes);
+				const uint32_t crd3Magic = kCrd3Magic;
+				std::memcpy(crd3Buf.data(), &crd3Magic, sizeof(crd3Magic));
+				CameraMotion c3 = a;   // pre-dirty the blocks to ensure CRD3 resets them
+				Assert::IsTrue(CameraLink::DecodeRecordPod(crd3Buf.data(), crd3Buf.size(), c3), L"CRD3 payload still decodes");
+				Assert::AreEqual(a.seq, c3.seq);
+				Assert::AreEqual(a.verdictFlags, c3.verdictFlags);
+				Assert::IsTrue(GridOf(a, 0) == GridOf(c3, 0), L"CRD3 keeps its grid");
+				Assert::IsTrue(c3.blocks == nullptr, L"CRD3 carries no block section");
 			}
 
 			// (b) Backward compatibility: legacy 366-byte CRD1 payload decodes cleanly with v1 fields intact
@@ -332,6 +448,7 @@ namespace VideoProcessorTest
 
 			CameraMotion legacy = a;   // pre-dirty every v2 field to ensure CRD1 resets them to defaults
 			Assert::IsTrue(CameraLink::DecodeRecordPod(legacyBuf.data(), legacyBuf.size(), legacy), L"legacy CRD1 payload decodes cleanly");
+			Assert::IsTrue(legacy.blocks == nullptr, L"CRD1 carries no block section");
 			Assert::AreEqual(a.seq, legacy.seq);
 			Assert::AreEqual(a.pairFrom, legacy.pairFrom);
 			Assert::AreEqual(a.pairTo, legacy.pairTo);
@@ -426,8 +543,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual<uint32_t>(88u, m.objectLayer.blocks, L"sentinel objectLayer.blocks untouched");
 			};
 
-			// Corrupt magic ("CRD4" and "CRD0"; CRD3 is the current magic since P-CAMERA-ACQUIRE)
-			for (uint32_t badMagic : { 0x43524434u, 0x43524430u })
+			// Corrupt magic ("CRD5" and "CRD0"; CRD4 is the current magic since P-CAMERA-ACQUIRE Addendum 2)
+			for (uint32_t badMagic : { 0x43524435u, 0x43524430u })
 			{
 				std::vector<uint8_t> bad = buf;
 				std::memcpy(bad.data(), &badMagic, sizeof(badMagic));
@@ -436,12 +553,12 @@ namespace VideoProcessorTest
 				assertSentinelUntouched(target);
 			}
 
-			// Truncated CRD3: 1 byte short (610 B), exact CRD2 length (603 B), pre-CE-WATER CRD2 length (547 B), AND exact CRD1 length
-			// (366 B) with CRD3 magic
-			for (size_t truncLen : { kCrd3Bytes - 1, kCrd2Bytes, size_t(547), kCrd1Bytes })
+			// Truncated CRD4: 1 byte short, exact CRD3 length (611 B), exact CRD2 length (603 B), pre-CE-WATER CRD2 length (547 B), AND
+			// exact CRD1 length (366 B) with CRD4 magic
+			for (size_t truncLen : { kCrd4Bytes - 1, kCrd3Bytes, kCrd2Bytes, size_t(547), kCrd1Bytes })
 			{
 				CameraMotion target = makeSentinel();
-				Assert::IsFalse(CameraLink::DecodeRecordPod(buf.data(), truncLen, target), L"truncated CRD3 refused");
+				Assert::IsFalse(CameraLink::DecodeRecordPod(buf.data(), truncLen, target), L"truncated CRD4 refused");
 				assertSentinelUntouched(target);
 			}
 
@@ -471,6 +588,129 @@ namespace VideoProcessorTest
 				Assert::IsTrue(CameraLink::DecodeRecordPod(edge.data(), n, target), L"last valid ModelType accepted for objectLayer.type");
 				Assert::AreEqual(a.seq, target.seq);
 				Assert::IsTrue(target.objectLayer.type == ModelType::Homography);
+			}
+		}
+
+		// ---- P-CAMERA-ACQUIRE Addendum 2 (red at 27856214d + 064d540c4: the slot record is CRD3, without blocks or the on-time block) ----
+
+		// CRD4 carries every block array bit-exactly (all eight arrays: Upload mode; `excluded` only: a labelsOnGpu record) and the on-time
+		// block, and its length is RecordPodBytesFor. The sizes are derived from the pinned layout, never from running the encoder:
+		// per cell 1 + 4 + 4 + 4 + 4 + 1 + 1 + 1 = 20 B with all arrays, 1 B for `excluded`; the fixed part and the section header do
+		// not depend on the grid; the fixed part is at least CRD3 + the on-time block + the section header.
+		TEST_METHOD(Crd4RoundTripsEveryBlockArrayAndTheOnTimeBlock)
+		{
+			const int w = 7, h = 5;
+			const size_t cells = static_cast<size_t>(w) * static_cast<size_t>(h);
+			const size_t none = PodBytesFor(w, h, 0, 0);
+			Assert::IsTrue(none > 0, L"CONTRACT: CameraLink::RecordPodBytesFor exists");
+			Assert::AreEqual<uint32_t>(kCrd4Magic, CameraLink::kRecordPodMagic, L"kRecordPodMagic is CRD4");
+			Assert::IsTrue(PodBytesFor(0, 0, 0, 0) >= kCrd3BytesPinned + kOnTimeBlockBytes + kBlockSectionHeaderBytes,
+				L"the CRD4 fixed part holds CRD3, the on-time block and the block section header");
+			Assert::AreEqual(none, PodBytesFor(0, 0, 0, 0), L"no array: the grid adds nothing");
+			size_t perCell = 0;
+			for (int bit = 0; bit < 8; ++bit)
+			{
+				perCell += kArrayCellBytes[bit];
+				Assert::AreEqual(kArrayCellBytes[bit] * cells, PodBytesFor(w, h, uint8_t(1u << bit), 0) - none, L"one array: its bytes per cell");
+			}
+			Assert::AreEqual(size_t(20), perCell);
+			Assert::AreEqual(perCell * cells, PodBytesFor(w, h, kMaskAll, 0) - none, L"all eight arrays: 20 B per cell");
+			Assert::AreEqual(perCell * cells, PodBytesFor(2 * w, h, kMaskAll, 0) - PodBytesFor(w, h, kMaskAll, 0), L"linear in the cells");
+
+			const uint64_t epoch = 0x0123456789ABCDEFull;
+			for (const bool gpu : { false, true })
+			{
+				CameraMotion a = PodRec(300);
+				a.labelsOnGpu = gpu;
+				a.blocks = TestBlocks(w, h, !gpu);
+				Assert::IsTrue(CameraLinkTest::SetOnTimeBlock(a, CameraLinkTest::kOnTimeAhead, epoch, 0),
+					L"CONTRACT: CameraMotion::onTimeFlags / p2Epoch exist");
+				const uint8_t mask = gpu ? kMaskExcluded : kMaskAll;
+				std::vector<uint8_t> buf;
+				const size_t n = PodEncode(a, buf);
+				const wchar_t* lengthNote = gpu ? L"excluded only: RecordPodBytesFor(w, h, excluded)" : L"all arrays: RecordPodBytesFor(w, h, all)";
+				Assert::AreEqual(PodBytesFor(w, h, mask, 0), n, lengthNote);
+				Assert::AreEqual<uint32_t>(kCrd4Magic, MagicOf(buf));
+				CameraMotion b;
+				CameraLinkTest::SetOnTimeBlock(b, 0, 0, 0);
+				Assert::IsTrue(CameraLink::DecodeRecordPod(buf.data(), n, b), L"CRD4 decodes");
+				Assert::AreEqual(a.seq, b.seq);
+				Assert::AreEqual(a.params.h[2], b.params.h[2]);
+				Assert::AreEqual(a.labelsOnGpu, b.labelsOnGpu);
+				Assert::IsTrue(b.blocks != nullptr, L"CRD4 rebuilds the blocks");
+				const BlockData& x = *a.blocks;
+				const BlockData& y = *b.blocks;
+				Assert::AreEqual(x.gridW, y.gridW);
+				Assert::AreEqual(x.gridH, y.gridH);
+				Assert::IsTrue(std::memcmp(&x.blockSize, &y.blockSize, sizeof(double)) == 0, L"blockSize bit-exact");
+				Assert::IsTrue(std::memcmp(&x.absThresholdPx, &y.absThresholdPx, sizeof(float)) == 0, L"absThresholdPx bit-exact");
+				Assert::IsTrue(std::memcmp(&x.relThreshold, &y.relThreshold, sizeof(float)) == 0, L"relThreshold bit-exact");
+				Assert::IsTrue(SameBytes(x.label, y.label), L"label");
+				Assert::IsTrue(SameBytes(x.resX, y.resX), L"resX (bit-exact, -0 included)");
+				Assert::IsTrue(SameBytes(x.resY, y.resY), L"resY");
+				Assert::IsTrue(SameBytes(x.modelX, y.modelX), L"modelX");
+				Assert::IsTrue(SameBytes(x.modelY, y.modelY), L"modelY");
+				Assert::IsTrue(SameBytes(x.objectId, y.objectId), L"objectId");
+				Assert::IsTrue(SameBytes(x.tinyMover, y.tinyMover), L"tinyMover");
+				Assert::IsTrue(SameBytes(x.excluded, y.excluded), L"excluded");
+				const CameraLinkTest::OnTimeBlock ot = CameraLinkTest::OnTimeBlockOf(b, 0);
+				Assert::IsTrue(ot.present, L"CONTRACT: the on-time block exists");
+				Assert::AreEqual(uint64_t(CameraLinkTest::kOnTimeAhead), ot.flags, L"onTimeFlags round-trip");
+				Assert::AreEqual(epoch, ot.p2Epoch, L"p2Epoch round-trips");
+			}
+			// Negative control: the comparison sees a one-ULP change in one cell of one array.
+			const std::shared_ptr<BlockData> p = TestBlocks(w, h, true), q = TestBlocks(w, h, true);
+			uint32_t bits = 0;
+			std::memcpy(&bits, &q->modelY[cells - 1], sizeof(bits));
+			++bits;
+			std::memcpy(&q->modelY[cells - 1], &bits, sizeof(bits));
+			Assert::IsTrue(SameBytes(p->modelX, q->modelX) && !SameBytes(p->modelY, q->modelY), L"control: SameBytes is bit-exact");
+		}
+
+		// Control (Addendum 2 design 1: the decoder accepts CRD4, CRD3, CRD2 and CRD1): an older record decodes with blocks == nullptr and the
+		// on-time block at 0, so a consumer fails closed (and counts the miss) instead of reading a block section that is not there. The
+		// older payloads are the CRD4 prefix with the older magic (CRD4 = CRD3 + appended parts, CRD3 = CRD2 + grid, CRD2 = CRD1 + tail).
+		TEST_METHOD(Crd3Crd2AndCrd1StillDecodeWithoutBlocks)
+		{
+			CameraMotion a = PodRec(77);
+			a.labelsOnGpu = false;
+			a.blocks = TestBlocks(6, 4, true);
+			Assert::IsTrue(CameraLinkTest::SetOnTimeBlock(a, CameraLinkTest::kOnTimeAhead, 41, 0), L"CONTRACT: CameraMotion::onTimeFlags / p2Epoch exist");
+			std::vector<uint8_t> buf;
+			const size_t n = PodEncode(a, buf);
+			Assert::AreEqual(PodBytesFor(6, 4, kMaskAll, 0), n, L"premise: a CRD4 record with all arrays");
+			CameraMotion whole;
+			Assert::IsTrue(CameraLink::DecodeRecordPod(buf.data(), n, whole) && whole.blocks != nullptr, L"premise: CRD4 carries the blocks");
+			const struct { uint32_t magic; size_t bytes; const wchar_t* name; } olders[] = {
+				{ kCrd3Magic, kCrd3BytesPinned, L"CRD3" }, { kCrd2Magic, 603, L"CRD2" }, { CameraLink::kRecordPodMagicV1, 366, L"CRD1" } };
+			for (const auto& o : olders)
+			{
+				std::vector<uint8_t> old(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(o.bytes));
+				std::memcpy(old.data(), &o.magic, sizeof(o.magic));
+				CameraMotion b = whole;   // pre-dirtied: blocks and the on-time block set
+				Assert::IsTrue(CameraLink::DecodeRecordPod(old.data(), old.size(), b), (std::wstring(o.name) + L" still decodes").c_str());
+				Assert::AreEqual(a.seq, b.seq);
+				Assert::IsTrue(b.blocks == nullptr, (std::wstring(o.name) + L": blocks == nullptr").c_str());
+				const CameraLinkTest::OnTimeBlock ot = CameraLinkTest::OnTimeBlockOf(b, 0);
+				Assert::IsTrue(ot.flags == 0 && ot.p2Epoch == 0, (std::wstring(o.name) + L": the on-time block is 0").c_str());
+			}
+		}
+
+		// RecordPodBytesFor is what an encode needs: one byte less is refused (nothing truncated), exactly that many is accepted.
+		TEST_METHOD(AnEncodeOneByteShortOfRecordPodBytesForIsRefused)
+		{
+			for (const bool gpu : { false, true })
+			{
+				CameraMotion a = PodRec(12);
+				a.labelsOnGpu = gpu;
+				a.blocks = TestBlocks(9, 3, !gpu);
+				const size_t need = PodBytesFor(9, 3, gpu ? kMaskExcluded : kMaskAll, 0);
+				Assert::IsTrue(need > 0, L"CONTRACT: CameraLink::RecordPodBytesFor exists");
+				std::vector<uint8_t> shortBuf(need - 1, 0), exact(need, 0);
+				Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortBuf.data(), shortBuf.size()), L"one byte short: refused");
+				Assert::AreEqual(need, CameraLink::EncodeRecordPod(a, exact.data(), exact.size()), L"exactly RecordPodBytesFor: encoded");
+				CameraMotion b;
+				Assert::IsTrue(CameraLink::DecodeRecordPod(exact.data(), need, b) && b.blocks != nullptr && SameBytes(a.blocks->excluded, b.blocks->excluded));
 			}
 		}
 	};

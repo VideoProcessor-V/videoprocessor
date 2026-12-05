@@ -723,13 +723,7 @@ namespace ProductCatalogTestsNs
 					break;
 				case FlagKind::ExternalView:
 					++ext;
-					// P-CAMERA-ACQUIRE integrator ruling (2026-12-05): P3 keeps its DECLARED P2 input (a real scheduling edge) and the
-					// matcher's externalFlow hand-off is recorded exactly like P7<-P2 (this flag + the producer_chain map note). That one
-					// flag sits on a declaration; every other external view still names an input the product does NOT declare.
-					if (f.product == kP3AnalysisField && f.input == kP2VectorPair)
-						Assert::IsTrue(declared, L"P3 <- P2 external view: the P2 declaration is kept");
-					else
-						Assert::IsFalse(declared, L"external view: the input is NOT a declaration");
+					Assert::IsFalse(declared, L"external view: the input is NOT a declaration");
 					break;
 				case FlagKind::Reserved:
 					++reserved;
@@ -745,22 +739,24 @@ namespace ProductCatalogTestsNs
 			}
 			// The exact set (a new unread declaration must add its flag here AND in ProductFlags()).
 			Assert::AreEqual(size_t(2), notYet, L"P2m, P3 declare P1 and read private copies (C9; P2 closed by 15b A6)");
-			Assert::AreEqual(size_t(6), views, L"P10 -> tap view, P14g -> source-frame tap view, P15 / P15c -> FrameQuality view of the P5 tiles (WAIVER-P15DECL-01: 2 + 2), "
+			// P-CAMERA-ACQUIRE reviewer ruling (2026-12-05): P3 keeps its DECLARED P2 input and the matcher reads it through another view
+			// (the engine's externalFlow), so it is a ViewIsActual flag (declared, read through another view), not an ExternalView.
+			Assert::AreEqual(size_t(7), views,
+				L"P10 -> tap view, P14g -> source-frame tap view, P15 / P15c -> FrameQuality view of the P5 tiles (WAIVER-P15DECL-01: 2 + 2), P3 -> P2 externalFlow, "
 				L"FP3 (integrator ruling): P15 / P15c -> the CodingEvidence::SummaryRegistry view of their declared P16 (+2)");
+			{
+				bool p3View = false;
+				for (const ProductFlag& f : ProductFlags())
+					p3View = p3View || (f.product == kP3AnalysisField && f.input == kP2VectorPair && f.kind == FlagKind::ViewIsActual);
+				Assert::IsTrue(p3View, L"P3 carries the ViewIsActual flag on its declared P2 (the matcher's externalFlow seed)");
+			}
 			for (ProductId p : { kQualityPattern, kQualityPatternCausal }) {
 				bool flagged = false;
 				for (const ProductFlag& f : ProductFlags())
 					flagged = flagged || (f.product == p && f.input == kP5MonitorTiles && f.kind == FlagKind::ViewIsActual && std::string(f.note).find("identity/FrameQuality.h") != std::string::npos);
 				Assert::IsTrue(flagged, L"P15 / P15c carry the ViewIsActual flag that names identity/FrameQuality.h");
 			}
-			Assert::AreEqual(size_t(3), ext, L"P7 reads P2 via FlowOf; P8 reads the P7 record's fit field (P2); P3's matcher takes P2 as externalFlow");
-			{
-				// P-CAMERA-ACQUIRE ruling: the P3 <- P2 flag exists and is shaped like P7 <- P2 (ExternalView, a C<n> item, a note).
-				bool p3Flagged = false;
-				for (const ProductFlag& f : ProductFlags())
-					p3Flagged = p3Flagged || (f.product == kP3AnalysisField && f.input == kP2VectorPair && f.kind == FlagKind::ExternalView);
-				Assert::IsTrue(p3Flagged, L"P3 carries the ExternalView flag on its declared P2 (the matcher's externalFlow seed)");
-			}
+			Assert::AreEqual(size_t(2), ext, L"P7 reads P2 via FlowOf; P8 reads the P7 record's fit field (P2)");
 			{
 				// C10 15a K2 (F2) + CP-A1-D4-CAMLABEL-FIELDCOPY: the P8 external view is the P2 pair BEHIND the declared p7f_camera_fit_field
 				// (P7's fit field, same stamp), never P3; the note no longer names the pool read (FitEntryOf gives the record only).

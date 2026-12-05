@@ -5,6 +5,7 @@
 #include "VpvSidecarConfig.h"
 
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/input/queue_timing/QueueDefaults.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <ConfigFile.h>
@@ -81,6 +82,7 @@ namespace Vpv
 				{
 					out.hasTargetLatencyMs = true;
 					out.targetLatencyMs = latency;
+					out.latencyDecided = true;
 				}
 				else if (isVariant)
 				{
@@ -96,6 +98,7 @@ namespace Vpv
 					{
 						out.hasTargetLatencyMs = false;
 						out.targetLatencyMs = 0;
+						out.latencyDecided = true;
 					}
 				}
 			}
@@ -286,6 +289,16 @@ namespace Vpv
 				else if (!defSec.empty())
 				{
 					ReadQueueLowLatencyFromSection(vpvCfg, defSec, out);
+				}
+				// CFB-LAT: VP-V pathway only (Original keeps Bill's frames; ApplyOriginalPathwayToQueue forces 0 too):
+				// no section decided the delay, so it is the standard (the one helper every reader shares).
+				const bool original = OriginalPathwayForConfig(
+					[&vpvCfg](const char* section, const char* key, std::string& value) { return vpvCfg.TryGetString(section, key, value); });
+				if (!original)
+				{
+					out.latencyIsStandardDefault = Vpv::QueueDefaults::ApplyStandardIfUnset(
+						out.latencyDecided, out.hasLowLatencyPath && out.lowLatencyPath,
+						out.hasTargetLatencyMs, out.targetLatencyMs);
 				}
 				return out;
 			}

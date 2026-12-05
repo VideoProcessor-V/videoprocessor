@@ -144,5 +144,82 @@ namespace VideoProcessorTest
 			Assert::IsTrue(original.renderParams.color_adjustment == nullptr,
 				L"Original pathway must leave libplacebo's colour adjustment untouched even when saturation != 0");
 		}
+
+		// SW-COLOUR SCO-O-7 contract (sw-colour-spec.md): no thread_local fallback. With saturation != 0 and
+		// Overrides::colorAdjustmentStorage == nullptr the post-build returns false with
+		// error == "saturation needs colour adjustment storage" (the existing build-failure path, visible), instead of
+		// pointing renderParams.color_adjustment into the calling thread's TLS.
+		// Fails at e25669215: ApplyPostBuild/BuildWithOverrides return true (the TLS fallback).
+		// Negative controls: storage given -> true and the adjustment lives in that storage; saturation 0 needs no storage
+		// (true, no adjustment); the Original pathway ignores the overrides (true, untouched) even without storage.
+		TEST_METHOD(SaturationWithoutColourAdjustmentStorageIsRefusedVisibly)
+		{
+			const std::string expectedError = "saturation needs colour adjustment storage";
+			// The post-build alone ("upscaler": no libplacebo filter export is read).
+			{
+				Vpv::RenderParameters::Overrides ov;
+				ov.active = true;
+				ov.saturation = 25;
+				ov.colorAdjustmentStorage = nullptr;
+				pl_render_params renderParams{};
+				pl_deband_params debandParams{};
+				std::string error;
+				Assert::IsFalse(Vpv::RenderParameters::ApplyPostBuild("upscaler", ov, renderParams, debandParams, error),
+					L"SCO-O-7: saturation without storage is refused, not served from thread-local storage");
+				Assert::AreEqual(expectedError, error);
+			}
+			// The whole build (Bill's Build + the post-build) propagates the refusal.
+			{
+				Settings settings;
+				Projection projection;
+				Vpv::RenderParameters::Overrides ov;
+				ov.active = true;
+				ov.saturation = -40;
+				std::string error;
+				Assert::IsFalse(Vpv::RenderParameters::BuildWithOverrides(settings, false, ov, projection, error),
+					L"SCO-O-7: BuildWithOverrides reports the refusal");
+				Assert::AreEqual(expectedError, error);
+			}
+			// Negative control: storage given -> accepted, the adjustment lives in the caller's storage.
+			{
+				pl_color_adjustment storage{};
+				Vpv::RenderParameters::Overrides ov;
+				ov.active = true;
+				ov.saturation = 25;
+				ov.colorAdjustmentStorage = &storage;
+				pl_render_params renderParams{};
+				pl_deband_params debandParams{};
+				std::string error;
+				Assert::IsTrue(Vpv::RenderParameters::ApplyPostBuild("upscaler", ov, renderParams, debandParams, error),
+					Wide(error).c_str());
+				Assert::IsTrue(renderParams.color_adjustment == &storage);
+				Assert::AreEqual(1.25f, storage.saturation, 1e-6f);
+			}
+			// Negative control: saturation 0 needs no storage.
+			{
+				Vpv::RenderParameters::Overrides ov;
+				ov.active = true;
+				ov.saturation = 0;
+				pl_render_params renderParams{};
+				pl_deband_params debandParams{};
+				std::string error;
+				Assert::IsTrue(Vpv::RenderParameters::ApplyPostBuild("upscaler", ov, renderParams, debandParams, error),
+					Wide(error).c_str());
+				Assert::IsTrue(renderParams.color_adjustment == nullptr);
+			}
+			// Negative control: the Original pathway ignores the overrides, storage or not.
+			{
+				Vpv::RenderParameters::Overrides ov;
+				ov.active = true;
+				ov.originalPathway = true;
+				ov.saturation = 25;
+				pl_render_params renderParams{};
+				pl_deband_params debandParams{};
+				std::string error;
+				Assert::IsTrue(Vpv::RenderParameters::ApplyPostBuild("upscaler", ov, renderParams, debandParams, error),
+					Wide(error).c_str());
+				Assert::IsTrue(renderParams.color_adjustment == nullptr);
+			}
+		}
 	};
 }

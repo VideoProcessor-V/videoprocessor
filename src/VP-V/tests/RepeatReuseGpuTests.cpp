@@ -364,6 +364,35 @@ namespace VideoProcessorTest
 
 			const float black[3] = { 0.0f, 0.0f, 0.0f };
 
+			// SW-OUTPUT S05 N14: the lane and the number of DISTINCT modes this run really exercises. The "fp16 fbo" row
+			// only differs as a mode through output_fbo_float32 (c.fbo32 = false), which is applied only where libplacebo
+			// declares PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32; on a lane without it that row re-runs modes already covered
+			// (hdr source, fractional crop, sigma-delta) at another size, so the run covers 6 modes, not 7.
+			{
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				const bool fboModeHonoured = true;
+#else
+				const bool fboModeHonoured = false;
+#endif
+				bool hdr = false, lut = false, crop = false, overlay = false, sigma = false, fp16 = false;
+				for (const RepeatCase& c : cases)
+				{
+					hdr = hdr || c.hdrSource;
+					lut = lut || c.lut;
+					crop = crop || c.fractionalCrop;
+					overlay = overlay || c.overlay;
+					sigma = sigma || c.sigmaDelta;
+					fp16 = fp16 || (fboModeHonoured && !c.fbo32);
+				}
+				// The plain SDR row is mode 1; each feature exercised by at least one row adds one.
+				const int modes = 1 + int(hdr) + int(lut) + int(crop) + int(overlay) + int(sigma) + int(fp16);
+				const std::string lane = std::string("RepeatReuseGpuTests lane: libplacebo API ") + std::to_string(PL_API_VER) +
+					(hw ? ", hardware GPU" : ", WARP") + ", output_fbo_float32 " + (fboModeHonoured ? "honoured" : "NOT available") +
+					"; distinct modes exercised: " + std::to_string(modes) + " of 7\n";
+				Logger::WriteMessage(lane.c_str());
+				Assert::AreEqual(fboModeHonoured ? 7 : 6, modes, ExtendedRangeGpuProbe::ToWide("mode count: " + lane).c_str());
+			}
+
 			for (const RepeatCase& c : cases)
 			{
 				const std::wstring wname = ExtendedRangeGpuProbe::ToWide(c.name);
@@ -582,6 +611,120 @@ namespace VideoProcessorTest
 
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(log, "RepeatReuseGpuTests");
+		}
+
+		// SW-OUTPUT S05 N14: a perturbed-hook-state negative control. The identity above holds only because the reuse
+		// path's sigma-delta instance is phase-aligned with the full path's (one refresh before the repeat). The existing
+		// negative control changes the INPUT (a shifted cache); this one keeps the input and the cache and perturbs only
+		// the sigma-delta state: its instance runs ONE extra refresh before the repeat, so its noise phase (frame / 5,
+		// Temporal sigma-delta.glsl) is one refresh ahead and its carried residual is one step further. That must break
+		// the reuse identity; the aligned instance in the same run must still keep it (positive control, so a difference
+		// cannot come from the run itself). Bar: exact identity for the aligned instance (0 differing bytes, the claim the
+		// identity test makes) and at least one differing byte for the perturbed one (any difference breaks identity;
+		// with noise_amplitude 0.15 codes over a smoothly varying picture, the pixels within 0.15 code of a rounding
+		// boundary change with the phase).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReusedRepeatBreaksWhenTheSigmaDeltaPhaseIsPerturbed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReusedRepeatBreaksWhenTheSigmaDeltaPhaseIsPerturbed)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu g = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const bool hw = ExtendedRangeGpuProbe::OnHardwareGpu();
+			const int srcW = hw ? 3840 : 384;
+			const int srcH = hw ? 2160 : 216;
+			const int targetW = hw ? 2560 : 256;
+			const int targetH = hw ? 1600 : 160;
+			const float black[3] = { 0.0f, 0.0f, 0.0f };
+
+			TexGuard srcY, srcUV, targetFullTex, targetReuseTex;
+			pl_frame source = MakeP010Frame(g, srcW, srcH, false, 0, srcY, srcUV);
+			pl_frame targetFull = MakeTarget(g, targetW, targetH, nullptr, targetFullTex);
+			pl_frame targetReuse = MakeTarget(g, targetW, targetH, nullptr, targetReuseTex);
+
+			CustomHookChain::Loader chainLoader{
+				[](const std::string& file, std::string& outSource, std::string& reason) {
+					outSource = LoadBundledShader(file.c_str());
+					reason = "bundled shader not found";
+					return !outSource.empty();
+				},
+				[g](const std::string& src) -> const pl_hook* {
+					return pl_mpv_user_shader_parse(g, src.data(), src.size());
+				},
+				[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); }
+			};
+			CustomHookChain::Chain chainFull(chainLoader);
+			CustomHookChain::Chain chainAligned(chainLoader);
+			CustomHookChain::Chain chainPerturbed(chainLoader);
+			std::vector<const pl_hook*> hooksFull, hooksAligned, hooksPerturbed;
+			BuildSigmaDeltaChain(srcW, srcH, targetW, targetH, chainFull, hooksFull);
+			BuildSigmaDeltaChain(srcW, srcH, targetW, targetH, chainAligned, hooksAligned);
+			BuildSigmaDeltaChain(srcW, srcH, targetW, targetH, chainPerturbed, hooksPerturbed);
+
+			pl_render_params params = pl_render_default_params;
+			params.peak_detect_params = nullptr;
+			params.dither_params = nullptr;
+			params.error_diffusion = nullptr;
+			RendererGuard r(pl_renderer_create(fixture.Log(), g));
+			Assert::IsNotNull(r.r, L"Failed to create renderer");
+
+			// One refresh of `hooks` with the (disarmed or armed) cache hook appended, into `target`.
+			CacheGuard cacheGuard;
+			auto refresh = [&](const std::vector<const pl_hook*>& hooks, pl_frame& target, const wchar_t* what) {
+				std::vector<const pl_hook*> list = hooks;
+				list.push_back(cacheGuard.cache.Hook());
+				pl_render_params p = params;
+				p.hooks = list.data();
+				p.num_hooks = static_cast<int>(list.size());
+				pl_frame_clear(g, &target, black);
+				Assert::IsTrue(pl_render_image(r.r, &source, &target, &p), what);
+			};
+
+			// The full path: refresh 1 captures the cache, refresh 2 (a cadence repeat) renders in full.
+			cacheGuard.cache.Arm(1);
+			refresh(hooksFull, targetFull, L"refresh 1 (full, capturing) failed");
+			Assert::IsNotNull(cacheGuard.cache.Texture(1), L"refresh 1 cache not captured");
+			cacheGuard.cache.Disarm();
+			SetHookFloatParam(hooksFull[0], "static_refresh", 1.0f);
+			refresh(hooksFull, targetFull, L"refresh 2 (full) failed");
+			const std::vector<uint8_t> full = DownloadTarget(g, targetFullTex.t);
+
+			const DejudderRendered::Rects rounded = DejudderRendered::Rounded(
+				source.crop, targetReuse.crop, static_cast<float>(targetW), static_cast<float>(targetH));
+			AdapterGuard adapterGuard;
+			adapterGuard.adapter.Init(g);
+			// The repeat drawn from the cache with `hooks` after `priorRefreshes` refreshes of that instance; the number of
+			// bytes that differ from the full path's refresh 2.
+			auto reuseDiffers = [&](const std::vector<const pl_hook*>& hooks, int priorRefreshes) {
+				for (int i = 0; i < priorRefreshes; ++i)
+					refresh(hooks, targetReuse, L"phase refresh failed");
+				Assert::AreEqual(1ull, cacheGuard.cache.Copies(), L"the disarmed cache must not re-capture");
+				SetHookFloatParam(hooks[0], "static_refresh", 1.0f);
+				pl_frame_clear(g, &targetReuse, black);
+				Assert::IsTrue(adapterGuard.adapter.DrawFromCache(
+					r.r, cacheGuard.cache.Texture(1), cacheGuard.cache.Repr(), cacheGuard.cache.Color(),
+					rounded.target, params, hooks, {}, nullptr, targetReuse), L"reuse draw failed");
+				const std::vector<uint8_t> reused = DownloadTarget(g, targetReuseTex.t);
+				Assert::AreEqual(full.size(), reused.size());
+				size_t differing = 0;
+				for (size_t i = 0; i < full.size(); ++i)
+					differing += full[i] != reused[i] ? 1u : 0u;
+				return differing;
+			};
+
+			const size_t aligned = reuseDiffers(hooksAligned, 1);
+			const size_t perturbed = reuseDiffers(hooksPerturbed, 2);
+			Logger::WriteMessage(("S05 N14 sigma-delta phase: aligned differing bytes " + std::to_string(aligned) +
+				", perturbed (one refresh ahead) " + std::to_string(perturbed) + " of " + std::to_string(full.size()) + "\n").c_str());
+			Assert::AreEqual(size_t{ 0 }, aligned, L"positive control: the phase-aligned instance keeps the reuse identity");
+			Assert::IsTrue(perturbed > 0, L"a sigma-delta one refresh out of phase must break the reuse identity");
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(log, "RepeatReuseGpuTests perturbed phase");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReuseRefusesNullCacheTextureCleanly)

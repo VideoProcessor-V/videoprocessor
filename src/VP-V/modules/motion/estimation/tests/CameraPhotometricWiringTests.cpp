@@ -29,6 +29,7 @@
 #pragma comment(lib, "d3d11.lib")
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -480,6 +481,110 @@ namespace VideoProcessorTest
 			for (const std::string& l : lines)
 				found = found || l == expected;
 			Assert::IsTrue(found, L"CollectStatus carries the photometric line while the link is active");
+		}
+
+		TEST_METHOD(PmotionSplitObjectLayerKeptUnflooredIsCountedAndShown)
+		{
+			// P-MOTION SPLIT-VIS (123dac8ce): an option-(c) size choice whose exclusive object set (object-seed inliers that are not
+			// camera inliers, both under the FLOOR threshold) is below MinimalCount keeps the old refine of the object layer. That case
+			// is counted (Fitter::SizeObjFloorRefineSkipped) and must reach the link: FitCounters::sizeObjFloorRefineSkipped and the
+			// token "object layer kept unfloored" on the camera fit status line, only while the count is > 0.
+			//
+			// Fixture (derived; 4K grid, 16-px blocks, NVOF quantum 0.25 px so the Camfix-R2 robust raise is open):
+			// - floor precision = max(0.25 x 16 / 16, 0.25 / sqrt(12)) = 0.25 px (PairPrecision); floor band = absThresholdSigmas x it.
+			// - camera: a pan (6, 6) on the left 60 % with uniform noise sigma 0.5 px per component (half-width sqrt(3) x 0.5). Its
+			//   residuals all lie within 9 x Threshold2 of the floor (radius 3 x floor band), so RobustResidualScale is 1.4826 x MAD of
+			//   a uniform component = 1.4826 x sqrt(3) x 0.5 / 2; the raised band is absThresholdSigmas x that.
+			// - object: the static right 40 % strip (z = 7.5 against the move, see ComparableSeparatedLayersResolveBySupportOrStay-
+			//   Ambiguous), every vector exactly R from (0, 0), R midway between the floor band and the raised band, directions
+			//   equidistributed (a Weyl sequence in the block coordinates, so any sampling stride keeps them balanced). Under the raised
+			//   threshold the whole ring is the object layer (fitted at its centre); under the floor NO ring vector is within the object
+			//   model's band, and no camera vector is either (the layers are 6 sqrt(2) px apart): the exclusive set is empty.
+			// - the ring stays outside the raised robust-scale window of the camera (3 x the raised band), so the raise is the
+			//   camera's own noise and settles in one pass.
+			// Negative control: the round-4 static strip beside a 1.5 px move (40 %, noise 0.15, no quantum): a normal size choice whose
+			// exclusive set is the static strip itself. Its count stays 0 and the token is absent.
+			const CameraModel::Config c;
+			const char* token = "object layer kept unfloored";
+			const double quantum = 0.25, noise = 0.5, moveX = 6.0, moveY = 6.0, share = 0.40;
+			const double floorPrec = std::max(0.25 * 16.0 / 16.0, quantum / std::sqrt(12.0));
+			const double floorBand = c.absThresholdSigmas * floorPrec;
+			const double raisedPrec = 1.4826 * (std::sqrt(3.0) * noise / 2.0);
+			const double raisedBand = c.absThresholdSigmas * raisedPrec;
+			const double ringR = 0.5 * (floorBand + raisedBand);
+			const double moveLen = std::hypot(moveX, moveY);
+			const double cameraNoiseRadius = std::sqrt(6.0) * noise;
+			Assert::IsTrue(raisedPrec > 1.05 * floorPrec, L"premise: the camera's noise raises the scale (Camfix R2)");
+			Assert::IsTrue(cameraNoiseRadius < 3.0 * floorBand, L"premise: every camera residual is inside the first robust-scale window");
+			Assert::IsTrue(cameraNoiseRadius < raisedBand, L"premise: every camera vector is a raised-band inlier of the camera");
+			Assert::IsTrue(moveLen - ringR > 3.0 * raisedBand, L"premise: the ring stays outside the raised robust-scale window");
+			Assert::IsTrue(c.relThreshold * (moveLen + ringR) < floorBand, L"premise: the absolute band governs every threshold");
+			Assert::IsTrue(ringR > floorBand && ringR < raisedBand, L"premise: the ring is outside the floor band, inside the raised band");
+
+			CameraSynth::Field ring(CameraSynth::Grid4K());
+			ring.FromModel(CameraSynth::PanModel(moveX, moveY));
+			ring.AddNoise(noise, 91);
+			const int x0 = ring.gridW - static_cast<int>(share * ring.gridW);
+			const double twoPi = 2.0 * std::acos(-1.0);
+			for (int y = 0; y < ring.gridH; ++y)
+				for (int x = x0; x < ring.gridW; ++x)
+				{
+					const double u = 0.6180339887498949 * x + 0.7548776662466927 * y;
+					const double theta = twoPi * (u - std::floor(u));
+					ring.fx[ring.Index(x, y)] = static_cast<float>(ringR * std::cos(theta));
+					ring.fy[ring.Index(x, y)] = static_cast<float>(ringR * std::sin(theta));
+				}
+
+			CameraSynth::Field strip(CameraSynth::Grid4K());
+			strip.FromModel(CameraSynth::PanModel(1.5, 1.5));
+			const int w = static_cast<int>(share * strip.gridW);
+			strip.AddObject(strip.gridW - w, 0, w, strip.gridH, 0, 0);
+			strip.AddNoise(0.15, 77);
+
+			// The fitter itself: both fields take the size choice; only the ring's exclusive set is too small.
+			const double pairSeconds = 1.0 / 24.0;
+			Fitter ringFitter;
+			PairInput ringIn = ring.Input(pairSeconds, 5);
+			ringIn.quantumPx = quantum;
+			const CameraMotion ringRec = ringFitter.Fit(ringIn);
+			Assert::IsTrue((ringRec.verdictFlags & kVerdictLargerLayer) != 0, L"premise: the ring field takes the option-(c) size choice");
+			Assert::IsTrue(ringFitter.SizeObjFloorRefineSkipped() > 0, L"the ring's exclusive object set is below MinimalCount");
+			Fitter stripFitter;
+			const CameraMotion stripRec = stripFitter.Fit(strip.Input(pairSeconds, 5));
+			Assert::IsTrue((stripRec.verdictFlags & kVerdictLargerLayer) != 0, L"premise: the control takes the option-(c) size choice");
+			Assert::AreEqual(uint64_t(0), stripFitter.SizeObjFloorRefineSkipped(), L"control: the static strip is its exclusive set");
+
+			// The link: the producer's counters and the camera fit status line.
+			auto runProducer = [&](const CameraSynth::Field& f, double q, CameraLink::FitCounters& counters) {
+				CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
+				CameraLink::TimingFacts tf;
+				tf.measuredSourceHz = 24.0;
+				producer.SetTimingFacts(tf);
+				producer.NoteTiming();
+				std::shared_ptr<CameraLink::FieldCopy> copy = CameraLinkTest::CopyOf(f, 5);
+				copy->quantumPx = q;
+				CameraLink::CameraFitJob job;
+				job.seq = 5;
+				job.field = copy;
+				job.facts.pairSeconds = pairSeconds;
+				job.stamp = job.field->stamp;
+				return producer.Fit(job);
+			};
+			CameraLink::FitCounters ringCounters;
+			const CameraLink::CameraFitResult ringRes = runProducer(ring, quantum, ringCounters);
+			Assert::IsTrue(ringRes.record != nullptr, L"premise: the producer fitted the ring pair");
+			Assert::IsTrue(ringCounters.sizeObjFloorRefineSkipped.load() > 0, L"the link counts the unfloored object layer");
+			const std::string ringLine = CameraLink::StatusLine(ringCounters);
+			Assert::IsTrue(ringLine.find(token) != std::string::npos,
+				(L"the camera fit status line names it, got: " + std::wstring(ringLine.begin(), ringLine.end())).c_str());
+
+			CameraLink::FitCounters stripCounters;
+			const CameraLink::CameraFitResult stripRes = runProducer(strip, 0.0, stripCounters);
+			Assert::IsTrue(stripRes.record != nullptr, L"premise: the producer fitted the control pair");
+			Assert::AreEqual(uint64_t(0), stripCounters.sizeObjFloorRefineSkipped.load(), L"control: nothing counted");
+			const std::string stripLine = CameraLink::StatusLine(stripCounters);
+			Assert::IsTrue(stripLine.find(token) == std::string::npos,
+				(L"control: the token is absent, got: " + std::wstring(stripLine.begin(), stripLine.end())).c_str());
 		}
 
 		TEST_METHOD(TheProducerPassesTheLumaPairOnlyAtItsExactSize)

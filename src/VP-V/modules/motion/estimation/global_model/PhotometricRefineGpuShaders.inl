@@ -228,7 +228,8 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 						{
 							uint l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u];
 							uint t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
-							precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * gK;   // integer sum, one multiply (= CandidateGradientCodes)
+							// integer sum, one multiply (= CandidateGradientCodes)
+							precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * gK;
 							if (mag >= gMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
 							if (bin != 0xFFFFu) InterlockedAdd(gsCandHist[bin], 1u);
 						}

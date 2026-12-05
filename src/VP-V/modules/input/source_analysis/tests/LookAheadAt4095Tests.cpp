@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <random>
@@ -618,6 +619,134 @@ namespace LookAheadAt4095TestsNs
 		Assert::AreEqual<unsigned long long>(2 * n, Visits(rig.m), L"the first walk after the consumer looked at every queued frame");
 	}
 
+	// ---- X3 (preflight fix): the Discontinuity race on the look-ahead's era -----------------------------------------------------
+	// Discontinuity() runs on any thread: it clears the ahead event, bumps the epoch (SR-4: before the cause is published), then
+	// stores autoReset. A walk in the window between the bump and the store sees the new epoch with autoReset still false.
+	// Intended (after the fix): only the consumer (AutoFactor, directly or through Frame's BeginBoundFrame -> pendingBoundReset)
+	// begins an ahead era, so a walk while autoReset is pending OR while the epoch moved but the reset is not yet consumed visits
+	// nothing. The seam DiscontinuityWithWindowForTest runs exactly Discontinuity(cause) and calls the window just before the
+	// autoReset store (after the epoch bump, discontinuityEpoch, the cause and discontinuityPending).
+	// What the OLD reader (7f7640ac0: autoReset read first, then `aheadSeenEpoch != curEpoch` -> BeginAheadEra) does in the window:
+	// autoReset is false (the previous consumer exchanged it), the epoch moved, so the walk BEGINS THE ERA ITSELF and reads the whole
+	// queue: n private tap12 reads noted in the new era E, Visits + n, LookAheadEra() == E, and it re-finds C (eventSequence C,
+	// which the Discontinuity had just cleared). Then autoReset is stored; the render's AutoFactor BeginAheadEra()s AGAIN with the
+	// same epoch E (clears the event and aheadLastSequence), so the next walk re-reads the queue a second time in ONE era: every
+	// frame's cell gets its second call in era E -> dupFrames n (one duplicate per queued frame), calls 3n instead of 2n.
+	// The counts of the walk's world at one moment.
+	struct EraCounts
+	{
+		unsigned long long visits = 0, event = 0;
+		uint64_t calls = 0, dupFrames = 0, era = 0;
+		int rows = 0;
+	};
+
+	EraCounts CountsOf(const ResetBoundRig& rig)
+	{
+		EraCounts c;
+		c.visits = Visits(rig.m);
+		c.event = rig.Event();
+		c.rows = TapRow(c.calls, c.dupFrames);
+		c.era = rig.m.LookAheadEra();
+		return c;
+	}
+
+	// What one era change did, relative to the counts before it: inside the window (or, for the control, right after the plain
+	// Discontinuity: the same pre-consumer walk C-T8a guards), after the consumer's render, and after the next walk.
+	struct EraPassDelta
+	{
+		int windowWalks = 0;
+		unsigned long long windowVisits = 0, windowEvent = 0, afterEvent = 0, rewalkVisits = 0, rewalkEvent = 0;
+		uint64_t windowCalls = 0, windowEra = 0, afterEra = 0, rewalkCalls = 0, rewalkDupFrames = 0;
+	};
+
+	// One era change by Discontinuity (`throughSeam`: the walk runs inside the race window; else after the plain call), then the
+	// render `renderIndex` (the consumer), then one walk. Each bar is derived from the counts before the pass: nothing in the window,
+	// the era moved by exactly one Discontinuity (+1) at the consumer, and the next walk reads each queued frame once and finds C.
+	EraPassDelta ReWalkAfterDiscontinuity(ResetBoundRig& rig, uint64_t renderIndex, bool throughSeam)
+	{
+		const unsigned long long n = rig.Frames();
+		const EraCounts before = CountsOf(rig);
+		Assert::AreEqual(1, before.rows, L"one private tap12 row before the pass (era 1 read the queue privately)");
+		EraPassDelta d;
+		EraCounts window;
+		const std::function<void()> walkNow = [&] {
+			++d.windowWalks;
+			rig.Walk();
+			window = CountsOf(rig);
+		};
+		if (throughSeam)
+			rig.m.DiscontinuityWithWindowForTest("X3 resync, walk in the window", walkNow);
+		else
+		{
+			rig.m.Discontinuity("X3 resync, control");
+			walkNow();
+		}
+		d.windowVisits = window.visits - before.visits;
+		d.windowCalls = window.calls - before.calls;
+		d.windowEra = window.era - before.era;
+		d.windowEvent = window.event;
+		Assert::AreEqual(1, d.windowWalks, L"the window ran once (the seam calls it exactly once)");
+		Assert::AreEqual<unsigned long long>(0ull, d.windowVisits, L"the walk before the consumer looked at no frame");
+		Assert::AreEqual<uint64_t>(0u, d.windowCalls, L"the walk before the consumer made no private tap12 read");
+		Assert::AreEqual<uint64_t>(0u, d.windowEra, L"the walk before the consumer did not begin an ahead era");
+		Assert::AreEqual<unsigned long long>(0ull, d.windowEvent,
+			L"the Discontinuity cleared the era-1 event before the bump, and the walk before the consumer found nothing");
+		rig.AutoRender(renderIndex, L"the consumer");
+		const EraCounts after = CountsOf(rig);
+		d.afterEra = after.era - before.era;
+		d.afterEvent = after.event;
+		Assert::AreEqual<uint64_t>(1u, d.afterEra, L"the consumer began the era of the one Discontinuity (epoch + 1)");
+		Assert::AreEqual<unsigned long long>(0ull, d.afterEvent, L"the consumer cleared the event");
+		rig.Walk();
+		const EraCounts rewalk = CountsOf(rig);
+		d.rewalkVisits = rewalk.visits - before.visits;
+		d.rewalkCalls = rewalk.calls - before.calls;
+		d.rewalkDupFrames = rewalk.dupFrames - before.dupFrames;
+		d.rewalkEvent = rewalk.event;
+		Assert::AreEqual(1, rewalk.rows, L"one private tap12 row (no variant split per era)");
+		Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, d.rewalkEvent, L"the walk after the consumer finds the queued cut");
+		Assert::AreEqual<unsigned long long>(n, d.rewalkVisits, L"the pass looked at each queued frame exactly once");
+		Assert::AreEqual<uint64_t>(n, d.rewalkCalls, L"the pass made exactly one re-walk: one private read per queued frame");
+		Assert::AreEqual<uint64_t>(0u, d.rewalkDupFrames, L"no frame read twice in one era (old reader: one duplicate per frame)");
+		return d;
+	}
+
+	// X3 body: era 1, the seam pass (a), then the plain-Discontinuity control pass (b) on the SAME monitor; the two passes must
+	// count the same (the seam adds no behaviour; the walk in the window behaves as the pre-consumer walk after the store).
+	void WalkInTheDiscontinuityWindow(bool frameBound)
+	{
+		ComputeOnceGuard guard;
+		ResetBoundRig rig(frameBound);
+		const unsigned long long n = rig.Frames();
+		rig.AutoRender(1, L"era 1");
+		rig.Walk();
+		const EraCounts era1 = CountsOf(rig);
+		Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, era1.event, L"era 1 finds the queued cut");
+		Assert::AreEqual<unsigned long long>(n, era1.visits, L"era 1 looked at every queued frame once");
+		Assert::AreEqual(1, era1.rows, L"one private tap12 row: no shared 12-bit view is held");
+		Assert::AreEqual<uint64_t>(n, era1.calls, L"era 1: one private read per queued frame");
+		Assert::AreEqual<uint64_t>(0u, era1.dupFrames);
+		// (a) The walk inside the race window.
+		const EraPassDelta seam = ReWalkAfterDiscontinuity(rig, 2, true);
+		const EraCounts afterSeam = CountsOf(rig);
+		Assert::AreEqual<uint64_t>(n + n, afterSeam.calls, L"(a) calls == era-1 walk + exactly one re-walk (old reader: 3n)");
+		Assert::AreEqual<uint64_t>(0u, afterSeam.dupFrames, L"(a) no duplicate (old reader: n, one per queued frame)");
+		// (b) Control, the same monitor: a plain Discontinuity, then the same sequence.
+		const EraPassDelta plain = ReWalkAfterDiscontinuity(rig, 3, false);
+		Assert::AreEqual(plain.windowWalks, seam.windowWalks, L"control: the same number of pre-consumer walks");
+		Assert::AreEqual<unsigned long long>(plain.windowVisits, seam.windowVisits, L"control: the same visits before the consumer");
+		Assert::AreEqual<uint64_t>(plain.windowCalls, seam.windowCalls, L"control: the same private reads before the consumer");
+		Assert::AreEqual<uint64_t>(plain.windowEra, seam.windowEra, L"control: the same era before the consumer");
+		Assert::AreEqual<unsigned long long>(plain.windowEvent, seam.windowEvent, L"control: the same event before the consumer");
+		Assert::AreEqual<uint64_t>(plain.afterEra, seam.afterEra, L"control: the consumer moves the era the same");
+		Assert::AreEqual<unsigned long long>(plain.afterEvent, seam.afterEvent, L"control: the consumer clears the event the same");
+		Assert::AreEqual<unsigned long long>(plain.rewalkVisits, seam.rewalkVisits, L"control: the same re-walk visits");
+		Assert::AreEqual<uint64_t>(plain.rewalkCalls, seam.rewalkCalls, L"control: the same re-walk reads");
+		Assert::AreEqual<uint64_t>(plain.rewalkDupFrames, seam.rewalkDupFrames, L"control: the same duplicates (none)");
+		Assert::AreEqual<unsigned long long>(plain.rewalkEvent, seam.rewalkEvent, L"control: the same cut found");
+		Assert::AreEqual<uint64_t>(3 * n, CountsOf(rig).calls, L"control: three eras, each read the queue once");
+	}
+
 	// C-T8d (structural, see the test): the text of a repository file, the root taken from this file's own path.
 	std::string RepositoryText(const std::string& relative)
 	{
@@ -1079,6 +1208,26 @@ namespace LookAheadAt4095TestsNs
 			Assert::IsTrue(planner.substr(store, autoIf - store).find("return") == npos, L"no return between the flag and the auto branch");
 			const size_t factors = planner.find("sourceMonitor.AutoFactors(", aOpen);
 			Assert::IsTrue(factors < aClose, L"the auto render calls AutoFactors (the consumer) inside the auto branch");
+		}
+
+		// X3 (preflight fix; compile-RED at 7f7640ac0: DiscontinuityWithWindowForTest does not exist; on the old reader the walk in
+		// the window reads the queue, LookAheadEra() moves, eventSequence becomes C, and the re-walk duplicates: dupFrames n, calls 3n).
+		// (a) Era 1 walks the queue and finds C; a Discontinuity whose race window (epoch bumped, autoReset not yet stored) contains
+		// a walk of the same queue: that walk visits nothing; one render (AutoFactor consumes); the next walk finds C with exactly
+		// one re-walk and no duplicate. (b) Control on the same monitor: a plain Discontinuity and the same sequence count the same.
+		// Catches: a walk that begins the ahead era itself (the old reader), a reader that checks autoReset only, a seam with
+		// behaviour of its own (b differs from a), and a fix that skips the walk forever (the re-walk finds nothing).
+		TEST_METHOD(X3WalkInTheDiscontinuityWindowVisitsNothing)
+		{
+			WalkInTheDiscontinuityWindow(false);
+		}
+
+		// X3, frame-bound (SetFrameBound(true, D) from the start): the consumer is Frame's BeginBoundFrame (ReleaseHeldFor consumes
+		// autoReset into pendingBoundReset) carried to AutoFactor, which begins the era. Catches the same mutations under frame-bound,
+		// plus a frame-bound consumer that never begins the era (the reader now waits for it: the re-walk would find nothing).
+		TEST_METHOD(X3FrameBoundWalkInTheDiscontinuityWindowVisitsNothing)
+		{
+			WalkInTheDiscontinuityWindow(true);
 		}
 
 		// Phase13 Red-Team (2 — Adversarial Stream Restart): after walking seq=1..100 in Era 1, a true stream/timeline

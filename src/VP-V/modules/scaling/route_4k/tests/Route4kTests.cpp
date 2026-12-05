@@ -9,6 +9,10 @@
 //   - Route4kGpuTests (GpuWarp): BTB/WTW extended-range preservation through hybrid f32 compute blend
 //     with same-input [0, 1] UNORM clipping negative control, plus GPU HybridBlend law parity against
 //     independent ScalerPass branches and chroma siting preservation.
+// Mirror design (SW-SCALE S04 N6): the law-parity cases here compare the GPU blend with HybridBlend.h's CPU law, the SAME
+// header the shaders' GLSL comes from, so a law change made in HybridBlend.h alone passes them. The law's absolute anchor is
+// shared/tests/HybridBlendClosedFormTests.cpp (hand-computed w for fixed e / g / m, no mirror): GLSL == CPU here, CPU == hand
+// value there.
 #include "pch.h"
 #include "CppUnitTest.h"
 

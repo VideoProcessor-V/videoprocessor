@@ -47,7 +47,7 @@
     {
       "name": "SourceStats",
       "id": "U6",
-      "version": 1,
+      "version": 2,
       "product": "P4 source stats (histogram, APL, percentiles, rect, grain)"
     }
   ]

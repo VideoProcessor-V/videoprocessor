@@ -533,6 +533,9 @@ namespace VideoProcessorTest
 			base.bitrateQuality = 0.4;
 
 			// Case 1: tap absent -> inactive, visible fallback mentioning tap / no private decode.
+			// SW-REPAIR DB-11: tapAvailable is only "source colour depth >= 12" at its one writer (CoreSegments.inl), so the
+			// text now says what is checked; the exact pinned reason / status replace the loose "tap" / "no private decode"
+			// search (the old "D5 12-bit tap absent (no private decode)" text matched it). RED at e25669215 (old text).
 			{
 				DmPreDeband::Inputs in = base;
 				in.tapAvailable = false;
@@ -542,11 +545,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(d.fallbackEngaged, L"absent tap must engage visible fallback");
 				Assert::IsFalse(d.reason.empty(), L"absent tap must carry explicit reason");
 				Assert::IsTrue(StartsWith(d.status, "DV deband: off ("), L"unified off status prefix");
-				const std::string lowerStatus = ToLowerAscii(d.status);
-				Assert::IsTrue(
-					lowerStatus.find("tap") != std::string::npos ||
-					lowerStatus.find("no private decode") != std::string::npos,
-					L"absent tap status must visibly mention tap / no private decode");
+				Assert::AreEqual(std::string("source depth below 12 bits (no 12-bit decode tap)"), d.reason,
+					L"DB-11: the reason names the depth check");
+				Assert::AreEqual(std::string("DV deband: off (source depth below 12 bits; no 12-bit decode tap)"), d.status,
+					L"DB-11: the status names the depth check");
 			}
 
 			// Case 2: tap present, P14 quality absent -> inactive, visible fallback mentioning P14.
@@ -573,6 +575,9 @@ namespace VideoProcessorTest
 				Assert::IsFalse(d.active);
 				Assert::IsTrue(d.fallbackEngaged);
 				Assert::IsTrue(StartsWith(d.status, "DV deband: off ("));
+				// DB-11: the depth check comes first (Decide), so both-absent shows the depth text.
+				Assert::AreEqual(std::string("DV deband: off (source depth below 12 bits; no 12-bit decode tap)"), d.status,
+					L"DB-11: both absent shows the depth text first");
 			}
 
 			// Mandatory in-test negative control: exact same inputs with BOTH tapAvailable=true and
@@ -588,6 +593,49 @@ namespace VideoProcessorTest
 				Assert::AreEqual(d.thresholdCodes / kCode12Max, d.thresholdNorm, 1e-12);
 				Assert::IsFalse(StartsWith(d.status, "DV deband: off ("));
 			}
+		}
+
+		// SW-REPAIR DB-11 (lows-repair-colour-plan.md s4): the status of a 10-bit vs a 12-bit DV source. The one writer of
+		// Inputs::tapAvailable (CoreSegments.inl, DmPreDeband inputs) sets it from the picture's colour depth >= 12 and a
+		// present plane only, so "D5 12-bit tap absent (no private decode)" claimed a check that is not made. The pinned texts
+		// say what is checked. The 10-bit row is the input that writer produces for a 10-bit source (tapAvailable false);
+		// the 12-bit rows are what it produces for a 12-bit source (tapAvailable true).
+		// RED at e25669215: the 10-bit status is the old "D5 12-bit tap absent; no private decode" text.
+		// Negative control: a 12-bit source never shows the depth text: active with P14, the P14 reason without it.
+		TEST_METHOD(TenBitSourceShowsTheDepthStatusAndTwelveBitNeverDoes)
+		{
+			DmPreDeband::Inputs base;
+			base.dolbyVisionPicture = true;
+			base.slotRuns = true;
+			base.originalPathway = false;
+			base.mode = "auto";
+			base.qualityAvailable = true;
+			base.effectiveBits = 8.0;
+			base.bitrateQuality = 0.4;
+			const std::string depthReason = "source depth below 12 bits (no 12-bit decode tap)";
+			const std::string depthStatus = "DV deband: off (source depth below 12 bits; no 12-bit decode tap)";
+
+			DmPreDeband::Inputs tenBit = base;
+			tenBit.tapAvailable = false;   // 10-bit source: colour depth 10 < 12 at the writer
+			const DmPreDeband::Decision d10 = DmPreDeband::Decide(tenBit);
+			Assert::IsFalse(d10.active, L"DB-11: a 10-bit source does not run the 12-bit pre-deband");
+			Assert::IsTrue(d10.fallbackEngaged, L"DB-11: the 10-bit downgrade stays visible (fallback engaged)");
+			Assert::AreEqual(depthReason, d10.reason, L"DB-11: 10-bit reason names the depth check");
+			Assert::AreEqual(depthStatus, d10.status, L"DB-11: 10-bit status names the depth check");
+
+			DmPreDeband::Inputs twelveBit = base;
+			twelveBit.tapAvailable = true;   // 12-bit source: colour depth 12 >= 12 at the writer
+			const DmPreDeband::Decision d12 = DmPreDeband::Decide(twelveBit);
+			Assert::IsTrue(d12.active, L"control: a 12-bit source with P14 quality activates");
+			Assert::IsTrue(StartsWith(d12.status, "DV deband: active ("), L"control: 12-bit active status");
+			Assert::IsTrue(d12.status.find("below 12 bits") == std::string::npos, L"control: 12-bit never shows the depth text");
+
+			DmPreDeband::Inputs twelveNoP14 = twelveBit;
+			twelveNoP14.qualityAvailable = false;
+			const DmPreDeband::Decision d12q = DmPreDeband::Decide(twelveNoP14);
+			Assert::IsTrue(d12q.fallbackEngaged, L"control: 12-bit without P14 is a visible fallback");
+			Assert::IsTrue(d12q.reason != depthReason && d12q.status != depthStatus,
+				L"control: 12-bit without P14 shows the P14 reason, not the depth text");
 		}
 
 		TEST_METHOD(TapLawRoundTripsAll4096TwelveBitCodes)
@@ -627,6 +675,39 @@ namespace VideoProcessorTest
 	// P-REPAIR R-E5 (prepair-spec.md E5): helpers for the banded BTB / WTW staircase hardening tests below.
 	namespace
 	{
+		// SW-COLOUR S05 N12: the achromatic-neutral bound of the 4096-code ramp
+		// (TwelveBitMonotonic4096CodeRampAtPreOutputWithFloat32Fbo), derived PER CODE instead of one flat bound.
+		// - The hook's fp32 arithmetic (identical on both lanes: the same DV trims.glsl): dv_lms / dv_ilms with
+		//   ||dv_ilms||_inf = 6.0145 plus the PQ pow ULP -> <= 5e-5 between two channels (the Beta lane's derivation,
+		//   P7-04 05-#7b, unchanged).
+		// - The FBO storage: rgba32f (Beta, PL_RENDER_PARAMS_*FBO_FLOAT32): one binary32 ULP(v) <= 2^-24 for v < 1, inside
+		//   the fp32 term above, so the Beta bound stays 5e-5. rgba16f (standard libplacebo-360): two channels of a
+		//   neutral pixel round to the same or to adjacent binary16 values: <= 1 binary16 ULP(v), v the larger channel.
+		//   The hook is a near-identity on neutral pixels (neutral trims, identity tone curve), so its output lands back
+		//   on those grid values and the output FBO's rounding adds no further step.
+		// The old standard-lane bound, (1/2048) + 1e-4, used the binary16 ULP of [0.5, 1) for every code: about 9x the
+		// derived bound at low codes, loose enough to pass a whole 12-bit code (1/4095 = 2.44e-4) of chroma there.
+		inline float Binary16Ulp(float v)
+		{
+			const float a = std::fabs(v);
+			if (a < 6.103515625e-05f)   // below the smallest binary16 normal (2^-14): the subnormal spacing 2^-24
+				return 5.9604644775390625e-08f;
+			int e = 0;
+			(void)std::frexp(a, &e);    // a = m 2^e, m in [0.5, 1): floor(log2 a) = e - 1, ULP = 2^(e - 1 - 10)
+			return std::ldexp(1.0f, e - 11);
+		}
+
+		inline float RampNeutralBound(float v)
+		{
+			constexpr float kFp32HookError = 5e-5f;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			(void)v;
+			return kFp32HookError;
+#else
+			return Binary16Ulp(v) + kFp32HookError;
+#endif
+		}
+
 		// The shader's 4-tap ring of pixel (px, py) (vp_dm_pre_deband.glsl hook(): the VpDebander hash), in pixel units.
 		struct RingTaps
 		{
@@ -904,13 +985,10 @@ namespace VideoProcessorTest
 
 				// P7-04 (05-#7b): derived achromatic neutral bound across the 4096-code ramp:
 				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 5e-5f.
-				// - Standard libplacebo-360 (rgba16f intermediate FBO): 1 binary16 ULP in [0.5, 1.0) (2^-11 = 1/2048)
-				//   + fp32 transcendental margin (1e-4f) -> (1.0f / 2048.0f) + 1e-4f = 5.88e-4f.
-#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-				constexpr float kNeutralBound = 5e-5f;
-#else
-				constexpr float kNeutralBound = (1.0f / 2048.0f) + 1e-4f;
-#endif
+				// - Standard libplacebo-360 (rgba16f intermediate FBO): was 1 binary16 ULP in [0.5, 1.0) (2^-11 = 1/2048)
+				//   + fp32 transcendental margin (1e-4f) -> (1.0f / 2048.0f) + 1e-4f = 5.88e-4f for every code.
+				// SW-COLOUR S05 N12: per code now, RampNeutralBound(v) = binary16 ULP(v) + the 5e-5 fp32 hook error on the
+				// standard lane (the Beta lane is unchanged at 5e-5); derivation at RampNeutralBound.
 				std::vector<float> row(kWidth, 0.0f);
 				const size_t rowOffset = static_cast<size_t>(2) * kWidth * 4u;
 				for (int c = 0; c < kWidth; ++c)
@@ -918,6 +996,9 @@ namespace VideoProcessorTest
 					const size_t idx = rowOffset + static_cast<size_t>(c) * 4u;
 					const float dRg = std::fabs(dlBuf[idx + 0] - dlBuf[idx + 1]);
 					const float dGb = std::fabs(dlBuf[idx + 1] - dlBuf[idx + 2]);
+					const float largest = (std::max)((std::max)(std::fabs(dlBuf[idx + 0]), std::fabs(dlBuf[idx + 1])),
+						std::fabs(dlBuf[idx + 2]));
+					const float kNeutralBound = RampNeutralBound(largest);
 					Assert::IsTrue(dRg < kNeutralBound && dGb < kNeutralBound,
 						(L"4096-code ramp drifted off achromatic neutral beyond derived FBO bound at c=" +
 							std::to_wstring(c) + L" dRG=" + std::to_wstring(dRg) + L" dGB=" + std::to_wstring(dGb)).c_str());
@@ -995,6 +1076,71 @@ namespace VideoProcessorTest
 					Assert::IsTrue(gpuDriftRg >= kNeutralBound,
 						(L"GPU negative control: +4*kNeutralBound green input perturbation must exceed neutral bound, got dRG=" +
 							std::to_wstring(gpuDriftRg)).c_str());
+				}
+
+				// SW-COLOUR S05 N12 negative control: ONE 12-bit code of green (1/4095 = 2.44e-4) at a LOW code must fail the
+				// per-code neutral bound. Code 120 (v = 0.0293, ~0.02 nits, above the 0.005-nit black of both ends, so the
+				// 1000 -> 1000 mapping is the identity there): RampNeutralBound(v) = 2^-16 + 5e-5 = 6.5e-5 on the standard
+				// lane, 5e-5 on Beta. The pipeline passes the green offset with derivative 1 (Pass A premise), so the
+				// observed dRG >= 2.44e-4 - (the pixel's own neutral error <= bound) > bound whenever 2.44e-4 > 2 x bound
+				// (1.3e-4 standard, 1e-4 Beta): the perturbation must be caught. The old standard-lane flat bound
+				// (1/2048 + 1e-4 = 5.88e-4) was above 2.44e-4: it could not see this.
+				{
+					constexpr int kLowCode = 120;
+					const float oneCode = static_cast<float>(1.0 / kCode12Max);
+					const float lowV = static_cast<float>(kLowCode / kCode12Max);
+					Assert::IsTrue(oneCode > 2.0f * RampNeutralBound(lowV + oneCode),
+						L"derivation premise: one 12-bit code exceeds twice the per-code bound at the low code");
+					std::vector<float> perturbedRamp = rampRgba;
+					for (int y = 0; y < kHeight; ++y)
+					{
+						const size_t idx = (static_cast<size_t>(y) * kWidth + static_cast<size_t>(kLowCode)) * 4u;
+						perturbedRamp[idx + 1] += oneCode;
+					}
+					ScopedTex srcLow{ gpu, nullptr };
+					pl_tex_params spL = sp;
+					spL.initial_data = perturbedRamp.data();
+					srcLow.tex = pl_tex_create(gpu, &spL);
+					Assert::IsNotNull(srcLow.tex, L"Failed to create the low-code perturbed ramp texture");
+					BindNeutralDvTrims(trimsHook.hook, 1000.0);
+					pl_frame imgL = MakeFloatRgbFrame(srcLow.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+					imgL.color.hdr.min_luma = 0.005f;
+					imgL.color.hdr.max_luma = 1000.0f;
+					imgL.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(1000.0));
+					imgL.color.hdr.avg_pq_y = 0.0f;
+					pl_frame outL = MakeFloatRgbFrame(dst32.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+					outL.color.hdr.min_luma = 0.005f;
+					outL.color.hdr.max_luma = 1000.0f;
+					pl_color_map_params cmapL = pl_color_map_default_params;
+					cmapL.tone_mapping_function = &DvDolbyStyle::Function();
+					cmapL.contrast_recovery = 0.0f;
+					pl_render_params paramsL = pl_render_fast_params;
+					paramsL.color_map_params = &cmapL;
+					paramsL.peak_detect_params = nullptr;
+					paramsL.dither_params = nullptr;
+					paramsL.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					paramsL.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+					paramsL.output_fbo_float32 = true;
+#endif
+					paramsL.hooks = &trimsHook.hook;
+					paramsL.num_hooks = 1;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &imgL, &outL, &paramsL),
+						L"Low-code negative control GPU render failed");
+					pl_gpu_finish(gpu);
+					std::vector<float> dlL(perturbedRamp.size(), 0.0f);
+					pl_tex_transfer_params dlReqL{};
+					dlReqL.tex = dst32.tex;
+					dlReqL.ptr = dlL.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dlReqL), L"Low-code negative control GPU download failed");
+					const size_t lowIdx = (static_cast<size_t>(2) * kWidth + static_cast<size_t>(kLowCode)) * 4u;
+					const float lowDriftRg = std::fabs(dlL[lowIdx + 0] - dlL[lowIdx + 1]);
+					const float lowLargest = (std::max)((std::max)(dlL[lowIdx + 0], dlL[lowIdx + 1]), dlL[lowIdx + 2]);
+					Assert::IsTrue(lowDriftRg >= RampNeutralBound(lowLargest),
+						(L"S05 N12 negative control: one 12-bit green code at code 120 must exceed the per-code neutral bound, got dRG=" +
+							std::to_wstring(lowDriftRg) + L" bound=" + std::to_wstring(RampNeutralBound(lowLargest))).c_str());
 				}
 
 				int advancingSteps = 0;
