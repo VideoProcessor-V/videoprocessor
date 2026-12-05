@@ -7,6 +7,8 @@
 // VpvHostAccess::AnalyzeScene run against it from the renderer-DLL test export (VpvRenderer.cpp). Test use only: none of the
 // bridge callbacks are set, so nothing here reaches Bill's Impl. Header only; included by LvrHostAccess.inl.
 
+#include <memory>
+
 #include <VP-V/host/VpvHostBridge.h>
 
 struct VpvSceneTestHost
@@ -95,13 +97,13 @@ struct VpvSceneTestHost
 		b.d3d11 = &d3d11;
 		b.cache = &cache;
 		b.swapchain = &swapchain;
-		b.vpOwnedSwapchain = &vpOwnedSwapchain;
+		b.vpOwnedSwapchain = std::addressof(vpOwnedSwapchain);
 		b.negotiatedSwapchainFormat = &negotiatedSwapchainFormat;
 		b.renderer = &renderer;
 		b.libplaceboRenderStartedTick = &libplaceboRenderStartedTick;
 		b.textures = &textures;
 		b.gpuFrameTimer = &gpuFrameTimer;
-		b.renderTimingContext = &renderTimingContext;
+		b.renderTimingContext = std::addressof(renderTimingContext);
 		b.temporalRenderer = &temporalRenderer;
 		b.displayLut = &displayLut;
 		b.displayLutCache = &displayLutCache;
@@ -110,7 +112,7 @@ struct VpvSceneTestHost
 		b.displayLutStatus = &displayLutStatus;
 		b.formatter = &formatter;
 		b.formatterMutex = &formatterMutex;
-		b.formatterState = &formatterState;
+		b.formatterState = std::addressof(formatterState);
 		b.actualOutput = &actualOutput;
 		b.outputResourcesRetired = &outputResourcesRetired;
 		b.swapchainBlit = &swapchainBlit;
