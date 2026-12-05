@@ -354,6 +354,7 @@ MotionConfig::Settings VpvHostAccess::ImplState::ResolveMotionEngine(bool curren
 		"ImplState must keep vectorEngine.NoteOnDemandWalkFrame, dejudderSourceHz and interpolating");
 	MotionAhead::PostOnDemandIfHosted(this);
 	vectorEngine.NoteHostOnDemandSetting(VpMotion::OnDemand::SettingOf(vpvSettings.opticalFlowOnDemand));
+	NoteLaneAheadHost();   // CFA-3B: the post-present slot's P3 (binds the matcher + the ring once, then the per-frame decision)
 	MotionConfig::Settings motionSettings = activeSettings.motion;
 	{
 		const std::string& motionEngineSetting = VpvMotionEngineSettingImpl(vpvSettings, 0);

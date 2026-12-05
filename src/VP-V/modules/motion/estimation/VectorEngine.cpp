@@ -21,6 +21,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/motion/estimation/VectorEngineFallbackSync.h>
 #include <VP-V/core/QueueWindow.h>
+#include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/VramUsers.h>
 
 #include <algorithm>
@@ -947,6 +948,11 @@ namespace VpMotion
 		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
 		ReleaseAheadRingVram();   // Z3 (N#5): withdraw any declared ahead field ring VRAM on teardown
 		ClearP1AheadDemand();
+		if (laneAhead_)   // CFA-3B: the slot job leaves the host's SpareHost and its lane raise goes before the adapter does
+		{
+			WithdrawLaneAhead(*laneAhead_);
+			SyncLaneAheadRaise(*laneAhead_, false);
+		}
 		// Contract (SetPreEstimateHook): the consumer clears its hook before the engine goes; say so if it did not.
 		if (preEstimateHook_.load(std::memory_order_acquire) != nullptr)
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");
@@ -2341,6 +2347,308 @@ namespace VpMotion
 	void VectorEngine::SetOnDemandSetting(OnDemand::Setting s)
 	{
 		onDemandSetting_.store(static_cast<unsigned char>(s), std::memory_order_release);
+	}
+
+	// ---- CFA-3B: P3 made once per queued pair in the post-present slot ------------------------------------------------------------
+	namespace
+	{
+		constexpr uint16_t kLaneAheadConsumerId = 0x5033;   // "P3"; others: 0x0100 0x0200 0x0300 0x0600 0x0610
+		constexpr size_t kLaneAheadReasons = static_cast<size_t>(LaneAhead::Reason::Count);
+
+		// The test seam's graph: the catalog's, built once (the product graph a lane builds from every consumer declared).
+		std::shared_ptr<const VpSkeleton::Graph> CatalogGraphForTesting()
+		{
+			static const std::shared_ptr<const VpSkeleton::Graph> g = []() {
+				VpSkeleton::GraphSettings gs;
+				gs.dims = VpSkeleton::Dims{ 1920, 1080 };
+				gs.laneLead = 3;
+				gs.queueDepth = 6;
+				gs.lookAheadWalk = 2;
+				return std::make_shared<const VpSkeleton::Graph>(VpSkeleton::Catalog::FullGraph(gs));
+			}();
+			return g;
+		}
+	}
+
+	LaneAhead::LaneAheadState& VectorEngine::LaneAheadStateOf()
+	{
+		if (!laneAhead_)
+		{
+			laneAhead_.reset(new LaneAhead::LaneAheadState());
+			laneAhead_->engine.SetPairSource([this](uint64_t from, LaneAhead::EntryKey* out) { return LaneAheadPairFrom(from, out); });
+		}
+		return *laneAhead_;
+	}
+
+	bool VectorEngine::LaneAheadEstimateBound() const
+	{
+		return laneAhead_ && laneAhead_->engine.EstimateBound();
+	}
+
+	void VectorEngine::BindLaneAheadEstimate(LaneAhead::EstimateFn estimate)
+	{
+		LaneAheadStateOf().engine.SetEstimate(std::move(estimate));
+	}
+
+	void VectorEngine::BindLaneAheadRing(LaneAhead::AheadRing* ring)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		LaneAhead::AheadRing* const next = ring != nullptr ? ring : &s.ownRing;
+		if (s.ring == next)
+			return;
+		WithdrawLaneAhead(s);   // the adapter holds its ring by reference: a new ring needs a new adapter
+		s.work.reset();
+		s.ring = next;
+	}
+
+	void VectorEngine::BindLaneAheadForTesting(VpSkeleton::SpareHost* spare, LaneAhead::AcquireFn acquire, LaneAhead::EstimateFn estimate)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		WithdrawLaneAhead(s);
+		s.work.reset();
+		s.testBound = true;
+		s.testSpare = spare;
+		s.testAcquire = std::move(acquire);
+		s.engine.SetEstimate(std::move(estimate));
+	}
+
+	VpSkeleton::SpareHost* VectorEngine::LaneAheadSpare(LaneAhead::LaneAheadState& s) const
+	{
+		if (s.testBound)
+			return s.testSpare;
+		Vpv::Skeleton::IExternalDemand* demand = host_ != nullptr ? Vpv::Skeleton::Demand() : nullptr;
+		return demand != nullptr ? demand->SpareHostOf(host_) : nullptr;
+	}
+
+	// The queued pair that starts at `from` (0: the render frame's next, pair (next, next + 1)): adjacent source frames inside the queue window,
+	// valid under the vectors-valid state, stamped with its epoch. A source sequence with a hole is not known here: the P13 Acquire of the missing
+	// frame answers Unavailable and the slot counts it (sourceNotServed), never a guessed pair.
+	bool VectorEngine::LaneAheadPairFrom(uint64_t from, LaneAhead::EntryKey* out) const
+	{
+		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
+		VpSkeleton::QueueWindow w;
+		if (board == nullptr || !board->Read(&w) || w.current == 0)
+			return false;
+		const uint64_t start = from != 0 ? from : w.current + 1u;
+		const uint64_t to = start + 1u;
+		if (to > w.current + w.ahead || !motionValidity.PairValidAt(start, to))
+			return false;
+		out->from = start;
+		out->to = to;
+		out->epoch = motionValidity.Epoch();
+		return out->Valid();
+	}
+
+	LaneAhead::Input VectorEngine::LaneAheadFactsNow(const std::string& key)
+	{
+		LaneAhead::Input in;
+		in.key = LaneAhead::SpareKey::Auto;
+		LaneAhead::ParseKey(key.c_str(), in.key);
+		in.lowLatency = motionLowLatency;
+		in.matcherActive = vectorDemand.estimate;
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		in.producerRunning = producer && producer->Running();
+		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
+		VpSkeleton::QueueWindow w;
+		if (board != nullptr && board->Read(&w))
+			in.queuedAfterNext = w.ahead > 1 ? int(w.ahead) - 1 : 0;   // frames queued after the render frame's next
+		// E3: a pair whose P2 is not in its slot yet waits (P2NotReady). The pair is the next one to estimate (no validity check here: that
+		// check counts its refusals, and this runs once per frame whatever the slot does).
+		const uint64_t back = laneAhead_ && laneAhead_->ring != nullptr ? laneAhead_->ring->BackTo() : 0u;
+		const uint64_t start = back != 0 ? back : w.current + 1u;
+		in.nextPairP2Ready = !in.producerRunning || w.current == 0 || FindCurrent(start, start + 1u) != nullptr;
+		return in;
+	}
+
+	void VectorEngine::NoteHostLaneAhead(const std::string& key, bool originalPathway)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		s.key = key;
+		VpSkeleton::QueueWindow w;
+		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
+		const uint64_t frame = board != nullptr && board->Read(&w) ? w.current : 0u;
+		UpdateLaneAhead(LaneAheadFactsNow(key), frame, originalPathway);
+	}
+
+	void VectorEngine::SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want)
+	{
+		if (s.testBound || host_ == nullptr)
+			return;
+		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+		if (demand == nullptr)
+			return;
+		if (!want)
+		{
+			if (s.raiseHeld && s.raiseHost != nullptr)
+				demand->ClearExternalDemand(s.raiseHost, &s);
+			s.raiseHeld = false;
+			s.raiseHost = nullptr;
+			return;
+		}
+		const uint64_t erasures = demand->ExternalErasures(host_);
+		if (s.raiseHeld && s.raiseHost == host_ && s.raiseErasures == erasures)
+			return;
+		VpSkeleton::ConsumerDecl d;
+		d.id = kLaneAheadConsumerId;
+		d.name = "motion.p3_ahead (P3 made in the post-present slot)";
+		VpSkeleton::AddConsume(d, VpSkeleton::kP13SourceRing, 0);
+		VpSkeleton::AddConsume(d, VpSkeleton::kP3AnalysisField, 0);
+		const uint64_t before = demand->ExternalErasures(host_);
+		demand->SetRaisingExternalDemand(host_, &s, std::vector<VpSkeleton::ConsumerDecl>(1, d), std::vector<VpSkeleton::ProductId>(),
+			std::string("P3 ahead"));
+		s.raiseHeld = true;
+		s.raiseHost = host_;
+		s.raiseErasures = before;
+	}
+
+	void VectorEngine::WithdrawLaneAhead(LaneAhead::LaneAheadState& s)
+	{
+		if (!s.registered)
+			return;
+		// The host that held the job may be gone with its lane: touch it only while it is still the live one and still holds our work.
+		VpSkeleton::SpareHost* live = LaneAheadSpare(s);
+		if (live != nullptr && live == s.registeredOn && s.work && live->Slot().Has(s.work.get()))
+			s.jobs.Clear(*live);
+		else
+			s.jobs = VpSkeleton::Jobs::JobRegistry();
+		s.registered = false;
+		s.registeredOn = nullptr;
+	}
+
+	void VectorEngine::UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		LaneAhead::Input in = facts;
+		in.held = s.ring->Held();
+		s.engine.SetFacts(facts, sourceFrame);
+		const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
+		// The analysis-lane raise (owner's demand-driven rule): only while the key resolves on, the matcher runs and the pathway is VP-V.
+		SyncLaneAheadRaise(s, !originalPathway && keyOn && facts.matcherActive);
+		VpSkeleton::SpareHost* const spare = originalPathway ? nullptr : LaneAheadSpare(s);
+		const bool want = spare != nullptr && s.engine.EstimateBound() && LaneAhead::Decide(in).reason == LaneAhead::Reason::Ahead;
+		if (s.registered && (spare != s.registeredOn || !want || !s.work || !spare->Slot().Has(s.work.get())))
+			WithdrawLaneAhead(s);
+		if (!want || s.registered)
+			return;
+		const std::shared_ptr<const VpSkeleton::Graph> graph = s.testBound ? CatalogGraphForTesting() : [&]() {
+			Vpv::Skeleton::IExternalDemand* demand = host_ != nullptr ? Vpv::Skeleton::Demand() : nullptr;
+			return demand != nullptr ? demand->LaneGraphOf(host_) : std::shared_ptr<const VpSkeleton::Graph>();
+		}();
+		if (!graph)
+		{
+			s.lastRefusal = "no product graph (the lane has not built one yet)";
+			return;
+		}
+		const uint32_t order = VpSkeleton::Jobs::GraphOrderOf(*graph, VpSkeleton::kP3AnalysisField);
+		if (order == VpSkeleton::Jobs::kNoGraphOrder)
+		{
+			s.lastRefusal = "P3 is not in the lane's product graph";
+			return;
+		}
+		if (s.work && s.work->Order() != order)   // a graph rebuild moved P3: a new adapter, the old counters carried
+		{
+			s.carried.slotMade += s.work->Estimated();
+			s.carried.renderMade += s.work->RenderFallback();
+			s.carried.sourceNotServed += s.work->SourceNotServed();
+			s.work.reset();
+		}
+		if (!s.work)
+		{
+			LaneAhead::AcquireFn acquire = s.testAcquire;
+			if (!s.testBound)
+			{
+				const void* const host = host_;
+				acquire = [host](VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form) {
+					Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+					const Vpv::Skeleton::FrameMemo fm = demand != nullptr ? demand->MemoFor(host, seq) : Vpv::Skeleton::FrameMemo();
+					return fm.Valid() ? fm.memo->Acquire(id, seq, form) : VpSkeleton::AcquireResult();
+				};
+			}
+			s.work.reset(new LaneAhead::LaneAheadSpareWork(&s.engine, std::move(acquire), order, *s.ring));
+		}
+		s.jobs.SetOriginal(false);
+		const VpSkeleton::JobDecl decl{ VpSkeleton::kP3AnalysisField, VpSkeleton::JobClass::Core, order, true, false };
+		std::string why;
+		if (s.jobs.Register(*spare, *graph, decl, s.work.get(), &why))
+		{
+			s.registered = true;
+			s.registeredOn = spare;
+			s.lastRefusal.clear();
+		}
+		else
+			s.lastRefusal = why;
+	}
+
+	bool VectorEngine::ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot)
+	{
+		if (slot != nullptr)
+			*slot = -1;
+		if (!laneAhead_ || !laneAhead_->work)
+			return false;
+		LaneAhead::LaneAheadState& s = *laneAhead_;
+		if (s.ring->Holds(from, to) && !s.engine.MadeHere(from, to))
+			return false;   // a pair the render-side ahead made: its own consume takes it
+		return s.work->ConsumeAtRender(from, to, epoch, slot);
+	}
+
+	bool VectorEngine::LaneAheadRegistered() const
+	{
+		return laneAhead_ && laneAhead_->registered;
+	}
+
+	LaneAhead::P3AheadTally VectorEngine::P3AheadCounts() const
+	{
+		LaneAhead::P3AheadTally t;
+		if (!laneAhead_)
+			return t;
+		t = laneAhead_->carried;
+		if (laneAhead_->work)
+		{
+			t.slotMade += laneAhead_->work->Estimated();
+			t.renderMade += laneAhead_->work->RenderFallback();
+			t.sourceNotServed += laneAhead_->work->SourceNotServed();
+		}
+		return t;
+	}
+
+	std::string VectorEngine::P3AheadStatusLine() const
+	{
+		if (!laneAhead_ || (!laneAhead_->work && laneAhead_->lastRefusal.empty()))
+			return std::string();
+		const LaneAhead::LaneAheadState& s = *laneAhead_;
+		const LaneAhead::P3AheadTally t = P3AheadCounts();
+		// The top cause: the reason most render-time estimates were made for (the slot's last reason while none was).
+		LaneAhead::Reason top = s.work ? s.work->Reasons().Last() : LaneAhead::Reason::Off;
+		unsigned long long best = 0;
+		for (size_t r = 0; s.work && r < kLaneAheadReasons; ++r)
+		{
+			const unsigned long long n = s.work->RenderFallbackBy(static_cast<LaneAhead::Reason>(r));
+			if (n > best)
+			{
+				best = n;
+				top = static_cast<LaneAhead::Reason>(r);
+			}
+		}
+		std::string line = "P3 ahead: " + std::to_string(t.slotMade) + " made in the slot, " + std::to_string(t.renderMade) + " at render (" +
+			LaneAhead::ReasonName(top) + ")";
+		if (t.sourceNotServed > 0)
+			line += "; source planes not served " + std::to_string(t.sourceNotServed);
+		if (s.privateHeldBack > 0)
+			line += "; render-side ahead held back " + std::to_string(s.privateHeldBack);
+		if (!s.lastRefusal.empty())
+			line += "; not registered: " + s.lastRefusal;
+		return line;
+	}
+
+	bool VectorEngine::LaneAheadSupersedesPrivate()
+	{
+		if (!laneAhead_ || !laneAhead_->registered || !laneAhead_->work)
+			return false;
+		const LaneAhead::Reason last = laneAhead_->work->Reasons().Last();
+		const bool owns = last == LaneAhead::Reason::Ahead || last == LaneAhead::Reason::RingFull;
+		if (owns)
+			++laneAhead_->privateHeldBack;
+		return owns;
 	}
 }
 
