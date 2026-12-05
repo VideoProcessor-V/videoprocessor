@@ -80,6 +80,39 @@ namespace CameraSettingsTestsNs
 			Assert::IsTrue(Vpv::Camera::Load([](ConfigFile&) { return false; }) == s);
 		}
 
+		// Restored from r2/fix-camera 94d4b2846 + 1757b900c. NEEDS PRODUCTION ABSENT AT c9a7 and outside the P-MOTION blue items:
+		// the camera_fit_* keys (CameraSettings::fit, kCameraFitKeyCount, CameraSettings::Fit(); r2 b2369ee70 H3 half).
+		TEST_METHOD(TheFitKeysDefaultOffParseAndNeedTheModel)
+		{
+			// H3 (camera audit 2026-11-28): camera_fit_* switch the fitter refinements (CameraModel::Config), default off,
+			// parsed and validated like the other keys, gated by camera_model and forced off by the Original pathway.
+			const CameraSettings none;
+			Assert::IsFalse(none.fit.Any(), L"every fit key defaults off");
+			Assert::AreEqual<size_t>(3, kCameraFitKeyCount);
+			const CameraSettings s = TempCfg("[vpv.camera]
+camera_fit_shear_guard: on
+camera_fit_water_exclude: on
+"
+				"camera_fit_dyn_texture: off
+camera_fit_static_camera: on
+camera_fit_bogus: on
+").Load();
+			Assert::IsTrue(s.fit.waterExclude && !s.fit.dynTexture && s.fit.staticCamera, L"the fit keys parse");
+			Assert::AreEqual<size_t>(2, s.unknownKeys.size(),
+				L"unknown camera_fit_ keys (the removed shear guard, a bogus one) stay unknown (kept, shown)");
+			Assert::IsTrue(s.AnySet(), L"a set fit key counts as set");
+			Assert::IsFalse(s.Fit().Any(), L"camera_model off: the fit keys are inert");
+			CameraSettings m = s;
+			m.model = true;
+			Assert::IsTrue(m.Fit() == s.fit, L"camera_model on: the fit keys apply");
+			m.originalPathway = true;
+			Assert::IsFalse(m.Effective().Fit().Any(), L"the Original pathway forces every fit key off");
+			Assert::IsTrue(Validate("camera_fit_water_exclude", "maybe") == Verdict::Invalid, L"an invalid value is refused");
+			Assert::IsFalse(TempCfg("[vpv.camera]
+camera_fit_dyn_texture: maybe
+").Load().problems.empty(), L"and listed");
+		}
+
 		TEST_METHOD(TheKeyListIsComplete)
 		{
 			// 1 + 1 + 1 + 10 measurement switches + 7 consumers; every key validates, and a foreign key is not ours.
