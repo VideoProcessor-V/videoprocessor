@@ -112,41 +112,44 @@ namespace VideoProcessorTest
 		}
 
 		// S4-L1: PostLoad matches pipeline_slots_off case-insensitively and by exact slot token (no substring match).
+		// CF-C AMBIENT re-alignment: the observable was ambient_adapt's replacement (ambientAdapt / ambientAdaptReplaced,
+		// removed with the retired key); the same PostLoad rule (appearanceRuns) replaces the saturation step, so the slot
+		// match is now read through saturationReplaced / saturation (same cases, same strength of check).
 		TEST_METHOD(PipelineSlotsOffIsCaseInsensitiveAndExactTokenMatched)
 		{
-			// Mixed-case disable: Colour.Appearance disables the appearance slot so ambient_adapt is NOT replaced.
+			// Mixed-case disable: Colour.Appearance disables the appearance slot so saturation is NOT replaced.
 			{
 				VpvRenderer::Fields fields;
 				fields.pipelineOriginalPathway = false;
 				fields.appearance = true;
 				fields.appearanceStrength = 1.0;
-				fields.ambientAdapt = true;
+				fields.saturation = 20;
 				fields.pipelineSlotsOff = "Colour.Appearance";
 
 				VpvRendererSettings::PostLoad(fields, false, nullptr);
 
-				Assert::IsFalse(fields.ambientAdaptReplaced,
-					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must disable appearance and not replace ambient_adapt");
-				Assert::IsTrue(fields.ambientAdapt,
-					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must keep ambient_adapt enabled");
+				Assert::IsFalse(fields.saturationReplaced,
+					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must disable appearance and not replace saturation");
+				Assert::AreEqual(20, fields.saturation,
+					L"S4-L1: mixed-case 'Colour.Appearance' in pipeline_slots_off must keep the saturation step");
 			}
 
 			// Negative control (substring trap): 'colour.appearance_v2' is NOT 'colour.appearance',
-			// so appearance still runs and replaces ambient_adapt.
+			// so appearance still runs and replaces saturation.
 			{
 				VpvRenderer::Fields fields;
 				fields.pipelineOriginalPathway = false;
 				fields.appearance = true;
 				fields.appearanceStrength = 1.0;
-				fields.ambientAdapt = true;
+				fields.saturation = 20;
 				fields.pipelineSlotsOff = "colour.appearance_v2";
 
 				VpvRendererSettings::PostLoad(fields, false, nullptr);
 
-				Assert::IsTrue(fields.ambientAdaptReplaced,
-					L"S4-L1 negative control: 'colour.appearance_v2' must NOT match 'colour.appearance' (ambientAdaptReplaced must be true)");
-				Assert::IsFalse(fields.ambientAdapt,
-					L"S4-L1 negative control: 'colour.appearance_v2' must NOT disable appearance (ambientAdapt must be forced false)");
+				Assert::IsTrue(fields.saturationReplaced,
+					L"S4-L1 negative control: 'colour.appearance_v2' must NOT match 'colour.appearance' (saturationReplaced must be true)");
+				Assert::AreEqual(0, fields.saturation,
+					L"S4-L1 negative control: 'colour.appearance_v2' must NOT disable appearance (saturation must be forced 0)");
 			}
 		}
 
@@ -644,8 +647,6 @@ namespace VideoProcessorTest
 			checkLiveField("intentMotionMin", [](VpvRenderer::Fields& f) { f.intentMotionMin += 0.12; });
 			checkLiveField("intentMotionMinShotSeconds", [](VpvRenderer::Fields& f) { f.intentMotionMinShotSeconds += 1.5; });
 			checkLiveField("intentEaseSeconds", [](VpvRenderer::Fields& f) { f.intentEaseSeconds += 0.75; });
-			checkLiveField("ambientAdapt", [](VpvRenderer::Fields& f) { f.ambientAdapt = !f.ambientAdapt; });
-			checkLiveField("ambientAdaptStrength", [](VpvRenderer::Fields& f) { f.ambientAdaptStrength += 0.15; });
 			checkLiveField("ambientScreenReflect", [](VpvRenderer::Fields& f) { f.ambientScreenReflect += 0.015; });
 			checkLiveField("ambientMaxBlackNits", [](VpvRenderer::Fields& f) { f.ambientMaxBlackNits += 0.5; });
 			checkLiveField("ambientLuxDark", [](VpvRenderer::Fields& f) { f.ambientLuxDark += 2.0; });
@@ -682,7 +683,6 @@ namespace VideoProcessorTest
 			checkLiveField("vectorDemand", [](VpvRenderer::Fields& f) { f.vectorDemand = !f.vectorDemand; });
 			checkLiveField("engineOffForced", [](VpvRenderer::Fields& f) { f.engineOffForced += "forced;"; });
 			checkLiveField("presentEveryVsyncWithheld", [](VpvRenderer::Fields& f) { f.presentEveryVsyncWithheld = !f.presentEveryVsyncWithheld; });
-			checkLiveField("ambientAdaptReplaced", [](VpvRenderer::Fields& f) { f.ambientAdaptReplaced = !f.ambientAdaptReplaced; });
 			checkLiveField("queueTimingFixes", [](VpvRenderer::Fields& f) { f.queueTimingFixes = !f.queueTimingFixes; });
 			checkLiveField("generalRateFixes", [](VpvRenderer::Fields& f) { f.generalRateFixes = !f.generalRateFixes; });
 			checkLiveField("efficiencyFixes", [](VpvRenderer::Fields& f) { f.efficiencyFixes = !f.efficiencyFixes; });
@@ -694,7 +694,8 @@ namespace VideoProcessorTest
 			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
 			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
 
-			Assert::AreEqual(169, liveFieldsChecked, L"Every single one of the 169 CopyLive fields must be checked individually");
+			// CF-C AMBIENT: 169 - 3 retired fields (ambientAdapt, ambientAdaptStrength, ambientAdaptReplaced removed from Fields).
+			Assert::AreEqual(166, liveFieldsChecked, L"Every single one of the 166 CopyLive fields must be checked individually");
 
 			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
 			{
