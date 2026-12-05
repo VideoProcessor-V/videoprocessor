@@ -1455,6 +1455,22 @@ bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses
 	return true;
 }
 
+const void* VpvHostAccess::PrepareSceneLiveHost(const void* h) noexcept
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return nullptr;
+	try
+	{
+		s->frameAnalysis.Owner(s).Configure(false);
+	}
+	catch (...)
+	{
+		return nullptr;
+	}
+	return s;
+}
+
 void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
 {
 	VpvHostStore::DestroyImpl(h);
