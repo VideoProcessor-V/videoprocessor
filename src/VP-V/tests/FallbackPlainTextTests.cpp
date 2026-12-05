@@ -141,7 +141,7 @@ namespace FallbackPlainTextTest
 		{
 			const std::string heading = FallbackStatus::Format({
 				{ "skeleton_gpu_light_pending", "warming up (pass 1; wait)" },
-				{ "grain_sep.repeat_gate_off", "repeat gate disabled" },
+				{ "output.encoding_repair", "repair hook disabled" },
 				{ "global shortcuts", "hotkey hook refused" },
 				{ "projector framing", "" },
 			});
@@ -149,9 +149,9 @@ namespace FallbackPlainTextTest
 			Assert::IsTrue(light.find("skeleton_gpu_light_pending") == std::string::npos, L"raw snake_case id must not leak");
 			Assert::IsTrue(light.find("(warming up (pass 1; wait))") != std::string::npos, L"nested parens and '; ' preserved");
 
-			const std::string grain = FallbackPlainText::FormatHeadingNotice("grain_sep.repeat_gate_off", heading);
-			Assert::IsTrue(grain.find("grain_sep.repeat_gate_off") == std::string::npos, L"raw dotted id must not leak");
-			Assert::IsTrue(grain.find("(repeat gate disabled)") != std::string::npos, L"matching reason appended");
+			const std::string encoding = FallbackPlainText::FormatHeadingNotice("output.encoding_repair", heading);
+			Assert::IsTrue(encoding.find("output.encoding_repair") == std::string::npos, L"raw dotted id must not leak");
+			Assert::IsTrue(encoding.find("(repair hook disabled)") != std::string::npos, L"matching reason appended");
 
 			const std::string shortcuts = FallbackPlainText::FormatHeadingNotice("global shortcuts", heading);
 			Assert::AreEqual(std::string("Global keyboard shortcuts could not be registered (hotkey hook refused)"), shortcuts);

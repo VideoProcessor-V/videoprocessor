@@ -329,7 +329,7 @@ namespace VpvGuiDecisionTestsNs
 			// must translate raw technical/dotted/snake_case and host IDs into plain English without leaking raw IDs.
 			const std::string fbHeading = FallbackStatus::Format({
 				{ "skeleton_gpu_light_pending", "warming up" },
-				{ "grain_sep.repeat_gate_off", "paused frame" },
+				{ "repair.temporal_detail.unwired", "not in this build" },
 				{ "product.band_memo_unavailable", "ring empty" },
 				{ "global shortcuts", "register failed" },
 			});
