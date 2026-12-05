@@ -105,10 +105,15 @@ enum : ProductId {
     kCameraFitField = 36, // 36 p7f_camera_fit_field (CPU, declared lane product; the field the P7 record was fitted from)
     // Id 37 (brief C, owner 2026-11-28 19:45 / ~20:50; L-CORE approval coordinator 11-29 10:25, append-only): the shared face product.
     kFaceMask = 37,       // 37 face.mask: per-16-px-cell face confidence u8 + quarter-res soft mask, lag 0, owner input/source_analysis/face
-    kSkeletonProductEnd = 38
+    // Id 38 (CF-D D1, owner 11-29 OD:1126 / OQ1 option 1; append-only): the planes of the frame AFTER scaling.rebase, owner scaling/rebase.
+    kRebasedPlanes = 38,  // 38 rebased_planes: GPU views of the re-based slot planes (0 bytes), keyed per plane at StageAfter(scaling.rebase)
+    kSkeletonProductEnd = 39
 };
-static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kSkeletonProductEnd == kFaceMask + 1,
-              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, End 38");
+static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1
+              && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kRebasedPlanes == kFaceMask + 1
+              && kSkeletonProductEnd == kRebasedPlanes + 1,
+              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, "
+              "38 rebased_planes, End 39");
 
 // Ids of the fixed table whose product has not landed: the registry has an ABSENT slot there (a default ProductDecl with id kNoProduct: no
 // token, no inputs, no reader row, no catalog row), so ids stay indexes and Size() == kSkeletonProductEnd. Registry::Validate accepts an
@@ -1162,7 +1167,7 @@ inline void AppendFocusMapProduct(std::vector<ProductDecl>& decls) {
     decls.push_back(p);
 }
 
-// Appends edge_map (31), focus_map (32), room_light (33), and pads 34; AppendGrainLevelProduct closes at 37.
+// Appends edge_map (31), focus_map (32), room_light (33), and pads 34; AppendGrainLevelProduct closes at 38 (face.mask 37, rebased_planes 38).
 inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     using detail::AddInput;
     using detail::AddTerm;
@@ -1202,6 +1207,22 @@ inline void AppendFaceMaskProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
 }
 
+// rebased_planes (fixed id 38; CF-D D1): the planes of the frame after scaling.rebase, as GPU VIEWS of the textures the re-base stage already made
+// (0 bytes, 0 extra compute, no lane: RenderOnly like P13). Keyed per plane: VariantKey{stage = StageAfter(scaling.rebase), plane (the P13 plane
+// convention: 1 = first plane, 2, 3), width x height of that plane (0 = any size)}. Owner: scaling/rebase (RebaseOwnerFills). The re-base stage
+// publishes them per render frame; a frame the stage did not re-base is absent, and the owner fill declines with that cause (never a silent read).
+inline void AppendRebasedPlanesProduct(std::vector<ProductDecl>& decls)
+{
+    using detail::Make;
+    using namespace VpIndicator;
+    ProductDecl p = Make(kRebasedPlanes, "rebased_planes", "re-based source planes (views)", Backend::RenderOnly, 0, Tier::T0,
+                         Bit(kFull) | Bit(kContinuity) | Bit(kRebaseH) | Bit(kRebaseV), Bit(kSettingsRebase));
+    p.sourceFrame = true;
+    p.size.fixedBytes = 0;
+    PadReservedUntil(decls, kRebasedPlanes);
+    decls.push_back(p);
+}
+
 // grain.level (P10g, fixed id 35; refs/120 T3, coreplan-C10-15b-PC-grain.md:19): the per-block grain level of the source luma, one
 // RGBA32F texel per 16-px block (shift 4) = {N_b noise variance in codes^2, temporal gate g, retained share f'^2 * N_b, lag-1 correlation}.
 // A per-frame GPU memo filled by the owner fill (grain_split/GrainLevelGpu.h) from the P10 grain split it acquires (variant form); the
@@ -1228,6 +1249,7 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     PadReservedUntil(decls, kCameraFitField);
     AppendCameraFitFieldProduct(decls);
     AppendFaceMaskProduct(decls);
+    AppendRebasedPlanesProduct(decls);
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 

@@ -216,6 +216,15 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 <!-- vpv-settings-tests:end -->
 
+## Re-based planes as a skeleton product (`kRebasedPlanes`, id 38; CF-D D1)
+
+The re-base stage publishes the planes it already made as ONE product, `rebased_planes` (GPU form, 0 bytes, 0 extra compute, RenderOnly like P13): `Segment::Rebase` (src/VP-V/segments/EntranceSegment.cpp, Path::Main, after a successful `Apply`) calls `VpRebase::OwnerFills::PublishRebasedPlanes(host, sequence, frame)`; the offers are frame-scoped (the owner module drops them at each `Begin`, `GpuReleased` / `Shutdown` forget the host) and keyed by source sequence (A, B and two spare per render frame).
+
+- Key: `VariantKey{ stage = StageAfter(scaling.rebase) = RebasedStage(), plane = the P13 plane number (1 = first plane, 2, 3), width x height of that plane or none }`, built by `RebasedPlaneKey` (axes: stage, plane, size). Owner: this unit (`MakeP38OwnerFill`, registered with the P0 / P6 fills by `EnsureRebaseOwnerFillsRegistered`).
+- Result: `gpu.resource` = the plane's `pl_tex` (a view of the stage's own texture, valid for the render frame), `gpu.keepAlive` = the published `Capture::SourcePlaneSet` (planes, components, colour representation, range, crop), read with `RebasedFactsOf`.
+- Absence is visible: a frame the stage did not re-base this render frame (or has not yet run for) declines with `rebased planes: the re-base stage published no planes for sequence N this render frame ...`; a missing plane or a size mismatch has its own cause. Readers carry that text into their own fallback line.
+- Readers: the grain owners (P10 / P10c, kBandMemo, P11 / P12) serve a key whose stage is `StageAfter(scaling.rebase)` by acquiring this product in place of P13 (`RebasedPlanes.h` `AcquireSourceSet`, which also reads a one-plane RGB frame from the provider's offered set because P13 serves no RGB plane); same kernels, no copy.
+
 ## Private GPU textures (skeleton rule)
 
 This module still creates its own GPU textures (see the static test src/VP-V/tests/PrivateTextureScanTests.cpp). It migrates in SA6/SA7/SA8/SA12 (doc D:\codex\vp-handover\51-skeleton-adoption-audit.md section 6): per-render temporaries move to the shared scratch arena (src/VP-V/core/ScratchArena.h) and kept state to skeleton product nodes.

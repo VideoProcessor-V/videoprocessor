@@ -315,7 +315,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       447,
+       536,
        "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
       ]
      ],
@@ -334,7 +334,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       465,
+       554,
        "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
       ]
      ],
@@ -1347,6 +1347,25 @@
    "edges": []
   },
   {
+   "id": "kRebasedPlanes",
+   "label": "rebased_planes",
+   "token": "rebased_planes",
+   "name": "re-based source planes (views)",
+   "backend": "RenderOnly",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [
+    "scaling/rebase/RebaseOwnerFills.cpp"
+   ],
+   "producer_text": "",
+   "reserved": false,
+   "no_producer": false,
+   "no_producer_owner": "",
+   "edges": []
+  },
+  {
    "id": "kP10gGrainLevel",
    "label": "P10g",
    "token": "grain.level",
@@ -2338,6 +2357,7 @@
    "kP9CameraSmoothed",
    "kQualityPattern",
    "kQualityPatternCausal",
+   "kRebasedPlanes",
    "kRefinedField",
    "kRoomLight",
    "kSourceGeometry",
@@ -2377,6 +2397,7 @@
    "kP9CameraSmoothed": 3,
    "kQualityPattern": 5,
    "kQualityPatternCausal": 5,
+   "kRebasedPlanes": 0,
    "kRefinedField": 4,
    "kRoomLight": 0,
    "kSourceGeometry": 1,

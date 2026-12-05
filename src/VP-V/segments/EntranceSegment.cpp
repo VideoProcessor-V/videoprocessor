@@ -1321,6 +1321,8 @@ namespace EntranceSegment
 				if (applyRebase(host.Gpu(), dispatch, frame, rebased, 0))
 				{
 					frame = rebased;
+					// CF-D D1: the re-based planes as kRebasedPlanes (views of the textures just made; no compute). The grain owners read them.
+					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.sequence, frame);
 					if (sourceRebase.FormatNote() != rebaseFormatNoteLogged)
 					{
 						rebaseFormatNoteLogged = sourceRebase.FormatNote();

@@ -19,11 +19,17 @@
 #include <string>
 #include <vector>
 
+struct pl_frame;   // libplacebo's frame descriptor (D1 publishes from it; no libplacebo header here)
+
 namespace Vpv
 {
 	namespace Skeleton
 	{
 		struct IExternalDemand;
+	}
+	namespace Capture
+	{
+		struct SourcePlaneSet;
 	}
 }
 
@@ -107,8 +113,21 @@ namespace VpRebase
 		VpSkeleton::OwnerFill MakeP0OwnerFill();
 		VpSkeleton::OwnerFill MakeP6OwnerFill();
 
+		// CF-D D1 (kRebasedPlanes, id 38, GPU form, 0 bytes): the planes of the frame AFTER scaling.rebase, published by the re-base stage from
+		// the textures it already made (no compute). Key: VariantKey{stage = RebasedStage(), plane = the P13 plane number (1 = first plane, 2,
+		// 3), width x height of that plane or none}. A frame the stage did not re-base this render frame is absent: the fill declines with that
+		// cause, so every reader's visible reason names it. Render thread; offers are frame-scoped (Begin drops them) and keyed by sequence.
+		uint8_t RebasedStage();   // VariantKey::StageAfter(scaling.rebase)
+		VpSkeleton::VariantKey RebasedPlaneKey(int plane1Based, uint32_t width = 0, uint32_t height = 0);
+		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased);
+		void ClearRebasedPlanes(const void* host);
+		const Vpv::Capture::SourcePlaneSet* RebasedFactsOf(const VpSkeleton::AcquireResult& r);
+		VpSkeleton::OwnerFill MakeP38OwnerFill();
+
 		// Hub module registration (called from HubBootstrap.cpp; idempotent) & explicit helper for unit tests.
 		void RegisterRebaseOwnerModule();
 		bool EnsureRebaseOwnerFillsRegistered(Vpv::Skeleton::IExternalDemand* demand = nullptr);
+		// Re-registration of kRebasedPlanes alone (idempotent: AlreadyRegistered counts as registered); tests and the hub module call it.
+		bool EnsureRebasedPlanesRegistered(Vpv::Skeleton::IExternalDemand* demand = nullptr);
 	}
 }

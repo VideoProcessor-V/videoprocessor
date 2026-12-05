@@ -1,0 +1,91 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// scaling/rebase: the READER side of kRebasedPlanes (CF-D D1 / D2). The grain owners (P10 / P10c, kBandMemo, P11 / P12) compute from the
+// frame's planes; at stage 0 those are the P13 source planes, at StageAfter(scaling.rebase) they are the re-based slot planes the
+// re-base stage published (RebaseOwnerFills.h PublishRebasedPlanes). This one helper hands an owner the plane set of the stage its key
+// names, so no owner copies a kernel or a source lookup: the same kernels run on whichever planes the key's stage selects.
+//
+//   stage 0     the P13 source ring view of the frame (the default key, exactly the owners' former lookup); a ONE-PLANE RGB frame is not a ring
+//               frame (P13 declines it: "RGB source has no luma plane"), so it is read from the provider's offered set of the render frame
+//               (SourcePlanes::Find), the same view the Entrance image is.
+//   stage != 0  kRebasedPlanes with the key the owner names: the first plane of the re-based frame at its own size, or plane `plane1`.
+// A decline says which product refused and why (P13's or the re-base stage's cause); the caller prefixes its own unit name.
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace VpRebase
+{
+	namespace RebasedPlanes
+	{
+		struct SourceSetRef
+		{
+			VpSkeleton::AcquireResult res;                                  // keeps the memo spot (and its view) alive
+			std::shared_ptr<const Vpv::Capture::SourcePlaneSet> hold;       // the offered set of a one-plane RGB frame
+			const Vpv::Capture::SourcePlaneSet* facts = nullptr;            // the frame's planes, colour representation and range
+			pl_tex first = nullptr;                                         // the asked plane's texture (plane `plane1`)
+			std::string why;                                                // set when facts == nullptr || first == nullptr
+			bool Ok() const { return facts != nullptr && first != nullptr; }
+			bool Rgb() const { return facts != nullptr && facts->rgb; }
+		};
+
+		// The planes of frame `seq` at `stage` (0 = the source planes, else VariantKey::StageAfter(scaling.rebase)); `plane1` = the P13 plane
+		// number of the plane the caller computes from (1 = luma / first plane, 2 = Cb, 3 = Cr), `width` x `height` = that plane's size the
+		// key names (0 = any; the stage-0 lookup ignores it, the owner checks the size itself).
+		inline SourceSetRef AcquireSourceSet(VpSkeleton::SkeletonMemo& memo, const void* host, uint64_t seq, uint8_t stage, int plane1,
+			uint32_t width, uint32_t height)
+		{
+			SourceSetRef r;
+			const int index = plane1 >= 1 ? plane1 - 1 : 0;
+			if (stage != 0)
+			{
+				if (stage != RebasedStage())
+				{
+					r.why = "stage " + std::to_string(unsigned(stage)) + " is not a stage the planes are published for (only the stage after scaling.rebase)";
+					return r;
+				}
+				r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, RebasedPlaneKey(plane1, width, height));
+				r.facts = RebasedFactsOf(r.res);
+				if (!r.res.Ok() || r.facts == nullptr || r.res.gpu.resource == nullptr)
+				{
+					r.facts = nullptr;
+					r.why = "no re-based plane for the frame (rebased planes: " + memo.LastCause(VpSkeleton::kRebasedPlanes) + ")";
+					return r;
+				}
+				r.first = static_cast<pl_tex>(r.res.gpu.resource);
+				return r;
+			}
+			const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> offered = Vpv::Capture::SourcePlanes::Find(host, seq);
+			if (offered && offered->rgb)
+			{
+				if (index >= offered->planes || offered->tex[size_t(index)] == nullptr)
+				{
+					r.why = "the RGB frame has no plane " + std::to_string(plane1);
+					return r;
+				}
+				r.hold = offered;
+				r.facts = offered.get();
+				r.first = offered->tex[size_t(index)];
+				return r;
+			}
+			r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
+			r.facts = Vpv::Capture::SourcePlanes::FactsOf(r.res);
+			if (!r.res.Ok() || r.facts == nullptr || r.res.gpu.resource == nullptr)
+			{
+				r.facts = nullptr;
+				r.why = "no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
+				return r;
+			}
+			r.first = index == 0 ? static_cast<pl_tex>(r.res.gpu.resource) : r.facts->tex[size_t(index)];
+			if (r.first == nullptr)
+				r.why = "the source frame has no plane " + std::to_string(plane1);
+			return r;
+		}
+	}
+}
