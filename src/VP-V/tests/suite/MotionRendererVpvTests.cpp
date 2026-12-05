@@ -230,4 +230,60 @@ TEST_CLASS(MotionRendererTestsVpv){public:
         const auto back=render(.025,nullptr);
         Assert::IsTrue(back.sourceRenders>different.sourceRenders,L"an entry recorded with an override is not reused without one");
     }
+    // P-BILL-3 R4 LOW (red): a history-colour scope restores the override it replaced, not nullptr, so a nested
+    // RenderWithHistoryColor leaves the outer call's override in place. CPU only: Scope and the helper are
+    // templates over the renderer type, so a recording stand-in renderer is enough (no device).
+    TEST_METHOD(HistoryColorScopeRestoresTheOverrideItReplaced){
+        pl_color_space outer=pl_color_space_srgb;
+        pl_color_space inner=pl_color_space_srgb;
+        inner.transfer=PL_COLOR_TRC_GAMMA28;
+        const pl_color_space* slot=nullptr;
+        {
+            const auto first=Vpv::TemporalHistoryColor::MakeScope(slot,&outer);
+            Assert::IsTrue(slot==&outer,L"the scope sets the override");
+            {
+                const auto second=Vpv::TemporalHistoryColor::MakeScope(slot,&inner);
+                Assert::IsTrue(slot==&inner,L"a nested scope sets its own override");
+            }
+            Assert::IsTrue(slot==&outer,L"leaving the nested scope restores the outer override (not nullptr)");
+        }
+        Assert::IsTrue(slot==nullptr,L"control: leaving the outer scope restores nullptr (Original state)");
+        const pl_color_space* preset=&inner;
+        {
+            const auto scope=Vpv::TemporalHistoryColor::MakeScope(preset,nullptr);
+            Assert::IsTrue(preset==nullptr,L"a nullptr scope clears the override for its duration");
+        }
+        Assert::IsTrue(preset==&inner,L"a non-null override set before the scope comes back after it");
+    }
+    TEST_METHOD(NestedRenderWithHistoryColorKeepsTheOuterOverride){
+        struct RecordingRenderer {
+            const pl_color_space* historyColorOverride=nullptr;
+            const pl_color_space* nested=nullptr;
+            std::vector<const pl_color_space*> seen;
+            bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
+                pl_render_params& params,uint64_t epoch){
+                seen.push_back(historyColorOverride);
+                if(nested){
+                    const pl_color_space* color=nested;
+                    nested=nullptr;
+                    Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(*this,renderer,source,target,params,epoch,color));
+                    seen.push_back(historyColorOverride);
+                }
+                return true;
+            }
+        };
+        pl_color_space outer=pl_color_space_srgb;
+        pl_color_space inner=pl_color_space_srgb;
+        inner.transfer=PL_COLOR_TRC_LINEAR;
+        RecordingRenderer t;
+        t.nested=&inner;
+        pl_frame frame{};
+        auto params=pl_render_default_params;
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(t,nullptr,frame,frame,params,0,&outer));
+        Assert::AreEqual(size_t(3),t.seen.size(),L"outer call, nested call, outer call after the nested one");
+        Assert::IsTrue(t.seen[0]==&outer,L"the outer call sees its override");
+        Assert::IsTrue(t.seen[1]==&inner,L"the nested call sees its own override");
+        Assert::IsTrue(t.seen[2]==&outer,L"after the nested call returns the outer override is back");
+        Assert::IsTrue(t.historyColorOverride==nullptr,L"control: after the outer call the override is nullptr again");
+    }
 };
