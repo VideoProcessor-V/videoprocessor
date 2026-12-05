@@ -9,18 +9,19 @@ always pass. Bill-owned = present at the base commit and not under src/VP-V/ (th
 tools/check_bill_statements.py).
 
 Register (docs/audit/bill-line-edits.json):
-  {"schema": 1, "base_ref": "<hash>", "edits": [
-     {"file": "<repo path>", "text": "<the base line, exact, without the line ending>",
+  {"schema": 1, "entries": [
+     {"file": "<repo path>", "base_line": "<the base line, exact, without the line ending>",
       "reason": "<why this Bill line is edited in place>", "approval": "<owner or approval id>"}, ...]}
 A row covers ONE occurrence of that exact line (repeat the row for repeated lines). A row whose text
 no longer matches a deleted/changed base line is STALE and fails the gate, so rows cannot linger.
 A deleted Bill file needs one row with "whole_file": true (text may be empty).
-Accepted aliases: text = line | base_line | base_text; approval = owner | approval_id; the rows may be
-under edits | entries | rows | lines | changes, or be a bare top-level list.
+Accepted aliases when reading: base_line = text | line | base_text; approval = owner | approval_id; the rows may be
+under entries | edits | rows | lines | changes, or be a bare top-level list.
 
 Usage:
   python -I -B tools/check_bill_lines_kept.py [--base REF] [--rev REF] [--root PATH] [--register FILE] [--json]
-Exit codes: 0 clean; 1 unregistered edit or stale row; 2 usage / git / register error.
+Exit codes: 0 clean; 1 unregistered edit, stale row or incomplete row; 2 usage / git / unreadable register.
+Base defaults to base_ref of the seam budget, else 246353416.
 """
 import argparse
 import collections
@@ -34,8 +35,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VPV_PREFIX = "src/VP-V/"
 DEFAULT_REGISTER = "docs/audit/bill-line-edits.json"
 DEFAULT_BUDGET = "docs/audit/seam-statements-budget.json"
-ROW_KEYS = ("edits", "entries", "rows", "lines", "changes")
-TEXT_KEYS = ("text", "line", "base_line", "base_text")
+DEFAULT_BASE = "246353416"
+ROW_KEYS = ("entries", "edits", "rows", "lines", "changes")
+TEXT_KEYS = ("base_line", "text", "line", "base_text")
 APPROVAL_KEYS = ("approval", "owner", "approval_id")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
 
@@ -63,9 +65,7 @@ def default_base(root):
             ref = json.load(fh).get("base_ref")
     except (OSError, ValueError):
         ref = None
-    if not ref:
-        raise UsageError("no --base given and %s has no base_ref" % DEFAULT_BUDGET)
-    return str(ref)
+    return str(ref or DEFAULT_BASE)
 
 
 def first(row, keys, default=""):
@@ -98,12 +98,8 @@ def load_register(path):
             raise UsageError("register row %d has no 'file'" % i)
         whole = bool(row.get("whole_file"))
         text = first(row, TEXT_KEYS)
-        if not whole and not text.strip():
-            raise UsageError("register row %d (%s) has no base line text" % (i, row["file"]))
         out.append({"file": str(row["file"]).replace("\\", "/"), "text": text, "whole_file": whole,
                     "reason": first(row, ("reason",)), "approval": first(row, APPROVAL_KEYS), "index": i})
-        if not out[-1]["reason"].strip() or not out[-1]["approval"].strip():
-            raise UsageError("register row %d (%s) needs a reason and an owner/approval id" % (i, row["file"]))
     return out
 
 
@@ -169,6 +165,10 @@ def run(root, base, rev, register_path):
                 covered += 1
             else:
                 violations.append("UNREGISTERED edit of Bill line %s:%d: %s" % (path, lineno, text.strip()[:140]))
+    for r in rows:
+        if not r["reason"].strip() or not r["approval"].strip():
+            violations.append("INCOMPLETE register row %d (%s): a reason and an owner/approval id are required" % (
+                r["index"], r["file"]))
     stale = []
     for key, left in pool.items():
         for r in left:
