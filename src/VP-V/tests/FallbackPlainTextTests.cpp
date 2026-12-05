@@ -164,6 +164,55 @@ namespace FallbackPlainTextTest
 			Assert::AreEqual(std::string("A processing step was switched off: __unknown_heading_id__"), unknown);
 		}
 
+		// SW-FALLBACK item 2 (CB-A-5): the GUI re-parses ids from the heading text (FallbackStatus::Ids / Notices::Take and
+		// ExtractReasonFromHeading), so an unbalanced "(" in embedded external error text left the parser inside a reason
+		// for the rest of the heading: every later entry lost its one-time notice. The public path is unchanged: Registry ->
+		// Heading() -> Notices::Take / FormatHeadingNotice. RED on e25669215: Take returns only the first id.
+		TEST_METHOD(UnbalancedParenthesisInAReasonDoesNotHideLaterNotices)
+		{
+			FallbackStatus::Registry registry;
+			registry.Engage("capture GPU unpack", "CPU formatters for the session: foo (bar");
+			registry.Engage("vp deband", "shader failed");
+			FallbackStatus::Notices notices;
+			const std::string heading = registry.Heading();
+			const std::vector<std::string> fresh = notices.Take(heading);
+			Assert::AreEqual(size_t(2), fresh.size(), L"both engaged entries are announced");
+			Assert::AreEqual(std::string("capture GPU unpack"), fresh[0]);
+			Assert::AreEqual(std::string("vp deband"), fresh[1]);
+			Assert::AreEqual(FallbackNoticeText("vp deband", "shader failed"),
+				FallbackPlainText::FormatHeadingNotice("vp deband", heading), L"the later notice keeps its own reason");
+			const std::string first = FallbackPlainText::FormatHeadingNotice("capture GPU unpack", heading);
+			Assert::IsTrue(first.find("foo") != std::string::npos && first.find("bar") != std::string::npos,
+				L"the external error text still reaches the first notice");
+			// Entries engaged later are announced as well.
+			registry.Engage("dither", "shader did not load");
+			registry.Engage("geometry", "safe fit");
+			const std::vector<std::string> later = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(2), later.size(), L"entries after the unbalanced one are announced");
+			Assert::AreEqual(std::string("dither"), later[0]);
+			Assert::AreEqual(std::string("geometry"), later[1]);
+		}
+
+		// SW-FALLBACK item 2 negative control (passes on e25669215 and must stay green): balanced parentheses in a reason
+		// keep both notices and the exact reason text in the notice.
+		TEST_METHOD(BalancedParenthesesInAReasonKeepNoticesAndText)
+		{
+			FallbackStatus::Registry registry;
+			registry.Engage("capture GPU unpack", "CPU formatters for the session: foo (bar)");
+			registry.Engage("vp deband", "shader failed");
+			FallbackStatus::Notices notices;
+			const std::string heading = registry.Heading();
+			const std::vector<std::string> fresh = notices.Take(heading);
+			Assert::AreEqual(size_t(2), fresh.size());
+			Assert::AreEqual(std::string("capture GPU unpack"), fresh[0]);
+			Assert::AreEqual(std::string("vp deband"), fresh[1]);
+			Assert::AreEqual(FallbackNoticeText("capture GPU unpack", "CPU formatters for the session: foo (bar)"),
+				FallbackPlainText::FormatHeadingNotice("capture GPU unpack", heading), L"balanced text unchanged");
+			Assert::AreEqual(FallbackNoticeText("vp deband", "shader failed"),
+				FallbackPlainText::FormatHeadingNotice("vp deband", heading));
+			Assert::AreEqual(size_t(0), notices.Take(heading).size(), L"announced once");
+		}
+
 		// SW-DRIVE R4 MEDIUM: the runtime id LedDriveModule::kRestoreFallbackId
 		// (src/VP-V/modules/drive/led_compensation/LedDriveModule.h) has its own plain sentence.
 		// The literal is used here: that header pulls in the projector driver, LED controller and measurement modules.
