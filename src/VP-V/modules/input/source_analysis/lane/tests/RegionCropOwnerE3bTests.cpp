@@ -23,6 +23,9 @@
 //   E3b-T12  P12 crop one-pole: the same rect on the next frame continues (smoothed; bytes differ from a fresh owner's: the state
 //            is observable); a rect change or a frame gap resets it (not smoothed, equal to a fresh owner's) and the reset is a
 //            Fallbacks status line of that host (control: none on the host that continued).
+//   E3b-L12  P12 crop state lifecycle (AMENDMENT 3), through the hub (production P12CropModule::OnLifecycle): after GpuReleased /
+//            GpuCreated for H, H's next crop is not smoothed and equals a fresh owner's; host K is unaffected (continues); another
+//            device on H's host (consecutive frame, same rect) does not continue and shows the reset line (control: same device).
 //   E3b-S11  stamp = the memo key: a P11 / P12 crop key is never answered by the lane slot (control: the plain key is).
 #include "pch.h"
 #include <VP-V/tests/support/CropVariantE3bRig.h>
@@ -112,7 +115,8 @@ namespace VideoProcessorTest
 			}
 		};
 
-		// The skeleton's external demand as the P12 crop owner sees it: only the host's lane P12 kernel.
+		// The skeleton's external demand as the P12 crop owner sees it: only the host's lane P12 kernel (`kernel` for every host;
+		// `kernel` is switched when a host moves to another device: the lane kernel is the device's).
 		struct LightDemand : Vpv::Skeleton::IExternalDemand
 		{
 			VpLaneProducts::LightLevelKernel* kernel = nullptr;
@@ -120,6 +124,32 @@ namespace VideoProcessorTest
 				const std::vector<VpSkeleton::ProductId>&) override {}
 			void ClearExternalDemand(const void*, const void*) override {}
 			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void*) override { return kernel; }
+		};
+
+		// A real LightLevelKernel prepared on one World's device (and its texture store); released with the device alive.
+		struct PreparedKernel
+		{
+			pl_gpu gpu = nullptr;
+			TestStaticTextures store;
+			VpLaneProducts::LightLevelKernel kernel;
+			explicit PreparedKernel(World& w)
+			{
+				gpu = w.gpu;
+				store.gpu = w.gpu;
+				kernel.SetStaticTextures(&store);
+				VpSkeleton::Dims d;
+				d.width = kW;
+				d.height = kH;
+				const bool prepared = kernel.Prepare(w.gpu, w.dispatch, d);
+				Assert::IsTrue(prepared, ExtendedRangeGpuProbe::ToWide("P12 kernel: " + kernel.LastError() + " / " + store.error).c_str());
+			}
+			~PreparedKernel()
+			{
+				kernel.Release(gpu);
+				store.Clear();
+			}
+			PreparedKernel(const PreparedKernel&) = delete;
+			PreparedKernel& operator=(const PreparedKernel&) = delete;
 		};
 
 		struct LightSkeleton : Vpv::Hub::ISkeletonModule
@@ -133,33 +163,27 @@ namespace VideoProcessorTest
 			}
 		};
 
-		// A real LightLevelKernel prepared on the World's device, handed out by a hub stand-in for the skeleton. Declare it AFTER
+		// A real LightLevelKernel prepared on the World's device, handed out by a hub stand-in for the skeleton; with `p12Module`
+		// the production P12CropModule is in the hub too (its OnLifecycle receives the hub's lifecycle fan-out). Declare it AFTER
 		// the World (it goes first: the hub is reset, the kernel and its store released while the device lives).
 		struct LightRig
 		{
-			pl_gpu gpu = nullptr;
-			TestStaticTextures store;
-			VpLaneProducts::LightLevelKernel kernel;
-			explicit LightRig(World& w)
+			PreparedKernel prepared;
+			LightDemand* demand = nullptr;   // owned by the hub's stand-in module
+			explicit LightRig(World& w, bool p12Module = false) : prepared(w)
 			{
-				gpu = w.gpu;
-				store.gpu = w.gpu;
-				kernel.SetStaticTextures(&store);
-				VpSkeleton::Dims d;
-				d.width = kW;
-				d.height = kH;
-				const bool prepared = kernel.Prepare(w.gpu, w.dispatch, d);
-				Assert::IsTrue(prepared, ExtendedRangeGpuProbe::ToWide("P12 kernel: " + kernel.LastError() + " / " + store.error).c_str());
 				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
 				std::unique_ptr<LightSkeleton> skeleton(new LightSkeleton());
-				skeleton->demand.kernel = &kernel;
+				skeleton->demand.kernel = &prepared.kernel;
+				demand = &skeleton->demand;
 				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(skeleton));
+				if (p12Module)
+					Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new R::P12CropModule()));
 			}
 			~LightRig()
 			{
+				demand = nullptr;
 				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
-				kernel.Release(gpu);
-				store.Clear();
 			}
 			LightRig(const LightRig&) = delete;
 			LightRig& operator=(const LightRig&) = delete;
@@ -192,6 +216,16 @@ namespace VideoProcessorTest
 				if (l.compare(0, std::strlen(kResetPrefix), kResetPrefix) == 0)
 					return true;
 			return false;
+		}
+
+		// One renderer lifecycle fact for `host`, through the hub's fan-out (the path the renderer's Notify takes).
+		void NotifyLifecycle(const void* host, RendererExtension::Lifecycle kind, pl_gpu gpu)
+		{
+			RendererExtension::LifecycleFacts f;
+			f.host = host;
+			f.kind = kind;
+			f.gpu = gpu;
+			Vpv::Hub::ExtensionHub::Instance().OnLifecycle(f);
 		}
 
 		std::vector<float> FloatsOf(const std::vector<uint8_t>& bytes)
@@ -261,6 +295,38 @@ namespace VideoProcessorTest
 			b.note = p->note;
 			b.bytes = RawBytes(w.gpu, p->light);
 			return b;
+		}
+
+		// E3b-L12 (AMENDMENT 3): one lifecycle `kind` for host H between frame A and the next frame B (consecutive seqs, one rect, B
+		// lifted: without the event the one-pole continues). Host K sees the same frames and no event (control); F is fresh.
+		void CheckLifecycleDropsTheP12Pole(RendererExtension::Lifecycle kind, const std::wstring& what)
+		{
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w, true);
+			RegionSide h, k, f;
+			for (RegionSide* s : { &h, &k, &f })
+				s->Init(w, false);
+			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
+			const FrameTex& b = w.Frame(kSeqB, Bars::Flat, kLift);
+			const G::ActiveRect r = LetterboxRect();
+			h.side->Offer(a);
+			k.side->Offer(a);
+			ReadP12(w, *h.side, kSeqA, r);
+			ReadP12(w, *k.side, kSeqA, r);
+			NotifyLifecycle(&h.side->hostTag, kind, w.gpu);
+			for (RegionSide* s : { &h, &k, &f })
+				s->side->Offer(b);
+			const P12Bytes hb = ReadP12(w, *h.side, kSeqB, r);
+			const P12Bytes kb = ReadP12(w, *k.side, kSeqB, r);
+			const P12Bytes fb = ReadP12(w, *f.side, kSeqB, r);
+			Assert::IsFalse(hb.smoothed, (what + L": H's next crop is not smoothed (its state was dropped)").c_str());
+			Assert::IsTrue(hb.bytes == fb.bytes, (what + L": H's next crop equals a fresh owner's byte for byte").c_str());
+			Assert::IsTrue(kb.smoothed, (what + L": another host is unaffected (its pole continues)").c_str());
+			Assert::IsFalse(kb.bytes == fb.bytes, (what + L" control: the continued pole is observable (K differs from a fresh owner)").c_str());
+			// Tidy: no host's state outlives this device.
+			for (RegionSide* s : { &h, &k, &f })
+				NotifyLifecycle(&s->side->hostTag, RendererExtension::Lifecycle::Shutdown, w.gpu);
 		}
 	}
 
@@ -472,6 +538,68 @@ namespace VideoProcessorTest
 			const P12Bytes gap = ReadP12(w, *x.side, kSeqGap, r1);
 			Assert::IsFalse(gap.smoothed, L"a frame gap resets the P12 crop one-pole");
 			Assert::IsTrue(ShowsP12Reset(*x.side), L"the frame-gap reset is on the Fallbacks status lines");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropStateIsDroppedAtGpuReleasedForThatHostOnly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P12CropStateIsDroppedAtGpuReleasedForThatHostOnly)
+		{
+			// E3b-L12 (AMENDMENT 3): P12CropModule::OnLifecycle through the hub erases the host's one-pole state at GpuReleased.
+			CheckLifecycleDropsTheP12Pole(RendererExtension::Lifecycle::GpuReleased, L"GpuReleased");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropStateIsDroppedAtGpuCreatedForThatHostOnly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P12CropStateIsDroppedAtGpuCreatedForThatHostOnly)
+		{
+			// E3b-L12: the same at GpuCreated (a renderer may never have sent GpuReleased).
+			CheckLifecycleDropsTheP12Pole(RendererExtension::Lifecycle::GpuCreated, L"GpuCreated");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropOnePoleResetsVisiblyWhenTheHostsGpuChanges)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P12CropOnePoleResetsVisiblyWhenTheHostsGpuChanges)
+		{
+			// E3b-L12 (AMENDMENT 3, defence in depth): host H renders frame A on device 1, then the NEXT frame B on device 2 (a
+			// renderer recreated at the same address without a lifecycle event: a second memo on device 2 under H's host). The
+			// pole must not continue across devices and the reset is shown. Control: host C stays on device 1 and continues.
+			World w2;
+			Assert::IsTrue(w2.Create(), L"second WARP device");
+			PreparedKernel kernel2(w2);
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			Assert::IsTrue(w.gpu != w2.gpu, L"precondition: two devices");
+			LightRig light(w, true);
+			RegionSide h, c, h2;
+			h.Init(w, false);
+			c.Init(w, false);
+			h2.Init(w2, false);
+			h2.side->memo->SetHost(&h.side->hostTag);
+			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
+			const FrameTex& b1 = w.Frame(kSeqB, Bars::Flat, kLift);
+			const FrameTex& b2 = w2.Frame(kSeqB, Bars::Flat, kLift);
+			const G::ActiveRect r = LetterboxRect();
+			h.side->Offer(a);
+			c.side->Offer(a);
+			c.side->Offer(b1);
+			ReadP12(w, *h.side, kSeqA, r);
+			ReadP12(w, *c.side, kSeqA, r);
+			const P12Bytes cb = ReadP12(w, *c.side, kSeqB, r);
+			Assert::IsTrue(cb.smoothed, L"control: the same device on the next frame continues the pole");
+			Assert::IsFalse(ShowsP12Reset(*c.side), L"control: no reset line on the host that continued");
+
+			h.side->Offer(b2);   // H's P13 for frame B: device 2's luma (the host's source planes are keyed by the host)
+			light.demand->kernel = &kernel2.kernel;
+			const P12Bytes hb = ReadP12(w2, *h2.side, kSeqB, r);
+			light.demand->kernel = &light.prepared.kernel;
+			Assert::IsFalse(hb.smoothed, L"another device on the same host: the pole does not continue");
+			Assert::IsTrue(ShowsP12Reset(*h.side), L"the device-change reset is on the Fallbacks status lines (p12_crop_smoothing_reset)");
+			// Tidy: no host's state outlives its device.
+			for (RegionSide* s : { &h, &c })
+				NotifyLifecycle(&s->side->hostTag, RendererExtension::Lifecycle::Shutdown, w.gpu);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(P11AndP12CropKeysAreNeverAnsweredByTheLaneSlot)
