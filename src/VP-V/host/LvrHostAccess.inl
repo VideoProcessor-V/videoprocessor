@@ -1490,6 +1490,16 @@ bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
 		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
 }
 
+void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	Vpv::RendererHost::RecordShaderSelection(
+		s->shaderSelection, selector, selection, s->pipelineSlots.OriginalPathway());
+}
+
 void VpvHostAccess::OnGpuReleased(void* h)
 {
 	ImplState* s = VpvHostStore::FindImpl(h);
