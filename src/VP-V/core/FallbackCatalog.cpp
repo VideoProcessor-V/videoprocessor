@@ -1032,6 +1032,7 @@ namespace FallbackCatalog
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"input.scene_cut_u7_unknown",
 			"motion",
 			"motion ahead P1",
 			"motion consumers",
