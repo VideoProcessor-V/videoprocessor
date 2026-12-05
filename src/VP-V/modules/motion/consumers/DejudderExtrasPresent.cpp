@@ -282,6 +282,9 @@ namespace Vpv
 			// MotionValidity: the estimate's epoch is over (a discontinuity since).
 			if (DejudderExtrasGate::EpochOver(motionValidity, dejudderEstimatedEpoch) &&
 				holdKeepsTiming(MotionValidity::Describe(motionValidity.LastCause()))) return false;
+			// A stamp change inside the estimate's pair span in the same epoch (settings[motion], FULL, continuity, confirmed cut).
+			if (DejudderExtrasGate::SpanStampChanged(motionValidity, dejudderEstimatedSequence, dejudderEstimatedEpoch) &&
+				holdKeepsTiming("a motion change was stamped inside the estimate's span")) return false;
 			// The rendered warp's settings for this output (general scaling).
 			const int outputHeight = f.target && f.target->num_planes > 0 && f.target->planes[0].texture ?
 				f.target->planes[0].texture->params.h : 0;
