@@ -808,6 +808,129 @@ class Gates2PrecisionTest(unittest.TestCase):
         ])
         self.assertEqual(roles, {1: "consumer", 2: "consumer", 3: "duplicate", 4: "duplicate", 5: "duplicate"})
 
+    def test_r14_l1_u7_plural_assignments_are_duplicates(self):
+        # R14-L1: plain/reassigned U7 plural `sceneCuts` / `scene_cuts` writes are private judges (duplicate),
+        # while string-literal constants, address-of member wiring, and display-name literals stay declarations.
+        rel = "src/VP-V/modules/repair/other/SceneCutAssign.cpp"
+        roles = self._roles("U7", rel, [
+            "\tsceneCuts = 1;",
+            "\tsceneCuts = other;",
+            "\tscene_cuts = 1;",
+            "\tscene_cuts = other;",
+            "\tstate.sceneCuts = count;",
+            "\tint sceneCuts = 1;",
+            "\tconstexpr const char* kSceneCuts = \"scene_cuts\";",
+            "\tconstexpr const wchar_t* kWideSceneCuts = L\"scene_cuts\";",
+            "\tline = &lines.sceneCuts;",
+            "\tc.name = \"foo (scene cuts)\";",
+        ])
+        self.assertEqual(roles, {
+            1: "duplicate", 2: "duplicate", 3: "duplicate", 4: "duplicate", 5: "duplicate", 6: "duplicate",
+            7: "declaration", 8: "declaration", 9: "declaration", 10: "declaration",
+        })
+
+    def test_r14_l1_u7_plural_branches_and_ternary_are_duplicates(self):
+        # R14-L1: branching, looping, boolean-combining, or ternary-selecting on U7 plural `sceneCuts` / `scene_cuts`
+        # is a duplicate, while key-lookup checks and benign label/member declarations stay declarations.
+        rel = "src/VP-V/modules/repair/other/SceneCutBranch.cpp"
+        roles = self._roles("U7", rel, [
+            "\tif (sceneCuts)",
+            "\tif (!sceneCuts)",
+            "\tif (ready && sceneCuts)",
+            "\twhile (sceneCuts)",
+            "\tsceneCuts ? a : b;",
+            "\tif (scene_cuts)",
+            "\tif (sceneCuts && ready)",
+            "\tif (ready || !state.sceneCuts)",
+            "\twhile (!scene_cuts)",
+            "\tint out = state.sceneCuts ? a : b;",
+            "\telse if (ModuleStatusText::KeyEquals(entry.key, kSceneCuts))",
+            "\tLine<Char> sceneCuts;",
+            "\tline = &lines.sceneCuts;",
+            "\tc.name = \"foo (scene cuts)\";",
+            "\tconstexpr const char* kSceneCuts = \"scene_cuts\";",
+        ])
+        self.assertEqual(roles, {
+            1: "duplicate", 2: "duplicate", 3: "duplicate", 4: "duplicate", 5: "duplicate",
+            6: "duplicate", 7: "duplicate", 8: "duplicate", 9: "duplicate", 10: "duplicate",
+            11: "declaration", 12: "declaration", 13: "declaration", 14: "declaration", 15: "declaration",
+        })
+
+    def test_r14_l2_string_table_rows_with_control_keywords_are_duplicates(self):
+        # R14-L2: string-table rows whose literals contain control keywords (if/for/while/switch/else) carry code
+        # and must not be classified as declarations; benign labels and `a == b` stay declarations.
+        rel = "src/VP-V/modules/repair/other/RowControl.h"
+        roles = self._roles("U1", rel, [
+            "\t{\"if (grain_level == 0)\"},",
+            "\t{\"grain_level\", \"if (x == 0)\"},",
+            "\t{\"grain_level\", \"for (int i = 0; i < n; ++i)\"},",
+            "\t{\"grain_level\", \"for (auto x : xs)\"},",
+            "\t{\"while (grain_level > 0)\"},",
+            "\t{\"grain_level\", \"switch (mode)\"},",
+            "\t{\"grain_level\", \"else { fallback() }\"},",
+            "\t{\"grain_level\", \"else if (active)\"},",
+            "\t{ \"grain_level\", \"a == b\" },",
+            "\t{ \"grain.level_view\", \"Grain level guidance for this frame\" },",
+            "\t{ \"grain_level\", \"Show if noise_level holds while active or else default\" },",
+            "\t{ \"grain_level\", \"switchable grain_level label\" },",
+        ])
+        self.assertEqual(roles, {
+            1: "duplicate", 2: "duplicate", 3: "duplicate", 4: "duplicate",
+            5: "duplicate", 6: "duplicate", 7: "duplicate", 8: "duplicate",
+            9: "declaration", 10: "declaration", 11: "declaration", 12: "declaration",
+        })
+        for code_row in (
+            '{"if (grain_level == 0)"}',
+            '{"grain_level", "if (x == 0)"}',
+            '{"for (int i = 0; i < n; ++i)"}',
+            '{"for (auto x : xs)"}',
+            '{"while (grain_level > 0)"}',
+            '{"switch (mode)"}',
+            '{"else { fallback() }"}',
+            '{"else if (active)"}',
+        ):
+            self.assertTrue(csu._row_has_code(code_row), code_row)
+        for label_row in (
+            '{ "grain_level", "a == b" }',
+            '{ "grain.level_view", "Grain level guidance for this frame" }',
+            '{ "grain_level", "Show if noise_level holds while active or else default" }',
+            '{ "grain_level", "switchable grain_level label" }',
+        ):
+            self.assertFalse(csu._row_has_code(label_row), label_row)
+
+    def test_r14_l2_string_table_rows_with_boolean_connectives_and_comparisons_are_duplicates(self):
+        # R14-L2: string-table rows whose literals contain boolean connectives (&& / ||) or spaced comparisons
+        # (< / >) carry code and must not be classified as declarations; plain labels and `a == b` stay declarations.
+        rel = "src/VP-V/modules/repair/other/RowBoolCmp.h"
+        roles = self._roles("U1", rel, [
+            "\t{\"a && grain_level\"},",
+            "\t{\"grain_level\", \"a || b\"},",
+            "\t{\"grain_level < 10\"},",
+            "\t{\"grain_level > 0\"},",
+            "\t{ \"grain_level\", \"a == b\" },",
+            "\t{ \"grain_level\", \"format<float> grain level display\" },",
+            "\t{ \"grain_level\", \"grain & noise level label\" },",
+            "\t{ \"grain.level_view\", \"Grain level guidance is unavailable for this frame\" },",
+        ])
+        self.assertEqual(roles, {
+            1: "duplicate", 2: "duplicate", 3: "duplicate", 4: "duplicate",
+            5: "declaration", 6: "declaration", 7: "declaration", 8: "declaration",
+        })
+        for code_row in (
+            '{"a && grain_level"}',
+            '{"a || b"}',
+            '{"grain_level < 10"}',
+            '{"grain_level > 0"}',
+        ):
+            self.assertTrue(csu._row_has_code(code_row), code_row)
+        for label_row in (
+            '{ "grain_level", "a == b" }',
+            '{ "grain_level", "format<float> grain level display" }',
+            '{ "grain_level", "grain & noise level label" }',
+            '{ "grain.level_view", "Grain level guidance is unavailable for this frame" }',
+        ):
+            self.assertFalse(csu._row_has_code(label_row), label_row)
+
 
 class KnownFalsePositiveLivenessTest(unittest.TestCase):
     """R14 B3: every known_false_positive entry of the repo baseline covers at least one current hit. A dead entry is a latent
