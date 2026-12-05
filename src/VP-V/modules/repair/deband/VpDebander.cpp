@@ -1635,6 +1635,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				++failures;
 				return false;
 			}
+			++dispatches;
 			frame.planes[plane].texture = out[slot][plane];
 			if (mainFrame)
 			{
