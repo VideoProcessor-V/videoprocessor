@@ -284,7 +284,7 @@
  },
  {
   "id": "scaling.route_4k",
-  "order": 100,
+  "order": 125,
   "status": "built",
   "hook_point": "prepass",
   "control": false,
@@ -314,7 +314,7 @@
  },
  {
   "id": "scaling.refine",
-  "order": 110,
+  "order": 127,
   "status": "placeholder",
   "hook_point": "prepass (VP NetRunner, once per source frame)",
   "control": false,
@@ -375,7 +375,7 @@
  },
  {
   "id": "scaling.shared",
-  "order": 125,
+  "order": 129,
   "status": "placeholder",
   "hook_point": "host",
   "control": false,

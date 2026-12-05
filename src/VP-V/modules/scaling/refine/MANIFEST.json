@@ -2,7 +2,7 @@
   "schema": "vp-module-manifest/1",
   "slot": "scaling.refine",
   "unit": "scaling",
-  "order": 110,
+  "order": 127,
   "status": "placeholder",
   "code_location": "none (placeholder)",
   "live_files": [],

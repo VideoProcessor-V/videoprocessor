@@ -116,10 +116,10 @@ namespace Vpv
             t.slotList.push_back({ "repair.deband", "Deband", "repair", "built", 80, "deband: libplacebo deband (VP debander failed: <error>) / VP deband: off on the DV tunnel planes (no deband after decode yet)" });
             t.slotList.push_back({ "colour.dm_pre", "DV display mapping: pre (RGB input)", "colour", "built", 85, "DV deband: off (<reason>)" });
             t.slotList.push_back({ "repair.texture_restore", "Texture restore + breathing add-on", "repair", "built", 90, "Texture restore: inactive (<reason>)" });
-            t.slotList.push_back({ "scaling.route_4k", "4K route (entrance stage 2b)", "scaling", "built", 100, "4K route: off (<reason>)" });
-            t.slotList.push_back({ "scaling.refine", "Refine net", "scaling", "placeholder", 110, "Refine: bypassed (fingerprint mismatch / group underperforms / low latency)" });
+            t.slotList.push_back({ "scaling.route_4k", "4K route (entrance stage 2b)", "scaling", "built", 125, "4K route: off (<reason>)" });
+            t.slotList.push_back({ "scaling.refine", "Refine net", "scaling", "placeholder", 127, "Refine: bypassed (fingerprint mismatch / group underperforms / low latency)" });
             t.slotList.push_back({ "scaling.chroma_upscale", "Chroma upscale (placeholder)", "scaling", "placeholder", 120, "Chroma upscale: libplacebo (<reason>)" });
-            t.slotList.push_back({ "scaling.shared", "Shared scaler unit (ScalerPass)", "scaling", "placeholder", 125, "Scaler pass: caller's own path (<reason>)" });
+            t.slotList.push_back({ "scaling.shared", "Shared scaler unit (ScalerPass)", "scaling", "placeholder", 129, "Scaler pass: caller's own path (<reason>)" });
             t.slotList.push_back({ "motion.vector_delivery", "Vector delivery", "motion", "partial", 130, "motion: matcher (optical flow unavailable)" });
             t.slotList.push_back({ "motion.consumers", "Motion consumers", "motion", "built", 140, "motion consumers: <warp failed | rendered warp failed | interpolation failed>: the source frame is shown instead" });
             t.slotList.push_back({ "scaling.geometry", "Geometry", "scaling", "built", 150, "Geometry: NLS safe fit (hook failure)" });

@@ -36,10 +36,10 @@ The tree mirrors `docs/design/slots.json`. The master component list is
 | 80 | Deband (`repair.deband`) | input | front_end | built | [repair/deband](repair/deband/README.md) |
 | 85 | DV pre-deband (`colour.dm_pre`) | input | host | built | [colour/dm_pre](colour/dm_pre/README.md) |
 | 90 | Texture restore + breathing add-on (`repair.texture_restore`) | input | front_end | built | [repair/texture_restore](repair/texture_restore/README.md) |
-| 100 | 4K route (entrance stage 2b) (`scaling.route_4k`) | input | front_end | built | [scaling/route_4k](scaling/route_4k/README.md) |
-| 110 | Refine net (`scaling.refine`) | input | front_end | placeholder | [scaling/refine](scaling/refine/README.md) |
+| 125 | 4K route (entrance stage 2b) (`scaling.route_4k`) | input | front_end | built | [scaling/route_4k](scaling/route_4k/README.md) |
+| 127 | Refine net (`scaling.refine`) | input | front_end | placeholder | [scaling/refine](scaling/refine/README.md) |
 | 120 | Chroma upscale (`scaling.chroma_upscale`) | input | front_end | placeholder | [scaling/chroma_upscale](scaling/chroma_upscale/README.md) |
-| 125 | Scaling shared helpers (`scaling.shared`) | input | host | placeholder | [scaling/shared](scaling/shared/README.md) |
+| 129 | Scaling shared helpers (`scaling.shared`) | input | host | placeholder | [scaling/shared](scaling/shared/README.md) |
 | 130 | Vector delivery (`motion.vector_delivery`) | processing | host | partial | [motion/vector_delivery](motion/vector_delivery/README.md) |
 | 140 | Motion consumers (`motion.consumers`) | processing | front_end | built | [motion/consumers](motion/consumers/README.md) |
 | 150 | Geometry (`scaling.geometry`) | processing | libplacebo | built | [scaling/geometry](scaling/geometry/README.md) |
