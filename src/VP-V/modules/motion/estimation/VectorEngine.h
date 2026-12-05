@@ -662,7 +662,8 @@ namespace VpMotion
 		// CFA-3B: the slot job's state (made on first use) and its helpers (VectorEngine.cpp).
 		std::unique_ptr<LaneAhead::LaneAheadState> laneAhead_;
 		LaneAhead::LaneAheadState& LaneAheadStateOf();
-		LaneAhead::Input LaneAheadFactsNow(const std::string& key);
+		LaneAhead::Input LaneAheadFactsNow(const std::string& key, bool originalPathway);
+		bool laneDejudderPresent_ = false, laneDejudderAcquiring_ = false;   // PlanProducer's facts of this frame (render thread)
 		bool LaneAheadPairFrom(uint64_t from, LaneAhead::EntryKey* out) const;
 		VpSkeleton::SpareHost* LaneAheadSpare(LaneAhead::LaneAheadState& s) const;
 		void SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want);
