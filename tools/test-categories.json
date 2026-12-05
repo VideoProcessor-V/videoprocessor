@@ -530,6 +530,13 @@
   },
   {
    "kind": "method",
+   "value": "GrainSplitV3GpuTests::V5V6HardwareParityWithinDerivedFp32Bound",
+   "category": "GpuHardware",
+   "file": "src/VP-V/modules/repair/grain_split/tests/GrainSplitV3GpuTests.cpp",
+   "note": "P6-GRAIN M-13/TG #8 hardware twin: needs VP_TEST_GPU=hardware and the GPU slot; fails (never skips) on WARP."
+  },
+  {
+   "kind": "method",
    "value": "DisplayRasterInfoTests::GpuScalingAndDrawingTagsRepresentDistinctStages",
    "category": "Cpu",
    "file": "src/VideoProcessor-Test/DisplayRasterInfoTests.cpp",
