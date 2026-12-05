@@ -195,7 +195,8 @@ namespace CameraModel
 			return sc;
 		}
 
-		void BuildWeighted(const Field& f, const std::vector<Sample>& samples, const Params& p, std::vector<Sample>& out)
+		// MAGSAC weights of the samples under an explicit absolute threshold (BuildWeighted passes f's own).
+		void BuildWeightedAt(const Field& f, double absThr, const std::vector<Sample>& samples, const Params& p, std::vector<Sample>& out)
 		{
 			out.clear();
 			const bool aff = AffineRow(p);
@@ -203,7 +204,7 @@ namespace CameraModel
 			{
 				double r2, pm2;
 				ResidualSq(p, aff, samples[i], &r2, &pm2);
-				const double w = samples[i].w * MagW2(r2, Threshold2(f, pm2));
+				const double w = samples[i].w * MagW2(r2, Threshold2At(absThr, f.rel, pm2));
 				if (w > 0.0)
 				{
 					Sample q = samples[i];
@@ -211,6 +212,11 @@ namespace CameraModel
 					out.push_back(q);
 				}
 			}
+		}
+
+		void BuildWeighted(const Field& f, const std::vector<Sample>& samples, const Params& p, std::vector<Sample>& out)
+		{
+			BuildWeightedAt(f, f.absThr, samples, p, out);
 		}
 
 		uint32_t CountWeighted(const Field& f, const std::vector<Sample>& samples, const Params& p)
@@ -227,8 +233,11 @@ namespace CameraModel
 			return count;
 		}
 
-		// IRLS refinement of p (its own type). True when at least one iteration was accepted.
-		bool Refine(const Field& f, const std::vector<Sample>& samples, Params& p, int iterations, std::vector<Sample>* scratchBuf = nullptr)
+		// IRLS refinement of p (its own type) under an explicit absolute threshold and vector precision (Refine passes f's own; the
+		// object layer passes the floor, so the camera layer's samples inside a raised band do not keep pulling it).
+		// True when at least one iteration was accepted.
+		bool RefineAt(const Field& f, double absThr, double prec, const std::vector<Sample>& samples, Params& p, int iterations,
+			std::vector<Sample>* scratchBuf = nullptr)
 		{
 			if (p.type == ModelType::None)
 				return false;
@@ -238,7 +247,7 @@ namespace CameraModel
 			buf.reserve(samples.size());
 			for (int it = 0; it < iterations; ++it)
 			{
-				BuildWeighted(f, samples, p, buf);
+				BuildWeightedAt(f, absThr, samples, p, buf);
 				if (static_cast<int>(buf.size()) < MinimalCount(p.type))
 					break;
 				Params q;
@@ -250,13 +259,18 @@ namespace CameraModel
 				// Converged: the step moved no picture corner by more than 1% of the vector precision; further
 				// iterations would change the model by less than that, so they are skipped (a stopping rule,
 				// not a fixed point).
-				const bool converged = MaxCornerDifference(q, p, f.pic) * f.diag <= 0.01 * f.prec;
+				const bool converged = MaxCornerDifference(q, p, f.pic) * f.diag <= 0.01 * prec;
 				p = q;
 				any = true;
 				if (converged)
 					break;
 			}
 			return any;
+		}
+
+		bool Refine(const Field& f, const std::vector<Sample>& samples, Params& p, int iterations, std::vector<Sample>* scratchBuf = nullptr)
+		{
+			return RefineAt(f, f.absThr, f.prec, samples, p, iterations, scratchBuf);
 		}
 
 		int ParamCount(ModelType t)
@@ -2030,12 +2044,34 @@ namespace CameraModel
 										sizeChoice = true;
 										ambA = thirdAmb;
 										sizeObj = winnerLarger ? lb : la;
+										// The object is the samples that are the object seed's inliers and NOT the final camera's, both under the
+										// floor threshold (the layers' own noise): the camera's samples inside a raised band must not pull the
+										// object (a compromise between the layers). Refined like the camera, under the same floor.
+										std::vector<Sample>& objSet = F.m_scratchSplitObj;
+										objSet.clear();
+										const bool affObj = AffineRow(sizeObj), affCam = AffineRow(cam);
+										for (const Sample& s : f.s)
+										{
+											double ro2, po2, rc2, pc2;
+											ResidualSq(sizeObj, affObj, s, &ro2, &po2);
+											ResidualSq(cam, affCam, s, &rc2, &pc2);
+											if (ro2 <= Threshold2At(floorAbsThr, f.rel, po2) && !(rc2 <= Threshold2At(floorAbsThr, f.rel, pc2)))
+												objSet.push_back(s);
+										}
+										const std::vector<Sample>* objSamples = &other;
+										if (static_cast<int>(objSet.size()) >= MinimalCount(sizeObj.type))
+											objSamples = &objSet;
+										else
+											++F.m_sizeObjFloorRefineSkipped;   // visible: the exclusive set was too small, today's refine of the layer stays
 										Params refinedObj = sizeObj;
-										if (Refine(f, other, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf) && !IsDegenerate(refinedObj, f.pic))
+										const bool objRefined = (objSamples == &objSet)
+											? RefineAt(f, floorAbsThr, floorPrec, objSet, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf)
+											: Refine(f, other, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf);
+										if (objRefined && !IsDegenerate(refinedObj, f.pic))
 											sizeObj = refinedObj;
-										sizeObjCount = static_cast<int>(other.size());
+										sizeObjCount = static_cast<int>(objSamples->size());
 										double sw = 0;
-										for (const Sample& s : other)
+										for (const Sample& s : *objSamples)
 										{
 											sw += s.w;
 											sizeObjCx += s.w * s.x;
