@@ -10,6 +10,7 @@
 //          join differs from it (the order is observable on these inputs).
 // RED at c9a7edae8 by construction (LastApplyFailed / ProductFallbackReason do not exist there).
 #include "pch.h"
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/SkeletonAcquire.h>
@@ -184,6 +185,9 @@ namespace VideoProcessorTest
 			params.sequence = 17u;
 			pl_frame out{};
 			Assert::IsTrue(mod.Apply(rig.gpu, rig.dispatch, rig.Frame(), params, out), ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+			// CF-D A: without the shared grain products the plane is paused (returned unchanged), and still says why per product.
+			Assert::IsFalse(VpvTestSupport::PauseReason(mod).empty(), L"CF-D A: the plane is paused for want of the shared grain products");
+			Assert::IsTrue(out.planes[0].texture == rig.Frame().planes[0].texture, L"CF-D A: the paused plane is the input plane");
 			const std::vector<std::string> parts = SingleReasons(mod);
 			const std::string expected = JoinNonEmpty(parts);
 			Logger::WriteMessage(("ProductFallbackReason: " + mod.ProductFallbackReason()).c_str());

@@ -1309,6 +1309,7 @@ namespace EntranceSegment
 	{
 		SourceRebase::Module& sourceRebase = *b.sourceRebase;
 		auto applyRebase = [&](pl_gpu gpu, pl_dispatch dispatch, const pl_frame& src, pl_frame& dst, int slot) {
+			VpRebase::OwnerFills::NoteRebaseApply(p6RunnerHost, slot);   // the slot's textures are overwritten (D1 stamp)
 			return run.hasKernelOverride
 				? sourceRebase.ApplyWithKernel(gpu, dispatch, src, run.factorX, run.factorY, run.kernelOverride, dst, slot)
 				: sourceRebase.Apply(gpu, dispatch, src, run.factorX, run.factorY, dst, slot);
@@ -1319,10 +1320,12 @@ namespace EntranceSegment
 			{
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
+				bool mainRebased = false;
 				// The picture being drawn (a Stage B picture between frames, or A).
 				if (applyRebase(host.Gpu(), dispatch, frame, rebased, 0))
 				{
 					frame = rebased;
+					mainRebased = true;
 					if (sourceRebase.FormatNote() != rebaseFormatNoteLogged)
 					{
 						rebaseFormatNoteLogged = sourceRebase.FormatNote();
@@ -1342,6 +1345,15 @@ namespace EntranceSegment
 					pl_frame rebasedA{};
 					run.aReady = applyRebase(host.Gpu(), dispatch, run.aFrame, rebasedA, 1);
 					if (run.aReady) run.aFrame = rebasedA;
+				}
+				// CF-D D1: the re-based planes of the source frame `run.sequence` as kRebasedPlanes (views of the textures just made; no compute),
+				// one picture per key: A's own planes when a picture between frames is drawn (the grain products of a sequence are A's, as the
+				// lane's are), else the picture drawn.
+				if (mainRebased)
+				{
+					const bool fromA = run.phasePicture && run.aNeeded && run.aReady;
+					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.sequence, fromA ? run.aFrame : frame, fromA ? 1 : 0,
+						entranceGeneration);
 				}
 			}
 			else if (!rebaseFormatNoteLogged.empty())
@@ -1388,6 +1400,7 @@ namespace EntranceSegment
 			host.ReleaseFallback("product.debander");
 			host.ReleaseFallback("product.debander.crop");
 			host.ReleaseFallback("product.debander.extra");
+			host.ReleaseFallback("deband.grain_products_missing");
 			return;
 		}
 		VpDebander::Module& debander = *b.debander;
@@ -1413,6 +1426,12 @@ namespace EntranceSegment
 			}
 			else
 				host.ReleaseFallback(productId);
+			// CF-D A: a plane returned unchanged for want of the shared grain products is shown (released by the next fully served Apply).
+			const FallbackCatalog::Decision gd = FallbackCatalog::DebandGrainProductsMissing(debander.GrainProductsMissingReason());
+			if (gd.engaged)
+				host.EngageFallback(gd.id, gd.reason);
+			else
+				host.ReleaseFallback(gd.id);
 		};
 		// M3: the crop success line is on the status line (VP deband); only missing crop bands engage the fallback.
 		auto syncDebandCropNote = [&]()

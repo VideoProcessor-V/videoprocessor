@@ -63,6 +63,7 @@ namespace QualityPattern
 		std::atomic<uint32_t> lastLeadUsed{ 0 };          // the lead of the newest P15 job (the lead the records were made with)
 		std::atomic<uint32_t> windowJobs{ 0 };            // the P15 node's history frames (Node::history) at the newest job: the report window
 		std::atomic<uint64_t> lastReductionJob{ 0 };      // value of `jobs` when any of the three above last grew
+		std::atomic<uint64_t> takeoverForcedLate{ 0 };    // absent summaries treated as late because the render thread took the job over (diagnosis)
 	};
 
 	class QualityPatternProducer : public VpSkeleton::ILaneProducer

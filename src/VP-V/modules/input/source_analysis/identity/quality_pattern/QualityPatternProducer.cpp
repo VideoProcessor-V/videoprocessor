@@ -120,7 +120,7 @@ namespace QualityPattern
 		return false;
 	}
 
-	VpSkeleton::ChunkResult QualityPatternProducer::RunChunk(const VpSkeleton::LaneJobContext& job, uint32_t)
+	VpSkeleton::ChunkResult QualityPatternProducer::RunChunk(const VpSkeleton::LaneJobContext& job, uint32_t budgetUs)
 	{
 		using VpUnit::CodingEvidence::SummaryEntry;
 		using VpUnit::CodingEvidence::SummaryRegistry;
@@ -154,8 +154,13 @@ namespace QualityPattern
 				fr.present = true;
 			else if (!found && !IsLate(host_, f))
 			{
-				++counters_.waitedChunks;
-				return VpSkeleton::ChunkResult::More;
+				// Render-thread takeover cannot wait: summaries are published on that very thread, so an absent one is treated as late.
+				if (budgetUs != VpSkeleton::kTakeoverBudgetUs)
+				{
+					++counters_.waitedChunks;
+					return VpSkeleton::ChunkResult::More;
+				}
+				++counters_.takeoverForcedLate;
 			}
 			frames.push_back(fr);
 		}

@@ -18,6 +18,7 @@
 #include "CppUnitTest.h"
 #include <VP-V/tests/support/PRepairTextureFixtures.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
@@ -109,8 +110,18 @@ namespace TextureRestorePRepairTestsNs
 			dp.radiusScale = 1.0;
 			dp.grainGuard = true;
 			dp.grainSplit = true;
+			// CF-D A: the split runs on the shared products only: B's kBandMemo low band and P11 tensor (the production owners).
+			std::vector<int> coarseCodes(pair.coarse.v.size());
+			for (size_t i = 0; i < coarseCodes.size(); ++i)
+				coarseCodes[i] = static_cast<int>(pair.coarse.v[i]);
+			VpvTestSupport::DebandSharedProducts debandProducts(gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
+				| VpvTestSupport::DebandSharedProducts::kP11, kW, kH);
+			debandProducts.Offer(kSeqB, LumaFrame(coarseTex.tex), &coarseCodes);
+			dp.memo = debandProducts.Memo();
+			dp.sequence = kSeqB;
 			pl_frame debanded{};
 			Assert::IsTrue(deband.Apply(gpu, dev.dispatch, LumaFrame(coarseTex.tex), dp, debanded), Wide(deband.LastError()).c_str());
+			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(), Wide("setup: the split was served: " + VpvTestSupport::PauseReason(deband)).c_str());
 			const Image deb = Download(gpu, debanded.planes[0].texture);
 			double debWorst = 0.0, debRms = 0.0;
 			Compare(deb, pair.coarse, kMargin, debWorst, debRms);

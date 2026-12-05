@@ -20,6 +20,8 @@
 //     once-per-source-frame decision that registers / unregisters the slot job (spec item 2);
 //   - VectorEngine::ConsumeLaneAheadAtRender(from, to, epoch, int* slot): the render's take of a held pair (spec item 3);
 //   - VectorEngine::P3AheadStatusLine() const: the Ctrl+I line of spec item 4.
+//   - VectorEngine::NoteHostLaneAhead(const std::string& key, bool originalPathway) (R8 2026-12-05, preview 6fe9affb3): the host's
+//     once-per-frame note after PlanProducer; it reads the board's `current` and calls UpdateLaneAhead(LaneAheadFactsNow(..)).
 //
 // What fails each test on the base and its negative control (rule 14):
 //   VectorEngineLaneAheadIsTheEngineSideOfTheSlotJob: base has no production ILaneAheadEngine (no type). Control: a class that is not an
@@ -36,6 +38,9 @@
 //   P3AheadRaisesTheLaneOnlyWhileTheKeyIsOnAndTheMatcherRuns: base raises nothing for P3 (no "P3 ahead" demand entry). Control: key
 //     auto (default) / off, matcher stopped and Original raise nothing; drop the ClearExternalDemand on stop / Original / teardown -> the
 //     raise stays (the lane would stay up for a consumer that no longer runs).
+//   PlanProducerMatcherFactsRegisterTheSlotOnlyWhileTheMatcherRuns (R8-L12): base has no NoteHostLaneAhead and registers nothing.
+//     Control: the same board and key with the de-judder absent / not engaging, or Original -> nothing registers; drop the
+//     PlanProducer latch (matcherActive from a stale or constant fact) -> the registration does not follow the matcher.
 // Bars are derived (no fitted numbers): the render frame N's queue holds N+1 .. N+1+queuedAfterNext; LaneAhead::Decide gives
 // depth = min(RingCapacity(kDepthMin), queuedAfterNext) = 1 pair for queuedAfterNext 1, so ONE slot estimate of the pair after the render
 // frame's next pair, (N+1, N+2) (ILaneAheadEngine::PairFrom(0)); every count is the number of slots / renders the test drives.
@@ -56,6 +61,7 @@
 
 #include "CppUnitTest.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -102,6 +108,7 @@ namespace P3SlotWiringTest
 				return e.ConsumeLaneAheadAtRender(from, to, epoch, &slot);
 			}
 			inline std::string StatusLine(const VectorEngine& e) { return e.P3AheadStatusLine(); }
+			inline void NoteHost(VectorEngine& e, const std::string& key, bool originalPathway) { e.NoteHostLaneAhead(key, originalPathway); }
 		}
 		// -----------------------------------------------------------------------------------------------------------------------------
 
@@ -123,15 +130,16 @@ namespace P3SlotWiringTest
 		}
 
 		// The render frame N's queue on the host's board (the engine's queue reader, VectorEngine::SetQueueWindowBoard).
-		void PublishQueue(VpSkeleton::QueueWindowBoard& board)
+		void PublishQueueAt(VpSkeleton::QueueWindowBoard& board, uint64_t current)
 		{
 			VpSkeleton::QueueWindow w;
-			w.current = kRenderFrame;
+			w.current = current;
 			w.ahead = static_cast<uint16_t>(1 + kQueuedAfterNext);   // N+1 and the frames after it
 			w.aheadCompute = w.ahead;
 			w.epoch = kWindowEpoch;
 			board.Publish(w);
 		}
+		void PublishQueue(VpSkeleton::QueueWindowBoard& board) { PublishQueueAt(board, kRenderFrame); }
 
 		// The P13 Acquire fake: served (a view of the frame) or Unavailable with `cause`.
 		struct FakeAcquire
@@ -561,6 +569,61 @@ namespace P3SlotWiringTest
 			Seam::Update(engine, facts, kRenderFrame + 1, false);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"competitive: not registered");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+		}
+
+		// R8-L12: the production fact path. PlanProducer latches the de-judder's facts (present; estimating || can engage) and
+		// NoteHostLaneAhead (the host's note after it, same frame) derives matcherActive through MatcherRunsForSlot and decides. The
+		// board, key and binding are IDENTICAL in every case, so only the matcher's facts (or Original) decide the registration.
+		TEST_METHOD(PlanProducerMatcherFactsRegisterTheSlotOnlyWhileTheMatcherRuns)
+		{
+			const std::atomic<bool> lowLatency{ false };   // standard latency: the capacity never makes it competitive
+			const std::atomic<size_t> queued{ static_cast<size_t>(1 + kQueuedAfterNext) };
+			const auto producerInputs = [&](bool present, bool estimating, bool canEngage) {
+				VectorEngine::ProducerInputs in;
+				in.lowLatency = &lowLatency;
+				in.queuedFutureFrames = &queued;
+				in.dejudderPresent = present;
+				in.dejudderEstimating = estimating;
+				in.dejudderCanEngage = canEngage;
+				return in;   // gpu stays null: the producer does not start, the facts are latched before that (R8 contract item 4)
+			};
+			const std::string keyOn = "on";
+
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+			uint64_t frame = kRenderFrame;
+			const auto renderFrame = [&](bool present, bool estimating, bool canEngage, bool original) {
+				PublishQueueAt(board, frame++);   // the same queue shape every frame
+				engine.PlanProducer(producerInputs(present, estimating, canEngage));
+				Seam::NoteHost(engine, keyOn, original);
+			};
+
+			// Negative controls first (nothing registered yet, so a pass cannot be a leftover registration).
+			renderFrame(false, true, true, false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"no de-judder matcher: nothing registers");
+			renderFrame(true, false, false, false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"de-judder present, neither estimating nor able to engage: nothing registers");
+			renderFrame(true, true, false, true);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"Original pathway: nothing registers");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount(), L"the slot is empty while the matcher does not run");
+
+			// The matcher runs: estimating (base: no NoteHostLaneAhead, never registered).
+			renderFrame(true, true, false, false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"PlanProducer's facts (estimating) reach the slot: registered");
+			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount(), L"one P3 job in the slot");
+
+			// The matcher stops (de-judder no longer engaging) -> withdrawn; it can engage again -> registered again.
+			renderFrame(true, false, false, false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"the matcher stopped: withdrawn");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+			renderFrame(true, false, true, false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"can engage (acquiring) counts as running: registered");
+			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
 		}
 	};
 }

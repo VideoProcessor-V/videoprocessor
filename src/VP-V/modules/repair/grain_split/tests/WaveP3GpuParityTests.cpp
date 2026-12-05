@@ -50,6 +50,7 @@
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/support/TextureRestoreModel.h>
 
 #include <libplacebo/d3d11.h>
@@ -2545,7 +2546,8 @@ namespace WaveP3GpuParityTestsNs
 		}
 
 		// REP-15 (!SPLIT corner-reuse edge-stop on odd 131x97 including borders x=0, w-1, y=0, h-1) +
-		// REP-05 (SPLIT fallback shmem SplitLowBand with active crop, grain preservation, & bar-bleed negative control).
+		// REP-05 (SPLIT with active crop, grain preservation, & bar-bleed negative control). CF-D A: the private SplitLowBand is
+		// deleted; part B now runs the split on the SHARED products (kBandMemo + P11; their crop variants on the cropped frames).
 		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderNotSplitEdgeStopBorderAndSplitShmemCropParity)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2646,7 +2648,8 @@ namespace WaveP3GpuParityTestsNs
 					Wide("negative control: un-stopped blur must smear sharp edge by >25 codes (got " + std::to_string(naiveEdgeDrift) + ")").c_str());
 			}
 
-			// Part B: REP-05 SPLIT fallback shmem SplitLowBand on odd 193x115 with active crop.
+			// Part B: REP-05 SPLIT on odd 193x115 with active crop, on the shared kBandMemo + P11 (CF-D A; was the private shmem
+			// SplitLowBand). The bars and bleed bars are unchanged: the shared low band must honour the crop as the private one did.
 			{
 				const int W = 193, H = 115, BAR = 16;
 				auto buildSplitPlane = [&](uint16_t barCode) {
@@ -2674,7 +2677,11 @@ namespace WaveP3GpuParityTestsNs
 				TexGuard darkTex(gpu, UploadUnormLuma(gpu, darkCodes, W, H, 10));
 				TexGuard brightTex(gpu, UploadUnormLuma(gpu, brightCodes, W, H, 10));
 
-				auto runSplitDeband = [&](pl_tex tex, pl_rect2df crop) {
+				auto runSplitDeband = [&](pl_tex tex, const std::vector<uint16_t>& planeCodes, pl_rect2df crop) {
+					std::vector<int> codes10(planeCodes.begin(), planeCodes.end());
+					VpvTestSupport::DebandSharedProducts products(gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
+						| VpvTestSupport::DebandSharedProducts::kP11, W, H);
+					products.Offer(1u, MakeLumaPlFrame(tex, 16, 10, 6, PL_COLOR_LEVELS_LIMITED), &codes10);
 					DebanderGuard deb(gpu);
 					VpDebander::Params p;
 					p.thresholdCodes = 8.0;
@@ -2682,18 +2689,20 @@ namespace WaveP3GpuParityTestsNs
 					p.radiusScale = 1.0;
 					p.grainGuard = true;
 					p.grainSplit = true;
-					p.memo = nullptr;   // forces SplitLowBand shmem H/V passes
+					p.memo = products.Memo();
+					p.sequence = 1u;
 					pl_frame out{};
 					Assert::IsTrue(deb.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex, 16, 10, 6, PL_COLOR_LEVELS_LIMITED, crop), p, out),
 						Wide(deb.mod.LastError()).c_str());
+					Assert::IsTrue(VpvTestSupport::PauseReason(deb.mod).empty(), Wide("served: " + VpvTestSupport::PauseReason(deb.mod)).c_str());
 					return DownloadR16AsTenBitCodes(gpu, dev.dispatch, out.planes[0].texture);
 				};
 
 				const pl_rect2df activeCrop{ 0.0f, float(BAR), float(W), float(H - BAR) };
-				const TextureRestoreModel::Image outCropDark = runSplitDeband(darkTex.tex, activeCrop);
-				const TextureRestoreModel::Image outCropBright = runSplitDeband(brightTex.tex, activeCrop);
-				const TextureRestoreModel::Image outUncropDark = runSplitDeband(darkTex.tex, pl_rect2df{});
-				const TextureRestoreModel::Image outUncropBright = runSplitDeband(brightTex.tex, pl_rect2df{});
+				const TextureRestoreModel::Image outCropDark = runSplitDeband(darkTex.tex, darkCodes, activeCrop);
+				const TextureRestoreModel::Image outCropBright = runSplitDeband(brightTex.tex, brightCodes, activeCrop);
+				const TextureRestoreModel::Image outUncropDark = runSplitDeband(darkTex.tex, darkCodes, pl_rect2df{});
+				const TextureRestoreModel::Image outUncropBright = runSplitDeband(brightTex.tex, brightCodes, pl_rect2df{});
 
 				// 1. Smooth active ramp is debanded while right-half fine grain high-frequency energy is preserved.
 				auto highFreqEnergy = [&](const std::function<double(int, int)>& at) {
@@ -2747,9 +2756,9 @@ namespace WaveP3GpuParityTestsNs
 				}
 				Assert::IsTrue(cropBleed <= 0.1,
 					Wide("SPLIT shmem cropped bar bleed must be <= 0.1 code (got " + std::to_string(cropBleed) + ")").c_str());
-				// Same-input negative control (Rule 3): uncropped SplitLowBand bleeds bars across boundary!
+				// Same-input negative control (Rule 3): the uncropped (whole-plane) low band bleeds bars across the boundary!
 				Assert::IsTrue(uncropBleed > 1.0,
-					Wide("negative control: uncropped SplitLowBand must bleed > 1.0 code from dark vs bright bar (got " + std::to_string(uncropBleed) + ")").c_str());
+					Wide("negative control: the uncropped low band must bleed > 1.0 code from dark vs bright bar (got " + std::to_string(uncropBleed) + ")").c_str());
 			}
 		}
 	};

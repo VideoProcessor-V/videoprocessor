@@ -254,21 +254,6 @@ namespace FallbackCatalog
 		return Engaged("motion", reason + (error.empty() ? std::string() : ": " + error) + ")");
 	}
 
-	Decision TdMotionSource(bool sustainedAbsent, const std::string& why)
-	{
-		if (!sustainedAbsent)
-			return Released("td motion");
-		return Engaged("td motion", "temporal detail has no shared motion pair (" + (why.empty() ? std::string("absent") : why) +
-			"): its causal substitute runs");
-	}
-
-	Decision ComposedVectors(bool engaged, const std::string& text)
-	{
-		if (!engaged)
-			return Released("composed vectors");
-		return Engaged("composed vectors", text.empty() ? std::string("composed vectors reach fewer frames than asked") : text);
-	}
-
 	std::string BillChoiceReplacedText(const std::string& billValue, const std::string& vpvValue)
 	{
 		return billValue + " replaced by " + vpvValue + " (VP-V)";
@@ -856,11 +841,6 @@ namespace FallbackCatalog
 		                        : Engaged("skeleton_gpu_shed", "VRAM shed: " + products + " lost the lane ring (not enough free video memory); made in the render only");
 	}
 
-	Decision SkeletonAdmission(const std::string& note)
-	{
-		return note.empty() ? Released("skeleton_admission") : Engaged("skeleton_admission", note);
-	}
-
 	Decision SkeletonOverload(bool engaged, const std::string& line)
 	{
 		return !engaged || line.empty() ? Released("skeleton_overload")
@@ -1000,8 +980,8 @@ namespace FallbackCatalog
 			{ "product.texture_restore", "texture restore: inactive (neutral gain; shared P11 unavailable)" },
 			{ "product.detail_pulse.crop", "detail pulse reads a crop product without grain-split bands for the active picture" },
 			{ "product.debander.crop", "debander reads a crop product without grain-split bands for the active picture" },
-			{ "product.debander", "debander uses its own half split and tensor (shared split / block statistics unavailable)" },
-			{ "product.debander.extra", "debander on the de-judder extra frame uses its own half split and tensor (shared products for that frame unavailable)" },
+			{ "product.debander", "debander ran without a shared product (grain split, block statistics, light level or edge map unavailable)" },
+			{ "product.debander.extra", "debander on the de-judder extra frame ran without a shared product (products for that frame unavailable)" },
 			{ "product.adaptive_downscale", "adaptive downscale computes its own edge, grain and cut terms (shared products unavailable)" },
 			{ "product.sigma_delta", "output dither runs its own vector search (shared analysis field unavailable)" },
 			{ "product.led_lookahead", "LED look-ahead measures the queued frames itself (shared source statistics unavailable)" },
@@ -1114,6 +1094,13 @@ namespace FallbackCatalog
 		return degraded ? Engaged("motion_field_ahead", reason.empty() ? std::string("ahead field ring degraded") : reason) : Released("motion_field_ahead");
 	}
 
+	Decision DebandGrainProductsMissing(const std::string& reason)
+	{
+		if (reason.empty())
+			return Released("deband.grain_products_missing");
+		return Engaged("deband.grain_products_missing", "VP debanding paused on this picture: the shared grain measurements are not available (" + reason + ")");
+	}
+
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason)
 	{
 		return engaged ? Engaged("DV deband", reason.empty() ? std::string("off (fallback)") : reason) : Released("DV deband");
@@ -1186,10 +1173,10 @@ namespace FallbackCatalog
 			"camera_link",
 			"capture extension",
 			"Colour appearance",
-			"composed vectors",
 			"crossfade mix",
 			"custom hooks",
 			"deband",
+			"deband.grain_products_missing",
 			"detail pulse",
 			"detail pulse scene judge",
 			"diagnostic override",
@@ -1247,7 +1234,6 @@ namespace FallbackCatalog
 			"room-light: LED shadow cap",
 			"saturation: replaced by appearance",
 			"SDR tone shape",
-			"skeleton_admission",
 			"skeleton_engine_feed",
 			"skeleton_gpu_chroma",
 			"skeleton_gpu_device",
@@ -1280,7 +1266,6 @@ namespace FallbackCatalog
 			"source resolution look-ahead",
 			"source_stats_walk",
 			"subtitle detection",
-			"td motion",
 			"texture restore",
 			"texture restore scene judge",
 			"vector producer",

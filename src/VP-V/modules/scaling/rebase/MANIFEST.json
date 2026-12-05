@@ -16,6 +16,7 @@
     "src/VP-V/modules/scaling/rebase/RebaseDecision.h",
     "src/VP-V/modules/scaling/rebase/RebaseOwnerFills.cpp",
     "src/VP-V/modules/scaling/rebase/RebaseOwnerFills.h",
+    "src/VP-V/modules/scaling/rebase/RebasedPlanes.h",
     "src/VP-V/modules/scaling/rebase/RebaseWarmup.h",
     "src/VP-V/modules/scaling/rebase/RebaseWarmupJob.h",
     "src/VP-V/modules/scaling/rebase/tests/RebaseWarmupJobTests.cpp",

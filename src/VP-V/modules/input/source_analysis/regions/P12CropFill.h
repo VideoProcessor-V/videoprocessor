@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// input.source_analysis/regions: the CROP variant of kP12LightLevel (E3b-2). An owner fill computed from the P11 CROP product of the SAME
+// input.source_analysis/regions: the CROP variant of kP12LightLevel (E3b-2) and, since CF-D A, its FULL-PLANE sized key (P12VariantFor(w, h)
+// with no rect: the same kernel with the whole-plane rect, answering a reader when no lane slot does; the default key stays the lane's).
+// An owner fill computed from the P11 product of the SAME
 // rect (regions/P11CropFill.h: it Acquires it through the memo, checks its stamp and reads its terms 0 / 3 / 4). The LAW is the lane's:
 // LightLevelKernel::RunCrop runs the lane's own P12 shader text (LightLevelKernel::HeaderGlsl / BodyGlsl, through the one RunPass the
 // lane's Step also uses) with the lane's LUT, stand-ins and display context; this file holds no second copy of the law. The grids are
@@ -57,14 +59,12 @@ namespace Vpv
 
 		namespace P12CropDetail
 		{
-			// The reserve of a crop variant: the one rgba32f grid (the P11 crop product it reads is reserved by its own owner).
+			// The reserve of a sized variant (crop or full plane): the one rgba32f grid (the P11 product it reads is reserved by its own owner).
 			inline uint64_t ReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || !v.HasCrop() || v.plane != 0)
+				if (v.width == 0 || v.height == 0 || v.plane != 0)
 					return 0;
-				const GrainSplit::Gpu::ActiveRect r = GrainSplit::Gpu::RectOfKey(v, int(v.width), int(v.height));
-				if (GrainSplit::Gpu::IsFull(r, int(v.width), int(v.height)))
-					return 0;
+				const GrainSplit::Gpu::ActiveRect r = P11CropDetail::RectOfSizedKey(v, int(v.width), int(v.height));
 				const int B = RegionEvidence::BlockSizeFor(int(v.height));
 				return uint64_t(P11CropDetail::CellsOf(r.x1 - r.x0, B)) * uint64_t(P11CropDetail::CellsOf(r.y1 - r.y0, B)) * 16u;
 			}
@@ -82,6 +82,7 @@ namespace Vpv
 				bool have = false;
 				GrainSplit::Gpu::ActiveRect rect;
 				uint64_t seq = 0;
+				uint8_t stage = 0;   // the planes' stage `prev` was measured on (0 = source, StageAfter(scaling.rebase)); another stage never continues the pole
 				std::shared_ptr<Held> prev;
 				const void* gpu = nullptr;   // the pl_gpu `prev` was made on (a different device never continues the pole)
 				std::string resetWhy;   // non-empty while the last frame RESET the pole for a reason (cleared when it continues)
@@ -106,13 +107,12 @@ namespace Vpv
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "no GPU context");
-				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u || !v.HasCrop()
+				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisStage)) != 0u
 					|| v.width == 0 || v.height == 0 || v.plane != 0)
-					return Decline(out, "only the crop variant of the luma plane (size + crop) is served; the lane slot serves the default");
+					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop, at stage 0 or after scaling.rebase) "
+						"is served; the lane slot serves the default");
 				const int w = int(v.width), h = int(v.height);
-				const GrainSplit::Gpu::ActiveRect rect = GrainSplit::Gpu::RectOfKey(v, w, h);
-				if (GrainSplit::Gpu::IsFull(rect, w, h))
-					return Decline(out, "the crop rect covers the whole plane (ask the default key)");
+				const GrainSplit::Gpu::ActiveRect rect = P11CropDetail::RectOfSizedKey(v, w, h);
 				Skeleton::IExternalDemand* demand =
 					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				VpLaneProducts::LightLevelKernel* kernel = demand != nullptr ? demand->LightLevelKernelOf(req.host) : nullptr;
@@ -120,7 +120,7 @@ namespace Vpv
 					return Decline(out, "the host has no lane light level kernel (the law, LUT and display context live there)");
 
 				const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::AcquireForm::Gpu,
-					P11VariantFor(w, h, rect));
+					P11VariantFor(w, h, rect, v.stage));   // the P11 product of the same stage (the re-based planes' own, CF-D D2)
 				const P11CropProduct* cp = P11CropOf(in11);
 				if (!in11.Ok() || cp == nullptr)
 				{
@@ -153,6 +153,8 @@ namespace Vpv
 					HostState& st = States()[req.host];
 					if (st.have && !SameRect(st.rect, rect))
 						resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
+					else if (st.have && st.stage != v.stage)
+						resetWhy = "the plane stage changed; the surround restarts unsmoothed";
 					else if (st.have && st.gpu != gpuKey)
 						resetWhy = "the GPU device changed; the surround restarts unsmoothed";
 					else if (st.have && st.seq + 1 != req.seq)
@@ -190,6 +192,7 @@ namespace Vpv
 					st.have = true;
 					st.rect = rect;
 					st.seq = req.seq;
+					st.stage = v.stage;
 					st.prev = held;
 					st.gpu = gpuKey;
 					if (!resetWhy.empty())
@@ -212,7 +215,7 @@ namespace Vpv
 		inline VpSkeleton::OwnerFill MakeP12CropOwnerFill()
 		{
 			VpSkeleton::OwnerFill f;
-			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize;
+			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisStage;
 			f.reserveFor = &P12CropDetail::ReserveFor;
 			f.frameScoped = true;
 			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {

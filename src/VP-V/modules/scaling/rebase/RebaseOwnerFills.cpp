@@ -4,8 +4,10 @@
 #include "RebaseOwnerFills.h"
 
 #include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 
 #include <algorithm>
 #include <atomic>
@@ -57,6 +59,32 @@ namespace VpRebase
 				uint64_t stamp = 0;
 			};
 
+			// D1: the re-based planes this render frame, per host (frames one render frame may re-base: A, B and two spare).
+			constexpr size_t kMaxRebasedOffers = 4;
+			// One published set with the stamp that says whether its slot textures still hold it: the slot the planes came from, that slot's
+			// run number at publication (every re-base Apply into the slot, which overwrites or recreates its textures, bumps it), and each
+			// plane's texture identity and size.
+			struct StampedSet
+			{
+				std::shared_ptr<const Vpv::Capture::SourcePlaneSet> set;
+				int slot = 0;
+				uint64_t run = 0;
+				const void* tex[4] = { nullptr, nullptr, nullptr, nullptr };
+				int w[4] = { 0, 0, 0, 0 }, h[4] = { 0, 0, 0, 0 };
+			};
+			constexpr int kRebaseSlots = 3;   // SourceRebase::Module::kSlots
+			struct RebasedEntry
+			{
+				std::vector<StampedSet> sets;
+				uint64_t slotRun[kRebaseSlots] = { 0, 0, 0 };
+			};
+
+			const void* RebasedFactsTag()
+			{
+				static const int tag = 3;   // distinct values prevent /OPT:ICF COMDAT merging (as SourcePlanes' tags)
+				return &tag;
+			}
+
 			struct State
 			{
 				std::mutex mutex;
@@ -64,6 +92,7 @@ namespace VpRebase
 				std::map<const void*, DecisionEntry> decisions;
 				std::map<const void*, RunnerEntry> runners;
 				std::map<const void*, AheadEntry> aheadActive;
+				std::map<const void*, RebasedEntry> rebased;
 			};
 
 			// Leaked singleton: survives static destruction order cleanly (same contract as CodingEvidence::Hub).
@@ -118,6 +147,8 @@ namespace VpRebase
 				{
 					if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::Entrance)
 						return false;
+					if (c.phase == RE::FramePhase::Begin && c.host)
+						ClearRebasedPlanes(c.host);   // D1 offers live for one render frame
 					if (c.host && Vpv::Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 						return false;
 					if (!registered_.load(std::memory_order_acquire))
@@ -305,6 +336,112 @@ namespace VpRebase
 			st.decisions.erase(host);
 			st.runners.erase(host);
 			st.aheadActive.erase(host);
+			st.rebased.erase(host);
+		}
+
+		uint8_t RebasedStage()
+		{
+			return VpSkeleton::VariantKey::StageAfter(static_cast<uint8_t>(PipelineSlots::Id::ScalingRebase));
+		}
+
+		VpSkeleton::VariantKey RebasedPlaneKey(int plane1Based, uint32_t width, uint32_t height)
+		{
+			VpSkeleton::VariantKey k;
+			k.stage = RebasedStage();
+			k.plane = static_cast<uint8_t>(plane1Based >= 1 && plane1Based <= 4 ? plane1Based : 255);
+			if (width != 0u && height != 0u)
+			{
+				k.width = width;
+				k.height = height;
+			}
+			return k;
+		}
+
+		void NoteRebaseApply(const void* host, int slot)
+		{
+			if (host == nullptr || slot < 0 || slot >= kRebaseSlots)
+				return;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			++st.rebased[host].slotRun[slot];
+		}
+
+		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased, int slot, uint64_t generation)
+		{
+			if (host == nullptr || seq == 0 || rebased.num_planes <= 0 || rebased.planes[0].texture == nullptr)
+				return;
+			const std::shared_ptr<Vpv::Capture::SourcePlaneSet> set = std::make_shared<Vpv::Capture::SourcePlaneSet>();
+			set->seq = seq;
+			set->generation = static_cast<int64_t>(generation);   // the entrance generation the planes were made in
+			set->planes = rebased.num_planes < 4 ? rebased.num_planes : 4;
+			for (int i = 0; i < set->planes; ++i)
+			{
+				set->tex[size_t(i)] = rebased.planes[i].texture;
+				set->components[size_t(i)] = rebased.planes[i].components;
+				for (int c = 0; c < 4; ++c)
+					set->componentMapping[size_t(i)][size_t(c)] = rebased.planes[i].component_mapping[c];
+			}
+			set->repr = rebased.repr;
+			set->color = rebased.color;
+			set->crop = rebased.crop;
+			set->sourceBits = rebased.repr.bits.color_depth > 0 ? rebased.repr.bits.color_depth : rebased.repr.bits.sample_depth;
+			set->rgb = rebased.repr.sys == PL_COLOR_SYSTEM_RGB;
+			set->fullRange = rebased.repr.levels == PL_COLOR_LEVELS_FULL;
+			set->origin = "re-base stage";
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			RebasedEntry& e = st.rebased[host];
+			StampedSet stamped;
+			stamped.set = set;
+			stamped.slot = slot >= 0 && slot < kRebaseSlots ? slot : 0;
+			stamped.run = e.slotRun[stamped.slot];
+			for (int i = 0; i < set->planes; ++i)
+			{
+				stamped.tex[i] = set->tex[size_t(i)];
+				stamped.w[i] = set->tex[size_t(i)] != nullptr ? set->tex[size_t(i)]->params.w : 0;
+				stamped.h[i] = set->tex[size_t(i)] != nullptr ? set->tex[size_t(i)]->params.h : 0;
+			}
+			for (StampedSet& s : e.sets)
+				if (s.set && s.set->seq == seq)
+				{
+					s = stamped;   // a re-offer of the same frame replaces the first (a retry)
+					return;
+				}
+			if (e.sets.size() >= kMaxRebasedOffers)
+				e.sets.erase(e.sets.begin());
+			e.sets.push_back(stamped);
+		}
+
+		bool RebasedStampCurrent(const void* host, const Vpv::Capture::SourcePlaneSet* set)
+		{
+			if (host == nullptr || set == nullptr)
+				return false;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			const auto it = st.rebased.find(host);
+			if (it == st.rebased.end())
+				return false;
+			for (const StampedSet& s : it->second.sets)
+				if (s.set.get() == set)
+					return s.run == it->second.slotRun[s.slot];
+			return false;
+		}
+
+		void ClearRebasedPlanes(const void* host)
+		{
+			if (host == nullptr)
+				return;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			const auto it = st.rebased.find(host);
+			if (it != st.rebased.end())
+				it->second.sets.clear();   // the slot run numbers stay: they only ever grow
+		}
+
+		const Vpv::Capture::SourcePlaneSet* RebasedFactsOf(const VpSkeleton::AcquireResult& r)
+		{
+			return r.Ok() && r.gpu.textureSet == RebasedFactsTag() && r.gpu.keepAlive
+				? static_cast<const Vpv::Capture::SourcePlaneSet*>(r.gpu.keepAlive.get()) : nullptr;
 		}
 
 		const void* OwnedEntranceOf(const VpSkeleton::AcquireResult& r)
@@ -489,6 +626,92 @@ namespace VpRebase
 			return f;
 		}
 
+		VpSkeleton::OwnerFill MakeP38OwnerFill()
+		{
+			VpSkeleton::OwnerFill f;
+			f.variantAxes = VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisPlane | VpSkeleton::VariantKey::kAxisSize;
+			f.renderThreadOnly = true;
+			f.frameScoped = true;
+			f.view = true;   // 0 bytes: the textures are the re-base stage's own (no ledger grant, no compute)
+			f.jobClass = VpSkeleton::JobClass::Fill;
+			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool
+			{
+				const VpSkeleton::VariantKey& v = req.variant;
+				if (req.host == nullptr)
+				{
+					out.declineReason = "rebased planes: no host";
+					return false;
+				}
+				if (v.stage != RebasedStage())
+				{
+					out.declineReason = "rebased planes: only the stage after scaling.rebase is served";
+					return false;
+				}
+				const int index = v.plane == 0 ? 0 : int(v.plane) - 1;
+				std::shared_ptr<const Vpv::Capture::SourcePlaneSet> set;
+				bool slotReused = false;
+				{
+					State& st = HubState();
+					std::lock_guard<std::mutex> lk(st.mutex);
+					const auto it = st.rebased.find(req.host);
+					if (it != st.rebased.end())
+						for (const StampedSet& s : it->second.sets)
+							if (s.set && s.set->seq == req.seq)
+							{
+								slotReused = s.run != it->second.slotRun[s.slot];
+								set = s.set;
+							}
+				}
+				if (set && slotReused)   // the textures were overwritten or recreated after publication: never read them
+				{
+					out.declineReason = "rebased planes: the slot was re-used by a later entrance run";
+					return false;
+				}
+				if (!set)
+				{
+					out.declineReason = "rebased planes: the re-base stage published no planes for sequence " + std::to_string(req.seq)
+						+ " this render frame (the picture is not re-based, or the stage has not run yet)";
+					return false;
+				}
+				if (index < 0 || index >= set->planes || set->tex[size_t(index)] == nullptr)
+				{
+					out.declineReason = "rebased planes: plane " + std::to_string(int(v.plane)) + " is absent from the re-based frame";
+					return false;
+				}
+				const pl_tex tex = set->tex[size_t(index)];
+				if ((v.width != 0u || v.height != 0u)
+					&& (static_cast<uint32_t>(tex->params.w) != v.width || static_cast<uint32_t>(tex->params.h) != v.height))
+				{
+					out.declineReason = "rebased planes: plane " + std::to_string(int(v.plane)) + " is " + std::to_string(tex->params.w) + "x"
+						+ std::to_string(tex->params.h) + ", not the requested " + std::to_string(v.width) + "x" + std::to_string(v.height);
+					return false;
+				}
+				out.scope = VpSkeleton::OwnerFillOutput::Scope::Frame;
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(tex));
+				out.gpu.textureSet = RebasedFactsTag();
+				out.gpu.index = index;
+				out.gpu.width = static_cast<uint32_t>(tex->params.w);
+				out.gpu.height = static_cast<uint32_t>(tex->params.h);
+				out.gpu.bytes = 0;
+				out.gpu.keepAlive = std::const_pointer_cast<void>(std::static_pointer_cast<const void>(set));
+				return true;
+			};
+			return f;
+		}
+
+		bool EnsureRebasedPlanesRegistered(Vpv::Skeleton::IExternalDemand* demand)
+		{
+			if (demand == nullptr)
+				demand = static_cast<Vpv::Skeleton::IExternalDemand*>(
+					Vpv::Hub::ExtensionHub::Instance().Query(Vpv::Skeleton::kExternalDemandQueryId));
+			if (demand == nullptr)
+				return false;
+			const VpSkeleton::SkeletonMemo::Registration r =
+				demand->RegisterOwnerFill(VpSkeleton::kRebasedPlanes, VpSkeleton::AcquireForm::Gpu, kUnit, MakeP38OwnerFill());
+			return r == VpSkeleton::SkeletonMemo::Registration::Registered
+				|| r == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered;
+		}
+
 		bool EnsureRebaseOwnerFillsRegistered(Vpv::Skeleton::IExternalDemand* demand)
 		{
 			if (demand == nullptr)
@@ -504,7 +727,8 @@ namespace VpRebase
 				|| r0 == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered;
 			const bool ok6 = r6 == VpSkeleton::SkeletonMemo::Registration::Registered
 				|| r6 == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered;
-			return ok0 && ok6;
+			const bool ok38 = EnsureRebasedPlanesRegistered(demand);
+			return ok0 && ok6 && ok38;
 		}
 
 		void RegisterRebaseOwnerModule()

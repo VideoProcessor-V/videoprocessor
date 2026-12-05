@@ -389,6 +389,18 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 }
 
 // VPV-GATED
+template<class HostImpl, class StateT>
+void VpvHostAccess::OnRefreshSwitchDone(HostImpl& h, const StateT& state, bool switchWanted)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return;
+	const bool haveMode = static_cast<bool>(state.displayMode);
+	const double inputHz = haveMode ? state.displayMode->RefreshRateHz() : 0.0;
+	const bool interlaced = haveMode && state.displayMode->IsInterlaced();
+	OnRefreshSwitchDone(static_cast<void*>(&h), inputHz, interlaced, switchWanted);
+}
+
+// VPV-GATED
 template<class HostImpl>
 void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
 	const std::vector<ConfiguredShaderRule>& selection)
@@ -397,6 +409,15 @@ void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
 	if (originalPathway)
 		return;
 	OnShaderSelection(static_cast<void*>(&h), selector, selection);
+}
+
+// VPV-GATED
+template<class HostImpl>
+void VpvHostAccess::OnSubtitleWorkerWindow(HostImpl& h, uint64_t failed, uint64_t dropped, uint64_t expired)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return;
+	OnSubtitleWorkerWindow(static_cast<void*>(&h), failed, dropped, expired);
 }
 
 // VPV-GATED

@@ -1556,6 +1556,23 @@ for (int q = 0; q < 4; q++) {
 			pin = cropped ? params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu,
 					Vpv::Regions::P11VariantFor(c.geometry.w, c.geometry.h, rect))
 				: params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu);
+			// CF-D A: no lane slot answered the default key (analysis_lane off): ask the owner's SIZED full-plane key, the same compute the
+			// debander reads (one per (frame, key)). A decline keeps the visible reason of the default key below.
+			GrainSplit::Gpu::ActiveRect fullRect;
+			fullRect.x1 = c.geometry.w;
+			fullRect.y1 = c.geometry.h;
+			bool fullOwner = false;
+			if (!cropped && (!pin.Ok() || !pin.gpu.Valid()))
+			{
+				VpSkeleton::AcquireResult sized = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::P11VariantFor(c.geometry.w, c.geometry.h));
+				const Vpv::Regions::P11CropProduct* sp = Vpv::Regions::P11CropOf(sized);
+				if (sp != nullptr && Vpv::Regions::P11CropMatches(*sp, fullRect))
+				{
+					pin = std::move(sized);
+					fullOwner = true;
+				}
+			}
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
 				const std::string detail = cropped ? params.memo->LastCause(VpSkeleton::kP11RegionBlockStats) : std::string();
@@ -1593,6 +1610,17 @@ for (int q = 0; q < 4; q++) {
 				cropOut.note = "P11 crop rect (" + std::to_string(rect.x0) + "," + std::to_string(rect.y0) + ")-("
 					+ std::to_string(rect.x1) + "," + std::to_string(rect.y1) + ") block " + std::to_string(p11B) + ": " + cp->note;
 				cropOut.bandsMissing = !cp->bands;
+			}
+			else if (fullOwner)
+			{
+				const Vpv::Regions::P11CropProduct* fp = Vpv::Regions::P11CropOf(pin);
+				if (fp->block != p11B || !fp->bands)
+				{
+					why = "P11 full-plane product has another block size or no grain-split bands (" + fp->note + ")";
+					pin = VpSkeleton::AcquireResult();
+					return false;
+				}
+				bt = Vpv::Regions::BandTexturesOf(*fp);
 			}
 			else
 				bt = VpLaneProducts::ExtractP11BandTextures(pin);
