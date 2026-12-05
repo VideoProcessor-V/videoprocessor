@@ -6,6 +6,9 @@
 //   - FaceMaskWarpTests (Category "GpuWarp", runs in every default WARP sweep without VP_FACE_MODEL): verifies DirectML-WARP
 //     session creation, WARP adapter selection, raw head parity, box IoU/score parity, and packed payload parity against CPU EP
 //     on a programmatic 9-head YuNet stub graph.
+//   - FaceMaskWarpTests::FaceOpenRetriesAtReconcileNeverPerFrameAndALuidChangeRecreates (GpuWarp, P-MOTION PORT2): the face producer
+//     whose DirectML open failed for the render adapter (LUID unknown / not found) re-opens only at a Reconcile, never per frame,
+//     and keeps the "render adapter" reason visible until it opens; a LUID change recreates it on exactly that adapter.
 //   - FaceMaskWarpCorpusTests (Category "Corpus", guarded 1:1 by HardwarePrerequisites::RequireOrSkip(Kind::Corpus)): verifies
 //     CPU EP vs DirectML-WARP parity on the full YuNet 2026may ONNX model across the procedural two-face and no-face 1080p fixtures.
 
@@ -17,6 +20,7 @@
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 #include <VP-V/modules/input/source_analysis/face/FaceDetector.h>
+#include <VP-V/modules/input/source_analysis/face/FaceMaskFill.h>
 #include <VP-V/modules/input/source_analysis/face/tests/FaceFixture.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
@@ -29,6 +33,7 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -124,6 +129,66 @@ namespace VideoProcessorTest
 			std::ostringstream ss;
 			ss << in.rdbuf();
 			return ss.str();
+		}
+
+		// P-MOTION PORT2: the face half of SkeletonModule::ApplyFace (the Reconcile), as the contract states it, on a producer the test
+		// owns: no producer or a changed render-adapter LUID makes a new producer for that LUID (the old one stops); an unchanged LUID
+		// re-opens the producer only when NeedsReopen(). The wiring of the real ApplyFace is checked on the source below (a unit-test
+		// host cannot reach the device step there: the production producer resolves the runtime and model from the exe's directory).
+		// Returns true when it made a new producer.
+		bool ReconcileFace(std::shared_ptr<FaceMask::Producer>& p, const FaceMask::DetectorConfig& base, uint64_t luid)
+		{
+			if (!p || p->Config().adapterLuid != luid)
+			{
+				if (p)
+					p->Stop();
+				FaceMask::DetectorConfig cfg = base;
+				cfg.adapterLuid = luid;
+				p = std::make_shared<FaceMask::Producer>(cfg, false);
+				return true;
+			}
+			if (p->NeedsReopen())
+				p->Reopen(luid);
+			return false;
+		}
+
+		// One frame through the producer (synchronous producer: Offer runs it) and its stored result.
+		FaceMask::Producer::Result OfferFrame(FaceMask::Producer& p, const FaceFixture::Plane& plane, uint64_t seq)
+		{
+			p.Offer(plane.View(seq));
+			FaceMask::Producer::Result r;
+			Assert::IsTrue(p.Lookup(seq, r), L"a synchronous producer has a result for the frame it was offered");
+			return r;
+		}
+
+		// A test-owned copy of the stub model that can be hidden and restored (the producer's model path stays the same).
+		struct MovableModel {
+			std::wstring source, path;
+			explicit MovableModel(const std::wstring& from) : source(from), path(from + L".reopen.onnx") { Restore(); }
+			~MovableModel() { DeleteFileW(path.c_str()); }
+			bool Restore() const { return CopyFileW(source.c_str(), path.c_str(), FALSE) != 0; }
+			bool Hide() const { return DeleteFileW(path.c_str()) != 0; }
+			MovableModel(const MovableModel&) = delete;
+			MovableModel& operator=(const MovableModel&) = delete;
+		};
+
+		// The visible absence of a producer whose open failed for the render adapter: no product for the frame, the detector state
+		// and its reason name the render adapter, the Fallbacks decision is engaged with it, the producer asks for a re-open, nothing
+		// ran, and the device is never the WARP adapter.
+		void AssertRenderAdapterAbsence(const FaceMask::Producer& p, const FaceMask::Producer::Result& r, const std::string& warpDescription,
+			const wchar_t* what)
+		{
+			const std::wstring w(what);
+			Assert::IsTrue(r.absence != FaceMask::Absence::None && r.bytes.empty(), (w + L": no product").c_str());
+			Assert::IsTrue(p.DetectorState() != FaceMask::Absence::None, (w + L": the detector is not open").c_str());
+			Assert::IsTrue(p.DetectorError().find("render adapter") != std::string::npos,
+				(w + L": the reason names the render adapter, got: " + WarpWide(p.DetectorError())).c_str());
+			const FallbackCatalog::Decision d = FaceMask::StatusDecision(true, &p, true, false);
+			Assert::IsTrue(d.engaged && d.reason.find("render adapter") != std::string::npos,
+				(w + L": the Fallbacks line shows it, got: " + WarpWide(d.reason)).c_str());
+			Assert::IsTrue(p.NeedsReopen(), (w + L": the producer asks for a re-open at the next Reconcile").c_str());
+			Assert::AreEqual(uint64_t(0), p.Stats()->ran.load(), (w + L": the detector never ran").c_str());
+			Assert::IsTrue(p.DeviceName().find(warpDescription) == std::string::npos, (w + L": never another adapter").c_str());
 		}
 
 		void AssertCpuWarpParity(const ParityRun& cpu, const ParityRun& warp, const wchar_t* what)
@@ -245,6 +310,102 @@ namespace VideoProcessorTest
 			Assert::IsTrue(text.find("\"OrtSessionOptionsAppendExecutionProvider_DML\"") == std::string::npos,
 				L"the index-based DirectML EP export is never looked up (no 0..7 probe)");
 			Assert::IsTrue(text.find("EnumAdapterByLuid") != std::string::npos, L"the adapter is found by its LUID");
+		}
+
+		// P-MOTION PORT2 (2026-12-05): a DirectML open that failed because the render adapter was unknown (LUID 0) or not found is
+		// retried at the next Reconcile (SkeletonModule::ApplyFace: Producer::NeedsReopen() -> Producer::Reopen(luid)), never per frame,
+		// and its "render adapter" reason stays visible until it opens; a LUID change recreates the producer on exactly that adapter.
+		// Per-frame retries are made observable by hiding the model file between Reconciles: an open attempt then reports the
+		// missing model instead of the render adapter (that sensitivity is shown by the Reconcile that does retry).
+		BEGIN_TEST_METHOD_ATTRIBUTE(FaceOpenRetriesAtReconcileNeverPerFrameAndALuidChangeRecreates)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FaceOpenRetriesAtReconcileNeverPerFrameAndALuidChangeRecreates)
+		{
+			uint64_t warpLuid = 0;
+			std::string warpDescription;
+			Assert::IsTrue(WarpAdapter(&warpLuid, &warpDescription) && warpLuid != 0 && !warpDescription.empty(),
+				L"premise: the WARP adapter and its LUID");
+			const uint64_t absentLuid = UnusedLuid();
+			Assert::IsTrue(absentLuid != 0 && absentLuid != warpLuid, L"premise: a LUID no adapter has");
+
+			const FaceFixture::TempStubModel stub(128, 128, FaceFixture::StubKind::ValidTwoFaces);
+			const MovableModel model(stub.path);
+			Assert::IsTrue(GetFileAttributesW(model.path.c_str()) != INVALID_FILE_ATTRIBUTES, L"premise: the model copy exists");
+			const FaceMask::DetectorConfig base = WarpTestConfig(FaceMask::Backend::DirectMl, model.path, 128);
+			const FaceFixture::Plane plane = FaceFixture::UniformPlane(256, 256, 502u);
+			uint64_t seq = 0;
+
+			// (1) First Reconcile, render adapter unknown (LUID 0): a producer for LUID 0; its open fails visibly, no session.
+			std::shared_ptr<FaceMask::Producer> p;
+			Assert::IsTrue(ReconcileFace(p, base, 0), L"the first Reconcile makes the producer");
+			FaceMask::Producer::Result r = OfferFrame(*p, plane, ++seq);
+			AssertRenderAdapterAbsence(*p, r, warpDescription, L"(1) LUID 0");
+			const FaceMask::Absence adapterAbsence = r.absence;
+
+			// (2) Second Reconcile, LUID still 0: the same producer (no recreation), the retry fails the same way, still visible.
+			const FaceMask::Producer* first = p.get();
+			Assert::IsFalse(ReconcileFace(p, base, 0), L"an unchanged LUID keeps the producer");
+			Assert::IsTrue(p.get() == first);
+			r = OfferFrame(*p, plane, ++seq);
+			AssertRenderAdapterAbsence(*p, r, warpDescription, L"(2) LUID 0 again");
+
+			// (3) Frames without a Reconcile never re-open: with the model hidden, every frame keeps the render-adapter absence (an open
+			// attempt would now report the missing model).
+			Assert::IsTrue(model.Hide(), L"premise: the model copy can be hidden");
+			const int framesWithoutReconcile = 4;
+			for (int k = 0; k < framesWithoutReconcile; ++k)
+			{
+				r = OfferFrame(*p, plane, ++seq);
+				Assert::IsTrue(r.absence == adapterAbsence, L"(3) a frame never re-opens: the absence is unchanged");
+				AssertRenderAdapterAbsence(*p, r, warpDescription, L"(3) frames without a Reconcile");
+			}
+			Assert::AreEqual(uint64_t(seq), p->Stats()->offered.load(), L"(3) every frame reached the producer");
+
+			// (3b) Sensitivity of (3): the next Reconcile does retry the open, and that attempt sees the hidden model.
+			Assert::IsFalse(ReconcileFace(p, base, 0));
+			Assert::IsTrue(p.get() == first);
+			r = OfferFrame(*p, plane, ++seq);
+			Assert::IsTrue(r.absence == FaceMask::Absence::NoModel,
+				WarpWide("(3b) the Reconcile re-opened and found the model missing, got: " + p->DetectorError()).c_str());
+			Assert::IsTrue(p->DetectorError().find("render adapter") == std::string::npos, L"(3b) the reason is the new one");
+			Assert::IsTrue(model.Restore(), L"premise: the model copy is restored");
+
+			// (4) The LUID becomes WARP's (the renderer's adapter is now known): a new producer for that LUID opens on WARP, the absence
+			// is released, and nothing asks for a re-open.
+			Assert::IsTrue(ReconcileFace(p, base, warpLuid), L"(4) a LUID change recreates the producer");
+			Assert::AreEqual(warpLuid, p->Config().adapterLuid, L"(4) the new producer is for the render adapter's LUID");
+			r = OfferFrame(*p, plane, ++seq);
+			Assert::IsTrue(r.absence == FaceMask::Absence::None && !r.bytes.empty(),
+				WarpWide("(4) the product is made on the render adapter: " + p->DetectorError()).c_str());
+			Assert::IsTrue(p->DetectorState() == FaceMask::Absence::None);
+			Assert::IsTrue(p->DeviceName().find(warpDescription) != std::string::npos,
+				WarpWide("(4) on WARP, got: " + p->DeviceName()).c_str());
+			Assert::IsFalse(p->NeedsReopen(), L"(4) open: no re-open asked");
+			Assert::IsFalse(FaceMask::StatusDecision(true, p.get(), true, false).engaged, L"(4) the absence is released once open");
+			Assert::IsFalse(ReconcileFace(p, base, warpLuid), L"(4) an unchanged LUID keeps the open producer");
+			r = OfferFrame(*p, plane, ++seq);
+			Assert::IsTrue(r.absence == FaceMask::Absence::None, L"(4) still served");
+			Assert::AreEqual(uint64_t(2), p->Stats()->ran.load(), L"(4) both frames since the open ran");
+
+			// (5) Negative control: the LUID changes from WARP to one no adapter has: the producer is recreated, its open fails visibly
+			// and it never falls back to WARP (or any other adapter).
+			const FaceMask::Producer* onWarp = p.get();
+			Assert::IsTrue(ReconcileFace(p, base, absentLuid), L"(5) a LUID change recreates the producer");
+			Assert::IsTrue(p.get() != onWarp && p->Config().adapterLuid == absentLuid, L"(5) a new producer for the new LUID");
+			r = OfferFrame(*p, plane, ++seq);
+			AssertRenderAdapterAbsence(*p, r, warpDescription, L"(5) a LUID no adapter has");
+
+			// (6) The real Reconcile is wired to the contract: SkeletonModule::ApplyFace asks the producer and re-opens it.
+			const std::wstring src = FaceFixture::RepoRoot() + L"\\src\\VP-V\\modules\\control\\skeleton\\SkeletonModule.cpp";
+			const std::string text = ReadSource(src);
+			const size_t at = text.find("void SkeletonModule::ApplyFace(");
+			Assert::IsTrue(at != std::string::npos, L"premise: ApplyFace is defined in SkeletonModule.cpp");
+			const size_t next = text.find("\n\t\tvoid SkeletonModule::", at + 1);
+			const std::string body = text.substr(at, next == std::string::npos ? std::string::npos : next - at);
+			Assert::IsTrue(body.find("NeedsReopen()") != std::string::npos, L"(6) ApplyFace asks NeedsReopen()");
+			Assert::IsTrue(body.find("->Reopen(") != std::string::npos || body.find(".Reopen(") != std::string::npos,
+				L"(6) ApplyFace calls Reopen(luid)");
 		}
 	};
 
