@@ -3,7 +3,7 @@
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
-#include <VP-V/core/lib/GeneralRateLog.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
@@ -43,25 +43,14 @@ namespace FrameQuiet
 	// A result that still arrives after its release point is counted as a missed wait (Reproducible()
 	// turns false, Describe says so): the lead is a margin, and a miss is visible.
 	//
-	// SR-7: the lead is a pipeline margin in frames (copy, fence, collect) plus a ms-scale analysis, so it never drops below
-	// the design 8 frames and grows with the rate so the margin in time stays at least kLeadSeconds:
-	// lead = clamp(max(8, ceil(kLeadSeconds * rateHz)), 1, Monitor::kHeldCap), kLeadSeconds = 8 frames at the 60 Hz reference
-	// (README "Frame-bound mode": D = 8 is 0.13 s at 60 Hz) = 0.1333 s. 24 Hz and 60 Hz give 8, 120 Hz gives 16 (the held ring).
-	// An unmeasured rate (<= 0 or not finite) keeps 8 and is reported through GeneralRate (site "frame quiet lead").
-	constexpr uint32_t kDesignLeadFrames = 8;
-	constexpr double kDesignRateHz = 60.0;
-	constexpr double kLeadSeconds = static_cast<double>(kDesignLeadFrames) / kDesignRateHz;
-
+	// SR-7 (owner: a FIXED TIME): the lead is kLeadSeconds, 8 frames at the 24p film design rate (FrameQuietLead.h, refs/121 D-2),
+	// so lead = max(1, round(kLeadSeconds * rateHz)). An unmeasured rate (<= 0 or not finite) keeps 8 and is reported through
+	// GeneralRate (site "frame quiet lead"). The monitor's held ring is sized from the lead at the highest accepted source rate.
 	inline uint32_t LeadFrames(double rateHz)
 	{
 		static GeneralRate::FallbackNotice notice;
 		const bool measured = GeneralRate::NoteFallback(notice, rateHz > 0.0 && std::isfinite(rateHz), "frame quiet lead", kDesignRateHz);
-		if (!measured) return kDesignLeadFrames;
-		const double frames = std::ceil(kLeadSeconds * rateHz - 1e-9);
-		const double cap = static_cast<double>(SourceResolutionMonitor::Monitor::kHeldCap);
-		const double lead = (std::max)(1.0, (std::max)(static_cast<double>(kDesignLeadFrames), frames));
-		// VPV-FALLBACK none: capped at the held ring; a late result is counted and shown as a missed wait (Reproducible false)
-		return static_cast<uint32_t>((std::min)(cap, lead));
+		return measured ? LeadFramesAt(rateHz) : kDesignLeadFrames;
 	}
 	inline uint32_t LeadFrames() { return kDesignLeadFrames; }   // the design lead (rate not measured)
 

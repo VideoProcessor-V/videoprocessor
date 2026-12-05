@@ -2,6 +2,7 @@
 
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/CodedLumaSampler.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainWindowPolicy.h>
@@ -336,7 +337,8 @@ namespace SourceResolutionMonitor
 		// Tests: one analysed result as the worker would publish it (frame-bound: held for `sequence`;
 		// off: published at once), and the frame is no longer in flight.
 		void InjectResultForTest(const Snapshot& result, uint64_t sequence);
-		static constexpr size_t kHeldCap = 16;
+		// SR-7: the ring holds the frame-bound lead at every accepted source rate (FrameQuiet::MaxLeadFrames, from CaptureRateBounds).
+		static constexpr size_t kHeldCap = FrameQuiet::MaxLeadFrames();
 		static constexpr size_t kJobQueueCap = 4;
 		// The worker's lag behind the renderer in FRAMES, derived from the queue depth: a frame waits behind up to kJobQueueCap queued
 		// jobs, is analysed as one more, and the memo releases a frame at the Begin after keepFrames (+1). Used as the keepFrames of
