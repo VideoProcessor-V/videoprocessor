@@ -46,7 +46,7 @@ namespace SoakCommon
 
 	inline ShaderCompileSample SampleShaderCompiles(IVideoRenderer* extension)
 	{
-		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats, extension);
+		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats<long long, long long, long long>, extension);
 	}
 
 	// The renderer itself (not the harness's send count) has reached `targetSeq`: presented, or GPU-completed
