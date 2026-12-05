@@ -135,6 +135,7 @@ namespace VideoProcessorTest
 			Assert::IsFalse(f.view, L"a CPU form, not a GPU view");
 			Assert::AreEqual(std::string(VpMotion::kP2CpuFormUnit), SkeletonMemo::OwnerUnitOf(kP2VectorPair), L"the catalog's P2 owner");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(Register(m, f), L"registered by its unit");
 			Assert::IsTrue(m.HasOwnerFill(kP2VectorPair, AcquireForm::Cpu), L"(P2, Cpu) held");
 			Assert::IsFalse(m.HasOwnerFill(kP2VectorPair, AcquireForm::Gpu), L"the GPU form is not this fill's");
@@ -167,6 +168,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			CountingEngine bystander;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(Register(m, FillFor(nullptr)));
 			const AcquireResult r = m.Acquire(kP2VectorPair, 5, AcquireForm::Cpu);
 			Assert::IsTrue(r.cause == AcquireCause::OwnerDeclined, L"declined");

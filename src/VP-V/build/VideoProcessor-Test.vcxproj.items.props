@@ -1010,6 +1010,7 @@
     <ClCompile Include="..\VP-V\tests\BillLinesInPlaceTests.cpp" />
     <ClCompile Include="..\VP-V\tests\SoakPreflightTests.cpp" />
     <ClCompile Include="..\VP-V\tests\BillSceneU7HostTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\RendererStateLifetimeTests.cpp" />
     <ClCompile Include="..\VP-V\tests\QueryNoCacheTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1434,6 +1435,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\hooks\HookLayerTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\hooks\HubForgetHostTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\hooks\HookLayerSettingsTests.cpp" Condition="Exists('$(MSBuildThisFileDirectory)..\tests\hooks\HookLayerSettingsTests.cpp')">

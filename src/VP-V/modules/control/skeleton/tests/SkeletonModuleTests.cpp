@@ -4695,6 +4695,7 @@ namespace SkeletonModuleTestsNs
 			// ---- 1. Direct SkeletonMemo::HasAheadDemands() + laneOwners_ shadowing negative control ----
 			{
 				VpSkeleton::SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				Assert::IsFalse(memo.HasAheadDemands(), L"negative control: fresh memo has no ahead demands");
 
 				VpSkeleton::OwnerFill modFill;
