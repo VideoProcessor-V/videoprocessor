@@ -72,6 +72,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1841,12 +1842,64 @@ namespace SoakCommon
 	// -------------------------------------------------------------------------
 	// Log Diagnostic Parsing (SHOULD-4 exact tokens + MUST-4 LED gain parser)
 	// -------------------------------------------------------------------------
-	struct LatencySample
+	// P-LATENCY L1: each latency sample carries renderer-side freshness evidence (see SoakInvariants::LatencyGaugeSample).
+	using LatencySample = SoakInvariants::LatencyGaugeSample;
+
+	// Reads the renderer-side submission counter RendererRenderLoad::gpuQueriesIssued. It is monotonic for one
+	// renderer instance, incremented only by the render thread, and not gated by the render-load warm-up guard or
+	// reset by profile flips (unlike latestGpuSubmissionSerial / sessionFrames). Unavailable (fail closed) when
+	// GetRenderLoad is unsupported or no timed render was ever issued (GPU frame timing disabled).
+	inline uint64_t ReadRendererSubmissionCounter(const IVideoRenderer& renderer, bool& available)
 	{
-		int frameIndex = 0;
-		double exitLatencyMs = 0.0;
-		size_t queueDepth = 0;
-	};
+		RendererRenderLoad load{};
+		const bool supported = renderer.GetRenderLoad(load) && load.supported;
+		available = supported && load.gpuQueriesIssued > 0u;
+		return available ? load.gpuQueriesIssued : 0u;
+	}
+
+	// Samples ExitLatencyMs and classifies its freshness against the previous sample / baseline.
+	// The gauge is read BEFORE the counter: the render thread advances the counter before it rewrites the gauge,
+	// so a rewritten gauge can never be paired with a counter read that predates that render.
+	inline LatencySample TakeLatencySample(IVideoRenderer& renderer, int frameIndex, double elapsedMs,
+		uint64_t& previousCounter, double& previousGaugeMs)
+	{
+		LatencySample ls;
+		ls.frameIndex = frameIndex;
+		ls.elapsedMs = elapsedMs;
+		ls.exitLatencyMs = renderer.ExitLatencyMs();
+		ls.queueDepth = renderer.GetFrameQueueSize();
+		ls.submissionCounter = ReadRendererSubmissionCounter(renderer, ls.counterAvailable);
+		SoakInvariants::ClassifyLatencyGaugeSample(ls, previousCounter, previousGaugeMs);
+		previousCounter = ls.submissionCounter;
+		previousGaugeMs = ls.exitLatencyMs;
+		return ls;
+	}
+
+	// Evaluates one leg's latency samples (see SoakInvariants::EvaluateLatencyGaugeSamples) and writes any non-pass
+	// verdict to the test log so stale samples are never excluded silently.
+	inline SoakInvariants::LatencyGaugeVerdict EvaluateLegLatency(const std::vector<LatencySample>& samples,
+		double maxMedianMs, const std::string& label)
+	{
+		SoakInvariants::LatencyGaugeVerdict v = SoakInvariants::EvaluateLatencyGaugeSamples(samples, maxMedianMs, label);
+		if (!v.Passed())
+			Logger::WriteMessage(("[latency-freshness] " + v.message + "\n").c_str());
+		return v;
+	}
+
+	// For latency consumers whose claim is NOT "stall-free" (live toggles, deliberate overload, accuracy/drift legs):
+	// measure on fresh samples only. Fails closed when the submission counter is unavailable or fewer than minFresh
+	// fresh samples exist; stale samples are written to the test log with the per-sample list, never dropped silently.
+	inline std::vector<LatencySample> RequireFreshLatencySamples(const std::vector<LatencySample>& samples, size_t minFresh,
+		const std::string& label)
+	{
+		const SoakInvariants::LatencyGaugeVerdict v =
+			EvaluateLegLatency(samples, std::numeric_limits<double>::infinity(), label);
+		Assert::IsTrue(v.kind != SoakInvariants::LatencyGaugeVerdictKind::CounterUnavailable, WideOf(v.message).c_str());
+		Assert::IsTrue(v.freshCount >= minFresh,
+			WideOf(label + ": only " + std::to_string(v.freshCount) + " fresh ExitLatencyMs samples of " +
+				std::to_string(samples.size()) + " (need " + std::to_string(minFresh) + "); samples:" + v.sampleTable).c_str());
+		return SoakInvariants::FreshLatencyGaugeSamples(samples);
+	}
 
 	struct ExactLogTokenCounts
 	{
@@ -2307,6 +2360,11 @@ namespace SoakCommon
 		}
 
 		auto loopStart = std::chrono::steady_clock::now();
+		// P-LATENCY L1: freshness baseline for the first latency sample (main-loop start = end of the prime loop).
+		const auto latencyBaselineTime = loopStart;
+		double latencyPrevGaugeMs = handle.renderer->ExitLatencyMs();
+		bool latencyBaselineCounterAvailable = false;
+		uint64_t latencyPrevCounter = ReadRendererSubmissionCounter(*handle.renderer, latencyBaselineCounterAvailable);
 		int loopFrameOrigin = 0;
 		uint64_t lastGpuSeq = 0;
 		size_t capturesRequested = 0;
@@ -2552,11 +2610,10 @@ namespace SoakCommon
 				}
 				if (opt.latencySampleStride > 0 && ((f - opt.warmupFrames) % opt.latencySampleStride == 0))
 				{
-					LatencySample ls;
-					ls.frameIndex = f - opt.warmupFrames;
-					ls.exitLatencyMs = handle.renderer->ExitLatencyMs();
-					ls.queueDepth = handle.renderer->GetFrameQueueSize();
-					res.latencySamples.push_back(ls);
+					const double elapsedMs = std::chrono::duration<double, std::milli>(
+						std::chrono::steady_clock::now() - latencyBaselineTime).count();
+					res.latencySamples.push_back(TakeLatencySample(*handle.renderer, f - opt.warmupFrames, elapsedMs,
+						latencyPrevCounter, latencyPrevGaugeMs));
 				}
 			}
 
