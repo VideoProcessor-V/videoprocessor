@@ -1024,7 +1024,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.SyncFallback(FallbackCatalog::SaturationReplaced(
         h.vpvSettings.saturationReplaced && !saturationGivenBack,
         h.vpvSettings.saturationConfigured));
-    h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));   // D11: a removed saved choice runs as its default
+    const uint64_t retiredGeneration = RetiredChoice::SessionGeneration();
+    if (retiredGeneration != h.retiredChoiceSynced)
+    {
+        h.retiredChoiceSynced = retiredGeneration;   // D11: a removed saved choice runs as its default
+        h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));
+    }
     h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(
         h.vpvSettings.ambientAdaptReplaced &&
         !AppearanceStage::AmbientAdaptGivenBack(

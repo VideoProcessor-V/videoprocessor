@@ -539,6 +539,8 @@ namespace VpMotionWarmup
 		{
 			Outcome out;
 			pending.store(false, std::memory_order_release);
+			// Cancel queued work without joining: a compile already running finishes (one driver call, one job, bounded).
+			worker.Invalidate(false);
 			Release(out);
 			return out;
 		}
