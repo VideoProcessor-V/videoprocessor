@@ -97,6 +97,7 @@ namespace FallbackPlainText
 			{ "source_stats_walk", "Source statistics look-ahead walk is paused" },
 			{ "td motion", "Temporal detail motion vectors were unavailable; detail repair paused" },
 			{ "nvof sessions", "Hardware optical flow reached its session limit; using fallback motion" },
+			{ "nvof camera session", "The camera fit could not open its own optical-flow session, so it is paused; other motion steps are unaffected" },
 			{ "nvof temporal hints", "Optical-flow temporal hints follow the active motion setting for all motion steps" },
 			{ "diagnostic override", "A diagnostic override is active and altering normal processing" },
 			{ "resync_seal", "Analysis resynchronised after a stream jump; one frame used fallback" },

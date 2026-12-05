@@ -96,6 +96,7 @@
     "src/VP-V/core/FrameAnalysisValidity.h",
     "src/VP-V/modules/motion/estimation/VectorEngineInterface.h",
     "src/VP-V/modules/motion/estimation/ProducerPlan.h",
+    "src/VP-V/modules/motion/estimation/DejudderExtrasGate.h",
     "src/VP-V/modules/motion/estimation/OnDemandEstimate.h",
     "src/VP-V/modules/motion/estimation/OnDemandIssue.h",
     "src/VP-V/modules/motion/estimation/ProducerJobs.h",

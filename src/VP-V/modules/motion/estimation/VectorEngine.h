@@ -89,6 +89,12 @@ namespace VpMotion
 			out = Seed();
 			return false;
 		}
+		// P-NVOF-SPLIT: the same for the camera stream's seed (MotionWarp::LastCameraSeed), made from the pair's camera flow by the same
+		// conversion; false = none made. Default: none.
+		virtual bool LiveCameraSeed(Seed& out) const {
+			out = Seed();
+			return false;
+		}
 		// Y1b: the matcher's SNAPSHOT of the pair before the live one (captured by SnapshotForWarp ahead of an ahead estimate) and the A of the
 		// pair it holds; null / 0 = none or the snapshot lease was lost (the implementer counts that: motion snapshot fallback). Defaults: none.
 		virtual pl_tex SnapField() const { return nullptr; }
@@ -199,6 +205,7 @@ namespace VpMotion
 			int motionAheadFrames = 0;          // the motion_ahead_frames setting
 			bool generalRateFixes = true;       // the general_rate_fixes setting
 			bool dejudderPresent = false;       // the de-judder's matcher exists
+			bool vectorDemand = true;           // MOA-9: the vector_demand setting; false = no producer, whatever the de-judder holds
 			bool dejudderEstimating = false;    // its reason is Active / NoNextFrame / NextFrameDiffers
 			// SK-MV: the de-judder can engage on this source (DejudderPolicy::CanEngage: also UnknownRates / PlaneFormat). Set by the host's
 			// hook block (one line, with the Z3 turn); until then false, and dejudderEstimating alone keeps the engine warm for the three
@@ -267,6 +274,10 @@ namespace VpMotion
 		// Whole-frame motion for the statistics consumers: a producer pair (hit) or none (miss). A miss run is visible
 		// (never log-only): hysteresis, so a single missed pair does not flap the entry.
 		void NoteGlobalPair(bool hit);
+		// MOA-8: the sustain thresholds at the measured source period (ms; <= 0 = unknown: the 60 Hz reference counts); thin forwards of
+		// MotionAhead::SustainFramesFor, the one formula.
+		static unsigned GlobalPairRunFrames(double periodMs) { return MotionAhead::GlobalPairRunFrames(periodMs); }
+		static unsigned ProducerSkipRunFrames(double periodMs) { return MotionAhead::ProducerSkipSustainFrames(periodMs); }
 		// Once: the first vectors the engine delivered and where they came from (forward; the backward mode is retired).
 		void NoteVectorsDelivered(const char* source);
 		// Engine size the producer works at for a picture of this size, as the matcher would use it (halvings of the
@@ -381,6 +392,8 @@ namespace VpMotion
 		float FieldScale() const override { return 1.0f; }   // the field is in source px
 		// F2: the seed of the live pair under FieldOf's rules (VectorEngine.cpp; HOOKS.md section 7).
 		bool SeedFieldOf(uint64_t pairTo, SeedField& out) const override;
+		bool CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const override;   // P-NVOF-SPLIT: from the camera stream only
+
 		bool GlobalFromEngine() const override;
 		bool EngineGlobal(uint64_t seq, GlobalVec& out) const override;
 		// True unless every adjacent pair in [from, to] is valid in the current epoch and lies at or after the first
@@ -400,6 +413,7 @@ namespace VpMotion
 		// only a FlowOf call evicts, never another pair's FlowOf by itself. Without a board: until the next FlowOf of another pair.
 		// (The earlier text said "until the NEXT FlowOf call": that was the single lease.)
 		bool FlowOf(uint64_t seq, FlowView& out) const override;
+		bool CameraFlowOf(uint64_t seq, FlowView& out) const override;   // P-NVOF-SPLIT: the same lease path over the pair's camera stream (Flow::camera)
 		// The source raster size (and optionally the expected engine luma size from SizeFor) the producer was sized for, recorded
 		// atomically under flowMutex_ so a resolution switch (e.g. 1080p -> 4K) never exposes a torn (width, height) or (source, target)
 		// snapshot. Until a positive width is noted, FlowOf answers "size unknown" (unscaled) rather than guess a scale; when a positive
@@ -638,7 +652,8 @@ namespace VpMotion
 			int targetEngineW = 0, targetEngineH = 0;
 		};
 		FlowSourceSize flowSize_;   // under flowMutex_: atomic (sourceW, sourceH, targetEngineW, targetEngineH) snapshot (ServeStatistics / RunDejudderEstimate)
-		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double>;   // (from, to, scaleX, scaleY)
+		bool FlowOfImpl(uint64_t seq, FlowView& out, bool camera) const;   // FlowOf (camera false) / CameraFlowOf (true)
+		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double, bool>;   // (from, to, scaleX, scaleY, camera stream)
 		mutable std::map<LeaseKey, std::shared_ptr<FlowLease>> flowLeases_;
 		std::atomic<const VpSkeleton::QueueWindowBoard*> queueBoard_{ nullptr };
 		mutable LeaseCounters leaseCounters_;
@@ -668,6 +683,8 @@ namespace VpMotion
 		uint64_t snapshotOfFrom_ = 0;       // the A of the live pair the last ahead snapshot captured (0 = none pending)
 		uint64_t aheadRingVramBytes_ = 0;   // Z3 (N#5): declared kUserMotionMatcher ahead field ring VRAM (0 = none)
 		FieldRecord& RecordLive();
+		// SeedFieldOf (camera false) / CameraSeedFieldOf (true): the one build of a SeedField from the matcher's seed of that stream.
+		bool SeedFieldFrom(uint64_t pairTo, bool camera, SeedField& out) const;
 		const FieldRecord& RecordLive() const;
 		const FieldRecord& RecordSnapshot(size_t i) const;
 		size_t FindByTo(uint64_t to) const;

@@ -777,6 +777,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 	pin.sourceHz = dejudderSourceHz;
 	pin.gpu = d3d11 ? d3d11->gpu : nullptr;
 	pin.dejudderPresent = dejudder != nullptr;
+	pin.vectorDemand = vpvSettings.vectorDemand;   // MOA-9
 	pin.dejudderEstimating = dejudder &&
 		(dejudderReason == DejudderPolicy::Reason::Active ||
 		 dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
