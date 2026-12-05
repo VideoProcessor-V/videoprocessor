@@ -355,8 +355,10 @@ if (p.x < size.x && p.y < size.y) {
 
 	Module::~Module()
 	{
+		// R9-F5-D2-L2: clear any published slot stamps even if destroyed without Release().
 		// Textures belong to a device that may already be gone; the renderer
 		// calls Release while it exists.
+		InvalidateSlotStamps();
 	}
 
 	void Module::InvalidateSlotStamps()

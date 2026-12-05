@@ -64,6 +64,7 @@ MonitorRefreshReading MonitorExactRefreshHz(HWND window)
 	const std::wstring device(monitor.szDevice);
 
 	// 1. QueryDisplayConfig + ExtractDisplayConfigRefreshHz for exact rational refresh rate.
+	// Retry cap (3) bounds ERROR_INSUFFICIENT_BUFFER retries during concurrent display topology churn.
 	for (int attempt = 0; attempt < 3; ++attempt)
 	{
 		UINT32 pathCount = 0;
@@ -72,7 +73,7 @@ MonitorRefreshReading MonitorExactRefreshHz(HWND window)
 			pathCount == 0)
 			break;
 		std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-		std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+		std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount > 0 ? modeCount : 1);
 		const LONG queryResult = QueryDisplayConfig(
 			QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
 		if (queryResult == ERROR_INSUFFICIENT_BUFFER)
@@ -96,7 +97,6 @@ MonitorRefreshReading MonitorExactRefreshHz(HWND window)
 					reading.exact = true;
 					return reading;
 				}
-				break;
 			}
 		}
 		break;
@@ -123,10 +123,14 @@ bool RefreshRateMatches(double actualHz, double targetHz, bool exactSource)
 	if (!(actualHz > 0.0) || !(targetHz > 0.0) || !std::isfinite(actualHz) || !std::isfinite(targetHz))
 		return false;
 	const double ratio = actualHz / targetHz;
+	if (!std::isfinite(ratio))
+		return false;
 	const double nearest = std::floor(ratio + 0.5);
 	if (!(nearest >= 1.0))
 		return false;
 	const double expectedHz = nearest * targetHz;
+	if (!std::isfinite(expectedHz))
+		return false;
 	// Derived from the NTSC 1000/1001 fractional-rate separation (1 / 1001 ~= 999 ppm):
 	// half that separation sits midway between an exact multiple and its 1000/1001 partner,
 	// rejecting 23.976 on 24.000 (and 59.94 on 60.00) while admitting EDID/CVT clock rounding.
