@@ -517,6 +517,9 @@ namespace VideoProcessorTest
 			Assert::IsFalse(failed.id.empty());
 			Assert::IsTrue(failed.reason.find("forced by test") != std::string::npos, L"names the error");
 			Assert::IsFalse(std::string(FallbackPlainText::Sentence(failed.id)).empty(), L"the one-time notice has a plain sentence");
+			// The catalog id is pinned as a literal (tools/check_fallback_coverage.py: every catalog id is referenced by a test).
+			Assert::AreEqual(std::string("nvof camera session"), failed.id, L"the entry's stable catalog id");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence("nvof camera session")).empty(), L"the id has its plain-text notice sentence");
 			const FallbackCatalog::Decision vram = FallbackCatalog::NvofCameraSession(true, false, "video memory: the governor refused 12 MB");
 			Assert::IsTrue(vram.engaged && vram.reason.find("the governor refused 12 MB") != std::string::npos);
 			Assert::IsTrue(vram.reason != failed.reason, L"the text is built from the error");
