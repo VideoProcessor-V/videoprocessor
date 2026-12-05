@@ -3,13 +3,10 @@
 // Out-of-line non-template CPU bodies of VpUnit::CutFadeJudge (see CutFadeJudge.h).
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/core/SkeletonAcquire.h>
-#include <VP-V/modules/input/source_analysis/identity/FrameQuality.h>
 #include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/modules/motion/estimation/P2PairRecord.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
-#include <VP-V/modules/repair/grain_split/BandMemo.h>
-#include <cstring>
 
 namespace VpUnit
 {
