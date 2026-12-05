@@ -2,17 +2,20 @@
  * Copyright(C) 2026 VP-V contributors
  * SPDX-License-Identifier: GPL-3.0-only
  */
-// ABR boundary detection and the one-time notice (input.source_analysis (identity/)). All series are
+// ABR boundary detection and the per-change notice (input.source_analysis (identity/); FP2 DELTA 1, owner 12-05: a notice at EACH
+// change, every dip and every recovery - formerly one notice per title). All series are
 // synthetic, built with a fixed-seed LCG at 4 samples per second of SOURCE time (never a random
 // device, never a clock).
 #include "pch.h"
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/input/source_analysis/identity/AbrNoticePolicy.h>
+#include <VP-V/modules/input/source_analysis/identity/AbrNoticeRelay.h>
 #include <VP-V/modules/input/source_analysis/identity/AbrStepDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdConsensus.h>
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -292,7 +295,10 @@ namespace Tests
 			return r;
 		}
 
-		TEST_METHOD(FiresOnceForAConfirmedDropAndNotAgainInTheSameTitle)
+		// FP2 DELTA 1 (was FiresOnceForAConfirmedDropAndNotAgainInTheSameTitle: once per title is retired by the owner's 12-05 answer).
+		// One notice per qualifying EVENT: the same event (same seq) considered again never fires twice, a repeated NewTitle with the
+		// same key does not re-arm it, a new title does; a later, distinct event in the same title fires again.
+		TEST_METHOD(FiresOnceForEachConfirmedDropEvent)
 		{
 			SourceIdentity::NoticePolicy p;
 			p.NewTitle(1);
@@ -300,12 +306,87 @@ namespace Tests
 			Assert::IsTrue(p.Consider(Drop(0.8), Latched(), text));
 			Assert::IsTrue(!text.empty());
 			text.clear();
-			Assert::IsTrue(!p.Consider(Drop(0.9), Latched(), text), L"once per title");
+			Assert::IsTrue(!p.Consider(Drop(0.9), Latched(), text), L"the same event (seq 0) does not fire twice");
 			Assert::IsTrue(text.empty());
 			p.NewTitle(1);
-			Assert::IsTrue(!p.Consider(Drop(0.9), Latched(), text), L"the same title key does not re-arm");
+			Assert::IsTrue(!p.Consider(Drop(0.9), Latched(), text), L"the same title key does not re-arm the same event");
 			p.NewTitle(2);
 			Assert::IsTrue(p.Consider(Drop(0.9), Latched(), text), L"a new title re-arms");
+			SourceIdentity::AbrEvent later = Drop(0.9);
+			later.seq = 7;
+			Assert::IsTrue(p.Consider(later, Latched(), text), L"a distinct later event in the same title fires (each change)");
+		}
+
+		// A consensus result in which the quality tier latched HIGHER (1 -> 3) at `timeUs`.
+		static SourceIdentity::Result LatchedUp(int64_t timeUs)
+		{
+			SourceIdentity::Result r;
+			r.timeUs = timeUs;
+			r.before.qualityTier = 1;
+			r.value.qualityTier = 3;
+			r.changedMask = SourceIdentity::FieldBit(SourceIdentity::Field::Quality);
+			return r;
+		}
+
+		static SourceIdentity::AbrEvent Event(SourceIdentity::AbrDirection direction, uint64_t seq, int64_t timeUs)
+		{
+			SourceIdentity::AbrEvent e = Drop(0.9);
+			e.direction = direction;
+			e.seq = seq;
+			e.timeUs = timeUs;
+			return e;
+		}
+
+		// FP2 DELTA 1 (spec "DELTA 1", D1a + D1b; owner 12-05: a notice at EACH change). A drop, then a recovery, then a drop in ONE title
+		// give three notices (drop text, recovery text, drop text) and, through the host relay, three Engaged decisions with three
+		// distinct reasons (so the GUI announces each). NC: a Rise and a Drop that never latch give no notice; the same event considered
+		// twice gives one notice. Fails on 4d15e6a34 (runtime): NoticePolicy fires once per title (fired_ gate), so the recovery and
+		// the second drop return false; a Rise is never considered there either.
+		TEST_METHOD(AbrNoticeEachChange)
+		{
+			using SourceIdentity::AbrDirection;
+			SourceIdentity::NoticePolicy p;
+			SourceIdentity::AbrNoticeRelay relay;
+			p.NewTitle(1);
+			std::vector<std::string> texts;
+			std::set<std::string> reasons;
+			const auto step = [&](const SourceIdentity::AbrEvent& e, const SourceIdentity::Result& r) {
+				std::string text;
+				const bool fired = p.Consider(e, r, text);
+				FallbackCatalog::Decision out;
+				if (relay.Step(fired, text, true, true, false, out) && out.engaged)
+					reasons.insert(out.reason);
+				if (fired)
+					texts.push_back(text);
+				return fired;
+			};
+			SourceIdentity::Result down1 = Latched();
+			down1.timeUs = 2000000;
+			SourceIdentity::Result down3 = Latched();
+			down3.timeUs = 22000000;
+			Assert::IsTrue(step(Event(AbrDirection::Drop, 10, 1000000), down1), L"the first dip is announced");
+			Assert::IsTrue(step(Event(AbrDirection::Rise, 20, 10000000), LatchedUp(11000000)), L"the recovery is announced");
+			Assert::IsTrue(step(Event(AbrDirection::Drop, 30, 21000000), down3), L"the second dip is announced");
+			Assert::AreEqual(size_t(3), texts.size(), L"three changes, three notices");
+			Assert::IsTrue(texts[0].find("dropped") != std::string::npos && texts[2].find("dropped") != std::string::npos, L"dips say dropped");
+			Assert::IsTrue(texts[1].find("recovered") != std::string::npos, L"the recovery says recovered");
+			Assert::AreEqual(size_t(3), reasons.size(), L"three distinct Engaged reasons (each change is re-announced)");
+
+			// NC: the same event considered twice gives one notice.
+			Assert::IsFalse(step(Event(AbrDirection::Drop, 30, 21000000), down3), L"NC: the same event never fires twice");
+			// NC: changes that never latched (the consensus held) give no notice, in either direction.
+			SourceIdentity::Result held;
+			held.timeUs = 31000000;
+			held.before.qualityTier = 3;
+			held.value.qualityTier = 3;
+			Assert::IsFalse(step(Event(AbrDirection::Rise, 40, 30000000), held), L"NC: a rise that never latched");
+			Assert::IsFalse(step(Event(AbrDirection::Drop, 50, 30500000), held), L"NC: a drop that never latched");
+			// NC: a rise paired with a latch LOWER (or a drop with a latch higher) is not a change of that direction.
+			SourceIdentity::Result down6 = Latched();
+			down6.timeUs = 41000000;
+			Assert::IsFalse(step(Event(AbrDirection::Rise, 60, 40000000), down6), L"NC: a rise needs the consensus higher");
+			Assert::IsFalse(step(Event(AbrDirection::Drop, 70, 50000000), LatchedUp(51000000)), L"NC: a drop needs the consensus lower");
+			Assert::AreEqual(size_t(3), texts.size(), L"still three notices");
 		}
 
 		TEST_METHOD(AStaleDropEventDoesNotPairWithALaterLatch)
@@ -328,7 +409,7 @@ namespace Tests
 			held.before.qualityTier = 3;
 			held.value.qualityTier = 3;
 			Assert::IsTrue(!p.Consider(Drop(0.9), held, text));
-			// A rise, or a drop of too little confidence, does not fire either.
+			// A rise paired with a latch LOWER (FP2 DELTA 1: a rise needs the consensus higher), or a drop of too little confidence, does not fire.
 			SourceIdentity::AbrEvent rise = Drop(0.9);
 			rise.direction = SourceIdentity::AbrDirection::Rise;
 			Assert::IsTrue(!p.Consider(rise, Latched(), text));

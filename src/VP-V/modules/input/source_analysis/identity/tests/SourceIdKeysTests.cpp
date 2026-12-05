@@ -23,6 +23,7 @@
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
@@ -627,7 +628,8 @@ namespace Tests
 	{
 	public:
 		// Test 10. Fails on 6bd6f7e0e: AbrNoticeRelay does not exist. A fired notice with consensus On and the notice key on
-		// engages exactly Engaged("abr_quality_drop", the notice text) - the text is AbrNoticePolicy's own (AbrNoticeText).
+		// engages exactly Engaged("abr_quality_drop", "<notice text> (change 1)") - the text is AbrNoticePolicy's own (AbrNoticeText);
+		// FP2 DELTA 1 (D1b): the reason carries the change number of the title, so each change is a new reason.
 		TEST_METHOD(AbrRelayEngagesOnFired)
 		{
 			SourceIdentity::NoticeContext context;
@@ -640,7 +642,7 @@ namespace Tests
 			Assert::AreEqual(std::string(SourceIdentity::AbrNoticeId()), out.id);
 			Assert::AreEqual(std::string("abr_quality_drop"), out.id, L"the README contract id (identity/README.md)");
 			Assert::IsTrue(out.engaged, L"engaged");
-			Assert::AreEqual(text, out.reason, L"the notice text, unchanged");
+			Assert::AreEqual(text + " (change 1)", out.reason, L"the notice text, then the change number (DELTA 1, D1b)");
 		}
 
 		// Test 11 (NC). Fails on 6bd6f7e0e: no AbrNoticeRelay. Consensus not On (Shadow, Off, the Original pathway) or the notice
@@ -668,7 +670,8 @@ namespace Tests
 		}
 
 		// Test 12. Fails on 6bd6f7e0e: no AbrNoticeRelay. Once engaged: a new title, consensus leaving On, the notice key off, or
-		// the Original reset releases it exactly once; repeating a step without a change (also the same notice again) returns false.
+		// the Original reset releases it exactly once; repeating a step without a fired notice returns false. FP2 DELTA 1 (D1b): a
+		// further fired notice is a further change ("(change 2)", returns true), and the count starts again at 1 after a release.
 		TEST_METHOD(AbrRelayReleasesOnNewTitle)
 		{
 			const std::string text = SourceIdentity::AbrNoticeText(SourceIdentity::NoticeContext());
@@ -680,7 +683,8 @@ namespace Tests
 				FallbackCatalog::Decision out;
 				Assert::IsTrue(relay.Step(true, text, true, true, false, out) && out.engaged, L"fixture: engaged");
 				Assert::IsFalse(relay.Step(false, std::string(), true, true, false, out), L"nothing changed: false");
-				Assert::IsFalse(relay.Step(true, text, true, true, false, out), L"the same notice again: false (one notice)");
+				Assert::IsTrue(relay.Step(true, text, true, true, false, out), L"DELTA 1: a further fired notice is a further change");
+				Assert::AreEqual(text + " (change 2)", out.reason, L"DELTA 1: the second change of the title");
 				FallbackCatalog::Decision released;
 				bool changed = false;
 				const bool consensus = cause != Cause::ConsensusOff;
@@ -696,7 +700,47 @@ namespace Tests
 				const bool repeated = cause == Cause::Original ? relay.Release(again)
 					: relay.Step(false, std::string(), consensus, notice, false, again);
 				Assert::IsFalse(repeated, L"released once: the next step without a change returns false");
+				FallbackCatalog::Decision next;
+				Assert::IsTrue(relay.Step(true, text, true, true, false, next) && next.engaged, L"a notice after the release engages again");
+				Assert::AreEqual(text + " (change 1)", next.reason, L"DELTA 1: the change count starts again after a release");
 			}
+		}
+
+		// FP2 DELTA 1 (D1c). FallbackStatus::Notices::Take(heading, reannounceIds): an id of FallbackCatalog::PerChangeNoticeIds()
+		// ("abr_quality_drop" only) is announced again whenever ITS reason text changes, and not when it is unchanged - also not when
+		// only another entry's reason changes. NC: an ordinary id is announced once per session whatever its reason does, and the
+		// one-argument Take never re-announces. Fails on 4d15e6a34 (compile): neither the two-argument Take nor PerChangeNoticeIds exists
+		// there (the GUI announced every id once per session, so the recovery and later dips were never shown).
+		TEST_METHOD(NoticesReannounceOnReasonChange)
+		{
+			const std::string abr = SourceIdentity::AbrNoticeId();
+			const std::string ordinary = "zzz_ordinary_fallback";
+			const std::vector<std::string>& perChange = FallbackCatalog::PerChangeNoticeIds();
+			Assert::AreEqual(size_t(1), perChange.size(), L"exactly one per-change id");
+			Assert::AreEqual(abr, perChange[0], L"the per-change id is the ABR notice's");
+			FallbackStatus::Registry reg;
+			FallbackStatus::Notices notices, plain;
+			const auto take = [&]() { return notices.Take(reg.Heading(), perChange); };
+			const auto has = [](const std::vector<std::string>& ids, const std::string& id) {
+				return std::find(ids.begin(), ids.end(), id) != ids.end();
+			};
+			const std::string drop = SourceIdentity::AbrNoticeText(SourceIdentity::NoticeContext());
+			reg.Engage(abr, drop + " (change 1)");
+			reg.Engage(ordinary, "first reason");
+			const std::vector<std::string> first = take();
+			Assert::IsTrue(first.size() == 2 && has(first, abr) && has(first, ordinary), L"both are announced the first time");
+			Assert::AreEqual(size_t(2), plain.Take(reg.Heading()).size(), L"NC fixture: the one-argument Take announces both too");
+			Assert::IsTrue(take().empty(), L"nothing changed: nothing announced");
+			reg.Engage(abr, drop + " (change 2)");
+			const std::vector<std::string> second = take();
+			Assert::IsTrue(second.size() == 1 && second[0] == abr, L"a new reason of the per-change id is announced again");
+			Assert::IsTrue(plain.Take(reg.Heading()).empty(), L"NC: the one-argument Take never re-announces");
+			Assert::IsTrue(take().empty(), L"the same reason is not announced again");
+			reg.Engage(ordinary, "second reason");
+			Assert::IsTrue(take().empty(), L"NC: an ordinary id is announced once per session; the ABR reason did not change");
+			reg.Engage(abr, drop + " (change 3)");
+			const std::vector<std::string> third = take();
+			Assert::IsTrue(third.size() == 1 && third[0] == abr, L"each further change is announced");
 		}
 
 		// Test 13. Fails on 6bd6f7e0e (runtime): FallbackCatalog::AllIds() does not list "abr_quality_drop" (no catalog entry).

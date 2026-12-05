@@ -439,9 +439,9 @@ namespace Tests
 			Assert::IsTrue(r.Latched(Field::AxisV));
 			Assert::IsTrue(r.level < 0.9f, L"the event-anchored level dropped");
 			Assert::IsTrue(r.rebaseGen[0] == 1u && r.rebaseGen[1] == 1u, L"one rebase request per axis, deferred into the record");
-			Assert::IsTrue(p.TakeNotice(seen, text), L"the one-time notice fired");
+			Assert::IsTrue(p.TakeNotice(seen, text), L"the notice of this change fired");
 			Assert::IsTrue(text.find("Stream quality dropped") != std::string::npos);
-			Assert::IsFalse(p.TakeNotice(seen, text), L"once per title");
+			Assert::IsFalse(p.TakeNotice(seen, text), L"one drop event, one notice (FP2 DELTA 1: once per change, not per title)");
 			Assert::AreEqual(1ull, r.noticeSerial);
 			// The held record is readable from another frame's point of view.
 			Record held;
