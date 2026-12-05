@@ -359,8 +359,8 @@ public:
 		// Verify MeasureAlignedSharpnessFromCellEnergies (forward + symmetric reverse-pair + focus-cell abstention)
 		// ranks peaks vs deblocked valleys cleanly, while negative control TdV2CodingGridStandIn misses deblocked valleys.
 		AlignedSharpnessTracker tracker;
-		TdV2FrameRoleDetector detAligned(2);
-		TdV2FrameRoleDetector detLegacy8(2);
+		QualityPattern::FrameRoleDetector detAligned(2);
+		QualityPattern::FrameRoleDetector detLegacy8(2);
 		TdV2CodingGridStandIn leg8StandIn;
 
 		std::vector<QualityPattern::Record> recAligned(10), recLegacy8(10);
@@ -438,7 +438,7 @@ public:
 			const double* p1 = (t >= 1) ? frames[t - 1].v.data() : nullptr;
 			const double* p2 = (t >= 2) ? frames[t - 2].v.data() : nullptr;
 			const CodingGridSummary g8 = leg8StandIn.Measure(frames[t].v.data(), p1, p2, w, h, 10, nullptr);
-			captureDec(recLegacy8, detLegacy8.PushAndClassify(FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), g8, false, false, 10)));
+			captureDec(recLegacy8, detLegacy8.PushAndClassify(EvidenceFromCodingGrid(static_cast<uint64_t>(t), g8, false, false, 10)));
 		}
 		for (const auto& f : detAligned.FlushEndOfStream())
 			if (f.produced && f.record.seq < 10) recAligned[static_cast<size_t>(f.record.seq)] = f.record;

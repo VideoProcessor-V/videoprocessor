@@ -2845,9 +2845,9 @@ namespace Tests
 							Assert::IsTrue(regCanvas.IsActive(StandInKind::NonFiniteClosure));
 						}
 
-						// 4. TdV2FrameRoleDetector::PushAndClassify invalid sourceBits (LOW-4b)
+						// 4. QualityPattern::FrameRoleDetector::PushAndClassify invalid sourceBits (LOW-4b)
 						{
-							TdV2FrameRoleDetector det(2);
+							QualityPattern::FrameRoleDetector det(2);
 							StandInRegistry regRole;
 							FrameRoleEvidence ev;
 							ev.seq = 1;
@@ -2855,10 +2855,10 @@ namespace Tests
 							ev.sourceBits = badBits;
 							const auto dec = det.PushAndClassify(ev, &regRole);
 							Assert::IsTrue(dec.abstain == AbstainReason::NonFiniteEvidence,
-								L"TdV2FrameRoleDetector invalid sourceBits must abstain with NonFiniteEvidence");
+								L"QualityPattern::FrameRoleDetector invalid sourceBits must abstain with NonFiniteEvidence");
 							Assert::AreEqual(static_cast<uint8_t>(QualityPattern::FrameRole::Unknown), dec.record.role);
 							Assert::IsTrue(regRole.IsActive(StandInKind::NonFiniteClosure),
-								L"TdV2FrameRoleDetector invalid sourceBits must visibly engage NonFiniteClosure");
+								L"QualityPattern::FrameRoleDetector invalid sourceBits must visibly engage NonFiniteClosure");
 							Assert::IsTrue(det.AbstainCount(AbstainReason::NonFiniteEvidence) >= 1);
 						}
 					}
