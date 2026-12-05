@@ -45,10 +45,8 @@ VideoProcessorLibplaceboCreateRenderer(
 
 	try
 	{
-#ifdef VPV_RENDERER_FACTORY // VPV-HOOK
 		return Vpv::CreateRenderer(*callback, rendererGeneration, videoHwnd, timingClock, // VPV-HOOK
 			useFrameQueue, frameQueueMaxSize, videoConversionOverride); // VPV-HOOK
-#else // VPV-HOOK
 		return new LibplaceboVideoRenderer(
 			*callback,
 			rendererGeneration,
@@ -57,7 +55,6 @@ VideoProcessorLibplaceboCreateRenderer(
 			useFrameQueue,
 			frameQueueMaxSize,
 			videoConversionOverride);
-#endif // VPV-HOOK
 	}
 	catch (const std::exception& e)
 	{
