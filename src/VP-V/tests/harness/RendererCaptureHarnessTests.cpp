@@ -592,7 +592,8 @@ namespace
 	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_SCREENSHOT_DIR", L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
 		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
 		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
-		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR" };
+		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR",
+		L"VP_TEST_RGB_UNPACK_FAIL" };   // PKG-INA2: the forced native RGB GPU unpack failure
 
 	// Both copies of the environment: the tests set these through the Win32 block
 	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
@@ -8963,6 +8964,353 @@ namespace Tests
 			Assert::IsTrue(sourceNamedWithout, (L"the source consumers are named as without vectors under smooth motion (no starter)\n" + r.Tail()).c_str());
 			Assert::IsTrue(r.Logged("output dither without vectors") || r.fallbacksStatus.find("output dither") != std::string::npos,
 				(L"output dither is named as without vectors\n" + r.Tail() + HarnessWide(r.fallbacksStatus)).c_str());
+		}
+
+		// ---- PKG-INA2 (D:\codex\vp-handover\p3-audit\ina2-spec.md s6, red team): r210 full range, the source range
+		// override row, in-flight raw RGB after a GPU-unpack failure. GPU (hardware, under the opt-p3 lock); all VP stages
+		// that read the matcher luma or add temporal noise are off (Ina2Quiet), so two runs differ only by their upload.
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2R210FullRangeMatchesR10bThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2R210FullRangeMatchesR10bThroughTheRenderer)
+		{
+			// A3 (IN-A-02): the same RGB codes as r210 and as R10b, native_rgb_ingest on, source_range full. A full-range
+			// 10-bit code means the same level in both formats, so the presented codes must match within 1 code.
+			// RED on c9a7edae8: r210 is remapped to 16-bit limited and only relabelled full (black lifted, white ~2.2 % low).
+			// Control 1: under auto the two differ (nominal 64-960 against 64-940), so the comparison sees a difference.
+			// Control 2: r210 limited presents exactly r210 auto (no change).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2R210FullRangeMatchesR10bThroughTheRenderer")) return;
+			const ScratchCaptureFolder shots(L"vp-ina2-a3");
+			auto present = [&](VideoFrameEncoding e, const char* range) -> std::vector<int>
+			{
+				const std::string name = Ina2EncodingName(e) + " " + range;
+				g_harnessDvFrames = { Ina2CodePicture(e) };
+				const RunResult r = Ina2StillRun(e, std::string("native_rgb_ingest: on\nsource_range: ") + range + "\n" + Ina2Quiet());
+				Assert::IsTrue(r.presented, HarnessWide(name + ": frames presented\n").c_str());
+				Assert::IsTrue(r.Logged("Native RGB ingest: " + Ina2EncodingName(e) + " unpacked on the GPU"),
+					(HarnessWide(name + ": the GPU unpack ran\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Native RGB ingest: the GPU unpack failed"), (HarnessWide(name + ": no fallback\n") + r.Tail()).c_str());
+				int w = 0, h = 0;
+				const std::vector<int> codes = LoadCaptureCodesExact(r.captureMetadata, w, h);
+				Assert::IsFalse(codes.empty(), (HarnessWide(name + ": capture read\n") + r.Tail()).c_str());
+				return codes;
+			};
+			const std::vector<int> r210Full = present(VideoFrameEncoding::R210, "full");
+			const std::vector<int> r10bFull = present(VideoFrameEncoding::R10b, "full");
+			const std::vector<int> r210Auto = present(VideoFrameEncoding::R210, "auto");
+			const std::vector<int> r10bAuto = present(VideoFrameEncoding::R10b, "auto");
+			const std::vector<int> r210Limited = present(VideoFrameEncoding::R210, "limited");
+			// Non-trivial picture: the bands span black to white, so the output spans at least half a limited range.
+			const auto span = std::minmax_element(r10bFull.begin(), r10bFull.end());
+			Assert::IsTrue(*span.second - *span.first >= 438, L"the code picture reached the output (span < 438 codes)");
+			const int autoDiff = Ina2MaxCodeDiff(r210Auto, r10bAuto);
+			Logger::WriteMessage(("INA2 A3: auto r210 vs R10b max diff " + std::to_string(autoDiff) + "\n").c_str());
+			Assert::IsTrue(autoDiff > 1, L"control 1: under auto r210 and R10b differ by more than the tolerance");
+			Assert::AreEqual(0, Ina2MaxCodeDiff(r210Auto, r210Limited), L"control 2: r210 limited presents exactly r210 auto");
+			const int fullDiff = Ina2MaxCodeDiff(r210Full, r10bFull);
+			Logger::WriteMessage(("INA2 A3: full r210 vs R10b max diff " + std::to_string(fullDiff) + "\n").c_str());
+			Assert::IsTrue(fullDiff >= 0 && fullDiff <= 1, HarnessWide("r210 full must present the R10b full codes within 1 code; max diff " +
+				std::to_string(fullDiff)).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath)
+		{
+			// B2 (IN-A-03): r210 with native_rgb_ingest off and source_range full / limited, and R12B with full: the
+			// override is not applied on the CPU conversion, so "source range override" is listed (RED on c9a7edae8:
+			// log-only). The picture is unchanged: full and limited present exactly the auto codes. Then the Original
+			// pathway with the same settings lists nothing of it (no leak from the VP-V runs before it).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath")) return;
+			const ScratchCaptureFolder shots(L"vp-ina2-b2");
+			const std::string id = "source range override";
+			auto run = [&](VideoFrameEncoding e, const std::string& settings, const std::string& name) -> RunResult
+			{
+				g_harnessDvFrames.clear();
+				if (e == VideoFrameEncoding::R210) g_harnessDvFrames = { Ina2CodePicture(e) };
+				RunResult r = Ina2StillRun(e, settings);
+				Logger::WriteMessage(("INA2 B2 " + name + ": " + r.fallbacksStatus + "\n").c_str());
+				Assert::IsTrue(r.presented, (HarnessWide(name + ": frames presented\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Native RGB ingest:"), (HarnessWide(name + ": the CPU conversion ran\n") + r.Tail()).c_str());
+				Assert::IsFalse(CaptureHash(r).empty(), (HarnessWide(name + ": capture hash written\n") + r.Tail()).c_str());
+				return r;
+			};
+			const std::string off = "native_rgb_ingest: off\n";
+			const RunResult autoRun = run(VideoFrameEncoding::R210, off + "source_range: auto\n" + Ina2Quiet(), "r210 auto");
+			Assert::IsTrue(autoRun.fallbacksStatus.find(id) == std::string::npos,
+				HarnessWide("control: auto lists no override: " + autoRun.fallbacksStatus).c_str());
+			for (const char* range : { "full", "limited" })
+			{
+				const std::string name = std::string("r210 ") + range;
+				const RunResult r = run(VideoFrameEncoding::R210, off + "source_range: " + range + "\n" + Ina2Quiet(), name);
+				Assert::IsTrue(r.fallbacksStatus.find(id) != std::string::npos, HarnessWide(name + ": listed: " + r.fallbacksStatus).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find(std::string("source_range ") + range + " is not applied") != std::string::npos,
+					HarnessWide(name + ": the reason names the setting: " + r.fallbacksStatus).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("turn native_rgb_ingest on") != std::string::npos,
+					HarnessWide(name + ": the remedy: " + r.fallbacksStatus).c_str());
+				Assert::AreEqual(CaptureHash(autoRun), CaptureHash(r), HarnessWide(name + ": no picture change against auto").c_str());
+			}
+			{
+				const RunResult r = run(VideoFrameEncoding::R12B, off + "source_range: full\n" + Ina2Quiet(), "R12B full");
+				Assert::IsTrue(r.fallbacksStatus.find(id) != std::string::npos && r.fallbacksStatus.find("R12B") != std::string::npos,
+					HarnessWide("R12B full: listed with its format: " + r.fallbacksStatus).c_str());
+			}
+			{
+				const RunResult r = run(VideoFrameEncoding::R210, off + "source_range: full\n" + Ina2Quiet() +
+					"[vpv]\npipeline_original_pathway: on\n", "Original r210 full");
+				Assert::IsTrue(r.fallbacksStatus.find(id) == std::string::npos,
+					HarnessWide("Original pathway: no override row (and none leaked): " + r.fallbacksStatus).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2SourceRangeOverrideIsNotListedElsewhere)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2SourceRangeOverrideIsNotListedElsewhere)
+		{
+			// B3 (IN-A-03 negative controls): no "source range override" for source_range auto, the GPU unpack with full
+			// (honoured there), V210 and P010 with full, Bill's native BGRA upload with full, the Dolby Vision tunnel with
+			// full, and the Original pathway. Each leg proves its route ran. Last, the positive on the same detector
+			// (r210, ingest off, full) so this test can see the row at all (RED on c9a7edae8 at that last leg only).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsNotListedElsewhere")) return;
+			const std::string id = "source range override";
+			std::string failures;
+			auto leg = [&](VideoFrameEncoding e, const std::string& settings, const std::string& name, const std::string& mustLog)
+			{
+				const RunResult r = Run(e, "standard", 2.5, true, settings);
+				Logger::WriteMessage(("INA2 B3 " + name + ": " + r.fallbacksStatus + "\n").c_str());
+				if (!r.presented) failures += name + ": not presented; ";
+				if (!mustLog.empty() && !r.Logged(mustLog)) failures += name + ": its route did not run (" + mustLog + "); ";
+				if (r.fallbacksStatus.find(id) != std::string::npos) failures += name + ": listed: " + r.fallbacksStatus + "; ";
+				return r;
+			};
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+			leg(VideoFrameEncoding::R210, "native_rgb_ingest: off\nsource_range: auto\n" + Ina2Quiet(), "r210 off auto", "");
+			leg(VideoFrameEncoding::R210, "native_rgb_ingest: on\nsource_range: full\n" + Ina2Quiet(), "r210 on full",
+				"Native RGB ingest: r210 unpacked on the GPU");
+			leg(VideoFrameEncoding::R210, "native_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet() + "[vpv]\npipeline_original_pathway: on\n",
+				"Original r210 full", "");
+			g_harnessDvFrames.clear();
+			leg(VideoFrameEncoding::V210, "source_range: full\n" + Ina2Quiet(), "V210 full", "");
+			leg(VideoFrameEncoding::P010, "source_range: full\n" + Ina2Quiet(), "P010 full", "");
+			leg(VideoFrameEncoding::BGRA_8BIT, "native_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet(), "BGRA off full (Bill's native)",
+				"ingress=Native BGRA -> RGB");
+			{
+				// The Dolby Vision tunnel (the CPU unpack): r210 words that carry the tunnel, source_range full.
+				Tests::DvSender::SenderPicture picture(false, g_harnessWidth, g_harnessHeight);
+				for (size_t i = 0; i < picture.intensity.size(); ++i)
+				{
+					const size_t x = i % static_cast<size_t>(g_harnessWidth), y = i / static_cast<size_t>(g_harnessWidth);
+					picture.intensity[i] = static_cast<uint16_t>(256 + (x * 3000) / static_cast<size_t>(g_harnessWidth) + (y & 63));
+					picture.chroma[i] = static_cast<uint16_t>(2048 + ((x / 8 + y / 8) & 255) - 128);
+					picture.Pack(i);
+				}
+				picture.Embed(Tests::DvSender::Packetize(Tests::DvSender::DmBody()));
+				g_harnessDolbyVision = true;
+				g_harnessDvFrames = { picture.input };
+				leg(VideoFrameEncoding::R210, "dv_tunnel_gpu_unpack: off\nnative_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet(),
+					"DV tunnel full", "Dolby Vision RGB tunnel: CRC-validated");
+				g_harnessDolbyVision = false;
+				g_harnessDvFrames.clear();
+			}
+			Assert::IsTrue(failures.empty(), HarnessWide("negative controls: " + failures).c_str());
+			// The detector itself: the same id is found where the row belongs.
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+			const RunResult positive = Run(VideoFrameEncoding::R210, "standard", 2.5, true,
+				"native_rgb_ingest: off\nsource_range: full\n" + Ina2Quiet());
+			Assert::IsTrue(positive.presented && positive.fallbacksStatus.find(id) != std::string::npos,
+				HarnessWide("positive on the same detector (r210, ingest off, full): " + positive.fallbacksStatus).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2SourceRangeOverrideIsListedAfterTheGpuUnpackSessionFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2SourceRangeOverrideIsListedAfterTheGpuUnpackSessionFallback)
+		{
+			// B4 (IN-A-03 after a session fallback): VP_TEST_RGB_UNPACK_FAIL=1, r210, native_rgb_ingest on, full. Both
+			// "native RGB GPU unpack" and "source range override" are listed, the latter with the GPU-failure suffix.
+			// Control first, the same configuration without the hook: neither row (the override is honoured on the GPU).
+			// RED on c9a7edae8 (no hook: no fallback) and on c9a7 + C0 (no row); GREEN with B and C.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsListedAfterTheGpuUnpackSessionFallback")) return;
+			const std::string settings = "native_rgb_ingest: on\nsource_range: full\n" + Ina2Quiet();
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+			{
+				const RunResult control = Run(VideoFrameEncoding::R210, "standard", 2.5, true, settings);
+				Assert::IsTrue(control.presented && control.Logged("Native RGB ingest: r210 unpacked on the GPU"),
+					(L"control: the GPU unpack ran\n" + control.Tail()).c_str());
+				Assert::IsTrue(control.fallbacksStatus.find("source range override") == std::string::npos &&
+					control.fallbacksStatus.find("native RGB GPU unpack") == std::string::npos,
+					HarnessWide("control: nothing listed: " + control.fallbacksStatus).c_str());
+			}
+			const std::wstring one = L"1";
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+			const RunResult r = Run(VideoFrameEncoding::R210, "standard", 2.5, true, settings);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+			Logger::WriteMessage(("INA2 B4: " + r.fallbacksStatus + "\n").c_str());
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("Native RGB ingest: the GPU unpack failed"), (L"the forced failure ran\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("native RGB GPU unpack") != std::string::npos,
+				HarnessWide("the session fallback is listed: " + r.fallbacksStatus).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("source range override") != std::string::npos,
+				HarnessWide("the override row is listed: " + r.fallbacksStatus).c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("the GPU unpack failed this session") != std::string::npos,
+				HarnessWide("the row says why: " + r.fallbacksStatus).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure)
+		{
+			// C1 / C2 / C3 (IN-A-04): VP_TEST_RGB_UNPACK_FAIL=1 with native_rgb_ingest on. The frames already queued as
+			// raw RGB when the GPU unpack fails are converted (r210: the CPU formatter; BGRA: Bill's native upload), not
+			// dropped: zero "aborting frame upload" lines, the session row engaged, and the presented picture equals the
+			// native_rgb_ingest off run exactly. C3: without the variable the GPU route runs (a different ingress than
+			// the CPU route, no failure). RED on c9a7edae8 (no hook) and on c9a7 + C0 (aborts); GREEN with C.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure")) return;
+			const ScratchCaptureFolder shots(L"vp-ina2-c1");
+			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
+			const std::wstring one = L"1";
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R210, VideoFrameEncoding::BGRA_8BIT })
+			{
+				const std::string name = Ina2EncodingName(e);
+				g_harnessDvFrames = { Ina2CodePicture(e) };
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const RunResult control = Ina2StillRun(e, "native_rgb_ingest: off\n" + Ina2Quiet());
+				const RunResult gpu = Ina2StillRun(e, "native_rgb_ingest: on\n" + Ina2Quiet());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+				const RunResult forced = Ina2StillRun(e, "native_rgb_ingest: on\n" + Ina2Quiet());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const std::string controlIngress = Ina2SidecarField(control, "ingress");
+				const std::string gpuIngress = Ina2SidecarField(gpu, "ingress"), forcedIngress = Ina2SidecarField(forced, "ingress");
+				Logger::WriteMessage(("INA2 C " + name + ": aborts " + std::to_string(Ina2CountLogged(forced, abortLine)) + ", ingress off '" +
+					controlIngress + "' gpu '" + gpuIngress + "' forced '" + forcedIngress + "'; " + forced.fallbacksStatus + "\n").c_str());
+				// The control (CPU / Bill's route) and C3 (the GPU route, no variable).
+				Assert::IsTrue(control.presented && !control.Logged("Native RGB ingest:"), HarnessWide(name + " off: the CPU / native route").c_str());
+				Assert::IsTrue(gpu.presented && gpu.Logged("Native RGB ingest: " + name + " unpacked on the GPU"),
+					(HarnessWide(name + " C3: the GPU route ran\n") + gpu.Tail()).c_str());
+				Assert::IsFalse(gpu.Logged("Native RGB ingest: the GPU unpack failed"), HarnessWide(name + " C3: no failure").c_str());
+				Assert::IsTrue(!gpuIngress.empty() && !controlIngress.empty() && gpuIngress != controlIngress,
+					HarnessWide(name + " C3: the GPU route's ingress is not the CPU route's").c_str());
+				// The forced failure.
+				Assert::IsTrue(forced.presented, (HarnessWide(name + " forced: frames presented\n") + forced.Tail()).c_str());
+				Assert::IsTrue(forced.Logged("Native RGB ingest: the GPU unpack failed"),
+					(HarnessWide(name + " forced: the hook made the unpack fail\n") + forced.Tail()).c_str());
+				Assert::IsTrue(forced.fallbacksStatus.find("native RGB GPU unpack") != std::string::npos,
+					HarnessWide(name + " forced: the session row: " + forced.fallbacksStatus).c_str());
+				Assert::AreEqual(0, Ina2CountLogged(forced, abortLine),
+					(HarnessWide(name + " forced: in-flight raw frames converted, none aborted\n") + forced.Tail()).c_str());
+				Assert::AreEqual(0, Ina2CountLogged(control, abortLine), HarnessWide(name + " off: no aborts").c_str());
+				Assert::AreEqual(controlIngress, forcedIngress, HarnessWide(name + " forced: the session route is the off route").c_str());
+				int cw = 0, ch = 0, fw = 0, fh = 0;
+				const std::vector<int> want = LoadCaptureCodesExact(control.captureMetadata, cw, ch);
+				const std::vector<int> got = LoadCaptureCodesExact(forced.captureMetadata, fw, fh);
+				Assert::IsFalse(want.empty() || got.empty(), HarnessWide(name + ": both captures read").c_str());
+				Assert::AreEqual(0, Ina2MaxCodeDiff(want, got), HarnessWide(name + " forced: the picture equals the off run's").c_str());
+			}
+		}
+
+	private:
+		// PKG-INA2 helpers.
+		static std::string Ina2EncodingName(VideoFrameEncoding e)
+		{
+			return e == VideoFrameEncoding::R210 ? "r210" : e == VideoFrameEncoding::R10b ? "R10b" : e == VideoFrameEncoding::R10l ? "R10l"
+				: e == VideoFrameEncoding::BGRA_8BIT ? "BGRA" : e == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "other";
+		}
+
+		// Every VP stage that reads the matcher luma or varies over time off, so two runs differ only by their upload.
+		static std::string Ina2Quiet()
+		{
+			return std::string("[vprenderer.Default]\n") + DvSynthFaithfulSettings() +
+				"vector_demand: off\noptical_flow: off\nmotion_ahead_frames: 0\n";
+		}
+
+		// A still picture (one frame repeated at 23.976), captured from 2.5 s (asked again until accepted).
+		static RunResult Ina2StillRun(VideoFrameEncoding e, const std::string& extra)
+		{
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.retryRefusedCapture = true;
+			still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			return Run(e, "standard", 3.5, true, extra, false, &still);
+		}
+
+		// The spec's codes as an r210 / R10b / R10l / BGRA picture at the harness size, by the format definitions.
+		// Top half: neutral bands (all channels the band's code); bottom half: the codes rotated across the channels.
+		static std::vector<BYTE> Ina2CodePicture(VideoFrameEncoding e)
+		{
+			static const int codes[9] = { 0, 1, 63, 64, 512, 940, 960, 961, 1023 };
+			const int width = g_harnessWidth, height = g_harnessHeight;
+			VideoStateComPtr state = new VideoState();
+			state->valid = true;
+			state->displayMode = std::make_shared<DisplayMode>(width, height, false, 24000, 1001);
+			state->videoFrameEncoding = e;
+			const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
+			std::vector<BYTE> frame(static_cast<size_t>(state->BytesPerFrame()), 0);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					const int band = x * 9 / width;
+					const bool top = y < height / 2;
+					const uint32_t r = codes[band];
+					const uint32_t g = top ? r : codes[(band + 3) % 9], b = top ? r : codes[(band + 6) % 9];
+					BYTE* p = frame.data() + static_cast<size_t>(y) * rowBytes + 4 * static_cast<size_t>(x);
+					if (e == VideoFrameEncoding::BGRA_8BIT)
+					{
+						p[0] = static_cast<BYTE>(b >> 2);
+						p[1] = static_cast<BYTE>(g >> 2);
+						p[2] = static_cast<BYTE>(r >> 2);
+						p[3] = 255;
+						continue;
+					}
+					const uint32_t w = e == VideoFrameEncoding::R210 ? (r << 20) | (g << 10) | b : (r << 22) | (g << 12) | (b << 2);
+					const bool big = e != VideoFrameEncoding::R10l;
+					for (int k = 0; k < 4; ++k)
+						p[k] = static_cast<BYTE>(w >> (big ? 24 - 8 * k : 8 * k));
+				}
+			return frame;
+		}
+
+		// The largest absolute code difference of two captures; -1 when they are empty or differ in size.
+		static int Ina2MaxCodeDiff(const std::vector<int>& a, const std::vector<int>& b)
+		{
+			if (a.empty() || a.size() != b.size())
+				return -1;
+			int most = 0;
+			for (size_t i = 0; i < a.size(); ++i)
+				most = (std::max)(most, std::abs(a[i] - b[i]));
+			return most;
+		}
+
+		static int Ina2CountLogged(const RunResult& r, const std::string& text)
+		{
+			int n = 0;
+			for (const std::string& line : r.log)
+				n += line.find(text) != std::string::npos ? 1 : 0;
+			return n;
+		}
+
+		// A string field of the capture's JSON sidecar ("" when missing).
+		static std::string Ina2SidecarField(const RunResult& r, const std::string& field)
+		{
+			if (r.captureMetadata.empty())
+				return std::string();
+			std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			const std::string key = "\"" + field + "\": \"";
+			const size_t k = text.find(key);
+			if (k == std::string::npos)
+				return std::string();
+			const size_t end = text.find('"', k + key.size());
+			return end == std::string::npos ? std::string() : text.substr(k + key.size(), end - k - key.size());
 		}
 	};
 }
