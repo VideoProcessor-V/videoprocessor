@@ -746,7 +746,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // A cadence repeat shows the previous picture again: the sigma-delta skips its motion search (zero motion; owner 2026-10-13 efficiency).
     for (const pl_hook* hook : h.frameHooks)
         CustomHookChain::SetHookParameter(hook, "static_refresh", cadenceRepeat ? 1.0 : 0.0);
-    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.shaderSelection.requested, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
+    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.shaderSelection.requested,
+    	h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
     	h.entrance.PostScalingFactorY());
     // Stage 8-2 / 8b (scaling.output): the adaptive blend's measure and blend hooks, its bitrate weighting,
     // residual motion and grain field (VP-V/modules/scaling/output/AdaptiveDownscaleStage.h; WP-13).

@@ -98,7 +98,8 @@ namespace CameraLink
 		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
 		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period (or was still busy)
-		std::atomic<uint64_t> sizeObjFloorRefineSkipped{ 0 };   // size-choice splits whose exclusive object set was too small: the object layer kept its unfloored refine
+		// size-choice splits whose exclusive object set was too small: the object layer kept its unfloored refine
+		std::atomic<uint64_t> sizeObjFloorRefineSkipped{ 0 };
 		std::atomic<uint64_t> photoGpuBusy{ 0 };       // R-H2: of those, pairs skipped with no submission: the previous GPU job was still running
 		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
 		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
@@ -276,7 +277,12 @@ namespace CameraLink
 	inline std::string StatusLine(const FitCounters& c)
 	{
 		char b[1500];
-		std::snprintf(b, sizeof(b), "camera fit: %llu fitted, %llu published, %llu late, %llu not used, %llu slip, %llu timing unknown, %llu queue full, %llu readback dropped, %llu stale lane (refused after a graph rebuild), %llu lane rebinds, %llu fit field too big for its product (no labels for those frames; last need %llu B, slot %llu B), %llu fit field encode failed, %llu fit field without storage, %llu fit field claim refused, %llu fits without a field, %llu refused after stop, %llu epoch resets (numbering restarted: ahead marks and render position reset)"
+		std::snprintf(b, sizeof(b), "camera fit: %llu fitted, %llu published, %llu late, %llu not used, %llu slip, %llu timing unknown, "
+			"%llu queue full, %llu readback dropped, %llu stale lane (refused after a graph rebuild), %llu lane rebinds, "
+			"%llu fit field too big for its product (no labels for those frames; last need %llu B, slot %llu B), "
+			"%llu fit field encode failed, %llu fit field without storage, %llu fit field claim refused, "
+			"%llu fits without a field, %llu refused after stop, "
+			"%llu epoch resets (numbering restarted: ahead marks and render position reset)"
 			", %llu P7 block section too big for its slot (no labels, no guide for those frames; last need %llu B, slot %llu B)",
 			(unsigned long long)c.fitted.load(), (unsigned long long)c.published.load(), (unsigned long long)c.late.load(),
 			(unsigned long long)c.unusable.load(), (unsigned long long)c.notFittedSlip.load(),

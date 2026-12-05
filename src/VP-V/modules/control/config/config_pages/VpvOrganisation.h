@@ -246,7 +246,8 @@ namespace Vpv
 			{ "colour", "sdr_tuning", "SDR tone shape: values", "Where the highlight knee starts and how strong it is. Used only while SDR tone shape is on.", true, false, {
 				{ K::Section, "sdrHighlights" } },
 				{ L::Feature, "SDR tone shape", "sdr_tone_shape", nullptr, "off", "off" } },
-			{ "colour", "room_tuning", "Room light: values", "How the room light sensor reading becomes a screen veil and how fast it is followed. Read by CAM16 appearance and by the LED shadow cap (black protection: protect shadows from LED dimming).", true, false, {
+			{ "colour", "room_tuning", "Room light: values", "How the room light sensor reading becomes a screen veil and how fast it is followed. "
+				"Read by CAM16 appearance and by the LED shadow cap (black protection: protect shadows from LED dimming).", true, false, {
 				{ K::Row, "ambient_screen_reflect" }, { K::Row, "ambient_max_black_nits" },
 				{ K::Row, "ambient_tau_up_s" }, { K::Row, "ambient_tau_down_s" } } },
 			{ "colour", "appearance_tuning", "Room and appearance: tuning", "Measurement and reference-mode options for CAM16 appearance. Used only while CAM16 Appearance is on.", true, false, {
