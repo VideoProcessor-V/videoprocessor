@@ -108,6 +108,7 @@
     "appearance_screen_white_measured": "off",
     "occlusion_mask": "off",
     "optical_flow_on_demand": "auto",
+    "motion_estimate_ahead_spare": "auto",
     "source_resolution_frame_bound": "on",
     "temporal_detail": "off",
     "td_limit_kappa": "1.0",
@@ -338,6 +339,16 @@
         {
           "key": "optical_flow_on_demand",
           "label": "Optical flow on demand (when look-ahead misses)",
+          "values": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "slot": "motion.estimation"
+        },
+        {
+          "key": "motion_estimate_ahead_spare",
+          "label": "Motion estimate ahead in the slot",
           "values": [
             "auto",
             "on",
