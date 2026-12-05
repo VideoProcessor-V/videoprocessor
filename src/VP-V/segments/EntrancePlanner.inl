@@ -27,6 +27,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	double nominalSourceRateHz,
 	const VideoState& state)
 {
+	NoteTemporalDetailHost(renderImage, sourceSequence);   // FP4: temporal-detail read path (returns at once while off / Original)
 	// fx/dv-frame-quiet (refs/121): VP issues no native D3D11 work inside libplacebo's frame. Arm here (VP pathways only); the R12 AfterPresent
 	// seam ends the frame (the monitor's tile pass + copy, the hooks' deferred copies, one flush only if that work ran).
 	FrameQuiet::Deferred& frameQuiet = FrameQuiet::Deferred::ForThisThread();

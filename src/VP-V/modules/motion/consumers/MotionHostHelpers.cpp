@@ -63,6 +63,7 @@ namespace Vpv
 			want(C::EntranceSegment, h.entranceOnce);
 			want(C::SourceMonitorPan, h.activeSettings.sourceResolution == "auto");
 			want(C::MotionIntent, h.motionIntentActive);
+			want(C::TemporalDetail, h.temporalDetailActive);
 			return in;
 		}
 

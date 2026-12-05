@@ -40,6 +40,7 @@
 #include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <VP-V/core/vprenderer/FeatureTextureIdle.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 #include <VP-V/core/vprenderer/FileFrameClock.h>
 #include <VP-V/core/vprenderer/FileFrameSlotGate.h>
 #include <VP-V/core/vprenderer/GpuSpanTimers.h>
@@ -830,6 +831,9 @@ struct VpvHostAccess::ImplState
 	// P6-IDLE: the repair stack's textures, released after the feature has been off/idle (efficiencyFixes).
 	FeatureTextureIdle::Releaser debanderIdle, detailPulseIdle, textureRestoreIdle;
 	void NoteRepairTextureIdle(pl_gpu gpu);
+	// FP4: the temporal-detail read path (demand, shared-product reads, status). Off / Original: the first statement of OnFrame returns.
+	TdV2::TdHostConnection tdHost;
+	void NoteTemporalDetailHost(const pl_frame& renderImage, uint64_t sourceSequence);
 	FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
 	FallbackCatalog::LookAheadFailures sourceAheadFailures =
 		FallbackCatalog::SourceResolutionWorker();
