@@ -37,6 +37,10 @@ namespace Vpv
 	{
 		namespace
 		{
+			// M6 / M-02: whether the skeleton lane declares P8 (the camera's diagnostics consumer) for the live camera. ONE constant
+			// for both the declaration (LiveCameraDemand) and the label fill's storage binding. False today (G-A4: P8 stays on the bridge).
+			constexpr bool kSkeletonDeclaresP8 = false;
+			inline bool SkeletonDeclaresP8() { return kSkeletonDeclaresP8; }   // a call (not a constant condition) at the use sites
 			constexpr uint64_t kEarlyRefreshFrames = 8;
 			constexpr uint64_t kRefreshEvery = 16;
 
@@ -314,6 +318,20 @@ namespace Vpv
 				Teardown(st, false);
 		}
 
+		P8StorageBinding BindP8Storage(bool skeletonDeclaresP8, Skeleton::IExternalDemand* demand, const void* host,
+			VpSkeleton::LaneLeaseSource bridge)
+		{
+			P8StorageBinding b;
+			if (skeletonDeclaresP8 && demand != nullptr)
+			{
+				b.publishedOutside = true;
+				b.source = [demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP8CameraLabels); };
+			}
+			else
+				b.source = std::move(bridge);
+			return b;
+		}
+
 		std::string CameraExtension::LagBridgeText()
 		{
 			return "private lag bridge (P7 / P8 sealed at N+" + std::to_string(static_cast<int>(CameraLink::CameraLane::kSealLag)) +
@@ -548,8 +566,11 @@ namespace Vpv
 				if (demand)
 				{
 					std::vector<VpSkeleton::ConsumerDecl> consumers;
-					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(false), consumers);
-					demand->SetExternalDemand(host, &st, consumers, { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField });
+					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(SkeletonDeclaresP8()), consumers);
+					std::vector<VpSkeleton::ProductId> outside = { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField };
+					if (BindP8Storage(SkeletonDeclaresP8(), demand, host, VpSkeleton::LaneLeaseSource()).publishedOutside)
+						outside.push_back(VpSkeleton::kP8CameraLabels);   // M6: the label fill publishes P8 into the skeleton slot (bound below)
+					demand->SetExternalDemand(host, &st, consumers, outside);
 					st.demand = demand;
 					st.core->AttachOnTime([demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP7CameraFit); }, "skeleton lane");
 					fieldOnTime = [demand, host]() { return demand->LeaseFor(host, VpSkeleton::kCameraFitField); };
@@ -563,7 +584,11 @@ namespace Vpv
 				const CameraLink::LabelMode mode = CameraLink::ChooseLabelMode(st.cam.LabelsGpu(), false);
 				st.labelProducer.reset(new CameraLink::CameraLabelProducer(nullptr, st.gpu, mode, st.lane.LabelRing(), st.lane.LabelLive()));
 				// The fill holds the table through a lease (rebinds on a new generation), as it will hold the skeleton lane's after SK-W2.
-				st.labelFill.reset(new CameraLink::CameraLabelFill(st.lane.Source(VpSkeleton::kP8CameraLabels), *st.core->Link(), *st.labelProducer));
+				// M6 / M-02 (camera audit 2026-11-28): the fill's P8 storage follows the ONE declaration constant. While the skeleton does not
+				// declare P8 (kSkeletonDeclaresP8 false: today) it is the lane bridge's table; the moment it does, the same constant binds the
+				// fill to the skeleton's P8 lease, so the two storage authorities can never disagree.
+				VpSkeleton::LaneLeaseSource p8Source = BindP8Storage(SkeletonDeclaresP8(), st.demand, host, st.lane.Source(VpSkeleton::kP8CameraLabels)).source;
+				st.labelFill.reset(new CameraLink::CameraLabelFill(p8Source, *st.core->Link(), *st.labelProducer));
 				st.labelFill->SetFieldSource(st.lane.Source(VpSkeleton::kCameraFitField));   // the field product's storage: P8's only field read
 				st.lane.SetLabelFill(st.labelFill.get());
 				CameraLink::CameraLabelFill* fill = st.labelFill.get();
@@ -896,6 +921,11 @@ namespace Vpv
 				settings.p7Wanted = fitWanted;
 				settings.aheadFit = aheadWanted;
 				settings.fit.cpuLabels = !cam.LabelsGpu();
+				// camera_fit_*: the fitter refinements, default off; shown on the status line while on.
+				const Vpv::Camera::FitSwitches fs = cam.Fit();
+				settings.fit.waterBlockExclude = fs.waterExclude;
+				settings.fit.dynTexture = fs.dynTexture;
+				settings.fit.staticCamera = fs.staticCamera;
 				st->core->OnSettings(settings);
 				if (st->adapter)
 				{

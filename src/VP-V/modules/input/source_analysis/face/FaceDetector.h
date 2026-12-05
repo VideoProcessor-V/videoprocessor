@@ -35,6 +35,11 @@ namespace FaceMask
 
 	constexpr const wchar_t* kModelFileName = L"face_detection_yunet_2026may.onnx";
 
+	// The two Open() failure texts that mean "the renderer's adapter is not usable YET" (LUID unknown, or not among the DXGI
+	// adapters). The producer retries only these at the next reconcile; the detector throws exactly these strings.
+	constexpr const char* kAdapterUnknownText = "render adapter unknown (no adapter LUID): the face detector waits for it";
+	constexpr const char* kAdapterNotFoundText = "render adapter not found among the DXGI adapters";
+
 	struct DetectorConfig {
 		std::wstring runtimeDir;   // holds onnxruntime.dll (+ DirectML.dll, onnxruntime_providers_shared.dll); empty = the exe's dir
 		std::wstring modelPath;    // empty = <the exe's dir>\face_detection_yunet_2026may.onnx (beside the subtitle model)

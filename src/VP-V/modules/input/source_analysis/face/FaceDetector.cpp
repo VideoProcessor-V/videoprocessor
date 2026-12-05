@@ -145,7 +145,7 @@ namespace FaceMask
 		// adapter is only ever used when it IS the render adapter (the LUID names it). deviceName = the adapter description.
 		void MakeRenderAdapterDevice()
 		{
-			if (cfg.adapterLuid == 0) throw std::runtime_error("render adapter unknown (no adapter LUID): the face detector waits for it");
+			if (cfg.adapterLuid == 0) throw std::runtime_error(kAdapterUnknownText);
 			D3d12CreateDeviceFn createDevice = nullptr;
 			DmlCreateDeviceFn dmlCreate = nullptr;
 			IDXGIFactory4* factory = OpenFactory(createDevice, dmlCreate);
@@ -155,7 +155,7 @@ namespace FaceMask
 			IDXGIAdapter1* adapter = nullptr;
 			const HRESULT hrA = factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter));
 			SafeRelease(factory);
-			if (FAILED(hrA) || !adapter) throw std::runtime_error("render adapter not found among the DXGI adapters");
+			if (FAILED(hrA) || !adapter) throw std::runtime_error(kAdapterNotFoundText);
 			DXGI_ADAPTER_DESC1 desc = {};
 			const HRESULT hrDesc = adapter->GetDesc1(&desc);
 			if (FAILED(hrDesc))

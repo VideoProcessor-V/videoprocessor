@@ -2398,6 +2398,9 @@ namespace Vpv
 				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Not yet wired in downstream modules (disabled).", true },
 				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
 				{ "camera_use_drive", "Use in Dynamic Drive (pan damping)", "Key camera_use_drive. Enables P7 camera pan-energy damping in LED Dynamic Drive (default off).", false },
+				{ "camera_fit_water_exclude", "Fit: leave out water blocks", "Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Default off.", false },
+				{ "camera_fit_dyn_texture", "Fit: dynamic-texture veto", "Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera. Default off.", false },
+				{ "camera_fit_static_camera", "Fit: static-camera hypothesis", "Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit. Default off.", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),
