@@ -34,6 +34,7 @@
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakPreflight.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
 
@@ -1394,8 +1395,9 @@ namespace VideoProcessorTest
 			const std::string binDir = BinaryFolder();
 			const ScopedEnvVar envShaderDir("VP_TEST_SHADER_DIR",
 				(!binDir.empty() && (binDir.back() == '\\' || binDir.back() == '/')) ? binDir.substr(0, binDir.size() - 1) : binDir);
+			// P-BILL A4: captures go to <test host dir>\screenshots (Bill's folder); shotsFolder holds the configs only.
+			SoakPreflight::RequireWritableTesthostScreenshots("VirtualHdmiLivingRoomChaos500FrameSoak");
 			const TempFolderScope shotsFolder("vp-virtual-hdmi-soak-shots");
-			const ScopedEnvVar envShots("VP_TEST_SCREENSHOT_DIR", shotsFolder.Path());
 
 			const std::string cacheDir = BinaryFolder() + "vp-harness-shader-cache";
 			CreateDirectoryA(cacheDir.c_str(), nullptr);
@@ -2297,8 +2299,9 @@ namespace VideoProcessorTest
 			const std::string binDir = BinaryFolder();
 			const ScopedEnvVar envShaderDir("VP_TEST_SHADER_DIR",
 				(!binDir.empty() && (binDir.back() == '\\' || binDir.back() == '/')) ? binDir.substr(0, binDir.size() - 1) : binDir);
+			// P-BILL A4: captures go to <test host dir>\screenshots (Bill's folder); shotsFolder holds the configs only.
+			SoakPreflight::RequireWritableTesthostScreenshots("VirtualHdmiPhase6ToggleStarvationAndSweepSoak");
 			const TempFolderScope shotsFolder("vp-virtual-hdmi-phase6-shots");
-			const ScopedEnvVar envShots("VP_TEST_SCREENSHOT_DIR", shotsFolder.Path());
 			const std::string cacheDir = BinaryFolder() + "vp-harness-shader-cache";
 			CreateDirectoryA(cacheDir.c_str(), nullptr);
 			CreateDirectoryA((cacheDir + "\\vprenderer").c_str(), nullptr);

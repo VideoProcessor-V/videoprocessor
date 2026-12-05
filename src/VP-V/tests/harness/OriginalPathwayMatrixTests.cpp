@@ -248,7 +248,6 @@ namespace
 	// All harness env vars saved and restored by MatrixEnvScope (includes caller-owned
 	// VP_TEST_ADAPTER / VP_TEST_ENTRANCE_ONCE so every test method restores caller state).
 	const wchar_t* const kMatrixSavedEnvVars[] = {
-		L"VP_TEST_SCREENSHOT_DIR",
 		L"VP_TEST_ADAPTER",
 		L"VP_TEST_ENTRANCE_ONCE",
 		L"VP_TEST_SHADER_DIR",
@@ -259,7 +258,6 @@ namespace
 	// Strictly test-owned env vars cleared by TEST_METHOD_CLEANUP (never wipes caller-owned
 	// VP_TEST_ADAPTER or VP_TEST_ENTRANCE_ONCE between test methods).
 	const wchar_t* const kMatrixTestOwnedEnvVars[] = {
-		L"VP_TEST_SCREENSHOT_DIR",
 		L"VP_TEST_SHADER_DIR",
 		L"VP_TEST_SHADER_CACHE_DIR",
 		L"VP_TEST_HARNESS_BETA"
@@ -329,41 +327,6 @@ namespace
 		}
 		RemoveDirectoryW(folder.c_str());
 	}
-
-	struct ScratchCaptureFolder
-	{
-		explicit ScratchCaptureFolder(const wchar_t* name)
-		{
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			path = std::wstring(tempPath) + name;
-			CreateDirectoryW(path.c_str(), nullptr);
-			Clear();
-			SetBothEnvW(L"VP_TEST_SCREENSHOT_DIR", &path);
-		}
-		ScratchCaptureFolder(const ScratchCaptureFolder&) = delete;
-		ScratchCaptureFolder& operator=(const ScratchCaptureFolder&) = delete;
-		~ScratchCaptureFolder()
-		{
-			SetBothEnvW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
-			Clear();
-			RemoveDirectoryW(path.c_str());
-		}
-		void Clear() const
-		{
-			WIN32_FIND_DATAW data{};
-			const HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
-			if (find == INVALID_HANDLE_VALUE)
-				return;
-			do
-			{
-				if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-					DeleteFileW((path + L"\\" + data.cFileName).c_str());
-			} while (FindNextFileW(find, &data));
-			FindClose(find);
-		}
-		std::wstring path;
-	};
 
 	// Negative Control B (Blueprint Section 12.1): Test-only RAII perturbation guard (zero Bill-file edits).
 	// Stages an explicit 1-LSB (1/1023) R-channel perturbation mpv GLSL hook in
@@ -1748,7 +1711,6 @@ namespace Tests
 				return false;
 			};
 
-			const ScratchCaptureFolder shots(L"vp-original-matrix-vs-bill");
 			const std::string origAdapterEnv = MatrixEnvText("VP_TEST_ADAPTER");
 			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
 			// DIV-ORIG-01: Bill's renderer has no VP_TEST_ADAPTER selector, so clear VP_TEST_ADAPTER
@@ -2038,7 +2000,6 @@ namespace Tests
 				billDll))
 				return;
 
-			const ScratchCaptureFolder shots(L"vp-original-extended-vs-bill");
 			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
 			SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 
@@ -2393,7 +2354,6 @@ namespace Tests
 				baselineDll))
 				return;
 
-			const ScratchCaptureFolder shots(L"vp-baseline-matrix");
 			const std::string wantAdapter = MatrixEnvText("VP_TEST_ADAPTER");
 			const bool extractionMode = MatrixEnvText("VP_TEST_BASELINE_CONFIGS") == "extraction";
 

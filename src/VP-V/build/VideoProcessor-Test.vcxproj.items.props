@@ -899,6 +899,7 @@
     <ClCompile Include="..\VP-V\tests\OriginalPathwayV211KeysTests.cpp" />
     <ClCompile Include="..\VP-V\tests\PluginGuardTests.cpp" />
     <ClCompile Include="..\VP-V\tests\BillLinesInPlaceTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\SoakPreflightTests.cpp" />
     <ClCompile Include="..\VP-V\tests\QueryNoCacheTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1862,6 +1863,7 @@
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelBlocksGolden.generated.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakCommon.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariants.h" />
+    <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakPreflight.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTypes.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.h" />

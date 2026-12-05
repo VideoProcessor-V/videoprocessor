@@ -67,7 +67,6 @@ namespace
 		std::unique_ptr<ScopedEnvVar> envComputeOnce;
 		std::unique_ptr<ScopedEnvVar> envShaderDir;
 		std::unique_ptr<TempFolderScope> shotsFolder;
-		std::unique_ptr<ScopedEnvVar> envShots;
 		std::unique_ptr<ScopedEnvVar> envCache;
 		std::string cfgPath;
 		std::string cacheDir;
@@ -100,8 +99,9 @@ namespace
 				envShaderDir.reset(new ScopedEnvVar("VP_TEST_SHADER_DIR", shaderRoot));
 			}
 
+			// P-BILL A4: captures go to <test host dir>\screenshots (Bill's folder); shotsFolder holds the configs only.
+			RequireWritableTesthostScreenshots(testName);
 			shotsFolder.reset(new TempFolderScope(shotsPrefix));
-			envShots.reset(new ScopedEnvVar("VP_TEST_SCREENSHOT_DIR", shotsFolder->Path()));
 
 			if (SoakEnv("VP_SOAK_CUSTOM_DLL").empty())
 			{
