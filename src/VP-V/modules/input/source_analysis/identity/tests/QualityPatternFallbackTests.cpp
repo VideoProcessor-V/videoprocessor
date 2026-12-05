@@ -5,7 +5,9 @@
 //   F1  the detector counts every record it emits with fewer frames ahead than its lead (DetectorCounters::leadReduced) at the
 //       flushes that reduce it (stream end, causal flush); a full-lead run and a causal (lead 0) detector count none.
 //   F2  QualityPatternProducer::Fallbacks() engages "frame_pattern_lead_reduced" for a P15 node with a short lead and for a reduced
-//       flush at full lead (a gap), and releases it once kReductionWindowJobs jobs ran without a reduction; full lead: released.
+//       flush at full lead (a gap), and releases it once the node's history window (Node::history, QualityPatternHistoryFrames of the
+//       source period) ran without a reduction; full lead: released. A graph lead above kMaxLeadFrames is counted (leadClamped) but
+//       is not a reduction below need: released.
 //   F3  the id is a catalog id with its own plain sentence (the checker's required test reference).
 // RED on 0db64e0f9: no DetectorCounters::leadReduced, no QualityPatternProducer::Fallbacks(), no FallbackCatalog::FramePatternLeadReduced
 // and no "frame_pattern_lead_reduced" id (the reduction reached only the provisional record bits and a StatusLine Ctrl+I never shows).
@@ -18,6 +20,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/ProductGraph.h>
+#include <VP-V/core/Products.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/FrameRoleDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
@@ -43,6 +46,8 @@ namespace Tests
 		using VpUnit::CodingEvidence::SummaryRegistry;
 
 		const char* const kLeadReducedId = "frame_pattern_lead_reduced";
+		// The rig's source: 23.976 fps film; the P15 node's history (the report window) is derived from it as the graph derives it.
+		constexpr double kFilmPeriodMs = 1001.0 / 24.0;
 
 		// A 1-peak-in-4 saw-tooth frame (peak score 0.95, others 0.55): ordinary finite evidence, never a copy, never a cut.
 		FrameRoleEvidence SawEvidence(uint64_t seq)
@@ -100,6 +105,7 @@ namespace Tests
 				node.id = id;
 				node.lead = lead;
 				node.orderedChain = true;
+				node.history = VpSkeleton::QualityPatternHistoryFrames(kFilmPeriodMs);
 			}
 			~ProducerRig()
 			{
@@ -226,7 +232,7 @@ namespace Tests
 		}
 
 		// F2: at the full lead a gap is a chain start: the detector flushes the frames it held below the lead (detector leadReduced) and the
-		// entry engages. It stays while the reduction is within the last kReductionWindowJobs jobs and releases at that bound (the bound's
+		// entry engages. It stays while the reduction is within the node's history window (jobs) and releases at that bound (the bound's
 		// edge is the negative control).
 		TEST_METHOD(AReducedFlushAtFullLeadEngagesThenReleasesAfterTheWindow)
 		{
@@ -243,7 +249,8 @@ namespace Tests
 			Assert::IsTrue(rig.producer.Detector().Counters().leadReduced > 0u, L"fixture: the gap flushed held frames below the lead");
 			Assert::IsTrue(Engaged(rig.producer.Fallbacks(), kLeadReducedId), L"a reduced flush is shown");
 
-			const uint64_t window = QualityPatternProducer::kReductionWindowJobs;
+			const uint64_t window = rig.node.history;
+			Assert::IsTrue(window > 1u, L"fixture: a derived window of more than one job");
 			const uint64_t reducedAtGap = rig.producer.Detector().Counters().leadReduced;
 			for (uint64_t k = 1; k < window; ++k)
 				rig.Run(s++, false);
@@ -261,6 +268,28 @@ namespace Tests
 			for (uint64_t s = 10; s < 10 + FrameRoleDetector::kMaxWindowFrames; ++s)
 				rig.Run(s, s == 10);
 			Assert::IsFalse(Engaged(rig.producer.Fallbacks(), kLeadReducedId));
+		}
+
+		// F2: a graph lead above the detector maximum is clamped to kMaxLeadFrames: every job is counted in leadClamped, the records have
+		// the full lead and the entry stays released (no reduction below need). Negative control: the counter is 0 at a lead of exactly
+		// kMaxLeadFrames.
+		TEST_METHOD(AClampedGraphLeadIsCountedButNotEngaged)
+		{
+			for (uint8_t lead : { FrameRoleDetector::kMaxLeadFrames, uint8_t(FrameRoleDetector::kMaxLeadFrames + 1u) })
+			{
+				static const int hostTag = 0;
+				ProducerRig rig(&hostTag, VpSkeleton::kQualityPattern, lead);
+				const uint64_t jobs = FrameRoleDetector::kMaxWindowFrames;
+				for (uint64_t s = 10; s < 10 + jobs; ++s)
+				{
+					const Record r = rig.Run(s, s == 10);
+					Assert::AreEqual(FrameRoleDetector::kMaxLeadFrames, r.leadUsed, L"fixture: the detector runs its full lead");
+				}
+				const uint64_t expectClamped = lead > FrameRoleDetector::kMaxLeadFrames ? jobs : 0u;
+				Assert::AreEqual(expectClamped, rig.producer.Counters().leadClamped.load(), L"each clamped job is counted");
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().leadShort.load());
+				Assert::IsFalse(Engaged(rig.producer.Fallbacks(), kLeadReducedId), L"a clamp is not a reduction below need");
+			}
 		}
 
 		// F3: the id is in the catalog with its own plain sentence; the builder engages it with a reason only when records were reduced.
