@@ -1032,6 +1032,7 @@ namespace Gpu
 		pl_tex outTdMapsTex_ = nullptr;
 		pl_tex outDiagFlagsTex_ = nullptr;
 		pl_tex outGuardCellTex_ = nullptr;
+		pl_tex guardDilTex_ = nullptr; // P-TD C7: R32F cells, 3x3-dilated guard add-back fractions read by Pass 4B
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex outLumaCellWeightsTex_ = nullptr;
 		pl_tex outLumaCellDiagCTex_ = nullptr;
@@ -1207,6 +1208,7 @@ namespace Gpu
 			std::array<std::string, 8> lmHdr;
 			std::array<std::string, 8> p4Hdr;
 			std::string sgHdr;
+			std::string dilGuardHdr; // P-TD C7: td_v2_p4c_dilate_guard header
 			std::string dpbKalmanHdr;
 			std::string dpbInitPrecHdr;
 			std::string csumHdr;

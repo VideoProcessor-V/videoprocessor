@@ -309,6 +309,7 @@ namespace TdV2
 			bool violated = false;
 			double addBackFraction = 0.0; // fraction of (inFine - outFine) to add back in [0, 1]
 			bool unreachable = false;     // P-TD C6: required energy exceeds the input fine energy (f = 1, counted, visible)
+			bool nonFinite = false;       // P-TD C7: f came from the non-finite branch (excluded as a dilation source)
 		};
 
 		// P-TD C6 (spec C6; owner 12-05): add-back law in the variance domain. The applied operand is
@@ -333,6 +334,7 @@ namespace TdV2
 					standIns->Engage(StandInKind::NonFiniteClosure, "TdGuardPort non-finite variance");
 				d.violated = true;
 				d.addBackFraction = 1.0;
+				d.nonFinite = true;
 				return d;
 			}
 			if (targetVar <= kVarianceFloor)

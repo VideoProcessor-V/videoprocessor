@@ -4329,6 +4329,7 @@ namespace TdV2
 			const int guardPadX = (cSubX > 1) ? (static_cast<int>(std::ceil(std::fabs(static_cast<double>(in.siting.shiftX)) / static_cast<double>(cSubX))) + 1) : 0;
 			const int guardPadY = (cSubY > 1) ? (static_cast<int>(std::ceil(std::fabs(static_cast<double>(in.siting.shiftY)) / static_cast<double>(cSubY))) + 1) : 0;
 			std::vector<double> cellAddBackFrac(numCells, 0.0);
+			std::vector<uint8_t> guardNonFiniteSource(numCells, 0u); // P-TD C7: cells whose f came from non-finite statistics
 			bool anyGuardViolated = false;
 			for (int cy = 0; cy < res.cellsH; ++cy)
 			{
@@ -4414,12 +4415,14 @@ namespace TdV2
 							++res.guardViolationCells;
 						}
 						cellAddBackFrac[cIdx] = gDec.addBackFraction;
+						guardNonFiniteSource[cIdx] = gDec.nonFinite ? 1u : 0u;
 						anyGuardViolated = true;
 					}
 				}
 			}
 			if (anyGuardViolated)
 			{
+				const std::vector<double> cellAddBackDil = DilateCellFractions3x3(cellAddBackFrac, guardNonFiniteSource, res.cellsW, res.cellsH);
 				// Fable L-3 / CHR-MEDIUM-1: Bilinearly interpolate Layer-4 add-back across cell centres when enableSmoothLayer4Guard == true!
 				for (int y = codedActive.y0; y < codedActive.y1; ++y)
 				{
@@ -4434,7 +4437,7 @@ namespace TdV2
 						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard
-							? SpatialBilinearWeight(cellAddBackFrac.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
+							? SpatialBilinearWeight(cellAddBackDil.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
 							: cellAddBackFrac[cIdx];
 						if (frac > 0.0)
 						{

@@ -156,6 +156,7 @@ namespace Shaders
 	// ---- PASS 4B (Fable L-3 / OPT-2): Zero-Blur Spatially Bilinear Layer-4 Grain-Guard Apply ----
 	extern const char* const kPass4SmoothGuardHeader;
 	extern const char* const kPass4SmoothGuardApply;
+	extern const char* const kPass4DilateGuard; // P-TD C7: 3x3 dilation of guard fractions -> guard_dil
 
 	// ---- PASS 4-LM (Pass 4 / Owner Option 4 realTimeLmOnly): Ultra-Light Apply Without Layer-4 G_fine Blur ----
 	extern const char* const kPass4ApplyLmOnlyHeader;

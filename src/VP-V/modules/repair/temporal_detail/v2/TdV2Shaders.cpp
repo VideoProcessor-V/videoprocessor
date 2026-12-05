@@ -7566,7 +7566,7 @@ if (tid < 9)
     int dy = (tid / 3) - 1;
     int ncx = clamp(wgCx + dx, 0, TD_CW - 1);
     int ncy = clamp(wgCy + dy, 0, TD_CH - 1);
-    td_sg_gc[tid] = max(0.0, texelFetch(guard_cell, ivec2(ncx, ncy), 0).x);
+    td_sg_gc[tid] = max(0.0, texelFetch(guard_dil, ivec2(ncx, ncy), 0).x);
 }
 if (tid == 0)
 {
@@ -7628,10 +7628,10 @@ float f10 = td_sg_gc[(y0 - wgCy + 1) * 3 + (x1 - wgCx + 1)];
 float f01 = td_sg_gc[(y1 - wgCy + 1) * 3 + (x0 - wgCx + 1)];
 float f11 = td_sg_gc[(y1 - wgCy + 1) * 3 + (x1 - wgCx + 1)];
 #else
-float f00 = max(0.0, texelFetch(guard_cell, ivec2(x0, y0), 0).x);
-float f10 = max(0.0, texelFetch(guard_cell, ivec2(x1, y0), 0).x);
-float f01 = max(0.0, texelFetch(guard_cell, ivec2(x0, y1), 0).x);
-float f11 = max(0.0, texelFetch(guard_cell, ivec2(x1, y1), 0).x);
+float f00 = max(0.0, texelFetch(guard_dil, ivec2(x0, y0), 0).x);
+float f10 = max(0.0, texelFetch(guard_dil, ivec2(x1, y0), 0).x);
+float f01 = max(0.0, texelFetch(guard_dil, ivec2(x0, y1), 0).x);
+float f11 = max(0.0, texelFetch(guard_dil, ivec2(x1, y1), 0).x);
 #endif
 float top = f00 + (f10 - f00) * tx;
 float bot = f01 + (f11 - f01) * tx;
@@ -7640,6 +7640,28 @@ float frac = top + (bot - top) * ty;
 if (frac > 0.0)
     curOut += frac * cf.y;
 imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
+)GLSL";
+
+	// ---- PASS 4C (P-TD C7; owner 12-05): 3x3 max-dilation of the guard add-back fractions, one thread per cell ----
+	// Dispatch: GroupsFor(TD_CW, 8) x GroupsFor(TD_CH, 8), group 8x8, no LDS. Mirrors DilateCellFractions3x3: sources are
+	// violated cells (flag 1) whose fraction is finite and did not come from non-finite statistics (flag 32).
+	extern const char* const kPass4DilateGuard = R"GLSL(
+ivec2 c = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(gl_LocalInvocationID.xy);
+if (c.x >= TD_CW || c.y >= TD_CH)
+    return;
+float m = 0.0;
+for (int dy = -1; dy <= 1; ++dy)
+{
+    for (int dx = -1; dx <= 1; ++dx)
+    {
+        ivec2 n = clamp(c + ivec2(dx, dy), ivec2(0), ivec2(TD_CW - 1, TD_CH - 1));
+        vec4 g = texelFetch(guard_cell, n, 0);
+        int fl = int(round(g.y));
+        if ((fl & 1) != 0 && (fl & 32) == 0 && !td_is_bad(g.x))
+            m = max(m, max(0.0, g.x));
+    }
+}
+imageStore(guard_dil, c, vec4(m, 0.0, 0.0, 0.0));
 )GLSL";
 
 	// ---- PASS 4-LM (Pass 4 / Owner Option 4 realTimeLmOnly): Ultra-Light Apply Without Layer-4 G_fine Blur ----

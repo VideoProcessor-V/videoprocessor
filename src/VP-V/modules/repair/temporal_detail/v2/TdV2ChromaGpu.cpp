@@ -4290,18 +4290,10 @@ if (!cellSkipFineGuard)
     float tx = clamp(gx - float(x0), 0.0, 1.0);
     float ty = clamp(gy - float(y0), 0.0, 1.0);
 
-    vec4 g00 = texelFetch(guard_cell, ivec2(x0, y0), 0);
-    vec4 g10 = texelFetch(guard_cell, ivec2(x1, y0), 0);
-    vec4 g01 = texelFetch(guard_cell, ivec2(x0, y1), 0);
-    vec4 g11 = texelFetch(guard_cell, ivec2(x1, y1), 0);
-    vec2 ab00 = vec2(((int(round(g00.y)) & 1) != 0) ? max(0.0, g00.x) : 0.0,
-                     ((int(round(g00.w)) & 1) != 0) ? max(0.0, g00.z) : 0.0);
-    vec2 ab10 = vec2(((int(round(g10.y)) & 1) != 0) ? max(0.0, g10.x) : 0.0,
-                     ((int(round(g10.w)) & 1) != 0) ? max(0.0, g10.z) : 0.0);
-    vec2 ab01 = vec2(((int(round(g01.y)) & 1) != 0) ? max(0.0, g01.x) : 0.0,
-                     ((int(round(g01.w)) & 1) != 0) ? max(0.0, g01.z) : 0.0);
-    vec2 ab11 = vec2(((int(round(g11.y)) & 1) != 0) ? max(0.0, g11.x) : 0.0,
-                     ((int(round(g11.w)) & 1) != 0) ? max(0.0, g11.z) : 0.0);
+    vec2 ab00 = texelFetch(guard_dil_uv, ivec2(x0, y0), 0).xy;
+    vec2 ab10 = texelFetch(guard_dil_uv, ivec2(x1, y0), 0).xy;
+    vec2 ab01 = texelFetch(guard_dil_uv, ivec2(x0, y1), 0).xy;
+    vec2 ab11 = texelFetch(guard_dil_uv, ivec2(x1, y1), 0).xy;
     vec2 topAb = ab00 + (ab10 - ab00) * tx;
     vec2 botAb = ab01 + (ab11 - ab01) * tx;
     vec2 addBack = topAb + (botAb - topAb) * ty;
@@ -4313,6 +4305,30 @@ if (!cellSkipFineGuard)
 }
 if (u_fade_keep < 1.0) outD *= u_fade_keep;
 imageStore(out_coded_delta, p, vec4(outD, 0.0, 0.0));
+)GLSL";
+
+		// ---- PASS C4C (P-TD C7): 3x3 max-dilation of per-channel add-back fractions (smooth guard only) ----
+		// Sources: violated (bit 1), finite, not from non-finite statistics (bit 32). One thread per cell, 8x8 groups.
+		extern const char* const kPassChromaDilateGuard = R"GLSL(
+ivec2 c = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(gl_LocalInvocationID.xy);
+if (c.x >= TD_CW || c.y >= TD_CH)
+    return;
+vec2 m = vec2(0.0);
+for (int dy = -1; dy <= 1; ++dy)
+{
+    for (int dx = -1; dx <= 1; ++dx)
+    {
+        ivec2 q = clamp(c + ivec2(dx, dy), ivec2(0), ivec2(TD_CW - 1, TD_CH - 1));
+        vec4 g = texelFetch(guard_cell, q, 0);
+        int fb = int(round(g.y));
+        int fr = int(round(g.w));
+        if ((fb & 1) != 0 && (fb & 32) == 0 && !td_is_bad(g.x))
+            m.x = max(m.x, max(0.0, g.x));
+        if ((fr & 1) != 0 && (fr & 32) == 0 && !td_is_bad(g.z))
+            m.y = max(m.y, max(0.0, g.z));
+    }
+}
+imageStore(guard_dil_uv, c, vec4(m, 0.0, 0.0));
 )GLSL";
 
 		// ---- PASS C4-LM-ONLY (Pass 4 SC-11 realTimeLmOnly): Ultra-light 0-LDS L+M apply skipping Layer-4 blur & smooth guard ----
@@ -5015,7 +5031,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilUvTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 			{
 				if (*t != nullptr)
@@ -5036,7 +5052,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilUvTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 			{
 				*t = nullptr;
@@ -5052,7 +5068,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			inRecUvTex_, inRecRgbTex_, inCleanUvTex_, inRefUvTex_, chromaAnchorUvTex_,
 			inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 			outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
-			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
+			outDiagFlagsTex_, outGuardCellTex_, guardDilUvTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
 			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_ })
 		{
 			total += VpSkeleton::TexBytesOf(t);
@@ -5122,6 +5138,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		}
 		if (cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry)
 			total += cPx * bRG32;                        // chromaAnchorUvTex_
+		total += cells * bRG32;                          // guardDilUvTex_ (P-TD C7, smooth guard)
 		if (includeDiagnosticReadback)
 			total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
 		else if (cfg.enableGpuCounterSummary)
@@ -7215,10 +7232,20 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 
 			if (smoothGuard)
 			{
+				if (!Detail::EnsureTex(gpu, guardDilUvTex_, cw, ch, fmtRG32, true, true, false, false))
+					return failVisible("td_v2_c4c guard dilation target alloc failed", StandInKind::GpuDispatchFailed);
+				pl_shader_desc d4c[2] = {
+					VpvGpu::Sampled("guard_cell", dstGuardCell),
+					VpvGpu::Storage("guard_dil_uv", guardDilUvTex_)
+				};
+				if (!runPass("td_v2_c4c_dilate_guard", getChromaGeomCoreHdr(),
+				             ChromaShaders::kPassChromaDilateGuard, d4c, 2, nullptr, 0,
+				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+					return failVisible("td_v2_c4c_dilate_guard dispatch failed", StandInKind::GpuDispatchFailed);
 				pl_shader_desc d4b[8] = {
 					VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
 					VpvGpu::Sampled("fine_diff", sc.warpedUv),
-					VpvGpu::Sampled("guard_cell", dstGuardCell),
+					VpvGpu::Sampled("guard_dil_uv", guardDilUvTex_),
 					VpvGpu::Sampled("cell_prior", cellPriorTex),
 					VpvGpu::Sampled("face_mask", c4FaceBind),
 					VpvGpu::Sampled("cell_own_grain", sc.ownGrain),

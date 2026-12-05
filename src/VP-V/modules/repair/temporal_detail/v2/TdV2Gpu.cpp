@@ -490,7 +490,7 @@ namespace Gpu
 				&inAnchorCompMvTex_, &inDirectP2pMvTex_,
 				&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 				&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
 				&outLumaCellDiagCTex_, &outLumaMotionGateTex_,
 				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2],
 				&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
@@ -521,7 +521,7 @@ namespace Gpu
 				&inAnchorCompMvTex_, &inDirectP2pMvTex_,
 				&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 				&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
 				&outLumaCellDiagCTex_, &outLumaMotionGateTex_,
 				&chromaCodedDeltaTex_, &chromaDelivUvTex_, &chromaDelivRgbTex_,
 				&chromaOutUvTex_, &chromaOutRgbTex_, &chromaOutDeltaTex_ })
@@ -667,6 +667,7 @@ namespace Gpu
 		total += 2u * cells * bRGBA32;          // outDiagFlagsTex_, inCellPriorTex_
 		total += 2u * cells * bRG32;            // outGuardCellTex_, outWarpDiagTex_
 		total += 1u * cells * bR32;             // inFaceMaskTex_
+		total += 1u * cells * bR32;             // guardDilTex_ (P-TD C7 dilated guard fractions)
 		if (includeFastObjectMask)
 			total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
 		total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
@@ -807,7 +808,7 @@ namespace Gpu
 			inAnchorCompMvTex_, inDirectP2pMvTex_,
 			inRegionFocusTex_, inRegionPriorsTex_, inEdgeMapTex_, cellRegionAuxTex_, cellRefBandEnergyTex_, bandRingFiniteTex_,
 			outYTex_, outCleanTex_, outDeltaTex_, outTdMapsTex_,
-			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, outLumaCellWeightsTex_,
+			outDiagFlagsTex_, outGuardCellTex_, guardDilTex_, outWarpDiagTex_, outLumaCellWeightsTex_,
 			outLumaCellDiagCTex_, outLumaMotionGateTex_,
 			ebPriorTex_, ebPriorRawTex_, ebScratchTex_, ebHistTex_[0], ebHistTex_[1], counterSummaryTex_[0], counterSummaryTex_[1],
 			prevRoleStatsTex_[0], prevRoleStatsTex_[1], prevRoleStatsTex_[2],
@@ -5467,11 +5468,29 @@ namespace Gpu
 
 		if (runSmoothGuard)
 		{
+			// P-TD C7: dilate the per-cell fractions 3x3 before the bilinear interpolation (owner 12-05).
+			if (!Detail::EnsureTex(gpu, guardDilTex_, cw, ch, fmtR32, true, true, false, false))
+			{
+				resetCarryIfActive();
+				return failCore("TdV2GpuEngine guardDilTex_ alloc failed", StandInKind::GpuDispatchFailed);
+			}
+			if (coreHeaderCache_.dilGuardHdr.empty())
+				coreHeaderCache_.dilGuardHdr = staticGeom + Shaders::kCoreHelpers;
+			pl_shader_desc ddl[2] = {
+				VpvGpu::Sampled("guard_cell", dstGuardCell),
+				VpvGpu::Storage("guard_dil", guardDilTex_)
+			};
+			if (!runPass("td_v2_p4c_dilate_guard", coreHeaderCache_.dilGuardHdr, Shaders::kPass4DilateGuard,
+			             ddl, 2, nullptr, 0, Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+			{
+				resetCarryIfActive();
+				return failCore("td_v2_p4c_dilate_guard dispatch failed", StandInKind::GpuDispatchFailed);
+			}
 			if (coreHeaderCache_.sgHdr.empty())
 				coreHeaderCache_.sgHdr = staticGeom + Shaders::kCoreHelpers + Shaders::kPass4SmoothGuardHeader;
 			pl_shader_desc dsg[5] = {
 				VpvGpu::Sampled("cand_fdiff", p4SmoothTex),
-				VpvGpu::Sampled("guard_cell", dstGuardCell),
+				VpvGpu::Sampled("guard_dil", guardDilTex_),
 				VpvGpu::Sampled("cell_focus", sc.cellFocus),
 				VpvGpu::Sampled("cell_diag_flags", dstDiagFlags),
 				VpvGpu::Storage("out_y", dstOutY)

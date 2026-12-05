@@ -4184,6 +4184,7 @@ namespace TdV2
 			: ThreeBandPlanes{};
 
 		std::vector<double> cellAddBackFrac(numCells, 0.0);
+		std::vector<uint8_t> guardNonFiniteSource(numCells, 0u); // P-TD C7: cells whose f came from non-finite statistics
 		for (int cy = 0; cy < res.cellsH; ++cy)
 		{
 			const int y0 = (std::max)(active.y0, cy * cellPx);
@@ -4296,6 +4297,7 @@ namespace TdV2
 				{
 					++res.guardViolationCells;
 					cellAddBackFrac[cIdx] = gDec.addBackFraction;
+					guardNonFiniteSource[cIdx] = gDec.nonFinite ? 1u : 0u;
 					if (!cfg_.enableSmoothLayer4Guard)
 					{
 						for (int y = y0; y < y1; ++y)
@@ -4316,6 +4318,7 @@ namespace TdV2
 		// while keeping Pass-1 face-masked cells strictly untouched and candClean 100% grain-free).
 		if (cfg_.enableSmoothLayer4Guard && res.guardViolationCells > 0)
 		{
+			const std::vector<double> cellAddBackDil = DilateCellFractions3x3(cellAddBackFrac, guardNonFiniteSource, res.cellsW, res.cellsH);
 			for (int y = active.y0; y < active.y1; ++y)
 			{
 				const int cy = (std::min)(res.cellsH - 1, y / cellPx);
@@ -4326,7 +4329,7 @@ namespace TdV2
 					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
 						continue;
 					const double frac = SpatialBilinearWeight(
-						cellAddBackFrac.data(), res.cellsW, res.cellsH,
+						cellAddBackDil.data(), res.cellsW, res.cellsH,
 						static_cast<double>(x), static_cast<double>(y), cellPx);
 					if (frac > 0.0)
 						candOut.at(x, y) += frac * (inFullBands.H.at(x, y) - outFullBands.H.at(x, y));

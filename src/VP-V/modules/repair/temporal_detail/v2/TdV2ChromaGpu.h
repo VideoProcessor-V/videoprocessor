@@ -122,6 +122,7 @@ namespace Gpu
 
 		// ---- PASS C4B (L-3 / CHR-MEDIUM-1): Bilinear Smooth Layer-4 Add-Back Apply on Coded Chroma Grid ----
 		extern const char* const kPassChromaSmoothGuard;
+		extern const char* const kPassChromaDilateGuard;
 
 		// ---- PASS C4-LM-ONLY (Pass 4 SC-11 realTimeLmOnly): Ultra-light 0-LDS L+M apply skipping Layer-4 blur & smooth guard ----
 		extern const char* const kPassChromaApplyLmOnly;
@@ -562,6 +563,7 @@ namespace Gpu
 		pl_tex outDelivDeltaTex_ = nullptr;
 		pl_tex outDiagFlagsTex_ = nullptr;
 		pl_tex outGuardCellTex_ = nullptr;
+		pl_tex guardDilUvTex_ = nullptr; // P-TD C7: 3x3 max-dilated per-channel add-back fractions (RG32F cell grid)
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex chCounterSummaryTex_ = nullptr;
 		pl_tex ebPriorTex_ = nullptr;

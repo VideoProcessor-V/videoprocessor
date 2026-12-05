@@ -752,6 +752,43 @@ namespace TdV2
 		return top + (bot - top) * ty;
 	}
 
+	// P-TD C7 (spec C7; owner 12-05): 3x3 max-dilation of the per-cell add-back fractions before the bilinear interpolation, so a
+	// violated cell's repair reaches the pixels between its centre and its neighbours' centres (cells with f = 0 no longer pull it
+	// to zero). Neighbourhood clamped at the grid edge; sources with excludeAsSource != 0 (non-finite statistics) or a non-finite
+	// fraction contribute 0. Output is >= 0.
+	inline std::vector<double> DilateCellFractions3x3(const std::vector<double>& frac,
+	                                                   const std::vector<uint8_t>& excludeAsSource, int cellsW, int cellsH)
+	{
+		std::vector<double> out;
+		if (cellsW <= 0 || cellsH <= 0)
+			return out;
+		const size_t n = static_cast<size_t>(cellsW) * static_cast<size_t>(cellsH);
+		out.assign(n, 0.0);
+		if (frac.size() < n)
+			return out;
+		for (int cy = 0; cy < cellsH; ++cy)
+		{
+			for (int cx = 0; cx < cellsW; ++cx)
+			{
+				double m = 0.0;
+				for (int dy = -1; dy <= 1; ++dy)
+				{
+					for (int dx = -1; dx <= 1; ++dx)
+					{
+						const int nx = (std::max)(0, (std::min)(cellsW - 1, cx + dx));
+						const int ny = (std::max)(0, (std::min)(cellsH - 1, cy + dy));
+						const size_t ni = static_cast<size_t>(ny) * cellsW + nx;
+						const bool excluded = ni < excludeAsSource.size() && excludeAsSource[ni] != 0u;
+						if (!excluded && std::isfinite(frac[ni]))
+							m = (std::max)(m, frac[ni]);
+					}
+				}
+				out[static_cast<size_t>(cy) * cellsW + cx] = m;
+			}
+		}
+		return out;
+	}
+
 	// ---- SOTA #2: Exact Parseval Fine-Band (H = I - G_fine) Bicubic Warp Variance Transfer Gain ----
 	// Computes beta_HP(vx, vy) = ||H * W(vx, vy)||_2^2 / ||H||_2^2 using shared VpComposed::CubicWeights
 	// and U2 VpUnit::BandFromBase::kSigmaFine taps (Rule 1: zero invented constants; exact 1.0 at integer shifts).
