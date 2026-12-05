@@ -1076,6 +1076,10 @@ namespace LedDrive
 		lastMeasuredSequence = 0;
 		if (!compensating)
 			return;
+		// SCO-D-3: a landing queued before the restart (a CNTR the old source asked for) must never land after
+		// it: both queues are dropped here and the models take the reset values below.
+		commands.clear();
+		contrastCommands.clear();
 		// CNTR: the safe baseline at once; never the old source's level held above the new need.
 		if (driver)
 		{
@@ -1086,6 +1090,10 @@ namespace LedDrive
 		}
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
+		// SCO-D-3: CNTR 50 lands in the model now (the reset command is sent above); the light is the value
+		// the reset sends, i.e. the level the models already hold (the reset changes CNTR only).
+		contrastModel.Reset(pairing.Light(50));
+		ledModel.Reset(LedFractionLocked(modelledLevel));
 		recovery.Stop();
 		pendingRecovery = false;
 		pendingRecoverySequence = 0;
@@ -1633,6 +1641,12 @@ namespace LedDrive
 		return live;
 	}
 
+	std::string LedDriveModule::RestoreStatus() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return restoreStatus;
+	}
+
 	DriverStatus LedDriveModule::ProjectorStatus() const
 	{
 		std::lock_guard<std::mutex> guard(mutex);
@@ -1697,8 +1711,9 @@ namespace LedDrive
 		// command), not only while the custom dim is configured: a crash during
 		// the custom dim with the setting later switched off left the
 		// projector in custom mode.
+		int takeoverLight = -1;
 		BringToKnownState(*opened, startLed.ledCeiling, driving || startLed.ftbCustomDim != FtbCustomDim::Off,
-			startLed.mode == Mode::Script);
+			startLed.mode == Mode::Script, &takeoverLight);
 		const LightRange range = opened->QueryLightRange();
 		DebugLog::Log("Dynamic Drive: running mode=%s protocol=%s tick=%d ms gamma_boost=%.2f led_latency=%d ms",
 			ModeName(startLed.mode), driving ? protocol.c_str() : "none (dry run)", startLed.tickMs, startLed.gammaBoost,
@@ -1710,6 +1725,8 @@ namespace LedDrive
 		{
 			std::lock_guard<std::mutex> guard(mutex);
 			driver = std::move(opened);
+			preVpLight = takeoverLight;   // SCO-D-6: what every restore returns the LED to
+			restoreStatus.clear();
 			const DriverStatus driverStatus = driver->Status();
 			seenSends = driverStatus.lightSends;
 			framingDowngraded = driverStatus.framingDowngraded;
@@ -2356,6 +2373,8 @@ namespace LedDrive
 				generation);
 		}
 
+		FadeToBlack fadeSnapshot = FadeToBlack::Normal;
+		int restoreTakeover = -1;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
 			gain.active = false;
@@ -2363,6 +2382,8 @@ namespace LedDrive
 			smoothing = false;
 			compensating = false;
 			contrastDriven = contrastDriven || assistContrastDriven;
+			fadeSnapshot = fadeToBlack;   // SCO-D-4: read under the mutex (the render thread writes it there)
+			restoreTakeover = preVpLight;
 		}
 		// Bug hunt 2026-10-17: also restore CNTR when the port last saw
 		// anything but 50 (a failed or stray write), whatever the flags say.
@@ -2374,10 +2395,18 @@ namespace LedDrive
 		if (driving)
 		{
 			RestoreOutcome restored;
-			RestoreFullLight(*driver, current.ledCeiling,
-				current.ftbCustomDim != FtbCustomDim::Off || fadeToBlack != FadeToBlack::Normal, contrastDriven, &restored);
+			// SCO-D-6 (OQ-3): back to the level the projector had before VP took over; the ceiling, with a
+			// visible status, when it could not report one.
+			const RestoreChoice choice = ChooseRestoreLevel(restoreTakeover, current.ledCeiling);
+			RestoreFullLight(*driver, choice.level,
+				current.ftbCustomDim != FtbCustomDim::Off || fadeSnapshot != FadeToBlack::Normal, contrastDriven, &restored);
 			std::lock_guard<std::mutex> guard(mutex);
 			restoreConfirmed = restored.Confirmed();   // bug hunt 2: reported by Stop()
+			restoreStatus = choice.status;
+			if (choice.preVpKnown)
+				fallbacks.Release(kRestoreFallbackId);
+			else
+				fallbacks.Engage(kRestoreFallbackId, choice.status);
 		}
 		driver->Close();
 	}
