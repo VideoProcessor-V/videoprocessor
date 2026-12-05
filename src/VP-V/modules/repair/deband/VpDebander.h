@@ -98,6 +98,7 @@ namespace VpDebander
 		// WP9 (wave S2): repair stack order is TD -> deband -> contrast recovery (fallback layer under TD).
 		// Built on status refresh (not per-frame); when TD is requested but unusable the line says so and why,
 		// appended by the host to the "VP deband" status line (recovers by itself).
+		// API present, not wired (TD v2 unwired): StackStatusLine() has no host caller yet; TD is off.
 		RepairStack::Plan StackPlan() const { return RepairStack::Decide(tdRead.requested, tdRead.usable, tdRead.reason); }
 		std::string StackStatusLine() const { return StackPlan().status; }
 		unsigned long long Failures() const { return failures; }
