@@ -434,8 +434,8 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		s = RegionEvidence::GlslReplaceOnce(s,
 			"re_accumulate(c, sum_nits, sum_pq);",
 			"re_accumulate(c, sum_nits, sum_pq);\n"
-			"                uint upx = uint(x - re_rect_lo.x);\n"
-			"                uint upy = uint(y - re_rect_lo.y);\n"
+			"                uint upx = uint(x);\n"
+			"                uint upy = uint(y);\n"
 			"                int cc = p16_code(c, re_p16_scale, p16_codes);\n"
 			"                p16_hash = (p16_hash ^ uint(cc)) * 16777619u;\n"
 			"                if (x + 1 < re_rect_hi.x) {\n"
