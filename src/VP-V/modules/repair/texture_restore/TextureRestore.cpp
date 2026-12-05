@@ -729,8 +729,10 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		// B7 M-2 / RP-04 / HIGH-NEW-01 (REPAIR #33) / P3-OPPORTUNITY-1b: when P11 cannot serve an uncropped rebased/non-P11 plane,
 		// acquire shared P10 (kP10GrainSplit) whose blocks texture carries (N, e3, e1, e2) with zero duplicate band pass.
-		// Refuses any cropped active-picture plane (kP10GrainSplit VariantKey has no crop axis and LaneSlot P10 is always
-		// uncropped, mirroring TemporalDetailGpu), any upstreamProcessed (deband/pulse) plane, and any non-rebased upstreamModified plane.
+		// E3a: on a cropped active-picture plane it asks the owner for the CROP variant of that picture rect (the lane's P10 is
+		// always uncropped and never fits; CheckFit demands the same rect), so the bars never enter the grain measure.
+		// E1: a deband-processed plane still reads the shared SOURCE product (keyed by sequence, high band passed through);
+		// refuses only a non-rebased upstreamModified plane.
 		// On uncropped 8-bit/12-bit limited-range UNORM planes, reuses Q6-normalised LaneSlot P10 and sets `fromLaneQ6Out = true`
 		// so the caller scales block energies by (cu * GrainSplit::DepthScale(colorDepth))^2 (exact 0% error for R8 and R16).
 		bool TryAcquireP10Blocks(const Params& params, const pl_frame& source, pl_tex luma, int w, int h, double scale, double cu,
@@ -739,9 +741,15 @@ if (p.x < sz.x && p.y < sz.y) {
 			p10Out = nullptr;
 			fromLaneQ6Out = false;
 			int picBounds[4] = {};
+			GrainSplit::Gpu::ActiveRect picRect;
 			if (PictureBounds(params.picture, w, h, picBounds))
-				return false;
-			if (params.upstreamProcessed || (upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
+			{
+				picRect.x0 = picBounds[0];
+				picRect.y0 = picBounds[1];
+				picRect.x1 = picBounds[2] + 1;
+				picRect.y1 = picBounds[3] + 1;
+			}
+			if ((upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
 				return false;
 			const bool unorm1 = luma != nullptr && luma->params.format != nullptr
 				&& luma->params.format->type == PL_FMT_UNORM && luma->params.format->num_components == 1;
@@ -758,17 +766,18 @@ if (p.x < sz.x && p.y < sz.y) {
 
 			auto tryScale = [&](double candScale) -> bool {
 				const int candB = GrainSplit::Gpu::BlockFor(candScale);
-				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth);
+				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth, picRect);
 				VpSkeleton::AcquireResult res = params.memo->Acquire(
 					VpSkeleton::kP10GrainSplit, params.sequence, VpSkeleton::AcquireForm::Gpu, key);
 				if (!res.Ok() || res.gpu.resource == nullptr)
 					return false;
 				const GrainSplit::Gpu::Frame* f = GrainSplit::Gpu::FrameOf(res);
 				bool laneQ6 = false;
-				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence) != GrainSplit::Gpu::FitResult::Fits)
+				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence, picRect) != GrainSplit::Gpu::FitResult::Fits)
 				{
 					if (!(res.source == VpSkeleton::AcquireSource::LaneSlot && q6DepthLayoutOk
-						&& GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, kLaneQ6CodeUnit, 0, params.sequence) == GrainSplit::Gpu::FitResult::Fits))
+						&& GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, kLaneQ6CodeUnit, 0, params.sequence, picRect)
+							== GrainSplit::Gpu::FitResult::Fits))
 						return false;
 					laneQ6 = true;
 				}
@@ -1094,6 +1103,9 @@ if (p.x < sz.x && p.y < sz.y) {
 	uint64_t Module::HistorySequence() const { return impl && impl->have && !impl->forget ? impl->sequence : 0; }
 	unsigned long long Module::P11EnergyHits() const { return p11EnergyHits; }
 	unsigned long long Module::P11EnergyFallbacks() const { return p11EnergyFallbacks; }
+	unsigned long long Module::LocalSplitRuns() const { return localSplitRuns; }
+	unsigned long long Module::PulseYields() const { return pulseYields; }
+	bool Module::LastYieldedToPulse() const { return lastYieldedToPulse; }
 	const std::string& Module::LastP11EnergyFallback() const { return lastP11EnergyFallback; }
 	unsigned long long Module::SceneVectorVetoes() const { return sceneVectorVetoes; }
 
@@ -1230,6 +1242,7 @@ if (p.x < sz.x && p.y < sz.y) {
 	{
 		error.clear();
 		scratchShort = false;
+		lastYieldedToPulse = false;
 		if (!gpu || !dispatch || source.num_planes <= 0)
 		{
 			error = "nothing to restore";
@@ -1273,11 +1286,13 @@ if (p.x < sz.x && p.y < sz.y) {
 		// W6-CARBON BLOCKER-01 + B7 M-2 (REPAIR #33): acquire shared P11 (with re_s4) or, on cropped/rebased planes
 		// where P11 does not span the plane, post-rebase/active-picture P10 (kP10GrainSplit blocks) BEFORE allocating
 		// any textures or dispatching any GPU passes. When an upstream entrance stage (deband/pulse) processed the
-		// plane, always decline visibly and hold neutral gain (never re-estimate grain from a processed plane).
-		if (params.upstreamProcessed)
+		// plane, read the shared SOURCE products (E1) and never re-estimate grain from a processed plane. After detail pulse
+		// this frame yields (same fine bands; not a fallback: no fallback counter, no fallback text).
+		if (params.pulseRan)
 		{
-			++p11EnergyFallbacks;
-			lastP11EnergyFallback = "input plane processed by upstream entrance stage (deband/pulse)";
+			++pulseYields;
+			lastYieldedToPulse = true;
+			lastP11EnergyFallback.clear();
 			result = source;
 			return true;
 		}
@@ -1306,11 +1321,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			if (!useP11 || p11Tex.s4 == nullptr)
 			{
 				memoP11 = VpSkeleton::AcquireResult();
-				// HIGH-NEW-01: mirror TemporalDetailGpu — kP10GrainSplit VariantKey has no crop axis and LaneSlot
-				// P10 is always uncropped (and SourcePlanes lacks P5 letterbox/pillarbox bounds), so skip shared
-				// P10 whenever PictureBounds excludes bars.
-				if (!hasCrop)
-					useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame, p10FromLaneQ6);
+				// E3a: a cropped picture asks for the P10 crop variant of its PictureBounds rect (inside TryAcquireP10Blocks).
+				useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame, p10FromLaneQ6);
 			}
 			const bool memoHasP10Source = params.memo != nullptr && params.sequence != 0u
 				&& (params.memo->LaneBound() || params.memo->HasOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu));
@@ -1355,6 +1367,7 @@ if (p.x < sz.x && p.y < sz.y) {
 					gsOpts.targets.low = localLowTarget;
 				}
 				const int gsB = GrainSplit::Gpu::BlockFor(scale);
+				++localSplitRuns;
 				if (!m.localSplit.Compute(gpu, dispatch, luma, 0, cu, scale, gsB, gsLaw, gsOpts))
 				{
 					if (m.localSplit.ScratchShort())
@@ -1385,6 +1398,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = useP11 ? "P11 re_s4 absent: inactive (neutral gain; shared P11 unavailable)" : p11Why;
+				if (params.upstreamProcessed)
+					lastP11EnergyFallback = "shared P11/P10 unavailable and the plane was processed upstream (no re-estimate)";
 				result = source;
 				return true;
 			}

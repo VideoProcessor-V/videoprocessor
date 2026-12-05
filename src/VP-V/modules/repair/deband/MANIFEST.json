@@ -6,6 +6,7 @@
   "status": "built",
   "code_location": "migrated",
   "live_files": [
+    "src/VP-V/modules/repair/deband/DebandYield.h",
     "src/VP-V/modules/repair/deband/VpDebander.cpp",
     "src/VP-V/modules/repair/deband/VpDebander.h",
     "src/VP-V/segments/EntranceSegment.cpp",

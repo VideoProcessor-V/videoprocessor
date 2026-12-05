@@ -120,8 +120,14 @@ namespace TextureRestore
 		bool vectorVeto = false;  // W23-IR-H2: default OFF per SceneRestart.h:7 and 115:1435
 		VpDetailRestore::VectorTrustReaderFn vectorTrustReader = nullptr;  // null = query memo P7/P2
 		VpSkeleton::SkeletonMemo* memo = nullptr;  // optional: acquire shared P11 band energies
-		bool upstreamProcessed = false;  // true when deband_vp or detail_pulse modified the plane (never re-estimate grain)
+		// true when deband_vp processed the plane: shared source products stay valid (never re-estimate grain locally).
+		bool upstreamProcessed = false;
+		// true when detail pulse ran this frame: texture restore yields (same fine bands; stacking would double-correct).
+		bool pulseRan = false;
 	};
+
+	// Status line shown while texture restore yields to detail pulse (an honest non-fallback state).
+	inline constexpr const char* kPulseYieldStatus = "Texture restore: yields to detail pulse (same bands)";
 
 	// W23-IR-H1: active picture in plane px, inclusive (x0, y0, x1, y1), matching DetailPulse::PictureBounds.
 	bool PictureBounds(const pl_rect2df& r, int w, int h, int out[4]);
@@ -178,6 +184,11 @@ namespace TextureRestore
 		uint64_t HistorySequence() const;
 		unsigned long long P11EnergyHits() const;
 		unsigned long long P11EnergyFallbacks() const;
+		// Frames where the on-plane GrainSplit ran (a visible fallback; never on an upstream-processed plane).
+		unsigned long long LocalSplitRuns() const;
+		// Frames where texture restore yielded to detail pulse (not a fallback), and whether the LAST Apply did.
+		unsigned long long PulseYields() const;
+		bool LastYieldedToPulse() const;
 		const std::string& LastP11EnergyFallback() const;
 		unsigned long long SceneVectorVetoes() const;
 
@@ -187,6 +198,8 @@ namespace TextureRestore
 		std::string error, lastP11EnergyFallback;
 		unsigned long long failures = 0, frames = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0, sceneVectorVetoes = 0, p11EnergyHits = 0, p11EnergyFallbacks = 0;
+		unsigned long long localSplitRuns = 0, pulseYields = 0;
+		bool lastYieldedToPulse = false;
 		double sceneSoftStrengthSum = 0.0;
 		VpDetailRestore::SoftResetWatch softWatch;
 		bool sceneUnavailable = false;

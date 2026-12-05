@@ -403,7 +403,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 				p.softReset = vpvSettings.cutSoftReset;
 				p.memo = frameMemo.memo.get();
 				char text[200];
-				if (textureRestoreInactive.empty())
+				if (textureRestore.LastYieldedToPulse())
+					snprintf(text, sizeof(text), "%s", TextureRestore::kPulseYieldStatus);
+				else if (textureRestoreInactive.empty())
 					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s)", p.cap,
 						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()));
 				else

@@ -319,6 +319,10 @@ struct VpvHostAccess
 
 	static void RestoreLockedBillChroma(void* h);
 
+	// Records Bill's projected deband (strength, auto flag, render params) right after Bill's projection;
+	// runs before the Original early return so the snapshot is always current.
+	static void CaptureBillDeband(void* h, const std::string& debandStrength, bool debandIsAuto);
+
 	static void ApplyRenderParameters(
 		void* h,
 		const std::string& chromaUpscaler);

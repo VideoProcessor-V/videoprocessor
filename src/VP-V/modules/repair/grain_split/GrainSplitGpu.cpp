@@ -1908,6 +1908,19 @@ if (p.x < GS_W && p.y < GS_H) {
 				}
 			}
 
+			// The rect a Frame is stamped with: zeros when the normalised rect is the full plane (E3a), else the rect itself.
+			ActiveRect StampRect(int w, int h, const Options& options)
+			{
+				int ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
+				NormalizeActiveRect(w, h, options, ax0, ay0, ax1, ay1);
+				ActiveRect r;
+				if (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h)
+				{
+					r.x0 = ax0; r.y0 = ay0; r.x1 = ax1; r.y1 = ay1;
+				}
+				return r;
+			}
+
 			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params, const Options& options)
 			{
 				using namespace VpvGpu;
@@ -2287,6 +2300,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				m_out.storage = r.storage;
 				m_out.seq = options.seq;
 				m_out.version = GrainSplit::kUnitVersion;
+				m_out.active = StampRect(w, h, options);
 				m_out.low = (options.keepLow || options.targets.low != nullptr) ? r.low : nullptr;
 				break;
 			}
@@ -2656,6 +2670,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				f.storage = storage;
 				f.seq = options.seq;
 				f.version = GrainSplit::kUnitVersion;
+				f.active = StampRect(w, h, options);
 				f.low = nullptr;
 			};
 			stamp(outCb, out0A, out0B, blocks0, 0);

@@ -145,6 +145,9 @@ namespace VpLaneProducts
 		f.storage = storage;
 		f.seq = seq;
 		f.version = GrainSplit::kUnitVersion;
+		// E3a: the lane split is computed on the whole plane (never clamped to P13's active rect): its Frame::active stays
+		// zeros (= full plane), so CheckFit refuses it for any reader that expects a cropped split.
+		f.active = GrainSplit::Gpu::ActiveRect{};
 		*out = f;
 		return true;
 	}

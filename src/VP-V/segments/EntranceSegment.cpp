@@ -1383,6 +1383,7 @@ namespace EntranceSegment
 		if (!(debandThreshold() > 0.0))
 		{
 			host.ReleaseFallback("product.debander");
+			host.ReleaseFallback("product.debander.extra");
 			return;
 		}
 		VpDebander::Module& debander = *b.debander;
@@ -1398,18 +1399,16 @@ namespace EntranceSegment
 				debandFailLogged = debander.LastError();
 			}
 		};
-		auto syncDebandProductFallback = [&]()
+		auto syncDebandProductFallback = [&](const char* productId)
 		{
-			const std::string& gWhy = debander.LastGrainGuardFallback();
-			const std::string& bWhy = debander.LastBandMemoFallback();
-			const std::string& pWhy = !gWhy.empty() ? gWhy : bWhy;
+			const std::string pWhy = debander.ProductFallbackReason();
 			if (!pWhy.empty())
 			{
-				const FallbackCatalog::Decision pd = FallbackCatalog::ProductFallback("product.debander", pWhy);
+				const FallbackCatalog::Decision pd = FallbackCatalog::ProductFallback(productId, pWhy);
 				host.EngageFallback(pd.id, pd.reason);
 			}
 			else
-				host.ReleaseFallback("product.debander");
+				host.ReleaseFallback(productId);
 		};
 		if (run.path == Path::Main)
 		{
@@ -1437,7 +1436,7 @@ namespace EntranceSegment
 			{
 				frame = debanded;
 				run.debandRan = true;
-				syncDebandProductFallback();
+				syncDebandProductFallback("product.debander");
 			}
 			else
 			{
@@ -1452,14 +1451,22 @@ namespace EntranceSegment
 		pl_frame debanded{};
 		if (run.path == Path::Extra)
 		{
-			// The same debander per frame on an extra.
+			// The same debander per frame on an extra, on B's own products: the extra's pixels are B's
+			// (run.pictureSequence), so P10/P11/P12/kEdgeMap/kBandMemo are acquired for B, never A's (DB-2).
+			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+			p.sequence = run.pictureSequence;
+			p.memo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, run.pictureSequence).memo.get() : nullptr;
 			if (debander.Apply(gpu, dispatch, frame, p, debanded, 1))
 			{
 				frame = debanded;
 				run.debandRan = true;
+				syncDebandProductFallback("product.debander.extra");
 			}
 			else
+			{
 				logDebandFailure();
+				host.ReleaseFallback("product.debander.extra");
+			}
 			return;
 		}
 		// Hunt 3 (crossfade lead): the path being left keeps VP's debander (its crossfade slot),
@@ -1571,8 +1578,9 @@ namespace EntranceSegment
 			{
 				pl_frame restored{};
 				TextureRestore::Params restoreParams = textureRestoreParams;
-				restoreParams.upstreamProcessed = run.debandRan || pulseRanExtra;
-				if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
+				restoreParams.upstreamProcessed = run.debandRan;
+				restoreParams.pulseRan = pulseRanExtra;
+				if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, rebased))
 					frame = restored;
 				else
 					syncRestoreFail();   // W23-IR-L2: never swallow Extra failure
@@ -1608,8 +1616,9 @@ namespace EntranceSegment
 			{
 				pl_frame restoredA{};
 				TextureRestore::Params restoreParamsA = textureRestoreParams;
-				restoreParamsA.upstreamProcessed = run.debandRanA || pulseRanA;
-				if (!textureRestore.Apply(gpu, dispatch, aFrame, restoreParamsA, restoredA, restoreParamsA.upstreamProcessed || rebased))
+				restoreParamsA.upstreamProcessed = run.debandRanA;
+				restoreParamsA.pulseRan = pulseRanA;
+				if (!textureRestore.Apply(gpu, dispatch, aFrame, restoreParamsA, restoredA, rebased))
 				{
 					syncRestoreFail();
 					run.aReady = false;
@@ -1657,8 +1666,9 @@ namespace EntranceSegment
 		{
 			pl_frame restored{};
 			TextureRestore::Params restoreParams = textureRestoreParams;
-			restoreParams.upstreamProcessed = run.debandRan || pulseRanMain;
-			if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
+			restoreParams.upstreamProcessed = run.debandRan;
+			restoreParams.pulseRan = pulseRanMain;
+			if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, rebased))
 			{
 				frame = restored;
 				b.textureRestoreInactive->clear();

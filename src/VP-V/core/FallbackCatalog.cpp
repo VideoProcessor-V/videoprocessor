@@ -893,6 +893,7 @@ namespace FallbackCatalog
 			{ "product.detail_pulse", "detail pulse measures its own bands and tiles (shared split / block statistics unavailable)" },
 			{ "product.texture_restore", "texture restore: inactive (neutral gain; shared P11 unavailable)" },
 			{ "product.debander", "debander uses its own half split and tensor (shared split / block statistics unavailable)" },
+			{ "product.debander.extra", "debander on the de-judder extra frame uses its own half split and tensor (shared products for that frame unavailable)" },
 			{ "product.adaptive_downscale", "adaptive downscale computes its own edge, grain and cut terms (shared products unavailable)" },
 			{ "product.sigma_delta", "output dither runs its own vector search (shared analysis field unavailable)" },
 			{ "product.led_lookahead", "LED look-ahead measures the queued frames itself (shared source statistics unavailable)" },

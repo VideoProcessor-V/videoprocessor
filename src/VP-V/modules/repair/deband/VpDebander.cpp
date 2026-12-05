@@ -624,8 +624,23 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		return false;
 	}
 
+	std::string Module::ProductFallbackReason() const
+	{
+		std::string joined;
+		for (const std::string* reason : { &lastGrainGuardFallback, &lastBandMemoFallback, &lastJndFallback, &lastEdgeMapFallback })
+		{
+			if (reason->empty())
+				continue;
+			if (!joined.empty())
+				joined += "; ";
+			joined += *reason;
+		}
+		return joined;
+	}
+
 	void Module::Release(pl_gpu gpu)
 	{
+		lastApplyFailed = false;
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 			{
@@ -797,6 +812,13 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 	}
 
 	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot)
+	{
+		const bool ok = ApplyImpl(gpu, dispatch, source, params, result, slot);
+		lastApplyFailed = !ok;
+		return ok;
+	}
+
+	bool Module::ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot)
 	{
 		error.clear();
 		tdRead = TdProducts::ReadToday(TdProducts::Consumer::Deband);   // absent in reset 1: nothing below changes
@@ -1124,11 +1146,19 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				const bool semiPlanarCbCr = (plane == 1 && inComps == 2 && ncomp == 2 && source.num_planes == 2);
 				std::string guardFbReason;
 
-				// 15b A3 + HIGH-NEW-02: acquire shared P10 (luma) / P10c (planar Cb/Cr or semi-planar P010/P210 CbCr)
-				// grain split when uncropped. kP10GrainSplit / kP10cGrainSplitChroma have no crop axis and LaneSlot P10
-				// is always uncropped, so skip shared P10/P10c whenever hasActiveCrop excludes bars (matching P11/P12/kEdgeMap/kBandMemo)
-				// so crop-clamped SplitLowBand runs below without black-bar pull-down bleed.
-				if (!hasActiveCrop && params.memo != nullptr && params.sequence != 0u && ycbcr)
+				// 15b A3 + HIGH-NEW-02: acquire shared P10 (luma) / P10c (planar Cb/Cr or semi-planar P010/P210 CbCr) grain split.
+				// E3a: on a cropped plane the reader asks for the CROP variant of this plane's active rect (the owner clamps the
+				// split to exactly that rect and stamps it on the Frame; CheckFit below demands the same rect), so the bars never
+				// bleed into the grain measure and the lane's uncropped P10 can never be taken for it (VariantKey aliasing).
+				GrainSplit::Gpu::ActiveRect planeRect;
+				if (hasActiveCrop)
+				{
+					planeRect.x0 = activePxLo[0];
+					planeRect.y0 = activePxLo[1];
+					planeRect.x1 = activePxHi[0] + 1;
+					planeRect.y1 = activePxHi[1] + 1;
+				}
+				if (params.memo != nullptr && params.sequence != 0u && ycbcr)
 				{
 					const double planeCu = VpvGpu::CodeUnit(in, source.repr.bits, safeDepth);
 					const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
@@ -1153,7 +1183,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						{
 							const GrainSplit::Gpu::Frame* candidate = GrainSplit::Gpu::FrameOf(slotRes);
 							const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(
-								candidate, w, h, candB, candScale, planeCu, comp, params.sequence);
+								candidate, w, h, candB, candScale, planeCu, comp, params.sequence, planeRect);
 							const bool floatPlaneCompact = (candidate != nullptr
 								&& candidate->storage == GrainSplit::Storage::Compact
 								&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
@@ -1164,8 +1194,9 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 								return true;
 							}
 							if (grainProd == VpSkeleton::kP10GrainSplit && slotRes.source == VpSkeleton::AcquireSource::LaneSlot
-								&& q6DepthLayoutOk && !floatPlaneCompact
-								&& GrainSplit::Gpu::CheckFit(candidate, w, h, candB, candScale, kLaneQ6CodeUnit, comp, params.sequence) == GrainSplit::Gpu::FitResult::Fits)
+								&& q6DepthLayoutOk && !floatPlaneCompact && !hasActiveCrop
+								&& GrainSplit::Gpu::CheckFit(candidate, w, h, candB, candScale, kLaneQ6CodeUnit, comp, params.sequence)
+									== GrainSplit::Gpu::FitResult::Fits)
 							{
 								outFrame = candidate;
 								outCu = static_cast<float>(planeCu * GrainSplit::DepthScale(safeDepth));
@@ -1194,8 +1225,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					{
 						const VpSkeleton::ProductId grainProd = (plane == 0) ? VpSkeleton::kP10GrainSplit : VpSkeleton::kP10cGrainSplitChroma;
 						const VpSkeleton::VariantKey gKey = (plane == 0)
-							? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth)
-							: GrainSplit::Gpu::ChromaVariantFor(plane, w, h, splitScale, params.colorDepth);
+							? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth, planeRect)
+							: GrainSplit::Gpu::ChromaVariantFor(plane, w, h, splitScale, params.colorDepth, planeRect);
 						tryAcquireP10(grainProd, gKey, splitScale, expectedB, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
 					}
 					else if (semiPlanarCbCr)
@@ -1204,16 +1235,16 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						// fall back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when pair variant is declined.
 						bool pairOk = false;
 						{
-							const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth);
+							const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth, planeRect);
 							VpSkeleton::AcquireResult pairRes = params.memo->Acquire(
 								VpSkeleton::kP10cGrainSplitChroma, params.sequence, VpSkeleton::AcquireForm::Gpu, pairKey);
 							if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
 							{
 								const GrainSplit::Gpu::ChromaPairFrame* pair = GrainSplit::Gpu::ChromaPairFrameOf(pairRes);
 								const bool fitCb = pair != nullptr
-									&& GrainSplit::Gpu::CheckFit(&pair->cb, w, h, expectedB, splitScale, planeCu, 0, params.sequence) == GrainSplit::Gpu::FitResult::Fits;
+									&& GrainSplit::Gpu::Fits(&pair->cb, w, h, expectedB, splitScale, planeCu, 0, params.sequence, planeRect);
 								const bool fitCr = pair != nullptr
-									&& GrainSplit::Gpu::CheckFit(&pair->cr, w, h, expectedB, splitScale, planeCu, 1, params.sequence) == GrainSplit::Gpu::FitResult::Fits;
+									&& GrainSplit::Gpu::Fits(&pair->cr, w, h, expectedB, splitScale, planeCu, 1, params.sequence, planeRect);
 								const bool floatPlaneCompact = (pair != nullptr
 									&& (pair->cb.storage == GrainSplit::Storage::Compact || pair->cr.storage == GrainSplit::Storage::Compact)
 									&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
@@ -1231,8 +1262,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						if (!pairOk)
 						{
 							// Fallback: acquire separate Cb (plane 1, comp 0) and Cr (plane 2, comp 1) from kP10cGrainSplitChroma.
-							const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth);
-							const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth);
+							const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth, planeRect);
+							const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth, planeRect);
 							const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0, "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
 							const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1, "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
 							if (!crOk)
@@ -1258,14 +1289,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						guardFbReason = "RGB plane (P10/P10c/P11 serve YCbCr planes)";
 					else if (params.memo == nullptr)
 						guardFbReason = "no skeleton memo bound";
-					else if (params.sequence == 0u)
-						guardFbReason = "frame sequence 0 (unkeyed)";
 					else
-					{
-						guardFbReason = "active crop excludes bars (uncropped P10/P10c skipped to prevent bar bleed)";
-						if (!p11Why.empty())
-							guardFbReason += "; " + p11Why;
-					}
+						guardFbReason = "frame sequence 0 (unkeyed)";
 				}
 
 				if (p10Frame != nullptr && p11TensorTex != nullptr)

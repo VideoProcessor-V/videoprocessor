@@ -56,6 +56,7 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
@@ -224,17 +225,6 @@ namespace VpvLvrUtil
 		return fn ? fn(window) : 0.0;
 	}
 
-	inline bool DebandYieldsToVp(
-		const std::string& debandStrength,
-		bool debandIsAuto,
-		const RendererSettingsExtension& vpvSettings)
-	{
-		return vpvSettings.debandVpExclusive &&
-			vpvSettings.debandVp != "off" &&
-			vpvSettings.debandVpGrainGuard &&
-			debandStrength == "auto" &&
-			debandIsAuto;
-	}
 }
 
 // Per-sequence metadata stored off Bill's QueuedFrame so Bill's QueuedFrame stays untouched.
@@ -578,10 +568,16 @@ struct VpvHostAccess::ImplState
 	struct pl_color_adjustment colorAdjustment = pl_color_adjustment_neutral;
 	float billDebandGrain = 0.0f;
 	bool hasBillDebandGrain = false;
+	Vpv::DebandYield::BillDebandSnapshot billDeband{};
+	bool billDebandCaptured = false;
 	struct pl_deband_params yieldedDebandParams{};
 	bool debandYieldedToVp = false;
 	bool yieldedDebandOn = false;
 	bool yieldedDebandLogged = false;
+	// deband_vp_exclusive: decide (DebandYield::Decide) and apply on renderParams from the captured Bill snapshot.
+	void RefreshDebandYield(bool originalPathway);
+	// VP-V grain policy for the yielded (temporal-frame) deband params.
+	void ApplyYieldedDebandGrainPolicy();
 	EdgeBlanking::Insets edgeBlanking;
 	bool edgeBlankingLogged = false;
 
