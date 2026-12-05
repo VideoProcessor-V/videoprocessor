@@ -1,0 +1,248 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Temporal Detail v2: the READERS of the shared products P16 (coding evidence), focus map (P17) and face mask (FP4, plan T9: "TD reads
+// shared products only"). Each adapter swaps one TD stand-in for the shared product and keeps the stand-in ledger honest: the stand-in's
+// StandInKind is engaged ONLY when the shared product is absent, never when it is present.
+//
+//   SharedCodingGridSource  ICodingGridSource over the P16 per-frame CPU summary (CodingEvidence::SummaryRegistry entries of N, N-1, N-2).
+//                           Absent / missing summary -> StandInKind::P16BlockGrid (and the CPU stand-in when pixels are supplied).
+//   FaceMaskCellsFrom       FaceMask::View (kFaceMask CPU form, 16-px cells) -> the TD cell mask (GpuFrameInput::faceMask semantics:
+//                           non-zero = masked, delta 0). Absent -> no mask and a visible note; a view that does not match its own grid
+//                           -> StandInKind::FaceMaskSizeMismatch; faces present -> StandInKind::FaceNonRigidMask.
+//   FocusCellsFrom          kFocusMap CPU form (FocusMap blocks) -> explicitFocusChangeCells + explicitDefocusedCells. Absent / wrong size
+//                           -> StandInKind::FocusMapK32.
+//
+// Every product grid is resampled to the TD cell grid by a DERIVED ratio (source cells covered by one TD cell, never a fixed resolution);
+// a TD cell takes the maximum over the cells it covers, so a mask never shrinks when the grids differ.
+//
+// Header-only, C++14/17, no Windows headers, no GPU.
+#pragma once
+
+#include <VP-V/modules/input/source_analysis/face/FaceMask.h>
+#include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternRecord.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace TdV2
+{
+	// A face-mask cell is masked when its confidence exceeds half of the u8 span: the GPU convention of GpuFrameInput::faceMaskTex
+	// ("> 0.5 => strict delta=0 passthrough") on the u8 scale (ceil(0.5 * 255) = 128).
+	constexpr uint8_t kFaceCellMaskedU8 = 128;
+
+	// OPEN QUESTION (OD:637-638, owner question Q1; the TD focus study answers it): a block with defocus at or above half of the unorm
+	// span [0 sharp .. 1 defocused] is "defocused" and vetoes blending like a focus change (option A: faithful, safe). The half span is
+	// the same derivation as the matched-bokeh tolerance bound (TdV2Config.h bokehMatchDelta upper bound 0.5). One constant, no setting.
+	constexpr float kDefocusedLevelThreshold = 0.5f;
+
+	// The TD per-frame cell grid of a frame: 16-px cells (QualityPattern::kBlockGridCellEdge), derived from the delivered size.
+	struct TdCellGrid
+	{
+		int cellsW = 0;
+		int cellsH = 0;
+		static TdCellGrid ForFrame(int width, int height)
+		{
+			TdCellGrid g;
+			if (width > 0 && height > 0)
+			{
+				g.cellsW = int(QualityPattern::BlockGridCellsX(uint32_t(width)));
+				g.cellsH = int(QualityPattern::BlockGridCellsY(uint32_t(height)));
+			}
+			return g;
+		}
+		bool Valid() const { return cellsW > 0 && cellsH > 0; }
+		size_t Cells() const { return Valid() ? size_t(cellsW) * size_t(cellsH) : size_t(0); }
+	};
+
+	// A 0 / 1 mask on a TD cell grid (the form GpuFrameInput's CPU cell vectors take).
+	struct CellMask
+	{
+		int cellsW = 0;
+		int cellsH = 0;
+		std::vector<uint8_t> cells;
+		bool Valid() const { return cellsW > 0 && cellsH > 0 && cells.size() == size_t(cellsW) * size_t(cellsH); }
+		size_t Count() const
+		{
+			size_t n = 0;
+			for (uint8_t c : cells)
+				n += c != 0u ? 1u : 0u;
+			return n;
+		}
+	};
+
+	// Resamples a source cell grid (sw x sh, one value per cell) onto dw x dh: destination cell (dx, dy) covers the source cells
+	// [floor(dx * sw / dw), ceil((dx + 1) * sw / dw)) (at least one), and is 1 when ANY of them satisfies `on`.
+	template <class On>
+	inline CellMask ResampleCells(int sw, int sh, int dw, int dh, On on)
+	{
+		CellMask out;
+		if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+			return out;
+		out.cellsW = dw;
+		out.cellsH = dh;
+		out.cells.assign(size_t(dw) * size_t(dh), uint8_t(0));
+		for (int dy = 0; dy < dh; ++dy)
+		{
+			const int y0 = int((int64_t(dy) * sh) / dh);
+			const int y1 = (std::min)(sh, (std::max)(y0 + 1, int((int64_t(dy + 1) * sh + dh - 1) / dh)));
+			for (int dx = 0; dx < dw; ++dx)
+			{
+				const int x0 = int((int64_t(dx) * sw) / dw);
+				const int x1 = (std::min)(sw, (std::max)(x0 + 1, int((int64_t(dx + 1) * sw + dw - 1) / dw)));
+				bool any = false;
+				for (int sy = y0; sy < y1 && !any; ++sy)
+					for (int sx = x0; sx < x1 && !any; ++sx)
+						any = on(sx, sy);
+				out.cells[size_t(dy) * size_t(dw) + size_t(dx)] = any ? uint8_t(1) : uint8_t(0);
+			}
+		}
+		return out;
+	}
+
+	// ---- P16: the shared coding-evidence summary as TD's coding-grid source ----
+	// The summary is per FRAME (ReduceGpuBlocks of the fused P16 grids), so the grid carries no cells: the frame values are filled with the
+	// same law the P15 producer uses (identity/quality_pattern/QualityPatternProducer.h: step = blockiness - 1 on all three, score
+	// = clamp01(1 / max(blockiness, 1)), period = dominantPeriod on both axes, copy fraction 1 / 0 by the whole-frame hash), and the per-cell
+	// quantization step TD would use is NOT supplied (StepPriorDefault engaged, visibly).
+	class SharedCodingGridSource : public ICodingGridSource
+	{
+	public:
+		using Entry = VpUnit::CodingEvidence::SummaryEntry;
+
+		// Any entry may be null (not published). `fallback` (optional) measures from pixels when the summary of N is absent.
+		SharedCodingGridSource(const Entry* cur, const Entry* prev1, const Entry* prev2, const ICodingGridSource* fallback = nullptr)
+			: fallback_(fallback)
+		{
+			if (cur != nullptr) { cur_ = *cur; haveCur_ = !cur->missing; }
+			if (prev1 != nullptr) { prev1_ = *prev1; havePrev1_ = !prev1->missing; }
+			if (prev2 != nullptr) { prev2_ = *prev2; havePrev2_ = !prev2->missing; }
+		}
+
+		bool Present() const { return haveCur_; }
+
+		CodingGridSummary Measure(const double* curY, const double* prev1Y, const double* prev2Y, int w, int h, int sourceBits,
+			StandInRegistry* standIns) const override
+		{
+			if (!haveCur_)
+			{
+				if (fallback_ != nullptr && curY != nullptr)
+					return fallback_->Measure(curY, prev1Y, prev2Y, w, h, sourceBits, standIns);   // the stand-in engages itself
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::P16BlockGrid, "P16 summary absent or late (no pixels for the CPU stand-in)");
+				return CodingGridSummary();
+			}
+			const VpUnit::CodingEvidence::GpuFrameSummary& s = cur_.summary;
+			CodingGridSummary out;
+			const double blockiness = (std::max)(s.blockiness, 1.0);
+			const double step = blockiness - 1.0;
+			out.stepMean = step;
+			out.stepP90 = step;
+			out.stepMax = step;
+			out.pictureScore = (std::min)(1.0, 1.0 / blockiness);
+			const uint16_t period = s.dominantPeriod > 0.0 ? uint16_t(s.dominantPeriod + 0.5) : uint16_t(0);
+			out.detectedPeriodX = period;
+			out.detectedPeriodY = period;
+			out.exactCopyFracPrev1 = havePrev1_ && VpUnit::CodingEvidence::GpuFrameSummary::ExactCopyOf(s.frameHash32, prev1_.summary.frameHash32) ? 1.0 : 0.0;
+			out.exactCopyFracPrev2 = havePrev2_ && VpUnit::CodingEvidence::GpuFrameSummary::ExactCopyOf(s.frameHash32, prev2_.summary.frameHash32) ? 1.0 : 0.0;
+			out.valid = true;
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::StepPriorDefault, "P16 frame summary carries no per-cell quantization step");
+			return out;
+		}
+
+	private:
+		const ICodingGridSource* fallback_ = nullptr;
+		Entry cur_, prev1_, prev2_;
+		bool haveCur_ = false, havePrev1_ = false, havePrev2_ = false;
+	};
+
+	// ---- face mask ----
+	struct FaceMaskCellsResult
+	{
+		CellMask mask;               // TD cells; valid only when `produced`
+		bool produced = false;       // the product was present and matched its own grid
+		bool detectorRan = false;
+		int faces = 0;
+		std::string note;            // always set: the visible state ("face mask: ...")
+	};
+
+	// `view` = the kFaceMask CPU form (data null = absent). `faceDetectOn` = the face_detect setting (shapes only the visible wording).
+	inline FaceMaskCellsResult FaceMaskCellsFrom(const FaceMask::View& view, const TdCellGrid& td, bool faceDetectOn, StandInRegistry* standIns)
+	{
+		FaceMaskCellsResult r;
+		if (view.data == nullptr)
+		{
+			r.note = faceDetectOn ? "face mask: absent (face_detect on, product not produced)" : "face mask: off (face_detect off)";
+			return r;
+		}
+		if (!view.Valid() || !td.Valid())
+		{
+			r.note = "face mask: size mismatch (cells fail closed)";
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::FaceMaskSizeMismatch, "face.mask grid does not match its bytes or the TD grid is empty");
+			return r;
+		}
+		const uint8_t* cells = view.Cells();
+		const int sw = view.grid.CellsW();
+		r.mask = ResampleCells(sw, view.grid.CellsH(), td.cellsW, td.cellsH,
+			[cells, sw](int x, int y) { return cells[size_t(y) * size_t(sw) + size_t(x)] >= kFaceCellMaskedU8; });
+		r.produced = r.mask.Valid();
+		r.detectorRan = view.DetectorRan();
+		r.faces = view.FaceCount();
+		r.note = r.faces > 0 ? "face mask: " + std::to_string(r.faces) + " face(s), " + std::to_string(r.mask.Count()) + " cells masked"
+			: std::string("face mask: no face found");
+		if (r.faces > 0 && standIns != nullptr)
+			standIns->Engage(StandInKind::FaceNonRigidMask, r.note.c_str());
+		return r;
+	}
+
+	// ---- focus map ----
+	struct FocusCellsResult
+	{
+		CellMask focusChange;   // hard veto: the focus state changed along the motion (owner rule OD:637-638)
+		CellMask defocused;     // veto too (option A of owner question Q1; kDefocusedLevelThreshold)
+		bool produced = false;
+		std::string note;
+	};
+
+	// `bytes` = the kFocusMap CPU form (g.gw x g.gh blocks of FocusMap::kBytesPerBlock); null / another size = absent.
+	inline FocusCellsResult FocusCellsFrom(const FocusMap::Geometry& g, const uint8_t* bytes, size_t byteLen, const TdCellGrid& td,
+		StandInRegistry* standIns)
+	{
+		FocusCellsResult r;
+		const size_t expected = g.Blocks() * size_t(FocusMap::kBytesPerBlock);
+		if (bytes == nullptr || g.gw <= 0 || g.gh <= 0 || byteLen != expected || !td.Valid())
+		{
+			r.note = "focus map: absent (TD focus stand-in)";
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::FocusMapK32, bytes == nullptr ? "kFocusMap not produced" : "kFocusMap size does not match the grid");
+			return r;
+		}
+		std::vector<FocusMap::Block> blocks(g.Blocks());
+		for (size_t i = 0; i < blocks.size(); ++i)
+			blocks[i] = FocusMap::Unpack(bytes + i * size_t(FocusMap::kBytesPerBlock));
+		const auto changed = [&](int x, int y)
+		{
+			const uint16_t f = blocks[size_t(y) * size_t(g.gw) + size_t(x)].flags;
+			return (f & FocusMap::kValid) != 0 && (f & FocusMap::kChanged) != 0 && (f & FocusMap::kLowConfidence) == 0;
+		};
+		const auto defocused = [&](int x, int y)
+		{
+			const FocusMap::Block& b = blocks[size_t(y) * size_t(g.gw) + size_t(x)];
+			return (b.flags & FocusMap::kValid) != 0 && (b.flags & FocusMap::kLowConfidence) == 0 && b.defocus >= kDefocusedLevelThreshold;
+		};
+		r.focusChange = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, changed);
+		r.defocused = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, defocused);
+		r.produced = r.focusChange.Valid() && r.defocused.Valid();
+		r.note = "focus map: " + std::to_string(r.focusChange.Count()) + " focus-change cells, " + std::to_string(r.defocused.Count()) + " defocused cells";
+		return r;
+	}
+}

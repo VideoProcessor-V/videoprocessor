@@ -1,0 +1,158 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// repair/temporal_detail/host: the CONNECTION of temporal detail to the renderer host (FP4; plan T9 "TD reads shared products only").
+// The renderer gets call sites only (host/LvrHostAccess.inl NoteTemporalDetailHost, once per picture, and Release at GpuReleased); every
+// decision lives here.
+//
+// What it does, per picture, ONLY for temporal_detail = shadow | on outside the Original pathway:
+//   * DEMAND: one raising external demand (P15, P16, focus map, face mask only while face_detect is on, plus the camera consumer of TD)
+//     so the lane, the frame-analysis store and the shared producers run for it; withdrawn when TD turns off, the pathway turns
+//     Original, or the host is released. The vector engine is asked through VectorDemand::Consumer::TemporalDetail (WantsVectors()).
+//   * READ: P15 (QualityPattern record -> FrameRoleInputFromView), P16 (the CPU summary -> SharedCodingGridSource), the focus map
+//     (FocusCellsFrom) and the face mask (FaceMaskCellsFrom) of the frame, filled into TdHostFrameInput (the CPU fields of the engine's
+//     GpuFrameInput; cell grids resampled by a derived ratio) with the real validity of each product in the LiveTdProductSnapshot.
+//   * STATUS: FormatTdCtrlIStatus(wiredToLiveRenderer = true) + the products' states + every engaged stand-in. "picture pass not
+//     connected" is said in the line: the engine (TdV2GpuEngine / ProcessFrameGpu) is NOT called here, so NO picture pixel changes in any mode.
+//
+// temporal_detail = off (the default) or the Original pathway: OnFrame returns at its first statement while nothing was ever declared:
+// no allocation, no demand, no product read, no state change, TdProducts::EngineRequested() false (its default).
+//
+// Render thread only (the demand is any-thread safe; the readers are the render thread's). C++14.
+#pragma once
+
+#include <VP-V/core/Products.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternRecord.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRoleInput.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace TdV2
+{
+	// What one picture of the read path hands to the (later) picture pass: the CPU fields of GpuFrameInput, never pixels.
+	struct TdHostFrameInput
+	{
+		uint64_t seq = 0;
+		int width = 0;
+		int height = 0;
+		TdCellGrid grid;                 // TD cells of this frame (16-px cells derived from width / height)
+		FrameRoleInput role;             // P15: role, confirmed peak, provisional, produced
+		CodingGridSummary codingGrid;    // P16 (valid = the shared summary was present)
+		bool hasStepPrior = false;       // false: the P16 frame summary carries no quantization step (StepPriorDefault engaged)
+		double estimatedStepDelta = 0.0;
+		bool hasFaceMask = false;
+		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
+		bool hasFocus = false;
+		CellMask focusChange;            // GpuFrameInput::explicitFocusChangeCells
+		CellMask defocused;              // GpuFrameInput::explicitDefocusedCells
+		const std::vector<uint8_t>* FaceMaskCells() const { return hasFaceMask ? &faceMask.cells : nullptr; }
+		const std::vector<uint8_t>* FocusChangeCells() const { return hasFocus ? &focusChange.cells : nullptr; }
+		const std::vector<uint8_t>* DefocusedCells() const { return hasFocus ? &defocused.cells : nullptr; }
+	};
+
+	// The shared products of one frame as bytes / records (what the renderer's memo and registries hold). Injectable: tests feed synthetic ones.
+	class ITdSharedProducts
+	{
+	public:
+		virtual ~ITdSharedProducts() = default;
+		// The P15 record of `seq` (P15, else the causal P15c with causal = true); false = none.
+		virtual bool ReadP15(uint64_t seq, QualityPattern::Record& rec, bool& causal) = 0;
+		// The P16 CPU summary entry of exactly `seq`; false = not published.
+		virtual bool ReadP16(uint64_t seq, VpUnit::CodingEvidence::SummaryEntry& entry) = 0;
+		virtual bool ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes) = 0;
+		virtual bool ReadFace(uint64_t seq, std::vector<uint8_t>& bytes) = 0;
+	};
+
+	// The production reader: the renderer's memo (through the skeleton's IExternalDemand::MemoFor) and the P16 SummaryRegistry.
+	class SkeletonTdProducts : public ITdSharedProducts
+	{
+	public:
+		SkeletonTdProducts(Vpv::Skeleton::IExternalDemand* demand, const void* host) : demand_(demand), host_(host) {}
+		bool ReadP15(uint64_t seq, QualityPattern::Record& rec, bool& causal) override;
+		bool ReadP16(uint64_t seq, VpUnit::CodingEvidence::SummaryEntry& entry) override;
+		bool ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes) override;
+		bool ReadFace(uint64_t seq, std::vector<uint8_t>& bytes) override;
+	private:
+		bool AcquireBytes(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t>& out, size_t minBytes);
+		Vpv::Skeleton::IExternalDemand* demand_;
+		const void* host_;
+	};
+
+	class TdHostConnection
+	{
+	public:
+		// The consumer id of the unit's raising demand ("TD").
+		static constexpr uint16_t kConsumerId = 0x5444u;
+
+		struct Frame
+		{
+			const VpvRenderer::Fields* settings = nullptr;
+			bool originalPathway = false;
+			const void* host = nullptr;        // the renderer host key (the skeleton's per-host key)
+			uint64_t seq = 0;                  // the source sequence of this picture
+			int width = 0;                     // the delivered source raster of this picture (never a fixed size)
+			int height = 0;
+			int64_t timeUs = 0;
+			Vpv::Skeleton::IExternalDemand* demand = nullptr;   // null = Vpv::Skeleton::Demand()
+			ITdSharedProducts* products = nullptr;              // null = SkeletonTdProducts over `demand`
+		};
+
+		TdHostConnection() = default;
+		TdHostConnection(const TdHostConnection&) = delete;
+		TdHostConnection& operator=(const TdHostConnection&) = delete;
+		~TdHostConnection() { Release(); }
+
+		// Per picture. Returns at its first statement for temporal_detail off / Original while nothing is declared.
+		void OnFrame(const Frame& f)
+		{
+			if (!active_ && IsOffOrOriginal(f))
+				return;
+			OnFrameLive(f);
+		}
+
+		// Withdraws the demand and forgets the frame (GpuReleased / shutdown / TD off). Idempotent.
+		void Release();
+
+		bool Active() const { return active_; }
+		Mode CurrentMode() const { return mode_; }
+		// True while the vector engine is wanted for temporal detail (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
+		bool WantsVectors() const { return active_; }
+		const TdHostFrameInput& LastInput() const { return input_; }
+		const LiveTdProductSnapshot& Snapshot() const { return snapshot_; }
+		const StandInRegistry& StandIns() const { return standIns_; }
+		// The Ctrl+I / Config line ("" while off).
+		const std::string& StatusLine() const { return status_; }
+		bool FaceDeclared() const { return faceDeclared_; }
+		unsigned long long DemandDeclarations() const { return declarations_; }
+
+	private:
+		static bool IsOffOrOriginal(const Frame& f)
+		{
+			return f.originalPathway || f.settings == nullptr || f.settings->temporalDetail == "off";
+		}
+		void OnFrameLive(const Frame& f);
+		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted);
+		void Withdraw();
+		void ReadProducts(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, const TdV2RuntimeSettings& rs);
+
+		bool active_ = false;
+		Mode mode_ = Mode::Off;
+		const void* declaredHost_ = nullptr;
+		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
+		bool demandInjected_ = false;   // declaredDemand_ was handed in (tests): Withdraw uses it, not the global slot
+		bool faceDeclared_ = false;
+		uint64_t declaredErasures_ = 0;
+		unsigned long long declarations_ = 0;
+		TdHostFrameInput input_;
+		LiveTdProductSnapshot snapshot_;
+		StandInRegistry standIns_;
+		std::string status_;
+	};
+}

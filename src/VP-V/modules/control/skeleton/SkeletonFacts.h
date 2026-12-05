@@ -229,6 +229,12 @@ namespace Vpv
 			// renderer at the address). A declaring component folds it into its "already declared" key, so a GPU-only reset of the same
 			// renderer (the tap generation unchanged) still re-declares. Only ever grows. Any thread. Default 0 (nothing is ever erased).
 			virtual uint64_t ExternalErasures(const void* /*host*/) const { return 0; }
+			// FP4: the visible status of the host lane's frame-role producers (P15 / P15c), "" when nothing is degraded or no lane exists
+			// (SkeletonModule::QualityPatternStatusOf). Any thread. Default: "" (an implementer without lanes).
+			virtual std::string QualityPatternStatusOf(const void* /*host*/) const { return std::string(); }
+			// FP4: true when face.mask is wanted for `host` (face_detect on and the lane wanted: SkeletonSettings FaceWanted). Any thread.
+			// The temporal-detail host unit declares its face read only then. Default: false.
+			virtual bool FaceMaskWantedOf(const void* /*host*/) const { return false; }
 			// W23-4p (G-T1): render-thread reader of the skeleton's GPU P10 (grain split blocks) and P11 (region precursors) for frame `seq`.
 			// Default returns empty (implementer without GPU products).
 			virtual DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* /*host*/, uint64_t /*seq*/) const { return DitherNeedGpuInputs(); }

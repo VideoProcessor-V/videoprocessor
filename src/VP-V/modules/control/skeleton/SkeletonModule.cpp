@@ -1571,6 +1571,12 @@ namespace Vpv
 				}
 			return out;
 		}
+		// FP4: the settings are written and read on the render thread (the lifecycle thread), the only caller (the TD host unit).
+		bool SkeletonModule::FaceMaskWantedOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			return st && st->settings.FaceWanted();
+		}
 		bool SkeletonModule::TapRegistered(const void* host) const { return VpFrameAnalysis::SourceFrameTap::Wants(host); }
 		size_t SkeletonModule::HostStates() const
 		{
