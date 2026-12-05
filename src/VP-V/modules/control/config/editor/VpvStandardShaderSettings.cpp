@@ -3,6 +3,7 @@
 
 #include <ConfigEditorCore.h>
 #include <VP-V/modules/control/config/editor/Helpers.h>
+#include <VP-V/modules/control/config/editor/VpvStandardShaderSettings.h>
 
 #include <QCheckBox>
 #include <QCoreApplication>
@@ -31,39 +32,23 @@
 
 namespace ConfigEditorShaderSettings
 {
-struct StandardShaderSettingsArgs
-{
-    QObject* receiver = nullptr;
-    QVBoxLayout* detailsLayout = nullptr;
-    QLineEdit* glsl = nullptr;
-    std::function<QString()> configPath;
-    std::function<bool()> isRemote;
-    std::function<QString()> currentSection;
-    std::function<bool()> isLoading;
-    std::function<ConfigEditorCore::ConfigDocument*()> getDocument;
-    std::function<QString(const QString&, const QString&)> getValue;
-    std::function<void()> markDirty;
-    std::shared_ptr<std::function<void()>> refreshRawParameters;
-    std::function<QLabel*(const QString&)> makeHelpLabel;
-};
-
 std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const StandardShaderSettingsArgs& args)
 {
     // The selected shader's own settings (its //!PARAM blocks): description,
     // range and default from the shader file, saved as param_<name> - the
     // same keys the custom parameter table below shows.
     auto* settingsTitle = new QLabel(QStringLiteral("Shader settings"));
-    settingsTitle->setObjectName(QStringLiteral("config.shader.standard.settings_title"));
+    settingsTitle->setObjectName(QStringLiteral("vpv.shader.settings_title"));
     auto* settingsBox = new QWidget;
-    settingsBox->setObjectName(QStringLiteral("config.shader.standard.settings"));
+    settingsBox->setObjectName(QStringLiteral("vpv.shader.settings"));
     auto* settingsForm = new QFormLayout(settingsBox);
     settingsForm->setContentsMargins(0, 0, 0, 0);
     settingsForm->setHorizontalSpacing(18);
     settingsForm->setVerticalSpacing(8);
     auto* settingsNote = args.makeHelpLabel(QString());
-    settingsNote->setObjectName(QStringLiteral("config.shader.standard.settings_note"));
+    settingsNote->setObjectName(QStringLiteral("vpv.shader.settings_note"));
     auto* settingsReset = new QPushButton(QStringLiteral("Reset to shader defaults"));
-    settingsReset->setObjectName(QStringLiteral("config.shader.standard.settings_reset"));
+    settingsReset->setObjectName(QStringLiteral("vpv.shader.settings_reset"));
     settingsReset->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     args.detailsLayout->addWidget(settingsTitle);
     args.detailsLayout->addWidget(settingsBox);
@@ -73,7 +58,7 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
     // the relative GPU cost (+ small, ++ moderate, +++ large; from earlier measurements), whether the
     // motion (the de-judder's vectors) must be on, whether it is recommended, and where it is set.
     auto* addonsLabel = new QLabel;
-    addonsLabel->setObjectName(QStringLiteral("config.shader.standard.addons"));
+    addonsLabel->setObjectName(QStringLiteral("vpv.shader.addons"));
     addonsLabel->setWordWrap(true);
     addonsLabel->setTextFormat(Qt::RichText);
     addonsLabel->setVisible(false);
@@ -179,7 +164,7 @@ std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const S
             const double maximum = parameter.hasMaximum ? parameter.maximum : 1.0e6;
             const double current = std::max(minimum, std::min(configured ? stored : parameter.defaultValue, maximum));
             QWidget* control = nullptr;
-            const QString objectName = QStringLiteral("config.shader.standard.setting.") + parameter.name;
+            const QString objectName = QStringLiteral("vpv.shader.setting.") + parameter.name;
             const auto save = [args, key](const QString& text)
             {
                 const QString sec = args.currentSection();

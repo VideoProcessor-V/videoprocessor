@@ -105,3 +105,20 @@ void VpvConfigEditorAccess::RefreshLiveToggles(ConfigEditorWindow& win)
             QStringLiteral("Takes effect in VideoProcessor at once and is remembered when VP restarts."));
     }
 }
+
+void VpvConfigEditorAccess::UseProfileLive(ConfigEditorWindow& win, const QString& sectionPrefix, const QString& section)
+{
+    const auto* identity = ProfileGroups::ForSection(sectionPrefix.toStdString());
+    if (!identity || section.isEmpty()) return;
+    if (section.compare(sectionPrefix, Qt::CaseInsensitive) != 0 &&
+        !section.startsWith(sectionPrefix + u'.', Qt::CaseInsensitive))
+        return;
+    const QString name = section.compare(sectionPrefix, Qt::CaseInsensitive) == 0 ?
+        QStringLiteral("base") : section.mid(sectionPrefix.size() + 1);
+    win.runTargetCommand(QString::fromLatin1(identity->name), name, true, false);
+}
+
+bool VpvConfigEditorAccess::LiveTargetAvailable(const ConfigEditorWindow& win)
+{
+    return !win.noTarget_ && !win.manualCommandThread_;
+}

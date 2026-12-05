@@ -7,6 +7,8 @@
 #include <VP-V/modules/control/config/editor/Helpers.h>
 #include <VP-V/modules/control/config/editor/RetiredChoiceMigration.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
+#include <VP-V/modules/control/config/editor/VpvShortcutValidation.h>
+#include <VP-V/modules/control/config/editor/VpvStandardShaderSettings.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/control/config/config_pages/VpvBothPathwayCards.h>
@@ -448,6 +450,7 @@ public:
     bool saveChanges(QString* statusOut = nullptr);
     void discardEdits();
     void rebuildPages();
+    Vpv::UnitCard buildShaderSettingsCard();
     std::wstring loadedSidecarPath() const { return vpvDoc_ ? vpvDoc_->path : std::wstring(); }
 
 private:
@@ -2138,6 +2141,15 @@ void VpvConfigDialog::rebuildPages()
                 subs.push_back({ sub.name, sub.name, sub.description });
             return subs;
         };
+        vpvHost.useProfileLive = [self](const QString& section)
+        {
+            if (self && self->hostWin_)
+                VpvConfigEditorAccess::UseProfileLive(*self->hostWin_, QStringLiteral("vprenderer"), section);
+        };
+        vpvHost.liveTargetAvailable = [self]()
+        {
+            return self && self->hostWin_ && VpvConfigEditorAccess::LiveTargetAvailable(*self->hostWin_);
+        };
         vpvHost.openPage = [self](const QString& pageName)
         {
             if (self) self->selectPage(pageName);
@@ -2148,8 +2160,12 @@ void VpvConfigDialog::rebuildPages()
         };
         vpvHost.unitCards = [self](const QString& unitId)
         {
-            return self ? Vpv::WithGeneralPageCards(self->formApi_.kit, unitId, self->pageDir_.takeUnitCards(unitId))
-                : std::vector<Vpv::UnitCard>{};
+            if (!self) return std::vector<Vpv::UnitCard>{};
+            std::vector<Vpv::UnitCard> cards =
+                Vpv::WithGeneralPageCards(self->formApi_.kit, unitId, self->pageDir_.takeUnitCards(unitId));
+            if (unitId == QStringLiteral("output"))
+                cards.push_back(self->buildShaderSettingsCard());
+            return cards;
         };
 
         auto* vpvRoot = new QWidget;
@@ -2249,6 +2265,26 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
         QFile::copy(source, source + QStringLiteral(".before-overwrite.") + stamp + QStringLiteral(".bak"));
     }
+    // Shortcut conflicts block Apply (#55). The check runs on Bill's document (read only, for his fixed shortcuts) with
+    // vpv.cfg's [shortcuts] laid over a copy; only issues that name a shortcut VP-V's file sets are reported.
+    {
+        ConfigEditorCore::ConfigDocument merged;
+        if (const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr)
+            merged = *hostDoc;
+        std::set<QString> ownFields;
+        for (const auto& setting : vpvDoc_->SectionSettings("shortcuts"))
+        {
+            merged.SetKnown("shortcuts", setting.first.c_str(), setting.second);
+            ownFields.insert(QStringLiteral("config.shortcuts.") + QString::fromStdString(ConfigFile::NormalizeName(setting.first)));
+        }
+        for (const ConfigEditorShortcuts::ShortcutIssue& issue : ConfigEditorShortcuts::ShortcutIssues(merged))
+            if (ownFields.count(issue.field) || ownFields.count(issue.otherField))
+            {
+                setStatus(issue.message, true);
+                if (statusOut) *statusOut = issue.message;
+                return false;
+            }
+    }
     ConfigPageHost::BeforeSave(formApi_);
     const bool existedBefore = vpvDoc_->existedAtLoad;
     std::string error;
@@ -2276,6 +2312,66 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
             hostBridge_.notifyVideoProcessor();
     }
     return true;
+}
+
+// #53/#54: the settings of a shader profile of vpv.cfg ([shader.standard.*]), read from its shader file, and the list of
+// VP's add-ons for it. Everything is read from and written to vpv.cfg; Bill's shader page is not involved.
+Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
+{
+    auto* body = new QWidget;
+    auto* layout = new QVBoxLayout(body);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(8);
+    auto* profile = new QComboBox;
+    profile->setObjectName(QStringLiteral("vpv.shader.profile"));
+    profile->setAccessibleName(QStringLiteral("Shader profile (vpv.cfg)"));
+    auto* glsl = new QLineEdit;
+    glsl->setObjectName(QStringLiteral("vpv.shader.glsl_file"));
+    glsl->setAccessibleName(QStringLiteral("VP Renderer shader file"));
+    glsl->setReadOnly(true);
+    auto* none = vpvHelpLabel(QStringLiteral("No shader profile ([shader.standard.*]) is set in vpv.cfg."));
+    none->setObjectName(QStringLiteral("vpv.shader.none"));
+    if (vpvDoc_)
+        for (const std::string& name : vpvDoc_->SectionNamesWithPrefix("shader.standard"))
+            profile->addItem(QString::fromStdString(name), QString::fromStdString(name));
+    none->setVisible(profile->count() == 0);
+    layout->addWidget(none);
+    layout->addWidget(profile);
+    layout->addWidget(glsl);
+
+    QPointer<VpvConfigDialog> self(this);
+    ConfigEditorShaderSettings::StandardShaderSettingsArgs args;
+    args.receiver = body;
+    args.detailsLayout = layout;
+    args.glsl = glsl;
+    args.configPath = [self] { return self && self->hostBridge_.configPath ? self->hostBridge_.configPath() : QString(); };
+    args.isRemote = [self] { return !self || self->isRemoteTarget(); };
+    args.currentSection = [profile] { return profile->currentData().toString(); };
+    args.isLoading = [] { return false; };
+    args.getDocument = [self] { return self && self->loaded_ ? self->vpvDoc_.get() : nullptr; };
+    args.getValue = [self](const QString& section, const QString& key)
+    {
+        return self ? self->readSidecarValue(section, key) : QString();
+    };
+    args.markDirty = [self] { if (self) self->markDirty(); };
+    args.refreshRawParameters = std::make_shared<std::function<void()>>([] {});
+    args.makeHelpLabel = [](const QString& text) { return vpvHelpLabel(text); };
+    ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel(args);
+    auto showProfile = [self, profile, glsl]
+    {
+        glsl->setText(self ? self->readSidecarValue(profile->currentData().toString(), QStringLiteral("glsl_file")) : QString());
+    };
+    QObject::connect(profile, qOverload<int>(&QComboBox::currentIndexChanged), body, [showProfile](int) { showProfile(); });
+    showProfile();
+
+    Vpv::UnitCard card;
+    card.unit = QStringLiteral("output");
+    card.id = QStringLiteral("shader_settings");
+    card.title = QStringLiteral("Shader settings (VP-V shaders)");
+    card.help = QStringLiteral("The settings of a shader profile in vpv.cfg, read from its shader file, and VP's add-ons for it.");
+    card.body = body;
+    card.advanced = true;
+    return card;
 }
 
 void VpvConfigDialog::discardEdits()

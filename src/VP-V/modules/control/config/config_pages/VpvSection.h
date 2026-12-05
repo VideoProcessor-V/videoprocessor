@@ -77,6 +77,10 @@ namespace Vpv
 		std::function<std::vector<QWidget*>()> bothPathwayCards;
 		// The unit cards built elsewhere for a unit (taken: each is returned once); may be empty.
 		std::function<std::vector<UnitCard>(const QString& unitId)> unitCards;
+		// Live profile switch (the "Use in VP" button beside the profile picker): selects the profile in the running VP,
+		// and says whether a target is available; both may be empty (no button).
+		std::function<void(const QString& section)> useProfileLive;
+		std::function<bool()> liveTargetAvailable;
 	};
 
 	// Returns VP-V's property-scoped stylesheet for dark mode (highContrast == false) or

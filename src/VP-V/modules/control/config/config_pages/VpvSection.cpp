@@ -4591,6 +4591,25 @@ namespace Vpv
 		profileLabel->setToolTip(QStringLiteral("One renderer profile for both pages: choosing it here selects it in VP Renderer > Rendering, and the other way round."));
 		strip->addWidget(profileLabel);
 		strip->addWidget(profile, 1);
+		if (host.useProfileLive)
+		{
+			// Live switch (#4): the profile picker's own "Use in VP" button; it selects the shown profile in the running VP.
+			auto* liveToggle = new QPushButton(QStringLiteral("Use in VP"));
+			liveToggle->setObjectName(ObjectName(QStringLiteral("profile.live_toggle")));
+			liveToggle->setAccessibleDescription(QStringLiteral(
+				"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
+			liveToggle->setToolTip(QStringLiteral(
+				"Takes effect in VideoProcessor at once and is remembered when VP restarts. Needs a running target."));
+			strip->addWidget(liveToggle);
+			QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [state, host]()
+			{
+				if (host.useProfileLive) host.useProfileLive(state->profile);
+			});
+			state->refreshers.push_back([liveToggle, host](const std::shared_ptr<State>&)
+			{
+				liveToggle->setEnabled(host.liveTargetAvailable ? host.liveTargetAvailable() : true);
+			});
+		}
 		auto* devToggle = new QCheckBox(QStringLiteral("Show developer tools"));
 		devToggle->setObjectName(ObjectName(QStringLiteral("developer.toggle")));
 		devToggle->setChecked(false);
