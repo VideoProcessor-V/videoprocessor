@@ -349,8 +349,10 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(16, "light-level users", "VP-V/modules/repair", PathwayUnit::Repair, 50,
                             { kP12LightLevel, kP11RegionBlockStats }, own, "product.light_level"));
         // Scaling
+        // The P13 read (render-time source pl_frame, CflModule::Apply) is re-declared with its flag when the module gets a renderer
+        // call site: CflModule has no production caller today (P6-CATALOG, SCO-S-1; the row is in UnwiredConsumers()).
         r.push_back(MakeRow(11, "chroma from luma", "VP-V/modules/scaling/chroma_upscale", PathwayUnit::Scaling, 10,
-                            { kP10GrainSplit, kP10cGrainSplitChroma, kP13SourceRing }, lower, "product.chroma_cfl", false,
+                            { kP10GrainSplit, kP10cGrainSplitChroma }, lower, "product.chroma_cfl", false,
                             { kSourceGeometry }));
         // Row 3 declares what the module reads today (X8): the grain level P10g, acquired through the skeleton
         // (AdaptiveDownscaleStage.cpp: host.acquire or the frame memo, AcquireForm::Gpu) and fed to the blend through SetGrainLevel;
@@ -668,10 +670,6 @@ inline const std::vector<ConsumerFlag>& ConsumerFlags()
           "pixel evidence = the SourceFrameTap view (modules/input/source_analysis/identity/chain/ChainEstimator.cpp UpdateTap)" },
         { uint16_t(kCatalogConsumerIdBase + 8), kP4SourceStats, FlagKind::ViewIsActual, "D8",
           "APL / cut / fade fed from P4 via SourceResolutionMonitor (input/source_analysis/identity/SourceIdPipeline.h sample.apl / sample.cut)" },
-        // Chroma from luma is a placeholder module (scaling/chroma_upscale): CflModule has no production caller, so the declared P13
-        // read never happens (it was flagged ViewIsActual until P6-CATALOG). The row is also in UnwiredConsumers().
-        { uint16_t(kCatalogConsumerIdBase + 11), kP13SourceRing, FlagKind::NotRead, "C9b",
-          "no production caller (placeholder module scaling/chroma_upscale: CflModule::Apply is reached only by tests)" },
         // The debander declares P3 and reads the live matcher field at render through its Params (a view of P3's data).
         { uint16_t(kCatalogConsumerIdBase + 2), kP3AnalysisField, FlagKind::ViewIsActual, "C9b",
           "live matcher field read at render (repair/deband/VpDebander.cpp Params.field / grainError, filled by segments/EntrancePlanner.inl LiveFieldInto)" },
