@@ -1473,29 +1473,15 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 		device);
 }
 
-namespace
-{
-	// True when the display runs at a whole multiple of the content rate (derived, never a fixed list); integer-Hz reports
-	// of 59.94 / 23.976 style rates are why the tolerance is 2 percent of the multiple.
-	bool IsWholeMultiple(double displayHz, double contentHz)
-	{
-		if (!(displayHz > 0.0) || !(contentHz > 0.0))
-			return true;
-		const double ratio = displayHz / contentHz;
-		const double nearest = std::floor(ratio + 0.5);
-		return nearest >= 1.0 && std::fabs(ratio - nearest) <= 0.02 * nearest;
-	}
-}
-
 void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)
 {
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return;
 	const double contentHz = interlaced ? inputHz * 2.0 : inputHz;
-	const double keptHz = switchWanted ? MonitorRefreshHz(s->videoHwnd) : 0.0;
-	const bool kept = switchWanted && contentHz > 0.0 && keptHz > 0.0 && !IsWholeMultiple(keptHz, contentHz);
-	s->SyncFallback(FallbackCatalog::RefreshRate(kept, contentHz, keptHz, "the display did not take a matching mode"));
+	const MonitorRefreshReading kept = switchWanted ? MonitorExactRefreshHz(s->videoHwnd) : MonitorRefreshReading{};
+	const bool mismatch = switchWanted && contentHz > 0.0 && kept.hz > 0.0 && !RefreshRateMatches(kept.hz, contentHz, kept.exact);
+	s->SyncFallback(FallbackCatalog::RefreshRate(mismatch, contentHz, kept.hz, "the display did not take a matching mode"));
 }
 
 void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired)

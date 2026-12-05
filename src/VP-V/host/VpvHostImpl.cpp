@@ -59,6 +59,7 @@
 #include <VP-V/modules/colour/VpvRenderParameters.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/motion/estimation/MatcherSettings.h>
+#include <VP-V/modules/output/presentation/MonitorRefreshQuery.h>
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
 
 #include <chrono>
