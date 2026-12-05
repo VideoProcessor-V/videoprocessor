@@ -13705,6 +13705,54 @@ fp live=g3 restart=g3
 + deband=0
 + sigmoid=0
 + profileValues=
+### motion_estimate_ahead_spare=auto
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### motion_estimate_ahead_spare=on
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### motion_estimate_ahead_spare=off
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### motion_estimate_ahead_spare=zzz_invalid
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
 ### motion_history_fixes=on
 fp live=g3 restart=g3
 + rule=
