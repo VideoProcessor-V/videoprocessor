@@ -443,6 +443,29 @@ void VpvHostAccess::OnFrameDequeued(
 	OnFrameDequeued(r, static_cast<const void*>(&state), frame, sourceSequence, frameGeneration);
 }
 
+// Pins Bill's TemporalRenderer::Begin signature: BeginResolvedMotion below mirrors Bill's call argument for argument.
+static_assert(std::is_same<decltype(&TemporalRenderer::Begin),
+	void (TemporalRenderer::*)(const MotionConfig::Settings&, double, double, bool, int,
+		uint64_t, uint64_t, double, bool, bool, bool)>::value,
+	"Bill changed TemporalRenderer::Begin: re-check VPV BeginResolvedMotion");
+
+// VPV-GATED
+template<class VideoStatePtrT>
+bool VpvHostAccess::BeginResolvedMotion(LibplaceboVideoRenderer& r, double captureRateHz, const VideoStatePtrT& state,
+	uint64_t epoch, uint64_t sequence, double pts, bool discontinuity, bool subtitleComposition, bool cadenceRepeat)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway) return false;
+	MotionConfig::Settings resolved;
+	if (!TryResolvedMotionSettings(r, resolved)) return false;
+	const bool interlaced = state && state->displayMode && state->displayMode->IsInterlaced();
+	const int order = state && state->displayMode ? static_cast<int>(state->displayMode->FirstFieldOrder()) : 0;
+	r.m_impl->temporalRenderer.Begin(resolved, captureRateHz,
+		r.m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+		interlaced, order, epoch, sequence, pts, discontinuity, subtitleComposition, cadenceRepeat);
+	return true;
+}
+
 // VPV-GATED
 template<class VideoStatePtrT, class ConvertedPayloadPtrT>
 void VpvHostAccess::PlanOutputs(LibplaceboVideoRenderer& r, uint64_t sourceSequence, uint64_t frameGeneration,

@@ -507,7 +507,6 @@ void LibplaceboPluginVideoRenderer::SetPostStallResetTelemetrySuppressedUntil(ui
 		m_renderer->SetPostStallResetTelemetrySuppressedUntil(untilMs); // VPV-HOOK
 } // VPV-HOOK
 
-
 bool LibplaceboPluginVideoRenderer::RefreshShaderRule(
 	CString& activeRule,
 	bool& rendererRestartRequired)
