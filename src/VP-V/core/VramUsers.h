@@ -45,6 +45,7 @@ inline const char* VramUserName(uint16_t id)
     case kUserLongPair: return "long-pair optical flow";
     case kUserMotionMatcher: return "motion engine matcher";
     case kUserDitherNeed: return "dither need map";
+    case kUserNvofCamera: return "camera optical-flow session";
     default: break;
     }
     return "";
