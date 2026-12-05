@@ -184,6 +184,8 @@ namespace FastObjects
 		SchedulerMode CurrentMode() const { return currentMode_; }
 		uint32_t QuietFrames() const { return quietFrames_; }
 		uint32_t TotalClutterOverflows() const { return totalClutterOverflows_; }
+		// FC #10: cumulative storm vetoes: Dormant wake + Active hold here, plus the trajectory's ball-birth promotion.
+		uint32_t StormSuppressed() const { return stormWakeSuppressed_ + trajectory_.StormSuppressed(); }
 		const TrajectoryTracker& Trajectory() const { return trajectory_; }
 		// Read-only Stage A scratch of the last CPU PushFrame (z map, sample mask, large-object blocks): diagnostics only.
 		const ResidualWorkspace& StageAWorkspace() const { return residualWs_; }
@@ -283,6 +285,7 @@ namespace FastObjects
 		uint32_t tentativeHoldFrames_ = 0;
 		uint32_t dormantTick_ = 0;
 		uint32_t totalClutterOverflows_ = 0;
+		mutable uint32_t stormWakeSuppressed_ = 0;   // incremented from the const wake predicate
 		bool prevFrameWasOverflow_ = false; // M7-AUD-M3: cap cameraBridgeOnly strictly to 1 consecutive overflow frame
 
 		// M9: Dormant scout history + multi-frame composed camera chain (exact across K-frame Q4 heartbeat gaps).

@@ -43,6 +43,10 @@ namespace FastObjects
 	constexpr int kHotspotGridW = 64;                          // 16:9 coarse clutter-hotspot map
 	constexpr int kHotspotGridH = 36;
 	constexpr int kHotspotGridCells = kHotspotGridW * kHotspotGridH;
+	// LS-MO-CONS item 7 (FC #10): the bright clutter-storm ceiling. More than this many strong compact open-air blobs at once is
+	// treated as a storm (confetti, sparks, crowd pan) and does not wake or hold the tracker or promote ball births. 4 is the
+	// "1-4 balls in a busy sports scene" tuning (= kMaxDormantScoutClusters / 2 in FastObjectTracker.h); configurable, default unchanged.
+	constexpr uint32_t kDefaultStormCeiling = 4u;
 	constexpr uint32_t kDormantIdleFrames = static_cast<uint32_t>(VpSkeleton::kAheadCeiling); // Frame CAP of the quiet run (ring-bound)
 	constexpr int kActiveTileSamples = 64;                     // 64x64 working-plane tile = 16x16 active cells of 4x4 samples
 	constexpr uint32_t kDefaultActiveTileCap = 32u;            // 32 tiles x 64x64 = 131,072 samples (~6.3% of 4K half-res)
@@ -634,6 +638,7 @@ namespace FastObjects
 		uint32_t hotspotSuppressedBlobs = 0;
 		uint32_t centroidFallbackTracks = 0;
 		uint32_t clutterOverflowCount = 0;
+		uint32_t stormSuppressed = 0;    // FC #10: cumulative storm vetoes (wake, hold, ball-birth promotion); visible, never silent
 		uint32_t quietFrames = 0;
 		bool clutterOverflow = false;
 		bool causalMode = false;
@@ -784,6 +789,7 @@ namespace FastObjects
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
 		uint32_t activeTileCap = kDefaultActiveTileCap;            // M9: max 64x64 active tiles per frame (clamped [1, kMaxActiveTilesHardCap])
+		uint32_t stormCeiling = kDefaultStormCeiling;              // FC #10: key fast_object_storm_ceiling; clamped [1, kMaxBlobs]; default = the old literal 4
 		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
 		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant
 		uint32_t dormantHeartbeatFrames = 0;                       // M9: 0 = derive from dormantHeartbeatSec & dt (clamped [2, 6]); > 0 = override

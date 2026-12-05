@@ -174,6 +174,7 @@ namespace FastObjects
 		hasResyncGeneration_ = false;
 		lastResyncGeneration_ = 0;
 		totalClutterOverflows_ = 0;
+		stormWakeSuppressed_ = 0;
 	}
 
 	uint32_t FastObjectTracker::DormantIdleFramesFor(const Config& cfg, double dtSec)
@@ -278,6 +279,7 @@ namespace FastObjects
 		out.diag.p8SplitRecoveries = d.p8SplitRecoveries;
 		out.diag.largeBallNvofAccepted = d.largeBallNvofAccepted;
 		out.diag.clutterOverflowCount = totalClutterOverflows_;
+		out.diag.stormSuppressed = StormSuppressed();
 		out.diag.quietFrames = quietFrames_;
 	}
 
@@ -685,11 +687,14 @@ namespace FastObjects
 	{
 		if (candCount == 0u || ballCandCount == 0u)
 			return false;
-		// Dense bright clutter-storm guard (half of kMaxDormantScoutClusters = 4 strong compact open-air blobs simultaneously):
+		// Dense bright clutter-storm guard (Config::stormCeiling, default 4 = half of kMaxDormantScoutClusters, strong compact open-air blobs simultaneously):
 		// chaotic crowd-pan / confetti / sparks stay asleep rather than waking on random coincidences, while busy sports
 		// scenes (20+ filtered player/limb fragments + 1..4 real compact balls) wake cleanly.
-		if (strongBallCount > (kMaxDormantScoutClusters / 2u))
+		if (strongBallCount > std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs))
+		{
+			++stormWakeSuppressed_;
 			return false;
+		}
 		// (a) Isolated strong ball candidate (1-2 strong >= 6-sigma compact ball candidates within scout capacity).
 		const bool isolatedStrong = (strongBallCount >= 1u && strongBallCount <= 2u &&
 			ballCandCount <= kMaxDormantScoutClusters &&
@@ -1833,7 +1838,7 @@ namespace FastObjects
 			currentMode_ = activeTier;
 		}
 		else if (!stageA.clutterOverflow && activeStrongBallBlobs >= 1u &&
-			activeStrongBallBlobs <= (kMaxDormantScoutClusters / 2u) &&
+			activeStrongBallBlobs <= std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs) &&
 			tentativeHoldFrames_ < TentativeHoldFramesFor(cfg, in.dtFromPrevSec) && trajectory_.HasPromisingTentativeTrack())
 		{
 			// Keep Active awake cleanly while a strong multi-frame tentative track is completing Stage B confirmation
@@ -1881,6 +1886,7 @@ namespace FastObjects
 			outTrackSet.frameIndex = targetFrameIndex;
 			outTrackSet.hasFrame = true;
 			outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;
+			outTrackSet.diag.stormSuppressed = StormSuppressed();
 			outTrackSet.diag.quietFrames = quietFrames_;
 			return false;
 		}
@@ -2081,6 +2087,7 @@ namespace FastObjects
 				if (frameDiag)
 					CopyDiag(*frameDiag, outTrackSet);
 				outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;
+				outTrackSet.diag.stormSuppressed = StormSuppressed();
 				outTrackSet.diag.quietFrames = quietFrames_;
 				return false;
 			}
@@ -2092,6 +2099,7 @@ namespace FastObjects
 		{
 			outTrackSet.Clear(currentMode_, AbstainReason::CausalNoLookAhead);
 			outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;
+			outTrackSet.diag.stormSuppressed = StormSuppressed();
 			outTrackSet.diag.quietFrames = quietFrames_;
 			return false;
 		}
