@@ -1076,9 +1076,10 @@ namespace LedDrive
 		lastMeasuredSequence = 0;
 		if (!compensating)
 			return;
-		// SCO-D-3: a landing queued before the restart (a CNTR the old source asked for) must never land after
-		// it: both queues are dropped here and the models take the reset values below.
-		commands.clear();
+		// SCO-D-3: a CNTR landing queued before the restart (one the old source asked for) must never land
+		// after it: that queue is dropped here and contrastModel takes the reset value below. The LPW1 queue
+		// is kept: those levels were already written to the port and still land physically, and the restart
+		// sends no light reset, so ledModel must keep following them.
 		contrastCommands.clear();
 		// CNTR: the safe baseline at once; never the old source's level held above the new need.
 		if (driver)
@@ -1090,10 +1091,8 @@ namespace LedDrive
 		}
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
-		// SCO-D-3: CNTR 50 lands in the model now (the reset command is sent above); the light is the value
-		// the reset sends, i.e. the level the models already hold (the reset changes CNTR only).
+		// SCO-D-3: CNTR 50 lands in the model now (the reset command is sent above).
 		contrastModel.Reset(pairing.Light(50));
-		ledModel.Reset(LedFractionLocked(modelledLevel));
 		recovery.Stop();
 		pendingRecovery = false;
 		pendingRecoverySequence = 0;
