@@ -717,6 +717,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		&detailPulse.LastP11CropNote()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
+	// Hooks that did not load or were disabled at runtime (the chain republishes on every change): shown, never log-only.
+	SyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));
 }
 
 EntranceSegment::Bindings VpvHostAccess::ImplState::EntranceBindings()
@@ -1468,6 +1470,42 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 		&s,
 		static_cast<pl_gpu>(gpu),
 		device);
+}
+
+namespace
+{
+	// True when the display runs at a whole multiple of the content rate (derived, never a fixed list); integer-Hz reports
+	// of 59.94 / 23.976 style rates are why the tolerance is 2 percent of the multiple.
+	bool IsWholeMultiple(double displayHz, double contentHz)
+	{
+		if (!(displayHz > 0.0) || !(contentHz > 0.0))
+			return true;
+		const double ratio = displayHz / contentHz;
+		const double nearest = std::floor(ratio + 0.5);
+		return nearest >= 1.0 && std::fabs(ratio - nearest) <= 0.02 * nearest;
+	}
+}
+
+void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	const double contentHz = interlaced ? inputHz * 2.0 : inputHz;
+	const double keptHz = switchWanted ? MonitorRefreshHz(s->videoHwnd) : 0.0;
+	const bool kept = switchWanted && contentHz > 0.0 && keptHz > 0.0 && !IsWholeMultiple(keptHz, contentHz);
+	s->SyncFallback(FallbackCatalog::RefreshRate(kept, contentHz, keptHz, "the display did not take a matching mode"));
+}
+
+void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired)
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	const FallbackCatalog::SubtitleLoss loss = failed > 0 ? FallbackCatalog::SubtitleLoss::WorkerError :
+		dropped > 0 ? FallbackCatalog::SubtitleLoss::JobsDropped :
+		expired > 0 ? FallbackCatalog::SubtitleLoss::CueDropped : FallbackCatalog::SubtitleLoss::None;
+	s->SyncFallback(FallbackCatalog::SubtitleDetection(loss));
 }
 
 // CF-C LUT: W6 called this at the top of ConfigureDisplayLutForTarget; REGRAFT-1 dropped it, so calibration_lut_stage

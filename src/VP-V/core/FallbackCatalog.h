@@ -152,8 +152,6 @@ namespace FallbackCatalog
 	const char* NoPairNote(NoPairCause cause);
 	Decision Motion(bool opticalFlowRequested, bool engineFailed, bool aheadProducerStopped,
 		const std::string& error = std::string(), NoPairCause noPair = NoPairCause::None);
-	Decision TdMotionSource(bool sustainedAbsent, const std::string& why);
-	Decision ComposedVectors(bool engaged, const std::string& text);
 	// OD-2 2026-12-05: an explicit Bill chroma_upscaler / dithering replaced by VP-V on the VP-V pathway.
 	std::string BillChoiceReplacedText(const std::string& billValue, const std::string& vpvValue);
 	Decision BillChoicesReplaced(const std::string& replacements);
@@ -313,7 +311,6 @@ namespace FallbackCatalog
 	Decision SkeletonGpuGapAhead(bool ahead);
 	Decision SkeletonGpuGapOff(bool off);
 	Decision SkeletonGpuShed(const std::string& products);
-	Decision SkeletonAdmission(const std::string& note);
 	Decision SkeletonOverload(bool engaged, const std::string& line);
 	Decision SkeletonGpuMemory(const std::string& why);
 	Decision SkeletonGpuFailed(uint64_t failures, const std::string& lastError);
