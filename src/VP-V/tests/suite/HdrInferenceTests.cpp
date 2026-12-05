@@ -836,10 +836,88 @@ namespace Tests
 			Assert::IsTrue(pq.second == HdrInferenceState::InferredPq, L"the PQ grade stays PQ");
 		}
 
+		// LS-IN-SRM HI-4, owner option A (blue claude/ls-in-srm-hi4; red does not read it). Tier: CPU. SDR evidence also needs the
+		// active picture's p95 at or above the diffuse-white cut HdrInference::SdrDiffuseWhiteCutCode (read from production, no
+		// literal cut here). Checks:
+		// (a) the cut lies strictly between the PQ BT.2408 diffuse white (203 nits: 64 + 876 x PqOetf(203) ~ 572.6, derived here
+		//     from the PQ formula) and the lowest SDR p95 measured over the SDR scenes (code 587, kLowestMeasuredSdrP95: option-A brief data);
+		// (b) a flat frame whose p95 is the first code at or above the cut, with 1% highlights at SDR white 940 (5x the 0.2%
+		//     highFraction, p99.9 = 940), IS SDR evidence; (c) the same frame one code lower, with the SAME highlight positions, is
+		//     NOT, and the disarm is visible: HdrVetoFrameStats::diffuseBlocked is set and the FallbackCatalog entry
+		//     "input.hdr_veto_diffuse" is engaged, naming the frame's diffuse white p95 and the cut it needed (diffuseNeeded, the cut
+		//     rounded up), both as the host passes them; (d) negative control: SDR in a BT.2020 container (the 20 SDR scenes
+		//     of TenThousandNitGradeWithSpecularsNeverArmsTheVeto) still vetoes. The p95 of a flat body with 1% highlights is the
+		//     body code (the highlights sit above the 95th percentile).
+		// Old behaviour that fails it: no diffuse-white condition (no cut, no entry); the "below" frame is evidence.
+		TEST_METHOD(HdrVetoDiffuseWhiteCutBoundaryAndVisibleDisarm)
+		{
+			constexpr double kLowestMeasuredSdrP95 = 587.0;   // blue's measurement of the SDR scenes' p95 (option A brief)
+			const HdrVetoThresholds th;
+			const double cut = HdrInference::SdrDiffuseWhiteCutCode(th);
+			const double pq203 = 64.0 + 876.0 * PqOetf(203.0);
+			char line[200];
+			snprintf(line, sizeof(line), "cut %.3f; PQ 203-nit diffuse white %.3f; lowest measured SDR p95 %.0f\n", cut, pq203, kLowestMeasuredSdrP95);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(cut > pq203 && cut < kLowestMeasuredSdrP95, L"the cut lies strictly between PQ 203-nit white and the lowest SDR p95");
+			const size_t samples = static_cast<size_t>(COLUMNS) * ROWS;
+			auto frame = [&](int body) {
+				std::vector<uint16_t> g(samples, static_cast<uint16_t>(body));
+				for (size_t k = 0; k < samples / 100; ++k)   // exactly 1%, distinct positions (7919 is coprime with 14,400)
+					g[(k * 7919u + 13u) % samples] = SdrCode(1.0);
+				return g;
+			};
+			const int atOrAbove = static_cast<int>(std::ceil(cut));
+			const HdrVetoFrameStats above = Measure(frame(atOrAbove));
+			const HdrVetoFrameStats below = Measure(frame(atOrAbove - 1));
+			Assert::IsTrue(above.activePicture && below.activePicture, L"fixture: active pictures");
+			Assert::IsTrue(below.fractionAtHigh >= th.highFraction && below.p999 >= th.p999Code, L"fixture: the highlight rules alone would fire");
+			Assert::IsTrue(above.sdrEvidence, L"p95 at or above the cut, with highlights: SDR evidence");
+			Assert::IsFalse(above.diffuseBlocked, L"above the cut nothing is blocked");
+			Assert::IsFalse(below.sdrEvidence, L"p95 one code below the cut, same highlights: not SDR evidence");
+			Assert::IsTrue(below.diffuseBlocked, L"the disarm is visible on the observation (diffuseBlocked)");
+			Assert::AreEqual(atOrAbove - 1, static_cast<int>(below.diffuseWhite), L"diffuseWhite is the frame's p95 code");
+			Assert::AreEqual(atOrAbove, static_cast<int>(below.diffuseNeeded), L"diffuseNeeded is the cut rounded up");
+			// The host passes the frame's own diffuseWhite (p95 code) and diffuseNeeded (the cut rounded up), as here.
+			const FallbackCatalog::Decision shown = FallbackCatalog::HdrVetoDiffuse(below.diffuseBlocked, below.diffuseWhite, below.diffuseNeeded);
+			const std::string detail = "entry '" + shown.id + "': " + shown.reason;
+			Logger::WriteMessage((detail + "\n").c_str());
+			Assert::AreEqual(std::string("input.hdr_veto_diffuse"), shown.id, L"the entry id");
+			Assert::IsTrue(shown.engaged, std::wstring(detail.begin(), detail.end()).c_str());
+			const std::string p95Text = "diffuse white p95 " + std::to_string(below.diffuseWhite);
+			const std::string cutText = "below the SDR cut " + std::to_string(below.diffuseNeeded);
+			Assert::IsTrue(shown.reason.find(p95Text) != std::string::npos, L"the entry names the frame's diffuse white p95");
+			Assert::IsTrue(shown.reason.find(cutText) != std::string::npos, L"the entry names the cut the frame needed");
+			const FallbackCatalog::Decision released = FallbackCatalog::HdrVetoDiffuse(above.diffuseBlocked, above.diffuseWhite, above.diffuseNeeded);
+			Assert::IsFalse(released.engaged, L"control: no entry above the cut");
+			// (d) SDR in BT.2020 still vetoes.
+			uint64_t now = 0;
+			HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+			for (uint32_t seed = 1; seed <= 20; ++seed)
+			{
+				const HdrVetoFrameStats stats = Measure(SdrGrid(SceneLinear(seed, 1.0 + (seed % 3) * 0.6, 0.01)));
+				for (uint64_t t = 0; t < 1000; t += 50)
+				{
+					HdrPictureObservation picture;
+					picture.measured = stats.measured;
+					picture.activePicture = stats.activePicture;
+					picture.sdrEvidence = stats.sdrEvidence;
+					picture.cut = t == 0;
+					picture.fractionAt880 = stats.fractionAtHigh;
+					picture.p999 = stats.p999;
+					tracker.OnPicture(picture, now);
+					now += 50;
+				}
+			}
+			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr, L"control: SDR in a BT.2020 container still vetoes");
+		}
+
 		TEST_METHOD(VetoStatisticsThresholdsAndLetterboxCrop)
 		{
 			// 0.2% of the active area at 940 is evidence; 0.1% is not.
-			std::vector<uint16_t> grid(COLUMNS * ROWS, 500);
+			// HI-4 option A (owner, pre-authorised edit): SDR evidence also needs the picture's p95 at or above the diffuse-white cut,
+			// so the flat base sits at 587, the lowest p95 blue measured over the SDR scenes (an SDR level, above the cut), not 500.
+			// It stays below p999Code 870, so the highlight share alone still decides between 0.1% and 0.25% as before.
+			std::vector<uint16_t> grid(COLUMNS * ROWS, 587);
 			for (int i = 0; i < COLUMNS * ROWS / 1000; ++i)
 				grid[i * 997 % grid.size()] = 940;
 			auto stats = Measure(grid);
