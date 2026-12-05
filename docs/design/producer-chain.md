@@ -10,7 +10,7 @@ Counts: R 30, X 3, N 1, NP 33.
 |---|---|---|---|---|---|
 | **P0** p0_rebase_decision | - | RebaseOwnerFills.cpp | (no inputs) | - | |
 | **P1** p1_half_luma | L-B4 | LaneCpuProducts.h<br>P1CpuFill.cpp<br>P1GpuFill.cpp | (no inputs) | - | |
-| **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:239; MotionAheadProducer.cpp:1435; MotionAheadProducer.cpp:1569 |
+| **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:239; MotionAheadProducer.cpp:1436; MotionAheadProducer.cpp:1570 |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2695; DejudderWarp.cpp:2726; DejudderWarp.cpp:2729 / flag NotYetConsumed: C9 |
 | **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2695; DejudderWarp.cpp:2726; DejudderWarp.cpp:2729 / flag NotYetConsumed: C9 |
 |  |  |  | P2 | R | DejudderWarp.cpp:3836; DejudderWarp.cpp:3837 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
