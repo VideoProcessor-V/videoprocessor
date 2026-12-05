@@ -8,6 +8,7 @@
 
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -1224,6 +1225,85 @@ namespace TextureRestoreTestsNs
 			pl_tex_destroy(gpu, &fieldTex);
 		}
 
+		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
+		// (Params::sourceHz 0) falls back to kReferenceHz for the reference decay. That assumption must be visible: the module
+		// goes through GeneralRate::NoteFallback with the site "texture_restore", so the site is listed by
+		// GeneralRate::AssumedRatesSnapshot() (FallbackCatalog::RateAssumed) with kReferenceHz while the rate is unknown, and
+		// removed once it is measured again. The value itself is unchanged: sourceHz 0 gives exactly the pictures of
+		// sourceHz = kReferenceHz. RED at e25669215: nothing lists the site (the fallback was silent).
+		// Negative control: the same frames with a measured rate only (24 Hz, then kReferenceHz itself) never list the site.
+		// The registry is process-wide: the site is cleared first (an earlier module may have left it listed), and the
+		// measured-only run comes after the run that ends measured.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			const char* const site = "texture_restore";
+			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
+			std::mt19937 rng(1212u);
+			const Image scene = Scene(kW, kH, rng);
+			std::vector<Image> inputs;
+			std::vector<pl_tex> textures;
+			for (int t = 0; t < kFrames; ++t)
+			{
+				inputs.push_back(Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0)));
+				textures.push_back(UploadLuma(gpu, inputs.back()));
+				Assert::IsNotNull(textures.back());
+			}
+			auto listedHz = [&](double& hz) {
+				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+					if (entry.site == site)
+					{
+						hz = entry.hz;
+						return true;
+					}
+				return false;
+			};
+			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
+			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
+				TextureRestore::Module module;
+				P11MemoRig rig(gpu);
+				for (int t = 0; t < kFrames; ++t)
+				{
+					const uint64_t sequence = 1200u + static_cast<uint64_t>(t);
+					rig.Offer(sequence, inputs[static_cast<size_t>(t)]);
+					const bool middle = t >= kPhase && t < 2 * kPhase;
+					TextureRestore::Params p = Frame(sequence, TextureRestore::kDefaultCap, middle ? unknownHz : 24.0);
+					p.sceneReader = &NoCutReader;
+					p.memo = &rig.memo;
+					pl_frame out{};
+					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(textures[static_cast<size_t>(t)]), p, out),
+						Wide(module.LastError()).c_str());
+					outputs.push_back(Download(gpu, out.planes[0].texture));
+					double hz = 0.0;
+					const bool listed = listedHz(hz);
+					char text[160];
+					snprintf(text, sizeof(text), "frame %d, sourceHz %.3f: site %s (%.3f Hz)", t, p.sourceHz, listed ? "listed" : "not listed", hz);
+					Logger::WriteMessage(text);
+					if (middle && expectListed)
+					{
+						Assert::IsTrue(listed, (L"sourceHz 0: \"texture_restore\" is listed as an assumed rate; " + Wide(text)).c_str());
+						Assert::AreEqual(TextureRestore::kReferenceHz, hz, 0.0, L"the assumed value is kReferenceHz, unchanged");
+					}
+					else
+						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + Wide(text)).c_str());
+				}
+				module.Release(gpu);
+			};
+			GeneralRate::MarkMeasured(site);
+			std::vector<Image> unknown, measured;
+			run(0.0, true, unknown);
+			run(TextureRestore::kReferenceHz, false, measured);   // negative control: measured only, the same value
+			for (size_t t = 0; t < unknown.size(); ++t)
+				Assert::AreEqual(0.0, MaxAbsDiff(unknown[t], measured[t]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
+			for (pl_tex& tex : textures)
+				pl_tex_destroy(gpu, &tex);
+		}
+
 		TEST_METHOD(TextureRestoreGpuSceneVerdictRestartsAndMissingIsCounted)
 		{
 			// Registered fix D8: the references restart on the shared judge's verdict (cut) and on a missing scene record (counted), never on a
@@ -1869,8 +1949,9 @@ namespace TextureRestoreTestsNs
 		}
 
 		// W23-B3 M2#12 / HIGH #3: end-to-end TextureRestore::Module::Apply exercises vector-veto with trusted P7
-		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: default params.vectorVeto=true suppresses
-		// restart (SceneVectorVetoes() >= 1, keeps references); negative control params.vectorVeto=false restarts.
+		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: the veto is set explicitly (params.vectorVeto=true; the
+		// module default is false and the planner sets it) and suppresses the restart (SceneVectorVetoes() >= 1, keeps
+		// references); negative control params.vectorVeto=false restarts.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuVectorVetoSuppressesPanCutRestart)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1962,7 +2043,8 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modNoVeto.mod.Apply(gpu, dev.dispatch, LumaFrame(inputs[k]), pNoVeto, outNoVeto), Wide(modNoVeto.mod.LastError()).c_str());
 			}
 
-			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(), L"TR with default vectorVeto=true vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(),
+				L"TR with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, modVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, modNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, modNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts references");

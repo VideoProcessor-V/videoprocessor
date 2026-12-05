@@ -32,6 +32,7 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\colour\appearance\tests\Cam16LutRebakeDecisionTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\appearance\tests\AmbientSensorLifecycleTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\FileSideDataTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\SceneDescriptorTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\ContentIntentTests.cpp" />
@@ -77,6 +78,9 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\NativeReadbackFenceTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\NativeReadbackLeakTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\capture\tests\CaptureUnpackHookTests.cpp">
@@ -602,6 +606,9 @@
     <ClCompile Include="..\VP-V\modules\output\calibration_lut\tests\CalibrationLutHostTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\tests\CalibrationLutPatchOwnerTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\suite\SdrToneShapeWtwTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\BugHunt20261017CaptureTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\BugHunt2GuiTests.cpp" />
@@ -681,6 +688,7 @@
     <ClCompile Include="..\VP-V\tests\suite\RepairTextureIdleTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\TextureRestorePRepairTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvTrimSelectionTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvTrimsAboveWhiteTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvDolbyStyleTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvHostStageTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvSyntheticIdentityTests.cpp" />
@@ -783,6 +791,8 @@
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\LedFadeU7Tests.cpp" />
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\SourceStatsDisplayTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedDriveCompensateTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\suite\LedRestoreLevelTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\suite\LedRestoreLevelContractTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedCntrNeedTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedScriptCorrelationTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\CrashStateTests.cpp" />
@@ -878,6 +888,12 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\tests\CrossfadeMixFallbackApiTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\OutputEncodingRepairDisableSourceTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\tests\OutputEncodingRepairDisableApiTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\tests\CombinationRunnerTests.cpp">
@@ -1045,6 +1061,12 @@
     <ClCompile Include="..\VP-V\modules\scaling\shared\tests\ScalerPassTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\scaling\shared\tests\ScalingGpuLifetimeTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\scaling\shared\tests\HybridBlendClosedFormTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\scaling\chroma_upscale\basic\BasicChromaGpu.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -1147,6 +1169,9 @@
     <ClCompile Include="..\VP-V\modules\input\source_analysis\lane\tests\LaneGpuRegionKernelWarpTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\lane\tests\RegionCropOwnerE3bTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\source_analysis\lane\LaneGpuLightKernel.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -1194,6 +1219,7 @@
     <ClInclude Include="..\VP-V\modules\scaling\output\tests\HybridWeightOracle.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanScenarios.h" />
     <ClInclude Include="..\VP-V\tests\support\RealClipLibrary.h" />
+    <ClInclude Include="..\VP-V\tests\support\DvTrimsContractReference.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelGolden.generated.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelCrossCheck.generated.h" />
   </ItemGroup>
@@ -1425,6 +1451,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitCropVariantTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\CropVariantE3bTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitV3CostBench.cpp">
