@@ -149,10 +149,21 @@ namespace Vpv
 		}
 
 		bool SkeletonGpuDispatcher::Configure(const VpSkeleton::Graph& graph, const VpSkeleton::Registry& reg,
-			const VpSkeleton::TierPlan& plan, Dims dims, uint32_t settingsGen, bool oldJobsJoined)
+			const VpSkeleton::TierPlan& plan, Dims dims, uint32_t settingsGen, bool oldJobsJoined,
+			const std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* carriedSlots,
+			std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* uncarriedOut)
 		{
 			if (!Valid())
 				return Fail("no GPU device for the analysis products");
+			auto sameLayout = [](const VpSkeleton::ProductTexLayout& a, const VpSkeleton::ProductTexLayout& b) -> bool {
+				if (a.terms.size() != b.terms.size())
+					return false;
+				for (size_t i = 0; i < a.terms.size(); ++i)
+					if (a.terms[i].shift != b.terms[i].shift || a.terms[i].fmt != b.terms[i].fmt
+						|| a.terms[i].absW != b.terms[i].absW || a.terms[i].absH != b.terms[i].absH)
+						return false;
+				return true;
+			};
 			uint64_t key = Mix(Mix(0xCBF29CE484222325ull, dims.width), dims.height);
 			size_t maxGpuRing = 0;
 			for (const Node& n : graph.nodes)
@@ -175,55 +186,40 @@ namespace Vpv
 			if (rebuildTextures)
 			{
 				NotePeakBytes();
-				// W23-SK-M2: preserve measured per-product GPU cost across same-dims graph re-plans so the gap
-				// scheduler never loses its measured cost history on non-size reconfigures.
-				std::map<ProductId, std::pair<GpuProductCost, uint64_t>> savedCosts;
-				if (!sizeChanged)
-				{
-					for (const auto& kv : m_products)
-						savedCosts[kv.first] = std::make_pair(kv.second.cost, kv.second.lastNs);
-				}
-				if (oldJobsJoined)
-				{
-					// K#12 (PERF-6) + W23-SK-B1: old workers/jobs are already joined; drop unpinned textures before
-					// allocating replacements so peak VRAM stays <= max(old, new). If an external Acquire reader still
-					// holds keepAlive (use_count > 1), move to m_graveyard so its pl_tex stays valid until released.
-					FlushReleases();
-					for (auto& kv : m_products)
+				auto releaseOldProduct = [&](ProductState& oldPs) {
+					if (oldPs.tex)
 					{
-						if (kv.second.tex)
+						if (oldJobsJoined && oldPs.tex.use_count() == 1)
 						{
-							if (kv.second.tex.use_count() > 1)
-							{
-								m_graveyard.push_back(std::move(kv.second.tex));
-								++m_counters.releasesQueued;
-							}
-							else
-							{
-								kv.second.tex.reset();
-								++m_counters.releasesDone;
-							}
+							oldPs.tex.reset();
+							++m_counters.releasesDone;
 						}
-						if (kv.second.timer)
-							pl_timer_destroy(m_gpu, &kv.second.timer);
-					}
-					DrainRetiredTextures();
-				}
-				else
-				{
-					// Old textures: destroyed at the next GPU-legal phase (a lane job of the old graph may still name them).
-					for (auto& kv : m_products)
-					{
-						if (kv.second.tex)
+						else
 						{
-							m_graveyard.push_back(std::move(kv.second.tex));
+							m_graveyard.push_back(std::move(oldPs.tex));
 							++m_counters.releasesQueued;
 						}
-						if (kv.second.timer)
-							pl_timer_destroy(m_gpu, &kv.second.timer);
 					}
-				}
+					if (oldPs.timer)
+						pl_timer_destroy(m_gpu, &oldPs.timer);
+				};
+
+				std::map<ProductId, ProductState> oldProducts = std::move(m_products);
 				m_products.clear();
+				if (oldJobsJoined)
+					FlushReleases();
+
+				// Release removed products (or all products on sizeChanged) before allocating replacements
+				// so peak VRAM stays <= max(old, new) whenever no carried slots need a 1:1 blit.
+				if (sizeChanged)
+				{
+					for (auto& kv : oldProducts)
+						releaseOldProduct(kv.second);
+					oldProducts.clear();
+					if (oldJobsJoined)
+						DrainRetiredTextures();
+				}
+
 				for (const Node& n : graph.nodes)
 				{
 					if (n.backend != VpSkeleton::Backend::GpuCompute)
@@ -231,30 +227,137 @@ namespace Vpv
 					VpLaneProducts::IProductKernel* k = KernelOf(n.id);
 					if (!k)
 						continue;
+					auto oldIt = oldProducts.find(n.id);
+					const bool wantLaned = plan.Laned(n.id);
+					const size_t wantRing = wantLaned ? size_t(n.ring) : 0u;
+					const size_t wantLive = size_t(n.livePool);
+					const VpSkeleton::ProductTexLayout wantLayout = k->Layout(dims);
+					const bool canReuseInPlace = !sizeChanged && oldIt != oldProducts.end() && oldIt->second.tex
+						&& oldIt->second.tex->Laned() == wantLaned
+						&& oldIt->second.tex->RingBuffers() == wantRing
+						&& oldIt->second.tex->LiveBuffers() == wantLive
+						&& sameLayout(oldIt->second.tex->Layout(), wantLayout);
+					if (canReuseInPlace)
+					{
+						ProductState& ps = m_products[n.id];
+						ps = std::move(oldIt->second);
+						ps.history = n.history;
+						oldProducts.erase(oldIt);
+						continue;
+					}
+
+					std::vector<uint64_t> carriedSeqs;
+					if (!sizeChanged && carriedSlots != nullptr && wantLaned)
+					{
+						for (const auto& item : *carriedSlots)
+							if (item.first == n.id)
+								carriedSeqs.push_back(item.second);
+					}
+
 					ProductState& ps = m_products[n.id];
 					ps.history = n.history;
-					const auto sc = savedCosts.find(n.id);
-					if (sc != savedCosts.end())
+					if (!sizeChanged && oldIt != oldProducts.end())
 					{
-						ps.cost = sc->second.first;
-						ps.lastNs = sc->second.second;
+						ps.cost = oldIt->second.cost;
+						ps.lastNs = oldIt->second.lastNs;
 					}
+					if (carriedSeqs.empty() && oldJobsJoined && oldIt != oldProducts.end())
+					{
+						releaseOldProduct(oldIt->second);
+						oldProducts.erase(oldIt);
+						oldIt = oldProducts.end();
+						DrainRetiredTextures();
+					}
+
 					ps.tex = MakeProductTextures();
 					m_texPool->backend.lastError.clear();
-					if (!ps.tex->Allocate(n, reg.Get(n.id), k->Layout(dims), dims, plan))
+					if (!ps.tex->Allocate(n, reg.Get(n.id), wantLayout, dims, plan))
 					{
 						ps.refusal = ps.tex->LastRefusal().empty()
 							? std::string("video memory could not be allocated: ") + (m_texPool->backend.lastError.empty() ? "unknown reason" : m_texPool->backend.lastError)
 							: ps.tex->LastRefusal();
 						ps.tex.reset();
+						if (uncarriedOut != nullptr)
+							for (uint64_t seq : carriedSeqs)
+								uncarriedOut->emplace_back(n.id, seq);
+						if (oldIt != oldProducts.end())
+						{
+							releaseOldProduct(oldIt->second);
+							oldProducts.erase(oldIt);
+							oldIt = oldProducts.end();
+						}
 						DrainRetiredTextures();
 						ok = false;
 						continue;
+					}
+					if (!carriedSeqs.empty())
+					{
+						const bool haveOld = oldIt != oldProducts.end() && oldIt->second.tex
+							&& oldIt->second.tex->Laned() && oldIt->second.tex->RingBuffers() > 0;
+						const size_t oldRing = haveOld ? oldIt->second.tex->RingBuffers() : 0u;
+						const size_t newRing = ps.tex->RingBuffers();
+						const size_t oldTerms = haveOld ? oldIt->second.tex->TermCount() : 0u;
+						const size_t newTerms = ps.tex->TermCount();
+						bool carryFailed = false;
+						for (uint64_t seq : carriedSeqs)
+						{
+							bool slotCopied = haveOld && oldRing > 0 && newRing > 0 && oldTerms == newTerms && newTerms > 0;
+							if (slotCopied)
+							{
+								const size_t oldSlot = size_t(seq % oldRing);
+								const size_t newSlot = size_t(seq % newRing);
+								for (size_t t = 0; t < newTerms; ++t)
+								{
+									const pl_tex src = oldIt->second.tex->Ring(oldSlot, t);
+									const pl_tex dst = ps.tex->Ring(newSlot, t);
+									if (!src || !dst || !src->params.blit_src || !dst->params.blit_dst
+										|| src->params.w != dst->params.w || src->params.h != dst->params.h
+										|| src->params.format != dst->params.format)
+									{
+										slotCopied = false;
+										break;
+									}
+									pl_tex_blit_params bp{};
+									bp.src = src;
+									bp.dst = dst;
+									bp.src_rc = { 0, 0, 0, src->params.w, src->params.h, 1 };
+									bp.dst_rc = { 0, 0, 0, dst->params.w, dst->params.h, 1 };
+									bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
+									pl_tex_blit(m_gpu, &bp);
+								}
+							}
+							if (!slotCopied)
+							{
+								carryFailed = true;
+								if (uncarriedOut != nullptr)
+									uncarriedOut->emplace_back(n.id, seq);
+							}
+						}
+						if (carryFailed)
+						{
+							ps.refusal = "carried GPU slot could not be blitted (non-blittable or incompatible texture)";
+							Fail(ps.refusal);
+							ok = false;
+						}
+					}
+					if (oldIt != oldProducts.end())
+					{
+						releaseOldProduct(oldIt->second);
+						oldProducts.erase(oldIt);
+						oldIt = oldProducts.end();
+						if (oldJobsJoined)
+							DrainRetiredTextures();
 					}
 					++m_counters.allocations;
 					NotePeakBytes();
 					ps.timer = pl_timer_create(m_gpu);
 				}
+
+				for (auto& kv : oldProducts)
+					releaseOldProduct(kv.second);
+				oldProducts.clear();
+				if (oldJobsJoined)
+					DrainRetiredTextures();
 			}
 			if (sizeChanged)
 			{

@@ -808,16 +808,20 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         st->ring->CopyFrom(*cur->ring);
     const uint32_t kCarryReasons = kRebuildQueue | kRebuildCard | kRebuildConsumers | kRebuildHistory;
     const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
-    if (mayCarryCpu)
+    if (mayCarryCpu) {
         CarryCpuFrom(*cur, *st, fromSeq);
-    else if (carried_)
+        CarryGpuFrom(*cur, *st, fromSeq);
+    } else if (carried_) {
         carried_->Clear();
+    }
     NotifyNewest(*st);
     std::atomic_store(&state_, st);
     st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
     if (cur) {   // frames stored in the old ring while the swap happened
-        if (mayCarryCpu)
+        if (mayCarryCpu) {
             CarryCpuFrom(*cur, *st, fromSeq);
+            CarryGpuFrom(*cur, *st, fromSeq);
+        }
         st->ring->CopyFrom(*cur->ring);
         NotifyNewest(*st);
         cur->ring->Clear();   // the new ring carries the frames: the host pool is not held twice
@@ -1703,6 +1707,130 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
             }
             if (!publishedInNew)
                 carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
+        }
+    }
+}
+
+bool AnalysisLane::HasInFlightGpuJob() const
+{
+    const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
+    if (!st || !st->runner)
+        return false;
+    for (const Node& n : st->graph.nodes) {
+        if (n.backend == Backend::GpuCompute && st->runner->HasActiveJob(n.id))
+            return true;
+    }
+    return false;
+}
+
+std::vector<std::pair<ProductId, uint64_t>> AnalysisLane::TakePendingGpuCarry()
+{
+    std::vector<std::pair<ProductId, uint64_t>> out;
+    const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
+    if (st && !st->gpuCarried.empty())
+        out.swap(st->gpuCarried);
+    return out;
+}
+
+void AnalysisLane::InvalidateCarriedGpu(const std::vector<std::pair<ProductId, uint64_t>>& uncarried)
+{
+    if (uncarried.empty())
+        return;
+    const std::shared_ptr<LaneState> st = std::atomic_load(&state_);
+    if (!st)
+        return;
+    if (pendingState_ != st.get()) {
+        failed_.clear();
+        pendingState_ = st.get();
+    }
+    for (const auto& item : uncarried)
+        MarkFailed(item.first, item.second);
+}
+
+bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, ProductId id, unsigned depth) const
+{
+    if (depth > kMaxInputs)
+        return false;
+    const Node* cn = oldG.Find(id);
+    const Node* nn = newG.Find(id);
+    if (cn == nullptr || nn == nullptr)
+        return false;
+    if (cn->backend != Backend::GpuCompute || nn->backend != Backend::GpuCompute)
+        return false;
+    if (cn->bufferBytes != nn->bufferBytes)
+        return false;
+    if (cn->orderedChain || nn->orderedChain || cn->heldState || nn->heldState
+        || cn->singletonStore || nn->singletonStore || cn->lead != 0 || nn->lead != 0)
+        return false;
+    if (cn->reads != nn->reads || cn->inputCount != nn->inputCount)
+        return false;
+    for (size_t i = 0; i < cn->inputCount; ++i) {
+        if (cn->inputs[i].product != nn->inputs[i].product
+            || cn->inputs[i].lag != nn->inputs[i].lag
+            || cn->inputs[i].lead != 0 || nn->inputs[i].lead != 0)
+            return false;
+        const Node* cIn = oldG.Find(cn->inputs[i].product);
+        if (cIn == nullptr)
+            return false;
+        const bool inOk = cIn->backend == Backend::Cpu
+            ? CanCarryCpuNode(oldG, newG, cn->inputs[i].product, depth + 1u)
+            : CanCarryGpuNode(oldG, newG, cn->inputs[i].product, depth + 1u);
+        if (!inOk)
+            return false;
+    }
+    return true;
+}
+
+void AnalysisLane::CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq)
+{
+    if (!oldSt.table || !newSt.table)
+        return;
+    for (size_t ci = 0; ci < oldSt.table->Count(); ++ci) {
+        const Node& cn = oldSt.table->NodeAt(ci);
+        if (!CanCarryGpuNode(oldSt.graph, newSt.graph, cn.id))
+            continue;
+        if (!oldSt.plan.Laned(cn.id) || !newSt.plan.Laned(cn.id))
+            continue;
+        const int ni = newSt.IndexOf(cn.id);
+        if (ni < 0)
+            continue;
+        const Node& nn = newSt.table->NodeAt(size_t(ni));
+        SlotSet& newSet = newSt.table->At(size_t(ni));
+        const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+        const SlotSet& cset = oldSt.table->At(ci);
+        for (uint16_t k = 0; k < cset.Ring(); ++k) {
+            const VpAncestry::SlotView v = cset.ViewAt(k);
+            if (!v.present || !(v.lanePublished || v.valid) || v.seq < fromSeq)
+                continue;
+            const ReadInfo ri = cset.Read(v.seq, true);
+            const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
+            if (ri.header == nullptr
+                || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))
+                continue;
+            Header scratch;
+            LaneInputs pins;
+            const bool ancestorsOk = nn.inputCount == 0
+                || newSt.table->LaneAncestors(nn.id, v.seq, scratch, pins, /*countWaits=*/false);
+            if (ancestorsOk) {
+                LaneTicket t;
+                const ClaimResult cr = newSet.Claim(v.seq, Provenance::AheadLane, ~uint64_t(0), &t);
+                if (cr == ClaimResult::Claimed) {
+                    if (newSet.Writable(t) && newSet.StartWriting(t)) {
+                        Header& hdr = newSet.LaneHeader(t);
+                        hdr.ancestors = scratch.ancestors;
+                        hdr.ancestorCount = scratch.ancestorCount;
+                        hdr.chainReduced = scratch.chainReduced;
+                        hdr.reads = nn.reads;
+                        hdr.honoured = curStamp;
+                        hdr.costUs = 0;
+                        if (newSet.Publish(t) == PublishResult::Published)
+                            newSt.gpuCarried.emplace_back(cn.id, v.seq);
+                    } else {
+                        newSet.Unclaim(t);
+                    }
+                }
+                pins.Unpin();
+            }
         }
     }
 }

@@ -266,6 +266,7 @@ struct LaneState {
     uint64_t lastReleaseFence = 0;                    // FIX3-D2: monotonic max releaseFenceValue seen in OnFrameRetired (render thread)
     uint64_t generation = 0;                          // 1,2,3...: one per built state (LaneLease staleness check)
     std::string capsMismatch;                         // non-empty: the real plan's history caps differ from the trial's
+    std::vector<std::pair<ProductId, uint64_t>> gpuCarried; // published GPU slots carried across a non-discontinuity rebuild
 
     int IndexOf(ProductId id) const { return id < indexOfId.size() ? indexOfId[id] : -1; }
 };
@@ -625,6 +626,14 @@ public:
     LaneLease Lease(ProductId bytesProduct = ProductId(0xFFFFu)) const;
     const Regulator& GetRegulator() const { return regulator_; }
     std::shared_ptr<const CarriedCpuCache> CarriedCpu() const { return carried_; }
+    // True iff any Backend::GpuCompute node currently has a chunked lane job in flight (Running / Completing).
+    bool HasInFlightGpuJob() const;
+    // Drains the published (ProductId, seq) GPU slots carried into the current state across a non-discontinuity
+    // Configure rebuild so SkeletonGpuDispatcher::Configure can preserve/blit their ring textures. Render thread.
+    std::vector<std::pair<ProductId, uint64_t>> TakePendingGpuCarry();
+    // Marks any carried GPU slots whose textures could not be reused or blitted as failed so readers never
+    // observe uninitialized GPU memory from a carried slot. Render thread.
+    void InvalidateCarriedGpu(const std::vector<std::pair<ProductId, uint64_t>>& uncarried);
     uint32_t ChunkCapUs() const { return chunkCapUs_.load(std::memory_order_relaxed); }
     bool Deterministic() const { return det_; }
     uint64_t MissedBounds() const { return missedBounds_; }
@@ -664,6 +673,13 @@ private:
     // replacement SlotTable before the atomic state swap (zero off-thread P1 gap), and caches beyond-ring
     // overflow and recent history (< fromSeq) in carried_ for off-thread copyPublished / render-thread Acquire.
     void CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq);
+
+    // Pure causal lane-owned GPU compute products whose law inputs are invariant across non-discontinuity reconfigures.
+    bool CanCarryGpuNode(const Graph& oldG, const Graph& newG, ProductId id, unsigned depth = 0) const;
+
+    // Carries already-published GPU compute slots (>= fromSeq) into the replacement SlotTable across a
+    // non-discontinuity reconfigure and records them in newSt.gpuCarried for SkeletonGpuDispatcher::Configure.
+    void CarryGpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq);
 
     bool CopyCarriedCpu(ProductId id, uint64_t seq, uint8_t* dst, size_t n);
 

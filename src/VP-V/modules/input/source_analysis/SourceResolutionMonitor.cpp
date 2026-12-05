@@ -364,6 +364,18 @@ if (tile < int(tiles) && g.y < ts) {
 			aheadCutJudge = {};
 		}
 		if (!luma || sequence <= aheadLastSequence || codeMaximum == 0) return;
+		// True stream/timeline sequence restart (matching ComputeOnce::kKeepFrames window): clear the recent-walk
+		// deduplication ring so restarted sequences < previous high-water mark are never starved.
+		if (!aheadWalkedRecent.empty() && sequence + static_cast<uint64_t>(ComputeOnce::kKeepFrames) < aheadWalkedRecent.back())
+			aheadWalkedRecent.clear();
+		for (uint64_t seenSeq : aheadWalkedRecent)
+		{
+			if (seenSeq == sequence)
+				return;
+		}
+		aheadWalkedRecent.push_back(sequence);
+		while (aheadWalkedRecent.size() > static_cast<size_t>(ComputeOnce::kKeepFrames))
+			aheadWalkedRecent.pop_front();
 		const double axisRange = static_cast<double>(Vpv::AnalysisDomain::kAxisMax);   // axis-level thresholds (spread, noise) keep their meaning
 		aheadLastSequence = sequence;
 		left = (std::max)(0, left); top = (std::max)(0, top);

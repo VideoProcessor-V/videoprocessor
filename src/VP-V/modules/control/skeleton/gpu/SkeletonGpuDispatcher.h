@@ -87,10 +87,14 @@ namespace Vpv
 
 			// Render thread, GPU-legal phase, after the lane's Configure: (re)allocate the textures of every GPU node of
 			// `graph` that has a kernel, at `dims`. Unchanged graph and size: nothing happens. With `oldJobsJoined`,
-			// old textures and graveyard are destroyed before allocating replacements so peak VRAM stays <= max(old, new);
-			// otherwise old textures move to the deferred release. False when a product could not be allocated.
+			// old textures and graveyard are destroyed before allocating replacements so peak VRAM stays <= max(old, new)
+			// (except during a same-dims carry-blit of a single resized ring, where that product's old texture is retained
+			// solely for the 1:1 blit and released immediately before allocating the next product); otherwise old textures
+			// move to the deferred release. False when a product could not be allocated or a carried slot could not be blitted.
 			bool Configure(const VpSkeleton::Graph& graph, const VpSkeleton::Registry& reg, const VpSkeleton::TierPlan& plan,
-				VpSkeleton::Dims dims, uint32_t settingsGen = 0, bool oldJobsJoined = false);
+				VpSkeleton::Dims dims, uint32_t settingsGen = 0, bool oldJobsJoined = false,
+				const std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* carriedSlots = nullptr,
+				std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* uncarriedOut = nullptr);
 			// Render thread, GPU-legal phase: destroy the texture sets queued by a size or graph change.
 			void FlushReleases();
 			// Everything now (GpuReleased / teardown).

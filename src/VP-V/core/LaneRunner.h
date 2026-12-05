@@ -177,6 +177,14 @@ public:
             return false;
         return st->activeSeq.load(std::memory_order_acquire) == seq;
     }
+    bool HasActiveJob(ProductId id) const
+    {
+        const State* st = StateOf(id);
+        if (!st)
+            return false;
+        const Phase p = st->phase.load(std::memory_order_acquire);
+        return p == Phase::Running || p == Phase::Completing;
+    }
 
     // ---- render thread (pure-CPU cooperative handoff; Backend::Cpu ONLY, zero driver/GPU calls) ----
 

@@ -18,7 +18,8 @@ namespace VpLaneProducts
 	{
 		explicit GpuTexBackend(pl_gpu g = nullptr, bool readable = false) : VpSkeleton::PlTexBackend(g), hostReadable(readable) {}
 		// Host readback (tests only) is requested only when the format supports it (PL_FMT_CAP_HOST_READABLE): asking for a
-		// capability the format lacks makes the create call refuse. No blit capability is requested (nothing here blits). A
+		// capability the format lacks makes the create call refuse. Blit capability (PL_FMT_CAP_BLITTABLE) is enabled when
+		// supported so carried ahead ring slots can be copied 1:1 across non-discontinuity ring-depth rebuilds. A
 		// failed create records WHY (lastError, shown by the dispatcher's status entry), never a bare "could not allocate".
 		// lastError describes the most recent call only (cleared at its start).
 		Handle Create(const VpSkeleton::TexShape& s)
@@ -37,6 +38,9 @@ namespace VpLaneProducts
 			tp.format = fmt;
 			tp.sampleable = true;
 			tp.storable = true;
+			const bool blittable = (fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			tp.blit_src = blittable;
+			tp.blit_dst = blittable;
 			tp.host_readable = hostReadable && (fmt->caps & PL_FMT_CAP_HOST_READABLE) != 0;
 			const Handle h = pl_tex_create(gpu, &tp);
 			if (!h)

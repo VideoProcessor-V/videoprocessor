@@ -231,6 +231,8 @@ public:
         return FallbackCatalog::Engaged("product textures", refusal_ + ": the product is unavailable (readers fall back)");
     }
     bool Laned() const { return laned_; }
+    const ProductTexLayout& Layout() const { return layout_; }
+    size_t TermCount() const { return layout_.terms.size(); }
     size_t RingBuffers() const { return layout_.terms.empty() ? 0 : ring_.size() / layout_.terms.size(); }
     size_t LiveBuffers() const { return layout_.terms.empty() ? 0 : live_.size() / layout_.terms.size(); }
     uint64_t Bytes() const { return bytes_; }

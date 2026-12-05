@@ -394,10 +394,20 @@ namespace Vpv
 					// W23-SK-B1 + G1: pin the shared GpuProductTextures set in keepAlive so a concurrent Configure()
 					// cannot destroy the pl_tex backing while a reader still holds the AcquireResult; wrap kP10GrainSplit
 					// as a GrainSplit::Gpu::Frame (Full & Compact) so variant readers reuse the lane slot directly.
-					gpuHandleOf = [disp, laneDims, laneHost](VpSkeleton::ProductId id, bool ring, int index, uint64_t fence, VpSkeleton::GpuMemoHandle* out) {
+					const VpSkeleton::AnalysisLane* const lanePtr = &lane;
+					gpuHandleOf = [disp, laneDims, laneHost, lanePtr](VpSkeleton::ProductId id, bool ring, int index, uint64_t fence, VpSkeleton::GpuMemoHandle* out) {
 						const std::shared_ptr<const VpLaneProducts::GpuProductTextures> set = disp->SharedTexturesOf(id);
 						if (!set || index < 0)
 							return false;
+						if (ring && lanePtr != nullptr)
+						{
+							if (const std::shared_ptr<VpSkeleton::LaneState> ls = lanePtr->State())
+							{
+								const int ni = ls->IndexOf(id);
+								if (ni >= 0 && ls->graph.valid && set->RingBuffers() != size_t(ls->graph.nodes[size_t(ni)].ring))
+									return false;
+							}
+						}
 						if (id == VpSkeleton::kP10GrainSplit)
 						{
 							if (const VpLaneProducts::GrainSplitKernel* gk =
@@ -4063,7 +4073,14 @@ namespace Vpv
 									e->dispatcher->FlushReleases();
 									if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
 										if (ls->graph.valid)
-											e->dispatcher->Configure(ls->graph, b->registry, ls->plan, b->dims, b->configuredGen, e->oldBundleJobsJoined);
+										{
+											const auto carried = b->lane.TakePendingGpuCarry();
+											std::vector<std::pair<VpSkeleton::ProductId, uint64_t>> uncarried;
+											e->dispatcher->Configure(ls->graph, b->registry, ls->plan, b->dims, b->configuredGen, e->oldBundleJobsJoined,
+												carried.empty() ? nullptr : &carried, carried.empty() ? nullptr : &uncarried);
+											if (!uncarried.empty())
+												b->lane.InvalidateCarriedGpu(uncarried);
+										}
 								}
 								const AnalysisLane::DeferredReport rep = b->lane.RunDeferredLive(static_cast<uint64_t>(c.seq));
 								const bool prevDriven = e->entranceLiveDriven.exchange(true, std::memory_order_acq_rel);
@@ -4466,8 +4483,9 @@ namespace Vpv
 			const std::vector<uint64_t> memoLevels = b->memo->GpuNeedLevels();
 			const uint64_t memoNeed = memoLevels.empty() ? 0u : memoLevels.front();
 			const bool memoNeedMoved = b->configuredMemoNeed != memoNeed && b->framesSinceConfigure >= kReconfigureMinFrames;
-			if (rebuild || b->configuredGen != gen || queueMoved || vramMoved || extMoved || memoNeedMoved
-				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames))
+			const bool wantNonDiscontinuityReconfig = queueMoved || vramMoved || extMoved || memoNeedMoved
+				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames);
+			if (rebuild || b->configuredGen != gen || (wantNonDiscontinuityReconfig && !b->lane.HasInFlightGpuJob()))
 			{
 				CardProfile card;
 				std::string why;
@@ -4815,7 +4833,14 @@ namespace Vpv
 					st.dispatcher->FlushReleases();
 					if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
 						if (ls->graph.valid)
-							st.dispatcher->Configure(ls->graph, b->registry, ls->plan, b->dims, b->configuredGen, st.oldBundleJobsJoined);
+						{
+							const auto carried = b->lane.TakePendingGpuCarry();
+							std::vector<std::pair<VpSkeleton::ProductId, uint64_t>> uncarried;
+							st.dispatcher->Configure(ls->graph, b->registry, ls->plan, b->dims, b->configuredGen, st.oldBundleJobsJoined,
+								carried.empty() ? nullptr : &carried, carried.empty() ? nullptr : &uncarried);
+							if (!uncarried.empty())
+								b->lane.InvalidateCarriedGpu(uncarried);
+						}
 				}
 				else if (st.dispatcher && !st.gpuMemoryNote.empty() && st.dispatcher->HoldsVideoMemory())
 				{

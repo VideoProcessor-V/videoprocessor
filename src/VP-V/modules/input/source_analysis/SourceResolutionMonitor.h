@@ -921,6 +921,7 @@ namespace SourceResolutionMonitor
 		AheadState ahead;
 		uint64_t aheadSeenEpoch = 0;
 		uint64_t aheadLastSequence = 0;
+		std::deque<uint64_t> aheadWalkedRecent;   // bounded to ComputeOnce::kKeepFrames; deduplicates monotonic epoch-bump re-walks without starving stream restarts
 		double aheadLastMean = -1.0;
 		std::vector<double> aheadLastPattern;   // latch fixes: the last ahead frame with a shape
 		SourceResolution::Tracker::CutJudge aheadCutJudge;
