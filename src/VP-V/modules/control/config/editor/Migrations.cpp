@@ -31,7 +31,8 @@ namespace
 			"pipeline_original_pathway", "pipeline_order", "pipeline_slots_off",
 			"calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged",
 			"frame_analysis_store", "resync_event", "entrance_gpu_drain", "dither_need",
-			"hdr_inference", "retirement_a", "retirement_b", "retirement_c", "retirement_d"
+			"hdr_inference", "retirement_a", "retirement_b", "retirement_c", "retirement_d",
+			"rpc_sidecar_allow_lan"
 		};
 		for (const char* candidate : kVpvKeys)
 			if (normalizedKey == candidate)

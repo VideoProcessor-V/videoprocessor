@@ -1,4 +1,7 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include "pch.h"
+#include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
 #include <VP-V/modules/input/signal/HdrVetoCaptureGate.h>
@@ -363,6 +366,19 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 	return update;
 }
 
+// HI-4: limited 10-bit code of a PQ luminance, from the ST 2084 inverse EOTF (no literal code).
+static double PqLimitedCode10(double nits, double ceilingNits)
+{
+	constexpr double m1 = 2610.0 / 16384.0;
+	constexpr double m2 = 2523.0 / 4096.0 * 128.0;
+	constexpr double c1 = 3424.0 / 4096.0;
+	constexpr double c2 = 2413.0 / 4096.0 * 32.0;
+	constexpr double c3 = 2392.0 / 4096.0 * 32.0;
+	const double y = std::pow(std::max(nits, 0.0) / ceilingNits, m1);
+	const double encoded = std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+	return 64.0 + 876.0 * encoded;   // limited range: black 64, nominal white 940
+}
+
 HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows,
 	const HdrVetoThresholds& thresholds)
 {
@@ -426,8 +442,15 @@ HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows
 	const int p999 = active.CodeReaching(target);
 	if (p999 >= 0)
 		stats.p999 = static_cast<uint16_t>(p999);
-	stats.sdrEvidence = stats.fractionAtHigh >= thresholds.highFraction ||
+	const int p95 = active.CodeReaching(thresholds.diffuseWhitePercentile * stats.activeSamples);
+	if (p95 >= 0)
+		stats.diffuseWhite = static_cast<uint16_t>(p95);
+	// HI-4 second check: SDR evidence also needs a diffuse white at or above the midpoint of the two anchors.
+	const double pqDiffuse = PqLimitedCode10(thresholds.pqDiffuseWhiteNits, thresholds.pqCeilingNits);
+	const double diffuseMidpoint = 0.5 * (thresholds.sdrWhiteCode + pqDiffuse);
+	const bool highlightTest = stats.fractionAtHigh >= thresholds.highFraction ||
 		stats.p999 >= thresholds.p999Code;
+	stats.sdrEvidence = highlightTest && stats.diffuseWhite >= diffuseMidpoint;
 	return stats;
 }
 
@@ -604,6 +627,33 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 	m_previousSequence = sequence;
 	m_havePrevious = true;
 	return cut;
+}
+
+namespace HdrInference
+{
+	namespace
+	{
+		Vpv::Skeleton::SceneDemand& VetoSceneDemand()
+		{
+			static Vpv::Skeleton::SceneDemand* demand = new Vpv::Skeleton::SceneDemand();   // never destroyed: the veto outlives static teardown
+			return *demand;
+		}
+		const int kVetoOwner = 0;   // the entry's owner key (only its address is used)
+	}
+
+	void SyncSceneDemand(const void* host, bool running)
+	{
+		if (running && host != nullptr)
+			VetoSceneDemand().Ensure(host, &kVetoOwner, Vpv::Skeleton::kSceneDemandHdrVeto, "input.hdr_veto (scene cuts)",
+				Vpv::Skeleton::kSceneDemandReasonHdrVeto);
+		else
+			VetoSceneDemand().Clear(&kVetoOwner);
+	}
+
+	bool SceneDemandActive()
+	{
+		return VetoSceneDemand().Active();
+	}
 }
 
 void HdrVetoCaptureGate::Arm(uint64_t generation, const VideoStateComPtr& sdrState)

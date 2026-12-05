@@ -49,7 +49,6 @@ namespace StatusExtension
 		std::wstring room;
 		std::wstring content;
 		std::wstring motionIntent;
-		std::wstring ambientIntent;
 		std::wstring blackIntent;
 		std::wstring displayIntent;
 	};

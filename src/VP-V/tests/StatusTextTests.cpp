@@ -89,18 +89,18 @@ namespace StatusTextTest
 			lines.room = "dark (key)";
 			lines.content = "film (inferred)";
 			lines.motionIntent = "m";
-			lines.ambientIntent = "a";
 			lines.blackIntent = "b";
 			lines.displayIntent = "d";
 			lines.dejudder = "on";
 			lines.fallbacks = "Fallbacks engaged: none";
 			const CtrlIRows<char> rows = BuildCtrlIRows(lines);
-			// The old StatsOverlayWindow.cpp format strings, filled.
+			// The old StatsOverlayWindow.cpp format strings, filled. CF-C CLEANUP: the "Ambient:" row left with the
+			// retired ambient_adapt status (7 filled rows -> 6).
 			const char* expectedA[] = { "Key override:     fullscreen on", "Room:             dark (key)",
-				"Content:          film (inferred)", "Motion intent:    m", "Ambient:          a",
+				"Content:          film (inferred)", "Motion intent:    m",
 				"Black:            b", "Display:          d" };
-			Assert::AreEqual(size_t(7), rows.afterShaderRule.size());
-			for (size_t i = 0; i < 7; ++i)
+			Assert::AreEqual(size_t(6), rows.afterShaderRule.size());
+			for (size_t i = 0; i < 6; ++i)
 				Assert::AreEqual(std::string(expectedA[i]), FormatRow(rows.afterShaderRule[i]));
 			Assert::AreEqual(size_t(2), rows.afterShaders.size());
 			Assert::AreEqual(std::string("De-judder:        on"), FormatRow(rows.afterShaders[0]));
@@ -163,7 +163,8 @@ namespace StatusTextTest
 
 		TEST_METHOD(CrashStateKeysAreUnchangedByResync)
 		{
-			Assert::AreEqual(size_t(11), sizeof(kCrashStateRendererKeys) / sizeof(kCrashStateRendererKeys[0]));
+			// CF-C CLEANUP: 10 = the 11 keys before, less the retired "ambient" key.
+			Assert::AreEqual(size_t(10), sizeof(kCrashStateRendererKeys) / sizeof(kCrashStateRendererKeys[0]));
 		}
 
 		TEST_METHOD(EmptyLinesGiveNoRows)
@@ -250,7 +251,7 @@ namespace StatusTextTest
 		TEST_METHOD(CrashStateLinesWithoutARendererAreAllDashes)
 		{
 			const auto lines = CrashStateRendererLines(false, CrashStateInputs<char>(), Narrow);
-			Assert::AreEqual(size_t(11), lines.size());
+			Assert::AreEqual(size_t(10), lines.size(), L"one line per kCrashStateRendererKeys entry (CF-C CLEANUP: ambient retired)");
 			for (const auto& line : lines)
 				Assert::AreEqual(std::string("-"), line.second);
 			Assert::AreEqual(std::string("display intent"), lines.back().first);

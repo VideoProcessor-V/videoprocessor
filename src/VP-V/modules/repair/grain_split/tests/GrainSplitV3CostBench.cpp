@@ -5,7 +5,9 @@
 // timed per pass with one pl_timer per pass on the hardware GPU, on R16 planes of 1080p and 2160p, Compact and Full, with the
 // lane kernel law (B = RegionEvidence::BlockSizeFor(h), scale B / 16): 20 warm-up and 120 timed frames. Also the dispatcher's
 // live form (tap upload + extend + seven passes + finish) wall time. LOGS ONLY: no timing assertion (a measurement, not a gate).
-// Category GpuHardware: without VP_TEST_GPU=hardware it returns at once with a log line.
+// Category Bench (the method's TEST_METHOD_ATTRIBUTE; SW-REPAIR S03 N15: this line said GpuHardware). It needs both
+// VP_TEST_BENCH=1 and VP_TEST_GPU=hardware: without either, HardwarePrerequisites::RequireOrSkip logs its SKIP marker and
+// the method returns at once (or fails, where the lane requires that kind; HardwarePrerequisites.h).
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>

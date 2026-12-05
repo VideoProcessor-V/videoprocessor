@@ -9,16 +9,25 @@
 //   (a) the frame being rendered: its pl_frame planes as the host hands them to the EXISTING Entrance phase (FrameContext::image);
 //   (b) any other frame whose planes a VP-V render-device uploader offers in this render frame (SourcePlanes::Offer; e.g. the
 //       matcher's B upload in VP-V code; no Bill line).
-// The queued-AHEAD ring (packed early-upload slots, refs/118 Phase A/B: needs the unpack kernel and RendererExtension.h lines)
-// stays with the D5 lane; it will serve frames ahead behind the same key without changing this interface.
+// The queued-AHEAD ring (packed early-upload slots, refs/118 Phase A/B) is served the same way through the same key (Case (ii) of the
+// owner fill: unpack of an attached early upload into a memo-owned R16 texture).
 //
-// Contract: a VIEW (no copy, no texture made, 0 bytes, no ledger grant), render thread, FRAME-SCOPED: valid on the render
-// thread until the end of the render frame it was acquired in; a fill that needs the plane later DERIVES its own product in that
-// frame. Offers are dropped at the next Begin of the host. Variant axes of a source frame: plane only (0 or 1 = the first plane:
-// luma of a YUV source; 2 = the second plane; 3 = the third) with stage 0 (stage pictures: below). Declines say why (Acquire's LastCause / Fallbacks entry):
-// "seq not offered this frame", "plane absent", "RGB source has no luma plane", "no texture".
+// Contract: Case (i) is a VIEW (no copy, no texture made, 0 bytes, no ledger grant), render thread. An offer is valid for the render
+// frame it was made in AND, since CFA-3A (P13-AHEAD-VIEWS, owner 2026-12-05 OD:1176), for the post-present SLOT of that frame: AfterRender
+// keeps the offered plane sets (the same textures, no copy) as SLOT-SCOPED sets (KeepForSlot / SlotScopedCount); they are dropped by
+// EndSlot(host) (SkeletonModule::OnAfterPresent calls it once the spare slot has fired) or at the next Begin (any seq: a re-render gets its
+// planes again through Entrance), whichever comes first, and with the host. FindSlotKept matches seq AND the generation of the render. The memo
+// entry of such a view is Scope::Frame (released at the next
+// seal, which is the next Begin, after the slot). A fill that needs the plane later DERIVES its own product in the frame it runs.
+// Variant axes of a source frame: plane only (0 or 1 = the first plane: luma of a YUV source; 2 = the second plane; 3 = the third) with
+// stage 0 (stage pictures: below). Declines say why (Acquire's LastCause / Fallbacks entry): "p13: seq not offered this frame",
+// "p13: plane absent", "p13: RGB source has no luma plane", "p13: no texture", "p13: chroma ahead not built" (the P3 matcher estimates on
+// luma only: no chroma reader, so none is built), "p13: early upload not attached yet", "p13: early upload slot unavailable",
+// "p13: no GPU context or VRAM grant for queued unpack" (no GPU context), "p13: no VRAM grant for queued unpack" (the context refused the
+// R16 texture against its grant), "p13: VRAM budget exceeded" / "p13: <device reason>" (the device refused it).
 // Original pathway: the skeleton gives no memo there, so nothing reaches the fill; the Entrance observer records nothing then
-// (the hub fact). Cost when nobody asks: one table write per Entrance (four pointers), nothing allocated per frame after the first.
+// (the hub fact). Cost when nobody asks: one table write per Entrance (four pointers) and at most four pointer copies per AfterRender,
+// nothing allocated per frame after the first.
 //
 // CB slice 18 S1 (lead14/design-EDGEMAP-DOMAIN-AXIS.md rev 2 s2a; coreplan-CB-18-edgemap.md S1): STAGE PICTURES. A VP-V stage that
 // holds a picture of a later pipeline stage on the render device (X5: the PRE_KERNEL input of scaling.output, inside its existing
@@ -38,6 +47,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -221,9 +231,15 @@ namespace Vpv
 				s.rgb = image.repr.sys == PL_COLOR_SYSTEM_RGB;
 				s.fullRange = image.repr.levels == PL_COLOR_LEVELS_FULL;
 				s.origin = "render frame";
+				if (const std::shared_ptr<HostOffers> h = HostOf(host))
+				{
+					std::lock_guard<std::mutex> lock(h->m);
+					h->lastGeneration = generation;
+				}
 				return Offer(host, s);
 			}
 			// The host's next render frame begins: every offer of the previous one (frames and stage pictures) is dropped (render thread).
+			// The slot-scoped sets are dropped with them (the previous frame's slot is over, whatever the seq of the frame that begins).
 			static void BeginFrame(const void* host)
 			{
 				if (const std::shared_ptr<HostOffers> h = Table().Find(host))
@@ -231,7 +247,77 @@ namespace Vpv
 					std::lock_guard<std::mutex> lock(h->m);
 					h->offers.clear();
 					h->stages.clear();
+					DropSlotLocked(*h);
 				}
+			}
+			// AfterRender (render thread): the plane sets offered in this render are kept for the post-present slot of the frame (the same
+			// textures, no copy). A set of one (seq, generation) replaces the earlier one; at most kMaxOffers are kept (the oldest is
+			// replaced). Returns the number of sets now kept.
+			static size_t KeepForSlot(const void* host)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return 0;
+				std::lock_guard<std::mutex> lock(h->m);
+				for (const std::shared_ptr<const SourcePlaneSet>& o : h->offers)
+				{
+					if (!o)
+						continue;
+					bool replaced = false;
+					for (std::shared_ptr<const SourcePlaneSet>& k : h->slotSets)
+						if (k && k->seq == o->seq && k->generation == o->generation)
+						{
+							k = o;
+							replaced = true;
+						}
+					if (replaced)
+						continue;
+					if (h->slotSets.size() >= kMaxOffers)
+						h->slotSets.erase(h->slotSets.begin());
+					h->slotSets.push_back(o);
+					++h->slotKept;
+				}
+				return h->slotSets.size();
+			}
+			// The slot of the last rendered frame is over: its slot-scoped sets are dropped (render thread; idempotent).
+			static void EndSlot(const void* host)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return;
+				std::lock_guard<std::mutex> lock(h->m);
+				DropSlotLocked(*h);
+			}
+			// The number of plane sets kept for the post-present slot of this host (0 = none).
+			static size_t SlotScopedCount(const void* host)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return 0;
+				std::lock_guard<std::mutex> lock(h->m);
+				return h->slotSets.size();
+			}
+			// The generation of the latest frame offered by Entrance (the render whose slot may follow); 0 = none.
+			static int64_t CurrentGeneration(const void* host)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return 0;
+				std::lock_guard<std::mutex> lock(h->m);
+				return h->lastGeneration;
+			}
+			// The slot-scoped set of (host, seq, generation), or null on any mismatch. Only the owner fill reads it (after the offers).
+			static std::shared_ptr<const SourcePlaneSet> FindSlotKept(const void* host, uint64_t seq, int64_t generation)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return nullptr;
+				std::lock_guard<std::mutex> lock(h->m);
+				std::shared_ptr<const SourcePlaneSet> best;
+				for (const std::shared_ptr<const SourcePlaneSet>& e : h->slotSets)
+					if (e && e->seq == seq && e->generation == generation && (!best || e->generation >= best->generation))
+						best = e;
+				return best;
 			}
 			static void Forget(const void* host) { Table().Remove(host, true); }
 
@@ -278,6 +364,7 @@ namespace Vpv
 			{
 				uint64_t offered = 0, refused = 0;
 				size_t current = 0;
+				uint64_t slotKept = 0;   // plane sets ever kept for a post-present slot (CFA-3A)
 				uint64_t stageOffered = 0, stageRefused = 0;
 				size_t stageCurrent = 0;
 			};
@@ -290,6 +377,7 @@ namespace Vpv
 					c.offered = h->offered;
 					c.refused = h->refused;
 					c.current = h->offers.size();
+					c.slotKept = h->slotKept;
 					c.stageOffered = h->stageOffered;
 					c.stageRefused = h->stageRefused;
 					c.stageCurrent = h->stages.size();
@@ -300,13 +388,16 @@ namespace Vpv
 		private:
 			struct HostOffers
 			{
-				explicit HostOffers(const void* hst) : host(hst) { offers.reserve(kMaxOffers); stages.reserve(kMaxStageOffers); }
+				explicit HostOffers(const void* hst) : host(hst) { offers.reserve(kMaxOffers); slotSets.reserve(kMaxOffers); stages.reserve(kMaxStageOffers); }
 				const void* host;
 				std::mutex m;
 				std::vector<std::shared_ptr<const SourcePlaneSet>> offers;
+				std::vector<std::shared_ptr<const SourcePlaneSet>> slotSets;   // CFA-3A: kept from AfterRender to the end of the slot
 				std::vector<std::shared_ptr<const StagePicture>> stages;
 				uint64_t offered = 0, refused = 0;
 				uint64_t stageOffered = 0, stageRefused = 0;
+				uint64_t slotKept = 0;
+				int64_t lastGeneration = 0;   // generation of the latest Entrance offer (CFA-3A slot match)
 			};
 			static Hub::HostSlots<HostOffers>& Table()
 			{
@@ -325,6 +416,8 @@ namespace Vpv
 				}
 				return h;
 			}
+			// Drops every slot-scoped set. Caller holds h.m.
+			static void DropSlotLocked(HostOffers& h) { h.slotSets.clear(); }
 			static bool SameStageKey(const StagePicture& e, uint64_t seq, uint8_t stage, uint32_t width, uint32_t height, uint16_t ordinal)
 			{
 				return e.seq == seq && e.stage == stage && e.ordinal == ordinal && e.tex != nullptr
@@ -343,7 +436,8 @@ namespace Vpv
 		};
 
 		// The hub observer of the P13 provider: Begin drops the previous render frame's offers, Entrance offers the frame being
-		// rendered; the owner fill is registered with the skeleton (IExternalDemand) the first time a frame phase arrives.
+		// rendered, AfterRender keeps the offers for the frame's post-present slot; the owner fill is registered with the skeleton
+		// (IExternalDemand) the first time a frame phase arrives.
 		// Observation only (always false). GpuReleased / Shutdown forget the host.
 		class SourcePlanesModule : public Hub::ISkeletonModule
 		{
@@ -356,6 +450,11 @@ namespace Vpv
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{
+				if (c.phase == RE::FramePhase::AfterRender)
+				{
+					SourcePlanes::KeepForSlot(c.host);   // CFA-3A: the frame's post-present slot reads these (same textures)
+					return false;
+				}
 				if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::Entrance)
 					return false;
 				EnsureRegistered();

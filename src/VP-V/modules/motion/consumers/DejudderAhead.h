@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
@@ -80,6 +82,8 @@ namespace Dejudder
 		int Capacity() const;
 		int Held() const;
 		const VpMotion::LaneAhead::AheadRing& Ring() const { return ring_; }
+		// CFA-3B: the ONE chain ring, for the post-present slot job (LaneAheadSpareWork fills and consumes it; never a second ring).
+		VpMotion::LaneAhead::AheadRing& MutableRing() { return ring_; }
 		int FreeSlot() const { return ring_.FreeSlot(); }
 		int SlotAt(int i) const;
 		const VpMotion::LaneAhead::EntryKey& EntryAt(int i) const;

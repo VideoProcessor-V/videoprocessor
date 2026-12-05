@@ -17,6 +17,7 @@
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidenceSummaryReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include "../../regions/tests/RegionEvidenceSynthetic.h"
@@ -1563,6 +1564,357 @@ namespace VideoProcessorTest
 				VpUnit::CodingEvidence::MeasureTile(&norm[size_t(pic.top) * w + pic.left], w, n, 1023);
 			Assert::IsTrue(onFrame.blockiness > 1.5, L"the CPU law reads the planted blocking on the frame grid");
 			Assert::IsTrue(onRect.blockiness < onFrame.blockiness, L"a rect-anchored tile misses it (the old GPU law)");
+		}
+	};
+
+	// FP3 T3 (fp3-spec.md scope 2): the per-frame CPU summary of the fused P16 grids is read back without waiting and reduced ONCE with
+	// the existing ReduceGpuBlocks into CodingEvidence::SummaryRegistry. RED on 6bd6f7e0e (no SetSummaryDemand / SummaryRegistry: the
+	// lane has no CPU P16 summary; compile-excluded in the red phase). GPU harness (WARP unless VP_TEST_GPU=hardware).
+	TEST_CLASS(LaneGpuP16SummaryWarpTests)
+	{
+	public:
+		// The registry summary of each frame == ReduceGpuBlocks of that frame's own u6 / u7 grids, field for field (exact: the same
+		// function on the same floats). Frames differ (distinct hashes) so a summary filed under the wrong seq fails. The drain bound is
+		// derived: a frame not published within SummaryReadback::WaitFrames() later frames is marked missing by design, never waited for.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P16SummaryInTheRegistryIsReduceGpuBlocksOfTheSameGrids)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P16SummaryInTheRegistryIsReduceGpuBlocksOfTheSameGrids)
+		{
+			using VpUnit::CodingEvidence::GpuFrameSummary;
+			using VpUnit::CodingEvidence::SummaryEntry;
+			using VpUnit::CodingEvidence::SummaryRegistry;
+			P16Gate::GateRig r;
+			r.Init(kW, kH, true);
+			r.kernel->SetSummaryDemand(true);   // what the dispatcher sets when a P15 / P15c node is in the graph
+			Assert::IsTrue(r.kernel->SummaryWanted());
+			const FrameData f = MakeFrame();
+			const RegionEvidence::Rect full{ 0, 0, kW, kH };
+			auto codesOf = [&](int k)
+			{
+				std::vector<uint16_t> c = f.codes;
+				for (uint16_t& v : c)
+					v = uint16_t((std::min)(1023, int(v) + 5 * k));   // a distinct picture per frame (distinct hash)
+				return c;
+			};
+			const int kFrames = 3;
+			const uint64_t first = 61u;
+			std::vector<GpuFrameSummary> expected;
+			std::vector<uint64_t> epochs;
+			for (int k = 0; k < kFrames; ++k)
+			{
+				Assert::IsTrue(r.Step(first + uint64_t(k), codesOf(k), full));
+				VpUnit::CodingEvidence::GpuBlockOutput p16{};
+				Assert::IsTrue(r.kernel->LastP16Output(&p16));
+				const std::vector<float> blk = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
+				const std::vector<float> per = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(p16.periodTex), 4);
+				Assert::AreEqual(size_t(p16.gridW) * p16.gridH * 4u, blk.size(), L"fixture: the grid texture is gridW x gridH");
+				expected.push_back(VpUnit::CodingEvidence::ReduceGpuBlocks(blk.data(), per.data(), int(p16.gridW), int(p16.gridH),
+					int(p16.width), int(p16.height), p16.blockSize, p16.rectLeft, p16.rectTop, p16.rectRight, p16.rectBottom, p16.sourceBits));
+				epochs.push_back(p16.epoch);
+			}
+			Assert::IsTrue(expected[0].frameHash32 != expected[1].frameHash32 && expected[1].frameHash32 != expected[2].frameHash32,
+				L"fixture: the frames are distinct pictures");
+			// Later frames drive the non-blocking poll; at most WaitFrames() of them (past that a frame is late by definition).
+			SummaryRegistry& reg = SummaryRegistry::Instance();
+			auto allIn = [&]()
+			{
+				for (int k = 0; k < kFrames; ++k)
+					if (!reg.FindSeq(&r.host, first + uint64_t(k), nullptr))
+						return false;
+				return true;
+			};
+			const size_t drain = VpUnit::CodingEvidence::SummaryReadback::WaitFrames();
+			for (size_t d = 0; d < drain && !allIn(); ++d)
+				Assert::IsTrue(r.Step(first + uint64_t(kFrames) + d, codesOf(0), full));
+			for (int k = 0; k < kFrames; ++k)
+			{
+				SummaryEntry e;
+				Assert::IsTrue(reg.Find(&r.host, first + uint64_t(k), epochs[size_t(k)], &e), L"published under (host, seq, epoch)");
+				Assert::IsFalse(e.missing, L"a summary, not a missing mark");
+				const GpuFrameSummary& x = expected[size_t(k)];
+				const GpuFrameSummary& g = e.summary;
+				Assert::AreEqual(x.blockiness8, g.blockiness8);
+				Assert::AreEqual(x.blockiness12, g.blockiness12);
+				Assert::AreEqual(x.blockiness16, g.blockiness16);
+				Assert::AreEqual(x.blockiness24, g.blockiness24);
+				Assert::AreEqual(x.blockiness48, g.blockiness48);
+				Assert::AreEqual(x.blockiness, g.blockiness);
+				Assert::AreEqual(x.dominantPeriod, g.dominantPeriod);
+				Assert::AreEqual(x.bandEdges, g.bandEdges);
+				Assert::AreEqual(x.flatBlocks, g.flatBlocks);
+				Assert::AreEqual(x.totalSubBlocks, g.totalSubBlocks);
+				Assert::AreEqual(x.frameHash32, g.frameHash32, L"the frame's own grids (not a neighbour's)");
+			}
+			Assert::IsNotNull(r.kernel->Summary());
+			Assert::IsTrue(r.kernel->Summary()->Counters().published >= uint64_t(kFrames));
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(&r.host);
+		}
+
+		// Negative control: P16 runs (a GPU coding consumer) but no P15 / P15c wants the summary (the dispatcher's default for every graph
+		// without such a node): nothing is read back, allocated or published.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WithoutAFrameRoleNodeNoP16SummaryIsReadBack)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WithoutAFrameRoleNodeNoP16SummaryIsReadBack)
+		{
+			P16Gate::GateRig r;
+			r.Init(kW, kH, true);
+			Assert::IsFalse(r.kernel->SummaryWanted(), L"the configured graph holds no P15 / P15c node");
+			const FrameData f = MakeFrame();
+			const RegionEvidence::Rect full{ 0, 0, kW, kH };
+			const size_t frames = VpUnit::CodingEvidence::SummaryReadback::WaitFrames() + 1u;
+			for (size_t k = 0; k < frames; ++k)
+				Assert::IsTrue(r.Step(71u + k, f.codes, full));
+			VpUnit::CodingEvidence::GpuBlockOutput p16{};
+			Assert::IsTrue(r.kernel->LastP16Output(&p16), L"P16 itself is made");
+			Assert::IsNull(r.kernel->Summary(), L"no readback object");
+			Assert::AreEqual(size_t(0), VpUnit::CodingEvidence::SummaryRegistry::Instance().CountOf(&r.host), L"nothing published");
+			Assert::IsFalse(VpUnit::CodingEvidence::SummaryRegistry::Instance().Active(&r.host));
+		}
+	};
+
+	// LS-IN-LANE (lane epochs, U7 hygiene): the P11 bands-validity registry (LN-2) and the fused P16 integer sum (CE-3) on WARP.
+	TEST_CLASS(LaneRegionLaneHygieneWarpTests)
+	{
+	public:
+		// LN-2: a sampleable rgba32f pair on the P11 grid that no RegionStatsKernel::Step ever wrote (the texture of a rebuilt
+		// device's new set, say) reports no bands; a slot the kernel wrote with P10 bound reports bands (positive control), the same
+		// slot rewritten without P10 reports none.
+		// Old behaviour that fails it: LookupSlotHasBands answers true for a texture it never recorded (LaneGpuRegionKernel.cpp
+		// `it == SlotBandsRegistry().end() ? true : ...`), so a consumer reads an unwritten re_s2 as band energies.
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnlySlotsTheKernelRecordedReportBands)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnlySlotsTheKernelRecordedReportBands)
+		{
+			Rig r;
+			r.Init();
+			pl_tex_params tp{};
+			tp.w = r.frame.grid.gw;
+			tp.h = r.frame.grid.gh;
+			tp.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::RGBA32F);
+			tp.sampleable = true;
+			pl_tex freshS2 = pl_tex_create(r.fixture.Gpu(), &tp);
+			pl_tex freshS4 = pl_tex_create(r.fixture.Gpu(), &tp);
+			const bool created = freshS2 != nullptr && freshS4 != nullptr;
+			AcquireResult fresh;
+			fresh.status = AcquireStatus::FilledAtRead;
+			fresh.gpu.resource = const_cast<void*>(static_cast<const void*>(freshS2));
+			fresh.gpu.view = const_cast<void*>(static_cast<const void*>(freshS4));
+			const VpLaneProducts::P11BandTextures unrecorded = VpLaneProducts::ExtractP11BandTextures(fresh);
+			const bool extracted = unrecorded.s2 == freshS2 && unrecorded.s4 == freshS4;
+			const bool unrecordedHasBands = unrecorded.hasBands;
+			pl_tex_destroy(r.fixture.Gpu(), &freshS2);
+			pl_tex_destroy(r.fixture.Gpu(), &freshS4);
+			Assert::IsTrue(created, L"two never-written rgba32f textures");
+			Assert::IsTrue(extracted, L"the extraction accepts the handles (only the registry may refuse the bands)");
+			Assert::IsFalse(unrecordedHasBands, L"a texture the kernel never recorded has no bands");
+
+			const VpLaneProducts::GpuProductTextures* t11 = r.disp->TexturesOf(kP11RegionBlockStats);
+			AcquireResult lane;
+			lane.status = AcquireStatus::Reused;
+			lane.gpu.resource = const_cast<void*>(static_cast<const void*>(t11->Ring(0, 0)));
+			lane.gpu.textureSet = t11;
+			lane.gpu.index = 0;
+			lane.gpu.ringSlot = true;
+			r.RunLane(r.Seq(), true);
+			Assert::IsTrue(r.kernel->BandsUsed(), L"the lane run bound P10's bands");
+			Assert::IsTrue(VpLaneProducts::ExtractP11BandTextures(lane).hasBands, L"positive control: a slot written with bands");
+			r.RunLane(r.Seq(), false);
+			Assert::IsFalse(r.kernel->BandsUsed(), L"the lane run without P10");
+			Assert::IsFalse(VpLaneProducts::ExtractP11BandTextures(lane).hasBands, L"the same slot written without bands");
+		}
+
+		// CE-3: the fused pass's p16_sum_all (u6.x) for a 12-bit worst-case tile at B = 64 equals the exact integer sum computed here
+		// (uint64, from the codes; nothing of the production law is used). The tile is a 0 / 4095 checkerboard: every horizontal and
+		// vertical step inside the picture is 4095, the largest a pair can carry, so a block sums 8064..8192 steps of 4095 =
+		// 33,022,080..33,546,240 > 2^24.
+		// Old behaviour that fails it: the GLSL accumulates `float p16_sum_all += dh` (LaneGpuRegionKernel.cpp FusedBodyGlsl): above
+		// 2^24 the float spacing is 2, each odd addend rounds, and the sum drifts by thousands (a float32 replay of the 8192
+		// additions gives 33,550,332 for the exact 33,546,240).
+		// Bar: exact equality, derived: every exact total is EVEN and below 2^25, a float32 value (checked), so an integer sum
+		// stored once into the rgba32f texel is bit-exact.
+		// Negative control (passes on the base too): the same tile at 8 bits (steps of 255, block sums <= 2,088,960 < 2^24).
+		BEGIN_TEST_METHOD_ATTRIBUTE(FusedP16SumAllIsExactForTwelveBitSixtyFourPixelBlocks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FusedP16SumAllIsExactForTwelveBitSixtyFourPixelBlocks)
+		{
+			// BlockSizeFor(3072) = 64: floor(log2(3072 / 1080) + 0.5) = 2, 16 << 2. The narrow width keeps the WARP pass short.
+			constexpr int w = 128, h = 3072;
+			const int B = RegionEvidence::BlockSizeFor(h);
+			Assert::AreEqual(64, B, L"precondition: 64 px blocks");
+			const RegionEvidence::Grid grid = RegionEvidence::MakeGrid(w, h, B);
+			const Dims dims{ uint32_t(w), uint32_t(h) };
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			SkeletonGpuDispatcher disp(fixture.Gpu(), true);
+			auto* kernel = new RegionStatsKernel();
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new P10Stand()));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(kernel));
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+			ConsumerDecl c;
+			c.id = 1;
+			AddConsume(c, kP11RegionBlockStats);
+			TierPlan p16Plan;
+			P16Gate::DeclareGpuCodingConsumer(c, p16Plan, true);
+			GraphSettings gs;
+			gs.dims = dims;
+			gs.queueDepth = 4;
+			gs.laneLead = 1;
+			const Graph graph = BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+			TierPlan plan;
+			for (ProductId id : { kP10GrainSplit, kP11RegionBlockStats })
+			{
+				TierEntry e;
+				e.id = id;
+				e.backend = Backend::GpuCompute;
+				e.grant = Grant::Lane;
+				plan.entries.push_back(e);
+			}
+			plan.entries.insert(plan.entries.end(), p16Plan.entries.begin(), p16Plan.entries.end());
+			Assert::IsTrue(disp.Configure(graph, reg, plan, dims), L"configure at 64 px blocks");
+			const VpLaneProducts::GpuProductTextures* t11 = disp.TexturesOf(kP11RegionBlockStats);
+			Assert::IsNotNull(t11);
+			int host = 0;
+			kernel->BindHost(&host);
+			pl_tex_t fakeOfferTex{};
+			fakeOfferTex.params.w = w;
+			fakeOfferTex.params.h = h;
+			const RegionEvidence::Rect fullPic{ 0, 0, w, h };
+
+			uint64_t seq = 300u;
+			for (int bits : { 8, 12 })
+			{
+				const int codeMax = (1 << bits) - 1;
+				std::vector<int> codes(size_t(w) * h, 0);
+				std::vector<uint16_t> msb(codes.size(), 0u);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						codes[size_t(y) * w + x] = ((x + y) & 1) ? codeMax : 0;
+						msb[size_t(y) * w + x] = static_cast<uint16_t>(codes[size_t(y) * w + x] << (16 - bits));
+					}
+				// The exact block sums: each pixel adds |right - here| and |below - here| when that neighbour is in the frame.
+				std::vector<uint64_t> exact(grid.Count(), 0u);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						const int here = codes[size_t(y) * w + x];
+						uint64_t& s = exact[size_t(y / B) * grid.gw + size_t(x / B)];
+						if (x + 1 < w)
+							s += uint64_t(std::abs(codes[size_t(y) * w + x + 1] - here));
+						if (y + 1 < h)
+							s += uint64_t(std::abs(codes[size_t(y + 1) * w + x] - here));
+					}
+
+				++seq;
+				Vpv::Capture::SourcePlanes::BeginFrame(&host);
+				Vpv::Capture::SourcePlaneSet offer;
+				offer.seq = seq;
+				offer.generation = 1;
+				offer.planes = 1;
+				offer.tex[0] = &fakeOfferTex;
+				offer.components[0] = 1;
+				offer.sourceBits = bits;
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&host, offer));
+				pl_tex_params tp{};
+				tp.w = w;
+				tp.h = h;
+				tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::R16);
+				tp.sampleable = true;
+				tp.initial_data = msb.data();
+				pl_tex ext = pl_tex_create(fixture.Gpu(), &tp);
+				Assert::IsNotNull(ext);
+				VpLaneProducts::KernelContext kc;
+				kc.gpu = fixture.Gpu();
+				kc.dispatch = disp.Dispatcher();
+				kc.id = kP11RegionBlockStats;
+				kc.seq = seq;
+				kc.dims = dims;
+				kc.live = true;
+				kc.extended = ext;
+				kc.picture = fullPic;
+				for (size_t t = 0; t < 6; ++t)
+					kc.out[t] = t11->Live(0, t);
+				kc.outCount = 6;
+				kc.inCount = 0;
+				const bool stepped = kernel->Step(kc, 0);
+				VpUnit::CodingEvidence::GpuBlockOutput p16{};
+				const bool haveP16 = stepped && kernel->LastP16Output(&p16);
+				std::vector<float> blk;
+				if (haveP16)
+					blk = Download<float>(fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
+				pl_tex_destroy(fixture.Gpu(), &ext);
+				Assert::IsTrue(stepped, L"fused P11+P16 Step");
+				Assert::IsTrue(haveP16, L"the fused P16 output");
+				Assert::AreEqual(bits, p16.sourceBits, L"the offered source bits reach P16");
+				Assert::AreEqual(grid.Count() * 4u, blk.size(), L"one rgba texel per block");
+
+				uint64_t largest = 0;
+				int wrong = 0;
+				for (size_t i = 0; i < grid.Count(); ++i)
+				{
+					largest = (std::max)(largest, exact[i]);
+					Assert::IsTrue(uint64_t(double(float(exact[i]))) == exact[i], L"the exact total is a float32 value (bar derivation)");
+					if (double(blk[i * 4 + 0]) != double(exact[i]))
+					{
+						if (wrong < 4)
+						{
+							char first[160];
+							snprintf(first, sizeof(first), "P16_SUM_ALL %d-bit block %zu: got %.1f exact %llu\n", bits, i, double(blk[i * 4 + 0]),
+								static_cast<unsigned long long>(exact[i]));
+							Logger::WriteMessage(first);
+						}
+						++wrong;
+					}
+				}
+				if (bits == 12)
+					Assert::IsTrue(largest > (uint64_t(1) << 24), L"non-vacuous: the 12-bit tile crosses float's exact integer range");
+				else
+					Assert::IsTrue(largest < (uint64_t(1) << 24), L"control: the 8-bit tile stays inside float's exact integer range");
+				Assert::AreEqual(0, wrong, bits == 12 ? L"12-bit sum_all is the exact integer sum" : L"control: 8-bit sum_all is exact");
+			}
+			Vpv::Capture::SourcePlanes::Forget(&host);
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+		}
+	};
+
+	// LN-2 on the CPU (no device): ExtractP11BandTextures on handles no kernel ever recorded.
+	TEST_CLASS(LaneRegionBandsRegistryTests)
+	{
+	public:
+		// Old behaviour that fails it: LookupSlotHasBands defaults to true for an unrecorded handle.
+		// Negative control: an s2 with fewer than 3 components is refused by the extraction itself (null, no bands) on every
+		// version, so a false from the registry is told apart from a refused extraction (the first assertion shows extraction ran).
+		TEST_METHOD(ForeignTextureHandlesReportNoBands)
+		{
+			pl_fmt_t rgba{};
+			rgba.num_components = 4;
+			pl_tex_t s2{};
+			pl_tex_t s4{};
+			for (pl_tex_t* t : { &s2, &s4 })
+			{
+				t->params.w = 4;
+				t->params.h = 4;
+				t->params.sampleable = true;
+				t->params.format = &rgba;
+			}
+			AcquireResult res;
+			res.status = AcquireStatus::FilledAtRead;
+			res.gpu.resource = &s2;
+			res.gpu.view = &s4;
+			const VpLaneProducts::P11BandTextures bt = VpLaneProducts::ExtractP11BandTextures(res);
+			Assert::IsTrue(bt.s2 == &s2 && bt.s4 == &s4, L"the extraction accepts the handles");
+			Assert::IsFalse(bt.hasBands, L"an unrecorded handle has no bands");
+
+			pl_fmt_t rg{};
+			rg.num_components = 2;
+			s2.params.format = &rg;
+			const VpLaneProducts::P11BandTextures refused = VpLaneProducts::ExtractP11BandTextures(res);
+			Assert::IsTrue(refused.s2 == nullptr && !refused.hasBands, L"control: a refused extraction has no s2 and no bands");
 		}
 	};
 }

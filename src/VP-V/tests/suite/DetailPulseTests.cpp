@@ -5,8 +5,11 @@
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/GrainReferenceModel.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/GrainGainProjection.h>
+#include <VP-V/tests/support/GrainVisibilityMeasure.h>
 
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
@@ -873,6 +876,76 @@ namespace DetailPulseTestsNs
 				module.Release(g.gpu);
 			}
 			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
+		}
+
+		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
+		// (Params::sourceHz 0) falls back to kReferenceHz for the window and the per-frame decay. That assumption must be
+		// visible: the module goes through GeneralRate::NoteFallback with the site "detail_pulse", so the site is listed by
+		// GeneralRate::AssumedRatesSnapshot() (FallbackCatalog::RateAssumed) with kReferenceHz while the rate is unknown, and
+		// removed once it is measured again. The value itself is unchanged: sourceHz 0 gives exactly the pictures of
+		// sourceHz = kReferenceHz. RED at e25669215: nothing lists the site (the fallback was silent).
+		// Negative control: the same frames with a measured rate only (24 Hz, then kReferenceHz itself) never list the site.
+		// The registry is process-wide: the site is cleared first (an earlier module may have left it listed), and the
+		// measured-only run comes after the run that ends measured. GPU (WARP unless VP_TEST_GPU=hardware), as its neighbours.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuUnknownSourceRateIsListedAsAssumedRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseGpuUnknownSourceRateIsListedAsAssumedRate)
+		{
+			PulseGpu g;
+			const int w = 256, h = 192;
+			const char* const site = "detail_pulse";
+			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
+			const Coded c = MakeCoded(w, h, kFrames, 23.976, 4.0, false, 1212u);
+			std::vector<pl_tex> textures;
+			for (const Image& f : c.frames)
+				textures.push_back(g.Upload(f));
+			auto listedHz = [&](double& hz) {
+				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+					if (entry.site == site)
+					{
+						hz = entry.hz;
+						return true;
+					}
+				return false;
+			};
+			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
+			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
+				DetailPulse::Module module;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					const bool middle = k >= kPhase && k < 2 * kPhase;
+					DetailPulse::Params p;
+					p.sequence = static_cast<uint64_t>(k) + 1;
+					p.sceneReader = &NoCutReader;
+					p.sourceHz = middle ? unknownHz : 24.0;
+					pl_frame out{};
+					Assert::IsTrue(module.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(textures[static_cast<size_t>(k)]), p, out),
+						W(module.LastError().c_str()).c_str());
+					outputs.push_back(g.Readback(out.planes[0].texture));
+					double hz = 0.0;
+					const bool listed = listedHz(hz);
+					char text[160];
+					snprintf(text, sizeof(text), "frame %d, sourceHz %.3f: site %s (%.3f Hz)", k, p.sourceHz, listed ? "listed" : "not listed", hz);
+					Logger::WriteMessage(text);
+					if (middle && expectListed)
+					{
+						Assert::IsTrue(listed, (L"sourceHz 0: \"detail_pulse\" is listed as an assumed rate; " + W(text)).c_str());
+						Assert::AreEqual(DetailPulse::kReferenceHz, hz, 0.0, L"the assumed value is kReferenceHz, unchanged");
+					}
+					else
+						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + W(text)).c_str());
+				}
+				module.Release(g.gpu);
+			};
+			GeneralRate::MarkMeasured(site);
+			std::vector<Image> unknown, measured;
+			run(0.0, true, unknown);
+			run(DetailPulse::kReferenceHz, false, measured);   // negative control: measured only, the same value
+			for (size_t k = 0; k < unknown.size(); ++k)
+				Assert::AreEqual(0.0, MaxAbsDiff(unknown[k], measured[k]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
+			for (pl_tex& t : textures)
+				pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuLetterboxMatchesModel)
@@ -1840,6 +1913,7 @@ namespace DetailPulseTestsNs
 			pl_tex fullTexs[2] = { tex0.tex, tex1.tex };
 			pl_frame outA{}, outB{}, outFallback{}, outUnreg{}, outZero{};
 			VpSkeleton::SkeletonMemo unregMemo;
+			unregMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 
 			MemoGpuGuard zeroMemo(gpu);
 			zeroMemo.memo.SetHost(&hostTag);
@@ -2121,8 +2195,9 @@ namespace DetailPulseTestsNs
 		}
 
 		// W23-B3 M2#12 / HIGH #3: end-to-end DetailPulse::Module::Apply exercises vector-veto with trusted P7
-		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: default params.vectorVeto=true suppresses
-		// restart (SceneVectorVetoes() >= 1, keeps history); negative control params.vectorVeto=false restarts.
+		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: the veto is set explicitly (params.vectorVeto=true; the
+		// module default is false and the planner sets it) and suppresses the restart (SceneVectorVetoes() >= 1, keeps
+		// history); negative control params.vectorVeto=false restarts.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuVectorVetoSuppressesPanCutRestart)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2185,6 +2260,7 @@ namespace DetailPulseTestsNs
 			Assert::IsTrue(tex0.t != nullptr && tex1.t != nullptr);
 
 			VpSkeleton::SkeletonMemo memoP7;
+			memoP7.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			CameraModel::CameraMotion cam;
 			cam.seq = 2u; cam.pairFrom = 1u; cam.pairTo = 2u;
 			cam.pairSeconds = 1.0 / 23.976;
@@ -2236,7 +2312,8 @@ namespace DetailPulseTestsNs
 				Assert::IsTrue(dpNoVeto.mod.Apply(gpu, dispatch, frameOf(inputs[k]), pNoVeto, outNoVeto), W(dpNoVeto.mod.LastError().c_str()).c_str());
 			}
 
-			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(), L"DP with default vectorVeto=true vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(),
+				L"DP with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, dpVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, dpNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, dpNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts history");
@@ -2672,6 +2749,7 @@ namespace DetailPulseBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 50u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -2732,6 +2810,7 @@ namespace DetailPulseBandFromBaseNs
 
 			// Negative controls: memo=nullptr, seq=0, unregistered memo visibly report fallback while staying bit-exact.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const DetailPulse::CpuBandResult fineNull = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult wideNull = DetailPulse::AcquireWideCpuBand(halfFloat, HW, HH, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult fineUnreg = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
@@ -2750,6 +2829,186 @@ namespace DetailPulseBandFromBaseNs
 			for (size_t i = 0; i < nHalf; ++i)
 				maxWideDiff = (std::max)(maxWideDiff, std::fabs(wideMemo.samples[i] - halfFloat[i]));
 			Assert::IsTrue(maxFineDiff > 0.05f && maxWideDiff > 0.05f, L"negative control: blur materially transforms input");
+		}
+	};
+}
+
+// ---- P-TD E4 / owner O3 (12-05): the same +/-10 % grain-gain bound applies to detail_pulse's fine band (d1).
+// Kind (a): PRODUCTION GPU detail_pulse on the test device (WARP), APIs of c9a7edae8 only.
+// RED at c9a7edae8: gain_law on the fine band is capped only by the user cap (1.5).
+namespace DetailPulsePtdE4Ns
+{
+	using namespace DetailPulseTestsNs;
+	using VpvTestSupport::GrainGainProjection::Rect;
+	using VpvTestSupport::GrainGainProjection::GainEstimate;
+
+	// Owner 12-05 (ptd-spec.md E4 / DECISIONS O3): +/-10 % grain-gain bound.
+	constexpr double kOwnerGrainGainBound = 0.10;
+
+	TEST_CLASS(DetailPulsePtdE4GpuTests)
+	{
+	public:
+		TEST_METHOD(PtdE4_DetailPulseGpuFineBandGrainGainWithinOwnerBoundAndInvisible)
+		{
+			PulseGpu g;
+			const int w = 256;
+			const int h = 192;
+			const Rect inner = { 16, 16, w - 16, h - 16 };
+			const Image picture = PictureImage(w, h);
+			const double sigma = 2.0 * 4.0;   // 2 8-bit codes of white grain, in 10-bit codes
+			auto rounded = [](Image f)
+			{
+				for (double& v : f.v)
+					v = std::round((std::max)(0.0, (std::min)(1023.0, v)));
+				return f;
+			};
+			for (double refEnergy : { 2.0, 6.0 })
+			{
+				std::mt19937 rng(12052u + static_cast<unsigned>(refEnergy));
+				DetailPulse::Module module;
+				Image prevIn, prevOut;
+				double corrIn = 0.0;
+				double corrOut = 0.0;
+				int pairs = 0;
+				double worstDev = 0.0;
+				int changedFrames = 0;
+				std::string worstText;
+				VpvTestSupport::GrainVisibility::SdrPqVisibilityGate visGate;
+				double maxBound = 0.0;
+				double maxOut = 0.0;
+				std::string boundText;
+				std::string outText;
+				for (int t = 0; t < 7; ++t)
+				{
+					const Image gr = GrainModel::Grain(w, h, sigma, false, rng);
+					Image src;
+					if (t == 0)
+					{
+						Image gRef = gr;
+						for (double& v : gRef.v)
+							v *= std::sqrt(refEnergy);
+						src = rounded(picture + gRef);
+					}
+					else if (t < 6)
+					{
+						src = rounded(picture + gr);
+					}
+					else
+					{
+						src = Image(w, h, 400.0);   // flat after grainy
+					}
+					pl_tex inTex = g.Upload(src);
+					Assert::IsNotNull(inTex);
+					DetailPulse::Params p;
+					p.cap = DetailPulse::kCapMax;
+					p.sequence = 13000 + static_cast<uint64_t>(t);
+					p.sceneReader = &NoCutReader;
+					pl_frame out{};
+					const bool ok = module.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(inTex), p, out);
+					Assert::IsTrue(ok, W(module.LastError().c_str()).c_str());
+					const Image res = g.Readback(out.planes[0].texture);
+					pl_tex_destroy(g.gpu, &inTex);
+					if (t == 6)
+					{
+						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4 DP: a flat frame after grainy frames is output bit-exact");
+						continue;
+					}
+					if (t == 0)
+						continue;
+					if (MaxAbsDiff(res, src) > 0.0)
+						++changedFrames;
+					const GainEstimate e = VpvTestSupport::GrainGainProjection::ProjectGrainGain(src, res, gr, inner);
+					const double excess = std::fabs(e.gain - 1.0) - 3.0 * e.se;
+					char text[256];
+					snprintf(text, sizeof(text), "E4 DP ref energy x%.0f frame %d: grain gain %.4f (se %.4f)", refEnergy, t, e.gain, e.se);
+					Logger::WriteMessage(text);
+					if (excess > worstDev)
+					{
+						worstDev = excess;
+						worstText = text;
+					}
+					if (t > 1)
+					{
+						corrIn += VpvTestSupport::GrainGainProjection::Corr(src, picture, prevIn, picture, inner);
+						corrOut += VpvTestSupport::GrainGainProjection::Corr(res, picture, prevOut, picture, inner);
+						++pairs;
+					}
+					prevIn = src;
+					prevOut = res;
+
+					using namespace VpvTestSupport::GrainVisibility;
+					const int cw = inner.x1 - inner.x0;
+					const int chh = inner.y1 - inner.y0;
+					Image loud = src;
+					Image bound = src;
+					for (size_t i = 0; i < loud.v.size(); ++i)
+					{
+						loud.v[i] += 0.5 * gr.v[i];
+						bound.v[i] += kOwnerGrainGainBound * gr.v[i];
+					}
+					const std::vector<double> a = VpvTestSupport::GrainGainProjection::Crop(res, inner);
+					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, inner);
+					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, inner);
+					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, inner);
+					const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+					for (int di = 0; di < 2; ++di)
+					{
+						const double* dd = dists[di];
+						const DualTransferResult vOut = PooledDeltaEBoth(a, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vLoud = PooledDeltaEBoth(l0, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vBound = PooledDeltaEBoth(b0, s0, cw, chh, dd[0], dd[1]);
+						for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+						{
+							const bool sdr = tr == Transfer::SdrBt1886_100;
+							const VisibilityResult& o = sdr ? vOut.sdr : vOut.pq;
+							const VisibilityResult& lo = sdr ? vLoud.sdr : vLoud.pq;
+							const VisibilityResult& bo = sdr ? vBound.sdr : vBound.pq;
+							char vt[256];
+							snprintf(vt, sizeof(vt), "E4 DP %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
+								TransferName(tr), dd[0], dd[1], t, o.p99, bo.p99, lo.p99);
+							Logger::WriteMessage(vt);
+							if (bo.p99 > maxBound)
+							{
+								maxBound = bo.p99;
+								boundText = vt;
+							}
+							if (o.p99 > maxOut)
+							{
+								maxOut = o.p99;
+								outText = vt;
+							}
+						}
+						char where[64];
+						snprintf(where, sizeof(where), "%.0f lines @%.1fH frame %d", dd[0], dd[1], t);
+						visGate.Add(di, where, vOut, vLoud, &vBound);
+					}
+				}
+				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
+				Assert::IsTrue(changedFrames > 0, L"E4 DP engagement: detail_pulse left every frame untouched");
+				corrIn /= (std::max)(pairs, 1);
+				corrOut /= (std::max)(pairs, 1);
+				const double nIn = static_cast<double>((inner.x1 - inner.x0) * (inner.y1 - inner.y0));
+				char ct[200];
+				snprintf(ct, sizeof(ct), "E4 DP ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
+				Logger::WriteMessage(ct);
+				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nIn), W(ct).c_str());
+				// Train review R3 s9: PQ must discriminate at both distances; the SDR 1.5x control is informational only.
+				Logger::WriteMessage(visGate.SdrControlInfo("E4 DP").c_str());
+				const std::string discFail = visGate.DiscriminationFailure("E4 DP");
+				if (!discFail.empty())
+					Assert::Fail(W(discFail.c_str()).c_str());
+				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, W(("E4 DP grain gain outside +/-10 %: " + worstText).c_str()).c_str());
+				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					W(("E4 DP: the owner +10% grain bound is visible: " + boundText).c_str()).c_str());
+				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					W(("E4 DP: output grain change visible: " + outText).c_str()).c_str());
+				// R3 s9 asserts 2 and 3: the PQ leg stands for SDR only if SDR dE <= PQ dE everywhere and SDR's own p99 < 1 JND.
+				const std::string domFail = visGate.DominanceFailure("E4 DP");
+				Assert::IsTrue(domFail.empty(), W(domFail.c_str()).c_str());
+				const std::string sdrFail = visGate.SdrBoundFailure("E4 DP");
+				Assert::IsTrue(sdrFail.empty(), W(sdrFail.c_str()).c_str());
+				module.Release(g.gpu);
+			}
 		}
 	};
 }

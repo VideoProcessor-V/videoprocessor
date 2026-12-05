@@ -5,9 +5,12 @@
 #include <VP-V/tests/support/P11TestMemoRig.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/GrainGainProjection.h>
+#include <VP-V/tests/support/GrainVisibilityMeasure.h>
 
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -1224,6 +1227,85 @@ namespace TextureRestoreTestsNs
 			pl_tex_destroy(gpu, &fieldTex);
 		}
 
+		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
+		// (Params::sourceHz 0) falls back to kReferenceHz for the reference decay. That assumption must be visible: the module
+		// goes through GeneralRate::NoteFallback with the site "texture_restore", so the site is listed by
+		// GeneralRate::AssumedRatesSnapshot() (FallbackCatalog::RateAssumed) with kReferenceHz while the rate is unknown, and
+		// removed once it is measured again. The value itself is unchanged: sourceHz 0 gives exactly the pictures of
+		// sourceHz = kReferenceHz. RED at e25669215: nothing lists the site (the fallback was silent).
+		// Negative control: the same frames with a measured rate only (24 Hz, then kReferenceHz itself) never list the site.
+		// The registry is process-wide: the site is cleared first (an earlier module may have left it listed), and the
+		// measured-only run comes after the run that ends measured.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreUnknownSourceRateIsListedAsAssumedRate)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			const char* const site = "texture_restore";
+			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
+			std::mt19937 rng(1212u);
+			const Image scene = Scene(kW, kH, rng);
+			std::vector<Image> inputs;
+			std::vector<pl_tex> textures;
+			for (int t = 0; t < kFrames; ++t)
+			{
+				inputs.push_back(Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0)));
+				textures.push_back(UploadLuma(gpu, inputs.back()));
+				Assert::IsNotNull(textures.back());
+			}
+			auto listedHz = [&](double& hz) {
+				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+					if (entry.site == site)
+					{
+						hz = entry.hz;
+						return true;
+					}
+				return false;
+			};
+			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
+			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
+				TextureRestore::Module module;
+				P11MemoRig rig(gpu);
+				for (int t = 0; t < kFrames; ++t)
+				{
+					const uint64_t sequence = 1200u + static_cast<uint64_t>(t);
+					rig.Offer(sequence, inputs[static_cast<size_t>(t)]);
+					const bool middle = t >= kPhase && t < 2 * kPhase;
+					TextureRestore::Params p = Frame(sequence, TextureRestore::kDefaultCap, middle ? unknownHz : 24.0);
+					p.sceneReader = &NoCutReader;
+					p.memo = &rig.memo;
+					pl_frame out{};
+					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(textures[static_cast<size_t>(t)]), p, out),
+						Wide(module.LastError()).c_str());
+					outputs.push_back(Download(gpu, out.planes[0].texture));
+					double hz = 0.0;
+					const bool listed = listedHz(hz);
+					char text[160];
+					snprintf(text, sizeof(text), "frame %d, sourceHz %.3f: site %s (%.3f Hz)", t, p.sourceHz, listed ? "listed" : "not listed", hz);
+					Logger::WriteMessage(text);
+					if (middle && expectListed)
+					{
+						Assert::IsTrue(listed, (L"sourceHz 0: \"texture_restore\" is listed as an assumed rate; " + Wide(text)).c_str());
+						Assert::AreEqual(TextureRestore::kReferenceHz, hz, 0.0, L"the assumed value is kReferenceHz, unchanged");
+					}
+					else
+						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + Wide(text)).c_str());
+				}
+				module.Release(gpu);
+			};
+			GeneralRate::MarkMeasured(site);
+			std::vector<Image> unknown, measured;
+			run(0.0, true, unknown);
+			run(TextureRestore::kReferenceHz, false, measured);   // negative control: measured only, the same value
+			for (size_t t = 0; t < unknown.size(); ++t)
+				Assert::AreEqual(0.0, MaxAbsDiff(unknown[t], measured[t]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
+			for (pl_tex& tex : textures)
+				pl_tex_destroy(gpu, &tex);
+		}
+
 		TEST_METHOD(TextureRestoreGpuSceneVerdictRestartsAndMissingIsCounted)
 		{
 			// Registered fix D8: the references restart on the shared judge's verdict (cut) and on a missing scene record (counted), never on a
@@ -1869,8 +1951,9 @@ namespace TextureRestoreTestsNs
 		}
 
 		// W23-B3 M2#12 / HIGH #3: end-to-end TextureRestore::Module::Apply exercises vector-veto with trusted P7
-		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: default params.vectorVeto=true suppresses
-		// restart (SceneVectorVetoes() >= 1, keeps references); negative control params.vectorVeto=false restarts.
+		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: the veto is set explicitly (params.vectorVeto=true; the
+		// module default is false and the planner sets it) and suppresses the restart (SceneVectorVetoes() >= 1, keeps
+		// references); negative control params.vectorVeto=false restarts.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuVectorVetoSuppressesPanCutRestart)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1962,7 +2045,8 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modNoVeto.mod.Apply(gpu, dev.dispatch, LumaFrame(inputs[k]), pNoVeto, outNoVeto), Wide(modNoVeto.mod.LastError()).c_str());
 			}
 
-			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(), L"TR with default vectorVeto=true vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(),
+				L"TR with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, modVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, modNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, modNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts references");
@@ -3325,6 +3409,7 @@ namespace TextureRestoreBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 60u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -3371,6 +3456,7 @@ namespace TextureRestoreBandFromBaseNs
 
 			// Negative controls for AcquireFineCpuBand: memo=nullptr, seq=0, unregistered memo visibly report fallback.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const TextureRestore::CpuBandResult fineNull = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const TextureRestore::CpuBandResult fineUnkeyed = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, &memo, 0u);
 			const TextureRestore::CpuBandResult fineUnreg = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
@@ -3473,6 +3559,197 @@ namespace TextureRestoreBandFromBaseNs
 				Assert::IsFalse(badIdxAcq.Ok(), L"Acquire with out-of-range factor index visibly declines");
 				Assert::IsFalse(memo.LastCause(VpSkeleton::kBandMemo).empty(), L"out-of-range factor decline reason is visible");
 				Assert::AreEqual(expectedFills, counters->fills.load(), L"out-of-range factor never increments fills");
+			}
+		}
+	};
+}
+
+// ---- P-TD E4 (ptd-spec.md; owner 12-05: grain may deviate only by a small measured amount, bounded +/-10 %, shown
+// invisible at viewing distance). Kind (a): PRODUCTION GPU texture_restore on the test device (WARP; sweep 03 N8:
+// never the CPU model), APIs of c9a7edae8 only. RED at c9a7edae8: the grain-part gain gG is capped only by the user cap.
+namespace TextureRestorePtdE4Ns
+{
+	using namespace TextureRestoreTestsNs;
+	using VpvTestSupport::GrainGainProjection::Rect;
+	using VpvTestSupport::GrainGainProjection::GainEstimate;
+
+	// Owner 12-05 (ptd-spec.md E4 / DECISIONS): +/-10 % grain-gain bound.
+	constexpr double kOwnerGrainGainBound = 0.10;
+
+	TEST_CLASS(TextureRestorePtdE4GpuTests)
+	{
+	public:
+		TEST_METHOD(PtdE4_TextureRestoreGpuGrainGainWithinOwnerBoundAndInvisible)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			std::mt19937 rng(12051u);
+			// Tiles: pure grain (flat), grain over strong mid-band texture, grain over a defocused area (3 px blur).
+			const Image tex = Scene(kW, kH, rng, 14.0);
+			const Image defocused = Blur(tex, 3.0);
+			Image picture(kW, kH, 500.0);
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 80; x < kW; ++x)
+					picture.at(x, y) = x < 168 ? tex.at(x, y) : defocused.at(x, y);
+			}
+			const Rect tiles[3] = { { 16, 16, 64, 112 }, { 104, 16, 152, 112 }, { 192, 16, 240, 112 } };
+			const char* tileNames[3] = { "pure grain", "grain over mid-band texture", "grain over defocus" };
+			const double sigma = 2.0 * kCode8;   // 2 8-bit codes of white grain
+			// Peak-held reference frame with 2x the grain energy (spec) and 6x (the case that reaches the user cap 2.0).
+			for (double refEnergy : { 2.0, 6.0 })
+			{
+				TextureRestore::Module module;
+				Image prevIn, prevOut;
+				double corrIn = 0.0;
+				double corrOut = 0.0;
+				int pairs = 0;
+				double worstDev = 0.0;
+				int changedFrames = 0;
+				std::string worstText;
+				VpvTestSupport::GrainVisibility::SdrPqVisibilityGate visGate;
+				double maxBound = 0.0;
+				double maxOut = 0.0;
+				std::string boundText;
+				std::string outText;
+				for (int t = 0; t < 7; ++t)
+				{
+					const Image g = Grain(kW, kH, sigma, false, rng);
+					Image src;
+					if (t == 0)
+					{
+						Image gRef = g;
+						for (double& v : gRef.v)
+							v *= std::sqrt(refEnergy);
+						src = Quantised(Sum(picture, gRef));
+					}
+					else if (t < 6)
+					{
+						src = Quantised(Sum(picture, g));
+					}
+					else
+					{
+						src = Image(kW, kH, 400.0);   // flat after grainy: nothing to scale
+					}
+					pl_tex inTex = UploadLuma(gpu, src);
+					Assert::IsNotNull(inTex);
+					TextureRestore::Params p = Frame(12000 + static_cast<uint64_t>(t), TextureRestore::kCapMax);
+					p.sceneReader = &NoCutReader;
+					pl_frame out{};
+					const bool ok = module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out);
+					Assert::IsTrue(ok, Wide(module.LastError()).c_str());
+					const Image res = Download(gpu, out.planes[0].texture);
+					pl_tex_destroy(gpu, &inTex);
+					if (t == 6)
+					{
+						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4: a flat frame after grainy frames is output bit-exact");
+						continue;
+					}
+					if (t == 0)
+						continue;
+					// Engagement (fail closed): the stage really ran on this frame and changed the picture.
+					if (MaxAbsDiff(res, src) > 0.0)
+						++changedFrames;
+					for (int k = 0; k < 3; ++k)
+					{
+						const GainEstimate e = VpvTestSupport::GrainGainProjection::ProjectGrainGain(src, res, g, tiles[k]);
+						const double excess = std::fabs(e.gain - 1.0) - 3.0 * e.se;
+						char text[256];
+						snprintf(text, sizeof(text), "E4 TR ref energy x%.0f frame %d %s: grain gain %.4f (se %.4f)",
+							refEnergy, t, tileNames[k], e.gain, e.se);
+						Logger::WriteMessage(text);
+						if (excess > worstDev)
+						{
+							worstDev = excess;
+							worstText = text;
+						}
+					}
+					if (t > 1)
+					{
+						corrIn += VpvTestSupport::GrainGainProjection::Corr(src, picture, prevIn, picture, tiles[0]);
+						corrOut += VpvTestSupport::GrainGainProjection::Corr(res, picture, prevOut, picture, tiles[0]);
+						++pairs;
+					}
+					prevIn = src;
+					prevOut = res;
+
+					// Visibility of the output's grain change on the pure-grain tile, after vs source, both distances.
+					using namespace VpvTestSupport::GrainVisibility;
+					const Rect& r0 = tiles[0];
+					const int cw = r0.x1 - r0.x0;
+					const int chh = r0.y1 - r0.y0;
+					const std::vector<double> a = VpvTestSupport::GrainGainProjection::Crop(res, r0);
+					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, r0);
+					Image loud = src;
+					Image bound = src;
+					for (size_t i = 0; i < loud.v.size(); ++i)
+					{
+						loud.v[i] += 0.5 * g.v[i];
+						bound.v[i] += kOwnerGrainGainBound * g.v[i];
+					}
+					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, r0);
+					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, r0);
+					const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+					for (int di = 0; di < 2; ++di)
+					{
+						const double* dd = dists[di];
+						const DualTransferResult vOut = PooledDeltaEBoth(a, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vLoud = PooledDeltaEBoth(l0, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vBound = PooledDeltaEBoth(b0, s0, cw, chh, dd[0], dd[1]);
+						for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+						{
+							const bool sdr = tr == Transfer::SdrBt1886_100;
+							const VisibilityResult& o = sdr ? vOut.sdr : vOut.pq;
+							const VisibilityResult& lo = sdr ? vLoud.sdr : vLoud.pq;
+							const VisibilityResult& bo = sdr ? vBound.sdr : vBound.pq;
+							char vt[256];
+							snprintf(vt, sizeof(vt), "E4 TR %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
+								TransferName(tr), dd[0], dd[1], t, o.p99, bo.p99, lo.p99);
+							Logger::WriteMessage(vt);
+							if (bo.p99 > maxBound)
+							{
+								maxBound = bo.p99;
+								boundText = vt;
+							}
+							if (o.p99 > maxOut)
+							{
+								maxOut = o.p99;
+								outText = vt;
+							}
+						}
+						char where[64];
+						snprintf(where, sizeof(where), "%.0f lines @%.1fH frame %d", dd[0], dd[1], t);
+						visGate.Add(di, where, vOut, vLoud, &vBound);
+					}
+				}
+				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
+				Assert::IsTrue(changedFrames > 0, L"E4 engagement: texture_restore left every frame untouched");
+				corrIn /= (std::max)(pairs, 1);
+				corrOut /= (std::max)(pairs, 1);
+				const double nTile = static_cast<double>((tiles[0].x1 - tiles[0].x0) * (tiles[0].y1 - tiles[0].y0));
+				char ct[200];
+				snprintf(ct, sizeof(ct), "E4 TR ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
+				Logger::WriteMessage(ct);
+				// Lag-1: the output grain is not smoothed over time (3-sigma sampling bound of a correlation estimate, 1/sqrt(n)).
+				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nTile), Wide(ct).c_str());
+				// Train review R3 s9: PQ must discriminate at both distances; the SDR 1.5x control is informational only.
+				Logger::WriteMessage(visGate.SdrControlInfo("E4 TR").c_str());
+				const std::string discFail = visGate.DiscriminationFailure("E4 TR");
+				if (!discFail.empty())
+					Assert::Fail(Wide(discFail).c_str());
+				// The defect: grain amplitude after / source within the owner's +/-10 % (+ 3 se projection noise).
+				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, Wide("E4 grain gain outside +/-10 %: " + worstText).c_str());
+				// Owner rule: the bounded deviation is invisible (calibration: the +10 % bound itself; then the output).
+				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					Wide("E4: the owner +10% grain bound is visible: " + boundText).c_str());
+				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp, Wide("E4: output grain change visible: " + outText).c_str());
+				// R3 s9 asserts 2 and 3: the PQ leg stands for SDR only if SDR dE <= PQ dE everywhere and SDR's own p99 < 1 JND.
+				const std::string domFail = visGate.DominanceFailure("E4 TR");
+				Assert::IsTrue(domFail.empty(), Wide(domFail).c_str());
+				const std::string sdrFail = visGate.SdrBoundFailure("E4 TR");
+				Assert::IsTrue(sdrFail.empty(), Wide(sdrFail).c_str());
+				module.Release(gpu);
 			}
 		}
 	};

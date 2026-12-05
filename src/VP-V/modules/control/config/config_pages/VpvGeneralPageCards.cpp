@@ -347,10 +347,41 @@ namespace Vpv
 		}
 	}
 
+	namespace
+	{
+		// VP-V master group, Developer tab: who may reach VP-V's RPC sidecar ([vpv] rpc_sidecar_allow_lan, owner Q7).
+		UnitCard RpcSidecarCard(EditorKit& kit)
+		{
+			auto* body = new QWidget;
+			auto* layout = new QVBoxLayout(body);
+			layout->setContentsMargins(0, 0, 0, 0);
+			layout->setSpacing(8);
+			if (QCheckBox* allowLan = kit.bindCheckField(
+				QStringLiteral("Allow LAN access to the VP-V RPC sidecar (projector test / calibration). Off: this PC only."),
+				QStringLiteral("vpv"), QStringLiteral("rpc_sidecar_allow_lan"), false))
+			{
+				allowLan->setToolTip(QStringLiteral(
+					"Off (default): the sidecar listens on this PC only (loopback). On: other PCs on the private network may "
+					"connect (for the projector test and calibration tools). Applied the next time VideoProcessor starts. "
+					"Key: [vpv] rpc_sidecar_allow_lan."));
+				layout->addWidget(allowLan);
+			}
+			auto* note = Note(kit, QStringLiteral(
+				"Applied at the next start of VideoProcessor. Bill's configuration RPC is not affected by this setting."));
+			note->setObjectName(QStringLiteral("vpv.developer.rpc_sidecar.note"));
+			layout->addWidget(note);
+			return { QStringLiteral("developer"), QStringLiteral("rpc_sidecar"), QStringLiteral("RPC sidecar access"),
+				QStringLiteral("Who may reach VP-V's projector-test and calibration RPC (default: this PC only)."), body };
+		}
+	}
+
 	std::vector<UnitCard> WithGeneralPageCards(EditorKit& kit, const QString& unitId, std::vector<UnitCard> taken)
 	{
 		if (unitId == QStringLiteral("developer"))
+		{
 			taken.push_back(CaptureFixesCard(kit));
+			taken.push_back(RpcSidecarCard(kit));
+		}
 		else if (unitId == QStringLiteral("output"))
 			taken.push_back(ActivityToastCard(kit));
 		else if (unitId == QStringLiteral("both"))
@@ -475,19 +506,23 @@ namespace Vpv
 					"recovery. Off: the earlier recovery, which keeps the frame counter. Takes effect when VP restarts."));
 				column->addWidget(boundedRecovery);
 			}
-			// Restore switch 2026-10-17: [general] magewell_recover_faults (both pathways; MUST-C).
-			if (QCheckBox* magewellRecover = kit.bindCheckField(QStringLiteral("Magewell: recover from capture faults (fix under test)"),
-				QStringLiteral("general"), QStringLiteral("magewell_recover_faults"), true))
+			// P-LOST A14: the VP-V recovery switch is inactive (Bill's recovery is in force, the VP-V fix is
+			// offered to Bill). The checkbox shows the stored value, greyed; the key is never rewritten.
+			QCheckBox* magewellRecover = kit.bindCheckField(
+				QStringLiteral("Magewell: recover from capture faults (inactive: Bill's recovery in force)"),
+				QStringLiteral("general"), QStringLiteral("magewell_recover_faults"), true);
+			if (magewellRecover)
 			{
+				magewellRecover->setEnabled(false);
 				magewellRecover->setToolTip(QStringLiteral(
-					"On (default): a Magewell fault the card recovers from (no frames for 2 s, a failed start, the capture "
-					"memory budget, a slow frame copy) holds the video invalid and restarts the device by itself. Off: the "
-					"earlier behaviour - capture stops and needs a manual Restart."));
+					"Inactive. VideoProcessor uses Bill's Magewell recovery in both pathways; the VP-V recovery fix is "
+					"offered to Bill and this setting has no effect now. The value in the configuration file is kept as it is."));
 				column->addWidget(magewellRecover);
 			}
-			auto* magewellNote = Note(kit, QStringLiteral(
-				"Original pathway: forced off (Original matches Bill's Magewell capture behaviour). Read when VideoProcessor starts."));
+			auto* magewellNote = Note(kit, QStringLiteral("Magewell recovery: Bill's in force; magewell_recover_faults ignored"));
 			magewellNote->setObjectName(QStringLiteral("vpv.both.magewell_recovery.note"));
+			// Shown only when the stored value asks for non-default behaviour (false): no silent no-op.
+			magewellNote->setVisible(magewellRecover != nullptr && !magewellRecover->isChecked());
 			column->addWidget(magewellNote);
 			addCard(cards, kit, QStringLiteral("capture_bridges"), QStringLiteral("Capture & Signal Bridges"),
 				QStringLiteral("Capture format, Dolby Vision hand-off, and capture recovery switches that act on both pathways."), body);

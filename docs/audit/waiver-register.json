@@ -5656,6 +5656,60 @@
    "finding": "see waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md",
    "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-TRAIN2-TESTS-BATCH1",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "Train-2 test edits judged by the independent train reviewer and the coordinator: SOAK-DET C-T6 deletion, P6-CATALOG expectations, P-CAMERA-ACQUIRE ExternalView count, P-MOTION PORT2 key lists, P6-HARNESS run_chain_gate tightening. Condition: stale ExternalView wording fixed before landing.",
+   "finding": "see waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-A6-DEBANDYIELD",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "X4 A-6 deletes the source-scraping DebandYieldTests::HostCallsTheYieldProducer...; backed by the real-host GpuHardware test 0b2263c2e (aboard as 9192c13dd) that fails when RefreshDebandYield moves after the grain block.",
+   "finding": "see waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFB-LAT-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "CFB-LAT: two existing VP-V Config test expectations follow the owner's 12-05 latency decision (VP-V delay standard derived from DelayBudget; Original keeps Bill's); stricter asserts, no bar loosened.",
+   "finding": "see waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-LS-INMO-NVOF-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "three independent Opus tamper reviews (p3-audit\train-2-full\\T1/T2/T3-tamper.md), with every red copy patch-identical to its original. 51 OK. Waivers decided by the coordinator:",
+   "finding": "see waiver-grants/WAIVER-P3-LS-INMO-NVOF-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-LS-INMO-NVOF-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFB-SOFT-ROWS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "I read the diff, D8SceneJudgeAgreementTests.cpp +95/-10. The removed lines are mechanical only:",
+   "finding": "see waiver-grants/WAIVER-P3-CFB-SOFT-ROWS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFB-SOFT-ROWS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CORE7-WORKER-ASSERT",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "CORE-7 (SW-HOSTCORE) intentionally refuses GPU reads from undeclared threads before the dispatcher check; SW-SKEL 2289ddc4b declares only the recorded render thread. The refusal is stricter, and the test's point (no GPU work on a worker) is kept. Not a weakening. Any other assertion change is NOT co",
+   "finding": "see waiver-grants/WAIVER-P3-CORE7-WORKER-ASSERT.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CORE7-WORKER-ASSERT.md",
+   "status": "granted"
   }
  ]
 }

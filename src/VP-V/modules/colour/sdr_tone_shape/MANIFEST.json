@@ -35,6 +35,6 @@
       "colour.tone_gamut"
     ]
   },
-  "fallback_when_missing": "A shader failure skips the stage; the Dolby-style curve falls back to bt2390 (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch.",
-  "fallback_entry": "DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)"
+  "fallback_when_missing": "A shader failure skips the stage; the Dolby-style curve falls back to the configured libplacebo curve (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch.",
+  "fallback_entry": "DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)"
 }

@@ -1,0 +1,88 @@
+{
+  "markers": [
+    {
+      "name": "SKIP-NO-HARDWARE",
+      "meaning": "a hardware prerequisite (GPU/D3D11 device) is absent"
+    },
+    {
+      "name": "SKIP-NO-GPU",
+      "meaning": "a GPU-required test found no usable GPU"
+    },
+    {
+      "name": "SKIP-NO-METER",
+      "meaning": "a colorimeter was not attached (calibration lane)"
+    },
+    {
+      "name": "SKIP-NO-PROJECTOR",
+      "meaning": "the projector was not attached (calibration lane)"
+    },
+    {
+      "name": "SKIP-NO-FOOTAGE",
+      "meaning": "the real-footage input is absent (footage lane)"
+    },
+    {
+      "name": "SKIP-NO-CORPUS",
+      "meaning": "the test corpus is absent (corpus lane)"
+    },
+    {
+      "name": "SKIP-OPT-IN",
+      "meaning": "an opt-in (bench) run was not requested"
+    },
+    {
+      "name": "SKIP-PARKED-NETS",
+      "meaning": "the neural-net tests are owner-parked"
+    },
+    {
+      "name": "SKIP-NO-BASELINE",
+      "meaning": "the baseline renderer / reference evidence is missing"
+    },
+    {
+      "name": "SKIP-INCOMPATIBLE-BASELINE",
+      "meaning": "the baseline renderer has another plugin API"
+    },
+    {
+      "name": "SKIP-NO-PQ-OUTPUT",
+      "meaning": "no PQ output was available"
+    },
+    {
+      "name": "SKIP-NO-DISPLAY-TIMING",
+      "meaning": "the display gave VP no frame statistics"
+    },
+    {
+      "name": "SKIP-NO-CLIP",
+      "meaning": "the filter-graph test clip is absent or invalid"
+    },
+    {
+      "name": "SKIP-NO-BEFORE",
+      "meaning": "the before-timing reference is missing"
+    },
+    {
+      "name": "SKIP-NO-ENGINE",
+      "meaning": "the motion engine is unavailable"
+    },
+    {
+      "name": "SKIP-NO-ORIGINAL",
+      "meaning": "the original shader/reference is unavailable"
+    },
+    {
+      "name": "SKIP-READBACK",
+      "meaning": "DXGI occlusion or broken readback"
+    },
+    {
+      "name": "SKIP-NO-LOOPBACK",
+      "meaning": "the loopback device is absent"
+    },
+    {
+      "name": "SKIP-NO-RECORDINGS",
+      "meaning": "the recorded inputs are absent"
+    },
+    {
+      "name": "SKIP-SOAK-OPT-IN",
+      "meaning": "the multi-hour soak was not requested (VP_SOAK_ENDURANCE / VP_SOAK_CHAOS)"
+    },
+    {
+      "name": "SKIP-FORK-ONLY-PL0004",
+      "meaning": "fork-only evidence is produced by the Beta host run, not this lane"
+    }
+  ]
+}

@@ -268,6 +268,23 @@ if (gv_li == 0u)
 			c->lastDeclined.store(false, std::memory_order_release);
 		}
 
+		// B2: a crop split's blocks start at the rect origin (Gpu::BlockOrigin), so the level pass offsets each block by it.
+		// A plane split keeps kBodyGlslUniforms byte-identical; a missed replacement fails loudly (#error), never silently.
+		inline const std::string& OriginBodyGlslUniforms()
+		{
+			static const std::string text = []() {
+				const std::string from = "ivec2 gv_org = gv_blk * GV_B;";
+				std::string t = kBodyGlslUniforms;
+				const size_t at = t.find(from);
+				if (at == std::string::npos)
+					return t + "\n#error gv_org lattice anchor not found\n";
+				t.replace(at, from.size(), "ivec2 gv_org = gv_origin + gv_blk * GV_B;");
+				return t;
+			}();
+			return text;
+		}
+
+
 		inline VpSkeleton::OwnerFill MakeOwnerFill(uint64_t reserveBytes, std::shared_ptr<Counters> counters)
 		{
 			VpSkeleton::OwnerFill f;
@@ -365,18 +382,25 @@ if (gv_li == 0u)
 				Gpu::BindView(*gs, desc);   // THE ONE READ ACCESSOR's descriptors
 				desc.push_back(VpvGpu::Storage("gv_out", dst));
 				const int activeRect[4] = { ax0, ay0, ax1, ay1 };
-				const pl_shader_var vars[2] = {
+				const Gpu::ActiveRect originRect = Gpu::BlockOrigin(*gs);
+				const bool hasOrigin = originRect.x0 != 0 || originRect.y0 != 0;
+				const int originPx[2] = { originRect.x0, originRect.y0 };
+				const pl_shader_var vars[3] = {
 					{ pl_var_ivec4("gv_active_rect"), activeRect, true },
-					{ pl_var_float("gv_n_scale"), &gvNScale, true }
+					{ pl_var_float("gv_n_scale"), &gvNScale, true },
+					{ pl_var_ivec2("gv_origin"), originPx, true }
 				};
 				const std::string header = HeaderGlslUniforms(*gs);
 				const size_t shmem = size_t(kGroupEdge) * size_t(kGroupEdge) * 2u * sizeof(float);
-				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header, kBodyGlslUniforms,
-						desc.data(), int(desc.size()), vars, 2, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
+				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header,
+						hasOrigin ? OriginBodyGlslUniforms().c_str() : kBodyGlslUniforms,
+						desc.data(), int(desc.size()), vars, hasOrigin ? 3 : 2, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
 					return Decline(out, c, "shader rejected or dispatch failed");
 				std::shared_ptr<GrainLevelFacts> lvlFacts = std::make_shared<GrainLevelFacts>();
 				lvlFacts->sourceBits = depth;
 				lvlFacts->blockPx = gs->B;
+				lvlFacts->originPx[0] = originRect.x0;
+				lvlFacts->originPx[1] = originRect.y0;
 				lvlFacts->codeToEightBit = CodeToEightBitOf(depth);
 				lvlFacts->textureKeepAlive = std::move(out.gpu.keepAlive);
 				out.gpu.textureSet = GrainLevelFactsTag();

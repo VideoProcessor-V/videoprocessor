@@ -179,15 +179,27 @@ namespace Vpv
 			}
 			// Released only for this host: a replacement renderer's state is untouched.
 			if ((f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown) && f.host)
+				ForgetHost(f.host);
+		}
+
+		void ExtensionHub::ForgetHost(const void* host)
+		{
+			if (!host)
+				return;
+			// Idempotent: the GpuReleased / Shutdown branch of OnLifecycle and VpvHostStore::DestroyImpl (every DestroyImpl-only
+			// branch: UnregisterSceneTestHost, AfterRetire, the retire paths) both end here, so no state stays keyed by a freed address.
+			Vpv::Segments::CoreSegmentCaches::Instance().OnGpuReleased(host);
 			{
-				Vpv::Segments::CoreSegmentCaches::Instance().OnGpuReleased(f.host);
-				{
-					std::lock_guard<std::mutex> lock(hostsMutex_);
-					hosts_.erase(f.host);
-				}
-				pathway_.Remove(f.host);
-				ForgetCurrentFrame(f.host);   // L-CORE: a renderer recreated at this address starts with no frame
+				std::lock_guard<std::mutex> lock(hostsMutex_);
+				hosts_.erase(host);
 			}
+			pathway_.Remove(host);
+			ForgetCurrentFrame(host);   // L-CORE: a renderer recreated at this address starts with no frame
+		}
+
+		size_t ExtensionHub::PathwayEntryCount() const
+		{
+			return pathway_.Used();
 		}
 
 		void ExtensionHub::OnSettingsLoad(RE::SettingsLoadContext& c) { for (auto& m : modules_) { try { m->OnSettingsLoad(c); } catch (...) { Contain(c, m->Name()); } } }

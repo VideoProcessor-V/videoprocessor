@@ -16,6 +16,7 @@
 //           serves nothing, the same frame runs the local split (the counter is live).
 //   R-E3-f  compute-once: two readers of the same crop key -> one owner compute; a different crop rect -> a second.
 // RED at c9a7edae8 by construction (ActiveRect, Frame::active, CheckFit's rect, VariantFor's rect, LocalSplitRuns).
+// P-REPAIR B2 (prepair-b2-spec.md s4): a crop Frame's block grid is ceil(rw/B) x ceil(rh/B) (was ceil(w/B) x ceil(h/B)).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/PRepairTextureFixtures.h>
@@ -243,6 +244,9 @@ namespace VideoProcessorTest
 			full.version = GrainSplit::kUnitVersion;
 			G::Frame cropped = full;
 			cropped.active = LetterboxRect();
+			// P-REPAIR B2 (rect-anchored lattice): a crop Frame's block grid is the rect grid, ceil(rw/B) x ceil(rh/B).
+			cropped.bw = (kCw + full.B - 1) / full.B;
+			cropped.bh = (kCh - 2 * kBar + full.B - 1) / full.B;
 			const G::ActiveRect fullRect{};
 			const G::ActiveRect explicitFull{ 0, 0, kCw, kCh };
 			auto fit = [&](const G::Frame& f, const G::ActiveRect& expected) {
@@ -319,6 +323,17 @@ namespace VideoProcessorTest
 			Assert::IsTrue(crop != plain, L"the crop key is a different spot");
 			Assert::IsTrue(SameRect(crop->active, LetterboxRect()), L"its Frame rect equals the key rect");
 			Assert::IsTrue(SameProduct(rig.gpu, *crop, croppedRef.Out()), L"crop key: the split clamped to the key rect");
+			// P-REPAIR B2: the crop Frame's blocks are the rect grid anchored at the rect origin; the split stays plane-sized.
+			{
+				const G::ActiveRect r = LetterboxRect();
+				Assert::AreEqual(kCw, crop->w, L"crop split: plane width");
+				Assert::AreEqual(kCh, crop->h, L"crop split: plane height");
+				Assert::AreEqual((r.x1 - r.x0 + crop->B - 1) / crop->B, crop->bw, L"B2: crop bw = ceil(rw / B)");
+				Assert::AreEqual((r.y1 - r.y0 + crop->B - 1) / crop->B, crop->bh, L"B2: crop bh = ceil(rh / B)");
+				Assert::AreEqual((kCw + plain->B - 1) / plain->B, plain->bw, L"uncropped bw = ceil(w / B)");
+				Assert::AreEqual((kCh + plain->B - 1) / plain->B, plain->bh, L"uncropped bh = ceil(h / B)");
+				Assert::IsTrue(crop->bh < plain->bh, L"control: the letterbox rect grid is shorter than the plane grid");
+			}
 			Assert::AreEqual(uint64_t(2), rig.owner.Computes(), L"one compute for the crop variant");
 
 			// R-E3-f: a second reader of the same crop key reuses it; another rect is another compute.
@@ -426,6 +441,57 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1ull, tr.LocalSplitRuns(), L"control: without a served variant the local split runs (counter live)");
 				tr.Release(rig.gpu);
 			}
+		}
+
+		// SW-REPAIR RE-G2 (lows-repair-colour-plan.md s4; sw-repair-spec.md pinned cause). The luma P10 owner fill
+		// (GrainSplitVariantOwner.h Fill) has no facts->rgb check, while its chroma sibling (FillChroma: "RGB source has no
+		// chroma plane") declines an RGB P13 frame. An RGB frame has no luma plane: tex[0] is a colour channel, so a "luma"
+		// split of it would be published under the luma key as if it were Y.
+		// RED at e25669215: the RGB request is served (Ok, Computes() 1 -> 2). GREEN: declined visibly (OwnerDeclined), the
+		// owner's LastError() is exactly the pinned cause, and no split is computed.
+		// Negative control: the same texture offered as a YCbCr frame (the rig's own frame) is served with one compute, so the
+		// decline is caused by the RGB fact alone (same size, scale, code unit and key).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LumaVariantDeclinesAnRgbSourceWithThePinnedCauseAndStillServesYCbCr)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LumaVariantDeclinesAnRgbSourceWithThePinnedCauseAndStillServesYCbCr)
+		{
+			CropRig rig;
+			Assert::IsTrue(rig.Create(true), L"WARP device, P13 and the P10 owner");
+			const VpSkeleton::VariantKey key = G::VariantFor(kCw, kCh, 1.0, 10);
+
+			// Negative control: the YCbCr frame (rgb = false) is served under the plain luma key.
+			Assert::IsNotNull(rig.Acquire(key), L"control: the YCbCr frame is served under the luma key");
+			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"control: one compute for the YCbCr frame");
+			Assert::IsTrue(rig.owner.LastError().empty(), L"control: a served request records no decline");
+			rig.memo->OnSeal(CropRig::kSeq);
+			Vpv::Capture::SourcePlanes::BeginFrame(&rig.hostTag);
+
+			// The same plane offered as planar RGB (the P13 facts say rgb, repr.sys RGB).
+			const uint64_t seqRgb = CropRig::kSeq + 1u;
+			Vpv::Capture::SourcePlaneSet rgbSet;
+			rgbSet.seq = seqRgb;
+			rgbSet.planes = 3;
+			for (int i = 0; i < 3; ++i)
+			{
+				rgbSet.tex[i] = rig.luma;
+				rgbSet.components[i] = 1;
+			}
+			rgbSet.rgb = true;
+			rgbSet.repr = rig.Frame().repr;
+			rgbSet.repr.sys = PL_COLOR_SYSTEM_RGB;
+			rgbSet.repr.levels = PL_COLOR_LEVELS_FULL;
+			rgbSet.sourceBits = 10;
+			rgbSet.origin = "sw-repair re-g2 rgb luma decline";
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&rig.hostTag, rgbSet), L"RGB P13 frame offered");
+
+			const VpSkeleton::AcquireResult r = rig.memo->Acquire(VpSkeleton::kP10GrainSplit, seqRgb, VpSkeleton::AcquireForm::Gpu, key);
+			Assert::IsFalse(r.Ok(), L"RE-G2: an RGB source has no luma plane; the luma variant must decline (served at e25669215)");
+			Assert::IsTrue(r.cause == VpSkeleton::AcquireCause::OwnerDeclined, L"RE-G2: the decline is the owner's (visible)");
+			Assert::AreEqual(std::string("grain split variant: RGB source has no luma plane"), rig.owner.LastError(),
+				L"RE-G2: the pinned decline cause");
+			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"RE-G2: no split is computed for the declined RGB request");
+			rig.memo->OnSeal(seqRgb);
 		}
 	};
 }

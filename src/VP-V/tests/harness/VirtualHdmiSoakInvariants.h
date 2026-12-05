@@ -2227,6 +2227,7 @@ namespace SoakInvariants
 		CounterUnavailable, // freshness unprovable (fail closed, own message)
 		Stall,              // at least one stale sample: render stall, never reported as a latency value
 		Latency,            // all samples fresh and their median exceeds the ceiling
+		TooFewSamples,      // all samples fresh but fewer than the phase's statistic needs (fail closed)
 	};
 
 	struct LatencyGaugeVerdict
@@ -2338,17 +2339,64 @@ namespace SoakInvariants
 		return v;
 	}
 
-	// For consumers whose claim is not "stall-free" (live toggles, deliberate overload): the fresh subset to measure
-	// latency on. Callers must still report the stale samples (EvaluateLatencyGaugeSamples().message), never drop them silently.
-	inline std::vector<LatencyGaugeSample> FreshLatencyGaugeSamples(const std::vector<LatencyGaugeSample>& samples)
+	// P-LATENCY rework (R1-B1): every soak phase that samples ExitLatencyMs judges ONE measured window with the B1 rule.
+	// The 151bf3f0f helper (RequireFreshLatencySamples + FreshLatencyGaugeSamples) dropped stale samples, logged them and
+	// passed whenever minFresh fresh samples remained: a render stall inside Phases 10-12 or the Phase 13 canonical
+	// checkpoint became log-only (detector weakening while the cause, platency-spec part b / job L2, is unfixed). Now a
+	// stale sample anywhere in a phase's window is a Stall verdict (explicit failure, per-sample list) and no consumer
+	// ever receives a filtered sample set: a window that passes is all-fresh, so the phase's own statistic sees exactly
+	// the samples that were taken. There is NO per-phase stall allowance: no phase declares a harness event whose design
+	// makes "no frame completed for a whole sample stride" expected. The live toggles (10a, 11) and pathway flips are
+	// applied between frames and the renderer keeps presenting; the 12a A2 / 12b B2 overload sheds frames but keeps
+	// rendering; a render-thread compile long enough to span a stride is the very defect job L2 must fix.
+	// minSamples is the sample count each phase's statistic already needed (unchanged from 151bf3f0f's minFresh).
+	struct LatencyWindowSpec
 	{
-		std::vector<LatencyGaugeSample> out;
-		for (const LatencyGaugeSample& s : samples)
+		const char* phase;  // phase label that opens every verdict message
+		size_t minSamples;  // samples the phase's own statistic needs; fewer fails closed (TooFewSamples)
+	};
+
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase10aCycle{ "Phase 10a dither_need cycle", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase10aPostFlipOriginal{ "Phase 10a post-flip Original", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase10bDrift{ "Phase 10b latency drift", 3u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOn{ "Phase 11 InputQueueTiming ON", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOff{ "Phase 11 InputQueueTiming OFF", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12aA1{ "Phase 12a A1", 3u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12aA2{ "Phase 12a A2", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12bB1{ "Phase 12b B1", 10u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase12bB2{ "Phase 12b B2", 1u };
+	inline constexpr LatencyWindowSpec kLatencyWindowPhase13Canonical{ "Phase 13 B1 canonical", 1u };
+
+	// Every soak latency window except the Phase 13 per-run B1 (which keeps its own ceiling via EvaluateLatencyGaugeSamples).
+	inline constexpr std::array<LatencyWindowSpec, 10> kSoakLatencyWindows{ {
+		kLatencyWindowPhase10aCycle, kLatencyWindowPhase10aPostFlipOriginal, kLatencyWindowPhase10bDrift,
+		kLatencyWindowPhase11QueueTimingOn, kLatencyWindowPhase11QueueTimingOff, kLatencyWindowPhase12aA1,
+		kLatencyWindowPhase12aA2, kLatencyWindowPhase12bB1, kLatencyWindowPhase12bB2, kLatencyWindowPhase13Canonical } };
+
+	inline std::string LatencyWindowLabel(const LatencyWindowSpec& spec, const std::string& legName)
+	{
+		if (legName.empty())
+			return spec.phase;
+		return std::string(spec.phase) + " [" + legName + "]";
+	}
+
+	// One phase window: NoSamples > CounterUnavailable > Stall > Latency (only when maxMedianMs is finite) > TooFewSamples.
+	// Phases whose bar is relative (ON vs OFF, pre vs post, OLS slope, gauge vs queue depth) pass +infinity and apply
+	// their unchanged bar to the returned all-fresh window themselves.
+	inline LatencyGaugeVerdict EvaluateLatencyWindow(const std::vector<LatencyGaugeSample>& samples, const LatencyWindowSpec& spec,
+		const std::string& legName, double maxMedianMs)
+	{
+		const std::string label = LatencyWindowLabel(spec, legName);
+		LatencyGaugeVerdict v = EvaluateLatencyGaugeSamples(samples, maxMedianMs, label);
+		if (v.Passed() && v.sampleCount < spec.minSamples)
 		{
-			if (s.fresh)
-				out.push_back(s);
+			v.kind = LatencyGaugeVerdictKind::TooFewSamples;
+			std::ostringstream os;
+			os << label << ": only " << v.sampleCount << " ExitLatencyMs samples in the measured window (need " << spec.minSamples
+			   << "); latency unproven; samples:" << v.sampleTable;
+			v.message = os.str();
 		}
-		return out;
+		return v;
 	}
 
 	// -------------------------------------------------------------------------

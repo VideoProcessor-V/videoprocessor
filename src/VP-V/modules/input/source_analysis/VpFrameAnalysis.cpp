@@ -1,10 +1,11 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "VpFrameAnalysis.h"
 #include "SourceFrameTap.h"
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
-#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
@@ -721,7 +722,8 @@ namespace VpFrameAnalysis
 	void Producer::Submit(Job job)
 	{
 		const uint32_t groups = job.measure ? FrameAnalysis::kMeasuredGroups : 0u;
-		if (!m_store.Begin(job.identity, groups))
+		job.epoch = m_store.Begin(job.identity, groups);
+		if (job.epoch == 0)
 			return;   // store off
 		const size_t capacity = m_store.Depth();
 		{
@@ -750,9 +752,19 @@ namespace VpFrameAnalysis
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			if (DropIfStale(job))
+				continue;
 			Process(m_store, job);
 			m_processed.fetch_add(1, std::memory_order_relaxed);
 		}
+	}
+
+	bool Producer::DropIfStale(const Job& job)
+	{
+		if (job.epoch == m_store.Epoch())
+			return false;
+		m_staleDropped.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
 
 	bool Producer::Behind(std::string& reason) const
@@ -778,6 +790,8 @@ namespace VpFrameAnalysis
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			if (DropIfStale(job))
+				continue;
 			const auto started = std::chrono::steady_clock::now();
 			Process(m_store, job);
 			m_lastMs.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
@@ -804,7 +818,7 @@ namespace VpFrameAnalysis
 					state.how = FindSharedViewOf12(sequence, state.source, state.shared, host) ? 1 : 2;
 					if (state.how == 2)
 						VPV_COMPUTE_ONCE_PRIVATE_AT_ERA("analysis.tap12", sequence, "source-look-ahead samples",
-							state.monitor ? state.monitor->LookAheadEra() : 0);
+							state.lookAheadEra ? state.lookAheadEra() : 0);
 				}
 				if (state.how == 1)
 					return x >= 0 && y >= 0 && x < static_cast<int>(state.shared.width) && y < static_cast<int>(state.shared.height) ?

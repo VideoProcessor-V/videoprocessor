@@ -25,6 +25,7 @@
 #pragma once
 
 #include <VP-V/core/ScratchArena.h>
+#include <VP-V/core/VariantKey.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 
@@ -34,6 +35,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -77,6 +79,60 @@ namespace GrainSplit
 			return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
 		}
 
+		// The rect a key asks for (zeros = the full plane), clamped into the plane; the single place a Fill reads it.
+		inline ActiveRect RectOfKey(const VpSkeleton::VariantKey& k, int pw, int ph)
+		{
+			ActiveRect r;
+			if (!k.HasCrop() || pw <= 0 || ph <= 0)
+				return r;
+			const int x0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(k.cropX)));
+			const int y0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(k.cropY)));
+			const int x1 = (std::max)(x0 + 1, (std::min)(pw, static_cast<int>(k.cropX + k.cropW)));
+			const int y1 = (std::max)(y0 + 1, (std::min)(ph, static_cast<int>(k.cropY + k.cropH)));
+			r.x0 = x0; r.y0 = y0; r.x1 = x1; r.y1 = y1;
+			return IsFull(r, pw, ph) ? ActiveRect{} : r;
+		}
+
+		// Writes `rect` into a key's crop fields (exactly x0, y0, x1 - x0, y1 - y0, clamped into w x h); nothing when the rect is the
+		// full plane, so a full-plane rect never makes a second spot (Canonical() drops it the same way). Shared by every crop builder.
+		inline void ApplyRectToKey(VpSkeleton::VariantKey& k, const ActiveRect& rect, int w, int h)
+		{
+			if (IsFull(rect, w, h))
+				return;
+			const int x0 = (std::max)(0, rect.x0);
+			const int y0 = (std::max)(0, rect.y0);
+			const int x1 = (std::min)(w, rect.x1);
+			const int y1 = (std::min)(h, rect.y1);
+			k.cropX = static_cast<uint32_t>(x0);
+			k.cropY = static_cast<uint32_t>(y0);
+			k.cropW = static_cast<uint32_t>((std::max)(0, x1 - x0));
+			k.cropH = static_cast<uint32_t>((std::max)(0, y1 - y0));
+		}
+
+		// The block grid of a w x h plane under `rect` at edge B: the plane's ceil(w/B) x ceil(h/B), or the rect's own
+		// ceil(rw/B) x ceil(rh/B) for a crop (the lattice starts at the rect corner).
+		struct BlockGrid
+		{
+			int bw = 0, bh = 0;
+		};
+		inline BlockGrid BlockGridOf(int w, int h, int B, const ActiveRect& rect)
+		{
+			BlockGrid g;
+			const bool crop = !IsFull(rect, w, h);
+			const int rw = crop ? (std::min)(w, rect.x1) - (std::max)(0, rect.x0) : w;
+			const int rh = crop ? (std::min)(h, rect.y1) - (std::max)(0, rect.y0) : h;
+			g.bw = (rw + B - 1) / B;
+			g.bh = (rh + B - 1) / B;
+			return g;
+		}
+
+		// GLSL twin of BlockOrigin: the block of pixel p on a lattice anchored at o (o = 0 for a plane frame). Readers append it
+		// only in their crop branch, so their uncropped text is unchanged.
+		inline const char* BlockOfGlsl()
+		{
+			return "ivec2 gs_block_of(ivec2 p, ivec2 o, int b) { return max(p - o, ivec2(0)) / b; }\n";
+		}
+
 		// The product of one frame of one plane (valid until the next Compute of the same Splitter).
 		// Owner rule (2026-10-31): ONE producer, many readers. The host computes it once, early, on the decoded source
 		// (its active picture), publishes it as the shared `grain.split` product (RegionEvidence::GrainProduct::gpu, read through GrainView), and every repair
@@ -89,6 +145,8 @@ namespace GrainSplit
 			//          codeUnit, i.e. the plane value); blocks = bw x bh rgba32f (N, e3, e1, e2). Read ONLY through ViewGlsl / BindView.
 			pl_tex split = nullptr;
 			pl_tex blocks = nullptr;   // N (grain level, codes^2 of D), e3 (block mean of d3^2)
+			// bw x bh is the block grid: ceil(w/B) x ceil(h/B) of the plane, or (crop, B2) ceil(rw/B) x ceil(rh/B) anchored at the rect
+			// corner (BlockOrigin); the grid never has a dead block.
 			int w = 0, h = 0, bw = 0, bh = 0, B = 16;
 			double scale = 1.0;
 			double codeUnit = 0.0;     // the plane's code unit it was computed with
@@ -100,6 +158,20 @@ namespace GrainSplit
 			ActiveRect active;         // the active rect it was computed under (zeros = full plane; every producer stamps it)
 			pl_tex low = nullptr;      // optional half-res (Gb, G6) in codes (stamped only when Options::keepLow || Options::targets.low)
 		};
+
+		// B2: the pixel origin of a frame's block lattice. A crop frame anchors its blocks at the rect's corner (grid ceil(rw/B) x
+		// ceil(rh/B)); a plane frame anchors them at (0, 0). Every reader of a crop frame's blocks maps pixel p to block
+		// (p - origin) / B, and the P11 crop grid, which is rect-anchored too, then nests exactly in it.
+		inline ActiveRect BlockOrigin(const Frame& f)
+		{
+			ActiveRect o;
+			if (!IsFull(f.active, f.w, f.h))
+			{
+				o.x0 = f.active.x0;
+				o.y0 = f.active.y0;
+			}
+			return o;
+		}
 
 		inline bool Compact(const Frame* f) { return f && f->storage == GrainSplit::Storage::Compact; }
 
@@ -247,8 +319,9 @@ namespace GrainSplit
 				return b;
 			}
 		};
+		// `rect` (B2): a crop's blocks, part and quiet are the rect grid ceil(rw/B) x ceil(rh/B); zeros = the plane's own grid.
 		ContextShapes ContextShapesOf(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F,
-			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F);
+			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F, const ActiveRect& rect = ActiveRect{});
 
 		// P3-OPPORTUNITY-1c: size law of a packed semi-planar vec2 CbCr ComputePair through a fill's GPU context (Full layout).
 		// Shares one half-res RGBA32F tmp and one half-res RGBA32F low across Cb & Cr (exact same peak bytes as 2x ContextShapesOf,
@@ -276,7 +349,7 @@ namespace GrainSplit
 			}
 		};
 		ContextShapesPair ContextShapesOfPair(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F,
-			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F);
+			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F, const ActiveRect& rect = ActiveRect{});
 
 		// What a context Compute keeps: the keep-alive of each texture still read (after a successful Compute: split and blocks
 		// only, GF-P1 S6; the context's device frees each once the last holder lets go: never the Splitter, never the caller)

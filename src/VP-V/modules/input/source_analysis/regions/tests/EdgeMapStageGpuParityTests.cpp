@@ -196,6 +196,7 @@ namespace VideoProcessorTest
 			{
 				int host = 0;
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				RegisterP13(m, &host);
 				StagePicture pic;
 				pic.seq = 7;
@@ -278,6 +279,7 @@ namespace VideoProcessorTest
 
 			int host = 0;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			RegisterP13(m, &host);
 			SourcePlaneSet set;
 			set.seq = 9;
@@ -394,6 +396,7 @@ namespace VideoProcessorTest
 				pl_tex plane = Upload(gpu, PL_FMT_UNORM, 1, ec.sampleDepth, w, h, uploadPtr);
 				int host = 0;
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				RegisterP13(m, &host);
 				SourcePlaneSet set;
 				set.seq = seq;

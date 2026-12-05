@@ -17,13 +17,16 @@
 
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/motion/estimation/GapSeed.h>
 #include <VP-V/modules/motion/estimation/OnDemandEstimate.h>
 #include <VP-V/modules/motion/estimation/ProducerPlan.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/estimation/matcher/MatcherPyramidSource.h>
 #include <VP-V/modules/motion/estimation/VectorEngineState.h>
+#include <VP-V/modules/motion/estimation/VectorEngineLaneAhead.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
+#include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 // VectorEngineHookTests.cpp:83 calls std::make_shared<CameraModel::GuidanceFrame>() without directly
 // including CameraGuidanceGpu.h; keep the complete definition reachable from VectorEngine.h while
 // VectorEngineInterface.h itself stays decoupled (20 interface-only TUs drop CameraGuidanceGpu.h).
@@ -89,6 +92,14 @@ namespace VpMotion
 			out = Seed();
 			return false;
 		}
+		// P-NVOF-SPLIT: the same for the camera stream's seed (MotionWarp::LastCameraSeed), made from the pair's camera flow by the same
+		// conversion; false = none made. Default: none.
+		virtual bool LiveCameraSeed(Seed& out) const {
+			out = Seed();
+			return false;
+		}
+		// P-NVOF-SPLIT: why the last Estimate could not make the camera stream's seed ("" = no failure; shown with the camera entry).
+		virtual std::string LiveCameraSeedError() const { return std::string(); }
 		// Y1b: the matcher's SNAPSHOT of the pair before the live one (captured by SnapshotForWarp ahead of an ahead estimate) and the A of the
 		// pair it holds; null / 0 = none or the snapshot lease was lost (the implementer counts that: motion snapshot fallback). Defaults: none.
 		virtual pl_tex SnapField() const { return nullptr; }
@@ -199,6 +210,7 @@ namespace VpMotion
 			int motionAheadFrames = 0;          // the motion_ahead_frames setting
 			bool generalRateFixes = true;       // the general_rate_fixes setting
 			bool dejudderPresent = false;       // the de-judder's matcher exists
+			bool vectorDemand = true;           // MOA-9: the vector_demand setting; false = no producer, whatever the de-judder holds
 			bool dejudderEstimating = false;    // its reason is Active / NoNextFrame / NextFrameDiffers
 			// SK-MV: the de-judder can engage on this source (DejudderPolicy::CanEngage: also UnknownRates / PlaneFormat). Set by the host's
 			// hook block (one line, with the Z3 turn); until then false, and dejudderEstimating alone keeps the engine warm for the three
@@ -228,6 +240,12 @@ namespace VpMotion
 		// visible: fallback entry, status line, Ctrl+Alt+D record and the logs (on change, once per mode, every 5 s
 		// while on). Render thread.
 		void UpdateVectorEngine(const VectorDemand::Input& input, const UpdateFacts& facts, IVectorEngineHost& host);
+		// U7 demand-driven (owner 2026-12-05 10:18): `vectorsRunning` = the engine produces or estimates (VectorDemand decision
+		// producer || estimate) or the de-judder synthesis path runs, on the VP-V pathway. True holds the frame-analysis store raise
+		// (reason "motion cut veto") for renderer `host`: ONE raise serves the matcher's U7 read (DejudderWarp) and MotionValidity's
+		// confirmed-cut veto. False (idle, Original pathway, teardown) withdraws it. Called by UpdateVectorEngine every frame; any thread.
+		void SyncSceneDemand(const void* host, bool vectorsRunning);
+		bool SceneDemandActive() const { return sceneDemand_.Active(); }
 
 		// ---- W2-C1 (B9): the one engine state and its work counters ---------------------------------------------------
 		// State: derived at the end of UpdateVectorEngine and PlanProducer (render thread; VectorEngineState.h, the one-frame lag).
@@ -267,6 +285,10 @@ namespace VpMotion
 		// Whole-frame motion for the statistics consumers: a producer pair (hit) or none (miss). A miss run is visible
 		// (never log-only): hysteresis, so a single missed pair does not flap the entry.
 		void NoteGlobalPair(bool hit);
+		// MOA-8: the sustain thresholds at the measured source period (ms; <= 0 = unknown: the 60 Hz reference counts); thin forwards of
+		// MotionAhead::SustainFramesFor, the one formula.
+		static unsigned GlobalPairRunFrames(double periodMs) { return MotionAhead::GlobalPairRunFrames(periodMs); }
+		static unsigned ProducerSkipRunFrames(double periodMs) { return MotionAhead::ProducerSkipSustainFrames(periodMs); }
 		// Once: the first vectors the engine delivered and where they came from (forward; the backward mode is retired).
 		void NoteVectorsDelivered(const char* source);
 		// Engine size the producer works at for a picture of this size, as the matcher would use it (halvings of the
@@ -381,6 +403,8 @@ namespace VpMotion
 		float FieldScale() const override { return 1.0f; }   // the field is in source px
 		// F2: the seed of the live pair under FieldOf's rules (VectorEngine.cpp; HOOKS.md section 7).
 		bool SeedFieldOf(uint64_t pairTo, SeedField& out) const override;
+		bool CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const override;   // P-NVOF-SPLIT: from the camera stream only
+
 		bool GlobalFromEngine() const override;
 		bool EngineGlobal(uint64_t seq, GlobalVec& out) const override;
 		// True unless every adjacent pair in [from, to] is valid in the current epoch and lies at or after the first
@@ -400,6 +424,7 @@ namespace VpMotion
 		// only a FlowOf call evicts, never another pair's FlowOf by itself. Without a board: until the next FlowOf of another pair.
 		// (The earlier text said "until the NEXT FlowOf call": that was the single lease.)
 		bool FlowOf(uint64_t seq, FlowView& out) const override;
+		bool CameraFlowOf(uint64_t seq, FlowView& out) const override;   // P-NVOF-SPLIT: the same lease path over the pair's camera stream (Flow::camera)
 		// The source raster size (and optionally the expected engine luma size from SizeFor) the producer was sized for, recorded
 		// atomically under flowMutex_ so a resolution switch (e.g. 1080p -> 4K) never exposes a torn (width, height) or (source, target)
 		// snapshot. Until a positive width is noted, FlowOf answers "size unknown" (unscaled) rather than guess a scale; when a positive
@@ -441,6 +466,30 @@ namespace VpMotion
 		std::string LeaseWindowLine() const;
 		// The host's window board (core/QueueWindow.h); null = not fed. Set and clear on the render thread; outlives the engine's use.
 		void SetQueueWindowBoard(const VpSkeleton::QueueWindowBoard* board);
+
+		// ---- CFA-3B: P3 made once per queued pair in the post-present slot (LaneAheadSpareWork.h, VectorEngineLaneAhead.h) ----------
+		// Render thread. The host notes the key (motion_estimate_ahead_spare) and the pathway once per frame from ResolveMotionEngine
+		// (NoteHostLaneAhead builds the policy facts from the engine's own state and the queue window board, then UpdateLaneAhead decides).
+		// UpdateLaneAhead: registers the job with the host's SpareHost on a decision of Ahead, withdraws it otherwise (never twice), and holds
+		// the analysis-lane raise "P3 ahead" only while the key resolves on, the matcher runs and the pathway is VP-V.
+		void NoteHostLaneAhead(const std::string& key, bool originalPathway);
+		void UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway);
+		// The render frame's estimate of (from, to): true = the slot made it (taken from the ring; `*slot` is its host slot; the render skips
+		// ONLY the estimate), false = estimate now (counted with the slot's last reason). False and uncounted for a pair the slot did not make.
+		bool ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot = nullptr);
+		bool LaneAheadRegistered() const;
+		LaneAhead::P3AheadTally P3AheadCounts() const;
+		// "P3 ahead: N made in the slot, M at render (<top cause>)" (+ held-back / refusal words); empty until the job was first wanted.
+		std::string P3AheadStatusLine() const;
+		// True while the slot owns the pairs (registered, last slot decision Ahead / RingFull): the render-side ahead (AheadSchedule::TryAhead)
+		// is held back, counted, and runs again as the visible fallback the moment the slot stops producing.
+		bool LaneAheadSupersedesPrivate();
+		// The renderer's matcher (RunDejudderEstimate on the P13 luma views) and its one chain ring (Dejudder::AheadSchedule).
+		void BindLaneAheadEstimate(LaneAhead::EstimateFn estimate);
+		bool LaneAheadEstimateBound() const;
+		void BindLaneAheadRing(LaneAhead::AheadRing* ring);
+		// TEST SEAM: stands in for SpareOf(host), the memo's Acquire and the matcher; the product graph is the catalog's. Never used in the product.
+		void BindLaneAheadForTesting(VpSkeleton::SpareHost* spare, LaneAhead::AcquireFn acquire, LaneAhead::EstimateFn estimate);
 		// Contract: set AND clear on the render thread or under renderMutex (an estimate reads the pointer once and
 		// calls it without a lock); the hook object may be destroyed only after the clear has returned.
 		void SetPreEstimateHook(IPreEstimateHook* hook) override;
@@ -469,7 +518,23 @@ namespace VpMotion
 		// does on an adapter or size it cannot serve, without a device (PlanProducer then treats the device as present). Empty (the
 		// default; nothing in the product sets it) = the real start. CPU tests only: EngineAbsentPipelineTests scenario 2.
 		void FailProducerStartsForTesting(const std::string& reason);
-		// Reservations (RefinedFieldOf, SubmitLongPair ...): IVectorEngine's "absent" defaults.
+		// Reservations (RefinedFieldOf, the pl_tex SubmitLongPair ...): IVectorEngine's "absent" defaults.
+
+		// ---- CFA-4: the long-pair service on the ONE NVOF session (owner 2026-12-05, OD:1176; longpair/README.md) ---------------------
+		// The CPU-plane entry of IVectorEngine's long-pair reservation: two 8-bit luma planes of the producer's engine size (as
+		// MotionAhead::HalfLuma8 makes them) and an optional hint in half-luma px. The service is made on the first call with its resync
+		// contract met (SetEpochSource = motionValidity, bound before the first submit) and runs the pair as the producer's THIRD job class
+		// on its one session (core pair > on-demand > long pair), or takes the seeded search with a visible reason. Unavailable = no running
+		// producer (the caller falls back and says kLongPairFallbackText); Rejected = bad planes or the service's queue is full (counted).
+		// Any thread except the render thread under renderMutex. A pair is taken once through TakeLongPair (false while pending, or when
+		// the epoch moved since the submit: Stats::staleEpoch). The pl_tex SubmitLongPair stays the reservation: it carries GPU textures
+		// and answers with a VerifiedField, neither of which the CPU service produces or consumes.
+		LongPairResult SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h, const VpLongPair::HintField* hint,
+			uint64_t& ticket);
+		bool TakeLongPair(uint64_t ticket, VpLongPair::Result& out);
+		VpLongPair::Stats LongPairStats() const;           // all zero until the first submit
+		std::string LongPairStatusLine() const;            // "" until the first submit
+		FallbackCatalog::Decision LongPairDecision() const;
 
 		// ---- W2-C5b: the ON-DEMAND estimate entry (OnDemandEstimate.h; refs\93-prep-C5b.md); render thread --------------------
 		// A render-time consumer with no pair computed ahead asks the look-ahead producer's ONE session for (from, to) now. Never starts
@@ -592,7 +657,16 @@ namespace VpMotion
 		FallbackCatalog::Decision NoteHookOutcome(bool failed, const std::string& what);   // counts and logs a failure
 		FallbackCatalog::Decision ReleaseHookFailures();
 
+		Vpv::Skeleton::SceneDemand sceneDemand_;   // the U7 raise (SyncSceneDemand); owner key = this
 		const void* host_ = nullptr;
+		// CFA-3B: the slot job's state (made on first use) and its helpers (VectorEngine.cpp).
+		std::unique_ptr<LaneAhead::LaneAheadState> laneAhead_;
+		LaneAhead::LaneAheadState& LaneAheadStateOf();
+		LaneAhead::Input LaneAheadFactsNow(const std::string& key);
+		bool LaneAheadPairFrom(uint64_t from, LaneAhead::EntryKey* out) const;
+		VpSkeleton::SpareHost* LaneAheadSpare(LaneAhead::LaneAheadState& s) const;
+		void SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want);
+		void WithdrawLaneAhead(LaneAhead::LaneAheadState& s);
 		void SyncP1AheadDemand(uint8_t aheadDepth);
 		void ClearP1AheadDemand();
 		bool p1AheadDeclared_ = false;
@@ -638,7 +712,8 @@ namespace VpMotion
 			int targetEngineW = 0, targetEngineH = 0;
 		};
 		FlowSourceSize flowSize_;   // under flowMutex_: atomic (sourceW, sourceH, targetEngineW, targetEngineH) snapshot (ServeStatistics / RunDejudderEstimate)
-		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double>;   // (from, to, scaleX, scaleY)
+		bool FlowOfImpl(uint64_t seq, FlowView& out, bool camera) const;   // FlowOf (camera false) / CameraFlowOf (true)
+		using LeaseKey = std::tuple<uint64_t, uint64_t, double, double, bool>;   // (from, to, scaleX, scaleY, camera stream)
 		mutable std::map<LeaseKey, std::shared_ptr<FlowLease>> flowLeases_;
 		std::atomic<const VpSkeleton::QueueWindowBoard*> queueBoard_{ nullptr };
 		mutable LeaseCounters leaseCounters_;
@@ -656,6 +731,8 @@ namespace VpMotion
 		InvalidateSink invalidateSink_ = nullptr;
 		const IMatcherView* matcher_ = nullptr;
 		std::atomic<IPreEstimateHook*> preEstimateHook_{ nullptr };
+		mutable std::mutex longPairMutex_;                         // CFA-4: guards the pointer only (never held across a service call)
+		std::shared_ptr<VpLongPair::Service> longPairService_;      // CFA-4: made by the first SubmitLongPairPlanes; after the base state's members
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision
 		std::string producerStartFailureForTesting_;   // C1-4 test seam (FailProducerStartsForTesting); empty in the product
 		struct FieldRecord
@@ -668,6 +745,8 @@ namespace VpMotion
 		uint64_t snapshotOfFrom_ = 0;       // the A of the live pair the last ahead snapshot captured (0 = none pending)
 		uint64_t aheadRingVramBytes_ = 0;   // Z3 (N#5): declared kUserMotionMatcher ahead field ring VRAM (0 = none)
 		FieldRecord& RecordLive();
+		// SeedFieldOf (camera false) / CameraSeedFieldOf (true): the one build of a SeedField from the matcher's seed of that stream.
+		bool SeedFieldFrom(uint64_t pairTo, bool camera, SeedField& out) const;
 		const FieldRecord& RecordLive() const;
 		const FieldRecord& RecordSnapshot(size_t i) const;
 		size_t FindByTo(uint64_t to) const;

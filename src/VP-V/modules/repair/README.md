@@ -64,7 +64,7 @@ is byte-identical: the layers that run are {deband, contrast recovery} in both d
 | requested and usable | temporal detail, deband, contrast recovery | none |
 | requested, products absent / stale / of another unit version | deband (the fallback layer, everywhere), contrast recovery | "Repair stack: temporal detail -> deband -> contrast recovery; temporal detail unavailable (<reason>), deband runs everywhere as the fallback layer" |
 
-The debander exposes it as `VpDebander::Module::StackPlan()` / `StackStatusLine()` (the plan from its own temporal-detail read, which also
+API present, not wired (TD v2 unwired): `StackStatusLine()` and `TdProducts::SyncRead` have no host caller today (TD is off).\nThe debander exposes it as `VpDebander::Module::StackPlan()` / `StackStatusLine()` (the plan from its own temporal-detail read, which also
 engages `product.debander [td: <cause>]` through `TdProducts::SyncRead`). The host appends `StackStatusLine()` to the "VP deband" status
 line when the engine becomes requestable; that one-line call site is in the renderer's status zone and is listed as an open item of the
 wave-S2 skeleton package (it is a no-op today: the line is empty while nothing is requested). Recovery is by itself.

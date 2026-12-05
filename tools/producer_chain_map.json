@@ -29,8 +29,8 @@
     "kP7CameraFit": {"files": ["motion/estimation/global_model/link/CameraExtension.cpp", "motion/estimation/global_model/link/CameraFitWorker.cpp", "motion/estimation/global_model/link/CameraLinkCore.cpp"], "note": "CameraLinkCore.cpp is P7's link core: its m_pool->Get at :364 (seal) and :496 (commit) are P7's own pool reads, not a P9 read"},
     "kCameraFitField": {"files": ["motion/estimation/global_model/link/CameraFitWorker.cpp"]},
     "kP8CameraLabels": {"files": ["motion/estimation/global_model/link/CameraLabelFill.cpp"]},
-    "kP9CameraSmoothed": {"files": ["motion/estimation/global_model/link/CameraSmoother.cpp"], "note": "P9 owner fill is CameraSmoother.cpp:540-620 (it Acquires kP7CameraFit through the memo, :551 / :614); the m_pool->Get hits in CameraLinkCore.cpp (:364 seal, :496 commit) are P7's, so that file is listed under kP7CameraFit"},
-    "kP7gCameraGuide": {"files": ["motion/estimation/global_model/link/GuideLaneJob.cpp", "motion/estimation/global_model/link/GuidanceScheduler.cpp", "motion/estimation/global_model/link/CameraExtension.cpp"], "note": "the guide is built by GuidanceScheduler (P7 record from the P7 slot) with the P4 scene facts read by its PairContext provider (CameraExtension.cpp hooks.p4: SceneGroupOf / AcquireScene)"},
+    "kP9CameraSmoothed": {"files": ["motion/estimation/global_model/link/CameraSmoother.cpp"], "note": "P9 owner fill is CameraSmoother.cpp:540-620 (it Acquires kP7CameraFit through the memo, :551 / :614); the m_pool->Get hits in CameraLinkCore.cpp (:364 seal, :496 commit) are P7's, so that file is listed under kP7CameraFit. CameraLinkCore::SmoothedRecord (the dejudder consumer's read, not P9's fill) takes the smoother's own records, and its causal fallback reads the P7 slot (ReadOwnP7Slot -> ReadP7Slot), not the pool"},
+    "kP7gCameraGuide": {"files": ["motion/estimation/global_model/link/GuideLaneJob.cpp", "motion/estimation/global_model/link/GuidanceScheduler.cpp", "motion/estimation/global_model/link/GuidanceContext.h", "motion/estimation/global_model/link/CameraExtension.cpp"], "note": "the guide is built by GuidanceScheduler (camera(N) from the P7 slot: ReadP7Slot + OnTimeVerdictOfSlot; GuideLaneJob and the GuidanceContext.h provider read the same slot) with the P4 scene facts read by its PairContext provider (CameraExtension.cpp hooks.p4: SceneGroupOf / AcquireScene)"},
     "kP10GrainSplit": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuProducts.cpp"]},
     "kBandMemo": {"files": ["repair/grain_split/BandMemoFill.h"]},
     "kP11RegionBlockStats": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuRegionKernel.cpp", "input/source_analysis/lane/LaneGpuJobs.h"]},
@@ -48,24 +48,27 @@
     "kP12LightLevel<-kP12LightLevel": {"files": ["control/skeleton/SkeletonModule.cpp"], "read": ["\\bReadOf\\(\\s*VpSkeleton::kP12LightLevel"]},
     "kSourceIdentity<-kP5MonitorTiles": {"read": ["\\bClassicalReading\\b"], "note": "type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire"},
     "kSourceGeometry<-kP5MonitorTiles": {"read": ["\\bSnapshot\\b"]},
-    "kP8CameraLabels<-kP7CameraFit": {"read": ["\\bFind\\(\\s*VpSkeleton::kP7CameraFit"]},
+    "kP8CameraLabels<-kP7CameraFit": {"read": ["\\bFind\\(\\s*VpSkeleton::kP7CameraFit", "\\bReadP7Slot\\("], "note": "the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool"},
+    "kP7gCameraGuide<-kP7CameraFit": {"read": ["\\bReadP7Slot\\(", "\\bOnTimeVerdictOfSlot\\("], "note": "camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider"},
     "kP7CameraFit<-kP4SourceStats": {"read": ["\\bSceneGroupOf\\(", "\\bAcquireScene\\("], "note": "scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf)"},
     "kP7gCameraGuide<-kP4SourceStats": {"read": ["\\bSceneGroupOf\\(", "\\bAcquireScene\\("], "note": "P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9)"},
-    "kP3AnalysisField<-kP2VectorPair": {"read": ["\\bexternalFlow\\b"], "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ExternalView (C3)"},
+    "kP3AnalysisField<-kP2VectorPair": {"read": ["\\bexternalFlow\\b"], "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3)"},
     "kP10GrainSplit<-kP4SourceStats": {"note": "shared dispatcher read; its picture feeds the ownsTap (P10) tap build"},
     "kP11RegionBlockStats<-kP4SourceStats": {"files": ["input/source_analysis/lane/LaneGpuRegionKernel.cpp"], "read": ["\\bc\\.picture\\b"], "note": "P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product)"},
     "kP10GrainSplit<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"},
-    "kP11RegionBlockStats<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"}
+    "kP11RegionBlockStats<-kP13SourceRing": {"interim": "interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"}
   },
   "bypass": [
     {"input": "kP1HalfLuma", "products": ["kP2VectorPair"], "regex": "\\b(HalfLuma8|LumaAtTarget)\\(", "kind": "recompute"},
     {"input": "kP1HalfLuma", "products": ["kP2mMatcherPair", "kP3AnalysisField"], "regex": "\\b(Downsample|Pyramid)\\(", "kind": "recompute"},
-    {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
+    {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(?:Camera)?(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP4SourceStats", "products": ["kP7CameraFit"], "regex": "\\bReadScene\\(", "kind": "outside-acquire"},
-    {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
+    {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(?:Camera)?(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
-    {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"}
+    {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\b(FitEntryOf|OnTimeRecord|CausalRecord|SealedRecord)\\(", "kind": "outside-acquire"},
+    {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"},
+    {"input": "kP7CameraFit", "products": ["kP8CameraLabels", "kP7gCameraGuide"], "regex": "\\b(FitEntryOf|OnTimeRecord|CausalRecord|SealedRecord)\\(", "kind": "outside-acquire"}
   ],
   "undeclared_external": [
     {"product": "kP7CameraFit", "input": "kP2VectorPair", "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)"}

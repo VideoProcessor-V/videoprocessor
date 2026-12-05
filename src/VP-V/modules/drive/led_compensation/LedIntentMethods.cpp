@@ -13,11 +13,20 @@ namespace Vpv
 {
 	namespace LedIntent
 	{
-		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& s, bool appearanceActive)
+		double RoomLightAmbientBlackNits(const RoomLight::Record& r, double reflectNitsPerLux, double maxBlackNits,
+			double displayBlackNits, bool ledProtect)
+		{
+			if (!ledProtect || !r.valid || r.lost)
+				return 0.0;
+			const double veil = RoomLight::VeilNits(r.smoothedLux, reflectNitsPerLux, maxBlackNits);
+			return veil > displayBlackNits ? veil : 0.0;
+		}
+
+		// The one room_light sensor filter: configured from the [ambient] keys, fed whenever appearance or led_protect reads
+		// the room_light product. ambient_adapt is retired (owner 2026-11-12): nothing lifts the render target black.
+		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& s)
 		{
 			AmbientAdapt::Settings ambient;
-			ambient.enabled = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);   // CF1-G7b: per active state
-			ambient.strength = s.ambientAdaptStrength;
 			ambient.screenReflectNitsPerLux = s.ambientScreenReflect;
 			ambient.maxBlackNits = s.ambientMaxBlackNits;
 			ambient.tauUpSeconds = s.ambientTauUpSeconds;
@@ -25,51 +34,25 @@ namespace Vpv
 			std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
 			ledIntent.intentBlackPublished = s.intentBlack;
 			ledIntent.intentDisplayPublished = s.intentDisplay;
-			ledIntent.roomLightFeed = s.appearance && !s.pipelineOriginalPathway;   // CF-1 CAM-4: the appearance stage reads the one sensor filter
+			ledIntent.roomLightFeed = (s.appearance || s.intentBlack == BlackIntentMode::LedProtect) && !s.pipelineOriginalPathway;
 			const AmbientAdapt::Settings& was = ledIntent.ambientSettings;
-			if (was.enabled != ambient.enabled || was.strength != ambient.strength ||
-				was.screenReflectNitsPerLux != ambient.screenReflectNitsPerLux || was.maxBlackNits != ambient.maxBlackNits ||
+			if (was.screenReflectNitsPerLux != ambient.screenReflectNitsPerLux || was.maxBlackNits != ambient.maxBlackNits ||
 				was.tauUpSeconds != ambient.tauUpSeconds || was.tauDownSeconds != ambient.tauDownSeconds)
 			{
 				ledIntent.ambientSettings = ambient;
 				ledIntent.ambientFilter.Configure(ambient);
-				DebugLog::Log("Ambient adaptation: %s strength=%.2f screen_reflect=%.4f cd/m2 per lux max_black=%.3f nits "
-					"tau up %.0f s down %.0f s", ambient.enabled ? "on" : "off", ambient.strength,
+				DebugLog::Log("Room light filter: screen_reflect=%.4f cd/m2 per lux max_black=%.3f nits tau up %.0f s down %.0f s",
 					ambient.screenReflectNitsPerLux, ambient.maxBlackNits, ambient.tauUpSeconds, ambient.tauDownSeconds);
 			}
 		}
 
-		// The black the frame renders to: the owner's sdr_black_nits exactly while
-		// ambient_adapt is off or its strength is 0 (bit-identical); otherwise the
-		// quantised B_eff, stepped only when the picture crosses a shot boundary (or by
-		// the filter's slew on a picture without cuts). Also moves the shot observer's
-		// display position (motion intent decides at the same cuts).
-		double TargetBlackNits(LedIntentState& ledIntent, MotionIntentState& motionIntent,
+		// The black the frame renders to: the owner's sdr_black_nits exactly (ambient_adapt is retired, nothing lifts it).
+		// Still moves the shot observer's display position (motion intent decides at the same cuts).
+		double TargetBlackNits(LedIntentState& /*ledIntent*/, MotionIntentState& motionIntent,
 			double sdrBlackNits, uint64_t sourceSequence)
 		{
 			motionIntent.intentInterpreter->AdvanceDisplay(sourceSequence);
-			const uint64_t cuts = motionIntent.intentInterpreter->DisplayedCuts();
-			const bool atCut = cuts != ledIntent.ambientCutsSeen;
-			ledIntent.ambientCutsSeen = cuts;
-			std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-			const AmbientAdapt::Settings& settings = ledIntent.ambientSettings;
-			if (!settings.enabled || !(settings.strength > 0.0))
-			{
-				ledIntent.ambientApply.valid = false;
-				ledIntent.ambientAppliedBlackNits = 0.0;
-				return sdrBlackNits;
-			}
-			const double before = ledIntent.ambientApply.valid ? ledIntent.ambientApply.applied : sdrBlackNits;
-			const double now = static_cast<double>(GetTickCount64()) / 1000.0;
-			const double black = IntentInterpreter::AmbientStep(ledIntent.ambientApply, settings, ledIntent.ambientFilter.Valid(),
-				ledIntent.ambientFilter.SmoothedLux(), sdrBlackNits, atCut, now);
-			if (black != before)
-				DebugLog::Log("Ambient adaptation: target black %.5f -> %.5f nits (%s; smoothed %.1f lux, owner black %.5f nits)",
-					before, black, atCut ? "at a cut" : "slew on a static picture", ledIntent.ambientFilter.SmoothedLux(), sdrBlackNits);
-			ledIntent.ambientAppliedBlackNits = black;
-			motionIntent.intentInterpreter->SetAmbientField(IntentField<float>::Make(static_cast<float>(black),
-				black != sdrBlackNits ? IntentSource::Inferred : IntentSource::Off));
-			return black;
+			return sdrBlackNits;
 		}
 
 		// Black protection (report / led_protect) for the shot on screen, the display
@@ -135,7 +118,12 @@ namespace Vpv
 			IntentInterpreter::LedIntentLimits limits;
 			{
 				std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-				limits.ambientBlackNits = ledIntent.ambientAppliedBlackNits > sdrBlackNits ? ledIntent.ambientAppliedBlackNits : 0.0;
+				RoomLight::Record room;
+				const bool haveRoom = ledIntent.roomLight.ReadLatest(room);
+				const bool ledProtect = mode == BlackIntentMode::LedProtect;
+				limits.ambientBlackNits = haveRoom ? RoomLightAmbientBlackNits(room, activeSettings.ambientScreenReflect,
+					activeSettings.ambientMaxBlackNits, sdrBlackNits, ledProtect) : 0.0;
+				ledIntent.ledShadowCapNoRoomLight = ledProtect && !(haveRoom && room.valid && !room.lost);
 				ledIntent.blackIntentStatus = black;
 				ledIntent.displayIntentStatus = mapping;
 			}

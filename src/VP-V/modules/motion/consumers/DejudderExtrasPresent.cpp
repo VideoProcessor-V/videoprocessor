@@ -18,6 +18,7 @@
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
+#include <VP-V/modules/motion/estimation/DejudderExtrasGate.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
@@ -274,11 +275,16 @@ namespace Vpv
 					timedHold = why;
 				return false;
 			};
-			if (dejudderEstimatedSequence != f.sourceSequence && holdKeepsTiming("no motion estimate for this frame")) return false;
-			if (dejudderExtras.dejudderNlsRetrySequence != 0 && dejudderExtras.dejudderNlsRetrySequence == f.sourceSequence &&
+			if (DejudderExtrasGate::NoEstimateForFrame(dejudderEstimatedSequence, f.sourceSequence) &&
+				holdKeepsTiming("no motion estimate for this frame")) return false;
+			if (DejudderExtrasGate::NlsRecoveryRedrew(dejudderExtras.dejudderNlsRetrySequence, f.sourceSequence) &&
 				holdKeepsTiming("NLS hook recovery redrew the frame")) return false;
 			// MotionValidity: the estimate's epoch is over (a discontinuity since).
-			if (!motionValidity.Current(dejudderEstimatedEpoch) && holdKeepsTiming(MotionValidity::Describe(motionValidity.LastCause()))) return false;
+			if (DejudderExtrasGate::EpochOver(motionValidity, dejudderEstimatedEpoch) &&
+				holdKeepsTiming(MotionValidity::Describe(motionValidity.LastCause()))) return false;
+			// A stamp change inside the estimate's pair span in the same epoch (settings[motion], FULL, continuity, confirmed cut).
+			if (DejudderExtrasGate::SpanStampChanged(motionValidity, dejudderEstimatedSequence, dejudderEstimatedEpoch) &&
+				holdKeepsTiming("a motion change was stamped inside the estimate's span")) return false;
 			// The rendered warp's settings for this output (general scaling).
 			const int outputHeight = f.target && f.target->num_planes > 0 && f.target->planes[0].texture ?
 				f.target->planes[0].texture->params.h : 0;
@@ -655,7 +661,7 @@ namespace Vpv
 				withoutRepair.erase(withoutRepair.begin() + (repair - hooks.begin()));
 				const pl_render_errors errors = pl_renderer_get_errors(renderer);
 				if (!OutputEncodingRepair::Needed(withoutRepair, &errors,
-					f.target->lut ? f.target->lut_type : PL_LUT_UNKNOWN))
+					f.target->lut ? f.target->lut_type : PL_LUT_UNKNOWN, host.repairLatch))
 					hooks = std::move(withoutRepair);
 			}
 			pl_render_params params = *f.params;
@@ -693,7 +699,8 @@ namespace Vpv
 					withoutRepair.erase(withoutRepair.begin() + (repairHook - outputHooks.begin()));
 					const pl_render_errors errors = pl_renderer_get_errors(renderer);
 					// The cached picture renders without the target LUT (Bug hunt 2026-10-17).
-					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN))
+					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN,
+						host.repairLatch))
 						outputHooks = std::move(withoutRepair);
 					renderedParams.hooks = outputHooks.empty() ? nullptr : outputHooks.data();
 					renderedParams.num_hooks = static_cast<int>(outputHooks.size());

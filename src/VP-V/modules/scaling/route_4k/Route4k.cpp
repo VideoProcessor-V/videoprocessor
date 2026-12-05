@@ -90,9 +90,12 @@ if (p.x < sz.x && p.y < sz.y) {
         float gslope = hb_grain_slope(y_ref);
         ivec2 lsz = textureSize(p10g_tex, 0);
         float pblk = max(p10g_block_px, 1.0);
-        ivec2 l_lo = clamp(ivec2(floor((crop_uv.xy * p10g_src_size) / pblk + vec2(1e-6))), ivec2(0), lsz - ivec2(1));
-        ivec2 l_hi = clamp(ivec2(ceil((crop_uv.zw * p10g_src_size) / pblk - vec2(1e-6))) - ivec2(1), l_lo, lsz - ivec2(1));
-        vec2 lpos = clamp((u * p10g_src_size) / pblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+#ifndef P10G_ORG
+#define P10G_ORG vec2(0.0)
+#endif
+        ivec2 l_lo = clamp(ivec2(floor((crop_uv.xy * p10g_src_size - P10G_ORG) / pblk + vec2(1e-6))), ivec2(0), lsz - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((crop_uv.zw * p10g_src_size - P10G_ORG) / pblk - vec2(1e-6))) - ivec2(1), l_lo, lsz - ivec2(1));
+        vec2 lpos = clamp((u * p10g_src_size - P10G_ORG) / pblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
         ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
         vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
         float nb00 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x;
@@ -346,6 +349,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		safePass.Release(gpu);
 		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
 			chromaPasses[plane].Release(gpu);
+		if (ownerGpu && gpu && ownerGpu != gpu)
+			gpu = nullptr;   // SCO-S-3: textures of another device are forgotten (the null-gpu path below), never destroyed here
 		for (int s = 0; s < kSlots; ++s)
 		{
 			if (blendTex[s] && gpu)
@@ -373,6 +378,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		lastMotionReset = false;
 		liveMapDegradedReason.clear();
 		staticWeightsActive = false;
+		ownerGpu = nullptr;
 	}
 
 	bool Module::UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop)
@@ -542,6 +548,27 @@ if (p.x < sz.x && p.y < sz.y) {
 		};
 		if (!gpu || !dispatch)
 			return fail("no GPU or dispatch");
+		if (ownerGpu && ownerGpu != gpu)
+		{
+			// SCO-S-3: a skipped host Release left handles of another device; forget them (the ScalerPass modules do the
+			// same on their own Apply) instead of recreating through the new gpu.
+			for (int s = 0; s < kSlots; ++s)
+			{
+				blendTex[s] = nullptr;
+				for (int p = 0; p < PL_MAX_PLANES; ++p)
+					cropClampTex[s][p] = nullptr;
+			}
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				motionMap[m] = nullptr;
+				motionSeq[m] = 0;
+				motionValid[m] = false;
+			}
+			motionState = nullptr;
+			activeMotionSlot = -1;
+			lastMotionReset = false;
+		}
+		ownerGpu = gpu;
 		if (source.num_planes <= 0 || source.num_planes > PL_MAX_PLANES)
 			return fail("invalid plane count");
 		if (slot < 0 || slot >= kSlots)
@@ -841,6 +868,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH)
 			};
 			const float p10gBlockPx = static_cast<float>(terms.p10gBlockPx > 0 ? terms.p10gBlockPx : 16);
+			const float p10gOrigin[2] = { static_cast<float>(terms.p10gOriginPx[0]), static_cast<float>(terms.p10gOriginPx[1]) };
+			const bool p10gHasOrigin = terms.p10gOriginPx[0] != 0 || terms.p10gOriginPx[1] != 0;
 			const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma *
 				(terms.p10gCodeToEightBit > 0.0f ? terms.p10gCodeToEightBit : (255.0f / 1023.0f));
 			const VpMeasure::GuardTransferParams gdTransfer = VpMeasure::GuardTransfer(source.color);
@@ -878,9 +907,12 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			if (hasLiveP10g)
 			{
-				header = "#define R4K_P10G_TEX 1\n" + header + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl();
+				header = "#define R4K_P10G_TEX 1\n" + std::string(p10gHasOrigin ? "#define P10G_ORG p10g_origin\n" : "") + header
+					+ HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl();
 				vars.push_back({ pl_var_vec2("p10g_src_size"), p10gSrcSize, true });
 				vars.push_back({ pl_var_float("p10g_block_px"), &p10gBlockPx, true });
+				if (p10gHasOrigin)
+					vars.push_back({ pl_var_vec2("p10g_origin"), p10gOrigin, true });
 				vars.push_back({ pl_var_float("p10g_scale"), &p10gScale, true });
 				vars.push_back({ pl_var_float("y_range_offset"), &yRangeOffset, true });
 				vars.push_back({ pl_var_float("y_range_inv_span"), &yRangeInvSpan, true });

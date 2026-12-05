@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Owner decision 2026-10-17 (newlldv repurposed): BT.2020 10/12-bit without DRM InfoFrame is treated as PQ/BT.2020
@@ -185,8 +187,22 @@ private:
 	bool m_resumedAfterGap = false;
 };
 
+// U7 demand-driven (owner 2026-12-05 10:18): the SDR veto reads U7 for its shot boundaries (HdrVetoCutDetector via
+// SceneRecordReader::CutOf). `running` = the veto measures pictures on the VP-V pathway (the caller's measure flag). True holds the
+// frame-analysis store raise (reason "HDR veto") for renderer `host`; false (stopped, Original pathway, teardown) withdraws it.
+// A null host (no single renderer to key it) holds nothing: the veto keeps its visible GridHistCut fallback. Idempotent; any thread.
+namespace HdrInference
+{
+	void SyncSceneDemand(const void* host, bool running);
+	// Whether this veto currently holds the raise (tests, status).
+	bool SceneDemandActive();
+}
+
 // Picture statistics for the veto (sparse limited 10-bit luma grid): SDR evidence when active
-// picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827).
+// picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827),
+// AND its diffuse white (p95 code) is at or above the midpoint of the SDR nominal white (limited
+// code 940) and the PQ reference diffuse white (BT.2408, 203 nits, about code 573) - HI-4 R2: a
+// PQ grade with specular highlights has a diffuse white near 573, a real SDR picture near 940.
 struct HdrVetoThresholds
 {
 	uint16_t highCode = 880;
@@ -195,6 +211,10 @@ struct HdrVetoThresholds
 	uint16_t blackCode = 88;            // row is active when >= 2% exceed this
 	double activeRowFraction = 0.02;
 	double minimumActiveRows = 0.10;    // less active picture: not judged
+	uint16_t sdrWhiteCode = 940;        // SDR nominal white, limited 10-bit
+	double pqDiffuseWhiteNits = 203.0;  // BT.2408 PQ reference diffuse white
+	double pqCeilingNits = 10000.0;     // PQ absolute ceiling
+	double diffuseWhitePercentile = 0.95;   // the statistic compared with the anchors' midpoint
 };
 
 struct HdrVetoFrameStats
@@ -211,6 +231,7 @@ struct HdrVetoFrameStats
 	uint32_t atOrAboveHigh = 0;
 	double fractionAtHigh = 0.0;
 	uint16_t p999 = 0;
+	uint16_t diffuseWhite = 0;   // HI-4: p95 code of the active samples (diagnostics + second check)
 	// Cut-detection signature over the whole frame.
 	std::array<float, GRID_COLUMNS * GRID_ROWS> grid{};
 	std::array<float, HISTOGRAM_BINS> histogram{};

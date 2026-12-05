@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP frame analysis producer (WP-23 + addendum "one luma decode for everyone"). VP-ONLY.
@@ -35,13 +37,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
-
-namespace SourceResolutionMonitor { class Monitor; }   // opaque pointer in LookAheadTap12State (defined in SourceResolutionMonitor.h)
 
 namespace VpFrameAnalysis
 {
@@ -214,7 +215,9 @@ namespace VpFrameAnalysis
 		int how = 0;   // 0 = no sample read yet, 1 = the shared 12-bit decode, 2 = own samples (counted)
 		// The monitor whose look-ahead era the private read is counted in (null: era 0). A re-read after the monitor's era moved
 		// (a discontinuity, a frame-bound change) is a recompute after invalidation, a fresh compute-once cell.
-		const SourceResolutionMonitor::Monitor* monitor = nullptr;
+		// Held as a callable so this Lib-compiled header and VpFrameAnalysis.cpp never include SourceResolutionMonitor.h (it pulls in
+		// libplacebo, which the Lib project has no include path for); the renderer-side SourceAheadWalk.h binds Monitor::LookAheadEra.
+		std::function<uint64_t()> lookAheadEra;
 	};
 	SourceResolutionMonitor::CodedLumaSampler MakeLookAheadSampler(uint64_t sequence, const VpvAnalysisLumaSource& luma,
 		const void* host, LookAheadTap12State& state);
@@ -228,6 +231,7 @@ namespace VpFrameAnalysis
 		bool measure = true;                // compute the measured groups
 		const void* owner = nullptr;        // set when a SourceFrameTap sink of this renderer wants the decoded plane
 		const void* host = nullptr;         // the renderer key of Host::Owner (always set when owned): keys the kept 12-bit views
+		uint64_t epoch = 0;                 // LN-5: the store's discontinuity epoch at Submit (set by Producer::Submit)
 	};
 
 	// Decode + reduce + publish, on the calling thread (the worker; tests call it directly).
@@ -253,12 +257,15 @@ namespace VpFrameAnalysis
 
 		uint64_t Processed() const { return m_processed.load(std::memory_order_relaxed); }
 		uint64_t Dropped() const { return m_dropped.load(std::memory_order_relaxed); }
+		// LN-5: queued jobs discarded unprocessed because a discontinuity (Invalidate) came after they were queued.
+		uint64_t StaleDropped() const { return m_staleDropped.load(std::memory_order_relaxed); }
 		double LastMs() const { return m_lastMs.load(std::memory_order_relaxed); }
 		// A visible fallback reason while jobs are being dropped (the worker is behind), else false.
 		bool Behind(std::string& reason) const;
 
 	private:
 		void Run();
+		bool DropIfStale(const Job& job);   // LN-5: true (and counted) when the job predates the last Invalidate
 		FrameAnalysis::Store& m_store;
 		mutable std::mutex m_mutex;
 		std::condition_variable m_wake;
@@ -268,6 +275,7 @@ namespace VpFrameAnalysis
 		std::atomic<bool> m_running{ false };
 		std::atomic<uint64_t> m_processed{ 0 };
 		std::atomic<uint64_t> m_dropped{ 0 };
+		std::atomic<uint64_t> m_staleDropped{ 0 };
 		uint64_t m_cleanSinceDrop = 0;   // submissions without a drop since the last one
 		std::atomic<double> m_lastMs{ 0.0 };
 	};

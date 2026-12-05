@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include "SourceAnalysisState.h"
@@ -127,6 +129,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	Monitor::~Monitor()
 	{
+		sceneDemand.Clear(this);   // the U7 raise never outlives the monitor
 		{
 			std::lock_guard<std::mutex> lock(outMutex);
 			outStopping = true;
@@ -378,6 +381,15 @@ if (tile < int(tiles) && g.y < ts) {
 		sharedP4Reader = std::move(reader);
 	}
 
+	void Monitor::SyncSceneDemand(const void* host, bool running)
+	{
+		if (running)
+			sceneDemand.Ensure(host, this, Vpv::Skeleton::kSceneDemandSourceResolution, "input.source_resolution (scene cuts)",
+				Vpv::Skeleton::kSceneDemandReasonSourceResolution);
+		else
+			sceneDemand.Clear(this);
+	}
+
 	bool Monitor::ReadSharedScene(uint64_t seq, SharedSceneInput& out, const char** why) const
 	{
 		out = SharedSceneInput{};
@@ -443,15 +455,17 @@ if (tile < int(tiles) && g.y < ts) {
 		aheadLastPattern.clear();
 		aheadCutJudge = {};
 		aheadReWalkFrames.store(0, std::memory_order_relaxed);
-		const char* cause = lastRenderCause.load(std::memory_order_acquire);
-		aheadReWalkCause.store(cause ? cause : "era change", std::memory_order_release);
+		// The cause is owned text (SR-4): copied under the leaf causeMutex; no other lock is held here (AutoFactors' scopes have ended).
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		aheadReWalkCauseText = renderCauseText.empty() ? std::string("era change") : renderCauseText;
 	}
 
 	// One queued frame walked again after a reset (visible in the status line and the compute-once report; never silent).
 	void Monitor::NoteAheadReWalk()
 	{
 		const unsigned long long n = aheadReWalkFrames.fetch_add(1, std::memory_order_relaxed) + 1;
-		ComputeOnce::NoteReWalk("source-look-ahead", aheadReWalkCause.load(std::memory_order_acquire), n == 1);
+		const std::string cause = ReWalkCauseText();
+		ComputeOnce::NoteReWalk("source-look-ahead", cause.c_str(), n == 1);
 	}
 
 	void Monitor::LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
@@ -460,14 +474,18 @@ if (tile < int(tiles) && g.y < ts) {
 		// Host call order: the look-ahead walk runs BEFORE the render's AutoFactors. After a Discontinuity() or SetFrameBound()
 		// the era is already new but AutoFactors has not yet consumed autoReset and will start the ahead era (BeginAheadEra).
 		// Walking now would read the queue in the old state and again after that reset (a duplicate); skip until it is consumed.
+		// Only the consumer (AutoFactors) begins an ahead era; the walk never does. Discontinuity() publishes the epoch BEFORE it
+		// stores autoReset (SR-4, intended), so a walk in between that began the era itself would begin it twice. The epoch is therefore
+		// loaded first, then autoReset: the walk returns when a reset is pending OR the epoch is not the one the ahead era began for.
 		// autoReset is a std::atomic<bool>: written release by the reset side, exchanged acq_rel by the consumer.
-		// The skip is bounded: the host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive)
-		// and every such render calls AutoFactors, which consumes autoReset (frame-bound: ReleaseHeldFor via BeginBoundFrame/AutoFactor),
-		// so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed before the next walk.
-		if (autoReset.load(std::memory_order_acquire)) return;
+		// The skip is bounded. Every epoch bump (Discontinuity, SetFrameBound) is followed by an autoReset store, and every consumption of
+		// autoReset reaches BeginAheadEra: AutoFactors directly, or ReleaseHeldFor via BeginBoundFrame -> pendingBoundReset -> AutoFactors.
+		// The host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive) and every such render
+		// calls AutoFactors, so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed
+		// before the next walk. Both epoch and aheadSeenEpoch start at 0, so the first walk runs without a consumer.
+		ApplyPostedDiscontinuities();   // SR-6: a capture-thread cause lands before this frame is walked
 		const uint64_t curEpoch = epoch.load(std::memory_order_acquire);
-		if (aheadSeenEpoch != curEpoch)
-			BeginAheadEra(curEpoch);
+		if (autoReset.load(std::memory_order_acquire) || aheadSeenEpoch != curEpoch) return;
 		// The within-era dedup: a sequence at or below the last walked one was already judged in this era. A new era (a
 		// discontinuity or a frame-bound change) starts with aheadLastSequence 0, so the queued frames are walked again
 		// and the cut or black frame already in the queue is judged again.
@@ -482,15 +500,11 @@ if (tile < int(tiles) && g.y < ts) {
 		const bool fixes = LatchFixes();
 		const int tileSize = TileFor(h);
 		if (w < 2 * tileSize || h < tileSize) return;
-		// The tiles: 4 x 2 on the 16-px grid inside the picture (as the GPU monitor).
-		const int tilesX = 4, tilesY = 2;
-		auto tileOrigin = [&](int i, int& x0, int& y0) {
-			const int tx = i % tilesX, ty = i / tilesX;
-			x0 = (left + (w - tileSize) * (2 * tx + 1) / (2 * tilesX)) & ~15;
-			y0 = (top + (h - tileSize) * (2 * ty + 1) / (2 * tilesY)) & ~15;
-			x0 = (std::max)(left, (std::min)(x0, right - tileSize));
-			y0 = (std::max)(top, (std::min)(y0, bottom - tileSize));
-		};
+		// The tiles: the base 4 x 2 grid on the 16-px grid inside the picture, placed by the same SourceResolution::PlaceTiles
+		// the frame path uses (SR-5: one placement formula; the dense rows are a frame-path refinement, so not asked for here).
+		const std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(left, top, w, h, tileSize, false);
+		if (places.empty()) return;   // the same "picture too small" judgement as the frame path
+		const int tileCount = static_cast<int>(places.size());
 		// O#5 M2: query shared U7 scene (cut) and shared P4 stats (BlankOf + mean) first;
 		// fall back visibly to the local check only when a shared product is unavailable.
 		SharedSceneInput sharedScene;
@@ -525,10 +539,9 @@ if (tile < int(tiles) && g.y < ts) {
 			// The sparse grid: 32 x 32 samples per tile whatever its size.
 			const int step = (std::max)(4, tileSize / 32);
 			const int half = tileSize / 2;
-			for (int i = 0; i < tilesX * tilesY; ++i)
+			for (int i = 0; i < tileCount; ++i)
 			{
-				int x0, y0;
-				tileOrigin(i, x0, y0);
+				const int x0 = places[static_cast<size_t>(i)].x0, y0 = places[static_cast<size_t>(i)].y0;
 				double ts = 0.0, ts2 = 0.0, q[4] = {};
 				double samples = 0.0;
 				for (int y = 0; y < tileSize; y += step)
@@ -691,14 +704,14 @@ if (tile < int(tiles) && g.y < ts) {
 				// SR-2: queue whenever there is something to analyse; a queued, not yet taken job is replaced (same or superseded event).
 				ahead.targetSequence = sequence;
 				++aheadJobGeneration;
-				aheadTileCount = tilesX * tilesY;
+				aheadTileCount = tileCount;
 				aheadTileSize = tileSize;
 				aheadCodeMaximum = static_cast<int>(codeMaximum);
+				aheadBlackLevel = blackLevelSeen;   // SR-5: the source's own black (0 full range), as SubmitTiles carries it in the job
 				aheadTiles.resize(static_cast<size_t>(aheadTileCount) * tileSize * tileSize);
 				for (int i = 0; i < aheadTileCount; ++i)
 				{
-					int x0, y0;
-					tileOrigin(i, x0, y0);
+					const int x0 = places[static_cast<size_t>(i)].x0, y0 = places[static_cast<size_t>(i)].y0;
 					float* t = &aheadTiles[static_cast<size_t>(i) * tileSize * tileSize];
 					for (int y = 0; y < tileSize; ++y)
 						for (int x = 0; x < tileSize; ++x) t[y * tileSize + x] = static_cast<float>(luma(x0 + x, y0 + y)) / static_cast<float>(codeMaximum);   // float division as before (1023.0f)
@@ -715,6 +728,7 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			std::vector<float> tiles;
 			int count = 0, size = kTile, codeMaximum = static_cast<int>(Vpv::AnalysisDomain::kAxisMax);
+			double blackLevel = 64.0 / 1023.0;
 			uint64_t takenGeneration = 0;
 			{
 				std::unique_lock<std::mutex> lock(aheadMutex);
@@ -724,6 +738,7 @@ if (tile < int(tiles) && g.y < ts) {
 				count = aheadTileCount;
 				size = aheadTileSize;
 				codeMaximum = aheadCodeMaximum;
+				blackLevel = aheadBlackLevel;
 				takenGeneration = aheadJobGeneration;
 				aheadHaveJob = false;   // taken: a new job may be queued while this one is analysed
 				aheadBusy = true;
@@ -735,8 +750,7 @@ if (tile < int(tiles) && g.y < ts) {
 				SourceResolution::Analyse(&tiles[static_cast<size_t>(i) * size * size], size, size, spectra[static_cast<size_t>(i)], codeMaximum);
 			SourceResolution::Thresholds thresholds;
 			thresholds.codeMaximum = codeMaximum;
-			// Limited-range black for the queued tiles' depth: 16 << (bits - 8) / codeMaximum (matches SubmitTiles; 64/1023 at 10-bit, 256/4095 at 12-bit).
-			thresholds.blackLevel = 16.0 * (static_cast<double>(codeMaximum) + 1.0) / 256.0 / static_cast<double>((std::max)(1, codeMaximum));
+			thresholds.blackLevel = blackLevel;   // carried with the job (SR-5): 0 for full range, 16 << (bits - 8) / codeMaximum for limited
 			thresholds.latchFixes = LatchFixes();
 			thresholds.codingUnavailable = true;   // the look-ahead reads the ratio only: no P16 acquire, coding neutral, no distribution
 			aheadRan.store(true, std::memory_order_release);
@@ -816,7 +830,42 @@ if (tile < int(tiles) && g.y < ts) {
 		gpu = nullptr;
 	}
 
+	void Monitor::PostDiscontinuity(const char* cause)
+	{
+		std::lock_guard<std::mutex> lock(postMutex);
+		// Bounded while no frame runs. Each cause is one era change, so the newest are kept; a dropped one is counted and shown.
+		if (postedCauses.size() >= 64)
+		{
+			postedCauses.erase(postedCauses.begin());
+			postedDropped.fetch_add(1, std::memory_order_relaxed);
+		}
+		postedCauses.emplace_back(cause ? cause : "discontinuity");
+		postedAny.store(true, std::memory_order_release);
+	}
+
+	void Monitor::ApplyPostedDiscontinuities()
+	{
+		if (!postedAny.load(std::memory_order_acquire)) return;
+		std::vector<std::string> causes;
+		{
+			std::lock_guard<std::mutex> lock(postMutex);
+			causes.swap(postedCauses);
+			postedAny.store(false, std::memory_order_release);
+		}
+		for (const std::string& text : causes) Discontinuity(text.c_str());
+	}
+
 	void Monitor::Discontinuity(const char* cause)
+	{
+		DiscontinuityImpl(cause, nullptr);
+	}
+
+	void Monitor::DiscontinuityWithWindowForTest(const char* cause, const std::function<void()>& inWindow)
+	{
+		DiscontinuityImpl(cause, &inWindow);
+	}
+
+	void Monitor::DiscontinuityImpl(const char* cause, const std::function<void()>* inWindow)
 	{
 		// SR-10: the caller's text is copied (it may be a stack buffer); only owned text crosses to the worker.
 		const std::string text = cause ? cause : "discontinuity";
@@ -841,14 +890,15 @@ if (tile < int(tiles) && g.y < ts) {
 			haveRenderCause = true;
 		}
 		discontinuityPending.store(true, std::memory_order_release);
+		if (inWindow != nullptr && *inWindow) (*inWindow)();   // test seam only
 		autoReset.store(true, std::memory_order_release);
 		wake.notify_all();
 	}
 
 	std::string Monitor::ReWalkCauseText() const
 	{
-		const char* cause = aheadReWalkCause.load(std::memory_order_acquire);
-		return cause ? cause : "";
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		return aheadReWalkCauseText;
 	}
 
 	Snapshot Monitor::Read() const
@@ -886,6 +936,7 @@ if (tile < int(tiles) && g.y < ts) {
 			plain.waitMissDropOrBacklog = waitMissDropOrBacklogCount.load(std::memory_order_relaxed);
 			plain.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 			plain.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+			plain.postedDropped = postedDropped.load(std::memory_order_relaxed);
 			plain.aheadReWalkCause = ReWalkCauseText();
 			return plain;
 		}
@@ -920,6 +971,7 @@ if (tile < int(tiles) && g.y < ts) {
 		out.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 		out.clockStepsBack = clockStepsBack.load(std::memory_order_relaxed);
 		out.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+		out.postedDropped = postedDropped.load(std::memory_order_relaxed);
 		out.aheadReWalkCause = ReWalkCauseText();
 		return out;
 	}
@@ -1214,8 +1266,16 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SetSourceIdSafetyRules(bool on) { chainEst->SetSafetyRules(on); }
 	void Monitor::SetSourceIdLatchAbrTrigger(bool on) { chainEst->SetLatchAbrStepTrigger(on); }
-	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s) { chainEst->SetJointLatchSettings(s); }
-	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s) { chainEst->SetStepMarkSettings(s); }
+	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s)
+	{
+		chainEst->SetJointLatchSettings(s);
+		chainJointLatchOn.store(chainEst->GetJointLatchSettings().enabled, std::memory_order_release);   // the gated value the estimator keeps
+	}
+	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s)
+	{
+		chainEst->SetStepMarkSettings(s);
+		chainStepMarkOn.store(chainEst->GetStepMarkSettings().enabled, std::memory_order_release);
+	}
 	void Monitor::SetChainConventionProposals(bool on) { chainEst->SetConventionDrivenProposals(on); }
 	void Monitor::SetChainEdgeStats(const SourceIdentity::Chain::EdgeStatsSettings& s, bool empiricalFloor)
 	{
@@ -1570,7 +1630,7 @@ if (tile < int(tiles) && g.y < ts) {
 			std::lock_guard<std::mutex> lock(mutex);
 			snapshot.notRead = shown;
 		}
-		if (luma && chainEnabled.load(std::memory_order_acquire))
+		if (luma && chainEnabled.load(std::memory_order_acquire) && !originalPathway.load(std::memory_order_acquire))   // SR-9: Original feeds no estimator
 		{
 			// The frame's source time and active rectangle for the chain estimator (a short leaf lock, nothing else).
 			const float ax0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));
@@ -1598,6 +1658,7 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::Frame(pl_gpu g, pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double seconds)
 	{
 		if (!g || !dispatch) return;
+		ApplyPostedDiscontinuities();
 		// One call, in the order the monitor always had: clock and release, GPU set-up, collect the finished
 		// copies, what the source is, then the tile copy. (The renderer uses FrameBegin / FrameSubmit instead.)
 		const bool bound = frameBound.load(std::memory_order_acquire);
@@ -1612,6 +1673,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::FrameBegin(const pl_frame& source, uint64_t sourceSequence, double seconds)
 	{
+		ApplyPostedDiscontinuities();
 		// CPU only, no GPU call: the frame-bound clock and release (the decision of this frame may see
 		// the results released here), then what the source is. The GPU work follows in FrameSubmit.
 		const bool bound = frameBound.load(std::memory_order_acquire);
@@ -2154,7 +2216,9 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceResolution::FrameReading frameH = SourceResolution::AxisFrame(frame, false);
 		// NEW-H1: snapshot tracker ReferenceDetail BEFORE tracker.Update() runs so Shadow mode's window.clear()
 		// on the first native 4K frame does not wipe the observed upscale reference before BuildClassicalFreshForChain.
-		ClassicalRefDetailSnapshot refsForChain = (idOn && chainEnabled.load(std::memory_order_acquire))
+		// Only ChainJointLatch / ChainStepMark read the per-frame classical snapshot: capture and build it only while one is enabled.
+		const bool chainSnapshotWanted = chainJointLatchOn.load(std::memory_order_acquire) || chainStepMarkOn.load(std::memory_order_acquire);
+		ClassicalRefDetailSnapshot refsForChain = (idOn && chainEnabled.load(std::memory_order_acquire) && chainSnapshotWanted)
 			? CaptureTrackerReferenceDetails(tracker, trackerH, trackerV, j.nativeWidth, j.nativeHeight,
 				chainContradicts, &lastUpscaleRefTable)
 			: ClassicalRefDetailSnapshot();
@@ -2205,7 +2269,7 @@ if (tile < int(tiles) && g.y < ts) {
 			if (bound) workerReset = true;
 			else autoReset.store(true, std::memory_order_release);
 		}
-		else if (idOn && chainEnabled.load(std::memory_order_acquire) &&
+		else if (idOn && chainEnabled.load(std::memory_order_acquire) && chainSnapshotWanted &&
 			frame.informative() && (frame.ratio < 1.0 || frame.ratioH < 1.0 || frame.ratioV < 1.0))
 		{
 			// An upscaled frame adds samples to the tracker windows without clearing them; refresh refsForChain
@@ -2277,7 +2341,10 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			const double r = tracker.Ratio() < 1.0 ? tracker.Ratio() : tracker.Candidate();
 			while (!kernelVotes.empty() && j.seconds - kernelVotes.front().seconds > 120.0) kernelVotes.pop_front();
-			if (std::fabs(r - 0.5) <= 0.02 && frame.informative() && j.tiles > 0)
+			// SR-8: no consumer (switch off, source identity off) = no fits, and no stale votes.
+			const bool fitsWanted = kernelMatchWanted.load(std::memory_order_acquire) || idOn;
+			if (!fitsWanted) kernelVotes.clear();
+			if (fitsWanted && std::fabs(r - 0.5) <= 0.02 && frame.informative() && j.tiles > 0)
 			{
 				const int signalBits = static_cast<int>(std::lround(std::log2(j.codeMaximum + 1.0)));
 				const double floorCodes = KernelInverse::FloorCodes(bitsSmoothed > 0.0 ? bitsSmoothed : signalBits, signalBits);
@@ -2305,6 +2372,7 @@ if (tile < int(tiles) && g.y < ts) {
 					for (int k = 0; k < fitCount; ++k)
 						fits[k] = KernelInverse::FitTile(codeTiles[static_cast<size_t>(fitTiles[k])].data(), T, T, j.codeMaximum);
 					lock.lock();
+					kernelFitsDone.fetch_add(static_cast<uint64_t>(fitCount), std::memory_order_acq_rel);
 					for (int k = 0; k < fitCount; ++k)
 						if (KernelInverse::Accept(fits[k], floorCodes))
 							kernelVotes.push_back({ j.seconds, fits[k].best, shot });
@@ -2435,9 +2503,13 @@ if (tile < int(tiles) && g.y < ts) {
 				snapshot.axisRatioY < 1.0 ? snapshot.axisRatioY : snapshot.declaredRatio);
 			// Stage S2 (B1 / M1 / NEW-H1): forward fresh per-frame informative classical reading via the exact
 			// public production helper (pre-update & latch-retained ReferenceDetail + PositiveDetailAboveNoRef fallback).
-			chainEst->SetClassicalFresh(BuildClassicalFreshForChain(
-				frame, refsForChain, mixedNow, rowSequence,
-				static_cast<int64_t>(std::llround(j.seconds * 1e6)), intervalSeconds));
+			if (chainSnapshotWanted)
+			{
+				chainEst->SetClassicalFresh(BuildClassicalFreshForChain(
+					frame, refsForChain, mixedNow, rowSequence,
+					static_cast<int64_t>(std::llround(j.seconds * 1e6)), intervalSeconds));
+				chainSnapshotsBuilt.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 		bool haveRecord = false;
 		SourceIdentity::Record rec;
@@ -3747,6 +3819,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (s.codingWithoutMemo || s.codingWithoutMemoFrames > 0)   // P16's no-store fallback: shown, never silent
 			text += "; coding evidence measured by its owner without a memo (no renderer store; " + std::to_string(s.codingWithoutMemoFrames) + " frame(s))";
 		if (s.aheadCodingNeutral) text += "; look-ahead reads the ratio only (coding evidence not measured there)";
+		if (s.postedDropped > 0)   // capture-thread discontinuities lost to the queue bound: shown, never silent
+			text += "; posted discontinuities dropped: " + std::to_string(s.postedDropped);
 		if (s.aheadReWalkFrames > 0)   // the queued frames walked again after a reset: shown, never log-only
 			text += "; look-ahead re-walk after reset: " + std::to_string(s.aheadReWalkFrames) + " frames, last cause " + s.aheadReWalkCause;
 		return text;

@@ -242,6 +242,7 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "opticalFlowCostTrust", e.opticalFlowCostTrust);
 	Put(o, "opticalFlowFbCheck", e.opticalFlowFbCheck);
 	Put(o, "opticalFlowOnDemand", e.opticalFlowOnDemand);
+	Put(o, "motionEstimateAheadSpare", e.motionEstimateAheadSpare);
 	Put(o, "interpolation", e.interpolation);
 	Put(o, "interpolationFallback", e.interpolationFallback);
 	Put(o, "interpolationFillGaps", e.interpolationFillGaps);
@@ -253,8 +254,6 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "intentMotionMin", e.intentMotionMin);
 	Put(o, "intentMotionMinShotSeconds", e.intentMotionMinShotSeconds);
 	Put(o, "intentEaseSeconds", e.intentEaseSeconds);
-	Put(o, "ambientAdapt", e.ambientAdapt);
-	Put(o, "ambientAdaptStrength", e.ambientAdaptStrength);
 	Put(o, "ambientScreenReflect", e.ambientScreenReflect);
 	Put(o, "ambientMaxBlackNits", e.ambientMaxBlackNits);
 	Put(o, "ambientLuxDark", e.ambientLuxDark);
@@ -267,7 +266,6 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "appearanceScreenWhiteNits", e.appearanceScreenWhiteNits);
 	Put(o, "appearanceScreenWhiteMeasured", e.appearanceScreenWhiteMeasured);
 	Put(o, "appearanceHonourL11", e.appearanceHonourL11);
-	Put(o, "ambientAdaptReplaced", e.ambientAdaptReplaced);
 	Put(o, "saturationReplaced", e.saturationReplaced);
 	Put(o, "saturationConfigured", e.saturationConfigured);
 	Put(o, "intentBlack", e.intentBlack);

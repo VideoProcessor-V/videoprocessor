@@ -456,6 +456,20 @@ namespace VideoProcessorTest
 				const RefineResult r = ref.Refine(Translation(tx + 0.4 * cs.s, 0.0), v, Pic(cs.frameW, cs.frameH), InlierMask());
 				Assert::IsTrue(r.status == RefineStatus::Refined);
 				CheckConvergence(cs.name, r.iterations, r.lastStepPx, cs.stepLimit);
+				// N-18: converging is not enough; the refined model must recover the true translation (tx, 0).
+				// Bar, derived per case: the per-pair accuracy this file already requires of the same scene family (MakeWaves
+				// texture, 1.25 engine px pan, start about 0.4 engine px off) is 0.05 source px at s = 2
+				// (Pan1080HalfAlternatingPhaseBias) and 0.1 source px at s = 4 (Pan4KQuarterAlternatingPhaseBias): both are
+				// 0.025 engine px. So bar = 0.025 x s source px: 0.05 (1080 half), 0.1 (4K quarter), 0.05 (4K half R16, whose
+				// 16-bit codes quantise less than the 8-bit pair at the same s). A fit that converges to a model off by a
+				// sampling bias (e.g. a 0.1 engine px offset in the warp's sample coordinate) is 4x over the bar.
+				const double bar = 0.025 * cs.s;
+				const double errX = std::fabs(r.model.h[2] - tx), errY = std::fabs(r.model.h[5]);
+				char msg[200];
+				std::snprintf(msg, sizeof(msg), "%s: |h[2] - tx| %.4f, |h[5]| %.4f source px (bar %.3f)\n", cs.name, errX, errY, bar);
+				Log(msg);
+				Assert::IsTrue(errX <= bar, L"refined x translation not within 0.025 engine px of the truth");
+				Assert::IsTrue(errY <= bar, L"refined y translation not within 0.025 engine px of the truth (0)");
 			}
 		}
 

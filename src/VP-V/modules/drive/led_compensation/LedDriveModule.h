@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <atomic>
@@ -157,6 +159,10 @@ namespace LedDrive
 		// refused while video plays; led_idle_restore_s acts on it.
 		double MsSinceLastFrame() const;
 		DriverStatus ProjectorStatus() const;
+		// SCO-D-6: "" while the restore will return the LED to its pre-VP level (or has not run);
+		// "restored to led_ceiling (pre-VP level unknown)" when the projector could not report one.
+		// Also engaged as the "LED restore" entry of FallbackEntries(). Any thread.
+		std::string RestoreStatus() const;
 		int Ticks() const;
 		// Settings changed while running: applies them to the running module
 		// (the LED and both controllers carry on from where they are) and
@@ -301,6 +307,8 @@ namespace LedDrive
 		static constexpr const char* kCutJudgeAheadFallbackId = "LED look-ahead cut judge";
 		// GEM-192: engaged when terminator: auto received no reply and downgraded to unacknowledged script bytes.
 		static constexpr const char* kFramingFallbackId = "projector framing";
+		// SCO-D-6: engaged when the exit/idle/disable restore went to led_ceiling because the pre-VP level was unknown.
+		static constexpr const char* kRestoreFallbackId = "LED restore";
 
 	private:
 		std::atomic<double> displayGamma{ 2.2 };
@@ -347,6 +355,9 @@ namespace LedDrive
 		bool restoreConfirmed = true;
 		uint64_t stopGeneration = 0;     // completed Stop()s
 		bool stoppedConfirmed = true;    // restoreConfirmed as the last Stop() saw it
+		int preVpLight = -1;             // SCO-D-6: the LED level the projector reported at takeover (-1 unknown)
+		std::string restoreStatus;       // SCO-D-6: see RestoreStatus()
+		RestoreChoice NoteRestoreChoiceLocked();   // SCO-D-6: idle restore level + status (mutex held)
 
 		uint64_t configGeneration = 0;
 		StatsBuilder statsBuilder;

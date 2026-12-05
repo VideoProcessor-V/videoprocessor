@@ -14,7 +14,11 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 #include <VideoFrameEncoding.h>   // PKG-INA2 B1: the source range override row names the RGB encoding
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -26,6 +30,62 @@ namespace FallbackCatalogTest
 	namespace
 	{
 		bool Has(const Decision& d, const char* text) { return d.reason.find(text) != std::string::npos; }
+
+		// The decimal digits of `text`, in order (SW-FALLBACK item 1: the count is the only number in the reason).
+		std::string Digits(const std::string& text)
+		{
+			std::string digits;
+			for (const char c : text)
+				if (std::isdigit(static_cast<unsigned char>(c)))
+					digits += c;
+			return digits;
+		}
+
+		bool Listed(const char* id)
+		{
+			const std::vector<std::string> ids = AllIds();
+			return std::find(ids.begin(), ids.end(), std::string(id)) != ids.end();
+		}
+
+		// A catalog id is complete when AllIds() lists it and it has its own plain sentence (not the generic default).
+		void AssertListedWithSentence(const char* id)
+		{
+			const std::string name(id);
+			const std::wstring w(name.begin(), name.end());
+			Assert::IsTrue(Listed(id), (L"AllIds() lists " + w).c_str());
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence(name)).empty(), (L"plain sentence for " + w).c_str());
+		}
+
+		// The text of a VP-V source file (path relative to src\VP-V), line and block comments removed.
+		std::string VpvSourceWithoutComments(const char* relative)
+		{
+			std::string path = __FILE__;
+			std::replace(path.begin(), path.end(), '/', '\\');
+			path.resize(path.rfind("\\tests\\") + 1);
+			std::ifstream file(path + relative, std::ios::binary);
+			const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+			std::string out;
+			out.reserve(text.size());
+			for (size_t i = 0; i < text.size(); ++i)
+			{
+				if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '/')
+				{
+					while (i < text.size() && text[i] != '\n')
+						++i;
+					out += '\n';
+				}
+				else if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/'))
+						++i;
+					++i;
+				}
+				else
+					out += text[i];
+			}
+			return out;
+		}
 	}
 
 	TEST_CLASS(FallbackCatalogTests)
@@ -100,6 +160,29 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
 		}
 
+		// P-N4-VISIBLE: "bill settings replaced" is a catalog id like every other (AllIds, so the
+		// one-time notice and the plain-text coverage see it) and has its own plain sentence, not the
+		// generic fall-through. Same API as FallbackPlainTextTests::EveryCatalogIdHasItsOwnSentence;
+		// the sentence wording is not pinned here.
+		TEST_METHOD(BillChoicesReplacedIsCataloguedWithItsOwnSentence)
+		{
+			const std::string id = BillChoicesReplaced("lanczos replaced by auto (VP-V)").id;
+			Assert::AreEqual(std::string("bill settings replaced"), id);
+			const std::vector<std::string> ids = AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), id) != ids.end(),
+				L"FallbackCatalog::AllIds must list 'bill settings replaced'");
+			Assert::AreEqual(1, static_cast<int>(std::count(ids.begin(), ids.end(), id)), L"listed once");
+
+			const std::string direct = FallbackPlainText::Sentence(id);
+			Assert::IsFalse(direct.empty(), L"FallbackPlainText::Sentence must have a sentence for 'bill settings replaced'");
+			const std::string unknownPrefix = "A processing step was switched off";
+			const std::string text = FallbackNoticeText(id, std::string());
+			Assert::IsFalse(text.empty(), L"sentence is empty");
+			Assert::IsTrue(text.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"id fell through to the generic default");
+			Assert::IsTrue(text != id, L"sentence is the raw id");
+			Assert::IsTrue(text.find(' ') != std::string::npos, L"sentence is not a sentence");
+		}
+
 		TEST_METHOD(DitherOnlyWhenTheSigmaDeltaWasAskedFor)
 		{
 			Assert::IsFalse(Dither(false, DitherDrop::UnsupportedDomain).engaged, L"not requested: libplacebo's dither is the setting");
@@ -120,6 +203,24 @@ namespace FallbackCatalogTest
 			const Decision mix = BtbWtw(true, BtbWtwClip::MixClipsBtb);
 			Assert::AreEqual(std::string("BTB/WTW"), mix.id);
 			Assert::IsTrue(Has(mix, "BTB clipped") && Has(mix, "smooth motion"));
+		}
+
+		// SW-COLOUR SCO-C-6 contract (sw-colour-spec.md): BtbWtwClip::Refused is appended after MixClipsBtb;
+		// BtbWtw(true, Refused, detail) engages the "BTB/WTW" entry with a reason containing `detail` (the refusal's
+		// Describe text). Fails at e25669215: the enumerator does not exist (compile).
+		// Negative controls: preserve off promises nothing (released); the refusal text is not one of the clip texts.
+		TEST_METHOD(BtbWtwRefusedEngagesAndNamesTheRefusal)
+		{
+			Assert::AreEqual(static_cast<int>(BtbWtwClip::MixClipsBtb) + 1, static_cast<int>(BtbWtwClip::Refused),
+				L"Refused is appended after MixClipsBtb");
+			const std::string detail = "off: HDR source tone/gamut mapped to the output";
+			const Decision refused = BtbWtw(true, BtbWtwClip::Refused, detail);
+			Assert::IsTrue(refused.engaged, L"a refusal clips BTB/WTW: engaged");
+			Assert::AreEqual(std::string("BTB/WTW"), refused.id);
+			Assert::IsTrue(Has(refused, detail.c_str()), L"the reason names the refusal");
+			Assert::IsFalse(Has(refused, "hook was disabled") || Has(refused, "frame mix") || Has(refused, "smooth motion"),
+				L"a refusal is not worded as one of the clip kinds");
+			Assert::IsFalse(BtbWtw(false, BtbWtwClip::Refused, detail).engaged, L"preserve off: nothing promised");
 		}
 
 		TEST_METHOD(RebaseFactorsAreOneWhenTheRebaseDoesNotRun)
@@ -304,7 +405,9 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(std::string("geometry"), GeometrySafeFit(true).id);
 			Assert::AreEqual(std::string("subtitle detection"), SubtitleDetection(SubtitleLoss::CueDropped).id);
 			Assert::AreEqual(std::string("SDR tone shape"), SdrToneShape(true, false, "shader did not load").id);
-			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 1, false).id);
+			// SW-FALLBACK item 3 (CB-A-6): a GPU failure of the adaptive downscale has its own id (was "output scaling").
+			Assert::AreEqual(std::string("output scaling: GPU failure"), OutputScaling(true, 1, false).id);
+			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 0, true).id, L"SSimDownscaler missing keeps the id");
 			Assert::AreEqual(std::string("early upload"), EarlyUpload(true, false, "device").id);
 			Assert::IsFalse(CalibrationLutDropped(false, "e").engaged);
 			Assert::IsFalse(SubtitleDetection(SubtitleLoss::None).engaged);
@@ -715,6 +818,172 @@ namespace FallbackCatalogTest
 			// The plain sentence (spec, FallbackPlainText).
 			Assert::AreEqual(std::string("Your source range setting is not applied on the processor conversion path; the format's own range is used"),
 				std::string(FallbackPlainText::Sentence(id)), L"plain sentence");
+		}
+
+		// SW-FALLBACK item 1 (CB-A-4; D:\codex\vp-handover\p3-audit\swc-fallback-spec.md CONTRACT): a failed de-judder pair
+		// GPU unpack was counted (DvGpuUnpackSession m_dejudderFailures) and logged, never shown. Contract factory:
+		//   LookAheadFailures FallbackCatalog::DejudderPairUnpackFailures()
+		//     = LookAheadFailures("de-judder pair unpack", "de-judder pair unpack failed: frames shown without the GPU pair")
+		// with the failure count N in the engaged reason. RED on e25669215 by compile: the factory does not exist.
+		TEST_METHOD(DejudderPairUnpackFailuresAreVisibleWithTheirCountThenRelease)
+		{
+			const char* const id = "de-judder pair unpack";
+			LookAheadFailures pair = DejudderPairUnpackFailures();
+			const Decision clean = pair.Note(false);
+			Assert::AreEqual(std::string(id), clean.id, L"stable id while clean");
+			Assert::IsFalse(clean.engaged, L"good pairs alone never engage");
+			// Derivation of the count bar: the contract's `without` text and the `what` texts below carry no digit, so the
+			// digits of the reason are exactly the decimal failure count noted so far.
+			Decision failed;
+			for (int i = 0; i < 3; ++i)
+				failed = pair.Note(true);
+			Assert::IsTrue(failed.engaged, L"a failed pair engages");
+			Assert::AreEqual(std::string(id), failed.id);
+			Assert::IsTrue(Has(failed, "de-judder pair unpack failed: frames shown without the GPU pair"), L"says what runs instead");
+			Assert::AreEqual(std::string("3"), Digits(failed.reason), L"the reason carries the count of three failures");
+			failed = pair.Note(true, "device removed");
+			Assert::AreEqual(std::string("4"), Digits(failed.reason), L"the count follows the failures");
+			Assert::IsTrue(Has(failed, "device removed"), L"the unpacker's error is shown");
+			// Release: held through releaseAfterGood - 1 good pairs, released on the releaseAfterGood-th.
+			const unsigned releaseAfterGood = 3;
+			for (unsigned i = 0; i + 1 < releaseAfterGood; ++i)
+				Assert::IsTrue(pair.Note(false, std::string(), releaseAfterGood).engaged, L"held while good pairs accumulate");
+			const Decision released = pair.Note(false, std::string(), releaseAfterGood);
+			Assert::IsFalse(released.engaged, L"released after releaseAfterGood good pairs");
+			Assert::AreEqual(std::string(id), released.id, L"released under the same id");
+			// Through the registry: the heading carries the entry with its count, then shows none.
+			FallbackStatus::Registry registry;
+			LookAheadFailures shown = DejudderPairUnpackFailures();
+			Assert::IsTrue(Sync(registry, shown.Note(true)));
+			Assert::IsTrue(Sync(registry, shown.Note(true)));
+			const std::string heading = registry.Heading();
+			Assert::IsTrue(heading.find(id) != std::string::npos, L"listed in the heading");
+			Assert::AreEqual(std::string("2"), Digits(heading), L"the heading carries the count of two failures");
+			Assert::IsTrue(Sync(registry, shown.Note(false, std::string(), 1)));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+			AssertListedWithSentence(id);
+		}
+
+		// SW-FALLBACK item 3 (CB-A-6): about eight downgrades shared the id "output scaling" and the one-time notice is per id,
+		// so after a missing-input notice a GPU failure was never announced. Contract ids: "output scaling: GPU failure" for
+		// the GPU failures, "output scaling: missing input" for per-frame missing inputs (no vectors, no cut verdict, no grain
+		// level), "output scaling" for the rest. RED on e25669215: both builders return "output scaling"; the second Take is
+		// empty.
+		TEST_METHOD(OutputScalingGpuFailureAfterAMissingInputGetsItsOwnNotice)
+		{
+			const Decision noVectors = OutputScalingUpscale(true, false, std::string(), true, "no motion map");
+			Assert::IsTrue(noVectors.engaged);
+			Assert::AreEqual(std::string("output scaling: missing input"), noVectors.id, L"no vectors is a missing input");
+			const Decision upGpu = OutputScalingUpscale(true, true, "ScalerPass failed", false, std::string());
+			Assert::IsTrue(upGpu.engaged);
+			Assert::AreEqual(std::string("output scaling: GPU failure"), upGpu.id, L"adaptive upscale failed on the GPU");
+			const Decision downGpu = OutputScaling(true, 1, false);
+			Assert::IsTrue(downGpu.engaged);
+			Assert::AreEqual(std::string("output scaling: GPU failure"), downGpu.id, L"adaptive downscale failed on the GPU");
+
+			FallbackStatus::Registry registry;
+			FallbackStatus::Notices notices;
+			Assert::IsTrue(Sync(registry, noVectors));
+			const std::vector<std::string> first = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(1), first.size(), L"the missing input is announced");
+			Assert::AreEqual(noVectors.id, first[0]);
+			Assert::IsTrue(Sync(registry, upGpu));
+			const std::vector<std::string> second = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(1), second.size(), L"the GPU failure that follows is announced too");
+			Assert::AreEqual(std::string("output scaling: GPU failure"), second[0]);
+			// Negative control: another missing-input cause is the same downgrade, so no further notice.
+			Assert::IsTrue(Sync(registry, OutputScalingUpscale(true, false, std::string(), true, "NLS active")));
+			Assert::AreEqual(size_t(0), notices.Take(registry.Heading()).size(), L"one notice per id");
+			// Negative control: the rest keep "output scaling" (SSimDownscaler missing is a shader-list choice).
+			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 0, true).id);
+			Assert::IsFalse(OutputScalingUpscale(false, true, "x", true, "y").engaged, L"not requested: released");
+			AssertListedWithSentence("output scaling: GPU failure");
+			AssertListedWithSentence("output scaling: missing input");
+			AssertListedWithSentence("output scaling");
+		}
+
+		// SW-FALLBACK item 5 (CB-B-8): the re-base forced to factor 1 while smooth motion or deinterlacing runs reached only
+		// DebugLog (EntrancePlanner.inl). Contract builder:
+		//   Decision FallbackCatalog::RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause)
+		// id "re-base factor"; the engaged reason names the cause. RED on e25669215 by compile: no builder.
+		TEST_METHOD(RebaseForcedToOneIsVisibleAndNamesTheCause)
+		{
+			const char* const id = "re-base factor";
+			const Decision smooth = RebaseForcedToOne(true, true, "smooth motion");
+			Assert::IsTrue(smooth.engaged, L"wanted and forced: engaged");
+			Assert::AreEqual(std::string(id), smooth.id);
+			Assert::IsTrue(Has(smooth, "smooth motion"), L"names the cause");
+			const Decision deinterlace = RebaseForcedToOne(true, true, "deinterlace");
+			Assert::IsTrue(deinterlace.engaged);
+			Assert::AreEqual(std::string(id), deinterlace.id);
+			Assert::IsTrue(Has(deinterlace, "deinterlace"), L"names its own cause");
+			Assert::IsFalse(Has(deinterlace, "smooth motion"), L"the cause is the argument, not fixed words");
+			// Negative controls: not forced, or no re-base wanted, is no downgrade.
+			const Decision notForced = RebaseForcedToOne(true, false, "smooth motion");
+			Assert::IsFalse(notForced.engaged, L"not forced: released");
+			Assert::AreEqual(std::string(id), notForced.id, L"released under the same id");
+			Assert::IsFalse(RebaseForcedToOne(false, true, "smooth motion").engaged, L"not wanted: released");
+			Assert::IsFalse(RebaseForcedToOne(false, false, std::string()).engaged);
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, smooth));
+			Assert::IsFalse(Sync(registry, RebaseForcedToOne(true, true, "smooth motion")), L"steady state: no heading change");
+			Assert::IsTrue(Sync(registry, notForced));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+			AssertListedWithSentence(id);
+		}
+
+		// SW-REPAIR TD-12 (b) (p3-audit\sw-repair-spec.md, pinned contract): temporal_detail = on does nothing at runtime (TD v2 is
+		// not wired), and nothing visible said so. Contract: FallbackCatalog::TemporalDetailNotWired(bool settingOn), id
+		// "repair.temporal_detail.unwired", engaged iff settingOn with the reason "temporal detail: not wired in this build", listed
+		// in AllIds() (so FallbackPlainText has a sentence for it). RED at e25669215 by compile (no builder).
+		// Negative control: the setting off releases the entry, and a registry that only ever sees "off" never lists it.
+		TEST_METHOD(TemporalDetailNotWiredIsVisibleOnlyWhileTheSettingIsOn)
+		{
+			const char* const id = "repair.temporal_detail.unwired";
+			const Decision on = TemporalDetailNotWired(true);
+			Assert::AreEqual(std::string(id), on.id, L"stable id");
+			Assert::IsTrue(on.engaged, L"the setting on: engaged");
+			Assert::AreEqual(std::string("temporal detail: not wired in this build"), on.reason, L"the pinned reason");
+			const Decision off = TemporalDetailNotWired(false);
+			Assert::AreEqual(std::string(id), off.id, L"released under the same id");
+			Assert::IsFalse(off.engaged, L"the setting off: released");
+			const std::vector<std::string> ids = AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string(id)) != ids.end(), L"AllIds lists the entry");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence(id)).empty(), L"FallbackPlainText has a sentence for the entry");
+
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, on), L"engaging changes the heading");
+			Assert::IsFalse(Sync(registry, TemporalDetailNotWired(true)), L"the same state every frame changes nothing");
+			Assert::IsTrue(registry.Engaged(id), L"listed while the setting is on");
+			Assert::IsTrue(Sync(registry, off), L"switching the setting off releases it");
+			Assert::IsFalse(registry.Engaged(id), L"released");
+
+			FallbackStatus::Registry neverOn;
+			Assert::IsFalse(Sync(neverOn, off), L"negative control: off from the start changes nothing");
+			Assert::IsFalse(Sync(neverOn, TemporalDetailNotWired(false)), L"negative control: off every frame changes nothing");
+			Assert::IsFalse(neverOn.Engaged(id), L"negative control: off never lists the entry");
+		}
+
+		// SW-REPAIR TD-12 (b): the entry is synced at the existing per-frame fallback sync point of the VP-V host
+		// (segments\CoreSegments.inl, where the per-frame SyncFallback calls are, e.g. FallbackCatalog::RateAssumed; no Bill
+		// file), from the temporal_detail setting (VpvRendererFields::temporalDetail). RED at e25669215: no call site.
+		// Control: the same reader finds the existing RateAssumed sync in that file, so a miss is not a read failure.
+		TEST_METHOD(TemporalDetailNotWiredIsSyncedAtThePerFrameSyncPoint)
+		{
+			const std::string text = VpvSourceWithoutComments("segments\\CoreSegments.inl");
+			Assert::IsTrue(text.find("SyncFallback(FallbackCatalog::RateAssumed(") != std::string::npos,
+				L"control: the reader finds the existing per-frame RateAssumed sync in CoreSegments.inl");
+			const size_t call = text.find("FallbackCatalog::TemporalDetailNotWired(");
+			Assert::IsTrue(call != std::string::npos, L"CoreSegments.inl calls FallbackCatalog::TemporalDetailNotWired");
+			// Handed to SyncFallback directly (SyncFallback(FallbackCatalog::TemporalDetailNotWired(...))) or through a local
+			// decision synced in the next statements.
+			const size_t before = call >= 40 ? call - 40 : 0;
+			const bool direct = text.substr(before, call - before).find("SyncFallback(") != std::string::npos;
+			const bool next = text.substr(call, 300).find("SyncFallback(") != std::string::npos;
+			Assert::IsTrue(direct || next, L"the decision is handed to SyncFallback at the call site");
+			const size_t from = call >= 400 ? call - 400 : 0;
+			Assert::IsTrue(text.substr(from, 800).find("temporalDetail") != std::string::npos,
+				L"the decision is taken from the temporal_detail setting (temporalDetail)");
 		}
 	};
 }

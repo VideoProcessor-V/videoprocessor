@@ -37,10 +37,11 @@ namespace CameraModel
 
 		enum Kernel
 		{
-			kClear, kCand, kThr, kRowCount, kRowPrefix, kCompact, kResid, kMedian, kNormal, kSolve, kVerify, kFinal, kKernels
+			kClear, kCand, kThr, kRowCount, kRowPrefix, kCompact, kResid, kMedian, kNormal, kSolve, kVerify, kFinal, kPre, kKernels
 		};
 		const char* const kEntry[kKernels] = {
-			"CSClear", "CSCand", "CSThr", "CSRowCount", "CSRowPrefix", "CSCompact", "CSResid", "CSMedian", "CSNormal", "CSSolve", "CSVerify", "CSFinal"
+			"CSClear", "CSCand", "CSThr", "CSRowCount", "CSRowPrefix", "CSCompact", "CSResid", "CSMedian", "CSNormal", "CSSolve", "CSVerify", "CSFinal",
+			"CSPre"
 		};
 
 		// State slots (uint2 each), as the HLSL.
@@ -52,7 +53,7 @@ namespace CameraModel
 		{
 			uint32_t w, h, useMask, gridW;
 			uint32_t bicubic, nGeo, nPar, fade;
-			uint32_t target, minPixels, maxIter, unit;
+			uint32_t target, minPixels, maxIter, reserved;
 			uint32_t numGroups, candUntiled, pad1, pad2;
 			double s, invS;
 			double inv2S, k;
@@ -99,10 +100,12 @@ namespace CameraModel
 				b.done = true;
 				b.ok = true;
 				const std::string src = RefineHlslSource();
+				const std::string preSrc = kPreHlsl;   // the pre-filter pass: its own source (UAV registers of its own)
 				for (int e = 0; e < kKernels && b.ok; ++e)
 				{
 					ComPtr<ID3DBlob> err;
-					const HRESULT hr = D3DCompile(src.data(), src.size(), "PhotometricRefineGpu", nullptr, nullptr, kEntry[e], "cs_5_0",
+					const std::string& kernelSrc = e == kPre ? preSrc : src;
+					const HRESULT hr = D3DCompile(kernelSrc.data(), kernelSrc.size(), "PhotometricRefineGpu", nullptr, nullptr, kEntry[e], "cs_5_0",
 						D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b.blob[e], &err);
 					if (FAILED(hr))
 					{
@@ -296,6 +299,7 @@ namespace CameraModel
 			UINT count = 0, stride = 0;
 		};
 		Buf bin, hist, row, pts, res, part, state, ptGeom;   // u0..u7 (bin also t5 SRV)
+		Buf filtA, filtB;                                    // pre-filtered planes: u0 / u1 of CSPre, then t6 / t7
 		Buf colBx, rowBy, cell;                              // t2..t4
 		ComPtr<ID3D11Buffer> staging;
 		ComPtr<ID3D11Query> done;
@@ -374,6 +378,44 @@ namespace CameraModel
 			}
 			b.count = count;
 			b.stride = 2u;
+			return true;
+		}
+
+		// A float plane written by CSPre (UAV) and read by every later kernel (SRV).
+		bool EnsureFloatPlane(Buf& b, UINT count, std::string* why)
+		{
+			if (count == 0)
+				count = 1;
+			if (b.buf && b.count >= count && b.stride == 4u)
+				return true;
+			b.buf.Reset();
+			b.uav.Reset();
+			b.srv.Reset();
+			D3D11_BUFFER_DESC bd = {};
+			bd.ByteWidth = count * 4u;
+			bd.Usage = D3D11_USAGE_DEFAULT;
+			bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+			bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			bd.StructureByteStride = 4u;
+			D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+			ud.Format = DXGI_FORMAT_UNKNOWN;
+			ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+			ud.Buffer.NumElements = count;
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+			sd.Format = DXGI_FORMAT_UNKNOWN;
+			sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			sd.Buffer.NumElements = count;
+			if (FAILED(device->CreateBuffer(&bd, nullptr, &b.buf)) || FAILED(device->CreateUnorderedAccessView(b.buf.Get(), &ud, &b.uav))
+				|| FAILED(device->CreateShaderResourceView(b.buf.Get(), &sd, &b.srv)))
+			{
+				b.buf.Reset();
+				b.uav.Reset();
+				b.srv.Reset();
+				if (why) *why = "filtered plane creation failed";
+				return false;
+			}
+			b.count = count;
+			b.stride = 4u;
 			return true;
 		}
 
@@ -566,7 +608,9 @@ namespace CameraModel
 		im.fade = o.fadeTerms;
 
 		std::string e;
-		if (!im.EnsureTypedR16(im.bin, static_cast<UINT>(w) * static_cast<UINT>(h), &e) || !im.Ensure(im.row, static_cast<UINT>(h), 16, true, &e)
+		const UINT planeCount = static_cast<UINT>(w) * static_cast<UINT>(h);
+		if (!im.EnsureTypedR16(im.bin, planeCount, &e) || !im.EnsureFloatPlane(im.filtA, planeCount, &e) || !im.EnsureFloatPlane(im.filtB, planeCount, &e)
+			|| !im.Ensure(im.row, static_cast<UINT>(h), 16, true, &e)
 			|| !im.Ensure(im.pts, target, 4, true, &e) || !im.Ensure(im.res, target, 16, true, &e) || !im.Ensure(im.part, numGroups * 32u, 8, true, &e)
 			|| !im.Ensure(im.ptGeom, target, 40, true, &e)
 			|| !im.Ensure(im.colBx, static_cast<UINT>(w), 4, false, &e) || !im.Ensure(im.rowBy, static_cast<UINT>(h), 4, false, &e)
@@ -642,13 +686,12 @@ namespace CameraModel
 		cb.target = target;
 		cb.minPixels = minPixels;
 		cb.maxIter = maxIter;
-		cb.unit = luma.codeScale == 1.0 ? 1u : 0u;
 		cb.numGroups = numGroups;
 		cb.candUntiled = m_candTiled ? 0u : 1u;
 		cb.s = s;
 		cb.invS = 1.0 / s;
 		cb.inv2S = 1.0 / (2.0 * s);
-		cb.k = luma.codeScale;
+		cb.k = luma.codeScale / 16.0;   // the kernels read the pre-filtered planes: 16 x code (CSPre), power-of-two scale, exact
 		cb.cx = cx;
 		cb.cy = cy;
 		cb.L = L;
@@ -693,17 +736,24 @@ namespace CameraModel
 			im.timed = im.timingToken >= 0;
 		}
 		ID3D11Buffer* cbs[1] = { im.cb.Get() };
-		ID3D11ShaderResourceView* srvs[6] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr };
+		ID3D11ShaderResourceView* srvs[8] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
+			im.filtA.srv.Get(), im.filtB.srv.Get() };
 		ID3D11UnorderedAccessView* uavs[8] = { im.bin.uav.Get(), im.hist.uav.Get(), im.row.uav.Get(), im.pts.uav.Get(), im.res.uav.Get(),
 			im.part.uav.Get(), im.state.uav.Get(), im.ptGeom.uav.Get() };
-		ctx->CSSetConstantBuffers(0, 1, cbs);
-		ctx->CSSetShaderResources(0, 6, srvs);
-		ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
 		auto run = [&](Kernel k, UINT x, UINT y) {
 			ctx->CSSetShader(im.cs[k].Get(), nullptr, 0);
 			ctx->Dispatch(x, y, 1);
 			GpuAttribution::NoteExternal(kEntry[k], "photometric_refine");   // compute-once detector 3: raw D3D11 pass
 		};
+		// Pre-filter pass first: raw luma t0 / t1 -> filtered planes u0 / u1; then the kernels' own bindings (t6 / t7 read them).
+		ID3D11ShaderResourceView* rawSrvs[2] = { luma.from, luma.to };
+		ID3D11UnorderedAccessView* preUavs[2] = { im.filtA.uav.Get(), im.filtB.uav.Get() };
+		ctx->CSSetConstantBuffers(0, 1, cbs);
+		ctx->CSSetShaderResources(0, 2, rawSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 2, preUavs, nullptr);
+		run(kPre, static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16));
+		ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
+		ctx->CSSetShaderResources(0, 8, srvs);
 		run(kClear, 64, 1);
 		run(kCand, static_cast<UINT>((w + 63) / 64), static_cast<UINT>((h + 63) / 64));
 		run(kThr, 1, 1);
@@ -728,9 +778,9 @@ namespace CameraModel
 		run(kVerify, numGroups, 1);
 		run(kFinal, 1, 1);
 		ID3D11UnorderedAccessView* nullUav[8] = {};
-		ID3D11ShaderResourceView* nullSrv[6] = {};
+		ID3D11ShaderResourceView* nullSrv[8] = {};
 		ctx->CSSetUnorderedAccessViews(0, 8, nullUav, nullptr);
-		ctx->CSSetShaderResources(0, 6, nullSrv);
+		ctx->CSSetShaderResources(0, 8, nullSrv);
 		ctx->CSSetShader(nullptr, nullptr, 0);
 		if (im.timed)
 			im.gpuTimers.End(im.timingToken);

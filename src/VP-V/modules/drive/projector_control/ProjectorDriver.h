@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include "LedClock.h"
@@ -175,8 +177,21 @@ namespace LedDrive
 	// the experimental custom dim is configured).
 	// alwaysSetContrast: send CNTR 50 even when the projector reports 50, as
 	// the script did at its start (mode: script, step 7b).
+	// preVpLight (optional, SCO-D-6): receives the light the projector reported
+	// before VP changed it (-1 when it could not report one).
 	std::string BringToKnownState(IProjectorDriver& driver, int ledCeiling, bool resetDimMode = false,
-		bool alwaysSetContrast = false);
+		bool alwaysSetContrast = false, int* preVpLight = nullptr);
+
+	// SCO-D-6 (OQ-3): the level every exit/idle/disable restore returns the LED to.
+	// The pre-VP light when the projector reported it at takeover; else the
+	// ceiling, with a status line saying so.
+	struct RestoreChoice
+	{
+		int level;
+		bool preVpKnown;
+		std::string status;
+	};
+	RestoreChoice ChooseRestoreLevel(int preVpLight, int ledCeiling);
 
 	// Clean exit, disable or switch to log_only: light back to the ceiling.
 	// restoreContrast: CNTR back to 50 as well, after the light (mode: script

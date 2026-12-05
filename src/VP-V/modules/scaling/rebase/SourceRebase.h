@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <libplacebo/renderer.h>
@@ -84,6 +86,9 @@ namespace SourceRebase
 		void SetKernel(int candidate) { kernel = candidate; }
 		int Kernel() const { return kernel; }
 		bool KernelUsed() const { return kernelUsed; }
+		// The gpu that created the current GPU objects (SCO-S-3); nullptr when none. An Apply on a different non-null gpu
+		// forgets the stale handles first (never destroying through the old device).
+		pl_gpu OwnerGpu() const { return ownerGpu; }
 		const std::string& LastError() const { return error; }
 		// C19: the last float fallback taken for a plane whose format is not renderable
 		// (empty: none); the renderer logs it once per change.
@@ -100,6 +105,7 @@ namespace SourceRebase
 
 	private:
 		static constexpr int kSlots = 3;
+		pl_gpu ownerGpu = nullptr;
 		pl_tex textures[kSlots][1] = {};   // plane-0 output for the 2:1 kernel-matched inverse path
 		pl_tex inverseTemp[kSlots] = {};   // the first (horizontal) inverse pass
 		ScalerPass::Module scalerPasses[PL_MAX_PLANES];

@@ -9,8 +9,12 @@
 //            temporal restore of CoreSegments.inl) gives deband_params == nullptr on a VP frame with deband_strength auto,
 //            keeps libplacebo's deband for deband_strength default, and hands &yieldedDebandParams to temporal frames.
 //            Negative control: the same harness without the producer (the c9a7edae8 host) keeps libplacebo's deband.
-//            Wiring: the real host sources call the producer from both seams (template + ApplyVpvSettingsToImpl); the
-//            same checker on the sources with the producer call removed must fail (the test is not vacuous: DB-9).
+//            Seams (X4 A-6, behavioural; replaces a source-text check of LvrHostAccess.inl): a settings apply decides the
+//            yield before the deband-params block and the yielded grain policy (deband_grain off survives a yield), an
+//            un-yield restores Bill's snapshot, and (P3-GATES ruling 12:40) an Original ImplState never captures and leaves
+//            Bill's deband alone while a switch back to VP-V (a new ImplState) yields with the projection made on Original.
+//            Negative controls: the reversed order and the f43425923 host (capture under Original, restore without a
+//            yield) fail the same checks.
 //   DB-3     CoreSegments.inl feeds PlanDeband / VpDeband with LastApplyFailed(), never the lifetime Failures() counter.
 //   DB-4     the host's product.debander (and .extra) status takes VpDebander::Module::ProductFallbackReason().
 // Production code under test does not exist at c9a7edae8: this file is RED there by construction (it does not compile).
@@ -19,6 +23,7 @@
 
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/colour/VpvRenderParameters.h>
 
 #include <libplacebo/renderer.h>
 
@@ -26,7 +31,6 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -65,8 +69,9 @@ namespace DebandYieldTestsNs
 
 	// The ImplState fields DB-1 touches, driven in the host's order:
 	//   Bill's projection (renderParams.deband_params = &Bill's params, or null) ->
-	//   the LvrHostThunk.inl template: Capture FIRST (also under Original), then the yield refresh (non-Original only) ->
-	//   ApplyVpvSettingsToImpl: the refresh after UpdatePipelineSlots (Original too: it restores Bill's projection) ->
+	//   the LvrHostThunk.inl template: the Original return FIRST, then Capture and the yield refresh (P3-GATES change 1) ->
+	//   ApplyVpvSettingsToImpl: the refresh after UpdatePipelineSlots (Original too, but on Original it only undoes a
+	//   VP-V yield: ImplState::RefreshDebandYield returns on originalPathway && !debandYieldedToVp, ruling 12:40) ->
 	//   per frame (CoreSegments.inl): PlanDeband, then libplacebo's deband back on temporal frames / after a VP failure.
 	struct HostModel
 	{
@@ -77,6 +82,7 @@ namespace DebandYieldTestsNs
 		bool debandYieldedToVp = false;
 		bool yieldedDebandOn = false;
 		DY::BillDebandSnapshot billDeband{};
+		bool billDebandCaptured = false;   // ImplState::billDebandCaptured: RefreshDebandYield returns until a capture
 		std::string strength = "auto";
 		bool isAuto = true;
 		bool billOn = true;
@@ -85,20 +91,79 @@ namespace DebandYieldTestsNs
 		bool grainGuard = true;
 		bool original = false;
 		bool producerWired = true;   // false = the c9a7edae8 host: nothing produces the yield (DB-1)
+		// VP-V's deband grain (ImplState::billDebandGrain / hasBillDebandGrain, vpvSettings.debandGrain).
+		bool debandGrain = true;
+		float billDebandGrain = 0.0f;
+		bool hasBillDebandGrain = false;
+		// Negative-control switches (A-6): the wrong orders the seam tests must reject.
+		bool f43425923Host = false;   // the pre-P3-GATES host: capture before the Original return, restore without a yield
+		bool refreshAfterBlock = false;      // ApplyVpvSettingsToImpl's yield refresh moved after the deband block
 
+		// The LvrHostThunk.inl template, then VpvHostAccess::ApplyRenderParameters (LvrHostAccess.inl).
 		void BillReprojects()
 		{
 			renderParams.deband_params = billOn ? &billParams : nullptr;
 			if (!producerWired)
 				return;
-			billDeband = DY::Capture(strength, isAuto, renderParams);
+			if (f43425923Host)
+				Capture();
+			if (original)
+				return;
+			if (!f43425923Host)
+				Capture();
+			Refresh();
+			billDebandGrain = billDeband.on ? billDeband.params.grain : 0.0f;
+			hasBillDebandGrain = billDeband.on;
+			Vpv::RenderParameters::Overrides ov{};
+			ov.active = true;
+			ov.debandGrain = debandGrain;
+			std::string error;
+			Assert::IsTrue(Vpv::RenderParameters::ApplyPostBuild("none", ov, renderParams, debandParams, error), Wide(error).c_str());
+			YieldedGrainPolicy();
+		}
+		// The deband part of ApplyVpvSettingsToImpl (LvrHostAccess.inl): the refresh after UpdatePipelineSlots, then, off the
+		// Original pathway, the deband-params grain block and ImplState::ApplyYieldedDebandGrainPolicy.
+		void SettingsApply()
+		{
+			if (!refreshAfterBlock)
+				Refresh();
 			if (!original)
+			{
+				DebandBlock();
+				YieldedGrainPolicy();
+			}
+			if (refreshAfterBlock)
 				Refresh();
 		}
+		void DebandBlock()
+		{
+			if (!renderParams.deband_params)
+				return;
+			if (renderParams.deband_params != &debandParams)
+				debandParams = *renderParams.deband_params;
+			if (!debandGrain)
+				debandParams.grain = 0.0f;
+			else if (hasBillDebandGrain)
+				debandParams.grain = billDebandGrain;
+			renderParams.deband_params = &debandParams;
+		}
+		void YieldedGrainPolicy()
+		{
+			if (yieldedDebandOn && hasBillDebandGrain)
+				yieldedDebandParams.grain = debandGrain ? billDebandGrain : 0.0f;
+		}
+		void Capture()
+		{
+			billDeband = DY::Capture(strength, isAuto, renderParams);
+			billDebandCaptured = true;
+		}
+		// ImplState::RefreshDebandYield (LvrHostAccess.inl).
 		void Refresh()
 		{
-			if (!producerWired)
+			if (!producerWired || !billDebandCaptured)
 				return;
+			if (original && !debandYieldedToVp && !f43425923Host)
+				return;   // ruling 12:40: on Original VP-V touches Bill's deband only to undo its own yield
 			const bool yield = DY::Decide(billDeband, exclusive, debandVp, grainGuard, original);
 			DY::Apply(yield, billDeband, renderParams, debandParams, debandYieldedToVp, yieldedDebandOn, yieldedDebandParams);
 		}
@@ -199,192 +264,6 @@ namespace DebandYieldTestsNs
 			p = code.find(name, p + 1);
 		}
 		return at;
-	}
-
-	// The function (not a lambda, not a control block) whose body encloses `pos`: its unqualified name, "" at file scope.
-	std::string EnclosingFunction(const std::string& code, size_t pos)
-	{
-		size_t from = pos;
-		while (true)
-		{
-			int depth = 0;
-			size_t k = from;
-			bool found = false;
-			while (k > 0)
-			{
-				--k;
-				if (code[k] == '}')
-					++depth;
-				else if (code[k] == '{' && depth-- == 0)
-				{
-					found = true;
-					break;
-				}
-			}
-			if (!found)
-				return std::string();
-			from = k;
-			size_t e = k == 0 ? std::string::npos : code.find_last_not_of(" \t\r\n", k - 1);
-			if (e != std::string::npos && e >= 4 && code.compare(e - 4, 5, "const") == 0)
-				e = code.find_last_not_of(" \t\r\n", e - 5);
-			if (e == std::string::npos || code[e] != ')')
-				continue;
-			int pd = 0;
-			size_t open = e;
-			for (size_t j = e + 1; j-- > 0;)
-			{
-				if (code[j] == ')')
-					++pd;
-				else if (code[j] == '(' && --pd == 0)
-				{
-					open = j;
-					break;
-				}
-			}
-			const size_t ie = open == 0 ? std::string::npos : code.find_last_not_of(" \t\r\n", open - 1);
-			if (ie == std::string::npos || !IsIdent(code[ie]))
-				continue;   // a lambda's (...) after ']' or a cast
-			size_t ib = ie;
-			while (ib > 0 && IsIdent(code[ib - 1]))
-				--ib;
-			const std::string name = code.substr(ib, ie - ib + 1);
-			static const std::set<std::string> kControl = { "if", "for", "while", "switch", "catch", "return", "sizeof" };
-			if (kControl.count(name) != 0)
-				continue;
-			return name;
-		}
-	}
-
-	// Every function that reaches a call of `target` through at most `depth` levels of calls, over all `codes`.
-	std::set<std::string> Reachers(const std::vector<std::string>& codes, const std::string& target, int depth)
-	{
-		std::set<std::string> all;
-		std::set<std::string> frontier = { target };
-		for (int d = 0; d < depth && !frontier.empty(); ++d)
-		{
-			std::set<std::string> next;
-			for (const std::string& code : codes)
-				for (const std::string& f : frontier)
-					for (size_t at : CallsOf(code, f))
-					{
-						const std::string name = EnclosingFunction(code, at);
-						if (!name.empty() && all.count(name) == 0)
-							next.insert(name);
-					}
-			for (const std::string& n : next)
-				all.insert(n);
-			frontier = next;
-		}
-		return all;
-	}
-
-	// The first position in code[from, to) of a call that reaches `target` (directly or through a reacher); npos = none.
-	size_t FirstReachingCall(const std::string& code, size_t from, size_t to, const std::string& target,
-		const std::set<std::string>& reachers)
-	{
-		size_t best = std::string::npos;
-		std::vector<std::string> names(reachers.begin(), reachers.end());
-		names.push_back(target);
-		for (const std::string& n : names)
-			for (size_t at : CallsOf(code, n))
-				if (at >= from && at < to && at < best)
-					best = at;
-		return best;
-	}
-
-	struct BodySpan
-	{
-		size_t open = std::string::npos, close = std::string::npos;
-		bool Valid() const { return open != std::string::npos && close != std::string::npos; }
-	};
-
-	// The body of the definition whose header contains `header` and whose parameter list contains `paramHint` ("" = any).
-	BodySpan BodyOf(const std::string& code, const std::string& header, const std::string& paramHint)
-	{
-		size_t p = code.find(header);
-		while (p != std::string::npos)
-		{
-			const size_t paren = code.find('(', p + header.size() - 1);
-			const size_t pclose = paren == std::string::npos ? std::string::npos : MatchClose(code, paren);
-			if (pclose != std::string::npos)
-			{
-				const std::string params = code.substr(paren, pclose - paren);
-				const size_t next = code.find_first_not_of(" \t\r\n", pclose + 1);
-				const bool definition = next != std::string::npos && code[next] == '{';
-				if (definition && (paramHint.empty() || params.find(paramHint) != std::string::npos))
-				{
-					BodySpan b;
-					b.open = next;
-					b.close = MatchClose(code, next);
-					return b;
-				}
-			}
-			p = code.find(header, p + 1);
-		}
-		return BodySpan();
-	}
-
-	struct WiringReport
-	{
-		bool templateCapturesFirst = false;
-		bool templateReachesProducer = false;
-		bool settingsReachProducer = false;
-		bool settingsOrderKept = false;
-		std::string detail;
-	};
-
-	// R-DB1-c wiring: the template snapshot precedes its first return (the Original early return), the template and
-	// ApplyVpvSettingsToImpl (after UpdatePipelineSlots, before the existing grain policy) reach DebandYield::Apply.
-	WiringReport CheckWiring(const std::string& thunkRaw, const std::string& accessRaw, const std::vector<std::string>& extraRaw)
-	{
-		WiringReport r;
-		const std::string kProducer = "DebandYield::Apply";
-		const std::string thunk = CodeOnly(thunkRaw);
-		const std::string access = CodeOnly(accessRaw);
-		std::vector<std::string> codes = { thunk, access };
-		for (const std::string& e : extraRaw)
-			codes.push_back(CodeOnly(e));
-		const std::set<std::string> reachers = Reachers(codes, kProducer, 4);
-
-		const BodySpan t = BodyOf(thunk, "VpvHostAccess::ApplyRenderParameters(", "HostImpl&");
-		if (!t.Valid())
-			r.detail += "template ApplyRenderParameters(HostImpl&, const SettingsT&) not found; ";
-		else
-		{
-			const std::string body = thunk.substr(t.open, t.close - t.open);
-			const size_t ret = body.find("return");
-			const size_t cap = body.find(".debandStrength");
-			r.templateCapturesFirst = cap != std::string::npos && (ret == std::string::npos || cap < ret);
-			r.templateReachesProducer = FirstReachingCall(body, 0, body.size(), kProducer, reachers) != std::string::npos;
-		}
-		const BodySpan s = BodyOf(access, "ApplyVpvSettingsToImpl(", "ImplState&");
-		if (!s.Valid())
-			r.detail += "ApplyVpvSettingsToImpl body not found; ";
-		else
-		{
-			const std::string body = access.substr(s.open, s.close - s.open);
-			const size_t slots = body.find("UpdatePipelineSlots(");
-			const size_t from = slots == std::string::npos ? 0 : slots;
-			const size_t call = FirstReachingCall(body, from, body.size(), kProducer, reachers);
-			r.settingsReachProducer = slots != std::string::npos && call != std::string::npos;
-			const size_t policy = body.find("yieldedDebandParams.grain");
-			r.settingsOrderKept = r.settingsReachProducer && (policy == std::string::npos || call < policy);
-		}
-		r.detail += "reachers:";
-		for (const std::string& n : reachers)
-			r.detail += " " + n;
-		return r;
-	}
-
-	std::string Without(std::string text, const std::string& what, const std::string& with)
-	{
-		size_t p = text.find(what);
-		while (p != std::string::npos)
-		{
-			text.replace(p, what.size(), with);
-			p = text.find(what, p + with.size());
-		}
-		return text;
 	}
 
 	// The argument list (between the parentheses) of every call of `name` in `code`.
@@ -688,31 +567,111 @@ namespace DebandYieldTestsNs
 			Assert::IsFalse(c9a7.debandYieldedToVp, L"control: nothing sets debandYieldedToVp");
 		}
 
-		TEST_METHOD(HostCallsTheYieldProducerFromTheTemplateAndTheSettingsSeam)
+		// X4 A-6 (replaces the source-text check of ApplyVpvSettingsToImpl; that check was new in this train, not in c9a7edae8).
+		// A live settings apply with deband_grain off: turning the yield on leaves deband_params null and the yielded copy
+		// with grain 0 (the grain policy runs AFTER the yield decision); turning it off restores Bill's snapshot into the
+		// active copy and the deband block then grades its grain (0); deband_grain back on gives Bill's params bit-exact.
+		// Negative control: the same checks on the reversed order (refresh after the block) must fail.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SettingsApplyDecidesTheYieldBeforeTheDebandBlockAndUnyieldRestoresBillsParams)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SettingsApplyDecidesTheYieldBeforeTheDebandBlockAndUnyieldRestoresBillsParams)
 		{
-			// R-DB1-c wiring on the real host sources; the negative control is the same checker with the producer call removed.
-			const std::string thunk = ReadSource("src\\VP-V\\host\\LvrHostThunk.inl");
-			const std::string access = ReadSource("src\\VP-V\\host\\LvrHostAccess.inl");
-			const std::vector<std::string> extra = { ReadSource("src\\VP-V\\host\\VpvHostImpl.cpp"),
-				ReadSource("src\\VP-V\\host\\VpvHostState.h"), ReadSource("src\\VP-V\\segments\\CoreSegments.inl") };
-			Assert::IsFalse(thunk.empty() || access.empty(), L"host sources found");
-			const WiringReport r = CheckWiring(thunk, access, extra);
-			Logger::WriteMessage(r.detail.c_str());
-			Assert::IsTrue(r.templateCapturesFirst, Wide("template: the snapshot (settings.debandStrength) precedes the Original return; "
-				+ r.detail).c_str());
-			Assert::IsTrue(r.templateReachesProducer, Wide("template: reaches DebandYield::Apply; " + r.detail).c_str());
-			Assert::IsTrue(r.settingsReachProducer, Wide("ApplyVpvSettingsToImpl: reaches DebandYield::Apply after UpdatePipelineSlots; "
-				+ r.detail).c_str());
-			Assert::IsTrue(r.settingsOrderKept, Wide("ApplyVpvSettingsToImpl: the yield refresh precedes the grain policy; "
-				+ r.detail).c_str());
+			pl_deband_params billNoGrain = BillParams();
+			billNoGrain.grain = 0.0f;
+			auto check = [&](bool refreshAfterBlock, std::string& why) {
+				HostModel host;
+				host.refreshAfterBlock = refreshAfterBlock;
+				host.debandVp = "off";
+				host.debandGrain = false;
+				host.BillReprojects();
+				if (host.debandYieldedToVp || !host.renderParams.deband_params || !SameDeband(*host.renderParams.deband_params, billNoGrain))
+					why += "precondition: deband_vp off + deband_grain off runs Bill's params with grain 0; ";
+				host.debandVp = "on";
+				const pl_deband_params activeBefore = host.debandParams;
+				host.SettingsApply();
+				if (host.renderParams.deband_params != nullptr || !host.debandYieldedToVp)
+					why += "yield: deband_params is not null after the settings apply; ";
+				if (!SameDeband(host.debandParams, activeBefore))
+					why += "yield: the deband block edited the active copy of a yielded deband; ";
+				if (!SameDeband(host.yieldedDebandParams, billNoGrain))
+					why += "yield: the yielded copy lost deband_grain off (grain policy before the yield decision); ";
+				const pl_deband_params* temporal = host.FrameDeband(true, false);
+				if (!temporal || temporal->grain != 0.0f)
+					why += "yield: a temporal frame runs Bill's grain with deband_grain off; ";
+				host.debandVp = "off";
+				host.SettingsApply();
+				if (host.debandYieldedToVp || host.renderParams.deband_params != &host.debandParams)
+					why += "un-yield: deband_params does not point at the active copy; ";
+				else if (!SameDeband(*host.renderParams.deband_params, billNoGrain))
+					why += "un-yield: not Bill's snapshot graded by deband_grain off; ";
+				host.debandGrain = true;
+				host.SettingsApply();
+				if (!host.renderParams.deband_params || !SameDeband(*host.renderParams.deband_params, BillParams()))
+					why += "un-yield + deband_grain on: not Bill's params bit-exact; ";
+				return why.empty();
+			};
+			std::string why;
+			Assert::IsTrue(check(false, why), Wide(why).c_str());
+			std::string controlWhy;
+			Assert::IsFalse(check(true, controlWhy), L"negative control: the refresh after the deband block must fail the checks");
+			Assert::IsTrue(controlWhy.find("lost deband_grain off") != std::string::npos, Wide(controlWhy).c_str());
+			Assert::IsFalse(SameDeband(billNoGrain, BillParams()), L"negative control: grain 0 differs from Bill's grain");
+		}
 
-			std::vector<std::string> extraRemoved;
-			for (const std::string& e : extra)
-				extraRemoved.push_back(Without(e, "DebandYield::Apply(", "DebandYield::ApplyRemoved("));
-			const WiringReport removed = CheckWiring(Without(thunk, "DebandYield::Apply(", "DebandYield::ApplyRemoved("),
-				Without(access, "DebandYield::Apply(", "DebandYield::ApplyRemoved("), extraRemoved);
-			Assert::IsFalse(removed.templateReachesProducer || removed.settingsReachProducer,
-				Wide("negative control: with the producer call removed the wiring check must fail; " + removed.detail).c_str());
+		// X4 A-6, the template seam, as P3-GATES ruling 12:40 (p3-gates-spec.md) leaves it. A VP-V <-> Original switch is
+		// ApplyPolicy::RestartRenderer (a new Impl, so a new ImplState; VirtualHdmiExhaustiveSoakTests A-6 notes), modelled
+		// here as a fresh HostModel per pathway with Bill's own params carried over. An Original ImplState never captures and
+		// never touches Bill's deband (his projection stays his own pointer); the VP-V ImplState after the switch back
+		// yields with the projection Bill made while on Original. Negative control: the f43425923 host (capture before the
+		// Original return, a settings apply restoring from the snapshot without a yield) repoints Bill's deband on Original.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SwitchBackFromOriginalYieldsWithTheSnapshotTakenUnderOriginal)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SwitchBackFromOriginalYieldsWithTheSnapshotTakenUnderOriginal)
+		{
+			// Bill's projection while on Original: other non-grain fields (the grain is the same, so only the snapshot can differ).
+			pl_deband_params reprojected = BillParams();
+			reprojected.threshold = 3.5f;
+			reprojected.radius = 9.25f;
+			auto check = [&](bool f43425923Host, std::string& why) {
+				HostModel host;
+				host.f43425923Host = f43425923Host;
+				host.BillReprojects();
+				if (!host.debandYieldedToVp || !SameDeband(host.yieldedDebandParams, BillParams()))
+					why += "precondition: VP-V yields with Bill's first projection; ";
+				HostModel orig;   // the switch to Original: a new ImplState, Bill's params unchanged
+				orig.f43425923Host = f43425923Host;
+				orig.original = true;
+				orig.BillReprojects();
+				orig.SettingsApply();
+				if (orig.debandYieldedToVp || orig.renderParams.deband_params != &orig.billParams)
+					why += "Original: Bill's own projection is not left alone after a settings apply; ";
+				if (orig.billDebandCaptured != f43425923Host)
+					why += "Original: the capture state is not the host's; ";
+				orig.billParams = reprojected;
+				orig.BillReprojects();
+				orig.SettingsApply();
+				if (orig.renderParams.deband_params != &orig.billParams || !SameDeband(*orig.renderParams.deband_params, reprojected))
+					why += "Original: Bill's re-projection is not left alone; ";
+				HostModel back;   // the switch back to VP-V: a new ImplState, Bill's params as re-projected on Original
+				back.f43425923Host = f43425923Host;
+				back.billParams = orig.billParams;
+				back.BillReprojects();
+				back.SettingsApply();
+				if (back.renderParams.deband_params != nullptr || !back.debandYieldedToVp)
+					why += "back to VP-V: no yield; ";
+				const pl_deband_params* temporal = back.FrameDeband(true, false);
+				if (!temporal || !SameDeband(*temporal, reprojected))
+					why += "back to VP-V: temporal frames do not get the projection made on Original (stale snapshot); ";
+				return why.empty();
+			};
+			std::string why;
+			Assert::IsTrue(check(false, why), Wide(why).c_str());
+			std::string controlWhy;
+			Assert::IsFalse(check(true, controlWhy), L"negative control: the f43425923 host must fail the checks");
+			Assert::IsTrue(controlWhy.find("not left alone after a settings apply") != std::string::npos, Wide(controlWhy).c_str());
+			Assert::IsFalse(SameDeband(reprojected, BillParams()), L"negative control: the two projections differ");
 		}
 
 		TEST_METHOD(HostFeedsPlanDebandWithLastApplyFailedNotTheLifetimeCounter)

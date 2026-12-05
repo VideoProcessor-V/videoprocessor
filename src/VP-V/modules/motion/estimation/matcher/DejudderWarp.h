@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <libplacebo/gpu.h>
@@ -827,13 +829,41 @@ namespace Dejudder
 		bool OpticalFlowSearch(pl_tex outForward, pl_tex outBackward, VpMotion::P2PairRecord* outPairRecord = nullptr);
 		// The pair's trust weights (cost, the engine's own consistency) into ofWeight per
 		// block (ofWeighted); none when switched off, missing or not uploadable.
-		bool UploadEngineWeights(const MotionAhead::Flow& flow);
+		// The destination of one pair stream's conversion (P-NVOF-SPLIT): its flow textures, trust weights and state. The shared stream's
+		// are ofFlow / ofFlowTex / ofWeight / ..., the camera stream's cam*; OpticalFlowBlocks is the one conversion both run.
+		struct OfTargets
+		{
+			CComPtr<ID3D11Texture2D>* flow;
+			pl_tex* flowTex;
+			int *w, *h;
+			pl_tex* weight;
+			std::vector<float> *weights, *fbWeights;
+			bool* weighted;
+			bool shared;
+		};
+		bool UploadEngineWeights(const MotionAhead::Flow& flow, const OfTargets& t);
+		bool OpticalFlowBlocks(const MotionAhead::Flow& ahead, pl_tex outForward, pl_tex outBackward, const OfTargets& t);
+		bool FlowFitsPair(const MotionAhead::Flow* ahead) const;
+		bool CameraSeedSearch();   // the camera stream's pair into camSearch (the bridge's camera seed)
+		void ReleaseCameraSeed();  // free the camera seed's textures and withdraw their VRAM declaration
+		bool camSeedWanted = false;
 		bool opticalFlowFailed = false;   // logged once; the searches from then on
 		// The pair computed ahead (P2) lands in these D3D11 textures (the flow, written by the CPU), shared with libplacebo.
 		// SK-MV: no engine here and so no input / cost textures and no engine session (doc 83 MV2).
 		CComPtr<ID3D11Texture2D> ofFlow[2];
 		pl_tex ofFlowTex[2] = { nullptr, nullptr };
 		int ofW = 0, ofH = 0;
+		// P-NVOF-SPLIT: the camera stream's conversion targets and seed (made on first use; nothing while the camera is off).
+		CComPtr<ID3D11Texture2D> camFlow[2];
+		pl_tex camFlowTex[2] = { nullptr, nullptr };
+		int camW = 0, camH = 0;
+		pl_tex camWeight = nullptr;
+		std::vector<float> camWeights, camFbWeights;
+		bool camWeighted = false;
+		pl_tex camSearch[2] = { nullptr, nullptr };   // the camera pair's block vectors (rgba = vx, vy, SAD, weight), as ofSearch
+		bool camSeedFed = false;                       // the last Estimate made a camera seed
+		std::string camSeedError;                      // why the camera seed could not be made (never the shared searches' error)
+		std::shared_ptr<const MotionAhead::Flow> externalCameraFlow;
 		// This estimate found no pair computed ahead (P2) and ran the block searches (the P2m path): not a failure, a state the host shows.
 		bool noPairAhead = false;
 		bool searchSeedUsed = false;     // the last Estimate started D1 from the gap seed
@@ -887,6 +917,13 @@ namespace Dejudder
 		// producer (null = none). Used when it matches the half size; then no engine
 		// work happens at render time. Cleared by each Estimate.
 		void SetExternalFlow(std::shared_ptr<const MotionAhead::Flow> flow) { externalFlow = std::move(flow); }
+		// P-NVOF-SPLIT (owner decision 2026-12-05): the same pair's camera-stream flow (null = none / camera off). Estimate converts it
+		// into the camera seed (LastCameraSeed) by the same law as the shared seed; for that Estimate only.
+		void SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow> flow) { externalCameraFlow = std::move(flow); }
+		// The camera fit consumes pairs (set each Estimate by the engine). Off: the next Estimate frees the camera seed's textures and
+		// withdraws their VRAM declaration (not only the destructor); on: they are made on the first camera pair as before.
+		void SetCameraSeedWanted(bool wanted) { camSeedWanted = wanted; }
+		const std::string& CameraSeedError() const { return camSeedError.empty() && inner ? inner->CameraSeedError() : camSeedError; }
 		// L-B4 (BBP-B B3): the shared luma pyramid read seam (null = the matcher builds its own, as before). The engine sets it;
 		// Estimate reads the levels it needs from the product, and on a product that is not served builds its own pyramid through
 		// the owner's law function (P1Gpu::BuildPyramidInto) and shows it: PyramidFallbackWhy() non-empty = engage the row
@@ -956,10 +993,13 @@ namespace Dejudder
 			float consistencyPx = 0.0f;      // the searching instance's forward/backward agreement, in seed px
 			bool skipped = false;            // false return: the pair was skipped (camera guidance: a cut / flash)
 		};
-		bool LastSeed(SeedState& out) const
+		bool LastSeed(SeedState& out) const { return LastSeedOf(out, false); }
+		// P-NVOF-SPLIT: the camera stream's seed of the last Estimate, same layout and trust rule (false: none made).
+		bool LastCameraSeed(SeedState& out) const { return LastSeedOf(out, true); }
+		bool LastSeedOf(SeedState& out, bool camera) const
 		{
 			out = SeedState();
-			if (!LastSeedOfSearch(out))
+			if (!LastSeedOfSearch(out, camera))
 				return false;
 			// The SAD limit of the instance that makes the field (the outer; a lowRes inner copies its settings).
 			const float taperSad = settings.taperSad > 0.0f ? settings.taperSad : 2.0f * settings.matchTolerance;
@@ -976,24 +1016,25 @@ namespace Dejudder
 				w->seedFed = on;
 		}
 	private:
-		bool LastSeedOfSearch(SeedState& out) const
+		bool LastSeedOfSearch(SeedState& out, bool camera) const
 		{
 			if (HalvesForSearch())
 			{
-				if (!inner || !inner->LastSeedOfSearch(out))
+				if (!inner || !inner->LastSeedOfSearch(out, camera))
 					return false;
 				++out.halvings;
 				return true;
 			}
-			if (!seedFed || !ofSearch[0] || !ofSearch[1])
+			pl_tex const* search = camera ? camSearch : ofSearch;
+			if (!(camera ? camSeedFed : seedFed) || !search[0] || !search[1])
 			{
-				out.skipped = seedSkipped;
+				out.skipped = !camera && seedSkipped;
 				return false;
 			}
-			out.fwd = ofSearch[0];
-			out.bwd = ofSearch[1];
-			out.gridW = ofSearch[0]->params.w;
-			out.gridH = ofSearch[0]->params.h;
+			out.fwd = search[0];
+			out.bwd = search[1];
+			out.gridW = search[0]->params.w;
+			out.gridH = search[0]->params.h;
 			out.consistencyPx = ConsistencyPixels();
 			return true;
 		}

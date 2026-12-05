@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "ProjectorDriver.h"
 #include "BarcoAsciiDriver.h"
@@ -124,13 +126,14 @@ namespace LedDrive
 	}
 
 	std::string BringToKnownState(IProjectorDriver& driver, int ledCeiling, bool resetDimMode,
-		bool alwaysSetContrast)
+		bool alwaysSetContrast, int* preVpLight)
 	{
 		if (resetDimMode)
 			DebugLog::Log("Dynamic Drive: LED dim mode set to standard%s",
 				driver.SendNow("LDMM", 0, 0) ? "" : " (not confirmed)");
 		const LightRange range = driver.QueryLightRange();
 		const ProjectorState found = driver.ReadState();
+		if (preVpLight) *preVpLight = found.lightKnown ? found.light : -1;
 		std::ostringstream summary;
 		summary << "projector found: light="
 			<< (found.lightKnown ? std::to_string(found.light) : std::string("unknown"))
@@ -149,6 +152,12 @@ namespace LedDrive
 		}
 		DebugLog::Log("Dynamic Drive: %s", summary.str().c_str());
 		return summary.str();
+	}
+
+	RestoreChoice ChooseRestoreLevel(int preVpLight, int ledCeiling)
+	{
+		if (preVpLight >= 0) return { preVpLight, true, std::string() };
+		return { ledCeiling, false, "restored to led_ceiling (pre-VP level unknown)" };
 	}
 
 	bool RestoreFullLight(IProjectorDriver& driver, int ledCeiling, bool resetDimMode, bool restoreContrast,

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // Built without the precompiled header: keep windows.h from defining min/max.
 #ifndef NOMINMAX
 #define NOMINMAX

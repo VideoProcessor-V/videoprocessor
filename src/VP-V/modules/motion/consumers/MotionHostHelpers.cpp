@@ -63,6 +63,7 @@ namespace Vpv
 			want(C::EntranceSegment, h.entranceOnce);
 			want(C::SourceMonitorPan, h.activeSettings.sourceResolution == "auto");
 			want(C::MotionIntent, h.motionIntentActive);
+			want(C::TemporalDetail, h.temporalDetailActive);
 			return in;
 		}
 
@@ -286,7 +287,7 @@ namespace Vpv
 			{
 				const double minConfidence = CameraModel::PolicyFor(CameraModel::Consumer::DejudderWarp).floor;
 				CameraModel::CameraMotion rec;
-				if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec) &&
+				if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec, /*withBlocks=*/false) &&
 					rec.valid && CameraModel::ReasonUsable(rec.reason) &&
 					std::isfinite(rec.confidence) && rec.confidence >= minConfidence &&
 					((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
@@ -585,6 +586,9 @@ namespace Vpv
 			const std::string producerSegment = h.vectorEngine.ProducerStatusSegment();
 			if (!producerSegment.empty())
 				text += (text.empty() ? std::string() : std::string("; ")) + producerSegment;
+			const std::string p3AheadLine = h.vectorEngine.P3AheadStatusLine();   // CFA-3B: the post-present slot's P3, never log-only
+			if (!p3AheadLine.empty())
+				text += (text.empty() ? std::string() : std::string("; ")) + p3AheadLine;
 			return text;
 		}
 	}

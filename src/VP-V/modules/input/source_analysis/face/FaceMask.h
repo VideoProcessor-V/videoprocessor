@@ -15,7 +15,7 @@
 // Products.h AppendFaceMaskProduct declares exactly this size rule (fixedBytes = kFixedBytes; terms shift 4 x 1 B, shift 2 x 1 B).
 //
 // Absence is never silent: a frame with no product says why (Absence below; FaceMaskFill.h turns it into the Fallbacks line
-// "Faces: not detected (<reason>)", the Ctrl+I / Config status line, and the reader's own "without face protection" note).
+// "Faces: not detected (<reason>)", the `skeleton status` / Ctrl+Alt+D / Config status line, and the reader's own "without face protection" note).
 // A frame where the detector RAN and found nothing is NOT an absence: it is a valid product with zero cells (flag kDetectorRan).
 
 #include <VP-V/core/LaneInterfaces.h>

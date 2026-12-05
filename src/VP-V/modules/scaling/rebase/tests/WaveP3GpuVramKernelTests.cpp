@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1262,11 +1263,104 @@ namespace WaveP3GpuVramKernelTestsNs
 				}
 				const double rmsRebase = std::sqrt(sqRebase / static_cast<double>(count));
 				const double rmsBox = std::sqrt(sqBox / static_cast<double>(count));
-				Assert::IsTrue(rmsRebase < 0.01,
-					Wide("SourceRebase chirp recovery RMS must be < 0.01 (got " + std::to_string(rmsRebase) + ")").c_str());
-				Assert::IsTrue(rmsBox > 0.03 && rmsBox > 5.0 * rmsRebase,
-					Wide("negative control: naive 2x2 box downscale must lose chirp contrast vs SourceRebase (box="
-						+ std::to_string(rmsBox) + " rebase=" + std::to_string(rmsRebase) + ")").c_str());
+
+				// SW-SCALE S04 N3: both bars are DERIVED (the old absolute 0.01 / 0.03 were not, and the chirp had been changed
+				// twice to clear the box control). The chirp is unchanged; the bars follow from the kernels' frequency responses.
+				// Responses of the Lanczos-4 candidate (KernelInverse.h: phase p sits at i -/+ 0.25, weights at 4K 2i + first + t),
+				// at omega radians per source pixel, from the candidate's own taps:
+				//   H_p(w) = sum_t phase[p][t] e^{i w (phaseFirst + t)}        (one upscale phase)
+				//   T(w)   = sum_t weights[t] e^{i w j_t} H_{p_t}(w), o_t = first + t = 2 j_t + p_t   (inverse after upscale)
+				//   B(w)   = (H_0(w) + H_1(w)) / 2                              (the 2x2 box of the two phases; real: +/-0.25 mirror)
+				// The chirp's local frequency is f(x) = (10 + 20 x / W) / W cycles per source pixel (phase 2 pi (10u + 10u^2)),
+				// so the measured interior [8, size - 8) spans [f_lo, f_hi]; its top frequency f_hi is the one the old input was
+				// tuned around. A chirp is not stationary: over the filters' reach (r + 1 source pixels for the upscale and the
+				// box) the frequency moves by rate x reach, rate = 20 / W^2, so the band is widened by that on both ends.
+				const auto respPhase = [&](int p, double om) {
+					std::complex<double> acc(0.0, 0.0);
+					for (size_t t = 0; t < lanczos4.phase[p].size(); ++t)
+						acc += static_cast<double>(lanczos4.phase[p][t]) * std::polar(1.0, om * (lanczos4.phaseFirst + static_cast<int>(t)));
+					return acc;
+				};
+				const auto respT = [&](double om) {
+					std::complex<double> acc(0.0, 0.0);
+					for (size_t t = 0; t < lanczos4.weights.size(); ++t)
+					{
+						const int o = lanczos4.first + static_cast<int>(t);
+						const int j = static_cast<int>(std::floor(o / 2.0));
+						acc += static_cast<double>(lanczos4.weights[t]) * std::polar(1.0, om * j) * respPhase(o - 2 * j, om);
+					}
+					return acc;
+				};
+				const auto respB = [&](double om) { return 0.5 * (respPhase(0, om) + respPhase(1, om)); };
+				const int margin = 8;
+				const int reach = static_cast<int>(lanczos4.phase[0].size() / 2);   // r + 1 source pixels
+				const double rate = (std::max)(20.0 / (W1 * static_cast<double>(W1)), 20.0 / (H1 * static_cast<double>(H1)));
+				const double fLo = (std::min)((10.0 + 20.0 * margin / W1) / W1, (10.0 + 20.0 * margin / H1) / H1) - rate * reach;
+				const double fHi = (std::max)((10.0 + 20.0 * (W1 - margin - 1) / W1) / W1, (10.0 + 20.0 * (H1 - margin - 1) / H1) / H1) +
+					rate * reach;
+				double inBandErr = 0.0, inBandGain = 0.0, boxImag = 0.0;
+				for (int k = 0; k <= 64; ++k)
+				{
+					const double om = 2.0 * kPi * (fLo + (fHi - fLo) * k / 64.0);
+					inBandErr = (std::max)(inBandErr, std::abs(1.0 - respT(om)));
+					inBandGain = (std::max)(inBandGain, std::abs(respT(om)));
+					boxImag = (std::max)(boxImag, std::fabs(respB(om).imag()));
+				}
+				Assert::IsTrue(boxImag < 1e-6, L"N3 premise: the box of the two mirrored phases has a real (zero-phase) response");
+				const double bTop = respB(2.0 * kPi * fHi).real();
+				const double bLow = respB(2.0 * kPi * fLo).real();
+				Logger::WriteMessage(("N3 chirp band f=[" + std::to_string(fLo) + ", " + std::to_string(fHi) + "] c/px: max|1-T|=" +
+					std::to_string(inBandErr) + " B(f_hi)=" + std::to_string(bTop) + " B(f_lo)=" + std::to_string(bLow) + "\n").c_str());
+
+				// Box bar (a LOWER bound; the box is the control that must lose contrast). With a real B, the box output of
+				// 0.5 + 0.35 cos(px) cos(py) is 0.5 B(0)^2 + 0.35 B(wx) B(wy) cos(px) cos(py) (B(0) = 1: normalised phases), so
+				// its error is 0.35 (1 - B(wx) B(wy)) cos(px) cos(py). B falls with frequency over the band, so 1 - B B >=
+				// 1 - B(f_lo)^2 everywhere, and rmsBox >= 0.35 (1 - B(f_lo)^2) rms(cos(px) cos(py)) over the same pixels.
+				double sumCc = 0.0;
+				for (int y = margin; y < H1 - margin; ++y)
+					for (int x = margin; x < W1 - margin; ++x)
+					{
+						const double u = static_cast<double>(x) / static_cast<double>(W1);
+						const double v = static_cast<double>(y) / static_cast<double>(H1);
+						const double cc = std::cos(2.0 * kPi * (10.0 * u + 10.0 * u * u)) * std::cos(2.0 * kPi * (10.0 * v + 10.0 * v * v));
+						sumCc += cc * cc;
+					}
+				const double boxBar = 0.35 * (1.0 - bLow * bLow) * std::sqrt(sumCc / static_cast<double>(count));
+
+				// Re-base bar (an UPPER bound). In band, per axis the inverse leaves |1 - T| <= e and |T| <= t, so the product
+				// error is <= 0.35 (e + t e) (|a b - c d| <= |a - c| |b| + |c| |b - d|). That stationary MTF bound does not
+				// model the picture edges: both stages clamp there and the inverse's taps reach 20 source pixels, beyond the
+				// 8-pixel margin. The edge term is therefore taken from the CPU reference of the very same operator,
+				// KernelInverse::InverseLine (CpuSeparableKernelInverse, the reference Part A pins the shader to at 1e-4 for
+				// rgba32f): its RMS against the original on these pixels is the operator's own error, MTF and edges included.
+				// The GPU may differ from it by Part A's 1e-4 per sample, so rebaseBar = max(MTF bound, CPU reference RMS) +
+				// 1e-4. Nothing here is fitted to the GPU's result.
+				const std::vector<float> cpuRebase = CpuSeparableKernelInverse(lanczos4, upRgba, W2, H2, 4, true, true);
+				double sqCpu = 0.0;
+				for (int y = margin; y < H1 - margin; ++y)
+					for (int x = margin; x < W1 - margin; ++x)
+					{
+						const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W1) + static_cast<size_t>(x);
+						const double d = static_cast<double>(cpuRebase[i * 4u]) - static_cast<double>(orig[i]);
+						sqCpu += d * d;
+					}
+				const double rmsCpu = std::sqrt(sqCpu / static_cast<double>(count));
+				const double mtfBound = 0.35 * (inBandErr + inBandGain * inBandErr);
+				const double kGpuParity = 1e-4;   // Part A of this test: rgba32f GPU vs CpuSeparableKernelInverse, max abs
+				const double rebaseBar = (std::max)(mtfBound, rmsCpu) + kGpuParity;
+				Logger::WriteMessage(("N3 bars: rebase <= " + std::to_string(rebaseBar) + " (MTF " + std::to_string(mtfBound) + ", CPU ref " +
+					std::to_string(rmsCpu) + "), box >= " + std::to_string(boxBar) + "; got rebase " + std::to_string(rmsRebase) +
+					" box " + std::to_string(rmsBox) + "\n").c_str());
+				Assert::IsTrue(rmsRebase <= rebaseBar,
+					Wide("SourceRebase chirp recovery RMS must be <= the derived bar " + std::to_string(rebaseBar) + " (got " +
+						std::to_string(rmsRebase) + ")").c_str());
+				Assert::IsTrue(rmsBox >= boxBar,
+					Wide("the 2x2 box must lose at least the contrast its MTF removes: rms >= " + std::to_string(boxBar) + " (got " +
+						std::to_string(rmsBox) + ")").c_str());
+				// Negative control (rule 14): a box-kernel "re-base" run on the same input fails the re-base bar.
+				Assert::IsTrue(rmsBox > rebaseBar,
+					Wide("negative control: a box-kernel run must fail the re-base bar (box=" + std::to_string(rmsBox) + " bar=" +
+						std::to_string(rebaseBar) + ")").c_str());
 				rebase.Release(gpu);
 			}
 		}

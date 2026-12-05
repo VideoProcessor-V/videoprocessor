@@ -79,6 +79,7 @@ namespace Route4k
 		float grainFloor = 0.4f;
 		float p10gCodeToEightBit = 255.0f / 1023.0f;
 		int p10gBlockPx = 16;
+		int p10gOriginPx[2] = { 0, 0 };   // B2: the grain level grid's origin in delivered-raster pixels (crop split = rect origin)
 		pl_tex field = nullptr;
 		pl_tex frameTrust = nullptr;
 		pl_tex refined = nullptr;
@@ -193,6 +194,9 @@ namespace Route4k
 			const Config& cfg, pl_frame& out, int slot = 0, const Terms& terms = Terms());
 
 		void Release(pl_gpu gpu);
+		// The gpu that created the current GPU objects (SCO-S-3); nullptr when none. An Apply on a different non-null gpu
+		// forgets the stale handles first (never destroying through the old device).
+		pl_gpu OwnerGpu() const { return ownerGpu; }
 
 		const std::string& LastError() const { return error; }
 		const std::string& FormatNote() const { return formatNote; }
@@ -208,6 +212,7 @@ namespace Route4k
 
 		static constexpr int kSlots = 3;
 		static constexpr int kMotionSlots = 3;
+		pl_gpu ownerGpu = nullptr;
 		ScalerPass::Module sharpPass;
 		ScalerPass::Module safePass;
 		ScalerPass::Module chromaPasses[PL_MAX_PLANES];

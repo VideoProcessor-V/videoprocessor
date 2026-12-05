@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
@@ -61,7 +63,7 @@ namespace ExtendedRangeStage
 			std::vector<const pl_hook*>& hooks);
 
 		// libplacebo's disabled-hook list after a render: a disabled carry/restore turns the
-		// feature off until restart (logged once; visible through Fallback()).
+		// feature off until the hooks are rebuilt (Release; logged once; visible through Fallback()).
 		void NoteDisabledHooks(const uint64_t* disabled, int count);
 
 		const pl_hook* LateRestore() const { return hooks.LateRestore(); }
@@ -96,7 +98,7 @@ namespace ExtendedRangeStage
 		std::string cachedDescription;
 		int logged = -1;            // the last logged decision
 		std::string described;      // the last logged description (audit 2026-10-16)
-		bool hookFailed = false;    // libplacebo disabled a hook: off until restart
+		bool hookFailed = false;    // libplacebo disabled a hook: off until Release() (SCO-C-5)
 		bool mixLogged = false;     // hunt 2 (08 #2): BTB lost in libplacebo's frame mix, logged
 		bool mixClipsBtb = false;
 		bool slotRuns = true; const pl_custom_lut* scannedLut = nullptr; uint64_t scannedLutSignature = 0;

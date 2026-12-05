@@ -27,8 +27,26 @@ def _load(name):
 
 M = _load("check_module_manifests")
 
-SLOT = {"id": "unit.alpha", "order": 10, "status": "built", "settings_keys": ["a_key"], "planned_keys": [], "upstream": []}
+SLOT = {"id": "unit.alpha", "order": 10, "status": "built", "origin": "vp", "settings_keys": ["a_key"], "planned_keys": [],
+        "upstream": []}
 LIVE = "src/VP-V/modules/unit/alpha/Alpha.h"
+
+# SW-TOOLS T-12: the checker cross-checks slots.json against three files at fixed paths. They used to be skipped silently
+# when absent (a moved file turned three checks off with exit 0), so the synthetic tree carries all three: the slot table
+# PipelineSlots.h, the Original pathway list OriginalPathway.h and the settings file that applies it. The settings file
+# lives in src/VP-V/modules/control/config, so the tree also has that slot (it lists no live file, so removing the settings
+# file is only ever reported by the expected-file check, never by the live-file check).
+CORE_SLOT = {"id": "control.config", "order": 20, "status": "built", "origin": "vp", "settings_keys": [], "planned_keys": [],
+             "upstream": []}
+PIPELINE_SLOTS = "src/VP-V/core/PipelineSlots.h"
+ORIGINAL_PATHWAY = "src/VP-V/core/OriginalPathway.h"
+RENDERER_SETTINGS = "src/VP-V/modules/control/config/VpvRendererSettings.cpp"
+ALPHA_ROW = '{ Id::Alpha, "unit.alpha", Side::Input, 10, HookPoint::Capture, Status::Built, Origin::Vp },\n'
+CORE_ROW = '{ Id::Config, "control.config", Side::Input, 20, HookPoint::Host, Status::Built, Origin::Vp },\n'
+# An empty Original pathway: OriginalPathway.h lists no key and PostLoad / ApplyOriginal set none ("// key=" comments).
+ORIGINAL_PATHWAY_TEXT = "// The Original pathway list (empty in the synthetic tree).\n"
+RENDERER_SETTINGS_TEXT = ("namespace VpvRenderer\n{\n\tOverrides PostLoad(Fields& settings)\n\t{\n\t\treturn {};\n\t}\n"
+                          "\tvoid ApplyOriginal(VpvRenderer::Fields& settings)\n\t{\n\t}\n}\n")
 
 
 def manifest(slot="unit.alpha", **over):
@@ -44,10 +62,15 @@ class Tree:
     def __init__(self, test):
         self.root = tempfile.mkdtemp()
         test.addCleanup(shutil.rmtree, self.root, True)
-        self.slots = [dict(SLOT)]
+        self.slots = [dict(SLOT), dict(CORE_SLOT)]
         self.write_slots()
         self.module("unit", "alpha", manifest())
         self.file(LIVE, "// alpha\n")
+        self.module("control", "config", manifest(slot="control.config", order=20, live_files=[],
+                                                  components={"config_keys": [], "upstream_modules": []}))
+        self.file(PIPELINE_SLOTS, ALPHA_ROW + CORE_ROW)
+        self.file(ORIGINAL_PATHWAY, ORIGINAL_PATHWAY_TEXT)
+        self.file(RENDERER_SETTINGS, RENDERER_SETTINGS_TEXT)
 
     def path(self, rel):
         return os.path.join(self.root, *rel.split("/"))
@@ -98,7 +121,7 @@ class ConsistentTree(unittest.TestCase):
     def test_a_consistent_tree_passes_after_the_master_is_written(self):
         rc, out = Tree(self).clean()
         self.assertEqual(rc, 0, out)
-        self.assertIn("1 slots, 1 manifests, 0 problems", out)
+        self.assertIn("2 slots, 2 manifests, 0 problems", out)
 
     def test_write_creates_the_master_from_the_manifests(self):
         t = Tree(self)
@@ -106,7 +129,7 @@ class ConsistentTree(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         with open(t.path("docs/design/components-master.json"), encoding="utf-8") as f:
             master = json.load(f)
-        self.assertEqual([m["slot"] for m in master["modules"]], ["unit.alpha"])
+        self.assertEqual([m["slot"] for m in master["modules"]], ["unit.alpha", "control.config"])
         self.assertEqual(master["schema"], "vp-components-master/1")
 
     def test_a_missing_master_is_drift(self):
@@ -279,7 +302,7 @@ class DuplicateSourceAndForwarders(unittest.TestCase):
 class HeaderMirror(unittest.TestCase):
     """PipelineSlots.h mirrors slots.json (id, order, status, origin) and its hook points give the zones."""
 
-    HEADER = ('{ Id::Alpha, "unit.alpha", Side::Input, 10, HookPoint::Capture, Status::Built, Origin::Vp },\n')
+    HEADER = ALPHA_ROW + CORE_ROW
 
     def test_a_matching_header_passes_and_a_differing_one_is_drift(self):
         t = Tree(self)
@@ -302,6 +325,64 @@ class HeaderMirror(unittest.TestCase):
         rc, out = t.clean()
         self.assertEqual(rc, 1)
         self.assertIn("unit.alpha: zone present in slots.json, host in PipelineSlots.h", out)
+
+
+class ExpectedCrossCheckFilesMustExist(unittest.TestCase):
+    """SW-TOOLS T-12 (a): PipelineSlots.h, OriginalPathway.h and VpvRendererSettings.cpp are the other side of three
+    cross-checks. Base (e25669215) wraps each check in `if os.path.exists(...)`, so moving or deleting one of them turns
+    its check off and the checker still exits 0. A missing expected file must be drift (exit 1) naming the file."""
+
+    def test_a_missing_expected_file_is_drift_naming_the_file(self):
+        for rel in (PIPELINE_SLOTS, ORIGINAL_PATHWAY, RENDERER_SETTINGS):
+            with self.subTest(missing=rel):
+                t = Tree(self)
+                os.remove(t.path(rel))
+                rc, out = t.clean()
+                self.assertEqual(rc, 1, out)
+                name = os.path.basename(rel)
+                drift = [line for line in out.splitlines() if line.startswith("DRIFT:") and name in line]
+                self.assertTrue(drift, "no DRIFT line names %s:\n%s" % (name, out))
+
+    def test_negative_control_the_same_tree_with_every_expected_file_passes(self):
+        # The failures above come from the removed file alone: the untouched tree is clean.
+        rc, out = Tree(self).clean()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(" 0 problems", out)
+
+
+class ForwarderMarkerInsideModules(unittest.TestCase):
+    """SW-TOOLS T-12 (b): base drops any file under src/VP-V/modules whose first 400 characters contain the forwarder
+    marker from duplicate detection, so real code carrying the marker (in a comment, say) hides a legacy copy of itself.
+    Only the forwarder shape (the marker, #pragma once and #include lines, comments) is exempt."""
+
+    COPY = "src/VideoProcessor-Lib/Alpha.h"
+
+    def assert_duplicate_of_alpha(self, alpha_text):
+        t = Tree(self)
+        t.file(LIVE, alpha_text)
+        t.file(self.COPY, "// a legacy copy of the moved header\nint alpha_real_code();\n")
+        rc, out = t.clean()
+        self.assertEqual(rc, 1, out)
+        dup = [line for line in out.splitlines() if line.startswith("DRIFT: duplicate source") and "Alpha.h" in line]
+        self.assertTrue(dup, "the legacy copy of Alpha.h is not reported:\n" + out)
+
+    def test_real_code_carrying_the_marker_is_still_scanned_for_duplicates(self):
+        self.assert_duplicate_of_alpha("// VP-V forwarding header (a stale comment)\n#pragma once\nint alpha_real_code();\n")
+
+    def test_includes_plus_code_after_the_marker_is_not_a_forwarder(self):
+        self.assert_duplicate_of_alpha("// VP-V forwarding header\n#pragma once\n#include <vector>\n"
+                                       "inline int alpha_real_code() { return 1; }\n")
+
+    def test_negative_control_a_pure_forwarder_inside_modules_stays_exempt(self):
+        # A forwarder shape kept inside src/VP-V/modules (the old path of a file moved elsewhere) is not the moved
+        # original, so the real file of that name outside modules is not a duplicate.
+        t = Tree(self)
+        t.file("src/VP-V/modules/unit/alpha/Gamma.h",
+               "// VP-V forwarding header (removed in M2)\n#pragma once\n#include <VideoProcessor-Lib/Gamma.h>\n")
+        t.file("src/VideoProcessor-Lib/Gamma.h", "#pragma once\nint gamma_real_code();\n")
+        rc, out = t.clean()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("duplicate source", out)
 
 
 class Repository(unittest.TestCase):

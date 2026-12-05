@@ -279,9 +279,10 @@ namespace VideoProcessorTest
 		}
 
 		// IN-17: compact GpuWarp correctness check for pointer & host-mapped upload (bit-exact round-trip,
-		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control).
-		// 4K timing loop moved to CaptureUnpackBenchTests::PinnedUpload4KTimingBench (Category=Bench).
-		TEST_METHOD(PinnedUploadCapabilitiesAndTiming)
+		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control). No timing here: the
+		// 4K timing loop is CaptureUnpackBenchTests::PinnedUpload4KTimingBench in this file (Category Bench).
+		// LS-IN-CAP L11a: renamed from the stale PinnedUploadCapabilitiesAndTiming (it measures no timing).
+		TEST_METHOD(PinnedUploadRoundTripsBitExactAndMappedBuffersIdle)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
@@ -606,6 +607,61 @@ namespace VideoProcessorTest
 			} catch (const std::exception& e) { const std::string w = where + ": " + e.what(); Assert::Fail(std::wstring(w.begin(), w.end()).c_str()); }
 			catch (...) { Assert::Fail(L"non-std exception"); }
 		}
+
+		// LS-IN-CAP item 2 (IN-A-06). Contract (ls-in-cap-spec.md 2): GpuCaptureUnpack reads VP_TEST_CAPTURE_UNPACK_FAIL ONCE,
+		// in its constructor (as GpuDolbyVisionTunnelUnpack does for VP_TEST_DV_UNPACK_FAIL), and
+		// GpuCaptureUnpack::ForceFailEnvReads() counts those reads process-wide.
+		//   - set AFTER construction: no effect (the base reads it inside every Unpack, so `clean` fails there);
+		//   - set BEFORE construction: Unpack fails with the base's error text, "forced by VP_TEST_CAPTURE_UNPACK_FAIL";
+		//   - kCalls Unpack calls on two live objects add 0 reads (the base: one _dupenv_s per call, 2 * kCalls).
+		// Negative control: constructing an object adds exactly one read (the counter counts real reads, it is not stuck
+		// at 0), and only the value 1 forces the failure. RED on the base: ForceFailEnvReads does not exist; behaviourally
+		// the `clean` unpacks fail once the variable is set.
+		TEST_METHOD(GpuCaptureUnpackFailHookIsReadOnceAtConstruction)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			const Ina2EnvGuard guard("VP_TEST_CAPTURE_UNPACK_FAIL");
+			const int width = 64, height = 8;
+			const size_t rowBytes = static_cast<size_t>(width) * 2;   // UYVY: two bytes per pixel
+			std::vector<uint8_t> frame(rowBytes * height);
+			uint32_t seed = 0x6a09e667u;
+			for (uint8_t& b : frame) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; b = static_cast<uint8_t>(seed); }
+			pl_tex planes[2] = { nullptr, nullptr };
+			auto unpackWith = [&](GpuCaptureUnpack& u) {
+				return u.Unpack(VideoFrameEncoding::UYVY, frame.data(), rowBytes, width, height, planes); };
+			const std::string forcedText = "forced by VP_TEST_CAPTURE_UNPACK_FAIL";
+
+			guard.Set(nullptr);
+			GpuCaptureUnpack clean(fixture.Log(), gpu);
+			guard.Set("1");
+			GpuCaptureUnpack forced(fixture.Log(), gpu);
+			const uint64_t readsBefore = GpuCaptureUnpack::ForceFailEnvReads();
+			constexpr int kCalls = 6;
+			for (int call = 0; call < kCalls; ++call)
+			{
+				Assert::IsTrue(unpackWith(clean), Ina2Wide("set after construction: no effect, the unpack runs: " + clean.Error()).c_str());
+				Assert::IsFalse(unpackWith(forced), L"set before construction: the unpack fails");
+				Assert::AreEqual(forcedText, forced.Error(), L"the forced failure keeps its error text");
+			}
+			const uint64_t perCallReads = GpuCaptureUnpack::ForceFailEnvReads() - readsBefore;
+			Assert::AreEqual<uint64_t>(0, perCallReads,
+				(L"no environment read per Unpack call (" + std::to_wstring(2 * kCalls) + L" calls, the base reads once per call)").c_str());
+			guard.Set(nullptr);
+			Assert::IsFalse(unpackWith(forced), L"read once: clearing the variable later does not heal the forced object");
+			Assert::IsTrue(unpackWith(clean), Ina2Wide("cleared: the clean object still unpacks: " + clean.Error()).c_str());
+
+			// Negative control: a construction is one read; only the value 1 forces the failure.
+			guard.Set("0");
+			const uint64_t beforeConstruction = GpuCaptureUnpack::ForceFailEnvReads();
+			GpuCaptureUnpack zero(fixture.Log(), gpu);
+			Assert::AreEqual<uint64_t>(1, GpuCaptureUnpack::ForceFailEnvReads() - beforeConstruction,
+				L"negative control: constructing an object reads the variable exactly once");
+			Assert::IsTrue(unpackWith(zero), Ina2Wide("only the value 1 forces the failure: " + zero.Error()).c_str());
+			pl_tex_destroy(gpu, &planes[0]);
+			pl_tex_destroy(gpu, &planes[1]);
+		}
 	};
 
 	// IN-17 + IN-19: opt-in Bench-only 4K pinned upload and capture/RGB unpack timing benchmarks.
@@ -815,6 +871,9 @@ namespace VideoProcessorTest
 		// Expected texels come from the format definitions (r210 64-960 on 16-bit limited 4096-60160; a 10-bit code in a
 		// 16-bit container is the code << 6), never from the kernel's own integer form.
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2R210FullRangeStoresTheTenBitCodeExactly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Ina2R210FullRangeStoresTheTenBitCodeExactly)
 		{
 			// A1 (IN-A-02): r210 under source_range full. Every 10-bit code on every channel is stored as code << 6 (the
@@ -872,6 +931,9 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2R210AutoLimitedAndTheOtherFormatsAreUnchanged)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Ina2R210AutoLimitedAndTheOtherFormatsAreUnchanged)
 		{
 			// A2 (IN-A-02 negative controls, the same GpuRgbUnpack object throughout):
@@ -998,6 +1060,9 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2RgbUnpackFailHookIsReadOncePerObject)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Ina2RgbUnpackFailHookIsReadOncePerObject)
 		{
 			// C0 hook (IN-A-04 test hook): VP_TEST_RGB_UNPACK_FAIL=1 makes Unpack return false ("forced by

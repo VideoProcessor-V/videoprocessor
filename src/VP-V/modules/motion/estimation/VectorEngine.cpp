@@ -21,10 +21,12 @@
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/motion/estimation/VectorEngineFallbackSync.h>
 #include <VP-V/core/QueueWindow.h>
+#include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/VramUsers.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -112,8 +114,8 @@ namespace VpMotion
 			why = "p2 cpu form: no pair store";
 			return false;
 		}
-		uint64_t from = 0, pairGeneration = 0;
-		const MotionAhead::FlowPtr flow = view.FindTo(to, from, pairGeneration);
+		uint64_t from = 0, pairGeneration = 0, computeEpoch = 0;
+		const MotionAhead::FlowPtr flow = view.FindTo(to, from, pairGeneration, computeEpoch);
 		if (!flow)
 		{
 			why = "p2 cpu form: no pair ahead for frame " + std::to_string(to) + " (generation " + std::to_string(view.Generation()) + ")";
@@ -125,6 +127,12 @@ namespace VpMotion
 		{
 			why = "p2 cpu form: pair from generation " + std::to_string(pairGeneration) + " (current "
 				+ std::to_string(motionValidity.StreamGeneration()) + ")";
+			return false;
+		}
+		// MOA-4: a setting / source / mix / re-base move since the pair's compute start refuses it too.
+		if (!motionValidity.PairEpochCurrent(computeEpoch))
+		{
+			why = "p2 cpu form: pair for frame " + std::to_string(to) + " computed before a motion setting / source change";
 			return false;
 		}
 		// GF-P4 S7 (b): the vector-validity rule for a P2 CPU reader (camera / C8-10). An adjacent pair is asked the one stamp form
@@ -179,6 +187,7 @@ namespace VpMotion
 		life.opticalFlow = in.opticalFlow;
 		life.motionAheadFrames = in.motionAheadFrames;
 		motionAheadSetting = in.motionAheadFrames;   // SK-MV: kept for the no-pair cause
+		motionSourcePeriodMs = (in.sourceHz > 0.0 && std::isfinite(in.sourceHz)) ? 1000.0 / in.sourceHz : 0.0;   // MOA-8
 		// Owner 2026-10-16: the producer stays alive once wanted (starting it again would cost a device on
 		// every queue refill); with no frames queued ahead it gets no frames, so it computes nothing it
 		// could not use - the startup fill and an emptied queue alike.
@@ -189,6 +198,7 @@ namespace VpMotion
 		motionOpticalFlow = in.opticalFlow;
 		motionLowLatency = life.lowLatency;
 		life.dejudderPresent = in.dejudderPresent;
+		life.vectorDemandEnabled = in.vectorDemand;   // MOA-9
 		const ProducerSnapshot producerSnap = SnapshotProducer(motionProducer, /*readError=*/true);
 		life.producerExists = producerSnap.exists;
 		life.producerRunning = producerSnap.running;
@@ -222,6 +232,7 @@ namespace VpMotion
 			// B6 M-2 / HIGH-3: capture the compute-start Indicator stamp BEFORE pair estimation begins.
 			{
 				const void* stampHost = host_;
+				producer->SetComputeEpochSource([this]() { return motionValidity.Epoch(); });   // MOA-4: the epoch at compute start
 				producer->SetComputeStampSource([this, stampHost](uint64_t toSeq, VpIndicator::Stamp& out) {
 					if (motionValidity.StampAt(toSeq, out))
 						return true;
@@ -290,6 +301,7 @@ namespace VpMotion
 				? (motionProducer->Error().empty() ? std::string("producer stopped before running") : motionProducer->Error())
 				: std::string();
 			motionEnginePairsBase += motionProducer->GetStats().pairs;   // W2-C1: Work().producerPairs keeps them
+			motionProducer->SetComputeEpochSource(nullptr);
 			motionProducer->SetComputeStampSource(nullptr);   // B6 M-2: detach raw `this` before Stop / release
 			motionProducer->Stop();
 			PublishProducer(nullptr);   // hardening: a loop copy keeps the stopped producer alive until its use ends
@@ -330,7 +342,8 @@ namespace VpMotion
 		if (nvofViolations != nvofViolationsSeen)
 		{
 			nvofViolationsSeen = nvofViolations;
-			DebugLog::Log("NVOF guard: a second NvOpticalFlow::Engine session was opened on one GPU (%llu in total) - the vector engine's producer is the only one allowed",
+			DebugLog::Log("NVOF guard: a second NvOpticalFlow::Engine session was opened on one GPU (%llu in total)"
+				" - the vector engine's producer is the only one allowed",
 				nvofViolations);
 		}
 		// SK-MV: the standing cost is visible. While the de-judder keeps the engine warm (it is a consumer by the estimating reasons or
@@ -344,8 +357,11 @@ namespace VpMotion
 			{
 				// Without the host's hook line (one line, the P5b Z3 turn) the standing demand cannot cover the reasons that precede Active
 				// (UnknownRates, PlaneFormat); the engine is warm only for Active / NoNextFrame / NextFrameDiffers. Said, never silent.
-				const bool waiting = !motionStandingHookSeen && in.dejudderPresent && in.opticalFlow && motionProducer && motionProducer->Running();
-				const std::string line = waiting ? "motion engine standing: waiting for host hook (P5b Z3 turn); warm for Active / NoNextFrame / NextFrameDiffers only" : std::string();
+				const bool waiting = !motionStandingHookSeen && in.dejudderPresent && in.opticalFlow && motionProducer &&
+					motionProducer->Running();
+				const std::string line = waiting ?
+					"motion engine standing: waiting for host hook (P5b Z3 turn); warm for Active / NoNextFrame / NextFrameDiffers only" :
+					std::string();
 				if (line != motionStandingLine)
 				{
 					motionStandingLine = line;
@@ -354,7 +370,9 @@ namespace VpMotion
 				}
 				motionStandingAt = nowSteady;
 			}
-			else if (motionStandingAt.time_since_epoch().count() == 0 || nowSteady - motionStandingAt >= std::chrono::seconds(motionStandingLine.empty() ? 1 : 5))   // the first figure after 1 s, then every 5 s
+			// the first figure after 1 s, then every 5 s
+			else if (motionStandingAt.time_since_epoch().count() == 0 ||
+				nowSteady - motionStandingAt >= std::chrono::seconds(motionStandingLine.empty() ? 1 : 5))
 			{
 				const MotionAhead::Producer::Stats ps = motionProducer->GetStats();
 				if (motionStandingAt.time_since_epoch().count() != 0 && ps.pairs >= motionStandingPairs)
@@ -385,6 +403,7 @@ namespace VpMotion
 		depth.sourceHz = in.sourceHz;
 		depth.vectorLowLatencyAllowed = vectorDemand.lowLatencyAllowed;
 		depth.vectorProducer = vectorDemand.producer;
+		depth.vectorDemandEnabled = in.vectorDemand;   // MOA-9
 		depth.dejudderEstimating = in.dejudderEstimating;
 		// SK-MV: the standing demand while the de-judder is enabled AND eligible (DejudderPolicy::CanEngage). The estimating reasons
 		// (Active / NoNextFrame / NextFrameDiffers) are already a consumer through dejudderEstimating; this widens it to the reasons
@@ -402,7 +421,8 @@ namespace VpMotion
 				? MotionAhead::LeadFor(plan.ahead.depth, depth.queuedFutureFrames)
 				: (life.onDemandWanted ? VpMotion::kOnDemandMaxLookAhead : 0);
 			if (rawDemand > 0)
-				SyncP1AheadDemand(static_cast<uint8_t>((std::min)(MotionAhead::kMaxLead, rawDemand))); // VPV-FALLBACK motion_lookahead_capped: P1 ahead lead cap reported via FallbackCatalog::MotionLookaheadCapped
+				// VPV-FALLBACK motion_lookahead_capped: P1 ahead lead cap reported via FallbackCatalog::MotionLookaheadCapped
+				SyncP1AheadDemand(static_cast<uint8_t>((std::min)(MotionAhead::kMaxLead, rawDemand)));
 			else
 				ClearP1AheadDemand();
 		}
@@ -434,7 +454,9 @@ namespace VpMotion
 		const bool levelOnly = ahead.reason == MotionAhead::Reason::Active || ahead.reason == MotionAhead::Reason::ShallowQueue;
 		const auto now = std::chrono::steady_clock::now();
 		// refs/109 F1: the lead's cap is noted every frame (the log key above leaves the lead out; the status line shows it).
-		motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)));   // R3: info vs entry (LeadCapState)
+		// R3: info vs entry (LeadCapState)
+		motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)),
+			MotionAhead::LeadCapRunFrames(motionSourcePeriodMs));
 		if (motionAheadLogged != key && (!levelOnly || now - motionAheadLoggedAt >= std::chrono::seconds(5)))
 		{
 			motionAheadLogged = key;
@@ -454,8 +476,9 @@ namespace VpMotion
 		// "camera fit needs the optical-flow seed" status shows; the "motion engine" entry names it).
 		const bool cameraWanted = cameraFitWanted_.load(std::memory_order_acquire) || input.wants[cameraFit];
 		motionOpticalFlow = facts.opticalFlow;   // this frame's setting (PlanProducer refreshes it too)
-		motionCameraGated = cameraWanted && (!motionOpticalFlow ||
+		const bool cameraGatedBase = cameraWanted && (!motionOpticalFlow ||
 			(motionProducerStartRetry.Recovering() && now < motionProducerStartRetry.RetryAtMs()));
+		motionCameraGated = cameraGatedBase;
 		// Audit-2 NIT 3: a gated camera fit (no optical flow / producer recovering) does not consume the stream, so the hints state
 		// shown as "camera fit active" is cameraWanted && !motionCameraGated, exactly what the stream now serves.
 		// Camfix R1 + audit MUST 1: one shared pair stream, so one hints state for ALL consumers: while the camera fit wants the
@@ -463,14 +486,52 @@ namespace VpMotion
 		// the producer's HintsInForce (the state HintsApply uses), so Ctrl+I shows the real state and why; synced on change only.
 		{
 			const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+			// P-NVOF-SPLIT (owner decision 2026-12-05, supersedes the OD-15 one-shared-stream ruling): the camera fit's pairs run in their
+			// own unhinted optical-flow session; every other consumer stays on the shared (everyday-hints) stream whether the camera is on or
+			// not. The producer keeps consuming while its session is failed (a retry only on a false -> true change, never per frame): the
+			// failure gates the camera fit here, visibly, and the shared stream is untouched.
 			if (producer)
-				producer->SetCameraConsumes(cameraWanted && !motionCameraGated);
+				producer->SetCameraConsumes(cameraWanted && !cameraGatedBase);
 			const MotionAhead::Producer::HintsState hs = producer ? producer->HintsShown() : MotionAhead::Producer::HintsState();
-			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0);
-			if (shown != motionHintsShown)
+			const bool sessionFailed = producer && cameraWanted && !cameraGatedBase && hs.camera == MotionAhead::CameraSessionState::Failed;
+			const std::string sessionError = sessionFailed ? producer->CameraSessionError() : std::string();
+			motionCameraSessionFailed = sessionFailed;
+			if (sessionFailed)
+			{
+				motionCameraGated = true;   // the camera fit has no pair without its own session: gated, shown (never the shared hinted pair)
+				motionCameraGateWhy = "camera fit needs its own optical-flow session: " + sessionError;
+			}
+			else
+				motionCameraGateWhy.clear();
+			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0) |
+				(static_cast<int>(hs.camera) << 4);
+			// MO-22: the camera stream's mean cost per pair, shown on the same entry; resynced only when it moved by >= 0.1 ms.
+			double cameraMs = 0.0;
+			if (producer && hs.cameraActive && hs.camera == MotionAhead::CameraSessionState::Open)
+			{
+				const MotionAhead::Producer::Stats st = producer->GetStats();
+				cameraMs = st.cameraPairs > 0 ? st.cameraPairMsSum / static_cast<double>(st.cameraPairs) : 0.0;
+			}
+			const bool costMoved = (cameraMs > 0.0) != (motionCameraMsShown > 0.0) || std::fabs(cameraMs - motionCameraMsShown) >= 0.1;
+			if (shown != motionHintsShown || costMoved)
 			{
 				motionHintsShown = shown;
-				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn));
+				motionCameraMsShown = cameraMs;
+				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn,
+					hs.camera == MotionAhead::CameraSessionState::Failed, cameraMs));
+			}
+			// A camera seed the matcher could not make (its conversion failed) is shown on the same entry: the camera fit does not
+			// gate on it (the ahead pair may still serve), but the cause is never log-only.
+			const std::string seedError = (producer && cameraWanted && !cameraGatedBase && !sessionFailed && matcher_) ?
+				matcher_->LiveCameraSeedError() : std::string();
+			const bool entryShown = sessionFailed || !seedError.empty();
+			const std::string entryError = sessionFailed ? sessionError :
+				(seedError.empty() ? std::string() : "the camera seed could not be made: " + seedError);
+			if (entryShown != motionCameraSessionShown || entryError != motionCameraSessionShownError)
+			{
+				motionCameraSessionShown = entryShown;
+				motionCameraSessionShownError = entryError;
+				host.SyncFallback(FallbackCatalog::NvofCameraSession(cameraWanted && !cameraGatedBase, !entryShown, entryError));
 			}
 		}
 		// Batch B (plan-motion-engine-switch.md (b)): optical-flow pairs are EXPECTED when the optical-flow producer is configured and
@@ -585,7 +646,9 @@ namespace VpMotion
 			if (vectorProducerFirstSubmit == 0 && last != 0) vectorProducerFirstSubmit = last;
 			producerStats = motionProducer->GetStats();
 			if (producerStats.pairs > 0) vectorProducerSkipSustained = false;
-			else if (vectorProducerFirstSubmit != 0 && last >= vectorProducerFirstSubmit + 48) vectorProducerSkipSustained = true;
+			else if (vectorProducerFirstSubmit != 0 &&
+				last >= vectorProducerFirstSubmit + ProducerSkipRunFrames(motionSourcePeriodMs))
+				vectorProducerSkipSustained = true;
 		}
 		else
 		{
@@ -675,7 +738,7 @@ namespace VpMotion
 			vectorGlobalMissSustained = false;
 			return;
 		}
-		constexpr unsigned kRun = 24;   // consecutive pairs, either way, before the entry changes
+		const unsigned kRun = GlobalPairRunFrames(motionSourcePeriodMs);   // MOA-8: consecutive pairs (0.4 s), either way, before the entry changes
 		if (hit) { ++vectorGlobalHits; vectorGlobalMisses = 0; if (vectorGlobalHits >= kRun) vectorGlobalMissSustained = false; }
 		else { ++vectorGlobalMisses; vectorGlobalHits = 0; if (vectorGlobalMisses >= kRun) vectorGlobalMissSustained = true; }
 	}
@@ -693,7 +756,11 @@ namespace VpMotion
 		halvings = DejudderPolicy::SearchHalvingsFor(lowResSearch, height);
 		engineW = (width + 1) / 2;
 		engineH = (height + 1) / 2;
-		for (int i = 0; i < halvings; ++i) { engineW = (engineW + 1) / 2; engineH = (engineH + 1) / 2; }
+		for (int i = 0; i < halvings; ++i)
+		{
+			engineW = (engineW + 1) / 2;
+			engineH = (engineH + 1) / 2;
+		}
 	}
 
 	void VectorEngine::ServeStatistics(uint64_t sequence, uint64_t nextSequence, int width, int height, const ServeFacts& facts,
@@ -901,6 +968,15 @@ namespace VpMotion
 			Engines().Add(host_, this);
 	}
 
+	void VectorEngine::SyncSceneDemand(const void* host, bool vectorsRunning)
+	{
+		if (vectorsRunning)
+			sceneDemand_.Ensure(host, this, Vpv::Skeleton::kSceneDemandMotionCutVeto, "motion.cut_veto (scene cuts)",
+				Vpv::Skeleton::kSceneDemandReasonMotionCutVeto);
+		else
+			sceneDemand_.Clear(this);
+	}
+
 	void VectorEngine::SyncP1AheadDemand(uint8_t aheadDepth)
 	{
 		if (host_ == nullptr || aheadDepth == 0 || Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host_))
@@ -947,11 +1023,79 @@ namespace VpMotion
 		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
 		ReleaseAheadRingVram();   // Z3 (N#5): withdraw any declared ahead field ring VRAM on teardown
 		ClearP1AheadDemand();
+		if (laneAhead_)   // CFA-3B: the slot job leaves the host's SpareHost and its lane raise goes before the adapter does
+		{
+			WithdrawLaneAhead(*laneAhead_);
+			SyncLaneAheadRaise(*laneAhead_, false);
+		}
+		sceneDemand_.Clear(this);
 		// Contract (SetPreEstimateHook): the consumer clears its hook before the engine goes; say so if it did not.
 		if (preEstimateHook_.load(std::memory_order_acquire) != nullptr)
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");
 		if (host_)
 			Engines().Remove(host_, this);
+	}
+
+	LongPairResult VectorEngine::SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h,
+		const VpLongPair::HintField* hint, uint64_t& ticket)
+	{
+		ticket = 0;
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		if (!producer || !producer->Running())
+			return LongPairResult::Unavailable;   // no session to run on: the caller falls back, visibly (kLongPairFallbackText)
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			if (!longPairService_)
+			{
+				longPairService_ = std::make_shared<VpLongPair::Service>();
+				longPairService_->SetEpochSource(&motionValidity);   // the resync contract: bound before the first submit
+			}
+			service = longPairService_;
+		}
+		service->SetNvofExecutor(producer);   // idempotent; follows a restarted producer (the old one is released when replaced)
+		ticket = service->SubmitLongPair(lumaA, lumaB, w, h, hint);
+		return ticket != 0 ? LongPairResult::Accepted : LongPairResult::Rejected;
+	}
+
+	bool VectorEngine::TakeLongPair(uint64_t ticket, VpLongPair::Result& out)
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service && service->TryTake(ticket, out);
+	}
+
+	VpLongPair::Stats VectorEngine::LongPairStats() const
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service ? service->GetStats() : VpLongPair::Stats();
+	}
+
+	std::string VectorEngine::LongPairStatusLine() const
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service ? service->StatusLine() : std::string();
+	}
+
+	FallbackCatalog::Decision VectorEngine::LongPairDecision() const
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service ? service->CurrentDecision() : FallbackCatalog::Released("motion long pair");
 	}
 
 	IVectorEngineDirectory& VectorEngine::Directory()
@@ -1191,7 +1335,7 @@ namespace VpMotion
 		p2Slot->SetObserver([this, sink](const VpMotion::P2Published& info, const MotionAhead::FlowPtr& flow)
 		{
 			VpMotion::P2Published out = info;
-			out.epoch = motionValidity.Epoch();
+			out.epoch = info.epoch != 0 ? info.epoch : motionValidity.Epoch();   // MOA-4: the compute-start epoch the slot recorded
 			out.globalUsable = flow != nullptr && flow->globalSet && OpticalFlowTrust::GlobalUsable(flow->global[0]);
 			sink(out);
 		});
@@ -1392,13 +1536,18 @@ namespace VpMotion
 	// live 16-px grid exactly (ceil(live / 2^halvings) texels per axis).
 	bool VectorEngine::SeedFieldOf(uint64_t pairTo, SeedField& out) const
 	{
+		return SeedFieldFrom(pairTo, false, out);
+	}
+
+	bool VectorEngine::SeedFieldFrom(uint64_t pairTo, bool camera, SeedField& out) const
+	{
 		out = SeedField();   // absence NotSeeded unless the matcher says the live pair was skipped
 		const FieldRecord& live = RecordLive();   // Y1b: the seed is LIVE-only (the matcher keeps no snapshot of it)
 		if (!matcher_ || pairTo == 0 || live.from == 0 || pairTo != live.to || matcher_->LiveFieldFrom() != live.from ||
 			!motionValidity.PairServes(live.from, live.to, live.epoch, motionValidity.Epoch()))
 			return false;
 		IMatcherView::Seed s;
-		if (!matcher_->LiveSeed(s))
+		if (!(camera ? matcher_->LiveCameraSeed(s) : matcher_->LiveSeed(s)))
 		{
 			if (s.skipped)
 				out.absence = SeedAbsence::Skipped;
@@ -1436,6 +1585,22 @@ namespace VpMotion
 		return true;
 	}
 
+	// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads ONLY unhinted camera-stream pairs. While the producer's camera
+	// stream is wanted this never answers from the matcher's shared seed (made from the hinted pair): the matcher converts the pair's
+	// camera flow into its own seed textures by the same law (MotionWarp::OpticalFlowBlocks, the pair's camera Flow handed with
+	// SetExternalCameraFlow) and SeedFieldFrom builds the SeedField from that, with the same validity, epoch and trust rules as
+	// SeedFieldOf. A pair with no camera seed (no camera pair, no session, a skipped pair) = false, never the shared seed; with no camera stream in play (no producer, the fit gated or off) it is always false.
+	bool VectorEngine::CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const
+	{
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		if (!producer || !producer->CameraConsumes())
+		{
+			out = SeedField();   // no camera stream (no producer, or the fit is gated / off): no camera seed, never the shared hinted one
+			return false;
+		}
+		return SeedFieldFrom(pairTo, true, out);
+	}
+
 	bool VectorEngine::GlobalFromEngine() const
 	{
 		return matcher_ && matcher_->MatcherGlobalFromEngine();
@@ -1455,6 +1620,16 @@ namespace VpMotion
 	}
 
 	bool VectorEngine::FlowOf(uint64_t seq, FlowView& out) const
+	{
+		return FlowOfImpl(seq, out, false);
+	}
+
+	bool VectorEngine::CameraFlowOf(uint64_t seq, FlowView& out) const
+	{
+		return FlowOfImpl(seq, out, true);
+	}
+
+	bool VectorEngine::FlowOfImpl(uint64_t seq, FlowView& out, bool camera) const
 	{
 		out = FlowView();
 		std::lock_guard<std::mutex> lock(flowMutex_);
@@ -1504,9 +1679,12 @@ namespace VpMotion
 		// The shared pointer is copied out of the slot before anything can Prune it: from here the pair cannot be freed under us.
 		// C2a-F 2: a pair of another stream generation is refused (FindCurrent, VectorEngineState.h).
 		bool stalePair = false;
-		const MotionAhead::FlowPtr flow = FindCurrent(from, to, &stalePair);
+		MotionAhead::FlowPtr flow = FindCurrent(from, to, &stalePair);
 		if (stalePair)
 			return absent(flowReads_.invalidated);
+		// P-NVOF-SPLIT: the camera fit reads ONLY its own stream's pair; a pair made without it is "no pair" for the camera.
+		if (camera && flow)
+			flow = flow->camera;
 		if (!flow || flow->gridW <= 0 || flow->gridH <= 0 || flow->halfW <= 0 ||
 			flow->forward.size() < static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2)
 			return absent(flowReads_.noPair);
@@ -1525,7 +1703,7 @@ namespace VpMotion
 		const double scaleY = (sourceHeight > 0 && flow->halfH > 0)
 			? static_cast<double>(sourceHeight) / flow->halfH
 			: scaleX;   // vertical source px per engine px; falls back to scaleX for legacy width-only callers
-		const LeaseKey key(from, to, scaleX, scaleY);
+		const LeaseKey key(from, to, scaleX, scaleY, camera);
 		// ---- QKP slice E: the lease window (design s9.3) ----
 		const uint64_t validityEpoch = motionValidity.Epoch();
 		const VpSkeleton::QueueWindowBoard* const board = queueBoard_.load(std::memory_order_acquire);
@@ -1651,13 +1829,14 @@ namespace VpMotion
 	}
 
 	// W1-C3: the pair's cell trust, computed once per (direction, tolerance) for as long as this lease is the engine's current one (a
-	// FlowOf of another pair replaces the lease and drops the memo: the memo is per single lease, not per pair) (the same OpticalFlowTrust functions as every consumer used
-	// to call itself: the producer's CostWeights / FbError when it worked them out, else the same maths on the raw fields).
+	// FlowOf of another pair replaces the lease and drops the memo: the memo is per single lease, not per pair) (the same OpticalFlowTrust
+	// functions as every consumer used to call itself: the producer's CostWeights / FbError when it worked them out, else the same maths on the raw fields).
 	const float* VectorEngine::FlowLease::Trust(float toleranceEnginePx, bool backward) const
 	{
 		std::lock_guard<std::mutex> lock(trustMutex);
 		for (const TrustEntry& e : trusts)
-			if (e.backward == backward && std::memcmp(&e.tolerance, &toleranceEnginePx, sizeof(float)) == 0)   // bit-exact: one entry per value, a NaN included (the list stays bounded)
+			// bit-exact: one entry per value, a NaN included (the list stays bounded)
+			if (e.backward == backward && std::memcmp(&e.tolerance, &toleranceEnginePx, sizeof(float)) == 0)
 				return e.ok ? e.trust.data() : nullptr;
 		trusts.emplace_back();
 		TrustEntry& entry = trusts.back();
@@ -2341,6 +2520,308 @@ namespace VpMotion
 	void VectorEngine::SetOnDemandSetting(OnDemand::Setting s)
 	{
 		onDemandSetting_.store(static_cast<unsigned char>(s), std::memory_order_release);
+	}
+
+	// ---- CFA-3B: P3 made once per queued pair in the post-present slot ------------------------------------------------------------
+	namespace
+	{
+		constexpr uint16_t kLaneAheadConsumerId = 0x5033;   // "P3"; others: 0x0100 0x0200 0x0300 0x0600 0x0610
+		constexpr size_t kLaneAheadReasons = static_cast<size_t>(LaneAhead::Reason::Count);
+
+		// The test seam's graph: the catalog's, built once (the product graph a lane builds from every consumer declared).
+		std::shared_ptr<const VpSkeleton::Graph> CatalogGraphForTesting()
+		{
+			static const std::shared_ptr<const VpSkeleton::Graph> g = []() {
+				VpSkeleton::GraphSettings gs;
+				gs.dims = VpSkeleton::Dims{ 1920, 1080 };
+				gs.laneLead = 3;
+				gs.queueDepth = 6;
+				gs.lookAheadWalk = 2;
+				return std::make_shared<const VpSkeleton::Graph>(VpSkeleton::Catalog::FullGraph(gs));
+			}();
+			return g;
+		}
+	}
+
+	LaneAhead::LaneAheadState& VectorEngine::LaneAheadStateOf()
+	{
+		if (!laneAhead_)
+		{
+			laneAhead_.reset(new LaneAhead::LaneAheadState());
+			laneAhead_->engine.SetPairSource([this](uint64_t from, LaneAhead::EntryKey* out) { return LaneAheadPairFrom(from, out); });
+		}
+		return *laneAhead_;
+	}
+
+	bool VectorEngine::LaneAheadEstimateBound() const
+	{
+		return laneAhead_ && laneAhead_->engine.EstimateBound();
+	}
+
+	void VectorEngine::BindLaneAheadEstimate(LaneAhead::EstimateFn estimate)
+	{
+		LaneAheadStateOf().engine.SetEstimate(std::move(estimate));
+	}
+
+	void VectorEngine::BindLaneAheadRing(LaneAhead::AheadRing* ring)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		LaneAhead::AheadRing* const next = ring != nullptr ? ring : &s.ownRing;
+		if (s.ring == next)
+			return;
+		WithdrawLaneAhead(s);   // the adapter holds its ring by reference: a new ring needs a new adapter
+		s.work.reset();
+		s.ring = next;
+	}
+
+	void VectorEngine::BindLaneAheadForTesting(VpSkeleton::SpareHost* spare, LaneAhead::AcquireFn acquire, LaneAhead::EstimateFn estimate)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		WithdrawLaneAhead(s);
+		s.work.reset();
+		s.testBound = true;
+		s.testSpare = spare;
+		s.testAcquire = std::move(acquire);
+		s.engine.SetEstimate(std::move(estimate));
+	}
+
+	VpSkeleton::SpareHost* VectorEngine::LaneAheadSpare(LaneAhead::LaneAheadState& s) const
+	{
+		if (s.testBound)
+			return s.testSpare;
+		Vpv::Skeleton::IExternalDemand* demand = host_ != nullptr ? Vpv::Skeleton::Demand() : nullptr;
+		return demand != nullptr ? demand->SpareHostOf(host_) : nullptr;
+	}
+
+	// The queued pair that starts at `from` (0: the render frame's next, pair (next, next + 1)): adjacent source frames inside the queue window,
+	// valid under the vectors-valid state, stamped with its epoch. A source sequence with a hole is not known here: the P13 Acquire of the missing
+	// frame answers Unavailable and the slot counts it (sourceNotServed), never a guessed pair.
+	bool VectorEngine::LaneAheadPairFrom(uint64_t from, LaneAhead::EntryKey* out) const
+	{
+		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
+		VpSkeleton::QueueWindow w;
+		if (board == nullptr || !board->Read(&w) || w.current == 0)
+			return false;
+		const uint64_t start = from != 0 ? from : w.current + 1u;
+		const uint64_t to = start + 1u;
+		if (to > w.current + w.ahead || !motionValidity.PairValidAt(start, to))
+			return false;
+		out->from = start;
+		out->to = to;
+		out->epoch = motionValidity.Epoch();
+		return out->Valid();
+	}
+
+	LaneAhead::Input VectorEngine::LaneAheadFactsNow(const std::string& key)
+	{
+		LaneAhead::Input in;
+		in.key = LaneAhead::SpareKey::Auto;
+		LaneAhead::ParseKey(key.c_str(), in.key);
+		in.lowLatency = motionLowLatency;
+		in.matcherActive = vectorDemand.estimate;
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		in.producerRunning = producer && producer->Running();
+		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
+		VpSkeleton::QueueWindow w;
+		if (board != nullptr && board->Read(&w))
+			in.queuedAfterNext = w.ahead > 1 ? int(w.ahead) - 1 : 0;   // frames queued after the render frame's next
+		// E3: a pair whose P2 is not in its slot yet waits (P2NotReady). The pair is the next one to estimate (no validity check here: that
+		// check counts its refusals, and this runs once per frame whatever the slot does).
+		const uint64_t back = laneAhead_ && laneAhead_->ring != nullptr ? laneAhead_->ring->BackTo() : 0u;
+		const uint64_t start = back != 0 ? back : w.current + 1u;
+		in.nextPairP2Ready = !in.producerRunning || w.current == 0 || FindCurrent(start, start + 1u) != nullptr;
+		return in;
+	}
+
+	void VectorEngine::NoteHostLaneAhead(const std::string& key, bool originalPathway)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		s.key = key;
+		VpSkeleton::QueueWindow w;
+		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
+		const uint64_t frame = board != nullptr && board->Read(&w) ? w.current : 0u;
+		UpdateLaneAhead(LaneAheadFactsNow(key), frame, originalPathway);
+	}
+
+	void VectorEngine::SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want)
+	{
+		if (s.testBound || host_ == nullptr)
+			return;
+		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+		if (demand == nullptr)
+			return;
+		if (!want)
+		{
+			if (s.raiseHeld && s.raiseHost != nullptr)
+				demand->ClearExternalDemand(s.raiseHost, &s);
+			s.raiseHeld = false;
+			s.raiseHost = nullptr;
+			return;
+		}
+		const uint64_t erasures = demand->ExternalErasures(host_);
+		if (s.raiseHeld && s.raiseHost == host_ && s.raiseErasures == erasures)
+			return;
+		VpSkeleton::ConsumerDecl d;
+		d.id = kLaneAheadConsumerId;
+		d.name = "motion.p3_ahead (P3 made in the post-present slot)";
+		VpSkeleton::AddConsume(d, VpSkeleton::kP13SourceRing, 0);
+		VpSkeleton::AddConsume(d, VpSkeleton::kP3AnalysisField, 0);
+		const uint64_t before = demand->ExternalErasures(host_);
+		demand->SetRaisingExternalDemand(host_, &s, std::vector<VpSkeleton::ConsumerDecl>(1, d), std::vector<VpSkeleton::ProductId>(),
+			std::string("P3 ahead"));
+		s.raiseHeld = true;
+		s.raiseHost = host_;
+		s.raiseErasures = before;
+	}
+
+	void VectorEngine::WithdrawLaneAhead(LaneAhead::LaneAheadState& s)
+	{
+		if (!s.registered)
+			return;
+		// The host that held the job may be gone with its lane: touch it only while it is still the live one and still holds our work.
+		VpSkeleton::SpareHost* live = LaneAheadSpare(s);
+		if (live != nullptr && live == s.registeredOn && s.work && live->Slot().Has(s.work.get()))
+			s.jobs.Clear(*live);
+		else
+			s.jobs = VpSkeleton::Jobs::JobRegistry();
+		s.registered = false;
+		s.registeredOn = nullptr;
+	}
+
+	void VectorEngine::UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway)
+	{
+		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		LaneAhead::Input in = facts;
+		in.held = s.ring->Held();
+		s.engine.SetFacts(facts, sourceFrame);
+		const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
+		// The analysis-lane raise (owner's demand-driven rule): only while the key resolves on, the matcher runs and the pathway is VP-V.
+		SyncLaneAheadRaise(s, !originalPathway && keyOn && facts.matcherActive);
+		VpSkeleton::SpareHost* const spare = originalPathway ? nullptr : LaneAheadSpare(s);
+		const bool want = spare != nullptr && s.engine.EstimateBound() && LaneAhead::Decide(in).reason == LaneAhead::Reason::Ahead;
+		if (s.registered && (spare != s.registeredOn || !want || !s.work || !spare->Slot().Has(s.work.get())))
+			WithdrawLaneAhead(s);
+		if (!want || s.registered)
+			return;
+		const std::shared_ptr<const VpSkeleton::Graph> graph = s.testBound ? CatalogGraphForTesting() : [&]() {
+			Vpv::Skeleton::IExternalDemand* demand = host_ != nullptr ? Vpv::Skeleton::Demand() : nullptr;
+			return demand != nullptr ? demand->LaneGraphOf(host_) : std::shared_ptr<const VpSkeleton::Graph>();
+		}();
+		if (!graph)
+		{
+			s.lastRefusal = "no product graph (the lane has not built one yet)";
+			return;
+		}
+		const uint32_t order = VpSkeleton::Jobs::GraphOrderOf(*graph, VpSkeleton::kP3AnalysisField);
+		if (order == VpSkeleton::Jobs::kNoGraphOrder)
+		{
+			s.lastRefusal = "P3 is not in the lane's product graph";
+			return;
+		}
+		if (s.work && s.work->Order() != order)   // a graph rebuild moved P3: a new adapter, the old counters carried
+		{
+			s.carried.slotMade += s.work->Estimated();
+			s.carried.renderMade += s.work->RenderFallback();
+			s.carried.sourceNotServed += s.work->SourceNotServed();
+			s.work.reset();
+		}
+		if (!s.work)
+		{
+			LaneAhead::AcquireFn acquire = s.testAcquire;
+			if (!s.testBound)
+			{
+				const void* const host = host_;
+				acquire = [host](VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form) {
+					Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+					const Vpv::Skeleton::FrameMemo fm = demand != nullptr ? demand->MemoFor(host, seq) : Vpv::Skeleton::FrameMemo();
+					return fm.Valid() ? fm.memo->Acquire(id, seq, form) : VpSkeleton::AcquireResult();
+				};
+			}
+			s.work.reset(new LaneAhead::LaneAheadSpareWork(&s.engine, std::move(acquire), order, *s.ring));
+		}
+		s.jobs.SetOriginal(false);
+		const VpSkeleton::JobDecl decl{ VpSkeleton::kP3AnalysisField, VpSkeleton::JobClass::Core, order, true, false };
+		std::string why;
+		if (s.jobs.Register(*spare, *graph, decl, s.work.get(), &why))
+		{
+			s.registered = true;
+			s.registeredOn = spare;
+			s.lastRefusal.clear();
+		}
+		else
+			s.lastRefusal = why;
+	}
+
+	bool VectorEngine::ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot)
+	{
+		if (slot != nullptr)
+			*slot = -1;
+		if (!laneAhead_ || !laneAhead_->work)
+			return false;
+		LaneAhead::LaneAheadState& s = *laneAhead_;
+		if (s.ring->Holds(from, to) && !s.engine.MadeHere(from, to))
+			return false;   // a pair the render-side ahead made: its own consume takes it
+		return s.work->ConsumeAtRender(from, to, epoch, slot);
+	}
+
+	bool VectorEngine::LaneAheadRegistered() const
+	{
+		return laneAhead_ && laneAhead_->registered;
+	}
+
+	LaneAhead::P3AheadTally VectorEngine::P3AheadCounts() const
+	{
+		LaneAhead::P3AheadTally t;
+		if (!laneAhead_)
+			return t;
+		t = laneAhead_->carried;
+		if (laneAhead_->work)
+		{
+			t.slotMade += laneAhead_->work->Estimated();
+			t.renderMade += laneAhead_->work->RenderFallback();
+			t.sourceNotServed += laneAhead_->work->SourceNotServed();
+		}
+		return t;
+	}
+
+	std::string VectorEngine::P3AheadStatusLine() const
+	{
+		if (!laneAhead_ || (!laneAhead_->work && laneAhead_->lastRefusal.empty()))
+			return std::string();
+		const LaneAhead::LaneAheadState& s = *laneAhead_;
+		const LaneAhead::P3AheadTally t = P3AheadCounts();
+		// The top cause: the reason most render-time estimates were made for (the slot's last reason while none was).
+		LaneAhead::Reason top = s.work ? s.work->Reasons().Last() : LaneAhead::Reason::Off;
+		unsigned long long best = 0;
+		for (size_t r = 0; s.work && r < kLaneAheadReasons; ++r)
+		{
+			const unsigned long long n = s.work->RenderFallbackBy(static_cast<LaneAhead::Reason>(r));
+			if (n > best)
+			{
+				best = n;
+				top = static_cast<LaneAhead::Reason>(r);
+			}
+		}
+		std::string line = "P3 ahead: " + std::to_string(t.slotMade) + " made in the slot, " + std::to_string(t.renderMade) + " at render (" +
+			LaneAhead::ReasonName(top) + ")";
+		if (t.sourceNotServed > 0)
+			line += "; source planes not served " + std::to_string(t.sourceNotServed);
+		if (s.privateHeldBack > 0)
+			line += "; render-side ahead held back " + std::to_string(s.privateHeldBack);
+		if (!s.lastRefusal.empty())
+			line += "; not registered: " + s.lastRefusal;
+		return line;
+	}
+
+	bool VectorEngine::LaneAheadSupersedesPrivate()
+	{
+		if (!laneAhead_ || !laneAhead_->registered || !laneAhead_->work)
+			return false;
+		const LaneAhead::Reason last = laneAhead_->work->Reasons().Last();
+		const bool owns = last == LaneAhead::Reason::Ahead || last == LaneAhead::Reason::RingFull;
+		if (owns)
+			++laneAhead_->privateHeldBack;
+		return owns;
 	}
 }
 

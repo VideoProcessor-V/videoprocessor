@@ -13,6 +13,7 @@
 // 64x36 clutter-hotspot auto-mask, session appearance prior, Dormant/Active scheduler, OverloadArbiter
 // budget shedding, and default-OFF / OriginalPathway zero-work invariance.
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectSettings.h>
 
 #include <cmath>
 #include <memory>
@@ -4165,6 +4166,496 @@ namespace VideoProcessorTest
 				Assert::AreEqual(c.expectTrack ? 1u : 0u, twoPoint, (L"premise: the 2-point tentative track forms as derived" + tag).c_str());
 				Assert::AreEqual(c.expectPromising, trk.Trajectory().HasPromisingTentativeTrack(),
 					(L"the tentative hold accepts a streak only when it lies along its displacement" + tag).c_str());
+			}
+		}
+
+		// =========================================================================
+		// LS-MO-CONS item 6 (FC #8, Gemini D6): the tentative hold is a TIME, not a frame count.
+		// Contract: hold frames = max(ceil(dormantIdleSec / period), confirmation window frames).
+		// Scene: test (d)'s staggered bright 2-point clutter pairs (above), which keep HasPromisingTentativeTrack() true on
+		// every frame from frame 1 and never confirm, so the hold runs until its own bound. A hold frame is an Active frame
+		// whose quiet count did not move (the hold branch is the only Active branch that neither resets nor increments it
+		// while no track is confirmed). The hold ends when the scheduler goes Dormant.
+		// Bars (derived):
+		//  - A span T quantised to whole frames at rate r (ceil, or a frame window W <= ceil(T r)) lies in [T, T + 1/r), so two
+		//    rates differ by less than the coarser frame: |H24 / 24 - H60 / 60| <= 1/24 s. Base: the hold is capped at
+		//    kDormantIdleFrames = 6 frames at every rate: 6/24 - 6/60 = 0.15 s > 1/24 s (red).
+		//  - 60p is the reference rate: the hold stays today's 6 frames there (0.1 s = dormantIdleSec, within one 60p frame).
+		//  - Negative control: the confirmation window still binds at 24p. Stage B confirms at 3 points (ConfirmTrack:
+		//    winCount < 3 returns), so the 24p hold is >= 3 frames; a floor(T r) = 2 frame hold (FramesForSeconds) would fail.
+		//    And a real ball still confirms at 24p from a cold start with the derived idle window (idleFrames = 2 there).
+		// =========================================================================
+		TEST_METHOD(TentativeHoldLastsTheSameTimeAt24pAnd60pWithinOneFrame)
+		{
+			using namespace FastObjects;
+
+			const int hw = 480;
+			const int hh = 270;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const double grainSigma = 0.005;
+			const std::vector<float> bg(n, 0.30f);
+			const uint32_t kConfirmWindowPoints = 3u;   // FastObjectTrajectory.cpp ConfirmTrack: winCount < 3 -> no confirmation
+
+			auto measureHold = [&](double dtRate) -> uint32_t
+			{
+				Config holdCfg;
+				holdCfg.enabled = true;
+				holdCfg.enableMaskedRefine = false;
+				holdCfg.enableChromaResidual = false;
+				holdCfg.enableDormantScheduler = true;
+				holdCfg.enableDormantP7Scout = false;
+				holdCfg.quantizationStepOverride = 1e-6;
+				Assert::AreEqual(0u, holdCfg.dormantIdleFrames, L"premise: the idle window is derived from dormantIdleSec and dt");
+
+				auto trkPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trk = *trkPtr;
+				// The same 6 anchors as test (d): >= 150 half px (300 src px) apart, beyond v_max x dt at 24p (80 src px).
+				const int anchorHx[6] = { 30, 180, 330,  30, 180, 330 };
+				const int anchorHy[6] = { 36,  36,  36, 196, 196, 196 };
+				const float clutterBright = static_cast<float>(9.5 * kSqrt2 * grainSigma);
+				auto stamp = [&](std::vector<float>& plane, int x0, int y0) {
+					for (int dy = 0; dy < 3; ++dy)
+						for (int dx = 0; dx < 3; ++dx)
+							plane[static_cast<size_t>(y0 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(x0 + dx)] = 0.30f + clutterBright;
+				};
+
+				uint32_t holdFrames = 0u;
+				int firstDormant = -1;
+				for (int fi = 0; fi < 40 && firstDormant < 0; ++fi)
+				{
+					std::vector<float> cur = bg;
+					stamp(cur, anchorHx[fi % 6], anchorHy[fi % 6]);
+					if (fi >= 1)
+						stamp(cur, anchorHx[(fi - 1) % 6] + 8, anchorHy[(fi - 1) % 6]);
+
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(fi);
+					tfi.timestampSec = static_cast<double>(fi) * dtRate;
+					tfi.dtFromPrevSec = dtRate;
+					tfi.residual.lumaPrev = bg.data();
+					tfi.residual.lumaCur = cur.data();
+					tfi.residual.lumaNext = bg.data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = grainSigma;
+
+					const uint32_t quietBefore = trk.QuietFrames();
+					Assert::IsTrue(trk.PushFrame(holdCfg, tfi, nullptr));
+					if (trk.CurrentMode() == SchedulerMode::Dormant)
+					{
+						firstDormant = fi;
+						break;
+					}
+					Assert::IsFalse(trk.Trajectory().HasConfirmedOrCoastingTracks(),
+						L"premise: the staggered 2-point clutter never confirms (the hold, not a lock, keeps Active)");
+					if (trk.QuietFrames() == quietBefore && trk.Trajectory().HasPromisingTentativeTrack())
+						++holdFrames;
+				}
+				Assert::IsTrue(firstDormant > 0, L"the hold is bounded: the scheduler reaches Dormant");
+				Assert::IsTrue(holdFrames >= 1u, L"premise: the promising tentative track was held at least one frame");
+				return holdFrames;
+			};
+
+			const double dt24 = 1.0 / 24.0, dt60 = 1.0 / 60.0;
+			const uint32_t hold24 = measureHold(dt24);
+			const uint32_t hold60 = measureHold(dt60);
+			const double sec24 = hold24 * dt24, sec60 = hold60 * dt60;
+			const std::wstring report = L"hold 24p " + std::to_wstring(hold24) + L" f = " + std::to_wstring(sec24) +
+				L" s, 60p " + std::to_wstring(hold60) + L" f = " + std::to_wstring(sec60) + L" s";
+			Logger::WriteMessage(report.c_str());
+			Assert::IsTrue(std::fabs(sec24 - sec60) <= dt24 + 1e-9,
+				(L"the tentative hold lasts the same time at 24p and 60p within one 24p frame; " + report).c_str());
+			const Config defaults;
+			Assert::IsTrue(std::fabs(sec60 - defaults.dormantIdleSec) < dt60,
+				(L"reference rate: the 60p hold stays today's dormantIdleSec (6 frames); " + report).c_str());
+			Assert::IsTrue(hold24 >= kConfirmWindowPoints,
+				(L"negative control: the 3-point confirmation window still binds the 24p hold; " + report).c_str());
+
+			// Negative control: a real ball still confirms at 24p from a cold start (derived idle window: 2 frames at 24p).
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				cfg.enableChromaResidual = false;
+				cfg.enableDormantScheduler = true;
+				cfg.enableDormantP7Scout = false;
+				cfg.quantizationStepOverride = 1e-6;
+				Assert::IsTrue(FastObjectTracker::DormantIdleFramesFor(cfg, dt24) < kConfirmWindowPoints,
+					L"premise: at 24p the idle window (2 f) is shorter than the 3-point confirmation window");
+				const float ballDelta = static_cast<float>(9.5 * kSqrt2 * grainSigma);
+				std::vector<std::vector<float>> planes(5u, bg);
+				for (int fi = 0; fi <= 3; ++fi)
+					for (int dy = 0; dy < 3; ++dy)
+						for (int dx = 0; dx < 3; ++dx)
+							planes[static_cast<size_t>(fi)][static_cast<size_t>(120 + dy) * static_cast<size_t>(hw) +
+								static_cast<size_t>(60 + fi * 10 + dx)] = 0.30f + ballDelta;
+				auto trkPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trk = *trkPtr;
+				for (int fi = 0; fi <= 3; ++fi)
+				{
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(fi);
+					tfi.timestampSec = static_cast<double>(fi) * dt24;
+					tfi.dtFromPrevSec = dt24;
+					tfi.residual.lumaPrev = (fi > 0) ? planes[static_cast<size_t>(fi - 1)].data() : bg.data();
+					tfi.residual.lumaCur = planes[static_cast<size_t>(fi)].data();
+					tfi.residual.lumaNext = planes[static_cast<size_t>(fi + 1)].data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = grainSigma;
+					Assert::IsTrue(trk.PushFrame(cfg, tfi, nullptr));
+					Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(trk.CurrentMode()),
+						L"negative control: a 24p ball keeps Active across its first sightings");
+					if (fi == 2)
+						Assert::IsTrue(trk.Trajectory().HasConfirmedOrCoastingTracks(),
+							L"negative control: the 3rd sighting confirms the 24p ball");
+				}
+			}
+		}
+
+		// =========================================================================
+		// LS-MO-CONS item 7 (FC #10, Gemini D6): the dormant storm ceiling is a tracker setting
+		// (FastObjects::Config::stormCeiling, default = today's kMaxDormantScoutClusters / 2 = 4), set from the VP-V key
+		// fast_object_storm_ceiling on VP-V's own Config page (owner ruling R3; key test in RendererHarnessSettingsCpuTests)
+		// and every suppression is counted
+		// (Diagnostics::stormSuppressed), never silent.
+		// Scene: Dormant (3 quiet frames, dormantIdleFrames = 3 as tests (a)-(c)), then N static strong compact specks
+		// (2 x 2 half px, 8.5 sigma, 128 src px apart: no consistent displacement between them, v_max = 32 src px at 60p)
+		// plus one moving ball (3 x 3 half px, 9.5 sigma, +16 src px per frame). Strong ball-like count = N + 1.
+		//  - N = 5 (the spec case, 6 strong) and N = 4 (5 strong): above the ceiling 4 -> the scan stays asleep and the
+		//    counter increments. Base: no counter exists (red).
+		//  - N = 3 (4 strong): at the ceiling, not above it -> the counter stays 0. With N = 4 this pins the default
+		//    ceiling at exactly today's literal 4 (a default of 3 would count here, a default of 5 would not count at N = 4).
+		// =========================================================================
+		TEST_METHOD(StormCeilingSuppressionIsCountedAtTodaysCeilingOfFour)
+		{
+			using namespace FastObjects;
+
+			const int hw = 480;
+			const int hh = 270;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const double dt60 = 1.0 / 60.0;
+			const double grainSigma = 0.005;
+			const std::vector<float> bg(n, 0.30f);
+			const float speckDelta = static_cast<float>(8.5 * kSqrt2 * grainSigma);
+			const float ballDelta = static_cast<float>(9.5 * kSqrt2 * grainSigma);
+			const uint32_t todaysCeiling = FastObjectTracker::kMaxDormantScoutClusters / 2u;
+			Assert::AreEqual(4u, todaysCeiling, L"premise: today's literal is kMaxDormantScoutClusters / 2 = 4");
+
+			auto runScene = [&](int specks, uint32_t& maxStormSuppressed, bool& stayedDormant)
+			{
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				cfg.enableChromaResidual = false;
+				cfg.enableDormantScheduler = true;
+				cfg.enableDormantP7Scout = false;
+				cfg.dormantIdleFrames = 3u;
+				cfg.quantizationStepOverride = 1e-6;
+				auto trkPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& trk = *trkPtr;
+				maxStormSuppressed = 0u;
+				stayedDormant = true;
+				for (int fi = 0; fi < 11; ++fi)
+				{
+					std::vector<float> cur = bg;
+					if (fi >= 3)
+					{
+						for (int c = 0; c < specks; ++c)
+							for (int dy = 0; dy < 2; ++dy)
+								for (int dx = 0; dx < 2; ++dx)
+									cur[static_cast<size_t>(60 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(20 + c * 64 + dx)] =
+										0.30f + speckDelta;
+						const int ballX = 100 + (fi - 3) * 8;
+						for (int dy = 0; dy < 3; ++dy)
+							for (int dx = 0; dx < 3; ++dx)
+								cur[static_cast<size_t>(180 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(ballX + dx)] =
+									0.30f + ballDelta;
+					}
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(fi);
+					tfi.timestampSec = static_cast<double>(fi) * dt60;
+					tfi.dtFromPrevSec = dt60;
+					tfi.residual.lumaPrev = bg.data();
+					tfi.residual.lumaCur = cur.data();
+					tfi.residual.lumaNext = bg.data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = grainSigma;
+
+					ResidualOutput stA;
+					Assert::IsTrue(trk.PushFrame(cfg, tfi, &stA));
+					if (fi == 2)
+						Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trk.CurrentMode()),
+							L"premise: 3 quiet frames reach Dormant before the scene");
+					if (fi >= 3)
+					{
+						Assert::IsFalse(stA.clutterOverflow, L"premise: the storm guard is tested, not the Stage A overflow");
+						Assert::AreEqual(static_cast<uint32_t>(specks + 1), stA.blobCount, L"premise: N specks + the ball extracted");
+						for (uint32_t bi = 0u; bi < stA.blobCount; ++bi)
+							Assert::IsTrue(stA.blobs[bi].peakSnr >= static_cast<float>(kIsolatedWakeSigma),
+								L"premise: every blob is strong (>= 6 sigma)");
+						if (trk.CurrentMode() != SchedulerMode::Dormant)
+							stayedDormant = false;
+					}
+					FastObjectTrackSet ts;
+					(void)trk.ResolveAt(cfg, static_cast<uint64_t>(fi), nullptr, ts);
+					if (ts.diag.stormSuppressed > maxStormSuppressed)
+						maxStormSuppressed = static_cast<uint32_t>(ts.diag.stormSuppressed);
+				}
+			};
+
+			for (const int specks : { 5, 4 })
+			{
+				uint32_t storm = 0u;
+				bool dormant = false;
+				runScene(specks, storm, dormant);
+				const std::wstring tag = L" (" + std::to_wstring(specks) + L" strong specks + a ball = " +
+					std::to_wstring(specks + 1) + L" strong > 4)";
+				Assert::IsTrue(dormant, (L"above the ceiling the scan stays asleep, as today" + tag).c_str());
+				Assert::IsTrue(storm > 0u, (L"the storm suppression is counted (stormSuppressed > 0)" + tag).c_str());
+			}
+			{
+				uint32_t storm = 0u;
+				bool dormant = false;
+				runScene(3, storm, dormant);
+				Assert::AreEqual(0u, storm,
+					L"at the default ceiling (3 specks + a ball = 4 strong, not above 4) nothing is storm-suppressed");
+			}
+		}
+
+		// =========================================================================
+		// LS-MO-CONS item 7 negative control (S02 N-08 / Gemini D4): alternating-shift P7 clutter stays asleep.
+		// Test (c) above was reshaped from an alternating to a monotonic shift (2899522ce) because the alternating shift
+		// made its reversed clusters genuinely move along their own residual velocity. This is the alternating case as its
+		// own control: 10 single-block P7 outlier clusters, 6 blocks (96 src px) apart (beyond v_max x dt at 24p: 80 src
+		// px, at 60p: 32 src px, so clusters never pair with each other), stepping +1 block / -1 block (16 src px) on
+		// alternate frames. Their residual velocities point ALONG the step on alternate frames (forward +X clusters on the
+		// +16 step, reversed -X clusters on the -16 step), so a direction-only gate (cos >= 0.5, |d| in [v_min, v_max])
+		// would wake; the step is outside the 0.5x-2x speed band of every residual, at the band edges and far outside:
+		//   forward  |v| = 7.5 (2x = 15 < 16) and 6 (12 < 16); reversed |v| = 33 (0.5x = 16.5 > 16) and 40 (20 > 16);
+		//   perpendicular clusters (0, +-18) never align (cos = 0).
+		// So the scene must stay Dormant at 24p and 60p with the default storm ceiling. Passes on the base and after the
+		// change (a negative control: the new setting and counter must not wake it).
+		// =========================================================================
+		TEST_METHOD(AlternatingShiftP7ClutterStaysAsleepThroughTheSpeedBand)
+		{
+			using namespace FastObjects;
+
+			const int hw = 480;
+			const int hh = 270;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			const int p7W = 60;
+			const int p7H = 34;
+			const size_t p7N = static_cast<size_t>(p7W) * static_cast<size_t>(p7H);
+			const double grainSigma = 0.005;
+			const double blockSrcPx = 16.0;
+			const std::vector<float> bg(n, 0.30f);
+			const int ubx[10] = { 2, 8, 14, 20, 26, 32, 38, 44, 50, 56 };
+			const int uby[10] = { 6, 14, 22, 6, 14, 22, 6, 14, 22, 10 };
+
+			struct Band { float forward; float reversed; const wchar_t* name; };
+			const Band bands[2] = { { 7.5f, 33.0f, L"band edges" }, { 6.0f, 40.0f, L"far outside the band" } };
+			for (const double dtRate : { 1.0 / 60.0, 1.0 / 24.0 })
+				for (const Band& band : bands)
+				{
+					float urx[10], ury[10];
+					for (int k = 0; k < 10; ++k)
+					{
+						urx[k] = 0.0f;
+						ury[k] = 0.0f;
+						if (k < 4)
+							ury[k] = (k & 1) ? -18.0f : 18.0f;   // perpendicular
+						else if (k < 7)
+							urx[k] = -band.reversed;           // reversed (-X)
+						else
+							urx[k] = band.forward;             // forward (+X)
+					}
+					// In-test hazard proof: a direction-only gate accepts a step on alternate frames; the band rejects all.
+					const double vMin = (std::max)(0.5 * blockSrcPx, 3.0);
+					const double vMax = Config().maxSpeedWidthFracPerSec * (hw * 2.0) * dtRate;
+					bool directionOnlyWakes = false, bandAdmits = false;
+					for (int k = 0; k < 10; ++k)
+						for (const double step : { blockSrcPx, -blockSrcPx })
+						{
+							const double spd = std::hypot(urx[k], ury[k]);
+							const double dist = std::fabs(step);
+							const bool aligned = step * urx[k] >= kP8AngleSplitCos * dist * spd && dist >= vMin && dist <= vMax;
+							directionOnlyWakes = directionOnlyWakes || aligned;
+							bandAdmits = bandAdmits || (aligned && dist >= 0.5 * spd && dist <= 2.0 * spd);
+						}
+					const std::wstring tag = std::wstring(L" (") + band.name + L", " + std::to_wstring(static_cast<int>(std::lround(1.0 / dtRate))) + L"p)";
+					Assert::IsTrue(directionOnlyWakes, (L"hazard: a direction-only gate would wake on the alternating steps" + tag).c_str());
+					Assert::IsFalse(bandAdmits, (L"fixture: every aligned step is outside the 0.5x-2x speed band" + tag).c_str());
+
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableMaskedRefine = false;
+					cfg.enableChromaResidual = false;
+					cfg.enableDormantScheduler = true;
+					cfg.enableDormantP7Scout = true;
+					cfg.dormantIdleFrames = 3u;
+					cfg.dormantHeartbeatFrames = 6u;
+					cfg.quantizationStepOverride = 1e-6;
+					auto trkPtr = std::make_unique<FastObjectTracker>();
+					FastObjectTracker& trk = *trkPtr;
+					for (int fi = 0; fi < 13; ++fi)
+					{
+						std::vector<float> rx(p7N, 0.0f), ry(p7N, 0.0f);
+						if (fi >= 3)
+						{
+							const int shift = (fi - 3) & 1;   // +1 block, then back: the alternating shift
+							for (int k = 0; k < 10; ++k)
+							{
+								const size_t idx = static_cast<size_t>(uby[k]) * static_cast<size_t>(p7W) + static_cast<size_t>(ubx[k] + shift);
+								rx[idx] = urx[k];
+								ry[idx] = ury[k];
+							}
+						}
+						TrackerFrameInput tfi;
+						tfi.frameIndex = static_cast<uint64_t>(fi);
+						tfi.timestampSec = static_cast<double>(fi) * dtRate;
+						tfi.dtFromPrevSec = dtRate;
+						tfi.residual.lumaPrev = bg.data();
+						tfi.residual.lumaCur = bg.data();
+						tfi.residual.lumaNext = bg.data();
+						tfi.residual.width = hw;
+						tfi.residual.height = hh;
+						tfi.residual.sourceScale = 2.0f;
+						tfi.residual.camPrevToCur = IdentityHomography();
+						tfi.residual.camCurToNext = IdentityHomography();
+						tfi.residual.camPrevUsable = true;
+						tfi.residual.camNextUsable = true;
+						tfi.residual.uniformGrainSigma = grainSigma;
+						tfi.residual.p7BlockResX = rx.data();
+						tfi.residual.p7BlockResY = ry.data();
+						tfi.residual.p7GridW = p7W;
+						tfi.residual.p7GridH = p7H;
+						tfi.residual.p7BlockSrcPx = blockSrcPx;
+						tfi.residual.p7AbsThresholdPx = 2.0f;
+						Assert::IsTrue(trk.PushFrame(cfg, tfi, nullptr));
+						if (fi >= 3)
+							Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(trk.CurrentMode()),
+								(L"alternating-shift P7 clutter stays asleep" + tag).c_str());
+					}
+				}
+		}
+		// =========================================================================
+		// LS-MO-CONS item 7 (FC #10, owner ruling R3): the VP-V key reaches the tracker and the counter is visible.
+		// Contract (integrator, blue e70c43984 / b194f0ed1):
+		//  - FastObjects::ConfigFromSettings(const VpvRenderer::Fields&) (FastObjectSettings.h) starts from Config defaults
+		//    and sets stormCeiling = clamp(fast_object_storm_ceiling, 1, kMaxBlobs); the key's range is [1, kMaxBlobs = 32].
+		//  - Diagnostics::StatusLine() shows ", storm: N vetoes" only when stormSuppressed = N > 0.
+		// Base: neither exists (C3861 / C2039: red).
+		// =========================================================================
+		static const wchar_t* FirstConfigDifference(const FastObjects::Config& a, const FastObjects::Config& b)
+		{
+				if (!(a.enabled == b.enabled)) return L"enabled";
+				if (!(a.originalPathway == b.originalPathway)) return L"originalPathway";
+				if (!(a.enableChromaResidual == b.enableChromaResidual)) return L"enableChromaResidual";
+				if (!(a.enableDormantScheduler == b.enableDormantScheduler)) return L"enableDormantScheduler";
+				if (!(a.enableHotspotAutoMask == b.enableHotspotAutoMask)) return L"enableHotspotAutoMask";
+				if (!(a.enableSessionPrior == b.enableSessionPrior)) return L"enableSessionPrior";
+				if (!(a.enablePerspectiveDepth == b.enablePerspectiveDepth)) return L"enablePerspectiveDepth";
+				if (!(a.enableMaskedRefine == b.enableMaskedRefine)) return L"enableMaskedRefine";
+				if (!(a.enableAreaScaledClutterCap == b.enableAreaScaledClutterCap)) return L"enableAreaScaledClutterCap";
+				if (!(a.enableSteadyMadReuse == b.enableSteadyMadReuse)) return L"enableSteadyMadReuse";
+				if (!(a.evaluationCameraStandIn == b.evaluationCameraStandIn)) return L"evaluationCameraStandIn";
+				if (!(a.evaluationNoiseStandIn == b.evaluationNoiseStandIn)) return L"evaluationNoiseStandIn";
+				if (!(a.enableFastTwoFrameBirth == b.enableFastTwoFrameBirth)) return L"enableFastTwoFrameBirth";
+				if (!(a.enableTileOnlyActiveGpu == b.enableTileOnlyActiveGpu)) return L"enableTileOnlyActiveGpu";
+				if (!(a.enableDormantP7Scout == b.enableDormantP7Scout)) return L"enableDormantP7Scout";
+				if (!(a.enableLargeBallNvofGate == b.enableLargeBallNvofGate)) return L"enableLargeBallNvofGate";
+				if (!(a.enableP8NvofSplit == b.enableP8NvofSplit)) return L"enableP8NvofSplit";
+				if (!(a.enableEpipolarParallaxFilter == b.enableEpipolarParallaxFilter)) return L"enableEpipolarParallaxFilter";
+				if (!(a.enableAssociationTemplateCheck == b.enableAssociationTemplateCheck)) return L"enableAssociationTemplateCheck";
+				if (!(a.enableConfirmedPolarityRelax == b.enableConfirmedPolarityRelax)) return L"enableConfirmedPolarityRelax";
+				if (!(a.maxTracks == b.maxTracks)) return L"maxTracks";
+				if (!(a.maxActiveCells == b.maxActiveCells)) return L"maxActiveCells";
+				if (!(a.activeTileCap == b.activeTileCap)) return L"activeTileCap";
+				if (!(a.dormantIdleFrames == b.dormantIdleFrames)) return L"dormantIdleFrames";
+				if (!(a.dormantIdleSec == b.dormantIdleSec)) return L"dormantIdleSec";
+				if (!(a.dormantHeartbeatFrames == b.dormantHeartbeatFrames)) return L"dormantHeartbeatFrames";
+				if (!(a.dormantHeartbeatSec == b.dormantHeartbeatSec)) return L"dormantHeartbeatSec";
+				if (!(a.dormantSkipAlternateFrames == b.dormantSkipAlternateFrames)) return L"dormantSkipAlternateFrames";
+				if (!(a.seedSigma == b.seedSigma)) return L"seedSigma";
+				if (!(a.growSigma == b.growSigma)) return L"growSigma";
+				if (!(a.lumaFullScale == b.lumaFullScale)) return L"lumaFullScale";
+				if (!(a.lumaBitDepth == b.lumaBitDepth)) return L"lumaBitDepth";
+				if (!(a.quantizationStepOverride == b.quantizationStepOverride)) return L"quantizationStepOverride";
+				if (!(a.minBlobAreaHalfPx == b.minBlobAreaHalfPx)) return L"minBlobAreaHalfPx";
+				if (!(a.maxMinorAxisFrac == b.maxMinorAxisFrac)) return L"maxMinorAxisFrac";
+				if (!(a.maxSpeedWidthFracPerSec == b.maxSpeedWidthFracPerSec)) return L"maxSpeedWidthFracPerSec";
+				if (!(a.coastMaxSec == b.coastMaxSec)) return L"coastMaxSec";
+				if (!(a.hotspotDecaySec == b.hotspotDecaySec)) return L"hotspotDecaySec";
+				if (!(a.minConfidence == b.minConfidence)) return L"minConfidence";
+			return nullptr;
+		}
+
+		TEST_METHOD(StormCeilingSettingMapsIntoTheTrackerConfigClamped)
+		{
+			using namespace FastObjects;
+			const Config defaults;
+			Assert::AreEqual(static_cast<uint32_t>(FastObjectTracker::kMaxDormantScoutClusters / 2u),
+				static_cast<uint32_t>(defaults.stormCeiling), L"the tracker default is today's literal kMaxDormantScoutClusters / 2 = 4");
+			VpvRenderer::Fields fields;
+			using Setting = decltype(fields.fastObjectStormCeiling);
+			const Config fromDefault = ConfigFromSettings(fields);
+			Assert::AreEqual(4u, static_cast<uint32_t>(fromDefault.stormCeiling), L"default setting 4 -> stormCeiling 4");
+			struct Row { int setting; uint32_t want; const wchar_t* what; };
+			const Row rows[] = {
+				{ 6, 6u, L"6 -> 6 (inside [1, kMaxBlobs])" },
+				{ 1, 1u, L"1 -> 1 (lower end)" },
+				{ static_cast<int>(kMaxBlobs), kMaxBlobs, L"kMaxBlobs -> kMaxBlobs (upper end)" },
+				{ 0, 1u, L"0 -> 1 (clamped up)" },
+				{ static_cast<int>(kMaxBlobs) + 1, kMaxBlobs, L"kMaxBlobs + 1 -> kMaxBlobs (clamped down)" } };
+			for (const Row& r : rows)
+			{
+				fields.fastObjectStormCeiling = static_cast<Setting>(r.setting);
+				const Config c = ConfigFromSettings(fields);
+				Assert::AreEqual(r.want, static_cast<uint32_t>(c.stormCeiling), r.what);
+				// Negative control: the mapping sets the ceiling only; every other tracker field keeps its default.
+				const wchar_t* other = FirstConfigDifference(c, defaults);
+				Assert::IsNull(other, (std::wstring(L"field changed by the mapping: ") + (other ? other : L"")).c_str());
+			}
+		}
+
+		TEST_METHOD(StormVetoesShowInTheStatusLineOnlyWhenCounted)
+		{
+			using namespace FastObjects;
+			Diagnostics quiet;
+			quiet.blobCount = 3u;
+			quiet.stormSuppressed = 0u;
+			const std::string base = quiet.StatusLine();
+			Assert::IsTrue(base.find("storm") == std::string::npos, L"no storm text while nothing was vetoed");
+			Diagnostics untouched;
+			untouched.blobCount = 3u;
+			Assert::AreEqual(base, untouched.StatusLine(), L"negative control: a zero counter is today's line");
+			for (const uint32_t n : { 3u, 12u })
+			{
+				Diagnostics d = quiet;
+				d.stormSuppressed = n;
+				const std::string line = d.StatusLine();
+				const std::string part = ", storm: " + std::to_string(n) + " vetoes";
+				const size_t at = line.find(part);
+				Assert::IsTrue(at != std::string::npos, std::wstring(line.begin(), line.end()).c_str());
+				// Only the storm part is added: removing it gives the line without vetoes.
+				Assert::AreEqual(base, line.substr(0, at) + line.substr(at + part.size()), L"the rest of the line is unchanged");
 			}
 		}
 	};

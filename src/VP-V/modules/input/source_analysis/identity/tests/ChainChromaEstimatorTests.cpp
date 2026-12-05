@@ -769,6 +769,36 @@ namespace Tests
 			Assert::AreEqual(static_cast<size_t>(0), cache.Stats().entryCount);
 			Assert::AreEqual(static_cast<size_t>(0), cache.Stats().totalBytes);
 
+			// LS-IN-SIDT3 C9: same N and same length, different origin (640/16/608 then 640/0/608) through ONE cache with room for both,
+			// so nothing is evicted between the calls: the second geometry must MISS and build its own operator, and its estimate must match
+			// its own uncached reference bit-exact. A cache keyed on N only (or on N and length) would HIT the origin-16 operator for the
+			// origin-0 window: the miss count would not grow and the estimate would be computed with operators placed 16 samples off.
+			// Fails if: ChromaOperatorCache drops `origin` from its key.
+			ChromaSampleInput inOrigin0;
+			inOrigin0.floorCodes = kFloor10Bit;
+			inOrigin0.lumaH = sliceLineSet(fullLumaH2, 0, 608);
+			inOrigin0.cbH = sliceLineSet(fullCbH2, 0, 608);
+			inOrigin0.crH = sliceLineSet(fullCrH2, 0, 608);
+			inOrigin0.lumaV = sliceLineSet(fullLumaV2, 0, 608);
+			inOrigin0.cbV = sliceLineSet(fullCbV2, 0, 608);
+			inOrigin0.crV = sliceLineSet(fullCrV2, 0, 608);
+			const ChromaChainEstimate refOrigin0 = EstimateChromaChain(inOrigin0, on, nullptr);
+			Assert::IsTrue(refOrigin0.valid, L"fixture: the origin-0 window gives a valid uncached estimate");
+
+			ChromaOperatorCache originCache(4);
+			const ChromaChainEstimate cachedOrigin16 = EstimateChromaChain(in2, on, &originCache);
+			assertEstimatesMatchExact(cachedOrigin16, ref2);
+			const ChromaOperatorCacheStats stOrigin16 = originCache.Stats();
+			Assert::IsTrue(stOrigin16.misses >= 1u);
+			Assert::AreEqual(static_cast<uint64_t>(0), stOrigin16.evictions);
+
+			const ChromaChainEstimate cachedOrigin0 = EstimateChromaChain(inOrigin0, on, &originCache);
+			const ChromaOperatorCacheStats stOrigin0 = originCache.Stats();
+			Assert::IsTrue(stOrigin0.misses > stOrigin16.misses, L"same N and length, different origin: a new key (miss), not a hit");
+			Assert::AreEqual(static_cast<uint64_t>(0), stOrigin0.evictions, L"room for both: no eviction hides a wrong hit");
+			Assert::IsTrue(originCache.EntryCount() >= 2u, L"both origins are cached side by side");
+			assertEstimatesMatchExact(cachedOrigin0, refOrigin0);
+
 			// Rectangular frame (640x512, N_H = 640 != 512 = N_V) under ChromaOperatorCache(1):
 			// H-axis operator is evicted mid-call when V-axis builds (512, 0, 512); must still match uncached
 			// bit-exact with zero dangling references or stale operators across repeated calls!

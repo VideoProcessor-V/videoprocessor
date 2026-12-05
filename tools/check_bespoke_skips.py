@@ -20,6 +20,7 @@ ceiling 0, the baseline only shrinks (the area's WAIVER commit that converts a s
 log line; those are the test rows' own fixes. Exit 0 / 1 violation / 2 error.
 """
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -44,28 +45,23 @@ SKIP_WORDS = re.compile(
     r"\bskip(?:s|ped|ping)?\b|not run\b|nothing run\b|cannot run\b|not available\b|\bPENDING\b",
     re.I,
 )
-# B11 M3: closed allow-list of known HardwarePrerequisites / chain-gate SKIP-* markers (rejects arbitrary SKIP-FOO tokens).
-KNOWN_SKIP_MARKERS = (
-    "SKIP-NO-HARDWARE",
-    "SKIP-NO-GPU",
-    "SKIP-NO-METER",
-    "SKIP-NO-PROJECTOR",
-    "SKIP-NO-FOOTAGE",
-    "SKIP-NO-CORPUS",
-    "SKIP-OPT-IN",
-    "SKIP-PARKED-NETS",
-    "SKIP-NO-BASELINE",
-    "SKIP-INCOMPATIBLE-BASELINE",
-    "SKIP-NO-PQ-OUTPUT",
-    "SKIP-NO-DISPLAY-TIMING",
-    "SKIP-NO-CLIP",
-    "SKIP-NO-BEFORE",
-    "SKIP-NO-ENGINE",
-    "SKIP-NO-ORIGINAL",
-    "SKIP-READBACK",
-    "SKIP-NO-LOOPBACK",
-    "SKIP-NO-RECORDINGS",
-)
+# One list of known SKIP-<KIND> markers, shared with tools/run_chain_gate.ps1: tools/skip_markers.json
+# ({"markers": [{"name": "SKIP-<KIND>", "meaning": "..."}]}). A missing or malformed file is an error, never an empty list.
+SKIP_MARKERS_FILE = os.path.join(_here, "skip_markers.json")
+
+
+def load_skip_markers(path=SKIP_MARKERS_FILE):
+    try:
+        with open(path, encoding="utf-8") as f:
+            names = tuple(m["name"] for m in json.load(f)["markers"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise lib.ScanError("cannot read the skip marker list %s: %s" % (path, e))
+    if not names or not all(re.fullmatch(r"SKIP-[A-Z0-9]+(?:-[A-Z0-9]+)*", n) for n in names):
+        raise lib.ScanError("the skip marker list %s is empty or has a name that is not SKIP-<KIND>" % path)
+    return names
+
+
+KNOWN_SKIP_MARKERS = load_skip_markers()
 MARKER = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in KNOWN_SKIP_MARKERS) + r")\b")
 BAIL_RE = re.compile(r"\s*(?:return|continue)\s*;")
 # Cleanup/logging statements allowed between a bespoke skip log and a bare return;/continue; within 5 lines (Blueprint 5a).

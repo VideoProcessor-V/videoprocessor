@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // S0 MOTION SEGMENT (VP-ONLY, 2026-10-24 draft; central-migration-needs.md section 6, segment S0).

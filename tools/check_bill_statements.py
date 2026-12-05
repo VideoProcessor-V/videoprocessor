@@ -35,7 +35,7 @@ Unit counting rules (applied to added/modified spans in Bill-owned files):
 Five fail-closed anti-gaming rejections (exit 1 under --enforce):
   1. MULTI-STMT-LINE          : >1 statement or statement token after ';' on a
                                 single physical line (block-local paren depth 0).
-  2. OVERLONG-SEAM-LINE       : Non-comment, non-log-string code line > 180 chars.
+  2. OVERLONG-SEAM-LINE       : Non-comment, non-log-string code line > 160 chars.
   3. MACRO-STUFFING           : VP-authored function-like macro, or object-like
                                 macro containing ; { } ? , or a call, invoked in
                                 a Bill file (or H2 fragment) at file, class, OR
@@ -75,7 +75,7 @@ REGRAFT_MARKER = "docs/audit/regraft-landed.json"
 DEFAULT_BUDGET_PATH = "docs/audit/seam-statements-budget.json"
 HOOK_LINES_BASELINE = "docs/audit/hook-lines-baseline.json"
 FALLBACK_BASES = ("a591ad3b5", "origin/v2.0.11-beta")
-MAX_SEAM_LINE_CHARS = 180
+MAX_SEAM_LINE_CHARS = 160   # rule 13: no line packing (> 160 chars)
 REQUIRED_BUDGET_METRICS = ("call_sites", "exec_stmts", "decls_and_directives", "build_units")
 
 CPP_EXT = (".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx", ".inl", ".c")
@@ -2680,7 +2680,7 @@ def analyze_cpp_text(
                         })
                         break
 
-    # 4. Gate 2: OVERLONG-SEAM-LINE (> 180 chars, excluding pure comments & genuine log-string calls)
+    # 4. Gate 2: OVERLONG-SEAM-LINE (> 160 chars, excluding pure comments & genuine log-string calls)
     if check_anti_gaming and check_overlong:
         for ln, raw in enumerate(raw_lines, 1):
             if not line_selected(ln):

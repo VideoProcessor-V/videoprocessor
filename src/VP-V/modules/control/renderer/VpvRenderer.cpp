@@ -12,14 +12,18 @@
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/host/VpvAnalyzeScene.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/queue_timing/CallbackGate.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <new>
 #include <type_traits>
 
@@ -675,6 +679,300 @@ VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest(
 		if (!VpvHostAccess::ReadSceneTestHost(&host, *billSceneAnalyses, engaged))
 			return -1;
 		*u7UnknownFallbackEngaged = engaged ? 1 : 0;
+		return allTrue ? 1 : 0;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+namespace
+{
+	struct NoopRendererStateCallback final : IRendererCallback
+	{
+		void OnRendererState(RendererState, uint32_t) override {}
+		void OnRendererDetailString(const CString&, uint32_t) override {}
+	};
+}
+
+// CORE-9 test seam. Runs the whole renderer-state lifecycle inside the DLL (the test binary cannot construct a renderer).
+// All out-params are 0/1 flags (1 = a VP-V RendererState exists for that renderer address, VpvHostAccess::HasRendererStateForTest):
+//   plainAfterHooks      a plain LibplaceboVideoRenderer (not a Vpv::Renderer) after OnQueueFlush, OnStateAccepted, BeforeReset
+//                        and BeforeResetLiveQueue were driven on it (expected 0)
+//   plainAfterTeardown   the same address after the renderer was destroyed (expected 0)
+//   plainSecondFresh     a second plain renderer constructed at the SAME address, after the same hooks (expected 0)
+//   vpvAfterCtor         a Vpv::Renderer (unattached) after construction (expected 1: the negative control)
+//   vpvAfterDestroy      the same address after the Vpv::Renderer was destroyed (expected 0)
+//   plainOriginalOverVpvImpl  a plain renderer's pathway predicate (IsRendererOriginalPathway's logic) while a registered VP-V
+//                        ImplState (a scene test host, not Original) stands in for its Impl: 1 = Original (expected 1; this is
+//                        the `!rs` line: without it the VP-V Impl would make the plain renderer non-Original and create state)
+//   vpvOriginalOverVpvImpl    the same predicate for a Vpv::Renderer whose unattached lock was cleared, over the same Impl
+//                        (expected 0: the negative control, a renderer WITH state follows its Impl)
+// Returns 1 when the cycle ran, -1 on a null out-param or an exception.
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboRendererStateCycleForTest(
+	int32_t* plainAfterHooks, int32_t* plainAfterTeardown, int32_t* plainSecondFresh,
+	int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy, int32_t* plainOriginalOverVpvImpl, int32_t* vpvOriginalOverVpvImpl)
+{
+	try
+	{
+		if (!plainAfterHooks || !plainAfterTeardown || !plainSecondFresh || !vpvAfterCtor || !vpvAfterDestroy ||
+			!plainOriginalOverVpvImpl || !vpvOriginalOverVpvImpl)
+			return -1;
+		NoopRendererStateCallback callback;
+		struct ImplHost
+		{
+			int tag = 0;
+		} implHost;
+		alignas(LibplaceboVideoRenderer) static unsigned char storage[sizeof(LibplaceboVideoRenderer)];
+		LibplaceboVideoRenderer* plain = reinterpret_cast<LibplaceboVideoRenderer*>(storage);
+		auto driveHooks = [](LibplaceboVideoRenderer& r) {
+			VpvHostAccess::OnQueueFlush(r, 1, "state cycle test");
+			VpvHostAccess::OnStateAccepted(r, true);
+			VpvHostAccess::BeforeReset(r);
+			VpvHostAccess::BeforeResetLiveQueue(r);
+		};
+		new (storage) LibplaceboVideoRenderer(callback, 1, nullptr, nullptr, false, 0, VideoConversionOverride());
+		driveHooks(*plain);
+		*plainAfterHooks = VpvHostAccess::HasRendererStateForTest(*plain) ? 1 : 0;
+		plain->~LibplaceboVideoRenderer();
+		*plainAfterTeardown = VpvHostAccess::HasRendererStateForTest(*plain) ? 1 : 0;
+		new (storage) LibplaceboVideoRenderer(callback, 2, nullptr, nullptr, false, 0, VideoConversionOverride());
+		driveHooks(*plain);
+		*plainSecondFresh = VpvHostAccess::HasRendererStateForTest(*plain) ? 1 : 0;
+		plain->~LibplaceboVideoRenderer();
+
+		Vpv::Renderer* vpv = new Vpv::Renderer(callback, 3, nullptr, nullptr, false, 0, VideoConversionOverride(), false);
+		const LibplaceboVideoRenderer* key = vpv;
+		*vpvAfterCtor = VpvHostAccess::HasRendererStateForTest(*vpv) ? 1 : 0;
+		struct ScopedSceneHost
+		{
+			const void* h;
+			~ScopedSceneHost() { VpvHostAccess::UnregisterSceneTestHost(h); }
+		};
+		if (!VpvHostAccess::RegisterSceneTestHost(&implHost, 24.0))
+		{
+			delete vpv;
+			return -1;
+		}
+		ScopedSceneHost sceneHost{ &implHost };
+		plain = new (storage) LibplaceboVideoRenderer(callback, 4, nullptr, nullptr, false, 0, VideoConversionOverride());
+		*plainOriginalOverVpvImpl = VpvHostAccess::IsRendererOriginalPathwayForTest(*plain, &implHost) ? 1 : 0;
+		plain->~LibplaceboVideoRenderer();
+		VpvHostAccess::SetUnattachedOriginalLock(*vpv, false);
+		*vpvOriginalOverVpvImpl = VpvHostAccess::IsRendererOriginalPathwayForTest(*vpv, &implHost) ? 1 : 0;
+		delete vpv;
+		*vpvAfterDestroy = VpvHostAccess::HasRendererStateForTest(*const_cast<LibplaceboVideoRenderer*>(key)) ? 1 : 0;
+		return 1;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+namespace
+{
+	// P6-CUTLAW (live rig): hub query that forwards to one real SkeletonModule (the SigmaDeltaHookTests pattern).
+	struct LiveHubScope
+	{
+		static Vpv::Skeleton::SkeletonModule*& Target()
+		{
+			static Vpv::Skeleton::SkeletonModule* module = nullptr;
+			return module;
+		}
+		static void* Dispatch(const char* iid) { return Target() ? Target()->Query(iid) : nullptr; }
+		Vpv::Hub::QueryFn previous = nullptr;
+		explicit LiveHubScope(Vpv::Skeleton::SkeletonModule* module)
+		{
+			Target() = module;
+			previous = Vpv::Hub::QuerySlot().exchange(&Dispatch, std::memory_order_acq_rel);
+		}
+		~LiveHubScope()
+		{
+			Vpv::Hub::QuerySlot().store(previous, std::memory_order_release);
+			Target() = nullptr;
+		}
+	};
+}
+
+// A real SkeletonModule from the default (empty) configuration, lane workers off, as the hub's demand; drives the VP-V or Original
+// host the way the renderer does, frame by frame. Contract: tests/BillSceneU7HostTests.cpp (ADDENDUM 2).
+// Appended trailing parameters (after u7UnknownFallbackEngaged): `void* keys, size_t keysSize` (keysSize == sizeof(LiveHostKeys), else -1;
+// a null `keys` is accepted and skips the report). Layout, 8-byte aligned, 288 bytes:
+//   struct LiveHostKeys {
+//       uint64_t rendererKey;                       // the Bill-side host address (the TestHost); Original: the same object as implKey
+//       uint64_t implKey;                           // the ImplState (the extension host key); Original: == rendererKey
+//       uint64_t skeletonHostKey;                   // the key the module holds host state for (OverloadStateOf != null), 0 = none
+//       char     raiseReasonOnRendererKey[256];     // module.RaiseReasonOf(rendererKey), NUL-terminated
+//       uint32_t externalEntriesOnRendererKey;      // module.ExternalEntriesOf(rendererKey)
+//       uint32_t reserved;                          // 0
+//   };
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboAnalyzeSceneLiveHostForTest(
+	const uint16_t* luma, uint32_t width, uint32_t height, size_t frames, double sourceRateHz, int vpvPathway,
+	void* results, size_t resultSize, void* answers, size_t answerSize, char* raiseReason, size_t raiseReasonSize,
+	size_t* externalEntries, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged, void* keys, size_t keysSize)
+{
+	namespace RE = RendererExtension;
+	struct LiveHostKeys
+	{
+		uint64_t rendererKey;
+		uint64_t implKey;
+		uint64_t skeletonHostKey;
+		char raiseReasonOnRendererKey[256];
+		uint32_t externalEntriesOnRendererKey;
+		uint32_t reserved;
+	};
+	try
+	{
+		if (keys && keysSize != sizeof(LiveHostKeys))
+			return -1;
+		const bool vpv = vpvPathway != 0;
+		if (resultSize != sizeof(SceneDetectorResult) || (vpv && answerSize != sizeof(Vpv::Skeleton::SceneAnswer)))
+			return -1;
+		if (!luma || width == 0 || height == 0 || frames == 0 || !results || !raiseReason || raiseReasonSize == 0 || !externalEntries)
+			return -1;
+		if (vpv && (!answers || !billSceneAnalyses || !u7UnknownFallbackEngaged))
+			return -1;
+		if (!std::isfinite(sourceRateHz) || sourceRateHz <= 0.0)
+			return -1;
+		struct TestHost
+		{
+			SceneDetector sceneDetector;
+		} host;
+		SceneTestScope scope;   // declared first: destroyed last, after the module and the hub query
+		const void* key = &host;
+		if (vpv)
+		{
+			scope.host = &host;
+			if (!VpvHostAccess::RegisterSceneTestHost(&host, sourceRateHz))
+				return -1;
+			scope.hostRegistered = true;
+			key = VpvHostAccess::PrepareSceneLiveHost(&host);
+			if (!key)
+				return -1;
+		}
+		std::atomic<uint64_t> clockUs{ 1000 };
+		Vpv::Skeleton::SkeletonModule module([](ConfigFile&) { return false; }, [&clockUs]() { return clockUs.fetch_add(1); });
+		module.SetWorkerThreadsForTesting(false);
+		Vpv::Resync::ResyncExtension resync;
+		LiveHubScope hub(&module);
+		const auto life = [&](RE::Lifecycle kind)
+		{
+			RE::LifecycleFacts f;
+			f.host = key;
+			f.kind = kind;
+			module.OnLifecycle(f);
+		};
+		if (vpv)
+		{
+			RE::LifecycleFacts rf;
+			rf.host = key;
+			rf.kind = RE::Lifecycle::SettingsApplied;
+			rf.subject = "on";
+			resync.OnLifecycle(rf);
+		}
+		life(RE::Lifecycle::GpuCreated);
+		life(RE::Lifecycle::SettingsApplied);
+		const size_t pixels = static_cast<size_t>(width) * height;
+		const auto deliver = [&](size_t frameIndex)
+		{
+			VpSkeleton::SourceFrameView v;
+			v.seq = frameIndex + 1;
+			v.luma = luma + frameIndex * pixels;
+			v.width = width;
+			v.height = height;
+			v.strideSamples = width;
+			v.msbShift = 6;
+			VpFrameAnalysis::SourceFrameTap::Deliver(key, v);
+		};
+		SceneDetectorResult* out = static_cast<SceneDetectorResult*>(results);
+		Vpv::Skeleton::SceneAnswer* answerOut = static_cast<Vpv::Skeleton::SceneAnswer*>(answers);
+		const ValidAnalysisSourceStub source;
+		const VideoState state;
+		bool allTrue = true;
+		deliver(0);
+		for (size_t i = 0; i < frames; ++i)
+		{
+			const int64_t seq = static_cast<int64_t>(i + 1);
+			if (i + 1 < frames)
+				deliver(i + 1);   // the frame ahead arrives at ingest, before this frame renders
+			if (vpv)
+			{
+				RE::IngressContext c;
+				c.host = key;
+				c.seq = seq;
+				c.queueGeneration = 1;
+				c.stateKey = 0x1000;
+				c.formatKey = 7;
+				c.frameCounter = seq;
+				c.timestamp = seq * 1000;
+				c.ticksPerSecond = 24000;
+				c.measuredRateHz = sourceRateHz;
+				resync.OnIngress(c);
+			}
+			clockUs.fetch_add(40000);
+			RE::FrameContext begin;
+			begin.host = key;
+			begin.phase = RE::FramePhase::Begin;
+			begin.seq = seq;
+			if (vpv)
+				resync.OnFrame(begin);
+			module.OnFrame(begin);
+			if (VpSkeleton::AnalysisLane* lane = module.LaneOf(key))
+			{
+				int steps = 0;
+				while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++steps < 10000) {}
+			}
+			const bool handled = VpvHostAccess::AnalyzeScene(host, out[i], false, source, nullptr, 0, 0, size_t{ 0 },
+				uint64_t{ i + 1 }, int64_t{ 0 }, uint64_t{ 0 }, state, true);
+			allTrue = allTrue && handled;
+			if (vpv)
+			{
+				Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+				answerOut[i] = demand ? demand->SceneOf(key, i + 1) : Vpv::Skeleton::SceneAnswer();
+			}
+			RE::FrameContext after;
+			after.host = key;
+			after.phase = RE::FramePhase::AfterRender;
+			after.seq = seq;
+			module.OnFrame(after);
+		}
+		const std::string reason = module.RaiseReasonOf(key);
+		const size_t n = (std::min)(reason.size(), raiseReasonSize - 1);
+		std::memcpy(raiseReason, reason.data(), n);
+		raiseReason[n] = '\0';
+		*externalEntries = module.ExternalEntriesOf(key);
+		if (keys)
+		{
+			LiveHostKeys report = {};
+			const void* rendererKey = &host;
+			report.rendererKey = reinterpret_cast<uint64_t>(rendererKey);
+			report.implKey = reinterpret_cast<uint64_t>(key);
+			// The host the module itself holds state for (it creates it from the lifecycle events it was sent), not copied from implKey.
+			const void* seen[] = { key, rendererKey };
+			for (const void* candidate : seen)
+				if (module.OverloadStateOf(candidate) != nullptr)
+				{
+					report.skeletonHostKey = reinterpret_cast<uint64_t>(candidate);
+					break;
+				}
+			const std::string rendererReason = module.RaiseReasonOf(rendererKey);
+			const size_t m = (std::min)(rendererReason.size(), sizeof(report.raiseReasonOnRendererKey) - 1);
+			std::memcpy(report.raiseReasonOnRendererKey, rendererReason.data(), m);
+			report.externalEntriesOnRendererKey = static_cast<uint32_t>(module.ExternalEntriesOf(rendererKey));
+			std::memcpy(keys, &report, sizeof(report));
+		}
+		if (vpv)
+		{
+			bool engaged = false;
+			if (!VpvHostAccess::ReadSceneTestHost(&host, *billSceneAnalyses, engaged))
+				return -1;
+			*u7UnknownFallbackEngaged = engaged ? 1 : 0;
+		}
+		life(RE::Lifecycle::GpuReleased);
 		return allTrue ? 1 : 0;
 	}
 	catch (...)
