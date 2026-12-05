@@ -467,7 +467,7 @@ namespace TdV2
 	}
 
 	// Configure-time initial tier selection handling Owner Q8b (laptop native 4K -> ReducedAnchor visibly)
-	// and measured slice headroom vs tdMinMs / tdWantMs (from AdmissionTable).
+	// and measured slice headroom vs tdMinMs / tdWantMs (the AdmissionFacts fields; Admit removed, owner Q1 2026-12-05).
 	inline TdTier SelectInitialTier(
 		int width,
 		int height,
@@ -501,7 +501,7 @@ namespace TdV2
 		}
 		else if (tdMinMs > 0.0 && sliceMs < tdMinMs)
 		{
-			// Mirrors AdmissionTable.h (tdReduced = sliceMs < tdMinMs): step down to LocalPeaksOnly visibly.
+			// Mirrors the removed AdmissionTable.h Admit (owner Q1 2026-12-05) rule (tdReduced = sliceMs < tdMinMs): step down to LocalPeaksOnly visibly.
 			tier = TdTier::LocalPeaksOnly;
 			reason = "slice < tdMinMs (AdmissionTable tdReduced) -> local peaks only";
 		}

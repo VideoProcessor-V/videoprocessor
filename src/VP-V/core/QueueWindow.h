@@ -110,7 +110,7 @@ AheadDemand MaxAheadNeed(const std::vector<AheadDemand>& active);
 // Feeds the ACTIVE consumers' declared needs into the terms (the largest one and who declared it; none = no active ahead consumer).
 void SetAheadConsumers(QueueWindowTerms& t, const std::vector<AheadDemand>& active);
 
-// Slice C wiring (lead 11; OD 11-14, design s10): what the window hands S-3a's PlanAhead (core/AdmissionTable.h AdmissionFacts::
+// Slice C wiring (lead 11; OD 11-14, design s10): what the window hands S-3a's PlanAhead (removed, owner Q1 2026-12-05; core/AdmissionTable.h AdmissionFacts::
 // aheadFeed, this struct itself: no parallel consumer list there), so the scheduler computes the SAME ahead-compute limit as the window:
 // the same active consumers with their declared needs, the same queue frames ahead (the window's ahead, the bound DeriveWindow applies)
 // and the same ceiling (AheadCeiling.h). The window's own aheadCompute rides along and S-3a's AheadCompute checks both agree before any
@@ -178,7 +178,7 @@ private:
 // or reduce what's calculated early") ----------------------------------------------------------------------------------------------
 // A memory shortage is PLANNED away before frames are demanded, never met by eviction. The memo describes what its ahead work costs
 // (SkeletonMemo::MakeAheadNeed); the scheduler's Configure-time admission (S-3a S3) plans the depth per product with THE ladder below
-// (S3's PlanAhead calls PlanAheadLadder: one copy of the law); the memo enforces the plan (SkeletonMemo::SetAheadPlan: beyond its
+// (S3's PlanAhead, removed owner Q1 2026-12-05, called PlanAheadLadder: one copy of the law); the memo enforces the plan (SkeletonMemo::SetAheadPlan: beyond its
 // planned depth = AcquireCause::NotPlannedAhead, made at its render) and asks the VRAM ledger for ONE LEVEL PER LADDER STEP
 // (SkeletonMemo::GpuNeedLevels), so a short grant gives the largest plan that fits, never 0 (amendment M6).
 
