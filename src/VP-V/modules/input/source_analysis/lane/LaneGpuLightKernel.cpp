@@ -133,23 +133,23 @@ namespace VpLaneProducts
 		return false;
 	}
 
-	bool LightLevelKernel::FullRecorded(uint64_t seq) const
+	bool LightLevelKernel::FullRecorded(uint64_t epoch, uint64_t seq) const
 	{
 		for (const auto& e : m_history)
-			if (e.first == seq)
-				return e.second;
+			if (e.epoch == epoch && e.seq == seq)
+				return e.full;
 		return false;
 	}
 
-	void LightLevelKernel::Record(uint64_t seq, bool full)
+	void LightLevelKernel::Record(uint64_t epoch, uint64_t seq, bool full)
 	{
 		for (auto& e : m_history)
-			if (e.first == seq)
+			if (e.epoch == epoch && e.seq == seq)
 			{
-				e.second = full;
+				e.full = full;
 				return;
 			}
-		m_history.push_back(std::make_pair(seq, full));
+		m_history.push_back(HistoryEntry{ epoch, seq, full });
 		if (m_history.size() > kHistoryKept)
 			m_history.erase(m_history.begin());
 	}
@@ -218,7 +218,7 @@ namespace VpLaneProducts
 		// The one-pole state: the product's own frame seq - 1, only when it was made in the full mode and is another texture.
 		pl_tex prev = c.OwnPrev(0);
 		const bool usePrev = full && c.seq > 0 && prev != nullptr && prev != c.out[0] && prev->params.w == g.gw &&
-			prev->params.h == g.gh && FullRecorded(c.seq - 1);
+			prev->params.h == g.gh && FullRecorded(c.epoch, c.seq - 1);
 		m_resetUnexpected = full && !usePrev && !m_history.empty();
 		m_lastFull = full;
 		m_lastUsedPrev = usePrev;
@@ -235,7 +235,7 @@ namespace VpLaneProducts
 			kern.radius, usePrev ? 0 : 1, full ? 0 : 1 };
 		if (!RunPass(in))
 			return Fail(c, "P12: the block pass failed to build or dispatch");
-		Record(c.seq, full);
+		Record(c.epoch, c.seq, full);
 		return true;
 	}
 
