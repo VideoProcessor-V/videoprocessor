@@ -682,6 +682,139 @@ namespace TdV2PtdRedNs
 		}
 
 		// =========================================================================
+		// P-TD2 D2-C7moving (ptd-spec C7 red contract, moving-object-on-static-background variant).
+		// Fixture: the C6/C7 decorrelated split fixture (smooth wall + white grain G, refs with independent 0.6 sigma grain,
+		// A2 estimator) plus ONE textured object centred on cell (2, 2) that moves +d px/frame horizontally; the background
+		// is static (Still vectors). Only the object cell reports leaked grain, so it is the only guarded cell.
+		//   d = 0.8 * kStillObjectSpeedPx (0.2 px/f): below the quarter-pel speed where every band gate is 1
+		//   (TdV2ReferenceEngine.h kStillObjectSpeedPx; the H gate fades over [0.25, 1.0] px/f). Above it the H band of
+		//   the object is not blended, so there is no fine-band repair for the guard to protect: the case where the guard
+		//   matters is exactly the slow object. Object texture: period 24 px (H-band response of x - G(1 px) x at that
+		//   period is 1 - exp(-2 pi^2 / 24^2) ~ 3.4 %, so the object's H band is mostly grain), raised-cosine window r 10 px.
+		// Asserts (same bars as C7): isolated object cell retention >= 0.98 (1 - d_meas) (RED at c9a7edae8: bilinear tent);
+		// ring cells <= 1 + d_meas and >= their no-add-back value; GPU vs CPU parity (kGpuCpuParityTol).
+		// Engagement (fail closed): K = 2, exactly one guarded cell, the no-add-back retention of the object cell is below
+		// the bar (a real violation), and the object's motion is USED: the fused low band of the object cell tracks the
+		// current object better than the same frame with the object's vectors zeroed (negative control: wrong motion).
+		// The ring visibility measurement is not repeated: it depends only on the add-back field (Ptd_C7 above).
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd2_C7m_MovingObjectViolatingCellKeepsRetentionOnStaticBackground)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd2_C7m_MovingObjectViolatingCellKeepsRetentionOnStaticBackground)
+		{
+			WarpCtx ctx;
+			const int cellsW = 6;
+			const int cellsH = 6;
+			const int vcx = 2;
+			const int vcy = 2;
+			const double sigma = 4.0;
+			const int bits = 10;
+			const double d = 0.8 * kStillObjectSpeedPx;
+			DecorrelatedFixture f = MakeDecorrelatedFixture(cellsW, cellsH, sigma, bits, 7300u);
+			const size_t vIdx = static_cast<size_t>(vcy) * cellsW + vcx;
+			const double objCx = (static_cast<double>(vcx) + 0.5) * f.cellPx;
+			const double objCy = (static_cast<double>(vcy) + 0.5) * f.cellPx;
+			constexpr double kObjR = 10.0;
+			constexpr double kObjAmp = 48.0;
+			constexpr double kObjPeriod = 24.0;
+			auto objectAt = [&](double x, double y, double ox) -> double
+			{
+				const double dx = x - (objCx + ox);
+				const double dy = y - objCy;
+				const double r = std::sqrt(dx * dx + dy * dy);
+				if (r >= kObjR)
+					return 0.0;
+				const double win = 0.5 * (1.0 + std::cos(kPi * r / kObjR));
+				return kObjAmp * win * std::sin(2.0 * kPi * dx / kObjPeriod + 0.4) * std::cos(2.0 * kPi * dy / kObjPeriod);
+			};
+			auto withObject = [&](const TdV2Plane& base, double ox) -> TdV2Plane
+			{
+				TdV2Plane p = base;
+				for (int y = 0; y < p.h; ++y)
+				{
+					for (int x = 0; x < p.w; ++x)
+						p.at(x, y) += objectAt(static_cast<double>(x), static_cast<double>(y), ox);
+				}
+				return p;
+			};
+			// prev(x) = cur(x + d) -> prev vector -d; next(x) = cur(x - d) -> next vector +d (same sign convention as the
+			// pan fixtures: prev rendered at offset 0, cur at +pan, prevMf = -pan).
+			const TdV2Plane sceneCur = withObject(f.scene, 0.0);
+			f.receivedY = withObject(f.receivedY, 0.0);
+			f.prevRef = withObject(f.prevRef, -d);
+			f.nextRef = withObject(f.nextRef, +d);
+			std::fill(f.retainedGrainVar.begin(), f.retainedGrainVar.end(), 0.0);
+			f.retainedGrainVar[vIdx] = 2.0 * sigma * sigma;
+			CellMotionField prevMf = f.still;
+			CellMotionField nextMf = f.still;
+			prevMf.vx[vIdx] = -d;
+			prevMf.cls[vIdx] = RegionMotionClass::Object;
+			nextMf.vx[vIdx] = +d;
+			nextMf.cls[vIdx] = RegionMotionClass::Object;
+			FrameProcessInput in = MakeDecorrelatedInput(f, bits);
+			in.prevPeak.motion = &prevMf;
+			in.nextPeak.motion = &nextMf;
+
+			const Config cfg = DecorrelatedConfig(bits, true);
+			TdV2ReferenceEngine cpu(cfg);
+			const FrameProcessResult r = cpu.ProcessFrame(in, nullptr);
+			Assert::AreEqual(static_cast<size_t>(2), r.activeRefCount, L"C7m engagement: both moving-object refs must be active");
+			Assert::AreEqual(static_cast<size_t>(1), r.guardViolationCells, L"C7m engagement: exactly the object cell must violate");
+			const TdV2Plane candOut = r.outputClean;
+			const double dMeas = MeasureBandBias(f.grain);
+			const double bar = kRetentionStd * (1.0 - dMeas);
+			const RetentionField rf = MeasureRetention(f.receivedY, candOut, r.outputY, cellsW, cellsH, f.cellPx);
+			Assert::IsTrue(rf.rhoNoGuard[vIdx] < bar,
+				Fmt("C7m engagement: object cell no-add-back retention %.4f must be below the bar %.4f", rf.rhoNoGuard[vIdx], bar).c_str());
+
+			// Motion engagement: low-band error of the fused object cell vs the true current object, with and without the
+			// object's vectors (negative control: zeroed vectors, Still class -> 0.2 px misregistration of the texture).
+			const ActiveRect full = ActiveRect::Full(f.w, f.h);
+			auto objectCellLowBandRmse = [&](const TdV2Plane& out) -> double
+			{
+				const ThreeBandPlanes ob = DecomposeActiveBands(out, full, nullptr);
+				const ThreeBandPlanes tb = DecomposeActiveBands(sceneCur, full, nullptr);
+				return std::sqrt(CellMeanSquare(Sub(ob.L, tb.L), vcx, vcy, f.cellPx));
+			};
+			FrameProcessInput inZero = in;
+			inZero.prevPeak.motion = &f.still;
+			inZero.nextPeak.motion = &f.still;
+			TdV2ReferenceEngine cpuZero(cfg);
+			const FrameProcessResult rz = cpuZero.ProcessFrame(inZero, nullptr);
+			const double lowWith = objectCellLowBandRmse(r.outputClean);
+			const double lowZero = objectCellLowBandRmse(rz.outputClean);
+			Assert::IsTrue(lowWith < lowZero,
+				Fmt("C7m engagement: object motion unused (low-band RMSE with vectors %.4f >= zeroed vectors %.4f)", lowWith, lowZero).c_str());
+
+			// Ring cells (static background): never above the input, never below their no-add-back value.
+			for (int dy = -1; dy <= 1; ++dy)
+			{
+				for (int dx = -1; dx <= 1; ++dx)
+				{
+					if (dx == 0 && dy == 0)
+						continue;
+					const size_t ci = static_cast<size_t>(vcy + dy) * cellsW + (vcx + dx);
+					Assert::IsTrue(rf.rho[ci] <= 1.0 + dMeas,
+						Fmt("C7m ring cell (%.0f,%.0f): retention %.4f above the input (1 + d_meas)", vcx + dx, vcy + dy, rf.rho[ci]).c_str());
+					Assert::IsTrue(rf.rho[ci] >= rf.rhoNoGuard[ci],
+						Fmt("C7m ring cell: retention %.4f below its no-add-back value %.4f", rf.rho[ci], rf.rhoNoGuard[ci]).c_str());
+				}
+			}
+
+			// The moving object cell itself (the defect).
+			Assert::IsTrue(rf.rho[vIdx] >= bar,
+				Fmt("C7m moving object cell: retention %.4f < 0.98 * (1 - d_meas) = %.4f (bilinear tent dilutes it)", rf.rho[vIdx], bar).c_str());
+
+			// GPU parity on WARP.
+			GpuEng g(ctx.gpu, cfg);
+			const GpuProcessResult gr = RunGpu(ctx, g, in, nullptr);
+			Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C7m: guard cell count CPU vs GPU");
+			const double par = MaxAbsDiff(r.outputY, gr.outputY);
+			Assert::IsTrue(par <= kGpuCpuParityTol, Fmt("C7m: GPU vs CPU outputY %.6f > %.6f", par, kGpuCpuParityTol).c_str());
+		}
+
+		// =========================================================================
 		// C8: no split -> no carry, anchor or bank writes; frame t+1 carries no foreign grain G_t. CPU + WARP.
 		// RED at c9a7edae8: curClean = receivedY (grain included) seeds carry/anchor and feeds frame t+1.
 		// =========================================================================
