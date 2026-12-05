@@ -37,8 +37,10 @@ class RepoSeeds(unittest.TestCase):
 
     def test_every_d_and_x_site_detected(self):
         # W4-4 (WAIVER-15B-A5 / WAIVER-JPROD-N1B): all core N1 copies (D1-D6, X1-X3, X5-X8) are now 0 at tip and proven by
-        # planted fixtures in Synthetic below. Only the single documented waived X4 RGB P11-absent fallback remains at tip.
-        self.assertEqual(self.sites, {"X4"}, "unexpected findings at tip: %r" % (self.sites,))
+        # planted fixtures in Synthetic below. CF-D A (owner 11-29 OD:1126, ceiling 0): the waived X4 debander tensor fallback
+        # (SPLIT_TENSOR_BODY) is deleted, so nothing remains at tip. The X4 rule stays live: test_update_baseline_refuses_a_rise
+        # plants SPLIT_TENSOR_BODY in VpDebander.cpp and the checker must see it.
+        self.assertEqual(self.sites, set(), "unexpected findings at tip: %r" % (self.sites,))
 
     def test_x2_removed_at_the_tip(self):
         # D8 (d51e276c3) deleted kCutShare / kFadeStepShare / FadeCodes and the GLSL tile-share cut and two-step fade

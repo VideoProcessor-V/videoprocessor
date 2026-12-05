@@ -17,9 +17,11 @@
 //   R-E3-f  compute-once: two readers of the same crop key -> one owner compute; a different crop rect -> a second.
 // RED at c9a7edae8 by construction (ActiveRect, Frame::active, CheckFit's rect, VariantFor's rect, LocalSplitRuns).
 #include "pch.h"
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/PRepairTextureFixtures.h>
 #include <VP-V/tests/support/DispatchPassCensus.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/VariantKey.h>
@@ -353,6 +355,10 @@ namespace VideoProcessorTest
 			p.grainSplit = true;
 			p.memo = rig.memo.get();
 			p.sequence = CropRig::kSeq;
+			// CF-D A: the split needs the shared P11 too (no private tensor): the P11 owner serves the crop variant of the active rect.
+			Assert::IsTrue(rig.memo->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+				Vpv::Regions::kP11CropUnit, Vpv::Regions::MakeP11CropOwnerFill()) == VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"P11 owner registered");
 			pl_frame out{};
 			VpvTestSupport::PassCensus census(rig.dispatch);   // CF-D: the private-pass check reads the passes run (accessor deleted)
 			Assert::IsTrue(deband.Apply(rig.gpu, rig.dispatch, frame, p, out), ExtendedRangeGpuProbe::ToWide(deband.LastError()).c_str());
@@ -361,6 +367,8 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(crop);
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"... under the crop key (reused, not recomputed)");
 			Assert::AreEqual(0, census.Count("VideoProcessor deband: grain split (half"), L"no private low-band pass");
+			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(),
+				ExtendedRangeGpuProbe::ToWide("served by the P10 + P11 crop variants: " + VpvTestSupport::PauseReason(deband)).c_str());
 
 			const std::vector<uint8_t> outBytes = RawBytes(rig.gpu, out.planes[0].texture);
 			Assert::AreEqual(static_cast<size_t>(kCw) * kCh * 2, outBytes.size(), L"r16 output");

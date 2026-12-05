@@ -25,6 +25,7 @@
 // RED at 953515e85: the private passes run (R-A1/A2/A3 census), the crop variant is "not asked" with fieldScale != 1 (R-A2),
 // declined planes are debanded privately (R-A4), the catalog row is absent (R-A4), the tokens are present (R-A5).
 #include "pch.h"
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/support/CropVariantE3bRig.h>
 #include <VP-V/tests/support/LightLevelKernelRig.h>
 #include <VP-V/tests/support/DispatchPassCensus.h>
@@ -599,8 +600,9 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireCounters after = s.memo->CountersOf(VpSkeleton::kP11RegionBlockStats);
 			Assert::IsTrue(after.reusedMemo + after.reusedLane > before.reusedMemo + before.reusedLane,
 				L"the pulse asked P11 for the frame and was served the debander's computation");
+			// Computed() is the compute-once ledger (published fills). ownerFillCalls is not asserted: it also counts the owner's
+			// decline of the DEFAULT key, which every reader asks first (the lane's key) before the sized full-plane key.
 			Assert::AreEqual(uint64_t(1), after.Computed(), L"P11: one compute per (frame, key) with two readers");
-			Assert::AreEqual(uint64_t(1), after.ownerFillCalls, L"P11: one owner fill call (no declined second attempt)");
 			Assert::AreEqual(uint64_t(1), s.memo->CountersOf(VpSkeleton::kP12LightLevel).Computed(), L"P12: one compute per (frame, key)");
 
 			// Control: another frame is one more compute (the counter is live, not stuck at 1).
@@ -873,12 +875,14 @@ namespace VideoProcessorTest
 					(tag + L"the output plane is the input, bit for bit (never debanded without the shared grain split)").c_str());
 				Assert::IsTrue(!deb.LastGrainGuardFallback().empty() || !deb.LastBandMemoFallback().empty(),
 					(tag + L"the reason is shown (LastGrainGuardFallback / LastBandMemoFallback non-empty)").c_str());
+				Assert::IsFalse(VpvTestSupport::PauseReason(deb).empty(), (tag + L"the pause reason the catalog row shows is set").c_str());
 				Logger::WriteMessage((std::string("CF-D R-A4 ") + c.what + ": " + Reasons(deb)).c_str());
 
 				// The next served frame on the same module: released, and it really debands (negative control of the bit-exact check).
 				const pl_frame next = Deband(w, deb, LumaFrame(a.luma), DebandParams(served.memo.get(), kSeq1));
 				Assert::IsTrue(deb.LastGrainGuardFallback().empty() && deb.LastBandMemoFallback().empty(),
 					(tag + L"released on the next served frame: " + ExtendedRangeGpuProbe::ToWide(Reasons(deb))).c_str());
+				Assert::IsTrue(VpvTestSupport::PauseReason(deb).empty(), (tag + L"the pause reason is released by the served frame").c_str());
 				Assert::IsTrue(PictureChanges(Codes(w.gpu, next.planes[0].texture), a.codes) > 0,
 					(tag + L"control: the served frame changes pixels").c_str());
 				deb.Release(w.gpu);

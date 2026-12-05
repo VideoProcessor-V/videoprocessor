@@ -1996,8 +1996,10 @@ namespace VideoProcessorTest
 				opt40.captureAtFrames = { 46 };
 				const SoakLegResult leg40 = RunSoakLeg(opt40, { stairP010 }, env.nvMon, env.cfgPath);
 				AssertLegHealthy(opt40.name, leg40, 1u);
+				// CF-D A: with analysis_lane off the debander's split runs on the shared products the host's owners make (P10 / P10c and
+				// the P11 / P12 full-plane sized keys); the private SplitLowBand this check was written for is deleted.
 				Assert::AreEqual(0, leg40.postWarmupShaderCompiles,
-					L"Phase 9.3: SplitLowBand GLSL recompile thrash detected on 40 steady-state P010 frames");
+					L"Phase 9.3: VpDebander GLSL recompile thrash detected on 40 steady-state P010 frames");
 				if (leg40.shaderCacheLoadedObjects > 0)
 				{
 					Assert::AreEqual(leg40.shaderCacheLoadedObjects, leg40.shaderCacheSavedObjects,

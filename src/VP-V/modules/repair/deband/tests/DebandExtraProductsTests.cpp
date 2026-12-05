@@ -16,6 +16,7 @@
 // the next served frame releases the row and is debanded. RED at 953515e85: the plane is debanded privately and the row does not
 // exist.
 #include "pch.h"
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
 #include <VP-V/core/PipelineSlots.h>
@@ -465,8 +466,9 @@ namespace VideoProcessorTest
 					changed += got[i] != static_cast<double>(srcA[i]) ? 1 : 0;
 				Assert::AreEqual(0, changed, L"the paused plane is the input, bit for bit (never debanded without the shared grain split)");
 			}
-			const std::string why = !debander.LastGrainGuardFallback().empty() ? debander.LastGrainGuardFallback() : debander.LastBandMemoFallback();
+			const std::string why = VpvTestSupport::PauseReason(debander);
 			Assert::IsFalse(why.empty(), L"the debander says why the plane was paused");
+			Assert::IsFalse(debander.LastGrainGuardFallback().empty() && debander.LastBandMemoFallback().empty(), L"... per product too");
 			const RecordingEntranceHost::Call* engaged = host.Last(kRow);
 			Assert::IsNotNull(engaged, L"the catalog row deband.grain_products_missing was synced");
 			Assert::IsTrue(engaged->engaged, L"engaged on the paused frame");

@@ -16,6 +16,7 @@
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
@@ -295,6 +296,12 @@ namespace VideoProcessorTest
 				d.width = kW;
 				d.height = kH;
 				Register(VpSkeleton::kBandMemo, GB::kBandMemoUnit, GB::MakeBandMemoOwnerFill(GB::BandMemoReserveBytes(d), band));
+			}
+			// CF-D A: the debander's split needs the shared P11 too (no private tensor); the production owner serves the crop variants
+			// and the full-plane sized key from this side's P13.
+			void ServeP11()
+			{
+				Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
 			}
 			void ServeP10()
 			{

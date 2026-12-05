@@ -5,6 +5,7 @@
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/GrainReferenceModel.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/lib/GeneralRateAssumed.h>
@@ -1319,6 +1320,16 @@ namespace DetailPulseTestsNs
 			dp.thresholdCodes = 6.0;
 			dp.colorDepth = 10;
 			dp.radiusScale = h / 1080.0;
+			// CF-D A: the debander splits on the shared products only: kBandMemo + P11 for every frame of the run (the same picture;
+			// the look-ahead asks seq + 1, so frames 1..11).
+			std::vector<int> bandedCodes(banded.v.size());
+			for (size_t i = 0; i < bandedCodes.size(); ++i)
+				bandedCodes[i] = static_cast<int>(banded.v[i]);
+			VpvTestSupport::DebandSharedProducts products(g.gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
+				| VpvTestSupport::DebandSharedProducts::kP11, w, h);
+			for (uint64_t s = 1; s <= 11; ++s)
+				products.Offer(s, PulseGpu::LumaFrame(tex), &bandedCodes);
+			dp.memo = products.Memo();
 			for (int mode = 0; mode < 2; ++mode)
 			{
 				const bool debandAhead = mode == 1;
@@ -1332,6 +1343,7 @@ namespace DetailPulseTestsNs
 					dp.sequence = seq;
 					pl_frame cur{};
 					Assert::IsTrue(debander.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(tex), dp, cur, 0), W(debander.LastError().c_str()).c_str());
+					Assert::IsTrue(VpvTestSupport::PauseReason(debander).empty(), W(("served: " + VpvTestSupport::PauseReason(debander)).c_str()).c_str());
 					const Image debandedIn = g.Readback(cur.planes[0].texture);
 					if (k > 0)
 					{
