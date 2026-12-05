@@ -472,8 +472,12 @@ namespace MotionAhead
 		bool outOfMemory = false;
 		auto make = [&](DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
 			D3D11_TEXTURE2D_DESC desc{};
-			desc.Width = static_cast<UINT>(gw); desc.Height = static_cast<UINT>(gh);
-			desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format; desc.SampleDesc.Count = 1;
+			desc.Width = static_cast<UINT>(gw);
+			desc.Height = static_cast<UINT>(gh);
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = format;
+			desc.SampleDesc.Count = 1;
 			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
 			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
 			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
@@ -945,7 +949,9 @@ namespace MotionAhead
 			{
 				if (publishGate.Accept(item.generation, item.fromSeq, item.toSeq))
 				{
-					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp, item.computeEpoch);   // P2: ordered publish
+					// P2: ordered publish
+					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp,
+						item.computeEpoch);
 					const auto published = std::chrono::steady_clock::now();
 					item.stage.voteMs = voteMs;
 					item.stage.extrasMs = flowExtrasMs;
@@ -2342,7 +2348,11 @@ namespace MotionAhead
 				havePrevious = true;
 				previousSequence = rq.to;
 				previousGeneration = rq.generation;
-				previousLuma = cameraOpen ? std::make_shared<const std::vector<uint8_t>>(lumaBuffer) : nullptr; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+				using Luma8 = std::vector<uint8_t>; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+				if (cameraOpen)
+					previousLuma = std::make_shared<const Luma8>(lumaBuffer);
+				else
+					previousLuma.reset();
 			}
 			else
 			{

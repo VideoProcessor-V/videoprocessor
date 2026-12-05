@@ -417,7 +417,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	VpMotion::MatcherSkeletonMemoScope<Dejudder::MotionWarp> memoScope(*dejudder,
 		vectorEstimate.motionEngineWarming ? std::shared_ptr<VpSkeleton::SkeletonMemo>() : vectorEngine.SkeletonMemoFor(bSequence), bSequence);
 	const bool motionEstimated = vectorEngine.Estimate(aSequence, bSequence, ahead, dejudderSourceHz, motionShadowEpoch,
-		!vectorEstimate.motionEngineWarming, *dejudder, [&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted && vpvSettings.vectorDemand); },
+		!vectorEstimate.motionEngineWarming, *dejudder,
+		[&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted && vpvSettings.vectorDemand); },
 		[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
 	memoScope.Release();
 	if (!vectorEstimate.motionEngineWarming) Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
