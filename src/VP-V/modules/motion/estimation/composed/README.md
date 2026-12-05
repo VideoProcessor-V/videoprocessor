@@ -24,7 +24,7 @@ The product form is a BLOCK field, read through the shared plane sampler. A plan
 
 ## Degradations (never silent, rule 25)
 
-* Pair absent or stale: the direction ends at the last reached offset (`Reached`, `Status`, `FallbackCatalog::ComposedVectors`).
+* Pair absent or stale: the direction ends at the last reached offset (`Reached`, `Status`, `product.composed_vectors` in `FallbackCatalog.cpp`).
 * Reverse pair absent (the newest queued frame): the step runs on the pair trust x `noReverseTrust`, uncertainty +2 x `consistencyPx`, plane flagged `degraded`, served and not cached.
 * Beyond the plan (no reader, low latency ahead, queue, ceiling): `Got::OutOfPlan`, counted; the plan's own `note` says what was asked and what was allowed.
 * Byte budget (`Config::budgetBytes`): a plane that would exceed it is refused, `Got::Budget`, counted (`Stats.budgetRefused`); the direction ends there (`Reached`, `Status`).

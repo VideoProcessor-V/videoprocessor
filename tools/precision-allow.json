@@ -47,7 +47,7 @@
       "row": "P6-CHECKERS T-9"
     },
     {
-      "file": "src/VP-V/nets/NetRunner.h", "match": "const bool halfOk = ",
+      "file": "src/VP-V/nets/NetRunner.h", "match": "const bool halfOk = ", "context": "const NetFingerprint& fp = pkg\\.fingerprint;",
       "reason": "fp16 is usable only if the net was trained fp16 or the export proved fp16 within 1 LSB (fp16Allowed); otherwise the next line falls to rgba32f.",
       "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
     },
@@ -67,7 +67,7 @@
       "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
     },
     {
-      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "const bool half = intermediate == TexFormat::Rgba16f",
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "const bool half = intermediate == TexFormat::Rgba16f", "context": "const char\\* FamilyName\\(TexFormat intermediate, int comps\\)",
       "reason": "FamilyName selects the libplacebo format name that matches the already gated intermediate.",
       "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
     },

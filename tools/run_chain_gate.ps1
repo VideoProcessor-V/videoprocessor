@@ -73,6 +73,7 @@ param(
     [switch]$NoSettingsChecks,   # skip the VP-V data checks (settings agent 2026-10-24)
     [switch]$NoPatternLibTests,  # skip the pattern library stand-alone tests (run_pattern_lib_tests.ps1: cl.exe build + run, TQ-RG-C3)
     [switch]$NoPySuites,         # skip the PY lane (every Python unittest suite under tools/, TQ-RG-P1; needs the Release build at the Dll folder)
+    [switch]$NoExpectedRed,      # skip the expected-red lane (tools/run_expected_red.ps1 + pinned-fragment verdict, RA4-L2)
     [switch]$AllowBattery,       # GPU runs need mains power (owner rule); this overrides the check
     [switch]$Footage,            # also run the Footage category with VP_TEST_REQUIRE_FOOTAGE=1 (a missing clip fails)
     [switch]$Corpus,             # also run the Corpus category with VP_TEST_REQUIRE_CORPUS=1 (a missing corpus fails)
@@ -97,6 +98,7 @@ param(
     [string]$LoopTierMode = "1080p60",
     [switch]$LenientDelay,       # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
     [string]$EvaluateTrx = "",   # evaluate an existing TRX through the gate's outcome/marker classifier without running vstest (for offline checks & self-tests)
+    [string]$ExpectedRedTrx = "",# optional existing expected-red TRX to judge via expected_red_verdict.py --use-pinned-fragments --require-fragments (RA4-L2)
     [string]$CoverageFilter = "",# optional names-only filter for check_trx_coverage.py when using -EvaluateTrx
     [string[]]$BetaTrx = @(),    # optional Beta-host TRX file(s) forwarded to check_trx_coverage.py --beta-trx (credits SKIP-FORK-ONLY-PL0004)
     [switch]$NoTrxCoverage,      # skip tools/check_trx_coverage.py (default OFF: coverage runs on every live vstest run)
@@ -219,6 +221,18 @@ if (-not $NoPatternLibTests) {
     if (-not (Test-Path $patternScript)) { throw "pattern library test runner missing: $patternScript" }
     & $patternScript -OutDir (Join-Path $OutDir "pattern-lib") | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw "pattern library self test failed (run_pattern_lib_tests.ps1 exit $LASTEXITCODE)" }
+}
+# RA4-L2: run the expected-red lane (UpstreamPrExpectedRed) by default so unmerged upstream-PR tests stay under the gate
+# rather than running only by hand (tools/run_expected_red.ps1 runs vstest and judges with pinned fragments).
+if (-not $NoExpectedRed) {
+    $expectedRedScript = Join-Path $PSScriptRoot "run_expected_red.ps1"
+    if (-not (Test-Path -LiteralPath $expectedRedScript -PathType Leaf)) { throw "expected-red lane runner missing: $expectedRedScript" }
+    $expectedRedOut = Join-Path $OutDir "expected-red.trx"
+    $ErrorActionPreference = "Continue"
+    & $expectedRedScript -Dll $Dll -TrxPath $expectedRedOut 2>&1 | ForEach-Object { "$_" }
+    $erLiveExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($erLiveExit -ne 0) { throw "expected-red lane failed (tools/run_expected_red.ps1 exit $erLiveExit)" }
 }
 . (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
 $vstestExe = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
@@ -435,7 +449,25 @@ if ($covFilter -and -not $NoTrxCoverage) {
         }
     }
 }
-if ($results.Count -eq 0 -or $bad.Count -gt 0 -or $noGpu.Count -gt 0 -or $unknownMarkers.Count -gt 0 -or $noDedicated.Count -gt 0 -or $noTiming.Count -gt 0 -or $coverageFailed) { "Chain gate: FAILED"; exit 1 }
+$expectedRedFailed = $false
+if ($ExpectedRedTrx) {
+    $verdictScript = Join-Path $PSScriptRoot "expected_red_verdict.py"
+    if (-not (Test-Path -LiteralPath $verdictScript -PathType Leaf)) {
+        "  expected-red verdict script missing: $verdictScript"
+        $expectedRedFailed = $true
+    } else {
+        $ErrorActionPreference = "Continue"
+        & python -I $verdictScript $ExpectedRedTrx --use-pinned-fragments --require-fragments 2>&1 | ForEach-Object { "$_" }
+        $erExit = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($erExit -ne 0) {
+            "  expected-red verdict FAILED (expected_red_verdict.py exit $erExit)"
+            $expectedRedFailed = $true
+        }
+    }
+}
+$gateOtherFail = $results.Count -eq 0 -or $bad.Count -gt 0 -or $noTiming.Count -gt 0 -or $coverageFailed -or $expectedRedFailed
+if ($gateOtherFail -or $noGpu.Count -gt 0 -or $unknownMarkers.Count -gt 0 -or $noDedicated.Count -gt 0) { "Chain gate: FAILED"; exit 1 }
 if ($LoopTier) {
     # The loop tier holds D:\codex\GPU-QUIET itself and runs unattended; SKIP-NO-RIG (exit 0) is reported, not failed.
     & (Join-Path $PSScriptRoot "looprig\run_loop_tier.ps1") -Mode $LoopTierMode -AllowBattery:$AllowBattery -BuildDir (Split-Path -Parent $Dll) | ForEach-Object { "$_" }
