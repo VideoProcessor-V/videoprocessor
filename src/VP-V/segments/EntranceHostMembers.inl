@@ -265,6 +265,7 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 			DebugLog::Log("Source resolution crossfade: VP's signal-domain mix failed (%llu failures); libplacebo's frame "
 				"mixer instead (it clips BTB while the fade runs)", self.crossfadeMixer.Failures());
 	}
+	self.SyncFallback(FallbackCatalog::CrossfadeMix(!ok, false, self.crossfadeMixer.Failures()));
 	return ok;
 }
 
@@ -380,7 +381,11 @@ bool VpvHostAccess::DrawFrame(
 			fade.frame_mixer = &pl_filter_triangle;
 			fade.preserve_mixing_cache = false;
 			if (pl_render_image_mix(s.renderer, &mix, &destWithToast, &fade))
+			{
+				s.SyncFallback(FallbackCatalog::CrossfadeMix(true, false, s.crossfadeMixer.Failures()));
 				return true;
+			}
+			s.SyncFallback(FallbackCatalog::CrossfadeMix(true, true, s.crossfadeMixer.Failures()));
 			if (!s.rebaseFadeFailedLogged)
 			{
 				DebugLog::Log("Source resolution: the crossfade could not be rendered; the change is shown at once");
@@ -388,6 +393,8 @@ bool VpvHostAccess::DrawFrame(
 			}
 		}
 	}
+	else
+		s.ReleaseFallback("crossfade mix");
 	VpvImpl::DrainEntranceBeforeRender(s);
 	return s.temporalRenderer.Render(
 		s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,

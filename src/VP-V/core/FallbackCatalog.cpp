@@ -985,6 +985,19 @@ namespace FallbackCatalog
 		return engaged ? Engaged("DV deband", reason.empty() ? std::string("off (fallback)") : reason) : Released("DV deband");
 	}
 
+	Decision CrossfadeMix(bool vpMixFailed, bool frameMixerFailed, unsigned long long failures)
+	{
+		if (!vpMixFailed)
+			return Released("crossfade mix");
+		if (frameMixerFailed)
+			return Engaged("crossfade mix", "source-resolution change shown at once (no crossfade)");
+		std::string reason = "libplacebo frame mixer during the source-resolution crossfade: "
+			"below-black/above-white clipped while the fade runs";
+		if (failures)
+			reason += " (" + std::to_string(failures) + " failures)";
+		return Engaged("crossfade mix", reason);
+	}
+
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
@@ -1004,6 +1017,7 @@ namespace FallbackCatalog
 			"capture extension",
 			"Colour appearance",
 			"composed vectors",
+			"crossfade mix",
 			"custom hooks",
 			"deband",
 			"detail pulse",

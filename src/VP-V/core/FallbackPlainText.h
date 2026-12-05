@@ -134,6 +134,7 @@ namespace FallbackPlainText
 			{ "entrance once fill", "Source-warp occlusion fill is off on pre-processed frames" },
 			{ "re-base precision", "Resolution re-basing is running at lower intermediate precision" },
 			{ "ingress switches", "Capture-thread settings switches could not be updated; keeping built-in defaults" },
+			{ "crossfade mix", "Source-resolution crossfade is using the simpler frame mixer (black and white extremes are clipped), or the change is shown at once" },
 			{ "extended range one-pass carry", "Extended-range highlight and shadow protection is running in multi-pass fallback" },
 			{ "temporal entrance", "Temporal entrance history was paused for this frame" },
 			{ "presentation owner", "Every-refresh presentation was withheld for this frame" },
