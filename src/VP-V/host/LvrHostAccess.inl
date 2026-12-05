@@ -892,6 +892,15 @@ namespace VpvLvrHelpers
 		}
 		if (effectiveVpv.renderAhead && !s.vpvSettings.renderAhead)
 			s.renderAheadEpoch.Invalidate();
+		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(effectiveVpv.temporalDetail);
+		if (s.renderAheadPresenter.SetTemporalDetail(td))
+		{
+			const char* const mode = td.mode == RenderAhead::TdEpochMode::On ? "on" :
+				td.mode == RenderAhead::TdEpochMode::Shadow ? "shadow" : "off";
+			const std::string text = "temporal detail " + std::string(mode) + ", " + std::to_string(td.aheadFrames) +
+				" ahead: the render-ahead gate starts again";
+			DiagnosticHistory::Global().RecordDecision("ra-epoch", text.c_str(), static_cast<int64_t>(td.Key()));
+		}
 		s.vpvSettings = effectiveVpv;
 		++s.activeSettingsGeneration;
 		s.UpdatePipelineSlots(s.vpvSettings);
