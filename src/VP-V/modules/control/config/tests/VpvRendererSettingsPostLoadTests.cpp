@@ -457,7 +457,7 @@ namespace VideoProcessorTest
 		}
 
 		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02, P8A-04 (B9 M-1):
-		// CopyLive must copy EVERY SINGLE ONE of the 170 live-safe fields hashed by Fingerprint(..., false)
+		// CopyLive must copy EVERY SINGLE ONE of the 169 live-safe fields hashed by Fingerprint(..., false)
 		// (verified individually one-by-one so deleting any single CopyLive line fails closed naming that field)
 		// while rejecting every one of the 7 VpvSchemaValidation::IsVpvRestartKey fields.
 		TEST_METHOD(CopyLiveMatchesFingerprintForAllLiveSafeFieldsAndRejectsSevenRestartKeys)
@@ -502,7 +502,7 @@ namespace VideoProcessorTest
 					(L"CopyLive missed live-only snapshot field: " + wname).c_str());
 			};
 
-			// All 170 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
+			// All 169 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
 			checkLiveField("saturation", [](VpvRenderer::Fields& f) { f.saturation = 12; });
 			checkLiveField("saturationReplaced", [](VpvRenderer::Fields& f) { f.saturationReplaced = !f.saturationReplaced; });
 			checkLiveField("saturationConfigured", [](VpvRenderer::Fields& f) { f.saturationConfigured = 7; });
@@ -553,7 +553,6 @@ namespace VideoProcessorTest
 			checkLiveField("dejudderBlockTaper", [](VpvRenderer::Fields& f) { f.dejudderBlockTaper = !f.dejudderBlockTaper; });
 			checkLiveField("dejudderTaperSad", [](VpvRenderer::Fields& f) { f.dejudderTaperSad = 5.5; });
 			checkLiveField("ditherGrainToleranceScale", [](VpvRenderer::Fields& f) { f.ditherGrainToleranceScale = 2.25; });
-			checkLiveField("ditherVectorsOwn", [](VpvRenderer::Fields& f) { f.ditherVectorsOwn = !f.ditherVectorsOwn; });
 			checkLiveField("fboFloat32", [](VpvRenderer::Fields& f) { f.fboFloat32 = 1; });
 			checkLiveField("preserveExtendedRange", [](VpvRenderer::Fields& f) { f.preserveExtendedRange = !f.preserveExtendedRange; });
 			checkLiveField("extendedRangeMoreCases", [](VpvRenderer::Fields& f) { f.extendedRangeMoreCases = !f.extendedRangeMoreCases; });
@@ -692,7 +691,7 @@ namespace VideoProcessorTest
 			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
 			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
 
-			Assert::AreEqual(170, liveFieldsChecked, L"Every single one of the 170 CopyLive fields must be checked individually");
+			Assert::AreEqual(169, liveFieldsChecked, L"Every single one of the 169 CopyLive fields must be checked individually");
 
 			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
 			{
@@ -711,10 +710,10 @@ namespace VideoProcessorTest
 			VpvRendererSettings::CopyLive(copiedAll, allLiveEdited);
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, false),
 				VpvRendererSettings::Fingerprint(copiedAll, false),
-				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., false)");
+				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., false)");
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, true),
 				VpvRendererSettings::Fingerprint(copiedAll, true),
-				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., true)");
+				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., true)");
 
 			// Negative control: each of the 7 IsVpvRestartKey fields MUST NOT be copied by CopyLive.
 			auto checkRestartKeyNotCopied = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {
@@ -759,6 +758,40 @@ namespace VideoProcessorTest
 				Assert::AreEqual(nextFp, VpvRendererSettings::Fingerprint(copied, false),
 					(std::wstring(L"CopyLive must match Fingerprint for DV fidelity switch: ") + std::wstring(keys[i].key, keys[i].key + std::strlen(keys[i].key))).c_str());
 			}
+		}
+
+		// P-CONFIG D11 (owner 12-05): interpolation_grain=blend and dither_vectors=own are removed. A file that still holds
+		// them (never opened in Config) reads exactly as the defaults (preserve / auto): same effective settings, same
+		// fingerprint. An invalid value stays a validation fault (negative control).
+		TEST_METHOD(D11RetiredBlendAndOwnReadAsTheDefaults)
+		{
+			auto fingerprintOf = [](const std::string& body)
+			{
+				VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_d11_retired", ".cfg"));
+				{
+					std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"D11: failed to write the fixture");
+					out << "[vprenderer]\n" << body;
+				}
+				ConfigFile config;
+				Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"D11: the fixture loads");
+				VpvRenderer::Fields fields;
+				VpvRendererSettings::ReadProfile(config, "vprenderer", "vprenderer", false, fields);
+				(void)VpvRendererSettings::PostLoad(fields, false);
+				return VpvRendererSettings::Fingerprint(fields, true);
+			};
+			const std::string defaults = fingerprintOf("");
+			Assert::AreEqual(defaults, fingerprintOf("interpolation_grain: preserve\ndither_vectors: auto\n"),
+				L"D11: the explicit defaults read as the defaults");
+			Assert::AreEqual(defaults, fingerprintOf("interpolation_grain: blend\n"), L"D11: a saved blend must read as preserve");
+			Assert::AreEqual(defaults, fingerprintOf("dither_vectors: own\n"), L"D11: a saved own must read as auto");
+			Assert::AreNotEqual(defaults, fingerprintOf("dejudder_gate: period\n"),
+				L"D11 negative control: a live setting away from its default still changes the fingerprint");
+			using RendererProfileConfig::ProfileSchemaHooks::Verdict;
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "interpolation_grain", "foo") == Verdict::Invalid,
+				L"D11 negative control: an invalid interpolation_grain value is still a validation fault");
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "dither_vectors", "foo") == Verdict::Invalid,
+				L"D11 negative control: an invalid dither_vectors value is still a validation fault");
 		}
 	};
 }
