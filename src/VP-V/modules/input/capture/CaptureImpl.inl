@@ -403,10 +403,21 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		self.SyncFallback(FallbackCatalog::EarlyUpload(false, false, std::string()));
 		self.earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
 		self.SyncFallback(self.earlyRenderUploads.last);
+		self.earlyPoolFullShown = 0;
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
 		return;
 	}
 
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
+	// IN-C3: Stats::noFreeSlot is cumulative since the early upload opened (EarlyUpload::Open resets it).
+	// The reason text carries the count, so it is re-published only when the count doubles (every frame is
+	// counted; the heading is not re-logged on each one).
+	const unsigned long long noSlot = self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().noFreeSlot : 0;
+	if (noSlot == 0 || self.earlyPoolFullShown == 0 || noSlot >= 2 * self.earlyPoolFullShown)
+	{
+		self.earlyPoolFullShown = noSlot;
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(noSlot));
+	}
 	if (self.earlyUpload->IsOpen())
 		return;
 	const SteadyClock::time_point now = SteadyClock::now();

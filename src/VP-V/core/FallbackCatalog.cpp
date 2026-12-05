@@ -626,6 +626,14 @@ namespace FallbackCatalog
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
 	}
 
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot)
+	{
+		if (framesWithoutSlot == 0)
+			return Released("early upload pool full");
+		return Engaged("early upload pool full", std::to_string(framesWithoutSlot) +
+			" frame(s) found every early-upload slot busy and took the render upload");
+	}
+
 	Decision EarlyUploadRenderUploads::Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs)
 	{
 		if (!started)
@@ -1138,6 +1146,7 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload pool full",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",

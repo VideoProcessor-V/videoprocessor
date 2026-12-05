@@ -72,6 +72,7 @@ namespace FallbackPlainText
 			{ "native readback", "Some graphics-card readbacks use a simpler ready check, so analysis results may arrive later" },
 			{ "early upload", "Early upload of frames to the graphics card is off" },
 			{ "early upload frames", "Early upload is holding fewer frames than requested" },
+			{ "early upload pool full", "Some frames found every early-upload slot busy and were uploaded at render time instead" },
 			{ "picture precision", "The picture is processed in 16-bit float steps (below 12-bit precision)" },
 			{ "libplacebo errors", "The graphics library hit an internal error and is drawing a simpler picture" },
 			{ "capture extension", "The capture card's frames are converted on the processor instead of the graphics card" },

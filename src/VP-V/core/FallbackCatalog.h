@@ -236,6 +236,8 @@ namespace FallbackCatalog
 	Decision NativeReadback(unsigned liveWithoutFence, unsigned long long copiesIssuedLate, unsigned long long signalsRefused = 0,
 		unsigned long long framesNotEnded = 0);
 	Decision EarlyUpload(bool requested, bool open, const std::string& error);
+	// IN-C3: every frame that found no free early-upload slot (cumulative since the early upload opened).
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot);
 
 	struct EarlyUploadRenderUploads
 	{
