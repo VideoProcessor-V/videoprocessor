@@ -643,7 +643,9 @@ bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, c
 	catch (const std::exception& e)
 	{
 		rgbCpuFormatterSignature.clear();
+		// VPV-FALLBACK native-rgb-gpu-unpack: the row is engaged below with a constant reason (no per-frame text)
 		DebugLog::Log("VP-V native RGB CPU fallback failed: %s", e.what());
+		EngageFallback("native RGB GPU unpack", "The CPU conversion failed as well; native RGB frames are being dropped");
 		return false;
 	}
 }
