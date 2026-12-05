@@ -195,16 +195,15 @@ void UpdateIntentInterpreter(VpvGuiInternal::DialogState& s,
 			status = IntentStatus();
 	}
 	s.intentStatus = status;
-	const std::string keys[4] = {
+	const std::string keys[3] = {
 		IntentInterpreter::MotionLogKey(status.motion),
-		IntentInterpreter::AmbientLogKey(status.ambient),
 		IntentInterpreter::BlackLogKey(status.black),
 		IntentInterpreter::DisplayIntentLine(status.display)
 	};
-	static const char* const kNames[4] = {
-		"Motion intent", "Ambient", "Black", "Display"
+	static const char* const kNames[3] = {
+		"Motion intent", "Black", "Display"
 	};
-	for (int i = 0; i < 4; ++i)
+	for (int i = 0; i < 3; ++i)
 	{
 		if (keys[i] == s.intentLogKeys[i])
 			continue;

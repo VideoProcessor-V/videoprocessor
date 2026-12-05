@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 
@@ -481,6 +483,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 	unsigned long long Module::JndHits() const { return jndHits; }
 	unsigned long long Module::JndFallbacks() const { return jndFallbacks; }
 	const std::string& Module::LastJndFallback() const { return lastJndFallback; }
+	const std::string& Module::LastCropProductNote() const { return lastCropNote; }
+	bool Module::LastCropBandsMissing() const { return lastCropBandsMissing; }
 	unsigned long long Module::EdgeMapHits() const { return edgeMapHits; }
 	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
 	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
@@ -543,6 +547,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastGrainGuardFallback.clear();
 		lastBandMemoFallback.clear();
 		lastJndFallback.clear();
+		lastCropNote.clear();
+		lastCropBandsMissing = false;
 		lastEdgeMapFallback.clear();
 		lastGrainProductsMissing.clear();
 	}
@@ -592,7 +598,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
-		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameGrainMissing;
+		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameGrainMissing, frameCropNote;
+		bool frameCropBandsMissing = false;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -756,7 +763,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const int nativeW = (std::max)(1, static_cast<int>(std::lround((params.fieldScaleX > 0.0 ? params.fieldScaleX : params.fieldScale)
 				* luma->params.w)));
 			const int regionBlock = RegionEvidence::BlockSizeFor(nativeH);
-			std::string p11Why;
+			std::string p11Why, cropNoteP11, cropNoteP12;   // M3: the success lines of the crop products this plane read
 			std::string p12Why;   // why no P12 light level reached the shader (set where a read is declined; read after the acquisitions)
 			GrainSplit::Gpu::ActiveRect fullRect;   // CF-D A: the whole native luma plane, the stamp of the full-plane owner products
 			fullRect.x1 = nativeW;
@@ -862,6 +869,11 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
 						p11Org[0] = static_cast<float>(static_cast<double>(nativeRect.x0) / spanX);
 						p11Org[1] = static_cast<float>(static_cast<double>(nativeRect.y0) / spanY);
+						cropNoteP11 = "P11 crop rect (" + std::to_string(nativeRect.x0) + "," + std::to_string(nativeRect.y0) + ")-("
+							+ std::to_string(nativeRect.x1) + "," + std::to_string(nativeRect.y1) + ") block " + std::to_string(regionBlock)
+							+ ": " + cp->note;
+						if (!cp->bands)
+							frameCropBandsMissing = true;
 					}
 					if (!p11Crop)
 						memoP11 = VpSkeleton::AcquireResult();
@@ -892,6 +904,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
 						p12Org[0] = static_cast<float>(static_cast<double>(nativeRect.x0) / spanX);
 						p12Org[1] = static_cast<float>(static_cast<double>(nativeRect.y0) / spanY);
+						cropNoteP12 = lp->note;
 						++jndHits;
 					}
 					if (!p12Crop)
@@ -902,6 +915,9 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						if (frameJndFallback.empty())
 							frameJndFallback = p12Why + "; private JND path";
 					}
+					if (frameCropNote.empty() && (!cropNoteP11.empty() || !cropNoteP12.empty()))
+						frameCropNote = cropNoteP11 + (cropNoteP11.empty() || cropNoteP12.empty() ? "" : "; ")
+							+ (cropNoteP12.empty() ? "" : "P12 crop: ") + cropNoteP12;
 					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
 						Vpv::Regions::EdgeMapVariantFor(lw, lh, lumaRect));
 					pl_tex emc = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
@@ -1543,6 +1559,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastGrainGuardFallback = frameGuardFallback;
 		lastBandMemoFallback = frameBandFallback;
 		lastJndFallback = frameJndFallback;
+		lastCropNote = frameCropNote;
+		lastCropBandsMissing = frameCropBandsMissing;
 		lastEdgeMapFallback = frameEdgeMapFallback;
 		lastGrainProductsMissing = frameGrainMissing;   // released by the next frame every plane of which was served
 		if (mainFrame)

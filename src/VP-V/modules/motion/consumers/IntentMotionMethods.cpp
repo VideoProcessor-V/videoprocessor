@@ -17,12 +17,11 @@ namespace Vpv
 		// The switches and settings from the active profile (render loop, per frame;
 		// each consumer logs only on a change).
 		void Configure(MotionIntentState& state, const VpvRenderer::Fields& s,
-			const ContentIntent::Observer* contentIntent, bool appearanceActive)
+			const ContentIntent::Observer* contentIntent)
 		{
 			IntentInterpreter::Switches switches;
 			switches.content = s.intentContent;
 			switches.motion = s.intentMotion;
-			switches.ambient = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);   // CF1-G7b
 			switches.black = s.intentBlack != BlackIntentMode::Off;
 			switches.display = s.intentDisplay;
 			IntentInterpreter::MotionSettings motion;

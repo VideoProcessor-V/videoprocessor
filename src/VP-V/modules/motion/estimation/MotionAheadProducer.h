@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Optical flow ahead of display (docs/VP-nvof-ahead.md; owner 2026-10-16: "start
@@ -35,6 +37,7 @@
 #include <VP-V/modules/motion/estimation/OnDemandEstimate.h>
 #include <VP-V/modules/motion/estimation/R6LumaPass.h>
 #include <VP-V/modules/motion/estimation/R6PipelineOverlap.h>
+#include <VP-V/modules/motion/estimation/longpair/LongPairNvof.h>
 
 #include <d3d11.h>
 #include <atlbase.h>
@@ -57,6 +60,17 @@
 namespace MotionAhead
 {
 	namespace OnDemand = ::VpMotion::OnDemand;   // W2-C5b: the on-demand request types (OnDemandEstimate.h)
+
+	// P-NVOF-SPLIT (owner decision 2026-12-05, supersedes the OD-15 interim "one shared stream, camera setting governs all
+	// consumers"): the producer makes TWO pair streams from the same two luma textures. Shared = the one the de-judder, interpolation,
+	// statistics and every other consumer read (temporal hints per the everyday setting, always); Camera = the camera fit's own
+	// stream in its own NVOF session, only while the camera fit consumes pairs (hints per the Camera setting, default OFF).
+	enum class PairStream { Shared, Camera };
+	// The camera stream's own NVOF session: NotWanted (the camera fit does not consume pairs: no session, no extra work), Opening
+	// (wanted, the worker has not tried yet: one more state than the contract's three, never shown as a failure), Open, Failed
+	// (wanted but the second session could not open or died: visible, VectorEngine gates the camera fit and shows
+	// FallbackCatalog::NvofCameraSession; the shared stream is unaffected).
+	enum class CameraSessionState { NotWanted, Open, Failed, Opening };
 
 	// One pair's engine output: S10.5 vectors per 4x4 half-size pixels (the
 	// engine's R16G16_SINT layout, x then y), forward (from -> to) and backward,
@@ -88,8 +102,14 @@ namespace MotionAhead
 		std::vector<float> fbError;
 		// R3 (direct photometric refinement of the camera fit): the pair's engine-size 8-bit luma (halfW x halfH, tightly packed), frame
 		// N-1 and N, shared with the neighbouring pairs (one copy per frame). Filled only while the camera fit consumes the stream
-		// (Producer::CameraConsumes); null otherwise, and then every reader behaves exactly as before.
+		// (Producer::CameraConsumes), and then on the CAMERA stream's Flow (Flow::camera, the camera fit reads only that); null otherwise,
+		// and then every reader behaves exactly as before.
 		std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+		// P-NVOF-SPLIT: the camera stream's pair (the same two frames through the camera's own NVOF session, never hinted unless the
+		// Camera diagnostic setting is on), with its own globals / trust extras and the luma planes above moved onto it. Null for
+		// every pair made while the camera fit does not consume the stream, or while its session is not open: the camera fit then has
+		// NO pair (never the shared one); everything else reads this Flow's own (shared, hinted) fields as before.
+		std::shared_ptr<Flow> camera;
 	};
 	// FlowPtr (std::shared_ptr<const Flow>) is declared in VectorProducts.h.
 
@@ -132,7 +152,9 @@ namespace MotionAhead
 	using HalfLumaPool = VpLaneProducts::HalfLumaPool;
 	bool HalfLuma8(const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLumaPool* pool = nullptr); // PRECISION-OK NVOF-8BIT: thin forwarder to P1 lane owner ComputeEngine8Half
 
-	class Producer
+	// CFA-4: the producer is also the owner of the ONE NVOF session the long-pair service runs on (VpLongPair::INvofExecutor). It runs a
+	// long pair as the THIRD job class of its worker (core pair > on-demand request > long pair, ProducerJobs.h).
+	class Producer : public VpLongPair::INvofExecutor
 	{
 	public:
 		Producer();
@@ -151,6 +173,9 @@ namespace MotionAhead
 		std::shared_ptr<VpMotion::P2Slot> Slot() const { return slot; }
 		using ComputeStampFn = std::function<bool(uint64_t toSeq, VpIndicator::Stamp& out)>;
 		void SetComputeStampSource(ComputeStampFn fn);
+		// MOA-4: the motion-validity epoch read at each pair's compute start (the P2 entry records it; 0 without a source).
+		using ComputeEpochFn = std::function<uint64_t()>;
+		void SetComputeEpochSource(ComputeEpochFn fn);
 		void Stop();
 		bool Running() const { return running.load(std::memory_order_acquire); }
 		// The engine opened and ran at least one pair (the depth decision's "engine").
@@ -162,7 +187,9 @@ namespace MotionAhead
 		// this frame follows a break the sequence does not show (a missed-capture gap,
 		// a film update, a pulldown lock change): no pair with the previous submission
 		// (MotionValidity step 1 F), so the store holds only valid pairs.
-		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false);
+		// framesAhead (MOA-6): the frame's own place in the queue (0 = on screen now, 1 = next to be shown; -1 = unknown), see MotionAhead::DeadlineForFrame.
+		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false,
+			int framesAhead = MotionAhead::kFramesAheadUnknown);
 		// The engine input size the de-judder searches at (its half size, or a
 		// quarter with the half-size inner matcher); 0 = the frame's half size.
 		void SetTargetSize(int w, int h) {
@@ -202,32 +229,38 @@ namespace MotionAhead
 		size_t PendingCapacity() const { return maxPendingJobs.load(std::memory_order_acquire); }
 		// general_rate_fixes for the engine's global vote range (FlowVoteRange).
 		void SetGeneralRates(bool on) { generalRates.store(on, std::memory_order_release); }
-		// Camfix R1 (doc 103 s2: NVOF temporal-hint drift): the engine's temporal hints between consecutive pairs. Camera
-		// setting default OFF (owner 2026-11-12 04:52, doc 91 A/H, register 115 #40: camera hints off until R3); on = a continuous pair runs
-		// with the temporal hints, off = every pair runs with disableTemporalHints (NvOpticalFlow::Engine::Run continuous = false).
-		// A diagnostic switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=1 turns it on at
+		// Camfix R1 (doc 103 s2: NVOF temporal-hint drift): the engine's temporal hints between consecutive pairs. A diagnostic
+		// switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=1 turns the Camera setting on at
 		// construction (no configuration key); Ctrl+I shows the opt-in. Both the scheduled and the on-demand path decide through
 		// HintsApply, so the shown state is the real one.
-		// Interim ruling (coordinator, delegated; owner confirms): "camera hints OFF" (register 115 #40). There are two settings:
-		// Camera (the camera-model fit, default OFF) and Other = everyday (default ON: hints off everywhere worsened slow pans, R1
-		// 120 px/s 59.94p bias +0.036 -> +0.464 px). The pair stream is computed ONCE and shared (rule 21), so the hint state is per
-		// STREAM, not per consumer: while the camera fit consumes the stream (SetCameraConsumes, set by VectorEngine each update) the
-		// Camera setting governs ALL pairs, de-judder, interpolation and every reuse consumer included; otherwise the Other setting
-		// does (audit 55ec5b497 MUST 1; Ctrl+I "nvof temporal hints" names the state in force and why). With the camera default OFF
-		// everyday viewing keeps hints ON. VP_NVOF_TEMPORAL_HINTS=1 turns the Camera setting on (the diagnostic opt-in); Other has no env.
+		// Owner decision P-NVOF-SPLIT 2026-12-05 (supersedes the OD-15 interim one-shared-stream ruling, register 115 #40): there are
+		// two settings and two streams. Other = everyday (default ON: hints off everywhere worsened slow pans, R1 120 px/s 59.94p
+		// bias +0.036 -> +0.464 px) governs the SHARED stream (de-judder, interpolation, statistics, every reuse consumer), ALWAYS,
+		// also while the camera fit is on. Camera (default OFF, owner 2026-11-12 04:52, doc 91 A/H) governs the camera fit's OWN
+		// stream, made in its own second NVOF session only while the camera fit consumes pairs (SetCameraConsumes; CameraSession).
+		// HintsInForce / HintsApply(Shared) never depend on CameraConsumes.
 		enum class HintConsumer { Camera, Other };
+		using PairStream = ::MotionAhead::PairStream;
+		using CameraSessionState = ::MotionAhead::CameraSessionState;
 		void SetTemporalHints(HintConsumer who, bool on) { (who == HintConsumer::Camera ? hintsCamera : hintsOther).store(on, std::memory_order_release); }
 		bool TemporalHints(HintConsumer who) const { return (who == HintConsumer::Camera ? hintsCamera : hintsOther).load(std::memory_order_acquire); }
-		void SetCameraConsumes(bool on) { cameraConsumes.store(on, std::memory_order_release); }
+		// The camera fit consumes the pair stream (VectorEngine, each update). On = the camera session is wanted (opened by the
+		// worker at the next pair); off = closed. A false -> true change is a retry point of a failed open (policy below).
+		void SetCameraConsumes(bool on);
 		bool CameraConsumes() const { return cameraConsumes.load(std::memory_order_acquire); }
-		// The hints state in force for the pairs now being made (what Ctrl+I shows and HintsApply uses).
+		// The hints state in force for the SHARED stream (what Ctrl+I shows first; the camera stream's own state is HintsShown).
 		bool HintsInForce() const
 		{
-			return temporalHintsForTest.load(std::memory_order_acquire) &&
-				TemporalHints(CameraConsumes() ? HintConsumer::Camera : HintConsumer::Other);
+			return temporalHintsForTest.load(std::memory_order_acquire) && TemporalHints(HintConsumer::Other);
 		}
 		// The one snapshot Ctrl+I's "nvof temporal hints" entry is built from (VectorEngine; FallbackCatalog::NvofTemporalHints).
-		struct HintsState { bool cameraActive = false, inForce = true, cameraOn = false, otherOn = true; };
+		// cameraActive = the camera fit consumes pairs (its own session is wanted); cameraOn = the Camera diagnostic setting (the
+		// camera stream is hinted); camera = the camera session's state (Failed = unavailable).
+		struct HintsState
+		{
+			bool cameraActive = false, inForce = true, cameraOn = false, otherOn = true;
+			CameraSessionState camera = CameraSessionState::NotWanted;
+		};
 		HintsState HintsShown() const
 		{
 			HintsState s;
@@ -235,10 +268,48 @@ namespace MotionAhead
 			s.inForce = HintsInForce();
 			s.cameraOn = TemporalHints(HintConsumer::Camera);
 			s.otherOn = TemporalHints(HintConsumer::Other);
+			s.camera = CameraSession();
 			return s;
 		}
-		// The one decision both RunPair call sites use: hints only while in force AND the engine's last pair ended at this pair's first frame.
-		bool HintsApply(bool chainContinuous) const { return chainContinuous && HintsInForce(); }
+		// The one decision every RunPair call site uses, naming its stream: hints only while in force for THAT stream AND the
+		// stream's own engine last pair ended at this pair's first frame (`chainContinuous`: the shared engine's chain for Shared,
+		// the camera engine's own chain for Camera).
+		bool HintsApply(PairStream stream, bool chainContinuous) const
+		{
+			if (!chainContinuous || !temporalHintsForTest.load(std::memory_order_acquire))
+				return false;
+			return TemporalHints(stream == PairStream::Camera ? HintConsumer::Camera : HintConsumer::Other);
+		}
+
+		// P-NVOF-SPLIT: the camera stream's session (see CameraSessionState). Any thread.
+		// Retry policy: a failed open (or a camera run that failed) leaves the state Failed with its error and is NOT retried per
+		// frame. It is retried exactly when (a) the camera consumer turns off and on again (SetCameraConsumes false -> true),
+		// (b) the engine size changes (EnsureSize: a source or settings change), (c) the producer restarts (Start: its re-plan), or
+		// (d) FailCameraSessionOpenForTest is called. While Failed the camera fit is gated (VectorEngine) and the shared stream is
+		// untouched. Closing is lazy: when the camera stops consuming, the worker closes the session (engine, textures, VRAM user) at its
+				// next pair or request, not at once; a paused stream keeps it open until then (owner decision P-NVOF-SPLIT: acceptable).
+		CameraSessionState CameraSession() const;
+		std::string CameraSessionError() const;
+		// CFA-4 (owner 2026-12-05, OD:1176; longpair/README.md): the long pair runs HERE, on the producer's one engine session, as the third
+		// job class: a long pair starts only when no core pair and no on-demand request waits (a waiting one is counted once in
+		// Stats::longPairsDeferred). Called from the long-pair service's thread, never the render thread; blocks until the worker has run
+		// it or declined it (no session yet, a size other than the session's, no hint support, execute / readback failure, stopping),
+		// the decline being the visible reason the service's seeded search then reports. At most kMaxLongPairs wait (the service queues two).
+		// The session is opened WITH external hints only once a long pair carrying a hint asks for it (one reopen, counted in
+		// Stats::longPairReopens; a driver that refuses hints keeps the plain session and says so): until then the session is exactly the
+		// one a producer without long pairs opens. Each long pair moves the engine's temporal-hint chain, so the NEXT core pair of the
+		// shared stream runs unhinted (Stats::longPairChainResets, RequestStats::hintsLost); the camera session is a separate session
+		// and keeps its own chain. The chain cannot be restored: the driver feeds the previous execute's output to the next one.
+		enum : size_t { kMaxLongPairs = 2 };
+		bool RunNvofLongPair(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound) override;
+		// Why the shared session was opened without external hints although a long pair asked for them ("" = it has them, or none asked).
+		std::string LongPairHintsUnavailable() const;
+
+		// Test seam: the next camera session open fails with the error "forced by test" (a producer without a device decides at once).
+		void FailCameraSessionOpenForTest(bool fail);
+		// Test seam: the camera session's VRAM pre-open check refuses (error "video memory (VRAM) refused it: forced short by test"), the
+		// same Failed state and words as a real refusal; a producer without a device decides at once, like FailCameraSessionOpenForTest.
+		void ForceCameraVramShortForTest(bool on);
 
 		// R6 (0a, default OFF): overlap CPU FlowGlobals + FlowExtras + P2Slot publish of pair N with LumaAtTarget(N+1) + NVOF Run(N+1)
 		// on a dedicated bounded FIFO extras thread. Off (default) = zero extra thread, exact synchronous path.
@@ -296,6 +367,8 @@ namespace MotionAhead
 			std::function<bool(const OnDemand::PairRequest& request, OnDemand::Mode mode, Flow& flow)> request;
 			std::function<bool(uint64_t sequence, uint64_t generation)> lostPairStart;
 			std::function<void(uint64_t sequence, bool continuous)> onPairContinuous;
+			// CFA-4: a long pair on the seam's engine (no device): fill `out` (false = declined with `why`); hintBound = ran with its hint.
+			std::function<bool(const VpLongPair::NvofJob& job, VpLongPair::Field& out, bool& hintBound, std::string& why)> longPair;
 		};
 		bool StartForTest(std::shared_ptr<TestEngine> engine);
 
@@ -326,7 +399,14 @@ namespace MotionAhead
 			unsigned long long frames = 0, pairs = 0, dropped = 0, failures = 0, late = 0;
 			double lastPairMs = 0.0, lumaMs = 0.0, extrasMs = 0.0;
 			double pairMsSum = 0.0; /* SK-MV: the sum of all pair times, for the standing-cost line */
-			unsigned long long hintedPairs = 0; /* camfix R1: pairs run with temporal hints */
+			// CFA-4 (long pair, third job class): runs on the shared session; deferred = waited while a core pair or request was chosen
+			// (once per long pair); declined = not run on the session (the service's seeded search takes it, visibly); chainResets = ran
+			// while the temporal-hint chain was live (the next core pair then runs unhinted); reopens = the session was reopened with hints.
+			unsigned long long longPairs = 0, longPairsDeferred = 0, longPairsDeclined = 0, longPairChainResets = 0, longPairReopens = 0;
+			unsigned long long hintedPairs = 0; /* camfix R1: SHARED-stream pairs run with temporal hints (P-NVOF-SPLIT: never the camera stream's) */
+			unsigned long long cameraPairs = 0;        /* P-NVOF-SPLIT: pairs the camera session ran (published with the pair) */
+			unsigned long long cameraHintedPairs = 0;  /* P-NVOF-SPLIT: of those, run with temporal hints (continuous == true; default 0) */
+			double cameraPairMsSum = 0.0;              /* P-NVOF-SPLIT: sum of the camera runs' wall ms (submit -> mapped, as the shared engineMs) */
 			double serviceEmaMs = 0.0;   // Slice 16 D1: EMA of pair service time (ms)
 			double periodMs = 0.0;       // Slice 16 D1: last measured source period (ms; 0 = unknown)
 			bool behind = false;         // Slice 16 D1: sustained late > 0 with serviceEmaMs > periodMs
@@ -366,6 +446,25 @@ namespace MotionAhead
 			std::chrono::steady_clock::time_point deadline{};
 		};
 		void Worker();
+		// CFA-4: one long pair waiting for (or running on) the worker. `out` is the caller's field; the caller blocks on `cv` until `done`.
+		struct LongPairWork
+		{
+			VpLongPair::NvofJob job;
+			VpLongPair::Field* out = nullptr;
+			bool deferredCounted = false;   // under the producer's mutex: Stats::longPairsDeferred counted for this pair
+			std::mutex m;
+			std::condition_variable cv;
+			bool done = false, ok = false, hintBound = false;
+			std::string why;
+		};
+		bool AnyWorkLocked() const { return !requests.Empty() || !jobs.empty() || !longPairQueue.empty(); }
+		// The worker's third job class (engine thread); false only for an exception-grade failure, a decline is a normal answer.
+		bool ProcessLongPair(const std::shared_ptr<LongPairWork>& work);
+		bool RunLongPairOnSession(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound);
+		bool EnsureLongPairTextures(int gridW, int gridH);
+		void ReleaseLongPairTextures();
+		static void FinishLongPair(LongPairWork& work, bool ok, const std::string& why, bool hintBound);
+		size_t FailLongPairsLocked(const char* why);   // under mutex: every waiting long pair declined (stop, restart)
 		bool Process(const Job& job, bool& engineRan);
 		bool ProcessJobForTest(const Job& job);
 		// W2-C5b; false = an engine failure (counted like a job's). engineRan = the engine did work (only that resets the
@@ -389,6 +488,10 @@ namespace MotionAhead
 		{
 			CComPtr<ID3D11Texture2D> flowRead[2];
 			CComPtr<ID3D11Texture2D> costRead[2];
+			// P-NVOF-SPLIT: the camera session's readback copies (system RAM, made with the camera session)
+			CComPtr<ID3D11Texture2D> camFlowRead[2], camCostRead[2];
+			bool cameraRan = false, cameraHinted = false;               // the camera session ran this pair (and hinted)
+			std::chrono::steady_clock::time_point cameraSubmitTime{};   // just before the camera run was submitted (Stats::cameraPairMsSum)
 			CComPtr<ID3D11Query> eventQuery;
 			int halfW = 0, halfH = 0;
 			int lumaSlotA = EngineLumaRing::kNoSlot;
@@ -402,6 +505,7 @@ namespace MotionAhead
 			bool hinted = false;
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
+			uint64_t computeEpoch = 0;   // MOA-4
 			std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
@@ -420,8 +524,11 @@ namespace MotionAhead
 			bool forceOffChain = false;
 			bool generalRates = true;
 			bool hinted = false;
+			bool cameraRan = false, cameraHinted = false;   // P-NVOF-SPLIT: the camera session's run of this pair (Stats::cameraPairs / cameraHintedPairs)
+			double cameraMs = 0.0;                          // its wall ms (Stats::cameraPairMsSum)
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
+			uint64_t computeEpoch = 0;   // MOA-4
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
 			StageSample stage;
@@ -461,8 +568,25 @@ namespace MotionAhead
 		bool DrainStagingSets(bool discard, int targetSlot = -1);
 		bool WaitForLumaSlotFree(int lumaSlot);
 		bool WaitForRequestTexFree();
-		bool SubmitPairAsync(ID3D11Texture2D* a, ID3D11Texture2D* b, int halfW, int halfH, bool continuous, uint64_t timedSequence,
-			bool& ran, int& outSetIndex);
+		// P-NVOF-SPLIT: `cameraContinuous` = the camera stream's hint decision for this pair (HintsApply(PairStream::Camera, the camera
+		// engine's own chain)); the camera session, when open, runs the same two textures into its own textures after the shared run.
+		// cameraRan: it did (the set then carries the camera readback). A camera failure never fails the shared pair.
+		bool SubmitPairAsync(ID3D11Texture2D* a, ID3D11Texture2D* b, int halfW, int halfH, bool continuous, bool cameraContinuous,
+			uint64_t timedSequence, bool& ran, bool& cameraRan, int& outSetIndex);
+		// P-NVOF-SPLIT camera session (worker thread). EnsureCameraSession opens it when wanted (true = open and usable for this size);
+		// CloseCameraSession releases the engine, its textures and its VRAM declaration (the readback copies stay until EnsureSize).
+		bool EnsureCameraSession(int halfW, int halfH);
+		void CloseCameraSession(bool drain);
+		static std::unique_ptr<NvOpticalFlow::Engine> MakeEngine();   // the one factory of NVOF sessions (shared and camera)
+		bool CameraVramRefused(uint64_t bytes, std::string& why);
+		bool ForcedCameraFailure(std::string& why) const;   // a test seam forces the open to fail (why = its words)
+		void ApplyForcedCameraStateLocked();                 // under cameraMutex, camera wanted
+		void ReevaluateForcedCameraState();
+		void FailCameraSession(const std::string& why, bool bySeam = false);
+		void RestartCameraSessionState();
+		void SetCameraSessionState(CameraSessionState state, const std::string& why, bool bySeam = false);
+		// The camera hint chain: the camera engine's last pair ended at `(hintSequence, hintGeneration)` of its own.
+		void NoteCameraRan(uint64_t toSeq, uint64_t generation) { camHintSequence = toSeq; camHintGeneration = generation; }
 		bool MapAndForwardStagingSet(int setIndex, double engineMs);
 		void ReleaseStagingSetMeta(int setIndex);
 		void FailStagingSetRequest(int setIndex, OnDemand::Status status);
@@ -482,13 +606,17 @@ namespace MotionAhead
 		std::deque<Job> jobs;
 		OnDemand::Queue requests;           // W2-C5b, under mutex: taken after waiting `jobs` (core first, ProducerJobs.h)
 		RequestStats requestStats;          // under mutex
-		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;   // LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		// LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;
 		std::atomic<unsigned long long> p1MissSkippedCount;   // MOA-1 skip count, folded into RequestStats::p1MissSkipped
 		bool requestRunning = false;        // W2-C5b, under mutex: the worker is serving a request now
 		bool requestOwnsGeneration = false; // W2-C5b, worker only: a no-walk request set the slot's generation (no job since)
 		uint64_t lastJobMs = 0;             // W2-C5b, under mutex: NowMs() of the last look-ahead job (0 = none yet)
 		bool adoptOverWalk = false;         // W2-C5b, worker only: an Adopt moved the chain while the walk was present
-		bool requestResetHints = false;     // W2-C5b, worker only: a request run reset the temporal hints
+		bool requestResetHints = false;     // W2-C5b, worker only: a request run (CFA-4: or a long pair) reset the temporal hints
+		std::deque<std::shared_ptr<LongPairWork>> longPairQueue;   // CFA-4, under mutex: the third job class (after core pairs and requests)
+		bool longPairHintsWanted = false;   // CFA-4, worker only: open the session with external hints (a long pair with a hint asked for it)
+		std::string longPairHintsWhy;       // CFA-4, under mutex: why the session has no hints although they were asked for
 		std::shared_ptr<TestEngine> testEngine;   // W2-C5b test seam (set before the worker starts)
 		bool stopping = false;
 		std::thread worker;
@@ -507,8 +635,17 @@ namespace MotionAhead
 		}
 		std::atomic<bool> generalRates{ true };
 		std::atomic<bool> hintsCamera{ false };   // camfix R1 (SetTemporalHints, Camera): owner 04:52, default OFF
-		std::atomic<bool> hintsOther{ true };     // camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		// camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		std::atomic<bool> hintsOther{ true };
 		std::atomic<bool> cameraConsumes{ false };   // the camera fit consumes the pair stream (VectorEngine, each update)
+		// P-NVOF-SPLIT camera session state: written by SetCameraConsumes / FailCameraSessionOpenForTest (any thread) and the worker.
+		mutable std::mutex cameraMutex;                                 // guards cameraState / cameraError
+		CameraSessionState cameraState = CameraSessionState::NotWanted;
+		std::string cameraError;
+		bool cameraFailedBySeam = false;   // the Failed state was forced by a test seam (FailCameraSessionOpenForTest / ForceCameraVramShortForTest)
+		std::atomic<bool> failCameraOpenForTest{ false };
+		std::atomic<bool> forceCameraVramShort{ false };
+		std::atomic<bool> cpuOnlyForTest{ false };   // StartForTest: no device, so a "session" is simulated (Open at once unless forced to fail)
 		std::atomic<bool> r6AsyncExtras{ false };    // R6 (0a) opt-in: overlap CPU extras with next NVOF pair (default OFF)
 		R6::ExtrasWorker r6ExtrasWorker;             // started lazily only when r6AsyncExtras is true
 		std::atomic<bool> r6WorkerStarted{ false };  // fast atomic gate: avoids locking r6ExtrasWorker when default OFF
@@ -516,8 +653,11 @@ namespace MotionAhead
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
 		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
-		mutable std::mutex computeStampMutex;               // B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		// B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		mutable std::mutex computeStampMutex;
 		ComputeStampFn computeStampFn;
+		ComputeEpochFn computeEpochFn;   // guarded by computeStampMutex
+		uint64_t CaptureComputeEpoch() const;
 		bool CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const;
 		std::vector<uint8_t> quarterBuffer;
 		std::string error;
@@ -533,6 +673,10 @@ namespace MotionAhead
 		CComPtr<ID3D11DeviceContext> context;
 		NvOpticalFlow::Preset preset = NvOpticalFlow::Preset::Medium;
 		std::unique_ptr<NvOpticalFlow::Engine> engine;
+		std::unique_ptr<NvOpticalFlow::Engine> cameraEngine;   // P-NVOF-SPLIT: the camera stream's own session (SessionKind::Camera), worker only
+		CComPtr<ID3D11Texture2D> camFlowTex[2], camCostTex[2];  // its flow / cost textures (forward, backward)
+		uint64_t camHintSequence = UINT64_MAX, camHintGeneration = 0;   // the "to" frame of the camera engine's last pair (its own hint chain)
+		int cameraTriedW = 0, cameraTriedH = 0;   // the size of the last open attempt (a failure is retried on a size change, not per frame)
 		int sizeW = 0, sizeH = 0;
 		// 105 s3.5: the engine-luma ring replaces the previous / current ping-pong: kLumaRingSlots textures, frames held by key
 		// (generation, sequence). The ring never sizes from the lead; 3 = N-1, N, N+1 (fits inside the 4-6 ahead cap).
@@ -563,6 +707,10 @@ namespace MotionAhead
 		std::vector<uint8_t> testPrevLuma;          // CPU test-seam previous half-luma for deterministic synthetic Flow // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
 		int testPrevHalfW = 0, testPrevHalfH = 0;
 		std::vector<uint8_t> requestLumaBuffer;   // W2-C5b: a request's `from` frame (Adopt / OffChain)
+		CComPtr<ID3D11Texture2D> longPairHintTex;                          // CFA-4: the long pair's hint (R16G16_SINT, grid 4), worker only
+		CComPtr<ID3D11Texture2D> longPairFlowRead[2], longPairCostRead[2];   // CFA-4: its CPU readback copies (system RAM), worker only
+		CComPtr<ID3D11Query> longPairEvent;
+		int longPairGridW = 0, longPairGridH = 0;
 		CComPtr<ID3D11Texture2D> requestTex[2];   // W2-C5b: the off-chain pair (from, to); empty until an OffChain request
 		int requestTexW = 0, requestTexH = 0;
 		std::shared_ptr<VpMotion::P2Slot> slot{ std::make_shared<VpMotion::P2Slot>(MotionAhead::kP2RingPairs) };   // published into (SetSlot injects the engine's)

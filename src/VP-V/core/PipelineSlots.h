@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <algorithm>
@@ -53,6 +55,7 @@ namespace PipelineSlots
 		// Appended (ids are append-only: StageAfter keys use uint8(slot id)); their pipeline position is `order`.
 		ColourDmPre, ColourDmCurve, ColourDmTrims,
 		ScalingShared,
+		RepairTemporalDetail,   // FP4: the temporal-detail read path (order 75, before deband); the picture pass is not connected
 		Count
 	};
 
@@ -82,8 +85,8 @@ namespace PipelineSlots
 		{ Id::RepairEncoding, "repair.encoding", Side::Input, 70, HookPoint::Prepass, Status::Placeholder, Origin::Vp },
 		{ Id::RepairDeband, "repair.deband", Side::Input, 80, HookPoint::Prepass, Status::Built, Origin::Vp },
 		{ Id::RepairTextureRestore, "repair.texture_restore", Side::Input, 90, HookPoint::Prepass, Status::Built, Origin::Vp },
-		{ Id::ScalingRoute4k, "scaling.route_4k", Side::Input, 100, HookPoint::Prepass, Status::Built, Origin::Vp },
-		{ Id::ScalingRefine, "scaling.refine", Side::Input, 110, HookPoint::Prepass, Status::Placeholder, Origin::Vp },
+		{ Id::ScalingRoute4k, "scaling.route_4k", Side::Input, 125, HookPoint::Prepass, Status::Built, Origin::Vp },
+		{ Id::ScalingRefine, "scaling.refine", Side::Input, 127, HookPoint::Prepass, Status::Placeholder, Origin::Vp },
 		{ Id::ScalingChromaUpscale, "scaling.chroma_upscale", Side::Input, 120, HookPoint::Prepass, Status::Placeholder, Origin::Vp },
 		{ Id::MotionVectorDelivery, "motion.vector_delivery", Side::Processing, 130, HookPoint::Host, Status::Partial, Origin::Vp },
 		{ Id::MotionConsumers, "motion.consumers", Side::Processing, 140, HookPoint::Prepass, Status::Built, Origin::Vp },
@@ -106,7 +109,8 @@ namespace PipelineSlots
 		{ Id::ColourDmPre, "colour.dm_pre", Side::Input, 85, HookPoint::Host, Status::Built, Origin::Vp },
 		{ Id::ColourDmCurve, "colour.dm_curve", Side::Processing, 172, HookPoint::Libplacebo, Status::Built, Origin::Vp },
 		{ Id::ColourDmTrims, "colour.dm_trims", Side::Output, 205, HookPoint::PreOutput, Status::Built, Origin::Vp },
-		{ Id::ScalingShared, "scaling.shared", Side::Input, 125, HookPoint::Host, Status::Placeholder, Origin::Vp },
+		{ Id::ScalingShared, "scaling.shared", Side::Input, 129, HookPoint::Host, Status::Placeholder, Origin::Vp },
+		{ Id::RepairTemporalDetail, "repair.temporal_detail", Side::Input, 75, HookPoint::Prepass, Status::Placeholder, Origin::Vp },
 		} };
 		return kSlots;
 	}

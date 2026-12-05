@@ -1,6 +1,6 @@
 # Refine net (`scaling.refine`)
 
-Unit: **scaling** | side: input | order: 110 | status: **placeholder** | hook point: prepass (VP NetRunner, once per source frame)
+Unit: **scaling** | side: input | order: 127 | status: **placeholder** | hook point: prepass (VP NetRunner, once per source frame)
 
 ## Purpose / why
 

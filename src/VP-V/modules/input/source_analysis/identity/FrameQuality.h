@@ -42,7 +42,7 @@ namespace SourceIdentity
 
 		namespace detail
 		{
-			// Out-of-line in CutFadeJudge.cpp (VideoProcessor-Lib): acquires CPU kBandMemo for sigma 1 & 2 (Reflect) into g1/g2 (8-bit codes),
+			// Out-of-line in identity/FrameQuality.cpp (VideoProcessor-Lib): acquires CPU kBandMemo for sigma 1 & 2 (Reflect) into g1/g2 (8-bit codes),
 			// keyed by tile origin/crop inside the frame so distinct T x T tiles on the same seq never alias.
 			bool TryAcquireTileBands(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int T, const TileOrigin& origin,
 				std::vector<float>& g1, std::vector<float>& g2, std::string& fallbackWhy);

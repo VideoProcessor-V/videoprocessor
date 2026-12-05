@@ -708,4 +708,186 @@ namespace ComputeOnceTestsNs
 			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "dispatch_owner"), L"control: the default owner is live");
 		}
 	};
+	// SW-HOSTCORE item 1 (CORE-4): a note more than kKeepFrames behind the row's newest wipes the row ONLY on an era change
+	// (a restart); in the same era it is counted in place, so an already-counted frame noted again stays a duplicate.
+	// Every bar is derived from the registry's own constants (ComputeOnce.h): the base wipes when seq + kKeepFrames < newest.
+	namespace BackwardJump
+	{
+		// The newest frame of the run: two keep windows ahead of frame 0, so kOld is well past the keep window behind it.
+		constexpr int64_t kNewest = 2 * ComputeOnce::kKeepFrames;
+		// An old frame that was counted: kOld + kKeepFrames < kNewest (the base's wipe condition holds by kKeepFrames - 10).
+		constexpr int64_t kOld = 10;
+		static_assert(kOld + ComputeOnce::kKeepFrames < kNewest, "the old note must be a backward jump past the keep window");
+		// All cells of the run stay below the registry's prune threshold, so pruning never removes a counted cell.
+		static_assert(kNewest + 1 < static_cast<int64_t>(ComputeOnce::kPruneAbove), "no prune inside the run");
+
+		ComputeOnce::Caller TestCaller(int id)
+		{
+			ComputeOnce::Caller c;
+			c.address = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1000 + id));
+			c.context = "test";
+			c.contextId = id;
+			return c;
+		}
+
+		// Frames from..to (inclusive, step `step`), one note each, era `era`.
+		void NoteRun(ComputeOnce::Registry& r, int64_t from, int64_t to, int64_t step, uint64_t era)
+		{
+			for (int64_t s = from; s <= to; s += step)
+				r.Note("U1.backward_jump", "v", s, TestCaller(1), era);
+		}
+
+		ComputeOnce::UnitRow OnlyRow(const ComputeOnce::Registry& r)
+		{
+			const std::vector<ComputeOnce::UnitRow> rows = r.Rows();
+			Assert::AreEqual<size_t>(1, rows.size(), L"one (unit, variant) row");
+			return rows[0];
+		}
+	}
+
+	TEST_CLASS(ComputeOnceBackwardJumpTests)
+	{
+	public:
+		// RED on e25669215: the old note wipes the row's cells, so it and the repeat of kNewest both count as first calls
+		// (dupFrames 0, frames kNewest + 3, LiveCells 2).
+		TEST_METHOD(SameEraOldNoteIsCountedInPlaceAndARepeatStaysADuplicate)
+		{
+			using namespace BackwardJump;
+			ComputeOnce::Registry r;
+			NoteRun(r, 0, kNewest, 1, 0);
+			const uint64_t distinct = static_cast<uint64_t>(kNewest + 1);
+			Assert::AreEqual<uint64_t>(distinct, OnlyRow(r).frames, L"the run: one note per frame");
+			r.Note("U1.backward_jump", "v", kOld, TestCaller(2), 0);      // an old, already-counted frame, same era
+			r.Note("U1.backward_jump", "v", kNewest, TestCaller(3), 0);   // the newest frame noted again
+			const ComputeOnce::UnitRow row = OnlyRow(r);
+			Assert::AreEqual<uint64_t>(distinct, row.frames, L"no frame is counted twice as a first call");
+			Assert::AreEqual<uint64_t>(2, row.dupFrames, L"kOld and kNewest are both duplicates (one second call each)");
+			Assert::AreEqual<uint32_t>(2, row.maxPerFrame);
+			Assert::AreEqual<uint64_t>(distinct + 2, row.calls);
+			Assert::AreEqual<size_t>(static_cast<size_t>(distinct), r.LiveCells(), L"the row's cells were not wiped");
+		}
+
+		// Guard (passes on e25669215): the same backward jump in a NEW era is a restart: the row's cells start fresh.
+		TEST_METHOD(NewEraOldNoteIsARestartWithFreshCells)
+		{
+			using namespace BackwardJump;
+			ComputeOnce::Registry r;
+			NoteRun(r, 0, kNewest, 1, 0);
+			r.Note("U1.backward_jump", "v", kOld, TestCaller(2), 1);
+			Assert::AreEqual<size_t>(1, r.LiveCells(), L"the restart wiped the row's old cells");
+			r.Note("U1.backward_jump", "v", kNewest, TestCaller(3), 1);
+			const ComputeOnce::UnitRow row = OnlyRow(r);
+			Assert::AreEqual<uint64_t>(0, row.dupFrames, L"a recompute after a restart is not a second consumer");
+			Assert::AreEqual<uint32_t>(1, row.maxPerFrame);
+			Assert::AreEqual<uint64_t>(static_cast<uint64_t>(kNewest + 1) + 2, row.frames);
+		}
+
+		// Negative control (passes on e25669215): an old frame that was never noted stays a first call in the same era.
+		TEST_METHOD(SameEraOldNeverNotedFrameStaysAFirstCall)
+		{
+			using namespace BackwardJump;
+			ComputeOnce::Registry r;
+			NoteRun(r, 0, kNewest, 2, 0);   // even frames only (kNewest is even)
+			const uint64_t evens = static_cast<uint64_t>(kNewest / 2 + 1);
+			const int64_t neverNoted = kOld + 1;   // odd: never noted, and still a backward jump past the keep window
+			static_assert((kOld + 1) % 2 == 1, "the frame must be one the run skipped");
+			r.Note("U1.backward_jump", "v", neverNoted, TestCaller(2), 0);
+			const ComputeOnce::UnitRow row = OnlyRow(r);
+			Assert::AreEqual<uint64_t>(evens + 1, row.frames, L"a new frame");
+			Assert::AreEqual<uint64_t>(0, row.dupFrames, L"not a duplicate");
+			Assert::AreEqual<uint32_t>(1, row.maxPerFrame);
+		}
+	};
+
+	// SW-HOSTCORE item 7 (SK-8): ComputeOnceModule resets the process-global registries only when the LAST active host is torn
+	// down; a second renderer's teardown must not erase the rows of a renderer that is still running.
+	namespace ModuleHosts
+	{
+		void Lifecycle(Vpv::Diagnostics::ComputeOnceModule& m, RendererExtension::Lifecycle kind, const void* host)
+		{
+			RendererExtension::LifecycleFacts f;
+			f.kind = kind;
+			f.host = host;
+			m.OnLifecycle(f);
+		}
+
+		// One unit row and one GPU pass, recorded after both hosts were created (GpuCreated resets the registries).
+		void RecordActivity()
+		{
+			ComputeOnce::Global().Note("U1.module_hosts", "v", 1, ComputeOnce::Caller());
+			const char* steps[] = { "module hosts pass" };
+			GpuAttribution::Global().Note(steps, 1, steps[0], 1000, "module_hosts");
+		}
+	}
+
+	TEST_CLASS(ComputeOnceModuleHostTests)
+	{
+	public:
+		// RED on e25669215: GpuReleased of host A (still one active host, B) resets both registries.
+		TEST_METHOD(TeardownOfOneOfTwoActiveHostsKeepsTheRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int hostA = 0;
+			int hostB = 0;
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostA);
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostB);
+			RecordActivity();
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostA);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(), L"B is still active: its rows survive A's teardown");
+			Assert::AreEqual<uint64_t>(1, GpuAttribution::Global().Passes(), L"B's GPU attribution survives A's teardown");
+			Lifecycle(module, RendererExtension::Lifecycle::Shutdown, &hostB);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the last active host's teardown resets");
+			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
+		}
+
+		// RED without f3d322c3c: GpuCreated of a second host resets the registries while the first host is still active.
+		TEST_METHOD(GpuCreatedOfASecondHostKeepsTheFirstHostsRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int hostA = 0;
+			int hostB = 0;
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostA);
+			RecordActivity();
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostB);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(), L"A is active: B's GpuCreated keeps A's rows");
+			Assert::AreEqual<uint64_t>(1, GpuAttribution::Global().Passes(), L"A is active: B's GpuCreated keeps A's GPU attribution");
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostA);
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostB);
+		}
+
+		// Negative control: with no active host, a GpuCreated starts a fresh session (the registries reset).
+		TEST_METHOD(GpuCreatedWithNoActiveHostResetsTheRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int host = 0;
+			RecordActivity();   // left over from an earlier session
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &host);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the first active host's GpuCreated resets");
+			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &host);
+		}
+
+		// Negative control (passes on e25669215): one active host; its teardown resets both registries.
+		TEST_METHOD(TeardownOfTheOnlyActiveHostResetsTheRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int host = 0;
+			int stranger = 0;
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &host);
+			RecordActivity();
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &stranger);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(), L"a host that never started changes nothing");
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &host);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the only active host's teardown resets");
+			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
+		}
+	};
 }

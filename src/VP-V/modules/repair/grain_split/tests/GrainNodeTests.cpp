@@ -917,6 +917,7 @@ namespace GrainNodeTestsNs
 			// ---- Part (a): registration failure visibility, tried_ latch, Forget reset, and same-size recovery ----
 			{
 				VpSkeleton::SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				FakeDemand demand;
 				demand.memo = &memo;
 				demand.refuse = true;
@@ -1215,6 +1216,7 @@ namespace GrainNodeTestsNs
 			};
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			ReplaceDemand demand;
 			demand.memo = &memo;
 
@@ -1361,6 +1363,7 @@ namespace GrainNodeTestsNs
 			};
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			CpuDemand demand;
 			demand.memo = &memo;
 
@@ -1452,6 +1455,7 @@ namespace GrainNodeTestsNs
 			const std::vector<uint16_t> p1HalfOnly(p1HalfAndQuarter.begin(), p1HalfAndQuarter.begin() + static_cast<std::ptrdiff_t>(nHalf));
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 42u;
 			const uint64_t kSeqHalfOnly = 43u;
 

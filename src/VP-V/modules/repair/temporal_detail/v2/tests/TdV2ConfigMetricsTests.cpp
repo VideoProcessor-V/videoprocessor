@@ -221,8 +221,26 @@ namespace Tests
 
 				const auto badDec = TdGuardPort::Evaluate(100.0, 64.0, &reg);
 				Assert::IsTrue(badDec.violated, L"20% RMS drop must trigger grain guard violation");
-				// std drops from 10 to 8; target 9.8 -> addBack = (9.8 - 8.0) / (10.0 - 8.0) = 0.9.
-				Assert::AreEqual(0.9, badDec.addBackFraction, 1e-9);
+				// P-TD C6 (ptd-spec.md): pin the guard's CONTRACT, not the linear std-dev formula. The add-back restores
+				// (1 - f) * outH + f * inH, whose energy is A(f) = (1-f)^2 Vo + f^2 Vi + 2 f (1-f) C with C = cov(inH, outH).
+				// Requirement: A(f) == kMinVarianceRetention * Vi (0.98^2 = 0.9604). Evaluate(Vi, Vo) is the CORRELATED
+				// wrapper (C = sqrt(Vi * Vo)), for which the energy must hit the bar exactly; the decorrelated case needs
+				// covariance and is pinned in TdV2PtdContractTests.cpp (EvaluateQuadrature, kind (b)).
+				const double vi = 100.0;
+				const double vo = 64.0;
+				const auto energyOf = [&](double f, double cov) -> double
+				{
+					return (1.0 - f) * (1.0 - f) * vo + f * f * vi + 2.0 * f * (1.0 - f) * cov;
+				};
+				const double reqEnergy = TdGuardPort::kMinVarianceRetention * vi;
+				const double corrEnergy = energyOf(badDec.addBackFraction, std::sqrt(vi * vo));
+				Assert::AreEqual(reqEnergy, corrEnergy, 1e-9 * reqEnergy,
+					L"Correlated operands: restored fine energy must equal 0.9604 * Vi");
+				// Negative control (Rule 3): the same fraction on decorrelated operands (C = 0) must miss the bar, proving the
+				// energy pin discriminates (this is the C6 defect the quadrature law fixes).
+				const double decorrEnergy = energyOf(badDec.addBackFraction, 0.0);
+				Assert::IsTrue(std::fabs(decorrEnergy - reqEnergy) > 1e-3 * reqEnergy,
+					L"Negative control: the correlated fraction on decorrelated operands must not meet the energy bar");
 			}
 
 			TEST_METHOD(WorstAreaMasksIsolateW1ToW4AndExposeHiddenW2Regression)

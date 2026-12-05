@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // libplacebo side of VP's captured-repeat render reuse (WP-24, VP-ONLY; revised 2026-10-25 after

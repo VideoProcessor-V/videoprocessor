@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "NvOpticalFlow.h"
 
@@ -6,6 +8,7 @@
 #include <dxgi.h>
 
 #include <VP-V/core/GpuAttribution.h>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -18,7 +21,7 @@ namespace NvOpticalFlow
 		struct SessionTable
 		{
 			std::mutex mutex;
-			std::map<uint64_t, int> open[2], peak[2];
+			std::map<uint64_t, int> open[3], peak[3];
 			unsigned long long violations = 0;
 		};
 		SessionTable& Table()
@@ -26,7 +29,7 @@ namespace NvOpticalFlow
 			static SessionTable* table = new SessionTable();   // never destroyed: an engine may close during static teardown
 			return *table;
 		}
-		int Index(SessionKind kind) { return kind == SessionKind::Engine ? 0 : 1; }
+		int Index(SessionKind kind) { return kind == SessionKind::Engine ? 0 : kind == SessionKind::Hinted ? 1 : 2; }
 
 		using CreateInstance = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_D3D11_API_FUNCTION_LIST*);
 		NV_OF_D3D11_API_FUNCTION_LIST* List(void* p) { return static_cast<NV_OF_D3D11_API_FUNCTION_LIST*>(p); }
@@ -50,7 +53,7 @@ namespace NvOpticalFlow
 		SessionTable& t = Table();
 		std::lock_guard<std::mutex> lock(t.mutex);
 		int& now = t.open[Index(kind)][adapter];
-		if (kind == SessionKind::Engine && now >= 1)
+		if ((kind == SessionKind::Engine || kind == SessionKind::Camera) && now >= 1)
 			++t.violations;
 		++now;
 		int& high = t.peak[Index(kind)][adapter];
@@ -111,7 +114,7 @@ namespace NvOpticalFlow
 	{
 		SessionTable& t = Table();
 		std::lock_guard<std::mutex> lock(t.mutex);
-		t.open[0].clear(); t.open[1].clear(); t.peak[0].clear(); t.peak[1].clear();
+		for (int i = 0; i < 3; ++i) { t.open[i].clear(); t.peak[i].clear(); }
 		t.violations = 0;
 	}
 
@@ -133,11 +136,12 @@ namespace NvOpticalFlow
 		if (f && handle)
 			f->nvOFDestroy(static_cast<NvOFHandle>(handle));
 		if (handle)
-			Sessions::Closed(SessionKind::Engine, sessionAdapter);
+			Sessions::Closed(sessionKind, sessionAdapter);
 		handle = nullptr;
 	}
 
-	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts)
+	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts, SessionKind kind,
+		bool externalHints)
 	{
 		Close();
 		error.clear();
@@ -177,21 +181,34 @@ namespace NvOpticalFlow
 		}
 		handle = h0;
 		sessionAdapter = Sessions::AdapterKey(deviceIn);
-		Sessions::Opened(SessionKind::Engine, sessionAdapter);   // SK-MV: the one-engine guard counts the open session
+		sessionKind = kind;
+		Sessions::Opened(sessionKind, sessionAdapter);   // SK-MV: the one-engine guard counts the open session (P-NVOF-SPLIT: Engine or Camera)
 		device = deviceIn;
 		context = contextIn;
 		width = w;
 		height = h;
 		costs = wantCosts;
+		hintsEnabled = false;
+		if (externalHints)
+		{
+			// The hint capability is checked first so a refusal carries its own words (the caller opens again without hints).
+			uint32_t hintCap = 0, capSize = 1;
+			if (!f->nvOFGetCaps || f->nvOFGetCaps(h0, NV_OF_CAPS_SUPPORT_HINT_WITH_OF_MODE, &hintCap, &capSize) != NV_OF_SUCCESS || hintCap == 0)
+			{
+				error = "this driver / GPU does not support external hints for optical flow";
+				Close();
+				return false;
+			}
+		}
 		NV_OF_INIT_PARAMS init{};
 		init.width = static_cast<uint32_t>(w);
 		init.height = static_cast<uint32_t>(h);
 		init.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
-		init.hintGridSize = NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
+		init.hintGridSize = externalHints ? NV_OF_HINT_VECTOR_GRID_SIZE_4 : NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;   // hintGridSize >= outGridSize
 		init.mode = NV_OF_MODE_OPTICALFLOW;
 		init.perfLevel = preset == Preset::Slow ? NV_OF_PERF_LEVEL_SLOW : preset == Preset::Fast ? NV_OF_PERF_LEVEL_FAST :
 			NV_OF_PERF_LEVEL_MEDIUM;
-		init.enableExternalHints = NV_OF_FALSE;
+		init.enableExternalHints = externalHints ? NV_OF_TRUE : NV_OF_FALSE;
 		init.enableOutputCost = wantCosts ? NV_OF_TRUE : NV_OF_FALSE;
 		init.predDirection = NV_OF_PRED_DIRECTION_BOTH;
 		init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
@@ -201,10 +218,11 @@ namespace NvOpticalFlow
 			char text[256] = {};
 			uint32_t size = sizeof(text);
 			f->nvOFGetLastError(static_cast<NvOFHandle>(handle), text, &size);
-			error = std::string("optical flow init failed: ") + text;
+			error = std::string(externalHints ? "optical flow (external hints) init failed: " : "optical flow init failed: ") + text;
 			Close();
 			return false;
 		}
+		hintsEnabled = externalHints;
 		D3D11_QUERY_DESC q{};
 		q.Query = D3D11_QUERY_EVENT;
 		queryStart.Release();
@@ -214,22 +232,37 @@ namespace NvOpticalFlow
 
 	void* Engine::Registered(ID3D11Texture2D* texture)
 	{
-		auto it = registered.find(texture);
+		// MOA-7: keyed by (pointer, texture generation). A different generation at a cached address is a recreated texture: the
+		// old registration names a dead resource, so it is unregistered and the new texture registered afresh.
+		const NvOpticalFlow::TextureKey key(texture, NvOpticalFlow::TextureGeneration(texture));
+		auto it = registered.find(key);
 		if (it != registered.end())
 			return it->second;
+		NV_OF_D3D11_API_FUNCTION_LIST* const f = List(functions);
+		for (auto stale = registered.lower_bound(NvOpticalFlow::TextureKey(texture, 0)); stale != registered.end() && stale->first.first == texture;)
+		{
+			f->nvOFUnregisterResourceD3D11(static_cast<NvOFGPUBufferHandle>(stale->second));
+			stale = registered.erase(stale);
+		}
 		NvOFGPUBufferHandle buffer = nullptr;
-		if (List(functions)->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
+		if (f->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
 			return nullptr;
-		registered[texture] = buffer;
+		++registrations;
+		registered[key] = buffer;
 		return buffer;
 	}
 
 	bool Engine::Run(ID3D11Texture2D* from, ID3D11Texture2D* to, ID3D11Texture2D* forward, ID3D11Texture2D* backward,
-		ID3D11Texture2D* forwardCost, ID3D11Texture2D* backwardCost, Result* result, bool continuous)
+		ID3D11Texture2D* forwardCost, ID3D11Texture2D* backwardCost, Result* result, bool continuous, ID3D11Texture2D* hint)
 	{
 		if (!handle)
 		{
 			error = "not open";
+			return false;
+		}
+		if (hint && !hintsEnabled)
+		{
+			error = "this session was opened without external hints";
 			return false;
 		}
 		void* in = Registered(from);
@@ -238,7 +271,8 @@ namespace NvOpticalFlow
 		void* bwd = Registered(backward);
 		void* cost = costs && forwardCost ? Registered(forwardCost) : nullptr;
 		void* bwdCost = costs && backwardCost ? Registered(backwardCost) : nullptr;
-		if (!in || !ref || !fwd || !bwd || (costs && (!cost || !bwdCost)))
+		void* hints = hint ? Registered(hint) : nullptr;
+		if (!in || !ref || !fwd || !bwd || (costs && (!cost || !bwdCost)) || (hint && !hints))
 		{
 			error = "a texture was not accepted by the optical flow engine";
 			return false;
@@ -246,6 +280,7 @@ namespace NvOpticalFlow
 		NV_OF_EXECUTE_INPUT_PARAMS input{};
 		input.inputFrame = static_cast<NvOFGPUBufferHandle>(in);
 		input.referenceFrame = static_cast<NvOFGPUBufferHandle>(ref);
+		input.externalHints = static_cast<NvOFGPUBufferHandle>(hints);   // null without a hint: the SDK's optional input
 		input.disableTemporalHints = continuous ? NV_OF_FALSE : NV_OF_TRUE;
 		NV_OF_EXECUTE_OUTPUT_PARAMS output{};
 		output.outputBuffer = static_cast<NvOFGPUBufferHandle>(fwd);
@@ -287,6 +322,28 @@ namespace NvOpticalFlow
 				GpuAttribution::NoteExternalTimed("nvof execute (wall)", "motion_engine_nvof",
 					static_cast<uint64_t>(result->gpuMs * 1e6 + 0.5));
 		}
+		return true;
+	}
+
+	bool ReadStagingRows(ID3D11DeviceContext* context, ID3D11Texture2D* staging, int rows, size_t rowBytes, uint8_t* dst, HRESULT& hr)
+	{
+		hr = E_POINTER;
+		if (!context || !staging || !dst || rows <= 0 || rowBytes == 0)
+			return false;
+		D3D11_MAPPED_SUBRESOURCE map{};
+		hr = context->Map(staging, 0, D3D11_MAP_READ, 0, &map);
+		if (FAILED(hr) || !map.pData)
+		{
+			if (SUCCEEDED(hr))
+			{
+				context->Unmap(staging, 0);
+				hr = E_FAIL;
+			}
+			return false;
+		}
+		for (int y = 0; y < rows; ++y)
+			std::memcpy(dst + static_cast<size_t>(y) * rowBytes, static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch, rowBytes);
+		context->Unmap(staging, 0);
 		return true;
 	}
 }

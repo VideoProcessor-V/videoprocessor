@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include "PipelineSlots.h"
@@ -175,6 +177,7 @@ namespace PipelineSlots
 			{
 			case Id::InputCapture: case Id::InputSignal: case Id::InputQueueTiming: case Id::InputSourceAnalysis:
 			case Id::ScalingShared:   // function-only scaler unit, no caller yet: changes no picture
+			case Id::RepairTemporalDetail:   // FP4: the read path only (shadow); the picture pass is not connected, so it changes no picture
 			case Id::MotionVectorDelivery: case Id::OutputPresentation: case Id::DriveProjectorControl:
 			case Id::ControlNetRuntime: case Id::ControlDiagnostics: case Id::ControlConfig:
 				break;

@@ -201,10 +201,21 @@ P13 for the planes ON THE RENDER DEVICE in the current render frame. Contract: `
 - Read: `Acquire(kP13SourceRing, seq, AcquireForm::Gpu, VariantKey{plane})` (plane 0/1 first plane = luma of YUV, 2 second, 3
   third; stage 0 for a source frame, stage pictures below). The result is a VIEW: `gpu.resource` = the `pl_tex`, 0 bytes, frame-scoped (released at the next seal),
   render thread only; `SourcePlanes::FactsOf(result)` gives the set (planes, components, `pl_color_repr`, rgb, full range).
-- Declines say why: "seq not offered this frame", "plane absent", "RGB source has no luma plane", "no texture" (Acquire's
-  cause text and the skeleton's Fallbacks entry). Off the render thread: `asked off the render thread`.
-- Not in this slice: the queued-AHEAD ring of refs/118 Phase A/B (packed early-upload slots + the unpack kernel); it stays with
-  the D5 lane and will serve frames ahead behind the same key. Tests: `src/VP-V/tests/SkeletonCoreContextTests.cpp`
+- Post-present slot (CFA-3A P13-AHEAD-VIEWS, owner 2026-12-05 OD:1176): AfterRender keeps the render's plane sets as SLOT-SCOPED sets
+  (`SourcePlanes::KeepForSlot`; the same textures, no copy; `SlotScopedCount(host)` counts them), so in the post-present slot
+  `Acquire(kP13SourceRing, seq, Gpu, {plane 0})` serves the frame just rendered. They are dropped by `EndSlot(host)` or at the next
+  Begin (any seq; a re-render gets its planes again through Entrance). `SkeletonModule::OnAfterPresent` calls `EndSlot` right after
+  the spare slot fires; a set is matched on seq and generation (the latest Entrance offer's). Queued frames whose early upload is attached
+  (Case (ii)) are served by the memo-owned R16 luma unpack with the slot's GPU context; the texture is accounted against the memo's
+  VRAM grant (the ledger's P13 row, `core/ReserveRows.h`).
+- Declines say why: "seq not offered this frame", "plane absent", "RGB source has no luma plane", "no texture", "early upload not
+  attached yet", "early upload slot unavailable", "no GPU context or VRAM grant for queued unpack" (no GPU context), "no VRAM grant
+  for queued unpack" (the context refused the R16 texture against its grant; a device refusal keeps the device's reason),
+  "chroma ahead not built" (Acquire's cause text and the skeleton's Fallbacks entry). Off the render thread: `asked off the render thread`.
+- Chroma ahead is NOT built: the P3 matcher's estimation (P2 / P2m, `DejudderWarp` `MotionWarp::Estimate`) reads luma only; chroma is
+  read by the synthesis warp and occlusion fill, which run at render on their own textures. No reader, so no chroma ahead (re-check
+  when a chroma-reading consumer of queued frames is declared). P13 stays a view product: JobRegistry's "P13 unpack refused" rule is
+  unchanged (the unpack is a fill inside Acquire, not a registered Unpack job). Tests: `src/VP-V/tests/SkeletonCoreContextTests.cpp`
   (`SourcePlaneProviderTests`).
 - Stage pictures (CB slice 18 S1, 2026-11-21; coreplan-CB-18-edgemap.md S1): a VP-V stage that holds a picture of a later
   pipeline stage on the render device (X5: the PRE_KERNEL input of scaling.output, inside its existing hook) offers it with

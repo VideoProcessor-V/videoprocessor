@@ -5,11 +5,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <DebugLog.h>
+#include <VP-V/gui/VpvRpcSidecarPolicy.h>
 #include <VP-V/gui/VpvRpcSidecarServer.h>
 #include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
 
 #include <algorithm>
 #include <array>
+#include <set>
 #include <limits>
 #include <system_error>
 #include <vector>
@@ -95,7 +98,7 @@ VpvRpcSidecarServer::~VpvRpcSidecarServer()
 }
 
 bool VpvRpcSidecarServer::Start(void* dialogWindow, unsigned int requestMessage,
-	uint16_t tcpPort, std::string& error)
+	uint16_t tcpPort, std::string& error, bool allowLan)
 {
 	if (worker_.joinable() || socketsStarted_ || !dialogWindow ||
 		!::IsWindow(static_cast<HWND>(dialogWindow)) || !requestMessage)
@@ -129,7 +132,7 @@ bool VpvRpcSidecarServer::Start(void* dialogWindow, unsigned int requestMessage,
 	}
 	sockaddr_in address{};
 	address.sin_family = AF_INET;
-	address.sin_addr.s_addr = htonl(INADDR_ANY);
+	address.sin_addr.s_addr = htonl(VpvSidecarRpc::BindAddressHostOrder(allowLan));
 	address.sin_port = htons(tcpPort);
 	if (bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
 		listen(listener, 8) == SOCKET_ERROR)
@@ -150,6 +153,8 @@ bool VpvRpcSidecarServer::Start(void* dialogWindow, unsigned int requestMessage,
 	}
 
 	boundTcpPort_ = ntohs(bound.sin_port);
+	allowLan_ = allowLan;
+	refusedPeers_.store(0);
 	dialogWindow_ = dialogWindow;
 	requestMessage_ = requestMessage;
 	{
@@ -312,6 +317,7 @@ void VpvRpcSidecarServer::HandleClient(uintptr_t rawSocket)
 
 void VpvRpcSidecarServer::Run()
 {
+	std::set<std::string> loggedRefusals;   // one log line per refused peer address
 	while (!stopping_.load())
 	{
 		const uintptr_t current = listener_.load();
@@ -331,7 +337,17 @@ void VpvRpcSidecarServer::Run()
 			reinterpret_cast<sockaddr*>(&peer), &peerSize);
 		if (client == INVALID_SOCKET)
 			continue;
-		if (PrivatePeer(peer))
+		if (!VpvSidecarRpc::AcceptPeer(peer, allowLan_))
+		{
+			refusedPeers_.fetch_add(1);
+			char text[INET_ADDRSTRLEN] = {};
+			if (!inet_ntop(AF_INET, &peer.sin_addr, text, sizeof(text)))
+				text[0] = 0;
+			if (loggedRefusals.insert(text).second)
+				DebugLog::Log("VP-V RPC sidecar refused LAN peer %s (rpc_sidecar_allow_lan is off)", text);
+			closesocket(client);
+		}
+		else if (PrivatePeer(peer))
 		{
 			bool shouldHandle = false;
 			{

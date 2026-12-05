@@ -111,6 +111,18 @@ namespace TdV2SchedulerConfigNs
 		return ToLowerAscii(haystack).find(ToLowerAscii(needle)) != std::string::npos;
 	}
 
+	// FP4 (blue 4fd35844e): the shadow / on wording of the TD status helpers when the caller does not pass wiredToLiveRenderer. The read
+	// path IS wired (TdHostConnection) and the picture pass is NOT: the text must say both, and must carry neither the pre-FP4 drop-in
+	// wording ("library ready", "not wired to live renderer") nor a claim that the picture is processed.
+	inline bool SaysReadPathWiredPictureNotConnected(const std::string& text)
+	{
+		const bool hasReadPath = ContainsIcase(text, "read path wired");
+		const bool hasNoPicturePass = ContainsIcase(text, "picture pass not connected");
+		const bool hasStale = ContainsIcase(text, "library ready") || ContainsIcase(text, "not wired to live renderer");
+		const bool hasFalseLiveClaim = ContainsIcase(text, "automatically enables");
+		return hasReadPath && hasNoPicturePass && !hasStale && !hasFalseLiveClaim;
+	}
+
 	inline std::string StripWhitespace(const std::string& s)
 	{
 		std::string out;
@@ -188,66 +200,8 @@ namespace TdV2SchedulerConfigNs
 			Assert::IsTrue(VpSkeleton::GapEligible(fillDecl, VpSkeleton::ScheduleMode::CoreFirst),
 				L"Negative control: Fill-classed job MUST be GapEligible in CoreFirst");
 
-			// ---- Part B: AdmissionTable — TD products NEVER in OptionalFillIds, Fill jobs ARE ----
-			VpSkeleton::Admission::AdmissionFacts facts;
-			facts.periodMs = 1000.0 / 24.0;
-			facts.renderMs = 20.0; // Budget = 41.67 - 20.0 - 4.17 = 17.50 ms
-			facts.mode = VpSkeleton::Admission::LatencyMode::Standard;
-			facts.tdMinMs = 2.0;
-			facts.tdWantMs = 4.0;
-
-			// Present core + TD slice + competing optional Fill products.
-			const VpSkeleton::ProductId coreIds[] = {
-				VpSkeleton::kP1HalfLuma, VpSkeleton::kP2VectorPair, VpSkeleton::kP3AnalysisField,
-				VpSkeleton::kQualityPattern, VpSkeleton::kCodingEvidence
-			};
-			for (VpSkeleton::ProductId id : coreIds)
-			{
-				facts.present[id] = true;
-				facts.measured[id] = true;
-				facts.costMs[id] = 0.8;
-			}
-			const VpSkeleton::ProductId tdIds[] = {
-				VpSkeleton::kTdBlocks, VpSkeleton::kTdMemory, VpSkeleton::kTdAnchorPass,
-				VpSkeleton::kTdAnchorRefs, VpSkeleton::kTdDelta, VpSkeleton::kTdMaps, VpSkeleton::kTdTrailSummary
-			};
-			for (VpSkeleton::ProductId id : tdIds)
-			{
-				facts.present[id] = true;
-				facts.measured[id] = true;
-				facts.costMs[id] = 0.5;
-			}
-			const VpSkeleton::ProductId fillIds[] = {
-				VpSkeleton::kP5MonitorTiles, VpSkeleton::kP10GrainSplit
-			};
-			for (VpSkeleton::ProductId id : fillIds)
-			{
-				facts.present[id] = true;
-				facts.measured[id] = true;
-				facts.costMs[id] = 1.2;
-			}
-
-			const VpSkeleton::Admission::Result adm = VpSkeleton::Admission::Admit(facts);
-			Assert::IsTrue(adm.sliceMs > 0.0 && adm.sliceMs <= facts.tdWantMs,
-				FormatMsg("Expected valid TD sliceMs in (0, %.2f], got %.2f", facts.tdWantMs, adm.sliceMs).c_str());
-			const std::vector<VpSkeleton::ProductId> optFills = VpSkeleton::Admission::OptionalFillIds(adm);
-
-			for (VpSkeleton::ProductId id : tdIds)
-			{
-				Assert::IsTrue(adm.admitted[id], L"Every demanded TD product must be admitted with TD ON");
-				Assert::AreEqual(static_cast<int>(VpSkeleton::JobClass::Slice), static_cast<int>(adm.cls[id]),
-					L"TD product must keep JobClass::Slice");
-				const bool inOpt = std::find(optFills.begin(), optFills.end(), id) != optFills.end();
-				Assert::IsFalse(inOpt, L"TD Slice product must NEVER appear in OptionalFillIds (never shed by FillOff)");
-			}
-
-			// NEGATIVE CONTROL (AdmissionTable OptionalFillIds): Fill jobs on the EXACT SAME table ARE in OptionalFillIds!
-			for (VpSkeleton::ProductId id : fillIds)
-			{
-				Assert::IsTrue(adm.admitted[id], L"Negative control: Fill job must be admitted in remaining budget");
-				const bool inOpt = std::find(optFills.begin(), optFills.end(), id) != optFills.end();
-				Assert::IsTrue(inOpt, L"Negative control: Fill job MUST appear in OptionalFillIds (sheddable by FillOff)");
-			}
+			// ---- Part B (removed, SW-COREMISC item 7 / OWNER Q1 2026-12-05): it ran AdmissionTable.h Admit(), removed with its tests
+			// (never delivered), with Result and OptionalFillIds (77b14d9e6). ----
 
 			// ---- Part C: Real SpareHost + Row-Splittable Anchor Work + Competing Fill Job ----
 			VpSkeleton::SpareHost host;
@@ -1585,31 +1539,43 @@ namespace TdV2SchedulerConfigNs
 				const std::string tdModeBlock = secText.substr(tdModePos, tdOverlayPos - tdModePos);
 				const std::string tdOverlayBlock = secText.substr(tdOverlayPos, tdSolverPos - tdOverlayPos);
 
-				auto isHonestDropInStatus = [](const std::string& text) -> bool
+				// FP4: the read path is wired (TdHostConnection, shadow) and the picture pass is not; the row must say exactly that - no stale
+				// "not wired" text, no false claim that the picture is processed or that the lane is enabled automatically.
+				auto isHonestReadPathStatus = [](const std::string& text) -> bool
 				{
-					const bool hasLibReady = ContainsIcase(text, "library ready");
-					const bool hasNotWired = ContainsIcase(text, "not wired to live renderer yet");
+					const bool hasReadPath = ContainsIcase(text, "read path wired");
+					const bool hasNoPicturePass = ContainsIcase(text, "picture pass not connected");
+					const bool hasStaleNotWired = ContainsIcase(text, "not wired to live renderer");
 					const bool hasFalseLiveClaim = ContainsIcase(text, "on: enables temporal detail repair (automatically enables");
-					return hasLibReady && hasNotWired && !hasFalseLiveClaim;
+					return hasReadPath && hasNoPicturePass && !hasStaleNotWired && !hasFalseLiveClaim;
 				};
-
-				Assert::IsTrue(isHonestDropInStatus(tdRowBlock),
-					L"H1: VpvSection.cpp temporal_detail row must honestly state \"library ready\" and \"not wired to live renderer yet\" without false live-wiring claim");
+				Assert::IsTrue(isHonestReadPathStatus(tdRowBlock),
+					L"H1/FP4: VpvSection.cpp temporal_detail row: \"read path wired\" + \"picture pass not connected\", no stale or false claims");
+				// Negative controls: the pre-FP4 drop-in wording and a false live claim both fail the predicate.
+				Assert::IsFalse(isHonestReadPathStatus("Default off. Temporal detail v2: library ready (not wired to live renderer yet)."),
+					L"Negative control (FP4): the stale unwired wording fails");
+				Assert::IsFalse(isHonestReadPathStatus(std::string("read path wired (shadow); picture pass not connected yet. ") +
+					"on: enables temporal detail repair (automatically enables"),
+					L"Negative control (FP4): a false live-wiring claim fails");
 				Assert::IsTrue(ContainsIcase(tdModeBlock, "inactive: transform unknown") && !ContainsIcase(tdModeBlock, "automatically enables"),
 					L"H1/D3: VpvSection.cpp td_mode help must state honest transform-unknown status without false live-wiring claim");
 				Assert::IsTrue(ContainsIcase(tdOverlayBlock, "planned for Wave 4-6") && !ContainsIcase(tdOverlayBlock, "automatically enables"),
 					L"H1: VpvSection.cpp td_overlay help must state honest planned Wave 4-6 hookup status");
 
-				// Negative control (H1): real production FormatTdCtrlIStatus(wiredToLiveRenderer=true) drops the
-				// unwired caveat and fails the unwired-drop-in predicate, whereas default wiredToLiveRenderer=false passes!
+				// H1/FP4: default FormatTdCtrlIStatus(wiredToLiveRenderer=false) for mode on states the read path / picture pass split; the
+				// host unit's short wording (wiredToLiveRenderer=true) is a different line and does not match the long one (negative control).
 				TdCtrlIStatusInput unwiredCheck;
 				unwiredCheck.settings.mode = Mode::On;
-				Assert::IsTrue(isHonestDropInStatus(FormatTdCtrlIStatus(unwiredCheck)),
-					L"H1: default FormatTdCtrlIStatus(wiredToLiveRenderer=false) must satisfy honest drop-in check");
+				Assert::IsTrue(SaysReadPathWiredPictureNotConnected(FormatTdCtrlIStatus(unwiredCheck)),
+					L"H1/FP4: default FormatTdCtrlIStatus(wiredToLiveRenderer=false) must say read path wired / picture pass not connected");
 				TdCtrlIStatusInput wiredCheck = unwiredCheck;
 				wiredCheck.wiredToLiveRenderer = true;
-				Assert::IsFalse(isHonestDropInStatus(FormatTdCtrlIStatus(wiredCheck)),
-					L"Negative control (H1): live FormatTdCtrlIStatus(wiredToLiveRenderer=true) must NOT match unwired drop-in status");
+				Assert::IsFalse(SaysReadPathWiredPictureNotConnected(FormatTdCtrlIStatus(wiredCheck)),
+					L"Negative control (H1): FormatTdCtrlIStatus(wiredToLiveRenderer=true) is the short host-unit line, not the long one");
+				// Negative control (FP4): the pre-FP4 drop-in wording fails the predicate.
+				Assert::IsFalse(SaysReadPathWiredPictureNotConnected(
+					"Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); requested=on"),
+					L"Negative control (FP4): the old \"not wired\" wording fails");
 			}
 
 			// ---- Part D: VpvSection.cpp (out-of-line VpvRenderingDefaults.h impl) defaults & direct production IsVpvOnlyKey sorted-table invariant ----
@@ -1893,18 +1859,16 @@ namespace TdV2SchedulerConfigNs
 				const TdDependencyActivation depOn = ResolveTdDependencies(onSettings, false);
 				Assert::IsTrue(depOn.enableAnalysisLane && depOn.enableMotionCameraGroup,
 					L"Q8a: temporal_detail=on must plan analysis lane + motion/camera group");
-				Assert::IsTrue(ContainsIcase(depOn.visibleNote, "library ready") &&
-					ContainsIcase(depOn.visibleNote, "not wired to live renderer yet"),
-					L"H1: ResolveTdDependencies(on) must honestly state library ready / not wired to live renderer yet");
+				Assert::IsTrue(SaysReadPathWiredPictureNotConnected(depOn.visibleNote),
+					L"H1/FP4: ResolveTdDependencies(on) must state read path wired / picture pass not connected (no stale wording)");
 
 				TdV2RuntimeSettings shadowSettings = onSettings;
 				shadowSettings.mode = Mode::Shadow;
 				const TdDependencyActivation depSh = ResolveTdDependencies(shadowSettings, false);
 				Assert::IsTrue(depSh.enableAnalysisLane && depSh.enableMotionCameraGroup,
 					L"Q8a: temporal_detail=shadow must plan analysis lane + motion/camera group");
-				Assert::IsTrue(ContainsIcase(depSh.visibleNote, "library ready") &&
-					ContainsIcase(depSh.visibleNote, "not wired to live renderer yet"),
-					L"H1: ResolveTdDependencies(shadow) must honestly state library ready / not wired to live renderer yet");
+				Assert::IsTrue(SaysReadPathWiredPictureNotConnected(depSh.visibleNote),
+					L"H1/FP4: ResolveTdDependencies(shadow) must state read path wired / picture pass not connected (no stale wording)");
 
 				const TdDependencyActivation depOrig = ResolveTdDependencies(onSettings, true);
 				Assert::IsFalse(depOrig.enableAnalysisLane || depOrig.enableMotionCameraGroup,
@@ -2035,9 +1999,8 @@ namespace TdV2SchedulerConfigNs
 				Assert::IsTrue(liveSnap.engineRequested, L"Active TD snapshot must set engineRequested == true");
 				Assert::IsTrue(liveSnap.View() == &liveSnap.snapshot, L"Active TD snapshot View() must point to live snapshot");
 				Assert::AreEqual(TdProducts::kUnitVersion, liveSnap.unit);
-				Assert::IsTrue(ContainsIcase(liveSnap.statusText, "library ready") &&
-					ContainsIcase(liveSnap.statusText, "not wired to live renderer yet"),
-					L"H1: BuildLiveTdProductSnapshot default status must honestly report library ready / not wired to live renderer yet");
+				Assert::IsTrue(SaysReadPathWiredPictureNotConnected(liveSnap.statusText),
+					L"H1/FP4: BuildLiveTdProductSnapshot default status must state read path wired / picture pass not connected");
 				// kTdBlocks must ONLY publish when blocksValid == true (never inferred from mapsValid/deltaValid)!
 				Assert::IsFalse(liveSnap.snapshot.Of(VpSkeleton::kTdBlocks).published,
 					L"kTdBlocks must NOT publish when blocksValid == false");
@@ -2120,9 +2083,8 @@ namespace TdV2SchedulerConfigNs
 				cin.standIns = &si;
 
 				const std::string line = FormatTdCtrlIStatus(cin);
-				Assert::IsTrue(ContainsIcase(line, "library ready") &&
-					ContainsIcase(line, "not wired to live renderer yet"),
-					L"H1: Default active Ctrl+I status MUST honestly state library ready and not wired to live renderer yet");
+				Assert::IsTrue(SaysReadPathWiredPictureNotConnected(line),
+					L"H1/FP4: Default active Ctrl+I status MUST state read path wired / picture pass not connected (no stale wording)");
 				Assert::IsTrue(line.find("Temporal detail: on") == std::string::npos,
 					L"H1: Unwired Ctrl+I status must NOT falsely claim \"Temporal detail: on\" is running live");
 				Assert::IsTrue(line.find("requested=on") != std::string::npos, L"Ctrl+I missing requested=on");

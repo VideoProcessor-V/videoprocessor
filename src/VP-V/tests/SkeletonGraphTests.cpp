@@ -19,6 +19,7 @@
 #include <VP-V/core/ProductSlots.h>
 #include <VP-V/core/VramGovernor.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -247,12 +248,14 @@ namespace SkeletonGraphTestsNs
 		// product cannot be satisfied at frame 0 (InputSeq: seq < lag, ProductSlots.h LaneAncestors: only the self chain input is optional), so
 		// that lane job first runs at frame 1; this test is about the chain start (reduced predecessor), so, as for the other products'
 		// foreign reads above, the foreign P14 read is stripped here. The P5 tiles read (lag 0) and every other declaration stay as catalogued.
+		// FP3: P15 / P15c also read the P4 record of frame N - 1 (lag 1, the U7 cut / fade pair, Products.h): the same foreign lag-1 rule,
+		// so that one read is stripped too; the P4 lag-0 / lead reads stay as catalogued.
 		const ProductId pictureReaders[] = { kQualityPattern, kQualityPatternCausal };
 		for (ProductId id : pictureReaders) {
 			ProductDecl& p = d[id];
 			size_t kept = 0;
 			for (size_t i = 0; i < p.inputCount; ++i)
-				if (p.inputs[i].product != kSourceIdentity)
+				if (p.inputs[i].product != kSourceIdentity && !(p.inputs[i].product == kP4SourceStats && p.inputs[i].lag >= 1))
 					p.inputs[kept++] = p.inputs[i];
 			for (size_t i = kept; i < p.inputCount; ++i)
 				p.inputs[i] = InputRef();
@@ -361,6 +364,15 @@ namespace SkeletonGraphTestsNs
 		Rig r(reg, std::vector<ConsumerDecl>(1, c), 4);
 		Assert::IsTrue(r.graph.valid && r.graph.Has(product));
 		Assert::IsTrue(r.graph.Find(product)->orderedChain);
+		// The products the chain reads AHEAD (lead > 0): coding_evidence and, since FP3, the P4 pair of the frames the lead-2 job feeds.
+		// Each is sealed as it is made, exactly as coding_evidence always was here (the same rule for every lead-read product).
+		std::vector<ProductId> leadRead;
+		const Node* chainNode = r.graph.Find(product);
+		for (size_t k = 0; chainNode && k < chainNode->inputCount; ++k)
+			if (chainNode->inputs[k].lead > 0
+				&& std::find(leadRead.begin(), leadRead.end(), chainNode->inputs[k].product) == leadRead.end())
+				leadRead.push_back(chainNode->inputs[k].product);
+		Assert::AreEqual(leads, !leadRead.empty(), L"fixture: only the lead-2 chain reads ahead");
 		uint64_t made = 0;
 		for (uint64_t s = 0; s < 4; ++s) {
 			for (; made < s + (leads ? 3u : 1u); ++made)
@@ -368,7 +380,7 @@ namespace SkeletonGraphTestsNs
 					if (n.id == product)
 						continue;
 					Assert::IsTrue(r.Lane(n.id, made), L"an input of the chain job is made");
-					if (leads && n.id == kCodingEvidence)
+					if (leads && std::find(leadRead.begin(), leadRead.end(), n.id) != leadRead.end())
 						r.Set(n.id).Seal(made, [](const Header&) { return SealReason::Accepted; });
 				}
 			Assert::IsTrue(r.Lane(product, s), s == 0 ? L"frame 0: the chain start runs reduced" : L"frame N: the sealed predecessor is pinned");

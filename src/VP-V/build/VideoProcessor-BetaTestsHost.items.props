@@ -47,6 +47,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\events\shared\CutFadeJudge.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\identity\FrameQuality.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\ProductSlots.cpp"/>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\SkeletonAcquire.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

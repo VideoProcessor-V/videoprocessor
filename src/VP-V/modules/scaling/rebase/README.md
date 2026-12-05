@@ -72,10 +72,10 @@ Validated as `input`-group keys (RendererProfileConfig.h; sections `[vprenderer.
 ### User-visible fallbacks / notices
 
 - `re-base precision (<note>)` under "Fallbacks engaged" when a plane's 16-bit format is not renderable and a float intermediate is used (engaged by the entrance segment on a change of `FormatNote`). `FormatNote` describes the last successful `Apply`, so the entry is released when the 16-bit path is used again, and the entrance segment releases it when the main picture is not re-based.
-- A failed re-base renders the native frame and pauses the re-base for 5 s, doubling to 60 s while it keeps failing. Log only: "Re-base failed (...); the native frame is rendered" (the first failure of a session only) and "Re-base: paused N s after a failure (...)".
+- A failed re-base renders the native frame and pauses the re-base for 5 s, doubling to 60 s while it keeps failing. The pause is a visible `re-base` "paused after a failure" entry under "Fallbacks engaged" (`core/FallbackCatalog.cpp:124`, engaged from `EntrancePlanner.inl:256`; Updated 2026-12-05, it was log-only), and is also logged: "Re-base failed (...); the native frame is rendered" (the first failure of a session only) and "Re-base: paused N s after a failure (...)".
 - Re-base wanted while smooth motion or deinterlacing runs: not applied, log only ("Re-base: not applied while ...").
 - No identified kernel: the polar filter, logged as "Re-base kernel: none identified (the polar filter)". This is the designed path, not a fallback.
-- The planned entry `Re-base: off (<reason>)` is never engaged. The only similar text is the log line "Re-base: off (source_resolution ...)".
+- The planned entry `Re-base: off (<reason>)` is still never engaged; the only similar text is the log line "Re-base: off (source_resolution ...)". The failure case is covered by the engaged `re-base` entry above (Updated 2026-12-05).
 
 ### Dependencies to lift it
 
@@ -137,9 +137,9 @@ Cost when off: with the factor at 1 (`native`, `auto` reading native, temporal r
 
 ## Fallbacks
 
-- "Fallbacks engaged" entry: Re-base: off (<reason>) (planned; not implemented). Implemented: `re-base precision (<note>)`.
+- "Fallbacks engaged" entry: Re-base: off (<reason>) (planned; not implemented). Implemented: `re-base precision (<note>)` and `re-base` (paused after a failure; `FallbackCatalog.cpp:124`; Updated 2026-12-05).
 - "Fallbacks engaged" entry `re-base warm-up` (shader warm-up before a re-base; statuses in "Shader warm-up before a re-base" below): engaged while a wanted re-base is held on the current path, was handed back to compile on demand, or skips the warm-up; released when the re-base runs on compiled shaders.
-- Behaviour: A failed pass renders the native frame and pauses the re-base 5-60 s (log only); a failed kernel-inverse pass counts as a failed re-base (no Lanczos fallback for that frame); no identified kernel -> polar EWA Lanczos sharp (chroma: separable Lanczos); off -> straight to output scaling.
+- Behaviour: A failed pass renders the native frame and pauses the re-base 5-60 s (visible `re-base` fallback entry plus a log line); a failed kernel-inverse pass counts as a failed re-base (no Lanczos fallback for that frame); no identified kernel -> polar EWA Lanczos sharp (chroma: separable Lanczos); off -> straight to output scaling.
 
 ## Net fingerprint / upstream
 

@@ -915,7 +915,7 @@ namespace VideoProcessorTest
 					Assert::IsTrue(HasSubstring(lines35, "0.35"),
 						(L"StatusLines() must visibly report motionStrength 0.35 in: " + Wide(joined35)).c_str());
 					const FallbackCatalog::Decision fb = stage.Fallback();
-					Assert::IsTrue(fb.engaged && fb.id == "output scaling" && fb.reason.find("no vectors") != std::string::npos,
+					Assert::IsTrue(fb.engaged && fb.id == "output scaling: missing input" && fb.reason.find("no vectors") != std::string::npos,
 						(L"Fallback() must engage output scaling no-vectors reason, got: " + Wide(fb.reason)).c_str());
 				}
 
@@ -1026,7 +1026,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(HasSubstring(lines, "ExternalView"),
 					(L"must never emit legacy ExternalView status line: " + Wide(joined)).c_str());
 				const FallbackCatalog::Decision fb = stage.Fallback();
-				Assert::IsTrue(fb.engaged && fb.id == "output scaling" && fb.reason.find("no vectors") != std::string::npos,
+				Assert::IsTrue(fb.engaged && fb.id == "output scaling: missing input" && fb.reason.find("no vectors") != std::string::npos,
 					(L"declined kP3AnalysisField must engage output scaling no-vectors fallback, got: " + Wide(fb.reason)).c_str());
 				Assert::IsTrue(fb.reason.find("ExternalView") == std::string::npos,
 					(L"Fallback() must not report ExternalView: " + Wide(fb.reason)).c_str());
@@ -1170,7 +1170,7 @@ namespace VideoProcessorTest
 					&& HasSubstring(lines, "kP3AnalysisField has no frame trust"),
 					(L"missing frameTrust must emit verbatim no-vectors + cause in: " + Wide(joined)).c_str());
 				const FallbackCatalog::Decision fb = stage.Fallback();
-				Assert::IsTrue(fb.engaged && fb.id == "output scaling"
+				Assert::IsTrue(fb.engaged && fb.id == "output scaling: missing input"
 					&& fb.reason.find("kP3AnalysisField has no frame trust") != std::string::npos,
 					(L"missing frameTrust must engage Fallback() with cause, got: " + Wide(fb.reason)).c_str());
 			}
@@ -2482,7 +2482,7 @@ namespace VideoProcessorTest
 				L"!nls.valid with nlsSubmitted must trigger motion discontinuity and floor fallback");
 			Assert::IsTrue(HasSubstring(withInvalidNls.statusLines, "upscale motion: no vectors (alias-safe weight)"),
 				(L"!nls.valid must emit verbatim no-vectors status: " + Wide(JoinLines(withInvalidNls.statusLines))).c_str());
-			Assert::IsTrue(withInvalidNls.fallback.engaged && withInvalidNls.fallback.id == "output scaling",
+			Assert::IsTrue(withInvalidNls.fallback.engaged && withInvalidNls.fallback.id == "output scaling: missing input",
 				L"!nls.valid must engage output scaling fallback");
 			Assert::AreEqual(0.0, MeasureSharpFraction(withInvalidNls.px, sharpRef, safeRef, ow, 372, 396, 12, oh - 12, active), 0.01,
 				L"!nls.valid must drop even center pixels to motionFloor");
@@ -2548,7 +2548,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(HasSubstring(gLines, "Adaptive upscale grain: no grain level") && HasSubstring(gLines, "NLS"),
 					(L"HIGH-2: StatusLines must report visible grain fallback for unknown NLS: " + Wide(JoinLines(gLines))).c_str());
 				const FallbackCatalog::Decision gFb = stage.Fallback();
-				Assert::IsTrue(gFb.engaged && gFb.id == "output scaling" && gFb.reason.find("no grain level") != std::string::npos,
+				Assert::IsTrue(gFb.engaged && gFb.id == "output scaling: missing input" && gFb.reason.find("no grain level") != std::string::npos,
 					(L"HIGH-2: Fallback() must engage output scaling grain fallback, got: " + Wide(gFb.reason)).c_str());
 				Assert::AreEqual(0.0, MeasureSharpFraction(grainFallbackPx, sharpRef, safeRef, ow, 372, 396, 12, oh - 12, active), 0.01,
 					L"HIGH-2: !nls.valid with motionStrength=0 must drop center pixels to grain_floor (0.0), not silently blend unmapped linear grain");

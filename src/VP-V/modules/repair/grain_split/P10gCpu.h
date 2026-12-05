@@ -30,6 +30,7 @@ namespace GrainSplit
 		{
 			int sourceBits = 10;
 			int blockPx = 16;
+			int originPx[2] = { 0, 0 };   // B2: block lattice origin in plane pixels (crop = rect origin)
 			double CodeToEightBit() const { return CodeToEightBitOf(sourceBits); }
 		};
 

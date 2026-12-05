@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "EntranceSegment.h"
 
@@ -1392,6 +1394,7 @@ namespace EntranceSegment
 		if (!(debandThreshold() > 0.0))
 		{
 			host.ReleaseFallback("product.debander");
+			host.ReleaseFallback("product.debander.crop");
 			host.ReleaseFallback("product.debander.extra");
 			host.ReleaseFallback("deband.grain_products_missing");
 			return;
@@ -1426,6 +1429,18 @@ namespace EntranceSegment
 			else
 				host.ReleaseFallback(gd.id);
 		};
+		// M3: the crop success line is on the status line (VP deband); only missing crop bands engage the fallback.
+		auto syncDebandCropNote = [&]()
+		{
+			const std::string& cropNote = debander.LastCropProductNote();
+			if (debander.LastCropBandsMissing() && !cropNote.empty())
+			{
+				const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.debander.crop", cropNote);
+				host.EngageFallback(cd.id, cd.reason);
+			}
+			else
+				host.ReleaseFallback("product.debander.crop");
+		};
 		if (run.path == Path::Main)
 		{
 			// (6) The hold (slot 0) advances once per source frame on A itself, even when every
@@ -1453,11 +1468,13 @@ namespace EntranceSegment
 				frame = debanded;
 				run.debandRan = true;
 				syncDebandProductFallback("product.debander");
+				syncDebandCropNote();
 			}
 			else
 			{
 				logDebandFailure();
 				host.ReleaseFallback("product.debander");
+				host.ReleaseFallback("product.debander.crop");
 			}
 			return;
 		}
@@ -1508,6 +1525,7 @@ namespace EntranceSegment
 			host.ReleaseFallback("detail pulse");
 			host.ReleaseFallback("detail pulse scene judge");
 			host.ReleaseFallback("product.detail_pulse");
+			host.ReleaseFallback("product.detail_pulse.crop");
 		}
 		if (!textureRestoreRuns())
 		{
@@ -1665,11 +1683,20 @@ namespace EntranceSegment
 				}
 				else
 					host.ReleaseFallback("product.detail_pulse");
+				if (detailPulse.LastP11CropBandsMissing() && !detailPulse.LastP11CropNote().empty())
+				{
+					const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.detail_pulse.crop",
+						detailPulse.LastP11CropNote());
+					host.EngageFallback(cd.id, cd.reason);
+				}
+				else
+					host.ReleaseFallback("product.detail_pulse.crop");
 			}
 			else
 			{
 				syncPulseFail();
 				host.ReleaseFallback("product.detail_pulse");
+				host.ReleaseFallback("product.detail_pulse.crop");
 			}
 		}
 		else if (!detailPulseRuns())
@@ -1677,6 +1704,7 @@ namespace EntranceSegment
 			host.ReleaseFallback("detail pulse");
 			host.ReleaseFallback("detail pulse scene judge");
 			host.ReleaseFallback("product.detail_pulse");
+			host.ReleaseFallback("product.detail_pulse.crop");
 		}
 		if (textureRestoreRuns() && !restoreAFailed)
 		{
@@ -1792,6 +1820,8 @@ namespace EntranceSegment
 							terms.p10gCodeToEightBit = static_cast<float>(gf->codeToEightBit);
 						if (gf->blockPx > 0)
 							terms.p10gBlockPx = gf->blockPx;
+						terms.p10gOriginPx[0] = gf->originPx[0];
+						terms.p10gOriginPx[1] = gf->originPx[1];
 					}
 				}
 				else

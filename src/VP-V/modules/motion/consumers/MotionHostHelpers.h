@@ -54,6 +54,7 @@ namespace Vpv
 			bool adaptiveGrainMapWanted = false;
 			bool entranceOnce = false;
 			bool motionIntentActive = false;
+			bool temporalDetailActive = false;   // FP4: temporal_detail shadow / on (TdHostConnection::WantsVectors); false = Input identical to before
 		};
 
 		VectorDemand::Input BuildVectorDemandInput(const VectorDemandHost& h, bool interlaced);

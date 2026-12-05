@@ -405,13 +405,20 @@ namespace TdV2Sota7FadeKeepNs
 			Assert::IsTrue(y040Gpu > 0.25 * y100Gpu && y040Gpu < y075Gpu && y075Gpu < y100Gpu,
 				FmtMsg("Post-guard outputY failed monotonic taper: y040=%.4f y075=%.4f y100=%.4f", y040Gpu, y075Gpu, y100Gpu).c_str());
 
-			// 4. Frame-2 carry persistence check: Frame 1 with fadeKeep=0.4 decayed carryClean_ toward clean1,
-			//    so Frame 2 clean error sits strictly between fadeKeep=1.0 (sharpest carry) and fadeKeep=0.0 (carry reset on F1).
+			// 4. P-TD C8 (ptd-spec.md, owner O2 12-05): Frame 1 is a NO-SPLIT frame, so it may read the frame-0 carry but must
+			//    neither write a carry (curClean = receivedY holds its grain) nor keep the old one alive (it would be used at
+			//    the wrong frame distance). Frame 2 therefore has NO carry in every fadeKeep regime and its output does not
+			//    depend on frame 1's fadeKeep. (The former decayed-carry ordering e100 < e040 < e000 pinned the carry write
+			//    the spec removes; RED at c9a7edae8.)
 			const double errF2_100 = RmsDiff(r100.gpu2.outputClean, master);
 			const double errF2_040 = RmsDiff(r040.gpu2.outputClean, master);
 			const double errF2_000 = RmsDiff(r000.gpu2.outputClean, master);
-			Assert::IsTrue(errF2_100 < errF2_040 && errF2_040 < errF2_000,
-				FmtMsg("Frame-2 decayed carry ordering failed: e100=%.4f e040=%.4f e000=%.4f", errF2_100, errF2_040, errF2_000).c_str());
+			Assert::IsTrue(!r100.cpu2.carryUsed && !r100.gpu2.carryUsed && !r040.cpu2.carryUsed && !r040.gpu2.carryUsed,
+				L"C8: a no-split frame 1 must not leave a carry for frame 2");
+			Assert::AreEqual(0.0, RmsDiff(r100.cpu2.outputClean, r000.cpu2.outputClean), 0.0,
+				FmtMsg("C8: frame 2 must not depend on frame 1 fadeKeep (e100=%.4f e040=%.4f e000=%.4f)", errF2_100, errF2_040, errF2_000).c_str());
+			// Negative control (Rule 3): the frame-0 SPLIT carry is real and used on frame 1 (so "no carry" above is not vacuous).
+			Assert::IsTrue(r100.cpu1.carryUsed && r100.gpu1.carryUsed, L"C8 control: frame 1 reads the split frame-0 carry");
 
 			// 5. NaN fadeKeep fails closed to 0.0 and engages NonFiniteClosure visibly on BOTH CPU and GPU.
 			Assert::IsTrue(rNan.cpu1.carryReset && !rNan.cpu1.carryUsed);

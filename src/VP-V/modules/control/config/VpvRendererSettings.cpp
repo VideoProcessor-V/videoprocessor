@@ -13,6 +13,7 @@
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <RendererConfigView.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/core/OriginalPathway.h>
@@ -36,12 +37,27 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <cstdarg>
+#include <cstdio>
 #include <string>
 #include <vector>
 
 namespace
 {
+	// The value that runs instead, for an InvalidChoice report (printf-style; the same text the log line carries).
+	std::string FormatUsed(const char* format, ...)
+	{
+		char buffer[128];
+		va_list args;
+		va_start(args, format);
+		std::vsnprintf(buffer, sizeof(buffer), format, args);
+		va_end(args);
+		return std::string(buffer);
+	}
+
 	// Copies of the host's ParseDouble / ParseInteger (LibplaceboVideoRenderer.cpp), same behaviour.
+	// The host helpers sit in that file's anonymous namespace (no seam without a Bill-file edit), so every numeric
+	// read in this file goes through these copies; raw strtod/strtol are not used (they accept leading blanks).
 	bool ParseDouble(const std::string& value, double& parsed)
 	{
 		try
@@ -226,7 +242,10 @@ namespace VpvRendererSettings
 			const std::string value = ConfigFile::NormalizeName(raw);
 			for (const char* choice : choices)
 				if (value == choice) { target = value; return; }
-			DebugLog::Log("display rule '%s': invalid %s value '%s'; retaining base setting", rule.name.c_str(), key, raw.c_str());
+			{
+				DebugLog::Log("display rule '%s': invalid %s value '%s'; retaining base setting", rule.name.c_str(), key, raw.c_str());
+				InvalidChoice::Report(rule.section, key, raw, "base setting");
+			}
 		};
 		// The raw on/off-style compares below, case-insensitive like the validation (audit 2026-10-16:
 		// a hand-written "On" passed Apply and was then ignored).
@@ -281,51 +300,62 @@ namespace VpvRendererSettings
 				if (value == "native" || value == "auto" || SourceRebase::ClassHeight(value) > 0)
 					settings.sourceResolution = value;
 				else
+				{
 					DebugLog::Log("display rule '%s': invalid source_resolution '%s'; retaining base setting",
 						rule.name.c_str(), value.c_str());
+					InvalidChoice::Report(rule.section, "source_resolution", value, settings.sourceResolution);   // SR-13: visible, once
+				}
 			}
+			// A refused value is also listed under "Fallbacks engaged" (pipelineSettingsProblems), not only logged.
+			auto refuse = [&](const char* key, const std::string& refused, const char* expected) {
+				DebugLog::Log("display rule '%s': invalid %s '%s'; retaining base setting",
+					rule.name.c_str(), key, refused.c_str());
+				settings.pipelineSettingsProblems += std::string(key) + ": '" + refused + "' is not " + expected +
+					"; base setting kept; ";
+			};
 			if (config.TryGetString(rule.section, "source_resolution_auto_min_confidence", value))
 			{
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= 0.0 && v <= 1.0)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= 0.0 && v <= 1.0)
 					settings.sourceResolutionAutoMinConfidence = v;
 				else
-					DebugLog::Log("display rule '%s': invalid source_resolution_auto_min_confidence '%s'; retaining base setting",
-						rule.name.c_str(), value.c_str());
+					refuse("source_resolution_auto_min_confidence", value, "a number in 0..1");
 			}
 			// Latch review 2026-10-17: the switch timing (seconds).
 			auto readSeconds = [&](const char* key, double lo, double hi, double& out) {
 				if (!config.TryGetString(rule.section, key, value)) return;
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= lo && v <= hi)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= lo && v <= hi)
 					out = v;
 				else
-					DebugLog::Log("display rule '%s': invalid %s '%s'; retaining base setting", rule.name.c_str(), key, value.c_str());
+					refuse(key, value, ("a number in " + std::to_string(lo) + ".." + std::to_string(hi)).c_str());
 			};
 			readSeconds("source_resolution_engage_max_wait_s", 0.0, 600.0, settings.sourceResolutionEngageMaxWait);
 			readSeconds("source_resolution_crossfade_s", 0.0, 10.0, settings.sourceResolutionCrossfade);
 			readSeconds("source_resolution_release_fade_s", 0.0, 0.25, settings.sourceResolutionReleaseFade);
 			if (config.TryGetString(rule.section, "source_resolution_evidence_shots", value))
 			{
-				char* end = nullptr;
-				const long v = std::strtol(value.c_str(), &end, 10);
-				if (end != value.c_str() && *end == '\0' && v >= 1 && v <= 10)
-					settings.sourceResolutionEvidenceShots = static_cast<int>(v);
+				int v = 0;
+				if (ParseInteger(value, 1, 10, v))
+					settings.sourceResolutionEvidenceShots = v;
 				else
-					DebugLog::Log("display rule '%s': invalid source_resolution_evidence_shots '%s'; retaining base setting",
-						rule.name.c_str(), value.c_str());
+					refuse("source_resolution_evidence_shots", value, "a whole number in 1..10");
+			}
+			if (config.TryGetString(rule.section, "fast_object_storm_ceiling", value))
+			{
+				int v = 0;
+				if (ParseInteger(value, 1, 32, v))
+					settings.fastObjectStormCeiling = v;
+				else
+					refuse("fast_object_storm_ceiling", value, "a whole number in 1..32");
 			}
 			if (config.TryGetString(rule.section, "source_resolution_evidence_seconds", value))
 			{
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= 2.0 && v <= 120.0)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= 2.0 && v <= 120.0)
 					settings.sourceResolutionEvidenceSeconds = v;
 				else
-					DebugLog::Log("display rule '%s': invalid source_resolution_evidence_seconds '%s'; retaining base setting",
-						rule.name.c_str(), value.c_str());
+					refuse("source_resolution_evidence_seconds", value, "a number in 2..120");
 			}
 		}
 		readChoice("downscale_light", settings.downscaleLight, { "linear", "gamma" });
@@ -342,8 +372,11 @@ namespace VpvRendererSettings
 			if (ParseInteger(raw, -100, 100, parsedSaturation))
 				settings.saturation = parsedSaturation;
 			else
-				DebugLog::Log("profile '%s': invalid saturation '%s'; keeping %d",
-					rule.section.c_str(), raw.c_str(), settings.saturation);
+				{
+					DebugLog::Log("profile '%s': invalid saturation '%s'; keeping %d",
+						rule.section.c_str(), raw.c_str(), settings.saturation);
+					InvalidChoice::Report(rule.section, "saturation", raw, FormatUsed("%d", settings.saturation));
+				}
 		}
 		if (tryChoice("dejudder_even_rates", raw))
 		{
@@ -355,8 +388,12 @@ namespace VpvRendererSettings
 			else if (raw == "whole_and_1001")
 				settings.dejudderEvenIncludes1001 = true;
 			else
-				DebugLog::Log("profile '%s': invalid dejudder_even_rates '%s'; keeping %s", rule.section.c_str(),
-					raw.c_str(), settings.dejudderEvenIncludes1001 ? "whole_and_1001" : "whole");
+				{
+					DebugLog::Log("profile '%s': invalid dejudder_even_rates '%s'; keeping %s", rule.section.c_str(),
+						raw.c_str(), settings.dejudderEvenIncludes1001 ? "whole_and_1001" : "whole");
+					InvalidChoice::Report(rule.section, "dejudder_even_rates", raw,
+						FormatUsed("%s", settings.dejudderEvenIncludes1001 ? "whole_and_1001" : "whole"));
+				}
 		}
 		for (const auto& numeric : { std::make_tuple("dejudder_strength", 0.0, 1.0, &settings.dejudderStrength),
 			std::make_tuple("dejudder_strength_even", 0.0, 1.0, &settings.dejudderStrengthEven),
@@ -387,7 +424,6 @@ namespace VpvRendererSettings
 			std::make_tuple("intent_motion_min", 0.0, 1.0, &settings.intentMotionMin),
 			std::make_tuple("intent_motion_min_shot_s", 0.5, 30.0, &settings.intentMotionMinShotSeconds),
 			std::make_tuple("intent_ease_s", 0.0, 5.0, &settings.intentEaseSeconds),
-			std::make_tuple("ambient_adapt_strength", 0.0, 1.0, &settings.ambientAdaptStrength),
 			std::make_tuple("ambient_screen_reflect", 0.0, 1.0, &settings.ambientScreenReflect),
 			std::make_tuple("ambient_max_black_nits", 0.0, 10.0, &settings.ambientMaxBlackNits),
 			std::make_tuple("ambient_tau_up_s", 1.0, 600.0, &settings.ambientTauUpSeconds),
@@ -402,8 +438,11 @@ namespace VpvRendererSettings
 				parsed >= std::get<1>(numeric) && parsed <= std::get<2>(numeric))
 				*std::get<3>(numeric) = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid %s '%s'; keeping %g",
-					rule.section.c_str(), std::get<0>(numeric), raw.c_str(), *std::get<3>(numeric));
+				{
+					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %g",
+						rule.section.c_str(), std::get<0>(numeric), raw.c_str(), *std::get<3>(numeric));
+					InvalidChoice::Report(rule.section, std::get<0>(numeric), raw, FormatUsed("%g", *std::get<3>(numeric)));
+				}
 		}
 		if (config.TryGetString(rule.section, "dejudder_search_range", raw))
 		{
@@ -411,8 +450,11 @@ namespace VpvRendererSettings
 			if (ParseInteger(raw, 1, 16, parsed))
 				settings.dejudderSearchRange = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid dejudder_search_range '%s'; keeping %d",
-					rule.section.c_str(), raw.c_str(), settings.dejudderSearchRange);
+				{
+					DebugLog::Log("profile '%s': invalid dejudder_search_range '%s'; keeping %d",
+						rule.section.c_str(), raw.c_str(), settings.dejudderSearchRange);
+					InvalidChoice::Report(rule.section, "dejudder_search_range", raw, FormatUsed("%d", settings.dejudderSearchRange));
+				}
 		}
 		if (config.TryGetString(rule.section, "dejudder_hold_hysteresis", raw))
 		{
@@ -420,8 +462,11 @@ namespace VpvRendererSettings
 			if (ParseInteger(raw, 1, 8, parsed))
 				settings.dejudderHoldHysteresis = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid dejudder_hold_hysteresis '%s'; keeping %d",
-					rule.section.c_str(), raw.c_str(), settings.dejudderHoldHysteresis);
+				{
+					DebugLog::Log("profile '%s': invalid dejudder_hold_hysteresis '%s'; keeping %d",
+						rule.section.c_str(), raw.c_str(), settings.dejudderHoldHysteresis);
+					InvalidChoice::Report(rule.section, "dejudder_hold_hysteresis", raw, FormatUsed("%d", settings.dejudderHoldHysteresis));
+				}
 		}
 		// D11: the choice "own" was removed; an old file runs the default (auto) and the session raises one visible notice.
 		if (tryChoice("dither_vectors", raw))
@@ -429,15 +474,25 @@ namespace VpvRendererSettings
 			if (RetiredChoice::Find("dither_vectors", raw))
 				RetiredChoice::Report(rule.section, "dither_vectors", raw);
 			else if (raw != "auto")
-				DebugLog::Log("profile '%s': invalid dither_vectors '%s'; keeping auto", rule.section.c_str(), raw.c_str());
+				{
+					DebugLog::Log("profile '%s': invalid dither_vectors '%s'; keeping auto", rule.section.c_str(), raw.c_str());
+					InvalidChoice::Report(rule.section, "dither_vectors", raw, "auto");
+				}
 		}
+		// ambient_adapt is retired (owner 2026-11-12): it does nothing; a saved "on" raises the one-time notice (RetiredChoice).
+		if (tryChoice("ambient_adapt", raw) && RetiredChoice::Find("ambient_adapt", raw))
+			RetiredChoice::Report(rule.section, "ambient_adapt", raw);
 		if (tryChoice("fbo_float32", raw))
 		{
 			if (raw == "auto" || raw == "on" || raw == "off")
 				settings.fboFloat32 = raw == "auto" ? -1 : (raw == "on" ? 1 : 0);
 			else
-				DebugLog::Log("profile '%s': invalid fbo_float32 '%s'; keeping %s", rule.section.c_str(), raw.c_str(),
-					settings.fboFloat32 < 0 ? "auto" : (settings.fboFloat32 ? "on" : "off"));
+				{
+					DebugLog::Log("profile '%s': invalid fbo_float32 '%s'; keeping %s", rule.section.c_str(), raw.c_str(),
+						settings.fboFloat32 < 0 ? "auto" : (settings.fboFloat32 ? "on" : "off"));
+					InvalidChoice::Report(rule.section, "fbo_float32", raw,
+						FormatUsed("%s", settings.fboFloat32 < 0 ? "auto" : (settings.fboFloat32 ? "on" : "off")));
+				}
 		}
 		for (const auto& toggle : { std::make_pair("occlusion_mask", &settings.occlusionMask),
 			std::make_pair("repeat_render_reuse", &settings.repeatRenderReuse),
@@ -498,8 +553,11 @@ namespace VpvRendererSettings
 			if (raw == "on" || raw == "off")
 				*toggle.second = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
-					rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
+						rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+					InvalidChoice::Report(rule.section, toggle.first, raw, FormatUsed("%s", *toggle.second ? "on" : "off"));
+				}
 		}
 		// Stage 8-2: the adaptive downscale (rendering profile).
 		for (const auto& numeric : { std::make_tuple("adaptive_w_base", 0.0, 1.0, &settings.adaptive.wBase),
@@ -524,8 +582,11 @@ namespace VpvRendererSettings
 				parsed >= std::get<1>(numeric) && parsed <= std::get<2>(numeric))
 				*std::get<3>(numeric) = static_cast<float>(parsed);
 			else
-				DebugLog::Log("profile '%s': invalid %s '%s'; keeping %g",
-					rule.section.c_str(), std::get<0>(numeric), raw.c_str(), *std::get<3>(numeric));
+				{
+					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %g",
+						rule.section.c_str(), std::get<0>(numeric), raw.c_str(), *std::get<3>(numeric));
+					InvalidChoice::Report(rule.section, std::get<0>(numeric), raw, FormatUsed("%g", *std::get<3>(numeric)));
+				}
 		}
 		if (settings.adaptive.edgeHi <= settings.adaptive.edgeLo)
 			settings.adaptive.edgeHi = settings.adaptive.edgeLo + 1.0f;
@@ -543,120 +604,172 @@ namespace VpvRendererSettings
 				settings.adaptive.faithfulAuto = raw == "auto";
 			}
 			else
-				DebugLog::Log("profile '%s': invalid adaptive_faithful '%s'; keeping %s", rule.section.c_str(), raw.c_str(),
-					settings.adaptive.faithfulAuto ? "auto" : settings.adaptive.faithfulOrtho ? "ortho" : "polar");
+				{
+					DebugLog::Log("profile '%s': invalid adaptive_faithful '%s'; keeping %s", rule.section.c_str(), raw.c_str(),
+						settings.adaptive.faithfulAuto ? "auto" : settings.adaptive.faithfulOrtho ? "ortho" : "polar");
+					InvalidChoice::Report(rule.section, "adaptive_faithful", raw,
+						FormatUsed("%s", settings.adaptive.faithfulAuto ? "auto" : settings.adaptive.faithfulOrtho ? "ortho" : "polar"));
+				}
 		}
 		if (tryChoice("rebase_kernel_match", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.rebaseKernelMatch = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid rebase_kernel_match '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.rebaseKernelMatch ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid rebase_kernel_match '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.rebaseKernelMatch ? "on" : "off");
+					InvalidChoice::Report(rule.section, "rebase_kernel_match", raw, FormatUsed("%s", settings.rebaseKernelMatch ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_resolution_mixed_guard", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.sourceResolutionMixedGuard = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid source_resolution_mixed_guard '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sourceResolutionMixedGuard ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid source_resolution_mixed_guard '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sourceResolutionMixedGuard ? "on" : "off");
+					InvalidChoice::Report(rule.section, "source_resolution_mixed_guard", raw,
+						FormatUsed("%s", settings.sourceResolutionMixedGuard ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_coding_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.sourceCodingFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid source_coding_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sourceCodingFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid source_coding_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sourceCodingFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "source_coding_fixes", raw, FormatUsed("%s", settings.sourceCodingFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_resolution_latch_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.sourceResolutionLatchFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid source_resolution_latch_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sourceResolutionLatchFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid source_resolution_latch_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sourceResolutionLatchFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "source_resolution_latch_fixes", raw,
+						FormatUsed("%s", settings.sourceResolutionLatchFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_resolution_frame_bound", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.sourceResolutionFrameBound = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid source_resolution_frame_bound '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sourceResolutionFrameBound ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid source_resolution_frame_bound '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sourceResolutionFrameBound ? "on" : "off");
+					InvalidChoice::Report(rule.section, "source_resolution_frame_bound", raw,
+						FormatUsed("%s", settings.sourceResolutionFrameBound ? "on" : "off"));
+				}
 		}
 		if (tryChoice("active_picture_startup_hold", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.activePictureStartupHold = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid active_picture_startup_hold '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.activePictureStartupHold ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid active_picture_startup_hold '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.activePictureStartupHold ? "on" : "off");
+					InvalidChoice::Report(rule.section, "active_picture_startup_hold", raw,
+						FormatUsed("%s", settings.activePictureStartupHold ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_resolution_cut_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.sourceResolutionCutFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid source_resolution_cut_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sourceResolutionCutFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid source_resolution_cut_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sourceResolutionCutFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "source_resolution_cut_fixes", raw,
+						FormatUsed("%s", settings.sourceResolutionCutFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("timing_continuity_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.timingContinuityFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid timing_continuity_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.timingContinuityFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid timing_continuity_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.timingContinuityFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "timing_continuity_fixes", raw,
+						FormatUsed("%s", settings.timingContinuityFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("cadence_class_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.cadenceClassFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid cadence_class_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.cadenceClassFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid cadence_class_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.cadenceClassFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "cadence_class_fixes", raw, FormatUsed("%s", settings.cadenceClassFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("motion_history_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.motionHistoryFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid motion_history_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.motionHistoryFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid motion_history_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.motionHistoryFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "motion_history_fixes", raw, FormatUsed("%s", settings.motionHistoryFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("vector_demand", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.vectorDemand = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid vector_demand '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.vectorDemand ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid vector_demand '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.vectorDemand ? "on" : "off");
+					InvalidChoice::Report(rule.section, "vector_demand", raw, FormatUsed("%s", settings.vectorDemand ? "on" : "off"));
+				}
 		}
 		if (tryChoice("queue_timing_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.queueTimingFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid queue_timing_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.queueTimingFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid queue_timing_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.queueTimingFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "queue_timing_fixes", raw, FormatUsed("%s", settings.queueTimingFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("general_rate_fixes", raw))   // fixed-constant batch 2026-10-18
 		{
 			if (raw == "on" || raw == "off")
 				settings.generalRateFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid general_rate_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.generalRateFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid general_rate_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.generalRateFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "general_rate_fixes", raw, FormatUsed("%s", settings.generalRateFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("efficiency_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.efficiencyFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid efficiency_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.efficiencyFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid efficiency_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.efficiencyFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "efficiency_fixes", raw, FormatUsed("%s", settings.efficiencyFixes ? "on" : "off"));
+				}
 		}
 		// Render-ahead (docs/VP-render-ahead-design.md).
 		for (const auto& toggle : { std::make_pair("render_ahead", &settings.renderAhead),
@@ -666,16 +779,22 @@ namespace VpvRendererSettings
 				if (raw == "on" || raw == "off")
 					*toggle.second = raw == "on";
 				else
-					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
-						rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+					{
+						DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
+							rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+						InvalidChoice::Report(rule.section, toggle.first, raw, FormatUsed("%s", *toggle.second ? "on" : "off"));
+					}
 			}
 		if (tryChoice("dejudder_gate", raw))
 		{
 			if (raw == "auto" || raw == "period" || raw == "refresh")
 				settings.dejudderGate = raw;
 			else
-				DebugLog::Log("profile '%s': invalid dejudder_gate '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.dejudderGate.c_str());
+				{
+					DebugLog::Log("profile '%s': invalid dejudder_gate '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.dejudderGate.c_str());
+					InvalidChoice::Report(rule.section, "dejudder_gate", raw, FormatUsed("%s", settings.dejudderGate.c_str()));
+				}
 		}
 		if (config.TryGetString(rule.section, "render_ahead_utilisation", raw))
 		{
@@ -683,40 +802,57 @@ namespace VpvRendererSettings
 			if (DisplayRuleExpression::ParseNumber(raw, parsed) && parsed >= 0.5 && parsed <= 1.0)
 				settings.renderAheadUtilisation = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid render_ahead_utilisation '%s'; keeping %g",
-					rule.section.c_str(), raw.c_str(), settings.renderAheadUtilisation);
+				{
+					DebugLog::Log("profile '%s': invalid render_ahead_utilisation '%s'; keeping %g",
+						rule.section.c_str(), raw.c_str(), settings.renderAheadUtilisation);
+					InvalidChoice::Report(rule.section, "render_ahead_utilisation", raw, FormatUsed("%g", settings.renderAheadUtilisation));
+				}
 		}
 		if (tryChoice("pulldown_fixes", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.pulldownFixes = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid pulldown_fixes '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.pulldownFixes ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid pulldown_fixes '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.pulldownFixes ? "on" : "off");
+					InvalidChoice::Report(rule.section, "pulldown_fixes", raw, FormatUsed("%s", settings.pulldownFixes ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_resolution_text_guard", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.sourceResolutionTextGuard = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid source_resolution_text_guard '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sourceResolutionTextGuard ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid source_resolution_text_guard '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sourceResolutionTextGuard ? "on" : "off");
+					InvalidChoice::Report(rule.section, "source_resolution_text_guard", raw,
+						FormatUsed("%s", settings.sourceResolutionTextGuard ? "on" : "off"));
+				}
 		}
 		if (tryChoice("interpolation", raw))
 		{
 			if (raw == "off" || raw == "auto" || raw == "always")
 				settings.interpolation = InterpolationPolicy::ParseMode(raw);
 			else
-				DebugLog::Log("profile '%s': invalid interpolation '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.interpolation));
+				{
+					DebugLog::Log("profile '%s': invalid interpolation '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.interpolation));
+					InvalidChoice::Report(rule.section, "interpolation", raw, FormatUsed("%s", InterpolationPolicy::Name(settings.interpolation)));
+				}
 		}
 		if (tryChoice("interpolation_fallback", raw))
 		{
 			if (raw == "hold" || raw == "blend")
 				settings.interpolationFallback = InterpolationPolicy::ParseFallback(raw);
 			else
-				DebugLog::Log("profile '%s': invalid interpolation_fallback '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.interpolationFallback));
+				{
+					DebugLog::Log("profile '%s': invalid interpolation_fallback '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.interpolationFallback));
+					InvalidChoice::Report(rule.section, "interpolation_fallback", raw,
+						FormatUsed("%s", InterpolationPolicy::Name(settings.interpolationFallback)));
+				}
 		}
 		if (tryChoice("interpolation_grain", raw))
 		{
@@ -724,8 +860,11 @@ namespace VpvRendererSettings
 			if (RetiredChoice::Find("interpolation_grain", raw))
 				RetiredChoice::Report(rule.section, "interpolation_grain", raw);
 			else if (raw != "preserve")
-				DebugLog::Log("profile '%s': invalid interpolation_grain '%s'; keeping preserve",
-					rule.section.c_str(), raw.c_str());
+				{
+					DebugLog::Log("profile '%s': invalid interpolation_grain '%s'; keeping preserve",
+						rule.section.c_str(), raw.c_str());
+					InvalidChoice::Report(rule.section, "interpolation_grain", raw, "preserve");
+				}
 		}
 		// deband_vp_grain_guard: on (the grain split) | veto (the 2026-10-17 spatial-share veto) | off.
 		if (tryChoice("deband_vp_grain_guard", raw))
@@ -736,8 +875,12 @@ namespace VpvRendererSettings
 				settings.debandVpGrainSplit = raw == "on";
 			}
 			else
-				DebugLog::Log("profile '%s': invalid deband_vp_grain_guard '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), !settings.debandVpGrainGuard ? "off" : settings.debandVpGrainSplit ? "on" : "veto");
+				{
+					DebugLog::Log("profile '%s': invalid deband_vp_grain_guard '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), !settings.debandVpGrainGuard ? "off" : settings.debandVpGrainSplit ? "on" : "veto");
+					InvalidChoice::Report(rule.section, "deband_vp_grain_guard", raw,
+						FormatUsed("%s", !settings.debandVpGrainGuard ? "off" : settings.debandVpGrainSplit ? "on" : "veto"));
+				}
 		}
 		// texture_restore: off | statistical (docs/VP-detail-restore.md).
 		if (tryChoice("texture_restore", raw))
@@ -745,52 +888,71 @@ namespace VpvRendererSettings
 			if (raw == "off" || raw == "statistical")
 				settings.textureRestore = raw == "statistical";
 			else
-				DebugLog::Log("profile '%s': invalid texture_restore '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.textureRestore ? "statistical" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid texture_restore '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.textureRestore ? "statistical" : "off");
+					InvalidChoice::Report(rule.section, "texture_restore", raw, FormatUsed("%s", settings.textureRestore ? "statistical" : "off"));
+				}
 		}
 		if (tryChoice("dejudder_source_warp_filter", raw))
 		{
 			if (raw == "catmull" || raw == "bilinear")
 				settings.dejudderSourceWarpCatmull = raw == "catmull";
 			else
-				DebugLog::Log("profile '%s': invalid dejudder_source_warp_filter '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.dejudderSourceWarpCatmull ? "catmull" : "bilinear");
+				{
+					DebugLog::Log("profile '%s': invalid dejudder_source_warp_filter '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.dejudderSourceWarpCatmull ? "catmull" : "bilinear");
+					InvalidChoice::Report(rule.section, "dejudder_source_warp_filter", raw,
+						FormatUsed("%s", settings.dejudderSourceWarpCatmull ? "catmull" : "bilinear"));
+				}
 		}
 		if (tryChoice("nls_sampling", raw))
 		{
 			if (raw == "catmull" || raw == "bilinear")
 				settings.nlsSamplingCatmull = raw == "catmull";
 			else
-				DebugLog::Log("profile '%s': invalid nls_sampling '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.nlsSamplingCatmull ? "catmull" : "bilinear");
+				{
+					DebugLog::Log("profile '%s': invalid nls_sampling '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.nlsSamplingCatmull ? "catmull" : "bilinear");
+					InvalidChoice::Report(rule.section, "nls_sampling", raw, FormatUsed("%s", settings.nlsSamplingCatmull ? "catmull" : "bilinear"));
+				}
 		}
 		if (tryChoice("interpolation_fill_gaps", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.interpolationFillGaps = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid interpolation_fill_gaps '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.interpolationFillGaps ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid interpolation_fill_gaps '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.interpolationFillGaps ? "on" : "off");
+					InvalidChoice::Report(rule.section, "interpolation_fill_gaps", raw,
+						FormatUsed("%s", settings.interpolationFillGaps ? "on" : "off"));
+				}
 		}
 		if (tryChoice("source_class", raw))
 		{
 			if (raw == "legacy" || raw == "measured")
 				settings.sourceClass = InterpolationPolicy::ParseSourceClass(raw);
 			else
-				DebugLog::Log("profile '%s': invalid source_class '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.sourceClass));
+				{
+					DebugLog::Log("profile '%s': invalid source_class '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.sourceClass));
+					InvalidChoice::Report(rule.section, "source_class", raw, FormatUsed("%s", InterpolationPolicy::Name(settings.sourceClass)));
+				}
 		}
 		if (tryChoice("intent_content", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.intentContent = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid intent_content '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.intentContent ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid intent_content '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.intentContent ? "on" : "off");
+					InvalidChoice::Report(rule.section, "intent_content", raw, FormatUsed("%s", settings.intentContent ? "on" : "off"));
+				}
 		}
 		// Intent interpreter items 2-5 (2026-10-17).
 		for (const auto& toggle : { std::make_pair("intent_motion", &settings.intentMotion),
-			std::make_pair("ambient_adapt", &settings.ambientAdapt),
 			std::make_pair("appearance", &settings.appearance),   // CF-1 CAM-4
 			std::make_pair("appearance_screen_white_measured", &settings.appearanceScreenWhiteMeasured),
 			std::make_pair("appearance_honour_l11", &settings.appearanceHonourL11) })
@@ -800,8 +962,11 @@ namespace VpvRendererSettings
 			if (raw == "on" || raw == "off")
 				*toggle.second = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
-					rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
+						rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+					InvalidChoice::Report(rule.section, toggle.first, raw, FormatUsed("%s", *toggle.second ? "on" : "off"));
+				}
 		}
 		if (tryChoice("intent_motion_policy", raw))
 		{
@@ -809,8 +974,11 @@ namespace VpvRendererSettings
 			if (ParseMotionIntentPolicy(raw, policy))
 				settings.intentMotionPolicy = policy;
 			else
-				DebugLog::Log("profile '%s': invalid intent_motion_policy '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), ToString(settings.intentMotionPolicy));
+				{
+					DebugLog::Log("profile '%s': invalid intent_motion_policy '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), ToString(settings.intentMotionPolicy));
+					InvalidChoice::Report(rule.section, "intent_motion_policy", raw, FormatUsed("%s", ToString(settings.intentMotionPolicy)));
+				}
 		}
 		if (tryChoice("intent_black", raw))
 		{
@@ -818,24 +986,33 @@ namespace VpvRendererSettings
 			if (ParseBlackIntentMode(raw, mode))
 				settings.intentBlack = mode;
 			else
-				DebugLog::Log("profile '%s': invalid intent_black '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), ToString(settings.intentBlack));
+				{
+					DebugLog::Log("profile '%s': invalid intent_black '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), ToString(settings.intentBlack));
+					InvalidChoice::Report(rule.section, "intent_black", raw, FormatUsed("%s", ToString(settings.intentBlack)));
+				}
 		}
 		if (tryChoice("intent_display", raw))
 		{
 			if (raw == "report" || raw == "off")
 				settings.intentDisplay = raw == "report";
 			else
-				DebugLog::Log("profile '%s': invalid intent_display '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.intentDisplay ? "report" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid intent_display '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.intentDisplay ? "report" : "off");
+					InvalidChoice::Report(rule.section, "intent_display", raw, FormatUsed("%s", settings.intentDisplay ? "report" : "off"));
+				}
 		}
 		if (tryChoice("optical_flow", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.opticalFlow = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid optical_flow '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.opticalFlow ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid optical_flow '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.opticalFlow ? "on" : "off");
+					InvalidChoice::Report(rule.section, "optical_flow", raw, FormatUsed("%s", settings.opticalFlow ? "on" : "off"));
+				}
 		}
 		if (config.TryGetString(rule.section, "optical_flow_on_demand", raw))
 		{
@@ -843,8 +1020,24 @@ namespace VpvRendererSettings
 			if (v == "auto" || v == "on" || v == "off")
 				settings.opticalFlowOnDemand = v;
 			else
-				DebugLog::Log("profile '%s': invalid optical_flow_on_demand '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.opticalFlowOnDemand.c_str());
+				{
+					DebugLog::Log("profile '%s': invalid optical_flow_on_demand '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.opticalFlowOnDemand.c_str());
+					InvalidChoice::Report(rule.section, "optical_flow_on_demand", raw, FormatUsed("%s", settings.opticalFlowOnDemand.c_str()));
+				}
+		}
+		if (config.TryGetString(rule.section, "motion_estimate_ahead_spare", raw))
+		{
+			const std::string v = ConfigFile::NormalizeName(raw);
+			if (v == "auto" || v == "on" || v == "off")
+				settings.motionEstimateAheadSpare = v;
+			else
+				{
+					DebugLog::Log("profile '%s': invalid motion_estimate_ahead_spare '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.motionEstimateAheadSpare.c_str());
+					InvalidChoice::Report(rule.section, "motion_estimate_ahead_spare", raw,
+						FormatUsed("%s", settings.motionEstimateAheadSpare.c_str()));
+				}
 		}
 		if (config.TryGetString(rule.section, "temporal_dither", raw))
 		{
@@ -852,16 +1045,22 @@ namespace VpvRendererSettings
 			if (v == "auto" || v == "off" || v == "libplacebo" || v == "sigma_delta")
 				settings.temporalDither = v;
 			else
-				DebugLog::Log("profile '%s': invalid temporal_dither '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.temporalDither.c_str());
+				{
+					DebugLog::Log("profile '%s': invalid temporal_dither '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.temporalDither.c_str());
+					InvalidChoice::Report(rule.section, "temporal_dither", raw, FormatUsed("%s", settings.temporalDither.c_str()));
+				}
 		}
 		if (tryChoice("optical_flow_global", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.opticalFlowGlobal = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid optical_flow_global '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.opticalFlowGlobal ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid optical_flow_global '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.opticalFlowGlobal ? "on" : "off");
+					InvalidChoice::Report(rule.section, "optical_flow_global", raw, FormatUsed("%s", settings.opticalFlowGlobal ? "on" : "off"));
+				}
 		}
 		// The engine's extras (2026-10-17): on | off each.
 		for (const auto& extra : { std::make_pair("optical_flow_global_fallback", &settings.opticalFlowGlobalFallback),
@@ -872,8 +1071,11 @@ namespace VpvRendererSettings
 				if (raw == "on" || raw == "off")
 					*extra.second = raw == "on";
 				else
-					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
-						rule.section.c_str(), extra.first, raw.c_str(), *extra.second ? "on" : "off");
+					{
+						DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
+							rule.section.c_str(), extra.first, raw.c_str(), *extra.second ? "on" : "off");
+						InvalidChoice::Report(rule.section, extra.first, raw, FormatUsed("%s", *extra.second ? "on" : "off"));
+					}
 			}
 		if (config.TryGetString(rule.section, "motion_ahead_frames", raw))
 		{
@@ -883,8 +1085,11 @@ namespace VpvRendererSettings
 			if (DisplayRuleExpression::ParseNumber(raw, parsed) && parsed >= 0.0 && parsed <= MotionAhead::kMaxDepth && parsed == static_cast<int>(parsed))
 				settings.motionAheadFrames = parsed > 0.0 ? MotionAhead::kDefaultDepth : 0;
 			else
-				DebugLog::Log("profile '%s': invalid motion_ahead_frames '%s'; keeping %d",
-					rule.section.c_str(), raw.c_str(), settings.motionAheadFrames);
+				{
+					DebugLog::Log("profile '%s': invalid motion_ahead_frames '%s'; keeping %d",
+						rule.section.c_str(), raw.c_str(), settings.motionAheadFrames);
+					InvalidChoice::Report(rule.section, "motion_ahead_frames", raw, FormatUsed("%d", settings.motionAheadFrames));
+				}
 		}
 		if (config.TryGetString(rule.section, "ssim_bitrate_floor", raw))
 		{
@@ -892,8 +1097,11 @@ namespace VpvRendererSettings
 			if (DisplayRuleExpression::ParseNumber(raw, parsed) && parsed >= 0.0 && parsed <= 1.0)
 				settings.ssimBitrateFloor = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid ssim_bitrate_floor '%s'; keeping %g",
-					rule.section.c_str(), raw.c_str(), settings.ssimBitrateFloor);
+				{
+					DebugLog::Log("profile '%s': invalid ssim_bitrate_floor '%s'; keeping %g",
+						rule.section.c_str(), raw.c_str(), settings.ssimBitrateFloor);
+					InvalidChoice::Report(rule.section, "ssim_bitrate_floor", raw, FormatUsed("%g", settings.ssimBitrateFloor));
+				}
 		}
 		if (config.TryGetString(rule.section, "adaptive_upscale_w_base", raw))
 		{
@@ -901,8 +1109,11 @@ namespace VpvRendererSettings
 			if (DisplayRuleExpression::ParseNumber(raw, parsed) && parsed >= 0.0 && parsed <= 1.0)
 				settings.adaptiveUpscaleWBase = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid adaptive_upscale_w_base '%s'; keeping %g",
-					rule.section.c_str(), raw.c_str(), settings.adaptiveUpscaleWBase);
+				{
+					DebugLog::Log("profile '%s': invalid adaptive_upscale_w_base '%s'; keeping %g",
+						rule.section.c_str(), raw.c_str(), settings.adaptiveUpscaleWBase);
+					InvalidChoice::Report(rule.section, "adaptive_upscale_w_base", raw, FormatUsed("%g", settings.adaptiveUpscaleWBase));
+				}
 		}
 		if (config.TryGetString(rule.section, "upscale_sharp_antiring", raw))
 		{
@@ -910,8 +1121,11 @@ namespace VpvRendererSettings
 			if (DisplayRuleExpression::ParseNumber(raw, parsed) && parsed >= 0.0 && parsed <= 1.0)
 				settings.upscaleSharpAntiring = parsed;
 			else
-				DebugLog::Log("profile '%s': invalid upscale_sharp_antiring '%s'; keeping %g",
-					rule.section.c_str(), raw.c_str(), settings.upscaleSharpAntiring);
+				{
+					DebugLog::Log("profile '%s': invalid upscale_sharp_antiring '%s'; keeping %g",
+						rule.section.c_str(), raw.c_str(), settings.upscaleSharpAntiring);
+					InvalidChoice::Report(rule.section, "upscale_sharp_antiring", raw, FormatUsed("%g", settings.upscaleSharpAntiring));
+				}
 		}
 		settings.adaptive.upscaleSharpAntiring = settings.upscaleSharpAntiring;
 		for (const auto& toggle : { std::make_pair("adaptive_downscale", &settings.adaptiveDownscale),
@@ -925,8 +1139,11 @@ namespace VpvRendererSettings
 			if (raw == "on" || raw == "off")
 				*toggle.second = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
-					rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %s",
+						rule.section.c_str(), toggle.first, raw.c_str(), *toggle.second ? "on" : "off");
+					InvalidChoice::Report(rule.section, toggle.first, raw, FormatUsed("%s", *toggle.second ? "on" : "off"));
+				}
 		}
 		if (config.TryGetString(rule.section, "adaptive_motion", raw))
 		{
@@ -939,24 +1156,35 @@ namespace VpvRendererSettings
 			else if (DisplayRuleExpression::ParseNumber(raw, parsed) && std::isfinite(parsed) && parsed >= 0.0 && parsed <= 1.0)
 				settings.adaptive.motionStrength = static_cast<float>(parsed);
 			else
-				DebugLog::Log("profile '%s': invalid adaptive_motion '%s'; keeping %g",
-					rule.section.c_str(), raw.c_str(), settings.adaptive.motionStrength);
+				{
+					DebugLog::Log("profile '%s': invalid adaptive_motion '%s'; keeping %g",
+						rule.section.c_str(), raw.c_str(), settings.adaptive.motionStrength);
+					InvalidChoice::Report(rule.section, "adaptive_motion", raw, FormatUsed("%g", settings.adaptive.motionStrength));
+				}
 		}
 		if (tryChoice("dejudder_warp_stage", raw))
 		{
 			if (raw == "rendered" || raw == "source")
 				settings.dejudderWarpRendered = raw == "rendered";
 			else
-				DebugLog::Log("profile '%s': invalid dejudder_warp_stage '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.dejudderWarpRendered ? "rendered" : "source");
+				{
+					DebugLog::Log("profile '%s': invalid dejudder_warp_stage '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.dejudderWarpRendered ? "rendered" : "source");
+					InvalidChoice::Report(rule.section, "dejudder_warp_stage", raw,
+						FormatUsed("%s", settings.dejudderWarpRendered ? "rendered" : "source"));
+				}
 		}
 		if (tryChoice("extended_range_more_cases", raw))
 		{
 			if (raw == "on" || raw == "off")
 				settings.extendedRangeMoreCases = raw == "on";
 			else
-				DebugLog::Log("profile '%s': invalid extended_range_more_cases '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.extendedRangeMoreCases ? "on" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid extended_range_more_cases '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.extendedRangeMoreCases ? "on" : "off");
+					InvalidChoice::Report(rule.section, "extended_range_more_cases", raw,
+						FormatUsed("%s", settings.extendedRangeMoreCases ? "on" : "off"));
+				}
 		}
 		// A2 (OD 11-15 12:20, OD 11-11 15:09): preserve_extended_range is retired - BTB/WTW are always kept on the VP-V
 		// pathway (VpvRenderer::Fields default; ApplyOriginal keeps the Original pathway's internal off). A stored value
@@ -967,8 +1195,11 @@ namespace VpvRendererSettings
 			if (raw == "off" || raw == "knee")
 				settings.sdrTone.knee = raw == "knee";
 			else
-				DebugLog::Log("profile '%s': invalid sdr_tone_shape '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.sdrTone.knee ? "knee" : "off");
+				{
+					DebugLog::Log("profile '%s': invalid sdr_tone_shape '%s'; keeping %s",
+						rule.section.c_str(), raw.c_str(), settings.sdrTone.knee ? "knee" : "off");
+					InvalidChoice::Report(rule.section, "sdr_tone_shape", raw, FormatUsed("%s", settings.sdrTone.knee ? "knee" : "off"));
+				}
 		}
 		{
 			const auto readTone = [&](const char* key, double minimum, double maximum, double& target)
@@ -980,7 +1211,10 @@ namespace VpvRendererSettings
 				if (ParseDouble(text, value) && value >= minimum && value <= maximum)
 					target = value;
 				else
-					DebugLog::Log("profile '%s': invalid %s '%s'; keeping %.3f", rule.section.c_str(), key, text.c_str(), target);
+					{
+						DebugLog::Log("profile '%s': invalid %s '%s'; keeping %.3f", rule.section.c_str(), key, text.c_str(), target);
+						InvalidChoice::Report(rule.section, key, text, FormatUsed("%.3f", target));
+					}
 			};
 			readTone("sdr_white_headroom", 0.0, 0.5, settings.sdrTone.headroom);
 			readTone("sdr_knee_start", 0.5, 0.99, settings.sdrTone.kneeStart);
@@ -997,7 +1231,10 @@ namespace VpvRendererSettings
 			else if (ParseDouble(raw, value) && value >= 0.0 && value <= 2.0)
 				settings.sdrTone.recovery = value;
 			else
-				DebugLog::Log("profile '%s': invalid sdr_contrast_recovery '%s'; keeping it", rule.section.c_str(), raw.c_str());
+				{
+					DebugLog::Log("profile '%s': invalid sdr_contrast_recovery '%s'; keeping it", rule.section.c_str(), raw.c_str());
+					InvalidChoice::Report(rule.section, "sdr_contrast_recovery", raw, "it");
+				}
 		}
 		// Hunk B6 (edge blanking)
 		for (const auto& blank : {
@@ -1012,8 +1249,11 @@ namespace VpvRendererSettings
 				if (ParseInteger(raw, 0, EdgeBlanking::MAX_INSET_PIXELS, parsed))
 					*blank.second = parsed;
 				else
+				{
 					DebugLog::Log("profile '%s': invalid %s '%s' (must be 0..%d); retaining %d",
 						rule.section.c_str(), blank.first, raw.c_str(), EdgeBlanking::MAX_INSET_PIXELS, *blank.second);
+					InvalidChoice::Report(rule.section, blank.first, raw, FormatUsed("%d", *blank.second));
+				}
 			}
 		}
 	}
@@ -1197,17 +1437,14 @@ namespace VpvRendererSettings
 		settings.calibrationLutStage = CalibrationLutHost::ResolveStage(settings.calibrationLutStageConfigured,
 			CalibrationLutHost::DisplayMappingStepsRun(settings.pipelineOriginalPathway, settings.dvDisplayMapping,
 				settings.dvTrims, settings.appearance, settings.pipelineSlotsOff));
-		// CF-1 CAM-4: colour.appearance owns the room-light correction (doc 115 A2): while it runs (appearance on, the slot not in
-		// pipeline_slots_off, never on the Original pathway) ambient_adapt is forced off, and the Fallbacks line says so.
+		// CF-1 CAM-4: colour.appearance replaces the saturation step while it runs (appearance on, the slot not in
+		// pipeline_slots_off, never on the Original pathway). ambient_adapt is retired (owner 2026-11-12): nothing lifts the black.
 		{
 			const bool appearanceSlotOff = CalibrationLutHost::ContainsSlotToken(settings.pipelineSlotsOff, "colour.appearance");
 			// CF1-FIN SHOULD B: strength 0 is the identity (the pass is not active), so it replaces nothing. A calibration LUT
 			// before the pass (lutConflict) is per frame: the colour segment gives saturation back on such frames.
 			const bool appearanceRuns = settings.appearance && settings.appearanceStrength > 0.0 && !settings.pipelineOriginalPathway &&
 				!appearanceSlotOff;
-			settings.ambientAdaptReplaced = appearanceRuns && settings.ambientAdapt;
-			if (settings.ambientAdaptReplaced)
-				settings.ambientAdapt = false;
 			// FIX1 MUST 6 (refs/125 s4 "replaces gamma boost + saturation"; doc 115 B15): the saturation step is the
 			// appearance model's job while it runs (its M), so the step is off, visibly; the user's value is kept for the line.
 			settings.saturationReplaced = appearanceRuns && settings.saturation != 0;
@@ -1313,7 +1550,6 @@ namespace VpvRendererSettings
 		settings.intentMotion = false;                     // key=intent_motion
 		settings.intentDisplay = false;                    // key=intent_display
 		settings.intentBlack = BlackIntentMode::Off;       // key=intent_black
-		settings.ambientAdapt = false;                     // key=ambient_adapt
 		settings.appearance = false;                       // key=appearance
 		settings.appearanceRoom = "cinema";                // key=appearance_room
 		settings.temporalDither = "libplacebo";            // key=temporal_dither
@@ -1449,6 +1685,7 @@ namespace VpvRendererSettings
 			<< settings.dvCompareCaptureFolder << '|'
 			<< settings.sourceResolutionAutoMinConfidence << '|'
 			<< settings.sourceResolutionEvidenceShots << '|'
+			<< settings.fastObjectStormCeiling << '|'
 			<< settings.sourceResolutionEvidenceSeconds << '|'
 			<< settings.debandVp << '|'
 			<< settings.lowBitrateHandling << '|'
@@ -1478,6 +1715,7 @@ namespace VpvRendererSettings
 			<< settings.opticalFlowCostTrust << '|'
 			<< settings.opticalFlowFbCheck << '|'
 			<< settings.opticalFlowOnDemand << '|'
+			<< settings.motionEstimateAheadSpare << '|'
 			<< static_cast<int>(settings.interpolationGrain) << '|'
 			<< settings.dejudderSourceWarpCatmull << '|'
 			<< settings.nlsSamplingCatmull << '|'
@@ -1504,8 +1742,6 @@ namespace VpvRendererSettings
 			<< settings.intentMotionMin << '|'
 			<< settings.intentMotionMinShotSeconds << '|'
 			<< settings.intentEaseSeconds << '|'
-			<< settings.ambientAdapt << '|'
-			<< settings.ambientAdaptStrength << '|'
 			<< settings.ambientScreenReflect << '|'
 			<< settings.ambientMaxBlackNits << '|'
 			<< settings.ambientLuxDark << '|'
@@ -1539,7 +1775,6 @@ namespace VpvRendererSettings
 			<< settings.vectorDemand << '|'
 			<< settings.engineOffForced << '|'
 			<< settings.presentEveryVsyncWithheld << '|'
-			<< settings.ambientAdaptReplaced << '|'
 			<< settings.saturationReplaced << '|'
 			<< settings.saturationConfigured << '|'
 			<< settings.queueTimingFixes << '|'
@@ -1733,6 +1968,7 @@ namespace VpvRendererSettings
 		currentTransport.dvCompareCaptureFolder = next.dvCompareCaptureFolder;
 		currentTransport.sourceResolutionAutoMinConfidence = next.sourceResolutionAutoMinConfidence;
 		currentTransport.sourceResolutionEvidenceShots = next.sourceResolutionEvidenceShots;
+		currentTransport.fastObjectStormCeiling = next.fastObjectStormCeiling;
 		currentTransport.sourceResolutionEvidenceSeconds = next.sourceResolutionEvidenceSeconds;
 		currentTransport.debandVp = next.debandVp;
 		currentTransport.lowBitrateHandling = next.lowBitrateHandling;
@@ -1752,6 +1988,7 @@ namespace VpvRendererSettings
 		currentTransport.opticalFlowCostTrust = next.opticalFlowCostTrust;
 		currentTransport.opticalFlowFbCheck = next.opticalFlowFbCheck;
 		currentTransport.opticalFlowOnDemand = next.opticalFlowOnDemand;
+		currentTransport.motionEstimateAheadSpare = next.motionEstimateAheadSpare;
 		currentTransport.interpolationGrain = next.interpolationGrain;
 		currentTransport.dejudderSourceWarpCatmull = next.dejudderSourceWarpCatmull;
 		currentTransport.nlsSamplingCatmull = next.nlsSamplingCatmull;
@@ -1775,8 +2012,6 @@ namespace VpvRendererSettings
 		currentTransport.intentMotionMin = next.intentMotionMin;
 		currentTransport.intentMotionMinShotSeconds = next.intentMotionMinShotSeconds;
 		currentTransport.intentEaseSeconds = next.intentEaseSeconds;
-		currentTransport.ambientAdapt = next.ambientAdapt;
-		currentTransport.ambientAdaptStrength = next.ambientAdaptStrength;
 		currentTransport.ambientScreenReflect = next.ambientScreenReflect;
 		currentTransport.ambientMaxBlackNits = next.ambientMaxBlackNits;
 		currentTransport.ambientLuxDark = next.ambientLuxDark;
@@ -1810,7 +2045,6 @@ namespace VpvRendererSettings
 		currentTransport.vectorDemand = next.vectorDemand;
 		currentTransport.engineOffForced = next.engineOffForced;
 		currentTransport.presentEveryVsyncWithheld = next.presentEveryVsyncWithheld;
-		currentTransport.ambientAdaptReplaced = next.ambientAdaptReplaced;
 		currentTransport.queueTimingFixes = next.queueTimingFixes;
 		currentTransport.generalRateFixes = next.generalRateFixes;
 		currentTransport.efficiencyFixes = next.efficiencyFixes;
@@ -1838,13 +2072,13 @@ namespace VpvRendererSettings
 		changed(current.billChoicesReplaced != next.billChoicesReplaced, "bill_choices_replaced");
 		changed(current.engineOffForced != next.engineOffForced, "engine_off_forced");
 		changed(current.presentEveryVsyncWithheld != next.presentEveryVsyncWithheld, "present_every_vsync_withheld");
-		changed(current.ambientAdaptReplaced != next.ambientAdaptReplaced, "ambient_adapt_replaced");
 		changed(current.captureUpload != next.captureUpload, "capture_upload");
 		changed(current.sourceRange != next.sourceRange, "source_range");
 		changed(current.sourceResolution != next.sourceResolution ||
 			current.sourceResolutionAutoMinConfidence != next.sourceResolutionAutoMinConfidence ||
 			current.sourceResolutionEvidenceShots != next.sourceResolutionEvidenceShots ||
 			current.sourceResolutionEvidenceSeconds != next.sourceResolutionEvidenceSeconds, "source_resolution");
+		changed(current.fastObjectStormCeiling != next.fastObjectStormCeiling, "fast_object_storm_ceiling");
 		changed(current.debandVp != next.debandVp || current.lowBitrateHandling != next.lowBitrateHandling, "deband_vp");
 		changed(current.temporalDetail != next.temporalDetail, "temporal_detail");
 		changed(current.tdLimitKappa != next.tdLimitKappa, "td_limit_kappa");
@@ -1888,6 +2122,7 @@ namespace VpvRendererSettings
 		changed(current.opticalFlowCostTrust != next.opticalFlowCostTrust, "optical_flow_cost_trust");
 		changed(current.opticalFlowFbCheck != next.opticalFlowFbCheck, "optical_flow_fb_check");
 		changed(current.opticalFlowOnDemand != next.opticalFlowOnDemand, "optical_flow_on_demand");
+		changed(current.motionEstimateAheadSpare != next.motionEstimateAheadSpare, "motion_estimate_ahead_spare");
 		changed(current.interpolationGrain != next.interpolationGrain, "interpolation_grain");
 		changed(current.dejudderSourceWarpCatmull != next.dejudderSourceWarpCatmull, "dejudder_source_warp_filter");
 		changed(current.nlsSamplingCatmull != next.nlsSamplingCatmull, "nls_sampling");
@@ -1913,11 +2148,10 @@ namespace VpvRendererSettings
 			current.intentMotionMin != next.intentMotionMin ||
 			current.intentMotionMinShotSeconds != next.intentMotionMinShotSeconds ||
 			current.intentEaseSeconds != next.intentEaseSeconds, "intent_motion");
-		changed(current.ambientAdapt != next.ambientAdapt || current.ambientAdaptStrength != next.ambientAdaptStrength ||
-			current.ambientScreenReflect != next.ambientScreenReflect || current.ambientMaxBlackNits != next.ambientMaxBlackNits ||
+		changed(current.ambientScreenReflect != next.ambientScreenReflect || current.ambientMaxBlackNits != next.ambientMaxBlackNits ||
 			current.ambientLuxDark != next.ambientLuxDark || current.ambientLuxLit != next.ambientLuxLit ||
 			current.ambientTauUpSeconds != next.ambientTauUpSeconds ||
-			current.ambientTauDownSeconds != next.ambientTauDownSeconds, "ambient_adapt");
+			current.ambientTauDownSeconds != next.ambientTauDownSeconds, "room_light_filter");
 		changed(current.appearance != next.appearance || current.appearanceStrength != next.appearanceStrength ||
 			current.appearanceRoom != next.appearanceRoom || current.appearanceScreenWhiteNits != next.appearanceScreenWhiteNits ||
 			current.appearanceScreenWhiteMeasured != next.appearanceScreenWhiteMeasured ||
@@ -2053,6 +2287,7 @@ namespace VpvRendererSettings
 		<< "source_resolution_auto_min_confidence=" << s.sourceResolutionAutoMinConfidence << "\n"
 		<< "source_resolution_evidence_shots=" << s.sourceResolutionEvidenceShots << "\n"
 		<< "source_resolution_evidence_seconds=" << s.sourceResolutionEvidenceSeconds << "\n"
+		<< "fast_object_storm_ceiling=" << s.fastObjectStormCeiling << "\n"
 		<< "deband_vp=" << s.debandVp << "\n"
 		<< "low_bitrate_handling=" << s.lowBitrateHandling << "\n"
 		<< "cnn_residual_stabilise=" << (s.adaptive.cnnResidualStabilise ? "on" : "off") << "\n"
@@ -2067,6 +2302,7 @@ namespace VpvRendererSettings
 		<< "optical_flow_cost_trust=" << (s.opticalFlowCostTrust ? "on" : "off") << "\n"
 		<< "optical_flow_fb_check=" << (s.opticalFlowFbCheck ? "on" : "off") << "\n"
 		<< "optical_flow_on_demand=" << s.opticalFlowOnDemand << "\n"
+		<< "motion_estimate_ahead_spare=" << s.motionEstimateAheadSpare << "\n"
 		<< "motion=" << motionFingerprint << "\n"
 		<< "interpolation_grain=" << InterpolationPolicy::Name(s.interpolationGrain) << "\n"
 		<< "dejudder_source_warp_filter=" << (s.dejudderSourceWarpCatmull ? "catmull" : "bilinear") << "\n"
@@ -2105,8 +2341,6 @@ namespace VpvRendererSettings
 		<< "intent_motion_min=" << s.intentMotionMin << "\n"
 		<< "intent_motion_min_shot_s=" << s.intentMotionMinShotSeconds << "\n"
 		<< "intent_ease_s=" << s.intentEaseSeconds << "\n"
-		<< "ambient_adapt=" << (s.ambientAdapt ? "on" : "off") << "\n"
-		<< "ambient_adapt_strength=" << s.ambientAdaptStrength << "\n"
 		<< "ambient_screen_reflect=" << s.ambientScreenReflect << "\n"
 		<< "ambient_max_black_nits=" << s.ambientMaxBlackNits << "\n"
 		<< "ambient_lux_dark=" << s.ambientLuxDark << "\n"

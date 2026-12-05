@@ -1824,7 +1824,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n"
 					"[vprenderer.Default]\n"
 					"dv_tunnel_gpu_unpack: on\n"
@@ -1832,7 +1831,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n" +
 					kFullVpvStages;
 
@@ -3038,7 +3036,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n"
 					"dv_trims: on\n"
 					"optical_flow: on\n"
@@ -3054,7 +3051,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n"
 					"temporal_dither: sigma_delta\n"
 					"[vpv]\n"

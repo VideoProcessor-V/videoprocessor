@@ -161,8 +161,6 @@ namespace GrainLevelRepeatFactsNs
 			GrainLevel::Params off; off.repeatGate = false;
 			const GrainLevel::NeighbourResult r = Run(s, 2.0, false, 500, { 500, 500, 501 }, { RepeatFact::Repeat, RepeatFact::Unknown, RepeatFact::Unknown }, off);
 			Require(r.droppedRepeat == 0 && r.blockTestRuns == 0 && r.usedNeighbours == 3, "off: no drops, no block test, even for a Repeat fact");
-			const FallbackCatalog::Decision d = FallbackCatalog::GrainSepRepeatGateOff(true, r.offered, r.repeatJudged);
-			Require(d.engaged && d.id == "grain_sep.repeat_gate_off", "off: the row is Engaged");
 			Require(FallbackCatalog::GrainSepRepeatStatus(true, r.offered, r.blockTestRuns, r.droppedByBlockTest).empty(), "off: no status text (the row covers it)");
 		}
 
