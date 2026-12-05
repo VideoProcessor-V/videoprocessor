@@ -236,7 +236,8 @@ REGISTRY = [
     # InverseScaled, WindowedSegmentSpectrum, AccumulatePower). A private bit-reversal table or twiddle builder is a copy.
     {"id": "U28", "name": "radix2_fft",
      "owning_unit": ["src/VP-V/core/Radix2Fft"],
-     "signatures": _c(r"\bBitRev\w*\s*\(", r"\bBitReverse\w*\s*\(", r"\b(?:Fft|FFT)\w*\s*\(", r"\bTwiddle\w*\s*\("),
+     "signatures": _c(r"\bBitRev\w*\s*\(", r"\bBitReverse\w*\s*\(", r"\b(?:Fft|FFT)\w*\s*\(", r"\bTwiddle\w*\s*\(",
+                    r"\bBuild\w*(?:BitRev|Twiddle)\w*\s*\("),
      "allow": _c(r"\bRadix2Fft::\w+", r"core/Radix2Fft\.h")},
 ]
 
