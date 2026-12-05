@@ -42,6 +42,7 @@
   {"sha": "f94dbc1f8befd4ffa7aa69e641bdff98ae9631bf", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
   {"sha": "0bb8106f7306910c1e0339051909ee2b34052d89", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"},
   {"sha": "c0e312512f62965f7d17a4e4f317641c7913571b", "waiver_id": "WAIVER-P3-INA1-DVRESYNC-ADAPTER", "gate_record": "waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md"},
-  {"sha": "262371994dd7fcd6746554de97540b010a2a0133", "waiver_id": "WAIVER-P3-A6-DEBANDYIELD", "gate_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md"}
+  {"sha": "262371994dd7fcd6746554de97540b010a2a0133", "waiver_id": "WAIVER-P3-A6-DEBANDYIELD", "gate_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md"},
+  {"sha": "a1056ebf7106d2e659eb93762dc0b12cf7fb76f2", "waiver_id": "WAIVER-P3-TRAIN2-TESTS-BATCH1", "gate_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md"}
  ]
 }
