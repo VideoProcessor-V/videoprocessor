@@ -1182,6 +1182,27 @@ void VpvHostAccess::OnSettingsLoaded(
 			detail.c_str());
 	}
 
+	// OD-2 2026-12-05: which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a matched rule
+	// section). Collected here because staging.matchedRules is cleared below. A Bill default is not explicit.
+	bool billChromaExplicit = false;
+	bool billDitheringExplicit = false;
+	{
+		std::string raw;
+		if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
+			billChromaExplicit = true;
+		if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
+			billDitheringExplicit = true;
+		for (const auto& rule : staging.matchedRules)
+		{
+			if (rule.config != &config)
+				continue;
+			if (config.TryGetString(rule.section, "chroma_upscaler", raw))
+				billChromaExplicit = true;
+			if (config.TryGetString(rule.section, "dithering", raw))
+				billDitheringExplicit = true;
+		}
+	}
+
 	auto acceptVpvChroma = [](const std::string& raw, std::string& dst) -> bool {
 		const std::string norm = ConfigFile::NormalizeName(raw);
 		if (norm == "auto" || norm == "upscaler" || norm == "bilinear" ||
@@ -1337,6 +1358,18 @@ void VpvHostAccess::OnSettingsLoaded(
 			dithering = vpvDithering;
 		else if (hasVpvDithering)
 			dithering = vpvDithering;
+
+		// OD-2: the winner is unchanged; an explicit Bill value that VP-V replaced is made visible.
+		auto replaced = [&](bool explicitInBill, const std::string& billValue, const std::string& finalValue) {
+			if (!explicitInBill ||
+				ConfigFile::NormalizeName(billValue) == ConfigFile::NormalizeName(finalValue))
+				return;
+			if (!ext.billChoicesReplaced.empty())
+				ext.billChoicesReplaced += "; ";
+			ext.billChoicesReplaced += FallbackCatalog::BillChoiceReplacedText(billValue, finalValue);
+		};
+		replaced(billChromaExplicit, staging.preOverrideChromaUpscaler, chromaUpscaler);
+		replaced(billDitheringExplicit, staging.preOverrideDithering, dithering);
 	}
 
 	staging.lastLoaded = ext;

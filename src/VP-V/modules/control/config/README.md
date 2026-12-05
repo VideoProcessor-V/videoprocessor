@@ -575,7 +575,9 @@ Still in host files after P3, each reported as a Bill-line edit or a data/model 
   added) and its default is `auto` (the host's is `bicubic`): `LibplaceboVideoRenderer.cpp` (`readChoice`, struct default)
   and `RendererProfileConfig.h` (`ValidateProfileSettingBuiltin`, scaling group; the legacy `[display]` known-key list also
   names `chroma_upscaler`, `deband_grain`, `downscale_light`). A Bill behaviour change; divergence register. `PostLoad`
-  returns the Original value (`bicubic`) through `Overrides`.
+  returns the Original value (`bicubic`) through `Overrides`. On the VP-V pathway an EXPLICIT Bill `chroma_upscaler` (or `dithering`)
+  that VP-V replaces is shown as `Bill settings replaced: <bill> replaced by <final> (VP-V)` under Fallbacks engaged
+  (Ctrl+I, Config status; `billChoicesReplaced`, OD-2 2026-12-05); the winning value is unchanged.
 - `ApplyProfileSettingsLiveLocked` side effects (capture atomics, DV formatter): move with P10 (capture) and P11.
 - `debandGrain` delta term moved to `AppendDelta`; the host's "profile delta" text stays Bill's (`DescribeProfileSettingsDelta`
   is Bill's function) and the VP names follow as `; vp_fields=a,b` appended at its one call site

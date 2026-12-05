@@ -1278,6 +1278,7 @@ namespace OutputSegments
 		}
 		else
 			out.fallbacks.push_back(FallbackCatalog::Released("pipeline settings"));
+		out.fallbacks.push_back(FallbackCatalog::BillChoicesReplaced(settings.billChoicesReplaced));
 		std::string reason;
 		if (!settings.pipelineOriginalPathway && !out.next.SetOrderByNames(settings.pipelineOrder, &reason))
 			out.fallbacks.push_back(FallbackCatalog::Engaged("pipeline order", "designed order kept: " + reason));

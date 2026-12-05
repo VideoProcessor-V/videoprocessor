@@ -296,6 +296,7 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "entranceGpuDrain", e.entranceGpuDrain);
 	Put(o, "ditherNeed", e.ditherNeed);
 	Put(o, "pipelineSettingsProblems", e.pipelineSettingsProblems);
+	Put(o, "billChoicesReplaced", e.billChoicesReplaced);
 	Put(o, "rebaseKernelMatch", e.rebaseKernelMatch);
 	Put(o, "sourceResolutionTextGuard", e.sourceResolutionTextGuard);
 	Put(o, "sourceResolutionMixedGuard", e.sourceResolutionMixedGuard);
