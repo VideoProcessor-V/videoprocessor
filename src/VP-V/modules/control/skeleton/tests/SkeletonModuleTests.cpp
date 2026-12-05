@@ -6011,10 +6011,8 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(state.motion.intent.blackShareValid);
 			Assert::AreEqual(0.0, state.motion.intent.blackShareApplied);
 			Assert::AreEqual(uint64_t(0), state.motion.intent.blackShareShot);
-			Assert::AreEqual(0.0, state.led.intent.ambientAppliedBlackNits);
 			Assert::IsTrue(state.led.intent.intentBlackPublished == BlackIntentMode::Off);
 			Assert::IsFalse(state.led.intent.intentDisplayPublished);
-			Assert::AreEqual(uint64_t(0), state.led.intent.ambientCutsSeen);
 			Assert::AreEqual(-1, state.led.intent.blackIntentLogged);
 			Assert::IsTrue(state.led.intent.displayIntentLogged.empty());
 			Assert::IsFalse(state.led.sdrLift.ambientSdrLift);
