@@ -12,6 +12,10 @@
 //   3. Sota2WorkspaceReuseNonFiniteInputsAndOriginalPathwayForcesOff
 //   4. Sota2MultiEvalSequenceDemotesConfidentNativeCodedBumpsAppliedGenAndPreservesStatus
 //   5. Sota2StateTransitionProgressiveToNeuralSrAndBackTracksExactAppliedGen
+// B5 (P6-SID-GATE, QUESTION-FOR-AUTHOR resolved as labelled pins): the former "hazard proof (negative control)" asserts
+// state that the UNPROTECTED default path (neuralSr = false) reaches the wrong answer on the hazard input. They are KNOWN-DEFECT
+// PINS, registered in tests/README.md: a red pin after an improvement to the default path is a fixed defect (update the pin
+// and its register row), never a regression of the protected feature. The protected legs and the traps carry the claims.
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -692,13 +696,13 @@ namespace Tests
 				Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 				const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, deliv);
 				Assert::IsTrue(cgOff.AnyConfident() && cgOff.axis[0].confident && cgOff.axis[1].confident,
-					L"hazard proof (negative control): with neuralSr=false, multi-eval AI-upscaled stream falsely latches Confident");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with neuralSr=false, multi-eval AI-upscaled stream falsely latches Confident");
 				Assert::AreEqual(kUhdW, cgOff.axis[0].n);
 				Assert::AreEqual(kUhdH, cgOff.axis[1].n);
 				Assert::IsTrue(recOff.codedRaster == G::CodedRaster::NativeCoded,
-					L"hazard proof (negative control): with neuralSr=false, multi-eval AI-upscaled stream falsely publishes NativeCoded");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with neuralSr=false, multi-eval AI-upscaled stream falsely publishes NativeCoded");
 				Assert::IsTrue(recOff.appliedGen >= 1u && recOff.appliedGen <= 2u,
-					L"hazard proof (negative control): neuralSr=false latches NativeCoded on H and V and bumps appliedGen");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): neuralSr=false latches NativeCoded on H and V and bumps appliedGen");
 				Assert::IsTrue(estOff.LatchedPowerForTest());
 				Assert::IsTrue(estOff.StatusLine().find("native, confident") != std::string::npos);
 				Assert::IsTrue(estOff.StatusLine().find("AI-upscaled") == std::string::npos);
@@ -824,7 +828,7 @@ namespace Tests
 						const SourceGeometry::ConfidentGeometry cgMid = SourceGeometry::ConfidentOf(r, deliv);
 						Assert::IsTrue(cgMid.axis[0].confident && cgMid.axis[0].n == 1920 &&
 							cgMid.axis[1].confident && cgMid.axis[1].n == 1080,
-							L"hazard proof (negative control): with neuralSr=false, Phase 2 AI-SR keeps stale progressive 1920x1080 latch");
+							L"KNOWN-DEFECT PIN B5 (tests/README.md): with neuralSr=false, Phase 2 AI-SR keeps stale progressive 1920x1080 latch");
 					}
 				}
 				G::Record recOffEnd;

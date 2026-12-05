@@ -1266,10 +1266,13 @@ namespace Tests
 		//    (a) Detailed 1080p->4K TPDF tiles establish lock -> softer normal-contrast (>= 0.04, NOT dark!)
 		//        1080p->4K TPDF tiles drop belowPower & mirror coherence while abovePower stays at TPDF floor:
 		//        - Negative control: naive Tracker (ditherFloorDetailAbove = false) FALSELY reverts the valid 0.5 lock!
-		//        - Protected Tracker (ditherFloorDetailAbove = true) HOLDS the valid 0.5 lock AND increments DitherFloorStarved()!
-		//    (b) Genuine native 4K tiles (still 8-bit-in-10-bit TPDF-dithered!) MUST fire detail_above, revert the
-		//        protected Tracker cleanly back to 1.0, and report atDitherFloor == false && hasRealDetailAbove == true!
-		TEST_METHOD(DitherFloorDetailAboveProtectsTpdfUpscaleAndFiresOnRealNative4K)
+		//        - Switched Tracker (ditherFloorDetailAbove = true): while Gates::kDitherFloorNullCalibrated is closed (SID fix M7)
+		//          it does NOT protect the lock (it reverts like the naive one); it only COUNTS DitherFloorStarved() frames.
+		//    (b) Genuine native 4K tiles (still 8-bit-in-10-bit TPDF-dithered!) report atDitherFloor == false &&
+		//        hasRealDetailAbove == true and are NOT counted as starved.
+		// A4 (P6-SID-GATE): renamed from ...ProtectsTpdfUpscale... (the asserts show it does not protect while gated); the
+		// post-native Ratio() == 1.0 check was dropped: the tracker already read 1.0 before the native frame, so it proved nothing.
+		TEST_METHOD(DitherFloorDetailAboveCountsStarvedTpdfFramesWhileGatedAndNativeIsNotStarved)
 		{
 			using namespace S3Fx;
 
@@ -1400,8 +1403,6 @@ namespace Tests
 
 			const unsigned long long starvedBeforeNative = protTracker.DitherFloorStarved();
 			protTracker.Update(nativeFrame, tSec);
-			Assert::AreEqual(1.0, protTracker.Ratio(), 1e-9,
-				L"real native 4K detail fires detail_above and reverts protected Tracker cleanly back to 1.0 (native)");
 			Assert::AreEqual(starvedBeforeNative, protTracker.DitherFloorStarved(),
 				L"genuine native 4K frame must not be counted as dither-floor starved");
 		}
@@ -1585,9 +1586,10 @@ namespace Tests
 		//    HDMI-loop re-quantized 8-bit-in-10-bit TPDF-scale noise where step == 1 yet true noise sigma is ~1.63 codes.
 		//    - Off vs Shadow: byte-identical records, floorCodes, and candidate decisions; Shadow visibly populates
 		//      empiricalFloorCodes[0/1] > 1.2 without mutating floorCodes.
-		//    - Live & eightBitPromotion: floorCodes adapts upward to ~1.63 (negative control: Off uses hardcoded 0.289,
-		//      a > 5x floor underestimation!).
-		TEST_METHOD(EmpiricalFloorShadowByteIdenticalAndLiveAdaptsToTpdfLoopNoise)
+		//    - Live & eightBitPromotion: empiricalFloorCodes MEASURES ~1.63 (Off uses hardcoded 0.289, a > 5x underestimation),
+		//      but the applied floorCodes is held to the theoretical floor (SID fix M7: no calibrated native null).
+		// A5 (P6-SID-GATE): renamed from ...LiveAdaptsToTpdfLoopNoise: the asserts show Live equals shadow, it does not adapt.
+		TEST_METHOD(EmpiricalFloorShadowByteIdenticalAndLiveMeasuresTpdfLoopNoiseButIsHeldToShadow)
 		{
 			using namespace S3Fx;
 
