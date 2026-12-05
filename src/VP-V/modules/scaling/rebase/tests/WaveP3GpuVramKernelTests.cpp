@@ -1195,24 +1195,77 @@ namespace WaveP3GpuVramKernelTestsNs
 				rebase.Release(gpu);
 			}
 
-			// Part B: Same-input negative control (Rule 3) — 2:1 kernel-upscaled high-frequency 2D chirp (65x67 -> 130x134).
-			// SourceRebase::Module recovers the original chirp near-exactly while naive 2x2 box downscale destroys contrast!
+			// Part B: Same-input negative control (Rule 3): a 2:1 kernel-upscaled 2D chirp (65x67 -> 130x134). SourceRebase::Module
+			// recovers the original to the quantisation floor; a naive 2x2 box downscale of the SAME input does not.
+			// L-6 (SW-COREMISC item 3): the fixture is DERIVED once from the kernel, never retuned until the control passes (it was, twice:
+			// sweep 4..22 -> 10..30 cycles, amplitude 0.25 -> 0.35). Derivation:
+			//  - bar: KernelInverse::FloorCodes(10) (the module's own acceptance floor for 10-bit content: the rounding step / sqrt(12)
+			//    with a 20% allowance, + 0.05 code) in codes of a 10-bit full scale. The rebase must be at or below it and the box above
+			//    it, on the same input (the old 0.01 / 0.03 / 5x bars were fitted to the retuned fixture and are gone).
+			//  - box response: the 2x2 box of the 2x upscale averages the two phase outputs around each 1080 sample, so its 1-D gain at
+			//    f cycles per 1080 sample is Hbox(f) = sum_t (phase[0][t] + phase[1][t]) / 2 * cos(2 pi f (phaseFirst + t)) (the
+			//    kernel's own phase filters; their average is symmetric about 0, so the response is real).
+			//  - amplitude: A = 0.45 / G^2, G = the larger phase filter's sum of |weights| (the upscale's worst-case gain per axis), so
+			//    the upscaled picture stays inside 0.5 +- 0.45 through both axes.
+			//  - band: low edge f0 = the first 1/1024 step at which the box loses at least the bar at amplitude A (A (1 - Hbox(f0)) >= bar;
+			//    below it the box cannot be told from a recovery). High edge f1 = the last step below Nyquist 0.5: Hbox of this kernel
+			//    stays above 0.7 up to Nyquist, so there is no kernel cut-off below it. A linear chirp f0 -> f1 along each axis.
+			//  - margin: the interior compared starts the inverse's reach (half its 4K taps) plus the upscale's reach (-phaseFirst) in
+			//    from every edge, so neither filter's edge clamping enters the comparison; the inverse's truncation error is within a
+			//    twentieth of a code (KernelInverse.cpp), far below the bar.
+			// An offline float64 replica of these steps (KernelInverse::Make / UpscaleLine / InverseLine) gave f0 0.038, A 0.193, margin
+			// 25, rebase RMS ~1e-6 and box RMS ~0.017 against the bar ~3.9e-4; the GPU adds at most Part A's rgba32f 1e-4.
 			{
 				const int W1 = 65, H1 = 67;
 				const int W2 = 2 * W1, H2 = 2 * H1;
 				const KernelInverse::Candidate& lanczos4 = cands[static_cast<size_t>(kLanczos4)];
+				const double bar = KernelInverse::FloorCodes(10.0) / 1023.0;
+				std::vector<double> boxTaps(lanczos4.phase[0].size(), 0.0);
+				double phaseGain = 0.0;
+				for (int p = 0; p < 2; ++p)
+				{
+					Assert::AreEqual(boxTaps.size(), lanczos4.phase[p].size(), L"both phase filters span the same taps");
+					double absSum = 0.0;
+					for (size_t t = 0; t < lanczos4.phase[p].size(); ++t)
+					{
+						absSum += std::fabs(static_cast<double>(lanczos4.phase[p][t]));
+						boxTaps[t] += 0.5 * static_cast<double>(lanczos4.phase[p][t]);
+					}
+					phaseGain = (std::max)(phaseGain, absSum);
+				}
+				auto boxGain = [&](double f) {
+					double h = 0.0;
+					for (size_t t = 0; t < boxTaps.size(); ++t)
+						h += boxTaps[t] * std::cos(2.0 * kPi * f * static_cast<double>(lanczos4.phaseFirst + static_cast<int>(t)));
+					return h;
+				};
+				const double amplitude = 0.45 / (phaseGain * phaseGain);
+				const int kBandSteps = 1024;
+				double f0 = 0.0;
+				for (int k = 1; k < kBandSteps / 2 && f0 == 0.0; ++k)
+				{
+					const double f = static_cast<double>(k) / static_cast<double>(kBandSteps);
+					if (amplitude * (1.0 - boxGain(f)) >= bar)
+						f0 = f;
+				}
+				const double f1 = 0.5 - 1.0 / static_cast<double>(kBandSteps);
+				Assert::IsTrue(f0 > 0.0 && f0 < f1,
+					Wide("derived chirp band [" + std::to_string(f0) + ", " + std::to_string(f1) + "] must be non-empty").c_str());
+				const int inverseReach4k = (std::max)(-lanczos4.first, lanczos4.first + static_cast<int>(lanczos4.weights.size()) - 1);
+				const int margin = (inverseReach4k + 1) / 2 - lanczos4.phaseFirst;
+				Assert::IsTrue(W1 > 2 * margin && H1 > 2 * margin, L"the derived margin leaves an interior to compare");
+				// Linear chirp: instantaneous frequency f0 + (f1 - f0) i / (n - 1) cycles per sample at sample i.
+				auto chirpPhase = [&](int i, int n) {
+					const double x = static_cast<double>(i);
+					return 2.0 * kPi * (f0 * x + (f1 - f0) * x * x / (2.0 * static_cast<double>(n - 1)));
+				};
 				std::vector<float> orig(static_cast<size_t>(W1) * static_cast<size_t>(H1), 0.0f);
 				for (int y = 0; y < H1; ++y)
 				{
 					for (int x = 0; x < W1; ++x)
 					{
-						// Frequency sweep reaching ~0.46 cycles/pixel (inside Nyquist 0.5, heavily attenuated by 2x2 box).
-						const double u = static_cast<double>(x) / static_cast<double>(W1);
-						const double v = static_cast<double>(y) / static_cast<double>(H1);
-						const double phX = 2.0 * kPi * (10.0 * u + 10.0 * u * u);
-						const double phY = 2.0 * kPi * (10.0 * v + 10.0 * v * v);
 						orig[static_cast<size_t>(y) * static_cast<size_t>(W1) + static_cast<size_t>(x)] =
-							static_cast<float>(0.50 + 0.35 * std::cos(phX) * std::cos(phY));
+							static_cast<float>(0.50 + amplitude * std::cos(chirpPhase(x, W1)) * std::cos(chirpPhase(y, H1)));
 					}
 				}
 				const std::vector<float> up = CpuSeparableUpscale2x(lanczos4, orig, W1, H1);
@@ -1244,9 +1297,9 @@ namespace WaveP3GpuVramKernelTestsNs
 
 				double sqRebase = 0.0, sqBox = 0.0;
 				int count = 0;
-				for (int y = 8; y < H1 - 8; ++y)
+				for (int y = margin; y < H1 - margin; ++y)
 				{
-					for (int x = 8; x < W1 - 8; ++x)
+					for (int x = margin; x < W1 - margin; ++x)
 					{
 						const double refV = static_cast<double>(orig[static_cast<size_t>(y) * static_cast<size_t>(W1) + static_cast<size_t>(x)]);
 						const double rebV = static_cast<double>(gotRebase[(static_cast<size_t>(y) * static_cast<size_t>(W1) + static_cast<size_t>(x)) * 4u]);
@@ -1262,11 +1315,12 @@ namespace WaveP3GpuVramKernelTestsNs
 				}
 				const double rmsRebase = std::sqrt(sqRebase / static_cast<double>(count));
 				const double rmsBox = std::sqrt(sqBox / static_cast<double>(count));
-				Assert::IsTrue(rmsRebase < 0.01,
-					Wide("SourceRebase chirp recovery RMS must be < 0.01 (got " + std::to_string(rmsRebase) + ")").c_str());
-				Assert::IsTrue(rmsBox > 0.03 && rmsBox > 5.0 * rmsRebase,
-					Wide("negative control: naive 2x2 box downscale must lose chirp contrast vs SourceRebase (box="
-						+ std::to_string(rmsBox) + " rebase=" + std::to_string(rmsRebase) + ")").c_str());
+				Assert::IsTrue(rmsRebase <= bar,
+					Wide("SourceRebase chirp recovery RMS must be at the 10-bit floor " + std::to_string(bar) + " (got " +
+						std::to_string(rmsRebase) + ")").c_str());
+				Assert::IsTrue(rmsBox > bar,
+					Wide("negative control: naive 2x2 box downscale of the same input must miss the same floor " + std::to_string(bar) +
+						" (box=" + std::to_string(rmsBox) + " rebase=" + std::to_string(rmsRebase) + ")").c_str());
 				rebase.Release(gpu);
 			}
 		}
