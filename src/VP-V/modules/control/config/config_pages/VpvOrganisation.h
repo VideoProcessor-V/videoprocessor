@@ -132,6 +132,8 @@ namespace Vpv
 			{ "motion", "render_ahead_tuning", "Render ahead: tuning", "How render ahead budgets its early frames. Used only while render ahead is on.", true, false, {
 				{ K::Row, "dejudder_gate" }, { K::Row, "render_ahead_utilisation" }, { K::Row, "render_ahead_queue_credit" } },
 				{ L::Feature, "Render ahead", "render_ahead", nullptr, "off", "off" } },
+			{ "motion", "fast_objects", "Fast objects", "Tuning of the parked fast-object tracker (not wired to the picture yet).", true, false, {
+				{ K::Number, "fast_object_storm_ceiling" } } },
 			{ "motion", "easing_tuning", "Per-shot easing: tuning", "How strongly and how quickly the de-judder eases per shot. Used only while easing is on.", true, false, {
 				{ K::Row, "intent_motion_policy" }, { K::Row, "intent_motion_min" }, { K::Row, "intent_motion_min_shot_s" },
 				{ K::Row, "intent_ease_s" } },

@@ -137,6 +137,9 @@ namespace ProfileSchemaHooks
 			if (key == "source_resolution_evidence_shots")
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 10));
 			if (key == "source_resolution_evidence_seconds") return V(IsNumberInRange(value, 2.0, 120.0));
+			// FC #10: the fast-object storm ceiling, whole 1..kMaxBlobs (32).
+			if (key == "fast_object_storm_ceiling")
+				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 32));
 			if (key == "deband_vp") return V(IsChoice(value, { "off", "auto", "on" }));
 			if (key == "low_bitrate_handling") return V(IsChoice(value, { "auto", "off", "on" }));
 			// Temporal Detail v2 (TD-S7 + TD-U1..U5; off by default; Original pathway forces off).

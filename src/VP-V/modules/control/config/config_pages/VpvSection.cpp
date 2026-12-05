@@ -1613,6 +1613,10 @@ namespace Vpv
 					"so a flicker in detection does not drop the box for a frame or two." },
 				{ "subtitle_near_bar_px", "Subtitle near-bar distance", 0.0, 200.0, 0, 1.0, 20.0, " source pixels",
 					"Default 20: how close to the black bar subtitle text must be to count as a bar subtitle (0-200 source pixels)." },
+				// FC #10 (motion.estimation): the fast-object clutter-storm ceiling; vetoes are counted as storm in the fast-object diagnostics.
+				{ "fast_object_storm_ceiling", "Fast objects: storm ceiling", 1.0, 32.0, 0, 1.0, 4.0, " blobs",
+					"Default 4: more strong compact bright blobs than this at once count as a clutter storm (confetti, sparks, crowd pan) and "
+					"do not wake or hold the fast-object tracker (1-32). Each veto is counted as storm in the fast-object diagnostics." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;
@@ -5612,6 +5616,7 @@ bool IsVpvOnlyKey(const QString& key)
         "fade_min_slope",
         "fade_ms",
         "failed",
+        "fast_object_storm_ceiling",
         "fbo_float32",
         "file_av_offset_ms",
         "file_led_holdover_ms",
