@@ -760,6 +760,17 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 
 namespace VpvLvrHelpers
 {
+	// The GPU RGB unpack's texture as libplacebo must read it: derived from what the kernel wrote (GpuRgbUnpack::Repr).
+	inline void SetKernelRgbRepr(pl_frame& image, VideoFrameEncoding enc, RangeOverride range)
+	{
+		const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(enc, range);
+		image.repr.sys = PL_COLOR_SYSTEM_RGB;
+		image.repr.levels = repr.full ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+		image.repr.bits.sample_depth = 16;
+		image.repr.bits.color_depth = repr.colorDepth;
+		image.repr.bits.bit_shift = repr.bitShift;
+	}
+
 	inline void ReleaseAdapter(void* ptr) noexcept
 	{
 		if (ptr)
@@ -2893,13 +2904,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.planes[0].flipped = state.invertedVertical;
 		image.num_planes = 1;
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-		image.repr.sys = PL_COLOR_SYSTEM_RGB;
-		image.repr.levels = s.vpvSettings.sourceRange != "auto"
-			? (s.vpvSettings.sourceRange == "full" ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED)
-			: (GpuRgbUnpack::FullRange(enc) ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED);
-		image.repr.bits.sample_depth = 16;
-		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+		VpvLvrHelpers::SetKernelRgbRepr(image, enc, s.drawRgbRange);
 		s.drawUploadedRgbRaw = true;
 		s.dejudderRgbLuma = s.rgbIngestLuma;
 		s.dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
@@ -3036,14 +3041,9 @@ void VpvHostAccess::FinishUploadedImageRepr(
 			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
 		if (rgbRawUpload)
 		{
+			// The kernel's texture carries the override in its repr (levels, depth and shift together).
 			const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-			image.repr.sys = PL_COLOR_SYSTEM_RGB;
-			image.repr.levels = GpuRgbUnpack::FullRange(enc)
-				? PL_COLOR_LEVELS_FULL
-				: PL_COLOR_LEVELS_LIMITED;
-			image.repr.bits.sample_depth = 16;
-			image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-			image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+			VpvLvrHelpers::SetKernelRgbRepr(image, enc, s ? s->drawRgbRange : RangeOverride::Auto);
 		}
 		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
 		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
@@ -3054,7 +3054,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		{
 			const bool cpuRgb = !nativeRgbUploaded && !rgbRawUpload &&
 				GpuRgbUnpack::Supports(state.videoFrameEncoding);
-			if (!cpuRgb)
+			if (!cpuRgb && !rgbRawUpload)
 			{
 				image.repr.levels = s->vpvSettings.sourceRange == "full"
 					? PL_COLOR_LEVELS_FULL

@@ -121,6 +121,9 @@ if (g.x < frame_width && g.y < frame_height) {
     // (never a tie: n/7 has no half), below-black and above-white kept.
     ivec3 n = 4096 * 7 + (v - 64) * 438;
     uvec3 q = uvec3((n + 3) / 7);
+    // source_range full: the raw codes at full range, 10 bits in the high bits (v << 6), nothing clamped.
+    if (r210_full != 0)
+        q = uvec3(v) << 6;
 #ifndef LUMA_ONLY
     imageStore(dst_rgb, g, vec4(ru_u16(q.x), ru_u16(q.y), ru_u16(q.z), 1.0));
 #endif
@@ -157,7 +160,7 @@ bool GpuRgbUnpack::Supports(VideoFrameEncoding encoding)
 }
 
 bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* data, size_t rowBytes, int width, int height,
-	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded)
+	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded, RangeOverride range)
 {
 	error.clear();
 	if (forceFail) { error = "forced by VP_TEST_RGB_UNPACK_FAIL"; return false; }
@@ -226,13 +229,15 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 		VpvGpu::Storage("dst_luma", luma),
 		VpvGpu::Storage("dst_rgb", rgb) };
 	const int lumaWide = wideLuma ? 1 : 0;
-	pl_shader_var variables[6] = {
+	const int r210Full = encoding == VideoFrameEncoding::R210 && range == RangeOverride::Full ? 1 : 0;
+	pl_shader_var variables[7] = {
 		{ pl_var_int("pairs"), &pairs, false },
 		{ pl_var_int("frame_width"), &width, false },
 		{ pl_var_int("frame_height"), &height, false },
 		{ pl_var_int("big_endian"), &bigEndian, false },
 		{ pl_var_ivec3("cy"), cy, false },
-		{ pl_var_int("luma_wide"), &lumaWide, false } };
+		{ pl_var_int("luma_wide"), &lumaWide, false },
+		{ pl_var_int("r210_full"), &r210Full, false } };
 	const char* desc = r12 ? "VideoProcessor capture: R12 to RGB (GPU)" : r10 ? "VideoProcessor capture: R10 to RGB (GPU)" :
 		rgb8 ? "VideoProcessor capture: 8-bit RGB (GPU)" : "VideoProcessor capture: r210 to RGB (GPU)";
 	static const std::string fullHeader = std::string(RGB_UNPACK_HEADER) + Vpv::AnalysisDomain::AxisGlsl();
@@ -241,7 +246,7 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 	const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch, desc,
 		lumaOnly ? lumaOnlyHeader.c_str() : fullHeader.c_str(),
 		r12 ? R12_BODY : r10 ? R10_BODY : rgb8 ? RGB8_BODY : R210_BODY,
-		descriptors, lumaOnly ? 2 : 3, variables, 6, (columns + 15) / 16, (height + 15) / 16, 0, 16, 16, timer);
+		descriptors, lumaOnly ? 2 : 3, variables, 7, (columns + 15) / 16, (height + 15) / 16, 0, 16, 16, timer);
 	if (st != VpvGpu::PassStatus::Ok)
 	{
 		error = st == VpvGpu::PassStatus::DispatchFailed ? "RGB unpack dispatch failed" : "RGB unpack shader rejected";
