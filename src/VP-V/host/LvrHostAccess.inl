@@ -2104,7 +2104,10 @@ void VpvHostAccess::OnFrameDequeued(
 	s->pulldownFilmHz = dequeuedMeta.filmHz;
 	s->fileFrameSource = dequeuedMeta.fileFrame;
 
-	s->motionWarmup.Adopt(s->shaderCompile, s->cache);   // fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows
+	// Fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows, on the VP-V pathway only (this spot also runs on
+	// the Original pathway; the blob stays published until the first VP-V frame after a return).
+	if (!s->pipelineSlots.OriginalPathway())
+		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,

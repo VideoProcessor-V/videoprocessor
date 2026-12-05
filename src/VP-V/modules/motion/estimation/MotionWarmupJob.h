@@ -548,7 +548,7 @@ namespace VpMotionWarmup
 
 		bool Pending() const { return pending.load(std::memory_order_acquire); }
 
-		// Render thread, at FrameBegin and BEFORE the window opens (never in the Original pathway: the call site is gated): loads
+		// Render thread, at FrameBegin and BEFORE the window opens (the call site skips the Original pathway; the blobs wait): loads
 		// every finished blob into the renderer's shared cache through the counter, which attributes the added objects to the
 		// worker. Returns the objects adopted.
 		int Adopt(ShaderCompileCounter& counter, pl_cache shared)
