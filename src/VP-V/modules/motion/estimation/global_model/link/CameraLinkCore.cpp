@@ -821,12 +821,12 @@ namespace CameraLink
 		return e.record;
 	}
 
-	bool CameraLinkCore::ReadOwnP7Slot(uint64_t seq, P7SlotRead& r) const
+	bool CameraLinkCore::ReadOwnP7Slot(uint64_t seq, P7SlotRead& r, bool withBlocks) const
 	{
 		// The slot the owner published into: the on-time target first (an on-time record is there), then its own lag-bridge lane.
-		if (m_onTimeSource && ReadP7Slot(m_onTimeSource(), seq, r))
+		if (m_onTimeSource && ReadP7Slot(m_onTimeSource(), seq, r, withBlocks))
 			return true;
-		return m_worker && ReadP7Slot(m_worker->Lease(), seq, r);
+		return m_worker && ReadP7Slot(m_worker->Lease(), seq, r, withBlocks);
 	}
 
 	std::shared_ptr<const CameraModel::CameraMotion> CameraLinkCore::OnTimeRecord(uint64_t seq, OnTimeCheck check, OnTimeMiss& why) const
@@ -944,7 +944,11 @@ namespace CameraLink
 				return q.record;
 			}
 		}
-		return CausalRecord(seq);
+		// No smoothed record: the causal P7 record, read from the P7 slot (scalars only: the dejudder reads params / picture / verdict), not the pool.
+		P7SlotRead r;
+		if (!ReadOwnP7Slot(seq, r, /*withBlocks=*/false))
+			return nullptr;
+		return std::make_shared<const CameraModel::CameraMotion>(std::move(r.rec));
 	}
 
 	bool CameraLinkCore::FitEntryOf(uint64_t seq, std::shared_ptr<const CameraModel::CameraMotion>& rec) const
