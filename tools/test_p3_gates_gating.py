@@ -19,6 +19,8 @@ reach today's cleanup (ClearSceneSeamDemand / vpUploadedRepr reset) through the 
 These bodies compile only into the renderer DLL and no existing test export reaches CaptureBillDeband or
 ApplyRenderParameters (the only host seams are the AnalyzeScene scene-test hosts), so the check is static.
 RED on f43425923: the five callee names carry unverified (or no) markers and the four sites are not "gated".
+Ruling 12:40 (spec appendix): RefreshDebandYield must return on `originalPathway && !debandYieldedToVp` before
+DebandYield::Apply, so the gated capture's possibly stale snapshot never overwrites Bill's deband on Original.
 Run: python -I tools/test_p3_gates_gating.py   (about 3 s; no whole-tree run)
 """
 import importlib.util
@@ -144,6 +146,29 @@ def original_return_reaches(root, rel, line, needles):
         helper, needles, ", ".join("%s:%d" % (d, n.start) for d, n in defs))
 
 
+def refresh_guard_problem(root, rel=ACCESS):
+    """Why ImplState::RefreshDebandYield (in `rel`) does NOT return on `originalPathway && !debandYieldedToVp` at its top
+    level before DebandYield::Apply, or None when it does (P3-GATES ruling 12:40, change 1': on Original VP-V touches
+    Bill's deband only to undo its own yield, so a snapshot left stale by the gated capture is never written to Bill)."""
+    defs = [(r, n) for r, n in _definitions(root, "RefreshDebandYield", os.path.dirname(rel).replace(os.sep, "/"))
+            if r == rel]
+    if len(defs) != 1:
+        return "expected one RefreshDebandYield definition in %s, found %d" % (rel, len(defs))
+    func = defs[0][1]
+    for ch in func.children:
+        text = _source(root, rel, ch)
+        if re.search(r"\bDebandYield::Apply\s*\(|(?<![\w:])Apply\s*\(", text):
+            return "RefreshDebandYield reaches DebandYield::Apply before any Original-without-yield return"
+        c = chg._cond_of(ch.text)
+        if not c:
+            continue
+        terms = sorted(re.sub(r"\s+", "", chg._unparen(t)) for t in chg._top_split(c[0], "&&"))
+        body = " ".join(x.text for x in ch.children) if ch.kind == "open" else c[1]
+        if terms == ["!debandYieldedToVp", "originalPathway"] and re.match(r"^\s*(?:\{\s*)?return\s*;", body):
+            return None
+    return "RefreshDebandYield has no top-level `if (originalPathway && !debandYieldedToVp) return;`"
+
+
 def _site_rows(root, rel, gated):
     t = _tree(root)
     res = chg.check_file(t, rel, chg.vp_slots_from(t), gated, {}, None, True, None)
@@ -235,6 +260,14 @@ class P3GatesBehaviourKeptTest(unittest.TestCase):
     def test_finish_uploaded_original_reset_kept(self):
         line = self._marked("FinishUploadedImageRepr", ACCESS)
         why = original_return_reaches(ROOT, ACCESS, line, ("FindImpl(", "vpUploadedRepr="))
+        self.assertIsNone(why, why)
+
+
+class P3GatesDebandRulingTest(unittest.TestCase):
+    """Ruling 12:40 (p3-gates-spec.md): RefreshDebandYield returns on Original without a VP-V yield, before Apply."""
+
+    def test_refresh_deband_yield_returns_on_original_without_yield(self):
+        why = refresh_guard_problem(ROOT)
         self.assertIsNone(why, why)
 
 
@@ -353,6 +386,37 @@ class VerifierNegativeControlTest(unittest.TestCase):
         self.assertIsNone(self._reach("\tif (ImplState* os = VpvHostStore::FindImpl(h))\n"
                                       "\t\tClearSceneSeamDemand(os->a, os);\n\treturn 0;\n"))
 
+
+    def _refresh(self, body):
+        with tempfile.TemporaryDirectory() as td:
+            _write(td, ACCESS, "void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)\n{\n" + body + "}\n")
+            return refresh_guard_problem(td)
+
+    REFRESH_HEAD = "\tif (!billDebandCaptured)\n\t\treturn;\n"
+    REFRESH_TAIL = ("\tconst bool yield = Vpv::DebandYield::Decide(billDeband, a, b, c, originalPathway);\n"
+                    "\tVpv::DebandYield::Apply(yield, billDeband, renderParams, debandParams, debandYieldedToVp, o, p);\n")
+    RULING_RETURN = "\tif (originalPathway && !debandYieldedToVp)\n\t\treturn;\n"
+
+    def test_refresh_without_original_return_is_reported(self):
+        # f43425923 shape: Apply restores Bill's deband from the snapshot on Original even without a prior yield
+        self.assertIsNotNone(self._refresh(self.REFRESH_HEAD + self.REFRESH_TAIL))
+
+    def test_refresh_return_after_apply_is_reported(self):
+        self.assertIsNotNone(self._refresh(self.REFRESH_HEAD + self.REFRESH_TAIL + self.RULING_RETURN))
+
+    def test_refresh_wrong_condition_is_reported(self):
+        tail = "\t\treturn;\n" + self.REFRESH_TAIL
+        self.assertIsNotNone(self._refresh(self.REFRESH_HEAD + "\tif (originalPathway || !debandYieldedToVp)\n" + tail))
+        self.assertIsNotNone(self._refresh(self.REFRESH_HEAD + "\tif (originalPathway)\n" + tail))
+
+    def test_refresh_nested_return_is_reported(self):
+        nested = "\tif (log)\n\t{\n\t\tif (originalPathway && !debandYieldedToVp)\n\t\t\treturn;\n\t}\n"
+        self.assertIsNotNone(self._refresh(self.REFRESH_HEAD + nested + self.REFRESH_TAIL))
+
+    def test_refresh_with_ruling_return_is_accepted(self):
+        self.assertIsNone(self._refresh(self.REFRESH_HEAD + self.RULING_RETURN + self.REFRESH_TAIL))
+        braced = "\tif (!debandYieldedToVp && (originalPathway))\n\t{\n\t\treturn;\n\t}\n"
+        self.assertIsNone(self._refresh(self.REFRESH_HEAD + braced + self.REFRESH_TAIL))
 
 if __name__ == "__main__":
     unittest.main()
