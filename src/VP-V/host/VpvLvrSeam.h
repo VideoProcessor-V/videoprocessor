@@ -185,6 +185,12 @@ struct VpvHostAccess
 	template<class HostImpl, class StateT>
 	static void OnRefreshSwitchDone(HostImpl& h, const StateT& state, bool switchWanted);
 
+	// A copy of the counters Bill's own TakeDiagnostics just returned (VP-V never calls TakeDiagnostics itself).
+	static void OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired);
+
+	template<class HostImpl>
+	static void OnSubtitleWorkerWindow(HostImpl& h, uint64_t failed, uint64_t dropped, uint64_t expired);
+
 	static void OnQueueFlush(
 		LibplaceboVideoRenderer& r,
 		uint64_t generation,

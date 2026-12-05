@@ -1487,6 +1487,17 @@ void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced
 	s->SyncFallback(FallbackCatalog::RefreshRate(kept, contentHz, keptHz, "the display did not take a matching mode"));
 }
 
+void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired)
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	const FallbackCatalog::SubtitleLoss loss = failed > 0 ? FallbackCatalog::SubtitleLoss::WorkerError :
+		dropped > 0 ? FallbackCatalog::SubtitleLoss::JobsDropped :
+		expired > 0 ? FallbackCatalog::SubtitleLoss::CueDropped : FallbackCatalog::SubtitleLoss::None;
+	s->SyncFallback(FallbackCatalog::SubtitleDetection(loss));
+}
+
 void VpvHostAccess::OnGpuReleased(void* h)
 {
 	ImplState* s = VpvHostStore::FindImpl(h);

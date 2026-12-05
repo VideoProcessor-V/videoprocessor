@@ -15907,6 +15907,7 @@ struct LibplaceboVideoRenderer::Impl
         if(subtitlePerfNow-subtitlePerfTick>=5000) {
             const double seconds=(subtitlePerfNow-subtitlePerfTick)/1000.0;
             const auto worker=subtitleMeasurementWorker.TakeDiagnostics();
+            VpvHostAccess::OnSubtitleWorkerWindow(*this, worker.failed, worker.dropped, worker.expired); // VPV-HOOK
             // Worker timings are elapsed wall durations attributed to jobs that
             // completed in this interval; Analyze contains Detect and neither
             // measures CPU utilization or a complete capture-to-present path.
