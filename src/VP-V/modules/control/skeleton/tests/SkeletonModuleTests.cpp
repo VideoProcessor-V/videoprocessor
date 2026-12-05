@@ -5984,14 +5984,16 @@ namespace SkeletonModuleTestsNs
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::intentMutex), std::mutex>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ambientSettings), AmbientAdapt::Settings>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ambientFilter), AmbientAdapt::Filter>::value);
-			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ambientAppliedBlackNits), double>::value);
+			// CF-C AMBIENT: ambientAppliedBlackNits / ambientApply / ambientCutsSeen left with the retired ambient_adapt lift; the
+			// room_light state that replaces them (held record, feed switch, the cap's no-reading flag) is pinned instead.
+			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::roomLight), RoomLight::HeldState>::value);
+			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::roomLightFeed), bool>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::blackIntentStatus), BlackIntentStatus>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::displayIntentStatus), DisplayIntentStatus>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::intentBlackPublished), BlackIntentMode>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::intentDisplayPublished), bool>::value);
-			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ambientApply), IntentInterpreter::AmbientApplyState>::value);
-			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ambientCutsSeen), uint64_t>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ledIntentLimitsSent), IntentInterpreter::LedIntentLimits>::value);
+			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ledShadowCapNoRoomLight), bool>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::blackIntentLogged), int>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::displayIntentLogged), std::string>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::SdrLift::ambientSdrLift), bool>::value);
