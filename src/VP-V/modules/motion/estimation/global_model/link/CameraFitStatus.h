@@ -93,6 +93,7 @@ namespace CameraLink
 		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
 		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period (or was still busy)
+		std::atomic<uint64_t> sizeObjFloorRefineSkipped{ 0 };   // size-choice splits whose exclusive object set was too small: the object layer kept its unfloored refine
 		std::atomic<uint64_t> photoGpuBusy{ 0 };       // R-H2: of those, pairs skipped with no submission: the previous GPU job was still running
 		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
 		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
@@ -278,6 +279,10 @@ namespace CameraLink
 			(unsigned long long)c.fieldUndersized.load(), (unsigned long long)c.fieldNeedBytes.load(), (unsigned long long)c.fieldSlotBytes.load(),
 			(unsigned long long)c.fieldEncodeFailed.load(), (unsigned long long)c.fieldNoStorage.load(), (unsigned long long)c.fieldClaimRefused.load(),
 			(unsigned long long)c.fieldNoField.load(), (unsigned long long)c.refusedAfterStop.load(), (unsigned long long)c.epochResets.load());
-		return b;
+		std::string s = b;
+		const unsigned long long kept = c.sizeObjFloorRefineSkipped.load();
+		if (kept > 0)   // visible downgrade: shown only once it has happened
+			s += "; object layer kept unfloored: " + std::to_string(kept) + " size-choice splits (exclusive object set too small to refine)";
+		return s;
 	}
 }
