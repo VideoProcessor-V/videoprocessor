@@ -14,6 +14,7 @@
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/KernelTable.h>
 #include <VP-V/modules/scaling/shared/ScalerReference.h>
+#include <VP-V/modules/scaling/output/tests/HybridWeightOracle.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/OnePole.h>
@@ -1522,6 +1523,13 @@ namespace VideoProcessorTest
 		// Verifies content-adaptive weights genuinely diverge across bands (|w_flat - w_texture| > 0.05), two-sided
 		// retention stays within [0.95, 1.05] (flat/dark-flat) and [0.90, 1.05] (texture) against analytic kernel
 		// transfer bounds, and real GPU wipe / amplify negative controls both fail those bounds.
+		// P6-SCALING-TESTS (S04 N1 / N8): the weight the module applied (wEff, regressed from its output) is asserted against
+		// the EXPECTED weight of the shared test-side oracle (HybridWeightOracle.h: the production law re-implemented from the
+		// settings, the test's own source picture and the published N_b), and the retention denominator is the analytic mix at
+		// that EXPECTED weight, so a module blending at the wrong weight can no longer normalise itself to retention 1.0.
+		// Negative controls through the production module's own settings: pure sharp (edge ramp a step at 0 with w_base 1, so
+		// e = 1 and w = 1) and pure alias-safe (adaptive_motion 1, motion_floor 0, vectors invalid, so m = 0 and w = 0) must
+		// each fail the weight check against the shipped expectation, and each must match the oracle at its own settings.
 		TEST_METHOD(HybridGrainRetentionRealModuleMultiBandHighFreqGrainOnWarp)
 		{
 			Gpu g;
@@ -1636,12 +1644,8 @@ namespace VideoProcessorTest
 			pl_tex p10gTex = g.Field(bw, bh, [](int, int, float* c) { c[0] = 36.0f; c[1] = c[2] = c[3] = 0.0f; });
 			Assert::IsTrue(cleanTex && noisyTex && p10gTex);
 
-			auto renderF4 = [&](pl_tex src, float wBase, const pl_hook* postHook, bool pureSharp = false) -> std::vector<float> {
-				pl_tex_params tp{};
-				tp.w = ow; tp.h = oh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
-				pl_tex dst = pl_tex_create(g.gpu, &tp);
-				Assert::IsNotNull(dst);
-				AdaptiveDownscale::Module mod;
+			// The shipped settings of this test, shared by the renders and by the weight oracle (one source of truth).
+			auto shippedSettings = []() -> AdaptiveDownscale::Settings {
 				AdaptiveDownscale::Settings st;
 				st.float32Picture = true;
 				st.cnnResidualStabilise = false;
@@ -1652,10 +1656,21 @@ namespace VideoProcessorTest
 				st.grainLo = 2.0f;
 				st.grainHi = 8.0f;
 				st.antiring = 0.8f;
+				return st;
+			};
+			auto renderF4 = [&](pl_tex src, float wBase, const pl_hook* postHook, bool pureSharp = false,
+				const AdaptiveDownscale::Settings* settingsIn = nullptr, bool vectorsInvalid = false) -> std::vector<float> {
+				pl_tex_params tp{};
+				tp.w = ow; tp.h = oh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
+				pl_tex dst = pl_tex_create(g.gpu, &tp);
+				Assert::IsNotNull(dst);
+				AdaptiveDownscale::Module mod;
+				const AdaptiveDownscale::Settings st = settingsIn ? *settingsIn : shippedSettings();
 				mod.SetFrame(st, 1, 1.0f / 24.0f);
 				AdaptiveDownscale::Upscale up;
 				up.on = true;
 				up.wBase = wBase;
+				up.vectorsInvalid = vectorsInvalid;
 				up.nativeWidth = static_cast<float>(sw);
 				up.nativeHeight = static_cast<float>(sh);
 				up.hasSafeFilter = true;
@@ -1697,6 +1712,8 @@ namespace VideoProcessorTest
 				pl_gpu_finish(g.gpu);
 				if (!pureSharp)
 					Assert::IsTrue(mod.Active() && mod.PublishedGrainUsed() && mod.Failures() == 0);
+				if (vectorsInvalid)
+					Assert::IsTrue(mod.MotionFloorUsed(), L"pure alias-safe control: the module must take the motion floor");
 				std::vector<float> px(static_cast<size_t>(ow) * oh * 4u, 0.0f);
 				pl_tex_transfer_params xfer{};
 				xfer.tex = dst;
@@ -1740,6 +1757,71 @@ namespace VideoProcessorTest
 			const std::vector<float> ampClean = renderF4(cleanTex, 0.90f, ampHook);
 			const std::vector<float> ampNoisy = renderF4(noisyTex, 0.90f, ampHook);
 
+			// Negative controls through the production module's settings (P6-SCALING-TESTS):
+			//   pure sharp: edge_lo = edge_hi = 0 makes hb_edge_ramp a step at 0, so e = 1 for every |G| >= 0, eg = 1 and, with
+			//               w_base 1, w = 1 (the POST_KERNEL picture exactly);
+			//   pure alias-safe: adaptive_motion 1, motion_floor 0 and the vectors invalid make m = 1 - 1 (1 - 0) = 0, so w = 0 at
+			//               the shipped w_base 0.90 (a different code path from the w_base 0 base render).
+			AdaptiveDownscale::Settings pureSharpSettings = shippedSettings();
+			pureSharpSettings.edgeLo = 0.0f;
+			pureSharpSettings.edgeHi = 0.0f;
+			AdaptiveDownscale::Settings pureSafeSettings = shippedSettings();
+			pureSafeSettings.motionStrength = 1.0f;
+			pureSafeSettings.motionFloor = 0.0f;
+			const std::vector<float> pureSharpModule = renderF4(noisyTex, 1.0f, nullptr, false, &pureSharpSettings);
+			const std::vector<float> pureSafeModule = renderF4(noisyTex, 0.90f, nullptr, false, &pureSafeSettings, true);
+
+			// The expected weight (HybridWeightOracle.h): from the settings, the test's own noisy source picture (measure luma in
+			// 8-bit codes, gamma measure domain: Y8 = 255 x grey value, the uploaded float) and the published N_b = 36.
+			auto lawOf = [](const AdaptiveDownscale::Settings& s, float wBase) -> HybridWeightOracle::Law {
+				HybridWeightOracle::Law l;
+				l.wBase = wBase;
+				l.edgeLo = s.edgeLo;
+				l.edgeHi = s.edgeHi;
+				l.grainLo = s.grainLo;
+				l.grainHi = s.grainHi;
+				l.grainFloor = s.grainFloor;
+				return l;
+			};
+			const double publishedNb = 36.0;   // the P10g field uploaded above (x = N_b, 10-bit codes^2)
+			std::vector<double> noisyLuma8(static_cast<size_t>(sw) * sh, 0.0);
+			double maxLuma8 = 0.0;
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					const float v = baseAt(x, y) + static_cast<float>(evalGrain(x + 0.5, y + 0.5));
+					noisyLuma8[static_cast<size_t>(y) * sw + x] = 255.0 * static_cast<double>(v);
+					maxLuma8 = (std::max)(maxLuma8, std::fabs(255.0 * static_cast<double>(v)));
+				}
+			struct Expectation
+			{
+				HybridWeightOracle::Law law;
+				double g = 1.0;
+				double m = 1.0;
+				std::vector<double> edge;
+				double modelBound = 0.0;
+			};
+			auto expectationOf = [&](const AdaptiveDownscale::Settings& s, float wBase, bool vectorsInvalid) -> Expectation {
+				Expectation x;
+				x.law = lawOf(s, wBase);
+				x.g = HybridWeightOracle::GrainTerm(publishedNb, x.law);
+				x.m = vectorsInvalid ? HybridWeightOracle::MotionFloorTerm(s.motionFloor, s.motionStrength) : 1.0;
+				x.edge = HybridWeightOracle::EdgeTermMap(noisyLuma8, sw, sh, x.law);
+				x.modelBound = HybridWeightOracle::ModelBound(x.law, x.g, maxLuma8);
+				return x;
+			};
+			const Expectation shipped = expectationOf(shippedSettings(), 0.90f, false);
+			const Expectation sharpCtl = expectationOf(pureSharpSettings, 1.0f, false);
+			const Expectation safeCtl = expectationOf(pureSafeSettings, 0.90f, true);
+			auto weightAt = [&](const Expectation& x) {
+				return [&x, sw, sh, ow, oh](int px, int py) -> double {
+					const double sx = (px + 0.5) * static_cast<double>(sw) / ow;
+					const double sy = (py + 0.5) * static_cast<double>(sh) / oh;
+					const double e = HybridWeightOracle::SampleBilinear(x.edge, sw, sh, sx, sy);
+					return HybridWeightOracle::Weight(x.law.wBase, e, x.g, x.m);
+				};
+			};
+
 			struct Band { const wchar_t* name; int x0; int x1; double minRet; };
 			const Band bands[3] = {
 				{ L"flat", 16, ow / 3 - 16, 0.95 },
@@ -1771,7 +1853,31 @@ namespace VideoProcessorTest
 					}
 				Assert::IsTrue(count > 0 && denW > 1e-10, L"sharp and safe branches must diverge on high-freq grain");
 				wEff[bi] = numW / denW;
-				const double bandDenom = mixAnalyticRms(wEff[bi]);
+				// (a) the applied weight against the oracle's expected weight within the derived tolerance (HybridWeightOracle.h).
+				const HybridWeightOracle::BandWeightFit fit = HybridWeightOracle::FitBandWeight(adaptNoisy, safeNoisy, sharpNoisy, ow,
+					b.x0, b.x1, 16, oh - 16, weightAt(shipped), shipped.modelBound);
+				Assert::IsTrue(fit.count == count && fit.sumD2 > 1e-10 && fit.Within(),
+					(std::wstring(b.name) + L" applied weight differs from the settings' expected weight: " + fit.Describe()).c_str());
+				// Negative controls: each fails (a) against the shipped expectation and matches the oracle at its own settings.
+				const HybridWeightOracle::BandWeightFit sharpVsShipped = HybridWeightOracle::FitBandWeight(pureSharpModule, safeNoisy,
+					sharpNoisy, ow, b.x0, b.x1, 16, oh - 16, weightAt(shipped), shipped.modelBound);
+				const HybridWeightOracle::BandWeightFit safeVsShipped = HybridWeightOracle::FitBandWeight(pureSafeModule, safeNoisy,
+					sharpNoisy, ow, b.x0, b.x1, 16, oh - 16, weightAt(shipped), shipped.modelBound);
+				Assert::IsFalse(sharpVsShipped.Within(),
+					(std::wstring(b.name) + L" pure-sharp module output must fail the weight check: " + sharpVsShipped.Describe()).c_str());
+				Assert::IsFalse(safeVsShipped.Within(),
+					(std::wstring(b.name) + L" pure alias-safe module output must fail the weight check: " + safeVsShipped.Describe()).c_str());
+				const HybridWeightOracle::BandWeightFit sharpOwn = HybridWeightOracle::FitBandWeight(pureSharpModule, safeNoisy,
+					sharpNoisy, ow, b.x0, b.x1, 16, oh - 16, weightAt(sharpCtl), sharpCtl.modelBound);
+				const HybridWeightOracle::BandWeightFit safeOwn = HybridWeightOracle::FitBandWeight(pureSafeModule, safeNoisy,
+					sharpNoisy, ow, b.x0, b.x1, 16, oh - 16, weightAt(safeCtl), safeCtl.modelBound);
+				Assert::IsTrue(sharpOwn.Within() && std::fabs(sharpOwn.expected - 1.0) < 1e-12,
+					(std::wstring(b.name) + L" oracle must follow the pure-sharp settings: " + sharpOwn.Describe()).c_str());
+				Assert::IsTrue(safeOwn.Within() && std::fabs(safeOwn.expected) < 1e-12,
+					(std::wstring(b.name) + L" oracle must follow the pure alias-safe settings: " + safeOwn.Describe()).c_str());
+				// (b) retention with the analytic denominator at the EXPECTED weight. The bars are the test's existing ones:
+				// minRet 0.95 / 0.90 (SC-02, above) and the passband ceiling min(1.05, max|H_lanczos3|^2 + 0.01) (PRINCIPLE #35).
+				const double bandDenom = mixAnalyticRms(fit.expected);
 				const double retention = std::sqrt(ssAdapt / count) / bandDenom;
 				const double wipeRatio = std::sqrt(ssWipe / count) / bandDenom;
 				const double ampRatio = std::sqrt(ssAmp / count) / bandDenom;
