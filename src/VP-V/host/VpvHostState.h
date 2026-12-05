@@ -767,6 +767,7 @@ struct VpvHostAccess::ImplState
 	bool outputEncodingRepairLogged = false;
 	CustomHookChain::Chain sdrToneShape{ GlslHookLoader() };
 	FallbackStatus::Registry fallbacks;
+	uint64_t rateAssumedSynced = ~uint64_t(0);   // P6-RATE: GeneralRate::AssumedRatesGeneration() last synced
 	DvHostStage dvStage{
 		GlslHookLoader(),
 		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },

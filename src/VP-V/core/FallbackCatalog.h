@@ -1,6 +1,7 @@
 #pragma once
 
 #include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 
 #include <cmath>
@@ -289,6 +290,11 @@ namespace FallbackCatalog
 
 	// ---- input.capture: the capture extension's renderer binding (M2 P10) ------------------------
 	Decision CaptureUnbound(bool unbound);
+
+	// ---- general: unmeasured-rate fallbacks in force (P6-RATE, CB-A-3) --------------------------------
+	// Engaged while any site assumes a rate (GeneralRate::AssumedRatesSnapshot of this module image);
+	// the reason lists "assuming <hz> Hz for <site>" per site, sorted by site.
+	Decision RateAssumed(const std::vector<GeneralRate::AssumedRate>& assumed);
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged);
 	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest);
 	std::string GrainSepRepeatDiagLine(bool keyOff, int offered, int droppedByFacts, int droppedByBlockTest, int blockTestRuns);

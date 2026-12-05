@@ -19,10 +19,13 @@
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
 #include <VP-V/modules/control/diagnostics/StatusExtension.h>
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/StatusText.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/ShortcutObserverStatus.h>
 
+#include <VP-V/core/lib/GeneralRateAssumed.h>
+#include <algorithm>
 #include <atlstr.h>
 #include <functional>
 #include <string>
@@ -53,12 +56,30 @@ namespace VpvGui
 		return snapshot;
 	}
 
+	// P6-RATE (CB-A-3): the executable's own unmeasured-rate fallbacks (the DV tunnel formatter's packet-loss
+	// limits are compiled into this image; the renderer reports its own through its Fallbacks line) as a
+	// "rate assumed" entry of the Fallbacks line. Unchanged while no site here assumes a rate.
+	inline Snapshot WithHostRateAssumed(Snapshot snapshot)
+	{
+		const FallbackCatalog::Decision decision = FallbackCatalog::RateAssumed(GeneralRate::AssumedRatesSnapshot());
+		if (!decision.engaged)
+			return snapshot;
+		const std::string heading = snapshot.vp.fallbacks.known ? Narrow(snapshot.vp.fallbacks.text) : std::string();
+		// The renderer may already report its own "rate assumed"; the executable's entry then keeps a distinct id.
+		const std::vector<std::string> ids = FallbackStatus::Ids(heading);
+		const bool rendererReports = std::find(ids.begin(), ids.end(), decision.id) != ids.end();
+		const std::string id = rendererReports ? decision.id + " in the player" : decision.id;
+		snapshot.vp.fallbacks.Set(true, Wide(CString(FallbackStatus::AppendEntry(heading, { id, decision.reason }).c_str())));
+		return snapshot;
+	}
+
 	inline Snapshot Poll(IVideoRenderer* renderer)
 	{
 		CString text;
 		const bool answered = renderer && VpvCalls::GetModuleStatus(renderer, VpStatusText::kRendererModule, text);
-		return WithHostFallbacks(StatusExtension::Read(renderer != nullptr, answered, answered ? Wide(text) : std::wstring()),
-			ShortcutObserverStatus::CurrentNote());
+		return WithHostRateAssumed(WithHostFallbacks(
+			StatusExtension::Read(renderer != nullptr, answered, answered ? Wide(text) : std::wstring()),
+			ShortcutObserverStatus::CurrentNote()));
 	}
 
 	// The "Fallbacks engaged" heading for the one-time notices and the Config status ("" = none).
