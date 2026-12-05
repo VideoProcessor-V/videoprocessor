@@ -1162,6 +1162,53 @@ namespace VideoProcessorTest
 			unavailableTagged.gpu.keepAlive = std::make_shared<VpMotion::PairGlobalGpuView>();
 			Assert::IsNull(VpMotion::PairGlobalGpuOf(unavailableTagged), L"PairGlobalGpuOf must reject Unavailable results");
 		}
+
+		// LS-MO-VEC 2 (MOA-4): a P2 pair records the motion-validity epoch it was computed in (P2Published.epoch) and is served only while
+		// that epoch is current. The four invalidation causes that do NOT move the stream generation (so the C2a-F 2 generation check
+		// cannot see them) are each applied to a rig whose pair (10, 11) was published BEFORE the invalidation; both P2 readers of the
+		// engine (FindCurrent: the estimate / ServeStatistics / on-demand path; P2RecordEndingAt: the P2 CPU form) must refuse it after.
+		// Fails on the base: the slot keys pairs on the stream generation only, so the pair is still served after SettingsChange /
+		// MotionSourceChange / SmoothMotionMix / RebaseChange (VectorEngine.cpp FindCurrent / P2RecordEndingAt read no epoch).
+		// Negative control (same rig, same invalidation): a pair published AFTER the invalidation (the same-epoch pair (11, 12)) is
+		// served by both readers, and before any invalidation the pre-published pair is served.
+		// Contract assumption (spec item 2, the rig's form): a pair published through the engine's slot with the existing Publish call is
+		// recorded with an epoch that was current when it was published here (no later than its publish); an unknown epoch is never
+		// served across an invalidation.
+		TEST_METHOD(APairComputedBeforeAnInvalidationIsNotServedAfterItAndASameEpochPairIs)
+		{
+			const CutSeamScope scope(&CutNowhere);
+			const ::MotionValidity::Cause causes[] = {
+				::MotionValidity::Cause::SettingsChange, ::MotionValidity::Cause::MotionSourceChange,
+				::MotionValidity::Cause::SmoothMotionMix, ::MotionValidity::Cause::RebaseChange };
+			for (const ::MotionValidity::Cause cause : causes)
+			{
+				Rig rig;   // the pair 10 -> 11, published in the current epoch
+				VpMotion::P2PairRecord rec;
+				std::string why;
+				Assert::IsNotNull(rig.engine.FindCurrent(10, 11).get(), L"control: before any invalidation the pair is served");
+				Assert::IsTrue(rig.engine.P2RecordEndingAt(11, rec, why), L"control: and the P2 CPU form reads it");
+				const uint64_t generationBefore = rig.engine.motionValidity.StreamGeneration();
+				const uint64_t epochBefore = rig.engine.motionValidity.Epoch();
+				rig.engine.motionValidity.Invalidate(cause);
+				Assert::AreEqual(generationBefore, rig.engine.motionValidity.StreamGeneration(),
+					L"plausibility: this cause leaves the stream generation (the only key the base reads) unchanged");
+				Assert::IsTrue(rig.engine.motionValidity.Epoch() != epochBefore, L"plausibility: the epoch moved");
+				const std::wstring name = std::wstring(L" (cause ") + std::wstring(::MotionValidity::Name(cause),
+					::MotionValidity::Name(cause) + std::strlen(::MotionValidity::Name(cause))) + L")";
+				Assert::IsNull(rig.engine.FindCurrent(10, 11).get(),
+					(L"MOA-4: the pair computed before the invalidation is not served (FindCurrent)" + name).c_str());
+				why.clear();
+				Assert::IsFalse(rig.engine.P2RecordEndingAt(11, rec, why),
+					(L"MOA-4: nor read by the P2 CPU form (P2RecordEndingAt)" + name).c_str());
+
+				// Same epoch: the next pair, computed and published after the invalidation.
+				rig.engine.p2Slot->Publish(11, 12, rig.engine.p2Slot->Generation(), MakeFlow(4.0f, true, false));
+				Assert::IsNotNull(rig.engine.FindCurrent(11, 12).get(), (L"control: the same-epoch pair is served" + name).c_str());
+				why.clear();
+				Assert::IsTrue(rig.engine.P2RecordEndingAt(12, rec, why), (L"control: and read by the P2 CPU form" + name).c_str());
+				Assert::AreEqual(uint64_t(11), rec.from, L"control: the record is the same-epoch pair");
+			}
+		}
 	};
 
 	namespace
