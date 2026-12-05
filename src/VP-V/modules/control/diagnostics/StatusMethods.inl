@@ -213,6 +213,14 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Snapshot()).c_str());
 		return true;
 	}
+	// CF-D C (tools): the PassTimers readout for the VpScaleRender bench (cost mode). Served by the render thread (PassTimerHook::RequestReadout);
+	// an empty answer is a failure the caller must report, never a zero.
+	if (module && command && std::string(module) == "pass_timers" && std::string(command) == "readout")
+	{
+		ImplState* timed = FindImpl();
+		reply = timed ? CString(timed->passTimerHook.RequestReadout(5000).c_str()) : CString();
+		return !reply.IsEmpty();
+	}
 	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);
 	reply = CString(text.c_str());
 	return handled;

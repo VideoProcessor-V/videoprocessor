@@ -134,5 +134,9 @@ Pass identical `--sweeps`/`--tiers`/`--seq-start`/`--n-seq-masters`/`--best-w-ba
 from). Work dir `D:\codex\scaling-sweep` (override `--work`), record `D:\codex\scaling-sweep\cfd-m2b-m4\record.json` (override `--record-path`).
 Every stage resumes (`done.txt`, `results.csv`, `cost.json`); `cost` waits for other GPU processes and never kills one. Estimated GPU time from `plan`
 (3 masters, 3 tiers): m2b 162 jobs ~1.5 h, m3 140 runs ~2.1 h (`--cost-hold 35`; fewer masters or `--cost-hold` cut it), scoring CPU ~3.6 h.
-Known gap to confirm on the first cost run: the PassTimers readout must reach `vp.log` (see the report's open issues); a run without one records
-`ms: null` and the pair `no_data`.
+PassTimers readout and route proof (round 2): VpScaleRender (new build needed) asks the renderer for module command `pass_timers readout` before it
+stops and writes `VpScaleRender: pass timers begin` ... rows `VpScaleRender: timers| <Accumulator::Readout line>` ... `pass timers end` (or
+`pass timers UNAVAILABLE`) plus `VpScaleRender: route summary: lines=N applied=M last=<4K route status>` to vp.log. `cost` parses the last bracketed
+readout (cost = GPU pass total + GPU group total) and FAILS the run, the pair and the stage exit code when the readout is missing, rc != 0, or the
+route summary contradicts the job (route pair B must have applied > 0, A must have 0); failed runs are repeated on the next `cost` call, and
+`record` marks the pair `failed` and exits 1. `render` applies the same route check to every m2b route-form job.

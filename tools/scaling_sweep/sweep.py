@@ -777,6 +777,15 @@ def render(a, plan):
             wait_quiet(a)
             r = subprocess.run([a.render_tool, os.path.join(j["dir"], "job.txt")], env=env, capture_output=True, text=True, timeout=7200)
             print(f"{j['id']}: rc {r.returncode}", flush=True)
+            if r.returncode == 0 and plan.geom(j["geom"])["form"] == "route":   # the route form must prove the route ran (VpScaleRender summary line)
+                try:
+                    why = route_expectation_error(parse_route(open(os.path.join(j["dir"], "vp.log"), encoding="utf8", errors="replace").read()), True)
+                except OSError as e:
+                    why = f"vp.log unreadable: {e!r}"
+                if why:
+                    print(f"  ROUTE CHECK FAILED {j['id']}: {why}", flush=True)
+                    bad.append(j["id"])
+                    continue
             if r.returncode != 0:
                 bad.append(j["id"])
                 continue
@@ -904,10 +913,19 @@ def gpu_clocks():
 def parse_timers(text):
     """The LAST PassTimers readout (VP-V/core/PassTimers.h Accumulator::Readout) in a log -> dict(gpu_pass_ms, gpu_group_ms, cpu_work_ms,
     cpu_wait_ms, gpu_ms = pass + group, rows = [(avg_ms, name)]) or None when the log holds no readout."""
+    lines = text.splitlines()
+    begin = max((k for k, l in enumerate(lines) if "VpScaleRender: pass timers begin" in l), default=-1)
+    if begin >= 0:   # VpScaleRender's bracketed readout: every row is prefixed "VpScaleRender: timers| " (CF-D C round 2)
+        body_lines = []
+        for l in lines[begin + 1:]:
+            if "VpScaleRender: pass timers end" in l:
+                break
+            body_lines.append(l.split("timers| ", 1)[1] if "timers| " in l else l)
+        text = chr(10).join(body_lines)
     i = text.rfind("Timers (GPU passes sampled")
     if i < 0:
         return None
-    body = "\n".join(text[i:].splitlines()[:60])
+    body = chr(10).join(text[i:].splitlines()[:400])
     tot = {}
     for label, key in (("GPU pass", "gpu_pass_ms"), ("GPU group", "gpu_group_ms"), ("CPU work", "cpu_work_ms"), ("CPU wait", "cpu_wait_ms")):
         m = re.search(label + r" total ([0-9.]+) ms avg per timed frame", body)
@@ -916,6 +934,27 @@ def parse_timers(text):
     tot["gpu_ms"] = tot["gpu_pass_ms"] + tot["gpu_group_ms"]
     tot["rows"] = rows
     return tot
+
+
+def parse_route(text):
+    """VpScaleRender's final route proof line -> dict(lines, applied, last) or None. applied = the renderer's "4K route:" status lines whose
+    mode is not off (the renderer logs the status when it changes): applied > 0 proves the route ran, applied == 0 proves it did not."""
+    ms = list(re.finditer(r"VpScaleRender: route summary: lines=(\d+) applied=(\d+) last=(.*)", text))
+    if not ms:
+        return None
+    m = ms[-1]
+    return dict(lines=int(m.group(1)), applied=int(m.group(2)), last=m.group(3).strip())
+
+
+def route_expectation_error(route, expected_on):
+    """None when the route summary matches the job (expected_on = upscale_route is not off), else the reason."""
+    if route is None:
+        return "no route summary in vp.log (VpScaleRender predates the CF-D C readout)"
+    if expected_on and route["applied"] == 0:
+        return "upscale_route is on but the route never ran: " + route["last"]
+    if not expected_on and route["applied"] > 0:
+        return "upscale_route is off but a route status line shows it ran: " + route["last"]
+    return None
 
 
 def cost_job_text(a, cj, g, work):
@@ -938,13 +977,14 @@ def cost(a, plan):
     env = dict(os.environ, VP_TEST_SHADER_DIR=os.path.dirname(a.renderer_dll), VP_TEST_ADAPTER=S["adapter"])
     if not a.dry_run:
         write_jobs(plan)
+    failed = []
     for cj in plan.cost_jobs:
         out = os.path.join(cj["dir"], "cost.json")
         job = os.path.join(cj["dir"], "job.txt")
         if a.dry_run:
             print(f"    {a.render_tool} {job}")
             continue
-        if os.path.exists(out):
+        if os.path.exists(out) and not json.load(open(out, encoding="utf8")).get("error"):
             continue
         wait_quiet(a)
         t0 = time.time()
@@ -959,18 +999,33 @@ def cost(a, plan):
             text = open(os.path.join(cj["dir"], "vp.log"), encoding="utf8", errors="replace").read()
         except OSError:
             text = ""
-        with open(out, "w", newline="\n") as f:
-            json.dump(dict(id=cj["id"], rc=proc.returncode, seconds=round(time.time() - t0, 1), clocks=clocks, timers=parse_timers(text)), f, indent=1)
-        print(f"{cj['id']}: rc {proc.returncode}", flush=True)
-    return 0
+        timers, route = parse_timers(text), parse_route(text)
+        error = None
+        if proc.returncode != 0:
+            error = f"VpScaleRender rc {proc.returncode}"
+        elif timers is None:
+            error = "no PassTimers readout in vp.log (pass timers UNAVAILABLE or missing)"
+        elif cj["pair"] == "route":   # the route pair's A has upscale_route off, B has rebased_only
+            error = route_expectation_error(route, cj["state"] == "B")
+        with open(out, "w", newline=chr(10)) as f:
+            json.dump(dict(id=cj["id"], rc=proc.returncode, seconds=round(time.time() - t0, 1), clocks=clocks, timers=timers, route=route,
+                           error=error), f, indent=1)
+        print(f"{cj['id']}: rc {proc.returncode}" + (f" FAILED: {error}" if error else ""), flush=True)
+        if error:
+            failed.append(cj["id"])
+    if failed:
+        print("COST FAILED (the pair is not recorded as null; fix and re-run, failed runs are repeated):", *failed, sep=chr(10) + "  ")
+    return 1 if failed else 0
 
 
 def summarise_cost(runs):
     """runs = {"A": [ms, ...], "B": [ms, ...], "AA": ms}  (None = no PassTimers readout). ABAB x3 + A/A -> medians, delta (B - A), A/A spread =
-    max(range of the A runs, |A/A run - median A|), and a verdict: measured | within_noise | no_data. A delta inside the spread is NOT a cost."""
+    max(range of the A runs, |A/A run - median A|), and a verdict:
+    measured | within_noise | failed (a run missing or without PassTimers/route proof: the pair is FAILED, never a null).
+    A delta inside the spread is NOT a cost."""
     A, B, aa = runs.get("A") or [], runs.get("B") or [], runs.get("AA")
     if not A or not B or aa is None or any(x is None for x in A + B):
-        return dict(a_ms=None, b_ms=None, delta_ms=None, aa_spread_ms=None, verdict="no_data")
+        return dict(a_ms=None, b_ms=None, delta_ms=None, aa_spread_ms=None, verdict="failed")
     am, bm = statistics.median(A), statistics.median(B)
     spread = max(max(A) - min(A), abs(aa - am))
     d = bm - am
@@ -985,13 +1040,14 @@ def cost_rows(plan):
         c = cells.setdefault(key, dict(A=[], B=[], AA=None, runs=[], cfg={}))
         p = os.path.join(cj["dir"], "cost.json")
         r = json.load(open(p, encoding="utf8")) if os.path.exists(p) else None
-        ms = r["timers"]["gpu_ms"] if r and r.get("rc") == 0 and r.get("timers") else None
+        ms = r["timers"]["gpu_ms"] if r and r.get("rc") == 0 and r.get("timers") and not r.get("error") else None
         if cj["state"] == "AA":
             c["AA"] = ms
         else:
             c[cj["state"]].append(ms)
         c["cfg"][cj["state"]] = cj["cfg"]
-        c["runs"].append(dict(label=cj["label"], ms=ms, rc=r.get("rc") if r else None, clocks=r.get("clocks") if r else None))
+        c["runs"].append(dict(label=cj["label"], ms=ms, rc=r.get("rc") if r else None, clocks=r.get("clocks") if r else None,
+                             error=(r.get("error") if r else "not run")))
     out = {}
     for k, c in cells.items():
         row = summarise_cost(c)
@@ -1159,7 +1215,10 @@ def record(a, plan):
     with open(os.path.splitext(a.record_path)[0] + ".md", "w", encoding="utf8", newline="\n") as f:
         f.write(record_report(rec))
     print("wrote", a.record_path)
-    return 0
+    bad = [(t, c["pair"], c["rate"], c["output"]) for t, tr in rec["tiers"].items() for c in tr["cost"] if c["verdict"] == "failed"]
+    if bad:
+        print("RECORD HAS FAILED COST PAIRS (missing PassTimers readout or route proof):", *bad, sep=chr(10) + "  ")
+    return 1 if bad else 0
 
 
 # ------------------------------------------------------------------------------------ main
