@@ -988,6 +988,7 @@
     <ClCompile Include="..\VP-V\tests\BillLinesInPlaceTests.cpp" />
     <ClCompile Include="..\VP-V\tests\SoakPreflightTests.cpp" />
     <ClCompile Include="..\VP-V\tests\BillSceneU7HostTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\RendererStateLifetimeTests.cpp" />
     <ClCompile Include="..\VP-V\tests\QueryNoCacheTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
