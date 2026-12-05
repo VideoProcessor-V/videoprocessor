@@ -145,7 +145,7 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 base = lowc + ra * (smoothstep(coh_lo, coh_hi, coh) * smoothstep(rho_lo, rho_hi, rho));
     // In SPLIT mode, `base` is contour-reconstructed while s1..s4 sample blurred `low`. BBAND's source-domain tap check stays
     // !SPLIT-only because it would veto grain; this edge stop reads the grain-free base domain instead: the blur reach of
-    // each probe (the corners at foot_r) must stay within 1.5 * thr_local of the probe's own base, else that pair is dropped.
+    // each probe (the corners at foot_r) must stay within 0.75 * thr_local (second difference) of the probe's own base, else that pair is dropped.
 #ifdef P10_GRAIN_DUAL
 #define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr
 #elif defined(P10_GRAIN)
@@ -153,7 +153,7 @@ if (p.x < sz.x && p.y < sz.y) {
 #else
 #define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, 0.0, 0.0
 #endif
-    float foot_bnd = 1.5 * thr_local;
+    float foot_bnd = 0.75 * thr_local;
     float wo = 0.0, wq = 0.0;
     if (split_foot(pos, lowc, SPLIT_FOOT_ARGS) <= foot_bnd) {
         float foot_o = max(split_foot(po1, s1, SPLIT_FOOT_ARGS), split_foot(po2, s2, SPLIT_FOOT_ARGS));
@@ -549,27 +549,29 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 }
 )GLSL";
 
-		// SPLIT edge-tail stop: the largest |low(corner) - ref| over the four Chebyshev corners sp +/- r (clamped to lo..hi),
-		// r = the blur reach of one base read (host foot_r). Same low as the body: P10 base (+ Cr) or the half-resolution band.
+		// SPLIT edge-tail stop (detrended second difference): the largest |0.5 * (low(a) + low(b)) - ref| over the two diagonal
+		// corner pairs of sp +/- r (clamped to lo..hi), r = the blur reach of one base read (host foot_r). A linear gradient gives 0.
+		// Same low as the body: P10 base (+ Cr) or the half-resolution band.
 		const char* const SPLIT_FOOT_HELPER_GLSL = R"GLSL(
 float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float cu_cr)
 {
-    float f = 0.0;
+    vec4 lw[4];
     for (int i = 0; i < 4; ++i) {
         vec2 cp = clamp(sp + r * vec2(((i & 1) != 0) ? 1.0 : -1.0, ((i & 2) != 0) ? 1.0 : -1.0), lo, hi);
 #ifdef P10_GRAIN
         ivec2 ci = ivec2(floor(cp));
 #ifdef P10_GRAIN_DUAL
-        vec4 lw = vec4(gs_fetch(ci).w * cu, gs_fetch_cr(ci).w * cu_cr, 0.0, 0.0);
+        lw[i] = vec4(gs_fetch(ci).w * cu, gs_fetch_cr(ci).w * cu_cr, 0.0, 0.0);
 #else
-        vec4 lw = vec4(gs_fetch(ci).w * cu, 0.0, 0.0, 0.0);
+        lw[i] = vec4(gs_fetch(ci).w * cu, 0.0, 0.0, 0.0);
 #endif
 #else
-        vec4 lw = texture(split_low, cp * 0.5 / vec2(textureSize(split_low, 0)));
+        lw[i] = texture(split_low, cp * 0.5 / vec2(textureSize(split_low, 0)));
 #endif
-        f = max(f, v_max_comp(abs(lw - ref)));
     }
-    return f;
+    float d03 = v_max_comp(abs(0.5 * (lw[0] + lw[3]) - ref));
+    float d12 = v_max_comp(abs(0.5 * (lw[1] + lw[2]) - ref));
+    return max(d03, d12);
 }
 )GLSL";
 
