@@ -1655,6 +1655,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				*t = nullptr;
 			}
 			m_unit6ScratchBytes = 0;
+			m_lastStatsPath = StatsPath::None;
 			m_run = Run();
 			m_out = Frame();
 		}
@@ -2041,6 +2042,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			if (step == 0)
 			{
 				m_run = Run();
+				m_lastStatsPath = StatsPath::None;   // test/diagnostic engagement query, P6-GRAIN M-13
 				if (!Begin(dev, dispatch, plane, component, codeUnit, B, params, options, scale))
 					return false;
 			}
@@ -2139,6 +2141,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V (32x32)", hdrV, STATS32_G1V_BODY, dv, 5, nullptr, 0,
 							bw, bh, shmem32, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
+						m_lastStatsPath = StatsPath::Unit6Whole32;
 					}
 					else
 					{
@@ -2149,6 +2152,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V", hdrV, STATS_G1V_BODY, dv, 5, nullptr, 0,
 							bw * nc, bh * nc, shmem, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
+						m_lastStatsPath = StatsPath::Unit6Chunked;
 					}
 				}
 				else
@@ -2162,6 +2166,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
 						if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
+						m_lastStatsPath = StatsPath::Whole32;
 					}
 					else
 					{
@@ -2171,6 +2176,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
 						if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
+						m_lastStatsPath = StatsPath::Chunked;
 					}
 				}
 				break;
@@ -2380,6 +2386,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				m_g1H = nullptr;
 				m_g1 = nullptr;
 				m_unit6ScratchBytes = 0;
+				m_lastStatsPath = StatsPath::None;
 			};
 			int pw = 0, ph = 0;
 			PartialSize(bw, bh, B, params.subBlocks, &pw, &ph);

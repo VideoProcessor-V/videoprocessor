@@ -243,6 +243,8 @@ namespace GrainSplit
 			uint64_t bytes = 0;
 		};
 
+		// Which STATS pass variant the last step-0 run dispatched (test/diagnostic engagement query, P6-GRAIN M-13).
+		enum class StatsPath : uint8_t { None = 0, Chunked = 1, Whole32 = 2, Unit6Chunked = 3, Unit6Whole32 = 4 };
 		class Splitter
 		{
 		public:
@@ -309,6 +311,8 @@ namespace GrainSplit
 			const Frame& Out() const { return m_out; }
 			// Private VRAM currently held by Unit-6 full-res R32F scratch textures (m_g1H + m_g1); 0 when inactive or released.
 			size_t Unit6ScratchBytes() const { return m_unit6ScratchBytes; }
+			// STATS variant of the last run (None before a run, after a failure or Release); P6-GRAIN M-13 test/diagnostic query.
+			StatsPath LastStatsPath() const { return m_lastStatsPath; }
 			void Release(pl_gpu gpu);
 			const std::string& LastError() const { return m_error; }
 
@@ -344,6 +348,7 @@ namespace GrainSplit
 			pl_tex m_tmp = nullptr, m_low = nullptr, m_part = nullptr, m_quiet = nullptr, m_level = nullptr, m_blocks = nullptr, m_outFull = nullptr, m_outA = nullptr, m_outB = nullptr;
 			pl_tex m_g1H = nullptr, m_g1 = nullptr;
 			size_t m_unit6ScratchBytes = 0;
+			StatsPath m_lastStatsPath = StatsPath::None;
 			pl_tex m_tmpPair = nullptr, m_lowPair = nullptr, m_partCr = nullptr, m_quietCr = nullptr, m_levelCr = nullptr, m_blocksCr = nullptr, m_outFullCr = nullptr, m_outACr = nullptr, m_outBCr = nullptr;
 			Frame m_out;
 			std::string m_error;
