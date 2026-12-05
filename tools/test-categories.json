@@ -690,6 +690,13 @@
    "note": "TQ-RG-C2 / CT-L1: opt-in long-pair bench dump on the adapter; carries Category=Bench and runs only in the dedicated Bench job."
   },
   {
+   "kind": "method",
+   "value": "LowLatencyVectorCostBenchTests::LowLatencySingleFrameVectorCostBench",
+   "category": "Bench",
+   "file": "src/VP-V/modules/motion/estimation/tests/LowLatencyVectorCostBenchTests.cpp",
+   "note": "CFA-5 (MO-13): low-latency single-frame vector cost on the hardware GPU (VP_TEST_GPU=hardware); the class's CPU method stays in the CPU run."
+  },
+  {
    "kind": "class",
    "value": "GrainSplitV3CostBench",
    "category": "Bench",
