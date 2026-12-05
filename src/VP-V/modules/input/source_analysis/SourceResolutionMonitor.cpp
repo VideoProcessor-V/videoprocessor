@@ -2312,7 +2312,10 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			const double r = tracker.Ratio() < 1.0 ? tracker.Ratio() : tracker.Candidate();
 			while (!kernelVotes.empty() && j.seconds - kernelVotes.front().seconds > 120.0) kernelVotes.pop_front();
-			if (std::fabs(r - 0.5) <= 0.02 && frame.informative() && j.tiles > 0)
+			// SR-8: no consumer (switch off, source identity off) = no fits, and no stale votes.
+			const bool fitsWanted = kernelMatchWanted.load(std::memory_order_acquire) || idOn;
+			if (!fitsWanted) kernelVotes.clear();
+			if (fitsWanted && std::fabs(r - 0.5) <= 0.02 && frame.informative() && j.tiles > 0)
 			{
 				const int signalBits = static_cast<int>(std::lround(std::log2(j.codeMaximum + 1.0)));
 				const double floorCodes = KernelInverse::FloorCodes(bitsSmoothed > 0.0 ? bitsSmoothed : signalBits, signalBits);
@@ -2340,6 +2343,7 @@ if (tile < int(tiles) && g.y < ts) {
 					for (int k = 0; k < fitCount; ++k)
 						fits[k] = KernelInverse::FitTile(codeTiles[static_cast<size_t>(fitTiles[k])].data(), T, T, j.codeMaximum);
 					lock.lock();
+					kernelFitsDone.fetch_add(static_cast<uint64_t>(fitCount), std::memory_order_acq_rel);
 					for (int k = 0; k < fitCount; ++k)
 						if (KernelInverse::Accept(fits[k], floorCodes))
 							kernelVotes.push_back({ j.seconds, fits[k].best, shot });

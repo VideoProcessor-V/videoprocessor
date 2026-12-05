@@ -588,6 +588,12 @@ namespace SourceResolutionMonitor
 		// shape-aware cuts, the real-black engage, the look-ahead preferred, the tile a fraction of the
 		// picture height, tracker gaps routed as discontinuities. false: the behaviour before.
 		void SetLatchFixes(bool on) { latchFixes.store(on, std::memory_order_release); }
+		// SR-8: the kernel fits (~25 ms each, at a 2:1 reading) run only when rebase_kernel_match is on OR source identity is running
+		// (Shadow / On: the chain input carries the classical kernel). Default on (a monitor nobody told keeps its behaviour); the host
+		// passes settings.rebaseKernelMatch each render (EntrancePlanner). KernelFits() = the fits performed (tests, status).
+		void SetKernelMatch(bool on) { kernelMatchWanted.store(on, std::memory_order_release); }
+		bool KernelMatch() const { return kernelMatchWanted.load(std::memory_order_acquire); }
+		uint64_t KernelFits() const { return kernelFitsDone.load(std::memory_order_acquire); }
 		bool LatchFixes() const { return latchFixes.load(std::memory_order_acquire); }
 		// [vprenderer] source_resolution_cut_fixes (h3-latch 2026-10-18, default on; needs the latch fixes):
 		// the cut judge tells camera moves, scrolls, dark passes and flashes from cuts (the look-ahead's
@@ -999,6 +1005,8 @@ namespace SourceResolutionMonitor
 		struct KernelVote { double seconds; int candidate; unsigned long long shot; };
 		std::deque<KernelVote> kernelVotes;
 		unsigned long long kernelFitCounter = 0;
+		std::atomic<bool> kernelMatchWanted{ true };
+		std::atomic<uint64_t> kernelFitsDone{ 0 };
 		// Per-axis trackers and their coherence history (worker side).
 		SourceResolution::Tracker trackerV{ AxisSettings() }, trackerH{ AxisSettings() };
 		std::deque<std::pair<double, double>> coherenceV, coherenceH;
