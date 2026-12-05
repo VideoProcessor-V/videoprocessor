@@ -485,6 +485,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 	const std::string& Module::LastJndFallback() const { return lastJndFallback; }
 	const std::string& Module::LastCropProductNote() const { return lastCropNote; }
 	bool Module::LastCropBandsMissing() const { return lastCropBandsMissing; }
+	const std::string& Module::LastRgbLumaNote() const { return lastRgbLumaNote; }
 	unsigned long long Module::EdgeMapHits() const { return edgeMapHits; }
 	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
 	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
@@ -548,6 +549,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastBandMemoFallback.clear();
 		lastJndFallback.clear();
 		lastCropNote.clear();
+		lastRgbLumaNote.clear();
 		lastCropBandsMissing = false;
 		lastEdgeMapFallback.clear();
 		lastGrainProductsMissing.clear();
@@ -598,7 +600,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
-		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameGrainMissing, frameCropNote;
+		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameGrainMissing, frameCropNote, frameRgbLumaNote;
 		bool frameCropBandsMissing = false;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
@@ -1070,6 +1072,14 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					frameEdgeMapFallback = reason;
 			}
 
+			// CF-D D3: say which luma weights the RGB frame's shared P11 / P12 were measured with (untagged primaries included): the owner's note.
+			if (rgbPlane && frameRgbLumaNote.empty())
+			{
+				const Vpv::Regions::P11CropProduct* rgbP11 = (memoP11.source == VpSkeleton::AcquireSource::Memo ? Vpv::Regions::P11CropOf(memoP11) : nullptr);
+				const size_t at = rgbP11 != nullptr ? rgbP11->note.find("luma-equivalent") : std::string::npos;
+				if (at != std::string::npos)
+					frameRgbLumaNote = rgbP11->note.substr(at);
+			}
 			if (useSplit)
 			{
 				const int inComps = in->params.format->num_components;
@@ -1560,6 +1570,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastBandMemoFallback = frameBandFallback;
 		lastJndFallback = frameJndFallback;
 		lastCropNote = frameCropNote;
+		lastRgbLumaNote = frameRgbLumaNote;
 		lastCropBandsMissing = frameCropBandsMissing;
 		lastEdgeMapFallback = frameEdgeMapFallback;
 		lastGrainProductsMissing = frameGrainMissing;   // released by the next frame every plane of which was served

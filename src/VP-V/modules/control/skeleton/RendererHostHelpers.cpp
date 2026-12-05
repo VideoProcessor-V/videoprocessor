@@ -165,6 +165,8 @@ namespace Vpv
 					line += "; held along the vectors (" + std::to_string(h.debander.HeldFrames()) + " frames)";
 				if (h.debanderIdle.Releases() > 0)
 					line += "; textures released when idle " + std::to_string(h.debanderIdle.Releases()) + "x";
+				if (!h.debander.LastRgbLumaNote().empty())
+					line += "; RGB picture measured on its " + h.debander.LastRgbLumaNote();
 				if (!h.debander.LastCropProductNote().empty())
 					line += "; reads the shared crop products of the active picture: " + h.debander.LastCropProductNote();
 				descriptions.push_back(line);

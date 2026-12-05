@@ -61,9 +61,22 @@ namespace VpRebase
 
 			// D1: the re-based planes this render frame, per host (frames one render frame may re-base: A, B and two spare).
 			constexpr size_t kMaxRebasedOffers = 4;
+			// One published set with the stamp that says whether its slot textures still hold it: the slot the planes came from, that slot's
+			// run number at publication (every re-base Apply into the slot, which overwrites or recreates its textures, bumps it), and each
+			// plane's texture identity and size.
+			struct StampedSet
+			{
+				std::shared_ptr<const Vpv::Capture::SourcePlaneSet> set;
+				int slot = 0;
+				uint64_t run = 0;
+				const void* tex[4] = { nullptr, nullptr, nullptr, nullptr };
+				int w[4] = { 0, 0, 0, 0 }, h[4] = { 0, 0, 0, 0 };
+			};
+			constexpr int kRebaseSlots = 3;   // SourceRebase::Module::kSlots
 			struct RebasedEntry
 			{
-				std::vector<std::shared_ptr<const Vpv::Capture::SourcePlaneSet>> sets;
+				std::vector<StampedSet> sets;
+				uint64_t slotRun[kRebaseSlots] = { 0, 0, 0 };
 			};
 
 			const void* RebasedFactsTag()
@@ -344,12 +357,22 @@ namespace VpRebase
 			return k;
 		}
 
-		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased)
+		void NoteRebaseApply(const void* host, int slot)
+		{
+			if (host == nullptr || slot < 0 || slot >= kRebaseSlots)
+				return;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			++st.rebased[host].slotRun[slot];
+		}
+
+		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased, int slot, uint64_t generation)
 		{
 			if (host == nullptr || seq == 0 || rebased.num_planes <= 0 || rebased.planes[0].texture == nullptr)
 				return;
 			const std::shared_ptr<Vpv::Capture::SourcePlaneSet> set = std::make_shared<Vpv::Capture::SourcePlaneSet>();
 			set->seq = seq;
+			set->generation = static_cast<int64_t>(generation);   // the entrance generation the planes were made in
 			set->planes = rebased.num_planes < 4 ? rebased.num_planes : 4;
 			for (int i = 0; i < set->planes; ++i)
 			{
@@ -368,15 +391,40 @@ namespace VpRebase
 			State& st = HubState();
 			std::lock_guard<std::mutex> lk(st.mutex);
 			RebasedEntry& e = st.rebased[host];
-			for (std::shared_ptr<const Vpv::Capture::SourcePlaneSet>& s : e.sets)
-				if (s && s->seq == seq)
+			StampedSet stamped;
+			stamped.set = set;
+			stamped.slot = slot >= 0 && slot < kRebaseSlots ? slot : 0;
+			stamped.run = e.slotRun[stamped.slot];
+			for (int i = 0; i < set->planes; ++i)
+			{
+				stamped.tex[i] = set->tex[size_t(i)];
+				stamped.w[i] = set->tex[size_t(i)] != nullptr ? set->tex[size_t(i)]->params.w : 0;
+				stamped.h[i] = set->tex[size_t(i)] != nullptr ? set->tex[size_t(i)]->params.h : 0;
+			}
+			for (StampedSet& s : e.sets)
+				if (s.set && s.set->seq == seq)
 				{
-					s = set;   // a re-offer of the same frame replaces the first (a retry)
+					s = stamped;   // a re-offer of the same frame replaces the first (a retry)
 					return;
 				}
 			if (e.sets.size() >= kMaxRebasedOffers)
 				e.sets.erase(e.sets.begin());
-			e.sets.push_back(set);
+			e.sets.push_back(stamped);
+		}
+
+		bool RebasedStampCurrent(const void* host, const Vpv::Capture::SourcePlaneSet* set)
+		{
+			if (host == nullptr || set == nullptr)
+				return false;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			const auto it = st.rebased.find(host);
+			if (it == st.rebased.end())
+				return false;
+			for (const StampedSet& s : it->second.sets)
+				if (s.set.get() == set)
+					return s.run == it->second.slotRun[s.slot];
+			return false;
 		}
 
 		void ClearRebasedPlanes(const void* host)
@@ -387,7 +435,7 @@ namespace VpRebase
 			std::lock_guard<std::mutex> lk(st.mutex);
 			const auto it = st.rebased.find(host);
 			if (it != st.rebased.end())
-				it->second.sets.clear();
+				it->second.sets.clear();   // the slot run numbers stay: they only ever grow
 		}
 
 		const Vpv::Capture::SourcePlaneSet* RebasedFactsOf(const VpSkeleton::AcquireResult& r)
@@ -601,14 +649,23 @@ namespace VpRebase
 				}
 				const int index = v.plane == 0 ? 0 : int(v.plane) - 1;
 				std::shared_ptr<const Vpv::Capture::SourcePlaneSet> set;
+				bool slotReused = false;
 				{
 					State& st = HubState();
 					std::lock_guard<std::mutex> lk(st.mutex);
 					const auto it = st.rebased.find(req.host);
 					if (it != st.rebased.end())
-						for (const std::shared_ptr<const Vpv::Capture::SourcePlaneSet>& s : it->second.sets)
-							if (s && s->seq == req.seq)
-								set = s;
+						for (const StampedSet& s : it->second.sets)
+							if (s.set && s.set->seq == req.seq)
+							{
+								slotReused = s.run != it->second.slotRun[s.slot];
+								set = s.set;
+							}
+				}
+				if (set && slotReused)   // the textures were overwritten or recreated after publication: never read them
+				{
+					out.declineReason = "rebased planes: the slot was re-used by a later entrance run";
+					return false;
 				}
 				if (!set)
 				{

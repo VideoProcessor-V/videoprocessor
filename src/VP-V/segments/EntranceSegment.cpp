@@ -1309,6 +1309,7 @@ namespace EntranceSegment
 	{
 		SourceRebase::Module& sourceRebase = *b.sourceRebase;
 		auto applyRebase = [&](pl_gpu gpu, pl_dispatch dispatch, const pl_frame& src, pl_frame& dst, int slot) {
+			VpRebase::OwnerFills::NoteRebaseApply(p6RunnerHost, slot);   // the slot's textures are overwritten (D1 stamp)
 			return run.hasKernelOverride
 				? sourceRebase.ApplyWithKernel(gpu, dispatch, src, run.factorX, run.factorY, run.kernelOverride, dst, slot)
 				: sourceRebase.Apply(gpu, dispatch, src, run.factorX, run.factorY, dst, slot);
@@ -1349,8 +1350,11 @@ namespace EntranceSegment
 				// one picture per key: A's own planes when a picture between frames is drawn (the grain products of a sequence are A's, as the
 				// lane's are), else the picture drawn.
 				if (mainRebased)
-					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.sequence,
-						run.phasePicture && run.aNeeded && run.aReady ? run.aFrame : frame);
+				{
+					const bool fromA = run.phasePicture && run.aNeeded && run.aReady;
+					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.sequence, fromA ? run.aFrame : frame, fromA ? 1 : 0,
+						entranceGeneration);
+				}
 			}
 			else if (!rebaseFormatNoteLogged.empty())
 			{

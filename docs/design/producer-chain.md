@@ -16,21 +16,21 @@ Counts: R 34, X 3, N 1, NP 35.
 |  |  |  | P2 | R | DejudderWarp.cpp:3838; DejudderWarp.cpp:3839 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
-| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:536 |
-|  |  |  | P3 | R | RebaseOwnerFills.cpp:554 |
+| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:584 |
+|  |  |  | P3 | R | RebaseOwnerFills.cpp:602 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
 |  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:270; CameraExtension.cpp:550; CameraExtension.cpp:724 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:95 / the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool |
 |  |  |  | P7f | R | CameraLabelFill.cpp:43; CameraLabelFill.cpp:69 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraSmoother.cpp | P7 lead2 | R | CameraSmoother.cpp:398 |
 | **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>RebasedPlanes.h<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:970; SkeletonGpuDispatcher.cpp:1094 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
-|  |  |  | P13 | R | RebasedPlanes.h:88 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
+|  |  |  | P13 | R | RebasedPlanes.h:94 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
 |  |  |  | rebased_planes | R | RebasedPlanes.h:66 |
-| **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h<br>RebasedPlanes.h | P13 | R | RebasedPlanes.h:88 |
+| **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h<br>RebasedPlanes.h | P13 | R | RebasedPlanes.h:94 |
 |  |  |  | rebased_planes | R | RebasedPlanes.h:66 |
 | **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h<br>RebasedPlanes.h<br>P11CropFill.h | P10 | R | LaneGpuRegionKernel.cpp:586; P11CropFill.h:267 |
 |  |  |  | P4 | R | LaneGpuRegionKernel.cpp:652 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
-|  |  |  | P13 | R | RebasedPlanes.h:88 / INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
+|  |  |  | P13 | R | RebasedPlanes.h:94 / INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
 |  |  |  | rebased_planes | R | RebasedPlanes.h:66 |
 | **P12** p12_light_level | L-B5 | LaneGpuLightKernel.cpp<br>P12CropFill.h | P11 | R | LaneGpuLightKernel.cpp:212; P12CropFill.h:122 |
 |  |  |  | P4 | R | LaneGpuLightKernel.cpp:230 |
