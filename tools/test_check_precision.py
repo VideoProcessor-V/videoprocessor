@@ -147,6 +147,76 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(N2.scan_text("a.h", "// PRECISION-OK 119#7: bin\nauto v = luma\n    >> 4;\n", {}), [])
 
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SIGMA_DELTA = "shaders/Temporal sigma-delta.glsl"
+
+
+def texture_formats(text):
+    """{TEXTURE name: FORMAT operand} of a libplacebo hook file: the //! directive lines after each //!TEXTURE, up to the
+    first line that is not a directive."""
+    out, current = {}, None
+    for line in text.splitlines():
+        if not line.startswith("//!"):
+            current = None
+            continue
+        words = line[3:].split()
+        if len(words) >= 2 and words[0] == "TEXTURE":
+            current = words[1]
+        elif len(words) >= 2 and words[0] == "FORMAT" and current:
+            out[current] = words[1]
+    return out
+
+
+class SigmaDeltaStateTests(unittest.TestCase):
+    """P-CAMERA-ACQUIRE part 3 (spec p3-audit/p-camera-acquire-spec.md "Textures"): PREV, PREV_NEXT and LQPREV hold
+    pre-quantisation values compared against 0 / 0.1-code floors, which fp16 rounds (derivation:
+    SigmaDeltaStatePrecisionTests.Fp16StateBreaksTheZeroThresholdGate); they become rgba32f. At 6d216ca55 the ratchet fails
+    with GREW shaders/Temporal sigma-delta.glsl: 3 > ceiling 0 and GREW class U: 61 > ceiling 58."""
+
+    def test_real_tree_passes(self):
+        rc, out = _run(REPO)
+        self.assertEqual(rc, 0, out)
+
+    def test_sigma_delta_state_formats(self):
+        with open(os.path.join(REPO, SIGMA_DELTA), encoding="utf-8") as f:
+            fmt = texture_formats(f.read())
+        want = {"PREV": "rgba32f", "PREV_NEXT": "rgba32f", "LQPREV": "rgba32f",
+                "RESID": "rgba16f", "RESID_NEXT": "rgba16f", "MVPREV": "rgba16f"}
+        self.assertEqual({k: fmt.get(k) for k in want}, want)
+
+    def test_rgba16f_still_detected(self):
+        # Negative control: the ratchet still catches a NEW //!FORMAT rgba16f texture in a shader (rgba32f stays quiet).
+        shader = ("//!TEXTURE STATE\n//!SIZE 16 16\n//!FORMAT rgba32f\n//!STORAGE\n\n"
+                  "//!HOOK OUTPUT\n//!BIND HOOKED\n//!BIND STATE\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n")
+        with tempfile.TemporaryDirectory() as r:
+            _w(r, "shaders/state.glsl", shader)
+            self.assertEqual(_run(r, "--write-baseline")[0], 0)
+            self.assertEqual(_run(r)[0], 0, "control: an rgba32f state texture is not a sub-12-bit format")
+            _w(r, "shaders/state.glsl", shader.replace("//!HOOK OUTPUT", "//!TEXTURE NEWSTATE\n//!SIZE 16 16\n//!FORMAT rgba16f\n"
+                                                                         "//!STORAGE\n\n//!HOOK OUTPUT", 1))
+            rc, out = _run(r)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("GREW shaders/state.glsl", out)
+
+    def test_no_baseline_or_allow_room_for_the_state_textures(self):
+        # Guard (passes at base): the fix is the format, not a ceiling edit or an allow row. The shader has no baseline ceiling,
+        # class U keeps its 58, and the shader's rgba16f allow rows are exactly the three base ones (RESID, RESID_NEXT, MVPREV).
+        with open(os.path.join(REPO, "tools/precision-baseline.json"), encoding="utf-8") as f:
+            base = json.load(f)
+        self.assertNotIn(SIGMA_DELTA, base.get("files", {}))
+        self.assertNotIn(SIGMA_DELTA, base.get("sites", {}))
+        self.assertLessEqual(base["classes"]["U"], 58)
+        with open(os.path.join(REPO, "tools/precision-allow.json"), encoding="utf-8") as f:
+            allow = json.load(f)["allow"]
+        base_rows = sorted(["TEXTURE RESID\\n", "TEXTURE RESID_NEXT", "TEXTURE MVPREV"])
+        rows = [e for e in allow if e["file"] == SIGMA_DELTA and "16f" in e["match"]]
+        self.assertEqual(sorted(e.get("context", "") for e in rows), base_rows)
+        self.assertEqual(sum(e.get("count", 1) for e in rows), 3)
+        # Negative control: an added PREV row would be seen.
+        extra = rows + [{"file": SIGMA_DELTA, "match": "FORMAT rgba16f", "context": "TEXTURE PREV\\n"}]
+        self.assertNotEqual(sorted(e.get("context", "") for e in extra), base_rows)
+
+
 class RatchetTests(unittest.TestCase):
     def test_class_ratchet_and_new_file(self):
         with tempfile.TemporaryDirectory() as r:

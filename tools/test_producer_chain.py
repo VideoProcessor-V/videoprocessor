@@ -7,7 +7,9 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -442,6 +444,223 @@ class RepoTests(unittest.TestCase):
 
     def test_generation_is_deterministic(self):
         self.assertEqual(PC.render_json(PC.build(REPO)), PC.render_json(self.doc))
+
+
+
+# P-CAMERA-ACQUIRE (red, spec p3-audit/p-camera-acquire-spec.md + its Integrator ruling): the base (P6-CHECKERS 6d216ca55)
+# fails --check with seven X / N edges (P7<-P4 X, P8<-P7 X, P9<-P7 X, P3<-P2 N, P10c<-P4 N, P7g<-P7 N, P7g<-P4 N). The
+# package must clear them by moving the reads onto Acquire / the slot (or, for P3<-P2, recording the real external hand-off
+# the way P7<-P2 is recorded), never by deleting real declarations, adding exceptions or loosening a bypass signature.
+BASE_EXCEPTION_KEYS = frozenset([
+    ("kP2VectorPair", "kP1HalfLuma", "X"),
+    ("kP2mMatcherPair", "kP1HalfLuma", "X"),
+    ("kP3AnalysisField", "kP1HalfLuma", "X"),
+    ("kP11RegionBlockStats", "kP13SourceRing", "N"),
+    ("kSourceGeometry", "kP5MonitorTiles", "N"),
+])
+# The five bypass signatures the spec pins verbatim (P4->P7, P2->P7, P3->P8, P7->P9, P7->P8), exactly as at 6d216ca55.
+PINNED_BYPASS = (
+    {"input": "kP4SourceStats", "products": ["kP7CameraFit"], "regex": "\\bReadScene\\(", "kind": "outside-acquire"},
+    {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
+    {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
+    {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
+    {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"},
+)
+# The other three base bypass entries: the spec forbids deleting or loosening ANY bypass regex.
+OTHER_BASE_BYPASS = (
+    {"input": "kP1HalfLuma", "products": ["kP2VectorPair"], "regex": "\\b(HalfLuma8|LumaAtTarget)\\(", "kind": "recompute"},
+    {"input": "kP1HalfLuma", "products": ["kP2mMatcherPair", "kP3AnalysisField"], "regex": "\\b(Downsample|Pyramid)\\(", "kind": "recompute"},
+    {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
+)
+# One ProductFlags entry: { product, input, FlagKind::<kind>, "item", "note" ["note continued" ...] } (comments stripped).
+FLAG_ENTRY_RE = r'\{\s*%s\s*,\s*%s\s*,\s*FlagKind::ExternalView\s*,\s*"[^"]+"\s*,\s*(?:"[^"]*"\s*)+\}'
+
+
+def read_repo(rel):
+    with open(os.path.join(REPO, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def load_map(root=REPO):
+    return json.loads(PC.read(os.path.join(root, PC.MAP_REL)))
+
+
+def declared_inputs(prods, pid):
+    return {i["product"] for i in prods[pid]["inputs"]}
+
+
+def missing_bypass(cmap, wanted):
+    """The wanted bypass entries that are NOT present verbatim (same keys, same values) in the map."""
+    have = cmap.get("bypass", [])
+    return [w for w in wanted if w not in have]
+
+
+def new_exception_keys(entries):
+    return {(x.get("consumer"), x.get("product"), x.get("kind")) for x in entries} - BASE_EXCEPTION_KEYS
+
+
+def product_flags_segment(root=REPO):
+    text = PC.strip_comments(PC.read(os.path.join(root, PC.CATALOG_H)))
+    return text.split("ProductFlags()", 1)[-1].split("ConsumerFlags()", 1)[0]
+
+
+def real_tree_with_modules(module_files):
+    """A fixture root holding the REAL Products.h, ProductCatalog.h and producer_chain_map.json, with `module_files`
+    ({path under src/VP-V/modules: text}) as the only module code."""
+    root = tempfile.mkdtemp(prefix="pchain_cam_")
+    for rel in (PC.PRODUCTS_H, PC.CATALOG_H, PC.MAP_REL):
+        full = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, rel), full)
+    for rel, text in module_files.items():
+        full = os.path.join(root, PC.MODULES, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text)
+    return root
+
+
+class CameraAcquireRepoTests(unittest.TestCase):
+    """The real tree at the package tip (fails at 6d216ca55 where the spec says so)."""
+
+    def test_real_tree_check_passes(self):
+        # Fails at base: exit 1 with the seven X / N edges of the spec ("Current failures at 6d216ca55").
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "producer_chain.py"), "--root", REPO, "--check"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(r.returncode, 0, "producer_chain --check on the repo root:\n" + r.stdout)
+
+    def test_p7g_edges_still_declared(self):
+        # Guard (passes at base and must keep passing): the guide really reads P7(N) and P4(N), the matcher really takes the
+        # engine's P2 flow; deleting these declarations would delete true scheduling edges.
+        prods, _ = PC.parse_products(REPO)
+        self.assertLessEqual({"kP7CameraFit", "kP4SourceStats"}, declared_inputs(prods, "kP7gCameraGuide"))
+        self.assertIn("kP2VectorPair", declared_inputs(prods, "kP3AnalysisField"))
+        # Negative control: the same lookup reports an input a product does not declare (P7g never declares P10).
+        self.assertNotIn("kP10GrainSplit", declared_inputs(prods, "kP7gCameraGuide"))
+
+    def test_p10c_does_not_declare_p4(self):
+        # Fails at base: core/Products.h:874 AddInput(c, kP4SourceStats, 0) (the chroma owner fill reads no P4 field).
+        prods, _ = PC.parse_products(REPO)
+        self.assertNotIn("kP4SourceStats", declared_inputs(prods, "kP10cGrainSplitChroma"))
+        # Negative controls: only that one edge goes. The chroma product keeps its ring input, and the luma split (which reads
+        # P4 through the shared dispatcher's c.picture) keeps its P4 declaration.
+        self.assertIn("kP13SourceRing", declared_inputs(prods, "kP10cGrainSplitChroma"))
+        self.assertIn("kP4SourceStats", declared_inputs(prods, "kP10GrainSplit"))
+
+    def test_bypass_regexes_unchanged(self):
+        cmap = load_map()
+        self.assertEqual(missing_bypass(cmap, PINNED_BYPASS), [], "a pinned bypass signature was changed or deleted")
+        self.assertEqual(missing_bypass(cmap, OTHER_BASE_BYPASS), [], "a base bypass signature was changed or deleted")
+        # Negative control: a loosened copy (regex narrowed, or a "files" key that scopes the scan away) is reported missing.
+        loose = json.loads(json.dumps(cmap))
+        for b in loose["bypass"]:
+            if b["regex"] == "\\bm_pool->Get\\(":
+                b["files"] = ["motion/estimation/global_model/link/Nowhere.cpp"]
+            if b["regex"] == "\\bReadScene\\(":
+                b["regex"] = "\\bReadSceneGroup\\("
+        self.assertEqual(len(missing_bypass(loose, PINNED_BYPASS)), 2)
+
+    def test_no_new_exceptions(self):
+        data = json.loads(read_repo(PC.EXC_REL))
+        self.assertEqual(new_exception_keys(data.get("exceptions", [])), set(),
+                         "new producer_chain_exceptions.json entries are forbidden (spec Goal)")
+        # Negative control: an added camera exception is detected.
+        extra = list(data.get("exceptions", [])) + [{"consumer": "kP9CameraSmoothed", "product": "kP7CameraFit", "kind": "X"}]
+        self.assertEqual(new_exception_keys(extra), {("kP9CameraSmoothed", "kP7CameraFit", "X")})
+
+    def test_p3_p2_is_recorded_as_an_external_view_like_p7_p2(self):
+        # Integrator ruling: P3<-P2 (the matcher's externalFlow seed) stays declared and is recorded exactly like P7<-P2: a
+        # ProductCatalog ProductFlags ExternalView entry of the same shape, plus a map note. Fails at base (no such flag).
+        seg = product_flags_segment()
+        self.assertIsNotNone(re.search(FLAG_ENTRY_RE % ("kP7CameraFit", "kP2VectorPair"), seg),
+                             "control: the P7<-P2 ProductFlags entry has the pinned shape")
+        self.assertIsNotNone(re.search(FLAG_ENTRY_RE % ("kP3AnalysisField", "kP2VectorPair"), seg),
+                             "P3<-P2 needs a ProductFlags ExternalView entry shaped like P7<-P2 (product, input, kind, item, note)")
+        _, flags = PC.parse_catalog(REPO)
+        kinds = [f["kind"] for f in flags if f["product"] == "kP3AnalysisField" and f["input"] == "kP2VectorPair"]
+        self.assertEqual(kinds, ["ExternalView"], "exactly one P3<-P2 product flag, ExternalView")
+        cmap = load_map()
+        override_note = cmap.get("edges", {}).get("kP3AnalysisField<-kP2VectorPair", {}).get("note", "")
+        external_notes = [u.get("note", "") for u in cmap.get("undeclared_external", [])
+                          if u.get("product") == "kP3AnalysisField" and u.get("input") == "kP2VectorPair"]
+        self.assertTrue(override_note.strip() or any(n.strip() for n in external_notes),
+                        "the map must carry a note for P3<-P2 (edge note or undeclared_external note, as for P7<-P2)")
+        doc = PC.build(REPO)
+        e = edge(doc, "kP3AnalysisField", "kP2VectorPair")
+        self.assertTrue(e["declared"], "P3<-P2 stays declared (it is a real scheduling edge)")
+        self.assertIn("flag ExternalView", e["note"])
+
+
+class CameraAcquireDetectorControls(unittest.TestCase):
+    """Negative controls: the detector still catches the camera reads the package removes, through the map's REAL file lists."""
+
+    def setUp(self):
+        self.dirs = []
+
+    def tearDown(self):
+        for d in self.dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def doc_with(self, files_text):
+        root = real_tree_with_modules(files_text)
+        self.dirs.append(root)
+        return PC.build(root)
+
+    def test_pool_read_in_p9_file_is_X(self):
+        files = load_map()["products"]["kP9CameraSmoothed"]["files"]
+        self.assertTrue(files, "the map names P9's producer files")
+        code = ("void Fill(SkeletonMemo& memo, uint64_t seq) {\n"
+                "    memo.Acquire(VpSkeleton::kP7CameraFit, seq, Backend::Cpu);\n"
+                "    PoolEntry e;\n"
+                "    m_pool->Get(seq, e);\n"
+                "}\n")
+        doc = self.doc_with({f: code for f in files})
+        e = edge(doc, "kP9CameraSmoothed", "kP7CameraFit")
+        self.assertEqual(e["status"], "X", e)
+        self.assertEqual(e["kind"], "outside-acquire")
+        # Same files without the pool read: the Acquire alone is R (the X above is the pool read, not the fixture).
+        clean = {f: code.replace("    m_pool->Get(seq, e);\n", "") for f in files}
+        self.assertEqual(edge(self.doc_with(clean), "kP9CameraSmoothed", "kP7CameraFit")["status"], "R")
+
+    def test_scene_store_read_in_p7_file_is_X(self):
+        files = load_map()["products"]["kP7CameraFit"]["files"]
+        self.assertTrue(files, "the map names P7's producer files")
+        code = ("bool Describe(const void* host, uint64_t seq, ::FrameAnalysis::Scene& scene) {\n"
+                "    const char* why = nullptr;\n"
+                "    if (Vpv::Skeleton::SceneGroupOf(host, seq, scene, &why)) return true;\n"
+                "    bool have = false, cut = false, fade = false;\n"
+                "    ReadScene(store, seq, have, cut, fade, nullptr);\n"
+                "    return have;\n"
+                "}\n")
+        doc = self.doc_with({f: code for f in files})
+        e = edge(doc, "kP7CameraFit", "kP4SourceStats")
+        self.assertEqual(e["status"], "X", e)
+        self.assertEqual(e["kind"], "outside-acquire")
+
+    def test_external_view_flag_does_not_quiet_an_unread_or_private_edge(self):
+        # Ruling negative control: the ExternalView flag is a record, not an allow-list. A declared edge flagged ExternalView whose
+        # producer code does not read it stays N and fails --check; a private read stays X.
+        catalog = CATALOG_H.replace('{ kPc, kPb, FlagKind::ViewIsActual, "C9", "a view" },',
+                                    '{ kPc, kPb, FlagKind::ViewIsActual, "C9", "a view" },\n'
+                                    '        { kPb, kPa, FlagKind::ExternalView, "C3", "external view: fixture" },')
+        self.assertNotEqual(catalog, CATALOG_H)
+        mp = json.loads(json.dumps(MAP))
+        mp["bypass"].append({"input": "kPa", "products": ["kPb"], "regex": "\\bFlowOf\\(", "kind": "outside-acquire"})
+        for b_text, want in (("// nothing\n", "N"), ("void f(){ FlowOf(seq, v); }\n", "X")):
+            root = make_tree(b_text, "void g(){ Acquire(kPa); Acquire(kPb); Acquire(kPc, seq); }", mp)
+            self.dirs.append(root)
+            with open(os.path.join(root, PC.CATALOG_H), "w", encoding="utf-8") as f:
+                f.write(catalog)
+            os.makedirs(os.path.join(root, "docs/design"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                PC.main(["--root", root, "--write"])
+                rc = PC.main(["--root", root, "--check"])
+            e = edge(PC.build(root), "kPb", "kPa")
+            self.assertIn("flag ExternalView", e["note"], "premise: the fixture flag is joined to the edge")
+            self.assertEqual(e["status"], want)
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("kPb<-kPa is " + want, out.getvalue())
 
 
 if __name__ == "__main__":
