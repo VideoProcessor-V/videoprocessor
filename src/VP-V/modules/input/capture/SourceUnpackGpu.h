@@ -103,6 +103,15 @@ namespace SourceUnpack
 	bool UnpackToTarget(pl_gpu gpu, pl_dispatch dispatch, const Request& request, const void* data, pl_tex uploaded,
 		pl_tex dstOut, Cause* outCause = nullptr, std::string* outError = nullptr, pl_timer timer = nullptr);
 
+	// IN-A-05: the DV full-range table (4096 entries) is created once per pl_gpu and shared by UnpackToTarget and
+	// SourceUnpackGpu. RangeTableCreations is the process-wide, monotonic count of creations (a cache hit adds none).
+	uint64_t RangeTableCreations();
+	// The gpu's owner calls this before it destroys the pl_gpu (the cache is keyed by the pointer); the next DV
+	// full-range unpack on that gpu creates the table again.
+	void ReleaseRangeTableCache(pl_gpu gpu);
+	// Tests: drops the cached table of `gpu` so the next call creates exactly once.
+	void ResetRangeTableCacheForTest(pl_gpu gpu);
+
 	class SourceUnpackGpu
 	{
 	public:
@@ -129,7 +138,7 @@ namespace SourceUnpack
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 		pl_tex raw = nullptr;
-		pl_tex rangeTable = nullptr;   // 4096 x 1 R16: entry c = DvTunnelTapLaw::FullLumaToLimited12(c) << 4
+		pl_tex rangeTable = nullptr;   // NOT owned: the per-gpu cache's 4096 x 1 R16 (entry c = FullLumaToLimited12(c) << 4)
 		bool hostReadable = false;
 		pl_timer timer = nullptr;
 		Cause cause = Cause::None;

@@ -119,6 +119,36 @@ vec2 td_unpack_band_ld3(vec2 u) { return u; }
 #endif
 )GLSL";
 
+	// P-TD C6 (spec C6 / API CONTRACT 2): add-back fraction in quadrature, FP32 twin of AddBackLaw::EvaluateQuadrature.
+	// A(f) = (1-f)^2 vo + f^2 vi + 2 f (1-f) c, the energy of (1-f)*out + f*in; the larger root of A(f) = R is used,
+	// in the cancellation-free form (identical algebra to (-b + sqrt(b^2 - 4 a cc)) / (2 a)).
+	extern const char* const kGuardAddBackLawGlsl = R"GLSL(
+float td_guard_addback_quadrature(float vi, float vo, float c, float t, float veff, out bool unreachable)
+{
+    unreachable = false;
+    if (!(t > TD_NUM_FLOOR))
+        return 0.0;
+    if (!(veff < TD_MIN_VAR_RETENTION * t))
+        return 0.0;
+    float req = vo + (TD_MIN_VAR_RETENTION * t - veff);
+    if (req > vi)
+    {
+        unreachable = true;
+        return 1.0;
+    }
+    float qa = vo + vi - 2.0 * c;
+    float qb = 2.0 * (c - vo);
+    float qc = vo - req;
+    float disc = sqrt(max(0.0, qb * qb - 4.0 * qa * qc));
+    float f = 1.0;
+    if (qa > TD_NUM_FLOOR)
+        f = (qb >= 0.0) ? (-2.0 * qc / (qb + disc)) : ((disc - qb) / (2.0 * qa));
+    else if (abs(qb) > TD_NUM_FLOOR)
+        f = -qc / qb;
+    return clamp(f, 0.0, 1.0);
+}
+)GLSL";
+
 	// Shared half-res (L, D3) bilinear sampler clamped strictly inside halfActive (zero bar bleed, no PL_FMT_CAP_LINEAR needed).
 	extern const char* const kHalfBandSamplerHelper = R"GLSL(
 vec2 td_sample_half_ld3_raw(sampler2D halfTex, ivec2 p, ivec4 halfActive)
@@ -6769,6 +6799,7 @@ float sumOgE = 0.0;
 float sumOgFineE = 0.0;
 float sumInFineE = 0.0;
 float sumOutFineE = 0.0;
+float sumInOutFineE = 0.0;
 float sumInCovOwn = 0.0;
 float sumOutCovOwn = 0.0;
 float sumCovGd = 0.0;
@@ -7079,6 +7110,7 @@ for (int subY = 0; subY < subTiles; ++subY)
                 }
                 sumInFineE += inFullH * inFullH;
                 sumOutFineE += outFullH * outFullH;
+                sumInOutFineE += inFullH * outFullH;
                 sumCnt += 1.0;
 
                 float candOutVal = (badRecOrClean || badD || dRaw == 0.0) ? recV : (newClean + (recV - cleanV));
@@ -7137,21 +7169,50 @@ if (lx == 0)
 memoryBarrierShared();
 barrier();
 
-// Step 5: Thread 0 evaluates Layer-4 TdGuardPort and writes guard_cell.
+// P-TD C6 phase 2: collect the phase-1 row sums, then reduce the in x out cross term (td_sh_g does not exist here).
+float tot0In = 0.0;
+float tot0Out = 0.0;
+float tot0Cnt = 0.0;
+uint tot0Bits = 0u;
 if (tid == 0)
 {
-    float totOgE = 0.0, totOgFineE = 0.0, totInFineE = 0.0, totOutFineE = 0.0;
-    float totCnt = 0.0, totInCovOwn = 0.0, totOutCovOwn = 0.0;
-    float totCovGd = 0.0, totVarD = 0.0;
-    uint totBits = 0u;
     for (int r = 0; r < 16; ++r)
     {
         int ro = r * 16;
-        totInFineE += td_sh_d[ro];
-        totOutFineE += td_sh_d[256 + ro];
-        totCnt += td_sh_dh[ro];
-        totBits |= td_sh_gbits[ro];
+        tot0In += td_sh_d[ro];
+        tot0Out += td_sh_d[256 + ro];
+        tot0Cnt += td_sh_dh[ro];
+        tot0Bits |= td_sh_gbits[ro];
     }
+}
+memoryBarrierShared();
+barrier();
+
+td_sh_d[tid] = sumInOutFineE;
+memoryBarrierShared();
+barrier();
+
+if (lx == 0)
+{
+    int ro = ly * 16;
+    float sIO = 0.0;
+    for (int i = 0; i < 16; ++i)
+        sIO += td_sh_d[ro + i];
+    td_sh_d[ro] = sIO;
+}
+memoryBarrierShared();
+barrier();
+
+// Step 5: Thread 0 evaluates Layer-4 TdGuardPort and writes guard_cell.
+if (tid == 0)
+{
+    float totOgE = 0.0, totOgFineE = 0.0, totInFineE = tot0In, totOutFineE = tot0Out;
+    float totCnt = tot0Cnt, totInCovOwn = 0.0, totOutCovOwn = 0.0;
+    float totCovGd = 0.0, totVarD = 0.0;
+    float totInOutFineE = 0.0;
+    uint totBits = tot0Bits;
+    for (int r = 0; r < 16; ++r)
+        totInOutFineE += td_sh_d[r * 16];
 #else
 td_sh_d[tid]        = sumOgE;
 td_sh_d[256 + tid]  = sumOgFineE;
@@ -7192,6 +7253,7 @@ barrier();
 float totOgE = 0.0, totOgFineE = 0.0, totInFineE = 0.0, totOutFineE = 0.0;
 float totCnt = 0.0, totInCovOwn = 0.0, totOutCovOwn = 0.0;
 float totCovGd = 0.0, totVarD = 0.0;
+float totInOutFineE = 0.0;
 uint totBits = 0u;
 if (tid == 0)
 {
@@ -7211,6 +7273,7 @@ memoryBarrierShared();
 barrier();
 
 td_sh_d[tid]  = sumOutCovOwn;
+td_sh_d[256 + tid] = sumInOutFineE;
 td_sh_g[tid]  = sumCovGd;
 td_sh_dh[tid] = sumVarD;
 memoryBarrierShared();
@@ -7220,13 +7283,16 @@ if (lx == 0)
 {
     int ro = ly * 16;
     float s6 = 0.0, s7 = 0.0, s8 = 0.0;
+    float s9 = 0.0;
     for (int i = 0; i < 16; ++i)
     {
         s6 += td_sh_d[ro + i];
         s7 += td_sh_g[ro + i];
         s8 += td_sh_dh[ro + i];
+        s9 += td_sh_d[256 + ro + i];
     }
     td_sh_d[ro] = s6;
+    td_sh_d[256 + ro] = s9;
     td_sh_g[ro] = s7;
     td_sh_dh[ro] = s8;
 }
@@ -7239,6 +7305,7 @@ if (tid == 0)
     for (int r = 0; r < 16; ++r)
     {
         int ro = r * 16;
+        totInOutFineE += td_sh_d[256 + ro];
         totOutCovOwn += td_sh_d[ro];
         totCovGd += td_sh_g[ro];
         totVarD += td_sh_dh[ro];
@@ -7296,22 +7363,23 @@ if (tid == 0)
             }
 
             gFlags |= 2; // evaluated
-            if (td_is_bad(targetFineE) || td_is_bad(curOutFineE))
+            float vIn = totInFineE * invC;
+            float vOut = totOutFineE * invC;
+            float cIO = totInOutFineE * invC;
+            if (td_is_bad(targetFineE) || td_is_bad(curOutFineE) || td_is_bad(vIn) || td_is_bad(vOut) || td_is_bad(cIO))
             {
                 gFlags |= 1;
+                gFlags |= 32; // P-TD C6/C7: fraction from non-finite statistics (not a dilation source)
                 addBack = 1.0;
             }
             else if (targetFineE > TD_NUM_FLOOR)
             {
-                float ratio = curOutFineE / targetFineE;
-                if (ratio < TD_MIN_VAR_RETENTION)
-                {
+                bool unreach = false;
+                addBack = td_guard_addback_quadrature(vIn, vOut, cIO, targetFineE, curOutFineE, unreach);
+                if (addBack > 0.0)
                     gFlags |= 1;
-                    float targetStd = sqrt(TD_MIN_VAR_RETENTION) * sqrt(targetFineE);
-                    float curStd = (curOutFineE > 0.0) ? sqrt(curOutFineE) : 0.0;
-                    float denom = sqrt(targetFineE) - curStd;
-                    addBack = (denom > TD_NUM_FLOOR) ? clamp((targetStd - curStd) / denom, 0.0, 1.0) : 1.0;
-                }
+                if (unreach)
+                    gFlags |= 16; // P-TD C6: target unreachable, counted into guardUnreachableCells
             }
         }
     }
@@ -7498,7 +7566,7 @@ if (tid < 9)
     int dy = (tid / 3) - 1;
     int ncx = clamp(wgCx + dx, 0, TD_CW - 1);
     int ncy = clamp(wgCy + dy, 0, TD_CH - 1);
-    td_sg_gc[tid] = max(0.0, texelFetch(guard_cell, ivec2(ncx, ncy), 0).x);
+    td_sg_gc[tid] = max(0.0, texelFetch(guard_dil, ivec2(ncx, ncy), 0).x);
 }
 if (tid == 0)
 {
@@ -7560,10 +7628,10 @@ float f10 = td_sg_gc[(y0 - wgCy + 1) * 3 + (x1 - wgCx + 1)];
 float f01 = td_sg_gc[(y1 - wgCy + 1) * 3 + (x0 - wgCx + 1)];
 float f11 = td_sg_gc[(y1 - wgCy + 1) * 3 + (x1 - wgCx + 1)];
 #else
-float f00 = max(0.0, texelFetch(guard_cell, ivec2(x0, y0), 0).x);
-float f10 = max(0.0, texelFetch(guard_cell, ivec2(x1, y0), 0).x);
-float f01 = max(0.0, texelFetch(guard_cell, ivec2(x0, y1), 0).x);
-float f11 = max(0.0, texelFetch(guard_cell, ivec2(x1, y1), 0).x);
+float f00 = max(0.0, texelFetch(guard_dil, ivec2(x0, y0), 0).x);
+float f10 = max(0.0, texelFetch(guard_dil, ivec2(x1, y0), 0).x);
+float f01 = max(0.0, texelFetch(guard_dil, ivec2(x0, y1), 0).x);
+float f11 = max(0.0, texelFetch(guard_dil, ivec2(x1, y1), 0).x);
 #endif
 float top = f00 + (f10 - f00) * tx;
 float bot = f01 + (f11 - f01) * tx;
@@ -7572,6 +7640,28 @@ float frac = top + (bot - top) * ty;
 if (frac > 0.0)
     curOut += frac * cf.y;
 imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
+)GLSL";
+
+	// ---- PASS 4C (P-TD C7; owner 12-05): 3x3 max-dilation of the guard add-back fractions, one thread per cell ----
+	// Dispatch: GroupsFor(TD_CW, 8) x GroupsFor(TD_CH, 8), group 8x8, no LDS. Mirrors DilateCellFractions3x3: sources are
+	// violated cells (flag 1) whose fraction is finite and did not come from non-finite statistics (flag 32).
+	extern const char* const kPass4DilateGuard = R"GLSL(
+ivec2 c = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(gl_LocalInvocationID.xy);
+if (c.x >= TD_CW || c.y >= TD_CH)
+    return;
+float m = 0.0;
+for (int dy = -1; dy <= 1; ++dy)
+{
+    for (int dx = -1; dx <= 1; ++dx)
+    {
+        ivec2 n = clamp(c + ivec2(dx, dy), ivec2(0), ivec2(TD_CW - 1, TD_CH - 1));
+        vec4 g = texelFetch(guard_cell, n, 0);
+        int fl = int(round(g.y));
+        if ((fl & 1) != 0 && (fl & 32) == 0 && !td_is_bad(g.x))
+            m = max(m, max(0.0, g.x));
+    }
+}
+imageStore(guard_dil, c, vec4(m, 0.0, 0.0, 0.0));
 )GLSL";
 
 	// ---- PASS 4-LM (Pass 4 / Owner Option 4 realTimeLmOnly): Ultra-Light Apply Without Layer-4 G_fine Blur ----
@@ -7735,7 +7825,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.y += ((int(round(df.w)) & 1) != 0) ? 1.0 : 0.0;
     a1.z += isFace;
     a1.w += max(0.0, wd.x);
-    a2 += vec4(isValid, 0.0, 0.0, isResSat);
+    a2 += vec4(isValid, ((gFlags & 16) != 0) ? 1.0 : 0.0, 0.0, isResSat);
 }
 
 td_csum0[tid] = a0;

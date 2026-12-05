@@ -31,6 +31,7 @@
 #include <VP-V/modules/input/source_analysis/regions/MeasureDomain.h>
 #include <VP-V/modules/input/source_analysis/regions/MeasureDomainGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -83,7 +84,16 @@ namespace Vpv
 		static constexpr uint8_t kEdgeMapDefaultCodeUnit = 10;
 		static constexpr uint8_t kEdgeMapStageCodeUnit = 8;
 		static constexpr uint32_t kEdgeMapAxes = VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisSize
-			| VpSkeleton::VariantKey::kAxisCodeUnit | VpSkeleton::VariantKey::kAxisParam1;
+			| VpSkeleton::VariantKey::kAxisCodeUnit | VpSkeleton::VariantKey::kAxisParam1 | VpSkeleton::VariantKey::kAxisCrop;
+
+		// The CROP variant's key (E3b): the default key plus the rect (cropX/Y = x0/y0, cropW/H = its size, exactly); a full rect is
+		// the default key (no second spot). The product is the whole luma plane (w x h), valid inside the rect, exactly 0 outside.
+		inline VpSkeleton::VariantKey EdgeMapVariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect)
+		{
+			VpSkeleton::VariantKey k;
+			GrainSplit::Gpu::ApplyRectToKey(k, rect, w, h);
+			return k;
+		}
 
 		// The key of the stage variant on stage picture (stage, width x height, ordinal): the P13 stage key plus code unit 8.
 		inline VpSkeleton::VariantKey EdgeMapStageKey(uint8_t stage, uint32_t width, uint32_t height, uint16_t ordinal)
@@ -97,8 +107,9 @@ namespace Vpv
 		// EdgeMapDispatch.h (shared with X5's no-memo fallback); the fills below hand them the context's dispatch, the cast itself.
 
 		// The DEFAULT variant: Sobel |G| of the source luma (P13 ring view), R32F at the luma size, 10-bit codes.
+		// `rect` non-null = the CROP variant (E3b): taps clamp-replicate at the rect edge, output exactly 0 outside the rect.
 		inline bool FillEdgeMapDefault(const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo,
-			VpSkeleton::OwnerFillOutput& out)
+			VpSkeleton::OwnerFillOutput& out, const GrainSplit::Gpu::ActiveRect* rect = nullptr)
 		{
 			const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
 			if (!src.Ok() || !src.gpu.Valid() || src.gpu.resource == nullptr)
@@ -149,9 +160,11 @@ namespace Vpv
 			desc[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
 			desc[1].binding.object = static_cast<pl_tex>(out.gpu.resource);
 			const float scale = static_cast<float>(std::ldexp(1.0, 10 - bits) / cu);   // W23-C2-S3-H3: exact 10-bit code scale from P13 bit encoding
-			const pl_shader_var vars[1] = { { pl_var_float("em_scale"), &scale, true } };
-			return DispatchEdgeMap(static_cast<pl_dispatch>(req.gpu->Dispatch()), RegionEvidence::EdgeMapHeaderGlsl(), desc, 2, vars,
-				1, in->params.w, in->params.h, out.declineReason);
+			const int rc[4] = { rect ? rect->x0 : 0, rect ? rect->y0 : 0, rect ? rect->x1 : 0, rect ? rect->y1 : 0 };
+			const pl_shader_var vars[2] = { { pl_var_float("em_scale"), &scale, true }, { pl_var_ivec4("em_rect"), rc, true } };
+			return DispatchEdgeMap(static_cast<pl_dispatch>(req.gpu->Dispatch()),
+				rect ? RegionEvidence::EdgeMapCropHeaderGlsl() : RegionEvidence::EdgeMapHeaderGlsl(), desc, 2, vars,
+				rect ? 2 : 1, in->params.w, in->params.h, out.declineReason);
 		}
 
 		// The STAGE variant: Sobel |G| of the measure luma of stage picture {stage, size, ordinal} (P13 stage view), RG32F at the
@@ -208,11 +221,33 @@ namespace Vpv
 					return false;
 				}
 				if (req.variant.stage != 0)
+				{
+					if (req.variant.HasCrop())
+					{
+						out.declineReason = "edge_map: a stage variant has no crop axis (taps read the whole picture)";
+						return false;
+					}
 					return FillEdgeMapStage(req, memo, out);
-				if (req.variant.Axes() != 0u)
+				}
+				if ((req.variant.Axes() & ~VpSkeleton::VariantKey::kAxisCrop) != 0u)
 				{
 					out.declineReason = "edge_map: size, code unit and ordinal are axes of a stage variant only";
 					return false;
+				}
+				if (req.variant.HasCrop())
+				{
+					// The rect comes from the key only (never P13 facts); the plane size is the luma view's, read in the fill.
+					const VpSkeleton::AcquireResult lum = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
+					if (!lum.Ok() || !lum.gpu.Valid() || lum.gpu.resource == nullptr)
+					{
+						out.declineReason = "edge_map: no source luma view";
+						return false;
+					}
+					const pl_tex in = static_cast<pl_tex>(lum.gpu.resource);
+					const GrainSplit::Gpu::ActiveRect r = GrainSplit::Gpu::RectOfKey(req.variant, in->params.w, in->params.h);
+					if (GrainSplit::Gpu::IsFull(r, in->params.w, in->params.h))
+						return FillEdgeMapDefault(req, memo, out);
+					return FillEdgeMapDefault(req, memo, out, &r);
 				}
 				return FillEdgeMapDefault(req, memo, out);
 			};
@@ -229,13 +264,14 @@ namespace Vpv
 			f.keepFrames = kEdgeMapCpuKeepFrames;
 			f.frameScoped = false;
 			f.renderThreadOnly = true;
-			f.fill = [lookup](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+			f.fill = [lookup](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) -> bool {
 				const std::shared_ptr<EdgeMapCpuReadback> rb = lookup ? lookup(req.host) : std::shared_ptr<EdgeMapCpuReadback>();
 				if (!rb)
 				{
 					out.declineReason = "edge_map CPU: no readback state for host";
 					return false;
 				}
+				rb->SetEpoch(memo.Epoch());   // LN-4: the lane's epoch source (SkeletonMemo::Epoch)
 				return rb->PollAndTake(req.seq, out.bytes, out.pending, out.declineReason);
 			};
 			return f;
@@ -356,6 +392,7 @@ namespace Vpv
 										ax1 = (std::max)(ax0, (std::min)(int(luma.width), static_cast<int>(std::ceil(c.image->crop.x1))));
 										ay1 = (std::max)(ay0, (std::min)(int(luma.height), static_cast<int>(std::ceil(c.image->crop.y1))));
 									}
+									rb->SetEpoch(fm.memo->Epoch());   // LN-4
 									rb->ScheduleBlockSumsWithHostGpu(seq, static_cast<pl_tex>(res.gpu.resource), ax0, ay0, ax1, ay1);
 								}
 							}

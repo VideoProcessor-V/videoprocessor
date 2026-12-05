@@ -174,6 +174,7 @@ namespace FastObjects
 		hasResyncGeneration_ = false;
 		lastResyncGeneration_ = 0;
 		totalClutterOverflows_ = 0;
+		stormWakeSuppressed_ = 0;
 	}
 
 	uint32_t FastObjectTracker::DormantIdleFramesFor(const Config& cfg, double dtSec)
@@ -181,6 +182,16 @@ namespace FastObjects
 		if (cfg.dormantIdleFrames > 0u)
 			return cfg.dormantIdleFrames;
 		return FramesForSeconds(cfg.dormantIdleSec, dtSec, 1u, 1u << 20);
+	}
+
+	uint32_t FastObjectTracker::TentativeHoldFramesFor(const Config& cfg, double dtSec)
+	{
+		uint32_t idle = kDormantIdleFrames;
+		if (cfg.dormantIdleFrames > 0u)
+			idle = cfg.dormantIdleFrames;
+		else if (dtSec > 0.0 && cfg.dormantIdleSec > 0.0)
+			idle = static_cast<uint32_t>(std::fmin(static_cast<double>(1u << 20), std::fmax(1.0, std::ceil(cfg.dormantIdleSec / dtSec - 1e-9))));
+		return std::max(idle, kTentativeConfirmationFrames);
 	}
 
 	uint32_t FastObjectTracker::DormantHeartbeatFramesFor(const Config& cfg, double dtSec)
@@ -268,6 +279,7 @@ namespace FastObjects
 		out.diag.p8SplitRecoveries = d.p8SplitRecoveries;
 		out.diag.largeBallNvofAccepted = d.largeBallNvofAccepted;
 		out.diag.clutterOverflowCount = totalClutterOverflows_;
+		out.diag.stormSuppressed = StormSuppressed();
 		out.diag.quietFrames = quietFrames_;
 	}
 
@@ -675,11 +687,15 @@ namespace FastObjects
 	{
 		if (candCount == 0u || ballCandCount == 0u)
 			return false;
-		// Dense bright clutter-storm guard (half of kMaxDormantScoutClusters = 4 strong compact open-air blobs simultaneously):
+		// Dense bright clutter-storm guard (Config::stormCeiling, default 4 = half of kMaxDormantScoutClusters,
+		// strong compact open-air blobs simultaneously):
 		// chaotic crowd-pan / confetti / sparks stay asleep rather than waking on random coincidences, while busy sports
 		// scenes (20+ filtered player/limb fragments + 1..4 real compact balls) wake cleanly.
-		if (strongBallCount > (kMaxDormantScoutClusters / 2u))
+		if (strongBallCount > StormCeilingFor(cfg))
+		{
+			++stormWakeSuppressed_;
 			return false;
+		}
 		// (a) Isolated strong ball candidate (1-2 strong >= 6-sigma compact ball candidates within scout capacity).
 		const bool isolatedStrong = (strongBallCount >= 1u && strongBallCount <= 2u &&
 			ballCandCount <= kMaxDormantScoutClusters &&
@@ -1823,11 +1839,12 @@ namespace FastObjects
 			currentMode_ = activeTier;
 		}
 		else if (!stageA.clutterOverflow && activeStrongBallBlobs >= 1u &&
-			activeStrongBallBlobs <= (kMaxDormantScoutClusters / 2u) &&
-			tentativeHoldFrames_ < kDormantIdleFrames && trajectory_.HasPromisingTentativeTrack())
+			activeStrongBallBlobs <= StormCeilingFor(cfg) &&
+			tentativeHoldFrames_ < TentativeHoldFramesFor(cfg, in.dtFromPrevSec) && trajectory_.HasPromisingTentativeTrack())
 		{
 			// Keep Active awake cleanly while a strong multi-frame tentative track is completing Stage B confirmation
-			// (bounded by kDormantIdleFrames and gated by the same bright clutter-storm ceiling as Dormant wake).
+			// (bounded by TentativeHoldFramesFor, the idle time in seconds with the confirmation window as floor,
+			// and gated by the same bright clutter-storm ceiling as Dormant wake).
 			++tentativeHoldFrames_;
 			dormantTick_ = 0;
 			currentMode_ = activeTier;
@@ -1871,6 +1888,7 @@ namespace FastObjects
 			outTrackSet.frameIndex = targetFrameIndex;
 			outTrackSet.hasFrame = true;
 			outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;
+			outTrackSet.diag.stormSuppressed = StormSuppressed();
 			outTrackSet.diag.quietFrames = quietFrames_;
 			return false;
 		}
@@ -2071,6 +2089,7 @@ namespace FastObjects
 				if (frameDiag)
 					CopyDiag(*frameDiag, outTrackSet);
 				outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;
+				outTrackSet.diag.stormSuppressed = StormSuppressed();
 				outTrackSet.diag.quietFrames = quietFrames_;
 				return false;
 			}
@@ -2082,6 +2101,7 @@ namespace FastObjects
 		{
 			outTrackSet.Clear(currentMode_, AbstainReason::CausalNoLookAhead);
 			outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;
+			outTrackSet.diag.stormSuppressed = StormSuppressed();
 			outTrackSet.diag.quietFrames = quietFrames_;
 			return false;
 		}

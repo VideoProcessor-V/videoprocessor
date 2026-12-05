@@ -634,7 +634,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AnAheadFitPublishesOnTimeWhenItsFrameIsNotSealedYet)
 		{
-			CameraLinkTest::Rig bridge, onTime;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims()), onTime(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::FitCounters counters;
 			CameraLink::CameraRecordPool pool(32);
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -665,7 +665,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AnAheadFitWaitsForTheTargetsInputsThenBridgesWhenItsFrameWasSealed)
 		{
-			CameraLinkTest::Rig bridge, onTime;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims()), onTime(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::FitCounters counters;
 			CameraLink::CameraRecordPool pool(32);
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -715,7 +715,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(WithoutAnOnTimeTargetEveryAheadFitIsBridgedAtItsFrame)
 		{
-			CameraLinkTest::Rig bridge;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::FitCounters counters;
 			CameraLink::CameraRecordPool pool(32);
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -744,7 +744,7 @@ namespace VideoProcessorTest
 		// when that job publishes at once.
 		TEST_METHOD(AnImmediatePublishAlsoRetriesTheParkedResults)
 		{
-			CameraLinkTest::Rig bridge;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::FitCounters counters;
 			CameraLink::CameraRecordPool pool(32);
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -772,7 +772,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(SeedJobsPublishAsBeforeInAheadMode)
 		{
-			CameraLinkTest::Rig bridge;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::FitCounters counters;
 			CameraLink::CameraRecordPool pool(32);
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -789,7 +789,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TheOnTimeSealAcceptsRetiresTheBridgeAndAResyncIsRejectedAtTheSealAndAtUse)
 		{
-			CameraLinkTest::Rig bridge, onTime;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims()), onTime(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			FrameAnalysis::Store store;
 			for (uint64_t seq = 1; seq <= 3; ++seq)
 			{
@@ -870,7 +870,7 @@ namespace VideoProcessorTest
 			const VpSkeleton::Registry reg = VpSkeleton::SkeletonProducts();
 			const VpSkeleton::ProductDecl& p7 = reg.Get(VpSkeleton::kP7CameraFit);
 			Assert::AreEqual(1, int(p7.inputCount), L"P4 only");
-			CameraLinkTest::Rig bridge, onTime;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims()), onTime(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			FrameAnalysis::Store store;
 			for (uint64_t seq = 1; seq <= 4; ++seq)
 			{
@@ -947,7 +947,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TheP2ProvenanceIsCheckedAtAConsumerRead)
 		{
-			CameraLinkTest::Rig bridge, onTime;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims()), onTime(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			FrameAnalysis::Store store;
 			for (uint64_t seq = 1; seq <= 3; ++seq)
 			{
@@ -1107,7 +1107,7 @@ namespace VideoProcessorTest
 			using CameraLink::OnTimeCheck;
 			using CameraLink::OnTimeMiss;
 			using CameraLink::SealVerdict;
-			CameraLinkTest::Rig bridge, onTime;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims()), onTime(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			FrameAnalysis::Store store;
 			for (uint64_t seq = 1; seq <= 3; ++seq)
 			{
@@ -1196,7 +1196,7 @@ namespace VideoProcessorTest
 		{
 			using CameraLink::OnTimeCheck;
 			using CameraLink::OnTimeMiss;
-			CameraLinkTest::Rig bridge;
+			CameraLinkTest::Rig bridge(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			FrameAnalysis::Store store;
 			CameraLink::CameraLinkCore core(store);
 			CameraLink::CameraLinkSettings s;

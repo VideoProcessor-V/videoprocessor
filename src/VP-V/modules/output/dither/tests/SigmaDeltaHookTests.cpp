@@ -2710,16 +2710,18 @@ void hook()
 		}
 
 		// One fresh fixture, chain and sigma-delta hook (the libplacebo log checked clean at the end); body gets both.
+		// `mutate` (SW-OUTPUT SCO-O-9, tests only): an optional text mutation of the loaded shader source (LF), applied after the
+		// VPDN replacement; false = the mutation site was not found, and the load fails visibly.
 		void DwWithSigma(const std::map<std::string, std::string>& params,
 			const std::function<void(TargetLutGpuFixture&, std::vector<const pl_hook*>&)>& body,
-			const std::string& vpdnReplacement = std::string())
+			const std::string& vpdnReplacement = std::string(), const std::function<bool(std::string&)>& mutate = {})
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
 			fixture.CaptureLog(&log);
 			CustomHookChain::Chain chain({
-				[&vpdnReplacement](const std::string& file, std::string& source, std::string& reason)
+				[&vpdnReplacement, &mutate](const std::string& file, std::string& source, std::string& reason)
 				{
 					source = LoadBundledShader(file.c_str());
 					reason = "bundled shader not found";
@@ -2737,6 +2739,15 @@ void hook()
 							return false;
 						}
 						source.replace(at, kPlaceholder.size(), vpdnReplacement);
+					}
+					if (mutate)
+					{
+						source = DwLf(source);
+						if (!mutate(source))
+						{
+							reason = "shader mutation site not found";
+							return false;
+						}
 					}
 					return true;
 				},
@@ -2778,7 +2789,8 @@ void hook()
 		// On fork builds with PL_VP_MPV_USER_SHADER_SET_TEXTURE, binds VPDN dynamically; on standard 7.360 builds, populates
 		// VPDN inline as an rgba32f //!TEXTURE block so all quantizer physics run on WARP with zero skips.
 		std::vector<int> DwSigmaCodes(const std::map<std::string, std::string>& params, const std::vector<float>& greys, int frames,
-			bool full, const std::vector<float>& mapData = std::vector<float>(), int mapW = 0, int mapH = 0)
+			bool full, const std::vector<float>& mapData = std::vector<float>(), int mapW = 0, int mapH = 0,
+			const std::function<bool(std::string&)>& mutate = {})
 		{
 			std::vector<int> codes;
 			std::string inlineVpdn;
@@ -2806,7 +2818,7 @@ void hook()
 #else
 				(void)map;
 #endif
-			}, inlineVpdn);
+			}, inlineVpdn, mutate);
 			return codes;
 		}
 
@@ -3221,6 +3233,109 @@ void hook()
 			}
 			DwCheck(nearBlackControlled, "the near-black grey was not checked");
 			DwCheck(differs, "a raised amplitude must change at least one code (the test would be vacuous)");
+		}
+
+		// SW-OUTPUT SCO-O-9 (integrator ruling: option 2): the independent derivation of the sigma-delta's codes is
+		// DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel (the CPU model SigmaDeltaDomain::QuantiseStep + Ign, fitted once
+		// per grey, then code-for-code equal on every run). This is its shader-mutant negative control: the SAME harness and
+		// greys with the quantiser's dither scaled by 1.5 (`* 2.0 * amp` -> `* 3.0 * amp` on the noise line, a text mutation of
+		// the loaded copy only; the shader file is untouched). The unmutated shader must fit the model at every grey (positive
+		// control, the existing claim recomputed in this run); the mutant must leave the model at one grey at least. Only greys
+		// whose plain run dithers can discriminate (an exact code zeroes d, shader `d = mix(d, 0, exact_code)`), so at least one
+		// such grey is required (non-vacuity). Bar: exact model equality (the model claims to mirror the shader), searched over
+		// every phase (64) and arrival candidate by the same PlainFits / FitForAllRuns as the derivation - no tolerance.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel)
+		{
+			static const std::string kNoise = "vec3 d = vec3((ign(vec2(pos), frame / 5) - 0.5) * 2.0 * amp);";
+			static const std::string kMutant = "vec3 d = vec3((ign(vec2(pos), frame / 5) - 0.5) * 3.0 * amp);";
+			const std::string shader = DwLf(LoadBundledShader("Temporal sigma-delta.glsl"));
+			Assert::IsFalse(shader.empty(), L"bundled shader not found");
+			size_t sites = 0;
+			for (size_t at = shader.find(kNoise); at != std::string::npos; at = shader.find(kNoise, at + 1))
+				++sites;
+			Assert::AreEqual(size_t{ 1 }, sites, L"the quantiser's noise line (the mutation site) occurs exactly once");
+			const std::function<bool(std::string&)> mutant = [](std::string& source)
+			{
+				const size_t at = source.find(kNoise);
+				if (at == std::string::npos)
+					return false;
+				source.replace(at, kNoise.size(), kMutant);
+				return true;
+			};
+
+			const int frames = 16;
+			const float aBase = 0.15f;
+			const float extras[] = { 0.1f, 0.25f, 0.35f };
+			const std::vector<float> greys = DwGreys();
+			const SigmaDeltaDomain::CodeLimits limits = DitherNeedWarpModel::ShaderLimits(10, true);
+			struct Outcome
+			{
+				std::vector<bool> fits;
+				std::vector<bool> dithers;
+			};
+			// The derivation's procedure for one shader variant: plain run + three raised-amplitude runs per grey, one fit.
+			auto evaluate = [&](const std::function<bool(std::string&)>& mutate)
+			{
+				const std::vector<int> base = DwSigmaCodes(DwSigmaParams(true, "0.15"), greys, frames, true,
+					std::vector<float>(), 0, 0, mutate);
+				Assert::AreEqual(greys.size() * frames, base.size());
+				std::vector<std::vector<int>> raised;
+				std::vector<float> amps;
+				for (const float e : extras)
+				{
+					std::map<std::string, std::string> p = DwSigmaParams(true, "0.15");
+					p["dither_need"] = "1";
+					p["dn_block"] = "16";
+					raised.push_back(DwSigmaCodes(p, greys, frames, true, DwConstantMap(4, 3, e), 4, 3, mutate));
+					amps.push_back((std::min)(aBase + (std::max)(e, 0.0f), 0.5f));
+				}
+				Outcome o;
+				for (size_t g = 0; g < greys.size(); ++g)
+				{
+					const int* plain = &base[g * frames];
+					bool varies = false;
+					for (int j = 1; j < frames; ++j)
+						varies = varies || plain[j] != plain[0];
+					const std::vector<DitherNeedWarpModel::Fit> fits = DitherNeedWarpModel::PlainFits(plain, frames, aBase,
+						DitherNeedWarpModel::ArrivalCandidates(greys[g]), limits);
+					std::vector<DitherNeedWarpModel::Run> runs;
+					DitherNeedWarpModel::Run plainRun;
+					plainRun.codes = plain;
+					plainRun.amp = aBase;
+					runs.push_back(plainRun);
+					for (size_t i = 0; i < raised.size(); ++i)
+					{
+						DitherNeedWarpModel::Run run;
+						run.codes = &raised[i][g * frames];
+						run.amp = amps[i];
+						runs.push_back(run);
+					}
+					const bool fit = !fits.empty() && DitherNeedWarpModel::FitForAllRuns(fits, runs, frames, limits).phase >= 0;
+					o.fits.push_back(fit);
+					o.dithers.push_back(varies);
+				}
+				return o;
+			};
+
+			const Outcome original = evaluate({});
+			const Outcome mutated = evaluate(mutant);
+			size_t dithering = 0, broken = 0;
+			for (size_t g = 0; g < greys.size(); ++g)
+			{
+				Assert::IsTrue(original.fits[g], (L"positive control: the unmutated shader must follow the model at grey " +
+					std::to_wstring(g)).c_str());
+				if (!original.dithers[g])
+					continue;
+				++dithering;
+				broken += mutated.fits[g] ? 0u : 1u;
+			}
+			Logger::WriteMessage(("SCO-O-9 mutant: dithering greys " + std::to_string(dithering) + ", model broken at " +
+				std::to_string(broken) + "\n").c_str());
+			Assert::IsTrue(dithering > 0, L"no grey dithers: the mutant could not be detected (vacuous)");
+			Assert::IsTrue(broken > 0, L"the dither-scaled shader mutant still follows the CPU model: the model equality cannot fail");
 		}
 
 		// (e) Total amplitude 0.5 (aBase 0.15 + e 0.35): codes that are exact without any dither stay exact: black, white, and

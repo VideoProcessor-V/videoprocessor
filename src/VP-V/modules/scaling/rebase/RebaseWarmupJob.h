@@ -19,11 +19,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 // Re-base shader warm-up job (scaling.rebase; fix FX-RB). Runs on the generic preparation worker
 // (NlsPipelinePreparation: one background thread, generation-aware, no lock held while compiling).
@@ -276,6 +278,10 @@ namespace VpRebaseWarmup
 	class Controller
 	{
 	public:
+		// S04 N5: `now` returns seconds on any monotonic scale (the gate's and the submit hold-off's clock); empty = the
+		// steady clock. A test injects its own so the 0.25 s hold-off is exercised without sleeping.
+		explicit Controller(std::function<double()> now = {}) : clock(std::move(now)) {}
+
 		struct Outcome
 		{
 			bool hold = false;               // stay on the current path this frame
@@ -311,8 +317,12 @@ namespace VpRebaseWarmup
 				step = gate.Skip("the shader cache is disabled by a diagnostic setting", k.label);
 			else
 				step = gate.Evaluate(true, k.key, k.label, k.key.empty() ? Status::Missing : Lookup(k.key), now);
-			if (step.submit && now >= submitHoldoff && !Submit(worker, k.key, k.label, context, candidateX, candidateY))
-				submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not rebuild the job every frame
+			if (step.submit && now >= submitHoldoff)
+			{
+				++submitAttempts;
+				if (!Submit(worker, k.key, k.label, context, candidateX, candidateY))
+					submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not rebuild the job every frame
+			}
 			if (!step.log.empty())
 				DebugLog::Log("%s", step.log.c_str());
 			pending.store(step.pending, std::memory_order_release);
@@ -333,6 +343,8 @@ namespace VpRebaseWarmup
 
 		// The renderer's "Preparing shaders..." status flag (any thread).
 		bool Pending() const { return pending.load(std::memory_order_acquire); }
+		// The number of Submit() calls this controller made (accepted or refused); read-only, for the hold-off tests.
+		unsigned long long SubmitAttempts() const { return submitAttempts; }
 		// Joins the worker; before the shared cache or this DLL goes away.
 		void Stop() { worker.Stop(); }
 
@@ -362,7 +374,10 @@ namespace VpRebaseWarmup
 			std::string contract, key, label;
 		};
 
-		static double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+		double Now() const
+		{
+			return clock ? clock() : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
 
 		// The key and label are rebuilt only when the contract signature or the factors change.
 		const KeyInfo& Refresh(const Context& c, double factorX, double factorY)
@@ -428,5 +443,7 @@ namespace VpRebaseWarmup
 		bool engaged = false;
 		std::string lastStatus;
 		double submitHoldoff = 0.0;
+		unsigned long long submitAttempts = 0;
+		std::function<double()> clock;
 	};
 }
