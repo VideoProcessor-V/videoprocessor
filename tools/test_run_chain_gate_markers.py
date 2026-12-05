@@ -17,7 +17,11 @@ Bill baseline let the gate print PASSED. Static checks only (no vstest, no GPU):
 import fnmatch
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
+from xml.sax.saxutils import escape
 
 _dir = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(_dir, ".."))
@@ -241,6 +245,115 @@ class GateMarkerClassification(unittest.TestCase):
         self.assertIn("Get-FileHash -Algorithm SHA256", text)
         self.assertLess(text.index('"VP_TEST_BILL_RENDERER_DLL", $BillRendererDll'), text.index("& $vstest.FullName"),
                         "set before the vstest run")
+
+
+# P6-HARNESS-TESTS S5: the soak marker Phase12b / Phase13 log through CheckSoakOptInOrSkip (VirtualHdmiExhaustiveSoakTests.cpp).
+SOAK_MARKER = ("SKIP-SOAK-OPT-IN Phase13_SeededRandomizedMultiHourChaosSoak: set VP_SOAK_CHAOS=1 "
+               "(requires explicit VP_SOAK_HOURS, VP_SOAK_RUNS, or VP_SOAK_RUN_INDEX) to run multi-hour soak")
+SOAK_ENV = ("VP_SOAK_ENDURANCE", "VP_SOAK_CHAOS", "VP_TEST_REQUIRE_SOAK")
+
+
+def _child_env(soak_env=None):
+    """The child's environment: python on PATH, every VP_SOAK_* opt-in removed (the caller's shell cannot decide the
+    outcome), then soak_env applied."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in SOAK_ENV}
+    env["PATH"] = os.path.dirname(os.path.abspath(sys.executable)) + os.pathsep + env.get("PATH", "")
+    env.update(soak_env or {})
+    return env
+
+
+def evaluate_gate(stdout_text, switches=(), soak_env=None):
+    """Run run_chain_gate.ps1 -EvaluateTrx on a one-result TRX (Passed, the given StdOut); no vstest, no GPU."""
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+        "  <Results>\n"
+        '    <UnitTestResult testName="Phase13_SeededRandomizedMultiHourChaosSoak" outcome="Passed">\n'
+        "      <Output>\n"
+        "        <StdOut>%s</StdOut>\n"
+        "      </Output>\n"
+        "    </UnitTestResult>\n"
+        "  </Results>\n"
+        "</TestRun>\n"
+    ) % escape(stdout_text)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".trx", delete=False, encoding="utf-8") as fh:
+        fh.write(xml)
+        trx_path = fh.name
+    try:
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE, "-EvaluateTrx", trx_path]
+        cmd += list(switches)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_child_env(soak_env))
+        return p.returncode, p.stdout + p.stderr
+    finally:
+        os.remove(trx_path)
+
+
+class SoakOptInMarkerFailsOnlyWhenTheSoakWasRequested(unittest.TestCase):
+    """S5: SKIP-SOAK-OPT-IN was always "not run", and the Bench job's dedicated pattern (SKIP-OPT-IN *) does not match it,
+    so a requested multi-hour soak that never ran still printed PASSED. Requested (-Soak, VP_SOAK_ENDURANCE=1 or
+    VP_SOAK_CHAOS=1) it must fail the gate; not requested it stays a visible not-run line and does not fail.
+    Old form caught: the c9a7edae8 gate (no requested-soak clause) exits 0 on every requested leg below."""
+
+    TEST = "SKIP-SOAK-OPT-IN Phase13_SeededRandomizedMultiHourChaosSoak"
+    NOT_RUN_LINE = "evidence not run (input absent / display or opt-in limited): " + TEST
+    FAIL_LINE = "dedicated job evidence missing (skipped, fails the gate): " + TEST
+
+    def test_the_marker_is_classified_not_run_and_not_gpu_evidence(self):
+        gate = read(GATE)
+        self.assertTrue(matches("SKIP-SOAK-OPT-IN", gate_list(gate, "notRunKinds")))
+        self.assertEqual(matches("SKIP-SOAK-OPT-IN", gate_list(gate, "gpuEvidence")), [])
+        # The Bench job's own pattern does not cover it, which is why the gate needs the requested-soak clause.
+        self.assertFalse(fnmatch.fnmatchcase("SKIP-SOAK-OPT-IN SOMETEST", "SKIP-OPT-IN *"))
+
+    def test_not_requested_it_stays_a_visible_not_run(self):
+        for switches in ((), ("-Bench",)):
+            with self.subTest(switches=switches):
+                rc, out = evaluate_gate(SOAK_MARKER, switches)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(self.NOT_RUN_LINE, out)
+                self.assertNotIn(self.FAIL_LINE, out)
+                self.assertIn("Chain gate: PASSED", out)
+
+    def test_an_opt_in_variable_other_than_1_does_not_request_the_soak(self):
+        # CheckSoakOptInOrSkip opts in only on the exact value "1"; the gate must agree.
+        for name in ("VP_SOAK_ENDURANCE", "VP_SOAK_CHAOS"):
+            with self.subTest(var=name):
+                rc, out = evaluate_gate(SOAK_MARKER, ("-Bench",), {name: "0"})
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn(self.FAIL_LINE, out)
+
+    def test_requested_it_fails_the_gate(self):
+        legs = (
+            ("-Soak switch", ("-Soak",), {}),
+            ("VP_SOAK_ENDURANCE=1", ("-Bench",), {"VP_SOAK_ENDURANCE": "1"}),
+            ("VP_SOAK_CHAOS=1", ("-Bench",), {"VP_SOAK_CHAOS": "1"}),
+            ("VP_SOAK_CHAOS=1 without -Bench", (), {"VP_SOAK_CHAOS": "1"}),
+        )
+        for label, switches, soak_env in legs:
+            with self.subTest(leg=label):
+                rc, out = evaluate_gate(SOAK_MARKER, switches, soak_env)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(self.FAIL_LINE, out)
+                self.assertIn("Chain gate: FAILED", out)
+                self.assertNotIn("Chain gate: PASSED", out)
+
+    def test_negative_control_a_requested_soak_that_ran_passes(self):
+        # The failure comes from the marker, not from the switch or the variables: the same requests with a soak that
+        # actually ran (no SKIP marker) pass.
+        for switches, soak_env in ((("-Soak",), {}), (("-Bench",), {"VP_SOAK_CHAOS": "1"})):
+            with self.subTest(switches=switches, env=soak_env):
+                rc, out = evaluate_gate("Phase 13 chaos soak: 12 runs, 0 faults", switches, soak_env)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("Chain gate: PASSED", out)
+
+    def test_the_soak_switch_selects_the_bench_job(self):
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE, "-PrintFilter", "-NoHarness",
+               "-Names", "X", "-Soak"]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_child_env())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+        self.assertIn("Category=Bench", lines[0].split("|"))
+        self.assertIn("env Bench: VP_TEST_BENCH=1;VP_TEST_REQUIRE_BENCH=1", lines)
 
 
 if __name__ == "__main__":

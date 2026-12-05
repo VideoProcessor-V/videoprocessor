@@ -42,6 +42,12 @@ passes natively, so the gate also fails on the SKIP-NO-FOOTAGE / SKIP-NO-CORPUS 
 requested category. The same selection as a queue line: filter from gen_test_filters.py --gpu --categories <Kind>,
 env= field from --job-env <Kind>.
 
+Multi-hour soak (P6 S5): Phase12b / Phase13 (Bench) log SKIP-SOAK-OPT-IN unless VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1.
+The soak is REQUESTED by -Soak (implies -Bench and sets VP_TEST_REQUIRE_SOAK=1, so the tests fail without their opt-in)
+or by VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1 in the caller's environment (also under -EvaluateTrx). When requested,
+a SKIP-SOAK-OPT-IN marker fails the gate; otherwise it stays a visible "evidence not run" line (routine -Bench runs).
+The soak's own bounds (VP_SOAK_MINUTES, VP_SOAK_HOURS / VP_SOAK_RUNS / VP_SOAK_RUN_INDEX) come from the caller.
+
 Reads the TRX (vstest prints no summary for some hosts here) and fails (exit 1) when any test
 not on the KNOWN FAILURES allow-list (below, with reasons) failed or did not run, when no test ran, or when a SKIP-NO-GPU marker appears (a hardware test
 that skipped). With an on-screen run requested (-OnScreen, or VP_TEST_HARNESS_ONSCREEN=1 in the
@@ -66,6 +72,7 @@ param(
     [switch]$Footage,            # also run the Footage category with VP_TEST_REQUIRE_FOOTAGE=1 (a missing clip fails)
     [switch]$Corpus,             # also run the Corpus category with VP_TEST_REQUIRE_CORPUS=1 (a missing corpus fails)
     [switch]$Bench,              # also run the Bench category opted in (VP_TEST_BENCH=1) with VP_TEST_REQUIRE_BENCH=1
+    [switch]$Soak,               # the multi-hour soak job: implies -Bench, VP_TEST_REQUIRE_SOAK=1; SKIP-SOAK-OPT-IN fails (P6 S5)
     [switch]$Calibration,        # also run MeterHardware + ProjectorHardware with VP_TEST_REQUIRE_METER=1 / VP_TEST_REQUIRE_PROJECTOR=1 (W6 fix B2: a missing meter or projector fails)
     [switch]$NoHarness,          # skip the generated hardware set (harness and the other GpuHardware/GpuOnScreen tests)
     [switch]$GpuWarp,            # also run every GpuWarp test (manifest set) on the hardware GPU (VP_TEST_GPU=hardware)
@@ -131,6 +138,9 @@ if ($RunIdentityOnly) {
     Invoke-VpIdentityChecks -RepoRoot (Join-Path $PSScriptRoot "..") -ToolsDir $PSScriptRoot -Scripts $IdentityScripts
     exit 0
 }
+if ($Soak) { $Bench = [switch]::Present }
+# P6 S5: the soak counts as requested by -Soak or by the caller's own opt-in variables (read before any env change below).
+$soakRequested = [bool]$Soak -or $env:VP_SOAK_ENDURANCE -eq "1" -or $env:VP_SOAK_CHAOS -eq "1"
 $dedicatedJobs = @()
 if ($Footage) { $dedicatedJobs += 'Footage' }
 if ($Corpus) { $dedicatedJobs += 'Corpus' }
@@ -214,6 +224,7 @@ $saved = @{}
 foreach ($k in "VP_TEST_GPU", "VP_TEST_ADAPTER", "VP_TEST_REQUIRE_GPU", "VP_TEST_REQUIRE_HARDWARE", "VP_TEST_HARNESS_ONSCREEN", "VP_TEST_HARNESS_FULLSCREEN", "VP_DELAY_GATE_STRICT", "VP_TEST_BASELINE_RENDERER_DLL", "VP_TEST_BILL_RENDERER_DLL", "VP_TEST_FILTER_CLIP", "VP_TEST_REQUIRE_FOOTAGE", "VP_TEST_REQUIRE_CORPUS", "VP_TEST_REQUIRE_BENCH", "VP_TEST_BENCH", "VP_TEST_REQUIRE_METER", "VP_TEST_REQUIRE_PROJECTOR", "VP_MV_BENCH_ONDEMAND_FRAMES", "VP_TEST_LED_CORRELATION") {
     $saved[$k] = [Environment]::GetEnvironmentVariable($k)
 }
+$saved["VP_TEST_REQUIRE_SOAK"] = [Environment]::GetEnvironmentVariable("VP_TEST_REQUIRE_SOAK")
 # WARNING when the primary display is not on the render adapter: timing tests are then invalid (2026-11-01:
 # 6 tests failed with "display timing state=unavailable" on Optimus, panel on Intel, VP on NVIDIA).
 . (Join-Path $PSScriptRoot "primary_display_adapter.ps1")
@@ -261,6 +272,7 @@ foreach ($job in $dedicatedJobs) {
 # - Bench: OnDemandServedShareAndStallPerMode requires VP_MV_BENCH_ONDEMAND_FRAMES > 0 (16 frames = 2^4 sample window).
 # - Footage: enable LedScriptCorrelationTests when VP_TEST_REAL_FOOTAGE is supplied.
 if ($Calibration) { $env:VP_TEST_REQUIRE_METER = "1"; $env:VP_TEST_REQUIRE_PROJECTOR = "1" }
+if ($Soak) { $env:VP_TEST_REQUIRE_SOAK = "1" }
 if ($Bench -and -not $env:VP_MV_BENCH_ONDEMAND_FRAMES) { $env:VP_MV_BENCH_ONDEMAND_FRAMES = "16" }
 if ($Footage -and $env:VP_TEST_REAL_FOOTAGE -and -not $env:VP_TEST_LED_CORRELATION) { $env:VP_TEST_LED_CORRELATION = "1" }
 if ($OnScreen) { $env:VP_TEST_HARNESS_ONSCREEN = "1" }
@@ -376,6 +388,9 @@ $dedicatedMarkers = @{ Footage = "SKIP-NO-FOOTAGE *"; Corpus = "SKIP-NO-CORPUS *
 $noDedicated = @()
 foreach ($job in $dedicatedJobs) { $pat = $dedicatedMarkers[$job]; $noDedicated += @($markers | Where-Object { $_ -like $pat }) }
 if ($Calibration) { $noDedicated += @($markers | Where-Object { $_ -like "SKIP-NO-METER *" -or $_ -like "SKIP-NO-PROJECTOR *" }) }
+# P6 S5: a requested soak (-Soak, VP_SOAK_ENDURANCE=1 or VP_SOAK_CHAOS=1) that logged SKIP-SOAK-OPT-IN did not run: fail.
+# Not requested, the marker stays in $notRunKinds (listed as not run above), like any other opt-in.
+if ($soakRequested) { $noDedicated += @($markers | Where-Object { $_ -like "SKIP-SOAK-OPT-IN *" }) }
 $noDedicated | ForEach-Object { "  dedicated job evidence missing (skipped, fails the gate): $_" }
 $noTiming = @()
 if ($onScreenRequested) {
