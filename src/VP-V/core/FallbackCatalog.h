@@ -65,6 +65,10 @@ namespace FallbackCatalog
 	// `sessionText` = RetiredChoice::SessionText(): empty releases the entry.
 	Decision RetiredSettingValues(const std::string& sessionText);
 
+	// ---- control.config: a saved value the parser does not recognise keeps the base setting (SR-13, InvalidChoiceNotice.h) -----------
+	// `sessionText` = InvalidChoice::SessionText(): empty releases the entry.
+	Decision InvalidSettingValues(const std::string& sessionText);
+
 	// ---- input.scene_cut_u7_unknown: U7 cannot answer the scene seam for over 1 s of source time (P6-CUTLAW) ----
 	// On the VP-V pathway Bill's NLS / crop / subtitle resets follow U7; with no answer they see no cuts. `why` is U7's own reason.
 	Decision SceneCutU7Unknown(bool persistent, const std::string& why);

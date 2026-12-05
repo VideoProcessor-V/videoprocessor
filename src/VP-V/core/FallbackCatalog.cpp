@@ -33,6 +33,13 @@ namespace FallbackCatalog
 		return Engaged("retired setting value", "a removed choice in the saved settings runs as its default: " + sessionText);
 	}
 
+	Decision InvalidSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("invalid setting value");
+		return Engaged("invalid setting value", "a saved value is not recognised, so the setting keeps its previous value: " + sessionText);
+	}
+
 	Decision SceneCutU7Unknown(bool persistent, const std::string& why)
 	{
 		const char* const id = "input.scene_cut_u7_unknown";
