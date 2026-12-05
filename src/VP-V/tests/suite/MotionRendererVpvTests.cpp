@@ -153,4 +153,80 @@ TEST_CLASS(MotionRendererTestsVpv){public:
             Assert::IsTrue(std::abs(direct[c]-twice[c])>=4,L"the captured label should convert twice (fixture check)");
         }
     }
+    // P-BILL-3 C8 (red): the 6-argument Render (the VP-V overload in front of Bill's Render) sets
+    // historyColorOverride for its own call only. Were the override left set, Bill's next 5-argument Render would
+    // match the entry recorded with it and reuse it; scoped, that call reprocesses (nullptr != the override) and the
+    // following one reuses (nullptr on both sides, the Original pathway).
+    TEST_METHOD(HistoryColorOverrideLastsOnlyForItsOwnRenderCall){
+        GpuFixture g;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="always";
+        settings.deinterlace="off";
+        g.Upload(128);
+        g.temporal.Begin(settings,24,75,false,0,1,1,0,false);
+        Assert::IsTrue(g.temporal.Capture(g.device->gpu,g.input,1));
+        auto params=pl_render_default_params;
+        params.dither_params=nullptr;
+        params.deband_params=nullptr;
+        params.peak_detect_params=nullptr;
+        pl_color_space other=g.input.color;
+        other.transfer=PL_COLOR_TRC_GAMMA28;
+        Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"no override before any render");
+        g.temporal.outputPts=0;
+        Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params,0,&other));
+        Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"the 6-argument Render clears its override on return");
+        const auto withOverride=g.temporal.ProcessingSnapshot();
+        g.temporal.outputPts=.005;
+        Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params,0));
+        const auto billCall=g.temporal.ProcessingSnapshot();
+        Assert::IsTrue(billCall.sourceRenders>withOverride.sourceRenders,
+            L"Bill's 5-argument Render runs without the previous call's override (the entry is reprocessed)");
+        g.temporal.outputPts=.010;
+        Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params));
+        const auto billAgain=g.temporal.ProcessingSnapshot();
+        Assert::AreEqual(billCall.sourceRenders,billAgain.sourceRenders,L"nullptr on both sides: reused");
+        Assert::IsTrue(billAgain.sourceReuses>billCall.sourceReuses,L"nullptr on both sides: counted as a reuse");
+        Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"Bill's Render never sets the override");
+    }
+    // P-BILL-3 C6 (red): the ProcessSource cache is keyed on the history colour. Recorded without an override it is
+    // reused only without one; recorded with one it is reused only for an equal colour (any pointer); every change
+    // reprocesses. Each step compares with the previous snapshot (derived, no fitted counts).
+    TEST_METHOD(ProcessedSourceCacheIsKeyedOnTheHistoryColor){
+        GpuFixture g;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="always";
+        settings.deinterlace="off";
+        g.Upload(128);
+        g.temporal.Begin(settings,24,75,false,0,1,1,0,false);
+        Assert::IsTrue(g.temporal.Capture(g.device->gpu,g.input,1));
+        auto params=pl_render_default_params;
+        params.dither_params=nullptr;
+        params.deband_params=nullptr;
+        params.peak_detect_params=nullptr;
+        const auto render=[&](double pts,const pl_color_space* color){
+            g.temporal.outputPts=pts;
+            Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params,0,color));
+            Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"the override is scoped to its call");
+            return g.temporal.ProcessingSnapshot();
+        };
+        const auto first=render(0,nullptr);
+        Assert::IsTrue(first.sourceRenders>0,L"the first render processes the source");
+        const auto plain=render(.005,nullptr);
+        Assert::AreEqual(first.sourceRenders,plain.sourceRenders,L"control: nullptr on both sides is reused");
+        Assert::IsTrue(plain.sourceReuses>first.sourceReuses,L"control: counted as a reuse");
+        pl_color_space gamma28=g.input.color;
+        gamma28.transfer=PL_COLOR_TRC_GAMMA28;
+        const auto changed=render(.010,&gamma28);
+        Assert::IsTrue(changed.sourceRenders>plain.sourceRenders,L"an entry recorded without an override is not reused with one");
+        const pl_color_space sameValue=gamma28;
+        const auto same=render(.015,&sameValue);
+        Assert::AreEqual(changed.sourceRenders,same.sourceRenders,L"an equal override through another pointer is reused");
+        Assert::IsTrue(same.sourceReuses>changed.sourceReuses,L"equal override: counted as a reuse");
+        pl_color_space linear=gamma28;
+        linear.transfer=PL_COLOR_TRC_LINEAR;
+        const auto different=render(.020,&linear);
+        Assert::IsTrue(different.sourceRenders>same.sourceRenders,L"a different override is not reused");
+        const auto back=render(.025,nullptr);
+        Assert::IsTrue(back.sourceRenders>different.sourceRenders,L"an entry recorded with an override is not reused without one");
+    }
 };
