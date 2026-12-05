@@ -86,13 +86,13 @@ namespace Tests
 				Assert::IsNotNull(ref);
 				Assert::AreEqual(uint8_t(FrameRole::Peak), peak->role, L"fixture: the shared detector's peak");
 				StandInRegistry reg;
-				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(peak, false), &reg);
+				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(peak, false), &reg, peak);
 				Assert::IsTrue(in.produced);
 				Assert::IsTrue(in.role == FrameRole::Peak);
 				Assert::IsFalse(in.provisional);
 				Assert::IsTrue(in.isConfirmedPeak, L"a produced lead-2 Peak is the confirmed anchor");
 				// Negative control: a produced Reference is read as such and never confirmed as a peak.
-				const TdV2::FrameRoleInput r = TdV2::FrameRoleInputFromView(QualityPattern::Read(ref, false), &reg);
+				const TdV2::FrameRoleInput r = TdV2::FrameRoleInputFromView(QualityPattern::Read(ref, false), &reg, ref);
 				Assert::IsTrue(r.produced && r.role == FrameRole::Reference && !r.isConfirmedPeak && !r.provisional);
 				Assert::IsFalse(reg.IsActive(StandInKind::P15FramePattern), L"the real product is bound: no P15 stand-in");
 				Assert::AreEqual(uint64_t(0), reg.HitCount(StandInKind::P15FramePattern));
@@ -101,7 +101,7 @@ namespace Tests
 			TEST_METHOD(AnAbsentRecordEngagesTheP15StandInWithItsToken)
 			{
 				StandInRegistry reg;
-				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(nullptr, false), &reg);
+				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(nullptr, false), &reg, nullptr);
 				Assert::IsFalse(in.produced);
 				Assert::IsTrue(in.role == FrameRole::Unknown && !in.isConfirmedPeak && !in.provisional);
 				Assert::IsTrue(reg.IsActive(StandInKind::P15FramePattern));
@@ -113,10 +113,10 @@ namespace Tests
 				// A never-written record (unit 0) is absent too.
 				QualityPattern::Record z{};
 				StandInRegistry reg2;
-				Assert::IsFalse(TdV2::FrameRoleInputFromView(QualityPattern::Read(&z, false), &reg2).produced);
+				Assert::IsFalse(TdV2::FrameRoleInputFromView(QualityPattern::Read(&z, false), &reg2, &z).produced);
 				Assert::IsTrue(reg2.Detail(StandInKind::P15FramePattern).find("record never written") != std::string::npos);
 				// A null ledger is allowed (nothing to keep honest) and changes nothing of the result.
-				Assert::IsFalse(TdV2::FrameRoleInputFromView(QualityPattern::Read(nullptr, false), nullptr).produced);
+				Assert::IsFalse(TdV2::FrameRoleInputFromView(QualityPattern::Read(nullptr, false), nullptr, nullptr).produced);
 			}
 
 			TEST_METHOD(TheCausalFormIsProvisionalNeverConfirmedAndEngagesTheStandIn)
@@ -129,7 +129,7 @@ namespace Tests
 				Assert::IsNotNull(peak, L"fixture: the causal detector marks a provisional peak (P 0.92 / 0.90 after a valley)");
 				Assert::AreEqual(uint8_t(1), peak->causal);
 				StandInRegistry reg;
-				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(peak, true), &reg);
+				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(peak, true), &reg, peak);
 				Assert::IsTrue(in.produced && in.provisional);
 				Assert::IsTrue(in.role == FrameRole::Peak);
 				Assert::IsFalse(in.isConfirmedPeak, L"a causal peak is never the confirmed anchor");
