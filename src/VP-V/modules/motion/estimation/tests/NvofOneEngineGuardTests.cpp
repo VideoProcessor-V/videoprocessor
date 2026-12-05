@@ -25,6 +25,83 @@
 
 namespace VideoProcessorTest
 {
+	// LS-MO-VEC 7 (MOA-10 = S02 N-12): when may a hardware NVOF test skip? Only when the hardware it needs is missing: nvofapi64.dll
+	// (no NVIDIA driver with the optical flow engine) or an optical flow engine that does not open on the test's device (an older
+	// GPU / driver: NvOpticalFlow::Engine::Open fails). Any OTHER producer error, with the library present and the engine opening,
+	// is a producer regression and FAILS the test (the old tests called RequireOrSkip(false) on any producer error: a green SKIP).
+	namespace NvofProducerFailure
+	{
+		enum class Verdict { SkipNoDriverLibrary, SkipNoEngine, Fail };
+
+		// The rule, from the two hardware facts (the producer's own error text plays no part: it is what is being judged).
+		inline Verdict Classify(bool driverLibraryPresent, bool engineOpens)
+		{
+			if (!driverLibraryPresent)
+				return Verdict::SkipNoDriverLibrary;
+			if (!engineOpens)
+				return Verdict::SkipNoEngine;
+			return Verdict::Fail;
+		}
+
+		// The old rule of these tests (a skip for every producer error), kept as the negative control of the CPU pin.
+		inline bool OldRuleSkips(bool, bool) { return true; }
+
+		// The library, loaded as NvOpticalFlow.cpp loads it (System32 only).
+		inline bool DriverLibraryPresent()
+		{
+			HMODULE module = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+			if (!module)
+				return false;
+			FreeLibrary(module);
+			return true;
+		}
+
+		// An engine opened (and closed again) on `device`. Call it only after the test's producer stopped: a second open engine on the
+		// GPU would be counted by NvOpticalFlow::Sessions and could be refused as busy.
+		inline bool EngineOpens(ID3D11Device* device, std::string& why)
+		{
+			if (!device)
+			{
+				why = "no device";
+				return false;
+			}
+			CComPtr<ID3D11DeviceContext> context;
+			device->GetImmediateContext(&context);
+			NvOpticalFlow::Engine probe;
+			if (probe.Open(device, context, 640, 360, NvOpticalFlow::Preset::Fast))
+				return true;
+			why = probe.LastError();
+			return false;
+		}
+
+		inline Verdict Probe(ID3D11Device* device, std::string& why)
+		{
+			if (!DriverLibraryPresent())
+			{
+				why = "nvofapi64.dll not found";
+				return Classify(false, false);
+			}
+			return Classify(true, EngineOpens(device, why));
+		}
+
+		// The one exit of a hardware test whose producer failed: a skip (searchable SKIP-NO-HARDWARE marker; a failure with
+		// VP_TEST_REQUIRE_HARDWARE=1) only when the hardware is missing, else Assert::Fail with the producer's error.
+		inline void SkipOrFail(const char* test, ID3D11Device* device, const std::string& producerError)
+		{
+			std::string why;
+			const Verdict verdict = Probe(device, why);
+			if (verdict != Verdict::Fail)
+			{
+				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false,
+					"the optical flow engine is not available (" + why + "): " + producerError);
+				return;
+			}
+			const std::string text = std::string(test) + ": producer error with nvofapi64.dll present and the optical flow engine "
+				"opening on this device (a producer regression, not missing hardware): " + producerError;
+			Assert::Fail(std::wstring(text.begin(), text.end()).c_str());
+		}
+	}
+
 	// F-36: Renamed from NvofOneEngineGuardTests / SessionTableCountsPerGpuAndFlagsASecondEngine (0 Cpu exemptions).
 	TEST_CLASS(OneEngineGuardTests)
 	{
@@ -60,6 +137,81 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, Sessions::Peak(SessionKind::Engine, 11), L"the peak stays");
 			Sessions::ResetForTest();
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations());
+		}
+
+		// LS-MO-VEC 7 (MOA-10): the skip rule of the hardware tests, pinned on the CPU. An injected producer error with the driver library
+		// present and the engine opening FAILS; only a missing library or an engine that does not open skips.
+		// Old behaviour that fails it: the tests skipped on ANY producer error (OldRuleSkips: true for every input), so a producer
+		// regression on an NVIDIA machine was a green SKIP unless VP_TEST_REQUIRE_GPU was set.
+		// Negative control: the two genuine hardware absences still skip (each with its own verdict).
+		TEST_METHOD(AProducerErrorFailsUnlessTheDriverLibraryOrTheEngineIsMissing)
+		{
+			using NvofProducerFailure::Classify;
+			using NvofProducerFailure::Verdict;
+			Assert::IsTrue(Classify(true, true) == Verdict::Fail, L"MOA-10: library present, engine opens: a producer error fails");
+			Assert::IsTrue(NvofProducerFailure::OldRuleSkips(true, true), L"the old rule skipped that same case (the defect)");
+			Assert::IsTrue(Classify(false, false) == Verdict::SkipNoDriverLibrary, L"control: no nvofapi64.dll skips");
+			Assert::IsTrue(Classify(false, true) == Verdict::SkipNoDriverLibrary, L"control: no library is decisive");
+			Assert::IsTrue(Classify(true, false) == Verdict::SkipNoEngine, L"control: an engine that does not open skips");
+		}
+
+		// LS-MO-VEC 7 (MOA-10), end to end on the hardware: a producer start failure INJECTED through the vector engine's own seam
+		// (FailProducerStartsForTesting: PlanProducer then fails the start with that reason) on an NVIDIA machine whose library is present
+		// and whose engine opens is judged a FAILURE by the guard tests' exit (Probe), not a skip. Without the hardware the probe's own
+		// verdict is the skip (and VP_TEST_REQUIRE_HARDWARE=1 fails it).
+		// Old behaviour that fails it: the guard tests' exit was RequireOrSkip(false, ...) for this exact situation (a producer that
+		// did not start), i.e. a SKIP.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AnInjectedProducerStartFailureIsJudgedAFailureNotASkip)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AnInjectedProducerStartFailureIsJudgedAFailureNotASkip)
+		{
+			CComPtr<IDXGIFactory1> factory;
+			CComPtr<IDXGIAdapter1> nvidia;
+			if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+				for (UINT i = 0;; ++i)
+				{
+					CComPtr<IDXGIAdapter1> adapter;
+					if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+					DXGI_ADAPTER_DESC1 desc{};
+					adapter->GetDesc1(&desc);
+					if (desc.VendorId == 0x10DE) nvidia = adapter;
+				}
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip",
+					nvidia != nullptr, "no NVIDIA adapter"))
+				return;
+			CComPtr<ID3D11Device> device;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+
+			const std::string injected = "injected producer start failure (LS-MO-VEC MOA-10)";
+			VpMotion::VectorEngine engine;
+			engine.FailProducerStartsForTesting(injected);
+			std::atomic<bool> lowLatency{ false };
+			std::atomic<size_t> queued{ 8 };
+			VpMotion::VectorEngine::ProducerInputs pin;
+			pin.lowLatency = &lowLatency;
+			pin.queuedFutureFrames = &queued;
+			pin.opticalFlow = true;
+			pin.motionAheadFrames = 4;
+			pin.generalRateFixes = true;
+			pin.sourceHz = 24.0;
+			pin.dejudderPresent = true;
+			pin.dejudderCanEngage = true;
+			engine.PlanProducer(pin);
+			Assert::IsTrue(engine.LoopProducer() == nullptr, L"plausibility: the injected failure left no producer");
+			Assert::AreEqual(injected, engine.motionProducerStartError, L"plausibility: the start error is the injected one");
+
+			std::string why;
+			const NvofProducerFailure::Verdict verdict = NvofProducerFailure::Probe(device, why);
+			if (verdict != NvofProducerFailure::Verdict::Fail)
+			{
+				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip",
+					false, "the optical flow engine is not available (" + why + ")");
+				return;
+			}
+			Assert::IsTrue(verdict == NvofProducerFailure::Verdict::Fail,
+				L"MOA-10: with the library present and the engine opening, the injected producer error is judged a failure");
+			Assert::IsTrue(NvofProducerFailure::OldRuleSkips(true, true), L"the old exit skipped it");
 		}
 
 		// SK-MV guard 3 for the long pair: an ACTIVE optical-flow user that declared nothing is flagged by the governor's population guard
@@ -226,7 +378,8 @@ namespace VideoProcessorTest
 				const std::shared_ptr<MotionAhead::Producer> producer = engine.LoopProducer();
 				if (!producer)
 				{
-					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame", false,
+					// MOA-10: a skip only for missing hardware; any other start error fails.
+					NvofProducerFailure::SkipOrFail("WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame", device,
 						"the producer did not start: " + engine.motionProducerStartError);
 					return;
 				}
@@ -455,8 +608,12 @@ namespace VideoProcessorTest
 			}
 			if (!flow)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ExactlyOneEngineAcrossProducerDejudderAndLongPair", false,
-					"the optical flow engine is not available: " + producer.Error());
+				// MOA-10: stop the producer first (its engine would make the probe a second session), then skip only for missing
+				// hardware; any other producer error (or no pair with no error) fails.
+				const std::string err = producer.Error();
+				producer.Stop();
+				NvofProducerFailure::SkipOrFail("ExactlyOneEngineAcrossProducerDejudderAndLongPair", device,
+					err.empty() ? std::string("no pair (1, 2) within 6 s and no producer error") : err);
 				return;
 			}
 			Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the producer's engine is the one session");
@@ -615,8 +772,9 @@ namespace VideoProcessorTest
 				{
 					const std::string err = producer.Error();
 					producer.Stop();
-					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "TheFlowCarriesTheLumaPairOnlyWhileTheCameraConsumes",
-						false, "the optical flow engine is not available: " + err);
+					// MOA-10: a skip only for missing hardware; any other producer error (or no pair with no error) fails.
+					NvofProducerFailure::SkipOrFail("TheFlowCarriesTheLumaPairOnlyWhileTheCameraConsumes", device,
+						err.empty() ? std::string("no pair (2, 3) within 6 s and no producer error") : err);
 					return;
 				}
 				MotionAhead::FlowPtr flow12 = waitPair(producer, 1, 2);
