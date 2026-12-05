@@ -2887,6 +2887,9 @@ void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 {
 	if (!billDebandCaptured)
 		return;
+	// Original restores Bill's deband only to undo a VP-V yield; the snapshot is fresh then (last VP-V frame).
+	if (originalPathway && !debandYieldedToVp)
+		return;
 	const bool yield = Vpv::DebandYield::Decide(
 		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
 		vpvSettings.debandVpGrainGuard, originalPathway);
