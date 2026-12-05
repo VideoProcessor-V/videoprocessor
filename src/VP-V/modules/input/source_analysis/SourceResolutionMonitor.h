@@ -956,6 +956,7 @@ namespace SourceResolutionMonitor
 		std::vector<float> aheadTiles;   // the target frame's tiles, normalised
 		int aheadTileCount = 0;
 		int aheadTileSize = kTile;
+		double aheadBlackLevel = 64.0 / 1023.0;   // SR-5: the queued job's black (normalised), carried like Job::blackLevel
 		int aheadCodeMaximum = static_cast<int>(Vpv::AnalysisDomain::kAxisMax);   // W21-2: the queued tiles' declared code range (their spectra's step law)
 		AheadState ahead;
 		uint64_t aheadSeenEpoch = 0;

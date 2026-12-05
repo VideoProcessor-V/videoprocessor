@@ -487,15 +487,11 @@ if (tile < int(tiles) && g.y < ts) {
 		const bool fixes = LatchFixes();
 		const int tileSize = TileFor(h);
 		if (w < 2 * tileSize || h < tileSize) return;
-		// The tiles: 4 x 2 on the 16-px grid inside the picture (as the GPU monitor).
-		const int tilesX = 4, tilesY = 2;
-		auto tileOrigin = [&](int i, int& x0, int& y0) {
-			const int tx = i % tilesX, ty = i / tilesX;
-			x0 = (left + (w - tileSize) * (2 * tx + 1) / (2 * tilesX)) & ~15;
-			y0 = (top + (h - tileSize) * (2 * ty + 1) / (2 * tilesY)) & ~15;
-			x0 = (std::max)(left, (std::min)(x0, right - tileSize));
-			y0 = (std::max)(top, (std::min)(y0, bottom - tileSize));
-		};
+		// The tiles: the base 4 x 2 grid on the 16-px grid inside the picture, placed by the same SourceResolution::PlaceTiles
+		// the frame path uses (SR-5: one placement formula; the dense rows are a frame-path refinement, so not asked for here).
+		const std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(left, top, w, h, tileSize, false);
+		if (places.empty()) return;   // the same "picture too small" judgement as the frame path
+		const int tileCount = static_cast<int>(places.size());
 		// O#5 M2: query shared U7 scene (cut) and shared P4 stats (BlankOf + mean) first;
 		// fall back visibly to the local check only when a shared product is unavailable.
 		SharedSceneInput sharedScene;
@@ -530,10 +526,9 @@ if (tile < int(tiles) && g.y < ts) {
 			// The sparse grid: 32 x 32 samples per tile whatever its size.
 			const int step = (std::max)(4, tileSize / 32);
 			const int half = tileSize / 2;
-			for (int i = 0; i < tilesX * tilesY; ++i)
+			for (int i = 0; i < tileCount; ++i)
 			{
-				int x0, y0;
-				tileOrigin(i, x0, y0);
+				const int x0 = places[static_cast<size_t>(i)].x0, y0 = places[static_cast<size_t>(i)].y0;
 				double ts = 0.0, ts2 = 0.0, q[4] = {};
 				double samples = 0.0;
 				for (int y = 0; y < tileSize; y += step)
@@ -696,14 +691,14 @@ if (tile < int(tiles) && g.y < ts) {
 				// SR-2: queue whenever there is something to analyse; a queued, not yet taken job is replaced (same or superseded event).
 				ahead.targetSequence = sequence;
 				++aheadJobGeneration;
-				aheadTileCount = tilesX * tilesY;
+				aheadTileCount = tileCount;
 				aheadTileSize = tileSize;
 				aheadCodeMaximum = static_cast<int>(codeMaximum);
+				aheadBlackLevel = blackLevelSeen;   // SR-5: the source's own black (0 full range), as SubmitTiles carries it in the job
 				aheadTiles.resize(static_cast<size_t>(aheadTileCount) * tileSize * tileSize);
 				for (int i = 0; i < aheadTileCount; ++i)
 				{
-					int x0, y0;
-					tileOrigin(i, x0, y0);
+					const int x0 = places[static_cast<size_t>(i)].x0, y0 = places[static_cast<size_t>(i)].y0;
 					float* t = &aheadTiles[static_cast<size_t>(i) * tileSize * tileSize];
 					for (int y = 0; y < tileSize; ++y)
 						for (int x = 0; x < tileSize; ++x) t[y * tileSize + x] = static_cast<float>(luma(x0 + x, y0 + y)) / static_cast<float>(codeMaximum);   // float division as before (1023.0f)
@@ -720,6 +715,7 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			std::vector<float> tiles;
 			int count = 0, size = kTile, codeMaximum = static_cast<int>(Vpv::AnalysisDomain::kAxisMax);
+			double blackLevel = 64.0 / 1023.0;
 			uint64_t takenGeneration = 0;
 			{
 				std::unique_lock<std::mutex> lock(aheadMutex);
@@ -729,6 +725,7 @@ if (tile < int(tiles) && g.y < ts) {
 				count = aheadTileCount;
 				size = aheadTileSize;
 				codeMaximum = aheadCodeMaximum;
+				blackLevel = aheadBlackLevel;
 				takenGeneration = aheadJobGeneration;
 				aheadHaveJob = false;   // taken: a new job may be queued while this one is analysed
 				aheadBusy = true;
@@ -740,8 +737,7 @@ if (tile < int(tiles) && g.y < ts) {
 				SourceResolution::Analyse(&tiles[static_cast<size_t>(i) * size * size], size, size, spectra[static_cast<size_t>(i)], codeMaximum);
 			SourceResolution::Thresholds thresholds;
 			thresholds.codeMaximum = codeMaximum;
-			// Limited-range black for the queued tiles' depth: 16 << (bits - 8) / codeMaximum (matches SubmitTiles; 64/1023 at 10-bit, 256/4095 at 12-bit).
-			thresholds.blackLevel = 16.0 * (static_cast<double>(codeMaximum) + 1.0) / 256.0 / static_cast<double>((std::max)(1, codeMaximum));
+			thresholds.blackLevel = blackLevel;   // carried with the job (SR-5): 0 for full range, 16 << (bits - 8) / codeMaximum for limited
 			thresholds.latchFixes = LatchFixes();
 			thresholds.codingUnavailable = true;   // the look-ahead reads the ratio only: no P16 acquire, coding neutral, no distribution
 			aheadRan.store(true, std::memory_order_release);
