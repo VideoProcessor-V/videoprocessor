@@ -233,6 +233,7 @@
   "parked_files": [
     "src/VP-V/modules/motion/estimation/fast_objects/README.md",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+    "src/VP-V/modules/motion/estimation/fast_objects/FastObjectSettings.h",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTrajectory.h",
