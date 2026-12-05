@@ -313,6 +313,14 @@ namespace GrainModel
 	// debanded and the residual passes; the pixel's own low band gets back the residual
 	// averaged along the contour (structure tensor of the low band per block, bilinear
 	// between block centres), weighted by coherence and consistency. Values in codes.
+	// Halo stop (P-REPAIR BTB/WTW, VpDebander split_foot): the low band read at a point
+	// reaches 2 LowRadius(kSplitSigma x scale) + 3 full px (the half-resolution taps each
+	// side, the 2x2 box, the bilinear read back at p / 2, the read at a fractional tap). The
+	// foot of a point is the largest |low - its own low| at the four Chebyshev corners of that
+	// reach (clamped to the plane); above 1.5 thr (the !SPLIT BBAND tap bound) it spans a
+	// step. A pixel whose own foot spans a step is not debanded; a ring tap pair is used only
+	// when both its taps' feet stay within the bound (the weighted mean of the kept pairs).
+	// Wherever every foot is within the bound the output is the unstopped split's.
 	inline Image DebandSplit(const Image& img, double thr, double radius, double scale = 1.0, Image* gateOut = nullptr)
 	{
 		const Image low = Low(img, GrainPreserve::kSplitSigma * scale);
@@ -341,6 +349,20 @@ namespace GrainModel
 			}
 		const double tensorPx = 2.0 * tb, step = GrainPreserve::kSplitAlongStep * scale;
 		if (gateOut) *gateOut = Image(img.w, img.h);
+		const double reach = 2.0 * GrainPreserve::LowRadius(GrainPreserve::kSplitSigma * scale) + 3.0, bound = 1.5 * thr;
+		const double hiX = img.w - 0.5, hiY = img.h - 0.5;
+		auto clampTo = [](double v, double lo, double hi) { return (std::max)(lo, (std::min)(hi, v)); };
+		auto foot = [&](double sx, double sy, double ref) {
+			const double cx = clampTo(sx, 0.5, hiX), cy = clampTo(sy, 0.5, hiY);
+			double worst = 0.0;
+			for (double dy : { -reach, reach })
+				for (double dx : { -reach, reach })
+				{
+					const double qx = clampTo(cx + dx, 0.5, hiX), qy = clampTo(cy + dy, 0.5, hiY);
+					worst = (std::max)(worst, std::fabs(Bilinear(low, qx * 0.5, qy * 0.5) - ref));
+				}
+			return worst;
+		};
 		Image out(img.w, img.h);
 		for (int y = 0; y < img.h; ++y)
 			for (int x = 0; x < img.w; ++x)
@@ -355,8 +377,12 @@ namespace GrainModel
 				const double ox = std::cos(r2 * 6.2831853) * d, oy = std::sin(r2 * 6.2831853) * d;
 				const double c = img.at(x, y);
 				const double lowc = Bilinear(low, px * 0.5, py * 0.5);
-				const double avg = 0.25 * (Bilinear(low, (px + ox) * 0.5, (py + oy) * 0.5) + Bilinear(low, (px - ox) * 0.5, (py - oy) * 0.5) +
-					Bilinear(low, (px - oy) * 0.5, (py + ox) * 0.5) + Bilinear(low, (px + oy) * 0.5, (py - ox) * 0.5));
+				const double s1 = Bilinear(low, (px + ox) * 0.5, (py + oy) * 0.5), s2 = Bilinear(low, (px - ox) * 0.5, (py - oy) * 0.5);
+				const double s3 = Bilinear(low, (px - oy) * 0.5, (py + ox) * 0.5), s4 = Bilinear(low, (px + oy) * 0.5, (py - ox) * 0.5);
+				const bool open = foot(px, py, lowc) <= bound;
+				const bool keepO = open && (std::max)(foot(px + ox, py + oy, s1), foot(px - ox, py - oy, s2)) <= bound;
+				const bool keepQ = open && (std::max)(foot(px - oy, py + ox, s3), foot(px + oy, py - ox, s4)) <= bound;
+				const double wo = keepO ? 1.0 : 0.0, wq = keepQ ? 1.0 : 0.0, wsum = wo + wq;
 				const double a = Bilinear(jxx, px / tensorPx, py / tensorPx), b = Bilinear(jxy, px / tensorPx, py / tensorPx),
 					e = Bilinear(jyy, px / tensorPx, py / tensorPx);
 				const double jd = a - e;
@@ -375,7 +401,8 @@ namespace GrainModel
 				const double gate = Smoothstep(GrainPreserve::kSplitCoherenceLo, GrainPreserve::kSplitCoherenceHi, coh) *
 					Smoothstep(GrainPreserve::kSplitConsistencyLo, GrainPreserve::kSplitConsistencyHi, rho);
 				const double base = lowc + ra * gate;
-				const double w = 1.0 - Smoothstep(0.6 * thr, thr, std::fabs(base - avg));
+				const double avg = wsum > 0.0 ? (wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum : base;
+				const double w = wsum > 0.0 ? 1.0 - Smoothstep(0.6 * thr, thr, std::fabs(base - avg)) : 0.0;
 				out.at(x, y) = c + w * (avg - base);
 				if (gateOut) gateOut->at(x, y) = gate;
 			}
