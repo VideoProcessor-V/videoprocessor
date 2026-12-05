@@ -53,6 +53,7 @@ namespace PipelineSlots
 		// Appended (ids are append-only: StageAfter keys use uint8(slot id)); their pipeline position is `order`.
 		ColourDmPre, ColourDmCurve, ColourDmTrims,
 		ScalingShared,
+		RepairTemporalDetail,   // FP4: the temporal-detail read path (order 75, before deband); the picture pass is not connected
 		Count
 	};
 
@@ -107,6 +108,7 @@ namespace PipelineSlots
 		{ Id::ColourDmCurve, "colour.dm_curve", Side::Processing, 172, HookPoint::Libplacebo, Status::Built, Origin::Vp },
 		{ Id::ColourDmTrims, "colour.dm_trims", Side::Output, 205, HookPoint::PreOutput, Status::Built, Origin::Vp },
 		{ Id::ScalingShared, "scaling.shared", Side::Input, 125, HookPoint::Host, Status::Placeholder, Origin::Vp },
+		{ Id::RepairTemporalDetail, "repair.temporal_detail", Side::Input, 75, HookPoint::Prepass, Status::Partial, Origin::Vp },
 		} };
 		return kSlots;
 	}

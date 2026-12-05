@@ -362,6 +362,7 @@
       "summary": "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.",
       "slots": [
         "repair.encoding",
+        "repair.temporal_detail",
         "repair.deband",
         "repair.texture_restore"
       ],

@@ -2,8 +2,8 @@
   "schema": "vp-module-manifest/1",
   "slot": "repair.temporal_detail",
   "unit": "repair",
-  "order": 90,
-  "status": "draft",
+  "order": 75,
+  "status": "partial",
   "successor_of": "repair.texture_restore",
   "code_location": "migrated",
   "live_files": [
@@ -26,7 +26,10 @@
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h",
-    "src/VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h"
+    "src/VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h",
+    "src/VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h",
+    "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.h",
+    "src/VP-V/modules/repair/temporal_detail/host/TdHostConnection.cpp"
   ],
   "forwarding_headers": [],
   "components": {
@@ -64,12 +67,10 @@
       "temporal_detail_strength"
     ],
     "upstream_modules": [
-      "repair.encoding",
-      "repair.deband",
-      "repair.grain_split",
+      "input.source_analysis",
       "motion.estimation"
     ]
   },
-  "fallback_when_missing": "Draft: not wired; when wired, failure renders without it and is counted in the status.",
+  "fallback_when_missing": "Read path wired in shadow (FP4); the picture pass is not connected. Off or Original: nothing runs. A missing shared product shows its named stand-in.",
   "fallback_entry": "Temporal detail: inactive (<reason>)"
 }
