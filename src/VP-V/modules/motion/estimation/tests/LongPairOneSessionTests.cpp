@@ -466,6 +466,23 @@ namespace VideoProcessorTest
 					const std::vector<long long> order = trace.Order();
 					Assert::IsTrue(std::find(order.begin(), order.end(), LongPairOneSession::kLongMark + 1) == order.end(),
 						L"the long pair never reached the session after the stop");
+					// The latch the deleted test pinned: a long pair submitted AFTER the stop (the producer is recovering, not running) is
+					// declined at once, visibly, with its own reason, and never runs.
+					// Old behaviour that fails it: a stopped producer that queued it would hang the service (WaitTake times out) or run it.
+					const VpLongPair::HintField later = LongPairOneSession::ConstHint(w, h, 2.0f, 0.0f);
+					const uint64_t second = svc.SubmitLongPair(a.data(), b.data(), w, h, &later);
+					Assert::IsTrue(second > 0);
+					VpLongPair::Result r2;
+					Assert::IsTrue(LongPairOneSession::WaitTake(svc, second, r2), L"the pair after the stop is answered (no hang)");
+					Assert::IsTrue(r2.ok && r2.path == VpLongPair::Path::SeededSearch, L"declined after the stop: the visible seeded search");
+					Assert::IsFalse(r2.why.reason.empty(), L"the decline after the stop names its reason");
+					Assert::IsTrue(svc.CurrentDecision().engaged, L"still visible");
+					Assert::IsTrue(svc.StatusLine().find(r2.why.reason) != std::string::npos, L"the status line carries that reason");
+					Assert::AreEqual(2ull, producer->GetStats().longPairsDeclined, L"both long pairs declined");
+					Assert::AreEqual(0ull, producer->GetStats().longPairs, L"neither ran");
+					const std::vector<long long> after = trace.Order();
+					Assert::IsTrue(std::find(after.begin(), after.end(), LongPairOneSession::kLongMark + 2) == after.end(),
+						L"the pair after the stop never reached the session");
 				}
 				else
 				{
