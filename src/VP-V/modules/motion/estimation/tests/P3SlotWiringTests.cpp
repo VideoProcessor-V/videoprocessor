@@ -494,5 +494,73 @@ namespace P3SlotWiringTest
 			}
 			Assert::AreEqual(0, demand.P3Raises(host), L"engine teardown withdraws the raise (no lane kept up for a dead engine)");
 		}
+
+		// R8-M5 (integrator 2026-12-05): the slot's "matcher runs" fact is VpMotion::LaneAhead::MatcherRunsForSlot (VectorEngineLaneAhead.h),
+		// = present && engaged && !(lowLatency && queueAheadCapacity == 0) && !original; pairsExpected never changes it. The old derivation
+		// read vectorDemand.estimate, which is FALSE whenever optical-flow pairs are expected, so with the key on nothing registered.
+		// Fails on the old derivation: pairsExpected = true gave "not running". Fed into UpdateLaneAhead, it registers the slot job.
+		TEST_METHOD(MatcherRunsForSlotIsTrueWhenPairsAreExpectedAndTheDejudderIsEngaged)
+		{
+			using VpMotion::LaneAhead::MatcherRunsForSlot;
+			constexpr int kGamesCapacity = 1;      // games: low latency with one frame queued ahead
+			constexpr int kStandardCapacity = 4;   // any capacity > 0 (the standard queue)
+			const bool withPairs = MatcherRunsForSlot(true, true, true, false, kStandardCapacity, false);
+			const bool withoutPairs = MatcherRunsForSlot(true, true, false, false, kStandardCapacity, false);
+			Assert::IsTrue(withPairs, L"pairs expected + de-judder engaged: the matcher runs (old derivation: false)");
+			Assert::AreEqual(withPairs, withoutPairs, L"pairsExpected never changes the answer");
+			Assert::IsTrue(MatcherRunsForSlot(true, true, true, true, kGamesCapacity, false), L"games (low latency, capacity 1): runs");
+			Assert::IsTrue(MatcherRunsForSlot(true, true, false, true, kGamesCapacity, false), L"games without pairs: the same");
+
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			PublishQueue(board);
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+			Input facts = OnFacts();
+			facts.matcherActive = withPairs;   // the production fact, not an injected true
+			Seam::Update(engine, facts, kRenderFrame, false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"key on + pairs expected + de-judder engaged: registered");
+			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
+		}
+
+		// Negative controls of R8-M5: the de-judder policy off (not engaged / acquiring), no de-judder matcher, competitive latency
+		// (low latency with no queue ahead) and the Original pathway give "not running"; fed into UpdateLaneAhead nothing registers.
+		TEST_METHOD(MatcherRunsForSlotIsFalseWhenTheDejudderPolicyIsOffOrCompetitive)
+		{
+			using VpMotion::LaneAhead::MatcherRunsForSlot;
+			constexpr int kCompetitiveCapacity = 0;   // competitive: nothing queued ahead
+			constexpr int kStandardCapacity = 4;
+			const bool policyOff = MatcherRunsForSlot(true, false, true, false, kStandardCapacity, false);
+			const bool competitive = MatcherRunsForSlot(true, true, true, true, kCompetitiveCapacity, false);
+			Assert::IsFalse(policyOff, L"de-judder policy off: not running");
+			Assert::IsFalse(MatcherRunsForSlot(true, false, false, false, kStandardCapacity, false), L"policy off without pairs: the same");
+			Assert::IsFalse(MatcherRunsForSlot(false, true, true, false, kStandardCapacity, false), L"no de-judder matcher: not running");
+			Assert::IsFalse(competitive, L"competitive (low latency, capacity 0): not running");
+			Assert::IsFalse(MatcherRunsForSlot(true, true, false, true, kCompetitiveCapacity, false), L"competitive without pairs: the same");
+			Assert::IsFalse(MatcherRunsForSlot(true, true, true, false, kStandardCapacity, true), L"Original pathway: not running");
+			Assert::IsTrue(MatcherRunsForSlot(true, true, true, false, kCompetitiveCapacity, false),
+				L"capacity 0 without low latency is not competitive (the control is live)");
+
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			PublishQueue(board);
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+			Input facts = OnFacts();
+			facts.matcherActive = policyOff;
+			Seam::Update(engine, facts, kRenderFrame, false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"policy off: not registered");
+			facts.matcherActive = competitive;
+			facts.competitive = true;
+			Seam::Update(engine, facts, kRenderFrame + 1, false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"competitive: not registered");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+		}
 	};
 }
