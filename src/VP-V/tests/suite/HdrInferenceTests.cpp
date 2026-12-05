@@ -754,6 +754,69 @@ namespace Tests
 			Assert::AreEqual(0u, pq.shots, L"no shot of the 10,000-nit grade counts as SDR evidence");
 		}
 
+		// LS-IN-SRM HI-4, owner ruling R2 (ls-inmo-owner-rulings-spec.md). Tier: CPU. The boundary case: a PQ grade whose diffuse
+		// picture sits at BT.2408 reference white (203 nits, PqCode(203) ~ 573 limited) with exactly 1% of the grid at the PQ ceiling
+		// (10,000 nits = code 940), against its negative control: the same scene as SDR in a BT.2020 container (SDR white = code 940)
+		// with the SAME highlight positions and fraction. Bars: 1% = 144 of the 160 x 90 grid, five times the 0.2% highFraction
+		// (so the ceiling share alone is evidence on the base); every shot 1000 ms at 20 Hz (twice shotEvidenceMs), cut on its
+		// first picture, 20 shots. Old behaviour that fails it: the veto judges only the highlight share / p99.9, which is the same
+		// code 940 in both grids, so the PQ grade arms and flips to VetoedSdr. The SDR control must still end VetoedSdr.
+		TEST_METHOD(TenThousandNitBoundaryDiffuseAtReferenceWhiteWithOnePercentAtTheCeiling)
+		{
+			const size_t samples = static_cast<size_t>(COLUMNS) * ROWS;
+			const size_t highlights = samples / 100;   // exactly 1%
+			auto grid = [&](uint32_t seed, bool sdr) {
+				const auto linear = SceneLinear(seed, 1.0, 0.0);   // the scene without its own highlights
+				std::vector<uint16_t> g(samples);
+				for (size_t i = 0; i < samples; ++i)
+				{
+					const double l = std::min(linear[i], 1.0);
+					g[i] = sdr ? SdrCode(l) : PqCode(l * 203.0);   // PQ: linear 1 = BT.2408 diffuse white, 203 nits
+				}
+				// The same highlight positions in both grids (a stride coprime with the grid size: distinct positions).
+				for (size_t k = 0; k < highlights; ++k)
+					g[(k * 7919u + seed) % samples] = sdr ? SdrCode(1.0) : PqCode(10000.0);
+				return g;
+			};
+			auto run = [&](bool sdr, int& evidence) {
+				uint64_t now = 0;
+				HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
+				bool armed = false;
+				evidence = 0;
+				for (uint32_t seed = 1; seed <= 20; ++seed)
+				{
+					const HdrVetoFrameStats stats = Measure(grid(seed, sdr));
+					evidence += stats.sdrEvidence ? 1 : 0;
+					for (uint64_t t = 0; t < 1000; t += 50)
+					{
+						HdrPictureObservation picture;
+						picture.measured = stats.measured;
+						picture.activePicture = stats.activePicture;
+						picture.sdrEvidence = stats.sdrEvidence;
+						picture.cut = t == 0;
+						picture.fractionAt880 = stats.fractionAtHigh;
+						picture.p999 = stats.p999;
+						tracker.OnPicture(picture, now);
+						now += 50;
+						armed = armed || tracker.VetoArmed() || tracker.State() == HdrInferenceState::VetoedSdr;
+					}
+				}
+				return std::make_pair(armed, tracker.State());
+			};
+			Assert::AreEqual(940, static_cast<int>(PqCode(10000.0)), L"fixture: the PQ ceiling is code 940");
+			Assert::AreEqual(940, static_cast<int>(SdrCode(1.0)), L"fixture: SDR nominal white is code 940");
+			int sdrEvidence = 0, pqEvidence = 0;
+			const auto sdr = run(true, sdrEvidence);
+			const auto pq = run(false, pqEvidence);
+			char line[200];
+			snprintf(line, sizeof(line), "boundary: SDR %d/20 evidence scenes, state %s; PQ 203-nit diffuse + 1%% at 10000: %d/20, state %s\n",
+				sdrEvidence, ToString(sdr.second), pqEvidence, ToString(pq.second));
+			Logger::WriteMessage(line);
+			Assert::IsTrue(sdr.second == HdrInferenceState::VetoedSdr, L"control: SDR in BT.2020 with the same 1% highlights still vetoes");
+			Assert::IsFalse(pq.first, L"a 203-nit diffuse PQ grade with 1% at the 10,000-nit ceiling never arms the veto");
+			Assert::IsTrue(pq.second == HdrInferenceState::InferredPq, L"the PQ grade stays PQ");
+		}
+
 		TEST_METHOD(VetoStatisticsThresholdsAndLetterboxCrop)
 		{
 			// 0.2% of the active area at 940 is evidence; 0.1% is not.
