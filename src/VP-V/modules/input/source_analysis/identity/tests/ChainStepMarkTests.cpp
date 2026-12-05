@@ -7,6 +7,10 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include "ChainEstimatorFixtures.h"
+#include "SidSynthSnapshot.h"
+
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainStepMark.h>
 
 #include <cmath>
@@ -229,12 +233,6 @@ namespace Tests
 			using namespace StepMarkFx;
 			ChainStepMark sm(Enabled());
 
-			// Simulated accumulator with pre-t0 credits at t = 1..9 s (total = 18.0 >= c1 = 15.0).
-			struct Entry { int64_t timeUs; double credit; };
-			std::vector<Entry> committed;
-			for (int s = 1; s <= 9; ++s)
-				committed.push_back({ s * 1000000, 2.0 });
-
 			const int64_t t0 = 10 * 1000000;
 			sm.OnAbrStep(t0, 0.25);
 
@@ -245,26 +243,105 @@ namespace Tests
 			Assert::AreEqual(t0, out.actionFromTimeUs);
 			Assert::AreEqual(size_t(1), out.bucket.size());
 			Assert::AreEqual(int64_t(11 * 1000000), out.bucket[0].timeUs);
+			Assert::AreEqual(3.5, out.bucket[0].creditX, L"the post-t0 record is kept as delivered");
+			// LS-IN-SIDT3 C7 / C8: the former "naive unvoided total" control and the test's own std::remove_if "void" were deleted (they
+			// summed and erased the test's own vector, so they could not fail on any production change). The void is applied by the
+			// estimator: ConfirmedMarkVoidsPreStepEvidenceInsideTheRealChainEstimator below drives ChainEstimator itself.
+		}
 
-			// In-test negative control (Rule 3): without backward voiding to t0, stale pre-step credit leaks past c1 (15.0)!
-			double naiveUnvoidedTotal = 0.0;
-			for (const auto& e : committed)
-				naiveUnvoidedTotal += e.credit;
-			for (const auto& b : out.bucket)
-				naiveUnvoidedTotal += b.creditX;
-			Assert::IsTrue(naiveUnvoidedTotal >= 15.0, L"negative control: without backward voiding, stale pre-step credit crosses c1");
+		// LS-IN-SIDT3 C8: the backward void of a confirmed mark is applied by ChainEstimator (evidence.VoidBefore(actionFromTimeUs) in the
+		// step-mark stage), not by the test. Fixture: SourceIdStageS2Tests::High1AbrStepUpConfirmedByChainAloneWhenClassicalSilentWithNegativeControl
+		// part (a), sample for sample (SidSynthSnapshot.h reproduces S2Fx::MakeSynthSnapshot): chain-alone 1920x1080-in-4K latch over two shots,
+		// a spurious mark that times out, then a real step to native 4K that the chain confirms (immediate release). Classical A is silent.
+		// Observable: the latest evaluation's MEASURED hypothesis of the H axis (StatusInput().last.axis[0].measuredN / measuredLlr: ChainEvidence's
+		// best hypothesis with the two-axis prior, read AFTER the step-mark stage of the same evaluation).
+		// Bar (derived from ChainEvidence.h accumulation, defaults read from EvidenceSettings, not fitted): one shot adds at most
+		// shotCapFraction x c1 to a hypothesis and the pair prior adds at most agreementBonus, so evidence that starts at t0 (one shot here) can
+		// carry the 1920 hypothesis to at most ceiling = shotCapFraction x c1 + agreementBonus (0.5 x 14.87 + 2 = 9.44 nats). Before the step the
+		// 1920 hypothesis latched chain-alone, which needs >= c1 over two capped shots, so without the void it stays above the ceiling (the OFF twin).
+		// Fails if: the estimator stops calling evidence.VoidBefore on a confirmed mark (the ON run then keeps the OFF twin's evidence), or
+		// VoidBefore keeps closed shots / the open shot older than t0.
+		TEST_METHOD(ConfirmedMarkVoidsPreStepEvidenceInsideTheRealChainEstimator)
+		{
+			namespace C = SourceIdentity::Chain;
+			namespace Syn = SidSynth;
+			struct RunOut
+			{
+				int latchAfterStep = -1;
+				int measuredN = 0;
+				double measuredLlr = 0.0;
+				double c1 = 0.0;
+				C::EstimatorCounters counters;
+			};
+			auto run = [](bool enableStepMark) {
+				RunOut out;
+				ChainFx::ManualClock clk;
+				C::EstimatorSettings cfg;
+				cfg.safetyRules = true;
+				cfg.jointLatch.enabled = true;
+				cfg.stepMark.enabled = enableStepMark;
+				cfg.conventionDrivenProposals = true;
+				C::ChainEstimator est(cfg, clk.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::On);
+				est.SetClassicalFresh(false, 1.0, 1.0, false);
+				uint64_t seq = 10;
+				int s = 0;
+				for (int shot = 0; shot < 2; ++shot)
+				{
+					for (int k = 0; k < 5; ++k, ++s, ++seq)
+					{
+						clk.Set(static_cast<double>(s) * 1500.0);
+						const C::LineSnapshot up = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+							static_cast<int64_t>(s) * 1000000, 8001u + seq, k == 0);
+						Assert::IsTrue(est.SubmitLines(up));
+					}
+				}
+				Assert::AreEqual(1920, est.StatusInput().latchNx, L"fixture: latched 1920x1080 chain-alone (S2 High1 (a))");
+				const int64_t tSpuriousUs = static_cast<int64_t>(s) * 1000000;
+				est.NoteAbrStepEvent(tSpuriousUs, +0.25, seq);
+				for (int k = 0; k < 2; ++k, ++s, ++seq)
+				{
+					clk.Set(static_cast<double>(s) * 1500.0);
+					const C::LineSnapshot staticUp = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 8101u + seq, false);
+					Assert::IsTrue(est.SubmitLines(staticUp));
+				}
+				const int64_t tStepUs = static_cast<int64_t>(s) * 1000000;
+				est.SetClassicalFresh(false, 1.0, 1.0, false);
+				est.NoteAbrStepEvent(tStepUs, +0.50, seq);
+				for (int k = 0; k < 2; ++k, ++s, ++seq)
+				{
+					clk.Set(static_cast<double>(s) * 1500.0);
+					const C::LineSnapshot nat = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, Syn::kUhdW, Syn::kUhdH, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 8201u + seq, false);
+					Assert::IsTrue(est.SubmitLines(nat));
+				}
+				const C::ChainStatusInput st = est.StatusInput();
+				Assert::IsTrue(st.haveEval, L"fixture: the last evaluation is reported");
+				out.latchAfterStep = st.latchNx;
+				out.measuredN = st.last.axis[0].measuredN;
+				out.measuredLlr = st.last.axis[0].measuredLlr;
+				out.c1 = st.last.c1;
+				out.counters = est.GetCounters();
+				return out;
+			};
 
-			// Apply backward void to t0: remove all entries < actionFromTimeUs, keep only post-t0 bucket.
-			committed.erase(
-				std::remove_if(committed.begin(), committed.end(), [&](const Entry& e) { return e.timeUs < out.actionFromTimeUs; }),
-				committed.end());
-			for (const auto& b : out.bucket)
-				committed.push_back({ b.timeUs, b.creditX });
+			const C::EvidenceSettings ev;
+			const RunOut on = run(true);
+			const double ceiling = ev.shotCapFraction * on.c1 + ev.agreementBonus;
+			Assert::IsTrue(on.c1 > 0.0, L"fixture: c1 reported");
+			Assert::IsTrue(on.counters.stepMark.confirmedByChain >= 1, L"fixture: the step to native was confirmed by the chain");
+			Assert::AreEqual(0, on.latchAfterStep, L"fixture: the confirmed step-up released the latch (S2 High1 (a))");
+			Assert::IsFalse(on.measuredN == 1920 && on.measuredLlr > ceiling,
+				L"after the confirmed mark no pre-step 1920 evidence is left: the measured 1920 hypothesis carries at most one post-t0 shot");
 
-			Assert::AreEqual(size_t(1), committed.size());
-			Assert::AreEqual(int64_t(11 * 1000000), committed[0].timeUs);
-			Assert::AreEqual(3.5, committed[0].credit);
-			Assert::IsTrue(committed[0].credit < 15.0, L"post-step credit alone does not inherit stale pre-step c1");
+			// Negative control (the estimator without the step mark = the evidence a non-voiding estimator keeps): the same stream leaves the
+			// pre-step 1920 hypothesis as the measured best, above the one-shot ceiling.
+			const RunOut off = run(false);
+			Assert::AreEqual(uint64_t(0), off.counters.stepMark.confirmedByChain, L"control: no mark, nothing confirmed");
+			Assert::AreEqual(1920, off.measuredN, L"control: without the void the stale 1920 hypothesis is still the measured best");
+			Assert::IsTrue(off.measuredLlr > ceiling, L"control: without the void the stale 1920 evidence exceeds what one post-t0 shot can earn");
 		}
 
 		TEST_METHOD(ConfirmedStepToLargerTruthReleasesImmediatelyByClassicalOrChain)
