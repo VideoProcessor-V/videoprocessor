@@ -3,6 +3,7 @@
 #include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/CodedLumaSampler.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainWindowPolicy.h>
@@ -154,6 +155,7 @@ namespace SourceResolutionMonitor
 		bool nativeReadbackFailed = false;   // W23-NEON-M5: D3D11 staging creation failed -> blocking libplacebo readback
 		unsigned long long aheadReWalkFrames = 0;   // queued frames walked again in the current look-ahead era (after a reset)
 		std::string aheadReWalkCause;               // why that era began (the discontinuity cause or "frame-bound mode changed")
+		unsigned long long postedDropped = 0;       // PostDiscontinuity causes dropped by the queue bound (no frame ran to apply them); shown by Describe
 	};
 
 	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
@@ -341,7 +343,8 @@ namespace SourceResolutionMonitor
 		// Tests: one analysed result as the worker would publish it (frame-bound: held for `sequence`;
 		// off: published at once), and the frame is no longer in flight.
 		void InjectResultForTest(const Snapshot& result, uint64_t sequence);
-		static constexpr size_t kHeldCap = 16;
+		// SR-7: the ring holds the frame-bound lead at every accepted source rate (FrameQuiet::MaxLeadFrames, from CaptureRateBounds).
+		static constexpr size_t kHeldCap = FrameQuiet::MaxLeadFrames();
 		static constexpr size_t kJobQueueCap = 4;
 		// The worker's lag behind the renderer in FRAMES, derived from the queue depth: a frame waits behind up to kJobQueueCap queued
 		// jobs, is analysed as one more, and the memo releases a frame at the Begin after keepFrames (+1). Used as the keepFrames of
@@ -855,6 +858,7 @@ namespace SourceResolutionMonitor
 		std::mutex postMutex;                               // leaf lock: postedCauses (PostDiscontinuity)
 		std::vector<std::string> postedCauses;
 		std::atomic<bool> postedAny{ false };
+		std::atomic<unsigned long long> postedDropped{ 0 };   // causes dropped by the queue bound (shown by Describe, never silent)
 		void ApplyPostedDiscontinuities();                  // render thread, at a frame boundary
 		std::string pendingCauseText, renderCauseText;
 		bool haveRenderCause = false;

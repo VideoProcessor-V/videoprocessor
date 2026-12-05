@@ -831,7 +831,12 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::PostDiscontinuity(const char* cause)
 	{
 		std::lock_guard<std::mutex> lock(postMutex);
-		if (postedCauses.size() >= 64) postedCauses.erase(postedCauses.begin());   // bounded while no frame runs; each cause is one era change, the newest are kept
+		// Bounded while no frame runs. Each cause is one era change, so the newest are kept; a dropped one is counted and shown.
+		if (postedCauses.size() >= 64)
+		{
+			postedCauses.erase(postedCauses.begin());
+			postedDropped.fetch_add(1, std::memory_order_relaxed);
+		}
 		postedCauses.emplace_back(cause ? cause : "discontinuity");
 		postedAny.store(true, std::memory_order_release);
 	}
@@ -929,6 +934,7 @@ if (tile < int(tiles) && g.y < ts) {
 			plain.waitMissDropOrBacklog = waitMissDropOrBacklogCount.load(std::memory_order_relaxed);
 			plain.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 			plain.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+			plain.postedDropped = postedDropped.load(std::memory_order_relaxed);
 			plain.aheadReWalkCause = ReWalkCauseText();
 			return plain;
 		}
@@ -963,6 +969,7 @@ if (tile < int(tiles) && g.y < ts) {
 		out.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 		out.clockStepsBack = clockStepsBack.load(std::memory_order_relaxed);
 		out.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+		out.postedDropped = postedDropped.load(std::memory_order_relaxed);
 		out.aheadReWalkCause = ReWalkCauseText();
 		return out;
 	}
@@ -3796,6 +3803,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (s.codingWithoutMemo || s.codingWithoutMemoFrames > 0)   // P16's no-store fallback: shown, never silent
 			text += "; coding evidence measured by its owner without a memo (no renderer store; " + std::to_string(s.codingWithoutMemoFrames) + " frame(s))";
 		if (s.aheadCodingNeutral) text += "; look-ahead reads the ratio only (coding evidence not measured there)";
+		if (s.postedDropped > 0)   // capture-thread discontinuities lost to the queue bound: shown, never silent
+			text += "; posted discontinuities dropped: " + std::to_string(s.postedDropped);
 		if (s.aheadReWalkFrames > 0)   // the queued frames walked again after a reset: shown, never log-only
 			text += "; look-ahead re-walk after reset: " + std::to_string(s.aheadReWalkFrames) + " frames, last cause " + s.aheadReWalkCause;
 		return text;
