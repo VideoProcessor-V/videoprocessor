@@ -289,6 +289,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		// GF-P4 S4: the settled-off branch (de-judder off, 60p / video rate, smooth motion, low latency, native RGB, Original): no estimate
 		// runs, so the matcher builds no pyramid of its own. Its row (synced only in RunDejudderEstimate) is released here, never left
 		// engaged. A transient NoEstimate (cadence repeat, the same frame) keeps the row as the last estimate set it.
+		// U7 demand-driven (owner 2026-12-05 10:18): the cut veto reads U7 whenever the vectors or the matcher read cuts: the producer or the
+		// estimate runs, synthesis wants it, or the de-judder policy reached its pair check (the matcher estimates, with or without
+		// optical flow and in games low latency). Competitive low latency / smooth motion / settled-off never reach it: nothing raised.
+		vectorEngine.SyncSceneDemand(this, !pipelineSlots.OriginalPathway() && (vectorDemand.producer || vectorDemand.estimate ||
+			vectorDemand.synthesisOnly || outcome == VpMotion::DecisionOutcome::PairCheck));
 		VpMotion::SyncPolicyMotionWarpRelease(outcome, [&](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 		if (outcome == VpMotion::DecisionOutcome::ReleaseBranch && dejudder)
 		{

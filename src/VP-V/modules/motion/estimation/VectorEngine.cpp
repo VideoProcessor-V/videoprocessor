@@ -539,9 +539,6 @@ namespace VpMotion
 		motionEngineFacts.decision = vectorDemand;
 		motionEngineFacts.frame = ++motionEngineFrame;
 		RefreshEngineStatus(*this, now);
-		// U7 demand-driven: the vectors run (producer / estimate / de-judder synthesis) -> the cut veto reads U7 (Original: withdrawn).
-		const bool vectorsRunning = vectorDemand.producer || vectorDemand.estimate || vectorDemand.synthesisOnly;
-		SyncSceneDemand(host_, vectorsRunning && host_ != nullptr && !Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host_));
 		if (!facts.vectorDemandSetting)
 		{
 			if (!vectorEngineLogged.empty())
