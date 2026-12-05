@@ -6,7 +6,7 @@
 // Not here yet: S3-T6 (refs/123 tier row: needs the 123 tier rows in code), S4-T6 (gap demotion: wiring) and the live GPU overload run.
 // SW-COREMISC item 7 (OWNER Q1, 2026-12-05): AdmissionTable.h's Admit / PlanAhead were removed, never delivered (no production caller),
 // together with their tests (the S3-T1.. / ahead-plan / TD-demand methods of AdmissionTableTests). The surviving parts are tested here:
-// CostMark (ClassOf in SchedulerS2Tests::P10ClassFollowsProof). Result / OptionalFillIds went with Admit (77b14d9e6).
+// CostMark (ClassOf in SchedulerS2Tests::P10ClassFollowsProof) and the surviving skeleton_admission catalog row. Result / OptionalFillIds went with Admit.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -53,6 +53,30 @@ namespace AdmissionOverloadTest
 			Assert::AreEqual(std::string("+"), std::string(CostMark(0.4, true)));
 			Assert::AreEqual(std::string("++"), std::string(CostMark(1.5, true)));
 			Assert::AreEqual(std::string("+++"), std::string(CostMark(2.5, true)));
+		}
+
+		// Ported from the deleted Admit tests (b2573ca0e dropped this coverage with them): the skeleton_admission catalog row itself
+		// survives (FallbackCatalog::SkeletonAdmission), so its engage / release, the Ctrl+I heading and the one-time notice sentence
+		// stay tested. The notes are the competitive / games downgrade lines the removed Admit produced (owner 2026-11-15, S3A-COMP).
+		TEST_METHOD(SkeletonAdmissionCatalogRowShowsTheConsumerDowngrade)
+		{
+			Assert::IsFalse(FallbackCatalog::SkeletonAdmission("").engaged, L"no downgrade: nothing to show");
+			Assert::AreEqual(std::string("skeleton_admission"), FallbackCatalog::SkeletonAdmission("").id);
+
+			const std::string games =
+				"games (queue 1): TD products 1 demanded by another consumer not made (optional fill; games runs none); the consumer runs without them";
+			const FallbackCatalog::Decision d = FallbackCatalog::SkeletonAdmission(games);
+			Assert::IsTrue(d.engaged, L"the consumer's downgrade is shown, never silent");
+			Assert::AreEqual(std::string("skeleton_admission"), d.id);
+			Assert::AreEqual(games, d.reason);
+
+			const std::string note = "competitive (latency 0): TD products 7 demanded by TD not made (no slot work); the consumer runs without them";
+			FallbackStatus::Registry reg;
+			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::SkeletonAdmission(note)));
+			Assert::AreEqual(std::string("Fallbacks engaged: skeleton_admission (") + note + ")", reg.Heading());
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence("skeleton_admission")).empty(), L"the one-time notice has its sentence");
+			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::SkeletonAdmission("")), L"release changes the heading");
+			Assert::IsTrue(reg.Empty(), L"released: the row leaves the heading");
 		}
 	};
 
