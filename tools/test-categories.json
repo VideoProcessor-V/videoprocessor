@@ -909,63 +909,63 @@
   {
    "kind": "method",
    "value": "CaptureLayerAuditTests::DisplayModeConstructorFollowsRefreshPolicy",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-RATE-01): asserts 144/240/15 Hz acceptance on untouched Bill DisplayMode.cpp (Bill-Reset 0); Vpv::DisplayModePolicy and ValidateDisplayModeRefreshRatePolicy (DisplayModeRateLog.cpp) are ParkedCode: tested in the CPU lane, not in the shipping build. upstreamPr=Bill DisplayMode.cpp; register=DIV-RATE-01."
   },
   {
    "kind": "method",
    "value": "CaptureLayerAuditTests::BitsPerPixelCoversEveryDeckLinkRgbPacking",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-CAP-07): asserts R10b/R10l/R12L bpp on untouched Bill VideoFrameEncoding.cpp (Bill-Reset 0); Vpv::FileEncoding::BitsPerPixel (VpvTwoPlaneEncoding.h) covers them in the CPU lane; that helper has no production caller (the FileEncoding namespace itself ships). upstreamPr=Bill VideoFrameEncoding.cpp; register=DIV-CAP-07."
   },
   {
    "kind": "method",
    "value": "FileFrameFormatterTests::NoopFormatterDeclaresTheFileContracts",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/FileFrameTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-CAP-08): asserts NV12/P010/P016 contracts on untouched Bill CNoopVideoFrameFormatter.cpp (Bill-Reset 0); VP-V CTwoPlane420VideoFrameFormatter (ships: LvrHostAccess.inl creates it) keeps its own tests in the CPU lane. upstreamPr=Bill CNoopVideoFrameFormatter.cpp; register=DIV-CAP-08."
   },
   {
    "kind": "method",
    "value": "DisplayRuleExpressionAuditTests::UnknownVariableIsConsistentAcrossNotEqualAndNegation",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts Kleene 3-valued negation on untouched Bill DisplayRuleExpression.h evaluator (Bill-Reset 0). upstreamPr=Bill DisplayRuleExpression.h; register=DIV-RULE-01."
   },
   {
    "kind": "method",
    "value": "DisplayRuleExpressionAuditTests::ExponentNumbersAreNotSplitAsRanges",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-RULE-01 / DR-P3-RANGE): asserts 1e-3 exponent parsing on untouched Bill DisplayRuleExpression.h (Bill-Reset 0). upstreamPr=Bill DisplayRuleExpression.h; register=DIV-RULE-01."
   },
   {
    "kind": "method",
    "value": "DisplayRuleExpressionAuditTests::SourceRateRoundsToTheNearestWholeRate",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts StateVariables::LookupVideoState rounding on untouched Bill StateVariables.cpp (Bill-Reset 0). upstreamPr=Bill StateVariables.cpp; register=DIV-RULE-01."
   },
   {
    "kind": "method",
    "value": "BugHunt20261017CaptureTests::DeckLinkRec601MapsActiveLinesToTheStandard",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/BugHunt20261017CaptureTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-CAP-04): asserts 2-arg Rec.601 Translate on untouched Bill BlackMagicDeckLinkTranslate.cpp (Bill-Reset 0); VP-V 3/4/5-arg Translate (DeckLinkTranslatePolicy.cpp) is ParkedCode: tested in the CPU lane, not in the shipping build. upstreamPr=Bill BlackMagicDeckLinkTranslate.cpp; register=DIV-CAP-04."
   },
   {
    "kind": "method",
    "value": "BugHunt2CaptureTests::TimingClockDiffKeepsSubMillisecondPrecision",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/BugHunt2CaptureTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0). upstreamPr=Bill TimingClock.cpp; register=DIV-TIM-02."
   },
   {
    "kind": "method",
    "value": "QueueTimingFixesTests::TimingClockDiffKeepsTheFraction",
-   "category": "UpstreamPrPending",
+   "category": "UpstreamPrExpectedRed",
    "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
    "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0). upstreamPr=Bill TimingClock.cpp; register=DIV-TIM-02."
   },
