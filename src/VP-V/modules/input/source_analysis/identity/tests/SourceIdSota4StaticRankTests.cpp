@@ -300,7 +300,11 @@ namespace Tests
 
 					Assert::IsTrue(multiV.valid && multiV.rankCliffDetected,
 						L"K >= 4 static grainy frames MUST expose 1080p->2160p rank cliff on V");
-					Assert::AreEqual(0.5, multiV.estimatedRatio, 0.125);
+					// LS-IN-SIDT2 B11: exact, as on H. The fixture is a 2x Lanczos3 upscale on BOTH axes (1080 -> 2160 is the same
+					// 2:1 ratio as 1920 -> 3840), so an 8-tap patch spans 8 / 2 = 4 latent samples: rank 4, ratio 4 / 8 = 0.5 exactly
+					// (estimatedRatio = effectiveRank / kStaticPatchTaps, both small integers). The old +/-0.125 also passed rank 3 or 5.
+					Assert::AreEqual(4, multiV.effectiveRank, L"2x vertical upscale over 8-tap patch must expose rank r == 4");
+					Assert::AreEqual(0.5, multiV.estimatedRatio, 0.0, L"estimatedRatio == 4 / 8 == 0.5 exactly");
 				}
 			}
 
@@ -346,11 +350,18 @@ namespace Tests
 				Assert::AreEqual(uint64_t(kFrames * 2), cnt.staticRankEvals);
 				Assert::AreEqual(uint64_t(0), cnt.staticRankMotionAbstains,
 					L"static 2-D video sequence fed through ChainEstimator::Deliver MUST NOT suffer false motion rejections from line-sampler jitter");
-				Assert::IsTrue(cnt.staticRankCliffsDetected >= 2u,
-					L"ChainEstimator::Deliver must detect static rank cliff over K=4..6 static grainy 2-D frames");
+				// LS-IN-SIDT2 B11: exact count. Every frame is evaluated on both axes (staticRankEvals == 2 * kFrames above); the
+				// workspace warms up for the first minFrames - 1 frames (WarmingUp), then frames k = minFrames - 1 .. kFrames - 1 each
+				// detect the cliff on H and V (as the unit path above shows for every such k): 2 * (kFrames - minFrames + 1) = 2 * 3 = 6.
+				// The old `>= 2` also passed with one axis lost (3) or only the last frame detecting (2).
+				const int minFramesDef = C::StaticPatchRankSettings().minFrames;
+				Assert::AreEqual(4, minFramesDef, L"fixture: default minFrames (kStaticPatchMinFrames)");
+				Assert::AreEqual(uint64_t(2 * (kFrames - minFramesDef + 1)), cnt.staticRankCliffsDetected,
+					L"ChainEstimator::Deliver must detect static rank cliff on H and V for each of K=4..6 static grainy 2-D frames");
 				Assert::IsTrue(det.staticRankCliffDetected[0] && det.staticRankCliffDetected[1]);
-				Assert::AreEqual(0.5, det.staticRankEstimatedRatio[0], 0.125);
-				Assert::AreEqual(0.5, det.staticRankEstimatedRatio[1], 0.125);
+				// Exact: rank 4 of an 8-tap patch (2x on both axes), estimatedRatio = 4 / 8 = 0.5 with no rounding.
+				Assert::AreEqual(0.5, det.staticRankEstimatedRatio[0], 0.0);
+				Assert::AreEqual(0.5, det.staticRankEstimatedRatio[1], 0.0);
 				Assert::IsTrue((recFinal.measured[0].reasonBits & C::kReasonStaticRankCliff) != 0u);
 				Assert::IsTrue((recFinal.measured[1].reasonBits & C::kReasonStaticRankCliff) != 0u);
 				est.Stop();
