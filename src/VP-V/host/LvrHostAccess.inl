@@ -1572,6 +1572,22 @@ bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses
 	return true;
 }
 
+const void* VpvHostAccess::PrepareSceneLiveHost(const void* h) noexcept
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return nullptr;
+	try
+	{
+		s->frameAnalysis.Owner(s).Configure(false);
+	}
+	catch (...)
+	{
+		return nullptr;
+	}
+	return s;
+}
+
 void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
 {
 	VpvHostStore::DestroyImpl(h);
@@ -2686,7 +2702,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	static_cast<void>(timingTimestamp);
 	static_cast<void>(enabled);
 	sa.sceneDetectorSentinelArmed = true;
-	EnsureSceneSeamDemand(sa, h, s);
+	EnsureSceneSeamDemand(sa, s, s);   // the extension host key is the ImplState (NotifyLifecycle/NotifyFrame pass &s), not the Bill Impl h
 	const bool resyncFull = sa.sceneDetector12.ApplyResyncMask(
 		VpResync::TakeIfDriving(s->resync, s->resyncDrive, VpResync::Reader::SceneDetector),
 		sceneDetectorGeneration);

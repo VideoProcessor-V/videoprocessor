@@ -12,14 +12,18 @@
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/host/VpvAnalyzeScene.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/queue_timing/CallbackGate.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <new>
 #include <type_traits>
 
@@ -675,6 +679,174 @@ VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest(
 		if (!VpvHostAccess::ReadSceneTestHost(&host, *billSceneAnalyses, engaged))
 			return -1;
 		*u7UnknownFallbackEngaged = engaged ? 1 : 0;
+		return allTrue ? 1 : 0;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+namespace
+{
+	// P6-CUTLAW (live rig): hub query that forwards to one real SkeletonModule (the SigmaDeltaHookTests pattern).
+	struct LiveHubScope
+	{
+		static Vpv::Skeleton::SkeletonModule*& Target()
+		{
+			static Vpv::Skeleton::SkeletonModule* module = nullptr;
+			return module;
+		}
+		static void* Dispatch(const char* iid) { return Target() ? Target()->Query(iid) : nullptr; }
+		Vpv::Hub::QueryFn previous = nullptr;
+		explicit LiveHubScope(Vpv::Skeleton::SkeletonModule* module)
+		{
+			Target() = module;
+			previous = Vpv::Hub::QuerySlot().exchange(&Dispatch, std::memory_order_acq_rel);
+		}
+		~LiveHubScope()
+		{
+			Vpv::Hub::QuerySlot().store(previous, std::memory_order_release);
+			Target() = nullptr;
+		}
+	};
+}
+
+// A real SkeletonModule from the default (empty) configuration, lane workers off, as the hub's demand; drives the VP-V or Original
+// host the way the renderer does, frame by frame. Contract: tests/BillSceneU7HostTests.cpp (ADDENDUM 2).
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboAnalyzeSceneLiveHostForTest(
+	const uint16_t* luma, uint32_t width, uint32_t height, size_t frames, double sourceRateHz, int vpvPathway,
+	void* results, size_t resultSize, void* answers, size_t answerSize, char* raiseReason, size_t raiseReasonSize,
+	size_t* externalEntries, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged)
+{
+	namespace RE = RendererExtension;
+	try
+	{
+		const bool vpv = vpvPathway != 0;
+		if (resultSize != sizeof(SceneDetectorResult) || (vpv && answerSize != sizeof(Vpv::Skeleton::SceneAnswer)))
+			return -1;
+		if (!luma || width == 0 || height == 0 || frames == 0 || !results || !raiseReason || raiseReasonSize == 0 || !externalEntries)
+			return -1;
+		if (vpv && (!answers || !billSceneAnalyses || !u7UnknownFallbackEngaged))
+			return -1;
+		if (!std::isfinite(sourceRateHz) || sourceRateHz <= 0.0)
+			return -1;
+		struct TestHost
+		{
+			SceneDetector sceneDetector;
+		} host;
+		SceneTestScope scope;   // declared first: destroyed last, after the module and the hub query
+		const void* key = &host;
+		if (vpv)
+		{
+			scope.host = &host;
+			if (!VpvHostAccess::RegisterSceneTestHost(&host, sourceRateHz))
+				return -1;
+			scope.hostRegistered = true;
+			key = VpvHostAccess::PrepareSceneLiveHost(&host);
+			if (!key)
+				return -1;
+		}
+		std::atomic<uint64_t> clockUs{ 1000 };
+		Vpv::Skeleton::SkeletonModule module([](ConfigFile&) { return false; }, [&clockUs]() { return clockUs.fetch_add(1); });
+		module.SetWorkerThreadsForTesting(false);
+		Vpv::Resync::ResyncExtension resync;
+		LiveHubScope hub(&module);
+		const auto life = [&](RE::Lifecycle kind)
+		{
+			RE::LifecycleFacts f;
+			f.host = key;
+			f.kind = kind;
+			module.OnLifecycle(f);
+		};
+		if (vpv)
+		{
+			RE::LifecycleFacts rf;
+			rf.host = key;
+			rf.kind = RE::Lifecycle::SettingsApplied;
+			rf.subject = "on";
+			resync.OnLifecycle(rf);
+		}
+		life(RE::Lifecycle::GpuCreated);
+		life(RE::Lifecycle::SettingsApplied);
+		const size_t pixels = static_cast<size_t>(width) * height;
+		const auto deliver = [&](size_t frameIndex)
+		{
+			VpSkeleton::SourceFrameView v;
+			v.seq = frameIndex + 1;
+			v.luma = luma + frameIndex * pixels;
+			v.width = width;
+			v.height = height;
+			v.strideSamples = width;
+			v.msbShift = 6;
+			VpFrameAnalysis::SourceFrameTap::Deliver(key, v);
+		};
+		SceneDetectorResult* out = static_cast<SceneDetectorResult*>(results);
+		Vpv::Skeleton::SceneAnswer* answerOut = static_cast<Vpv::Skeleton::SceneAnswer*>(answers);
+		const ValidAnalysisSourceStub source;
+		const VideoState state;
+		bool allTrue = true;
+		deliver(0);
+		for (size_t i = 0; i < frames; ++i)
+		{
+			const int64_t seq = static_cast<int64_t>(i + 1);
+			if (i + 1 < frames)
+				deliver(i + 1);   // the frame ahead arrives at ingest, before this frame renders
+			if (vpv)
+			{
+				RE::IngressContext c;
+				c.host = key;
+				c.seq = seq;
+				c.queueGeneration = 1;
+				c.stateKey = 0x1000;
+				c.formatKey = 7;
+				c.frameCounter = seq;
+				c.timestamp = seq * 1000;
+				c.ticksPerSecond = 24000;
+				c.measuredRateHz = sourceRateHz;
+				resync.OnIngress(c);
+			}
+			clockUs.fetch_add(40000);
+			RE::FrameContext begin;
+			begin.host = key;
+			begin.phase = RE::FramePhase::Begin;
+			begin.seq = seq;
+			if (vpv)
+				resync.OnFrame(begin);
+			module.OnFrame(begin);
+			if (VpSkeleton::AnalysisLane* lane = module.LaneOf(key))
+			{
+				int steps = 0;
+				while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++steps < 10000) {}
+			}
+			const bool handled = VpvHostAccess::AnalyzeScene(host, out[i], false, source, nullptr, 0, 0, size_t{ 0 },
+				uint64_t{ i + 1 }, int64_t{ 0 }, uint64_t{ 0 }, state, true);
+			allTrue = allTrue && handled;
+			if (vpv)
+			{
+				Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+				answerOut[i] = demand ? demand->SceneOf(key, i + 1) : Vpv::Skeleton::SceneAnswer();
+			}
+			RE::FrameContext after;
+			after.host = key;
+			after.phase = RE::FramePhase::AfterRender;
+			after.seq = seq;
+			module.OnFrame(after);
+		}
+		const std::string reason = module.RaiseReasonOf(key);
+		const size_t n = (std::min)(reason.size(), raiseReasonSize - 1);
+		std::memcpy(raiseReason, reason.data(), n);
+		raiseReason[n] = '\0';
+		*externalEntries = module.ExternalEntriesOf(key);
+		if (vpv)
+		{
+			bool engaged = false;
+			if (!VpvHostAccess::ReadSceneTestHost(&host, *billSceneAnalyses, engaged))
+				return -1;
+			*u7UnknownFallbackEngaged = engaged ? 1 : 0;
+		}
+		life(RE::Lifecycle::GpuReleased);
 		return allTrue ? 1 : 0;
 	}
 	catch (...)
