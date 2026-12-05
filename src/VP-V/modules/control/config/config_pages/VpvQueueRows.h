@@ -33,6 +33,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 #include <ConfigFile.h>
+#include <VP-V/modules/input/queue_timing/QueueDefaults.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/modules/control/config/config_pages/VpvProfileUseRows.h>
 #include <VP-V/modules/control/config/config_pages/VpvSection.h>
@@ -159,10 +160,11 @@ namespace Vpv
 		// Settings guide audit 2026-10-24 (ADR-0020): one total delay, 4 frames recommended.
 		latencySpin->setToolTip(QStringLiteral(
 			"The total delay from capture to screen: ONE value, the same at every frame rate, so the AVR's "
-			"fixed audio delay always matches. Recommended: 267 ms (4 queued frames at 23.976p, the slowest "
-			"rate). Shorter still works: the look-ahead features (motion ahead, Dynamic Drive, crop and "
-			"subtitle look-ahead, hiccup repair) fall back to 3 or 2 frames. The VP-V page's Input tab shows "
-			"the frames and padding at every rate. Off uses Target frames (Queue page, Advanced)."));
+			"fixed audio delay always matches. Standard %1 ms (VP-V default). AVR-safe: %2 ms, for AVRs that "
+			"cap audio delay at %2 ms. Shorter still works: the look-ahead features (motion ahead, Dynamic "
+			"Drive, crop and subtitle look-ahead, hiccup repair) fall back to fewer frames. The VP-V page's "
+			"Input tab shows the frames and padding at every rate. Off uses Target frames (Queue page, "
+			"Advanced).").arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs));
 		auto* latencyNote = help(QString());
 		latencyNote->setObjectName(QStringLiteral("config.queue.target_latency_note"));
 		queueForm->addRow(QString(), latencyNote);
@@ -277,12 +279,12 @@ namespace Vpv
 
 	// ---- Loader and preset hooks (createProfilePage) ----
 
-	// VP-V's built-in values of its queue keys (before Bill's queue fallbacks): no delay, look-ahead Auto.
+	// VP-V's built-in values of its queue keys (before Bill's queue fallbacks): the standard delay (CFB-LAT), look-ahead Auto.
 	// Empty = not VP-V's (Bill's fallback applies). Bill's own look-ahead control reads "auto" as 0.
 	inline QString QueueFallback(bool originalPathway, const QString& key)   // VPV-GATED
 	{
 		if (originalPathway) return QString();   // Original: Bill's own fallbacks (his look-ahead shows 0)
-		if (key == QStringLiteral("target_latency_ms")) return QStringLiteral("0");
+		if (key == QStringLiteral("target_latency_ms")) return QString::number(Vpv::QueueDefaults::kStandardDelayMs);
 		if (key == QueueRowsDetail::LookaheadKey()) return QStringLiteral("auto");
 		return QString();
 	}
