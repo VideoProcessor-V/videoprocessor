@@ -2,7 +2,9 @@
 # Copyright(C) 2026 VP-V contributors
 # SPDX-License-Identifier: GPL-3.0-only
 """Tests for tools/producer_chain.py. Run: python -I tools/test_producer_chain.py"""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -85,6 +87,26 @@ def make_tree(b_text, c_text, mp=None):
         with open(full, "w", encoding="utf-8") as f:
             f.write(text)
     return root
+
+
+EXCEPTIONS_REL = "tools/producer_chain_exceptions.json"
+# P6-CHECKERS fixtures: kPb reads kPa through a private copy (one X edge); kPc reads all its inputs (R);
+# kPd is reserved and kPe has no files (NP). B_READ with C_READ gives a table of only actual (R / NP) edges.
+B_X = "c.Input(kPa); PrivateCopy(x);"
+B_READ = "c.Input(kPa);"
+C_READ = "void g(){ Acquire(kPa); Acquire(kPb); Acquire(kPc, seq); }"
+
+
+def write_exceptions(root, entries):
+    """The guarded allow-list (P6-CHECKERS spec item 1): {"exceptions": [{consumer, product, kind, reason, register}]}."""
+    full = os.path.join(root, EXCEPTIONS_REL)
+    with open(full, "w", encoding="utf-8") as f:
+        json.dump({"exceptions": entries}, f, indent=1)
+
+
+def exception_entry(consumer="kPb", product="kPa", kind="X", reason="fixture: private copy pending lane move",
+                    register="102b FIXTURE-X"):
+    return {"consumer": consumer, "product": product, "kind": kind, "reason": reason, "register": register}
 
 
 def edge(doc, pid, inp):
@@ -192,8 +214,10 @@ class FixtureTests(unittest.TestCase):
         self.assertTrue(PC.schedule(table)["acyclic"])
 
     def test_check_flag_detects_stale(self):
-        root = make_tree("", "")
+        # P6-CHECKERS: an all-actual table (no X / N edge) so --check fails only for staleness here.
+        root = make_tree(B_READ, C_READ)
         self.dirs.append(root)
+        write_exceptions(root, [])
         os.makedirs(os.path.join(root, "docs/design"))
         self.assertEqual(PC.main(["--root", root, "--check"]), 1)
         self.assertEqual(PC.main(["--root", root, "--write"]), 0)
@@ -205,8 +229,9 @@ class FixtureTests(unittest.TestCase):
     def test_unowned_no_producer_fails_check(self):
         mp = dict(MAP)
         mp["no_producer_owners"] = {"kPd": "102b FIXTURE-D"}
-        root = make_tree("", "", mp)
+        root = make_tree(B_READ, C_READ, mp)
         self.dirs.append(root)
+        write_exceptions(root, [])
         os.makedirs(os.path.join(root, "docs/design"))
         self.assertEqual(PC.main(["--root", root, "--write"]), 0)
         self.assertEqual(PC.main(["--root", root, "--check"]), 1)
@@ -227,6 +252,122 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(edge(self.doc("", "void g(){ Acquire(kPc, seq); }"), "kPc", "kPc")["status"], "R")
         self.assertEqual(edge(self.doc("", "void g(){ Acquire(kPc, seq); }", mp), "kPc", "kPc")["status"], "N")
         self.assertEqual(edge(self.doc("", "void g(){ m.Acquire(kPc, req.seq - 1); }", mp), "kPc", "kPc")["status"], "R")
+
+
+def load_run_compliance():
+    spec = importlib.util.spec_from_file_location("run_compliance_for_pc", os.path.join(HERE, "run_compliance.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class CheckExceptionsTests(unittest.TestCase):
+    """P6-CHECKERS T-6: --check fails on every X / N edge that is not in tools/producer_chain_exceptions.json with a
+    reason and a register reference; an invalid or stale entry is itself a failure; run_compliance shows WARN (never
+    PASS) for the principles producer_chain backs while an allow-listed exception exists."""
+
+    def setUp(self):
+        self.dirs = []
+
+    def tearDown(self):
+        for d in self.dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def tree(self, b_text, c_text, entries):
+        root = make_tree(b_text, c_text)
+        self.dirs.append(root)
+        write_exceptions(root, entries)
+        os.makedirs(os.path.join(root, "docs/design"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            PC.main(["--root", root, "--write"])   # fresh generated files: staleness is not what these tests probe
+        return root
+
+    def check(self, root):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = PC.main(["--root", root, "--check"])
+        return rc, out.getvalue()
+
+    def assert_names_edge(self, text, consumer, product):
+        lines = [x for x in text.splitlines() if consumer in x and product in x]
+        self.assertTrue(lines, "no output line names the edge %s <- %s:\n%s" % (consumer, product, text))
+
+    def test_negative_control_only_actual_edges_passes(self):
+        root = self.tree(B_READ, C_READ, [])
+        self.assertTrue(all(e["status"] in ("R", "NP") for t in PC.build(root)["products"] for e in t["edges"]))
+        rc, text = self.check(root)
+        self.assertEqual(rc, 0, text)
+
+    def test_unlisted_x_edge_fails_naming_it(self):
+        root = self.tree(B_X, C_READ, [])
+        self.assertEqual(edge(PC.build(root), "kPb", "kPa")["status"], "X")
+        rc, text = self.check(root)
+        self.assertNotEqual(rc, 0, text)
+        self.assert_names_edge(text, "kPb", "kPa")
+
+    def test_unlisted_n_edge_fails_naming_it(self):
+        root = self.tree(B_READ, "void g(){ Acquire(kPa); Acquire(kPb); }", [])
+        self.assertEqual(edge(PC.build(root), "kPc", "kPc")["status"], "N")
+        rc, text = self.check(root)
+        self.assertNotEqual(rc, 0, text)
+        self.assert_names_edge(text, "kPc", "kPc")
+
+    def test_listed_x_edge_with_reason_and_register_passes(self):
+        root = self.tree(B_X, C_READ, [exception_entry()])
+        rc, text = self.check(root)
+        self.assertEqual(rc, 0, text)
+
+    def test_listed_entry_without_reason_or_register_fails(self):
+        for field in ("reason", "register"):
+            for value in ("", None):
+                with self.subTest(field=field, value=value):
+                    entry = exception_entry()
+                    if value is None:
+                        del entry[field]
+                    else:
+                        entry[field] = value
+                    root = self.tree(B_X, C_READ, [entry])
+                    rc, text = self.check(root)
+                    self.assertNotEqual(rc, 0, text)
+
+    def test_stale_entry_matching_no_current_edge_fails(self):
+        # kPc <- kPa is read (R): an X entry for it matches nothing and must fail, naming the stale entry.
+        root = self.tree(B_READ, C_READ, [exception_entry(consumer="kPc", product="kPa")])
+        self.assertEqual(edge(PC.build(root), "kPc", "kPa")["status"], "R")
+        rc, text = self.check(root)
+        self.assertNotEqual(rc, 0, text)
+        self.assert_names_edge(text, "kPc", "kPa")
+
+    def test_entry_of_the_wrong_kind_does_not_cover_the_edge(self):
+        # an N entry is not a licence for the X edge on the same pair (and is itself stale)
+        root = self.tree(B_X, C_READ, [exception_entry(kind="N")])
+        rc, text = self.check(root)
+        self.assertNotEqual(rc, 0, text)
+        self.assert_names_edge(text, "kPb", "kPa")
+
+    def run_compliance_text(self, root):
+        shutil.copy(os.path.join(HERE, "producer_chain.py"), os.path.join(root, "tools", "producer_chain.py"))
+        rc_mod = load_run_compliance()
+        return rc_mod.run_all(root, [("producer_chain", "producer_chain.py", ["--check"], False)], full_scan=True)
+
+    def test_allow_listed_exception_is_warn_not_pass_in_run_compliance(self):
+        root = self.tree(B_X, C_READ, [exception_entry()])
+        rc, text = self.run_compliance_text(root)
+        self.assertEqual(rc, 0, text)
+        self.assertRegex(text, r"(?m)^producer_chain\s+WARN\b")
+        for pid in ("A1", "A3", "A4", "A5", "A14"):
+            self.assertRegex(text, r"(?m)^%s\s+WARN\b" % pid, pid)
+            self.assertNotRegex(text, r"(?m)^%s\s+PASS\b" % pid, pid)
+        self.assert_names_edge(text, "kPb", "kPa")
+
+    def test_negative_control_no_exception_is_pass_in_run_compliance(self):
+        root = self.tree(B_READ, C_READ, [])
+        rc, text = self.run_compliance_text(root)
+        self.assertEqual(rc, 0, text)
+        self.assertRegex(text, r"(?m)^producer_chain\s+PASS\b")
+        for pid in ("A3", "A4", "A5", "A14"):
+            self.assertRegex(text, r"(?m)^%s\s+PASS\b" % pid, pid)
+        self.assertNotIn("WARN", text)
 
 
 class RepoTests(unittest.TestCase):
