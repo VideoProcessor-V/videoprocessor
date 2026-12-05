@@ -584,7 +584,7 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
-		// Soak-detector fixes B-T10 (D:\codex\vp-handover\p3-audit\soak-detectors-spec.md; RED on c9a7edae8). With compute-once on,
+		// Soak-detector fixes B-T10 (soak-detectors-spec.md; RED on c9a7edae8). With compute-once on,
 		// the hook's GpuAttribution::Watch(params->dispatch) replaced the renderer's own dispatch callback on rr->dp for the rest
 		// of the frame, so the passes after the hook never reached PassTimerHook (its timer rows and the chained callback). One
 		// pl_render_image on the real libplacebo-388 (WARP), no stub of the callback path: the hook's pass and at least one pass

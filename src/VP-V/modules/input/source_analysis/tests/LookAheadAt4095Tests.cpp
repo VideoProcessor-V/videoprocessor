@@ -304,7 +304,7 @@ namespace LookAheadAt4095TestsNs
 		return blackCode + (((h >> 5) & 1u) ? amplitude : 0);
 	}
 
-	// ---- Soak-detector fixes, section C (D:\codex\vp-handover\p3-audit\soak-detectors-spec.md C-T1 .. C-T6) -------------------------
+	// ---- Soak-detector fixes, section C (soak-detectors-spec.md C-T1 .. C-T6) -------------------------
 	// After an era change (Discontinuity or SetFrameBound) the render side clears the look-ahead's event, so a cut that is already
 	// queued is known again only if the queue is re-walked. The host order (LibplaceboVideoRenderer): Discontinuity / SetFrameBound
 	// -> Frame -> AutoFactor(s) -> the ahead walk. FrameFrontForTest is Frame()'s frame-bound front part (nothing off frame-bound);
