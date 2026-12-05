@@ -2307,6 +2307,43 @@ namespace VideoProcessorTest
 				return codes;
 			};
 
+			// SW-REPAIR S03 N18: the bar and border pins of this test looked at the single column x = W / 2, so a bleed anywhere
+			// else on a row (edge columns, the shader's per-pixel tap offsets) passed. Every pin now takes the extreme over the FULL
+			// rows, as TextureRestoreTests.cpp's letterbox test does (max over every bar pixel, maxBarDiffMain / maxBarDiffForeign):
+			//   barDeviation(c)     = max |c - 64| over every pixel of both bars (rows [0, barH) and [H - barH, H)). Bar texels lie
+			//                         outside the active rect, which the shader passes through (VpDebander.cpp POD2-H4: "skip texels
+			//                         outside active picture rect"), and 64 << 6 survives the R16 round trip exactly: the bound is
+			//                         0 with the existing 1e-3 code tolerance (below one R16 step, 1/64 code).
+			//   borderMin(c, rows)  = min code over the `rows` active rows next to each bar (y in [barH, barH + rows) and
+			//                         [H - barH - rows, H - barH)), every column. The input is constant along each row (active rows
+			//                         879 / 881) and every deband tap is clamped into the active rect (ar_lo / ar_hi), so no column
+			//                         has a reason to differ from x = W / 2; the floor stays the existing 878 (one code below the
+			//                         lowest active code 879). A bar pull-down is > 15 codes (the negative controls below), so the
+			//                         one-code margin cannot hide one.
+			// Negative control of the checkers: part 1 (a) injects an off-centre bleed into a copy of its output; the full-row checks
+			// must see it while the old single-column probe still passes.
+			auto barDeviation = [&](const std::vector<double>& c) {
+				double worst = 0.0;
+				for (int y = 0; y < H; ++y)
+				{
+					if (y >= barH && y < H - barH)
+						continue;
+					for (int x = 0; x < W; ++x)
+						worst = (std::max)(worst, std::fabs(c[static_cast<size_t>(y) * W + x] - 64.0));
+				}
+				return worst;
+			};
+			auto borderMin = [&](const std::vector<double>& c, int rows) {
+				double lowest = 1.0e9;
+				for (int r = 0; r < rows; ++r)
+					for (int x = 0; x < W; ++x)
+					{
+						lowest = (std::min)(lowest, c[static_cast<size_t>(barH + r) * W + x]);
+						lowest = (std::min)(lowest, c[static_cast<size_t>(H - barH - 1 - r) * W + x]);
+					}
+				return lowest;
+			};
+
 			pl_frame baseFrame{};
 			baseFrame.num_planes = 1;
 			baseFrame.planes[0].texture = yTex; baseFrame.planes[0].components = 1; baseFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
@@ -2419,10 +2456,23 @@ namespace VideoProcessorTest
 				memo.OnSeal(601u);
 
 				// Bar pixels remain exact 64.0 and active-border row y = 24..26 stays >= 878.0 (zero pull-down):
-				Assert::AreEqual(64.0, croppedCodes[10 * W + W / 2], 1e-3, L"top black bar must stay exact code 64");
-				Assert::AreEqual(64.0, croppedCodes[(H - 10) * W + W / 2], 1e-3, L"bottom black bar must stay exact code 64");
-				Assert::IsTrue(croppedCodes[barH * W + W / 2] >= 878.0 && croppedCodes[(barH + 1) * W + W / 2] >= 878.0,
-					L"S5-H1: active border rows y=24..25 must suffer zero black-bar pull-down");
+				// S03 N18: over every bar pixel and the full width of the two border rows at each bar (was: column W / 2 only).
+				Assert::AreEqual(0.0, barDeviation(croppedCodes), 1e-3, L"S03 N18: every pixel of both black bars must stay exact code 64");
+				Assert::IsTrue(borderMin(croppedCodes, 2) >= 878.0,
+					L"S5-H1 + S03 N18: the two active border rows at each bar must suffer zero black-bar pull-down in every column");
+
+				// S03 N18 negative control of the checkers: a bleed injected OFF-CENTRE into a copy of this output. The old probe
+				// (column W / 2) still passes on it; the full-row checks must fail it. Values: 862 = the lowest active code 879
+				// minus a 17-code pull-down (the controls measure > 15); 65 = one code of change inside the bar.
+				{
+					std::vector<double> bled = croppedCodes;
+					bled[static_cast<size_t>(barH) * W + 5] = 862.0;
+					bled[static_cast<size_t>(barH - 1) * W + (W - 3)] = 65.0;
+					Assert::IsTrue(bled[barH * W + W / 2] >= 878.0 && bled[(barH - 1) * W + W / 2] == 64.0,
+						L"S03 N18 control: the single-column probe is blind to the off-centre bleed");
+					Assert::IsTrue(borderMin(bled, 2) < 878.0, L"S03 N18 control: the full-row border check catches an off-centre pull-down");
+					Assert::IsTrue(barDeviation(bled) > 1e-3, L"S03 N18 control: the full-bar check catches an off-centre bar change");
+				}
 
 				// (b) Mandatory same-input negative control: exact same frame with source.crop = {0,0,0,0} (uncropped)
 				//     acquires uncropped kBandMemo (BandMemoHits() == 1) and bleeds black-bar pull-down (> 15 codes darker) onto y = 24!
@@ -2449,10 +2499,11 @@ namespace VideoProcessorTest
 				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, pCroppedWide, outCroppedWide));
 				const std::vector<double> croppedWideCodes = downloadCodes(outCroppedWide.planes[0].texture);
 				memo.OnSeal(603u);
-				Assert::IsTrue(croppedWideCodes[barH * W + W / 2] >= 878.0,
-					L"S5-H1: cropped frame even at threshold=900 must keep y=24 >= 878 (zero bar bleed)");
-				Assert::AreEqual(64.0, croppedWideCodes[(barH - 1) * W + W / 2], 1e-3,
-					L"S5-H1: bar row y=23 immediately outside crop must remain untouched at code 64");
+				// S03 N18: full border rows and every bar pixel (was: column W / 2 of rows 24 and 23).
+				Assert::IsTrue(borderMin(croppedWideCodes, 1) >= 878.0,
+					L"S5-H1 + S03 N18: cropped frame even at threshold=900 must keep the border rows >= 878 in every column");
+				Assert::AreEqual(0.0, barDeviation(croppedWideCodes), 1e-3,
+					L"S5-H1 + S03 N18: every bar pixel outside the crop must remain untouched at code 64");
 
 				mod.Release(gpu);
 			}
@@ -2497,8 +2548,9 @@ namespace VideoProcessorTest
 				pl_frame outP10{};
 				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p, outP10));
 				const std::vector<double> p10Codes = downloadCodes(outP10.planes[0].texture);
-				Assert::AreEqual(64.0, p10Codes[(barH - 1) * W + W / 2], 1e-3, L"P10 path preserves bar row y=23 == 64");
-				Assert::IsTrue(p10Codes[barH * W + W / 2] >= 878.0, L"P10 path preserves active border row y=24 >= 878");
+				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows 23 and 24).
+				Assert::AreEqual(0.0, barDeviation(p10Codes), 1e-3, L"P10 path preserves every bar pixel == 64 (S03 N18)");
+				Assert::IsTrue(borderMin(p10Codes, 1) >= 878.0, L"P10 path preserves the active border rows >= 878 in every column (S03 N18)");
 
 				memo.OnSeal(610u);
 				mod.Release(gpu);
@@ -2622,8 +2674,9 @@ namespace VideoProcessorTest
 					L"E3a: the P10 crop key is the active rect in luma pixels");
 				const std::vector<double> codes24 = downloadCodes(out24.planes[0].texture);
 				memo.OnSeal(620u);
-				Assert::AreEqual(64.0, codes24[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=24): bar row y=barH-1 untouched at 64");
-				Assert::IsTrue(codes24[barH * W + W / 2] >= 878.0, L"HIGH-NEW-02 (thr=24): active border y=barH >= 878 (zero bar bleed)");
+				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows barH - 1 and barH).
+				Assert::AreEqual(0.0, barDeviation(codes24), 1e-3, L"HIGH-NEW-02 (thr=24): every bar pixel untouched at 64 (S03 N18)");
+				Assert::IsTrue(borderMin(codes24, 1) >= 878.0, L"HIGH-NEW-02 (thr=24): border rows >= 878 in every column (zero bar bleed)");
 
 				// (b) Cropped at wide thresholdCodes = 900.0: still rejects uncropped LaneSlot P10 and stays >= 878.0.
 				VpDebander::Params p900 = p24;
@@ -2637,8 +2690,9 @@ namespace VideoProcessorTest
 				Assert::AreEqual(2ull, mod.GrainGuardFallbacks());
 				const std::vector<double> codes900 = downloadCodes(out900.planes[0].texture);
 				memo.OnSeal(621u);
-				Assert::AreEqual(64.0, codes900[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=900): bar row y=barH-1 untouched at 64");
-				Assert::IsTrue(codes900[barH * W + W / 2] >= 878.0, L"HIGH-NEW-02 (thr=900): active border y=barH >= 878 (zero bar bleed)");
+				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows barH - 1 and barH).
+				Assert::AreEqual(0.0, barDeviation(codes900), 1e-3, L"HIGH-NEW-02 (thr=900): every bar pixel untouched at 64 (S03 N18)");
+				Assert::IsTrue(borderMin(codes900, 1) >= 878.0, L"HIGH-NEW-02 (thr=900): border rows >= 878 in every column (zero bar bleed)");
 
 				// (c) Mandatory same-input negative control (uncropped crop = {0,0,0,0}, thr = 900.0):
 				//     acquires uncropped LaneSlot P10 (laneP10Hits == 1) and bleeds > 15 codes of black-bar pull-down onto y = barH!
