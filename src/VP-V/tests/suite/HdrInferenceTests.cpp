@@ -873,6 +873,8 @@ namespace Tests
 			Assert::IsFalse(above.diffuseBlocked, L"above the cut nothing is blocked");
 			Assert::IsFalse(below.sdrEvidence, L"p95 one code below the cut, same highlights: not SDR evidence");
 			Assert::IsTrue(below.diffuseBlocked, L"the disarm is visible on the observation (diffuseBlocked)");
+			Assert::AreEqual(atOrAbove - 1, static_cast<int>(below.diffuseWhite), L"diffuseWhite is the frame's p95 code");
+			Assert::AreEqual(atOrAbove, static_cast<int>(below.diffuseNeeded), L"diffuseNeeded is the cut rounded up");
 			const FallbackCatalog::Decision shown = FallbackCatalog::HdrVetoDiffuse(below.diffuseBlocked, atOrAbove - 1.0, cut);
 			const std::string detail = "entry '" + shown.id + "': " + shown.reason;
 			Logger::WriteMessage((detail + "\n").c_str());
