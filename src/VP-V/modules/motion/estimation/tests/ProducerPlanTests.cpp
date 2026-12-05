@@ -154,6 +154,65 @@ namespace ProducerPlanTest
 				a.ahead.available == b.ahead.available && a.ahead.depth == b.ahead.depth && a.ahead.reason == b.ahead.reason;
 		}
 
+		// LS-MO-VEC 8 (MOA-11 = S02 N-13): the lifecycle RULES over the WHOLE input space, the inputs added after the identity record
+		// (cda5794e) included: producerRecovering / producerHasError (GEM-112), retryDue / backoffActive (W2-C1), onDemandWanted /
+		// queueAheadCapacity (W2-C5b). Written from the rules as the header and their commits state them, not from the code's
+		// expression order. `ignored` (a test-only mutation control) reads one input as false, to prove the enumeration exercises it.
+		enum IgnoredInput : unsigned
+		{
+			kIgnoreNone = 0, kIgnoreRecovering = 1, kIgnoreHasError = 2, kIgnoreRetryDue = 4, kIgnoreBackoff = 8, kIgnoreOnDemand = 16
+		};
+		LifecycleOutput LifecycleRules(LifecycleInput in, unsigned ignored)
+		{
+			if (ignored & kIgnoreRecovering) in.producerRecovering = false;
+			if (ignored & kIgnoreHasError) in.producerHasError = false;
+			if (ignored & kIgnoreRetryDue) in.retryDue = false;
+			if (ignored & kIgnoreBackoff) in.backoffActive = false;
+			if (ignored & kIgnoreOnDemand) in.onDemandWanted = false;
+			const bool framesAhead = in.opticalFlow && in.motionAheadFrames > 0;
+			// Wanted: the de-judder outside low latency; a served vector consumer (low latency only where vectors are allowed there);
+			// on-demand pairs for the de-judder (low latency only with a queue ahead: competitive stays motion-free).
+			const bool forDejudder = in.dejudderPresent && framesAhead && !in.lowLatency;
+			const bool forVectors = in.vectorProducer && framesAhead && (!in.lowLatency || in.vectorLowLatencyAllowed);
+			const bool forOnDemand = in.onDemandWanted && in.dejudderPresent && in.opticalFlow &&
+				(!in.lowLatency || in.queueAheadCapacity >= 1);
+			LifecycleOutput out;
+			out.wanted = forDejudder || forVectors || forOnDemand;
+			if (out.wanted)
+			{
+				// Start only when absent, not latched failed (or its retry is due), no back-off running, and a device exists.
+				const bool mayStart = !in.startFailedLatched || in.retryDue;
+				if (!in.producerExists)
+				{
+					if (mayStart && !in.backoffActive && in.gpuAvailable)
+						out.action = Action::Start;
+				}
+				else if (!in.producerRunning && !in.producerRecovering && in.producerHasError)
+				{
+					// A dead producer that is not recovering and holds an error: released as a failed start (latched, disengaged).
+					out.action = Action::Stop;
+					out.latchStartFailed = true;
+					out.disengage = true;
+				}
+				return out;
+			}
+			// Unwanted: a RUNNING producer whose only reason to stop is the released de-judder is kept briefly; anything else held
+			// is stopped; the latch clears unless kept; the engagement always drops.
+			const bool onlyReleased = !in.dejudderPresent && framesAhead && !in.lowLatency;
+			out.keepBriefly = in.producerExists && in.producerRunning && onlyReleased;
+			if (in.producerExists && !out.keepBriefly)
+				out.action = Action::Stop;
+			out.clearStartFailed = !out.keepBriefly;
+			out.disengage = true;
+			return out;
+		}
+
+		bool SameLifecycle(const LifecycleOutput& a, const LifecycleOutput& b)
+		{
+			return a.wanted == b.wanted && a.action == b.action && a.keepBriefly == b.keepBriefly &&
+				a.clearStartFailed == b.clearStartFailed && a.latchStartFailed == b.latchStartFailed && a.disengage == b.disengage;
+		}
+
 		const int kFrames[] = { 0, 1, 2, 4 };
 		const double kRates[] = { 0.0, 23.976, 24.0, 50.0, 59.94, 120.0, 240.0 };
 		const size_t kQueued[] = { 0, 1, 2, 3, 4, 9, 40 };
@@ -162,9 +221,12 @@ namespace ProducerPlanTest
 	TEST_CLASS(ProducerPlanTests)
 	{
 	public:
-		// Every lifecycle input combination, with every producer start outcome: the plan's action, latch and
-		// engagement effects equal the old block's, and the depth decision equals it from the resulting state.
-		TEST_METHOD(LifecycleAndDepthEqualTheOldInlineLogicOnTheWholeInputSpace)
+		// Every LEGACY lifecycle input combination (the inputs the old inline block had), with every producer start outcome: the plan's
+		// action, latch and engagement effects equal the old block's, and the depth decision equals it from the resulting state.
+		// LS-MO-VEC 8 (MOA-11): renamed from ...OnTheWholeInputSpace: the inputs added since (recovering, hasError, retryDue,
+		// backoffActive, onDemandWanted) stay false here because the old block had none; the whole space is
+		// LifecycleFollowsItsRulesOnTheWholeInputSpaceIncludingTheLaterInputs below.
+		TEST_METHOD(LifecycleAndDepthEqualTheOldInlineLogicOnTheLegacyInputSpace)
 		{
 			size_t rows = 0;
 			// Batch B fold (WAIVER-B1-ENGINE-06): bit 1024 was vectorBackward, retired with the backward pairs (the copy above is the
@@ -221,6 +283,66 @@ namespace ProducerPlanTest
 				}
 			}
 			Assert::IsTrue(rows > 100000u, L"the enumeration really ran");
+		}
+
+		// LS-MO-VEC 8 (MOA-11 = S02 N-13): the lifecycle decision over the WHOLE input space: every boolean input (the legacy ten and
+		// producerRecovering, producerHasError, retryDue, backoffActive, onDemandWanted), motion_ahead_frames 0/1/4 and queue capacity
+		// 0/1/2, against the stated rules (LifecycleRules). A producer's running / recovering / error facts are read only when it exists
+		// (as SnapshotProducer reports them), every other input is free.
+		// Old behaviour that fails it: the "whole input space" identity left the five later inputs at false, so no rule they drive (the
+		// GEM-112 dead-producer stop, the W2-C1 retry and back-off, the W2-C5b on-demand want) was enumerated anywhere.
+		// Negative controls (mutation, derived): for each of the five later inputs, a rule set that ignores it must disagree with
+		// Lifecycle on at least one row of THIS enumeration; zero disagreements would mean the enumeration cannot see that input.
+		TEST_METHOD(LifecycleFollowsItsRulesOnTheWholeInputSpaceIncludingTheLaterInputs)
+		{
+			const unsigned mutations[] = { kIgnoreRecovering, kIgnoreHasError, kIgnoreRetryDue, kIgnoreBackoff, kIgnoreOnDemand };
+			const wchar_t* const mutationNames[] = { L"producerRecovering", L"producerHasError", L"retryDue", L"backoffActive",
+				L"onDemandWanted" };
+			size_t mutationCaught[5] = {};
+			size_t rows = 0;
+			for (unsigned bits = 0; bits < (1u << 14); ++bits)
+			{
+				LifecycleInput l;
+				l.lowLatency = (bits & 1u) != 0;
+				l.opticalFlow = (bits & 2u) != 0;
+				l.vectorProducer = (bits & 4u) != 0;
+				l.vectorLowLatencyAllowed = (bits & 8u) != 0;
+				l.dejudderPresent = (bits & 16u) != 0;
+				l.producerExists = (bits & 32u) != 0;
+				l.producerRunning = (bits & 64u) != 0;
+				l.startFailedLatched = (bits & 128u) != 0;
+				l.gpuAvailable = (bits & 256u) != 0;
+				l.producerRecovering = (bits & 512u) != 0;
+				l.producerHasError = (bits & 1024u) != 0;
+				l.retryDue = (bits & 2048u) != 0;
+				l.backoffActive = (bits & 4096u) != 0;
+				l.onDemandWanted = (bits & 8192u) != 0;
+				if (!l.producerExists && (l.producerRunning || l.producerRecovering || l.producerHasError))
+					continue;   // no producer: SnapshotProducer reports none of its facts
+				for (int frames : { 0, 1, 4 })
+					for (int capacity : { 0, 1, 2 })
+					{
+						l.motionAheadFrames = frames;
+						l.queueAheadCapacity = capacity;
+						const LifecycleOutput actual = Lifecycle(l);
+						++rows;
+						if (!SameLifecycle(actual, LifecycleRules(l, kIgnoreNone)))
+						{
+							const std::wstring msg = L"Lifecycle differs from its rules at input bits " + std::to_wstring(bits) +
+								L", frames " + std::to_wstring(frames) + L", queue capacity " + std::to_wstring(capacity);
+							Assert::Fail(msg.c_str());
+						}
+						for (size_t m = 0; m < 5; ++m)
+							if (!SameLifecycle(actual, LifecycleRules(l, mutations[m])))
+								++mutationCaught[m];
+					}
+			}
+			// 2^14 boolean rows less the producer facts without a producer (7 of every 8 rows with no producer: 2^13 x 7 / 8 = 7168
+			// skipped), times 3 frame settings and 3 capacities: (16384 - 7168) x 9 = 82944.
+			Assert::AreEqual(size_t(82944), rows, L"the enumeration really ran over the whole stated space");
+			for (size_t m = 0; m < 5; ++m)
+				Assert::IsTrue(mutationCaught[m] > 0,
+					(std::wstring(L"negative control: ignoring ") + mutationNames[m] + L" must change some decision of the enumeration").c_str());
 		}
 
 		// W2-C5b commit 5: optical_flow_on_demand=on keeps a producer in low latency only with a queue ahead (depth stays 0);
