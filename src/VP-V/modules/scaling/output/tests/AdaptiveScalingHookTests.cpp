@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
+// Mirror design (SW-SCALE S04 N6): MeasureTileIsBitIdentical and the other blend checks compare the module's shaders with a
+// GPU / CPU reference built from the shared HybridBlend.h (or a test-side copy of it). HybridBlend.h carries both the CPU
+// law and the GLSL, so a law change made there alone moves the module and the reference together. The law's absolute
+// anchor is shared/tests/HybridBlendClosedFormTests.cpp (hand-computed w for fixed e / g / m, no mirror).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
