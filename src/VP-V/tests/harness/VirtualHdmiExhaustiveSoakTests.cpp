@@ -2145,8 +2145,10 @@ namespace VideoProcessorTest
 					Assert::IsTrue(slopePer100 <= 0.05,
 						WideOf("Phase 10a: positive VRAM leak slope across 20x dither_need cycles: " +
 							std::to_string(slopePer100) + " MiB/100 cycles > 0.05").c_str());
+					// P-LATENCY L1: median over fresh gauge samples only (a stale sample re-reports an older submit).
 					std::vector<double> latVals;
-					for (const LatencySample& ls : legCycle.latencySamples) latVals.push_back(ls.exitLatencyMs);
+					for (const LatencySample& ls : RequireFreshLatencySamples(legCycle.latencySamples, 1u, optCycle.name))
+						latVals.push_back(ls.exitLatencyMs);
 					vpvMedianExitMs = ComputeTimingStats(latVals).p50;
 				}
 
@@ -2175,7 +2177,8 @@ namespace VideoProcessorTest
 						", vpvMedianExitMs=" + std::to_string(vpvMedianExitMs) + ")").c_str());
 				{
 					std::vector<double> origLat;
-					for (const LatencySample& ls : postOrig.latencySamples) origLat.push_back(ls.exitLatencyMs);
+					for (const LatencySample& ls : RequireFreshLatencySamples(postOrig.latencySamples, 1u, optLiveOrig.name))
+						origLat.push_back(ls.exitLatencyMs);
 					const double origMedianExitMs = ComputeTimingStats(origLat).p50;
 					Assert::IsTrue(origMedianExitMs < vpvMedianExitMs,
 						WideOf("Phase 10a MEDIUM-2: ExitLatencyMs did not drop on Original flip (" +
@@ -2248,10 +2251,11 @@ namespace VideoProcessorTest
 						Assert::IsTrue(stdRatio >= 0.85 && stdRatio <= 1.15,
 							WideOf("Phase 10b: subframe dither variance destabilized (ratio=" + std::to_string(stdRatio) + ")").c_str());
 					}
-					if (leg.latencySamples.size() >= 3u)
+					// P-LATENCY L1: the drift slope is fitted on fresh gauge samples only; fewer than 3 fresh samples fails
+					// closed (the old size guard skipped silently; 80 measured frames at stride 20 always yield 4 samples).
 					{
 						std::vector<double> xs, ys;
-						for (const LatencySample& ls : leg.latencySamples)
+						for (const LatencySample& ls : RequireFreshLatencySamples(leg.latencySamples, 3u, cs.tag))
 						{
 							xs.push_back(static_cast<double>(ls.frameIndex));
 							ys.push_back(ls.exitLatencyMs);
@@ -2837,9 +2841,18 @@ namespace VideoProcessorTest
 					{
 						Assert::IsTrue(!legOn.latencySamples.empty() && !legOff.latencySamples.empty(),
 							L"Phase 11 InputQueueTiming (H1): missing latency/queue telemetry");
+						// P-LATENCY L1: latency and queue depth are taken from the same fresh gauge samples only.
 						std::vector<double> latOn, latOff, qOn, qOff;
-						for (const LatencySample& s : legOn.latencySamples) { latOn.push_back(s.exitLatencyMs); qOn.push_back(static_cast<double>(s.queueDepth)); }
-						for (const LatencySample& s : legOff.latencySamples) { latOff.push_back(s.exitLatencyMs); qOff.push_back(static_cast<double>(s.queueDepth)); }
+						for (const LatencySample& s : RequireFreshLatencySamples(legOn.latencySamples, 1u, "Phase 11 InputQueueTiming ON"))
+						{
+							latOn.push_back(s.exitLatencyMs);
+							qOn.push_back(static_cast<double>(s.queueDepth));
+						}
+						for (const LatencySample& s : RequireFreshLatencySamples(legOff.latencySamples, 1u, "Phase 11 InputQueueTiming OFF"))
+						{
+							latOff.push_back(s.exitLatencyMs);
+							qOff.push_back(static_cast<double>(s.queueDepth));
+						}
 						const double medLatOn = ComputeTimingStats(latOn).p50;
 						const double medLatOff = ComputeTimingStats(latOff).p50;
 						const double medQOn = ComputeTimingStats(qOn).p50;
@@ -3262,8 +3275,9 @@ namespace VideoProcessorTest
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 				Assert::IsTrue(legA1.latencySamples.size() >= 3u, L"Phase 12a A1: missing latency samples");
 				{
+					// P-LATENCY L1: gauge accuracy vs queue depth is judged on fresh samples only (>= 3, as before).
 					std::vector<double> latMs, qDepth;
-					for (const LatencySample& ls : legA1.latencySamples)
+					for (const LatencySample& ls : RequireFreshLatencySamples(legA1.latencySamples, 3u, "Phase 12a A1"))
 					{
 						latMs.push_back(ls.exitLatencyMs);
 						qDepth.push_back(static_cast<double>(ls.queueDepth));
@@ -3335,7 +3349,8 @@ namespace VideoProcessorTest
 					if (ms.frameIndex < 25) preVram.push_back(ms.vramMiB);
 					else if (ms.frameIndex >= 300) postVram.push_back(ms.vramMiB);
 				}
-				for (const LatencySample& ls : legA2.latencySamples)
+				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
+				for (const LatencySample& ls : RequireFreshLatencySamples(legA2.latencySamples, 1u, "Phase 12a A2"))
 				{
 					if (ls.frameIndex < 25) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 300) postLat.push_back(ls.exitLatencyMs);
@@ -3525,8 +3540,9 @@ namespace VideoProcessorTest
 					WideOf("Phase 12b B1 CPU budget exceeded (p50=" + std::to_string(cpuTs.p50) +
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 
+				// P-LATENCY L1: OLS drift and gauge accuracy use fresh gauge samples only (>= 10, as before).
 				std::vector<double> lX, lMs, qDepth;
-				for (const LatencySample& ls : legB1.latencySamples)
+				for (const LatencySample& ls : RequireFreshLatencySamples(legB1.latencySamples, 10u, "Phase 12b B1"))
 				{
 					lX.push_back(static_cast<double>(ls.frameIndex));
 					lMs.push_back(ls.exitLatencyMs);
@@ -3602,7 +3618,8 @@ namespace VideoProcessorTest
 					if (ms.frameIndex < 70) preVram.push_back(ms.vramMiB);
 					else if (ms.frameIndex >= 2270) postVram.push_back(ms.vramMiB);
 				}
-				for (const LatencySample& ls : legB2.latencySamples)
+				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
+				for (const LatencySample& ls : RequireFreshLatencySamples(legB2.latencySamples, 1u, "Phase 12b B2"))
 				{
 					if (ls.frameIndex < 70) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 2270) postLat.push_back(ls.exitLatencyMs);
@@ -3850,7 +3867,8 @@ namespace VideoProcessorTest
 					pr.push_back(ms.privateBytesMiB);
 					if (ms.handleCount > maxH) maxH = ms.handleCount;
 				}
-				for (const LatencySample& ls : legCan.latencySamples)
+				// P-LATENCY L1: the drift OLS must track real capture-to-submit latency, so only fresh gauge samples count.
+				for (const LatencySample& ls : RequireFreshLatencySamples(legCan.latencySamples, 1u, optCan.name + " (B1 canonical)"))
 					lt.push_back(ls.exitLatencyMs);
 				CanonicalCheckpoint ck;
 				ck.vramMiB = ComputeTimingStats(vr).p50;
@@ -4325,16 +4343,15 @@ namespace VideoProcessorTest
 					DeleteCaptureFiles(leg.captureJsons[1]);
 
 					// B1: Per-run stall-free median latency bounded by rate-aware physics ceiling (never hardcoded 250 ms!).
-					if (!leg.latencySamples.empty())
+					// P-LATENCY L1: ExitLatencyMs is a last-submit gauge, so "stall-free" is now proven per sample from the
+					// renderer's submission counter: the median covers fresh samples only, and any stale sample (render stall
+					// in the measured window) fails explicitly with the per-sample list instead of posing as a latency value.
+					// No samples or no counter also fail closed (latency unproven).
 					{
-						std::vector<double> runLats;
-						for (const LatencySample& ls : leg.latencySamples)
-							runLats.push_back(ls.exitLatencyMs);
-						runMedianLatMs = ComputeTimingStats(runLats).p50;
 						const double maxAllowedMs = RateAwareMaxMedianLatencyMs(plan.rateNum, plan.rateDen);
-						Assert::IsTrue(runMedianLatMs <= maxAllowedMs,
-							WideOf(opt.name + " (B1): median ExitLatencyMs=" + std::to_string(runMedianLatMs) +
-								" ms exceeded rate-aware ceiling " + std::to_string(maxAllowedMs) + " ms").c_str());
+						const LatencyGaugeVerdict latV = EvaluateLegLatency(leg.latencySamples, maxAllowedMs, opt.name + " (B1)");
+						runMedianLatMs = latV.freshMedianMs;
+						Assert::IsTrue(latV.Passed(), WideOf(latV.message).c_str());
 					}
 
 					// HIGH-2 & DELTA-MEDIUM-2: Real single-process VP-V -> Original -> VP-V pathway round-trip
