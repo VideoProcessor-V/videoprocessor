@@ -610,7 +610,12 @@ namespace Tests
 			Assert::IsTrue(rResized.reason == C::StaticRankReason::WarmingUp);
 			Assert::AreEqual(1, ws.geometryResets);
 
-			// Original pathway forces OFF:
+			// Original pathway forces OFF. LS-IN-SIDT2 B8: a frame IS delivered while Original is on (before, no frame was submitted,
+			// so the zero counter could not fail); the same estimator then leaves Original and evaluates the next frame on both axes,
+			// proving the frame would have counted (negative control). One frame = one SubmitFrame per axis = 2 staticRankEvals
+			// (test 1 shows staticRankEvals == 2 * frames, its warm-up frame included).
+			const std::vector<double> cleanUp2x = BuildClean2DBase(1920, 1080, kUhdW, kUhdH, kLanczos3, 0x4101ull);
+			const ChainFx::Plane frame = RenderGrainy8BitFrame(cleanUp2x, kUhdW, kUhdH, 0.0, 0.0, 36.0, 0x4200ull);
 			ChainFx::ManualClock clk;
 			clk.Set(1000.0);
 			C::EstimatorSettings cfg;
@@ -620,7 +625,16 @@ namespace Tests
 			est.SetMode(C::EstimatorMode::On);
 			est.SetOriginalPathway(true);
 			Assert::IsFalse(est.Running());
-			Assert::AreEqual(uint64_t(0), est.GetCounters().staticRankEvals);
+			ChainFx::Feed(est, frame, 1, 1.0);
+			Assert::AreEqual(uint64_t(0), est.GetCounters().evaluations, L"Original pathway: a delivered frame is not evaluated");
+			Assert::AreEqual(uint64_t(0), est.GetCounters().staticRankEvals, L"Original pathway: a delivered frame is not rank-probed");
+
+			est.SetOriginalPathway(false);
+			Assert::IsTrue(est.Running());
+			clk.Set(2500.0);
+			ChainFx::Feed(est, frame, 2, 2.5);
+			Assert::AreEqual(uint64_t(2), est.GetCounters().staticRankEvals,
+				L"negative control: leaving Original, the next delivered frame is rank-probed on H and V");
 			est.Stop();
 		}
 	};
