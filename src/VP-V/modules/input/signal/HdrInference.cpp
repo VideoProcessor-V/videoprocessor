@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
 #include <VP-V/modules/input/signal/HdrVetoCaptureGate.h>
@@ -604,6 +605,33 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 	m_previousSequence = sequence;
 	m_havePrevious = true;
 	return cut;
+}
+
+namespace HdrInference
+{
+	namespace
+	{
+		Vpv::Skeleton::SceneDemand& VetoSceneDemand()
+		{
+			static Vpv::Skeleton::SceneDemand* demand = new Vpv::Skeleton::SceneDemand();   // never destroyed: the veto outlives static teardown
+			return *demand;
+		}
+		const int kVetoOwner = 0;   // the entry's owner key (only its address is used)
+	}
+
+	void SyncSceneDemand(const void* host, bool running)
+	{
+		if (running && host != nullptr)
+			VetoSceneDemand().Ensure(host, &kVetoOwner, Vpv::Skeleton::kSceneDemandHdrVeto, "input.hdr_veto (scene cuts)",
+				Vpv::Skeleton::kSceneDemandReasonHdrVeto);
+		else
+			VetoSceneDemand().Clear(&kVetoOwner);
+	}
+
+	bool SceneDemandActive()
+	{
+		return VetoSceneDemand().Active();
+	}
 }
 
 void HdrVetoCaptureGate::Arm(uint64_t generation, const VideoStateComPtr& sdrState)

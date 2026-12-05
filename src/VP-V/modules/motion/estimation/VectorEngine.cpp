@@ -494,6 +494,9 @@ namespace VpMotion
 		motionEngineFacts.decision = vectorDemand;
 		motionEngineFacts.frame = ++motionEngineFrame;
 		RefreshEngineStatus(*this, now);
+		// U7 demand-driven: the vectors run (producer / estimate / de-judder synthesis) -> the cut veto reads U7 (Original: withdrawn).
+		const bool vectorsRunning = vectorDemand.producer || vectorDemand.estimate || vectorDemand.synthesisOnly;
+		SyncSceneDemand(host_, vectorsRunning && host_ != nullptr && !Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host_));
 		if (!facts.vectorDemandSetting)
 		{
 			if (!vectorEngineLogged.empty())
@@ -901,6 +904,15 @@ namespace VpMotion
 			Engines().Add(host_, this);
 	}
 
+	void VectorEngine::SyncSceneDemand(const void* host, bool vectorsRunning)
+	{
+		if (vectorsRunning)
+			sceneDemand_.Ensure(host, this, Vpv::Skeleton::kSceneDemandMotionCutVeto, "motion.cut_veto (scene cuts)",
+				Vpv::Skeleton::kSceneDemandReasonMotionCutVeto);
+		else
+			sceneDemand_.Clear(this);
+	}
+
 	void VectorEngine::SyncP1AheadDemand(uint8_t aheadDepth)
 	{
 		if (host_ == nullptr || aheadDepth == 0 || Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host_))
@@ -947,6 +959,7 @@ namespace VpMotion
 		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
 		ReleaseAheadRingVram();   // Z3 (N#5): withdraw any declared ahead field ring VRAM on teardown
 		ClearP1AheadDemand();
+		sceneDemand_.Clear(this);
 		// Contract (SetPreEstimateHook): the consumer clears its hook before the engine goes; say so if it did not.
 		if (preEstimateHook_.load(std::memory_order_acquire) != nullptr)
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");

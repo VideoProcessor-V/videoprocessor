@@ -1,5 +1,6 @@
 #pragma once
 
+#include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/CodedLumaSampler.h>
 #include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
@@ -239,6 +240,11 @@ namespace SourceResolutionMonitor
 		// measured on its decoded intensity (I) plane, planes[0] (12-bit IPT-PQ,
 		// the tunnel's luma-like channel), as any YCbCr luma.
 		static std::string NotReadReason(const pl_frame& source);
+		// U7 demand-driven (owner 2026-12-05 10:18): `running` = the monitor is fed on the VP-V pathway. True holds the frame-analysis
+		// store raise (reason "source-resolution latch") for renderer `host`, so the shared U7 read below answers on the default
+		// configuration; false (Original pathway, stopped, teardown) withdraws it. Idempotent every frame; any thread.
+		void SyncSceneDemand(const void* host, bool running);
+		bool SceneDemandActive() const { return sceneDemand.Active(); }
 		// Any thread: what came before no longer describes the source.
 		void Discontinuity(const char* cause);
 		// Test seam: exactly Discontinuity(cause), calling inWindow() just before autoReset is stored (epoch and cause already published).
@@ -971,6 +977,7 @@ namespace SourceResolutionMonitor
 		std::vector<double> aheadLastPattern;   // latch fixes: the last ahead frame with a shape
 		SourceResolution::Tracker::CutJudge aheadCutJudge;
 		// Cut fixes: the per-frame judge (render thread writes, worker reads Evidence) under its mutex.
+		Vpv::Skeleton::SceneDemand sceneDemand;   // the U7 raise (SyncSceneDemand); owner key = this
 		SourceResolution::FrameCutJudge frameJudge;
 		struct U7AheadEntry
 		{
