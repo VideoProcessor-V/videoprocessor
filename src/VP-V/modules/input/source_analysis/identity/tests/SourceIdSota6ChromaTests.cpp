@@ -489,7 +489,6 @@ namespace Tests
 			// 2. CRITICAL NEGATIVE CONTROL: True Native 4:2:2 over HDMI Yuv422 transport!
 			//    Genuine full-height vertical chroma detail MUST confirm Subsampled422, playerUpsampled=false,
 			//    Native422Confirmed — NEVER misclassified as upsampled 4:2:0!
-			int false420Count = 0;
 			for (int scene = 0; scene < 4; ++scene)
 			{
 				ChromaSampleInput nat422;
@@ -563,9 +562,6 @@ namespace Tests
 				}
 
 				const ChromaChainEstimate estNat = EstimateChromaChain(nat422, EnabledBoxMpeg());
-				if (estNat.origin == ChromaOrigin::Subsampled420 || estNat.playerUpsampled)
-					++false420Count;
-
 				Assert::IsTrue(estNat.valid, L"True native 4:2:2 must be valid");
 				Assert::IsTrue(estNat.origin == ChromaOrigin::Subsampled422, L"True native 4:2:2 must report Subsampled422");
 				Assert::IsFalse(estNat.playerUpsampled, L"True native 4:2:2 must report playerUpsampled=false");
@@ -573,7 +569,6 @@ namespace Tests
 				Assert::IsTrue(estNat.reason == ChromaEstimatorReason::Native422Confirmed);
 				Assert::AreEqual(1, static_cast<int>(estNat.ToProductChromaChain().playerUpsampled));
 			}
-			Assert::AreEqual(0, false420Count);
 
 			// 3. Flat / Achromatic 4:2:2 fail-closed negative control (even with strong vertical luma detail):
 			ChromaSampleInput flat422;
