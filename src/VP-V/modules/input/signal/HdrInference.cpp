@@ -366,6 +366,16 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 	return update;
 }
 
+double HdrInference::SdrDiffuseWhiteCutCode(const HdrVetoThresholds& thresholds)
+{
+	const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
+	const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+	const double y = std::pow(std::min(std::max(thresholds.pqDiffuseWhiteNits / thresholds.pqCeilingNits, 0.0), 1.0), m1);
+	const double pq = std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+	const double blackCode = 64.0, whiteCode = 940.0;   // limited 10-bit
+	return blackCode + (whiteCode - blackCode) * pq + kDiffuseWhiteMarginCodes;
+}
+
 HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows,
 	const HdrVetoThresholds& thresholds)
 {
@@ -429,8 +439,14 @@ HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows
 	const int p999 = active.CodeReaching(target);
 	if (p999 >= 0)
 		stats.p999 = static_cast<uint16_t>(p999);
-	stats.sdrEvidence = stats.fractionAtHigh >= thresholds.highFraction ||
-		stats.p999 >= thresholds.p999Code;
+	const int diffuse = active.CodeReaching(thresholds.diffuseWhitePercentile * stats.activeSamples);
+	if (diffuse >= 0)
+		stats.diffuseWhite = static_cast<uint16_t>(diffuse);
+	const double cut = HdrInference::SdrDiffuseWhiteCutCode(thresholds);
+	stats.diffuseNeeded = static_cast<uint16_t>(std::ceil(cut));
+	const bool highlightTest = stats.fractionAtHigh >= thresholds.highFraction || stats.p999 >= thresholds.p999Code;
+	stats.sdrEvidence = highlightTest && stats.diffuseWhite >= cut;
+	stats.diffuseBlocked = highlightTest && !stats.sdrEvidence;
 	return stats;
 }
 

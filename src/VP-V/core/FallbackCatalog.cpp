@@ -1122,6 +1122,14 @@ namespace FallbackCatalog
 			" time(s) in this episode (" + (why.empty() ? std::string("no reason given") : why) + "); the shared scene verdict was not read");
 	}
 
+	Decision HdrVetoDiffuse(bool blocked, unsigned diffuseWhiteCode, unsigned cutCode)
+	{
+		if (!blocked)
+			return Released("input.hdr_veto_diffuse");
+		return Engaged("input.hdr_veto_diffuse", "SDR veto disarmed: diffuse white p95 " + std::to_string(diffuseWhiteCode) +
+			" below the SDR cut " + std::to_string(cutCode) + " (PQ grade)");
+	}
+
 	Decision CrossfadeMix(bool vpMixFailed, bool frameMixerFailed, unsigned long long failures)
 	{
 		if (!vpMixFailed)
@@ -1198,6 +1206,7 @@ namespace FallbackCatalog
 			"geometry",
 			"invalid setting value",
 			"input.hdr_veto_cut_law",
+			"input.hdr_veto_diffuse",
 			"input.hdr_veto_unsupported",
 			"input.scene_cut_u7_unknown",
 			"motion",

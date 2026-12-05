@@ -282,6 +282,9 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 		message->observation.sdrEvidence = stats.sdrEvidence;
 		message->observation.fractionAt880 = stats.fractionAtHigh;
 		message->observation.p999 = stats.p999;
+		message->observation.diffuseWhite = stats.diffuseWhite;
+		message->observation.diffuseNeeded = stats.diffuseNeeded;
+		message->observation.diffuseBlocked = stats.diffuseBlocked;
 		// BLOCKER-2: NEVER pass raw capture driver frame.GetCounter() as
 		// renderer sourceSequence. Translate (counter, timestamp) to the
 		// renderer-local sourceSequence recorded at Ingress when unarmed.
@@ -366,6 +369,9 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 	const char* const cutLawWhy = s.hdrVetoGate.LastFallbackReason();
 	HostFallbacks::Sync(FallbackCatalog::HdrVetoCutLaw(cutLawShown, s.hdrVetoGate.FallbackCutCount(), cutLawWhy ? cutLawWhy : ""));
 	const HdrPictureObservation& picture = message->observation;
+	// HI-4: the diffuse-white check keeping the veto disarmed is shown (Ctrl+I / Fallbacks), released when not blocked.
+	HostFallbacks::Sync(FallbackCatalog::HdrVetoDiffuse(picture.diffuseBlocked,
+		static_cast<unsigned>(picture.diffuseWhite), static_cast<unsigned>(picture.diffuseNeeded)));
 	if (picture.cut && DebugLog::IsEnhancedLoggingEnabled())
 	{
 		const char* src = message->cutUsedFallback
@@ -382,19 +388,24 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 	{
 	case HdrInferenceEvent::ShotEvidence:
 		DebugLog::Log(
-			"newlldv SDR veto: SDR evidence in shot %u of %u (codes>=880 %.3f%%, p99.9=%u, measure_us=%u)",
+			"newlldv SDR veto: SDR evidence in shot %u of %u (codes>=880 %.3f%%, p99.9=%u, diffuse white p95 %u (SDR needs >= %u), measure_us=%u)",
 			s.hdrInference.ShotsWithEvidence(),
 			s.hdrInference.Options().shotsRequired,
 			picture.fractionAt880 * 100.0,
 			static_cast<unsigned>(picture.p999),
+			static_cast<unsigned>(picture.diffuseWhite),
+			static_cast<unsigned>(picture.diffuseNeeded),
 			message->measureUs);
 		break;
 	case HdrInferenceEvent::VetoArmed:
 		DebugLog::Log(
-			"newlldv SDR veto: armed after SDR evidence in %u shots (codes>=880 %.3f%%, p99.9=%u); returning to SDR at the next cut (or in %u s without one)",
+			"newlldv SDR veto: armed after SDR evidence in %u shots (codes>=880 %.3f%%, p99.9=%u, diffuse white p95 %u (SDR needs >= %u)); "
+			"returning to SDR at the next cut (or in %u s without one)",
 			s.hdrInference.ShotsWithEvidence(),
 			picture.fractionAt880 * 100.0,
 			static_cast<unsigned>(picture.p999),
+			static_cast<unsigned>(picture.diffuseWhite),
+			static_cast<unsigned>(picture.diffuseNeeded),
 			s.hdrInference.Options().noCutFallbackMs / 1000);
 		RefreshHdrVetoGate(s, callbacks.buildHdrVetoSdrState);
 		break;

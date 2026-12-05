@@ -99,6 +99,9 @@ HdrInferenceEligibility EvaluateOriginalNewLldvEligibility(const HdrInferenceSig
 // One analysed picture, in the order the capture delivered it.
 struct HdrPictureObservation
 {
+	uint16_t diffuseWhite = 0;   // HI-4: p95 code of the active picture
+	uint16_t diffuseNeeded = 0;  // HI-4: the SDR diffuse-white cut (HdrInference::SdrDiffuseWhiteCutCode, rounded up)
+	bool diffuseBlocked = false; // HI-4: the highlight test passed but the diffuse-white check refused SDR evidence
 	bool measured = false;      // statistics were computed (false: skipped)
 	bool activePicture = false; // enough non-black picture to judge
 	bool sdrEvidence = false;   // the frame is SDR-conclusive
@@ -199,7 +202,20 @@ namespace HdrInference
 }
 
 // Picture statistics for the veto (sparse limited 10-bit luma grid): SDR evidence when active
-// picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827).
+// picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827),
+// AND its diffuse white (p95 code of the active samples) reaches SdrDiffuseWhiteCutCode (HI-4, owner option A).
+// Why: limited code 940 is both SDR white and PQ 10,000 nits, so highlights alone cannot tell a PQ grade whose speculars
+// reach the ceiling from SDR. A PQ grade's diffuse white sits near BT.2408 reference white (203 nits, code ~573).
+// The cut = the PQ 203-nit limited code (ST 2084 formula) + kDiffuseWhiteMarginCodes, half the MEASURED gap between the
+// highest realistic PQ p95 and the lowest SDR p95 (scratch reproduction of HdrInferenceTests' generators, 160 x 90 grid,
+// active rows, first code reaching the percentile):
+//   PQ 203-nit diffuse, 1% at the 10,000-nit ceiling (20 scenes):  p95 463..570   (kPqScenesP95Max = 570)
+//   SDR in BT.2020, same highlight positions (20 scenes):          p95 587..931   (kSdrScenesP95Min = 587)
+//   PQ 203/1000, 100/1000, 203/4000, 400/1000 (60 scenes each):    p95 410..855 (their p99.9 < 870: no highlight evidence)
+//   SDR, 1% clipped highlights (60 scenes):                        p95 601..940
+//   exposure-1.0 scenes only: PQ 203/10000 p95 474..532 against SDR 616..758.
+// Known limits: a frame whose picture is mostly clipped to the peak is identical in PQ and SDR and stays evidence; a very
+// dark SDR scene (p95 below the cut) is not evidence (owner accepted).
 struct HdrVetoThresholds
 {
 	uint16_t highCode = 880;
@@ -208,7 +224,19 @@ struct HdrVetoThresholds
 	uint16_t blackCode = 88;            // row is active when >= 2% exceed this
 	double activeRowFraction = 0.02;
 	double minimumActiveRows = 0.10;    // less active picture: not judged
+	double pqDiffuseWhiteNits = 203.0;  // BT.2408 PQ reference diffuse white
+	double pqCeilingNits = 10000.0;     // ST 2084 peak
+	double diffuseWhitePercentile = 0.95;
 };
+
+namespace HdrInference
+{
+	constexpr double kPqScenesP95Max = 570.0;   // measured: highest realistic PQ-grade p95 (table above)
+	constexpr double kSdrScenesP95Min = 587.0;  // measured: lowest SDR p95 in the same fixture (table above)
+	constexpr double kDiffuseWhiteMarginCodes = 0.5 * (kSdrScenesP95Min - kPqScenesP95Max);   // 8.5 codes
+	// The p95 code SDR evidence needs: the PQ 203-nit limited 10-bit code (64 + 876 * ST 2084 inverse EOTF) + the margin.
+	double SdrDiffuseWhiteCutCode(const HdrVetoThresholds& thresholds);
+}
 
 struct HdrVetoFrameStats
 {
@@ -224,6 +252,9 @@ struct HdrVetoFrameStats
 	uint32_t atOrAboveHigh = 0;
 	double fractionAtHigh = 0.0;
 	uint16_t p999 = 0;
+	uint16_t diffuseWhite = 0;   // HI-4: p95 code of the active samples
+	uint16_t diffuseNeeded = 0;  // HI-4: SdrDiffuseWhiteCutCode rounded up
+	bool diffuseBlocked = false; // HI-4: highlight test passed, diffuse-white check refused (the veto stays disarmed)
 	// Cut-detection signature over the whole frame.
 	std::array<float, GRID_COLUMNS * GRID_ROWS> grid{};
 	std::array<float, HISTOGRAM_BINS> histogram{};
