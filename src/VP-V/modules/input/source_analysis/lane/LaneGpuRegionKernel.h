@@ -29,6 +29,7 @@ namespace VpLaneProducts
 	class RegionStatsKernel : public IProductKernel
 	{
 	public:
+		RegionStatsKernel();   // out of line: m_summary holds an incomplete SummaryReadback here
 		~RegionStatsKernel() override;
 		VpSkeleton::ProductId Product() const override { return VpSkeleton::kP11RegionBlockStats; }
 		// 6 absolute rgba32f terms at shift 4 (bw x bh): the declaration's 96 B per cell (ProductTexLayout::MatchesDecl).

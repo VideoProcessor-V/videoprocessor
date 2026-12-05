@@ -178,6 +178,8 @@ namespace VpLaneProducts
 		}
 	};
 
+	RegionStatsKernel::RegionStatsKernel() = default;
+
 	RegionStatsKernel::~RegionStatsKernel()
 	{
 		if (m_summary)

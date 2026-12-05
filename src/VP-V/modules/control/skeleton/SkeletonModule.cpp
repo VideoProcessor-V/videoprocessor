@@ -98,6 +98,7 @@
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
 
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -302,7 +303,7 @@ namespace Vpv
 		{
 			Bundle(Dims d, uint64_t seq, const std::function<uint64_t()>& clock, const GpuWiring& gpuWiring,
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo, VpSkeleton::LaneLeaseOf leaseOf,
-				VpSkeleton::ILaneProducer* qualityP15 = nullptr, VpSkeleton::ILaneProducer* qualityP15c = nullptr,
+				const std::shared_ptr<const SkeletonModule::QualityPatternProducerFactory>& qualityFactory = nullptr,
 				const std::atomic<bool>* entranceDriven = nullptr, const void* hostPtr = nullptr,
 				VpSkeleton::AnalysisLane::LiveFill externalLiveFill = nullptr)
 				: dims(d), createdSeq(seq), wiring(gpuWiring), memo(std::move(hostMemo)), host(hostPtr),
@@ -317,10 +318,15 @@ namespace Vpv
 					lane.SetExternalLiveFill(std::move(externalLiveFill));
 				lane.RegisterProducer(&p1);
 				lane.RegisterProducer(&p4);
-				// The P15 / P15c frame-role detector slot (P15-DECL): inert with null providers (nothing is registered); registered here, before the
-				// worker threads start, exactly like p1 / p4.
-				if (qualityP15 != nullptr) lane.RegisterProducer(qualityP15);
-				if (qualityP15c != nullptr) lane.RegisterProducer(qualityP15c);
+				// The P15 / P15c frame-role producers (FP3): built here per lane from the factory, owned by this bundle, registered before the
+				// worker threads start exactly like p1 / p4. Idle until a consumer puts their node in the graph.
+				if (qualityFactory && *qualityFactory)
+				{
+					qualityP15 = (*qualityFactory)(hostPtr, VpSkeleton::kQualityPattern);
+					qualityP15c = (*qualityFactory)(hostPtr, VpSkeleton::kQualityPatternCausal);
+					if (qualityP15) lane.RegisterProducer(qualityP15.get());
+					if (qualityP15c) lane.RegisterProducer(qualityP15c.get());
+				}
 				lane.RegisterCpuLiveCompute(VpSkeleton::kP1HalfLuma,
 					[](const VpSkeleton::Node&, const SourceFrameView* v, const std::array<const uint8_t*, VpSkeleton::kMaxInputs>&,
 						uint8_t* dst, size_t n) { return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n); });
@@ -655,6 +661,8 @@ namespace Vpv
 			std::string focusRegistrationWhy;
 			VpLaneProducts::HalfLumaProducer p1;
 			VpLaneProducts::SourceStatsProducer p4;
+			// FP3: the P15 / P15c lane producers of this lane (null = none from the factory). Declared before the lane: they outlive it.
+			std::unique_ptr<VpSkeleton::ILaneProducer> qualityP15, qualityP15c;
 			std::unique_ptr<VpLaneProducts::GpuComputeLaneJob> job10, job11, job12;   // null unless the GPU gap is on
 			std::shared_ptr<VpSkeleton::SkeletonMemo> memo;   // B1 / L-CORE: the renderer's memo, declared before the lane (bound to it)
 			const void* host = nullptr;                       // H1 (G1): renderer host pointer for lock-free SourcePlanes::Find CodeUnit check
@@ -1317,6 +1325,8 @@ namespace Vpv
 		SkeletonModule::SkeletonModule(Skeleton::ConfigLoader loader, std::function<uint64_t()> nowUs)
 			: loader_(std::move(loader)), nowUs_(nowUs ? std::move(nowUs) : std::function<uint64_t()>(SteadyUs))
 		{
+			// FP3: the frame-role producers of every new lane come from the quality_pattern factory by default.
+			SetQualityPatternProducerFactory(QualityPattern::DefaultProducerFactory());
 			// P16: the coding evidence hub finds a host's memo through the module's per-renderer memo (L-CORE MemoFor). The token lets
 			// the destructor clear only its own installation; the hub calls the lambda under a lock the clear waits on (no call after ~).
 			codingProviderToken_ = VpUnit::CodingEvidence::Hub::Instance().SetMemoProvider([this](const void* host) -> std::shared_ptr<VpSkeleton::SkeletonMemo> {
@@ -4539,7 +4549,7 @@ namespace Vpv
 					return false;
 				};
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
-					qualityP15_.load(std::memory_order_acquire), qualityP15c_.load(std::memory_order_acquire),
+					std::atomic_load(&qualityFactory_),
 					&st.entranceLiveDriven, st.host, std::move(externalLiveFill));
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;

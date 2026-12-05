@@ -176,15 +176,19 @@ namespace Vpv
 			// The engine of a renderer (null = none). Default: Query("vpv.vector_engine.v1") -> IVectorEngineDirectory::EngineFor(host). Tests inject a fake.
 			using EngineProvider = std::function<VpMotion::IVectorEngine*(const void* host)>;
 			void SetEngineProviderForTesting(EngineProvider provider) { engineProvider_ = std::move(provider); }
-			// THE lane CPU job slot of the frame-role detector (P15 quality_pattern, P15c quality_pattern.causal; P15-DECL). DECLARATION ONLY:
-			// nothing registers a producer today (both pointers stay null), so the lane is byte-identical. A producer set here is registered on
-			// every NEW lane bundle right after p1 / p4, BEFORE its worker threads start (AnalysisLane::RegisterProducer asserts workers are not
-			// running); it must outlive the module's lanes (the owner of the detector). Set it before the first frame; a lane already running keeps
-			// the producers it was built with. Either pointer may stay null.
-			void SetQualityPatternProducers(VpSkeleton::ILaneProducer* p15, VpSkeleton::ILaneProducer* p15c)
+			// THE lane CPU job slot of the frame-role detector (P15 quality_pattern, P15c quality_pattern.causal), FP3: the module builds the
+			// producers through a FACTORY, once per product per NEW lane bundle (so every lane owns its own detector instances; a lane never
+			// shares one). The bundle owns them (declared before its lane: they outlive it) and registers them right after p1 / p4, BEFORE its
+			// worker threads start (AnalysisLane::RegisterProducer asserts workers are not running). The default factory is
+			// QualityPattern::DefaultProducerFactory (quality_pattern/QualityPatternProducer.h), installed by the constructor. A factory may return
+			// nullptr for a product (none registered); an empty factory registers nothing. A registered producer is only run when a consumer puts its
+			// node in the graph: with no consumer of P15 / P15c the lane graph, the P16 GPU demand and every slot are what they were without it.
+			// Set it before the first frame; a lane already running keeps the producers it was built with.
+			using QualityPatternProducerFactory = std::function<std::unique_ptr<VpSkeleton::ILaneProducer>(const void* host, VpSkeleton::ProductId product)>;
+			void SetQualityPatternProducerFactory(QualityPatternProducerFactory factory)
 			{
-				qualityP15_.store(p15, std::memory_order_release);
-				qualityP15c_.store(p15c, std::memory_order_release);
+				std::atomic_store(&qualityFactory_, std::shared_ptr<const QualityPatternProducerFactory>(
+					factory ? std::make_shared<const QualityPatternProducerFactory>(std::move(factory)) : nullptr));
 			}
 			// The ENGINE FEED (render thread): once per frame (AfterRender, retried at Begin) the module publishes the P2m / P3 (and P2) slots of the
 			// frame the engine just made a verified field for (IVectorEngine::LatestVerifiedFieldSeq), with the stamp the field was computed under;
@@ -410,8 +414,7 @@ namespace Vpv
 			void ClearCachedSettings(const void* host);
 			void ReconcileIfRaiseMoved(const void* host);
 			EngineProvider engineProvider_;
-			std::atomic<VpSkeleton::ILaneProducer*> qualityP15_{ nullptr };    // see SetQualityPatternProducers (null = none, the lane is unchanged)
-			std::atomic<VpSkeleton::ILaneProducer*> qualityP15c_{ nullptr };
+			std::shared_ptr<const QualityPatternProducerFactory> qualityFactory_;   // see SetQualityPatternProducerFactory; std::atomic_load / store
 			VpSkeleton::CardProfile card_;
 			static uint64_t Pack(QueueShape q)
 			{
