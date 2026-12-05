@@ -206,6 +206,115 @@ class WiredCatalogSites(unittest.TestCase):
         self.assertFalse(site_holds(elsewhere, head, call), "a call in another function does not count")
 
 
+OUTPUT_SITE = ("src/VP-V/segments/CoreSegments.inl", r"VpvS3FrameGuard\s+VpvHostAccess::CollectFrameHooks\s*\(")
+INPUTS = ("h.swapchainBlit", "h.suppressLimitedNegotiation", "h.actualOutput.safeToRender",
+          "h.actualOutput.requestedEncodingActive", "h.actualOutput.reason.empty()")
+
+
+def decision_law(body, function):
+    """A Python predicate for the first argument of SyncFallback(FallbackCatalog::<function>(arg, ...)) in body, built from
+    the production expression itself: the argument (or the const bool locals it names) is translated && / || / ! -> and
+    / or / not over the host inputs in INPUTS. None when the call or a definition is missing or uses anything else."""
+    m = re.search(r"SyncFallback\s*\(\s*FallbackCatalog::%s\s*\(\s*([^,]+?)\s*," % function, body)
+    if not m:
+        return None
+    defs = dict(re.findall(r"const\s+bool\s+(\w+)\s*=\s*([^;]+);", body))
+
+    def expand(expr, depth=0):
+        if depth > 4 or "!=" in expr or "==" in expr:
+            return None
+        out = expr
+        for name in sorted(INPUTS, key=len, reverse=True):
+            out = out.replace(name, " V[%r] " % name)
+        for local, sub in defs.items():
+            if re.search(r"\b%s\b" % local, out):
+                inner = expand(sub, depth + 1)
+                if inner is None:
+                    return None
+                out = re.sub(r"\b%s\b" % local, lambda _m: "(" + inner + ")", out)
+        out = out.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+        rest = re.sub(r"V\[[^\]]*\]|\band\b|\bor\b|\bnot\b|[()\s]", "", out)
+        return out if rest == "" else None
+
+    expr = expand(m.group(1))
+    if expr is None:
+        return None
+    return lambda V: bool(eval(expr, {"__builtins__": {}}, {"V": V}))
+
+
+def truth_table():
+    for bits in range(1 << len(INPUTS)):
+        yield {name: bool(bits >> i & 1) for i, name in enumerate(INPUTS)}
+
+
+def composed(V):
+    return V["h.swapchainBlit"] and V["h.suppressLimitedNegotiation"]
+
+
+def rejected(V):
+    return (not composed(V) and V["h.actualOutput.safeToRender"] and not V["h.actualOutput.requestedEncodingActive"]
+            and not V["h.actualOutput.reason.empty()"])
+
+
+class OutputRowsEngageOnTheRealCondition(unittest.TestCase):
+    """ADDENDUM 1 (blue 27c4da4c0): "output range" and "output request" are decided in CollectFrameHooks from VP-V's view of
+    Bill's negotiated output. The production expressions are evaluated over every combination of the 5 host inputs.
+    RED on 953515e85: CollectFrameHooks syncs neither row."""
+
+    @classmethod
+    def setUpClass(cls):
+        text = L.read(os.path.join(ROOT, OUTPUT_SITE[0]))
+        cls.body = function_body(text, OUTPUT_SITE[1]) or ""
+
+    def law(self, function):
+        f = decision_law(self.body, function)
+        self.assertIsNotNone(f, "%s: no SyncFallback(FallbackCatalog::%s(<bool law over the host inputs>, ...)) in "
+                             "CollectFrameHooks" % (function, function))
+        return f
+
+    def test_output_range_engages_exactly_on_the_composed_limited_fallback(self):
+        f = self.law("OutputRangeComposed")
+        for V in truth_table():
+            self.assertEqual(f(V), composed(V), V)
+        # Negative controls: a flip swapchain, or a blit swapchain with Limited negotiated, releases the row.
+        base = {n: False for n in INPUTS}
+        self.assertFalse(f(dict(base, **{"h.suppressLimitedNegotiation": True})))
+        self.assertFalse(f(dict(base, **{"h.swapchainBlit": True})))
+        self.assertTrue(f(dict(base, **{"h.swapchainBlit": True, "h.suppressLimitedNegotiation": True})))
+
+    def test_output_request_engages_only_on_an_unhonoured_safe_request_with_a_reason(self):
+        f = self.law("OutputRequestRejected")
+        for V in truth_table():
+            self.assertEqual(f(V), rejected(V), V)
+        hit = {"h.swapchainBlit": False, "h.suppressLimitedNegotiation": False, "h.actualOutput.safeToRender": True,
+               "h.actualOutput.requestedEncodingActive": False, "h.actualOutput.reason.empty()": False}
+        self.assertTrue(f(hit))
+        # Negative controls: honoured request, no reason, unsafe render, or the composed fallback (shown by output range).
+        self.assertFalse(f(dict(hit, **{"h.actualOutput.requestedEncodingActive": True})))
+        self.assertFalse(f(dict(hit, **{"h.actualOutput.reason.empty()": True})))
+        self.assertFalse(f(dict(hit, **{"h.actualOutput.safeToRender": False})))
+        self.assertFalse(f(dict(hit, **{"h.swapchainBlit": True, "h.suppressLimitedNegotiation": True})))
+
+    def test_the_two_rows_never_engage_together(self):
+        r, q = self.law("OutputRangeComposed"), self.law("OutputRequestRejected")
+        self.assertFalse(any(r(V) and q(V) for V in truth_table()))
+
+    def test_law_reader_negative_controls(self):
+        good = ("const bool composedLimited = h.swapchainBlit && h.suppressLimitedNegotiation;\n"
+                "SyncFallback(FallbackCatalog::OutputRangeComposed(composedLimited, h.actualOutput.reason));\n")
+        f = decision_law(good, "OutputRangeComposed")
+        self.assertTrue(all(f(V) == composed(V) for V in truth_table()))
+        wrong = good.replace("&&", "||")
+        g = decision_law(wrong, "OutputRangeComposed")
+        self.assertFalse(all(g(V) == composed(V) for V in truth_table()), "a wrong law is caught")
+        self.assertIsNone(decision_law(good.replace("h.swapchainBlit", "h.otherFlag"), "OutputRangeComposed"),
+                          "an input outside INPUTS is refused")
+        self.assertIsNone(decision_law(good.replace("composedLimited,", "true,"), "OutputRangeComposed"),
+                          "a constant is refused")
+        commented = L.strip_comments("// " + good.replace("\n", "\n// "))
+        self.assertIsNone(decision_law(commented, "OutputRangeComposed"), "a commented-out site is refused")
+
+
 class CensusNegativeControls(unittest.TestCase):
     """The census on a synthetic tree: it must flag a caller-less row and clear it only for a real production caller."""
 
