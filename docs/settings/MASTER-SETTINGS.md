@@ -12,10 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 451 |
+| Documented rows | 452 |
 | VP-V keys in code (outside Bill's schema lists) | 446 |
-| of which documented | 445 |
-| of which undocumented (appendix A) | 1 |
+| of which documented | 446 |
+| of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -33,7 +33,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.source_analysis.picture.shared.picture_rect` | draft | [README](../../src/VP-V/modules/input/source_analysis/picture/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.events.shared.cut_fade_judge` | draft | [README](../../src/VP-V/modules/input/source_analysis/events/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.identity.shared.source_quality` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/shared/README.md) | 0 | 0 | 0/0 |
-| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 57 | 34 | 32/34 |
+| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 58 | 34 | 32/34 |
 | Motion | `motion.vector_delivery` | partial | [README](../../src/VP-V/modules/motion/vector_delivery/README.md) | 0 | 9 | 0/9 |
 | Motion | `motion.consumers` | built | [README](../../src/VP-V/modules/motion/consumers/README.md) | 33 | 35 | 28/35 |
 | Repair | `repair.encoding` | placeholder | [README](../../src/VP-V/modules/repair/encoding/README.md) | 0 | 1 | 0/1 |
@@ -195,6 +195,7 @@ Modules: `motion.estimation`, `motion.vector_delivery`, `motion.consumers`.
 | `interpolation_grain` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | enum | preserve | preserve | preserve | none (single value, no control) | n/a (VP-only): unchanged by the Original pathway | An interpolated picture keeps the grain of the nearer frame instead of averaging two grains away. Removed choice (D11, owner 2026-12-05): `blend` is no longer offered; a saved `blend` migrates to `preserve` on Config load (backup, one-time notice) and, unopened, runs as `preserve` with a one-time notice ("retired setting value" in Fallbacks engaged). | same on all (not tiered) |
 | `motion_ahead_frames` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | int | 0, 1, 2, 3, 4 (above 0: the time-based MINIMUM depth at the content rate - queue floor and engage threshold; the look-ahead runs every frame queued ahead, at most the ahead-compute ceiling of 6 (B1, owner 2026-11-10, doc 91 C); 0 = none ahead) | 4 | 4 | VP-V > Motion > Advanced > Set by the Motion tier | Original pathway forces 0 | `vector_engine_producer` (look-ahead stores nothing for this size), `motion look-ahead`; "Motion ahead:" log | Motion tier presets: Classic 0, Low 0, Mid 4, Upper 4 |
 | `motion_engine` | `motion.estimation` | profile (`vprenderer.<profile>`, motion group) | enum | auto, vp, smooth_motion | auto |  | Motion > Profile details | not forced (either/or: VP motion or libplacebo smooth motion) | smooth motion owns output: output-domain vector consumers fall back visibly ("libplacebo smooth motion owns output") | same on all |
+| `motion_estimate_ahead_spare` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | enum | auto, on, off | auto (= off until accepted; ships OFF until tested) | auto | VP-V > Motion > Advanced > De-judder shaping (yours; the slider does not set these) | n/a: the Original pathway registers no slot job | `P3 ahead: N made in the slot, M at render (<cause>)` (Ctrl+I / Config status) | same on all |
 | `motion_history_fixes` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway forces off | none of its own (retirement candidate A) | same on all |
 | `optical_flow` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Motion > Advanced > Set by the Motion tier | Original pathway forces off | `vector_engine` (unserved consumers), `vector producer` (producer recovering / stopped), `motion look-ahead` (hand-off failures); status line "Vector engine" | Motion tier presets: Classic off, Low off, Mid on, Upper on |
 | `optical_flow_cost_trust` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | off | off | VP-V > Proposed retirement > Experiments that lost, and superseded switches | not forced; unused while the Original pathway runs no VP motion estimate | none of its own (retirement candidate B) | same on all |
@@ -622,7 +623,7 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
-| `motion_estimate_ahead_spare` | unassigned | auto |  | VpvSchemaKeys.h |
+| (none) | | | | |
 
 ## Appendix B: documented keys with no entry in code
 
