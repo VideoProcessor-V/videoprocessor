@@ -560,6 +560,97 @@ namespace TdV2PtdRedNs
 		}
 
 		// =========================================================================
+		// C8b (owner O2): no split -> fine band untouched = exactly the per-frame L+M-only result. CPU + WARP.
+		// RED at c9a7edae8: the no-split frame repairs the H band (and runs Layer 4).
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd_C8b_NoSplitFrameEqualsLmOnlyResultCpuAndWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd_C8b_NoSplitFrameEqualsLmOnlyResultCpuAndWarp)
+		{
+			WarpCtx ctx;
+			const int w = 64;
+			const int h = 64;
+			const int cw = w / kCanonicalBlockPx;
+			const int ch = h / kCanonicalBlockPx;
+			const TdV2Plane scene = TexturedScene(w, h, 1.0);
+			const TdV2Plane grain = WhiteGrain(w, h, 4.0, 8300u);
+			const TdV2Plane coding = WhiteGrain(w, h, 8.0, 8301u);
+			const TdV2Plane prevRef = Add(scene, WhiteGrain(w, h, 0.6, 8302u));
+			const TdV2Plane nextRef = Add(scene, WhiteGrain(w, h, 0.6, 8303u));
+			const CellMotionField still = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			const TdV2Plane clean = Add(scene, coding);
+
+			for (Preset preset : { Preset::Reference, Preset::RealTime })
+			{
+				Config cfg = MakePreset(preset, Mode::On);
+				cfg.enableLongAnchor = false;
+				cfg.enableCarryForward = false;
+				cfg.enableA2eEmpiricalPrior = false;
+				Config cfgLm = cfg;
+				cfgLm.realTimeLmOnly = true;
+
+				for (bool split : { true, false })
+				{
+					FrameProcessInput in;
+					in.seq = 3;
+					in.receivedY = Add(clean, grain);
+					in.hasCleanSplit = split;
+					if (split)
+						in.cleanY = clean;
+					in.activeRect = ActiveRect::Full(w, h);
+					in.hasStepPrior = true;
+					in.estimatedStepDelta = 24.0;
+					in.deadZonePhi = kDeadZonePhiInter;
+					in.zeroCoeffFraction = 0.35;
+					in.prevPeak = { &prevRef, &still, false };
+					in.nextPeak = { &nextRef, &still, false };
+
+					TdV2ReferenceEngine cpuDef(cfg);
+					TdV2ReferenceEngine cpuLm(cfgLm);
+					const FrameProcessResult rDef = cpuDef.ProcessFrame(in, nullptr);
+					const FrameProcessResult rLm = cpuLm.ProcessFrame(in, nullptr);
+					GpuEng gDef(ctx.gpu, cfg);
+					GpuEng gLm(ctx.gpu, cfgLm);
+					const GpuProcessResult grDef = RunGpu(ctx, gDef, in, nullptr);
+					const GpuProcessResult grLm = RunGpu(ctx, gLm, in, nullptr);
+					const char* tag = preset == Preset::Reference ? "Reference" : "RealTime";
+
+					// Engagement: both engines really repaired the frame (L+M at least) and fused both refs.
+					Assert::AreEqual(static_cast<size_t>(2), rDef.activeRefCount, L"C8b: both refs must be fused");
+					const double lmRepair = Rmse(rLm.outputY, in.receivedY);
+					Assert::IsTrue(lmRepair > 0.5, Fmt("C8b non-vacuity: L+M-only repair only %.4f codes", lmRepair).c_str());
+					const double diffCpu = MaxAbsDiff(rDef.outputY, rLm.outputY);
+					const double diffGpu = MaxAbsDiff(grDef.outputY, grLm.outputY);
+					Logger::WriteMessage(tag);
+					Fmt("C8b split=%.0f: |default - lmOnly| CPU %.6f GPU %.6f", split ? 1.0 : 0.0, diffCpu, diffGpu);
+					{
+						// Logged only (spec question): own-grain share kept by the L+M-only result (grain's M-band share is
+						// still fused even when H is untouched).
+						const TdV2Plane fakeForeign = WhiteGrain(w, h, 1.0, 8399u);
+						const GrainTransferReport lmRep = EvaluateGrainTransfer(clean.v.data(), grain.v.data(), fakeForeign.v.data(),
+							rLm.outputY.v.data(), clean.v.size());
+						Fmt("C8b L+M-only own-grain beta %.4f (vs coded clean), stdRatio %.4f", lmRep.betaOwn, lmRep.stdRatio);
+					}
+					if (split)
+					{
+						// Control: with a split the fine band is repaired exactly as before (differs from L+M-only).
+						Assert::IsTrue(diffCpu > 0.5, Fmt("C8b control: split frame must still repair H (|diff| %.4f)", diffCpu).c_str());
+						Assert::IsTrue(diffGpu > 0.5, Fmt("C8b control: split frame must still repair H on GPU (%.4f)", diffGpu).c_str());
+					}
+					else
+					{
+						// Same engine code on the same input: the per-frame L+M-only result is bit-identical on CPU and on GPU.
+						Assert::AreEqual(0.0, diffCpu, Fmt("C8b: no-split CPU output differs from L+M-only by %.6f", diffCpu).c_str());
+						Assert::AreEqual(0.0, diffGpu, Fmt("C8b: no-split GPU output differs from L+M-only by %.6f", diffGpu).c_str());
+						Assert::AreEqual(static_cast<size_t>(0), rDef.guardViolationCells, L"C8b: Layer 4 must be skipped (H untouched)");
+					}
+					Assert::IsTrue(Rmse(rDef.outputY, grDef.outputY) <= kGpuCpuParityTol, L"C8b: CPU vs GPU parity (default config)");
+				}
+			}
+		}
+
+		// =========================================================================
 		// C1: K = 1 (anchoredCarryRefIdx == 0), RealTime compact FP32 bands, zero-copy (no tdDeltaTex), smooth guard ON,
 		// DPB bank v2 + Kalman + anchored carry: the Kalman update must read the anchor's bands, not P4's scratch.
 		// RED at c9a7edae8: P4 writes (candOut, fineDiff) into refBandsMH[0], which the Kalman pass then reads.
