@@ -543,12 +543,6 @@ namespace FallbackCatalog
 		return ignored ? Engaged("appearance: L11 reference mode", "room light ignored: reference room (dim, no veil)") : Released("appearance: L11 reference mode");
 	}
 
-	Decision AmbientAdaptReplaced(bool replaced)
-	{
-		return replaced ? Engaged("ambient_adapt: replaced by appearance", "ambient_adapt is off while appearance is on (one owner of the room-light correction)")
-		                : Released("ambient_adapt: replaced by appearance");
-	}
-
 	Decision GammaBoostReplaced(bool replaced)
 	{
 		return replaced ? Engaged("gamma boost: replaced by appearance", "gamma_boost is not applied while appearance is on (one owner of the screen-brightness correction)")
@@ -1032,9 +1026,9 @@ namespace FallbackCatalog
 		return Engaged(id, (e ? std::string(e->text) : std::string("reduced form")) + ": " + why);
 	}
 
-	Decision AmbientAdaptLedShadowCapSaved(bool stale)
+	Decision LedShadowCapNoRoomLight(bool noReading)
 	{
-		return stale ? Engaged("room-light: LED shadow cap", "room-light: LED shadow cap uses saved ambient_adapt (off) while ambient_adapt is given back") : Released("room-light: LED shadow cap");
+		return noReading ? Engaged("room-light: LED shadow cap", "LED shadow cap: no room light reading, no ambient raise") : Released("room-light: LED shadow cap");
 	}
 
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail)
@@ -1104,7 +1098,6 @@ namespace FallbackCatalog
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
-			"ambient_adapt: replaced by appearance",
 			"analysis_lane",
 			"analysis_lane_determinism",
 			"analysis_seal_lag_zero",

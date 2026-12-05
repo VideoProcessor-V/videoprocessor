@@ -1804,38 +1804,25 @@ namespace Vpv
                 wireIntentToggle(motion, { policyBox, motionMin, motionShot });
             }
 
-            // Ambient adaptation.
+            // Room light (the [ambient] sensor values; ambient_adapt is retired, owner 2026-11-12).
             {
-                const auto ambient = addIntentToggle(QStringLiteral("Ambient adaptation"), QStringLiteral("ambient_adapt"),
-                    QStringLiteral(
-                        "Experimental, default off. For rooms that are not dark theatres: VP renders to the black "
-                        "the room light leaves visible (screen reflection of the room light adds to the display's "
-                        "black), using the [ambient] light sensor (or, in manual mode, the lit room's lux_lit), "
-                        "applied at cuts with slow time constants. It never moves code 0 or BTB. "
-                        "Off: no change. (Key: ambient_adapt.)"),
-                    { QStringLiteral("off"), QStringLiteral("on") }, QStringLiteral("on"));
-                auto* strength = addIntentNumber(QStringLiteral("Strength"), QStringLiteral("ambient_adapt_strength"),
-                    QString(), 0.0, 1.0, 2, QStringLiteral("1"), QStringLiteral(
-                        "Experimental. How much of the room light's veil is rendered into the black (0-1, default 1 = "
-                        "all of it; 0 changes nothing). (Key: ambient_adapt_strength.)"));
-                auto* reflect = addIntentNumber(QStringLiteral("Screen reflectance"), QStringLiteral("ambient_screen_reflect"),
+                addIntentNumber(QStringLiteral("Screen reflectance"), QStringLiteral("ambient_screen_reflect"),
                     QStringLiteral("cd/m2 per lux"), 0.0, 1.0, 4, QStringLiteral("0.01"), QStringLiteral(
                         "Experimental. How much light the screen reflects back per lux of room light (0-1 cd/m2 per "
-                        "lux, default 0.01). Effective black = display black + strength x lux x this. "
+                        "lux, default 0.01). Veil = lux x this (read by CAM16 appearance and the LED shadow cap). "
                         "(Key: ambient_screen_reflect.)"));
-                auto* maxBlack = addIntentNumber(QStringLiteral("Maximum effective black"), QStringLiteral("ambient_max_black_nits"),
+                addIntentNumber(QStringLiteral("Maximum effective black"), QStringLiteral("ambient_max_black_nits"),
                     QStringLiteral("nits"), 0.0, 10.0, 2, QStringLiteral("1"), QStringLiteral(
-                        "Experimental. The black level the adaptation never exceeds (0-10 nits, default 1). "
+                        "Experimental. The largest screen veil the room light may add (0-10 nits, default 1). "
                         "(Key: ambient_max_black_nits.)"));
-                auto* tauUp = addIntentNumber(QStringLiteral("Brighten time constant"), QStringLiteral("ambient_tau_up_s"),
+                addIntentNumber(QStringLiteral("Brighten time constant"), QStringLiteral("ambient_tau_up_s"),
                     QStringLiteral("s"), 1.0, 600.0, 1, QStringLiteral("15"), QStringLiteral(
-                        "Experimental. How slowly the target follows a rising room light (seconds, 1-600, default 15). "
+                        "Experimental. How slowly the room light reading follows a rising room (seconds, 1-600, default 15). "
                         "(Key: ambient_tau_up_s.)"));
-                auto* tauDown = addIntentNumber(QStringLiteral("Darken time constant"), QStringLiteral("ambient_tau_down_s"),
+                addIntentNumber(QStringLiteral("Darken time constant"), QStringLiteral("ambient_tau_down_s"),
                     QStringLiteral("s"), 1.0, 1800.0, 1, QStringLiteral("90"), QStringLiteral(
-                        "Experimental. How slowly the target follows a falling room light (seconds, 1-1800, default 90). "
+                        "Experimental. How slowly the room light reading follows a falling room (seconds, 1-1800, default 90). "
                         "(Key: ambient_tau_down_s.)"));
-                wireIntentToggle(ambient, { strength, reflect, maxBlack, tauUp, tauDown });
             }
 
             // Black protection.

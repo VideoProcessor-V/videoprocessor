@@ -106,23 +106,6 @@ namespace AppearanceStage
 	ParameterList ShaderParameters(const Cam16::Cam16Uniforms& u, const Inputs& in, double huntScale = 1.0);
 
 	// One decision per frame. Off: nothing (the status line "appearance: off" is the host's). Never silent otherwise.
-	// CF1-G7b: ambient_adapt is replaced only while appearance really acts (the rule the saturation step uses per frame,
-	// CF1-FIN SHOULD B). PostLoad forced ambient_adapt off for a configured appearance (replaced); a frame where the pass is
-	// not active (strength 0 is never replaced; a calibration LUT before it, a lost shader) gives ambient_adapt back.
-	inline bool AmbientAdaptGivenBack(bool replaced, bool appearanceActive) { return replaced && !appearanceActive; }
-	inline bool AmbientAdaptOn(bool ambientAdapt, bool replaced, bool appearanceActive)
-	{
-		return ambientAdapt || AmbientAdaptGivenBack(replaced, appearanceActive);
-	}
-	// Gate G1 MUST-5: the host's LED intent evaluation runs on the SAVED ambient_adapt (or intent_black / intent_display, or
-	// a non-zero LED limit already sent). True while ambient_adapt is given back but none of those runs it: the LED shadow
-	// cap's ambient term is then not refreshed (FallbackCatalog::AmbientAdaptLedShadowCapSaved lists it).
-	inline bool LedShadowCapUsesSavedAmbient(bool givenBack, bool savedAmbientAdapt, bool intentBlackOn, bool intentDisplay,
-		double sentShadowMinimumShare, double sentAmbientBlackNits)
-	{
-		return givenBack && !savedAmbientAdapt && !intentBlackOn && !intentDisplay &&
-			sentShadowMinimumShare == 0.0 && sentAmbientBlackNits == 0.0;
-	}
 
 	Decision Decide(const Inputs& in, RoomLight::Smoother& smoother);
 }

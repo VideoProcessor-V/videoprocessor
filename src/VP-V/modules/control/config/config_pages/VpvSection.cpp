@@ -1758,8 +1758,8 @@ namespace Vpv
 			return state->Get("pipeline_slots_off");
 		}
 
-		// Mirrors VpvRendererSettings::PostLoad (lines 1055-1062): colour.appearance replaces ambient_adapt
-		// and gamma boost / saturation only when appearance == "on", parsed appearance_strength > 0.0
+		// Mirrors VpvRendererSettings::PostLoad (lines 1055-1062): colour.appearance replaces
+		// the gamma boost / saturation steps only when appearance == "on", parsed appearance_strength > 0.0
 		// (default 1.0 when unset or out of [0, 1]), on the VP-V pathway, and colour.appearance is not
 		// listed in pipeline_slots_off.
 		bool IsAppearanceActive(const std::shared_ptr<State>& state)
@@ -2223,7 +2223,7 @@ namespace Vpv
 								return;
 							}
 							status->setText(QString::fromStdString(AppearanceStatus::ConfigLine(
-								appOn, on("appearance_screen_white_measured"), appActive && on("ambient_adapt"))));
+								appOn, on("appearance_screen_white_measured"))));
 						});
 						break;
 					}
@@ -5994,7 +5994,6 @@ bool IsVpvChoiceKey(const QString& key)
         "adaptive_motion",
         "adaptive_upscale",
         "adaptive_upscale_superres_scale",
-        "ambient_adapt",
         "appearance",
         "appearance_honour_l11",
         "appearance_room",
@@ -6192,7 +6191,7 @@ bool VpvRenderingDefault(const QString& key, QString& out)
             { "detail_pulse_stabilise", "off" }, { "detail_pulse_fast", "on" }, { "texture_restore", "off" },
             { "cut_soft_reset", "on" },   // C5 batch B (owner 2026-11-15 08:35 U7 Q4): default on, high bar
             // Intent remainder (2026-10-17): all experimental, default off.
-            { "intent_motion", "off" }, { "intent_motion_policy", "display" }, { "ambient_adapt", "off" },
+            { "intent_motion", "off" }, { "intent_motion_policy", "display" },
             { "appearance", "off" }, { "appearance_honour_l11", "on" }, { "appearance_screen_white_measured", "off" }, { "appearance_room", "cinema" },   // CF-1 CAM-4
             { "intent_black", "off" }, { "intent_display", "off" },
             // W4 profile-defaults-parity (GEM-033, defaults verified against VpvRendererFields.h / AdaptiveDownscale.h):
