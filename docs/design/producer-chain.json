@@ -4,7 +4,7 @@
   "R": 30,
   "X": 3,
   "N": 1,
-  "NP": 33
+  "NP": 35
  },
  "products": [
   {
@@ -78,17 +78,17 @@
      "evidence": [
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       239,
+       241,
        "bool HalfLuma8(const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLum"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1436,
+       1483,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1570,
+       1617,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -128,17 +128,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2695,
+       2697,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2726,
+       2728,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2729,
+       2731,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -179,17 +179,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2695,
+       2697,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2726,
+       2728,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2729,
+       2731,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -208,12 +208,12 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3836,
+       3838,
        "inner->SetExternalFlow(std::move(externalFlow));"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3837,
+       3839,
        "externalFlow.reset();"
       ]
      ],
@@ -555,12 +555,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       952,
+       970,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1076,
+       1094,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -670,7 +670,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       581,
+       586,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
       ],
       [
@@ -694,7 +694,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       647,
+       652,
        "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
@@ -718,8 +718,8 @@
       ]
      ],
      "kind": "",
-     "note": "INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged))",
-     "interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
+     "note": "INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged))",
+     "interim": "interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
     }
    ]
   },
@@ -1500,7 +1500,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2830,
+       2902,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1519,12 +1519,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       1057,
+       1215,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2852,
+       2924,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1543,7 +1543,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       372,
+       383,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],
@@ -1564,8 +1564,8 @@
    "shortQueueSubstitute": "kQualityPatternCausal",
    "lane": "L-B5",
    "producer_files": [],
-   "producer_text": "reserved (lane CPU job)",
-   "reserved": true,
+   "producer_text": "lane CPU job (quality_pattern/QualityPatternProducer)",
+   "reserved": false,
    "no_producer": true,
    "no_producer_owner": "102b TD-CORE-P15 PRODUCER BUILD (trigger: R2-9 P15-DECL landed + TD phase 1); lane L-B5",
    "edges": [
@@ -1582,7 +1582,7 @@
      "status": "NP",
      "evidence": [],
      "kind": "",
-     "note": "no production producer",
+     "note": "no production producer; flag ViewIsActual: C9b",
      "interim": ""
     },
     {
@@ -1623,6 +1623,23 @@
      "kind": "",
      "note": "no production producer",
      "interim": ""
+    },
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0,
+      1
+     ],
+     "leads": [
+      1,
+      2
+     ],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer",
+     "interim": ""
     }
    ]
   },
@@ -1637,8 +1654,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B5",
    "producer_files": [],
-   "producer_text": "reserved (lane CPU job)",
-   "reserved": true,
+   "producer_text": "lane CPU job (quality_pattern/QualityPatternProducer)",
+   "reserved": false,
    "no_producer": true,
    "no_producer_owner": "102b TD-CORE-P15 PRODUCER BUILD (same job as P15); lane L-B5",
    "edges": [
@@ -1652,7 +1669,7 @@
      "status": "NP",
      "evidence": [],
      "kind": "",
-     "note": "no production producer",
+     "note": "no production producer; flag ViewIsActual: C9b",
      "interim": ""
     },
     {
@@ -1684,6 +1701,20 @@
     {
      "input": "kSourceIdentity",
      "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer",
+     "interim": ""
+    },
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0,
       1
      ],
      "leads": [],
@@ -2128,6 +2159,14 @@
     "kP7gCameraGuide"
    ],
    [
+    "kP4SourceStats",
+    "kQualityPattern"
+   ],
+   [
+    "kP4SourceStats",
+    "kQualityPatternCausal"
+   ],
+   [
     "kP5MonitorTiles",
     "kQualityPattern"
    ],
@@ -2282,6 +2321,24 @@
     "n": 1
    },
    {
+    "from": "kP4SourceStats",
+    "to": "kQualityPattern",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kP4SourceStats",
+    "to": "kQualityPattern",
+    "kind": "lead",
+    "n": 1
+   },
+   {
+    "from": "kP4SourceStats",
+    "to": "kQualityPattern",
+    "kind": "lead",
+    "n": 2
+   },
+   {
     "from": "kQualityPatternCausal",
     "to": "kQualityPatternCausal",
     "kind": "lag",
@@ -2289,6 +2346,12 @@
    },
    {
     "from": "kSourceIdentity",
+    "to": "kQualityPatternCausal",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kP4SourceStats",
     "to": "kQualityPatternCausal",
     "kind": "lag",
     "n": 1
