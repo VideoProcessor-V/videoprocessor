@@ -150,10 +150,12 @@ namespace NlsBarBleedProbe
 
 		float At(const std::vector<float>& out, int x, int y) { return out[(static_cast<size_t>(y) * kW + x) * 4u]; }
 
+		std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
 		// The rows whose max over the full row (BTB stripe excluded) of |out - P| exceeds the bar, as "row:max" text.
-		std::wstring RowsWithBarEnergy(const std::vector<float>& out)
+		std::string RowsWithBarEnergy(const std::vector<float>& out)
 		{
-			std::wstring rows;
+			std::string rows;
 			for (int y = 0; y < kCropH; ++y)
 			{
 				double worst = 0.0;
@@ -162,7 +164,7 @@ namespace NlsBarBleedProbe
 						for (int c = 0; c < 3; ++c)
 							worst = (std::max)(worst, std::fabs(static_cast<double>(out[(static_cast<size_t>(y) * kW + x) * 4u + c]) - kP));
 				if (worst > kTol)
-					rows += L" " + std::to_wstring(y) + L":" + std::to_wstring(worst);
+					rows += " " + std::to_string(y) + ":" + std::to_string(worst);
 			}
 			return rows;
 		}
@@ -193,17 +195,17 @@ namespace NlsBarBleedProbe
 			// Negative control first: no bars (filled with P), the same measure must stay quiet on every row.
 			std::vector<float> noBars;
 			Assert::IsTrue(Render(fixture, Source(uniform, false), nls, noBars, why), why.c_str());
-			const std::wstring controlRows = RowsWithBarEnergy(noBars);
-			Assert::IsTrue(controlRows.empty(), (L"probe control: without bars the measure must not fire (rows:" + controlRows + L")").c_str());
+			const std::string controlRows = RowsWithBarEnergy(noBars);
+			Assert::IsTrue(controlRows.empty(),
+				(L"probe control: without bars the measure must not fire (rows:" + Wide(controlRows) + L")").c_str());
 
 			// 1. The reproducer: letterboxed, every output row's max over the full row must stay at P.
 			std::vector<float> letterboxed;
 			Assert::IsTrue(Render(fixture, Source(uniform, true), nls, letterboxed, why), why.c_str());
-			const std::wstring bleedRows = RowsWithBarEnergy(letterboxed);
-			const std::string bleedText(bleedRows.begin(), bleedRows.end());
-			Logger::WriteMessage(("S-8 probe: rows with bar energy (row:max|out-P|):" + bleedText + "\n").c_str());
+			const std::string bleedRows = RowsWithBarEnergy(letterboxed);
+			Logger::WriteMessage(("S-8 probe: rows with bar energy (row:max|out-P|):" + bleedRows + "\n").c_str());
 			Assert::IsTrue(bleedRows.empty(),
-				(L"S-8: the warped-axis taps read the letterbox bars outside the trusted crop (row:max|out-P|):" + bleedRows).c_str());
+				(L"S-8: the warped-axis taps read the letterbox bars outside the trusted crop (row:max|out-P|):" + Wide(bleedRows)).c_str());
 
 			// 2. Interior bit-identity: middle-quarter output rows, bars vs the picture's own continuation.
 			std::vector<float> stripedBars, stripedOpen;
