@@ -10,7 +10,8 @@
 // The host bodies compile only into the renderer DLLs, so the test reaches them through a test-only export of the Release
 // renderer DLLs (both flavours), as BillSceneU7HostTests does. CONTRACT (blue, claude/sw-hostcore e78cf09da):
 //   int VideoProcessorLibplaceboRendererStateCycleForTest(int32_t* plainAfterHooks, int32_t* plainAfterTeardown,
-//       int32_t* plainSecondFresh, int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy);
+//       int32_t* plainSecondFresh, int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy,
+//       int32_t* plainOriginalOverVpvImpl, int32_t* vpvOriginalOverVpvImpl);   // the last two: 832e19b52 (R10 LOW-2)
 // Each output is 1 while a VP-V RendererState exists for that renderer address (VpvHostAccess::HasRendererStateForTest),
 // else 0. Returns 1 when the cycle ran, -1 on a null output or a throw.
 //   plainAfterHooks    a plain renderer after the four hooks above were driven on it
@@ -18,6 +19,9 @@
 //   plainSecondFresh   a second plain renderer built at the same address, after the same hooks
 //   vpvAfterCtor       an unattached Vpv::Renderer after construction (the probe's negative control: a state IS seen)
 //   vpvAfterDestroy    the same address after its delete
+//   plainOriginalOverVpvImpl  1 = Original: a plain renderer (no RendererState) asked over a non-Original VP-V ImplState
+//                             (a scene test host, VpvHostAccess::IsRendererOriginalPathwayForTest). The CORE-9 `!rs` line.
+//   vpvOriginalOverVpvImpl    the same over a Vpv::Renderer (unattached lock cleared): it follows its Impl, 0 (control)
 // RED on e25669215: the export does not exist (and behaviourally plainAfterHooks / plainAfterTeardown / plainSecondFresh read 1).
 
 #include <VP-V/tests/SettingsTestSupport.h>
@@ -34,7 +38,7 @@ namespace RendererStateLifetimeTestsNs
 	{
 		constexpr const char* kCycleExport = "VideoProcessorLibplaceboRendererStateCycleForTest";
 		using CycleFn = int(__cdecl*)(int32_t* plainAfterHooks, int32_t* plainAfterTeardown, int32_t* plainSecondFresh,
-			int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy);
+			int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy, int32_t* plainOriginalOverVpvImpl, int32_t* vpvOriginalOverVpvImpl);
 
 		struct RendererDll
 		{
@@ -66,6 +70,8 @@ namespace RendererStateLifetimeTestsNs
 			int32_t plainSecondFresh = -1;
 			int32_t vpvAfterCtor = -1;
 			int32_t vpvAfterDestroy = -1;
+			int32_t plainOriginalOverVpvImpl = -1;
+			int32_t vpvOriginalOverVpvImpl = -1;
 		};
 
 		Cycle RunCycle(bool beta)
@@ -75,7 +81,8 @@ namespace RendererStateLifetimeTestsNs
 			const auto fn = reinterpret_cast<CycleFn>(GetProcAddress(dll.module, kCycleExport));
 			Assert::IsNotNull(reinterpret_cast<void*>(fn), L"the renderer DLL exports VideoProcessorLibplaceboRendererStateCycleForTest");
 			Cycle c;
-			c.ran = fn(&c.plainAfterHooks, &c.plainAfterTeardown, &c.plainSecondFresh, &c.vpvAfterCtor, &c.vpvAfterDestroy);
+			c.ran = fn(&c.plainAfterHooks, &c.plainAfterTeardown, &c.plainSecondFresh, &c.vpvAfterCtor, &c.vpvAfterDestroy,
+				&c.plainOriginalOverVpvImpl, &c.vpvOriginalOverVpvImpl);
 			Assert::AreEqual(1, c.ran, L"the cycle ran (no throw)");
 			return c;
 		}
@@ -108,6 +115,21 @@ namespace RendererStateLifetimeTestsNs
 				Assert::AreEqual<int32_t>(1, c.vpvAfterCtor, Flavour(beta));
 				Assert::AreEqual<int32_t>(0, c.vpvAfterDestroy, Flavour(beta));
 			}
+		}
+
+		// R10 LOW-2: a renderer with no RendererState is Original even when its Impl key names a non-Original VP-V ImplState
+		// (the `!rs` line). Without that line the Impl decides and the plain renderer reads non-Original (0).
+		TEST_METHOD(PlainRendererWithoutStateIsOriginalOverAVpvImpl)
+		{
+			for (const bool beta : { false, true })
+				Assert::AreEqual<int32_t>(1, RunCycle(beta).plainOriginalOverVpvImpl, Flavour(beta));
+		}
+
+		// Negative control: a renderer WITH state follows the same non-Original Impl (the predicate is not stuck at Original).
+		TEST_METHOD(VpvRendererWithStateFollowsTheVpvImpl)
+		{
+			for (const bool beta : { false, true })
+				Assert::AreEqual<int32_t>(0, RunCycle(beta).vpvOriginalOverVpvImpl, Flavour(beta));
 		}
 	};
 }
