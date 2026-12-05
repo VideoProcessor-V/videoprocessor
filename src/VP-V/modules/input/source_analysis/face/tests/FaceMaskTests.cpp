@@ -352,7 +352,13 @@ namespace VideoProcessorTest
 			for (const ConsumerRow* r : declaredRows)
 			{
 				Assert::AreEqual(std::string(FaceMask::kFallbackId), std::string(r->fallbackId));
-				Assert::IsNotNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": declared only until wired with its own switch").c_str());
+				// FP4: the temporal-detail face readers (rows 32 / 33) are read by the TD host unit (shadow, face_detect on), so they are wired;
+				// the scaler / sharpening / dither readers stay declared only until wired with their own switch.
+				const bool tdFamily = r->family != nullptr && std::string(r->family) == "temporal detail";
+				if (tdFamily)
+					Assert::IsNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": wired by the TD host unit (FP4)").c_str());
+				else
+					Assert::IsNotNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": declared only until wired with its own switch").c_str());
 				Assert::IsNotNull(FallbackCatalog::FindProductEntry(r->fallbackId));
 			}
 			// ConsumersOf merges TD luma + TD chroma under the shared "temporal detail" family -> 4 distinct families.

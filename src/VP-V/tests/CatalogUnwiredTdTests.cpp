@@ -7,17 +7,21 @@
 #include "CppUnitTest.h"
 
 // FP4 T6 (fp4-spec.md scope 3; conformance-motion row 34): once temporal detail has a renderer call site (TdHostConnection, shadow read
-// path), the catalog must stop saying "no renderer call site" for the rows that call site now serves: the TD module row (10), its
-// vector-demand row (VectorDemand::Consumer::TemporalDetail) and its camera row (CameraLink::CameraConsumer::TemporalDetail), and the
-// source-geometry read path row (26). The rows that stay DECLARED ONLY until the picture pass lands keep their entries: the reserved
-// engine rows 24 / 25 (no engine call: TdV2GpuEngine is out of scope, spec scope 6) and row 31 (the TD focus RULE, owner 2026-11-12
-// 22:16 / 22:18, waits for the picture pass).
+// path), the catalog must stop saying "no renderer call site" for exactly the rows whose declared reads that call site PERFORMS
+// (UnwiredConsumers' own definition: an unwired row's every declared read is "not read", AUDIT-R2 F1):
+//   wired  - the vector-demand row (VectorDemand::Consumer::TemporalDetail: BuildVectorDemandInput wants vectors while TD is active),
+//            the camera row (CameraLink::CameraConsumer::TemporalDetail: declared in the unit's raising demand), and the TD face readers
+//            (rows 32 / 33: kFaceMask is read while face_detect is on).
+//   stays  - the module row 10 (its reads P10 / P11 / P13 / td.analysis / td.refstore / td.admission / band memo belong to the picture
+//            pass, which is not connected: scope 6), the reserved engine rows 24 / 25 (no engine call), the source-geometry row 26 (the
+//            read path does not read kSourceGeometry) and row 31 (the TD focus RULE, owner 2026-11-12 22:16 / 22:18, applies at the
+//            picture pass; the spec keeps it declared).
+// NOTE: the spec's T6 text lists rows 10 / 26 as wired; the call site reads none of their declared products, so removing them would make
+// ActualReads() claim reads the code does not do (integrator ruling requested; this test follows the code's actual reads).
 //
-// RED on 74653bd4b: every TD row is still listed in UnwiredConsumers() (ProductCatalog.h:743-751), so the "wired rows are gone"
-// assertions fail.
-// Negative controls: rows 24 / 25 / 31 are still listed with their reasons; the non-TD unwired rows (the chroma_upscale placeholders 11
-// and 21, the face readers of the scaler / sharpening / dither 34-36) are untouched - the removal is exactly the wired TD rows, not a
-// blanket clear. No bar here is numeric.
+// RED on 74653bd4b: the vector-demand, camera and face rows are still listed in UnwiredConsumers(), so the wired assertions fail.
+// Negative controls: the rows that stay are still listed with their reasons; the non-TD unwired rows (chroma_upscale placeholders 11 / 21,
+// the scaler / sharpening / dither face readers 34-36) are untouched - the removal is exactly the wired rows, not a blanket clear.
 
 #include <VP-V/core/ProductCatalog.h>
 
@@ -45,24 +49,28 @@ namespace CatalogUnwiredTdTestsNs
 	TEST_CLASS(CatalogUnwiredTdTests)
 	{
 	public:
-		TEST_METHOD(WiredTemporalDetailRowsAreNoLongerListedAsUnwired)
+		TEST_METHOD(RowsReadByTheTdHostUnitAreNoLongerListedAsUnwired)
 		{
 			// Fixture: the rows still exist in the catalog (wiring removes the "unwired" entry, never the row).
-			for (uint16_t id : { Row(10), VectorTd(), CameraTd(), Row(26) })
+			for (uint16_t id : { VectorTd(), CameraTd(), Row(32), Row(33) })
 				Assert::IsTrue(RowExists(id), L"fixture: the TD row is in the catalog");
-			Assert::IsNull(UnwiredConsumerOf(Row(10)), L"TD module row (10): wired (shadow read path)");
 			Assert::IsNull(UnwiredConsumerOf(VectorTd()), L"TD vector-demand row: wired (want(C::TemporalDetail, tdActive))");
-			Assert::IsNull(UnwiredConsumerOf(CameraTd()), L"TD camera row: wired");
-			Assert::IsNull(UnwiredConsumerOf(Row(26)), L"TD source-geometry read path row (26): wired");
+			Assert::IsNull(UnwiredConsumerOf(CameraTd()), L"TD camera row: wired (declared in the TD raising demand)");
+			Assert::IsNull(UnwiredConsumerOf(Row(32)), L"TD face (luma) row 32: wired (kFaceMask read while face_detect is on)");
+			Assert::IsNull(UnwiredConsumerOf(Row(33)), L"TD face (chroma) row 33: wired (kFaceMask read while face_detect is on)");
 		}
 
-		TEST_METHOD(ReservedEngineAndFocusRuleRowsStayDeclaredOnly)
+		TEST_METHOD(PicturePassEngineAndFocusRuleRowsStayDeclaredOnly)
 		{
+			const UnwiredConsumer* m10 = UnwiredConsumerOf(Row(10));
 			const UnwiredConsumer* e24 = UnwiredConsumerOf(Row(24));
 			const UnwiredConsumer* e25 = UnwiredConsumerOf(Row(25));
+			const UnwiredConsumer* g26 = UnwiredConsumerOf(Row(26));
 			const UnwiredConsumer* f31 = UnwiredConsumerOf(Row(31));
+			Assert::IsNotNull(m10, L"module row (10) stays listed: its reads are the picture pass's (scope 6)");
 			Assert::IsNotNull(e24, L"engine precursors row (24) stays listed: no engine call (scope 6)");
 			Assert::IsNotNull(e25, L"engine outputs row (25) stays listed: no engine call (scope 6)");
+			Assert::IsNotNull(g26, L"source-geometry row (26) stays listed: the read path does not read it");
 			Assert::IsNotNull(f31, L"TD focus rule row (31) stays listed until the picture pass");
 			Assert::IsTrue(std::string(e24->note).find("engine reserved") != std::string::npos, L"row 24 keeps its reason");
 			Assert::IsTrue(std::string(e25->note).find("engine reserved") != std::string::npos, L"row 25 keeps its reason");
