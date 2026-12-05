@@ -302,16 +302,26 @@ namespace VideoProcessorTest
 						Assert::IsTrue(guarded.Apply(gpu, dispatch, frameOf(tex), on, outGuard), ExtendedRangeGpuProbe::ToWide(guarded.LastError()).c_str());
 						VpDebander::Params off = params;
 						off.grainGuard = false;
+						// DB-9 (P-REPAIR): "legacy" is SWITCHED - the guard on for a frame first, then off - so "off = the never-switched
+						// module byte for byte" compares two different histories (it compared two identical configurations before).
+						pl_frame outSwitchedOn{};
+						Assert::IsTrue(legacy.Apply(gpu, dispatch, frameOf(tex), on, outSwitchedOn), ExtendedRangeGpuProbe::ToWide(legacy.LastError()).c_str());
 						Assert::IsTrue(legacy.Apply(gpu, dispatch, frameOf(tex), off, outLegacy), ExtendedRangeGpuProbe::ToWide(legacy.LastError()).c_str());
 						const std::vector<uint16_t> rawNever = readback(outNever.planes[0].texture);
 						const std::vector<uint16_t> rawLegacy = readback(outLegacy.planes[0].texture);
-						const double rg = GrainModel::Rms(toCodes(readback(outGuard.planes[0].texture)) - ramp, margin) / source;
+						const std::vector<uint16_t> rawGuard = readback(outGuard.planes[0].texture);
+						const double rg = GrainModel::Rms(toCodes(rawGuard) - ramp, margin) / source;
 						const double rl = GrainModel::Rms(toCodes(rawLegacy) - ramp, margin) / source;
 						char text[160];
-						snprintf(text, sizeof(text), "%s grain %.1f codes, threshold %.0f: guard %.3f legacy %.3f", soft ? "soft" : "white", sigma8, threshold, rg, rl);
+						snprintf(text, sizeof(text), "%s grain %.1f codes, threshold %.0f: guard %.3f legacy %.3f", soft ? "soft" : "white", sigma8,
+							threshold, rg, rl);
 						Logger::WriteMessage(text);
 						const std::wstring wtext(text, text + strlen(text));
-						Assert::IsTrue(rawLegacy == rawNever, (L"off: the established debander byte for byte; " + wtext).c_str());
+						Assert::IsTrue(rawLegacy == rawNever, (L"off: the never-switched module byte for byte after a guarded frame; " + wtext).c_str());
+						// Control: the byte-for-byte comparison can fail - the guarded output differs from the off reference where the
+						// guard acts (0.5-code grain: the plain debander thins it, the guard keeps it).
+						if (sigma8 == 0.5)
+							Assert::IsFalse(rawGuard == rawNever, (L"control: guard on differs from the off reference; " + wtext).c_str());
 						Assert::IsTrue(rg > 0.95 && rg < 1.05, wtext.c_str());
 						if (sigma8 == 0.5) Assert::IsTrue(rl < 0.8, wtext.c_str());
 						pl_tex_destroy(gpu, &tex);
@@ -1324,9 +1334,18 @@ namespace VideoProcessorTest
 			const double cbGrainStrong = zoneRms(cbStrong, CW, 58, 86, 12, 52, 512.0f * kCodeUnit);
 			const double crGrainIn = zoneRms(crData, CW, 58, 86, 12, 52, 512.0f * kCodeUnit);
 			const double crGrainStrong = zoneRms(crStrong, CW, 58, 86, 12, 52, 512.0f * kCodeUnit);
-			Assert::IsTrue(yGrainStrong > 0.90 * yGrainIn, L"P10 grain guard preserves >90% of luma grain RMS");
-			Assert::IsTrue(cbGrainStrong > 0.88 * cbGrainIn, L"P10c grain guard preserves >88% of Cb grain RMS");
-			Assert::IsTrue(crGrainStrong > 0.88 * crGrainIn, L"P10c grain guard preserves >88% of Cr grain RMS");
+			// DB-9 (P-REPAIR): the bar is the private split's (VpDebanderKeepsGrainWithoutVectors: 0.95..1.05), not 0.90 / 0.88.
+			// Physics: the split passes the high band through exactly and debands only the P10 base, and Zone 1 is a flat pedestal
+			// (its base is flat), so the grain RMS may move only by the base's own residual grain (a 6 px Gaussian of sigma-3 grain:
+			// < 0.05 of its RMS); the upper bound catches added grain (the debander synthesises none).
+			char grainText[200];
+			snprintf(grainText, sizeof(grainText), "grain RMS kept: Y %.4f, Cb %.4f, Cr %.4f", yGrainStrong / yGrainIn,
+				cbGrainStrong / cbGrainIn, crGrainStrong / crGrainIn);
+			Logger::WriteMessage(grainText);
+			const std::wstring wGrain(grainText, grainText + strlen(grainText));
+			Assert::IsTrue(yGrainStrong > 0.95 * yGrainIn && yGrainStrong < 1.05 * yGrainIn, (L"P10 luma grain RMS in [0.95, 1.05]; " + wGrain).c_str());
+			Assert::IsTrue(cbGrainStrong > 0.95 * cbGrainIn && cbGrainStrong < 1.05 * cbGrainIn, (L"P10c Cb grain RMS in [0.95, 1.05]; " + wGrain).c_str());
+			Assert::IsTrue(crGrainStrong > 0.95 * crGrainIn && crGrainStrong < 1.05 * crGrainIn, (L"P10c Cr grain RMS in [0.95, 1.05]; " + wGrain).c_str());
 
 			// 1c. Extended-range BTB (< 0.0) and WTW (> 1.0) in Zone 3 stay strictly unclamped on luma and chroma!
 			float maxBtbY = -1e9f, minWtwY = 1e9f;
@@ -1338,6 +1357,33 @@ namespace VideoProcessorTest
 					minWtwY = (std::min)(minWtwY, yStrong[static_cast<size_t>(y) * W + x]);
 			Assert::IsTrue(maxBtbY < -0.10f, L"luma BTB (-0.15) stays strictly below 0.0 (unclamped)");
 			Assert::IsTrue(minWtwY > 1.12f, L"luma WTW (+1.18) stays strictly above 1.0 (unclamped)");
+			// DB-9 (P-REPAIR): a FLAT BTB / WTW patch has nothing to deband (avg == base == c), so it may not drift at all; the
+			// bar is 1 code (1/1023): the only physical drift is the P10 base's Gaussian tail from the other half (>= 20 px away,
+			// < 0.4 code). The old bars let -0.15 drift to -0.10 (51 codes).
+			auto flatDrift = [](const std::vector<float>& img, int w, int x0, int x1, int y0, int y1, float level) {
+				float worst = 0.0f;
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+						worst = (std::max)(worst, std::fabs(img[static_cast<size_t>(y) * w + x] - level));
+				return worst;
+			};
+			const float driftBtbY = flatDrift(yStrong, W, 308, 364, 12, 44, -0.15f);
+			const float driftWtwY = flatDrift(yStrong, W, 308, 364, 84, 116, 1.18f);
+			const float driftBtbCb = flatDrift(cbStrong, CW, 154, 182, 6, 22, -0.12f);
+			const float driftWtwCb = flatDrift(cbStrong, CW, 154, 182, 42, 58, 1.15f);
+			char driftText[200];
+			snprintf(driftText, sizeof(driftText), "flat drift (codes): Y BTB %.4f WTW %.4f, Cb BTB %.4f WTW %.4f", driftBtbY / kCodeUnit,
+				driftWtwY / kCodeUnit, driftBtbCb / kCodeUnit, driftWtwCb / kCodeUnit);
+			Logger::WriteMessage(driftText);
+			const std::wstring wDrift(driftText, driftText + strlen(driftText));
+			Assert::IsTrue(driftBtbY <= kCodeUnit && driftWtwY <= kCodeUnit, (L"luma flat BTB / WTW within 1 code; " + wDrift).c_str());
+			Assert::IsTrue(driftBtbCb <= kCodeUnit && driftWtwCb <= kCodeUnit, (L"Cb flat BTB / WTW within 1 code; " + wDrift).c_str());
+			// Negative control: the old bar admitted a 51-code drift; the new one rejects a drift of 2 codes on the same patch.
+			std::vector<float> drifted = yStrong;
+			for (int y = 12; y < 44; ++y)
+				for (int x = 308; x < 364; ++x)
+					drifted[static_cast<size_t>(y) * W + x] += 2.0f * kCodeUnit;
+			Assert::IsTrue(flatDrift(drifted, W, 308, 364, 12, 44, -0.15f) > kCodeUnit, L"control: a 2-code drift fails the bar");
 
 			float maxBtbCb = -1e9f, minWtwCb = 1e9f;
 			for (int y = 6; y < 22; ++y)
@@ -2277,6 +2323,12 @@ namespace VideoProcessorTest
 				memo.SetGpuDispatcherPresent(true);
 				memo.SetGpuBudget(true, uint64_t(1) << 29);
 
+				// P6-TR-TESTS (S03 N9, ruling OD-24 = prepair-spec.md E3b + prepair-e3b-api.md): a cropped frame no longer skips
+				// P11 / kBandMemo outright; it asks for their CROP variants (key crop = the active rect) and keeps the skip only
+				// as the visible fallback when the owner declines. These two fills therefore also serve the crop axis, COUNT the
+				// crop-keyed requests and decline them (they only hold uncropped data), so the no-bleed pins below still hold.
+				int bandCropAsks = 0, p11CropAsks = 0;
+				VpSkeleton::VariantKey p11CropKey;
 				VpSkeleton::OwnerFill bandFill;
 				bandFill.view = true;
 				bandFill.frameScoped = true;
@@ -2285,9 +2337,16 @@ namespace VideoProcessorTest
 					| VpSkeleton::VariantKey::kAxisScale
 					| VpSkeleton::VariantKey::kAxisSigma
 					| VpSkeleton::VariantKey::kAxisStage
+					| VpSkeleton::VariantKey::kAxisCrop
 					| VpSkeleton::VariantKey::kAxisParam0
 					| VpSkeleton::VariantKey::kAxisParam1;
-				bandFill.fill = [uncroppedBandTex, hw, hh](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				bandFill.fill = [uncroppedBandTex, hw, hh, &bandCropAsks](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+					VpSkeleton::OwnerFillOutput& out) {
+					if (req.variant.HasCrop())
+					{
+						++bandCropAsks;
+						return false;   // uncropped data only: decline the crop variant (the reader's visible fallback)
+					}
 					out.gpu.resource = const_cast<void*>(static_cast<const void*>(uncroppedBandTex));
 					out.gpu.view = const_cast<void*>(static_cast<const void*>(uncroppedBandTex));
 					out.gpu.width = static_cast<uint32_t>(hw);
@@ -2300,7 +2359,21 @@ namespace VideoProcessorTest
 				VpSkeleton::OwnerFill p11Fill;
 				p11Fill.view = true;
 				p11Fill.frameScoped = true;
-				p11Fill.fill = [s1Tex, s1W, s1H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				// Every axis is served so that whatever key shape the reader builds reaches this fill (the E3b key shape is
+				// "plane 0, size = luma w x h, crop"); uncropped requests are answered exactly as before.
+				p11Fill.variantAxes = VpSkeleton::VariantKey::kAxisPlane | VpSkeleton::VariantKey::kAxisSize
+					| VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
+					| VpSkeleton::VariantKey::kAxisSigma | VpSkeleton::VariantKey::kAxisPrecision
+					| VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisCrop
+					| VpSkeleton::VariantKey::kAxisParam0 | VpSkeleton::VariantKey::kAxisParam1;
+				p11Fill.fill = [s1Tex, s1W, s1H, &p11CropAsks, &p11CropKey](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+					VpSkeleton::OwnerFillOutput& out) {
+					if (req.variant.HasCrop())
+					{
+						++p11CropAsks;
+						p11CropKey = req.variant;
+						return false;   // uncropped data only: decline the crop variant
+					}
 					out.gpu.resource = const_cast<void*>(static_cast<const void*>(s1Tex));
 					out.gpu.view = const_cast<void*>(static_cast<const void*>(s1Tex));
 					out.gpu.width = static_cast<uint32_t>(s1W);
@@ -2319,8 +2392,13 @@ namespace VideoProcessorTest
 				p.grainSplit = true;
 				p.memo = &memo;
 
-				// (a) Cropped active picture {0, 24, 320, 156}: skips uncropped P11 and uncropped kBandMemo visibly,
+				// (a) Cropped active picture {0, 24, 320, 156}: never uses the uncropped P11 / kBandMemo, declines visibly,
 				//     preserves bar rows == 64, and keeps active border row y = 24 free of black-bar pull-down!
+				//     P6-TR-TESTS (OD-24 = E3b): the superseded pins were the exact "uncropped ... skipped" reason texts; the
+				//     reader now asks for the crop variants first, so the reasons must be visible (non-empty), and the asks are
+				//     observed at the fills. P11's key rect is in its product plane's own pixels (luma W x H per prepair-e3b-api):
+				//     {x 0, y barH, w W, h H - 2 barH}, the same rect as croppedFrame.crop.
+				//     RED at c9a7edae8 (0 crop asks: the reader skips before acquiring). GREEN when the P-REPAIR E3b blue slice lands.
 				pl_frame croppedFrame = baseFrame;
 				croppedFrame.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
 				p.sequence = 601u;
@@ -2328,9 +2406,14 @@ namespace VideoProcessorTest
 				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p, outCropped));
 				Assert::AreEqual(0ull, mod.BandMemoHits(), L"S5-H1: cropped frame must NOT acquire uncropped kBandMemo");
 				Assert::AreEqual(1ull, mod.BandMemoFallbacks());
-				Assert::AreEqual(std::string("active crop excludes bars (uncropped band_memo skipped to prevent bar bleed)"),
-					mod.LastBandMemoFallback());
-				Assert::IsTrue(mod.LastGrainGuardFallback().find("active crop excludes bars (uncropped P11 skipped to prevent bar bleed)") != std::string::npos);
+				Assert::IsFalse(mod.LastBandMemoFallback().empty(), L"S5-H1 + E3b: the kBandMemo decline on a cropped frame is visible");
+				Assert::IsFalse(mod.LastGrainGuardFallback().empty(), L"S5-H1 + E3b: the P11 decline on a cropped frame is visible");
+				Assert::IsTrue(bandCropAsks >= 1, L"E3b: the cropped frame asks for the kBandMemo CROP variant (not a plain skip)");
+				Assert::IsTrue(p11CropAsks >= 1, L"E3b: the cropped frame asks for the P11 CROP variant (not a plain skip)");
+				Assert::IsTrue(p11CropKey.cropX == 0u && p11CropKey.cropY == static_cast<uint32_t>(barH)
+					&& p11CropKey.cropW == static_cast<uint32_t>(W) && p11CropKey.cropH == static_cast<uint32_t>(H - 2 * barH),
+					L"E3b: the P11 crop key is the active rect in luma pixels");
+				const int bandAsksCropped = bandCropAsks, p11AsksCropped = p11CropAsks;
 
 				const std::vector<double> croppedCodes = downloadCodes(outCropped.planes[0].texture);
 				memo.OnSeal(601u);
@@ -2356,6 +2439,8 @@ namespace VideoProcessorTest
 				memo.OnSeal(602u);
 				Assert::IsTrue(croppedCodes[barH * W + W / 2] - uncroppedCodes[barH * W + W / 2] > 15.0,
 					L"S5-H1 negative control: uncropped frame must exhibit >15-code black-bar pull-down at y=24");
+				Assert::IsTrue(bandCropAsks == bandAsksCropped && p11CropAsks == p11AsksCropped,
+					L"E3b control: an uncropped frame asks for no crop variant (the counters count crop-keyed asks only)");
 
 				// Re-verify cropped frame under the exact same wide threshold 900.0 STILL has zero bar pull-down!
 				VpDebander::Params pCroppedWide = pUncropped;
@@ -2373,6 +2458,8 @@ namespace VideoProcessorTest
 			}
 
 			// 2. Shared kP10GrainSplit path with active crop offered in SourcePlanes:
+			//    (OD-24 = prepair-spec.md E3a: the owner takes the rect from the KEY only, never from these P13 crop facts; the
+			//    cropped debander asks for the P10 crop variant. Its counters are prepair's R-E3-d; the bar pins here are unchanged.)
 			{
 				Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
 				VpSkeleton::SkeletonMemo memo;
@@ -2481,6 +2568,28 @@ namespace VideoProcessorTest
 				memo.BindLane(std::move(laneSrc), {});
 				Assert::IsTrue(memo.LaneBound(), L"HIGH-NEW-02 precondition: memo must have AnalysisLane bound");
 
+				// P6-TR-TESTS (S03 N9, ruling OD-24 = prepair-spec.md E3a): the cropped frame now asks for the P10 CROP variant
+				// (key rect = the active rect) instead of skipping P10 outright. The lane slot only matches the uncropped key, so a
+				// crop key goes to the owner. This stand-in owner serves the crop axis, COUNTS crop-keyed asks and declines every
+				// ask (it holds nothing), so the reader's visible fallback and the no-bleed pins below are unchanged.
+				int p10CropAsks = 0;
+				VpSkeleton::VariantKey p10CropKey;
+				VpSkeleton::OwnerFill declineP10;
+				declineP10.view = true;
+				declineP10.frameScoped = true;
+				declineP10.variantAxes = G::VariantOwner::ServedAxes() | VpSkeleton::VariantKey::kAxisCrop;
+				declineP10.fill = [&p10CropAsks, &p10CropKey](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+					VpSkeleton::OwnerFillOutput&) {
+					if (req.variant.HasCrop())
+					{
+						++p10CropAsks;
+						p10CropKey = req.variant;
+					}
+					return false;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(declineP10)) == Reg::Registered);
+
 				VpDebander::Module mod;
 				struct ModCleanup { pl_gpu g; VpDebander::Module& m; ~ModCleanup() { m.Release(g); } } modCleanup{ gpu, mod };
 
@@ -2502,8 +2611,15 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0, laneP10Hits, L"HIGH-NEW-02: cropped frame under LaneBound()==true must NOT acquire uncropped LaneSlot P10");
 				Assert::AreEqual(0ull, mod.GrainGuardHits(), L"HIGH-NEW-02: cropped frame must report 0 GrainGuardHits");
 				Assert::AreEqual(1ull, mod.GrainGuardFallbacks(), L"HIGH-NEW-02: cropped frame must record visible GrainGuardFallback");
-				Assert::IsTrue(mod.LastGrainGuardFallback().find("uncropped P10/P10c skipped") != std::string::npos,
+				// E3a (superseded pin: the exact "uncropped P10/P10c skipped" reason): the reason must be visible, and the
+				// crop-variant ask must reach the owner with the active rect {x 0, y barH, w W, h H - 2 barH} in luma pixels
+				// (the debander's own active pixel rect of croppedFrame.crop). RED at c9a7edae8 (0 asks). GREEN with E3a.
+				Assert::IsFalse(mod.LastGrainGuardFallback().empty(),
 					ExtendedRangeGpuProbe::ToWide("HIGH-NEW-02 fallback reason: " + mod.LastGrainGuardFallback()).c_str());
+				Assert::IsTrue(p10CropAsks >= 1, L"E3a: the cropped frame asks for the P10 CROP variant (not a plain skip)");
+				Assert::IsTrue(p10CropKey.cropX == 0u && p10CropKey.cropY == static_cast<uint32_t>(barH)
+					&& p10CropKey.cropW == static_cast<uint32_t>(W) && p10CropKey.cropH == static_cast<uint32_t>(H - 2 * barH),
+					L"E3a: the P10 crop key is the active rect in luma pixels");
 				const std::vector<double> codes24 = downloadCodes(out24.planes[0].texture);
 				memo.OnSeal(620u);
 				Assert::AreEqual(64.0, codes24[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=24): bar row y=barH-1 untouched at 64");
@@ -2526,6 +2642,7 @@ namespace VideoProcessorTest
 
 				// (c) Mandatory same-input negative control (uncropped crop = {0,0,0,0}, thr = 900.0):
 				//     acquires uncropped LaneSlot P10 (laneP10Hits == 1) and bleeds > 15 codes of black-bar pull-down onto y = barH!
+				const int p10AsksCropped = p10CropAsks;
 				pl_frame uncroppedFrame = baseFrame;
 				uncroppedFrame.crop = { 0.0f, 0.0f, 0.0f, 0.0f };
 				VpDebander::Params pUncrop = p900;
@@ -2535,6 +2652,7 @@ namespace VideoProcessorTest
 					ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
 				Assert::AreEqual(1, laneP10Hits,
 					L"HIGH-NEW-02 negative control: uncropped frame under LaneBound()==true must genuinely hit LaneSlot P10");
+				Assert::AreEqual(p10AsksCropped, p10CropAsks, L"E3a control: an uncropped frame asks for no P10 crop variant");
 				const std::vector<double> uncropCodes = downloadCodes(outUncrop.planes[0].texture);
 				memo.OnSeal(622u);
 				Assert::IsTrue(codes900[barH * W + W / 2] - uncropCodes[barH * W + W / 2] > 15.0,
