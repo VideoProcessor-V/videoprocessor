@@ -6,7 +6,6 @@
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
-#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
@@ -819,7 +818,7 @@ namespace VpFrameAnalysis
 					state.how = FindSharedViewOf12(sequence, state.source, state.shared, host) ? 1 : 2;
 					if (state.how == 2)
 						VPV_COMPUTE_ONCE_PRIVATE_AT_ERA("analysis.tap12", sequence, "source-look-ahead samples",
-							state.monitor ? state.monitor->LookAheadEra() : 0);
+							state.lookAheadEra ? state.lookAheadEra() : 0);
 				}
 				if (state.how == 1)
 					return x >= 0 && y >= 0 && x < static_cast<int>(state.shared.width) && y < static_cast<int>(state.shared.height) ?
