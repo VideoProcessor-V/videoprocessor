@@ -220,6 +220,86 @@ namespace VideoProcessorTest
 			return r;
 		}
 
+		// MO-22: the SHARED stream's published pairs of one run (forward / backward flow and costs per pair, in pair order). Frames are
+		// submitted one at a time and each pair taken before the next frame, so the hint chain is the same in every run.
+		struct SharedPairs
+		{
+			bool engineMissing = false;
+			std::string error;
+			std::vector<std::vector<int16_t>> forward, backward;
+			std::vector<std::vector<uint8_t>> forwardCost, backwardCost;
+		};
+
+		inline SharedPairs RunSharedPairs(ID3D11Device* device, const Pan& pan, bool cameraConsumes, bool everydayHints, int pairs)
+		{
+			SharedPairs r;
+			Producer p;
+			p.SetTemporalHints(Producer::HintConsumer::Camera, false);
+			p.SetTemporalHints(Producer::HintConsumer::Other, everydayHints);
+			p.SetCameraConsumes(cameraConsumes);
+			Assert::IsTrue(p.Start(device, NvOpticalFlow::Preset::Slow), L"producer started");
+			p.Submit(1, 1, pan.Frame(0));
+			for (int i = 1; i <= pairs; ++i)
+			{
+				p.Submit(static_cast<uint64_t>(i) + 1, 1, pan.Frame(i));
+				const MotionAhead::FlowPtr flow = WaitPair(p, static_cast<uint64_t>(i), static_cast<uint64_t>(i) + 1);
+				if (!flow)
+				{
+					r.error = p.Error();
+					r.engineMissing = i == 1 && EngineMissing(r.error);
+					p.Stop();
+					if (!r.engineMissing)
+						Assert::Fail(Wide("pair " + std::to_string(i) + " was not produced: " + r.error).c_str());
+					return r;
+				}
+				r.forward.push_back(flow->forward);
+				r.backward.push_back(flow->backward);
+				r.forwardCost.push_back(flow->forwardCost);
+				r.backwardCost.push_back(flow->backwardCost);
+			}
+			p.Stop();
+			return r;
+		}
+
+		// The distance between two runs' shared pairs: the number of differing elements over every pair's four fields (flow
+		// components and cost bytes), and whether any field differs in size (a layout change is never within tolerance).
+		struct RunDistance
+		{
+			uint64_t differing = 0, compared = 0;
+			bool layout = false;
+		};
+
+		template<class T>
+		inline void CountDiff(const std::vector<std::vector<T>>& a, const std::vector<std::vector<T>>& b, RunDistance& d)
+		{
+			if (a.size() != b.size())
+			{
+				d.layout = true;
+				return;
+			}
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				if (a[i].size() != b[i].size())
+				{
+					d.layout = true;
+					continue;
+				}
+				for (size_t k = 0; k < a[i].size(); ++k)
+					d.differing += a[i][k] != b[i][k] ? 1u : 0u;
+				d.compared += a[i].size();
+			}
+		}
+
+		inline RunDistance Distance(const SharedPairs& a, const SharedPairs& b)
+		{
+			RunDistance d;
+			CountDiff(a.forward, b.forward, d);
+			CountDiff(a.backward, b.backward, d);
+			CountDiff(a.forwardCost, b.forwardCost, d);
+			CountDiff(a.backwardCost, b.backwardCost, d);
+			return d;
+		}
+
 		struct RecordingHost : VpMotion::IVectorEngineHost
 		{
 			std::vector<FallbackCatalog::Decision> decisions;
@@ -595,6 +675,79 @@ namespace VideoProcessorTest
 				std::to_string(run.stats.pairs) + ", camera " + std::to_string(run.stats.cameraPairs) + " (hinted " +
 				std::to_string(run.stats.cameraHintedPairs) + "); opt-in run: camera hinted " + std::to_string(control.stats.cameraHintedPairs) +
 				"/" + std::to_string(control.stats.cameraPairs) + "\n").c_str());
+		}
+
+		// MO-22 (conformance register; owner decision P-NVOF-SPLIT 2026-12-05): the camera session is SEPARATE, so wanting the camera
+		// fit leaves the shared stream bit-identical. The same synthetic 24p pan (16 continuous pairs) runs through the real producer
+		// with the camera fit consuming and without; the shared stream's published pairs (forward / backward flow and costs) must be
+		// byte-identical pair by pair.
+		// NVOF run-to-run determinism is MEASURED first, not assumed: three camera-off runs; the noise floor is the largest distance
+		// between any two of them (0 = deterministic, then the comparison is exact). The camera run must be within that floor of EVERY
+		// camera-off run (the floor is the derived tolerance: a separate session may not move the shared stream more than the engine
+		// moves itself between identical runs).
+		// Fails on the base: with the camera consuming the base ran the shared stream UNHINTED (the camera setting governed every pair),
+		// so its pairs differ from the hinted camera-off runs (the R1 slow-pan bias +0.036 -> +0.464 px).
+		// Negative control: the same frames with the everyday hints off (SetTemporalHints(Other, false)) must be FURTHER from the
+		// camera-off runs than the noise floor: proof that the comparison sees a hints change at all.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TheSharedStreamIsBitIdenticalWithAndWithoutTheCameraOnHardware)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TheSharedStreamIsBitIdenticalWithAndWithoutTheCameraOnHardware)
+		{
+			using namespace NvofCameraStream;
+			const char* test = "TheSharedStreamIsBitIdenticalWithAndWithoutTheCameraOnHardware";
+			CComPtr<IDXGIAdapter1> nvidia;
+			CComPtr<ID3D11Device> device;
+			if (!NvidiaDeviceOrSkip(test, nvidia, device))
+				return;
+			NvOpticalFlow::Sessions::ResetForTest();
+			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			const Pan pan(1280, 720, 6, 2, 1212u);
+			constexpr int N = 16;
+
+			SharedPairs off[3];
+			for (SharedPairs& run : off)
+			{
+				run = RunSharedPairs(device, pan, false, true, N);
+				if (run.engineMissing)
+				{
+					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + run.error);
+					return;
+				}
+			}
+			uint64_t noise = 0;
+			for (int a = 0; a < 3; ++a)
+				for (int b = a + 1; b < 3; ++b)
+				{
+					const RunDistance d = Distance(off[a], off[b]);
+					Assert::IsFalse(d.layout, L"identical camera-off runs publish the same pair layout");
+					noise = (std::max)(noise, d.differing);
+				}
+			char line[256];
+			std::snprintf(line, sizeof(line), "NVOF run-to-run: %s (largest distance between three camera-off runs: %llu elements)\n",
+				noise == 0 ? "deterministic, exact comparison" : "NOT deterministic, the measured floor is the tolerance",
+				static_cast<unsigned long long>(noise));
+			Logger::WriteMessage(line);
+
+			const SharedPairs camera = RunSharedPairs(device, pan, true, true, N);
+			Assert::IsFalse(camera.engineMissing, L"the engine ran in the camera-off runs, so it must run here");
+			for (int a = 0; a < 3; ++a)
+			{
+				const RunDistance d = Distance(camera, off[a]);
+				Assert::IsFalse(d.layout, L"the camera run publishes the same shared pair layout");
+				Assert::IsTrue(d.differing <= noise, Wide("the camera run moved the shared stream: " + std::to_string(d.differing) +
+					" of " + std::to_string(d.compared) + " elements differ from camera-off run " + std::to_string(a) + " (floor " +
+					std::to_string(noise) + ")").c_str());
+			}
+
+			const SharedPairs unhinted = RunSharedPairs(device, pan, false, false, N);
+			Assert::IsFalse(unhinted.engineMissing);
+			for (int a = 0; a < 3; ++a)
+			{
+				const RunDistance d = Distance(unhinted, off[a]);
+				Assert::IsTrue(d.layout || d.differing > noise, Wide("negative control: hints off must be seen (" + std::to_string(d.differing) +
+					" differing elements, floor " + std::to_string(noise) + ")").c_str());
+			}
 		}
 
 		// Red D (hardware): with the camera consuming, exactly one Engine and at most one Camera session are open on the GPU after every
