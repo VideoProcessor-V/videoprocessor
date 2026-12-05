@@ -8970,7 +8970,6 @@ namespace Tests
 			// Control 2: r210 limited presents exactly r210 auto (no change).
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("Ina2R210FullRangeMatchesR10bThroughTheRenderer")) return;
-			const ScratchCaptureFolder shots(L"vp-ina2-a3");
 			auto present = [&](VideoFrameEncoding e, const char* range) -> std::vector<int>
 			{
 				const std::string name = Ina2EncodingName(e) + " " + range;
@@ -9014,7 +9013,6 @@ namespace Tests
 			// pathway with the same settings lists nothing of it (no leak from the VP-V runs before it).
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath")) return;
-			const ScratchCaptureFolder shots(L"vp-ina2-b2");
 			const std::string id = "source range override";
 			auto run = [&](VideoFrameEncoding e, const std::string& settings, const std::string& name) -> RunResult
 			{
@@ -9163,7 +9161,6 @@ namespace Tests
 			// the CPU route, no failure). RED on c9a7edae8 (no hook) and on c9a7 + C0 (aborts); GREEN with C.
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure")) return;
-			const ScratchCaptureFolder shots(L"vp-ina2-c1");
 			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
 			const std::wstring one = L"1";
 			for (const VideoFrameEncoding e : { VideoFrameEncoding::R210, VideoFrameEncoding::BGRA_8BIT })
