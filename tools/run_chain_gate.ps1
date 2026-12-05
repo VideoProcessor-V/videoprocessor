@@ -287,7 +287,11 @@ try {
     $gateClip = "D:\testclips\gate\gate_h264.mp4"
     if (-not $env:VP_TEST_FILTER_CLIP) {
         if (Test-Path $gateClip) { $env:VP_TEST_FILTER_CLIP = $gateClip }
-        else { "NOTE: $gateClip is absent and VP_TEST_FILTER_CLIP is unset: FileSourceLavVpRendererPlaysSeeksStepsAndStops reports SKIP-NO-FOOTAGE (fails under VP_TEST_REQUIRE_FOOTAGE=1); run tools/make_gate_clips.ps1." }
+        else {
+            "NOTE: $gateClip is absent and VP_TEST_FILTER_CLIP is unset: " +
+                "FileSourceLavVpRendererPlaysSeeksStepsAndStops reports SKIP-NO-FOOTAGE (fails under VP_TEST_REQUIRE_FOOTAGE=1); " +
+                "run tools/make_gate_clips.ps1."
+        }
     }
     if ($env:VP_TEST_FILTER_CLIP -and -not (Test-Path $env:VP_TEST_FILTER_CLIP)) { "WARNING: VP_TEST_FILTER_CLIP=$($env:VP_TEST_FILTER_CLIP) does not exist; the clip test will fail" }
     # vstest writes "Test Run Failed." to stderr; under Stop that would end the script before the TRX

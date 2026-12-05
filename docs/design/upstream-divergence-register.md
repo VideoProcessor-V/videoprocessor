@@ -273,7 +273,8 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
   edits); no separate unpatched-libplacebo lane exists or is planned.
 - **L-4, `LibplaceboPluginVideoRenderer.cpp:504-508` (`SetPostStallResetTelemetrySuppressedUntil`).** A five-line out-of-line
   method body, every line tagged `// VPV-HOOK`, inside Bill's file. It is a VP-V-ADDED method on Bill's class (declared in
-  `LibplaceboPluginVideoRenderer.h:72` as a VPV-HOOK line, overriding the empty virtual added to `IRenderer.h:181`; it forwards to `m_renderer`), not an edit of any
+  `LibplaceboPluginVideoRenderer.h:72` as a VPV-HOOK line, overriding the empty virtual added to
+  `IRenderer.h:181`; it forwards to `m_renderer`), not an edit of any
   Bill line, so it has no `bill-line-edits.json` entry (that register holds only changed or wrapped Bill lines); it is counted
   in the honest H2 hook-lines baseline (`docs/audit/hook-lines-baseline.json`). Scope of the "0 out-of-line Bill methods under
   src/VP-V/" claim (`docs/audit/regraft-landed.json`, gate 5 OUT-OF-LINE-BILL-METHOD of `tools/check_bill_statements.py`): it
