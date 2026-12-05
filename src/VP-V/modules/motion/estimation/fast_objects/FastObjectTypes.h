@@ -789,7 +789,8 @@ namespace FastObjects
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
 		uint32_t activeTileCap = kDefaultActiveTileCap;            // M9: max 64x64 active tiles per frame (clamped [1, kMaxActiveTilesHardCap])
-		uint32_t stormCeiling = kDefaultStormCeiling;              // FC #10: key fast_object_storm_ceiling; clamped [1, kMaxBlobs]; default = the old literal 4
+		// FC #10: VP-V key rides the fast-object wiring item (not a key yet); clamped [1, kMaxBlobs]; default = the old literal 4
+		uint32_t stormCeiling = kDefaultStormCeiling;
 		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
 		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant
 		uint32_t dormantHeartbeatFrames = 0;                       // M9: 0 = derive from dormantHeartbeatSec & dt (clamped [2, 6]); > 0 = override

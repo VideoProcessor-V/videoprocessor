@@ -1842,7 +1842,8 @@ namespace FastObjects
 			tentativeHoldFrames_ < TentativeHoldFramesFor(cfg, in.dtFromPrevSec) && trajectory_.HasPromisingTentativeTrack())
 		{
 			// Keep Active awake cleanly while a strong multi-frame tentative track is completing Stage B confirmation
-			// (bounded by TentativeHoldFramesFor, the idle time in seconds with the confirmation window as floor, and gated by the same bright clutter-storm ceiling as Dormant wake).
+			// (bounded by TentativeHoldFramesFor, the idle time in seconds with the confirmation window as floor,
+			// and gated by the same bright clutter-storm ceiling as Dormant wake).
 			++tentativeHoldFrames_;
 			dormantTick_ = 0;
 			currentMode_ = activeTier;
