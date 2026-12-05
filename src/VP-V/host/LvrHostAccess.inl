@@ -3018,6 +3018,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
 	ImplState* s = VpvHostStore::FindImpl(h);
+	bool rangeNotApplied = false;
 	const VideoFrameSampleRange preOverrideSampleRange =
 		image.repr.levels == PL_COLOR_LEVELS_FULL
 			? VideoFrameSampleRange::FULL
@@ -3060,15 +3061,19 @@ void VpvHostAccess::FinishUploadedImageRepr(
 					? PL_COLOR_LEVELS_FULL
 					: PL_COLOR_LEVELS_LIMITED;
 			}
-			else if (!s->sourceRangeCpuLogged)
+			else
 			{
-				s->sourceRangeCpuLogged = true;
-				DebugLog::Log(
-					"source_range %s: not applied to RGB on the CPU conversion path (native_rgb_ingest off); "
-					"the picture uses the format's range",
-					s->vpvSettings.sourceRange.c_str());
+				rangeNotApplied = true;
 			}
 		}
+	}
+	// The row follows the state every frame it can change: engaged while the override is dropped, released on every other frame.
+	if (s && (rangeNotApplied || s->sourceRangeRowEngaged))
+	{
+		s->SyncFallback(FallbackCatalog::SourceRangeOverride(
+			rangeNotApplied, s->vpvSettings.sourceRange, state.videoFrameEncoding,
+			!s->vpvSettings.nativeRgbIngest, s->rgbGpuFailed.load(std::memory_order_acquire)));
+		s->sourceRangeRowEngaged = rangeNotApplied;
 	}
 
 	if (!s || s->pipelineSlots.OriginalPathway() || !s->drawUploadAttempted)

@@ -679,7 +679,7 @@ struct VpvHostAccess::ImplState
 	bool dejudderMaskParamSet = false;
 	bool grainToleranceParamSet = false;
 	bool dejudderFillIgnoredLogged = false;
-	bool sourceRangeCpuLogged = false;
+	bool sourceRangeRowEngaged = false;
 	int sigmaDeltaDomainLogged = -1;
 	bool sigmaDeltaReorderLogged = false;
 	bool dejudderMaskNoSigmaLogged = false;
