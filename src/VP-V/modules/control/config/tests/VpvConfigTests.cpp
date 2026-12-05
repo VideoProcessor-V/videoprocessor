@@ -649,7 +649,8 @@ namespace
 		static const char* const kBoolKeys[] = { "camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
-			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive" };
+			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
+			"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };   // P-MOTION port of r2 1de0715c2: the fit keys
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
 		const QString vpv = VpvPath(path);
@@ -686,7 +687,8 @@ namespace
 			}
 			require(overlay->isEnabled() && overlay->count() == 4 && overlay->itemData(3).toString() == QStringLiteral("vectors"),
 				"the overlay offers off, labels, residual and vectors");
-			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder" })
+			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder",
+				"camera_fit_static_camera" })
 				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(true);
 			overlay->setCurrentIndex(2);
 			save(window);
@@ -695,7 +697,7 @@ namespace
 		std::string v;
 		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload vpv.cfg");
 		const char* const kSet[] = { "camera_model", "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate",
-			"camera_use_dejudder" };
+			"camera_use_dejudder", "camera_fit_static_camera" };
 		for (const char* key : kSet)
 			require(config.TryGetString("vpv.camera", key, v) && v == "on", (std::string("stored in [vpv.camera]: ") + key).c_str());
 		require(config.TryGetString("vpv.camera", "camera_model_overlay", v) && v == "residual", "the overlay is stored as residual");
@@ -716,12 +718,15 @@ namespace
 				!read.meas.temporalSeed && !read.meas.tinyMoverRoi, "the parser reads exactly the two measurement switches the page set");
 			require(read.use.dejudder && !read.use.grain && !read.use.detail && !read.use.dither && !read.use.deband && !read.use.filler,
 				"the parser reads exactly the wired consumer the page set (unwired consumers stay off)");
+			require(read.fit.staticCamera && !read.fit.waterExclude && !read.fit.dynTexture,
+				"P-MOTION (r2 1de0715c2): the parser reads exactly the one fit key the page set");
 			require(read.problems.empty() && read.unknownKeys.empty(), "the parser finds nothing invalid or unknown in the saved section");
 			std::set<std::string> cardKeys = { "camera_model", "camera_model_overlay" };
 			for (const char* key : kBoolKeys) cardKeys.insert(key);
 			std::set<std::string> parserKeys;
 			for (size_t i = 0; i < Vpv::Camera::kCameraKeyCount; ++i) parserKeys.insert(Vpv::Camera::kCameraKeys[i]);
-			require(cardKeys == parserKeys, "the card's keys equal CameraSettings kCameraKeys");
+			for (size_t i = 0; i < Vpv::Camera::kCameraFitKeyCount; ++i) parserKeys.insert(Vpv::Camera::kCameraFitKeys[i]);
+			require(cardKeys == parserKeys, "the card's keys equal CameraSettings kCameraKeys + kCameraFitKeys");
 			require(Vpv::Camera::Validate("camera_model_overlay", "residual") == Vpv::Camera::Verdict::Valid, "the validator accepts the page's overlay value");
 		}
 		{
@@ -5915,7 +5920,8 @@ namespace
 			"camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
-			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive"
+			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
+			"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera"   // P-MOTION port of r2 1de0715c2
 		};
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
