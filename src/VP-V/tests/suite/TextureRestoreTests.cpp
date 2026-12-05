@@ -2043,7 +2043,8 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modNoVeto.mod.Apply(gpu, dev.dispatch, LumaFrame(inputs[k]), pNoVeto, outNoVeto), Wide(modNoVeto.mod.LastError()).c_str());
 			}
 
-			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(), L"TR with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, modVeto.mod.SceneVectorVetoes(),
+				L"TR with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, modVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, modNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, modNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts references");

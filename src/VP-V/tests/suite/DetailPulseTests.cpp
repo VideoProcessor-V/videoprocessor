@@ -2308,7 +2308,8 @@ namespace DetailPulseTestsNs
 				Assert::IsTrue(dpNoVeto.mod.Apply(gpu, dispatch, frameOf(inputs[k]), pNoVeto, outNoVeto), W(dpNoVeto.mod.LastError().c_str()).c_str());
 			}
 
-			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(), L"DP with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(),
+				L"DP with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, dpVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, dpNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, dpNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts history");
