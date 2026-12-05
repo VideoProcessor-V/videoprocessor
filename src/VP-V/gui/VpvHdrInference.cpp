@@ -23,6 +23,7 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <VP-V/modules/input/signal/VpvVideoStateMeta.h>
+#include <VP-V/gui/HostFallbacks.h>
 
 #include <chrono>
 #include <memory>
@@ -342,13 +343,15 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 			callbacks.buildPushVideoState();
 		return 0;
 	}
+	// HI-1: the veto that cannot act is a visible fallback (raised while unsupported, released by a supported generation).
+	const std::string encodingText = CStringA(ToString(message->encoding)).GetString();
+	HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(!message->supported, encodingText));
 	if (!message->supported)
 	{
 		if (s.hdrVetoUnsupportedLoggedGeneration != message->generation)
 		{
-			DebugLog::Log( // VPV-FALLBACK gui-hdr-veto: MFC dialog unsupported capture format diagnostic, no renderer FallbackStatus
-				"newlldv SDR veto: picture statistics unavailable for capture format %s; the veto cannot act",
-				CStringA(ToString(message->encoding)).GetString());
+			DebugLog::Log("newlldv SDR veto: picture statistics unavailable for capture format %s; the veto cannot act",
+				encodingText.c_str());
 			s.hdrVetoUnsupportedLoggedGeneration = message->generation;
 		}
 		return 0;

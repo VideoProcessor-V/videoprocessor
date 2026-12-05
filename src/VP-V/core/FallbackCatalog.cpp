@@ -985,6 +985,14 @@ namespace FallbackCatalog
 		return engaged ? Engaged("DV deband", reason.empty() ? std::string("off (fallback)") : reason) : Released("DV deband");
 	}
 
+	Decision HdrVetoUnsupported(bool unsupported, const std::string& encoding)
+	{
+		if (!unsupported)
+			return Released("input.hdr_veto_unsupported");
+		return Engaged("input.hdr_veto_unsupported",
+			"HDR SDR veto: picture statistics unavailable for " + encoding + "; the veto cannot act");
+	}
+
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
@@ -1023,6 +1031,7 @@ namespace FallbackCatalog
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"input.hdr_veto_unsupported",
 			"motion",
 			"motion ahead P1",
 			"motion consumers",
