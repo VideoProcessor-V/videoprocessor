@@ -1362,7 +1362,7 @@ namespace VideoProcessorTest
 			// half px, so 2r + 1 (odd edge) + 1 (V3LowAt bilinear) + 1 (p10_base_at bilinear) = 13 full px; plus the ring
 			// (16 px luma / 8 px chroma) the split's taps see 29 / 21 px, past this patch's 20 / 10 px gaps to the other half
 			// and to Zone 2. Without a stop the halo beside an edge taller than ~3 thr is max m w(m) = 0.622 thr = 7.47 codes
-			// (measured 5.68 / 7.46 / 7.46); with the split's tap edge stop (feet above 1.5 thr dropped) the patch reads only
+			// (measured 5.68 / 7.46 / 7.46); with the split's tap edge stop (feet above 0.75 thr dropped) the patch reads only
 			// flat taps and the expected drift is ~0. The old bars let -0.15 drift to -0.10 (51 codes).
 			auto flatDrift = [](const std::vector<float>& img, int w, int x0, int x1, int y0, int y1, float level) {
 				float worst = 0.0f;
@@ -1400,15 +1400,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(minWtwCb > 1.10f, L"chroma Cb WTW (+1.15) stays strictly above 1.0 (unclamped)");
 
 			// 2. Negative control (a1): zero-tensor P11 vs strong-tensor P11 on the EXACT SAME input & P10/P10c split
-			//    proves P11 re_s1 tensor genuinely drives directional contour protection in Zone 2.
-			//    Under the split's halo stop (P-REPAIR BTB/WTW): the P10 base across the +28-code step at x = 240 reads
-			//    ~457.8 / 461.7 / 466.3 / 470.2 at x = 238..241 and is flat (450 / 478) 13 px (the base reach) away, so the
-			//    pixel's own foot is ~20.2 / 16.3 / 16.3 / 20.2 codes against the 1.5 thr = 18 bound: x = 238 and 241 are
-			//    stopped (left exactly as they are, whatever the tensor), x = 239 and 240 stay open. There the tensor alone
-			//    decides: the strong tensor puts the along-contour residual back (base == c), so m = |c - avg| >= ~11.8
-			//    codes keeps w ~0 (modelled error <= 0.12 code); the zero tensor leaves base = lowc, and a pixel whose far
-			//    tap pair is kept (|offset| >= 13 px, both taps flat) moves by |464 - lowc| ~2.3 codes (modelled mean error
-			//    0.40 vs 0.006 code). The control is measured on x = 239..240 so the stopped columns cannot dilute it.
+			//    proves P11 re_s1 tensor genuinely drives directional contour protection in Zone 2 (x = 238..241).
+			//    Under the split's halo stop (P-REPAIR BTB/WTW, spec REVISION 2, foot bound 0.75 thr = 9 codes) all four
+			//    columns stay open: the 5-point diagonal second differences of the P10 base across the +28-code step stay
+			//    within the bound there. The strong tensor puts the along-contour residual back (base == c) and keeps the
+			//    contour (modelled mean error 0.003 code); the zero tensor leaves base = lowc and moves it (modelled 0.34
+			//    code, up to 6.2 codes at x = 238 / 241), so the control is unchanged in form.
 			P10P11Rig zeroP11Rig(gpu);
 			VpDebander::Params zeroP11Params = params;
 			zeroP11Params.sequence = 202u;
@@ -1423,17 +1420,11 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0ull, debandZeroP11.mod.GrainGuardFallbacks(), L"zero-tensor P11 has zero fallbacks");
 
 			const std::vector<float> yZeroP11 = downloadR32f(outZeroP11.planes[0].texture, W, H);
-			double strongEdgeErr = 0.0, zeroEdgeErr = 0.0, maxP11Delta = 0.0, maxStoppedDev = 0.0;
+			double strongEdgeErr = 0.0, zeroEdgeErr = 0.0, maxP11Delta = 0.0;
 			int edgeCount = 0;
 			for (int y = 24; y < H - 24; ++y)
 			{
-				for (int x : { 238, 241 })
-				{
-					const size_t idx = static_cast<size_t>(y) * W + x;
-					maxStoppedDev = (std::max)(maxStoppedDev, std::fabs(static_cast<double>(yStrong[idx] - yData[idx])) / kCodeUnit);
-					maxStoppedDev = (std::max)(maxStoppedDev, std::fabs(static_cast<double>(yZeroP11[idx] - yData[idx])) / kCodeUnit);
-				}
-				for (int x = 239; x <= 240; ++x)
+				for (int x = 238; x <= 241; ++x)
 				{
 					const size_t idx = static_cast<size_t>(y) * W + x;
 					const double orig = static_cast<double>(yData[idx]) / kCodeUnit;
@@ -1447,12 +1438,10 @@ namespace VideoProcessorTest
 			}
 			strongEdgeErr /= static_cast<double>(edgeCount);
 			zeroEdgeErr /= static_cast<double>(edgeCount);
-			char contourText[200];
-			snprintf(contourText, sizeof(contourText), "Zone 2 (codes): x 239..240 err strong %.4f zero %.4f, max P11 delta %.4f; x 238/241 max dev %.4f",
-				strongEdgeErr, zeroEdgeErr, maxP11Delta, maxStoppedDev);
+			char contourText[160];
+			snprintf(contourText, sizeof(contourText), "Zone 2 (codes): x 238..241 err strong %.4f zero %.4f, max P11 delta %.4f",
+				strongEdgeErr, zeroEdgeErr, maxP11Delta);
 			Logger::WriteMessage(contourText);
-			// Stopped pixels keep c exactly (w = 0); 0.01 code allows only float rounding of c + 0 * (avg - base).
-			Assert::IsTrue(maxStoppedDev <= 0.01, L"halo stop: x 238 / 241 (own foot above 1.5 thr) left as they are under both tensors");
 			Assert::IsTrue(maxP11Delta > 0.5,
 				L"negative control: changing P11 re_s1 tensor from strong contour to zero measurably shifts contour pixels (>0.5 code)");
 			Assert::IsTrue(strongEdgeErr < zeroEdgeErr,
@@ -1513,7 +1502,7 @@ namespace VideoProcessorTest
 		// chroma ring the taps see the step's base tail up to 29 / 21 px away, while the flat pixel's own base is the flat
 		// level; without a tap edge stop m = |base - avg| rises through the threshold band and the output moves by up to
 		// max m w(m) = 0.622 thr = 7.47 codes (thr 12; modelled 7.47 on luma and chroma at the base commit). With the stop (a
-		// pixel or tap pair whose 13 px foot spans more than 1.5 thr is not used) every flat pixel either reads only flat
+		// pixel or tap pair whose 13 px foot shows a step above 0.75 thr is not used) every flat pixel either reads only flat
 		// taps (avg == base) or is left as it is, so the bar is 1 code (1/1023) everywhere but the step column +/- 1.
 		// Positive control: a 4-code / 16-px staircase more than 29 px from the step (x 20..162, the strong contour tensor
 		// as in Zone 0 of the test above) is still smoothed by > 45 % (modelled 96 %, unchanged by the stop: its feet span
