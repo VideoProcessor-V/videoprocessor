@@ -25,7 +25,12 @@ namespace NvOpticalFlow
 	// one is counted as a violation (the vector engine logs a rise, VectorEngine::PlanProducer); nothing is refused, so the guard changes no behaviour, and a test
 	// asserts it stays at zero across the producer, the de-judder and the long-pair service. The long-pair HintedEngine is a
 	// second session by design (hints on) and is counted apart; it is a governor decision, not a violation, until the service is wired.
-	enum class SessionKind { Engine, Hinted };
+	// Owner decision P-NVOF-SPLIT 2026-12-05 (supersedes the OD-15 interim "one shared stream"): the camera fit's pairs run in their
+	// OWN unhinted session (Camera), opened only while the camera fit consumes the pair stream. It is counted apart from the Engine (never an
+	// Engine violation) and is the producer's one allowed second Engine-class session per GPU: a second Camera session on one GPU is a
+	// violation, counted by the same Violations(). The driver itself allows more than one session per GPU (the SDK headers set no
+	// limit and the long-pair HintedEngine already runs beside the Engine); the OF engine time-slices them.
+	enum class SessionKind { Engine, Hinted, Camera };
 	struct Sessions
 	{
 		// The adapter LUID as one word. A device whose adapter cannot be queried gets kUnknownAdapterKey (its own key, never 0: 0 means
@@ -37,7 +42,7 @@ namespace NvOpticalFlow
 		static int Open(SessionKind kind, uint64_t adapter);    // sessions of `kind` open on that GPU now (adapter 0: all GPUs)
 		static int MostOpenOnOneGpu(SessionKind kind);          // the highest open count on any single GPU (the guard's "exceeds 1")
 		static int Peak(SessionKind kind, uint64_t adapter);    // the most open at once since the process started (adapter 0: the highest of any GPU)
-		static unsigned long long Violations();                  // second Engine sessions opened on a GPU that had one
+		static unsigned long long Violations();                  // second Engine (or second Camera) sessions opened on a GPU that had one
 		static void ResetForTest();                              // zeroes the table (tests only, nothing may be open)
 	};
 
@@ -55,9 +60,10 @@ namespace NvOpticalFlow
 		~Engine();
 
 		// The engine for frames of width x height on this device; false (and
-		// LastError) when the driver, the GPU or the size is not supported.
+		// LastError) when the driver, the GPU or the size is not supported. `kind` is how the open session is counted (Sessions):
+		// the producer's shared stream is Engine, the camera fit's own stream is Camera.
 		bool Open(ID3D11Device* device, ID3D11DeviceContext* context, int width, int height, Preset preset,
-			bool costs = true);
+			bool costs = true, SessionKind kind = SessionKind::Engine);
 		bool IsOpen() const { return handle != nullptr; }
 
 		// Flow from `from` to `to` (forward) and back, one vector per 4x4
@@ -88,6 +94,7 @@ namespace NvOpticalFlow
 		CComPtr<ID3D11Query> queryStart;   // an event query (timing)
 		std::map<ID3D11Texture2D*, void*> registered;
 		uint64_t sessionAdapter = 0;   // the GPU this session is counted under while its handle is open (Sessions)
+		SessionKind sessionKind = SessionKind::Engine;   // the kind it is counted as (Open's argument)
 		int width = 0, height = 0;
 		bool costs = false;
 		std::string error;
