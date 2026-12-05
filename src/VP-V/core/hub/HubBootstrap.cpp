@@ -15,6 +15,7 @@
 #include <VP-V/modules/input/source_analysis/lane/P1CpuFill.h>
 #include <VP-V/modules/input/source_analysis/lane/P1GpuFill.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/queue_timing/IngressPolicy.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
@@ -64,6 +65,7 @@ namespace
 		Vpv::Capture::RegisterCaptureExtension();
 		VpRebase::OwnerFills::RegisterRebaseOwnerModule();   // W6-3d / P-10: kP0RebaseDecision (Cpu) + kP6EntranceAhead (Gpu) owner fills
 		Vpv::Regions::RegisterEdgeMapModule();   // L-B5: kEdgeMap owner fill (rule 3; needs the skeleton + P13 views)
+		Vpv::Regions::RegisterP11CropModule();   // E3b: kP11RegionBlockStats crop-variant owner fill (needs the skeleton + P13 view)
 		GrainSplit::Gpu::RegisterGrainSplitOwnerModule();   // 15b A1: kP10GrainSplit + kP10cGrainSplitChroma variant owner fills (before P10g)
 		GrainSplit::LevelGpu::RegisterGrainLevelModule();   // P10g T3: kP10gGrainLevel owner fill (sees P10 AlreadyRegistered from A1)
 		Vpv::GrainBand::RegisterBandMemoModule();   // M2#0 (U2 P30): kBandMemo GPU + CPU owner fills (needs the skeleton + P13/P1 views)

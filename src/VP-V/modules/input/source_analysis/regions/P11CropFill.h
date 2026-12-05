@@ -1,0 +1,283 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// input.source_analysis/regions: the CROP variant of kP11RegionBlockStats (E3b). An owner fill over the lane kernel's own P11 stats
+// pass (RegionEvidence::StatsPassTapHeaderGlsl / StatsPassTapGlsl, the shader the lane runs), re-anchored on a rect by three runtime
+// text replacements (the base GLSL strings and their pinned fingerprints are untouched): the block grid starts at the rect origin
+// (grid = ceil(rectW / B) x ceil(rectH / B)), a block is clipped to the rect, and every tap clamp-replicates at the rect edge
+// (re_y already clamps to re_rect_lo / re_rect_hi), so the pass never reads outside the rect. Input: the P13 luma plane, MSB-aligned
+// into an R16 tap by the lane's own BuildTapFromP13Luma (the same eligibility as the lane's P13 lookup, else a visible decline).
+//
+// Product: P11CropProduct (the rect it was made for = the stamp, the block edge, the grid and the six rgba32f terms of the lane layout
+// re_s0..re_s5). Readers MUST compare `rect` with the one they asked for (P11CropMatches) before reading a term. The default key and
+// every non-crop key decline (the lane slot serves those). Visible limits, on the product (`note`): no grain-split bands (re_have_split
+// 0: term 2 carries zeros, term 4 w = -1) and the stats pass runs with the default display facts (terms 3 zw / 4 z; the tensor,
+// term 1, which the readers use, does not depend on them).
+// kP12LightLevel has NO crop owner (P12 needs the lane's light-level LUT and display facts, which the lane kernel keeps private): a
+// reader of a cropped plane keeps its private path for P12 with a non-empty reason. P12VariantFor builds its key for that day.
+
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+
+#include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
+
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace Vpv
+{
+	namespace Regions
+	{
+		static constexpr const char* kP11CropUnit = "input/source_analysis/regions";   // the catalog's kP11 owner (ProductCatalog.h)
+		static constexpr size_t kP11CropTerms = 6;
+		static constexpr size_t kP11CropTensorTerm = 1;   // re_s1 = (jxx, jyy, jxy, lap_e), as the lane's kP11TensorTerm
+
+		// The CROP variant's keys (plane 0, size = the luma plane, crop = the rect exactly); a full rect is the default key.
+		inline VpSkeleton::VariantKey P11VariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect = GrainSplit::Gpu::ActiveRect{})
+		{
+			VpSkeleton::VariantKey k;
+			k.width = w > 0 ? static_cast<uint32_t>(w) : 0u;
+			k.height = h > 0 ? static_cast<uint32_t>(h) : 0u;
+			GrainSplit::Gpu::ApplyRectToKey(k, rect, w, h);
+			return k;
+		}
+		inline VpSkeleton::VariantKey P12VariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect = GrainSplit::Gpu::ActiveRect{})
+		{
+			return P11VariantFor(w, h, rect);
+		}
+
+		struct P11CropProduct
+		{
+			GrainSplit::Gpu::ActiveRect rect;   // the stamp: the rect this product was made for (plane pixels)
+			int block = 0;                      // the block edge B (RegionEvidence::BlockSizeFor(plane height))
+			int gw = 0, gh = 0;                 // the rect-anchored grid: ceil(rectW / B) x ceil(rectH / B), origin rect.x0 / y0
+			pl_tex terms[kP11CropTerms] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+			bool bands = false;                 // always false today (no crop grain split bound)
+			std::string note;                   // the visible limits of this product (never empty)
+		};
+
+		// A reader's view of an Acquired crop product (null when the result holds none).
+		inline const P11CropProduct* P11CropOf(const VpSkeleton::AcquireResult& r)
+		{
+			return r.Ok() && r.gpu.resource != nullptr ? static_cast<const P11CropProduct*>(r.gpu.resource) : nullptr;
+		}
+		// The reader's stamp check: the product is for exactly the rect asked (False = decline visibly, never read it).
+		inline bool P11CropMatches(const P11CropProduct& p, const GrainSplit::Gpu::ActiveRect& want)
+		{
+			return p.rect.x0 == want.x0 && p.rect.y0 == want.y0 && p.rect.x1 == want.x1 && p.rect.y1 == want.y1 && p.gw > 0 && p.gh > 0;
+		}
+
+		namespace P11CropDetail
+		{
+			inline int CellsOf(int extent, int B) { return (extent + B - 1) / B; }
+
+			// The reserve of a crop variant: the R16 tap (2 B/px), the 1 x 1 bands stand-in and the six rgba32f grids.
+			inline uint64_t ReserveFor(const VpSkeleton::VariantKey& v)
+			{
+				if (v.width == 0 || v.height == 0 || !v.HasCrop() || v.plane != 0)
+					return 0;
+				const GrainSplit::Gpu::ActiveRect r = GrainSplit::Gpu::RectOfKey(v, int(v.width), int(v.height));
+				if (GrainSplit::Gpu::IsFull(r, int(v.width), int(v.height)))
+					return 0;
+				const int B = RegionEvidence::BlockSizeFor(int(v.height));
+				const uint64_t cells = uint64_t(CellsOf(r.x1 - r.x0, B)) * uint64_t(CellsOf(r.y1 - r.y0, B));
+				return uint64_t(v.width) * v.height * 2u + 16u + cells * 16u * kP11CropTerms;
+			}
+
+			// The lane's stats pass text, re-anchored on the rect (see the file header). A missing pattern appends #error (visible).
+			inline std::string CropBodyGlsl()
+			{
+				using RegionEvidence::GlslReplaceOnce;
+				std::string s = RegionEvidence::StatsPassTapGlsl();
+				s = GlslReplaceOnce(s, "ivec2 grid = (re_frame + ivec2(re_block - 1)) / re_block;",
+					"ivec2 grid = (re_rect_hi - re_rect_lo + ivec2(re_block - 1)) / re_block;");
+				s = GlslReplaceOnce(s, "ivec2 f0 = blk * re_block;", "ivec2 f0 = re_rect_lo + blk * re_block;");
+				return GlslReplaceOnce(s, "ivec2 f1 = min(f0 + ivec2(re_block), re_frame);", "ivec2 f1 = min(f0 + ivec2(re_block), re_rect_hi);");
+			}
+
+			struct Held
+			{
+				P11CropProduct product;
+				std::vector<std::shared_ptr<void>> keep;   // the six outputs only (the tap and the stand-in are let go after the pass)
+			};
+
+			inline bool Decline(VpSkeleton::OwnerFillOutput& out, const std::string& why)
+			{
+				out.declineReason = "P11 crop: " + why;
+				return false;
+			}
+
+			inline bool Fill(const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out)
+			{
+				const VpSkeleton::VariantKey& v = req.variant;
+				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
+					return Decline(out, "no GPU context");
+				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u || !v.HasCrop()
+					|| v.width == 0 || v.height == 0)
+					return Decline(out, "only the crop variant of the luma plane (size + crop) is served; the lane slot serves the default");
+				const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
+				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
+				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
+					return Decline(out, "no source luma for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
+				const pl_tex luma = static_cast<pl_tex>(src.gpu.resource);
+				const int w = luma->params.w, h = luma->params.h;
+				if (w <= 0 || h <= 0 || uint32_t(w) != v.width || uint32_t(h) != v.height)
+					return Decline(out, "the source luma is not the requested size");
+				// The lane's own P13 tap eligibility (SkeletonModule's P13 lookup): a plain 16-bit limited-range YCbCr luma plane.
+				if (facts->rgb || facts->fullRange || luma->params.format == nullptr || luma->params.format->type != PL_FMT_UNORM
+					|| luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
+					return Decline(out, "the source luma is not a 16-bit limited-range YCbCr plane (no tap can be built for it)");
+				const int sampleDepth = facts->repr.bits.sample_depth;
+				const int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+				const int bitShift = facts->repr.bits.bit_shift;
+				if ((sampleDepth != 0 && sampleDepth != 16) || colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
+					return Decline(out, "the source luma has a bit layout the tap pass does not unpack");
+				const GrainSplit::Gpu::ActiveRect rect = GrainSplit::Gpu::RectOfKey(v, w, h);
+				if (GrainSplit::Gpu::IsFull(rect, w, h))
+					return Decline(out, "the crop rect covers the whole plane (ask the default key)");
+				const int B = RegionEvidence::BlockSizeFor(h);
+				const int gw = CellsOf(rect.x1 - rect.x0, B), gh = CellsOf(rect.y1 - rect.y0, B);
+				const pl_dispatch dispatch = static_cast<pl_dispatch>(req.gpu->Dispatch());
+
+				std::string why;
+				VpSkeleton::GpuMemoHandle tap, stand;
+				VpSkeleton::TexShape tapShape;
+				tapShape.w = uint32_t(w);
+				tapShape.h = uint32_t(h);
+				tapShape.fmt = VpSkeleton::TexFormat::R16;
+				VpSkeleton::TexShape standShape;
+				standShape.w = 1u;
+				standShape.h = 1u;
+				standShape.fmt = VpSkeleton::TexFormat::RGBA32F;
+				if (!req.gpu->Allocate(tapShape, tap, why) || !req.gpu->Allocate(standShape, stand, why))
+					return Decline(out, why);
+				const uint32_t msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
+				if (!VpLaneProducts::BuildTapFromP13Luma(dispatch, luma, static_cast<pl_tex>(tap.resource), msbShift))
+					return Decline(out, "the tap pass failed");
+
+				const std::shared_ptr<Held> held = std::make_shared<Held>();
+				VpSkeleton::TexShape grid;
+				grid.w = uint32_t(gw);
+				grid.h = uint32_t(gh);
+				grid.fmt = VpSkeleton::TexFormat::RGBA32F;
+				uint64_t bytes = 0;
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+				{
+					VpSkeleton::GpuMemoHandle term;
+					if (!req.gpu->Allocate(grid, term, why))
+						return Decline(out, why);
+					held->product.terms[t] = static_cast<pl_tex>(term.resource);
+					held->keep.push_back(term.keepAlive);
+					bytes += term.bytes;
+				}
+				const int frame[2] = { w, h }, lo[2] = { rect.x0, rect.y0 }, hi[2] = { rect.x1, rect.y1 };
+				const int block = B, transfer = 0, haveSplit = 0;
+				const RegionEvidence::VisibilityParams vp;
+				const float vis[4] = { 100.0f, float(vp.displayPeakNits), float(vp.kneeShare), float(vp.weber) };
+				const float dark = float(vp.darkNits);
+				const pl_shader_var vars[8] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
+					{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
+					{ pl_var_int("re_transfer"), &transfer, true }, { pl_var_int("re_have_split"), &haveSplit, true },
+					{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true } };
+				const pl_shader_desc desc[8] = { VpvGpu::Sampled("re_src", static_cast<pl_tex>(tap.resource)),
+					VpvGpu::Sampled("re_bands", static_cast<pl_tex>(stand.resource)), VpvGpu::Storage("re_s0", held->product.terms[0]),
+					VpvGpu::Storage("re_s1", held->product.terms[1]), VpvGpu::Storage("re_s2", held->product.terms[2]),
+					VpvGpu::Storage("re_s3", held->product.terms[3]), VpvGpu::Storage("re_s4", held->product.terms[4]),
+					VpvGpu::Storage("re_s5", held->product.terms[5]) };
+				const std::string body = CropBodyGlsl();
+				if (!VpvGpu::Pass(dispatch, "VideoProcessor P11 crop region block statistics", RegionEvidence::StatsPassTapHeaderGlsl(),
+						body.c_str(), desc, 8, vars, 8, (gw + 7) / 8, (gh + 7) / 8, 0, 8, 8))
+					return Decline(out, "the stats pass failed to build or dispatch");
+				held->product.rect = rect;
+				held->product.block = B;
+				held->product.gw = gw;
+				held->product.gh = gh;
+				held->product.bands = false;
+				held->product.note = "no grain-split bands for the crop grid (re_have_split 0); default display facts for terms 3 zw / 4 z";
+				out.gpu.resource = &held->product;
+				out.gpu.width = uint32_t(gw);
+				out.gpu.height = uint32_t(gh);
+				out.gpu.bytes = bytes;
+				out.gpu.keepAlive = held;
+				return true;
+			}
+		}
+
+		inline VpSkeleton::OwnerFill MakeP11CropOwnerFill()
+		{
+			VpSkeleton::OwnerFill f;
+			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize;
+			f.reserveFor = &P11CropDetail::ReserveFor;
+			f.frameScoped = true;
+			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
+				return P11CropDetail::Fill(req, memo, out);
+			};
+			return f;
+		}
+
+		// Registers the crop owner once, at the first Entrance after the skeleton exists (the skeleton re-applies stored owner fills to
+		// each new memo). A refused registration is shown on the Fallbacks status lines (readers then see VariantUndeclared and keep
+		// their private path with the reason).
+		class P11CropModule : public Hub::ISkeletonModule
+		{
+		public:
+			const char* Name() const override { return "input.source_analysis.p11_crop_owner"; }
+			bool OnFrame(RendererExtension::FrameContext& c) override
+			{
+				if (c.phase != RendererExtension::FramePhase::Entrance || registered_.load(std::memory_order_acquire)
+					|| Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+					return false;
+				Skeleton::IExternalDemand* demand =
+					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				if (demand == nullptr)
+					return false;   // no skeleton yet: retried at the next Entrance
+				const VpSkeleton::SkeletonMemo::Registration r =
+					demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu, kP11CropUnit, MakeP11CropOwnerFill());
+				const bool ok = r == VpSkeleton::SkeletonMemo::Registration::Registered;
+				registered_.store(ok, std::memory_order_release);
+				std::lock_guard<std::mutex> g(mutex_);
+				problem_ = ok ? std::string()
+					: std::string("the P11 crop owner fill was not registered (not owner, not in catalog, duplicate or bad defaults)");
+				return false;
+			}
+			void OnStatus(const RendererExtension::Context& ctx, RendererExtension::StatusKind kind, std::vector<std::string>& lines,
+				const char*, const char*) override
+			{
+				if (kind != RendererExtension::StatusKind::Fallbacks || Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
+					return;
+				std::lock_guard<std::mutex> g(mutex_);
+				if (!problem_.empty())
+					lines.push_back("p11_crop_owner_unregistered: " + problem_);
+			}
+
+		private:
+			std::atomic<bool> registered_{ false };
+			mutable std::mutex mutex_;
+			std::string problem_;
+		};
+
+		// Start-up only (HubBootstrap), after the skeleton module; idempotent.
+		inline void RegisterP11CropModule()
+		{
+			static bool registered = false;
+			if (registered)
+				return;
+			registered = true;
+			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(new P11CropModule()));
+		}
+	}
+}
