@@ -63,13 +63,21 @@ namespace TdProducts
 
 	// FP4: the live request. False until the host unit (repair/temporal_detail/host/TdHostConnection.h) sets it for temporal_detail
 	// shadow / on (never in the Original pathway); ReadToday asks it, so a consumer's read shows its visible fallback only then.
-	inline std::atomic<bool>& EngineRequestedFlag()
+	// It is a COUNT of the active TD hosts (one per renderer): +1 when a host's temporal detail turns on, -1 when it turns off or the host is
+	// released (never below 0); requested while the count is > 0, so one renderer's release never clears another's request. The count is
+	// process-wide (ReadToday has no host argument); a per-host request is not needed until consumers read per host.
+	inline std::atomic<int>& EngineRequestingHosts()
 	{
-		static std::atomic<bool> requested{ false };
-		return requested;
+		static std::atomic<int> hosts{ 0 };
+		return hosts;
 	}
-	inline bool EngineRequested() { return EngineRequestedFlag().load(std::memory_order_relaxed); }
-	inline void SetEngineRequested(bool requested) { EngineRequestedFlag().store(requested, std::memory_order_relaxed); }
+	inline bool EngineRequested() { return EngineRequestingHosts().load(std::memory_order_relaxed) > 0; }
+	inline void AddRequestingHost() { EngineRequestingHosts().fetch_add(1, std::memory_order_relaxed); }
+	inline void RemoveRequestingHost()
+	{
+		int n = EngineRequestingHosts().load(std::memory_order_relaxed);
+		while (n > 0 && !EngineRequestingHosts().compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {}
+	}
 
 	// Why a product is not usable: one bit per cause. A read's causeMask is the OR over its missing products (a mixed read has a
 	// mixed key); kCauseNoEngine stands alone (no producer at all).

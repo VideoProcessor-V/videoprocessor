@@ -16,7 +16,7 @@
 //     connected" is said in the line: the engine (TdV2GpuEngine / ProcessFrameGpu) is NOT called here, so NO picture pixel changes in any mode.
 //
 // temporal_detail = off (the default) or the Original pathway: OnFrame returns at its first statement while nothing was ever declared:
-// no allocation, no demand, no product read, no state change, TdProducts::EngineRequested() false (its default).
+// no allocation, no demand, no product read, no state change, TdProducts::EngineRequested() false while no host is active.
 //
 // Render thread only (the demand is any-thread safe; the readers are the render thread's). C++14.
 #pragma once

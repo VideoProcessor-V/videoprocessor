@@ -80,14 +80,15 @@ namespace TdV2
 		if (!active_.load() && declaredHost_ == nullptr)
 			return;
 		Withdraw();
-		active_.store(false);
+		const bool wasActive = active_.exchange(false);
 		mode_ = Mode::Off;
 		input_ = TdHostFrameInput();
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
 		status_.clear();
 		PublishStatus();
-		TdProducts::SetEngineRequested(false);
+		if (wasActive)
+			TdProducts::RemoveRequestingHost();
 	}
 
 	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted)
@@ -215,9 +216,9 @@ namespace TdV2
 		}
 		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
 		const bool faceWanted = demand != nullptr && f.host != nullptr && demand->FaceMaskWantedOf(f.host);
-		active_.store(true);
+		if (!active_.exchange(true))
+			TdProducts::AddRequestingHost();   // once per activation; Release() takes it back
 		mode_ = rs.mode;
-		TdProducts::SetEngineRequested(true);
 		standIns_.Reset();
 		EnsureDemand(f, demand, faceWanted);
 		ReadProducts(f, demand, faceWanted, rs);
