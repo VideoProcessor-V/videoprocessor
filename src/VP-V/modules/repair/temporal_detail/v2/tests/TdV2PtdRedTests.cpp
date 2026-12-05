@@ -675,20 +675,42 @@ namespace TdV2PtdRedNs
 					}
 				}
 				using namespace VpvTestSupport::GrainVisibility;
+				// Negative control: a 1.5x grain gain on the same picture must be visible at the same distances (PQ leg, R3 s9).
+				const TdV2Plane loud = Add(f.receivedY, f.grain, 0.5);
+				const DualTransferResult uhd = PooledDeltaEBoth(r.outputY.v, before.v, f.w, f.h, kUhdLines, kUhdHeights);
+				const DualTransferResult hd = PooledDeltaEBoth(r.outputY.v, before.v, f.w, f.h, kHdLines, kHdHeights);
+				const DualTransferResult ctlU = PooledDeltaEBoth(loud.v, f.receivedY.v, f.w, f.h, kUhdLines, kUhdHeights);
+				const DualTransferResult ctlH = PooledDeltaEBoth(loud.v, f.receivedY.v, f.w, f.h, kHdLines, kHdHeights);
 				for (Transfer t : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
 				{
-					const VisibilityResult uhd = PooledDeltaE(r.outputY.v, before.v, f.w, f.h, t, kUhdLines, kUhdHeights);
-					const VisibilityResult hd = PooledDeltaE(r.outputY.v, before.v, f.w, f.h, t, kHdLines, kHdHeights);
-					// Negative control: a 1.5x grain gain on the same picture must be visible at the same distances.
-					const TdV2Plane loud = Add(f.receivedY, f.grain, 0.5);
-					const VisibilityResult ctlU = PooledDeltaE(loud.v, f.receivedY.v, f.w, f.h, t, kUhdLines, kUhdHeights);
-					const VisibilityResult ctlH = PooledDeltaE(loud.v, f.receivedY.v, f.w, f.h, t, kHdLines, kHdHeights);
+					const bool sdr = t == Transfer::SdrBt1886_100;
+					const VisibilityResult& oU = sdr ? uhd.sdr : uhd.pq;
+					const VisibilityResult& oH = sdr ? hd.sdr : hd.pq;
+					const VisibilityResult& cU = sdr ? ctlU.sdr : ctlU.pq;
+					const VisibilityResult& cH = sdr ? ctlH.sdr : ctlH.pq;
 					Logger::WriteMessage(TransferName(t));
 					Fmt("C7 ring visibility p99 dE ITP: 4K@1.5H %.4f, HD@3H %.4f; 1.5x grain control %.4f / %.4f",
-						uhd.p99, hd.p99, ctlU.p99, ctlH.p99);
-					if (!(ctlU.p99 >= kOneJndDeltaEItp && ctlH.p99 >= kOneJndDeltaEItp))
-						Assert::Fail(L"C7 visibility measurement is NON-DISCRIMINATING (1.5x grain control below 1 JND): no pass claimed");
-					Assert::IsTrue(uhd.p99 < kOneJndDeltaEItp && hd.p99 < kOneJndDeltaEItp, L"C7: ring deviation visible (p99 >= 1 JND)");
+						oU.p99, oH.p99, cU.p99, cH.p99);
+				}
+				// Train review R3 s9: PQ discriminates at both distances; SDR dE <= PQ dE; SDR's own output p99 < 1 JND.
+				// No +10 % bound image in this test (the output is compared with the pre-fix law).
+				SdrPqVisibilityGate visGate;
+				visGate.Add(0, "4K@1.5H", uhd, ctlU, nullptr);
+				visGate.Add(1, "HD@3H", hd, ctlH, nullptr);
+				Logger::WriteMessage(visGate.SdrControlInfo("C7").c_str());
+				const std::string discFail = visGate.DiscriminationFailure("C7");
+				if (!discFail.empty())
+					Assert::Fail(W(discFail).c_str());
+				const std::string domFail = visGate.DominanceFailure("C7");
+				Assert::IsTrue(domFail.empty(), W(domFail).c_str());
+				const std::string sdrFail = visGate.SdrBoundFailure("C7");
+				Assert::IsTrue(sdrFail.empty(), W(sdrFail).c_str());
+				for (Transfer t : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+				{
+					const bool sdr = t == Transfer::SdrBt1886_100;
+					const double pU = sdr ? uhd.sdr.p99 : uhd.pq.p99;
+					const double pH = sdr ? hd.sdr.p99 : hd.pq.p99;
+					Assert::IsTrue(pU < kOneJndDeltaEItp && pH < kOneJndDeltaEItp, L"C7: ring deviation visible (p99 >= 1 JND)");
 				}
 			}
 
