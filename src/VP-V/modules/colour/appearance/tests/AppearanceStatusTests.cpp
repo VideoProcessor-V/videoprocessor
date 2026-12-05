@@ -218,6 +218,22 @@ namespace Tests
 		// were removed with their symbols (the LED shadow cap no longer reads ambient_adapt; its ambient term is the room_light
 		// record, RoomLightLedCapTests).
 
+		// CF-C AMBIENT: led_protect with no usable room_light record is LISTED, never silent: the "room-light: LED shadow cap" row
+		// engages with its reason and has its Ctrl+I / notice sentence; with a reading it is released (negative control).
+		TEST_METHOD(LedShadowCapWithoutRoomLightIsListed)
+		{
+			const FallbackCatalog::Decision on = FallbackCatalog::LedShadowCapNoRoomLight(true);
+			Assert::IsTrue(on.engaged, L"no room light reading: the row engages");
+			Assert::AreEqual(std::string("room-light: LED shadow cap"), on.id);
+			Assert::AreEqual(std::string("LED shadow cap: no room light reading, no ambient raise"), on.reason);
+			Assert::AreEqual(std::string("The LED shadow limit has no room light reading, so it makes no ambient raise"),
+				std::string(FallbackPlainText::Sentence(on.id)), L"the plain sentence for the id");
+			const FallbackCatalog::Decision off = FallbackCatalog::LedShadowCapNoRoomLight(false);
+			Assert::IsFalse(off.engaged, L"negative control: a reading releases the row");
+			Assert::AreEqual(std::string("room-light: LED shadow cap"), off.id);
+			Assert::IsTrue(off.reason.empty(), L"negative control: a released row has no reason");
+		}
+
 		TEST_METHOD(SettingsPlumbingIsInPlace)
 		{
 			// 1. Default VpvRenderer::Fields contract: appearance is default-OFF, honour_l11 on, room cinema.
