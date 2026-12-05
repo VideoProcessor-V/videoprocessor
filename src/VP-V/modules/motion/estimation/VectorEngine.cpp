@@ -1495,12 +1495,15 @@ namespace VpMotion
 	// stream is wanted this never answers from the matcher's shared seed (made from the hinted pair): the matcher converts the pair's
 	// camera flow into its own seed textures by the same law (MotionWarp::OpticalFlowBlocks, the pair's camera Flow handed with
 	// SetExternalCameraFlow) and SeedFieldFrom builds the SeedField from that, with the same validity, epoch and trust rules as
-	// SeedFieldOf. A pair with no camera seed (no camera pair, no session, a skipped pair) = false, never the shared seed.
+	// SeedFieldOf. A pair with no camera seed (no camera pair, no session, a skipped pair) = false, never the shared seed; with no camera stream in play (no producer, the fit gated or off) it is always false.
 	bool VectorEngine::CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const
 	{
 		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
 		if (!producer || !producer->CameraConsumes())
-			return SeedFieldOf(pairTo, out);   // the camera stream is not in play (the fit is gated or off): unchanged
+		{
+			out = SeedField();   // no camera stream (no producer, or the fit is gated / off): no camera seed, never the shared hinted one
+			return false;
+		}
 		return SeedFieldFrom(pairTo, true, out);
 	}
 
