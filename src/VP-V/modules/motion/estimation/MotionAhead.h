@@ -169,25 +169,46 @@ namespace MotionAhead
 	{
 		return depth > kMaxLead;
 	}
+	// MOA-8: the sustain thresholds as TIMES. Each was a frame count tuned at 60 Hz; no design rate is stated in the comments or the
+	// 115 register, so the reference is that 60 Hz: 48 frames = 0.8 s (the producer made no pair), 24 frames = 0.4 s (a global-pair
+	// run, the lead-cap run). A threshold is its seconds at the MEASURED source period, rounded to whole frames, at least 1:
+	//   frames = round(referenceFrames * kSustainReferencePeriodMs / periodMs)
+	// which is exactly referenceFrames at the 60 Hz period, 40 / 20 at 50 Hz, 19 / 10 at 24 Hz (0.8 s / 0.4 s each, within one frame).
+	// An unknown period (<= 0 or not finite) keeps the reference counts.
+	constexpr double kSustainReferencePeriodMs = 1000.0 / 60.0;
+	constexpr unsigned kProducerSkipReferenceFrames = 48;   // 0.8 s at 60 Hz: submitted with no pair made
+	constexpr unsigned kGlobalPairRunReferenceFrames = 24;  // 0.4 s at 60 Hz: global-pair hits / misses in a row
+	constexpr unsigned kLeadCapReferenceFrames = 24;        // 0.4 s at 60 Hz: the lead cap binds / frees in a row
+	inline unsigned SustainFramesFor(unsigned referenceFrames, double periodMs)
+	{
+		if (!(periodMs > 0.0) || !std::isfinite(periodMs))
+			return referenceFrames;
+		const double frames = std::floor(static_cast<double>(referenceFrames) * kSustainReferencePeriodMs / periodMs + 0.5);
+		return frames < 1.0 ? 1u : static_cast<unsigned>(frames);
+	}
+	inline unsigned ProducerSkipSustainFrames(double periodMs) { return SustainFramesFor(kProducerSkipReferenceFrames, periodMs); }
+	inline unsigned GlobalPairRunFrames(double periodMs) { return SustainFramesFor(kGlobalPairRunReferenceFrames, periodMs); }
+	inline unsigned LeadCapRunFrames(double periodMs) { return SustainFramesFor(kLeadCapReferenceFrames, periodMs); }
+
 	// The queue level swings by a frame as frames arrive and are shown: the visible state changes only after kLeadCapRun frames in a
 	// row either way (the same 24-frame run as the global-pair miss, VectorEngine::NoteGlobalPair). Render thread.
 	struct LeadCapTracker
 	{
-		static constexpr unsigned kLeadCapRun = 24;
+		static constexpr unsigned kLeadCapRun = kLeadCapReferenceFrames;   // the reference count (60 Hz); Note takes the run at the measured rate
 		bool sustained = false;
 		unsigned boundRun = 0;
 		unsigned freeRun = 0;
-		void Note(bool binds)
+		void Note(bool binds, unsigned run = kLeadCapRun)
 		{
 			if (binds) {
 				++boundRun;
 				freeRun = 0;
-				if (boundRun >= kLeadCapRun) sustained = true;
+				if (boundRun >= run) sustained = true;
 			}
 			else {
 				++freeRun;
 				boundRun = 0;
-				if (freeRun >= kLeadCapRun) sustained = false;
+				if (freeRun >= run) sustained = false;
 			}
 		}
 	};
@@ -200,10 +221,10 @@ namespace MotionAhead
 		LeadCapTracker atCeiling;      // LeadCapped: binds at all
 		LeadCapTracker shortOfDepth;   // LeadShortOfDepth: the consumer gets less than it asks
 		int asked = 0;                 // the last depth above the ceiling
-		void Note(int depth, size_t queuedAhead)
+		void Note(int depth, size_t queuedAhead, unsigned run = LeadCapTracker::kLeadCapRun)
 		{
-			atCeiling.Note(LeadCapped(depth, queuedAhead));
-			shortOfDepth.Note(LeadShortOfDepth(depth));
+			atCeiling.Note(LeadCapped(depth, queuedAhead), run);
+			shortOfDepth.Note(LeadShortOfDepth(depth), run);
 			if (LeadShortOfDepth(depth))
 				asked = depth;
 		}

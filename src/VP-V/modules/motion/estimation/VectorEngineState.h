@@ -151,6 +151,7 @@ namespace VpMotion
 		// Why the look-ahead producer is not there, for the no-pair cause (render thread, set by PlanProducer): the motion_ahead_frames
 		// setting, the low-latency path and the producer's real start error.
 		int motionAheadSetting = -1;           // -1 = not planned yet
+		double motionSourcePeriodMs = 0.0;     // MOA-8: the measured source frame period (PlanProducer), 0 = unknown: sustain thresholds are times at it
 		bool motionLowLatencyNoVectors = false;
 		// W2-C1 (H3Idle): the idle warm-up's last logged transient skip reason (logged once per change; cleared after a warm-up runs).
 		const char* motionWarmSkipLogged = nullptr;

@@ -185,6 +185,7 @@ namespace VpMotion
 		life.opticalFlow = in.opticalFlow;
 		life.motionAheadFrames = in.motionAheadFrames;
 		motionAheadSetting = in.motionAheadFrames;   // SK-MV: kept for the no-pair cause
+		motionSourcePeriodMs = (in.sourceHz > 0.0 && std::isfinite(in.sourceHz)) ? 1000.0 / in.sourceHz : 0.0;   // MOA-8
 		// Owner 2026-10-16: the producer stays alive once wanted (starting it again would cost a device on
 		// every queue refill); with no frames queued ahead it gets no frames, so it computes nothing it
 		// could not use - the startup fill and an emptied queue alike.
@@ -444,7 +445,9 @@ namespace VpMotion
 		const bool levelOnly = ahead.reason == MotionAhead::Reason::Active || ahead.reason == MotionAhead::Reason::ShallowQueue;
 		const auto now = std::chrono::steady_clock::now();
 		// refs/109 F1: the lead's cap is noted every frame (the log key above leaves the lead out; the status line shows it).
-		motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)));   // R3: info vs entry (LeadCapState)
+		// R3: info vs entry (LeadCapState)
+		motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)),
+			MotionAhead::LeadCapRunFrames(motionSourcePeriodMs));
 		if (motionAheadLogged != key && (!levelOnly || now - motionAheadLoggedAt >= std::chrono::seconds(5)))
 		{
 			motionAheadLogged = key;
@@ -595,7 +598,9 @@ namespace VpMotion
 			if (vectorProducerFirstSubmit == 0 && last != 0) vectorProducerFirstSubmit = last;
 			producerStats = motionProducer->GetStats();
 			if (producerStats.pairs > 0) vectorProducerSkipSustained = false;
-			else if (vectorProducerFirstSubmit != 0 && last >= vectorProducerFirstSubmit + 48) vectorProducerSkipSustained = true;
+			else if (vectorProducerFirstSubmit != 0 &&
+				last >= vectorProducerFirstSubmit + MotionAhead::ProducerSkipSustainFrames(motionSourcePeriodMs))
+				vectorProducerSkipSustained = true;
 		}
 		else
 		{
@@ -685,7 +690,7 @@ namespace VpMotion
 			vectorGlobalMissSustained = false;
 			return;
 		}
-		constexpr unsigned kRun = 24;   // consecutive pairs, either way, before the entry changes
+		const unsigned kRun = MotionAhead::GlobalPairRunFrames(motionSourcePeriodMs);   // MOA-8: consecutive pairs (0.4 s), either way, before the entry changes
 		if (hit) { ++vectorGlobalHits; vectorGlobalMisses = 0; if (vectorGlobalHits >= kRun) vectorGlobalMissSustained = false; }
 		else { ++vectorGlobalMisses; vectorGlobalHits = 0; if (vectorGlobalMisses >= kRun) vectorGlobalMissSustained = true; }
 	}
