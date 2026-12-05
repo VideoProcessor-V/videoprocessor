@@ -1,0 +1,165 @@
+{
+  "_comment": "Per-site allow entries for tools/check_precision.py (P6-CHECKERS T-9). Each entry waives exactly `count` (default 1) hits in ONE file whose comment-stripped text matches `match` (regex) and, when given, whose three preceding raw lines match `context`. An entry lacking file/match/reason/row, a duplicate, or one whose waived count differs from `count` (stale or too broad) fails the checker with exit 2. These are only sites found by the widened format spellings (DXGI R16G16B16A16_FLOAT, TexFormat::Rgba16f, \"rgba16f\"/\"rg16f\", //!FORMAT) that were read and judged legitimate; sites judged real or uncertain are deliberately NOT listed. Copyright(C) 2026 VP-V contributors, SPDX-License-Identifier: GPL-3.0-only.",
+  "allow": [
+    {
+      "file": "src/VP-V/modules/drive/led_measure/NativeCopyReadback.cpp", "match": "case CopyFormat::Rgba16F: dxgiFmt",
+      "reason": "Maps the caller's CopyFormat to the readback texture format; Rgba16F is chosen only when the source planes are themselves 16-bit float (GEM-143, NativeCopyReadback.h:57), so the readback adds no narrowing. LED measurement, not the picture path.",
+      "row": "P6-CHECKERS T-9; NativeCopyReadback.h GEM-143"
+    },
+    {
+      "file": "src/VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h", "match": "format == DXGI_FORMAT_R16G16B16A16_FLOAT \\? 16u",
+      "reason": "ContainerBits reports the bit depth of an existing container for GetCalibrationOutput facts; it selects no format.",
+      "row": "119#36 (file class A); P6-CHECKERS T-9"
+    },
+    {
+      "file": "src/VP-V/nets/CpuNetExecutor.cpp", "match": "params.intermediate == TexFormat::Rgba16f",
+      "reason": "CPU reference emulation of the fp16 intermediate the runner was configured with; fp16 is selected only where the trained format is fp16 or the export proved fp16 within 1 LSB (NetRunner.h CheckCapabilities).",
+      "row": "P6-CHECKERS T-9; neural design (fingerprint-gated fp16)"
+    },
+    {
+      "file": "src/VP-V/nets/NetFingerprint.h", "match": "TexFormat intermediate = TexFormat::Rgba16f;",
+      "reason": "Default of the runtime context's intermediate field; the fingerprint check at the same file (intermediates mismatch, 'fp16 not proven within 1 LSB') rejects the net unless the trained format matches or fp16Allowed.",
+      "row": "P6-CHECKERS T-9; NetFingerprint.h intermediates check"
+    },
+    {
+      "file": "src/VP-V/nets/NetFingerprint.h", "match": "fp.intermediate == TexFormat::Rgba32f && ctx.intermediate == TexFormat::Rgba16f && fp.fp16Allowed",
+      "reason": "The gate itself: an fp16 context for an fp32-trained net is accepted only when fp16Allowed (export fp16_within_1_lsb).",
+      "row": "P6-CHECKERS T-9; NetFingerprint.h intermediates check"
+    },
+    {
+      "file": "src/VP-V/nets/NetFingerprint.h", "match": "ctx.intermediate == TexFormat::Rgba16f \\? \" \\(fp16 not proven",
+      "reason": "Refusal message text for the gate above (names the failed fp16 proof).",
+      "row": "P6-CHECKERS T-9; NetFingerprint.h intermediates check"
+    },
+    {
+      "file": "src/VP-V/nets/NetPackage.cpp", "match": "Contains\\(tail, \"rgba16f\"\\)",
+      "reason": "Parses the intermediate format a net export declares; reads the declaration, selects nothing.",
+      "row": "P6-CHECKERS T-9; NetPackage.cpp fingerprint parse"
+    },
+    {
+      "file": "src/VP-V/nets/NetPackage.cpp", "match": "explicitFormat == \"rgba16f\"",
+      "reason": "Parses the export's explicit intermediate_format field; reads the declaration, selects nothing.",
+      "row": "P6-CHECKERS T-9; NetPackage.cpp fingerprint parse"
+    },
+    {
+      "file": "src/VP-V/nets/NetPackage.h", "match": "case TexFormat::Rgba16f: return \"rgba16f\"",
+      "reason": "FormatName: enum to display string for fingerprint reasons and logs.",
+      "row": "P6-CHECKERS T-9"
+    },
+    {
+      "file": "src/VP-V/nets/NetRunner.h", "match": "const bool halfOk = ",
+      "reason": "fp16 is usable only if the net was trained fp16 or the export proved fp16 within 1 LSB (fp16Allowed); otherwise the next line falls to rgba32f.",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/NetRunner.h", "match": "if \\(halfOk && fits\\(true\\)\\)",
+      "reason": "Selection of the fp16 intermediate under the halfOk gate (previous entry).",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/NetRunner.h", "match": "fp.intermediate != TexFormat::Rgba16f && fits\\(false\\)",
+      "reason": "The rgba32f fallback branch: taken when the net is not fp16-trained or proven.",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/NetRunner.h", "match": "TexFormat intermediate = TexFormat::Rgba16f;",
+      "reason": "NetPrepareParams default, documented 'from CheckCapabilities': the caller overwrites it with the gated choice.",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "const bool half = intermediate == TexFormat::Rgba16f",
+      "reason": "FamilyName selects the libplacebo format name that matches the already gated intermediate.",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "comps == 2\\) return half \\? \"rg16f\"",
+      "reason": "FamilyName name for the gated half intermediate (2 components).",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "return half \\? \"rgba16f\" : \"rgba32f\"",
+      "reason": "FamilyName name for the gated half intermediate (4 components).",
+      "row": "P6-CHECKERS T-9; NetRunner.h CheckCapabilities"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "params.intermediate != TexFormat::Rgba16f && params.intermediate != TexFormat::Rgba32f",
+      "reason": "Validation that the requested intermediate is one of the two supported formats; selects nothing.",
+      "row": "P6-CHECKERS T-9"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "fusion && fusedFp16 && EffectiveIntermediate",
+      "reason": "Refusal path: fused fp16 storage is refused unless the fingerprint allows fp16 intermediates (error text on the next lines).",
+      "row": "P6-CHECKERS T-9; PlNetRunner.cpp EffectiveIntermediate"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "pl_find_named_fmt\\(m.gpu, fusedFp16 \\?",
+      "reason": "Storage format of fused layers: rgba16f only when fusedFp16 (already refused above unless the fingerprint allows fp16), else per the gated params.intermediate.",
+      "row": "P6-CHECKERS T-9; PlNetRunner.cpp EffectiveIntermediate"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "const bool fp16Ok = ",
+      "reason": "EffectiveIntermediate: fp16 only for an fp16-trained net or fp16Allowed.",
+      "row": "P6-CHECKERS T-9; PlNetRunner.cpp EffectiveIntermediate"
+    },
+    {
+      "file": "src/VP-V/nets/PlNetRunner.cpp", "match": "return fp16Ok \\? TexFormat::Rgba16f : TexFormat::Unknown",
+      "reason": "Returns Unknown (never matches a fingerprint) when fp16 is not allowed.",
+      "row": "P6-CHECKERS T-9; PlNetRunner.cpp EffectiveIntermediate"
+    },
+    {
+      "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "match": "case DXGI_FORMAT_R16G16B16A16_FLOAT:",
+      "reason": "Status string naming the negotiated swapchain format (reporting only).",
+      "row": "P6-CHECKERS T-9; Bill renderer file, no change"
+    },
+    {
+      "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "match": "negotiatedSwapchainFormat == DXGI_FORMAT_R16G16B16A16_FLOAT \\? 16 :",
+      "reason": "status.swapchainBitDepth: reports the bit depth of the negotiated swapchain (reporting only).",
+      "row": "P6-CHECKERS T-9; Bill renderer file, no change"
+    },
+    {
+      "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "match": "negotiatedSwapchainFormat == DXGI_FORMAT_R16G16B16A16_FLOAT \\?$",
+      "reason": "status.swapchainFormat: reports the negotiated swapchain format name (reporting only).",
+      "row": "P6-CHECKERS T-9; Bill renderer file, no change"
+    },
+    {
+      "file": "src/VideoProcessor-Lib/vprenderer/OutputFrameStamp.h", "match": "const bool fp=desc.Format==DXGI_FORMAT_R16G16B16A16_FLOAT",
+      "reason": "The frame-stamp bitmap draws into whichever buffer format the output already has; it detects the format, it selects none.",
+      "row": "119#BILL-v211 (file class O); P6-CHECKERS T-9"
+    },
+    {
+      "file": "src/VP-V/modules/input/source_analysis/lane/shared/EngineLumaGpu.hlsl", "match": "return sample16 >> 6;",
+      "reason": "P010-packing decode of the 10-bit engine-luma code (the shader's own comment: as MotionAhead::HalfLuma8 decodes it); the luma feeds the 8-bit optical-flow engine as analysis input, not the picture path. Counterpart EngineLumaGpu.cpp is already class O 119#5.",
+      "row": "119#5 (EngineLumaGpu.cpp class O); P6-CHECKERS T-9"
+    },
+    {
+      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT r8", "context": "TEXTURE VPVEC",
+      "reason": "1x1 r8 placeholder bound only when the renderer supplies no external-vector texture (header: zero means untrusted, never read at vector_source 0); carries no picture data.",
+      "row": "P6-CHECKERS T-9; shader header 'External vectors'"
+    },
+    {
+      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT r8", "context": "TEXTURE VPPIX",
+      "reason": "1x1 r8 placeholder for the per-pixel vector texture (header: never read at vector_pixel 0); carries no picture data.",
+      "row": "P6-CHECKERS T-9; shader header 'Per-pixel external vectors'"
+    },
+    {
+      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT r8", "context": "TEXTURE VPDN",
+      "reason": "1x1 r8 placeholder for the dither-need grid (header: zero means no extra; never read at dither_need 0); carries no picture data.",
+      "row": "P6-CHECKERS T-9; shader header 'Dither need map'"
+    },
+    {
+      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT rgba16f", "context": "TEXTURE RESID\\n",
+      "reason": "Carried sigma-delta residual: clamped to +-resid_bound(amp), at most 0.5 + noise_amplitude output codes, so fp16 resolution is far below one link code.",
+      "row": "P6-CHECKERS T-9; shader header 'State' and r_next clamp"
+    },
+    {
+      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT rgba16f", "context": "TEXTURE RESID_NEXT",
+      "reason": "Staging copy of the carried residual (same bound as RESID).",
+      "row": "P6-CHECKERS T-9; shader header 'State' and r_next clamp"
+    },
+    {
+      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT rgba16f", "context": "TEXTURE MVPREV",
+      "reason": "Previous per-16x16-block motion vector (full pixels, trust) for the motion gate; vectors are small pixel displacements, well inside fp16 resolution.",
+      "row": "P6-CHECKERS T-9; shader header 'State'"
+    }
+  ]
+}
