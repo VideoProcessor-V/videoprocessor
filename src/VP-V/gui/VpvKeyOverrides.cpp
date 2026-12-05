@@ -18,7 +18,6 @@
 #include <VP-V/modules/control/diagnostics/CrashState.h>
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
-#include <VP-V/modules/input/capture/MagewellCapturePolicy.h>
 
 #include <cstdio>
 #include <memory>
@@ -63,7 +62,6 @@ void ApplyNewLldvHeuristicChoice(VpvGuiInternal::DialogState& s,
 	if (isOriginalPath)
 		s.keyOverrides.erase("activity toast");
 	s.activityToast.SetOriginalPathway(isOriginalPath, liveRenderer);
-	MagewellBackend::SetOriginalPathway(isOriginalPath);
 	Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(isOriginalPath);
 	if (isOriginalPath)
 	{

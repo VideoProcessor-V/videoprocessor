@@ -21,7 +21,6 @@
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
-#include <VP-V/modules/input/capture/MagewellCapturePolicy.h>
 #include <VP-V/modules/output/calibration_lut/calibration/LedRun.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 
@@ -240,7 +239,6 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		delta6Error.clear();
 		if (!ReadGeneralBoolean(profileConfig, "magewell_recover_faults", true, recoverFaults, delta6Error))
 			DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
-		MagewellBackend::SetOriginalPathway(originalPathway);
 		Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(originalPathway);
 		// P-LOST A14: Bill's Magewell recovery is in force; the VP-V recovery setters are parked.
 		if (!recoverFaults)
@@ -364,7 +362,6 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 			s.keyOverrides.erase("activity toast");
 		s.activityToast.SetOriginalPathway(originalPath, host.liveRenderer);
 	}
-	MagewellBackend::SetOriginalPathway(originalPath);
 	Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(originalPath);
 	// Restore switch: [general] capture_display_fixes.
 	if (CaptureDisplayFixes::Set(s.stagedDelta6.captureDisplayFixes))
