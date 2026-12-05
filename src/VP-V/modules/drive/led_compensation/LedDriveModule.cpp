@@ -662,7 +662,6 @@ namespace LedDrive
 				seenContrastSends = status.contrastSends;
 				pairing.Reset(50);
 				pairing.SetCeiling(-1);
-				pairing.SetBias(0.0);
 				contrastModel.Reset(1.0);
 				recovery.Stop();
 				pendingRecovery = false;
@@ -1087,8 +1086,6 @@ namespace LedDrive
 		}
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
-		pairing.SetBias(0.0);
-		pairing.SetHold(-1);
 		recovery.Stop();
 		pendingRecovery = false;
 		pendingRecoverySequence = 0;
@@ -1217,9 +1214,7 @@ namespace LedDrive
 			// already writing when a hold dropped it, or one whose write failed,
 			// would otherwise leave them apart: the pairing sends only when its
 			// value changes, so CNTR could stay above the need (a stuck 51).
-			// Not while a pre-position hold keeps CNTR up.
-			if (!status.contrastBusy && status.lastSentContrast >= 0 && pairing.Hold() < 0 &&
-				pairing.Contrast() != status.lastSentContrast)
+			if (!status.contrastBusy && status.lastSentContrast >= 0 && pairing.Contrast() != status.lastSentContrast)
 				pairing.Reset(status.lastSentContrast);
 		}
 		++frameIndex;
@@ -1271,7 +1266,6 @@ namespace LedDrive
 		{
 			// The fade-up is over: CNTR pairs normally again.
 			pairing.SetCeiling(-1);
-			pairing.SetBias(0.0);
 		}
 		if (holding && !policy.holdGain) holding = false;
 		if (policy.holdGain && !holding)
@@ -1368,16 +1362,28 @@ namespace LedDrive
 		// never above where it is), never to 50 because of the cut: VP's gain
 		// cannot add absolute light. Sent now so it lands with the LED's jump
 		// on the cut frame (CNTR takes the slot ahead of the LPW1). During the
-		// fade-up CNTR never rises; it descends paired as the LED rises, with
-		// recovery_bias_pct.
-		if (out.brightCut && (cutSequence == 0 || cutSequence != lastBrightCutSequence))
+		// fade-up CNTR never rises; it descends paired as the LED rises, never
+		// above the unbiased need (recovery_bias_pct is read, no effect: 12-05).
+		const bool newBrightCut = out.brightCut && (cutSequence == 0 || cutSequence != lastBrightCutSequence);
+		if (newBrightCut)
 		{
 			lastBrightCutSequence = cutSequence;
 			const double dmd = pairing.Light(DmdClipLocked());
 			const int cutLevel = CutLevelLocked();
-			if (allowed && led.cutCntrDump && pairing.Contrast() > cutLevel)
+			if (allowed && led.cutCntrDump)
 			{
-				const int dump = pairing.DumpTarget(ledModel.Value(), out.cutCeiling, led.maxCutDip, cutLevel);
+				// 12-05: cut_cntr_level and max_cut_dip are UPPER limits; the target is never above the CNTR the cut
+				// frame needs (the LED where this CNTR lands, VP's gain at the fade-up's ceiling).
+				if (led.cntrPairPredict)
+					FillLedLandingsLocked(out.lightCommand >= 0 && applyGain ? out.lightCommand : -1, landingsScratch,
+						frameStatus);
+				else
+					landingsScratch.clear();
+				const double cutLed = CntrPairLedFraction(led.cntrPairPredict, ledModel, landingsScratch,
+					CommandLeadMs(projector.cntrLatencyMs, frameAheadMs));
+				const int needCntr = pairing.NeedCntr(1.0 / std::max(1e-6, cutLed), std::max(1.0, out.cutCeiling));
+				const int dump = std::min(pairing.DumpTarget(ledModel.Value(), out.cutCeiling, led.maxCutDip, cutLevel),
+					needCntr);
 				if (dump < pairing.Contrast())
 				{
 					pairing.Reset(dump);
@@ -1386,7 +1392,6 @@ namespace LedDrive
 				}
 			}
 			pairing.SetCeiling(pairing.Contrast());
-			pairing.SetBias(led.recoveryBiasPct / 100.0);
 			if (led.shapedRecovery)
 			{
 				pendingRecovery = true;
@@ -1403,28 +1408,11 @@ namespace LedDrive
 			recovery.Stop();
 			pendingRecovery = false;
 			pairing.SetCeiling(-1);
-			pairing.SetBias(0.0);
 		}
-		// 7c-3, exit from black: while the picture is black or very dark and a
-		// bright scene is coming, CNTR goes to cut_cntr_level and is held
-		// there until the cut (invisible on black; VP's gain divides by the
-		// modelled CNTR light anyway). Also while the custom dim is leaving.
-		if (out.preposition && led.cntrAssist && applyGain && fadeToBlack != FadeToBlack::Deep && !out.holdGain)
-		{
-			int level = CutLevelLocked();
-			// Post-merge audit 2026-10-17: the cut_lead window's limit (CNTR does not
-			// rise while a cut is pending) caps the pre-position too.
-			if (out.cutLeadHold) level = std::min(level, pairing.Contrast());
-			pairing.SetHold(level);
-			if (contrastCommand < 0 && pairing.Contrast() < level)
-			{
-				pairing.Reset(level);
-				driver->SetContrastAsync(level);
-				contrastCommand = level;
-			}
-		}
-		else
-			pairing.SetHold(-1);
+		// 12-05 (owner: CNTR above the need is a defect, no exceptions): no CNTR hold on black. Until the cut CNTR
+		// pairs with the black frames' need above; the bright frame's CNTR (a dump to its need, or the pairing's
+		// raise) is sent on the cut's tick and lands at its display time less cntr_latency_ms, i.e. with the frame
+		// when the queue is long enough. A shorter queue still sends at once and counts it as late (below).
 		// The LED command, after a cut's or a pre-position's CNTR (audit
 		// stage7-step7c, Should fix 1): queued first, the CNTR takes the next
 		// slot and the LPW1 follows a command gap later, so the CNTR lands with
@@ -1487,6 +1475,8 @@ namespace LedDrive
 			contrastCommand = pairing.Update(1.0 / std::max(1e-6, pairedLed), headroom, limit);
 			if (contrastCommand >= 0) driver->SetContrastAsync(contrastCommand);
 		}
+		if (newBrightCut && contrastCommand >= 0 && CommandLeadMs(projector.cntrLatencyMs, frameAheadMs) > 0.0)
+			cntrPrepositionLate.fetch_add(1, std::memory_order_relaxed);
 		if (contrastCommand > 50) assistContrastDriven = true;
 		policy = out;
 		gain.knee = out.knee;
@@ -1593,8 +1583,6 @@ namespace LedDrive
 		compensator.Reset(led.ledCeiling);
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
-		pairing.SetBias(0.0);
-		pairing.SetHold(-1);
 		recovery.Stop();
 		pendingRecovery = false;
 		recoveryLimit = 1e9;

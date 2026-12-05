@@ -524,15 +524,10 @@ namespace LedDrive
 		void Reset(int contrast = 50);
 		// 7c-2, during a bright cut's fade-up: CNTR never above `value` (the
 		// dump point; -1 = no limit; with cntr_pair_predict the module lowers it
-		// with each descent, so CNTR never rises during the fade-up), and the
-		// need raised by `bias` (0.03 = 3%) so a residual descends on the bright side.
+		// with each descent, so CNTR never rises during the fade-up). The pairing's
+		// need is never raised: CNTR is never left above what the frame needs (12-05).
 		void SetCeiling(int value) { ceiling = value; }
 		int Ceiling() const { return ceiling; }
-		void SetBias(double value) { bias = value; }
-		// 7c-3, exit from black: CNTR held at least at `value` until the cut
-		// (-1 = none); raised to it at once, ignoring the up-margin.
-		void SetHold(int value) { hold = value; }
-		int Hold() const { return hold; }
 		// The bright cut's CNTR (owner correction, 2026-10-11): cutLevel, or
 		// higher if that is needed to keep the fade-up's start, ledFraction x
 		// Light(c) x gainCeiling, at maxCutDip; never above the current value.
@@ -544,6 +539,9 @@ namespace LedDrive
 		// limit >= 50: no higher than this now (dmd_clip_cntr while the
 		// scene has highlights: above it CNTR adds no highlight light).
 		int Update(double compensation, double vpHeadroom, int limit = -1);
+		// The smallest whole CNTR (>= 50) covering that need: what Update would choose with no ceiling, limit or
+		// margin. Every CNTR target the module picks (pairing, cut dump) is at most this.
+		int NeedCntr(double compensation, double vpHeadroom) const;
 		int Contrast() const { return contrast; }
 		// The light factor CNTR was asked to supply at the last update.
 		double Required() const { return required; }
@@ -557,8 +555,6 @@ namespace LedDrive
 		int contrast = 50;
 		double required = 1.0;
 		int ceiling = -1;
-		int hold = -1;
-		double bias = 0.0;
 	};
 
 	// The gain-shaped fade-up after a bright cut (control policy 3.3 step 3;

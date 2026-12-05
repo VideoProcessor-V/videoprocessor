@@ -929,31 +929,37 @@ namespace LedDrive
 		return std::min(gainCeiling, displayed / light);
 	}
 
+	int CntrPairing::NeedCntr(double compensation, double vpHeadroom) const
+	{
+		// The one rule for every CNTR target (12-05: CNTR above the need is a defect): the smallest whole CNTR whose
+		// light covers the need, never below 50.
+		const double software = softwareFirst ? std::max(1.0, vpHeadroom) : 1.0;
+		const double needed = std::max(1.0, enabled ? compensation / software : 0.0);
+		int value = 50;
+		while (value < maxUsable && Light(value) < needed - 1e-12) ++value;
+		return value;
+	}
+
 	int CntrPairing::Update(double compensation, double vpHeadroom, int limit)
 	{
 		const double software = softwareFirst ? std::max(1.0, vpHeadroom) : 1.0;
 		// The light CNTR is needed for; below 1 when VP's gain has room to
 		// spare (0 with the assist off), so CNTR can always come back to 50.
-		const double need = enabled ? compensation / software * (1.0 + bias) : 0.0;
+		const double need = enabled ? compensation / software : 0.0;
 		required = std::max(1.0, need);
 		// The smallest whole CNTR that supplies it (CNTR never below 50 here).
-		int wanted = 50;
-		while (wanted < maxUsable && Light(wanted) < required - 1e-12) ++wanted;
+		int wanted = NeedCntr(compensation, vpHeadroom);
 		// Down at once to the smallest value that covers the need: CNTR is
 		// never left above what the pairing needs (audit stage7-step7c1: a
 		// stuck 51 is visible on near-black). The anti-chatter margin is on
 		// the way up instead: rise only once the need passes the current
 		// value's light by 2% (VP's gain covers that 2% meanwhile).
 		if (ceiling >= 50) wanted = std::min(wanted, ceiling);
-		// Post-merge audit 2026-10-17: the limit (cut_lead window, DMD clip) caps the
-		// pre-position hold too; before, the hold was applied last and overrode it.
-		const int effectiveHold = hold >= 50 && limit >= 50 ? std::min(hold, limit) : hold;
-		if (effectiveHold >= 50) wanted = std::max(wanted, effectiveHold);
 		if (limit >= 50) wanted = std::min(wanted, limit);
 		int next = contrast;
 		if (wanted < contrast)
 			next = wanted;
-		else if (wanted > contrast && (need > Light(contrast) * 1.02 || wanted <= effectiveHold))
+		else if (wanted > contrast && need > Light(contrast) * 1.02)
 			next = wanted;
 		if (next == contrast) return -1;
 		contrast = next;
