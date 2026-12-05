@@ -15,7 +15,8 @@
 //         (DebanderFrozen953515e85.h); lane-OFF uncropped and re-based letterboxed frames measured against the test-side oracle of
 //         the pre-change private path (GrainModel::DebandSplit, GrainReferenceModel.h), max / mean logged, bound = the deband
 //         threshold (prepair-e3b-api.md INTEGRATOR DECISIONS, Lead 2 rule: "bound = the deband threshold, no tighter claim").
-//   R-A4  every decline (no memo, sequence 0, P10 + kBandMemo absent, P11 absent, RGB, re-based slot plane) -> the output plane
+//   R-A4  every decline (no memo, sequence 0, P10 + kBandMemo absent, P11 absent, RGB without its P10 / kBandMemo, re-based slot plane
+//         without kRebasedPlanes: under CF-D D both are served when their products are) -> the output plane
 //         equals the input bit for bit, Apply is not a failure (libplacebo's deband must not take the plane back either), the
 //         reason is non-empty in LastGrainGuardFallback() / LastBandMemoFallback(), and the next served frame releases it and
 //         changes pixels (negative control). The catalog row `deband.grain_products_missing` exists (its engagement through the
@@ -812,12 +813,20 @@ namespace VideoProcessorTest
 			noP11.ServeP10();
 			noP11.ServeHalfLuma();
 			noP11.ServeBandMemo();
-			Side& rebasedSide = w.AddSide();   // a re-based slot plane: the production owners serve only the P13 (native) planes
+			// A re-based slot plane. CF-D D (OQ1 option 1): the owners serve stage > 0 keys from kRebasedPlanes, which the re-base stage
+			// publishes. This rig registers NO kRebasedPlanes owner and runs no re-base stage, so the product is absent: that, and only
+			// that, makes this a decline under D (served and debanded: DebandRebasedSlotPlanesTests R-D1; absent -> row: R-D4).
+			Side& rebasedSide = w.AddSide();
 			Rebased r = MakeRebased(w);
 			rebasedSide.ServeP10();
 			rebasedSide.ServeHalfLuma();
 			rebasedSide.ServeBandMemo();
 			ServeP11P12Owners(rebasedSide);
+			// An RGB frame without its grain products. CF-D D: an RGB frame is served per component (P10 plane 1..3, kBandMemo plane 0..2)
+			// with P11 / P12 from Y'; this side has P11 / P12 owners but no P10 / P10c / kBandMemo owner, so it is a real decline (the
+			// grain split is absent), not "RGB is not served". The RGB frame is offered on this side's P13 (below).
+			Side& rgbNoGrain = w.AddSide();
+			ServeP11P12Owners(rgbNoGrain);
 			for (Side* s : { &served, &noP10, &noP11 })
 				OfferPlanes(*s, kSeq1, a.luma, a.half, nullptr);
 			OfferPlanes(rebasedSide, kSeq1, r.nativeLuma, r.nativeHalf, nullptr);
@@ -844,6 +853,7 @@ namespace VideoProcessorTest
 			rgb.repr.sys = PL_COLOR_SYSTEM_RGB;
 			rgb.repr.levels = PL_COLOR_LEVELS_FULL;
 			rgb.color = pl_color_space_srgb;
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&rgbNoGrain.hostTag, kSeq1, 0, rgb), L"P13 offer of the RGB frame");
 
 			struct Case
 			{
@@ -856,8 +866,9 @@ namespace VideoProcessorTest
 				{ "sequence 0", LumaFrame(a.luma), DebandParams(served.memo.get(), 0u) },
 				{ "P10 + kBandMemo absent", LumaFrame(a.luma), DebandParams(noP10.memo.get(), kSeq1) },
 				{ "P11 absent", LumaFrame(a.luma), DebandParams(noP11.memo.get(), kSeq1) },
-				{ "RGB", rgb, DebandParams(served.memo.get(), kSeq1) },
-				{ "re-based slot plane (stage > 0)", LumaFrame(r.planeLuma), DebandParams(rebasedSide.memo.get(), kSeq1, kFieldScale) },
+				{ "RGB, P10 / P10c / kBandMemo absent", rgb, DebandParams(rgbNoGrain.memo.get(), kSeq1) },
+				{ "re-based slot plane (stage > 0), kRebasedPlanes absent", LumaFrame(r.planeLuma),
+					DebandParams(rebasedSide.memo.get(), kSeq1, kFieldScale) },
 			};
 			for (const Case& c : cases)
 			{
