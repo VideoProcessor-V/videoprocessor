@@ -120,48 +120,11 @@ namespace VideoProcessorTest
 				L"negative control: commented-out CallbackGate::Use must fail");
 		}
 
-		TEST_METHOD(EveryImplResetIsDrainedFirst)
-		{
-			// Stage B Y#1: Vpv::Renderer drains m_ingressGate in ~Renderer (before base ~LibplaceboVideoRenderer resets m_impl),
-			// Build (with RAII GateReopen before LibplaceboVideoRenderer::Build swaps m_impl), Retire, and FinalizeRetirementForShutdown.
-			const std::string root = SettingsTestSupport::RepoRoot();
-			const std::string vpvRenderer = StripComments(SettingsTestSupport::ReadFile(root +
-				"src\\VP-V\\modules\\control\\renderer\\VpvRenderer.cpp"));
-			const std::string lvr = StripComments(SettingsTestSupport::ReadFile(root +
-				"src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp"));
-			Assert::IsFalse(vpvRenderer.empty() || lvr.empty(), L"sources found");
-
-			const char* const drainedOverrides[] = {
-				"Renderer::~Renderer() noexcept",
-				"void Renderer::Build()",
-				"void Renderer::Retire() noexcept",
-				"bool Renderer::FinalizeRetirementForShutdown() noexcept",
-			};
-			for (const char* sig : drainedOverrides)
-			{
-				const std::string body = FunctionBody(vpvRenderer, sig);
-				Assert::IsFalse(body.empty(), L"override present in VpvRenderer.cpp");
-				Assert::IsTrue(body.find(".CloseAndDrain();") != std::string::npos, L"override drains CallbackGate before base m_impl mutation");
-			}
-			const std::string buildBody = FunctionBody(vpvRenderer, "void Renderer::Build()");
-			const std::string reopenBody = FunctionBody(buildBody, "~GateReopen()");
-			const size_t reopenAt = buildBody.find("~GateReopen()");
-			const size_t baseBuildAt = buildBody.find("LibplaceboVideoRenderer::Build();");
-			Assert::IsTrue(
-				!reopenBody.empty() &&
-				reopenBody.find("gate.Open();") != std::string::npos &&
-				reopenAt != std::string::npos &&
-				baseBuildAt != std::string::npos &&
-				reopenAt < baseBuildAt,
-				L"Build reopens CallbackGate via RAII after LibplaceboVideoRenderer::Build()");
-
-			// Verify Bill's base LibplaceboVideoRenderer.cpp still has only the 4 m_impl.reset() sites (and 0 m_impl.swap() sites) covered by those 4 overrides.
-			size_t resets = 0;
-			for (size_t at = lvr.find("m_impl.reset("); at != std::string::npos; at = lvr.find("m_impl.reset(", at + 1))
-				++resets;
-			Assert::AreEqual(size_t(4), resets, L"exact m_impl.reset sites: ~LibplaceboVideoRenderer, Build, Retire, FinalizeRetirementForShutdown");
-			Assert::IsTrue(lvr.find("m_impl.swap(") == std::string::npos, L"no untracked m_impl.swap site");
-		}
+		// SW-COREMISC item 1 (test-sweep-2 S10 N8): EveryImplResetIsDrainedFirst was removed. It asserted renderer SOURCE TEXT (each
+		// Vpv::Renderer override draining with `.CloseAndDrain();`, Build reopening through `~GateReopen()` after the base Build, Bill's
+		// four m_impl.reset sites), not behaviour, and the ordering is not reachable in-process (Vpv::Renderer cannot be built here and
+		// Build's GateReopen guard is a local type). The CloseAndDrain-before-~GateReopen ordering is a labelled structural rule of
+		// tools/check_hook_gating.py instead (CALLBACK-GATE-ORDER, comment-stripped, with its --selftest).
 
 		// W5-SEAL-FIX (L-01): Vpv::Renderer::~Renderer() drains m_ingressGate BEFORE resetting m_abiBridge.
 		TEST_METHOD(RendererDestructorDrainsIngressGateBeforeAbiBridgeReset)
