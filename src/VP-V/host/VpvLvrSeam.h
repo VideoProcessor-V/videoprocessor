@@ -298,9 +298,12 @@ struct VpvHostAccess
 		const VideoState& state,
 		bool enabled);
 
+	// Returns false (out untouched) on the Original pathway: Bill's own scene-detector lines follow the call.
+	// Returns true with out set on the VP-V pathway.
 	template<class HostImpl, class AnalysisSourceT>
-	static SceneDetectorResult AnalyzeScene(
+	static bool AnalyzeScene(
 		HostImpl& h,
+		SceneDetectorResult& out,
 		bool cadenceRepeat,
 		const AnalysisSourceT& analysisSource,
 		// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
@@ -329,13 +332,13 @@ struct VpvHostAccess
 		VideoFrameEncoding encoding,
 		bool dolbyVisionTunnel);
 
-	static void FillNativeAnalysisBytes(
+	static bool FillNativeAnalysisBytes(
 		const VideoState& state,
 		size_t& nativeBytes,
 		size_t& nativeRowBytes);
 
 	template<class StateT, class InputT>
-	static void FillNativeAnalysisBytes(const StateT& state, InputT& input);
+	static bool FillNativeAnalysisBytes(const StateT& state, InputT& input);
 
 	static void AppendProfileDeltaText(const void* h, std::string& changedFields);
 
@@ -617,5 +620,4 @@ struct VpvHostAccess
 	static bool GetActivityToastSnapshot(
 		const LibplaceboVideoRenderer& r,
 		VpvActivityToast::LiveActivitySnapshot& snapshot);
-	static std::wstring ResolveScreenshotDirectory(std::wstring defaultDir);
 };

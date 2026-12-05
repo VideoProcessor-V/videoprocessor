@@ -67,6 +67,7 @@ TOOLS = [
     ("hook_gating", "check_hook_gating.py", [], True),
     ("footprint_budget", "vp_footprint.py", ["--budget", "docs/audit/footprint-budget.json"], False),
     ("bill_statements", "check_bill_statements.py", ["--enforce"], False),
+    ("bill_lines_kept", "check_bill_lines_kept.py", [], False),   # H-2 merge-time drift guard: no Bill line deleted/changed unless registered
     ("motion_bypass", "check_motion_bypass.py", [], False),
     ("shared_units", "check_shared_units.py", ["--strict"], False),
     ("master_settings", "check_master_settings.py", ["--strict"], False),

@@ -9,8 +9,10 @@
 #include <VideoProcessor-VPRenderer/version.h>
 #include <VP-V/abi/RendererAbiBridge.h>
 #include <VP-V/abi/VpBuildIdentity.h>
+#include <VP-V/host/VpvAnalyzeScene.h>
 #include <VP-V/modules/input/queue_timing/CallbackGate.h>
 
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <new>
@@ -403,14 +405,13 @@ namespace Vpv
 	}
 
 	IVideoRenderer* CreateRenderer(
-		IRendererCallback* callback,
+		IRendererCallback& callback,
 		uint32_t rendererGeneration,
 		HWND videoHwnd,
 		ITimingClock* timingClock,
 		bool useFrameQueue,
 		size_t frameQueueMaxSize,
-		VideoConversionOverride videoConversionOverride,
-		const char* rendererConfigPath)
+		VideoConversionOverride videoConversionOverride)
 	{
 		struct CreateSinkGuard
 		{
@@ -434,23 +435,14 @@ namespace Vpv
 			// integration tests) still get a renderer, strictly locked to Bill's Original
 			// pathway with VP-V extensions blocked (QueryExtension returns nullptr).
 			const bool attached = AttachedForCreate();
+			// Bill's "VP build identity" line, the configuration path and the null-callback check ran
+			// first in LibplaceboPluginExports.cpp (Bill's own lines); this is VP-V's own identity line.
 			DebugLog::Log(
-				"VP build identity: module=renderer commit=%ls branch=%ls dirty=%d build=%ls vpv_commit=%s vpv_build_id=%s",
-				VERSION_URL,
-				VERSION_BRANCH,
-				VERSION_DIRTY ? 1 : 0,
-				VERSION_DESCRIBE,
+				"VP-V renderer identity: vpv_commit=%s vpv_build_id=%s",
 				VpBuildIdentity::Commit(),
 				VpBuildIdentity::Id());
-			ConfigFile::SetRendererConfigurationPath(
-				rendererConfigPath ? rendererConfigPath : "");
-			if (!callback)
-			{
-				DebugLog::Log("libplacebo plugin factory failed: rejected a null renderer callback");
-				return nullptr;
-			}
 			return new Renderer(
-				*callback,
+				callback,
 				rendererGeneration,
 				videoHwnd,
 				timingClock,
@@ -482,5 +474,90 @@ VideoProcessorLibplaceboGetPostStallTelemetrySuppressedUntilForTest(const IVideo
 	catch (...)
 	{
 		return 0ull;
+	}
+}
+
+// Test-only exports for the Bill-lines-in-place tests (1 true or non-null, 0 false or null, -1 threw).
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboTryCreateAlphaFormatterForTest(VideoFrameEncoding encoding, bool dolbyVisionTunnel)
+{
+	try
+	{
+		return VpvHostAccess::TryCreateAlphaFormatter(encoding, dolbyVisionTunnel) ? 1 : 0;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboFillNativeAnalysisBytesForTest(
+	const VideoState* state, size_t* nativeBytes, size_t* nativeRowBytes)
+{
+	try
+	{
+		if (!state || !nativeBytes || !nativeRowBytes)
+			return -1;
+		return VpvHostAccess::FillNativeAnalysisBytes(*state, *nativeBytes, *nativeRowBytes) ? 1 : 0;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+namespace
+{
+	// A host that was never registered in VpvHostStore (the Original pathway), counting detector calls.
+	struct UnregisteredSceneHost
+	{
+		struct CountingDetector
+		{
+			uint32_t* analyzeCalls = nullptr;
+			uint32_t* resetCalls = nullptr;
+			SceneDetectorResult Analyze(const SceneDetectorInput&)
+			{
+				if (analyzeCalls)
+					++*analyzeCalls;
+				return SceneDetectorResult{};
+			}
+			void Reset(uint64_t = 0)
+			{
+				if (resetCalls)
+					++*resetCalls;
+			}
+		} sceneDetector;
+	};
+
+	struct ValidAnalysisSourceStub
+	{
+		bool IsValid() const { return true; }
+	};
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboAnalyzeSceneUnregisteredHostForTest(
+	void* out, size_t outSize, uint32_t* analyzeCalls, uint32_t* resetCalls)
+{
+	try
+	{
+		if (!out || outSize != sizeof(SceneDetectorResult))
+			return -1;
+		UnregisteredSceneHost host;
+		host.sceneDetector.analyzeCalls = analyzeCalls;
+		host.sceneDetector.resetCalls = resetCalls;
+		SceneDetectorResult result;
+		std::memcpy(&result, out, sizeof(result));
+		const ValidAnalysisSourceStub source;
+		const VideoState state;
+		const bool vpvHandled = VpvHostAccess::AnalyzeScene(
+			host, result, false, source, nullptr, 0, 0, size_t{ 0 }, uint64_t{ 0 }, int64_t{ 0 }, uint64_t{ 0 }, state, true);
+		std::memcpy(out, &result, sizeof(result));
+		return vpvHandled ? 1 : 0;
+	}
+	catch (...)
+	{
+		return -1;
 	}
 }

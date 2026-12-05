@@ -263,12 +263,7 @@ namespace VpDiagnostics
 			const std::wstring logPath = pendingLogPath;
 			const std::string recentLog = std::move(pendingRecentLog);
 			pendingRecentLog.clear();
-			std::wstring screenshotFolder = inputs->vpRoot + L"\\screenshots";
-			{
-				std::wstring testFolder;
-				if (TestFolderOverride(TestFolder::Screenshots, testFolder))
-					screenshotFolder = testFolder;
-			}
+			const std::wstring screenshotFolder = inputs->vpRoot + L"\\screenshots";
 			const bool thumbnail = thumbnailRequested;
 			const FILETIME since = requestTime;
 			auto state = std::make_shared<Worker>();

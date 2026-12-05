@@ -1,0 +1,119 @@
+{
+ "schema": 1,
+ "entries": [
+  {
+   "file": "src/VideoProcessor-Lib/DebugLog.h",
+   "base_line": "\t\tif (!sink && !GetLoggingEnabled().load(std::memory_order_acquire))",
+   "reason": "sink-aware logging gate (VP-V log sink): the condition is wrapped in place, Bill text remains visible",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/VideoState.h",
+   "base_line": "\tstd::atomic<ULONG> m_refCount;",
+   "reason": "reference count made reachable for the VP-V state wrapper (in-place declaration edit)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\tconst bool tunnelRgbFallback = state.dolbyVisionTunnel &&",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\t\t\tconvertedPayload->dolby.rgbBitAlignment == 2);",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\tconst bool nativeRgbUpload = tunnelRgbFallback ?",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\t\t\tGetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout));",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\telse if (!nativeRgbUpload)",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "                const HRESULT presentResult = vpOwnedSwapchain->Present(1, 0);",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "        const HRESULT result = chain ? chain->Present(1, 0) : E_POINTER;",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "                const bool currentWillMix=TemporalRenderer::WillMix(m_impl->activeSettings.motion,",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "                m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing());",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\treturn m_useFrameQueue ?",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\tAlphaQueuePolicy::ClampDesiredDepthToCapacity(",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "base_line": "\t\t\tm_frameQueueDesiredDepth, m_frameQueueMaxSize) : 1;",
+   "reason": "Bill expression wrapped or OR-ed in place so a Bill merge conflicts visibly (tunnelRgbFallback, nativeRgbUpload, PrepareRawPayload, Present interval, WillMix/Begin motion args, UseRepeatCadence, PrefillTargetLocked)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h",
+   "base_line": "class LibplaceboVideoRenderer final : public IVideoRenderer",
+   "reason": "`final` removed so the VP-V renderer can derive from it (class header edit)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h",
+   "base_line": "            cached.targetIcc==target.icc&&cached.profileSignature==target.profile.signature) {",
+   "reason": "Extended Range history-color seam: three Bill lines extended in place (ruling #798)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h",
+   "base_line": "                    output->params.w,output->params.h,false,true)) {",
+   "reason": "Extended Range history-color seam: three Bill lines extended in place (ruling #798)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  },
+  {
+   "file": "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h",
+   "base_line": "        pl_render_params& params,uint64_t epoch=0) {",
+   "reason": "Extended Range history-color seam: three Bill lines extended in place (ruling #798)",
+   "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
+  }
+ ]
+}

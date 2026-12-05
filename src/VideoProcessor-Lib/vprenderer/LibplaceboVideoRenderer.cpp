@@ -286,7 +286,7 @@ namespace
 		if (separator == std::wstring::npos)
 			return L"screenshots";
 		path.resize(separator);
-		return VpvHostAccess::ResolveScreenshotDirectory(path + L"\\screenshots"); // VPV-HOOK
+		return path + L"\\screenshots";
 	}
 
 	std::string JsonEscape(const std::string& value)
@@ -910,7 +910,10 @@ namespace
 		case VideoFrameEncoding::R12L:
 			return std::unique_ptr<IVideoFrameFormatter>(new CDeckLinkRGBToP010VideoFrameFormatter());
 		default:
-			return VpvHostAccess::TryCreateAlphaFormatter(encoding, dolbyVisionTunnel); // VPV-HOOK
+			if (auto vpvFormatter = VpvHostAccess::TryCreateAlphaFormatter(encoding, dolbyVisionTunnel)) // VPV-HOOK
+				return vpvFormatter; // VPV-HOOK
+			throw std::runtime_error(
+				"libplacebo does not support this capture format");
 		}
 	}
 
@@ -9319,7 +9322,11 @@ struct LibplaceboVideoRenderer::Impl
         }
         AnalysisFrameInput input;
         input.nativeData = reinterpret_cast<const uint8_t*>(frame.GetData());
-        VpvHostAccess::FillNativeAnalysisBytes(state, input); // VPV-HOOK
+        if (!VpvHostAccess::FillNativeAnalysisBytes(state, input)) // VPV-HOOK
+        { // VPV-HOOK
+        input.nativeBytes = static_cast<size_t>(state.BytesPerFrame());
+        input.nativeRowBytes = static_cast<size_t>(state.BytesPerRow());
+        } // VPV-HOOK
         input.nativeOwner = cache->nativeOwner;
         input.width = static_cast<int>(state.displayMode->FrameWidth());
         input.height = static_cast<int>(state.displayMode->FrameHeight());
@@ -13503,10 +13510,21 @@ struct LibplaceboVideoRenderer::Impl
 					configuredScreenActive ? "available" : "disabled");
 			}
 		}
-		const SceneDetectorResult sceneResult = VpvHostAccess::AnalyzeScene( // VPV-HOOK
-			*this, cadenceRepeat, analysisSource, yPixels, width, height, // VPV-HOOK
-			p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), // VPV-HOOK
-			sceneDetectorGeneration, state, sceneDetectionEnabled || automaticSourceCrop); // VPV-HOOK
+		SceneDetectorResult sceneResult;
+		if (!VpvHostAccess::AnalyzeScene(*this, sceneResult, cadenceRepeat, analysisSource, yPixels, width, height, // VPV-HOOK
+			p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), sceneDetectorGeneration, state, // VPV-HOOK
+			sceneDetectionEnabled || automaticSourceCrop)) // VPV-HOOK
+		{ // VPV-HOOK
+		if (!cadenceRepeat && analysisSource.IsValid())
+		{
+			sceneResult = sceneDetector.Analyze({
+				reinterpret_cast<const uint16_t*>(yPixels),
+				static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes,
+				sourceSequence, videoFrame.GetTimingTimestamp(),
+				sceneDetectorGeneration, state.displayMode->FrameDuration(),
+				sceneDetectionEnabled || automaticSourceCrop, &analysisSource });
+		}
+		} // VPV-HOOK
 		if (!cadenceRepeat && analysisSource.IsValid() &&
 			sceneDetectionEnabled)
 			sceneDetectionStatus.store(
@@ -26488,6 +26506,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewWaiting = !alreadyReady;
 			if (VpvHostAccess::WaitForDequeueLocked(*this, previewLock, alreadyReady, true)) // VPV-HOOK
 				continue; // VPV-HOOK
+			if (!alreadyReady)
+				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
@@ -26719,6 +26739,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 			std::unique_lock<std::mutex> lock(m_queueMutex);
 			if (VpvHostAccess::WaitForDequeueLocked(*this, lock, false, true)) // VPV-HOOK
 				continue; // VPV-HOOK
+			m_queueChanged.wait(lock, [this]()
+			{
+				return m_stopRequested || CanDequeueLocked();
+			});
 			if (m_stopRequested)
 				break;
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(

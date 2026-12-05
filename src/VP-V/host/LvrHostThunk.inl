@@ -7,6 +7,7 @@
 // VP-V state and .inl bodies compile inside src/VP-V/host/VpvHostImpl.cpp.
 
 #include <VP-V/host/VpvHostBridge.h>
+#include <VP-V/host/VpvAnalyzeScene.h>
 
 #include <locale>
 #include <ostream>
@@ -26,12 +27,6 @@ namespace
 		return VpvHostAccess::IsRendererOriginalPathway(r);
 	}
 
-	template<class HostImpl>
-	inline bool OriginalPathwayOf(const HostImpl& h) noexcept
-	{
-		return VpvHostAccess::IsOriginalPathway(static_cast<const void*>(&h));
-	}
-
 	double MonitorDisplayConfigHzFromLvr(HWND window)
 	{
 		const std::wstring device = DisplayDeviceNameForWindow(window);
@@ -48,40 +43,6 @@ namespace
 			return 0.0;
 		}
 		return ExtractDisplayConfigRefreshHz(paths[match], modes.data(), modeCount);
-	}
-
-	template<class HostImpl, class AnalysisSourceT>
-	inline SceneDetectorResult AnalyzeSceneBillFallback(
-		HostImpl& h,
-		bool cadenceRepeat,
-		const AnalysisSourceT& analysisSource,
-		// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
-		const uint8_t* yPixels,
-		int width,
-		int height,
-		size_t p010RowBytes,
-		uint64_t sourceSequence,
-		int64_t timingTimestamp,
-		uint64_t sceneDetectorGeneration,
-		const VideoState& state,
-		bool enabled)
-	{
-		if (VpvHostAccess::ConsumeSceneDetectorSentinel(static_cast<void*>(&h)))
-			h.sceneDetector.Reset(sceneDetectorGeneration);
-		if (cadenceRepeat || !analysisSource.IsValid())
-			return SceneDetectorResult{};
-		return h.sceneDetector.Analyze({
-			reinterpret_cast<const uint16_t*>(yPixels),
-			static_cast<size_t>(width),
-			static_cast<size_t>(height),
-			p010RowBytes,
-			sourceSequence,
-			timingTimestamp,
-			sceneDetectorGeneration,
-			state.displayMode->FrameDuration(),
-			enabled,
-			&analysisSource
-		});
 	}
 
 	struct VpvTestSettingsLoadScope
@@ -495,34 +456,6 @@ bool VpvHostAccess::PrepareRawPayload(
 }
 
 // VPV-GATED
-template<class HostImpl, class AnalysisSourceT>
-SceneDetectorResult VpvHostAccess::AnalyzeScene(
-	HostImpl& h,
-	bool cadenceRepeat,
-	const AnalysisSourceT& analysisSource,
-	// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
-	const uint8_t* yPixels,
-	int width,
-	int height,
-	size_t p010RowBytes,
-	uint64_t sourceSequence,
-	int64_t timingTimestamp,
-	uint64_t sceneDetectorGeneration,
-	const VideoState& state,
-	bool enabled)
-{
-	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
-		return AnalyzeSceneBillFallback(
-			h, cadenceRepeat, analysisSource, yPixels, width, height, p010RowBytes,
-			sourceSequence, timingTimestamp, sceneDetectorGeneration, state, enabled);
-	return AnalyzeScene(
-		static_cast<void*>(&h), cadenceRepeat, static_cast<const void*>(&analysisSource),
-		yPixels, width, height, p010RowBytes, sourceSequence, timingTimestamp,
-		sceneDetectorGeneration, state, enabled);
-}
-
-// VPV-GATED
 template<class HostImpl, class SettingsT>
 void VpvHostAccess::ApplyRenderParameters(HostImpl& h, const SettingsT& settings)
 {
@@ -533,9 +466,9 @@ void VpvHostAccess::ApplyRenderParameters(HostImpl& h, const SettingsT& settings
 }
 
 template<class StateT, class InputT>
-void VpvHostAccess::FillNativeAnalysisBytes(const StateT& state, InputT& input)
+bool VpvHostAccess::FillNativeAnalysisBytes(const StateT& state, InputT& input)
 {
-	FillNativeAnalysisBytes(state, input.nativeBytes, input.nativeRowBytes);
+	return FillNativeAnalysisBytes(state, input.nativeBytes, input.nativeRowBytes);
 }
 
 // VPV-GATED

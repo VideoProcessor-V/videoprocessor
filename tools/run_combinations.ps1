@@ -71,9 +71,8 @@ if (Test-Path $failures) { Remove-Item $failures }
 $env:VP_COMBO_FILE = $combos
 $env:VP_COMBO_LOG = $failures
 
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-$vstest = & $vswhere -latest -products * -find '**\vstest.console.exe' | Select-Object -First 1
-if (-not $vstest) { throw 'vstest.console.exe not found via vswhere' }
+. (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
+$vstest = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 $dll = (Resolve-Path $TestDll).Path
 
 & $vstest $dll '/Tests:CombinationRunner' '/Logger:trx' "/ResultsDirectory:$OutDir"
