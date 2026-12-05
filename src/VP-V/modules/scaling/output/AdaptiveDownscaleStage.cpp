@@ -23,6 +23,15 @@ namespace AdaptiveDownscaleStage
 		return !originalPathway && downscaler == "auto" && quality != "fast";
 	}
 
+	const pl_filter_config* DownscalerForToken(const std::string& token, const pl_filter_config* current)
+	{
+		if (token == "mitchell")
+			return &pl_filter_mitchell;
+		if (token == "hermite")
+			return &pl_filter_hermite;
+		return current;
+	}
+
 	namespace
 	{
 		float FramePeriod(const Frame& frame, const Host& host)
