@@ -403,14 +403,13 @@ namespace Vpv
 	}
 
 	IVideoRenderer* CreateRenderer(
-		IRendererCallback* callback,
+		IRendererCallback& callback,
 		uint32_t rendererGeneration,
 		HWND videoHwnd,
 		ITimingClock* timingClock,
 		bool useFrameQueue,
 		size_t frameQueueMaxSize,
-		VideoConversionOverride videoConversionOverride,
-		const char* rendererConfigPath)
+		VideoConversionOverride videoConversionOverride)
 	{
 		struct CreateSinkGuard
 		{
@@ -434,23 +433,14 @@ namespace Vpv
 			// integration tests) still get a renderer, strictly locked to Bill's Original
 			// pathway with VP-V extensions blocked (QueryExtension returns nullptr).
 			const bool attached = AttachedForCreate();
+			// Bill's "VP build identity" line, the configuration path and the null-callback check ran
+			// first in LibplaceboPluginExports.cpp (Bill's own lines); this is VP-V's own identity line.
 			DebugLog::Log(
-				"VP build identity: module=renderer commit=%ls branch=%ls dirty=%d build=%ls vpv_commit=%s vpv_build_id=%s",
-				VERSION_URL,
-				VERSION_BRANCH,
-				VERSION_DIRTY ? 1 : 0,
-				VERSION_DESCRIBE,
+				"VP-V renderer identity: vpv_commit=%s vpv_build_id=%s",
 				VpBuildIdentity::Commit(),
 				VpBuildIdentity::Id());
-			ConfigFile::SetRendererConfigurationPath(
-				rendererConfigPath ? rendererConfigPath : "");
-			if (!callback)
-			{
-				DebugLog::Log("libplacebo plugin factory failed: rejected a null renderer callback");
-				return nullptr;
-			}
 			return new Renderer(
-				*callback,
+				callback,
 				rendererGeneration,
 				videoHwnd,
 				timingClock,
