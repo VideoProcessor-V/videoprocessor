@@ -1077,6 +1077,69 @@ namespace AdmissionOverloadTest
 			Assert::IsTrue(a.TakeFillNotice(&notice), L"re-armed for a new engagement");
 		}
 
+		// SW-SKEL item 7 (CB-B-6): a load hovering at the thresholds cycles None <-> FillOff with the shortest dwell the hysteresis allows
+		// (kOverloadDownAfterMs over to engage, kOverloadUpAfterMs under to release: ~7 s per cycle). That is ONE episode: the one-time
+		// notice fires once, the repeats are counted (OverloadArbiter::FillNoticeRepeats, contract) and shown on FillLine() as
+		// "repeated <N>". Fails on the base: FillNoticeRepeats does not exist (compile error; the contract adds it), and the base
+		// re-arms the notice at every return to None, so TakeFillNotice fires once per cycle (about 8 times in 60 s).
+		// Negative control: a real second episode after a calm period fires the notice again (AFTER the oscillation, same arbiter).
+		// Bars (derived): the oscillation runs 60 s of frames, more than 8 full hysteresis cycles; the calm period is 60 s of
+		// under-load, above the longest recovery the same constants define (FeatureOff -> None = 5 stages x kOverloadUpAfterMs = 25 s),
+		// so any calm period derived from the hysteresis constants has elapsed.
+		TEST_METHOD(AHoveringLoadNoticesOnceAndCountsRepeatsAndACalmPeriodReArms)
+		{
+			const double period = 1000.0 / 24.0;   // a test input; the arbiter has no rate of its own
+			OverloadArbiter a;
+			const char* fills[] = { "grain split (shared)" };
+			a.SetOptionalFills(fills, 1);
+			const SlotBudget over = Load(period, 0.7 * period, 0.4 * period);    // u = 1.1 / 0.9 > 1
+			const SlotBudget under = Load(period, 0.3 * period, 0.1 * period);   // u = 0.4 / 0.9 < 1 - 0.10
+			std::string notice;
+			int notices = 0;
+			int engagements = 0;
+			std::string engagedFillLine;
+			bool wasEngaged = false;
+			double t = 0.0;
+			const double oscillationEndMs = 60000.0;
+			for (; t < oscillationEndMs; t += period)
+			{
+				// Hover: over until the ladder engages FillOff, then under until it is back at None, and again.
+				const bool engaged = a.State().step != OverloadStep::None;
+				a.Step(t, engaged ? under : over, false, 0);
+				const bool nowEngaged = a.State().step != OverloadStep::None;
+				if (nowEngaged && !wasEngaged)
+					++engagements;
+				if (nowEngaged)
+					engagedFillLine = a.FillLine();
+				wasEngaged = nowEngaged;
+				if (a.TakeFillNotice(&notice))
+					++notices;
+			}
+			Assert::IsTrue(engagements >= 8, L"precondition: the load hovered (at least 8 engagements in 60 s)");
+			Assert::AreEqual(1, notices, L"CB-B-6: a hovering load is one episode: the one-time notice fires once");
+			const uint64_t repeats = a.FillNoticeRepeats();
+			Assert::IsTrue(repeats > 0u, L"the repeats are counted");
+			Assert::IsTrue(repeats < uint64_t(engagements), L"the first engagement is the notice, not a repeat");
+			Assert::IsTrue(engagedFillLine.find("repeated " + std::to_string(repeats)) != std::string::npos,
+				L"the repeat count is shown on the fill line while engaged");
+			Assert::IsTrue(engagedFillLine.find("grain split (shared)") != std::string::npos, L"the fills are still named");
+
+			// The real calm period: back to None and 60 s under.
+			for (; a.State().step != OverloadStep::None && t < oscillationEndMs + 30000.0; t += period)
+				a.Step(t, under, false, 0);
+			Assert::IsTrue(a.State().step == OverloadStep::None);
+			const double calmEndMs = t + 60000.0;
+			for (; t < calmEndMs; t += period)
+				a.Step(t, under, false, 0);
+			Assert::IsFalse(a.TakeFillNotice(&notice), L"nothing to notice while calm");
+			// A real second episode: notified again (negative control: the fix must not silence a new episode).
+			for (; a.State().step == OverloadStep::None && t < calmEndMs + 10000.0; t += period)
+				a.Step(t, over, false, 0);
+			Assert::IsTrue(a.State().step == OverloadStep::FillOff);
+			Assert::IsTrue(a.TakeFillNotice(&notice), L"a new episode after the calm period is notified again");
+			Assert::IsTrue(notice.find("grain split (shared)") != std::string::npos);
+		}
+
 		// Recovery returns in reverse order, TD tiers one per stage; the extras stage is left when extras stop.
 		TEST_METHOD(RecoveryIsReverseOrder)
 		{
