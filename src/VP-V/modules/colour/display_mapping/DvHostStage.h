@@ -134,7 +134,7 @@ public:
 	bool DisplayMappingWantsLutAfter() const { return m_dmWantsLutAfter; }
 	// displayedCuts: the intent interpreter's running count of displayed cuts (a change = the room change may land now).
 	const AppearanceStage::Decision& PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
-		uint64_t displayedCuts, pl_gpu gpu = nullptr, bool dvSceneRefresh = false);
+		uint64_t displayedCuts, pl_gpu gpu = nullptr, bool dvSceneRefresh = false, int outputBits = 0);
 	void FinishAppearance(size_t collected);
 
 	// The DV shader parameters in the order the host always set them (selection, ICtCp, then the

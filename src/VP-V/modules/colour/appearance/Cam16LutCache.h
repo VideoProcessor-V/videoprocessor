@@ -9,7 +9,9 @@
 #include <libplacebo/renderer.h>
 
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <string>
 
 // W4-6.6 (T2#3): GPU-cached 33^3 FP32 (rgba32f) certified tetrahedral 3D LUT for CAM16 appearance.
@@ -20,8 +22,22 @@ namespace Cam16LutCache
 
 	using Key = AppearanceStage::LutCacheKey;
 
+	// P6-CAM16: the Key holds only what the bake reads. apx_strength, apx_veil, apx_screen_nits and apx_knee (indices 20, 21,
+	// 22, 28) are applied per pixel after the lookup, so KeyFromParameters stores 0 for them and KeyEqual ignores them.
 	bool KeyEqual(const Key& a, const Key& b);
 	Key KeyFromParameters(const AppearanceStage::ParameterList& params, uint64_t deviceEpoch = 0);
+
+	enum class RebakeDecision { Rebake, Keep };
+
+	// The error budget of a kept LUT: 1/4 of one output code at `outputBits` (10 -> 1/4096 of full scale). 0 when the depth
+	// is unknown (outputBits outside 1..24), which means "cannot derive": every baked change re-bakes.
+	double KeepBound(int outputBits);
+
+	// Whether a new key may reuse the LUT baked for `baked`. Rebake: a baked parameter outside the slewed set changed
+	// (settings, preset, device), a cut landed with any baked change, the depth is unknown, or the CPU-reference LUT of `next`
+	// differs from that of `baked` by more than KeepBound(outputBits). Keep otherwise (including no baked change at all).
+	// The derivation is documented at the definition.
+	RebakeDecision Decide(const Key& baked, const Key& next, bool atCut, int outputBits);
 	bool SetTextureSupported();
 
 	class Cache
@@ -33,9 +49,11 @@ namespace Cam16LutCache
 		Cache& operator=(const Cache&) = delete;
 
 		// Ensures the 33^3 rgba32f 3D LUT matches `params` on `gpu`, baking in 2 compute passes
-		// only when any of the 48 uniform bit-patterns or device epoch changed. Returns nullptr
+		// only when a baked uniform bit-pattern or the device epoch changed (and Decide says so). Returns nullptr
 		// (incrementing LutFallbackCount() and setting LastFallbackReason()) on any failure.
-		pl_tex Ensure(pl_gpu gpu, const AppearanceStage::ParameterList& params);
+		// P6-CAM16: a changed key re-bakes only per Decide(m_key, key, atCut, outputBits); outputBits 0 (unknown) keeps the
+		// bit-exact behaviour (any baked change re-bakes). The per-pixel uniforms are bound by the caller every frame.
+		pl_tex Ensure(pl_gpu gpu, const AppearanceStage::ParameterList& params, bool atCut = false, int outputBits = 0);
 
 		// Binds `lut` to `AP_LUT3D` on `hook` when PL_VP_MPV_USER_SHADER_SET_TEXTURE is available.
 		// On unsupported libplacebo or bind failure, increments LutFallbackCount() visibly and returns false.
@@ -52,7 +70,15 @@ namespace Cam16LutCache
 		void RecordFallback(const std::string& reason);
 		size_t VramBytes() const;
 
+		// P6-CAM16 visibility: bakes per second over a rolling window, and the seconds since the baked key was baked.
+		double RebakesPerSecond() const;
+		double BakedKeyAgeSeconds() const;
+		unsigned long long Keeps() const;
+		// " [3D LUT: 0.4 rebakes/s, baked key 12 s old]" for the appearance status line; empty before the first bake.
+		std::string StatusSuffix() const;
+
 	private:
+		using Clock = std::chrono::steady_clock;
 		pl_gpu m_gpu = nullptr;
 		pl_dispatch m_dispatch = nullptr;
 		pl_tex m_bake = nullptr;
@@ -63,5 +89,9 @@ namespace Cam16LutCache
 		unsigned long long m_rebuilds = 0;
 		unsigned long long m_lutFallbackCount = 0;
 		std::string m_lastFallbackReason;
+		unsigned long long m_keeps = 0;
+		Clock::time_point m_bakedAt{};
+		Clock::time_point m_created = Clock::now();
+		std::deque<Clock::time_point> m_bakeTimes;   // bakes inside the rolling window
 	};
 }

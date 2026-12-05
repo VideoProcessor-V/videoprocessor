@@ -595,7 +595,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             hookTemplates,
             displayedCuts,
             h.d3d11 ? h.d3d11->gpu : nullptr,
-            dvSwitches.sceneRefreshReset && h.dvStage.LastFrameSceneRefresh());
+            dvSwitches.sceneRefreshReset && h.dvStage.LastFrameSceneRefresh(),
+            target.repr.bits.color_depth > 0 ? target.repr.bits.color_depth : target.repr.bits.sample_depth);
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
         colourFrame.appearanceChain = &h.dvStage.AppearanceHook();
