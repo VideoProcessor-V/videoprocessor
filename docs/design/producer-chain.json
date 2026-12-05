@@ -410,7 +410,7 @@
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       683,
+       693,
        "if (engine->SeedFieldOf(s, sf))"
       ]
      ],
@@ -454,12 +454,12 @@
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       94,
-       "VpSkeleton::SlotSet* p7 = pl.table->Find(VpSkeleton::kP7CameraFit);"
+       95,
+       "if (!ReadP7Slot(pl, seq, r, withBlocks, false))"
       ]
      ],
      "kind": "",
-     "note": "",
+     "note": "the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool",
      "interim": ""
     },
     {
@@ -1399,6 +1399,7 @@
    "producer_files": [
     "motion/estimation/global_model/link/GuideLaneJob.cpp",
     "motion/estimation/global_model/link/GuidanceScheduler.cpp",
+    "motion/estimation/global_model/link/GuidanceContext.h",
     "motion/estimation/global_model/link/CameraExtension.cpp"
    ],
    "producer_text": "camera guide (camera worker)",
@@ -1416,13 +1417,18 @@
      "status": "R",
      "evidence": [
       [
-       "motion/estimation/global_model/link/GuidanceScheduler.cpp",
-       186,
-       "VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);"
+       "motion/estimation/global_model/link/GuideLaneJob.cpp",
+       16,
+       "const bool read = m_p7Source && ReadP7Slot(m_p7Source(), fitSeq, slot, false, false);"
+      ],
+      [
+       "motion/estimation/global_model/link/GuideLaneJob.cpp",
+       17,
+       "if (!read || OnTimeVerdictOfSlot(slot, fitSeq, OnTimeCheck::PublishOnly, 0, false) != OnTimeMiss::None)"
       ]
      ],
      "kind": "",
-     "note": "",
+     "note": "camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider",
      "interim": ""
     },
     {
