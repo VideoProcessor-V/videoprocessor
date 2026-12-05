@@ -833,6 +833,14 @@ namespace VideoProcessorTest
 						hl[static_cast<size_t>(y) * (W / 2) + x] = lumaAt(0, 2 * x, 2 * y);
 						hr[static_cast<size_t>(y) * (W / 2) + x] = lumaAt(1, 2 * x, 2 * y);
 					}
+				// The producer's ledger (kUserNvofProducer) before the long pair: its ring only (no request, no long-pair texture yet).
+				auto producerBytes = [] {
+					uint64_t bytes = 0;
+					for (const auto& h : VpSkeleton::VramUsers::Instance().Take().heldById)
+						if (h.first == VpSkeleton::kUserNvofProducer) bytes = h.second;
+					return bytes;
+				};
+				const uint64_t beforeLongPair = producerBytes();
 				VpLongPair::Service service;
 				service.SetNvofExecutor(std::shared_ptr<MotionAhead::Producer>(&producer, [](MotionAhead::Producer*) {}));   // non-owning
 				const uint64_t ticket = service.SubmitLongPair(hl.data(), hr.data(), W / 2, H / 2, nullptr);
@@ -850,8 +858,16 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the long pair opened no Engine");
 				Assert::AreEqual(0, Sessions::Peak(SessionKind::Hinted, gpu), L"and no Hinted session: the long pair has none of its own");
 				Assert::AreEqual(1ull, producer.GetStats().longPairs, L"the producer served it");
-				// The producer's ring stays in the governor's ledger (protected, fixed T0; the long pair's hint texture is declared under
-				// the same user, integrator ruling), kUserLongPair is no longer declared, and every active optical-flow user is declared.
+				// The producer's ledger, EXACT (R8: the >= bar is replaced by a derivation from the production declarations,
+				// MotionAheadProducer.cpp; w x h = the session size W/2 x H/2, gw x gh = ceil(w/4) x ceil(h/4)):
+				//   EnsureSize:              RingBytes(w, h, false, false) + (kLumaRingSlots - 2) * w * h, kLumaRingSlots = 3
+				//                            (MotionAheadProducer.h, a private constant: the luma ring keeps 3 R8 planes, RingBytes counts 2);
+				//   EnsureRequestTextures:   2 * w * h (the pair's two R8 inputs, shared with the off-chain requests; first used here);
+				//   EnsureLongPairTextures:  gw * gh * 4 (the R16G16_SINT hint texture = RingBytes' hint term; the readback copies are
+				//                            staging = system RAM, not declared). Made for every long pair, hinted or not.
+				// So before the long pair: RingBytes(w, h, false, false) + w * h; after: + 2 * w * h + gw * gh * 4, i.e.
+				// RingBytes(w, h, false, true) + 3 * w * h. No camera session (not consuming), no request ran before.
+				// The long pair's hint texture is declared under the producer's user (kUserLongPair is no longer declared).
 				const VpSkeleton::VramUsers::Snapshot held = VpSkeleton::VramUsers::Instance().Take();
 				uint64_t nvof = 0, longPair = 0;
 				for (const auto& h : held.heldById)
@@ -859,7 +875,14 @@ namespace VideoProcessorTest
 					if (h.first == VpSkeleton::kUserNvofProducer) nvof = h.second;
 					if (h.first == VpSkeleton::kUserLongPair) longPair = h.second;
 				}
-				Assert::IsTrue(nvof >= NvOpticalFlow::RingBytes(W / 2, H / 2, false, false), L"the producer's ring");
+				const uint64_t plane = static_cast<uint64_t>(W / 2) * static_cast<uint64_t>(H / 2);
+				const uint64_t gridCells = static_cast<uint64_t>((W / 2 + 3) / 4) * static_cast<uint64_t>((H / 2 + 3) / 4);
+				Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, false) + plane, beforeLongPair,
+					L"before the long pair: the producer's ring (RingBytes + the third luma-ring plane), exactly");
+				Assert::AreEqual<uint64_t>(2 * plane + gridCells * 4, nvof - beforeLongPair,
+					L"the long pair adds exactly its two input planes and its hint texture");
+				Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, true) + 3 * plane, nvof,
+					L"after the long pair: RingBytes with the hint term + three planes, exactly");
 				Assert::IsTrue(held.unpopulated.empty(), L"no active optical-flow user is undeclared");
 				Assert::AreEqual<uint64_t>(0, longPair, L"no separate long-pair ring (it runs in the producer's)");
 				Logger::WriteMessage(("long-pair path " + std::string(VpLongPair::PathName(r.path)) + ", producer ring " + std::to_string(nvof) +

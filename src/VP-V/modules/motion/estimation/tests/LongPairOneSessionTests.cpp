@@ -412,6 +412,73 @@ namespace VideoProcessorTest
 			producer->Stop();
 		}
 
+		// R8 replacement of LongPairFixTests::ARemovedDeviceIsReleasedReportedAndLatched (deleted with the long pair's own session): the
+		// engine failure now lives in the producer. Three failed core jobs in a row stop the producer (HandleEngineFailureLocked), which
+		// declines every WAITING long pair with its reason (FailLongPairsLocked); the service then takes the visible seeded search with
+		// that reason, and nothing hangs (the service's blocking RunNvofLongPair returns). Forced through the CPU test engine: core jobs
+		// 1-3 fail while the long pair waits behind them (core > long pair).
+		// Old behaviour that fails it: a producer stop that left the waiting long pair in its queue would block the service thread for
+		// ever (WaitTake times out); a decline without a reason would leave why.reason empty; a silent drop would release the decision.
+		// Negative control (same sequence, the core jobs succeed): the pair runs on the session (NvofHinted), nothing declined.
+		TEST_METHOD(AProducerEngineFailureDeclinesTheWaitingLongPairVisibly)
+		{
+			const int w = 48, h = 32;
+			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 100), b(a.size(), 110);
+			const VpLongPair::HintField hint = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
+			for (int fail = 1; fail >= 0; --fail)
+			{
+				auto producer = std::make_shared<Producer>();
+				Trace trace;
+				Gate gate;
+				std::shared_ptr<Producer::TestEngine> seam = LongPairOneSession::Seam(trace, &gate, 1);
+				const auto pass = seam->job;
+				seam->job = [pass, fail](uint64_t sequence, uint64_t generation) {
+					const bool ran = pass(sequence, generation);
+					return ran && !(fail && sequence <= 3);   // fail: core jobs 1-3 fail (the third in a row stops the producer)
+				};
+				Assert::IsTrue(producer->StartForTest(seam));
+				VpLongPair::Service svc;
+				MotionValidity::State validity;
+				svc.SetEpochSource(&validity);
+				svc.SetNvofExecutor(producer);
+				AnalysisLumaSource luma;
+				producer->Submit(1, 1, luma);
+				Assert::IsTrue(gate.WaitEntered(), L"the worker is busy on core job 1");
+				const uint64_t ticket = svc.SubmitLongPair(a.data(), b.data(), w, h, &hint);
+				Assert::IsTrue(ticket > 0);
+				producer->Submit(2, 1, luma);
+				producer->Submit(3, 1, luma);
+				std::this_thread::sleep_for(std::chrono::milliseconds(LongPairOneSession::kHandOffMs));   // the pair waits in the queue
+				gate.Open();
+				VpLongPair::Result r;
+				Assert::IsTrue(LongPairOneSession::WaitTake(svc, ticket, r), L"the service is answered (it never hangs on a stopped producer)");
+				const Producer::Stats stats = producer->GetStats();
+				if (fail)
+				{
+					Assert::IsTrue(r.ok && r.path == VpLongPair::Path::SeededSearch, L"declined: the visible seeded search still gives a field");
+					Assert::IsFalse(r.why.reason.empty(), L"the decline names its reason");
+					Assert::IsTrue(r.why.reason.find("three failed jobs in a row") != std::string::npos,
+						(L"the reason is the producer's stop: " + LongPairOneSession::Wide(r.why.reason)).c_str());
+					Assert::IsTrue(svc.CurrentDecision().engaged, L"the fallback is visible");
+					Assert::IsTrue(svc.StatusLine().find(r.why.reason) != std::string::npos, L"and the status line carries the reason");
+					Assert::AreEqual(1ull, stats.longPairsDeclined, L"the waiting long pair was declined once");
+					Assert::AreEqual(0ull, stats.longPairs, L"and never ran");
+					const std::vector<long long> order = trace.Order();
+					Assert::IsTrue(std::find(order.begin(), order.end(), LongPairOneSession::kLongMark + 1) == order.end(),
+						L"the long pair never reached the session after the stop");
+				}
+				else
+				{
+					Assert::IsTrue(r.ok && r.path == VpLongPair::Path::NvofHinted, L"negative control: the pair runs on the session");
+					Assert::IsFalse(svc.CurrentDecision().engaged);
+					Assert::AreEqual(0ull, stats.longPairsDeclined);
+					Assert::AreEqual(1ull, stats.longPairs);
+				}
+				svc.SetNvofExecutor(nullptr);
+				producer->Stop();
+			}
+		}
+
 		// Negative control of the deferral count: on an idle worker the long pair runs at once (it never waited behind a core pair).
 		// Fails on the base for the reasons above (no counters / no binding); the deferral count must NOT count a pair that did not wait
 		// (a counter that counted every long pair would fail here).
