@@ -67,12 +67,36 @@ namespace VideoProcessorTest
 			return s == CameraState::Open ? "Open" : s == CameraState::Failed ? "Failed" : s == CameraState::Opening ? "Opening" : "NotWanted";
 		}
 
+		// R7 (owner rulings R4): a missing-hardware exit FAILS CLOSED on a machine that must have the hardware: VP_TEST_REQUIRE_HARDWARE=1
+		// (the owner's local gates), VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1. HardwarePrerequisites::RequireOrSkip(Kind::Gpu) is
+		// armed only by VP_TEST_REQUIRE_GPU / _ALL, so the rule is applied here (as NvofProducerFailure::SkipOrFail does).
+		inline bool EnvOne(const char* name)
+		{
+			char value[8] = {};
+			const DWORD n = GetEnvironmentVariableA(name, value, static_cast<DWORD>(sizeof(value)));
+			return n == 1 && value[0] == '1';
+		}
+		inline bool HardwareRequired()
+		{
+			return EnvOne("VP_TEST_REQUIRE_HARDWARE") || EnvOne("VP_TEST_REQUIRE_GPU") || EnvOne("VP_TEST_REQUIRE_ALL");
+		}
+		// Every missing-hardware exit of this file: a failure when the hardware is required, else the SKIP-NO-GPU marker. The caller
+		// returns after it (a failure throws).
+		inline void SkipMissing(const char* test, const std::string& reason)
+		{
+			if (HardwareRequired())
+				Assert::Fail(Wide(std::string(test) + ": " + reason + " (VP_TEST_REQUIRE_HARDWARE / _GPU / _ALL: missing hardware fails)").c_str());
+			HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, reason);
+		}
+
 		// False = skipped (no driver library). With the library present, a missing NVIDIA adapter or a device failure FAILS.
 		inline bool NvidiaDeviceOrSkip(const char* test, CComPtr<IDXGIAdapter1>& nvidia, CComPtr<ID3D11Device>& device)
 		{
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, NvofDriverPresent(),
-					"nvofapi64.dll not found (no NVIDIA driver with the optical flow engine)"))
+			if (!NvofDriverPresent())
+			{
+				SkipMissing(test, "nvofapi64.dll not found (no NVIDIA driver with the optical flow engine)");
 				return false;
+			}
 			CComPtr<IDXGIFactory1> factory;
 			Assert::IsTrue(SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))), L"DXGI factory");
 			for (UINT i = 0;; ++i)
@@ -684,7 +708,7 @@ namespace VideoProcessorTest
 			const StreamRun run = RunStream(device, gpu, pan, true, false, N);
 			if (run.engineMissing)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + run.error);
+				SkipMissing(test, "optical flow engine missing: " + run.error);
 				return;
 			}
 			Assert::IsTrue(run.session == CameraState::Open,
@@ -738,7 +762,7 @@ namespace VideoProcessorTest
 				run = RunSharedPairs(device, pan, false, true, N);
 				if (run.engineMissing)
 				{
-					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + run.error);
+					SkipMissing(test, "optical flow engine missing: " + run.error);
 					return;
 				}
 			}
@@ -807,7 +831,7 @@ namespace VideoProcessorTest
 			const StreamRun on = RunStream(device, gpu, pan, true, false, N);
 			if (on.engineMissing)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + on.error);
+				SkipMissing(test, "optical flow engine missing: " + on.error);
 				return;
 			}
 			Assert::IsTrue(on.session == CameraState::Open, Wide("camera session: " + on.sessionError).c_str());
@@ -907,7 +931,7 @@ namespace VideoProcessorTest
 				producer.Stop();
 				if (next == 2 && EngineMissing(err))
 				{
-					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + err);
+					SkipMissing(test, "optical flow engine missing: " + err);
 					return;
 				}
 				Assert::Fail(Wide("pairs were not produced: " + err).c_str());
@@ -1135,7 +1159,7 @@ namespace VideoProcessorTest
 			drive(1, 48);
 			if (skipped || (producer && producer->GetStats().pairs == 0 && EngineMissing(producer->Error())))
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing");
+				SkipMissing(test, "optical flow engine missing");
 				return;
 			}
 			Assert::IsTrue(producer->CameraConsumes(), L"the camera fit consumes the stream");
@@ -1339,7 +1363,7 @@ namespace VideoProcessorTest
 			RunHardwarePhase(plgpu, pan, seam, failed);
 			if (failed.skipped)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing");
+				SkipMissing(test, "optical flow engine missing");
 				return;
 			}
 			AssertVisibleFailure(failed, errorWords);
