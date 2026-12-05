@@ -55,6 +55,7 @@ namespace QualityPattern
 		std::atomic<uint64_t> scenePairMissing{ 0 };      // frames whose P4 pair was not available (cut / fade unknown, taken as none)
 		std::atomic<uint64_t> recordAbsent{ 0 };          // the detector had no record for the job's own frame: an Unknown record was written
 		std::atomic<uint64_t> waitedChunks{ 0 };          // RunChunk calls that waited for a summary (More)
+		std::atomic<uint64_t> takeoverForcedLate{ 0 };    // absent summaries treated as late because the render thread took the job over (diagnosis)
 	};
 
 	class QualityPatternProducer : public VpSkeleton::ILaneProducer
