@@ -373,7 +373,8 @@ namespace VideoProcessorTest
 				L"premise: pl_render_default_params.downscaler must start as &pl_filter_hermite");
 
 			// Drive all 4 G12 eligibility axes through real ConfigFile + RendererConfigView + VpvRendererSettings
-			// + PipelineSlots::Registry + AdaptiveDownscaleStage::UseVpvDefaultDownscaler (mirrors CoreSegments.inl).
+			// + PipelineSlots::Registry + AdaptiveDownscaleStage::UseVpvDefaultDownscaler + DownscalerForToken (the host's own
+			// helpers, SW-SCALE S04 N7: no test-side mirror of the host's token mapping).
 			// Note: legacy "[vprenderer] quality: high + downscaler: auto" is migrated by QualityProfileMigration
 			// into explicit "[vprenderer.scaling.default] downscaler: hermite" (freezing Bill's retired preset).
 			// A clean/modern VP-V config leaves downscaler="auto" and quality="high" unless explicitly overridden.
@@ -417,14 +418,29 @@ namespace VideoProcessorTest
 				light.vpvDefaultDownscaler = AdaptiveDownscaleStage::UseVpvDefaultDownscaler(
 					slots.OriginalPathway(), downscalerVal, qualityVal);
 
+				// SW-SCALE S04 N7: the token -> filter mapping is the production helper the host uses (contract:
+				// AdaptiveDownscaleStage::DownscalerForToken(token, current)), no longer a test-side re-implementation.
 				pl_render_params params = pl_render_default_params;
-				if (downscalerVal == "mitchell")
-					params.downscaler = &pl_filter_mitchell;
-				else if (downscalerVal == "hermite")
-					params.downscaler = &pl_filter_hermite;
+				params.downscaler = AdaptiveDownscaleStage::DownscalerForToken(downscalerVal, params.downscaler);
 				stage.ApplyLight(params, light);
 				return params.downscaler;
 			};
+
+			// 0. SW-SCALE S04 N7: the helper itself, on the tokens this test's configs resolve to (returns what the host assigns
+			//    for that token; `current` for a token it leaves alone). Expected values are the libplacebo filter objects named by
+			//    the token, written here by hand (not computed by the helper).
+			Assert::IsTrue(AdaptiveDownscaleStage::DownscalerForToken("mitchell", &pl_filter_hermite) == &pl_filter_mitchell,
+				L"N7: token mitchell must select &pl_filter_mitchell");
+			Assert::IsTrue(AdaptiveDownscaleStage::DownscalerForToken("hermite", &pl_filter_lanczos) == &pl_filter_hermite,
+				L"N7: token hermite must select &pl_filter_hermite");
+			Assert::IsTrue(AdaptiveDownscaleStage::DownscalerForToken("auto", &pl_filter_hermite) == &pl_filter_hermite,
+				L"N7: token auto leaves the current downscaler alone");
+			// Negative control (rule 14): a token the helper does not know keeps `current`, i.e. Original hermite. Had the
+			// mapping lost "mitchell" (the wrong-token case), the case-3 assertions below (== &pl_filter_mitchell) would fail.
+			Assert::IsTrue(AdaptiveDownscaleStage::DownscalerForToken("mitchel", &pl_filter_hermite) == &pl_filter_hermite,
+				L"N7 negative control: an unknown token keeps the current (Original hermite) downscaler");
+			Assert::IsFalse(AdaptiveDownscaleStage::DownscalerForToken("mitchel", &pl_filter_hermite) == &pl_filter_mitchell,
+				L"N7 negative control: a wrong token must not reach &pl_filter_mitchell");
 
 			// 1. VP-V pathway (clean modern config: originalPathway == false, downscaler == "auto", quality == "high", slotRuns == true): Lanczos.
 			Assert::IsTrue(applyForHostConfig(false, "", "auto", "high", true) == &pl_filter_lanczos,
