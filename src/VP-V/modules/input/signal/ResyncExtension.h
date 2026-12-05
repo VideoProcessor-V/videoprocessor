@@ -199,6 +199,8 @@ namespace Vpv
 			static void ResetLeakedSnapshotsForTest();
 			// M1: HostBinding teardowns that ran on a thread inside its own reader section (shown as resync_teardown_in_section).
 			static uint64_t TeardownsInsideSection();
+			// RA1-I1: HostBinding teardowns whose wait for an active reader section crossed the 2 s diagnostic threshold (shown as resync_slow_teardown).
+			static uint64_t SlowTeardowns();
 			// Exceptions the hub contained in this module for `host` (shown as a fallback line, never log-only).
 			static unsigned long long ContainedFaults(const void* host);
 		};

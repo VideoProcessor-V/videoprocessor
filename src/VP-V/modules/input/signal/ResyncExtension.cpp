@@ -145,6 +145,11 @@ namespace Vpv
 				static std::atomic<uint64_t> n{ 0 };
 				return n;
 			}
+			std::atomic<uint64_t>& SlowTeardownCount()
+			{
+				static std::atomic<uint64_t> n{ 0 };
+				return n;
+			}
 			std::atomic<uint64_t>& LeakedSnapshots()
 			{
 				static std::atomic<uint64_t> n{ 0 };
@@ -202,6 +207,8 @@ namespace Vpv
 			// OnEnqueue, zero shadow logging) while FrameSeal runs on a dedicated seal-only Indicator.
 			void ApplyResyncMode(HostResync& h)
 			{
+				if (!h.HostAlive())
+					return;   // R7-s10-L1: teardown parked this state; shadow / drive are gone
 				const VpResync::Shadow::Mode effective = h.originalPathway
 					? VpResync::Shadow::Mode::Off
 					: h.configuredMode;
@@ -415,6 +422,7 @@ namespace Vpv
 				if (!slowLogged && std::chrono::steady_clock::now() >= slowAt)
 				{
 					slowLogged = true;
+					SlowTeardownCount().fetch_add(1, std::memory_order_relaxed);
 					DebugLog::Log("Resync: a reader section of a renderer is still running %lld ms after teardown began; "
 						"waiting for it to finish", static_cast<long long>(kSlowSectionMs.count()));
 				}
@@ -460,7 +468,7 @@ namespace Vpv
 		void ResyncExtension::SetSealDemand(const void* host, bool wanted, bool applyOnRenderThread)
 		{
 			const Section h = SnapshotFor(host);
-			if (!h)
+			if (!h || !h->HostAlive())
 				return;
 			// W6-CARBON MED-01: off-thread callers only record the atomic demand + modeDirty flag so
 			// Shadow::Configure / drive.Detach never race render-thread readers; render-thread callers
@@ -470,6 +478,8 @@ namespace Vpv
 			if (applyOnRenderThread)
 			{
 				std::lock_guard<std::mutex> stateLock(h->stateMutex);
+				if (!h->HostAlive())
+					return;
 				if (h->modeDirty.exchange(false, std::memory_order_acq_rel))
 					ApplyResyncMode(*h);
 			}
@@ -490,11 +500,13 @@ namespace Vpv
 		void ResyncExtension::SetDvRelatchWired(const void* host, bool wired)
 		{
 			const Section h = SnapshotFor(host);
-			if (!h)
+			if (!h || !h->HostAlive())
 				return;
 			if (h->dvRelatchWired.exchange(wired, std::memory_order_acq_rel) != wired)
 			{
 				std::lock_guard<std::mutex> stateLock(h->stateMutex);
+				if (!h->HostAlive())
+					return;
 				if (wired)
 				{
 					// Discard only stale pre-enable pending events from earlier sealed frames (seq < lastSealedSeq,
@@ -512,10 +524,10 @@ namespace Vpv
 		VpDvResync::Reader::Pending ResyncExtension::TakeDvPending(const void* host)
 		{
 			const Section h = SnapshotFor(host);
-			if (!h)
+			if (!h || !h->HostAlive())
 				return VpDvResync::Reader::Pending();
 			std::lock_guard<std::mutex> stateLock(h->stateMutex);
-			return h->shadow.Driving() ? h->dv.Take() : VpDvResync::Reader::Pending();
+			return h->HostAlive() && h->shadow.Driving() ? h->dv.Take() : VpDvResync::Reader::Pending();
 		}
 
 		size_t ResyncExtension::BoundHosts()
@@ -533,8 +545,10 @@ namespace Vpv
 		{
 			LeakedSnapshots().store(0, std::memory_order_relaxed);
 			TeardownInSection().store(0, std::memory_order_relaxed);
+			SlowTeardownCount().store(0, std::memory_order_relaxed);
 		}
 		uint64_t ResyncExtension::TeardownsInsideSection() { return TeardownInSection().load(std::memory_order_relaxed); }
+		uint64_t ResyncExtension::SlowTeardowns() { return SlowTeardownCount().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::BindOverflows() { return Overflows().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::ContainedFaults(const void* host)
 		{
@@ -546,7 +560,7 @@ namespace Vpv
 		void ResyncExtension::OnLifecycle(RE::LifecycleFacts& f)
 		{
 			const Section h = SnapshotFor(f.host);
-			if (!h)
+			if (!h || !h->HostAlive())
 				return;
 			switch (f.kind)
 			{
@@ -556,6 +570,8 @@ namespace Vpv
 				// Serialised with off-thread SetSealDemand under stateMutex (M-01).
 				const char* raw = static_cast<const char*>(f.subject);
 				std::lock_guard<std::mutex> stateLock(h->stateMutex);
+				if (!h->HostAlive())
+					return;
 				h->originalPathway = f.code != 0;
 				h->configuredMode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), h->originalPathway);
 				h->motionAheadFrames = static_cast<int>(f.value);
@@ -587,7 +603,7 @@ namespace Vpv
 		void ResyncExtension::OnIngress(RE::IngressContext& c)
 		{
 			const Section h = SnapshotFor(c.host);
-			if (!h || !h->shadow.Active() || c.seq <= 0)
+			if (!h || !h->HostAlive() || !h->shadow.Active() || c.seq <= 0)
 				return;   // Off builds no facts
 			VpResync::EnqueueFacts facts;
 			facts.sequence = static_cast<uint64_t>(c.seq);
@@ -618,7 +634,7 @@ namespace Vpv
 		void ResyncExtension::OnQueue(const RE::QueueFacts& f)
 		{
 			const Section h = SnapshotFor(f.host);
-			if (!h)
+			if (!h || !h->HostAlive())
 				return;
 			switch (f.kind)
 			{
@@ -649,12 +665,14 @@ namespace Vpv
 			if (c.phase != RE::FramePhase::Begin)
 				return false;
 			const Section h = SnapshotFor(c.host);
-			if (!h)
+			if (!h || !h->HostAlive())
 				return false;
 			std::lock_guard<std::mutex> stateLock(h->stateMutex);
+			if (!h->HostAlive())
+				return false;
 			if (h->modeDirty.exchange(false, std::memory_order_acq_rel))
 				ApplyResyncMode(*h);
-			if (!h->shadow.Active() && !h->Sealing())
+			if (!h->HostAlive() || (!h->shadow.Active() && !h->Sealing()))
 				return false;
 			const uint64_t seq = c.seq > 0 ? static_cast<uint64_t>(c.seq) : 0;
 
@@ -712,6 +730,8 @@ namespace Vpv
 				const std::shared_ptr<VpIndicator::Indicator> readersOn = h->motionReadersOn.lock();
 				if (readersOn && readersOn == h->seal.Current() && readersOn == h->shadow.GetIndicator())
 					h->motionBound = VpMotion::VectorEngine::BindResyncFor(h->host, readersOn);
+				if (!h->HostAlive())
+					return false;
 			}
 			const uint32_t erasBefore = h->seal.Eras();
 			if (seq != 0 && seq == h->lastSealedSeq)
@@ -720,6 +740,8 @@ namespace Vpv
 				? h->shadow.GetIndicator()
 				: impl.sealOnlyIndicator;
 			h->seal.Seal(sealInd, seq);
+			if (!h->HostAlive())
+				return false;   // R7-s10-L1: a subscriber may have torn down HostBinding (and freed shadow / drive) inside Seal
 			if (seq != 0)
 				h->lastSealedSeq = seq;
 			if (h->shadow.Active())
@@ -750,7 +772,7 @@ namespace Vpv
 			if (kind != RE::Resolve::SourceSignalRate)
 				return billValue;
 			const Section h = SnapshotFor(ctx.host);
-			return h ? VpResync::PulldownSignalHz(h->shadow, billValue) : billValue;   // Off / Shadow: billValue
+			return h && h->HostAlive() ? VpResync::PulldownSignalHz(h->shadow, billValue) : billValue;   // Off / Shadow: billValue
 		}
 
 		// ---- Status --------------------------------------------------------------------------------
@@ -774,16 +796,20 @@ namespace Vpv
 					lines.push_back("resync_fault (" + std::to_string(faults) + " resync callback exception(s) contained; resync may be incomplete)");   // W1-C2a A5: one FallbackStatus id
 				const uint64_t leaked = LeakedSnapshots().load(std::memory_order_relaxed);
 				const uint64_t inside = TeardownInSection().load(std::memory_order_relaxed);
+				const uint64_t slow = SlowTeardownCount().load(std::memory_order_relaxed);
 				if (inside != 0)
 					lines.push_back("resync_teardown_in_section (" + std::to_string(inside) +
 						" renderer teardown(s) ran inside their own reader section; the state was parked, not freed)");
+				if (slow != 0)
+					lines.push_back("resync_slow_teardown (" + std::to_string(slow) +
+						" renderer teardown(s) waited over 2 s for an active reader section to finish)");
 				if (leaked != 0)
 					lines.push_back("resync_leaked_snapshot (" + std::to_string(leaked) +
 						" renderer teardown(s) ended with a resync snapshot still held; a reader leaked it)");
 				if (Overflows().load(std::memory_order_relaxed) != 0 && ctx.host && !h)
 					lines.push_back("resync_host_table: no resync state for this renderer (host table full); resync is off");
 			}
-			if (!h)
+			if (!h || !h->HostAlive())
 				return;
 			if (kind == RE::StatusKind::Lines)
 			{
@@ -856,7 +882,7 @@ namespace Vpv
 			else
 				return false;
 			const Section h = SnapshotFor(ctx.host);
-			if (!h)
+			if (!h || !h->HostAlive())
 			{
 				reply = "error: no renderer";
 				return true;
@@ -896,7 +922,7 @@ namespace Vpv
 			VpIndicator::CounterMask changed = 0;
 			VpResync::PulldownResyncAction action;
 			bool edge = false;
-			if (h)
+			if (h && h->HostAlive())
 			{
 				step.driving = h->shadow.Driving();
 				edge = h->pulldownModeEdge.Consume(step.driving);   // left `on` (off or shadow): one reset

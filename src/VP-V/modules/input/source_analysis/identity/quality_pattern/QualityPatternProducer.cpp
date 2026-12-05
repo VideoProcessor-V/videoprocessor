@@ -208,7 +208,8 @@ namespace QualityPattern
 				++counters_.codingEvidenceLate;
 				if (resyncFirst && i == 0)
 					detector_.Reset();   // a cold start has no summary to carry the resync flag: the window is wiped here (counted as dropped)
-				dec = detector_.PushMissingEvidence(fr.seq, fr.entry.sourceBits > 0 ? fr.entry.sourceBits : 10);
+				// RA1-I2: pass 0 (unknown bit depth) rather than an invented bit depth; PushMissingEvidence closes via the non-finite path.
+				dec = detector_.PushMissingEvidence(fr.seq, fr.entry.sourceBits > 0 ? fr.entry.sourceBits : 0);
 				h2_ = h1_;
 				h1_.seq = fr.seq;
 				h1_.hash = 0u;

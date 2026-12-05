@@ -298,7 +298,7 @@ namespace QualityPattern
 		// Push a frame whose evidence does not exist (a late or missing reading): closes through the non-finite path, visibly. Earlier pending
 		// frames are flushed in order, the frame itself gets an Unknown record without kValidRole (abstain NonFiniteEvidence) and is counted in
 		// Counters().nonFiniteEvidence. Never guesses a role from nothing (no silent fallback).
-		FrameRoleDecision PushMissingEvidence(uint64_t seq, int sourceBits = 10);
+		FrameRoleDecision PushMissingEvidence(uint64_t seq, int sourceBits = 0);
 
 		// Flush ALL remaining un-emitted buffered frames at stream end in sequence order (each with its available
 		// reduced lead, marked provisional, and marked emitted so repeated calls produce zero duplicates).
