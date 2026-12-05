@@ -656,11 +656,9 @@ namespace WaveP3GpuParityTestsNs
 				L"negative control: zero width returns 0 reserve");
 		}
 
-		TEST_METHOD(FullShaderFingerprintLockedAgainstDrift)
-		{
-			Assert::AreEqual(uint64_t(0xb91bc301c48fd99full), GrainSplit::Gpu::FullShaderFingerprint(),
-				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0xb91bc301c48fd99full");
-		}
+		// P6-GRAIN-TESTS item 3 (FP M-12): FullShaderFingerprintLockedAgainstDrift (a duplicate FullShaderFingerprint() pin with
+		// no in-test check, re-pinned from new output in 1c55a58a3) was removed; the one pin is
+		// GrainSplitV3GpuTests::V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound, backed there by CPU-law parity.
 	};
 
 	// =========================================================================
