@@ -102,14 +102,52 @@ namespace HubForgetHostTestsNs
 			return false;
 		}
 
-		// True when the body of `signature` calls the hub's ForgetHost on its own (first) parameter.
+		// `code` without // and /* */ comments (string literals are not special-cased: DestroyImpl has none).
+		std::string StripComments(const std::string& code)
+		{
+			std::string out;
+			size_t i = 0;
+			while (i < code.size())
+			{
+				if (code.compare(i, 2, "//") == 0)
+				{
+					i = code.find('\n', i);
+					if (i == std::string::npos)
+						break;
+				}
+				else if (code.compare(i, 2, "/*") == 0)
+				{
+					const size_t end = code.find("*/", i + 2);
+					i = end == std::string::npos ? code.size() : end + 2;
+				}
+				else
+				{
+					out += code[i];
+					++i;
+				}
+			}
+			return out;
+		}
+
+		// True when the (comment-stripped) body of `signature` calls a member ForgetHost (`.ForgetHost(` or `->ForgetHost(`)
+		// on its own (first) parameter: the hub's, however it is reached.
 		bool BodyForgetsItsHost(const std::string& text, const std::string& signature)
 		{
 			std::string body;
 			std::string param;
 			if (!FunctionBody(text, signature, body, param))
 				return false;
-			return body.find("ExtensionHub::Instance().ForgetHost(" + param + ")") != std::string::npos;
+			const std::string code = StripComments(body);
+			const std::string call = "ForgetHost(" + param + ")";
+			for (size_t at = code.find(call); at != std::string::npos; at = code.find(call, at + 1))
+			{
+				size_t before = at;
+				while (before > 0 && (code[before - 1] == ' ' || code[before - 1] == '\t'))
+					--before;
+				if (before >= 1 && (code[before - 1] == '.' || (before >= 2 && code.compare(before - 2, 2, "->") == 0)))
+					return true;
+			}
+			return false;
 		}
 	}
 
@@ -196,7 +234,7 @@ namespace HubForgetHostTestsNs
 			const std::string text = ReadFile(RepoRoot() + "src\\VP-V\\host\\VpvHostState.h");
 			Assert::IsFalse(text.empty(), L"VpvHostState.h read");
 			Assert::IsTrue(BodyForgetsItsHost(text, "inline void DestroyImpl(const void* "),
-				L"DestroyImpl(h) calls ExtensionHub::Instance().ForgetHost(h)");
+				L"DestroyImpl(h) calls the hub's ForgetHost(h)");
 		}
 
 		// Negative control of the scanner: a DestroyImpl that does not forget its host, or forgets another one, is caught.
@@ -207,10 +245,19 @@ namespace HubForgetHostTestsNs
 				"\tVpv::Hub::ExtensionHub::Instance().ForgetHost(nullptr);\n}\n";
 			const std::string good = "inline void DestroyImpl(const void* billImpl) noexcept\n{\n"
 				"\tVpv::Hub::ExtensionHub::Instance().ForgetHost(billImpl);\n}\n";
+			const std::string commented = "inline void DestroyImpl(const void* billImpl) noexcept\n{\n"
+				"\t// Vpv::Hub::ExtensionHub::Instance().ForgetHost(billImpl);\n\t/* hub.ForgetHost(billImpl); */\n}\n";
+			const std::string viaReference = "inline void DestroyImpl(const void* billImpl) noexcept\n{\n"
+				"\tVpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();\n\thub.ForgetHost(billImpl);\n}\n";
+			const std::string viaPointer = "inline void DestroyImpl(const void* billImpl) noexcept\n{\n"
+				"\tHubOf()->ForgetHost(billImpl);\n}\n";
 			const std::string signature = "inline void DestroyImpl(const void* ";
 			Assert::IsFalse(BodyForgetsItsHost(missing, signature), L"no call");
 			Assert::IsFalse(BodyForgetsItsHost(other, signature), L"another host");
+			Assert::IsFalse(BodyForgetsItsHost(commented, signature), L"a commented-out call is not a call");
 			Assert::IsTrue(BodyForgetsItsHost(good, signature), L"the scanner accepts the contract form");
+			Assert::IsTrue(BodyForgetsItsHost(viaReference, signature), L"the scanner accepts a member call through a reference");
+			Assert::IsTrue(BodyForgetsItsHost(viaPointer, signature), L"the scanner accepts a member call through a pointer");
 		}
 	};
 }
