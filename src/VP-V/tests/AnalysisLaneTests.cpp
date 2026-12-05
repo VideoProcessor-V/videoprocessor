@@ -3282,14 +3282,12 @@ namespace AnalysisLaneTestsNs
 			VpResync::EventMetrics metrics;
 			VpResync::Drive::Cursor pullCursor;
 			// P6-PULLDOWN: the production pulldown step reads this Shadow through a host binding (its own Drive: the
-			// harness's `drive` stays bound to the FrameSeal). The signal rate is the fixture's frame rate, constant,
-			// so no cadence-class change happens here (the class rows are in PulldownResyncWiringTests).
+			// harness's `drive` stays bound to the FrameSeal).
 			const int pulldownHost = 0;
 			VpResync::Drive pulldownHostDrive;
 			Vpv::Resync::HostBinding pulldownBinding(&pulldownHost, shadow, pulldownHostDrive);
 			if (!pulldownBinding.Registered())
 				Fail(res, "the pulldown host binding was not registered");
-			const double pulldownSignalHz = 1.0 / kFrameStep;
 			FakeLed led;
 			SourceResolutionMonitor::Monitor srm;
 			srm.SetFrameBound(true, 3);
@@ -3450,19 +3448,16 @@ namespace AnalysisLaneTestsNs
 
 				// Pulldown over (last cursor seq, f]: the PRODUCTION step (P6-PULLDOWN), checked against the Indicator's
 				// own events. Its first read and a new era only latch; a FULL is absorbed only when every FULL in the
-				// interval was a LiveQueueReset and the interval is still in the ring; a timing event at a constant rate
-				// re-derives only.
+				// interval was a LiveQueueReset and the interval is still in the ring; a timing event re-derives only.
 				{
 					const bool latchOnly = !pullCursor.Has() || lastCursorEra != cur->Era();
 					const bool newEra = pullCursor.Has() && lastCursorEra != cur->Era();
 					const VpIndicator::CounterMask changed = pullCursor.Advance(*cur, f);
 					if (newEra && changed != VpIndicator::kAllCounters)
 						Fail(res, "cursor did not report a new era as everything at frame " + std::to_string(f));
-					const Vpv::Resync::PulldownStep step = Vpv::Resync::PulldownResyncStep(&pulldownHost, false, pulldownSignalHz);
+					const Vpv::Resync::PulldownStep step = Vpv::Resync::PulldownResyncStep(&pulldownHost, false);
 					if (!step.driving)
 						Fail(res, "the production pulldown step is not driving at frame " + std::to_string(f));
-					if (step.classReset)
-						Fail(res, "a class reset at a constant signal rate at frame " + std::to_string(f));
 					const bool full = (changed & VpIndicator::Bit(VpIndicator::kFull)) != 0;
 					const bool timing = (changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
 					if (full)
