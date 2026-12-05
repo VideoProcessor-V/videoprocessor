@@ -20,7 +20,6 @@ namespace FaceMask
 	namespace
 	{
 		using OrtGetApiBaseFn = const OrtApiBase*(ORT_API_CALL*)();
-		using AppendDmlFn = OrtStatus*(ORT_API_CALL*)(OrtSessionOptions*, int);
 		using DmlCreateDeviceFn = HRESULT(WINAPI*)(ID3D12Device*, DML_CREATE_DEVICE_FLAGS, REFIID, void**);
 		using D3d12CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 		using CreateDxgiFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
@@ -84,18 +83,27 @@ namespace FaceMask
 			throw std::runtime_error(msg);
 		}
 
-		void MakeWarpDevice()
+		// The DXGI factory, plus the D3D12 / DirectML entry points the device builders need.
+		IDXGIFactory4* OpenFactory(D3d12CreateDeviceFn& createDevice, DmlCreateDeviceFn& dmlCreate)
 		{
 			d3d12 = d3d12 ? d3d12 : LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 			dxgi = dxgi ? dxgi : LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 			if (!d3d12 || !dxgi) throw std::runtime_error("d3d12.dll / dxgi.dll not found");
-			auto createDevice = reinterpret_cast<D3d12CreateDeviceFn>(GetProcAddress(d3d12, "D3D12CreateDevice"));
+			createDevice = reinterpret_cast<D3d12CreateDeviceFn>(GetProcAddress(d3d12, "D3D12CreateDevice"));
 			auto createFactory = reinterpret_cast<CreateDxgiFactory1Fn>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
-			auto dmlCreate = reinterpret_cast<DmlCreateDeviceFn>(GetProcAddress(directMl, "DMLCreateDevice"));
+			dmlCreate = reinterpret_cast<DmlCreateDeviceFn>(GetProcAddress(directMl, "DMLCreateDevice"));
 			if (!createDevice || !createFactory || !dmlCreate) throw std::runtime_error("D3D12 / DXGI / DirectML exports unavailable");
 			IDXGIFactory4* factory = nullptr;
 			if (FAILED(createFactory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))))
 				throw std::runtime_error("CreateDXGIFactory1 failed");
+			return factory;
+		}
+
+		void MakeWarpDevice()
+		{
+			D3d12CreateDeviceFn createDevice = nullptr;
+			DmlCreateDeviceFn dmlCreate = nullptr;
+			IDXGIFactory4* factory = OpenFactory(createDevice, dmlCreate);
 			IDXGIAdapter* warp = nullptr;
 			const HRESULT hrW = factory->EnumWarpAdapter(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(&warp));
 			SafeRelease(factory);
@@ -103,13 +111,48 @@ namespace FaceMask
 			const HRESULT hrD = createDevice(warp, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
 			SafeRelease(warp);
 			if (FAILED(hrD)) throw std::runtime_error("D3D12CreateDevice on WARP failed");
+			BuildQueueAndDml(dmlCreate);
+			deviceName = "WARP (Microsoft Basic Render Driver)";
+		}
+
+		// The D3D12 device, command queue and DirectML device on the RENDERER's adapter (cfg.adapterLuid), never another one. A software
+		// adapter is only ever used when it IS the render adapter (the LUID names it). deviceName = the adapter description.
+		void MakeRenderAdapterDevice()
+		{
+			if (cfg.adapterLuid == 0) throw std::runtime_error("render adapter unknown (no adapter LUID): the face detector waits for it");
+			D3d12CreateDeviceFn createDevice = nullptr;
+			DmlCreateDeviceFn dmlCreate = nullptr;
+			IDXGIFactory4* factory = OpenFactory(createDevice, dmlCreate);
+			LUID luid = {};
+			luid.LowPart = static_cast<DWORD>(cfg.adapterLuid & 0xFFFFFFFFull);
+			luid.HighPart = static_cast<LONG>(static_cast<int32_t>(cfg.adapterLuid >> 32));
+			IDXGIAdapter1* adapter = nullptr;
+			const HRESULT hrA = factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter));
+			SafeRelease(factory);
+			if (FAILED(hrA) || !adapter) throw std::runtime_error("render adapter not found among the DXGI adapters");
+			DXGI_ADAPTER_DESC1 desc = {};
+			const HRESULT hrDesc = adapter->GetDesc1(&desc);
+			if (FAILED(hrDesc))
+			{
+				SafeRelease(adapter);
+				throw std::runtime_error("render adapter description unavailable");
+			}
+			const std::string name = Narrow(std::wstring(desc.Description));
+			const HRESULT hrD = createDevice(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+			SafeRelease(adapter);
+			if (FAILED(hrD)) throw std::runtime_error("D3D12CreateDevice failed on the render adapter (" + name + ")");
+			BuildQueueAndDml(dmlCreate);
+			deviceName = name;
+		}
+
+		void BuildQueueAndDml(DmlCreateDeviceFn dmlCreate)
+		{
 			D3D12_COMMAND_QUEUE_DESC qd = {};
 			qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 			if (FAILED(device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))))
 				throw std::runtime_error("CreateCommandQueue failed");
 			if (FAILED(dmlCreate(device, DML_CREATE_DEVICE_FLAG_NONE, __uuidof(IDMLDevice), reinterpret_cast<void**>(&dml))))
 				throw std::runtime_error("DMLCreateDevice failed");
-			deviceName = "WARP (Microsoft Basic Render Driver)";
 		}
 
 		OrtSessionOptions* NewOptions()
@@ -208,8 +251,6 @@ namespace FaceMask
 				return false;
 			}
 			std::string lastTry;
-			const int tries = cfg.backend == Backend::DirectMl ? 8 : 1;
-			for (int dev = 0; dev < tries && !session; ++dev)
 			{
 				OrtSessionOptions* o = nullptr;
 				try
@@ -217,10 +258,11 @@ namespace FaceMask
 					o = NewOptions();
 					if (cfg.backend == Backend::DirectMl)
 					{
-						auto append = reinterpret_cast<AppendDmlFn>(GetProcAddress(runtime, "OrtSessionOptionsAppendExecutionProvider_DML"));
-						if (!append) throw std::runtime_error("DirectML EP export unavailable");
-						Check(append(o, dev));
-						deviceName = "DirectML device " + std::to_string(dev);
+						const OrtDmlApi* dmlApi = nullptr;
+						Check(api->GetExecutionProviderApi("DML", ORT_API_VERSION, reinterpret_cast<const void**>(&dmlApi)));
+						if (!dmlApi) throw std::runtime_error("OrtDmlApi unavailable");
+						if (!dml) MakeRenderAdapterDevice();
+						Check(dmlApi->SessionOptionsAppendExecutionProvider_DML1(o, dml, queue));
 					}
 					else if (cfg.backend == Backend::DirectMlWarp)
 					{

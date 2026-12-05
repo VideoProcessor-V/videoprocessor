@@ -218,6 +218,23 @@ namespace Vpv
 				return s.grainStorage == GrainStorage::Compact ? GrainSplit::Storage::Compact : GrainSplit::Storage::Full;
 			}
 
+			// The render device's adapter LUID (HighPart << 32 | LowPart), read the way QueryCard reads it; 0 = unknown (no device, or the
+			// adapter cannot be queried). The face detector runs on exactly this adapter.
+			uint64_t RenderAdapterLuid(void* device)
+			{
+				ID3D11Device* dev = static_cast<ID3D11Device*>(device);
+				if (!dev)
+					return 0;
+				Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+				Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+				DXGI_ADAPTER_DESC desc = {};
+				if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) || FAILED(dxgiDevice->GetAdapter(&adapter)) ||
+					FAILED(adapter->GetDesc(&desc)))
+					return 0;
+				return (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+					static_cast<uint64_t>(desc.AdapterLuid.LowPart);
+			}
+
 			// VRAM and adapter facts for the tier plan: the render device's adapter, local segment. A failure
 			// leaves zeros and says why (shown, not silent).
 			bool QueryCard(void* device, CardProfile& card, std::string& why)
@@ -2373,11 +2390,26 @@ namespace Vpv
 					prev->Stop();   // joins the worker before returning
 				return;
 			}
+			// D7: the detector runs on the renderer's adapter only. A changed LUID (renderer rebuilt on another adapter, or the device
+			// appeared after the first apply) recreates the producer; an unknown LUID is shown by the detector as a visible absence.
+			const uint64_t luid = RenderAdapterLuid(D3d11DeviceOf(host));
 			std::shared_ptr<FaceMask::Producer> prod = std::atomic_load(&st.face);
+			if (prod && prod->Config().adapterLuid != luid)
+			{
+				if (st.faceTapOn)
+				{
+					VpFrameAnalysis::SourceFrameTap::Unregister(host, FaceMask::kTapSinkName);
+					st.faceTapOn = false;
+				}
+				std::atomic_store(&st.face, std::shared_ptr<FaceMask::Producer>());
+				prod->Stop();   // joins the worker before the replacement exists
+				prod.reset();
+			}
 			if (!prod)
 			{
 				FaceMask::DetectorConfig cfg;
 				cfg.backend = FaceMask::Backend::DirectMl;
+				cfg.adapterLuid = luid;
 				prod = std::make_shared<FaceMask::Producer>(cfg, true);
 				std::atomic_store(&st.face, prod);
 			}

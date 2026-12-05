@@ -37,7 +37,7 @@ Layout and the reader's `View` (magic, version, grid check): `FaceMask.h`. Unit 
 | case | what the reader gets | where it shows |
 |---|---|---|
 | `face_detect = off` (default) | no owner fill: `NoOwnerFill`; nothing decoded, no thread, no cost | memo "skeleton acquire face.mask" line if a reader asks |
-| runtime / DirectML / model missing, no DirectML device | declined, `Faces: not detected (<reason>)` | Fallbacks `product.face_mask`, Ctrl+I `faces:` line, Config status |
+| runtime / DirectML / model missing, no DirectML device, render adapter unknown or not found (the detector never runs on another adapter) | declined, `Faces: not detected (<reason>)` | Fallbacks `product.face_mask`, Ctrl+I `faces:` line, Config status |
 | run failed for a frame | declined for that frame (not latched) | as above |
 | frame not reached yet | non-latched pending (`ReadbackPending`), retried at the next Acquire | memo line while it lasts |
 | frame skipped by the mailbox / older than the ring | declined, `Faces: not detected (detector did not reach this frame)` | as above |
