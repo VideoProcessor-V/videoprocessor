@@ -3175,6 +3175,33 @@ namespace VideoProcessorTest
 					L"M-3: pipelineSettingsProblems must identify vpv.cfg parse warning");
 			}
 
+			// Cases 3 and 4 (P6 N4): the corrupt file itself asks for the VP-V pathway
+			// (pipeline_original_pathway: off). Cases 1-2 say "on", so a lenient loader that honours
+			// the readable lines of a corrupt vpv.cfg also yields 1 there; here it would yield 0.
+			// Only a loader that discards the whole corrupt file and fails closed yields 1.
+			const char* const corruptOffFixtures[] = {
+				"[vpv\npipeline_original_pathway: off\nbroken_header\n",
+				"[vpv]\npipeline_original_pathway: off\nstray_broken_line_without_separator\n",
+			};
+			for (const char* fixture : corruptOffFixtures)
+			{
+				const std::string dump = runDump(billHost, fixture);
+				Assert::AreEqual(std::string("1"),
+					SettingsTestSupport::DescribeValue(dump, "pipelineOriginalPathway"),
+					L"M-3/N4: a corrupt vpv.cfg that says pipeline_original_pathway: off must still fail closed to 1");
+				Assert::AreEqual(std::string("lanczos"),
+					SettingsTestSupport::DescribeValue(dump, "chromaUpscaler"),
+					L"M-3/N4: a corrupt vpv.cfg saying off must preserve Bill's chromaUpscaler");
+				Assert::AreEqual(std::string("white_noise"),
+					SettingsTestSupport::DescribeValue(dump, "dithering"),
+					L"M-3/N4: a corrupt vpv.cfg saying off must preserve Bill's dithering");
+				bool problemsFound = false;
+				const std::string problems =
+					SettingsTestSupport::DescribeValue(dump, "pipelineSettingsProblems", &problemsFound);
+				Assert::IsTrue(problemsFound && problems.find("vpv.cfg") != std::string::npos,
+					L"M-3/N4: a corrupt vpv.cfg saying off must name vpv.cfg in pipelineSettingsProblems");
+			}
+
 			// Negative control: replacing corrupt vpv.cfg with valid pipeline_original_pathway: off
 			// yields pipelineOriginalPathway=0, VP-V defaults, and zero pipelineSettingsProblems.
 			{
