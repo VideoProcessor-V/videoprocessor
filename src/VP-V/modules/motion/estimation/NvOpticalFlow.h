@@ -11,13 +11,47 @@
 #include <d3d11.h>
 #include <atlbase.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 
 namespace NvOpticalFlow
 {
 	enum class Preset { Slow, Medium, Fast };
+
+	// MOA-7: a texture's generation. The registration caches are keyed by (pointer, generation), because the allocator may hand a new
+	// texture the address of a released one while the engine stays open (the cached registration would then name a dead resource).
+	// The generation is a process-unique id kept in the texture's own D3D11 private data: a recreated texture has none yet and gets a
+	// fresh one; the same texture always reads back the same one. BumpTextureGeneration gives the texture a new id (a test seam that
+	// stands for "this address now holds another texture").
+	// {7B1F7D0E-3C52-4F4B-9A31-5E0B6C1D2A47}
+	inline const GUID& TextureGenerationGuid()
+	{
+		static const GUID guid = { 0x7b1f7d0e, 0x3c52, 0x4f4b, { 0x9a, 0x31, 0x5e, 0x0b, 0x6c, 0x1d, 0x2a, 0x47 } };
+		return guid;
+	}
+	inline uint64_t BumpTextureGeneration(ID3D11Texture2D* texture)
+	{
+		static std::atomic<uint64_t> next{ 1 };
+		const uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
+		if (texture)
+			texture->SetPrivateData(TextureGenerationGuid(), sizeof(id), &id);
+		return id;
+	}
+	// 0 for a null texture or when the private data cannot be read or written (the key then degrades to the pointer alone).
+	inline uint64_t TextureGeneration(ID3D11Texture2D* texture)
+	{
+		if (!texture)
+			return 0;
+		uint64_t id = 0;
+		UINT size = sizeof(id);
+		if (SUCCEEDED(texture->GetPrivateData(TextureGenerationGuid(), &size, &id)) && size == sizeof(id) && id != 0)
+			return id;
+		return BumpTextureGeneration(texture);
+	}
+	using TextureKey = std::pair<ID3D11Texture2D*, uint64_t>;
 
 	// SK-MV (doc 83, section 5): the runtime ONE-ENGINE GUARD. The vector engine owns exactly one NVOF session (Engine) per GPU: the
 	// look-ahead producer's. Every Engine and HintedEngine counts itself here while its driver session is open, keyed by the GPU
@@ -75,6 +109,8 @@ namespace NvOpticalFlow
 		static constexpr int Grid = 4;
 
 		const std::string& LastError() const { return error; }
+		// MOA-7: how many textures this engine has registered with the driver (a reused texture adds none; a recreated one adds one).
+		uint64_t Registrations() const { return registrations; }
 
 	private:
 		void* Registered(ID3D11Texture2D* texture);
@@ -86,7 +122,8 @@ namespace NvOpticalFlow
 		CComPtr<ID3D11Device> device;
 		CComPtr<ID3D11DeviceContext> context;
 		CComPtr<ID3D11Query> queryStart;   // an event query (timing)
-		std::map<ID3D11Texture2D*, void*> registered;
+		std::map<TextureKey, void*> registered;   // MOA-7: (pointer, texture generation) -> registered buffer
+		uint64_t registrations = 0;               // MOA-7: driver registrations made over this engine's life
 		uint64_t sessionAdapter = 0;   // the GPU this session is counted under while its handle is open (Sessions)
 		int width = 0, height = 0;
 		bool costs = false;
