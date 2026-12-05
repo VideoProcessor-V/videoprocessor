@@ -13,14 +13,14 @@ Counts: R 29, X 3, N 2, NP 33.
 | **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:228; MotionAheadProducer.cpp:1117; MotionAheadProducer.cpp:1240 |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2691; DejudderWarp.cpp:2722; DejudderWarp.cpp:2725 / flag NotYetConsumed: C9 |
 | **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2691; DejudderWarp.cpp:2722; DejudderWarp.cpp:2725 / flag NotYetConsumed: C9 |
-|  |  |  | P2 | R | DejudderWarp.cpp:3832; DejudderWarp.cpp:3833 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ExternalView (C3); flag ExternalView: C3 |
+|  |  |  | P2 | R | DejudderWarp.cpp:3832; DejudderWarp.cpp:3833 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:447 |
 |  |  |  | P3 | R | RebaseOwnerFills.cpp:465 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
-|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:268; CameraExtension.cpp:548; CameraExtension.cpp:712 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
-| **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:94 |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:268; CameraExtension.cpp:548; CameraExtension.cpp:722 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+| **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:95 / the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool |
 |  |  |  | P7f | R | CameraLabelFill.cpp:43; CameraLabelFill.cpp:69 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraSmoother.cpp | P7 lead2 | R | CameraSmoother.cpp:398 |
 | **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:952; SkeletonGpuDispatcher.cpp:1076 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
@@ -57,10 +57,10 @@ Counts: R 29, X 3, N 2, NP 33.
 | **face.mask** face.mask | - | FaceMaskFill.h | (no inputs) | - | |
 | **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:322 |
 |  |  |  | P13 | R | GrainLevelGpu.h:283 |
-| **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>CameraExtension.cpp | P7 | R | GuidanceScheduler.cpp:186 |
+| **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>GuidanceContext.h<br>CameraExtension.cpp | P7 | R | GuideLaneJob.cpp:16; GuideLaneJob.cpp:17 / camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider |
 |  |  |  | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2828 |
-|  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2850 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2830 |
+|  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2852 |
 |  |  |  | P13 | R | SkeletonModule.cpp:372 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer |
 |  |  |  | P15 lag1 | NP | no production producer |
