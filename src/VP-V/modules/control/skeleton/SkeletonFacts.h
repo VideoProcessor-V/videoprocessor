@@ -170,6 +170,22 @@ namespace Vpv
 			double llSdrToneHeadroom = 0.0, llSdrToneKneeStart = 0.75, llSdrToneKneeStrength = 0.5;
 			std::string llToneMapping = "auto", llQuality = "high";
 		};
+		// CB-C-4: exact field-by-field equality (strings in full, doubles compared by value; two NaNs count as equal so a NaN fact
+		// does not read as a change every frame). Replaces a fixed-size snprintf key whose tail (the tone-mapping / quality strings)
+		// was truncated and collided.
+		inline bool SameDisplayFactsKey(const DitherNeedDisplayFacts& a, const DitherNeedDisplayFacts& b)
+		{
+			const auto same = [](double x, double y) { return x == y || (x != x && y != y); };
+			return a.regionTransfer == b.regionTransfer && a.llContextKind == b.llContextKind && a.llTransfer == b.llTransfer &&
+				a.llFullRange == b.llFullRange && a.llSdrToneKnee == b.llSdrToneKnee && same(a.sdrWhiteNits, b.sdrWhiteNits) &&
+				same(a.displayPeakNits, b.displayPeakNits) && same(a.displayBlackNits, b.displayBlackNits) &&
+				same(a.ambientNits, b.ambientNits) && same(a.weber, b.weber) && same(a.sdrGamma, b.sdrGamma) &&
+				same(a.llSourcePeakNits, b.llSourcePeakNits) && same(a.llSourceMinNits, b.llSourceMinNits) &&
+				same(a.llDynamicPeakNits, b.llDynamicPeakNits) && same(a.llSdrTargetNits, b.llSdrTargetNits) &&
+				same(a.llSdrBlackNits, b.llSdrBlackNits) && same(a.llGammaPower, b.llGammaPower) &&
+				same(a.llSdrToneHeadroom, b.llSdrToneHeadroom) && same(a.llSdrToneKneeStart, b.llSdrToneKneeStart) &&
+				same(a.llSdrToneKneeStrength, b.llSdrToneKneeStrength) && a.llToneMapping == b.llToneMapping && a.llQuality == b.llQuality;
+		}
 
 		struct IExternalDemand
 		{
@@ -177,7 +193,7 @@ namespace Vpv
 				const std::vector<VpSkeleton::ProductId>& publishedOutside) = 0;
 			virtual void ClearExternalDemand(const void* host, const void* owner) = 0;
 			// 15c-c8 (coordinator ruling 2026-11-15, the owner's demand-driven principle; the same shape as the TD fill rule,
-			// core/AdmissionTable.h Admit "TD OFF: ... filled FOR that consumer"): the same entry, but the declaring component NEEDS the
+			// core/AdmissionTable.h Admit (removed, owner Q1 2026-12-05) "TD OFF: ... filled FOR that consumer"): the same entry, but the declaring component NEEDS the
 			// lane's results, so its demand RAISES the host's lane (analysis_lane off / shadow -> on) and the frame-analysis store that
 			// feeds it (frame_analysis_store off -> on) while the entry is registered; ClearExternalDemand withdraws the raise. `reason`
 			// names the consumer on Ctrl+I ("Analysis lane: on (demand: <reason>)"). Never in the Original pathway; the configuration
@@ -231,6 +247,12 @@ namespace Vpv
 			// renderer at the address). A declaring component folds it into its "already declared" key, so a GPU-only reset of the same
 			// renderer (the tap generation unchanged) still re-declares. Only ever grows. Any thread. Default 0 (nothing is ever erased).
 			virtual uint64_t ExternalErasures(const void* /*host*/) const { return 0; }
+			// FP4: the visible status of the host lane's frame-role producers (P15 / P15c), "" when nothing is degraded or no lane exists
+			// (SkeletonModule::QualityPatternStatusOf). Any thread. Default: "" (an implementer without lanes).
+			virtual std::string QualityPatternStatusOf(const void* /*host*/) const { return std::string(); }
+			// FP4: true when face.mask is wanted for `host` (face_detect on and the lane wanted: SkeletonSettings FaceWanted). Any thread.
+			// The temporal-detail host unit declares its face read only then. Default: false.
+			virtual bool FaceMaskWantedOf(const void* /*host*/) const { return false; }
 			// W23-4p (G-T1): render-thread reader of the skeleton's GPU P10 (grain split blocks) and P11 (region precursors) for frame `seq`.
 			// Default returns empty (implementer without GPU products).
 			virtual DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* /*host*/, uint64_t /*seq*/) const { return DitherNeedGpuInputs(); }

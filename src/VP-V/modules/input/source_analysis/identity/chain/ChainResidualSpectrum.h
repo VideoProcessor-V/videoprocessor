@@ -355,7 +355,7 @@ namespace SourceIdentity
 					for (size_t si = 0; si < segStarts.size(); ++si)
 					{
 						const int start = segStarts[si];
-						// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+						// Review M5: the shared U28 segment transform and PSD accumulation (core/Radix2Fft.h).
 						VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, winLen, win.data(), re.size(), tw.bitRev.data(), tw.twRe.data(),
 							tw.twIm.data(), re.data(), im.data());
 						VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, outPsd.data());

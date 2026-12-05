@@ -126,6 +126,11 @@ private:
 	{
 		MSG message = {};
 		::PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+		// One of two WH_KEYBOARD_LL hooks, never both at once: this one serves global_hotkeys, an explicit
+		// global_actions list and the foreground_only Config-editor key (StartObserverForDialog above). The
+		// other (ShortcutObserverStatus.cpp) is wanted only while global_actions is absent AND global_hotkeys
+		// and foreground_only are off (ShortcutObserverStatus::Decide), and then this observer has nothing to
+		// observe (empty globalCommands, no global_hotkeys, not sameProcessOnly) and is not installed.
 		s_hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, HookProcedure,
 			::GetModuleHandleW(nullptr), 0);
 		if (s_readyEvent)

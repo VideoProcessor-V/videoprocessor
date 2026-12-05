@@ -1,8 +1,11 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/CodedLumaSampler.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainWindowPolicy.h>
@@ -154,6 +157,7 @@ namespace SourceResolutionMonitor
 		bool nativeReadbackFailed = false;   // W23-NEON-M5: D3D11 staging creation failed -> blocking libplacebo readback
 		unsigned long long aheadReWalkFrames = 0;   // queued frames walked again in the current look-ahead era (after a reset)
 		std::string aheadReWalkCause;               // why that era began (the discontinuity cause or "frame-bound mode changed")
+		unsigned long long postedDropped = 0;       // PostDiscontinuity causes dropped by the queue bound (no frame ran to apply them); shown by Describe
 	};
 
 	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
@@ -341,7 +345,8 @@ namespace SourceResolutionMonitor
 		// Tests: one analysed result as the worker would publish it (frame-bound: held for `sequence`;
 		// off: published at once), and the frame is no longer in flight.
 		void InjectResultForTest(const Snapshot& result, uint64_t sequence);
-		static constexpr size_t kHeldCap = 16;
+		// SR-7: the ring holds the frame-bound lead at every accepted source rate (FrameQuiet::MaxLeadFrames, from CaptureRateBounds).
+		static constexpr size_t kHeldCap = FrameQuiet::MaxLeadFrames();
 		static constexpr size_t kJobQueueCap = 4;
 		// The worker's lag behind the renderer in FRAMES, derived from the queue depth: a frame waits behind up to kJobQueueCap queued
 		// jobs, is analysed as one more, and the memo releases a frame at the Begin after keepFrames (+1). Used as the keepFrames of
@@ -466,6 +471,9 @@ namespace SourceResolutionMonitor
 		void SetRebaseConventionOnly(bool on) { rebaseConventionOnly.store(on, std::memory_order_release); }
 		bool RebaseConventionOnly() const { return rebaseConventionOnly.load(std::memory_order_acquire); }
 		bool ChainEnabled() const { return chainEnabled.load(std::memory_order_acquire); }
+		// Frames for which the chain's per-frame classical snapshot (tracker reference details + the shared frame copy behind
+		// detailAboveAtRatio) was built. Stays 0 while no consumer of it (ChainJointLatch, ChainStepMark) is enabled.
+		uint64_t ChainSnapshotsBuilt() const { return chainSnapshotsBuilt.load(std::memory_order_relaxed); }
 		// The renderer identity (the owner key of VpFrameAnalysis::Host::Owner) whose source frames the estimator reads; nullptr
 		// detaches. Idempotent: a lost registration is made again. OPTIONAL: while no owner was given, Frame() finds it itself (once a
 		// second): the owner is the only renderer with a registered store (VpFrameAnalysis::Host::Owner). With none or several, nothing
@@ -855,6 +863,7 @@ namespace SourceResolutionMonitor
 		std::mutex postMutex;                               // leaf lock: postedCauses (PostDiscontinuity)
 		std::vector<std::string> postedCauses;
 		std::atomic<bool> postedAny{ false };
+		std::atomic<unsigned long long> postedDropped{ 0 };   // causes dropped by the queue bound (shown by Describe, never silent)
 		void ApplyPostedDiscontinuities();                  // render thread, at a frame boundary
 		std::string pendingCauseText, renderCauseText;
 		bool haveRenderCause = false;
@@ -927,6 +936,9 @@ namespace SourceResolutionMonitor
 		const char* NamedHold(double rH, double rV, bool count);
 		std::string ConventionNote() const;              // the Snapshot::conventionNote text ("" = nothing held)
 		std::atomic<bool> chainEnabled{ false };
+		std::atomic<bool> chainJointLatchOn{ false };   // the estimator's effective (gated) joint-latch request, mirrored by SetChainJointLatch
+		std::atomic<bool> chainStepMarkOn{ false };     // the estimator's step-mark request, mirrored by SetChainStepMark
+		std::atomic<uint64_t> chainSnapshotsBuilt{ 0 };
 		std::atomic<unsigned long long> nativeHeldByChain{ 0 };
 		std::string chainHistoryFolder;      // SetHistoryFolder's folder (guarded by `mutex`)
 		std::string chainEvidenceFolder;     // SetChainEvidence's folder ("" = beside the history CSV)

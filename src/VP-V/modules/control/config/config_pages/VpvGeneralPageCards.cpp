@@ -347,10 +347,41 @@ namespace Vpv
 		}
 	}
 
+	namespace
+	{
+		// VP-V master group, Developer tab: who may reach VP-V's RPC sidecar ([vpv] rpc_sidecar_allow_lan, owner Q7).
+		UnitCard RpcSidecarCard(EditorKit& kit)
+		{
+			auto* body = new QWidget;
+			auto* layout = new QVBoxLayout(body);
+			layout->setContentsMargins(0, 0, 0, 0);
+			layout->setSpacing(8);
+			if (QCheckBox* allowLan = kit.bindCheckField(
+				QStringLiteral("Allow LAN access to the VP-V RPC sidecar (projector test / calibration). Off: this PC only."),
+				QStringLiteral("vpv"), QStringLiteral("rpc_sidecar_allow_lan"), false))
+			{
+				allowLan->setToolTip(QStringLiteral(
+					"Off (default): the sidecar listens on this PC only (loopback). On: other PCs on the private network may "
+					"connect (for the projector test and calibration tools). Applied the next time VideoProcessor starts. "
+					"Key: [vpv] rpc_sidecar_allow_lan."));
+				layout->addWidget(allowLan);
+			}
+			auto* note = Note(kit, QStringLiteral(
+				"Applied at the next start of VideoProcessor. Bill's configuration RPC is not affected by this setting."));
+			note->setObjectName(QStringLiteral("vpv.developer.rpc_sidecar.note"));
+			layout->addWidget(note);
+			return { QStringLiteral("developer"), QStringLiteral("rpc_sidecar"), QStringLiteral("RPC sidecar access"),
+				QStringLiteral("Who may reach VP-V's projector-test and calibration RPC (default: this PC only)."), body };
+		}
+	}
+
 	std::vector<UnitCard> WithGeneralPageCards(EditorKit& kit, const QString& unitId, std::vector<UnitCard> taken)
 	{
 		if (unitId == QStringLiteral("developer"))
+		{
 			taken.push_back(CaptureFixesCard(kit));
+			taken.push_back(RpcSidecarCard(kit));
+		}
 		else if (unitId == QStringLiteral("output"))
 			taken.push_back(ActivityToastCard(kit));
 		else if (unitId == QStringLiteral("both"))

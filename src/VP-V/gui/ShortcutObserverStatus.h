@@ -13,8 +13,8 @@
 //   the dialog reads, with the shared readers: DefaultGlobalActionFactsFor (ShortcutDefaults.h: the
 //   absent-key default and its pathway gate, and global_hotkeys / foreground_only through
 //   ConfigFile::TryGetBool, an unreadable value off as the dialog's readers keep it) and
-//   StateReportSettings for the report key's chord. The pathway in force is read once (a [vpv]
-//   change takes effect at the next start); the [shortcuts] keys follow the file.
+//   StateReportSettings for the report key's chord. The pathway is read with the rest of the
+//   file on every tick (FileFactsReader), so the facts follow the live configuration.
 // - Decide: the default key is wanted while the default applies, global_hotkeys is off (the dialog's
 //   observer then makes every binding global itself), foreground_only is off (the user's choice that
 //   keys act only while VP has focus) and the report key has a chord.
@@ -86,7 +86,7 @@ namespace ShortcutObserverStatus
 			{ return config.TryGetString(section, key, out); });
 	}
 
-	// originalPathway: the pathway in force (FileFactsReader reads it once; see there).
+	// originalPathway: the pathway in force (FileFactsReader re-reads it with the file every tick).
 	inline Facts FromConfig(const ConfigFile& config, bool originalPathway)
 	{
 		Facts facts;

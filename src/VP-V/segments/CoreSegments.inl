@@ -51,10 +51,15 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	{
 		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
 		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+		{
+			std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
+			dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
+		}
 		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage",
 			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.detail_pulse",
 			"product.texture_restore",
-			"queue analysis floor", "motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
+			"queue analysis floor", "re-base factor", "de-judder pair unpack",
+			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
 		vectorEngine.motionAheadP1BypassShown = false;
 		vectorEngine.motionAheadP1WaitSeq = 0;
 		vectorEngine.motionAheadP1WaitPasses = 0;
@@ -74,6 +79,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (vpv.sourceAnalysis.sourceMonitor.SetGeometryDetect(settings.sourceGeometryDetect)) SyncFallback(vpv.sourceAnalysis.sourceMonitor.GeometryDetectFallback());
 	if (settings.sourceResolution != "auto") {
 		SyncFallback(FallbackCatalog::SourceResolutionHeld(std::string()));
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(std::string()));
 		vpv.sourceAnalysis.sourceMonitor.ForgetConventionHold();
 		sourceAheadFailures = FallbackCatalog::SourceResolutionWorker();
 		ReleaseFallback("source-resolution worker");
@@ -108,6 +114,11 @@ void VpvHostAccess::ImplState::OrderFrameSlotHooks()
 	FallbackCatalog::Decision held;
 	if (sourceAutoActive.load(std::memory_order_acquire) && vpv.sourceAnalysis.sourceMonitor.ConventionHoldChanged(held))
 		SyncFallback(held);
+	if (sourceAutoActive.load(std::memory_order_acquire))   // IN-S17: engaged only while not reading with an error (as Describe)
+	{
+		const SourceResolutionMonitor::Snapshot gpuSnap = vpv.sourceAnalysis.sourceMonitor.Read();
+		SyncFallback(FallbackCatalog::SourceResolutionGpu(gpuSnap.reading ? std::string() : gpuSnap.error));
+	}
 	OutputSegments::OrderSlotHooksInPlace(frameHooks, frameSlotHooks, pipelineSlots);
 }
 
@@ -397,12 +408,15 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     hookTemplates.sourceFps = nominalSourceRateHz;
     // Owner 2026-12-05: auto is VP's sigma-delta too, so a fresh profile with no shader selection
     // configures the chain on its first frame (appliedTemporalDither starts empty).
-    if (!h.pipelineSlots.OriginalPathway() && h.vpvSettings.temporalDither != h.appliedTemporalDither)
+    // A new user shader selection (Bill's SetConfiguredShaderSelection, recorded by the seam) reconfigures it too.
+    if (Vpv::RendererHost::ChainNeedsConfigure(h.vpvSettings.temporalDither, h.appliedTemporalDither,
+            h.shaderSelection.generation, h.appliedShaderGeneration, h.pipelineSlots.OriginalPathway()))
     {
         h.appliedTemporalDither = h.vpvSettings.temporalDither;
+        h.appliedShaderGeneration = h.shaderSelection.generation;
         const std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
-                h.requestedShaderSelection, h.appliedTemporalDither);
+                h.shaderSelection.requested, h.appliedTemporalDither);
         for (const uint64_t sig : h.customHooks.Configure(effective))
             NlsHookRecovery::ResetFailedHook(h.renderer, sig);
         h.PublishCustomShaderStatus();
@@ -706,12 +720,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.vpvSettings.calibrationLutStageConfigured,
         h.vpvSettings.calibrationLutStage,
         colourFrame.calibrationLut);
+    const bool dynamicDriveMeasures = CalibrationLutHost::DynamicDriveMeasures(
+        colourFrame.ledBlock, colourFrame.ledMeasure, h.pipelineSlots.OriginalPathway());
     h.calibrationHost.SetAutoNeed(
         h.vpvSettings.calibrationLutStageConfigured == "auto",
-        (h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
-            h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
-            !h.pipelineSlots.OriginalPathway()) ||
-            h.dvStage.DisplayMappingWantsLutAfter());
+        CalibrationLutHost::AutoStepWants(
+            h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
+                h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
+                !h.pipelineSlots.OriginalPathway(),
+            h.dvStage.DisplayMappingWantsLutAfter(),
+            dynamicDriveMeasures),
+        dynamicDriveMeasures);
     const OutputSegments::ColourCounts colourCounts = h.outputColour.Collect(colourFrame, h.pipelineSlots, h.frameHooks,
         [&h](size_t start, PipelineSlots::Id slot) { h.TagSlotHooks(start, slot); });
     logSdrToneShape(sdrToneShapeState == 1 && colourCounts.toneShape == 0 ? 3 : sdrToneShapeState, colourCounts.toneGrainFallback);
@@ -725,7 +744,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // A cadence repeat shows the previous picture again: the sigma-delta skips its motion search (zero motion; owner 2026-10-13 efficiency).
     for (const pl_hook* hook : h.frameHooks)
         CustomHookChain::SetHookParameter(hook, "static_refresh", cadenceRepeat ? 1.0 : 0.0);
-    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.requestedShaderSelection, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
+    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.shaderSelection.requested, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
     	h.entrance.PostScalingFactorY());
     // Stage 8-2 / 8b (scaling.output): the adaptive blend's measure and blend hooks, its bitrate weighting,
     // residual motion and grain field (VP-V/modules/scaling/output/AdaptiveDownscaleStage.h; WP-13).
@@ -781,8 +800,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             { h.bitrateWeightScale, h.adaptiveGrainMapWanted, h.adaptiveNoSsimLogged }, h.frameHooks);
         // ADR-0001 (findings 2026-10-25 #1): SSimDownscaler missing or a GPU failure is visible.
         const FallbackCatalog::Decision scalingFallback = h.adaptiveStage.Fallback();
+        // CB-A-6: the kinds are exclusive per frame; the others are released so a stale one never lingers.
+        for (const char* scalingId : FallbackCatalog::kOutputScalingIds)
+            if (!scalingFallback.engaged || scalingFallback.id != scalingId) h.ReleaseFallback(scalingId);
         if (scalingFallback.engaged) h.EngageFallback(scalingFallback.id.c_str(), scalingFallback.reason);
-        else h.ReleaseFallback(scalingFallback.id.c_str());
     }
     // output.dither switched off (pipeline_slots_off): no quantiser hook, libplacebo's dither.
     if (!h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither))

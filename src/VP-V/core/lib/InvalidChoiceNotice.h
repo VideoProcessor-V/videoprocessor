@@ -22,6 +22,7 @@ namespace InvalidChoice
 			std::mutex lock;
 			std::vector<Entry> entries;
 			std::atomic<size_t> count{ 0 };
+			size_t dropped = 0;   // distinct reports past kMaxEntries (named in SessionText as "and N more")
 		};
 
 		inline Session& State()
@@ -41,7 +42,11 @@ namespace InvalidChoice
 		std::lock_guard<std::mutex> guard(s.lock);
 		for (const detail::Entry& e : s.entries)
 			if (e.section == section && e.key == key && e.bad == badValue) return false;
-		if (s.entries.size() >= detail::kMaxEntries) return false;
+		if (s.entries.size() >= detail::kMaxEntries)
+		{
+			++s.dropped;
+			return false;
+		}
 		s.entries.push_back({ section, key, badValue, usedValue });
 		s.count.store(s.entries.size(), std::memory_order_release);
 		return true;
@@ -60,6 +65,7 @@ namespace InvalidChoice
 			if (!out.empty()) out += "; ";
 			out += "[" + e.section + "] " + e.key + ": '" + e.bad + "' is not recognised; using '" + e.used + "'";
 		}
+		if (s.dropped > 0) out += "; and " + std::to_string(s.dropped) + " more";
 		return out;
 	}
 
@@ -74,6 +80,7 @@ namespace InvalidChoice
 		detail::Session& s = detail::State();
 		std::lock_guard<std::mutex> guard(s.lock);
 		s.entries.clear();
+		s.dropped = 0;
 		s.count.store(0, std::memory_order_release);
 	}
 }

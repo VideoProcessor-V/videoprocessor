@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Bug hunt 3 (C2): moves the armed newlldv SDR veto switch onto the capture thread and cut frame.

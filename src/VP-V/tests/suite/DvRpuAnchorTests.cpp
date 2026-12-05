@@ -4,7 +4,7 @@
  */
 // External anchors for the DV harness (2026-10-17): real Dolby Vision RPU
 // metadata read by a third party (libdovi / dovi_tool, MIT; the files are
-// dovi_tool's own test assets, test-fixtures/dv-rpu/README.md).
+// dovi_tool's own test assets, src/VP-V/tests/fixtures/dv-rpu/README.md).
 //
 //  - Their parse -> our tunnel serialisation -> the loop -> VP's decode: every
 //    decoded field equals dovi_tool's value (field semantics anchored outside
@@ -39,12 +39,26 @@ namespace Tests
 {
 	namespace
 	{
-		std::string FixtureFolder()
+		// The checkout root (this file lives under <root>\src\VP-V\tests\).
+		std::string RepoRoot()
 		{
 			std::string path = __FILE__;
 			std::replace(path.begin(), path.end(), '/', '\\');
 			const size_t at = path.rfind("\\src\\VP-V\\tests\\");
-			return path.substr(0, at) + "\\test-fixtures\\dv-rpu";
+			return path.substr(0, at);
+		}
+
+		// SW-COREMISC item 4 (test-sweep-2 S09 N8): the committed fixtures are VP-V files; they live with the VP-V tests, not in
+		// Bill's test-fixtures folder.
+		std::string FixtureFolder()
+		{
+			return RepoRoot() + "\\src\\VP-V\\tests\\fixtures\\dv-rpu";
+		}
+
+		bool DirectoryExists(const std::string& dir)
+		{
+			const DWORD a = GetFileAttributesA(dir.c_str());
+			return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		}
 
 		std::string Env(const char* name)
@@ -525,6 +539,26 @@ namespace Tests
 	TEST_CLASS(DvRpuAnchorTests)
 	{
 	public:
+		// SW-COREMISC item 4 (test-sweep-2 S09 N8): the 15 committed DV RPU fixtures (dovi_tool assets, their README and licence) are
+		// found under src/VP-V/tests/fixtures/dv-rpu, and none is left in Bill's test-fixtures folder (no dv-rpu folder, no RPU binary
+		// or DM text at its top level). The old location is checked as a negative control of the new one: before the move the fixtures
+		// were there and the new folder did not exist.
+		TEST_METHOD(DvRpuFixturesLiveWithTheVpVTestsNotInBillsFixtureFolder)
+		{
+			const std::string fixtures = FixtureFolder();
+			Assert::IsTrue(DirectoryExists(fixtures), L"src/VP-V/tests/fixtures/dv-rpu exists");
+			Assert::AreEqual(size_t(1), Files(fixtures, "README.md").size(), L"the fixtures' README moved with them");
+			Assert::AreEqual(size_t(1), Files(fixtures, "LICENSE.dovi_tool.txt").size(), L"the MIT licence moved with them");
+			Assert::AreEqual(size_t(4), Files(fixtures, "*.bin").size(), L"the four RPU binaries (README table)");
+			Assert::AreEqual(size_t(9), Files(fixtures, "*.dm.txt").size(), L"the nine converted DM files (README)");
+
+			const std::string billFixtures = RepoRoot() + "\\test-fixtures";
+			Assert::IsTrue(DirectoryExists(billFixtures), L"Bill's test-fixtures folder is still there (only VP-V files moved)");
+			Assert::IsFalse(DirectoryExists(billFixtures + "\\dv-rpu"), L"no dv-rpu folder left in Bill's test-fixtures");
+			Assert::IsTrue(Files(billFixtures, "*.bin").empty() && Files(billFixtures, "*.dm.txt").empty(),
+				L"no RPU fixture left at the top of Bill's test-fixtures");
+		}
+
 		// DV input fixes 2026-10-18: proof that the truncated-frame check (an
 		// all-zero last row) never rejects a legitimate frame.
 		//  1. Algebra: an all-zero tunnel word is I = 0 with a chroma sample of
@@ -603,7 +637,7 @@ namespace Tests
 		TEST_METHOD(RealRpuMetadataDecodesAsDoviToolReadsIt)
 		{
 			const std::vector<std::string> files = Files(FixtureFolder(), "*.dm.txt");
-			Assert::IsFalse(files.empty(), L"test-fixtures/dv-rpu has no .dm.txt files");
+			Assert::IsFalse(files.empty(), L"src/VP-V/tests/fixtures/dv-rpu has no .dm.txt files");
 			size_t frames = 0, multi = 0, rejected = 0;
 			for (const std::string& file : files)
 			{

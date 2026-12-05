@@ -212,6 +212,62 @@ namespace CodingEvidence
 		std::map<const void*, std::vector<GpuBlockOutput>> hosts_;
 	};
 
+	// ---- FP3: the per-frame CPU summary of the fused P16 grids (ONE computation, ReduceGpuBlocks) ----
+	// The render thread reads the two P16 textures of a frame back without waiting (CodingEvidenceSummaryReadback.h, the shared
+	// LaneReadback.h ReadbackRing), reduces them with ReduceGpuBlocks and publishes the result here; the P15 / P15c lane producer
+	// (identity/quality_pattern/QualityPatternProducer.h) and any later CPU reader read it. Nothing else reduces the grids.
+	// An entry is either a summary or a visible MISSING mark (the readback failed, found no staging slot or fell too far behind).
+	struct SummaryEntry
+	{
+		uint64_t seq = 0, epoch = 0;
+		GpuFrameSummary summary;
+		int sourceBits = 10;
+		bool missing = false;   // true: no summary exists for this (seq, epoch); `summary` is not valid
+	};
+
+	// Process-wide, keyed (host, seq, epoch), bounded per host like GpuRegistry (one entry per seq; a newer publication of the same seq
+	// replaces the older). Cleared by GpuRegistry::ClearHost (every place that drops the host's P16 outputs drops its summaries too).
+	class SummaryRegistry
+	{
+	public:
+		// Entries kept per host: the P16 ring window (history 2 + current + the ahead ceiling), one summary per frame of it.
+		static size_t CapacityPerHost();
+		static SummaryRegistry& Instance();
+		void Publish(const void* host, const SummaryEntry& entry);
+		// Records that no summary will exist for (seq, epoch) (counted, shown by the consumer as "coding evidence late").
+		void MarkMissing(const void* host, uint64_t seq, uint64_t epoch, int sourceBits);
+		// Exact (host, seq, epoch) lookup: false for an absent entry or another epoch.
+		bool Find(const void* host, uint64_t seq, uint64_t epoch, SummaryEntry* out) const;
+		// The entry of `seq` whatever its epoch (a lane reader does not know the memo epoch the summary was made under).
+		bool FindSeq(const void* host, uint64_t seq, SummaryEntry* out) const;
+		// The highest seq published or marked missing for the host; false when it has none.
+		bool NewestSeq(const void* host, uint64_t* seq) const;
+		// The readback behind the registry is configured and running for the host (set by the pump, cleared with the host).
+		void SetActive(const void* host, bool active);
+		bool Active(const void* host) const;
+		// Bumped by every ClearHost: a readback that started before a clear carries the old value and its result is dropped, so a summary
+		// of a cleared era is never published into the next one.
+		uint64_t Generation(const void* host) const;
+		// Publish only while `generation` is still the host's current one; false (and nothing stored) when the host was cleared since.
+		bool PublishIfCurrent(const void* host, uint64_t generation, const SummaryEntry& entry);
+		size_t CountOf(const void* host) const;
+		void ClearHost(const void* host);
+		unsigned long long Published() const { return published_.load(std::memory_order_relaxed); }
+		unsigned long long MissingMarked() const { return missing_.load(std::memory_order_relaxed); }
+	private:
+		void PublishLocked(const void* host, const SummaryEntry& entry);   // mutex_ held
+		struct HostEntries
+		{
+			std::vector<SummaryEntry> entries;
+			bool active = false;
+		};
+		mutable std::mutex mutex_;
+		std::map<const void*, HostEntries> hosts_;
+		std::map<const void*, uint64_t> generations_;   // never erased (a few pointers); under mutex_
+		std::atomic<unsigned long long> published_{ 0 };
+		std::atomic<unsigned long long> missing_{ 0 };
+	};
+
 	// Extracts the published GpuBlockOutput from a (kCodingEvidence, AcquireForm::Gpu) AcquireResult (null otherwise).
 	const GpuBlockOutput* GpuOutputOf(const VpSkeleton::AcquireResult& r);
 

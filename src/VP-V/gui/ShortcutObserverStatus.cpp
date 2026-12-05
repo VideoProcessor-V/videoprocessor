@@ -90,6 +90,9 @@ namespace
 		MSG message = {};
 		// The thread's queue exists before the ready signal.
 		::PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+		// One of two WH_KEYBOARD_LL hooks, never both at once. This one runs only for ShortcutObserverStatus::
+		// Decide(...).wanted (global_actions absent, global_hotkeys off, foreground_only off); in exactly those
+		// states the dialog's GlobalShortcutObserver (VpvShortcutHook.cpp) observes nothing and is not installed.
 		const HHOOK hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, HookProcedure, ::GetModuleHandleW(nullptr), 0);
 		g_hook.hook.store(hook);
 		::SetEvent(static_cast<HANDLE>(ready));

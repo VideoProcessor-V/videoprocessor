@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Queue/timing POLICY interface for the renderer's frame queue (2026-10-24, DRAFT).

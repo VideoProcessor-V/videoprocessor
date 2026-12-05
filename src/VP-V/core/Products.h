@@ -1405,6 +1405,13 @@ inline void AppendTemporalDetailEngineProducts(std::vector<ProductDecl>& decls, 
     // reads are inert declarations and the graph states what the detector will read.
     AddInput(qp, kP5MonitorTiles, 0);
     AddInput(qp, kSourceIdentity, 1);
+    // FP3: the cut / fade / flash of each frame the detector is fed comes from the shared U7 judge over the P4 record pair (f - 1, f)
+    // (CutFadeJudge::ClassifyEvents, the same one every consumer uses; no private cut test). The job of frame N pushes frame N + 2, so the pair
+    // is lag 1, lag 0, lead 1, lead 2 of P4. The summary of P16 itself is read through the CodingEvidence::SummaryRegistry (ProductFlags: ExternalView).
+    AddInput(qp, kP4SourceStats, 0);
+    AddInput(qp, kP4SourceStats, 1);
+    AddLead(qp, kP4SourceStats, 1);
+    AddLead(qp, kP4SourceStats, 2);
     qp.size.fixedBytes = kQualityPatternBytes;
     qp.residency = Residency::SystemRam;
     qp.variants = Variants::NonIdentical;
@@ -1421,6 +1428,8 @@ inline void AppendTemporalDetailEngineProducts(std::vector<ProductDecl>& decls, 
     AddInput(qc, kQualityPatternCausal, 1);
     AddInput(qc, kP5MonitorTiles, 0);    // P15-DECL: the same two picture inputs as P15 (see there); P15c reads no lead and not P15
     AddInput(qc, kSourceIdentity, 1);
+    AddInput(qc, kP4SourceStats, 0);     // FP3: cut / fade of the frame from the U7 judge over the P4 pair (f - 1, f), as P15 (see there)
+    AddInput(qc, kP4SourceStats, 1);
     qc.size.fixedBytes = kQualityPatternBytes;
     qc.residency = Residency::SystemRam;
     qc.spanMask = content;

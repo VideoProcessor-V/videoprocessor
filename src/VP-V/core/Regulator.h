@@ -303,10 +303,11 @@ public:
     std::string Notice() const
     {
         std::string out;
+        // CB-B-7: products are named as the catalog names them (the registry's display name, else its token), never by bare number.
         auto list = [](const std::vector<ProductId>& v) {
             std::string s;
             for (size_t i = 0; i < v.size(); ++i)
-                s += (i ? ", " : "") + std::to_string(unsigned(v[i]));
+                s += (i ? ", " : "") + NameOfProduct(v[i]);
             return s;
         };
         std::vector<ProductId> moved = IdsIn(ProductState::MovedToRender);
@@ -384,6 +385,21 @@ public:
     }
 
 private:
+    // The catalog name of a product (the plain registry: names do not depend on the period or queue); "product <n>" only for an id the
+    // catalog does not declare (never reached for a declared product).
+    static std::string NameOfProduct(ProductId id)
+    {
+        static const Registry reg = SkeletonProducts(false, false, 0.0, 0);
+        if (reg.Has(id)) {
+            const ProductDecl& d = reg.Get(id);
+            if (d.name != nullptr && d.name[0] != '\0')
+                return d.name;
+            if (d.token != nullptr && d.token[0] != '\0')
+                return d.token;
+        }
+        return "product " + std::to_string(unsigned(id));
+    }
+
     struct Item {
         RegProduct p;
         int step = -1;                       // ladder index, -1: not a step (permanently full)

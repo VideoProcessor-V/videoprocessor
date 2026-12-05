@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // entrance_gpu_drain (slot scaling.rebase; expert, default off; bug hunt 2026-10-25, root cause open).

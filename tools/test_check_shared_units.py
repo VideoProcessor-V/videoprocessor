@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -66,8 +67,62 @@ class CheckSharedUnitsTest(unittest.TestCase):
     def test_every_unit_registered(self):
         ids = [e["id"] for e in csu.REGISTRY]
         self.assertEqual(sorted(ids, key=lambda u: int(u[1:])),
-                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26", "U27"])
+                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26", "U27", "U28"])
         self.assertNotIn("U17", ids)   # U17 was never defined: reserved, unused (refs/126 s2)   # U21: SID source geometry; U22: SK-W must-land check 2 (one motion engine instance); U27: near-dup D5 bicubic
+
+    # SW-COREMISC item 5 (FS-7): core/Radix2Fft.h is shared unit U28 (radix2_fft), the ONE radix-2 FFT that replaced four private
+    # copies in the SID chain. Registered with its owner stem: the owner's own lines are inside the owner, a private copy of the same
+    # code elsewhere (the namespace renamed, as the four copies were) is a duplicate, and the real callers' forms (copied from
+    # ChainChromaEstimator.h / ChainResidualSpectrum.h) are no duplicate. Checked on the REAL owner header, whatever signatures the
+    # registry uses.
+    def test_u28_radix2_fft_owner_private_copy_and_consumers(self):
+        entry = next((e for e in csu.REGISTRY if e["id"] == "U28"), None)
+        self.assertIsNotNone(entry, "U28 radix2_fft is registered")
+        self.assertEqual(entry["name"], "radix2_fft")
+        owners = entry["owning_unit"] if isinstance(entry["owning_unit"], list) else [entry["owning_unit"]]
+        self.assertTrue(any(csu._inside("src/VP-V/core/Radix2Fft.h", o) for o in owners), owners)
+        with open(os.path.join(ROOT, "src", "VP-V", "core", "Radix2Fft.h"), "r", encoding="utf-8") as f:
+            owner_text = f.read()
+        copy = "src/VP-V/modules/input/source_analysis/identity/chain/PrivateFft.h"
+        user = "src/VP-V/modules/input/source_analysis/identity/chain/FftUser.h"
+        user_lines = [
+            "#include <VP-V/core/Radix2Fft.h>",
+            "VpCore::Radix2Fft::BuildBitReverse(n, fftBitRev.data());",
+            "VpCore::Radix2Fft::BuildStageTwiddles(n, fftTwRe.data(), fftTwIm.data());",
+            "VpCore::Radix2Fft::Plan tw;",
+            "tw.Ensure(static_cast<size_t>(outFftN));",
+            "VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, winLen, win.data(), re.size(), tw.bitRev.data(), tw.twRe.data(),",
+            "VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, outPsd.data());",
+        ]
+        with tempfile.TemporaryDirectory() as r:
+            _w(r, "src/VP-V/core/Radix2Fft.h", owner_text)
+            _w(r, copy, owner_text.replace("Radix2Fft", "PrivateFft"))
+            _w(r, user, "\n".join(user_lines) + "\n")
+            u = _unit(csu.scan(r, baseline={"units": {}}), "U28")
+        self.assertGreater(u["inside_owner"], 0, "the owner's own code matches its signatures")
+        self.assertFalse([h for h in u["hits"] if h["file"] == "src/VP-V/core/Radix2Fft.h"], "the owner is never an outside hit")
+        self.assertGreater(len([h for h in u["hits"] if h["file"] == copy and h["role"] == "duplicate"]), 0,
+                           "a private copy of the FFT is a duplicate")
+        self.assertFalse([h for h in u["hits"] if h["file"] == user and h["role"] == "duplicate"],
+                         "the callers' use of the shared unit is no duplicate")
+
+    def test_sid_call_sites_name_the_fft_unit_u28(self):
+        # FS-7: nine SID call-site comments named the FFT unit U27 (U27 is bicubic_catmull_rom); every line that names
+        # core/Radix2Fft.h together with a unit id names U28.
+        chain = os.path.join(ROOT, "src", "VP-V", "modules", "input", "source_analysis", "identity", "chain")
+        unit_id = re.compile(r"\bU\d+\b")
+        bad = []
+        seen = 0
+        for name in ("ChainChromaEstimator.h", "ChainResidualSpectrum.h", "InterlacedForensics.h", "NeuralSrWitness.h"):
+            with open(os.path.join(chain, name), "r", encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f, 1):
+                    ids = unit_id.findall(line)
+                    if "Radix2Fft.h" in line and ids:
+                        seen += 1
+                        if ids != ["U28"]:
+                            bad.append("%s:%d %s" % (name, i, line.strip()))
+        self.assertGreater(seen, 0, "the call sites name the unit")
+        self.assertEqual(bad, [])
 
     def test_default_run_exits_zero_even_with_duplicates(self):
         rc, out = _run(["--root", self.root])

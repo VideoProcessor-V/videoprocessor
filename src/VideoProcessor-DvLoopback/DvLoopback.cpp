@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // VideoProcessorDvLoopback (DV tunnel loopback, 2026-10-17): the hardware side
 // of the loop. Opt-in and separate from the normal suite (like
 // VideoProcessorOutputProbe).

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // First, before any Qt header: the core headers use "slots" as a name, which Qt defines as a macro.
 #include <VP-V/core/SlotRegistry.h>
 
@@ -1156,7 +1158,10 @@ namespace Vpv
 
 		QString DelaySummary(const Host& host, const Table& table, bool vpvOn)
 		{
-			const std::vector<double> rates = DelayBudget::StandardRates();
+			// CF-U1: no live renderer channel carries measured rates or the refresh to the Config (the status lines
+			// mirror the fallback heading only), so none are passed: the plan uses the labelled reference rates.
+			bool referenceRates = false;
+			const std::vector<double> rates = DelayBudget::LadderRates(std::vector<double>(), referenceRates);
 			const double recommended = DelayBudget::BudgetForFrames(table.recommendedFrames, rates);
 			QString text = QStringLiteral(
 				"<b>Total delay.</b> One value, the same at every frame rate, so your AVR's fixed audio delay always matches. "
@@ -1172,6 +1177,9 @@ namespace Vpv
 					"Shorter settings still work: the look-ahead features fall back to fewer frames.")
 					.arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs);
 			}
+			if (referenceRates)
+				text += QStringLiteral("<br>Planned at the reference rates (VP has not measured a source yet), on the "
+					"reference %1 Hz refresh.").arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
 			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
 			const QString delayRoot = Q(table.delaySection);
 			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();
@@ -1339,9 +1347,10 @@ namespace Vpv
 						"living room. Auto (Light Sensor): follow the room light sensor (with no reading the room is taken as dark and "
 						"Fallbacks engaged says so).\n\n");
 				if (k == "temporal_detail")
-					return QStringLiteral("Default off. Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration). "
+					return QStringLiteral("Default off. Temporal detail v2: read path wired (shadow); picture pass not connected yet. "
 						"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-						"Toggling this key today stores the setting in your profile but does not yet run in the live renderer or auto-enable the analysis lane. "
+						"Shadow and on demand the analysis lane and read the shared products and show their status; "
+						"the picture pass is not connected, so the picture never changes. "
 						"Original pathway forces off.\n\n");
 				if (k == "td_limit_kappa")
 					return QStringLiteral("Default 1.0 (strict). Sets the output-change limit multiplier kappa in [1.0, 3.0] when the codec transform is unknown "
@@ -2733,7 +2742,8 @@ namespace Vpv
 				lutStage->addItem(QStringLiteral("VP"), QStringLiteral("vp"));
 				lutStage->addItem(QStringLiteral("libplacebo"), QStringLiteral("libplacebo"));
 				lutStage->setToolTip(QStringLiteral("Key calibration_lut_stage ([vpv]). Auto uses VP's last colour step while "
-					"Dolby Vision trims or appearance run, else libplacebo. VP applies the LUT after Dynamic Drive, so LED "
+					"Dolby Vision trims or appearance run, or while Dynamic Drive measures (the LED sees target light, not LUT "
+					"codes), else libplacebo. VP applies the LUT after Dynamic Drive, so LED "
 					"measurement sees target light instead of projector codes (design R1)."));
 				lutStageCard.Form()->addRow(QStringLiteral("Calibration LUT runs in"), lutStage);
 				QObject::connect(lutStage, qOverload<int>(&QComboBox::currentIndexChanged), lutStage, [state, lutStage, vpvSec](int i)

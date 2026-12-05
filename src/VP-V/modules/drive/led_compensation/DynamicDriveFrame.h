@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // WP-15 (integration batch 1): the Dynamic Drive host adapter, render-thread side.
