@@ -366,19 +366,6 @@ HdrInferenceUpdate HdrInferenceTracker::OnPicture(
 	return update;
 }
 
-// HI-4: limited 10-bit code of a PQ luminance, from the ST 2084 inverse EOTF (no literal code).
-static double PqLimitedCode10(double nits, double ceilingNits)
-{
-	constexpr double m1 = 2610.0 / 16384.0;
-	constexpr double m2 = 2523.0 / 4096.0 * 128.0;
-	constexpr double c1 = 3424.0 / 4096.0;
-	constexpr double c2 = 2413.0 / 4096.0 * 32.0;
-	constexpr double c3 = 2392.0 / 4096.0 * 32.0;
-	const double y = std::pow(std::max(nits, 0.0) / ceilingNits, m1);
-	const double encoded = std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
-	return 64.0 + 876.0 * encoded;   // limited range: black 64, nominal white 940
-}
-
 HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows,
 	const HdrVetoThresholds& thresholds)
 {
@@ -442,15 +429,8 @@ HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows
 	const int p999 = active.CodeReaching(target);
 	if (p999 >= 0)
 		stats.p999 = static_cast<uint16_t>(p999);
-	const int p95 = active.CodeReaching(thresholds.diffuseWhitePercentile * stats.activeSamples);
-	if (p95 >= 0)
-		stats.diffuseWhite = static_cast<uint16_t>(p95);
-	// HI-4 second check: SDR evidence also needs a diffuse white at or above the midpoint of the two anchors.
-	const double pqDiffuse = PqLimitedCode10(thresholds.pqDiffuseWhiteNits, thresholds.pqCeilingNits);
-	const double diffuseMidpoint = 0.5 * (thresholds.sdrWhiteCode + pqDiffuse);
-	const bool highlightTest = stats.fractionAtHigh >= thresholds.highFraction ||
+	stats.sdrEvidence = stats.fractionAtHigh >= thresholds.highFraction ||
 		stats.p999 >= thresholds.p999Code;
-	stats.sdrEvidence = highlightTest && stats.diffuseWhite >= diffuseMidpoint;
 	return stats;
 }
 
