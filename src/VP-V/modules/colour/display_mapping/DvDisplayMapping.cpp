@@ -965,9 +965,9 @@ namespace DvDolbyStyle
 		return value == "dolby_style" ? Mode::DolbyStyle : Mode::Libplacebo;
 	}
 
-	std::string FallbackName(bool trimsOn)
+	std::string FallbackName(bool trimsOn, const std::string& libplaceboCurve)
 	{
-		return trimsOn ? "bt2390 + trims" : "bt2390";
+		return trimsOn ? libplaceboCurve + " + trims" : libplaceboCurve;
 	}
 
 	std::string StatusText(Mode requested, bool running, const std::string& libplaceboCurve, const std::string& fallbackReason,
@@ -976,7 +976,7 @@ namespace DvDolbyStyle
 		if (requested == Mode::DolbyStyle && running)
 			return std::string("DV tone mapping: Dolby-style (approx.)") + (l1Missing ? "; L1 missing -> mid-range fallback" : "");
 		if (requested == Mode::DolbyStyle)
-			return "DV tone mapping: " + FallbackName(trimsOn) + " (Dolby-style could not run: " + fallbackReason + ")";
+			return "DV tone mapping: " + FallbackName(trimsOn, libplaceboCurve) + " (Dolby-style could not run: " + fallbackReason + ")";
 		return "DV tone mapping: libplacebo (" + libplaceboCurve + ")";
 	}
 
@@ -1502,8 +1502,8 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	const pl_tone_map_function* toneFn = nullptr;
 	if (m_toneDolbyRunning)
 		toneFn = &DvDolbyStyle::Function();
-	else if (!dvToneFallback.empty())
-		toneFn = &pl_tone_map_bt2390;
+	// SCO-C-4: Dolby-style could not run: no substitute curve; the configured libplacebo curve stays in force
+	// (toneFn null restores it), and the fallback entry below names it.
 	m_toneSwitch.Apply(colorMapParams, toneFn);
 	pl_color_space display = target.color;
 	pl_color_space_infer(&display);
@@ -1565,7 +1565,7 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 		m_fidelitySwitches.l1CieY && dvL1Valid,
 		m_fidelitySwitches.l1Authority && m_toneDolbyRunning && !m_fidelityFrame.heldByTemporal);
 	if (!dvToneFallback.empty())
-		m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims));
+		m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims, f.libplaceboCurve));
 	else
 		m_release("DV tone mapping");
 	// Audit 7: libplacebo's input_avg / input_max for the curve come from L1 via hdr.avg_pq_y / max_pq_y.
