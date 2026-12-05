@@ -870,6 +870,7 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
     p10.sourceFrame = true;
     AddInput(p10, kP4SourceStats, 0);
     AddInput(p10, kP13SourceRing, 0);   // reads the unpacked source planes through the ring views (re-base P0: SA2)
+    AddInput(p10, kRebasedPlanes, 0);   // CF-D D2: a stage > 0 variant reads the re-based planes instead (owner fill, RebasedPlanes.h)
     // Per plane-component. Full: split rgba32f (16 B/px) + blocks rgba32f (16 B per block). Compact: split rg16f +
     // rg16 (8 B/px) + blocks rgba32f (N, e3, e1, e2: 16 B per block). Blocks are declared at the 16 px block edge (shift
     // 4): an upper bound at 8K, where the edge doubles.
@@ -886,6 +887,7 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
                          1, Tier::T1, content, Bit(kSettingsAnalysis));
     c.sourceFrame = true;
     AddInput(c, kP13SourceRing, 0);
+    AddInput(c, kRebasedPlanes, 0);     // CF-D D2: the stage > 0 chroma variant
     AddTerm(c, 1, compactChroma ? 16 : 32);   // Cb + Cr planes at half size: 2 x (8 | 16) B/px
     AddTerm(c, 5, 32);                  // block grids at 16 px of those planes: 2 x 16 B per block (both layouts)
     c.refRenderMs = 0.6f;
@@ -916,6 +918,7 @@ inline void AppendRegionProducts(std::vector<ProductDecl>& decls)
     AddInput(p11, kP10GrainSplit, 0);
     AddInput(p11, kP4SourceStats, 0);
     AddInput(p11, kP13SourceRing, 0);
+    AddInput(p11, kRebasedPlanes, 0);   // CF-D D2: the stage > 0 variant (and the RGB luma-equivalent tap reads the offered frame)
     AddTerm(p11, 4, 96);
     p11.missingInputForm = true;
     p11.refRenderMs = 0.35f;
@@ -1118,6 +1121,7 @@ inline void AppendBandMemoProduct(std::vector<ProductDecl>& decls)
                          Bit(kFull) | Bit(kContinuity), Bit(kSettingsAnalysis));
     p.sourceFrame = true;
     AddInput(p, kP1HalfLuma, 0);
+    AddInput(p, kRebasedPlanes, 0);   // CF-D D2: a stage > 0 key reads the re-based planes (owner fill, RebasedPlanes.h)
     AddTerm(p, 1, 4);   // per plane-component, half resolution, float32 (a full-resolution key reserves its own cells at Acquire)
     p.refRenderMs = 0.3f;
     PadReservedUntil(decls, kBandMemo);
