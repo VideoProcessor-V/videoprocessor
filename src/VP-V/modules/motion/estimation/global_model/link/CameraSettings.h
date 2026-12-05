@@ -15,6 +15,9 @@
 //   camera_ahead_fit             on | off                              the fit reads the AHEAD NVOF pair (IVectorEngine::FlowOf) and
 //                                                                      publishes P7 on time when it can (link/README.md "Ahead fit");
 //                                                                      a LINK key: not on the Camera model card yet (kCameraLinkKeys)
+//   camera_fit_water_exclude     on | off                              FIT keys (kCameraFitKeys; on the camera diagnostics card):
+//   camera_fit_dyn_texture       on | off                              CameraModel::Config waterBlockExclude, dynTexture, staticCamera.
+//   camera_fit_static_camera     on | off                              Default off; each is shown on the camera status line while on
 //
 // The switches and the consumers need camera_model = on: with it off they are inert, and the status says so. An invalid value
 // keeps the default and is listed in `problems` (shown under Fallbacks, never log-only). Keys of the section this parser does
@@ -84,6 +87,21 @@ namespace Vpv
 		// (that list is the card's).
 		static const char* const kCameraLinkKeys[] = { "camera_ahead_fit" };
 		constexpr size_t kCameraLinkKeyCount = sizeof(kCameraLinkKeys) / sizeof(kCameraLinkKeys[0]);
+		// Keys that switch fitter refinements (CameraModel::Config). Parsed and validated like the others, every one default OFF
+		// (the camera's acceptance decides). Not in kCameraKeys / KeyValues: the card lists them separately.
+		static const char* const kCameraFitKeys[] = { "camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };
+		constexpr size_t kCameraFitKeyCount = sizeof(kCameraFitKeys) / sizeof(kCameraFitKeys[0]);
+
+		// The fitter refinements (camera_fit_*), all default off = CameraModel::Config defaults.
+		struct FitSwitches
+		{
+			bool waterExclude = false, dynTexture = false, staticCamera = false;
+			bool Any() const { return waterExclude || dynTexture || staticCamera; }
+			bool operator==(const FitSwitches& o) const
+			{
+				return waterExclude == o.waterExclude && dynTexture == o.dynTexture && staticCamera == o.staticCamera;
+			}
+		};
 
 		enum class Verdict { NotMine, Valid, Invalid };
 
@@ -95,12 +113,13 @@ namespace Vpv
 			CameraModel::MeasurementSwitches meas;           // camera_meas_*  (`objects` has no key: it stays off)
 			UseSwitches use;                                 // camera_use_*
 			bool aheadFit = false;                           // camera_ahead_fit (link key)
+			FitSwitches fit;                                 // camera_fit_* (fit keys)
 			bool originalPathway = false;                    // [vpv] pipeline_original_pathway = on (set by the caller)
 			std::vector<std::string> problems;               // invalid values (kept at the default)
 			std::vector<std::string> unknownKeys;            // keys of [vpv.camera] this version does not know (kept in the file)
 
 			// True when any key is set on (before the Original pathway and the model switch are applied).
-			bool AnySet() const { return model || overlay != OverlayMode::Off || labelsGpu || meas.Any() || use.Any() || aheadFit; }
+			bool AnySet() const { return model || overlay != OverlayMode::Off || labelsGpu || meas.Any() || use.Any() || aheadFit || fit.Any(); }
 			// The camera model runs (or would, once a vector engine exists).
 			bool ModelWanted() const { return !originalPathway && model; }
 			// Something is set that the status must show (a set switch under a model that is off is shown as inert).
@@ -116,6 +135,8 @@ namespace Vpv
 			bool LabelsGpu() const { return ModelWanted() && labelsGpu; }
 			// The ahead fit runs only with the model (it changes how the fit is fed, nothing else).
 			bool AheadFit() const { return ModelWanted() && aheadFit; }
+			// The fitter refinements apply only with the model.
+			FitSwitches Fit() const { return ModelWanted() ? fit : FitSwitches(); }
 			// The same settings with every key forced off when the Original pathway is on (problems are dropped: nothing is shown).
 			CameraSettings Effective() const
 			{
@@ -152,6 +173,9 @@ namespace Vpv
 				if (key == "camera_use_dejudder") return &s.use.dejudder;
 				if (key == "camera_use_drive") return &s.use.drive;
 				if (key == "camera_ahead_fit") return &s.aheadFit;
+				if (key == "camera_fit_water_exclude") return &s.fit.waterExclude;
+				if (key == "camera_fit_dyn_texture") return &s.fit.dynTexture;
+				if (key == "camera_fit_static_camera") return &s.fit.staticCamera;
 				return nullptr;
 			}
 			inline const bool* BoolSlot(const CameraSettings& s, const std::string& key)
@@ -243,7 +267,7 @@ namespace Vpv
 
 		inline bool operator==(const CameraSettings& a, const CameraSettings& b)
 		{
-			return KeyValues(a) == KeyValues(b) && a.aheadFit == b.aheadFit;
+			return KeyValues(a) == KeyValues(b) && a.aheadFit == b.aheadFit && a.fit == b.fit;
 		}
 	}
 }
