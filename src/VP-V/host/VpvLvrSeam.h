@@ -178,6 +178,14 @@ struct VpvHostAccess
 	template<class HostImpl>
 	static void OnGpuReleased(HostImpl& h);
 
+	// CF-C LUT: ConfigureDisplayLutForTarget, right after Bill's target.lut resets. True = VP's calibration LUT stage
+	// takes the LUT this frame (target.lut stays empty; the caller returns). False on the Original pathway before
+	// anything is touched, and whenever libplacebo's target LUT applies.
+	static bool TakeDisplayLut(void* h, pl_frame& target);
+
+	template<class HostImpl>
+	static bool TakeDisplayLut(HostImpl& h, pl_frame& target);
+
 	static void OnQueueFlush(
 		LibplaceboVideoRenderer& r,
 		uint64_t generation,

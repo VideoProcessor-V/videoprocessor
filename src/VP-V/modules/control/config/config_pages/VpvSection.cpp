@@ -2717,7 +2717,8 @@ namespace Vpv
 				lutStage->addItem(QStringLiteral("VP"), QStringLiteral("vp"));
 				lutStage->addItem(QStringLiteral("libplacebo"), QStringLiteral("libplacebo"));
 				lutStage->setToolTip(QStringLiteral("Key calibration_lut_stage ([vpv]). Auto uses VP's last colour step while "
-					"Dolby Vision trims or appearance run, else libplacebo. VP applies the LUT after Dynamic Drive, so LED "
+					"Dolby Vision trims or appearance run, or while Dynamic Drive measures (the LED sees target light, not LUT "
+					"codes), else libplacebo. VP applies the LUT after Dynamic Drive, so LED "
 					"measurement sees target light instead of projector codes (design R1)."));
 				lutStageCard.Form()->addRow(QStringLiteral("Calibration LUT runs in"), lutStage);
 				QObject::connect(lutStage, qOverload<int>(&QComboBox::currentIndexChanged), lutStage, [state, lutStage, vpvSec](int i)

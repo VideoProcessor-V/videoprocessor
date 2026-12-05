@@ -35,6 +35,33 @@ namespace CalibrationLutHost
 		return facts.vpStageWanted && !facts.originalPathway && facts.slotRuns && !stageFailed;
 	}
 
+	// CF-C LUT (owner 2026-12-05): the facts the host hands TakeLut each frame. The VP stage is WANTED when the resolved
+	// stage is vp, or when the configured stage is auto: auto is then decided per frame by AutoKeepsVpStage (the colour
+	// segment's SetAutoNeed), so an auto profile with no step wanting the LUT stays on libplacebo's target LUT, as before.
+	inline StageFacts FrameStageFacts(const std::string& configuredStage, const std::string& resolvedStage,
+		bool originalPathway, bool slotRuns)
+	{
+		StageFacts facts;
+		facts.vpStageWanted = resolvedStage == "vp" || configuredStage == "auto";
+		facts.originalPathway = originalPathway;
+		facts.slotRuns = slotRuns;
+		return facts;
+	}
+
+	// The steps that make auto keep the VP stage for a frame: colour appearance acting, DV display mapping that must
+	// follow the LUT, or Dynamic Drive measuring (the LED sensor sees target light, not LUT codes).
+	inline bool AutoStepWants(bool appearanceActs, bool displayMappingWantsLutAfter, bool dynamicDriveMeasures)
+	{
+		return appearanceActs || displayMappingWantsLutAfter || dynamicDriveMeasures;
+	}
+
+	// Dynamic Drive measures this frame: the LED compensation block is present and its measurement runs. Never on the
+	// Original pathway.
+	inline bool DynamicDriveMeasures(bool ledBlock, bool ledMeasure, bool originalPathway)
+	{
+		return ledBlock && ledMeasure && !originalPathway;
+	}
+
 	// CF1-FIN SHOULD A: calibration_lut_stage auto resolves to vp in PostLoad when a step that must follow the LUT is
 	// CONFIGURED (ResolveStage / DisplayMappingStepsRun). Per frame it keeps the VP stage only while such a step WANTS to
 	// act on the picture: appearance on with a strength above 0, or a Dolby Vision picture with DM for VP's display

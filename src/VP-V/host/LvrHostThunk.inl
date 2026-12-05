@@ -386,6 +386,15 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 }
 
 // VPV-GATED
+template<class HostImpl>
+bool VpvHostAccess::TakeDisplayLut(HostImpl& h, pl_frame& target)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return false;
+	return TakeDisplayLut(static_cast<void*>(&h), target);
+}
+
+// VPV-GATED
 template<class VideoStatePtrT>
 bool VpvHostAccess::DecideIngress(LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const VideoStatePtrT& frameState)
 {
