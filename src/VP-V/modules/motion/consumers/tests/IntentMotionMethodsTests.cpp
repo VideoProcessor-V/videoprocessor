@@ -61,7 +61,6 @@ namespace VideoProcessorTest
 			allOff.intentMotion = false;
 			allOff.intentBlack = BlackIntentMode::Off;
 			allOff.intentDisplay = false;
-			allOff.ambientAdapt = false;
 			Vpv::IntentMotion::Configure(state, allOff, &contentObs, false);
 			Assert::IsFalse(state.intentInterpreter->MotionStatus().enabled, L"intent_motion off disables motion status");
 		}
