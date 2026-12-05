@@ -29,6 +29,7 @@ namespace CameraLink
 		m_sched.SetContextProvider(MakeContextProvider(engine, *m_core.Link(), m_hooks.p4, m_hooks.onRenderThread,
 			[this]() { return m_flowMayBeResident.load(std::memory_order_relaxed); }));
 		m_sched.SetSlipCheck([engine](uint64_t recordSeq, uint64_t pairSeq) { return engine->PairSpansSlip(recordSeq, pairSeq); });
+		m_sched.SetP7Source(m_hooks.p7);
 		Reconcile();
 	}
 
@@ -43,6 +44,7 @@ namespace CameraLink
 		m_job.Reset();
 		m_sched.SetContextProvider(nullptr);
 		m_sched.SetSlipCheck(nullptr);
+		m_sched.SetP7Source(nullptr);
 		m_hook.SetCountsSource(nullptr);
 		m_counts.reset();
 		m_bench.Close();

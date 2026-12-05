@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "GuidanceScheduler.h"
 
+#include "CameraRecordPool.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -172,6 +174,30 @@ namespace CameraLink
 		m_hold.Reset();
 		m_narrowIdleRemaining = 0;
 		RefreshSnapshot();
+	}
+
+	bool GuidanceScheduler::ReadP7Reason(uint64_t seq, CameraModel::Reason& reason) const
+	{
+		if (!m_p7Source)
+			return false;
+		const VpSkeleton::LaneLease lease = m_p7Source();
+		if (!lease.table || !lease.bytes)
+			return false;
+		VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);
+		if (!p7)
+			return false;
+		const VpSkeleton::ReadInfo a = p7->Read(seq, true);
+		if (a.kind != VpSkeleton::ReadInfo::Ring || a.index < 0)
+			return false;
+		const uint8_t* raw = lease.bytes->Ring(static_cast<size_t>(a.index));
+		CameraModel::CameraMotion rec;
+		if (!raw || !DecodeRecordPod(raw, lease.bytes->Bytes(), rec))
+			return false;
+		const VpSkeleton::ReadInfo b = p7->Read(seq, true);   // the ring may have been recycled while it was copied
+		if (b.kind != VpSkeleton::ReadInfo::Ring || b.index != a.index)
+			return false;
+		reason = rec.reason;
+		return true;
 	}
 
 	GuideResult GuidanceScheduler::Compute(uint64_t pairSeq, const std::shared_ptr<const CameraModel::CameraMotion>& rec, OnTimeMiss miss)
@@ -446,10 +472,9 @@ namespace CameraLink
 		if (g.matcherSkipped)
 		{
 			// The skip is confirmed when the pair's own fit also saw the cut / flash. No record yet: cannot judge (not a trip).
-			const std::shared_ptr<const CameraModel::CameraMotion> own = m_link.CausalRecord(pairSeq);
-			if (own)
+			CameraModel::Reason r = CameraModel::Reason::NoInput;
+			if (ReadP7Reason(pairSeq, r))
 			{
-				const CameraModel::Reason r = own->reason;
 				g.skipUnconfirmed = !(r == CameraModel::Reason::Cut || r == CameraModel::Reason::Flash ||
 					r == CameraModel::Reason::PostCutSeeded || r == CameraModel::Reason::FlashBridged || r == CameraModel::Reason::GenerationReset);
 			}

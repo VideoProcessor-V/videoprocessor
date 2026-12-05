@@ -23,7 +23,8 @@ namespace CameraLink
 {
 	constexpr size_t kRecordPodMaxBytes = 1024;          // the declared P7 size (core/Products.h p7.size.fixedBytes)
 	constexpr uint32_t kRecordPodMagicV1 = 0x43524431u;  // "CRD1" (legacy v1 payload; still decoded cleanly)
-	constexpr uint32_t kRecordPodMagic = 0x43524432u;    // "CRD2" (GEM-137: carries verdict/layer flags, finalRefineCells, dyn/water/static/two-layer signals)
+	constexpr uint32_t kRecordPodMagicV2 = 0x43524432u;  // "CRD2" (GEM-137: carries verdict/layer flags, finalRefineCells, dyn/water/static/two-layer signals; still decoded)
+	constexpr uint32_t kRecordPodMagic = 0x43524433u;    // "CRD3" (P-CAMERA-ACQUIRE: CRD2 + the block grid gridW, gridH of the fit, so P8 reads the P7 slot alone)
 
 	namespace detail
 	{
@@ -68,7 +69,7 @@ namespace CameraLink
 	}
 
 	// Encodes everything of the record except `blocks` and `objects` (the objects stay off in K1; their count is stored so
-	// a decode can tell). Writes CRD2 (v1 prefix at identical byte offsets + v2 tail). Returns the byte count, 0 when the
+	// a decode can tell). Writes CRD3 (v1 prefix at identical byte offsets + v2 tail + the block grid). Returns the byte count, 0 when the
 	// buffer is null or too small.
 	inline size_t EncodeRecordPod(const CameraModel::CameraMotion& m, uint8_t* out, size_t cap)
 	{
@@ -146,6 +147,9 @@ namespace CameraLink
 		const double absThrPx = (m.blocks && m.blocks->absThresholdPx > 0.0f)
 			? static_cast<double>(m.blocks->absThresholdPx) : m.absThresholdPx;
 		w.Put(absThrPx);
+		// CRD3 tail: the grid of `blocks` (0 x 0 when the record carries none), read by P8 (CameraLabelFill::LabelsFor) from the slot.
+		w.Put(int32_t(m.blocks ? m.blocks->gridW : 0));
+		w.Put(int32_t(m.blocks ? m.blocks->gridH : 0));
 		return w.ok ? w.n : 0;
 	}
 
@@ -154,7 +158,7 @@ namespace CameraLink
 	constexpr uint8_t kRecordPodLastModelType = uint8_t(CameraModel::ModelType::Homography);
 	constexpr uint8_t kRecordPodLastReason = uint8_t(CameraModel::Reason::Disabled);
 
-	// Decodes CRD2 or legacy CRD1 into `m` (blocks left null; CRD1 leaves v2 fields at CameraMotion defaults).
+	// Decodes CRD3, CRD2 or legacy CRD1 into `m` (blocks left null; CRD1 leaves v2 fields, CRD1/CRD2 leave blockGridW/H, at CameraMotion defaults).
 	// False on a null/short buffer, bad magic, or a ModelType / Reason byte outside its enum (the target is then untouched).
 	bool DecodeRecordPod(const uint8_t* in, size_t bytes, CameraModel::CameraMotion& m);
 
