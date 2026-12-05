@@ -9,7 +9,8 @@
 //   V3StepLoopEqualsCompute   Step(0..6) is bit-identical to Compute.
 //   V5ChunkedStatsEqualsUnit4 unit 5 (STATS per 16x16 chunk + REDUCE, refs/127 A1) against the unit-4 output: the FNV-1a 64 of the
 //                             product and blocks at every live block edge (8 / 16 / 32 / 64) pinned to the values the unit-4
-//                             kernel wrote on the WARP device; a hardware device logs only.
+//                             kernel wrote on the WARP device; a hardware device logs only. B 32 at its lane scale runs the
+//                             32x32 STATS (P-GRAIN-FASTPATH) and must hit the same unit-4 pins.
 // Every measured worst value is written to the test log. No assertion is loosened to fit a result (rule 28): a miss is reported
 // with its numbers.
 #include "pch.h"
@@ -20,6 +21,8 @@
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/repair/grain_split/tests/GrainSplitV3GpuShared.h>
 
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
@@ -170,7 +173,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 
 	// One run on the device: Splitter::Compute, or (stepLoop) the six Step calls with the same arguments.
 	Product Run(GpuDevice& dev, pl_tex tex, int B, double scale, Storage storage, bool stepLoop = false, uint32_t component = 0,
-		const GrainSplit::Params& params = GrainSplit::Params(), bool unit6SingleG1 = false)
+		const GrainSplit::Params& params = GrainSplit::Params(), bool unit6SingleG1 = false,
+		GrainSplit::Gpu::StatsVariant variant = GrainSplit::Gpu::StatsVariant::Auto)
 	{
 		Product r;
 		pl_gpu gpu = dev.Gpu();
@@ -178,6 +182,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		GrainSplit::Gpu::Options o;
 		o.storage = storage;
 		o.unit6SingleG1 = unit6SingleG1;
+		o.statsVariant = variant;   // P-GRAIN-FASTPATH: Auto = production; ChunkedOnly = the pre-fast-path STATS kernel
 		bool ok = true;
 		if (stepLoop)
 		{
@@ -206,25 +211,31 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	// P6-GRAIN-TESTS item 2 (FP M-13, TG #8): the STATS variant a private-texture Compute must take, from the gates of
 	// GrainSplitGpu.cpp step 2 (stated here as the expectation; the run's Splitter::LastStatsPath() is the observation).
 	// D3D11 compute shaders get at most 32768 B of groupshared memory (cs_5_0, on WARP and on hardware alike).
-	//   Unit-5 Whole32 ("grain level (32x32)"): B == 32, subBlocks == 4, ap32 = 32 + 2 r1 >= 46 and
-	//     4 (ap32^2 + 32 ap32 + 2 la32^2 + 1024) <= 32768 B, la32 = 19; r1 = GaussRadius(sigmaFine scale) = ceil(3 sigmaFine scale).
-	//     At the lane pairing B = 32 / scale 2 with sigmaFine 1: r1 = 6, ap32 = 44 < 46: Chunked (the fast path is dead there).
+	//   Unit-5 Whole32 ("grain level (32x32)"), P-GRAIN-FASTPATH: B == 32, subBlocks == 4, variant Auto and
+	//     4 (SY_N + 32 ap32 + 2 la32^2 + 1024) <= 32768 B with SY_N = max(ap32^2, 2048) (STATS32_BODY reuses s_y as two 1024-float
+	//     reduction arrays, indices 0..2047, so s_y is sized for both uses instead of gating on ap32 >= 46);
+	//     ap32 = 32 + 2 r1, la32 = 19, r1 = GaussRadius(sigmaFine scale) = ceil(3 sigmaFine scale).
+	//     At the lane pairing B = 32 / scale 2 with sigmaFine 1: r1 = 6, ap32 = 44, 4 (2048 + 1408 + 722 + 1024) = 20808 B: Whole32.
 	//     At scale 2.5: r1 = ceil(7.5) = 8, ap32 = 48, 4 (2304 + 1536 + 722 + 1024) = 22344 B: Whole32.
-	//   Unit-6 Unit6Whole32 ("grain level + G1V (32x32)"): B == 32, subBlocks == 4 and 4 max(32 ap32, 4096) + 8 la32^2 <= 32768
-	//     (no ap32 gate). Otherwise the chunked variant of the same unit.
-	inline GrainSplit::Gpu::StatsPath ExpectedStatsPath(int B, double scale, const GrainSplit::Params& p, bool unit6)
+	//     r1 = 16 (ap32 64): 31560 B fits; r1 = 17 (ap32 66): 32856 B > 32768: Chunked.
+	//   Unit-6 Unit6Whole32 ("grain level + G1V (32x32)"): B == 32, subBlocks == 4, variant Auto and
+	//     4 max(32 ap32, 4096) + 8 la32^2 <= 32768 (no ap32 gate). Otherwise the chunked variant of the same unit.
+	//   StatsVariant::ChunkedOnly (diagnostic / test) forces the chunked variant of either unit.
+	inline GrainSplit::Gpu::StatsPath ExpectedStatsPath(int B, double scale, const GrainSplit::Params& p, bool unit6,
+		GrainSplit::Gpu::StatsVariant variant = GrainSplit::Gpu::StatsVariant::Auto)
 	{
 		constexpr uint64_t kGroupShared = 32768u;
 		const uint64_t r1 = static_cast<uint64_t>(GrainSplit::Gpu::GaussRadius(p.sigmaFine * scale));
 		const uint64_t ap32 = 32u + 2u * r1, la32 = 32u / 2u + 3u;
-		const bool b32 = B == 32 && p.subBlocks == 4;
+		const bool b32 = B == 32 && p.subBlocks == 4 && variant == GrainSplit::Gpu::StatsVariant::Auto;
 		if (unit6)
 		{
 			const uint64_t sh = 4u * (std::max)(ap32 * 32u, uint64_t(4096u)) + 8u * la32 * la32;
 			return b32 && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Unit6Whole32 : GrainSplit::Gpu::StatsPath::Unit6Chunked;
 		}
-		const uint64_t sh = 4u * (ap32 * ap32 + ap32 * 32u + 2u * la32 * la32 + 1024u);
-		return b32 && ap32 >= 46u && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Whole32 : GrainSplit::Gpu::StatsPath::Chunked;
+		const uint64_t sy = (std::max)(ap32 * ap32, uint64_t(2048u));
+		const uint64_t sh = 4u * (sy + ap32 * 32u + 2u * la32 * la32 + 1024u);
+		return b32 && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Whole32 : GrainSplit::Gpu::StatsPath::Chunked;
 	}
 	inline int PathCode(GrainSplit::Gpu::StatsPath s) { return static_cast<int>(s); }
 
@@ -569,6 +580,41 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	}
 }
 
+// P-GRAIN-FASTPATH (tests): the helpers GrainSplitFastPathTimingTests.cpp reuses (GrainSplitV3GpuShared.h), thin wrappers so
+// the derived budget keeps one implementation.
+namespace GrainSplitV3GpuShared
+{
+	GrainSplit::Plane MakePlane(int w, int h, uint32_t seed) { return GrainSplitV3GpuTestsNs::MakePlane(w, h, seed); }
+	pl_tex UploadLuma(pl_gpu gpu, const GrainSplit::Plane& y) { return GrainSplitV3GpuTestsNs::UploadLuma(gpu, y); }
+	std::vector<float> DownloadRGBA(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
+	{
+		return GrainSplitV3GpuTestsNs::DownloadRGBA(gpu, dispatch, tex);
+	}
+
+	BoundCheck CheckAgainstCpuLaw(const GrainSplit::Plane& y, double scale, int B, const GrainSplit::Params& p, bool compact,
+		const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& blocks)
+	{
+		static_assert(kFixtureCodeUnit == GrainSplitV3GpuTestsNs::kCodeUnit, "one fixture code unit");
+		GrainSplitV3GpuTestsNs::Product g;
+		g.ok = true;
+		g.compact = compact;
+		g.w = y.w;
+		g.h = y.h;
+		g.a = a;
+		g.b = b;
+		g.blocks = blocks;
+		const GrainSplitV3GpuTestsNs::V3BoundResult r = GrainSplitV3GpuTestsNs::CheckV3Bound(y, scale, B, p, g);
+		BoundCheck c;
+		c.precondition = r.precondition;
+		c.preconditionMiss = r.preconditionMiss;
+		c.checked = r.checked;
+		c.violations = r.violations;
+		c.firstViolation = r.firstViolation;
+		c.worstRatio = r.worstRatio;
+		return c;
+	}
+}
+
 TEST_CLASS(GrainSplitV3GpuTests)
 {
 	using GpuDevice = GrainSplitV3GpuTestsNs::GpuDevice;
@@ -746,10 +792,17 @@ public:
 	//   Pin history: 0x41cef8707edf809d (v2) -> 0x8949becef0aab5c9 (v3) -> 0x7fe213d86466cc12 (v4 LEVEL/NLF/depth)
 	//   -> 0xf33e0215cda77a66 (v5 STATS/REDUCE) -> 0x25867c1fa10f515b (GS-155 NaN/+Inf guard) -> 0xc36376ebb10388d7 (19d10c929)
 	//   -> 0xf87972fcfd6ff22c (432818710 + 3ad95bc94) -> 0xb91bc301c48fd99f: pin source commit 1c55a58a3 (test re-pin, after
-	//   dc96a08ae 0xb91b and c53234157 0x13cb), pass text of production commit 09c12c40a (Wave P3 32x32 STATS / APPLY kernels; owner-approved 2026-12-03).
+	//   dc96a08ae 0xb91b and c53234157 0x13cb), pass text of production commit 09c12c40a (Wave P3 32x32 STATS / APPLY kernels; owner-approved 2026-12-03)
+	//   -> 0xcd4e101fb33022dc (P-GRAIN-FASTPATH): the 4c5091603 pass text with the single STATS32_HEADER line
+	//   "shared float s_y[AP * AP];" replaced by "shared float s_y[SY_N];" (s_y sized max(AP^2, 2048) by the host, so the Unit-5
+	//   32x32 STATS also runs at the lane pairing B 32 / scale 2). Computed offline: a script reads the raw strings
+	//   R"GLSL(...)GLSL" of GrainSplitGpu.cpp at 4c5091603 by name, FNV-1a 64 over the 18 constants in FullShaderFingerprint()'s
+	//   order with '\r' skipped; on the unchanged text it reproduces 0xb91bc301c48fd99f (the script's control), then the one
+	//   line is replaced in STATS32_HEADER only (STATS_HEADER keeps its own s_y[AP * AP]).
 	//   Backing check (this test): the GPU product of the pinned text against GrainSplit::Compute (the untouched CPU law, doubles)
 	//   at the derived FP32 budget of CheckV3Bound, Full and Compact, block edges 16 / 17 / 32 at their lane scale and B = 32 at
-	//   scale 2.5 (the Unit-5 32x32 STATS predicate ap32 = 32 + 2 r1 >= 46 holds only for r1 >= 7, i.e. sigmaFine x scale > 2).
+	//   scale 2.5. With the s_y sizing, B = 32 runs the Unit-5 32x32 STATS at scale 2 (the lane pairing, r1 = 6) and at scale 2.5
+	//   (r1 = 8) alike (ExpectedStatsPath; asserted per run below).
 	//   Negative controls: the same kernel run with kappa x 1.05 and with sigmaFine x 1.05 must violate the same budget.
 	// A re-pin needs this check green in the same change. The duplicate pins in GrainNodeTests, WaveP3GpuParityTests and
 	// LaneGpuGrainKernelWarpTests had no in-test check and were removed in favour of this one.
@@ -759,7 +812,7 @@ public:
 	TEST_METHOD(V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound)
 	{
 		using namespace GrainSplitV3GpuTestsNs;
-		constexpr uint64_t kPinned = 0xb91bc301c48fd99full;
+		constexpr uint64_t kPinned = 0xcd4e101fb33022dcull;
 		Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint (see the pin history above)");
 
 		GpuDevice dev;
@@ -784,6 +837,8 @@ public:
 				const Product p = Run(dev, tex, cs.B, cs.scale, storage);
 				Assert::IsTrue(p.ok, Wide(p.error).c_str());
 				Assert::IsTrue(!p.a.empty() && !p.blocks.empty() && (storage == Storage::Full || !p.b.empty()), L"downloaded");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.scale, nominal, false)), PathCode(p.statsPath),
+					(tag + L": STATS path of the checked pass text").c_str());
 				const V3BoundResult r = CheckV3Bound(y, cs.scale, cs.B, nominal, p);
 				Logger::WriteMessage(head);
 				LogF("  checked %.0f values, violations %.0f, worst |gpu - centre| / half-width %.4f", static_cast<double>(r.checked),
@@ -818,12 +873,13 @@ public:
 	// (e) unit 5 against unit 4 (condition a): the chunked STATS + REDUCE leave every live block edge
 	// bit-identical. The pins are the FNV-1a 64 of (product, blocks) the unit-4 kernel (one workgroup per block) wrote for
 	// these planes on the WARP device, recorded at r2/job1-base f61d18823 with this test before the restructure.
-	// P6-GRAIN-TESTS item 2 (FP M-13): the claim is WARP-only and covers the CHUNKED STATS path only. Every pinned case runs
-	// Chunked, asserted per run through Splitter::LastStatsPath(): B 8 / 16 / 64 are not 32, and B 32 at its lane scale 2 has
-	// r1 = 6, ap32 = 44 < 46, so the Unit-5 32x32 STATS fast path is never taken at the lane pairing (asserted, so the dead fast
-	// path stays visible). The 32x32 path (Whole32) is exercised by an extra case, 257x143 B 32 at scale 2.5 (r1 = 8, ap32 = 48,
-	// 22344 B of groupshared memory <= 32768; ExpectedStatsPath), asserted Whole32 and checked against the CPU law at the derived
-	// FP32 budget (CheckV3Bound): there is no unit-4 pin for it. Hardware: see V5V6HardwareParityWithinDerivedFp32Bound.
+	// P6-GRAIN-TESTS item 2 (FP M-13): the claim is WARP-only. P-GRAIN-FASTPATH: it now covers BOTH Unit-5 STATS variants, the
+	// variant of every pinned case asserted per run through Splitter::LastStatsPath() against ExpectedStatsPath: B 8 / 16 / 64
+	// run Chunked (not 32), and the B 32 cases at their lane scale 2 (3840x2160 and 257x143; r1 = 6, ap32 = 44, s_y sized
+	// max(44^2, 2048), 20808 B of groupshared memory) run the 32x32 STATS (Whole32). The unit-4 pins are UNCHANGED: Whole32
+	// hitting them is the 0-ULP WARP proof that the fast path is picture-identical to unit 4 (its claimed summation order).
+	// An extra case, 257x143 B 32 at scale 2.5 (r1 = 8, ap32 = 48, 22344 B), is asserted Whole32 and checked against the CPU law
+	// at the derived FP32 budget (CheckV3Bound): there is no unit-4 pin for it. Hardware: see V5V6HardwareParityWithinDerivedFp32Bound.
 	TEST_METHOD(V5ChunkedStatsEqualsUnit4)
 	{
 		using namespace GrainSplitV3GpuTestsNs;
@@ -845,6 +901,8 @@ public:
 			return h;
 		};
 		bool all = true;
+		const GrainSplit::Params nominalLaw;
+		int whole32Runs = 0;
 		for (const Case& cs : cases)
 		{
 			const Plane y = MakePlane(cs.w, cs.h, 401u + static_cast<uint32_t>(cs.B));
@@ -855,8 +913,9 @@ public:
 				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
 				const Product p = Run(dev, tex, cs.B, cs.B / 16.0, storage, false);
 				Assert::IsTrue(p.ok, Wide(p.error).c_str());
-				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(p.statsPath),
-					L"every pinned unit-4 case (incl. B 32 at the lane scale 2: ap32 = 44 < 46) must have run the chunked STATS path");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.B / 16.0, nominalLaw, false)), PathCode(p.statsPath),
+					L"every pinned unit-4 case runs the STATS variant its gate selects (B 32 at the lane scale 2: Whole32)");
+				whole32Runs += p.statsPath == GrainSplit::Gpu::StatsPath::Whole32 ? 1 : 0;
 				const uint64_t h = fnv(fnv(fnv(14695981039346656037ull, p.a), p.b), p.blocks);
 				const uint64_t pin = st == 0 ? cs.full : cs.compact;
 				if (warp)
@@ -883,6 +942,8 @@ public:
 			pl_tex_destroy(gpu, &tex);
 		}
 		Assert::IsTrue(all, L"unit 5 output is bit-identical to the unit-4 output at every live block edge");
+		// The pinned set really exercised the 32x32 STATS: the two B 32 cases (3840x2160, 257x143) in both layouts.
+		Assert::AreEqual(4, whole32Runs, L"the unit-4 pins covered the 32x32 STATS at the lane pairing (2 cases x 2 layouts)");
 
 		// The 32x32 STATS fast path, on a geometry that provably satisfies its gate (derivation above).
 		{
@@ -906,11 +967,12 @@ public:
 					static_cast<double>(r.checked), static_cast<double>(r.violations));
 				Assert::IsTrue(r.precondition, Wide("fixture precondition: " + r.preconditionMiss).c_str());
 				Assert::AreEqual(static_cast<size_t>(0), r.violations, Wide("32x32 STATS vs CPU law: " + r.firstViolation).c_str());
-				// Negative control: the lane pairing (scale 2) runs Chunked, so the path query distinguishes the two.
-				const Product lane = Run(dev, tex, B, 2.0, storage, false);
-				Assert::IsTrue(lane.ok, Wide(lane.error).c_str());
-				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(lane.statsPath),
-					L"negative control: B 32 at the lane scale 2 runs Chunked, not Whole32");
+				// Negative control: the same case forced to the chunked STATS (StatsVariant::ChunkedOnly) runs Chunked, so the path
+				// query distinguishes the two (P-GRAIN-FASTPATH: the lane scale 2 is no longer a Chunked case).
+				const Product forced = Run(dev, tex, B, scale, storage, false, 0, nominal, false, GrainSplit::Gpu::StatsVariant::ChunkedOnly);
+				Assert::IsTrue(forced.ok, Wide(forced.error).c_str());
+				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(forced.statsPath),
+					L"negative control: B 32 at scale 2.5 forced ChunkedOnly runs Chunked, not Whole32");
 			}
 			pl_tex_destroy(gpu, &tex);
 		}
@@ -927,6 +989,10 @@ public:
 	//     stands in for it (the WARP pins of V5ChunkedStatsEqualsUnit4 stay the unit-4 reference);
 	//   - Unit-6 is held to the same budget, so |Unit-6 - Unit-5| <= the width of that interval per value (both lie in it): the
 	//     derived FP32-contraction bound of the Unit-6 vs Unit-5 comparison. The bit-differing value count is logged.
+	//   - P-GRAIN-FASTPATH: the lane pairing at 4K (3840x2160, B 32, scale 2) runs the Unit-5 32x32 STATS (Whole32). Wherever
+	//     Unit-5 runs Whole32, the same plane is also run forced to the chunked STATS (StatsVariant::ChunkedOnly, the pre-fast-path
+	//     kernel) and held to the same budget, so |Whole32 - Chunked| <= the interval width per value; the bit-differing count
+	//     between the two is logged.
 	// Negative control: the hardware Unit-6 run with kappa x 1.05 must violate the budget.
 	BEGIN_TEST_METHOD_ATTRIBUTE(V5V6HardwareParityWithinDerivedFp32Bound)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
@@ -939,7 +1005,8 @@ public:
 		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo hardware test device");
 		pl_gpu gpu = dev.Gpu();
 		struct Case { int w, h, B; double scale; };
-		const Case cases[] = { { 257, 143, 16, 1.0 }, { 137, 91, 17, 17.0 / 16.0 }, { 257, 143, 32, 2.0 }, { 257, 143, 32, 2.5 } };
+		const Case cases[] = { { 257, 143, 16, 1.0 }, { 137, 91, 17, 17.0 / 16.0 }, { 257, 143, 32, 2.0 }, { 257, 143, 32, 2.5 },
+			{ 3840, 2160, 32, 2.0 } };
 		const GrainSplit::Params nominal;
 		for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
 		{
@@ -976,6 +1043,23 @@ public:
 				Assert::AreEqual(static_cast<size_t>(0), r5.violations, (tag + L": Unit-5 vs CPU law; first: " + Wide(r5.firstViolation)).c_str());
 				Assert::AreEqual(static_cast<size_t>(0), r6.violations, (tag + L": Unit-6 vs CPU law; first: " + Wide(r6.firstViolation)).c_str());
 
+				if (u5.statsPath == GrainSplit::Gpu::StatsPath::Whole32)
+				{
+					const Product u5c = Run(dev, tex, cs.B, cs.scale, storage, false, 0, nominal, false, GrainSplit::Gpu::StatsVariant::ChunkedOnly);
+					Assert::IsTrue(u5c.ok, Wide(u5c.error).c_str());
+					Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(u5c.statsPath), (tag + L": ChunkedOnly STATS path").c_str());
+					const V3BoundResult rc = CheckV3Bound(y, cs.scale, cs.B, nominal, u5c);
+					size_t wcDiff = 0;
+					for (size_t i = 0; i < u5.a.size() && i < u5c.a.size(); ++i) wcDiff += std::memcmp(&u5.a[i], &u5c.a[i], sizeof(float)) != 0 ? 1u : 0u;
+					for (size_t i = 0; i < u5.b.size() && i < u5c.b.size(); ++i) wcDiff += std::memcmp(&u5.b[i], &u5c.b[i], sizeof(float)) != 0 ? 1u : 0u;
+					for (size_t i = 0; i < u5.blocks.size() && i < u5c.blocks.size(); ++i)
+						wcDiff += std::memcmp(&u5.blocks[i], &u5c.blocks[i], sizeof(float)) != 0 ? 1u : 0u;
+					LogF("  Unit-5 ChunkedOnly violations %.0f of %.0f, Whole32 vs Chunked bit-differing values %.0f",
+						static_cast<double>(rc.violations), static_cast<double>(rc.checked), static_cast<double>(wcDiff));
+					Assert::IsTrue(rc.precondition, (tag + L": fixture precondition (ChunkedOnly): " + Wide(rc.preconditionMiss)).c_str());
+					Assert::AreEqual(static_cast<size_t>(0), rc.violations, (tag + L": ChunkedOnly vs CPU law; first: " + Wide(rc.firstViolation)).c_str());
+				}
+
 				GrainSplit::Params badKappa = nominal;
 				badKappa.kappa *= 1.05;
 				const Product bad = Run(dev, tex, cs.B, cs.scale, storage, false, 0, badKappa, true);
@@ -985,6 +1069,287 @@ public:
 			}
 			pl_tex_destroy(gpu, &tex);
 		}
+	}
+
+	// P-GRAIN-FASTPATH proof 1: the lane pairing takes the Unit-5 32x32 STATS. The Splitter is driven exactly as the lane kernel
+	// drives it (LaneGpuGrainKernel.cpp GrainSplitKernel::Step): Step(0..StepCount()-1) on an R16 plane, component 0, the kernel's
+	// code unit, B = RegionEvidence::BlockSizeFor(h), scale B / 16, GrainSplit::DefaultParams() with the kernel's sourceBits, no
+	// arena, the outputs supplied as targets in the kernel's own layout (GrainSplitKernel::Layout), Full and Compact. At 2160 lines
+	// that is B 32 / scale 2 (asserted first, derived from the lane law, so the case IS the lane pairing): r1 = 6, ap32 = 44,
+	// 20808 B of groupshared memory (ExpectedStatsPath). Before the fix the `ap32 >= 46` gate sent every 4K lane frame to the
+	// chunked STATS: Splitter::LastStatsPath() == Chunked there.
+	// Negative controls: the same 4K run with Options::statsVariant = ChunkedOnly reports Chunked; 1920x1080 (B 16) reports Chunked.
+	BEGIN_TEST_METHOD_ATTRIBUTE(LanePairingTakesWhole32Stats)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(LanePairingTakesWhole32Stats)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		using GrainSplit::Gpu::StatsPath;
+		using GrainSplit::Gpu::StatsVariant;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		Assert::IsTrue(VpLaneProducts::GrainSplitKernel::CodeUnit() == kCodeUnit, L"the fixture upload uses the lane kernel's code unit");
+
+		// One lane-form run (all steps) on `tex`; returns the STATS variant the Splitter reports.
+		auto laneRun = [&](pl_tex tex, int w, int h, Storage requested, StatsVariant variant) -> StatsPath {
+			const int B = RegionEvidence::BlockSizeFor(h);
+			const double scale = double(B) / 16.0;
+			GrainSplit::Params law = GrainSplit::DefaultParams();
+			law.sourceBits = VpLaneProducts::GrainSplitKernel::SourceBits();
+			const VpLaneProducts::GrainSplitKernel kernel(requested);
+			const VpSkeleton::Dims dims{ uint32_t(w), uint32_t(h) };
+			const VpSkeleton::ProductTexLayout layout = kernel.Layout(dims);
+			VpSkeleton::PlTexBackend backend(gpu);
+			std::vector<pl_tex> outs;
+			for (size_t i = 0; i < layout.terms.size(); ++i)
+				outs.push_back(backend.Create(layout.ShapeOf(i, dims)));
+			const bool compact = kernel.Granted() == Storage::Compact;
+			Assert::AreEqual(compact ? size_t(3) : size_t(2), outs.size(), L"the kernel's output terms");
+			for (pl_tex t : outs)
+				Assert::IsNotNull(t, L"lane output texture");
+			GrainSplit::Gpu::Options o;
+			o.storage = kernel.Granted();
+			o.arena = nullptr;
+			o.seq = 1;
+			o.statsVariant = variant;
+			o.targets.split = outs[0];
+			if (compact)
+			{
+				o.targets.splitB = outs[1];
+				o.targets.blocks = outs[2];
+			}
+			else
+				o.targets.blocks = outs[1];
+			GrainSplit::Gpu::Splitter sp;
+			bool ok = true;
+			for (uint32_t s = 0; s < GrainSplit::Gpu::Splitter::StepCount() && ok; ++s)
+				ok = sp.Step(gpu, dev.dispatch, tex, 0, VpLaneProducts::GrainSplitKernel::CodeUnit(), scale, B, law, o, s);
+			Assert::IsTrue(ok, Wide("lane-form step loop: " + sp.LastError()).c_str());
+			const StatsPath path = sp.LastStatsPath();
+			sp.Release(gpu);
+			for (pl_tex& t : outs)
+				backend.Destroy(t);
+			return path;
+		};
+
+		// The 4K lane pairing, derived from the lane law (not typed).
+		const int w4 = 3840, h4 = 2160;
+		const int B4 = RegionEvidence::BlockSizeFor(h4);
+		const double scale4 = double(B4) / 16.0;
+		GrainSplit::Params law = GrainSplit::DefaultParams();
+		law.sourceBits = VpLaneProducts::GrainSplitKernel::SourceBits();
+		Assert::AreEqual(32, B4, L"the lane law gives B 32 at 2160 lines");
+		Assert::IsTrue(scale4 == 2.0, L"the lane law gives scale B / 16 = 2 at 2160 lines");
+		Assert::AreEqual(4, law.subBlocks, L"the lane law has 4 x 4 sub-blocks");
+		Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(ExpectedStatsPath(B4, scale4, law, false)),
+			L"the gate derivation: the lane pairing fits the 32x32 STATS (20808 B <= 32768 B)");
+
+		pl_tex tex4 = UploadLuma(gpu, MakePlane(w4, h4, 1701u));
+		Assert::IsNotNull(tex4, L"4K upload");
+		for (Storage storage : { Storage::Full, Storage::Compact })
+		{
+			const std::wstring name = storage == Storage::Full ? L"Full" : L"Compact";
+			const StatsPath fast = laneRun(tex4, w4, h4, storage, StatsVariant::Auto);
+			LogF("lane pairing 3840x2160 B 32 scale 2 layout %.0f (0 Full, 1 Compact): STATS path %.0f (2 = Whole32)",
+				storage == Storage::Full ? 0.0 : 1.0, static_cast<double>(PathCode(fast)));
+			Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(fast), (name + L": the 4K lane pairing runs the 32x32 STATS").c_str());
+			const StatsPath forced = laneRun(tex4, w4, h4, storage, StatsVariant::ChunkedOnly);
+			Assert::AreEqual(PathCode(StatsPath::Chunked), PathCode(forced),
+				(name + L": negative control: StatsVariant::ChunkedOnly reports the chunked STATS").c_str());
+		}
+		pl_tex_destroy(gpu, &tex4);
+
+		// Negative control: 1080 lines, B 16 (not 32): the chunked STATS.
+		const int w2 = 1920, h2 = 1080;
+		Assert::AreEqual(16, RegionEvidence::BlockSizeFor(h2), L"the lane law gives B 16 at 1080 lines");
+		pl_tex tex2 = UploadLuma(gpu, MakePlane(w2, h2, 1702u));
+		Assert::IsNotNull(tex2, L"1080p upload");
+		for (Storage storage : { Storage::Full, Storage::Compact })
+			Assert::AreEqual(PathCode(StatsPath::Chunked), PathCode(laneRun(tex2, w2, h2, storage, StatsVariant::Auto)),
+				L"negative control: 1920x1080 (B 16) runs the chunked STATS");
+		pl_tex_destroy(gpu, &tex2);
+	}
+
+	// P-GRAIN-FASTPATH proof 2 (WARP): at the lane pairing (B 32, scale 2) the 32x32 STATS (Auto -> Whole32) and the forced
+	// chunked STATS (StatsVariant::ChunkedOnly, the pre-fast-path kernel) give a 0-ULP equal product (split A / B and blocks), at
+	// 3840x2160 and 257x143, Full and Compact; both lie within the derived FP32 budget of CheckV3Bound against GrainSplit::Compute
+	// (MakeV3Budget: per-operation (k + 2) u M terms, order- and FMA-independent; not refitted here). The unit-4 WARP pins of
+	// V5ChunkedStatsEqualsUnit4 are the independent 0-ULP reference for the same Whole32 runs.
+	// Negative controls: the Whole32 product with kappa x 1.05 violates CheckV3Bound and is not bit-equal to the chunked product
+	// (the comparator can fail).
+	BEGIN_TEST_METHOD_ATTRIBUTE(LaneWhole32EqualsForcedChunked)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(LaneWhole32EqualsForcedChunked)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		using GrainSplit::Gpu::StatsPath;
+		using GrainSplit::Gpu::StatsVariant;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int B = RegionEvidence::BlockSizeFor(2160);
+		const double scale = double(B) / 16.0;
+		Assert::AreEqual(32, B, L"the lane pairing: B 32 (lane law at 2160 lines)");
+		const GrainSplit::Params nominal;
+		const int sizes[2][2] = { { 3840, 2160 }, { 257, 143 } };
+		for (int si = 0; si < 2; ++si)
+		{
+			const int w = sizes[si][0], h = sizes[si][1];
+			const Plane y = MakePlane(w, h, 1711u + static_cast<uint32_t>(si));
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				char head[160];
+				std::snprintf(head, sizeof head, "Whole32 vs forced chunked %s %dx%d B %d scale %.2f", GrainSplit::Token(storage), w, h, B, scale);
+				const std::wstring tag = Wide(head);
+				const Product fast = Run(dev, tex, B, scale, storage, false, 0, nominal, false, StatsVariant::Auto);
+				const Product chunked = Run(dev, tex, B, scale, storage, false, 0, nominal, false, StatsVariant::ChunkedOnly);
+				Assert::IsTrue(fast.ok && chunked.ok, Wide(fast.error + chunked.error).c_str());
+				Assert::IsTrue(!fast.a.empty() && !fast.blocks.empty() && (storage == Storage::Full || !fast.b.empty()), L"downloaded");
+				Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(fast.statsPath), (tag + L": Auto runs the 32x32 STATS").c_str());
+				Assert::AreEqual(PathCode(StatsPath::Chunked), PathCode(chunked.statsPath), (tag + L": ChunkedOnly runs the chunked STATS").c_str());
+				const bool same = SameBits(fast.a, chunked.a) && SameBits(fast.b, chunked.b) && SameBits(fast.blocks, chunked.blocks);
+				const V3BoundResult rf = CheckV3Bound(y, scale, B, nominal, fast);
+				const V3BoundResult rc = CheckV3Bound(y, scale, B, nominal, chunked);
+				Logger::WriteMessage(head);
+				LogF("  0-ULP equal %.0f (1 = yes); Whole32 violations %.0f of %.0f, chunked violations %.0f of %.0f", same ? 1.0 : 0.0,
+					static_cast<double>(rf.violations), static_cast<double>(rf.checked), static_cast<double>(rc.violations), static_cast<double>(rc.checked));
+				Assert::IsTrue(same, (tag + L": the 32x32 STATS product is 0-ULP equal to the chunked STATS product").c_str());
+				Assert::IsTrue(rf.precondition && rc.precondition,
+					(tag + L": fixture precondition: " + Wide(rf.preconditionMiss + rc.preconditionMiss)).c_str());
+				Assert::IsTrue(rf.checked > 0u && rc.checked > 0u, (tag + L": nothing checked").c_str());
+				Assert::AreEqual(static_cast<size_t>(0), rf.violations, (tag + L": Whole32 vs CPU law; first: " + Wide(rf.firstViolation)).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), rc.violations, (tag + L": chunked vs CPU law; first: " + Wide(rc.firstViolation)).c_str());
+
+				GrainSplit::Params badKappa = nominal;
+				badKappa.kappa *= 1.05;
+				const Product bad = Run(dev, tex, B, scale, storage, false, 0, badKappa, false, StatsVariant::Auto);
+				Assert::IsTrue(bad.ok, Wide(bad.error).c_str());
+				Assert::AreEqual(PathCode(StatsPath::Whole32), PathCode(bad.statsPath), (tag + L": negative control runs the 32x32 STATS").c_str());
+				const V3BoundResult rb = CheckV3Bound(y, scale, B, nominal, bad);
+				Assert::IsTrue(rb.precondition && rb.violations > 0u, (tag + L": negative control kappa x 1.05 must violate the budget").c_str());
+				const bool badSame = SameBits(bad.a, chunked.a) && SameBits(bad.b, chunked.b) && SameBits(bad.blocks, chunked.blocks);
+				Assert::IsFalse(badSame, (tag + L": negative control: the comparator rejects a different product").c_str());
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// P-GRAIN-FASTPATH (no silent fallback, rule 16): a requested Options::unit6SingleG1 that Splitter::Begin refuses is visible.
+	// Splitter::Unit6Note() says why ("arena path", "caller intermediates supplied", ...) and Unit6Decision() is the
+	// FallbackCatalog entry "grain split unit6", engaged with the reason "Unit-6 single-G1 refused, using Unit-5: " + note
+	// (GrainSplit::Gpu::Unit6Fallback). The note is cleared at every Begin and by Release. The R32F-format and shared-memory
+	// declines cannot be provoked on WARP (it has r32f and 32768 B); their text is pinned through Unit6Fallback only.
+	// Negative controls: the private path with unit6SingleG1 = true is granted on WARP (Unit6ScratchBytes() > 0) and released;
+	// unit6SingleG1 = false (private or arena) is released with an empty note; Release() empties the note.
+	BEGIN_TEST_METHOD_ATTRIBUTE(Unit6DeclineIsVisible)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Unit6DeclineIsVisible)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		const std::string kId = "grain split unit6";
+		const std::string kPrefix = "Unit-6 single-G1 refused, using Unit-5: ";
+
+		// The free function (pure contract).
+		{
+			const FallbackCatalog::Decision released = GrainSplit::Gpu::Unit6Fallback(std::string());
+			Assert::IsTrue(released.id == kId && !released.engaged, L"Unit6Fallback(\"\"): released, id \"grain split unit6\"");
+			const FallbackCatalog::Decision engaged = GrainSplit::Gpu::Unit6Fallback("no r32f format");
+			Assert::IsTrue(engaged.id == kId && engaged.engaged, L"Unit6Fallback(why): engaged, id \"grain split unit6\"");
+			Assert::IsTrue(engaged.reason == kPrefix + "no r32f format", Wide("Unit6Fallback reason: " + engaged.reason).c_str());
+		}
+
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int w = 137, h = 91, B = 32;
+		const double scale = B / 16.0;
+		const GrainSplit::Params params;
+		pl_tex tex = UploadLuma(gpu, MakePlane(w, h, 1721u));
+		Assert::IsNotNull(tex, L"upload");
+
+		GrainSplit::Gpu::Splitter sp;
+		auto expectReleased = [&](const wchar_t* what) {
+			const FallbackCatalog::Decision d = sp.Unit6Decision();
+			Assert::IsTrue(sp.Unit6Note().empty(), (std::wstring(what) + L": Unit6Note() empty, got " + Wide(sp.Unit6Note())).c_str());
+			Assert::IsTrue(d.id == kId && !d.engaged, (std::wstring(what) + L": Unit6Decision() released").c_str());
+		};
+		auto expectDeclined = [&](const std::string& why, const wchar_t* what) {
+			const FallbackCatalog::Decision d = sp.Unit6Decision();
+			const std::wstring noteMsg = std::wstring(what) + L": Unit6Note() == \"" + Wide(why) + L"\", got \"" + Wide(sp.Unit6Note()) + L"\"";
+			Assert::IsTrue(sp.Unit6Note() == why, noteMsg.c_str());
+			Assert::IsTrue(d.id == kId && d.engaged, (std::wstring(what) + L": Unit6Decision() engaged").c_str());
+			Assert::IsTrue(d.reason.compare(0, kPrefix.size(), kPrefix) == 0 && d.reason == kPrefix + why,
+				(std::wstring(what) + L": reason " + Wide(d.reason)).c_str());
+			Assert::AreEqual(static_cast<size_t>(0), sp.Unit6ScratchBytes(), (std::wstring(what) + L": the declined run holds no Unit-6 scratch").c_str());
+		};
+		expectReleased(L"fresh Splitter");
+
+		GrainSplit::Gpu::Options priv6;
+		priv6.storage = Storage::Full;
+		priv6.unit6SingleG1 = true;
+		GrainSplit::Gpu::Options priv5 = priv6;
+		priv5.unit6SingleG1 = false;
+
+		// (1) Arena path: refused. Then the same Splitter on the private path: the note is cleared at Begin and Unit-6 is granted.
+		{
+			VpSkeleton::PlTexBackend backend(gpu);
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+				GrainSplit::Gpu::Splitter::ArenaRequests(gpu, w, h, B, Storage::Full), VpSkeleton::Tier::T2)), L"arena Reserve");
+			arena.BeginFrame();
+			GrainSplit::Gpu::Options arena6 = priv6;
+			arena6.arena = &arena;
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, arena6), Wide(sp.LastError()).c_str());
+			expectDeclined("arena path", L"arena path, unit6SingleG1");
+
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, priv6), Wide(sp.LastError()).c_str());
+			Assert::IsTrue(sp.Unit6ScratchBytes() > 0u, L"negative control: the private path grants Unit-6 on WARP");
+			expectReleased(L"private path after an arena decline (cleared at Begin)");
+
+			// Negative control: an arena run that did not request Unit-6 is not a decline.
+			arena.BeginFrame();
+			GrainSplit::Gpu::Options arena5 = priv5;
+			arena5.arena = &arena;
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, arena5), Wide(sp.LastError()).c_str());
+			expectReleased(L"arena path without unit6SingleG1");
+			sp.Release(gpu);
+		}
+
+		// (2) Caller-supplied intermediates: refused; Release() empties the note.
+		{
+			const GrainSplit::Gpu::ContextShapes shapes = GrainSplit::Gpu::ContextShapesOf(w, h, B, params);
+			Assert::IsTrue(shapes.Valid(), L"valid scratch shapes");
+			VpSkeleton::PlTexBackend backend(gpu);
+			GrainSplit::Gpu::Scratch scratch;
+			scratch.tmp = backend.Create(shapes.tmp);
+			scratch.low = backend.Create(shapes.low);
+			scratch.part = backend.Create(shapes.part);
+			scratch.quiet = backend.Create(shapes.quiet);
+			scratch.level = backend.Create(shapes.level);
+			Assert::IsTrue(scratch.All(), L"caller intermediates allocated");
+			GrainSplit::Gpu::Options caller6 = priv6;
+			caller6.scratch = scratch;
+			Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, caller6), Wide(sp.LastError()).c_str());
+			expectDeclined("caller intermediates supplied", L"caller intermediates, unit6SingleG1");
+			sp.Release(gpu);
+			expectReleased(L"after Release()");
+			for (pl_tex* t : { &scratch.tmp, &scratch.low, &scratch.part, &scratch.quiet, &scratch.level })
+				backend.Destroy(*t);
+		}
+
+		// (3) Private path, Unit-6 not requested: released.
+		Assert::IsTrue(sp.Compute(gpu, dev.dispatch, tex, 0, kCodeUnit, scale, B, params, priv5), Wide(sp.LastError()).c_str());
+		Assert::AreEqual(static_cast<size_t>(0), sp.Unit6ScratchBytes(), L"Unit-5 run holds no Unit-6 scratch");
+		expectReleased(L"private path without unit6SingleG1");
+		sp.Release(gpu);
+		pl_tex_destroy(gpu, &tex);
 	}
 
 	// S2-H7: Splitter::Release(nullptr) (detached/lost GPU) must null all 9 private texture handles AND reset the active
