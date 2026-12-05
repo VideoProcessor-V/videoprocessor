@@ -579,22 +579,31 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 				out[i] = FromRel(m, outLin[i]);
 		}
 
-		// Probe points of the grid domain: the 5^3 lattice (all 8 corners, every face centre), the 33 neutral-axis nodes,
-		// and the odd eighths along the three primary and three secondary edges (where chroma, hence the surround, acts most).
-		const std::vector<std::array<double, 3>>& ProbePoints()
+		// RA2-L2 probe sampling contract (177 points across the [0, 1]^3 encoded LUT domain):
+		//   1. 5^3 = 125 coarse lattice points ({0, 0.25, 0.5, 0.75, 1}^3): covers all 8 corners,
+		//      every face centre, edge midpoints, and interior quarter nodes.
+		//   2. 28 neutral-axis nodes (i/32 for i in 0..32 with i % 8 != 0): combined with the 5
+		//      quarter nodes on the diagonal, covers all 33 neutral-axis LUT nodes (achromatic J).
+		//   3. 24 odd-eighth primary and secondary edge points (e/8 for e in {1, 3, 5, 7} along
+		//      R, G, B, Y, M, C edges): captures peak chroma where CAM16 surround (c, Nc, F) and
+		//      gamut bisection act most strongly.
+		// Total: 125 + 28 + 24 = 177 == BakedProbes::kCount.
+		const std::array<std::array<double, 3>, BakedProbes::kCount>& ProbePoints()
 		{
-			static const std::vector<std::array<double, 3>> pts = [] {
-				std::vector<std::array<double, 3>> v;
+			static_assert(BakedProbes::kCount == 177u, "177-point CAM16 probe lattice invariant");
+			static const std::array<std::array<double, 3>, BakedProbes::kCount> pts = [] {
+				std::array<std::array<double, 3>, BakedProbes::kCount> v{};
+				size_t idx = 0;
 				for (int r = 0; r <= 4; ++r)
 					for (int g = 0; g <= 4; ++g)
 						for (int b = 0; b <= 4; ++b)
-							v.push_back({ r / 4.0, g / 4.0, b / 4.0 });
+							v[idx++] = { { r / 4.0, g / 4.0, b / 4.0 } };
 				for (int i = 0; i < kLutSize; ++i)
 					if (i % 8 != 0)
-						v.push_back({ i / 32.0, i / 32.0, i / 32.0 });
+						v[idx++] = { { i / 32.0, i / 32.0, i / 32.0 } };
 				for (int e = 1; e <= 7; e += 2)
 					for (int c = 1; c <= 6; ++c)
-						v.push_back({ (c & 1) ? e / 8.0 : 0.0, (c & 2) ? e / 8.0 : 0.0, (c & 4) ? e / 8.0 : 0.0 });
+						v[idx++] = { { (c & 1) ? e / 8.0 : 0.0, (c & 2) ? e / 8.0 : 0.0, (c & 4) ? e / 8.0 : 0.0 } };
 				return v;
 			}();
 			return pts;
@@ -657,6 +666,8 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		}
 	}
 
+	constexpr size_t BakedProbes::kCount;
+
 	bool KeyEqual(const Key& a, const Key& b)
 	{
 		if (a.valid != b.valid || a.deviceEpoch != b.deviceEpoch)
@@ -674,16 +685,15 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		return 0.25 / static_cast<double>(1u << outputBits);
 	}
 
-	// Derivation (P6-CAM16). The baked LUT is L(x; p) = ap_eval_core(x) for the baked key p; the lookup of the next frame
-	// would be L(x; q). Per pixel the shader's own result differs by at most max_x |L(x;q) - L(x;p)| (the lookup is the same
-	// interpolation of both). A Lipschitz bound per slewed parameter would need one derivative per parameter; the
-	// difference itself is cheaper and exact, so it is evaluated directly: ProbePoints() (corners, face centres, the neutral
-	// axis, the primary/secondary edges) through the CPU transcription of ap_eval_core for BOTH keys, in double. The
-	// comparison is always against the BAKED key (never frame to frame), so slew error cannot accumulate: the first frame
-	// whose predicted difference passes 1/4 output code re-bakes. 1/4 code is below the 0.25 code interior tolerance the
-	// certification pass already grants the tetrahedral interpolation, and is derived from the target depth.
-	// A parameter outside IsSlewed() has no predictor here and re-bakes bit-exactly, as before this change.
-	RebakeDecision Decide(const Key& baked, const Key& next, bool atCut, int outputBits)
+	// Derivation (P6-CAM16 / RA2-L1 / RA2-L2). The baked LUT is L(x; p) = ap_eval_core(x) for the baked key p; the lookup
+	// of the next frame would be L(x; q). Per pixel the shader's own result differs by at most max_x |L(x;q) - L(x;p)|.
+	// Rather than estimating per-parameter Lipschitz bounds, the difference is evaluated directly over the 177-point
+	// ProbePoints() lattice (5^3 coarse grid + 33 neutral-axis nodes + 24 odd-eighth primary/secondary edge points) in
+	// double precision. The comparison is always against the BAKED key (never frame to frame), so slew error cannot
+	// accumulate: the first frame whose predicted difference passes KeepBound(outputBits) = 1 / (4 * 2^outputBits) re-bakes.
+	// DecideCached caches the baked key's 177 probe outputs so kept slewed frames run EvalCore ONLY for `next` (halving
+	// render-thread CPU cost with bit-identical results). A non-slewed parameter change always re-bakes bit-exactly.
+	RebakeDecision DecideCached(const Key& baked, const Key& next, bool atCut, int outputBits, BakedProbes& cache)
 	{
 		if (!baked.valid || !next.valid || baked.deviceEpoch != next.deviceEpoch)
 			return RebakeDecision::Rebake;
@@ -701,23 +711,41 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		const double bound = KeepBound(outputBits);
 		if (atCut || !(bound > 0.0))
 			return RebakeDecision::Rebake;
-		const Model mb = DecodeModel(baked);
+		const auto& pts = ProbePoints();
+		if (!cache.valid || !KeyEqual(cache.key, baked))
+		{
+			const Model mb = DecodeModel(baked);
+			for (size_t i = 0; i < BakedProbes::kCount; ++i)
+				EvalCore(mb, pts[i].data(), cache.values[i].data());
+			cache.key = baked;
+			cache.valid = true;
+			++cache.fills;
+		}
+		else
+		{
+			++cache.hits;
+		}
 		const Model mn = DecodeModel(next);
 		double worst = 0.0;
-		for (const auto& p : ProbePoints())
+		for (size_t i = 0; i < BakedProbes::kCount; ++i)
 		{
-			double ob[3], on[3];
-			EvalCore(mb, p.data(), ob);
-			EvalCore(mn, p.data(), on);
+			double on[3];
+			EvalCore(mn, pts[i].data(), on);
 			for (int c = 0; c < 3; ++c)
 			{
-				const double d = std::fabs(ob[c] - on[c]);
+				const double d = std::fabs(cache.values[i][static_cast<size_t>(c)] - on[c]);
 				if (!std::isfinite(d))
 					return RebakeDecision::Rebake;
 				worst = (std::max)(worst, d);
 			}
 		}
 		return worst > bound ? RebakeDecision::Rebake : RebakeDecision::Keep;
+	}
+
+	RebakeDecision Decide(const Key& baked, const Key& next, bool atCut, int outputBits)
+	{
+		BakedProbes local;
+		return DecideCached(baked, next, atCut, outputBits, local);
 	}
 
 	Key KeyFromParameters(const AppearanceStage::ParameterList& params, uint64_t deviceEpoch)
@@ -802,6 +830,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		if (!gpu)
 		{
 			m_hasKey = false;
+			m_bakedProbes.Reset();
 			RecordFallback("CAM16 3D LUT skipped: no GPU device");
 			return nullptr;
 		}
@@ -813,6 +842,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		if (!key.valid)
 		{
 			m_hasKey = false;
+			m_bakedProbes.Reset();
 			RecordFallback("CAM16 3D LUT skipped: incomplete uniform parameters");
 			return nullptr;
 		}
@@ -821,7 +851,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			if (KeyEqual(key, m_key))
 				return m_lut;
 			// A baked parameter slewed: keep the baked key (and its LUT) while the predicted change stays within budget.
-			if (Decide(m_key, key, atCut, outputBits) == RebakeDecision::Keep)
+			if (DecideCached(m_key, key, atCut, outputBits, m_bakedProbes) == RebakeDecision::Keep)
 			{
 				++m_keeps;
 				return m_lut;
@@ -834,6 +864,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			if (!m_dispatch)
 			{
 				m_hasKey = false;
+				m_bakedProbes.Reset();
 				RecordFallback("CAM16 3D LUT fallback: pl_dispatch_create failed");
 				return nullptr;
 			}
@@ -841,6 +872,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		if (!EnsureLut3dTexture(gpu, m_bake) || !EnsureLut3dTexture(gpu, m_lut))
 		{
 			m_hasKey = false;
+			m_bakedProbes.Reset();
 			RecordFallback("CAM16 3D LUT fallback: rgba32f 3D storage texture unavailable");
 			return nullptr;
 		}
@@ -873,6 +905,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		if (!DispatchBakePass(m_dispatch, "VideoProcessor CAM16 3D LUT bake", kPass1Header, kBakePass1Body, &d1, 1, vars, nvars))
 		{
 			m_hasKey = false;
+			m_bakedProbes.Reset();
 			RecordFallback("CAM16 3D LUT fallback: bake pass 1 failed");
 			return nullptr;
 		}
@@ -891,6 +924,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		if (!DispatchBakePass(m_dispatch, "VideoProcessor CAM16 3D LUT certify", kPass2Header, kBakePass2Body, d2, 2, vars, nvars))
 		{
 			m_hasKey = false;
+			m_bakedProbes.Reset();
 			RecordFallback("CAM16 3D LUT fallback: certification pass 2 failed");
 			return nullptr;
 		}
@@ -903,6 +937,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 
 		m_key = key;
 		m_hasKey = true;
+		m_bakedProbes.Reset();
 		++m_rebuilds;
 		m_bakedAt = Clock::now();
 		m_bakeTimes.push_back(m_bakedAt);
@@ -959,6 +994,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		m_lut = nullptr;
 		m_gpu = nullptr;
 		m_hasKey = false;
+		m_bakedProbes.Reset();
 		++m_deviceEpoch;
 	}
 
@@ -966,6 +1002,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 	uint64_t Cache::DeviceEpoch() const { return m_deviceEpoch; }
 	unsigned long long Cache::Rebuilds() const { return m_rebuilds; }
 	unsigned long long Cache::Keeps() const { return m_keeps; }
+	unsigned long long Cache::BakedProbeFills() const { return m_bakedProbes.fills; }
+	unsigned long long Cache::BakedProbeHits() const { return m_bakedProbes.hits; }
+	bool Cache::HasBakedProbes() const { return m_bakedProbes.valid; }
 
 	double Cache::RebakesPerSecond() const
 	{

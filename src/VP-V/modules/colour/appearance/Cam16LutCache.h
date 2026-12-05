@@ -8,6 +8,7 @@
 #include <libplacebo/gpu.h>
 #include <libplacebo/renderer.h>
 
+#include <array>
 #include <cstddef>
 #include <chrono>
 #include <cstdint>
@@ -33,11 +34,35 @@ namespace Cam16LutCache
 	// is unknown (outputBits outside 1..24), which means "cannot derive": every baked change re-bakes.
 	double KeepBound(int outputBits);
 
+	// RA2-L1 / RA2-L2: cached CPU-reference ap_eval_core outputs for one baked key across the
+	// 177-point probe lattice of the 33^3 LUT domain:
+	//   - 5^3 = 125 coarse lattice nodes (all 8 corners, face centres, and interior quarter grid),
+	//   - 28 non-quarter neutral-axis nodes (all 33 diagonal nodes minus the 5 already in 5^3),
+	//   - 24 odd-eighth primary and secondary edge nodes (e in {1,3,5,7}/8 along the 6 edges).
+	// Reused by DecideCached across slewed frames so EvalCore runs ONLY for `next` (halving
+	// render-thread CPU work while staying bit-identical to Decide).
+	struct BakedProbes
+	{
+		static constexpr size_t kCount = 5u * 5u * 5u + static_cast<size_t>(kLutSize - 5) + 4u * 6u;
+		Key key;
+		std::array<std::array<double, 3>, kCount> values{};
+		bool valid = false;
+		unsigned long long fills = 0;
+		unsigned long long hits = 0;
+
+		void Reset()
+		{
+			valid = false;
+			key = Key();
+		}
+	};
+
 	// Whether a new key may reuse the LUT baked for `baked`. Rebake: a baked parameter outside the slewed set changed
 	// (settings, preset, device), a cut landed with any baked change, the depth is unknown, or the CPU-reference LUT of `next`
 	// differs from that of `baked` by more than KeepBound(outputBits). Keep otherwise (including no baked change at all).
 	// The derivation is documented at the definition.
 	RebakeDecision Decide(const Key& baked, const Key& next, bool atCut, int outputBits);
+	RebakeDecision DecideCached(const Key& baked, const Key& next, bool atCut, int outputBits, BakedProbes& cache);
 	bool SetTextureSupported();
 	// Exact fallback reason shown when libplacebo lacks pl_mpv_user_shader_set_texture (shared by BindToHook and the host).
 	extern const char* const kSetTextureUnavailableReason;
@@ -76,6 +101,9 @@ namespace Cam16LutCache
 		double RebakesPerSecond() const;
 		double BakedKeyAgeSeconds() const;
 		unsigned long long Keeps() const;
+		unsigned long long BakedProbeFills() const;
+		unsigned long long BakedProbeHits() const;
+		bool HasBakedProbes() const;
 		// " [3D LUT: 0.4 rebakes/s, baked key 12 s old]" for the appearance status line; empty before the first bake.
 		std::string StatusSuffix() const;
 
@@ -87,6 +115,7 @@ namespace Cam16LutCache
 		pl_tex m_lut = nullptr;
 		Key m_key;
 		bool m_hasKey = false;
+		BakedProbes m_bakedProbes;
 		uint64_t m_deviceEpoch = 1;
 		unsigned long long m_rebuilds = 0;
 		unsigned long long m_lutFallbackCount = 0;

@@ -16,6 +16,16 @@ CAM16 Stevens/Hunt appearance matching from reference to dim-screen conditions (
 
 Note (owner 2026-11-12, CF-C AMBIENT): `ambient_adapt` and `ambient_adapt_strength` are retired (accepted, they do nothing; a saved `ambient_adapt = on` raises one visible notice and Config rewrites it to `off`). The one room light sensor filter feeds this stage and the LED shadow cap (`intent_black = led_protect`); the render target black is always `sdr_black_nits`.
 
+### 3D LUT cache & 177-probe re-bake contract (`Cam16LutCache`)
+
+- `Cam16LutCache::Cache` bakes a 33^3 FP32 (`rgba32f`) tetrahedral 3D LUT for the baked uniforms (`KeyFromParameters` ignores the four per-pixel uniforms `apx_strength`, `apx_veil`, `apx_screen_nits`, and `apx_knee`).
+- When a room-slewed baked parameter changes between frames (no cut, valid `outputBits`), `Decide` / `DecideCached` compares `next` against the `baked` key directly in double precision across a fixed **177-point probe lattice** (`BakedProbes::kCount = 177`):
+  - **125** coarse `5^3` lattice nodes (`{0, 0.25, 0.5, 0.75, 1}^3`: all 8 corners, face centres, edge midpoints, interior quarters),
+  - **28** non-quarter neutral-axis nodes (`i/32` for `i = 0..32, i % 8 != 0`, completing all 33 diagonal nodes of the 33^3 LUT),
+  - **24** odd-eighth primary and secondary edge points (`e/8` for `e in {1, 3, 5, 7}` along the 6 RGB/YMC edges, where CAM16 surround and gamut bisection act most).
+- The LUT is kept while the worst channel deviation across all 177 probes stays within `KeepBound(outputBits) = 1 / (4 * 2^outputBits)` (1/4 output code) against the baked key (so slew error never accumulates). Cuts, non-slewed setting changes, unknown `outputBits`, or device epoch changes always re-bake immediately.
+- `Cache` stores the baked key's 177 probe outputs in `BakedProbes` (invalidated on every new bake, failure, or `Release()`) so `DecideCached` runs `EvalCore` only for `next` on kept slewed frames, halving per-frame render-thread CPU cost with bit-identical decisions.
+
 ## Settings
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
