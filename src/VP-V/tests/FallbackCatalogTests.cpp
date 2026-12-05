@@ -14,6 +14,8 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 #include <VideoFrameEncoding.h>   // PKG-INA2 B1: the source range override row names the RGB encoding
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -26,6 +28,31 @@ namespace FallbackCatalogTest
 	namespace
 	{
 		bool Has(const Decision& d, const char* text) { return d.reason.find(text) != std::string::npos; }
+
+		// The decimal digits of `text`, in order (SW-FALLBACK item 1: the count is the only number in the reason).
+		std::string Digits(const std::string& text)
+		{
+			std::string digits;
+			for (const char c : text)
+				if (std::isdigit(static_cast<unsigned char>(c)))
+					digits += c;
+			return digits;
+		}
+
+		bool Listed(const char* id)
+		{
+			const std::vector<std::string> ids = AllIds();
+			return std::find(ids.begin(), ids.end(), std::string(id)) != ids.end();
+		}
+
+		// A catalog id is complete when AllIds() lists it and it has its own plain sentence (not the generic default).
+		void AssertListedWithSentence(const char* id)
+		{
+			const std::string name(id);
+			const std::wstring w(name.begin(), name.end());
+			Assert::IsTrue(Listed(id), (L"AllIds() lists " + w).c_str());
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence(name)).empty(), (L"plain sentence for " + w).c_str());
+		}
 	}
 
 	TEST_CLASS(FallbackCatalogTests)
@@ -304,7 +331,9 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(std::string("geometry"), GeometrySafeFit(true).id);
 			Assert::AreEqual(std::string("subtitle detection"), SubtitleDetection(SubtitleLoss::CueDropped).id);
 			Assert::AreEqual(std::string("SDR tone shape"), SdrToneShape(true, false, "shader did not load").id);
-			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 1, false).id);
+			// SW-FALLBACK item 3 (CB-A-6): a GPU failure of the adaptive downscale has its own id (was "output scaling").
+			Assert::AreEqual(std::string("output scaling: GPU failure"), OutputScaling(true, 1, false).id);
+			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 0, true).id, L"SSimDownscaler missing keeps the id");
 			Assert::AreEqual(std::string("early upload"), EarlyUpload(true, false, "device").id);
 			Assert::IsFalse(CalibrationLutDropped(false, "e").engaged);
 			Assert::IsFalse(SubtitleDetection(SubtitleLoss::None).engaged);
@@ -715,6 +744,118 @@ namespace FallbackCatalogTest
 			// The plain sentence (spec, FallbackPlainText).
 			Assert::AreEqual(std::string("Your source range setting is not applied on the processor conversion path; the format's own range is used"),
 				std::string(FallbackPlainText::Sentence(id)), L"plain sentence");
+		}
+
+		// SW-FALLBACK item 1 (CB-A-4; D:\codex\vp-handover\p3-audit\swc-fallback-spec.md CONTRACT): a failed de-judder pair
+		// GPU unpack was counted (DvGpuUnpackSession m_dejudderFailures) and logged, never shown. Contract factory:
+		//   LookAheadFailures FallbackCatalog::DejudderPairUnpackFailures()
+		//     = LookAheadFailures("de-judder pair unpack", "de-judder pair unpack failed: frames shown without the GPU pair")
+		// with the failure count N in the engaged reason. RED on e25669215 by compile: the factory does not exist.
+		TEST_METHOD(DejudderPairUnpackFailuresAreVisibleWithTheirCountThenRelease)
+		{
+			const char* const id = "de-judder pair unpack";
+			LookAheadFailures pair = DejudderPairUnpackFailures();
+			const Decision clean = pair.Note(false);
+			Assert::AreEqual(std::string(id), clean.id, L"stable id while clean");
+			Assert::IsFalse(clean.engaged, L"good pairs alone never engage");
+			// Derivation of the count bar: the contract's `without` text and the `what` texts below carry no digit, so the
+			// digits of the reason are exactly the decimal failure count noted so far.
+			Decision failed;
+			for (int i = 0; i < 3; ++i)
+				failed = pair.Note(true);
+			Assert::IsTrue(failed.engaged, L"a failed pair engages");
+			Assert::AreEqual(std::string(id), failed.id);
+			Assert::IsTrue(Has(failed, "de-judder pair unpack failed: frames shown without the GPU pair"), L"says what runs instead");
+			Assert::AreEqual(std::string("3"), Digits(failed.reason), L"the reason carries the count of three failures");
+			failed = pair.Note(true, "device removed");
+			Assert::AreEqual(std::string("4"), Digits(failed.reason), L"the count follows the failures");
+			Assert::IsTrue(Has(failed, "device removed"), L"the unpacker's error is shown");
+			// Release: held through releaseAfterGood - 1 good pairs, released on the releaseAfterGood-th.
+			const unsigned releaseAfterGood = 3;
+			for (unsigned i = 0; i + 1 < releaseAfterGood; ++i)
+				Assert::IsTrue(pair.Note(false, std::string(), releaseAfterGood).engaged, L"held while good pairs accumulate");
+			const Decision released = pair.Note(false, std::string(), releaseAfterGood);
+			Assert::IsFalse(released.engaged, L"released after releaseAfterGood good pairs");
+			Assert::AreEqual(std::string(id), released.id, L"released under the same id");
+			// Through the registry: the heading carries the entry with its count, then shows none.
+			FallbackStatus::Registry registry;
+			LookAheadFailures shown = DejudderPairUnpackFailures();
+			Assert::IsTrue(Sync(registry, shown.Note(true)));
+			Assert::IsTrue(Sync(registry, shown.Note(true)));
+			const std::string heading = registry.Heading();
+			Assert::IsTrue(heading.find(id) != std::string::npos, L"listed in the heading");
+			Assert::AreEqual(std::string("2"), Digits(heading), L"the heading carries the count of two failures");
+			Assert::IsTrue(Sync(registry, shown.Note(false, std::string(), 1)));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+			AssertListedWithSentence(id);
+		}
+
+		// SW-FALLBACK item 3 (CB-A-6): about eight downgrades shared the id "output scaling" and the one-time notice is per id,
+		// so after a missing-input notice a GPU failure was never announced. Contract ids: "output scaling: GPU failure" for
+		// the GPU failures, "output scaling: missing input" for per-frame missing inputs (no vectors, no cut verdict, no grain
+		// level), "output scaling" for the rest. RED on e25669215: both builders return "output scaling"; the second Take is
+		// empty.
+		TEST_METHOD(OutputScalingGpuFailureAfterAMissingInputGetsItsOwnNotice)
+		{
+			const Decision noVectors = OutputScalingUpscale(true, false, std::string(), true, "no motion map");
+			Assert::IsTrue(noVectors.engaged);
+			Assert::AreEqual(std::string("output scaling: missing input"), noVectors.id, L"no vectors is a missing input");
+			const Decision upGpu = OutputScalingUpscale(true, true, "ScalerPass failed", false, std::string());
+			Assert::IsTrue(upGpu.engaged);
+			Assert::AreEqual(std::string("output scaling: GPU failure"), upGpu.id, L"adaptive upscale failed on the GPU");
+			const Decision downGpu = OutputScaling(true, 1, false);
+			Assert::IsTrue(downGpu.engaged);
+			Assert::AreEqual(std::string("output scaling: GPU failure"), downGpu.id, L"adaptive downscale failed on the GPU");
+
+			FallbackStatus::Registry registry;
+			FallbackStatus::Notices notices;
+			Assert::IsTrue(Sync(registry, noVectors));
+			const std::vector<std::string> first = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(1), first.size(), L"the missing input is announced");
+			Assert::AreEqual(noVectors.id, first[0]);
+			Assert::IsTrue(Sync(registry, upGpu));
+			const std::vector<std::string> second = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(1), second.size(), L"the GPU failure that follows is announced too");
+			Assert::AreEqual(std::string("output scaling: GPU failure"), second[0]);
+			// Negative control: another missing-input cause is the same downgrade, so no further notice.
+			Assert::IsTrue(Sync(registry, OutputScalingUpscale(true, false, std::string(), true, "NLS active")));
+			Assert::AreEqual(size_t(0), notices.Take(registry.Heading()).size(), L"one notice per id");
+			// Negative control: the rest keep "output scaling" (SSimDownscaler missing is a shader-list choice).
+			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 0, true).id);
+			Assert::IsFalse(OutputScalingUpscale(false, true, "x", true, "y").engaged, L"not requested: released");
+			AssertListedWithSentence("output scaling: GPU failure");
+			AssertListedWithSentence("output scaling: missing input");
+			AssertListedWithSentence("output scaling");
+		}
+
+		// SW-FALLBACK item 5 (CB-B-8): the re-base forced to factor 1 while smooth motion or deinterlacing runs reached only
+		// DebugLog (EntrancePlanner.inl). Contract builder:
+		//   Decision FallbackCatalog::RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause)
+		// id "re-base factor"; the engaged reason names the cause. RED on e25669215 by compile: no builder.
+		TEST_METHOD(RebaseForcedToOneIsVisibleAndNamesTheCause)
+		{
+			const char* const id = "re-base factor";
+			const Decision smooth = RebaseForcedToOne(true, true, "smooth motion");
+			Assert::IsTrue(smooth.engaged, L"wanted and forced: engaged");
+			Assert::AreEqual(std::string(id), smooth.id);
+			Assert::IsTrue(Has(smooth, "smooth motion"), L"names the cause");
+			const Decision deinterlace = RebaseForcedToOne(true, true, "deinterlace");
+			Assert::IsTrue(deinterlace.engaged);
+			Assert::AreEqual(std::string(id), deinterlace.id);
+			Assert::IsTrue(Has(deinterlace, "deinterlace"), L"names its own cause");
+			Assert::IsFalse(Has(deinterlace, "smooth motion"), L"the cause is the argument, not fixed words");
+			// Negative controls: not forced, or no re-base wanted, is no downgrade.
+			const Decision notForced = RebaseForcedToOne(true, false, "smooth motion");
+			Assert::IsFalse(notForced.engaged, L"not forced: released");
+			Assert::AreEqual(std::string(id), notForced.id, L"released under the same id");
+			Assert::IsFalse(RebaseForcedToOne(false, true, "smooth motion").engaged, L"not wanted: released");
+			Assert::IsFalse(RebaseForcedToOne(false, false, std::string()).engaged);
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, smooth));
+			Assert::IsFalse(Sync(registry, RebaseForcedToOne(true, true, "smooth motion")), L"steady state: no heading change");
+			Assert::IsTrue(Sync(registry, notForced));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+			AssertListedWithSentence(id);
 		}
 	};
 }

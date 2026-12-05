@@ -264,7 +264,8 @@ namespace VideoProcessorTest
 			x.Run(f, hooks);
 			const FallbackCatalog::Decision dNoGrain = x.stage.Fallback();
 			Assert::IsTrue(dNoGrain.engaged);
-			Assert::AreEqual(std::string("output scaling"), dNoGrain.id);
+			// SW-FALLBACK item 3 (CB-A-6): a per-frame missing input has its own id (was "output scaling").
+			Assert::AreEqual(std::string("output scaling: missing input"), dNoGrain.id);
 			Assert::IsTrue(dNoGrain.reason.find("no grain level") != std::string::npos);
 		}
 
@@ -280,10 +281,80 @@ namespace VideoProcessorTest
 			Assert::IsFalse(x.stage.Fallback().engaged);
 			x.stage.NoteFailures(1, 100000);
 			Assert::IsTrue(x.stage.Fallback().engaged);
+			// SW-FALLBACK item 3 (CB-A-6): the held GPU failure is listed under its own id (was "output scaling").
+			Assert::AreEqual(std::string("output scaling: GPU failure"), x.stage.Fallback().id);
 			x.stage.NoteFailures(0, 100000 + AdaptiveDownscaleStage::Stage::kFailureHoldMs - 1);
 			Assert::IsTrue(x.stage.Fallback().engaged);
 			x.stage.NoteFailures(0, 100000 + AdaptiveDownscaleStage::Stage::kFailureHoldMs);
 			Assert::IsFalse(x.stage.Fallback().engaged);
+		}
+
+		// SW-FALLBACK item 3 (CB-A-6; swc-fallback-spec.md CONTRACT): the upscale form's one decision per frame
+		// (UpscaleScalingFallback, pure) keeps a GPU failure apart from the per-frame missing inputs, so each gets its own
+		// one-time notice. Missing inputs: no vectors (the stage's discontinuity verdict or the module's own floor), no cut
+		// verdict, no grain level. RED on e25669215: every branch returns "output scaling".
+		TEST_METHOD(UpscaleScalingFallbackSeparatesGpuFailureFromMissingInput)
+		{
+			AdaptiveDownscaleStage::UpscaleFallbackInputs gpu;
+			gpu.requested = true;
+			gpu.failureHeld = true;
+			gpu.scalerError = "ScalerPass failed";
+			const FallbackCatalog::Decision gpuDecision = AdaptiveDownscaleStage::UpscaleScalingFallback(gpu);
+			Assert::IsTrue(gpuDecision.engaged);
+			Assert::AreEqual(std::string("output scaling: GPU failure"), gpuDecision.id);
+
+			AdaptiveDownscaleStage::UpscaleFallbackInputs vectors;
+			vectors.requested = true;
+			vectors.motionAdaptiveOn = true;
+			vectors.stageMotionCause = "motion vectors off";
+			Assert::AreEqual(std::string("output scaling: missing input"), AdaptiveDownscaleStage::UpscaleScalingFallback(vectors).id,
+				L"no vectors (stage verdict)");
+			AdaptiveDownscaleStage::UpscaleFallbackInputs moduleFloor;
+			moduleFloor.requested = true;
+			moduleFloor.motionAdaptiveOn = true;
+			moduleFloor.moduleFloorUsed = true;
+			moduleFloor.moduleFloorCause = "no factor map";
+			Assert::AreEqual(std::string("output scaling: missing input"), AdaptiveDownscaleStage::UpscaleScalingFallback(moduleFloor).id,
+				L"no vectors (module floor)");
+			AdaptiveDownscaleStage::UpscaleFallbackInputs cut;
+			cut.requested = true;
+			cut.cutAvailable = false;
+			cut.cutCause = "no scene group";
+			Assert::AreEqual(std::string("output scaling: missing input"), AdaptiveDownscaleStage::UpscaleScalingFallback(cut).id,
+				L"no cut verdict");
+			AdaptiveDownscaleStage::UpscaleFallbackInputs grain;
+			grain.requested = true;
+			grain.grainCause = "kP10gGrainLevel not published";
+			Assert::AreEqual(std::string("output scaling: missing input"), AdaptiveDownscaleStage::UpscaleScalingFallback(grain).id,
+				L"no grain level");
+
+			// The GPU failure takes precedence over a missing input on the same frame (the documented order).
+			AdaptiveDownscaleStage::UpscaleFallbackInputs both = cut;
+			both.failureHeld = true;
+			Assert::AreEqual(std::string("output scaling: GPU failure"), AdaptiveDownscaleStage::UpscaleScalingFallback(both).id);
+
+			// Negative controls: nothing missing releases; not requested releases even with a failure held.
+			AdaptiveDownscaleStage::UpscaleFallbackInputs clean;
+			clean.requested = true;
+			Assert::IsFalse(AdaptiveDownscaleStage::UpscaleScalingFallback(clean).engaged);
+			AdaptiveDownscaleStage::UpscaleFallbackInputs off = gpu;
+			off.requested = false;
+			Assert::IsFalse(AdaptiveDownscaleStage::UpscaleScalingFallback(off).engaged);
+			// The rest keep "output scaling": P3 motion read through the ExternalView is a route, not a missing input.
+			AdaptiveDownscaleStage::UpscaleFallbackInputs route;
+			route.requested = true;
+			route.motionExternalView = true;
+			const FallbackCatalog::Decision routeDecision = AdaptiveDownscaleStage::UpscaleScalingFallback(route);
+			Assert::IsTrue(routeDecision.engaged);
+			Assert::AreEqual(std::string("output scaling"), routeDecision.id);
+
+			// The visible consequence: a missing-input notice first, then a GPU failure, gives a second notice.
+			FallbackStatus::Registry registry;
+			FallbackStatus::Notices notices;
+			FallbackCatalog::Sync(registry, AdaptiveDownscaleStage::UpscaleScalingFallback(cut));
+			Assert::AreEqual(size_t(1), notices.Take(registry.Heading()).size());
+			FallbackCatalog::Sync(registry, gpuDecision);
+			Assert::AreEqual(size_t(1), notices.Take(registry.Heading()).size(), L"the GPU failure is announced");
 		}
 
 		TEST_METHOD(AdaptiveUpscaleTakesTheUpscaleFormAndItsLight)
