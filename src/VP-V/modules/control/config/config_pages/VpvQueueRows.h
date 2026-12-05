@@ -281,12 +281,27 @@ namespace Vpv
 
 	// VP-V's built-in values of its queue keys (before Bill's queue fallbacks): the standard delay (CFB-LAT), look-ahead Auto.
 	// Empty = not VP-V's (Bill's fallback applies). Bill's own look-ahead control reads "auto" as 0.
-	inline QString QueueFallback(bool originalPathway, const QString& key)   // VPV-GATED
+	// lowLatencyPath: the queue is on VP's low-latency path, which keeps its delay at 0 (no default; same rule as
+	// QueueDefaults::ApplyStandardIfUnset, so the Config row matches what the runtime sends).
+	inline QString QueueFallback(bool originalPathway, const QString& key, bool lowLatencyPath = false)   // VPV-GATED
 	{
 		if (originalPathway) return QString();   // Original: Bill's own fallbacks (his look-ahead shows 0)
-		if (key == QStringLiteral("target_latency_ms")) return QString::number(Vpv::QueueDefaults::kStandardDelayMs);
+		if (key == QStringLiteral("target_latency_ms"))
+			return lowLatencyPath ? QStringLiteral("0") : QString::number(Vpv::QueueDefaults::kStandardDelayMs);
 		if (key == QueueRowsDetail::LookaheadKey()) return QStringLiteral("auto");
 		return QString();
+	}
+
+	// Whether a queue section is on VP's low-latency path, as the runtime decides it (VpvProfileQueueAdvice): its own
+	// low_latency_path on/off wins; unset, only a queue whose name normalises to low_latency is on.
+	inline bool QueueOnLowLatencyPath(bool originalPathway, const QString& section, const QString& rawLowLatencyPath)   // VPV-GATED
+	{
+		if (originalPathway) return false;
+		const std::string value = ConfigFile::NormalizeName(rawLowLatencyPath.toStdString());
+		if (value == "on" || value == "true" || value == "1" || value == "yes") return true;
+		if (value == "off" || value == "false" || value == "0" || value == "no") return false;
+		const QString queueName = section.startsWith(QStringLiteral("queue."), Qt::CaseInsensitive) ? section.mid(6) : QString();
+		return !queueName.isEmpty() && ConfigFile::NormalizeName(queueName.toStdString()) == "low_latency";
 	}
 
 	// VP never inherits low_latency_path from the default queue (RendererProfileConfig: unset = on only for
