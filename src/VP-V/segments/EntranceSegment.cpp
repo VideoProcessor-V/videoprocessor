@@ -149,6 +149,7 @@ namespace EntranceSegment
 			entranceRingGen->fetch_add(1u, std::memory_order_acq_rel);
 		if (p6RunnerHost != nullptr)
 		{
+			VpRebase::OwnerFills::NoteRebaseRelease(p6RunnerHost);
 			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
 			VpRebase::OwnerFills::SetEntranceAheadActive(p6RunnerHost, false);
 			p6RunnerHost = nullptr;
@@ -636,6 +637,7 @@ namespace EntranceSegment
 	{
 		if (p6RunnerHost != nullptr)
 		{
+			VpRebase::OwnerFills::NoteRebaseRelease(p6RunnerHost);
 			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
 			VpRebase::OwnerFills::SetEntranceAheadActive(p6RunnerHost, false);
 			p6RunnerHost = nullptr;

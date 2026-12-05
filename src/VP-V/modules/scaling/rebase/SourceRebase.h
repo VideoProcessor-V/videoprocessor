@@ -108,10 +108,12 @@ namespace SourceRebase
 		pl_gpu ownerGpu = nullptr;
 		pl_tex textures[kSlots][1] = {};   // plane-0 output for the 2:1 kernel-matched inverse path
 		pl_tex inverseTemp[kSlots] = {};   // the first (horizontal) inverse pass
+		pl_tex slotPlanes[kSlots][PL_MAX_PLANES] = {};   // live output planes per slot for release stamp invalidation
 		ScalerPass::Module scalerPasses[PL_MAX_PLANES];
 		ScalerPass::Module chromaTempPasses[PL_MAX_PLANES];
 		int kernel = -1;
 		bool kernelUsed = false;
+		void InvalidateSlotStamps();
 		bool InversePlane(pl_gpu gpu, pl_dispatch dispatch, pl_tex in, int w, int h, bool acrossInverse, bool downInverse,
 			pl_tex out, int slot, std::string& note);
 		std::string error;

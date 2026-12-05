@@ -71,7 +71,9 @@ namespace VpRebase
 					r.why = "no re-based plane for the frame (rebased planes: " + memo.LastCause(VpSkeleton::kRebasedPlanes) + ")";
 					return r;
 				}
-				if (!OwnerFills::RebasedStampCurrent(host, r.facts))   // an earlier Acquire of this render frame, its slot re-used since
+				if (!OwnerFills::RebasedStampCurrent(host, r.facts)
+					|| index < 0 || index >= r.facts->planes
+					|| r.facts->tex[size_t(index)] != static_cast<pl_tex>(r.res.gpu.resource))
 				{
 					r.facts = nullptr;
 					r.why = "no re-based plane for the frame (rebased planes: the slot was re-used by a later entrance run)";

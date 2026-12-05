@@ -69,8 +69,10 @@ namespace VpRebase
 				std::shared_ptr<const Vpv::Capture::SourcePlaneSet> set;
 				int slot = 0;
 				uint64_t run = 0;
+				uint64_t generation = 0;
 				const void* tex[4] = { nullptr, nullptr, nullptr, nullptr };
-				int w[4] = { 0, 0, 0, 0 }, h[4] = { 0, 0, 0, 0 };
+				int w[4] = { 0, 0, 0, 0 };
+				int h[4] = { 0, 0, 0, 0 };
 			};
 			constexpr int kRebaseSlots = 3;   // SourceRebase::Module::kSlots
 			struct RebasedEntry
@@ -78,6 +80,30 @@ namespace VpRebase
 				std::vector<StampedSet> sets;
 				uint64_t slotRun[kRebaseSlots] = { 0, 0, 0 };
 			};
+
+			// R9-F5-D2-L1: verify every stamped invariant (slot, run, entrance generation, and each plane's
+			// texture identity and dimensions). Checks slotRun BEFORE dereferencing any pl_tex so a reused
+			// or released slot never touches a destroyed handle.
+			bool StampedSetCurrentLocked(const RebasedEntry& entry, const StampedSet& s)
+			{
+				if (!s.set || s.slot < 0 || s.slot >= kRebaseSlots)
+					return false;
+				if (s.run != entry.slotRun[s.slot])
+					return false;
+				if (s.generation != static_cast<uint64_t>(s.set->generation))
+					return false;
+				if (s.set->planes <= 0 || s.set->planes > 4)
+					return false;
+				for (int i = 0; i < s.set->planes; ++i)
+				{
+					const pl_tex t = s.set->tex[size_t(i)];
+					if (t != s.tex[i])
+						return false;
+					if (t != nullptr && (t->params.w != s.w[i] || t->params.h != s.h[i]))
+						return false;
+				}
+				return true;
+			}
 
 			const void* RebasedFactsTag()
 			{
@@ -366,6 +392,59 @@ namespace VpRebase
 			++st.rebased[host].slotRun[slot];
 		}
 
+		void NoteRebaseRelease(const void* host)
+		{
+			if (host == nullptr)
+				return;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			const auto it = st.rebased.find(host);
+			if (it == st.rebased.end())
+				return;
+			for (int slot = 0; slot < kRebaseSlots; ++slot)
+				++it->second.slotRun[slot];
+			it->second.sets.clear();
+		}
+
+		void NoteTexturesReleased(const void* const* textures, size_t count)
+		{
+			if (textures == nullptr || count == 0)
+				return;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			for (auto& kv : st.rebased)
+			{
+				RebasedEntry& entry = kv.second;
+				for (auto it = entry.sets.begin(); it != entry.sets.end();)
+				{
+					bool matched = false;
+					for (int p = 0; p < 4 && !matched; ++p)
+					{
+						if (it->tex[p] == nullptr)
+							continue;
+						for (size_t j = 0; j < count; ++j)
+						{
+							if (textures[j] != nullptr && it->tex[p] == textures[j])
+							{
+								matched = true;
+								break;
+							}
+						}
+					}
+					if (matched)
+					{
+						if (it->slot >= 0 && it->slot < kRebaseSlots)
+							++entry.slotRun[it->slot];
+						it = entry.sets.erase(it);
+					}
+					else
+					{
+						++it;
+					}
+				}
+			}
+		}
+
 		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased, int slot, uint64_t generation)
 		{
 			if (host == nullptr || seq == 0 || rebased.num_planes <= 0 || rebased.planes[0].texture == nullptr)
@@ -395,6 +474,7 @@ namespace VpRebase
 			stamped.set = set;
 			stamped.slot = slot >= 0 && slot < kRebaseSlots ? slot : 0;
 			stamped.run = e.slotRun[stamped.slot];
+			stamped.generation = generation;
 			for (int i = 0; i < set->planes; ++i)
 			{
 				stamped.tex[i] = set->tex[size_t(i)];
@@ -423,7 +503,7 @@ namespace VpRebase
 				return false;
 			for (const StampedSet& s : it->second.sets)
 				if (s.set.get() == set)
-					return s.run == it->second.slotRun[s.slot];
+					return StampedSetCurrentLocked(it->second, s);
 			return false;
 		}
 
@@ -658,7 +738,7 @@ namespace VpRebase
 						for (const StampedSet& s : it->second.sets)
 							if (s.set && s.set->seq == req.seq)
 							{
-								slotReused = s.run != it->second.slotRun[s.slot];
+								slotReused = !StampedSetCurrentLocked(it->second, s);
 								set = s.set;
 							}
 				}

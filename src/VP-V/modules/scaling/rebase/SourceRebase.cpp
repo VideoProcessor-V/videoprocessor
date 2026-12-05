@@ -7,6 +7,7 @@
 #include <VP-V/core/VpvGpuPassPl.h>
 
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <libplacebo/shaders/custom.h>
 
 #include <libplacebo/dispatch.h>
@@ -358,8 +359,32 @@ if (p.x < size.x && p.y < size.y) {
 		// calls Release while it exists.
 	}
 
+	void Module::InvalidateSlotStamps()
+	{
+		const void* released[kSlots * (PL_MAX_PLANES + 1)] = {};
+		size_t count = 0;
+		for (int slot = 0; slot < kSlots; ++slot)
+		{
+			if (textures[slot][0] != nullptr)
+				released[count++] = textures[slot][0];
+			for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
+			{
+				if (slotPlanes[slot][plane] != nullptr)
+				{
+					released[count++] = slotPlanes[slot][plane];
+					slotPlanes[slot][plane] = nullptr;
+				}
+			}
+		}
+		if (count > 0)
+			VpRebase::OwnerFills::NoteTexturesReleased(released, count);
+	}
+
 	void Module::Release(pl_gpu gpu)
 	{
+		// R9-F5-D2-L2: invalidate every published rebased-plane stamp backed by this module's
+		// slot textures and bump their slot run numbers BEFORE destroying handles.
+		InvalidateSlotStamps();
 		// SCO-S-3: textures of another device are forgotten, never destroyed through this one.
 		const bool stale = ownerGpu && gpu && ownerGpu != gpu;
 		for (int slot = 0; slot < kSlots; ++slot)
@@ -390,7 +415,8 @@ if (p.x < size.x && p.y < size.y) {
 		}
 		if (ownerGpu && ownerGpu != gpu)
 		{
-			// SCO-S-3: a skipped host Release left handles of another device; forget them, never recreate through the new gpu.
+			// SCO-S-3 / R9-F5-D2-L2: a skipped host Release left handles of another device; invalidate stamps and forget them.
+			InvalidateSlotStamps();
 			for (int s = 0; s < kSlots; ++s)
 			{
 				inverseTemp[s] = nullptr;
@@ -575,6 +601,8 @@ if (p.x < size.x && p.y < size.y) {
 		result.crop.y0 = static_cast<float>(source.crop.y0 * factorY);
 		result.crop.x1 = static_cast<float>(source.crop.x1 * factorX);
 		result.crop.y1 = static_cast<float>(source.crop.y1 * factorY);
+		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
+			slotPlanes[slot][plane] = plane < result.num_planes ? result.planes[plane].texture : nullptr;
 		out = result;
 		formatNote = note;
 		return true;

@@ -122,8 +122,11 @@ namespace VpRebase
 		// `slot` = the SourceRebase slot the planes live in (0 main, 1 A / extra, 2 crossfade); `generation` = the entrance generation.
 		// NoteRebaseApply is called for EVERY re-base Apply into a slot (it overwrites or recreates the slot's textures) and stales the
 		// published sets of that slot: the owner fill declines them ("rebased planes: the slot was re-used by a later entrance run") and
-		// RebasedStampCurrent says false, so a spot acquired earlier in the render frame is never read after its textures changed.
+		// RebasedStampCurrent verifies slot, run, generation, and each plane's texture pointer and dimensions (returning false on any drift).
+		// NoteRebaseRelease / NoteTexturesReleased clear live sets and bump slot run numbers on GPU release so no stale stamp survives.
 		void NoteRebaseApply(const void* host, int slot);
+		void NoteRebaseRelease(const void* host);
+		void NoteTexturesReleased(const void* const* textures, size_t count);
 		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased, int slot, uint64_t generation);
 		bool RebasedStampCurrent(const void* host, const Vpv::Capture::SourcePlaneSet* set);
 		void ClearRebasedPlanes(const void* host);
