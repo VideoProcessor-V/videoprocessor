@@ -25,6 +25,7 @@
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <RendererProfileConfig.h>
 // CameraMotion.h has a member named `signals`, which Qt's keyword macro would rewrite: parse the header without it.
@@ -1982,6 +1983,49 @@ namespace
 		require(FileText(path) == hostBefore,
 			"Stage C H3: saving VP-V chroma choice must leave VideoProcessor.cfg byte-identical");
 	}
+	// CF-C DITHER (owner 2026-12-05 10:18): temporal_dither auto is the VP-V default "with a clear statement". The Config
+	// says so on the auto item, the Auto radio's tip and the note, with the reason taken from TemporalDitherDefault::kReason
+	// (the same text Ctrl+I shows). Negative control: a profile with libplacebo shows no auto statement in the note, and
+	// the other choices keep their own texts.
+	void testTemporalDitherAutoStatesTheVpvDefault()
+	{
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir,
+			"[vprenderer.Cinema]\nquality: high\n[vprenderer.Other]\ntemporal_dither: libplacebo\n");
+		ConfigEditorWindow window(path, 0, true);
+		QDialog& dlg = openVpv(window);
+		const QString statement = QStringLiteral("VP's temporal sigma-delta runs (") + QString::fromUtf8(TemporalDitherDefault::kReason) +
+			QStringLiteral("). Choose libplacebo for libplacebo's dither.");
+		auto* value = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.temporal_dither"));
+		auto* autoRadio = control<QRadioButton>(dlg, QStringLiteral("config.vprenderer.temporal_dither.auto"));
+		auto* lpRadio = control<QRadioButton>(dlg, QStringLiteral("config.vprenderer.temporal_dither.libplacebo"));
+		auto* note = control<QLabel>(dlg, QStringLiteral("config.vprenderer.temporal_dither.note"));
+		auto* list = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
+
+		const int autoIndex = value->findData(QStringLiteral("auto"));
+		require(autoIndex >= 0, "the dither choice offers auto");
+		require(value->itemText(autoIndex) == QStringLiteral("Auto (VP-V default: VP's sigma-delta)"),
+			("the auto item does not state the VP-V default: " + S(value->itemText(autoIndex))).c_str());
+		require(autoRadio->toolTip().contains(statement),
+			("the Auto radio's tip does not state what runs and why: " + S(autoRadio->toolTip())).c_str());
+
+		list->setCurrentRow(0);
+		QCoreApplication::processEvents();
+		require(autoRadio->isChecked(), "fixture: the unset profile shows Auto");
+		require(note->text().contains(statement), ("the auto note does not state what runs and why: " + S(note->text())).c_str());
+
+		// Negative control: the libplacebo profile's note carries no auto statement; the other choices keep their texts.
+		list->setCurrentRow(1);
+		QCoreApplication::processEvents();
+		require(lpRadio->isChecked(), "fixture: the Other profile shows libplacebo");
+		require(!note->text().contains(statement), "the auto statement is shown for a libplacebo profile");
+		require(!lpRadio->toolTip().contains(statement), "the libplacebo tip carries the auto statement");
+		require(value->itemText(value->findData(QStringLiteral("libplacebo"))) == QStringLiteral("libplacebo"),
+			"the libplacebo item text changed");
+		require(value->itemText(value->findData(QStringLiteral("sigma_delta"))) == QStringLiteral("VP's motion-aware dither (sigma-delta)"),
+			"the sigma_delta item text changed");
+	}
+
 	// D4 (WAIVER-P8-05) + Stage C H3: Bill's Dithering control stays strictly his four choices on his window
 	// (never mutated by VpvConfigDialog when VP-V values live in vpv.cfg), while a raw legacy VideoProcessor.cfg
 	// with a retired/VP-V method still renders through Bill's own loader as "Saved legacy method" and nothing is written.
@@ -8303,6 +8347,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: General page VP rows on the VP-V page (GEM-060/222)", testGeneralPageRowsOnTheVpvPage);
 	failures += run("VP-V: Bill's Chroma upscaler and VP-V's list", testChromaBillsControlAndVpvList);
 	failures += run("VP-V: Bill's Dithering stays his, VP-V's list shows the value", testBillsDitheringStaysHis);
+	failures += run("VP-V: temporal dither auto states the VP-V default (CF-C DITHER)", testTemporalDitherAutoStatesTheVpvDefault);
 	failures += run("VP-V: Profile use card and the sync directions", testProfileUseAndSyncDirections);
 	failures += run("VP-V: source_geometry_detect row on the Re-base card", testSourceGeometryDetectRowOnRebaseCard);
 	failures += run("VP-V: queue rows on the VP-V card, look-ahead Auto kept", testQueueRowsOnTheVpvCard);
