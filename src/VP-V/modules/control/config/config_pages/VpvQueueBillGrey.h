@@ -140,7 +140,8 @@ namespace Vpv
 					raw = api.value(baseline, QStringLiteral("target_latency_ms")).trimmed();
 				// CFB-LAT: nothing set the delay anywhere, so VP-V shows (and runs) the standard delay.
 				if (raw.isEmpty())
-					raw = Vpv::QueueFallback(original, QStringLiteral("target_latency_ms"));
+					raw = Vpv::QueueFallback(original, QStringLiteral("target_latency_ms"),
+						Vpv::QueueOnLowLatencyPath(original, section, api.value(section, QStringLiteral("low_latency_path")).trimmed()));
 				GreyBills(widget, !original && raw.toInt() > 0);
 			}
 		}
