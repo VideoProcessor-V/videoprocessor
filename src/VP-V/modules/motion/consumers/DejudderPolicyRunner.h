@@ -29,15 +29,17 @@ namespace VpMotion
 	// Where the decision returned (or continues: PairCheck = the pair validity check and the estimate).
 	enum class DecisionOutcome { SettledOff, ReleaseBranch, NoEstimate, PairCheck };
 
-	// U7 demand-driven (owner 2026-12-05 10:18): whether the motion cut veto should hold the frame-analysis store raise. True when the
-	// producer or the estimate runs, or the de-judder policy reached its pair check (the matcher estimates, with or without optical flow,
-	// games low latency included). Never in competitive low latency (lowLatency with no queue ahead): it is motion-free, and the decision's
-	// synthesisOnly flag (set before DecideForHost's low-latency check) is deliberately not read. The Original pathway is the caller's gate.
-	inline bool MotionCutVetoWanted(const VectorDemand::Decision& d, DecisionOutcome outcome, bool lowLatency, int queueAheadCapacity)
+	// U7 demand-driven (owner 2026-12-05 10:18): whether the motion cut veto should hold the frame-analysis store raise. It follows the
+	// POLICY, not the frame (R8-M4: a cadence repeat is a NoEstimate frame and must not drop the raise): true while the producer or the
+	// estimate runs, or the de-judder policy is engaged or acquiring (`policyEngaged` = a matcher is held and
+	// DejudderPolicy::CanEngageOrAcquiring(reason, pulldownAcquiring)), with or without optical flow and in games low latency. Released
+	// when the policy settles off, on smooth motion (reason SmoothMotion is not engaged) and in competitive low latency (lowLatency with no
+	// queue ahead: motion-free). The decision's synthesisOnly flag is deliberately not read. The Original pathway is the caller's gate.
+	inline bool MotionCutVetoWanted(const VectorDemand::Decision& d, bool policyEngaged, bool lowLatency, int queueAheadCapacity)
 	{
 		if (lowLatency && queueAheadCapacity <= 0)
 			return false;
-		return d.producer || d.estimate || outcome == DecisionOutcome::PairCheck;
+		return d.producer || d.estimate || policyEngaged;
 	}
 
 	// GF-P4 S4: release estimate-scoped fallback rows unconditionally whenever the policy takes ReleaseBranch
