@@ -148,6 +148,64 @@ class CatalogCallerCensus(unittest.TestCase):
         self.assertEqual(names, [])
 
 
+def function_body(text, head):
+    """The comment-stripped {...} body of the first function whose header matches the regex head, or None."""
+    stripped = L.strip_comments(text)
+    m = re.search(head + r"[^;{]*\{", stripped)
+    if not m:
+        return None
+    depth, i = 0, m.end() - 1
+    for j in range(i, len(stripped)):
+        if stripped[j] == "{":
+            depth += 1
+        elif stripped[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return stripped[i + 1:j]
+    return None
+
+
+# ADDENDUM 1 wired rows: (id, file, function header regex, call regex the body must hold). The call names the decision
+# AND its real input, so a row engaged from a constant (or from another function) does not pass.
+WIRED_SITES = (
+    ("custom hooks", "src/VP-V/host/LvrHostAccess.inl", r"void\s+VpvHostAccess::ImplState::PublishCustomShaderStatus\s*\(\s*\)",
+     r"SyncFallback\s*\(\s*FallbackCatalog::CustomHooksNotLoaded\s*\(\s*customHooks\s*\.\s*LoadFailures\s*\(\s*\)\s*\)\s*\)"),
+    ("diagnostic override", "src/VP-V/modules/control/diagnostics/DiagnosticOverridesModule.h", r"void\s+OnStatus\s*\(",
+     r"FallbackCatalog::DiagnosticOverrides\s*\(\s*provider_\s*\(\s*\)\s*\)"),
+)
+
+
+def site_holds(text, head, call):
+    body = function_body(text, head)
+    return body is not None and re.search(call, body) is not None
+
+
+class WiredCatalogSites(unittest.TestCase):
+    """The two rows ADDENDUM 1 wires are engaged at their real downgrade site from the real input (RED on 953515e85: neither
+    function calls the catalog there). Engage/release behaviour: CustomHookChainTests
+    LoadFailuresEngageTheCustomHooksRowAndAFullLoadReleasesIt, DiagnosticOverridesModuleTests
+    FallbacksRowIsTheCatalogDecisionAndReleasesWithoutOverrides."""
+
+    def test_each_wired_row_is_decided_at_its_site_from_the_real_input(self):
+        for rid, rel, head, call in WIRED_SITES:
+            text = L.read(os.path.join(ROOT, rel))
+            self.assertIsNotNone(function_body(text, head), "%s: site function not found in %s" % (rid, rel))
+            self.assertTrue(site_holds(text, head, call), "%s: %s does not decide the row from its real input" % (rid, rel))
+
+    def test_negative_controls_on_synthetic_sites(self):
+        head, call = WIRED_SITES[0][2], WIRED_SITES[0][3]
+        good = ("void VpvHostAccess::ImplState::PublishCustomShaderStatus()\n{\n\tPublish(h);\n"
+                "\tSyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));\n}\n")
+        self.assertTrue(site_holds(good, head, call))
+        commented = good.replace("\tSyncFallback", "\t// SyncFallback")
+        self.assertFalse(site_holds(commented, head, call), "a commented-out call does not count")
+        constant = good.replace("customHooks.LoadFailures()", "std::vector<std::string>{}")
+        self.assertFalse(site_holds(constant, head, call), "a row decided from a constant does not count")
+        elsewhere = ("void VpvHostAccess::ImplState::PublishCustomShaderStatus()\n{\n\tPublish(h);\n}\n"
+                     "void Other()\n{\n\tSyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));\n}\n")
+        self.assertFalse(site_holds(elsewhere, head, call), "a call in another function does not count")
+
+
 class CensusNegativeControls(unittest.TestCase):
     """The census on a synthetic tree: it must flag a caller-less row and clear it only for a real production caller."""
 

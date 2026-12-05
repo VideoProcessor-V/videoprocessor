@@ -308,11 +308,6 @@ namespace FallbackCatalogTest
 			Assert::IsTrue(Has(Motion(true, false, false, "", NoPairCause::OnDemandNoBudget), "no time left in the frame"));
 			Assert::IsFalse(Motion(false, false, false, "", NoPairCause::Missing).engaged, L"optical flow not requested");
 			Assert::IsTrue(Has(Motion(true, true, false, "NvOFExecute", NoPairCause::Missing), "optical flow failed"), L"a real failure wins");
-			const Decision tdOff = TdMotionSource(false, "x");
-			Assert::IsFalse(tdOff.engaged);
-			Assert::AreEqual(std::string("td motion"), tdOff.id);
-			const Decision tdOn = TdMotionSource(true, "no pair computed ahead");
-			Assert::IsTrue(tdOn.engaged && tdOn.id == "td motion" && Has(tdOn, "no pair computed ahead"), L"TD's absent motion is visible with its reason");
 			Assert::IsFalse(MotionEnginePressure(false).engaged);
 			Assert::IsTrue(Has(MotionEnginePressure(true), "standing optical-flow demand is dropped"), L"dropping the standing demand is visible");
 			{

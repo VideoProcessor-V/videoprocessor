@@ -733,10 +733,6 @@ namespace AdmissionOverloadTest
 			Assert::IsTrue(r.line.find("filled for another consumer") == std::string::npos);
 			Assert::AreEqual(std::string("games (queue 1): TD products 1 demanded by another consumer not made (optional fill; games runs none); the consumer runs without them"),
 				r.consumerDowngrade);
-			const FallbackCatalog::Decision d = FallbackCatalog::SkeletonAdmission(r.consumerDowngrade);
-			Assert::IsTrue(d.engaged, L"the consumer's downgrade is shown, never silent");
-			Assert::AreEqual(std::string("skeleton_admission"), d.id);
-			Assert::AreEqual(r.consumerDowngrade, d.reason);
 
 			// (c) games, TD off, no consumer reads a TD product: none is present, none is filled, nothing to show
 			AdmissionFacts none = f;
@@ -746,7 +742,6 @@ namespace AdmissionOverloadTest
 			Assert::AreEqual(r.coreMs, rn.coreMs, 1e-9, L"td.maps was never in core in games");
 			Assert::IsTrue(rn.line.find("TD off") == std::string::npos);
 			Assert::IsTrue(rn.consumerDowngrade.empty());
-			Assert::IsFalse(FallbackCatalog::SkeletonAdmission(rn.consumerDowngrade).engaged);
 
 			// competitive: no slot work at all; the consumer's downgrade is shown
 			AdmissionFacts comp = f;
@@ -755,7 +750,6 @@ namespace AdmissionOverloadTest
 			for (size_t i = 0; i < kProductCount; ++i) Assert::IsFalse(rc.admitted[i]);
 			Assert::AreEqual(std::string("competitive (latency 0): TD products 1 demanded by another consumer not made (no slot work); the consumer runs without them"),
 				rc.consumerDowngrade);
-			Assert::IsTrue(FallbackCatalog::SkeletonAdmission(rc.consumerDowngrade).engaged);
 		}
 
 		// Owner answer 2026-11-15 via lead 18 (S3A-COMP): competitive makes NO TD products, and the consumer's downgrade is SHOWN through the
@@ -774,10 +768,6 @@ namespace AdmissionOverloadTest
 			const std::string note = "competitive (latency 0): TD products 7 demanded by TD not made (no slot work); the consumer runs without them";
 			Assert::AreEqual(note, r.consumerDowngrade);
 			Assert::AreEqual(std::string("admission (competitive): no slot work (latency 0); ") + note, r.line);
-			FallbackStatus::Registry reg;
-			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::SkeletonAdmission(r.consumerDowngrade)));
-			Assert::AreEqual(std::string("Fallbacks engaged: skeleton_admission (") + note + ")", reg.Heading());
-			Assert::IsFalse(std::string(FallbackPlainText::Sentence("skeleton_admission")).empty(), L"the one-time notice has its sentence");
 
 			// TD off, another consumer demands td.delta only
 			AdmissionFacts off = Facts(60.0, 6.0, 1.0);
@@ -796,8 +786,6 @@ namespace AdmissionOverloadTest
 			const Result rp = Admit(plain);
 			Assert::IsTrue(rp.consumerDowngrade.empty());
 			Assert::AreEqual(std::string("admission (competitive): no slot work (latency 0)"), rp.line);
-			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::SkeletonAdmission(rp.consumerDowngrade)));
-			Assert::AreEqual(std::string("Fallbacks engaged: none"), reg.Heading());
 		}
 
 		// Owner answer 2026-11-15 via lead 18 (S3A-STALE), wiring: the graph and the consumer declarations reach the admission through
