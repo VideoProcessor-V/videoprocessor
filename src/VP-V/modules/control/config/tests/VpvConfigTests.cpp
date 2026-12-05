@@ -1914,7 +1914,7 @@ namespace
 			backLink = backLink || label->text().contains(QStringLiteral("System > Room Light Sensor card"));
 		require(backLink, "Colour's Room-light adaptation card does not name the Room lights card");
 		// Edits save under the same keys.
-		magewell->setChecked(true);
+		// P-LOST A14: the Magewell recovery checkbox is disabled; its stored value is not edited here.
 		control<QLineEdit>(dlg, QStringLiteral("config.ambient.port"))->setText(QStringLiteral("COM9"));
 		offset->setValue(40);
 		QCoreApplication::processEvents();
@@ -1931,11 +1931,12 @@ namespace
 			!magewellNote->text().contains(QStringLiteral("PENDING")),
 			"POD1-H2: the Magewell card must state that Original forces magewell_recover_faults off");
 		// Original pathway: the capture / display fix is greyed; Magewell recovery, Room lights and File playback stay live.
-		require(magewell->isEnabled() && displayFixes->isEnabled(), "the capture fixes are greyed on the VP-V pathway");
+		require(displayFixes->isEnabled(), "the capture fixes are greyed on the VP-V pathway");
+		require(!magewell->isEnabled(), "P-LOST A14: Magewell recovery must be disabled on the VP-V pathway (Bill's recovery in force)");
 		control<QComboBox>(dlg, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
 		require(!displayFixes->isEnabled(), "capture_display_fixes stays live on the Original pathway");
-		require(magewell->isEnabled(), "Magewell recovery is greyed on the Original pathway, but its runtime still runs there");
+		require(!magewell->isEnabled(), "P-LOST A14: Magewell recovery must stay disabled on the Original pathway");
 		for (const char* name : { "config.ambient.mode", "config.ambient.room", "config.ambient.port", "config.general.file_av_offset_ms",
 				"config.general.file_led_holdover_ms" })
 			require(control<QWidget>(dlg, QString::fromLatin1(name))->isEnabled(),
@@ -1944,9 +1945,83 @@ namespace
 		QFile file(vpv);
 		require(file.open(QIODevice::ReadOnly), "the saved vpv.cfg cannot be read");
 		const QByteArray saved = file.readAll();
-		require(saved.contains("magewell_recover_faults: true") && saved.contains("capture_display_fixes: false") &&
+		require(saved.contains("magewell_recover_faults: false") && saved.contains("capture_display_fixes: false") &&
 			saved.contains("port: COM9") && saved.contains("room: lit") && saved.contains("file_av_offset_ms: 40"),
 			(QByteArray("the moved General rows did not save under their keys in vpv.cfg: ") + saved).constData());
+	}
+
+	// P-LOST A14 (OD-18 a): the VP-V Magewell recovery setters are gone; Bill's recovery is in force on both pathways.
+	const char* const kMagewellInactiveLabel = "Magewell: recover from capture faults (inactive: Bill's recovery in force)";
+	const char* const kMagewellIgnoredLine = "Magewell recovery: Bill's in force; magewell_recover_faults ignored";
+
+	// Every magewell_recover_faults line in the host and VP-V files, in order (the key's bytes as stored).
+	std::vector<std::string> MagewellRecoverLines(const QString& hostPath)
+	{
+		std::vector<std::string> lines;
+		for (const QString& path : { hostPath, VpvPath(hostPath) })
+		{
+			std::istringstream text(FileText(path));
+			std::string line;
+			while (std::getline(text, line))
+			{
+				if (line.compare(0, std::strlen("magewell_recover_faults"), "magewell_recover_faults") == 0)
+					lines.push_back(line);
+			}
+		}
+		return lines;
+	}
+
+	// Labels in the dialog that carry the ignored-setting status line and are not hidden themselves.
+	int MagewellIgnoredStatusLabels(QDialog& dlg)
+	{
+		int count = 0;
+		for (QLabel* label : dlg.findChildren<QLabel*>())
+		{
+			if (!label->isHidden() && label->text().contains(QString::fromLatin1(kMagewellIgnoredLine)))
+				++count;
+		}
+		return count;
+	}
+
+	// Red contract: the card's checkbox is disabled with the inactive label; editing another General field and Apply
+	// leaves magewell_recover_faults byte-identical (false and true); the status line shows only for a stored false.
+	void testA14MagewellRecoveryInactiveCardAndStatus()
+	{
+		struct Case { const char* stored; bool statusLine; };
+		const Case cases[] = { { "false", true }, { "true", false }, { nullptr, false } };
+		for (const Case& c : cases)
+		{
+			const std::string what = std::string("P-LOST A14 [magewell_recover_faults ") + (c.stored ? c.stored : "absent") + "]: ";
+			std::string fixture = "[general]\nrenderer: VP Renderer\n";
+			if (c.stored)
+				fixture += std::string("magewell_recover_faults: ") + c.stored + "\n";
+			fixture += "file_av_offset_ms: -120\n";
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir, fixture.c_str());
+			const std::vector<std::string> before = MagewellRecoverLines(path);
+			require(before.size() == (c.stored ? 1u : 0u), (what + "the fixture holds the key as written").c_str());
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+			auto* magewell = control<QCheckBox>(dlg, QStringLiteral("config.general.magewell_recover_faults"));
+			require(!magewell->isEnabled(), (what + "the Magewell recovery checkbox must be disabled").c_str());
+			require(magewell->text().contains(QStringLiteral("inactive")), (what + "the checkbox label must say inactive: " + S(magewell->text())).c_str());
+			require(magewell->text() == QString::fromLatin1(kMagewellInactiveLabel), (what + "label text: " + S(magewell->text())).c_str());
+			if (c.stored)
+				require(magewell->isChecked() == (std::string(c.stored) == "true"), (what + "the stored value is shown").c_str());
+			const int statusLabels = MagewellIgnoredStatusLabels(dlg);
+			require(statusLabels == (c.statusLine ? 1 : 0),
+				(what + "status line '" + kMagewellIgnoredLine + "' shown " + std::to_string(statusLabels) + " time(s)").c_str());
+			// Contrast: another General field is edited and saved, so the save did run.
+			auto* offset = control<QSpinBox>(dlg, QStringLiteral("config.general.file_av_offset_ms"));
+			offset->setValue(40);
+			QCoreApplication::processEvents();
+			saveVpv(dlg);
+			const std::string saved = FileText(path) + FileText(VpvPath(path));
+			require(saved.find("file_av_offset_ms: 40") != std::string::npos, (what + "the edited General field was not saved").c_str());
+			const std::vector<std::string> after = MagewellRecoverLines(path);
+			require(after == before, (what + "magewell_recover_faults changed on Apply").c_str());
+		}
 	}
 
 	// D3 + Stage C H3: Bill's tests find Bill's own Chroma upscaler (his five filters); VP-V's list is its own
@@ -8309,6 +8384,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: both-pathway cards leave Bill's pages", testBothPathwayCardsLeaveBillsPages);
 	failures += run("VP-V: global_actions default follows the pathway", testGlobalActionsDefaultFollowsThePathway);
 	failures += run("VP-V: General page VP rows on the VP-V page (GEM-060/222)", testGeneralPageRowsOnTheVpvPage);
+	failures += run("VP-V: P-LOST A14 Magewell recovery card inactive, key kept, status line", testA14MagewellRecoveryInactiveCardAndStatus);
 	failures += run("VP-V: Bill's Chroma upscaler and VP-V's list", testChromaBillsControlAndVpvList);
 	failures += run("VP-V: Bill's Dithering stays his, VP-V's list shows the value", testBillsDitheringStaysHis);
 	failures += run("VP-V: Profile use card and the sync directions", testProfileUseAndSyncDirections);
