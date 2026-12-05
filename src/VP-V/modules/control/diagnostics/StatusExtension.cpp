@@ -25,7 +25,6 @@ namespace StatusExtension
 	{
 		VpStatusText::CtrlILines<wchar_t> lines;
 		lines.motionIntent = dialog.motionIntent;
-		lines.ambientIntent = dialog.ambientIntent;
 		lines.blackIntent = dialog.blackIntent;
 		lines.displayIntent = dialog.displayIntent;
 		lines.keyOverrides = dialog.keyOverrides;
@@ -54,7 +53,6 @@ namespace StatusExtension
 			in.renderStall = host.renderStall;
 			in.content = dialog.content;
 			in.motionIntent = dialog.motionIntent;
-			in.ambientIntent = dialog.ambientIntent;
 			in.blackIntent = dialog.blackIntent;
 			in.displayIntent = dialog.displayIntent;
 		}

@@ -378,7 +378,7 @@ namespace Vpv
                     u.presets.push_back(p);
                 }
                 {
-                    Preset p; p.tier = "Low"; p.description = "As shipped: the shader list decides the dither (the cinema list uses VP's own motion-aware dither)."; p.cost = "low";
+                    Preset p; p.tier = "Low"; p.description = "VP-V default (auto): VP's own motion-aware sigma-delta dither, which keeps gradients smooth on 8-bit display links."; p.cost = "low";
                     p.set.push_back({ "temporal_dither", "auto" });
                     u.presets.push_back(p);
                 }

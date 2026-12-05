@@ -181,8 +181,7 @@ void VpvHostAccess::ImplState::ConfigureIntentAmbient()
 {
 	Vpv::LedIntent::ConfigureAmbient(
 		vpv.led.intent,
-		vpvSettings,
-		dvStage.AppearanceDecision().active);
+		vpvSettings);
 }
 
 double VpvHostAccess::ImplState::IntentTargetBlackNits(uint64_t sourceSequence)
@@ -726,8 +725,7 @@ void VpvHostAccess::ImplState::ConfigureIntentMotion()
 	Vpv::IntentMotion::Configure(
 		vpv.motion.intent,
 		vpvSettings,
-		contentIntent.get(),
-		dvStage.AppearanceDecision().active);
+		contentIntent.get());
 }
 
 double VpvHostAccess::ImplState::EaseBlackShare(double measured, bool haveMeasurement)

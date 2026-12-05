@@ -1099,7 +1099,7 @@
           }
         },
         "Low": {
-          "description": "As shipped: the shader list decides the dither (the cinema list uses VP's own motion-aware dither).",
+          "description": "VP-V default (auto): VP's own motion-aware sigma-delta dither, which keeps gradients smooth on 8-bit display links.",
           "cost": "low",
           "set": {
             "temporal_dither": "auto"

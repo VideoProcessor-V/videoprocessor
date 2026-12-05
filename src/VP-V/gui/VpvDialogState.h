@@ -131,7 +131,7 @@ struct DialogState
 	IntentStatus intentStatus;
 	FallbackStatus::Notices fallbackNotices;
 	std::string lastFallbacksHeading;
-	std::string intentLogKeys[4];
+	std::string intentLogKeys[3];
 
 	// Delta 6 runtime settings and session key overrides
 	bool shortcutsGlobalHotkeys = false;

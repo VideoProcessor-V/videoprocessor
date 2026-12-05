@@ -158,7 +158,6 @@ struct IntentDescriptor
     uint64_t shotSequence = 0;
     IntentField<ContentClass> content;              // 1: content recognition
     IntentField<float> motionScale;                 // 2: motion intent (multiplies de-judder strength)
-    IntentField<float> ambientBlackNits;            // 3: ambient adaptation (effective black)
     IntentField<float> shadowStepsBelowBlack;       // 4: black protection report
     IntentField<float> displayCompressionStops;     // 5: display mapping readout
 };
@@ -230,18 +229,6 @@ struct MotionIntentStatus
     char reason[64] = {};                           // why the scale is what it is
 };
 
-struct AmbientIntentStatus
-{
-    bool enabled = false;                           // ambient_adapt on
-    bool sensorValid = false;                       // a recent reading (or a manual room) is behind the values
-    float smoothedLux = 0.0f;
-    float veilNits = 0.0f;                          // lux x ambient_screen_reflect
-    float displayBlackNits = 0.0f;                  // the owner's black (DisplayProfile)
-    float targetBlackNits = 0.0f;                   // quantised B_eff the filter wants
-    float appliedBlackNits = 0.0f;                  // B_eff the renderer renders to now
-    char reason[64] = {};
-};
-
 enum class BlackIntentMode : uint8_t { Off, Report, LedProtect };
 
 inline const char* ToString(BlackIntentMode m)
@@ -298,7 +285,6 @@ struct DisplayIntentStatus
 struct IntentStatus
 {
     MotionIntentStatus motion;
-    AmbientIntentStatus ambient;
     BlackIntentStatus black;
     DisplayIntentStatus display;
 };

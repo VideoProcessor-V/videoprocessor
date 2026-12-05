@@ -107,7 +107,6 @@ namespace VpvGui
 	{
 		StatusExtension::DialogTexts texts;
 		texts.motionIntent = Wide(CString(IntentInterpreter::MotionIntentLine(dialog.intent.motion).c_str()));
-		texts.ambientIntent = Wide(CString(IntentInterpreter::AmbientIntentLine(dialog.intent.ambient).c_str()));
 		texts.blackIntent = Wide(CString(IntentInterpreter::BlackIntentLine(dialog.intent.black).c_str()));
 		texts.displayIntent = Wide(CString(IntentInterpreter::DisplayIntentLine(dialog.intent.display).c_str()));
 		texts.keyOverrides = Wide(dialog.keyOverrides);

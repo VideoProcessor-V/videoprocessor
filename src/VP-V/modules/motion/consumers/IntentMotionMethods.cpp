@@ -17,7 +17,7 @@ namespace Vpv
 		// The switches and settings from the active profile (render loop, per frame;
 		// each consumer logs only on a change).
 		void Configure(MotionIntentState& state, const VpvRenderer::Fields& s,
-			const ContentIntent::Observer* contentIntent, bool /*appearanceActive: no longer read (ambient_adapt retired)*/)
+			const ContentIntent::Observer* contentIntent)
 		{
 			IntentInterpreter::Switches switches;
 			switches.content = s.intentContent;
