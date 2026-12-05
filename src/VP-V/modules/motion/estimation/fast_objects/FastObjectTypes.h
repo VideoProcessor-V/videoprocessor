@@ -661,6 +661,20 @@ namespace FastObjects
 		uint32_t largeBallNvofAccepted = 0;// M9: near balls (> kMaxMinorAxisFrac) accepted via circularity + P2 NVOF support
 		uint32_t templateRejectedAssociations = 0; // M9: Stage B.5 masked template mismatches penalized/rejected
 		uint32_t asyncQueueDrops = 0;      // M9: Stage B async worker queue drops (Rule 4 visible counter)
+
+		std::string StatusLine() const
+		{
+			char buf[96];
+			std::snprintf(buf, sizeof(buf), "fast_objects: %u blobs, %u valid tracks", blobCount, validTracks);
+			std::string s(buf);
+			if (stormSuppressed > 0u)
+			{
+				char storm[64];
+				std::snprintf(storm, sizeof(storm), ", storm: %u vetoes", stormSuppressed);
+				s += storm;
+			}
+			return s;
+		}
 	};
 
 	struct FastObjectTrackSet
