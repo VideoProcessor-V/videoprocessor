@@ -3,12 +3,15 @@
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
+
+#include <libplacebo/shaders/custom.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <sstream>
@@ -178,6 +181,52 @@ namespace VpMotionWarmup
 	{
 		return std::to_string(c.matchWidth) + "x" + std::to_string(c.matchHeight) +
 			(c.path == LumaPath::Yuv ? "" : c.path == LumaPath::RgbLuma ? " RGB luma" : " RGB");
+	}
+
+	// ---- the hooks de-judder WILL submit -----------------------------------------------------------------------------
+	// Plain facts, no device and no state: what the CONFIGURED de-judder adds to the frame's chain once it engages (the same
+	// condition DejudderCacheStage::Register applies, taken from the settings and not from the current Active state).
+	struct EngagedFacts
+	{
+		bool extrasConfigured = false;   // de-judder strength above zero (the extras may run)
+		bool warpRendered = false;       // dejudder_warp_rendered (6d)
+		bool interpolationOff = true;    // an interpolating frame draws its own refreshes: no cache hook
+		bool nlsMapped = true;           // no NLS in the chain, or its map is known (an unknown NLS shader keeps the source path)
+		bool repairNeeded = false;       // OutputEncodingRepair::Needed for the chain with the cache hook (7.360.1; false on Beta 377)
+	};
+
+	namespace detail
+	{
+		// A hook that only runs at OUTPUT (the occlusion mask, the quantiser, the repair): the cache goes before them.
+		inline bool OutputStageOnly(const std::string& name)
+		{
+			if (name == "occlusion_mask" || name == "encoding_repair")
+				return true;
+			if (name.compare(0, 3, "pl:") != 0)
+				return false;
+			const unsigned long stages = std::strtoul(name.c_str() + 3, nullptr, 16);
+			return stages != 0 && (stages & ~static_cast<unsigned long>(PL_HOOK_OUTPUT)) == 0;
+		}
+	}
+
+	// The live chain (previous frame, by name, in OutputHookOrder order) plus the hooks engagement adds, each at its position:
+	// `encoding_repair` first (rank 100), `dejudder_cache` after the PRE_OUTPUT hooks and before the OUTPUT-stage ones (rank 248).
+	// Identical before and after the first engagement: nothing is added that the live chain already has.
+	inline std::vector<std::string> EngagedHooks(const std::vector<std::string>& live, const EngagedFacts& facts)
+	{
+		std::vector<std::string> out = live;
+		const auto has = [&out](const char* name) { return std::find(out.begin(), out.end(), name) != out.end(); };
+		const bool cache = facts.extrasConfigured && facts.warpRendered && facts.interpolationOff && facts.nlsMapped;
+		if (cache && !has("dejudder_cache"))
+		{
+			auto at = out.begin();
+			while (at != out.end() && !detail::OutputStageOnly(*at))
+				++at;
+			out.insert(at, "dejudder_cache");
+		}
+		if (cache && facts.repairNeeded && !has("encoding_repair"))
+			out.insert(out.begin(), "encoding_repair");
+		return out;
 	}
 
 	// ---- the gate -----------------------------------------------------------------------------------------------

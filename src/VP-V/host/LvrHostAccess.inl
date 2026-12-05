@@ -2104,6 +2104,7 @@ void VpvHostAccess::OnFrameDequeued(
 	s->pulldownFilmHz = dequeuedMeta.filmHz;
 	s->fileFrameSource = dequeuedMeta.fileFrame;
 
+	s->motionWarmup.Adopt(s->shaderCompile, s->cache);   // fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows
 	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
