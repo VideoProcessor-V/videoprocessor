@@ -59,7 +59,9 @@ namespace FrameQuiet
 		if (!measured) return kDesignLeadFrames;
 		const double frames = std::ceil(kLeadSeconds * rateHz - 1e-9);
 		const double cap = static_cast<double>(SourceResolutionMonitor::Monitor::kHeldCap);
-		return static_cast<uint32_t>((std::min)(cap, (std::max)(1.0, (std::max)(static_cast<double>(kDesignLeadFrames), frames))));
+		const double lead = (std::max)(1.0, (std::max)(static_cast<double>(kDesignLeadFrames), frames));
+		// VPV-FALLBACK none: capped at the held ring; a late result is counted and shown as a missed wait (Reproducible false)
+		return static_cast<uint32_t>((std::min)(cap, lead));
 	}
 	inline uint32_t LeadFrames() { return kDesignLeadFrames; }   // the design lead (rate not measured)
 
