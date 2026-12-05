@@ -355,6 +355,11 @@
     <ClCompile Include="..\VP-V\modules\motion\estimation\tests\CameraModelCostTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\dither\tests\SigmaDeltaStatePrecisionTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\output\dither\tests\SigmaDeltaHookTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -934,6 +939,7 @@
     <ClCompile Include="..\VP-V\tests\PluginGuardTests.cpp" />
     <ClCompile Include="..\VP-V\tests\BillLinesInPlaceTests.cpp" />
     <ClCompile Include="..\VP-V\tests\SoakPreflightTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\BillSceneU7HostTests.cpp" />
     <ClCompile Include="..\VP-V\tests\QueryNoCacheTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1180,6 +1186,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\VP-V\tests\VpLutGpuTestSupport.h" />
+    <ClInclude Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitV3GpuShared.h" />
     <ClInclude Include="..\VP-V\tests\SettingsTestSupport.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\DejudderDecisionLegacyCopy.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\DejudderDecisionSequences.h" />
@@ -1305,6 +1312,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\tests\SceneDetector12Tests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\tests\BillSceneFromU7Tests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\tests\CameraExtensionTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1406,6 +1416,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitV3GpuTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitFastPathTimingTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitAxisLawTests.cpp">
@@ -1571,6 +1584,11 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\motion\consumers\tests\FillerEdgeEntryTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\tests\CameraAcquireReadTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>

@@ -738,6 +738,76 @@ namespace VideoProcessorTest
 			}
 		}
 
+		// P-N4-VISIBLE (owner decision OD-2, 2026-12-05): the settings-load fact billChoicesReplaced reaches
+		// "Fallbacks engaged" (Ctrl+I + Config status) through OutputSegments::BuildPipelineSlotsPlan. The
+		// plan always carries exactly one "bill settings replaced" decision, so an empty field releases it;
+		// Original-pathway settings (as the real readers produce them) leave it released.
+		TEST_METHOD(BillChoicesReplacedPlanEntryFollowsTheSettingsField)
+		{
+			auto entry = [](const OutputSegments::PipelineSlotsPlan& plan) -> FallbackCatalog::Decision {
+				FallbackCatalog::Decision found;
+				int count = 0;
+				for (const FallbackCatalog::Decision& fb : plan.fallbacks)
+				{
+					if (fb.id == "bill settings replaced")
+					{
+						found = fb;
+						++count;
+					}
+				}
+				Assert::AreEqual(1, count, L"the plan carries exactly one 'bill settings replaced' decision");
+				return found;
+			};
+			auto syncPlan = [](const OutputSegments::PipelineSlotsPlan& plan, FallbackStatus::Registry& reg) {
+				for (const FallbackCatalog::Decision& fb : plan.fallbacks)
+					FallbackCatalog::Sync(reg, fb);
+			};
+
+			FallbackStatus::Registry fallbacks;
+
+			// 1. VP-V settings with replacements: engaged, the reason is the field as given.
+			const std::string replaced = FallbackCatalog::BillChoiceReplacedText("lanczos", "auto") + "; " +
+				FallbackCatalog::BillChoiceReplacedText("white_noise", "blue_noise");
+			VpvRenderer::Fields vpFields;
+			vpFields.pipelineOriginalPathway = false;
+			vpFields.billChoicesReplaced = replaced;
+			const OutputSegments::PipelineSlotsPlan vpPlan = OutputSegments::BuildPipelineSlotsPlan(vpFields);
+			const FallbackCatalog::Decision vpEntry = entry(vpPlan);
+			Assert::IsTrue(vpEntry.engaged, L"P-N4-VISIBLE: replaced Bill choices engage the entry");
+			Assert::AreEqual(replaced, vpEntry.reason);
+			syncPlan(vpPlan, fallbacks);
+			Assert::IsTrue(fallbacks.Engaged("bill settings replaced"));
+
+			// 2. Same VP-V settings, nothing replaced: present and released.
+			vpFields.billChoicesReplaced.clear();
+			const OutputSegments::PipelineSlotsPlan emptyPlan = OutputSegments::BuildPipelineSlotsPlan(vpFields);
+			Assert::IsFalse(entry(emptyPlan).engaged, L"P-N4-VISIBLE: an empty field releases the entry");
+
+			// 3. Original pathway read by the real readers: the field stays empty, the entry is released,
+			//    and syncing the plan clears the entry engaged by step 1.
+			char tempDir[MAX_PATH] = {}, tempFile[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
+			Assert::IsTrue(GetTempFileNameA(tempDir, "n4v", 0, tempFile) != 0);
+			struct TempGuard { std::string p; ~TempGuard() { DeleteFileA(p.c_str()); } } tg{ tempFile };
+			{
+				std::ofstream f(tg.p, std::ios::trunc | std::ios::binary);
+				f << "[vpv]\npipeline_original_pathway: on\n";
+			}
+			ConfigFile origCfg;
+			Assert::IsTrue(origCfg.Load(tg.p));
+			VpvRenderer::Fields origFields;
+			VpvRendererSettings::ReadBase(origCfg, origFields);
+			VpvRendererSettings::ReadGlobal(origCfg, origFields);
+			(void)VpvRendererSettings::PostLoad(origFields, /*presentEveryVsyncRequested=*/false);
+			Assert::IsTrue(origFields.pipelineOriginalPathway, L"fixture check: Original pathway read");
+			Assert::IsTrue(origFields.billChoicesReplaced.empty(), L"P-N4-VISIBLE: Original settings list nothing");
+			const OutputSegments::PipelineSlotsPlan origPlan = OutputSegments::BuildPipelineSlotsPlan(origFields);
+			Assert::IsFalse(entry(origPlan).engaged, L"P-N4-VISIBLE: Original pathway leaves the entry released");
+			syncPlan(origPlan, fallbacks);
+			Assert::IsFalse(fallbacks.Engaged("bill settings replaced"),
+				L"P-N4-VISIBLE: entering the Original pathway releases an engaged 'bill settings replaced'");
+		}
+
 		// S6-H1 / Pod A H1 End-to-End Live Renderer Seam Proof:
 		// Drives the REAL VideoProcessorVPRenderer.dll (UpdatePipelineSlots + UpdateQueueDelayHold) through
 		// ApplyApplicationState pathway toggles (VP-V -> Original -> VP-V) while SetQueueDelayBudget(60) stays active on

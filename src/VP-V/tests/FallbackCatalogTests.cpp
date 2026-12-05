@@ -69,6 +69,37 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(std::string("Dither need: unavailable (no grain split); sigma-delta at its base amplitude"), d.reason);
 		}
 
+		// P-N4-VISIBLE (owner decision OD-2, 2026-12-05): VP-V replacing an explicit Bill chroma_upscaler /
+		// dithering is shown under "bill settings replaced"; the wording comes from one builder.
+		TEST_METHOD(BillChoicesReplacedEngagesOnlyWhenNonEmpty)
+		{
+			Assert::AreEqual(std::string("lanczos replaced by auto (VP-V)"), BillChoiceReplacedText("lanczos", "auto"));
+			Assert::AreEqual(std::string("white_noise replaced by blue_noise (VP-V)"),
+				BillChoiceReplacedText("white_noise", "blue_noise"));
+			Assert::AreEqual(std::string("bicubic replaced by catmull_rom (VP-V)"),
+				BillChoiceReplacedText("bicubic", "catmull_rom"), L"the builder names its arguments, not fixed words");
+
+			const Decision off = BillChoicesReplaced(std::string());
+			Assert::AreEqual(std::string("bill settings replaced"), off.id);
+			Assert::IsFalse(off.engaged, L"nothing replaced: released");
+			Assert::IsTrue(off.reason.empty());
+
+			const std::string both = BillChoiceReplacedText("lanczos", "auto") + "; " +
+				BillChoiceReplacedText("white_noise", "blue_noise");
+			const Decision on = BillChoicesReplaced(both);
+			Assert::AreEqual(std::string("bill settings replaced"), on.id);
+			Assert::IsTrue(on.engaged);
+			Assert::AreEqual(both, on.reason, L"the reason is the list of replacements as given");
+
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, on));
+			Assert::IsFalse(Sync(registry, on), L"one notice per episode");
+			Assert::IsTrue(registry.Engaged("bill settings replaced"));
+			Assert::IsTrue(Sync(registry, off), L"an empty list releases the entry");
+			Assert::IsFalse(registry.Engaged("bill settings replaced"));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+		}
+
 		TEST_METHOD(DitherOnlyWhenTheSigmaDeltaWasAskedFor)
 		{
 			Assert::IsFalse(Dither(false, DitherDrop::UnsupportedDomain).engaged, L"not requested: libplacebo's dither is the setting");

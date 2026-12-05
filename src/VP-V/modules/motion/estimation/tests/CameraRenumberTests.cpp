@@ -149,10 +149,15 @@ namespace VideoProcessorTest
 			pl_tex TextureOf(CameraLink::LabelTarget) const override { return nullptr; }
 		};
 
-		// Publish P7(seq) (empty record bytes: the fill takes the record from the link) and its fit field under the same stamp.
-		void PublishP7AndField(Rig& r, uint64_t seq)
+		// Publish P7(seq) and its fit field under the same stamp. P-CAMERA-ACQUIRE: P8 reads the record from the P7 SLOT, so the slot holds
+		// the encoded record (`rec`, numbered seq; the base read it from the link and ignored the bytes).
+		void PublishP7AndField(Rig& r, uint64_t seq, const CameraModel::CameraMotion& rec)
 		{
 			r.PublishInputs(seq);
+			CameraModel::CameraMotion numbered = rec;
+			numbered.seq = seq;
+			numbered.pairFrom = seq - 1;
+			numbered.pairTo = seq;
 			const VpIndicator::Stamp st = r.indicator->StampOf(seq);
 			const VpSkeleton::ProductId ids[] = { VpSkeleton::kCameraFitField, VpSkeleton::kP7CameraFit };
 			for (VpSkeleton::ProductId id : ids)
@@ -165,6 +170,8 @@ namespace VideoProcessorTest
 				r.table->LaneAncestors(id, seq, h, pins);
 				if (id == VpSkeleton::kCameraFitField)
 					Assert::IsTrue(CameraLink::EncodeFitFieldPod(*CameraLinkTest::PanJob(seq, 8).field, r.fieldBytes->Ring(static_cast<size_t>(t.slot)), r.fieldBytes->Bytes()) > 0);
+				else
+					Assert::IsTrue(CameraLink::EncodeRecordPod(numbered, r.bytes->Ring(static_cast<size_t>(t.slot)), r.bytes->Bytes()) > 0);
 				h.honoured = st;
 				s->Publish(t);
 				pins.Unpin();
@@ -247,8 +254,14 @@ namespace VideoProcessorTest
 				l.generation = static_cast<uint64_t>(gen.load());
 				return l;
 			});
+			// P-CAMERA-ACQUIRE: the P7 product's lease (P8 reads the record from its slot) follows the same generation (no-op at base).
+			CameraLinkTest::TrySetP7Source(fill, [&gen, &cur]() {
+				VpSkeleton::LaneLease l = VpSkeleton::LaneLease::Borrow(cur->table.get(), cur->bytes.get(), cur->indicator.get());
+				l.generation = static_cast<uint64_t>(gen.load());
+				return l;
+			}, 0);
 			// Old numbering: frames up to 20 rendered; P8 is produced for frame 1 (premise: the gap work runs at all).
-			PublishP7AndField(first, 1);
+			PublishP7AndField(first, 1, *link.rec);
 			Assert::IsTrue(fill.GapWork()->HasWork(), L"premise: P7 and its field published, P8 gap work exists");
 			fill.GapWork()->RunChunk(1000);
 			Assert::AreEqual(uint64_t(1), fill.Counters().lane.load(), L"premise: produced in the gap");
@@ -259,7 +272,7 @@ namespace VideoProcessorTest
 			cur = second.get();
 			gen = 2;
 			fill.OnFrameStart(3);
-			PublishP7AndField(*second, 3);
+			PublishP7AndField(*second, 3, *link.rec);
 			Assert::IsTrue(fill.GapWork()->HasWork(), L"the new numbering's frame 3 is gap work (the old floor 20 does not hide it)");
 			fill.GapWork()->RunChunk(1000);
 			Assert::AreEqual(uint64_t(2), fill.Counters().lane.load(), L"P8 is produced for the renumbered frame");
