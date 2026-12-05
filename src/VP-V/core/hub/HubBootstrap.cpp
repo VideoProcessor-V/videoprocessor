@@ -7,6 +7,7 @@
 // renderer, capture or file thread exists.
 
 #include "ExtensionHub.h"
+#include "HubBootstrap.h"
 
 #include <VP-V/modules/control/config/VpvSettingsModule.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
@@ -88,3 +89,8 @@ namespace
 }
 
 extern "C" int VpvHubBootstrapAnchor = RegisterAtLoad();
+
+std::vector<std::string> HubBootstrap::RegisteredModuleOrderForTest()
+{
+	return Vpv::Hub::ExtensionHub::Instance().ModuleNames();
+}
