@@ -37,6 +37,6 @@
       "colour.tone_gamut"
     ]
   },
-  "fallback_when_missing": "Unchanged from colour.sdr_tone_shape: the Dolby-style curve falls back to bt2390 (+ the luminance trims).",
+  "fallback_when_missing": "Unchanged from colour.sdr_tone_shape: the Dolby-style curve falls back to the configured libplacebo curve (+ the luminance trims).",
   "fallback_entry": null
 }

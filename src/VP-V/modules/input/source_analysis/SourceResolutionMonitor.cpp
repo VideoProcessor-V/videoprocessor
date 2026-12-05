@@ -443,15 +443,17 @@ if (tile < int(tiles) && g.y < ts) {
 		aheadLastPattern.clear();
 		aheadCutJudge = {};
 		aheadReWalkFrames.store(0, std::memory_order_relaxed);
-		const char* cause = lastRenderCause.load(std::memory_order_acquire);
-		aheadReWalkCause.store(cause ? cause : "era change", std::memory_order_release);
+		// The cause is owned text (SR-4): copied under the leaf causeMutex; no other lock is held here (AutoFactors' scopes have ended).
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		aheadReWalkCauseText = renderCauseText.empty() ? std::string("era change") : renderCauseText;
 	}
 
 	// One queued frame walked again after a reset (visible in the status line and the compute-once report; never silent).
 	void Monitor::NoteAheadReWalk()
 	{
 		const unsigned long long n = aheadReWalkFrames.fetch_add(1, std::memory_order_relaxed) + 1;
-		ComputeOnce::NoteReWalk("source-look-ahead", aheadReWalkCause.load(std::memory_order_acquire), n == 1);
+		const std::string cause = ReWalkCauseText();
+		ComputeOnce::NoteReWalk("source-look-ahead", cause.c_str(), n == 1);
 	}
 
 	void Monitor::LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
@@ -460,14 +462,17 @@ if (tile < int(tiles) && g.y < ts) {
 		// Host call order: the look-ahead walk runs BEFORE the render's AutoFactors. After a Discontinuity() or SetFrameBound()
 		// the era is already new but AutoFactors has not yet consumed autoReset and will start the ahead era (BeginAheadEra).
 		// Walking now would read the queue in the old state and again after that reset (a duplicate); skip until it is consumed.
+		// Only the consumer (AutoFactors) begins an ahead era; the walk never does. Discontinuity() publishes the epoch BEFORE it
+		// stores autoReset (SR-4, intended), so a walk in between that began the era itself would begin it twice. The epoch is therefore
+		// loaded first, then autoReset: the walk returns when a reset is pending OR the epoch is not the one the ahead era began for.
 		// autoReset is a std::atomic<bool>: written release by the reset side, exchanged acq_rel by the consumer.
-		// The skip is bounded: the host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive)
-		// and every such render calls AutoFactors, which consumes autoReset (frame-bound: ReleaseHeldFor via BeginBoundFrame/AutoFactor),
-		// so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed before the next walk.
-		if (autoReset.load(std::memory_order_acquire)) return;
+		// The skip is bounded. Every epoch bump (Discontinuity, SetFrameBound) is followed by an autoReset store, and every consumption of
+		// autoReset reaches BeginAheadEra: AutoFactors directly, or ReleaseHeldFor via BeginBoundFrame -> pendingBoundReset -> AutoFactors.
+		// The host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive) and every such render
+		// calls AutoFactors, so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed
+		// before the next walk. Both epoch and aheadSeenEpoch start at 0, so the first walk runs without a consumer.
 		const uint64_t curEpoch = epoch.load(std::memory_order_acquire);
-		if (aheadSeenEpoch != curEpoch)
-			BeginAheadEra(curEpoch);
+		if (autoReset.load(std::memory_order_acquire) || aheadSeenEpoch != curEpoch) return;
 		// The within-era dedup: a sequence at or below the last walked one was already judged in this era. A new era (a
 		// discontinuity or a frame-bound change) starts with aheadLastSequence 0, so the queued frames are walked again
 		// and the cut or black frame already in the queue is judged again.
@@ -818,6 +823,16 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::Discontinuity(const char* cause)
 	{
+		DiscontinuityImpl(cause, nullptr);
+	}
+
+	void Monitor::DiscontinuityWithWindowForTest(const char* cause, const std::function<void()>& inWindow)
+	{
+		DiscontinuityImpl(cause, &inWindow);
+	}
+
+	void Monitor::DiscontinuityImpl(const char* cause, const std::function<void()>* inWindow)
+	{
 		// SR-10: the caller's text is copied (it may be a stack buffer); only owned text crosses to the worker.
 		const std::string text = cause ? cause : "discontinuity";
 		{
@@ -841,14 +856,15 @@ if (tile < int(tiles) && g.y < ts) {
 			haveRenderCause = true;
 		}
 		discontinuityPending.store(true, std::memory_order_release);
+		if (inWindow != nullptr && *inWindow) (*inWindow)();   // test seam only
 		autoReset.store(true, std::memory_order_release);
 		wake.notify_all();
 	}
 
 	std::string Monitor::ReWalkCauseText() const
 	{
-		const char* cause = aheadReWalkCause.load(std::memory_order_acquire);
-		return cause ? cause : "";
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		return aheadReWalkCauseText;
 	}
 
 	Snapshot Monitor::Read() const

@@ -127,7 +127,7 @@ namespace Vpv
             t.slotList.push_back({ "colour.tone_gamut", "Tone + gamut map", "colour", "built", 170, "Tone map: libplacebo (combined LUT missing)" });
             t.slotList.push_back({ "colour.dm_curve", "DV display mapping: curve", "colour", "built", 172, "DV display mapping (curve): off (<reason>)" });
             t.slotList.push_back({ "colour.extended_range", "BTB/WTW preservation", "colour", "built", 175, "BTB/WTW: clipped (<reason>)" });
-            t.slotList.push_back({ "colour.sdr_tone_shape", "SDR tone shape + DV trims", "colour", "built", 200, "DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)" });
+            t.slotList.push_back({ "colour.sdr_tone_shape", "SDR tone shape + DV trims", "colour", "built", 200, "DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)" });
             t.slotList.push_back({ "colour.dm_trims", "DV display mapping: trims", "colour", "built", 205, "DV display mapping (trims): off (<reason>)" });
             t.slotList.push_back({ "colour.appearance", "Stage 13 appearance (CAM16)", "colour", "built", 210, "Colour appearance (shader missing: shaders\\vp_cam16_appearance.glsl did not load)" });
             t.slotList.push_back({ "drive.led_measure", "LED measurement", "drive", "built", 220, "LED measurement (<reason>; the LED follows the last statistics)" });

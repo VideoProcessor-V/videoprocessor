@@ -147,9 +147,10 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     {
         DebugLog::Log("libplacebo output encoding repair was disabled by libplacebo (the hook failed); "
             "the output encoding is not applied");
-        EngageFallback("output encoding repair",
-            "libplacebo disabled the repair hook: output range / encoding may be wrong after PRE_OUTPUT hooks");
     }
+    // SCO-O-1: the latch stops Needed() re-inserting the repair; the entry is visible in every API build.
+    outputFinish.NoteRepairErrors(hookErrors);
+    SyncFallback(FallbackCatalog::OutputEncodingRepairDisabled(outputFinish.RepairLatch().Disabled()));
     if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
         SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
     // output.calibration_lut (VP stage, R1): a disabled or failing hook reverts to libplacebo's
@@ -1024,7 +1025,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.SyncFallback(FallbackCatalog::SaturationReplaced(
         h.vpvSettings.saturationReplaced && !saturationGivenBack,
         h.vpvSettings.saturationConfigured));
-    h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));   // D11: a removed saved choice runs as its default
+    const uint64_t retiredGeneration = RetiredChoice::SessionGeneration();
+    if (retiredGeneration != h.retiredChoiceSynced)
+    {
+        h.retiredChoiceSynced = retiredGeneration;   // D11: a removed saved choice runs as its default
+        h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));
+    }
     h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(
         h.vpvSettings.ambientAdaptReplaced &&
         !AppearanceStage::AmbientAdaptGivenBack(
@@ -1271,6 +1277,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 #endif
     h.SyncFallback(PicturePrecision::Precision(
         h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.vpvSettings.fboFloat32));
+    // SW-REPAIR TD-12(b): temporal_detail on/shadow does nothing at runtime in this build; say so (released when off).
+    h.SyncFallback(FallbackCatalog::TemporalDetailNotWired(h.vpvSettings.temporalDetail != "off"));
     const uint64_t rateGeneration = GeneralRate::AssumedRatesGeneration();
     if (rateGeneration != h.rateAssumedSynced)
     {

@@ -26,6 +26,7 @@
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/face/FaceMaskFill.h>
 
 #include <atomic>
 #include <cmath>
@@ -176,6 +177,8 @@ namespace Vpv
 			// The engine of a renderer (null = none). Default: Query("vpv.vector_engine.v1") -> IVectorEngineDirectory::EngineFor(host). Tests inject a fake.
 			using EngineProvider = std::function<VpMotion::IVectorEngine*(const void* host)>;
 			void SetEngineProviderForTesting(EngineProvider provider) { engineProvider_ = std::move(provider); }
+			// Tests inject a fake face detector for every producer ApplyFace makes; empty = the real detector.
+			void SetFaceDetectorFactoryForTesting(FaceMask::DetectorFactory factory) { faceDetectorFactory_ = std::move(factory); }
 			// THE lane CPU job slot of the frame-role detector (P15 quality_pattern, P15c quality_pattern.causal; P15-DECL). DECLARATION ONLY:
 			// nothing registers a producer today (both pointers stay null), so the lane is byte-identical. A producer set here is registered on
 			// every NEW lane bundle right after p1 / p4, BEFORE its worker threads start (AnalysisLane::RegisterProducer asserts workers are not
@@ -221,6 +224,7 @@ namespace Vpv
 			// W23-4p (G-T1): render-thread GPU P10/P11 product reader and display-facts sync for live dither_need.
 			DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* host, uint64_t seq) const override;
 			void SyncDitherNeedDisplayFacts(const void* host, const DitherNeedDisplayFacts& facts) override;
+			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void* host) override;
 			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal, zero locks held) and external live-fill hook
 			// stored directly on HostRecord (P-04). Null = 0 callbacks, 0 allocations. Any thread.
 			void SetSealObserver(const void* host, SealObserver observer) override;
@@ -410,6 +414,7 @@ namespace Vpv
 			void ClearCachedSettings(const void* host);
 			void ReconcileIfRaiseMoved(const void* host);
 			EngineProvider engineProvider_;
+			FaceMask::DetectorFactory faceDetectorFactory_;   // empty in production (Producer::MakeDetector falls back to the real detector)
 			std::atomic<VpSkeleton::ILaneProducer*> qualityP15_{ nullptr };    // see SetQualityPatternProducers (null = none, the lane is unchanged)
 			std::atomic<VpSkeleton::ILaneProducer*> qualityP15c_{ nullptr };
 			VpSkeleton::CardProfile card_;

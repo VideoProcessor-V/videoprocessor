@@ -1,9 +1,9 @@
 {
  "schema": 1,
  "counts": {
-  "R": 29,
+  "R": 30,
   "X": 3,
-  "N": 2,
+  "N": 1,
   "NP": 33
  },
  "products": [
@@ -218,7 +218,7 @@
       ]
      ],
      "kind": "",
-     "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ExternalView (C3); flag ExternalView: C3",
+     "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3",
      "interim": ""
     }
    ]
@@ -410,7 +410,7 @@
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       712,
+       722,
        "if (engine->SeedFieldOf(s, sf))"
       ]
      ],
@@ -454,12 +454,12 @@
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       94,
-       "VpSkeleton::SlotSet* p7 = pl.table->Find(VpSkeleton::kP7CameraFit);"
+       95,
+       "if (!ReadP7Slot(pl, seq, r, withBlocks, false))"
       ]
      ],
      "kind": "",
-     "note": "",
+     "note": "the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool",
      "interim": ""
     },
     {
@@ -584,12 +584,12 @@
      "evidence": [
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       298,
+       284,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       348,
+       336,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -628,12 +628,12 @@
      "evidence": [
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       298,
+       284,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       348,
+       336,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -656,7 +656,8 @@
    "producer_files": [
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-    "input/source_analysis/lane/LaneGpuJobs.h"
+    "input/source_analysis/lane/LaneGpuJobs.h",
+    "input/source_analysis/regions/P11CropFill.h"
    ],
    "producer_text": "region block statistics pass",
    "reserved": false,
@@ -676,6 +677,11 @@
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
        580,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
+      ],
+      [
+       "input/source_analysis/regions/P11CropFill.h",
+       183,
+       "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
      "kind": "",
@@ -708,8 +714,14 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/regions/P11CropFill.h",
+       151,
+       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+      ]
+     ],
      "kind": "",
      "note": "INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged))",
      "interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
@@ -727,7 +739,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B5",
    "producer_files": [
-    "input/source_analysis/lane/LaneGpuLightKernel.cpp"
+    "input/source_analysis/lane/LaneGpuLightKernel.cpp",
+    "input/source_analysis/regions/P12CropFill.h"
    ],
    "producer_text": "light level pass",
    "reserved": false,
@@ -747,6 +760,11 @@
        "input/source_analysis/lane/LaneGpuLightKernel.cpp",
        183,
        "const GpuInput* p11 = c.Input(VpSkeleton::kP11RegionBlockStats);"
+      ],
+      [
+       "input/source_analysis/regions/P12CropFill.h",
+       122,
+       "const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acq"
       ]
      ],
      "kind": "",
@@ -1128,7 +1146,7 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       337,
+       398,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
       ]
      ],
@@ -1294,12 +1312,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       103,
+       114,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       174,
+       187,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -1399,6 +1417,7 @@
    "producer_files": [
     "motion/estimation/global_model/link/GuideLaneJob.cpp",
     "motion/estimation/global_model/link/GuidanceScheduler.cpp",
+    "motion/estimation/global_model/link/GuidanceContext.h",
     "motion/estimation/global_model/link/CameraExtension.cpp"
    ],
    "producer_text": "camera guide (camera worker)",
@@ -1416,13 +1435,18 @@
      "status": "R",
      "evidence": [
       [
-       "motion/estimation/global_model/link/GuidanceScheduler.cpp",
-       186,
-       "VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);"
+       "motion/estimation/global_model/link/GuideLaneJob.cpp",
+       16,
+       "const bool read = m_p7Source && ReadP7Slot(m_p7Source(), fitSeq, slot, false, false);"
+      ],
+      [
+       "motion/estimation/global_model/link/GuideLaneJob.cpp",
+       17,
+       "if (!read || OnTimeVerdictOfSlot(slot, fitSeq, OnTimeCheck::PublishOnly, 0, false) != OnTimeMiss::None)"
       ]
      ],
      "kind": "",
-     "note": "",
+     "note": "camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider",
      "interim": ""
     },
     {
@@ -1481,7 +1505,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2828,
+       2830,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1505,7 +1529,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2850,
+       2852,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],

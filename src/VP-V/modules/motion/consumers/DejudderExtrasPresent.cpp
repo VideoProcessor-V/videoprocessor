@@ -661,7 +661,7 @@ namespace Vpv
 				withoutRepair.erase(withoutRepair.begin() + (repair - hooks.begin()));
 				const pl_render_errors errors = pl_renderer_get_errors(renderer);
 				if (!OutputEncodingRepair::Needed(withoutRepair, &errors,
-					f.target->lut ? f.target->lut_type : PL_LUT_UNKNOWN))
+					f.target->lut ? f.target->lut_type : PL_LUT_UNKNOWN, host.repairLatch))
 					hooks = std::move(withoutRepair);
 			}
 			pl_render_params params = *f.params;
@@ -699,7 +699,8 @@ namespace Vpv
 					withoutRepair.erase(withoutRepair.begin() + (repairHook - outputHooks.begin()));
 					const pl_render_errors errors = pl_renderer_get_errors(renderer);
 					// The cached picture renders without the target LUT (Bug hunt 2026-10-17).
-					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN))
+					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN,
+						host.repairLatch))
 						outputHooks = std::move(withoutRepair);
 					renderedParams.hooks = outputHooks.empty() ? nullptr : outputHooks.data();
 					renderedParams.num_hooks = static_cast<int>(outputHooks.size());

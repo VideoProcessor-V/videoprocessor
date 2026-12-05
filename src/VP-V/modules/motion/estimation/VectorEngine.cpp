@@ -474,8 +474,9 @@ namespace VpMotion
 		// "camera fit needs the optical-flow seed" status shows; the "motion engine" entry names it).
 		const bool cameraWanted = cameraFitWanted_.load(std::memory_order_acquire) || input.wants[cameraFit];
 		motionOpticalFlow = facts.opticalFlow;   // this frame's setting (PlanProducer refreshes it too)
-		motionCameraGated = cameraWanted && (!motionOpticalFlow ||
+		const bool cameraGatedBase = cameraWanted && (!motionOpticalFlow ||
 			(motionProducerStartRetry.Recovering() && now < motionProducerStartRetry.RetryAtMs()));
+		motionCameraGated = cameraGatedBase;
 		// Audit-2 NIT 3: a gated camera fit (no optical flow / producer recovering) does not consume the stream, so the hints state
 		// shown as "camera fit active" is cameraWanted && !motionCameraGated, exactly what the stream now serves.
 		// Camfix R1 + audit MUST 1: one shared pair stream, so one hints state for ALL consumers: while the camera fit wants the
@@ -483,14 +484,37 @@ namespace VpMotion
 		// the producer's HintsInForce (the state HintsApply uses), so Ctrl+I shows the real state and why; synced on change only.
 		{
 			const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+			// P-NVOF-SPLIT (owner decision 2026-12-05, supersedes the OD-15 one-shared-stream ruling): the camera fit's pairs run in their
+			// own unhinted optical-flow session; every other consumer stays on the shared (everyday-hints) stream whether the camera is on or
+			// not. The producer keeps consuming while its session is failed (a retry only on a false -> true change, never per frame): the
+			// failure gates the camera fit here, visibly, and the shared stream is untouched.
 			if (producer)
-				producer->SetCameraConsumes(cameraWanted && !motionCameraGated);
+				producer->SetCameraConsumes(cameraWanted && !cameraGatedBase);
 			const MotionAhead::Producer::HintsState hs = producer ? producer->HintsShown() : MotionAhead::Producer::HintsState();
-			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0);
+			const bool sessionFailed = producer && cameraWanted && !cameraGatedBase && hs.camera == MotionAhead::CameraSessionState::Failed;
+			const std::string sessionError = sessionFailed ? producer->CameraSessionError() : std::string();
+			motionCameraSessionFailed = sessionFailed;
+			if (sessionFailed)
+			{
+				motionCameraGated = true;   // the camera fit has no pair without its own session: gated, shown (never the shared hinted pair)
+				motionCameraGateWhy = "camera fit needs its own optical-flow session: " + sessionError;
+			}
+			else
+				motionCameraGateWhy.clear();
+			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0) |
+				(static_cast<int>(hs.camera) << 4);
 			if (shown != motionHintsShown)
 			{
 				motionHintsShown = shown;
-				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn));
+				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn,
+					hs.camera == MotionAhead::CameraSessionState::Failed));
+			}
+			const std::string sessionKey = sessionFailed ? sessionError : std::string();
+			if (sessionFailed != motionCameraSessionShown || sessionKey != motionCameraSessionShownError)
+			{
+				motionCameraSessionShown = sessionFailed;
+				motionCameraSessionShownError = sessionKey;
+				host.SyncFallback(FallbackCatalog::NvofCameraSession(cameraWanted && !cameraGatedBase, !sessionFailed, sessionError));
 			}
 		}
 		// Batch B (plan-motion-engine-switch.md (b)): optical-flow pairs are EXPECTED when the optical-flow producer is configured and
@@ -1418,13 +1442,18 @@ namespace VpMotion
 	// live 16-px grid exactly (ceil(live / 2^halvings) texels per axis).
 	bool VectorEngine::SeedFieldOf(uint64_t pairTo, SeedField& out) const
 	{
+		return SeedFieldFrom(pairTo, false, out);
+	}
+
+	bool VectorEngine::SeedFieldFrom(uint64_t pairTo, bool camera, SeedField& out) const
+	{
 		out = SeedField();   // absence NotSeeded unless the matcher says the live pair was skipped
 		const FieldRecord& live = RecordLive();   // Y1b: the seed is LIVE-only (the matcher keeps no snapshot of it)
 		if (!matcher_ || pairTo == 0 || live.from == 0 || pairTo != live.to || matcher_->LiveFieldFrom() != live.from ||
 			!motionValidity.PairServes(live.from, live.to, live.epoch, motionValidity.Epoch()))
 			return false;
 		IMatcherView::Seed s;
-		if (!matcher_->LiveSeed(s))
+		if (!(camera ? matcher_->LiveCameraSeed(s) : matcher_->LiveSeed(s)))
 		{
 			if (s.skipped)
 				out.absence = SeedAbsence::Skipped;
@@ -1462,6 +1491,19 @@ namespace VpMotion
 		return true;
 	}
 
+	// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads ONLY unhinted camera-stream pairs. While the producer's camera
+	// stream is wanted this never answers from the matcher's shared seed (made from the hinted pair): the matcher converts the pair's
+	// camera flow into its own seed textures by the same law (MotionWarp::OpticalFlowBlocks, the pair's camera Flow handed with
+	// SetExternalCameraFlow) and SeedFieldFrom builds the SeedField from that, with the same validity, epoch and trust rules as
+	// SeedFieldOf. A pair with no camera seed (no camera pair, no session, a skipped pair) = false, never the shared seed.
+	bool VectorEngine::CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const
+	{
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		if (!producer || !producer->CameraConsumes())
+			return SeedFieldOf(pairTo, out);   // the camera stream is not in play (the fit is gated or off): unchanged
+		return SeedFieldFrom(pairTo, true, out);
+	}
+
 	bool VectorEngine::GlobalFromEngine() const
 	{
 		return matcher_ && matcher_->MatcherGlobalFromEngine();
@@ -1481,6 +1523,16 @@ namespace VpMotion
 	}
 
 	bool VectorEngine::FlowOf(uint64_t seq, FlowView& out) const
+	{
+		return FlowOfImpl(seq, out, false);
+	}
+
+	bool VectorEngine::CameraFlowOf(uint64_t seq, FlowView& out) const
+	{
+		return FlowOfImpl(seq, out, true);
+	}
+
+	bool VectorEngine::FlowOfImpl(uint64_t seq, FlowView& out, bool camera) const
 	{
 		out = FlowView();
 		std::lock_guard<std::mutex> lock(flowMutex_);
@@ -1530,9 +1582,12 @@ namespace VpMotion
 		// The shared pointer is copied out of the slot before anything can Prune it: from here the pair cannot be freed under us.
 		// C2a-F 2: a pair of another stream generation is refused (FindCurrent, VectorEngineState.h).
 		bool stalePair = false;
-		const MotionAhead::FlowPtr flow = FindCurrent(from, to, &stalePair);
+		MotionAhead::FlowPtr flow = FindCurrent(from, to, &stalePair);
 		if (stalePair)
 			return absent(flowReads_.invalidated);
+		// P-NVOF-SPLIT: the camera fit reads ONLY its own stream's pair; a pair made without it is "no pair" for the camera.
+		if (camera && flow)
+			flow = flow->camera;
 		if (!flow || flow->gridW <= 0 || flow->gridH <= 0 || flow->halfW <= 0 ||
 			flow->forward.size() < static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2)
 			return absent(flowReads_.noPair);
@@ -1551,7 +1606,7 @@ namespace VpMotion
 		const double scaleY = (sourceHeight > 0 && flow->halfH > 0)
 			? static_cast<double>(sourceHeight) / flow->halfH
 			: scaleX;   // vertical source px per engine px; falls back to scaleX for legacy width-only callers
-		const LeaseKey key(from, to, scaleX, scaleY);
+		const LeaseKey key(from, to, scaleX, scaleY, camera);
 		// ---- QKP slice E: the lease window (design s9.3) ----
 		const uint64_t validityEpoch = motionValidity.Epoch();
 		const VpSkeleton::QueueWindowBoard* const board = queueBoard_.load(std::memory_order_acquire);

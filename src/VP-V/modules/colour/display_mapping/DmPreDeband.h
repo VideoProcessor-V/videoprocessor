@@ -28,8 +28,7 @@ namespace DmPreDeband
 		std::string mode = "off";
 		bool tapAvailable = false, qualityAvailable = false;
 		double effectiveBits = 12.0, bitrateQuality = 1.0;
-		bool snapLevels = true, grainGuard = true, hasGrainProduct = false;
-		double grainStrength = 0.0;
+		bool snapLevels = true, grainGuard = true;
 	};
 
 	struct Decision

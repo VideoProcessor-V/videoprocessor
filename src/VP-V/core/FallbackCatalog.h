@@ -83,6 +83,9 @@ namespace FallbackCatalog
 	};
 	Decision Dither(bool requested, DitherDrop drop, const std::string& detail = std::string());
 
+	// ---- output.encoding_repair (SCO-O-1): libplacebo disabled the output-encoding repair hook ----------------
+	Decision OutputEncodingRepairDisabled(bool disabled);
+
 	// ---- output.dither: where the sigma-delta's block vectors come from (W2-C8) -----------------------
 	Decision DitherVectorsMatcherField(bool recent);
 	Decision DitherVectorsOnDemand(bool recent);
@@ -96,7 +99,8 @@ namespace FallbackCatalog
 		None,           // BTB and WTW both carried
 		HookFailed,     // libplacebo disabled the carry hook (latched for the session)
 		FrameMixing,    // a late restore cannot follow libplacebo's frame mix (ForTemporal)
-		MixClipsBtb     // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+		MixClipsBtb,    // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+		Refused         // the carry is refused for this source/target (detail = ExtendedRange::Describe text)
 	};
 	Decision BtbWtw(bool preserveRequested, BtbWtwClip clip, const std::string& detail = std::string());
 
@@ -143,8 +147,14 @@ namespace FallbackCatalog
 	// OD-2 2026-12-05: an explicit Bill chroma_upscaler / dithering replaced by VP-V on the VP-V pathway.
 	std::string BillChoiceReplacedText(const std::string& billValue, const std::string& vpvValue);
 	Decision BillChoicesReplaced(const std::string& replacements);
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn);
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn);
+	// P-NVOF-SPLIT (owner decision 2026-12-05): `inForce` is the SHARED stream's hints state (everyday setting; never changed by the camera
+	// fit); `cameraActive` = the camera fit consumes pairs, which then run in their OWN session (hinted only when `cameraOn`, the
+	// diagnostic setting); `cameraUnavailable` = that session could not open (the NvofCameraSession entry names why).
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false);
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false);
+	// P-NVOF-SPLIT: the camera fit's own optical-flow session. Absent while the camera fit is not wanted or the session is open (or still
+	// opening); engaged with the error when it could not open / died (the camera fit is gated, the shared stream is untouched).
+	Decision NvofCameraSession(bool wanted, bool open, const std::string& error);
 	Decision MotionEnginePressure(bool pressured);
 	Decision MotionEngine(const VectorDemand::MotionEngineStatus& st);
 
@@ -309,6 +319,9 @@ namespace FallbackCatalog
 	// Engaged while any site assumes a rate (GeneralRate::AssumedRatesSnapshot of this module image);
 	// the reason lists "assuming <hz> Hz for <site>" per site, sorted by site.
 	Decision RateAssumed(const std::vector<GeneralRate::AssumedRate>& assumed);
+	// ---- repair.temporal_detail: temporal_detail is on (or shadow) but the TD v2 engine is not wired (SW-REPAIR TD-12b) ---
+	// Engaged iff the setting is not off; released otherwise.
+	Decision TemporalDetailNotWired(bool settingOn);
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged);
 	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest);
 	std::string GrainSepRepeatDiagLine(bool keyOff, int offered, int droppedByFacts, int droppedByBlockTest, int blockTestRuns);

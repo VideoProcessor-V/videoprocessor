@@ -7,6 +7,7 @@
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
@@ -873,6 +874,76 @@ namespace DetailPulseTestsNs
 				module.Release(g.gpu);
 			}
 			for (pl_tex& t : textures) pl_tex_destroy(g.gpu, &t);
+		}
+
+		// SW-REPAIR TR-12 (lows-repair-colour-plan.md s4; P6-RATE contract in RateAssumedTests.cpp): an unknown content rate
+		// (Params::sourceHz 0) falls back to kReferenceHz for the window and the per-frame decay. That assumption must be
+		// visible: the module goes through GeneralRate::NoteFallback with the site "detail_pulse", so the site is listed by
+		// GeneralRate::AssumedRatesSnapshot() (FallbackCatalog::RateAssumed) with kReferenceHz while the rate is unknown, and
+		// removed once it is measured again. The value itself is unchanged: sourceHz 0 gives exactly the pictures of
+		// sourceHz = kReferenceHz. RED at e25669215: nothing lists the site (the fallback was silent).
+		// Negative control: the same frames with a measured rate only (24 Hz, then kReferenceHz itself) never list the site.
+		// The registry is process-wide: the site is cleared first (an earlier module may have left it listed), and the
+		// measured-only run comes after the run that ends measured. GPU (WARP unless VP_TEST_GPU=hardware), as its neighbours.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuUnknownSourceRateIsListedAsAssumedRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseGpuUnknownSourceRateIsListedAsAssumedRate)
+		{
+			PulseGpu g;
+			const int w = 256, h = 192;
+			const char* const site = "detail_pulse";
+			constexpr int kPhase = 4, kFrames = 3 * kPhase;   // measured, unknown, measured again
+			const Coded c = MakeCoded(w, h, kFrames, 23.976, 4.0, false, 1212u);
+			std::vector<pl_tex> textures;
+			for (const Image& f : c.frames)
+				textures.push_back(g.Upload(f));
+			auto listedHz = [&](double& hz) {
+				for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+					if (entry.site == site)
+					{
+						hz = entry.hz;
+						return true;
+					}
+				return false;
+			};
+			// One run over the frames; `unknownHz` is the sourceHz of the middle phase. Checks the listing after every frame.
+			auto run = [&](double unknownHz, bool expectListed, std::vector<Image>& outputs) {
+				DetailPulse::Module module;
+				for (int k = 0; k < kFrames; ++k)
+				{
+					const bool middle = k >= kPhase && k < 2 * kPhase;
+					DetailPulse::Params p;
+					p.sequence = static_cast<uint64_t>(k) + 1;
+					p.sceneReader = &NoCutReader;
+					p.sourceHz = middle ? unknownHz : 24.0;
+					pl_frame out{};
+					Assert::IsTrue(module.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(textures[static_cast<size_t>(k)]), p, out),
+						W(module.LastError().c_str()).c_str());
+					outputs.push_back(g.Readback(out.planes[0].texture));
+					double hz = 0.0;
+					const bool listed = listedHz(hz);
+					char text[160];
+					snprintf(text, sizeof(text), "frame %d, sourceHz %.3f: site %s (%.3f Hz)", k, p.sourceHz, listed ? "listed" : "not listed", hz);
+					Logger::WriteMessage(text);
+					if (middle && expectListed)
+					{
+						Assert::IsTrue(listed, (L"sourceHz 0: \"detail_pulse\" is listed as an assumed rate; " + W(text)).c_str());
+						Assert::AreEqual(DetailPulse::kReferenceHz, hz, 0.0, L"the assumed value is kReferenceHz, unchanged");
+					}
+					else
+						Assert::IsFalse(listed, (L"a measured rate is never listed (and measuring again removes it); " + W(text)).c_str());
+				}
+				module.Release(g.gpu);
+			};
+			GeneralRate::MarkMeasured(site);
+			std::vector<Image> unknown, measured;
+			run(0.0, true, unknown);
+			run(DetailPulse::kReferenceHz, false, measured);   // negative control: measured only, the same value
+			for (size_t k = 0; k < unknown.size(); ++k)
+				Assert::AreEqual(0.0, MaxAbsDiff(unknown[k], measured[k]), 0.0, L"the fallback value is unchanged: sourceHz 0 == kReferenceHz");
+			for (pl_tex& t : textures)
+				pl_tex_destroy(g.gpu, &t);
 		}
 
 		TEST_METHOD(DetailPulseGpuLetterboxMatchesModel)
@@ -2121,8 +2192,9 @@ namespace DetailPulseTestsNs
 		}
 
 		// W23-B3 M2#12 / HIGH #3: end-to-end DetailPulse::Module::Apply exercises vector-veto with trusted P7
-		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: default params.vectorVeto=true suppresses
-		// restart (SceneVectorVetoes() >= 1, keeps history); negative control params.vectorVeto=false restarts.
+		// (Reason::Ok, confidence 0.85) on a pan-cut scene verdict: the veto is set explicitly (params.vectorVeto=true; the
+		// module default is false and the planner sets it) and suppresses the restart (SceneVectorVetoes() >= 1, keeps
+		// history); negative control params.vectorVeto=false restarts.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuVectorVetoSuppressesPanCutRestart)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2236,7 +2308,8 @@ namespace DetailPulseTestsNs
 				Assert::IsTrue(dpNoVeto.mod.Apply(gpu, dispatch, frameOf(inputs[k]), pNoVeto, outNoVeto), W(dpNoVeto.mod.LastError().c_str()).c_str());
 			}
 
-			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(), L"DP with default vectorVeto=true vetoes pan-cut restart on trusted P7");
+			Assert::AreEqual(1ull, dpVeto.mod.SceneVectorVetoes(),
+				L"DP with vectorVeto=true set explicitly (module default false) vetoes pan-cut restart on trusted P7");
 			Assert::AreEqual(1.0f, dpVeto.mod.LastHistoryKeep(), 1e-6f, L"vetoed pan keeps full history");
 			Assert::AreEqual(0ull, dpNoVeto.mod.SceneVectorVetoes(), L"negative control: vectorVeto=false does NOT veto pan-cut restart");
 			Assert::AreEqual(0.0f, dpNoVeto.mod.LastHistoryKeep(), 1e-6f, L"negative control: unvetoed pan cut restarts history");

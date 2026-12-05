@@ -1,0 +1,278 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// SW-DRIVE SCO-D-6 (owner OQ-3, 2026-12-05: YES): the LED drive returns the projector to the LED level it had
+// before VP took it over, read at the takeover with the projector's own LPW1 "?" query (BarcoAsciiDriver::ReadState);
+// when that level is unknown (no read-back), to led_ceiling, with the status line
+// "restored to led_ceiling (pre-VP level unknown)" (pinned by the SW-DRIVE contract, LedDrive::ChooseRestoreLevel).
+// These tests drive the real module and host through a stand-in Barco projector and need no new API, so they compile
+// at the base and fail there at run time (the base restores led_ceiling always and shows no such status).
+// The contract functions themselves are tested in LedRestoreLevelContractTests.cpp.
+#include "pch.h"
+#include "CppUnitTest.h"
+
+#include <ConfigFile.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
+#include <VP-V/core/lib/QueuedFrameStatistics.h>
+#include <VP-V/tests/support/LedDriveTestSupport.h>
+
+#include <chrono>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <Windows.h>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace VideoProcessorTest
+{
+	namespace
+	{
+		// The status text the contract pins for an unknown pre-VP level (ChooseRestoreLevel's `status`).
+		const char* const kUnknownLevelStatus = "restored to led_ceiling (pre-VP level unknown)";
+
+		bool WaitUntil(const std::function<bool()>& condition, int timeoutMs)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				if (condition())
+					return true;
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return condition();
+		}
+
+		// The light levels written to the port (":LPW1<n>\r"; the "?" queries excluded), in order.
+		std::vector<int> LightWrites(FakeProjector& projector)
+		{
+			std::vector<int> levels;
+			for (const std::string& write : projector.Writes())
+				if (write.rfind(":LPW1", 0) == 0 && write.find('?') == std::string::npos)
+					levels.push_back(std::stoi(write.substr(5)));
+			return levels;
+		}
+
+		LedDrive::LedDriveConfig Compensating()
+		{
+			LedDrive::LedDriveConfig config;
+			config.enabled = true;
+			config.mode = LedDrive::Mode::Compensate;
+			return config;
+		}
+
+		// The stand-in projector answers every query (read_back on): the takeover reads its LPW1.
+		LedDrive::ProjectorConfig ReadBackPort()
+		{
+			return FastBarcoPortConfig();
+		}
+
+		// Send-only (read_back off, "\r" framing): BarcoAsciiDriver::ReadState cannot query, so the level before VP
+		// is unknown. The stand-in still sees the writes.
+		LedDrive::ProjectorConfig SendOnlyPort()
+		{
+			LedDrive::ProjectorConfig port = FastBarcoPortConfig();
+			port.readBack = false;
+			port.terminator = LedDrive::Terminator::Cr;
+			return port;
+		}
+
+		struct ExitRun
+		{
+			bool started = false;
+			std::vector<int> lightWrites;   // every LPW1 written, the takeover's first, the exit restore's last
+			int finalLight = -1;
+		};
+
+		// Start a compensating module on the stand-in projector (its LED at `preVpLight` before VP), let the takeover
+		// put it to led_ceiling, then Stop(): the exit restore.
+		ExitRun RunTakeoverThenExit(const LedDrive::ProjectorConfig& port, int preVpLight)
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = preVpLight;
+			projector->contrast = 50;
+			ExitRun run;
+			{
+				TestClock clock;
+				LedDrive::LedDriveModule module(port, Compensating(),
+					[projector] { return std::make_unique<FakePort>(projector); }, clock);
+				Bind(clock, module, projector);
+				module.Start();
+				run.started = WaitUntil([&] { return module.DrivingProjector() && projector->light == 255; }, 10000);
+				module.Stop();
+			}
+			run.lightWrites = LightWrites(*projector);
+			run.finalLight = projector->light;
+			return run;
+		}
+
+		// A host-run module (the Config / Ctrl+I status line is DynamicDriveHost::StatusText) with
+		// led_idle_restore_s 1: one frame, then no video, so the module performs its idle restore while still running.
+		struct IdleRun
+		{
+			bool started = false;
+			bool statusShown = false;
+			bool restoredTo = false;
+			std::string status;
+			std::vector<int> lightWrites;
+		};
+
+		struct TempConfig
+		{
+			std::string path;
+			std::shared_ptr<ConfigFile> config = std::make_shared<ConfigFile>();
+			explicit TempConfig(const std::string& contents)
+			{
+				char directory[MAX_PATH]{}, file[MAX_PATH]{};
+				GetTempPathA(MAX_PATH, directory);
+				GetTempFileNameA(directory, "vpr", 0, file);
+				path = file;
+				std::ofstream(path, std::ios::trunc) << contents;
+				Assert::IsTrue(config->Load(path));
+			}
+			~TempConfig() { DeleteFileA(path.c_str()); }
+		};
+
+		struct HostStop
+		{
+			LedDrive::DynamicDriveHost& host;
+			LedDrive::DynamicDriveShared& shared;
+			~HostStop()
+			{
+				LedDrive::HostContext context;
+				context.frame = &shared;
+				host.StopForShutdown(context);
+				shared.Clear();
+			}
+		};
+
+		// `readBack`: the projector answers (pre-VP level known, `preVpLight`); else send-only (unknown).
+		// `waitForLevel`: the idle restore's expected LPW1 (waited for on the port).
+		IdleRun RunHostIdleRestore(bool readBack, int preVpLight, int waitForLevel)
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = preVpLight;
+			projector->contrast = 50;
+			const std::string projectorSection = std::string("[projector.default]\n") +
+				"protocol: barco_ascii\n"
+				"port: COM9\n"
+				"ack_timeout_ms: 60\n"
+				"min_command_gap_ms: 0\n"
+				"max_levels_per_command: 0\n"
+				"terminator: cr\n" +
+				(readBack ? "read_back: on\n" : "read_back: off\n");
+			TempConfig config(projectorSection +
+				"[led_drive.default]\n"
+				"enabled: on\n"
+				"mode: compensate\n"
+				"led_idle_restore_s: 1\n");
+			IdleRun run;
+			std::mutex state;
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			LedDrive::DynamicDriveShared shared(walkObserver);
+			LedDrive::DynamicDriveHost host(state);
+			HostStop stop{ host, shared };
+			host.SetPortFactoryForTest([projector] { return std::make_unique<FakePort>(projector); });
+			LedDrive::HostContext context;
+			context.frame = &shared;
+			context.projectorAllowed = true;
+			{
+				std::lock_guard<std::mutex> lock(state);
+				host.ApplySnapshot(config.config, std::string(), context);
+			}
+			const std::shared_ptr<LedDrive::LedDriveModule> module = host.Module();
+			if (!module)
+				return run;
+			run.started = WaitUntil([&] { return module->DrivingProjector() && projector->light == 255; }, 10000);
+			if (!run.started)
+				return run;
+			const size_t takeoverWrites = LightWrites(*projector).size();
+			module->BeginFrame(1, 0.0);   // video came: led_idle_restore_s counts from here
+			// The idle restore comes led_idle_restore_s (1 s) after the frame, at the module's next tick; 5 s bounds it.
+			run.restoredTo = WaitUntil([&]
+				{
+					const std::vector<int> writes = LightWrites(*projector);
+					return writes.size() > takeoverWrites && writes.back() == waitForLevel;
+				}, 5000);
+			run.statusShown = WaitUntil([&] { return host.StatusText().find(kUnknownLevelStatus) != std::string::npos; },
+				run.restoredTo ? 1000 : 0);
+			run.status = host.StatusText();
+			run.lightWrites = LightWrites(*projector);
+			return run;
+		}
+
+		std::wstring Describe(const std::vector<int>& levels)
+		{
+			std::wstring text;
+			for (const int level : levels)
+				text += std::to_wstring(level) + L" ";
+			return text;
+		}
+	}
+
+	TEST_CLASS(LedRestoreLevelTests)
+	{
+	public:
+		// The projector reports LPW1 120 at the takeover (the stand-in's level before VP; led_ceiling is 255).
+		// The takeover sets 255; the exit restore must send 120 back. RED at the base: it sends led_ceiling (255).
+		// Negative control (rule 14): ExitRestoreUsesLedCeilingWhenThePreVpLevelIsUnknown, same module and exit,
+		// sends 255 - so "the last LPW1 is 120" separates the two paths.
+		TEST_METHOD(ExitRestoreReturnsTheLedToThePreVpLevel)
+		{
+			const ExitRun run = RunTakeoverThenExit(ReadBackPort(), 120);
+			Assert::IsTrue(run.started, L"setup: the takeover must put the LED to led_ceiling (255)");
+			Assert::IsTrue(run.lightWrites.size() >= 2, L"setup: a takeover LPW1 and an exit LPW1");
+			Assert::AreEqual(255, run.lightWrites.front(), L"the takeover sets led_ceiling");
+			Assert::AreEqual(120, run.lightWrites.back(),
+				(L"the exit restore must return to the pre-VP level 120; LPW1 sent: " + Describe(run.lightWrites)).c_str());
+			Assert::AreEqual(120, run.finalLight, L"the projector ends at its pre-VP level");
+		}
+
+		// Read-back off: the takeover cannot read the level, so the exit restores led_ceiling (255), as at the base.
+		// GREEN at the base and after the fix (the contract's unknown branch keeps today's behaviour); it is the
+		// negative control of ExitRestoreReturnsTheLedToThePreVpLevel.
+		TEST_METHOD(ExitRestoreUsesLedCeilingWhenThePreVpLevelIsUnknown)
+		{
+			const ExitRun run = RunTakeoverThenExit(SendOnlyPort(), 120);
+			Assert::IsTrue(run.started, L"setup: the takeover must put the LED to led_ceiling (255)");
+			Assert::IsFalse(run.lightWrites.empty());
+			Assert::AreEqual(255, run.lightWrites.back(),
+				(L"unknown pre-VP level: the exit restore sends led_ceiling; LPW1 sent: " + Describe(run.lightWrites)).c_str());
+		}
+
+		// The idle restore (led_idle_restore_s) of a host-run module on a send-only port: the LED back to led_ceiling
+		// and the pinned status on the Dynamic Drive status line (DynamicDriveHost::StatusText: the line Config and
+		// Ctrl+I read), not only in the log. RED at the base: the status never contains the text.
+		// Negative control (rule 14): IdleRestoreReturnsToTheKnownPreVpLevelWithoutTheUnknownStatus - a known level
+		// must not show it, so the text is tied to the unknown branch.
+		TEST_METHOD(IdleRestoreShowsTheUnknownLevelStatusOnTheStatusLine)
+		{
+			const IdleRun run = RunHostIdleRestore(false, 120, 255);
+			Assert::IsTrue(run.started, L"setup: the host's module must take over the projector");
+			Assert::IsTrue(run.restoredTo, (L"the idle restore must send led_ceiling (255); LPW1 sent: " +
+				Describe(run.lightWrites)).c_str());
+			const std::wstring status(run.status.begin(), run.status.end());
+			Assert::IsTrue(run.statusShown, (L"the status line must say \"restored to led_ceiling (pre-VP level unknown)\"; it is: " +
+				status).c_str());
+		}
+
+		// The same idle restore with read-back on: the takeover read 120, so the idle restore sends 120 and the
+		// unknown-level status does not appear. RED at the base (the idle restore sends led_ceiling).
+		TEST_METHOD(IdleRestoreReturnsToTheKnownPreVpLevelWithoutTheUnknownStatus)
+		{
+			const IdleRun run = RunHostIdleRestore(true, 120, 120);
+			Assert::IsTrue(run.started, L"setup: the host's module must take over the projector");
+			Assert::IsTrue(run.restoredTo, (L"the idle restore must return to the pre-VP level 120; LPW1 sent: " +
+				Describe(run.lightWrites)).c_str());
+			const std::wstring status(run.status.begin(), run.status.end());
+			Assert::IsFalse(run.statusShown, (L"a known pre-VP level must not show the unknown-level status: " + status).c_str());
+		}
+	};
+}

@@ -14,7 +14,10 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 #include <VideoFrameEncoding.h>   // PKG-INA2 B1: the source range override row names the RGB encoding
 
+#include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -26,6 +29,37 @@ namespace FallbackCatalogTest
 	namespace
 	{
 		bool Has(const Decision& d, const char* text) { return d.reason.find(text) != std::string::npos; }
+
+		// The text of a VP-V source file (path relative to src\VP-V), line and block comments removed.
+		std::string VpvSourceWithoutComments(const char* relative)
+		{
+			std::string path = __FILE__;
+			std::replace(path.begin(), path.end(), '/', '\\');
+			path.resize(path.rfind("\\tests\\") + 1);
+			std::ifstream file(path + relative, std::ios::binary);
+			const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+			std::string out;
+			out.reserve(text.size());
+			for (size_t i = 0; i < text.size(); ++i)
+			{
+				if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '/')
+				{
+					while (i < text.size() && text[i] != '\n')
+						++i;
+					out += '\n';
+				}
+				else if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/'))
+						++i;
+					++i;
+				}
+				else
+					out += text[i];
+			}
+			return out;
+		}
 	}
 
 	TEST_CLASS(FallbackCatalogTests)
@@ -100,6 +134,29 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
 		}
 
+		// P-N4-VISIBLE: "bill settings replaced" is a catalog id like every other (AllIds, so the
+		// one-time notice and the plain-text coverage see it) and has its own plain sentence, not the
+		// generic fall-through. Same API as FallbackPlainTextTests::EveryCatalogIdHasItsOwnSentence;
+		// the sentence wording is not pinned here.
+		TEST_METHOD(BillChoicesReplacedIsCataloguedWithItsOwnSentence)
+		{
+			const std::string id = BillChoicesReplaced("lanczos replaced by auto (VP-V)").id;
+			Assert::AreEqual(std::string("bill settings replaced"), id);
+			const std::vector<std::string> ids = AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), id) != ids.end(),
+				L"FallbackCatalog::AllIds must list 'bill settings replaced'");
+			Assert::AreEqual(1, static_cast<int>(std::count(ids.begin(), ids.end(), id)), L"listed once");
+
+			const std::string direct = FallbackPlainText::Sentence(id);
+			Assert::IsFalse(direct.empty(), L"FallbackPlainText::Sentence must have a sentence for 'bill settings replaced'");
+			const std::string unknownPrefix = "A processing step was switched off";
+			const std::string text = FallbackNoticeText(id, std::string());
+			Assert::IsFalse(text.empty(), L"sentence is empty");
+			Assert::IsTrue(text.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"id fell through to the generic default");
+			Assert::IsTrue(text != id, L"sentence is the raw id");
+			Assert::IsTrue(text.find(' ') != std::string::npos, L"sentence is not a sentence");
+		}
+
 		TEST_METHOD(DitherOnlyWhenTheSigmaDeltaWasAskedFor)
 		{
 			Assert::IsFalse(Dither(false, DitherDrop::UnsupportedDomain).engaged, L"not requested: libplacebo's dither is the setting");
@@ -120,6 +177,24 @@ namespace FallbackCatalogTest
 			const Decision mix = BtbWtw(true, BtbWtwClip::MixClipsBtb);
 			Assert::AreEqual(std::string("BTB/WTW"), mix.id);
 			Assert::IsTrue(Has(mix, "BTB clipped") && Has(mix, "smooth motion"));
+		}
+
+		// SW-COLOUR SCO-C-6 contract (sw-colour-spec.md): BtbWtwClip::Refused is appended after MixClipsBtb;
+		// BtbWtw(true, Refused, detail) engages the "BTB/WTW" entry with a reason containing `detail` (the refusal's
+		// Describe text). Fails at e25669215: the enumerator does not exist (compile).
+		// Negative controls: preserve off promises nothing (released); the refusal text is not one of the clip texts.
+		TEST_METHOD(BtbWtwRefusedEngagesAndNamesTheRefusal)
+		{
+			Assert::AreEqual(static_cast<int>(BtbWtwClip::MixClipsBtb) + 1, static_cast<int>(BtbWtwClip::Refused),
+				L"Refused is appended after MixClipsBtb");
+			const std::string detail = "off: HDR source tone/gamut mapped to the output";
+			const Decision refused = BtbWtw(true, BtbWtwClip::Refused, detail);
+			Assert::IsTrue(refused.engaged, L"a refusal clips BTB/WTW: engaged");
+			Assert::AreEqual(std::string("BTB/WTW"), refused.id);
+			Assert::IsTrue(Has(refused, detail.c_str()), L"the reason names the refusal");
+			Assert::IsFalse(Has(refused, "hook was disabled") || Has(refused, "frame mix") || Has(refused, "smooth motion"),
+				L"a refusal is not worded as one of the clip kinds");
+			Assert::IsFalse(BtbWtw(false, BtbWtwClip::Refused, detail).engaged, L"preserve off: nothing promised");
 		}
 
 		TEST_METHOD(RebaseFactorsAreOneWhenTheRebaseDoesNotRun)
@@ -715,6 +790,60 @@ namespace FallbackCatalogTest
 			// The plain sentence (spec, FallbackPlainText).
 			Assert::AreEqual(std::string("Your source range setting is not applied on the processor conversion path; the format's own range is used"),
 				std::string(FallbackPlainText::Sentence(id)), L"plain sentence");
+		}
+
+		// SW-REPAIR TD-12 (b) (p3-audit\sw-repair-spec.md, pinned contract): temporal_detail = on does nothing at runtime (TD v2 is
+		// not wired), and nothing visible said so. Contract: FallbackCatalog::TemporalDetailNotWired(bool settingOn), id
+		// "repair.temporal_detail.unwired", engaged iff settingOn with the reason "temporal detail: not wired in this build", listed
+		// in AllIds() (so FallbackPlainText has a sentence for it). RED at e25669215 by compile (no builder).
+		// Negative control: the setting off releases the entry, and a registry that only ever sees "off" never lists it.
+		TEST_METHOD(TemporalDetailNotWiredIsVisibleOnlyWhileTheSettingIsOn)
+		{
+			const char* const id = "repair.temporal_detail.unwired";
+			const Decision on = TemporalDetailNotWired(true);
+			Assert::AreEqual(std::string(id), on.id, L"stable id");
+			Assert::IsTrue(on.engaged, L"the setting on: engaged");
+			Assert::AreEqual(std::string("temporal detail: not wired in this build"), on.reason, L"the pinned reason");
+			const Decision off = TemporalDetailNotWired(false);
+			Assert::AreEqual(std::string(id), off.id, L"released under the same id");
+			Assert::IsFalse(off.engaged, L"the setting off: released");
+			const std::vector<std::string> ids = AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string(id)) != ids.end(), L"AllIds lists the entry");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence(id)).empty(), L"FallbackPlainText has a sentence for the entry");
+
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, on), L"engaging changes the heading");
+			Assert::IsFalse(Sync(registry, TemporalDetailNotWired(true)), L"the same state every frame changes nothing");
+			Assert::IsTrue(registry.Engaged(id), L"listed while the setting is on");
+			Assert::IsTrue(Sync(registry, off), L"switching the setting off releases it");
+			Assert::IsFalse(registry.Engaged(id), L"released");
+
+			FallbackStatus::Registry neverOn;
+			Assert::IsFalse(Sync(neverOn, off), L"negative control: off from the start changes nothing");
+			Assert::IsFalse(Sync(neverOn, TemporalDetailNotWired(false)), L"negative control: off every frame changes nothing");
+			Assert::IsFalse(neverOn.Engaged(id), L"negative control: off never lists the entry");
+		}
+
+		// SW-REPAIR TD-12 (b): the entry is synced at the existing per-frame fallback sync point of the VP-V host
+		// (segments\CoreSegments.inl, where the per-frame SyncFallback calls are, e.g. FallbackCatalog::RateAssumed; no Bill
+		// file), from the temporal_detail setting (VpvRendererFields::temporalDetail). RED at e25669215: no call site.
+		// Control: the same reader finds the existing RateAssumed sync in that file, so a miss is not a read failure.
+		TEST_METHOD(TemporalDetailNotWiredIsSyncedAtThePerFrameSyncPoint)
+		{
+			const std::string text = VpvSourceWithoutComments("segments\\CoreSegments.inl");
+			Assert::IsTrue(text.find("SyncFallback(FallbackCatalog::RateAssumed(") != std::string::npos,
+				L"control: the reader finds the existing per-frame RateAssumed sync in CoreSegments.inl");
+			const size_t call = text.find("FallbackCatalog::TemporalDetailNotWired(");
+			Assert::IsTrue(call != std::string::npos, L"CoreSegments.inl calls FallbackCatalog::TemporalDetailNotWired");
+			// Handed to SyncFallback directly (SyncFallback(FallbackCatalog::TemporalDetailNotWired(...))) or through a local
+			// decision synced in the next statements.
+			const size_t before = call >= 40 ? call - 40 : 0;
+			const bool direct = text.substr(before, call - before).find("SyncFallback(") != std::string::npos;
+			const bool next = text.substr(call, 300).find("SyncFallback(") != std::string::npos;
+			Assert::IsTrue(direct || next, L"the decision is handed to SyncFallback at the call site");
+			const size_t from = call >= 400 ? call - 400 : 0;
+			Assert::IsTrue(text.substr(from, 800).find("temporalDetail") != std::string::npos,
+				L"the decision is taken from the temporal_detail setting (temporalDetail)");
 		}
 	};
 }

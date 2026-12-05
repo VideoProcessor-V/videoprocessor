@@ -18,7 +18,7 @@ namespace NvOpticalFlow
 		struct SessionTable
 		{
 			std::mutex mutex;
-			std::map<uint64_t, int> open[2], peak[2];
+			std::map<uint64_t, int> open[3], peak[3];
 			unsigned long long violations = 0;
 		};
 		SessionTable& Table()
@@ -26,7 +26,7 @@ namespace NvOpticalFlow
 			static SessionTable* table = new SessionTable();   // never destroyed: an engine may close during static teardown
 			return *table;
 		}
-		int Index(SessionKind kind) { return kind == SessionKind::Engine ? 0 : 1; }
+		int Index(SessionKind kind) { return kind == SessionKind::Engine ? 0 : kind == SessionKind::Hinted ? 1 : 2; }
 
 		using CreateInstance = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_D3D11_API_FUNCTION_LIST*);
 		NV_OF_D3D11_API_FUNCTION_LIST* List(void* p) { return static_cast<NV_OF_D3D11_API_FUNCTION_LIST*>(p); }
@@ -50,7 +50,7 @@ namespace NvOpticalFlow
 		SessionTable& t = Table();
 		std::lock_guard<std::mutex> lock(t.mutex);
 		int& now = t.open[Index(kind)][adapter];
-		if (kind == SessionKind::Engine && now >= 1)
+		if ((kind == SessionKind::Engine || kind == SessionKind::Camera) && now >= 1)
 			++t.violations;
 		++now;
 		int& high = t.peak[Index(kind)][adapter];
@@ -111,7 +111,7 @@ namespace NvOpticalFlow
 	{
 		SessionTable& t = Table();
 		std::lock_guard<std::mutex> lock(t.mutex);
-		t.open[0].clear(); t.open[1].clear(); t.peak[0].clear(); t.peak[1].clear();
+		for (int i = 0; i < 3; ++i) { t.open[i].clear(); t.peak[i].clear(); }
 		t.violations = 0;
 	}
 
@@ -133,11 +133,11 @@ namespace NvOpticalFlow
 		if (f && handle)
 			f->nvOFDestroy(static_cast<NvOFHandle>(handle));
 		if (handle)
-			Sessions::Closed(SessionKind::Engine, sessionAdapter);
+			Sessions::Closed(sessionKind, sessionAdapter);
 		handle = nullptr;
 	}
 
-	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts)
+	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts, SessionKind kind)
 	{
 		Close();
 		error.clear();
@@ -177,7 +177,8 @@ namespace NvOpticalFlow
 		}
 		handle = h0;
 		sessionAdapter = Sessions::AdapterKey(deviceIn);
-		Sessions::Opened(SessionKind::Engine, sessionAdapter);   // SK-MV: the one-engine guard counts the open session
+		sessionKind = kind;
+		Sessions::Opened(sessionKind, sessionAdapter);   // SK-MV: the one-engine guard counts the open session (P-NVOF-SPLIT: Engine or Camera)
 		device = deviceIn;
 		context = contextIn;
 		width = w;

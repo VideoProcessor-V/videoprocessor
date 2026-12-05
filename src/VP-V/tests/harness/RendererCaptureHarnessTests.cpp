@@ -25,6 +25,7 @@
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/BaselineRenderer.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>   // PKG-INA1: the DM-loss fixture precondition
+#include <VP-V/modules/input/capture/GpuRgbUnpack.h>   // X1: the kernel texture's repr (the expected value of the repeat test)
 
 #include <DisplayMode.h>
 #include <IRenderer.h>
@@ -635,7 +636,8 @@ namespace
 		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
 		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
 		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR",
-		L"VP_TEST_RGB_UNPACK_FAIL" };   // PKG-INA2: the forced native RGB GPU unpack failure
+		L"VP_TEST_RGB_UNPACK_FAIL",   // PKG-INA2: the forced native RGB GPU unpack failure
+		L"VP_TEST_RGB_CPU_FAIL" };   // X5 (B-FC2): the forced native RGB CPU conversion failure (throw:N / false:N)
 
 	// Both copies of the environment: the tests set these through the Win32 block
 	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
@@ -3526,6 +3528,16 @@ namespace Tests
 				"glsl_file: Temporal sigma-delta.glsl\nparam_motion_compensation: 1\n";
 		}
 
+		// SW-OUTPUT SCO-O-9 (Gemini G7b; integrator ruling 2026-12-05, option 2): what backs the sigma-delta's codes
+		// independently. This capture test and the expanded-shader byte golden (OutputDomainSearchTests.cpp, re-pinned four times
+		// under waivers) are both A/B or text forms: neither derives a code from first principles, and the capture hashes cannot
+		// be re-derived from a CPU model here (the capture is post-quantiser; the model needs the pre-quantiser float input, the
+		// per-refresh noise phase and the carried residual, and the harness has no tap for them). The independent derivation is
+		// DitherNeedWarpTests::DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel (SigmaDeltaHookTests.cpp, WARP): the CPU
+		// model SigmaDeltaDomain::QuantiseStep + Ign (P6-DITHERMODEL: mirrors the shader's code_min black clamp and exact-code
+		// zeroing) fitted once per grey (phase, arrival x), then equal code-for-code on the plain and three raised-amplitude runs.
+		// Its shader-mutant control, DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel, shows the equality can fail (the noise
+		// scaled by 1.5 in a loaded copy leaves the model). A shader change that moves this capture must keep both passing.
 		BEGIN_TEST_METHOD_ATTRIBUTE(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -8969,7 +8981,6 @@ namespace Tests
 			// Control 2: r210 limited presents exactly r210 auto (no change).
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("Ina2R210FullRangeMatchesR10bThroughTheRenderer")) return;
-			const ScratchCaptureFolder shots(L"vp-ina2-a3");
 			auto present = [&](VideoFrameEncoding e, const char* range) -> std::vector<int>
 			{
 				const std::string name = Ina2EncodingName(e) + " " + range;
@@ -9013,7 +9024,6 @@ namespace Tests
 			// pathway with the same settings lists nothing of it (no leak from the VP-V runs before it).
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("Ina2SourceRangeOverrideIsListedOnTheCpuRgbPath")) return;
-			const ScratchCaptureFolder shots(L"vp-ina2-b2");
 			const std::string id = "source range override";
 			auto run = [&](VideoFrameEncoding e, const std::string& settings, const std::string& name) -> RunResult
 			{
@@ -9162,7 +9172,6 @@ namespace Tests
 			// the CPU route, no failure). RED on c9a7edae8 (no hook) and on c9a7 + C0 (aborts); GREEN with C.
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("Ina2InFlightRgbFramesAreConvertedAfterAForcedUnpackFailure")) return;
-			const ScratchCaptureFolder shots(L"vp-ina2-c1");
 			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
 			const std::wstring one = L"1";
 			for (const VideoFrameEncoding e : { VideoFrameEncoding::R210, VideoFrameEncoding::BGRA_8BIT })
@@ -9204,7 +9213,320 @@ namespace Tests
 			}
 		}
 
+		// ---- X5 = B-FC2 reopened (red team): a failed CPU conversion of an in-flight native RGB frame after the GPU unpack
+		// session fallback is listed under its own id "native RGB CPU conversion", released by the next good conversion, and
+		// never overwrites the GPU session row "native RGB GPU unpack".
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow)
+		{
+			// The INA2 C1-C3 setup: r210 still picture, native_rgb_ingest on, VP_TEST_RGB_UNPACK_FAIL=1. The first draw's GPU
+			// unpack fails (FinishSession engages the session row), new frames take Bill's CPU route (ChooseRoute sees
+			// rgbGpuFailed), and every frame already converted as raw RGB, the failing one included, reaches
+			// ImplState::UnpackRgbOnCpu through RgbCpuFallbackUpload. Those frames were all converted before the first draw,
+			// so their count K is the largest "Capture raw route: up to K capture buffers held" logged before the GPU failure
+			// line (nothing is released before the first draw). The seam fails the first N calls that reach the formatter;
+			// N = 1 (the smallest the contract allows) leaves K - 1 later calls to succeed, so K >= 2 is a precondition.
+			// For VP_TEST_RGB_CPU_FAIL=throw:1 and =false:1: a "Fallbacks engaged: " line names "native RGB CPU conversion (";
+			// a later heading of the same registry (it still names the GPU row) no longer does, nor does the final status;
+			// every heading naming the GPU row carries the control's session reason; exactly N frames are aborted.
+			// Negative control (run first): the same run without VP_TEST_RGB_CPU_FAIL never names the CPU-conversion row.
+			// RED at e439a276e: the seam is absent, so the variable is inert and no "native RGB CPU conversion" row is ever
+			// engaged (the throw exit only logs, the false exit is silent). The c5c045cf0 variant (no seam either) engaged the
+			// GPU id from the catch, which the session-reason check below rejects.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow")) return;
+			const std::string cpuId = "native RGB CPU conversion", gpuId = "native RGB GPU unpack";
+			const std::string heading = "Fallbacks engaged: ", gpuFailed = "Native RGB ingest: the GPU unpack failed";
+			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
+			const std::string settings = "native_rgb_ingest: on\n" + Ina2Quiet();
+			const std::wstring one = L"1";
+			const int failures = 1;
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+
+			SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", nullptr);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+			const RunResult control = Ina2StillRun(VideoFrameEncoding::R210, settings);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+			const int inFlight = X5RawFramesHeldBefore(control, gpuFailed);
+			const std::string sessionReason = X5ReasonOf(control.fallbacksStatus, gpuId);
+			Logger::WriteMessage(("X5 control: K " + std::to_string(inFlight) + "; " + control.fallbacksStatus + "\n").c_str());
+			Assert::IsTrue(control.presented && control.Logged(gpuFailed), (L"control: the forced GPU failure ran\n" + control.Tail()).c_str());
+			Assert::IsFalse(control.Logged(cpuId), (L"control: the CPU-conversion row never appears\n" + control.Tail()).c_str());
+			Assert::IsTrue(control.fallbacksStatus.find(cpuId) == std::string::npos,
+				HarnessWide("control: not in the final status: " + control.fallbacksStatus).c_str());
+			Assert::AreEqual(0, Ina2CountLogged(control, abortLine), (L"control: no frame aborted\n" + control.Tail()).c_str());
+			Assert::IsFalse(sessionReason.empty(), HarnessWide("control: the GPU session row: " + control.fallbacksStatus).c_str());
+			Assert::IsTrue(inFlight >= failures + 1, HarnessWide("precondition: K = " + std::to_string(inFlight) +
+				" raw frames reach the CPU conversion; N + 1 = " + std::to_string(failures + 1) + " are needed").c_str());
+
+			for (const std::string mode : { "throw", "false" })
+			{
+				const std::string spec = mode + ":" + std::to_string(failures);
+				const std::wstring value(spec.begin(), spec.end());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+				SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", &value);
+				const RunResult r = Ina2StillRun(VideoFrameEncoding::R210, settings);
+				SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", nullptr);
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const std::string name = "X5 " + spec;
+				Logger::WriteMessage((name + ": aborts " + std::to_string(Ina2CountLogged(r, abortLine)) + "; " + r.fallbacksStatus + "\n").c_str());
+				Assert::IsTrue(r.presented && r.Logged(gpuFailed), (HarnessWide(name + ": the forced GPU failure ran\n") + r.Tail()).c_str());
+				size_t engaged = r.log.size();
+				for (size_t i = 0; i < r.log.size(); ++i)
+				{
+					if (r.log[i].find(heading) == std::string::npos || r.log[i].find(cpuId + " (") == std::string::npos)
+						continue;
+					engaged = i;
+					break;
+				}
+				Assert::IsTrue(engaged < r.log.size(), (HarnessWide(name + ": a heading names " + cpuId + " (\n") + r.Tail()).c_str());
+				bool released = false;
+				for (size_t i = engaged + 1; i < r.log.size(); ++i)
+				{
+					const std::string& line = r.log[i];
+					const bool sameRegistry = line.find(heading) != std::string::npos && line.find(gpuId + " (") != std::string::npos;
+					released = released || (sameRegistry && line.find(cpuId) == std::string::npos);
+				}
+				Assert::IsTrue(released, (HarnessWide(name + ": a later heading no longer names the row\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find(cpuId) == std::string::npos,
+					HarnessWide(name + ": released in the final status: " + r.fallbacksStatus).c_str());
+				for (const std::string& line : r.log)
+				{
+					if (line.find(heading) == std::string::npos || line.find(gpuId + " (") == std::string::npos)
+						continue;
+					Assert::AreEqual(sessionReason, X5ReasonOf(line, gpuId), HarnessWide(name + ": the GPU row keeps its reason: " + line).c_str());
+				}
+				Assert::AreEqual(sessionReason, X5ReasonOf(r.fallbacksStatus, gpuId),
+					HarnessWide(name + ": the final GPU row: " + r.fallbacksStatus).c_str());
+				Assert::AreEqual(failures, Ina2CountLogged(r, abortLine), (HarnessWide(name + ": only the forced frames dropped\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name + ": no unrecoverable picture").c_str());
+			}
+		}
+
+		// ---- X1 / A-1 (red team): Bill's SourceUploadBatch::Restore hands VP-V's GPU-unpacked RGB texture to a repeated
+		// temporal output; that output must still be described by the kernel's repr (GpuRgbUnpack::Repr), not Bill's.
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(A1RepeatedTemporalOutputKeepsTheKernelRgbRepr)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A1RepeatedTemporalOutputKeepsTheKernelRgbRepr)
+		{
+			// libplacebo smooth motion with the source at 0.4 x the display rate (2.5 outputs per source frame; 24p into 60 Hz
+			// on a 60 Hz panel): Bill's output loop draws each source frame more than once, and every draw after the first is a
+			// repeatedTemporalOutput whose planes SourceUploadBatch::Restore brings back (TryUploadRawOrDv is not called).
+			// A capture is asked for at every draw of a 1 s window, so draws of both kinds are captured; each sidecar records the
+			// repr of that draw's own source image (CaptureRenderedOutput's sourceImage = RenderLocked's image).
+			// RED at 7f7640ac0: FinishUploadedImageRepr re-applies the kernel repr only when this draw uploaded
+			// (drawUploadAttempted && drawUploadedRgbRaw, both reset for every draw in AnalyzeScene), so a restored draw keeps
+			// Bill's lines for nativeRgbUpload (sample and colour depth 10, shift 0, levels from the default AlphaNativeRgbLayout =
+			// FULL). r210: the kernel wrote 16-bit limited (depth 16/16, shift 0, LIMITED); R12B: 12 bits in 16 (shift 4).
+			// Negative control: native_rgb_ingest off (Bill's CPU formatter, two planes, repr rebuilt every draw from the
+			// formatter contract): the restored draws report the same repr as the uploaded ones, at the tip too.
+			// The presented codes of all captures of the still picture agree within 1 code (frame mixing of identical frames
+			// differs only by float rounding). Bill's temporal history keeps the first draw's frame, so this part holds at the
+			// tip as well: it guards the fix (the repeat must not present differently), the repr check is what is red.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("A1RepeatedTemporalOutputKeepsTheKernelRgbRepr")) return;
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R210, VideoFrameEncoding::R12B })
+			{
+				const std::string name = e == VideoFrameEncoding::R210 ? "r210" : "R12B";
+				// r210: the INA2 code picture (limited-range codes, below black and above white too); R12B: the harness picture.
+				g_harnessDvFrames.clear();
+				if (e == VideoFrameEncoding::R210)
+					g_harnessDvFrames = { Ina2CodePicture(e) };
+				const A1RepeatRun control = A1RunRepeats(e, "native_rgb_ingest: off\n", name + " ingest off (control)");
+				A1AssertRepeatsSampled(control);
+				Assert::IsFalse(control.r.Logged("Native RGB ingest: " + name + " unpacked on the GPU"),
+					HarnessWide(control.name + ": the CPU route ran").c_str());
+				for (const A1Capture& c : control.captures)
+				{
+					Assert::IsTrue(A1SameRepr(c, control.captures.front()), HarnessWide(control.name + ": every output reports one repr; " +
+						A1Describe(c) + " vs " + A1Describe(control.captures.front())).c_str());
+				}
+				const A1RepeatRun gpu = A1RunRepeats(e, "native_rgb_ingest: on\n", name + " ingest on");
+				A1AssertRepeatsSampled(gpu);
+				Assert::IsTrue(gpu.r.Logged("Native RGB ingest: " + name + " unpacked on the GPU"),
+					(HarnessWide(gpu.name + ": the GPU unpack ran\n") + gpu.r.Tail()).c_str());
+				Assert::IsFalse(gpu.r.Logged("Native RGB ingest: the GPU unpack failed"), HarnessWide(gpu.name + ": no fallback").c_str());
+				// The expected repr: what SetKernelRgbRepr writes for the kernel's rgba16 texture under source_range auto.
+				const GpuRgbUnpack::TextureRepr kernel = GpuRgbUnpack::Repr(e, GpuRgbUnpack::RangeOverride::Auto);
+				A1Capture want;
+				want.sampleDepth = 16;
+				want.colorDepth = kernel.colorDepth;
+				want.bitShift = kernel.bitShift;
+				want.levels = kernel.full ? "full" : "limited";
+				size_t wrong = 0;
+				std::string firstWrong;
+				for (const A1Capture& c : gpu.captures)
+				{
+					if (A1SameRepr(c, want))
+						continue;
+					if (wrong++ == 0)
+						firstWrong = A1Describe(c);
+				}
+				Logger::WriteMessage(("X1 " + gpu.name + ": " + std::to_string(wrong) + " of " + std::to_string(gpu.captures.size()) +
+					" captures without the kernel repr (" + A1Describe(want) + ")" + (wrong ? "; first: " + firstWrong : "") + "\n").c_str());
+				Assert::IsTrue(wrong == 0, HarnessWide(gpu.name + ": every output, restored repeats included, carries the kernel repr " +
+					A1Describe(want) + "; first wrong: " + firstWrong).c_str());
+				int w0 = 0, h0 = 0;
+				const std::vector<int> first = LoadCaptureCodesExact(gpu.captures.front().json, w0, h0);
+				Assert::IsFalse(first.empty(), HarnessWide(gpu.name + ": first capture read").c_str());
+				for (const A1Capture& c : gpu.captures)
+				{
+					int w = 0, h = 0;
+					const int diff = Ina2MaxCodeDiff(first, LoadCaptureCodesExact(c.json, w, h));
+					Assert::IsTrue(diff >= 0 && diff <= 1, HarnessWide(gpu.name + ": a repeated output presents the first output's codes within 1; " +
+						A1Describe(c) + " max diff " + std::to_string(diff)).c_str());
+				}
+			}
+		}
+
 	private:
+		// X1 helpers: one capture's sidecar facts, and one smooth-motion run with a capture asked for at every draw.
+		struct A1Capture
+		{
+			std::string json;
+			unsigned long long sequence = 0;
+			long long sampleDepth = -1, colorDepth = -1, bitShift = -1;
+			std::string levels;
+		};
+		struct A1RepeatRun
+		{
+			std::string name;
+			RunResult r;
+			std::vector<A1Capture> captures;
+			unsigned long long reusedOutputs = 0;   // Bill's "reused_outputs" (restored uploads), summed over the run's log
+			size_t repeatedCaptures = 0;            // captures of a source frame that an earlier capture already showed
+		};
+
+		static bool A1SameRepr(const A1Capture& a, const A1Capture& b)
+		{
+			return a.sampleDepth == b.sampleDepth && a.colorDepth == b.colorDepth && a.bitShift == b.bitShift && a.levels == b.levels;
+		}
+
+		static std::string A1Describe(const A1Capture& c)
+		{
+			return "source " + std::to_string(c.sequence) + " depth " + std::to_string(c.sampleDepth) + "/" + std::to_string(c.colorDepth) +
+				" shift " + std::to_string(c.bitShift) + " levels " + c.levels;
+		}
+
+		// A number field of a sidecar's text (-1 when missing).
+		static long long A1JsonNumber(const std::string& text, const std::string& field)
+		{
+			const std::string key = "\"" + field + "\": ";
+			const size_t k = text.find(key);
+			return k == std::string::npos ? -1 : std::atoll(text.c_str() + k + key.size());
+		}
+
+		static std::string A1JsonText(const std::string& text, const std::string& field)
+		{
+			const std::string key = "\"" + field + "\": \"";
+			const size_t k = text.find(key);
+			if (k == std::string::npos)
+				return std::string();
+			const size_t end = text.find('"', k + key.size());
+			return end == std::string::npos ? std::string() : text.substr(k + key.size(), end - k - key.size());
+		}
+
+		static A1Capture A1ReadCapture(const std::string& json)
+		{
+			A1Capture c;
+			c.json = json;
+			std::ifstream in(std::wstring(json.begin(), json.end()));
+			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			const long long sequence = A1JsonNumber(text, "source_sequence");
+			c.sequence = sequence < 0 ? 0 : static_cast<unsigned long long>(sequence);
+			c.sampleDepth = A1JsonNumber(text, "source_sample_depth");
+			c.colorDepth = A1JsonNumber(text, "source_color_depth");
+			c.bitShift = A1JsonNumber(text, "source_bit_shift");
+			c.levels = A1JsonText(text, "source_levels");
+			return c;
+		}
+
+		// Bill's per-interval "reused_outputs" line is an enhanced-log line: switched on in the loaded renderer DLL for the run.
+		static void A1SetRendererEnhancedLogging(bool on)
+		{
+			const HMODULE dll = GetModuleHandleA("VideoProcessorVPRenderer.dll");
+			const FARPROC proc = dll ? GetProcAddress(dll, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT) : nullptr;
+			if (proc)
+				reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(proc)(on);
+		}
+
+		static A1RepeatRun A1RunRepeats(VideoFrameEncoding e, const std::string& ingest, const std::string& name)
+		{
+			// 0.4 x the display rate: 2.5 outputs per source frame, so most draws are repeats (no fixed rate).
+			const double sourceHz = HarnessMonitorHz() * 0.4;
+			FramePlan plan = RatePlan(sourceHz);
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // a still picture: every output shows the same codes
+			// The window starts where the INA2 still runs capture (start-up and shader compiles done) and lasts 1 s.
+			const double windowStart = 2.5, windowEnd = 3.5;
+			// One tick per source frame; each asks again for 0.6 of a source period, so any draw in the window may take one.
+			const auto pollFor = std::chrono::microseconds(static_cast<int64_t>(0.6e6 / sourceHz));
+			bool enhancedSet = false;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!enhancedSet)
+				{
+					A1SetRendererEnhancedLogging(true);
+					enhancedSet = true;
+				}
+				if (t < windowStart || t >= windowEnd)
+					return;
+				const auto until = std::chrono::steady_clock::now() + pollFor;
+				do
+				{
+					CString status;
+					renderer.RequestRenderedOutputCapture(status);   // refused while one is queued: one capture per draw at most
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				} while (std::chrono::steady_clock::now() < until);
+			};
+			const std::string extra = ingest + Ina2Quiet() + "[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n";
+			A1RepeatRun run;
+			run.name = name;
+			run.r = Run(e, "standard", windowEnd + 1.0, true, extra, false, &plan);
+			A1SetRendererEnhancedLogging(false);
+			std::set<unsigned long long> seen;
+			const std::string reusedKey = "reused_outputs=";
+			for (const std::string& line : run.r.log)
+			{
+				const size_t reused = line.find("Alpha source upload diagnostic:") == std::string::npos ? std::string::npos : line.find(reusedKey);
+				if (reused != std::string::npos)
+					run.reusedOutputs += std::strtoull(line.c_str() + reused + reusedKey.size(), nullptr, 10);
+				const size_t done = line.find("Rendered-output capture complete");
+				const size_t m = done == std::string::npos ? std::string::npos : line.find("metadata=", done);
+				if (m == std::string::npos)
+					continue;
+				const size_t end = line.find(" raw_bytes=", m);
+				const A1Capture c = A1ReadCapture(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+				if (!seen.insert(c.sequence).second)
+					++run.repeatedCaptures;
+				run.captures.push_back(c);
+			}
+			Logger::WriteMessage(("X1 " + name + ": captures " + std::to_string(run.captures.size()) + ", of a source frame already captured " +
+				std::to_string(run.repeatedCaptures) + ", Bill's restored uploads " + std::to_string(run.reusedOutputs) + "\n").c_str());
+			return run;
+		}
+
+		// The premise of every X1 run: smooth motion drew repeats, Bill restored uploads, and repeats were captured.
+		static void A1AssertRepeatsSampled(const A1RepeatRun& run)
+		{
+			Assert::IsTrue(run.r.presented, (HarnessWide(run.name + ": frames presented\n") + run.r.Tail()).c_str());
+			Assert::IsTrue(run.r.Logged("Motion engine: libplacebo smooth motion"),
+				(HarnessWide(run.name + ": smooth motion is the engine\n") + run.r.Tail()).c_str());
+			Assert::IsTrue(run.reusedOutputs > 0, (HarnessWide(run.name + ": Bill's SourceUploadBatch restored uploads (reused_outputs > 0)\n") +
+				run.r.Tail()).c_str());
+			Assert::IsTrue(run.captures.size() >= 2 && run.repeatedCaptures > 0,
+				HarnessWide(run.name + ": a repeated output of a source frame was captured").c_str());
+			for (const A1Capture& c : run.captures)
+			{
+				Assert::IsTrue(c.sampleDepth > 0 && c.colorDepth > 0 && c.bitShift >= 0 && !c.levels.empty(),
+					HarnessWide(run.name + ": sidecar read: " + c.json).c_str());
+			}
+		}
+
 		// PKG-INA2 helpers.
 		static std::string Ina2EncodingName(VideoFrameEncoding e)
 		{
@@ -9275,6 +9597,40 @@ namespace Tests
 			for (size_t i = 0; i < a.size(); ++i)
 				most = (std::max)(most, std::abs(a[i] - b[i]));
 			return most;
+		}
+
+		// X5: the largest "Capture raw route: up to <n> capture buffers held at once" logged before the first line holding
+		// `marker` (0: none). Before the first draw no raw frame has been drawn, so it counts the raw frames in flight.
+		static int X5RawFramesHeldBefore(const RunResult& r, const std::string& marker)
+		{
+			const std::string key = "Capture raw route: up to ";
+			int most = 0;
+			for (const std::string& line : r.log)
+			{
+				if (line.find(marker) != std::string::npos)
+					break;
+				const size_t at = line.find(key);
+				if (at != std::string::npos)
+					most = (std::max)(most, std::atoi(line.c_str() + at + key.size()));
+			}
+			return most;
+		}
+
+		// X5: the parenthesised reason of `id` in a "Fallbacks engaged: " heading, nested parentheses kept ("": not named).
+		static std::string X5ReasonOf(const std::string& heading, const std::string& id)
+		{
+			const size_t at = heading.find(id + " (");
+			if (at == std::string::npos)
+				return std::string();
+			const size_t start = at + id.size() + 2;
+			int depth = 1;
+			for (size_t i = start; i < heading.size(); ++i)
+			{
+				depth += heading[i] == '(' ? 1 : heading[i] == ')' ? -1 : 0;
+				if (depth == 0)
+					return heading.substr(start, i - start);
+			}
+			return std::string();
 		}
 
 		static int Ina2CountLogged(const RunResult& r, const std::string& text)

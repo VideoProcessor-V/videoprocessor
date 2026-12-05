@@ -161,6 +161,16 @@ namespace SoakCommon
 	{
 		static constexpr const char* kRepairActive = "output encoding repair active";
 		static constexpr const char* kKnownPreOutputBug = "Attempted to modify an immutable shader!";
+		// Logged once by every renderer creation (VpvRenderer.cpp, "VP build identity: module=renderer ..."). A new
+		// renderer has not activated the repair yet: the allowance ends there (train-2 review S1).
+		static constexpr const char* kRendererCreated = "VP build identity: module=renderer";
+		// The host's fallback line when libplacebo disabled the repair hook: the picture is unencoded, the leg fails
+		// and the allowance ends.
+		static constexpr const char* kRepairDisabled = "output encoding repair was disabled";
+		// Per rendered frame, the 7.360.1 symptom is logged once or twice (the audit's measure); more is not the
+		// known bug. Slack for render attempts not yet resolved when the leg reads the count: twice the queue depth.
+		static constexpr long long kKnownBugPerFrame = 2;
+		static constexpr long long kRenderAttemptSlack = 16;
 
 		bool repairActive = false;
 		int allowedKnownBug = 0;
@@ -186,6 +196,13 @@ namespace SoakCommon
 		// True when `line` fails the leg. Lines are fed in log order.
 		bool Fails(const std::string& line)
 		{
+			if (line.find(kRendererCreated) != std::string::npos)
+				repairActive = false;
+			if (line.find(kRepairDisabled) != std::string::npos)
+			{
+				repairActive = false;
+				return true;
+			}
 			if (line.find(kRepairActive) != std::string::npos)
 				repairActive = true;
 			if (line.find("libplacebo [fatal]") != std::string::npos)
@@ -200,5 +217,23 @@ namespace SoakCommon
 			}
 			return true;
 		}
+
+		// More accepted known-bug lines than the renderers can have produced: not the known bug. `renderAttempts`
+		// is the leg's render attempts summed over its renderer instances; negative = unknown (no bound applied).
+		bool BudgetExceeded(long long renderAttempts) const
+		{
+			if (renderAttempts < 0)
+				return false;
+			return allowedKnownBug > kKnownBugPerFrame * (renderAttempts + kRenderAttemptSlack);
+		}
 	};
+
+	// The renderer's render attempts so far (latestGpuSubmissionSerial); -1 when it cannot say.
+	inline long long RenderAttempts(IVideoRenderer* renderer)
+	{
+		RendererRenderLoad load{};
+		if (!renderer || !renderer->GetRenderLoad(load))
+			return -1;
+		return static_cast<long long>(load.latestGpuSubmissionSerial);
+	}
 }

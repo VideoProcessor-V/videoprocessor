@@ -1886,19 +1886,20 @@ namespace SoakCommon
 		return v;
 	}
 
-	// For latency consumers whose claim is NOT "stall-free" (live toggles, deliberate overload, accuracy/drift legs):
-	// measure on fresh samples only. Fails closed when the submission counter is unavailable or fewer than minFresh
-	// fresh samples exist; stale samples are written to the test log with the per-sample list, never dropped silently.
-	inline std::vector<LatencySample> RequireFreshLatencySamples(const std::vector<LatencySample>& samples, size_t minFresh,
-		const std::string& label)
+	// P-LATENCY rework (R1-B1): the single entry point for every soak phase that consumes ExitLatencyMs samples (except
+	// the Phase 13 per-run B1, which calls EvaluateLegLatency with its rate-aware ceiling). Fails the leg on ANY non-pass
+	// verdict of SoakInvariants::EvaluateLatencyWindow: a stale sample in the window is a "render stall" failure with
+	// the per-sample list; no samples, an unavailable counter or fewer than spec.minSamples samples fail closed. It never
+	// filters: on return every sample of the window is fresh, and the caller's (unchanged) bar uses exactly those.
+	inline const std::vector<LatencySample>& RequireStallFreeLatencyWindow(const std::vector<LatencySample>& samples,
+		const SoakInvariants::LatencyWindowSpec& spec, const std::string& legName)
 	{
 		const SoakInvariants::LatencyGaugeVerdict v =
-			EvaluateLegLatency(samples, std::numeric_limits<double>::infinity(), label);
-		Assert::IsTrue(v.kind != SoakInvariants::LatencyGaugeVerdictKind::CounterUnavailable, WideOf(v.message).c_str());
-		Assert::IsTrue(v.freshCount >= minFresh,
-			WideOf(label + ": only " + std::to_string(v.freshCount) + " fresh ExitLatencyMs samples of " +
-				std::to_string(samples.size()) + " (need " + std::to_string(minFresh) + "); samples:" + v.sampleTable).c_str());
-		return SoakInvariants::FreshLatencyGaugeSamples(samples);
+			SoakInvariants::EvaluateLatencyWindow(samples, spec, legName, std::numeric_limits<double>::infinity());
+		if (!v.Passed())
+			Logger::WriteMessage(("[latency-freshness] " + v.message + "\n").c_str());
+		Assert::IsTrue(v.Passed(), WideOf(v.message).c_str());
+		return samples;
 	}
 
 	struct ExactLogTokenCounts
@@ -1953,6 +1954,9 @@ namespace SoakCommon
 		int logErrorsOrNans = 0;
 		// soak-shader B1: libplacebo 7.360.1 PRE_OUTPUT-bug lines accepted because the repair was active.
 		int allowedKnownPreOutputErrors = 0;
+		// soak-shader S1: render attempts of the leg, summed over its renderer instances (-1 = unknown); bounds
+		// the accepted known-bug lines (LibplaceboErrorScan::BudgetExceeded).
+		long long renderAttempts = -1;
 		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
@@ -2147,6 +2151,13 @@ namespace SoakCommon
 			}
 		}
 		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
+		if (libplaceboErrors.BudgetExceeded(out.renderAttempts))
+		{
+			++out.logErrorsOrNans;
+			if (out.errorDetail.empty())
+				out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
+					") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
+		}
 	}
 
 	inline std::string LogTail(const std::vector<std::string>& log, size_t maxLines = 25)
@@ -2441,6 +2452,11 @@ namespace SoakCommon
 				const bool prevOwnsHwnd = handle.ownsHwnd;
 				// soak-shader: close the old instance's counter window; the new instance is measured from its
 				// first rendered frame of this leg (its counter starts at zero with its own pl_cache).
+				{
+					const long long attempts = RenderAttempts(handle.renderer);
+					if (attempts >= 0)
+						res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+				}
 				if (compileWindow.open)
 				{
 					compileWindow.Close(SampleShaderCompiles(handle.extension), "a mid-leg rebuild");
@@ -2720,6 +2736,11 @@ namespace SoakCommon
 				compileWindow.Fail("the rebuilt renderer never rendered a frame of this leg");
 		}
 
+		{
+			const long long attempts = RenderAttempts(handle.renderer);
+			if (attempts >= 0)
+				res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+		}
 		const auto closeStart = std::chrono::steady_clock::now();
 		handle.Close();
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(

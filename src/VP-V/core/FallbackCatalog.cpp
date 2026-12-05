@@ -66,6 +66,14 @@ namespace FallbackCatalog
 			(detail.empty() ? std::string() : ": " + detail));
 	}
 
+	Decision OutputEncodingRepairDisabled(bool disabled)
+	{
+		const char* const id = "output.encoding_repair";
+		if (!disabled)
+			return Released(id);
+		return Engaged(id, "output encoding repair disabled by libplacebo");
+	}
+
 	Decision DitherVectorsMatcherField(bool recent)
 	{
 		if (!recent)
@@ -107,6 +115,8 @@ namespace FallbackCatalog
 	{
 		if (!preserveRequested || clip == BtbWtwClip::None)
 			return Released("BTB/WTW");
+		if (clip == BtbWtwClip::Refused)
+			return Engaged("BTB/WTW", detail.empty() ? std::string("not kept") : "not kept: " + detail);
 		const char* why = clip == BtbWtwClip::HookFailed ? "clipped: the carry hook was disabled by libplacebo" :
 			clip == BtbWtwClip::FrameMixing ? "clipped: libplacebo's frame mix" :
 			"BTB clipped on mixed refreshes (libplacebo smooth motion; VP's motion engine keeps both)";
@@ -249,21 +259,36 @@ namespace FallbackCatalog
 		return Engaged("bill settings replaced", replacements);
 	}
 
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
+	// Built from the state, never a fixed string: the shared stream's hints (the everyday setting, de-judder / interpolation / statistics,
+	// also while the camera fit is on) and the camera stream's own state (own session, unhinted / hinted by the diagnostic / unavailable).
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
 	{
-		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the whole shared pair stream (all consumers): ";
-		s += cameraActive ? "camera fit active, its setting governs every pair, de-judder and interpolation included"
-			: "camera fit inactive, the everyday setting governs";
+		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the shared pair stream (de-judder, interpolation and "
+			"every other consumer; the everyday setting governs it, also while the camera fit is on); camera fit: ";
+		if (!cameraActive)
+			s += "inactive, no second session";
+		else if (cameraUnavailable)
+			s += "its own optical-flow stream is unavailable (the second session could not open)";
+		else
+			s += std::string("its own optical-flow session, ") + (cameraOn ? "hinted by the diagnostic setting" : "unhinted");
 		s += std::string(" (settings: camera fit ") + (cameraOn ? "ON" : "off") + ", everyday " + (otherOn ? "ON" : "off") +
 			"; defaults camera off, everyday ON; VP_NVOF_TEMPORAL_HINTS=1 is the camera diagnostic opt-in)";
 		return s;
 	}
 
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
 	{
 		if (!cameraActive && inForce && !cameraOn && otherOn)
 			return Released("nvof temporal hints");
-		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn));
+		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn, cameraUnavailable));
+	}
+
+	Decision NvofCameraSession(bool wanted, bool open, const std::string& error)
+	{
+		if (!wanted || open)
+			return Released("nvof camera session");
+		return Engaged("nvof camera session", "camera fit needs its own optical-flow session: " + (error.empty() ? std::string("it is not open") : error) +
+			"; the camera fit is paused (it never reads the shared, hinted stream); the other motion consumers are unaffected");
 	}
 
 	Decision MotionEnginePressure(bool pressured)
@@ -985,6 +1010,13 @@ namespace FallbackCatalog
 		return Engaged("rate assumed", reason);
 	}
 
+	Decision TemporalDetailNotWired(bool settingOn)
+	{
+		if (!settingOn)
+			return Released("repair.temporal_detail.unwired");
+		return Engaged("repair.temporal_detail.unwired", "temporal detail: not wired in this build");
+	}
+
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged)
 	{
 		if (keyOff)
@@ -1095,6 +1127,7 @@ namespace FallbackCatalog
 			"appearance: calibration LUT",
 			"appearance: L11 reference mode",
 			"appearance: output transfer",
+			"bill settings replaced",
 			"BTB/WTW",
 			"calibration LUT",
 			"calibration LUT: display mapping",
@@ -1125,6 +1158,7 @@ namespace FallbackCatalog
 			"grain_sep.repeat_gate_off",
 			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
+			"input.scene_cut_u7_unknown",
 			"motion",
 			"motion ahead P1",
 			"motion consumers",
@@ -1136,15 +1170,19 @@ namespace FallbackCatalog
 			"motion_field_ahead",
 			"motion_lookahead_capped",
 			"native readback",
+			"native RGB CPU conversion",
+			"nvof camera session",
 			"nvof sessions",
 			"nvof temporal hints",
 			"occlusion mask",
 			"output range",
 			"output request",
 			"output scaling",
+			"output.encoding_repair",
 			"presentation",
 			"re-base",
 			"refresh rate",
+			"repair.temporal_detail.unwired",
 			"resync_seal",
 			"resync_storm",
 			"retired setting value",

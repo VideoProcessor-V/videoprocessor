@@ -3,6 +3,7 @@
 
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
@@ -28,7 +29,8 @@
 //  4. STATS  one workgroup per tile: G1 in shared memory, the bands, per tile (E1, E2, E3, mu),
 //            the quiet sub-block energies and the low band's change energy against the
 //            previous frame's L2 (along the vector where trusted)     (reads the plane once)
-//  5. GRAIN  per tile: neutral fallback when P11 re_s4 is absent      (tile grid)
+//  5. GRAIN  per tile: grain level N from the shared P11 re_s4 (or the shared P10 blocks / the on-plane GrainSplit on a
+//            cropped or rebased plane). When none is available Apply gates off before any pass (result = source). (tile grid)
 //  6. REF    per tile: smoothed statistics, carried references, gains (tile grid; takes restart_all uniform directly)
 //  7. APPLY  per pixel: G1 again in shared memory, the pixel split, the gains -> 16-bit output
 //                                                                     (reads once, writes once)
@@ -37,11 +39,19 @@
 // extra - and the next new frame compares against the frame before it, not that picture). A
 // picture of another geometry (the crossfade's path being left) runs 1-3 and 7 on textures of
 // its own, the gains read at the same picture position.
+//
+// P-REPAIR E1 (stack order): texture restore runs AFTER the debander (and after detail pulse when that runs). A plane the
+// debander processed (Params::upstreamProcessed) still reads the shared SOURCE products (keyed by sequence) and never
+// re-estimates grain from the processed plane. After detail pulse ran this frame (Params::pulseRan) texture restore yields
+// (same fine bands; not a fallback: no fallback counter and no fallback text; status kPulseYieldStatus).
 namespace TextureRestore
 {
 	bool PictureBounds(const pl_rect2df& r, int w, int h, int out[4])
 	{
-		out[0] = 0; out[1] = 0; out[2] = w - 1; out[3] = h - 1;
+		out[0] = 0;
+		out[1] = 0;
+		out[2] = w - 1;
+		out[3] = h - 1;
 		const float x0 = (std::min)(r.x0, r.x1), x1 = (std::max)(r.x0, r.x1);
 		const float y0 = (std::min)(r.y0, r.y1), y1 = (std::max)(r.y0, r.y1);
 		if (!(x1 > x0) || !(y1 > y0) || w <= 0 || h <= 0)
@@ -53,7 +63,10 @@ namespace TextureRestore
 		const int hy = (std::min)(h - 1, static_cast<int>(std::floor(y1 * static_cast<double>(h) + eps)) - 1);
 		if (hx < lx || hy < ly || (lx == 0 && ly == 0 && hx == w - 1 && hy == h - 1))
 			return false;
-		out[0] = lx; out[1] = ly; out[2] = hx; out[3] = hy;
+		out[0] = lx;
+		out[1] = ly;
+		out[2] = hx;
+		out[3] = hy;
 		return true;
 	}
 
@@ -357,7 +370,8 @@ if (t.x < ts.x && t.y < ts.y) {
 }
 )GLSL";
 
-		// W6-CARBON BLOCKER-01: BAND_FALLBACK_HEADER/BODY and GRAIN_ABSENT_BODY removed; Apply gates off early before any GPU pass when shared P11 (with re_s4) is unavailable.
+		// W6-CARBON BLOCKER-01: BAND_FALLBACK_HEADER/BODY and GRAIN_ABSENT_BODY removed; Apply gates off early before
+		// any GPU pass when shared P11 (with re_s4) is unavailable.
 
 		// The previous frame's position of a tile's content (FIELD: the de-judder's vector at the
 		// tile centre, native px; false = an untrusted block) and bilinear reads of tile grids.
@@ -808,9 +822,11 @@ if (p.x < sz.x && p.y < sz.y) {
 		const int r1 = VpUnit::BandFromBase::BandRadius(s1);
 		const int r2 = HalfRadius(s2);
 		std::vector<double> w1(static_cast<size_t>(2 * r1 + 1));
-		for (int k = -r1; k <= r1; ++k) w1[static_cast<size_t>(k + r1)] = VpUnit::BandFromBase::BandWeight(k, s1);
+		for (int k = -r1; k <= r1; ++k)
+			w1[static_cast<size_t>(k + r1)] = VpUnit::BandFromBase::BandWeight(k, s1);
 		std::vector<double> w2(static_cast<size_t>(2 * r2 + 1));
-		for (int k = -r2; k <= r2; ++k) w2[static_cast<size_t>(k + r2)] = HalfWeight(k, s2);
+		for (int k = -r2; k <= r2; ++k)
+			w2[static_cast<size_t>(k + r2)] = HalfWeight(k, s2);
 
 		const int halfSpan = (std::max)(r1, 2 * r2 + 4) + 4;
 		const int M = 4 * ((halfSpan + 1) / 2 * 2);
@@ -1050,11 +1066,14 @@ if (p.x < sz.x && p.y < sz.y) {
 			const pl_shader_var vv[1] = {
 				{ pl_var_ivec4("pic_hbounds"), picHBounds, true }
 			};
+			const char* const halfAcrossLabel = foreignLabel ?
+				"VideoProcessor texture restore: half + low bands across (other geometry)" :
+				"VideoProcessor texture restore: half + low bands (across)";
 			const bool okH = useShmemH
-				? Pass(dispatch, foreignLabel ? "VideoProcessor texture restore: half + low bands across (other geometry)" : "VideoProcessor texture restore: half + low bands (across)",
+				? Pass(dispatch, halfAcrossLabel,
 					cache.fusedHHeader[cropIdx], FUSED_HALF_LOWH_BODY, dx, 2, hasCrop ? vh : nullptr, hasCrop ? 2 : 0,
 					(hw + 63) / 64, (hh + 3) / 4, shmemH, 64, 4)
-				: Pass(dispatch, foreignLabel ? "VideoProcessor texture restore: half + low bands across (other geometry)" : "VideoProcessor texture restore: half + low bands (across)",
+				: Pass(dispatch, halfAcrossLabel,
 					cache.fusedHUnsharedHeader[cropIdx], FUSED_HALF_LOWH_UNSHARED_BODY, dx, 2, hasCrop ? vh : nullptr, hasCrop ? 2 : 0,
 					(hw + 15) / 16, (hh + 15) / 16, 0, 16, 16);
 			if (!okH)
@@ -1225,7 +1244,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			v[nv++] = { pl_var_vec2("tile_ratio"), ratio, true };
 			if (hasCrop)
 				v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
-			if (!Pass(dispatch, "VideoProcessor texture restore (other geometry)", m.foreignCache.applyHeader[hasCrop ? 1 : 0], APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
+			if (!Pass(dispatch, "VideoProcessor texture restore (other geometry)", m.foreignCache.applyHeader[hasCrop ? 1 : 0],
+				APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
 			{
 				error = "the apply pass failed";
 				++failures;
@@ -1522,6 +1542,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			const float restartF = restartAll || sceneRestart ? 1.0f : 0.0f;
 			const float fg = static_cast<float>(std::pow(kGrainFloorCodes8 * eight * cu, 2.0));
 			const float ft = static_cast<float>(std::pow(kTextureFloorCodes8 * eight * cu, 2.0));
+			GeneralRate::NoteFallback(rateNotice, params.sourceHz > 0.0, "texture_restore", kReferenceHz);
 			const float dec = static_cast<float>(Decay(params.sourceHz));
 			const float fadeKeep2 = static_cast<float>(historyKeep2);   // U7 v3: the fade keep^2 on the energies (1 off a fade)
 			const float sigFloor = static_cast<float>(std::pow(CodingNoiseCodes8(params.bitrateQuality) * eight * cu, 2.0));
@@ -1614,7 +1635,8 @@ if (p.x < sz.x && p.y < sz.y) {
 					v[nv++] = { pl_var_vec2("to_field"), toField, true };
 					v[nv++] = { pl_var_vec2("plane_size"), planeSize, true };
 				}
-				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", m.applyCache.refHeader[useField ? 1 : 0], REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
+				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", m.applyCache.refHeader[useField ? 1 : 0],
+					REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the reference pass failed");
 			}
 		}
@@ -1630,7 +1652,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			v[nv++] = { pl_var_float("eps"), &eps, true };
 			if (hasCrop)
 				v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
-			if (!Pass(dispatch, "VideoProcessor texture restore", m.applyCache.applyHeader[hasCrop ? 1 : 0], APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
+			if (!Pass(dispatch, "VideoProcessor texture restore", m.applyCache.applyHeader[hasCrop ? 1 : 0],
+				APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
 				return fail("the apply pass failed");
 		}
 

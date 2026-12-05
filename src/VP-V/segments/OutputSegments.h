@@ -5,6 +5,7 @@
 #include <VP-V/core/SegmentRunner.h>
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/output/dither/DitherNeedSeam.h>
+#include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
@@ -227,6 +228,9 @@ namespace OutputSegments
 		// picture then has no output encoding after a texture-input PRE_OUTPUT hook. Latches; true only on the call that latched.
 		bool NoteRepairDisabled(const uint64_t* signatures, int count);
 		bool RepairDisabled() const { return repairDisabled; }
+		// SCO-O-1: latches libplacebo's disable of the repair hook; Repair() stops inserting it. Reset on GPU release.
+		void NoteRepairErrors(const pl_render_errors& errors) { repairLatch.Note(errors); }
+		const OutputEncodingRepair::DisableLatch& RepairLatch() const { return repairLatch; }
 		bool Member(const pl_hook* hook) const;
 		// The stage a member hook is ("encoding_repair", "occlusion_mask", "sigma_delta").
 		const char* StageName(const pl_hook* hook) const;
@@ -244,6 +248,7 @@ namespace OutputSegments
 		std::string ditherNeedLogged;
 		bool maskDisabled = false;
 		bool repairDisabled = false;
+		OutputEncodingRepair::DisableLatch repairLatch;
 		std::function<void()> releaseVectors;
 		int draws = 0;
 		unsigned long long nlsRetryReleases = 0;

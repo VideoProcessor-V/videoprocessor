@@ -158,11 +158,13 @@ namespace Vpv
 			}
 			if (ov.saturation != 0)
 			{
-				thread_local pl_color_adjustment tlsAdj = pl_color_adjustment_neutral;
-				pl_color_adjustment& storage = ov.colorAdjustmentStorage
-					? *ov.colorAdjustmentStorage
-					: tlsAdj;
-				ApplySaturation(ov.saturation, storage, renderParams);
+				// SCO-O-7: no thread_local fallback (renderParams would point into another thread's TLS).
+				if (!ov.colorAdjustmentStorage)
+				{
+					error = "saturation needs colour adjustment storage";
+					return false;
+				}
+				ApplySaturation(ov.saturation, *ov.colorAdjustmentStorage, renderParams);
 			}
 			else
 			{

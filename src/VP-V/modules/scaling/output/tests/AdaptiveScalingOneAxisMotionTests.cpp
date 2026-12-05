@@ -3,7 +3,8 @@
 //
 // Stage 8b one-axis (N9-P12) and the motion-adapted scaler blend (owner 2026-10-31):
 //  - AdaptiveScalingOneAxisMotionTests (CPU): the either-axis gate, the motion weight's CPU mirror,
-//    the LUMA prescaler recognition, and the stage's hook list / status lines.
+//    the LUMA prescaler recognition, and the stage's hook list / status lines; SW-SCALE S-9: no production string
+//    literal names the removed ExternalView fallback (source scan).
 //  - AdaptiveScalingMotionHookTests (GpuWarp, WARP unless VP_TEST_GPU=hardware): the motion map on
 //    the GPU, the blend on fast / steady motion and the one-axis upscale = the faithful branch.
 #include "pch.h"
@@ -24,6 +25,8 @@
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -94,6 +97,98 @@ namespace VideoProcessorTest
 				stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
 			}
 		};
+	}
+
+	// SW-SCALE S-9: a minimal source scan for user text (string literals) holding a word. Win32 directory walk: this file
+	// builds as C++14 (no std::filesystem).
+	namespace OneAxisSourceScan
+	{
+		// The number of occurrences of `word` that lie inside a string literal on one source line. A `//` outside a literal
+		// ends the scan (a comment); a backslash escapes the next character inside a literal.
+		inline int LiteralHits(const std::string& line, const char* word)
+		{
+			const size_t wordSize = std::strlen(word);
+			int hits = 0;
+			bool inLiteral = false;
+			size_t literalStart = 0;
+			for (size_t i = 0; i < line.size(); ++i)
+			{
+				const char c = line[i];
+				if (inLiteral)
+				{
+					if (c == '\\')
+					{
+						++i;
+						continue;
+					}
+					if (c != '"')
+						continue;
+					const std::string literal = line.substr(literalStart, i - literalStart);
+					for (size_t at = literal.find(word); at != std::string::npos; at = literal.find(word, at + wordSize))
+						++hits;
+					inLiteral = false;
+					continue;
+				}
+				if (c == '/' && i + 1 < line.size() && line[i + 1] == '/')
+					break;
+				if (c == '\'')
+				{
+					// A character literal ('"' or '\\'): skip it whole.
+					const size_t close = line.find('\'', i + (i + 1 < line.size() && line[i + 1] == '\\' ? 3 : 2));
+					i = close == std::string::npos ? line.size() : close;
+					continue;
+				}
+				if (c == '"')
+				{
+					inLiteral = true;
+					literalStart = i + 1;
+				}
+			}
+			return hits;
+		}
+
+		inline std::string RepositoryRoot()
+		{
+			std::string root = __FILE__;
+			std::replace(root.begin(), root.end(), '/', '\\');
+			root.resize(root.rfind("\\src\\VP-V\\"));
+			return root;
+		}
+
+		inline bool IsSourceFile(const std::string& name)
+		{
+			const size_t dot = name.rfind('.');
+			if (dot == std::string::npos)
+				return false;
+			std::string ext = name.substr(dot);
+			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+			return ext == ".cpp" || ext == ".h" || ext == ".inl" || ext == ".hpp";
+		}
+
+		// Every production source file below `dir` (test folders and vendored third_party skipped).
+		inline void CollectSources(const std::string& dir, std::vector<std::string>& out)
+		{
+			WIN32_FIND_DATAA found{};
+			HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &found);
+			if (h == INVALID_HANDLE_VALUE)
+				return;
+			do
+			{
+				const std::string name = found.cFileName;
+				if (name == "." || name == "..")
+					continue;
+				std::string lower = name;
+				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				{
+					if (lower != "tests" && lower != "test" && lower != "third_party")
+						CollectSources(dir + "\\" + name, out);
+				}
+				else if (IsSourceFile(name))
+					out.push_back(dir + "\\" + name);
+			} while (FindNextFileA(h, &found));
+			FindClose(h);
+		}
 	}
 
 	TEST_CLASS(AdaptiveScalingOneAxisMotionTests)
@@ -483,43 +578,27 @@ namespace VideoProcessorTest
 			// S3-B1: Convolve synthetic 2D passband film grain patches through real KernelTable.h scalers
 			// (Lanczos(3) sharp vs Hermite & CatmullRom alias-safe via ScalerReference::Resample, zero invented
 			// safeGain literals!) across flat, dark-flat, and texture zones and across BOTH static (m = 1.0)
-			// and fast-motion / missing-vector (m = motionFloor, m = 0.0) weights. Verify two-sided ground-truth
-			// retention ([0.95, 1.05] on flat/dark-flat, [0.90, 1.10] on texture) against analytical 2x Nyquist
-			// ground truth, plus a box-blur grain-wiping negative control.
+			// and fast-motion / missing-vector (m = motionFloor, m = 0.0) weights. Verify two-sided retention
+			// against the analytical weighted branch mix: [0.95, maxRet] on flat / dark-flat, [0.90, maxRet] on texture,
+			// maxRet = min(1.05, peak sharp passband power + 0.01) (derived below), plus a box-blur grain-wiping
+			// negative control.
+			// SW-SCALE S04 F2 (follow-up row 2): the grain used to sit at [0.083 pi, 0.208 pi], where Lanczos(3), Hermite and
+			// Catmull-Rom are all near unit gain, so the blend weight did not matter and a module blending at the wrong
+			// weight passed; the "1.08x mutant" scaled the test's own number. Now:
+			//  - the grain band is DERIVED from the kernel responses: the frequencies where the sharp kernel still passes the
+			//    grain (1-D power >= 0.95, the flat retention floor) and BOTH alias-safe kernels keep at most 0.95 of the
+			//    sharp kernel's 1-D power, so that a pure alias-safe blend where the law asks for the sharp branch lands
+			//    below the floor on a 2-D mode (amplitude ratio <= 0.95);
+			//  - the frequencies are whole cycles over the measured interior (period = its span in source pixels), so
+			//    the cross terms of different modes cancel exactly over it and the analytic mix is the right denominator;
+			//  - the expected weight comes from the test-side oracle HybridWeightOracle.h (the law re-implemented in double
+			//    from the settings, never calling HybridBlend), and the mutant is a PRODUCTION-SETTINGS mutation: the blend
+			//    run through HybridBlend::Weight with the upscale weight setting w_base at 0 (pure alias-safe), normalised by
+			//    the oracle's expectation for the true settings. It must leave the bars at some grid point of every zone.
 			using namespace HybridBlend;
 			const int sw = 48, sh = 48, ow = 96, oh = 96;
-
-			struct Harmonic { double wx; double wy; double ph; };
-			Harmonic modes[16] = {};
-			uint32_t rng = 0x9e3779b9u;
-			for (int k = 0; k < 16; ++k)
-			{
-				rng = rng * 1664525u + 1013904223u;
-				const int mx = 2 + (k % 4);        // [2..5] cycles / 48 px -> omega in [0.083*pi, 0.208*pi]
-				const int my = 2 + ((k / 4) % 4);
-				modes[k].wx = 6.28318530717958647692 * static_cast<double>(mx) / static_cast<double>(sw);
-				modes[k].wy = 6.28318530717958647692 * static_cast<double>(my) / static_cast<double>(sh);
-				modes[k].ph = 6.28318530717958647692 * ((static_cast<double>(rng >> 8) + 0.5) / 16777216.0);
-			}
-			const double sigmaGrain = 4.0 / 1023.0;
-			const double ampScale = sigmaGrain / std::sqrt(8.0);   // 16 cosines -> variance = 16/2 = 8
-			auto evalGrain = [&](double sxPos, double syPos) -> double {
-				double s = 0.0;
-				for (int k = 0; k < 16; ++k)
-					s += std::cos(modes[k].wx * sxPos + modes[k].wy * syPos + modes[k].ph);
-				return s * ampScale;
-			};
-
-			ScalerReference::Image gtGrain2x(ow, oh);
-			double gtEnergy = 0.0;
-			for (int qy = 8; qy < oh - 8; ++qy)
-				for (int qx = 8; qx < ow - 8; ++qx)
-				{
-					const double g = evalGrain((qx + 0.5) * 0.5, (qy + 0.5) * 0.5);
-					gtGrain2x.at(qx, qy) = g;
-					gtEnergy += g * g;
-				}
-			Assert::IsTrue(gtEnergy > 0.0);
+			const int margin = 8;                     // output pixels skipped at each edge (> Lanczos(3) reach x 2)
+			const int period = (ow - 2 * margin) / 2;  // the measured interior's span in source pixels (40)
 
 			ScalerKernels::Spec sharpSpec;
 			sharpSpec.kind = ScalerKernels::Kind::Lanczos;
@@ -546,30 +625,79 @@ namespace VideoProcessorTest
 				}
 				return { re / wsum, im / wsum };
 			};
+			auto power1D = [&](const ScalerKernels::Spec& spec, double omega) {
+				const ComplexGain g = gain1DComplex(spec, omega);
+				return g.re * g.re + g.im * g.im;
+			};
 			auto mulC = [](ComplexGain a, ComplexGain b) -> ComplexGain {
 				return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
 			};
 			double maxSharpPassband = 0.0;
 			for (int wi = 0; wi <= 40; ++wi)
-			{
-				const ComplexGain g1 = gain1DComplex(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
-				const double mag = std::hypot(g1.re, g1.im);
-				maxSharpPassband = (std::max)(maxSharpPassband, mag * mag);
-			}
+				maxSharpPassband = (std::max)(maxSharpPassband, power1D(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0));
 			const double derivedMaxRet = (std::min)(1.05, maxSharpPassband + 0.01);
 			Assert::IsTrue(derivedMaxRet <= 1.05 && derivedMaxRet > 1.0,
 				L"SC-02: derived passband ceiling must be <= 1.05 (PRINCIPLE #35)");
 
+			// F2: the grain band, from the kernel responses (whole cycles per `period` source pixels, below Nyquist).
+			const double kFloor = 0.95;   // the flat / dark-flat retention floor
+			std::vector<int> band;
+			for (int m = 1; 2 * m < period; ++m)
+			{
+				const double om = 6.28318530717958647692 * static_cast<double>(m) / static_cast<double>(period);
+				const double ps = power1D(sharpSpec, om);
+				bool differs = ps >= kFloor;
+				for (const ScalerKernels::Spec& safeSpec : safeSpecs)
+					differs = differs && power1D(safeSpec, om) <= kFloor * ps;
+				if (differs)
+					band.push_back(m);
+			}
+			Assert::IsTrue(band.size() >= 4, L"F2: the kernels must differ on at least four whole-cycle frequencies");
+			int pick[4] = {};
+			for (int j = 0; j < 4; ++j)
+				pick[j] = band[static_cast<size_t>(std::lround(j * (band.size() - 1) / 3.0))];
+
+			struct Harmonic { double wx; double wy; double ph; };
+			Harmonic modes[16] = {};
+			uint32_t rng = 0x9e3779b9u;
+			for (int k = 0; k < 16; ++k)
+			{
+				rng = rng * 1664525u + 1013904223u;
+				modes[k].wx = 6.28318530717958647692 * static_cast<double>(pick[k % 4]) / static_cast<double>(period);
+				modes[k].wy = 6.28318530717958647692 * static_cast<double>(pick[(k / 4) % 4]) / static_cast<double>(period);
+				modes[k].ph = 6.28318530717958647692 * ((static_cast<double>(rng >> 8) + 0.5) / 16777216.0);
+			}
+			const double sigmaGrain = 4.0 / 1023.0;
+			const double ampScale = sigmaGrain / std::sqrt(8.0);   // 16 cosines -> variance = 16/2 = 8
+			auto evalGrain = [&](double sxPos, double syPos) -> double {
+				double s = 0.0;
+				for (int k = 0; k < 16; ++k)
+					s += std::cos(modes[k].wx * sxPos + modes[k].wy * syPos + modes[k].ph);
+				return s * ampScale;
+			};
+
+			ScalerReference::Image gtGrain2x(ow, oh);
+			double gtEnergy = 0.0;
+			for (int qy = margin; qy < oh - margin; ++qy)
+				for (int qx = margin; qx < ow - margin; ++qx)
+				{
+					const double g = evalGrain((qx + 0.5) * 0.5, (qy + 0.5) * 0.5);
+					gtGrain2x.at(qx, qy) = g;
+					gtEnergy += g * g;
+				}
+			Assert::IsTrue(gtEnergy > 0.0);
+
 			struct Band { const wchar_t* name; double base; double texture; double minRet; double maxRet; };
 			const Band bands[] = {
-				{ L"flat", 512.0 / 1023.0, 0.0, 0.95, derivedMaxRet },
-				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95, derivedMaxRet },
+				{ L"flat", 512.0 / 1023.0, 0.0, kFloor, derivedMaxRet },
+				{ L"dark flat", 80.0 / 1023.0, 0.0, kFloor, derivedMaxRet },
 				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, derivedMaxRet }
 			};
 
-			// Sobel edge gradient (8-bit codes) on a source image so blend weights w(x,y) are content-adaptive
-			// per pixel (preventing fixed-w linear outNoisy - outClean cancellation!).
-			auto sobelEdgeAt = [](const ScalerReference::Image& img, int sx, int sy) -> float {
+			// Sobel gradient (8-bit codes) of a source image, so blend weights w(x,y) are content-adaptive per pixel
+			// (preventing fixed-w linear outNoisy - outClean cancellation!). The production edge term is EdgeRamp of it;
+			// the oracle's is HybridWeightOracle::Smoothstep of the same gradient, in double.
+			auto sobelGrad8 = [](const ScalerReference::Image& img, int sx, int sy) -> double {
 				auto atC = [&](int x, int y) {
 					return img.at((std::max)(0, (std::min)(img.w - 1, x)), (std::max)(0, (std::min)(img.h - 1, y)));
 				};
@@ -577,9 +705,13 @@ namespace VideoProcessorTest
 					+ atC(sx + 1, sy - 1) + 2.0 * atC(sx + 1, sy) + atC(sx + 1, sy + 1);
 				const double gy = -atC(sx - 1, sy - 1) - 2.0 * atC(sx, sy - 1) - atC(sx + 1, sy - 1)
 					+ atC(sx - 1, sy + 1) + 2.0 * atC(sx, sy + 1) + atC(sx + 1, sy + 1);
-				const float grad8 = static_cast<float>(0.25 * std::hypot(gx, gy) * 255.0);
-				return EdgeRamp(grad8, 8.0f, 40.0f);
+				return 0.25 * std::hypot(gx, gy) * 255.0;
 			};
+
+			// The settings (AdaptiveDownscale defaults the oracle mirrors) and the production-settings mutant.
+			HybridWeightOracle::Law law;   // wBase 1, edge 8 .. 40
+			const float kMotionFloor = 0.25f;
+			const float kMutantWBase = 0.0f;   // the upscale weight setting at 0: the alias-safe branch alone
 
 			float wMin = 1.0f, wMax = 0.0f;
 			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
@@ -614,8 +746,8 @@ namespace VideoProcessorTest
 
 					// Negative control 1: heavy 11x11 spatial box wipe fails lower bound (< minRet - 0.15).
 					double wipedEnergy = 0.0;
-					for (int qy = 8; qy < oh - 8; ++qy)
-						for (int qx = 8; qx < ow - 8; ++qx)
+					for (int qy = margin; qy < oh - margin; ++qy)
+						for (int qx = margin; qx < ow - margin; ++qx)
 						{
 							double boxDiff = 0.0;
 							for (int dy = -5; dy <= 5; ++dy)
@@ -627,49 +759,72 @@ namespace VideoProcessorTest
 					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
 						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
 
-					// Content-adaptive per-pixel weights (noisy vs clean Sobel edges) + real 1.08x amplification mutant.
+					// Content-adaptive per-pixel weights (noisy vs clean Sobel edges) + the production-settings mutant.
+					bool mutantCaught = false;
+					std::wstring mutantSeen;
 					for (int gi = 0; gi <= 4; ++gi)
 						for (int mi = 0; mi <= 4; ++mi)
 						{
-							double blendEnergy = 0.0, mutantEnergy = 0.0, sumW = 0.0;
+							const double g = gi * 0.25;
+							const double mOracle = mi < 4 ? HybridWeightOracle::Unit(mi / 3.0) :
+								HybridWeightOracle::MotionFloorTerm(kMotionFloor, 1.0);
+							double blendEnergy = 0.0, mutantEnergy = 0.0, sumW = 0.0, sumOracle = 0.0;
 							int count = 0;
-							for (int qy = 8; qy < oh - 8; ++qy)
-								for (int qx = 8; qx < ow - 8; ++qx)
+							for (int qy = margin; qy < oh - margin; ++qy)
+								for (int qx = margin; qx < ow - margin; ++qx)
 								{
 									const int sx = qx / 2, sy = qy / 2;
+									const double gradN = sobelGrad8(noisySrc, sx, sy);
+									const double gradC = sobelGrad8(cleanSrc, sx, sy);
 									Terms tNoisy, tClean;
-									tNoisy.edge = sobelEdgeAt(noisySrc, sx, sy);
-									tClean.edge = sobelEdgeAt(cleanSrc, sx, sy);
-									tNoisy.grain = tClean.grain = gi * 0.25f;
-									tNoisy.motion = tClean.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
+									tNoisy.wBase = tClean.wBase = static_cast<float>(law.wBase);
+									tNoisy.edge = EdgeRamp(static_cast<float>(gradN), static_cast<float>(law.edgeLo), static_cast<float>(law.edgeHi));
+									tClean.edge = EdgeRamp(static_cast<float>(gradC), static_cast<float>(law.edgeLo), static_cast<float>(law.edgeHi));
+									tNoisy.grain = tClean.grain = static_cast<float>(g);
+									tNoisy.motion = tClean.motion = MotionTerm(mi < 4, mi / 3.0f, kMotionFloor);
 									const float wN = Weight(tNoisy);
 									const float wC = Weight(tClean);
+									Terms mNoisy = tNoisy, mClean = tClean;
+									mNoisy.wBase = mClean.wBase = kMutantWBase;
+									const float wMutN = Weight(mNoisy);
+									const float wMutC = Weight(mClean);
 									wMin = (std::min)(wMin, wN);
 									wMax = (std::max)(wMax, wN);
 									sumW += static_cast<double>(wN);
-									const float outNoisy = BlendLuma(
-										static_cast<float>(sharpNoisy.at(qx, qy)),
-										static_cast<float>(safeNoisy.at(qx, qy)), wN);
-									const float outClean = BlendLuma(
-										static_cast<float>(sharpClean.at(qx, qy)),
-										static_cast<float>(safeClean.at(qx, qy)), wC);
-									const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
-									const double gMut = 1.08 * gOut;
+									sumOracle += HybridWeightOracle::Weight(law.wBase,
+										HybridWeightOracle::Smoothstep(law.edgeLo, law.edgeHi, gradN), g, mOracle);
+									const float sN = static_cast<float>(sharpNoisy.at(qx, qy));
+									const float fN = static_cast<float>(safeNoisy.at(qx, qy));
+									const float sC = static_cast<float>(sharpClean.at(qx, qy));
+									const float fC = static_cast<float>(safeClean.at(qx, qy));
+									const double gOut = static_cast<double>(BlendLuma(sN, fN, wN)) - static_cast<double>(BlendLuma(sC, fC, wC));
+									const double gMut = static_cast<double>(BlendLuma(sN, fN, wMutN)) - static_cast<double>(BlendLuma(sC, fC, wMutC));
 									blendEnergy += gOut * gOut;
 									mutantEnergy += gMut * gMut;
 									++count;
 								}
 							const double meanW = sumW / static_cast<double>(count);
-							const double denom = mixAnalyticRms(meanW);
+							const double meanOracle = sumOracle / static_cast<double>(count);
+							// The production law at the true settings agrees with the oracle (fp32 law: <= 8 roundings of unit-range
+							// values, 4.8e-7; the float gradient moves the ramp by < 1e-6): 1e-5 bounds it.
+							Assert::IsTrue(std::fabs(meanW - meanOracle) <= 1e-5,
+								(std::wstring(b.name) + L": production mean weight " + std::to_wstring(meanW) + L" vs oracle " +
+									std::to_wstring(meanOracle)).c_str());
+							const double denom = mixAnalyticRms(meanOracle);
 							const double retention = std::sqrt(blendEnergy / static_cast<double>(count)) / denom;
 							const double mutantRet = std::sqrt(mutantEnergy / static_cast<double>(count)) / denom;
 							Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
 								(std::wstring(b.name) + L" content-adaptive grain retention out of bounds: " +
 									std::to_wstring(retention) + L" at meanW=" + std::to_wstring(meanW)).c_str());
-							if (b.texture == 0.0)
-								Assert::IsTrue(mutantRet > b.maxRet,
-									L"HIGH #7 negative control: 1.08x grain amplification mutant must violate <= 1.05 ceiling");
+							if (mutantRet < b.minRet || mutantRet > b.maxRet)
+								mutantCaught = true;
+							else
+								mutantSeen += L" " + std::to_wstring(mutantRet);
 						}
+					// Negative control (rule 14): the production-settings mutant (w_base 0) leaves the bars in this zone.
+					Assert::IsTrue(mutantCaught,
+						(L"F2 negative control: the w_base = 0 production-settings mutant must fail the " + std::wstring(b.name) +
+							L" retention bars at some grid point (retentions:" + mutantSeen + L")").c_str());
 				}
 			}
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
@@ -986,13 +1141,60 @@ namespace VideoProcessorTest
 			Assert::IsTrue(d.engaged && d.id == "output scaling", L"S4: edgeMapStatus engages output scaling");
 			Assert::AreEqual(std::string("adaptive upscale: edge map computed in the module (no skeleton memo)"), d.reason);
 
+			// SW-SCALE S-9 (= S04 N4, Gemini G8): the M4 "P3 read through the ExternalView" entry was dead (its stage flag
+			// upscaleMotionExternalView was only ever assigned false) and is removed; this pin is now "never engaged". With
+			// every cause clear, a requested upscale engages nothing on either form and no reason names the ExternalView.
+			// It deliberately does not name the removed input; the source-level proof that no production text can still
+			// produce it is UpscaleFallbackNeverNamesTheExternalView below (red at e25669215).
 			in.edgeMapStatus.clear();
-			in.motionExternalView = true;
 			d = UpscaleScalingFallback(in);
-			Assert::IsTrue(d.engaged && d.id == "output scaling", L"M4: ExternalView motion engages output scaling");
-			Assert::AreEqual(std::string("motion: P3 read through the ExternalView (P3 has no GPU publication)"), d.reason);
+			Assert::IsFalse(d.engaged, L"S-9: no cause, no 'output scaling' entry (the ExternalView entry is never engaged)");
+			Assert::IsTrue(d.reason.find("ExternalView") == std::string::npos, L"S-9: no reason names the ExternalView");
 			in.oneAxis = true;
-			Assert::IsFalse(UpscaleScalingFallback(in).engaged, L"one-axis is faithful only: no ExternalView motion fallback");
+			d = UpscaleScalingFallback(in);
+			Assert::IsFalse(d.engaged, L"one-axis is faithful only: nothing engaged");
+			Assert::IsTrue(d.reason.find("ExternalView") == std::string::npos, L"S-9: no one-axis reason names the ExternalView");
+		}
+
+		// SW-SCALE S-9 contract: no status or reason text containing "ExternalView" can be produced anywhere in production.
+		// The only producers at e25669215 are two string literals in scaling/output/AdaptiveDownscaleStage.cpp (the
+		// UpscaleScalingFallback reason and the status line behind the dead flag), so a scan of every production source file
+		// under src/VP-V for a STRING LITERAL holding the word is the complete check: an identifier (FlagKind::ExternalView,
+		// ProductCatalog.h) or a comment is not text that reaches a user. Test folders and vendored third_party are skipped.
+		// Fails at e25669215 (both literals present). Negative control (rule 14): the scanner is first run on planted text and
+		// must find a literal, and must ignore an identifier and a comment, so a blind scanner cannot pass.
+		TEST_METHOD(UpscaleFallbackNeverNamesTheExternalView)
+		{
+			const char* const word = "ExternalView";
+			// Negative controls of the scanner itself.
+			Assert::AreEqual(1, OneAxisSourceScan::LiteralHits("return Engaged(\"output scaling\", \"motion: P3 read through the ExternalView\");", word),
+				L"scanner control: a string literal holding the word must be found");
+			Assert::AreEqual(0, OneAxisSourceScan::LiteralHits("case FlagKind::ExternalView: return \"external view (not declared)\";", word),
+				L"scanner control: an identifier is not user text");
+			Assert::AreEqual(0, OneAxisSourceScan::LiteralHits("x = 1; // M4: P3 read via \"host.motion\" ExternalView", word),
+				L"scanner control: a comment is not user text");
+			Assert::AreEqual(1, OneAxisSourceScan::LiteralHits("s = \"a \\\" b ExternalView\"; // \"ExternalView\"", word),
+				L"scanner control: an escaped quote stays inside the literal; the comment after it is ignored");
+
+			std::vector<std::string> files;
+			const std::string root = OneAxisSourceScan::RepositoryRoot() + "\\src\\VP-V";
+			OneAxisSourceScan::CollectSources(root, files);
+			Assert::IsTrue(files.size() > 100, L"scan precondition: the production tree was found and walked");
+			std::string hits;
+			for (const std::string& path : files)
+			{
+				std::ifstream in(path, std::ios::binary);
+				std::string line;
+				int number = 0;
+				while (std::getline(in, line))
+				{
+					++number;
+					if (OneAxisSourceScan::LiteralHits(line, word) > 0)
+						hits += path.substr(root.size()) + ":" + std::to_string(number) + "\n";
+				}
+			}
+			Assert::IsTrue(hits.empty(),
+				(L"S-9: production text naming the ExternalView can still be produced at:\n" + std::wstring(hits.begin(), hits.end())).c_str());
 		}
 	};
 

@@ -1651,7 +1651,7 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
     {
         CameraLink::detail::Reader r(p7.cpu, p7.cpuBytes);
         const uint32_t magic = r.Get<uint32_t>();
-        if (r.ok && (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV1))
+        if (r.ok && (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3 || magic == CameraLink::kRecordPodMagicV1))
         {
             (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>(); (void)r.Get<double>();
             (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>();
@@ -1675,7 +1675,7 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
                 && reasonByte <= CameraLink::kRecordPodLastReason
                 && smoothedType <= CameraLink::kRecordPodLastModelType;
             // Full CRD2 tail (CameraRecordPool.h:84-103 -> full 603 B CRD2 layout).
-            if (magic == CameraLink::kRecordPodMagic)
+            if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3)
             {
                 (void)r.Get<uint8_t>(); (void)r.Get<uint8_t>(); (void)r.Get<uint32_t>();
                 for (int i = 0; i < 10; ++i) (void)r.Get<double>();

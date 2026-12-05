@@ -1568,7 +1568,7 @@ namespace Vpv
             "Under test (default libplacebo). dolby_style: for Dolby Vision pictures, a Dolby-style curve driven by the "
             "scene metadata (L1) and your tone-mapping target, with the L2/L8 trims applied in ICtCp. An approximation of "
             "the published structure, not certified and not Dolby display management; to be judged against LLDV. "
-            "When it cannot run (e.g. a calibration 3D LUT) VP uses bt2390 + trims and lists it under Fallbacks engaged."));
+            "When it cannot run (e.g. a calibration 3D LUT) VP keeps the configured libplacebo curve (+ trims) and lists it under Fallbacks engaged."));
         auto* dvDeband = addChoice(QStringLiteral("Dolby Vision post-decode deband"),
             QStringLiteral("dv_post_decode_deband"), { QStringLiteral("auto"), QStringLiteral("off") });
         dvDeband->setItemText(dvDeband->findData(QStringLiteral("auto")), QStringLiteral("Auto"));

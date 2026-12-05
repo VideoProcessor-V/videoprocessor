@@ -874,6 +874,72 @@ namespace SoftResetTestsNs
 			}
 		};
 
+		// S03 N17: the lift of an output frame is out - in, in 10-bit codes; its energy is the sum of the squares over
+		// the plane. `in` is the uploaded code (UploadLuma's rounding and clamp), `out` the R16 read-back (codes x 64).
+		static double LiftEnergy(const std::vector<double>& out, const TextureRestoreModel::Image& in)
+		{
+			double sum = 0.0;
+			for (size_t i = 0; i < out.size(); ++i)
+			{
+				const double code = static_cast<double>((std::min)(1023L, (std::max)(0L, std::lround(in.v[i]))));
+				const double lift = out[i] - code;
+				sum += lift * lift;
+			}
+			return sum;
+		}
+
+		static std::vector<double> Codes(const std::vector<uint16_t>& raw)
+		{
+			std::vector<double> codes(raw.size());
+			for (size_t i = 0; i < raw.size(); ++i)
+				codes[i] = raw[i] / 64.0;
+			return codes;
+		}
+
+		// S03 N17: the signed reduction of the lift by the soft reset on the frames from sequence 8 (index 7: the candidate)
+		// on: sum over those frames of LiftEnergy(reference) - LiftEnergy(candidate). Positive = the candidate's output is
+		// closer to the input than the reference's.
+		static double LiftReduction(const std::vector<std::vector<double>>& reference, const std::vector<std::vector<double>>& candidate,
+			const std::vector<TextureRestoreModel::Image>& inputs)
+		{
+			double reduction = 0.0;
+			for (size_t u = 7; u < inputs.size(); ++u)
+				reduction += LiftEnergy(reference[u], inputs[u]) - LiftEnergy(candidate[u], inputs[u]);
+			return reduction;
+		}
+
+		// S03 N17: asserts the signed lift reduction of `on` against `off` and its negative control. Bar derivation: the soft
+		// reset multiplies the reference energies by keep^2 (0.25 at strength 1); every gain is max(1, f(reference / energy))
+		// with f increasing, so a smaller reference never raises a gain and |out - in| = (gain - 1) |detail| never grows.
+		// In exact arithmetic the reduction is therefore >= 0 frame by frame, and > 0 once any output differs (the
+		// visibility check, max |on - off| > 0.1 code); the bar is the sign itself: reduction > 0. Both runs store their
+		// output through the same R16 rounding, so the sign is not an artefact of the storage.
+		// Negative control (the mutant): an output whose lift grows by what the real soft reset removed,
+		// mutant = off + (off - on), must give a negative reduction against `off`, so the check can fail.
+		static void AssertLiftReduced(const std::vector<std::vector<uint16_t>>& offRaw, const std::vector<std::vector<uint16_t>>& onRaw,
+			const std::vector<TextureRestoreModel::Image>& inputs, const wchar_t* what)
+		{
+			std::vector<std::vector<double>> off, on, mutant;
+			for (size_t u = 0; u < inputs.size(); ++u)
+			{
+				off.push_back(Codes(offRaw[u]));
+				on.push_back(Codes(onRaw[u]));
+				std::vector<double> m(off[u].size());
+				for (size_t i = 0; i < m.size(); ++i)
+					m[i] = off[u][i] + (off[u][i] - on[u][i]);
+				mutant.push_back(m);
+			}
+			const double reduction = LiftReduction(off, on, inputs);
+			const double mutantReduction = LiftReduction(off, mutant, inputs);
+			char text[200];
+			snprintf(text, sizeof(text), "lift energy reduction on frames >= 8: soft reset %.4f, lift-increasing mutant %.4f (codes^2)",
+				reduction, mutantReduction);
+			Logger::WriteMessage(text);
+			Assert::IsTrue(reduction > 0.0, (std::wstring(what) + L": the soft reset brings the output closer to the input; " + Wide(text)).c_str());
+			Assert::IsTrue(mutantReduction < 0.0, (std::wstring(what) + L": negative control, a lift-increasing output fails the check; " +
+				Wide(text)).c_str());
+		}
+
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuAppliesConfirmedSoftResetAndIgnoresProvisional)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -941,6 +1007,7 @@ namespace SoftResetTestsNs
 						maxDiffOnVsOff = (std::max)(maxDiffOnVsOff, std::fabs(double(on.frames[u][i]) - double(off.frames[u][i])) / 64.0);
 			}
 			Assert::IsTrue(maxDiffOnVsOff > 0.1, L"confirmed GPU soft reset visibly reduces lifted output vs softReset=false control");
+			AssertLiftReduced(off.frames, on.frames, imgs, L"detail pulse");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuAppliesConfirmedSoftResetAndIgnoresProvisional)
@@ -1013,6 +1080,7 @@ namespace SoftResetTestsNs
 						maxDiffOnVsOff = (std::max)(maxDiffOnVsOff, std::fabs(double(on.frames[u][i]) - double(off.frames[u][i])) / 64.0);
 			}
 			Assert::IsTrue(maxDiffOnVsOff > 0.1, L"confirmed GPU soft reset visibly reduces restored output vs softReset=false control");
+			AssertLiftReduced(off.frames, on.frames, imgs, L"texture restore");
 		}
 	};
 }
