@@ -108,8 +108,14 @@ namespace CalibrationLutHost
 			result.vpStage = true;
 			result.statusChanged = VpStageStatus(status, FileName(path));
 			if (!stageLogged)
-				DebugLog::Log("display calibration LUT: applied by VP as its last colour hook (calibration_lut_stage vp; "
-					"after the LED compensation)");
+			{
+				if (autoConfigured && autoDynamicDrive)
+					DebugLog::Log("display calibration LUT: applied by VP as its last colour hook (calibration_lut_stage auto, "
+						"for Dynamic Drive's measurement; after the LED compensation)");
+				else
+					DebugLog::Log("display calibration LUT: applied by VP as its last colour hook (calibration_lut_stage vp; "
+						"after the LED compensation)");
+			}
 			stageLogged = true;
 			return result;
 		}

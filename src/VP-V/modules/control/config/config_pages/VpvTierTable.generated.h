@@ -80,7 +80,6 @@ namespace Vpv
             t.defaults.push_back({ "cnn_residual_stabilise", "on" });
             t.defaults.push_back({ "sharp_residual_stabilise", "on" });
             t.defaults.push_back({ "fbo_float32", "auto" });
-            t.defaults.push_back({ "ambient_adapt", "off" });
             t.defaults.push_back({ "appearance", "off" });
             t.defaults.push_back({ "appearance_room", "cinema" });
             t.defaults.push_back({ "appearance_honour_l11", "on" });
@@ -348,7 +347,6 @@ namespace Vpv
                 u.toggles.push_back({ "dv_resync_relatch", "DV state relatch on a resync (under test)", { "off", "on" }, "colour.dm_curve" });
                 u.toggles.push_back({ "sdr_tone_shape", "SDR tone shape", { "off", "knee" }, "colour.sdr_tone_shape" });
                 u.toggles.push_back({ "fbo_float32", "Full precision for every tier (32-bit float intermediates)", { "auto", "on", "off" }, "colour.tone_gamut" });
-                u.toggles.push_back({ "ambient_adapt", "Room-light adaptation (experimental)", { "on", "off" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance", "Room and appearance (CAM16, experimental)", { "on", "off" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance_room", "Room lighting", { "cinema", "living_low", "living_lit", "auto" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance_screen_white_measured", "Appearance: screen white measured", { "on", "off" }, "colour.appearance" });

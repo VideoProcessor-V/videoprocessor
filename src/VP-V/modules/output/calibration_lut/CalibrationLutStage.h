@@ -28,7 +28,7 @@
 // a GPU without that texture keeps the excess unchanged (slope 1), counted in SlopeFallbacks().
 //
 // The default is calibration_lut_stage = auto (CF-1 FIX1 MUST 1): vp while the Dolby Vision trims or appearance
-// run (they must act before the LUT), else libplacebo (byte-identical to before).
+// run (they must act before the LUT), or while Dynamic Drive measures (CF-C LUT), else libplacebo (byte-identical to before).
 namespace CalibrationLutStage
 {
 	class Hook

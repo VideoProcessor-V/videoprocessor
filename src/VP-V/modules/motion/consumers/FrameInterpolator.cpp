@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <VP-V/modules/motion/consumers/FrameInterpolator.h>
+#include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
@@ -665,23 +666,10 @@ if (q.x < size.x && q.y < size.y)
 		}
 
 		// POD1-M6: derive exact grid cell pitch in estimate pixels from estimate & grid texture dimensions (zero hardcoded 16.0).
+		// LS-MO-CONS item 1: one shared implementation with the rendered warp (RenderedWarp.h).
 		void DeriveGridPitch(int estW, int estH, int gridW, int gridH, float pitchOut[2])
 		{
-			if (gridW <= 0 || gridH <= 0 || estW <= 0 || estH <= 0)
-			{
-				pitchOut[0] = pitchOut[1] = 1.0f;
-				return;
-			}
-			for (int b = 1; b <= 256; b <<= 1)
-			{
-				if ((estW + b - 1) / b == gridW && (estH + b - 1) / b == gridH)
-				{
-					pitchOut[0] = pitchOut[1] = static_cast<float>(b);
-					return;
-				}
-			}
-			pitchOut[0] = static_cast<float>(estW) / static_cast<float>(gridW);
-			pitchOut[1] = static_cast<float>(estH) / static_cast<float>(gridH);
+			DejudderRendered::DeriveGridPitch(estW, estH, gridW, gridH, pitchOut);
 		}
 
 		bool Compute(pl_dispatch dispatch, const char* description, const char* header, const char* body,

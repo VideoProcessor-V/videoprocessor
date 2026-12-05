@@ -4,7 +4,7 @@
 """Generates src/VP-V/tests/golden/bill-hunks.golden.txt, the Bill baseline of BillIdenticalSchemaTests.
 
 Owner decision 2026-11-07: where P3 touches Bill's files, Bill's own lists and texts stay Bill's. The golden
-holds, from the Bill baseline commit (a591ad3b), the whitespace-and-comment-free text of
+holds, from the Bill baseline commit (246353416), the whitespace-and-comment-free text of
   general/queue/decklink/logging  the rule lists of MainConfigSchema::Validate (Bill: inline vectors),
   baseKeys                         the legacy [display] key set of RendererProfileConfig.h,
   exprvars1/exprvars2              the two `when=` variable lists,

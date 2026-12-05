@@ -291,14 +291,14 @@ vec4 reduce4(vec4 v)
     }
     return vec4(rd[0], rd[1], rd[2], rd[3]);
 }
-float gain_law(float r, float e)
+float gain_law(float r, float e, float lim)
 {
     if (!(e > 0.0))
         return 1.0;
     float q = r / e;
     if (q <= 1.0 + dead_zone)
         return 1.0;
-    return clamp(sqrt(q / (1.0 + dead_zone)), 1.0, cap);
+    return clamp(sqrt(q / (1.0 + dead_zone)), 1.0, lim);
 }
 )GLSL";
 
@@ -365,7 +365,7 @@ if (li == 0u) {
     }
     vec2 g = vec2(1.0);
     if (!restart && measured)
-        g = vec2(gain_law(r.x, e.x), gain_law(r.y, e.y));
+        g = vec2(gain_law(r.x, e.x, fine_cap), gain_law(r.y, e.y, cap));
     imageStore(ring, ivec2(cur, 0), vec4(e1, e2, my, restart ? 2.0 : 1.0));
     imageStore(ring, ivec2(cur, 1), vec4(restart ? 1.0 : fade_keep2, 0.0, 0.0, 0.0));   // U7 v3: this frame's keep2 (row 1)
     imageStore(ring, ivec2(RING, 0), vec4(g, restart ? 1.0 : 0.0, 0.0));
@@ -1691,18 +1691,20 @@ for (int q = 0; q < 4; q++) {
 				const float decay = static_cast<float>(DecayPerFrame(params.sourceHz));
 				const float deadZone = static_cast<float>(kDeadZone);
 				const float cap = static_cast<float>(ClampCap(params.cap));
+				const float fineCap = static_cast<float>(FineBandCap(params.cap));   // P-TD E4: grain bound on the fine band
 				const float aheadRatio = static_cast<float>(kAheadMaxRatio);
 				const int aheadOn = aheadValid ? 1 : 0;
 				const pl_shader_desc d[3] = { Sampled("stats_in", statsOut), Sampled("weight_in", weightOut),
 					Storage("ring", ring, PL_DESC_ACCESS_READWRITE) };
 				const float fadeKeep2 = historyKeep2;
-				const pl_shader_var v[13] = {
+				const pl_shader_var v[14] = {
 					{ pl_var_float("floor_energy"), &floorEnergy, true },
 					{ pl_var_float("winsorise"), &winsorise, true },
 					{ pl_var_float("ahead_keep2"), &aheadKeep2, true },
 					{ pl_var_float("decay"), &decay, true },
 					{ pl_var_float("dead_zone"), &deadZone, true },
 					{ pl_var_float("cap"), &cap, true },
+					{ pl_var_float("fine_cap"), &fineCap, true },
 					{ pl_var_float("ahead_ratio"), &aheadRatio, true },
 					{ pl_var_int("cur"), &cur, true },
 					{ pl_var_int("n_valid"), &nValid, true },
@@ -1711,7 +1713,7 @@ for (int q = 0; q < 4; q++) {
 					{ pl_var_int("ahead_valid"), &aheadOn, true },
 					{ pl_var_float("fade_keep2"), &fadeKeep2, true } };
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: reduce (look-ahead)" : "VideoProcessor detail pulse: reduce",
-					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 13, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
+					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 14, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
 				{
 					error = "the reduce pass failed";
 					return false;

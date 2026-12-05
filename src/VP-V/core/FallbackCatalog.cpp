@@ -33,6 +33,13 @@ namespace FallbackCatalog
 		return Engaged("retired setting value", "a removed choice in the saved settings runs as its default: " + sessionText);
 	}
 
+	Decision InvalidSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("invalid setting value");
+		return Engaged("invalid setting value", "a saved value is not recognised, so the setting keeps its previous value: " + sessionText);
+	}
+
 	Decision SceneCutU7Unknown(bool persistent, const std::string& why)
 	{
 		const char* const id = "input.scene_cut_u7_unknown";
@@ -259,21 +266,36 @@ namespace FallbackCatalog
 		return Engaged("bill settings replaced", replacements);
 	}
 
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
+	// Built from the state, never a fixed string: the shared stream's hints (the everyday setting, de-judder / interpolation / statistics,
+	// also while the camera fit is on) and the camera stream's own state (own session, unhinted / hinted by the diagnostic / unavailable).
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
 	{
-		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the whole shared pair stream (all consumers): ";
-		s += cameraActive ? "camera fit active, its setting governs every pair, de-judder and interpolation included"
-			: "camera fit inactive, the everyday setting governs";
+		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the shared pair stream (de-judder, interpolation and "
+			"every other consumer; the everyday setting governs it, also while the camera fit is on); camera fit: ";
+		if (!cameraActive)
+			s += "inactive, no second session";
+		else if (cameraUnavailable)
+			s += "its own optical-flow stream is unavailable (the second session could not open)";
+		else
+			s += std::string("its own optical-flow session, ") + (cameraOn ? "hinted by the diagnostic setting" : "unhinted");
 		s += std::string(" (settings: camera fit ") + (cameraOn ? "ON" : "off") + ", everyday " + (otherOn ? "ON" : "off") +
 			"; defaults camera off, everyday ON; VP_NVOF_TEMPORAL_HINTS=1 is the camera diagnostic opt-in)";
 		return s;
 	}
 
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
 	{
 		if (!cameraActive && inForce && !cameraOn && otherOn)
 			return Released("nvof temporal hints");
-		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn));
+		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn, cameraUnavailable));
+	}
+
+	Decision NvofCameraSession(bool wanted, bool open, const std::string& error)
+	{
+		if (!wanted || open)
+			return Released("nvof camera session");
+		return Engaged("nvof camera session", "camera fit needs its own optical-flow session: " + (error.empty() ? std::string("it is not open") : error) +
+			"; the camera fit is paused (it never reads the shared, hinted stream); the other motion consumers are unaffected");
 	}
 
 	Decision MotionEnginePressure(bool pressured)
@@ -543,12 +565,6 @@ namespace FallbackCatalog
 		return ignored ? Engaged("appearance: L11 reference mode", "room light ignored: reference room (dim, no veil)") : Released("appearance: L11 reference mode");
 	}
 
-	Decision AmbientAdaptReplaced(bool replaced)
-	{
-		return replaced ? Engaged("ambient_adapt: replaced by appearance", "ambient_adapt is off while appearance is on (one owner of the room-light correction)")
-		                : Released("ambient_adapt: replaced by appearance");
-	}
-
 	Decision GammaBoostReplaced(bool replaced)
 	{
 		return replaced ? Engaged("gamma boost: replaced by appearance", "gamma_boost is not applied while appearance is on (one owner of the screen-brightness correction)")
@@ -626,6 +642,12 @@ namespace FallbackCatalog
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
 	}
 
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
+	{
+		return timeouts > 0 ? Engaged("early upload reader detach",
+			"early upload: reader detach timed out (" + std::to_string(timeouts) + ")") : Released("early upload reader detach");
+	}
+
 	Decision EarlyUploadRenderUploads::Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs)
 	{
 		if (!started)
@@ -667,10 +689,13 @@ namespace FallbackCatalog
 	{
 		// Statistics consumers unserved only because the pairs are deliberately off (optical flow off / motion_ahead_frames 0) are a
 		// setting, like OpticalFlowOff: named in Ctrl+I (UnservedText / StatusLine), not a Fallbacks entry. A producer fault stays one.
-		const unsigned u = demand.unserved & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
+		// CFA-2: reuse-only consumers waiting for a vector user are the designed idle state (Ctrl+I status line), never an entry.
+		const unsigned u = demand.unserved & ~demand.reuseOnly & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
 		if (u == 0)
 			return Released("vector_engine");
-		return Engaged("vector_engine", VectorDemand::UnservedText(demand));
+		VectorDemand::Decision failing = demand;
+		failing.unserved = demand.unserved & ~demand.reuseOnly;   // the idle reuse consumers are named by the status line only
+		return Engaged("vector_engine", VectorDemand::UnservedText(failing));
 	}
 
 	Decision VectorEngineProducer(bool sizeSkipSustained)
@@ -1032,9 +1057,9 @@ namespace FallbackCatalog
 		return Engaged(id, (e ? std::string(e->text) : std::string("reduced form")) + ": " + why);
 	}
 
-	Decision AmbientAdaptLedShadowCapSaved(bool stale)
+	Decision LedShadowCapNoRoomLight(bool noReading)
 	{
-		return stale ? Engaged("room-light: LED shadow cap", "room-light: LED shadow cap uses saved ambient_adapt (off) while ambient_adapt is given back") : Released("room-light: LED shadow cap");
+		return noReading ? Engaged("room-light: LED shadow cap", "LED shadow cap: no room light reading, no ambient raise") : Released("room-light: LED shadow cap");
 	}
 
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail)
@@ -1104,7 +1129,6 @@ namespace FallbackCatalog
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
-			"ambient_adapt: replaced by appearance",
 			"analysis_lane",
 			"analysis_lane_determinism",
 			"analysis_seal_lag_zero",
@@ -1138,9 +1162,11 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"invalid setting value",
 			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
 			"input.scene_cut_u7_unknown",
@@ -1156,6 +1182,7 @@ namespace FallbackCatalog
 			"motion_lookahead_capped",
 			"native readback",
 			"native RGB CPU conversion",
+			"nvof camera session",
 			"nvof sessions",
 			"nvof temporal hints",
 			"occlusion mask",

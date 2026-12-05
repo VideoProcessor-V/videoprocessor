@@ -21,6 +21,35 @@ namespace VpLaneProducts
 		// P11's terms the shader reads: S0 (mean code), S3 (mean PQ), S4 (coverage, grain N).
 		constexpr size_t kS0Term = 0, kS3Term = 3, kS4Term = 4;
 		constexpr size_t kHistoryKept = 16;
+
+		// LN-7: the frame-level fallback code (16-bit scale) over the picture rect only, so letterbox/pillarbox bars do not bias it.
+		// P4's own mean covers the full frame; its (v2) 32 x 18 cell means are on the same code scale, so the picture mean is the
+		// mean of the cells that lie wholly inside the picture rect (cell bounds as SourceStats: floor(g * extent / grid)).
+		// No usable grid, an empty picture, a picture that is the whole frame, or no cell inside it: the full-frame mean (unchanged).
+		uint32_t PictureMeanCode(const SourceStatsRecord& rec, int w, int h, const RegionEvidence::Rect& pic)
+		{
+			namespace SS = VpUnit::SourceStats;
+			if (rec.gridFound == 0 || pic.Empty() || w <= 0 || h <= 0)
+				return rec.mean;
+			if (pic.left <= 0 && pic.top <= 0 && pic.right >= w && pic.bottom >= h)
+				return rec.mean;
+			uint64_t sum = 0, n = 0;
+			for (uint32_t gy = 0; gy < SS::kGridRows; ++gy)
+			{
+				const uint64_t y0 = uint64_t(gy) * uint64_t(h) / SS::kGridRows, y1 = uint64_t(gy + 1u) * uint64_t(h) / SS::kGridRows;
+				if (int64_t(y0) < int64_t(pic.top) || int64_t(y1) > int64_t(pic.bottom))
+					continue;
+				for (uint32_t gx = 0; gx < SS::kGridCols; ++gx)
+				{
+					const uint64_t x0 = uint64_t(gx) * uint64_t(w) / SS::kGridCols, x1 = uint64_t(gx + 1u) * uint64_t(w) / SS::kGridCols;
+					if (int64_t(x0) < int64_t(pic.left) || int64_t(x1) > int64_t(pic.right))
+						continue;
+					sum += rec.cells[gy * SS::kGridCols + gx];
+					++n;
+				}
+			}
+			return n == 0 ? rec.mean : uint32_t((sum + n / 2u) / n);
+		}
 	}
 
 	VpSkeleton::ProductTexLayout LightLevelKernel::Layout(VpSkeleton::Dims dims) const
@@ -133,23 +162,23 @@ namespace VpLaneProducts
 		return false;
 	}
 
-	bool LightLevelKernel::FullRecorded(uint64_t seq) const
+	bool LightLevelKernel::FullRecorded(uint64_t epoch, uint64_t seq) const
 	{
 		for (const auto& e : m_history)
-			if (e.first == seq)
-				return e.second;
+			if (e.epoch == epoch && e.seq == seq)
+				return e.full;
 		return false;
 	}
 
-	void LightLevelKernel::Record(uint64_t seq, bool full)
+	void LightLevelKernel::Record(uint64_t epoch, uint64_t seq, bool full)
 	{
 		for (auto& e : m_history)
-			if (e.first == seq)
+			if (e.epoch == epoch && e.seq == seq)
 			{
-				e.second = full;
+				e.full = full;
 				return;
 			}
-		m_history.push_back(std::make_pair(seq, full));
+		m_history.push_back(HistoryEntry{ epoch, seq, full });
 		if (m_history.size() > kHistoryKept)
 			m_history.erase(m_history.begin());
 	}
@@ -201,7 +230,7 @@ namespace VpLaneProducts
 		const GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);
 		SourceStatsRecord rec;
 		if (p4 != nullptr && !p4->missing && ReadSourceStats(p4->cpu, p4->cpuBytes, &rec) && rec.pixelCount > 0)
-			aplCode = double(rec.mean) / 64.0;
+			aplCode = double(PictureMeanCode(rec, w, h, c.picture)) / 64.0;   // LN-7: picture rect, bars excluded
 		float frameJ = 0.0f, frameV = 0.0f;
 		if (aplCode >= 0.0)
 		{
@@ -218,7 +247,7 @@ namespace VpLaneProducts
 		// The one-pole state: the product's own frame seq - 1, only when it was made in the full mode and is another texture.
 		pl_tex prev = c.OwnPrev(0);
 		const bool usePrev = full && c.seq > 0 && prev != nullptr && prev != c.out[0] && prev->params.w == g.gw &&
-			prev->params.h == g.gh && FullRecorded(c.seq - 1);
+			prev->params.h == g.gh && FullRecorded(c.epoch, c.seq - 1);
 		m_resetUnexpected = full && !usePrev && !m_history.empty();
 		m_lastFull = full;
 		m_lastUsedPrev = usePrev;
@@ -235,7 +264,7 @@ namespace VpLaneProducts
 			kern.radius, usePrev ? 0 : 1, full ? 0 : 1 };
 		if (!RunPass(in))
 			return Fail(c, "P12: the block pass failed to build or dispatch");
-		Record(c.seq, full);
+		Record(c.epoch, c.seq, full);
 		return true;
 	}
 

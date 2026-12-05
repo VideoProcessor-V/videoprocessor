@@ -1299,7 +1299,7 @@ namespace Vpv
 			{
 				switch (code)
 				{
-				case SceneVetoCode::StoreOff: return "frame-analysis store off (frame_analysis_store=false)";
+				case SceneVetoCode::StoreOff: return "frame-analysis store off (frame_analysis_store=false, no consumer demand)";
 				case SceneVetoCode::MultiRenderer: return "more than one renderer (the scene seam carries no renderer key)";
 				case SceneVetoCode::SeamUnbound: return "scene seam not bound to the skeleton";
 				case SceneVetoCode::On:

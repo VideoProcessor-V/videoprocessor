@@ -89,6 +89,7 @@ namespace Vpv
 			const std::string& textureRestoreFallback;
 			std::mutex& shaderStatusMutex;
 			std::vector<std::string>& activeCustomShaders;
+			bool originalPathway = false;
 		};
 
 		void PublishCustomShaderStatus(CustomShaderStatusHost& h);

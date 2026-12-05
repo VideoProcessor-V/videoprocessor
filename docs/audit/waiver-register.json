@@ -5674,6 +5674,15 @@
    "finding": "see waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md",
    "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFB-LAT-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "CFB-LAT: two existing VP-V Config test expectations follow the owner's 12-05 latency decision (VP-V delay standard derived from DelayBudget; Original keeps Bill's); stricter asserts, no bar loosened.",
+   "finding": "see waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md",
+   "status": "granted"
   }
  ]
 }
