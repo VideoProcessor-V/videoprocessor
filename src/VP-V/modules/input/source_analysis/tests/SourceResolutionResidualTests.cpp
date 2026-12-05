@@ -498,10 +498,12 @@ namespace VideoProcessorTest
 		// classified the same by the look-ahead job and by the frame path given the full-range black (0, as SubmitTiles computes
 		// for PL_COLOR_LEVELS_FULL): informative alike, and the same ratio within the AutoFactor agreement tolerance (0.02).
 		// Old behaviour: the AheadWorker uses limited black (64/1023) for every source and its own tile placement.
-		// NOTE (red analysis, reported): on the base the look-ahead verdict exposes only ready / informative / ratio, and
-		// SourceResolution::ReadFrame derives neither from Thresholds::blackLevel (it feeds black / contrast / flat-bar mean only),
-		// so this test is NOT expected to fail on the base: it pins the equality the contract states. Negative control: a flat
-		// full-range frame at code 80 is uninformative for both paths (blank on the frame path), while the textured one is not.
+		// PIN (integrator ruling, round 2): this test is NOT expected to fail on the base. The black level is latent in the
+		// classification: the look-ahead verdict exposes only ready / informative / ratio, and SourceResolution::ReadFrame derives
+		// neither from Thresholds::blackLevel (it feeds black / contrast / flat-bar mean only). The observable SR-5 change is the tile
+		// placement, covered by SR5LookAheadTileOriginsEqualPlaceTiles and the clip measurement
+		// (SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip). Negative control: a flat full-range frame at
+		// code 80 is uninformative for both paths (blank on the frame path), while the textured one is not.
 		TEST_METHOD(SR5FullRangeNearBlackClassifiedAsTheFramePath)
 		{
 			const int fw = kW, fh = kH;
@@ -580,38 +582,39 @@ namespace VideoProcessorTest
 			Assert::IsFalse(AssumedSite(site), L"measured again: the site is released");
 		}
 
-		// SR-7 (tier: CPU). FrameQuiet::LeadFrames(rateHz) keeps the lead TIME of 8 frames at the design rate (24p film; the spec's
-		// fallback design rate is 23.976, 8 / 23.976 s = 333.7 ms; 8 / 24 = 333.3 ms): round(lead / period), minimum 1.
-		// Bars: rounding to whole frames moves the time by at most half a period (500 / rate ms); the two candidate design rates
-		// differ by 8000 / 23.976 - 8000 / 24 = 0.334 ms, so the bar is 500 / rate + 0.34 ms around 8000 / 24 ms.
-		// Old behaviour: 8 frames at every rate (133 ms at 60 Hz, 67 ms at 120 Hz). Unmeasured (0): today's 8 frames, and an
-		// assumed-rate site appears (negative control: a measured rate adds none).
-		TEST_METHOD(SR7LeadFramesIsConstantInTimeAcrossRates)
+		// SR-7 (tier: CPU). Owner ruling R1 (FIXED TIME, ls-inmo-owner-rulings-spec.md): LeadFrames(rateHz) =
+		// max(1, round(kLeadSeconds * rateHz)), kLeadSeconds = 8 frames at the design rate FrameQuiet::kDesignRateHz (blue's header
+		// constant; the spec's default design rate is 24p film, 24000/1001 Hz). Unmeasured rate: 8 frames and the assumed-rate site
+		// "frame quiet lead"; never 0 frames. The held ring (Monitor::kHeldCap) holds the lead at every rate checked here.
+		// Bars (derived): rounding to whole frames moves the lead by at most half a frame period, so at every rate the lead in ms is
+		// within 500 / rate ms of 8000 / kDesignRateHz ms (inside the spec's "within one frame period").
+		// Old behaviour that fails it: 8 frames at every rate (333.7 ms at 23.976 Hz but 133.3 ms at 60 Hz and 66.7 ms at 120 Hz);
+		// no rate argument, no site. Negative control: a measured rate shows no "frame quiet lead" site; measuring again after an
+		// unmeasured call releases it.
+		TEST_METHOD(SR7LeadFramesCoverTheLeadTimeAcrossRates)
 		{
-			const double designMs = 8000.0 / 24.0;
-			const double designSpreadMs = 8000.0 / 23.976 - 8000.0 / 24.0;
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(24000.0 / 1001.0)), L"8 frames at 23.976");
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(24.0)), L"8 frames at 24");
+			const double design = FrameQuiet::kDesignRateHz;
+			const double leadMs = 8000.0 / design;
+			const char* const site = "frame quiet lead";
+			Assert::IsTrue(design > 0.0, L"fixture: the design rate is a rate");
+			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(design)), L"8 frames at the design rate");
 			for (const double rate : { 24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0, 60.0, 120.0 })
 			{
 				const uint32_t lead = FrameQuiet::LeadFrames(rate);
 				const double ms = 1000.0 * lead / rate;
-				const double bar = 500.0 / rate + designSpreadMs + 1e-9;
+				const std::wstring at = L" at " + std::to_wstring(rate) + L" Hz";
 				Logger::WriteMessage((std::to_string(rate) + " Hz: " + std::to_string(lead) + " frames, " + std::to_string(ms) + " ms\n").c_str());
-				Assert::IsTrue(lead >= 1u, L"at least one frame");
-				Assert::AreEqual(designMs, ms, bar, (L"the lead time at " + std::to_wstring(rate) + L" Hz").c_str());
+				Assert::IsTrue(lead >= 1u, (L"never 0 frames" + at).c_str());
+				Assert::AreEqual(leadMs, ms, 500.0 / rate + 1e-9, (L"the lead time is constant within half a frame" + at).c_str());
+				Assert::IsTrue(lead <= Monitor::kHeldCap, (L"the held ring holds the lead" + at).c_str());
 			}
-			Assert::IsTrue(FrameQuiet::LeadFrames(1.0) >= 1u, L"minimum 1 (8 / 24 s at 1 Hz rounds to 0)");
-			FrameQuiet::LeadFrames(24.0);
-			const std::set<std::string> measured = AssumedSites();
-			FrameQuiet::LeadFrames(24.0);
-			Assert::IsTrue(AssumedSites() == measured, L"control: a measured rate adds no assumed-rate site");
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(0.0)), L"unmeasured: today's 8 frames");
-			const std::set<std::string> after = AssumedSites();
-			bool added = false;
-			for (const std::string& s : after) added = added || measured.count(s) == 0;
-			Assert::IsTrue(added, L"unmeasured: the lead's assumed rate is shown under \"rate assumed\"");
-			FrameQuiet::LeadFrames(24.0);   // measured again (releases the site for later tests)
+			Assert::IsTrue(FrameQuiet::LeadFrames(1.0) >= 1u, L"never 0 frames (8 / 23.976 s at 1 Hz rounds to 0)");
+			FrameQuiet::LeadFrames(design);
+			Assert::IsFalse(AssumedSite(site), L"control: a measured rate assumes nothing");
+			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(0.0)), L"unmeasured: 8 frames");
+			Assert::IsTrue(AssumedSite(site), L"unmeasured: \"frame quiet lead\" is shown under \"rate assumed\"");
+			FrameQuiet::LeadFrames(design);
+			Assert::IsFalse(AssumedSite(site), L"measured again: the site is released");
 		}
 
 		// SR-8 (tier: CPU). Contract seam: Monitor::KernelFits(). With rebase_kernel_match off and source identity off, no kernel
