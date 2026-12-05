@@ -8,6 +8,7 @@
 #include "VpvGeneralPageCards.h"
 #include "VpvBothPathwayCards.h"
 #include "VpvConfigFormApi.h"
+#include "VpvRenderingProfileSections.h"
 #include <VP-V/core/ActivityToastModel.h>
 #include <VP-V/core/AheadCeiling.h>
 
@@ -433,6 +434,9 @@ namespace Vpv
 					"below-black/above-white and out-of-gamut values), otherwise 10-bit 4:2:2. Refuse: no picture."));
 				form->addRow(QStringLiteral("12-bit YCbCr signals (DeckLink)"), ycbcr12);
 			}
+			// Startup hardware keys (DeckLink RGB packing, DirectShow P010 conversion, clock PPM): bound to decklink /
+			// directshow.* in the VP-V dialog now that Bill's page no longer carries them.
+			Vpv::AddStartupHardwareRows(form, kit);
 			if (QCheckBox* handoff = kit.bindCheckField(
 				QStringLiteral("Hand LLDV / HDR10 sent as RGB to the normal path"),
 				QStringLiteral("general"), QStringLiteral("dv_tunnel_handoff"), true))

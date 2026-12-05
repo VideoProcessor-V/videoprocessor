@@ -1607,6 +1607,12 @@ namespace Vpv
 				// Q2-B3 / C2 H-3 (scaling.output / scaling.route_4k): sharp-branch anti-ringing for the hybrid upscaler.
 				{ "upscale_sharp_antiring", "Sharp branch anti-ringing", 0.0, 1.0, 2, 0.05, 0.5, nullptr,
 					"Default 0.5: anti-ringing strength for the sharp hybrid upscaler branch (0 = off, 1 = full clamp; active when grain-aware upscale or 4K route pre-render upscale is on)." },
+				// Hunt 2 (2026-10-17): the subtitle detection keys every profile reads; runtime defaults 250 ms / 20 px.
+				{ "subtitle_hold_ms", "Subtitle detection hold", 0.0, 1000.0, 0, 10.0, 250.0, " ms",
+					"Default 250: how long a detected subtitle box is kept after detection loses it (0-1000 ms), "
+					"so a flicker in detection does not drop the box for a frame or two." },
+				{ "subtitle_near_bar_px", "Subtitle near-bar distance", 0.0, 200.0, 0, 1.0, 20.0, " source pixels",
+					"Default 20: how close to the black bar subtitle text must be to count as a bar subtitle (0-200 source pixels)." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;

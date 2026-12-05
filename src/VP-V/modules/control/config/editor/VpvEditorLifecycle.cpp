@@ -40,6 +40,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -65,6 +66,7 @@
 #include <QStringList>
 #include <QStyle>
 #include <QThread>
+#include <QShowEvent>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -423,6 +425,14 @@ public:
     VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBridge);
     ~VpvConfigDialog() override;
     void reject() override;
+    void showEvent(QShowEvent* event) override;
+
+    // The dialog's prompts run unless the host window is in test mode; a test turns them on with the dynamic
+    // property vpvPromptsForTesting = true (as Bill's window asks only when its testMode_ is off).
+    bool promptsEnabled() const;
+    bool sidecarChangedOnDisk() const;
+    bool reloadIfChangedOnDisk();
+    bool resolveUnsavedEdits(const QString& action);
 
     bool isLoaded() const { return loaded_ && vpvDoc_ != nullptr; }
     bool isDirty() const { return dirty_; }
@@ -501,6 +511,7 @@ private:
     QWidget* stagingRoot_ = nullptr;
     QLabel* effectSummary_ = nullptr;
     QLabel* status_ = nullptr;
+    QLabel* migrationNotice_ = nullptr;   // vpv.migrationNotice: the D11 notice, shown again after every load that migrates
     QPushButton* discardBtn_ = nullptr;
     QPushButton* applyBtn_ = nullptr;
     QPushButton* okBtn_ = nullptr;
@@ -638,7 +649,12 @@ VpvConfigDialog::VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBri
     status_ = new QLabel(this);
     status_->setObjectName(QStringLiteral("vpv.configurationStatus"));
     status_->setWordWrap(true);
+    migrationNotice_ = new QLabel(this);
+    migrationNotice_->setObjectName(QStringLiteral("vpv.migrationNotice"));
+    migrationNotice_->setWordWrap(true);
+    migrationNotice_->setVisible(false);
     statusCol->addWidget(effectSummary_);
+    statusCol->addWidget(migrationNotice_);
     statusCol->addWidget(status_);
     footer->addLayout(statusCol, 1);
 
@@ -678,10 +694,70 @@ VpvConfigDialog::~VpvConfigDialog()
     vpvDoc_.reset();
 }
 
+bool VpvConfigDialog::promptsEnabled() const
+{
+    const bool testMode = hostBridge_.testMode && hostBridge_.testMode();
+    return !testMode || property("vpvPromptsForTesting").toBool();
+}
+
+bool VpvConfigDialog::sidecarChangedOnDisk() const
+{
+    if (!vpvDoc_ || !loaded_ || isRemoteTarget() || vpvDoc_->path.empty())
+        return false;
+    QFile file(QString::fromStdWString(vpvDoc_->path));
+    if (!file.exists()) return vpvDoc_->existedAtLoad;
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const QByteArray current = file.readAll();
+    if (!vpvDoc_->existedAtLoad) return true;
+    return current.size() != static_cast<qsizetype>(vpvDoc_->loadedBytes.size()) ||
+        std::memcmp(current.constData(), vpvDoc_->loadedBytes.data(), vpvDoc_->loadedBytes.size()) != 0;
+}
+
+bool VpvConfigDialog::reloadIfChangedOnDisk()
+{
+    if (dirty_ || !sidecarChangedOnDisk()) return false;
+    loadSidecarDocument();
+    rebuildPages();
+    setStatus(QStringLiteral("vpv.cfg changed outside Config; reloaded it."), false);
+    return true;
+}
+
+void VpvConfigDialog::showEvent(QShowEvent* event)
+{
+    QDialog::showEvent(event);
+    reloadIfChangedOnDisk();
+}
+
+bool VpvConfigDialog::resolveUnsavedEdits(const QString& action)
+{
+    if (!dirty_) return true;
+    if (!promptsEnabled())
+    {
+        discardEdits();
+        return true;
+    }
+    QMessageBox prompt(this);
+    prompt.setWindowTitle(QStringLiteral("Unsaved changes"));
+    prompt.setText(QStringLiteral("The VP-V settings (vpv.cfg) have unsaved changes."));
+    prompt.setInformativeText(QStringLiteral("Save them before %1, discard them, or keep editing?").arg(action));
+    prompt.setStandardButtons(QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+    prompt.button(QMessageBox::Cancel)->setText(QStringLiteral("Keep editing"));
+    prompt.setDefaultButton(QMessageBox::Save);
+    const int answer = prompt.exec();
+    if (answer == QMessageBox::Save)
+        return saveChanges() && !dirty_;
+    if (answer == QMessageBox::Discard)
+    {
+        discardEdits();
+        return true;
+    }
+    return false;
+}
+
 void VpvConfigDialog::reject()
 {
-    if (dirty_)
-        discardEdits();
+    if (!resolveUnsavedEdits(QStringLiteral("closing")))
+        return;
     QDialog::reject();
 }
 
@@ -1080,6 +1156,11 @@ void VpvConfigDialog::loadSidecarDocument()
         // the other load migrations: dirty, backup before the rewrite) and Config says so once.
         std::vector<std::string> retiredNotes;
         Vpv::MigrateRetiredChoices(*vpvDoc_, retiredNotes);
+        if (migrationNotice_)
+        {
+            migrationNotice_->setText(QString::fromStdString(Vpv::RetiredChoiceStatusText(retiredNotes)));
+            migrationNotice_->setVisible(!retiredNotes.empty());
+        }
         std::vector<std::string> fresh;
         for (const std::string& note : retiredNotes)
             if (retiredChoiceNotesShown_.insert(note).second) fresh.push_back(note);
@@ -2132,6 +2213,42 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         if (statusOut) *statusOut = msg;
         return true;
     }
+    if (sidecarChangedOnDisk() && vpvDoc_->existedAtLoad)
+    {
+        // The file changed after it was loaded (a hand edit, another tool): ask instead of silently overwriting it.
+        // Overwriting keeps the other version as vpv.cfg.before-overwrite.<stamp>.bak.
+        if (promptsEnabled())
+        {
+            QMessageBox prompt(this);
+            prompt.setWindowTitle(QStringLiteral("vpv.cfg changed on disk"));
+            prompt.setText(QStringLiteral("vpv.cfg changed outside Config after it was loaded."));
+            prompt.setInformativeText(QStringLiteral("Reload it (your unsaved edits are discarded), overwrite it "
+                "with your edits (the other version is kept as a backup), or cancel and keep editing."));
+            prompt.setStandardButtons(QMessageBox::Reset | QMessageBox::Save | QMessageBox::Cancel);
+            prompt.button(QMessageBox::Reset)->setText(QStringLiteral("Reload"));
+            prompt.button(QMessageBox::Save)->setText(QStringLiteral("Overwrite"));
+            prompt.setDefaultButton(QMessageBox::Cancel);
+            const int answer = prompt.exec();
+            if (answer == QMessageBox::Reset)
+            {
+                dirty_ = false;
+                loadSidecarDocument();
+                rebuildPages();
+                const QString msg = QStringLiteral("vpv.cfg changed outside Config; reloaded it.");
+                setStatus(msg, false);
+                if (statusOut) *statusOut = msg;
+                return false;
+            }
+            if (answer != QMessageBox::Save)
+            {
+                if (statusOut) *statusOut = QStringLiteral("Save cancelled: vpv.cfg changed on disk.");
+                return false;
+            }
+        }
+        const QString source = QString::fromStdWString(vpvDoc_->path);
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+        QFile::copy(source, source + QStringLiteral(".before-overwrite.") + stamp + QStringLiteral(".bak"));
+    }
     ConfigPageHost::BeforeSave(formApi_);
     const bool existedBefore = vpvDoc_->existedAtLoad;
     std::string error;
@@ -2487,6 +2604,9 @@ bool VpvConfigEditorAccess::ConfigurationChangedOnDisk(const ConfigEditorWindow&
 bool VpvConfigEditorAccess::ReloadIfChangedOnDisk(ConfigEditorWindow& win)
 {
     auto* state = VpvEditorInternal::FindState(win);
+    if (QDialog* dlg = FindVpvDialog(win))
+        if (auto* vpv = dynamic_cast<VpvConfigDialog*>(dlg))
+            vpv->reloadIfChangedOnDisk();
     if (win.dirty_ || (state && state->remoteApplyThread) || !ConfigurationChangedOnDisk(win))
         return false;
     win.loadConfiguration();
@@ -2498,6 +2618,9 @@ bool VpvConfigEditorAccess::ReloadIfChangedOnDisk(ConfigEditorWindow& win)
 bool VpvConfigEditorAccess::ResolveUnsavedEdits(ConfigEditorWindow& win,
     const QString& action, bool reloadOnDiscard)
 {
+    if (QDialog* dlg = FindVpvDialog(win))
+        if (auto* vpv = dynamic_cast<VpvConfigDialog*>(dlg))
+            if (!vpv->resolveUnsavedEdits(action)) return false;
     if (!win.dirty_ || win.testMode_) return true;
     QMessageBox prompt(&win);
     prompt.setWindowTitle(QStringLiteral("Unsaved changes"));

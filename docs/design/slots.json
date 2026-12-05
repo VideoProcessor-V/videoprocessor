@@ -259,6 +259,8 @@
         "source_resolution_latch_fixes",
         "source_resolution_cut_fixes",
         "source_geometry_detect",
+        "subtitle_hold_ms",
+        "subtitle_near_bar_px",
         "source_resolution_frame_bound",
         "source_resolution_engage_max_wait_s",
         "source_resolution_crossfade_s",

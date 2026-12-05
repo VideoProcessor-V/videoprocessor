@@ -12,7 +12,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 445 |
+| Documented rows | 447 |
 | VP-V keys in code (outside Bill's schema lists) | 441 |
 | of which documented | 441 |
 | of which undocumented (appendix A) | 0 |
@@ -25,7 +25,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.capture` | built | [README](../../src/VP-V/modules/input/capture/README.md) | 7 | 3 | 3/3 |
 | Input | `input.signal` | built | [README](../../src/VP-V/modules/input/signal/README.md) | 8 | 8 | 7/8 |
 | Input | `input.queue_timing` | built | [README](../../src/VP-V/modules/input/queue_timing/README.md) | 10 | 15 | 9/15 |
-| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 18 | 22 | 15/22 |
+| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 20 | 24 | 17/24 |
 | Input | `input.light_level` | draft | [README](../../src/VP-V/modules/input/source_analysis/light_level/README.md) | 4 | 33 | 4/33 |
 | Input | `input.source_analysis.identity.chain` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/chain/README.md) | 1 | 0 | 0/0 |
 | Input | `input.source_analysis.face` | partial | [README](../../src/VP-V/modules/input/source_analysis/face/README.md) | 1 | 1 | 0/1 |
@@ -125,6 +125,8 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `source_resolution_release_fade_s` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 0.25 | 0.25 | 0.25 | VP-V > Scaling > Advanced > Re-base timing | n/a (VP-only): unchanged by the Original pathway | Length (s) of the fade back to native when evidence of native resolution returns (at most 0.25 s) | same on all (not tiered) |
 | `source_resolution_text_guard` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Scaling > Main > Re-base (your picture slider) | n/a (VP-only): unchanged by the Original pathway | Tiles that hold overlay text (the player's own subtitles, drawn at the output resolution) are no evidence for source_resolution auto. status line: re-base precision: <the re-base's float-intermediate note> | same on all (not tiered) |
 | `source_stats_authority` | `input.source_analysis.lane.shared.half_luma` | profile (deferred) | enum | original, p4 | original |  | not in Config (deferred to SA3; needs the SCHEMA lock, RendererProfileConfig.h / MainConfigSchema.h) | Original = Bill's SceneDetector and analysis | Declared: deferred to SA3, not implemented in this package (the key is documented once, here; events/shared shares it) | same on all |
+| `subtitle_hold_ms` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | integer | 0 - 1000 | 250 |  | VP-V > Input > Advanced > Subtitle detection | n/a (VP-only; the Original pathway reads the same value) | How long a detected subtitle box is kept after detection loses it | same on all (not tiered) |
+| `subtitle_near_bar_px` | `input.source_analysis` | profile ([vprenderer.Default] and matching profiles) | integer | 0 - 200 | 20 |  | VP-V > Input > Advanced > Subtitle detection | n/a (VP-only; the Original pathway reads the same value) | How close to the black bar subtitle text must be to count as a bar subtitle (source pixels) | same on all (not tiered) |
 | `target_latency_ms` | `input.queue_timing` | queue profile (queue.<name>) | int | 0 - 1000 (0 = off) | 0 (off) |  | VP-V page > Input > Queue target and low latency (DIV-D-10; off on the Original pathway) | n/a (VP-only): unchanged by the Original pathway | The queue target as a time (ms): VP turns it into target frames for each source rate so the delay (and the audio offset) stays about the same at 24p, 30p and 60p; one total delay, the recommended value being about 250 ms (4 frames at 24p) | same on all (not tiered) |
 | `timing_continuity_fixes` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | A capture timestamp break is a gap, the dequeue checks a pair's times, the film clock re-bases on a signal-rate change and the timeline holds the last measured display rate; off = the earlier behaviour. proposed for retirement (group A) | same on all (not tiered) |
 | `use_frame_queue` | `input.queue_timing` | general (startup) | bool | true, false | true |  | Config > General page > General behavior > Use the frame queue | Bill has the main-window use-queue check only; the key saves its start state | The renderer's frame queue at start (the main window's use-queue check); on is the normal setting. | not tiered |
