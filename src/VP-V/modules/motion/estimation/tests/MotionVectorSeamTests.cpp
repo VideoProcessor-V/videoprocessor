@@ -10,12 +10,16 @@
 //                   VpMotion::VectorEngine::ProducerSkipRunFrames(double periodMs): the sustain thresholds from the measured period
 //   item 5 (MOA-7)  NvOpticalFlow::Engine::Registrations() const and NvOpticalFlow::HintedEngine::Registrations() const (the spec
 //                   names Engine's; the hinted engine's is the same seam on the second file the spec names)
+//   item 3 (MOA-9 / MOB-2 extras gate) DejudderExtrasGate.h (blue 0c9999bda, signature from the integrator): NoEstimateForFrame,
+//                   NlsRecoveryRedrew, EpochOver and the composite PairStillServes
 // Each test names the old behaviour that fails it and carries its negative control. On the base the file does not compile (the
 // seams are missing); that is the first failure, the behavioural one is written next to each test.
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <VP-V/core/Indicator.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
+#include <VP-V/modules/motion/estimation/DejudderExtrasGate.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
@@ -210,6 +214,51 @@ namespace VideoProcessorTest
 			Assert::IsFalse(offRow.analysisEstimate, L"MOA-9: engine OFF, no analysis estimate for the grain map");
 			Assert::IsTrue(offRow.outcome != DejudderDecisionLegacy::Outcome::PairCheck,
 				L"MOA-9: engine OFF, the decision never reaches the estimate (no PairCheck)");
+		}
+
+		// LS-MO-VEC 3 (MOA-9 + S02 N-22, MOB-2): the de-judder extras gate with a STAMP change in the estimated pair's span while the epoch
+		// stays the same. Bound to an Indicator, a SettingsChange does not move the epoch at request time: it writes settings[motion] for
+		// the first unsealed frame (MotionValidity::State::Invalidate), and the epoch moves only at that frame's seal. Frames 1..10 are
+		// sealed, the pair (10, 11) was estimated in epoch e, then the settings change stamps frame 11: the pair spans it although
+		// Current(e) still holds. The gate must hold the extras for that pair.
+		// Old behaviour that fails it: the extras gate was the epoch form only (DejudderExtrasPresent.cpp: !motionValidity.Current(
+		// dejudderEstimatedEpoch)), so the stamped pair was presented; the composite DejudderExtrasGate::PairStillServes is that gate.
+		// Production predicates asserted directly: NoEstimateForFrame / NlsRecoveryRedrew are not the reason (the frame was estimated,
+		// no NLS redraw); EpochOver(validity, e) stays false (plausibility: the epoch did not move, so the epoch form cannot see it).
+		// Negative controls: the same rig with no settings change serves the pair; an epoch move (unbound Invalidate) is EpochOver.
+		TEST_METHOD(TheExtrasGateHoldsAPairWhoseSpanCarriesASettingsStampInTheSameEpoch)
+		{
+			const uint64_t estimated = 10, shown = 10, noNlsRetry = 0;
+			for (const bool settingsChange : { false, true })
+			{
+				::MotionValidity::State validity;
+				std::shared_ptr<VpIndicator::Indicator> ind = std::make_shared<VpIndicator::Indicator>(VpIndicator::NextEra(), 64);
+				validity.Bind(ind);
+				for (uint64_t seq = 1; seq <= estimated; ++seq)
+					ind->SealAndObserve(seq);
+				const uint64_t e = validity.Epoch();   // the epoch the pair (10, 11) was estimated in
+				if (settingsChange)
+					validity.Invalidate(::MotionValidity::Cause::SettingsChange);   // bound: settings[motion] stamped at frame 11
+				Assert::AreEqual(e, validity.Epoch(), L"plausibility: bound, the settings change does not move the epoch yet");
+				Assert::AreEqual(settingsChange,
+					validity.SpanStatus(estimated, estimated + 1) == ::MotionValidity::State::SpanState::Invalid,
+					L"plausibility: only the settings change stamps the span (10, 11]");
+				Assert::IsFalse(DejudderExtrasGate::NoEstimateForFrame(estimated, shown), L"the frame shown was estimated");
+				Assert::IsFalse(DejudderExtrasGate::NlsRecoveryRedrew(noNlsRetry, shown), L"no NLS recovery redraw");
+				Assert::IsFalse(DejudderExtrasGate::EpochOver(validity, e), L"plausibility: the epoch form alone sees nothing");
+				const bool serves = DejudderExtrasGate::PairStillServes(validity, estimated, e, noNlsRetry, shown);
+				if (settingsChange)
+					Assert::IsFalse(serves, L"MOA-9 / MOB-2: a settings stamp in the pair's span holds the extras in the same epoch");
+				else
+					Assert::IsTrue(serves, L"control: no stamp change, the same epoch: the extras present the pair");
+				validity.Unbind();
+			}
+			// Control: an epoch move (unbound, immediate) is the epoch form's own reason.
+			::MotionValidity::State unbound;
+			const uint64_t e0 = unbound.Epoch();
+			unbound.Invalidate(::MotionValidity::Cause::SettingsChange);
+			Assert::IsTrue(DejudderExtrasGate::EpochOver(unbound, e0), L"control: an epoch move is EpochOver");
+			Assert::IsFalse(DejudderExtrasGate::PairStillServes(unbound, estimated, e0, noNlsRetry, shown), L"control: and holds");
 		}
 
 		// LS-MO-VEC 4 (MOA-6): at engage the walk hands the producer the whole queue in one pass (frames 1..7, the frame on screen and
