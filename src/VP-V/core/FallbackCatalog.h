@@ -253,7 +253,13 @@ namespace FallbackCatalog
 	Decision AppearanceLut(bool fallback, const std::string& reason = std::string());
 	// CB-A-6: "output scaling" is split so a second kind of downgrade is not hidden behind the first one's once-per-id notice.
 	// Entries of one frame are exclusive (the stage returns one decision); the host releases the other two when it engages one.
-	inline constexpr const char* kOutputScalingIds[] = { "output scaling", "output scaling: GPU failure", "output scaling: missing input" };
+	// (C++14-compatible: this header is also compiled by VideoProcessor-Lib.)
+	constexpr int kOutputScalingIdCount = 3;
+	inline const char* OutputScalingId(int index)
+	{
+		static const char* const kIds[kOutputScalingIdCount] = { "output scaling", "output scaling: GPU failure", "output scaling: missing input" };
+		return kIds[index];
+	}
 	Decision OutputScaling(bool adaptiveRequested, unsigned long long newFailures, bool ssimShaderMissing);
 	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
 		const std::string& motionCause);
