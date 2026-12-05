@@ -74,12 +74,8 @@ MOTION_NVOF_ALLOW = [
      "reason": "the sole production NVOF session OWNER (shared session + its camera sub-session, owner decision P-NVOF-SPLIT "
                "2026-12-05; one construction site via the producer factory; runtime guard NvOpticalFlow::Sessions bounds one Engine "
                "+ one Camera per GPU)"},
-    {"file": "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-2",
-     "reason": "Unwired long-pair service HintedEngine construction; tracked against doc 91 G (one NVOF session) pending TD consolidation."},
     {"file": "src/VP-V/modules/motion/estimation/NvOpticalFlow.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-3",
      "reason": "NvOpticalFlow::Engine runtime DLL loader (NvOFAPICreateInstanceD3D11) implementing the one production NVOF wrapper."},
-    {"file": "src/VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-4",
-     "reason": "NvOpticalFlow::HintedEngine runtime DLL loader (NvOFAPICreateInstanceD3D11); unwired, tracked against doc 91 G."},
 ]
 
 
