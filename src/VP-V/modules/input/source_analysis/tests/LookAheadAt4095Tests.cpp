@@ -302,6 +302,156 @@ namespace LookAheadAt4095TestsNs
 		return blackCode + (((h >> 5) & 1u) ? amplitude : 0);
 	}
 
+	// ---- Soak-detector fixes, section C (D:\codex\vp-handover\p3-audit\soak-detectors-spec.md C-T1 .. C-T6) -------------------------
+	// After an era change (Discontinuity or SetFrameBound) the render side clears the look-ahead's event, so a cut that is already
+	// queued is known again only if the queue is re-walked. The host order (LibplaceboVideoRenderer): Discontinuity / SetFrameBound
+	// -> Frame -> AutoFactor(s) -> the ahead walk. FrameFrontForTest is Frame()'s frame-bound front part (nothing off frame-bound);
+	// AutoFactor consumes the era's reset (autoReset) as the host's first call after the bump does.
+	std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+	// A confident 2:1 reading published for `publishSeq` (held for it under frame-bound), then the host's Frame + AutoFactor at
+	// `renderSeq`: auto wants the lower factor and waits for a cut, which arms the look-ahead. Returns AutoFactor's reason.
+	std::string ArmWaitForCut(Monitor& m, uint64_t publishSeq, uint64_t renderSeq, double t, unsigned long long frames)
+	{
+		SourceResolutionMonitor::Snapshot s{};
+		s.reading = true;
+		s.nativeWidth = FW;
+		s.nativeHeight = FH;
+		s.declaredRatio = 0.5;
+		s.confidence = 0.95;
+		s.frames = frames;
+		s.moments = 1;
+		s.momentSpan = 0.10;
+		m.InjectResultForTest(s, publishSeq);
+		m.FrameFrontForTest(renderSeq, t);
+		std::string why;
+		m.AutoFactor(FH, 0.8, why, t, renderSeq);
+		return why;
+	}
+
+	// One queued frame shown to the look-ahead (the 10-bit plain sampler).
+	void Present(Monitor& m, uint64_t seq, const std::vector<double>& f)
+	{
+		const Monitor::LumaSampler read = [&f](int x, int y) { return Code10(f[static_cast<size_t>(y) * FW + x]); };
+		m.LookAheadFrame(seq, FW, FH, read, 0, 0, FW, FH);
+	}
+
+	// Frames the look-ahead actually looked at (each passes the shared-U7 read once, shared or fallback): the judges' feed count.
+	unsigned long long Visits(const Monitor& m)
+	{
+		const SourceResolutionMonitor::Snapshot s = m.Read();
+		return s.u7SceneShared + s.u7SceneFallback;
+	}
+
+	// C-T1 / C-T2: era 1 finds the queued cut; the era changes; the host consumes the reset and re-arms; the SAME queue is
+	// presented again and its cut must be found again.
+	void CutSurvivesEraChange(bool viaFrameBound)
+	{
+		Monitor m;
+		m.SetLatchFixes(false);
+		const uint64_t render1 = 10, q1 = 16, q2 = 17;
+		const std::vector<double> preCut = Upscaled(999, 0.35), atCut = Upscaled(1000, 0.75);
+		const std::string why1 = ArmWaitForCut(m, render1, render1, 1.0, 10);
+		Assert::IsTrue(why1.find("waiting") != std::string::npos, Wide("era 1: auto waits for a cut: " + why1).c_str());
+		Present(m, q1, preCut);
+		Present(m, q2, atCut);
+		Assert::AreEqual<unsigned long long>(q2, m.Ahead().eventSequence, L"era 1 finds the queued cut");
+		const uint32_t lead = 2;
+		if (viaFrameBound)
+			m.SetFrameBound(true, lead);
+		else
+			m.Discontinuity("soak-detector resync");
+		const uint64_t render2 = render1 + 1;
+		const uint64_t publish2 = viaFrameBound ? render2 - lead : render2;
+		const std::string why2 = ArmWaitForCut(m, publish2, render2, 1.0 + 1.0 / 24.0, 20);
+		Assert::IsTrue(why2.find("waiting") != std::string::npos, Wide("era 2: auto waits for a cut again: " + why2).c_str());
+		Assert::AreEqual<unsigned long long>(0ull, m.Ahead().eventSequence, L"the host's reset cleared the era-1 event");
+		const unsigned long long visitsBefore = Visits(m);
+		Present(m, q1, preCut);
+		Present(m, q2, atCut);
+		Assert::AreEqual<unsigned long long>(q2, m.Ahead().eventSequence,
+			L"the cut already queued is found again in the new era (no silent fall back to the reactive latch)");
+		Assert::AreEqual<unsigned long long>(visitsBefore + 2, Visits(m), L"both queued frames were looked at again");
+	}
+
+	// C-T4 / C-T5: the HOST walk (SourceAheadWalk.h RunAheadWalk, the real MakeLookAheadSampler) over a real Monitor, on a packed
+	// DV frame whose shared 12-bit decode is not held, so every look is the private tap12 read the compute-once report counts.
+	struct RealImpl
+	{
+		FallbackStatus::Registry fallbacks;
+		void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+		FallbackCatalog::LookAheadFailures sourceAheadFailures = FallbackCatalog::SourceResolutionWorker();
+		struct { struct { Monitor sourceMonitor; } sourceAnalysis; } vpv;
+		template <class... A> static Prepared PrepareFrameAnalysis(A&&...)
+		{
+			Prepared p;
+			p.source = *gPrepared;
+			return p;
+		}
+	};
+
+	// 1024 x 512 packed DV (r210 words): large enough for the look-ahead's real tile sampling loop.
+	struct PackedDv
+	{
+		std::vector<uint8_t> bytes;
+		VpvAnalysisLumaSource source{};
+		PackedDv()
+		{
+			bytes.assign(static_cast<size_t>(FW) * FH * 4, 0);
+			for (size_t px = 0; px < static_cast<size_t>(FW) * FH; ++px)
+			{
+				const uint32_t code = static_cast<uint32_t>((px * 17u) & 4095u);
+				const uint32_t word = ((code >> 4) << 10) | (code & 15u);
+				for (unsigned k = 0; k < 4; ++k) bytes[px * 4 + k] = static_cast<uint8_t>(word >> (24 - 8 * k));
+			}
+			source.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+			source.encoding = VideoFrameEncoding::R210;
+			source.width = FW;
+			source.height = FH;
+			source.rgbBitAlignment = 2;
+			source.fullRangeYuv = false;
+			source.data = bytes.data();
+			source.dataBytes = bytes.size();
+			source.rowBytes = static_cast<size_t>(FW) * 4;
+		}
+	};
+
+	// One loop of the host walk: the selected queue `sequences`, oldest first.
+	void WalkQueue(RealImpl& impl, VpvAnalysisLumaSource& source, const std::vector<uint64_t>& sequences)
+	{
+		struct PreparedScope
+		{
+			explicit PreparedScope(VpvAnalysisLumaSource* s) { gPrepared = s; }
+			~PreparedScope() { gPrepared = nullptr; }
+			PreparedScope(const PreparedScope&) = delete;
+			PreparedScope& operator=(const PreparedScope&) = delete;
+		} preparedScope(&source);
+		std::vector<FakeQueued> frames(sequences.size());
+		for (size_t i = 0; i < sequences.size(); ++i)
+		{
+			frames[i].state = std::make_shared<FakeState>();
+			frames[i].state->displayMode = std::make_shared<FakeMode>();
+			frames[i].sourceSequence = sequences[i];
+		}
+		SourceResolution::SourceAheadView<RealImpl, FakeQueued> view{ impl, frames };
+		SourceResolution::RunAheadWalk(view);
+	}
+
+	// The private tap12 row of the look-ahead: its count, calls and duplicate frames.
+	int TapRow(uint64_t& calls, uint64_t& dupFrames)
+	{
+		int rows = 0;
+		calls = dupFrames = 0;
+		for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
+			if (r.unit == "analysis.tap12" && r.variant == "private:source-look-ahead samples")
+			{
+				++rows;
+				calls = r.calls;
+				dupFrames = r.dupFrames;
+			}
+		return rows;
+	}
+
 	TEST_CLASS(LookAheadAt4095Tests)
 	{
 	public:
@@ -498,72 +648,92 @@ namespace LookAheadAt4095TestsNs
 			Assert::AreEqual(0, seen.plainCalls);
 		}
 
-		// Phase13 Red-Team (1): mid-stream SetFrameBound / monotonic Discontinuity on a real SourceResolutionMonitor::Monitor
-		// does NOT re-walk an already-walked packed-DV sequence (ComputeOnce analysis.tap12 dupFrames == 0), while negative
-		// control proves un-deduplicated re-visits DO fire ComputeOnce duplicates on the exact same input.
-		TEST_METHOD(MidStreamEpochBumpDoesNotReWalkAlreadyVisitedPackedDvSequence)
+		// C-T6: 274fecd4a's MidStreamEpochBumpDoesNotReWalkAlreadyVisitedPackedDvSequence asserted the defect (100 and 101 not
+		// re-sampled after the era bump) with two separate monitors as its control; it is replaced by C-T5 below, which asserts
+		// the re-walk, counts it, and keeps the duplicate bar with a control on the SAME monitor and era.
+
+		// C-T1 (RED on c9a7edae8: aheadWalkedRecent drops the re-walk, eventSequence stays 0 after the Discontinuity).
+		TEST_METHOD(SoakDetC1QueuedCutSurvivesADiscontinuity)
+		{
+			CutSurvivesEraChange(false);
+		}
+
+		// C-T2 (RED on c9a7edae8): the same with SetFrameBound(true, lead), which also clears the render-side event.
+		TEST_METHOD(SoakDetC2QueuedCutSurvivesAFrameBoundChange)
+		{
+			CutSurvivesEraChange(true);
+		}
+
+		// C-T3 (RED on c9a7edae8: a backward restart of fewer than 64 frames is dropped by the ring): era 1 walks 37..100, then a
+		// Discontinuity and a sequence restart at 40 with new content cut at 45.
+		TEST_METHOD(SoakDetC3BackwardRestartUnder64FramesFindsTheNewCut)
+		{
+			Monitor m;
+			m.SetLatchFixes(false);
+			const std::vector<double> era1 = Upscaled(701, 0.40);
+			for (uint64_t s = 37; s <= 100; ++s)
+				Present(m, s, era1);
+			Assert::AreEqual<unsigned long long>(64ull, Visits(m), L"era 1 looked at 37..100");
+			m.Discontinuity("soak-detector restart");
+			const std::string why = ArmWaitForCut(m, 39, 39, 2.0, 10);
+			Assert::IsTrue(why.find("waiting") != std::string::npos, Wide("auto waits for a cut after the restart: " + why).c_str());
+			const std::vector<double> preCut = Upscaled(999, 0.35), atCut = Upscaled(1000, 0.75);
+			for (uint64_t s = 40; s < 45; ++s)
+				Present(m, s, preCut);
+			Present(m, 45, atCut);
+			Assert::AreEqual<unsigned long long>(45ull, m.Ahead().eventSequence, L"the restarted stream's cut at 45 is found");
+			Assert::AreEqual<unsigned long long>(70ull, Visits(m), L"the restarted frames 40..45 were looked at");
+		}
+
+		// C-T4 control (green before and after): within one era the host walk re-presents the queue every loop; the SAME monitor
+		// looks at each frame once (the aheadLastSequence guard), one private tap12 read per frame, no duplicate.
+		TEST_METHOD(SoakDetC4WithinAnEraTheQueueIsLookedAtOnce)
 		{
 			ComputeOnceGuard guard;
-			const int dvW = FW, dvH = FH;   // 1024 x 512 >= 2 * TileFor(FH) so LookAheadFrameCoded runs the real tile sampling loop
-			std::vector<uint8_t> dvBytes(static_cast<size_t>(dvW) * dvH * 4, 0);
-			for (size_t px = 0; px < static_cast<size_t>(dvW) * dvH; ++px)
-			{
-				const uint32_t code = static_cast<uint32_t>((px * 17u) & 4095u);
-				const uint32_t word = ((code >> 4) << 10) | (code & 15u);
-				for (unsigned k = 0; k < 4; ++k) dvBytes[px * 4 + k] = static_cast<uint8_t>(word >> (24 - 8 * k));
-			}
-			VpvAnalysisLumaSource source{};
-			source.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
-			source.encoding = VideoFrameEncoding::R210;
-			source.width = dvW;
-			source.height = dvH;
-			source.rgbBitAlignment = 2;
-			source.fullRangeYuv = false;
-			source.data = dvBytes.data();
-			source.dataBytes = dvBytes.size();
-			source.rowBytes = static_cast<size_t>(dvW) * 4;
-
-			auto walkRealMonitor = [&](Monitor& m, uint64_t seq) {
-				VpFrameAnalysis::LookAheadTap12State tapState;
-				m.LookAheadFrame(seq, source.width, source.height,
-					VpFrameAnalysis::MakeLookAheadSampler(seq, source, nullptr, tapState),
-					0, 0, source.width, source.height);
-			};
-
-			// Negative control on the exact same input: two separate monitors walking seq=90 both sample tap12 -> dupFrames == 1.
-			{
-				Monitor mA, mB;
-				walkRealMonitor(mA, 90u);
-				walkRealMonitor(mB, 90u);
-				uint64_t negDup = 0;
-				for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
-					if (r.unit == "analysis.tap12" && r.variant == "private:source-look-ahead samples")
-						negDup = r.dupFrames;
-				Assert::AreEqual<uint64_t>(1u, negDup, L"negative control: un-deduplicated second walk of seq=90 produces a real tap12 duplicate");
-				ComputeOnce::Global().Reset();
-			}
-
-			// Protected path: queue holds [100, 101], SetFrameBound + monotonic Discontinuity bump epoch, then RunAheadWalk
-			// re-presents [100, 101, 102]. 100 and 101 must NOT be re-sampled; 102 is sampled once (frames=3, calls=3, dupFrames=0).
-			Monitor m;
-			walkRealMonitor(m, 100u);
-			walkRealMonitor(m, 101u);
-			m.SetFrameBound(true, 2u);
-			m.Discontinuity("monotonic mid-stream resync");
-			walkRealMonitor(m, 100u);
-			walkRealMonitor(m, 101u);
-			walkRealMonitor(m, 102u);
-
+			PackedDv dv;
+			RealImpl impl;
+			const Monitor& m = impl.vpv.sourceAnalysis.sourceMonitor;
+			WalkQueue(impl, dv.source, { 100u, 101u });
+			WalkQueue(impl, dv.source, { 100u, 101u });
 			uint32_t frames = 0;
-			uint64_t calls = 0;
-			uint64_t dupFrames = 0;
-			for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
-				if (r.unit == "analysis.tap12" && r.variant == "private:source-look-ahead samples")
-					dupFrames = r.dupFrames;
-			Assert::AreEqual(1, PrivateAheadRows(frames, calls), L"single private tap12 row");
-			Assert::AreEqual<uint32_t>(3u, frames, L"frames 100, 101, 102 each walked once");
-			Assert::AreEqual<uint64_t>(3u, calls, L"already-walked 100 & 101 were not re-sampled across epoch bump");
-			Assert::AreEqual<uint64_t>(0u, dupFrames, L"0 ComputeOnce tap12 duplicates across monotonic epoch bump");
+			uint64_t calls = 0, dupFrames = 0;
+			Assert::AreEqual(1, PrivateAheadRows(frames, calls), L"one private tap12 row");
+			Assert::AreEqual<uint32_t>(2u, frames);
+			Assert::AreEqual(1, TapRow(calls, dupFrames));
+			Assert::AreEqual<uint64_t>(2u, calls, L"each frame read once in the era");
+			Assert::AreEqual<uint64_t>(0u, dupFrames);
+			Assert::AreEqual<unsigned long long>(2ull, Visits(m), L"the judges were fed once per frame");
+		}
+
+		// C-T5 (RED on c9a7edae8: the ring skips 100 and 101 after the Discontinuity, calls == 3). After the era reset the host
+		// walk re-reads 100 and 101 (a recompute after invalidation: no duplicate) and reads 102; the re-walk is counted on the SRM
+		// status line. Control on the SAME monitor and era: re-reading 102 (aheadLastSequence set back through the test seam) is a
+		// real duplicate.
+		TEST_METHOD(SoakDetC5ReWalkAfterAResetIsCountedAndIsNotADuplicate)
+		{
+			ComputeOnceGuard guard;
+			PackedDv dv;
+			RealImpl impl;
+			Monitor& m = impl.vpv.sourceAnalysis.sourceMonitor;
+			WalkQueue(impl, dv.source, { 100u, 101u });
+			m.Discontinuity("soak-detector resync");
+			std::string why;
+			m.AutoFactor(FH, 0.8, why, 1.0, 99);   // the host's first call after the bump consumes the era's reset
+			WalkQueue(impl, dv.source, { 100u, 101u, 102u });
+			uint64_t calls = 0, dupFrames = 0;
+			Assert::AreEqual(1, TapRow(calls, dupFrames), L"one private tap12 row (no variant split per era)");
+			Assert::AreEqual<uint64_t>(5u, calls, L"100 and 101 re-read in the new era, 102 read once");
+			Assert::AreEqual<uint64_t>(0u, dupFrames, L"a re-read after the era reset is not a duplicate");
+			Assert::AreEqual<unsigned long long>(5ull, Visits(m), L"the judges were fed the re-walked frames");
+			const std::string status = SourceResolutionMonitor::Describe(m.Read(), 1.0, false);
+			const size_t at = status.find("look-ahead re-walk after reset: 2 frames");
+			Assert::IsTrue(at != std::string::npos, Wide("the re-walk is visible on the status line: " + status).c_str());
+			Assert::IsTrue(status.find("soak-detector resync", at) != std::string::npos, Wide("with its last cause: " + status).c_str());
+			m.SetAheadForTest(m.Ahead(), 101u);
+			WalkQueue(impl, dv.source, { 102u });
+			Assert::AreEqual(1, TapRow(calls, dupFrames));
+			Assert::AreEqual<uint64_t>(6u, calls, L"control: the second read of 102 happened");
+			Assert::AreEqual<uint64_t>(1u, dupFrames, L"control: a second read of 102 in the same era is a duplicate");
 		}
 
 		// Phase13 Red-Team (2 — Adversarial Stream Restart): after walking seq=1..100 in Era 1, a true stream/timeline
