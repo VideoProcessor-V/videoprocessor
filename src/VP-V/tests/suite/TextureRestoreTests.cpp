@@ -632,21 +632,25 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(T2 >= 0.90 * eStruct.e2, Wide(std::string("preserved mid-band texture T2 not crushed by inflated sN2: ") + msg).c_str());
 			Assert::IsTrue(wAct > 0.5, Wide(std::string("active focus/significance gate w > 0.5 on white grain over mid-band texture: ") + msg).c_str());
 
-			// Same-input negative controls:
-			// (a) ungated fine-band transfer crushes sN1 far below true white D1^2;
-			// (b) ungated sN2 = sNTotal * CAL2_RATIO * f2 inflates sN2 >15x, crushing T2 and killing w via T2/(sN2+sigFloor) < SIG_LO.
+			// MODEL SELF-CHECKS (P6-TR-TESTS, S03 N8 remainder; these are NOT negative controls). The formulas below are hand-written
+			// ungated variants of the soft-grain transfer, evaluated in this test only. They never run production code, so they
+			// cannot fail on a production defect: they only show that this fixture separates the guarded law from the ungated one.
+			// The production grain claims on GPU output are P-TD E4's (ptd-spec.md E4) and prepair-spec R-E1-d.
+			// (a) an ungated fine-band transfer would crush sN1 far below the true white D1^2;
+			// (b) an ungated sN2 = sNTotal * CAL2_RATIO * f2 would inflate sN2 > 15x, crushing T2 and w via T2/(sN2+sigFloor) < SIG_LO.
 			const double f1 = eStruct.e1 / qBest, f2 = eStruct.e2 / qBest;
 			const double unguardedSN1 = (std::min)(gtX, (trueN / (1.0 + 2.0 * rhoW * std::sqrt(f1 * f2))) * f1);
 			const double unguardedErr1 = std::fabs(unguardedSN1 - trueWhite.e1) / trueWhite.e1;
 			Assert::IsTrue(unguardedErr1 > 0.50,
-				L"negative control: ungated soft-grain transfer crushes white-grain sN1 by >50% over strong E2=100 structure");
+				L"model self-check (test formula, not production): an ungated transfer would crush white-grain sN1 by >50% at E2=100");
 			const double cal2Ratio = TextureRestore::kGrainCal2 / TextureRestore::kGrainCal1;
 			const double unguardedSN2 = (std::max)(gtY, trueN * cal2Ratio * f2);
 			const double unguardedT2 = (std::max)(0.0, eStruct.e2 - TextureRestore::kGrainExcess * unguardedSN2);
 			Assert::IsTrue(unguardedSN2 > 15.0 * trueWhite.e2 && unguardedT2 < 0.88 * eStruct.e2,
-				L"negative control: ungated CAL2_RATIO*f2 inflates sN2 >15x and crushes T2 on E2=100 structure");
+				L"model self-check (test formula, not production): an ungated CAL2_RATIO*f2 would inflate sN2 >15x and crush T2 at E2=100");
 			// At moderate mid-band texture E2 = 30 codes^2, ungated sN2 inflation drives T2/(sN2+sigFloor) < SIG_LO (killing w -> 0),
-			// while guarded AdaptSoftGrain keeps BOTH sN1 and sN2 within +-5% and w > 0.5.
+			// while guarded AdaptSoftGrain keeps BOTH sN1 and sN2 within +-5% and w > 0.5. The ungated branch below is again a
+			// MODEL SELF-CHECK on a test-side formula, not a production negative control.
 			{
 				const double amp30 = std::sqrt(30.0 / (std::max)(sRaw.e2, 1e-12));
 				Image modStruct(kW, kH, 512.0);
@@ -666,7 +670,7 @@ namespace TextureRestoreTestsNs
 				const double badT2_30 = (std::max)(0.0, e30.e2 - TextureRestore::kGrainExcess * badN2_30);
 				const double badSigW30 = RampMath::Smoothstep<double>(TextureRestore::kTextureSigLo, TextureRestore::kTextureSigHi, badT2_30 / (badN2_30 + sigFloor), RampMath::SmoothRule::Unguarded);
 				Assert::IsTrue(badSigW30 < 0.05,
-					L"negative control: ungated CAL2_RATIO*f2 kills significance gate w -> 0 on E2=30 structure");
+					L"model self-check (test formula, not production): an ungated CAL2_RATIO*f2 would kill the significance gate at E2=30");
 			}
 
 			// End-to-end Model check on split frame (left flat + white3, right E2=100 + white3):
@@ -2315,13 +2319,24 @@ namespace TextureRestoreTestsNs
 				L"negative control: P11 re_s4 restoration diverges by >1.0 code from absent-P11 neutral fallback on the exact same input");
 		}
 
-		// Slice 4 BLOCKER-01 & HIGH-02: early P11 gate takes 0 GPU passes (returns source untouched and
-		// preserves primed temporal history across transient P11 unavailability), and rejects unscaled
-		// P11 reuse when params.fieldScale != 1.0 (rebased frame).
-		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyP11GatePreservesHistoryZeroPassesAndRejectsScaledFrame)
+		// Slice 4 BLOCKER-01 & HIGH-02: the early P11 gate takes 0 GPU passes (returns the source untouched) and rejects
+		// unscaled P11 reuse when params.fieldScale != 1.0 (rebased frame).
+		// P6-TR-TESTS (TR-4 = S03 N1): the old name claimed "preserves history", and its only frame-4 assert
+		// (out4 != t1) held for ANY Apply that dispatches. Production does not keep history across the gap: frames 2
+		// and 3 return before the sequence is recorded, so frame 4 (seq 1004 after 1001) takes the seq-gap restart
+		// (TextureRestore.cpp restartAll: params.sequence != m.sequence + 1). What this test now proves:
+		//   (a) frame 4 equals, bit for bit on readback, a FRESH module given the same input, P11 and params (no history);
+		//   (b) control: a CONTIGUOUS module (1001 -> 1002, same frames) uses its history and differs from its own fresh
+		//       control by > 1 code; it is also exactly the mutant "history kept across the gap" (frame 1 = in0 as the
+		//       reference, frame in1 restored), so frame 4 must differ from it by > 1 code as well.
+		// Bars: a restart REF pass ignores ref_old (restart -> r = cur), so every gain is clamped to 1 and the output is the
+		// input up to the APPLY store rounding (<= 0.05 code: the neutral bar of TextureRestoreP11ReS4BitExact...). Two
+		// modules running the same passes on the same inputs on one device are bit-identical (same determinism claim as
+		// that test's outFullA == outFullB). "History used" must exceed one output code (10-bit LSB), 20x the neutral bar.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyP11GateTakesZeroPassesRejectsScaledFrameAndRestartsAfterTheGap)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(EarlyP11GatePreservesHistoryZeroPassesAndRejectsScaledFrame)
+		TEST_METHOD(EarlyP11GateTakesZeroPassesRejectsScaledFrameAndRestartsAfterTheGap)
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
@@ -2348,8 +2363,8 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t0), p, out1));
 			Assert::AreEqual(1ull, mod.P11EnergyHits());
 
-			// Frame 2: transient P11 miss (memo = nullptr) must early-gate with 0 passes (out2 == source)
-			// and NOT destroy frame 1's primed reference history!
+			// Frame 2: transient P11 miss (memo = nullptr) must early-gate with 0 passes (out2 == source).
+			// (It records no sequence, so the next restored frame is a seq-gap restart: see frame 4.)
 			TextureRestore::Params pMiss = Frame(1002u, 2.0);
 			pMiss.sceneReader = &NoCutReader;
 			pMiss.memo = nullptr;
@@ -2376,15 +2391,69 @@ namespace TextureRestoreTestsNs
 			Assert::AreEqual(2ull, mod.P11EnergyFallbacks());
 			Assert::IsTrue(mod.LastP11EnergyFallback().find("rescaled") != std::string::npos);
 
-			// Frame 4: valid P11 returns on unscaled frame -> preserved history from frame 1 restores immediately!
+			// Frame 4: valid P11 returns on the unscaled frame after the gap (1001 -> 1004): a seq-gap restart.
 			p11Rig.Offer(1004u, in1, true);
 			TextureRestore::Params pRestore = Frame(1004u, 2.0);
 			pRestore.sceneReader = &NoCutReader;
 			pRestore.memo = &p11Rig.memo;
 			pl_frame out4{};
-			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t1), pRestore, out4));
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t1), pRestore, out4), Wide(mod.LastError()).c_str());
 			Assert::AreEqual(2ull, mod.P11EnergyHits());
-			Assert::IsTrue(out4.planes[0].texture != t1, L"preserved history restores actively once P11 returns");
+			Assert::IsTrue(out4.planes[0].texture != t1, L"frame 4 dispatches (P11 hit, not the early gate)");
+			const Image img4 = Download(gpu, out4.planes[0].texture);
+
+			// (a) Fresh-module control: same input, same P11 (own rig, same Offer), same params, no history.
+			P11MemoRig freshRig(gpu);
+			freshRig.Offer(1004u, in1, true);
+			TextureRestore::Module fresh4;
+			struct Fresh4Cleanup { pl_gpu g; TextureRestore::Module& m; ~Fresh4Cleanup() { m.Release(g); } } fresh4Cleanup{ gpu, fresh4 };
+			TextureRestore::Params pFresh4 = pRestore;
+			pFresh4.memo = &freshRig.memo;
+			pl_frame outFresh4{};
+			Assert::IsTrue(fresh4.Apply(gpu, dev.dispatch, LumaFrame(t1), pFresh4, outFresh4), Wide(fresh4.LastError()).c_str());
+			Assert::AreEqual(1ull, fresh4.P11EnergyHits(), L"fresh control hits P11 (it runs the same passes)");
+			const Image imgFresh4 = Download(gpu, outFresh4.planes[0].texture);
+			Assert::IsTrue(MaxAbsDiff(imgFresh4, in1) <= 0.05, L"fresh control: a history-free frame holds neutral gain (<= 0.05 code)");
+			char msg[200];
+			snprintf(msg, sizeof(msg), "frame 4 vs fresh control: max |diff| = %.4f code", MaxAbsDiff(img4, imgFresh4));
+			Log(msg);
+			Assert::IsTrue(img4.v == imgFresh4.v,
+				Wide(std::string("TR-4: after the gap frame 4 restarts: bit-identical to a fresh module on readback; ") + msg).c_str());
+
+			// (b) Contiguous control (history IS used): 1001 (in0) -> 1002 (in1) vs a fresh module on 1002 alone.
+			P11MemoRig contigRig(gpu), fresh2Rig(gpu);
+			contigRig.Offer(1001u, in0, true);
+			contigRig.Offer(1002u, in1, true);
+			fresh2Rig.Offer(1002u, in1, true);
+			TextureRestore::Module contig, fresh2;
+			struct ContigCleanup
+			{
+				pl_gpu g;
+				TextureRestore::Module& a;
+				TextureRestore::Module& b;
+				~ContigCleanup() { a.Release(g); b.Release(g); }
+			} contigCleanup{ gpu, contig, fresh2 };
+			TextureRestore::Params c1 = Frame(1001u, 2.0), c2 = Frame(1002u, 2.0);
+			c1.sceneReader = c2.sceneReader = &NoCutReader;
+			c1.memo = c2.memo = &contigRig.memo;
+			pl_frame oc1{}, oc2{};
+			Assert::IsTrue(contig.Apply(gpu, dev.dispatch, LumaFrame(t0), c1, oc1), Wide(contig.LastError()).c_str());
+			Assert::IsTrue(contig.Apply(gpu, dev.dispatch, LumaFrame(t1), c2, oc2), Wide(contig.LastError()).c_str());
+			Assert::AreEqual(2ull, contig.P11EnergyHits(), L"contiguous control hits P11 on both frames");
+			const Image imgContig = Download(gpu, oc2.planes[0].texture);
+			TextureRestore::Params f2p = c2;
+			f2p.memo = &fresh2Rig.memo;
+			pl_frame of2{};
+			Assert::IsTrue(fresh2.Apply(gpu, dev.dispatch, LumaFrame(t1), f2p, of2), Wide(fresh2.LastError()).c_str());
+			const Image imgFresh2 = Download(gpu, of2.planes[0].texture);
+			const double historyEffect = MaxAbsDiff(imgContig, imgFresh2);
+			const double gapVsHistory = MaxAbsDiff(img4, imgContig);
+			snprintf(msg, sizeof(msg), "contiguous vs its fresh control %.4f code; frame 4 vs contiguous %.4f code", historyEffect, gapVsHistory);
+			Log(msg);
+			Assert::IsTrue(historyEffect > 1.0,
+				Wide(std::string("control: with contiguous sequences the history is used (> 1 code vs fresh); ") + msg).c_str());
+			Assert::IsTrue(gapVsHistory > 1.0,
+				Wide(std::string("control: frame 4 is not the history-kept output (mutant 'no restart on a gap' fails); ") + msg).c_str());
 
 			pl_tex_destroy(gpu, &t0);
 			pl_tex_destroy(gpu, &t1);
