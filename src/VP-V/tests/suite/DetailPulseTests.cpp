@@ -2796,7 +2796,7 @@ namespace DetailPulsePtdE4Ns
 				double worstDev = 0.0;
 				int changedFrames = 0;
 				std::string worstText;
-				double minLoud = 1e9;
+				VpvTestSupport::GrainVisibility::SdrPqVisibilityGate visGate;
 				double maxBound = 0.0;
 				double maxOut = 0.0;
 				std::string boundText;
@@ -2873,31 +2873,37 @@ namespace DetailPulsePtdE4Ns
 					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, inner);
 					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, inner);
 					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, inner);
-					for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+					const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+					for (int di = 0; di < 2; ++di)
 					{
-						const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
-						for (const auto& dd : dists)
+						const double* dd = dists[di];
+						const DualTransferResult vOut = PooledDeltaEBoth(a, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vLoud = PooledDeltaEBoth(l0, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vBound = PooledDeltaEBoth(b0, s0, cw, chh, dd[0], dd[1]);
+						for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
 						{
-							const VisibilityResult vOut = PooledDeltaE(a, s0, cw, chh, tr, dd[0], dd[1]);
-							const VisibilityResult vLoud = PooledDeltaE(l0, s0, cw, chh, tr, dd[0], dd[1]);
-							const VisibilityResult vBound = PooledDeltaE(b0, s0, cw, chh, tr, dd[0], dd[1]);
+							const bool sdr = tr == Transfer::SdrBt1886_100;
+							const VisibilityResult& o = sdr ? vOut.sdr : vOut.pq;
+							const VisibilityResult& lo = sdr ? vLoud.sdr : vLoud.pq;
+							const VisibilityResult& bo = sdr ? vBound.sdr : vBound.pq;
 							char vt[256];
 							snprintf(vt, sizeof(vt), "E4 DP %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
-								TransferName(tr), dd[0], dd[1], t, vOut.p99, vBound.p99, vLoud.p99);
+								TransferName(tr), dd[0], dd[1], t, o.p99, bo.p99, lo.p99);
 							Logger::WriteMessage(vt);
-							if (vLoud.p99 < minLoud)
-								minLoud = vLoud.p99;
-							if (vBound.p99 > maxBound)
+							if (bo.p99 > maxBound)
 							{
-								maxBound = vBound.p99;
+								maxBound = bo.p99;
 								boundText = vt;
 							}
-							if (vOut.p99 > maxOut)
+							if (o.p99 > maxOut)
 							{
-								maxOut = vOut.p99;
+								maxOut = o.p99;
 								outText = vt;
 							}
 						}
+						char where[64];
+						snprintf(where, sizeof(where), "%.0f lines @%.1fH frame %d", dd[0], dd[1], t);
+						visGate.Add(di, where, vOut, vLoud, &vBound);
 					}
 				}
 				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
@@ -2909,13 +2915,21 @@ namespace DetailPulsePtdE4Ns
 				snprintf(ct, sizeof(ct), "E4 DP ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
 				Logger::WriteMessage(ct);
 				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nIn), W(ct).c_str());
-				if (!(minLoud >= VpvTestSupport::GrainVisibility::kOneJndDeltaEItp))
-					Assert::Fail(L"E4 DP visibility measurement is NON-DISCRIMINATING (1.5x grain below 1 JND): no pass claimed");
+				// Train review R3 s9: PQ must discriminate at both distances; the SDR 1.5x control is informational only.
+				Logger::WriteMessage(visGate.SdrControlInfo("E4 DP").c_str());
+				const std::string discFail = visGate.DiscriminationFailure("E4 DP");
+				if (!discFail.empty())
+					Assert::Fail(W(discFail.c_str()).c_str());
 				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, W(("E4 DP grain gain outside +/-10 %: " + worstText).c_str()).c_str());
 				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
 					W(("E4 DP: the owner +10% grain bound is visible: " + boundText).c_str()).c_str());
 				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
 					W(("E4 DP: output grain change visible: " + outText).c_str()).c_str());
+				// R3 s9 asserts 2 and 3: the PQ leg stands for SDR only if SDR dE <= PQ dE everywhere and SDR's own p99 < 1 JND.
+				const std::string domFail = visGate.DominanceFailure("E4 DP");
+				Assert::IsTrue(domFail.empty(), W(domFail.c_str()).c_str());
+				const std::string sdrFail = visGate.SdrBoundFailure("E4 DP");
+				Assert::IsTrue(sdrFail.empty(), W(sdrFail.c_str()).c_str());
 				module.Release(g.gpu);
 			}
 		}

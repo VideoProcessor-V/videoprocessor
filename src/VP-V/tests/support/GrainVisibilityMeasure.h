@@ -18,6 +18,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
 #include <vector>
 
 namespace VpvTestSupport
@@ -174,5 +177,119 @@ namespace VpvTestSupport
 			res.p99 = de[k];
 			return res;
 		}
+
+		// One (frame, distance) measurement under BOTH transfers.
+		struct DualTransferResult
+		{
+			VisibilityResult sdr;
+			VisibilityResult pq;
+		};
+
+		inline DualTransferResult PooledDeltaEBoth(const std::vector<double>& codesA, const std::vector<double>& codesB,
+		                                           int w, int h, double lines, double heights)
+		{
+			DualTransferResult r;
+			r.sdr = PooledDeltaE(codesA, codesB, w, h, Transfer::SdrBt1886_100, lines, heights);
+			r.pq = PooledDeltaE(codesA, codesB, w, h, Transfer::PqHdr1000, lines, heights);
+			return r;
+		}
+
+		// Train review R3 s9 (2026-12-05): the SDR 1.5x control sits at the 1 JND margin, so the SDR leg may not
+		// discriminate. A pass then rests on the PQ leg, which is allowed ONLY with all three asserts:
+		//   1. PQ discriminates: the 1.5x control's p99 >= 1 JND under PQ at BOTH distances (every frame).
+		//   2. Dominance: per frame and distance, SDR p99 <= PQ p99 for the output and for every control
+		//      (PQ 1000 nits is the more sensitive mapping, so the PQ leg stands for SDR).
+		//   3. SDR's own bound: SDR p99 of the output (and of the owner +10 % bound image, where built) < 1 JND.
+		// The SDR 1.5x control is informational only (logged, never required to reach 1 JND).
+		// Each *Failure() returns an empty string when its assert holds, else the failure text (fail closed:
+		// a distance with no measurement fails assert 1).
+		class SdrPqVisibilityGate
+		{
+		public:
+			// Distance index: 0 = 4K @ 1.5 H, 1 = HD @ 3 H. bound may be null where the test builds no +10 % image.
+			void Add(int distance, const std::string& where, const DualTransferResult& out, const DualTransferResult& loud,
+			         const DualTransferResult* bound)
+			{
+				const size_t d = static_cast<size_t>(distance);
+				++count_[d];
+				minPqLoud_[d] = (std::min)(minPqLoud_[d], loud.pq.p99);
+				minSdrLoud_[d] = (std::min)(minSdrLoud_[d], loud.sdr.p99);
+				CheckDominance(where + " output", out);
+				CheckDominance(where + " 1.5x grain control", loud);
+				CheckSdrBound(where + " output", out.sdr.p99);
+				if (bound != nullptr)
+				{
+					CheckDominance(where + " +10% bound control", *bound);
+					CheckSdrBound(where + " +10% bound control", bound->sdr.p99);
+				}
+			}
+
+			// Assert 1.
+			std::string DiscriminationFailure(const std::string& test) const
+			{
+				for (size_t d = 0; d < 2; ++d)
+				{
+					if (count_[d] > 0 && minPqLoud_[d] >= kOneJndDeltaEItp)
+						continue;
+					char t[256];
+					snprintf(t, sizeof(t), " visibility measurement is NON-DISCRIMINATING, no pass claimed: PQ 1.5x grain control "
+						"min p99 %.4f < 1 JND at %s (%d frames)", minPqLoud_[d], DistanceName(d), count_[d]);
+					return test + t;
+				}
+				return std::string();
+			}
+
+			// Assert 2.
+			std::string DominanceFailure(const std::string& test) const
+			{
+				return dominanceText_.empty() ? std::string() : test + ": SDR dE above PQ dE (PQ leg cannot stand for SDR): " + dominanceText_;
+			}
+
+			// Assert 3.
+			std::string SdrBoundFailure(const std::string& test) const
+			{
+				return sdrText_.empty() ? std::string() : test + ": SDR leg visible (p99 >= 1 JND): " + sdrText_;
+			}
+
+			// Informational SDR control line (always produced, for the log).
+			std::string SdrControlInfo(const std::string& test) const
+			{
+				char t[256];
+				const bool disc = minSdrLoud_[0] >= kOneJndDeltaEItp && minSdrLoud_[1] >= kOneJndDeltaEItp;
+				snprintf(t, sizeof(t), ": SDR 1.5x grain control min p99 4K@1.5H %.4f, HD@3H %.4f%s", minSdrLoud_[0], minSdrLoud_[1],
+					disc ? " (SDR leg discriminating)" : " - SDR leg non-discriminating (informational)");
+				return test + t;
+			}
+
+		private:
+			static const char* DistanceName(size_t d)
+			{
+				return d == 0 ? "4K@1.5H" : "HD@3H";
+			}
+
+			void CheckDominance(const std::string& what, const DualTransferResult& r)
+			{
+				if (r.sdr.p99 <= r.pq.p99 || !dominanceText_.empty())
+					return;
+				char t[160];
+				snprintf(t, sizeof(t), ": SDR p99 %.4f > PQ p99 %.4f", r.sdr.p99, r.pq.p99);
+				dominanceText_ = what + t;
+			}
+
+			void CheckSdrBound(const std::string& what, double sdrP99)
+			{
+				if (sdrP99 < kOneJndDeltaEItp || !sdrText_.empty())
+					return;
+				char t[96];
+				snprintf(t, sizeof(t), ": SDR p99 %.4f", sdrP99);
+				sdrText_ = what + t;
+			}
+
+			int count_[2] = { 0, 0 };
+			double minPqLoud_[2] = { std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity() };
+			double minSdrLoud_[2] = { std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity() };
+			std::string dominanceText_;
+			std::string sdrText_;
+		};
 	}
 }
