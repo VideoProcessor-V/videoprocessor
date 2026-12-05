@@ -185,6 +185,8 @@ namespace Vpv
 			static unsigned long long BindOverflows();
 			// IN-A-10: HostBinding destructors that hit the bounded drain with a snapshot copy still outstanding.
 			static uint64_t LeakedSnapshotsAtTeardown();
+			// Tests: clears the process-wide leaked-snapshot count (and so the "resync_leaked_snapshot" Fallbacks line).
+			static void ResetLeakedSnapshotsForTest();
 			// Exceptions the hub contained in this module for `host` (shown as a fallback line, never log-only).
 			static unsigned long long ContainedFaults(const void* host);
 		};

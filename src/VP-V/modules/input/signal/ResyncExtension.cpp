@@ -423,6 +423,7 @@ namespace Vpv
 		}
 
 		uint64_t ResyncExtension::LeakedSnapshotsAtTeardown() { return LeakedSnapshots().load(std::memory_order_relaxed); }
+		void ResyncExtension::ResetLeakedSnapshotsForTest() { LeakedSnapshots().store(0, std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::BindOverflows() { return Overflows().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::ContainedFaults(const void* host)
 		{
