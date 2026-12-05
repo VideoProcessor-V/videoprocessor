@@ -79,6 +79,7 @@ namespace Route4k
 		float grainFloor = 0.4f;
 		float p10gCodeToEightBit = 255.0f / 1023.0f;
 		int p10gBlockPx = 16;
+		int p10gOriginPx[2] = { 0, 0 };   // B2: the grain level grid's origin in delivered-raster pixels (crop split = rect origin)
 		pl_tex field = nullptr;
 		pl_tex frameTrust = nullptr;
 		pl_tex refined = nullptr;

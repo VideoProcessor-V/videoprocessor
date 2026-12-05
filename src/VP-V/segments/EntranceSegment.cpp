@@ -1383,6 +1383,7 @@ namespace EntranceSegment
 		if (!(debandThreshold() > 0.0))
 		{
 			host.ReleaseFallback("product.debander");
+			host.ReleaseFallback("product.debander.crop");
 			host.ReleaseFallback("product.debander.extra");
 			return;
 		}
@@ -1409,6 +1410,18 @@ namespace EntranceSegment
 			}
 			else
 				host.ReleaseFallback(productId);
+		};
+		// M3: the success line of the shared crop products the debander read (main path; engaged while it reads them, never log-only).
+		auto syncDebandCropNote = [&]()
+		{
+			const std::string& cropNote = debander.LastCropProductNote();
+			if (!cropNote.empty())
+			{
+				const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.debander.crop", cropNote);
+				host.EngageFallback(cd.id, cd.reason);
+			}
+			else
+				host.ReleaseFallback("product.debander.crop");
 		};
 		if (run.path == Path::Main)
 		{
@@ -1437,11 +1450,13 @@ namespace EntranceSegment
 				frame = debanded;
 				run.debandRan = true;
 				syncDebandProductFallback("product.debander");
+				syncDebandCropNote();
 			}
 			else
 			{
 				logDebandFailure();
 				host.ReleaseFallback("product.debander");
+				host.ReleaseFallback("product.debander.crop");
 			}
 			return;
 		}
@@ -1492,6 +1507,7 @@ namespace EntranceSegment
 			host.ReleaseFallback("detail pulse");
 			host.ReleaseFallback("detail pulse scene judge");
 			host.ReleaseFallback("product.detail_pulse");
+			host.ReleaseFallback("product.detail_pulse.crop");
 		}
 		if (!textureRestoreRuns())
 		{
@@ -1649,11 +1665,19 @@ namespace EntranceSegment
 				}
 				else
 					host.ReleaseFallback("product.detail_pulse");
+				if (!detailPulse.LastP11CropNote().empty())
+				{
+					const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.detail_pulse.crop", detailPulse.LastP11CropNote());
+					host.EngageFallback(cd.id, cd.reason);
+				}
+				else
+					host.ReleaseFallback("product.detail_pulse.crop");
 			}
 			else
 			{
 				syncPulseFail();
 				host.ReleaseFallback("product.detail_pulse");
+				host.ReleaseFallback("product.detail_pulse.crop");
 			}
 		}
 		else if (!detailPulseRuns())
@@ -1661,6 +1685,7 @@ namespace EntranceSegment
 			host.ReleaseFallback("detail pulse");
 			host.ReleaseFallback("detail pulse scene judge");
 			host.ReleaseFallback("product.detail_pulse");
+			host.ReleaseFallback("product.detail_pulse.crop");
 		}
 		if (textureRestoreRuns() && !restoreAFailed)
 		{
@@ -1776,6 +1801,8 @@ namespace EntranceSegment
 							terms.p10gCodeToEightBit = static_cast<float>(gf->codeToEightBit);
 						if (gf->blockPx > 0)
 							terms.p10gBlockPx = gf->blockPx;
+						terms.p10gOriginPx[0] = gf->originPx[0];
+						terms.p10gOriginPx[1] = gf->originPx[1];
 					}
 				}
 				else

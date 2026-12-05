@@ -189,6 +189,8 @@ namespace AdaptiveDownscaleStage
 					gs.codeToEightBit = static_cast<float>(gf->codeToEightBit);
 				if (gf->blockPx > 0)
 					gs.blockPx = gf->blockPx;
+				gs.originPx[0] = gf->originPx[0];
+				gs.originPx[1] = gf->originPx[1];
 			}
 			gs.nls = (frame.nlsSubmitted && nlsMap.valid) ? nlsMap : NlsMaskMapping::Mapping{};
 			module.SetGrainLevel(gs);

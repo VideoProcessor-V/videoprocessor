@@ -617,6 +617,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 	unsigned long long Module::JndHits() const { return jndHits; }
 	unsigned long long Module::JndFallbacks() const { return jndFallbacks; }
 	const std::string& Module::LastJndFallback() const { return lastJndFallback; }
+	const std::string& Module::LastCropProductNote() const { return lastCropNote; }
 	unsigned long long Module::EdgeMapHits() const { return edgeMapHits; }
 	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
 	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
@@ -671,6 +672,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		lastGrainGuardFallback.clear();
 		lastBandMemoFallback.clear();
 		lastJndFallback.clear();
+		lastCropNote.clear();
 		lastEdgeMapFallback.clear();
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
@@ -853,7 +855,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
-		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback;
+		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameCropNote;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -1012,7 +1014,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
 			const int regionBlock = RegionEvidence::BlockSizeFor(nativeH);
-			std::string p11Why;
+			std::string p11Why, cropNoteP11, cropNoteP12;   // M3: the success lines of the crop products this plane read
 
 			// Acquire shared P11 (re_s1: structure tensor + lap_e), P12 (light-level visibility V/conf), and kEdgeMap
 			// (3x3 Sobel |G| in 10-bit codes) when memo/sequence are active and uncropped.
@@ -1053,6 +1055,9 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 							p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
 							p11Org[0] = static_cast<float>(static_cast<double>(lumaRect.x0) / spanX);
 							p11Org[1] = static_cast<float>(static_cast<double>(lumaRect.y0) / spanY);
+							cropNoteP11 = "P11 crop rect (" + std::to_string(lumaRect.x0) + "," + std::to_string(lumaRect.y0) + ")-("
+								+ std::to_string(lumaRect.x1) + "," + std::to_string(lumaRect.y1) + ") block " + std::to_string(regionBlock)
+								+ ": " + cp->note;
 						}
 						if (!p11Crop)
 							memoP11 = VpSkeleton::AcquireResult();
@@ -1089,6 +1094,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 							p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
 							p12Org[0] = static_cast<float>(static_cast<double>(lumaRect.x0) / spanX);
 							p12Org[1] = static_cast<float>(static_cast<double>(lumaRect.y0) / spanY);
+							cropNoteP12 = lp->note;
 							++jndHits;
 						}
 						if (!p12Crop)
@@ -1100,6 +1106,9 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						if (frameJndFallback.empty())
 							frameJndFallback = p12Why + "; private JND path";
 					}
+					if (frameCropNote.empty() && (!cropNoteP11.empty() || !cropNoteP12.empty()))
+						frameCropNote = cropNoteP11 + (cropNoteP11.empty() || cropNoteP12.empty() ? "" : "; ")
+							+ (cropNoteP12.empty() ? "" : "P12 crop: ") + cropNoteP12;
 					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
 						Vpv::Regions::EdgeMapVariantFor(lw, lh, lumaRect));
 					pl_tex emc = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
@@ -1768,6 +1777,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		lastGrainGuardFallback = frameGuardFallback;
 		lastBandMemoFallback = frameBandFallback;
 		lastJndFallback = frameJndFallback;
+		lastCropNote = frameCropNote;
 		lastEdgeMapFallback = frameEdgeMapFallback;
 		if (mainFrame)
 		{

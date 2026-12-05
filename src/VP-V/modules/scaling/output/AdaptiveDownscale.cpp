@@ -260,7 +260,10 @@ if (q.x < size.x && q.y < size.y) {
         float gscale = grain_level_scale * gslope;
         vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
         ivec2 lsize = textureSize(grain_level, 0);
-        vec2 lpos = gsp / max(grain_block_px, 1.0) - vec2(0.5);
+#ifndef AD_GRAIN_ORG
+#define AD_GRAIN_ORG vec2(0.0)
+#endif
+        vec2 lpos = (gsp - AD_GRAIN_ORG) / max(grain_block_px, 1.0) - vec2(0.5);
         ivec2 l0 = ivec2(floor(lpos));
         vec2 lt = lpos - vec2(l0);
         // Separable bilinear interpolation (a + t * (b - a)): exact when all four neighbours agree
@@ -1344,6 +1347,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			// source-code variance into the active blend domain via hb_grain_slope (gamma, linear, PQ, HLG).
 			const bool grainLevelSupplied = grainLevel.level != nullptr;
 			const bool grainPublished = grainLevelSupplied;
+			const bool grainHasOrigin = grainPublished && (grainLevel.originPx[0] != 0 || grainLevel.originPx[1] != 0);
 			publishedGrainUsed = grainPublished;
 			publishedGrainDomainRefused = false;
 			stats.valid = true;
@@ -1393,7 +1397,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				: std::string();
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
 				std::string(NONFINITE_GLSL) + upHeader + p8Header +
-				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") +
+				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") + (grainHasOrigin ? "#define AD_GRAIN_ORG grain_origin\n" : "") +
 					HybridBlend::EdgeRampGlsl() + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
@@ -1488,6 +1492,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const float grainCrop[4] = { gc.x0, gc.y0, gc.x1 - gc.x0, gc.y1 - gc.y0 };
 			const float grainLevelScale = GrainLevelEnergyScale(grainLevel.codeToEightBit);
 			const float grainBlockPx = static_cast<float>(grainLevel.blockPx > 0 ? grainLevel.blockPx : 16);
+			const float grainOrigin[2] = { static_cast<float>(grainLevel.originPx[0]), static_cast<float>(grainLevel.originPx[1]) };
 			const float gdMode = (p->color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f : (domain.mode >= 0.5f ? 2.0f : 0.0f);
 			v.push_back({ pl_var_float("grain_floor"), &settings.grainFloor, true });   // G9: both upscale & downscale read grain_floor
 			if (grainPublished)
@@ -1497,6 +1502,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				v.push_back({ pl_var_float("grain_hi"), &settings.grainHi, true });
 				v.push_back({ pl_var_float("grain_level_scale"), &grainLevelScale, true });
 				v.push_back({ pl_var_float("grain_block_px"), &grainBlockPx, true });
+				if (grainHasOrigin)
+					v.push_back({ pl_var_vec2("grain_origin"), grainOrigin, true });
 				v.push_back({ pl_var_float("grain_nls_active"), &grainNlsActive, true });
 				v.push_back({ pl_var_float("gd_mode"), &gdMode, true });
 				v.push_back({ pl_var_float("gd_trc"), &rsTransfer.mode, true });

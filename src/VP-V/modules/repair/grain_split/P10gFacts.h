@@ -26,6 +26,7 @@ namespace GrainSplit
 		{
 			int sourceBits = 10;
 			int blockPx = 16;
+			int originPx[2] = { 0, 0 };   // B2: block lattice origin in plane pixels (0,0 = plane-anchored; crop = rect origin)
 			double codeToEightBit = 255.0 / 1023.0;
 			std::shared_ptr<void> textureKeepAlive;
 		};

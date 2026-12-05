@@ -1421,19 +1421,46 @@ if (p.x < GS_W && p.y < GS_H) {
 				*pw = bw * sub * span;
 				*ph = bh * sub * span;
 			}
+			void NormalizeActiveRect(int w, int h, const Options& options, int& ax0, int& ay0, int& ax1, int& ay1)
+			{
+				ax0 = 0; ay0 = 0; ax1 = w; ay1 = h;
+				if (options.activeX1 > options.activeX0 && options.activeY1 > options.activeY0)
+				{
+					ax0 = (std::max)(0, (std::min)(w - 1, options.activeX0));
+					ay0 = (std::max)(0, (std::min)(h - 1, options.activeY0));
+					ax1 = (std::max)(ax0 + 1, (std::min)(w, options.activeX1));
+					ay1 = (std::max)(ay0 + 1, (std::min)(h, options.activeY1));
+				}
+			}
+
+			// The rect a Frame is stamped with: zeros when the normalised rect is the full plane (E3a), else the rect itself.
+			ActiveRect StampRect(int w, int h, const Options& options)
+			{
+				int ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
+				NormalizeActiveRect(w, h, options, ax0, ay0, ax1, ay1);
+				ActiveRect r;
+				if (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h)
+				{
+					r.x0 = ax0; r.y0 = ay0; r.x1 = ax1; r.y1 = ay1;
+				}
+				return r;
+			}
+
 			// The shapes of the four working intermediates (tmp + low half-size, part, quiet block grid): the one source of
 			// ArenaRequests and WorkingBytes.
 			struct WorkingShapes
 			{
 				int hw = 0, hh = 0, pw = 0, ph = 0, bw = 0, bh = 0;
 			};
-			WorkingShapes WorkingOf(int w, int h, int B, int sub)
+			// `rect` (B2): a crop's block grid is the rect's own (BlockGridOf); zeros = the plane's grid, as ever.
+			WorkingShapes WorkingOf(int w, int h, int B, int sub, const ActiveRect& rect = ActiveRect{})
 			{
 				WorkingShapes s;
 				s.hw = HalfOf(w);
 				s.hh = HalfOf(h);
-				s.bw = (w + B - 1) / B;
-				s.bh = (h + B - 1) / B;
+				const BlockGrid g = BlockGridOf(w, h, B, rect);
+				s.bw = g.bw;
+				s.bh = g.bh;
 				PartialSize(s.bw, s.bh, B, sub, &s.pw, &s.ph);
 				return s;
 			}
@@ -1587,12 +1614,13 @@ if (p.x < GS_W && p.y < GS_H) {
 			return base + (unit6SingleG1 ? 2u * uint64_t(w) * uint64_t(h) * 4u : 0u);   // Unit-6 opt-in: g1H + g1, r32f
 		}
 
-		ContextShapes ContextShapesOf(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2, VpSkeleton::TexFormat t4)
+		ContextShapes ContextShapesOf(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2, VpSkeleton::TexFormat t4,
+			const ActiveRect& rect)
 		{
 			ContextShapes c;
 			if (w < 1 || h < 1 || B < 1 || params.subBlocks < 1 || params.levelBins < 1)
 				return c;   // all empty: not Valid, 0 bytes
-			const WorkingShapes s = WorkingOf(w, h, B, params.subBlocks);   // the shapes of ArenaRequests / WorkingBytes and of Begin
+			const WorkingShapes s = WorkingOf(w, h, B, params.subBlocks, rect);   // ArenaRequests / WorkingBytes (plane) or the rect's grid
 			const auto shape = [](int sw, int sh, VpSkeleton::TexFormat f) {
 				VpSkeleton::TexShape t;
 				t.w = static_cast<uint32_t>(sw);
@@ -1610,13 +1638,14 @@ if (p.x < GS_W && p.y < GS_H) {
 			return c;
 		}
 
-		ContextShapesPair ContextShapesOfPair(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2, VpSkeleton::TexFormat t4)
+		ContextShapesPair ContextShapesOfPair(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2, VpSkeleton::TexFormat t4,
+			const ActiveRect& rect)
 		{
 			(void)t2;
 			ContextShapesPair c;
 			if (w < 1 || h < 1 || B < 1 || params.subBlocks < 1 || params.levelBins < 1)
 				return c;
-			const WorkingShapes s = WorkingOf(w, h, B, params.subBlocks);
+			const WorkingShapes s = WorkingOf(w, h, B, params.subBlocks, rect);
 			const auto shape = [](int sw, int sh, VpSkeleton::TexFormat f) {
 				VpSkeleton::TexShape t;
 				t.w = static_cast<uint32_t>(sw);
@@ -1803,12 +1832,6 @@ if (p.x < GS_W && p.y < GS_H) {
 			if (!ValidateInput(plane, component, codeUnit, scale, B, m_error) || !ValidateLaw(scale, params, m_error) ||
 				!CheckPassSharedMemory(ctx.MaxSharedMemory(), B, scale, params, m_error))
 				return false;
-			const ContextShapes shapes = ContextShapesOf(plane->params.w, plane->params.h, B, params);   // rg32f / rgba32f
-			if (!shapes.Valid())
-			{
-				m_error = "grain split: invalid input";
-				return false;
-			}
 			Options o;
 			o.storage = GrainSplit::Storage::Full;
 			o.seq = seq;
@@ -1817,6 +1840,14 @@ if (p.x < GS_W && p.y < GS_H) {
 			o.activeX1 = activeX1;
 			o.activeY1 = activeY1;
 			o.isChroma = isChroma;
+			const ActiveRect rect = StampRect(plane->params.w, plane->params.h, o);
+			const ContextShapes shapes = ContextShapesOf(plane->params.w, plane->params.h, B, params, VpSkeleton::TexFormat::RG32F,
+				VpSkeleton::TexFormat::RGBA32F, rect);   // rg32f / rgba32f; a crop's blocks, part and quiet are the rect's grid
+			if (!shapes.Valid())
+			{
+				m_error = "grain split: invalid input";
+				return false;
+			}
 			struct Want
 			{
 				const VpSkeleton::TexShape* shape;
@@ -1874,6 +1905,19 @@ if (p.x < GS_W && p.y < GS_H) {
 				std::string geo, w1, wlow, yread, yreadPair, invCuDef;
 				int r1 = 1, rb = 1, r6 = 1;
 				bool cropped = false;
+				// B2: the lattice-anchored twin of each shader text a crop pass runs (key = the base text's address). Empty when
+				// uncropped, so an uncropped pass runs the base text itself, byte for byte.
+				std::vector<std::pair<const char*, std::string>> lattice;
+				// The text a pass runs: the base text, or (crop) its rect-anchored twin. A text with no twin fails the compile.
+				const char* L(const char* text) const
+				{
+					if (!cropped)
+						return text;
+					for (const auto& e : lattice)
+						if (e.first == text)
+							return e.second.c_str();
+					return "\n#error crop lattice: this shader text was not made rect-anchored\n";
+				}
 			};
 
 			struct PassTextKey
@@ -1895,29 +1939,41 @@ if (p.x < GS_W && p.y < GS_H) {
 				}
 			};
 
-			void NormalizeActiveRect(int w, int h, const Options& options, int& ax0, int& ay0, int& ax1, int& ay1)
+			// B2: replaces every `from` in `s` by `to`; returns how many it replaced.
+			int ReplaceAll(std::string& s, const std::string& from, const std::string& to)
 			{
-				ax0 = 0; ay0 = 0; ax1 = w; ay1 = h;
-				if (options.activeX1 > options.activeX0 && options.activeY1 > options.activeY0)
+				int n = 0;
+				for (size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size()))
 				{
-					ax0 = (std::max)(0, (std::min)(w - 1, options.activeX0));
-					ay0 = (std::max)(0, (std::min)(h - 1, options.activeY0));
-					ax1 = (std::max)(ax0 + 1, (std::min)(w, options.activeX1));
-					ay1 = (std::max)(ay0 + 1, (std::min)(h, options.activeY1));
+					s.replace(at, from.size(), to);
+					++n;
 				}
+				return n;
 			}
 
-			// The rect a Frame is stamped with: zeros when the normalised rect is the full plane (E3a), else the rect itself.
-			ActiveRect StampRect(int w, int h, const Options& options)
+			// B2: the rect-anchored twin of a shader text. Every pixel-to-block site of the base text is moved from the plane
+			// lattice (blk * GS_B) to the lattice anchored at (GS_OX, GS_OY); a text with no site to move is a bug in this list,
+			// so it gets an #error (loud), never a silent plane lattice.
+			std::string LatticeTwin(const char* base)
 			{
-				int ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
-				NormalizeActiveRect(w, h, options, ax0, ay0, ax1, ay1);
-				ActiveRect r;
-				if (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h)
-				{
-					r.x0 = ax0; r.y0 = ay0; r.x1 = ax1; r.y1 = ay1;
-				}
-				return r;
+				std::string t(base);
+				int n = ReplaceAll(t, "blk * GS_B", "(blk * GS_B + GS_O)");
+				n += ReplaceAll(t, "blk * CH32", "(blk * CH32 + GS_O)");
+				n += ReplaceAll(t, "blk.x * GS_B", "(blk.x * GS_B + GS_OX)");
+				n += ReplaceAll(t, "blk.y * GS_B", "(blk.y * GS_B + GS_OY)");
+				n += ReplaceAll(t, "b.x * GS_B + GS_B / 2", "GS_OX + b.x * GS_B + GS_B / 2");
+				n += ReplaceAll(t, "b.y * GS_B + GS_B / 2", "GS_OY + b.y * GS_B + GS_B / 2");
+				n += ReplaceAll(t, "p / GS_B", "max(p - GS_O, ivec2(0)) / GS_B");
+				if (n == 0)
+					t += "\n#error crop lattice: no pixel-to-block site found (the reference GLSL changed)\n";
+				return t;
+			}
+
+			void AddLattice(PassText& t)
+			{
+				for (const char* base : { STATS_BODY, REDUCE_BODY, LEVEL_LUMA_HEADER, APPLY_BODY, STATS32_BODY, STATS32_G1V_BODY, STATS_G1V_BODY,
+					APPLY16_NOG1_BODY, STATS_PAIR_BODY, REDUCE_PAIR_HEADER, LEVEL_PAIR_LUMA_HEADER, APPLY_PAIR_BODY })
+					t.lattice.emplace_back(base, LatticeTwin(base));
 			}
 
 			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params, const Options& options)
@@ -1942,12 +1998,13 @@ if (p.x < GS_W && p.y < GS_H) {
 					ahy0 = (std::max)(0, (std::min)(hh - 1, ahy0));
 					ahy1 = (std::max)(ahy0 + 1, (std::min)(hh, ahy1));
 				}
-				const int abx0 = (std::max)(0, (std::min)(bw - 1, ax0 / B));
-				const int aby0 = (std::max)(0, (std::min)(bh - 1, ay0 / B));
-				const int abx1 = (std::max)(abx0 + 1, (std::min)(bw, (ax1 + B - 1) / B));
-				const int aby1 = (std::max)(aby0 + 1, (std::min)(bh, (ay1 + B - 1) / B));
 				PassText t;
 				t.cropped = (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h);
+				// A crop's lattice starts at the rect corner (B2): the grid bw x bh (ceil(rw/B) x ceil(rh/B)) is all active.
+				const int abx0 = t.cropped ? 0 : (std::max)(0, (std::min)(bw - 1, ax0 / B));
+				const int aby0 = t.cropped ? 0 : (std::max)(0, (std::min)(bh - 1, ay0 / B));
+				const int abx1 = t.cropped ? bw : (std::max)(abx0 + 1, (std::min)(bw, (ax1 + B - 1) / B));
+				const int aby1 = t.cropped ? bh : (std::max)(aby0 + 1, (std::min)(bh, (ay1 + B - 1) / B));
 				t.geo = DefineInt("GS_W", w) + DefineInt("GS_H", h) + DefineInt("GS_HW", hw) + DefineInt("GS_HH", hh) +
 					DefineInt("GS_AX0", ax0) + DefineInt("GS_AY0", ay0) + DefineInt("GS_AX1", ax1) + DefineInt("GS_AY1", ay1) +
 					DefineInt("GS_AHX0", ahx0) + DefineInt("GS_AHY0", ahy0) + DefineInt("GS_AHX1", ahx1) + DefineInt("GS_AHY1", ahy1) +
@@ -1958,6 +2015,11 @@ if (p.x < GS_W && p.y < GS_H) {
 					DefineInt("GS_LEVEL_MINB", params.levelMinBlocks) + DefineInt("GS_LEVEL_ON", params.levelCap ? 1 : 0) +
 					Define("GS_CODE_SCALE", GrainSplit::DepthScale(params.sourceBits)) +
 					Define("GS_LEVEL_ZERO_FLOOR", GrainSplit::kLevelZeroEnergyFloor);
+				if (t.cropped)
+				{
+					t.geo += DefineInt("GS_OX", ax0) + DefineInt("GS_OY", ay0) + "#define GS_O ivec2(GS_OX, GS_OY)\n";
+					AddLattice(t);
+				}
 				const double s1 = params.sigmaFine * scale, sb = params.sigmaBase * scale, s6 = params.sigmaLow * scale;
 				t.r1 = GaussRadius(s1);
 				t.rb = GrainSplit::V3HalfRadius(sb);
@@ -2149,7 +2211,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					{
 						const std::string hdrV = txt.geo + txt.w1 + txt.yread + DefineInt("SBUF_N", static_cast<long long>(sbuf32)) +
 							STATS32_G1V_HEADER + LOW_S_GLSL;
-						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V (32x32)", hdrV, STATS32_G1V_BODY, dv, 5, nullptr, 0,
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V (32x32)", hdrV, txt.L(STATS32_G1V_BODY), dv, 5, nullptr, 0,
 							bw, bh, shmem32, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
 					}
@@ -2159,7 +2221,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						const std::string hdrV = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) +
 							DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_G1V_HEADER + LOW_S_GLSL;
 						const size_t shmem = sizeof(float) * (size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
-						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V", hdrV, STATS_G1V_BODY, dv, 5, nullptr, 0,
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V", hdrV, txt.L(STATS_G1V_BODY), dv, 5, nullptr, 0,
 							bw * nc, bh * nc, shmem, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
 					}
@@ -2173,7 +2235,8 @@ if (p.x < GS_W && p.y < GS_H) {
 					if (B == 32 && params.subBlocks == 4 && ap32 >= 46 && uint64_t(shmem32) <= dev.maxShmem)
 					{
 						const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
-						if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, txt.L(STATS32_BODY), d, 3, nullptr, 0, bw, bh, shmem32, 16, 16,
+							options.timer))
 							return fail("grain split: grain level pass failed");
 					}
 					else
@@ -2182,7 +2245,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) + DefineInt("GS_SUB", params.subBlocks) +
 							DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
 						const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
-						if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, txt.L(STATS_BODY), d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
 					}
 				}
@@ -2193,7 +2256,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				const std::string hdr = txt.geo + DefineInt("CH", ChunkOf(B)) + DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) +
 					DefineInt("NSUB", params.subBlocks * params.subBlocks) + DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal);
 				const pl_shader_desc d[2] = { Sampled("part", r.part), VpvGpu::Storage("quiet_out", r.quiet) };
-				if (!Pass(dispatch, "VideoProcessor grain split: grain level reduce", hdr, REDUCE_BODY, d, 2, nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16,
+				if (!Pass(dispatch, "VideoProcessor grain split: grain level reduce", hdr, txt.L(REDUCE_BODY), d, 2, nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16,
 					options.timer))
 					return fail("grain split: grain level reduce pass failed");
 				break;
@@ -2202,7 +2265,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 				const pl_shader_desc d[3] = { Sampled("quiet", r.quiet), Sampled("low", r.low), VpvGpu::Storage("level_out", r.level) };
 				const size_t shmem = sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
-				if (!Pass(dispatch, "VideoProcessor grain split: noise level function", txt.geo + LEVEL_SHMEM_HEADER + LEVEL_LUMA_HEADER, LEVEL_BODY, d, 3, nullptr, 0, 1, 1, shmem, 16, 16,
+				if (!Pass(dispatch, "VideoProcessor grain split: noise level function",
+					txt.geo + LEVEL_SHMEM_HEADER + txt.L(LEVEL_LUMA_HEADER), LEVEL_BODY, d, 3, nullptr, 0, 1, 1, shmem, 16, 16,
 					options.timer))
 					return fail("grain split: noise level pass failed");
 				break;
@@ -2210,7 +2274,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			case 5:
 			{
 				const pl_shader_desc d[4] = { Sampled("quiet", r.quiet), Sampled("low", r.low), Sampled("level", r.level), VpvGpu::Storage("blocks_out", r.blocks) };
-				if (!Pass(dispatch, "VideoProcessor grain split: neighbourhood minimum", txt.geo + DefineInt("GS_NG", params.neighbourhood) + LEVEL_LUMA_HEADER, NMIN_BODY, d, 4,
+				if (!Pass(dispatch, "VideoProcessor grain split: neighbourhood minimum",
+					txt.geo + DefineInt("GS_NG", params.neighbourhood) + txt.L(LEVEL_LUMA_HEADER), NMIN_BODY, d, 4,
 					nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16, options.timer))
 					return fail("grain split: minimum pass failed");
 				break;
@@ -2228,7 +2293,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					const size_t shmem = useApply32 ? shmem32 : shmem16;
 					std::string hdr = txt.geo + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * ds * ds) +
 						(useApply32 ? APPLY32_NOG1_HEADER : APPLY16_NOG1_HEADER) + LOW_S_GLSL;
-					const char* const applyBody = useApply32 ? APPLY32_NOG1_BODY : APPLY16_NOG1_BODY;
+					const char* const applyBody = txt.L(useApply32 ? APPLY32_NOG1_BODY : APPLY16_NOG1_BODY);
 					const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
 					if (compact)
 					{
@@ -2264,7 +2329,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						: sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
 					std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * ds * ds) +
 						(useApply32 ? APPLY32_HEADER : APPLY_HEADER) + LOW_S_GLSL;
-					const char* const applyBody = useApply32 ? APPLY32_BODY : APPLY_BODY;
+					const char* const applyBody = txt.L(useApply32 ? APPLY32_BODY : APPLY_BODY);
 					const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
 					if (compact)
 					{
@@ -2342,7 +2407,11 @@ if (p.x < GS_W && p.y < GS_H) {
 				return false;
 			}
 			const int w = plane->params.w, h = plane->params.h;
-			const int bw = (w + B - 1) / B, bh = (h + B - 1) / B, hw = HalfOf(w), hh = HalfOf(h);
+			// B2: a crop's block grid is the rect's own (ceil(rw/B) x ceil(rh/B), anchored at the rect corner); the arena only plans
+			// the plane's grid (ArenaRequests), so its part / quiet keep the plane's shapes and the passes use the corner of them.
+			const BlockGrid grid = BlockGridOf(w, h, B, StampRect(w, h, options));
+			const BlockGrid planeGrid = BlockGridOf(w, h, B, ActiveRect{});
+			const int bw = grid.bw, bh = grid.bh, hw = HalfOf(w), hh = HalfOf(h);
 			const pl_fmt f4 = gpu ? FloatFormat(gpu, 4) : nullptr, f2 = gpu ? FloatFormat(gpu, 2) : nullptr;
 			pl_fmt fA = nullptr, fB = nullptr, fBlocks = f4;
 			if (compact)   // a device-free run is Full (refused above otherwise)
@@ -2431,9 +2500,11 @@ if (p.x < GS_W && p.y < GS_H) {
 					return false;
 				}
 				VpSkeleton::TexShape half, pshape, qshape;
-				pshape.w = static_cast<uint32_t>(pw); pshape.h = static_cast<uint32_t>(ph); pshape.fmt = t4;
+				int apw = 0, aph = 0;
+				PartialSize(planeGrid.bw, planeGrid.bh, B, params.subBlocks, &apw, &aph);
+				pshape.w = static_cast<uint32_t>(apw); pshape.h = static_cast<uint32_t>(aph); pshape.fmt = t4;
 				half.w = static_cast<uint32_t>(hw); half.h = static_cast<uint32_t>(hh); half.fmt = t2;
-				qshape.w = static_cast<uint32_t>(bw); qshape.h = static_cast<uint32_t>(bh); qshape.fmt = t4;
+				qshape.w = static_cast<uint32_t>(planeGrid.bw); qshape.h = static_cast<uint32_t>(planeGrid.bh); qshape.fmt = t4;
 				tmp = options.arena->Acquire(kArenaOwner, half);
 				low = tg.low ? tg.low : options.arena->Acquire(kArenaOwner, half);
 				part = options.arena->Acquire(kArenaOwner, pshape);
@@ -2554,7 +2625,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			using namespace VpvGpu;
 			(void)dev;
 			const int w = uvPlane->params.w, h = uvPlane->params.h;
-			const int bw = (w + B - 1) / B, bh = (h + B - 1) / B, hw = HalfOf(w), hh = HalfOf(h);
+			const BlockGrid grid = BlockGridOf(w, h, B, StampRect(w, h, options));   // B2: a crop's grid is the rect's own
+			const int bw = grid.bw, bh = grid.bh, hw = HalfOf(w), hh = HalfOf(h);
 			const std::shared_ptr<const PassText> txtPtr = CachedPassText(w, h, B, bw, bh, 0, codeUnit, scale, params, options);
 			const PassText& txt = *txtPtr;
 			const int rl = (std::max)(txt.rb, txt.r6);
@@ -2590,7 +2662,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				const size_t shmem = sizeof(float) * (2u * size_t(ap) * ap + 2u * size_t(ap) * ch + 4u * size_t(la) * la + 8u * size_t(ch) * ch);
 				const pl_shader_desc d[4] = { Sampled("src", uvPlane), Sampled("low", low),
 					VpvGpu::Storage("part_out0", part0), VpvGpu::Storage("part_out1", part1) };
-				if (!Pass(dispatch, "VideoProcessor grain split pair: grain level", hdr, STATS_PAIR_BODY, d, 4, nullptr, 0,
+				if (!Pass(dispatch, "VideoProcessor grain split pair: grain level", hdr, txt.L(STATS_PAIR_BODY), d, 4, nullptr, 0,
 					bw * nc, bh * nc, shmem, 16, 16, options.timer))
 					return fail("grain split pair: grain level pass failed");
 			}
@@ -2598,7 +2670,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 				const std::string hdr = txt.geo + DefineInt("CH", ChunkOf(B)) + DefineInt("GS_SUB", params.subBlocks) +
 					DefineInt("GS_S", SpanOf(B, params.subBlocks)) + DefineInt("NSUB", params.subBlocks * params.subBlocks) +
-					DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal) + REDUCE_PAIR_HEADER;
+					DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal) + txt.L(REDUCE_PAIR_HEADER);
 				const pl_shader_desc d[4] = { Sampled("part0", part0), Sampled("part1", part1),
 					VpvGpu::Storage("quiet_out0", quiet0), VpvGpu::Storage("quiet_out1", quiet1) };
 				if (!Pass(dispatch, "VideoProcessor grain split pair: grain level reduce", hdr, REDUCE_PAIR_BODY, d, 4, nullptr, 0,
@@ -2611,7 +2683,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					VpvGpu::Storage("level_out0", level0), VpvGpu::Storage("level_out1", level1) };
 				const size_t shmem = 2u * sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
 				if (!Pass(dispatch, "VideoProcessor grain split pair: noise level function",
-					txt.geo + LEVEL_PAIR_SHMEM_HEADER + LEVEL_PAIR_LUMA_HEADER, LEVEL_PAIR_BODY, d, 5, nullptr, 0, 1, 1, shmem, 16, 16, options.timer))
+					txt.geo + LEVEL_PAIR_SHMEM_HEADER + txt.L(LEVEL_PAIR_LUMA_HEADER), LEVEL_PAIR_BODY, d, 5, nullptr, 0, 1, 1, shmem, 16, 16, options.timer))
 					return fail("grain split pair: noise level pass failed");
 			}
 			// 5. NMIN_PAIR: neighbourhood minimum + NLF cap for both Cb and Cr.
@@ -2620,7 +2692,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					Sampled("level0", level0), Sampled("level1", level1),
 					VpvGpu::Storage("blocks_out0", blocks0), VpvGpu::Storage("blocks_out1", blocks1) };
 				if (!Pass(dispatch, "VideoProcessor grain split pair: neighbourhood minimum",
-					txt.geo + DefineInt("GS_NG", params.neighbourhood) + LEVEL_PAIR_LUMA_HEADER + NMIN_PAIR_HEADER, NMIN_PAIR_BODY,
+					txt.geo + DefineInt("GS_NG", params.neighbourhood) + txt.L(LEVEL_PAIR_LUMA_HEADER) + NMIN_PAIR_HEADER, NMIN_PAIR_BODY,
 					d, 7, nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16, options.timer))
 					return fail("grain split pair: minimum pass failed");
 			}
@@ -2639,7 +2711,7 @@ if (p.x < GS_W && p.y < GS_H) {
 						Sampled("blocks0", blocks0), Sampled("blocks1", blocks1),
 						VpvGpu::Storage("split_a0", out0A), VpvGpu::Storage("split_b0", out0B),
 						VpvGpu::Storage("split_a1", out1A), VpvGpu::Storage("split_b1", out1B) };
-					if (!Pass(dispatch, "VideoProcessor grain split pair: Wiener share (compact)", hdr, APPLY_PAIR_BODY, d, 8, nullptr, 0,
+					if (!Pass(dispatch, "VideoProcessor grain split pair: Wiener share (compact)", hdr, txt.L(APPLY_PAIR_BODY), d, 8, nullptr, 0,
 						gx, gy, shmem, 16, 16, options.timer))
 						return fail("grain split pair: Wiener pass failed");
 				}
@@ -2648,7 +2720,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					const pl_shader_desc d[6] = { Sampled("src", uvPlane), Sampled("low", low),
 						Sampled("blocks0", blocks0), Sampled("blocks1", blocks1),
 						VpvGpu::Storage("split_out0", out0A), VpvGpu::Storage("split_out1", out1A) };
-					if (!Pass(dispatch, "VideoProcessor grain split pair: Wiener share", hdr, APPLY_PAIR_BODY, d, 6, nullptr, 0,
+					if (!Pass(dispatch, "VideoProcessor grain split pair: Wiener share", hdr, txt.L(APPLY_PAIR_BODY), d, 6, nullptr, 0,
 						gx, gy, shmem, 16, 16, options.timer))
 						return fail("grain split pair: Wiener pass failed");
 				}
@@ -2703,7 +2775,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			m_storageNote = choice.why;
 			const bool compact = choice.storage == GrainSplit::Storage::Compact;
 			const int w = uvPlane->params.w, h = uvPlane->params.h;
-			const int bw = (w + B - 1) / B, bh = (h + B - 1) / B, hw = HalfOf(w), hh = HalfOf(h);
+			const BlockGrid grid = BlockGridOf(w, h, B, StampRect(w, h, options));   // B2: a crop's grid is the rect's own
+			const int bw = grid.bw, bh = grid.bh, hw = HalfOf(w), hh = HalfOf(h);
 			const pl_fmt f4 = FloatFormat(gpu, 4);
 			if (!f4)
 			{
@@ -2816,7 +2889,13 @@ if (p.x < GS_W && p.y < GS_H) {
 				hold.bytes = holdCb.bytes + holdCr.bytes;
 				return true;
 			}
-			const ContextShapesPair shapes = ContextShapesOfPair(uvPlane->params.w, uvPlane->params.h, B, params);
+			Options rectOpt;
+			rectOpt.activeX0 = activeX0;
+			rectOpt.activeY0 = activeY0;
+			rectOpt.activeX1 = activeX1;
+			rectOpt.activeY1 = activeY1;
+			const ContextShapesPair shapes = ContextShapesOfPair(uvPlane->params.w, uvPlane->params.h, B, params,
+				VpSkeleton::TexFormat::RG32F, VpSkeleton::TexFormat::RGBA32F, StampRect(uvPlane->params.w, uvPlane->params.h, rectOpt));
 			if (!shapes.Valid())
 			{
 				m_error = "grain split pair: invalid input";
