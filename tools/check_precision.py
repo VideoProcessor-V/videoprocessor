@@ -36,9 +36,40 @@ def _lib():
 
 L = _lib()
 BASELINE = "tools/precision-baseline.json"
-SCAN_ROOTS = ["src/VP-V", "src/VideoProcessor-Lib", "src/VideoProcessor-VPRenderer"]
-FMT = re.compile(r"DXGI_FORMAT_(R8_UNORM|R8G8_UNORM|R8G8B8A8_UNORM|B8G8R8A8_UNORM|R10G10B10A2_UNORM|R16_FLOAT|R16G16_FLOAT)\b"
-                 r"|\b(R8_UNORM|TexFormat::R8|RG16F|RGBA16F|R16F)\b|\"(r8|rgba8|rgba16hf|r16f)\"")
+SCAN_ROOTS = ["src/VP-V", "src/VideoProcessor-Lib", "src/VideoProcessor-VPRenderer", "shaders"]
+# Sub-12-bit surface formats (P6-CHECKERS T-9). Prefixed, quoted, layout() and //!FORMAT spellings match case-insensitively
+# (DXGI_FORMAT_ / VK_FORMAT_ / TexFormat::Rgba16f / "rgba16f" / layout(rgba16f) / //!FORMAT rgba16f); the bare tokens keep their
+# case-sensitive upper-case form so a local identifier named r16f is not a format. 32-bit float and 16-bit UNORM/UINT are NOT matched.
+_DXGI = (r"R8_UNORM|R8G8_UNORM|R8G8B8A8_UNORM|B8G8R8A8_UNORM|R8G8B8A8_UNORM_SRGB|B8G8R8A8_UNORM_SRGB|R10G10B10A2_UNORM"
+         r"|R16_FLOAT|R16G16_FLOAT|R16G16B16A16_FLOAT|R11G11B10_FLOAT")
+_VK = (r"R8_UNORM|R8G8_UNORM|R8G8B8A8_UNORM|B8G8R8A8_UNORM|R8_SRGB|R8G8_SRGB|R8G8B8A8_SRGB|B8G8R8A8_SRGB"
+       r"|A2B10G10R10_UNORM_PACK32|A2R10G10B10_UNORM_PACK32|R16_SFLOAT|R16G16_SFLOAT|R16G16B16A16_SFLOAT|B10G11R11_UFLOAT_PACK32")
+# libplacebo / GLSL image-format names: pl_find_named_fmt, layout(<fmt>), //!FORMAT <fmt>
+_NAMED = (r"r8|rg8|rgb8|rgba8|bgra8|rgb10a2|rgb10_a2|rg11b10f|r11f_g11f_b10f"
+          r"|r16f|rg16f|rgb16f|rgba16f|r16hf|rg16hf|rgb16hf|rgba16hf")
+FMT_CI = re.compile(
+    r"\bDXGI_FORMAT_(?:" + _DXGI + r")\b"
+    r"|\bVK_FORMAT_(?:" + _VK + r")\b"
+    r"|\bTexFormat::(?:" + _NAMED + r")\b"
+    r"|\"(?:" + _NAMED + r")\""
+    r"|\blayout\s*\([^)]*\b(?:" + _NAMED + r")\b"
+    r"|\bFORMAT\s+(?:" + _NAMED + r")\b", re.I)
+FMT_BARE = re.compile(r"\b(?:R8_UNORM|TexFormat::R8|RG16F|RGBA16F|R16F)\b")
+DIRECTIVE = re.compile(r"^([ \t]*)//![ \t]*(?=FORMAT\b)", re.M)
+SHADER_EXTS = (".glsl", ".hlsl", ".hlsli", ".hook", ".comp", ".vert", ".frag", ".fx")
+
+
+class _FormatRule:
+    """The one format rule: a line is a sub-12-bit format when the case-insensitive spellings or the bare tokens match."""
+    def search(self, line):
+        return FMT_CI.search(line) or FMT_BARE.search(line)
+
+
+FMT = _FormatRule()
+
+
+def has_format(line):
+    return bool(FMT.search(line))
 SHIFT = re.compile(r">>\s*(2|4|6)\b")
 # A named constant equal to an axis shift (2/4/6) counts exactly like the literal (rule 19: renaming the
 # literal to a constant of the same value is not a fix). Handles static/inline either before or after constexpr/const.
@@ -93,7 +124,7 @@ def _has_shift_hit(line, names=None):
 
 def classify_line(line, names=None):
     ids = []
-    if FMT.search(line):
+    if has_format(line):
         ids.append("fmt")
     if _has_shift_hit(line, names):
         ids.append("shift")
@@ -111,7 +142,8 @@ def _is_waived(raw, *line_nos):
 
 def scan_text(rel, text, sites, names=None):
     raw = text.splitlines()
-    stripped_text = L.strip_comments(text)
+    # libplacebo hook directives live in "//!" comment lines: keep their //!FORMAT <name> operand visible to the scan.
+    stripped_text = L.strip_comments(DIRECTIVE.sub(r"\1", text))
     names = set(names or ()) | shift_constants(stripped_text)
     named = _named_shift(names)
     rhs_start_re = re.compile(
@@ -150,19 +182,70 @@ def scan_text(rel, text, sites, names=None):
         waive_lines = (no, no - 1, prev_hit_no, prev_hit_no - 1) if multiline_shift else (no, no - 1)
         if _is_waived(raw, *waive_lines):
             continue
-        out.append({"file": rel, "line": no, "pattern": "+".join(ids), "class": cls, "text": s[:140]})
+        out.append({"file": rel, "line": no, "pattern": "+".join(ids), "class": cls, "text": s[:140],
+                    "ctx": "\n".join(raw[max(0, no - 4):no])})
     return out
+
+
+ALLOW = "tools/precision-allow.json"
+ALLOW_FIELDS = ("file", "match", "reason", "row")
+
+
+def apply_allow(hits, entries):
+    """(kept, allowed_count, errors). Each entry waives exactly `count` (default 1) hits of ONE file whose stripped text matches
+    `match` (a regex) and, when given, whose three preceding raw lines also match `context`. An entry without file / match /
+    reason / row, one whose waived-hit count differs from `count` (stale or too broad), or a duplicate is an error, so an allow
+    entry can never quietly cover a different or additional site."""
+    errors, used, keys = [], {}, set()
+    for i, e in enumerate(entries):
+        if not isinstance(e, dict) or any(not isinstance(e.get(f), str) or not e[f].strip() for f in ALLOW_FIELDS):
+            errors.append("allow entry #%d needs non-empty file/match/reason/row" % i)
+            continue
+        key = (e["file"], e["match"], e.get("context", ""))
+        if key in keys:
+            errors.append("allow entry #%d (%s) is listed twice" % (i, e["file"]))
+            continue
+        keys.add(key)
+        used[i] = 0
+    kept, allowed = [], 0
+    for h in hits:
+        for i, e in enumerate(entries):
+            if i not in used or e["file"] != h["file"] or not re.search(e["match"], h["text"]):
+                continue
+            if e.get("context") and not re.search(e["context"], h["ctx"]):
+                continue
+            used[i] += 1
+            allowed += 1
+            break
+        else:
+            kept.append(h)
+    for i, n in sorted(used.items()):
+        want = entries[i].get("count", 1)
+        if n != want:
+            errors.append("allow entry #%d (%s: %s) waived %d hit(s), expected %d (stale or too broad)" % (
+                i, entries[i]["file"], entries[i]["match"][:50], n, want))
+    return kept, allowed, errors
 
 
 def scan(root, sites):
     roots = [r for r in SCAN_ROOTS if os.path.isdir(os.path.join(root, r))]
-    files = [(rel, L.read(full)) for rel, full in L.iter_files(root, roots, exempt_prefixes=("src/VP-V/tests/",))]
+    files = [(rel, L.read(full)) for rel, full in
+             L.iter_files(root, roots, exts=L.EXTS + SHADER_EXTS, exempt_prefixes=("src/VP-V/tests/",))]
     names = set()
     for _, text in files:
         names |= shift_constants(L.strip_comments(text))
     hits = []
     for rel, text in files:
         hits.extend(scan_text(rel, text, sites, names))
+    allow = L.load_json(os.path.join(root, ALLOW))
+    entries = allow.get("allow", []) if isinstance(allow, dict) else []
+    hits, allowed, errors = apply_allow(hits, entries)
+    if errors:
+        raise RuntimeError("; ".join(errors[:6]))
+    if allowed:
+        print("N2 precision: %d site(s) allow-listed per site in %s (file + match + reason + row)" % (allowed, ALLOW))
+    for h in hits:
+        h.pop("ctx", None)
     return hits
 
 
@@ -186,8 +269,29 @@ def selftest_failures():
                 "DXGI_FORMAT_R10G10B10A2_UNORM", "DXGI_FORMAT_R16_FLOAT", "DXGI_FORMAT_R16G16_FLOAT", "x = R8_UNORM;",
                 "TexFormat::R8", "auto f = RGBA16F;", 'fmt = "rgba8";', 'fmt = "r16f";'):
         check("format: " + fmt, classify_line(fmt) == ["fmt"])
-    for fmt in ("DXGI_FORMAT_R32_FLOAT", "DXGI_FORMAT_R16_UNORM", "int r8bits = 3;"):
+    for fmt in ("DXGI_FORMAT_R32_FLOAT", "DXGI_FORMAT_R16_UNORM", "int r8bits = 3;", "DXGI_FORMAT_R32G32B32A32_FLOAT",
+                "DXGI_FORMAT_R16G16B16A16_UNORM", "VK_FORMAT_R32G32B32A32_SFLOAT", 'f = "rgba32f";', "TexFormat::Rgba32f",
+                "layout(rgba32f) uniform image2D i;", "//!FORMAT rgba32f", "int r16f = 1;"):
         check("not a format: " + fmt, classify_line(fmt) == [])
+    for fmt in ("DXGI_FORMAT_R16G16B16A16_FLOAT", "dxgi_format_r16g16b16a16_float", "DXGI_FORMAT_R11G11B10_FLOAT",
+                "DXGI_FORMAT_R8G8B8A8_UNORM_SRGB", "DXGI_FORMAT_B8G8R8A8_UNORM_SRGB", "VK_FORMAT_R16G16B16A16_SFLOAT",
+                "VK_FORMAT_B10G11R11_UFLOAT_PACK32", "VK_FORMAT_R8G8B8A8_SRGB", "VK_FORMAT_R8G8B8A8_UNORM",
+                "VK_FORMAT_A2B10G10R10_UNORM_PACK32", 'f = "rgba16f";', 'f = "RG16F";', 'f = "r16hf";', 'f = "rg16hf";',
+                "x == TexFormat::Rgba16f", "x == TexFormat::RGBA16F", "layout(rgba16f, binding = 0) uniform image2D i;",
+                "layout(binding = 1, r8) uniform image2D i;"):
+        check("widened format spelling: " + fmt, classify_line(fmt) == ["fmt"])
+    check("a //!FORMAT directive is scanned", [h["pattern"] for h in scan_text("a.glsl", "//!TEXTURE T\n//!FORMAT rgba16f\n", {})] == ["fmt"])
+    check("a commented //!FORMAT-like prose line is not", not scan_text("a.glsl", "// the FORMAT rgba16f note\n", {}))
+    kept, n, errs = apply_allow([{"file": "a.h", "text": "x == DXGI_FORMAT_R16G16B16A16_FLOAT", "ctx": ""}],
+                                [{"file": "a.h", "match": "R16G16B16A16", "reason": "r", "row": "x"}])
+    check("an allow entry waives exactly its one hit", not kept and n == 1 and not errs)
+    _, _, errs = apply_allow([], [{"file": "a.h", "match": "R16G16B16A16", "reason": "r", "row": "x"}])
+    check("a stale allow entry is an error", len(errs) == 1)
+    _, _, errs = apply_allow([{"file": "a.h", "text": "R16F", "ctx": ""}], [{"file": "a.h", "match": "R16F", "reason": "", "row": "x"}])
+    check("an allow entry without a reason is an error", len(errs) >= 1)
+    kept, n, errs = apply_allow([{"file": "a.h", "text": "R16F", "ctx": ""}, {"file": "a.h", "text": "R16F", "ctx": ""}],
+                                [{"file": "a.h", "match": "R16F", "reason": "r", "row": "x"}])
+    check("an allow entry that waives more than its count is an error", len(errs) == 1)
     for n in (2, 4, 6):
         check("literal shift %d" % n, classify_line("v = luma >> %d;" % n) == ["shift"])
     check("shift 3 is not an axis shift", classify_line("v = luma >> 3;") == [])

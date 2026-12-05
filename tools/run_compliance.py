@@ -11,11 +11,15 @@ names the range and where it came from. A missing or malformed baseline file is 
 whole-tree or empty range. --full-scan without --since stays exhaustive (no range, the baseline is not read).
 
 Each checker runs as its own process (python -I, cwd = root, 600 s limit). A checker whose file is absent in this
-tree is reported SKIP (absent), never a pass, and does not change the exit code; the summary lists it so a missing
-checker is visible. --since REF is passed to the checkers that take it (N2, N3, N4, N5, check_hook_gating, ctlscan)
+tree is reported MISSING and the run exits 2 (P6-CHECKERS T-11: an absent checker used to be SKIP with exit 0, so a
+deleted or never-written checker looked like a clean run). --allow-absent restores the old SKIP (exit unchanged)
+explicitly and the summary says so. --only that matches no checker also exits 2. A checker that prints a line
+starting "COMPLIANCE-WARN" with exit 0 (producer_chain with allow-listed X/N edges) reports WARN, never PASS; the
+WARN lines are repeated in the summary. NOT_IMPLEMENTED lists checkers that have never existed (check_record_hygiene.py):
+they are not run, and every summary prints "NOT CHECKED: <P-ids> (no checker exists)". --since REF is passed to the checkers that take it (N2, N3, N4, N5, check_hook_gating, ctlscan)
 and forwarded as --base REF to check_test_tamper.py (omitted when --since is not given so --full-scan stays exhaustive).
 --full-scan (doc 124 S-4b) additionally invokes slot_matrix, gen_vpv_tiers, dimensions, pairwise, seed_module_readmes,
-and check_record_hygiene (where present), and appends a per-doc-124 P-id (A1..H7) compliance summary table. The summary
+and appends a per-doc-124 P-id (A1..H7) compliance summary table. The summary
 file (default tools/../compliance.txt under the root's scratch: --out) holds one line per checker plus the last
 lines of each non-zero one. Exit: 0 all present checkers clean, 1 at least one violation, 2 a checker error or
 timeout (the worst code wins).
@@ -96,8 +100,11 @@ FULL_SCAN_TOOLS = [
     ("dimensions", "vpv_tests/dimensions.py", ["--check"], False),
     ("pairwise", "vpv_tests/pairwise.py", ["--verify", "tests/vpv/pairwise.txt"], False),
     ("seed_module_readmes", "vpv_tests/seed_module_readmes.py", ["--check"], False),
-    ("record_hygiene", "check_record_hygiene.py", [], False),
 ]
+
+# Checkers named by doc 124 that have never existed on any branch (writing them is out of scope for P6-CHECKERS).
+# name -> script. They are not run; the P-ids that depend on nothing else are reported NOT-CHECKED, never PASS.
+NOT_IMPLEMENTED = {"record_hygiene": "check_record_hygiene.py"}
 
 # Scripts that derive the repo root from __file__ / cwd (or use --repo) and do not take --root.
 NO_ROOT_SCRIPTS = (
@@ -194,12 +201,22 @@ DOC124_PRINCIPLE_MAP = [
 PY_LANE = ("py_suites", "run_py_suites.py", ["--no-skips"], False)
 
 
-def run_one(root, tools_dir, name, script, args, since_ok, since, timeout=None):
+def not_checked_pids():
+    """P-ids whose every checker is in NOT_IMPLEMENTED (nothing automated covers them), in table order."""
+    return [pid for pid, _t, checkers in DOC124_PRINCIPLE_MAP if checkers and all(c in NOT_IMPLEMENTED for c in checkers)]
+
+
+WARN_PREFIX = "COMPLIANCE-WARN"
+
+
+def run_one(root, tools_dir, name, script, args, since_ok, since, timeout=None, allow_absent=False):
     if timeout is None:
         timeout = 3600 if script == PY_LANE[1] else 600
     path = os.path.join(tools_dir, script)
     if not os.path.isfile(path):
-        return {"name": name, "status": "SKIP", "rc": None, "note": "absent in this tree", "tail": []}
+        if allow_absent:
+            return {"name": name, "status": "SKIP", "rc": None, "note": "absent in this tree (--allow-absent)", "tail": []}
+        return {"name": name, "status": "MISSING", "rc": None, "note": "checker file absent in this tree", "tail": []}
     cmd = [sys.executable, "-I", "-B", path, "--root", root] if script not in NO_ROOT_SCRIPTS else [sys.executable, "-I", "-B", path]
     if script == "vp_footprint.py":
         cmd += ["--repo", root]
@@ -219,7 +236,11 @@ def run_one(root, tools_dir, name, script, args, since_ok, since, timeout=None):
         rc, out = 2, "cannot run: %s" % e
     lines = [x for x in out.splitlines() if x.strip()]
     status = "PASS" if rc == 0 else ("FAIL" if rc == 1 else "ERROR")
-    return {"name": name, "status": status, "rc": rc, "note": "%.0f s" % (time.time() - t0), "tail": lines[-6:] if rc else lines[-1:]}
+    warns = [x.strip() for x in lines if x.startswith(WARN_PREFIX)]
+    if rc == 0 and warns:
+        status = "WARN"
+    return {"name": name, "status": status, "rc": rc, "note": "%.0f s" % (time.time() - t0),
+            "tail": lines[-6:] if rc else lines[-1:], "warns": warns}
 
 
 def format_doc124_table(results):
@@ -231,15 +252,23 @@ def format_doc124_table(results):
     ]
     for pid, _title, checkers in DOC124_PRINCIPLE_MAP:
         statuses = [(c, by_name[c]) for c in checkers if c in by_name]
-        if not statuses:
+        absent_impl = [c for c in checkers if c in NOT_IMPLEMENTED]
+        if checkers and len(absent_impl) == len(checkers):
+            agg = "NOT-CHECKED"
+            detail = ", ".join(checkers) + " (no checker exists)"
+        elif not statuses:
             agg = "NOT-RUN"
             detail = ", ".join(checkers) + " (not selected)"
         else:
             vals = [s for _, s in statuses]
             if "ERROR" in vals:
                 agg = "ERROR"
+            elif "MISSING" in vals:
+                agg = "MISSING"
             elif "FAIL" in vals:
                 agg = "FAIL"
+            elif "WARN" in vals:
+                agg = "WARN (allow-listed)"
             elif all(s == "SKIP" for s in vals):
                 agg = "SKIP (absent)"
             elif "SKIP" in vals:
@@ -248,11 +277,13 @@ def format_doc124_table(results):
             else:
                 agg = "PASS"
             detail = ", ".join("%s=%s" % (c, s) for c, s in statuses)
+            if absent_impl:
+                agg += " (+%s not checked)" % ",".join(absent_impl)
         lines.append("%-5s %-17s %s" % (pid, agg, detail))
     return lines
 
 
-def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False, range_note=None):
+def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False, range_note=None, allow_absent=False):
     tools_dir = os.path.join(root, "tools")
     if tools is None:
         selected_tools = TOOLS + FULL_SCAN_TOOLS if full_scan else TOOLS
@@ -262,23 +293,46 @@ def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False, 
     for name, script, args, since_ok in selected_tools:
         if only and name not in only:
             continue
-        results.append(run_one(root, tools_dir, name, script, args, since_ok, since))
+        results.append(run_one(root, tools_dir, name, script, args, since_ok, since, allow_absent=allow_absent))
     worst = 0
     for r in results:
         if r["rc"] is not None:
             worst = max(worst, 2 if r["rc"] not in (0, 1) else r["rc"])
+        elif r["status"] == "MISSING":
+            worst = 2
+    nomatch = bool(only) and not results
     mode_tag = " [full-scan]" if full_scan else ""
     lines = ["compliance run%s: root %s%s%s" % (mode_tag, root, (", since " + since) if since else "",
                                               (" (%s)" % range_note) if range_note else "")]
     for r in results:
         lines.append("%-17s %-5s rc=%s %s" % (r["name"], r["status"], r["rc"], r["note"]))
+    if nomatch:
+        worst = 2
+        lines.append("compliance: ERROR --only %s matches no checker%s" % (",".join(sorted(only)), (
+            " (%s: not implemented)" % ",".join(sorted(set(only) & set(NOT_IMPLEMENTED)))
+            if set(only) & set(NOT_IMPLEMENTED) else "")))
     for r in results:
         if r["status"] in ("FAIL", "ERROR"):
             lines.append("-- %s" % r["name"])
             lines.extend("   " + x[:220] for x in r["tail"])
+    for r in results:
+        if r["status"] == "MISSING":
+            lines.append("-- %s MISSING: %s (use --allow-absent to skip explicitly)" % (r["name"], r["note"]))
+    for r in results:
+        for w in r.get("warns", []):
+            lines.append("-- %s %s" % (r["name"], w))
     if full_scan:
         lines.extend(format_doc124_table(results))
     npass = sum(1 for r in results if r["status"] == "PASS")
+    nwarn = sum(1 for r in results if r["status"] == "WARN")
+    nmissing = sum(1 for r in results if r["status"] == "MISSING")
+    if nwarn or nmissing:
+        lines.append("compliance: %d warn (allow-listed exceptions, not pass), %d missing" % (nwarn, nmissing))
+    if allow_absent:
+        lines.append("compliance: --allow-absent in force: absent checkers are SKIPPED, not failed")
+    nc = not_checked_pids()
+    if nc:
+        lines.append("NOT CHECKED: %s (no checker exists)" % ", ".join(nc))
     lines.append("compliance: %d pass, %d fail, %d error, %d skipped (absent); exit %d" % (
         npass, sum(1 for r in results if r["status"] == "FAIL"), sum(1 for r in results if r["status"] == "ERROR"),
         sum(1 for r in results if r["status"] == "SKIP"), worst))
@@ -337,13 +391,25 @@ def selftest_failures():
         rc, text = run_all(root, t("bad", "err"))
         check("the worst code wins", rc == 2 and "1 fail, 1 error" in text)
         rc, text = run_all(root, t("ok", "gone"))
-        check("an absent script is SKIP and does not change the exit", rc == 0 and "SKIP" in text and "1 skipped (absent)" in text)
+        check("an absent script is MISSING and exits 2", rc == 2 and "gone              MISSING" in text and "1 missing" in text)
+        rc, text = run_all(root, t("ok", "gone"), allow_absent=True)
+        check("--allow-absent skips an absent script explicitly, exit unchanged",
+              rc == 0 and "SKIP" in text and "1 skipped (absent)" in text and "--allow-absent in force" in text)
         results = [run_one(root, os.path.join(root, "tools"), *tools["gone"], None)]
-        check("an absent script reports rc None", results[0]["status"] == "SKIP" and results[0]["rc"] is None)
+        check("an absent script reports rc None and MISSING", results[0]["status"] == "MISSING" and results[0]["rc"] is None)
+        rc, text = run_all(root, t("bad", "gone"))
+        check("the worst code wins over a missing checker", rc == 2 and "1 fail" in text and "1 missing" in text)
         rc, text = run_all(root, t("ok", "bad"), only={"ok"})
         check("--only runs just the named checker", rc == 0 and "bad" not in text)
         rc, text = run_all(root, t("ok", "bad"), only={"nope"})
-        check("--only with no match runs nothing", rc == 0 and "0 pass" in text)
+        check("--only with no match exits 2", rc == 2 and "matches no checker" in text)
+        with open(os.path.join(root, "tools", "warns.py"), "w", newline="\n") as fh:
+            fh.write("print('%s producer_chain: 1 allow-listed edge')\n" % WARN_PREFIX)
+        rc, text = run_all(root, [("warns", "warns.py", [], False)])
+        check("a COMPLIANCE-WARN line with exit 0 is WARN, not PASS",
+              rc == 0 and "warns             WARN" in text and "0 pass" in text and "1 warn" in text and "-- warns COMPLIANCE-WARN" in text)
+        check("every summary names the NOT CHECKED P-ids", "NOT CHECKED: F4, F10 (no checker exists)" in text)
+        check("record_hygiene is never a run entry", all(t_[0] != "record_hygiene" for t_ in TOOLS + FULL_SCAN_TOOLS))
         out = os.path.join(root, "out", "summary.txt")
         run_all(root, t("ok"), out=out)
         check("--out writes the summary", os.path.isfile(out) and "compliance:" in slurp(out))
@@ -383,9 +449,10 @@ def main(argv=None):
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--out", help="summary file (default: print only)")
     ap.add_argument("--since")
-    ap.add_argument("--only", help="comma-separated checker names")
+    ap.add_argument("--only", help="comma-separated checker names (matching none exits 2)")
+    ap.add_argument("--allow-absent", action="store_true", help="absent checker files are SKIPPED (exit unchanged) instead of MISSING (exit 2)")
     ap.add_argument("--full-scan", action="store_true",
-                    help="S-4b full doc 124 scan (adds slot_matrix, vpv_tiers, dimensions, pairwise, seed_module_readmes, record_hygiene + P-id table)")
+                    help="S-4b full doc 124 scan (adds slot_matrix, vpv_tiers, dimensions, pairwise, seed_module_readmes + P-id table)")
     ap.add_argument("--py-lane", action="store_true", help="also run the PY lane (needs the x64 Release build)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--selftest", action="store_true")
@@ -407,7 +474,7 @@ def main(argv=None):
         sys.stdout.write("compliance: ERROR %s; exit 2\n" % e)
         return 2
     worst, text = run_all(a.root, selected, since, set(a.only.split(",")) if a.only else None, a.out, full_scan=a.full_scan,
-                          range_note=note)
+                          range_note=note, allow_absent=a.allow_absent)
     sys.stdout.write(text)
     return worst
 

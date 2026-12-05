@@ -1479,7 +1479,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2718,
+       2719,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1503,7 +1503,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2740,
+       2741,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1522,7 +1522,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       354,
+       355,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],
