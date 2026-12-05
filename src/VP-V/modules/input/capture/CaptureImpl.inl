@@ -543,6 +543,9 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 {
 	if (pipelineSlots.OriginalPathway())
 		return false;
+	// After a failure this session the payloads still in flight go straight to the CPU fallback.
+	if (rgbGpuFailed.load(std::memory_order_acquire))
+		return false;
 	const Vpv::Capture::PayloadExtension* const raw = Vpv::Capture::RawOf(payload);
 	if (!raw || !d3d11)
 		return false;
@@ -595,6 +598,46 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 		{
 			EngageFallback(id, reason);
 		});
+}
+
+// Raw packed RGB (r210 / R10b / R10l / R12B / R12L) converted by Bill's formatter into rgbCpuPixels (P010), as the
+// session's CPU route does. Render thread. The formatter is created lazily and told the state when it changes.
+bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state)
+{
+	if (pipelineSlots.OriginalPathway())
+		return false;
+	const Vpv::Capture::PayloadExtension* const raw = Vpv::Capture::RawOf(payload);
+	if (!raw || !raw->rawFrame || GpuRgbUnpack::Is8Bit(raw->rawEncoding) || !GpuRgbUnpack::Supports(raw->rawEncoding))
+		return false;
+	try
+	{
+		const int frameWidth = state.displayMode ? static_cast<int>(state.displayMode->FrameWidth()) : 0;
+		const int frameHeight = state.displayMode ? static_cast<int>(state.displayMode->FrameHeight()) : 0;
+		const std::string signature = std::to_string(static_cast<int>(raw->rawEncoding)) + "|" + std::to_string(frameWidth) + "x" +
+			std::to_string(frameHeight) + "|" + std::to_string(static_cast<int>(state.colorspace)) + "|" +
+			std::to_string(state.BytesPerRow());
+		if (!rgbCpuFormatter)
+			rgbCpuFormatter = std::make_unique<CDeckLinkRGBToP010VideoFrameFormatter>();
+		if (signature != rgbCpuFormatterSignature)
+		{
+			rgbCpuFormatterSignature.clear();
+			VideoStateComPtr formatterState = new VideoState(state);
+			formatterState->videoFrameEncoding = raw->rawEncoding;
+			rgbCpuFormatter->OnVideoState(formatterState);
+			rgbCpuFormatterSignature = signature;
+		}
+		rgbCpuPixels.resize(static_cast<size_t>(rgbCpuFormatter->GetOutFrameSize()));
+		if (!rgbCpuFormatter->FormatVideoFrame(*raw->rawFrame, rgbCpuPixels.data()))
+			return false;
+		drawRgbCpuContract = rgbCpuFormatter->GetOutputContract();
+		return true;
+	}
+	catch (const std::exception& e)
+	{
+		rgbCpuFormatterSignature.clear();
+		DebugLog::Log("VP-V native RGB CPU fallback failed: %s", e.what());
+		return false;
+	}
 }
 
 bool VpvHostAccess::ImplState::UnpackDolbyVisionOnCpu(
