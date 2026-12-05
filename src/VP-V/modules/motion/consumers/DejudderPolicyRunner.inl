@@ -239,6 +239,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 			|| vectorInput.wants[static_cast<int>(C::HiccupRepair)];
 		vectorInput.wants[static_cast<int>(C::EntranceSegment)] = vectorInput.wants[static_cast<int>(C::EntranceSegment)] && statefulEntrance && synthesisConsumer;
 	}
+	// CFA-2 (owner 2026-12-05, OD:1176): the engine starts only for its users. The de-judder / hiccup synthesis demand is the
+	// standing warm demand ProducerPlan keeps the producer for (previous-frame reason, like every want here); with it, or with a
+	// starter (VectorDemand::Starts), the reuse-only consumers are served; otherwise they take their non-motion path.
+	vectorInput.synthesisRunsProducer = VectorDemand::SynthesisRunsProducer(dejudder != nullptr,
+		dejudder && (dejudderReason == DejudderPolicy::Reason::Active || dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
+			dejudderReason == DejudderPolicy::Reason::NextFrameDiffers),
+		dejudder && DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring),
+		vectorInput.wants[static_cast<int>(VectorDemand::Consumer::HiccupRepair)], vpvSettings.opticalFlow,
+		vpvSettings.motionAheadFrames, lowLatencyQueueActive.load(std::memory_order_acquire));
 	// The governor's release is a state of this frame: a held matcher is not released (the keeper's latch alone would stay set).
 	vectorEngine.NoteVramRelease(vectorEstimate.motionEngineIdle.Pressured() && !dejudder);
 	vectorEngine.UpdateVectorEngine(vectorInput, vectorFacts, vectorHost);

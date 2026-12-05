@@ -264,13 +264,14 @@ namespace Vpv
 			f.keepFrames = kEdgeMapCpuKeepFrames;
 			f.frameScoped = false;
 			f.renderThreadOnly = true;
-			f.fill = [lookup](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+			f.fill = [lookup](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) -> bool {
 				const std::shared_ptr<EdgeMapCpuReadback> rb = lookup ? lookup(req.host) : std::shared_ptr<EdgeMapCpuReadback>();
 				if (!rb)
 				{
 					out.declineReason = "edge_map CPU: no readback state for host";
 					return false;
 				}
+				rb->SetEpoch(memo.Epoch());   // LN-4: the lane's epoch source (SkeletonMemo::Epoch)
 				return rb->PollAndTake(req.seq, out.bytes, out.pending, out.declineReason);
 			};
 			return f;
@@ -391,6 +392,7 @@ namespace Vpv
 										ax1 = (std::max)(ax0, (std::min)(int(luma.width), static_cast<int>(std::ceil(c.image->crop.x1))));
 										ay1 = (std::max)(ay0, (std::min)(int(luma.height), static_cast<int>(std::ceil(c.image->crop.y1))));
 									}
+									rb->SetEpoch(fm.memo->Epoch());   // LN-4
 									rb->ScheduleBlockSumsWithHostGpu(seq, static_cast<pl_tex>(res.gpu.resource), ax0, ay0, ax1, ay1);
 								}
 							}

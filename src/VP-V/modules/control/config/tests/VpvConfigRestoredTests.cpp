@@ -770,8 +770,12 @@ namespace
 
 	void testIntentRemainderGroup()
 	{
-		// Intent remainder (2026-10-17): motion intent (five exclusive policies), ambient adaptation, black protection and
-		// the display mapping readout; sub-settings greyed while off; tooltips name their key; untouched keys not written.
+		// Intent remainder (2026-10-17): motion intent (five exclusive policies), black protection and the display mapping
+		// readout; sub-settings greyed while off; tooltips name their key; untouched keys not written.
+		// CF-C AMBIENT re-alignment: ambient_adapt is retired (owner 2026-11-12, 2026-12-05 10:18). Its control, its "off by
+		// default" / "on" checks, its saved line, and the greying of the [ambient] values by the ambient_adapt switch (and the
+		// ambient_adapt_strength row) were the retired key's and are removed. The kept [ambient] values (reflect, max black,
+		// taus) still carry tooltips naming their keys, save when edited, stay unwritten when untouched, and show per profile.
 		QTemporaryDir dir;
 		const QString path = writeSplit(dir, "[vprenderer]\nquality: high\n# preserve me\n[vprenderer.Sports]\n"
 			"intent_motion_policy: ease_slow\nambient_tau_up_s: 20\n");
@@ -785,11 +789,9 @@ namespace
 				(std::string("tooltip missing or without its key: ") + key).c_str());
 		};
 		auto* motion = keyControl<QComboBox>(dlg, QStringLiteral("intent_motion"));
-		auto* ambient = keyControl<QComboBox>(dlg, QStringLiteral("ambient_adapt"));
 		auto* black = requireControl<QCheckBox>(dlg, QStringLiteral("config.vprenderer.intent_black.check"));
 		auto* display = requireControl<QCheckBox>(dlg, QStringLiteral("config.vprenderer.intent_display.check"));
 		tip(motion, "intent_motion");
-		tip(ambient, "ambient_adapt");
 		tip(black, "intent_black");
 		tip(display, "intent_display");
 		require(black->toolTip().contains(QStringLiteral("code 0")) && black->toolTip().contains(QStringLiteral("BTB")),
@@ -806,8 +808,8 @@ namespace
 			radios[2]->text().startsWith(QStringLiteral("Keep fast pans, ease on slow deliberate shots")) &&
 			radios[3]->text().startsWith(QStringLiteral("Visibility-weighted")) && radios[4]->text().startsWith(QStringLiteral("Metadata only")),
 			"policy button labels are wrong");
-		const char* numbers[] = { "intent_motion_min", "intent_motion_min_shot_s", "ambient_adapt_strength",
-			"ambient_screen_reflect", "ambient_max_black_nits", "ambient_tau_up_s", "ambient_tau_down_s" };
+		const char* numbers[] = { "intent_motion_min", "intent_motion_min_shot_s" };
+		const char* ambientValues[] = { "ambient_screen_reflect", "ambient_max_black_nits", "ambient_tau_up_s", "ambient_tau_down_s" };
 		auto* radioBox = requireControl<QWidget>(dlg, QStringLiteral("config.vprenderer.intent_motion_policy.buttons"));
 		auto* blackBox = requireControl<QWidget>(dlg, QStringLiteral("config.vprenderer.intent_black.buttons"));
 		auto* reportRadio = requireControl<QRadioButton>(dlg, QStringLiteral("config.vprenderer.intent_black.report"));
@@ -817,17 +819,17 @@ namespace
 		auto* blackCombo = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.intent_black"));
 		selectProfileRow(dlg, 0);
 		require(!black->isChecked() && !display->isChecked(), "black protection or the display readout is not off by default");
-		require(motion->currentText().contains(QStringLiteral("off"), Qt::CaseInsensitive) &&
-			ambient->currentText().contains(QStringLiteral("off"), Qt::CaseInsensitive), "motion intent or ambient is not off by default");
+		require(motion->currentText().contains(QStringLiteral("off"), Qt::CaseInsensitive), "motion intent is not off by default");
 		for (const char* key : numbers)
 		{
 			auto* edit = requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
 			tip(edit, key);
 			require(!edit->isEnabled(), (std::string("not greyed while off: ") + key).c_str());
 		}
+		for (const char* key : ambientValues)
+			tip(requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key)), key);
 		require(!radioBox->isEnabled() && !blackBox->isEnabled(), "the policy / black choice is not greyed while off");
 		pickOffered(motion, QStringLiteral("on"));
-		pickOffered(ambient, QStringLiteral("on"));
 		black->click();
 		display->click();
 		QCoreApplication::processEvents();
@@ -852,7 +854,7 @@ namespace
 		saveVpv(dlg);
 		QByteArray saved = readText(vpv);
 		for (const char* line : { "intent_motion: on", "intent_motion_policy: visibility", "intent_motion_min: 0.4",
-				"ambient_adapt: on", "ambient_tau_down_s: 120", "intent_black: led_protect", "intent_display: report" })
+				"ambient_tau_down_s: 120", "intent_black: led_protect", "intent_display: report" })
 			require(saved.contains(line), (QByteArray("not saved: ") + line + " | " + QByteArray(saved.left(600)).replace('\n', ' ')).constData());
 		require(readBytes(path) == hostBefore, "the VP-V save changed VideoProcessor.cfg (the preserved comment lives there)");
 		require(readText(path).contains("# preserve me"), "the comment was not preserved");

@@ -37,6 +37,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\renderer\VpvRenderer.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegmentsMerge.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegments.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\geometry\NlsRetryHooks.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\EntranceSegment.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\scaling\rebase\RebaseOwnerFills.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\SegmentRunner.cpp">

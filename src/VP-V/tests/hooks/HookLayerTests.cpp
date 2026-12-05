@@ -82,6 +82,17 @@ namespace HookLayerTest
 		int g_observerCalls = 0;
 		std::string g_observerText;
 		void __cdecl LogSeen(int, const char* text) { ++g_observerCalls; g_observerText = text; }
+		int g_sinkCalls = 0;
+		std::string g_sinkText;
+		void __cdecl SinkSeen(const char* text) { ++g_sinkCalls; g_sinkText = text; }
+
+		struct SinkScope
+		{
+			SinkScope() { DebugLog::SetExternalSink(&SinkSeen); }
+			~SinkScope() { DebugLog::SetExternalSink(nullptr); }
+			SinkScope(const SinkScope&) = delete;
+			SinkScope& operator=(const SinkScope&) = delete;
+		};
 
 		struct Scope
 		{
@@ -354,6 +365,40 @@ namespace HookLayerTest
 			Vpv::CrashLogObserver::Set(nullptr);
 			DebugLog::Log("hook layer %d", 3);
 			Assert::AreEqual(1, g_observerCalls);
+		}
+
+		// P-BILL-3 C5 (red): Bill's sink gate comes back verbatim behind `if (!observer)`; the pair must equal the old
+		// combined gate. With a sink, Bill's path forwards each line once, observer or not; an installed observer sees
+		// each line once too, also without a sink (file logging is off in this test DLL); with neither, nothing is
+		// called. Control: the sink-only step is Bill's own behaviour.
+		TEST_METHOD(LogSinkAndObserverEachGetTheLineOnce)
+		{
+			Scope s;
+			g_observerCalls = 0;
+			g_observerText.clear();
+			g_sinkCalls = 0;
+			g_sinkText.clear();
+			{
+				SinkScope sink;
+				DebugLog::Log("hook layer sink %d", 1);
+				Assert::AreEqual(1, g_sinkCalls, L"control: Bill's sink gets the line");
+				Assert::AreEqual(std::string("hook layer sink 1"), g_sinkText);
+				Assert::AreEqual(0, g_observerCalls, L"no observer installed");
+				Vpv::CrashLogObserver::Set(&LogSeen);
+				DebugLog::Log("hook layer sink %d", 2);
+				Assert::AreEqual(2, g_sinkCalls, L"sink and observer: the sink still gets the line once");
+				Assert::AreEqual(1, g_observerCalls, L"sink and observer: the observer gets it once");
+				Assert::AreEqual(std::string("hook layer sink 2"), g_sinkText);
+				Assert::AreEqual(std::string("hook layer sink 2"), g_observerText);
+			}
+			DebugLog::Log("hook layer sink %d", 3);
+			Assert::AreEqual(2, g_sinkCalls, L"the sink is gone");
+			Assert::AreEqual(2, g_observerCalls, L"observer alone: the line is still formatted for it");
+			Assert::AreEqual(std::string("hook layer sink 3"), g_observerText);
+			Vpv::CrashLogObserver::Set(nullptr);
+			DebugLog::Log("hook layer sink %d", 4);
+			Assert::AreEqual(2, g_sinkCalls, L"neither: Bill's early return");
+			Assert::AreEqual(2, g_observerCalls, L"neither: no observer call");
 		}
 	};
 }

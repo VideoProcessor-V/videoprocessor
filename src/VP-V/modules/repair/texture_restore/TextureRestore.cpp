@@ -524,7 +524,7 @@ if (t.x < ts.x && t.y < ts.y) {
         vec4 cur = vec4(sN.x, T1, T2, F);
         vec4 r = restart ? cur : max(cur, old);
         imageStore(ref_out, t, r);
-        float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, cap);
+        float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, min(cap, 1.0 + GRAIN_GAIN_BOUND));
         float gT1 = clamp(sqrt((r.y + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, cap);
         float gT2 = clamp(sqrt((r.z + ft) / (T2 + TEX_MARGIN * sN.y + ft)), 1.0, cap);
         float w = smoothstep(FOCUS_LO, FOCUS_HI, F) * smoothstep(FOCUS_LO, FOCUS_HI, r.w) *
@@ -1010,7 +1010,8 @@ if (p.x < sz.x && p.y < sz.y) {
 						"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
 						"\n#define WHITE_SUM " + Num(whiteSum) + "\n#define WHITE_W2 " + Num(whiteW2) +
 						"\n#define WHITE_R21 " + Num(whiteR21) + "\n#define RHO_W " + Num(rhoW) + "\n#define CAL2_RATIO " + Num(cal2Ratio) +
-						"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
+						"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) +
+						"\n#define GRAIN_GAIN_BOUND " + Num(kGrainGainBound) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 						"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 						"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
 						"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;

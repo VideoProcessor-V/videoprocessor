@@ -46,7 +46,7 @@ namespace VpMotion
 	{
 		uint64_t from = 0, to = 0;
 		uint64_t generation = 0;       // the continuity generation the pair was computed (and accepted) under
-		uint64_t epoch = 0;            // the motion-validity epoch at publish (0 = unknown / not set by the slot)
+		uint64_t epoch = 0;            // MOA-4: the motion-validity epoch at COMPUTE START (0 = unknown: the engine's wrapper then fills the publish epoch)
 		bool globalUsable = false;     // whole-frame motion of the pair usable (a FACT, never a publish gate)
 		bool hasComputeStamp = false;  // B6 M-2 / HIGH-3: compute-start Indicator stamp captured before pair estimation
 		VpIndicator::Stamp computeStamp{};
@@ -73,19 +73,22 @@ namespace VpMotion
 		// False when the generation moved on while the pair was computed (a discontinuity): nothing is stored.
 		// On success the observer (if any) runs AFTER store_.Put, OUTSIDE the store's mutex, under observerMutex_.
 		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow, bool hasComputeStamp = false,
-			const VpIndicator::Stamp& computeStamp = VpIndicator::Stamp()) {
+			const VpIndicator::Stamp& computeStamp = VpIndicator::Stamp(), uint64_t computeEpoch = 0) {
 			MotionAhead::FlowPtr k = flow;
-			if (!store_.Put(from, to, computedGeneration, std::move(flow))) return false;
+			if (!store_.Put(from, to, computedGeneration, std::move(flow), Store::Source::Engine, computeEpoch))
+				return false;
 			std::lock_guard<std::mutex> c(observerMutex_);
 			if (observer_) {
 				P2Published i;
 				i.from = from;
 				i.to = to;
 				i.generation = computedGeneration;
+				i.epoch = computeEpoch;
 				i.hasComputeStamp = hasComputeStamp;
 				i.computeStamp = computeStamp;
 				observer_(i, k);
-			} return true;
+			}
+			return true;
 		}
 		// ONE observer; an empty function clears it and never returns while a call is in flight.
 		void SetObserver(Observer observer) {
@@ -112,16 +115,34 @@ namespace VpMotion
 			generation = entry.generation;
 			return entry.payload;
 		}
+		// MOA-4: the same hit, with the generation and the motion-validity epoch the pair was computed in (0 when unknown).
+		MotionAhead::FlowPtr Find(uint64_t from, uint64_t to, uint64_t& generation, uint64_t& computeEpoch)
+		{
+			Store::Entry entry;
+			generation = computeEpoch = 0;
+			if (!store_.Get(from, to, entry))
+				return nullptr;
+			generation = entry.generation;
+			computeEpoch = entry.epoch;
+			return entry.payload;
+		}
 		// The pair that ends at `to` (newest `from`, current generation): its `from` and generation come back; null on a miss.
 		MotionAhead::FlowPtr FindTo(uint64_t to, uint64_t& from, uint64_t& generation)
 		{
+			uint64_t computeEpoch = 0;
+			return FindTo(to, from, generation, computeEpoch);
+		}
+		// MOA-4: the same, with the epoch the pair was computed in (0 when unknown).
+		MotionAhead::FlowPtr FindTo(uint64_t to, uint64_t& from, uint64_t& generation, uint64_t& computeEpoch)
+		{
 			Store::Entry entry;
 			from = 0;
-			generation = 0;
+			generation = computeEpoch = 0;
 			if (!store_.GetTo(to, entry))
 				return nullptr;
 			from = entry.from;
 			generation = entry.generation;
+			computeEpoch = entry.epoch;
 			return entry.payload;
 		}
 		bool Has(uint64_t from, uint64_t to) const { return store_.Has(from, to); }
@@ -195,11 +216,22 @@ namespace VpMotion
 			generation = 0;
 			return slot_ ? slot_->Find(from, to, generation) : nullptr;
 		}
+		MotionAhead::FlowPtr Find(uint64_t from, uint64_t to, uint64_t& generation, uint64_t& computeEpoch) const
+		{
+			generation = computeEpoch = 0;
+			return slot_ ? slot_->Find(from, to, generation, computeEpoch) : nullptr;
+		}
 		MotionAhead::FlowPtr FindTo(uint64_t to, uint64_t& from, uint64_t& generation) const
 		{
 			from = 0;
 			generation = 0;
 			return slot_ ? slot_->FindTo(to, from, generation) : nullptr;
+		}
+		MotionAhead::FlowPtr FindTo(uint64_t to, uint64_t& from, uint64_t& generation, uint64_t& computeEpoch) const
+		{
+			from = 0;
+			generation = computeEpoch = 0;
+			return slot_ ? slot_->FindTo(to, from, generation, computeEpoch) : nullptr;
 		}
 		// The slot's current continuity generation (0 when unbound): the decline text of the P2 CPU form names it.
 		uint64_t Generation() const { return slot_ ? slot_->Generation() : 0; }
