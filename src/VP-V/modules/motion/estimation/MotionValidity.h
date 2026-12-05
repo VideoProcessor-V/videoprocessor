@@ -64,6 +64,7 @@ namespace MotionValidity
 		Seek,                // a seek or skip in the source
 		MotionSourceChange,  // optical-flow engine <-> matcher, the producer started / stopped
 		SettingsChange,      // a motion setting that changes what the vectors mean
+		None,                // no invalidation yet (the initial LastCause; not counted, no epoch move)
 	};
 	constexpr size_t kCauseCount = 11;
 
@@ -89,6 +90,7 @@ namespace MotionValidity
 		case Cause::Seek: return "seek";
 		case Cause::MotionSourceChange: return "motion_source_change";
 		case Cause::SettingsChange: return "settings_change";
+		case Cause::None: return "none";
 		}
 		return "unknown";
 	}
@@ -109,6 +111,7 @@ namespace MotionValidity
 		case Cause::Seek: return "seek or skip";
 		case Cause::MotionSourceChange: return "motion source changed";
 		case Cause::SettingsChange: return "motion settings changed";
+		case Cause::None: return "no discontinuity yet";
 		}
 		return "unknown cause";
 	}
@@ -522,6 +525,13 @@ namespace MotionValidity
 			return total;
 		}
 		Cause LastCause() const noexcept { return static_cast<Cause>(lastCause.load(std::memory_order_acquire)); }
+		// MOA-3: true when the last cause is a Gap and no other cause has moved the epoch since `epochAtFrom` (a Gap is the one
+		// cause a gap-fill pair bridges). False on a fresh state (last cause None), for epochAtFrom == 0 (no frame's epoch known),
+		// and after any other cause moved the epoch.
+		bool OnlyGapMovedSince(uint64_t epochAtFrom) const noexcept
+		{
+			return epochAtFrom != 0 && LastCause() == Cause::Gap && lastNonGapEpoch.load(std::memory_order_acquire) <= epochAtFrom;
+		}
 		// Repeats seen by NoteKept (excluded from pairs; not invalidations).
 		uint64_t Repeats() const noexcept { return repeats.load(std::memory_order_relaxed); }
 
@@ -595,6 +605,12 @@ namespace MotionValidity
 		}
 		// The epoch the last kept frame was taken in (its "epochAtFrom" for the pair
 		// starting there; 0 = none).
+		// MOA-3: the epoch of the frame before the most recent Break (0 = none): the gap pair's epochAtFrom.
+		uint64_t EpochBeforeLastBreak() const
+		{
+			std::lock_guard<std::mutex> lock(keptMutex);
+			return breakFromEpoch;
+		}
 		uint64_t EpochOfLastKept() const
 		{
 			std::lock_guard<std::mutex> lock(keptMutex);
@@ -630,11 +646,16 @@ namespace MotionValidity
 			if (ReleasesResources(cause))
 				releasePending.store(true, std::memory_order_relaxed);
 			counts[i].fetch_add(1, std::memory_order_relaxed);
-			return epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+			const uint64_t moved = epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+			if (cause != Cause::Gap)
+				lastNonGapEpoch.store(moved, std::memory_order_release);
+			return moved;
 		}
 
 		void StartRunLocked(uint64_t sequence, uint64_t inEpoch)
 		{
+			if (lastKept != 0)
+				breakFromEpoch = keptEpoch;   // MOA-3: the epoch the frame before the break was kept in (a gap pair's `from`)
 			previousKept = 0;
 			lastKept = sequence;
 			keptEpoch = inEpoch;
@@ -669,7 +690,8 @@ namespace MotionValidity
 			return ChangeAfter(indicator, indicator.LastSealed());
 		}
 		std::atomic<uint64_t> epoch{ kInitialEpoch };
-		std::atomic<int> lastCause{ static_cast<int>(Cause::Gap) };
+		std::atomic<int> lastCause{ static_cast<int>(Cause::None) };   // MOA-3: a fresh state's last cause is not Gap
+		std::atomic<uint64_t> lastNonGapEpoch{ 0 };   // MOA-3: the epoch after the most recent non-Gap move (0 = none)
 		std::atomic<bool> releasePending{ false };
 		std::array<std::atomic<uint64_t>, kCauseCount> counts{};
 		std::atomic<uint64_t> repeats{ 0 };
@@ -685,7 +707,7 @@ namespace MotionValidity
 		std::atomic<const void*> host_{ nullptr };                 // K#9: renderer key for ConfirmedCutHostReader()
 
 		mutable std::mutex keptMutex;
-		uint64_t lastKept = 0, previousKept = 0, keptEpoch = 0;
+		uint64_t lastKept = 0, previousKept = 0, keptEpoch = 0, breakFromEpoch = 0;
 	};
 
 	// The consumer gate: a consumer that keeps vector-derived state (a mask for
@@ -755,14 +777,28 @@ namespace MotionValidity
 		bool onDemandAllowed = false;
 	};
 
+	// MOA-3 (+N-15): a gap-fill pair may be asked on demand only when the Indicator does not refuse the span across the loss, no
+	// frame in (from, to] is a confirmed cut, and only a Gap moved the epoch since `from` (the same three tests as
+	// VectorEngine::P2RecordEndingAt). A fresh state (no epoch known, last cause None) is refused.
+	inline bool GapPairAllowed(const State& validity, uint64_t from, uint64_t to, uint64_t epochAtFrom)
+	{
+		if (to <= from + 1 || validity.SpanStatus(from, to, true) == State::SpanState::Invalid || !validity.OnlyGapMovedSince(epochAtFrom))
+			return false;
+		for (uint64_t seq = from + 1u; seq <= to; ++seq)
+			if (validity.IsConfirmedCut(seq))
+			{
+				validity.NoteConfirmedCutRefusal();
+				return false;
+			}
+		return true;
+	}
+
 	inline EstimatePairGate EvaluateEstimatePairGate(const State& validity,
 		uint64_t from, uint64_t to, uint64_t epochAtFrom, uint64_t epochAtTo)
 	{
 		EstimatePairGate gate;
 		gate.pairServes = validity.PairServes(from, to, epochAtFrom, epochAtTo);
-		gate.onDemandAllowed = to > from + 1
-			? validity.LastCause() == Cause::Gap
-			: gate.pairServes;
+		gate.onDemandAllowed = to > from + 1 ? GapPairAllowed(validity, from, to, epochAtFrom) : gate.pairServes;
 		return gate;
 	}
 }

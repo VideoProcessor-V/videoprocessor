@@ -325,7 +325,9 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		// GF-P4 MUST-11: asked ONCE per estimate (PairValidAt counts confirmed-cut refusals and ConfirmedCutAt unjudged pairs),
 		// and the on-demand gate below reuses the answer (via EvaluateEstimatePairGate, one consistent verdict per pair).
 		const MotionValidity::EstimatePairGate pairGate = MotionValidity::EvaluateEstimatePairGate(
-			motionValidity, aSequence, bSequence, motionValidity.EpochOfLastKept(), motionValidity.Epoch());   // W1-C2a A1 / S2
+			motionValidity, aSequence, bSequence,
+			bSequence > aSequence + 1 ? motionValidity.EpochBeforeLastBreak() : motionValidity.EpochOfLastKept(),   // MOA-3: a gap pair starts before the break
+			motionValidity.Epoch());   // W1-C2a A1 / S2
 		MotionAhead::FlowPtr flow = pairGate.pairServes
 			? vectorEngine.FindCurrent(aSequence, bSequence) : nullptr;   // SK-MV: P2 read through the view; C2a-F 2: current stream generation only
 		if (flow) ++vectorEngine.motionAheadHits;
