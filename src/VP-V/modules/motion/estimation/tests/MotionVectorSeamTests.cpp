@@ -1,0 +1,462 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// LS-MO-VEC (LOW sweep, input + motion; spec p3-audit\ls-mo-vec-spec.md): the red tests whose production seam does not exist on the
+// base (e25669215). They are kept in this one file so the seams they pin are in one place:
+//   item 3 (MOA-9)  VpMotion::ProducerPlan::LifecycleInput::vectorDemandEnabled (bool, default true = today's decision)
+//   item 4 (MOA-6)  MotionAhead::Producer::Submit(sequence, generation, luma, breakBefore, int framesAhead): the frame's own index in
+//                   the queue ahead of the frame on screen (0 = on screen now); the 4-argument form keeps today's lead rule
+//   item 6 (MOA-8)  MotionAhead::LeadCapRunFrames(double periodMs), VpMotion::VectorEngine::GlobalPairRunFrames(double periodMs) and
+//                   VpMotion::VectorEngine::ProducerSkipRunFrames(double periodMs): the sustain thresholds from the measured period
+//   item 5 (MOA-7)  NvOpticalFlow::Engine::Registrations() const and NvOpticalFlow::HintedEngine::Registrations() const (the spec
+//                   names Engine's; the hinted engine's is the same seam on the second file the spec names)
+// Each test names the old behaviour that fails it and carries its negative control. On the base the file does not compile (the
+// seams are missing); that is the first failure, the behavioural one is written next to each test.
+#include "pch.h"
+#include "CppUnitTest.h"
+
+#include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
+#include <VP-V/modules/motion/estimation/ProducerPlan.h>
+#include <VP-V/modules/motion/estimation/VectorDemand.h>
+#include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace VideoProcessorTest
+{
+	namespace
+	{
+		// LS-MO-VEC 3 (MOA-9): the de-judder decision facts with the adaptive grain map's estimate want and the matcher held (the
+		// de-judder "present"), 24p film on a 60 Hz display, the next frame queued and matching. `engineOn` is the vector_demand switch;
+		// the vector-demand decision is the production DecideForHost for the grain map's want with no optical-flow pairs expected
+		// (the matcher estimate then serves a source-field consumer), so with the switch ON the decision reaches the estimate.
+		DejudderDecisionLegacy::Facts GrainMapFacts(bool engineOn)
+		{
+			DejudderDecisionLegacy::Facts f;
+			f.activeSettings.vectorDemand = engineOn;
+			f.activeSettings.interpolationFillGaps = false;   // ApplyEngineOff forces it off with the engine; kept equal in both arms
+			f.adaptiveGrainMapWanted = true;
+			f.dejudder = true;
+			f.sourceHz = 23.976;
+			f.measuredDisplayHz = 60.0;
+			f.haveNext = true;
+			f.nextMatches = true;
+			VectorDemand::Input in;
+			in.enabled = engineOn;
+			in.slotsRun = true;
+			in.pairsExpected = false;
+			in.wants[static_cast<int>(VectorDemand::Consumer::GrainMap)] = true;
+			f.vectorDemand = VectorDemand::DecideForHost(in);
+			return f;
+		}
+
+		// LS-MO-VEC 4 (MOA-6): a producer on the CPU test engine whose FIRST job blocks until released (whatever frame it is: a front
+		// frame already due may be skipped before any job runs), recording which frames ran their job (a late frame never does).
+		struct BlockingProducerRig
+		{
+			std::mutex m;
+			std::condition_variable cv;
+			bool blocking = false;
+			bool release = false;
+			bool firstTaken = false;
+			std::set<uint64_t> ran;
+			MotionAhead::Producer producer;
+
+			bool Start()
+			{
+				auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+				seam->job = [this](uint64_t seq, uint64_t) {
+					std::unique_lock<std::mutex> lock(m);
+					ran.insert(seq);
+					if (!firstTaken)
+					{
+						firstTaken = true;
+						blocking = true;
+						cv.notify_all();
+						cv.wait_for(lock, std::chrono::seconds(10), [this] { return release; });
+					}
+					return true;
+				};
+				return producer.StartForTest(seam);
+			}
+			bool WaitBlocking()
+			{
+				std::unique_lock<std::mutex> lock(m);
+				return cv.wait_for(lock, std::chrono::seconds(5), [this] { return blocking; });
+			}
+			void Release()
+			{
+				{
+					std::lock_guard<std::mutex> lock(m);
+					release = true;
+				}
+				cv.notify_all();
+			}
+			bool Ran(uint64_t seq)
+			{
+				std::lock_guard<std::mutex> lock(m);
+				return ran.count(seq) != 0;
+			}
+			bool WaitFrames(unsigned long long frames)
+			{
+				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (producer.GetStats().frames < frames && std::chrono::steady_clock::now() < until)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				return producer.GetStats().frames >= frames;
+			}
+			~BlockingProducerRig()
+			{
+				Release();   // never leave the worker parked on the gate (the producer joins it)
+				producer.Stop();
+			}
+		};
+
+		// LS-MO-VEC 6 (MOA-8): the sustain threshold must hold the SAME TIME at every rate. Bar (derived, not fitted): the threshold is
+		// a whole number of frames, so the best any rate can do is the reference time rounded to its own frame grid, an error of at most
+		// one period P at that rate (nearest rounding gives <= P / 2, ceiling < P; any monotone rounding stays within P). Hence
+		// |frames(P) * P - reference seconds| <= P, and at least one frame.
+		void AssertSameSeconds(unsigned (*framesFor)(double), unsigned referenceFrames, const wchar_t* what)
+		{
+			const double referencePeriodMs = 1000.0 / 60.0;   // the spec's reference rate (no design rate is stated: 115 register, comments)
+			const double referenceMs = referenceFrames * referencePeriodMs;
+			Assert::AreEqual(referenceFrames, framesFor(referencePeriodMs),
+				(std::wstring(what) + L": exactly today's count at the 60 Hz reference").c_str());
+			for (const double hz : { 23.976, 24.0, 25.0, 29.97, 50.0, 59.94, 60.0, 120.0 })
+			{
+				const double periodMs = 1000.0 / hz;
+				const unsigned frames = framesFor(periodMs);
+				const double heldMs = frames * periodMs;
+				const std::wstring msg = std::wstring(what) + L": the same seconds within one frame at " + std::to_wstring(hz) +
+					L" Hz (" + std::to_wstring(frames) + L" frames = " + std::to_wstring(heldMs) + L" ms vs " +
+					std::to_wstring(referenceMs) + L" ms)";
+				Assert::IsTrue(frames >= 1u, msg.c_str());
+				Assert::IsTrue(std::fabs(heldMs - referenceMs) <= periodMs, msg.c_str());
+			}
+		}
+
+		unsigned LeadCapRun(double periodMs) { return MotionAhead::LeadCapRunFrames(periodMs); }
+		unsigned GlobalPairRun(double periodMs) { return VpMotion::VectorEngine::GlobalPairRunFrames(periodMs); }
+		unsigned ProducerSkipRun(double periodMs) { return VpMotion::VectorEngine::ProducerSkipRunFrames(periodMs); }
+	}
+
+	TEST_CLASS(MotionVectorSeamTests)
+	{
+	public:
+		// LS-MO-VEC 3 (MOA-9 + S02 N-22): vector_demand OFF means no producer and no estimate, even with the de-judder's matcher present
+		// (ProducerPlan's dejudderPresent), with an on-demand want and with the adaptive grain map's estimate want.
+		// Old behaviour that fails it: Lifecycle wants a producer whenever dejudderPresent && optical flow && motion_ahead_frames > 0
+		// outside low latency (ProducerPlan.h), so a held matcher keeps (or starts) the producer device with the engine OFF; and the
+		// switch is not an input of the plan at all (the seam is missing).
+		// Negative control: the same inputs with the switch ON (the default) are today's decision: wanted, Start or kept running.
+		// Estimate leg: the production RunDejudderDecision (DejudderDecisionRunner) with the grain map's want and the matcher held never
+		// reaches the estimate (PairCheck / analysis estimate) with the switch OFF; with it ON the same facts do (the rig can reach it).
+		// The estimate leg already holds on the base (the OFF decision has estimate = false); it pins that the grain map's want cannot
+		// open the estimate with the engine off, the half of MOA-9 the audit left unconfirmed.
+		TEST_METHOD(VectorDemandOffMeansNoProducerAndNoEstimateWithTheDejudderPresent)
+		{
+			using namespace VpMotion::ProducerPlan;
+			for (const bool exists : { false, true })
+				for (const bool onDemand : { false, true })
+				{
+					LifecycleInput l;
+					l.opticalFlow = true;
+					l.motionAheadFrames = 4;
+					l.dejudderPresent = true;
+					l.gpuAvailable = true;
+					l.producerExists = exists;
+					l.producerRunning = exists;
+					l.onDemandWanted = onDemand;
+					l.queueAheadCapacity = 4;
+					l.vectorProducer = false;   // DecideForHost with the switch off: producer false
+					Assert::IsTrue(l.vectorDemandEnabled, L"the default is today's decision (switch on)");
+					const LifecycleOutput on = Lifecycle(l);
+					Assert::IsTrue(on.wanted, L"control: switch ON, de-judder present: today's decision wants the producer");
+					Assert::IsTrue(on.action == (exists ? Action::None : Action::Start), L"control: started, or kept running");
+					l.vectorDemandEnabled = false;
+					const LifecycleOutput off = Lifecycle(l);
+					Assert::IsFalse(off.wanted, L"MOA-9: vector_demand off wants no producer, the matcher held or not");
+					Assert::IsTrue(off.action != Action::Start, L"MOA-9: nothing starts with the engine off");
+					if (exists)
+					{
+						Assert::IsTrue(off.action == Action::Stop, L"MOA-9: a running producer is stopped (no device kept with the engine off)");
+						Assert::IsFalse(off.keepBriefly, L"MOA-9: and not kept briefly (that is for a released de-judder)");
+					}
+					Assert::IsTrue(off.disengage, L"MOA-9: no look-ahead engagement survives");
+				}
+
+			const DejudderDecisionLegacy::Observed onRow = DejudderDecisionRunner::RunRow(GrainMapFacts(true));
+			Assert::IsTrue(onRow.outcome == DejudderDecisionLegacy::Outcome::PairCheck && onRow.analysisEstimate,
+				L"control: engine ON, the grain map's want reaches the estimate (PairCheck, analysis estimate)");
+			const DejudderDecisionLegacy::Observed offRow = DejudderDecisionRunner::RunRow(GrainMapFacts(false));
+			Assert::IsFalse(offRow.analysisEstimate, L"MOA-9: engine OFF, no analysis estimate for the grain map");
+			Assert::IsTrue(offRow.outcome != DejudderDecisionLegacy::Outcome::PairCheck,
+				L"MOA-9: engine OFF, the decision never reaches the estimate (no PairCheck)");
+		}
+
+		// LS-MO-VEC 4 (MOA-6): at engage the walk hands the producer the whole queue in one pass (frames 1..7, the frame on screen and
+		// six ahead at lead 6). Each job's deadline must come from ITS OWN place in the queue, so the front frames, whose display time
+		// passes while the first job runs, are skipped as late (counted `late`, no job run) instead of computed late.
+		// Old behaviour that fails it: every job's deadline is submit + lead x period (MotionAheadProducer.cpp Submit: DeadlineFor with
+		// the active lead), here submit + 300 ms for all seven, so with the worker held 200 ms nothing is late (late == 0).
+		// Bars (derived from the period, P = 50 ms, worker held H = 200 ms): a frame k places ahead of the screen is due k x P after
+		// the hand-off (or (k + 1) x P if the implementation counts the pair's second frame; or with a one-frame floor): frames due at
+		// <= 150 ms are past due when the worker comes back at 200 ms, which is at least two frames in every one of those conventions
+		// (k = 1, 2 or k = 2, 3); frames 6 and 7 are due at >= 250 ms, 50 ms after the release, and must still run (they are not
+		// late; the work left is trivial). The old deadline (300 ms) is 100 ms after the release: no frame late.
+		TEST_METHOD(AtEngageTheFrontFramesPastTheirDisplayAreSkippedAsLate)
+		{
+			BlockingProducerRig rig;
+			Assert::IsTrue(rig.Start());
+			const int lead = MotionAhead::kMaxLead;
+			Assert::AreEqual(6, lead, L"plausibility: the bars below are worked out for the lead of 6");
+			rig.producer.SetDepth(lead);
+			rig.producer.SetLead(lead);
+			const double periodMs = 50.0;
+			rig.producer.SetSourcePeriodMs(periodMs);
+			AnalysisLumaSource empty;
+			for (int k = 0; k <= lead; ++k)
+				rig.producer.Submit(static_cast<uint64_t>(k + 1), 1, empty, false, k);   // the engage pass: frame on screen + six ahead
+			Assert::IsTrue(rig.WaitBlocking(), L"the first job runs");
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			rig.Release();
+			Assert::IsTrue(rig.WaitFrames(static_cast<unsigned long long>(lead + 1)), L"every handed-over frame is processed");
+			const MotionAhead::Producer::Stats st = rig.producer.GetStats();
+			Assert::IsTrue(st.late >= 2ull, (L"MOA-6: the front frames past their display are skipped as late (late = " +
+				std::to_wstring(st.late) + L"; the old lead-from-submit deadline gives 0)").c_str());
+			Assert::IsTrue(rig.Ran(6) && rig.Ran(7), L"MOA-6: the frames still ahead of their display run (not late)");
+			rig.producer.Stop();
+		}
+
+		// LS-MO-VEC 4 (MOA-6) negative control: in the steady state each new frame enters the queue at the lead (framesAhead = lead), so
+		// its deadline is today's submit + lead x period, bit for bit: with the worker held 200 ms (P = 50 ms, lead 6: deadline 300 ms)
+		// nothing is late and every frame runs, exactly as the 4-argument (today's) form, run on a second rig with the same timing.
+		TEST_METHOD(SteadyStateDeadlinesAreTodaysLeadTimesThePeriod)
+		{
+			const int lead = MotionAhead::kMaxLead;
+			for (const bool withIndex : { true, false })
+			{
+				BlockingProducerRig rig;
+				Assert::IsTrue(rig.Start());
+				rig.producer.SetDepth(lead);
+				rig.producer.SetLead(lead);
+				rig.producer.SetSourcePeriodMs(50.0);
+				AnalysisLumaSource empty;
+				for (uint64_t s = 1; s <= 3; ++s)
+				{
+					if (withIndex)
+						rig.producer.Submit(s, 1, empty, false, lead);   // a steady-state frame enters at the lead
+					else
+						rig.producer.Submit(s, 1, empty);                // today's form
+				}
+				Assert::IsTrue(rig.WaitBlocking());
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				rig.Release();
+				Assert::IsTrue(rig.WaitFrames(3ull));
+				const MotionAhead::Producer::Stats st = rig.producer.GetStats();
+				Assert::AreEqual(0ull, st.late, withIndex ? L"steady state (framesAhead = lead): nothing late, as today" :
+					L"today's form: nothing late");
+				Assert::IsTrue(rig.Ran(1) && rig.Ran(2) && rig.Ran(3), L"every frame ran");
+				rig.producer.Stop();
+			}
+			// The deadline arithmetic itself is unchanged at the lead (bit-equal: the same function, the same inputs).
+			const auto t0 = std::chrono::steady_clock::now();
+			Assert::IsTrue(MotionAhead::DeadlineFor(t0, lead, 50.0) == t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+				std::chrono::duration<double, std::milli>(lead * 50.0)), L"submit + lead x period");
+		}
+
+		// LS-MO-VEC 6 (MOA-8): the three sustain thresholds are times, not frame counts: the look-ahead lead cap's run (kLeadCapRun 24),
+		// the global-pair miss run (NoteGlobalPair's kRun 24) and the producer's "stores nothing" run (48 submitted frames). No design
+		// rate is stated for them (comments, register 115), so the reference is 60 Hz (spec): 24/60 s and 48/60 s.
+		// Old behaviour that fails it: fixed counts (MotionAhead.h LeadCapTracker::kLeadCapRun, VectorEngine.cpp kRun and "+ 48"): at 24p
+		// 24 frames hold 1.0 s instead of 0.4 s, outside one frame (41.7 ms); and no function of the period exists (the seam).
+		// Negative control: exactly today's counts at the reference rate (24, 24, 48).
+		TEST_METHOD(SustainThresholdsHoldTheSameSecondsAtEveryRate)
+		{
+			AssertSameSeconds(&LeadCapRun, 24u, L"lead cap run");
+			AssertSameSeconds(&GlobalPairRun, 24u, L"global-pair miss run");
+			AssertSameSeconds(&ProducerSkipRun, 48u, L"producer no-pair run");
+			Assert::AreEqual(24u, MotionAhead::LeadCapTracker::kLeadCapRun, L"control: the reference count is today's constant");
+		}
+	};
+
+	namespace
+	{
+		// LS-MO-VEC 5 (MOA-7): the NVIDIA adapter, or null.
+		CComPtr<IDXGIAdapter1> NvidiaAdapter()
+		{
+			CComPtr<IDXGIFactory1> factory;
+			CComPtr<IDXGIAdapter1> nvidia;
+			if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+				for (UINT i = 0;; ++i)
+				{
+					CComPtr<IDXGIAdapter1> adapter;
+					if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND)
+						break;
+					DXGI_ADAPTER_DESC1 desc{};
+					adapter->GetDesc1(&desc);
+					if (desc.VendorId == 0x10DE)
+						nvidia = adapter;
+				}
+			return nvidia;
+		}
+
+		CComPtr<ID3D11Texture2D> MakeTexture(ID3D11Device* device, int w, int h, DXGI_FORMAT format)
+		{
+			D3D11_TEXTURE2D_DESC d{};
+			d.Width = static_cast<UINT>(w);
+			d.Height = static_cast<UINT>(h);
+			d.MipLevels = 1;
+			d.ArraySize = 1;
+			d.Format = format;
+			d.SampleDesc.Count = 1;
+			d.Usage = D3D11_USAGE_DEFAULT;
+			d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;   // as the producer's ring
+			CComPtr<ID3D11Texture2D> t;
+			Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &t)) && t != nullptr, L"texture created");
+			return t;
+		}
+
+		// One engine's texture set: two inputs, two flows, two costs (the formats of NvOpticalFlow::Engine).
+		struct FlowTextures
+		{
+			CComPtr<ID3D11Texture2D> from, to, forward, backward, forwardCost, backwardCost;
+			void Create(ID3D11Device* device, int w, int h)
+			{
+				const int gw = (w + NvOpticalFlow::Engine::Grid - 1) / NvOpticalFlow::Engine::Grid;
+				const int gh = (h + NvOpticalFlow::Engine::Grid - 1) / NvOpticalFlow::Engine::Grid;
+				from = MakeTexture(device, w, h, NvOpticalFlow::Engine::InputFormat());
+				to = MakeTexture(device, w, h, NvOpticalFlow::Engine::InputFormat());
+				forward = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::FlowFormat());
+				backward = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::FlowFormat());
+				forwardCost = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::CostFormat());
+				backwardCost = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::CostFormat());
+			}
+		};
+
+		// Releases `slot` and creates input textures until one lands at the address the released one had (kept alive meanwhile, so the
+		// allocator moves on). True when the address was reused; the new texture is in `slot`.
+		bool RecreateAtTheSameAddress(ID3D11Device* device, int w, int h, CComPtr<ID3D11Texture2D>& slot)
+		{
+			const void* const oldAddress = static_cast<const void*>(slot.p);
+			slot.Release();
+			std::vector<CComPtr<ID3D11Texture2D>> others;
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				CComPtr<ID3D11Texture2D> t = MakeTexture(device, w, h, NvOpticalFlow::Engine::InputFormat());
+				if (static_cast<const void*>(t.p) == oldAddress)
+				{
+					slot = t;
+					return true;
+				}
+				others.push_back(t);
+			}
+			return false;
+		}
+	}
+
+	// LS-MO-VEC 5 (MOA-7): the NvOF registration cache must not hand a NEW texture the registration of a released one that happened to
+	// live at the same address. Hardware only (VP_TEST_GPU=hardware, an NVIDIA GPU with the optical flow engine).
+	// Old behaviour that fails it: Engine::Registered / HintedEngine::Registered look the raw ID3D11Texture2D* up in a map that is
+	// never unregistered (NvOpticalFlow.cpp, longpair/NvOpticalFlowHinted.cpp), so a texture recreated at the same address reuses
+	// the old registration (no new registration: the count does not rise; the engine runs on a buffer of a released resource).
+	// Negative control (same engine, same run): the same textures run again register nothing new.
+	// The test needs the allocator to reuse the address; when 256 allocations never do, it FAILS (it cannot judge, and a skip is
+	// never a pass).
+	TEST_CLASS(NvofRegistrationCacheTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ATextureRecreatedAtTheSameAddressGetsAFreshRegistration)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ATextureRecreatedAtTheSameAddressGetsAFreshRegistration)
+		{
+			CComPtr<IDXGIAdapter1> nvidia = NvidiaAdapter();
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ATextureRecreatedAtTheSameAddressGetsAFreshRegistration",
+					nvidia != nullptr, "no NVIDIA adapter"))
+				return;
+			CComPtr<ID3D11Device> device;
+			CComPtr<ID3D11DeviceContext> context;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+				nullptr, &context)));
+			const int W = 640, H = 360;
+			NvOpticalFlow::Engine engine;
+			if (!engine.Open(device, context, W, H, NvOpticalFlow::Preset::Fast))
+			{
+				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ATextureRecreatedAtTheSameAddressGetsAFreshRegistration",
+					false, "the optical flow engine is not available: " + engine.LastError());
+				return;
+			}
+			FlowTextures t;
+			t.Create(device, W, H);
+			Assert::AreEqual(uint64_t(0), engine.Registrations(), L"nothing registered before the first run");
+			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the first run");
+			const uint64_t afterFirst = engine.Registrations();
+			Assert::AreEqual(uint64_t(6), afterFirst, L"plausibility: six textures, six registrations");
+			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the same textures again");
+			Assert::AreEqual(afterFirst, engine.Registrations(), L"control: the same textures reused register nothing new");
+
+			if (!RecreateAtTheSameAddress(device, W, H, t.from))
+				Assert::Fail(L"MOA-7: the allocator never reused the released texture's address in 256 tries: the test cannot judge");
+			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the run with the new texture");
+			Assert::AreEqual(afterFirst + 1, engine.Registrations(),
+				L"MOA-7: the texture recreated at the released one's address gets a fresh registration (exactly one: the others are reused)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration)
+		{
+			CComPtr<IDXGIAdapter1> nvidia = NvidiaAdapter();
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+					"AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration", nvidia != nullptr, "no NVIDIA adapter"))
+				return;
+			CComPtr<ID3D11Device> device;
+			CComPtr<ID3D11DeviceContext> context;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+				nullptr, &context)));
+			const int W = 640, H = 360;
+			NvOpticalFlow::HintedEngine engine;
+			if (!engine.Open(device, context, W, H, NvOpticalFlow::Preset::Fast))
+			{
+				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+					"AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration", false,
+					"the hinted optical flow engine is not available: " + engine.LastError());
+				return;
+			}
+			FlowTextures t;
+			t.Create(device, W, H);
+			Assert::AreEqual(uint64_t(0), engine.Registrations(), L"nothing registered before the first run");
+			Assert::IsTrue(engine.Run(t.from, t.to, nullptr, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the first run");
+			const uint64_t afterFirst = engine.Registrations();
+			Assert::AreEqual(uint64_t(6), afterFirst, L"plausibility: six textures (no hint), six registrations");
+			Assert::IsTrue(engine.Run(t.from, t.to, nullptr, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the same again");
+			Assert::AreEqual(afterFirst, engine.Registrations(), L"control: the same textures reused register nothing new");
+
+			if (!RecreateAtTheSameAddress(device, W, H, t.from))
+				Assert::Fail(L"MOA-7: the allocator never reused the released texture's address in 256 tries: the test cannot judge");
+			Assert::IsTrue(engine.Run(t.from, t.to, nullptr, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the run, new texture");
+			Assert::AreEqual(afterFirst + 1, engine.Registrations(),
+				L"MOA-7: the hinted engine registers the texture recreated at the released one's address afresh");
+		}
+	};
+}
