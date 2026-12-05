@@ -28,7 +28,7 @@ Counts: R 30, X 3, N 1, NP 33.
 | **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P13 | R | GrainSplitVariantOwner.h:284; GrainSplitVariantOwner.h:336 |
 | **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h<br>P11CropFill.h | P10 | R | LaneGpuRegionKernel.cpp:580; P11CropFill.h:183 |
 |  |  |  | P4 | R | LaneGpuRegionKernel.cpp:646 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
-|  |  |  | P13 | R | P11CropFill.h:151 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
+|  |  |  | P13 | R | P11CropFill.h:151 / INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
 | **P12** p12_light_level | L-B5 | LaneGpuLightKernel.cpp<br>P12CropFill.h | P11 | R | LaneGpuLightKernel.cpp:183; P12CropFill.h:122 |
 |  |  |  | P4 | R | LaneGpuLightKernel.cpp:201 |
 | **P13** p13_source_ring | - | SourcePlanes.h | (no inputs) | - | |
@@ -106,7 +106,7 @@ Each carries an owner lane or a 102b trigger (A1c: NP is allowed with a trigger,
 Declared in Products.h but the producer does not read them yet. They still order in Registry::Validate; the tag records why and who removes the interim.
 
 - P10 <- P13: interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)
-- P11 <- P13: interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)
+- P11 <- P13: interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)
 
 ## Test-only references (no production caller)
 
