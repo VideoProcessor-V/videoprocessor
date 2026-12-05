@@ -1367,6 +1367,9 @@
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitCropVariantTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\CropVariantE3bTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitV3CostBench.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
