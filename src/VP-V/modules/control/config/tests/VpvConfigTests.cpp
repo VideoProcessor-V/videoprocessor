@@ -557,8 +557,16 @@ namespace
 		require(control<QLabel>(dlg, Vpv::ObjectName("fallbacks"))->text().startsWith(QStringLiteral("Fallbacks engaged:")),
 			"the Fallbacks engaged heading is shown");
 		const QString delay = control<QLabel>(dlg, Vpv::ObjectName("input.delay"))->text();
-		require(delay.contains(QStringLiteral("Recommended: 267 ms")) && delay.contains(QStringLiteral("Target delay: <b>250 ms</b>")),
-			"the delay card states the recommended value and the chosen one");
+		// CFB-LAT: the card states the decided standard and the AVR-safe ceiling (derived), not the stale 4-frame
+		// recommendation; the fixture's explicit value is the chosen one, not marked as the default.
+		const int standardMs = static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs));
+		const int avrSafeMs = static_cast<int>(std::lround((4.0 / 5.0) * DelayBudget::Inputs().budgetMs));
+		const double staleMs = DelayBudget::BudgetForFrames(DelayBudget::kDesignDepth, DelayBudget::StandardRates());
+		require(delay.contains(QStringLiteral("Standard: <b>%1 ms</b>").arg(standardMs)) &&
+			delay.contains(QStringLiteral("AVR-safe: %1 ms").arg(avrSafeMs)) &&
+			!delay.contains(QStringLiteral("Recommended: %1 ms").arg(staleMs, 0, 'f', 0)) &&
+			delay.contains(QStringLiteral("Target delay: <b>%1 ms</b>").arg(standardMs)) && !delay.contains(QStringLiteral("(default)")),
+			("the delay card does not state the standard, the AVR-safe value and the chosen one: " + S(delay)).c_str());
 		auto* guard = control<QComboBox>(dlg, Vpv::ObjectName("repair.deband_vp_grain_guard"));
 		const int before = control<QSlider>(dlg, Vpv::ObjectName("repair.tier"))->value();
 		guard->setCurrentIndex(guard->findData(QStringLiteral("veto")));
