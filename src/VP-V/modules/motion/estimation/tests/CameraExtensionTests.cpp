@@ -148,7 +148,7 @@ namespace CameraExtensionTestsNs
 	TEST_CLASS(CameraExtensionTests)
 	{
 	public:
-		// Restored from r2/fix-camera c54a2f696. NEEDS PRODUCTION ABSENT AT c9a7 and outside the P-MOTION blue items:
+		// Restored from r2/fix-camera c54a2f696. NEEDS PRODUCTION ABSENT AT c9a7 (the P-MOTION PORT2 port, r2's names):
 		// Vpv::Camera::BindP8Storage / P8StorageBinding (r2 6be0c2832, M6 / R-L6).
 		// M6 / R-L6: the label fill's P8 storage and the declaration's outside list follow ONE flag. Declared with a skeleton demand:
 		// P8 is published outside and every use takes a fresh P8 lease from the skeleton for THIS host. Not declared, or no demand:
