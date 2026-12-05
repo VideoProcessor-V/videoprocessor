@@ -1895,6 +1895,8 @@ namespace SoakCommon
 		bool shaderCompileCounterBroken = false;
 		std::string shaderCompileDetail;
 		int logErrorsOrNans = 0;
+		// soak-shader B1: libplacebo 7.360.1 PRE_OUTPUT-bug lines accepted because the repair was active.
+		int allowedKnownPreOutputErrors = 0;
 		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
@@ -1972,11 +1974,62 @@ namespace SoakCommon
 		return false;
 	}
 
+	// soak-shader B1 (spec 5c, "B1 outcome"): every libplacebo error or fatal line fails a leg. The ONE
+	// documented allow-list entry: libplacebo 7.360.1's own symptom of its PRE_OUTPUT texture-hook bug,
+	// exactly "Attempted to modify an immutable shader!", and only AFTER this leg's log has shown that VP's
+	// OutputEncodingRepair is active (the repair compensates for that bug; docs/audit/fix-output-encoding.md,
+	// "Verified OK (a)"). The same message without an active repair, or any other libplacebo error, fails.
+	struct LibplaceboErrorScan
+	{
+		static constexpr const char* kRepairActive = "output encoding repair active";
+		static constexpr const char* kKnownPreOutputBug = "Attempted to modify an immutable shader!";
+
+		bool repairActive = false;
+		int allowedKnownBug = 0;
+
+		// The text after "libplacebo [error]: ", without trailing CR / spaces; empty when not an error line.
+		static bool ErrorText(const std::string& line, std::string& text)
+		{
+			static const std::string tag = "libplacebo [error]";
+			const size_t at = line.find(tag);
+			if (at == std::string::npos)
+				return false;
+			size_t start = at + tag.size();
+			if (start < line.size() && line[start] == ':')
+				++start;
+			while (start < line.size() && line[start] == ' ')
+				++start;
+			text = line.substr(start);
+			while (!text.empty() && (text.back() == '\r' || text.back() == ' '))
+				text.pop_back();
+			return true;
+		}
+
+		// True when `line` fails the leg. Lines are fed in log order.
+		bool Fails(const std::string& line)
+		{
+			if (line.find(kRepairActive) != std::string::npos)
+				repairActive = true;
+			if (line.find("libplacebo [fatal]") != std::string::npos)
+				return true;
+			std::string text;
+			if (!ErrorText(line, text))
+				return false;
+			if (repairActive && text == kKnownPreOutputBug)
+			{
+				++allowedKnownBug;
+				return false;
+			}
+			return true;
+		}
+	};
+
 	inline void ParseLogDiagnostics(const std::vector<std::string>& log,
 		const std::vector<std::chrono::steady_clock::time_point>& logTimes,
 		size_t warmupLogMark, SoakLegResult& out)
 	{
 		out.adapterName = ParseAdapterNameFromLog(log);
+		LibplaceboErrorScan libplaceboErrors;
 		for (size_t i = 0; i < log.size(); ++i)
 		{
 			const std::string& line = log[i];
@@ -2079,7 +2132,15 @@ namespace SoakCommon
 				if (out.errorDetail.empty())
 					out.errorDetail = line;
 			}
+
+			if (libplaceboErrors.Fails(line))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = line;
+			}
 		}
+		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
 	}
 
 	inline std::string LogTail(const std::vector<std::string>& log, size_t maxLines = 25)
