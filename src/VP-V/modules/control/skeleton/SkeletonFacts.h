@@ -193,7 +193,7 @@ namespace Vpv
 				const std::vector<VpSkeleton::ProductId>& publishedOutside) = 0;
 			virtual void ClearExternalDemand(const void* host, const void* owner) = 0;
 			// 15c-c8 (coordinator ruling 2026-11-15, the owner's demand-driven principle; the same shape as the TD fill rule,
-			// core/AdmissionTable.h Admit "TD OFF: ... filled FOR that consumer"): the same entry, but the declaring component NEEDS the
+			// core/AdmissionTable.h Admit (removed, owner Q1 2026-12-05) "TD OFF: ... filled FOR that consumer"): the same entry, but the declaring component NEEDS the
 			// lane's results, so its demand RAISES the host's lane (analysis_lane off / shadow -> on) and the frame-analysis store that
 			// feeds it (frame_analysis_store off -> on) while the entry is registered; ClearExternalDemand withdraws the raise. `reason`
 			// names the consumer on Ctrl+I ("Analysis lane: on (demand: <reason>)"). Never in the Original pathway; the configuration

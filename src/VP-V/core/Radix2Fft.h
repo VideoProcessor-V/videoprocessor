@@ -26,10 +26,11 @@ namespace VpCore
 
 		inline bool IsPowerOfTwo(size_t n) { return n >= 2 && (n & (n - 1)) == 0; }
 
-		// out[0..n-1] = bit-reversed index of i.
+		// out[0..n-1] = bit-reversed index of i. n must be a power of two (n = 1 is the trivial table): any other n writes nothing
+		// (the caller's table stays as it was; Plan::Ensure reports the refusal).
 		inline void BuildBitReverse(size_t n, size_t* out)
 		{
-			if (n == 0)
+			if (n == 0 || (n > 1 && !IsPowerOfTwo(n)))
 				return;
 			out[0] = 0u;
 			for (size_t i = 1, j = 0; i < n; ++i)
@@ -42,9 +43,11 @@ namespace VpCore
 			}
 		}
 
-		// re/im hold n - 1 entries: the stage of length len starts at len/2 - 1.
+		// re/im hold n - 1 entries: the stage of length len starts at len/2 - 1. n must be a power of two (else nothing is written).
 		inline void BuildStageTwiddles(size_t n, double* re, double* im)
 		{
+			if (n > 1 && !IsPowerOfTwo(n))
+				return;
 			for (size_t len = 2; len <= n; len <<= 1)
 			{
 				const size_t halfLen = len >> 1;
@@ -59,9 +62,12 @@ namespace VpCore
 			}
 		}
 
-		// In-place forward transform of n (a power of two) complex samples.
+		// In-place forward transform of n (a power of two) complex samples. Any other n (including 0 and 1, which are the identity) is a
+		// no-op: the tables are sized for a power of two, so a non-power-of-two n would read and write out of bounds.
 		inline void Forward(double* re, double* im, const size_t* bitRev, const double* twRe, const double* twIm, size_t n)
 		{
+			if (!IsPowerOfTwo(n))
+				return;
 			for (size_t i = 1; i < n; ++i)
 			{
 				const size_t j = bitRev[i];
@@ -105,7 +111,7 @@ namespace VpCore
 		// In-place inverse transform scaled by 1/n.
 		inline void InverseScaled(double* re, double* im, const size_t* bitRev, const double* twRe, const double* twIm, size_t n)
 		{
-			if (n == 0)
+			if (!IsPowerOfTwo(n))   // 0 and 1 are the identity; any other non-power-of-two n is refused like Forward
 				return;
 			for (size_t i = 0; i < n; ++i)
 				im[i] = -im[i];
@@ -163,18 +169,26 @@ namespace VpCore
 			std::vector<double> twRe, twIm;
 
 			bool Ready(size_t len) const { return n == len && bitRev.size() == len && twRe.size() == (len > 0 ? len - 1 : 0); }
-			void Ensure(size_t len)
+			// Returns false (and leaves an EMPTY plan, n = 0, so Forward / InverseScaled are no-ops) when len is neither 0 nor a power of
+			// two, instead of building tables a transform of that length would overrun. len 0 keeps its empty plan.
+			bool Ensure(size_t len)
 			{
 				if (Ready(len))
-					return;
+					return true;
+				if (len > 1 && !IsPowerOfTwo(len))
+				{
+					Clear();
+					return false;
+				}
 				n = len;
 				bitRev.assign(len, 0u);
 				twRe.assign(len > 0 ? len - 1 : 0, 0.0);
 				twIm.assign(len > 0 ? len - 1 : 0, 0.0);
 				if (len == 0)
-					return;
+					return true;
 				BuildBitReverse(len, bitRev.data());
 				BuildStageTwiddles(len, twRe.data(), twIm.data());
+				return true;
 			}
 			void Clear()
 			{

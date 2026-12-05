@@ -2312,7 +2312,8 @@ namespace Vpv
 					}
 				}
 			}
-			// 15c-c8 (coordinator ruling 2026-11-15; the TD fill rule's shape, core/AdmissionTable.h Admit: a product TD OFF still filled FOR the
+			// 15c-c8 (coordinator ruling 2026-11-15; the TD fill rule's shape, core/AdmissionTable.h Admit, removed owner Q1 2026-12-05:
+			// a product TD OFF still filled FOR the
 			// active consumer that depends on it): a registered consumer that needs the lane's results RAISES the effective lane mode to On (the
 			// least that serves it: Shadow's results are not used) and the frame-analysis store that feeds the lane, while it is registered.
 			// The configured value stays as read (shown beside the raise); never in the Original pathway (the renderer's word, also the one it
