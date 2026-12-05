@@ -1578,8 +1578,9 @@ namespace EntranceSegment
 			{
 				pl_frame restored{};
 				TextureRestore::Params restoreParams = textureRestoreParams;
-				restoreParams.upstreamProcessed = run.debandRan || pulseRanExtra;
-				if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
+				restoreParams.upstreamProcessed = run.debandRan;
+				restoreParams.pulseRan = pulseRanExtra;
+				if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, rebased))
 					frame = restored;
 				else
 					syncRestoreFail();   // W23-IR-L2: never swallow Extra failure
@@ -1615,8 +1616,9 @@ namespace EntranceSegment
 			{
 				pl_frame restoredA{};
 				TextureRestore::Params restoreParamsA = textureRestoreParams;
-				restoreParamsA.upstreamProcessed = run.debandRanA || pulseRanA;
-				if (!textureRestore.Apply(gpu, dispatch, aFrame, restoreParamsA, restoredA, restoreParamsA.upstreamProcessed || rebased))
+				restoreParamsA.upstreamProcessed = run.debandRanA;
+				restoreParamsA.pulseRan = pulseRanA;
+				if (!textureRestore.Apply(gpu, dispatch, aFrame, restoreParamsA, restoredA, rebased))
 				{
 					syncRestoreFail();
 					run.aReady = false;
@@ -1664,8 +1666,9 @@ namespace EntranceSegment
 		{
 			pl_frame restored{};
 			TextureRestore::Params restoreParams = textureRestoreParams;
-			restoreParams.upstreamProcessed = run.debandRan || pulseRanMain;
-			if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
+			restoreParams.upstreamProcessed = run.debandRan;
+			restoreParams.pulseRan = pulseRanMain;
+			if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, rebased))
 			{
 				frame = restored;
 				b.textureRestoreInactive->clear();
