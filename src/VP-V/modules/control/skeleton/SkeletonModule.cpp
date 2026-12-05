@@ -1750,6 +1750,7 @@ namespace Vpv
 				&& mh->plannedVramVersion == vramVersion && mh->plannedBinds == binds
 				&& mh->framesSincePlan < kNoLaneReplanFrames)
 				return;
+			noLanePlanRecomputes_.fetch_add(1, std::memory_order_relaxed);
 			mh->planned = true;
 			mh->plannedGpuPresent = gpuPresent;
 			mh->plannedNeed = need;
