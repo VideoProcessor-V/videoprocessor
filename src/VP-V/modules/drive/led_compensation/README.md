@@ -22,7 +22,7 @@ The Dynamic Drive control side: the core (`LedDriveModule`), the controllers tha
   - Lifetime: constructor (`ProjectorConfig`, `LedDriveConfig`, port factory, clock), `Start`, `Stop` (restores full light; safe for concurrent callers), `Reconfigure` (live settings; returns false when a new module is needed: connection changed, or driving starts or stops).
   - Per frame (render thread): `BeginFrame` / `BeginFrameAhead` / `BeginFrameAt` return the `CompensationGain`; `SubmitMeasurement` takes the exact stats; `SetDisplayGamma`, `SetSourceRange`, `SetRawTransfer`.
   - Look-ahead: `Lookahead()` (the observer to subscribe to the queued-frame walk), `WantsPredictions`, `WantedLookaheadFrames`, `SubmitPrediction`, `ResetLookahead`.
-  - Intent limits: `SetIntentLimits` (LED floor from `intent_black: led_protect` and ambient adaptation).
+  - Intent limits: `SetIntentLimits` (LED floor from `intent_black: led_protect`; its ambient term is the room_light veil, `LedIntent::RoomLightAmbientBlackNits`, 0 when no reading).
   - Diagnostics: `ProjectorStatus`, `DrivingProjector`, `CurrentGain`, `ModelledLight`, `AssistContrast`, `Recovering`, `MsSinceLastFrame`, `Config`.
   - Compensation availability (module findings item 1): `SetCompensationAvailable(available, reason)`, `CompensationAvailable`, `HoldingFullForCompensation`, `CompensationUnavailableReason(slotOn, shaderLoaded, shaderEnabled)`; `FallbackEntries()` (`kHoldFallbackId` "LED drive", `kDryRunFallbackId` "projector").
   - `IPredictionSink` (`drive.led_measure`, LedLookahead.h): the module is the look-ahead's sink.
@@ -69,7 +69,7 @@ The Dynamic Drive control side: the core (`LedDriveModule`), the controllers tha
   - `profile_file` (an LED profile merged under this section).
 - `[projector.default]`: `led_latency_ms`, `led_settle_ms`, `cntr_latency_ms`, `cntr_settle_ms`, `cntr_max_usable`, `dmd_clip_cntr`, `flux_table`.
 - `[general] file_led_holdover_ms` (3000; VP Renderer filter only).
-- Renderer profile: `intent_black: led_protect` and ambient adaptation set the floor through `SetIntentLimits`.
+- Renderer profile: `intent_black: led_protect` sets the floor through `SetIntentLimits`; its ambient term reads the room_light product (`RoomLight::VeilNits`, only while led_protect is on and the record is valid; Fallbacks: "room-light: LED shadow cap" when there is no reading). `ambient_adapt` is retired.
 - slots.json / MANIFEST list (WP-15): `led_drive` (the `[led_drive.default]` group), `adaptive_gamma`, `gamma_boost`, `shadow_lift_ansi`, `intent_black`. The old `led_compensation` (a shader rule name) is gone.
 
 ### What the user sees when it falls back

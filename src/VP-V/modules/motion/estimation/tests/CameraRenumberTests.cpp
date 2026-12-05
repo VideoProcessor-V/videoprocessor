@@ -68,8 +68,9 @@ namespace VideoProcessorTest
 		// era engine. The store knows frames 1..32.
 		struct AheadCore
 		{
-			Rig bridge;
-			std::unique_ptr<Rig> onTime{ new Rig() };
+			// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the record's blocks, so both lanes are sized for the ahead fields' picture.
+			Rig bridge{ 2, CameraLinkTest::SynthDims() };
+			std::unique_ptr<Rig> onTime{ new Rig(2, CameraLinkTest::SynthDims()) };
 			FrameAnalysis::Store store;
 			EraEngine engine;
 			std::unique_ptr<CameraLink::CameraLinkCore> core;
@@ -109,7 +110,7 @@ namespace VideoProcessorTest
 			void Renumber()
 			{
 				++engine.era;
-				onTime.reset(new Rig());
+				onTime.reset(new Rig(2, CameraLinkTest::SynthDims()));
 				current = onTime.get();
 			}
 
@@ -128,6 +129,15 @@ namespace VideoProcessorTest
 				r->valid = true;
 				r->reason = CameraModel::Reason::Ok;
 				r->confidence = 0.9;
+				// P-CAMERA-ACQUIRE Addendum 2: P8 takes the record WITH its blocks from the P7 slot (a slot record without blocks is counted
+				// absent), so the record carries the label grid of the fields it is published with (PanJob: CameraSynth::Grid4K).
+				const CameraSynth::GridSpec g = CameraSynth::Grid4K();
+				auto b = std::make_shared<CameraModel::BlockData>();
+				b->gridW = g.w;
+				b->gridH = g.h;
+				b->blockSize = g.blockSize;
+				b->label.assign(static_cast<size_t>(g.w) * static_cast<size_t>(g.h), uint8_t(CameraModel::Label::Camera));
+				r->blocks = b;
 				rec = r;
 			}
 			std::shared_ptr<const CameraModel::CameraMotion> SealedRecord(uint64_t) const override { return rec; }

@@ -37,10 +37,16 @@ public:
 		bool summaryLine = false;   // the one summary line after them
 	};
 
+	// Render thread, at the dequeue. A window still open (a frame dequeued without AfterRender) is closed first; growth since the
+	// previous frame end (render-thread work between windows: the idle keeper, a frame without AfterRender) is counted as render,
+	// or as ambiguous when a worker job overlapped the gap; then the window's baseline is taken.
 	void FrameBegin(pl_cache cache)
 	{
 		if (!cache)
 			return;
+		if (open_)
+			FrameEnd(cache, lastGrowthSeq_.load(std::memory_order_relaxed));
+		CountGap(cache);
 		begin_ = Read(cache);
 		beginActive_ = active_.load(std::memory_order_acquire);
 		beginGeneration_ = generation_.load(std::memory_order_acquire);
@@ -54,27 +60,38 @@ public:
 			return result;
 		const Reading now = Read(cache);
 		objects_.store(now.objects, std::memory_order_relaxed);
-		if (!open_)
-			return result;
-		open_ = false;
-		const int delta = now.objects - begin_.objects;
-		if (delta < 0 || (delta == 0 && now.signature == begin_.signature))
-			return result;
-		result.grew = true;
-		result.added = delta > 0 ? delta : 1;
-		result.ambiguous = beginActive_ > 0 || active_.load(std::memory_order_acquire) > 0 ||
-			beginGeneration_ != generation_.load(std::memory_order_acquire);
-		if (result.ambiguous)
+		if (open_)
 		{
-			ambiguous_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
-			return result;
+			open_ = false;
+			result = Judge(begin_, now, beginActive_, beginGeneration_, sourceSeq);
 		}
-		renderCompiles_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
-		const uint64_t frames = frames_.fetch_add(1, std::memory_order_relaxed) + 1;
-		lastGrowthSeq_.store(sourceSeq, std::memory_order_relaxed);
-		result.logLine = frames <= static_cast<uint64_t>(kMaxLogged);
-		result.summaryLine = frames == static_cast<uint64_t>(kMaxLogged) + 1;
+		lastEnd_ = now;
+		lastEndActive_ = active_.load(std::memory_order_acquire);
+		lastEndGeneration_ = generation_.load(std::memory_order_acquire);
+		hasLast_ = true;
 		return result;
+	}
+
+	// Render thread, BEFORE FrameBegin: a worker's private cache, serialized (pl_cache_save), is loaded into the shared cache. The
+	// objects it adds are the worker's (workerCompiles), never render and never ambiguous: loading serialized objects is a copy,
+	// not a compile. Growth that happened before the load is counted first, so nothing is hidden. Returns the objects added.
+	int AdoptWorkerCache(pl_cache shared, const uint8_t* data, size_t size)
+	{
+		if (!shared || !data || size == 0)
+			return 0;
+		CountGap(shared);
+		const int before = pl_cache_objects(shared);
+		pl_cache_load(shared, data, size);
+		const Reading after = Read(shared);
+		const int added = after.objects - before;
+		if (added > 0)
+			workerCompiles_.fetch_add(static_cast<uint64_t>(added), std::memory_order_relaxed);
+		objects_.store(after.objects, std::memory_order_relaxed);
+		lastEnd_ = after;   // the adoption is not growth of the next gap
+		lastEndActive_ = active_.load(std::memory_order_acquire);
+		lastEndGeneration_ = generation_.load(std::memory_order_acquire);
+		hasLast_ = true;
+		return added > 0 ? added : 0;
 	}
 
 	void WorkerJobBegin(pl_cache cache)
@@ -129,6 +146,44 @@ private:
 		int objects = 0;
 		uint64_t signature = 0;
 	};
+	static bool Grew(const Reading& from, const Reading& to, int& added)
+	{
+		const int delta = to.objects - from.objects;
+		if (delta < 0 || (delta == 0 && to.signature == from.signature))
+			return false;
+		added = delta > 0 ? delta : 1;
+		return true;
+	}
+
+	FrameResult Judge(const Reading& from, const Reading& to, int activeAtStart, uint64_t generationAtStart, unsigned long long seq)
+	{
+		FrameResult result;
+		if (!Grew(from, to, result.added))
+			return result;
+		result.grew = true;
+		result.ambiguous = activeAtStart > 0 || active_.load(std::memory_order_acquire) > 0 ||
+			generationAtStart != generation_.load(std::memory_order_acquire);
+		if (result.ambiguous)
+		{
+			ambiguous_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
+			return result;
+		}
+		renderCompiles_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
+		const uint64_t frames = frames_.fetch_add(1, std::memory_order_relaxed) + 1;
+		lastGrowthSeq_.store(seq, std::memory_order_relaxed);
+		result.logLine = frames <= static_cast<uint64_t>(kMaxLogged);
+		result.summaryLine = frames == static_cast<uint64_t>(kMaxLogged) + 1;
+		return result;
+	}
+
+	// Growth since the previous frame end, outside any window.
+	void CountGap(pl_cache cache)
+	{
+		if (!hasLast_)
+			return;
+		Judge(lastEnd_, Read(cache), lastEndActive_, lastEndGeneration_, lastGrowthSeq_.load(std::memory_order_relaxed));
+	}
+
 	static Reading Read(pl_cache cache)
 	{
 		Reading r;
@@ -140,7 +195,10 @@ private:
 	std::atomic<uint64_t> renderCompiles_{ 0 }, frames_{ 0 }, ambiguous_{ 0 }, workerCompiles_{ 0 }, lastGrowthSeq_{ 0 };
 	std::atomic<uint64_t> generation_{ 0 };
 	std::atomic<int> active_{ 0 }, objects_{ 0 }, jobBefore_{ 0 };
-	Reading begin_;
+	Reading begin_, lastEnd_;
+	uint64_t lastEndGeneration_ = 0;
+	int lastEndActive_ = 0;
+	bool hasLast_ = false;
 	uint64_t beginGeneration_ = 0;
 	int beginActive_ = 0;
 	bool open_ = false;

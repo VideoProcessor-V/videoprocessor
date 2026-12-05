@@ -129,7 +129,8 @@ namespace VpRepeatReuse
 
 		bool DrawFromCache(pl_renderer renderer, pl_tex cached, const pl_color_repr& repr, const pl_color_space& color,
 			const pl_rect2df& cacheTargetCrop, const pl_render_params& params, const std::vector<const pl_hook*>& hooks,
-			const std::vector<const pl_hook*>& exclude, const pl_hook* encodingRepair, const pl_frame& destination)
+			const std::vector<const pl_hook*>& exclude, const pl_hook* encodingRepair, const pl_frame& destination,
+			const OutputEncodingRepair::DisableLatch* repairLatch = nullptr)
 		{
 			if (!renderer || !cached)
 				return false;
@@ -144,7 +145,7 @@ namespace VpRepeatReuse
 				std::vector<const pl_hook*> withoutRepair(m_output);
 				withoutRepair.erase(withoutRepair.begin() + (repair - m_output.begin()));
 				const pl_render_errors errors = pl_renderer_get_errors(renderer);
-				if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN))
+				if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN, repairLatch))
 					m_output = std::move(withoutRepair);
 				rendered.hooks = m_output.empty() ? nullptr : m_output.data();
 				rendered.num_hooks = static_cast<int>(m_output.size());

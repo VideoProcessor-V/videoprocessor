@@ -10,9 +10,12 @@ namespace CameraLink
 	{
 		if (!m_sched.LaneWanted())
 			return;   // every switch off: nothing is wanted, nothing is stored
-		OnTimeMiss why = OnTimeMiss::None;
-		if (!m_link.OnTimeRecord(fitSeq, OnTimeCheck::PublishOnly, why))
-			return;   // d = 0: only an on-time camera(N) guides pair N (no late path)
+		// d = 0: only an on-time camera(N) guides pair N (no late path). "On time" is the P7 slot's own say (CameraLink::OnTimeVerdictOfSlot,
+		// the publish-side checks): the slot is Published, the record is an ahead fit, and it went into the on-time target.
+		P7SlotRead slot;
+		const bool read = m_p7Source && ReadP7Slot(m_p7Source(), fitSeq, slot, /*withBlocks=*/false, /*withHash=*/false);
+		if (!read || OnTimeVerdictOfSlot(slot, fitSeq, OnTimeCheck::PublishOnly, 0, false) != OnTimeMiss::None)
+			return;
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (fitSeq == m_lastWanted || std::find(m_wanted.begin(), m_wanted.end(), fitSeq) != m_wanted.end())
 			return;   // already wanted, or already judged (published / discarded): not asked for again

@@ -35,6 +35,7 @@ public:
 		uint64_t from = 0, to = 0;
 		uint64_t generation = 0;
 		Source source = Source::Engine;
+		uint64_t epoch = 0;   // MOA-4: the motion-validity epoch at compute start (0 = unknown / not recorded)
 		Payload payload{};
 	};
 
@@ -66,7 +67,8 @@ public:
 
 	// Store a pair computed in `computedGeneration`; refused (false) when the
 	// generation has moved on since (a discontinuity while it was computed).
-	bool Put(uint64_t from, uint64_t to, uint64_t computedGeneration, Payload payload, Source source = Source::Engine)
+	bool Put(uint64_t from, uint64_t to, uint64_t computedGeneration, Payload payload, Source source = Source::Engine,
+		uint64_t computeEpoch = 0)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		if (computedGeneration != generation || to <= from)
@@ -79,6 +81,7 @@ public:
 		e.to = to;
 		e.generation = computedGeneration;
 		e.source = source;
+		e.epoch = computeEpoch;
 		e.payload = std::move(payload);
 		++stats.stored;
 		stats.newestTo = (std::max)(stats.newestTo, to);

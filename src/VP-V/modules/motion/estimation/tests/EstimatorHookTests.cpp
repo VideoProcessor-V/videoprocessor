@@ -139,7 +139,6 @@ namespace VideoProcessorTest
 				}
 			};
 			int worse = 0;
-			bool engine = true;
 			for (const int dx : { 6, 12, 20, 32 })
 			{
 				const int width = 768, height = 384;
@@ -176,7 +175,6 @@ namespace VideoProcessorTest
 					}
 					readGlobal(warp, g[mode]);
 				}
-				(void)engine;
 				char line[240];
 				snprintf(line, sizeof(line), "pan %2d px: search (%.2f, %.2f) px z %.2f; engine (%.2f, %.2f) px z %.2f\n",
 					dx, g[0][0] * 8.0f, g[0][1] * 8.0f, g[0][2], g[1][0] * 8.0f, g[1][1] * 8.0f, g[1][2]);

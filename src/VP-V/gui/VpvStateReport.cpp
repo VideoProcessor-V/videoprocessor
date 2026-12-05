@@ -14,6 +14,7 @@
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
+#include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/abi/VpBuildIdentity.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 
@@ -213,6 +214,10 @@ void SaveStateReport(VpvGuiInternal::DialogState& s,
 		}
 	}
 	AppendBundleSettings(settings, reportCtx.renderer);
+	// P-LOST A12: shown only once a vp.log size rollover has happened this session.
+	const uint64_t logRollovers = Vpv::Diagnostics::GlobalLogSizeGuard().Rollovers();
+	if (logRollovers > 0)
+		settings.emplace_back("log_rollovers", std::to_string(logRollovers));
 
 	s.reportRun.RequestThumbnail(*inputs,
 		s.stateReportSettings.thumbnail, reportCtx.renderer);

@@ -79,6 +79,9 @@ namespace ScalerPass
 		bool Apply(pl_gpu gpu, pl_dispatch dispatch, const Source& src, int dstW, int dstH, const Settings& settings,
 			pl_tex& out, int slot = 0);
 		void Release(pl_gpu gpu);
+		// The gpu that created the current GPU objects (SCO-S-3); nullptr when none. An Apply on a different non-null
+		// gpu forgets the stale handles first (they belong to a device the host has moved off), never touching them.
+		pl_gpu OwnerGpu() const { return ownerGpu; }
 
 		const std::string& LastError() const { return error; }
 		// A visible-downgrade note for the last successful Apply (empty: none): the half-float intermediate.
@@ -92,6 +95,7 @@ namespace ScalerPass
 
 	private:
 		static constexpr int kSlots = 3;
+		pl_gpu ownerGpu = nullptr;
 		pl_tex textures[kSlots] = {};
 		pl_tex temps[kSlots] = {};
 		pl_shader_obj luts[kSlots][2] = {};

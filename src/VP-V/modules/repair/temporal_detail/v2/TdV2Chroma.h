@@ -607,6 +607,8 @@ namespace TdV2
 		int cellsH = 0;
 		size_t activeRefCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
+		size_t anchorHeldOutVetoCells = 0; // P-TD2 D1: anchor-ref cells vetoed by the CHR-HIGH-4 held-out structure check
 		size_t cflFallbackCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t focusVetoCells = 0;
@@ -634,6 +636,9 @@ namespace TdV2
 		bool pulldownRepeatSkipped = false;
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 	};
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----

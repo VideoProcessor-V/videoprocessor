@@ -306,13 +306,9 @@ namespace Tests
 			Assert::IsTrue(counters.gridVotesCappedAt2Nats >= 1u);
 			Assert::IsTrue(counters.gridVotesPositive >= 1u);
 
-			// MANDATORY Rule 3 Negative Control on EXACT same input:
-			// Independent naive uncapped log-contrast voter (computed directly from boundaryContrastRatio = 50.0,
-			// 100% independent of production's rawUncappedNats) exceeds 2.0 nats on a single evaluation and blows
-			// past c1 = 14.87 over a 10-eval window, proving the hard 2.0-nat spec cap is actively enforced!
-			const double naiveUncappedPosNats = 2.0 * std::log(50.0);
-			Assert::IsTrue(naiveUncappedPosNats > kMaxBlockGridVoteNats);
-			Assert::IsTrue(10.0 * naiveUncappedPosNats > 14.87);
+			// The cap is exercised (not vacuous): production's own uncapped vote on this input exceeds the 2.0-nat cap and would pass
+			// c1 = 14.87 over a 10-evaluation window. LS-IN-SIDT3 C7: the former "naive uncapped voter" lines were deleted; they asserted
+			// 2 * ln(50) > 2 (constant arithmetic of the test, independent of production) and could not fail.
 			Assert::IsTrue(pos.rawUncappedNats > kMaxBlockGridVoteNats);
 			Assert::IsTrue(10.0 * pos.rawUncappedNats > 14.87);
 
@@ -322,9 +318,8 @@ namespace Tests
 			Assert::IsTrue(neg.wasCapped);
 			Assert::AreEqual(-kMaxBlockGridVoteNats, neg.llrNats, 1e-9);
 			Assert::IsTrue(neg.llrNats >= -2.0);
-			const double naiveUncappedNegNats = -2.0 * std::log(50.0);
-			Assert::IsTrue(naiveUncappedNegNats < -kMaxBlockGridVoteNats);
-			Assert::IsTrue(neg.rawUncappedNats < -kMaxBlockGridVoteNats); // Negative control: uncapped exceeds -2.0!
+			// The negative cap is exercised: production's uncapped veto exceeds -2.0 (C7: the constant -2 * ln(50) line was deleted).
+			Assert::IsTrue(neg.rawUncappedNats < -kMaxBlockGridVoteNats);
 			Assert::IsTrue(counters.gridVotesNegative >= 1u);
 			Assert::IsTrue(counters.gridVotesCappedAt2Nats >= 2u);
 		}
@@ -625,23 +620,22 @@ namespace Tests
 				Assert::AreEqual(ref.dominantPhasePx, opt.dominantPhasePx);
 				Assert::IsTrue(std::fabs(opt.boundaryContrastRatio - ref.boundaryContrastRatio) < 1e-12);
 
-				// MANDATORY Rule 3 Negative Control #1 on EXACT same lines:
-				// Hardcoding origin = 0 (ignoring ls.origin = 13) yields the WRONG phase for every single period P!
+				// LS-IN-SIDT3 C7: the two former "Rule 3" controls ran the test's OWN reference (computeNaiveModuloRef) with a wrong origin
+				// and a broken fold stride, so they could not fail on any production change. The wrong-origin control now drives
+				// PRODUCTION: the same samples labelled origin 0 must report the phase shifted by exactly the origin. Derivation: a block
+				// boundary sits at raster coordinate c with c mod P == ph; with c = origin + j, the sample index satisfies
+				// j mod P == (ph - origin) mod P, which is the phase a reader that takes origin 0 must report. kOrigin = 13 is prime and
+				// 13 mod P != 0 for every P here, so the shifted phase always differs from ph.
+				// Fails if: production ignores ls.origin (then the origin-13 assert above already fails) OR applies it with the wrong sign
+				// / a hard-coded origin (then this production read does not move by exactly the origin).
 				LineSet wrongOriginLs = ls;
 				wrongOriginLs.origin = 0;
-				const NaiveRefResult wrongOriginRef = computeNaiveModuloRef(wrongOriginLs, kFloor10Bit, on, 0);
-				Assert::IsTrue(wrongOriginRef.gridDetected);
-				Assert::AreNotEqual(ph, wrongOriginRef.dominantPhasePx);
-
-				// MANDATORY Rule 3 Negative Control #2 on EXACT same P = 24 lines:
-				// Using a broken fold stride (95 instead of LCM 96) scrambles boundary alignment across phases
-				// and collapses boundaryContrastRatio to < 50% of the true naive reference!
-				if (P == 24)
-				{
-					const NaiveRefResult brokenFold = computeNaiveModuloRef(ls, kFloor10Bit, on, 95);
-					Assert::IsTrue(!brokenFold.gridDetected ||
-						brokenFold.boundaryContrastRatio < 0.5 * ref.boundaryContrastRatio);
-				}
+				const BlindBlockGridResult optOrigin0 = MeasureBlindBlockGridPeriod(wrongOriginLs, kFloor10Bit, on);
+				const int shiftedPhase = ((ph - kOrigin) % P + P) % P;
+				Assert::IsTrue(optOrigin0.valid && optOrigin0.gridDetected, L"the same samples at origin 0 still show the grid");
+				Assert::AreEqual(P, optOrigin0.dominantPeriodPx);
+				Assert::AreEqual(shiftedPhase, optOrigin0.dominantPhasePx, L"production phase moves by exactly the origin");
+				Assert::AreNotEqual(ph, optOrigin0.dominantPhasePx);
 			}
 		}
 	};

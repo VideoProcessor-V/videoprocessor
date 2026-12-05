@@ -253,9 +253,10 @@ namespace Tests
 				Assert::AreEqual(int64_t(0), anchorUs);
 
 				int64_t releasedAtSec = -1;
-				// In-test negative control (Rule 3): naive OD-2 Option 3 ("either alone resets hard bound") on the exact same stream.
-				int64_t naiveLastConfSec = 0;
-				bool naiveEverReleased = false;
+				// LS-IN-SIDT3 C7: the former "naive OD-2 Option 3" control was deleted: it was the test's own arithmetic (it set its own
+				// last-confirm second on every tick and then checked that it never aged), so it could not fail. The production discriminators
+				// are the per-tick LastConfirmUs() anchor assert (fails if classical A re-anchors the bound, i.e. Option 3) and the release
+				// asserts after the loop (fail if the bound stretches past 180 s).
 				for (int s = 1; s <= 200; ++s)
 				{
 					JointLatchInput in = BaseInput(s);
@@ -270,11 +271,6 @@ namespace Tests
 					// Adversarial late cut at t = 179 s must NOT push release past 180 s.
 					in.shotBoundary = (s == 179);
 
-					if (in.classicalValid && in.classicalNx == 1920 && in.classicalNy == 1080)
-						naiveLastConfSec = s; // naive Option 3: A resets hard bound every tick -> lock-without-release!
-					if (s - naiveLastConfSec >= 180)
-						naiveEverReleased = true;
-
 					const auto o = latch.Step(in);
 					// Classical A must NEVER move LastConfirmUs()!
 					Assert::AreEqual(anchorUs, latch.LastConfirmUs());
@@ -285,7 +281,6 @@ namespace Tests
 						break;
 					}
 				}
-				Assert::IsFalse(naiveEverReleased, L"negative control: naive classical-resets-bound stays locked past 180 s (Audit 100b H3 hazard)");
 				Assert::IsTrue(releasedAtSec > 0);
 				Assert::IsTrue(releasedAtSec <= 180);
 				Assert::IsTrue(latch.Counters().classicalHoldPauses > 0);

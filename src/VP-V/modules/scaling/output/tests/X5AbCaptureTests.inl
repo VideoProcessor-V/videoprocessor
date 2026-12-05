@@ -185,7 +185,11 @@
 
 			std::ofstream csv(outDir + "\\" + side + ".csv", std::ios::app);
 			Assert::IsTrue(csv.good(), L"cannot open the CSV");
-			csv << "case,side,frame,seq,valid,grain_scale,mean_w,mean_luma,cut,cut_rule,cut_state,cut_here,confirmed,cut_late,hash64,gpu_ms\n";
+			// SW-SCALE S04 N2: module_grain_scale = the module's own AdaptiveDownscale::Stats::grainScale, logged next to the
+			// test's per-block recomputation (grain_scale) instead of being overwritten by it. Appended last: the scorer
+			// (tools/x5ab-score.ps1) reads columns by name.
+			csv << "case,side,frame,seq,valid,grain_scale,mean_w,mean_luma,cut,cut_rule,cut_state,cut_here,confirmed,cut_late,hash64,gpu_ms,"
+				"module_grain_scale\n";
 
 			for (const auto& c : cases)
 			{
@@ -240,6 +244,7 @@
 				std::vector<uint16_t> half(static_cast<size_t>(c.w / 2) * (c.h / 2));
 				float prevMean = -1.0f;
 				double minGrainScale = 2.0, maxGrainScale = -1.0;
+				int framesRecomputed = 0, framesAtFloor = 0;
 				double minFrameLuma = 1e9, maxFrameLuma = -1.0;
 				for (int f = 0; f < c.frames; ++f)
 				{
@@ -382,7 +387,8 @@
 						Assert::IsTrue(module.PublishedGrainUsed(), L"SC-05: live P10g grain level must be used in gamma light");
 					const AdaptiveDownscale::Stats stats = module.LastStats();
 					// Compute actual per-frame mean grainScale from the live P10g block grid (HybridBlend::GrainBlockTerm).
-					double frameGrainScale = static_cast<double>(stats.grainScale);
+					const double moduleGrainScale = static_cast<double>(stats.grainScale);
+					double frameGrainScale = moduleGrainScale;
 					if (p10gTex && p10gTex->params.w > 0 && p10gTex->params.h > 0)
 					{
 						std::vector<float> p10gHost(static_cast<size_t>(p10gTex->params.w) * p10gTex->params.h * 4u, 0.0f);
@@ -396,6 +402,25 @@
 						for (size_t bi = 0; bi < nBlk; ++bi)
 							sumG += HybridBlend::GrainBlockTerm(p10gHost[bi * 4u], st.grainLo, st.grainHi, st.grainFloor, eScale);
 						frameGrainScale = sumG / static_cast<double>(nBlk);
+						++framesRecomputed;
+						// fp32 resolution of a mean of terms in [floor, 1] (a few roundings of <= 2^-24 each, averaged): < 1e-6.
+						if (frameGrainScale <= st.grainFloor + 1e-6)
+							++framesAtFloor;
+					}
+					// SW-SCALE S04 N2: the module's own value must AGREE with what the test recomputes. The module publishes a
+					// scalar marker, not the block mean (AdaptiveDownscale.cpp, Stats: grainScale = grainPublished ? 1 : grain_floor):
+					// with the P10g grid handed to it (SetGrainLevel above, every frame) a valid row must say "map in use" (exactly 1,
+					// grainFromShared), and only then is the per-block recomputation the grain term the blend applied. A module that
+					// ignores the published grid sits at grain_floor (the stuck-at-0.4 mutant) and fails here.
+					if (stats.valid)
+					{
+						if (p10gTex)
+							Assert::IsTrue(stats.grainFromShared && moduleGrainScale == 1.0,
+								(L"N2: published P10g grid but the module reports grainScale " + std::to_wstring(moduleGrainScale) +
+									L" (stuck at grain_floor = the grid was not used)").c_str());
+						else
+							Assert::IsTrue(moduleGrainScale == static_cast<double>(st.grainFloor) && frameGrainScale == moduleGrainScale,
+								L"N2: no P10g grid: the module's grainScale is grain_floor and nothing else is recomputed");
 					}
 					Assert::IsTrue(std::isfinite(frameGrainScale) && frameGrainScale >= st.grainFloor - 1e-4 && frameGrainScale <= 1.0 + 1e-4,
 						L"SC-05: per-frame grainScale must be finite and within [grainFloor, 1.0]");
@@ -433,10 +458,10 @@
 					prevMean = stats.meanLuma;
 					char row[320];
 					// cut_here / confirmed: filled in when the clip ends (marker @HERE@).
-					std::snprintf(row, sizeof(row), "%s,%s,%d,%llu,%d,%.6f,%.6f,%.3f,%d,%s,%s,@HERE@,%s,%016llx,%.3f\n", c.name.c_str(),
+					std::snprintf(row, sizeof(row), "%s,%s,%d,%llu,%d,%.6f,%.6f,%.3f,%d,%s,%s,@HERE@,%s,%016llx,%.3f,%.6f\n", c.name.c_str(),
 						side.c_str(), f, static_cast<unsigned long long>(sequence), stats.valid ? 1 : 0, frameGrainScale,
 						static_cast<double>(st.wBase) * frameGrainScale,
-						stats.meanLuma, cut, rule, state, late.c_str(), static_cast<unsigned long long>(hash), ms);
+						stats.meanLuma, cut, rule, state, late.c_str(), static_cast<unsigned long long>(hash), ms, moduleGrainScale);
 					rows.push_back(row);
 					rowSeqs.push_back(sequence);
 				}
@@ -453,9 +478,17 @@
 					csv << text;
 				}
 				Assert::IsTrue(rows.size() == static_cast<size_t>(c.frames), L"every requested clip frame must be written");
+				// SW-SCALE S04 N2: the old form let a value stuck at any constant below 1 pass (`|| max < 1 - 1e-4`), so a grain
+				// term stuck at grain_floor passed. Now (a) a clip whose grid was recomputed must not sit at grain_floor on every
+				// frame, and (b) a clip with varying content must move its per-frame grain term by more than its fp32 resolution
+				// (< 1e-6, see above; bar 1e-5 = 10x). A clip saturated with grain on every block of every frame can show neither
+				// and is not a valid A/B case for the grain term (the failure says so).
+				if (framesRecomputed > 0)
+					Assert::IsTrue(framesAtFloor < framesRecomputed,
+						L"N2: the recomputed grain term sits at grain_floor on every frame (stuck-at-floor, or a clip with no grain variation)");
 				if (c.frames >= 2 && (maxFrameLuma - minFrameLuma) > 1.0)
-					Assert::IsTrue((maxGrainScale - minGrainScale) > 1e-5 || maxGrainScale < 1.0 - 1e-4,
-						L"SC-05 / MEDIUM #13: live P10g grainScale must respond to real clip content (not stuck constant 1.0)");
+					Assert::IsTrue((maxGrainScale - minGrainScale) > 1e-5,
+						L"SC-05 / MEDIUM #13 / N2: live P10g grainScale must respond to real clip content (not stuck at any constant)");
 				if (p10gTex)
 					pl_tex_destroy(gpu, &p10gTex);
 				splitter.Release(gpu);
