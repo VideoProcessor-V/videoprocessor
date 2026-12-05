@@ -1166,6 +1166,7 @@
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\DejudderDecisionLegacyCopy.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\DejudderDecisionSequences.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanLegacyCopy.h" />
+    <ClInclude Include="..\VP-V\modules\scaling\output\tests\HybridWeightOracle.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanScenarios.h" />
     <ClInclude Include="..\VP-V\tests\support\RealClipLibrary.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelGolden.generated.h" />
