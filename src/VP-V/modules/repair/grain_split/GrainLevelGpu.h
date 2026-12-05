@@ -291,14 +291,6 @@ if (gv_li == 0u)
 				const int depth = ColorDepthOf(facts->repr.bits);
 				const double p10Scale = ScaleForHeight(h);
 				const int B = Gpu::BlockFor(p10Scale);
-				// The P10 split of this frame's full luma at ScaleForHeight(h) (hits LaneSlot directly at 1080p/4K/8K).
-				const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
-					Gpu::VariantFor(w, h, p10Scale, depth));
-				if (!split.Ok())
-					return Decline(out, c, std::string("grain split unavailable: ") + VpSkeleton::Token(split.cause));
-				// The code unit reads the plane's texture format: only the fit test needs it, and a plane without one declines.
-				if (plane->params.format == nullptr)
-					return Decline(out, c, "the source plane has no texture format");
 				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
 				{
 					const float cx0 = facts->crop.x0 < facts->crop.x1 ? facts->crop.x0 : facts->crop.x1;
@@ -324,11 +316,21 @@ if (gv_li == 0u)
 						ay1 = (std::max)(ay0 + 1, (std::min)(h, ay1));
 					}
 				}
+				// E3a: the owner splits exactly the key's rect (no crop = full plane); a full rect is the plain key (IsFull).
+				const Gpu::ActiveRect rect{ ax0, ay0, ax1, ay1 };
+				// The P10 split of the active rect at ScaleForHeight(h) (hits LaneSlot directly only when uncropped).
+				const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
+					Gpu::VariantFor(w, h, p10Scale, depth, rect));
+				if (!split.Ok())
+					return Decline(out, c, std::string("grain split unavailable: ") + VpSkeleton::Token(split.cause));
+				// The code unit reads the plane's texture format: only the fit test needs it, and a plane without one declines.
+				if (plane->params.format == nullptr)
+					return Decline(out, c, "the source plane has no texture format");
 				const bool hasActiveCrop = (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h);
 				const double cu = VpvGpu::CodeUnit(plane, facts->repr.bits, depth);
 				const Gpu::Frame* gs = Gpu::FrameOf(split);
 				float gvNScale = 1.0f;
-				bool fits = (Gpu::CheckFit(gs, w, h, B, p10Scale, cu, 0, req.seq) == Gpu::FitResult::Fits);
+				bool fits = (Gpu::CheckFit(gs, w, h, B, p10Scale, cu, 0, req.seq, rect) == Gpu::FitResult::Fits);
 				// P3-OPPORTUNITY-1b: Q6 depth-scaled LaneSlot P10 reuse on uncropped 8-bit/12-bit limited-range UNORM planes.
 				if (!fits && split.source == VpSkeleton::AcquireSource::LaneSlot &&
 					(depth == 8 || depth == 12) && !facts->fullRange && !hasActiveCrop &&
@@ -342,7 +344,7 @@ if (gv_li == 0u)
 						(depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && cu * DepthScale(12) == q6Cu) ||
 						(depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && cu * DepthScale(8) == q6Cu) ||
 						(depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
-					if (matchesTapLaw && Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq) == Gpu::FitResult::Fits)
+					if (matchesTapLaw && Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq, rect) == Gpu::FitResult::Fits)
 					{
 						const double ds = DepthScale(depth);
 						gvNScale = static_cast<float>(ds * ds);
