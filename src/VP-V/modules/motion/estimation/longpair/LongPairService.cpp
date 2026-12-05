@@ -2,15 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "LongPairService.h"
-#include "NvOpticalFlowHinted.h"
 
 #include <VP-V/core/PassTimerInbox.h>
-#include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
-
-#include <d3d11.h>
-#include <dxgi.h>
-#include <atlbase.h>
 
 #include <algorithm>
 #include <chrono>
@@ -48,155 +42,21 @@ namespace VpLongPair
 		// `mutex` and used after the unlock outlived its object).
 		std::mutex backendMutex;
 		ISeededBackend* backend = nullptr;
-		CComPtr<IDXGIAdapter> adapter;       // guarded by mutex; null = SetAdapter not called (the NVOF session refuses to run)
 		const MotionValidity::State* epochSource = nullptr;   // guarded by mutex (W1-C2a A7)
-
-		// GPU state, guarded by execMutex (the worker and RunNow share it).
-		std::mutex execMutex;
-		CComPtr<ID3D11Device> device;
-		CComPtr<ID3D11DeviceContext> context;
-		std::unique_ptr<NvOpticalFlow::HintedEngine> engine;
-		CComPtr<ID3D11Texture2D> luma[2], hintTex, flow[2], cost[2], flowRead[2], costRead[2];
-		int sizeW = 0, sizeH = 0;
-		SessionLatch latch;               // latched: the hinted session cannot run for now (visible reason; 30 s, then retried)
-		std::atomic<long> injectedRemoved{ 0 };   // test seam: a pending fake GetDeviceRemovedReason() result
+		// CFA-4: the NVOF session's owner. Used ONLY under executorMutex (held across the blocking run) and SetNvofExecutor takes the
+		// same mutex to replace it: once that returns, no thread is inside (or about to enter) the old owner. The pointer is guarded
+		// by `mutex`.
+		std::mutex executorMutex;
+		std::shared_ptr<INvofExecutor> executor;
 
 		explicit Impl(const Config& c) : config(c) {}
 
-		bool EnsureDevice(std::string& why)
+		static const char* NoSessionReason()
 		{
-			if (device)
-				return true;
-			const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-			CComPtr<IDXGIAdapter> a;
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				a = adapter;
-			}
-			if (!a)
-			{
-				why = NoAdapterReason();   // never guess a default adapter
-				return false;
-			}
-			CComPtr<ID3D11Device> d;
-			CComPtr<ID3D11DeviceContext> c;
-			if (FAILED(D3D11CreateDevice(a, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2,
-					D3D11_SDK_VERSION, &d, nullptr, &c)))
-			{
-				why = "cannot create its D3D11 device";
-				return false;
-			}
-			device = d;
-			context = c;
-			return true;
+			return "no NVOF session is bound (the vector engine's producer runs the long pair on its one session)";
 		}
 
-		static const char* NoAdapterReason()
-		{
-			return "SetAdapter was not called (no render adapter given: the long-pair NVOF session does not guess one)";
-		}
-
-		// Engine and textures first (the engine unregisters them), then the context and the device.
-		void DropDevice()
-		{
-			ReleaseEngine();
-			context.Release();
-			device.Release();
-		}
-
-		// A removed / reset device: release everything on it and latch visibly (the session is retried on a new device after
-		// the latch). Returns true when the device is gone; `why` is then the visible reason.
-		bool CheckDeviceFault(const char* during, std::string& why)
-		{
-			HRESULT hr = static_cast<HRESULT>(injectedRemoved.exchange(0));
-			if (hr == S_OK && device)
-				hr = device->GetDeviceRemovedReason();
-			if (hr == S_OK)
-				return false;
-			DropDevice();
-			why = DeviceRemovedText(static_cast<long>(hr), during);
-			latch.Latch(why, std::chrono::steady_clock::now());
-			return true;
-		}
-
-		// A failed Map (staging readback): latch visibly, never retry silently, never hand out stale or half-filled data.
-		bool ReadbackFailed(const char* what, HRESULT hr, std::string& why)
-		{
-			char hex[16];
-			std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(hr));
-			why = std::string("cannot read the ") + what + " back (Map failed " + hex + ")";
-			if (!CheckDeviceFault("the readback", why))
-				latch.Latch(why, std::chrono::steady_clock::now());
-			return false;
-		}
-
-		void ReleaseEngine()
-		{
-			engine.reset();   // unregisters its textures first
-			for (int i = 0; i < 2; ++i)
-			{
-				luma[i].Release(); flow[i].Release(); cost[i].Release(); flowRead[i].Release(); costRead[i].Release();
-			}
-			// MV7: the long pair's ring textures leave the governor's budget with the engine.
-			VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserLongPair);
-			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserLongPair, false);
-			hintTex.Release();
-			sizeW = sizeH = 0;
-		}
-
-		bool MakeTex(int w, int h, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex)
-		{
-			D3D11_TEXTURE2D_DESC desc{};
-			desc.Width = static_cast<UINT>(w); desc.Height = static_cast<UINT>(h);
-			desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format; desc.SampleDesc.Count = 1;
-			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
-			return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
-		}
-
-		bool EnsureSize(int w, int h, std::string& why)
-		{
-			if (engine && engine->IsOpen() && w == sizeW && h == sizeH)
-				return true;
-			ReleaseEngine();
-			const int gw = GridOf(w), gh = GridOf(h);
-			for (int i = 0; i < 2; ++i)
-				if (!MakeTex(w, h, NvOpticalFlow::Engine::InputFormat(), false, luma[i]) ||
-					!MakeTex(gw, gh, NvOpticalFlow::Engine::FlowFormat(), false, flow[i]) ||
-					!MakeTex(gw, gh, NvOpticalFlow::Engine::CostFormat(), false, cost[i]) ||
-					!MakeTex(gw, gh, NvOpticalFlow::Engine::FlowFormat(), true, flowRead[i]) ||
-					!MakeTex(gw, gh, NvOpticalFlow::Engine::CostFormat(), true, costRead[i]))
-				{
-					why = "cannot create its textures";
-					ReleaseEngine();
-					return false;
-				}
-			if (!MakeTex(gw, gh, NvOpticalFlow::Engine::FlowFormat(), false, hintTex))
-			{
-				why = "cannot create its hint texture";
-				ReleaseEngine();
-				return false;
-			}
-			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserLongPair, true);   // declared below once the engine is open
-			engine = std::make_unique<NvOpticalFlow::HintedEngine>();
-			if (!engine->Open(device, context, w, h, static_cast<NvOpticalFlow::Preset>(config.nvofPreset)))
-			{
-				why = engine->LastError();
-				engine.reset();
-				ReleaseEngine();
-				return false;
-			}
-			// MV7 (the long pair is the 3rd NVOF user): its textures and hint (the readback staging copies are system RAM), counted by the governor (VramUsers.h).
-			// Its own user at T2, SHEDDABLE (two levels: the ring, or none = the seeded search): the long pair is optional and goes before
-			// anything else; it must never share the producer's protected, fixed T0 user. When the service is wired it honours a shed grant.
-			VpSkeleton::VramUsers::Instance().DeclareSheddable(this, VpSkeleton::kUserLongPair, NvOpticalFlow::RingBytes(w, h, false, true), VpSkeleton::Tier::T2);
-			sizeW = w;
-			sizeH = h;
-			return true;
-		}
-
-		// The hinted (or unhinted) NVOF pair; false + why = take the fallback.
+		// The pair on the producer's one NVOF session (hinted when a hint was supplied and bound); false + why = take the fallback.
 		bool RunNvof(const Request& r, Field& out, std::string& why, bool& hintBound)
 		{
 			hintBound = false;
@@ -205,77 +65,30 @@ namespace VpLongPair
 				why = "long-pair NVOF off";
 				return false;
 			}
-			bool haveAdapter;
+			std::lock_guard<std::mutex> executorLock(executorMutex);
+			std::shared_ptr<INvofExecutor> owner;
 			{
 				std::lock_guard<std::mutex> lock(mutex);
-				haveAdapter = adapter.p != nullptr;
+				owner = executor;
 			}
-			if (!haveAdapter)
+			if (!owner)
 			{
-				// Not latched: it is a missing call, and SetAdapter makes the next pair run the session.
-				why = NoAdapterReason();
+				why = NoSessionReason();   // visible, not latched: binding the owner makes the next pair run on the session
 				return false;
 			}
-			// A device / driver / size / readback problem is latched for 30 s, then the session is tried again (a busy engine or
-			// one odd frame size must not disable the service for the whole process).
-			if (latch.Blocked(std::chrono::steady_clock::now(), why))
+			std::vector<int16_t> resampled;
+			NvofJob job;
+			job.lumaA = r.a.data();
+			job.lumaB = r.b.data();
+			job.w = r.w;
+			job.h = r.h;
+			if (r.hasHint && ResampleHint(r.hint, r.w, r.h, resampled))
+				job.hint = &resampled;
+			Field tmp;   // `out` is only set when the owner finished the whole pair
+			if (!owner->RunNvofLongPair(job, tmp, why, hintBound))
+			{
+				hintBound = false;
 				return false;
-			if (device && CheckDeviceFault("the start of the pair", why))
-				return false;
-			if (!EnsureDevice(why))
-			{
-				latch.Latch(why, std::chrono::steady_clock::now());
-				return false;
-			}
-			if (!EnsureSize(r.w, r.h, why))
-			{
-				if (!CheckDeviceFault("opening the session", why))
-					latch.Latch(why, std::chrono::steady_clock::now());
-				return false;
-			}
-			context->UpdateSubresource(luma[0], 0, nullptr, r.a.data(), static_cast<UINT>(r.w), 0);
-			context->UpdateSubresource(luma[1], 0, nullptr, r.b.data(), static_cast<UINT>(r.w), 0);
-			ID3D11Texture2D* hintForRun = nullptr;
-			if (r.hasHint)
-			{
-				std::vector<int16_t> s;
-				if (ResampleHint(r.hint, r.w, r.h, s))
-				{
-					context->UpdateSubresource(hintTex, 0, nullptr, s.data(), static_cast<UINT>(GridOf(r.w) * 4), 0);
-					hintForRun = hintTex;
-					hintBound = true;
-				}
-			}
-			if (!engine->Run(luma[0], luma[1], hintForRun, flow[0], flow[1], cost[0], cost[1]))
-			{
-				why = engine->LastError();
-				if (CheckDeviceFault("the NVOF execute", why))
-					return false;
-				latch.NoteExecuteFailure(why, std::chrono::steady_clock::now());
-				return false;
-			}
-			latch.NoteSuccess();
-			const int gw = GridOf(r.w), gh = GridOf(r.h);
-			for (int i = 0; i < 2; ++i)
-			{
-				context->CopyResource(flowRead[i], flow[i]);
-				context->CopyResource(costRead[i], cost[i]);
-			}
-			// Read into a local field; `out` is only set when every Map succeeded.
-			Field tmp;
-			tmp.gridW = gw;
-			tmp.gridH = gh;
-			for (int i = 0; i < 2; ++i)
-			{
-				std::vector<int16_t>& v = i == 0 ? tmp.forward : tmp.backward;
-				std::vector<uint8_t>& c = i == 0 ? tmp.forwardCost : tmp.backwardCost;
-				v.resize(static_cast<size_t>(gw) * gh * 2);
-				c.resize(static_cast<size_t>(gw) * gh);
-				HRESULT hr = S_OK;
-				if (!NvOpticalFlow::ReadStagingRows(context, flowRead[i], gh, static_cast<size_t>(gw) * 4, reinterpret_cast<uint8_t*>(v.data()), hr))
-					return ReadbackFailed("flow", hr, why);
-				if (!NvOpticalFlow::ReadStagingRows(context, costRead[i], gh, static_cast<size_t>(gw), c.data(), hr))
-					return ReadbackFailed("cost", hr, why);
 			}
 			out = std::move(tmp);
 			return true;
@@ -288,11 +101,8 @@ namespace VpLongPair
 			res.ticket = r.ticket;
 			res.why.hintSupplied = r.hasHint;
 			std::string why;
-			bool nvof = false, hintBound = false;
-			{
-				std::lock_guard<std::mutex> lock(execMutex);
-				nvof = RunNvof(r, res.field, why, hintBound);
-			}
+			bool hintBound = false;
+			const bool nvof = RunNvof(r, res.field, why, hintBound);
 			if (nvof)
 			{
 				res.ok = true;
@@ -389,46 +199,25 @@ namespace VpLongPair
 		impl->wake.notify_all();
 		if (impl->worker.joinable())
 			impl->worker.join();
-		// The engine first (it unregisters its textures), then the device: Impl members release in that order via ReleaseEngine.
-		std::lock_guard<std::mutex> lock(impl->execMutex);
-		impl->ReleaseEngine();
 	}
 
-	// Same adapter = same LUID (a re-enumerated COM object for the same GPU is not a change); an unreadable desc counts as different.
-	static bool SameAdapter(IDXGIAdapter* a, IDXGIAdapter* b)
+	void Service::SetNvofExecutor(std::shared_ptr<INvofExecutor> executor)
 	{
-		if (a == b)
-			return true;
-		if (!a || !b)
-			return false;
-		DXGI_ADAPTER_DESC da{}, db{};
-		if (FAILED(a->GetDesc(&da)) || FAILED(b->GetDesc(&db)))
-			return false;
-		return da.AdapterLuid.LowPart == db.AdapterLuid.LowPart && da.AdapterLuid.HighPart == db.AdapterLuid.HighPart;
-	}
-
-	void Service::SetAdapter(IDXGIAdapter* adapter)
-	{
-		// Same lock order as the GPU path (execMutex, then mutex). A different adapter drops the device built on the old one and
-		// clears the latch, so the next pair opens the session on the new adapter at once. Null = not set: the NVOF session
-		// refuses to run (visibly) rather than guessing the default adapter.
-		std::lock_guard<std::mutex> exec(impl->execMutex);
-		bool changed;
 		{
 			std::lock_guard<std::mutex> lock(impl->mutex);
-			changed = !SameAdapter(impl->adapter.p, adapter);
-			impl->adapter = adapter;
+			if (impl->executor == executor)
+				return;
 		}
-		if (changed)
-		{
-			impl->DropDevice();
-			impl->latch.Clear();
-		}
+		// Waits for a pair in flight on the old owner, then swaps (the old owner is no longer referenced by this service).
+		std::lock_guard<std::mutex> executorLock(impl->executorMutex);
+		std::lock_guard<std::mutex> lock(impl->mutex);
+		impl->executor = std::move(executor);
 	}
 
-	void Service::InjectDeviceRemovedForTest(long hr)
+	bool Service::NvofExecutorBound() const
 	{
-		impl->injectedRemoved = hr;
+		std::lock_guard<std::mutex> lock(impl->mutex);
+		return impl->executor != nullptr;
 	}
 
 	void Service::SetBackend(ISeededBackend* backend)
