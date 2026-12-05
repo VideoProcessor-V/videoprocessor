@@ -184,6 +184,8 @@ inline const std::vector<ProductRow>& ProductRows()
         { kRoomLight, "colour/appearance", kExpectedRoomLightUnit, "" },
         // FACE-C: face.mask (id 37), owner fill backed by the unit's own YuNet worker (input/source_analysis/face/FaceMaskFill.h); default OFF.
         { kFaceMask, "input/source_analysis/face", kExpectedFaceMaskUnit, "" },
+        // CF-D D1: rebased_planes (id 38), the re-base stage's output planes as views; owner fill = scaling/rebase (RebaseOwnerFills.cpp).
+        { kRebasedPlanes, "scaling/rebase", kExpectedRebaseUnit, "" },
     };
     return rows;
 }

@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "counts": {
-  "R": 30,
+  "R": 34,
   "X": 3,
   "N": 1,
   "NP": 35
@@ -315,7 +315,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       447,
+       584,
        "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
       ]
      ],
@@ -334,7 +334,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       465,
+       602,
        "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
       ]
      ],
@@ -542,6 +542,7 @@
    "producer_files": [
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuProducts.cpp",
+    "scaling/rebase/RebasedPlanes.h",
     "repair/grain_split/GrainSplitVariantOwner.h"
    ],
    "producer_text": "grain split pass",
@@ -583,19 +584,33 @@
      "status": "R",
      "evidence": [
       [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       284,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
-      ],
-      [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       336,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+       "scaling/rebase/RebasedPlanes.h",
+       94,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
      "kind": "",
      "note": "INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b",
      "interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
+    },
+    {
+     "input": "kRebasedPlanes",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "scaling/rebase/RebasedPlanes.h",
+       66,
+       "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
+      ]
+     ],
+     "kind": "",
+     "note": "",
+     "interim": ""
     }
    ]
   },
@@ -610,7 +625,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B2",
    "producer_files": [
-    "repair/grain_split/GrainSplitVariantOwner.h"
+    "repair/grain_split/GrainSplitVariantOwner.h",
+    "scaling/rebase/RebasedPlanes.h"
    ],
    "producer_text": "grain split chroma owner fill (Acquire)",
    "reserved": false,
@@ -627,14 +643,28 @@
      "status": "R",
      "evidence": [
       [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       284,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
-      ],
+       "scaling/rebase/RebasedPlanes.h",
+       94,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
+      ]
+     ],
+     "kind": "",
+     "note": "",
+     "interim": ""
+    },
+    {
+     "input": "kRebasedPlanes",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
       [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       336,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+       "scaling/rebase/RebasedPlanes.h",
+       66,
+       "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
       ]
      ],
      "kind": "",
@@ -657,6 +687,7 @@
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
     "input/source_analysis/lane/LaneGpuJobs.h",
+    "scaling/rebase/RebasedPlanes.h",
     "input/source_analysis/regions/P11CropFill.h"
    ],
    "producer_text": "region block statistics pass",
@@ -680,8 +711,8 @@
       ],
       [
        "input/source_analysis/regions/P11CropFill.h",
-       184,
-       "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
+       267,
+       "const VpSkeleton::AcquireResult split = rgb ? VpSkeleton::AcquireResult() : memo.Acquire(VpSkeleton::kP10Grain"
       ]
      ],
      "kind": "",
@@ -717,14 +748,33 @@
      "status": "R",
      "evidence": [
       [
-       "input/source_analysis/regions/P11CropFill.h",
-       152,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+       "scaling/rebase/RebasedPlanes.h",
+       94,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
      "kind": "",
      "note": "INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged))",
      "interim": "interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
+    },
+    {
+     "input": "kRebasedPlanes",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "scaling/rebase/RebasedPlanes.h",
+       66,
+       "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
+      ]
+     ],
+     "kind": "",
+     "note": "",
+     "interim": ""
     }
    ]
   },
@@ -1128,7 +1178,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B3",
    "producer_files": [
-    "repair/grain_split/BandMemoFill.h"
+    "repair/grain_split/BandMemoFill.h",
+    "scaling/rebase/RebasedPlanes.h"
    ],
    "producer_text": "band memo owner fill (Acquire); readers: interpolator, debander, detail pulse, texture restore, temporal detail",
    "reserved": false,
@@ -1146,8 +1197,27 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       398,
+       473,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
+      ]
+     ],
+     "kind": "",
+     "note": "",
+     "interim": ""
+    },
+    {
+     "input": "kRebasedPlanes",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "scaling/rebase/RebasedPlanes.h",
+       66,
+       "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
       ]
      ],
      "kind": "",
@@ -1339,6 +1409,25 @@
    "lane": "-",
    "producer_files": [
     "input/source_analysis/face/FaceMaskFill.h"
+   ],
+   "producer_text": "",
+   "reserved": false,
+   "no_producer": false,
+   "no_producer_owner": "",
+   "edges": []
+  },
+  {
+   "id": "kRebasedPlanes",
+   "label": "rebased_planes",
+   "token": "rebased_planes",
+   "name": "re-based source planes (views)",
+   "backend": "RenderOnly",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [
+    "scaling/rebase/RebaseOwnerFills.cpp"
    ],
    "producer_text": "",
    "reserved": false,
@@ -2208,6 +2297,22 @@
     "kTdAnchorRefs"
    ],
    [
+    "kRebasedPlanes",
+    "kBandMemo"
+   ],
+   [
+    "kRebasedPlanes",
+    "kP10GrainSplit"
+   ],
+   [
+    "kRebasedPlanes",
+    "kP10cGrainSplitChroma"
+   ],
+   [
+    "kRebasedPlanes",
+    "kP11RegionBlockStats"
+   ],
+   [
     "kRefinedField",
     "kTdMaps"
    ],
@@ -2381,24 +2486,25 @@
    "kP0RebaseDecision",
    "kP13SourceRing",
    "kEdgeMap",
-   "kP10cGrainSplitChroma",
    "kP1HalfLuma",
-   "kBandMemo",
    "kP2VectorPair",
    "kP2mMatcherPair",
    "kP3AnalysisField",
    "kP4SourceStats",
-   "kP10GrainSplit",
-   "kP10gGrainLevel",
-   "kP11RegionBlockStats",
-   "kCodingEvidence",
-   "kP12LightLevel",
    "kP5MonitorTiles",
    "kP6EntranceAhead",
    "kP7CameraFit",
    "kP7gCameraGuide",
    "kP8CameraLabels",
    "kP9CameraSmoothed",
+   "kRebasedPlanes",
+   "kBandMemo",
+   "kP10GrainSplit",
+   "kP10cGrainSplitChroma",
+   "kP10gGrainLevel",
+   "kP11RegionBlockStats",
+   "kCodingEvidence",
+   "kP12LightLevel",
    "kQualityPattern",
    "kQualityPatternCausal",
    "kRefinedField",
@@ -2420,24 +2526,25 @@
    "kP0RebaseDecision": 0,
    "kP13SourceRing": 0,
    "kEdgeMap": 1,
-   "kP10cGrainSplitChroma": 1,
    "kP1HalfLuma": 0,
-   "kBandMemo": 1,
    "kP2VectorPair": 1,
    "kP2mMatcherPair": 1,
    "kP3AnalysisField": 2,
    "kP4SourceStats": 1,
-   "kP10GrainSplit": 2,
-   "kP10gGrainLevel": 3,
-   "kP11RegionBlockStats": 3,
-   "kCodingEvidence": 4,
-   "kP12LightLevel": 4,
    "kP5MonitorTiles": 0,
    "kP6EntranceAhead": 3,
    "kP7CameraFit": 2,
    "kP7gCameraGuide": 3,
    "kP8CameraLabels": 3,
    "kP9CameraSmoothed": 3,
+   "kRebasedPlanes": 0,
+   "kBandMemo": 1,
+   "kP10GrainSplit": 2,
+   "kP10cGrainSplitChroma": 1,
+   "kP10gGrainLevel": 3,
+   "kP11RegionBlockStats": 3,
+   "kCodingEvidence": 4,
+   "kP12LightLevel": 4,
    "kQualityPattern": 5,
    "kQualityPatternCausal": 5,
    "kRefinedField": 4,

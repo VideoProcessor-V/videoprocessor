@@ -8,6 +8,10 @@
 //
 // Variant axes served: size (the plane's width x height), scale (ScaleAxis: eighths of the law's Scale, 0 = 1.0) and code
 // unit (the signal's colour depth in bits; the code unit itself is derived from the plane's bit encoding, CodeUnit()).
+// Also the STAGE axis (CF-D D2): stage 0 = the P13 source planes (the default), StageAfter(scaling.rebase) = the re-based slot planes the
+// re-base stage published (kRebasedPlanes, scaling/rebase/RebasedPlanes.h): the same kernels on whichever planes the key's stage names. And,
+// for a ONE-PLANE RGB frame (CF-D D3), the PLANE axis of the luma owner: plane 1..3 = the R, G, B component split on the luma law (a
+// YCbCr luma key keeps plane 0; an RGB source has no plane-0 luma).
 // Also the crop axis (E3a): a rectangle of THIS plane's pixels (the key's cropX/Y/W/H). A key with no crop is the whole
 // plane, never clamped by what P13 knows about the picture; a key with a crop is clamped to exactly that rect, and the
 // produced Frame carries it (Frame::active) so CheckFit tells the two apart. The law is GrainSplit::DefaultParams();
@@ -31,6 +35,7 @@
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/scaling/rebase/RebasedPlanes.h>
 
 #include <libplacebo/colorspace.h>
 
@@ -79,9 +84,12 @@ namespace GrainSplit
 		// number of eighths >= 1 gets kScaleAxisUnrepresentable, which the owner refuses (a structural guard, rule 5).
 		// `rect` (E3a) is the active picture rect in the plane's own pixels; the key's crop is set only when it is not the
 		// full plane, so a full-plane rect never makes a second spot.
-		inline VpSkeleton::VariantKey VariantFor(int w, int h, double scale, int colorDepth, const ActiveRect& rect = ActiveRect{})
+		// `stage` (CF-D D2): 0 = the source planes, StageAfter(scaling.rebase) = the re-based slot planes (the plane's own size at that stage).
+		inline VpSkeleton::VariantKey VariantFor(int w, int h, double scale, int colorDepth, const ActiveRect& rect = ActiveRect{},
+			uint8_t stage = 0)
 		{
 			VpSkeleton::VariantKey k;
+			k.stage = stage;
 			k.width = static_cast<uint32_t>(w);
 			k.height = static_cast<uint32_t>(h);
 			k.scale = ScaleAxis(scale);
@@ -103,9 +111,9 @@ namespace GrainSplit
 		// The variant key of a chroma split (kP10cGrainSplitChroma) for chroma plane `plane` (1 = Cb, 2 = Cr; any other value
 		// is rejected visibly by ChromaReserveFor / FillChroma). Negative values map to 255 so they never wrap into 1 or 2.
 		inline VpSkeleton::VariantKey ChromaVariantFor(int plane, int w, int h, double scale, int colorDepth,
-			const ActiveRect& rect = ActiveRect{})
+			const ActiveRect& rect = ActiveRect{}, uint8_t stage = 0)
 		{
-			VpSkeleton::VariantKey k = VariantFor(w, h, scale, colorDepth, rect);
+			VpSkeleton::VariantKey k = VariantFor(w, h, scale, colorDepth, rect, stage);
 			k.plane = static_cast<uint8_t>(plane >= 0 && plane < 256 ? plane : 255);
 			return k;
 		}
@@ -121,9 +129,10 @@ namespace GrainSplit
 			Frame cr;
 		};
 
-		inline VpSkeleton::VariantKey ChromaPairVariantFor(int w, int h, double scale, int colorDepth, const ActiveRect& rect = ActiveRect{})
+		inline VpSkeleton::VariantKey ChromaPairVariantFor(int w, int h, double scale, int colorDepth, const ActiveRect& rect = ActiveRect{},
+			uint8_t stage = 0)
 		{
-			VpSkeleton::VariantKey k = ChromaVariantFor(1, w, h, scale, colorDepth, rect);
+			VpSkeleton::VariantKey k = ChromaVariantFor(1, w, h, scale, colorDepth, rect, stage);
 			k.param0 = kChromaPairParam;
 			return k;
 		}
@@ -140,14 +149,14 @@ namespace GrainSplit
 			static uint32_t ServedAxes()
 			{
 				return VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
-					| VpSkeleton::VariantKey::kAxisCrop;
+					| VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisPlane;
 			}
 
 			static uint32_t ChromaServedAxes()
 			{
 				return VpSkeleton::VariantKey::kAxisPlane | VpSkeleton::VariantKey::kAxisSize
 					| VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
-					| VpSkeleton::VariantKey::kAxisParam0 | VpSkeleton::VariantKey::kAxisCrop;
+					| VpSkeleton::VariantKey::kAxisParam0 | VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisStage;
 			}
 
 			// The reserve of a variant (OwnerFill::reserveFor): every texture its fill makes, by the unit's one size law
@@ -155,7 +164,7 @@ namespace GrainSplit
 			// (nothing is made for it).
 			static uint64_t ReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || v.plane != 0 || !ScaleAxisServed(v.scale))
+				if (v.width == 0 || v.height == 0 || v.plane > 3 || !ScaleAxisServed(v.scale))   // plane 1..3: an RGB component (D3)
 					return 0;
 				return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
 			}
@@ -278,16 +287,24 @@ namespace GrainSplit
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "grain split variant: no GPU context");
-				if (v.width == 0 || v.height == 0 || v.plane != 0) return Decline(out, "grain split variant: a luma size is required");
+				if (v.width == 0 || v.height == 0 || v.plane > 3) return Decline(out, "grain split variant: a luma size is required");
 				if (!ScaleAxisServed(v.scale)) return Decline(out, "grain split variant: Scale not a whole number of eighths (not served)");
-				// The producer chain: the frame's luma plane from P13 (never a private source).
-				const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
-				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
-				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
-					return Decline(out, "grain split variant: no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
-				if (facts->rgb)
-					return Decline(out, "grain split variant: RGB source has no luma plane");
-				const pl_tex plane = static_cast<pl_tex>(src.gpu.resource);
+				// The producer chain: the frame's luma plane from P13 at stage 0, from the re-based planes (kRebasedPlanes) at their stage, or the
+				// offered one-plane RGB frame (never a private source).
+				const VpRebase::RebasedPlanes::SourceSetRef src =
+					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 1, v.width, v.height);
+				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
+				if (!src.Ok())
+					return Decline(out, "grain split variant: " + src.why);
+				// CF-D D3: a one-plane RGB frame has no luma; its R, G, B are split one component at a time on the same law (plane 1..3).
+				if (facts->rgb && v.plane == 0)
+					return Decline(out, "grain split variant: RGB source has no luma plane (ask plane 1..3 = the R, G, B component)");
+				if (!facts->rgb && v.plane != 0)
+					return Decline(out, "grain split variant: a component plane is for an RGB source (a YCbCr source has one luma split)");
+				const pl_tex plane = src.first;
+				const int component = facts->rgb ? VpRebase::RebasedPlanes::ComponentOfChannel(*facts, 0, int(v.plane) - 1) : 0;
+				if (component < 0 || plane->params.format == nullptr || component >= plane->params.format->num_components)
+					return Decline(out, "grain split variant: the RGB channel is not in the plane's texture format / component mapping");
 				if (static_cast<uint32_t>(plane->params.w) != v.width || static_cast<uint32_t>(plane->params.h) != v.height)
 					return Decline(out, "grain split variant: the source plane is not the requested size");
 				const double scale = ScaleOfAxis(v.scale);
@@ -303,7 +320,7 @@ namespace GrainSplit
 				const int ax0 = rect.x0, ay0 = rect.y0, ax1 = rect.x1, ay1 = rect.y1;
 				const std::shared_ptr<Held> held = std::make_shared<Held>();
 				Splitter splitter;   // holds no texture: every one is the context's (held->textures)
-				if (!splitter.Compute(*req.gpu, plane, 0, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, false))
+				if (!splitter.Compute(*req.gpu, plane, component, cu, scale, B, law, req.seq, held->textures, ax0, ay0, ax1, ay1, false))
 					return Decline(out, "grain split variant: " + splitter.LastError());
 				held->frame = splitter.Out();
 				out.gpu.resource = &held->frame;
@@ -332,11 +349,13 @@ namespace GrainSplit
 						: "grain split chroma variant: chroma plane 1 (Cb) or 2 (Cr) and non-zero size are required");
 				if (!ScaleAxisServed(v.scale))
 					return DeclineChroma(out, "grain split chroma variant: Scale not a whole number of eighths (not served)");
-				// Producer chain: source planes and encoding facts from P13 (never a private source).
-				const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
-				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
-				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
-					return DeclineChroma(out, "grain split chroma variant: no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
+				// Producer chain: source planes and encoding facts from P13 at stage 0, from the re-based planes at their stage (plane 2 = the
+				// first chroma plane, the size the key names); never a private source.
+				const VpRebase::RebasedPlanes::SourceSetRef src =
+					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 2, v.width, v.height);
+				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
+				if (facts == nullptr || (v.stage != 0 && !src.Ok()))
+					return DeclineChroma(out, "grain split chroma variant: " + src.why);
 				if (facts->rgb)
 					return DeclineChroma(out, "grain split chroma variant: RGB source has no chroma plane");
 
