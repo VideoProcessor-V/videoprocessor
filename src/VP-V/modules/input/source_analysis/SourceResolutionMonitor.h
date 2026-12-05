@@ -153,6 +153,7 @@ namespace SourceResolutionMonitor
 		bool nativeReadbackFailed = false;   // W23-NEON-M5: D3D11 staging creation failed -> blocking libplacebo readback
 		unsigned long long aheadReWalkFrames = 0;   // queued frames walked again in the current look-ahead era (after a reset)
 		std::string aheadReWalkCause;               // why that era began (the discontinuity cause or "frame-bound mode changed")
+		unsigned long long postedDropped = 0;       // PostDiscontinuity causes dropped by the queue bound (no frame ran to apply them); shown by Describe
 	};
 
 	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
@@ -849,6 +850,7 @@ namespace SourceResolutionMonitor
 		std::mutex postMutex;                               // leaf lock: postedCauses (PostDiscontinuity)
 		std::vector<std::string> postedCauses;
 		std::atomic<bool> postedAny{ false };
+		std::atomic<unsigned long long> postedDropped{ 0 };   // causes dropped by the queue bound (shown by Describe, never silent)
 		void ApplyPostedDiscontinuities();                  // render thread, at a frame boundary
 		std::string pendingCauseText, renderCauseText;
 		bool haveRenderCause = false;
