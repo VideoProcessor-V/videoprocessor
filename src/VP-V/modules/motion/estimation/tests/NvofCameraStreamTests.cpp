@@ -832,9 +832,8 @@ namespace VideoProcessorTest
 		// VRAM: the camera's textures (its flow / cost ring and these seed textures) are held by SHEDDABLE users (spec 5): the
 		// sheddable users together hold at least the ring (2 x grid x 5 B) plus both seed textures (w x h x texel size each).
 		// Fails on the base: there was no camera stream and no CameraSeedFieldOf; the bridge read the shared (hinted) seed.
-		// Negative control: a fresh engine with the camera NOT wanted forwards CameraSeedFieldOf to SeedFieldOf (same answer, same
-		// pair and textures); with no matcher bound here SeedFieldOf answers false, so the camera-off engine must NOT make a seed from
-		// the P2 pair that exists for the same frames.
+		// Negative control (reviewer R7 M2): a fresh engine with the camera NOT wanted answers NO camera seed (the real engine never
+		// forwards to SeedFieldOf and never makes one from the P2 pair that exists for the same frames).
 		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSeedIsTheCameraFlowInTheSeedLayoutOnHardware)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1005,20 +1004,18 @@ namespace VideoProcessorTest
 				std::to_string(ring + seedBytes)).c_str());
 			Assert::IsTrue(snap.unpopulated.empty(), L"no active user is undeclared");
 
-			// Negative control: camera not wanted -> CameraSeedFieldOf forwards to SeedFieldOf, never a seed made from the P2 pair.
+			// Negative control (R7 M2): camera not wanted -> the real engine's CameraSeedFieldOf answers no seed (it never forwards to
+			// the shared seed and never makes one from the P2 pair). The case where SeedFieldOf DOES answer is pinned on CPU
+			// (VectorEngineSeedFieldTests::TheCameraSeedIsAbsentWithoutACameraConsumingProducer).
 			VpMotion::VectorEngine plainEngine;
 			Served plain;
 			run(false, plainEngine, plain);
 			Assert::IsFalse(plain.skipped);
 			Assert::IsTrue(plain.pair != nullptr, L"the camera-off run has P2 pairs");
-			VpMotion::SeedField shared;
-			const bool sharedSeed = plainEngine.SeedFieldOf(plain.to, shared);
-			VpMotion::SeedField forwarded;
-			const bool cameraSeed = plainEngine.CameraSeedFieldOf(plain.to, forwarded);
-			Assert::AreEqual(sharedSeed, cameraSeed, L"camera off: CameraSeedFieldOf answers as SeedFieldOf");
-			Assert::IsTrue(forwarded.fwd == shared.fwd && forwarded.pairTo == shared.pairTo && forwarded.pairFrom == shared.pairFrom,
-				L"camera off: the same seed (no camera textures)");
-			Assert::IsFalse(cameraSeed, L"no matcher is bound here, so the shared seed is absent and no seed is made from the P2 pair");
+			Assert::IsFalse(plain.pair->camera != nullptr, L"camera off: no camera flow rides with the pair");
+			VpMotion::SeedField none;
+			Assert::IsFalse(plainEngine.CameraSeedFieldOf(plain.to, none), L"camera off: no camera seed for a pair that exists in P2");
+			Assert::IsTrue(none.fwd == nullptr && none.bwd == nullptr, L"and no textures");
 		}
 
 	private:
