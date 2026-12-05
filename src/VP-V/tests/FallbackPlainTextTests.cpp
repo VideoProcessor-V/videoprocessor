@@ -12,6 +12,9 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackPlainText.h>
 
+#include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -20,6 +23,20 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace FallbackPlainTextTest
 {
+	// PKG-INA1 T5: the repository root from this file's path (as SettingsTestSupport.h does), and a whole-file read.
+	inline std::string RepoRoot()
+	{
+		std::string path = __FILE__;
+		std::replace(path.begin(), path.end(), '/', '\\');
+		const size_t src = path.rfind("\\src\\");
+		return src == std::string::npos ? std::string() : path.substr(0, src + 1);
+	}
+	inline std::string ReadSource(const std::string& relative)
+	{
+		std::ifstream file(RepoRoot() + relative, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	}
+
 	TEST_CLASS(FallbackPlainTextTests)
 	{
 	public:
@@ -85,6 +102,32 @@ namespace FallbackPlainTextTest
 				if (sid.find('_') != std::string::npos || sid.find('.') != std::string::npos)
 					Assert::IsTrue(notice.find(sid) == std::string::npos, L"technical id must not leak verbatim");
 			}
+		}
+
+		// PKG-INA1 T5: the lost-DV-metadata row is "Dolby Vision metadata" (mapped above, engaged by DvHostStage); the
+		// test-only id "dv_metadata_lost" is retired with its builder and the MetadataHolder adapter. No source in the
+		// signal module emits it as a string literal, it is not a catalog id, and it has no sentence of its own.
+		// Fails on c9a7edae8: DvFallbacks.h still returns "dv_metadata_lost" from DvMetadataLostId().
+		TEST_METHOD(RetiredDvMetadataLostIdAppearsNowhere)
+		{
+			const std::string quoted = "\"dv_metadata_lost\"";
+			const char* sources[] = { "src\\VP-V\\modules\\input\\signal\\DvFallbacks.h",
+				"src\\VP-V\\modules\\input\\signal\\DvResyncReader.h", "src\\VP-V\\modules\\input\\signal\\ResyncCore.cpp",
+				"src\\VP-V\\core\\FallbackCatalog.h", "src\\VP-V\\core\\FallbackPlainText.h" };
+			for (const char* relative : sources)
+			{
+				const std::string text = ReadSource(relative);
+				const std::wstring name(relative, relative + std::char_traits<char>::length(relative));
+				Assert::IsFalse(text.empty(), (L"source found from __FILE__: " + name).c_str());
+				Assert::IsTrue(text.find(quoted) == std::string::npos, (L"retired id still emitted in " + name).c_str());
+			}
+			// Negative control on the same reader: the live id is found where it is mapped.
+			Assert::IsTrue(ReadSource("src\\VP-V\\core\\FallbackPlainText.h").find("\"Dolby Vision metadata\"") != std::string::npos,
+				L"the live row's id is read from FallbackPlainText.h");
+			const std::vector<std::string> ids = FallbackCatalog::AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), "dv_metadata_lost") == ids.end(), L"not a catalog id");
+			Assert::AreEqual(std::string(""), std::string(FallbackPlainText::Sentence("dv_metadata_lost")), L"no sentence of its own");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence("Dolby Vision metadata")).empty(), L"the live row keeps its sentence");
 		}
 
 		TEST_METHOD(ReasonIsAppendedInBrackets)
