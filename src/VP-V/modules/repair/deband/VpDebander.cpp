@@ -609,8 +609,23 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
 	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
 
+	std::string Module::ProductFallbackReason() const
+	{
+		std::string joined;
+		for (const std::string* reason : { &lastGrainGuardFallback, &lastBandMemoFallback, &lastJndFallback, &lastEdgeMapFallback })
+		{
+			if (reason->empty())
+				continue;
+			if (!joined.empty())
+				joined += "; ";
+			joined += *reason;
+		}
+		return joined;
+	}
+
 	void Module::Release(pl_gpu gpu)
 	{
+		lastApplyFailed = false;
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 			{
@@ -782,6 +797,13 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 	}
 
 	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot)
+	{
+		const bool ok = ApplyImpl(gpu, dispatch, source, params, result, slot);
+		lastApplyFailed = !ok;
+		return ok;
+	}
+
+	bool Module::ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot)
 	{
 		error.clear();
 		tdRead = TdProducts::ReadToday(TdProducts::Consumer::Deband);   // absent in reset 1: nothing below changes

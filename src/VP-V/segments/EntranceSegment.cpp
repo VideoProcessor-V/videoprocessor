@@ -1398,18 +1398,16 @@ namespace EntranceSegment
 				debandFailLogged = debander.LastError();
 			}
 		};
-		auto syncDebandProductFallback = [&]()
+		auto syncDebandProductFallback = [&](const char* productId)
 		{
-			const std::string& gWhy = debander.LastGrainGuardFallback();
-			const std::string& bWhy = debander.LastBandMemoFallback();
-			const std::string& pWhy = !gWhy.empty() ? gWhy : bWhy;
+			const std::string pWhy = debander.ProductFallbackReason();
 			if (!pWhy.empty())
 			{
-				const FallbackCatalog::Decision pd = FallbackCatalog::ProductFallback("product.debander", pWhy);
+				const FallbackCatalog::Decision pd = FallbackCatalog::ProductFallback(productId, pWhy);
 				host.EngageFallback(pd.id, pd.reason);
 			}
 			else
-				host.ReleaseFallback("product.debander");
+				host.ReleaseFallback(productId);
 		};
 		if (run.path == Path::Main)
 		{
@@ -1437,7 +1435,7 @@ namespace EntranceSegment
 			{
 				frame = debanded;
 				run.debandRan = true;
-				syncDebandProductFallback();
+				syncDebandProductFallback("product.debander");
 			}
 			else
 			{

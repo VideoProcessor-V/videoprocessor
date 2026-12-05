@@ -1030,7 +1030,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     const FallbackCatalog::DebandPlan debandPlan = FallbackCatalog::PlanDeband(
         h.debandYieldedToVp,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
-        h.debander.Failures() > 0,
+        h.debander.LastApplyFailed(),
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError());
     h.SyncFallback(debandPlan.fallback);
@@ -1038,7 +1038,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.vpvSettings.debandVp != "off",
         h.debandYieldedToVp,
         h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband),
-        h.debander.Failures() > 0,
+        h.debander.LastApplyFailed(),
         renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         h.debander.LastFailureError()));
     if (h.debandYieldedToVp && h.yieldedDebandOn && (h.temporalRenderer.Active() || !debandPlan.libplaceboYields))

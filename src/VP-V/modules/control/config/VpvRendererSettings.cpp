@@ -1352,7 +1352,7 @@ namespace VpvRendererSettings
 		settings.tdRegionDeband = "off";
 	}
 
-	// deband_vp_exclusive: see LibplaceboDebandYieldsToVp in the host (settings = the host's settings struct).
+	// deband_vp_exclusive: see Vpv::DebandYield::Decide (modules/repair/deband/DebandYield.h).
 
 	// Fingerprint terms of the VP-V settings, appended after the host's own (VpvRendererSettings::AppendFingerprint).
 	// Starts with the '|' that joins it to the host's text, values separated by '|', no trailing '|', so the string stays unambiguous; its ORDER differs from the old

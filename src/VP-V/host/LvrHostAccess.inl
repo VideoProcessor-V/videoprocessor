@@ -788,6 +788,7 @@ namespace VpvLvrHelpers
 		}
 	}
 
+	// Original restores Bill's projected deband exactly (the snapshot), never the VP-V-graded grain.
 	inline void ApplyVpvSettingsToImpl(
 		VpvHostAccess::ImplState& s,
 		const RendererSettingsExtension& nextVpv)
@@ -803,6 +804,7 @@ namespace VpvLvrHelpers
 		s.vpvSettings = effectiveVpv;
 		++s.activeSettingsGeneration;
 		s.UpdatePipelineSlots(s.vpvSettings);
+		s.RefreshDebandYield(s.pipelineSlots.OriginalPathway());
 		if (!s.pipelineSlots.OriginalPathway())
 		{
 			Vpv::RenderParameters::ApplySaturation(
@@ -824,11 +826,7 @@ namespace VpvLvrHelpers
 				}
 				s.renderParams.deband_params = &s.debandParams;
 			}
-			if (s.yieldedDebandOn && s.hasBillDebandGrain)
-			{
-				s.yieldedDebandParams.grain =
-					s.vpvSettings.debandGrain ? s.billDebandGrain : 0.0f;
-			}
+			s.ApplyYieldedDebandGrainPolicy();
 		}
 		s.vpv.calibration.calibrationStatusAvailable = false;
 		s.edgeBlanking = s.vpvSettings.edgeBlanking;
@@ -2519,6 +2517,39 @@ void VpvHostAccess::RestoreLockedBillChroma(void* h)
 	}
 }
 
+void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
+{
+	if (!billDebandCaptured)
+		return;
+	const bool yield = Vpv::DebandYield::Decide(
+		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
+		vpvSettings.debandVpGrainGuard, originalPathway);
+	const bool wasYielded = debandYieldedToVp;
+	Vpv::DebandYield::Apply(
+		yield, billDeband, renderParams, debandParams,
+		debandYieldedToVp, yieldedDebandOn, yieldedDebandParams);
+	if (wasYielded != debandYieldedToVp)
+	{
+		DebugLog::Log(debandYieldedToVp
+			? "libplacebo deband: yields to VP's debander (deband_vp_exclusive)"
+			: "libplacebo deband: restored (VP's debander no longer replaces it)");
+	}
+}
+
+void VpvHostAccess::ImplState::ApplyYieldedDebandGrainPolicy()
+{
+	if (yieldedDebandOn && hasBillDebandGrain)
+		yieldedDebandParams.grain = vpvSettings.debandGrain ? billDebandGrain : 0.0f;
+}
+
+// VPV-GATED
+void VpvHostAccess::CaptureBillDeband(void* h, const std::string& debandStrength, bool debandIsAuto)
+{
+	ImplState& s = VpvHostStore::ImplOf(h);
+	s.billDeband = Vpv::DebandYield::Capture(debandStrength, debandIsAuto, s.renderParams);
+	s.billDebandCaptured = true;
+}
+
 // VPV-GATED
 void VpvHostAccess::ApplyRenderParameters(void* h, const std::string& chromaUpscaler)
 {
@@ -2526,18 +2557,11 @@ void VpvHostAccess::ApplyRenderParameters(void* h, const std::string& chromaUpsc
 	if (originalPathway)
 		return RestoreLockedBillChroma(h);
 	ImplState& s = VpvHostStore::ImplOf(h);
-	// Capture Bill's pristine post-build debandParams.grain BEFORE VP-V modifies debandParams.grain
-	// so live toggles of deband_grain off -> on restore Bill's exact grain value.
-	if (s.renderParams.deband_params)
-	{
-		s.billDebandGrain = s.renderParams.deband_params->grain;
-		s.hasBillDebandGrain = true;
-	}
-	else
-	{
-		s.billDebandGrain = 0.0f;
-		s.hasBillDebandGrain = false;
-	}
+	s.RefreshDebandYield(false);
+	// Bill's pristine projected debandParams.grain (from the snapshot, so a yield cannot lose it) BEFORE VP-V
+	// modifies debandParams.grain, so live toggles of deband_grain off -> on restore Bill's exact grain value.
+	s.billDebandGrain = s.billDeband.on ? s.billDeband.params.grain : 0.0f;
+	s.hasBillDebandGrain = s.billDeband.on;
 	Vpv::RenderParameters::Overrides ov{};
 	ov.active = true;
 	ov.originalPathway = false;
@@ -2551,6 +2575,7 @@ void VpvHostAccess::ApplyRenderParameters(void* h, const std::string& chromaUpsc
 		throw std::runtime_error(
 			"could not configure libplacebo render parameters: " + err);
 	}
+	s.ApplyYieldedDebandGrainPolicy();
 }
 
 std::unique_ptr<IVideoFrameFormatter> VpvHostAccess::TryCreateAlphaFormatter(

@@ -99,6 +99,11 @@ namespace VpDebander
 		RepairStack::Plan StackPlan() const { return RepairStack::Decide(tdRead.requested, tdRead.usable, tdRead.reason); }
 		std::string StackStatusLine() const { return StackPlan().status; }
 		unsigned long long Failures() const { return failures; }
+		// True after an Apply that failed, false after an Apply that succeeded and after Release (Failures() is the
+		// lifetime diagnostic counter; the host's fallback decisions follow this one so a transient failure recovers).
+		bool LastApplyFailed() const { return lastApplyFailed; }
+		// The non-empty product fallback reasons (grain guard, band memo, JND, edge map), in that order, joined by "; ".
+		std::string ProductFallbackReason() const;
 		unsigned long long HeldFrames() const { return held; }
 		unsigned long long BandMemoHits() const;
 		unsigned long long BandMemoFallbacks() const;
@@ -125,6 +130,8 @@ namespace VpDebander
 		pl_tex splitLow[kSlots][PL_MAX_PLANES] = {}, splitTensor[kSlots][PL_MAX_PLANES] = {};
 		bool SplitLowBand(pl_gpu gpu, pl_dispatch dispatch, pl_tex in, int slot, int plane, double scale,
 			const float activeRect[4], pl_tex acquiredLow, pl_tex& splitLowOut);
+		bool ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot);
+		bool lastApplyFailed = false;
 		int curIndex = 0;                        // weight[curIndex] = weightSequence's
 		bool prevValid = false;                  // weight[1 - curIndex] = weightSequence - 1's
 		uint64_t weightSequence = 0;

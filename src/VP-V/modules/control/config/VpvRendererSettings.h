@@ -43,13 +43,7 @@ namespace VpvRendererSettings
 	Overrides PostLoad(VpvRenderer::Fields& settings, bool presentEveryVsyncRequested,
 		const std::string* hostChromaUpscaler = nullptr);
 
-	// deband_vp_exclusive: the host's automatic deband yields to VP-V's debander when that runs (deband_vp
-	// auto / on) with its grain guard; an explicit deband_strength or deband stays. `S` is the host settings.
-	template <class S> inline bool DebandYieldsToVp(const S& settings)
-	{
-		return settings.debandVpExclusive && settings.debandVp != "off" && settings.debandVpGrainGuard &&
-			settings.debandStrength == "auto" && settings.deband == decltype(settings.deband)::AUTO;
-	}
+	// deband_vp_exclusive: the one yield law lives in Vpv::DebandYield::Decide (modules/repair/deband/DebandYield.h).
 
 	// The VP-V terms of the effective-settings fingerprint, appended after the host's own (begins with '|').
 	std::string Fingerprint(const VpvRenderer::Fields& settings, bool includeLive);
