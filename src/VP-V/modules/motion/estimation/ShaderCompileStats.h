@@ -21,6 +21,8 @@ namespace VpShaderCompile
 		uint64_t workerCompiles = 0;      // objects the worker's own jobs added
 		int objects = 0;                  // the cache's object count at the last frame end
 		uint64_t lastGrowthSeq = 0;       // the source sequence of the last frame with render-thread growth
+		uint64_t renderCompilesAfterFirstFrame = 0;     // renderCompiles judged after the counter's first closed frame window
+		uint64_t ambiguousCompilesAfterFirstFrame = 0;  // ambiguousCompiles judged after it (gaps included; adoption never counts)
 		std::string lastGrowthOwners;     // L2 stage A: the owners of that growth ("render_image pass '...' +n; entrance stage ... +m")
 	};
 
@@ -35,9 +37,13 @@ namespace VpShaderCompile
 			static_cast<unsigned long long>(s.renderCompiles), static_cast<unsigned long long>(s.ambiguousCompiles), s.objects,
 			static_cast<unsigned long long>(s.workerCompiles), static_cast<unsigned long long>(s.renderCompileFrames),
 			static_cast<unsigned long long>(s.lastGrowthSeq));
+		char after[128];
+		std::snprintf(after, sizeof(after), "render_compiles_after_first_frame=%llu\nambiguous_compiles_after_first_frame=%llu\n",
+			static_cast<unsigned long long>(s.renderCompilesAfterFirstFrame),
+			static_cast<unsigned long long>(s.ambiguousCompilesAfterFirstFrame));
 		std::string owners = s.lastGrowthOwners;
 		std::replace(owners.begin(), owners.end(), '\n', ' ');   // one key=value per line
-		return std::string(text) + "last_growth_owners=" + owners + "\n";
+		return std::string(text) + after + "last_growth_owners=" + owners + "\n";
 	}
 
 	inline bool ParseStats(const std::string& text, Stats& out)
@@ -70,6 +76,8 @@ namespace VpShaderCompile
 			else if (key == "worker_compiles") parsed.workerCompiles = value;
 			else if (key == "render_compile_frames") parsed.renderCompileFrames = value;
 			else if (key == "last_growth_seq") parsed.lastGrowthSeq = value;
+			else if (key == "render_compiles_after_first_frame") parsed.renderCompilesAfterFirstFrame = value;
+			else if (key == "ambiguous_compiles_after_first_frame") parsed.ambiguousCompilesAfterFirstFrame = value;
 		}
 		if (any)
 			out = parsed;

@@ -31,8 +31,8 @@
 //   DueReadout(now)         the readout every intervalSeconds while frames are timed (the host logs
 //                           it; the Ctrl+Alt+D bundle's log excerpt carries it)
 // Off the timed refreshes every call returns at once, EXCEPT the shader-compile attribution (L2 stage A): when a
-// ShaderCompileCounter is attached, Install chains the callback on every render call and the callback charges each pass's
-// cache growth to the pass (one pl_cache read per pass; the timing work still runs only on timed refreshes).
+// ShaderCompileCounter is attached, Install chains the callback while the counter's frame window is open and the callback
+// charges each pass's cache growth to the pass (one pl_cache read per pass; the timing work still runs only on timed refreshes).
 // Nothing here changes a pixel.
 namespace PassTimerHook
 {
@@ -43,9 +43,12 @@ namespace PassTimerHook
 		PassTimers::Sampler sampler{ 8 };
 		double intervalSeconds = 30.0;
 
-		Hook() = default;
-		// `compile` is the renderer's counter; it must outlive the hook (both are members of the host state).
-		explicit Hook(ShaderCompileCounter* compile) : compileCounter(compile) {}
+		// The renderer's counter and its pl_cache (the host calls this once; both outlive the hook).
+		void AttachCompileCounter(ShaderCompileCounter* counter, pl_cache cache)
+		{
+			compileCounter = counter;
+			compileCache = cache;
+		}
 
 		bool BeginFrame()
 		{
@@ -66,7 +69,7 @@ namespace PassTimerHook
 		// Chains this hook in front of the params' callback for this render call.
 		void Install(pl_render_params& params)
 		{
-			const bool attribute = compileCounter && compileCounter->Tracking();
+			const bool attribute = compileCounter && compileCounter->WindowOpen();
 			if (!sampling && !attribute)
 				return;
 			if (params.info_callback == &Callback && params.info_priv == this)
@@ -82,8 +85,8 @@ namespace PassTimerHook
 			Hook* self = static_cast<Hook*>(priv);
 			if (!self)
 				return;
-			if (self->compileCounter)
-				self->compileCounter->NoteRenderPass(info);
+			if (self->compileCounter && self->compileCounter->WindowOpen())
+				self->compileCounter->NotePass(self->compileCache, info);
 			if (self->sampling && info && info->pass && info->pass->shader)
 				self->acc.AddGpuPassNs(info->pass->shader->description, info->pass->last);
 			if (self->sampling)
@@ -169,6 +172,7 @@ namespace PassTimerHook
 		std::mutex readoutMutex;
 		std::string readoutText;
 		ShaderCompileCounter* compileCounter = nullptr;
+		pl_cache compileCache = nullptr;
 		void (*chainCallback)(void*, const struct pl_render_info*) = nullptr;
 		void* chainPriv = nullptr;
 		PassTimers::CpuSplit split;

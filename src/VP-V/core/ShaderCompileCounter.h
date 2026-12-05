@@ -31,11 +31,11 @@
 //
 // Per-pass attribution (L2 stage A): the growth is also CHARGED to the work that caused it, so the log names the owner instead of
 // "unknown". Two feeds, both render thread only, each charging "the growth since the previous read" to its own name:
-//   NoteRenderPass(info)   the VP-owned chained info_callback inside pl_render_image (PassTimerHook::Hook::Callback), once per pass:
-//                          owner "render_image pass '<pass->shader->description>'"
-//   Mark(cache, name)      a coarse mark at an existing VP-V call site outside pl_render_image (the entrance stages, the host's
-//                          entrance, the frame-hook collection): owner "<name>"
-// What is left at the frame end is charged to "unmarked". Growth between two frames (the de-judder extras, the idle keeper) is
+//   NotePass(cache, info)  the VP-owned chained info_callback inside pl_render_image (PassTimerHook::Hook::Callback), once per pass
+//                          while the window is open: stage = the pass's pl_shader_info description (renderPass == true)
+//   Mark(cache, stage)     a coarse mark at an existing VP-V call site outside pl_render_image (the entrance stages, the host's
+//                          entrance, the frame-hook collection): stage = the mark's name
+// What is left at the frame end is charged to kUnmarkedStage. Growth between two frames (the de-judder extras, the idle keeper) is
 // charged the same way and reported by the FrameBegin result. Reading costs one pl_cache_objects + signature per pass and no GPU
 // work; nothing here changes a pixel or touches a render parameter.
 class ShaderCompileCounter
@@ -44,6 +44,19 @@ public:
 	using Stats = VpShaderCompile::Stats;
 	static constexpr int kMaxLogged = 20;
 
+	// The growth charged to one stage of a window: a render pass (`stage` = its description) or a mark / the unmarked rest.
+	// `events` = the number of reads (passes or marks) that saw growth.
+	struct StageGrowth
+	{
+		std::string stage;
+		bool renderPass = false;
+		int objects = 0;
+		int events = 0;
+	};
+	static constexpr const char* kUnmarkedStage = "unmarked";
+	static constexpr const char* kOtherStages = "(other owners)";
+	static constexpr size_t kMaxStages = 24;   // distinct stages kept per window; the rest are summed into kOtherStages
+
 	struct FrameResult
 	{
 		bool grew = false;       // the cache grew (or changed) inside this frame window
@@ -51,17 +64,8 @@ public:
 		int added = 0;           // objects added (at least 1 when `grew`)
 		bool logLine = false;    // a log line is due for this event (the first kMaxLogged)
 		bool summaryLine = false;   // the one summary line after them
-		std::string stage;       // the owners of the growth (FormatOwners); filled only when `grew`, "unknown" when none was charged
+		std::vector<StageGrowth> stages;   // who the growth is charged to, in order of each stage's first growth; only when `grew`
 	};
-
-	// One owner of cache growth: the same name aggregated over a window. `added` objects over `count` charges.
-	struct Owner
-	{
-		std::string name;
-		int added = 0;
-		int count = 0;
-	};
-	static constexpr size_t kMaxOwners = 24;   // distinct names kept per window; the rest are summed into "(other owners)"
 
 	// Render thread, at the dequeue. A window still open (a frame dequeued without AfterRender) is closed first; growth since the
 	// previous frame end (render-thread work between windows: the idle keeper, a frame without AfterRender) is counted as render,
@@ -76,9 +80,9 @@ public:
 		cache_ = cache;
 		if (open_)
 			FrameEnd(cache, lastGrowthSeq_.load(std::memory_order_relaxed));
-		Attribute(Read(cache), kBetweenFrames, nullptr);
+		Attribute(Read(cache), kUnmarkedStage, false);
 		gap = CountGap(cache);
-		FinishOwners(gap);
+		FinishStages(gap);
 		begin_ = Read(cache);
 		mark_ = begin_;
 		markValid_ = true;
@@ -96,13 +100,16 @@ public:
 		cache_ = cache;
 		const Reading now = Read(cache);
 		objects_.store(now.objects, std::memory_order_relaxed);
-		Attribute(now, kUnmarked, nullptr);
+		Attribute(now, kUnmarkedStage, false);
+		const bool wasOpen = open_;
 		if (open_)
 		{
 			open_ = false;
 			result = Judge(begin_, now, beginActive_, beginGeneration_, sourceSeq);
 		}
-		FinishOwners(result);
+		FinishStages(result);
+		if (wasOpen)
+			firstClosed_ = true;   // growth judged from here on (gaps included) counts as "after the first frame"
 		mark_ = now;
 		markValid_ = true;
 		lastEnd_ = now;
@@ -120,10 +127,10 @@ public:
 		if (!shared || !data || size == 0)
 			return 0;
 		cache_ = shared;
-		Attribute(Read(shared), kBetweenFrames, nullptr);
+		Attribute(Read(shared), kUnmarkedStage, false);
 		const FrameResult gap = CountGap(shared);
 		FrameResult unlogged = gap;
-		FinishOwners(unlogged);   // the adoption window's own gap growth is counted, as before; its owners are dropped here
+		FinishStages(unlogged);   // the adoption window's own gap growth is counted, as before; its owners are dropped here
 		const int before = pl_cache_objects(shared);
 		pl_cache_load(shared, data, size);
 		const Reading after = Read(shared);
@@ -187,77 +194,72 @@ public:
 			std::lock_guard<std::mutex> lock(ownersMutex_);
 			s.lastGrowthOwners = lastOwners_;
 		}
+		s.renderCompilesAfterFirstFrame = renderAfterFirst_.load(std::memory_order_relaxed);
+		s.ambiguousCompilesAfterFirstFrame = ambiguousAfterFirst_.load(std::memory_order_relaxed);
 		return s;
 	}
 
 	// ---- per-pass attribution (render thread) -------------------------------------------------------------------------------
 
-	// True when the render thread has a cache to read: the chained info_callback is worth installing on every render call.
-	bool Tracking() const { return cache_ != nullptr; }
+	// True between FrameBegin and FrameEnd: the chained info_callback is worth its pl_cache read only then.
+	bool WindowOpen() const { return open_; }
 
 	// One pass of pl_render_image was dispatched (its shader is compiled by now): the growth since the previous read is its.
-	void NotePass(pl_cache cache, const char* description, const char* const* steps, int numSteps)
+	// Acts only while the window is open (render thread).
+	void NotePass(pl_cache cache, const struct pl_render_info* info)
 	{
-		if (!cache)
-			return;
-		cache_ = cache;
-		std::string label = description ? description : "";
-		if (label.empty())
-		{
-			for (int i = 0; steps && i < numSteps; ++i)
-				if (steps[i])
-					label += (label.empty() ? "" : ", ") + std::string(steps[i]);
-		}
-		if (label.empty())
-			label = "(no description)";
-		const std::string quoted = "'" + label + "'";
-		Attribute(Read(cache), "render_image pass", quoted.c_str());
-	}
-
-	// The callback form: PassTimerHook::Hook::Callback passes the libplacebo info; the cache is the one of the open window.
-	void NoteRenderPass(const struct pl_render_info* info)
-	{
-		if (!info || !info->pass || !cache_)
+		if (!open_ || !cache || !info || !info->pass)
 			return;
 		const pl_shader_info shader = info->pass->shader;
-		NotePass(cache_, shader ? shader->description : nullptr, shader ? shader->steps : nullptr, shader ? shader->num_steps : 0);
+		std::string label = shader && shader->description ? shader->description : "";
+		for (int i = 0; label.empty() && shader && shader->steps && i < shader->num_steps; ++i)
+			label = shader->steps[i] ? shader->steps[i] : "";
+		if (label.empty())
+			label = "(no description)";
+		Attribute(Read(cache), label.c_str(), true);
 	}
 
-	// A coarse mark at the END of a VP-V stage: the growth since the previous read is charged to `name` (+ " " + `detail`).
-	void Mark(pl_cache cache, const char* name, const char* detail = nullptr)
+	// A coarse mark at the END of a VP-V stage: the growth since the previous read is charged to `stage`.
+	void Mark(pl_cache cache, const char* stage)
 	{
-		if (!cache || !name)
+		if (!cache || !stage)
 			return;
 		cache_ = cache;
-		Attribute(Read(cache), name, detail);
+		Attribute(Read(cache), stage, false);
 	}
 
-	// "render_image pass 'X' +3 x2; entrance stage Y +1": each owner with the objects it added; "x k" when charged more than once.
-	static std::string FormatOwners(const std::vector<Owner>& owners)
+	// "render_image pass 'X' x 2; entrance stage Y +1; unmarked +3". A render pass prints "x events" (always), a mark "+objects".
+	static std::string FormatStages(const std::vector<StageGrowth>& stages)
 	{
-		if (owners.empty())
+		if (stages.empty())
 			return "unknown";
 		std::string text;
-		for (const Owner& o : owners)
+		for (const StageGrowth& g : stages)
 		{
 			char tail[48];
-			if (o.count > 1)
-				std::snprintf(tail, sizeof(tail), " +%d x%d", o.added, o.count);
+			if (g.renderPass)
+				std::snprintf(tail, sizeof(tail), " x %d", g.events);
 			else
-				std::snprintf(tail, sizeof(tail), " +%d", o.added);
-			text += (text.empty() ? "" : "; ") + o.name + tail;
+				std::snprintf(tail, sizeof(tail), " +%d", g.objects);
+			text += (text.empty() ? "" : "; ") + (g.renderPass ? "render_image pass '" + g.stage + "'" : g.stage) + tail;
 		}
 		return text;
 	}
 
-	// The log line of one counted event: the window's (between == false) or the gap before the frame (between == true).
-	static std::string FormatEventLine(const FrameResult& r, unsigned long long sourceSeq, bool between)
+	// The AfterRender log line of one counted event.
+	static std::string FormatCompileLine(int added, unsigned long long seq, const std::vector<StageGrowth>& stages)
 	{
-		const char* const format = between ? "Shader compile between frames: +%d objects before source seq %llu (stage: "
-			: "Shader compile while playing: +%d objects at source seq %llu (stage: ";
-		char head[160];
-		std::snprintf(head, sizeof(head), format, r.added, sourceSeq);
-		return std::string(head) + (r.stage.empty() ? "unknown" : r.stage) + ")";
+		char head[96];
+		std::snprintf(head, sizeof(head), "Shader compile while playing: +%d objects at source seq %llu (stage: ", added, seq);
+		return std::string(head) + FormatStages(stages) + ")";
+	}
+
+	// The same for growth found between two frames (the extras, the idle keeper), logged at the next dequeue.
+	static std::string FormatGapLine(int added, unsigned long long seq, const std::vector<StageGrowth>& stages)
+	{
+		char head[96];
+		std::snprintf(head, sizeof(head), "Shader compile between frames: +%d objects before source seq %llu (stage: ", added, seq);
+		return std::string(head) + FormatStages(stages) + ")";
 	}
 
 private:
@@ -275,12 +277,9 @@ private:
 		return true;
 	}
 
-	static constexpr const char* kUnmarked = "unmarked (after the last mark)";
-	static constexpr const char* kBetweenFrames = "between frames (unmarked)";
-
-	// Charges the growth since the previous read (mark_) to `a` [+ " " + `b`], then moves the read forward. A negative delta
-	// (eviction) is never growth. The text is built only on growth.
-	void Attribute(const Reading& now, const char* a, const char* b)
+	// Charges the growth since the previous read (mark_) to `stage`, then moves the read forward. A negative delta (eviction) is
+	// never growth. The text is built only on growth.
+	void Attribute(const Reading& now, const char* stage, bool renderPass)
 	{
 		int added = 0;
 		const bool grew = markValid_ && Grew(mark_, now, added);
@@ -288,46 +287,47 @@ private:
 		markValid_ = true;
 		if (!grew)
 			return;
-		const std::string name = b ? std::string(a) + " " + b : std::string(a);
-		for (Owner& o : owners_)
-			if (o.name == name)
+		for (StageGrowth& g : stages_)
+			if (g.renderPass == renderPass && g.stage == stage)
 			{
-				o.added += added;
-				++o.count;
+				g.objects += added;
+				++g.events;
 				return;
 			}
-		if (owners_.size() >= kMaxOwners)
+		StageGrowth fresh;
+		fresh.stage = stage;
+		fresh.renderPass = renderPass;
+		fresh.objects = added;
+		fresh.events = 1;
+		if (stages_.size() < kMaxStages)
 		{
-			Owner& other = owners_.back();   // the last slot becomes the summary of everything further
-			if (other.name != "(other owners)")
-			{
-				other.name = "(other owners)";
-				other.count = 0;
-			}
-			other.added += added;
-			++other.count;
+			stages_.push_back(fresh);
 			return;
 		}
-		Owner o;
-		o.name = name;
-		o.added = added;
-		o.count = 1;
-		owners_.push_back(o);
+		fresh.stage = kOtherStages;
+		fresh.renderPass = false;
+		if (stages_.size() == kMaxStages)
+			stages_.push_back(fresh);   // the one summary slot, past the cap
+		else
+		{
+			stages_.back().objects += added;
+			++stages_.back().events;
+		}
 	}
 
-	// Names the owners in a counted event and keeps the last counted event's list for the stats; clears the window's owners.
-	void FinishOwners(FrameResult& result)
+	// Hands the window's stages to a counted event and keeps the last counted event's text for the stats; clears the window.
+	void FinishStages(FrameResult& result)
 	{
 		if (result.grew)
 		{
-			result.stage = FormatOwners(owners_);
+			result.stages = stages_;
 			if (!result.ambiguous)
 			{
 				std::lock_guard<std::mutex> lock(ownersMutex_);
-				lastOwners_ = result.stage;
+				lastOwners_ = FormatStages(stages_);
 			}
 		}
-		owners_.clear();
+		stages_.clear();
 	}
 
 	FrameResult Judge(const Reading& from, const Reading& to, int activeAtStart, uint64_t generationAtStart, unsigned long long seq)
@@ -341,9 +341,13 @@ private:
 		if (result.ambiguous)
 		{
 			ambiguous_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
+			if (firstClosed_)
+				ambiguousAfterFirst_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
 			return result;
 		}
 		renderCompiles_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
+		if (firstClosed_)
+			renderAfterFirst_.fetch_add(static_cast<uint64_t>(result.added), std::memory_order_relaxed);
 		const uint64_t frames = frames_.fetch_add(1, std::memory_order_relaxed) + 1;
 		lastGrowthSeq_.store(seq, std::memory_order_relaxed);
 		result.logLine = frames <= static_cast<uint64_t>(kMaxLogged);
@@ -373,7 +377,9 @@ private:
 	Reading begin_, lastEnd_, mark_;
 	pl_cache cache_ = nullptr;     // the render thread's cache (set by the frame calls and the marks)
 	bool markValid_ = false;
-	std::vector<Owner> owners_;    // the growth charged since the last FinishOwners, in first-charged order
+	std::vector<StageGrowth> stages_;   // the growth charged since the last FinishStages, in first-charged order
+	std::atomic<uint64_t> renderAfterFirst_{ 0 }, ambiguousAfterFirst_{ 0 };   // growth judged after the first closed window
+	bool firstClosed_ = false;
 	mutable std::mutex ownersMutex_;
 	std::string lastOwners_;       // the owners of the last counted event (Snapshot)
 	uint64_t lastEndGeneration_ = 0;
