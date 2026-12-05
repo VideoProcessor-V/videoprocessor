@@ -1002,15 +1002,6 @@ namespace FallbackCatalog
 		return Engaged("repair.temporal_detail.unwired", "temporal detail: not wired in this build");
 	}
 
-	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged)
-	{
-		if (keyOff)
-			return Engaged("grain_sep.repeat_gate_off", "grain separation: repeated-frame gate is off (grain_sep_repeat_gate = off); paused or duplicated frames are not removed from the neighbour window");
-		if (offered > 0 && judged <= 0)
-			return Engaged("grain_sep.repeat_gate_off", "grain separation: repeated-frame gate has no signal (no neighbour could be judged); paused or duplicated frames are not removed from the neighbour window");
-		return Released("grain_sep.repeat_gate_off");
-	}
-
 	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest)
 	{
 		if (keyOff || offered <= 0 || blockTestRuns <= 0)
@@ -1140,7 +1131,6 @@ namespace FallbackCatalog
 			"early upload frames",
 			"gamma boost: replaced by appearance",
 			"geometry",
-			"grain_sep.repeat_gate_off",
 			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
 			"input.scene_cut_u7_unknown",

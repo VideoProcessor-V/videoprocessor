@@ -36,7 +36,6 @@ namespace FallbackPlainText
 			{ "texture restore scene judge", "Texture restore scene detection fell back to basic frame comparison" },
 			{ "custom hooks", "One or more custom shader hooks were skipped due to a load error" },
 			{ "repair.temporal_detail.unwired", "Temporal detail is switched on, but this build does not run it, so it has no effect" },
-			{ "grain_sep.repeat_gate_off", "Paused or repeated frames are not left out of the grain separation, so their grain can be averaged away" },
 			{ "deband", "The standard debander is being used instead of VP's" },
 			{ "vp deband", "VP's debander failed, so the picture is rendered without it" },
 			{ "motion", "The motion engine is not running, so motion-based steps are off" },
