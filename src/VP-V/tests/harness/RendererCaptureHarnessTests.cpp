@@ -2020,7 +2020,7 @@ namespace Tests
 		TEST_METHOD(OriginalPathwayByteIdenticalToBill)
 		{
 			const HarnessScope harnessScope;
-			// ADR-0019: with pipeline_original_pathway on, the output equals Bill's v1.4.02 build's.
+			// ADR-0019: with pipeline_original_pathway on, the output equals Bill's v2.0.11 @246353416 build's.
 			// VP_TEST_BILL_RENDERER_DLL names that build's renderer DLL; the same still picture is
 			// rendered by both with a PLAIN configuration (no input-profile section, no capture_path;
 			// Bill's schema predates them), Bill's minus the [vpv] section and VP-only keys.
@@ -6335,8 +6335,15 @@ namespace Tests
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"ComputeOnceRealClipAcceptance_LaneOnDefaultChain", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
 				return;
+			// SW-HARNESS item 7 (audit S10 N5): VP_COMPUTE_ONCE_BASELINE=1 is ComputeOnceRealClipAcceptance's BEFORE run
+			// (Leg 2 only); this leg is not part of it. It reports the classified not-run marker (check_trx_coverage and the
+			// chain gate count SKIP-OPT-IN as not executed) instead of returning silently as a pass.
 			if (RealClip::Env("VP_COMPUTE_ONCE_BASELINE") == "1")
+			{
+				Logger::WriteMessage("SKIP-OPT-IN ComputeOnceRealClipAcceptance_LaneOnDefaultChain: VP_COMPUTE_ONCE_BASELINE=1 "
+					"selects ComputeOnceRealClipAcceptance's BEFORE run; this leg is not part of it; not run\n");
 				return;
+			}
 			ComputeOnceEnvGuard computeOnceEnv;
 			g_harnessWindowWidth = 1920;
 			g_harnessWindowHeight = 1080;
@@ -7119,7 +7126,8 @@ namespace Tests
 		// look-ahead's cost, measured. 4K 59.94 P010 (the CPU formatter), letterboxed 2.39 with the
 		// automatic crop on the scope screen and the classic subtitles, queue target 5: the key
 		// absent (automatic: 4 frames) against an explicit 0. Reports lookahead_avg_ms /
-		// lookahead_max_ms from the renderer's pre-render timing lines; asserts only that both ran.
+		// lookahead_max_ms from the renderer's pre-render timing lines; asserts both ran (> 0 windows each), the depth the
+		// renderer configured, the automatic pass's average within its per-slot grant, and zero cost at depth 0.
 		BEGIN_TEST_METHOD_ATTRIBUTE(H3LookaheadCostCropSubtitle4K)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -7151,6 +7159,9 @@ namespace Tests
 				int windows = 0;
 				double avgMs = 0.0;
 				double maxMs = 0.0;
+				long long configuredFrames = -1;   // the renderer's own "look-ahead configured: ... configured=N" (last)
+				int budgetLines = 0;               // "Alpha look-ahead budget:" lines (the per-slot grant)
+				double maxAllowanceMs = -1.0;      // the largest allowance_ms the renderer granted one slot
 			};
 			PassStats stats[2];
 			std::string summary = "H3-F7 active-picture look-ahead cost (4K 59.94 P010, crop + subtitles, target 5):\n";
@@ -7164,21 +7175,36 @@ namespace Tests
 				double avgSum = 0.0, maxMs = 0.0;
 				int windows = 0;
 				for (const std::string& line : r.log)
+				{
 					if (line.find("Alpha pre-render timing:") != std::string::npos)
 					{
 						const double avg = number(line, "lookahead_avg_ms"), peak = number(line, "lookahead_max_ms");
 						if (avg >= 0.0) { avgSum += avg; ++windows; }
 						if (peak > maxMs) maxMs = peak;
 					}
+					if (line.find("Alpha active-picture look-ahead configured:") != std::string::npos)
+					{
+						const size_t at = line.find(" configured=");
+						if (at != std::string::npos)
+							stats[pass].configuredFrames = std::atoll(line.c_str() + at + 12);
+					}
+					if (line.find("Alpha look-ahead budget:") != std::string::npos)
+					{
+						++stats[pass].budgetLines;
+						const double allowance = number(line, "allowance_ms");
+						if (allowance > stats[pass].maxAllowanceMs) stats[pass].maxAllowanceMs = allowance;
+					}
+				}
 				stats[pass].presented = r.presented;
 				stats[pass].lookaheadDepth = g_harnessActivePictureLookahead;
 				stats[pass].windows = windows;
 				stats[pass].avgMs = windows ? avgSum / windows : 0.0;
 				stats[pass].maxMs = maxMs;
 				char line[260];
-				snprintf(line, sizeof(line), "  key %s (look-ahead %d): lookaheadMs avg %.3f (over %d windows), max %.3f, presented %d\n",
-					automatic ? "absent" : "0", stats[pass].lookaheadDepth, stats[pass].avgMs, windows, maxMs,
-					r.presented ? 1 : 0);
+				snprintf(line, sizeof(line), "  key %s (look-ahead %d, renderer configured %lld): lookaheadMs avg %.3f (over %d windows), "
+					"max %.3f, slot allowance max %.3f (%d budget lines), presented %d\n",
+					automatic ? "absent" : "0", stats[pass].lookaheadDepth, stats[pass].configuredFrames, stats[pass].avgMs, windows,
+					maxMs, stats[pass].maxAllowanceMs, stats[pass].budgetLines, r.presented ? 1 : 0);
 				summary += line;
 				Logger::WriteMessage(line);
 			}
@@ -7187,15 +7213,31 @@ namespace Tests
 			constexpr double kSourceFramePeriodMs = 1001.0 / 60.0;
 			Assert::IsTrue(stats[0].presented && stats[1].presented, HarnessWide("both runs presented\n" + summary).c_str());
 			Assert::IsTrue(stats[0].lookaheadDepth > 0, HarnessWide("automatic pass resolved lookaheadDepth > 0\n" + summary).c_str());
+			// SW-HARNESS item 5 (audit S07 S12): the renderer itself reports the depth each pass configured (its
+			// SetActivePictureLookaheadFrames log line), not only the harness variable it was given.
+			Assert::AreEqual(static_cast<long long>(stats[0].lookaheadDepth), stats[0].configuredFrames,
+				HarnessWide("automatic pass: the renderer configured the resolved look-ahead depth\n" + summary).c_str());
 			Assert::IsTrue(stats[0].windows > 0, HarnessWide("automatic pass must log > 0 pre-render timing windows\n" + summary).c_str());
-			Assert::IsTrue(std::isfinite(stats[0].avgMs) && stats[0].avgMs >= 0.0 && stats[0].avgMs < kSourceFramePeriodMs,
-				HarnessWide("automatic pass avgMs must be finite and within one 59.94 Hz frame period\n" + summary).c_str());
-			Assert::IsTrue(std::isfinite(stats[0].maxMs) && stats[0].maxMs >= stats[0].avgMs,
-				HarnessWide("automatic pass maxMs must be finite and >= avgMs\n" + summary).c_str());
-			// Negative control (look-ahead = 0): no look-ahead depth and bounded cost.
+			// Slot-derived budget (was: within one whole frame period). The look-ahead runs inside one presentation slot's
+			// grant: PresentationAnalysisBudget::Begin gives each slot an allowance (at most 2 ms, the time left before the
+			// target vblank minus the measured reserve) and the look-ahead walk stops at that deadline. The renderer logs
+			// the grant ("Alpha look-ahead budget: ... allowance_ms="), so the average cost per slot must be within the
+			// largest grant it logged; a cost above it means the walk ran past its slot's deadline.
+			Assert::IsTrue(stats[0].budgetLines > 0 && stats[0].maxAllowanceMs >= 0.0,
+				HarnessWide("automatic pass must log the per-slot look-ahead budget (allowance_ms)\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[0].avgMs) && stats[0].avgMs >= 0.0 && stats[0].avgMs <= stats[0].maxAllowanceMs,
+				HarnessWide("automatic pass avgMs must be within the per-slot look-ahead allowance\n" + summary).c_str());
+			// One slot overrunning its grant must still not cost a whole source frame (that frame would be late).
+			Assert::IsTrue(std::isfinite(stats[0].maxMs) && stats[0].maxMs >= stats[0].avgMs && stats[0].maxMs < kSourceFramePeriodMs,
+				HarnessWide("automatic pass maxMs must be finite, >= avgMs and within one 59.94 Hz frame period\n" + summary).c_str());
+			// Negative control (look-ahead = 0): the renderer configured no look-ahead, so it never runs (lookaheadMs is
+			// timed only inside the m_activePictureLookaheadFrames > 0 branch): zero cost, measured over > 0 windows.
 			Assert::AreEqual(0, stats[1].lookaheadDepth, HarnessWide("explicit 0 pass lookaheadDepth == 0\n" + summary).c_str());
-			Assert::IsTrue(std::isfinite(stats[1].avgMs) && stats[1].avgMs >= 0.0 && stats[1].avgMs < kSourceFramePeriodMs,
-				HarnessWide("explicit 0 pass avgMs must be finite and within one 59.94 Hz frame period\n" + summary).c_str());
+			Assert::AreEqual(0LL, stats[1].configuredFrames,
+				HarnessWide("explicit 0 pass: the renderer configured look-ahead 0\n" + summary).c_str());
+			Assert::IsTrue(stats[1].windows > 0, HarnessWide("explicit 0 pass must log > 0 pre-render timing windows\n" + summary).c_str());
+			Assert::IsTrue(stats[1].avgMs == 0.0 && stats[1].maxMs == 0.0,
+				HarnessWide("explicit 0 pass: no look-ahead work (avg and max 0 ms)\n" + summary).c_str());
 		}
 
 		// Gate verify 2026-10-17 (opt-in, VP_TEST_BENCH=1 or VP_TEST_GATE_VERIFY=1): hiccup repair early and in steady
@@ -7260,7 +7302,7 @@ namespace Tests
 		// automatic crop on the scope screen, source_resolution native and 1080, captured at several
 		// times after start: the picture's extent on the screen, the source frame captured and the
 		// crop's first application. A layout other than the settled one before the crop arrives is
-		// what a viewer sees at start-up.
+		// what a viewer sees at start-up: it must be the uncropped picture or the settled one, never a third.
 		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyCropLayoutAtStartUp)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -7424,6 +7466,9 @@ namespace Tests
 			}
 			// Same-input negative control (Rule 3): with automatic_crop disabled on the exact same 276-row letterboxed
 			// native source at 5.0 s, the letterbox bars MUST remain intact ((y1 - y0) < 85% of height, not zoomed >= 95%).
+			// Its extent is also the uncropped layout the pre-crop start-up captures are held to (SW-HARNESS item 6 below).
+			bool uncroppedValid = false;
+			int ux0 = -1, ux1 = -1, uy0 = -1, uy1 = -1;
 			{
 				FramePlan negPlan;
 				negPlan.captureAtSeconds = 5.0;
@@ -7448,7 +7493,51 @@ namespace Tests
 				else if ((ny1 - ny0) >= (nh * 85) / 100)
 					failures += "neg-control (automatic_crop=false): letterbox bars unexpectedly zoomed out (y=" +
 						std::to_string(ny0) + ".." + std::to_string(ny1) + "); ";
+				else if (nx0 >= 0 && nx1 > nx0)
+				{
+					uncroppedValid = true;
+					ux0 = nx0; ux1 = nx1; uy0 = ny0; uy1 = ny1;
+				}
 			}
+			// SW-HARNESS item 6 (audit S07 S13): the pre-crop start-up captures, the test's subject. Before the automatic
+			// crop applies, a viewer may see the uncropped first frame held through the start-up (docs/agent-reports/
+			// gate-verify.md section 3) or, once the crop lands, the settled layout; any THIRD layout (a partly zoomed,
+			// shifted or wrongly scaled picture, or a missing/wrong-size capture) is the start-up flash this test exists
+			// for. Each pre-crop capture must be a valid 4K capture matching, within the same 2 px as the post-crop check,
+			// either this run's settled layout or the uncropped layout measured by the automatic_crop=false control on the
+			// same source (1080 re-base is held to the same native extents, as the settled cross-resolution parity is).
+			int preCropCaptures = 0;
+			for (int i = 0; i < 2; ++i)
+			{
+				const std::string mode = (i == 0) ? "native" : "1080";
+				const ExtentRec& settled = recs[i].back();
+				for (const ExtentRec& rec : recs[i])
+				{
+					if (rec.cropped >= 0 && rec.captured >= rec.cropped)
+						continue;   // post-crop: checked above
+					++preCropCaptures;
+					const std::string tag = mode + " @" + std::to_string(rec.at) + "s pre-crop";
+					if (rec.w != 3840 || rec.h != 2160 || rec.x0 < 0 || rec.x1 <= rec.x0 || rec.y0 < 0 || rec.y1 <= rec.y0)
+					{
+						failures += tag + ": capture missing or wrong size (" + std::to_string(rec.w) + "x" + std::to_string(rec.h) + "); ";
+						continue;
+					}
+					auto moved = [&rec](int x0, int x1, int y0, int y1) {
+						return (std::max)((std::max)(std::abs(rec.x0 - x0), std::abs(rec.x1 - x1)),
+							(std::max)(std::abs(rec.y0 - y0), std::abs(rec.y1 - y1)));
+					};
+					const int vsSettled = (settled.x0 >= 0) ? moved(settled.x0, settled.x1, settled.y0, settled.y1) : 1 << 20;
+					const int vsUncropped = uncroppedValid ? moved(ux0, ux1, uy0, uy1) : 1 << 20;
+					char line[240];
+					snprintf(line, sizeof(line), "  %s: picture x %d-%d y %d-%d, %d px from settled, %d px from uncropped\n",
+						tag.c_str(), rec.x0, rec.x1, rec.y0, rec.y1, vsSettled, vsUncropped);
+					summary += line;
+					if (vsSettled > 2 && vsUncropped > 2)
+						failures += tag + ": a third layout at start-up (" + std::to_string(vsSettled) + " px from settled, " +
+							std::to_string(vsUncropped) + " px from uncropped); ";
+				}
+			}
+			summary += "  pre-crop start-up captures checked: " + std::to_string(preCropCaptures) + "\n";
 			Logger::WriteMessage(summary.c_str());
 			Assert::IsTrue(failures.empty(), HarnessWide(failures + "\n" + summary).c_str());
 		}

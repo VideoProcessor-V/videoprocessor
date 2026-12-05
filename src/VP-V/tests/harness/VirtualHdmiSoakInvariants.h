@@ -13,6 +13,7 @@
 //     or contract derivation. Zero invented magic constants.
 
 #include <VP-V/core/PipelineSlots.h>
+#include <VP-V/modules/colour/appearance/Cam16.h>
 
 #include <algorithm>
 #include <array>
@@ -2184,6 +2185,56 @@ namespace SoakInvariants
 	}
 
 	// -------------------------------------------------------------------------
+	// SW-HARNESS item 2 (audit S07 S9): Phase 12a/12b steady-state timing budgets, derived from the frame period
+	// -------------------------------------------------------------------------
+	// Replaces the fixed "RTX 3050 Ti" 8.0/13.5/16.0 ms GPU and 2.5/6.0/10.0 ms CPU percentiles. The requirement is per
+	// source period T = 1000 * rateDen / rateNum ms (one render per source frame for 50p/60p on a 50/60 Hz display,
+	// docs/VP-render-ahead-design.md "The owner's model check"); it is a property of the source, not of the card: the
+	// card profile (core/CardProfile.h computeScale, the RTX 3050 Ti laptop = 1.0) changes how much work fits, not how
+	// much time a frame has, so a slower card fails the same derived budget instead of having its own constant.
+	// Stated design constants used (docs/VP-render-ahead-design.md, 2026-10-17):
+	//   u = render_ahead_utilisation default 0.85 (the share of a source period the GPU may be busy);
+	//   j = 0.30, the scheduler simulation's jitter at which u = 0.85 still gives no late frames.
+	// Budgets:
+	//   GPU p99 <= T          a render longer than the source period is a late frame;
+	//   GPU p95 <= u T        the stated utilisation;
+	//   GPU p50 <= u T / (1 + j)   a median frame that grows by the stated jitter still fits the utilisation;
+	//   CPU p50 <= (1 - u) T  the render thread's own submit work lives in the share the GPU utilisation leaves;
+	//   CPU p95 <= T - u T / (1 + j)   a slow submit still fits beside a median GPU frame inside one period;
+	//   CPU p99 <= u T        a CPU outlier may not take more of the period than the GPU is allowed to.
+	constexpr double kRenderAheadUtilisation = 0.85;
+	constexpr double kRenderAheadJitter = 0.30;
+
+	struct FramePeriodTimingBudget
+	{
+		double periodMs = 0.0;
+		double gpuP50 = 0.0;
+		double gpuP95 = 0.0;
+		double gpuP99 = 0.0;
+		double cpuP50 = 0.0;
+		double cpuP95 = 0.0;
+		double cpuP99 = 0.0;
+	};
+
+	inline FramePeriodTimingBudget DeriveFramePeriodTimingBudget(int rateNum, int rateDen)
+	{
+		FramePeriodTimingBudget b;
+		if (rateNum <= 0 || rateDen <= 0)
+			return b;   // all zero: no rate, no budget (any sample fails)
+		const double t = 1000.0 * static_cast<double>(rateDen) / static_cast<double>(rateNum);
+		const double u = kRenderAheadUtilisation;
+		const double medianGpu = u * t / (1.0 + kRenderAheadJitter);
+		b.periodMs = t;
+		b.gpuP99 = t;
+		b.gpuP95 = u * t;
+		b.gpuP50 = medianGpu;
+		b.cpuP50 = (1.0 - u) * t;
+		b.cpuP95 = t - medianGpu;
+		b.cpuP99 = u * t;
+		return b;
+	}
+
+	// -------------------------------------------------------------------------
 	// P-LATENCY L1: ExitLatencyMs freshness (latency gauge vs render stall), pure CPU
 	// -------------------------------------------------------------------------
 	// ExitLatencyMs() is a LAST-SUBMIT gauge: the renderer rewrites it once per completed render with that
@@ -2742,6 +2793,13 @@ namespace SoakInvariants
 		int param = 0; // e.g., stall ms, fade steps, or sub-mode
 	};
 
+	// The gain-relevant settings the Phase 13 chaos plan writes (BuildConfigText) when the feature is on; the static
+	// twin bar (DeriveStaticTwinLumaBar) is derived from these same values (SW-HARNESS item 1).
+	constexpr double kChaosAppearanceStrength = 0.70;
+	constexpr double kChaosSdrKneeStart = 0.85;
+	constexpr int kChaosLedFloor = 120;
+	constexpr int kChaosLedCeiling = 255;   // led_drive.led_ceiling default (README): the plan leaves it unset
+
 	struct ChaosFeatureVector
 	{
 		bool analysisLane = true;
@@ -2863,11 +2921,11 @@ namespace SoakInvariants
 			if (features.appearanceOn)
 			{
 				in << "appearance_room: " << (features.appearanceLivingLit ? "living_lit" : "cinema") << "\n"
-				   << "appearance_strength: 0.70\n";
+				   << "appearance_strength: " << std::fixed << std::setprecision(2) << kChaosAppearanceStrength << "\n";
 			}
 			in << "sdr_tone_shape: " << (features.sdrToneShape ? "knee" : "off") << "\n";
 			if (features.sdrToneShape)
-				in << "sdr_knee_start: 0.85\nsdr_contrast_recovery: 0.80\n";
+				in << "sdr_knee_start: " << std::fixed << std::setprecision(2) << kChaosSdrKneeStart << "\nsdr_contrast_recovery: 0.80\n";
 			in << "dv_tone_mapping: " << (features.dvDolbyStyle ? "dolby_style" : "libplacebo") << "\n";
 			in << "dv_trims: " << (features.dvTrims ? "on" : "off") << "\n";
 			in << "render_ahead: " << (features.renderAhead ? "on" : "off") << "\n";
@@ -2877,7 +2935,7 @@ namespace SoakInvariants
 			if (features.ledDrive)
 			{
 				sec.extra = LoopbackBarcoProjectorSection(0, 0, 0) +
-					"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 120\n";
+					"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: " + std::to_string(kChaosLedFloor) + "\n";
 			}
 
 			std::ostringstream vpv;
@@ -3065,5 +3123,92 @@ namespace SoakInvariants
 		std::sort(p.events.begin(), p.events.end(),
 			[](const ChaosEvent& a, const ChaosEvent& b) { return a.atFrame < b.atFrame; });
 		return p;
+	}
+
+	// -------------------------------------------------------------------------
+	// SW-HARNESS item 1 (audit S07 S8): Phase 13's static all-features-off twin bar, derived per run
+	// -------------------------------------------------------------------------
+	// Replaces the fixed "active within 0.30x..2.50x of the twin + 20 codes". Domain: the mean 10-bit luma code of the
+	// same mid ROI in the active capture and in its all-off twin, as signal above the output's black code normalised to
+	// the black..white span: x = (mean - black) / (white - black). Each enabled feature bounds x_out by its stated
+	// maximum effect; the bounds hold pixel-wise, and Jensen's inequality carries them to the ROI mean (x^E with E >= 1
+	// is convex, so mean(x^E) >= mean(x)^E; x^(1/E) is concave, so mean(x^(1/E)) <= mean(x)^(1/E)):
+	//  - mean-preserving features (deband_vp, adaptive_downscale and upscale routes, CfL chroma, de-judder on a static
+	//    frame, dither, render-ahead, analysis lane): normalised resampling kernels and zero-mean dither keep the mean;
+	//    no term beyond the tolerance;
+	//  - sdr_tone_shape knee (docs/BUILD-STATUS.md row 13: white kept, a soft knee into it, never an inverse tone map;
+	//    contrast recovery returns towards the input, never above it): x_out in [k x, x], k = kChaosSdrKneeStart;
+	//    k applied directly to the code is conservative (a linear k is k^(1/2.2) >= k in the code);
+	//  - appearance (CAM16, room presets = CIE surrounds, Cam16.h): lightness J = 100 (A/Aw)^(c z), so a surround
+	//    change scales the exponent by at most c_average / c_dark, the widest pair of the published surrounds; at
+	//    appearance_strength s the exponent moves by at most E = 1 + s (c_average / c_dark - 1): x_out in
+	//    [x^E, x^(1/E)] (the level term FL ~ La^(1/3) is in the compression's power region at screen levels, so it adds
+	//    no exponent of its own);
+	//  - led_drive compensate: a linear picture gain G, G <= led_ceiling / led_floor (the light never goes below the
+	//    floor the plan writes while the picture is not black) or the leg's own reported gain, whichever is larger;
+	//    G >= min(1, reported). In code G^(1/2): exponent 1/2 is the steepest code response of the output transfers
+	//    (gamma 2.2 / 2.4, PQ at mid grey, HLG's square-root segment), so it bounds them all.
+	// Composition: the upper bound applies the gains outside the exponent (g x^(1/E) >= (g x)^(1/E) for g >= 1), the
+	// lower bound inside it ((c x)^E <= c x^E for c <= 1), so the order the renderer applies them in cannot escape.
+	// Tolerance (codes, absolute): two independently rendered captures, each rounded to integer codes (+-0.5) and each
+	// with a zero-mean dither whose ROI mean is within +-0.5 code: 2 x (0.5 + 0.5) = 2 codes, plus 1 code for strip
+	// patch edges inside the ROI where different kernels ring in opposite directions: 3 codes.
+	constexpr double kStaticTwinToleranceCodes = 3.0;
+
+	struct StaticTwinLumaBar
+	{
+		double twinSignal = 0.0;   // x of the twin
+		double exponent = 1.0;     // E
+		double gainLowCode = 1.0;  // combined lower code factor before the exponent
+		double gainHighCode = 1.0; // combined upper code factor
+		double minCode = 0.0;      // allowed active mean, codes
+		double maxCode = 0.0;
+		bool valid = false;        // false: the twin itself is not a picture (at or below black + tolerance)
+		std::string derivation;
+
+		bool Contains(double activeMeanCode) const
+		{
+			return valid && activeMeanCode >= minCode && activeMeanCode <= maxCode;
+		}
+	};
+
+	inline StaticTwinLumaBar DeriveStaticTwinLumaBar(double twinMeanCode, double blackCode, double whiteCode,
+		const ChaosFeatureVector& features, double reportedLedGain)
+	{
+		StaticTwinLumaBar bar;
+		const double span = whiteCode - blackCode;
+		if (!(span > 0.0) || !(twinMeanCode > blackCode + kStaticTwinToleranceCodes))
+		{
+			bar.derivation = "twin mean " + std::to_string(twinMeanCode) + " is not above black " + std::to_string(blackCode) +
+				" + tolerance (the all-off twin itself collapsed)";
+			return bar;
+		}
+		bar.valid = true;
+		bar.twinSignal = (std::min)(1.0, (twinMeanCode - blackCode) / span);
+		if (features.appearanceOn)
+			bar.exponent = 1.0 + kChaosAppearanceStrength * (Cam16::kSurroundAverage.c / Cam16::kSurroundDark.c - 1.0);
+		double lowFactor = 1.0;
+		double highFactor = 1.0;
+		if (features.sdrToneShape)
+			lowFactor *= kChaosSdrKneeStart;
+		if (features.ledDrive)
+		{
+			const double reported = (reportedLedGain > 0.0 && std::isfinite(reportedLedGain)) ? reportedLedGain : 1.0;
+			const double gainHigh = (std::max)(static_cast<double>(kChaosLedCeiling) / static_cast<double>(kChaosLedFloor), reported);
+			const double gainLow = (std::min)(1.0, reported);
+			highFactor *= std::sqrt(gainHigh);
+			lowFactor *= std::sqrt(gainLow);
+		}
+		bar.gainLowCode = lowFactor;
+		bar.gainHighCode = highFactor;
+		const double xLow = std::pow(lowFactor * bar.twinSignal, bar.exponent);
+		const double xHigh = (std::min)(1.0, highFactor * std::pow(bar.twinSignal, 1.0 / bar.exponent));
+		bar.minCode = blackCode + xLow * span - kStaticTwinToleranceCodes;
+		bar.maxCode = blackCode + xHigh * span + kStaticTwinToleranceCodes;
+		std::ostringstream d;
+		d << std::fixed << std::setprecision(3) << "x_twin=" << bar.twinSignal << " E=" << bar.exponent
+		  << " low=" << lowFactor << " high=" << highFactor << " allowed=[" << bar.minCode << ", " << bar.maxCode << "] codes";
+		bar.derivation = d.str();
+		return bar;
 	}
 }
