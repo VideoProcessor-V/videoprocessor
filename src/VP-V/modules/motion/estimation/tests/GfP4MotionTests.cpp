@@ -9,6 +9,8 @@
 #include <VP-V/modules/motion/estimation/P2CpuForm.h>   // FIRST VP include on purpose: the header must stand alone
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/core/Indicator.h>
 #include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
 #include <VP-V/core/ComputeOnce.h>
@@ -146,6 +148,46 @@ namespace GfP4MotionTest
 			{
 				++asked;
 				return engine;
+			}
+		};
+	}
+
+	namespace
+	{
+		// LS-MO-VEC 1 (MOA-3): confirmed-cut seams for a gap pair 10 -> 12 (the span (from, to] is {11, 12}).
+		bool CutAtEleven(uint64_t seq) { return seq == 11; }
+		bool CutAtTwelve(uint64_t seq) { return seq == 12; }
+		bool CutNowhere(uint64_t) { return false; }
+
+		// A vector engine whose P2 slot holds only the gap pair (10, 12), keyed with the current stream generation (the P2CpuFormTests
+		// rig shape: a never-started producer, the pair published straight into the slot). The hole 10 -> 12 is noted on the engine's
+		// validity state FIRST, as the render thread does when it presents 12 after 10 (NoteKept: a Gap invalidation), and the pair
+		// is published after it, so the pair's own epoch is current (LS-MO-VEC 2 then has nothing to say about it).
+		struct GapPairEngine
+		{
+			VpMotion::VectorEngine engine;
+			explicit GapPairEngine(bool noteTheHole)
+			{
+				if (noteTheHole)
+				{
+					engine.motionValidity.NoteKept(10);
+					engine.motionValidity.NoteKept(12);
+				}
+				engine.PublishProducer(std::make_shared<MotionAhead::Producer>());
+				engine.p2Slot->SetGeneration(engine.motionValidity.StreamGeneration());
+				engine.p2Slot->Publish(10, 12, engine.p2Slot->Generation(), std::make_shared<MotionAhead::Flow>());
+			}
+			// The production on-demand gate exactly as RunDejudderEstimate asks it (VectorEngineEstimate.inl).
+			bool OnDemandAllowed() const
+			{
+				const ::MotionValidity::State& v = engine.motionValidity;
+				return ::MotionValidity::EvaluateEstimatePairGate(v, 10, 12, v.EpochOfLastKept(), v.Epoch()).onDemandAllowed;
+			}
+			bool P2Serves() const
+			{
+				VpMotion::P2PairRecord rec;
+				std::string why;
+				return engine.P2RecordEndingAt(12, rec, why);
 			}
 		};
 	}
@@ -400,6 +442,105 @@ namespace GfP4MotionTest
 			Assert::AreEqual(std::string("p2 cpu form: engine absent"), absentWhy);
 			Assert::AreEqual(1, engine.p2Calls, L"no further engine call");
 			Assert::AreEqual(1, engine.declined, L"no count when the engine is absent");
+		}
+
+		// LS-MO-VEC 1 (MOA-3 + S02 N-15): a gap pair (from + 1 < to) is filled on demand only when no frame in (from, to] is a CONFIRMED
+		// cut, and the on-demand gate decides as the P2 reader (VectorEngine::P2RecordEndingAt) decides for the same pair.
+		// Fails on the base: EvaluateEstimatePairGate allows every gap pair while LastCause() == Gap, so the cut at 11 (inside the span,
+		// not at `to`) and the cut at 12 are both allowed, while P2RecordEndingAt refuses them (the disagreement the plan names).
+		// Negative control (same engine shape, same hole): a cut at 10 = `from` is outside (from, to], so both allow and serve.
+		TEST_METHOD(GapPairOnDemandIsRefusedAcrossAConfirmedCutInTheSpanAsTheP2ReaderRefusesIt)
+		{
+			{
+				const ConfirmedCutScope scope(&CutAtEleven);
+				GapPairEngine rig(true);
+				Assert::IsFalse(rig.P2Serves(), L"plausibility: the P2 reader refuses the gap pair across the cut at 11 (base behaviour)");
+				Assert::IsFalse(rig.OnDemandAllowed(), L"MOA-3: the on-demand gate refuses the gap pair across the confirmed cut at 11");
+			}
+			{
+				const ConfirmedCutScope scope(&CutAtTwelve);
+				GapPairEngine rig(true);
+				Assert::IsFalse(rig.P2Serves(), L"plausibility: the P2 reader refuses the gap pair ending on the cut at 12");
+				Assert::IsFalse(rig.OnDemandAllowed(), L"MOA-3: the on-demand gate refuses the gap pair ending on the confirmed cut at 12");
+			}
+			{
+				const ConfirmedCutScope scope(&CutAtTen);
+				GapPairEngine rig(true);
+				Assert::IsTrue(rig.P2Serves(), L"control: a cut at `from` (10) is outside (from, to]; the P2 reader serves the pair");
+				Assert::IsTrue(rig.OnDemandAllowed(), L"control: and the on-demand gate allows it (the same decision)");
+			}
+		}
+
+		// LS-MO-VEC 1 (MOA-3): a fresh validity state has seen no gap, so there is no gap pair to fill on demand.
+		// Fails on the base: lastCause is initialised to Cause::Gap (MotionValidity.h), so EvaluateEstimatePairGate allows the gap pair
+		// 10 -> 12 on a state no invalidation ever touched. Negative control: the same pair after a real hole (NoteKept 10, 12) is
+		// allowed.
+		// Not asserted here: P2RecordEndingAt for a gap pair on a fresh state. It does not read the last cause, and
+		// P2CpuFormTests::GapPairAcrossAConfirmedCutIsDeclined pins it SERVING a fresh-engine gap pair; a pair the producer already
+		// computed and a pair still to be computed on demand are different facts (see the report).
+		TEST_METHOD(GapPairOnDemandIsRefusedOnAFreshState)
+		{
+			const ConfirmedCutScope scope(&CutNowhere);
+			{
+				GapPairEngine fresh(false);
+				Assert::AreEqual(0ull, static_cast<unsigned long long>(fresh.engine.motionValidity.Total()),
+					L"plausibility: no invalidation of any cause happened");
+				Assert::IsFalse(fresh.OnDemandAllowed(), L"MOA-3: a fresh state (no gap seen) allows no gap pair on demand");
+			}
+			{
+				::MotionValidity::State state;
+				Assert::IsFalse(::MotionValidity::EvaluateEstimatePairGate(state, 10, 12, state.Epoch(), state.Epoch()).onDemandAllowed,
+					L"MOA-3: the same on a bare State, with the epochs the estimate would pass");
+			}
+			GapPairEngine afterHole(true);
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(afterHole.engine.motionValidity.Count(::MotionValidity::Cause::Gap)),
+				L"plausibility: the hole 10 -> 12 was one Gap invalidation");
+			Assert::IsTrue(afterHole.OnDemandAllowed(), L"control: after a real hole the gap pair is allowed on demand");
+		}
+
+		// LS-MO-VEC 1 (MOA-3), the negative control of the package: a real gap pair (the hole noted by NoteKept, no cut anywhere, unbound)
+		// is still allowed on demand AND served by the P2 reader: the fix must not starve hiccup repair. Passes on the base by design
+		// (it is the control); it fails a fix that refuses every gap pair or that keys the gap rule on something the hole does not set.
+		TEST_METHOD(ARealGapPairIsAllowedOnDemandAndServedByTheP2Reader)
+		{
+			const ConfirmedCutScope scope(&CutNowhere);
+			GapPairEngine rig(true);
+			Assert::IsTrue(rig.engine.motionValidity.LastCause() == ::MotionValidity::Cause::Gap, L"plausibility: the hole was a Gap");
+			Assert::IsTrue(rig.P2Serves(), L"the P2 reader serves the gap pair");
+			Assert::IsTrue(rig.OnDemandAllowed(), L"the on-demand gate allows it: the same decision");
+			const ::MotionValidity::State& v = rig.engine.motionValidity;
+			Assert::IsFalse(::MotionValidity::EvaluateEstimatePairGate(v, 10, 12, v.EpochOfLastKept(), v.Epoch()).pairServes,
+				L"a gap pair is never an adjacent P2 hit (unchanged)");
+		}
+
+		// LS-MO-VEC 1 (MOA-3): bound to an Indicator, a gap pair whose span (from, to] carries a FULL (SpanStatus(from, to, true) ==
+		// Invalid: across the loss continuity is left out, FULL is not) is refused on demand although the last cause is Gap.
+		// Fails on the base: the gate reads only LastCause() == Gap. Negative control: the FULL after `to` (at 13) leaves the span
+		// Valid and the pair is allowed. (Gate only: the P2 reader's gap branch is not part of the contract for this case.)
+		TEST_METHOD(GapPairOnDemandIsRefusedAcrossAFullInTheSpanWhenBound)
+		{
+			const ConfirmedCutScope scope(&CutNowhere);
+			for (const uint64_t fullAt : { uint64_t(11), uint64_t(13) })
+			{
+				::MotionValidity::State state;
+				std::shared_ptr<VpIndicator::Indicator> ind = std::make_shared<VpIndicator::Indicator>(VpIndicator::NextEra(), 64);
+				state.Bind(ind);
+				ind->SealAndObserve(1);
+				ind->SealAndObserve(2);
+				ind->Advance(VpIndicator::kFull, VpResync::Cause::LiveQueueReset, fullAt);
+				state.NoteKept(10);
+				state.NoteKept(12);   // the hole: Gap stays an immediate move while bound
+				Assert::IsTrue(state.LastCause() == ::MotionValidity::Cause::Gap, L"plausibility: the last cause is the Gap");
+				const bool spanInvalid = state.SpanStatus(10, 12, true) == ::MotionValidity::State::SpanState::Invalid;
+				Assert::AreEqual(fullAt == 11, spanInvalid, L"plausibility: only the FULL at 11 lies in (10, 12]");
+				const bool allowed =
+					::MotionValidity::EvaluateEstimatePairGate(state, 10, 12, state.EpochOfLastKept(), state.Epoch()).onDemandAllowed;
+				if (fullAt == 11)
+					Assert::IsFalse(allowed, L"MOA-3: the gap pair across the FULL at 11 is refused on demand");
+				else
+					Assert::IsTrue(allowed, L"control: the FULL at 13 is after `to`; the gap pair is allowed");
+				state.Unbind();
+			}
 		}
 	};
 }
