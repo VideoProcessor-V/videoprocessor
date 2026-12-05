@@ -381,11 +381,13 @@ namespace TdHostConnectionTestsNs
 			auto otherThanFacesPresent = [&conn]() {
 				return conn.StandIns().ActiveCount() - (conn.StandIns().IsActive(StandInKind::FaceNonRigidMask) ? 1u : 0u);
 			};
+			Assert::IsFalse(conn.StandIns().IsActive(StandInKind::FaceMaskAbsent), L"control: mask present -> FaceMaskAbsent not engaged");
 			const size_t presentStandIns = otherThanFacesPresent();
 			products.face.erase(2);   // face_detect still on, the mask of frame 2 absent
 			conn.OnFrame(FrameOf(shadow, false, 2, demand, products));
 			Assert::AreEqual(presentStandIns + 1, otherThanFacesPresent(),
 				L"face_detect on + mask absent engages exactly one more named stand-in (ruling 12-05)");
+			Assert::IsTrue(conn.StandIns().IsActive(StandInKind::FaceMaskAbsent), L"it is StandInKind::FaceMaskAbsent");
 			Assert::IsTrue(conn.StatusLine().find("face") != std::string::npos, L"and the line names the face mask");
 			Assert::IsNull(conn.LastInput().FaceMaskCells(), L"absent: no face mask in the frame input");
 			demand.faceWanted = false;

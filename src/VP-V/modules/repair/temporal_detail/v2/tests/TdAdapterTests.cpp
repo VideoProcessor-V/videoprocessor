@@ -303,15 +303,18 @@ namespace TdAdapterTestsNs
 				Assert::IsFalse(o.produced);
 				Assert::IsTrue(o.note.find("face mask: off") != std::string::npos, L"visible: face mask off");
 				Assert::IsFalse(off.IsActive(StandInKind::FaceNonRigidMask));
+				Assert::IsFalse(off.IsActive(StandInKind::FaceMaskAbsent), L"face_detect off: not the absent stand-in");
 				Assert::AreEqual(size_t(0), off.ActiveCount(), L"face_detect off: absence is the setting, no stand-in");
 
 				// Absent while face_detect is ON -> a named stand-in (ruling 12-05); negative control: the present, face-less mask above
 				// engaged none.
 				Assert::AreEqual(size_t(0), none.ActiveCount(), L"control: present mask, no face -> no stand-in at all");
+				Assert::IsFalse(none.IsActive(StandInKind::FaceMaskAbsent), L"control: present mask -> FaceMaskAbsent not engaged");
 				StandInRegistry missing;
 				const TdV2::FaceMaskCellsResult ms = TdV2::FaceMaskCellsFrom(FaceMask::View(), td, true, &missing);
 				Assert::IsFalse(ms.produced);
 				Assert::AreEqual(size_t(1), missing.ActiveCount(), L"face_detect on + mask absent: one named stand-in engaged");
+				Assert::IsTrue(missing.IsActive(StandInKind::FaceMaskAbsent), L"it is StandInKind::FaceMaskAbsent");
 				Assert::IsTrue(missing.FormatStatusSummary().find("face") != std::string::npos, L"the stand-in names the face mask");
 			}
 		}
