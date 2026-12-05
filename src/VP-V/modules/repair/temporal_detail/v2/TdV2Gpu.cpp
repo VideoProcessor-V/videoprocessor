@@ -5289,9 +5289,12 @@ namespace Gpu
 		const bool p4WriteOutClean = needOutClean && (dstOutClean != nullptr);
 		const bool p4WriteCarryClean = !p.isPulldownRepeat && needCarryClean && (carryCleanTex_ != nullptr);
 		const size_t p4HdrIdx = (sameCleanRec ? 1u : 0u) | (p4WriteOutClean ? 2u : 0u) | (p4WriteCarryClean ? 4u : 0u);
-		// Use dead sc.refBandsMH[0] (never curBandsMH or bandRing_) when dstOutDelta == sc.deltaScratch so Pass 4 can read curBandsMH with zero aliasing.
-		pl_tex p4SmoothTex = (dstOutDelta == sc.deltaScratch && compactBands && !useNorm16Bands && sc.refBandsMH[0] != nullptr)
-			? sc.refBandsMH[0]
+		// P-TD C1: scratch is a refBandsMH slot (never curBandsMH or bandRing_) when dstOutDelta == sc.deltaScratch so Pass 4 can
+		// read curBandsMH with zero aliasing. Invariant: after P4 the only reader of refBandsMH is the Kalman update at
+		// p.anchoredCarryRefIdx, so the scratch slot must differ from it (at K=1 the anchor index is 0).
+		const int p4ScratchSlot = Detail::SelectP4ScratchRefSlot(p.anchoredCarryRefIdx);
+		pl_tex p4SmoothTex = (dstOutDelta == sc.deltaScratch && compactBands && !useNorm16Bands && sc.refBandsMH[p4ScratchSlot] != nullptr)
+			? sc.refBandsMH[p4ScratchSlot]
 			: sc.deltaScratch;
 		if (cfg_.realTimeLmOnly)
 		{

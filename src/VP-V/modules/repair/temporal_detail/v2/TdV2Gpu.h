@@ -367,6 +367,15 @@ namespace Gpu
 
 	namespace Detail
 	{
+		// P-TD C1: P4 smooth-guard scratch slot. The Kalman update reads refBandsMH[anchoredCarryRefIdx] AFTER P4,
+		// so the scratch must be any other slot. Lowest index in [0, kMaxGpuRefs) that differs from the anchor index;
+		// a negative index (no anchor) selects 0.
+		static_assert(kMaxGpuRefs >= 2, "P4 scratch slot needs a slot other than the anchor reference");
+		inline int SelectP4ScratchRefSlot(int anchoredCarryRefIdx)
+		{
+			return (anchoredCarryRefIdx == 0) ? 1 : 0;
+		}
+
 		// RAII scope guard for ScratchArena: closes scope on every exit path if and only if BeginScope succeeded.
 		struct ArenaScopeGuard
 		{
