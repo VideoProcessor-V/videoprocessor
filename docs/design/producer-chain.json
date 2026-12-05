@@ -218,7 +218,7 @@
       ]
      ],
      "kind": "",
-     "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ExternalView (C3); flag ExternalView: C3",
+     "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3",
      "interim": ""
     }
    ]
