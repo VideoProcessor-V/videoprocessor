@@ -482,7 +482,8 @@ namespace VideoProcessorTest
 			in.enabled = true;
 			in.slotsRun = true;
 			in.queueAheadCapacity = 4;
-			in.wants[static_cast<int>(VectorDemand::Consumer::GrainMap)] = true;
+			// CFA-2 (OD:1176): a starter (the hybrid scalers' residual stabilise) runs the engine; the grain map alone is reuse-only (idle).
+			in.wants[static_cast<int>(VectorDemand::Consumer::ResidualStabilise)] = true;
 			auto update = [&]() { engine.vectorStatsTick = 0; engine.UpdateVectorEngine(in, facts, host); };
 			const uint64_t from = DecisionsWritten();
 
