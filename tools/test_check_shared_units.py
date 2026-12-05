@@ -688,9 +688,10 @@ class Gates2PrecisionTest(unittest.TestCase):
             "\t\tfloat g = grainLevel * k; // note",                             # control: the code part computes it
             "\t\tconst char* u = \"x//y\"; float grain_level = a * b;",          # control: // inside a string is no comment
             "\t\tconst char* v = \"see // grain level\";",                       # control: the signature sits in a string, not a comment
+            "\t\tif (c == '\"') s = \"a//b\"; float g = grain_level * k;",           # control (R14 L1): a '"' char literal opens no string
         ])
         self.assertEqual(roles, {1: "declaration", 2: "declaration", 3: "declaration",
-                                 4: "duplicate", 5: "duplicate", 6: "duplicate"})
+                                 4: "duplicate", 5: "duplicate", 6: "duplicate", 7: "duplicate"})
 
     def test_r1_known_false_positive_still_matches_the_full_line(self):
         # "kfp matching keeps the full text": an anchor written against the comment still covers a code-part hit.
@@ -713,9 +714,13 @@ class Gates2PrecisionTest(unittest.TestCase):
             "\t\t\"float grain_level = a*b;\"",                                   # control: GLSL text, not a row
             "\t\t\t{ x, \"grain_level\" },",                                     # control: a non-literal item
             "\t\t\t{ \"grain_level\" }, wiener(x),",                             # control: code after the row
+            "\t\t\t{ \"u1\", \"float g = grain_level * k;\" },",                   # control (R14 B2): shader code in a literal
+            "\t\t\t{ \"grain\", \"vec3 n = v; float noise_level = dot(n, n);\" },",  # control (R14 B2): ';' and '=' in a literal
+            "\t\t\t{ \"grain_level\", \"a == b\" },",                              # '==' alone is text, not an assignment
         ])
         self.assertEqual(u1, {1: "declaration", 2: "declaration", 3: "declaration", 4: "declaration",
-                              5: "duplicate", 6: "duplicate", 7: "duplicate"})
+                              5: "duplicate", 6: "duplicate", 7: "duplicate", 8: "duplicate", 9: "duplicate",
+                              10: "declaration"})
         rel7 = "src/VP-V/modules/repair/other/PlainText7.h"
         u7 = self._roles("U7", rel7, [
             "\t\t\t{ \"motion.u7_scene\", \"Scene cut guidance is temporarily unavailable\" },",
@@ -765,8 +770,10 @@ class Gates2PrecisionTest(unittest.TestCase):
         ])
         self.assertEqual(roles, {1: "consumer", 2: "consumer", 3: "duplicate", 4: "duplicate"})
 
-    def test_r6_plural_scene_cuts_names_no_judge_singular_forms_still_hit(self):
-        # StatusText.h, LvrHostAccess.inl, HdrInference.cpp, VectorEngine.cpp: "scene cuts" names a count / line / label of U7's answers.
+    def test_r6_plural_scene_cuts_labels_are_declarations_judges_still_duplicates(self):
+        # R14 B1: hits are never dropped. A plural "scene cuts" line that only names a count / line / label of U7's answers
+        # (StatusText.h, LvrHostAccess.inl, HdrInference.cpp, VectorEngine.cpp) is a declaration; a line that compares,
+        # increments, assigns into or appends to the plural is a private judge and stays a duplicate.
         rel = "src/VP-V/modules/repair/other/Status.h"
         roles = self._roles("U7", rel, [
             "\tconstexpr const char* kSceneCuts = \"scene_cuts\";",
@@ -777,14 +784,17 @@ class Gates2PrecisionTest(unittest.TestCase):
             "\t\tscene_cut_detect(x);",
             "\t\tSceneCutState state;",
             "\t\tbool sceneCutDetected = Judge(x);",
-            "\t\tint sceneCutsSeen = 0;",                                        # (?!s\b): 's' inside a longer word still hits
+            "\t\tint sceneCutsSeen = 0;",                                        # not the plural word: still a hit
+            "\t\tif (std::abs(meanNow - meanPrev) > kCutStep) ++sceneCuts;",     # controls (R14 B1): judges on the plural
+            "\t\tsceneCuts.push_back(histDistance > 0.3);",
+            "\t\tm_sceneCuts[i] = d > t;",
+            "\t\tsceneCuts += n;",
         ])
-        for line in (1, 2, 3, 4):
-            self.assertNotIn(line, roles, "a plural 'scene cuts' line is no U7 hit")
-        self.assertEqual({k: v for k, v in roles.items() if k >= 5},
-                         {5: "duplicate", 6: "duplicate", 7: "duplicate", 8: "duplicate", 9: "duplicate"})
+        self.assertEqual(roles, {1: "declaration", 2: "declaration", 3: "declaration", 4: "declaration",
+                                 5: "duplicate", 6: "duplicate", 7: "duplicate", 8: "duplicate", 9: "duplicate",
+                                 10: "duplicate", 11: "duplicate", 12: "duplicate", 13: "duplicate"})
         u7 = next(u for u in csu.REGISTRY if u["id"] == "U7")
-        self.assertTrue(any(s.search("SceneCutState") for s in u7["signatures"]))
+        self.assertTrue(any(s.search("Line<Char> sceneCuts;") for s in u7["signatures"]), "the plural is still a signature hit")
 
     def test_r7_u7_own_unavailability_entry_is_a_consumer(self):
         # LvrHostAccess.inl:1656 / :2887: U7's own fallback entry (product-id class, like kP10gGrainLevel).
@@ -797,6 +807,40 @@ class Gates2PrecisionTest(unittest.TestCase):
             "\tbool e = s->fallbacks.Engaged(\"input.scene_cut_u7_unknown_v2\");",      # control: not the entry's exact id
         ])
         self.assertEqual(roles, {1: "consumer", 2: "consumer", 3: "duplicate", 4: "duplicate", 5: "duplicate"})
+
+
+class KnownFalsePositiveLivenessTest(unittest.TestCase):
+    """R14 B3: every known_false_positive entry of the repo baseline covers at least one current hit. A dead entry is a latent
+    exemption that would silently cover a future real copy in its file. Entries are matched first-match, in list order, by unit,
+    file (exact or folder prefix) and pattern on the full line, so an entry shadowed by an earlier one is dead too. A "residual"
+    entry is live when it is the first match of a hit that stays a duplicate."""
+
+    def test_repo_known_false_positive_entries_each_cover_a_current_hit(self):
+        baseline = csu.load_baseline(ROOT)
+        result = csu.scan(ROOT, baseline=baseline)
+        cache, dead = {}, []
+        for c in result["computations"]:
+            entries = baseline.get("units", {}).get(c["id"], {}).get("known_false_positive", [])
+            live = [False] * len(entries)
+            for h in c["hits"]:
+                if h["role"] not in ("known_false_positive", "duplicate"):
+                    continue
+                if h["file"] not in cache:
+                    with open(os.path.join(ROOT, *h["file"].split("/")), encoding="utf-8", errors="replace") as f:
+                        cache[h["file"]] = f.read().splitlines()
+                line = cache[h["file"]][h["line"] - 1]
+                for i, e in enumerate(entries):
+                    f = e.get("file", "")
+                    if not (h["file"] == f or (f.endswith("/") and h["file"].startswith(f))):
+                        continue
+                    if e.get("pattern") and not re.search(e["pattern"], line):
+                        continue
+                    want = "duplicate" if e.get("kind") == "residual" else "known_false_positive"
+                    if h["role"] == want:
+                        live[i] = True
+                    break
+            dead += ["%s %s %s" % (c["id"], e.get("file"), e.get("pattern")) for e, ok in zip(entries, live) if not ok]
+        self.assertEqual(dead, [], "%d dead known_false_positive entries:\n  " % len(dead) + "\n  ".join(dead))
 
 if __name__ == "__main__":
     unittest.main()
