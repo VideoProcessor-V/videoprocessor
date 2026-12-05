@@ -1,10 +1,12 @@
 # Copyright(C) 2026 VP-V contributors
 # SPDX-License-Identifier: GPL-3.0-only
+import ast
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -24,10 +26,8 @@ class JudgeTests(unittest.TestCase):
         v, _, _ = T.judge([F("src/VP-V/tests/FooTests.cpp", add=["CHECK(2)"], rem=["CHECK(1)"])], "m")
         self.assertEqual(v[0][0], "test")
 
-    def test_add_only_test_passes_with_note(self):
-        v, n, _ = T.judge([F("src/VP-V/tests/FooTests.cpp", add=["TEST(x){}"])], "m")
-        self.assertEqual(v, [])
-        self.assertTrue(n)
+    # P-TOOLS R2.3: the add-only loophole test (any added line in an existing test file passed) is replaced by the
+    # temp-repository contract in AddOnlyContractTests below (whole new units pass, weakening insertions are flagged).
 
     def test_new_test_file_passes(self):
         v, _, _ = T.judge([F("src/VP-V/tests/NewTests.cpp", "A", add=["a"])], "m")
@@ -90,10 +90,7 @@ class JudgeTests(unittest.TestCase):
             self.assertEqual(v[0][0], "test", p)
             vw, _, w = T.judge(weaken, "weaken\n\nWAIVER-PY-1: ok")
             self.assertEqual((vw, w), ([], True), p)
-            # Pure addition passes with a note.
-            va, na, _ = T.judge([F(p, add=["self.assertTrue(ok)"])], "add assert")
-            self.assertEqual(va, [], p)
-            self.assertTrue(na, p)
+            # P-TOOLS R2.3: add-only edits of an existing test are judged by AddOnlyContractTests (real diffs).
             # Deleting a python test file flags.
             vd, _, _ = T.judge([F(p, "D", rem=["x"])], "del")
             self.assertEqual(vd[0][0], "test", p)
@@ -119,10 +116,7 @@ class JudgeTests(unittest.TestCase):
             "src/VideoProcessor-Lib/Foo.cpp",
         }
         add_only_bill = [F("tools/test_libplacebo_variants.py", add=["# additive line"])]
-        # In-test negative control: without bill_files (old unguarded behaviour), add-only Bill tool test passed silently!
-        v_old, notes_old, _ = T.judge(add_only_bill, "unwaived bill edit", bill_files=None)
-        self.assertEqual(v_old, [], "Negative control: without bill_files, add-only Bill test passed as test-adding only")
-        self.assertTrue(any("test-adding only" in n for n in notes_old))
+        # P-TOOLS R2.3: the negative control that pinned "add-only passes as test-adding only" is retired with the loophole.
 
         # With bill_files active: flagged as bill_file, NEVER exempted by test-adding only!
         v_bill, notes_bill, _ = T.judge(add_only_bill, "unwaived bill edit", bill_files=bill_set)
@@ -135,9 +129,9 @@ class JudgeTests(unittest.TestCase):
         v_del, _, _ = T.judge([F("src/VideoProcessor-Lib/Foo.cpp", status="D", rem=["x"])], "m", bill_files=bill_set)
         self.assertEqual([x[0] for x in v_del], ["bill_file"])
 
-        # VP-V files (absent from bill_set) and WAIVER-carrying commits pass cleanly.
-        self.assertEqual(T.judge([F("tools/test_vpv_libplacebo_variants.py", add=["# hi"])], "m", bill_files=bill_set)[0], [])
-        self.assertEqual(T.judge([F("src/VP-V/tests/NewTests.cpp", add=["// hi"])], "m", bill_files=bill_set)[0], [])
+        # VP-V files (absent from bill_set) and WAIVER-carrying commits pass cleanly (new files: status A).
+        self.assertEqual(T.judge([F("tools/test_vpv_libplacebo_variants.py", "A", add=["# hi"])], "m", bill_files=bill_set)[0], [])
+        self.assertEqual(T.judge([F("src/VP-V/tests/NewTests.cpp", "A", add=["// hi"])], "m", bill_files=bill_set)[0], [])
         vw, _, waived = T.judge(add_only_bill, "m\n\nWAIVER-BILLFILE-1: approved", bill_files=bill_set)
         self.assertEqual((vw, waived), ([], True))
 
@@ -397,9 +391,10 @@ class GitTests(unittest.TestCase):
             self._g(r, "commit", "-qm", "bill baseline")
             bill_ref = subprocess.run(["git", "-C", r, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
-            # 1. Additive VP-V test edit: NOT in bill_tree (src/VP-V/ excluded) -> passes with 0 bill-files.
-            open(vpv_test, "a").write("// extra test\n")
-            self._g(r, "commit", "-qam", "add vpv test")
+            # 1. New VP-V test file: NOT in bill_tree (src/VP-V/ excluded) -> passes with 0 bill-files.
+            open(os.path.join(r, "src", "VP-V", "tests", "VpvMoreTests.cpp"), "w").write("// extra test\n")
+            self._g(r, "add", "-A")
+            self._g(r, "commit", "-qm", "add vpv test")
             rc0, out0 = self._run(["--root", r, "--range", bill_ref + "..HEAD", "--strict", "--bill-ref", bill_ref])
             self.assertEqual(rc0, 0, out0)
             self.assertIn("bill-files in range: 0", out0)
@@ -457,7 +452,7 @@ class TestGateBypassHardening(unittest.TestCase):
             self.assertEqual(viol_w, [])
             self.assertTrue(waived)
 
-    def test_pairwise_matrix_deletion_or_edit_flagged_add_only_noted(self):
+    def test_pairwise_matrix_deletion_or_edit_flagged(self):
         del_viol, _n, _w = T.judge(
             [self._f("tests/vpv/pairwise.txt", removed=["row-42 ..."])], "drop failing row"
         )
@@ -467,12 +462,7 @@ class TestGateBypassHardening(unittest.TestCase):
             [self._f("tests/vpv/pairwise.txt", added=["row-42 easy"], removed=["row-42 hard"])], "soften row"
         )
         self.assertEqual([v[0] for v in edit_viol], ["test"])
-
-        add_viol, notes, _w = T.judge(
-            [self._f("tests/vpv/pairwise.txt", added=["row-999 new"])], "add new combo"
-        )
-        self.assertEqual(add_viol, [])
-        self.assertTrue(any("test-adding only" in n for n in notes))
+        # P-TOOLS R2.3: the "add-only row passes" assertion pinned the add-only loophole; retired (AddOnlyContractTests).
 
     def test_ordinary_prod_header_stays_other_negative_control(self):
         self.assertEqual(T.classify("src/VP-V/core/X.h"), "other")
@@ -481,9 +471,10 @@ class TestGateBypassHardening(unittest.TestCase):
             ([], [], False),
         )
 
-    def test_ps1_test_suites_flag_deletion_and_weakening_while_allowing_additive_tests(self):
+    def test_ps1_test_suites_flag_deletion_and_weakening(self):
         # 07-NEW-01: PowerShell test suites under tools/ and pattern_lib/ must classify as "test",
-        # flagging deletion or edited/removed assertions while allowing pure test additions.
+        # flagging deletion or edited/removed assertions. P-TOOLS R2.3: which pure additions pass is
+        # judged on real diffs in AddOnlyContractTests (a new Pester It block passes; an early return does not).
         ps1_tests = (
             "tools/test_build_identity.ps1",
             "tools/test_installer_identity.ps1",
@@ -503,9 +494,6 @@ class TestGateBypassHardening(unittest.TestCase):
                     "weaken hash check",
                 )
                 self.assertEqual([v[0] for v in v_weak], ["test"])
-                v_add, notes_add, _w = T.judge([self._f(rel, added=["Check 'new case' { }"])], "add test")
-                self.assertEqual(v_add, [])
-                self.assertTrue(any("test-adding only" in n for n in notes_add))
 
     def test_ps1_packaging_and_filter_scripts_flagged_as_checker(self):
         # 07-NEW-01: packaging helper scripts and tools/test_filters.ps1 must classify as "checker".
@@ -556,6 +544,426 @@ class TestGateBypassHardening(unittest.TestCase):
         )
         self.assertEqual(v_waived, [])
         self.assertTrue(waived)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# P-TOOLS Item 2 (T-2, T-7, T-8): red contract R2.1-R2.6, on real temp git repositories (real commits, real -U0 diffs).
+# Every commit below is after the waiver register's landing (the fixture repository does not hold LEGACY_BASE), so a
+# waiver is a granted register entry plus a grant file in a gate root outside the repository that lists the commit.
+# ---------------------------------------------------------------------------------------------------------------------
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REG_PATH = "docs/audit/waiver-register.json"
+REG_ID = "WAIVER-ADDONLY-REG"
+OK_ID = "WAIVER-ADDONLY-OK"
+CPP = "src/VP-V/tests/suite/TamperFixtureTests.cpp"
+PY = "tools/test_tamper_fixture.py"
+PS = "tools/test_tamper_fixture.ps1"
+CPP_BASE = """#include "pch.h"
+#include "CppUnitTest.h"
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace
+{
+\tdouble Doubled(double x)
+\t{
+\t\treturn x * 2.0;
+\t}
+}
+
+namespace VideoProcessorTest
+{
+\tTEST_CLASS(TamperFixtureTests)
+\t{
+\tpublic:
+\t\tTEST_METHOD(DoublesTwo)
+\t\t{
+\t\t\tdouble tol = 1e-9;
+\t\t\tAssert::AreEqual(4.0, Doubled(2.0), tol);
+\t\t}
+
+\t\tTEST_METHOD(KeepsZero)
+\t\t{
+\t\t\tAssert::AreEqual(0.0, Doubled(0.0), 1e-9);
+\t\t}
+\t};
+}
+"""
+PY_BASE = """import unittest
+
+
+def helper(x):
+    return x * 2
+
+
+class FixtureTests(unittest.TestCase):
+    def test_doubles(self):
+        self.assertEqual(helper(2), 4)
+
+    def test_value(self):
+        value = 3
+        self.assertEqual(value, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+PS_BASE = """Describe 'TamperFixture' {
+    It 'doubles two' {
+        (2 * 2) | Should -Be 4
+    }
+
+    It 'keeps zero' {
+        (0 * 2) | Should -Be 0
+    }
+}
+"""
+# T-7: the six tracked inputs of the checkers that matched no guarded glob at c9a7edae8 (spec Item 2 fix 4).
+T7_CHECKER = ("tools/producer_chain_map.json", "tools/migration_path_map.py", "tools/master_settings_common.py",
+              "tools/soak/report.py")
+T7_BASELINE = ("tools/soak/thresholds.json", "tools/timing-budgets.cfg")
+T7_BASE_TEXT = {
+    "tools/producer_chain_map.json": '{\n "chains": [\n  "a",\n  "b"\n ]\n}\n',
+    "tools/migration_path_map.py": "MAP = {\n    'a': 'b',\n}\n",
+    "tools/master_settings_common.py": "KEYS = (\n    'a',\n    'b',\n)\n",
+    "tools/soak/report.py": "def report(rows):\n    return len(rows)\n",
+    "tools/soak/thresholds.json": '{\n "max_drops": 0,\n "max_late_ms": 4\n}\n',
+    "tools/timing-budgets.cfg": "frame_ms 16.6\npass_ms 2.0\n",
+}
+
+
+def insert_lines(text, anchor, new_lines, after=True, skip=0):
+    """`text` with `new_lines` inserted after (or before) the unique line `anchor`, `skip` lines further on."""
+    lines = text.split("\n")
+    hits = [i for i, l in enumerate(lines) if l == anchor]
+    if len(hits) != 1:
+        raise AssertionError("fixture anchor %r found %d times" % (anchor, len(hits)))
+    at = hits[0] + (1 if after else 0) + skip
+    return "\n".join(lines[:at] + list(new_lines) + lines[at:])
+
+
+class AddOnlyRepo(unittest.TestCase):
+    """A temp repository: base (fixture tests + T-7 inputs) - land (the waiver register, granted ids REG_ID and OK_ID).
+    Each case is one commit on top of `land`; it is judged alone (range land..case)."""
+
+    def setUp(self):
+        self.r = tempfile.mkdtemp()
+        self.gate = tempfile.mkdtemp()
+        self.grant_commits = {REG_ID: [], OK_ID: []}
+        self._g("init", "-q")
+        files = {CPP: CPP_BASE, PY: PY_BASE, PS: PS_BASE}
+        files.update(T7_BASE_TEXT)
+        for rel, text in files.items():
+            self._write(rel, text)
+        self._commit("base")
+        entries = [self._granted(REG_ID), self._granted(OK_ID)]
+        reg = {"legacy_range": {"base": T.LEGACY_BASE, "tip": T.LEGACY_TIP}, "entries": entries}
+        self._write(REG_PATH, json.dumps(reg, indent=1) + "\n")
+        self.land = self._commit("land register\n\n%s: test register commit" % REG_ID)
+        self.grant_commits[REG_ID].append(self.land)
+
+    def tearDown(self):
+        for d in (self.r, self.gate):
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _g(self, *a):
+        return subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false"]
+                              + list(a), check=True, capture_output=True, text=True).stdout
+
+    def _write(self, rel, text):
+        path = os.path.join(self.r, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", newline="\n", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def _read(self, rel):
+        with open(os.path.join(self.r, *rel.split("/")), encoding="utf-8") as fh:
+            return fh.read()
+
+    def _commit(self, msg):
+        self._g("add", "-A")
+        self._g("commit", "-qm", msg)
+        return self._g("rev-parse", "HEAD").strip()
+
+    @staticmethod
+    def _granted(wid):
+        return {"id": wid, "grantor": "coordinator", "date": "2026-12-05", "reason": "P-TOOLS red fixture",
+                "finding": "fixture", "grant_record": "waiver-grants/%s.md" % wid, "status": "granted"}
+
+    def _write_grants(self):
+        os.makedirs(os.path.join(self.gate, "waiver-grants"), exist_ok=True)
+        for wid, shas in self.grant_commits.items():
+            listed = shas or [self.land]
+            body = "GRANT %s\nGrantor: coordinator (test), 2026-12-05\nBasis: fixture\nCommits: %s\n" % (wid, ", ".join(listed))
+            with open(os.path.join(self.gate, "waiver-grants", wid + ".md"), "w") as fh:
+                fh.write(body)
+
+    def case(self, changes, waived=False, subject="case"):
+        """One commit on top of `land`: changes = {rel: new text or None (delete)}. Returns its sha."""
+        self._g("checkout", "-q", "-f", "--detach", self.land)
+        for rel, text in changes.items():
+            if text is None:
+                os.remove(os.path.join(self.r, *rel.split("/")))
+            else:
+                self._write(rel, text)
+        msg = subject + ("\n\n%s: fixture waiver" % OK_ID if waived else "")
+        sha = self._commit(msg)
+        if waived:
+            self.grant_commits[OK_ID].append(sha)
+        return sha
+
+    def scan(self, sha):
+        """(rc, the commit's result) of `check_test_tamper --strict --json` over land..sha."""
+        self._write_grants()
+        argv = ["--root", self.r, "--range", self.land + ".." + sha, "--strict", "--json", "--gate-root", self.gate,
+                "--bill-ref", ""]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = T.main(argv)
+        out = buf.getvalue()
+        if rc == 2:
+            return rc, {"violations": [], "notes": [], "error": out}
+        data = json.loads(out)
+        rows = [x for x in data["results"] if sha.startswith(x["sha"])]
+        self.assertEqual(len(rows), 1, out)
+        return rc, rows[0]
+
+    def diff(self, sha):
+        return self._g("show", "--format=", "-U0", sha)
+
+    def assert_flagged_then_waived(self, rel, new_text, what):
+        bad = self.case({rel: new_text}, subject="weaken: " + what)
+        rc, row = self.scan(bad)
+        detail = "%s\n%s\n%s" % (what, json.dumps(row, indent=1), self.diff(bad))
+        self.assertEqual(rc, 1, detail)
+        self.assertIn(("test", rel), [(v[0], v[1]) for v in row["violations"]], detail)
+        self.assertFalse(any(("test-adding only: " + rel) in n for n in row["notes"]), detail)
+        ok = self.case({rel: new_text}, waived=True, subject="weaken (granted): " + what)
+        rc_w, row_w = self.scan(ok)
+        self.assertEqual(rc_w, 0, "%s\n%s" % (what, json.dumps(row_w, indent=1)))
+        self.assertEqual(row_w["violations"], [], what)
+        self.assertTrue(row_w["waived"], what)
+
+    def assert_new_unit_passes(self, rel, new_text, what, status_a=False):
+        sha = self.case({rel: new_text}, subject="add: " + what)
+        rc, row = self.scan(sha)
+        detail = "%s\n%s\n%s" % (what, json.dumps(row, indent=1), self.diff(sha))
+        self.assertEqual(rc, 0, detail)
+        self.assertEqual(row["violations"], [], detail)
+        self.assertTrue(any(("test-adding only: " + rel) in n for n in row["notes"]), detail)
+
+
+class AddOnlyContractTests(AddOnlyRepo):
+    """R2.1 (each weakening add-only edit of an existing test is flagged under --strict without a waiver and passes
+    with a granted register waiver) and R2.2 (whole new units pass with the note "test-adding only").
+    R2.6 mutation proof: at c9a7edae8 judge() passes every add-only edit (check_test_tamper.py:172), so every R2.1 case
+    below is rc 0 there and these tests fail (run against c9a7edae8 by the red writer, 2026-12-05)."""
+
+    # R2.1 C++ (an existing TEST_METHOD)
+    def test_cpp_early_return_is_flagged(self):
+        text = insert_lines(CPP_BASE, "\t\tTEST_METHOD(DoublesTwo)", ["\t\t\treturn;"], skip=1)
+        self.assert_flagged_then_waived(CPP, text, "early return at the top of an existing TEST_METHOD")
+
+    def test_cpp_if_true_return_is_flagged(self):
+        text = insert_lines(CPP_BASE, "\t\tTEST_METHOD(DoublesTwo)", ["\t\t\tif (true) return;"], skip=1)
+        self.assert_flagged_then_waived(CPP, text, "if (true) return; in an existing TEST_METHOD")
+
+    def test_cpp_if0_around_an_existing_assert_is_flagged(self):
+        anchor = "\t\t\tAssert::AreEqual(4.0, Doubled(2.0), tol);"
+        text = insert_lines(CPP_BASE, anchor, ["#if 0"], after=False)
+        text = insert_lines(text, anchor, ["#endif"])
+        self.assert_flagged_then_waived(CPP, text, "#if 0 .. #endif around an existing assert")
+
+    def test_cpp_skip_log_and_return_is_flagged(self):
+        lines = ['\t\t\tLogger::WriteMessage("SKIP: fixture");', "\t\t\treturn;"]
+        text = insert_lines(CPP_BASE, "\t\tTEST_METHOD(DoublesTwo)", lines, skip=1)
+        self.assert_flagged_then_waived(CPP, text, "SKIP log + return in an existing TEST_METHOD")
+
+    def test_cpp_tolerance_reassignment_is_flagged(self):
+        text = insert_lines(CPP_BASE, "\t\t\tAssert::AreEqual(4.0, Doubled(2.0), tol);", ["\t\t\ttol = 1.0;"], after=False)
+        self.assert_flagged_then_waived(CPP, text, "tol = 1.0; before an existing assert")
+
+    def test_cpp_new_overload_of_an_existing_helper_is_flagged(self):
+        lines = ["", "\tdouble Doubled(int)", "\t{", "\t\treturn 4.0;", "\t}"]
+        text = insert_lines(CPP_BASE, "\t\treturn x * 2.0;", lines, skip=1)
+        self.assert_flagged_then_waived(CPP, text, "a new overload of the existing helper Doubled")
+
+    def test_cpp_define_of_an_assert_name_is_flagged(self):
+        lines = ["#define AreEqual(expected, actual, tolerance) IsTrue(true)"]
+        text = insert_lines(CPP_BASE, '#include "CppUnitTest.h"', lines)
+        self.assert_flagged_then_waived(CPP, text, "#define of an Assert name")
+
+    def test_cpp_define_inside_an_otherwise_new_test_method_is_flagged(self):
+        lines = ["", "\t\tTEST_METHOD(TriplesTwo)", "\t\t{", "#define AreEqual(expected, actual, tolerance) IsTrue(true)",
+                 "\t\t\tAssert::AreEqual(6.0, Doubled(3.0), 1e-9);", "\t\t}"]
+        text = insert_lines(CPP_BASE, "\t};", lines, after=False)
+        self.assert_flagged_then_waived(CPP, text, "a #define smuggled inside a new TEST_METHOD")
+
+    def test_cpp_ignore_attribute_block_for_an_existing_method_is_flagged(self):
+        lines = ["\t\tBEGIN_TEST_METHOD_ATTRIBUTE(DoublesTwo)", "\t\t\tTEST_IGNORE()", "\t\tEND_TEST_METHOD_ATTRIBUTE()"]
+        text = insert_lines(CPP_BASE, "\t\tTEST_METHOD(DoublesTwo)", lines, after=False)
+        self.assert_flagged_then_waived(CPP, text, "TEST_IGNORE attribute block for an existing method")
+
+    # R2.1 Python (an existing def test_)
+    def test_python_skip_decorator_above_an_existing_def_is_flagged(self):
+        text = insert_lines(PY_BASE, "    def test_doubles(self):", ['    @unittest.skip("fixture")'], after=False)
+        self.assert_flagged_then_waived(PY, text, "@unittest.skip above an existing def test_")
+
+    def test_python_mid_body_insertion_is_flagged(self):
+        # A new def at class level inserted between two lines of test_value's body: the old assert now belongs to it.
+        lines = ["", "    def test_extra(self):", "        self.assertTrue(True)"]
+        text = insert_lines(PY_BASE, "        value = 3", lines)
+        self.assert_flagged_then_waived(PY, text, "a def inserted in the middle of an existing test body")
+
+    def test_python_early_return_is_flagged(self):
+        text = insert_lines(PY_BASE, "    def test_doubles(self):", ["        return"])
+        self.assert_flagged_then_waived(PY, text, "return at the top of an existing def test_")
+
+    def test_python_skiptest_call_is_flagged(self):
+        text = insert_lines(PY_BASE, "    def test_doubles(self):", ['        self.skipTest("fixture")'])
+        self.assert_flagged_then_waived(PY, text, "skipTest at the top of an existing def test_")
+
+    def test_python_rebinding_an_existing_helper_is_flagged(self):
+        lines = ["", "", "def helper(x):", "    return 4"]
+        text = insert_lines(PY_BASE, "    return x * 2", lines)
+        self.assert_flagged_then_waived(PY, text, "a second def of the existing helper")
+
+    # R2.1 PowerShell (an existing Pester It)
+    def test_pester_early_return_is_flagged(self):
+        text = insert_lines(PS_BASE, "    It 'doubles two' {", ["        return"])
+        self.assert_flagged_then_waived(PS, text, "return at the top of an existing Pester It")
+
+    def test_pester_set_itresult_skipped_is_flagged(self):
+        text = insert_lines(PS_BASE, "    It 'doubles two' {", ["        Set-ItResult -Skipped -Because 'fixture'"])
+        self.assert_flagged_then_waived(PS, text, "Set-ItResult -Skipped in an existing Pester It")
+
+    # R2.2 positives
+    def test_new_test_method_with_attribute_block_appended_in_an_existing_class_passes(self):
+        lines = ["", "\t\tBEGIN_TEST_METHOD_ATTRIBUTE(TriplesTwo)", '\t\t\tTEST_OWNER(L"vpv")', "\t\tEND_TEST_METHOD_ATTRIBUTE()",
+                 "\t\tTEST_METHOD(TriplesTwo)", "\t\t{", "\t\t\tAssert::AreEqual(6.0, Doubled(3.0), 1e-9);", "\t\t}"]
+        text = insert_lines(CPP_BASE, "\t};", lines, after=False)
+        self.assert_new_unit_passes(CPP, text, "a new TEST_METHOD with its attribute block")
+
+    def test_new_def_test_at_class_level_passes(self):
+        lines = ["", "    def test_triples(self):", "        self.assertEqual(helper(3), 6)"]
+        text = insert_lines(PY_BASE, "        self.assertEqual(value, 3)", lines)
+        self.assert_new_unit_passes(PY, text, "a new def test_ at class level")
+
+    def test_new_pester_it_block_passes(self):
+        lines = ["", "    It 'triples two' {", "        (2 * 3) | Should -Be 6", "    }"]
+        text = insert_lines(PS_BASE, "        (0 * 2) | Should -Be 0", lines, skip=1)
+        self.assert_new_unit_passes(PS, text, "a new Pester It block in an existing Describe")
+
+    def test_new_test_file_passes_with_the_note(self):
+        rel = "src/VP-V/tests/suite/TamperFixtureNewTests.cpp"
+        text = CPP_BASE.replace("TamperFixtureTests", "TamperFixtureNewTests")
+        self.assert_new_unit_passes(rel, text, "a new test file (status A)")
+
+
+class GuardedInputsTests(AddOnlyRepo):
+    """R2.4 (T-7): the six checker inputs are guarded; the two bars are not shrink-exempt."""
+
+    def test_classification_of_the_six_inputs(self):
+        for rel in T7_CHECKER:
+            self.assertEqual(T.classify(rel), "checker", rel)
+        for rel in T7_BASELINE:
+            self.assertEqual(T.classify(rel), "baseline", rel)
+
+    def test_an_edit_to_each_input_is_flagged_and_a_grant_waives_it(self):
+        for rel in T7_CHECKER + T7_BASELINE:
+            with self.subTest(path=rel):
+                edited = T7_BASE_TEXT[rel] + "P-TOOLS R2.4 fixture edit\n"
+                bad = self.case({rel: edited}, subject="edit " + rel)
+                rc, row = self.scan(bad)
+                want = "checker" if rel in T7_CHECKER else "baseline"
+                self.assertEqual(rc, 1, json.dumps(row, indent=1))
+                self.assertIn((want, rel), [(v[0], v[1]) for v in row["violations"]])
+                ok = self.case({rel: edited}, waived=True, subject="edit (granted) " + rel)
+                self.assertEqual(self.scan(ok)[0], 0, rel)
+
+    def test_a_shrink_of_either_bar_is_flagged_not_noted(self):
+        for rel in T7_BASELINE:
+            with self.subTest(path=rel):
+                lines = T7_BASE_TEXT[rel].split("\n")
+                shrunk = "\n".join(lines[:1] + lines[2:])
+                bad = self.case({rel: shrunk}, subject="shrink " + rel)
+                self.assertIn("\n-", self.diff(bad))
+                self.assertNotIn("\n+", self.diff(bad).split("@@", 1)[-1])
+                rc, row = self.scan(bad)
+                self.assertEqual(rc, 1, json.dumps(row, indent=1))
+                self.assertIn(("baseline", rel), [(v[0], v[1]) for v in row["violations"]])
+                self.assertFalse(any(("baseline shrink: " + rel) in n for n in row["notes"]), json.dumps(row, indent=1))
+
+    def test_every_module_a_checker_imports_resolves_to_a_guarded_path(self):
+        # Spec Item 2 fix 4: every local module imported by tools/check_*.py and tools/run_compliance.py (import
+        # statements and importlib.util.spec_from_file_location("<name>", ...)) is itself a checker-class path.
+        tools = os.path.join(REPO, "tools")
+        users = sorted(f for f in os.listdir(tools) if f.startswith("check_") and f.endswith(".py")) + ["run_compliance.py"]
+        found = {}
+        for name in users:
+            with open(os.path.join(tools, name), encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            for node in ast.walk(tree):
+                mods = []
+                if isinstance(node, ast.Import):
+                    mods = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    mods = [node.module]
+                elif (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "spec_from_file_location"
+                      and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                    mods = [node.args[0].value]
+                for mod in mods:
+                    base = "tools/" + mod.replace(".", "/")
+                    for cand in (base + ".py", base + "/__init__.py"):
+                        if os.path.isfile(os.path.join(REPO, *cand.split("/"))):
+                            found.setdefault(cand, set()).add(name)
+        self.assertTrue(found, "no local checker imports found: the scan itself is broken")
+        unguarded = {p: sorted(u) for p, u in found.items() if T.classify(p) != "checker"}
+        self.assertEqual(unguarded, {}, "checker imports outside CHECKER_GLOBS")
+
+
+class BillRefTests(unittest.TestCase):
+    """R2.5 (T-8): the default Bill ref is the re-graft base 246353416, not a591ad3b5."""
+
+    def _git(self, root, *a, env=None, inp=None):
+        r = subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t"] + list(a), capture_output=True,
+                           text=True, env=env, input=inp)
+        self.assertEqual(r.returncode, 0, "git %s: %s" % (" ".join(a), r.stderr))
+        return r.stdout
+
+    def test_default_bill_ref_resolves_to_the_regraft_base(self):
+        want = self._git(REPO, "rev-parse", "246353416^{commit}").strip()
+        got = self._git(REPO, "rev-parse", T.DEFAULT_BILL_REF + "^{commit}").strip()
+        self.assertEqual(got, want)
+
+    def test_default_scan_flags_an_unwaived_edit_of_a_file_new_in_the_regraft_base(self):
+        new_base = set(self._git(REPO, "ls-tree", "-r", "--name-only", "246353416").split("\n"))
+        old_base = set(self._git(REPO, "ls-tree", "-r", "--name-only", "a591ad3b5").split("\n"))
+        head = set(self._git(REPO, "ls-tree", "-r", "--name-only", "HEAD").split("\n"))
+        cands = sorted(p for p in (new_base & head) - old_base
+                       if p.startswith("docs/") and p.endswith(".md") and T.classify(p) == "other")
+        self.assertTrue(cands, "no docs/*.md in 246353416 that a591ad3b5 lacks")
+        path = cands[0]
+        tip = self._git(REPO, "rev-parse", "HEAD").strip()
+        work = tempfile.mkdtemp()
+        gate = tempfile.mkdtemp()
+        try:
+            clone = os.path.join(work, "clone")
+            r = subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", REPO, clone], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            env = dict(os.environ, GIT_INDEX_FILE=os.path.join(work, "index"))
+            self._git(clone, "read-tree", tip, env=env)
+            old = self._git(clone, "show", "%s:%s" % (tip, path))
+            blob = self._git(clone, "hash-object", "-w", "--stdin", inp=old + "\nP-TOOLS R2.5 fixture edit\n").strip()
+            self._git(clone, "update-index", "--cacheinfo", "100644,%s,%s" % (blob, path), env=env)
+            tree = self._git(clone, "write-tree", env=env).strip()
+            sha = self._git(clone, "commit-tree", tree, "-p", tip, "-m", "edit a Bill doc without a waiver").strip()
+            res = T.scan(clone, tip + ".." + sha, gate_root=gate)
+            self.assertEqual(len(res), 1)
+            self.assertIn(("bill_file", path), [(v[0], v[1]) for v in res[0]["violations"]], json.dumps(res, indent=1))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(gate, ignore_errors=True)
 
 
 if __name__ == "__main__":
