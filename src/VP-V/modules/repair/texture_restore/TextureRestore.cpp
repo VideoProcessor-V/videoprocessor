@@ -1097,6 +1097,12 @@ if (p.x < sz.x && p.y < sz.y) {
 	const std::string& Module::LastP11EnergyFallback() const { return lastP11EnergyFallback; }
 	unsigned long long Module::SceneVectorVetoes() const { return sceneVectorVetoes; }
 
+	bool Module::HoldsTextures() const
+	{
+		// The Impl owns every texture (including the local split's); Release() deletes it, so its presence is "holds".
+		return impl != nullptr;
+	}
+
 	void Module::Release(pl_gpu gpu)
 	{
 		if (impl && gpu)

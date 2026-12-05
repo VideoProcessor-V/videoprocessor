@@ -1725,6 +1725,17 @@ for (int q = 0; q < 4; q++) {
 		impl->aheadSequence = 0;
 	}
 
+	bool Module::HoldsTextures() const
+	{
+		if (!impl)
+			return false;
+		for (const pl_tex tex : { impl->out, impl->outForeign, impl->stats[0], impl->stats[1], impl->weight,
+			impl->aheadStats, impl->aheadWeight, impl->ring, impl->low, impl->lowForeign })
+			if (tex)
+				return true;
+		return false;
+	}
+
 	void Module::Release(pl_gpu gpu)
 	{
 		if (impl)

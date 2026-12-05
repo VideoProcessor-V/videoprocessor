@@ -221,6 +221,8 @@ namespace DetailPulse
 		// the caller): the history restarts at the next frame.
 		void Forget();
 		void Release(pl_gpu gpu);
+		// True while any GPU texture this module owns is allocated (FeatureTextureIdle's "holds").
+		bool HoldsTextures() const;
 		const std::string& LastError() const { return error; }
 		unsigned long long Failures() const { return failures; }
 		unsigned long long Frames() const { return frames; }

@@ -4,8 +4,8 @@
 #include <cstdint>
 
 // Efficiency audit 2026-10-24 #8b: a VP feature's GPU textures (ExtendedRange's two source-size
-// rgba32f textures, AdaptiveDownscale, CrossfadeMix scratch, the re-base, the debander, texture
-// restore) used to stay allocated until device teardown after the feature went idle or was
+// rgba32f textures, AdaptiveDownscale, CrossfadeMix scratch, the re-base, the debander, detail
+// pulse, texture restore) used to stay allocated until device teardown after the feature went idle or was
 // switched off (e.g. ExtendedRange ~266 MB at 4K after SDR -> HDR). On the 4 GB laptop that is
 // what pushed MotionEngineIdle into pressure releases.
 //
@@ -19,6 +19,11 @@
 // Byte-identical: the textures are recreated by the feature's own Ensure* on its next frame and
 // every one of them is fully written before it is read (each feature's own contract; the GPU test
 // re-checks this per feature, docs/design/efficiency-byte-identical-tests.md #8b).
+// Wired today (a Releaser member in VpvHostState.h): ExtendedRange (extendedRangeIdle, CoreSegments.inl),
+// the debander, detail pulse and texture restore (debanderIdle / detailPulseIdle / textureRestoreIdle,
+// ImplState::NoteRepairTextureIdle, once per picture at the end of PlanEntrance). CrossfadeMix is wired
+// through its own releaser inside the Mixer (Mixer::TickIdle, called from EntranceHostMembers.inl), not
+// a VpvHostState member. AdaptiveDownscale and the re-base are not wired to a Releaser.
 // Pure, CPU-tested; the renderer calls Note() once per frame per feature and, when it returns
 // true, the feature's Release().
 namespace FeatureTextureIdle
