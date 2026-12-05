@@ -192,6 +192,37 @@ namespace CalibrationLutDynamicDriveTests
 			Assert::AreEqual(std::string(kPriorStatus), status);
 		}
 
+		// HOOK-P3-CFC-LUT grant condition: on the Original pathway the seam is a no-op. The host seam itself needs the
+		// renderer (not CPU-reachable here); its thunk returning first is pinned by CalibrationLutSeamSourceTests. At the
+		// adapter: even an explicit vp stage with every step wanting the LUT leaves the stage empty, no hook and the
+		// status untouched. Negative control: the same inputs off the Original pathway take the VP stage.
+		TEST_METHOD(OriginalPathwayLeavesTheStageAndStatusUntouchedEvenForExplicitVp)
+		{
+			pl_custom_lut lut{};
+			Adapter original;
+			original.NoteConfiguredStage(false);
+			original.SetAutoNeed(false, AutoStepWants(true, true, true));
+			std::string status = kPriorStatus;
+			const TakeResult originalResult = original.TakeLut(&lut, FrameStageFacts("vp", ResolveStage("vp", false), true, true),
+				kPath, status);
+			Assert::IsFalse(originalResult.vpStage, L"Original pathway: libplacebo's target LUT");
+			Assert::IsFalse(originalResult.statusChanged, L"Original pathway: no status write");
+			Assert::AreEqual(std::string(kPriorStatus), status, L"Original pathway: Bill's status untouched");
+			Assert::IsTrue(original.Stage().Lut() == nullptr, L"Original pathway: the VP stage holds no LUT");
+			Assert::IsTrue(original.HookForFrame() == nullptr, L"Original pathway: no VP stage hook");
+
+			Adapter vpv;
+			vpv.NoteConfiguredStage(false);
+			vpv.SetAutoNeed(false, AutoStepWants(true, true, true));
+			std::string vpvStatus = kPriorStatus;
+			const TakeResult vpvResult = vpv.TakeLut(&lut, FrameStageFacts("vp", ResolveStage("vp", false), false, true),
+				kPath, vpvStatus);
+			Assert::IsTrue(vpvResult.vpStage, L"negative control: VP-V pathway, stage vp takes the LUT");
+			Assert::IsTrue(vpv.Stage().Lut() == &lut, L"negative control: the VP stage holds the LUT");
+			Assert::IsTrue(vpv.HookForFrame() != nullptr, L"negative control: the VP stage hook is pushed");
+			Assert::AreEqual(std::string(kVpStagePrefix) + FileName(kPath), vpvStatus, L"negative control: VP stage status");
+		}
+
 		// Negative control: an explicit libplacebo choice is kept while Dynamic Drive measures.
 		TEST_METHOD(ExplicitLibplaceboIgnoresDynamicDrive)
 		{
