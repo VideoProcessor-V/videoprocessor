@@ -486,7 +486,8 @@ def judge(files, message, bill_files=None):
                 if not bill_hit:
                     notes.append("test-adding only: " + f["path"])
             elif add and not rem:
-                why = add_only_reason(f)
+                # A Bill-owned file already carries its bill_file violation; the add-only rule judges VP-V's own tests.
+                why = None if bill_hit else add_only_reason(f)
                 if why:
                     viol.append(("test", f["path"], "add-only edit inside/around existing tests: " + why))
                 elif not bill_hit:

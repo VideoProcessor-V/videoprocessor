@@ -153,6 +153,7 @@ def parse_text_lines(lines, source_name):
                     "gpu_rules_matched": _to_int(kv.get("gpu-rules-matched"), -1),
                     "gpu_private_rules_matched": _to_int(kv.get("gpu-private-rules-matched"), -1),
                     "not_instrumented": _to_int(kv.get("not-instrumented"), -1),
+                    "kind": "replay",
                     "ni_units": _parse_units_field(kv.get("not-instrumented-units")),
                     "ni_logged": logged,
                     "expected": kv.get("expected", "<missing-field>"),
@@ -279,6 +280,8 @@ def _not_instrumented_failures(name, c, declared):
     # A replay row may carry the names itself; otherwise the units logged in its window are the evidence.
     seen = c.get("ni_units")
     source = "not-instrumented-units field"
+    if c.get("kind") == "replay" and seen is None:
+        out.append(f"clip {name}: not-instrumented-units field missing")
     if seen is None:
         seen, source = c.get("ni_logged", {}), "logged not-instrumented lines"
     for unit in sorted(seen):
