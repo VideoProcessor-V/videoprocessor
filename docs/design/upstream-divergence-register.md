@@ -261,6 +261,18 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 - S8 (`PrefillTargetLocked`): reduction. The `AlphaQueuePolicy::ClampDesiredDepthToCapacity(` line is Bill's text again; first and last lines stay wrapped.
 - S2, S4, S5, S6, S7 and the S1/S8 changed lines stay in place; justification in D:/codex/vp-handover/p3-audit/p-bill-2-spec.md.
 
+## P-BILL-3: ten more Bill lines restored as guarded pure additions (2026-12-05, branch claude/pbill3)
+
+- C1 (`nativeRgbUpload`, LibplaceboVideoRenderer.cpp): Bill's six lines are verbatim; two tagged `IsRawRgbUpload(...) |` operands precede Bill's two branches. Bitwise `|` keeps Bill's GetAlphaNativeRgbLayout evaluated; IsRawRgbUpload is a pure read that is false on Original.
+- C2 (`TemporalRenderer::Begin`): Bill's Begin statement is verbatim; a tagged `if (!VpvHostAccess::BeginResolvedMotion(...))` guards it. It returns false (Bill's Begin runs) on Original or with no resolved settings. A static_assert pins Begin's signature.
+- C3 (`effectiveRepeatCadence`): Bill's `UseRepeatCadence(...)` lines are verbatim; one tagged `KeepsDisplayRepeat(...) &&` term precedes them. It is true on Original and has no side effect while Bill's rule already rejects the repeat cadence.
+- C4 (`PrefillTargetLocked`): Bill's return statement is verbatim; two tagged lines before it call `TryResolveQueueTarget`, false on Original. Re-entry returns Bill's own expression, so the formula has one copy.
+- C5 (`DebugLog::Log`): Bill's `if (!sink && !GetLoggingEnabled()...)` is verbatim; a tagged `if (!vpvObserver)` before it keeps the crash-log observer fed with logging off.
+- C6, C7 (`TemporalRenderer.h` ProcessSource cache and held branch): Bill's conditions are verbatim; a tagged line before each invalidates an entry recorded with a different history colour (Bill's miss path then reprocesses).
+- C8 (`TemporalRenderer::Render`): Bill's Render is verbatim; a tagged six-argument overload scopes `historyColorOverride` for the call and forwards to it.
+- C9 (cosmetic): the unmarked blank line after `SetPostStallResetTelemetrySuppressedUntil` removed; the `Directory.Build.targets` Import's closing line is tagged (the opening line cannot carry an XML comment inside the element).
+- Removed from docs/audit/bill-line-edits.json (10 rows): DebugLog.h sink gate, nativeRgbUpload first and last lines, the Begin first line, the `presentEveryVsync,...Mixing());` line, the two PrefillTargetLocked lines, and three TemporalRenderer.h lines. Six rows remain.
+
 ## Open (not yet a row)
 
 (e2) and (e3) items are in the sweep note, section 5: `D:\codex\videoprocessor\skeleton-notes\divergence-sweep-firstpass.md`. They become rows only after the owner decides revert, gate, or register.
