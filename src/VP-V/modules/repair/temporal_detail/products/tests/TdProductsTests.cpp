@@ -100,7 +100,7 @@ namespace Tests
 				Assert::AreEqual(29, int(kSourceGeometry), L"wave S2: P14g source_geometry is appended after the doc 72 list");
 				Assert::AreEqual(35, int(kP10gGrainLevel), L"P10g T3 claimed id 35 (grain.level)");
 				Assert::AreEqual(36, int(kCameraFitField), L"CP-A1-D4-CAMLABEL-FIELDCOPY: the camera fit field is id 36");
-				Assert::AreEqual(38, int(kSkeletonProductEnd));
+				Assert::AreEqual(39, int(kSkeletonProductEnd), L"End 39: id 38 rebased_planes (CF-D D1) is the last appended id");
 				Assert::AreEqual(size_t(kSkeletonProductEnd), reg.Size());
 				// The v1 names are aliases of the v2 ids.
 				Assert::AreEqual(int(kTdBlocks), int(kTdAnalysis));

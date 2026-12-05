@@ -211,9 +211,12 @@ namespace ProductCatalogTestsNs
 				{ kP10gGrainLevel, "adaptive downscale (grain map)" },
 			};
 			const Registry reg = SkeletonProducts();
-			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 6u, sizeof(expected) / sizeof(expected[0]),
+			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),
 				L"every product but the matcher pair, the three held-state records (source identity, source geometry, room light), "
-				L"the causal quality pattern and the camera fit field (read only by P8, as P8's declared input) has an expectation");
+				L"the causal quality pattern, the camera fit field (read only by P8, as P8's declared input) and the re-based planes "
+				L"(CF-D D1: read only inside the grain owners' fills, no consumer row) has an expectation");
+			// CF-D D1: rebased_planes (id 38) are views the re-base stage publishes; no consumer row declares a read, so no live-fill owner.
+			Assert::IsNull(LiveFillOwner(kRebasedPlanes), L"the re-based planes have no live-fill owner (published by the re-base stage)");
 			// CP-A1-D4-CAMLABEL-FIELDCOPY: p7f_camera_fit_field is written by the camera worker BEFORE P7 is published and read only by P8 (a
 			// declared product input, no consumer row): no consumer can fill it live, so it has no live-fill owner and no consumer.
 			Assert::IsNull(LiveFillOwner(kCameraFitField), L"the camera fit field has no live-fill owner (camera worker publishes it with P7)");

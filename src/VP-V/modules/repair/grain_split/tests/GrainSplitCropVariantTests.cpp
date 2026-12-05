@@ -498,7 +498,9 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireResult r = rig.memo->Acquire(VpSkeleton::kP10GrainSplit, seqRgb, VpSkeleton::AcquireForm::Gpu, key);
 			Assert::IsFalse(r.Ok(), L"RE-G2: an RGB source has no luma plane; the luma variant must decline (served at e25669215)");
 			Assert::IsTrue(r.cause == VpSkeleton::AcquireCause::OwnerDeclined, L"RE-G2: the decline is the owner's (visible)");
-			Assert::AreEqual(std::string("grain split variant: RGB source has no luma plane"), rig.owner.LastError(),
+			// CF-D D3 (blue df5bff141): an RGB frame is split per component (plane 1..3); the luma key (plane 0) still declines, saying so.
+			Assert::AreEqual(std::string("grain split variant: RGB source has no luma plane (ask plane 1..3 = the R, G, B component)"),
+				rig.owner.LastError(),
 				L"RE-G2: the pinned decline cause");
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"RE-G2: no split is computed for the declined RGB request");
 			rig.memo->OnSeal(seqRgb);

@@ -21,8 +21,8 @@
 //         ran an RGB frame), asks the stage-0 P10 key, and never acquires the slot planes.
 // RED at the job A tip (claude/cfd-deb-blue): the re-based slot planes PAUSE (the production P10 owner serves only the P13 planes:
 // "the source plane is not the requested size"), so nothing is debanded and the reasons are non-empty (R-D1, R-D2/3, R-D4 served
-// half). RED at 953515e85: the private passes run. Until blue lands D1 this file does not compile: the D1 names below are the
-// requested ones (the ONLY names of this file not in the tree today).
+// half). RED at 953515e85: the private passes run. D1 names as committed by blue (0339d1401): VpSkeleton::kRebasedPlanes,
+// VpRebase::OwnerFills::MakeP38OwnerFill / ClearRebasedPlanes (published by Segment::Rebase for the BindHost host).
 #include "pch.h"
 #include <VP-V/tests/support/CropVariantE3bRig.h>
 #include <VP-V/tests/support/DispatchPassCensus.h>
@@ -38,8 +38,7 @@
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/EntranceSegment.h>
 
-// ---- CF-D D1 NAME REQUESTS (blue, claude/cfd-prod-blue): the slot-plane product. Align here only. -------------------------------
-#include <VP-V/modules/scaling/rebase/RebasedSlotPlanes.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 
 #include <algorithm>
 #include <cmath>
@@ -56,9 +55,9 @@ namespace VideoProcessorTest
 	{
 		namespace PC = VpvTestSupport;
 
-		// D1 (requested names): the catalog row's id and its owner fill (registered under the catalog's owning unit).
-		VpSkeleton::ProductId SlotPlanesId() { return VpSkeleton::kRebasedSlotPlanes; }
-		VpSkeleton::OwnerFill SlotPlanesOwnerFill() { return VpRebase::SlotPlanes::MakeOwnerFill(); }
+		// D1 (blue 0339d1401): kRebasedPlanes (id 38, rebased_planes) and its owner fill, registered under the catalog's owning unit.
+		VpSkeleton::ProductId SlotPlanesId() { return VpSkeleton::kRebasedPlanes; }
+		VpSkeleton::OwnerFill SlotPlanesOwnerFill() { return VpRebase::OwnerFills::MakeP38OwnerFill(); }
 
 		constexpr double kFactor = 0.5;                              // the re-base factor (both axes): native px -> plane px
 		constexpr double kFieldScale = 1.0 / kFactor;                // native px per re-based plane px
@@ -242,6 +241,7 @@ namespace VideoProcessorTest
 			}
 			~RebaseRig()
 			{
+				VpRebase::OwnerFills::ClearRebasedPlanes(&s.hostTag);
 				Vpv::Hub::ForgetCurrentFrame(&s.hostTag);
 				Vpv::Hub::ResetThisThreadFrameForTesting();
 				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
