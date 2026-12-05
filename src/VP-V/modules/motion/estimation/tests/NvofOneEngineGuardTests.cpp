@@ -32,9 +32,13 @@ namespace VideoProcessorTest
 	// (no NVIDIA driver with the optical flow engine) or an optical flow engine that does not open on the test's device (an older
 	// GPU / driver: NvOpticalFlow::Engine::Open fails). Any OTHER producer error, with the library present and the engine opening,
 	// is a producer regression and FAILS the test (the old tests called RequireOrSkip(false) on any producer error: a green SKIP).
+	// R4 (owner rulings): a missing-hardware skip FAILS CLOSED on a machine that must have the hardware: VP_TEST_REQUIRE_HARDWARE=1
+	// (the owner's local gates), VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1. HardwarePrerequisites::RequireOrSkip(Kind::Gpu) is
+	// armed only by VP_TEST_REQUIRE_GPU / _ALL, so the rule is applied here, not left to it.
 	namespace NvofProducerFailure
 	{
 		enum class Verdict { SkipNoDriverLibrary, SkipNoEngine, Fail };
+		enum class Outcome { Skipped, FailedHardwareRequired, FailedProducerRegression };
 
 		// The rule, from the two hardware facts (the producer's own error text plays no part: it is what is being judged).
 		inline Verdict Classify(bool driverLibraryPresent, bool engineOpens)
@@ -46,8 +50,26 @@ namespace VideoProcessorTest
 			return Verdict::Fail;
 		}
 
+		// The exit for a verdict on a machine that does (or need not) have the hardware: a regression always fails; missing hardware
+		// fails when the hardware is required, and is a skip otherwise.
+		inline Outcome ExitFor(Verdict verdict, bool hardwareRequired)
+		{
+			if (verdict == Verdict::Fail)
+				return Outcome::FailedProducerRegression;
+			return hardwareRequired ? Outcome::FailedHardwareRequired : Outcome::Skipped;
+		}
+
+		// VP_TEST_REQUIRE_HARDWARE=1 / VP_TEST_REQUIRE_ALL=1 (RequireHardware) or VP_TEST_REQUIRE_GPU=1 (Required(Kind::Gpu)).
+		inline bool HardwareRequired()
+		{
+			return HardwarePrerequisites::RequireHardware() || HardwarePrerequisites::Required(HardwarePrerequisites::Kind::Gpu);
+		}
+
 		// The old rule of these tests (a skip for every producer error), kept as the negative control of the CPU pin.
 		inline bool OldRuleSkips(bool, bool) { return true; }
+		// The old missing-hardware exit (RequireOrSkip(Kind::Gpu)): it failed only under VP_TEST_REQUIRE_GPU / _ALL, never under
+		// VP_TEST_REQUIRE_HARDWARE alone (HardwarePrerequisites::Required).
+		inline bool OldExitFailsUnder(bool requireHardwareOnly, bool requireGpu) { return !requireHardwareOnly && requireGpu; }
 
 		// The library, loaded as NvOpticalFlow.cpp loads it (System32 only).
 		inline bool DriverLibraryPresent()
@@ -87,21 +109,51 @@ namespace VideoProcessorTest
 			return Classify(true, EngineOpens(device, why));
 		}
 
-		// The one exit of a hardware test whose producer failed: a skip (searchable SKIP-NO-HARDWARE marker; a failure with
-		// VP_TEST_REQUIRE_HARDWARE=1) only when the hardware is missing, else Assert::Fail with the producer's error.
-		inline void SkipOrFail(const char* test, ID3D11Device* device, const std::string& producerError)
+		// Where the exit's words go: `fail` must not return normally in a real test (Assert::Fail); `skip` writes the searchable
+		// SKIP-NO-HARDWARE marker. A test of the exit itself passes recorders.
+		struct Reporter
+		{
+			void (*fail)(const std::string& text);
+			void (*skip)(const char* test, const std::string& reason);
+		};
+		inline void AssertFail(const std::string& text) { Assert::Fail(std::wstring(text.begin(), text.end()).c_str()); }
+		inline void LogSkip(const char* test, const std::string& reason)
+		{
+			Logger::WriteMessage((std::string(HardwarePrerequisites::KindMarker(HardwarePrerequisites::Kind::Gpu)) + " " + test + ": " +
+				reason + "\n").c_str());
+		}
+		inline Reporter TestReporter() { return Reporter{ &AssertFail, &LogSkip }; }
+
+		// The one exit of a hardware test whose hardware or producer failed. Missing hardware: a skip with the searchable marker, or a
+		// FAILURE when the hardware is required (HardwareRequired). The library present and the engine opening: always a failure with
+		// the producer's error (a producer regression, not missing hardware). Returns what it did.
+		inline Outcome SkipOrFail(const char* test, Verdict verdict, const std::string& why, const std::string& producerError,
+			const Reporter& report)
+		{
+			const Outcome outcome = ExitFor(verdict, HardwareRequired());
+			if (outcome == Outcome::FailedProducerRegression)
+				report.fail(std::string(test) + ": producer error with nvofapi64.dll present and the optical flow engine opening on this "
+					"device (a producer regression, not missing hardware): " + producerError);
+			else if (outcome == Outcome::FailedHardwareRequired)
+				report.fail(std::string(test) + ": the optical flow hardware is missing (" + why + ") on a machine that must have it "
+					"(VP_TEST_REQUIRE_HARDWARE / VP_TEST_REQUIRE_GPU / VP_TEST_REQUIRE_ALL = 1): " + producerError);
+			else
+				report.skip(test, "the optical flow engine is not available (" + why + "): " + producerError);
+			return outcome;
+		}
+		inline Outcome SkipOrFail(const char* test, ID3D11Device* device, const std::string& producerError)
 		{
 			std::string why;
 			const Verdict verdict = Probe(device, why);
-			if (verdict != Verdict::Fail)
-			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false,
-					"the optical flow engine is not available (" + why + "): " + producerError);
-				return;
-			}
-			const std::string text = std::string(test) + ": producer error with nvofapi64.dll present and the optical flow engine "
-				"opening on this device (a producer regression, not missing hardware): " + producerError;
-			Assert::Fail(std::wstring(text.begin(), text.end()).c_str());
+			return SkipOrFail(test, verdict, why, producerError, TestReporter());
+		}
+		// No NVIDIA adapter at all: the same fail-closed rule (the library and the engine cannot be there without it).
+		inline bool RequireNvidiaOrSkip(const char* test, bool found)
+		{
+			if (found)
+				return true;
+			SkipOrFail(test, Verdict::SkipNoDriverLibrary, "no NVIDIA adapter", "no NVIDIA adapter", TestReporter());
+			return false;
 		}
 	}
 
@@ -142,33 +194,47 @@ namespace VideoProcessorTest
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations());
 		}
 
-		// LS-MO-VEC 7 (MOA-10): the skip rule of the hardware tests, pinned on the CPU. An injected producer error with the driver library
-		// present and the engine opening FAILS; only a missing library or an engine that does not open skips.
-		// Old behaviour that fails it: the tests skipped on ANY producer error (OldRuleSkips: true for every input), so a producer
-		// regression on an NVIDIA machine was a green SKIP unless VP_TEST_REQUIRE_GPU was set.
-		// Negative control: the two genuine hardware absences still skip (each with its own verdict).
+		// LS-MO-VEC 7 (MOA-10 + R4): the exit rule of the hardware tests, pinned on the CPU. A producer error with the driver library
+		// present and the engine opening FAILS; a missing library or an engine that does not open skips only where the hardware is not
+		// required, and FAILS under VP_TEST_REQUIRE_HARDWARE (or _GPU / _ALL).
+		// Old behaviour that fails it: the tests skipped on ANY producer error (OldRuleSkips), and their missing-hardware exit
+		// (RequireOrSkip(Kind::Gpu)) skipped under VP_TEST_REQUIRE_HARDWARE=1 alone (OldExitFailsUnder(true, false) == false).
+		// Negative control: the genuine hardware absences still skip where nothing requires the hardware.
 		TEST_METHOD(AProducerErrorFailsUnlessTheDriverLibraryOrTheEngineIsMissing)
 		{
 			using NvofProducerFailure::Classify;
+			using NvofProducerFailure::ExitFor;
+			using NvofProducerFailure::Outcome;
 			using NvofProducerFailure::Verdict;
 			Assert::IsTrue(Classify(true, true) == Verdict::Fail, L"MOA-10: library present, engine opens: a producer error fails");
 			Assert::IsTrue(NvofProducerFailure::OldRuleSkips(true, true), L"the old rule skipped that same case (the defect)");
-			Assert::IsTrue(Classify(false, false) == Verdict::SkipNoDriverLibrary, L"control: no nvofapi64.dll skips");
+			Assert::IsTrue(Classify(false, false) == Verdict::SkipNoDriverLibrary, L"control: no nvofapi64.dll is a hardware absence");
 			Assert::IsTrue(Classify(false, true) == Verdict::SkipNoDriverLibrary, L"control: no library is decisive");
-			Assert::IsTrue(Classify(true, false) == Verdict::SkipNoEngine, L"control: an engine that does not open skips");
+			Assert::IsTrue(Classify(true, false) == Verdict::SkipNoEngine, L"control: an engine that does not open is a hardware absence");
+			for (const bool required : { false, true })
+			{
+				Assert::IsTrue(ExitFor(Verdict::Fail, required) == Outcome::FailedProducerRegression, L"a regression fails, required or not");
+				for (const Verdict absent : { Verdict::SkipNoDriverLibrary, Verdict::SkipNoEngine })
+					Assert::IsTrue(ExitFor(absent, required) == (required ? Outcome::FailedHardwareRequired : Outcome::Skipped),
+						required ? L"R4: missing hardware FAILS where the hardware is required" : L"control: missing hardware skips otherwise");
+			}
+			Assert::IsFalse(NvofProducerFailure::OldExitFailsUnder(true, false),
+				L"the old exit skipped under VP_TEST_REQUIRE_HARDWARE=1 alone (the R4 defect)");
 		}
 
-		// LS-MO-VEC 7 (MOA-10), end to end on the hardware: a producer start failure INJECTED through the vector engine's own seam
-		// (FailProducerStartsForTesting: PlanProducer then fails the start with that reason) on an NVIDIA machine whose library is present
-		// and whose engine opens is judged a FAILURE by the guard tests' exit (Probe), not a skip. Without the hardware the probe's own
-		// verdict is the skip (and VP_TEST_REQUIRE_HARDWARE=1 fails it).
-		// Old behaviour that fails it: the guard tests' exit was RequireOrSkip(false, ...) for this exact situation (a producer that
-		// did not start), i.e. a SKIP.
+		// LS-MO-VEC 7 (MOA-10 + R4), end to end on the hardware, through the REAL exit: a producer start failure INJECTED through the
+		// vector engine's own seam (FailProducerStartsForTesting: PlanProducer fails the start with that reason) is handed to
+		// NvofProducerFailure::SkipOrFail exactly as WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame hands its start error,
+		// with recording reporters in place of Assert::Fail / the skip log. On an NVIDIA machine whose library is present and whose
+		// engine opens the exit FAILS with the injected error in its words; it never records a skip. Where the hardware is missing the
+		// exit's own skip / required-failure is forwarded to the real reporters (VP_TEST_REQUIRE_HARDWARE=1 then fails this test).
+		// Old behaviour that fails it: the old exit was RequireOrSkip(Kind::Gpu, false, ...) for this exact situation: a SKIP.
 		BEGIN_TEST_METHOD_ATTRIBUTE(AnInjectedProducerStartFailureIsJudgedAFailureNotASkip)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AnInjectedProducerStartFailureIsJudgedAFailureNotASkip)
 		{
+			const char* const test = "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip";
 			CComPtr<IDXGIFactory1> factory;
 			CComPtr<IDXGIAdapter1> nvidia;
 			if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
@@ -180,11 +246,11 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			if (!NvofProducerFailure::RequireNvidiaOrSkip(test, nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
-			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+				nullptr, nullptr)));
 
 			const std::string injected = "injected producer start failure (LS-MO-VEC MOA-10)";
 			VpMotion::VectorEngine engine;
@@ -204,17 +270,30 @@ namespace VideoProcessorTest
 			Assert::IsTrue(engine.LoopProducer() == nullptr, L"plausibility: the injected failure left no producer");
 			Assert::AreEqual(injected, engine.motionProducerStartError, L"plausibility: the start error is the injected one");
 
+			// The real exit, with recorders (static: the reporter takes plain function pointers).
+			static std::vector<std::string> failures;
+			static std::vector<std::string> skips;
+			failures.clear();
+			skips.clear();
+			const NvofProducerFailure::Reporter recorder{
+				[](const std::string& text) { failures.push_back(text); },
+				[](const char*, const std::string& reason) { skips.push_back(reason); } };
 			std::string why;
 			const NvofProducerFailure::Verdict verdict = NvofProducerFailure::Probe(device, why);
+			const NvofProducerFailure::Outcome outcome =
+				NvofProducerFailure::SkipOrFail(test, verdict, why, "the producer did not start: " + engine.motionProducerStartError, recorder);
 			if (verdict != NvofProducerFailure::Verdict::Fail)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip",
-					false, "the optical flow engine is not available (" + why + ")");
+				// The hardware is missing: forward the exit's own decision (a skip, or a failure where the hardware is required).
+				NvofProducerFailure::SkipOrFail(test, verdict, why, "probing for the injected-failure test", NvofProducerFailure::TestReporter());
 				return;
 			}
-			Assert::IsTrue(verdict == NvofProducerFailure::Verdict::Fail,
-				L"MOA-10: with the library present and the engine opening, the injected producer error is judged a failure");
-			Assert::IsTrue(NvofProducerFailure::OldRuleSkips(true, true), L"the old exit skipped it");
+			Assert::IsTrue(outcome == NvofProducerFailure::Outcome::FailedProducerRegression,
+				L"MOA-10: with the library present and the engine opening, the exit judges the injected producer error a failure");
+			Assert::AreEqual(size_t(1), failures.size(), L"MOA-10: the exit reported exactly one failure");
+			Assert::IsTrue(skips.empty(), L"MOA-10: and no skip");
+			Assert::IsTrue(failures[0].find(injected) != std::string::npos, L"the failure names the injected producer error");
+			Assert::IsTrue(failures[0].find("producer regression") != std::string::npos, L"and says it is a regression, not missing hardware");
 		}
 
 		// SK-MV guard 3 for the long pair: an ACTIVE optical-flow user that declared nothing is flagged by the governor's population guard
@@ -313,8 +392,8 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			// R4: the adapter check fails closed when the hardware is required.
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame", nvidia != nullptr))
 				return;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
@@ -651,8 +730,8 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ExactlyOneEngineAcrossProducerDejudderAndLongPair",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			// R4: the adapter check fails closed when the hardware is required.
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("ExactlyOneEngineAcrossProducerDejudderAndLongPair", nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
@@ -817,8 +896,8 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "TheFlowCarriesTheLumaPairOnlyWhileTheCameraConsumes",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			// R4: the adapter check fails closed when the hardware is required.
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("TheFlowCarriesTheLumaPairOnlyWhileTheCameraConsumes", nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
