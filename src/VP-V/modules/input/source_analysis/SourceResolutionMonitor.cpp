@@ -144,6 +144,7 @@ if (tile < int(tiles) && g.y < ts) {
 			aheadStopping = true;
 		}
 		aheadWake.notify_all();
+		aheadDone.notify_all();
 		if (aheadThread.joinable()) aheadThread.join();
 		FlushHistory(true);
 	}
@@ -267,12 +268,29 @@ if (tile < int(tiles) && g.y < ts) {
 		return fallbackEv;
 	}
 
-	void Monitor::ClearAheadEvent()
+	void Monitor::ClearAheadEventLocked()
 	{
-		std::lock_guard<std::mutex> lock(aheadMutex);
 		ahead.eventSequence = 0;
 		ahead.ready = false;
 		aheadAwaitTarget = false;
+		aheadHaveJob = false;   // a queued, not yet taken job belongs to the dropped event; a job the worker has taken is its own
+		++aheadJobGeneration;   // a taken job's verdict is then never applied
+		aheadDone.notify_all();
+	}
+
+	void Monitor::ClearAheadEvent()
+	{
+		std::lock_guard<std::mutex> lock(aheadMutex);
+		ClearAheadEventLocked();
+	}
+
+	void Monitor::SetAheadWorkerHoldForTest(bool hold)
+	{
+		{
+			std::lock_guard<std::mutex> lock(aheadMutex);
+			aheadHoldForTest = hold;
+		}
+		aheadWake.notify_all();
 	}
 
 	Monitor::AheadState Monitor::Ahead() const
@@ -567,7 +585,12 @@ if (tile < int(tiles) && g.y < ts) {
 		bool analyse = false;
 		{
 			std::lock_guard<std::mutex> lock(aheadMutex);
-			if (!pending) { ahead.eventSequence = 0; aheadAwaitTarget = false; return; }
+			if (!pending)
+			{
+				if (ahead.eventSequence != 0 || aheadHaveJob) ClearAheadEventLocked();
+				aheadAwaitTarget = false;
+				return;
+			}
 			if (!haveU7 && fixes && CutFixes() && ahead.eventSequence != 0)
 			{
 				// A flash (back to the shape before within the flash window): no switch at it.
@@ -576,11 +599,13 @@ if (tile < int(tiles) && g.y < ts) {
 					std::lock_guard<std::mutex> judgeLock(frameJudgeMutex);
 					flash = frameJudge.Cancelled(ahead.eventSequence);
 				}
-				if (flash) { ahead.eventSequence = 0; ahead.ready = false; aheadAwaitTarget = false; }
+				if (flash) ClearAheadEventLocked();
 			}
 			if (ahead.eventSequence == 0 && (cut || blank))
 			{
 				ahead = AheadState{ sequence, 0, false, false, 1.0, ahead.verified, ahead.cancelled };
+				++aheadJobGeneration;   // a job still in flight for the previous event never lands on this one
+				aheadHaveJob = false;   // nor does a queued one
 				aheadAwaitTarget = blank;
 				analyse = !blank;
 			}
@@ -589,9 +614,11 @@ if (tile < int(tiles) && g.y < ts) {
 				aheadAwaitTarget = false;
 				analyse = true;
 			}
-			if (analyse && !aheadHaveJob)
+			if (analyse)
 			{
+				// SR-2: queue whenever there is something to analyse; a queued, not yet taken job is replaced (same or superseded event).
 				ahead.targetSequence = sequence;
+				++aheadJobGeneration;
 				aheadTileCount = tilesX * tilesY;
 				aheadTileSize = tileSize;
 				aheadCodeMaximum = static_cast<int>(codeMaximum);
@@ -616,7 +643,7 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			std::vector<float> tiles;
 			int count = 0, size = kTile, codeMaximum = static_cast<int>(Vpv::AnalysisDomain::kAxisMax);
-			uint64_t target = 0;
+			uint64_t takenGeneration = 0;
 			{
 				std::unique_lock<std::mutex> lock(aheadMutex);
 				aheadWake.wait(lock, [this] { return aheadStopping || aheadHaveJob; });
@@ -625,7 +652,11 @@ if (tile < int(tiles) && g.y < ts) {
 				count = aheadTileCount;
 				size = aheadTileSize;
 				codeMaximum = aheadCodeMaximum;
-				target = ahead.targetSequence;
+				takenGeneration = aheadJobGeneration;
+				aheadHaveJob = false;   // taken: a new job may be queued while this one is analysed
+				aheadBusy = true;
+				aheadWake.wait(lock, [this] { return aheadStopping || !aheadHoldForTest; });   // tests: hold after taking
+				if (aheadStopping) return;
 			}
 			std::vector<SourceResolution::Spectrum> spectra(static_cast<size_t>(count));
 			for (int i = 0; i < count; ++i)
@@ -642,13 +673,15 @@ if (tile < int(tiles) && g.y < ts) {
 			thresholds.codingFixes = codingFixes.load(std::memory_order_acquire);
 			const SourceResolution::FrameReading r = SourceResolution::ReadFrame(spectra, thresholds);
 			std::lock_guard<std::mutex> lock(aheadMutex);
-			aheadHaveJob = false;
-			if (ahead.targetSequence == target)
+			aheadBusy = false;
+			if (takenGeneration == aheadJobGeneration)
 			{
+				// Only the job of the current event lands: a Discontinuity, a reset, a clear or a newer event moved the generation on.
 				ahead.ready = true;
 				ahead.informative = r.informative();
 				ahead.ratio = r.ratio;
 			}
+			aheadDone.notify_all();
 		}
 	}
 
@@ -716,10 +749,7 @@ if (tile < int(tiles) && g.y < ts) {
 		const char* const text = cause ? cause : "discontinuity";
 		{
 			std::lock_guard<std::mutex> aheadLock(aheadMutex);
-			ahead.eventSequence = 0;
-			ahead.ready = false;
-			aheadAwaitTarget = false;
-			aheadHaveJob = false;
+			ClearAheadEventLocked();
 		}
 		{
 			std::lock_guard<std::mutex> judgeLock(frameJudgeMutex);
@@ -2532,10 +2562,7 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			{
 				std::lock_guard<std::mutex> aheadLock(aheadMutex);
-				ahead.eventSequence = 0;
-				ahead.ready = false;
-				aheadAwaitTarget = false;
-				aheadHaveJob = false;
+				ClearAheadEventLocked();
 			}
 			{
 				std::lock_guard<std::mutex> judgeLock(frameJudgeMutex);

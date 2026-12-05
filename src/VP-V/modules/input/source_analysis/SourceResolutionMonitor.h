@@ -646,6 +646,8 @@ namespace SourceResolutionMonitor
 			unsigned long long verified = 0, cancelled = 0;
 		};
 		AheadState Ahead() const;
+		// Tests: the look-ahead worker, after TAKING a job, blocks until released (stopping still wakes it).
+		void SetAheadWorkerHoldForTest(bool hold);
 		// Tests: the look-ahead's state as its worker would leave it (an event frame found, analysed), and the newest frame it has read.
 		void SetAheadForTest(const AheadState& state, uint64_t lastSequence) {
 			std::lock_guard<std::mutex> lock(aheadMutex);
@@ -910,11 +912,17 @@ namespace SourceResolutionMonitor
 
 		// Look-ahead (render thread, plus its worker under aheadMutex).
 		void AheadWorker();
-		void ClearAheadEvent();   // SR-1: drop the look-ahead event (a down move is no longer pending); takes aheadMutex
+		void ClearAheadEvent();         // SR-1: drop the look-ahead event (a down move is no longer pending); takes aheadMutex
+		void ClearAheadEventLocked();   // the same with aheadMutex held; also drops a queued job and moves the job generation on
 		mutable std::mutex aheadMutex;
 		std::condition_variable aheadWake;
 		std::thread aheadThread;
-		bool aheadStopping = false, aheadHaveJob = false;
+		std::condition_variable aheadDone;   // notified when a job finished or the event was dropped (the bounded verdict wait)
+		bool aheadStopping = false;
+		bool aheadHaveJob = false;         // a job is queued and not yet taken by the worker (SR-2)
+		bool aheadBusy = false;            // the worker has taken a job and is analysing it
+		bool aheadHoldForTest = false;     // tests: the worker blocks after taking a job until released
+		uint64_t aheadJobGeneration = 0;   // moves on at every queue, new event, clear, Discontinuity and reset; a stale job never lands
 		std::vector<float> aheadTiles;   // the target frame's tiles, normalised
 		int aheadTileCount = 0;
 		int aheadTileSize = kTile;
