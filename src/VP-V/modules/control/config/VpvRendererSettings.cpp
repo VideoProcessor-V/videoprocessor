@@ -42,6 +42,8 @@
 namespace
 {
 	// Copies of the host's ParseDouble / ParseInteger (LibplaceboVideoRenderer.cpp), same behaviour.
+	// The host helpers sit in that file's anonymous namespace (no seam without a Bill-file edit), so every numeric
+	// read in this file goes through these copies; raw strtod/strtol are not used (they accept leading blanks).
 	bool ParseDouble(const std::string& value, double& parsed)
 	{
 		try
@@ -286,9 +288,8 @@ namespace VpvRendererSettings
 			}
 			if (config.TryGetString(rule.section, "source_resolution_auto_min_confidence", value))
 			{
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= 0.0 && v <= 1.0)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= 0.0 && v <= 1.0)
 					settings.sourceResolutionAutoMinConfidence = v;
 				else
 					DebugLog::Log("display rule '%s': invalid source_resolution_auto_min_confidence '%s'; retaining base setting",
@@ -297,9 +298,8 @@ namespace VpvRendererSettings
 			// Latch review 2026-10-17: the switch timing (seconds).
 			auto readSeconds = [&](const char* key, double lo, double hi, double& out) {
 				if (!config.TryGetString(rule.section, key, value)) return;
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= lo && v <= hi)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= lo && v <= hi)
 					out = v;
 				else
 					DebugLog::Log("display rule '%s': invalid %s '%s'; retaining base setting", rule.name.c_str(), key, value.c_str());
@@ -309,19 +309,17 @@ namespace VpvRendererSettings
 			readSeconds("source_resolution_release_fade_s", 0.0, 0.25, settings.sourceResolutionReleaseFade);
 			if (config.TryGetString(rule.section, "source_resolution_evidence_shots", value))
 			{
-				char* end = nullptr;
-				const long v = std::strtol(value.c_str(), &end, 10);
-				if (end != value.c_str() && *end == '\0' && v >= 1 && v <= 10)
-					settings.sourceResolutionEvidenceShots = static_cast<int>(v);
+				int v = 0;
+				if (ParseInteger(value, 1, 10, v))
+					settings.sourceResolutionEvidenceShots = v;
 				else
 					DebugLog::Log("display rule '%s': invalid source_resolution_evidence_shots '%s'; retaining base setting",
 						rule.name.c_str(), value.c_str());
 			}
 			if (config.TryGetString(rule.section, "source_resolution_evidence_seconds", value))
 			{
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= 2.0 && v <= 120.0)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= 2.0 && v <= 120.0)
 					settings.sourceResolutionEvidenceSeconds = v;
 				else
 					DebugLog::Log("display rule '%s': invalid source_resolution_evidence_seconds '%s'; retaining base setting",
