@@ -267,6 +267,14 @@ if (tile < int(tiles) && g.y < ts) {
 		return fallbackEv;
 	}
 
+	void Monitor::ClearAheadEvent()
+	{
+		std::lock_guard<std::mutex> lock(aheadMutex);
+		ahead.eventSequence = 0;
+		ahead.ready = false;
+		aheadAwaitTarget = false;
+	}
+
 	Monitor::AheadState Monitor::Ahead() const
 	{
 		std::lock_guard<std::mutex> lock(aheadMutex);
@@ -2656,24 +2664,27 @@ if (tile < int(tiles) && g.y < ts) {
 		if (wanted < autoApplied - tolerance)
 		{
 			// Down: wait for the next cut so the picture never changes mid-shot.
+			bool armed = false;
+			if (std::fabs(wanted - autoPending) > tolerance)
+			{
+				// SR-1: a down move is pending only while this branch is taken on consecutive decisions, so this arms afresh.
+				autoPending = wanted;
+				autoPendingCuts = s.moments;
+				autoPendingFrames = s.frames;
+				autoPendingSince = now;
+				armed = true;
+				why = fixes ? "confirmed: waiting for a cut, a black, a fast pan or a low-detail moment (else a crossfade)" :
+					"waiting for the next cut or black";
+			}
 			AheadState a;
 			{
 				std::lock_guard<std::mutex> lock(aheadMutex);
 				a = ahead;
 			}
 			// Frame-bound too (refs/121 decision (i)): the look-ahead lands the engage on the next detected cut.
-			const bool aheadDue = renderSequence != 0 && a.eventSequence != 0 && a.ready && renderSequence >= a.eventSequence &&
-				std::fabs(wanted - autoPending) <= tolerance;
-			if (std::fabs(wanted - autoPending) > tolerance)
-			{
-				autoPending = wanted;
-				autoPendingCuts = s.moments;
-				autoPendingFrames = s.frames;
-				autoPendingSince = now;
-				why = fixes ? "confirmed: waiting for a cut, a black, a fast pan or a low-detail moment (else a crossfade)" :
-					"waiting for the next cut or black";
-			}
-			else if (aheadDue)
+			// Arming does not consume this check: the arm frame evaluates the look-ahead verdict with the new pending value.
+			const bool aheadDue = renderSequence != 0 && a.eventSequence != 0 && a.ready && renderSequence >= a.eventSequence;
+			if (aheadDue)
 			{
 				// The frame after the cut / black, read ahead of display: it decides.
 				const bool agrees = !a.informative || std::fabs(a.ratio - wanted) <= 0.02;
@@ -2694,6 +2705,10 @@ if (tile < int(tiles) && g.y < ts) {
 				}
 				ahead.eventSequence = 0;
 				ahead.ready = false;
+			}
+			else if (armed)
+			{
+				// The arm frame: the reactive triggers are not run on it.
 			}
 			else if (fixes)
 			{
@@ -2725,6 +2740,13 @@ if (tile < int(tiles) && g.y < ts) {
 				autoApplied = wanted;
 				why = "engaged during a black or flat frame";
 			}
+		}
+		else
+		{
+			// SR-1: the down branch was not taken (the reading recovered, or an up-wait is running): nothing is pending any more, so a
+			// later down move re-arms with fresh cut / frame / time stamps instead of engaging on stale ones. A cancel's guard stays.
+			autoPending = autoApplied;
+			if (!disengagePending) ClearAheadEvent();
 		}
 		autoAppliedShared.store(autoApplied, std::memory_order_release);
 		if (!why.empty())
@@ -2932,6 +2954,12 @@ if (tile < int(tiles) && g.y < ts) {
 				axisApplied[1] = wanted[1];
 				axisWhy = s.moments != axisPendingCuts ? "per axis: engaged at a cut" : "per axis: engaged during a black or flat frame";
 			}
+		}
+		else
+		{
+			// SR-1: no down move is pending any more (the reading recovered): the next one re-arms with fresh stamps.
+			axisPending[0] = axisApplied[0];
+			axisPending[1] = axisApplied[1];
 		}
 		if (!axisWhy.empty())
 		{

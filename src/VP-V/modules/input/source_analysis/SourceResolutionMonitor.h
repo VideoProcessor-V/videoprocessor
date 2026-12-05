@@ -910,6 +910,7 @@ namespace SourceResolutionMonitor
 
 		// Look-ahead (render thread, plus its worker under aheadMutex).
 		void AheadWorker();
+		void ClearAheadEvent();   // SR-1: drop the look-ahead event (a down move is no longer pending); takes aheadMutex
 		mutable std::mutex aheadMutex;
 		std::condition_variable aheadWake;
 		std::thread aheadThread;
