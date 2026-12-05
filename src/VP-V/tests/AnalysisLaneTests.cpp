@@ -2908,6 +2908,108 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(r.lane.ExternalSealMisses() == 1, L"counted");
 			Assert::IsTrue(!r.ind.HasSealed(), L"the lane did not seal");
 		}
+
+		// SW-SKEL item 5 (SK-10): the ConservativeFloor traces of the regulator in the frame whose OnRenderStart runs the rebind
+		// rebuild (RebuildOnRebind -> Configure). The rebuild re-derives the regulator (Regulator::Configure restarts its trace),
+		// so every trace read after OnRenderStart belongs to that rebuild. `hold` = a storm hold in force across the rebind.
+		static size_t FloorsAtRebindRebuild(bool hold)
+		{
+			Rig r;
+			r.AddFill();   // REG-1: a fill step above T0, so a floor is a real step and not a no-op
+			r.Configure(LaneSettings::Mode::On, false, 1);
+			r.lane.SetExternalSeal(true);
+			const std::shared_ptr<Indicator> h = Alias(r.ind);
+			const std::shared_ptr<Indicator> h2 = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			VpSeal::FrameSeal fs;
+			fs.AddProvider("lane", [&r](const std::shared_ptr<Indicator>& i) { r.lane.BindIndicator(i); });
+			fs.Subscribe("lane", [&r](const std::shared_ptr<Indicator>&, uint64_t seq, VpIndicator::CounterMask c) { r.lane.OnSealed(seq, c); });
+			r.lane.OnSourceFrame(r.View(1));
+			for (uint64_t s = 1; s <= 10; ++s)
+				Frame(r, fs, h, s);
+			r.lane.SetStormHold(hold);
+			Frame(r, fs, h, 11);
+			// Frame 12 on the new era, step by step: the seal binds h2 (rebuild pending), OnRenderStart runs the rebuild.
+			r.lane.OnSourceFrame(r.View(13));
+			r.Pump();
+			fs.Seal(h2, 12);
+			Assert::IsTrue(r.lane.RebuildPending(), L"the new era marked the rebuild");
+			const uint64_t rebuildsBefore = r.lane.RebindRebuilds();
+			r.lane.OnRenderStart(12, 4000);
+			Assert::AreEqual(rebuildsBefore + 1u, r.lane.RebindRebuilds(), L"the rebind rebuild ran in this OnRenderStart");
+			Assert::IsFalse(r.lane.RebuildPending());
+			std::vector<RegTrace> t(Regulator::kTraceCapacity);
+			const size_t n = r.lane.RegulatorTraces(t.data(), t.size());
+			size_t floors = 0;
+			for (size_t i = 0; i < n; ++i)
+				if (t[i].action == RegAction::ConservativeFloor)
+					++floors;
+			const Regulator& reg = r.lane.GetRegulator();
+			if (hold)
+				Assert::IsTrue(reg.LaneLevel() == reg.T0StepCount(), L"the hold still floors the rebuilt regulator at T0");
+			r.End(12);
+			return floors;
+		}
+
+		// SW-SKEL item 5 (SK-10, audit-skeleton-soak): with a storm hold in force, one rebind rebuild applies the hold ONCE. Before the
+		// fix both Configure (stormHold_ block after ConfigureRegulatorFor) and RebuildOnRebind (its own stormHold_ block) set the edge
+		// and called ApplyStorm, so the rebuilt regulator traced two ConservativeFloor entries for one engagement.
+		// Bar (derived, not fitted): the rebuild may itself floor the regulator for its rebuild reasons (Configure's kRebuildFull
+		// branch); that part is measured by the same sequence WITHOUT the hold (negative control), so the hold adds exactly one floor.
+		TEST_METHOD(AStormHoldIsAppliedOnceByARebindRebuild)
+		{
+			const size_t withoutHold = FloorsAtRebindRebuild(false);
+			const size_t withHold = FloorsAtRebindRebuild(true);
+			Assert::AreEqual(withoutHold + 1u, withHold,
+				L"SK-10: one rebind rebuild under a storm hold traces exactly one more ConservativeFloor than without the hold");
+		}
+
+		// SW-SKEL item 1 (CB-C-3) contract: FrameSeal::RemoveProvider / Unsubscribe by name (ProviderCount / SubscriberCount).
+		// Added, removed and added again under the same name = one entry each, and the removed ones are never called again.
+		// Fails on the base: RemoveProvider and Unsubscribe do not exist there (compile error; the contract adds them).
+		TEST_METHOD(FrameSealRemovesAProviderAndASubscriberByName)
+		{
+			VpSeal::FrameSeal fs;
+			int providerCalls = 0, otherProviderCalls = 0, subscriberCalls = 0, otherSubscriberCalls = 0;
+			fs.AddProvider("other", [&otherProviderCalls](const std::shared_ptr<Indicator>&) { ++otherProviderCalls; });
+			fs.Subscribe("other", [&otherSubscriberCalls](const std::shared_ptr<Indicator>&, uint64_t, VpIndicator::CounterMask) {
+				++otherSubscriberCalls;
+			});
+			const size_t baseProviders = fs.ProviderCount();
+			const size_t baseSubscribers = fs.SubscriberCount();
+
+			fs.AddProvider("x", [&providerCalls](const std::shared_ptr<Indicator>&) { ++providerCalls; });
+			fs.Subscribe("x", [&subscriberCalls](const std::shared_ptr<Indicator>&, uint64_t, VpIndicator::CounterMask) { ++subscriberCalls; });
+			fs.RemoveProvider("x");
+			fs.Unsubscribe("x");
+			Assert::AreEqual(baseProviders, fs.ProviderCount(), L"removed by name");
+			Assert::AreEqual(baseSubscribers, fs.SubscriberCount(), L"unsubscribed by name");
+			Assert::IsFalse(fs.HasProvider("x"));
+			Assert::IsTrue(fs.HasProvider("other"), L"negative control: another name is untouched");
+
+			// Negative control: an unknown name removes nothing.
+			fs.RemoveProvider("never added");
+			fs.Unsubscribe("never added");
+			Assert::AreEqual(baseProviders, fs.ProviderCount());
+			Assert::AreEqual(baseSubscribers, fs.SubscriberCount());
+
+			// The removed entries are not called at the next era or seal.
+			const std::shared_ptr<Indicator> h = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			fs.Seal(h, 1);
+			Assert::AreEqual(0, providerCalls, L"a removed provider is not called at a new era");
+			Assert::AreEqual(0, subscriberCalls, L"an unsubscribed subscriber is not told about a seal");
+			Assert::AreEqual(1, otherProviderCalls, L"negative control: the kept provider is called at the new era");
+			Assert::AreEqual(1, otherSubscriberCalls, L"negative control: the kept subscriber is told");
+
+			// Re-added under the same name: one entry each (the GpuReleased / GpuCreated cycle of a module), and it is live again.
+			fs.AddProvider("x", [&providerCalls](const std::shared_ptr<Indicator>&) { ++providerCalls; });
+			fs.Subscribe("x", [&subscriberCalls](const std::shared_ptr<Indicator>&, uint64_t, VpIndicator::CounterMask) { ++subscriberCalls; });
+			Assert::AreEqual(baseProviders + 1u, fs.ProviderCount(), L"add / remove / re-add = one provider named x");
+			Assert::AreEqual(baseSubscribers + 1u, fs.SubscriberCount(), L"subscribe / unsubscribe / re-subscribe = one subscriber named x");
+			const std::shared_ptr<Indicator> h2 = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			fs.Seal(h2, 2);
+			Assert::AreEqual(1, providerCalls, L"the re-added provider registers on the next era");
+			Assert::AreEqual(1, subscriberCalls, L"the re-added subscriber is told");
+		}
 	};
 
 	// Audit 1: the Indicator rebind rebuild (item 5), the status of the seal wiring (item 6), the
