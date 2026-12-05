@@ -418,13 +418,14 @@ namespace ProfileSchemaHooks
 		if (section != "vpv") return false;
 		static const char* const vpvKeys[] = { "pipeline_original_pathway", "pipeline_order",
 			"pipeline_slots_off", "calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged", "frame_analysis_store", "resync_event", "entrance_gpu_drain",
-				"dither_need", "hdr_inference", "rpc_sidecar_allow_lan" };
+				"dither_need", "hdr_inference" };
 		bool known = false;
 		for (const char* candidate : vpvKeys) known = known || key == candidate;
 		for (const char* candidate : {
 				"retirement_a", "retirement_b", "retirement_c", "retirement_d",
-				"activity_toast", "activity_toast_corner", "activity_toast_seconds" })
-			known = known || key == candidate;   // UI-only decisions & activity toast
+				"activity_toast", "activity_toast_corner", "activity_toast_seconds",
+				"rpc_sidecar_allow_lan" })
+			known = known || key == candidate;   // UI-only decisions, activity toast, sidecar LAN switch (GUI-only, not a renderer key)
 		return known;
 	}
 
