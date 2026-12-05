@@ -36,6 +36,20 @@
 //!MAXIMUM 1.0
 1.0
 
+//!PARAM active_lo
+//!DESC Trusted active-picture start along the warped axis, normalised (0 = the texture edge); the widened taps clamp to it
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!PARAM active_hi
+//!DESC Trusted active-picture end along the warped axis, normalised (1 = the texture edge); the widened taps clamp to it
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
 //!HOOK MAIN
 //!BIND HOOKED
 //!DESC VideoProcessor Nonlinear Stretch
@@ -106,10 +120,23 @@ float nls_catmull(float x)
 #define NLS_MAX_TAPS 9
 
 // pos: normalised sample position; slope: the map's local slope per axis
-// (output texel to source texels); warped: the axes the map moves.
-vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped)
+// (output texel to source texels); warped: the axes the map moves;
+// active_range: the trusted active picture (lo, hi) along the warped axis,
+// normalised. Taps clamp to it, so a letterbox or pillarbox bar is never
+// blended into the picture edge; (0, 1) is the whole texture (no trim).
+vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, vec2 active_range)
 {
     ivec2 hi = ivec2(HOOKED_size) - ivec2(1);
+    ivec2 lim = ivec2(0);
+    // Whole-texel bounds of the active picture on the warped axis only.
+    if (warped.x) {
+        lim.x = clamp(int(floor(active_range.x * HOOKED_size.x)), 0, hi.x);
+        hi.x = clamp(int(ceil(active_range.y * HOOKED_size.x)) - 1, lim.x, hi.x);
+    }
+    if (warped.y) {
+        lim.y = clamp(int(floor(active_range.x * HOOKED_size.y)), 0, hi.y);
+        hi.y = clamp(int(ceil(active_range.y * HOOKED_size.y)) - 1, lim.y, hi.y);
+    }
     vec2 c = pos * HOOKED_size - vec2(0.5);   // texel centres at whole numbers
     vec2 sc = clamp(slope, vec2(1.0), vec2(2.0));
     // An axis the map does not move: its own texel, no filtering.
@@ -138,7 +165,7 @@ vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped)
                 break;
             int x = lo.x + i;
             float wx = warped.x ? nls_catmull((float(x) - c.x) / sc.x) : 1.0;
-            row += wx * texelFetch(HOOKED_raw, clamp(ivec2(x, y), ivec2(0), hi), 0);
+            row += wx * texelFetch(HOOKED_raw, clamp(ivec2(x, y), lim, hi), 0);
             rsum += wx;
         }
         acc += wy * row;
@@ -180,5 +207,6 @@ vec4 hook()
         nls_map(coordinate + 0.5 * pt, effective_ratio, curve, geometry, center_protection) -
         nls_map(coordinate - 0.5 * pt, effective_ratio, curve, geometry, center_protection)) / pt;
     return nls_sample(sample_pos, vec2(slope),
-        bvec2(!vertical_warp, vertical_warp));
+        bvec2(!vertical_warp, vertical_warp),
+        vec2(clamp(active_lo, 0.0, 1.0), clamp(active_hi, 0.0, 1.0)));
 }
