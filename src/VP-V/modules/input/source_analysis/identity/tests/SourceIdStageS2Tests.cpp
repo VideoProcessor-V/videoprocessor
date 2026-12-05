@@ -417,6 +417,21 @@ namespace Tests
 			}
 			return c;
 		}
+
+		// A1 (P6-SID-GATE): bar for a ReleasedDetailAbove release, derived from the setting it tests. The joint latch releases once
+		// detail_above has been sustained for detailAboveDebounceSec (ChainJointLatch.h M1); with evaluations every stepSec the release
+		// lands on the first evaluation at or after that, so it is bounded by debounce + one cadence step (3.0 + 1.5 = 4.5 s by default).
+		inline double DetailAboveReleaseBarSec(const C::ChainEstimator& est, double stepSec)
+		{
+			return est.GetJointLatchSettings().detailAboveDebounceSec + stepSec;
+		}
+
+		// A1: the release loop runs two cadence steps PAST the bar, so a late release (e.g. a doubled debounce) is observed and fails
+		// the bar instead of being cut off by the loop (the old k < 5 loop at 1.5 s could only ever release within its own 6.0 s bar).
+		inline int DetailAboveReleaseLoopSteps(double barSec, double stepSec)
+		{
+			return static_cast<int>(std::ceil(barSec / stepSec)) + 2;
+		}
 	}
 
 	TEST_CLASS(SourceIdStageS2Tests)
@@ -1333,6 +1348,9 @@ namespace Tests
 				Assert::AreEqual(uint64_t(1), cnt.stepMark.unconfirmedTimeouts);
 				Assert::AreEqual(uint64_t(0), cnt.stepMark.confirmedByChain);
 				Assert::AreEqual(uint64_t(0), cnt.stepMark.confirmedByClassical);
+				// A9 (P6-SID-GATE): confirmedByClassical is constant 0 behind the closed E1c gate; classicalWouldConfirm is the rule's decision.
+				// Positive twin: block (c) above (same settings, informative 1080p classical) reaches exactly one would-be confirmation.
+				Assert::AreEqual(uint64_t(0), cnt.stepMark.classicalWouldConfirm, L"(d) uninformative classical never reaches a decision");
 				Assert::AreEqual(0, est.StatusInput().latchNx);
 			}
 		}
@@ -1749,6 +1767,8 @@ namespace Tests
 				Assert::AreEqual(0, stepOn, L"chain-confirmed ABR step-up to native 4K releases immediately while classical is silent");
 				Assert::IsTrue(cntOn.stepMark.confirmedByChain >= 1, L"confirmedByChain visibly incremented");
 				Assert::AreEqual(uint64_t(0), cntOn.stepMark.confirmedByClassical, L"classical was completely silent");
+				// A9 (P6-SID-GATE): confirmedByClassical is constant 0 behind the closed E1c gate; classicalWouldConfirm is the rule's decision.
+				Assert::AreEqual(uint64_t(0), cntOn.stepMark.classicalWouldConfirm, L"the release is the chain's alone: classical decided nothing");
 				Assert::AreEqual(uint64_t(1), cntOn.stepMark.immediateReleases);
 				Assert::IsTrue(cntOn.jointLatch.releasesAbr >= 1);
 			}
@@ -1805,6 +1825,8 @@ namespace Tests
 				Assert::AreEqual(0, latchOn, L"chain-confirmed 540p->1080p step-up releases immediately while classical is silent");
 				Assert::IsTrue(cntOn.stepMark.confirmedByChain >= 1);
 				Assert::AreEqual(uint64_t(0), cntOn.stepMark.confirmedByClassical);
+				// A9 (P6-SID-GATE): confirmedByClassical is constant 0 behind the closed E1c gate; classicalWouldConfirm is the rule's decision.
+				Assert::AreEqual(uint64_t(0), cntOn.stepMark.classicalWouldConfirm, L"the release is the chain's alone: classical decided nothing");
 				Assert::AreEqual(uint64_t(1), cntOn.stepMark.immediateReleases);
 				Assert::IsTrue(cntOn.jointLatch.releasesAbr >= 1);
 			}
@@ -2341,11 +2363,13 @@ namespace Tests
 				C::StepMarkSettings smCfg;
 				smCfg.enabled = true;
 				C::ChainStepMark smBadDenom(smCfg);
+				C::ChainStepMark smActiveDenom(smCfg);   // A2 positive twin: identical except the active-height denominator
 				C::StepMarkLatchContext lctx;
 				lctx.latched = true;
 				lctx.nx = 960; lctx.Nx = kUhdW;
 				lctx.ny = 402; lctx.Ny = 1608;
 				smBadDenom.OnAbrStep(1000000, +0.25);
+				smActiveDenom.OnAbrStep(1000000, +0.25);
 
 				for (int k = 0; k < 2; ++k)
 				{
@@ -2357,9 +2381,18 @@ namespace Tests
 					badCfr.ny = 804;  badCfr.Ny = kUhdH; // BUGGY/NAIVE: full rasterH instead of active.h (1608)!
 					badCfr.rasterW = kUhdW; badCfr.rasterH = kUhdH;
 					smBadDenom.OnClassicalFrame(badCfr, lctx);
+					C::StepMarkClassicalFrame goodCfr = badCfr;
+					goodCfr.Ny = 1608;   // active.h: 804 / 1608 = 0.5, a conventional pair
+					smActiveDenom.OnClassicalFrame(goodCfr, lctx);
 				}
-				Assert::AreEqual(uint64_t(0), smBadDenom.Counters().confirmedByClassical,
-					L"negative control: mismatched full-raster Ny=2160 fails to confirm letterboxed step-up");
+				// A2 (P6-SID-GATE): confirmedByClassical is 0 for ANY input while kStepMarkClassicalPairE1cPassed is false, so it
+				// cannot prove the rule. classicalWouldConfirm is the rule's own decision behind the gate (ChainStepMark.h H2).
+				Assert::AreEqual(uint64_t(0), smBadDenom.Counters().classicalWouldConfirm,
+					L"negative control: mismatched full-raster Ny=2160 fails to (would-)confirm the letterboxed step-up");
+				Assert::AreEqual(uint64_t(1), smActiveDenom.Counters().classicalWouldConfirm,
+					L"positive twin: the same frames with the active denominator Ny=1608 reach the would-be confirmation");
+				Assert::AreEqual(uint64_t(0), smBadDenom.Counters().confirmedByClassical, L"gate closed: nothing is acted on");
+				Assert::AreEqual(uint64_t(0), smActiveDenom.Counters().confirmedByClassical, L"gate closed: nothing is acted on");
 				Assert::AreEqual(uint64_t(0), smBadDenom.Counters().immediateReleases);
 			}
 		}
@@ -2868,7 +2901,10 @@ namespace Tests
 				//      drives ReleasedDetailAbove within ~3 s, AND NEW-M1 proves evidence.Reset() prevents immediate re-entry!
 				const int64_t nativeStartUs = tUs + 1500000;
 				int64_t releasedAtUs = -1;
-				for (int k = 0; k < 5; ++k, ++seq)
+				const double releaseStepSec = 1.5;   // the loop's evaluation cadence (1500000 us below)
+				const double releaseBarSec = DetailAboveReleaseBarSec(est, releaseStepSec);
+				const int releaseLoopSteps = DetailAboveReleaseLoopSteps(releaseBarSec, releaseStepSec);
+				for (int k = 0; k < releaseLoopSteps; ++k, ++seq)
 				{
 					tUs = nativeStartUs + static_cast<int64_t>(k) * 1500000;
 					clk.Set(static_cast<double>(tUs) / 1000.0);
@@ -2890,8 +2926,8 @@ namespace Tests
 					}
 				}
 				Assert::IsTrue(releasedAtUs >= 0, L"NEW-H1: real native 4K through BuildClassicalFreshForChain releases Chain-Alone latch");
-				Assert::IsTrue(static_cast<double>(releasedAtUs - nativeStartUs) / 1e6 <= 6.0,
-					L"NEW-H1: ReleasedDetailAbove fires within ~3 s debounce window");
+				Assert::IsTrue(static_cast<double>(releasedAtUs - nativeStartUs) / 1e6 <= releaseBarSec,
+					L"NEW-H1: ReleasedDetailAbove fires within the detail-above debounce + one cadence step");
 				Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1,
 					L"NEW-H1: release counted visibly in releasesDetailAbove");
 
@@ -3174,6 +3210,9 @@ namespace Tests
 				Assert::AreEqual(960, est.StatusInput().latchNx,
 					L"H1: ONE single classical snapshot must NOT double-count as 2 consecutive frames");
 				Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.confirmedByClassical);
+				// A9 (P6-SID-GATE): confirmedByClassical is constant 0 behind the closed E1c gate; classicalWouldConfirm is the rule's decision.
+				Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.classicalWouldConfirm,
+					L"H1 (a): one snapshot reaches no would-be confirmation (positive twin: (b) below reaches one)");
 				Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.immediateReleases);
 				Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.unconfirmedTimeouts);
 
@@ -3236,6 +3275,9 @@ namespace Tests
 					Assert::AreEqual(960, lEst.StatusInput().latchNx,
 						L"TEST-L3: legacy 7-arg SetClassicalFresh (frameSeq==0) deduplicates 1 snapshot via updateGen");
 					Assert::AreEqual(uint64_t(0), lEst.GetCounters().stepMark.confirmedByClassical);
+					// A9 (P6-SID-GATE): confirmedByClassical is constant 0 behind the closed E1c gate; classicalWouldConfirm is the rule's decision.
+					Assert::AreEqual(uint64_t(0), lEst.GetCounters().stepMark.classicalWouldConfirm,
+						L"TEST-L3: one legacy snapshot reaches no would-be confirmation (positive twin: the 2 distinct calls below reach one)");
 					Assert::AreEqual(uint64_t(1), lEst.GetCounters().stepMark.unconfirmedTimeouts);
 
 					// 2 distinct legacy 7-arg calls across 2 flat evals reach the mark as 2 frames (SID fix H2: they no longer confirm).
@@ -3568,7 +3610,7 @@ namespace Tests
 		// 19. NEW-HIGH-1: Multi-shot softer active-upscale 1080p->4K AND dark noise-floor 1080p->4K with a finite
 		//     tracker ReferenceDetail(0.5) MUST NOT fire false ReleasedDetailAbove through real CaptureTrackerReferenceDetails
 		//     + BuildClassicalFreshForChain, with same-input negative controls proving naive (d >= ref + 0.07) WOULD fire on
-		//     BOTH shots AND contrast control proving true native 4K still releases via ReleasedDetailAbove within <= 6 s!
+		//     BOTH shots AND contrast control proving true native 4K still releases via ReleasedDetailAbove within the debounce + one cadence step (4.5 s)!
 		TEST_METHOD(NewHigh1MultiShotSofterAndDark1080pHoldWithFiniteRefAndNative4KReleases)
 		{
 			using namespace S2Fx;
@@ -3698,11 +3740,14 @@ namespace Tests
 			Assert::AreEqual(uint64_t(0), est.GetCounters().jointLatch.releasesDetailAbove);
 
 			// Contrast control: True native 4K (ratio=1.0, above-floor DetailAbove(0.5) ~= -0.50 dec >= ref05 + 0.07,
-			// level ~= -3.5 >> -6.6) through the EXACT SAME BuildClassicalFreshForChain MUST release within <= 6 s!
+			// level ~= -3.5 >> -6.6) through the EXACT SAME BuildClassicalFreshForChain MUST release within the debounce + one cadence step!
 			const SR::FrameReading native4kFr = makeBandFrame(1.0, 1e-3, 3.16e-4, 0.25, 0.58, 0.88);
 			const int64_t natStartUs = tUs + 1500000;
 			int64_t natReleaseUs = -1;
-			for (int k = 0; k < 5; ++k, ++seq)
+			const double releaseStepSec = 1.5;   // the loop's evaluation cadence (1500000 us below)
+			const double releaseBarSec = DetailAboveReleaseBarSec(est, releaseStepSec);
+			const int releaseLoopSteps = DetailAboveReleaseLoopSteps(releaseBarSec, releaseStepSec);
+			for (int k = 0; k < releaseLoopSteps; ++k, ++seq)
 			{
 				tUs = natStartUs + static_cast<int64_t>(k) * 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
@@ -3723,8 +3768,8 @@ namespace Tests
 				}
 			}
 			Assert::IsTrue(natReleaseUs >= 0, L"contrast control: true native 4K releases 1920x1080 latch");
-			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= 6.0,
-				L"contrast control: true native 4K releases via ReleasedDetailAbove within <= 6 s");
+			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= releaseBarSec,
+				L"contrast control: true native 4K releases via ReleasedDetailAbove within debounce + one cadence step");
 			Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1);
 		}
 
@@ -3806,7 +3851,7 @@ namespace Tests
 		//     MUST hold the 1920x1080 latch for > 5 s with 0 ReleasedDetailAbove, and MUST reject spurious ABR
 		//     step marks (0 confirmedByClassical, 0 releasesAbr). Includes same-input negative control proving
 		//     un-sloped (rawD >= ref + 0.07 && level >= floor + 0.5) falsely fires AND same-pipeline contrast
-		//     control proving true native 4K still releases via ReleasedDetailAbove within <= 6 s!
+		//     control proving true native 4K still releases via ReleasedDetailAbove within the debounce + one cadence step (4.5 s)!
 		TEST_METHOD(CarbonHigh1BlindClassicalSofter1080pHoldsWithFiniteRefAndNative4KReleases)
 		{
 			using namespace S2Fx;
@@ -3996,19 +4041,26 @@ namespace Tests
 			Assert::AreEqual(uint64_t(1), abrCnt.stepMark.marksRaised, L"HIGH-1 ABR check: spurious ABR mark was exercised");
 			Assert::AreEqual(uint64_t(1), abrCnt.stepMark.unconfirmedTimeouts, L"HIGH-1 ABR check: spurious ABR mark timed out unconfirmed");
 			Assert::AreEqual(uint64_t(0), abrCnt.stepMark.confirmedByClassical, L"HIGH-1 ABR check: 0 false classical confirmations");
+			// A9 (P6-SID-GATE): confirmedByClassical is constant 0 behind the closed E1c gate; classicalWouldConfirm is the rule's decision.
+			// Positive twin of this pathway: the H1 blind-classical test's cntPos (positive detail-above) reaches >= 1.
+			Assert::AreEqual(uint64_t(0), abrCnt.stepMark.classicalWouldConfirm,
+				L"HIGH-1 ABR check: blind-classical softer 1080p never reaches a would-be classical confirmation");
 			Assert::AreEqual(uint64_t(0), abrCnt.jointLatch.releasesAbr, L"HIGH-1 ABR check: 0 false ABR releases");
 			Assert::AreEqual(uint64_t(0), abrCnt.jointLatch.releasesDetailAbove, L"HIGH-1 ABR check: 0 false ReleasedDetailAbove");
 
 			// Same-pipeline contrast control: true native 4K (ratio=1.0, rawD ~= -0.50 dec near 1/f^2, above floor)
 			// through the EXACT SAME CaptureTrackerReferenceDetails + BuildClassicalFreshForChain MUST release via
-			// ReleasedDetailAbove within <= 6 s!
+			// ReleasedDetailAbove within the debounce + one cadence step (4.5 s)!
 			const SR::FrameReading native4kFr = makeBandFrame(1.0, 1e-3, 3.16e-4, 0.25, 0.58, 0.88);
 			const double natRawD = SR::DetailAbove(native4kFr, 0.5);
 			Assert::IsTrue(std::isfinite(natRawD) && natRawD >= expectedNaturalDrop - detailMargin && natRawD >= ref05 + detailMargin,
 				L"contrast fixture: true native 4K rawD (~ -0.50 dec) clears both 1/f^2 slope and ref05 + 0.07");
 			const int64_t natStartUs = tUs + 1500000;
 			int64_t natReleaseUs = -1;
-			for (int k = 0; k < 5; ++k, ++seq)
+			const double releaseStepSec = 1.5;   // the loop's evaluation cadence (1500000 us below)
+			const double releaseBarSec = DetailAboveReleaseBarSec(est, releaseStepSec);
+			const int releaseLoopSteps = DetailAboveReleaseLoopSteps(releaseBarSec, releaseStepSec);
+			for (int k = 0; k < releaseLoopSteps; ++k, ++seq)
 			{
 				tUs = natStartUs + static_cast<int64_t>(k) * 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
@@ -4029,8 +4081,8 @@ namespace Tests
 				}
 			}
 			Assert::IsTrue(natReleaseUs >= 0, L"contrast control: true native 4K releases 1920x1080 latch");
-			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= 6.0,
-				L"contrast control: true native 4K releases via ReleasedDetailAbove within <= 6 s");
+			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= releaseBarSec,
+				L"contrast control: true native 4K releases via ReleasedDetailAbove within debounce + one cadence step");
 			Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1);
 		}
 	};

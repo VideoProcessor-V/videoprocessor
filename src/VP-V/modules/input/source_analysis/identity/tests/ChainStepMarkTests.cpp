@@ -506,10 +506,26 @@ namespace Tests
 				ChainStepMark sm(Enabled());
 				StepMarkLatchContext unlatched; // no latched pair
 				sm.OnAbrStep(20 * 1000000, 0.20);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(21, 1920, 1080), unlatched).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), unlatched).action == StepMarkAction::None);
+				// C1 (P6-SID-GATE): with the E1c gate closed OnClassicalFrame never acts, so action/confirmedByClassical cannot fail; the asserts
+				// below read the rule's own decision (classicalWouldConfirm), which a deleted MEDIUM-2 guard would flip.
+				const auto o21 = sm.OnClassicalFrame(ClassicalFrame(21, 1920, 1080), unlatched);
+				const auto o22 = sm.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), unlatched);
+				Assert::IsTrue(o21.action == StepMarkAction::None && o22.action == StepMarkAction::None);
+				Assert::IsFalse(o21.classicalWouldConfirm || o22.classicalWouldConfirm,
+					L"MEDIUM-2b: an unlatched steady 1080p reading never reaches a (would-be) confirmation");
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm);
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+
+				// Positive twin: the SAME two frames under a latched 960x540 context reach the would-be release decision.
+				ChainStepMark twin(Enabled());
+				twin.OnAbrStep(20 * 1000000, 0.20);
+				const StepMarkLatchContext latched = Latched540();
+				const auto t21 = twin.OnClassicalFrame(ClassicalFrame(21, 1920, 1080), latched);
+				const auto t22 = twin.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), latched);
+				Assert::IsFalse(t21.classicalWouldConfirm, L"twin: one frame is not a streak");
+				Assert::IsTrue(t22.classicalWouldConfirm, L"twin: latched, the same readings reach the would-be confirmation");
+				Assert::AreEqual(uint64_t(1), twin.Counters().classicalWouldConfirm);
 			}
 		}
 
@@ -532,12 +548,25 @@ namespace Tests
 				ChainStepMark sm(Enabled());
 				const StepMarkLatchContext ctx = Latched540();
 				sm.OnAbrStep(10 * 1000000, 0.25);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(11, 1600, 900), ctx).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(12, 1600, 900), ctx).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(13, 1440, 1080), ctx).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(14, 1440, 1080), ctx).action == StepMarkAction::None);
+				// C1 (P6-SID-GATE): with the E1c gate closed OnClassicalFrame never acts, so action/confirmedByClassical cannot fail; the asserts
+				// read the rule's own decision (classicalWouldConfirm), which a deleted AgreeingPair check would flip.
+				const int frameW[4] = { 1600, 1600, 1440, 1440 };
+				const int frameH[4] = { 900, 900, 1080, 1080 };
+				for (int i = 0; i < 4; ++i)
+				{
+					const auto o = sm.OnClassicalFrame(ClassicalFrame(11 + i, frameW[i], frameH[i]), ctx);
+					Assert::IsTrue(o.action == StepMarkAction::None);
+					Assert::IsFalse(o.classicalWouldConfirm, L"non-conventional / parked anamorphic pairs never reach a decision");
+				}
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm);
+
+				// Positive twin on the same pending mark: two conventional 1920x1080 frames reach the would-be confirmation.
+				Assert::IsFalse(sm.OnClassicalFrame(ClassicalFrame(15, 1920, 1080), ctx).classicalWouldConfirm);
+				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(16, 1920, 1080), ctx).classicalWouldConfirm,
+					L"twin: a conventional pair under the same latch reaches the would-be confirmation");
+				Assert::AreEqual(uint64_t(1), sm.Counters().classicalWouldConfirm);
 			}
 
 			// 3. Classical reading matching latched pair OR alternating different pairs must NOT confirm until 2 matching consecutive frames.
@@ -612,6 +641,10 @@ namespace Tests
 						const auto oCf = sm.OnClassicalFrame(blindNative, ctx);
 						Assert::IsTrue(oCf.action == StepMarkAction::None,
 							L"H1: blind-classical native (positiveDetailAbove=false) must never confirm pending ABR mark");
+						// C1 (P6-SID-GATE): action is None for any frame while the E1c gate is closed; the rule's own decision is
+						// classicalWouldConfirm (positive twin: part 2 below, the same frames with positiveDetailAbove = true).
+						Assert::IsFalse(oCf.classicalWouldConfirm,
+							L"H1: blind-classical native never reaches a (would-be) confirmation");
 						Assert::IsTrue(sm.IsPending());
 					}
 
@@ -625,6 +658,7 @@ namespace Tests
 				Assert::AreEqual(uint64_t(10), sm.Counters().marksRaised);
 				Assert::AreEqual(uint64_t(10), sm.Counters().unconfirmedTimeouts);
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm, L"C1: 20 blind-native frames, no would-be confirmation");
 				Assert::AreEqual(uint64_t(0), sm.Counters().immediateReleases);
 			}
 
@@ -667,8 +701,14 @@ namespace Tests
 				det1.positiveDetailAbove = true;
 				StepMarkClassicalFrame det2 = ClassicalFrame(52, 0, 0, true, false, true);
 				det2.positiveDetailAbove = true;
-				Assert::IsTrue(sm.OnClassicalFrame(det1, unlatched).action == StepMarkAction::None);
-				Assert::IsTrue(sm.OnClassicalFrame(det2, unlatched).action == StepMarkAction::None);
+				// C1 (P6-SID-GATE): action is None for any frame while the E1c gate is closed; the rule's own decision is
+				// classicalWouldConfirm (positive twin: part 2 above, the same frames under a latched context reach it).
+				const auto u1 = sm.OnClassicalFrame(det1, unlatched);
+				const auto u2 = sm.OnClassicalFrame(det2, unlatched);
+				Assert::IsTrue(u1.action == StepMarkAction::None && u2.action == StepMarkAction::None);
+				Assert::IsFalse(u1.classicalWouldConfirm || u2.classicalWouldConfirm,
+					L"unlatched: native + positive detail above never reaches a (would-be) confirmation");
+				Assert::AreEqual(uint64_t(0), sm.Counters().classicalWouldConfirm);
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
 			}
