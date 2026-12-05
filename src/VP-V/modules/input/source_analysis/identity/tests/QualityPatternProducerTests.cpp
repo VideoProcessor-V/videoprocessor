@@ -17,14 +17,18 @@
 
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/ProductGraph.h>
+#include <VP-V/core/Ramp.h>
 #include <VP-V/core/RingContract.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -220,6 +224,66 @@ namespace Tests
 			Assert::AreEqual(1.0, c.qualityScore);
 			Assert::AreEqual(0.0, c.stepMean);
 			Assert::AreEqual(0.0, c.exactCopyFracPrev1);
+		}
+
+		// P3-GATES-2 2B F4: the neutral-blockiness read moves to its owner (regions/CodingEvidence.h). A finite blockiness is returned
+		// as is; a non-finite one is the neutral 1.0 (no grid stands out). RED on c14b2de2b: BlockinessOrNeutral does not exist yet
+		// (compile failure is the expected fail-on-base).
+		TEST_METHOD(BlockinessOrNeutralIsFiniteValueOrOne)
+		{
+			using VpUnit::CodingEvidence::BlockinessOrNeutral;
+			VpUnit::CodingEvidence::GpuFrameSummary s;
+			for (double x : { 0.0, 0.5, 1.0, 3.7, -2.0, 1e300 })
+			{
+				s.blockiness = x;
+				Assert::AreEqual(x, BlockinessOrNeutral(s), L"a finite blockiness is returned unchanged");
+			}
+			for (double x : { std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+				-std::numeric_limits<double>::infinity() })
+			{
+				s.blockiness = x;
+				Assert::AreEqual(1.0, BlockinessOrNeutral(s), L"a non-finite blockiness is the neutral 1.0");
+			}
+			// The read is of `blockiness` only: the per-period fields never leak into it.
+			s.blockiness = 2.0;
+			s.blockiness8 = std::numeric_limits<double>::quiet_NaN();
+			s.blockiness16 = 9.0;
+			Assert::AreEqual(2.0, BlockinessOrNeutral(s));
+		}
+
+		// P3-GATES-2 2B F4: the fold is bit-identical. Expected values are derived from the documented reduction with the neutral read
+		// written out here (b = 1 when non-finite): qualityScore = Clamp01(1 / max(b, 1)), stepMean = stepP90 = stepMax = max(b - 1, 0).
+		// Can fail if the fold changes either formula, drops the neutral read at one of the two uses, or renames the input.
+		TEST_METHOD(BuildEvidenceQualityAndStepUnchangedThroughTheNeutralRead)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+			for (double x : { nan, 0.5, 1.0, 3.7, inf })
+			{
+				VpUnit::CodingEvidence::GpuFrameSummary s;
+				s.blockiness = x;
+				s.dominantPeriod = 8.0;
+				const double b = std::isfinite(x) ? x : 1.0;
+				const double expectedQuality = RampMath::Clamp01(1.0 / (std::max)(b, 1.0));
+				const double expectedStep = (std::max)(b - 1.0, 0.0);
+				const QualityPattern::FrameRoleEvidence e = QualityPatternProducer::BuildEvidence(11, s, 10, 0u, 0u);
+				Assert::IsTrue(std::isfinite(e.qualityScore) && std::isfinite(e.stepMean), L"never a non-finite score or step");
+				Assert::IsTrue(expectedQuality == e.qualityScore, L"qualityScore bit-identical to 1 / max(b, 1)");
+				Assert::IsTrue(expectedStep == e.stepMean, L"stepMean bit-identical to max(b - 1, 0)");
+				Assert::IsTrue(expectedStep == e.stepP90 && expectedStep == e.stepMax, L"stepP90 / stepMax are the same excess");
+				// The owner's read gives the same numbers when spelled through it.
+				const double owned = VpUnit::CodingEvidence::BlockinessOrNeutral(s);
+				Assert::IsTrue(RampMath::Clamp01(1.0 / (std::max)(owned, 1.0)) == e.qualityScore);
+				Assert::IsTrue((std::max)(owned - 1.0, 0.0) == e.stepMean);
+			}
+			// Spot value (independent of the formula above): 3.7 is a score of 1 / 3.7 with an excess of 2.7.
+			VpUnit::CodingEvidence::GpuFrameSummary s;
+			s.blockiness = 3.7;
+			const QualityPattern::FrameRoleEvidence e = QualityPatternProducer::BuildEvidence(12, s, 10, 0u, 0u);
+			Assert::AreEqual(1.0 / 3.7, e.qualityScore, 1e-15);
+			Assert::AreEqual(2.7, e.stepMean, 1e-15);
+			// Negative control: without the neutral read a NaN would reach the score ((std::max)(NaN, 1) keeps the NaN first argument).
+			Assert::IsTrue(std::isnan(1.0 / (std::max)(nan, 1.0)), L"control: the raw NaN would poison qualityScore");
 		}
 
 		// P15 at lead 2 marks exactly the peaks of a 1-in-N saw-tooth for N in {3, 4, 8} (8 fills the detector's 9-frame window with

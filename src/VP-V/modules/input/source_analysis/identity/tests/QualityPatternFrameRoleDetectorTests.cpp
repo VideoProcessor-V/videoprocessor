@@ -433,6 +433,63 @@ namespace Tests
 				}
 			}
 
+			// P3-GATES-2 2B F3: the detector's peak code is the analysis-domain code maximum 2^bits - 1 inside 1..16 and 0 (fail closed)
+			// outside. PeakCodeForBits is file-local (no seam), so it is read through its one observable law: a causal (lead 0) two-frame
+			// window abstains with LowRhythmContrast exactly when the score spread is below 2 * (0.5 / peakCode) = 1 / peakCode.
+			// Spreads a relative 1e-7 either side of 1 / (2^bits - 1) bracket the code: a peak of 2^bits or 2^bits - 2 moves that
+			// threshold by a relative >= 1 / 2^bits (>= 1.5e-5 at 16 bits) and flips one side (the arithmetic controls below).
+			// 17 is F3's one behaviour change: the base accepted 17..24 (2^17 - 1 > 0); the analysis domain fails closed above 16,
+			// so the 17 assertion is this test's fail-on-base.
+			TEST_METHOD(PeakCodeIsTheAnalysisDomainCodeMaximumAndFailsClosedOutside)
+			{
+				const uint8_t lowRhythm = static_cast<uint8_t>(AbstainReason::LowRhythmContrast);
+				const uint8_t nonFinite = static_cast<uint8_t>(AbstainReason::NonFiniteEvidence);
+				auto secondAbstain = [](int bits, double spread) -> uint8_t
+				{
+					FrameRoleDetector det(0);
+					const auto d0 = det.PushAndClassify(MakeEv(500, 0.5, 1.0, 0.0, 0.0, false, false, bits));
+					Assert::AreEqual(static_cast<uint8_t>(AbstainReason::InsufficientWindow), static_cast<uint8_t>(d0.abstain),
+						L"fixture: one frame is not a window");
+					const auto d1 = det.PushAndClassify(MakeEv(501, 0.5 + spread, 1.0, 0.0, 0.0, false, false, bits));
+					Assert::AreEqual(static_cast<uint64_t>(0), det.Counters().nonFiniteEvidence, L"a valid depth never fails closed");
+					return static_cast<uint8_t>(d1.abstain);
+				};
+				const double rel = 1e-7;
+				for (int bits : { 8, 10, 12, 16 })
+				{
+					const double peak = std::ldexp(1.0, bits) - 1.0;
+					const double threshold = 1.0 / peak;
+					// Arithmetic negative controls: the bracket excludes both neighbouring integer codes.
+					Assert::IsTrue(threshold * (1.0 - rel) > 1.0 / (peak + 1.0), L"control: a peak of 2^bits would not abstain below");
+					Assert::IsTrue(threshold * (1.0 + rel) < 1.0 / (peak - 1.0), L"control: a peak of 2^bits - 2 would abstain above");
+					Assert::AreEqual(lowRhythm, secondAbstain(bits, threshold * (1.0 - rel)),
+						L"spread just below 1 / (2^bits - 1): below the half-LSB floor pair -> LowRhythmContrast");
+					Assert::AreNotEqual(lowRhythm, secondAbstain(bits, threshold * (1.0 + rel)),
+						L"spread just above 1 / (2^bits - 1): a rhythm the depth can resolve");
+				}
+
+				// Fail closed outside 1..16 at both leads; 16 is the same-input negative control (accepted, nothing counted).
+				for (uint8_t lead : { static_cast<uint8_t>(2), static_cast<uint8_t>(0) })
+				{
+					for (int bits : { 0, -1, 17 })
+					{
+						FrameRoleDetector det(lead);
+						const auto dec = det.PushAndClassify(MakeEv(600, 0.85, 1.0, 0.0, 0.0, false, false, bits));
+						Assert::AreEqual(nonFinite, static_cast<uint8_t>(dec.abstain),
+							L"sourceBits outside the analysis domain 1..16 must fail closed with NonFiniteEvidence");
+						Assert::AreEqual(static_cast<uint8_t>(FrameRole::Unknown), dec.record.role);
+						Assert::AreEqual(static_cast<uint64_t>(1), det.Counters().nonFiniteEvidence);
+					}
+					for (int bits = 1; bits <= 16; ++bits)
+					{
+						FrameRoleDetector det(lead);
+						const auto dec = det.PushAndClassify(MakeEv(600, 0.85, 1.0, 0.0, 0.0, false, false, bits));
+						Assert::AreNotEqual(nonFinite, static_cast<uint8_t>(dec.abstain), L"control: every depth in 1..16 is accepted");
+						Assert::AreEqual(static_cast<uint64_t>(0), det.Counters().nonFiniteEvidence);
+					}
+				}
+			}
+
 			TEST_METHOD(CausalShortQueuePublishesProvisionalVisibly)
 			{
 				// Causal P15c mode (lead = 0): emits immediately on each frame with causal=1 and kProvisional set!

@@ -47,6 +47,7 @@
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
@@ -2072,7 +2073,7 @@ namespace WaveP3GpuParityTestsNs
 				const double cap = TextureRestore::EffectiveCap(kCapA);
 				const double u = 1.0 / 16777216.0, M = 1023.0;
 				const double n1 = 2.0 * TextureRestore::Radius1(trScaleA) + 1.0;
-				const double n2 = 2.0 * TextureRestore::HalfRadius(TextureRestore::kSigma2 * trScaleA) + 1.0;
+				const double n2 = 2.0 * TextureRestore::HalfRadius(VpUnit::BandFromBase::kSigmaBase * trScaleA) + 1.0;
 				const double eY = 3.0 * u * M;
 				const double eG1 = eY + 2.0 * (n1 + 2.0) * u * M;
 				const double eLow = eY + 4.0 * u * M + 2.0 * (n2 + 2.0) * u * M + 6.0 * u * M + u * M;
@@ -2284,7 +2285,7 @@ namespace WaveP3GpuParityTestsNs
 				//   qOut  = 0.6 / 64 code: R16 output (one unorm step = 1/64 code; D3D11 float -> unorm tolerance 0.6 step); the
 				//           Model's output is an unquantised double.
 				//   eD1 / eD2: FP32 band errors: input read 3 u M; G1 = 2 passes of n1 = 2 Radius1 + 1 taps, (n1 + 2) u M each; the
-				//           low band (localSplit's half plane 4 u M, 2 passes of n2 = 2 HalfRadius(kSigma2 s) + 1 taps, bilinear 6 u M,
+				//           low band (localSplit's half plane 4 u M, 2 passes of n2 = 2 HalfRadius(kSigmaBase s) + 1 taps, bilinear 6 u M,
 				//           low_scale 1 u M); one rounding per difference (2 u M). The gains multiply them: (cap - 1) (2 eD1 + eD2).
 				//   eExpr = 8 u M (1 + 3 cap): the APPLY expression (eight roundings on terms <= M (1 + 3 cap)).
 				//   deltaS = 1e-3: the relative precision to which the producer's block statistics (N, e1, e2, e3) are asserted
@@ -2301,7 +2302,7 @@ namespace WaveP3GpuParityTestsNs
 				const double trScale = TextureRestore::Scale(static_cast<double>(H));
 				const double u = 1.0 / 16777216.0, M = 1023.0;
 				const double n1 = 2.0 * TextureRestore::Radius1(trScale) + 1.0;
-				const double n2 = 2.0 * TextureRestore::HalfRadius(TextureRestore::kSigma2 * trScale) + 1.0;
+				const double n2 = 2.0 * TextureRestore::HalfRadius(VpUnit::BandFromBase::kSigmaBase * trScale) + 1.0;
 				const double eY = 3.0 * u * M;
 				const double eG1 = eY + 2.0 * (n1 + 2.0) * u * M;
 				const double eLow = eY + 4.0 * u * M + 2.0 * (n2 + 2.0) * u * M + 6.0 * u * M + u * M;
