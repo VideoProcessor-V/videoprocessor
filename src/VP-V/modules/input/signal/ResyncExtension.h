@@ -147,7 +147,7 @@ namespace Vpv
 			bool absorb = false;         // a seek-class FULL (LiveQueueReset only): keep the lock, mark a discontinuity
 			bool relatchTiming = false;  // a timing event: re-latch the signal rate
 		};
-		// Today's R3 pulldown cursor rules, moved out of the renderer unchanged (capture thread).
+		// Applies PulldownResyncPolicy (capture thread): seek absorb, on -> off/shadow edge reset, timing re-derive.
 		PulldownStep PulldownResyncStep(const void* host, bool resetRequest);
 		// The pulldown dropped its lock because the signal rate moved beyond the lock's resolution (status count).
 		void NotePulldownLockDrop(const void* host);
