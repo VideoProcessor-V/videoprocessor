@@ -69,11 +69,15 @@ namespace CameraLink
 	// The provider for GuidanceScheduler::SetContextProvider.
 	// renderThread: true on the render thread (null = never: every call is treated as the camera worker's). flowMayBeResident: a render
 	// thread snapshot of IVectorEngine::FlowIsCpuResident (null = "may be": the worker's pair is then not ready).
+	// p7Slot (optional): camera(N)'s P7 slot read for a record seq (the P7 lease's ReadP7Slot; withBlocks = false skips the block arrays); null =
+	// no record (the pair's flow is then not resampled). The provider never reads P7 from the link's pool.
+	using P7SlotReader = std::function<bool(uint64_t recordSeq, bool withBlocks, P7SlotRead& out)>;
 	inline std::function<bool(uint64_t, PairContext&)> MakeContextProvider(VpMotion::IVectorEngine* engine, ICameraLink& link,
-		P4Reader p4, std::function<bool()> renderThread = nullptr, std::function<bool()> flowMayBeResident = nullptr)
+		P4Reader p4, std::function<bool()> renderThread = nullptr, std::function<bool()> flowMayBeResident = nullptr,
+		P7SlotReader p7Slot = nullptr)
 	{
-		ICameraLink* l = &link;
-		return [engine, l, p4, renderThread, flowMayBeResident](uint64_t pair, PairContext& ctx) -> bool
+		(void)link;   // kept for the signature: the provider reads no record from the link
+		return [engine, p4, renderThread, flowMayBeResident, p7Slot](uint64_t pair, PairContext& ctx) -> bool
 		{
 			const uint64_t recordSeq = ctx.recordSeq;   // set by the scheduler before it asks
 			ctx = PairContext();
@@ -92,16 +96,21 @@ namespace CameraLink
 				return flowMayBeResident && !flowMayBeResident();
 			if (!engine || recordSeq == 0 || recordSeq > pair)
 				return true;
-			// camera(N) as published (render thread; the scheduler applied the full on-time check before it asked).
-			OnTimeMiss why = OnTimeMiss::None;
-			const std::shared_ptr<const CameraModel::CameraMotion> rec = l->OnTimeRecord(recordSeq, OnTimeCheck::PublishOnly, why);
+			// camera(N) as published, from the P7 slot (render thread; the scheduler applied the full on-time check before it asked): the
+			// publish-side rule only (OnTimeVerdictOfSlot PublishOnly), so a record that is not on time contributes nothing here.
+			P7SlotRead slot;
+			const bool onTime = p7Slot && p7Slot(recordSeq, false, slot) &&
+				OnTimeVerdictOfSlot(slot, recordSeq, OnTimeCheck::PublishOnly, 0, false) == OnTimeMiss::None;
+			const CameraModel::CameraMotion* rec = onTime ? &slot.rec : nullptr;
 			const uint64_t from = rec && rec->pairFrom != 0 && rec->pairFrom <= pair ? rec->pairFrom : recordSeq;
 			ctx.spansSlip = engine->PairSpansSlip(from, pair);
 			if (engine->FlowIsCpuResident())
 			{
 				VpMotion::FlowView view;
-				if (rec && rec->blocks && engine->FlowOf(pair, view) &&
-					ResampleFlowToGrid(view, rec->blocks->gridW, rec->blocks->gridH, rec->blocks->blockSize, ctx.nvofX, ctx.nvofY))
+				// The record's grid (its blocks) is needed only here: the slot is read again with the block section.
+				const bool withBlocks = rec && p7Slot && p7Slot(recordSeq, true, slot) && slot.rec.blocks;
+				if (withBlocks && engine->FlowOf(pair, view) &&
+					ResampleFlowToGrid(view, slot.rec.blocks->gridW, slot.rec.blocks->gridH, slot.rec.blocks->blockSize, ctx.nvofX, ctx.nvofY))
 					ctx.flowCpuResident = true;
 				else
 				{

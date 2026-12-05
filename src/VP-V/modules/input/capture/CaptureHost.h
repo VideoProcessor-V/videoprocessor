@@ -27,6 +27,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
+#include <VP-V/modules/input/capture/SourceUnpackGpu.h>
 #include <VP-V/host/RendererExtension.h>
 
 #include <memory>
@@ -82,6 +83,7 @@ namespace Vpv
 				if (!impl_.d3d11)
 					return;
 				const auto gpu = impl_.d3d11->gpu;
+				SourceUnpack::ReleaseRangeTableCache(gpu);   // IN-A-05: the per-gpu DV range table goes with its pl_gpu
 				impl_.ReleaseDejudder();
 				impl_.motionEngineBudgetAdapter.Release();
 				impl_.adaptiveDownscale.Release();

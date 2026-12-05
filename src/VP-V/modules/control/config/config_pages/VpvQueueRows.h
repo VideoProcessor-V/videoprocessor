@@ -33,6 +33,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 #include <ConfigFile.h>
+#include <VP-V/modules/input/queue_timing/QueueDefaults.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/modules/control/config/config_pages/VpvProfileUseRows.h>
 #include <VP-V/modules/control/config/config_pages/VpvSection.h>
@@ -159,10 +160,11 @@ namespace Vpv
 		// Settings guide audit 2026-10-24 (ADR-0020): one total delay, 4 frames recommended.
 		latencySpin->setToolTip(QStringLiteral(
 			"The total delay from capture to screen: ONE value, the same at every frame rate, so the AVR's "
-			"fixed audio delay always matches. Recommended: 267 ms (4 queued frames at 23.976p, the slowest "
-			"rate). Shorter still works: the look-ahead features (motion ahead, Dynamic Drive, crop and "
-			"subtitle look-ahead, hiccup repair) fall back to 3 or 2 frames. The VP-V page's Input tab shows "
-			"the frames and padding at every rate. Off uses Target frames (Queue page, Advanced)."));
+			"fixed audio delay always matches. Standard %1 ms (VP-V default). AVR-safe: %2 ms, for AVRs that "
+			"cap audio delay at %2 ms. Shorter still works: the look-ahead features (motion ahead, Dynamic "
+			"Drive, crop and subtitle look-ahead, hiccup repair) fall back to fewer frames. The VP-V page's "
+			"Input tab shows the frames and padding at every rate. Off uses Target frames (Queue page, "
+			"Advanced).").arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs));
 		auto* latencyNote = help(QString());
 		latencyNote->setObjectName(QStringLiteral("config.queue.target_latency_note"));
 		queueForm->addRow(QString(), latencyNote);
@@ -218,7 +220,7 @@ namespace Vpv
 				queueForm->setRowVisible(latencyNote, time);
 			};
 			QObject::connect(byTime, &QRadioButton::toggled, modeButtons, [latencySpin, show](bool on) {
-				if (on && latencySpin->value() == 0) latencySpin->setValue(200);
+				if (on && latencySpin->value() == 0) latencySpin->setValue(Vpv::QueueDefaults::kStandardDelayMs);
 				show();
 			});
 			QObject::connect(byFrames, &QRadioButton::toggled, modeButtons, [latencySpin, show](bool on) {
@@ -277,14 +279,29 @@ namespace Vpv
 
 	// ---- Loader and preset hooks (createProfilePage) ----
 
-	// VP-V's built-in values of its queue keys (before Bill's queue fallbacks): no delay, look-ahead Auto.
+	// VP-V's built-in values of its queue keys (before Bill's queue fallbacks): the standard delay (CFB-LAT), look-ahead Auto.
 	// Empty = not VP-V's (Bill's fallback applies). Bill's own look-ahead control reads "auto" as 0.
-	inline QString QueueFallback(bool originalPathway, const QString& key)   // VPV-GATED
+	// lowLatencyPath: the queue is on VP's low-latency path, which keeps its delay at 0 (no default; same rule as
+	// QueueDefaults::ApplyStandardIfUnset, so the Config row matches what the runtime sends).
+	inline QString QueueFallback(bool originalPathway, const QString& key, bool lowLatencyPath = false)   // VPV-GATED
 	{
 		if (originalPathway) return QString();   // Original: Bill's own fallbacks (his look-ahead shows 0)
-		if (key == QStringLiteral("target_latency_ms")) return QStringLiteral("0");
+		if (key == QStringLiteral("target_latency_ms"))
+			return lowLatencyPath ? QStringLiteral("0") : QString::number(Vpv::QueueDefaults::kStandardDelayMs);
 		if (key == QueueRowsDetail::LookaheadKey()) return QStringLiteral("auto");
 		return QString();
+	}
+
+	// Whether a queue section is on VP's low-latency path, as the runtime decides it (VpvProfileQueueAdvice): its own
+	// low_latency_path on/off wins; unset, only a queue whose name normalises to low_latency is on.
+	inline bool QueueOnLowLatencyPath(bool originalPathway, const QString& section, const QString& rawLowLatencyPath)   // VPV-GATED
+	{
+		if (originalPathway) return false;
+		const std::string value = ConfigFile::NormalizeName(rawLowLatencyPath.toStdString());
+		if (value == "on" || value == "true" || value == "1" || value == "yes") return true;
+		if (value == "off" || value == "false" || value == "0" || value == "no") return false;
+		const QString queueName = section.startsWith(QStringLiteral("queue."), Qt::CaseInsensitive) ? section.mid(6) : QString();
+		return !queueName.isEmpty() && ConfigFile::NormalizeName(queueName.toStdString()) == "low_latency";
 	}
 
 	// VP never inherits low_latency_path from the default queue (RendererProfileConfig: unset = on only for

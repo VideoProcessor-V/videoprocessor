@@ -194,6 +194,8 @@ namespace CameraModel
 		// The refiner's own counters (refined / fell back / skipped), for the fit worker's status.
 		const RefineCounters& PhotometricCounters() const { return m_photometric.Counters(); }
 
+		// Count of size-choice splits that kept the older object refine because the exclusive object set was below the minimal count.
+		uint64_t SizeObjFloorRefineSkipped() const { return m_sizeObjFloorRefineSkipped; }
 	private:
 		struct Impl;
 		Config m_config;
@@ -202,6 +204,7 @@ namespace CameraModel
 		TemporalFilter m_temporal;
 		ObjectTracker m_objects;
 		uint64_t m_resyncGeneration = 0, m_rebaseGeneration = 0;
+		uint64_t m_sizeObjFloorRefineSkipped = 0;   // size-choice splits whose exclusive object set was too small (kept the old refine)
 		bool m_haveGenerations = false;
 		bool m_seedPending = false;                 // previous call published a post-cut seed
 		TwoLayerState m_tl;
@@ -230,6 +233,7 @@ namespace CameraModel
 		std::vector<int> m_scratchBlk;
 		std::vector<double> m_scratchDomR2, m_scratchDomT2;
 		std::vector<Sample> m_scratchSplitA, m_scratchSplitB;
+		std::vector<Sample> m_scratchSplitObj;       // the object layer's exclusive sample set (size-choice split)
 		std::vector<int8_t> m_scratchSplitLab, m_scratchCellLab;
 		std::vector<uint8_t> m_scratchExcluded, m_scratchZero;
 		friend struct Impl;

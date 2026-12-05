@@ -989,8 +989,19 @@ namespace Tests
 			Assert::IsTrue(bw3.valid);
 
 			Assert::IsTrue(bwNat.cyclesPerPixel > 0.35);
-			Assert::IsTrue(bw2.cyclesPerPixel > 0.18 && bw2.cyclesPerPixel < 0.27);
-			Assert::IsTrue(bw3.cyclesPerPixel > 0.11 && bw3.cyclesPerPixel < 0.19);
+			// LS-IN-SIDT3 C13: derived bands (+-10 %) instead of the former 0.18-0.27 / 0.11-0.19 (-28 % / +8 % around 0.25).
+			// The measured quantity is the 95 % cumulative floor-subtracted excess-energy frequency, not the cutoff itself: for this latent
+			// (edge steps + 75-code Gaussian texture) upscaled with Lanczos3, the energy above the cutoff is the kernel's transition band and
+			// the 95 % point sits BELOW the cutoff. Expected value from an independent numpy re-implementation (2026-12-05, LS-IN-SIDT3 red):
+			// same generator distribution, Lanczos3 taps from the sinc x sinc(x/3) definition normalised to sum 1, 10-bit rounding, Hann-
+			// windowed 1024-point one-sided PSD averaged over 32 lines, floor 1/12 per bin (half at Nyquist), 95 % quantile with linear
+			// in-bin interpolation. 12 independent seeds: 2x -> 0.2105 +- 0.0019 cyc/px (= 0.842 x the 0.25 cutoff), 3x -> 0.1407 +- 0.0009
+			// (= 0.845 x 1/6); this fixed seed (2026112303, same SplitMix64 draw order) -> 0.2101 and 0.1410. Bands = expectation +-10 %
+			// (more than 10 standard deviations of the seed spread; a 10 % error of the estimator fails them).
+			const double kExpected2x = 0.2105;
+			const double kExpected3x = 0.1407;
+			Assert::IsTrue(bw2.cyclesPerPixel > 0.9 * kExpected2x && bw2.cyclesPerPixel < 1.1 * kExpected2x, L"2x Lanczos3: 95 % energy point +-10 %");
+			Assert::IsTrue(bw3.cyclesPerPixel > 0.9 * kExpected3x && bw3.cyclesPerPixel < 1.1 * kExpected3x, L"3x Lanczos3: 95 % energy point +-10 %");
 			Assert::IsTrue(bwNat.cyclesPerPixel > bw2.cyclesPerPixel);
 			Assert::IsTrue(bw2.cyclesPerPixel > bw3.cyclesPerPixel);
 
@@ -1292,18 +1303,17 @@ namespace Tests
 				std::copy(up.begin(), up.end(), lsGauss.Line(li));
 			}
 
+			// LS-IN-SIDT3 C16: the former second call (fit2) and its 1e-12 comparisons with fit1 were deleted: the same pure function on the
+			// same input cannot disagree, so they could not fail. The fit is judged against the INDEPENDENT reference below (a direct-basis
+			// least-squares descale written in this test, with the fitted kernel, the true Gaussian and a flat box), which fails if the fitted
+			// knots or the reported fitRms are wrong.
 			const SeparableKernelFitResult fit1 = FitSeparableKernel(lsGauss, kLatentN, 0.0, kFloor10Bit, on);
-			const SeparableKernelFitResult fit2 = FitSeparableKernel(lsGauss, kLatentN, 0.0, kFloor10Bit, on);
-			Assert::IsTrue(fit1.valid && fit2.valid);
+			Assert::IsTrue(fit1.valid);
 			Assert::IsTrue(fit1.rSquared > 0.95);
-			Assert::IsTrue(std::fabs(fit1.fitRms - fit2.fitRms) < 1e-12);
 			Assert::AreEqual(fit1.knotDistances.size(), fit1.knotWeights.size());
 			Assert::IsTrue(fit1.knotDistances.size() >= 3u);
 			for (size_t k = 0; k < fit1.knotDistances.size(); ++k)
-			{
-				Assert::IsTrue(std::fabs(fit1.knotWeights[k] - fit2.knotWeights[k]) < 1e-12);
 				Assert::IsTrue(std::fabs(fit1.EvaluateKernel(fit1.knotDistances[k]) - fit1.knotWeights[k]) < 1e-12);
-			}
 
 			// Independent naive direct-basis LS residual evaluation using any symmetric kernel function.
 			auto evalDirectBasisRms = [&](const LineSet& ls, int candN, int halfSup, auto kernelFn) -> double {

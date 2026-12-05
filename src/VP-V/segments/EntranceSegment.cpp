@@ -157,12 +157,13 @@ namespace EntranceSegment
 	{
 		if (!route4k || !route4k->gpuAllocated)
 			return;
+		// SCO-S-5: with no gpu nothing is released, so the generation, status and allocation flag stay as they are.
+		pl_gpu gpu = host.Gpu();
+		if (!gpu)
+			return;
 		entranceCache.Invalidate();
-		if (pl_gpu gpu = host.Gpu())
-		{
-			route4k->mod.Release(gpu);
-			route4k->gpuAllocated = false;
-		}
+		route4k->mod.Release(gpu);
+		route4k->gpuAllocated = false;
 		route4k->statusLogged.clear();
 		++entranceGeneration;
 	}

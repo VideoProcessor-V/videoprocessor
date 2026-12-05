@@ -8,6 +8,7 @@
 // Render thread (renderMutex held; Initialize and ApplyProfileSettingsLiveLocked), as before.
 #pragma once
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
@@ -152,9 +153,10 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     {
         DebugLog::Log("libplacebo output encoding repair was disabled by libplacebo (the hook failed); "
             "the output encoding is not applied");
-        EngageFallback("output encoding repair",
-            "libplacebo disabled the repair hook: output range / encoding may be wrong after PRE_OUTPUT hooks");
     }
+    // SCO-O-1: the latch stops Needed() re-inserting the repair; the entry is visible in every API build.
+    outputFinish.NoteRepairErrors(hookErrors);
+    SyncFallback(FallbackCatalog::OutputEncodingRepairDisabled(outputFinish.RepairLatch().Disabled()));
     if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
         SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
     // output.calibration_lut (VP stage, R1): a disabled or failing hook reverts to libplacebo's
@@ -366,7 +368,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         }
         if (h.vpvSettings.intentBlack != BlackIntentMode::Off ||
             h.vpvSettings.intentDisplay ||
-            h.vpvSettings.ambientAdapt ||
             h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare != 0.0 ||
             h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits != 0.0)
         {
@@ -399,8 +400,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     }
     hookTemplates.refreshHz = h.customHookRefreshHz;
     hookTemplates.sourceFps = nominalSourceRateHz;
-    if ((h.requestedShaderSelectionSet || h.vpvSettings.temporalDither == "sigma_delta") &&
-        h.vpvSettings.temporalDither != h.appliedTemporalDither)
+    // Owner 2026-12-05: auto is VP's sigma-delta too, so a fresh profile with no shader selection
+    // configures the chain on its first frame (appliedTemporalDither starts empty).
+    if (!h.pipelineSlots.OriginalPathway() && h.vpvSettings.temporalDither != h.appliedTemporalDither)
     {
         h.appliedTemporalDither = h.vpvSettings.temporalDither;
         const std::vector<ConfiguredShaderRule> effective =
@@ -1031,20 +1033,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.SyncFallback(FallbackCatalog::SaturationReplaced(
         h.vpvSettings.saturationReplaced && !saturationGivenBack,
         h.vpvSettings.saturationConfigured));
-    h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));   // D11: a removed saved choice runs as its default
-    h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(
-        h.vpvSettings.ambientAdaptReplaced &&
-        !AppearanceStage::AmbientAdaptGivenBack(
-            h.vpvSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)));
-    h.SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(
-        AppearanceStage::LedShadowCapUsesSavedAmbient(
-            AppearanceStage::AmbientAdaptGivenBack(
-                h.vpvSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active),
-            h.vpvSettings.ambientAdapt,
-            h.vpvSettings.intentBlack != BlackIntentMode::Off,
-            h.vpvSettings.intentDisplay,
-            h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare,
-            h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits)));
+    const uint64_t retiredGeneration = RetiredChoice::SessionGeneration();
+    if (retiredGeneration != h.retiredChoiceSynced)
+    {
+        h.retiredChoiceSynced = retiredGeneration;   // D11: a removed saved choice runs as its default
+        h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));
+    }
+    // SR-13: an unrecognised saved value keeps the base setting (SessionText is an atomic check while none was reported)
+    h.SyncFallback(FallbackCatalog::InvalidSettingValues(InvalidChoice::SessionText()));
+    h.SyncFallback(FallbackCatalog::LedShadowCapNoRoomLight(
+        h.vpvSettings.intentBlack == BlackIntentMode::LedProtect &&
+        h.vpv.led.intent.ledShadowCapNoRoomLight));
     if (saturationGivenBack || h.vpv.led.sdrLift.ambientSdrLift)
     {
         h.frameColorAdjustment =
@@ -1192,6 +1191,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.OrderFrameSlotHooks();
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
+    h.nlsRetryHooks.Snapshot(frameParams, submittedNls);
     if (h.dejudderExtras.dejudderNextVectorsSequence != 0 &&
         h.dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
         h.dejudderExtras.dejudderNextVectors && h.dejudderExtras.dejudderGeometryValid &&
@@ -1278,6 +1278,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 #endif
     h.SyncFallback(PicturePrecision::Precision(
         h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.vpvSettings.fboFloat32));
+    // SW-REPAIR TD-12(b): temporal_detail on/shadow does nothing at runtime in this build; say so (released when off).
+    h.SyncFallback(FallbackCatalog::TemporalDetailNotWired(h.vpvSettings.temporalDetail != "off"));
     const uint64_t rateGeneration = GeneralRate::AssumedRatesGeneration();
     if (rateGeneration != h.rateAssumedSynced)
     {

@@ -100,6 +100,7 @@ namespace CameraLink
 		void Consume(const CameraFitJob& job);
 
 		CameraModel::Fitter m_fitter;
+		uint64_t m_sizeObjSkippedSeen = 0;   // the fitter's SizeObjFloorRefineSkipped() already added to FitCounters
 		PairTiming m_timing;
 		FitCounters* m_counters;
 		std::atomic<uint64_t> m_resetGen{ 0 }, m_timingGen{ 0 };

@@ -193,6 +193,9 @@ namespace Route4k
 			const Config& cfg, pl_frame& out, int slot = 0, const Terms& terms = Terms());
 
 		void Release(pl_gpu gpu);
+		// The gpu that created the current GPU objects (SCO-S-3); nullptr when none. An Apply on a different non-null gpu
+		// forgets the stale handles first (never destroying through the old device).
+		pl_gpu OwnerGpu() const { return ownerGpu; }
 
 		const std::string& LastError() const { return error; }
 		const std::string& FormatNote() const { return formatNote; }
@@ -208,6 +211,7 @@ namespace Route4k
 
 		static constexpr int kSlots = 3;
 		static constexpr int kMotionSlots = 3;
+		pl_gpu ownerGpu = nullptr;
 		ScalerPass::Module sharpPass;
 		ScalerPass::Module safePass;
 		ScalerPass::Module chromaPasses[PL_MAX_PLANES];

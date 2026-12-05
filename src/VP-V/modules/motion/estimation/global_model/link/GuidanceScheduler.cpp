@@ -176,27 +176,33 @@ namespace CameraLink
 		RefreshSnapshot();
 	}
 
+	bool GuidanceScheduler::ReadSlot(uint64_t seq, P7SlotRead& out, bool withBlocks, bool withHash) const
+	{
+		// The primary source is the on-time target's lease (where an on-time record lives); the lag bridge's lane is the optional second.
+		if (m_p7Source && ReadP7Slot(m_p7Source(), seq, out, withBlocks, withHash))
+			return true;
+		return m_p7Bridge && ReadP7Slot(m_p7Bridge(), seq, out, withBlocks, withHash);
+	}
+
+	OnTimeMiss GuidanceScheduler::JudgeSlot(uint64_t seq, OnTimeCheck check, bool withBlocks, bool withHash, P7SlotRead& out) const
+	{
+		// The ONE on-time rule (CameraLink::OnTimeVerdictOfSlot) over the P7 slot. What the slot cannot say comes from the link's pool-free state:
+		// the on-time seal's verdict (a rejected frame has no record to read) and the engine's current P2 epoch.
+		const bool rejectedAtSeal = check == OnTimeCheck::Full && m_link.OnTimeSealVerdict(seq) == SealVerdict::Rejected;
+		if (!ReadSlot(seq, out, withBlocks, withHash))
+			return rejectedAtSeal ? OnTimeMiss::Stale : OnTimeMiss::NotPublished;
+		out.rejected = rejectedAtSeal;
+		uint64_t p2Now = 0;
+		const bool haveP2Now = check == OnTimeCheck::Full && m_link.P2EpochNow(p2Now);
+		return OnTimeVerdictOfSlot(out, seq, check, p2Now, haveP2Now);
+	}
+
 	bool GuidanceScheduler::ReadP7Reason(uint64_t seq, CameraModel::Reason& reason) const
 	{
-		if (!m_p7Source)
+		P7SlotRead sr;
+		if (!ReadSlot(seq, sr, /*withBlocks=*/false, /*withHash=*/false))
 			return false;
-		const VpSkeleton::LaneLease lease = m_p7Source();
-		if (!lease.table || !lease.bytes)
-			return false;
-		VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);
-		if (!p7)
-			return false;
-		const VpSkeleton::ReadInfo a = p7->Read(seq, true);
-		if (a.kind != VpSkeleton::ReadInfo::Ring || a.index < 0)
-			return false;
-		const uint8_t* raw = lease.bytes->Ring(static_cast<size_t>(a.index));
-		CameraModel::CameraMotion rec;
-		if (!raw || !DecodeRecordPod(raw, lease.bytes->Bytes(), rec))
-			return false;
-		const VpSkeleton::ReadInfo b = p7->Read(seq, true);   // the ring may have been recycled while it was copied
-		if (b.kind != VpSkeleton::ReadInfo::Ring || b.index != a.index)
-			return false;
-		reason = rec.reason;
+		reason = sr.rec.reason;
 		return true;
 	}
 
@@ -250,12 +256,11 @@ namespace CameraLink
 		}
 		// Worker thread: the publish-side checks only (the stamp / seal checks read render-thread state; Guide re-reads camera(N)
 		// in full and uses this result only for the very same record).
-		OnTimeMiss why = OnTimeMiss::None;
-		const std::shared_ptr<const CameraModel::CameraMotion> rec = m_link.OnTimeRecord(pairSeq, OnTimeCheck::PublishOnly, why);
-		if (!rec)
+		P7SlotRead slot;
+		if (JudgeSlot(pairSeq, OnTimeCheck::PublishOnly, /*withBlocks=*/true, /*withHash=*/true, slot) != OnTimeMiss::None)
 			return LaneOutcome::NotReady;   // camera(N) not on time: nothing stored (the render counts the cause)
 		GuideInputs in;
-		in.record = rec.get();
+		in.record = &slot.rec;
 		in.ctx.recordSeq = pairSeq;
 		if (context && !context(pairSeq, in.ctx))
 			return LaneOutcome::NotReady;   // P4(N) is not published yet
@@ -275,7 +280,8 @@ namespace CameraLink
 		s.seq = pairSeq;
 		s.key = KeyOf(sw);
 		s.cfgKey = CfgKeyOf(cfg);
-		s.rec = rec;
+		s.recId = slot.id;
+		s.haveRec = true;
 		s.result = std::move(r);
 		m_lanePublished.fetch_add(1, std::memory_order_relaxed);
 		return LaneOutcome::Published;
@@ -283,14 +289,15 @@ namespace CameraLink
 
 	void GuidanceScheduler::StoreLaneForTest(uint64_t pairSeq, const GuideResult& result, const CameraModel::MeasurementConfig& builtUnder)
 	{
-		OnTimeMiss why = OnTimeMiss::None;
-		const std::shared_ptr<const CameraModel::CameraMotion> rec = m_link.OnTimeRecord(pairSeq, OnTimeCheck::Full, why);
+		P7SlotRead slot;
+		const bool onTime = JudgeSlot(pairSeq, OnTimeCheck::Full, /*withBlocks=*/false, /*withHash=*/true, slot) == OnTimeMiss::None;
 		std::lock_guard<std::mutex> lock(m_mutex);
 		Stored& s = m_lane[pairSeq % m_lane.size()];
 		s.seq = pairSeq;
 		s.key = KeyOf(m_governor.Apply(m_settings.switches));
 		s.cfgKey = CfgKeyOf(builtUnder);
-		s.rec = rec;
+		s.recId = slot.id;
+		s.haveRec = onTime;
 		s.result = result;
 		s.result.fromLane = true;
 	}
@@ -308,13 +315,15 @@ namespace CameraLink
 		const uint32_t cfgKey = CfgKeyOf(m_settings.config);
 		// THE d = 0 decision, once per pair: camera(N) ready in time, in full, for exactly this pair - or unguided.
 		OnTimeMiss miss = OnTimeMiss::None;
-		std::shared_ptr<const CameraModel::CameraMotion> recNow;
+		bool haveNow = false;
+		P7SlotRead slot;   // camera(N) as the P7 slot holds it now; the first read has no block arrays (the lane result usually stands)
 		if (m_settings.switches.Any())
 		{
-			recNow = m_link.OnTimeRecord(pairSeq, OnTimeCheck::Full, miss);
-			if (recNow && !SameCameraPair(*recNow, fromSeq, pairSeconds))
+			miss = JudgeSlot(pairSeq, OnTimeCheck::Full, /*withBlocks=*/false, /*withHash=*/true, slot);
+			haveNow = miss == OnTimeMiss::None;
+			if (haveNow && !SameCameraPair(slot.rec, fromSeq, pairSeconds))
 			{
-				recNow.reset();
+				haveNow = false;
 				miss = OnTimeMiss::NotThePair;   // a gap / hiccup fill pair: camera(N) measured another pair
 			}
 		}
@@ -324,15 +333,15 @@ namespace CameraLink
 			std::lock_guard<std::mutex> lock(m_mutex);
 			m_asked[pairSeq % m_asked.size()] = pairSeq;
 			Stored& s = m_lane[pairSeq % m_lane.size()];
-			// A lane result built under other switches / thresholds, or from another record, is never used.
-			if (s.seq == pairSeq && s.key == key && s.cfgKey == cfgKey && recNow && s.rec == recNow)
+			// A lane result built under other switches / thresholds, or from another record (P7RecordId: frame, stamp, content hash), is never used.
+			if (s.seq == pairSeq && s.key == key && s.cfgKey == cfgKey && haveNow && s.haveRec && s.recId == slot.id)
 			{
 				out = s.result;
 				haveLane = true;
 			}
 			s = Stored();
 		}
-		if (haveLane && out.frame && m_slipCheck && m_slipCheck(recNow->pairFrom, pairSeq))
+		if (haveLane && out.frame && m_slipCheck && m_slipCheck(slot.rec.pairFrom, pairSeq))
 		{
 			// The slip appeared after the lane built the guide: the same refusal the live fill would give.
 			out.frame.reset();
@@ -342,7 +351,19 @@ namespace CameraLink
 			++m_counters.fromLane;
 		else
 		{
-			out = Compute(pairSeq, recNow, miss);
+			// The live computation needs the block arrays: read the slot again with them and use that record only if it is the one just judged.
+			std::shared_ptr<const CameraModel::CameraMotion> recLive;
+			if (haveNow)
+			{
+				P7SlotRead full;
+				const OnTimeMiss again = JudgeSlot(pairSeq, OnTimeCheck::Full, /*withBlocks=*/true, /*withHash=*/true, full);
+				if (again == OnTimeMiss::None && full.id == slot.id)
+					recLive = std::make_shared<const CameraModel::CameraMotion>(std::move(full.rec));
+				else
+					miss = again != OnTimeMiss::None ? again : OnTimeMiss::Stale;   // the slot changed between the two reads: not the judged record
+			}
+			out = Compute(pairSeq, recLive, miss);
+			haveNow = static_cast<bool>(recLive);
 			out.fromLane = false;
 			if (out.frame)
 				++m_counters.fromLive;
@@ -357,7 +378,7 @@ namespace CameraLink
 		{
 			BenchRow row;
 			row.pair = pairSeq;
-			row.seq = recNow ? pairSeq : 0;
+			row.seq = haveNow ? pairSeq : 0;
 			row.switchMask = SwitchMask(m_settings.switches);
 			row.d = 0;
 			row.confidence = out.confidence;
@@ -370,7 +391,7 @@ namespace CameraLink
 			++m_counters.guided;
 			Stored& p = m_pending[pairSeq % m_pending.size()];
 			p.seq = pairSeq;
-			p.rec = recNow;
+			p.haveRec = haveNow;
 			p.result = out;
 			p.gpuMs = -1;
 			// Guided before N's on-time seal (the usual order): the seal's verdict is read back by PollSeals (R when rejected).
@@ -451,7 +472,7 @@ namespace CameraLink
 		{
 			BenchRow row;
 			row.pair = pairSeq;
-			row.seq = p.rec ? pairSeq : 0;
+			row.seq = p.haveRec ? pairSeq : 0;
 			row.switchMask = SwitchMask(m_settings.switches);
 			row.d = 0;
 			row.confidence = p.result.confidence;

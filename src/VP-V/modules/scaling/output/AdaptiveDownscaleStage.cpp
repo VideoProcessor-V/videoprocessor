@@ -212,8 +212,6 @@ namespace AdaptiveDownscaleStage
 				"adaptive upscale: no grain level, alias-safe grain weight (" + in.grainCause + ")");
 		if (!in.edgeMapStatus.empty())
 			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + in.edgeMapStatus);
-		if (!in.oneAxis && in.motionExternalView)
-			return FallbackCatalog::Engaged("output scaling", "motion: P3 read through the ExternalView (P3 has no GPU publication)");
 		return base;
 	}
 
@@ -263,7 +261,6 @@ namespace AdaptiveDownscaleStage
 		{
 			module.ClearMotion();       // M1#1: do not hold an upscale P3 motion pin past the upscale form
 			upscaleMotionCause.clear();
-			upscaleMotionExternalView = false;
 			haveMotionSequence = false;   // the next upscale run starts a new motion history
 		}
 		// Findings 2026-10-25 #1: what Fallback() reports (no effect on the picture).
@@ -355,7 +352,6 @@ namespace AdaptiveDownscaleStage
 			UpscaleMotionRead um;
 			if (!oneAxis && frame.vectorsRun && !nlsUnknown)
 				um = ReadUpscaleMotion(frame, host);
-			upscaleMotionExternalView = false;
 			const bool motionLive = um.motion.live && um.motion.field && um.motion.frameTrust;
 			if (!(haveMotionSequence && frame.sourceSequence == motionSequenceSeen))
 			{
@@ -512,9 +508,6 @@ namespace AdaptiveDownscaleStage
 				lines.push_back("Adaptive upscale grain: no grain level (alias-safe weight; " + grainTerm.cause + ")");
 			else if (!oneAxisThisFrame && module.PublishedGrainDomainRefused())
 				lines.push_back("Adaptive upscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)");
-			// M4 (CF-2): P3 motion read via host.motion ExternalView (no GPU Acquire publication yet) — visible, never silent.
-			if (!oneAxisThisFrame && upscaleMotionExternalView)
-				lines.push_back("Adaptive upscale motion: P3 read through the ExternalView (P3 has no GPU publication)");
 			// N1.4: no / invalid vectors with adaptive_motion > 0: the motion floor, with the cause (one-axis: faithful only already).
 			if (motionAdaptiveOn && !oneAxisThisFrame && !upscaleMotionCause.empty())
 				lines.push_back("Adaptive upscale motion: no vectors (alias-safe weight) (" + upscaleMotionCause + ")");
@@ -629,7 +622,6 @@ namespace AdaptiveDownscaleStage
 				(!grainTerm.published ? grainTerm.cause :
 				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string()));
 			in.edgeMapStatus = module.EdgeMapStatus();
-			in.motionExternalView = upscaleMotionExternalView;
 			const FallbackCatalog::Decision up = UpscaleScalingFallback(in);
 			if (!up.engaged && requested && !branchNote.empty())
 				return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + branchNote);

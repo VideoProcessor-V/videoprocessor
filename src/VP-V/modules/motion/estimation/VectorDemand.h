@@ -60,6 +60,33 @@ namespace VectorDemand
 		return Domain::Synthesis;
 	}
 
+	// Owner 2026-12-05 (OD:1176, OD:814 11-15 Q1, OD:634): the motion engine STARTS only for its users. The synthesis users
+	// (de-judder extras, hiccup repair) start it through their own standing demand (Input::synthesisRunsProducer); Starts() names
+	// the non-synthesis users that start it themselves: the output dither, every hybrid scaler (ResidualStabilise) and the camera
+	// fit (an integrated part of the engine). Interpolator / OcclusionMask keep their own synthesis policies.
+	inline bool Starts(Consumer c)
+	{
+		return c == Consumer::SigmaDelta || c == Consumer::ResidualStabilise || c == Consumer::CameraFit;
+	}
+
+	// The reuse-only consumers read vectors that a user already produces; they never start the engine (deband_vp alone starts nothing,
+	// OD:634; the default source_resolution "auto" starts nothing). Without a running producer they take their non-motion path.
+	inline bool ReuseOnly(Consumer c)
+	{
+		switch (c)
+		{
+		case Consumer::GrainMap:
+		case Consumer::DebandHold:
+		case Consumer::DetailPulse:
+		case Consumer::EntranceSegment:
+		case Consumer::SourceMonitorPan:
+		case Consumer::MotionIntent:
+		case Consumer::TextureRestore:
+		case Consumer::TemporalDetail: return true;
+		default: return false;
+		}
+	}
+
 	inline const char* Name(Consumer c)
 	{
 		switch (c)
@@ -89,7 +116,9 @@ namespace VectorDemand
 	// retired, never derived; the value stays (append-only enum, tests and logs name it). NoPairs appended: statistics consumers
 	// without optical-flow pairs (the matcher cannot make their whole-frame global). BackwardDepth0 (the name is historical; no index
 	// moves): competitive low latency, no frame ahead: motion-free since the fold (mode Off, every consumer unserved).
-	enum class Reason { Disabled, SlotsOff, NoConsumer, Interlaced, SmoothMotionExclusive, Forward, ForwardShallow, BackwardDepth0, NoStarter, NoPairs };
+	enum class Reason { Disabled, SlotsOff, NoConsumer, Interlaced, SmoothMotionExclusive, Forward, ForwardShallow, BackwardDepth0, NoStarter, NoPairs,
+		// CFA-2: only reuse-only consumers want vectors and no user runs the producer (a deliberate idle state, not a failure).
+		ReuseOnly };
 
 	// The motion engine is ONE ON/OFF switch (vector_demand, default ON; lead18 plan-motion-engine-switch.md). ON: every consumer that
 	// registers a vector want is served (the starter gate of W2-C1 is gone). The matcher is the fallback of the ON engine while no
@@ -110,7 +139,20 @@ namespace VectorDemand
 		// No pairs because of a SETTING (optical_flow off, or motion_ahead_frames 0): deliberate, like OpticalFlowOff. The unserved
 		// statistics consumers are still named in Ctrl+I (StatusLine / UnservedText) but are not a Fallbacks entry (plan (b), M4).
 		bool pairsDeliberatelyOff = false;
+		// CFA-2: the de-judder / hiccup synthesis demand runs the producer this frame (the standing warm demand, ProducerPlan.h
+		// dejudderStanding / estimating; SynthesisRunsProducer below). Reuse-only consumers are then served from its pairs.
+		bool synthesisRunsProducer = false;
 	};
+
+	// The standing warm demand of the synthesis users as ProducerPlan::Plan wants the producer for them: the de-judder's matcher exists
+	// with optical flow on, ahead frames and no low latency, and it is estimating or can engage; hiccup repair with the matcher held.
+	inline bool SynthesisRunsProducer(bool dejudderPresent, bool dejudderEstimating, bool dejudderCanEngage, bool hiccupWanted,
+		bool opticalFlow, int motionAheadFrames, bool lowLatency)
+	{
+		if (!dejudderPresent || !opticalFlow || motionAheadFrames <= 0 || lowLatency)
+			return false;
+		return dejudderEstimating || dejudderCanEngage || hiccupWanted;
+	}
 
 	struct Decision
 	{
@@ -134,6 +176,9 @@ namespace VectorDemand
 		bool matcherFallback = false;
 		// Copied from Input: the no-pairs cause is a setting, so FallbackCatalog::VectorEngine leaves `noPairs` consumers out.
 		bool pairsDeliberatelyOff = false;
+		// CFA-2: reuse-only consumers left unserved because no user runs the producer (Reason::ReuseOnly when nothing else is served).
+		// A deliberate design state: never a failure, never a Fallbacks entry, not "affected" in the engine status.
+		unsigned reuseOnly = 0;
 		bool Serves(Consumer c) const { return (served & (1u << static_cast<int>(c))) != 0; }
 		// C1-5-R: true when some wanted non-synthesis consumers are served while others go unserved (divergent demand, e.g. TD/camera vs stats).
 		bool EnginePartial() const { return served != 0 && unserved != 0; }
@@ -222,6 +267,31 @@ namespace VectorDemand
 			d.reason = Reason::BackwardDepth0;
 			return d;
 		}
+		// CFA-2 (owner 2026-12-05): the reuse-only consumers are served only while a user runs the producer: a starter (Starts) is served
+		// here, or the de-judder / hiccup synthesis demand runs it (Input::synthesisRunsProducer). Otherwise they go unserved with
+		// Reason::ReuseOnly and nothing starts. The smooth-motion / interlaced / low-latency rules above already decided first.
+		bool starterRuns = in.synthesisRunsProducer;
+		unsigned reuse = 0;
+		for (int i = 0; i < kConsumerCount; ++i)
+		{
+			if ((served & (1u << i)) == 0)
+				continue;
+			if (Starts(ConsumerAt(i)))
+				starterRuns = true;
+			else if (ReuseOnly(ConsumerAt(i)))
+				reuse |= 1u << i;
+		}
+		if (!starterRuns && reuse != 0)
+		{
+			d.reuseOnly = reuse;
+			d.unserved |= reuse;
+			served &= ~reuse;
+			if (served == 0)
+			{
+				d.reason = Reason::ReuseOnly;
+				return d;
+			}
+		}
 		d.served = served;
 		d.mode = Mode::Forward;
 		d.reason = Reason::Forward;
@@ -259,6 +329,8 @@ namespace VectorDemand
 	{
 		if (d.reason == Reason::Interlaced)
 			return "interlaced";
+		if ((d.reuseOnly & (1u << static_cast<int>(c))) != 0)
+			return "no vector user is running the engine";
 		if ((d.noPairs & (1u << static_cast<int>(c))) != 0)
 			return "no optical-flow pairs (optical flow off or not running)";
 		if (d.reason == Reason::SmoothMotionExclusive)
@@ -320,10 +392,19 @@ namespace VectorDemand
 		return "motion engine off (setting): " + NamesOf(d.wants) + " use their non-motion path";
 	}
 
+	// CFA-2: the designed idle state, built from the unserved mask (never a fixed string).
+	inline std::string ReuseIdleText(const Decision& d)
+	{
+		return "motion engine idle: no vector user (" + NamesOf(d.reuseOnly) +
+			" use their non-motion path until a vector user runs)";
+	}
+
 	inline std::string StatusLine(const Decision& d)
 	{
 		if (d.reason == Reason::Disabled)
 			return std::string();
+		if (d.reason == Reason::ReuseOnly)
+			return ReuseIdleText(d);
 		if (d.reason == Reason::SlotsOff)
 			return "Vector engine: off (slot off)";
 		if (d.reason == Reason::NoConsumer)
@@ -462,7 +543,8 @@ namespace VectorDemand
 		const bool hardOff = r != 0;
 		// Batch B: the engine runs while any consumer registered a want (NoStarter is never derived). Nothing wanting vectors: Off, no
 		// reason, nothing affected.
-		const bool wanted = d.wants != 0 && d.reason != Reason::SlotsOff;
+		// CFA-2: Reason::ReuseOnly is the designed idle state (no vector user), not a failure: no state reason, nothing affected.
+		const bool wanted = d.wants != 0 && d.reason != Reason::SlotsOff && d.reason != Reason::ReuseOnly;
 		bool degraded = false;
 		if (!hardOff && wanted)
 		{
@@ -501,7 +583,7 @@ namespace VectorDemand
 		st.reasons = r;
 		// A hard off (VRAM release, low latency without vectors ...) leaves the decision's served consumers without motion too: affected,
 		// so the "motion engine" entry names them (never a silent fallback).
-		st.affected = d.unserved | ((degraded || hardOff) ? d.served : 0u);
+		st.affected = (d.unserved & ~d.reuseOnly) | ((degraded || hardOff) ? d.served : 0u);
 		st.state = (hardOff || !wanted) ? MotionEngineState::Off : degraded ? MotionEngineState::Degraded : MotionEngineState::On;
 		for (int i = 0; i < kMotionEngineReasonCount; ++i)
 			if ((r & (1u << i)) != 0)
