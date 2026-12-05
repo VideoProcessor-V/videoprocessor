@@ -328,7 +328,12 @@ namespace Tests
 			return v;
 		}
 
-		inline C::NullTables MakeCalibratedEdgeStatsNulls()
+		// A3 (P6-SID-GATE, QUESTION-FOR-AUTHOR resolved as relabel): this is a FLAG BYPASS, not a calibration. The numbers are
+		// NullTables::Placeholder()'s; only the two flags change (placeholder = false, statKind = SegmentExcessVariance) so the
+		// edge-stats path accepts the table instead of abstaining with kReasonNullTableMismatch. No SegmentExcessVariance native null
+		// has been measured (SidGates.h M7), so the callers prove ROUTING (edge statistics run and isolate the notch / the mixed vs
+		// uniform contrast); increments they read are placeholder-table numbers and are never asserted as calibrated magnitudes.
+		inline C::NullTables MakeFlagBypassEdgeStatsNulls()
 		{
 			C::NullTables t = C::NullTables::Placeholder();
 			t.placeholder = false;
@@ -1361,9 +1366,11 @@ namespace Tests
 		//    - 8x8 codec-grid comb stays kClassK8;
 		//    - Fallback input visibly sets edgeStatsFallback & edgeStatsReason (never silent);
 		//    - Re-quantized 8-in-10 HDMI-loop signal: negative control (useEmpiricalFloor OFF) understates floor 4x;
-		//      useEmpiricalFloor ON recovers true floor & increments empiricalFloorEvals;
+		//      useEmpiricalFloor ON MEASURES the true floor & increments empiricalFloorEvals, but the applied floor is held
+		//      to the theoretical one (SID fix M7: no calibrated native null; counted in liveFloorHeldNoCalibratedNull);
 		//    - Flat clipped signal increments empiricalFloorFallbacks visibly.
-		TEST_METHOD(WiredChainEdgeStatsAndEmpiricalFloorRecover8BitDitheredSignalWithVisibleFallbacks)
+		// A5 (P6-SID-GATE): renamed from ...AndEmpiricalFloorRecover8Bit...: the floor is measured and held, it does not recover.
+		TEST_METHOD(WiredChainEdgeStatsRecovers8BitDitheredSignalAndEmpiricalFloorIsMeasuredButHeldWithVisibleFallbacks)
 		{
 			using namespace S2Fx;
 
@@ -1401,12 +1408,12 @@ namespace Tests
 				Assert::IsTrue((upOff.cand[0].reason & C::kReasonLowDetail) != 0u);
 				Assert::IsFalse(upOff.cand[0].edgeStatsUsed);
 
-				// With edgeStats ON on the EXACT SAME VerifyResult (with calibrated SegmentExcessVariance null tables):
+				// With edgeStats ON on the EXACT SAME VerifyResult (flag-bypass SegmentExcessVariance tables: placeholder numbers, A3):
 				// recovers clean evidence & isolates 1/2 notch!
-				const C::NullTables calEdgeNulls = MakeCalibratedEdgeStatsNulls();
+				const C::NullTables bypassEdgeNulls = MakeFlagBypassEdgeStatsNulls();
 				C::EvidenceSettings onCfg;
 				onCfg.edgeStats.enabled = true;
-				C::ChainEvidence evOn(onCfg, calEdgeNulls);
+				C::ChainEvidence evOn(onCfg, bypassEdgeNulls);
 				C::EvidenceUpdate upOn;
 				Assert::IsTrue(evOn.Submit(0, obs, upOn));
 				Assert::IsTrue(upOn.cand[0].informative, L"wired ChainEdgeStats recovers 80%-flat 8-bit signal");
@@ -1427,7 +1434,7 @@ namespace Tests
 				vrComb.candidates.push_back(MakeSyntheticCandidate(3360, 2.0, -0.018, 16, 15, 7.0, 4.00, 1.70, 1.65, 0.875, 3));
 				C::AxisObservation obsComb = obs;
 				obsComb.verify = &vrComb;
-				C::ChainEvidence evComb(onCfg, calEdgeNulls);
+				C::ChainEvidence evComb(onCfg, bypassEdgeNulls);
 				C::EvidenceUpdate upComb;
 				Assert::IsTrue(evComb.Submit(0, obsComb, upComb));
 				Assert::AreEqual(C::kClassK8, upComb.cand[0].cls, L"80%-flat 8x8 codec-grid comb kept safely in K8 via segment-gated comb probes");
@@ -2092,8 +2099,8 @@ namespace Tests
 			obsMixed.rasterW = kUhdW;
 			obsMixed.rasterH = kUhdH;
 
-			const C::NullTables calEdgeNulls = MakeCalibratedEdgeStatsNulls();
-			C::ChainEvidence evMixed(onCfg, calEdgeNulls);
+			const C::NullTables bypassEdgeNulls = MakeFlagBypassEdgeStatsNulls();
+			C::ChainEvidence evMixed(onCfg, bypassEdgeNulls);
 			C::EvidenceUpdate upMixed;
 			Assert::IsTrue(evMixed.Submit(0, obsMixed, upMixed));
 			Assert::AreEqual(1, upMixed.candidateCount);
@@ -2110,7 +2117,7 @@ namespace Tests
 			vrUniform.candidates.push_back(MakeSyntheticCandidate(1920, 2.0, -0.08, 16, 15, 7.0, 1.85, 1.70, 1.65, 0.5, 3));
 			C::AxisObservation obsUniform = obsMixed;
 			obsUniform.verify = &vrUniform;
-			C::ChainEvidence evUniform(onCfg, calEdgeNulls);
+			C::ChainEvidence evUniform(onCfg, bypassEdgeNulls);
 			C::EvidenceUpdate upUniform;
 			Assert::IsTrue(evUniform.Submit(0, obsUniform, upUniform));
 			Assert::IsFalse(upUniform.cand[0].mixed, L"uniform upscaled segments are not mixed");
@@ -3412,12 +3419,12 @@ namespace Tests
 						L"M4: kReasonNullTableMismatch reason bit visibly set on WholeLineLogRatio");
 				}
 
-				// (3) Same-input positive control: calibrated SegmentExcessVariance table on the EXACT SAME VerifyResult succeeds!
+				// (3) Same-input positive control: a SegmentExcessVariance-flagged table (flag bypass, A3) on the EXACT SAME VerifyResult succeeds!
 				{
-					C::ChainEvidence evCal(onCfg, MakeCalibratedEdgeStatsNulls());
+					C::ChainEvidence evCal(onCfg, MakeFlagBypassEdgeStatsNulls());
 					C::EvidenceUpdate upCal;
 					Assert::IsTrue(evCal.Submit(0, obs, upCal));
-					Assert::IsTrue(upCal.cand[0].informative, L"positive control: calibrated SegmentExcessVariance table is accepted");
+					Assert::IsTrue(upCal.cand[0].informative, L"positive control: a SegmentExcessVariance-flagged table is accepted");
 					Assert::IsTrue(upCal.cand[0].increment > 0.0);
 					Assert::IsFalse(upCal.cand[0].edgeStatsNullMismatch);
 					Assert::IsTrue((upCal.cand[0].reason & C::kReasonNullTableMismatch) == 0u);
