@@ -533,6 +533,9 @@ namespace VideoProcessorTest
 			base.bitrateQuality = 0.4;
 
 			// Case 1: tap absent -> inactive, visible fallback mentioning tap / no private decode.
+			// SW-REPAIR DB-11: tapAvailable is only "source colour depth >= 12" at its one writer (CoreSegments.inl), so the
+			// text now says what is checked; the exact pinned reason / status replace the loose "tap" / "no private decode"
+			// search (the old "D5 12-bit tap absent (no private decode)" text matched it). RED at e25669215 (old text).
 			{
 				DmPreDeband::Inputs in = base;
 				in.tapAvailable = false;
@@ -542,11 +545,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(d.fallbackEngaged, L"absent tap must engage visible fallback");
 				Assert::IsFalse(d.reason.empty(), L"absent tap must carry explicit reason");
 				Assert::IsTrue(StartsWith(d.status, "DV deband: off ("), L"unified off status prefix");
-				const std::string lowerStatus = ToLowerAscii(d.status);
-				Assert::IsTrue(
-					lowerStatus.find("tap") != std::string::npos ||
-					lowerStatus.find("no private decode") != std::string::npos,
-					L"absent tap status must visibly mention tap / no private decode");
+				Assert::AreEqual(std::string("source depth below 12 bits (no 12-bit decode tap)"), d.reason,
+					L"DB-11: the reason names the depth check");
+				Assert::AreEqual(std::string("DV deband: off (source depth below 12 bits; no 12-bit decode tap)"), d.status,
+					L"DB-11: the status names the depth check");
 			}
 
 			// Case 2: tap present, P14 quality absent -> inactive, visible fallback mentioning P14.
@@ -573,6 +575,9 @@ namespace VideoProcessorTest
 				Assert::IsFalse(d.active);
 				Assert::IsTrue(d.fallbackEngaged);
 				Assert::IsTrue(StartsWith(d.status, "DV deband: off ("));
+				// DB-11: the depth check comes first (Decide), so both-absent shows the depth text.
+				Assert::AreEqual(std::string("DV deband: off (source depth below 12 bits; no 12-bit decode tap)"), d.status,
+					L"DB-11: both absent shows the depth text first");
 			}
 
 			// Mandatory in-test negative control: exact same inputs with BOTH tapAvailable=true and
@@ -588,6 +593,49 @@ namespace VideoProcessorTest
 				Assert::AreEqual(d.thresholdCodes / kCode12Max, d.thresholdNorm, 1e-12);
 				Assert::IsFalse(StartsWith(d.status, "DV deband: off ("));
 			}
+		}
+
+		// SW-REPAIR DB-11 (lows-repair-colour-plan.md s4): the status of a 10-bit vs a 12-bit DV source. The one writer of
+		// Inputs::tapAvailable (CoreSegments.inl, DmPreDeband inputs) sets it from the picture's colour depth >= 12 and a
+		// present plane only, so "D5 12-bit tap absent (no private decode)" claimed a check that is not made. The pinned texts
+		// say what is checked. The 10-bit row is the input that writer produces for a 10-bit source (tapAvailable false);
+		// the 12-bit rows are what it produces for a 12-bit source (tapAvailable true).
+		// RED at e25669215: the 10-bit status is the old "D5 12-bit tap absent; no private decode" text.
+		// Negative control: a 12-bit source never shows the depth text: active with P14, the P14 reason without it.
+		TEST_METHOD(TenBitSourceShowsTheDepthStatusAndTwelveBitNeverDoes)
+		{
+			DmPreDeband::Inputs base;
+			base.dolbyVisionPicture = true;
+			base.slotRuns = true;
+			base.originalPathway = false;
+			base.mode = "auto";
+			base.qualityAvailable = true;
+			base.effectiveBits = 8.0;
+			base.bitrateQuality = 0.4;
+			const std::string depthReason = "source depth below 12 bits (no 12-bit decode tap)";
+			const std::string depthStatus = "DV deband: off (source depth below 12 bits; no 12-bit decode tap)";
+
+			DmPreDeband::Inputs tenBit = base;
+			tenBit.tapAvailable = false;   // 10-bit source: colour depth 10 < 12 at the writer
+			const DmPreDeband::Decision d10 = DmPreDeband::Decide(tenBit);
+			Assert::IsFalse(d10.active, L"DB-11: a 10-bit source does not run the 12-bit pre-deband");
+			Assert::IsTrue(d10.fallbackEngaged, L"DB-11: the 10-bit downgrade stays visible (fallback engaged)");
+			Assert::AreEqual(depthReason, d10.reason, L"DB-11: 10-bit reason names the depth check");
+			Assert::AreEqual(depthStatus, d10.status, L"DB-11: 10-bit status names the depth check");
+
+			DmPreDeband::Inputs twelveBit = base;
+			twelveBit.tapAvailable = true;   // 12-bit source: colour depth 12 >= 12 at the writer
+			const DmPreDeband::Decision d12 = DmPreDeband::Decide(twelveBit);
+			Assert::IsTrue(d12.active, L"control: a 12-bit source with P14 quality activates");
+			Assert::IsTrue(StartsWith(d12.status, "DV deband: active ("), L"control: 12-bit active status");
+			Assert::IsTrue(d12.status.find("below 12 bits") == std::string::npos, L"control: 12-bit never shows the depth text");
+
+			DmPreDeband::Inputs twelveNoP14 = twelveBit;
+			twelveNoP14.qualityAvailable = false;
+			const DmPreDeband::Decision d12q = DmPreDeband::Decide(twelveNoP14);
+			Assert::IsTrue(d12q.fallbackEngaged, L"control: 12-bit without P14 is a visible fallback");
+			Assert::IsTrue(d12q.reason != depthReason && d12q.status != depthStatus,
+				L"control: 12-bit without P14 shows the P14 reason, not the depth text");
 		}
 
 		TEST_METHOD(TapLawRoundTripsAll4096TwelveBitCodes)
