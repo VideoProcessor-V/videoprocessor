@@ -395,12 +395,14 @@ namespace LookAheadAt4095TestsNs
 	{
 		std::vector<uint8_t> bytes;
 		VpvAnalysisLumaSource source{};
-		PackedDv()
+		// `base` + the (px * 17) texture under `mask`: the default is the full-range ramp; a level and a small mask give a textured
+		// picture of a chosen mean (C-T7's pre-cut and cut frames).
+		explicit PackedDv(uint32_t base = 0, uint32_t mask = 4095u)
 		{
 			bytes.assign(static_cast<size_t>(FW) * FH * 4, 0);
 			for (size_t px = 0; px < static_cast<size_t>(FW) * FH; ++px)
 			{
-				const uint32_t code = static_cast<uint32_t>((px * 17u) & 4095u);
+				const uint32_t code = static_cast<uint32_t>((base + ((px * 17u) & mask)) & 4095u);
 				const uint32_t word = ((code >> 4) << 10) | (code & 15u);
 				for (unsigned k = 0; k < 4; ++k) bytes[px * 4 + k] = static_cast<uint8_t>(word >> (24 - 8 * k));
 			}
@@ -450,6 +452,100 @@ namespace LookAheadAt4095TestsNs
 				dupFrames = r.dupFrames;
 			}
 		return rows;
+	}
+
+	// C-T7: the host walk over a queue whose frames differ (a cut inside the queue). RealImpl's monitor and walk; the prepared
+	// source of each queued frame is picked by its index (carried in FakeQueued::analysis).
+	std::vector<VpvAnalysisLumaSource*> gQueueSources;
+
+	struct CutQueueImpl : RealImpl
+	{
+		template <class Fr, class St, class Cv, class An, class... R>
+		static Prepared PrepareFrameAnalysis(const Fr&, const St&, const Cv&, const An& analysis, R&&...)
+		{
+			Prepared p;
+			p.source = *gQueueSources.at(static_cast<size_t>(*analysis));
+			return p;
+		}
+	};
+
+	// One loop of the host walk over `queue` (sequence, its packed-DV source), oldest first.
+	void WalkCutQueue(CutQueueImpl& impl, const std::vector<std::pair<uint64_t, VpvAnalysisLumaSource*>>& queue)
+	{
+		struct QueueScope
+		{
+			~QueueScope() { gQueueSources.clear(); }
+		} queueScope;
+		std::vector<FakeQueued> frames(queue.size());
+		for (size_t i = 0; i < queue.size(); ++i)
+		{
+			gQueueSources.push_back(queue[i].second);
+			frames[i].state = std::make_shared<FakeState>();
+			frames[i].state->displayMode = std::make_shared<FakeMode>();
+			frames[i].analysis = std::make_shared<int>(static_cast<int>(i));
+			frames[i].sourceSequence = queue[i].first;
+		}
+		SourceResolution::SourceAheadView<CutQueueImpl, FakeQueued> view{ impl, frames };
+		SourceResolution::RunAheadWalk(view);
+	}
+
+	// C-T7 body. The real host order: the look-ahead walk (LibplaceboVideoRenderer.cpp:26614) runs BEFORE the render's
+	// AutoFactors (OnEntrance, :19919), so after an era change the queue is re-presented while the era's reset (autoReset) is still
+	// pending. That walk must be skipped: the AutoFactor that follows clears what it found and re-opens the queue, so reading it
+	// before would read 100 and 101 twice in the same era (blue 005b17eff: a duplicate tap12 read).
+	void WalkBeforeAutoFactor(bool viaFrameBound)
+	{
+		ComputeOnceGuard guard;
+		PackedDv preCut(800u, 255u), atCut(3000u, 255u);   // textured (not blank); mean jump ~0.54 of the range > Stage 8's cutLevel
+		CutQueueImpl impl;
+		Monitor& m = impl.vpv.sourceAnalysis.sourceMonitor;
+		m.SetLatchFixes(false);
+		const uint64_t render1 = 98, cutSeq = 101;
+		const std::vector<std::pair<uint64_t, VpvAnalysisLumaSource*>> queue2 = { { 100u, &preCut.source }, { cutSeq, &atCut.source } };
+		std::vector<std::pair<uint64_t, VpvAnalysisLumaSource*>> queue3 = queue2;
+		queue3.push_back({ 102u, &atCut.source });
+		const std::string why1 = ArmWaitForCut(m, render1, render1, 1.0, 10);
+		Assert::IsTrue(why1.find("waiting") != std::string::npos, Wide("era 1: auto waits for a cut: " + why1).c_str());
+		// 1. Era 1 walks the queue: the cut at 101 is found on the packed-DV private path.
+		WalkCutQueue(impl, queue2);
+		Assert::AreEqual<unsigned long long>(cutSeq, m.Ahead().eventSequence, L"era 1 finds the queued cut (the walk ran)");
+		Assert::AreEqual<unsigned long long>(2ull, Visits(m), L"era 1 looked at 100 and 101");
+		uint64_t calls = 0, dupFrames = 0;
+		Assert::AreEqual(1, TapRow(calls, dupFrames), L"one private tap12 row: no shared 12-bit view is held");
+		Assert::AreEqual<uint64_t>(2u, calls, L"era 1: one private read per frame");
+		// 2. The era changes.
+		const uint32_t lead = 2;
+		if (viaFrameBound)
+			m.SetFrameBound(true, lead);
+		else
+			m.Discontinuity("soak-detector resync");
+		// 3. The host walk re-presents the queue BEFORE the render's AutoFactor: the reset is pending, nothing is read.
+		WalkCutQueue(impl, queue2);
+		Assert::AreEqual<unsigned long long>(2ull, Visits(m), L"the walk before AutoFactor is skipped while the era's reset is pending");
+		Assert::AreEqual(1, TapRow(calls, dupFrames));
+		Assert::AreEqual<uint64_t>(2u, calls, L"no private read before the reset is consumed");
+		// 4. The render's AutoFactor consumes the reset (and re-arms: auto waits for a cut again).
+		const uint64_t render2 = render1 + 1;
+		const uint64_t publish2 = viaFrameBound ? render2 - lead : render2;
+		const std::string why2 = ArmWaitForCut(m, publish2, render2, 1.0 + 1.0 / 24.0, 20);
+		Assert::IsTrue(why2.find("waiting") != std::string::npos, Wide("era 2: auto waits for a cut again: " + why2).c_str());
+		Assert::AreEqual<unsigned long long>(0ull, m.Ahead().eventSequence, L"the host's reset cleared the era-1 event");
+		// 5. The next walk reads 100, 101, 102 once each in the new era and finds the queued cut again.
+		WalkCutQueue(impl, queue3);
+		Assert::AreEqual<unsigned long long>(cutSeq, m.Ahead().eventSequence, L"the queued cut is found again after the reset");
+		Assert::AreEqual<unsigned long long>(5ull, Visits(m), L"the judges were fed 100, 101, 102 in the new era");
+		// Counted over the whole test (the guard resets the report at its start): era 1 reads 100, 101 = 2; the walk before
+		// AutoFactor reads nothing = 0; the walk after reads 100, 101, 102 = 3. 2 + 0 + 3 = 5 (blue 005b17eff: 2 + 2 + 3 = 7).
+		Assert::AreEqual(1, TapRow(calls, dupFrames), L"one private tap12 row (no variant split per era)");
+		Assert::AreEqual<uint64_t>(5u, calls, L"each frame read once per era: 2 in era 1, 3 after the reset");
+		Assert::AreEqual<uint64_t>(0u, dupFrames, L"no frame is read twice in the same era");
+		// Negative control, same monitor and era: re-presenting 100 and 101 (no era change) reads nothing more.
+		WalkCutQueue(impl, queue2);
+		Assert::AreEqual(1, TapRow(calls, dupFrames));
+		Assert::AreEqual<uint64_t>(5u, calls, L"control: within the era the re-presented queue is not read again");
+		Assert::AreEqual<uint64_t>(0u, dupFrames, L"control: no duplicate");
+		Assert::AreEqual<unsigned long long>(5ull, Visits(m), L"control: the judges were not fed again");
+		Assert::AreEqual<unsigned long long>(cutSeq, m.Ahead().eventSequence, L"control: the found cut stands");
 	}
 
 	TEST_CLASS(LookAheadAt4095Tests)
@@ -734,6 +830,19 @@ namespace LookAheadAt4095TestsNs
 			Assert::AreEqual(1, TapRow(calls, dupFrames));
 			Assert::AreEqual<uint64_t>(6u, calls, L"control: the second read of 102 happened");
 			Assert::AreEqual<uint64_t>(1u, dupFrames, L"control: a second read of 102 in the same era is a duplicate");
+		}
+
+		// C-T7 (RED on blue 005b17eff: the walk before AutoFactor reads 100 and 101, AutoFactor re-opens the queue and they are read
+		// again in the same era: calls 7, dupFrames 2). Host order: Discontinuity -> walk -> AutoFactor -> walk.
+		TEST_METHOD(SoakDetC7WalkBeforeAutoFactorAfterADiscontinuity)
+		{
+			WalkBeforeAutoFactor(false);
+		}
+
+		// C-T7b (RED on blue 005b17eff): the same with SetFrameBound(true, lead) as the era change.
+		TEST_METHOD(SoakDetC7bWalkBeforeAutoFactorAfterAFrameBoundChange)
+		{
+			WalkBeforeAutoFactor(true);
 		}
 
 		// Phase13 Red-Team (2 — Adversarial Stream Restart): after walking seq=1..100 in Era 1, a true stream/timeline
