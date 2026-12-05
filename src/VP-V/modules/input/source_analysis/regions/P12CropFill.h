@@ -82,6 +82,7 @@ namespace Vpv
 				bool have = false;
 				GrainSplit::Gpu::ActiveRect rect;
 				uint64_t seq = 0;
+				uint8_t stage = 0;   // the planes' stage `prev` was measured on (0 = source, StageAfter(scaling.rebase)); another stage never continues the pole
 				std::shared_ptr<Held> prev;
 				const void* gpu = nullptr;   // the pl_gpu `prev` was made on (a different device never continues the pole)
 				std::string resetWhy;   // non-empty while the last frame RESET the pole for a reason (cleared when it continues)
@@ -106,9 +107,10 @@ namespace Vpv
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "no GPU context");
-				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u
+				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisStage)) != 0u
 					|| v.width == 0 || v.height == 0 || v.plane != 0)
-					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop) is served; the lane slot serves the default");
+					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop, at stage 0 or after scaling.rebase) "
+						"is served; the lane slot serves the default");
 				const int w = int(v.width), h = int(v.height);
 				const GrainSplit::Gpu::ActiveRect rect = P11CropDetail::RectOfSizedKey(v, w, h);
 				Skeleton::IExternalDemand* demand =
@@ -118,7 +120,7 @@ namespace Vpv
 					return Decline(out, "the host has no lane light level kernel (the law, LUT and display context live there)");
 
 				const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::AcquireForm::Gpu,
-					P11VariantFor(w, h, rect));
+					P11VariantFor(w, h, rect, v.stage));   // the P11 product of the same stage (the re-based planes' own, CF-D D2)
 				const P11CropProduct* cp = P11CropOf(in11);
 				if (!in11.Ok() || cp == nullptr)
 				{
@@ -151,6 +153,8 @@ namespace Vpv
 					HostState& st = States()[req.host];
 					if (st.have && !SameRect(st.rect, rect))
 						resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
+					else if (st.have && st.stage != v.stage)
+						resetWhy = "the plane stage changed; the surround restarts unsmoothed";
 					else if (st.have && st.gpu != gpuKey)
 						resetWhy = "the GPU device changed; the surround restarts unsmoothed";
 					else if (st.have && st.seq + 1 != req.seq)
@@ -188,6 +192,7 @@ namespace Vpv
 					st.have = true;
 					st.rect = rect;
 					st.seq = req.seq;
+					st.stage = v.stage;
 					st.prev = held;
 					st.gpu = gpuKey;
 					if (!resetWhy.empty())
@@ -210,7 +215,7 @@ namespace Vpv
 		inline VpSkeleton::OwnerFill MakeP12CropOwnerFill()
 		{
 			VpSkeleton::OwnerFill f;
-			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize;
+			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisStage;
 			f.reserveFor = &P12CropDetail::ReserveFor;
 			f.frameScoped = true;
 			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {

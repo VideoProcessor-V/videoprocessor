@@ -1317,12 +1317,12 @@ namespace EntranceSegment
 			{
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
+				bool mainRebased = false;
 				// The picture being drawn (a Stage B picture between frames, or A).
 				if (applyRebase(host.Gpu(), dispatch, frame, rebased, 0))
 				{
 					frame = rebased;
-					// CF-D D1: the re-based planes as kRebasedPlanes (views of the textures just made; no compute). The grain owners read them.
-					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.sequence, frame);
+					mainRebased = true;
 					if (sourceRebase.FormatNote() != rebaseFormatNoteLogged)
 					{
 						rebaseFormatNoteLogged = sourceRebase.FormatNote();
@@ -1343,6 +1343,12 @@ namespace EntranceSegment
 					run.aReady = applyRebase(host.Gpu(), dispatch, run.aFrame, rebasedA, 1);
 					if (run.aReady) run.aFrame = rebasedA;
 				}
+				// CF-D D1: the re-based planes of the source frame `run.sequence` as kRebasedPlanes (views of the textures just made; no compute),
+				// one picture per key: A's own planes when a picture between frames is drawn (the grain products of a sequence are A's, as the
+				// lane's are), else the picture drawn.
+				if (mainRebased)
+					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.sequence,
+						run.phasePicture && run.aNeeded && run.aReady ? run.aFrame : frame);
 			}
 			else if (!rebaseFormatNoteLogged.empty())
 			{

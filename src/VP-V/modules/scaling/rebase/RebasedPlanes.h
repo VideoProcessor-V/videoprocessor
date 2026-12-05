@@ -35,6 +35,19 @@ namespace VpRebase
 			bool Rgb() const { return facts != nullptr && facts->rgb; }
 		};
 
+		// The texture component of a one-plane RGB frame's plane `planeIndex` that holds logical channel `channel` (0 = R, 1 = G, 2 = B), from the
+		// frame's component mapping (a BGRA texture is not R, G, B in order); -1 when the plane carries no such channel.
+		inline int ComponentOfChannel(const Vpv::Capture::SourcePlaneSet& facts, int planeIndex, int channel)
+		{
+			if (planeIndex < 0 || planeIndex >= facts.planes)
+				return -1;
+			const int comps = facts.components[size_t(planeIndex)];
+			for (int i = 0; i < comps && i < 4; ++i)
+				if (facts.componentMapping[size_t(planeIndex)][size_t(i)] == channel)
+					return i;
+			return -1;
+		}
+
 		// The planes of frame `seq` at `stage` (0 = the source planes, else VariantKey::StageAfter(scaling.rebase)); `plane1` = the P13 plane
 		// number of the plane the caller computes from (1 = luma / first plane, 2 = Cb, 3 = Cr), `width` x `height` = that plane's size the
 		// key names (0 = any; the stage-0 lookup ignores it, the owner checks the size itself).
@@ -45,13 +58,13 @@ namespace VpRebase
 			const int index = plane1 >= 1 ? plane1 - 1 : 0;
 			if (stage != 0)
 			{
-				if (stage != RebasedStage())
+				if (stage != OwnerFills::RebasedStage())
 				{
 					r.why = "stage " + std::to_string(unsigned(stage)) + " is not a stage the planes are published for (only the stage after scaling.rebase)";
 					return r;
 				}
-				r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, RebasedPlaneKey(plane1, width, height));
-				r.facts = RebasedFactsOf(r.res);
+				r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKey(plane1, width, height));
+				r.facts = OwnerFills::RebasedFactsOf(r.res);
 				if (!r.res.Ok() || r.facts == nullptr || r.res.gpu.resource == nullptr)
 				{
 					r.facts = nullptr;
@@ -64,14 +77,12 @@ namespace VpRebase
 			const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> offered = Vpv::Capture::SourcePlanes::Find(host, seq);
 			if (offered && offered->rgb)
 			{
-				if (index >= offered->planes || offered->tex[size_t(index)] == nullptr)
-				{
-					r.why = "the RGB frame has no plane " + std::to_string(plane1);
-					return r;
-				}
 				r.hold = offered;
-				r.facts = offered.get();
-				r.first = offered->tex[size_t(index)];
+				r.facts = offered.get();   // the facts are known even when the asked plane is absent (the caller says RGB has no such plane)
+				if (index >= offered->planes || offered->tex[size_t(index)] == nullptr)
+					r.why = "the RGB frame has no plane " + std::to_string(plane1);
+				else
+					r.first = offered->tex[size_t(index)];
 				return r;
 			}
 			r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);

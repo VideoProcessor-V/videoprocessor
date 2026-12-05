@@ -23,6 +23,7 @@
 // re_have_split 0 and says why on the product note (P11CropProduct::bands false). BandTexturesOf hands the readers the band terms.
 // kP12LightLevel's crop owner is regions/P12CropFill.h (computed from this product).
 
+#include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -36,12 +37,14 @@
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/scaling/rebase/RebasedPlanes.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,17 +59,21 @@ namespace Vpv
 		static constexpr size_t kP11CropTensorTerm = 1;   // re_s1 = (jxx, jyy, jxy, lap_e), as the lane's kP11TensorTerm
 
 		// The CROP variant's keys (plane 0, size = the luma plane, crop = the rect exactly); a full rect is the default key.
-		inline VpSkeleton::VariantKey P11VariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect = GrainSplit::Gpu::ActiveRect{})
+		// `stage` (CF-D D2): 0 = the source planes, StageAfter(scaling.rebase) = the re-based slot planes (w x h = that plane's size).
+		inline VpSkeleton::VariantKey P11VariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect = GrainSplit::Gpu::ActiveRect{},
+			uint8_t stage = 0)
 		{
 			VpSkeleton::VariantKey k;
+			k.stage = stage;
 			k.width = w > 0 ? static_cast<uint32_t>(w) : 0u;
 			k.height = h > 0 ? static_cast<uint32_t>(h) : 0u;
 			GrainSplit::Gpu::ApplyRectToKey(k, rect, w, h);
 			return k;
 		}
-		inline VpSkeleton::VariantKey P12VariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect = GrainSplit::Gpu::ActiveRect{})
+		inline VpSkeleton::VariantKey P12VariantFor(int w, int h, const GrainSplit::Gpu::ActiveRect& rect = GrainSplit::Gpu::ActiveRect{},
+			uint8_t stage = 0)
 		{
-			return P11VariantFor(w, h, rect);
+			return P11VariantFor(w, h, rect, stage);
 		}
 
 		struct P11CropProduct
@@ -144,6 +151,41 @@ namespace Vpv
 					" + ivec2(re_block / 2)) / re_band_block, ivec2(0), re_band_grid - ivec2(1)), 0)");
 			}
 
+			// CF-D D3: the luma-equivalent Y' of a one-plane RGB frame as the lane's R16 tap (the Q6 axis: a 10-bit studio code x 64 / 65535). Full-range
+			// RGB maps like the analysis domain (AnalysisLumaDomain.h FullLumaToLimited): code10 = 64 + 876 * Y' (Y' = the weighted sum as a fraction of the
+			// full code range); limited-range RGB is already in studio codes: code_D x 2^(16 - D) / 65535. Nothing is clamped here: the R16 store is the
+			// tap's only range, which holds 10-bit codes -0.0 .. 1023 (headroom above white and below black for the sub-black / super-white values).
+			inline const char* RgbTapBodyGlsl()
+			{
+				return "ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+				       "ivec2 sz = imageSize(tap_out);\n"
+				       "if (p.x >= sz.x || p.y >= sz.y) return;\n"
+				       "vec4 t = texelFetch(rgb_src, p, 0);\n"
+				       "float y = rgb_w.x * t[rgb_c.x] + rgb_w.y * t[rgb_c.y] + rgb_w.z * t[rgb_c.z];\n"
+				       "float code = y * rgb_inv_cu;\n"
+				       "float tap = (rgb_full != 0) ? (64.0 + 876.0 * (code / rgb_max_code)) * (64.0 / 65535.0)\n"
+				       "                           : code * rgb_msb_mul / 65535.0;\n"
+				       "imageStore(tap_out, p, vec4(tap, 0.0, 0.0, 1.0));\n";
+			}
+
+			// The luma system of an RGB frame from its colour metadata (the primaries select the system; the numbers are the shared table's,
+			// LumaCoeff::ForSystem). Untagged primaries take the table's default and say so on the product note.
+			inline std::string RgbLumaWeights(const Vpv::Capture::SourcePlaneSet& f, double out[3])
+			{
+				enum pl_color_system sys = PL_COLOR_SYSTEM_BT_709;
+				std::string how = "BT.709 weights";
+				switch (f.color.primaries)
+				{
+				case PL_COLOR_PRIM_BT_2020: sys = PL_COLOR_SYSTEM_BT_2020_NC; how = "BT.2020 weights"; break;
+				case PL_COLOR_PRIM_BT_601_525:
+				case PL_COLOR_PRIM_BT_601_625: sys = PL_COLOR_SYSTEM_BT_601; how = "BT.601 weights"; break;
+				case PL_COLOR_PRIM_UNKNOWN: how = "BT.709 weights (the frame's primaries are untagged)"; break;
+				default: break;
+				}
+				LumaCoeff::ForSystem(sys, f.color.primaries, out);
+				return how + " from the frame's primaries";
+			}
+
 			struct Held
 			{
 				P11CropProduct product;
@@ -161,25 +203,51 @@ namespace Vpv
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "no GPU context");
-				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u
+				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisStage)) != 0u
 					|| v.width == 0 || v.height == 0)
-					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop) is served; the lane slot serves the default");
-				const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
-				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
-				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
-					return Decline(out, "no source luma for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
-				const pl_tex luma = static_cast<pl_tex>(src.gpu.resource);
+					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop, at stage 0 or after scaling.rebase) "
+						"is served; the lane slot serves the default");
+				// The plane the key's stage names: P13 at stage 0, kRebasedPlanes after the re-base, the offered one-plane RGB frame.
+				const VpRebase::RebasedPlanes::SourceSetRef src =
+					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 1, v.width, v.height);
+				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
+				if (!src.Ok())
+					return Decline(out, "no source luma for the frame (" + src.why + ")");
+				const pl_tex luma = src.first;
 				const int w = luma->params.w, h = luma->params.h;
 				if (w <= 0 || h <= 0 || uint32_t(w) != v.width || uint32_t(h) != v.height)
 					return Decline(out, "the source luma is not the requested size");
+				// CF-D D3: a one-plane RGB frame has no luma plane: its luma-equivalent Y' (weights from the frame's colour metadata) is the tap.
+				const bool rgb = facts->rgb;
+				int rgbComp[3] = { 0, 1, 2 };
+				double rgbWeights[3] = { 0.0, 0.0, 0.0 };
+				double rgbCodeUnit = 0.0;
+				std::string rgbHow;
+				int sampleDepth = facts->repr.bits.sample_depth;
+				int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+				int bitShift = facts->repr.bits.bit_shift;
+				if (rgb)
+				{
+					if (luma->params.format == nullptr || luma->params.format->num_components < 3 || !luma->params.sampleable)
+						return Decline(out, "the RGB plane has fewer than three components or is not sampleable (no luma-equivalent can be made)");
+					for (int ch = 0; ch < 3; ++ch)
+					{
+						rgbComp[ch] = VpRebase::RebasedPlanes::ComponentOfChannel(*facts, 0, ch);
+						if (rgbComp[ch] < 0 || rgbComp[ch] >= luma->params.format->num_components)
+							return Decline(out, "an RGB channel is not in the plane's component mapping (no luma-equivalent can be made)");
+					}
+					if (colorDepth < 8 || colorDepth > 16)
+						return Decline(out, "the RGB frame's colour depth is outside 8..16 bits (the tap's code axis)");
+					rgbCodeUnit = VpvGpu::CodeUnit(luma, facts->repr.bits, colorDepth);
+					if (!(rgbCodeUnit > 0.0))
+						return Decline(out, "the RGB plane's code unit is unknown");
+					rgbHow = RgbLumaWeights(*facts, rgbWeights);
+				}
 				// The lane's own P13 tap eligibility (SkeletonModule's P13 lookup): a plain 16-bit limited-range YCbCr luma plane.
-				if (facts->rgb || facts->fullRange || luma->params.format == nullptr || luma->params.format->type != PL_FMT_UNORM
+				else if (facts->fullRange || luma->params.format == nullptr || luma->params.format->type != PL_FMT_UNORM
 					|| luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
 					return Decline(out, "the source luma is not a 16-bit limited-range YCbCr plane (no tap can be built for it)");
-				const int sampleDepth = facts->repr.bits.sample_depth;
-				const int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
-				const int bitShift = facts->repr.bits.bit_shift;
-				if ((sampleDepth != 0 && sampleDepth != 16) || colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
+				if (!rgb && ((sampleDepth != 0 && sampleDepth != 16) || colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16))
 					return Decline(out, "the source luma has a bit layout the tap pass does not unpack");
 				const GrainSplit::Gpu::ActiveRect rect = RectOfSizedKey(v, w, h);
 				const int B = RegionEvidence::BlockSizeFor(h);
@@ -194,13 +262,16 @@ namespace Vpv
 					const int depth = GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
 					const double p10Scale = GrainSplit::LevelGpu::ScaleForHeight(h);
 					const int p10Block = GrainSplit::Gpu::BlockFor(p10Scale);
-					const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
-						GrainSplit::Gpu::VariantFor(w, h, p10Scale, depth, rect));
+					// An RGB frame has no luma split: its P10 serves the components (plane 1..3), not the Y' grid, so no bands are bound (said below).
+					const VpSkeleton::AcquireResult split = rgb ? VpSkeleton::AcquireResult() : memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq,
+						VpSkeleton::AcquireForm::Gpu, GrainSplit::Gpu::VariantFor(w, h, p10Scale, depth, rect, v.stage));
 					const GrainSplit::Gpu::Frame* gs = GrainSplit::Gpu::FrameOf(split);
 					const double cu = VpvGpu::CodeUnit(luma, facts->repr.bits, depth);
 					const GrainSplit::Gpu::FitResult fit = split.Ok() ? GrainSplit::Gpu::CheckFit(gs, w, h, p10Block, p10Scale, cu, 0, req.seq, rect)
 						: GrainSplit::Gpu::FitResult::Missing;
-					if (!split.Ok())
+					if (rgb)
+						bandsWhy = "an RGB frame: the P10 split is per colour component, not on the luma-equivalent grid";
+					else if (!split.Ok())
 					{
 						const std::string detail = memo.LastCause(VpSkeleton::kP10GrainSplit);
 						bandsWhy = std::string("the P10 crop split is unavailable (") + VpSkeleton::Token(split.cause)
@@ -232,9 +303,26 @@ namespace Vpv
 				standShape.fmt = VpSkeleton::TexFormat::RGBA32F;
 				if (!req.gpu->Allocate(tapShape, tap, why) || !req.gpu->Allocate(standShape, stand, why))
 					return Decline(out, why);
-				const uint32_t msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
-				if (!VpLaneProducts::BuildTapFromP13Luma(dispatch, luma, static_cast<pl_tex>(tap.resource), msbShift))
-					return Decline(out, "the tap pass failed");
+				if (rgb)
+				{
+					const float wv[3] = { float(rgbWeights[0]), float(rgbWeights[1]), float(rgbWeights[2]) };
+					const float invCu = static_cast<float>(1.0 / rgbCodeUnit);
+					const float maxCode = static_cast<float>(std::ldexp(1.0, colorDepth) - 1.0);
+					const float msbMul = static_cast<float>(std::ldexp(1.0, 16 - colorDepth));
+					const int fullRange = facts->fullRange ? 1 : 0;
+					const pl_shader_desc rd[2] = { VpvGpu::Sampled("rgb_src", luma), VpvGpu::Storage("tap_out", static_cast<pl_tex>(tap.resource)) };
+					const pl_shader_var rv[6] = { { pl_var_vec3("rgb_w"), wv, true }, { pl_var_ivec3("rgb_c"), rgbComp, true },
+						{ pl_var_float("rgb_inv_cu"), &invCu, true }, { pl_var_int("rgb_full"), &fullRange, true },
+						{ pl_var_float("rgb_max_code"), &maxCode, true }, { pl_var_float("rgb_msb_mul"), &msbMul, true } };
+					if (!VpvGpu::Pass(dispatch, "VideoProcessor P11 RGB luma-equivalent tap", "", RgbTapBodyGlsl(), rd, 2, rv, 6, (w + 15) / 16, (h + 15) / 16))
+						return Decline(out, "the RGB luma-equivalent tap pass failed");
+				}
+				else
+				{
+					const uint32_t msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
+					if (!VpLaneProducts::BuildTapFromP13Luma(dispatch, luma, static_cast<pl_tex>(tap.resource), msbShift))
+						return Decline(out, "the tap pass failed");
+				}
 
 				const std::shared_ptr<Held> held = std::make_shared<Held>();
 				VpSkeleton::TexShape grid;
@@ -280,6 +368,8 @@ namespace Vpv
 				held->product.note = p10Blocks != nullptr
 					? std::string("grain-split bands from the P10 crop blocks of this rect; default display facts for terms 3 zw / 4 z")
 					: "no grain-split bands for the crop grid (" + bandsWhy + "); default display facts for terms 3 zw / 4 z";
+				if (rgb)
+					held->product.note += "; luma-equivalent Y' of R, G, B, " + rgbHow;
 				out.gpu.resource = &held->product;
 				out.gpu.width = uint32_t(gw);
 				out.gpu.height = uint32_t(gh);
@@ -292,7 +382,7 @@ namespace Vpv
 		inline VpSkeleton::OwnerFill MakeP11CropOwnerFill()
 		{
 			VpSkeleton::OwnerFill f;
-			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize;
+			f.variantAxes = VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize | VpSkeleton::VariantKey::kAxisStage;
 			f.reserveFor = &P11CropDetail::ReserveFor;
 			f.frameScoped = true;
 			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {

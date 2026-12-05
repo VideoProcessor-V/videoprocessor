@@ -542,6 +542,7 @@
    "producer_files": [
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuProducts.cpp",
+    "scaling/rebase/RebasedPlanes.h",
     "repair/grain_split/GrainSplitVariantOwner.h"
    ],
    "producer_text": "grain split pass",
@@ -583,14 +584,9 @@
      "status": "R",
      "evidence": [
       [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       284,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
-      ],
-      [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       336,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+       "scaling/rebase/RebasedPlanes.h",
+       88,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
      "kind": "",
@@ -610,7 +606,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B2",
    "producer_files": [
-    "repair/grain_split/GrainSplitVariantOwner.h"
+    "repair/grain_split/GrainSplitVariantOwner.h",
+    "scaling/rebase/RebasedPlanes.h"
    ],
    "producer_text": "grain split chroma owner fill (Acquire)",
    "reserved": false,
@@ -627,14 +624,9 @@
      "status": "R",
      "evidence": [
       [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       284,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
-      ],
-      [
-       "repair/grain_split/GrainSplitVariantOwner.h",
-       336,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+       "scaling/rebase/RebasedPlanes.h",
+       88,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
      "kind": "",
@@ -657,6 +649,7 @@
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
     "input/source_analysis/lane/LaneGpuJobs.h",
+    "scaling/rebase/RebasedPlanes.h",
     "input/source_analysis/regions/P11CropFill.h"
    ],
    "producer_text": "region block statistics pass",
@@ -680,8 +673,8 @@
       ],
       [
        "input/source_analysis/regions/P11CropFill.h",
-       197,
-       "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
+       266,
+       "const VpSkeleton::AcquireResult split = rgb ? VpSkeleton::AcquireResult() : memo.Acquire(VpSkeleton::kP10Grain"
       ]
      ],
      "kind": "",
@@ -717,9 +710,9 @@
      "status": "R",
      "evidence": [
       [
-       "input/source_analysis/regions/P11CropFill.h",
-       167,
-       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+       "scaling/rebase/RebasedPlanes.h",
+       88,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
      "kind": "",
@@ -763,7 +756,7 @@
       ],
       [
        "input/source_analysis/regions/P12CropFill.h",
-       120,
+       122,
        "const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acq"
       ]
      ],
@@ -1146,7 +1139,7 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       398,
+       473,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
       ]
      ],

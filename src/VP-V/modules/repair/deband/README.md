@@ -26,21 +26,25 @@ Remove banding at source resolution, after repair (cheaper and correct for sourc
 Per plane the passes are, in this order:
 
 1. Shared skeleton acquisitions (YCbCr when memo/sequence are active): P11 (`re_s1` structure tensor + `lap_e`), P12 (JND light-level visibility), and
-   `kEdgeMap` (3x3 Sobel `|G|`). Uncropped: the lane slot answers the default key (analysis_lane on); when it does not (analysis_lane off, the
+   `kEdgeMap` (3x3 Sobel `|G|`; a one-plane RGB frame has none and says so on the edge-map line). A one-plane RGB frame is served by P11 / P12 on its
+   luma-equivalent Y' (weights from the frame's primaries, CF-D D3). Uncropped: the lane slot answers the default key (analysis_lane on); when it does not (analysis_lane off, the
    default), the owner's SIZED full-plane key (`P11VariantFor(w, h)` / `P12VariantFor(w, h)`, the crop owners' kernels with the whole-plane rect)
    answers, computed once per (frame, key). Cropped (a letterboxed picture): the crop variants of the active rect, asked at the NATIVE luma size with
    the rect in native pixels and sampled through the same `toField` mapping, so a re-based plane (field scale != 1) reads them too.
 2. Grain split (`grainGuard` and `grainSplit`, the default):
    - Acquires shared `kP10GrainSplit` (luma — including Wave P3 Q6 depth-scaled `LaneSlot` P10 reuse on uncropped 8/12-bit limited-range UNORM sources) or `kP10cGrainSplitChroma` (chroma).
    - **Packed semi-planar `vec2` CbCr pair pass (Wave P3):** on P010/P210 2-component CbCr planes, acquires `GrainSplit::Gpu::ChromaPairVariantFor` (7-pass `Splitter::ComputePair` instead of 2x7=14 separate Cb+Cr passes), falling back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when the pair variant is declined.
-   - When P10/P10c is unavailable, acquires the shared `kBandMemo` half-resolution low band (`GrainPreserve::kSplitSigma`, luma only). Only the low
+   - A re-based plane (field scale != 1) asks P10 / P10c / `kBandMemo` at `StageAfter(scaling.rebase)` (`planeStage`): the owners read the planes the re-base
+     stage published (`kRebasedPlanes`, CF-D D1 / D2); P11 / P12 stay on the native luma grid through `toField`. A one-plane RGB frame asks `kBandMemo` once per
+     component (plane 0..2 = R, G, B) and the shader reads the three bands (`BAND_LOW_RGB`, `bm_low_at`).
+   - When P10/P10c is unavailable, acquires the shared `kBandMemo` half-resolution low band (`GrainPreserve::kSplitSigma`, luma, or the RGB components). Only the low
      band is debanded; the residual (grain, noise) passes unchanged, and coherent sharp steps are preserved along the contour.
    - **No private grain split and no private tensor (CF-D A, owner 11-29):** the module computes neither. A plane needs (P10 or P10c or `kBandMemo`)
      AND P11; a plane without them is returned bit-exact UNCHANGED (never debanded without the grain split), `LastGrainGuardFallback()` /
      `LastBandMemoFallback()` carry the reasons, and `GrainProductsMissingReason()` engages the FallbackCatalog row `deband.grain_products_missing`
      ("VP debanding paused on this picture: the shared grain measurements are not available (<reason>)"). It is released by the next Apply that served
-     every plane. RGB planes and re-based slot planes (stage > 0) have no shared grain products yet (owner question OQ1, producer work pending), so
-     they are returned unchanged and say so.
+     every plane. RGB planes and re-based slot planes now ask their own variants (CF-D D1-D3, above) and pause only for a real decline (the cause of the
+     owner, e.g. "rebased planes: the re-base stage published no planes for sequence N this render frame").
 3. Spatial veto (`grainGuard` on, `grainSplit` off, `deband_vp_grain_guard: veto`): per 16x16 block, the share of busy pixels (Laplacian or local extremum, `GrainPreserve::Guard*Codes`) vetoes the blur. The share is computed by the owner's kernel text (`RegionEvidence::BusyShareHeaderGlsl` / `BusyShareBodyGlsl`, input.source_analysis/regions, CPU oracle `BusyEdge::BusyShare`); the module keeps no private copy. It runs on the debander's own input planes (not necessarily the source planes), so it reuses the owner text rather than acquiring the S5 product; taps stay in the plane's normalised units (`bz_scale` 1) and the thresholds are passed in those units, which keeps the decisions bit-identical to the former private guard.
 4. Deband: four samples on a ring whose angle and distance come from a hash of the pixel position, so a still picture never shimmers. The ring mean replaces the pixel with weight 1 below 0.6 x threshold and 0 at the threshold. When `grainSplit` is off (`!SPLIT`), Wave P3 (`REP-15`) reuses the 4 `texelFetch` bilinear corners from the opposite-pair edge-stopped cross check (`BBAND`) to form fp32 bilinear `s1..s4` instead of issuing 4 redundant `texture()` fetches. No grain is added.
    - Hold (slot 0 only): with a field, on trusted blocks, inside this frame's blur band, the weight is mixed with the previous frame's weight read back along the vector.
