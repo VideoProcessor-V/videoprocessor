@@ -388,11 +388,14 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 	OnGpuReleased(static_cast<void*>(&h));
 }
 
+// VPV-GATED
 template<class HostImpl>
 void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
 	const std::vector<ConfiguredShaderRule>& selection)
 {
-	if (OriginalPathwayOf(h)) return;
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
 	OnShaderSelection(static_cast<void*>(&h), selector, selection);
 }
 
