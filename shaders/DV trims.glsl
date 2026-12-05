@@ -612,6 +612,14 @@ vec4 dv_hook_ext(vec4 color)
     float Y2 = nits_from_pq(v * peak_pq);
     float r = Y2 / Y;
     vec3 C = L - vec3(Y);
+    // SCO-C-8: above the trims' peak (t > 1) C becomes its in-range part C_in = C * Yw / Y (Yw = nits_from_pq(peak_pq));
+    // the above-white excess C_ex passes unchanged (DvTrimSelection::ApplyPixel). t <= 1: C untouched.
+    vec3 c_ex = vec3(0.0);
+    if (t > 1.0) {
+        vec3 c_in = C * (nits_from_pq(peak_pq) / Y);
+        c_ex = C - c_in;
+        C = c_in;
+    }
     float hue_sat = 1.0;
     bool rotated = false;
     bool sat_neutral = dv_sat_neutral();
@@ -650,6 +658,8 @@ vec4 dv_hook_ext(vec4 color)
         }
     }
     vec3 outn = vec3(Y2) + gain * C;
+    if (t > 1.0)
+        outn += c_ex;
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
     return color;
 }
@@ -792,24 +802,34 @@ vec4 dv_hook_ictcp(vec4 color)
         ratio = i_src > 1e-6 ? (I2 / i_src) : 1.0;
     }
     float gain = clamp(dv_sat_gain * hue_sat * (dv_chroma_weight == 0.0 ? 1.0 : pow(max(ratio, 1e-6), dv_chroma_weight)), 0.0, 2.0);
-    float ct = ictcp.y;
-    float cp = ictcp.z;
+    // SCO-C-8: above the trims' peak (t > 1) the saturation and rotation act on (Ct, Cp) / t; the remainder
+    // (Ct, Cp) * (1 - 1/t) passes unchanged (DvDolbyStyle::ApplyPixelIctcp). t <= 1: the base's expressions.
+    float ct_in = ictcp.y;
+    float cp_in = ictcp.z;
+    vec2 ex = vec2(0.0);
+    if (t > 1.0) {
+        ct_in = ictcp.y / t;
+        cp_in = ictcp.z / t;
+        ex = vec2(ictcp.y - ct_in, ictcp.z - cp_in);
+    }
+    float ct = ct_in;
+    float cp = cp_in;
     if (delta_rad != 0.0) {   // GEM-012: no cos / sin for an unrotated pixel
-        ct = ictcp.y * cos(delta_rad) - ictcp.z * sin(delta_rad);
-        cp = ictcp.y * sin(delta_rad) + ictcp.z * cos(delta_rad);
+        ct = ct_in * cos(delta_rad) - cp_in * sin(delta_rad);
+        cp = ct_in * sin(delta_rad) + cp_in * cos(delta_rad);
     }
     float k = gain;
-    vec3 outn = dv_from_ictcp(vec3(I2, ct * k, cp * k));
+    vec3 outn = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * k + ex.x, cp * k + ex.y) : vec3(I2, ct * k, cp * k));
     float tolerance = -1e-4 * (pos.r + pos.g + pos.b);   // DvDolbyStyle::kBelowTolerance
     // GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2: bisection on k in [0, gain] (10 steps) keeping the last in-gamut
     // result, the grey the floor; non-finite counts as out of gamut. Bit-for-bit DvDolbyStyle::ApplyPixelIctcp.
     if (dv_out_of_gamut(outn, tolerance)) {
         float lo = 0.0;
         float hi = k;
-        vec3 best = dv_from_ictcp(vec3(I2, 0.0, 0.0));
+        vec3 best = dv_from_ictcp(t > 1.0 ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
         for (int iter = 0; iter < 10; iter++) {
             float mid = 0.5 * (lo + hi);
-            vec3 cand = dv_from_ictcp(vec3(I2, ct * mid, cp * mid));
+            vec3 cand = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
             if (!dv_out_of_gamut(cand, tolerance)) {
                 lo = mid;
                 best = cand;
@@ -855,12 +875,23 @@ vec4 hook()
     float additive = 1.0 + (sat - 1.0) * clamp(Y / y_near, 0.0, 1.0);
     float multiplicative = sat * min(r, DV_MAX_CHROMA_RATIO);
     float gain = mix(additive, multiplicative, w);
+    // SCO-C-8: above the trims' peak (t > 1) the saturation acts on C_in = C * Yw / Y (Yw = nits_from_pq(peak_pq)) and
+    // the above-white excess C_ex = C - C_in passes unchanged (DolbyVisionTrims::ApplyPixel). t <= 1: C_in = C.
+    vec3 c_in = L - vec3(Y);
+    vec3 c_ex = vec3(0.0);
+    if (t > 1.0) {
+        vec3 c_all = c_in;
+        c_in = c_all * (nits_from_pq(peak_pq) / Y);
+        c_ex = c_all - c_in;
+    }
     // Gamut: a gain above 1 never pushes a channel at or above black below it.
     for (int c = 0; c < 3; c++) {
-        if (gain > 1.0 && L[c] >= 0.0 && L[c] < Y)
-            gain = min(gain, max(Y2 / (Y - L[c]), 1.0));
+        if (gain > 1.0 && L[c] >= 0.0 && c_in[c] < 0.0)
+            gain = min(gain, max(Y2 / -c_in[c], 1.0));
     }
-    vec3 outn = vec3(Y2) + gain * (L - vec3(Y));
+    vec3 outn = vec3(Y2) + gain * c_in;
+    if (t > 1.0)
+        outn += c_ex;
     color.rgb = vec3(from_nits(outn.r), from_nits(outn.g), from_nits(outn.b));
     return color;
 }
