@@ -11,6 +11,7 @@
 //
 // Threading: OnStatus runs on whichever thread asks for the status; the module is stateless apart
 // from the (immutable) names provider.
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 
@@ -36,9 +37,10 @@ namespace Vpv
 			{
 				if (kind != RendererExtension::StatusKind::Fallbacks)
 					return;
-				const std::string line = VpDiagnostics::StatusLine(provider_());
-				if (!line.empty())
-					lines.push_back(line);
+				// The catalog decides (id "diagnostic override", reason "active: <names>"); the line text is unchanged.
+				const FallbackCatalog::Decision d = FallbackCatalog::DiagnosticOverrides(provider_());
+				if (d.engaged)
+					lines.push_back(d.id + " " + d.reason);
 			}
 		private:
 			NamesProvider provider_;
