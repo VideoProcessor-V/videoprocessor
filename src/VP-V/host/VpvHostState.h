@@ -247,6 +247,20 @@ struct VpvQueuedFrameMeta
 	bool fileDiscontinuity = false;
 };
 
+// What the last VP-V upload attempt put into plane 0 (A-1): Bill's SourceUploadBatch::Restore re-labels a repeated
+// output with its default repr, so FinishUploadedImageRepr re-applies this when the restored texture matches.
+struct VpvUploadedRepr
+{
+	bool valid = false;
+	pl_tex tex0 = nullptr;
+	int planes = 0;
+	bool rgbRaw = false;
+	VideoFrameEncoding rgbEncoding = VideoFrameEncoding::UNKNOWN;
+	GpuRgbUnpack::RangeOverride rgbRange = GpuRgbUnpack::RangeOverride::Auto;
+	bool cpuFallback = false;
+	VideoFrameFormatterOutputContract cpuContract{};
+};
+
 struct VpvHostAccess::ImplState
 {
 	using ConvertedPayload = LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload;
@@ -859,6 +873,7 @@ struct VpvHostAccess::ImplState
 	bool drawUploadedRgbRaw = false;
 	bool drawRgbCpuFallback = false;
 	bool vpUploadedRgbCpuFallback = false;
+	VpvUploadedRepr vpUploadedRepr;
 	VideoFrameFormatterOutputContract drawRgbCpuContract{};
 	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
 	std::string unknownSourceRangeLogged;
