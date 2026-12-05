@@ -12099,6 +12099,42 @@ motion_ahead_frames: zzz_invalid
 [vpv]
 motion_ahead_frames: zzz_invalid
 
+### motion_estimate_ahead_spare=auto
+[general]
+persist_profile_selection: false
+[vprenderer.Default]
+quality: high
+motion_estimate_ahead_spare: auto
+[vpv]
+motion_estimate_ahead_spare: auto
+
+### motion_estimate_ahead_spare=on
+[general]
+persist_profile_selection: false
+[vprenderer.Default]
+quality: high
+motion_estimate_ahead_spare: on
+[vpv]
+motion_estimate_ahead_spare: on
+
+### motion_estimate_ahead_spare=off
+[general]
+persist_profile_selection: false
+[vprenderer.Default]
+quality: high
+motion_estimate_ahead_spare: off
+[vpv]
+motion_estimate_ahead_spare: off
+
+### motion_estimate_ahead_spare=zzz_invalid
+[general]
+persist_profile_selection: false
+[vprenderer.Default]
+quality: high
+motion_estimate_ahead_spare: zzz_invalid
+[vpv]
+motion_estimate_ahead_spare: zzz_invalid
+
 ### motion_history_fixes=on
 [general]
 persist_profile_selection: false
