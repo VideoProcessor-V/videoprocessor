@@ -1330,6 +1330,7 @@ namespace FastObjects
 		ResetScene();
 		sessionPrior_.Reset();
 		nextTrackId_ = 1;
+		stormSuppressed_ = 0;
 	}
 
 	int TrajectoryTracker::FindRingSlot(uint64_t frameIndex) const
@@ -2731,7 +2732,10 @@ namespace FastObjects
 			if (!blobUsed[k] && isBallLikeBirth(bk))
 				++unassocBallLikeCount;
 		}
-		const bool prioritizeBalls = (unassocBallLikeCount >= 1u && openAirNonThinStormCount <= 4u);
+		const uint32_t stormCeiling = std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs);
+		const bool prioritizeBalls = (unassocBallLikeCount >= 1u && openAirNonThinStormCount <= stormCeiling);
+		if (unassocBallLikeCount >= 1u && openAirNonThinStormCount > stormCeiling)
+			++stormSuppressed_;
 
 		uint32_t suppressed = 0;
 		const uint32_t capTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);   // VPV-FALLBACK none: config clamp; refused births are counted (birthsRefusedCap)
