@@ -150,6 +150,7 @@ namespace FallbackPlainText
 			{ "motion long pair", "Long-range motion between distant frames is unavailable, so no long-range correction is applied" },
 			{ "motion refinement", "Motion vectors are used without their refinement step" },
 			{ "motion warm-up", "Motion estimation is still preparing its shaders, so motion-based steps wait" },
+			{ "contrast recovery warm-up", "Contrast recovery is preparing its shaders; keeping the current setting for a moment" },
 			{ "pipeline order", "The custom step order was not accepted, so the designed order is used" },
 			{ "pipeline settings", "Some pipeline settings were not accepted and were ignored" },
 			{ "product textures", "A shared analysis picture could not be allocated on the graphics card, so the steps using it fall back" },

@@ -2393,7 +2393,10 @@ void VpvHostAccess::OnFrameDequeued(
 	// the Original pathway; the blob stays published until the first VP-V frame after a return).
 	const bool originalOnDequeue = s->pipelineSlots.OriginalPathway();
 	if (!originalOnDequeue)
+	{
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
+		s->contrastRecoveryWarmup.Adopt(s->shaderCompile, s->cache);
+	}
 	// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
 	// L2-A-M1: attach compile attribution to PassTimerHook on the VP-V pathway only so Original does zero extra pl_cache reads.
 	s->passTimerHook.AttachCompileCounter(originalOnDequeue ? nullptr : &s->shaderCompile, originalOnDequeue ? nullptr : s->cache);
@@ -4048,7 +4051,10 @@ void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept
 		{
 			rs->m_fileSlotGate.Cancel();
 			if (ImplState* s = rs->FindImpl())
+			{
 				s->motionWarmup.Cancel();
+				s->contrastRecoveryWarmup.Cancel();
+			}
 		}
 	}
 	catch (...)
@@ -4165,7 +4171,7 @@ void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
 {
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && (s->rebaseWarmup.Pending() || s->motionWarmup.Pending());   // fix soak-shader: motion warm-up too
+	return s && (s->rebaseWarmup.Pending() || s->motionWarmup.Pending() || s->contrastRecoveryWarmup.Pending());
 }
 
 bool VpvHostAccess::SetActivityToastOverlay(

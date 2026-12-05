@@ -140,6 +140,7 @@
 #include <VP-V/modules/scaling/rebase/RebaseDecision.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
 #include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
+#include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmupJob.h>
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/EntranceSegment.h>
@@ -587,6 +588,9 @@ struct VpvHostAccess::ImplState
 	// Fix soak-shader: the motion engine's shader warm-up (a worker compiles into the shared pl_cache before the engine's first estimate)
 	// and the render-thread shader-compile counter (cache growth between the frame's Begin and AfterRender, worker jobs excluded).
 	VpMotionWarmup::Controller motionWarmup;
+	// L2 Stage B: warm the opposite contrast_recovery polarity (0 <-> >0) on a private device before switching.
+	VpContrastRecoveryWarmup::Controller contrastRecoveryWarmup;
+	pl_color_map_params contrastRecoveryHeldColorMap{};
 	ShaderCompileCounter shaderCompile;   // one per renderer: the render thread's frame window and the worker's jobs
 	std::vector<std::string> liveHooks;   // the last frame's hook chain by name, in the live order (NoteLiveHooks)
 	VpDebander::Module debander;

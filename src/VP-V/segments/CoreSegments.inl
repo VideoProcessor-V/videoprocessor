@@ -72,6 +72,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		if (warm.fallbackChanged) SyncFallback(warm.fallback);
 		const VpMotionWarmup::Controller::Outcome motionWarm = motionWarmup.EnterOriginalPathway();   // fix soak-shader
 		if (motionWarm.fallbackChanged) SyncFallback(motionWarm.fallback);
+		const VpContrastRecoveryWarmup::Controller::Outcome crWarm = contrastRecoveryWarmup.EnterOriginalPathway();
+		if (crWarm.fallbackChanged) SyncFallback(crWarm.fallback);
 		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
 		ResetEntrancePlan();
 	}
@@ -1316,6 +1318,32 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         frameParams.dither_params = nullptr;
         frameParams.error_diffusion = nullptr;
     }
+    // L2 Stage B: warm the opposite contrast_recovery polarity (0 <-> >0) on a private device before switching.
+    if (!h.pipelineSlots.OriginalPathway() && frameParams.color_map_params &&
+        h.d3d11 && h.d3d11->gpu && h.d3d11->device)
+    {
+        const float wantRecovery = frameParams.color_map_params->contrast_recovery;
+        const bool wantActive = wantRecovery > 0.0f;
+        const VpContrastRecoveryWarmup::Context crCtx{
+            renderImage, target, frameParams, h.d3d11->device, h.cache,
+            h.shaderCacheEnabled, h.nlsPreparationNoCompute
+        };
+        const VpContrastRecoveryWarmup::Controller::Outcome crWarm = h.contrastRecoveryWarmup.Evaluate(
+            h.nlsPreparationRevision, wantRecovery, crCtx, [&]() {
+                return VpContrastRecoveryWarmup::BuildContract(
+                    h.nlsPreparationRevision, renderImage, target, frameParams,
+                    frameParams.hooks, frameParams.num_hooks, h.outputEncodingRepair.Get(),
+                    wantActive, h.temporalRenderer.Active());
+            });
+        if (crWarm.hold)
+        {
+            h.contrastRecoveryHeldColorMap = *frameParams.color_map_params;
+            h.contrastRecoveryHeldColorMap.contrast_recovery = crWarm.heldRecovery;
+            frameParams.color_map_params = &h.contrastRecoveryHeldColorMap;
+        }
+        if (crWarm.fallbackChanged)
+            h.SyncFallback(crWarm.fallback);
+    }
     if (!h.outputMerger)
         h.outputMerger = std::make_unique<OutputSegments::Merger>(h.d3d11->gpu, h.outputColour, h.outputFinish);
     h.outputMerger->Configure(h.pipelineSlots, h.vpvSettings.outputSegmentsMerged, 30, h.fallbacks);
@@ -1389,7 +1417,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         toastIn.rebaseFactorY = h.rebaseFactor;
         toastIn.rebaseFactorX = h.rebaseFactorX;
         toastIn.rebaseFade = h.rebaseFade;
-        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending() || h.motionWarmup.Pending();   // fix soak-shader: motion warm-up too
+        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending() || h.motionWarmup.Pending() ||
+            h.contrastRecoveryWarmup.Pending();
         toastIn.resyncFlushes = static_cast<uint64_t>(h.resyncLibplaceboFlushes);
         toastIn.hasResyncIndicator = ind != nullptr;
         toastIn.resyncEra = ind ? ind->Era() : 0u;
