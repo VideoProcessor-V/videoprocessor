@@ -80,6 +80,9 @@
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\NativeReadbackFenceTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\NativeReadbackLeakTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\capture\tests\CaptureUnpackHookTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -788,6 +791,8 @@
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\LedFadeU7Tests.cpp" />
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\SourceStatsDisplayTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedDriveCompensateTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\suite\LedRestoreLevelTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\suite\LedRestoreLevelContractTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedCntrNeedTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedScriptCorrelationTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\CrashStateTests.cpp" />
