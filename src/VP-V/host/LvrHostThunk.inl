@@ -137,7 +137,8 @@ namespace
 		PutBill(o, "subtitleBoxTest", s.subtitleBoxTest);
 		PutBill(o, "subtitleCutPasteTest", s.subtitleCutPasteTest);
 		o << "subtitleBoxPadding=" << s.subtitleBoxPadding.sides << ',' << s.subtitleBoxPadding.top << ',' << s.subtitleBoxPadding.bottom << "\n";
-		o << "subtitlePaddingPolicy=" << s.subtitlePaddingPolicy.glyphRelative << ',' << s.subtitlePaddingPolicy.sidesPercent << ',' << s.subtitlePaddingPolicy.topPercent <<
+		o << "subtitlePaddingPolicy=" << s.subtitlePaddingPolicy.glyphRelative << ',' << s.subtitlePaddingPolicy.sidesPercent << ','
+			<< s.subtitlePaddingPolicy.topPercent <<
 			',' << s.subtitlePaddingPolicy.bottomPercent << ',' << s.subtitlePaddingPolicy.minimumHeadroomPixels << "\n";
 		PutBill(o, "subtitleMoveInset", s.subtitleMoveInset);
 		PutBill(o, "subtitleTextReductionPercent", s.subtitleTextReductionPercent);
@@ -158,7 +159,8 @@ namespace
 		PutBill(o, "subtitleCutPasteBackground", s.subtitleCutPasteBackground);
 		{
 			const auto& g = s.subtitleGeneratedGray;
-			o << "subtitleGeneratedGray=" << g.color[0] << ',' << g.color[1] << ',' << g.color[2] << '|' << g.textColor[0] << ',' << g.textColor[1] << ',' << g.textColor[2] <<
+			o << "subtitleGeneratedGray=" << g.color[0] << ',' << g.color[1] << ',' << g.color[2] << '|'
+				<< g.textColor[0] << ',' << g.textColor[1] << ',' << g.textColor[2] <<
 				'|' << g.opacity << ',' << g.blurPixels << ',' << g.maxLuminance << '|' << g.borderColor[0] << ',' << g.borderColor[1] << ',' << g.borderColor[2] << '|' <<
 				g.borderOpacity << ',' << g.borderWidth << "\n";
 		}
