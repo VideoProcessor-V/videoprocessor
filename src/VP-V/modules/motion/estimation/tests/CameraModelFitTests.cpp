@@ -104,6 +104,74 @@ namespace VideoProcessorTest
 
 		int64_t g_fakeNow = 0;
 		int64_t FakeClock() { g_fakeNow += 1000000; return g_fakeNow; }
+
+		// Option (c) fixture arithmetic (owner 2026-11-29: the larger coherent layer is the camera, the smaller the objectLayer;
+		// Ambiguous only where |z| < layerSplitSigmas or a layer is not coherent). The fit keeps one sample per cell of a
+		// cellsX x cellsY grid: cellsX = round(sqrt(targetCells * W / H)), cellsY = targetCells / cellsX (Grid4K: 48 x 27 cells of
+		// 5 x 5 blocks). With uniform trust a cell's sample is its FIRST block (a later block needs strictly more trust), the block
+		// bx whose centre (bx + 0.5) is the first at or past the cell's left edge. A vertical strip from block column x0 to the right
+		// edge therefore holds every cell column whose first block is >= x0, with cellsY samples each. The fixtures' vector noise is
+		// uniform (AddNoise), at most sqrt(3) * sigma per axis, so every sample of a two-layer fixture with sigma <= 0.25 px stays
+		// within 0.61 px of its own layer, inside the 3-sigma band (0.75 px at the default precision): each layer's support is its
+		// sample count exactly, and z = (nLarger - nSmaller) / sqrt(nLarger + nSmaller).
+		struct StripSplit
+		{
+			int strip = 0;    // samples in the strip [x0, gridW)
+			int rest = 0;     // samples left of it
+			double Z() const
+			{
+				const int n = strip + rest;
+				return n > 0 ? std::fabs(static_cast<double>(strip - rest)) / std::sqrt(static_cast<double>(n)) : 0.0;
+			}
+			int Larger() const { return std::max(strip, rest); }
+		};
+
+		StripSplit SplitAt(const GridSpec& g, int x0)
+		{
+			const Config c;
+			const double aspect = static_cast<double>(g.w) / static_cast<double>(g.h);   // square blocks: the picture's W / H
+			int cellsX = static_cast<int>(std::floor(std::sqrt(c.targetCells * aspect) + 0.5));
+			cellsX = std::min(std::max(1, cellsX), g.w);
+			const int cellsY = std::min(std::max(1, c.targetCells / cellsX), g.h);
+			StripSplit s;
+			for (int cx = 0; cx < cellsX; ++cx)
+			{
+				const double leftEdgeBlocks = cx * static_cast<double>(g.w) / cellsX;
+				const int firstBlock = static_cast<int>(std::ceil(leftEdgeBlocks - 0.5));
+				if (firstBlock >= x0)
+					s.strip += cellsY;
+				else
+					s.rest += cellsY;
+			}
+			return s;
+		}
+
+		// Option (c) published: usable, the larger-layer flag, the camera within maxErrPx of the larger layer's truth, and the
+		// smaller layer in objectLayer within the same bar.
+		void ExpectLargerLayerPublished(const std::string& tag, const CameraMotion& r, const Params& larger, const Params& smaller,
+			const Field& f, double maxErrPx)
+		{
+			Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt((tag + ": usable").c_str(), r));
+			Require((r.verdictFlags & kVerdictLargerLayer) != 0, Fmt((tag + ": kVerdictLargerLayer").c_str(), r));
+			const double camErrPx = ModelError(r, larger, f.picture) * f.Diagonal();
+			Require(camErrPx < maxErrPx, Fmt((tag + ": the camera is the larger layer").c_str(), r) + " errPx=" + std::to_string(camErrPx));
+			Require(r.haveObjectLayer, Fmt((tag + ": the smaller layer is the objectLayer").c_str(), r));
+			const Params objP = MakeParams(r.objectLayer.type, r.objectLayer.h);
+			const double objErrPx = MaxCornerDifference(objP, smaller, f.picture) * f.Diagonal();
+			Require(objErrPx < maxErrPx, Fmt((tag + ": objectLayer").c_str(), r) + " errPx=" + std::to_string(objErrPx));
+		}
+
+		// The round-4 accuracy bar (0.05 px for a rigid layer fitted from 16-px-block vectors with noise 0.15, the noise of
+		// ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend), scaled with the vector noise: at a fixed sample count a least-squares
+		// layer's error is proportional to the noise of its samples.
+		double NoiseScaledBar(double noise) { return 0.05 * noise / 0.15; }
+
+		// Option (c)'s coin-flip guard: |z| < layerSplitSigmas stays Ambiguous, no flag, no objectLayer.
+		void ExpectUnresolvedAmbiguous(const std::string& tag, const CameraMotion& r)
+		{
+			Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5, Fmt((tag + ": Ambiguous").c_str(), r));
+			Require((r.verdictFlags & kVerdictLargerLayer) == 0 && !r.haveObjectLayer, Fmt((tag + ": nothing published").c_str(), r));
+		}
 	}
 
 	TEST_CLASS(CameraFitTests)
@@ -390,6 +458,158 @@ namespace VideoProcessorTest
 			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("two layers 50/50", r));
 		}
 
+		// Camera fix round 3 (restored from r2/fix-camera c54a2f696; owner 2026-11-28 ~15:00, C4; Config::exclusiveDominance). The boat
+		// case: a static region on 45 % of the picture beside a 1.5 + 1.5 px move, at 30 pairs/s.
+		static Field BoatLikeTwoLayers(double noise)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(1.5, 1.5));
+			const int w = static_cast<int>(0.45 * f.gridW);
+			f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+			f.AddNoise(noise, 77);
+			return f;
+		}
+
+		// Round 3 called this field Ambiguous (the static layer shares the move's inlier band and has comparable exclusive
+		// support). Re-expected to owner option (c) (2026-11-29): both layers are contiguous strips (coherent), and by the fixture
+		// arithmetic (SplitAt) the static strip x0 = 240 - int(0.45 * 240) = 132 holds the cell columns whose first block is >= 132,
+		// 21 of 48, so the move has 27 * 27 = 729 samples and the static strip 21 * 27 = 567: z = 162 / 36 = 4.5 >= layerSplitSigmas
+		// (2). The larger layer (the move) is the camera, the static strip the objectLayer, within 0.05 px (the round-4 bar of
+		// ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend at noise 0.15, scaled with the noise: NoiseScaledBar).
+		TEST_METHOD(TwoLayersSharingTheInlierBandPublishTheLargerLayer)
+		{
+			const GridSpec g = Grid4K();
+			const StripSplit s = SplitAt(g, g.w - static_cast<int>(0.45 * g.w));
+			Require(s.Z() >= Config().layerSplitSigmas && s.rest > s.strip, "premise: the move is significantly the larger layer");
+			for (const double noise : { 0.15, 0.25 })
+			{
+				const Field f = BoatLikeTwoLayers(noise);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				const std::string tag = "static 45 % beside a 1.5 px move, noise=" + std::to_string(noise);
+				ExpectLargerLayerPublished(tag, r, PanModel(1.5, 1.5), PanModel(0.0, 0.0), f, NoiseScaledBar(noise));
+			}
+		}
+
+		// The exclusive test only demotes (round-3 statement). Option (c) (layerChoiceBySize) and the round-4 split
+		// (exclusiveLayerSplit) DO change the model of a resolvable two-layer record by design, so "only demotes" is stated for the
+		// round-3 configuration (both off): exclusiveDominance on never raises ambiguity or confidence and never changes the model
+		// on any field of the set (two layers, one noisy motion, the crowd case's single pan); field 0 is confident off and demoted
+		// on. With the defaults field 0 is TwoLayersSharingTheInlierBandPublishTheLargerLayer's option-(c) record.
+		TEST_METHOD(ExclusiveDominanceOnlyDemotes)
+		{
+			Config round3;
+			round3.layerChoiceBySize = false;
+			round3.exclusiveLayerSplit = false;
+			Config off = round3;
+			off.exclusiveDominance = false;
+			Assert::IsTrue(round3.exclusiveDominance, L"premise: the exclusive test is on by default");
+			std::vector<Field> fields;
+			fields.push_back(BoatLikeTwoLayers(0.15));
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				f.AddNoise(0.35, 78);
+				fields.push_back(f);
+			}
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
+				f.AddNoise(0.05, 79);
+				fields.push_back(f);
+			}
+			for (size_t k = 0; k < fields.size(); ++k)
+			{
+				Fitter a(round3), b(off);
+				const CameraMotion on = a.Fit(fields[k].Input(1.0 / 30, 5));
+				const CameraMotion was = b.Fit(fields[k].Input(1.0 / 30, 5));
+				Require(on.signals.ambiguity <= was.signals.ambiguity && on.confidence <= was.confidence,
+					"field " + std::to_string(k) + ": " + Fmt("on", on) + " / " + Fmt("off", was));
+				Require(SameParams(on.params, was.params), "field " + std::to_string(k) + ": the model is unchanged (confidence only)");
+			}
+			// Field 0 is the change: confident off (the shipped test), not usable on.
+			Fitter a(round3), b(off);
+			const CameraMotion on = a.Fit(fields[0].Input(1.0 / 30, 5));
+			const CameraMotion was = b.Fit(fields[0].Input(1.0 / 30, 5));
+			Require(was.valid && was.reason == Reason::Ok && was.confidence >= 0.5, Fmt("premise: shipped test is confident", was));
+			Require(on.confidence < 0.5, Fmt("on: demoted", on));
+		}
+
+		// Camera fix round 4 (restored from r2/fix-camera caa9a683e; owner 2026-11-28 ~20:00; Config::exclusiveLayerSplit). A static
+		// region beside a 1.5 + 1.5 px move at 30 pairs/s, the static share given. Without a split the winner bends from the move into
+		// the static region (a 30 % static share gives a model of about 1.33 / 1.09 px instead of 1.5 / 1.5).
+		static Field StaticBesideMove(double staticShare, double noise)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(1.5, 1.5));
+			const int w = static_cast<int>(staticShare * f.gridW);
+			f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+			f.AddNoise(noise, 77);
+			return f;
+		}
+
+		// Round 3 demoted every band-sharing rival with about a third of the winner's exclusive support, so a static region of
+		// 30-35 % beside the camera's move cost the record. Separated, the move is significantly the larger layer: the record
+		// keeps its camera, and the camera is the move itself (the bend into the static region removed).
+		TEST_METHOD(ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend)
+		{
+			for (const double share : { 0.30, 0.35 })
+			{
+				const Field f = StaticBesideMove(share, 0.15);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				const std::string what = Fmt("static beside a 1.5 px move", r) + " share=" + std::to_string(share);
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, what);
+				Require(std::fabs(r.params.h[2] - 1.5) < 0.05 && std::fabs(r.params.h[5] - 1.5) < 0.05, "the move itself: " + what);
+			}
+		}
+
+		// Round 4 kept 40-45 % static beside the move Ambiguous. Re-expected to owner option (c) (2026-11-29), split by the
+		// fixture arithmetic (SplitAt, z in samples, layerSplitSigmas = 2):
+		//   share 0.40: x0 = 144, static columns 19 of 48 -> 783 vs 513 samples, z = 270 / 36 = 7.5  -> the move is the camera
+		//   share 0.45: x0 = 132, static columns 21 of 48 -> 729 vs 567 samples, z = 162 / 36 = 4.5  -> the move is the camera
+		//   share 0.48: x0 = 125, static columns 23 of 48 -> 675 vs 621 samples, z =  54 / 36 = 1.5  -> Ambiguous (coin flip)
+		//   share 0.50: x0 = 120, static columns 24 of 48 -> 648 vs 648 samples, z =   0             -> Ambiguous (coin flip)
+		// The split's decision layers are rigid (the rival's type), so a winner that bends from one layer into the other can never
+		// pass as the larger layer: the published camera is the move, and the objectLayer the static strip, within NoiseScaledBar.
+		TEST_METHOD(ComparableSeparatedLayersResolveBySupportOrStayAmbiguous)
+		{
+			const GridSpec g = Grid4K();
+			for (const double share : { 0.40, 0.45, 0.48, 0.50 })
+			{
+				const StripSplit s = SplitAt(g, g.w - static_cast<int>(share * g.w));
+				const bool resolvable = s.Z() >= Config().layerSplitSigmas;
+				Require(!resolvable || s.rest > s.strip, "premise: where resolvable, the move is the larger layer");
+				for (const double noise : { 0.15, 0.25 })
+				{
+					const Field f = StaticBesideMove(share, noise);
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					const std::string tag = "static beside a 1.5 px move share=" + std::to_string(share) + " noise=" + std::to_string(noise)
+						+ " z=" + std::to_string(s.Z());
+					if (resolvable)
+						ExpectLargerLayerPublished(tag, r, PanModel(1.5, 1.5), PanModel(0.0, 0.0), f, NoiseScaledBar(noise));
+					else
+						ExpectUnresolvedAmbiguous(tag, r);
+				}
+			}
+		}
+
+		// No rival from noise (restored from r2/fix-camera c54a2f696): one motion with vector noise up to the inlier band stays a
+		// confident camera with the test on (a near-copy of the winner that splits the noise departs by less than the winner's band).
+		TEST_METHOD(OneNoisyMotionIsNoRival)
+		{
+			for (const double noise : { 0.15, 0.25, 0.35 })
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				f.AddNoise(noise, 80);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("one noisy pan", r) + " noise=" + std::to_string(noise));
+			}
+		}
+
 		// C4-B2 regression test: single-motion depth parallax whose residuals lie in the outer half-band (0.375 < 0.45 < 0.75 px)
 		// triggers bandCands + bendOnly, which rejects the split (demote = false). Neither the z >= 2.0 refit nor layerChoiceBySize
 		// may fall through and mutate the camera model. Negative control: a genuine 55/45 2-layer bend DOES split cleanly.
@@ -573,6 +793,11 @@ namespace VideoProcessorTest
 			}
 		}
 
+		// Re-expected to owner option (c) (2026-11-29; was: Ambiguous). The object strip x0 = int(0.4 * 240) = 96 holds the cell
+		// columns whose first block is >= 96 (SplitAt): 28 of 48, 756 samples against the pan's 540, z = 216 / 36 = 6 >=
+		// layerSplitSigmas, both strips coherent. The larger coherent layer (the 60 % object) is the camera and the 40 % pan the
+		// objectLayer, judged with the file's accuracy bar (kTol of the diagonal). Coin-flip control on the same two motions: a 50/50
+		// split (x0 = 120, 648 vs 648 samples, z = 0) stays Ambiguous.
 		TEST_METHOD(ObjectOverBackgroundSixtyForty)
 		{
 			Field f(Grid4K());
@@ -580,9 +805,21 @@ namespace VideoProcessorTest
 			const int x0 = static_cast<int>(0.4 * f.gridW);
 			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
 			f.AddNoise(0.05, 53);
+			const StripSplit s = SplitAt(Grid4K(), x0);
+			Require(s.Z() >= Config().layerSplitSigmas && s.strip > s.rest, "premise: the 60 % object is significantly the larger layer");
 			Fitter fitter;
 			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
-			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60% object over 40% pan", r));
+			ExpectLargerLayerPublished("60% object over 40% pan", r, PanModel(-30, 8), PanModel(12, 0), f, kTol * f.Diagonal());
+			{
+				Field half(Grid4K());
+				half.FromModel(PanModel(12, 0));
+				const int hx0 = half.gridW / 2;
+				half.AddObject(hx0, 0, half.gridW - hx0, half.gridH, -30, 8);
+				half.AddNoise(0.05, 53);
+				Require(SplitAt(Grid4K(), hx0).Z() < Config().layerSplitSigmas, "premise: the 50/50 split is a coin flip");
+				Fitter fHalf;
+				ExpectUnresolvedAmbiguous("50% object over 50% pan", fHalf.Fit(half.Input(kPairSeconds, 5)));
+			}
 			// Is the verdict gate what keeps it below 0.5? (documentation: logged, not asserted either way)
 			Config noGate;
 			noGate.verdictGatesConfidence = false;
@@ -634,15 +871,21 @@ namespace VideoProcessorTest
 			}
 		}
 
-		TEST_METHOD(ObjectFillingMostOfFrameIsAmbiguous)
+		// Re-expected to owner option (c) (2026-11-29; was: confidence < 0.5). The object strip x0 = int(0.3 * 240) = 72 holds 33 of
+		// the 48 cell columns (SplitAt): 891 samples against the pan's 405, z = 486 / 36 = 13.5 >= layerSplitSigmas, both strips
+		// coherent. The 70 % object is the camera and the 30 % pan the objectLayer, within the file's accuracy bar (kTol).
+		TEST_METHOD(ObjectFillingMostOfFrameIsTheLargerLayer)
 		{
 			Field f(Grid4K());
+			const int x0 = static_cast<int>(0.3 * f.gridW);
 			f.FromModel(PanModel(12, 0));
-			f.AddObject(static_cast<int>(0.3 * f.gridW), 0, f.gridW - static_cast<int>(0.3 * f.gridW), f.gridH, -30, 8);
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
 			f.AddNoise(0.05, 43);
+			const StripSplit s = SplitAt(Grid4K(), x0);
+			Require(s.Z() >= Config().layerSplitSigmas && s.strip > s.rest, "premise: the 70 % object is significantly the larger layer");
 			Fitter fitter;
 			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
-			Require(r.confidence < 0.5, Fmt("70% object", r));
+			ExpectLargerLayerPublished("70% object", r, PanModel(-30, 8), PanModel(12, 0), f, kTol * f.Diagonal());
 		}
 
 		// ---- overlays ----
@@ -2190,7 +2433,6 @@ namespace VideoProcessorTest
 			in1.precisionPx = precPx;
 			in1.photometric = &photo1;
 			const CameraMotion r1 = fitter.Fit(in1);
-
 			Assert::IsTrue(photo1.outcome == PhotometricOutcome::Refined, L"grainy low-light R3 must refine the biased vector model");
 			Assert::IsTrue(photo1.result.status == RefineStatus::Refined, L"grainy low-light R3 status must be Refined");
 			// Verify the heavy film grain genuinely exceeds the legacy 8.0 codes^2 floor while staying inside M1's Huber knee cost.
@@ -2444,23 +2686,35 @@ namespace VideoProcessorTest
 				f.AddObject(xSplit, 0, f.gridW - xSplit, f.gridH, smallerTruth.h[2], smallerTruth.h[5]);
 				f.AddNoise(0.03, 6100u + orient);
 
-				// Same-input pre-Option-(c) negative control (layerChoiceBySize = false): the 42% second layer crushes
+				// Same-input pre-Option-(c) negative control: the true round-3 baseline (layerChoiceBySize = false AND
+				// exclusiveLayerSplit = false; with the round-4 split left on, its z >= layerSplitSigmas refit publishes the larger
+				// separated layer by design, so "Ambiguous" was never the round-4 answer). The 42% second layer crushes
 				// ambiguity to 0.0 (ratio = 42/58 = 0.724 > 0.5) and forces Reason::Ambiguous with confidence < 0.5.
 				Config cfgOff;
 				cfgOff.layerChoiceBySize = false;
+				cfgOff.exclusiveLayerSplit = false;
 				Fitter fOff(cfgOff);
 				const CameraMotion rOff = fOff.Fit(f.Input(kPairSeconds, 5));
-				Assert::AreEqual(0.0, rOff.signals.ambiguity, 1e-9,
-					L"same-input negative control: without Option (c), 42% second layer crushes ambiguity to 0");
-				Require(rOff.reason == Reason::Ambiguous && rOff.confidence < 0.5 && !rOff.haveObjectLayer
-					&& (rOff.verdictFlags & kVerdictLargerLayer) == 0, Fmt("58/42 off control", rOff));
+				// Re-expected control (P-MOTION 2026-12-05): the round-3 baseline does not report "Ambiguous, ambiguity 0" either; it
+				// keeps a confident bent model whose 3-sigma band holds both layers. What the control proves is that without
+				// option (c) the larger rigid layer is NOT what is published: no larger-layer flag, no objectLayer, and the camera
+				// misses the larger layer by more than the 0.1 px bar the option-(c) record is held to below (a model whose band holds
+				// the smaller layer's samples too cannot lie within 0.1 px of a layer 2.5 px away from them).
+				const double offErrPx = ModelError(rOff, largerTruth, f.picture) * f.Diagonal();
+				Require(!rOff.haveObjectLayer && (rOff.verdictFlags & kVerdictLargerLayer) == 0 && offErrPx >= 0.10,
+					Fmt("58/42 off control", rOff) + " errPx=" + std::to_string(offErrPx));
 
 				// Default Config (Option (c) ON): resolves larger coherent layer, recomputes ambA against any 3rd motion (none -> 1.0),
 				// stamps kVerdictLargerLayer, and publishes the smaller 42% layer in objectLayer.
 				Fitter fitter;
 				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
 				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("58/42 separated 2.5px", r));
-				Assert::IsTrue(r.signals.ambiguity > 0.35 && r.signals.ambiguity > 0.99,
+				// Option (c) recomputes the ambiguity against third motions only: thirdAmb = 1 - clamp01((thirdSup / own) / 0.5), own =
+				// the larger layer's samples (SplitAt: 28 of 48 columns x 27 = 756). The fixture has exactly two motions, so a single
+				// third-motion sample would already cost 1 / (0.5 * own); the bound is "no third-motion support at all".
+				const StripSplit split = SplitAt(Grid4K(), xSplit);
+				const double oneThirdSample = 1.0 / (0.5 * split.Larger());
+				Assert::IsTrue(r.signals.ambiguity > 1.0 - oneThirdSample,
 					L"Option (c): ambiguity is recomputed against 3rd competitors and NOT crushed to 0 by the resolved 2nd layer");
 				Assert::IsTrue((r.verdictFlags & kVerdictLargerLayer) != 0, L"Option (c): kVerdictLargerLayer flag set");
 				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(r.verdictFlags & kVerdictAnyDemotion),
