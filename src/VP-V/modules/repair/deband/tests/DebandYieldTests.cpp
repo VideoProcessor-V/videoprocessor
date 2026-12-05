@@ -11,8 +11,10 @@
 //            Negative control: the same harness without the producer (the c9a7edae8 host) keeps libplacebo's deband.
 //            Seams (X4 A-6, behavioural; replaces a source-text check of LvrHostAccess.inl): a settings apply decides the
 //            yield before the deband-params block and the yielded grain policy (deband_grain off survives a yield), an
-//            un-yield restores Bill's snapshot, and the template's snapshot taken under Original is the one a switch back
-//            to VP-V yields with. Negative controls: the reversed order and an Original-skipping capture fail the same checks.
+//            un-yield restores Bill's snapshot, and (P3-GATES ruling 12:40) an Original ImplState never captures and leaves
+//            Bill's deband alone while a switch back to VP-V (a new ImplState) yields with the projection made on Original.
+//            Negative controls: the reversed order and the f43425923 host (capture under Original, restore without a
+//            yield) fail the same checks.
 //   DB-3     CoreSegments.inl feeds PlanDeband / VpDeband with LastApplyFailed(), never the lifetime Failures() counter.
 //   DB-4     the host's product.debander (and .extra) status takes VpDebander::Module::ProductFallbackReason().
 // Production code under test does not exist at c9a7edae8: this file is RED there by construction (it does not compile).
@@ -67,8 +69,9 @@ namespace DebandYieldTestsNs
 
 	// The ImplState fields DB-1 touches, driven in the host's order:
 	//   Bill's projection (renderParams.deband_params = &Bill's params, or null) ->
-	//   the LvrHostThunk.inl template: Capture FIRST (also under Original), then the yield refresh (non-Original only) ->
-	//   ApplyVpvSettingsToImpl: the refresh after UpdatePipelineSlots (Original too: it restores Bill's projection) ->
+	//   the LvrHostThunk.inl template: the Original return FIRST, then Capture and the yield refresh (P3-GATES change 1) ->
+	//   ApplyVpvSettingsToImpl: the refresh after UpdatePipelineSlots (Original too, but on Original it only undoes a
+	//   VP-V yield: ImplState::RefreshDebandYield returns on originalPathway && !debandYieldedToVp, ruling 12:40) ->
 	//   per frame (CoreSegments.inl): PlanDeband, then libplacebo's deband back on temporal frames / after a VP failure.
 	struct HostModel
 	{
@@ -79,6 +82,7 @@ namespace DebandYieldTestsNs
 		bool debandYieldedToVp = false;
 		bool yieldedDebandOn = false;
 		DY::BillDebandSnapshot billDeband{};
+		bool billDebandCaptured = false;   // ImplState::billDebandCaptured: RefreshDebandYield returns until a capture
 		std::string strength = "auto";
 		bool isAuto = true;
 		bool billOn = true;
@@ -92,7 +96,7 @@ namespace DebandYieldTestsNs
 		float billDebandGrain = 0.0f;
 		bool hasBillDebandGrain = false;
 		// Negative-control switches (A-6): the wrong orders the seam tests must reject.
-		bool captureSkipsOriginal = false;   // the template snapshot taken only after the Original return
+		bool f43425923Host = false;   // the pre-P3-GATES host: capture before the Original return, restore without a yield
 		bool refreshAfterBlock = false;      // ApplyVpvSettingsToImpl's yield refresh moved after the deband block
 
 		// The LvrHostThunk.inl template, then VpvHostAccess::ApplyRenderParameters (LvrHostAccess.inl).
@@ -101,12 +105,12 @@ namespace DebandYieldTestsNs
 			renderParams.deband_params = billOn ? &billParams : nullptr;
 			if (!producerWired)
 				return;
-			if (!captureSkipsOriginal)
-				billDeband = DY::Capture(strength, isAuto, renderParams);
+			if (f43425923Host)
+				Capture();
 			if (original)
 				return;
-			if (captureSkipsOriginal)
-				billDeband = DY::Capture(strength, isAuto, renderParams);
+			if (!f43425923Host)
+				Capture();
 			Refresh();
 			billDebandGrain = billDeband.on ? billDeband.params.grain : 0.0f;
 			hasBillDebandGrain = billDeband.on;
@@ -148,10 +152,18 @@ namespace DebandYieldTestsNs
 			if (yieldedDebandOn && hasBillDebandGrain)
 				yieldedDebandParams.grain = debandGrain ? billDebandGrain : 0.0f;
 		}
+		void Capture()
+		{
+			billDeband = DY::Capture(strength, isAuto, renderParams);
+			billDebandCaptured = true;
+		}
+		// ImplState::RefreshDebandYield (LvrHostAccess.inl).
 		void Refresh()
 		{
-			if (!producerWired)
+			if (!producerWired || !billDebandCaptured)
 				return;
+			if (original && !debandYieldedToVp && !f43425923Host)
+				return;   // ruling 12:40: on Original VP-V touches Bill's deband only to undo its own yield
 			const bool yield = DY::Decide(billDeband, exclusive, debandVp, grainGuard, original);
 			DY::Apply(yield, billDeband, renderParams, debandParams, debandYieldedToVp, yieldedDebandOn, yieldedDebandParams);
 		}
@@ -607,9 +619,12 @@ namespace DebandYieldTestsNs
 			Assert::IsFalse(SameDeband(billNoGrain, BillParams()), L"negative control: grain 0 differs from Bill's grain");
 		}
 
-		// X4 A-6, the template seam: the snapshot is taken FIRST, also on the Original pathway, so a live switch back to VP-V
-		// yields with Bill's projection made while on Original (not a stale one). Negative control: a capture that skips the
-		// Original projection yields Bill's old params and fails the same checks.
+		// X4 A-6, the template seam, as P3-GATES ruling 12:40 (p3-gates-spec.md) leaves it. A VP-V <-> Original switch is
+		// ApplyPolicy::RestartRenderer (a new Impl, so a new ImplState; VirtualHdmiExhaustiveSoakTests A-6 notes), modelled
+		// here as a fresh HostModel per pathway with Bill's own params carried over. An Original ImplState never captures and
+		// never touches Bill's deband (his projection stays his own pointer); the VP-V ImplState after the switch back
+		// yields with the projection Bill made while on Original. Negative control: the f43425923 host (capture before the
+		// Original return, a settings apply restoring from the snapshot without a yield) repoints Bill's deband on Original.
 		BEGIN_TEST_METHOD_ATTRIBUTE(SwitchBackFromOriginalYieldsWithTheSnapshotTakenUnderOriginal)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -619,25 +634,34 @@ namespace DebandYieldTestsNs
 			pl_deband_params reprojected = BillParams();
 			reprojected.threshold = 3.5f;
 			reprojected.radius = 9.25f;
-			auto check = [&](bool captureSkipsOriginal, std::string& why) {
+			auto check = [&](bool f43425923Host, std::string& why) {
 				HostModel host;
-				host.captureSkipsOriginal = captureSkipsOriginal;
+				host.f43425923Host = f43425923Host;
 				host.BillReprojects();
 				if (!host.debandYieldedToVp || !SameDeband(host.yieldedDebandParams, BillParams()))
 					why += "precondition: VP-V yields with Bill's first projection; ";
-				host.original = true;
-				host.SettingsApply();
-				if (host.debandYieldedToVp || !host.renderParams.deband_params || !SameDeband(*host.renderParams.deband_params, BillParams()))
-					why += "Original: Bill's snapshot is not restored; ";
-				host.billParams = reprojected;
-				host.BillReprojects();
-				if (host.renderParams.deband_params != &host.billParams)
-					why += "Original: Bill's own projection is not left alone; ";
-				host.original = false;
-				host.SettingsApply();
-				if (host.renderParams.deband_params != nullptr || !host.debandYieldedToVp)
+				HostModel orig;   // the switch to Original: a new ImplState, Bill's params unchanged
+				orig.f43425923Host = f43425923Host;
+				orig.original = true;
+				orig.BillReprojects();
+				orig.SettingsApply();
+				if (orig.debandYieldedToVp || orig.renderParams.deband_params != &orig.billParams)
+					why += "Original: Bill's own projection is not left alone after a settings apply; ";
+				if (orig.billDebandCaptured != f43425923Host)
+					why += "Original: the capture state is not the host's; ";
+				orig.billParams = reprojected;
+				orig.BillReprojects();
+				orig.SettingsApply();
+				if (orig.renderParams.deband_params != &orig.billParams || !SameDeband(*orig.renderParams.deband_params, reprojected))
+					why += "Original: Bill's re-projection is not left alone; ";
+				HostModel back;   // the switch back to VP-V: a new ImplState, Bill's params as re-projected on Original
+				back.f43425923Host = f43425923Host;
+				back.billParams = orig.billParams;
+				back.BillReprojects();
+				back.SettingsApply();
+				if (back.renderParams.deband_params != nullptr || !back.debandYieldedToVp)
 					why += "back to VP-V: no yield; ";
-				const pl_deband_params* temporal = host.FrameDeband(true, false);
+				const pl_deband_params* temporal = back.FrameDeband(true, false);
 				if (!temporal || !SameDeband(*temporal, reprojected))
 					why += "back to VP-V: temporal frames do not get the projection made on Original (stale snapshot); ";
 				return why.empty();
@@ -645,8 +669,8 @@ namespace DebandYieldTestsNs
 			std::string why;
 			Assert::IsTrue(check(false, why), Wide(why).c_str());
 			std::string controlWhy;
-			Assert::IsFalse(check(true, controlWhy), L"negative control: a capture skipping Original must fail the checks");
-			Assert::IsTrue(controlWhy.find("stale snapshot") != std::string::npos, Wide(controlWhy).c_str());
+			Assert::IsFalse(check(true, controlWhy), L"negative control: the f43425923 host must fail the checks");
+			Assert::IsTrue(controlWhy.find("not left alone after a settings apply") != std::string::npos, Wide(controlWhy).c_str());
 			Assert::IsFalse(SameDeband(reprojected, BillParams()), L"negative control: the two projections differ");
 		}
 
