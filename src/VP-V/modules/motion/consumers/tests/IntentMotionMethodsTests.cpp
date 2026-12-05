@@ -111,7 +111,14 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.55, sNanDt, 1e-12, L"NaN dt clamps to 0.0");
 
 			// 4. Non-finite measured (NaN / +Inf / -Inf) never poisons blackShareApplied.
-			Assert::IsTrue(std::isnan(nanVal), L"negative control premise: raw NaN would poison unguarded assignment");
+			// Negative control (N-16): an UNGUARDED copy of the step's adoption (`applied = measured` whenever a measurement
+			// is flagged: the cut / first-frame branch without the isfinite guards) is poisoned by the same NaN and +Inf
+			// inputs, so the finite results asserted here and in 6. come from the production guard, not from the inputs.
+			auto unguardedAdopt = [](double applied, double measured, bool haveMeasurement) {
+				return haveMeasurement ? measured : applied;
+			};
+			Assert::IsTrue(std::isnan(unguardedAdopt(0.55, nanVal, true)), L"negative control: an unguarded adoption keeps the NaN");
+			Assert::IsFalse(std::isfinite(unguardedAdopt(0.55, infVal, true)), L"negative control: an unguarded adoption keeps the +Inf");
 			const double sNanMeas = Vpv::IntentMotion::EaseBlackShareStep(state, 1.0, nanVal, true, 0.10);
 			Assert::IsTrue(std::isfinite(sNanMeas), L"NaN measured keeps blackShareApplied finite");
 			Assert::AreEqual(0.55, sNanMeas, 1e-12, L"NaN measured preserves previous valid share");
@@ -133,6 +140,17 @@ namespace VideoProcessorTest
 			Assert::AreEqual<uint64_t>(3ull, state.intentInterpreter->DisplayedShotStart());
 			const double cutWithStat = Vpv::IntentMotion::EaseBlackShareStep(state, 1.0, 0.90, true, 0.10);
 			Assert::AreEqual(0.90, cutWithStat, 1e-12, L"cut with measurement adopts measured share immediately");
+
+			// 6. Cut to shot 4 with a flagged but NaN measurement: the adoption branch the unguarded copy in 4. poisons.
+			// The guarded step carries the previous valid share over (finite), where the unguarded copy returns NaN.
+			state.intentInterpreter->ObserveGrid(4, grid, ctx, true);
+			(void)state.intentInterpreter->AppliedMotionScale(4);
+			Assert::AreEqual<uint64_t>(4ull, state.intentInterpreter->DisplayedShotStart());
+			Assert::IsTrue(std::isnan(unguardedAdopt(cutWithStat, nanVal, true)), L"negative control: unguarded cut adoption is NaN");
+			const double cutNanStat = Vpv::IntentMotion::EaseBlackShareStep(state, 1.0, nanVal, true, 0.10);
+			Assert::IsTrue(std::isfinite(cutNanStat), L"cut with a NaN measurement keeps blackShareApplied finite");
+			Assert::AreEqual(0.90, cutNanStat, 1e-12, L"cut with a NaN measurement carries over the previous valid share");
+			Assert::IsTrue(state.blackShareValid, L"the carried share stays valid");
 		}
 	};
 }
