@@ -644,10 +644,10 @@ inline const std::vector<ProductFlag>& ProductFlags()
         { kQualityPatternCausal, kP5MonitorTiles, FlagKind::ViewIsActual, "C9b",
           "actual input = the FrameQuality view of the P5 monitor tiles (modules/input/source_analysis/identity/FrameQuality.h); P5 stays the declared monitor snapshot" },
         // FP3: the producer reads P16 through the per-frame CPU summary (CodingEvidence::SummaryRegistry), not through the lane slot bytes.
-        { kQualityPattern, kCodingEvidence, FlagKind::ExternalView, "C9b",
+        { kQualityPattern, kCodingEvidence, FlagKind::ViewIsActual, "C9b",
           "actual input = the per-frame CPU summary of the fused P16 grids (modules/input/source_analysis/regions/CodingEvidence.h SummaryRegistry, "
           "read back by CodingEvidenceSummaryReadback.h); the declaration keeps the P16 pins so the grids exist for frames N .. N + 2" },
-        { kQualityPatternCausal, kCodingEvidence, FlagKind::ExternalView, "C9b",
+        { kQualityPatternCausal, kCodingEvidence, FlagKind::ViewIsActual, "C9b",
           "actual input = the per-frame CPU summary of the fused P16 grids (modules/input/source_analysis/regions/CodingEvidence.h SummaryRegistry, "
           "read back by CodingEvidenceSummaryReadback.h); the declaration keeps the P16 pin so the grid exists for frame N" },
         // D3: P7 reads P2 through IVectorEngine::FlowOf (pair id recorded) and declares only P4 (by design).

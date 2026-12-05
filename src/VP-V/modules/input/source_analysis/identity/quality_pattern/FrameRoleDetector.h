@@ -355,4 +355,5 @@ namespace QualityPattern
 		uint64_t lastEmittedSeq_ = 0;
 		uint64_t droppedCount_ = 0;
 		DetectorCounters counters_{};
-	};}
+	};
+}
