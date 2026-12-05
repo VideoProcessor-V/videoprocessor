@@ -448,6 +448,8 @@ HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows
 	const bool highlightTest = stats.fractionAtHigh >= thresholds.highFraction ||
 		stats.p999 >= thresholds.p999Code;
 	stats.sdrEvidence = highlightTest && stats.diffuseWhite >= diffuseMidpoint;
+	stats.diffuseNeeded = static_cast<uint16_t>(std::ceil(diffuseMidpoint));
+	stats.diffuseBlocked = highlightTest && !stats.sdrEvidence;
 	return stats;
 }
 

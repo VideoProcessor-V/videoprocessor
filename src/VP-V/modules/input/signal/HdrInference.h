@@ -103,6 +103,9 @@ struct HdrPictureObservation
 	bool cut = false;           // a shot boundary precedes this frame
 	double fractionAt880 = 0.0; // diagnostics
 	uint16_t p999 = 0;
+	uint16_t diffuseWhite = 0;   // HI-4: p95 code of the active picture
+	uint16_t diffuseNeeded = 0;  // HI-4: the diffuse white SDR evidence needs (midpoint of the SDR white and PQ 203-nit anchors)
+	bool diffuseBlocked = false; // HI-4: the highlight test passed but the diffuse-white check refused SDR evidence
 };
 
 enum class HdrInferenceEvent
@@ -219,6 +222,8 @@ struct HdrVetoFrameStats
 	double fractionAtHigh = 0.0;
 	uint16_t p999 = 0;
 	uint16_t diffuseWhite = 0;   // HI-4: p95 code of the active samples (diagnostics + second check)
+	uint16_t diffuseNeeded = 0;  // HI-4: the midpoint the diffuse white must reach for SDR evidence
+	bool diffuseBlocked = false; // HI-4: highlight test passed, diffuse-white check refused (the veto stays disarmed)
 	// Cut-detection signature over the whole frame.
 	std::array<float, GRID_COLUMNS * GRID_ROWS> grid{};
 	std::array<float, HISTOGRAM_BINS> histogram{};
