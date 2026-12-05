@@ -43,6 +43,8 @@
 namespace
 {
 	// Copies of the host's ParseDouble / ParseInteger (LibplaceboVideoRenderer.cpp), same behaviour.
+	// The host helpers sit in that file's anonymous namespace (no seam without a Bill-file edit), so every numeric
+	// read in this file goes through these copies; raw strtod/strtol are not used (they accept leading blanks).
 	bool ParseDouble(const std::string& value, double& parsed)
 	{
 		try
@@ -288,48 +290,48 @@ namespace VpvRendererSettings
 					InvalidChoice::Report(rule.section, "source_resolution", value, settings.sourceResolution);   // SR-13: visible, once
 				}
 			}
+			// A refused value is also listed under "Fallbacks engaged" (pipelineSettingsProblems), not only logged.
+			auto refuse = [&](const char* key, const std::string& refused, const char* expected) {
+				DebugLog::Log("display rule '%s': invalid %s '%s'; retaining base setting",
+					rule.name.c_str(), key, refused.c_str());
+				settings.pipelineSettingsProblems += std::string(key) + ": '" + refused + "' is not " + expected +
+					"; base setting kept; ";
+			};
 			if (config.TryGetString(rule.section, "source_resolution_auto_min_confidence", value))
 			{
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= 0.0 && v <= 1.0)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= 0.0 && v <= 1.0)
 					settings.sourceResolutionAutoMinConfidence = v;
 				else
-					DebugLog::Log("display rule '%s': invalid source_resolution_auto_min_confidence '%s'; retaining base setting",
-						rule.name.c_str(), value.c_str());
+					refuse("source_resolution_auto_min_confidence", value, "a number in 0..1");
 			}
 			// Latch review 2026-10-17: the switch timing (seconds).
 			auto readSeconds = [&](const char* key, double lo, double hi, double& out) {
 				if (!config.TryGetString(rule.section, key, value)) return;
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= lo && v <= hi)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= lo && v <= hi)
 					out = v;
 				else
-					DebugLog::Log("display rule '%s': invalid %s '%s'; retaining base setting", rule.name.c_str(), key, value.c_str());
+					refuse(key, value, ("a number in " + std::to_string(lo) + ".." + std::to_string(hi)).c_str());
 			};
 			readSeconds("source_resolution_engage_max_wait_s", 0.0, 600.0, settings.sourceResolutionEngageMaxWait);
 			readSeconds("source_resolution_crossfade_s", 0.0, 10.0, settings.sourceResolutionCrossfade);
 			readSeconds("source_resolution_release_fade_s", 0.0, 0.25, settings.sourceResolutionReleaseFade);
 			if (config.TryGetString(rule.section, "source_resolution_evidence_shots", value))
 			{
-				char* end = nullptr;
-				const long v = std::strtol(value.c_str(), &end, 10);
-				if (end != value.c_str() && *end == '\0' && v >= 1 && v <= 10)
-					settings.sourceResolutionEvidenceShots = static_cast<int>(v);
+				int v = 0;
+				if (ParseInteger(value, 1, 10, v))
+					settings.sourceResolutionEvidenceShots = v;
 				else
-					DebugLog::Log("display rule '%s': invalid source_resolution_evidence_shots '%s'; retaining base setting",
-						rule.name.c_str(), value.c_str());
+					refuse("source_resolution_evidence_shots", value, "a whole number in 1..10");
 			}
 			if (config.TryGetString(rule.section, "source_resolution_evidence_seconds", value))
 			{
-				char* end = nullptr;
-				const double v = std::strtod(value.c_str(), &end);
-				if (end != value.c_str() && *end == '\0' && v >= 2.0 && v <= 120.0)
+				double v = 0.0;
+				if (ParseDouble(value, v) && v >= 2.0 && v <= 120.0)
 					settings.sourceResolutionEvidenceSeconds = v;
 				else
-					DebugLog::Log("display rule '%s': invalid source_resolution_evidence_seconds '%s'; retaining base setting",
-						rule.name.c_str(), value.c_str());
+					refuse("source_resolution_evidence_seconds", value, "a number in 2..120");
 			}
 		}
 		readChoice("downscale_light", settings.downscaleLight, { "linear", "gamma" });

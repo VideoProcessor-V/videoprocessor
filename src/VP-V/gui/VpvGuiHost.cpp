@@ -27,6 +27,7 @@
 #include <ConfigurationLiveApply.h>
 #include <ConfigurationRpcProtocol.h>
 #include <DebugLog.h>
+#include <VP-V/gui/VpvRpcSidecarPolicy.h>
 #include <QueueConfiguration.h>
 
 #include <atomic>
@@ -1267,9 +1268,22 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 			: ConfigurationRpcServer::Port;
 		const uint16_t sidecarPort = VpvSidecarRpc::SidecarPortFor(billPort);
 		std::string rpcError;
-		if (state->sidecarRpcServer.Start(hwnd, VpvGui::kWmSidecarRpcRequest, sidecarPort, rpcError))
+		// [vpv] rpc_sidecar_allow_lan (default off), read as the start-up configuration has it; an unreadable
+		// value keeps the loopback-only default and says so.
+		bool allowLan = VpvSidecarRpc::kAllowLanDefault;
+		std::string allowLanRaw;
+		if (startupConfigLoaded &&
+			startupConfig.TryGetString(VpvSidecarRpc::kAllowLanSection, VpvSidecarRpc::kAllowLanKey, allowLanRaw) &&
+			!startupConfig.TryGetBool(VpvSidecarRpc::kAllowLanSection, VpvSidecarRpc::kAllowLanKey, allowLan))
 		{
-			DebugLog::Log("VP-V sidecar RPC listening on private IPv4 peers, TCP port %u",
+			allowLan = VpvSidecarRpc::kAllowLanDefault;
+			DebugLog::Log("VP-V sidecar RPC: unsupported value for vpv.rpc_sidecar_allow_lan: %s; this PC only",
+				allowLanRaw.c_str());
+		}
+		if (state->sidecarRpcServer.Start(hwnd, VpvGui::kWmSidecarRpcRequest, sidecarPort, rpcError, allowLan))
+		{
+			DebugLog::Log("VP-V sidecar RPC listening on %s, TCP port %u",
+				allowLan ? "private IPv4 peers (rpc_sidecar_allow_lan on)" : "this PC only (loopback)",
 				static_cast<unsigned>(state->sidecarRpcServer.BoundTcpPort()));
 		}
 		else
