@@ -21,6 +21,7 @@
 
 #include <VP-V/modules/input/source_analysis/face/FaceMask.h>
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternRecord.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h>
@@ -109,8 +110,7 @@ namespace TdV2
 
 	// ---- P16: the shared coding-evidence summary as TD's coding-grid source ----
 	// The summary is per FRAME (ReduceGpuBlocks of the fused P16 grids), so the grid carries no cells: the frame values are filled with the
-	// same law the P15 producer uses (identity/quality_pattern/QualityPatternProducer.h: step = blockiness - 1 on all three, score
-	// = clamp01(1 / max(blockiness, 1)), period = dominantPeriod on both axes, copy fraction 1 / 0 by the whole-frame hash), and the per-cell
+	// same law the P15 producer uses (it IS that function: QualityPatternProducer::BuildEvidence), and the per-cell
 	// quantization step TD would use is NOT supplied (StepPriorDefault engaged, visibly).
 	class SharedCodingGridSource : public ICodingGridSource
 	{
@@ -139,19 +139,19 @@ namespace TdV2
 					standIns->Engage(StandInKind::P16BlockGrid, "P16 summary absent or late (no pixels for the CPU stand-in)");
 				return CodingGridSummary();
 			}
-			const VpUnit::CodingEvidence::GpuFrameSummary& s = cur_.summary;
+			// ONE evidence law: the P15 producer's BuildEvidence (non-finite guards, truncating period, whole-frame copy test), not a copy.
+			const uint32_t h1 = havePrev1_ ? prev1_.summary.frameHash32 : 0u;
+			const uint32_t h2 = havePrev2_ ? prev2_.summary.frameHash32 : 0u;
+			const FrameRoleEvidence ev = QualityPattern::QualityPatternProducer::BuildEvidence(cur_.seq, cur_.summary, cur_.sourceBits, h1, h2);
 			CodingGridSummary out;
-			const double blockiness = (std::max)(s.blockiness, 1.0);
-			const double step = blockiness - 1.0;
-			out.stepMean = step;
-			out.stepP90 = step;
-			out.stepMax = step;
-			out.pictureScore = (std::min)(1.0, 1.0 / blockiness);
-			const uint16_t period = s.dominantPeriod > 0.0 ? uint16_t(s.dominantPeriod + 0.5) : uint16_t(0);
-			out.detectedPeriodX = period;
-			out.detectedPeriodY = period;
-			out.exactCopyFracPrev1 = havePrev1_ && VpUnit::CodingEvidence::GpuFrameSummary::ExactCopyOf(s.frameHash32, prev1_.summary.frameHash32) ? 1.0 : 0.0;
-			out.exactCopyFracPrev2 = havePrev2_ && VpUnit::CodingEvidence::GpuFrameSummary::ExactCopyOf(s.frameHash32, prev2_.summary.frameHash32) ? 1.0 : 0.0;
+			out.stepMean = ev.stepMean;
+			out.stepP90 = ev.stepP90;
+			out.stepMax = ev.stepMax;
+			out.pictureScore = ev.qualityScore;
+			out.detectedPeriodX = ev.periodX;
+			out.detectedPeriodY = ev.periodY;
+			out.exactCopyFracPrev1 = ev.exactCopyFracPrev1;
+			out.exactCopyFracPrev2 = ev.exactCopyFracPrev2;
 			out.valid = true;
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::StepPriorDefault, "P16 frame summary carries no per-cell quantization step");
@@ -181,6 +181,8 @@ namespace TdV2
 		if (view.data == nullptr)
 		{
 			r.note = faceDetectOn ? "face mask: absent (face_detect on, product not produced)" : "face mask: off (face_detect off)";
+			if (faceDetectOn && standIns != nullptr)
+				standIns->Engage(StandInKind::FaceMaskAbsent, "face_detect on, face.mask not produced for this frame");
 			return r;
 		}
 		if (!view.Valid() || !td.Valid())

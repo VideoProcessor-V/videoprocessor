@@ -69,6 +69,7 @@ namespace TdV2
 		RealTimeLmOnlyActive,
 		FastObjectMaskActive,
 		AnchorHomographyChainAbsent,
+		FaceMaskAbsent,   // FP4: face_detect is on but the shared face.mask is not produced for the frame (no face protection)
 		Count
 	};
 
@@ -180,7 +181,9 @@ namespace TdV2
 			{ StandInKind::FastObjectMaskActive, "td.mask.fast_object",
 			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" },
 			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_homography_absent",
-			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" }
+			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" },
+			{ StandInKind::FaceMaskAbsent, "td.standin.face_mask_absent",
+			  "face mask: absent (face_detect on, no face protection)", "kFaceMask (id 37) produced for the frame" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))
