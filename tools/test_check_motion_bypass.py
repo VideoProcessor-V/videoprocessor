@@ -153,6 +153,29 @@ class CheckMotionBypassTest(unittest.TestCase):
         rc, out = _run(self.root)
         self.assertEqual(rc, 0, out)
 
+    def test_the_producer_keeps_one_nvof_construction_site_with_its_camera_sub_session(self):
+        # P-NVOF-SPLIT bypass spec (owner decision 2026-12-05): the camera stream is a SUB-SESSION of the one motion source, created
+        # through the producer's ONE engine factory. The ceiling stays 1, pinned literally here (the generic ceiling case above
+        # follows whatever max_hits says, so a raised ceiling would pass it).
+        rel = "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp"
+        entry = [e for e in cmb.MOTION_NVOF_ALLOW if e["file"] == rel]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["max_hits"], 1, "the producer's NVOF construction ceiling stays 1")
+        self.assertIn("camera sub-session", entry[0]["reason"])
+        factory = ("std::unique_ptr<NvOpticalFlow::Engine> Producer::MakeEngine()\n"
+                   "{\n    return std::make_unique<NvOpticalFlow::Engine>();\n}\n")
+        # Red: the factory plus a SECOND construction site (the P-NVOF-SPLIT camera engine made directly) fails over the ceiling.
+        with tempfile.TemporaryDirectory() as td:
+            _w(td, rel, factory + "void Producer::OpenCamera()\n{\n    cameraEngine = std::make_unique<NvOpticalFlow::Engine>();\n}\n")
+            rc, out = _run(td)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("over the allowed ceiling", out)
+        # Negative control: both sessions through the one factory (the route the spec asks for) pass.
+        with tempfile.TemporaryDirectory() as td:
+            _w(td, rel, factory + "void Producer::Open()\n{\n    engine = MakeEngine();\n    cameraEngine = MakeEngine();\n}\n")
+            rc, out = _run(td)
+            self.assertEqual(rc, 0, out)
+
     def test_allow_list_entries_are_documented_and_the_not_motion_rows_never_hit(self):
         self.assertEqual(len(cmb.ALLOW), 2)
         self.assertEqual(len(cmb.MOTION_NVOF_ALLOW), 4)

@@ -755,6 +755,34 @@ namespace VectorEngineHookTest
 			engine.BindMatcher(nullptr);
 		}
 
+		// P-NVOF-SPLIT (owner decision 2026-12-05; reviewer R7 M2): the real engine's CameraSeedFieldOf answers NO seed whenever there
+		// is no producer or the producer's camera fit is not consuming, even while the shared seed (SeedFieldOf) answers: the camera
+		// fit never reads the shared, hinted stream (only the IVectorEngine interface default, for fakes, forwards).
+		// Fails if the engine forwards to SeedFieldOf (the round-2 design): CameraSeedFieldOf(6) would answer the shared seed here.
+		// Negative control (premise): SeedFieldOf answers true in each state, so the false answers are the camera rule, not an empty rig.
+		TEST_METHOD(TheCameraSeedIsAbsentWithoutACameraConsumingProducer)
+		{
+			VectorEngine engine;
+			Rig rig;
+			rig.view.from = 5;
+			engine.BindMatcher(&rig.view);
+			FakeMatcher matcher;
+			RunOne(engine, matcher, true, true, 5, 6);
+			SeedField shared, camera;
+			Assert::IsTrue(engine.SeedFieldOf(6, shared), L"premise: the shared seed answers");
+			Assert::IsFalse(engine.CameraSeedFieldOf(6, camera), L"no producer: no camera seed");
+			Assert::IsTrue(camera.fwd == nullptr && camera.bwd == nullptr, L"and never the shared seed's textures");
+			auto producer = std::make_shared<MotionAhead::Producer>();   // not started: a plan without the camera consuming
+			producer->SetCameraConsumes(false);
+			engine.PublishProducer(producer);
+			Assert::IsTrue(engine.SeedFieldOf(6, shared), L"premise: the shared seed still answers");
+			camera = SeedField();
+			Assert::IsFalse(engine.CameraSeedFieldOf(6, camera), L"a producer whose camera fit is not consuming: no camera seed");
+			Assert::IsTrue(camera.fwd == nullptr && camera.bwd == nullptr, L"never the shared seed's textures");
+			engine.PublishProducer(nullptr);
+			engine.BindMatcher(nullptr);
+		}
+
 		TEST_METHOD(TheSeedFollowsFieldOfsPairEpochAndLifetimeRules)
 		{
 			VectorEngine engine;
