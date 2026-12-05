@@ -2217,6 +2217,7 @@ namespace SoakCommon
 		bool open = false;
 		bool everOpened = false;
 		bool broken = false;
+		bool wentBackwards = false;   // readable but inconsistent: never acceptable, whatever the leg expects
 		ShaderCompileSample base;
 		long long render = 0;
 		long long ambiguous = 0;
@@ -2254,6 +2255,7 @@ namespace SoakCommon
 			}
 			if (sample.render < base.render || sample.ambiguous < base.ambiguous)
 			{
+				wentBackwards = true;
 				Fail("compile counter went backwards at " + where);
 				return;
 			}
@@ -2270,6 +2272,37 @@ namespace SoakCommon
 			}
 		}
 	};
+
+	// What one leg's counter window adds to postWarmupShaderCompiles.
+	//  - expectCounter (VP-V legs): an unmeasurable window fails closed (1); otherwise render compiles, plus
+	//    ambiguous ones unless the leg expects worker warm-ups.
+	//  - !expectCounter (Original-pathway legs): an unreadable counter is the expected "inactive" state (0); a
+	//    readable one must show no growth (any growth is charged); a counter that went backwards always fails.
+	inline long long ChargeShaderCompileWindow(const ShaderCompileWindow& window, bool expectCounter, bool expectWorkerWarmups,
+		std::string& why)
+	{
+		why.clear();
+		if (expectCounter)
+		{
+			if (window.broken)
+			{
+				why = "shader-compile counter unmeasurable on a leg that expects it (fail closed)";
+				return 1;
+			}
+			return window.render + (expectWorkerWarmups ? 0 : window.ambiguous);
+		}
+		if (window.wentBackwards)
+		{
+			why = "shader-compile counter went backwards on a leg that expects it inactive";
+			return 1;
+		}
+		if (window.broken)
+			return 0;
+		const long long growth = window.render + window.ambiguous;
+		if (growth > 0)
+			why = "shader-compile counter active (growth) on a leg that expects it inactive";
+		return growth;
+	}
 
 	struct SoakLegOptions
 	{
@@ -2304,6 +2337,10 @@ namespace SoakCommon
 		// soak-shader: true only for a leg that EXPECTS preparation-worker warm-ups after the warm-up mark;
 		// then compiles in frame windows that overlap a worker job are reported but not charged.
 		bool expectWorkerWarmups = false;
+		// soak-shader: the VP-V render-thread compile counter must be readable and is charged (true, the
+		// default). False ONLY for Original-pathway legs: the counter is expected inactive there and is checked
+		// as a positive control (no growth); the log scan still applies.
+		bool expectShaderCounter = true;
 		std::string customDllPath;
 		HWND reuseHwnd = nullptr;
 		bool keepHwndOnClose = false;
@@ -2833,10 +2870,20 @@ namespace SoakCommon
 			res.postWarmupRenderCompiles = compileWindow.broken ? -1 : compileWindow.render;
 			res.postWarmupAmbiguousCompiles = compileWindow.broken ? -1 : compileWindow.ambiguous;
 			res.shaderCompileDetail = compileWindow.detail;
-			long long charged = compileWindow.broken ? 1 : compileWindow.render;
-			if (!compileWindow.broken && !opt.expectWorkerWarmups)
-				charged += compileWindow.ambiguous;
+			std::string why;
+			const long long charged = ChargeShaderCompileWindow(compileWindow, opt.expectShaderCounter, opt.expectWorkerWarmups, why);
+			if (!why.empty())
+				res.shaderCompileDetail += (res.shaderCompileDetail.empty() ? "" : "; ") + why;
 			res.postWarmupShaderCompiles += static_cast<int>((std::min)(charged, 1000000LL));
+			if (!opt.expectShaderCounter && !compileWindow.broken)
+			{
+				// Positive control for a leg that expects the counter inactive (the Original pathway): a readable
+				// counter must report no growth at all after the warm-up mark.
+				Assert::AreEqual(0LL, compileWindow.render,
+					WideOf(opt.name + ": shader-compile counter reported render compiles on a leg that expects it inactive").c_str());
+				Assert::AreEqual(0LL, compileWindow.ambiguous,
+					WideOf(opt.name + ": shader-compile counter reported ambiguous compiles on a leg that expects it inactive").c_str());
+			}
 		}
 		return res;
 	}
