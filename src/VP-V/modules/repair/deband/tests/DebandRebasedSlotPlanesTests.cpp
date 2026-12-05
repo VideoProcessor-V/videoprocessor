@@ -17,6 +17,8 @@
 //   R-D4  no slot-plane product (its owner not registered): the re-based plane is returned unchanged, the debander says why, the row
 //         deband.grain_products_missing is engaged with that reason; with the product registered the next frame is served: released
 //         and debanded (negative control of the bit-exact check).
+//   D-2   (R9) A's published planes decline once a later entrance run re-uses their slot (fresh read and an earlier spot); A
+//         before the re-use, B and another slot's set are served with their own pixels.
 //   R-D6  an uncropped stage-0 YCbCr frame (lane off) is bit-identical with and without the D producers registered (after the module
 //         ran an RGB frame), asks the stage-0 P10 key, and never acquires the slot planes.
 // RED at the job A tip (claude/cfd-deb-blue): the re-based slot planes PAUSE (the production P10 owner serves only the P13 planes:
@@ -588,6 +590,97 @@ namespace VideoProcessorTest
 			onJ.Release(w.gpu);
 			pl_tex_destroy(w.gpu, &chroma);
 			pl_tex_destroy(w.gpu, &rgbTex);
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(RebasedPlanesOfAFrameDeclineOnceALaterEntranceRunReusesTheirSlot)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RebasedPlanesOfAFrameDeclineOnceALaterEntranceRunReusesTheirSlot)
+		{
+			// D-2 (R9 MEDIUM, blue df3313b8e). The real entrance segment re-bases A into slot 0 and publishes it; a later entrance run in
+			// the same render frame (B) re-bases into the same slot, overwriting the textures A's published set points at. After it:
+			//   - a fresh read of kRebasedPlanes(A) DECLINES with "rebased planes: the slot was re-used by a later entrance run" (never B's
+			//     pixels, never freed ones);
+			//   - a grain owner that reaches A's planes through a spot acquired EARLIER in the render frame declines too (AcquireSourceSet:
+			//     "no re-based plane for the frame (rebased planes: the slot was re-used by a later entrance run)").
+			// Negative controls: A read before B's run is served with A's re-based pixels; B (the slot's current run) is served with B's;
+			// a set published from another slot (1) is unaffected by the slot-0 re-use.
+			const std::string kStale = "rebased planes: the slot was re-used by a later entrance run";
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			Side& s = w.AddSide();
+			ServeOwners(s, true);
+			RebaseRig rig(s);
+			// Readers on the same host with their own memos (no spot of the segment's memo is reused): one before B's run, one after.
+			Side& before = w.AddSide();
+			Side& after = w.AddSide();
+			for (Side* probe : { &before, &after })
+			{
+				probe->memo->SetHost(&s.hostTag);
+				probe->Register(SlotPlanesId(), VpSkeleton::SkeletonMemo::OwnerUnitOf(SlotPlanesId()), SlotPlanesOwnerFill());
+			}
+			pl_tex lumaA = w.Upload(ToRaw(NativeLuma(951u, false, false)), kNW, kNH);
+			pl_tex lumaB = w.Upload(ToRaw(NativeLuma(952u, false, false)), kNW, kNH);
+			pl_tex lumaC = w.Upload(ToRaw(NativeLuma(953u, false, false)), kNW, kNH);
+			const pl_frame nativeA = NativeFrame(lumaA, nullptr, false);
+			const pl_frame nativeB = NativeFrame(lumaB, nullptr, false);
+			const pl_frame nativeC = NativeFrame(lumaC, nullptr, false);
+			RebasedRef refA, refB, refC;
+			MakeRebasedRef(w, nativeA, refA);
+			MakeRebasedRef(w, nativeB, refB);
+			MakeRebasedRef(w, nativeC, refC);
+			Assert::IsTrue(ChangesIn(refA.luma, refB.luma, kW, 0, kW, 0, kH) > 0, L"setup: A and B re-base to different pixels");
+			const VK planeKey = VpRebase::OwnerFills::RebasedPlaneKey(1, kW, kH);
+
+			SourceRebase::Module rebase;
+			VpDebander::Module debander;
+			RecordingHost host(w.gpu, w.dispatch);
+			EntranceSegment::Segment segment(host, rig.Bind(rebase, debander));
+			segment.BindHost(&s.hostTag);
+			rig.BeginFrame(kSeqR1, nativeA);
+			RunSegment(segment, nativeA, kSeqR1);
+
+			// Negative control: A before the re-use is served, and it is A's re-based picture.
+			const VpSkeleton::AcquireResult aBefore = before.Get(SlotPlanesId(), kSeqR1, planeKey);
+			Assert::IsTrue(aBefore.Ok(), ExtendedRangeGpuProbe::ToWide("A before B's run: " + before.memo->LastCause(SlotPlanesId())).c_str());
+			Assert::AreEqual(0, ChangesIn(ChannelCodes(w, TexOf(aBefore), 0), refA.luma, kW, 0, kW, 0, kH), L"A before: A's re-based pixels");
+
+			// A set of another slot (1), published as the segment publishes A's own planes from slot 1.
+			const uint64_t kSeqC = kSeqR3;
+			VpRebase::OwnerFills::NoteRebaseApply(&s.hostTag, 1);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&s.hostTag, kSeqC, refC.frame, 1, 0u);
+
+			// The later entrance run: B through the same segment, slot 0 re-based again.
+			rig.BeginFrame(kSeqR2, nativeB);
+			RunSegment(segment, nativeB, kSeqR2);
+
+			const VpSkeleton::AcquireResult aAfter = after.Get(SlotPlanesId(), kSeqR1, planeKey);
+			const std::string aCause = after.memo->LastCause(SlotPlanesId());
+			Logger::WriteMessage(("CF-D D-2 A after B: " + aCause).c_str());
+			Assert::IsFalse(aAfter.Ok(), L"A after B's run in the same slot: declined (its textures now hold B)");
+			Assert::IsTrue(aCause.find(kStale) != std::string::npos, ExtendedRangeGpuProbe::ToWide("the decline says why: " + aCause).c_str());
+
+			// A grain owner reaching A's planes through the segment memo's EARLIER spot (a new P10 key of A at the re-based stage).
+			const VpSkeleton::AcquireResult p10A = s.Get(VpSkeleton::kP10GrainSplit, kSeqR1,
+				G::VariantFor(kW, kH, 2.0, 10, G::ActiveRect{}, VpRebase::OwnerFills::RebasedStage()));
+			const std::string p10Cause = s.memo->LastCause(VpSkeleton::kP10GrainSplit);
+			Logger::WriteMessage(("CF-D D-2 P10 of A via the earlier spot: " + p10Cause).c_str());
+			Assert::IsFalse(p10A.Ok(), L"a grain owner never computes from A's re-used slot");
+			Assert::IsTrue(p10Cause.find(kStale) != std::string::npos, ExtendedRangeGpuProbe::ToWide("the owner says why: " + p10Cause).c_str());
+
+			// Controls: B (the slot's current run) is served with B's pixels; slot 1's set is unaffected by the slot-0 re-use.
+			const VpSkeleton::AcquireResult bAfter = after.Get(SlotPlanesId(), kSeqR2, planeKey);
+			Assert::IsTrue(bAfter.Ok(), ExtendedRangeGpuProbe::ToWide("B is served: " + after.memo->LastCause(SlotPlanesId())).c_str());
+			Assert::AreEqual(0, ChangesIn(ChannelCodes(w, TexOf(bAfter), 0), refB.luma, kW, 0, kW, 0, kH), L"B: B's re-based pixels");
+			const VpSkeleton::AcquireResult cAfter = after.Get(SlotPlanesId(), kSeqC, planeKey);
+			Assert::IsTrue(cAfter.Ok(), ExtendedRangeGpuProbe::ToWide("slot 1 unaffected: " + after.memo->LastCause(SlotPlanesId())).c_str());
+			Assert::AreEqual(0, ChangesIn(ChannelCodes(w, TexOf(cAfter), 0), refC.luma, kW, 0, kW, 0, kH), L"slot 1: C's pixels");
+			segment.ReleaseDevice(w.gpu);
+			debander.Release(w.gpu);
+			rebase.Release(w.gpu);
+			for (RebasedRef* r : { &refA, &refB, &refC })
+				r->mod.Release(w.gpu);
+			for (pl_tex* t : { &lumaA, &lumaB, &lumaC })
+				pl_tex_destroy(w.gpu, t);
 		}
 	};
 }

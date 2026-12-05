@@ -16,6 +16,8 @@
 //   R-D5  the P11 tensor of an RGB frame follows the frame's primaries: on a chroma edge that is luma-neutral in BT.709 the BT.2020
 //         frame's tensor is large and the BT.709 frame's tiny (bounds derived from a neutral edge's tensor, which calibrates the
 //         kernel, and a 1-code quantisation of Y'); negative control: on a neutral edge both are the same.
+//   D-3   (R9) an untagged RGB frame shows its BT.709 luma weights and the untagged note on the visible VP deband Ctrl+I line
+//         (RendererHost::PublishCustomShaderStatus); a tagged frame shows no untagged text, a YCbCr frame no RGB note.
 // RED at the job A tip (claude/cfd-deb-blue): RGB planes PAUSE (returned unchanged: no main pass, no change, "RGB plane (P10/P10c/P11
 // serve YCbCr planes)"), and the P11 owners decline RGB ("not a 16-bit limited-range YCbCr plane"). RED at 953515e85: the private
 // passes run on RGB (census) and P11 declines RGB.
@@ -27,6 +29,7 @@
 #include <VP-V/tests/support/DebandRgbRebasedRig.h>
 #include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/P12CropFill.h>
+#include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
 #include <libplacebo/colorspace.h>
 
 #include <algorithm>
@@ -34,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -115,6 +119,38 @@ namespace VideoProcessorTest
 			for (size_t i = 0; i < v.size(); i += 4)
 				sum += v[i];
 			return sum;
+		}
+
+		// The VP deband Ctrl+I line the renderer publishes for `deb` (RendererHost::PublishCustomShaderStatus, the production composer;
+		// Original pathway off, every other stage idle): the description that starts with the debander's logged line.
+		std::string DebandStatusLine(const VpDebander::Module& deb)
+		{
+			CustomHookChain::Loader noShaders;
+			noShaders.read = [](const std::string&, std::string&, std::string& reason) {
+				reason = "not found (test)";
+				return false;
+			};
+			noShaders.parse = [](const std::string&) -> const pl_hook* { return nullptr; };
+			noShaders.destroy = [](const pl_hook*& hook) { hook = nullptr; };
+			CustomHookChain::Chain hooks(noShaders);
+			VpvRenderer::Fields settings;
+			settings.debandVp = "vp";
+			AdaptiveDownscale::Module adaptive;
+			AdaptiveDownscaleStage::Stage stage(adaptive);
+			SourceResolutionMonitor::Monitor monitor;
+			FeatureTextureIdle::Releaser debIdle, pulseIdle, restoreIdle;
+			const std::string debandLogged = "VP deband: cf-d red d3";
+			const std::string empty;
+			std::mutex statusMutex;
+			std::vector<std::string> lines;
+			Vpv::RendererHost::CustomShaderStatusHost h{ hooks, false, settings, adaptive, false, 1.0, stage, monitor, debandLogged, deb,
+				debIdle, false, empty, pulseIdle, false, empty, restoreIdle, empty, statusMutex, lines, false, nullptr };
+			Vpv::RendererHost::PublishCustomShaderStatus(h);
+			for (const std::string& l : lines)
+				if (l.compare(0, debandLogged.size(), debandLogged) == 0)
+					return l;
+			Assert::Fail(L"the VP deband line is published");
+			return std::string();
 		}
 	}
 
@@ -332,6 +368,55 @@ namespace VideoProcessorTest
 				ExtendedRangeGpuProbe::ToWide("BT.2020 frame: Y' from BT.2020 coefficients (the same edge has a luma step): " + line).c_str());
 			pl_tex_destroy(w.gpu, &chroma);
 			pl_tex_destroy(w.gpu, &neutral);
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(UntaggedRgbFrameShowsItsLumaWeightsOnTheVpDebandLine)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(UntaggedRgbFrameShowsItsLumaWeightsOnTheVpDebandLine)
+		{
+			// D-3 (R9 LOW, blue df3313b8e). An RGB frame with untagged primaries is measured on BT.709 weights; the reason reaches the
+			// visible VP deband Ctrl+I line ("; RGB picture measured on its luma-equivalent Y' ... untagged"). Negative controls: a tagged
+			// (BT.709) RGB frame shows the RGB note without the untagged text; a YCbCr frame shows no RGB note.
+			const char* const kUntagged = "the frame's primaries are untagged";
+			const char* const kRgbNote = "; RGB picture measured on its luma-equivalent";
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
+			Side& s = w.AddSide();
+			ServeOwners(s);
+			const RgbPic pic = MakeRgbPic(814u, false, LayoutFor(0, false));
+			pl_tex tex = UploadRgb(w, pic);
+			pl_color_space untaggedColor = pl_color_space_bt709;
+			untaggedColor.primaries = PL_COLOR_PRIM_UNKNOWN;
+			const pl_frame untagged = RgbFrame(tex, untaggedColor);
+			const pl_frame tagged = RgbFrame(tex, pl_color_space_bt709);
+			const FrameTex& yuv = w.Frame(kSeqD3, Bars::Flat);
+			OfferRgb(s, kSeqD1, untagged);
+			OfferRgb(s, kSeqD2, tagged);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&s.hostTag, kSeqD3, 0, LumaFrame(yuv.luma)), L"P13 offer of the YCbCr frame");
+
+			VpDebander::Module deb;
+			DebandD(w, deb, untagged, DebandParamsD(s.memo.get(), kSeqD1));
+			Assert::IsTrue(deb.LastGrainGuardFallback().empty(), ExtendedRangeGpuProbe::ToWide("untagged RGB served: " + ReasonsOf(deb)).c_str());
+			const std::string untaggedLine = DebandStatusLine(deb);
+			Logger::WriteMessage(("CF-D D-3 untagged: " + untaggedLine).c_str());
+			Assert::IsTrue(untaggedLine.find(kRgbNote) != std::string::npos && untaggedLine.find(kUntagged) != std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("the untagged note is on the VP deband line: " + untaggedLine).c_str());
+
+			DebandD(w, deb, tagged, DebandParamsD(s.memo.get(), kSeqD2));
+			const std::string taggedLine = DebandStatusLine(deb);
+			Logger::WriteMessage(("CF-D D-3 tagged: " + taggedLine).c_str());
+			Assert::IsTrue(taggedLine.find(kRgbNote) != std::string::npos, ExtendedRangeGpuProbe::ToWide("control: a tagged RGB frame "
+				"still says which weights: " + taggedLine).c_str());
+			Assert::IsTrue(taggedLine.find(kUntagged) == std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("negative control: a tagged frame shows no untagged text: " + taggedLine).c_str());
+
+			DebandD(w, deb, LumaFrame(yuv.luma), DebandParamsD(s.memo.get(), kSeqD3));
+			const std::string yuvLine = DebandStatusLine(deb);
+			Assert::IsTrue(yuvLine.find("RGB picture") == std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("negative control: a YCbCr frame shows no RGB note: " + yuvLine).c_str());
+			deb.Release(w.gpu);
+			pl_tex_destroy(w.gpu, &tex);
 		}
 	};
 }
