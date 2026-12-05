@@ -299,6 +299,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.shaderCacheEnabled = &h.shaderCacheEnabled;
 	b.nlsPreparationNoCompute = &h.nlsPreparationNoCompute;
 	b.nlsPreparationRevision = &h.nlsPreparationRevision;
+	b.nlsShaderSource = &h.nlsShaderSource;
 	b.pictureProcessingEpoch = &h.pictureProcessingEpoch;
 	b.renderParams = &h.renderParams;
 	b.debandParams = &h.debandParams;

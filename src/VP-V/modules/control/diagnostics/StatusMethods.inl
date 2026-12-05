@@ -202,7 +202,7 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 	const ImplState* counted = FindImpl();
 	if (counted && module && command && std::string(module) == "shader_compile" && std::string(command) == "stats")
 	{
-		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Get()).c_str());
+		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Snapshot()).c_str());
 		return true;
 	}
 	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);

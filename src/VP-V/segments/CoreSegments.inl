@@ -985,6 +985,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 static_cast<int>(target.repr.levels));
         h.outputEncodingRepairLogged = true;
     }
+    h.NoteLiveHooks(h.frameHooks, submittedNls);   // fix soak-shader: the chain's real order, for the motion warm-up's key
     if (&frameParams != &h.renderParams)
         frameParams = h.renderParams;
     h.passTimerHook.Install(frameParams);

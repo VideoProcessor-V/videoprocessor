@@ -121,7 +121,6 @@
     "src/VP-V/modules/motion/estimation/MotionWarmup.h",
     "src/VP-V/modules/motion/estimation/MotionWarmupJob.h",
     "src/VP-V/modules/motion/estimation/MotionWarmupHost.inl",
-    "src/VP-V/modules/motion/estimation/ShaderCompileCounter.h",
     "src/VP-V/modules/motion/estimation/ShaderCompileStats.h",
     "src/VP-V/modules/motion/estimation/VectorEngineEstimate.inl",
     "src/VP-V/modules/motion/estimation/VectorEngineExtension.h",

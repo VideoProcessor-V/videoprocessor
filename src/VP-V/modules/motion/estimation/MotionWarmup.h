@@ -41,40 +41,34 @@ namespace VpMotionWarmup
 	}
 
 	// ---- the contract -------------------------------------------------------------------------------------------
+	enum class LumaPath { Yuv, RgbLuma, NativeRgb };
+
+	// A plane's description (the job builds worker-owned textures of it); not part of the key beyond format and match size.
 	struct PlaneDesc
 	{
 		std::string format;   // the libplacebo format name ("" = no plane)
 		int w = 0, h = 0;
 	};
 
-	// The hooks the 6d render variant brings in, in the order they run in the frame's list.
-	struct HookSet
-	{
-		bool cacheHook = false;        // DejudderRendered::Cache (PRE_OUTPUT, texture input)
-		bool encodingRepair = false;   // OutputEncodingRepair::Hook (OUTPUT)
-		bool occlusionMask = false;    // OcclusionMaskHook (6c)
-		bool nls = false;              // an NLS mapping is part of the render
-	};
-
+	// The motion contract: everything that decides the shader text of the matcher / interpolator / 6d render variant.
 	struct Contract
 	{
-		unsigned long long revision = 0;   // device / settings generation
-		int lumaPath = 0;                  // 0 YUV planes, 1 RGB luma from the unpack, 2 native RGB
-		PlaneDesc luma, chroma;
-		int chromaShiftX = 1, chromaShiftY = 1;
-		bool fullRange = false;
-		Dejudder::Settings matcher;        // the shader text depends on every field but sourceHz / referenceRateHz (floats are baked)
-		bool warpRendered = false;         // the extras warp A's rendered picture (6d); else the source warp
+		LumaPath path = LumaPath::Yuv;
+		std::vector<std::string> planeFormats;   // luma, then chroma ("" or absent: none)
+		double chromaShiftX = 1.0, chromaShiftY = 1.0;
+		int matchWidth = 0, matchHeight = 0;     // the matcher's input size (the luma plane)
+		bool warp = false;                       // the extras warp A's rendered picture (6d); else the source warp
+		bool occlusionMask = false;
+		bool nlsMapping = false;
+		std::string targetFormat;                // the render target's first plane format
+		std::vector<std::string> hooks;          // the frame's hooks in the LIVE chain's order (OutputHookOrder.h)
+		unsigned long long revision = 0;         // device / settings generation
+		// Extra fields (not in the per-axis contract): the matcher settings that are baked into shader text (MatcherSignature),
+		// the interpolator on / its grain, and a signature of the render frames' colour contract.
+		unsigned long long matcherSignature = 0;
 		bool interpolator = false;
-		int grain = 0;                     // InterpolationPolicy::Grain
-		HookSet hooks;
-		bool hasRender = false;            // the render contract below is known (it is, once a frame reached the entrance)
-		PlaneDesc target;                  // the frame's target plane 0
-		int targetPlanes = 0;
-		int reprSys = 0, reprLevels = 0, reprAlpha = 0, bitDepth = 0, colorDepth = 0;
-		int primaries = 0, transfer = 0;
-		int sourcePlanes = 0;
-		PlaneDesc source;                  // the render image's plane 0
+		int grain = 0;
+		unsigned long long renderSignature = 0;
 	};
 
 	namespace detail
@@ -106,16 +100,9 @@ namespace VpMotionWarmup
 			}
 		};
 
-		template <class Sink>
-		inline void Plane(const PlaneDesc& p, Sink& sink)
-		{
-			sink.Text(p.format.c_str());
-			sink.Int(p.w);
-			sink.Int(p.h);
-		}
-
 		// Every matcher setting that is baked into shader text (WarpHeader), as the matcher is built from it. The measured
-		// rates (sourceHz, referenceRateHz) move with the clock and are NOT part of the key.
+		// rates (sourceHz, referenceRateHz) are NOT part of it: rate-derived values reach the shaders as uniforms (fade_lo/hi,
+		// rate, hysteresis); the one structural use, `holdHysteresis > 1`, is decided from the raw setting here.
 		template <class Sink>
 		inline void MatcherSettings(const Dejudder::Settings& m, Sink& sink)
 		{
@@ -136,37 +123,40 @@ namespace VpMotionWarmup
 		}
 	}
 
-	// The contract visited into a sink (readable text or a hash): false when it cannot be keyed (no luma plane).
+	// The matcher settings that decide shader text, as one 64-bit signature (the Contract's matcherSignature).
+	inline unsigned long long MatcherSignature(const Dejudder::Settings& settings)
+	{
+		detail::HashSink sink;
+		detail::MatcherSettings(settings, sink);
+		return sink.hash;
+	}
+
+	// The contract visited into a sink (readable text or a hash): false when it cannot be keyed (no luma plane / match size).
 	template <class Sink>
 	inline bool VisitContract(const Contract& c, Sink& sink)
 	{
 		sink.Text("motion");
 		sink.Int(static_cast<long long>(c.revision));
-		sink.Int(c.lumaPath);
-		detail::Plane(c.luma, sink);
-		detail::Plane(c.chroma, sink);
-		sink.Int(c.chromaShiftX);
-		sink.Int(c.chromaShiftY);
-		sink.Int(c.fullRange ? 1 : 0);
-		detail::MatcherSettings(c.matcher, sink);
-		sink.Int(c.warpRendered ? 1 : 0);
+		sink.Int(static_cast<long long>(c.path));
+		sink.Int(static_cast<long long>(c.planeFormats.size()));
+		for (const std::string& format : c.planeFormats)
+			sink.Text(format.c_str());
+		sink.Real(c.chromaShiftX);
+		sink.Real(c.chromaShiftY);
+		sink.Int(c.matchWidth);
+		sink.Int(c.matchHeight);
+		sink.Int(c.warp ? 1 : 0);
+		sink.Int(c.occlusionMask ? 1 : 0);
+		sink.Int(c.nlsMapping ? 1 : 0);
+		sink.Text(c.targetFormat.c_str());
+		sink.Int(static_cast<long long>(c.hooks.size()));
+		for (const std::string& hook : c.hooks)
+			sink.Text(hook.c_str());
+		sink.Int(static_cast<long long>(c.matcherSignature));
 		sink.Int(c.interpolator ? 1 : 0);
 		sink.Int(c.grain);
-		sink.Int(c.hooks.cacheHook ? 1 : 0);
-		sink.Int(c.hooks.encodingRepair ? 1 : 0);
-		sink.Int(c.hooks.occlusionMask ? 1 : 0);
-		sink.Int(c.hooks.nls ? 1 : 0);
-		sink.Int(c.hasRender ? 1 : 0);
-		if (c.hasRender)
-		{
-			detail::Plane(c.target, sink);
-			detail::Plane(c.source, sink);
-			sink.Int(c.targetPlanes);
-			sink.Int(c.sourcePlanes);
-			for (int v : { c.reprSys, c.reprLevels, c.reprAlpha, c.bitDepth, c.colorDepth, c.primaries, c.transfer })
-				sink.Int(v);
-		}
-		return !c.luma.format.empty() && c.luma.w > 0 && c.luma.h > 0;
+		sink.Int(static_cast<long long>(c.renderSignature));
+		return !c.planeFormats.empty() && !c.planeFormats[0].empty() && c.matchWidth > 0 && c.matchHeight > 0;
 	}
 
 	// A stable, readable identity of the contract; empty when it cannot be keyed.
@@ -186,7 +176,8 @@ namespace VpMotionWarmup
 
 	inline std::string Label(const Contract& c)
 	{
-		return std::to_string(c.luma.w) + "x" + std::to_string(c.luma.h) + (c.lumaPath == 0 ? "" : c.lumaPath == 1 ? " RGB luma" : " RGB");
+		return std::to_string(c.matchWidth) + "x" + std::to_string(c.matchHeight) +
+			(c.path == LumaPath::Yuv ? "" : c.path == LumaPath::RgbLuma ? " RGB luma" : " RGB");
 	}
 
 	// ---- the gate -----------------------------------------------------------------------------------------------

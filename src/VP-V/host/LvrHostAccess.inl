@@ -2104,7 +2104,7 @@ void VpvHostAccess::OnFrameDequeued(
 	s->pulldownFilmHz = dequeuedMeta.filmHz;
 	s->fileFrameSource = dequeuedMeta.fileFrame;
 
-	s->shaderCompile.Begin(VpShaderCompile::Sample(s->cache), s->shaderCompileWorker.Now());   // fix soak-shader: frame window opens
+	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
 		s,
@@ -3291,14 +3291,13 @@ void VpvHostAccess::AfterRender(
 	s.dynamicDrive.CollectMeasurements();
 	// Fix soak-shader: the frame window closes. Growth of the shared pl_cache inside it is a shader compile on this thread
 	// (the worker's own jobs are told apart by their bracket); logged with the source sequence, the first kMaxLogged only.
-	const VpShaderCompile::RenderCounter::FrameResult compiled = s.shaderCompile.End(VpShaderCompile::Sample(s.cache),
-		s.shaderCompileWorker.Now(), s.shaderCompileWorker.WorkerObjects(), sourceSequence);
+	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
 	if (compiled.logLine)
 		DebugLog::Log("Shader compile while playing: +%d objects at source seq %llu (stage: unknown)", compiled.added,
 			static_cast<unsigned long long>(sourceSequence));
 	if (compiled.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
-			static_cast<unsigned long long>(s.shaderCompile.Get().renderCompiles));
+			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
 	RendererExtension::NotifyAfterRender(
 		&s,
 		static_cast<int64_t>(sourceSequence),

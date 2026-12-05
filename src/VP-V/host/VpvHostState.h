@@ -134,7 +134,7 @@
 #include <VP-V/modules/scaling/rebase/RebaseDecision.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
 #include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
-#include <VP-V/modules/motion/estimation/ShaderCompileCounter.h>
+#include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/segments/OutputSegments.h>
@@ -470,6 +470,7 @@ struct VpvHostAccess::ImplState
 	bool& shaderCacheEnabled = *bill.bridge.shaderCacheEnabled;
 	bool& nlsPreparationNoCompute = *bill.bridge.nlsPreparationNoCompute;
 	uint64_t& nlsPreparationRevision = *bill.bridge.nlsPreparationRevision;
+	std::string& nlsShaderSource = *bill.bridge.nlsShaderSource;
 	uint64_t& pictureProcessingEpoch = *bill.bridge.pictureProcessingEpoch;
 	struct pl_render_params& renderParams = *bill.bridge.renderParams;
 	struct pl_deband_params& debandParams = *bill.bridge.debandParams;
@@ -546,8 +547,8 @@ struct VpvHostAccess::ImplState
 	// Fix soak-shader: the motion engine's shader warm-up (a worker compiles into the shared pl_cache before the engine's first estimate)
 	// and the render-thread shader-compile counter (cache growth between the frame's Begin and AfterRender, worker jobs excluded).
 	VpMotionWarmup::Controller motionWarmup;
-	VpShaderCompile::WorkerBracket shaderCompileWorker;
-	VpShaderCompile::RenderCounter shaderCompile;
+	ShaderCompileCounter shaderCompile;   // one per renderer: the render thread's frame window and the worker's jobs
+	std::vector<std::string> liveHooks;   // the last frame's hook chain by name, in the live order (NoteLiveHooks)
 	VpDebander::Module debander;
 	VpDebander::Params vpDebandParams;
 	double debandThreshold = 0.0;
@@ -947,7 +948,8 @@ struct VpvHostAccess::ImplState
 	// Fix soak-shader: one call per picture from the entrance planner (MotionWarmupHost.inl).
 	void PlanMotionWarmup(const pl_frame& renderImage, const pl_frame& target);
 	// The motion engine is wanted but its shaders are not compiled yet (the warm-up gate holds the estimate, visibly).
-	bool MotionEstimateHeld() const;
+	bool MotionEstimateHeld();
+	void NoteLiveHooks(const std::vector<const pl_hook*>& hooks, const pl_hook* nls);
 	void PlanEntrance(
 		pl_frame& renderImage,
 		pl_frame& target,

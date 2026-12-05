@@ -1,53 +1,99 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Fix soak-shader (spec 4a): the renderer's side of the motion engine shader warm-up (MotionWarmup.h / MotionWarmupJob.h).
-// One out-of-line member of the renderer's Impl, called once per picture from the entrance planner (a VPV-HOOK call site, the
-// same place as the re-base warm-up). It builds the live motion contract (plane formats and sizes, the luma path, the matcher's
-// settings, the 6d hook set, the render frames' contract), hands it to the controller and syncs the "motion warm-up" fallback.
-// The controller's answer (AllowsEstimate) gates the first estimate of the engine in RunDejudderPolicy (DejudderPolicyRunner.inl).
+// Fix soak-shader (spec 4a / 5b): the renderer's side of the motion engine shader warm-up (MotionWarmup.h / MotionWarmupJob.h).
+// Out-of-line members of the renderer's Impl:
+//  - NoteLiveHooks: records the frame's final hook chain by name, in the live order (OutputHookOrder.h), for the key;
+//  - PlanMotionWarmup: once per picture from the entrance planner (a VPV-HOOK call site, next to the re-base warm-up): builds
+//    the live motion contract and hands it to the controller, which submits it to the worker whenever the engine MAY be used
+//    (silent; one log line per key);
+//  - MotionEstimateHeld: asked wherever the engine is about to be USED (the estimate, the estimate ahead, the idle keeper):
+//    true while the shaders are not compiled yet; the "motion warm-up" fallback and the status exist only while it holds.
 // Included ONCE, by EngineKeeper.inl; not a stand-alone header. Render thread (renderMutex held).
 #pragma once
+
+void VpvHostAccess::ImplState::NoteLiveHooks(const std::vector<const pl_hook*>& hooks, const pl_hook* nls)
+{
+	liveHooks.clear();
+	for (const pl_hook* hook : hooks)
+	{
+		if (!hook)
+			continue;
+		if (hook == outputEncodingRepair.Get())
+			liveHooks.push_back(VpMotionWarmup::Job::kRepairName);
+		else if (hook == dejudderExtras.dejudderCache.Hook())
+			liveHooks.push_back(VpMotionWarmup::Job::kCacheName);
+		else if (hook == occlusionMaskHook.Get())
+			liveHooks.push_back(VpMotionWarmup::Job::kOcclusionName);
+		else if (hook == nls)
+			liveHooks.push_back(VpMotionWarmup::Job::kNlsName);
+		else
+		{
+			char text[48];
+			std::snprintf(text, sizeof(text), "pl:%x:%llx", static_cast<unsigned>(hook->stages), static_cast<unsigned long long>(hook->signature));
+			liveHooks.push_back(text);
+		}
+	}
+}
 
 void VpvHostAccess::ImplState::PlanMotionWarmup(const pl_frame& renderImage, const pl_frame& target)
 {
 	// Native RGB without the matcher's luma (the policy holds it, no estimate ever runs): nothing to warm.
 	const bool engineUsable = !dejudderExtras.vpPlanNativeRgb || dejudderRgbLuma;
-	const bool wanted = engineUsable && VpMotionWarmup::Wanted(vpvSettings, vectorDemand.estimate);
+	const bool ready = d3d11 && d3d11->gpu && d3d11->device;
+	const bool wanted = engineUsable && ready && VpMotionWarmup::Wanted(vpvSettings, vectorDemand.estimate);
 	VpMotionWarmup::Contract contract;
+	Dejudder::Settings matcher;
 	if (wanted)
 	{
 		const pl_tex luma = dejudderRgbLuma ? dejudderRgbLuma : textures[0];
+		matcher = MatcherSettingsFromProfile::MatcherSettings(vpvSettings, Dejudder::Settings());
+		matcher.sourceHz = dejudderSourceHz;   // not part of the key (rate-derived values are uniforms); the job's matcher gets it
+		matcher.generalRates = vpvSettings.generalRateFixes;
 		contract.revision = nlsPreparationRevision;
-		contract.lumaPath = dejudderRgbLuma ? 1 : 0;
-		contract.luma = VpMotionWarmup::Describe(luma);
-		contract.chroma = dejudderRgbLuma ? VpMotionWarmup::PlaneDesc() : VpMotionWarmup::Describe(textures[1]);
-		contract.chromaShiftX = 1;
-		contract.chromaShiftY = lastLossless422Upload ? 0 : 1;
-		contract.fullRange = renderImage.repr.levels == PL_COLOR_LEVELS_FULL;
-		contract.matcher = MatcherSettingsFromProfile::MatcherSettings(vpvSettings, Dejudder::Settings());
-		contract.matcher.sourceHz = dejudderSourceHz;   // not part of the key (it follows the clock); the job's matcher is built with it
-		contract.matcher.generalRates = vpvSettings.generalRateFixes;
-		contract.warpRendered = vpvSettings.dejudderWarpRendered;
+		contract.path = dejudderRgbLuma ? VpMotionWarmup::LumaPath::RgbLuma : VpMotionWarmup::LumaPath::Yuv;
+		contract.planeFormats = { VpMotionWarmup::Describe(luma).format };
+		if (!dejudderRgbLuma)
+			contract.planeFormats.push_back(VpMotionWarmup::Describe(textures[1]).format);
+		contract.chromaShiftX = 1.0;
+		contract.chromaShiftY = lastLossless422Upload ? 0.0 : 1.0;
+		contract.matchWidth = luma ? luma->params.w : 0;
+		contract.matchHeight = luma ? luma->params.h : 0;
+		contract.warp = vpvSettings.dejudderWarpRendered;
+		contract.occlusionMask = vpvSettings.occlusionMask;
+		contract.nlsMapping = KnownNlsMapping().valid;
+		contract.hooks = liveHooks;
+		contract.matcherSignature = VpMotionWarmup::MatcherSignature(matcher);
 		contract.interpolator = vpvSettings.interpolation != decltype(vpvSettings.interpolation)::Off || vpvSettings.interpolationFillGaps;
 		contract.grain = static_cast<int>(vpvSettings.interpolationGrain);
-		const bool extras = vpvSettings.dejudderStrength > 0.0 || vpvSettings.dejudderStrengthEven > 0.0 ||
-			vpvSettings.interpolation != decltype(vpvSettings.interpolation)::Off;
-		contract.hooks.cacheHook = vpvSettings.dejudderWarpRendered && extras;
-		const std::vector<const pl_hook*> cacheOnly{ dejudderExtras.dejudderCache.Hook() };
-		contract.hooks.encodingRepair = contract.hooks.cacheHook && OutputEncodingRepair::Needed(cacheOnly);
-		contract.hooks.occlusionMask = vpvSettings.occlusionMask;
 		VpMotionWarmup::DescribeRender(contract, renderImage, target);
 	}
-	const bool ready = d3d11 && d3d11->gpu && d3d11->device;
 	const VpMotionWarmup::Context context{ renderImage, target, renderParams, ready ? d3d11->device : nullptr, cache, shaderCacheEnabled,
-		nlsPreparationNoCompute, &shaderCompileWorker };
-	const VpMotionWarmup::Controller::Outcome warm = motionWarmup.Frame(wanted && ready, contract, context);
+		nlsPreparationNoCompute, &shaderCompile };
+	const VpMotionWarmup::Controller::Outcome warm = motionWarmup.Prepare(wanted, contract, context, [&]()
+	{
+		VpMotionWarmup::Plan plan;
+		plan.luma = VpMotionWarmup::Describe(dejudderRgbLuma ? dejudderRgbLuma : textures[0]);
+		plan.chroma = dejudderRgbLuma ? VpMotionWarmup::PlaneDesc() : VpMotionWarmup::Describe(textures[1]);
+		plan.fullRange = renderImage.repr.levels == PL_COLOR_LEVELS_FULL;
+		plan.matcher = matcher;
+		plan.nls = KnownNlsMapping();
+		plan.nlsDomain = renderImage.crop;
+		plan.nlsShader = contract.nlsMapping ? nlsShaderSource : std::string();
+		return plan;
+	});
 	if (warm.fallbackChanged)
 		SyncFallback(warm.fallback);
 }
 
-bool VpvHostAccess::ImplState::MotionEstimateHeld() const
+// The engine is about to be used: false = go on. True = the shaders are not compiled yet (visible while it lasts, within the
+// hold budget); the caller stays on the current path for this use.
+bool VpvHostAccess::ImplState::MotionEstimateHeld()
 {
-	return VpMotionWarmup::Wanted(vpvSettings, vectorDemand.estimate) && !motionWarmup.AllowsEstimate();
+	if (!VpMotionWarmup::Wanted(vpvSettings, vectorDemand.estimate))
+		return false;
+	const VpMotionWarmup::Controller::Outcome out = motionWarmup.Engage();
+	if (out.fallbackChanged)
+		SyncFallback(out.fallback);
+	return out.hold;
 }
