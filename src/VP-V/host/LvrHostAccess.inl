@@ -691,6 +691,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		pipelineSlots.OriginalPathway()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
+	// Hooks that did not load or were disabled at runtime (the chain republishes on every change): shown, never log-only.
+	SyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));
 }
 
 EntranceSegment::Bindings VpvHostAccess::ImplState::EntranceBindings()
