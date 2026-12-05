@@ -1194,6 +1194,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.OrderFrameSlotHooks();
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
+    h.nlsRetryHooks.Snapshot(frameParams, submittedNls);
     if (h.dejudderExtras.dejudderNextVectorsSequence != 0 &&
         h.dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
         h.dejudderExtras.dejudderNextVectors && h.dejudderExtras.dejudderGeometryValid &&

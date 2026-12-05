@@ -130,6 +130,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 #include <VP-V/modules/scaling/output/DownscaleLight.h>
+#include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/rebase/EntranceGpuDrain.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
@@ -828,6 +829,7 @@ struct VpvHostAccess::ImplState
 	bool sdrToneShapeConfigured = false;
 	int sdrToneShapeLogged = -1;
 	std::vector<const pl_hook*> frameHooks;
+	Vpv::NlsRetry::Hooks nlsRetryHooks;
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	struct S3FrameState
 	{
