@@ -735,7 +735,7 @@ namespace DvFidelity
 	//   dv_trims_ictcp_hue     L8 six-vector hue sectors in ICtCp angles (else the RGB hexagon)
 	//   dv_trims_tone_chroma   chroma_weight through the inverse Dolby-style curve
 	//   dv_l11_whitepoint      CAM16 reference white from the L11 whitepoint code
-	//   dv_resync_relatch      a resync FULL resets the tunnel session and the DV state
+	//   dv_resync_relatch      a resync FULL resets the DV state, and the tunnel session at a new queue generation
 	bool Switches::Any() const
 	{
 		return l1Authority || l1CieY || l3SceneMin || l9Primaries || sceneRefreshReset || l5Bounds || msWeight ||
