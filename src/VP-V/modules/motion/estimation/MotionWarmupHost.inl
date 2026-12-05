@@ -75,6 +75,7 @@ void VpvHostAccess::ImplState::PlanMotionWarmup(const pl_frame& renderImage, con
 		contract.hooks = VpMotionWarmup::EngagedHooks(liveHooks, facts);
 		contract.matcherSignature = VpMotionWarmup::MatcherSignature(matcher);
 		contract.interpolator = vpvSettings.interpolation != decltype(vpvSettings.interpolation)::Off || vpvSettings.interpolationFillGaps;
+		contract.dejudderConfigured = facts.extrasConfigured;
 		contract.grain = static_cast<int>(vpvSettings.interpolationGrain);
 		VpMotionWarmup::DescribeRender(contract, renderImage, target);
 	}

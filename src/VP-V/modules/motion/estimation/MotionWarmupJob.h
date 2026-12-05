@@ -3,6 +3,7 @@
 #pragma once
 
 #include <vprenderer/NlsPipelinePreparation.h>
+#include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/modules/motion/consumers/FrameInterpolator.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/motion/estimation/MotionWarmup.h>
@@ -138,6 +139,9 @@ namespace VpMotionWarmup
 		LUID adapter{};
 		int featureLevel = 0;
 		bool noCompute = false;
+		std::shared_ptr<std::atomic<bool>> cancel;
+
+		bool Cancelled() const { return cancel && cancel->load(std::memory_order_acquire); }
 
 		// Throws (std::runtime_error / bad_alloc) when a frame carries state the snapshot refuses: the caller then records a
 		// failed warm-up of this key (the gate retries, then lets the engine through on demand, visibly).
@@ -202,24 +206,38 @@ namespace VpMotionWarmup
 		// shaders are serialized (pl_cache_save of the job's private cache) into `blob` for the render thread to adopt.
 		bool Compile(std::vector<uint8_t>& blob)
 		{
+			if (Cancelled())
+				return false;
 			struct PrivateCache
 			{
 				pl_cache cache = pl_cache_create(&pl_cache_default_params);
 				~PrivateCache() { pl_cache_destroy(&cache); }
 			} priv;   // declared before `owned`: destroyed after the device that used it
-			if (!priv.cache)
+			if (!priv.cache || Cancelled())
 				return false;
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache))
 				return false;
+			if (Cancelled())
+				return false;
 			pl_gpu gpu = owned.device->gpu;
 			if (!base.source.Create(gpu) || !base.target.Create(gpu))
 				return false;
+			if (Cancelled())
+				return false;
 			if (!WarmMatcher(owned, gpu))
 				return false;
+			if (Cancelled())
+				return false;
 			Optional("interpolator", [&] { return WarmInterpolator(owned, gpu); });
+			if (Cancelled())
+				return false;
 			Optional("render variant", [&] { return WarmRender(owned, gpu); });
+			if (Cancelled())
+				return false;
 			pl_gpu_finish(gpu);
+			if (Cancelled())
+				return false;
 			blob.assign(pl_cache_save(priv.cache, nullptr, 0), 0);
 			if (!blob.empty())
 				blob.resize(pl_cache_save(priv.cache, blob.data(), blob.size()));
@@ -288,6 +306,8 @@ namespace VpMotionWarmup
 
 		bool WarmMatcher(Owned& o, pl_gpu gpu)
 		{
+			if (Cancelled())
+				return false;
 			for (int i = 0; i < 2; ++i)
 			{
 				o.planes[i * 2] = detail::MakeTexture(gpu, plan.luma);
@@ -296,6 +316,8 @@ namespace VpMotionWarmup
 				if (!plan.chroma.format.empty() && !(o.planes[i * 2 + 1] = detail::MakeTexture(gpu, plan.chroma)))
 					return false;
 			}
+			if (Cancelled())
+				return false;
 			// A different clear colour for B, so the pair has something to match and the history passes run.
 			const float other[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
 			pl_tex_clear(gpu, o.planes[2], other);
@@ -304,14 +326,23 @@ namespace VpMotionWarmup
 			o.matcher->SetWarmUp(true);
 			const Dejudder::Planes a = Planes(o, 0), b = Planes(o, 1);
 			const int maskSlot = contract.occlusionMask ? 0 : -1;   // the live estimate writes B's mask only with the mask on
-			const bool first = o.matcher->Estimate(a, a, maskSlot, false);
+			const bool first = !Cancelled() && o.matcher->Estimate(a, a, maskSlot, false);
+			if (Cancelled())
+			{
+				o.matcher->SetWarmUp(false);
+				return false;
+			}
 			const bool second = o.matcher->Estimate(a, b, maskSlot < 0 ? -1 : 0, false);
 			o.matcher->SetWarmUp(false);
-			return first || second;
+			return !Cancelled() && (first || second);
 		}
 
 		bool WarmInterpolator(Owned& o, pl_gpu gpu)
 		{
+			if (Cancelled())
+				return false;
+			if (!contract.interpolator && !contract.dejudderConfigured)
+				return true;   // neither interpolation nor de-judder source warp is configured (e.g. sigma-delta-only demand)
 			if (!o.matcher || !o.matcher->Field())
 				return false;
 			const Dejudder::Planes a = Planes(o, 0), b = Planes(o, 1);
@@ -333,6 +364,8 @@ namespace VpMotionWarmup
 
 		bool WarmRender(Owned& o, pl_gpu gpu)
 		{
+			if (Cancelled())
+				return false;
 			// The hooks in the live chain's order, each as its twin; whatever has none is named, once, below.
 			std::vector<const pl_hook*> hooks;
 			std::string notWarmed;
@@ -356,6 +389,8 @@ namespace VpMotionWarmup
 					"those compile on first use and are counted by the shader-compile counter", notWarmed.c_str());
 			if (!o.cache)
 				return true;   // no rendered-picture cache in the live chain: nothing of the 6d variant to warm
+			if (Cancelled())
+				return false;
 			pl_render_params params = base.options->params;
 			params.hooks = hooks.data();
 			params.num_hooks = static_cast<int>(hooks.size());
@@ -363,6 +398,8 @@ namespace VpMotionWarmup
 			pl_frame image = base.source.value;
 			image.prev = image.next = nullptr;
 			if (!pl_render_image(o.renderer, &image, &base.target.value, &params))
+				return false;
+			if (Cancelled())
 				return false;
 			const pl_tex cached = o.cache->Texture(1);
 			if (!cached || !contract.warp || !o.matcher || !o.matcher->Field())
@@ -372,6 +409,8 @@ namespace VpMotionWarmup
 
 		bool WarmRenderedWarp(Owned& o, pl_gpu gpu, pl_tex cached, const std::vector<const pl_hook*>& hooks)
 		{
+			if (Cancelled())
+				return false;
 			DejudderRendered::Geometry geometry;
 			const pl_tex targetTex = base.target.value.planes[0].texture;
 			const DejudderRendered::Rects rects = DejudderRendered::Rounded(base.source.value.crop, base.target.value.crop,
@@ -387,10 +426,14 @@ namespace VpMotionWarmup
 			if (!o.warp->Run(cached, o.matcher->Field(), o.matcher->FrameTrust(), m.minTrustedShare, 0.5f, geometry, warped,
 				o.matcher->SubField(), &m, o.matcher->Camera(), o.matcher->PixelMask()))
 				return false;
+			if (Cancelled())
+				return false;
 			o.vectors.reset(new DejudderRendered::VectorField(nullptr, gpu));
 			pl_tex vectorsOut = nullptr;
 			if (!o.vectors->Run(o.matcher->Field(), o.matcher->FrameTrust(), m.minTrustedShare, 0.5f, geometry, cached->params.w,
 				cached->params.h, vectorsOut, o.matcher->SubField(), &m, o.matcher->Camera()))
+				return false;
+			if (Cancelled())
 				return false;
 			// The extra: the warped picture 1:1 with only the OUTPUT-stage hooks (the repair, the occlusion mask).
 			std::vector<const pl_hook*> kept;
@@ -423,7 +466,8 @@ namespace VpMotionWarmup
 	// Hands one key to the worker. True when the worker took it (or recorded its failure).
 	inline bool Submit(NlsPipelinePreparation& worker, const std::string& key, const std::string& label,
 		const Context& context, const Contract& contract, const Plan& plan,
-		const std::shared_ptr<Published>& published)
+		const std::shared_ptr<Published>& published,
+		const std::shared_ptr<std::atomic<bool>>& cancel = nullptr)
 	{
 		try
 		{
@@ -437,26 +481,32 @@ namespace VpMotionWarmup
 			job->adapter = description.AdapterLuid;
 			job->featureLevel = context.device->GetFeatureLevel();
 			job->noCompute = context.noCompute;
+			job->cancel = cancel;
 			return worker.Submit(key, [job, label, published, key]() {
 				const auto start = std::chrono::steady_clock::now();
 				bool prepared = false;
 				std::vector<uint8_t> blob;
 				try
 				{
-					prepared = job->Compile(blob);
+					prepared = !job->Cancelled() && job->Compile(blob);
 				}
 				catch (const std::exception& error)
 				{
 					DebugLog::Log("Motion shader warm-up threw (%s)", error.what());
 				}
-				if (prepared)
+				const bool cancelled = job->Cancelled();
+				if (prepared && !cancelled)
 				{
 					std::lock_guard<std::mutex> lock(published->mutex);
 					published->blobs[key] = std::move(blob);   // published BEFORE the worker reports Ready
 					published->any.store(true, std::memory_order_release);
 				}
-				DebugLog::Log("VP motion background warm-up: target=%s thread=%lu ready=%d elapsed_ms=%.2f",
-					label.c_str(), GetCurrentThreadId(), prepared ? 1 : 0,
+				else
+				{
+					prepared = false;
+				}
+				DebugLog::Log("VP motion background warm-up: target=%s thread=%lu ready=%d cancelled=%d elapsed_ms=%.2f",
+					label.c_str(), GetCurrentThreadId(), prepared ? 1 : 0, cancelled ? 1 : 0,
 					std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 				return prepared;
 			});
@@ -477,6 +527,11 @@ namespace VpMotionWarmup
 	class Controller
 	{
 	public:
+		Controller() = default;
+		~Controller() { Stop(); }
+		Controller(const Controller&) = delete;
+		Controller& operator=(const Controller&) = delete;
+
 		struct Outcome
 		{
 			bool hold = false;               // the engagement stays on the current path
@@ -505,7 +560,10 @@ namespace VpMotionWarmup
 			{
 				if (now >= submitHoldoff)
 				{
-					if (Submit(worker, k.key, k.label, context, contract, makePlan(), published))
+					if (!activeWorker)
+						activeWorker = std::make_shared<NlsPipelinePreparation>();
+					std::shared_ptr<std::atomic<bool>> jobCancel = SwapCancelToken();
+					if (Submit(*activeWorker, k.key, k.label, context, contract, makePlan(), published, jobCancel))
 					{
 						retry = false;
 						if (loggedKey != k.key)
@@ -515,7 +573,10 @@ namespace VpMotionWarmup
 						}
 					}
 					else
+					{
+						jobCancel->store(true, std::memory_order_release);
 						submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not rebuild the job every frame
+					}
 				}
 			}
 			return out;
@@ -570,11 +631,34 @@ namespace VpMotionWarmup
 			}
 			return total;
 		}
-		// Joins the worker; before the shared cache or this DLL goes away.
-		void Stop() { worker.Stop(); }
+		// Cooperative cancel (callable from any thread, e.g. BeforeStop): tells any in-flight job to stop at its next checkpoint.
+		void Cancel()
+		{
+			std::lock_guard<std::mutex> lk(cancelMutex);
+			if (activeCancel)
+				activeCancel->store(true, std::memory_order_release);
+		}
+		// Non-blocking teardown: cancels the active job and retires the self-contained private-device worker to the bounded reaper
+		// so Stop()+Destroy() never stalls on an in-flight D3DCompile call.
+		void Stop()
+		{
+			std::shared_ptr<std::atomic<bool>> cancelToRetire;
+			{
+				std::lock_guard<std::mutex> lk(cancelMutex);
+				cancelToRetire = activeCancel;
+				if (activeCancel)
+					activeCancel->store(true, std::memory_order_release);
+			}
+			if (activeWorker)
+				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
+			worker.Invalidate(true);
+		}
 		// A device / settings generation change: the compiled variants no longer apply.
 		void Reset()
 		{
+			Cancel();
+			if (activeWorker)
+				activeWorker->Invalidate(true);
 			gate.Reset();
 			info = KeyInfo();
 			adopted.clear();
@@ -585,7 +669,10 @@ namespace VpMotionWarmup
 		{
 			Outcome out;
 			pending.store(false, std::memory_order_release);
-			// Cancel queued work without joining: a compile already running finishes (one driver call, one job, bounded).
+			// Signal cooperative cancel and clear queued work without joining (render thread).
+			Cancel();
+			if (activeWorker)
+				activeWorker->Invalidate(false);
 			worker.Invalidate(false);
 			Release(out);
 			return out;
@@ -614,11 +701,22 @@ namespace VpMotionWarmup
 			return info;
 		}
 
+		std::shared_ptr<std::atomic<bool>> SwapCancelToken()
+		{
+			auto next = std::make_shared<std::atomic<bool>>(false);
+			std::lock_guard<std::mutex> lk(cancelMutex);
+			if (activeCancel)
+				activeCancel->store(true, std::memory_order_release);
+			activeCancel = next;
+			return next;
+		}
+
 		// Ready only AFTER the render thread adopted the worker's blob (Adopt), so an engagement never runs before the shaders are
 		// in the shared cache. A completed key whose blob is not adopted yet (also across a worker Invalidate(false)) is Pending.
 		Status Lookup(const std::string& key) const
 		{
-			switch (worker.Get(key))
+			const NlsPipelinePreparation::Status st = activeWorker ? activeWorker->Get(key) : NlsPipelinePreparation::Status::Missing;
+			switch (st)
 			{
 			case NlsPipelinePreparation::Status::Pending: return Status::Pending;
 			case NlsPipelinePreparation::Status::Ready: return adopted.count(key) ? Status::Ready : Status::Pending;
@@ -648,7 +746,10 @@ namespace VpMotionWarmup
 			Publish(out, std::string());
 		}
 
-		NlsPipelinePreparation worker;
+		NlsPipelinePreparation worker;   // retained for MotionWarmupControllerTests ABI; production jobs run on activeWorker
+		std::shared_ptr<NlsPipelinePreparation> activeWorker;
+		mutable std::mutex cancelMutex;
+		std::shared_ptr<std::atomic<bool>> activeCancel;
 		std::shared_ptr<Published> published = std::make_shared<Published>();
 		std::set<std::string> adopted;   // render thread only
 		Gate gate;

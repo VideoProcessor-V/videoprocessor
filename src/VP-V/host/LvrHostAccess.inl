@@ -4045,7 +4045,11 @@ void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept
 	try
 	{
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
 			rs->m_fileSlotGate.Cancel();
+			if (ImplState* s = rs->FindImpl())
+				s->motionWarmup.Cancel();
+		}
 	}
 	catch (...)
 	{

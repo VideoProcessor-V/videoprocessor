@@ -74,6 +74,7 @@
 #include <VP-V/core/MemoGpuGrant.h>
 #include <VP-V/modules/control/skeleton/SlotBudgetFeedHost.h>
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
@@ -2220,6 +2221,8 @@ namespace Vpv
 				records_.Remove(f.host, true);
 				if (f.kind == RE::Lifecycle::Shutdown && !FaceMask::ShutdownReaper(std::chrono::milliseconds(2000)))   // bounded; never from DllMain
 					DebugLog::Log("Skeleton: a retired face detector was still busy 2000 ms into Shutdown; its reaper thread keeps running (counted in the faces status)");
+				if (f.kind == RE::Lifecycle::Shutdown && !VpWarmupReaper::ShutdownReaper(std::chrono::milliseconds(2000)))   // bounded; never from DllMain
+					DebugLog::Log("Skeleton: a retired shader warm-up worker was still busy 2000 ms into Shutdown; its reaper thread keeps running");
 				EraseExternal(f.host);   // a renderer recreated at this address never inherits the old one's external demand
 				// 15c-c8 + P-11: with the demand goes its raise of the store & FrameSeal; erasing raiseSeen_ keeps multi-host churn O(active hosts).
 				VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());

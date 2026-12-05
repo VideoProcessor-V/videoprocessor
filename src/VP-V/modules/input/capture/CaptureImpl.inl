@@ -74,7 +74,7 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 {
 	// FX-RB: stop warm-up worker before SaveShaderCache / pl_d3d11_destroy / pl_cache_destroy.
 	rebaseWarmup.Stop();
-	motionWarmup.Stop();   // fix soak-shader: the motion warm-up worker joins before the shared cache goes
+	motionWarmup.Stop();   // fix soak-shader: cancel + non-blocking retire to bounded reaper (job uses private device + private cache)
 	if (!d3d11)
 		return;
 	captureUnpack.reset();

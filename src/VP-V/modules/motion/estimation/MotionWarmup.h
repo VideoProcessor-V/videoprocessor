@@ -72,6 +72,7 @@ namespace VpMotionWarmup
 		bool interpolator = false;
 		int grain = 0;
 		unsigned long long renderSignature = 0;
+		bool dejudderConfigured = true;          // true: source/rendered de-judder may run (default true keeps existing callers/tests unchanged)
 	};
 
 	namespace detail
@@ -159,6 +160,7 @@ namespace VpMotionWarmup
 		sink.Int(c.interpolator ? 1 : 0);
 		sink.Int(c.grain);
 		sink.Int(static_cast<long long>(c.renderSignature));
+		sink.Int(c.dejudderConfigured ? 1 : 0);
 		return !c.planeFormats.empty() && !c.planeFormats[0].empty() && c.matchWidth > 0 && c.matchHeight > 0;
 	}
 
