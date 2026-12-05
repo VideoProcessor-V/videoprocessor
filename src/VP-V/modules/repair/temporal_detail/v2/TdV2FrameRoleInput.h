@@ -15,6 +15,8 @@
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternView.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 
+#include <cassert>
+
 namespace TdV2
 {
 	// What the TD engine reads of the frame-role product for one frame.
@@ -31,9 +33,11 @@ namespace TdV2
 	//   provisional    -> the view's role, never a confirmed peak; P15FramePattern engaged ("frame pattern: provisional (causal)")
 	//   produced P15   -> the view's role; a Peak is confirmed; P15FramePattern NOT engaged
 	//   produced, no role (`rec` has no kValidRole: late coding evidence, an abstain, a flash / fade / cut record) -> role Unknown, no confirmed
-	//                    peak; P15FramePattern engaged ("frame pattern: no role (abstained or evidence late)"). `rec` null = not checked.
+	//                    peak; P15FramePattern engaged ("frame pattern: no role (abstained or evidence late)"). 
+	// `rec` is REQUIRED: the sealed record the view was read from. nullptr is allowed only when the view says absent (view.available false);
+	// a produced view with a null record is a caller bug (asserted) and is treated as having no role, never as a role.
 	inline FrameRoleInput FrameRoleInputFromView(const QualityPattern::View& view, StandInRegistry* standIns,
-		const QualityPattern::Record* rec = nullptr)
+		const QualityPattern::Record* rec)
 	{
 		FrameRoleInput in;
 		in.produced = view.available;
@@ -46,7 +50,8 @@ namespace TdV2
 			}
 			return in;
 		}
-		if (rec != nullptr && (rec->validityBits & QualityPattern::kValidRole) == 0)
+		assert(rec != nullptr);
+		if (rec == nullptr || (rec->validityBits & QualityPattern::kValidRole) == 0)
 		{
 			in.provisional = view.provisional;
 			if (standIns != nullptr)
