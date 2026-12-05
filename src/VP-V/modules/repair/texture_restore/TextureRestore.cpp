@@ -29,7 +29,8 @@
 //  4. STATS  one workgroup per tile: G1 in shared memory, the bands, per tile (E1, E2, E3, mu),
 //            the quiet sub-block energies and the low band's change energy against the
 //            previous frame's L2 (along the vector where trusted)     (reads the plane once)
-//  5. GRAIN  per tile: neutral fallback when P11 re_s4 is absent      (tile grid)
+//  5. GRAIN  per tile: grain level N from the shared P11 re_s4 (or the shared P10 blocks / the on-plane GrainSplit on a
+//            cropped or rebased plane). When none is available Apply gates off before any pass (result = source). (tile grid)
 //  6. REF    per tile: smoothed statistics, carried references, gains (tile grid; takes restart_all uniform directly)
 //  7. APPLY  per pixel: G1 again in shared memory, the pixel split, the gains -> 16-bit output
 //                                                                     (reads once, writes once)
@@ -38,6 +39,11 @@
 // extra - and the next new frame compares against the frame before it, not that picture). A
 // picture of another geometry (the crossfade's path being left) runs 1-3 and 7 on textures of
 // its own, the gains read at the same picture position.
+//
+// P-REPAIR E1 (stack order): texture restore runs AFTER the debander (and after detail pulse when that runs). A plane the
+// debander processed (Params::upstreamProcessed) still reads the shared SOURCE products (keyed by sequence) and never
+// re-estimates grain from the processed plane. After detail pulse ran this frame (Params::pulseRan) texture restore yields
+// (same fine bands; not a fallback: no fallback counter and no fallback text; status kPulseYieldStatus).
 namespace TextureRestore
 {
 	bool PictureBounds(const pl_rect2df& r, int w, int h, int out[4])
