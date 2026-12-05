@@ -1977,6 +1977,11 @@ namespace TextureRestoreTestsNs
 		// (a) upstreamModified == true ("input plane modified by upstream entrance stage (pipelineStage > 0)"), and
 		// (b) params.picture crops letterbox/pillarbox borders ("cropped active-picture border (P11 spans frame rect)"),
 		// while same-input uncropped stage-0 negative control hits P11 cleanly.
+		// P6-TR-TESTS (S03 N9, ruling OD-23 = prepair-spec.md E1 + RULINGS Q1): Apply's last argument now means "geometry
+		// changed (rebased)" only; deband / pulse are params.upstreamProcessed / params.pulseRan. The source P11 is computed
+		// on the unprocessed plane and the split-mode deband passes the high band, so after DEBAND texture restore acts on the
+		// source products (section 2b). The superseded pin was "post-deband / post-pulse -> decline". Pulse -> yield is
+		// prepair's R-E1-c (TextureRestorePRepairTests), not repeated here.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuDeclinesP11OnUpstreamModifiedAndCroppedActivePicture)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2169,8 +2174,9 @@ namespace TextureRestoreTestsNs
 				memo.OnSeal(p2.sequence);
 			}
 
-			// 2. upstreamModified == true (post-deband / post-pulse stage > 0): even after Frame 1 built live references on stage 0,
-			//    Frame 2 with upstreamModified=true declines poisoned stage-0 P11 visibly and holds safe neutral unit gain!
+			// 2. upstreamModified == true (E1: the plane's GEOMETRY changed, i.e. rebased; formerly "post-deband / post-pulse
+			//    stage > 0"): even after Frame 1 built live references on stage 0, Frame 2 with upstreamModified=true declines the
+			//    stage-0 P11 (it does not span the changed geometry) visibly and holds safe neutral unit gain.
 			{
 				ModGuard modUp(gpu);
 				pl_frame out1{}, out2{};
@@ -2196,7 +2202,40 @@ namespace TextureRestoreTestsNs
 				memo.OnSeal(p2.sequence);
 			}
 
+			// 2b. P6-TR-TESTS (OD-23 = prepair-spec.md E1): DEBAND ran on Frame 2 (params.upstreamProcessed = true, geometry
+			//     unchanged: last argument false). The stage-0 P11 is the source product of this sequence, so texture restore
+			//     acquires it exactly as section 1 does. upstreamProcessed only gates acquisition (and the local split), so with
+			//     the same pixels, history and products the output is section 1's imgHit BIT FOR BIT (same-device determinism).
+			//     Negative control (production): the c9a7edae8 early exit (result = source, a P11 fallback) gives the input,
+			//     which is section 2's neutral picture, > 1.5 codes from imgHit (asserted there on the same frames).
+			//     RED at c9a7edae8 (early exit: hits 1, fallbacks 1, output = input); also needs E1's LocalSplitRuns /
+			//     LastYieldedToPulse / PulseYields to compile. GREEN when P-REPAIR blue E1 lands.
+			{
+				ModGuard modDeb(gpu);
+				pl_frame out1{}, out2{};
+				TextureRestore::Params p1 = frameNoCut(731u), p2 = frameNoCut(732u);
+				p1.memo = p2.memo = &memo;
+				p2.upstreamProcessed = true;
+				Assert::IsTrue(modDeb.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*rebased=*/false),
+					Wide(modDeb.mod.LastError()).c_str());
+				Assert::IsTrue(modDeb.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*rebased=*/false),
+					Wide(modDeb.mod.LastError()).c_str());
+				Assert::AreEqual(2ull, modDeb.mod.P11EnergyHits(), L"E1: after deband the source P11 is acquired on Frame 2");
+				Assert::AreEqual(0ull, modDeb.mod.P11EnergyFallbacks(), L"E1: after deband no fallback is counted");
+				Assert::IsTrue(modDeb.mod.LastP11EnergyFallback().empty(), L"E1: after deband no fallback reason");
+				Assert::AreEqual(0ull, modDeb.mod.LocalSplitRuns(), L"E1: no on-plane split on a processed plane");
+				Assert::IsFalse(modDeb.mod.LastYieldedToPulse(), L"E1: deband is not a pulse yield");
+				Assert::AreEqual(0ull, modDeb.mod.PulseYields(), L"E1: no pulse yield counted");
+				const Image imgDeb = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(imgDeb.v == imgHit.v,
+					L"E1: after deband texture restore equals the unprocessed run with the same source P11, bit for bit");
+				memo.OnSeal(p1.sequence);
+				memo.OnSeal(p2.sequence);
+			}
+
 			// 3. Cropped active-picture border (letterbox top=16, bottom=H-16 normalised): declines full-frame P11 visibly and holds neutral unit gain!
+			//    (OD-24 = prepair-spec.md E3a: a cropped plane now asks for the P10 CROP variant; this memo has no P10 producer, so
+			//    the neutral decline below is unchanged. TR has no P11 crop variant: E3b adds them for deband / pulse only.)
 			{
 				ModGuard modCrop(gpu);
 				TextureRestore::Params p1 = frameNoCut(721u), p2 = frameNoCut(722u);
@@ -2462,6 +2501,9 @@ namespace TextureRestoreTestsNs
 		// B7 M-2 / RP-04 (REPAIR #33): TextureRestore actively restores letterbox/pillarbox cropped and
 		// 0.5x rebased frames via active-picture P10 blocks while keeping bars bit-exact and free of
 		// bar-edge halo across both Apply and ApplyForeign, paired with an uncropped negative control.
+		// P6-TR-TESTS (OD-24 = prepair-spec.md E3a): with the P10 owner registered, the active-picture blocks are the owner's
+		// P10 crop variant (no longer a private on-plane split); without a crop-serving producer (border-grain block below)
+		// the visible on-plane split stays the fallback.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreLeavesLetterboxAndPillarboxBarsAlone)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2638,16 +2680,24 @@ namespace TextureRestoreTestsNs
 						Wide(std::string(c.name) + ": active restoration must produce a restored output plane").c_str());
 					if (useCropRect)
 					{
+						// P6-TR-TESTS (S03 N9, ruling OD-24 = prepair-spec.md E3a): the superseded pin was "a cropped frame declines
+						// every shared P10 and recomputes privately" (0 owner computes, 2 local-split fallbacks). Under E3a the
+						// cropped plane asks the owner for the P10 CROP variant (key rect = the active picture); the lane's uncropped
+						// slot never matches a crop key. Expected per frame: one owner compute (TR tries one scale first and stops
+						// at the first fit; the owner serves any scale), one energy hit, no fallback, no on-plane split.
+						// RED at c9a7edae8 (needs LocalSplitRuns; at runtime 0 computes, 0 hits, 2 fallbacks). GREEN with E3a.
 						Assert::AreEqual(0, laneP10Reads,
 							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped frame must NOT acquire uncropped LaneSlot P10").c_str());
-						Assert::AreEqual(uint64_t(0), grainOwner.Computes(),
-							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped frame must NOT invoke uncropped VariantOwner P10").c_str());
-						Assert::AreEqual(0ull, mod.mod.P11EnergyHits(),
-							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped on-plane fallback must NOT silently count P11/P10 hits").c_str());
-						Assert::AreEqual(2ull, mod.mod.P11EnergyFallbacks(),
-							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped on-plane fallback must record 2 visible fallbacks").c_str());
-						Assert::IsTrue(mod.mod.LastP11EnergyFallback().find("active-picture crop") != std::string::npos,
-							Wide(std::string(c.name) + ": HIGH-NEW-01 must record active-picture crop fallback reason, got: " + mod.mod.LastP11EnergyFallback()).c_str());
+						Assert::AreEqual(uint64_t(2), grainOwner.Computes(),
+							Wide(std::string(c.name) + ": E3a: the owner computes the P10 crop variant once per frame").c_str());
+						Assert::AreEqual(2ull, mod.mod.P11EnergyHits(),
+							Wide(std::string(c.name) + ": E3a: the shared P10 crop variant counts 2 energy hits").c_str());
+						Assert::AreEqual(0ull, mod.mod.P11EnergyFallbacks(),
+							Wide(std::string(c.name) + ": E3a: no fallback when the crop variant is served").c_str());
+						Assert::AreEqual(0ull, mod.mod.LocalSplitRuns(),
+							Wide(std::string(c.name) + ": E3a: no on-plane GrainSplit when the crop variant is served").c_str());
+						Assert::IsTrue(mod.mod.LastP11EnergyFallback().empty(),
+							Wide(std::string(c.name) + ": E3a: no fallback reason, got: " + mod.mod.LastP11EnergyFallback()).c_str());
 					}
 					else
 					{
@@ -2730,7 +2780,8 @@ namespace TextureRestoreTestsNs
 			// At H = 768, BlockSizeFor(768) == 16 (matching 1080p production block size; 5x5 NMIN halo = 32 px).
 			// On a soft low-frequency background (F < FOCUS_LO -> texture boost w == 0) + attenuated film grain
 			// bounded by flat black letterbox bars (y < 48, y >= 720):
-			//  - Cropped path (params.picture set) skips uncropped LaneSlot P10 (0 lane reads, 2 visible fallbacks),
+			//  - Cropped path (params.picture set) skips uncropped LaneSlot P10 (0 lane reads, 2 visible fallbacks; E3a: this memo has
+			//    no producer of the P10 crop variant, so the on-plane split remains the visible fallback),
 			//    preserves border N > 0 within 32 px of the bar edge (y in [54, 64)), and restores border grain;
 			//  - Same-input uncropped negative control acquires uncropped LaneSlot P10 (2 lane reads), whose flat-bar
 			//    5x5 NMIN halo collapses border N -> 0 and kills border grain restoration while far interior still restores.
@@ -2866,6 +2917,8 @@ namespace TextureRestoreTestsNs
 		//  (b) with shared post-rebase P10 on memo, acquires shared P10 FIRST (2 hits, 0 fallbacks);
 		//  (c) negative control with upstreamProcessed=true + rescaled (deband/pulse + rebase), declines P10/P11
 		//      visibly and holds exact neutral unit gain (never re-estimating grain from a processed plane).
+		//  P6-TR-TESTS (S03 N9): (c) now declines for the missing fitting product, not for "deband ran" (OD-23 = prepair-spec
+		//  E1), (c2) pins that after deband the shared source product IS used, and (b2) pins the E3a aliasing guard (OD-24).
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -3059,9 +3112,16 @@ namespace TextureRestoreTestsNs
 				Assert::AreEqual(0ull, modCroppedMemo.mod.P11EnergyHits(), L"HIGH-NEW-01: cropped rebased plane must skip uncropped shared P10");
 				Assert::AreEqual(2ull, modCroppedMemo.mod.P11EnergyFallbacks(), L"HIGH-NEW-01: cropped rebased plane records 2 visible fallbacks");
 				Assert::IsTrue(modCroppedMemo.mod.LastP11EnergyFallback().find("active-picture crop") != std::string::npos);
+				// P6-TR-TESTS (OD-24 = prepair-spec.md E3a): the plane now asks for the P10 CROP variant. This rig's producer answers
+				// with its uncropped frame (stamped full plane), which CheckFit rejects against the crop rect (WrongSize), so the
+				// aliasing guard keeps it out and the visible on-plane split runs on both frames.
+				Assert::AreEqual(2ull, modCroppedMemo.mod.LocalSplitRuns(),
+					L"E3a: an uncropped P10 never serves a crop key; the on-plane split runs once per frame");
 
-				// (c) Negative control: upstreamProcessed=true + rescaled (deband/pulse + rebase) declines visibly
-				//     even when memo offers P10, never re-estimating grain from a processed plane and holding neutral gain.
+				// (c) upstreamProcessed=true (deband ran) + rescaled + CROPPED, the memo offering only an UNCROPPED P10.
+				//     P6-TR-TESTS (OD-23 = prepair-spec.md E1): the superseded pin was "deband/pulse -> decline (early exit)". Under
+				//     E1 the decline here is for the missing product (the uncropped P10 does not fit the crop rect, P11 does not
+				//     span the rebased plane), and a processed plane never takes the on-plane split: neutral, visible, no re-estimate.
 				ModGuard modProc(gpu);
 				TextureRestore::Params pp0 = pc0, pp1 = pc1;
 				pp0.upstreamProcessed = pp1.upstreamProcessed = true;
@@ -3069,13 +3129,34 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf0, pp0, op0, true), Wide(modProc.mod.LastError()).c_str());
 				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf1, pp1, op1, true), Wide(modProc.mod.LastError()).c_str());
 				Assert::IsTrue(op0.planes[0].texture == t0.tex && op1.planes[0].texture == t1.tex,
-					L"upstreamProcessed=true + rescaled must hold exact neutral pass-through (0 GPU passes)");
+					L"upstreamProcessed=true + rescaled + cropped without a fitting product holds exact neutral pass-through (0 GPU passes)");
 				Assert::AreEqual(0ull, modProc.mod.P11EnergyHits(), L"upstreamProcessed=true + rescaled must record 0 P11/P10 hits");
 				Assert::AreEqual(2ull, modProc.mod.P11EnergyFallbacks(), L"upstreamProcessed=true + rescaled must record 2 visible fallbacks");
-				Assert::IsTrue(modProc.mod.LastP11EnergyFallback().find("deband/pulse") != std::string::npos,
-					L"upstreamProcessed=true + rescaled records deband/pulse decline reason");
+				Assert::IsFalse(modProc.mod.LastP11EnergyFallback().empty(), L"E1: the decline has a visible reason");
+				Assert::AreEqual(0ull, modProc.mod.LocalSplitRuns(), L"E1: no on-plane split on a processed plane (no grain re-estimate)");
+				Assert::IsFalse(modProc.mod.LastYieldedToPulse(), L"E1: deband is not a pulse yield");
 				Assert::AreEqual(0.0, MaxAbsDiff(Download(gpu, op1.planes[0].texture), f1), 0.0,
 					L"upstreamProcessed=true + rescaled output is bit-identical to input");
+
+				// (c2) P6-TR-TESTS (OD-23 = prepair-spec.md E1): upstreamProcessed=true (deband ran) + rescaled, UNCROPPED, with the
+				//      shared post-rebase P10 that (b1) used. Texture restore acts on the source product: 2 hits, 0 fallbacks, no
+				//      on-plane split, and (same pixels, history and product; upstreamProcessed gates acquisition only) the output is
+				//      (b1)'s bit for bit. Negative control (production, c9a7edae8 early exit): output == input, which (b1) asserts
+				//      is not its output ("actively restores"). RED at c9a7edae8; GREEN when P-REPAIR blue E1 lands.
+				const Image imgShared = Download(gpu, os1.planes[0].texture);
+				ModGuard modProcShared(gpu);
+				TextureRestore::Params pd0 = ps0, pd1 = ps1;
+				pd0.upstreamProcessed = pd1.upstreamProcessed = true;
+				pl_frame od0{}, od1{};
+				Assert::IsTrue(modProcShared.mod.Apply(gpu, dev.dispatch, pfFull0, pd0, od0, true), Wide(modProcShared.mod.LastError()).c_str());
+				Assert::IsTrue(modProcShared.mod.Apply(gpu, dev.dispatch, pfFull1, pd1, od1, true), Wide(modProcShared.mod.LastError()).c_str());
+				Assert::AreEqual(2ull, modProcShared.mod.P11EnergyHits(), L"E1: after deband the shared post-rebase P10 is acquired");
+				Assert::AreEqual(0ull, modProcShared.mod.P11EnergyFallbacks(), L"E1: after deband with a shared P10 no fallback");
+				Assert::AreEqual(0ull, modProcShared.mod.LocalSplitRuns(), L"E1: the shared product, not an on-plane split");
+				Assert::IsTrue(Download(gpu, od1.planes[0].texture).v == imgShared.v,
+					L"E1: after deband texture restore equals the unprocessed run on the same shared P10, bit for bit");
+				Assert::IsTrue(MaxAbsDiff(imgShared, coarseFull) > 0.5,
+					L"control: the unprocessed run restores (> 0.5 code), so output == input would fail the equality");
 			}
 
 			// Same-input negative control (uncropped): omitting PictureBounds bleeds bar level across boundary.
