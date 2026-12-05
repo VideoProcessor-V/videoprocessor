@@ -24,6 +24,7 @@
 #pragma pop_macro("max")
 #pragma pop_macro("min")
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -55,13 +56,18 @@ namespace Vpv
 				else if (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown)
 				{
 					bool wasActive = false;
+					bool lastHost = false;
 					{
 						std::lock_guard<std::mutex> lock(activeMutex_);
 						wasActive = (activeHosts_.erase(f.host) > 0);
+						lastHost = activeHosts_.empty();
 					}
 					if (!wasActive)
 						return;
 					LogReport("teardown");
+					// The registries are process-global: another active host's rows survive this host's teardown.
+					if (!lastHost)
+						return;
 					if (ComputeOnce::Enabled())
 					{
 						ComputeOnce::Global().Reset();
@@ -123,7 +129,7 @@ namespace Vpv
 
 			std::mutex activeMutex_;
 			std::set<const void*> activeHosts_;
-			bool started_ = false;
+			std::atomic<bool> started_{ false };
 			std::chrono::steady_clock::time_point last_;
 		};
 
