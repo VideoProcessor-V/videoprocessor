@@ -469,6 +469,9 @@ namespace SourceResolutionMonitor
 		void SetRebaseConventionOnly(bool on) { rebaseConventionOnly.store(on, std::memory_order_release); }
 		bool RebaseConventionOnly() const { return rebaseConventionOnly.load(std::memory_order_acquire); }
 		bool ChainEnabled() const { return chainEnabled.load(std::memory_order_acquire); }
+		// Frames for which the chain's per-frame classical snapshot (tracker reference details + the shared frame copy behind
+		// detailAboveAtRatio) was built. Stays 0 while no consumer of it (ChainJointLatch, ChainStepMark) is enabled.
+		uint64_t ChainSnapshotsBuilt() const { return chainSnapshotsBuilt.load(std::memory_order_relaxed); }
 		// The renderer identity (the owner key of VpFrameAnalysis::Host::Owner) whose source frames the estimator reads; nullptr
 		// detaches. Idempotent: a lost registration is made again. OPTIONAL: while no owner was given, Frame() finds it itself (once a
 		// second): the owner is the only renderer with a registered store (VpFrameAnalysis::Host::Owner). With none or several, nothing
@@ -931,6 +934,9 @@ namespace SourceResolutionMonitor
 		const char* NamedHold(double rH, double rV, bool count);
 		std::string ConventionNote() const;              // the Snapshot::conventionNote text ("" = nothing held)
 		std::atomic<bool> chainEnabled{ false };
+		std::atomic<bool> chainJointLatchOn{ false };   // the estimator's effective (gated) joint-latch request, mirrored by SetChainJointLatch
+		std::atomic<bool> chainStepMarkOn{ false };     // the estimator's step-mark request, mirrored by SetChainStepMark
+		std::atomic<uint64_t> chainSnapshotsBuilt{ 0 };
 		std::atomic<unsigned long long> nativeHeldByChain{ 0 };
 		std::string chainHistoryFolder;      // SetHistoryFolder's folder (guarded by `mutex`)
 		std::string chainEvidenceFolder;     // SetChainEvidence's folder ("" = beside the history CSV)
