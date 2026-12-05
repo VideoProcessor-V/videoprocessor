@@ -39,6 +39,8 @@ namespace Cam16LutCache
 	// The derivation is documented at the definition.
 	RebakeDecision Decide(const Key& baked, const Key& next, bool atCut, int outputBits);
 	bool SetTextureSupported();
+	// Exact fallback reason shown when libplacebo lacks pl_mpv_user_shader_set_texture (shared by BindToHook and the host).
+	extern const char* const kSetTextureUnavailableReason;
 
 	class Cache
 	{

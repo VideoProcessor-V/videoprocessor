@@ -779,6 +779,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		return k;
 	}
 
+	const char* const kSetTextureUnavailableReason =
+		"CAM16 3D LUT fallback: PL_VP_MPV_USER_SHADER_SET_TEXTURE unavailable (using analytic path)";
+
 	bool SetTextureSupported()
 	{
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
@@ -929,7 +932,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 #else
 		(void)hook;
 		(void)lut;
-		RecordFallback("CAM16 3D LUT fallback: PL_VP_MPV_USER_SHADER_SET_TEXTURE unavailable (using analytic path)");
+		RecordFallback(kSetTextureUnavailableReason);
 		return false;
 #endif
 	}

@@ -1412,7 +1412,12 @@ const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage:
 			m_appearanceConfigured = true;
 		}
 		m_appearanceHook.Ensure(hookTemplates);
-		if (gpu) m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters, in.atCut, outputBits);
+		// Without pl_mpv_user_shader_set_texture (the stable 7.360 lane) the LUT can never be bound, so baking it only cost GPU work,
+		// VRAM and cold compiles on the render thread; the analytic path was already the one drawn. Record the same visible fallback.
+		if (gpu && Cam16LutCache::SetTextureSupported())
+			m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters, in.atCut, outputBits);
+		else if (gpu)
+			m_appearanceLut.RecordFallback(Cam16LutCache::kSetTextureUnavailableReason);
 	}
 	m_appearanceWanted = in.on;
 	return m_appearanceDecision;
