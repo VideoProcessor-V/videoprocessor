@@ -622,7 +622,7 @@ namespace SourceIdentity
 				return 0.0;
 
 			size_t bitRev[kSegPx];
-			// SID fix M4: the shared U27 unit (core/Radix2Fft.h) builds the tables and runs the transform.
+			// SID fix M4: the shared U28 unit (core/Radix2Fft.h) builds the tables and runs the transform.
 			VpCore::Radix2Fft::BuildBitReverse(n, bitRev);
 			VpCore::Radix2Fft::BuildStageTwiddles(n, twRe, twIm);
 
@@ -634,7 +634,7 @@ namespace SourceIdentity
 				bool done = false;
 				while (!done)
 				{
-					// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+					// Review M5: the shared U28 segment transform and PSD accumulation (core/Radix2Fft.h).
 					VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, winLen, win, n, bitRev, twRe, twIm, re, im);
 					VpCore::Radix2Fft::AccumulatePower(re, im, kLo, kHi, half, false, psd);
 					++totalSegs;

@@ -8,6 +8,7 @@
 #include <VP-V/gui/VpvGuiHost.h>
 #include <VP-V/gui/VpvDialogState.h>
 #include <VP-V/gui/VpvGuiController.h>
+#include <VP-V/gui/HostFallbacks.h>
 #include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/gui/VpvShortcutPolicy.h>
 #include <VP-V/abi/VpvHostCalls.h>
@@ -826,6 +827,45 @@ struct VpvGuiHost::Detail
 		}
 	}
 
+	// CB-D-3: a rejected live reload keeps the old settings; the status line (Fallbacks line: Config status, Ctrl+I) shows it
+	// until the next accepted load, with one notice per rejection episode.
+	static void NoteLiveReloadRejected(CVideoProcessorDlg& dlg, VpvGuiInternal::DialogState& state, const std::string& reason)
+	{
+		state.liveReload.NoteRejected(reason);
+		// The session-wide one-time notice of the Fallbacks machinery is spent here, so only the per-episode notice below speaks.
+		state.fallbackNotices.Take(FallbackStatus::Format({ { Vpv::Gui::LiveReloadStatus::kId, std::string() } }));
+		HostFallbacks::Registry().Engage(Vpv::Gui::LiveReloadStatus::kId, state.liveReload.Line());
+		std::string notice;
+		if (state.liveReload.TakeNotice(&notice))
+		{
+			DebugLog::Log("VP-V live configuration reload notice: %s", notice.c_str());
+			const VpvGui::FallbackNoticeHost host = BuildFallbackHost(dlg);
+			if (host.profileChangeDisplaySeconds == 0)
+			{
+				if (host.showDetail)
+					host.showDetail(CString(CStringA(("Fallback engaged: " + notice).c_str())), host.rendererGeneration);
+			}
+			else if (host.showOverlay)
+			{
+				ProfileChangeOverlay::Item item;
+				item.group = "fallback";
+				item.label = "Fallback engaged";
+				item.value = notice;
+				host.showOverlay({ item }, false, "fallback");
+			}
+		}
+		dlg.PublishActiveProfileStatus();
+	}
+
+	static void NoteLiveReloadAccepted(CVideoProcessorDlg& dlg, VpvGuiInternal::DialogState& state)
+	{
+		if (!state.liveReload.Engaged())
+			return;
+		state.liveReload.NoteAccepted();
+		HostFallbacks::Registry().Release(Vpv::Gui::LiveReloadStatus::kId);
+		dlg.PublishActiveProfileStatus();
+	}
+
 	static bool ReloadAndApplyVpvConfig(CVideoProcessorDlg& dlg,
 		VpvGuiInternal::DialogState& state,
 		const std::string& targetPath,
@@ -836,12 +876,14 @@ struct VpvGuiHost::Detail
 		if (!fresh.Load(targetPath, ConfigFile::ReadPolicy::Fresh))
 		{
 			DebugLog::Log("VP-V live configuration reload failed to read %s", targetPath.c_str());
+			NoteLiveReloadRejected(dlg, state, "could not read " + targetPath);
 			return false;
 		}
 		if (!fresh.GetWarnings().empty())
 		{
 			DebugLog::Log("VP-V live configuration reload rejected (%s): parse warning: %s",
 				targetPath.c_str(), fresh.GetWarnings().front().c_str());
+			NoteLiveReloadRejected(dlg, state, "parse warning: " + fresh.GetWarnings().front());
 			return false;
 		}
 		if (usingSidecar)
@@ -851,6 +893,7 @@ struct VpvGuiHost::Detail
 			{
 				DebugLog::Log("VP-V live configuration reload rejected (%s): %s",
 					targetPath.c_str(), validationErr.c_str());
+				NoteLiveReloadRejected(dlg, state, validationErr);
 				return false;
 			}
 		}
@@ -860,9 +903,11 @@ struct VpvGuiHost::Detail
 			DebugLog::Log("VP-V live configuration reload rejected (%s): %s",
 				targetPath.c_str(), error.c_str());
 			VpvGuiInternal::ClearStagedExtensionSettings(state);
+			NoteLiveReloadRejected(dlg, state, error);
 			return false;
 		}
 		PublishLiveVpvConfig(dlg, state, fresh, reason);
+		NoteLiveReloadAccepted(dlg, state);
 		return true;
 	}
 

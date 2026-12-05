@@ -75,7 +75,7 @@ namespace Vpv
 				impl_.CaptureApplySettings();
 			}
 
-			// W6 fix A3 R2 (owner OD 11-29 ~10:45): capture release first, then VP-V's 15 GPU
+			// W6 fix A3 R2 (owner OD 11-29 ~10:45): capture release first, then VP-V's 16 GPU
 			// releases in exact RetireOutput order (LVR 6391-6397 at 57f9a545a, 6395 included).
 			void ReleaseGpu() override
 			{

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP's queue/timing policy (VP-ONLY, 2026-10-24 draft): the ONE user-set total delay (ADR-0020),

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // First, before any Qt header: the core headers use "slots" as a name, which Qt defines as a macro.
 #include <VP-V/core/SlotRegistry.h>
 
@@ -1156,7 +1158,10 @@ namespace Vpv
 
 		QString DelaySummary(const Host& host, const Table& table, bool vpvOn)
 		{
-			const std::vector<double> rates = DelayBudget::StandardRates();
+			// CF-U1: no live renderer channel carries measured rates or the refresh to the Config (the status lines
+			// mirror the fallback heading only), so none are passed: the plan uses the labelled reference rates.
+			bool referenceRates = false;
+			const std::vector<double> rates = DelayBudget::LadderRates(std::vector<double>(), referenceRates);
 			const double recommended = DelayBudget::BudgetForFrames(table.recommendedFrames, rates);
 			QString text = QStringLiteral(
 				"<b>Total delay.</b> One value, the same at every frame rate, so your AVR's fixed audio delay always matches. "
@@ -1172,6 +1177,9 @@ namespace Vpv
 					"Shorter settings still work: the look-ahead features fall back to fewer frames.")
 					.arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs);
 			}
+			if (referenceRates)
+				text += QStringLiteral("<br>Planned at the reference rates (VP has not measured a source yet), on the "
+					"reference %1 Hz refresh.").arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
 			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
 			const QString delayRoot = Q(table.delaySection);
 			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();

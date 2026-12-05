@@ -273,26 +273,27 @@ namespace Tests
 				ext.OnIngress(c);   // a retired host: nothing happens
 			}
 
-			// LS-IN-CAP item 5 (IN-A-10). Contract (ls-in-cap-spec.md 5): HostBinding's destructor never spins without bound
-			// on an outstanding snapshot copy (LookupFor's shared_ptr); it returns within a bound and
-			// ResyncExtension::LeakedSnapshotsAtTeardown() counts every destructor that hit the bound / found such a copy.
-			// The destructor runs on a teardown thread; the test waits at most kTeardownLimit. If it has not returned by then
-			// the test drops the copy itself (so the base's spin ends and the thread joins) and FAILS rather than hangs.
-			// kTeardownLimit (derived): the legitimate off-render-thread reader sections (SetSealDemand / SealDemanded /
-			// StormHeld / status reads) hold a snapshot for one short locked update, far below one frame at the lowest
-			// capture rate the renderer runs (1 / 23.976 Hz = 41.7 ms), so any stated teardown bound is of that order; 5 s
-			// is over 100 times that, short of the test host's timeout. The base never returns while the copy is held.
-			// Visible (round 2, blue's names): while the count is non-zero the module's Fallbacks status carries a line
-			// beginning "resync_leaked_snapshot" (read through a live renderer's OnStatus); ResetLeakedSnapshotsForTest()
-			// clears it, before (a clean start) and after (no pollution of later tests).
-			// Negative control: a binding destroyed with no outstanding copy leaves the counter unchanged and shows no line.
-			// RED on the base: LeakedSnapshotsAtTeardown does not exist; behaviourally ~HostBinding spins on
-			// use_count() > 1 until the copy is dropped.
-			TEST_METHOD(HostBindingTeardownWithALeakedSnapshotIsBoundedAndCounted)
+			// LS-IN-CAP item 5 (IN-A-10). Contract (ls-in-cap-spec.md 5, as built after the train review): the slot table holds
+			// weak_ptr; off-thread readers use the state only inside a scoped Section (HostResync::inSection raised); teardown
+			// unregisters, marks the state not alive, waits for inSection == 0 (unbounded: a section is a short, legitimate use),
+			// then counts a STORED copy (use_count > 1 outside any section) in ResyncExtension::LeakedSnapshotsAtTeardown(), shows a
+			// Fallbacks line beginning "resync_leaked_snapshot" and parks the state (never freed) so the copy stays memory-safe.
+			// Asserted here:
+			//   - a stored copy (LookupFor's shared_ptr, kept past the teardown) does NOT delay the destructor: it returns
+			//     within kTeardownLimit, the counter rises by 1, the line shows, and the copy is inert: HostAlive() false,
+			//     Sealing() false (no Shadow access), inSection 0; LookupFor(host) is null after the teardown;
+			//   - negative control: no stored copy -> the destructor returns, nothing counted, no line.
+			// The destructor runs on a teardown thread; if it has not returned within kTeardownLimit the test drops the copy itself
+			// (so a spinning destructor ends and the thread joins) and FAILS rather than hangs.
+			// kTeardownLimit (derived): with no section open the teardown is an unregister plus a count, microseconds; one frame
+			// at the lowest capture rate the renderer runs is 1 / 23.976 Hz = 41.7 ms; 5 s is over 100 times that and short of the
+			// test host's timeout. The base never returns while the copy is held (it spins on use_count() > 1).
+			// ResetLeakedSnapshotsForTest() clears the count before (a clean start) and after (no pollution of later tests).
+			// RED on the base: LeakedSnapshotsAtTeardown / ResetLeakedSnapshotsForTest / HostAlive do not exist; behaviourally the
+			// destructor spins on the stored copy.
+			TEST_METHOD(HostBindingTeardownWithAStoredSnapshotReturnsAndIsCountedAndTheCopyIsInert)
 			{
 				constexpr std::chrono::milliseconds kTeardownLimit(5000);
-				// Runs `teardown` on its own thread; true when it returned within the limit. Otherwise `unstick` runs
-				// first (so the thread can finish) and the result is false.
 				ResyncExtension ext;
 				FakeRenderer live;
 				auto leakLineShown = [&]()
@@ -306,6 +307,8 @@ namespace Tests
 				ResyncExtension::ResetLeakedSnapshotsForTest();
 				Assert::IsFalse(leakLineShown(), L"clean start: no leaked-snapshot line");
 				struct ResetAtExit { ~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); } } resetAtExit;   // also when an assert throws
+				// Runs `teardown` on its own thread; true when it returned within the limit. Otherwise `unstick` runs
+				// first (so the thread can finish) and the result is false.
 				auto boundedTeardown = [&kTeardownLimit](const std::function<void()>& teardown, const std::function<void()>& unstick)
 				{
 					std::atomic<bool> returned{ false };
@@ -341,15 +344,97 @@ namespace Tests
 				std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
 				Assert::IsTrue(binding->Registered());
 				std::shared_ptr<Vpv::Resync::HostResync> leaked = ResyncExtension::LookupFor(&key);
-				Assert::IsTrue(leaked != nullptr, L"the snapshot copy");
+				Assert::IsTrue(leaked != nullptr, L"the stored snapshot copy");
+				Assert::IsTrue(leaked->HostAlive(), L"alive while the binding lives");
 				const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
 				const bool inTime = boundedTeardown([&]() { binding.reset(); }, [&]() { leaked.reset(); });
-				Assert::IsTrue(inTime, L"a leaked snapshot copy must not hang the HostBinding destructor (bounded wait or weak_ptr readers)");
+				Assert::IsTrue(inTime, L"a stored snapshot copy must not hold up the HostBinding destructor");
 				Assert::AreEqual<uint64_t>(before + 1, ResyncExtension::LeakedSnapshotsAtTeardown(),
 					L"the destructor that met an outstanding copy is counted once");
 				Assert::IsNull(ResyncExtension::For(&key), L"the host is unregistered all the same");
+				Assert::IsTrue(ResyncExtension::LookupFor(&key) == nullptr, L"LookupFor finds nothing after the teardown");
+				Assert::IsFalse(leaked->HostAlive(), L"the stored copy is inert: not alive");
+				Assert::IsFalse(leaked->Sealing(), L"the stored copy is inert: not sealing (no Shadow access)");
+				Assert::AreEqual(0, static_cast<int>(leaked->inSection.load()), L"the stored copy holds no section");
 				Assert::IsTrue(leakLineShown(), L"the leak is a visible Fallbacks line (resync_leaked_snapshot ...)");
 				leaked.reset();
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				Assert::IsFalse(leakLineShown(), L"reset for the following tests");
+			}
+
+			// LS-IN-CAP item 5 (IN-A-10), the other half of the contract: teardown waits for an OPEN reader section to end.
+			// A live Section is internal to ResyncExtension.cpp (made only by SnapshotFor), so a helper thread stands in for one by
+			// raising HostResync::inSection on a stored copy - exactly the counter a Section raises - and lowering it on command.
+			// Bars (derived): with no section open the destructor returns in microseconds (the negative control of the method
+			// above); kHeld = 300 ms is over 7 frames at 23.976 Hz, so a destructor still running after kHeld is waiting on the
+			// section, not slow. After the section ends it must return within kTeardownLimit (5 s, as above); otherwise the test
+			// lowers the counter and drops the copy itself so the thread can join, and FAILS rather than hangs.
+			// After the wait the stored copy counts once (+1, line shown) and is inert; ResetLeakedSnapshotsForTest clears it.
+			// RED on the base: inSection / HostAlive / LeakedSnapshotsAtTeardown do not exist.
+			TEST_METHOD(HostBindingTeardownWaitsForAnOpenSectionThenCountsTheStoredCopy)
+			{
+				constexpr std::chrono::milliseconds kHeld(300);
+				constexpr std::chrono::milliseconds kTeardownLimit(5000);
+				ResyncExtension ext;
+				FakeRenderer live;
+				auto leakLineShown = [&]()
+				{
+					const std::string prefix = "resync_leaked_snapshot";
+					for (const std::string& line : StatusLines(ext, &live, RE::StatusKind::Fallbacks))
+						if (line.compare(0, prefix.size(), prefix) == 0)
+							return true;
+					return false;
+				};
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				struct ResetAtExit { ~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); } } resetAtExit;   // also when an assert throws
+
+				VpResync::Shadow shadow;
+				VpResync::Drive drive;
+				int key = 0;
+				std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
+				Assert::IsTrue(binding->Registered());
+				std::shared_ptr<Vpv::Resync::HostResync> copy = ResyncExtension::LookupFor(&key);
+				Assert::IsTrue(copy != nullptr, L"the stored copy the stand-in section is raised on");
+
+				// The stand-in reader section on a helper thread: raise, hold until told, lower.
+				std::atomic<bool> raised{ false }, endSection{ false }, lowered{ false };
+				std::thread reader([&]()
+				{
+					copy->inSection.fetch_add(1, std::memory_order_acq_rel);
+					raised.store(true, std::memory_order_release);
+					while (!endSection.load(std::memory_order_acquire))
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					copy->inSection.fetch_sub(1, std::memory_order_acq_rel);
+					lowered.store(true, std::memory_order_release);
+				});
+				while (!raised.load(std::memory_order_acquire))
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+				const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
+				std::atomic<bool> returned{ false };
+				std::thread teardown([&]() { binding.reset(); returned.store(true, std::memory_order_release); });
+				std::this_thread::sleep_for(kHeld);
+				const bool returnedWhileHeld = returned.load(std::memory_order_acquire);
+				endSection.store(true, std::memory_order_release);
+				const auto deadline = std::chrono::steady_clock::now() + kTeardownLimit;
+				while (!returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				const bool returnedAfter = returned.load(std::memory_order_acquire);
+				reader.join();
+				if (!returnedAfter)
+					copy.reset();   // unstick a destructor still waiting on the copy, so the join cannot hang
+				teardown.join();
+				Assert::IsFalse(returnedWhileHeld, L"the destructor must wait while a reader section is open");
+				Assert::IsTrue(lowered.load(), L"the stand-in section ended");
+				Assert::IsTrue(returnedAfter, L"once the section ended the destructor returns");
+				Assert::AreEqual<uint64_t>(before + 1, ResyncExtension::LeakedSnapshotsAtTeardown(),
+					L"after the wait the stored copy is counted once");
+				Assert::IsTrue(leakLineShown(), L"and shown (resync_leaked_snapshot ...)");
+				Assert::IsTrue(ResyncExtension::LookupFor(&key) == nullptr, L"unregistered");
+				Assert::IsFalse(copy->HostAlive(), L"the stored copy is inert: not alive");
+				Assert::IsFalse(copy->Sealing(), L"the stored copy is inert: not sealing");
+				Assert::AreEqual(0, copy->inSection.load(), L"no section left open");
+				copy.reset();
 				ResyncExtension::ResetLeakedSnapshotsForTest();
 				Assert::IsFalse(leakLineShown(), L"reset for the following tests");
 			}

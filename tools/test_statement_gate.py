@@ -23,7 +23,7 @@ Verifies:
      methods (Vpv::Renderer::*) and generic VP-V classes pass cleanly.
   9. Lexer hygiene: comments, block comments, strings, C++11 raw strings, and
      digit separators never forge statements or violations.
- 10. OVERLONG-SEAM-LINE exact 180-char boundary, comment/log-string exemptions,
+ 10. OVERLONG-SEAM-LINE exact 160-char boundary (rule 13), comment/log-string exemptions,
      and code-stuffed log call rejection.
  11. End-to-end git repo CLI: clean Stage-C seam + XML <Import> + regraft-landed.json
      + exact budget passes --enforce (exit 0); budget overrun exits 1; --base
@@ -361,17 +361,24 @@ class StatementCounterUnitTests(unittest.TestCase):
         self.assertEqual(res["exec_stmts"], 3)
 
     def test_09_overlong_seam_line_boundary_and_exemptions(self):
-        # Exactly 180 chars of code -> PASS
-        pad_180 = "    VpvHostAccess::Call(" + "a" * (180 - len("    VpvHostAccess::Call();")) + ");"
-        self.assertEqual(len(pad_180), 180)
-        res_180 = gate.analyze_cpp_text("void f() {\n" + pad_180 + "\n}\n", "Bill.cpp", target_lines={2})
-        self.assertEqual(res_180["violations"], [])
+        # SW-TOOLS T-23: the bar is OPERATING-RULES rule 13's "line packing: > 160 chars" (was 180, which let a
+        # 161..180-char seam line through the gate that rule 13 forbids).
+        # Exactly 160 chars of code -> PASS
+        pad_160 = "    VpvHostAccess::Call(" + "a" * (160 - len("    VpvHostAccess::Call();")) + ");"
+        self.assertEqual(len(pad_160), 160)
+        res_160 = gate.analyze_cpp_text("void f() {\n" + pad_160 + "\n}\n", "Bill.cpp", target_lines={2})
+        self.assertEqual(res_160["violations"], [])
 
-        # 181 chars of code -> FAIL OVERLONG-SEAM-LINE
-        pad_181 = "    VpvHostAccess::Call(" + "a" * (181 - len("    VpvHostAccess::Call();")) + ");"
-        self.assertEqual(len(pad_181), 181)
-        res_181 = gate.analyze_cpp_text("void f() {\n" + pad_181 + "\n}\n", "Bill.cpp", target_lines={2})
-        self.assertEqual([v["gate"] for v in res_181["violations"]], ["OVERLONG-SEAM-LINE"])
+        # 161 chars of code -> FAIL OVERLONG-SEAM-LINE
+        pad_161 = "    VpvHostAccess::Call(" + "a" * (161 - len("    VpvHostAccess::Call();")) + ");"
+        self.assertEqual(len(pad_161), 161)
+        res_161 = gate.analyze_cpp_text("void f() {\n" + pad_161 + "\n}\n", "Bill.cpp", target_lines={2})
+        self.assertEqual([v["gate"] for v in res_161["violations"]], ["OVERLONG-SEAM-LINE"])
+
+        # The old bar's band (161..180) fails too.
+        pad_180 = "    VpvHostAccess::Call(" + "a" * (180 - len("    VpvHostAccess::Call();")) + ");"
+        res_180 = gate.analyze_cpp_text("void f() {\n" + pad_180 + "\n}\n", "Bill.cpp", target_lines={2})
+        self.assertEqual([v["gate"] for v in res_180["violations"]], ["OVERLONG-SEAM-LINE"])
 
         # >180 char pure comment line -> EXEMPT
         long_comment = "    // " + "x" * 220

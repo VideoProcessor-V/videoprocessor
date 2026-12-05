@@ -9783,6 +9783,7 @@ struct LibplaceboVideoRenderer::Impl
 		const std::vector<ConfiguredShaderRule>& selection,
 		uint64_t rendererGeneration)
 	{
+		VpvHostAccess::OnShaderSelection(*this, selector, selection); // VPV-HOOK
         // A profile toggle is not a new GPU pipeline. Keep successful exact
         // contracts so returning to NLS/NLS+ does not flash through safe fit.
         nlsPreparation.Invalidate(false);

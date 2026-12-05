@@ -151,8 +151,10 @@ inline const std::vector<ProductRow>& ProductRows()
         // (a placeholder publishes "absent"), so every consumer's read path finds them absent and takes its classical form visibly.
         { kP7gCameraGuide, "motion/estimation/global_model", kExpectedCameraUnit, "camera guide (camera worker)" },
         { kCodingEvidence, "input/source_analysis/regions", kExpectedCodingEvidenceUnit, "CPU per-tile owner fill (CodingEvidence.cpp); GPU fused pass reserved" },
-        { kQualityPattern, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit, "reserved (lane CPU job)" },
-        { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit, "reserved (lane CPU job)" },
+        { kQualityPattern, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
+          "lane CPU job (quality_pattern/QualityPatternProducer)" },
+        { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
+          "lane CPU job (quality_pattern/QualityPatternProducer)" },
         { kRefinedField, "motion/estimation/refine", kExpectedFieldRefineUnit, "reserved (field refine pass after P3)" },
         { kTdAnchorRefs, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
         { kTdDelta, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
@@ -641,6 +643,13 @@ inline const std::vector<ProductFlag>& ProductFlags()
           "actual input = the FrameQuality view of the P5 monitor tiles (modules/input/source_analysis/identity/FrameQuality.h); P5 stays the declared monitor snapshot" },
         { kQualityPatternCausal, kP5MonitorTiles, FlagKind::ViewIsActual, "C9b",
           "actual input = the FrameQuality view of the P5 monitor tiles (modules/input/source_analysis/identity/FrameQuality.h); P5 stays the declared monitor snapshot" },
+        // FP3: the producer reads P16 through the per-frame CPU summary (CodingEvidence::SummaryRegistry), not through the lane slot bytes.
+        { kQualityPattern, kCodingEvidence, FlagKind::ViewIsActual, "C9b",
+          "actual input = the per-frame CPU summary of the fused P16 grids (modules/input/source_analysis/regions/CodingEvidence.h SummaryRegistry, "
+          "read back by CodingEvidenceSummaryReadback.h); the declaration keeps the P16 pins so the grids exist for frames N .. N + 2" },
+        { kQualityPatternCausal, kCodingEvidence, FlagKind::ViewIsActual, "C9b",
+          "actual input = the per-frame CPU summary of the fused P16 grids (modules/input/source_analysis/regions/CodingEvidence.h SummaryRegistry, "
+          "read back by CodingEvidenceSummaryReadback.h); the declaration keeps the P16 pin so the grid exists for frame N" },
         // D3: P7 reads P2 through IVectorEngine::FlowOf (pair id recorded) and declares only P4 (by design).
         { kP7CameraFit, kP2VectorPair, FlagKind::ExternalView, "C3",
         	"external view: P2 via FlowOf (modules/motion/estimation/global_model/link/CameraExtension.cpp ahead fit); pair id recorded, not a declared input" },

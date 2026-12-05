@@ -168,6 +168,10 @@ namespace VpLaneProducts
 		// CE-1: whether any consumer reads the kernel's optional extra output (the dispatcher sets it at every Configure, render
 		// thread). A kernel with no optional output ignores it; the default for a kernel nobody told is "wanted".
 		virtual void SetOptionalOutputDemand(bool wanted) { (void)wanted; }
+		// FP3: whether a P15 / P15c node is in the lane graph, so the kernel's optional output is also wanted as a CPU summary per frame
+		// (the P16 readback + reduction of CodingEvidenceSummaryReadback.h). Set at every Configure with SetOptionalOutputDemand, render
+		// thread. A kernel without such an output ignores it; the default for a kernel nobody told is "not wanted".
+		virtual void SetSummaryDemand(bool wanted) { (void)wanted; }
 		// A plain status line (not a fallback: nothing is degraded) the kernel wants on the lane status, "" = none.
 		virtual std::string StatusNote() const { return std::string(); }
 	};

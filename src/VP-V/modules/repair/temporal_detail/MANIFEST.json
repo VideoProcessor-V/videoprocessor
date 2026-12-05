@@ -17,6 +17,7 @@
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2BlendMath.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h",
+    "src/VP-V/modules/repair/temporal_detail/v2/TdV2FrameRoleInput.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h",
     "src/VP-V/modules/repair/temporal_detail/v2/TdV2GrainQ5.h",

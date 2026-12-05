@@ -19,6 +19,14 @@ namespace FallbackCatalog
 		return Engaged("source resolution held", note + "; the native size is rendered");
 	}
 
+	Decision SourceResolutionGpu(const std::string& error)
+	{
+		if (error.empty())
+			return Released("source resolution GPU");
+		return Engaged("source resolution GPU", "the source-resolution monitor's GPU step failed (" + error +
+			"); no new reading for about a minute, then it tries again");
+	}
+
 	Decision GeometryDetectUnknown(const std::string& unknownIds)
 	{
 		if (unknownIds.empty())
@@ -149,6 +157,13 @@ namespace FallbackCatalog
 		std::snprintf(buffer, sizeof(buffer), "%.0f s", pauseSeconds);
 		return Engaged("re-base", std::string("paused after a failure: native frames for ") + buffer +
 			(error.empty() ? std::string() : " (" + error + ")"));
+	}
+
+	Decision RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause)
+	{
+		if (!rebaseWanted || !forced)
+			return Released("re-base factor");
+		return Engaged("re-base factor", "not applied while " + cause + " runs (the picture keeps its native size)");
 	}
 
 	Decision RebaseExtraNative(const std::string& error)
@@ -420,13 +435,22 @@ namespace FallbackCatalog
 			engaged = false;
 		if (!engaged)
 			return Released(id);
-		return Engaged(id, std::string(without) + " (worker exception" + (what.empty() ? std::string() : ": " + what) +
-			"); retrying each batch");
+		return Engaged(id, std::string(without) + " (" + cause + (what.empty() ? std::string() : ": " + what) +
+			(showCount ? "; " + std::to_string(failures) + " so far" : std::string()) + "); " + retry);
 	}
 
 	LookAheadFailures MotionAheadWorker() { return LookAheadFailures("motion look-ahead", "no optical-flow look-ahead for some frames"); }
 	LookAheadFailures SourceResolutionWorker() { return LookAheadFailures("source resolution look-ahead", "resolution judged on arrival only"); }
 	LookAheadFailures PreEstimateHookFailures() { return LookAheadFailures("vector_engine_hook", "camera guidance skipped for some pairs"); }
+
+	LookAheadFailures DejudderPairUnpackFailures()
+	{
+		LookAheadFailures f("de-judder pair unpack", "de-judder pair unpack failed: frames shown without the GPU pair");
+		f.cause = "GPU unpack failed";
+		f.retry = "each pair is tried again";
+		f.showCount = true;
+		return f;
+	}
 
 	Decision DiagnosticOverrides(const std::vector<std::string>& names)
 	{
@@ -597,9 +621,9 @@ namespace FallbackCatalog
 	{
 		if (!adaptiveRequested || (newFailures == 0 && !ssimShaderMissing))
 			return Released("output scaling");
-		return Engaged("output scaling", ssimShaderMissing ?
-			"libplacebo downscaler (SSimDownscaler not in the shader list)" :
-			"plain SSIM (adaptive downscale failed on the GPU)");
+		if (ssimShaderMissing)
+			return Engaged("output scaling", "libplacebo downscaler (SSimDownscaler not in the shader list)");
+		return Engaged("output scaling: GPU failure", "plain SSIM (adaptive downscale failed on the GPU)");
 	}
 
 	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
@@ -608,10 +632,10 @@ namespace FallbackCatalog
 		if (!requested)
 			return Released("output scaling");
 		if (failureHeld)
-			return Engaged("output scaling", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
+			return Engaged("output scaling: GPU failure", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
 				(scalerError.empty() ? std::string() : ": alias-safe ScalerPass: " + scalerError) + ")");
 		if (motionFloor)
-			return Engaged("output scaling", "adaptive upscale: no vectors, alias-safe weight (" +
+			return Engaged("output scaling: missing input", "adaptive upscale: no vectors, alias-safe weight (" +
 				(motionCause.empty() ? std::string("no motion map") : motionCause) + ")");
 		return Released("output scaling");
 	}
@@ -640,6 +664,14 @@ namespace FallbackCatalog
 	{
 		return requested && !open ? Engaged("early upload", "the render upload" +
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
+	}
+
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot)
+	{
+		if (framesWithoutSlot == 0)
+			return Released("early upload pool full");
+		return Engaged("early upload pool full", std::to_string(framesWithoutSlot) +
+			" frame(s) found every early-upload slot busy and took the render upload");
 	}
 
 	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
@@ -1163,6 +1195,7 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload pool full",
 			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
@@ -1190,9 +1223,12 @@ namespace FallbackCatalog
 			"output range",
 			"output request",
 			"output scaling",
+			"output scaling: GPU failure",
+			"output scaling: missing input",
 			"output.encoding_repair",
 			"presentation",
 			"re-base",
+			"re-base factor",
 			"refresh rate",
 			"repair.temporal_detail.unwired",
 			"resync_seal",
@@ -1230,6 +1266,7 @@ namespace FallbackCatalog
 			"skeleton_vram_users",
 			"source geometry detect",
 			"source range override",
+			"source resolution GPU",
 			"source resolution held",
 			"source resolution look-ahead",
 			"source_stats_walk",
@@ -1243,7 +1280,34 @@ namespace FallbackCatalog
 			"vector_engine_global",
 			"vector_engine_hook",
 			"vector_engine_producer",
-			"vp deband"
+			"vp deband",
+			"de-judder pair unpack",
+			"4K route",
+			"S2 placeholder stage",
+			"calibration LUT BTB/WTW",
+			"entrance GPU drain",
+			"grain split fill",
+			"grain split storage",
+			"grain split unit6",
+			"libplacebo errors",
+			"light_level_display",
+			"light_level_frame",
+			"light_level_smoothing",
+			"motion long pair",
+			"motion refinement",
+			"motion warm-up",
+			"motion.u7_scene",
+			"picture precision",
+			"pipeline order",
+			"pipeline settings",
+			"product textures",
+			"rate assumed",
+			"re-base warm-up",
+			"region_stats_bands",
+			"region_stats_display",
+			"region_stats_source_bits",
+			"scratch_arena",
+			"skeleton_gpu"
 		};
 		std::vector<std::string> out;
 		out.reserve(sizeof(kIds) / sizeof(kIds[0]));

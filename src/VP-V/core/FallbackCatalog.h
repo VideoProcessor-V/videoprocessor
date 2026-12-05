@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/core/FallbackStatus.h>
@@ -57,6 +59,8 @@ namespace FallbackCatalog
 
 	// ---- input.source_resolution: a held re-base (SID r2) ----------------------------------------
 	Decision SourceResolutionHeld(const std::string& note);
+	// IN-S17: the source-resolution monitor's GPU step failed (its Snapshot::error; empty = no failure).
+	Decision SourceResolutionGpu(const std::string& error);
 
 	// ---- input.source_analysis: source_geometry_detect named unknown entries (SID r2) -----------
 	Decision GeometryDetectUnknown(const std::string& unknownIds);
@@ -112,6 +116,8 @@ namespace FallbackCatalog
 	struct RebaseFactors { double x = 1.0; double y = 1.0; };
 	RebaseFactors EffectiveRebaseFactors(bool rebaseRuns, double factorX, double factorY);
 	Decision RebasePaused(bool paused, double pauseSeconds, const std::string& error);
+	// CB-B-8: a wanted re-base forced to factor 1 while smooth motion or deinterlacing runs (cause names which); behaviour unchanged.
+	Decision RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause);
 	Decision RebaseExtraNative(const std::string& error);
 	Decision DetailPulseFailed(bool failed, const std::string& error);
 	Decision TextureRestoreFailed(bool failed, const std::string& error);
@@ -194,12 +200,18 @@ namespace FallbackCatalog
 		unsigned goodSince = 0;
 		bool engaged = false;
 		std::string what;
+		// Heading wording; the defaults are the look-ahead workers'. showCount appends the failure count N.
+		const char* cause = "worker exception";
+		const char* retry = "retrying each batch";
+		bool showCount = false;
 		LookAheadFailures(const char* idIn, const char* withoutIn) : id(idIn), without(withoutIn) {}
 		Decision Note(bool failed, const std::string& whatIn = std::string(), unsigned releaseAfterGood = 8);
 	};
 	LookAheadFailures MotionAheadWorker();
 	LookAheadFailures SourceResolutionWorker();
 	LookAheadFailures PreEstimateHookFailures();
+	// CB-A-4: failed GPU unpacks of the de-judder's pair frames (the shown frame is unaffected); heading carries the count.
+	LookAheadFailures DejudderPairUnpackFailures();
 
 	// ---- control.diagnostics: diagnostic overrides (bug hunt 39 #6) -----------------------------
 	Decision DiagnosticOverrides(const std::vector<std::string>& names);
@@ -239,12 +251,17 @@ namespace FallbackCatalog
 	Decision AppearanceCalibrationLut(bool conflict);
 	Decision AppearanceOutputTransfer(bool unsupported);
 	Decision AppearanceLut(bool fallback, const std::string& reason = std::string());
+	// CB-A-6: "output scaling" is split so a second kind of downgrade is not hidden behind the first one's once-per-id notice.
+	// Entries of one frame are exclusive (the stage returns one decision); the host releases the other two when it engages one.
+	inline constexpr const char* kOutputScalingIds[] = { "output scaling", "output scaling: GPU failure", "output scaling: missing input" };
 	Decision OutputScaling(bool adaptiveRequested, unsigned long long newFailures, bool ssimShaderMissing);
 	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
 		const std::string& motionCause);
 	Decision NativeReadback(unsigned liveWithoutFence, unsigned long long copiesIssuedLate, unsigned long long signalsRefused = 0,
 		unsigned long long framesNotEnded = 0);
 	Decision EarlyUpload(bool requested, bool open, const std::string& error);
+	// IN-C3: every frame that found no free early-upload slot (cumulative since the early upload opened).
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot);
 	// IN-A-09: engaged while the early-upload pool has counted reader-detach timeouts (the reader's GPU work had not
 	// completed within the bounded wait, so its slots stay held until its fence completes).
 	Decision EarlyUploadReaderDetach(unsigned long long timeouts);

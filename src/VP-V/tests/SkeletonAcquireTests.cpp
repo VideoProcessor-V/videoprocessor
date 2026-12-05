@@ -491,6 +491,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(DeviceBudgetGrantAndFenceRetire)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			m.SetGpuDispatcherPresent(true);
 			int calls = 0;
@@ -532,6 +533,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(NoDispatcherOwnershipAndCausesAreVisible)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			int gpuCalls = 0;
 			Assert::IsTrue(SkeletonMemo::OwnerUnitOf(kP1HalfLuma) == kLaneUnit, L"P1 is owned by the lane unit (catalog)");
@@ -590,6 +592,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(ReentrancyAndLaneCauses)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			AcquireCause inner = AcquireCause::None;
 			OwnerFill f;
 			f.fill = [&inner](const OwnerFillRequest& r, SkeletonMemo& memo, OwnerFillOutput& out) {
@@ -620,6 +623,7 @@ namespace SkeletonAcquireTestsNs
 			LaneRig r;
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(&r.reg);
 			BindLaneToMemo(r.lane, m);
 			Assert::IsTrue(m.HasOwnerFill(kP1HalfLuma, AcquireForm::Cpu) && m.HasOwnerFill(kP4SourceStats, AcquireForm::Cpu) && m.Refusals() == 0,
@@ -656,6 +660,7 @@ namespace SkeletonAcquireTestsNs
 			LaneRig r;
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));   // the lane has not run (no pump)
 			const AcquireResult a = m.Acquire(kP4SourceStats, 0, AcquireForm::Cpu);
@@ -685,6 +690,7 @@ namespace SkeletonAcquireTestsNs
 			r.AddLaggedCpuProduct();
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));
 			const AcquireResult a = m.Acquire(kP5MonitorTiles, 0, AcquireForm::Cpu);
@@ -727,6 +733,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(r.Configure(), L"built");
 			Assert::IsFalse(r.lane.HasGpuDispatcher(), L"the lane has no GPU dispatcher");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDevice(&device);
 			Assert::IsTrue(m.HasGpuDevice(), L"the owner device is attached");
 			m.SetGpuBudget(true, 1u << 20);
@@ -747,6 +754,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(r.Configure(), L"built");
 			Assert::IsFalse(r.lane.HasGpuDispatcher(), L"the lane has no GPU dispatcher");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsFalse(m.HasGpuDevice(), L"no owner device");
 			m.SetGpuBudget(true, 1u << 20);
 			int gpuCalls = 0;
@@ -1196,6 +1204,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(OnSealSinglePassMatchesAllThreePredicates)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetKeepFrames(2u);   // back = 2 -> EdgeLocked(10, 0) = 8; EdgeLocked(10, 6) = 4
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -1333,6 +1342,7 @@ namespace SkeletonAcquireTestsNs
 		{
 			ComputeOnceScope co(true);
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			int texA = 0;
 			int texB = 0;
 			void* current = &texA;
@@ -1419,6 +1429,7 @@ namespace SkeletonAcquireTestsNs
 			const uint64_t n = 21;
 			{
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				m.SetGpuDispatcherPresent(true);
 				m.SetGpuBudget(true, 1u << 20);
 				static int ownedTex = 0;
@@ -1461,6 +1472,7 @@ namespace SkeletonAcquireTestsNs
 					}
 				} device;
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				m.SetGpuDispatcherPresent(true);
 				m.SetGpuBudget(true, 1u << 20);
 				m.SetGpuDevice(&device);
@@ -1912,6 +1924,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::AreEqual<uint64_t>(256, planeBytes);
 
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -2314,6 +2327,7 @@ namespace SkeletonAcquireTestsNs
 			// 3. POD1-M2: stale GPU spot with readFence > completed defers destruction via retired_ at OnSeal().
 			{
 				SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				memo.SetGpuDispatcherPresent(true);
 				memo.SetGpuBudget(true, 1024);
 				uint64_t completedFence = 0;
@@ -2409,6 +2423,118 @@ namespace SkeletonAcquireTestsNs
 			const AcquireResult r3 = memo.Acquire(kP10GrainSplit, 43u, AcquireForm::Cpu);
 			Assert::IsTrue(r3.Ok() && r3.status == AcquireStatus::FilledAtRead, L"negative control: non-discarded seq fills");
 			Assert::AreEqual(2, starts.load());
+		}
+	};
+	// SW-HOSTCORE item 3 (CORE-7): before the skeleton declares the render thread (SetRenderThread, every Begin), NO thread is the
+	// render thread: a GPU form and a renderThreadOnly fill are Unavailable(WrongThread) on every thread, visible and counted.
+	// After the declaration only the declared thread is served; CPU forms stay Acquire-able from any thread throughout.
+	namespace UndeclaredRenderThread
+	{
+		// A memo whose GPU form of P1 (the lane unit's product) would be served on the render thread: an owner fill, a
+		// dispatcher and a ledger grant large enough for the fill (64 bytes of 1 MiB), so WrongThread is the only refusal left.
+		void ArmGpu(SkeletonMemo& m, int* gpuCalls)
+		{
+			Assert::IsTrue(m.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Gpu, kLaneUnit, GpuFill(gpuCalls, 64))
+				== SkeletonMemo::Registration::Registered, L"GPU owner registered");
+			m.SetGpuDispatcherPresent(true);
+			m.SetGpuBudget(true, 1u << 20);
+		}
+
+		// A render-thread-bound CPU fill (OwnerFill::renderThreadOnly, the lane's CPU live computes).
+		OwnerFill RenderThreadOnlyFill(std::atomic<int>* calls)
+		{
+			OwnerFill f = CountingFill(calls);
+			f.renderThreadOnly = true;
+			return f;
+		}
+
+		AcquireResult OnWorker(SkeletonMemo& m, ProductId id, uint64_t seq, AcquireForm form)
+		{
+			AcquireResult r;
+			std::thread worker([&]() { r = m.Acquire(id, seq, form); });
+			worker.join();
+			return r;
+		}
+
+		bool OnRenderThreadOnWorker(const SkeletonMemo& m)
+		{
+			bool on = true;
+			std::thread worker([&]() { on = m.OnRenderThread(); });
+			worker.join();
+			return on;
+		}
+
+		bool IsWrongThread(const AcquireResult& r)
+		{
+			return r.status == AcquireStatus::Unavailable && r.cause == AcquireCause::WrongThread;
+		}
+	}
+
+	TEST_CLASS(SkeletonAcquireUndeclaredRenderThreadTests)
+	{
+	public:
+		// RED on e25669215: "none declared = every thread counts as the render thread", so both GPU Acquires are FilledAtRead.
+		TEST_METHOD(GpuFormBeforeSetRenderThreadIsWrongThreadOnEveryThread)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			int gpuCalls = 0;
+			ArmGpu(m, &gpuCalls);
+			Assert::IsFalse(m.OnRenderThread(), L"undeclared: this thread is not the render thread");
+			Assert::IsFalse(OnRenderThreadOnWorker(m), L"undeclared: a worker is not the render thread");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP1HalfLuma, 1, AcquireForm::Gpu)), L"worker GPU Acquire: WrongThread");
+			Assert::IsTrue(IsWrongThread(m.Acquire(kP1HalfLuma, 2, AcquireForm::Gpu)), L"this thread, undeclared: WrongThread");
+			Assert::AreEqual(0, gpuCalls, L"no GPU fill ran off a declared render thread");
+			Assert::IsTrue(m.CountersOf(kP1HalfLuma).unavailable[size_t(AcquireCause::WrongThread)] == 2, L"both refusals counted");
+		}
+
+		// RED on e25669215: the renderThreadOnly fill runs (FilledAtRead) on a worker and on this thread while undeclared.
+		TEST_METHOD(RenderThreadOnlyFillBeforeSetRenderThreadIsWrongThreadOnEveryThread)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			std::atomic<int> calls{ 0 };
+			Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, RenderThreadOnlyFill(&calls))
+				== SkeletonMemo::Registration::Registered, L"render-thread-bound owner registered");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP10GrainSplit, 1, AcquireForm::Cpu)), L"worker: WrongThread");
+			Assert::IsTrue(IsWrongThread(m.Acquire(kP10GrainSplit, 2, AcquireForm::Cpu)), L"this thread, undeclared: WrongThread");
+			Assert::AreEqual(0, calls.load(), L"the render-thread-bound fill never ran undeclared");
+		}
+
+		// Guard (passes on e25669215): after SetRenderThread the declared thread is served and a worker is still WrongThread.
+		TEST_METHOD(DeclaredRenderThreadIsServedAndAWorkerStaysWrongThread)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			int gpuCalls = 0;
+			ArmGpu(m, &gpuCalls);
+			std::atomic<int> calls{ 0 };
+			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, RenderThreadOnlyFill(&calls));
+			m.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(m.OnRenderThread(), L"declared: this thread is the render thread");
+			Assert::IsFalse(OnRenderThreadOnWorker(m), L"declared: a worker is not");
+			const AcquireResult g = m.Acquire(kP1HalfLuma, 1, AcquireForm::Gpu);
+			Assert::IsTrue(g.status == AcquireStatus::FilledAtRead && g.gpu.Valid(), L"render thread: GPU form served");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP1HalfLuma, 2, AcquireForm::Gpu)), L"worker GPU Acquire: WrongThread");
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 1, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"render thread fill");
+			Assert::IsTrue(IsWrongThread(OnWorker(m, kP10GrainSplit, 2, AcquireForm::Cpu)), L"worker: WrongThread");
+			Assert::AreEqual(1, gpuCalls);
+			Assert::AreEqual(1, calls.load());
+		}
+
+		// Negative control (passes on e25669215): a plain CPU form is served on any thread, declared or not.
+		TEST_METHOD(CpuFormsAreServedOnAnyThreadBeforeAndAfterTheDeclaration)
+		{
+			using namespace UndeclaredRenderThread;
+			SkeletonMemo m;
+			std::atomic<int> calls{ 0 };
+			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CountingFill(&calls));
+			Assert::IsTrue(OnWorker(m, kP10GrainSplit, 1, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"worker, undeclared");
+			Assert::IsTrue(m.Acquire(kP10GrainSplit, 2, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"this thread, undeclared");
+			m.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(OnWorker(m, kP10GrainSplit, 3, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"worker, declared");
+			Assert::AreEqual(3, calls.load());
+			Assert::IsTrue(m.CountersOf(kP10GrainSplit).unavailable[size_t(AcquireCause::WrongThread)] == 0, L"no WrongThread");
 		}
 	};
 }

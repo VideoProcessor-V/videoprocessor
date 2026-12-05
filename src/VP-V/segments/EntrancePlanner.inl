@@ -255,6 +255,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		DiagnosticHistory::Global().RecordDecision("srcres-factor", vpvSettings.sourceResolution.c_str(),
 			nativeHeight, static_cast<int64_t>(sourceSequence), rebaseFactorX, rebaseFactor);
 	}
+	// CB-B-8: visible, not only logged (motion-engine exclusivity is unchanged).
+	SyncFallback(FallbackCatalog::RebaseForcedToOne(wanted < 1.0 || wantedX < 1.0, temporal,
+		temporalRenderer.Mixing() ? "smooth motion" : "deinterlace"));
 	std::string state;
 	if ((wanted < 1.0 || wantedX < 1.0) && rebasePaused)
 		state = "Re-base: paused " + std::to_string(rebasePauseSeconds) + " s after a failure (" + sourceRebase.LastError() +

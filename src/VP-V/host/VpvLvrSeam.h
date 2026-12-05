@@ -186,6 +186,14 @@ struct VpvHostAccess
 	template<class HostImpl>
 	static bool TakeDisplayLut(HostImpl& h, pl_frame& target);
 
+	// CF-C SHADERSEL: Bill's SetConfiguredShaderSelection hands VP-V the resolved selection (notify only).
+	static void OnShaderSelection(void* h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
+	template<class HostImpl>
+	static void OnShaderSelection(HostImpl& h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
 	static void OnQueueFlush(
 		LibplaceboVideoRenderer& r,
 		uint64_t generation,
@@ -594,6 +602,8 @@ struct VpvHostAccess
 	static bool RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept;
 	static bool ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept;
 	static void UnregisterSceneTestHost(const void* h) noexcept;
+	// CORE-9 test seam: true while a VP-V RendererState exists for `r` (a plain renderer must never have one).
+	static bool HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept;
 	// Test seam: the extension host key (the ImplState) of a registered scene test host, with its frame-analysis store owner registered
 	// the way settings-apply does (configured off). nullptr when `h` is not registered.
 	static const void* PrepareSceneLiveHost(const void* h) noexcept;

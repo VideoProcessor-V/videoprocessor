@@ -434,6 +434,87 @@ class Scanner(Base):
         self.assertEqual(len(sr.find_recordings([self.dir])), 2)
 
 
+class DegradedRecordingControls(Base):
+    """SW-COREMISC item 6 (test-sweep-2 S07 P11 / #21): negative controls for DROPPED frames and a TRUNCATED raw / YUV frame in the
+    streaming tools. Drops are counted (never averaged away) and a truncated frame is never decoded or scored; each test carries its
+    intact twin (positive control)."""
+
+    def write_rows(self, path, periods):
+        """frames.csv with one row per entry of `periods` (periods_since_previous: 1 = on time, 2 = one frame dropped before it)."""
+        dur = 416667
+        with open(path, "w", newline="") as f:
+            f.write(HEADER)
+            t = 0
+            for i, per in enumerate(periods):
+                t += per * dur if i else 0
+                f.write("%d,%d,%d,0,0,0,%d,0,0x0,0,%d,0,0\n" % (i, t, dur, per, 1000 + i))
+
+    def test_dropped_frames_are_counted_and_an_intact_recording_has_none(self):
+        os.makedirs(self.p("intact"))
+        self.write_rows(os.path.join(self.p("intact"), "frames.csv"), [1] * 40)
+        self.assertEqual(sr.scan_one(self.p("intact"), None)["gaps"], 0, "control: an intact recording has no gap")
+        os.makedirs(self.p("dropped"))
+        periods = [1] * 40
+        periods[7] = 2
+        periods[23] = 3   # two frames lost before row 23: one gap row
+        self.write_rows(os.path.join(self.p("dropped"), "frames.csv"), periods)
+        r = sr.scan_one(self.p("dropped"), None)
+        self.assertEqual(r["gaps"], 2, "every row after a drop is a gap")
+        self.assertEqual(r["frames"], 40)
+
+    def test_truncated_raw_frame_is_never_scored(self):
+        d = self.p("rec")
+        os.makedirs(d)
+        self.write_rows(os.path.join(d, "frames.csv"), [1] * 30)
+        rng = np.random.default_rng(10)
+        ev = ["recorder start"]
+        for i in range(3):
+            px = np.clip(120 + rng.normal(0, 3, (96, 128, 4)), 0, 255).astype(np.uint8).tobytes()
+            if i == 2:
+                px = px[:len(px) // 2]   # the last saved frame cut in half
+            with open(os.path.join(d, "raw_%05d.bin" % i), "wb") as f:
+                f.write(px)
+            ev.append("frame %d: raw frame saved (128x96, 512 bytes per row, 8BitARGB)" % i)
+        with open(os.path.join(d, "events.txt"), "w") as f:
+            f.write("\n".join(ev) + "\n")
+        self.assertIsNotNone(sr.raw_luma(os.path.join(d, "raw_00000.bin"), 128, 96, 512, "8BitARGB"), "control: a whole frame decodes")
+        self.assertIsNone(sr.raw_luma(os.path.join(d, "raw_00002.bin"), 128, 96, 512, "8BitARGB"), "a half frame is never decoded")
+        r = sr.scan_one(d, None)
+        self.assertEqual(r["tier"], "full")
+        self.assertEqual(r["series_frames"], 2, "only the two whole frames are scored")
+
+    def test_truncated_streaming_coded_yuv_is_rejected_by_the_harness(self):
+        fr = es.tiny_clip(n=6, w=128, h=96, seed=21, bitdepth=10, speed=2.0)
+        eio.write_raw(self.p("m.yuv"), fr)
+        eio.write_raw(self.p("c.yuv"), fr)
+        fb = eio.frame_bytes(128, 96, "yuv420p10le")
+        with open(self.p("c.yuv"), "rb") as f:
+            data = f.read()
+        with open(self.p("cut.yuv"), "wb") as f:
+            f.write(data[:len(data) - fb // 3])
+
+        def suite(name, coded):
+            s = {"name": name, "nr_metrics": True, "cases": [{
+                "content_type": "film24", "clip": name, "case": "c", "protocol": "chroma444", "frames": 6, "gop": 4,
+                "minigop": 2,
+                "master": {"kind": "raw", "path": self.p("m.yuv"), "width": 128, "height": 96, "pix_fmt": "yuv420p10le", "start": 0},
+                "coded": {"kind": "raw", "path": coded, "width": 128, "height": 96, "pix_fmt": "yuv420p10le", "start": 0}}]}
+            with open(self.p(name + ".json"), "w") as f:
+                json.dump(s, f)
+            return self.p(name + ".json")
+
+        def run(name, coded):
+            return eh.main(["run", "--suite", suite(name, coded), "--candidate", "chroma_lanczos3", "--baseline", "chroma_bicubic",
+                            "--out", self.p("o_" + name), "--no-cost"])
+
+        self.assertEqual(run("whole", self.p("c.yuv")), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.p("o_whole"), "results.csv")), "control: the whole stream is scored")
+        with self.assertRaises(ValueError) as ctx:
+            run("cut", self.p("cut.yuv"))
+        self.assertIn("only 5 of 6 frames", str(ctx.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.p("o_cut"), "results.csv")), "a truncated stream is never scored")
+
+
 # ------------------------------------------------------------------ harness hook
 class HarnessHook(Base):
     def suite(self, name, nr_flag):

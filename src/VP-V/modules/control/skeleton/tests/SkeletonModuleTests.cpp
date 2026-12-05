@@ -28,8 +28,10 @@
 #include <VP-V/core/PostPresentSpare.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
@@ -4693,6 +4695,7 @@ namespace SkeletonModuleTestsNs
 			// ---- 1. Direct SkeletonMemo::HasAheadDemands() + laneOwners_ shadowing negative control ----
 			{
 				VpSkeleton::SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				Assert::IsFalse(memo.HasAheadDemands(), L"negative control: fresh memo has no ahead demands");
 
 				VpSkeleton::OwnerFill modFill;
@@ -5808,6 +5811,332 @@ namespace SkeletonModuleTestsNs
 			Assert::AreEqual(2, observerCalls.load(), L"cleared SealObserver never fires again");
 			Assert::AreEqual(1, liveFillP8Calls.load(), L"cleared ExternalLiveFill never fires again");
 			rig.sk.ClearExternalDemand(rig.Host(), &camOwner);
+		}
+	};
+
+	// SW-SKEL (LOW sweep, swc-skel-spec.md): items 1 (CB-C-3), 2 (CB-C-4), 4 (CB-C-6) and 10 (CB-B-4) through the module.
+	TEST_CLASS(SkeletonSwSkelTests)
+	{
+	public:
+		// ---- item 1 (CB-C-3): the shared seal keeps ONE skeleton provider and subscriber across GpuReleased / GpuCreated ----
+		// Before: the module added its provider and subscriber at every GpuCreated reconcile and never removed them (a FrameSeal
+		// could not drop one), so N device cycles left N + 1 of each on the renderer's seal. Contract: the module removes both by
+		// name (FrameSeal::RemoveProvider / Unsubscribe) at GpuReleased. Fails on the base: after GpuReleased the provider is still
+		// there, and the counts grow by one per cycle. Negative control: after the cycles the re-added hook is live (the lane is
+		// sealed every frame: no external seal miss) and the resync providers are untouched.
+		TEST_METHOD(DeviceCyclesKeepOneSkeletonProviderAndSubscriberOnTheSeal)
+		{
+			Rig rig(Lane("on"));
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			const VpSeal::FrameSeal* seal = ResyncExtension::SealFor(rig.Host());
+			Assert::IsNotNull(seal);
+			Assert::IsTrue(seal->HasProvider(SkeletonModule::kName), L"precondition: the skeleton hooked the seal");
+			const size_t providers = seal->ProviderCount();
+			const size_t subscribers = seal->SubscriberCount();
+
+			rig.Life(RE::Lifecycle::GpuReleased);
+			Assert::IsFalse(seal->HasProvider(SkeletonModule::kName), L"CB-C-3: GpuReleased removes the skeleton's provider");
+			Assert::AreEqual(providers - 1u, seal->ProviderCount(), L"CB-C-3: exactly the skeleton's provider went");
+			Assert::AreEqual(subscribers - 1u, seal->SubscriberCount(), L"CB-C-3: exactly the skeleton's subscriber went");
+			Assert::IsTrue(seal->HasProvider("motion"), L"negative control: the resync providers stay");
+
+			rig.Life(RE::Lifecycle::GpuCreated);
+			Assert::AreEqual(providers, seal->ProviderCount(), L"re-hooked once");
+			Assert::AreEqual(subscribers, seal->SubscriberCount());
+			const int kCycles = 5;
+			for (int i = 0; i < kCycles; ++i)
+			{
+				rig.Life(RE::Lifecycle::GpuReleased);
+				rig.Life(RE::Lifecycle::GpuCreated);
+			}
+			Assert::AreEqual(providers, seal->ProviderCount(), L"CB-C-3: N device cycles leave one skeleton provider (base: + N)");
+			Assert::AreEqual(subscribers, seal->SubscriberCount(), L"CB-C-3: N device cycles leave one skeleton subscriber (base: + N)");
+			Assert::IsTrue(seal->HasProvider(SkeletonModule::kName));
+
+			for (int64_t s = 1; s <= 4; ++s)
+				rig.Frame(s);
+			VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
+			Assert::IsNotNull(lane, L"negative control: the lane runs after the cycles");
+			Assert::IsTrue(lane->Active());
+			Assert::AreEqual(uint64_t(0), uint64_t(lane->ExternalSealMisses()), L"negative control: the re-added subscriber seals every frame");
+		}
+
+		// ---- item 2 (CB-C-4): the display-facts change key ----
+		// The base key: SyncDitherNeedDisplayFacts' snprintf into char[384] (reproduced here for the negative control only).
+		static std::string OldDisplayFactsKey(const Vpv::Skeleton::DitherNeedDisplayFacts& f)
+		{
+			char keyBuf[384];
+			std::snprintf(keyBuf, sizeof(keyBuf), "%d|%.3f|%.3f|%.4f|%.4f|%.4f|%.3f|%d|%d|%.2f|%.3f|%.2f|%.2f|%.4f|%d|%.3f|%d|%.3f|%.3f|%.3f|%s|%s",
+				f.regionTransfer, f.sdrWhiteNits, f.displayPeakNits, f.displayBlackNits, f.ambientNits,
+				f.weber, f.sdrGamma, f.llContextKind, f.llFullRange ? 1 : 0, f.llSourcePeakNits,
+				f.llSourceMinNits, f.llDynamicPeakNits, f.llSdrTargetNits, f.llSdrBlackNits, f.llTransfer,
+				f.llGammaPower, f.llSdrToneKnee ? 1 : 0, f.llSdrToneHeadroom, f.llSdrToneKneeStart,
+				f.llSdrToneKneeStrength, f.llToneMapping.c_str(), f.llQuality.c_str());
+			return std::string(keyBuf);
+		}
+
+		// Contract: Vpv::Skeleton::SameDisplayFactsKey(a, b) compares every field the old key used, exact values, strings in full.
+		// Fails on the base: SameDisplayFactsKey does not exist (compile error; the contract adds it). The defect it replaces: two
+		// fact sets that differ only past byte 383 of the old key (a long llToneMapping pushes the llQuality tail out) gave the same
+		// key, so the LUT was not regenerated. Negative control: the reproduced old key collides on exactly those inputs.
+		TEST_METHOD(DisplayFactsThatDifferPastTheOldKeyLengthAreDifferent)
+		{
+			using Vpv::Skeleton::DitherNeedDisplayFacts;
+			using Vpv::Skeleton::SameDisplayFactsKey;
+			DitherNeedDisplayFacts a;
+			a.llToneMapping = std::string(400, 'm');   // longer than the whole old key buffer
+			DitherNeedDisplayFacts b = a;
+			Assert::IsTrue(SameDisplayFactsKey(a, b), L"identical facts are the same key");
+			Assert::IsTrue(SameDisplayFactsKey(DitherNeedDisplayFacts(), DitherNeedDisplayFacts()), L"defaults are the same key");
+
+			b.llQuality = "low";   // a.llQuality = "high": the tail lies past byte 383 of the old format
+			Assert::AreEqual(OldDisplayFactsKey(a), OldDisplayFactsKey(b), L"negative control: the old 384-byte key collides");
+			Assert::IsFalse(SameDisplayFactsKey(a, b), L"CB-C-4: llQuality past the old truncation point is a change");
+
+			DitherNeedDisplayFacts c = a;
+			c.llToneMapping = std::string(400, 'm') + "x";   // differs only in the 401st character of the tone mapping
+			Assert::AreEqual(OldDisplayFactsKey(a), OldDisplayFactsKey(c), L"negative control: the old key collides");
+			Assert::IsFalse(SameDisplayFactsKey(a, c), L"CB-C-4: strings are compared in full");
+
+			// Exact values: a change below the old key's printed precision (%.3f) is a change too.
+			DitherNeedDisplayFacts d;
+			DitherNeedDisplayFacts e = d;
+			e.sdrWhiteNits = d.sdrWhiteNits + 0.0001;
+			Assert::AreEqual(OldDisplayFactsKey(d), OldDisplayFactsKey(e), L"negative control: the old key rounded it away");
+			Assert::IsFalse(SameDisplayFactsKey(d, e), L"CB-C-4: exact values");
+
+			// Every field the old key used is compared (one mutation each, each visible in the old key).
+			std::vector<std::function<void(DitherNeedDisplayFacts&)>> fields = {
+				[](DitherNeedDisplayFacts& f) { f.regionTransfer += 1; },
+				[](DitherNeedDisplayFacts& f) { f.sdrWhiteNits += 1.0; },
+				[](DitherNeedDisplayFacts& f) { f.displayPeakNits += 1.0; },
+				[](DitherNeedDisplayFacts& f) { f.displayBlackNits += 0.01; },
+				[](DitherNeedDisplayFacts& f) { f.ambientNits += 0.5; },
+				[](DitherNeedDisplayFacts& f) { f.weber += 0.001; },
+				[](DitherNeedDisplayFacts& f) { f.sdrGamma += 0.1; },
+				[](DitherNeedDisplayFacts& f) { f.llContextKind += 1; },
+				[](DitherNeedDisplayFacts& f) { f.llFullRange = !f.llFullRange; },
+				[](DitherNeedDisplayFacts& f) { f.llSourcePeakNits += 100.0; },
+				[](DitherNeedDisplayFacts& f) { f.llSourceMinNits += 0.005; },
+				[](DitherNeedDisplayFacts& f) { f.llDynamicPeakNits += 50.0; },
+				[](DitherNeedDisplayFacts& f) { f.llSdrTargetNits += 1.0; },
+				[](DitherNeedDisplayFacts& f) { f.llSdrBlackNits += 0.01; },
+				[](DitherNeedDisplayFacts& f) { f.llTransfer += 1; },
+				[](DitherNeedDisplayFacts& f) { f.llGammaPower += 0.1; },
+				[](DitherNeedDisplayFacts& f) { f.llSdrToneKnee = !f.llSdrToneKnee; },
+				[](DitherNeedDisplayFacts& f) { f.llSdrToneHeadroom += 0.25; },
+				[](DitherNeedDisplayFacts& f) { f.llSdrToneKneeStart += 0.05; },
+				[](DitherNeedDisplayFacts& f) { f.llSdrToneKneeStrength += 0.05; },
+				[](DitherNeedDisplayFacts& f) { f.llToneMapping = "bt2390"; },
+				[](DitherNeedDisplayFacts& f) { f.llQuality = "medium"; },
+			};
+			for (size_t i = 0; i < fields.size(); ++i)
+			{
+				DitherNeedDisplayFacts x;
+				DitherNeedDisplayFacts y;
+				fields[i](y);
+				Assert::AreNotEqual(OldDisplayFactsKey(x), OldDisplayFactsKey(y), L"negative control: the old key saw this field");
+				const std::wstring why = L"CB-C-4: field " + std::to_wstring(i) + L" of the old key is compared";
+				Assert::IsFalse(SameDisplayFactsKey(x, y), why.c_str());
+			}
+		}
+
+		// ---- item 4 (CB-C-6): OnQueue is gated on the Original pathway like OnIngress ----
+		// Before: OnQueue's non-drop events ran SceneRecordReader::ClearCaptureSequences and CodingEvidence::GpuRegistry::ClearHost
+		// for every renderer, the Original pathway included (VP-V state touched by Bill's pathway). Contract: an Original renderer's
+		// OnQueue returns at once. Fails on the base: the Original renderer's capture map and GPU registry entries are cleared.
+		// Negative control: the VP-V twin (same events, SettingsApplied code 0) still clears both.
+		TEST_METHOD(AnOriginalQueueEventLeavesTheCaptureMapAndGpuRegistryAndTheVpvTwinClearsThem)
+		{
+			namespace Srr = VpSkeleton::SceneRecordReader;
+			using VpUnit::CodingEvidence::GpuRegistry;
+			const RE::QueueEvent kinds[] = { RE::QueueEvent::Reset, RE::QueueEvent::LiveQueueReset, RE::QueueEvent::Flush,
+				RE::QueueEvent::Discontinuity, RE::QueueEvent::Gap, RE::QueueEvent::FormatChange };
+			static int blockTex = 0, periodTex = 0;   // never dereferenced: the registry keeps the handles only
+			for (int original = 1; original >= 0; --original)
+			{
+				Rig rig(Lane("off"));
+				rig.Life(RE::Lifecycle::SettingsApplied, original);   // code != 0: the Original pathway (recorded by the module)
+				FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
+				struct Scope
+				{
+					const void* host;
+					~Scope()
+					{
+						VpSkeleton::SceneRecordReader::ClearCaptureSequences(host);
+						VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+						VpFrameAnalysis::SourceFrameTap::SetStore(host, nullptr);
+					}
+				} scope{ rig.Host() };
+				Tap::SetStore(rig.Host(), &store);   // the one store owner: ResolveCaptureSequence reads this renderer's map
+				for (RE::QueueEvent kind : kinds)
+				{
+					Srr::RecordCaptureSequence(rig.Host(), 5000, 123456, 7);
+					VpUnit::CodingEvidence::GpuBlockOutput out;
+					out.blockTex = &blockTex;
+					out.periodTex = &periodTex;
+					out.seq = 3;
+					out.epoch = 1;
+					GpuRegistry::Instance().Publish(rig.Host(), out);
+					uint64_t resolved = 0;
+					Assert::IsTrue(Srr::ResolveCaptureSequence(5000, 123456, resolved) && resolved == 7, L"precondition: mapped");
+					Assert::IsTrue(GpuRegistry::Instance().Find(rig.Host(), 3, 1, nullptr), L"precondition: published");
+
+					RE::QueueFacts f;
+					f.host = rig.Host();
+					f.kind = kind;
+					f.seq = 5;
+					rig.sk.OnQueue(f);
+					const bool mapped = Srr::ResolveCaptureSequence(5000, 123456, resolved);
+					const bool published = GpuRegistry::Instance().Find(rig.Host(), 3, 1, nullptr);
+					if (original != 0)
+					{
+						Assert::IsTrue(mapped, L"CB-C-6: an Original renderer's queue event leaves the capture map");
+						Assert::IsTrue(published, L"CB-C-6: an Original renderer's queue event leaves the GPU registry");
+					}
+					else
+					{
+						Assert::IsFalse(mapped, L"negative control: the VP-V twin clears the capture map");
+						Assert::IsFalse(published, L"negative control: the VP-V twin clears the GPU registry");
+					}
+				}
+			}
+		}
+
+		// ---- item 10 (CB-B-4): a stepped VRAM user that still holds its old texture ----
+		// The plan steps a user down, but its module frees the texture later: the bytes it still holds above its grant (the shortfall,
+		// VramPendingFreeOf) were fed back as TRANSIENT into the next plan, on top of the user's own levels, so the next plan shed the
+		// same user further (and then the products), re-planning on consecutive frames. Contract: a user that still holds a shortfall
+		// is held at its current level (not new pressure), and vramReplan is rate-limited (kVramReplanMinGapFrames).
+		//
+		// Fixture numbers (MiB; derived, not fitted): the user's levels are 300 / 150 / 0 and it holds 300. The card leaves the plan
+		// A = 320 MiB of available memory (budget 1000, usage 980 of which the user's 300 are VP's own: no memory pressure, so the
+		// headroom only grows from kHeadroomStart 0.80 by 0.02 per kHeadroomDwellWindows plans, to at most kHeadroomMax 0.90).
+		// Budget = A x headroom in [256, 288]: level 0 (300) never fits, level 1 (150 + KB-sized lane products) always fits. With
+		// the base's transient of 150, level 1 needs 300 > 288 and the user is shed to level 2 (the over-shed).
+		static constexpr uint64_t kMiB = 1024ull * 1024ull;
+
+		static VpSkeleton::VramUser SteppedUser()
+		{
+			VpSkeleton::VramUser u;
+			u.id = VpSkeleton::kUserBasicChroma;
+			u.name = VpSkeleton::VramUserName(VpSkeleton::kUserBasicChroma);
+			u.tier = VpSkeleton::Tier::T1;
+			u.levels = { 300 * kMiB, 150 * kMiB, 0 };
+			u.levelText = { nullptr, "reduced", "off" };
+			return u;
+		}
+
+		static VpSkeleton::CardProfile Card(uint64_t budgetMiB, uint64_t usageMiB)
+		{
+			VpSkeleton::CardProfile card;
+			card.key.luid = 77;
+			card.vramBudgetBytes = budgetMiB * kMiB;
+			card.vramUsageBytes = usageMiB * kMiB;
+			return card;
+		}
+
+		// The module's own count of graph configures ("<n> graph configure(s)" on the status), read while the status is refreshed
+		// every frame (frames <= kEarlyRefreshFrames = 8).
+		static uint64_t GraphConfigures(Rig& rig)
+		{
+			const std::string text = rig.Command();
+			const std::string key = " graph configure(s)";
+			const size_t at = text.find(key);
+			Assert::IsTrue(at != std::string::npos, L"the status names the graph configures");
+			size_t from = at;
+			while (from > 0 && text[from - 1] >= '0' && text[from - 1] <= '9')
+				--from;
+			Assert::IsTrue(from < at, L"a number precedes the configure count");
+			return std::stoull(text.substr(from, at - from));
+		}
+
+		static const VpSkeleton::UserGrant* SteppedGrant(Rig& rig, std::shared_ptr<const VpSkeleton::GovernorPlan>& keep)
+		{
+			VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
+			Assert::IsNotNull(lane);
+			keep = lane->CurrentGovernorPlan();
+			Assert::IsTrue(keep != nullptr, L"the lane has a governor plan");
+			return keep->Find(VpSkeleton::kUserBasicChroma);
+		}
+
+		// Fails on the base: the second plan sheds the user to level 2 (its own 150 MiB shortfall fed back as transient), the pending
+		// figure becomes 300 MiB, and the module configures twice more on consecutive frames (baseline + 2).
+		// Negative control (the configure baseline): the same rig and card without the stepped user, nothing pending.
+		// Frames 1..6 stay inside the early-refresh window, so the configure count on the status is current after each frame.
+		TEST_METHOD(AShedUserStillAboveItsGrantIsHeldAtItsLevelWithOneReplan)
+		{
+			const int64_t frames = 6;
+			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
+			registry.ResetForTesting();
+			uint64_t baseline = 0;
+			{
+				Rig rig(Lane("on"));
+				rig.sk.SetCardForTesting(Card(1000, 980));
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+				for (int64_t s = 1; s <= frames; ++s)
+					rig.Frame(s);
+				baseline = GraphConfigures(rig);
+				Assert::AreEqual(uint64_t(0), rig.sk.VramPendingFreeOf(rig.Host()), L"negative control: nothing pending without the user");
+			}
+			int owner = 0;
+			registry.Declare(&owner, SteppedUser(), 300 * kMiB);
+			{
+				Rig rig(Lane("on"));
+				rig.sk.SetCardForTesting(Card(1000, 980));
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+				for (int64_t s = 1; s <= frames; ++s)
+					rig.Frame(s);
+				std::shared_ptr<const VpSkeleton::GovernorPlan> plan;
+				const VpSkeleton::UserGrant* g = SteppedGrant(rig, plan);
+				Assert::IsNotNull(g, L"the stepped user is in the plan");
+				Assert::AreEqual(size_t(1), g->level, L"CB-B-4: still holding its old texture, the user stays at the level it was stepped to");
+				Assert::AreEqual(150 * kMiB, g->bytes);
+				Assert::IsFalse(g->shed, L"CB-B-4: not shed further by its own pending bytes");
+				Assert::AreEqual(150 * kMiB, rig.sk.VramPendingFreeOf(rig.Host()), L"the bytes above its grant are still shown as pending");
+				const uint64_t configures = GraphConfigures(rig);
+				Assert::IsTrue(configures <= baseline + 1u,
+					L"CB-B-4: the shortfall re-plans at most once in the gap (base: two re-plans on consecutive frames)");
+			}
+			registry.ResetForTesting();
+		}
+
+		// Negative control for item 10: the hold is for bytes a user still holds above its grant, never a freeze. A user that holds
+		// exactly its grant (no shortfall) is shed by a genuine new demand. Numbers: the user holds 150 at level 1 (A = 320 as above);
+		// a fixed T0 user of 200 MiB arrives (card budget 1030, usage 1030: no pressure; A = 1030 - (1030 - 350) = 350, budget <= 315):
+		// level 1 needs 150 + 200 = 350 > 315, level 2 needs 200 <= 280. The declaration re-plans after kReconfigureMinFrames (60).
+		// Passes on the base (no hold there) and must keep passing with the hold.
+		TEST_METHOD(AGenuineNewShortfallStillShedsAUserThatHoldsOnlyItsGrant)
+		{
+			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
+			registry.ResetForTesting();
+			int owner = 0, newcomer = 0;
+			registry.Declare(&owner, SteppedUser(), 150 * kMiB);
+			{
+				Rig rig(Lane("on"));
+				rig.sk.SetCardForTesting(Card(1000, 830));
+				rig.ResyncApply("on");
+				rig.Life(RE::Lifecycle::GpuCreated);
+				for (int64_t s = 1; s <= 4; ++s)
+					rig.Frame(s);
+				std::shared_ptr<const VpSkeleton::GovernorPlan> plan;
+				const VpSkeleton::UserGrant* g = SteppedGrant(rig, plan);
+				Assert::IsNotNull(g);
+				Assert::AreEqual(size_t(1), g->level, L"precondition: stepped to level 1");
+				Assert::AreEqual(uint64_t(0), rig.sk.VramPendingFreeOf(rig.Host()), L"precondition: it holds only its grant");
+
+				registry.DeclareFixed(&newcomer, VpSkeleton::kUserNvofProducer, 200 * kMiB);
+				rig.sk.SetCardForTesting(Card(1030, 1030));
+				for (int64_t s = 5; s <= 70; ++s)
+					rig.Frame(s);
+				g = SteppedGrant(rig, plan);
+				Assert::IsNotNull(g);
+				Assert::IsTrue(g->shed && g->level == 2u, L"a genuine new shortfall sheds the user that holds only its grant");
+			}
+			registry.ResetForTesting();
 		}
 	};
 
