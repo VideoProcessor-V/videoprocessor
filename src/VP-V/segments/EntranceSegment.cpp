@@ -1414,13 +1414,14 @@ namespace EntranceSegment
 			else
 				host.ReleaseFallback(productId);
 		};
-		// M3: the success line of the shared crop products the debander read (main path; engaged while it reads them, never log-only).
+		// M3: the debander's success line is on the status line (VP deband); only the genuine limit of the crop product is a fallback.
 		auto syncDebandCropNote = [&]()
 		{
 			const std::string& cropNote = debander.LastCropProductNote();
 			if (!cropNote.empty())
 			{
-				const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.debander.crop", cropNote);
+				const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.debander.crop",
+					"crop products of the active picture are read");
 				host.EngageFallback(cd.id, cd.reason);
 			}
 			else
@@ -1670,7 +1671,8 @@ namespace EntranceSegment
 					host.ReleaseFallback("product.detail_pulse");
 				if (!detailPulse.LastP11CropNote().empty())
 				{
-					const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.detail_pulse.crop", detailPulse.LastP11CropNote());
+					const FallbackCatalog::Decision cd = FallbackCatalog::ProductFallback("product.detail_pulse.crop",
+						"crop products of the active picture are read");
 					host.EngageFallback(cd.id, cd.reason);
 				}
 				else

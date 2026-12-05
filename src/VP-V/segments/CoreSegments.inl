@@ -45,6 +45,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	{
 		ReleaseFallback("product.debander");
 		ReleaseFallback("product.debander.extra");
+		ReleaseFallback("product.debander.crop");
 	}
 	if (settings.pipelineOriginalPathway || settings.upscaleRoute == "off" || !pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k)) entrance.ResetRoute4k();
 	if (settings.pipelineOriginalPathway)
@@ -56,7 +57,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
 		}
 		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage",
-			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.detail_pulse",
+			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.debander.crop",
+			"product.detail_pulse", "product.detail_pulse.crop",
 			"product.texture_restore",
 			"queue analysis floor", "re-base factor", "de-judder pair unpack",
 			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);

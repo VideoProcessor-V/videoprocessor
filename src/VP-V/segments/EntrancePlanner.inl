@@ -442,6 +442,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			ReleaseFallback("detail pulse");
 			ReleaseFallback("detail pulse scene judge");
 			ReleaseFallback("product.detail_pulse");
+			ReleaseFallback("product.detail_pulse.crop");
 		}
 		if (!textureRestoreRuns)
 		{
@@ -521,6 +522,7 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 		"detail pulse",
 		"detail pulse scene judge",
 		"product.detail_pulse",
+		"product.detail_pulse.crop",
 		"texture restore",
 		"texture restore scene judge",
 		"product.texture_restore",
