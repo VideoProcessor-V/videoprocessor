@@ -7616,41 +7616,86 @@ void RunBetaDitherNeedWarpForkTests()
 		BetaRan("VideoProcessorTest::DitherNeedWarpTests::DitherNeedWarpBoundMapCasesAreByteIdentical");
 	}
 
-	// (d) A constant extra e: the codes equal the CPU quantiser model at amplitude aBase + e (frame phase found from the plain run).
+	// (d) A constant extra e: the codes equal the CPU quantiser model at amplitude aBase + e, exactly; per grey one frame phase and
+	// one input x fitted from the plain run (native mirror: the four greys, a grey on a code, and a limited-range near-black level).
 	{
 		const float aBase = 0.15f;
-		const std::vector<int> base = BetaDnCodes(BetaDnParams(true, 0.15), greys, frames, true);
-		std::vector<int> phases;
-		for (int o = 0; o < 64; ++o)
-			if (DitherNeedWarpModel::ModelMatchesAnyDx(&base[0], frames, greys[0], o, aBase)) phases.push_back(o);
-		check(!phases.empty(), "no frame phase makes the CPU model reproduce the plain run at grey 0");
-		bool differs = false;
-		for (const float e : { 0.1f, 0.25f, 0.35f })
+		const float extras[] = { 0.1f, 0.25f, 0.35f };
+		struct Leg
 		{
-			std::map<std::string, double> p = BetaDnParams(true, 0.15);
-			p["dither_need"] = 1;
-			p["dn_block"] = 16;
-			const std::vector<int> got = BetaDnCodes(p, greys, frames, true, DitherNeedWarpModel::ConstantMap(4, 3, e), 4, 3);
-			const float amp = (std::min)(aBase + (std::max)(e, 0.0f), 0.5f);
-			for (size_t g = 0; g < greys.size(); ++g)
+			bool full;
+			std::vector<float> greys;
+			std::vector<float> texels;
+			bool nearBlack;
+		};
+		std::vector<float> fullGreys = greys;
+		fullGreys.push_back(DitherNeedWarpModel::ExactCodeTexel());
+		const float nearBlack = DitherNeedWarpModel::NearBlackTexel();
+		const Leg legs[] = {
+			{ true, fullGreys, fullGreys, false },
+			{ false, { DitherNeedWarpModel::LimitedGreyFor(nearBlack) }, { nearBlack }, true },
+		};
+		bool differs = false;
+		bool nearBlackControlled = false;
+		for (const Leg& leg : legs)
+		{
+			const SigmaDeltaDomain::CodeLimits limits = DitherNeedWarpModel::ShaderLimits(10, leg.full);
+			const double black = DitherNeedWarpModel::ShaderBlackCode(10, leg.full);
+			const std::vector<int> base = BetaDnCodes(BetaDnParams(leg.full, 0.15), leg.greys, frames, leg.full);
+			check(base.size() == leg.greys.size() * frames, "the plain run returned the wrong number of codes");
+			std::vector<std::vector<int>> raised;
+			std::vector<float> amps;
+			for (const float e : extras)
 			{
-				const int* c = &got[g * frames];
-				bool match = true;
-				if (g == 0)
+				std::map<std::string, double> p = BetaDnParams(leg.full, 0.15);
+				p["dither_need"] = 1;
+				p["dn_block"] = 16;
+				raised.push_back(BetaDnCodes(p, leg.greys, frames, leg.full, DitherNeedWarpModel::ConstantMap(4, 3, e), 4, 3));
+				amps.push_back((std::min)(aBase + (std::max)(e, 0.0f), 0.5f));
+			}
+			for (size_t g = 0; g < leg.greys.size(); ++g)
+			{
+				const std::string where = std::string(leg.full ? "full" : "limited") + " grey " + std::to_string(g);
+				const int* plain = &base[g * frames];
+				const std::vector<DitherNeedWarpModel::Fit> fits = DitherNeedWarpModel::PlainFits(plain, frames, aBase,
+					DitherNeedWarpModel::ArrivalCandidates(leg.texels[g]), limits);
+				check(!fits.empty(), "no frame phase and input make the CPU model reproduce the plain run at " + where + ": " +
+					codesText(std::vector<int>(plain, plain + frames)));
+				std::vector<DitherNeedWarpModel::Run> runs;
+				DitherNeedWarpModel::Run plainRun;
+				plainRun.codes = plain;
+				plainRun.amp = aBase;
+				runs.push_back(plainRun);
+				for (size_t i = 0; i < raised.size(); ++i)
 				{
-					match = false;
-					for (const int o : phases) match = match || DitherNeedWarpModel::ModelMatchesAnyDx(c, frames, greys[0], o, amp);
+					DitherNeedWarpModel::Run run;
+					run.codes = &raised[i][g * frames];
+					run.amp = amps[i];
+					runs.push_back(run);
+					for (int j = 0; j < frames; ++j) differs = differs || run.codes[j] != plain[j];
 				}
-				else
+				const DitherNeedWarpModel::Fit fit = DitherNeedWarpModel::FitForAllRuns(fits, runs, frames, limits);
+				check(fit.phase >= 0, "the raised-amplitude codes at " + where + " leave the CPU model at the plain run's phase and input");
+				if (!leg.nearBlack)
+					continue;
+				for (const DitherNeedWarpModel::Run& run : runs)
+					for (int j = 0; j < frames; ++j)
+						check(run.codes[j] >= black, "the shader emitted a code below black at " + where);
+				// Negative control (rule 14): the black-less model at the same phase and input emits below black and misses.
+				const SigmaDeltaDomain::CodeLimits old = DitherNeedWarpModel::WithBlack(limits, limits.min);
+				bool oldBelow = false, oldMisses = false;
+				for (const DitherNeedWarpModel::Run& run : runs)
 				{
-					const double x = static_cast<double>(greys[g] * 1023.0f);
-					for (int j = 0; j < frames; ++j) match = match && std::fabs(c[j] - x) <= 1.0 + amp + 1e-3;
+					std::vector<int> oldCodes(static_cast<size_t>(frames));
+					DitherNeedWarpModel::ModelCodes(oldCodes.data(), frames, fit.x, old, fit.phase, run.amp);
+					for (const int k : oldCodes) oldBelow = oldBelow || k < black;
+					oldMisses = oldMisses || !DitherNeedWarpModel::ModelMatchesAt(run.codes, frames, fit.x, old, fit.phase, run.amp);
 				}
-				check(match, "extra " + std::to_string(e) + ": the codes at grey " + std::to_string(g) +
-					" leave the CPU model / bound at amplitude " + std::to_string(amp));
-				for (int j = 0; j < frames; ++j) differs = differs || c[j] != base[g * frames + j];
+				check(oldBelow && oldMisses, "negative control: the black-less model must emit below black and miss the shader at " + where);
+				nearBlackControlled = true;
 			}
 		}
+		check(nearBlackControlled, "the near-black grey was not checked");
 		check(differs, "a raised amplitude must change at least one code (the test would be vacuous)");
 		std::cout << "Beta DitherNeedWarp ConstantExtraFollowsTheCpuQuantiserModel PASS, " << executed << " checks so far\n";
 		BetaRan("VideoProcessorTest::DitherNeedWarpTests::DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel");
