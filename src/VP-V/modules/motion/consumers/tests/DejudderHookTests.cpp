@@ -5,6 +5,7 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
+#include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
 
 namespace VideoProcessorTest
 {
@@ -67,6 +68,106 @@ namespace VideoProcessorTest
             }
             pl_tex_destroy(gpu,&output);pl_tex_destroy(gpu,&source);
         }
+
+		// P-LOST A13: Bill's retry redraws with no hooks; on the VP-V pathway DrawFrame first calls
+		// Vpv::NlsRetry::Hooks::WithdrawOnly, which restores the frame's list minus the failed NLS hook.
+		// The draw lambda mimics that path. The retry's redraw is this frame's own picture, so the
+		// fallback re-arms the cache after invalidating the failed draw's copy: a copy of the
+		// linear-fit width (16) proves the de-judder cache hook ran on the retry. Control: the Bill-only
+		// lambda (no WithdrawOnly) leaves no copy, because no hook runs on Bill's redraw.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NlsHookFailureRetryRestoresTheVpvHooksForTheRedraw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NlsHookFailureRetryRestoresTheVpvHooksForTheRedraw)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create());
+			const pl_gpu gpu = fixture.Gpu();
+			const pl_fmt format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, static_cast<pl_fmt_caps>(
+				PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_BLITTABLE));
+			Assert::IsNotNull(format);
+			std::vector<RgbaPixel> white(16 * 16, RgbaPixel{ 255, 255, 255, 255 });
+			pl_tex_params sourceParams{};
+			sourceParams.w = 16;
+			sourceParams.h = 16;
+			sourceParams.format = format;
+			sourceParams.sampleable = true;
+			sourceParams.initial_data = white.data();
+			pl_tex source = pl_tex_create(gpu, &sourceParams);
+			Assert::IsNotNull(source);
+			pl_tex_params targetParams{};
+			targetParams.w = 32;
+			targetParams.h = 16;
+			targetParams.format = format;
+			targetParams.renderable = true;
+			targetParams.host_readable = true;
+			targetParams.blit_dst = true;
+			pl_tex output = pl_tex_create(gpu, &targetParams);
+			Assert::IsNotNull(output);
+			pl_hook broken{};
+			broken.stages = PL_HOOK_RGB;
+			broken.input = PL_HOOK_SIG_NONE;
+			broken.signature = 0x0070197;
+			broken.hook = [](void*, const pl_hook_params*)
+			{
+				pl_hook_res r{};
+				r.failed = true;
+				return r;
+			};
+			const pl_rect2df nlsScreen{ 0, 0, 32, 16 };
+			const pl_rect2df linearFit{ 8, 0, 24, 16 };
+			for (const bool vpvPath : { true, false })
+			{
+				fixture.ResetFailedHook(broken.signature);
+				DejudderRendered::Cache cache;
+				cache.Arm(7);
+				std::vector<const pl_hook*> hooks = { &broken, cache.Hook() };
+				pl_render_params params = pl_render_fast_params;
+				params.hooks = hooks.data();
+				params.num_hooks = static_cast<int>(hooks.size());
+				Vpv::NlsRetry::Hooks retryHooks;
+				retryHooks.Snapshot(params, &broken);
+				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(source);
+				pl_frame target = TargetLutGpuFixture::MakeRgbFrame(output);
+				const pl_frame fullTarget = target;
+				target.crop = nlsScreen;
+				auto fallback = [&]()
+				{
+					target.crop = linearFit;
+					cache.Invalidate();
+					cache.Arm(7);
+				};
+				auto draw = [&](const pl_frame& s, const pl_frame& d, pl_render_params& p)
+				{
+					if (vpvPath)
+						retryHooks.WithdrawOnly(p);
+					return pl_render_image(fixture.Renderer(), &s, &d, &p);
+				};
+				const auto result = ::NlsHookRecovery::Render(fixture.Renderer(), gpu, image, target, fullTarget, params,
+					&broken, fallback, draw);
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(result.retried, L"the failed NLS hook was retried");
+				Assert::IsTrue(result.rendered);
+				const pl_tex cached = cache.Texture(7);
+				if (vpvPath)
+				{
+					Assert::AreEqual<uint64_t>(1, retryHooks.Withdrawals());
+					Assert::IsTrue(params.hooks == retryHooks.Storage(), L"the redraw used the VP-V-owned list");
+					Assert::AreEqual(1, params.num_hooks, L"only the failed NLS hook was withdrawn");
+					Assert::IsNotNull(cached, L"the de-judder cache hook ran on the retry");
+					Assert::AreEqual(16, cached->params.w, L"it copied the linear-fit redraw, not the 32-wide stretch");
+				}
+				else
+				{
+					Assert::AreEqual<uint64_t>(0, retryHooks.Withdrawals());
+					Assert::IsTrue(params.hooks == nullptr && params.num_hooks == 0);
+					Assert::IsNull(cached, L"control: Bill's retry drops every hook, so the cache hook did not run");
+				}
+				cache.Release();
+			}
+			pl_tex_destroy(gpu, &output);
+			pl_tex_destroy(gpu, &source);
+		}
 
 		TEST_METHOD(DejudderIdenticalFramesGiveExactZeroVectors)
 		{
