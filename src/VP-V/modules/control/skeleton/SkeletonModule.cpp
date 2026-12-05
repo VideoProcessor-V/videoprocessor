@@ -792,7 +792,8 @@ namespace Vpv
 			bool raisedWantsGpu = false;
 			VpSkeleton::LaneSettings::Mode configuredLaneMode = VpSkeleton::LaneSettings::Mode::Off;
 			bool shownEntranceLiveDriven = false;
-			std::string lastDisplayFactsKey;
+			DitherNeedDisplayFacts lastDisplayFacts;   // CB-C-4: the last facts applied (compared field by field, no formatted key)
+			bool haveDisplayFacts = false;
 			VpMotion::IVectorEngine* engine = nullptr;   // this renderer's engine; dropped at Teardown (valid until the renderer goes)
 			FeedCounters feed;
 			// The scene product's counters (W1-C7): written by the render thread (seal) and by any SceneOf caller, so atomic and relaxed.
@@ -1188,7 +1189,7 @@ namespace Vpv
 				st.dispatcher.reset();
 				st.dispatcherGpu = nullptr;
 				st.entranceLiveDriven.store(false, std::memory_order_release);
-				st.lastDisplayFactsKey.clear();
+				st.haveDisplayFacts = false;
 			}
 
 			// 70b G5: the dispatcher exists only while the lane is wanted AND mode == on AND a pl_gpu was given. Shadow, Off,
@@ -2517,7 +2518,7 @@ namespace Vpv
 			st->raisedWantsGpu = false;
 			st->entranceLiveDriven.store(false, std::memory_order_release);
 			st->shownEntranceLiveDriven = false;
-			st->lastDisplayFactsKey.clear();
+			st->haveDisplayFacts = false;
 			st->feedRingCount = 0;
 			// W23-SK-H4: clear spare-slot state and budget on teardown / switch to Original so zero stale budget survives.
 			st->spare.Reset();
@@ -2890,17 +2891,12 @@ namespace Vpv
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st || !st->dispatcher)
 				return;
-			// Change-only key so LightLevelKernel's LUT generation only bumps when display facts actually change (POD1-M7: zero per-frame heap alloc).
-			char keyBuf[384];
-			std::snprintf(keyBuf, sizeof(keyBuf), "%d|%.3f|%.3f|%.4f|%.4f|%.4f|%.3f|%d|%d|%.2f|%.3f|%.2f|%.2f|%.4f|%d|%.3f|%d|%.3f|%.3f|%.3f|%s|%s",
-				facts.regionTransfer, facts.sdrWhiteNits, facts.displayPeakNits, facts.displayBlackNits, facts.ambientNits,
-				facts.weber, facts.sdrGamma, facts.llContextKind, facts.llFullRange ? 1 : 0, facts.llSourcePeakNits,
-				facts.llSourceMinNits, facts.llDynamicPeakNits, facts.llSdrTargetNits, facts.llSdrBlackNits, facts.llTransfer,
-				facts.llGammaPower, facts.llSdrToneKnee ? 1 : 0, facts.llSdrToneHeadroom, facts.llSdrToneKneeStart,
-				facts.llSdrToneKneeStrength, facts.llToneMapping.c_str(), facts.llQuality.c_str());
-			if (st->lastDisplayFactsKey == keyBuf)
+			// Change-only so LightLevelKernel's LUT generation only bumps when display facts actually change (POD1-M7: zero per-frame heap alloc;
+			// CB-C-4: a field-by-field comparison, not a size-limited formatted key).
+			if (st->haveDisplayFacts && SameDisplayFactsKey(st->lastDisplayFacts, facts))
 				return;
-			st->lastDisplayFactsKey.assign(keyBuf);
+			st->lastDisplayFacts = facts;
+			st->haveDisplayFacts = true;
 
 			if (VpLaneProducts::IProductKernel* k11 = st->dispatcher->KernelOf(VpSkeleton::kP11RegionBlockStats))
 			{
