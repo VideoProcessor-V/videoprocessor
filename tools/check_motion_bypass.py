@@ -71,7 +71,9 @@ ALLOW = [
 # S10J B-1: explicit per-file NVOF session construction ceiling inside src/VP-V/modules/motion/ (rule 21 / doc 91 G).
 MOTION_NVOF_ALLOW = [
     {"file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-1",
-     "reason": "THE sole production NVOF session (MotionAhead::Producer, doc 91:21 one motion source); ceiling 1 prevents a second session."},
+     "reason": "the sole production NVOF session OWNER (shared session + its camera sub-session, owner decision P-NVOF-SPLIT "
+               "2026-12-05; one construction site via the producer factory; runtime guard NvOpticalFlow::Sessions bounds one Engine "
+               "+ one Camera per GPU)"},
     {"file": "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-2",
      "reason": "Unwired long-pair service HintedEngine construction; tracked against doc 91 G (one NVOF session) pending TD consolidation."},
     {"file": "src/VP-V/modules/motion/estimation/NvOpticalFlow.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-3",

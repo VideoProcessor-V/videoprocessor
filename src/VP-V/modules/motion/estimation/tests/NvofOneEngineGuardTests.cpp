@@ -567,6 +567,9 @@ namespace VideoProcessorTest
 		{
 			Assert::IsFalse(FallbackCatalog::NvofTemporalHints(false, true, false, true).engaged, L"everyday defaults: released");
 			const FallbackCatalog::Decision active = FallbackCatalog::NvofTemporalHints(true, true, false, true);
+			// Kept from the base (reviewer R7 tamper table): camera fit active is never silent. Under the split the camera stream runs
+			// unhinted on its own session while the shared stream stays hinted: a non-everyday state, so the entry is engaged.
+			Assert::IsTrue(active.engaged, L"camera active: never silent");
 			Assert::IsTrue(active.reason.find("whole shared pair stream") == std::string::npos &&
 				active.reason.find("governs every pair") == std::string::npos,
 				L"camera fit active: the text no longer says the camera setting governs every pair (owner decision P-NVOF-SPLIT)");
@@ -576,9 +579,20 @@ namespace VideoProcessorTest
 			Assert::IsTrue(activeSharedOff.reason != active.reason, L"the text is built from the shared state, not a fixed string");
 			const FallbackCatalog::Decision other = FallbackCatalog::NvofTemporalHints(false, false, false, false);
 			Assert::IsTrue(other.engaged && other.reason.find("OFF") != std::string::npos, L"everyday off shown");
+			// Restored base text pins (Lead 3 ruling R5), adapted only where the owner decision changed the wording: the shared stream
+			// is no longer "the whole" stream for "all consumers" (the camera fit has its own), so "hints X for the whole shared pair
+			// stream" becomes "hints X for the shared pair stream"; the state and settings words are unchanged.
+			Assert::IsTrue(other.reason.find("hints OFF for the shared pair stream") != std::string::npos &&
+				other.reason.find("camera fit inactive") != std::string::npos && other.reason.find("everyday off") != std::string::npos,
+				L"everyday off shown (base pin, adapted)");
 			const FallbackCatalog::Decision optInIdle = FallbackCatalog::NvofTemporalHints(false, true, true, true);
 			Assert::IsTrue(optInIdle.engaged, L"a non-default camera setting is shown even while the camera fit is inactive");
 			const FallbackCatalog::Decision optInActive = FallbackCatalog::NvofTemporalHints(true, true, true, true);
+			Assert::IsTrue(optInActive.engaged, L"camera opt-in shown (kept from the base)");
+			Assert::IsTrue(optInActive.reason.find("hints ON for the shared pair stream") != std::string::npos &&
+				optInActive.reason.find("camera fit active") != std::string::npos &&
+				optInActive.reason.find("camera fit ON") != std::string::npos && optInActive.reason.find("everyday ON") != std::string::npos,
+				L"camera opt-in text (base pin, adapted)");
 			Assert::IsTrue(optInActive.reason != active.reason, L"the camera stream's hinted (diagnostic) state differs from unhinted");
 		}
 
