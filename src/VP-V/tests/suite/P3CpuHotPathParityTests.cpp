@@ -1479,7 +1479,7 @@ namespace P3CpuHotPathParityTestsNs
 					W("Shuffled permutation #" + std::to_string(p) + " disagreed with fast-path ordered key").c_str());
 			}
 
-			// 1-ULP sensitivity on EVERY SINGLE ONE of the 48 parameters (0..47, explicitly covering 20, 21, 22, 28!).
+			// 1-ULP sensitivity on EVERY SINGLE ONE of the 44 baked parameters; P6-CAM16: 20, 21, 22, 28 explicitly insensitive.
 			for (size_t idx = 0; idx < AppearanceStage::LutCacheKey::kParamCount; ++idx)
 			{
 				AppearanceStage::ParameterList mutated = params;
@@ -1493,8 +1493,14 @@ namespace P3CpuHotPathParityTestsNs
 
 				const Cam16LutCache::Key mutOrderedKey = Cam16LutCache::KeyFromParameters(mutated, 42u);
 				Assert::IsTrue(mutOrderedKey.valid);
-				Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, mutOrderedKey),
-					W("1-ULP flip went undetected at index " + std::to_string(idx) + " (" + params[idx].first + ")").c_str());
+				// P6-CAM16: the 4 per-pixel slots (20, 21, 22, 28) are not baked, so their flip must leave the key unchanged.
+				const bool perPixelSlot = idx == 20 || idx == 21 || idx == 22 || idx == 28;
+				if (perPixelSlot)
+					Assert::IsTrue(Cam16LutCache::KeyEqual(baseKey, mutOrderedKey),
+						W("1-ULP flip of per-pixel slot " + std::to_string(idx) + " (" + params[idx].first + ") changed the key").c_str());
+				else
+					Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, mutOrderedKey),
+						W("1-ULP flip went undetected at index " + std::to_string(idx) + " (" + params[idx].first + ")").c_str());
 
 				// Also verify 1-ULP sensitivity through the out-of-order fallback path!
 				std::reverse(mutated.begin(), mutated.end());
@@ -1504,11 +1510,12 @@ namespace P3CpuHotPathParityTestsNs
 			}
 
 			// IEEE-754 +0.0 vs -0.0 bit-pattern preservation on both fast path and fallback path.
+			// P6-CAM16: on a baked slot (27 apx_trc_param); slot 28 (apx_knee) is per-pixel and no longer keyed.
 			{
 				AppearanceStage::ParameterList posZero = params;
 				AppearanceStage::ParameterList negZero = params;
-				posZero[28].second = 0.0;
-				negZero[28].second = -0.0;
+				posZero[27].second = 0.0;
+				negZero[27].second = -0.0;
 				const Cam16LutCache::Key kPos = Cam16LutCache::KeyFromParameters(posZero, 1u);
 				const Cam16LutCache::Key kNeg = Cam16LutCache::KeyFromParameters(negZero, 1u);
 				Assert::IsFalse(Cam16LutCache::KeyEqual(kPos, kNeg), L"-0.0f and +0.0f have distinct float bit patterns");

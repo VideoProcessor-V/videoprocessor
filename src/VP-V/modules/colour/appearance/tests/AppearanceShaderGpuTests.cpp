@@ -1827,7 +1827,9 @@ if (g.y == 0 && g.x < ap_px_count) {
 				pl_tex_blit_params sbp{}; sbp.src = baseLut; sbp.dst = staleLutCopy;
 				pl_tex_blit(gpu, &sbp);
 
-				auto checkAxisMutation = [&](const wchar_t* axisName, auto mutateFn, bool expectLargeStaleError)
+				// P6-CAM16: strength and toeKnee are applied per pixel after the lookup (not baked): 0 rebuilds expected.
+				auto checkAxisMutation = [&](const wchar_t* axisName, auto mutateFn, bool expectLargeStaleError,
+					unsigned long long expectedRebuilds = 1ull)
 				{
 					mutateFn(curIn);
 					RoomLight::Smoother sm;
@@ -1847,8 +1849,9 @@ if (g.y == 0 && g.x < ap_px_count) {
 					const unsigned long long before = cache.Rebuilds();
 					pl_tex rebuilt = cache.Ensure(gpu, d.parameters);
 					Assert::IsNotNull(rebuilt);
-					Assert::AreEqual(before + 1ull, cache.Rebuilds(),
-						(std::wstring(L"Mutating ") + axisName + L" must increment Rebuilds() by 1").c_str());
+					Assert::AreEqual(before + expectedRebuilds, cache.Rebuilds(),
+						(std::wstring(L"Mutating ") + axisName + L" must increment Rebuilds() by " +
+							std::to_wstring(expectedRebuilds)).c_str());
 					const auto ref = evalShaderFp32(d.parameters, rebuilt, 0.0f, probePx);
 					const auto got = evalShaderFp32(d.parameters, rebuilt, 1.0f, probePx);
 					for (size_t i = 0; i < probePx.size(); ++i)
@@ -1866,8 +1869,8 @@ if (g.y == 0 && g.x < ap_px_count) {
 					x.room.room = RoomLight::Room::Auto; x.room.reflectNitsPerLux = 0.01; x.room.maxBlackNits = 0.8;
 					x.recordAvailable = true; x.record.valid = true; x.record.smoothedLux = 80.0; x.atCut = true;
 				}, false);
-				checkAxisMutation(L"strength", [](AppearanceStage::Inputs& x) { x.strength = 0.65; }, false);
-				checkAxisMutation(L"toeKnee", [](AppearanceStage::Inputs& x) { x.toeKnee = 0.30; }, false);
+				checkAxisMutation(L"strength", [](AppearanceStage::Inputs& x) { x.strength = 0.65; }, false, 0ull);
+				checkAxisMutation(L"toeKnee", [](AppearanceStage::Inputs& x) { x.toeKnee = 0.30; }, false, 0ull);
 				checkAxisMutation(L"outputGamma", [](AppearanceStage::Inputs& x) { x.outputGamma = 2.2; }, true);
 				checkAxisMutation(L"transferKind+Param (BT.1886)", [](AppearanceStage::Inputs& x) { x.transferKind = 1; x.transferParam = 0.04; }, true);
 				checkAxisMutation(L"transferKind (sRGB)", [](AppearanceStage::Inputs& x) { x.transferKind = 2; x.transferParam = 0.0; }, true);
