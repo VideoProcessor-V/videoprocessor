@@ -10,6 +10,9 @@
 #include <string>
 #include <vector>
 
+// Opaque forward declaration: the Bill header pulls in Windows.h without NOMINMAX (breaks std::min/max in includers).
+enum class VideoFrameEncoding;
+
 // The "Fallbacks engaged" entries of the renderer's automatic downgrades, built in ONE place
 // (module findings 2026-10-24, the silent-fallbacks batch; ADR-0001 no silent fallbacks).
 //
@@ -317,6 +320,11 @@ namespace FallbackCatalog
 	// ---- input.hdr_veto_cut_law: the armed veto used its local shot-cut law, not the shared verdict (HI-3) ----
 	// `engaged` = the fallback was used in the current armed episode; `count` / `why` as the capture gate counted them.
 	Decision HdrVetoCutLaw(bool engaged, unsigned long long count, const std::string& why);
+
+	// ---- input.capture: source_range full / limited not applied to an RGB format converted on the CPU ------------------
+	// setting: the source_range value; nativeRgbIngestOn: native_rgb_ingest is on; gpuFailed: the GPU unpack failed this session.
+	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
+		bool nativeRgbIngestOn = true, bool gpuFailed = false);
 
 	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
 	std::vector<std::string> AllIds();

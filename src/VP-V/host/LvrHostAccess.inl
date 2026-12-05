@@ -788,6 +788,63 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 
 namespace VpvLvrHelpers
 {
+	// The GPU RGB unpack's texture as libplacebo must read it: derived from what the kernel wrote (GpuRgbUnpack::Repr).
+	inline void SetKernelRgbRepr(pl_frame& image, VideoFrameEncoding enc, GpuRgbUnpack::RangeOverride range)
+	{
+		const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(enc, range);
+		image.repr.sys = PL_COLOR_SYSTEM_RGB;
+		image.repr.levels = repr.full ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+		image.repr.bits.sample_depth = 16;
+		image.repr.bits.color_depth = repr.colorDepth;
+		image.repr.bits.bit_shift = repr.bitShift;
+	}
+
+	// IN-A-04. 1: uploaded P010 from Bill's CPU formatter. -1: ARGB / BGRA, Bill's native 8-bit upload takes the frame (return 0
+	// to the caller). 0: nothing worked, the caller aborts the frame as before.
+	inline int RgbCpuFallbackUpload(VpvHostAccess::ImplState& s, const VideoState& state,
+		const VpvHostAccess::ImplState::ConvertedPayload& payload, int width, int height, pl_frame& image)
+	{
+		if (GpuRgbUnpack::Is8Bit(Vpv::Capture::RawEncodingOf(payload)))
+			return -1;
+		if (!s.UnpackRgbOnCpu(payload, state))
+			return 0;
+		const size_t yStride = static_cast<size_t>(width) * 2;
+		const uint8_t* const yPtr = s.rgbCpuPixels.data();
+		struct pl_plane_data yData{};
+		yData.type = PL_FMT_UNORM;
+		yData.pixel_stride = 2;
+		yData.row_stride = yStride;
+		yData.width = width;
+		yData.height = height;
+		yData.pixels = yPtr;
+		yData.component_size[0] = 16;
+		yData.component_map[0] = PL_CHANNEL_Y;
+		struct pl_plane_data uvData{};
+		uvData.type = PL_FMT_UNORM;
+		uvData.pixel_stride = 4;
+		uvData.row_stride = yStride;
+		uvData.width = width / 2;
+		uvData.height = (height + 1) / 2;
+		uvData.pixels = yPtr + yStride * static_cast<size_t>(height);
+		uvData.component_size[0] = 16;
+		uvData.component_size[1] = 16;
+		uvData.component_map[0] = PL_CHANNEL_CB;
+		uvData.component_map[1] = PL_CHANNEL_CR;
+		if (!pl_upload_plane(s.d3d11->gpu, &image.planes[0], &s.textures[0], &yData) ||
+			!pl_upload_plane(s.d3d11->gpu, &image.planes[1], &s.textures[1], &uvData))
+			return 0;
+		image.num_planes = 2;
+		for (int plane = 0; plane < 2; ++plane)
+		{
+			image.planes[plane].shift_x = 0.0f;
+			image.planes[plane].shift_y = 0.0f;
+			image.planes[plane].flipped = state.invertedVertical;
+		}
+		s.dejudderRgbLuma = nullptr;
+		s.drawRgbCpuFallback = true;
+		return 1;
+	}
+
 	inline void ReleaseAdapter(void* ptr) noexcept
 	{
 		if (ptr)
@@ -2478,6 +2535,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	s->drawUploadAttempted = false;
 	s->drawUploadReused = false;
 	s->drawUploadedRgbRaw = false;
+	s->drawRgbCpuFallback = false;
 	s->drawNativeRgbUpload = false;
 	const auto& analysisSource = *static_cast<const AnalysisLumaSource*>(analysisSourcePtr);
 
@@ -2741,6 +2799,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 	s.drawUploadAttempted = true;
 	s.drawUploadReused = false;
 	s.drawUploadedRgbRaw = false;
+	s.drawRgbCpuFallback = false;
 	s.drawNativeRgbUpload = nativeRgbUpload;
 	s.lastLossless422Upload = lossless422Upload;
 	s.dejudderDolbyVisionTunnel = state.dolbyVisionTunnel;
@@ -2903,6 +2962,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 			image.num_planes = 2;
 			++s.vpUploadsSaved;
 			s.drawUploadReused = true;
+			s.drawRgbCpuFallback = s.vpUploadedRgbCpuFallback;
 			s.dejudderRgbLuma = nullptr;
 			reportYcbcrIngress();
 			return 1;
@@ -2945,6 +3005,16 @@ int VpvHostAccess::TryUploadRawOrDv(
 			s.textures[0],
 			s.rgbIngestLuma))
 		{
+			// A frame queued as raw RGB before the GPU unpack failed: the session's CPU route for it, not a dropped frame.
+			const int fallback = VpvLvrHelpers::RgbCpuFallbackUpload(s, state, *convertedPayload, width, height, image);
+			if (fallback != 0)
+			{
+				if (fallback > 0)
+					setIngressStatus("P010 (CPU fallback after GPU unpack failure)");
+				else
+					clearUploadedPlanes();
+				return fallback > 0 ? 1 : 0;
+			}
 			DebugLog::Log("VP-V native RGB raw GPU unpack failed; aborting frame upload");
 			clearUploadedPlanes();
 			image.num_planes = 0;
@@ -2959,13 +3029,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.planes[0].flipped = state.invertedVertical;
 		image.num_planes = 1;
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-		image.repr.sys = PL_COLOR_SYSTEM_RGB;
-		image.repr.levels = s.vpvSettings.sourceRange != "auto"
-			? (s.vpvSettings.sourceRange == "full" ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED)
-			: (GpuRgbUnpack::FullRange(enc) ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED);
-		image.repr.bits.sample_depth = 16;
-		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+		VpvLvrHelpers::SetKernelRgbRepr(image, enc, s.drawRgbRange);
 		s.drawUploadedRgbRaw = true;
 		s.dejudderRgbLuma = s.rgbIngestLuma;
 		s.dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
@@ -3079,6 +3143,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
 	ImplState* s = VpvHostStore::FindImpl(h);
+	bool rangeNotApplied = false;
 	const VideoFrameSampleRange preOverrideSampleRange =
 		image.repr.levels == PL_COLOR_LEVELS_FULL
 			? VideoFrameSampleRange::FULL
@@ -3096,20 +3161,26 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	{
 		const bool nativeRgbUploaded = !state.dolbyVisionTunnel &&
 			image.repr.sys == PL_COLOR_SYSTEM_RGB;
-		const bool rgbRawUpload = !state.dolbyVisionTunnel &&
-			convertedPayload &&
-			Vpv::Capture::IsRaw(*convertedPayload) &&
+		// "GPU-unpacked RGB" is what the kernel produced this draw (drawUploadedRgbRaw), not that the payload is raw: a raw
+		// frame queued before a GPU failure is the CPU fallback's P010 or Bill's native upload, with their own repr.
+		const bool rgbRawUpload = !state.dolbyVisionTunnel && s && s->drawUploadAttempted && s->drawUploadedRgbRaw &&
+			convertedPayload && Vpv::Capture::IsRaw(*convertedPayload) &&
 			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
 		if (rgbRawUpload)
 		{
+			// The kernel's texture carries the override in its repr (levels, depth and shift together).
 			const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-			image.repr.sys = PL_COLOR_SYSTEM_RGB;
-			image.repr.levels = GpuRgbUnpack::FullRange(enc)
+			VpvLvrHelpers::SetKernelRgbRepr(image, enc, s->drawRgbRange);
+		}
+		else if (s && s->drawUploadAttempted && s->drawRgbCpuFallback)
+		{
+			// The in-flight frame's P010 from Bill's formatter: its own levels and bits, the matrix Bill already set from the state.
+			image.repr.levels = s->drawRgbCpuContract.sampleRange == VideoFrameSampleRange::FULL
 				? PL_COLOR_LEVELS_FULL
 				: PL_COLOR_LEVELS_LIMITED;
 			image.repr.bits.sample_depth = 16;
-			image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-			image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+			image.repr.bits.color_depth = s->drawRgbCpuContract.colorDepth;
+			image.repr.bits.bit_shift = s->drawRgbCpuContract.bitShift;
 		}
 		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
 		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
@@ -3120,21 +3191,25 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		{
 			const bool cpuRgb = !nativeRgbUploaded && !rgbRawUpload &&
 				GpuRgbUnpack::Supports(state.videoFrameEncoding);
-			if (!cpuRgb)
+			if (!cpuRgb && !rgbRawUpload)
 			{
 				image.repr.levels = s->vpvSettings.sourceRange == "full"
 					? PL_COLOR_LEVELS_FULL
 					: PL_COLOR_LEVELS_LIMITED;
 			}
-			else if (!s->sourceRangeCpuLogged)
+			else
 			{
-				s->sourceRangeCpuLogged = true;
-				DebugLog::Log(
-					"source_range %s: not applied to RGB on the CPU conversion path (native_rgb_ingest off); "
-					"the picture uses the format's range",
-					s->vpvSettings.sourceRange.c_str());
+				rangeNotApplied = true;
 			}
 		}
+	}
+	// The row follows the state every frame it can change: engaged while the override is dropped, released on every other frame.
+	if (s && (rangeNotApplied || s->sourceRangeRowEngaged))
+	{
+		s->SyncFallback(FallbackCatalog::SourceRangeOverride(
+			rangeNotApplied, s->vpvSettings.sourceRange, state.videoFrameEncoding,
+			s->vpvSettings.nativeRgbIngest, s->rgbGpuFailed.load(std::memory_order_acquire)));
+		s->sourceRangeRowEngaged = rangeNotApplied;
 	}
 
 	if (!s || s->pipelineSlots.OriginalPathway() || !s->drawUploadAttempted)
@@ -3146,6 +3221,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		s->vpUploadedPlanes[1] = image.planes[1];
 		s->vpUploadedSequence = s->drawSourceSequence;
 		s->vpUploadedGeneration = s->currentFrameGeneration;
+		s->vpUploadedRgbCpuFallback = s->drawRgbCpuFallback;
 	}
 	const bool interlaced = state.displayMode && state.displayMode->IsInterlaced();
 	const double sourceHz = s->SourceRateHz(state);
