@@ -6359,8 +6359,8 @@ namespace SkeletonModuleTestsNs
 			for (const QualityPattern::QualityPatternProducer* q : made)
 			{
 				Assert::IsTrue(a->HasProducer(q));
-				Assert::AreEqual<uint64_t>(0, q->Counters().jobs, L"no consumer: no P15 / P15c job ran");
-				Assert::AreEqual<uint64_t>(0, q->Counters().noSummarySource, L"and none was even begun");
+				Assert::AreEqual<uint64_t>(0, q->Counters().jobs.load(), L"no consumer: no P15 / P15c job ran");
+				Assert::AreEqual<uint64_t>(0, q->Counters().noSummarySource.load(), L"and none was even begun");
 			}
 		}
 

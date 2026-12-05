@@ -247,10 +247,10 @@ namespace Tests
 					peaks += isPeakPhase ? 1u : 0u;
 				}
 				Assert::AreEqual(size_t(4), peaks, L"3 N + 1 jobs hold 4 peaks");
-				Assert::AreEqual(uint64_t(jobs), rig.producer.Counters().jobs);
-				Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts);
-				Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate);
-				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing, L"the P4 pair was there for every frame");
+				Assert::AreEqual(uint64_t(jobs), rig.producer.Counters().jobs.load());
+				Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts.load());
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load());
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing.load(), L"the P4 pair was there for every frame");
 				Assert::AreEqual(std::string(), rig.producer.StatusLine(), L"nothing degraded: no status line");
 			}
 		}
@@ -339,7 +339,7 @@ namespace Tests
 				for (uint64_t s = first; s < first + 12; ++s)
 					Assert::IsTrue(rig.Run(s, s == first, recs[s]) == VpSkeleton::ChunkResult::Done);
 				Assert::AreEqual(uint64_t(pass == 0 ? 1u : 0u), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::CutReset));
-				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing);
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing.load());
 			}
 			for (uint64_t s : { cut - 2, cut - 1 })
 			{
@@ -362,18 +362,18 @@ namespace Tests
 			for (uint64_t s = first; s < first + 6; ++s)
 				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
 			// Negative control: a continuous run is one chain start.
-			Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts);
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts.load());
 			Assert::AreEqual(uint64_t(1), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
 			// The lane says the predecessor is missing (chainReduced) at frame 16.
 			Assert::IsTrue(rig.Run(first + 6, true, r) == VpSkeleton::ChunkResult::Done);
-			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts);
+			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts.load());
 			Assert::AreEqual(uint64_t(2), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
 			for (uint64_t s = first + 7; s < first + 10; ++s)
 				Assert::IsTrue(rig.Run(s, false, r) == VpSkeleton::ChunkResult::Done);
-			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts, L"continuous again");
+			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts.load(), L"continuous again");
 			// A gap (frames 20 .. 24 never ran) without the flag is a resync too.
 			Assert::IsTrue(rig.Run(first + 15, false, r) == VpSkeleton::ChunkResult::Done);
-			Assert::AreEqual(uint64_t(3), rig.producer.Counters().chainStarts);
+			Assert::AreEqual(uint64_t(3), rig.producer.Counters().chainStarts.load());
 			Assert::AreEqual(uint64_t(3), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
 		}
 
@@ -396,18 +396,18 @@ namespace Tests
 			for (uint64_t s = first; s < late - 2; ++s)
 				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
 			// Job 14 needs frame 16 (lead 2): absent, newest 15 < 16 + cap: wait.
-			const uint64_t jobsBefore = rig.producer.Counters().jobs;
+			const uint64_t jobsBefore = rig.producer.Counters().jobs.load();
 			Assert::IsTrue(rig.Run(late - 2, false, r) == VpSkeleton::ChunkResult::More);
 			// Frames arrive up to one short of the bound: still waiting.
 			for (uint64_t s = late + 1; s < late + cap; ++s)
 				rig.PublishSaw(s, first, 4);
 			Assert::IsTrue(rig.Run(late - 2, false, r) == VpSkeleton::ChunkResult::More, L"newest = 16 + cap - 1: not late yet");
-			Assert::AreEqual(jobsBefore, rig.producer.Counters().jobs, L"a wait completes nothing");
-			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate);
+			Assert::AreEqual(jobsBefore, rig.producer.Counters().jobs.load(), L"a wait completes nothing");
+			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load());
 			// The frame at the bound arrives: 16 is late.
 			rig.PublishSaw(late + cap, first, 4);
 			Assert::IsTrue(rig.Run(late - 2, false, r) == VpSkeleton::ChunkResult::Done);
-			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate);
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load());
 			Assert::IsTrue(rig.producer.StatusLine().find("frame pattern: coding evidence late 1") != std::string::npos);
 			Record r15, r16;
 			Assert::IsTrue(rig.Run(late - 1, false, r15) == VpSkeleton::ChunkResult::Done);
@@ -430,9 +430,9 @@ namespace Tests
 			Record r;
 			Assert::IsTrue(rig.Run(first, true, r) == VpSkeleton::ChunkResult::Done);
 			Assert::IsTrue(rig.Run(first + 1, false, r) == VpSkeleton::ChunkResult::Done);
-			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate, L"negative control: all present so far");
+			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load(), L"negative control: all present so far");
 			Assert::IsTrue(rig.Run(first + 2, false, r) == VpSkeleton::ChunkResult::Done, L"frame 14 is marked missing: no wait");
-			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate);
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load());
 		}
 
 		// Deterministic regardless of chunking: the same frames give byte-identical records whether every job found its evidence at once
@@ -456,8 +456,8 @@ namespace Tests
 				Assert::IsTrue(b.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
 				Assert::AreEqual(0, std::memcmp(&single.at(s), &r, sizeof(Record)), L"the same 64 bytes whatever the chunking");
 			}
-			Assert::AreEqual(uint64_t(0), a.producer.Counters().waitedChunks);
-			Assert::AreEqual(uint64_t(jobs), b.producer.Counters().waitedChunks);
+			Assert::AreEqual(uint64_t(0), a.producer.Counters().waitedChunks.load());
+			Assert::AreEqual(uint64_t(jobs), b.producer.Counters().waitedChunks.load());
 		}
 
 		// Without a running P16 summary source the job is refused visibly (never waits forever).
@@ -475,7 +475,7 @@ namespace Tests
 			Assert::IsTrue(rig.producer.Begin(job));
 			SummaryRegistry::Instance().SetActive(&hostTag, false);
 			Assert::IsFalse(rig.producer.Begin(job));
-			Assert::AreEqual(uint64_t(1), rig.producer.Counters().noSummarySource);
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().noSummarySource.load());
 			Assert::IsTrue(rig.producer.StatusLine().find("frame pattern: no coding evidence source 1") != std::string::npos);
 			// A node of another product is refused too.
 			VpSkeleton::Node other = rig.node;

@@ -155,17 +155,20 @@ namespace Tests
 				Assert::IsTrue((r.validityBits & QualityPattern::kProvisional) == 0 && r.causal == 0,
 					L"fixture: the record alone does not say provisional (the case the view reads as available)");
 				StandInRegistry reg;
-				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(&r, false), &reg);
+				// The TD reader hands the record it read (TdV2FrameRoleInput.h: the role check needs the record's validity bits).
+				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(&r, false), &reg, &r);
 				Assert::IsTrue(in.role == FrameRole::Unknown && !in.isConfirmedPeak);
 				Assert::IsTrue(reg.IsActive(StandInKind::P15FramePattern), L"a role-less record is a visible stand-in, never silent");
 				Assert::AreEqual(uint64_t(1), reg.HitCount(StandInKind::P15FramePattern));
+				Assert::IsTrue(reg.Detail(StandInKind::P15FramePattern).find("frame pattern: no role") != std::string::npos, L"its token");
 				// Negative control: the record of a frame with a valid role (a lead-2 Reference of the GOP fixture) engages nothing.
 				const std::vector<QualityPattern::Record> recs = RecordsOf(2);
 				const QualityPattern::Record* valid = Find(recs, 103);
 				Assert::IsNotNull(valid);
 				Assert::IsTrue((valid->validityBits & QualityPattern::kValidRole) != 0);
 				StandInRegistry reg2;
-				TdV2::FrameRoleInputFromView(QualityPattern::Read(valid, false), &reg2);
+				const TdV2::FrameRoleInput v = TdV2::FrameRoleInputFromView(QualityPattern::Read(valid, false), &reg2, valid);
+				Assert::IsTrue(v.produced && v.role == FrameRole::Reference);
 				Assert::IsFalse(reg2.IsActive(StandInKind::P15FramePattern));
 			}
 
