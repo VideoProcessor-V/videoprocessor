@@ -482,9 +482,11 @@ namespace Tests
 			Assert::IsTrue(tracker.State() == HdrInferenceState::VetoedSdr);
 			Assert::AreEqual(1u, tracker.EpochFlips());
 			Assert::AreEqual(epoch, tracker.Epoch());
-			// A mode change while eligible is a new epoch: stabilise, then PQ.
+			// A change while eligible that also changes the colorimetry key is a new epoch: stabilise, then PQ.
+			// (Owner HI-2 decision 12-05: a same-colorimetry epoch keeps the veto; here the Dolby VSIF now says LLDV.)
 			HdrInferenceSignal changed = signal;
 			changed.signalKey = 0x3333;
+			changed.lldvIndicated = true;
 			auto update = tracker.OnSignal(changed, now);
 			Assert::IsTrue(update.event == HdrInferenceEvent::NewEpoch);
 			Assert::AreEqual(epoch + 1, tracker.Epoch());
