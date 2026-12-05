@@ -1,9 +1,9 @@
 {
  "schema": 1,
  "counts": {
-  "R": 29,
+  "R": 30,
   "X": 3,
-  "N": 2,
+  "N": 1,
   "NP": 33
  },
  "products": [
@@ -584,12 +584,12 @@
      "evidence": [
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       298,
+       284,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       348,
+       336,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -628,12 +628,12 @@
      "evidence": [
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       298,
+       284,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "repair/grain_split/GrainSplitVariantOwner.h",
-       348,
+       336,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -656,7 +656,8 @@
    "producer_files": [
     "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
     "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-    "input/source_analysis/lane/LaneGpuJobs.h"
+    "input/source_analysis/lane/LaneGpuJobs.h",
+    "input/source_analysis/regions/P11CropFill.h"
    ],
    "producer_text": "region block statistics pass",
    "reserved": false,
@@ -676,6 +677,11 @@
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
        580,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
+      ],
+      [
+       "input/source_analysis/regions/P11CropFill.h",
+       183,
+       "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
      "kind": "",
@@ -708,8 +714,14 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/regions/P11CropFill.h",
+       151,
+       "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
+      ]
+     ],
      "kind": "",
      "note": "INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged))",
      "interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"
@@ -727,7 +739,8 @@
    "shortQueueSubstitute": null,
    "lane": "L-B5",
    "producer_files": [
-    "input/source_analysis/lane/LaneGpuLightKernel.cpp"
+    "input/source_analysis/lane/LaneGpuLightKernel.cpp",
+    "input/source_analysis/regions/P12CropFill.h"
    ],
    "producer_text": "light level pass",
    "reserved": false,
@@ -747,6 +760,11 @@
        "input/source_analysis/lane/LaneGpuLightKernel.cpp",
        183,
        "const GpuInput* p11 = c.Input(VpSkeleton::kP11RegionBlockStats);"
+      ],
+      [
+       "input/source_analysis/regions/P12CropFill.h",
+       122,
+       "const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acq"
       ]
      ],
      "kind": "",
@@ -1128,7 +1146,7 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       337,
+       398,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
       ]
      ],
@@ -1294,12 +1312,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       103,
+       114,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       174,
+       187,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
