@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
+#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>

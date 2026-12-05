@@ -380,6 +380,9 @@ if (tile < int(tiles) && g.y < ts) {
 		// the era is already new but AutoFactors has not yet consumed autoReset and will start the ahead era (BeginAheadEra).
 		// Walking now would read the queue in the old state and again after that reset (a duplicate); skip until it is consumed.
 		// autoReset is a std::atomic<bool>: written release by the reset side, exchanged acq_rel by the consumer.
+		// The skip is bounded: the host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive)
+		// and every such render calls AutoFactors, which consumes autoReset (frame-bound: ReleaseHeldFor via BeginBoundFrame/AutoFactor),
+		// so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed before the next walk.
 		if (autoReset.load(std::memory_order_acquire)) return;
 		const uint64_t curEpoch = epoch.load(std::memory_order_acquire);
 		if (aheadSeenEpoch != curEpoch)

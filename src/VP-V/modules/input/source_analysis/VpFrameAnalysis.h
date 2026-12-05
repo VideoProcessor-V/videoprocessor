@@ -41,6 +41,8 @@
 #include <utility>
 #include <vector>
 
+namespace SourceResolutionMonitor { class Monitor; }   // opaque pointer in LookAheadTap12State (defined in SourceResolutionMonitor.h)
+
 namespace VpFrameAnalysis
 {
 	// ---- Range model (WP-23 decision; docs/design/wp23-frame-analysis-store.md) ----
