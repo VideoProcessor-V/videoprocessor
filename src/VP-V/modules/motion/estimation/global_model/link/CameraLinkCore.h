@@ -303,7 +303,7 @@ namespace CameraLink
 		std::function<uint64_t()> m_p2Epoch;
 		std::function<void(AheadCopy&)> m_aheadGlobal;
 		// The owner's own read of P7(seq) from the slot it published into (the on-time target first, then the lag bridge's lane).
-		bool ReadOwnP7Slot(uint64_t seq, P7SlotRead& r) const;
+		bool ReadOwnP7Slot(uint64_t seq, P7SlotRead& r, bool withBlocks = true) const;
 		bool P2Stale(const PoolEntry& e) const
 		{
 			return e.field.have && e.field.haveP2 && m_p2Epoch && m_p2Epoch() != e.field.p2Epoch;

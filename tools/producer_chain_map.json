@@ -29,7 +29,7 @@
     "kP7CameraFit": {"files": ["motion/estimation/global_model/link/CameraExtension.cpp", "motion/estimation/global_model/link/CameraFitWorker.cpp", "motion/estimation/global_model/link/CameraLinkCore.cpp"], "note": "CameraLinkCore.cpp is P7's link core: its m_pool->Get at :364 (seal) and :496 (commit) are P7's own pool reads, not a P9 read"},
     "kCameraFitField": {"files": ["motion/estimation/global_model/link/CameraFitWorker.cpp"]},
     "kP8CameraLabels": {"files": ["motion/estimation/global_model/link/CameraLabelFill.cpp"]},
-    "kP9CameraSmoothed": {"files": ["motion/estimation/global_model/link/CameraSmoother.cpp"], "note": "P9 owner fill is CameraSmoother.cpp:540-620 (it Acquires kP7CameraFit through the memo, :551 / :614); the m_pool->Get hits in CameraLinkCore.cpp (:364 seal, :496 commit) are P7's, so that file is listed under kP7CameraFit"},
+    "kP9CameraSmoothed": {"files": ["motion/estimation/global_model/link/CameraSmoother.cpp"], "note": "P9 owner fill is CameraSmoother.cpp:540-620 (it Acquires kP7CameraFit through the memo, :551 / :614); the m_pool->Get hits in CameraLinkCore.cpp (:364 seal, :496 commit) are P7's, so that file is listed under kP7CameraFit. CameraLinkCore::SmoothedRecord (the dejudder consumer's read, not P9's fill) takes the smoother's own records, and its causal fallback reads the P7 slot (ReadOwnP7Slot -> ReadP7Slot), not the pool"},
     "kP7gCameraGuide": {"files": ["motion/estimation/global_model/link/GuideLaneJob.cpp", "motion/estimation/global_model/link/GuidanceScheduler.cpp", "motion/estimation/global_model/link/GuidanceContext.h", "motion/estimation/global_model/link/CameraExtension.cpp"], "note": "the guide is built by GuidanceScheduler (camera(N) from the P7 slot: ReadP7Slot + OnTimeVerdictOfSlot; GuideLaneJob and the GuidanceContext.h provider read the same slot) with the P4 scene facts read by its PairContext provider (CameraExtension.cpp hooks.p4: SceneGroupOf / AcquireScene)"},
     "kP10GrainSplit": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuProducts.cpp"]},
     "kBandMemo": {"files": ["repair/grain_split/BandMemoFill.h"]},
@@ -66,6 +66,7 @@
     {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
+    {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\b(FitEntryOf|OnTimeRecord|CausalRecord|SealedRecord)\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"},
     {"input": "kP7CameraFit", "products": ["kP8CameraLabels", "kP7gCameraGuide"], "regex": "\\b(FitEntryOf|OnTimeRecord|CausalRecord|SealedRecord)\\(", "kind": "outside-acquire"}
   ],
