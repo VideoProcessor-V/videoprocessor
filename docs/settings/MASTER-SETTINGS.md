@@ -12,10 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 448 |
+| Documented rows | 449 |
 | VP-V keys in code (outside Bill's schema lists) | 443 |
-| of which documented | 442 |
-| of which undocumented (appendix A) | 1 |
+| of which documented | 443 |
+| of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -68,7 +68,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Output | `output.dither` | built | [README](../../src/VP-V/modules/output/dither/README.md) | 7 | 6 | 5/6 |
 | Output | `output.presentation` | built | [README](../../src/VP-V/modules/output/presentation/README.md) | 5 | 5 | 5/5 |
 | Control | `control.net_runtime` | placeholder | [README](../../src/VP-V/modules/control/net_runtime/README.md) | 0 | 1 | 0/1 |
-| Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 8 | 5 | 1/5 |
+| Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 9 | 5 | 1/5 |
 | Control | `control.config` | partial | [README](../../src/VP-V/modules/control/config/README.md) | 12 | 0 | 0/0 |
 | Control | `control.skeleton` | draft | [README](../../src/VP-V/modules/control/skeleton/README.md) | 15 | 8 | 8/8 |
 | Control | `control.renderer` | draft | [README](../../src/VP-V/modules/control/renderer/README.md) | 0 | 0 | 0/0 |
@@ -551,6 +551,7 @@ Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `contro
 | `general.fullscreen_monitor_session_mode` | `control.config` | general (startup) | enum | existing, target-only | existing |  | Upstream key (General > Fullscreen monitor session mode) | unchanged by Original (upstream key) | Read by `VpvDisplaySession.cpp` at startup for target-only fullscreen display topology sessions. | not tiered |
 | `intent_display` | `control.diagnostics` | profile ([vprenderer.Default] and matching profiles) | enum | off, report | off | off | VP-V > Developer > Readouts (diagnostics) | Original pathway sets `off` (ADR-0019) | Display mapping readout (experimental): shows the scene-to-display compression and the trim in use on the stats overlay and log; changes nothing in the picture | same on all (not tiered) |
 | `logging.auto_report` | `control.diagnostics` | [logging] | bool | true, false | false |  | Config > VP-V page > Problem reports > Save a problem report automatically | n/a (VP-only) | VP saves a problem report itself on renderer recovery resets and render stalls, at most one per 10 minutes and five per run. | not tiered |
+| `logging.debug_log_retention` | `control.diagnostics` | [logging] | int | 1 to 100 (files kept, including the active log) | 10 |  | Config > Logs > Log retention (Bill's control) | Bill's key, read unchanged: Original keeps only his startup rotation (one file per session, no size cap) | Read-only for VP-V: on the VP-V pathway the log size guard (`LogSizeGuard`, P-LOST A12) reuses this count when it rolls `vp.log` over in-session at `kLogRolloverBytes` (100 MiB); it parses the value with Bill's `DebugLogRetention::ResolveSetting`, so a bad value gets his default and his diagnostic. Each rollover logs "VP-V log rollover:". | not tiered |
 | `logging.report_thumbnail` | `control.diagnostics` | [logging] | bool | true, false | false |  | Config > VP-V page > Problem reports > Include a small picture in problem reports | n/a (VP-only) | Adds a 480-pixel-wide copy of the next rendered frame (VP Renderer only) to each report; off = no pictures in reports. | not tiered |
 | `pipeline_entrance_once` | `control.skeleton` | [vpv] (global; also read from the profile) | bool | on, off | on |  | VP-V > Pipeline (expert) (a test key; stored in [vpv]) | Original pathway sets `off` (ADR-0019) | B3 (ADR-0024): the motion consumers warp or blend the processed A and B (the entrance stages run once per source frame) instead of re-running the stages for every picture; off = per-picture stages (a diagnostic) | same on all (not tiered) |
 | `pipeline_order` | `control.skeleton` | [vpv] (global; also read from the profile) | string | slot names in the registry's syntax (letters, digits, _ . , ; > and space); validated by the renderer, an invalid order never runs | empty (the designed order) |  | VP-V > Pipeline (expert) (stored in [vpv]) | Original pathway clears it (the designed order, ADR-0019) | Moves slots within their zone (ADR-0021) | same on all (not tiered) |
@@ -619,7 +620,7 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
-| `logging.debug_log_retention` | unassigned |  |  | LogSizeGuard.cpp |
+| (none) | | | | |
 
 ## Appendix B: documented keys with no entry in code
 
