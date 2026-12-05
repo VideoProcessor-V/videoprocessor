@@ -90,6 +90,7 @@ CROSS_UNIT_OWNER = {
     "source_resolution_release_fade_s": "input.source_analysis",
     "source_resolution_text_guard": "input.source_analysis",
     "source_resolution_frame_bound": "input.source_analysis",
+    "source_resolution_single_axis": "input.source_analysis",   # FP2 toggle on the Scaling > Re-base evidence card; owned by source_analysis
     "source_geometry_detect": "input.source_analysis",   # SID r2 text row on the Scaling > Re-base card; read and owned by source_analysis
     "fbo_float32": "scaling.output",               # card: Colour > Range and precision (named there; control on Bill's Processing page)
     "intent_display": "control.diagnostics",        # card: Input > Source intent; the display-intent report

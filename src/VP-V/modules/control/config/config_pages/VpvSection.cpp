@@ -5882,6 +5882,10 @@ bool IsVpvOnlyKey(const QString& key)
         "source_class",
         "source_coding_fixes",
         "source_geometry_detect",
+        "source_id_abr_notice",
+        "source_id_consensus",
+        "source_id_safety_rules",
+        "source_identity_abr_relatch",
         "source_range",
         "source_resolution",
         "source_resolution_auto_min_confidence",
@@ -5894,6 +5898,7 @@ bool IsVpvOnlyKey(const QString& key)
         "source_resolution_latch_fixes",
         "source_resolution_mixed_guard",
         "source_resolution_release_fade_s",
+        "source_resolution_single_axis",
         "source_resolution_text_guard",
         "spectral_correction",
         "spyder4",
@@ -6094,12 +6099,17 @@ bool IsVpvChoiceKey(const QString& key)
         "sdr_tone_shape", "sharp_residual_stabilise",
         "source_class",
         "source_coding_fixes",
+        "source_id_abr_notice",
+        "source_id_consensus",
+        "source_id_safety_rules",
+        "source_identity_abr_relatch",
         "source_range",
         "source_resolution",
         "source_resolution_cut_fixes",
         "source_resolution_frame_bound",
         "source_resolution_latch_fixes",
         "source_resolution_mixed_guard",
+        "source_resolution_single_axis",
         "source_resolution_text_guard",
         "ssim_bitrate_aware",
         "ssim_residual_stabilise",
@@ -6198,6 +6208,12 @@ bool VpvRenderingDefault(const QString& key, QString& out)
             // W4 profile-defaults-parity (GEM-033, defaults verified against VpvRendererFields.h / AdaptiveDownscale.h):
             { "adaptive_motion", "off" }, { "chroma_upscale_vp", "off" }, { "fbo_float32", "auto" }, { "repeat_render_reuse", "off" }, { "source_resolution_frame_bound", "on" }, { "temporal_dither", "auto" } };
         for (const auto& entry : choiceDefaults)
+            if (key == QLatin1String(entry.first)) { out = QString::fromLatin1(entry.second); return true; }
+        // FP2 Source-ID keys (all default off; the notice defaults on but shows only while consensus is on).
+        static const std::pair<const char*, const char*> sourceIdDefaults[] = {
+            { "source_id_consensus", "off" }, { "source_id_abr_notice", "on" }, { "source_id_safety_rules", "off" },
+            { "source_identity_abr_relatch", "off" }, { "source_resolution_single_axis", "off" } };
+        for (const auto& entry : sourceIdDefaults)
             if (key == QLatin1String(entry.first)) { out = QString::fromLatin1(entry.second); return true; }
         if ((key.startsWith(QStringLiteral("dejudder_")) || key.startsWith(QStringLiteral("dither_")) ||
                 key.startsWith(QStringLiteral("adaptive_")) || key == QStringLiteral("sdr_white_headroom") ||

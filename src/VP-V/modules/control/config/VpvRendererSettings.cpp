@@ -586,6 +586,46 @@ namespace VpvRendererSettings
 				DebugLog::Log("profile '%s': invalid source_resolution_frame_bound '%s'; keeping %s",
 					rule.section.c_str(), raw.c_str(), settings.sourceResolutionFrameBound ? "on" : "off");
 		}
+		if (tryChoice("source_id_consensus", raw))
+		{
+			if (raw == "off" || raw == "shadow" || raw == "on")
+				settings.sourceIdConsensus = raw;
+			else
+				DebugLog::Log("profile '%s': invalid source_id_consensus '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.sourceIdConsensus.c_str());
+		}
+		if (tryChoice("source_id_abr_notice", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.sourceIdAbrNotice = raw == "on";
+			else
+				DebugLog::Log("profile '%s': invalid source_id_abr_notice '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.sourceIdAbrNotice ? "on" : "off");
+		}
+		if (tryChoice("source_id_safety_rules", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.sourceIdSafetyRules = raw == "on";
+			else
+				DebugLog::Log("profile '%s': invalid source_id_safety_rules '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.sourceIdSafetyRules ? "on" : "off");
+		}
+		if (tryChoice("source_identity_abr_relatch", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.sourceIdentityAbrRelatch = raw == "on";
+			else
+				DebugLog::Log("profile '%s': invalid source_identity_abr_relatch '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.sourceIdentityAbrRelatch ? "on" : "off");
+		}
+		if (tryChoice("source_resolution_single_axis", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.sourceResolutionSingleAxis = raw == "on";
+			else
+				DebugLog::Log("profile '%s': invalid source_resolution_single_axis '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.sourceResolutionSingleAxis ? "on" : "off");
+		}
 		if (tryChoice("active_picture_startup_hold", raw))
 		{
 			if (raw == "on" || raw == "off")
@@ -1273,6 +1313,11 @@ namespace VpvRendererSettings
 		settings.sourceResolutionLatchFixes = false;       // key=source_resolution_latch_fixes
 		settings.sourceResolutionCutFixes = false;         // key=source_resolution_cut_fixes
 		settings.sourceResolutionFrameBound = false;       // key=source_resolution_frame_bound
+		settings.sourceIdConsensus = "off";                // key=source_id_consensus
+		settings.sourceIdAbrNotice = false;                // key=source_id_abr_notice
+		settings.sourceIdSafetyRules = false;              // key=source_id_safety_rules
+		settings.sourceIdentityAbrRelatch = false;         // key=source_identity_abr_relatch
+		settings.sourceResolutionSingleAxis = false;       // key=source_resolution_single_axis
 		settings.sourceGeometryDetect = "all";             // key=source_geometry_detect
 		settings.debandVp = "off";                         // key=deband_vp
 		settings.debandVpExclusive = false;                // key=deband_vp_exclusive
@@ -1528,6 +1573,11 @@ namespace VpvRendererSettings
 			<< settings.sourceResolutionCutFixes << '|'
 			<< settings.sourceGeometryDetect << '|'
 			<< settings.sourceResolutionFrameBound << '|'
+			<< settings.sourceIdConsensus << '|'
+			<< settings.sourceIdAbrNotice << '|'
+			<< settings.sourceIdSafetyRules << '|'
+			<< settings.sourceIdentityAbrRelatch << '|'
+			<< settings.sourceResolutionSingleAxis << '|'
 			<< settings.activePictureStartupHold << '|'
 			<< settings.sourceResolutionEngageMaxWait << '|'
 			<< settings.sourceResolutionCrossfade << '|'
@@ -1799,6 +1849,11 @@ namespace VpvRendererSettings
 		currentTransport.sourceResolutionCutFixes = next.sourceResolutionCutFixes;
 		currentTransport.sourceGeometryDetect = next.sourceGeometryDetect;
 		currentTransport.sourceResolutionFrameBound = next.sourceResolutionFrameBound;
+		currentTransport.sourceIdConsensus = next.sourceIdConsensus;
+		currentTransport.sourceIdAbrNotice = next.sourceIdAbrNotice;
+		currentTransport.sourceIdSafetyRules = next.sourceIdSafetyRules;
+		currentTransport.sourceIdentityAbrRelatch = next.sourceIdentityAbrRelatch;
+		currentTransport.sourceResolutionSingleAxis = next.sourceResolutionSingleAxis;
 		currentTransport.activePictureStartupHold = next.activePictureStartupHold;
 		currentTransport.sourceResolutionEngageMaxWait = next.sourceResolutionEngageMaxWait;
 		currentTransport.sourceResolutionCrossfade = next.sourceResolutionCrossfade;
@@ -1932,6 +1987,11 @@ namespace VpvRendererSettings
 		changed(current.sourceResolutionCutFixes != next.sourceResolutionCutFixes, "source_resolution_cut_fixes");
 		changed(current.sourceGeometryDetect != next.sourceGeometryDetect, "source_geometry_detect");
 		changed(current.sourceResolutionFrameBound != next.sourceResolutionFrameBound, "source_resolution_frame_bound");
+		changed(current.sourceIdConsensus != next.sourceIdConsensus, "source_id_consensus");
+		changed(current.sourceIdAbrNotice != next.sourceIdAbrNotice, "source_id_abr_notice");
+		changed(current.sourceIdSafetyRules != next.sourceIdSafetyRules, "source_id_safety_rules");
+		changed(current.sourceIdentityAbrRelatch != next.sourceIdentityAbrRelatch, "source_identity_abr_relatch");
+		changed(current.sourceResolutionSingleAxis != next.sourceResolutionSingleAxis, "source_resolution_single_axis");
 		changed(current.activePictureStartupHold != next.activePictureStartupHold, "active_picture_startup_hold");
 		changed(current.sourceResolutionEngageMaxWait != next.sourceResolutionEngageMaxWait ||
 			current.sourceResolutionCrossfade != next.sourceResolutionCrossfade ||
@@ -2129,6 +2189,11 @@ namespace VpvRendererSettings
 		<< "source_resolution_cut_fixes=" << (s.sourceResolutionCutFixes ? "on" : "off") << "\n"
 		<< "source_geometry_detect=" << s.sourceGeometryDetect << "\n"
 		<< "source_resolution_frame_bound=" << (s.sourceResolutionFrameBound ? "on" : "off") << "\n"
+		<< "source_id_consensus=" << s.sourceIdConsensus << "\n"
+		<< "source_id_abr_notice=" << (s.sourceIdAbrNotice ? "on" : "off") << "\n"
+		<< "source_id_safety_rules=" << (s.sourceIdSafetyRules ? "on" : "off") << "\n"
+		<< "source_identity_abr_relatch=" << (s.sourceIdentityAbrRelatch ? "on" : "off") << "\n"
+		<< "source_resolution_single_axis=" << (s.sourceResolutionSingleAxis ? "on" : "off") << "\n"
 		<< "active_picture_startup_hold=" << (s.activePictureStartupHold ? "on" : "off") << "\n"
 		<< "source_resolution_engage_max_wait_s=" << s.sourceResolutionEngageMaxWait << "\n"
 		<< "source_resolution_crossfade_s=" << s.sourceResolutionCrossfade << "\n"

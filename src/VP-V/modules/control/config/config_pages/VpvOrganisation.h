@@ -91,6 +91,16 @@ namespace Vpv
 			{ "input", "content_tuning", "Content labels: tuning", "How long a label (film, video, sports) is held before it may change.", true, false, {
 				{ K::Row, "intent_content_hold_seconds" } },
 				{ L::Feature, "Content labels", "intent_content", nullptr, "off", "off" } },
+			// FP2 (OD:357/630, 115 SID 46): the source-identity estimator, default off; the rules card is used only while it is on.
+			{ "input", "source_identity", "Source identity",
+				"Works out what the source really is (its true picture size and kind) by consensus. Off: nothing runs. "
+				"Shadow: it runs and is shown in Ctrl+I but changes nothing. On: it feeds re-base. The Original pathway keeps it off.", true, false, {
+				{ K::Toggle, "source_id_consensus" } } },
+			{ "input", "source_identity_rules", "Source identity: rules",
+				"Used only while source identity is shadow or on. The notice says once per title that the streaming quality dropped; "
+				"the safety rules and the quality-drop re-latch are off unless you turn them on.", true, false, {
+				{ K::Toggle, "source_id_abr_notice" }, { K::Toggle, "source_id_safety_rules" }, { K::Toggle, "source_identity_abr_relatch" } },
+				{ L::Feature, "Source identity", "source_id_consensus", nullptr, "off", "off" } },
 
 			// ---- Motion ----
 			{ "motion", "engine", "Motion engine",
@@ -190,8 +200,9 @@ namespace Vpv
 				{ L::Tier, "the Scaling tier" } },
 			{ "scaling", "slider_keys", "Re-base evidence", "The values the picture slider sets.", true, false, {
 				{ K::Row, "source_resolution_auto_min_confidence" }, { K::Row, "source_resolution_evidence_seconds" },
-				{ K::Row, "source_resolution_evidence_shots" } },
-				{ L::Slider, "the picture slider", "picture_preset_name", "picture_preset_reset" } },
+				{ K::Row, "source_resolution_evidence_shots" }, { K::Toggle, "source_resolution_single_axis" } },
+				{ L::Slider, "the picture slider", "picture_preset_name", "picture_preset_reset", nullptr, nullptr,
+					{ "source_resolution_auto_min_confidence", "source_resolution_evidence_seconds", "source_resolution_evidence_shots" } } },
 			{ "scaling", "rebase_timing", "Re-base timing", "How quickly re-base engages and fades, plus kernel matching and size recognition.", true, false, {
 				{ K::Row, "source_resolution_engage_max_wait_s" }, { K::Row, "source_resolution_crossfade_s" },
 				{ K::Row, "source_resolution_release_fade_s" }, { K::Toggle, "source_resolution_frame_bound" },

@@ -361,6 +361,15 @@ namespace VpvRenderer
 		// pathway never runs the monitor): the monitor decides on a fixed frame count (D = 8) of source time and its GPU work
 		// runs after the submit, so the picture does not depend on readback timing; off = the earlier timing-dependent mode.
 		bool sourceResolutionFrameBound = true;
+		// FP2 (OD:357/359/630, 115 SID 46): the Source-ID keys, all default OFF (unaccepted features); the Original pathway forces
+		// them off. source_id_consensus = off | shadow | on (the chain estimator's mode); source_id_abr_notice shows the one-time
+		// "abr_quality_drop" notice (only while consensus is on); source_id_safety_rules = the estimator's safety rules;
+		// source_identity_abr_relatch = an ABR step may re-latch; source_resolution_single_axis = single-axis re-base.
+		std::string sourceIdConsensus = "off";
+		bool sourceIdAbrNotice = true;
+		bool sourceIdSafetyRules = false;
+		bool sourceIdentityAbrRelatch = false;
+		bool sourceResolutionSingleAxis = false;
 		// h3-latch 2026-10-18: [vprenderer] source_resolution_cut_fixes (default on, with the latch fixes):
 		// camera moves, scrolls, dark passes and flashes are not cuts, same-level shot / reverse-shot cuts
 		// are, and shots also need part of the evidence time (SourceResolution::Tracker::Settings::cutFixes).

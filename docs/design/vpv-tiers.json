@@ -110,6 +110,11 @@
     "occlusion_mask": "off",
     "optical_flow_on_demand": "auto",
     "source_resolution_frame_bound": "on",
+    "source_id_consensus": "off",
+    "source_id_abr_notice": "on",
+    "source_id_safety_rules": "off",
+    "source_identity_abr_relatch": "off",
+    "source_resolution_single_axis": "off",
     "temporal_detail": "off",
     "td_limit_kappa": "1.0",
     "td_mode": "cell",
@@ -194,6 +199,43 @@
         {
           "key": "intent_content",
           "label": "Content labels for profile rules (film / video / sports)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.source_analysis"
+        },
+        {
+          "key": "source_id_consensus",
+          "label": "Source identity: consensus estimator (off / shadow / on)",
+          "values": [
+            "off",
+            "shadow",
+            "on"
+          ],
+          "slot": "input.source_analysis"
+        },
+        {
+          "key": "source_id_abr_notice",
+          "label": "Source identity: tell me when the source quality drops (ABR)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.source_analysis"
+        },
+        {
+          "key": "source_id_safety_rules",
+          "label": "Source identity: safety rules",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.source_analysis"
+        },
+        {
+          "key": "source_identity_abr_relatch",
+          "label": "Source identity: an ABR step may re-latch",
           "values": [
             "on",
             "off"
@@ -802,6 +844,15 @@
         {
           "key": "source_resolution_frame_bound",
           "label": "Re-base: decide on a fixed frame delay",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.source_analysis"
+        },
+        {
+          "key": "source_resolution_single_axis",
+          "label": "Re-base: single-axis evidence (off by default)",
           "values": [
             "on",
             "off"

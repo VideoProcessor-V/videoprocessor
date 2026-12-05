@@ -88,6 +88,11 @@ namespace Vpv
             t.defaults.push_back({ "occlusion_mask", "off" });
             t.defaults.push_back({ "optical_flow_on_demand", "auto" });
             t.defaults.push_back({ "source_resolution_frame_bound", "on" });
+            t.defaults.push_back({ "source_id_consensus", "off" });
+            t.defaults.push_back({ "source_id_abr_notice", "on" });
+            t.defaults.push_back({ "source_id_safety_rules", "off" });
+            t.defaults.push_back({ "source_identity_abr_relatch", "off" });
+            t.defaults.push_back({ "source_resolution_single_axis", "off" });
             t.defaults.push_back({ "temporal_detail", "off" });
             t.defaults.push_back({ "td_limit_kappa", "1.0" });
             t.defaults.push_back({ "td_mode", "cell" });
@@ -155,6 +160,10 @@ namespace Vpv
                 u.toggles.push_back({ "dv_tunnel_gpu_unpack", "Dolby Vision tunnel: GPU unpack", { "on", "off" }, "input.signal" });
                 u.toggles.push_back({ "source_range", "Source range (when the source mislabels it)", { "auto", "full", "limited" }, "input.signal" });
                 u.toggles.push_back({ "intent_content", "Content labels for profile rules (film / video / sports)", { "on", "off" }, "input.source_analysis" });
+                u.toggles.push_back({ "source_id_consensus", "Source identity: consensus estimator (off / shadow / on)", { "off", "shadow", "on" }, "input.source_analysis" });
+                u.toggles.push_back({ "source_id_abr_notice", "Source identity: tell me when the source quality drops (ABR)", { "on", "off" }, "input.source_analysis" });
+                u.toggles.push_back({ "source_id_safety_rules", "Source identity: safety rules", { "on", "off" }, "input.source_analysis" });
+                u.toggles.push_back({ "source_identity_abr_relatch", "Source identity: an ABR step may re-latch", { "on", "off" }, "input.source_analysis" });
                 u.planned.push_back({ "label_detector", "Label-detector net (codec family, film grain)", "input.source_analysis" });
                 t.units.push_back(u);
             }
@@ -312,6 +321,7 @@ namespace Vpv
                 u.toggles.push_back({ "upscale_sharp", "Hybrid upscaler: sharp branch filter", { "lanczos3", "ewa_lanczossharp", "catmull_rom", "lanczos2", "lanczos4", "bicubic" }, "scaling.output" });
                 u.toggles.push_back({ "upscale_safe", "Hybrid upscaler: alias-safe branch filter", { "hermite", "lanczos3", "catmull_rom", "ewa_lanczossharp", "bicubic", "bilinear" }, "scaling.output" });
                 u.toggles.push_back({ "source_resolution_frame_bound", "Re-base: decide on a fixed frame delay", { "on", "off" }, "input.source_analysis" });
+                u.toggles.push_back({ "source_resolution_single_axis", "Re-base: single-axis evidence (off by default)", { "on", "off" }, "input.source_analysis" });
                 u.planned.push_back({ "refine_net", "4K refine net", "scaling.refine" });
                 u.planned.push_back({ "hybrid_refine_d", "Extra detail-recovery step under the hybrid scaler", "scaling.output" });
                 t.units.push_back(u);

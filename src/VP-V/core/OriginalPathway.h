@@ -30,9 +30,9 @@ namespace OriginalPathway
 		const char* slot;   // the slot whose VP additions it removes (slots.json id)
 	};
 
-	inline const std::array<Override, 95>& Overrides()
+	inline const std::array<Override, 100>& Overrides()
 	{
-		static const std::array<Override, 95> table = { {
+		static const std::array<Override, 100> table = { {
 			{ "capture_path", "standard", "input.capture" },
 			{ "capture_upload", "render", "input.capture" },
 			{ "native_rgb_ingest", "off", "input.capture" },
@@ -73,6 +73,11 @@ namespace OriginalPathway
 			{ "source_resolution_latch_fixes", "off", "input.source_analysis" },
 			{ "source_resolution_cut_fixes", "off", "input.source_analysis" },
 			{ "source_resolution_frame_bound", "off", "input.source_analysis" },
+			{ "source_id_consensus", "off", "input.source_analysis" },   // FP2: the Original pathway never runs the chain
+			{ "source_id_abr_notice", "off", "input.source_analysis" },
+			{ "source_id_safety_rules", "off", "input.source_analysis" },
+			{ "source_identity_abr_relatch", "off", "input.source_analysis" },
+			{ "source_resolution_single_axis", "off", "input.source_analysis" },
 			{ "source_geometry_detect", "all", "input.source_analysis" },
 			{ "deband_vp", "off", "repair.deband" },
 			{ "deband_vp_exclusive", "off", "repair.deband" },

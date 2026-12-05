@@ -305,6 +305,11 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "sourceResolutionCutFixes", e.sourceResolutionCutFixes);
 	Put(o, "sourceGeometryDetect", e.sourceGeometryDetect);
 	Put(o, "sourceResolutionFrameBound", e.sourceResolutionFrameBound);
+	Put(o, "sourceIdConsensus", e.sourceIdConsensus);
+	Put(o, "sourceIdAbrNotice", e.sourceIdAbrNotice);
+	Put(o, "sourceIdSafetyRules", e.sourceIdSafetyRules);
+	Put(o, "sourceIdentityAbrRelatch", e.sourceIdentityAbrRelatch);
+	Put(o, "sourceResolutionSingleAxis", e.sourceResolutionSingleAxis);
 	Put(o, "activePictureStartupHold", e.activePictureStartupHold);
 	Put(o, "sourceResolutionEngageMaxWait", e.sourceResolutionEngageMaxWait);
 	Put(o, "sourceResolutionCrossfade", e.sourceResolutionCrossfade);
