@@ -429,7 +429,6 @@ namespace VpvRenderer
 		bool dejudderBlockTaper = false;          // H3 (experiment)
 		double dejudderTaperSad = 0.0;            // H3 (0 = 2 x match tolerance)
 		double ditherGrainToleranceScale = 3.0;   // S1: sigma-delta tolerance x this on grain (1 = off)
-		bool ditherVectorsOwn = false;   // delta 8 R1: dither_vectors own (auto = the de-judder's on extras)
 		// S2 (planner 2026-10-12): every libplacebo FBO in rgba32f. -1 auto
 		// (on, on everywhere (owner 2026-10-16)), 0 off, 1 on. The output pass is
 		// rgba32f regardless (LibplaceboRenderParameters).

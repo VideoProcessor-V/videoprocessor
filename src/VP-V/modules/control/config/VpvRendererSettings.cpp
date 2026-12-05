@@ -13,6 +13,7 @@
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <RendererConfigView.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/SlotSwitchSettings.h>
@@ -422,13 +423,13 @@ namespace VpvRendererSettings
 				DebugLog::Log("profile '%s': invalid dejudder_hold_hysteresis '%s'; keeping %d",
 					rule.section.c_str(), raw.c_str(), settings.dejudderHoldHysteresis);
 		}
+		// D11: the choice "own" was removed; an old file runs the default (auto) and the session raises one visible notice.
 		if (tryChoice("dither_vectors", raw))
 		{
-			if (raw == "auto" || raw == "own")
-				settings.ditherVectorsOwn = raw == "own";
-			else
-				DebugLog::Log("profile '%s': invalid dither_vectors '%s'; keeping %s", rule.section.c_str(), raw.c_str(),
-					settings.ditherVectorsOwn ? "own" : "auto");
+			if (RetiredChoice::Find("dither_vectors", raw))
+				RetiredChoice::Report(rule.section, "dither_vectors", raw);
+			else if (raw != "auto")
+				DebugLog::Log("profile '%s': invalid dither_vectors '%s'; keeping auto", rule.section.c_str(), raw.c_str());
 		}
 		if (tryChoice("fbo_float32", raw))
 		{
@@ -719,11 +720,12 @@ namespace VpvRendererSettings
 		}
 		if (tryChoice("interpolation_grain", raw))
 		{
-			if (raw == "preserve" || raw == "blend")
-				settings.interpolationGrain = InterpolationPolicy::ParseGrain(raw);
-			else
-				DebugLog::Log("profile '%s': invalid interpolation_grain '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.interpolationGrain));
+			// D11: the choice "blend" was removed; an old file runs preserve and the session raises one visible notice.
+			if (RetiredChoice::Find("interpolation_grain", raw))
+				RetiredChoice::Report(rule.section, "interpolation_grain", raw);
+			else if (raw != "preserve")
+				DebugLog::Log("profile '%s': invalid interpolation_grain '%s'; keeping preserve",
+					rule.section.c_str(), raw.c_str());
 		}
 		// deband_vp_grain_guard: on (the grain split) | veto (the 2026-10-17 spatial-share veto) | off.
 		if (tryChoice("deband_vp_grain_guard", raw))
@@ -1429,7 +1431,6 @@ namespace VpvRendererSettings
 			<< settings.dejudderBlockTaper << '|'
 			<< settings.dejudderTaperSad << '|'
 			<< settings.ditherGrainToleranceScale << '|'
-			<< settings.ditherVectorsOwn << '|'
 			<< settings.fboFloat32 << '|'
 			<< settings.preserveExtendedRange << '|'
 			<< settings.extendedRangeMoreCases << '|'
@@ -1668,7 +1669,6 @@ namespace VpvRendererSettings
 		currentTransport.dejudderBlockTaper = next.dejudderBlockTaper;
 		currentTransport.dejudderTaperSad = next.dejudderTaperSad;
 		currentTransport.ditherGrainToleranceScale = next.ditherGrainToleranceScale;
-		currentTransport.ditherVectorsOwn = next.ditherVectorsOwn;
 		currentTransport.fboFloat32 = next.fboFloat32;
 		currentTransport.preserveExtendedRange = next.preserveExtendedRange;
 		currentTransport.extendedRangeMoreCases = next.extendedRangeMoreCases;
@@ -2007,7 +2007,6 @@ namespace VpvRendererSettings
 			current.dejudderBlockTaper != next.dejudderBlockTaper || current.dejudderTaperSad != next.dejudderTaperSad,
 			"dejudder_hold");
 		changed(current.ditherGrainToleranceScale != next.ditherGrainToleranceScale, "dither_grain_tolerance_scale");
-		changed(current.ditherVectorsOwn != next.ditherVectorsOwn, "dither_vectors");
 		changed(current.fboFloat32 != next.fboFloat32, "fbo_float32");
 		changed(current.preserveExtendedRange != next.preserveExtendedRange, "preserve_extended_range");
 		changed(current.extendedRangeMoreCases != next.extendedRangeMoreCases, "extended_range_more_cases");
@@ -2168,7 +2167,6 @@ namespace VpvRendererSettings
 		<< "dv_resync_relatch=" << (s.dvFidelity.resyncRelatch ? "on" : "off") << "\n"
 		<< "hdr_inference=" << s.hdrInference << "\n"
 		<< "occlusion_mask=" << s.occlusionMask << "\n"
-		<< "dither_vectors_own=" << s.ditherVectorsOwn << "\n"
 		<< "dither_grain_tolerance_scale=" << s.ditherGrainToleranceScale << "\n"
 		<< "sdr_knee=" << s.sdrTone.knee << "\n"
 		<< "sdr_headroom=" << s.sdrTone.headroom << "\n"

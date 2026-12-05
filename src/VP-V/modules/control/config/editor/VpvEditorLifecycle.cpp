@@ -5,6 +5,7 @@
 #include <VP-V/modules/control/config/editor/VpvConfigEditorAccess.h>
 #include <VP-V/modules/control/config/editor/VpvConfigEditorState.h>
 #include <VP-V/modules/control/config/editor/Helpers.h>
+#include <VP-V/modules/control/config/editor/RetiredChoiceMigration.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
@@ -488,6 +489,7 @@ private:
     bool loaded_ = false;
     bool dirty_ = false;
     bool migrating_ = false;
+    std::set<std::string> retiredChoiceNotesShown_;   // D11: each migration note is announced once per dialog session
     bool closingNotified_ = false;
     Vpv::FunctionFormApi formApi_;
     DialogPageDirectory pageDir_;
@@ -1074,6 +1076,15 @@ void VpvConfigDialog::loadSidecarDocument()
     {
         Vpv::FoldLegacyInputPolicy(*vpvDoc_);
         Vpv::MigrateSharpResidualStabilise(*vpvDoc_);
+        // D11: interpolation_grain=blend and dither_vectors=own were removed; the file migrates to the defaults here (like
+        // the other load migrations: dirty, backup before the rewrite) and Config says so once.
+        std::vector<std::string> retiredNotes;
+        Vpv::MigrateRetiredChoices(*vpvDoc_, retiredNotes);
+        std::vector<std::string> fresh;
+        for (const std::string& note : retiredNotes)
+            if (retiredChoiceNotesShown_.insert(note).second) fresh.push_back(note);
+        if (!fresh.empty())
+            setWarningStatus(QString::fromStdString(Vpv::RetiredChoiceStatusText(fresh)));
     }
     const bool providerMigrated = ConfigPageHost::MigrateOnLoad(formApi_);
     const std::string after = vpvDoc_->Serialize();

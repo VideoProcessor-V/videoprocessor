@@ -326,7 +326,6 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "dejudderBlockTaper", e.dejudderBlockTaper);
 	Put(o, "dejudderTaperSad", e.dejudderTaperSad);
 	Put(o, "ditherGrainToleranceScale", e.ditherGrainToleranceScale);
-	Put(o, "ditherVectorsOwn", e.ditherVectorsOwn);
 	Put(o, "fboFloat32", e.fboFloat32);
 	Put(o, "preserveExtendedRange", e.preserveExtendedRange);
 	Put(o, "extendedRangeMoreCases", e.extendedRangeMoreCases);

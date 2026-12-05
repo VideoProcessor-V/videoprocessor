@@ -1451,15 +1451,8 @@ namespace Vpv
             "delay from capture to screen stays as it was. Off (default): the queue is unchanged and the added latency "
             "is reported for audio."));
         // Film grain (owner 2026-10-17: never averaged or interpolated away; docs/audit/grain-audit-2026-10-17.md).
-        // Each default is the faithful path; the other value is the established output.
-        auto* interpolationGrain = addChoice(QStringLiteral("50/60p interpolation keeps film grain"),
-            QStringLiteral("interpolation_grain"), { QStringLiteral("preserve"), QStringLiteral("blend") });
-        interpolationGrain->setItemText(interpolationGrain->findData(QStringLiteral("preserve")), QStringLiteral("Preserve (default)"));
-        interpolationGrain->setItemText(interpolationGrain->findData(QStringLiteral("blend")), QStringLiteral("Blend (the earlier output)"));
-        interpolationGrain->setToolTip(QStringLiteral(
-            "Preserve (default): an interpolated picture keeps the grain of the nearer source frame instead of "
-            "averaging two frames' grain away. Blend: the earlier output (grain softened between frames). "
-            "Also used by Fill dropped frames (hiccup repair), with motion smoothing on or off."));
+        // D11 (owner 2026-12-05): interpolation_grain=blend was removed; an interpolated picture (and Fill dropped
+        // frames) always keeps the grain of the nearer source frame, so there is no choice to offer.
         auto* warpFilter = addChoice(QStringLiteral("De-judder source warp filter"),
             QStringLiteral("dejudder_source_warp_filter"), { QStringLiteral("catmull"), QStringLiteral("bilinear") });
         warpFilter->setItemText(warpFilter->findData(QStringLiteral("catmull")), QStringLiteral("Catmull-Rom (default, keeps grain)"));
@@ -1510,9 +1503,9 @@ namespace Vpv
             };
             auto syncGreyed = [grey, opticalFlow, opticalFlowGlobal, opticalFlowFallback, opticalFlowCost,
                 opticalFlowFb, renderAhead, dejudderGate, renderAheadUtilisation, renderAheadCredit,
-                sourceResolution, autoConfidence, evidenceSeconds, evidenceShots, interpolation,
-                interpolationGrain, debandVp, debandGrainGuard, debandVpExclusive, latchFixes, engageWait,
-                crossfade, releaseFade, fillGaps]()
+                sourceResolution, autoConfidence, evidenceSeconds, evidenceShots,
+                debandVp, debandGrainGuard, debandVpExclusive, latchFixes, engageWait,
+                crossfade, releaseFade]()
             {
                 // The engine's extras do nothing with VP's matcher only; the search
                 // fallback also needs the engine's camera motion.
@@ -1538,13 +1531,6 @@ namespace Vpv
                 for (QWidget* widget : { static_cast<QWidget*>(engageWait), static_cast<QWidget*>(crossfade),
                     static_cast<QWidget*>(releaseFade) })
                     grey(widget, latchOff);
-                // Hunt 3 (CFG4): the grain choice also shapes hiccup repair's gap fill
-                // (interpolation_fill_gaps), which presents interpolated pictures with
-                // motion smoothing off.
-                const QString interpolationMode = effectiveChoiceValue(interpolation);
-                grey(interpolationGrain, interpolationMode != QStringLiteral("auto") &&
-                    interpolationMode != QStringLiteral("always") &&
-                    effectiveChoiceValue(fillGaps) != QStringLiteral("on"));
                 grey(debandGrainGuard, effectiveChoiceValue(debandVp) == QStringLiteral("off"));
                 grey(debandVpExclusive, effectiveChoiceValue(debandVp) == QStringLiteral("off"));
             };
@@ -2096,14 +2082,8 @@ namespace Vpv
             "Where the adaptive downscale's grain map sees film grain, the temporal sigma-delta's "
             "motion match is this many times more tolerant, so its 10-bit averaging survives the grain. "
             "Needs the grain map and the sigma-delta. 1 turns it off."));
-        auto* ditherVectors = addChoice(QStringLiteral("Dither reuses the de-judder's motion"), QStringLiteral("dither_vectors"),
-            { QStringLiteral("auto"), QStringLiteral("own") });
-        ditherVectors->setItemText(ditherVectors->findData(QStringLiteral("auto")), QStringLiteral("De-judder's (auto)"));
-        ditherVectors->setItemText(ditherVectors->findData(QStringLiteral("own")), QStringLiteral("The dither's own search"));   // audit 2026-10-16
-        ditherVectors->setToolTip(QStringLiteral(
-            "On de-judder extras the temporal sigma-delta can take the motion from the de-judder (exact there, and "
-            "it skips its own search, about 1 ms less per extra) instead of searching itself. Needs the VP Renderer "
-            "Beta (libplacebo 377); otherwise, and on every other refresh, it searches itself."));
+        // D11 (owner 2026-12-05): dither_vectors=own was removed. The sigma-delta always takes the shared motion while it
+        // is valid; its output-domain search stays only as the visible vector_source=0 fallback (MOB-5).
         MarkGpuCost(form, occlusionMask, 1);
         {
             // Show only what applies (audit 2026-10-14c): a setting's own

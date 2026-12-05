@@ -291,7 +291,7 @@ namespace Vpv
 				{ L::Defaults, "the proven-fixes setting (all on)", nullptr, nullptr, nullptr, "on" } },
 			{ "retirement", "experiments", "Experiments that lost, and superseded switches",
 				"Each still works as before until you decide.", false, true, {
-				{ K::Row, "optical_flow_cost_trust" }, { K::Row, "interpolation_grain" }, { K::Row, "dejudder_source_warp_filter" },
+				{ K::Row, "optical_flow_cost_trust" }, { K::Row, "dejudder_source_warp_filter" },
 				{ K::Row, "nls_sampling" }, { K::Row, "deband_grain" },
 				{ K::Section, "dejudderExperiments" } } },
 		};

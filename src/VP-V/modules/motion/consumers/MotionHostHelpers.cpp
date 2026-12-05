@@ -56,7 +56,7 @@ namespace Vpv
 			want(C::Interpolator, h.activeSettings.interpolation != InterpolationPolicy::Mode::Off);
 			want(C::HiccupRepair, h.activeSettings.interpolationFillGaps);
 			want(C::OcclusionMask, h.activeSettings.occlusionMask);
-			want(C::SigmaDelta, h.sigmaDeltaRanLast && !h.activeSettings.ditherVectorsOwn && h.ditherVectorsSupported);
+			want(C::SigmaDelta, h.sigmaDeltaRanLast && h.ditherVectorsSupported);
 			want(C::GrainMap, h.adaptiveGrainMapWanted);
 			want(C::DebandHold, h.activeSettings.debandVp != "off" && h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband) && !temporal);
 			want(C::DetailPulse, (h.activeSettings.detailPulseStabilise || h.activeSettings.textureRestore) && !temporal);
@@ -181,7 +181,6 @@ namespace Vpv
 			const bool quantizer = h.customHooks.QuantizerConfigured("motion_compensation", motionCompensation);
 			facts.slotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither) && quantizer;
 			facts.patch = SigmaDeltaVectorsSupported();
-			facts.ownSetting = h.activeSettings.ditherVectorsOwn;
 			facts.motionCompensation = motionCompensation >= 0.5;
 			facts.served = h.vectorDemand.Serves(VectorDemand::Consumer::SigmaDelta);
 			facts.engineStateOff = h.vectorEngine.State().state == VectorDemand::MotionEngineState::Off;   // doc 91 D (lead 5 ruling)

@@ -24,6 +24,13 @@ namespace FallbackCatalog
 		return Engaged("source geometry detect", "source_geometry_detect: unknown entries ignored (" + unknownIds + ")");
 	}
 
+	Decision RetiredSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("retired setting value");
+		return Engaged("retired setting value", "a removed choice in the saved settings runs as its default: " + sessionText);
+	}
+
 	Decision DitherNeed(bool requested, const std::string& missing)
 	{
 		if (!requested || missing.empty())
@@ -1045,6 +1052,7 @@ namespace FallbackCatalog
 			"refresh rate",
 			"resync_seal",
 			"resync_storm",
+			"retired setting value",
 			"room light sensor",
 			"room-light: LED shadow cap",
 			"saturation: replaced by appearance",

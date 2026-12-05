@@ -289,14 +289,14 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `dejudder_texture_tolerance` | vprenderer | VP-V > Advanced | - | - | 0.25 | s3 |  |
 | `dejudder_trust_scale` | vprenderer | VP-V > Advanced | - | - | 0.6 | s3 |  |
 | `dejudder_vector_smooth` | vprenderer | VP-V > Advanced | - | - | On | s3 |  |
-| `dither_vectors` | vprenderer | Tone Mapping > Profile details | Proposed retirement | - | De-judder's (auto) | s8 | DUAL (managed), retire C |
+| `dither_vectors` | vprenderer | - | - | - | De-judder's (auto) | s8 | allow-listed: single value since D11 (own removed), no control |
 | `intent_content_hold_seconds` | vprenderer | VP-V > Advanced | - | - | 5 | s3 |  |
 | `intent_ease_s` | vprenderer | VP-V > Advanced | - | - | 1.5 | s3 |  |
 | `intent_motion` | vprenderer | - | Main | - | Off | s3 |  |
 | `interpolation` | vprenderer | VP-V > Advanced | Main | - | Off | s3 | DUAL (managed) |
 | `interpolation_fallback` | vprenderer | VP-V > Advanced | Main | - | hold | s3 | DUAL (managed) |
 | `interpolation_fill_gaps` | vprenderer | VP-V > Advanced | Main | - | On | s3 | DUAL (managed) |
-| `interpolation_grain` | vprenderer | VP-V > Proposed retirement | - | - | preserve | s3 | retire B |
+| `interpolation_grain` | vprenderer | - | - | - | preserve | s3 | allow-listed: single value since D11 (blend removed), no control |
 | `motion_ahead_frames` | vprenderer | VP-V > Advanced | - | Classic=0, Low=0, Mid=4, Upper=4 | 4 | s3 | DUAL (managed) |
 | `optical_flow` | vprenderer | VP-V > Advanced | - | Classic=off, Low=off, Mid=on, Upper=on | On | s3 | DUAL (managed) |
 | `optical_flow_cost_trust` | vprenderer | VP-V > Proposed retirement | - | - | Off | s3 | retire B |
