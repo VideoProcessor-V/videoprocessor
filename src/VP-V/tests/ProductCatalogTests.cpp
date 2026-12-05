@@ -728,6 +728,10 @@ namespace ProductCatalogTestsNs
 					// flag sits on a declaration; every other external view still names an input the product does NOT declare.
 					if (f.product == kP3AnalysisField && f.input == kP2VectorPair)
 						Assert::IsTrue(declared, L"P3 <- P2 external view: the P2 declaration is kept");
+					// FP3 (fp3-spec.md scope 2, "a ProductFlags() row ... ExternalView C9b naming the registry"): P15 / P15c keep their declared
+					// P16 pins (the grids must exist for frames N .. N + lead) and read the per-frame CPU summary through SummaryRegistry.
+					else if ((f.product == kQualityPattern || f.product == kQualityPatternCausal) && f.input == kCodingEvidence)
+						Assert::IsTrue(declared, L"P15 / P15c <- P16 external view: the P16 declarations are kept");
 					else
 						Assert::IsFalse(declared, L"external view: the input is NOT a declaration");
 					break;
@@ -752,7 +756,8 @@ namespace ProductCatalogTestsNs
 					flagged = flagged || (f.product == p && f.input == kP5MonitorTiles && f.kind == FlagKind::ViewIsActual && std::string(f.note).find("identity/FrameQuality.h") != std::string::npos);
 				Assert::IsTrue(flagged, L"P15 / P15c carry the ViewIsActual flag that names identity/FrameQuality.h");
 			}
-			Assert::AreEqual(size_t(3), ext, L"P7 reads P2 via FlowOf; P8 reads the P7 record's fit field (P2); P3's matcher takes P2 as externalFlow");
+			Assert::AreEqual(size_t(5), ext, L"P7 reads P2 via FlowOf; P8 reads the P7 record's fit field (P2); P3's matcher takes P2 as externalFlow; "
+				L"FP3: P15 and P15c read P16 through the CodingEvidence::SummaryRegistry (3 + 2)");
 			{
 				// P-CAMERA-ACQUIRE ruling: the P3 <- P2 flag exists and is shaped like P7 <- P2 (ExternalView, a C<n> item, a note).
 				bool p3Flagged = false;
@@ -1036,6 +1041,32 @@ namespace ProductCatalogTestsNs
 				L"docs/design/product-graph.md has the generated region markers");
 			const std::string region = text.substr(b, e + std::string(kDocEnd).size() - b);
 			Assert::AreEqual(rendered, region, L"regenerate with VP_WRITE_PRODUCT_GRAPH_DOC=1");
+		}
+
+		// FP3 T6 (fp3-spec.md scope 2 + 5): P15 / P15c have a producer (no longer "reserved") and their P16 read is the flagged external view
+		// of the per-frame CPU summary registry. RED on 6bd6f7e0e: the rows say "reserved (lane CPU job)" and no P15 -> P16 flag exists.
+		TEST_METHOD(QualityPatternNamesItsProducerAndFlagsTheP16SummaryRead)
+		{
+			for (ProductId p : { kQualityPattern, kQualityPatternCausal }) {
+				const ProductRow* row = RowOf(p);
+				Assert::IsNotNull(row);
+				const std::string producer(row->laneProducer);
+				Assert::IsTrue(producer.find("reserved") == std::string::npos, L"the P15 / P15c row is no longer reserved");
+				Assert::IsTrue(producer.find("quality_pattern/QualityPatternProducer") != std::string::npos, L"the row names the lane CPU job");
+				size_t flags = 0;
+				for (const ProductFlag& f : ProductFlags())
+					if (f.product == p && f.input == kCodingEvidence) {
+						++flags;
+						Assert::IsTrue(f.kind == FlagKind::ExternalView, L"the P16 read is an external view (the summary registry)");
+						Assert::AreEqual(std::string("C9b"), std::string(f.item));
+						Assert::IsTrue(std::string(f.note).find("SummaryRegistry") != std::string::npos, L"the note names the registry");
+					}
+				Assert::AreEqual(size_t(1), flags, L"exactly one P16 flag per frame-role product");
+			}
+			// Negative control: the P16 product itself (the owner of the grids) carries no such flag, and its row is unchanged in kind.
+			for (const ProductFlag& f : ProductFlags())
+				Assert::IsFalse(f.product == kCodingEvidence && f.input == kCodingEvidence);
+			Assert::IsNotNull(RowOf(kCodingEvidence));
 		}
 
 		TEST_METHOD(NoModuleHeaderDefinesItsOwnProductDescriptor)
