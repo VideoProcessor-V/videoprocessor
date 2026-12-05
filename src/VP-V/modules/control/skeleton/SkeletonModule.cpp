@@ -4413,6 +4413,7 @@ namespace Vpv
 				p.kind == RE::AfterPresentKind::NoExtras ? VpSkeleton::SpareTrigger::PostPresentNoExtras : VpSkeleton::SpareTrigger::BeforeDequeueWait;
 			const VpSkeleton::SpareReport r = st->budgetFeed.OnAfterPresent(st->spare,
 				Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs), p.presenter);   // S0
+			Vpv::Capture::SourcePlanes::EndSlot(c.host);   // CFA-3A R8-M3: the slot has fired; the kept P13 plane views end with it
 			if (r.coreDeferred > 0)
 				st->overload.NoteCoreDeferred(r.coreDeferred);
 			const uint64_t oseq = static_cast<uint64_t>(c.seq);

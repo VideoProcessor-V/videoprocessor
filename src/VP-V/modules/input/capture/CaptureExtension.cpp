@@ -216,7 +216,7 @@ namespace Vpv
 			// This render frame's offer, else the plane set kept for the post-present slot of the frame just rendered (CFA-3A).
 			std::shared_ptr<const SourcePlaneSet> set = SourcePlanes::Find(host, seq);
 			if (!set)
-				set = SourcePlanes::FindSlotKept(host, seq);
+				set = SourcePlanes::FindSlotKept(host, seq, SourcePlanes::CurrentGeneration(host));
 			if (set)
 			{
 				if (plane == 0 && set->rgb)
