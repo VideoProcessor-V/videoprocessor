@@ -571,6 +571,12 @@ struct VpvHostAccess
 	static bool IsRebaseWarmupPending(const LibplaceboVideoRenderer& r);
 	static bool IsRendererOriginalPathway(const LibplaceboVideoRenderer& r) noexcept;
 	static uint64_t GetPostStallResetTelemetrySuppressedUntilForTest(const LibplaceboVideoRenderer& r) noexcept;
+	// P6-CUTLAW test seam (VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest): a VP-V ImplState registered under the key `h`
+	// on a bridge of dummy objects; false when it cannot be built. Read gives the host's billSceneAnalyses counter and whether
+	// fallback input.scene_cut_u7_unknown is engaged. Unregister destroys the ImplState and the dummies.
+	static bool RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept;
+	static bool ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept;
+	static void UnregisterSceneTestHost(const void* h) noexcept;
 	static bool OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r);
 	static void AppendActiveCustomShaders(
 		const LibplaceboVideoRenderer& r,

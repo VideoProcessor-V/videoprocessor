@@ -24,6 +24,15 @@ namespace FallbackCatalog
 		return Engaged("source geometry detect", "source_geometry_detect: unknown entries ignored (" + unknownIds + ")");
 	}
 
+	Decision SceneCutU7Unknown(bool persistent, const std::string& why)
+	{
+		const char* const id = "input.scene_cut_u7_unknown";
+		if (!persistent)
+			return Released(id);
+		return Engaged(id, "scene cuts: U7 has no answer (" + why +
+			"); NLS / crop / subtitle resets see no cuts; Bill's scene analysis is not run on the VP-V pathway");
+	}
+
 	Decision DitherNeed(bool requested, const std::string& missing)
 	{
 		if (!requested || missing.empty())
