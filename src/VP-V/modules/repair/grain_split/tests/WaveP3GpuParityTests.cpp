@@ -2178,12 +2178,53 @@ namespace WaveP3GpuParityTestsNs
 				runCroppedPair(f1Dark, f2DarkShift, t1Dark.tex, t2Dark.tex, true, true, cropArena1, cropArena2);
 				runCroppedPair(f1Bright, f2BrightShift, t1Bright.tex, t2Bright.tex, true, false, cropBright1, cropBright2);
 
+				// The bit-exactness claim of this path rests on GPU-vs-GPU 0-ULP controls only: arena vs private here, and the
+				// R16-bounded reuse vs non-reuse control (TextureRestoreLocalLowReuseMatchesFusedPathOnShiftedCrops). The CPU
+				// comparison below is a tolerance check against an untouched reference, never a bit-exactness proof.
 				Assert::IsTrue(cropDark1.v == cropArena1.v && cropDark2.v == cropArena2.v,
 					L"cropped localSplit with ArenaRequests matches private bit-for-bit across crop shift");
 
-				// Compare both consecutive shifted crops against independent CPU TextureRestoreModel::Model
-				// over the active crop (using exact border-replicated input to mirror GPU PIC_LO/PIC_HI clamp,
-				// since Model::MakeLow2/ApplyGains are uncropped while GPU clamps low/apply to pic_bounds).
+				// P6-GRAIN-TESTS item 4 (FP M-11, owner rule OD-10: one untouched reference, never aligned to the GPU). 024be68f6
+				// border-replicated the CPU input to mimic the GPU's PIC_LO / PIC_HI clamp and still failed (31 vs 27 pixels over
+				// 0.5 code at cropB). The reference now gets the untouched frames (bars included), exactly what the GPU was given.
+				// The active rect is split by the clamp/replicate support, computed in-test from the reference itself: RING = the
+				// active pixels whose Model output differs between the untouched input and the bar-replicated input (the bars reach
+				// the uncropped Model there); INTERIOR = the rest (bit-identical reference either way). The replicated run is used
+				// ONLY to size the ring's allowance, never as the reference.
+				// Interior bound per pixel (derived; u = 2^-24, M = 1023 codes, the 10-bit range every input and band value lies in):
+				//   qOut  = 0.6 / 64 code: R16 output (one unorm step = 1/64 code; D3D11 float -> unorm tolerance 0.6 step); the
+				//           Model's output is an unquantised double.
+				//   eD1 / eD2: FP32 band errors: input read 3 u M; G1 = 2 passes of n1 = 2 Radius1 + 1 taps, (n1 + 2) u M each; the
+				//           low band (localSplit's half plane 4 u M, 2 passes of n2 = 2 HalfRadius(kSigma2 s) + 1 taps, bilinear 6 u M,
+				//           low_scale 1 u M); one rounding per difference (2 u M). The gains multiply them: (cap - 1) (2 eD1 + eD2).
+				//   eExpr = 8 u M (1 + 3 cap): the APPLY expression (eight roundings on terms <= M (1 + 3 cap)).
+				//   deltaS = 1e-3: the relative precision to which the producer's block statistics (N, e1, e2, e3) are asserted
+				//           against the CPU law (GrainSplitV3GpuTests::V3GpuMatchesCpuReference). The gains are square roots of
+				//           ratios of smoothed statistics (first-order relative error <= deltaS) and f's relative sensitivity is
+				//           <= 2 deltaS in its unclamped range (kappa N / e <= 1): deltaS (cap (|dd1| + |dd2|) + 2 (cap - 1) |dd1|).
+				//   Assumed, not bounded: identical tile-level discrete decisions (restart flags, NLF keys). A flip there is a real
+				//   GPU-vs-reference difference and is reported, never absorbed.
+				// Ring bound = |Model(untouched) - Model(replicated)| + the interior bound (triangle inequality through the
+				// replicated reference, which is what the GPU clamp approximates).
+				// Negative control (production): the same GPU path on a frame 2 bumped by +1 code on interior rows must violate
+				// the interior bound against the unbumped reference.
+				const double trCap = 1.8;
+				const double trScale = TextureRestore::Scale(static_cast<double>(H));
+				const double u = 1.0 / 16777216.0, M = 1023.0;
+				const double n1 = 2.0 * TextureRestore::Radius1(trScale) + 1.0;
+				const double n2 = 2.0 * TextureRestore::HalfRadius(TextureRestore::kSigma2 * trScale) + 1.0;
+				const double eY = 3.0 * u * M;
+				const double eG1 = eY + 2.0 * (n1 + 2.0) * u * M;
+				const double eLow = eY + 4.0 * u * M + 2.0 * (n2 + 2.0) * u * M + 6.0 * u * M + u * M;
+				const double eD1 = eY + eG1 + 2.0 * u * M;
+				const double eD2 = eG1 + eLow + 2.0 * u * M;
+				const double eExpr = 8.0 * u * M * (1.0 + 3.0 * trCap);
+				const double qOut = 0.6 / 64.0;
+				const double deltaS = 1e-3;
+				auto interiorBound = [&](double dd1, double dd2) {
+					const double a1 = std::fabs(dd1), a2 = std::fabs(dd2);
+					return qOut + eExpr + (trCap - 1.0) * (2.0 * eD1 + eD2) + deltaS * (trCap * (a1 + a2) + 2.0 * (trCap - 1.0) * a1);
+				};
 				auto replicateCropBars = [&](const Image& src, int barPx) {
 					Image out = src;
 					for (int y = 0; y < barPx; ++y)
@@ -2194,33 +2235,91 @@ namespace WaveP3GpuParityTestsNs
 							out.at(x, y) = src.at(x, H - barPx - 1);
 					return out;
 				};
-				auto assertActiveParityVsCpu = [&](const Image& gpuImg, const Image& cpuImg, int barPx, const char* label) {
-					double worst = 0.0;
-					int overHalf = 0;
-					size_t activeCount = 0;
+				struct CropParity
+				{
+					size_t interior = 0, ring = 0, interiorViolations = 0, ringViolations = 0;
+					double worstInterior = 0.0, worstRing = 0.0;
+					std::string firstInterior, firstRing;
+				};
+				auto cropParity = [&](const Image& gpuImg, const Image& cpuU, const Image& cpuR, const Image& inU, const Image& inR,
+					int barPx) {
+					CropParity r;
+					const TextureRestoreModel::Bands bU = TextureRestoreModel::MakeBands(inU, trScale);
+					const TextureRestoreModel::Bands bR = TextureRestoreModel::MakeBands(inR, trScale);
 					for (int y = barPx; y < H - barPx; ++y)
 						for (int x = 0; x < W; ++x)
 						{
-							const double d = std::fabs(gpuImg.at(x, y) - cpuImg.at(x, y));
-							worst = (std::max)(worst, d);
-							if (d > 0.5) ++overHalf;
-							++activeCount;
+							const double g1u = bU.g1.at(x, y), g1r = bR.g1.at(x, y);
+							const double dd1 = (std::max)(std::fabs(inU.at(x, y) - g1u), std::fabs(inR.at(x, y) - g1r));
+							const double dd2 = (std::max)(std::fabs(g1u - TextureRestoreModel::LowAt(bU.low2, x, y)),
+								std::fabs(g1r - TextureRestoreModel::LowAt(bR.low2, x, y)));
+							const double bInt = interiorBound(dd1, dd2);
+							const double d = std::fabs(gpuImg.at(x, y) - cpuU.at(x, y));
+							char where[160];
+							std::snprintf(where, sizeof where, "(%d,%d) gpu %.6f ref %.6f diff %.6f", x, y, gpuImg.at(x, y), cpuU.at(x, y), d);
+							if (cpuU.at(x, y) == cpuR.at(x, y))
+							{
+								++r.interior;
+								r.worstInterior = (std::max)(r.worstInterior, d);
+								if (!(d <= bInt) && r.interiorViolations++ == 0)
+									r.firstInterior = std::string(where) + " bound " + std::to_string(bInt);
+							}
+							else
+							{
+								++r.ring;
+								r.worstRing = (std::max)(r.worstRing, d);
+								const double bRing = std::fabs(cpuU.at(x, y) - cpuR.at(x, y)) + bInt;
+								if (!(d <= bRing) && r.ringViolations++ == 0)
+									r.firstRing = std::string(where) + " bound " + std::to_string(bRing);
+							}
 						}
-					Assert::IsTrue(worst <= 2.0,
-						Wide(std::string(label) + ": worst GPU vs Model diff=" + std::to_string(worst) + " codes").c_str());
-					Assert::IsTrue(overHalf <= static_cast<int>(activeCount / 1000u),
-						Wide(std::string(label) + ": >0.5-code pixels=" + std::to_string(overHalf)).c_str());
+					return r;
 				};
-				TextureRestoreModel::Model cpuCrop;
+				auto assertCropParity = [&](const CropParity& r, const char* label) {
+					char line[256];
+					std::snprintf(line, sizeof line, "%s: interior %zu px (worst %.6f codes, %zu over), ring %zu px (worst %.6f codes, %zu over)",
+						label, r.interior, r.worstInterior, r.interiorViolations, r.ring, r.worstRing, r.ringViolations);
+					Logger::WriteMessage((std::string(line) + "\n").c_str());
+					Assert::IsTrue(r.ring > 0u, Wide(std::string(label) + ": the bars must reach the untouched reference (ring non-empty)").c_str());
+					Assert::IsTrue(r.interior > 0u, Wide(std::string(label) + ": interior non-empty").c_str());
+					Assert::AreEqual(static_cast<size_t>(0), r.interiorViolations,
+						Wide(std::string(label) + ": interior within the derived FP32 bound; first " + r.firstInterior).c_str());
+					Assert::AreEqual(static_cast<size_t>(0), r.ringViolations,
+						Wide(std::string(label) + ": ring within clamp-vs-replicate + FP32 bound; first " + r.firstRing).c_str());
+				};
 				TextureRestore::Params cp1, cp2;
-				cp1.cap = cp2.cap = 1.8; cp1.colorDepth = cp2.colorDepth = 10; cp1.sourceHz = cp2.sourceHz = 24.0;
+				cp1.cap = cp2.cap = trCap; cp1.colorDepth = cp2.colorDepth = 10; cp1.sourceHz = cp2.sourceHz = 24.0;
 				cp1.sequence = 811u; cp2.sequence = 812u;
 				cp1.sceneReader = cp2.sceneReader = &NoCutSceneReader;
 				cp1.picture = cropA; cp2.picture = cropB;
-				const Image cpu1 = cpuCrop.Frame(replicateCropBars(f1Dark, 16), cp1);
-				const Image cpu2 = cpuCrop.Frame(replicateCropBars(f2DarkShift, 18), cp2);
-				assertActiveParityVsCpu(cropDark1, cpu1, 16, "cropped localSplit frame 1 (cropA)");
-				assertActiveParityVsCpu(cropDark2, cpu2, 18, "cropped localSplit frame 2 (cropB shifted 2px)");
+				const Image rep1 = replicateCropBars(f1Dark, 16);
+				const Image rep2 = replicateCropBars(f2DarkShift, 18);
+				TextureRestoreModel::Model cpuCrop;
+				const Image cpu1 = cpuCrop.Frame(f1Dark, cp1);
+				const Image cpu2 = cpuCrop.Frame(f2DarkShift, cp2);
+				TextureRestoreModel::Model cpuCropReplicated;
+				const Image rcpu1 = cpuCropReplicated.Frame(rep1, cp1);
+				const Image rcpu2 = cpuCropReplicated.Frame(rep2, cp2);
+				assertCropParity(cropParity(cropDark1, cpu1, rcpu1, f1Dark, rep1, 16), "cropped localSplit frame 1 (cropA)");
+				const CropParity p2 = cropParity(cropDark2, cpu2, rcpu2, f2DarkShift, rep2, 18);
+				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px)");
+
+				// Negative control: frame 2 bumped by +1 code on rows H/2 - 8 .. H/2 + 7 (interior rows, 46 rows from either bar),
+				// run through the same GPU path, against the unbumped reference: the interior bound must see it.
+				{
+					Image bumped = f2DarkShift;
+					for (int y = H / 2 - 8; y < H / 2 + 8; ++y)
+						for (int x = 0; x < W; ++x)
+							bumped.at(x, y) = bumped.at(x, y) + 1.0;
+					TexGuard tBumped(gpu, UploadTextureRestoreImage(gpu, bumped));
+					Image bump1, bump2;
+					runCroppedPair(f1Dark, bumped, t1Dark.tex, tBumped.tex, true, false, bump1, bump2);
+					const CropParity nb = cropParity(bump2, cpu2, rcpu2, f2DarkShift, rep2, 18);
+					char line[160];
+					std::snprintf(line, sizeof line, "negative control (+1 code bump): interior violations %zu of %zu\n", nb.interiorViolations, nb.interior);
+					Logger::WriteMessage(line);
+					Assert::IsTrue(nb.interiorViolations > 0u, L"negative control: a +1-code interior bump must violate the interior bound");
+				}
 
 				// Verify ZERO bar bleed across active crop boundary (dark bar 64 vs bright bar 880).
 				double maxBorderBleedCropped = 0.0;
