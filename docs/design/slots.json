@@ -559,7 +559,7 @@
       "unit": "repair",
       "side": "input",
       "order": 75,
-      "status": "partial",
+      "status": "placeholder",
       "hook_point": "prepass",
       "purpose": "Recover detail the encoder quantised away by blending the same content from other frames, bounded by the coding quantisation cells (never grain, never across a focus change or a face). FP4: the READ PATH is wired in shadow (demand, the shared products P15 / P16 / focus map / face mask read per frame, status); the picture pass (TdV2GpuEngine) is NOT connected yet, so no picture pixel changes in any mode. Runs before deband.",
       "contract": {

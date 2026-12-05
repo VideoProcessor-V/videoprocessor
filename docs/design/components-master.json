@@ -800,7 +800,7 @@
     {
       "slot": "repair.temporal_detail",
       "order": 75,
-      "status": "partial",
+      "status": "placeholder",
       "code_location": "migrated",
       "live_files": [
         "src/VP-V/modules/repair/temporal_detail/TemporalDetail.h",

@@ -3,7 +3,7 @@
   "slot": "repair.temporal_detail",
   "unit": "repair",
   "order": 75,
-  "status": "partial",
+  "status": "placeholder",
   "successor_of": "repair.texture_restore",
   "code_location": "migrated",
   "live_files": [

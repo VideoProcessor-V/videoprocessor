@@ -33,7 +33,7 @@ The tree mirrors `docs/design/slots.json`. The master component list is
 | 50 | Motion estimation + vector store (`motion.estimation`) | input | front_end | built | [motion/estimation](motion/estimation/README.md) |
 | 60 | Re-base (entrance stage 2a) (`scaling.rebase`) | input | front_end | built | [scaling/rebase](scaling/rebase/README.md) |
 | 70 | Encoding repair (entrance stage 1) (`repair.encoding`) | input | front_end | placeholder | [repair/encoding](repair/encoding/README.md) |
-| 75 | Temporal detail read path (`repair.temporal_detail`) | input | front_end | partial | [repair/temporal_detail](repair/temporal_detail/README.md) |
+| 75 | Temporal detail read path (`repair.temporal_detail`) | input | front_end | placeholder | [repair/temporal_detail](repair/temporal_detail/README.md) |
 | 80 | Deband (`repair.deband`) | input | front_end | built | [repair/deband](repair/deband/README.md) |
 | 85 | DV pre-deband (`colour.dm_pre`) | input | host | built | [colour/dm_pre](colour/dm_pre/README.md) |
 | 90 | Texture restore + breathing add-on (`repair.texture_restore`) | input | front_end | built | [repair/texture_restore](repair/texture_restore/README.md) |

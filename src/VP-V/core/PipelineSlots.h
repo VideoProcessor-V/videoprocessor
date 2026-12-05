@@ -108,7 +108,7 @@ namespace PipelineSlots
 		{ Id::ColourDmCurve, "colour.dm_curve", Side::Processing, 172, HookPoint::Libplacebo, Status::Built, Origin::Vp },
 		{ Id::ColourDmTrims, "colour.dm_trims", Side::Output, 205, HookPoint::PreOutput, Status::Built, Origin::Vp },
 		{ Id::ScalingShared, "scaling.shared", Side::Input, 125, HookPoint::Host, Status::Placeholder, Origin::Vp },
-		{ Id::RepairTemporalDetail, "repair.temporal_detail", Side::Input, 75, HookPoint::Prepass, Status::Partial, Origin::Vp },
+		{ Id::RepairTemporalDetail, "repair.temporal_detail", Side::Input, 75, HookPoint::Prepass, Status::Placeholder, Origin::Vp },
 		} };
 		return kSlots;
 	}
