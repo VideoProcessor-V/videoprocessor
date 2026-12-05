@@ -864,6 +864,15 @@ private:
         }
     }
     void RetireCompletedLocked(std::vector<std::shared_ptr<Entry>>& drop);
+    static void NoteAcquireFill(const std::string& unit, uint64_t seq, AcquireForm form, const VariantKey& v, const void* caller);
+    bool NoteThisFillLocked(const Key& key, bool zeroWorkView, const void* resource, uint64_t epoch);
+
+    struct ViewRecord {
+        const void* resource = nullptr;
+        uint64_t epoch = 0;
+    };
+    static constexpr size_t kMaxViewRecords = 256;
+    std::map<Key, ViewRecord> viewRecords_;   // the last zero-work view noted per key (ComputeOnce only); guarded by mutex_
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
