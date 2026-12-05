@@ -23,6 +23,7 @@
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
@@ -741,6 +742,92 @@ namespace Tests
 			reg.Engage(abr, drop + " (change 3)");
 			const std::vector<std::string> third = take();
 			Assert::IsTrue(third.size() == 1 && third[0] == abr, L"each further change is announced");
+		}
+
+		// FP2 DELTA 1 review T1 (blue F1). The GUI's brief notice for a RECOVERY (FallbackPlainText::FormatHeadingNotice of the
+		// abr_quality_drop id, read from the Fallbacks heading the relay engages) says recovered and never claims a lower-quality
+		// stream. NC: the notice of a dip still says dropped. The words are taken from AbrNoticeText itself (the drop text carries
+		// "lower-quality", the recovery text does not), so no wording is planted; the plain sentence itself is not pinned.
+		// Fails on 22f1ffa24 (runtime): the plain sentence of abr_quality_drop is "...switched to a lower-quality stream...", which the
+		// recovery notice inherits.
+		TEST_METHOD(AbrNoticeRecoveryTextIsNotADrop)
+		{
+			const std::string id = SourceIdentity::AbrNoticeId();
+			SourceIdentity::NoticeContext ctx;
+			ctx.fromHeight = 1080;
+			ctx.toHeight = 2160;
+			const std::string recovery = SourceIdentity::AbrNoticeText(ctx, true);
+			SourceIdentity::NoticeContext dropCtx;
+			dropCtx.fromHeight = 2160;
+			dropCtx.toHeight = 1080;
+			const std::string drop = SourceIdentity::AbrNoticeText(dropCtx, false);
+			const std::string lower = "lower-quality";
+			Assert::IsTrue(drop.find(lower) != std::string::npos, L"fixture: the drop text names the lower-quality stream");
+			Assert::IsTrue(recovery.find(lower) == std::string::npos, L"fixture: the recovery text does not");
+			Assert::IsTrue(recovery.find("recovered") != std::string::npos, L"fixture: the recovery text says recovered");
+			Assert::IsTrue(drop.find("dropped") != std::string::npos, L"fixture: the drop text says dropped");
+			SourceIdentity::AbrNoticeRelay relay;
+			FallbackStatus::Registry reg;
+			FallbackCatalog::Decision out;
+			Assert::IsTrue(relay.Step(true, recovery, true, true, false, out), L"fixture: the recovery engages");
+			FallbackCatalog::Sync(reg, out);
+			const std::string upNotice = FallbackPlainText::FormatHeadingNotice(id, reg.Heading());
+			Assert::IsTrue(upNotice.find("recovered") != std::string::npos, L"the recovery notice says recovered");
+			Assert::IsTrue(upNotice.find(lower) == std::string::npos, L"the recovery notice does not claim a lower-quality stream");
+			Assert::IsTrue(relay.Step(true, drop, true, true, false, out), L"fixture: the dip engages");
+			FallbackCatalog::Sync(reg, out);
+			const std::string downNotice = FallbackPlainText::FormatHeadingNotice(id, reg.Heading());
+			Assert::IsTrue(downNotice.find("dropped") != std::string::npos, L"NC: the dip notice still says dropped");
+			Assert::IsTrue(downNotice.find("recovered") == std::string::npos, L"NC: the dip notice reads the current reason");
+		}
+
+		// FP2 DELTA 1 review T2 (blue F2). A per-change id that is RELEASED and later engaged again with the SAME reason (a new title
+		// starts at "(change 1)" again) is a new change and is announced again. NC: an ordinary id released and re-engaged with the same
+		// reason is not (once per session), and an id still engaged with an unchanged reason is not.
+		// Fails on 22f1ffa24 (runtime): Take keeps the last announced reason across the release, so the same reason reads as unchanged.
+		TEST_METHOD(NoticesReannounceAfterReleaseWithTheSameReason)
+		{
+			const std::string abr = SourceIdentity::AbrNoticeId();
+			const std::string ordinary = "zzz_ordinary_fallback";
+			const std::vector<std::string>& perChange = FallbackCatalog::PerChangeNoticeIds();
+			const std::string reason = SourceIdentity::AbrNoticeText(SourceIdentity::NoticeContext()) + " (change 1)";
+			FallbackStatus::Registry reg;
+			FallbackStatus::Notices notices;
+			const auto take = [&]() { return notices.Take(reg.Heading(), perChange); };
+			reg.Engage(abr, reason);
+			reg.Engage(ordinary, "the same reason");
+			Assert::AreEqual(size_t(2), take().size(), L"fixture: both announced the first time");
+			Assert::IsTrue(take().empty(), L"NC: still engaged, unchanged: nothing announced");
+			reg.Release(abr);
+			reg.Release(ordinary);
+			Assert::IsTrue(take().empty(), L"a release announces nothing");
+			reg.Engage(abr, reason);
+			reg.Engage(ordinary, "the same reason");
+			const std::vector<std::string> again = take();
+			Assert::IsTrue(again.size() == 1 && again[0] == abr, L"the per-change id is announced again; NC: the ordinary id is not");
+			Assert::IsTrue(take().empty(), L"and only once");
+		}
+
+		// FP2 DELTA 1 review (blue F3). The reason of the per-change id is read from ITS entry only: another entry whose reason
+		// contains the text "abr_quality_drop (" never changes it. Here only the other entry's reason changes: nothing is announced.
+		// Fails on 22f1ffa24 (runtime): Notices::ReasonOf finds the first "abr_quality_drop (" in the heading, which lies inside the
+		// other entry's reason, so a change there reads as a new ABR reason.
+		TEST_METHOD(NoticesReasonReadIgnoresOtherEntries)
+		{
+			const std::string abr = SourceIdentity::AbrNoticeId();
+			const std::string other = "zzz_other_fallback";
+			const std::vector<std::string>& perChange = FallbackCatalog::PerChangeNoticeIds();
+			FallbackStatus::Registry reg;
+			FallbackStatus::Notices notices;
+			const auto take = [&]() { return notices.Take(reg.Heading(), perChange); };
+			reg.Engage(other, "mentions " + abr + " (first)");
+			reg.Engage(abr, SourceIdentity::AbrNoticeText(SourceIdentity::NoticeContext()) + " (change 1)");
+			Assert::AreEqual(size_t(2), take().size(), L"fixture: both announced the first time");
+			reg.Engage(other, "mentions " + abr + " (second)");
+			Assert::IsTrue(take().empty(), L"only the other entry changed: the ABR reason is unchanged, nothing announced");
+			reg.Engage(abr, SourceIdentity::AbrNoticeText(SourceIdentity::NoticeContext()) + " (change 2)");
+			const std::vector<std::string> next = take();
+			Assert::IsTrue(next.size() == 1 && next[0] == abr, L"NC: a real ABR change behind such an entry is still announced");
 		}
 
 		// Test 13. Fails on 6bd6f7e0e (runtime): FallbackCatalog::AllIds() does not list "abr_quality_drop" (no catalog entry).
