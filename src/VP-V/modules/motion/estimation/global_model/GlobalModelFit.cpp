@@ -1868,7 +1868,8 @@ namespace CameraModel
 							std::vector<Sample>& sb = F.m_scratchSplitB;
 							std::vector<int8_t>& lab = F.m_scratchSplitLab;
 							lab.assign(f.s.size(), -1);
-							const int emPasses = std::max(3, 2 * std::max(1, irls));
+							// Two coupled layers x Config::irlsIterations refit passes (plus one final partition pass).
+							const int emPasses = 2 * std::max(1, irls);
 							bool converged = false;
 							for (int pass = 0; pass <= emPasses && ok; ++pass)
 							{
@@ -1896,7 +1897,10 @@ namespace CameraModel
 								na = static_cast<int>(sa.size());
 								nb = static_cast<int>(sb.size());
 								if (pass == emPasses || converged)
+								{
+									ok = na >= MinimalCount(splitTy) && nb >= MinimalCount(splitTy);
 									break;
+								}
 								Params ra, rb;
 								ok = na >= MinimalCount(splitTy) && nb >= MinimalCount(splitTy)
 									&& FitWeighted(splitTy, sa.data(), na, f.halfDiag, ra)
@@ -1962,10 +1966,10 @@ namespace CameraModel
 								// When la and lb separate beyond 2 * band over their samples (no unbent rigid model can lie within
 								// 1 band of both), an OLS linear ramp bridging a step of height H >= 2 * band has minimum L1 mean
 								// departure >= 0.193 * H >= 0.386 * band > (1 / absThresholdSigmas) * band = 1 sigma on each layer
-								// across all split fractions (5/24 * H = 5/12 * band at 50/50, 0.197 * H on the 45% side of 55/45),
-								// and higher residual cost than the two-layer split by more than complexityPenaltyPerParam * ParamCount.
-								// True planar Homographies fail the cost check (costW <= costSplit); one-motion parallax (< 2*band)
-								// fails the triangle-inequality separation check.
+								// across all reachable split fractions (p in [0.25, 0.75] under kAmbiguousGate; 5/24 * H = 5/12 * band
+								// at 50/50, 0.197 * H on the 45% side of 55/45), and higher residual cost than the two-layer split by
+								// more than complexityPenaltyPerParam * ParamCount. True planar Homographies fail the cost check
+								// (costW <= costSplit); one-motion parallax (< 2*band) fails the triangle-inequality separation check.
 								const double costW = costWA + costWB;
 								const double costSplit = costLA + costLB;
 								const double tinyCost = (bandA + bandB) > 0.0 ? 1e-9 : 1.0;
@@ -2081,11 +2085,11 @@ namespace CameraModel
 											}
 										};
 										collectFloorObj(sizeObj);
-										const std::vector<Sample>* objSamples = &other;
+										const Params unflooredObj = sizeObj;
 										const ModelType objTy = sizeObj.type;
+										bool objFloorOk = false;
 										if (static_cast<int>(objSet.size()) >= MinimalCount(objTy))
 										{
-											objSamples = &objSet;
 											const double objStopPx = 0.01 * floorPrec;
 											for (int objPass = 0; objPass < std::max(1, irls); ++objPass)
 											{
@@ -2099,20 +2103,19 @@ namespace CameraModel
 													break;
 												const bool objConv = MaxCornerDifference(fittedObj, sizeObj, f.pic) * f.diag <= objStopPx;
 												sizeObj = fittedObj;
+												objFloorOk = true;
 												collectFloorObj(sizeObj);
 												if (objConv)
 													break;
 											}
-											if (static_cast<int>(objSet.size()) < MinimalCount(objTy))
-											{
-												++F.m_sizeObjFloorRefineSkipped;
-												objSamples = &other;
-											}
 										}
-										else
+										const std::vector<Sample>* objSamples = &objSet;
+										if (!objFloorOk || static_cast<int>(objSet.size()) < MinimalCount(objTy))
 										{
 											// counted; shown in status ("object layer kept unfloored") via FitCounters::sizeObjFloorRefineSkipped
 											++F.m_sizeObjFloorRefineSkipped;
+											sizeObj = unflooredObj;
+											objSamples = &other;
 											Params fittedObj;
 											if (static_cast<int>(other.size()) >= MinimalCount(objTy)
 												&& FitWeighted(objTy, other.data(), static_cast<int>(other.size()), f.halfDiag, fittedObj)
