@@ -4575,3 +4575,81 @@ namespace VideoProcessorTest
 		}
 	};
 }
+
+// soak-shader B1 (spec 5c "B1 outcome"): the soak's error scanner fails on every libplacebo error, with ONE
+// documented exception (libplacebo 7.360.1's PRE_OUTPUT-bug line, exactly, after the repair is active).
+namespace SoakLibplaceboErrorScanTest
+{
+	const char* const kRepairLine = "P 4502 | libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=2)";
+	const char* const kKnownBugLine = "P 4621 | libplacebo [error]: Attempted to modify an immutable shader!";
+
+	inline SoakLegResult Scan(const std::vector<std::string>& log)
+	{
+		SoakLegResult res;
+		const std::vector<std::chrono::steady_clock::time_point> noTimes;
+		ParseLogDiagnostics(log, noTimes, 0, res);
+		return res;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakLibplaceboErrorScanTests)
+	{
+	public:
+		TEST_METHOD(KnownPreOutputBugLineIsAcceptedOnlyWithTheRepairActive)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult withRepair = Scan({ kRepairLine, kKnownBugLine, kKnownBugLine });
+			Assert::AreEqual(0, withRepair.logErrorsOrNans, L"the documented 7.360.1 symptom is accepted with the repair active");
+			Assert::AreEqual(2, withRepair.allowedKnownPreOutputErrors, L"and counted, not ignored");
+
+			// Negative control: the same message in a leg where the repair never became active fails.
+			const SoakLegResult withoutRepair = Scan({ kKnownBugLine });
+			Assert::AreEqual(1, withoutRepair.logErrorsOrNans, L"without an active repair the message is a real error");
+			Assert::AreEqual(0, withoutRepair.allowedKnownPreOutputErrors);
+			Assert::IsFalse(withoutRepair.errorDetail.empty(), L"the failing line is reported");
+		}
+
+		TEST_METHOD(KnownBugLineBeforeTheRepairBecomesActiveFails)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kKnownBugLine, kRepairLine, kKnownBugLine });
+			Assert::AreEqual(1, res.logErrorsOrNans, L"only lines after the repair-active line are accepted");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(AnyOtherLibplaceboErrorFailsEvenWithTheRepairActive)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const std::vector<std::string> others = {
+				"P 5000 | libplacebo [error]: Failed creating render pass for dispatch",
+				"P 5001 | libplacebo [error]: Attempted to modify an immutable shader! (and something else)",
+				"P 5002 | libplacebo [error]: attempted to modify an immutable shader!",
+				"P 5003 | libplacebo [fatal]: Attempted to modify an immutable shader!",
+			};
+			for (const std::string& other : others)
+			{
+				const SoakLegResult res = Scan({ kRepairLine, other });
+				Assert::AreEqual(1, res.logErrorsOrNans, WideOf("must fail: " + other).c_str());
+				Assert::AreEqual(0, res.allowedKnownPreOutputErrors, WideOf("not the documented entry: " + other).c_str());
+			}
+		}
+
+		TEST_METHOD(TrailingCarriageReturnStillMatchesTheExactEntry)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kRepairLine, std::string(kKnownBugLine) + "\r" });
+			Assert::AreEqual(0, res.logErrorsOrNans);
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(LegWithoutLibplaceboErrorsIsClean)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			const SoakLegResult res = Scan({ kRepairLine, "P 4700 | libplacebo [warn]: something harmless" });
+			Assert::AreEqual(0, res.logErrorsOrNans, L"warnings are not errors for this scanner");
+			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+	};
+}
