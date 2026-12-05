@@ -197,6 +197,8 @@ namespace Vpv
 			static uint64_t LeakedSnapshotsAtTeardown();
 			// Tests: clears the process-wide leaked-snapshot count (and so the "resync_leaked_snapshot" Fallbacks line).
 			static void ResetLeakedSnapshotsForTest();
+			// M1: HostBinding teardowns that ran on a thread inside its own reader section (shown as resync_teardown_in_section).
+			static uint64_t TeardownsInsideSection();
 			// Exceptions the hub contained in this module for `host` (shown as a fallback line, never log-only).
 			static unsigned long long ContainedFaults(const void* host);
 		};

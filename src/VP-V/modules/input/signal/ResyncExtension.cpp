@@ -55,6 +55,17 @@ namespace Vpv
 			// reference exists only inside it; HostBinding::~HostBinding waits for inSection == 0 before the host's
 			// Shadow / Drive can go. The count is raised under SlotMutex, the same lock the unregister takes, so a
 			// section either began before the unregister (and is waited for) or finds no state at all.
+			// Sections open on THIS thread, per HostResync (M1: a teardown on a thread inside its own section must not wait for it).
+			std::vector<const HostResync*>& ThreadSections()
+			{
+				thread_local std::vector<const HostResync*> open;
+				return open;
+			}
+			size_t ThreadSectionsOn(const HostResync* state)
+			{
+				const std::vector<const HostResync*>& open = ThreadSections();
+				return static_cast<size_t>(std::count(open.begin(), open.end(), state));
+			}
 			class Section
 			{
 			public:
@@ -62,16 +73,28 @@ namespace Vpv
 				explicit Section(std::shared_ptr<HostResync> strong) : p_(std::move(strong))
 				{
 					if (p_)
+					{
 						p_->inSection.fetch_add(1, std::memory_order_acq_rel);
+						ThreadSections().push_back(p_.get());
+					}
 				}
-				Section(Section&& o) noexcept : p_(std::move(o.p_)) {}
+				Section(Section&& o) noexcept : p_(std::move(o.p_)) {}   // the thread's record keeps the same HostResync
 				Section(const Section&) = delete;
 				Section& operator=(const Section&) = delete;
 				Section& operator=(Section&&) = delete;
 				~Section()
 				{
-					if (p_)
-						p_->inSection.fetch_sub(1, std::memory_order_acq_rel);
+					// The strong reference goes first: teardown, released by the decrement, must not see this section's own
+					// reference as a stored copy (a false leak). It keeps the object alive until the decrement is done.
+					HostResync* const state = p_.get();
+					if (!state)
+						return;
+					std::vector<const HostResync*>& open = ThreadSections();
+					const auto it = std::find(open.rbegin(), open.rend(), state);
+					if (it != open.rend())
+						open.erase(std::next(it).base());
+					p_.reset();
+					state->inSection.fetch_sub(1, std::memory_order_acq_rel);
 				}
 				explicit operator bool() const { return p_ != nullptr; }
 				HostResync* operator->() const { return p_.get(); }
@@ -116,6 +139,11 @@ namespace Vpv
 			{
 				static std::mutex m;
 				return m;
+			}
+			std::atomic<uint64_t>& TeardownInSection()
+			{
+				static std::atomic<uint64_t> n{ 0 };
+				return n;
 			}
 			std::atomic<uint64_t>& LeakedSnapshots()
 			{
@@ -244,8 +272,16 @@ namespace Vpv
 			// The one seal (G3): providers in order, then subscribers in order. Render thread only.
 			// W6-CARBON BLK-01: resync-drive / dv-metadata / motion providers & subscribers stay strictly gated on shadow.Driving()
 			// so seal-only mode (analysis_lane demand under resync_event=off|shadow) seals the lane without activating ResyncDrive.
-			seal.AddProvider("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (HostAlive() && shadow.Driving()) drive.RegisterOn(ind); });
-			seal.AddProvider(VpDvResync::Reader::kName, [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (HostAlive() && shadow.Driving()) dv.RegisterOn(ind); });
+			seal.AddProvider("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind)
+				{
+					if (HostAlive() && shadow.Driving())
+						drive.RegisterOn(ind);
+				});
+			seal.AddProvider(VpDvResync::Reader::kName, [this](const std::shared_ptr<VpIndicator::Indicator>& ind)
+				{
+					if (HostAlive() && shadow.Driving())
+						dv.RegisterOn(ind);
+				});
 			// W1-C2a A1 (doc 88 gap 1): motion joins the coordinator. The engine's MotionValidity::State is bound to this era's
 			// Indicator and its motion readers registered (RegisterOn, shared_ptr form): pairs spanning a FULL are refused by
 			// PairValidAt and the deferred causes move the epoch at the seal. Runs only inside Seal while Driving() (`on`).
@@ -370,7 +406,11 @@ namespace Vpv
 			constexpr std::chrono::milliseconds kSlowSectionMs(2000);
 			const std::chrono::steady_clock::time_point slowAt = std::chrono::steady_clock::now() + kSlowSectionMs;
 			bool slowLogged = false;
-			while (state_->inSection.load(std::memory_order_acquire) > 0)
+			// A teardown on a thread that is itself inside a section of this renderer cannot wait for that section (it would
+			// wait for itself): it waits for the OTHER threads' sections only, counts the refusal (visible: Fallbacks line
+			// resync_teardown_in_section) and parks the state like a leak, because that section's strong copy outlives us.
+			const int ownSections = static_cast<int>(ThreadSectionsOn(state_.get()));
+			while (state_->inSection.load(std::memory_order_acquire) > ownSections)
 			{
 				if (!slowLogged && std::chrono::steady_clock::now() >= slowAt)
 				{
@@ -383,7 +423,14 @@ namespace Vpv
 			// A copy stored outside any section (a leaked reader copy) outlives this binding: count it, show it, and keep the
 			// HostResync alive in a never-freed graveyard so that copy never sees its object freed. Its host references are
 			// not reachable any more: every Shadow / Drive entry point checks hostAlive.
-			if (state_.use_count() > 1)
+			if (ownSections > 0)
+			{
+				TeardownInSection().fetch_add(1, std::memory_order_relaxed);
+				DebugLog::Log("Resync: a renderer teardown ran inside its own reader section; the state is parked, not freed");
+				std::lock_guard<std::mutex> parkLock(LeakedStatesMutex());
+				LeakedStates().push_back(std::move(state_));
+			}
+			else if (state_.use_count() > 1)
 			{
 				LeakedSnapshots().fetch_add(1, std::memory_order_relaxed);
 				DebugLog::Log("Resync: a stored resync snapshot of a renderer outlived its teardown (a leaked reader copy); "
@@ -482,7 +529,12 @@ namespace Vpv
 		}
 
 		uint64_t ResyncExtension::LeakedSnapshotsAtTeardown() { return LeakedSnapshots().load(std::memory_order_relaxed); }
-		void ResyncExtension::ResetLeakedSnapshotsForTest() { LeakedSnapshots().store(0, std::memory_order_relaxed); }
+		void ResyncExtension::ResetLeakedSnapshotsForTest()
+		{
+			LeakedSnapshots().store(0, std::memory_order_relaxed);
+			TeardownInSection().store(0, std::memory_order_relaxed);
+		}
+		uint64_t ResyncExtension::TeardownsInsideSection() { return TeardownInSection().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::BindOverflows() { return Overflows().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::ContainedFaults(const void* host)
 		{
@@ -721,6 +773,10 @@ namespace Vpv
 				if (faults != 0)
 					lines.push_back("resync_fault (" + std::to_string(faults) + " resync callback exception(s) contained; resync may be incomplete)");   // W1-C2a A5: one FallbackStatus id
 				const uint64_t leaked = LeakedSnapshots().load(std::memory_order_relaxed);
+				const uint64_t inside = TeardownInSection().load(std::memory_order_relaxed);
+				if (inside != 0)
+					lines.push_back("resync_teardown_in_section (" + std::to_string(inside) +
+						" renderer teardown(s) ran inside their own reader section; the state was parked, not freed)");
 				if (leaked != 0)
 					lines.push_back("resync_leaked_snapshot (" + std::to_string(leaked) +
 						" renderer teardown(s) ended with a resync snapshot still held; a reader leaked it)");
