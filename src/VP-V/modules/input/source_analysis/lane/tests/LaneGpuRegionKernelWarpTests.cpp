@@ -185,6 +185,24 @@ namespace VideoProcessorTest
 			return v;
 		}
 
+		namespace P16Gate
+		{
+			// The ONE place these tests declare a (kCodingEvidence, Gpu) consumer: a graph consumer that reads P16, with P16 planned as a
+			// GPU lane product (Products.h declares P16 Backend::GpuCompute). No such reader: the graph has no P16 node. If the fix reads
+			// the demand through another existing query, only this function changes.
+			inline void DeclareGpuCodingConsumer(ConsumerDecl& c, TierPlan& plan, bool declared)
+			{
+				if (!declared)
+					return;
+				AddConsume(c, kCodingEvidence);
+				TierEntry e;
+				e.id = kCodingEvidence;
+				e.backend = Backend::GpuCompute;
+				e.grant = Grant::Lane;
+				plan.entries.push_back(e);
+			}
+		}
+
 		// Everything a P11 run needs: the dispatcher with the P10 stand-in and the real P11 kernel, the P11 / P10 nodes, the
 		// P10 band texture, a P4 record carrying the letterbox rect.
 		struct Rig
@@ -206,7 +224,8 @@ namespace VideoProcessorTest
 					pl_tex_destroy(fixture.Gpu(), &bandSrc);
 			}
 
-			void Init()
+			// gpuCodingConsumer: a (kCodingEvidence, Gpu) consumer is declared (CE-1: the fused pass makes P16 only then).
+			void Init(bool gpuCodingConsumer = false)
 			{
 				Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 				disp.reset(new SkeletonGpuDispatcher(fixture.Gpu(), true));
@@ -216,6 +235,7 @@ namespace VideoProcessorTest
 				ConsumerDecl c;
 				c.id = 1;
 				AddConsume(c, kP11RegionBlockStats);
+				P16Gate::DeclareGpuCodingConsumer(c, plan, gpuCodingConsumer);
 				GraphSettings gs;
 				gs.dims = dims;
 				gs.queueDepth = 4;
@@ -758,7 +778,7 @@ namespace VideoProcessorTest
 				L"fused P11+P16 fingerprint is distinct from pure P11");
 
 			Rig r;
-			r.Init();
+			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 			Assert::AreEqual(size_t(6), r.kernel->Layout(r.dims).terms.size(), L"P11 ProductTexLayout keeps 6 terms");
 
 			int host = 0;
@@ -905,6 +925,8 @@ namespace VideoProcessorTest
 			ConsumerDecl c;
 			c.id = 1;
 			AddConsume(c, kP11RegionBlockStats);
+			TierPlan p16Plan;   // CE-1: P16 is made only for a declared GPU consumer
+			P16Gate::DeclareGpuCodingConsumer(c, p16Plan, true);
 			GraphSettings gs;
 			gs.dims = dims;
 			gs.queueDepth = 4;
@@ -919,6 +941,7 @@ namespace VideoProcessorTest
 				e.grant = Grant::Lane;
 				plan.entries.push_back(e);
 			}
+			plan.entries.insert(plan.entries.end(), p16Plan.entries.begin(), p16Plan.entries.end());
 			Assert::IsTrue(disp.Configure(graph, reg, plan, dims));
 			const VpLaneProducts::GpuProductTextures* t11 = disp.TexturesOf(kP11RegionBlockStats);
 			Assert::IsNotNull(t11);
@@ -1098,7 +1121,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(DispatcherPropagatesSourceBitsToFusedP16AndFlagsUnknownVisibly)
 		{
 			Rig r;
-			r.Init();
+			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 
 			int host = 0;
 			r.kernel->BindHost(&host);
@@ -1202,7 +1225,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(P16RingSlotJumpEvictsOldSeqProtectsPinnedKeepAliveAndInvalidatesOnEpochAndQueue)
 		{
 			Rig r;
-			r.Init();
+			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 
 			int host = 0;
 			r.kernel->BindHost(&host);
@@ -1302,23 +1325,10 @@ namespace VideoProcessorTest
 	};
 
 	// ---- P-INPUT H (CE-1) and I (CE-2): the fused P16 pass runs only for a GPU consumer, on the frame's block grid ----------------
+	namespace
+	{
 	namespace P16Gate
 	{
-		// The ONE place these tests declare a (kCodingEvidence, Gpu) consumer: a graph consumer that reads P16, with P16 planned as a
-		// GPU lane product (Products.h declares P16 Backend::GpuCompute). No such reader: the graph has no P16 node. If the fix reads
-		// the demand through another existing query, only this function changes.
-		inline void DeclareGpuCodingConsumer(ConsumerDecl& c, TierPlan& plan, bool declared)
-		{
-			if (!declared)
-				return;
-			AddConsume(c, kCodingEvidence);
-			TierEntry e;
-			e.id = kCodingEvidence;
-			e.backend = Backend::GpuCompute;
-			e.grant = Grant::Lane;
-			plan.entries.push_back(e);
-		}
-
 		// The dispatcher with the P10 stand-in and the real P11 kernel on a w x h frame; live Steps on an R16 tap plane.
 		struct GateRig
 		{
@@ -1412,6 +1422,7 @@ namespace VideoProcessorTest
 		{
 			return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 		}
+	}
 	}
 
 	TEST_CLASS(LaneGpuRegionP16GateWarpTests)
