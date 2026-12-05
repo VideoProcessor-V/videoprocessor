@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -503,11 +504,20 @@ namespace VpMotion
 				motionCameraGateWhy.clear();
 			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0) |
 				(static_cast<int>(hs.camera) << 4);
-			if (shown != motionHintsShown)
+			// MO-22: the camera stream's mean cost per pair, shown on the same entry; resynced only when it moved by >= 0.1 ms.
+			double cameraMs = 0.0;
+			if (producer && hs.cameraActive && hs.camera == MotionAhead::CameraSessionState::Open)
+			{
+				const MotionAhead::Producer::Stats st = producer->GetStats();
+				cameraMs = st.cameraPairs > 0 ? st.cameraPairMsSum / static_cast<double>(st.cameraPairs) : 0.0;
+			}
+			const bool costMoved = (cameraMs > 0.0) != (motionCameraMsShown > 0.0) || std::fabs(cameraMs - motionCameraMsShown) >= 0.1;
+			if (shown != motionHintsShown || costMoved)
 			{
 				motionHintsShown = shown;
+				motionCameraMsShown = cameraMs;
 				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn,
-					hs.camera == MotionAhead::CameraSessionState::Failed));
+					hs.camera == MotionAhead::CameraSessionState::Failed, cameraMs));
 			}
 			// A camera seed the matcher could not make (its conversion failed) is shown on the same entry: the camera fit does not
 			// gate on it (the ahead pair may still serve), but the cause is never log-only.

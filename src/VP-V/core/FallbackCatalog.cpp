@@ -261,7 +261,8 @@ namespace FallbackCatalog
 
 	// Built from the state, never a fixed string: the shared stream's hints (the everyday setting, de-judder / interpolation / statistics,
 	// also while the camera fit is on) and the camera stream's own state (own session, unhinted / hinted by the diagnostic / unavailable).
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable,
+		double cameraMsPerPair)
 	{
 		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the shared pair stream (de-judder, interpolation and "
 			"every other consumer; the everyday setting governs it, also while the camera fit is on); ";
@@ -271,16 +272,24 @@ namespace FallbackCatalog
 			s += "camera fit active: its own optical-flow stream is unavailable (the second session could not open)";
 		else
 			s += std::string("camera fit active: its own optical-flow session, ") + (cameraOn ? "hinted by the diagnostic setting" : "unhinted");
+		if (cameraActive && !cameraUnavailable && cameraMsPerPair > 0.0)
+		{
+			char cost[48];
+			std::snprintf(cost, sizeof(cost), "; camera stream: %.1f ms/pair", cameraMsPerPair);
+			s += cost;   // MO-22: the +1 pair cost of the camera stream, from the state
+		}
 		s += std::string(" (settings: camera fit ") + (cameraOn ? "ON" : "off") + ", everyday " + (otherOn ? "ON" : "off") +
 			"; defaults camera off, everyday ON; VP_NVOF_TEMPORAL_HINTS=1 is the camera diagnostic opt-in)";
 		return s;
 	}
 
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable,
+		double cameraMsPerPair)
 	{
 		if (!cameraActive && inForce && !cameraOn && otherOn)
 			return Released("nvof temporal hints");
-		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn, cameraUnavailable));
+		return Engaged("nvof temporal hints", "motion engine: " + NvofTemporalHintsText(cameraActive, inForce, cameraOn, otherOn, cameraUnavailable,
+			cameraMsPerPair));
 	}
 
 	Decision NvofCameraSession(bool wanted, bool open, const std::string& error)
