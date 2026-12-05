@@ -38,12 +38,4 @@ namespace VpDvResync
 			return "metadata lost: black until fresh metadata";
 		return "no valid tunnel header: black until a trusted picture";
 	}
-
-	inline FallbackCatalog::Decision DvMetadataBlack(const DvBlackFacts& f)
-	{
-		const char* reason = DvMetadataBlackReason(f);
-		if (!reason)
-			return FallbackCatalog::Released(DvMetadataBlackId());
-		return FallbackCatalog::Engaged(DvMetadataBlackId(), reason);
-	}
 }
