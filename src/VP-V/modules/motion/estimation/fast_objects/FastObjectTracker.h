@@ -189,6 +189,9 @@ namespace FastObjects
 		const ResidualWorkspace& StageAWorkspace() const { return residualWs_; }
 		// The quiet-frame count that sends the scheduler to Dormant at pair duration dtSec (M4; 0 = never, dt unknown).
 		static uint32_t DormantIdleFramesFor(const Config& cfg, double dtSec);
+		// LS-MO-CONS item 6: frames the tentative-track hold keeps Active awake = max(ceil(dormantIdleSec / dt), confirmation window).
+		// dtSec <= 0 (rate unknown): the idle part is the structural cap kDormantIdleFrames, as before.
+		static uint32_t TentativeHoldFramesFor(const Config& cfg, double dtSec);
 		// M9: The rate-independent Q4 luma heartbeat cadence in Dormant (derived from dormantHeartbeatSec & dt, clamped [2, 6]).
 		static uint32_t DormantHeartbeatFramesFor(const Config& cfg, double dtSec);
 		static constexpr uint32_t kMaxDormantScoutClusters = 8u;

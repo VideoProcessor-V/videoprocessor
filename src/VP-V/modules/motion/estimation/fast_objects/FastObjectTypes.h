@@ -53,6 +53,9 @@ namespace FastObjects
 	// VpSkeleton::kAheadCeiling). The second values reproduce the original 6- and 4-frame rules at 60p exactly.
 	constexpr double kWindowBackSec = 0.25;                    // Look-back span (6 f at 24p; the ring caps it at 6 f above 24p)
 	constexpr double kDormantIdleSec = 0.1;                    // Quiet time before Dormant (6 f at 60p, 3 f at 30p, 12 f at 120p)
+	// LS-MO-CONS item 6 (FC #8): history frames a tentative track needs before Stage B confirms it (PushFrame confirms
+	// incrementally at historyCount >= 3). The tentative hold never lasts fewer frames than this, at any rate.
+	constexpr uint32_t kTentativeConfirmationFrames = 3u;
 	constexpr double kDormantHeartbeatSec = 0.08;              // Dormant Q4 luma heartbeat period (4-5 f at 60p, clamped [2, 6])
 	constexpr uint32_t kDormantHeartbeatMinFrames = 2u;        // Never more frequent than every 2nd dormant frame
 	constexpr uint32_t kDormantHeartbeatMaxFrames = 6u;        // Ring-bound ceiling so tiny pucks wake within 6 frames
