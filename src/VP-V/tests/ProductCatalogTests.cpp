@@ -855,8 +855,8 @@ namespace ProductCatalogTestsNs
 			// WAIVER-15C-C3B-P11-TESTS: DP/TR P11 live reads remove 2 NotRead flags (10 -> 8).
 			// WAIVER-W23-O7-DP-ROW0: DP Row 0 P4 NotRead -> ViewIsActual (8 -> 7).
 			// WAIVER-W4-4-CATALOG-TESTS: DP/TR P10 (-2), producer P1 15b A6 (-1), identity P4 O#5 M5 NotRead->ViewIsActual (-1) (7 -> 3).
-			// P6-CATALOG (SCO-S-1): chroma from luma's P13 ViewIsActual -> NotRead (no production caller of CflModule::Apply) (3 -> 4).
-			Assert::AreEqual(size_t(4), cNotRead, L"matcher P1 / P4 + debander P16 + chroma from luma P13");
+			// P6-CATALOG (SCO-S-1): chroma from luma's P13 view flag is removed with its declaration (no production caller); NotRead stays 3.
+			Assert::AreEqual(size_t(3), cNotRead, L"matcher P1 / P4 + debander P16");
 			{
 				const ConsumerFlag* deb = ConsumerFlagOf(uint16_t(kCatalogConsumerIdBase + 23), kCodingEvidence);
 				Assert::IsTrue(deb && deb->kind == FlagKind::NotRead && std::string(deb->item) == "TD", L"row 23 P16: not read today, item TD");
@@ -883,11 +883,9 @@ namespace ProductCatalogTestsNs
 			Assert::IsTrue(std::string(ConsumerFlagOf(idTr, kP4SourceStats)->note).find("SceneRestart.h SceneRestartOf") != std::string::npos,
 				L"TR P4: the view is the scene group (SceneRestartOf)");
 			// WAIVER-15C-ROWS (gate-15c-X8-row11-P13) had chroma from luma read P13's data as the render-time source pl_frame (view, C9b).
-			// P6-CATALOG (SCO-S-1): CflModule has no production caller (placeholder module; ProductCatalogP6Tests scans the sources), so the
-			// flag is NotRead and row 11 is unwired; the declaration is kept as the module's future contract.
-			Assert::IsTrue(ConsumerFlagOf(idCfl, kP13SourceRing) && ConsumerFlagOf(idCfl, kP13SourceRing)->kind == FlagKind::NotRead, L"CfL P13: not read");
-			Assert::IsTrue(std::string(ConsumerFlagOf(idCfl, kP13SourceRing)->note).find("no production caller") != std::string::npos,
-				L"CfL P13: the note says there is no production caller");
+			// P6-CATALOG (SCO-S-1, spec amendment): CflModule has no production caller (placeholder module; ProductCatalogP6Tests scans
+			// the sources), so row 11 declares no P13 read and carries no P13 flag (it returns with a renderer call site); row 11 is unwired.
+			Assert::IsNull(ConsumerFlagOf(idCfl, kP13SourceRing), L"CfL P13: no flag (no declared P13 read)");
 			// WAIVER-15C-ROWS (gate-15c-X8-row2-P3-r2): the debander's declared P3 read is the live matcher field through its Params (view, C9b).
 			const uint16_t idDeband = uint16_t(kCatalogConsumerIdBase + 2);
 			Assert::IsTrue(ConsumerFlagOf(idDeband, kP3AnalysisField) && ConsumerFlagOf(idDeband, kP3AnalysisField)->kind == FlagKind::ViewIsActual, L"deband P3: view");
@@ -903,9 +901,9 @@ namespace ProductCatalogTestsNs
 			Assert::IsNull(ConsumerFlagOf(idTr, kP11RegionBlockStats), L"TR P11 is read live (no NotRead flag)");
 			const uint16_t idCamFit = uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit));
 			Assert::AreEqual(size_t(7), cExt, L"synthesis x4 + DP + TR + adaptive downscale: P3 read at render");
-			// P6-CATALOG (SCO-S-1): CfL P13 is no longer a view (9 -> 8); the flag total stays 19 (NotRead 4 + external 7 + views 8).
+			// P6-CATALOG (SCO-S-1): the CfL P13 view flag is removed (views 9 -> 8; total 19 -> 18 = NotRead 3 + external 7 + views 8).
 			Assert::AreEqual(size_t(8), cViews, L"camera fit P2 + identity P5/P4 + DP/TR P4 + deband/interp/sigma-delta P3");
-			Assert::AreEqual(size_t(19), ConsumerFlags().size());
+			Assert::AreEqual(size_t(18), ConsumerFlags().size());
 			for (const ConsumerFlag& f : ConsumerFlags())
 				if (f.kind != FlagKind::NotRead && !(f.consumerId == idIdentity && (f.input == kP5MonitorTiles || f.input == kP4SourceStats))
 					&& !((f.consumerId == idDp || f.consumerId == idTr) && f.input == kP4SourceStats)

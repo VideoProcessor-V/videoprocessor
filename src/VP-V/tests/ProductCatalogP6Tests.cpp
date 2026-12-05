@@ -11,7 +11,7 @@
 //   1. The chroma placeholder rows (11 "chroma from luma" = ChromaUpscale::Gpu::CflModule, 21 "chroma upscale (temporal-detail
 //      read path)" = BasicChroma::Gpu) have no production caller, so they are listed in UnwiredConsumers(). Negative control:
 //      the debander row (2) is wired and its module (VpDebander::Module) is referenced from the host.
-//   2. Row 11's P13 flag is not ViewIsActual (no production caller performs that view) but NotRead. Negative control: the
+//   2. Row 11 declares no P13 read and carries no P13 flag (no production caller performs it; spec amendment). Negative control: the
 //      debander's P3 view flag (a real render-time view) stays ViewIsActual.
 //   3. Row 3 (adaptive downscale) declares the kP10gGrainLevel it Acquires in AdaptiveDownscaleStage.cpp. Negative controls: the
 //      LED look-ahead row (5) does not declare it, and the stage holds no Acquire of a product it does not read (P4).
@@ -269,7 +269,7 @@ namespace ProductCatalogP6TestsNs
 			}
 		}
 
-		TEST_METHOD(ChromaFromLumaSourceRingFlagIsNotAnActualView)
+		TEST_METHOD(ChromaFromLumaDeclaresNoSourceRingReadAndNoFlag)
 		{
 			const Registry reg = SkeletonProducts();
 			// Negative control: the debander's declared P3 read is a real render-time view (VpDebander::Module is wired, test above).
@@ -279,13 +279,14 @@ namespace ProductCatalogP6TestsNs
 			Assert::IsTrue(ActualReads(Row(2, "debander (with hold)"), reg).find("(view, ") != std::string::npos,
 				L"negative control: the debander's view read is printed as actual");
 
+			// Spec amendment (integrator): no production caller runs CflModule::Apply, so row 11 declares no P13 read and carries no P13
+			// flag (a NotRead flag is a declared-unread hit for tools/check_private_copies.py rule b); the read returns with a call site.
 			const ConsumerRow& cfl = Row(11, "chroma from luma");
-			Assert::IsTrue(Declares(cfl, kP13SourceRing), L"the P13 declaration is kept (the module's future contract)");
-			const ConsumerFlag* f = ConsumerFlagOf(cfl.decl.id, kP13SourceRing);
-			Assert::IsNotNull(f, L"row 11's P13 read stays flagged");
-			Assert::IsFalse(f->kind == FlagKind::ViewIsActual, L"no production caller runs CflModule::Apply: the P13 read is not an actual view");
-			Assert::IsTrue(f->kind == FlagKind::NotRead, L"declared, not read");
-			Assert::IsTrue(std::string(f->note).find("no production caller") != std::string::npos, L"the note says why: no production caller");
+			Assert::IsFalse(Declares(cfl, kP13SourceRing), L"row 11 declares no P13 read (no production caller)");
+			Assert::IsNull(ConsumerFlagOf(cfl.decl.id, kP13SourceRing), L"row 11 carries no P13 flag");
+			for (const ConsumerFlag& f : ConsumerFlags())
+				Assert::IsFalse(f.consumerId == cfl.decl.id, L"row 11 carries no consumer flag at all");
+			Assert::IsTrue(Declares(cfl, kP10cGrainSplitChroma), L"row 11 keeps its other declared reads (the module's future contract)");
 			// Every declared read of row 11 is printed as not read; none as an actual (view) read.
 			const std::string actual = ActualReads(cfl, reg);
 			Assert::IsTrue(StartsWith(actual, "not read: "), L"row 11 prints no actual read");
