@@ -209,6 +209,7 @@ namespace FallbackPlainText
 			{ "4K route", "4K upscaling route fell back to the safe default scaler" },
 			{ "display repeat", "Fixed every-refresh presentation was paused while the motion timeline schedules refreshes" },
 			{ "input.hdr_veto_unsupported", "The check that stops wrongly detected HDR on standard-range pictures cannot read this picture format, so it is not acting" },
+			{ "input.hdr_veto_diffuse", "The picture has bright highlights, but its diffuse white is too low for standard-range video, so it stays treated as HDR" },
 			{ "input.hdr_veto_cut_law", "The HDR check used its own scene-change test because the shared scene verdict was not available" },
 		};
 		for (const Entry& e : table)

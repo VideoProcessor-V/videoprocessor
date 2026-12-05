@@ -373,6 +373,10 @@ namespace FallbackCatalog
 	// `engaged` = the fallback was used in the current armed episode; `count` / `why` as the capture gate counted them.
 	Decision HdrVetoCutLaw(bool engaged, unsigned long long count, const std::string& why);
 
+	// ---- input.hdr_veto_diffuse: highlights present, but the diffuse white keeps the SDR veto disarmed (HI-4) ----
+	// `blocked` = the current picture passed the highlight test and failed the diffuse-white cut; codes as measured / needed.
+	Decision HdrVetoDiffuse(bool blocked, unsigned diffuseWhiteCode, unsigned cutCode);
+
 	// ---- input.capture: source_range full / limited not applied to an RGB format converted on the CPU ------------------
 	// setting: the source_range value; nativeRgbIngestOn: native_rgb_ingest is on; gpuFailed: the GPU unpack failed this session.
 	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
