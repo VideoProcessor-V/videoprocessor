@@ -488,7 +488,8 @@ namespace MotionAhead
 		std::deque<Job> jobs;
 		OnDemand::Queue requests;           // W2-C5b, under mutex: taken after waiting `jobs` (core first, ProducerJobs.h)
 		RequestStats requestStats;          // under mutex
-		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;   // LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		// LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;
 		std::atomic<unsigned long long> p1MissSkippedCount;   // MOA-1 skip count, folded into RequestStats::p1MissSkipped
 		bool requestRunning = false;        // W2-C5b, under mutex: the worker is serving a request now
 		bool requestOwnsGeneration = false; // W2-C5b, worker only: a no-walk request set the slot's generation (no job since)
@@ -513,7 +514,8 @@ namespace MotionAhead
 		}
 		std::atomic<bool> generalRates{ true };
 		std::atomic<bool> hintsCamera{ false };   // camfix R1 (SetTemporalHints, Camera): owner 04:52, default OFF
-		std::atomic<bool> hintsOther{ true };     // camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		// camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		std::atomic<bool> hintsOther{ true };
 		std::atomic<bool> cameraConsumes{ false };   // the camera fit consumes the pair stream (VectorEngine, each update)
 		std::atomic<bool> r6AsyncExtras{ false };    // R6 (0a) opt-in: overlap CPU extras with next NVOF pair (default OFF)
 		R6::ExtrasWorker r6ExtrasWorker;             // started lazily only when r6AsyncExtras is true
@@ -522,7 +524,8 @@ namespace MotionAhead
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
 		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
-		mutable std::mutex computeStampMutex;               // B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		// B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		mutable std::mutex computeStampMutex;
 		ComputeStampFn computeStampFn;
 		ComputeEpochFn computeEpochFn;   // guarded by computeStampMutex
 		uint64_t CaptureComputeEpoch() const;

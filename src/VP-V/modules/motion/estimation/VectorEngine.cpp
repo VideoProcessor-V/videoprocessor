@@ -340,7 +340,8 @@ namespace VpMotion
 		if (nvofViolations != nvofViolationsSeen)
 		{
 			nvofViolationsSeen = nvofViolations;
-			DebugLog::Log("NVOF guard: a second NvOpticalFlow::Engine session was opened on one GPU (%llu in total) - the vector engine's producer is the only one allowed",
+			DebugLog::Log("NVOF guard: a second NvOpticalFlow::Engine session was opened on one GPU (%llu in total)"
+				" - the vector engine's producer is the only one allowed",
 				nvofViolations);
 		}
 		// SK-MV: the standing cost is visible. While the de-judder keeps the engine warm (it is a consumer by the estimating reasons or
@@ -354,8 +355,11 @@ namespace VpMotion
 			{
 				// Without the host's hook line (one line, the P5b Z3 turn) the standing demand cannot cover the reasons that precede Active
 				// (UnknownRates, PlaneFormat); the engine is warm only for Active / NoNextFrame / NextFrameDiffers. Said, never silent.
-				const bool waiting = !motionStandingHookSeen && in.dejudderPresent && in.opticalFlow && motionProducer && motionProducer->Running();
-				const std::string line = waiting ? "motion engine standing: waiting for host hook (P5b Z3 turn); warm for Active / NoNextFrame / NextFrameDiffers only" : std::string();
+				const bool waiting = !motionStandingHookSeen && in.dejudderPresent && in.opticalFlow && motionProducer &&
+					motionProducer->Running();
+				const std::string line = waiting ?
+					"motion engine standing: waiting for host hook (P5b Z3 turn); warm for Active / NoNextFrame / NextFrameDiffers only" :
+					std::string();
 				if (line != motionStandingLine)
 				{
 					motionStandingLine = line;
@@ -364,7 +368,9 @@ namespace VpMotion
 				}
 				motionStandingAt = nowSteady;
 			}
-			else if (motionStandingAt.time_since_epoch().count() == 0 || nowSteady - motionStandingAt >= std::chrono::seconds(motionStandingLine.empty() ? 1 : 5))   // the first figure after 1 s, then every 5 s
+			// the first figure after 1 s, then every 5 s
+			else if (motionStandingAt.time_since_epoch().count() == 0 ||
+				nowSteady - motionStandingAt >= std::chrono::seconds(motionStandingLine.empty() ? 1 : 5))
 			{
 				const MotionAhead::Producer::Stats ps = motionProducer->GetStats();
 				if (motionStandingAt.time_since_epoch().count() != 0 && ps.pairs >= motionStandingPairs)
@@ -413,7 +419,8 @@ namespace VpMotion
 				? MotionAhead::LeadFor(plan.ahead.depth, depth.queuedFutureFrames)
 				: (life.onDemandWanted ? VpMotion::kOnDemandMaxLookAhead : 0);
 			if (rawDemand > 0)
-				SyncP1AheadDemand(static_cast<uint8_t>((std::min)(MotionAhead::kMaxLead, rawDemand))); // VPV-FALLBACK motion_lookahead_capped: P1 ahead lead cap reported via FallbackCatalog::MotionLookaheadCapped
+				// VPV-FALLBACK motion_lookahead_capped: P1 ahead lead cap reported via FallbackCatalog::MotionLookaheadCapped
+				SyncP1AheadDemand(static_cast<uint8_t>((std::min)(MotionAhead::kMaxLead, rawDemand)));
 			else
 				ClearP1AheadDemand();
 		}
@@ -708,7 +715,11 @@ namespace VpMotion
 		halvings = DejudderPolicy::SearchHalvingsFor(lowResSearch, height);
 		engineW = (width + 1) / 2;
 		engineH = (height + 1) / 2;
-		for (int i = 0; i < halvings; ++i) { engineW = (engineW + 1) / 2; engineH = (engineH + 1) / 2; }
+		for (int i = 0; i < halvings; ++i)
+		{
+			engineW = (engineW + 1) / 2;
+			engineH = (engineH + 1) / 2;
+		}
 	}
 
 	void VectorEngine::ServeStatistics(uint64_t sequence, uint64_t nextSequence, int width, int height, const ServeFacts& facts,
@@ -1666,13 +1677,14 @@ namespace VpMotion
 	}
 
 	// W1-C3: the pair's cell trust, computed once per (direction, tolerance) for as long as this lease is the engine's current one (a
-	// FlowOf of another pair replaces the lease and drops the memo: the memo is per single lease, not per pair) (the same OpticalFlowTrust functions as every consumer used
-	// to call itself: the producer's CostWeights / FbError when it worked them out, else the same maths on the raw fields).
+	// FlowOf of another pair replaces the lease and drops the memo: the memo is per single lease, not per pair) (the same OpticalFlowTrust
+	// functions as every consumer used to call itself: the producer's CostWeights / FbError when it worked them out, else the same maths on the raw fields).
 	const float* VectorEngine::FlowLease::Trust(float toleranceEnginePx, bool backward) const
 	{
 		std::lock_guard<std::mutex> lock(trustMutex);
 		for (const TrustEntry& e : trusts)
-			if (e.backward == backward && std::memcmp(&e.tolerance, &toleranceEnginePx, sizeof(float)) == 0)   // bit-exact: one entry per value, a NaN included (the list stays bounded)
+			// bit-exact: one entry per value, a NaN included (the list stays bounded)
+			if (e.backward == backward && std::memcmp(&e.tolerance, &toleranceEnginePx, sizeof(float)) == 0)
 				return e.ok ? e.trust.data() : nullptr;
 		trusts.emplace_back();
 		TrustEntry& entry = trusts.back();

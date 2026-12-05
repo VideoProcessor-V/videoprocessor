@@ -75,7 +75,8 @@ namespace VpMotion
 		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow, bool hasComputeStamp = false,
 			const VpIndicator::Stamp& computeStamp = VpIndicator::Stamp(), uint64_t computeEpoch = 0) {
 			MotionAhead::FlowPtr k = flow;
-			if (!store_.Put(from, to, computedGeneration, std::move(flow), Store::Source::Engine, computeEpoch)) return false;
+			if (!store_.Put(from, to, computedGeneration, std::move(flow), Store::Source::Engine, computeEpoch))
+				return false;
 			std::lock_guard<std::mutex> c(observerMutex_);
 			if (observer_) {
 				P2Published i;
@@ -86,7 +87,8 @@ namespace VpMotion
 				i.hasComputeStamp = hasComputeStamp;
 				i.computeStamp = computeStamp;
 				observer_(i, k);
-			} return true;
+			}
+			return true;
 		}
 		// ONE observer; an empty function clears it and never returns while a call is in flight.
 		void SetObserver(Observer observer) {

@@ -206,14 +206,24 @@ namespace MotionAhead
 		void OrderedPublishGate::Reset()
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			haveGeneration_ = false; generation_ = 0; havePublished_ = false; lastTo_ = 0;
+			haveGeneration_ = false;
+			generation_ = 0;
+			havePublished_ = false;
+			lastTo_ = 0;
 		}
 		void OrderedPublishGate::SetGeneration(uint64_t generation)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			haveGeneration_ = true; generation_ = generation; havePublished_ = false; lastTo_ = 0;
+			haveGeneration_ = true;
+			generation_ = generation;
+			havePublished_ = false;
+			lastTo_ = 0;
 		}
-		uint64_t OrderedPublishGate::Generation() const { std::lock_guard<std::mutex> lock(mutex_); return generation_; }
+		uint64_t OrderedPublishGate::Generation() const
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			return generation_;
+		}
 		uint64_t OrderedPublishGate::LastPublishedTo() const { std::lock_guard<std::mutex> lock(mutex_); return lastTo_; }
 		bool OrderedPublishGate::HasPublished() const { std::lock_guard<std::mutex> lock(mutex_); return havePublished_; }
 	}
@@ -592,7 +602,8 @@ namespace MotionAhead
 					backQueue.ReleaseExternalBusy();
 				});
 				r6ExtrasWorker.Submit([this, flow, fromSeq, toSeq, gen, entryGen, entryEpoch, entryIgnoreGen,
-						general, hinted, hasComputeStamp, computeStamp, computeEpoch, submitTime, baseStage, submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
+						general, hinted, hasComputeStamp, computeStamp, computeEpoch, submitTime, baseStage, submitter,
+						externalBusyToken = std::move(externalBusyToken)]() mutable {
 					(void)externalBusyToken;
 					if (!backQueue.IsLive(entryGen, entryEpoch, entryIgnoreGen))
 						return;
@@ -1075,7 +1086,10 @@ namespace MotionAhead
 		auto make = [&](int tw, int th, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = static_cast<UINT>(tw); desc.Height = static_cast<UINT>(th);
-			desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format; desc.SampleDesc.Count = 1;
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = format;
+			desc.SampleDesc.Count = 1;
 			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
 			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
 			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
@@ -1613,7 +1627,10 @@ namespace MotionAhead
 		ReleaseRequestTextures();
 		D3D11_TEXTURE2D_DESC desc{};
 		desc.Width = static_cast<UINT>(w); desc.Height = static_cast<UINT>(h);
-		desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = NvOpticalFlow::Engine::InputFormat(); desc.SampleDesc.Count = 1;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = NvOpticalFlow::Engine::InputFormat();
+		desc.SampleDesc.Count = 1;
 		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;   // as the chain's luma textures
 		for (int i = 0; i < 2; ++i)
@@ -2202,7 +2219,8 @@ namespace MotionAhead
 			const bool general = generalRates.load(std::memory_order_acquire);
 			const auto submitTime = job.submitTime;
 			const bool asyncExtras = r6AsyncExtras.load(std::memory_order_acquire);
-			auto finishPair = [this, flow, fromSeq, toSeq, gen, general, started, submitTime, queueWaitMs, engineMs, continuous, hasPairStamp, pairStamp, pairEpoch](bool fromAsyncWorker) {
+			auto finishPair = [this, flow, fromSeq, toSeq, gen, general, started, submitTime, queueWaitMs, engineMs, continuous,
+					hasPairStamp, pairStamp, pairEpoch](bool fromAsyncWorker) {
 				const auto extrasStart = std::chrono::steady_clock::now();
 				VPV_COMPUTE_ONCE_AT("U10", toSeq, 0);
 				FlowGlobals(*flow, general);
