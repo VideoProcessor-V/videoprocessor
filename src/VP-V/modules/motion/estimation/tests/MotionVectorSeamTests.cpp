@@ -18,6 +18,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/Indicator.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
 #include <VP-V/modules/motion/estimation/DejudderExtrasGate.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
@@ -37,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -160,6 +162,25 @@ namespace VideoProcessorTest
 		unsigned LeadCapRun(double periodMs) { return MotionAhead::LeadCapRunFrames(periodMs); }
 		unsigned GlobalPairRun(double periodMs) { return VpMotion::VectorEngine::GlobalPairRunFrames(periodMs); }
 		unsigned ProducerSkipRun(double periodMs) { return VpMotion::VectorEngine::ProducerSkipRunFrames(periodMs); }
+
+		// LS-MO-VEC 6 (MOA-8, M3): the visible "rate assumed" site of the sustain thresholds (GeneralRate::NoteFallback).
+		const char* const kSustainSite = "motion sustain thresholds";
+		bool SustainSiteAssumed(double& hz)
+		{
+			for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+				if (entry.site == kSustainSite)
+				{
+					hz = entry.hz;
+					return true;
+				}
+			return false;
+		}
+		void AllThreeAt(double periodMs)
+		{
+			LeadCapRun(periodMs);
+			GlobalPairRun(periodMs);
+			ProducerSkipRun(periodMs);
+		}
 	}
 
 	TEST_CLASS(MotionVectorSeamTests)
@@ -261,6 +282,36 @@ namespace VideoProcessorTest
 			unbound.Invalidate(::MotionValidity::Cause::SettingsChange);
 			Assert::IsTrue(DejudderExtrasGate::EpochOver(unbound, e0), L"control: an epoch move is EpochOver");
 			Assert::IsFalse(DejudderExtrasGate::PairStillServes(unbound, estimated, e0, noNlsRetry, shown), L"control: and holds");
+		}
+
+		// LS-MO-VEC 6 (MOA-8, integrator M3): with no measured period (0, negative, NaN, infinity) the sustain thresholds keep today's
+		// counts at the 60 Hz reference AND say so: the site "motion sustain thresholds" is in GeneralRate::AssumedRatesSnapshot at
+		// 60 Hz (the visible "rate assumed" fallback, never log-only); a measured period clears it.
+		// Old behaviour that fails it: the counts were constants that never read a period, so an unknown rate was never shown (and the
+		// period functions are missing: the seam).
+		// Negative control: measured periods only (24 to 120 Hz) never put the site in the snapshot.
+		TEST_METHOD(AnUnknownPeriodKeepsTheReferenceCountsAndShowsTheRateAssumed)
+		{
+			double hz = 0.0;
+			AllThreeAt(1000.0 / 60.0);   // a measured period first: clears a site left by an earlier test in this process
+			Assert::IsFalse(SustainSiteAssumed(hz), L"plausibility: no site after a measured period");
+			for (const double rate : { 23.976, 24.0, 50.0, 59.94, 60.0, 120.0 })
+			{
+				AllThreeAt(1000.0 / rate);
+				Assert::IsFalse(SustainSiteAssumed(hz), L"control: measured periods only never show the rate assumed");
+			}
+
+			for (const double unknown : { 0.0, -16.0, std::nan(""), std::numeric_limits<double>::infinity() })
+			{
+				Assert::AreEqual(24u, LeadCapRun(unknown), L"M3: an unknown period keeps the reference lead-cap run");
+				Assert::AreEqual(24u, GlobalPairRun(unknown), L"M3: and the reference global-pair run");
+				Assert::AreEqual(48u, ProducerSkipRun(unknown), L"M3: and the reference producer run");
+				Assert::IsTrue(SustainSiteAssumed(hz), L"M3: the unknown period is shown: the site is in AssumedRatesSnapshot");
+				Assert::AreEqual(60.0, hz, 1e-9, L"M3: assuming the 60 Hz reference");
+			}
+
+			AllThreeAt(1000.0 / 24.0);
+			Assert::IsFalse(SustainSiteAssumed(hz), L"M3: a measured period clears the rate-assumed site");
 		}
 
 		// LS-MO-VEC 4 (MOA-6): at engage the walk hands the producer the whole queue in one pass (frames 1..7, the frame on screen and
