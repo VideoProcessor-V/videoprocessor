@@ -23,7 +23,10 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -179,8 +182,9 @@ namespace VpMotionWarmup
 			}
 		};
 
-		// The private-device factory: the render device's adapter and feature level, the renderer's shared pl_cache.
-		bool CreateDevice(Owned& o, pl_cache sharedCache) const
+		// The private-device factory: the render device's adapter and feature level, and the JOB'S OWN pl_cache (never the renderer's:
+		// the worker writes nothing into the shared cache; the render thread adopts the serialized result between frames).
+		bool CreateDevice(Owned& o, pl_cache privateCache) const
 		{
 			pl_d3d11_params p = pl_d3d11_default_params;
 			p.adapter_luid = adapter;
@@ -189,16 +193,24 @@ namespace VpMotionWarmup
 			o.device = pl_d3d11_create(nullptr, &p);
 			if (!o.device)
 				return false;
-			pl_gpu_set_cache(o.device->gpu, sharedCache);
+			pl_gpu_set_cache(o.device->gpu, privateCache);
 			o.renderer = pl_renderer_create(nullptr, o.device->gpu);
 			return o.renderer != nullptr;
 		}
 
-		// True when the matcher (the dominant compile) was warmed; the optional steps log their own failure and go on.
-		bool Compile(pl_cache sharedCache)
+		// True when the matcher (the dominant compile) was warmed; the optional steps log their own failure and go on. The compiled
+		// shaders are serialized (pl_cache_save of the job's private cache) into `blob` for the render thread to adopt.
+		bool Compile(std::vector<uint8_t>& blob)
 		{
+			struct PrivateCache
+			{
+				pl_cache cache = pl_cache_create(&pl_cache_default_params);
+				~PrivateCache() { pl_cache_destroy(&cache); }
+			} priv;   // declared before `owned`: destroyed after the device that used it
+			if (!priv.cache)
+				return false;
 			Owned owned(*this);
-			if (!CreateDevice(owned, sharedCache))
+			if (!CreateDevice(owned, priv.cache))
 				return false;
 			pl_gpu gpu = owned.device->gpu;
 			if (!base.source.Create(gpu) || !base.target.Create(gpu))
@@ -208,6 +220,9 @@ namespace VpMotionWarmup
 			Optional("interpolator", [&] { return WarmInterpolator(owned, gpu); });
 			Optional("render variant", [&] { return WarmRender(owned, gpu); });
 			pl_gpu_finish(gpu);
+			blob.assign(pl_cache_save(priv.cache, nullptr, 0), 0);
+			if (!blob.empty())
+				blob.resize(pl_cache_save(priv.cache, blob.data(), blob.size()));
 			return true;
 		}
 
@@ -392,15 +407,23 @@ namespace VpMotionWarmup
 		const pl_frame& target;
 		const pl_render_params& params;
 		ID3D11Device* device;          // the render device: the adapter and feature level of the worker's own
-		pl_cache cache;                // the shared libplacebo cache the worker compiles into
+		pl_cache cache;                // the renderer's shared libplacebo cache (adoption target; the worker never writes it)
 		bool cacheEnabled;             // false: the render device does not use the cache, nothing to warm
 		bool noCompute;
-		ShaderCompileCounter* counter; // the renderer's compile counter: the job brackets itself on it (may be null)
+	};
+
+	// The serialized caches the worker has finished, waiting for the render thread to adopt them (the worker writes only here).
+	struct Published
+	{
+		std::mutex mutex;
+		std::map<std::string, std::vector<uint8_t>> blobs;
+		std::atomic<bool> any{ false };
 	};
 
 	// Hands one key to the worker. True when the worker took it (or recorded its failure).
 	inline bool Submit(NlsPipelinePreparation& worker, const std::string& key, const std::string& label,
-		const Context& context, const Contract& contract, const Plan& plan)
+		const Context& context, const Contract& contract, const Plan& plan,
+		const std::shared_ptr<Published>& published)
 	{
 		try
 		{
@@ -414,24 +437,23 @@ namespace VpMotionWarmup
 			job->adapter = description.AdapterLuid;
 			job->featureLevel = context.device->GetFeatureLevel();
 			job->noCompute = context.noCompute;
-			const pl_cache sharedCache = context.cache;
-			ShaderCompileCounter* const counter = context.counter;
-			return worker.Submit(key, [job, sharedCache, label, counter]() {
+			return worker.Submit(key, [job, label, published, key]() {
 				const auto start = std::chrono::steady_clock::now();
 				bool prepared = false;
+				std::vector<uint8_t> blob;
 				try
 				{
-					if (counter)
-					{
-						ShaderCompileCounter::WorkerJobScope scope(*counter, sharedCache);
-						prepared = job->Compile(sharedCache);
-					}
-					else
-						prepared = job->Compile(sharedCache);
+					prepared = job->Compile(blob);
 				}
 				catch (const std::exception& error)
 				{
 					DebugLog::Log("Motion shader warm-up threw (%s)", error.what());
+				}
+				if (prepared)
+				{
+					std::lock_guard<std::mutex> lock(published->mutex);
+					published->blobs[key] = std::move(blob);   // published BEFORE the worker reports Ready
+					published->any.store(true, std::memory_order_release);
 				}
 				DebugLog::Log("VP motion background warm-up: target=%s thread=%lu ready=%d elapsed_ms=%.2f",
 					label.c_str(), GetCurrentThreadId(), prepared ? 1 : 0,
@@ -483,7 +505,7 @@ namespace VpMotionWarmup
 			{
 				if (now >= submitHoldoff)
 				{
-					if (Submit(worker, k.key, k.label, context, contract, makePlan()))
+					if (Submit(worker, k.key, k.label, context, contract, makePlan(), published))
 					{
 						retry = false;
 						if (loggedKey != k.key)
@@ -525,6 +547,29 @@ namespace VpMotionWarmup
 		}
 
 		bool Pending() const { return pending.load(std::memory_order_acquire); }
+
+		// Render thread, at FrameBegin and BEFORE the window opens (the call site skips the Original pathway; the blobs wait): loads
+		// every finished blob into the renderer's shared cache through the counter, which attributes the added objects to the
+		// worker. Returns the objects adopted.
+		int Adopt(ShaderCompileCounter& counter, pl_cache shared)
+		{
+			if (!shared || !published->any.load(std::memory_order_acquire))
+				return 0;
+			std::map<std::string, std::vector<uint8_t>> taken;
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				taken.swap(published->blobs);
+				published->any.store(false, std::memory_order_release);
+			}
+			int total = 0;
+			for (auto& entry : taken)
+			{
+				total += counter.AdoptWorkerCache(shared, entry.second.data(), entry.second.size());
+				adopted.insert(entry.first);
+				DebugLog::Log("Motion warm-up: adopted the compiled shaders (%zu bytes) into the shared cache", entry.second.size());
+			}
+			return total;
+		}
 		// Joins the worker; before the shared cache or this DLL goes away.
 		void Stop() { worker.Stop(); }
 		// A device / settings generation change: the compiled variants no longer apply.
@@ -532,6 +577,7 @@ namespace VpMotionWarmup
 		{
 			gate.Reset();
 			info = KeyInfo();
+			adopted.clear();
 			prepared.store(false, std::memory_order_release);
 		}
 		// Entering the Original pathway (idempotent): nothing announced, nothing held.
@@ -568,12 +614,14 @@ namespace VpMotionWarmup
 			return info;
 		}
 
+		// Ready only AFTER the render thread adopted the worker's blob (Adopt), so an engagement never runs before the shaders are
+		// in the shared cache. A completed key whose blob is not adopted yet (also across a worker Invalidate(false)) is Pending.
 		Status Lookup(const std::string& key) const
 		{
 			switch (worker.Get(key))
 			{
 			case NlsPipelinePreparation::Status::Pending: return Status::Pending;
-			case NlsPipelinePreparation::Status::Ready: return Status::Ready;
+			case NlsPipelinePreparation::Status::Ready: return adopted.count(key) ? Status::Ready : Status::Pending;
 			case NlsPipelinePreparation::Status::Failed: return Status::Failed;
 			default: return Status::Missing;
 			}
@@ -601,6 +649,8 @@ namespace VpMotionWarmup
 		}
 
 		NlsPipelinePreparation worker;
+		std::shared_ptr<Published> published = std::make_shared<Published>();
+		std::set<std::string> adopted;   // render thread only
 		Gate gate;
 		std::atomic<bool> pending{ false };
 		std::atomic<bool> prepared{ false };
