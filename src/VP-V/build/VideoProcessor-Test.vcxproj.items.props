@@ -1855,6 +1855,9 @@
     <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariantMathTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\tests\harness\SoakFallbackJudgeTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <!-- Fast Objects M9 (sealed 577bef907; parked unwired module compiled test-only) -->
     <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -1917,6 +1920,7 @@
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakDetectors.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariants.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakPreflight.h" />
+    <ClInclude Include="..\VP-V\tests\harness\SoakFallbackJudge.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTypes.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.h" />

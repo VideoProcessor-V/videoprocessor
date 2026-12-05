@@ -34,10 +34,12 @@
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakPreflight.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
+#include <VP-V/tests/harness/SoakFallbackJudge.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1909,10 +1911,22 @@ namespace VideoProcessorTest
 				Assert::IsTrue(logContains(leg3b.log, "appearance on:"),
 					WideOf("Phase 3b: CAM16 Appearance did not execute actively (fallbacks=" +
 						leg3b.fallbacksStatus + ")\n" + LogTail(leg3b.log)).c_str());
-				Assert::IsTrue(leg3b.fallbacksStatus.find("Colour appearance") == std::string::npos &&
-					leg3b.fallbacksStatus.find("appearance") == std::string::npos &&
-					leg3b.fallbacksStatus.find("DV trims") == std::string::npos,
-					WideOf("Phase 3b: Appearance or DV trims shader fell back: " + leg3b.fallbacksStatus).c_str());
+				// P-CAM16-FALLBACK (tests): judged by intent (SoakFallbackJudge.h). A shader-missing / DV trims / any other appearance
+				// entry still fails; only the CAPABILITY 3D LUT entry (no set_texture: the analytic path runs by design) is allowed, and
+				// only on a renderer that itself reports the stable lane. That fallback must stay visible (listed + status suffix).
+				const std::string lutCapabilityReason(Cam16LutCache::kSetTextureUnavailableReason);
+				const bool stableLane3b = SoakFallbackJudge::RendererReportsStableLane(leg3b.fallbacksStatus);
+				const SoakFallbackJudge::Verdict fb3b =
+					SoakFallbackJudge::JudgeAppearanceAndTrims(leg3b.fallbacksStatus, stableLane3b, lutCapabilityReason, true);
+				Assert::IsTrue(fb3b.pass,
+					WideOf("Phase 3b: Appearance or DV trims shader fell back: " + fb3b.offending + " (fallbacks=" + leg3b.fallbacksStatus + ")").c_str());
+				if (stableLane3b)
+				{
+					Assert::IsTrue(fb3b.capabilityFallbackListed,
+						WideOf("Phase 3b: stable lane but the 3D LUT capability fallback is not listed (silent): " + leg3b.fallbacksStatus).c_str());
+					Assert::IsTrue(SoakFallbackJudge::LogShowsAnalyticAppearanceFallback(leg3b.log, lutCapabilityReason),
+						WideOf("Phase 3b: stable lane but no appearance status carries the analytic fallback suffix\n" + LogTail(leg3b.log)).c_str());
+				}
 
 				phase3LoadedObj = leg3b.shaderCacheLoadedObjects;
 				phase3SavedObj = leg3b.shaderCacheSavedObjects;
@@ -3111,9 +3125,22 @@ namespace VideoProcessorTest
 					WideOf("Phase 6d Kitchen-Sink: DV trims did not activate\n" + LogTail(legKitchenSink.log)).c_str());
 				Assert::IsTrue(hasLog(legKitchenSink.log, "appearance on:"),
 					WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance did not activate\n" + LogTail(legKitchenSink.log)).c_str());
-				Assert::IsTrue(legKitchenSink.fallbacksStatus.find("Colour appearance") == std::string::npos &&
-					legKitchenSink.fallbacksStatus.find("appearance") == std::string::npos,
-					WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance unexpectedly fell back: " + legKitchenSink.fallbacksStatus).c_str());
+				// P-CAM16-FALLBACK (tests): the same intent judgement as Phase 3b (appearance entries only, as before).
+				const std::string kitchenLutReason(Cam16LutCache::kSetTextureUnavailableReason);
+				const bool stableLane6d = SoakFallbackJudge::RendererReportsStableLane(legKitchenSink.fallbacksStatus);
+				const SoakFallbackJudge::Verdict fb6d =
+					SoakFallbackJudge::JudgeAppearanceAndTrims(legKitchenSink.fallbacksStatus, stableLane6d, kitchenLutReason, false);
+				Assert::IsTrue(fb6d.pass, WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance unexpectedly fell back: " + fb6d.offending +
+					" (fallbacks=" + legKitchenSink.fallbacksStatus + ")").c_str());
+				if (stableLane6d)
+				{
+					Assert::IsTrue(fb6d.capabilityFallbackListed,
+						WideOf("Phase 6d Kitchen-Sink: stable lane but the 3D LUT capability fallback is not listed: " +
+							legKitchenSink.fallbacksStatus).c_str());
+					Assert::IsTrue(SoakFallbackJudge::LogShowsAnalyticAppearanceFallback(legKitchenSink.log, kitchenLutReason),
+						WideOf("Phase 6d Kitchen-Sink: stable lane but no appearance status shows the analytic fallback\n" +
+							LogTail(legKitchenSink.log)).c_str());
+				}
 				Assert::IsFalse(legKitchenSink.dejudderStatus.empty() || legKitchenSink.sourceStatus.empty(),
 					L"Phase 6d Kitchen-Sink: vector/dejudder or source-resolution status empty");
 
