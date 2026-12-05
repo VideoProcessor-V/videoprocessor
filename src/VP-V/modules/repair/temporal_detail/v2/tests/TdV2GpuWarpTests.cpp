@@ -49,6 +49,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -356,6 +357,73 @@ namespace TdV2GpuWarpNs
 		const double varWeights = static_cast<double>(pooledSamples) * (u * bandDiffMax) * (u * bandDiffMax) / 3.0;
 		const double varStoreAndUpload = 2.0 * unitVar;
 		return kFp32TailZ * std::sqrt(varBands + varC3 + varWeights + varStoreAndUpload);
+	}
+
+	using CellWeightArr = std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>;
+
+	// P-TD2 D2-lean: per luma cell, mean square of (cur - master) over the coded pixels whose sited luma position falls in
+	// that cell (the fixture's KNOWN current-frame error variance sigma_cur^2).
+	static std::vector<double> CellMeanSquareError(const TdV2Plane& cur, const TdV2Plane& master, const SitingSpec& siting,
+	                                               int subX, int subY, int cellPx, int cw, int ch)
+	{
+		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+		std::vector<double> sum(nCells, 0.0);
+		std::vector<double> cnt(nCells, 0.0);
+		for (int cy = 0; cy < cur.h; ++cy)
+		{
+			const double ly = siting.CodedToLumaY(static_cast<double>(cy), subY);
+			const int mcy = (std::max)(0, (std::min)(ch - 1, static_cast<int>(std::floor(ly)) / cellPx));
+			for (int cx = 0; cx < cur.w; ++cx)
+			{
+				const double lx = siting.CodedToLumaX(static_cast<double>(cx), subX);
+				const int mcx = (std::max)(0, (std::min)(cw - 1, static_cast<int>(std::floor(lx)) / cellPx));
+				const size_t ci = static_cast<size_t>(mcy) * static_cast<size_t>(cw) + static_cast<size_t>(mcx);
+				const double d = cur.at(cx, cy) - master.at(cx, cy);
+				sum[ci] += d * d;
+				cnt[ci] += 1.0;
+			}
+		}
+		for (size_t i = 0; i < nCells; ++i)
+			sum[i] = cnt[i] > 0.0 ? sum[i] / cnt[i] : 0.0;
+		return sum;
+	}
+
+	// P-TD2 D2-lean (ptd-spec C3 item 2): predicted MSE excess of weight set A over weight set B from the known error
+	// model, per band b and cell: MSE(w) = (1 - sum_k w_k)^2 sigma_cur^2 + sum_k w_k^2 sigma_ref^2 (independent zero-mean
+	// errors). Returns max over bands of mean_cells(MSE(wA) - MSE(wB)); non-finite or negative weights count as 0, as the
+	// engines do. Identical weight arrays give exactly 0.
+	static double PredictedWeightModelExcess(const CellWeightArr& wA, const CellWeightArr& wB, int activeK, int cw, int ch,
+	                                         const std::vector<double>& curErrVar, double refErrVar)
+	{
+		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+		auto wAt = [&](const CellWeightArr& w, int b, int k, size_t ci) -> double
+		{
+			const std::vector<double>& v = w[static_cast<size_t>(b)][static_cast<size_t>(k)];
+			if (ci >= v.size())
+				return 0.0;
+			return (std::isfinite(v[ci]) && v[ci] > 0.0) ? v[ci] : 0.0;
+		};
+		auto cellMse = [&](const CellWeightArr& w, int b, size_t ci) -> double
+		{
+			double sumW = 0.0;
+			double refPart = 0.0;
+			for (int k = 0; k < activeK; ++k)
+			{
+				const double wk = wAt(w, b, k, ci);
+				sumW += wk;
+				refPart += wk * wk * refErrVar;
+			}
+			return (1.0 - sumW) * (1.0 - sumW) * curErrVar[ci] + refPart;
+		};
+		double worst = -std::numeric_limits<double>::infinity();
+		for (int b = 0; b < 3; ++b)
+		{
+			double acc = 0.0;
+			for (size_t ci = 0; ci < nCells; ++ci)
+				acc += cellMse(wA, b, ci) - cellMse(wB, b, ci);
+			worst = (std::max)(worst, acc / static_cast<double>(nCells));
+		}
+		return worst;
 	}
 
 	static double MaxAbsPlane(const TdV2Plane& a, const ActiveRect& r)
@@ -7802,10 +7870,64 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					const double actualMseCr = PlaneMse(leanOutCr, masterCr, interiorCoded);
 					if (refK <= 2)
 					{
-						Assert::IsTrue(actualMseCb <= 1.01 * cpuLeanMseCb + 1e-3 && actualMseCr <= 1.01 * cpuLeanMseCr + 1e-3 &&
-							actualMseCb < noopMseCb && actualMseCr < noopMseCr,
-							FormatMsg("Lean reuse K=%.0f MSE/CPU Cb=%.3f Cr=%.3f",
+						// P-TD C3 item 2 / P-TD2 D2-lean (OD-10): derived lean quality bar against an INDEPENDENT anchor.
+						// The former "MSE <= 1.01 * cpuLean + 1e-3" compared the GPU with a CPU rewritten to mirror lean
+						// (265b1daef); it said nothing about lean being a good repair. Anchor: the untouched CPU NON-lean
+						// engine (cpuReuseRes, enableLeanChromaLumaReuse = false, chroma's own cellDiagC / cellOwnErrU).
+						// Predicted lean excess from the fixture's known error model, per cell and band, weights w over the
+						// K refs: MSE(w) = (1 - sum w)^2 sigma_cur^2 + sum_k w_k^2 sigma_ref^2, sigma_ref^2 = 0.6^2 / 3 (ref
+						// dither U(-0.6, 0.6)), sigma_cur^2 = the cell's mean square of the analytic errCb/errCr.
+						// excess = max_b mean_cells(MSE(w_lean) - MSE(w_nonlean)), computed from the weight arrays actually
+						// handed to each engine. Both modes take the luma role-mapped cell weights (TdV2Chroma.cpp reuseLumaW
+						// block; GPU: the same LastLumaCellWeightsTex), so the excess is 0 by construction: lean changes only
+						// diagC / cellOwnErrU (Huber taper, U3 bound), and that difference is exactly what this bar tests.
+						// Sampling term: 3-sigma error of an MSE estimate over N interior coded px (chi-square, sd sqrt(2/N)).
+						// Bar: leanMse <= nonLeanMse + excess + 3 sqrt(2 / N) nonLeanMse. GPU-vs-mirrored-CPU parity stays above.
+						Assert::IsTrue(cInLean.lumaCellWeights == cInNonLean.lumaCellWeights,
+							L"D2-lean premise: lean and non-lean must be handed the same luma cell weights");
+						const double nInterior = static_cast<double>(interiorCoded.Width()) * static_cast<double>(interiorCoded.Height());
+						const double sampleRel = 3.0 * std::sqrt(2.0 / nInterior);
+						const double refErrVar = 0.6 * 0.6 / 3.0;
+						const double excessCb = PredictedWeightModelExcess(*cInLean.lumaCellWeights, *cInNonLean.lumaCellWeights,
+							refK, cw, ch, CellMeanSquareError(curCb, masterCb, siting, 2, 2, cellPx, cw, ch), refErrVar);
+						const double excessCr = PredictedWeightModelExcess(*cInLean.lumaCellWeights, *cInNonLean.lumaCellWeights,
+							refK, cw, ch, CellMeanSquareError(curCr, masterCr, siting, 2, 2, cellPx, cw, ch), refErrVar);
+						const double nonLeanMseCb = PlaneMse(cpuReuseRes.outputCb, masterCb, interiorCoded);
+						const double nonLeanMseCr = PlaneMse(cpuReuseRes.outputCr, masterCr, interiorCoded);
+						const double barCb = nonLeanMseCb + excessCb + sampleRel * nonLeanMseCb;
+						const double barCr = nonLeanMseCr + excessCr + sampleRel * nonLeanMseCr;
+						Assert::IsTrue(actualMseCb <= barCb,
+							FormatMsg("D2-lean K=%.0f: lean GPU MSE Cb %.4f > non-lean anchor bar %.4f (non-lean %.4f)",
+								static_cast<double>(refK), actualMseCb, barCb, nonLeanMseCb).c_str());
+						Assert::IsTrue(actualMseCr <= barCr,
+							FormatMsg("D2-lean K=%.0f: lean GPU MSE Cr %.4f > non-lean anchor bar %.4f (non-lean %.4f)",
+								static_cast<double>(refK), actualMseCr, barCr, nonLeanMseCr).c_str());
+						// Sanity floor (kept): lean must repair at all.
+						Assert::IsTrue(actualMseCb < noopMseCb && actualMseCr < noopMseCr,
+							FormatMsg("Lean reuse K=%.0f MSE/CPU-lean Cb=%.3f Cr=%.3f",
 								static_cast<double>(refK), actualMseCb / (cpuLeanMseCb + 1e-9), actualMseCr / (cpuLeanMseCr + 1e-9)).c_str());
+						// Negative control (Rule 14): the production CPU lean engine fed a collapsed luma diagC (x 1e-9, at
+						// or below kSolveNumericalFloor) tapers every corner to ~0 (HuberPixelTaper 9 diagC / d^2), i.e. a lean
+						// that hardly repairs; it must violate the same bar.
+						auto collapsedDiagC = cpuLumaRes.lumaCellDiagC;
+						for (auto& band : collapsedDiagC)
+						{
+							for (auto& slot : band)
+							{
+								for (double& v : slot)
+									v *= 1e-9;
+							}
+						}
+						ChromaProcessInput cInBroken = cInLean;
+						cInBroken.seq = static_cast<uint64_t>(2245 + refK);
+						cInBroken.lumaCellDiagC = &collapsedDiagC;
+						TdV2ChromaEngine cpuChBroken(leanCfg);
+						const ChromaProcessResult brokenRes = cpuChBroken.ProcessFrame(cInBroken, nullptr);
+						const double brokenMseCb = PlaneMse(brokenRes.outputCb, masterCb, interiorCoded);
+						const double brokenMseCr = PlaneMse(brokenRes.outputCr, masterCr, interiorCoded);
+						Assert::IsTrue(brokenMseCb > barCb || brokenMseCr > barCr,
+							FormatMsg("D2-lean negative control K=%.0f: collapsed-diagC lean MSE Cb %.4f Cr %.4f must exceed bar Cb %.4f",
+								static_cast<double>(refK), brokenMseCb, brokenMseCr, barCb).c_str());
 						if (refK == 2)
 						{
 							k2LeanMseCb = actualMseCb;
