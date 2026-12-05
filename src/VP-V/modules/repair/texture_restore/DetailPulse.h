@@ -261,6 +261,7 @@ namespace DetailPulse
 		const std::string& LastP11EnergyFallback() const;
 		// M3: non-empty when the last measure read the shared P11 CROP product of the active picture (the success line, never log-only).
 		const std::string& LastP11CropNote() const;
+		bool LastP11CropBandsMissing() const;   // the crop product has no grain-split bands (engages product.detail_pulse.crop)
 		unsigned long long SceneVectorVetoes() const;
 		unsigned long long AheadSceneHits() const;
 		unsigned long long AheadSceneRestarts() const;
@@ -271,6 +272,7 @@ namespace DetailPulse
 		struct Impl;
 		Impl* impl = nullptr;
 		std::string error, lastBandMemoFallback, lastP11EnergyFallback, lastAheadSceneFallback, lastP11CropNote;
+		bool lastP11CropBandsMissing = false;
 		unsigned long long failures = 0, frames = 0, aheadUsed = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0, sceneVectorVetoes = 0, bandMemoHits = 0, bandMemoFallbacks = 0, p11EnergyHits = 0, p11EnergyFallbacks = 0;
 		unsigned long long aheadSceneHits = 0, aheadSceneRestarts = 0, aheadSceneFallbacks = 0;

@@ -703,14 +703,18 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		vpv.sourceAnalysis.sourceMonitor,
 		debandLogged,
 		debander,
+		debanderIdle,
 		detailPulseRuns,
 		detailPulseLogged,
+		detailPulseIdle,
 		textureRestoreRuns,
 		textureRestoreLogged,
+		textureRestoreIdle,
 		textureRestore.LastP11EnergyFallback(),
 		shaderStatusMutex,
 		activeCustomShaders,
-		pipelineSlots.OriginalPathway()
+		pipelineSlots.OriginalPathway(),
+		&detailPulse.LastP11CropNote()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 }

@@ -124,6 +124,7 @@ namespace VpDebander
 		const std::string& LastJndFallback() const;
 		// M3: non-empty when the last frame read the shared P11 / P12 CROP products of the active picture (the success line).
 		const std::string& LastCropProductNote() const;
+		bool LastCropBandsMissing() const;   // the crop product has no grain-split bands (engages product.debander.crop)
 		unsigned long long EdgeMapHits() const;
 		unsigned long long EdgeMapFallbacks() const;
 		const std::string& LastEdgeMapFallback() const;
@@ -147,6 +148,7 @@ namespace VpDebander
 		uint64_t weightSequence = 0;
 		int weightW[PL_MAX_PLANES] = {}, weightH[PL_MAX_PLANES] = {};
 		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastCropNote, lastEdgeMapFallback, headerScratch;
+		bool lastCropBandsMissing = false;
 		std::string cachedBandWeights[PL_MAX_PLANES];
 		std::vector<pl_shader_desc> descScratch;
 		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
