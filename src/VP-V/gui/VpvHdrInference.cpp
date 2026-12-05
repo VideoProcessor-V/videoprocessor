@@ -23,6 +23,7 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <VP-V/modules/input/signal/VpvVideoStateMeta.h>
+#include <VP-V/gui/HostFallbacks.h>
 
 #include <chrono>
 #include <memory>
@@ -280,14 +281,13 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 		// BLOCKER-2: NEVER pass raw capture driver frame.GetCounter() as
 		// renderer sourceSequence. Translate (counter, timestamp) to the
 		// renderer-local sourceSequence recorded at Ingress when unarmed.
+		// HI-3: resolved while armed too (the only time a cut matters); the local law remains only when
+		// resolution fails (rendererSequence stays 0: a truly unkeyed frame).
 		uint64_t rendererSequence = 0;
-		if (!s.hdrVetoGate.Armed(generation))
-		{
-			VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
-				frame.GetCounter(),
-				static_cast<int64_t>(frame.GetTimingTimestamp()),
-				rendererSequence);
-		}
+		VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
+			frame.GetCounter(),
+			static_cast<int64_t>(frame.GetTimingTimestamp()),
+			rendererSequence);
 		const HdrVetoCaptureGate::Observation observed =
 			s.hdrVetoGate.Observe(generation, stats, rendererSequence);
 		message->observation.cut = observed.cut;
@@ -342,17 +342,25 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 			callbacks.buildPushVideoState();
 		return 0;
 	}
+	// HI-1: the veto that cannot act is a visible fallback (raised while unsupported, released by a supported generation).
+	const std::string encodingText = CStringA(ToString(message->encoding)).GetString();
 	if (!message->supported)
 	{
+		HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(true, encodingText));
 		if (s.hdrVetoUnsupportedLoggedGeneration != message->generation)
 		{
-			DebugLog::Log( // VPV-FALLBACK gui-hdr-veto: MFC dialog unsupported capture format diagnostic, no renderer FallbackStatus
-				"newlldv SDR veto: picture statistics unavailable for capture format %s; the veto cannot act",
-				CStringA(ToString(message->encoding)).GetString());
+			DebugLog::Log("newlldv SDR veto: picture statistics unavailable for capture format %s; the veto cannot act",
+				encodingText.c_str());
 			s.hdrVetoUnsupportedLoggedGeneration = message->generation;
 		}
 		return 0;
 	}
+	HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(false, encodingText));
+	// HI-3: the local cut law used in the armed episode is shown (raised by a fallback frame, released when disarmed).
+	const bool armedNow = s.hdrVetoGate.Armed(message->generation);
+	const bool cutLawShown = armedNow && (message->cutUsedFallback || HostFallbacks::Registry().Engaged("input.hdr_veto_cut_law"));
+	const char* const cutLawWhy = s.hdrVetoGate.LastFallbackReason();
+	HostFallbacks::Sync(FallbackCatalog::HdrVetoCutLaw(cutLawShown, s.hdrVetoGate.FallbackCutCount(), cutLawWhy ? cutLawWhy : ""));
 	const HdrPictureObservation& picture = message->observation;
 	if (picture.cut && DebugLog::IsEnhancedLoggingEnabled())
 	{

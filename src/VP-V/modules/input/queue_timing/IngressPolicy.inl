@@ -196,6 +196,8 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 
 	uint64_t frameSignature = 0;
 	bool repeat = false;
+	// CP-1: the signature is a sampled-row hash, so "repeat" means a near-exact repeat (a thin change between the sampled rows
+	// is not seen; on an expected-repeat slot of a lock that frame can be dropped).
 	if (hasMode)
 	{
 		frameSignature = Pulldown::Signature(

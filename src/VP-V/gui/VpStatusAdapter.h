@@ -22,6 +22,7 @@
 #include <VP-V/core/StatusText.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/ShortcutObserverStatus.h>
+#include <VP-V/gui/HostFallbacks.h>
 
 #include <atlstr.h>
 #include <functional>
@@ -46,10 +47,14 @@ namespace VpvGui
 	// crash state, Ctrl+Alt+D bundle) shows it. Without a note the snapshot is unchanged.
 	inline Snapshot WithHostFallbacks(Snapshot snapshot, const std::string& note)
 	{
-		if (note.empty())
+		const std::vector<FallbackStatus::Entry> held = HostFallbacks::Registry().Entries();   // HI-1: the GUI's own entries
+		if (note.empty() && held.empty())
 			return snapshot;
-		const std::string heading = snapshot.vp.fallbacks.known ? Narrow(snapshot.vp.fallbacks.text) : std::string();
-		snapshot.vp.fallbacks.Set(true, Wide(CString(ShortcutObserverStatus::WithEntry(heading, note).c_str())));
+		std::string heading = snapshot.vp.fallbacks.known ? Narrow(snapshot.vp.fallbacks.text) : std::string();
+		heading = ShortcutObserverStatus::WithEntry(heading, note);
+		for (const FallbackStatus::Entry& entry : held)
+			heading = FallbackStatus::AppendEntry(heading, entry);
+		snapshot.vp.fallbacks.Set(true, Wide(CString(heading.c_str())));
 		return snapshot;
 	}
 

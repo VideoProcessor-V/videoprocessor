@@ -298,6 +298,14 @@ namespace FallbackCatalog
 	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());
 
+	// ---- input.hdr_veto_unsupported: the SDR picture veto cannot act (HI-1) ----------------------
+	// `encoding` is the capture format the picture statistics are unavailable for; empty = it can act.
+	Decision HdrVetoUnsupported(bool unsupported, const std::string& encoding);
+
+	// ---- input.hdr_veto_cut_law: the armed veto used its local shot-cut law, not the shared verdict (HI-3) ----
+	// `engaged` = the fallback was used in the current armed episode; `count` / `why` as the capture gate counted them.
+	Decision HdrVetoCutLaw(bool engaged, unsigned long long count, const std::string& why);
+
 	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
 	std::vector<std::string> AllIds();
 }

@@ -144,6 +144,7 @@ if (tile < int(tiles) && g.y < ts) {
 			aheadStopping = true;
 		}
 		aheadWake.notify_all();
+		aheadDone.notify_all();
 		if (aheadThread.joinable()) aheadThread.join();
 		FlushHistory(true);
 	}
@@ -265,6 +266,86 @@ if (tile < int(tiles) && g.y < ts) {
 			}
 		}
 		return fallbackEv;
+	}
+
+	void Monitor::ClearAheadEventLocked()
+	{
+		ahead.eventSequence = 0;
+		ahead.ready = false;
+		aheadAwaitTarget = false;
+		aheadHaveJob = false;   // a queued, not yet taken job belongs to the dropped event; a job the worker has taken is its own
+		++aheadJobGeneration;   // a taken job's verdict is then never applied
+		aheadDone.notify_all();
+	}
+
+	void Monitor::ClearAheadEvent()
+	{
+		std::lock_guard<std::mutex> lock(aheadMutex);
+		ClearAheadEventLocked();
+	}
+
+	namespace
+	{
+		// The deterministic run's wait policy: an explicit bound when configured, else the present slack less the guard.
+		VpSkeleton::WaitPolicy MakeDeterministicPolicy(uint32_t configuredBoundUs, uint32_t slackUs, uint32_t guardUs)
+		{
+			VpSkeleton::WaitPolicy policy;
+			policy.deterministicRun = true;
+			if (configuredBoundUs > 0)
+			{
+				policy.explicitTestWait = true;
+				policy.testWaitUs = configuredBoundUs;
+			}
+			else
+			{
+				policy.explicitTestWait = false;
+				policy.presentSlackUs = slackUs;
+				policy.guardUs = guardUs;
+			}
+			return policy;
+		}
+	}
+
+	void Monitor::DropAheadEventMissed(uint64_t eventSequence)
+	{
+		{
+			std::lock_guard<std::mutex> lock(aheadMutex);
+			if (ahead.eventSequence == eventSequence) ClearAheadEventLocked();
+		}
+		aheadMissedCount.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	bool Monitor::WaitForAheadVerdict(uint64_t eventSequence)
+	{
+		// The bounded wait of the deterministic frame-bound run (the same bound / slack as WaitForReadyDeterministic), here for the
+		// look-ahead job of the event. Nothing in flight for it: no wait.
+		const VpSkeleton::WaitPolicy policy = MakeDeterministicPolicy(deterministicWaitBoundUs.load(std::memory_order_acquire),
+			deterministicSlackUs.load(std::memory_order_acquire), deterministicGuardUs.load(std::memory_order_acquire));
+		const auto start = std::chrono::steady_clock::now();
+		for (;;)
+		{
+			const long long elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+			const uint32_t waitedUs = elapsed > 0 ?
+				static_cast<uint32_t>((std::min)(elapsed, static_cast<long long>((std::numeric_limits<uint32_t>::max)()))) : 0u;
+			uint32_t waitMoreUs = 0;
+			const VpSkeleton::WaitDecision decision = VpSkeleton::DecideWait(
+				VpSkeleton::Variants::NonIdentical, true, VpSkeleton::SlotState::Writing, policy, waitedUs, &waitMoreUs);
+			std::unique_lock<std::mutex> lock(aheadMutex);
+			const bool current = ahead.eventSequence == eventSequence;
+			if (aheadStopping || !current || ahead.ready || (!aheadHaveJob && !aheadBusy)) return current && ahead.ready;
+			if (decision == VpSkeleton::WaitDecision::SealNow || decision == VpSkeleton::WaitDecision::BoundMissed) return false;
+			aheadDone.wait_for(lock, std::chrono::microseconds(waitMoreUs > 0 ? waitMoreUs : 1u),
+				[&] { return aheadStopping || ahead.eventSequence != eventSequence || ahead.ready; });
+		}
+	}
+
+	void Monitor::SetAheadWorkerHoldForTest(bool hold)
+	{
+		{
+			std::lock_guard<std::mutex> lock(aheadMutex);
+			aheadHoldForTest = hold;
+		}
+		aheadWake.notify_all();
 	}
 
 	Monitor::AheadState Monitor::Ahead() const
@@ -559,7 +640,12 @@ if (tile < int(tiles) && g.y < ts) {
 		bool analyse = false;
 		{
 			std::lock_guard<std::mutex> lock(aheadMutex);
-			if (!pending) { ahead.eventSequence = 0; aheadAwaitTarget = false; return; }
+			if (!pending)
+			{
+				if (ahead.eventSequence != 0 || aheadHaveJob) ClearAheadEventLocked();
+				aheadAwaitTarget = false;
+				return;
+			}
 			if (!haveU7 && fixes && CutFixes() && ahead.eventSequence != 0)
 			{
 				// A flash (back to the shape before within the flash window): no switch at it.
@@ -568,11 +654,13 @@ if (tile < int(tiles) && g.y < ts) {
 					std::lock_guard<std::mutex> judgeLock(frameJudgeMutex);
 					flash = frameJudge.Cancelled(ahead.eventSequence);
 				}
-				if (flash) { ahead.eventSequence = 0; ahead.ready = false; aheadAwaitTarget = false; }
+				if (flash) ClearAheadEventLocked();
 			}
 			if (ahead.eventSequence == 0 && (cut || blank))
 			{
 				ahead = AheadState{ sequence, 0, false, false, 1.0, ahead.verified, ahead.cancelled };
+				++aheadJobGeneration;   // a job still in flight for the previous event never lands on this one
+				aheadHaveJob = false;   // nor does a queued one
 				aheadAwaitTarget = blank;
 				analyse = !blank;
 			}
@@ -581,9 +669,11 @@ if (tile < int(tiles) && g.y < ts) {
 				aheadAwaitTarget = false;
 				analyse = true;
 			}
-			if (analyse && !aheadHaveJob)
+			if (analyse)
 			{
+				// SR-2: queue whenever there is something to analyse; a queued, not yet taken job is replaced (same or superseded event).
 				ahead.targetSequence = sequence;
+				++aheadJobGeneration;
 				aheadTileCount = tilesX * tilesY;
 				aheadTileSize = tileSize;
 				aheadCodeMaximum = static_cast<int>(codeMaximum);
@@ -608,7 +698,7 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			std::vector<float> tiles;
 			int count = 0, size = kTile, codeMaximum = static_cast<int>(Vpv::AnalysisDomain::kAxisMax);
-			uint64_t target = 0;
+			uint64_t takenGeneration = 0;
 			{
 				std::unique_lock<std::mutex> lock(aheadMutex);
 				aheadWake.wait(lock, [this] { return aheadStopping || aheadHaveJob; });
@@ -617,7 +707,11 @@ if (tile < int(tiles) && g.y < ts) {
 				count = aheadTileCount;
 				size = aheadTileSize;
 				codeMaximum = aheadCodeMaximum;
-				target = ahead.targetSequence;
+				takenGeneration = aheadJobGeneration;
+				aheadHaveJob = false;   // taken: a new job may be queued while this one is analysed
+				aheadBusy = true;
+				aheadWake.wait(lock, [this] { return aheadStopping || !aheadHoldForTest; });   // tests: hold after taking
+				if (aheadStopping) return;
 			}
 			std::vector<SourceResolution::Spectrum> spectra(static_cast<size_t>(count));
 			for (int i = 0; i < count; ++i)
@@ -634,13 +728,15 @@ if (tile < int(tiles) && g.y < ts) {
 			thresholds.codingFixes = codingFixes.load(std::memory_order_acquire);
 			const SourceResolution::FrameReading r = SourceResolution::ReadFrame(spectra, thresholds);
 			std::lock_guard<std::mutex> lock(aheadMutex);
-			aheadHaveJob = false;
-			if (ahead.targetSequence == target)
+			aheadBusy = false;
+			if (takenGeneration == aheadJobGeneration)
 			{
+				// Only the job of the current event lands: a Discontinuity, a reset, a clear or a newer event moved the generation on.
 				ahead.ready = true;
 				ahead.informative = r.informative();
 				ahead.ratio = r.ratio;
 			}
+			aheadDone.notify_all();
 		}
 	}
 
@@ -705,25 +801,29 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::Discontinuity(const char* cause)
 	{
-		const char* const text = cause ? cause : "discontinuity";
+		// SR-10: the caller's text is copied (it may be a stack buffer); only owned text crosses to the worker.
+		const std::string text = cause ? cause : "discontinuity";
 		{
 			std::lock_guard<std::mutex> aheadLock(aheadMutex);
-			ahead.eventSequence = 0;
-			ahead.ready = false;
-			aheadAwaitTarget = false;
-			aheadHaveJob = false;
+			ClearAheadEventLocked();
 		}
 		{
 			std::lock_guard<std::mutex> judgeLock(frameJudgeMutex);
 			frameJudge.Reset();
 			u7AheadHistory.clear();
 		}
-		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text);   // any thread: a leaf lock
-		discontinuityCause.store(text, std::memory_order_release);
-		// Frame-bound: a new era (results and jobs of the old one are dropped), taking effect at the
-		// render thread's next Frame / AutoFactor.
-		lastRenderCause.store(text, std::memory_order_release);
-		epoch.fetch_add(1, std::memory_order_acq_rel);
+		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text.c_str());   // any thread: a leaf lock
+		// A new era (results and jobs of the old one are dropped), taking effect at the render thread's next Frame / AutoFactor.
+		// SR-4: the epoch moves BEFORE the cause is published, so a worker that sees the cause also sees the new epoch.
+		const uint64_t newEpoch = epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+		discontinuityEpoch.store(newEpoch, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> causeLock(causeMutex);
+			pendingCauseText = text;
+			renderCauseText = text;
+			haveRenderCause = true;
+		}
+		discontinuityPending.store(true, std::memory_order_release);
 		autoReset.store(true, std::memory_order_release);
 		wake.notify_all();
 	}
@@ -785,6 +885,7 @@ if (tile < int(tiles) && g.y < ts) {
 		out.jobsDropped = jobsDropped.load(std::memory_order_relaxed);
 		out.submitSkipped = submitSkipped.load(std::memory_order_relaxed);
 		out.engagedReactive = engagedReactive.load(std::memory_order_relaxed);
+		out.aheadMissed = aheadMissedCount.load(std::memory_order_relaxed);
 		out.waitsMissed = waitsMissed.load(std::memory_order_relaxed);
 		out.lastWaitMissCause = lastWaitMissCause;
 		out.lastWaitMissFramesLate = lastWaitMissFramesLate;
@@ -1423,11 +1524,24 @@ if (tile < int(tiles) && g.y < ts) {
 			if (!signature.empty()) Discontinuity("source format change");
 			signature = sig;
 		}
-		if (notRead != notReadLogged)
+		// SR-12: judged here on the CPU from the luma size and the crop (the same placement law SubmitTiles uses), so it shows
+		// after FrameBegin without a GPU pass. A source with no luma plane has its own not-read reason.
+		pictureTooSmall = luma != nullptr && PlaceFor(source, frameBound.load(std::memory_order_acquire), nullptr, nullptr).empty();
+		// SR-11: frame-bound with a source clock that does not move (no source or capture rate) stops the
+		// analysis; shown, never silent. Two frames in a row without a step is the sign (one repeat can be a repeat).
+		if (frameBound.load(std::memory_order_acquire) && haveRateRaw && raw == lastRateRaw) ++rateStalled;
+		else rateStalled = 0;
+		haveRateRaw = true;
+		lastRateRaw = raw;
+		// SR-12: a picture too small for the tile grid has nothing to measure (no place for a tile).
+		std::string shown = notRead;
+		if (shown.empty() && rateStalled >= 2) shown = "no rate";
+		if (shown.empty() && pictureTooSmall) shown = "picture too small";
+		if (shown != notReadLogged)
 		{
-			notReadLogged = notRead;
+			notReadLogged = shown;
 			std::lock_guard<std::mutex> lock(mutex);
-			snapshot.notRead = notRead;
+			snapshot.notRead = shown;
 		}
 		if (luma && chainEnabled.load(std::memory_order_acquire))
 		{
@@ -1500,15 +1614,12 @@ if (tile < int(tiles) && g.y < ts) {
 		return lastSubmit != submittedBefore;   // the tile pass and its copy were issued (FrameQuiet flushes only then)
 	}
 
-	void Monitor::SubmitTiles(pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double raw, double seconds,
-		bool bound, const std::string& notRead)
+	std::vector<SourceResolution::TilePlace> Monitor::PlaceFor(const pl_frame& source, bool bound, int* baseTiles, int* tileSize) const
 	{
-		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
-		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
-		if (!notRead.empty() || seconds - lastSubmit < intervalSeconds) return;
-
 		// Tiles inside the active picture on the frame's 16-pixel grid (the
 		// coding measures need block boundaries where the encoder put them).
+		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
+		if (!luma) return std::vector<SourceResolution::TilePlace>();
 		const float cx0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));
 		const float cy0 = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1));
 		const float cx1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
@@ -1518,11 +1629,27 @@ if (tile < int(tiles) && g.y < ts) {
 		const float x0 = cx1 > cx0 ? cx0 : 0.0f, y0 = cy1 > cy0 ? cy0 : 0.0f;
 		// The base 4 x 2 grid first (unchanged, so frame signatures compare across a switch),
 		// then the dense rows while a lower reading is declared or gathered.
-		int baseTiles = 0;
-		const int tileSize = TileFor(h);
+		const int size = TileFor(h);
+		if (tileSize) *tileSize = size;
 		// Frame-bound: the dense grid as of the released analysis, not as the worker is now.
 		const bool dense = bound ? denseGridApplied.load(std::memory_order_acquire) : denseGrid.load(std::memory_order_acquire);
-		const std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(x0, y0, w, h, tileSize, dense, &baseTiles);
+		int base = 0;
+		std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(x0, y0, w, h, size, dense, &base);
+		if (baseTiles) *baseTiles = base;
+		return places;
+	}
+
+	void Monitor::SubmitTiles(pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double raw, double seconds,
+		bool bound, const std::string& notRead)
+	{
+		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
+		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
+		if (!notRead.empty() || seconds - lastSubmit < intervalSeconds) return;
+
+		int baseTiles = 0;
+		int tileSize = 0;
+		const std::vector<SourceResolution::TilePlace> places = PlaceFor(source, bound, &baseTiles, &tileSize);
+		pictureTooSmall = places.empty();   // the same judgement NoteSource made at FrameBegin
 		if (places.empty()) return;
 		float origins[2 * kMaxTiles] = {};
 		const int tiles = (std::min)(kMaxTiles, static_cast<int>(places.size()));
@@ -1679,13 +1806,19 @@ if (tile < int(tiles) && g.y < ts) {
 		for (;;)
 		{
 			Job current;
-			const char* cause = nullptr;
+			std::string cause;
+			bool haveCause = false;
 			bool have = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
-				wake.wait(lock, [this] { return stopping || (!workerPausedForTest && (haveJob || !jobQueue.empty() || discontinuityCause.load(std::memory_order_acquire))); });
+				wake.wait(lock, [this] { return stopping || (!workerPausedForTest && (haveJob || !jobQueue.empty() || discontinuityPending.load(std::memory_order_acquire))); });
 				if (stopping) return;
-				cause = discontinuityCause.exchange(nullptr, std::memory_order_acq_rel);
+				haveCause = discontinuityPending.exchange(false, std::memory_order_acq_rel);
+				if (haveCause)
+				{
+					std::lock_guard<std::mutex> causeLock(causeMutex);
+					cause = pendingCauseText;
+				}
 				if (!jobQueue.empty())
 				{
 					// Frame-bound FIFO.
@@ -1706,11 +1839,11 @@ if (tile < int(tiles) && g.y < ts) {
 			}
 			// Efficiency 2026-10-24: evidenceMutex (then mutex) serialises a reset with an analysis
 			// whose kernel fit runs with `mutex` released (tests analyse on their own thread).
-			if (cause)
+			if (haveCause)
 			{
 				std::lock_guard<std::mutex> evidenceGuard(evidenceMutex);
 				std::lock_guard<std::mutex> lock(mutex);
-				ResetEvidence(cause);
+				ResetEvidence(cause.c_str());
 			}
 			if (!have) continue;
 			// R3: a job queued before a FULL resync whose reset ran first (keys 0 when not driven).
@@ -1720,9 +1853,8 @@ if (tile < int(tiles) && g.y < ts) {
 				FinishSequence(current.sequence);
 				continue;
 			}
-			// Frame-bound: a copy taken before a Discontinuity() (its reset ran above) is not evidence
-			// of the new era.
-			if (frameBound.load(std::memory_order_acquire) && current.epoch != epoch.load(std::memory_order_acquire))
+			// SR-4: a copy taken before a Discontinuity() (its reset ran above) is not evidence of the new era, in every mode.
+			if (current.epoch != epoch.load(std::memory_order_acquire))
 			{
 				heldStale.fetch_add(1, std::memory_order_relaxed);
 				FinishSequence(current.sequence);
@@ -1773,6 +1905,7 @@ if (tile < int(tiles) && g.y < ts) {
 		snapshot.confidence = 0.0;
 		snapshot.discontinuities = tracker.Discontinuities();
 		snapshot.lastDiscontinuity = cause;
+		snapshot.evidenceEpoch = epoch.load(std::memory_order_acquire);   // SR-4: read after the cause was taken
 		Record(std::string("discontinuity,,,,,1,0,,,,,") + "1," + SourceHistory::Field(cause));
 	}
 
@@ -2524,10 +2657,7 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			{
 				std::lock_guard<std::mutex> aheadLock(aheadMutex);
-				ahead.eventSequence = 0;
-				ahead.ready = false;
-				aheadAwaitTarget = false;
-				aheadHaveJob = false;
+				ClearAheadEventLocked();
 			}
 			{
 				std::lock_guard<std::mutex> judgeLock(frameJudgeMutex);
@@ -2540,14 +2670,21 @@ if (tile < int(tiles) && g.y < ts) {
 			aheadLastPattern.clear();
 			aheadCutJudge = {};
 			autoNotBeforeCuts = 0;
+			lastDecisionSequence = 0;
 			cutsNotUsable = ~0ull;
 			clockSequence = 0;
 			panSequence = 0;
 			autoApplied = autoPending = 1.0;
+			axisApplied[0] = axisApplied[1] = axisPending[0] = axisPending[1] = 1.0;   // SR-4: the per-axis state too, at once
 			disengagePending = false;
+			// SR-4 (live mode): after a Discontinuity() the snapshot read above can still be the old era's until the worker's reset
+			// has run: nothing is wished until a snapshot from the new evidence era arrives.
+			if (!bound && resetFlagged) awaitEvidenceEpoch = discontinuityEpoch.load(std::memory_order_acquire);
+			awaitNoted = false;
 			nextFadeSeconds = 0.0;   // a discontinuity: the old picture is not faded from
 			if (before < 1.0) why = "native at once (" + (s.lastDiscontinuity.empty() ? std::string("discontinuity") : s.lastDiscontinuity) + ")";
 		}
+		uniformAwaitingEvidence = !bound && s.evidenceEpoch < awaitEvidenceEpoch;
 		double wanted = s.reading && s.declaredRatio < 1.0 && s.confidence >= minimumConfidence ? s.declaredRatio : 1.0;
 		// Source identity (doc 78 section 5, N1): with source_id_consensus On and a fresh record, WHAT is wanted is the CONSENSUS's
 		// value (chain + classical voters) IN PLACE OF the tracker's declared value: a latched uniform ratio below native is the
@@ -2584,6 +2721,12 @@ if (tile < int(tiles) && g.y < ts) {
 				gateH = gate.ratioH;
 				gateV = gate.ratioV;
 			}
+		}
+		if (uniformAwaitingEvidence)
+		{
+			wanted = 1.0;
+			if (!awaitNoted && why.empty()) why = "native (waiting for the new source's first reading)";
+			awaitNoted = true;
 		}
 		// SID r2 (owner 2026-11-11): only a TWO-AXIS CONVENTIONAL pair is re-based, the classical tracker's value (uniform: the same
 		// ratio on both axes) and the consensus's uniform wish (its two latched ratios) alike; anything else is held (shown by
@@ -2656,24 +2799,49 @@ if (tile < int(tiles) && g.y < ts) {
 		if (wanted < autoApplied - tolerance)
 		{
 			// Down: wait for the next cut so the picture never changes mid-shot.
+			bool armed = false;
+			if (std::fabs(wanted - autoPending) > tolerance)
+			{
+				// SR-1: a down move is pending only while this branch is taken on consecutive decisions, so this arms afresh.
+				autoPending = wanted;
+				autoPendingCuts = s.moments;
+				autoPendingFrames = s.frames;
+				autoPendingSince = now;
+				armed = true;
+				why = fixes ? "confirmed: waiting for a cut, a black, a fast pan or a low-detail moment (else a crossfade)" :
+					"waiting for the next cut or black";
+			}
 			AheadState a;
 			{
 				std::lock_guard<std::mutex> lock(aheadMutex);
 				a = ahead;
 			}
-			// Frame-bound too (refs/121 decision (i)): the look-ahead lands the engage on the next detected cut.
-			const bool aheadDue = renderSequence != 0 && a.eventSequence != 0 && a.ready && renderSequence >= a.eventSequence &&
-				std::fabs(wanted - autoPending) <= tolerance;
-			if (std::fabs(wanted - autoPending) > tolerance)
+			// SR-3: the look-ahead event is consumed only on the decision whose window (lastDecisionSequence, renderSequence] holds it.
+			// A seek back (the render sequence below the last decision) starts the window at the beginning; a repeated one has none.
+			const uint64_t windowLow = renderSequence < lastDecisionSequence ? 0 : lastDecisionSequence;
+			if (renderSequence != 0 && a.eventSequence != 0)
 			{
-				autoPending = wanted;
-				autoPendingCuts = s.moments;
-				autoPendingFrames = s.frames;
-				autoPendingSince = now;
-				why = fixes ? "confirmed: waiting for a cut, a black, a fast pan or a low-detail moment (else a crossfade)" :
-					"waiting for the next cut or black";
+				bool missed = a.eventSequence <= windowLow;   // found late: its frame has been decided already
+				if (!missed && a.eventSequence <= renderSequence && !a.ready)
+				{
+					if (bound && deterministicWait.load(std::memory_order_acquire))
+						WaitForAheadVerdict(a.eventSequence);
+					{
+						std::lock_guard<std::mutex> lock(aheadMutex);
+						a = ahead;
+					}
+					missed = a.eventSequence != 0 && !a.ready;
+				}
+				if (missed)
+				{
+					DropAheadEventMissed(a.eventSequence);
+					a.eventSequence = 0;
+				}
 			}
-			else if (aheadDue)
+			// Frame-bound too (refs/121 decision (i)): the look-ahead lands the engage on the next detected cut.
+			// Arming does not consume this check: the arm frame evaluates the look-ahead verdict with the new pending value.
+			const bool aheadDue = renderSequence != 0 && a.eventSequence != 0 && a.ready && renderSequence >= a.eventSequence;
+			if (aheadDue)
 			{
 				// The frame after the cut / black, read ahead of display: it decides.
 				const bool agrees = !a.informative || std::fabs(a.ratio - wanted) <= 0.02;
@@ -2694,6 +2862,10 @@ if (tile < int(tiles) && g.y < ts) {
 				}
 				ahead.eventSequence = 0;
 				ahead.ready = false;
+			}
+			else if (armed)
+			{
+				// The arm frame: the reactive triggers are not run on it.
 			}
 			else if (fixes)
 			{
@@ -2726,6 +2898,14 @@ if (tile < int(tiles) && g.y < ts) {
 				why = "engaged during a black or flat frame";
 			}
 		}
+		else
+		{
+			// SR-1: the down branch was not taken (the reading recovered, or an up-wait is running): nothing is pending any more, so a
+			// later down move re-arms with fresh cut / frame / time stamps instead of engaging on stale ones. A cancel's guard stays.
+			autoPending = autoApplied;
+			if (!disengagePending) ClearAheadEvent();
+		}
+		lastDecisionSequence = renderSequence;
 		autoAppliedShared.store(autoApplied, std::memory_order_release);
 		if (!why.empty())
 		{
@@ -2809,7 +2989,7 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		int heldKind = 0;
 		double heldH = 1.0, heldV = 1.0;
-		if (gate.fresh || (s.reading && s.axisConfidence >= minimumConfidence))
+		if (!uniformAwaitingEvidence && (gate.fresh || (s.reading && s.axisConfidence >= minimumConfidence)))
 		{
 			const int sizes[2] = { nativeWidth, nativeHeight };
 			double ratios[2] = { 1.0, 1.0 };
@@ -2932,6 +3112,12 @@ if (tile < int(tiles) && g.y < ts) {
 				axisApplied[1] = wanted[1];
 				axisWhy = s.moments != axisPendingCuts ? "per axis: engaged at a cut" : "per axis: engaged during a black or flat frame";
 			}
+		}
+		else
+		{
+			// SR-1: no down move is pending any more (the reading recovered): the next one re-arms with fresh stamps.
+			axisPending[0] = axisApplied[0];
+			axisPending[1] = axisApplied[1];
 		}
 		if (!axisWhy.empty())
 		{
@@ -3093,6 +3279,8 @@ if (tile < int(tiles) && g.y < ts) {
 		submitClock.Reset();
 		decideClock.Reset();
 		lastSubmit = -1e9;
+		haveRateRaw = false;
+		rateStalled = 0;
 		haveBoundWaitSeq = false;
 		lastBoundWaitSeq = 0;
 		denseGridApplied.store(false, std::memory_order_release);
@@ -3104,6 +3292,7 @@ if (tile < int(tiles) && g.y < ts) {
 		heldDropped.store(0, std::memory_order_relaxed);
 		submitSkipped.store(0, std::memory_order_relaxed);
 		engagedReactive.store(0, std::memory_order_relaxed);
+		aheadMissedCount.store(0, std::memory_order_relaxed);
 		waitsMissed.store(0, std::memory_order_relaxed);
 		waitMissLatePollCount.store(0, std::memory_order_relaxed);
 		waitMissDropOrBacklogCount.store(0, std::memory_order_relaxed);
@@ -3114,7 +3303,11 @@ if (tile < int(tiles) && g.y < ts) {
 		frameBound.store(on, std::memory_order_release);
 		// A fresh era on the render side (the clocks changed domain): no worker-side reset, so the
 		// analysis already under way is not disturbed; what is visible is reset at the next Frame / AutoFactor.
-		lastRenderCause.store("frame-bound mode changed", std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> causeLock(causeMutex);
+			renderCauseText = "frame-bound mode changed";
+			haveRenderCause = true;
+		}
 		epoch.fetch_add(1, std::memory_order_acq_rel);
 		autoReset.store(true, std::memory_order_release);
 	}
@@ -3125,9 +3318,11 @@ if (tile < int(tiles) && g.y < ts) {
 			std::lock_guard<std::mutex> evidenceGuard(evidenceMutex);
 			std::lock_guard<std::mutex> lock(mutex);
 			const std::string notRead = snapshot.notRead, error = snapshot.error;
+			const uint64_t evidenceEpoch = snapshot.evidenceEpoch;
 			snapshot = result;
 			snapshot.notRead = notRead;
 			snapshot.error = error;
+			snapshot.evidenceEpoch = evidenceEpoch;
 			if (!frameBound.load(std::memory_order_acquire)) return;
 			Job j;
 			j.sequence = sequence;
@@ -3343,22 +3538,10 @@ if (tile < int(tiles) && g.y < ts) {
 		if (ReadyFor(renderSequence))
 			return true;
 
-		const uint32_t configuredBoundUs = deterministicWaitBoundUs.load(std::memory_order_acquire);
-		VpSkeleton::WaitPolicy policy;
-		policy.deterministicRun = true;
-		if (configuredBoundUs > 0)
-		{
-			policy.explicitTestWait = true;
-			policy.testWaitUs = configuredBoundUs;
-		}
-		else
-		{
-			policy.explicitTestWait = false;
-			const bool useStoredSlack = (presentSlackUs == 0 && guardUs == 0);
-			policy.presentSlackUs = useStoredSlack ? deterministicSlackUs.load(std::memory_order_acquire) : presentSlackUs;
-			policy.guardUs = useStoredSlack ? deterministicGuardUs.load(std::memory_order_acquire) : guardUs;
-		}
-
+		const bool useStoredSlack = (presentSlackUs == 0 && guardUs == 0);
+		const VpSkeleton::WaitPolicy policy = MakeDeterministicPolicy(deterministicWaitBoundUs.load(std::memory_order_acquire),
+			useStoredSlack ? deterministicSlackUs.load(std::memory_order_acquire) : presentSlackUs,
+			useStoredSlack ? deterministicGuardUs.load(std::memory_order_acquire) : guardUs);
 		const auto start = std::chrono::steady_clock::now();
 		for (;;)
 		{
@@ -3437,8 +3620,8 @@ if (tile < int(tiles) && g.y < ts) {
 		visible.kernel = -1;
 		visible.kernelVotes = visible.kernelAgree = 0;
 		++visible.discontinuities;
-		const char* cause = lastRenderCause.load(std::memory_order_acquire);
-		visible.lastDiscontinuity = cause ? cause : "discontinuity";
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		visible.lastDiscontinuity = haveRenderCause ? renderCauseText : std::string("discontinuity");
 	}
 
 	double Monitor::BeginBoundFrame(uint64_t sourceSequence, double seconds)
@@ -3558,6 +3741,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (!s.historyNote.empty()) text += "; " + s.historyNote;
 		if (!s.chainNote.empty()) text += "; " + s.chainNote;
 		if (autoSelected && !s.conventionNote.empty()) text += "; " + s.conventionNote;   // AutoFactors refreshes it only under auto
+		if (s.aheadMissed != 0)
+			text += "; look-ahead verdict missed " + std::to_string(s.aheadMissed) + "x (not ready at its cut: no engage on it)";
 		if (!s.frameBound) return text;
 		char bound[200];
 		snprintf(bound, sizeof(bound), "; frame-bound D=%u: held %u, dropped %llu, stale %llu, jobs dropped %llu, copies skipped %llu, waits missed %llu, clock steps back %llu",

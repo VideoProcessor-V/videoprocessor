@@ -43,6 +43,10 @@ namespace VpLaneProducts
 		uint64_t PrivateBytes(VpSkeleton::Dims dims, bool laneForm) const override;
 		uint64_t ActualPrivateBytes(VpSkeleton::Dims dims) const override;
 		std::vector<FallbackCatalog::Decision> Fallbacks() const override;
+		// CE-1: false = a P11-only pass (u0..u5 unchanged), no P16 slot, nothing published; the pool is released at once.
+		void SetOptionalOutputDemand(bool wanted) override;
+		std::string StatusNote() const override;
+		bool P16Wanted() const { return m_p16Demand; }
 
 		// G4 / P-09: bind renderer host key so fused P16 outputs publish to CodingEvidence::GpuRegistry
 		// and canonical G8 sourceBits are read from SourcePlanes::Find(host, seq).
@@ -81,6 +85,7 @@ namespace VpLaneProducts
 		bool AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable, pl_tex& outBlock, pl_tex& outPeriod,
 			std::shared_ptr<void>& outKeepAlive);
 		void DrainRetiredPools(pl_gpu gpu);
+		void ReleaseP16(pl_gpu gpu);
 		void ClearRecordedSlots();
 
 		pl_tex m_dummy = nullptr;           // the bands stand-in when P10 has none (1 x 1, never read); owned by the texture store
@@ -93,6 +98,7 @@ namespace VpLaneProducts
 		uint64_t m_p16AllocBytes = 0;
 		std::vector<const void*> m_recordedS2;   // P11 re_s2 slot handles tracked in the bands-validity registry
 		std::string m_header, m_body;
+		bool m_p16Demand = true;   // CE-1: a consumer reads the fused P16 output (true until the dispatcher says otherwise)
 		std::string m_error;
 		std::string m_bandsWhy;
 		bool m_noBands = false;

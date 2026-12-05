@@ -115,6 +115,7 @@ namespace SourceResolutionMonitor
 		double evidenceSeconds = 0.0;
 		unsigned long long flashes = 0, coveredSteps = 0;
 		std::string lastDiscontinuity;
+		uint64_t evidenceEpoch = 0;    // SR-4: the monitor epoch when the evidence was last reset (a reset after a Discontinuity() reads the new one)
 		double analyseMs = 0.0;        // worker time for the last frame
 		int tiles = 0;                 // tiles in the last analysed frame (8 = base grid, 16 = dense)
 		std::string error;             // the last GPU-side failure (empty when none)
@@ -142,6 +143,7 @@ namespace SourceResolutionMonitor
 		unsigned long long waitMissTimeout = 0;
 		unsigned long long clockStepsBack = 0; // source seconds that went backwards (clamped)
 		unsigned long long submitSkipped = 0; // frame-bound: frames not copied because both readback slots were still in flight
+		unsigned long long aheadMissed = 0;     // SR-3: look-ahead events dropped without a verdict at their window (not ready, or found late)
 		unsigned long long engagedReactive = 0; // frame-bound: engages made by the reactive trigger because the look-ahead was unavailable or stale (visible fallback)
 		// O#5 M1-M4: shared U7 scene & P4 stats reads and visible fallback diagnostics.
 		unsigned long long u7SceneShared = 0, u7SceneFallback = 0;
@@ -249,8 +251,11 @@ namespace SourceResolutionMonitor
 		// `seconds`; the fade, the engage wait, the pan clock, the 5 s disengage and the failure
 		// pause run on it (a negative value is just a time; the steady clock is never read). Source
 		// time that steps backwards (a seek) is clamped, not subtracted: durations never underflow
-		// (counted). The look-ahead consumers (AheadWorker's verdict, the per-frame judge evidence)
-		// are not used: they depend on analysis of frames after s. A Discontinuity() takes effect at
+		// (counted). The look-ahead verdict (AheadWorker, refs/121 decision (i)) IS used, only inside its window: an event is consumed
+		// by the decision whose frames (the last decision's sequence, s] hold it. Under the deterministic wait the verdict is waited
+		// for with the same bounded policy; an event with no verdict at its window (not ready after the wait, or found late) is
+		// dropped, never engaged late, and counted (Snapshot::aheadMissed, Describe): that run is not Reproducible(). The
+		// per-frame judge evidence is not used: it depends on analysis of frames after s. A Discontinuity() takes effect at
 		// the render thread's next Frame / AutoFactor and must be called from that thread, in frame
 		// order. Call SetFrameBound at set-up (render thread); it starts a fresh era.
 		void SetFrameBound(bool on, uint32_t leadFramesD);
@@ -285,14 +290,16 @@ namespace SourceResolutionMonitor
 		// flight (GPU timing decides it: such a run is not reproducible). Counted, shown by Describe.
 		unsigned long long EngagedReactive() const { return engagedReactive.load(std::memory_order_relaxed); }
 		unsigned long long SubmitSkipped() const { return submitSkipped.load(std::memory_order_relaxed); }
+		unsigned long long AheadMissed() const { return aheadMissedCount.load(std::memory_order_relaxed); }
 		// Frame-bound: true while nothing timing-dependent has dropped or skipped an analysis in this
-		// era (no job-queue drop, no held-queue drop, no skipped copy, no missed bounded wait). The
+		// era (no job-queue drop, no held-queue drop, no skipped copy, no missed bounded wait, no look-ahead verdict missed). The
 		// counters restart with each SetFrameBound era. When
 		// false the decisions of this run are NOT reproducible; Describe says so (no silent loss).
 		bool Reproducible() const
 		{
 			return jobsDropped.load(std::memory_order_relaxed) == 0 && heldDropped.load(std::memory_order_relaxed) == 0 &&
-				submitSkipped.load(std::memory_order_relaxed) == 0 && waitsMissed.load(std::memory_order_relaxed) == 0;
+				submitSkipped.load(std::memory_order_relaxed) == 0 && waitsMissed.load(std::memory_order_relaxed) == 0 &&
+				aheadMissedCount.load(std::memory_order_relaxed) == 0;
 		}
 		// Tests: a copy of tiles handed to the REAL worker thread through the same bounded FIFO the
 		// readback collector uses (overflow drops the oldest, counted); the frame is in flight until
@@ -646,6 +653,8 @@ namespace SourceResolutionMonitor
 			unsigned long long verified = 0, cancelled = 0;
 		};
 		AheadState Ahead() const;
+		// Tests: the look-ahead worker, after TAKING a job, blocks until released (stopping still wakes it).
+		void SetAheadWorkerHoldForTest(bool hold);
 		// Tests: the look-ahead's state as its worker would leave it (an event frame found, analysed), and the newest frame it has read.
 		void SetAheadForTest(const AheadState& state, uint64_t lastSequence) {
 			std::lock_guard<std::mutex> lock(aheadMutex);
@@ -715,6 +724,9 @@ namespace SourceResolutionMonitor
 		void PrepareGpu(pl_gpu g);
 		void CollectFinished(double seconds, bool bound);
 		std::string NoteSource(const pl_frame& source, uint64_t sourceSequence, double raw);   // returns NotReadReason
+		// The one placement law of the tile grid for this source (crop, tile size, dense grid as of the released analysis):
+		// SubmitTiles places tiles with it, NoteSource judges "picture too small" with it (CPU only, from the luma size).
+		std::vector<SourceResolution::TilePlace> PlaceFor(const pl_frame& source, bool bound, int* baseTiles, int* tileSize) const;
 		void SubmitTiles(pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double raw, double seconds,
 			bool bound, const std::string& notRead);
 		struct FrameCarry { bool valid = false, bound = false; uint64_t sequence = 0; double raw = 0.0, seconds = 0.0; };
@@ -748,10 +760,14 @@ namespace SourceResolutionMonitor
 		std::atomic<bool> frameBound{ false };
 		std::atomic<uint32_t> frameLead{ 0 };
 		std::atomic<uint64_t> epoch{ 0 };
-		std::atomic<const char*> lastRenderCause{ nullptr };
+		std::atomic<uint64_t> discontinuityEpoch{ 0 };   // SR-4: the epoch the last Discontinuity() moved to (its worker reset is owed)
+		uint64_t awaitEvidenceEpoch = 0;                 // render thread (live mode): no wish until a snapshot with evidenceEpoch >= this
+		bool awaitNoted = false;                         // the wait's status text was given once for this reset
+		bool uniformAwaitingEvidence = false;            // AutoFactor's verdict for the call, read by AutoFactors
 		std::atomic<uint64_t> analysedThrough{ 0 };
 		std::atomic<uint64_t> releasedThrough{ 0 };   // the last release point (s - D) of ReleaseHeldFor; a result at or before it is late
 		std::atomic<unsigned long long> waitsMissed{ 0 }, heldDropped{ 0 }, heldStale{ 0 }, jobsDropped{ 0 }, clockStepsBack{ 0 }, submitSkipped{ 0 }, engagedReactive{ 0 };
+		std::atomic<unsigned long long> aheadMissedCount{ 0 };   // SR-3
 		std::atomic<unsigned long long> waitMissLatePollCount, waitMissDropOrBacklogCount, waitMissTimeoutCount;
 		WaitMissCause lastWaitMissCause = WaitMissCause::None;   // guarded by `mutex`
 		uint64_t lastWaitMissFramesLate = 0;                     // guarded by `mutex`
@@ -792,6 +808,10 @@ namespace SourceResolutionMonitor
 		double lastSubmit = -1e9;
 		std::string signature;
 		std::string notReadLogged;
+		bool pictureTooSmall = false;   // SR-12: the last tile pass found no room for a tile (render thread)
+		bool haveRateRaw = false;       // SR-11: the source clock of the previous frame (render thread)
+		double lastRateRaw = 0.0;
+		unsigned rateStalled = 0;       // frames in a row whose source time did not move
 
 		// Worker side.
 		std::thread worker;
@@ -804,7 +824,10 @@ namespace SourceResolutionMonitor
 		bool haveJob = false;
 		bool workerPausedForTest;   // guarded by `mutex` (initialized false in Monitor::Monitor)
 		Job job;
-		std::atomic<const char*> discontinuityCause{ nullptr };
+		std::atomic<bool> discontinuityPending{ false };   // SR-10: a Discontinuity() cause waits for the worker (text in pendingCauseText)
+		std::mutex causeMutex;                              // leaf lock: the owned cause texts below
+		std::string pendingCauseText, renderCauseText;
+		bool haveRenderCause = false;
 		std::atomic<uint64_t> streamKey{ 0 };                       // R3 (SetStreamKey)
 		std::atomic<unsigned long long> staleJobsDropped{ 0 };
 		mutable std::atomic<unsigned long long> qualityFallbackReads[8] = {};   // per SourceIdentity::QualityConsumer (U12 SharedQuality)
@@ -910,10 +933,19 @@ namespace SourceResolutionMonitor
 
 		// Look-ahead (render thread, plus its worker under aheadMutex).
 		void AheadWorker();
+		void ClearAheadEvent();         // SR-1: drop the look-ahead event (a down move is no longer pending); takes aheadMutex
+		void DropAheadEventMissed(uint64_t eventSequence);   // SR-3: an event without a verdict at its window: dropped and counted
+		bool WaitForAheadVerdict(uint64_t eventSequence);    // SR-3: the deterministic run's bounded wait for the event's look-ahead job
+		void ClearAheadEventLocked();   // the same with aheadMutex held; also drops a queued job and moves the job generation on
 		mutable std::mutex aheadMutex;
 		std::condition_variable aheadWake;
 		std::thread aheadThread;
-		bool aheadStopping = false, aheadHaveJob = false;
+		std::condition_variable aheadDone;   // notified when a job finished or the event was dropped (the bounded verdict wait)
+		bool aheadStopping = false;
+		bool aheadHaveJob = false;         // a job is queued and not yet taken by the worker (SR-2)
+		bool aheadBusy = false;            // the worker has taken a job and is analysing it
+		bool aheadHoldForTest = false;     // tests: the worker blocks after taking a job until released
+		uint64_t aheadJobGeneration = 0;   // moves on at every queue, new event, clear, Discontinuity and reset; a stale job never lands
 		std::vector<float> aheadTiles;   // the target frame's tiles, normalised
 		int aheadTileCount = 0;
 		int aheadTileSize = kTile;
@@ -937,6 +969,7 @@ namespace SourceResolutionMonitor
 		std::deque<U7AheadEntry> u7AheadHistory;   // guarded by `frameJudgeMutex` (MED-3: consecutive U7 verdicts for LookAheadEvidence)
 		mutable std::mutex frameJudgeMutex;
 		double blackLevelSeen = 64.0 / 1023.0;  // the source's black (Frame), for the look-ahead
+		uint64_t lastDecisionSequence = 0;   // render thread: the previous AutoFactor call's render sequence in this era (SR-3 window start)
 		bool aheadAwaitTarget = false;   // the event frame was black: analyse the next frame with picture
 		unsigned long long autoNotBeforeCuts = 0;   // after a cancel: the cut at the event is not used
 

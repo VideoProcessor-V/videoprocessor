@@ -148,6 +148,34 @@ namespace Vpv
 			return false;
 		}
 
+		bool SkeletonGpuDispatcher::GpuCodingEvidenceDemand(const VpSkeleton::Graph& graph, const VpSkeleton::TierPlan& plan)
+		{
+			const VpSkeleton::TierEntry* entry = plan.Find(VpSkeleton::kCodingEvidence);
+			if (entry == nullptr || entry->backend != VpSkeleton::Backend::GpuCompute)
+				return false;
+			for (const Node& n : graph.nodes)
+			{
+				if (n.id == VpSkeleton::kCodingEvidence)
+					continue;
+				for (size_t i = 0; i < size_t(n.inputCount) && i < n.inputs.size(); ++i)
+					if (n.inputs[i].product == VpSkeleton::kCodingEvidence)
+						return true;
+			}
+			return false;
+		}
+
+		std::vector<std::string> SkeletonGpuDispatcher::StatusNotes() const
+		{
+			std::vector<std::string> out;
+			for (const auto& k : m_kernels)
+			{
+				const std::string note = k->StatusNote();
+				if (!note.empty())
+					out.push_back(note);
+			}
+			return out;
+		}
+
 		bool SkeletonGpuDispatcher::Configure(const VpSkeleton::Graph& graph, const VpSkeleton::Registry& reg,
 			const VpSkeleton::TierPlan& plan, Dims dims, uint32_t settingsGen, bool oldJobsJoined,
 			const std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* carriedSlots,
@@ -155,6 +183,8 @@ namespace Vpv
 		{
 			if (!Valid())
 				return Fail("no GPU device for the analysis products");
+			if (VpLaneProducts::IProductKernel* p11 = KernelOf(VpSkeleton::kP11RegionBlockStats))
+				p11->SetOptionalOutputDemand(GpuCodingEvidenceDemand(graph, plan));
 			auto sameLayout = [](const VpSkeleton::ProductTexLayout& a, const VpSkeleton::ProductTexLayout& b) -> bool {
 				if (a.terms.size() != b.terms.size())
 					return false;

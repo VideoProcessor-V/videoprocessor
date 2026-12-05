@@ -95,6 +95,11 @@ namespace Vpv
 				VpSkeleton::Dims dims, uint32_t settingsGen = 0, bool oldJobsJoined = false,
 				const std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* carriedSlots = nullptr,
 				std::vector<std::pair<VpSkeleton::ProductId, uint64_t>>* uncarriedOut = nullptr);
+			// CE-1: the fused P16 pass has a consumer = the graph has a node that reads kCodingEvidence AND the tier plan grants it
+			// a GPU compute entry. Configure() hands it to the P11 kernel on every call (also when nothing else changed).
+			static bool GpuCodingEvidenceDemand(const VpSkeleton::Graph& graph, const VpSkeleton::TierPlan& plan);
+			// Plain status lines of the kernels (not fallbacks), e.g. "P16 GPU pass idle: no consumer".
+			std::vector<std::string> StatusNotes() const;
 			// Render thread, GPU-legal phase: destroy the texture sets queued by a size or graph change.
 			void FlushReleases();
 			// Everything now (GpuReleased / teardown).
