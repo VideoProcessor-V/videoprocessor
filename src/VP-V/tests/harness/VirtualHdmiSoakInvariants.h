@@ -2356,19 +2356,19 @@ namespace SoakInvariants
 		size_t minSamples;  // samples the phase's own statistic needs; fewer fails closed (TooFewSamples)
 	};
 
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase10aCycle{ "Phase 10a dither_need cycle", 1u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase10aPostFlipOriginal{ "Phase 10a post-flip Original", 1u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase10bDrift{ "Phase 10b latency drift", 3u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOn{ "Phase 11 InputQueueTiming ON", 1u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOff{ "Phase 11 InputQueueTiming OFF", 1u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase12aA1{ "Phase 12a A1", 3u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase12aA2{ "Phase 12a A2", 1u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase12bB1{ "Phase 12b B1", 10u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase12bB2{ "Phase 12b B2", 1u };
-	inline constexpr LatencyWindowSpec kLatencyWindowPhase13Canonical{ "Phase 13 B1 canonical", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase10aCycle{ "Phase 10a dither_need cycle", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase10aPostFlipOriginal{ "Phase 10a post-flip Original", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase10bDrift{ "Phase 10b latency drift", 3u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOn{ "Phase 11 InputQueueTiming ON", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase11QueueTimingOff{ "Phase 11 InputQueueTiming OFF", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase12aA1{ "Phase 12a A1", 3u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase12aA2{ "Phase 12a A2", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase12bB1{ "Phase 12b B1", 10u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase12bB2{ "Phase 12b B2", 1u };
+	constexpr LatencyWindowSpec kLatencyWindowPhase13Canonical{ "Phase 13 B1 canonical", 1u };
 
 	// Every soak latency window except the Phase 13 per-run B1 (which keeps its own ceiling via EvaluateLatencyGaugeSamples).
-	inline constexpr std::array<LatencyWindowSpec, 10> kSoakLatencyWindows{ {
+	constexpr std::array<LatencyWindowSpec, 10> kSoakLatencyWindows{ {
 		kLatencyWindowPhase10aCycle, kLatencyWindowPhase10aPostFlipOriginal, kLatencyWindowPhase10bDrift,
 		kLatencyWindowPhase11QueueTimingOn, kLatencyWindowPhase11QueueTimingOff, kLatencyWindowPhase12aA1,
 		kLatencyWindowPhase12aA2, kLatencyWindowPhase12bB1, kLatencyWindowPhase12bB2, kLatencyWindowPhase13Canonical } };
