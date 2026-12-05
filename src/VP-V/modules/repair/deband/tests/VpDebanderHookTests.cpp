@@ -302,16 +302,26 @@ namespace VideoProcessorTest
 						Assert::IsTrue(guarded.Apply(gpu, dispatch, frameOf(tex), on, outGuard), ExtendedRangeGpuProbe::ToWide(guarded.LastError()).c_str());
 						VpDebander::Params off = params;
 						off.grainGuard = false;
+						// DB-9 (P-REPAIR): "legacy" is SWITCHED - the guard on for a frame first, then off - so "off = the never-switched
+						// module byte for byte" compares two different histories (it compared two identical configurations before).
+						pl_frame outSwitchedOn{};
+						Assert::IsTrue(legacy.Apply(gpu, dispatch, frameOf(tex), on, outSwitchedOn), ExtendedRangeGpuProbe::ToWide(legacy.LastError()).c_str());
 						Assert::IsTrue(legacy.Apply(gpu, dispatch, frameOf(tex), off, outLegacy), ExtendedRangeGpuProbe::ToWide(legacy.LastError()).c_str());
 						const std::vector<uint16_t> rawNever = readback(outNever.planes[0].texture);
 						const std::vector<uint16_t> rawLegacy = readback(outLegacy.planes[0].texture);
-						const double rg = GrainModel::Rms(toCodes(readback(outGuard.planes[0].texture)) - ramp, margin) / source;
+						const std::vector<uint16_t> rawGuard = readback(outGuard.planes[0].texture);
+						const double rg = GrainModel::Rms(toCodes(rawGuard) - ramp, margin) / source;
 						const double rl = GrainModel::Rms(toCodes(rawLegacy) - ramp, margin) / source;
 						char text[160];
-						snprintf(text, sizeof(text), "%s grain %.1f codes, threshold %.0f: guard %.3f legacy %.3f", soft ? "soft" : "white", sigma8, threshold, rg, rl);
+						snprintf(text, sizeof(text), "%s grain %.1f codes, threshold %.0f: guard %.3f legacy %.3f", soft ? "soft" : "white", sigma8,
+							threshold, rg, rl);
 						Logger::WriteMessage(text);
 						const std::wstring wtext(text, text + strlen(text));
-						Assert::IsTrue(rawLegacy == rawNever, (L"off: the established debander byte for byte; " + wtext).c_str());
+						Assert::IsTrue(rawLegacy == rawNever, (L"off: the never-switched module byte for byte after a guarded frame; " + wtext).c_str());
+						// Control: the byte-for-byte comparison can fail - the guarded output differs from the off reference where the
+						// guard acts (0.5-code grain: the plain debander thins it, the guard keeps it).
+						if (sigma8 == 0.5)
+							Assert::IsFalse(rawGuard == rawNever, (L"control: guard on differs from the off reference; " + wtext).c_str());
 						Assert::IsTrue(rg > 0.95 && rg < 1.05, wtext.c_str());
 						if (sigma8 == 0.5) Assert::IsTrue(rl < 0.8, wtext.c_str());
 						pl_tex_destroy(gpu, &tex);
@@ -1324,9 +1334,18 @@ namespace VideoProcessorTest
 			const double cbGrainStrong = zoneRms(cbStrong, CW, 58, 86, 12, 52, 512.0f * kCodeUnit);
 			const double crGrainIn = zoneRms(crData, CW, 58, 86, 12, 52, 512.0f * kCodeUnit);
 			const double crGrainStrong = zoneRms(crStrong, CW, 58, 86, 12, 52, 512.0f * kCodeUnit);
-			Assert::IsTrue(yGrainStrong > 0.90 * yGrainIn, L"P10 grain guard preserves >90% of luma grain RMS");
-			Assert::IsTrue(cbGrainStrong > 0.88 * cbGrainIn, L"P10c grain guard preserves >88% of Cb grain RMS");
-			Assert::IsTrue(crGrainStrong > 0.88 * crGrainIn, L"P10c grain guard preserves >88% of Cr grain RMS");
+			// DB-9 (P-REPAIR): the bar is the private split's (VpDebanderKeepsGrainWithoutVectors: 0.95..1.05), not 0.90 / 0.88.
+			// Physics: the split passes the high band through exactly and debands only the P10 base, and Zone 1 is a flat pedestal
+			// (its base is flat), so the grain RMS may move only by the base's own residual grain (a 6 px Gaussian of sigma-3 grain:
+			// < 0.05 of its RMS); the upper bound catches added grain (the debander synthesises none).
+			char grainText[200];
+			snprintf(grainText, sizeof(grainText), "grain RMS kept: Y %.4f, Cb %.4f, Cr %.4f", yGrainStrong / yGrainIn,
+				cbGrainStrong / cbGrainIn, crGrainStrong / crGrainIn);
+			Logger::WriteMessage(grainText);
+			const std::wstring wGrain(grainText, grainText + strlen(grainText));
+			Assert::IsTrue(yGrainStrong > 0.95 * yGrainIn && yGrainStrong < 1.05 * yGrainIn, (L"P10 luma grain RMS in [0.95, 1.05]; " + wGrain).c_str());
+			Assert::IsTrue(cbGrainStrong > 0.95 * cbGrainIn && cbGrainStrong < 1.05 * cbGrainIn, (L"P10c Cb grain RMS in [0.95, 1.05]; " + wGrain).c_str());
+			Assert::IsTrue(crGrainStrong > 0.95 * crGrainIn && crGrainStrong < 1.05 * crGrainIn, (L"P10c Cr grain RMS in [0.95, 1.05]; " + wGrain).c_str());
 
 			// 1c. Extended-range BTB (< 0.0) and WTW (> 1.0) in Zone 3 stay strictly unclamped on luma and chroma!
 			float maxBtbY = -1e9f, minWtwY = 1e9f;
@@ -1338,6 +1357,33 @@ namespace VideoProcessorTest
 					minWtwY = (std::min)(minWtwY, yStrong[static_cast<size_t>(y) * W + x]);
 			Assert::IsTrue(maxBtbY < -0.10f, L"luma BTB (-0.15) stays strictly below 0.0 (unclamped)");
 			Assert::IsTrue(minWtwY > 1.12f, L"luma WTW (+1.18) stays strictly above 1.0 (unclamped)");
+			// DB-9 (P-REPAIR): a FLAT BTB / WTW patch has nothing to deband (avg == base == c), so it may not drift at all; the
+			// bar is 1 code (1/1023): the only physical drift is the P10 base's Gaussian tail from the other half (>= 20 px away,
+			// < 0.4 code). The old bars let -0.15 drift to -0.10 (51 codes).
+			auto flatDrift = [](const std::vector<float>& img, int w, int x0, int x1, int y0, int y1, float level) {
+				float worst = 0.0f;
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+						worst = (std::max)(worst, std::fabs(img[static_cast<size_t>(y) * w + x] - level));
+				return worst;
+			};
+			const float driftBtbY = flatDrift(yStrong, W, 308, 364, 12, 44, -0.15f);
+			const float driftWtwY = flatDrift(yStrong, W, 308, 364, 84, 116, 1.18f);
+			const float driftBtbCb = flatDrift(cbStrong, CW, 154, 182, 6, 22, -0.12f);
+			const float driftWtwCb = flatDrift(cbStrong, CW, 154, 182, 42, 58, 1.15f);
+			char driftText[200];
+			snprintf(driftText, sizeof(driftText), "flat drift (codes): Y BTB %.4f WTW %.4f, Cb BTB %.4f WTW %.4f", driftBtbY / kCodeUnit,
+				driftWtwY / kCodeUnit, driftBtbCb / kCodeUnit, driftWtwCb / kCodeUnit);
+			Logger::WriteMessage(driftText);
+			const std::wstring wDrift(driftText, driftText + strlen(driftText));
+			Assert::IsTrue(driftBtbY <= kCodeUnit && driftWtwY <= kCodeUnit, (L"luma flat BTB / WTW within 1 code; " + wDrift).c_str());
+			Assert::IsTrue(driftBtbCb <= kCodeUnit && driftWtwCb <= kCodeUnit, (L"Cb flat BTB / WTW within 1 code; " + wDrift).c_str());
+			// Negative control: the old bar admitted a 51-code drift; the new one rejects a drift of 2 codes on the same patch.
+			std::vector<float> drifted = yStrong;
+			for (int y = 12; y < 44; ++y)
+				for (int x = 308; x < 364; ++x)
+					drifted[static_cast<size_t>(y) * W + x] += 2.0f * kCodeUnit;
+			Assert::IsTrue(flatDrift(drifted, W, 308, 364, 12, 44, -0.15f) > kCodeUnit, L"control: a 2-code drift fails the bar");
 
 			float maxBtbCb = -1e9f, minWtwCb = 1e9f;
 			for (int y = 6; y < 22; ++y)
