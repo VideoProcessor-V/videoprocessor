@@ -19,6 +19,14 @@ namespace FallbackCatalog
 		return Engaged("source resolution held", note + "; the native size is rendered");
 	}
 
+	Decision SourceResolutionGpu(const std::string& error)
+	{
+		if (error.empty())
+			return Released("source resolution GPU");
+		return Engaged("source resolution GPU", "the source-resolution monitor's GPU step failed (" + error +
+			"); no new reading for about a minute, then it tries again");
+	}
+
 	Decision GeometryDetectUnknown(const std::string& unknownIds)
 	{
 		if (unknownIds.empty())
@@ -658,6 +666,14 @@ namespace FallbackCatalog
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
 	}
 
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot)
+	{
+		if (framesWithoutSlot == 0)
+			return Released("early upload pool full");
+		return Engaged("early upload pool full", std::to_string(framesWithoutSlot) +
+			" frame(s) found every early-upload slot busy and took the render upload");
+	}
+
 	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
 	{
 		return timeouts > 0 ? Engaged("early upload reader detach",
@@ -1178,6 +1194,7 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload pool full",
 			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
@@ -1248,6 +1265,7 @@ namespace FallbackCatalog
 			"skeleton_vram_users",
 			"source geometry detect",
 			"source range override",
+			"source resolution GPU",
 			"source resolution held",
 			"source resolution look-ahead",
 			"source_stats_walk",

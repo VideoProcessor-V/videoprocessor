@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Optical flow ahead of display (docs/VP-nvof-ahead.md; owner 2026-10-16: "start

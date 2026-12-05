@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Captured-repeat render reuse: the hook contract (WP-24, DRAFT; revised 2026-10-25 after audit M6).
