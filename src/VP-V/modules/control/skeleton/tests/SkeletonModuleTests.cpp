@@ -39,6 +39,7 @@
 #include <VP-V/modules/motion/estimation/MotionAheadWalk.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 
 #include <algorithm>
 #include <atomic>
@@ -584,6 +585,94 @@ namespace SkeletonModuleTestsNs
 			present(0, RE::AfterPresentKind::NoExtras, false);   // no sequence: ignored
 			Assert::AreEqual<size_t>(2, ranKeys.size());
 			spare->Slot().Unregister(&work);
+		}
+
+		// CFA-3A R8-M3 (wiring of the production call site): the lane-on skeleton's R12 AfterPresent ends the post-present slot
+		// (SourcePlanes::EndSlot after the spare slot fired), so the P13 plane set kept for the slot of the frame is dropped there.
+		// Fails on the pre-R8-M3 code (no EndSlot call in SkeletonModule::OnAfterPresent): SlotScopedCount stays 1 after it.
+		// Negative control: the lane-off skeleton returns early (no slot), the kept set survives (count 1) and only the next Begin
+		// of the P13 observer drops it.
+		TEST_METHOD(AfterPresentSeamEndsTheP13SlotKeptSet)
+		{
+			pl_tex_t luma{};
+			luma.params.w = 64;
+			luma.params.h = 36;
+			// Begin, Entrance and AfterRender of `seq` through the P13 owner's hub observer: the frame's plane set is kept for its slot.
+			const auto keepForSlot = [&luma](Vpv::Capture::SourcePlanesModule& planes, const void* host, int64_t seq) {
+				RE::FrameContext b;
+				b.host = host;
+				b.seq = seq;
+				b.phase = RE::FramePhase::Begin;
+				planes.OnFrame(b);
+				pl_frame image{};
+				image.num_planes = 1;
+				image.planes[0].texture = &luma;
+				image.planes[0].components = 1;
+				image.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				image.repr.bits.color_depth = 10;
+				image.repr.bits.sample_depth = 16;
+				RE::FrameContext e;
+				e.host = host;
+				e.seq = seq;
+				e.generation = 1;
+				e.phase = RE::FramePhase::Entrance;
+				e.image = &image;
+				planes.OnFrame(e);
+				RE::DrawJob job;
+				job.rendered = true;
+				RE::FrameContext a;
+				a.host = host;
+				a.seq = seq;
+				a.generation = 1;
+				a.phase = RE::FramePhase::AfterRender;
+				a.phaseData = &job;
+				planes.OnFrame(a);
+			};
+			const auto afterPresent = [](SkeletonModule& sk, const void* host, int64_t seq) {
+				RE::FrameContext c;
+				c.host = host;
+				c.seq = seq;
+				c.generation = 1;
+				c.phase = RE::FramePhase::AfterPresent;
+				RE::PresentContext pc;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				c.phaseData = &pc;
+				sk.OnAfterPresent(c, pc);
+			};
+
+			// Negative control: lane off -> OnAfterPresent returns early, the kept set lives until the next Begin.
+			Rig off(Lane("off"));
+			off.Life(RE::Lifecycle::GpuCreated);
+			off.Life(RE::Lifecycle::SettingsApplied);
+			Vpv::Capture::SourcePlanesModule offPlanes;
+			keepForSlot(offPlanes, off.Host(), 7);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 1u, L"precondition: frame 7 kept for its slot");
+			afterPresent(off.sk, off.Host(), 7);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 1u, L"lane off: no slot, the kept set survives");
+			RE::FrameContext next;
+			next.host = off.Host();
+			next.seq = 8;
+			next.phase = RE::FramePhase::Begin;
+			offPlanes.OnFrame(next);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 0u, L"lane off: the next Begin drops it");
+			Vpv::Capture::SourcePlanes::Forget(off.Host());
+
+			// Lane on: the skeleton's AfterPresent fires the spare slot and ends it -> the kept set is dropped there.
+			Rig rig(Lane("on"));
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			Assert::IsTrue(rig.sk.Active(rig.Host()), L"lane on");
+			Assert::IsNotNull(rig.sk.SpareOf(rig.Host()), L"lane on: the renderer has a spare slot");
+			Vpv::Capture::SourcePlanesModule planes;
+			keepForSlot(planes, rig.Host(), 7);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(rig.Host()) == 1u, L"precondition: frame 7 kept for its slot");
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::FindSlotKept(rig.Host(), 7, 1) != nullptr, L"precondition: found before the slot");
+			afterPresent(rig.sk, rig.Host(), 7);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(rig.Host()) == 0u, L"lane on: the slot's end dropped the kept set");
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::FindSlotKept(rig.Host(), 7, 1) == nullptr, L"lane on: not found after the slot");
+			Vpv::Capture::SourcePlanes::Forget(rig.Host());
 		}
 
 		TEST_METHOD(AnInvalidKeyIsShownEvenWhileOff)
