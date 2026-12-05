@@ -12,10 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 450 |
+| Documented rows | 451 |
 | VP-V keys in code (outside Bill's schema lists) | 446 |
-| of which documented | 444 |
-| of which undocumented (appendix A) | 2 |
+| of which documented | 445 |
+| of which undocumented (appendix A) | 1 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -68,7 +68,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Output | `output.dither` | built | [README](../../src/VP-V/modules/output/dither/README.md) | 7 | 6 | 5/6 |
 | Output | `output.presentation` | built | [README](../../src/VP-V/modules/output/presentation/README.md) | 5 | 5 | 5/5 |
 | Control | `control.net_runtime` | placeholder | [README](../../src/VP-V/modules/control/net_runtime/README.md) | 0 | 1 | 0/1 |
-| Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 9 | 5 | 1/5 |
+| Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 10 | 5 | 1/5 |
 | Control | `control.config` | partial | [README](../../src/VP-V/modules/control/config/README.md) | 12 | 0 | 0/0 |
 | Control | `control.skeleton` | draft | [README](../../src/VP-V/modules/control/skeleton/README.md) | 15 | 8 | 8/8 |
 | Control | `control.renderer` | draft | [README](../../src/VP-V/modules/control/renderer/README.md) | 0 | 0 | 0/0 |
@@ -563,6 +563,7 @@ Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `contro
 | `retirement_b` | `control.config` | [vpv] (global; also read from the profile) | enum | approve, keep | unset (not decided) |  | VP-V > Proposed retirement tab, group B decision | n/a (VP-only): unchanged by the Original pathway | The owner's Approve / Keep decision for retirement group B, recorded by the VP-V page's Proposed retirement tab. UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it | same on all (not tiered) |
 | `retirement_c` | `control.config` | [vpv] (global; also read from the profile) | enum | approve, keep | unset (not decided) |  | VP-V > Proposed retirement tab, group C decision | n/a (VP-only): unchanged by the Original pathway | The owner's Approve / Keep decision for retirement group C, recorded by the VP-V page's Proposed retirement tab. UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it | same on all (not tiered) |
 | `retirement_d` | `control.config` | [vpv] (global; also read from the profile) | enum | approve, keep | unset (not decided) |  | VP-V > Proposed retirement tab, group D decision | n/a (VP-only): unchanged by the Original pathway | The owner's Approve / Keep decision for retirement group D, recorded by the VP-V page's Proposed retirement tab. UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it | same on all (not tiered) |
+| `rpc_sidecar_allow_lan` | `control.diagnostics` | [vpv] | bool | true, false | false |  | VP-V > Developer > RPC sidecar access | n/a (VP-only; Bill's configuration RPC is not affected) | Off: the VP-V RPC sidecar (projector test, calibration) listens on this PC only (loopback). On: private-network peers may connect; refused peers are counted and logged once per address. Read when VideoProcessor starts (applies at next start). | not tiered |
 | `shortcuts.foreground_only` | `control.config` | [shortcuts] | bool | true, false | false |  | Upstream key (Shortcuts > Foreground only) | unchanged by Original (upstream key) | Read by `ShortcutDefaults.h` to gate VP-V background shortcut observer activation when foreground-only shortcuts are configured. | not tiered |
 | `shortcuts.global_actions` | `control.config` | [shortcuts] | string | comma-separated [shortcuts] action names (an unknown name is refused) | `state_report` (key absent; an explicit empty value = none) |  | Config > VP-V page > Keyboard > Global actions | n/a (VP-only) | Actions that act while another application has focus even with global_hotkeys off, e.g. config_editor, toggle_noui. Default state_report (VP-V pathways; none in the Original pathway; a switch of the pathway changes the default at the next start, not at once; VP-V code applies it with its own background hook, and an explicit value applies within a second): Ctrl+Alt+D (report a problem) works from any application unless foreground_only is on; while that hook is not running, "global shortcuts" shows under Fallbacks engaged (Config status; Ctrl+I and Ctrl+Alt+D bundle while a renderer runs) with a one-time notice; global_hotkeys stays false. | not tiered |
 | `shortcuts.global_hotkeys` | `control.config` | [shortcuts] | bool | true, false | false |  | Config > VP-V page > Keyboard > Every shortcut works while another application has focus | n/a (VP-only) | off: shortcuts act only while VP has focus, except the actions in global_actions; on: every shortcut also acts while another application has focus. | not tiered |
@@ -622,7 +623,6 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
 | `motion_estimate_ahead_spare` | unassigned | auto |  | VpvSchemaKeys.h |
-| `rpc_sidecar_allow_lan` | unassigned |  |  | VpvGuiHost.cpp, VpvSchemaKeys.h |
 
 ## Appendix B: documented keys with no entry in code
 
