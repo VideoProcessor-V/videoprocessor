@@ -2190,6 +2190,64 @@ namespace
 		require(readText(vpvPathFor(cleanPath)) == clean && filesMatching(cleanDir, QStringLiteral("*.bak")).isEmpty(),
 			"D11 negative control: a file at the defaults was rewritten or backed up");
 	}
+
+	void testRetiredAmbientAdaptOnMigratesOnLoad()
+	{
+		// CF-C AMBIENT (owner 2026-11-12 + 2026-12-05 10:18; p3-audit\cf-c-spec.md "Job AMBIENT"): ambient_adapt is retired. A
+		// saved ambient_adapt = on is rewritten on load like the D11 choices (RetiredChoice on -> off), with a backup and ONE
+		// visible notice naming the profile and the key; no control offers ambient_adapt or ambient_adapt_strength any more.
+		// Negative control: a saved ambient_adapt = off raises no notice. Fails on base: the key is a live toggle (a control
+		// exists, nothing is migrated, no notice).
+		const auto noticeLabels = [](QDialog& dlg)
+		{
+			int count = 0;
+			for (QLabel* label : dlg.findChildren<QLabel*>())
+			{
+				const QString text = label->text();
+				if (label->objectName().startsWith(QStringLiteral("vpv.")) && text.contains(QStringLiteral("ambient_adapt")) &&
+					text.contains(QStringLiteral("Cinema")))
+					++count;
+			}
+			return count;
+		};
+		QTemporaryDir dir;
+		const QByteArray legacy = "[vprenderer.Cinema]\nambient_adapt: on\n";
+		const QString path = writePair(dir, "[general]\nrenderer: VP Renderer\n[vprenderer.Cinema]\nquality: high\n", legacy);
+		const QString vpv = vpvPathFor(path);
+		{
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			require(vpvApply(dlg)->isEnabled(), "CF-C AMBIENT: a saved ambient_adapt = on does not show as a pending load migration");
+			require(noticeLabels(dlg) == 1, "CF-C AMBIENT: no single visible notice names [vprenderer.Cinema] ambient_adapt");
+			for (const QString& name : { Vpv::ObjectName("colour.ambient_adapt"), QStringLiteral("config.vprenderer.ambient_adapt"),
+					QStringLiteral("config.vprenderer.ambient_adapt_strength") })
+				require(dlg.findChild<QWidget*>(name) == nullptr, ("CF-C AMBIENT: a retired control is still offered: " + S(name)).c_str());
+			saveVpv(dlg);
+		}
+		const QByteArray saved = readText(vpv);
+		require(!saved.contains("ambient_adapt: on"), ("CF-C AMBIENT: ambient_adapt = on was not migrated: " + saved).constData());
+		const std::string value = configValue(vpv, "vprenderer.cinema", "ambient_adapt");
+		require(value == "off" || value == "(unset)", ("CF-C AMBIENT: not migrated to off: " + value).c_str());
+		ConfigFile config;
+		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "vpv.cfg reloads");
+		std::string error;
+		require(Vpv::SidecarConfig::ValidateVpvConfig(config, error), ("CF-C AMBIENT: the migrated vpv.cfg is invalid: " + error).c_str());
+		const QStringList backups = filesMatching(dir, QStringLiteral("vpv.cfg.before-config-migration.*.bak"));
+		require(backups.size() == 1 && readText(dir.filePath(backups.front())) == legacy, "CF-C AMBIENT: the migration kept no exact backup");
+		{
+			ConfigEditorWindow reopened(path, 0, true);
+			QDialog& dlg = openVpv(reopened);
+			require(noticeLabels(dlg) == 0, "CF-C AMBIENT: the notice came back after the save");
+		}
+		QTemporaryDir offDir;
+		const QString offPath = writePair(offDir, "[general]\nrenderer: VP Renderer\n[vprenderer.Cinema]\nquality: high\n",
+			"[vprenderer.Cinema]\nambient_adapt: off\n");
+		{
+			ConfigEditorWindow window(offPath, 0, true);
+			QDialog& dlg = openVpv(window);
+			require(noticeLabels(dlg) == 0, "CF-C AMBIENT negative control: a saved ambient_adapt = off raised a notice");
+		}
+	}
 }
 
 int RunVpvRestoredConfigTestsA(
@@ -2260,5 +2318,6 @@ int RunVpvRestoredConfigTests(
 	failures += run("P-CONFIG H3: upscale_sharp_antiring round trip through its one control", testSharpAntiringRoundTripsThroughItsOneControl);
 	failures += run("P-CONFIG D11: retired dither_vectors own and interpolation_grain blend migrate on load",
 		testRetiredDitherAndGrainValuesMigrateOnLoad);
+	failures += run("CF-C AMBIENT: a saved ambient_adapt = on migrates on load with one notice", testRetiredAmbientAdaptOnMigratesOnLoad);
 	return failures;
 }
