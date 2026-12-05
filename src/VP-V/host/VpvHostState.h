@@ -22,6 +22,7 @@
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/core/SlotSwitchSettings.h>
 #include <VP-V/core/StatusText.h>
+#include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostState.h>
 #include <VP-V/core/lib/BlackIntent.h>
 #include <VP-V/core/lib/ContentIntentObserver.h>
@@ -1534,6 +1535,19 @@ namespace VpvHostStore
 		}
 		// Destroy outside StoreMutex so destructors/callbacks cannot deadlock on StoreMutex.
 		doomed.reset();
+		// The hub keys its host entry, Original-pathway fact, fix switches and current frame by this address: forget them
+		// here so every DestroyImpl-only branch (not just GpuReleased) leaves nothing behind. Idempotent. A host the hub still
+		// holds as gpuLive was freed without GpuReleased: said once per destroy, never silent.
+		try
+		{
+			auto& hub = Vpv::Hub::ExtensionHub::Instance();
+			if (hub.HasHost(billImpl))
+				DebugLog::Log("VP-V host %p destroyed without GpuReleased", billImpl);
+			hub.ForgetHost(billImpl);
+		}
+		catch (...)
+		{
+		}
 	}
 
 	inline VpvHostAccess::RendererState& RendererOf(LibplaceboVideoRenderer& billRenderer)
@@ -1552,6 +1566,13 @@ namespace VpvHostStore
 		std::lock_guard<std::mutex> lock(StoreMutex());
 		const auto it = RendererMap().find(billRenderer);
 		return it != RendererMap().end() ? it->second.get() : nullptr;
+	}
+
+	// True while a VP-V RendererState exists for this renderer address. Only Vpv::Renderer creates one (its constructor); a plain
+	// LibplaceboVideoRenderer never gets one (every host hook reads the pathway first and a renderer without state is Original).
+	inline bool HasRendererState(const LibplaceboVideoRenderer* billRenderer)
+	{
+		return FindRenderer(billRenderer) != nullptr;
 	}
 
 	inline void DestroyRenderer(const LibplaceboVideoRenderer* billRenderer) noexcept

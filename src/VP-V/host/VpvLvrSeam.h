@@ -581,6 +581,8 @@ struct VpvHostAccess
 	static bool RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept;
 	static bool ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept;
 	static void UnregisterSceneTestHost(const void* h) noexcept;
+	// CORE-9 test seam: true while a VP-V RendererState exists for `r` (a plain renderer must never have one).
+	static bool HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept;
 	// Test seam: the extension host key (the ImplState) of a registered scene test host, with its frame-analysis store owner registered
 	// the way settings-apply does (configured off). nullptr when `h` is not registered.
 	static const void* PrepareSceneLiveHost(const void* h) noexcept;

@@ -1501,11 +1501,15 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	VpvHostStore::DestroyImpl(h);
 }
 
+// VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
 void VpvHostAccess::OnQueueFlush(
 	LibplaceboVideoRenderer& r,
 	uint64_t generation,
 	const char* /*reason*/)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_frameMeta.clear();
 	rs.m_fileSlotGate.Notify();
@@ -1592,6 +1596,11 @@ const void* VpvHostAccess::PrepareSceneLiveHost(const void* h) noexcept
 	return s;
 }
 
+bool VpvHostAccess::HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept
+{
+	return VpvHostStore::HasRendererState(&r);
+}
+
 void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
 {
 	VpvHostStore::DestroyImpl(h);
@@ -1639,10 +1648,14 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 		s->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
 }
 
+// VPV-GATED
 void VpvHostAccess::OnStateAccepted(
 	LibplaceboVideoRenderer& r,
 	bool materialSourceTransition)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	ImplState* s = rs.FindImpl();
 	if (!s)
@@ -3957,8 +3970,12 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 	}
 }
 
+// VPV-GATED
 void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	if (ImplState* s = rs.FindImpl())
 	{
@@ -3969,8 +3986,12 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
 
+// VPV-GATED
 void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	if (ImplState* s = rs.FindImpl())
 	{
@@ -4016,7 +4037,11 @@ bool VpvHostAccess::GetActivityToastSnapshot(
 bool VpvHostAccess::IsRendererOriginalPathway(const LibplaceboVideoRenderer& r) noexcept
 {
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
-	if (rs && rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+	// CORE-9: only Vpv::Renderer owns a RendererState (created eagerly in its constructor). A plain LibplaceboVideoRenderer has
+	// none and runs Bill's Original pathway, so every gated hook returns before it could create one by address.
+	if (!rs)
+		return true;
+	if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return true;
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
 	return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();

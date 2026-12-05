@@ -14,6 +14,8 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <exception>
+#include <string>
 #include <vector>
 
 class QCheckBox;
@@ -116,6 +118,8 @@ namespace ConfigPageHost
 	{
 	public:
 		virtual ~IConfigPageProvider() = default;
+		// Names this provider in a failure shown to the user (every VP-V provider overrides it).
+		virtual const char* ProviderName() const { return "unnamed VP-V config provider"; }
 		virtual void AppendPages(ConfigFormApi& api, std::vector<ConfigPage>& pages) { (void)api; (void)pages; }
 		// An either/or hook for a field Bill's editor binds (e.g. a choice set that depends on a VP-V
 		// switch): called for each bound field on every profile load/refresh, before the editor sets the widget's value, with its section prefix, key and widget (so use it to change the widget's choices, not its value).
@@ -138,50 +142,116 @@ namespace ConfigPageHost
 		}
 	}
 
+	namespace Detail
+	{
+		// Provider failures since the last TakeProviderFailures (UI thread only, like the registry).
+		inline std::vector<std::string>& Failures()
+		{
+			static std::vector<std::string> failures;
+			return failures;
+		}
+
+		// "<Step>: <ProviderName>: <what>" is recorded and, when the editor offers a kit, shown as its warning status:
+		// a provider that fails is never silent. Never throws.
+		inline void RecordFailure(const char* step, const IConfigPageProvider* provider, ConfigFormApi& api, const char* what) noexcept
+		{
+			try
+			{
+				std::string text = step;
+				text += ": ";
+				text += provider ? provider->ProviderName() : "unnamed VP-V config provider";
+				text += ": ";
+				text += (what && *what) ? what : "unknown exception";
+				Failures().push_back(text);
+				EditorKit* kit = api.editorKit();
+				if (kit)
+					kit->setWarningStatus(QString::fromUtf8(text.c_str()));
+			}
+			catch (...)
+			{
+			}
+		}
+
+		// Runs `call` for each provider; one that throws is recorded and the next still runs.
+		template <class Call>
+		void FanOut(const char* step, ConfigFormApi& api, Call&& call) noexcept
+		{
+			try
+			{
+				for (IConfigPageProvider* p : Registry())
+				{
+					try
+					{
+						call(*p);
+					}
+					catch (const std::exception& e)
+					{
+						RecordFailure(step, p, api, e.what());
+					}
+					catch (...)
+					{
+						RecordFailure(step, p, api, nullptr);
+					}
+				}
+			}
+			catch (...)
+			{
+			}
+		}
+	}
+
+	// Returns and clears the provider failures recorded so far ("<Step>: <ProviderName>: <what>").
+	inline std::vector<std::string> TakeProviderFailures()
+	{
+		std::vector<std::string> out;
+		out.swap(Detail::Failures());
+		return out;
+	}
+
 	// Start-up only. A null pointer is ignored.
 	inline void Register(IConfigPageProvider* provider) noexcept
 	{
-		try { if (provider) Detail::Registry().push_back(provider); }
-		catch (...) {}
+		try
+		{
+			if (provider)
+				Detail::Registry().push_back(provider);
+		}
+		catch (...)
+		{
+		}
 	}
 
 	inline void AppendPages(ConfigFormApi& api, std::vector<ConfigPage>& pages) noexcept
 	{
-		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->AppendPages(api, pages); } catch (...) {} } }
-		catch (...) {}
+		Detail::FanOut("AppendPages", api, [&](IConfigPageProvider& p) { p.AppendPages(api, pages); });
 	}
 
 	inline void OnBillField(const QString& sectionPrefix, const QString& key, QWidget* widget, ConfigFormApi& api) noexcept
 	{
-		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->OnBillField(sectionPrefix, key, widget, api); } catch (...) {} } }
-		catch (...) {}
+		Detail::FanOut("OnBillField", api, [&](IConfigPageProvider& p) { p.OnBillField(sectionPrefix, key, widget, api); });
 	}
 
 	// All providers run; true when any changed the document.
 	inline bool MigrateOnLoad(ConfigFormApi& api) noexcept
 	{
 		bool changed = false;
-		try { for (IConfigPageProvider* p : Detail::Registry()) { try { changed = p->MigrateOnLoad(api) || changed; } catch (...) {} } }
-		catch (...) {}
+		Detail::FanOut("MigrateOnLoad", api, [&](IConfigPageProvider& p) { changed = p.MigrateOnLoad(api) || changed; });
 		return changed;
 	}
 
 	inline void BeforeSave(ConfigFormApi& api) noexcept
 	{
-		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->BeforeSave(api); } catch (...) {} } }
-		catch (...) {}
+		Detail::FanOut("BeforeSave", api, [&](IConfigPageProvider& p) { p.BeforeSave(api); });
 	}
 
 	inline void AfterApply(ConfigFormApi& api) noexcept
 	{
-		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->AfterApply(api); } catch (...) {} } }
-		catch (...) {}
+		Detail::FanOut("AfterApply", api, [&](IConfigPageProvider& p) { p.AfterApply(api); });
 	}
 
 	inline void OnEditorClosing(ConfigFormApi& api) noexcept
 	{
-		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->OnEditorClosing(api); } catch (...) {} } }
-		catch (...) {}
+		Detail::FanOut("OnEditorClosing", api, [&](IConfigPageProvider& p) { p.OnEditorClosing(api); });
 	}
 
 	// The registered provider of type T, or null (test seam).
@@ -200,6 +270,6 @@ namespace ConfigPageHost
 	// Tests only.
 	inline void ResetForTesting() noexcept
 	{
-		try { Detail::Registry().clear(); } catch (...) {}
+		try { Detail::Registry().clear(); Detail::Failures().clear(); } catch (...) {}
 	}
 }
