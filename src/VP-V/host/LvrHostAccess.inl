@@ -737,30 +737,6 @@ double VpvHostAccess::ImplState::EaseBlackShare(double measured, bool haveMeasur
 		haveMeasurement);
 }
 
-double VpvHostAccess::ImplState::IntentFrameBlackNits(
-	uint64_t sourceSequence,
-	bool inputIsSdr,
-	const pl_frame& image)
-{
-	const double renderBlackNits = IntentTargetBlackNits(sourceSequence);
-	UpdateAmbientSdrLift(renderBlackNits, inputIsSdr, image);
-	return renderBlackNits;
-}
-
-void VpvHostAccess::ImplState::UpdateAmbientSdrLift(
-	double renderBlackNits,
-	bool inputIsSdr,
-	const pl_frame& image)
-{
-	Vpv::LedSdrLift::UpdateAmbientSdrLift(
-		vpv.led.sdrLift,
-		sdrBlackNits,
-		sdrTargetNits,
-		renderBlackNits,
-		inputIsSdr,
-		image.color.transfer);
-}
-
 double VpvHostAccess::ImplState::LedDisplayGamma(enum pl_color_transfer transfer)
 {
 	return Vpv::LedSdrLift::DisplayGamma(transfer);

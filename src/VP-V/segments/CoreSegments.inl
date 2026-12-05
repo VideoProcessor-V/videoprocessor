@@ -324,7 +324,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 
     // Ambient adaptation & black/display intent (Interconnect HIGH-2, 0 Bill edits):
     // runs strictly on the VP-V pathway (after the OriginalPathway early return above)
-    // and before colour/DV/Dynamic-Drive stages consume target.color or ambientSdrLift.
+    // and before colour/DV/Dynamic-Drive stages consume target.color.
     {
         const VpvDolbyVisionMetadata intentDvMeta = convertedPayload
             ? Vpv::Capture::DvMetadataOf(*convertedPayload)
@@ -334,7 +334,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             (h.vpvSettings.dvTunnelFixes &&
                 DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, intentDvMeta)));
         const bool inputIsSdr = state.eotf == EOTF::SDR || intentTunnelRgbFallback;
-        const double renderBlackNits = h.IntentFrameBlackNits(sourceSequence, inputIsSdr, renderImage);
+        const double renderBlackNits = h.IntentTargetBlackNits(sourceSequence);
         h.calibrationHost.NoteVideoTarget(static_cast<int>(baseTarget.color.transfer));
         if (renderBlackNits != h.sdrBlackNits)
         {
@@ -1042,21 +1042,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.SyncFallback(FallbackCatalog::LedShadowCapNoRoomLight(
         h.vpvSettings.intentBlack == BlackIntentMode::LedProtect &&
         h.vpv.led.intent.ledShadowCapNoRoomLight));
-    if (saturationGivenBack || h.vpv.led.sdrLift.ambientSdrLift)
+    if (saturationGivenBack)
     {
         h.frameColorAdjustment =
             h.renderParams.color_adjustment ? *h.renderParams.color_adjustment : pl_color_adjustment_neutral;
-        if (saturationGivenBack)
-            h.frameColorAdjustment.saturation =
-                1.0f + static_cast<float>(h.vpvSettings.saturationConfigured) / 100.0f;
-        frameParams.color_adjustment = &h.frameColorAdjustment;
-    }
-    if (h.vpv.led.sdrLift.ambientSdrLift)
-    {
-        Vpv::LedSdrLift::ApplyAmbientSdrLift(
-            h.vpv.led.sdrLift.ambientSdrContrast,
-            h.vpv.led.sdrLift.ambientSdrBrightness,
-            h.frameColorAdjustment);
+        h.frameColorAdjustment.saturation =
+            1.0f + static_cast<float>(h.vpvSettings.saturationConfigured) / 100.0f;
         frameParams.color_adjustment = &h.frameColorAdjustment;
     }
     const FallbackCatalog::DebandPlan debandPlan = FallbackCatalog::PlanDeband(

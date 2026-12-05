@@ -141,7 +141,7 @@ room light sensor filter (`[ambient]` keys), which publishes the room_light prod
 reference (the signal is display-referred; `sdr_black_nits` is intentionally not applied to SDR
 input: the display's own calibration owns its black). The target-black route above therefore
 cannot reach an SDR picture, so for SDR the rise of the black above the owner's (B_eff - B) is
-applied as the BT.1886 black lift itself (LibplaceboRenderParameters::SdrAmbientLift): on the
+applied as the BT.1886 black lift itself (SdrAmbientLift, deleted 2026-12-05): on the
 owner's display (black B = `sdr_black_nits`, white W = `sdr_target_nits`, exponent g of the
 source transfer) the picture shows as on a display whose black is B_eff,
 `V' = s V + o`, `s = (lw - le) / (lw - lb)`, `o = (le - lb) / (lw - lb)`, `lx = x^(1/g)`. It is
