@@ -15,8 +15,10 @@
 // The decisions are the real ones: every Decision below comes from VpMotion::VectorEngine::UpdateVectorEngine (and PlanProducer
 // before it, in the renderer's order), never a hand-built struct. Bars: booleans only, nothing fitted.
 //
-// Contract assumption: the final MotionCutVetoWanted signature is blue's (it may take the low-latency facts, since a Decision that
-// returned synthesisOnly does not carry them). Only MotionCutVetoWantedFor below calls it; adjust that one call to the final form.
+// Contract (blue 93a587869, R8-M4): MotionCutVetoWanted(const VectorDemand::Decision&, bool policyEngaged, bool lowLatency,
+// int queueAheadCapacity) in DejudderPolicyRunner.h. policyEngaged is the call site's fact (DejudderPolicyRunner.inl): the de-judder is
+// held and DejudderPolicy::CanEngageOrAcquiring(reason, pulldownAcquiring). The tests give each frame its policy REASON and derive the bool
+// the same way (PolicyEngaged, a held de-judder, no pulldown being acquired). Only MotionCutVetoWantedFor calls the gate.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -100,17 +102,23 @@ namespace SceneDemandGateTestsNs
 		return engine.vectorDemand;
 	}
 
-	// The ONE call of the contract under test (see the header note on the final signature).
-	bool MotionCutVetoWantedFor(const VectorDemand::Decision& d, VpMotion::DecisionOutcome outcome, const EngineFrame& f)
+	// The call site's policy fact for a held de-judder with this policy reason (no pulldown being acquired).
+	bool PolicyEngaged(DejudderPolicy::Reason reason)
 	{
-		return VpMotion::MotionCutVetoWanted(d, outcome, f.lowLatency, f.queueAheadCapacity);
+		return DejudderPolicy::CanEngageOrAcquiring(reason, false);
+	}
+
+	// The ONE call of the contract under test.
+	bool MotionCutVetoWantedFor(const VectorDemand::Decision& d, DejudderPolicy::Reason policy, const EngineFrame& f)
+	{
+		return VpMotion::MotionCutVetoWanted(d, PolicyEngaged(policy), f.lowLatency, f.queueAheadCapacity);
 	}
 }
 
 namespace VideoProcessorTest
 {
 	using namespace SceneDemandGateTestsNs;
-	using VpMotion::DecisionOutcome;
+	using DejudderPolicy::Reason;
 
 	TEST_CLASS(SceneDemandGateTests)
 	{
@@ -133,30 +141,30 @@ namespace VideoProcessorTest
 			idle.opticalFlow = false;
 			const VectorDemand::Decision none = DecisionOf(idle);
 			Assert::IsFalse(none.estimate || none.producer || none.synthesisOnly, L"precondition: nothing runs");
-			Assert::IsFalse(MotionCutVetoWantedFor(none, DecisionOutcome::SettledOff, idle), L"negative control: nothing estimates");
+			Assert::IsFalse(MotionCutVetoWantedFor(none, Reason::Off, idle), L"negative control: nothing estimates");
 
 			EngineFrame f = idle;
 			f.wantGrainMap = true;
 			const VectorDemand::Decision d = DecisionOf(f);
 			Assert::IsTrue(d.estimate, L"precondition: the matcher estimates (optical flow off)");
-			Assert::IsTrue(MotionCutVetoWantedFor(d, DecisionOutcome::SettledOff, f), L"optical flow off, matcher estimating: wanted");
+			Assert::IsTrue(MotionCutVetoWantedFor(d, Reason::Off, f), L"optical flow off, matcher estimating: wanted");
 		}
 
-		// R8-M2: the de-judder pairing (outcome PairCheck: its matcher estimates) with optical flow off and only its synthesis want.
+		// R8-M2: the de-judder engaged (policy Active: its matcher estimates) with optical flow off and only its synthesis want.
 		// Old behaviour (blue v1): no raise with optical flow off. Negative control: the same frames with no want at all and the
 		// de-judder settled off -> not wanted.
 		TEST_METHOD(TheMotionVetoIsWantedWhileTheDejudderPairsWithOpticalFlowOff)
 		{
 			EngineFrame idle;
 			idle.opticalFlow = false;
-			Assert::IsFalse(MotionCutVetoWantedFor(DecisionOf(idle), DecisionOutcome::SettledOff, idle), L"negative control");
+			Assert::IsFalse(MotionCutVetoWantedFor(DecisionOf(idle), Reason::Off, idle), L"negative control");
 
 			EngineFrame f = idle;
 			f.wantDejudder = true;
 			f.dejudderEstimating = true;
 			const VectorDemand::Decision d = DecisionOf(f);
 			Assert::IsTrue(d.synthesisOnly, L"precondition: only the de-judder wants vectors");
-			Assert::IsTrue(MotionCutVetoWantedFor(d, DecisionOutcome::PairCheck, f), L"the de-judder's matcher estimates: wanted");
+			Assert::IsTrue(MotionCutVetoWantedFor(d, Reason::Active, f), L"the de-judder's matcher estimates: wanted");
 		}
 
 		// R8-M2: games low latency (queue ahead 1: ForwardShallow, vectors from the frames already queued) is wanted with optical flow
@@ -171,11 +179,11 @@ namespace VideoProcessorTest
 			games.opticalFlow = false;
 			const VectorDemand::Decision off = DecisionOf(games);
 			Assert::IsTrue(off.reason == VectorDemand::Reason::ForwardShallow && off.estimate, L"precondition: games, matcher estimating");
-			Assert::IsTrue(MotionCutVetoWantedFor(off, DecisionOutcome::SettledOff, games), L"games, optical flow off: wanted");
+			Assert::IsTrue(MotionCutVetoWantedFor(off, Reason::Off, games), L"games, optical flow off: wanted");
 			games.opticalFlow = true;
 			const VectorDemand::Decision on = DecisionOf(games);
 			Assert::IsTrue(on.reason == VectorDemand::Reason::ForwardShallow && on.producer, L"precondition: games, producer decided");
-			Assert::IsTrue(MotionCutVetoWantedFor(on, DecisionOutcome::SettledOff, games), L"games, optical flow on: wanted");
+			Assert::IsTrue(MotionCutVetoWantedFor(on, Reason::Off, games), L"games, optical flow on: wanted");
 		}
 
 		// R8-M2: competitive low latency (queue ahead 0, BackwardDepth0: motion-free) with a source-field want is never wanted, optical
@@ -192,7 +200,7 @@ namespace VideoProcessorTest
 				const VectorDemand::Decision d = DecisionOf(competitive);
 				Assert::IsTrue(d.reason == VectorDemand::Reason::BackwardDepth0, L"precondition: competitive");
 				Assert::IsFalse(d.estimate || d.producer, L"precondition: motion-free");
-				Assert::IsFalse(MotionCutVetoWantedFor(d, DecisionOutcome::SettledOff, competitive), L"competitive: never wanted");
+				Assert::IsFalse(MotionCutVetoWantedFor(d, Reason::Off, competitive), L"competitive: never wanted");
 			}
 		}
 
@@ -209,13 +217,39 @@ namespace VideoProcessorTest
 			competitive.wantDejudder = true;
 			const VectorDemand::Decision d = DecisionOf(competitive);
 			Assert::IsTrue(d.synthesisOnly, L"precondition: the decision is synthesisOnly (returned before the competitive check)");
-			Assert::IsFalse(MotionCutVetoWantedFor(d, DecisionOutcome::SettledOff, competitive), L"competitive, de-judder only: not wanted");
+			Assert::IsFalse(MotionCutVetoWantedFor(d, Reason::Off, competitive), L"competitive, de-judder only: not wanted");
+			// Even a policy that claims to engage (the competitive check is the gate's own, never the caller's).
+			Assert::IsFalse(MotionCutVetoWantedFor(d, Reason::Active, competitive), L"competitive: not wanted whatever the policy says");
 
 			EngineFrame games = competitive;
 			games.queueAheadCapacity = 1;
 			games.dejudderEstimating = true;
-			Assert::IsTrue(MotionCutVetoWantedFor(DecisionOf(games), DecisionOutcome::PairCheck, games),
+			Assert::IsTrue(MotionCutVetoWantedFor(DecisionOf(games), Reason::Active, games),
 				L"negative control: games with the de-judder pairing is wanted");
+		}
+
+		// R8-M4: no flapping on cadence repeats. With the de-judder held and only its synthesis want (optical flow off: no producer, no
+		// source-field estimate), a film cadence moves the policy between Active (a new pair) and the "waiting for B" reasons on the
+		// repeats (NoNextFrame / NextFrameDiffers; the decision outcome there is NoEstimate). The raise must stay wanted on EVERY
+		// frame. Old behaviour (b64b91feb, the per-frame rule producer || estimate || outcome == PairCheck): wanted on the pairing
+		// frames only, so the U7 raise came and went every other frame (and b64b91feb's form takes no policy fact: compile failure).
+		// Negative control: the policy settles off (Off, SmoothMotion, LowLatency: CanEngage false) -> not wanted on any frame.
+		TEST_METHOD(TheMotionVetoDoesNotFlapOnCadenceRepeatsWhileTheDejudderIsEngaged)
+		{
+			EngineFrame f;
+			f.opticalFlow = false;
+			f.wantDejudder = true;
+			f.dejudderEstimating = true;
+			const VectorDemand::Decision d = DecisionOf(f);
+			Assert::IsFalse(d.producer || d.estimate, L"precondition: only the de-judder's own pairs could want the veto");
+			const Reason cadence[] = { Reason::Active, Reason::NoNextFrame, Reason::Active, Reason::NextFrameDiffers,
+				Reason::NoNextFrame, Reason::Active };
+			for (Reason r : cadence)
+				Assert::IsTrue(MotionCutVetoWantedFor(d, r, f), L"engaged de-judder: wanted on every frame, repeats included");
+
+			const Reason settled[] = { Reason::Off, Reason::SmoothMotion, Reason::LowLatency };
+			for (Reason r : settled)
+				Assert::IsFalse(MotionCutVetoWantedFor(d, r, f), L"negative control: the policy settled off, not wanted");
 		}
 	};
 }
