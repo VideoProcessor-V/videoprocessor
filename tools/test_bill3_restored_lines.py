@@ -512,6 +512,68 @@ def ordered(test, code, tokens, what):
         at = nxt
 
 
+def resolved_helper_body(name):
+    """Squeezed body of the gated VpvHostAccess::<name> definition, or None."""
+    try:
+        _, lines, s, e = host_definition(name)
+    except AssertionError:
+        return None
+    return squeeze(lines[s:e + 1])
+
+
+def _first_after(code, token, start):
+    at = code.find(token, start)
+    return at if at >= 0 else None
+
+
+def begin_resolved_motion_problem(code, helper_body):
+    """None when BeginResolvedMotion's squeezed body meets the C2 contract, else the reason.
+
+    Original exit (return false) first; then the resolved-settings check, either inline (hasResolvedMotionSettings
+    ... return false) or through `if(!Helper(r,V))returnfalse;` where Helper's own body has the Original exit, then
+    the hasResolvedMotionSettings exit, then fills its out parameter from resolvedMotionSettings before `return true`;
+    then temporalRenderer.Begin with those resolved settings as its first argument; then return true."""
+    gate = _first_after(code, "OriginalPathwayOf(", 0)
+    if gate is None:
+        return "no Original gate"
+    exit_ = _first_after(code, "returnfalse;", gate)
+    begin = _first_after(code, "temporalRenderer.Begin(", 0)
+    if exit_ is None or begin is None or begin < exit_:
+        return "the Original exit (return false) must precede temporalRenderer.Begin"
+    window = code[exit_:begin]
+    inline = re.search(r"hasResolvedMotionSettings\)*returnfalse;", window)
+    call = re.search(r"if\(!(?:VpvHostAccess::)?(\w+)\(\w+,(\w+)\)\)returnfalse;", window)
+    if inline:
+        if not re.match(r"temporalRenderer\.Begin\(\w+->resolvedMotionSettings,captureRateHz,", code[begin:]):
+            return "Begin must take the resolved settings (->resolvedMotionSettings) as its first argument"
+    elif call:
+        name, var = call.group(1), call.group(2)
+        body = helper_body(name)
+        if body is None:
+            return "helper %s has no gated VpvHostAccess definition" % name
+        out = re.search(r"\(constLibplaceboVideoRenderer&\w+,MotionConfig::Settings&(\w+)\)\{", body)
+        if not out:
+            return "helper %s must be (const LibplaceboVideoRenderer&, MotionConfig::Settings& out)" % name
+        steps = ["OriginalPathwayOf(", "returnfalse;", "hasResolvedMotionSettings", "returnfalse;",
+                 "%s=" % out.group(1), "returntrue;"]
+        at = 0
+        for t in steps:
+            nxt = body.find(t, at)
+            if nxt < 0:
+                return "helper %s: %r missing or out of order (%r)" % (name, t, steps)
+            at = nxt + len(t)
+        fill = body[body.find("%s=" % out.group(1)):]
+        if not re.match(r"%s=\w+->resolvedMotionSettings;" % re.escape(out.group(1)), fill):
+            return "helper %s must fill %s from resolvedMotionSettings" % (name, out.group(1))
+        if not code[begin:].startswith("temporalRenderer.Begin(%s,captureRateHz," % var):
+            return "Begin must take %s (filled by %s) as its first argument" % (var, name)
+    else:
+        return "no resolved-settings check between the Original exit and Begin"
+    if _first_after(code, "returntrue;", begin) is None:
+        return "return true after Begin"
+    return None
+
+
 class VpvSideContract(unittest.TestCase):
 
     def test_seam_declares_the_three_entry_points(self):
@@ -553,14 +615,38 @@ class VpvSideContract(unittest.TestCase):
     def test_begin_resolved_motion_order_of_effects(self):
         _, lines, s, e = host_definition("BeginResolvedMotion")
         code = squeeze(lines[s:e + 1])
-        ordered(self, code, ["OriginalPathwayOf(", "returnfalse;", "hasResolvedMotionSettings", "returnfalse;",
-                             "temporalRenderer.Begin(", "returntrue;"], "BeginResolvedMotion")
-        self.assertRegex(code, r"temporalRenderer\.Begin\(\w+->resolvedMotionSettings,captureRateHz,")
+        problem = begin_resolved_motion_problem(code, resolved_helper_body)
+        self.assertIsNone(problem, "BeginResolvedMotion: %s" % problem)
         bill = bill_lines(LVR)
         rb = region(bill, SITE["C2"])
         self.assertIn(squeeze(rb[1])[:-1], code, "BeginResolvedMotion: Bill's display-refresh argument")
         for arg in (rb[2], rb[3]):
             self.assertIn(squeeze(arg)[:-1], code, "BeginResolvedMotion: interlaced/order exactly as Bill's argument")
+
+    def test_begin_resolved_motion_negative_controls(self):
+        gate = "constboolo=OriginalPathwayOf(r);if(o)returnfalse;"
+        begin = "r.m_impl->temporalRenderer.Begin(%s,captureRateHz,x);returntrue;"
+        inline = gate + "constImplState*s=F(r);if(!s||!s->hasResolvedMotionSettings)returnfalse;" + \
+            begin % "s->resolvedMotionSettings"
+        helper = gate + "MotionConfig::Settingsresolved;if(!TryResolved(r,resolved))returnfalse;" + begin % "resolved"
+        good = "boolVpvHostAccess::TryResolved(constLibplaceboVideoRenderer&r,MotionConfig::Settings&out){" + gate + \
+            "constImplState*s=F(r);if(!s||!s->hasResolvedMotionSettings)returnfalse;" + \
+            "out=s->resolvedMotionSettings;returntrue;}"
+        bodies = {"TryResolved": good}
+        self.assertIsNone(begin_resolved_motion_problem(inline, bodies.get), "control: the inline form passes")
+        self.assertIsNone(begin_resolved_motion_problem(helper, bodies.get), "control: the helper form passes")
+        self.assertIsNotNone(begin_resolved_motion_problem(helper.replace(gate, ""), bodies.get),
+                             "no Original exit before Begin is caught")
+        self.assertIsNotNone(begin_resolved_motion_problem(inline.replace("hasResolvedMotionSettings", "valid"),
+                                                           bodies.get), "no resolved-settings check is caught")
+        self.assertIsNotNone(begin_resolved_motion_problem(helper.replace("Begin(resolved,", "Begin(billMotion,"),
+                                                           bodies.get), "Begin without the resolved settings is caught")
+        for broken, why in ((good.replace("if(o)returnfalse;", ""), "a helper without the Original gate"),
+                            (good.replace("||!s->hasResolvedMotionSettings", ""), "a helper without the resolved check"),
+                            (good.replace("out=s->resolvedMotionSettings;", ""), "a helper that does not fill out")):
+            self.assertIsNotNone(begin_resolved_motion_problem(helper, {"TryResolved": broken}.get),
+                                 "%s is caught" % why)
+        self.assertIsNotNone(begin_resolved_motion_problem(helper, {}.get), "an unknown helper is caught")
 
     def test_begin_signature_pinned_by_static_assert(self):
         hits = [text for _, text in vpv_sources() if BEGIN_ASSERT_MESSAGE in text]
