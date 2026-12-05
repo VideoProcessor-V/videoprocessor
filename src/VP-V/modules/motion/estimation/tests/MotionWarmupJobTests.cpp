@@ -28,7 +28,11 @@
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/sampling.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -524,6 +528,159 @@ namespace VideoProcessorTest
 				moved += (with[i].g != plainA[i].g) ? 1 : 0;
 			Assert::IsTrue(moved > with.size() / 20, L"precondition: the compared frame is an engaged (warped) frame, not A");
 			pl_tex_destroy(gpu, &targetTexture);
+		}
+	};
+
+	// X4 A-3 (preflight-fix-spec section X4): a live VP-V -> Original switch must not leave a QUEUED motion warm-up job to start
+	// on the Original pathway. Controller::EnterOriginalPathway cancels the worker's pending job (NlsPipelinePreparation::Submit /
+	// Get / Invalidate, Bill's worker) without joining: a job already running finishes (a driver call cannot be interrupted).
+	// The Controller owns its worker privately and has no test seam; the test reaches that member through the standard
+	// explicit-instantiation access idiom below (no production change, no macro tricks). The jobs are plain callables, so the
+	// test needs no GPU. Every wait is bounded (kBound); a job never blocks longer than kBound.
+	namespace MotionWarmupControllerTestDetail
+	{
+		template <class Tag, typename Tag::type Member>
+		struct ExposeMember
+		{
+			friend typename Tag::type MemberOf(Tag) { return Member; }
+		};
+
+		struct ControllerWorker
+		{
+			using type = NlsPipelinePreparation VpMotionWarmup::Controller::*;
+			friend type MemberOf(ControllerWorker);
+		};
+
+		template struct ExposeMember<ControllerWorker, &VpMotionWarmup::Controller::worker>;
+
+		inline NlsPipelinePreparation& WorkerOf(VpMotionWarmup::Controller& controller)
+		{
+			return controller.*MemberOf(ControllerWorker{});
+		}
+
+		// Generous against scheduling noise; the jobs themselves take microseconds once released.
+		constexpr std::chrono::milliseconds kBound{ 5000 };
+		// How long a wrongly kept queued job gets to start after the running one returns. The worker re-takes its mutex and starts
+		// the next pending job at once (NlsPipelinePreparation::Run); ~13 Windows scheduler quanta (15.6 ms) cover a
+		// below-normal-priority thread on a loaded machine. The run counter is the secondary check: the primary one, the key's
+		// status, is deterministic (a kept job's key reads Pending, then Ready; only a cancel makes it Missing).
+		constexpr std::chrono::milliseconds kPickUpWindow{ 200 };
+
+		struct Jobs
+		{
+			std::mutex lock;
+			std::condition_variable changed;
+			bool released = false;
+			std::atomic<bool> firstStarted{ false };
+			std::atomic<bool> firstFinished{ false };
+			std::atomic<int> secondRuns{ 0 };
+
+			void Release()
+			{
+				{
+					std::lock_guard<std::mutex> guard(lock);
+					released = true;
+				}
+				changed.notify_all();
+			}
+		};
+
+		// Releases the blocking job on every exit path, so the worker's join in ~Controller never waits on the test.
+		struct ReleaseOnExit
+		{
+			Jobs& jobs;
+			~ReleaseOnExit() { jobs.Release(); }
+		};
+
+		template <class Predicate>
+		bool WaitFor(Predicate done, std::chrono::milliseconds bound)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + bound;
+			while (!done() && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			return done();
+		}
+
+		// Bill's Submit uses try_to_lock: it may refuse while the worker holds its mutex for a moment. Retry, bounded.
+		inline bool SubmitBounded(NlsPipelinePreparation& worker, const std::string& key, std::function<bool()> job)
+		{
+			return WaitFor([&] { return worker.Submit(key, job); }, kBound);
+		}
+
+		const std::string kFirstKey = "a3-first";
+		const std::string kSecondKey = "a3-second";
+
+		// First job running and blocked, second job queued behind it (pending). Returns the shared job state.
+		inline std::shared_ptr<Jobs> QueueBlockedAndPending(NlsPipelinePreparation& worker)
+		{
+			auto jobs = std::make_shared<Jobs>();
+			Assert::IsTrue(SubmitBounded(worker, kFirstKey, [jobs] {
+				jobs->firstStarted = true;
+				std::unique_lock<std::mutex> guard(jobs->lock);
+				jobs->changed.wait_for(guard, kBound, [&] { return jobs->released; });
+				jobs->firstFinished = true;
+				return true;
+			}), L"precondition: the worker took the first job");
+			Assert::IsTrue(WaitFor([&] { return jobs->firstStarted.load(); }, kBound), L"precondition: the first job started");
+			Assert::IsTrue(SubmitBounded(worker, kSecondKey, [jobs] {
+				++jobs->secondRuns;
+				return true;
+			}), L"precondition: the worker took the second job");
+			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Pending,
+				L"precondition: the second key is queued (Pending) behind the running first job");
+			Assert::AreEqual(0, jobs->secondRuns.load(), L"precondition: the second job has not run");
+			return jobs;
+		}
+	}
+
+	TEST_CLASS(MotionWarmupControllerTests)
+	{
+	public:
+		// RED at 7f7640ac0: EnterOriginalPathway leaves the pending job queued, so it runs once the first job returns.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EnterOriginalPathwayCancelsTheQueuedWarmupJob)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EnterOriginalPathwayCancelsTheQueuedWarmupJob)
+		{
+			using namespace MotionWarmupControllerTestDetail;
+			VpMotionWarmup::Controller controller;
+			NlsPipelinePreparation& worker = WorkerOf(controller);
+			const std::shared_ptr<Jobs> jobs = QueueBlockedAndPending(worker);
+			ReleaseOnExit release{ *jobs };
+
+			controller.EnterOriginalPathway();
+			Assert::IsFalse(jobs->firstFinished.load(),
+				L"EnterOriginalPathway returned while the running job is still blocked: it never joins the worker (render thread)");
+			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Missing,
+				L"EnterOriginalPathway cancels the queued warm-up key (still Pending = left to start on the Original pathway)");
+
+			jobs->Release();
+			Assert::IsTrue(WaitFor([&] { return jobs->firstFinished.load(); }, kBound), L"the running job finishes once released");
+			std::this_thread::sleep_for(kPickUpWindow);
+			Assert::AreEqual(0, jobs->secondRuns.load(), L"the queued warm-up job never runs after EnterOriginalPathway");
+			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Missing,
+				L"the cancelled key stays Missing (never Ready / Failed)");
+		}
+
+		// Negative control (green at 7f7640ac0 and after): the same setup without EnterOriginalPathway runs the queued job, so
+		// the harness can see a queued job run and the assertion above is not vacuous.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WithoutEnterOriginalPathwayTheQueuedWarmupJobRuns)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WithoutEnterOriginalPathwayTheQueuedWarmupJobRuns)
+		{
+			using namespace MotionWarmupControllerTestDetail;
+			VpMotionWarmup::Controller controller;
+			NlsPipelinePreparation& worker = WorkerOf(controller);
+			const std::shared_ptr<Jobs> jobs = QueueBlockedAndPending(worker);
+			ReleaseOnExit release{ *jobs };
+
+			jobs->Release();
+			Assert::IsTrue(WaitFor([&] { return jobs->firstFinished.load(); }, kBound), L"the running job finishes once released");
+			Assert::IsTrue(WaitFor([&] { return worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Ready; }, kBound),
+				L"control: the queued job runs and its key becomes Ready");
+			std::this_thread::sleep_for(kPickUpWindow);
+			Assert::AreEqual(1, jobs->secondRuns.load(), L"control: the queued job runs exactly once when nothing cancels it");
 		}
 	};
 }
