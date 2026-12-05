@@ -134,6 +134,13 @@ namespace FallbackCatalog
 			(error.empty() ? std::string() : " (" + error + ")"));
 	}
 
+	Decision RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause)
+	{
+		if (!rebaseWanted || !forced)
+			return Released("re-base factor");
+		return Engaged("re-base factor", "not applied while " + cause + " runs (the picture keeps its native size)");
+	}
+
 	Decision RebaseExtraNative(const std::string& error)
 	{
 		return Engaged("re-base", std::string("extra picture: native frame") +
@@ -388,13 +395,22 @@ namespace FallbackCatalog
 			engaged = false;
 		if (!engaged)
 			return Released(id);
-		return Engaged(id, std::string(without) + " (worker exception" + (what.empty() ? std::string() : ": " + what) +
-			"); retrying each batch");
+		return Engaged(id, std::string(without) + " (" + cause + (what.empty() ? std::string() : ": " + what) +
+			(showCount ? "; " + std::to_string(failures) + " so far" : std::string()) + "); " + retry);
 	}
 
 	LookAheadFailures MotionAheadWorker() { return LookAheadFailures("motion look-ahead", "no optical-flow look-ahead for some frames"); }
 	LookAheadFailures SourceResolutionWorker() { return LookAheadFailures("source resolution look-ahead", "resolution judged on arrival only"); }
 	LookAheadFailures PreEstimateHookFailures() { return LookAheadFailures("vector_engine_hook", "camera guidance skipped for some pairs"); }
+
+	LookAheadFailures DejudderPairUnpackFailures()
+	{
+		LookAheadFailures f("de-judder pair unpack", "de-judder pair unpack failed: frames shown without the GPU pair");
+		f.cause = "GPU unpack failed";
+		f.retry = "each pair is tried again";
+		f.showCount = true;
+		return f;
+	}
 
 	Decision DiagnosticOverrides(const std::vector<std::string>& names)
 	{
@@ -571,9 +587,9 @@ namespace FallbackCatalog
 	{
 		if (!adaptiveRequested || (newFailures == 0 && !ssimShaderMissing))
 			return Released("output scaling");
-		return Engaged("output scaling", ssimShaderMissing ?
-			"libplacebo downscaler (SSimDownscaler not in the shader list)" :
-			"plain SSIM (adaptive downscale failed on the GPU)");
+		if (ssimShaderMissing)
+			return Engaged("output scaling", "libplacebo downscaler (SSimDownscaler not in the shader list)");
+		return Engaged("output scaling: GPU failure", "plain SSIM (adaptive downscale failed on the GPU)");
 	}
 
 	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
@@ -582,10 +598,10 @@ namespace FallbackCatalog
 		if (!requested)
 			return Released("output scaling");
 		if (failureHeld)
-			return Engaged("output scaling", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
+			return Engaged("output scaling: GPU failure", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
 				(scalerError.empty() ? std::string() : ": alias-safe ScalerPass: " + scalerError) + ")");
 		if (motionFloor)
-			return Engaged("output scaling", "adaptive upscale: no vectors, alias-safe weight (" +
+			return Engaged("output scaling: missing input", "adaptive upscale: no vectors, alias-safe weight (" +
 				(motionCause.empty() ? std::string("no motion map") : motionCause) + ")");
 		return Released("output scaling");
 	}
@@ -1142,8 +1158,11 @@ namespace FallbackCatalog
 			"output range",
 			"output request",
 			"output scaling",
+			"output scaling: GPU failure",
+			"output scaling: missing input",
 			"presentation",
 			"re-base",
+			"re-base factor",
 			"refresh rate",
 			"resync_seal",
 			"resync_storm",
@@ -1193,7 +1212,36 @@ namespace FallbackCatalog
 			"vector_engine_global",
 			"vector_engine_hook",
 			"vector_engine_producer",
-			"vp deband"
+			"vp deband",
+			"de-judder pair unpack",
+			"4K route",
+			"S2 placeholder stage",
+			"bill settings replaced",
+			"calibration LUT BTB/WTW",
+			"entrance GPU drain",
+			"grain split fill",
+			"grain split storage",
+			"grain split unit6",
+			"input.scene_cut_u7_unknown",
+			"libplacebo errors",
+			"light_level_display",
+			"light_level_frame",
+			"light_level_smoothing",
+			"motion long pair",
+			"motion refinement",
+			"motion warm-up",
+			"motion.u7_scene",
+			"picture precision",
+			"pipeline order",
+			"pipeline settings",
+			"product textures",
+			"rate assumed",
+			"re-base warm-up",
+			"region_stats_bands",
+			"region_stats_display",
+			"region_stats_source_bits",
+			"scratch_arena",
+			"skeleton_gpu"
 		};
 		std::vector<std::string> out;
 		out.reserve(sizeof(kIds) / sizeof(kIds[0]));
