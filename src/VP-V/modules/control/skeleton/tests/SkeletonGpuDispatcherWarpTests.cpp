@@ -1005,6 +1005,12 @@ namespace VideoProcessorTest
 		// Phase13 Adversarial Red-Team (Rule 4 — Finding [H1]): when a carried ring texture lacks blit capability
 		// (PL_FMT_CAP_BLITTABLE == 0 -> blit_src == false), Configure MUST NOT silently succeed with 0 Fallbacks()
 		// while leaving a carried slot holding uninitialized 0.0f VRAM!
+		// SW-SKEL item 9 (SK-12, audit-skeleton-soak row 12): the failure path is asserted explicitly. The dispatcher has no
+		// non-blit copy, so the earlier "copied via fallback" branch could not happen and the test only checked that SOME failure
+		// was recorded. Now: Configure returns false, the uncarried list names (P10, seq 9), and Fallbacks() is non-empty.
+		// Negative control: the same carry with the texture left blittable succeeds, carries nothing back as uncarried, and slot 9
+		// holds the dispatched texels (so the failure above is caused by the missing blit capability, not by the sequence).
+		// Test hardening only: no production change; it passes on the base, whose Configure already takes the failure path.
 		BEGIN_TEST_METHOD_ATTRIBUTE(NonBlittableCarriedSlotDoesNotSilentlyLeavePublishedSlotUninitialized)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1013,9 +1019,6 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			SkeletonGpuDispatcher disp(gpu, true);
-			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new CopyKernel()));
-
 			const Dims d{ 64, 64 };
 			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts());
 			auto makeGraph = [&](uint8_t laneLead) {
@@ -1034,40 +1037,64 @@ namespace VideoProcessorTest
 			e.backend = Backend::GpuCompute;
 			e.grant = Grant::Lane;
 			plan.entries.push_back(e);
-
 			const Graph gBackTo64Lead1 = makeGraph(1);
-			Assert::IsTrue(disp.Configure(gBackTo64Lead1, reg, plan, d, 0, true), L"configure 64x64 lead 1");
-			const size_t ringBase = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
-			const Node* p10Base = gBackTo64Lead1.Find(kP10GrainSplit);
-			const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
-			std::vector<uint16_t> codes9(size_t(d.width) * d.height, 812u);
-			SourceFrameView v9 = ViewOf(codes9, int(d.width), int(d.height), 9u);
-			LaneJobContext j9{}; j9.node = p10Base; j9.seq = 9u; j9.ringSlot = uint16_t(9u % ringBase); j9.source = &v9;
-			for (uint32_t i = 0; i < steps; ++i) Assert::IsTrue(disp.Dispatch(j9, i, steps));
-
-			pl_tex nonBlittableSrc = disp.TexturesOf(kP10GrainSplit)->Ring(9u % ringBase, 0);
-			Assert::IsNotNull(nonBlittableSrc);
-			const bool savedBlitSrc = nonBlittableSrc->params.blit_src;
-			const_cast<pl_tex_t*>(nonBlittableSrc)->params.blit_src = false;
-			const std::vector<std::pair<ProductId, uint64_t>> carried9 = { { kP10GrainSplit, 9u } };
 			const Graph gBackTo64Lead4 = makeGraph(4);
-			const bool nonBlitCfgOk = disp.Configure(gBackTo64Lead4, reg, plan, d, 0, true, &carried9);
-			if (nonBlitCfgOk && disp.TexturesOf(kP10GrainSplit))
+			const std::vector<std::pair<ProductId, uint64_t>> carried9 = { { kP10GrainSplit, 9u } };
+
+			struct CarryResult
 			{
-				const size_t ringNew = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
-				const auto slot9After = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(9u % ringNew, 0), 4);
-				const bool copiedViaFallback = (slot9After[0] == 812.0f);
-				const bool visiblyReported = !disp.Fallbacks().empty() || disp.Stats().failures > 0u;
-				Assert::IsTrue(copiedViaFallback || visiblyReported,
-					L"Rule 4 Red-Team [H1]: non-blittable carried slot must either copy via fallback or fail/report visibly — never silently leave published slot uninitialized!");
-			}
-			else
-			{
-				Assert::IsTrue(!disp.Fallbacks().empty() || disp.Stats().failures > 0u,
-					L"declined non-blittable Configure must record visible failure/fallback");
-			}
-			(void)savedBlitSrc;
-			disp.Release();
+				bool configured = false;
+				std::vector<std::pair<ProductId, uint64_t>> uncarried;
+				size_t fallbacks = 0;
+				float slot9 = 0.0f;
+			};
+			// One dispatcher per run: P10 seq 9 dispatched at lead 1, then the lead-4 graph carries seq 9 (ring growth: a blit).
+			auto runCarry = [&](bool makeNonBlittable) {
+				CarryResult out;
+				SkeletonGpuDispatcher disp(gpu, true);
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new CopyKernel()));
+				Assert::IsTrue(disp.Configure(gBackTo64Lead1, reg, plan, d, 0, true), L"configure 64x64 lead 1");
+				const size_t ringBase = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
+				const Node* p10Base = gBackTo64Lead1.Find(kP10GrainSplit);
+				const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
+				std::vector<uint16_t> codes9(size_t(d.width) * d.height, 812u);
+				SourceFrameView v9 = ViewOf(codes9, int(d.width), int(d.height), 9u);
+				LaneJobContext j9{};
+				j9.node = p10Base;
+				j9.seq = 9u;
+				j9.ringSlot = uint16_t(9u % ringBase);
+				j9.source = &v9;
+				for (uint32_t i = 0; i < steps; ++i)
+					Assert::IsTrue(disp.Dispatch(j9, i, steps));
+				if (makeNonBlittable)
+				{
+					pl_tex nonBlittableSrc = disp.TexturesOf(kP10GrainSplit)->Ring(9u % ringBase, 0);
+					Assert::IsNotNull(nonBlittableSrc);
+					const_cast<pl_tex_t*>(nonBlittableSrc)->params.blit_src = false;   // destroyed by the Configure below (old ring)
+				}
+				out.configured = disp.Configure(gBackTo64Lead4, reg, plan, d, 0, true, &carried9, &out.uncarried);
+				out.fallbacks = disp.Fallbacks().size();
+				if (out.configured && disp.TexturesOf(kP10GrainSplit))
+				{
+					const size_t ringNew = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
+					out.slot9 = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(9u % ringNew, 0), 4)[0];
+				}
+				disp.Release();
+				return out;
+			};
+
+			const CarryResult control = runCarry(false);
+			Assert::IsTrue(control.configured, L"negative control: a blittable carried slot configures");
+			Assert::IsTrue(control.uncarried.empty(), L"negative control: nothing uncarried");
+			Assert::AreEqual(size_t(0), control.fallbacks, L"negative control: no fallback");
+			Assert::AreEqual(812.0f, control.slot9, 0.0f, L"negative control: slot 9 carried by the blit");
+
+			const CarryResult nonBlit = runCarry(true);
+			Assert::IsFalse(nonBlit.configured, L"Rule 4 [H1]: a non-blittable carried slot fails the Configure");
+			const std::pair<ProductId, uint64_t> p10Seq9(kP10GrainSplit, 9u);
+			const bool namesSeq9 = std::find(nonBlit.uncarried.begin(), nonBlit.uncarried.end(), p10Seq9) != nonBlit.uncarried.end();
+			Assert::IsTrue(namesSeq9, L"Rule 4 [H1]: the uncarried list names P10 seq 9");
+			Assert::IsTrue(nonBlit.fallbacks > 0u, L"Rule 4 [H1]: the refusal is a visible Fallbacks entry");
 		}
 	};
 
