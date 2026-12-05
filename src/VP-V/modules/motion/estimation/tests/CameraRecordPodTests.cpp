@@ -14,7 +14,9 @@
 #include <VP-V/core/Products.h>
 #include "CppUnitTest.h"
 
+#include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -46,6 +48,25 @@ namespace VideoProcessorTest
 			m.picture.left = 0; m.picture.top = 140; m.picture.right = 3840; m.picture.bottom = 2020;
 			return m;
 		}
+
+		// P-CAMERA-ACQUIRE (pinned contract): CameraMotion::blockGridW / blockGridH, carried by the CRD3 slot record. Detected, so this file
+		// compiles on the base too (there SetGrid returns false and the CRD3 test fails at run time, as a red test must).
+		template <class M>
+		auto SetGrid(M& m, int w, int h, int) -> decltype(m.blockGridW = w, m.blockGridH = h, bool())
+		{
+			m.blockGridW = w;
+			m.blockGridH = h;
+			return true;
+		}
+		template <class M>
+		bool SetGrid(M&, int, int, long) { return false; }
+		template <class M>
+		auto GridOf(const M& m, int) -> decltype(static_cast<int64_t>(m.blockGridW), std::pair<int64_t, int64_t>())
+		{
+			return std::make_pair(static_cast<int64_t>(m.blockGridW), static_cast<int64_t>(m.blockGridH));
+		}
+		template <class M>
+		std::pair<int64_t, int64_t> GridOf(const M&, long) { return std::make_pair(int64_t(-1), int64_t(-1)); }
 
 		size_t PodEncode(const CameraMotion& m, std::vector<uint8_t>& buf)
 		{
@@ -176,13 +197,17 @@ namespace VideoProcessorTest
 		}
 
 		// GEM-137 (AB1#1) + CE-WATER / C4 + POD1-H2: CRD2 carries verdictFlags, layerFlags, finalRefineCells, dyn/water/static/two-layer
-		// signals, layerRisk, haveObjectLayer, objectLayer, the 6 CE-WATER/C4 signal doubles, plus POD1-H2 absThresholdPx (total 603 B)
+		// signals, layerRisk, haveObjectLayer, objectLayer, the 6 CE-WATER/C4 signal doubles, plus POD1-H2 absThresholdPx (603 B)
 		// while still decoding legacy 366-byte CRD1 payloads and refusing corrupt magic, truncated CRD2 tails, or out-of-range
 		// objectLayer.type without touching target.
+		// P-CAMERA-ACQUIRE (B2, pinned contract): the encoder now writes CRD3 = CRD2 + blockGridW / blockGridH (611 B; P8 reads its label
+		// grid from the P7 slot instead of the camera pool). kRecordPodMagicV2 names CRD2, which still decodes (control below).
 		TEST_METHOD(Crd2PreservesVerdictFlagsSignalsAndDecodesLegacyCrd1)
 		{
 			constexpr size_t kCrd1Bytes = 366;
 			constexpr size_t kCrd2Bytes = 603;
+			constexpr size_t kCrd3Bytes = 611;   // CRD2 + two 4-byte grid sizes
+			constexpr uint32_t kCrd2Magic = 0x43524432u;   // "CRD2" (CameraLink::kRecordPodMagicV2 at the package tip)
 			constexpr size_t kObjectLayerTypeOffset = 454;
 
 			CameraMotion a = PodRec(108);
@@ -215,19 +240,21 @@ namespace VideoProcessorTest
 			a.objectLayer.blocks = 312u;
 			a.objectLayer.cx = -142.5;
 			a.objectLayer.cy = 88.25;
+			Assert::IsTrue(SetGrid(a, 240, 135, 0), L"CONTRACT: CameraMotion::blockGridW / blockGridH exist");
 
 			std::vector<uint8_t> buf;
 			const size_t n = PodEncode(a, buf);
-			Assert::AreEqual(kCrd2Bytes, n, L"CRD2 encoded byte length");
-			Assert::IsTrue(n <= CameraLink::kRecordPodMaxBytes, L"CRD2 fits the 1 KB P7 slot");
+			Assert::AreEqual(kCrd3Bytes, n, L"CRD3 encoded byte length");
+			Assert::IsTrue(n <= CameraLink::kRecordPodMaxBytes, L"CRD3 fits the 1 KB P7 slot");
 			uint32_t magic = 0;
 			std::memcpy(&magic, buf.data(), sizeof(magic));
-			Assert::AreEqual<uint32_t>(CameraLink::kRecordPodMagic, magic, L"EncodeRecordPod writes CRD2 magic");
-			Assert::AreEqual<uint32_t>(0x43524432u, magic, L"CRD2 magic value");
+			Assert::AreEqual<uint32_t>(CameraLink::kRecordPodMagic, magic, L"EncodeRecordPod writes CRD3 magic");
+			Assert::AreEqual<uint32_t>(0x43524433u, magic, L"CRD3 magic value");
 
-			// Encode must refuse buffers shorter than CRD2 (including exact CRD1 size: never silently downgrade).
-			std::vector<uint8_t> shortOut(kCrd2Bytes - 1, 0);
-			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), shortOut.size()), L"1 byte short of CRD2 encodes nothing");
+			// Encode must refuse buffers shorter than CRD3 (including exact CRD2 / CRD1 size: never silently downgrade).
+			std::vector<uint8_t> shortOut(kCrd3Bytes - 1, 0);
+			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), shortOut.size()), L"1 byte short of CRD3 encodes nothing");
+			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), kCrd2Bytes), L"CRD2-sized buffer must not silently truncate CRD3");
 			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(a, shortOut.data(), kCrd1Bytes), L"CRD1-sized buffer must not silently truncate CRD2");
 
 			// (a) Full CRD2 round-trip into a pre-dirtied target preserves every v2 field and v1 prefix.
@@ -243,7 +270,9 @@ namespace VideoProcessorTest
 			b.signals.dipoleLR = 9.0;
 			b.haveObjectLayer = false;
 			b.absThresholdPx = 99.0;
-			Assert::IsTrue(CameraLink::DecodeRecordPod(buf.data(), n, b), L"CRD2 decode succeeds");
+			SetGrid(b, 1, 1, 0);
+			Assert::IsTrue(CameraLink::DecodeRecordPod(buf.data(), n, b), L"CRD3 decode succeeds");
+			Assert::IsTrue(GridOf(a, 0) == GridOf(b, 0), L"CRD3: the block grid round-trips");
 			Assert::AreEqual(a.seq, b.seq);
 			Assert::AreEqual(a.absThresholdPx, b.absThresholdPx, 0.0, L"POD1-H2: absThresholdPx round-trips in CRD2");
 			Assert::IsTrue(a.reason == b.reason);
@@ -275,6 +304,24 @@ namespace VideoProcessorTest
 			Assert::AreEqual(a.objectLayer.blocks, b.objectLayer.blocks);
 			Assert::AreEqual(a.objectLayer.cx, b.objectLayer.cx);
 			Assert::AreEqual(a.objectLayer.cy, b.objectLayer.cy);
+
+			// (a2) Backward compatibility: a CRD2 payload (the first 603 B with the CRD2 magic) still decodes with every CRD2 field
+			// intact and the block grid at its CameraMotion default (control: CRD2 carries no grid, CRD3 does).
+			{
+				std::vector<uint8_t> crd2Buf(buf.begin(), buf.begin() + kCrd2Bytes);
+				const uint32_t crd2Magic = kCrd2Magic;
+				std::memcpy(crd2Buf.data(), &crd2Magic, sizeof(crd2Magic));
+				CameraMotion c2 = a;   // pre-dirty the grid to ensure CRD2 resets it to the default
+				Assert::IsTrue(CameraLink::DecodeRecordPod(crd2Buf.data(), crd2Buf.size(), c2), L"CRD2 payload still decodes");
+				Assert::AreEqual(a.seq, c2.seq);
+				Assert::AreEqual(a.absThresholdPx, c2.absThresholdPx, 0.0, L"CRD2 keeps absThresholdPx");
+				Assert::AreEqual(a.verdictFlags, c2.verdictFlags);
+				Assert::AreEqual(a.signals.dipoleLR, c2.signals.dipoleLR);
+				Assert::IsTrue(a.objectLayer.type == c2.objectLayer.type);
+				const CameraMotion gridDefaults;
+				Assert::IsTrue(GridOf(c2, 0) == GridOf(gridDefaults, 0), L"CRD2 carries no block grid");
+				Assert::IsFalse(GridOf(a, 0) == GridOf(c2, 0), L"control: CRD3 preserves the grid CRD2 drops");
+			}
 
 			// (b) Backward compatibility: legacy 366-byte CRD1 payload decodes cleanly with v1 fields intact
 			// and v2 fields reset to CameraMotion defaults (even when decoding into a target pre-populated with v2 data).
@@ -379,8 +426,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual<uint32_t>(88u, m.objectLayer.blocks, L"sentinel objectLayer.blocks untouched");
 			};
 
-			// Corrupt magic ("CRD3" and "CRD0")
-			for (uint32_t badMagic : { 0x43524433u, 0x43524430u })
+			// Corrupt magic ("CRD4" and "CRD0"; CRD3 is the current magic since P-CAMERA-ACQUIRE)
+			for (uint32_t badMagic : { 0x43524434u, 0x43524430u })
 			{
 				std::vector<uint8_t> bad = buf;
 				std::memcpy(bad.data(), &badMagic, sizeof(badMagic));
@@ -389,11 +436,12 @@ namespace VideoProcessorTest
 				assertSentinelUntouched(target);
 			}
 
-			// Truncated CRD2: 1 byte short (594 B), pre-CE-WATER CRD2 length (547 B), AND exact CRD1 length (366 B) with CRD2 magic
-			for (size_t truncLen : { kCrd2Bytes - 1, size_t(547), kCrd1Bytes })
+			// Truncated CRD3: 1 byte short (610 B), exact CRD2 length (603 B), pre-CE-WATER CRD2 length (547 B), AND exact CRD1 length
+			// (366 B) with CRD3 magic
+			for (size_t truncLen : { kCrd3Bytes - 1, kCrd2Bytes, size_t(547), kCrd1Bytes })
 			{
 				CameraMotion target = makeSentinel();
-				Assert::IsFalse(CameraLink::DecodeRecordPod(buf.data(), truncLen, target), L"truncated CRD2 refused");
+				Assert::IsFalse(CameraLink::DecodeRecordPod(buf.data(), truncLen, target), L"truncated CRD3 refused");
 				assertSentinelUntouched(target);
 			}
 

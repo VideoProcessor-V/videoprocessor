@@ -12,8 +12,11 @@
 #include <VP-V/core/ProductSlots.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitWorker.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 
+#include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -159,6 +162,64 @@ namespace CameraLinkTest
 			return e;
 		}
 	};
+
+	// P-CAMERA-ACQUIRE (pinned contract): P8 (CameraLabelFill) and the guidance scheduler (GuidanceScheduler) read the P7 record from the
+	// P7 SLOT, given the P7 product's storage through `void SetP7Source(VpSkeleton::LaneLeaseSource)`. The overloads detect the seam so the
+	// tests compile on the base too (there they return false and change nothing); call TrySetP7Source(x, source, 0).
+	template <class T>
+	auto TrySetP7Source(T& target, VpSkeleton::LaneLeaseSource source, int) -> decltype(target.SetP7Source(source), bool())
+	{
+		target.SetP7Source(std::move(source));
+		return true;
+	}
+	template <class T>
+	bool TrySetP7Source(T&, VpSkeleton::LaneLeaseSource, long) { return false; }
+
+	// P-CAMERA-ACQUIRE (pinned contract): CameraMotion::blockGridW / blockGridH (the label grid carried by the CRD3 P7 slot record). Sets
+	// them when they exist (true), else nothing (false, the base).
+	template <class M>
+	auto SetBlockGrid(M& m, int w, int h, int) -> decltype(m.blockGridW = w, m.blockGridH = h, bool())
+	{
+		m.blockGridW = w;
+		m.blockGridH = h;
+		return true;
+	}
+	template <class M>
+	bool SetBlockGrid(M&, int, int, long) { return false; }
+
+	// The P7 product's storage of a rig as a borrowed lease (generation 0, like Env()'s P7 lease).
+	inline VpSkeleton::LaneLeaseSource P7SourceOf(Rig& r)
+	{
+		VpSkeleton::SlotTable* t = r.table.get();
+		VpSkeleton::CpuBuffers* b = r.bytes.get();
+		VpIndicator::Indicator* ind = r.indicator.get();
+		return [t, b, ind]() { return VpSkeleton::LaneLease::Borrow(t, b, ind); };
+	}
+
+	// P7(seq) published BY HAND into the rig's P7 slot: `rec` encoded into the slot bytes (inputs published first, the honoured stamp of
+	// seq). The camera link's pool is not touched.
+	inline bool PublishP7Record(Rig& r, uint64_t seq, const CameraModel::CameraMotion& rec)
+	{
+		r.PublishInputs(seq);
+		VpSkeleton::SlotSet* p7 = r.table->Find(VpSkeleton::kP7CameraFit);
+		VpSkeleton::LaneTicket t;
+		if (!p7 || p7->Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t) != VpSkeleton::ClaimResult::Claimed)
+			return false;
+		VpAncestry::Header& h = p7->LaneHeader(t);
+		VpSkeleton::LaneInputs pins;
+		if (!r.table->LaneAncestors(VpSkeleton::kP7CameraFit, seq, h, pins))
+		{
+			p7->Abandon(t);
+			return false;
+		}
+		uint8_t* dst = r.bytes->Ring(static_cast<size_t>(t.slot));
+		std::memset(dst, 0, r.bytes->Bytes());
+		const size_t n = CameraLink::EncodeRecordPod(rec, dst, r.bytes->Bytes());
+		h.honoured = r.indicator->StampOf(seq);
+		const bool ok = n > 0 && p7->Publish(t) == VpSkeleton::PublishResult::Published;
+		pins.Unpin();
+		return ok;
+	}
 
 	inline CameraLink::CameraFitJob PanJob(uint64_t seq, double tx, double pairSeconds = 1.0 / 24)
 	{

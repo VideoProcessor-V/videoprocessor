@@ -11,6 +11,9 @@
 //     the test reads the source: the scene facts must come from the scene product (Vpv::Skeleton::SceneGroupOf on the render thread,
 //     SceneRecordReader::AcquireScene off it), the frame-analysis store's scene group is not read, the picture rectangle comes from a
 //     separate identity-only helper ReadIdentityPicture, and an unknown scene is still counted (st.sceneUnknown).
+//   * GuidanceSkipConfirmationReadsTheP7Slot (integrator follow-up, contract item 3): the guidance scheduler confirms a cut skip from the
+//     pair's P7 SLOT record (GuidanceScheduler::SetP7Source), not from the pool (m_link.CausalRecord). Fails at 6d216ca55. The same test
+//     carries its negative control (a slot fit that saw no cut leaves the skip unconfirmed: the governor trips).
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -21,9 +24,11 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 
 #include <algorithm>
+#include <map>
 #include <cstring>
 #include <memory>
 #include <regex>
@@ -38,18 +43,12 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
-		// CONTRACT: void CameraLink::CameraLabelFill::SetP7Source(VpSkeleton::LaneLeaseSource source);
-		//   The P7 product's storage (AnalysisLane / CameraLane Lease(kP7CameraFit): the lease's `bytes` is P7's CpuBuffers ring), set
-		//   like SetFieldSource sets the fit field's. P8's only read of the P7 record (slot bytes -> DecodeRecordPod). It does not exist at
-		//   6d216ca55; the overload below detects it so this file compiles on both sides, and the tests say when it is missing.
-		template <class Fill>
-		auto TrySetP7Source(Fill& fill, VpSkeleton::LaneLeaseSource source, int) -> decltype(fill.SetP7Source(source), bool())
-		{
-			fill.SetP7Source(std::move(source));
-			return true;
-		}
-		template <class Fill>
-		bool TrySetP7Source(Fill&, VpSkeleton::LaneLeaseSource, long) { return false; }
+		// CONTRACT: void CameraLink::CameraLabelFill::SetP7Source(VpSkeleton::LaneLeaseSource source) and
+		//           void CameraLink::GuidanceScheduler::SetP7Source(VpSkeleton::LaneLeaseSource source) (integrator follow-up 2026-12-05):
+		//   the P7 product's storage (the lease's `bytes` is P7's CpuBuffers ring), set like SetFieldSource sets the fit field's. They do
+		//   not exist at 6d216ca55; CameraLinkTest::TrySetP7Source detects them so this file compiles on both sides, and the tests say
+		//   when they are missing.
+		using CameraLinkTest::TrySetP7Source;
 
 		struct RecordingDevice : CameraLink::ILabelDevice
 		{
@@ -93,37 +92,10 @@ namespace VideoProcessorTest
 				core.Producer()->NoteTiming();
 			}
 
-			VpSkeleton::LaneLeaseSource P7Source()
-			{
-				VpSkeleton::SlotTable* t = rig.table.get();
-				VpSkeleton::CpuBuffers* b = rig.bytes.get();
-				VpIndicator::Indicator* ind = rig.indicator.get();
-				return [t, b, ind]() { return VpSkeleton::LaneLease::Borrow(t, b, ind); };
-			}
+			VpSkeleton::LaneLeaseSource P7Source() { return CameraLinkTest::P7SourceOf(rig); }
 
 			// P7(seq) published BY HAND into the slot (the encoded record in the slot's bytes), without the camera worker: the pool stays empty.
-			bool PublishP7Slot(uint64_t seq, const CameraModel::CameraMotion& rec)
-			{
-				rig.PublishInputs(seq);
-				VpSkeleton::SlotSet* p7 = rig.table->Find(VpSkeleton::kP7CameraFit);
-				VpSkeleton::LaneTicket t;
-				if (!p7 || p7->Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t) != VpSkeleton::ClaimResult::Claimed)
-					return false;
-				VpAncestry::Header& h = p7->LaneHeader(t);
-				VpSkeleton::LaneInputs pins;
-				if (!rig.table->LaneAncestors(VpSkeleton::kP7CameraFit, seq, h, pins))
-				{
-					p7->Abandon(t);
-					return false;
-				}
-				uint8_t* dst = rig.bytes->Ring(static_cast<size_t>(t.slot));
-				std::memset(dst, 0, rig.bytes->Bytes());
-				const size_t n = CameraLink::EncodeRecordPod(rec, dst, rig.bytes->Bytes());
-				h.honoured = rig.indicator->StampOf(seq);
-				const bool ok = n > 0 && p7->Publish(t) == VpSkeleton::PublishResult::Published;
-				pins.Unpin();
-				return ok;
-			}
+			bool PublishP7Slot(uint64_t seq, const CameraModel::CameraMotion& rec) { return CameraLinkTest::PublishP7Record(rig, seq, rec); }
 
 			// The fit field of `seq` published by hand under P7's stamp (as the worker would).
 			bool PublishField(uint64_t seq, const CameraLink::FieldCopy& f)
@@ -181,6 +153,7 @@ namespace VideoProcessorTest
 			blocks->blockSize = field.blockSize;
 			blocks->label.assign(field.Blocks(), uint8_t(CameraModel::Label::Camera));
 			m.blocks = blocks;
+			CameraLinkTest::SetBlockGrid(m, field.gridW, field.gridH, 0);   // CRD3 carries the grid (pinned contract); no-op at base
 			return m;
 		}
 
@@ -313,6 +286,34 @@ namespace VideoProcessorTest
 			return bad;
 		}
 
+		// A camera link whose pool serves a fitted record per frame (also the on-time record the guide is built from).
+		struct PoolLink : CameraLink::ICameraLink
+		{
+			std::map<uint64_t, std::shared_ptr<const CameraModel::CameraMotion>> records;
+			std::shared_ptr<const CameraModel::CameraMotion> SealedRecord(uint64_t s) const override { return CausalRecord(s); }
+			std::shared_ptr<const CameraModel::CameraMotion> CausalRecord(uint64_t s) const override
+			{
+				auto it = records.find(s);
+				return it == records.end() ? nullptr : it->second;
+			}
+			bool FitEntryOf(uint64_t s, std::shared_ptr<const CameraModel::CameraMotion>& out) const override
+			{
+				out = CausalRecord(s);
+				return out != nullptr;
+			}
+			bool LabelsFor(uint64_t, CameraLink::CameraConsumer, CameraLink::CameraLabelsView&) override { return false; }
+			std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t) override { return nullptr; }
+
+			void AddPan(uint64_t seq)
+			{
+				CameraSynth::Field f(CameraSynth::Grid4K());
+				f.FromModel(CameraSynth::PanModel(12, 0));
+				f.AddNoise(0.05, 7 + seq);
+				CameraModel::Fitter fitter;
+				records[seq] = std::make_shared<const CameraModel::CameraMotion>(fitter.Fit(f.Input(1.0 / 24, seq)));
+			}
+		};
+
 		std::wstring Join(const std::vector<std::wstring>& v)
 		{
 			std::wstring s;
@@ -379,10 +380,7 @@ namespace VideoProcessorTest
 			RecordingDevice device;
 			CameraLink::CameraLabelFill fill(*other.table, *a.core.Link(), device, other.indicator.get());
 			fill.SetFieldSource(other.FieldSource());
-			VpSkeleton::SlotTable* t = other.table.get();
-			VpSkeleton::CpuBuffers* bytes = other.bytes.get();
-			VpIndicator::Indicator* ind = other.indicator.get();
-			TrySetP7Source(fill, [t, bytes, ind]() { return VpSkeleton::LaneLease::Borrow(t, bytes, ind); }, 0);
+			TrySetP7Source(fill, CameraLinkTest::P7SourceOf(other), 0);
 			other.PublishInputs(1);
 			Assert::IsTrue(other.table->Find(VpSkeleton::kP7CameraFit)->StateOf(1) != VpSkeleton::SlotState::Published,
 				L"premise: the fill's P7 slot for 1 is empty");
@@ -470,6 +468,42 @@ namespace VideoProcessorTest
 			const std::string count = " st.sceneUnknown.fetch_add(1);";
 			uncounted.erase(uncounted.find(count), count.size());
 			Assert::IsFalse(SceneContractViolations(uncounted).empty(), L"control: an unknown scene that is no longer counted fails");
+		}
+
+		// RED (fails at 6d216ca55) + negative control: a cut-skipped pair is confirmed when the pair's OWN fit saw the cut. That fit is
+		// read from the P7 slot of the pair. The pool (and the on-time record the guide is built from) holds a fit with Reason::Ok; the
+		// slot holds the same fit with Reason::Cut (confirmed: no trip) or Reason::Ok (control: unconfirmed, the governor trips).
+		TEST_METHOD(GuidanceSkipConfirmationReadsTheP7Slot)
+		{
+			for (const bool slotSawCut : { true, false })
+			{
+				PoolLink link;
+				link.AddPan(1);
+				Assert::IsTrue(link.records[1]->valid && link.records[1]->reason == CameraModel::Reason::Ok, L"premise: the pool's fit is usable");
+				CameraLinkTest::Rig rig;
+				CameraModel::CameraMotion slotRec = *link.records[1];
+				slotRec.reason = slotSawCut ? CameraModel::Reason::Cut : CameraModel::Reason::Ok;
+				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, slotRec), L"premise: P7(1) published into the slot");
+				CameraLink::GuidanceSettings s;
+				s.switches.modelGlobal = true;
+				s.switches.cutSkip = true;
+				CameraLink::GuidanceScheduler sched(link, s);
+				const bool seam = TrySetP7Source(sched, CameraLinkTest::P7SourceOf(rig), 0);
+				sched.SetContextProvider([](uint64_t, CameraLink::PairContext& c) {
+					c.cut = true;
+					c.nextPairSeconds = 1.0 / 24;
+					return true;
+				});
+				const CameraLink::GuideResult g = sched.Guide(1, 1.0 / 24);
+				Assert::IsTrue(g.frame != nullptr && g.frame->skipMatcher, L"premise: the cut flag skips the matcher on a guided pair");
+				const float ok[4] = { 1e9f, 1e9f, -1.0f, -1.0f };   // no escalation: only the skip can trip
+				sched.OnCounts(1, ok, 1.0 / 24);
+				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam GuidanceScheduler::SetP7Source(LaneLeaseSource) not present]";
+				if (slotSawCut)
+					Assert::IsFalse(sched.Governor().Tripped(), (L"the slot's fit saw the cut: the skip is confirmed (no trip)" + seamNote).c_str());
+				else
+					Assert::IsTrue(sched.Governor().Tripped(), L"control: the slot's fit saw no cut: the skip is unconfirmed (trip)");
+			}
 		}
 	};
 }
