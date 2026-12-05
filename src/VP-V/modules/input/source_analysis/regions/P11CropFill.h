@@ -11,11 +11,13 @@
 //
 // Product: P11CropProduct (the rect it was made for = the stamp, the block edge, the grid and the six rgba32f terms of the lane layout
 // re_s0..re_s5). Readers MUST compare `rect` with the one they asked for (P11CropMatches) before reading a term. The default key and
-// every non-crop key decline (the lane slot serves those). Visible limits, on the product (`note`): no grain-split bands (re_have_split
-// 0: term 2 carries zeros, term 4 w = -1) and the stats pass runs with the default display facts (terms 3 zw / 4 z; the tensor,
-// term 1, which the readers use, does not depend on them).
-// kP12LightLevel has NO crop owner (P12 needs the lane's light-level LUT and display facts, which the lane kernel keeps private): a
-// reader of a cropped plane keeps its private path for P12 with a non-empty reason. P12VariantFor builds its key for that day.
+// every non-crop key decline (the lane slot serves those). Visible limits, on the product (`note`): the stats pass runs
+// with the default display facts (terms 3 zw / 4 z; the tensor, term 1, which the readers use, does not depend on them).
+// E3b-2: the grain-split bands (re_s2 band energies, re_s4.w grain level) come from the P10 CROP blocks of the SAME rect (the E3a
+// owner variant, GrainSplit::Gpu::VariantFor(..., rect), no split of its own): each crop block reads the plane-anchored P10 block that
+// holds its centre pixel (exact when the rect origin is a multiple of the block edge). A rect with no usable P10 crop blocks keeps
+// re_have_split 0 and says why on the product note (P11CropProduct::bands false). BandTexturesOf hands the readers the band terms.
+// kP12LightLevel's crop owner is regions/P12CropFill.h (computed from this product).
 
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/Products.h>
@@ -23,10 +25,13 @@
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -66,7 +71,7 @@ namespace Vpv
 			int block = 0;                      // the block edge B (RegionEvidence::BlockSizeFor(plane height))
 			int gw = 0, gh = 0;                 // the rect-anchored grid: ceil(rectW / B) x ceil(rectH / B), origin rect.x0 / y0
 			pl_tex terms[kP11CropTerms] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-			bool bands = false;                 // always false today (no crop grain split bound)
+			bool bands = false;                 // true when the P10 crop blocks of this rect were bound (terms 2 / 4.w carry the split)
 			std::string note;                   // the visible limits of this product (never empty)
 		};
 
@@ -79,6 +84,17 @@ namespace Vpv
 		inline bool P11CropMatches(const P11CropProduct& p, const GrainSplit::Gpu::ActiveRect& want)
 		{
 			return p.rect.x0 == want.x0 && p.rect.y0 == want.y0 && p.rect.x1 == want.x1 && p.rect.y1 == want.y1 && p.gw > 0 && p.gh > 0;
+		}
+
+		// The band-energy view of a crop product (re_s2 band energies, re_s4 with the grain level in w): hasBands only when the
+		// product bound the P10 crop blocks (else DetailPulse keeps its visible decline; a reader never reads zeros as bands).
+		inline VpLaneProducts::P11BandTextures BandTexturesOf(const P11CropProduct& p)
+		{
+			VpLaneProducts::P11BandTextures t;
+			t.s2 = p.terms[2];
+			t.s4 = p.terms[4];
+			t.hasBands = p.bands && t.s2 != nullptr && t.s4 != nullptr;
+			return t;
 		}
 
 		namespace P11CropDetail
@@ -106,7 +122,10 @@ namespace Vpv
 				s = GlslReplaceOnce(s, "ivec2 grid = (re_frame + ivec2(re_block - 1)) / re_block;",
 					"ivec2 grid = (re_rect_hi - re_rect_lo + ivec2(re_block - 1)) / re_block;");
 				s = GlslReplaceOnce(s, "ivec2 f0 = blk * re_block;", "ivec2 f0 = re_rect_lo + blk * re_block;");
-				return GlslReplaceOnce(s, "ivec2 f1 = min(f0 + ivec2(re_block), re_frame);", "ivec2 f1 = min(f0 + ivec2(re_block), re_rect_hi);");
+				s = GlslReplaceOnce(s, "ivec2 f1 = min(f0 + ivec2(re_block), re_frame);", "ivec2 f1 = min(f0 + ivec2(re_block), re_rect_hi);");
+				// The P10 block (plane-anchored, edge re_band_block) that holds this crop block's centre pixel; the .zwyx swizzle stays.
+				return GlslReplaceOnce(s, "texelFetch(re_bands, blk, 0)", "texelFetch(re_bands, clamp((re_rect_lo + blk * re_block"
+					" + ivec2(re_block / 2)) / re_band_block, ivec2(0), re_band_grid - ivec2(1)), 0)");
 			}
 
 			struct Held
@@ -153,6 +172,40 @@ namespace Vpv
 				const int gw = CellsOf(rect.x1 - rect.x0, B), gh = CellsOf(rect.y1 - rect.y0, B);
 				const pl_dispatch dispatch = static_cast<pl_dispatch>(req.gpu->Dispatch());
 
+				// The P10 crop blocks of this rect (the E3a owner variant): the bands of the crop grid. Any miss = no bands, said on the note.
+				std::string bandsWhy;
+				pl_tex p10Blocks = nullptr;
+				int p10B = 0, p10Gw = 0, p10Gh = 0;
+				{
+					const int depth = GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
+					const double p10Scale = GrainSplit::LevelGpu::ScaleForHeight(h);
+					const int p10Block = GrainSplit::Gpu::BlockFor(p10Scale);
+					const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
+						GrainSplit::Gpu::VariantFor(w, h, p10Scale, depth, rect));
+					const GrainSplit::Gpu::Frame* gs = GrainSplit::Gpu::FrameOf(split);
+					const double cu = VpvGpu::CodeUnit(luma, facts->repr.bits, depth);
+					const GrainSplit::Gpu::FitResult fit = split.Ok() ? GrainSplit::Gpu::CheckFit(gs, w, h, p10Block, p10Scale, cu, 0, req.seq, rect)
+						: GrainSplit::Gpu::FitResult::Missing;
+					if (!split.Ok())
+					{
+						const std::string detail = memo.LastCause(VpSkeleton::kP10GrainSplit);
+						bandsWhy = std::string("the P10 crop split is unavailable (") + VpSkeleton::Token(split.cause)
+							+ (detail.empty() ? ")" : ": " + detail + ")");
+					}
+					else if (fit != GrainSplit::Gpu::FitResult::Fits)
+						bandsWhy = "the P10 crop split does not fit this plane / rect / frame";
+					else if (gs->blocks == nullptr || !gs->blocks->params.sampleable || gs->blocks->params.format == nullptr
+						|| gs->blocks->params.format->num_components < 4 || gs->bw <= 0 || gs->bh <= 0 || gs->B <= 0)
+						bandsWhy = "the P10 crop block energy texture is missing or unusable";
+					else
+					{
+						p10Blocks = gs->blocks;
+						p10B = gs->B;
+						p10Gw = gs->bw;
+						p10Gh = gs->bh;
+					}
+				}
+
 				std::string why;
 				VpSkeleton::GpuMemoHandle tap, stand;
 				VpSkeleton::TexShape tapShape;
@@ -185,29 +238,34 @@ namespace Vpv
 					bytes += term.bytes;
 				}
 				const int frame[2] = { w, h }, lo[2] = { rect.x0, rect.y0 }, hi[2] = { rect.x1, rect.y1 };
-				const int block = B, transfer = 0, haveSplit = 0;
+				const int block = B, transfer = 0, haveSplit = p10Blocks != nullptr ? 1 : 0;
+				const int bandBlock = p10B > 0 ? p10B : 1, bandGrid[2] = { p10Gw > 0 ? p10Gw : 1, p10Gh > 0 ? p10Gh : 1 };
 				const RegionEvidence::VisibilityParams vp;
 				const float vis[4] = { 100.0f, float(vp.displayPeakNits), float(vp.kneeShare), float(vp.weber) };
 				const float dark = float(vp.darkNits);
-				const pl_shader_var vars[8] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
+				const pl_shader_var vars[10] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
 					{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
 					{ pl_var_int("re_transfer"), &transfer, true }, { pl_var_int("re_have_split"), &haveSplit, true },
-					{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true } };
+					{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true },
+					{ pl_var_int("re_band_block"), &bandBlock, true }, { pl_var_ivec2("re_band_grid"), bandGrid, true } };
 				const pl_shader_desc desc[8] = { VpvGpu::Sampled("re_src", static_cast<pl_tex>(tap.resource)),
-					VpvGpu::Sampled("re_bands", static_cast<pl_tex>(stand.resource)), VpvGpu::Storage("re_s0", held->product.terms[0]),
+					VpvGpu::Sampled("re_bands", p10Blocks != nullptr ? p10Blocks : static_cast<pl_tex>(stand.resource)),
+					VpvGpu::Storage("re_s0", held->product.terms[0]),
 					VpvGpu::Storage("re_s1", held->product.terms[1]), VpvGpu::Storage("re_s2", held->product.terms[2]),
 					VpvGpu::Storage("re_s3", held->product.terms[3]), VpvGpu::Storage("re_s4", held->product.terms[4]),
 					VpvGpu::Storage("re_s5", held->product.terms[5]) };
 				const std::string body = CropBodyGlsl();
 				if (!VpvGpu::Pass(dispatch, "VideoProcessor P11 crop region block statistics", RegionEvidence::StatsPassTapHeaderGlsl(),
-						body.c_str(), desc, 8, vars, 8, (gw + 7) / 8, (gh + 7) / 8, 0, 8, 8))
+						body.c_str(), desc, 8, vars, 10, (gw + 7) / 8, (gh + 7) / 8, 0, 8, 8))
 					return Decline(out, "the stats pass failed to build or dispatch");
 				held->product.rect = rect;
 				held->product.block = B;
 				held->product.gw = gw;
 				held->product.gh = gh;
-				held->product.bands = false;
-				held->product.note = "no grain-split bands for the crop grid (re_have_split 0); default display facts for terms 3 zw / 4 z";
+				held->product.bands = p10Blocks != nullptr;
+				held->product.note = p10Blocks != nullptr
+					? std::string("grain-split bands from the P10 crop blocks of this rect; default display facts for terms 3 zw / 4 z")
+					: "no grain-split bands for the crop grid (" + bandsWhy + "); default display facts for terms 3 zw / 4 z";
 				out.gpu.resource = &held->product;
 				out.gpu.width = uint32_t(gw);
 				out.gpu.height = uint32_t(gh);

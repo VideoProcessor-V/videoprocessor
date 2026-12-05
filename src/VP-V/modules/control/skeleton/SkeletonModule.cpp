@@ -2826,6 +2826,14 @@ namespace Vpv
 			}
 		}
 
+		VpLaneProducts::LightLevelKernel* SkeletonModule::LightLevelKernelOf(const void* host)
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			if (!st || !st->dispatcher)
+				return nullptr;
+			return static_cast<VpLaneProducts::LightLevelKernel*>(st->dispatcher->KernelOf(VpSkeleton::kP12LightLevel));
+		}
+
 		void SkeletonModule::SetSealObserver(const void* host, SealObserver observer)
 		{
 			if (!host)

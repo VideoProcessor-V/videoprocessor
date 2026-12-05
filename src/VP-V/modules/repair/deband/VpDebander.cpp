@@ -9,6 +9,7 @@
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
 #include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P12CropFill.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
@@ -74,7 +75,11 @@ if (p.x < sz.x && p.y < sz.y) {
         // P12 channel layout (LightLevelBlocks.h): (J_surround, J_local, V, conf).
         // Derived from Barten/Weber contrast visibility V (JNDs per 10-bit code): scale inversely
         // with V, blended by conf so uncalibrated/low-confidence blocks remain light-neutral (1.0).
+#ifdef P12_CROP
+        vec4 ll = texture(p12_light, pos * p12_scale - p12_org);
+#else
         vec4 ll = texture(p12_light, pos * p12_scale);
+#endif
         jnd_scale = mix(1.0, clamp(1.0 / max(ll.z, 1e-3), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
 #endif
         float tex_damp = 1.0;
@@ -998,6 +1003,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			float p11Org[2] = { 0.0f, 0.0f };   // E3b: the crop grid origin in normalised grid units (zero = the lane grid)
 			bool p11Crop = false;
 			float p12Scale[2] = { 0.0f, 0.0f };
+			float p12Org[2] = { 0.0f, 0.0f };   // E3b-2: the P12 crop grid origin in normalised grid units
+			bool p12Crop = false;
 			const float toEdge[2] = { 1.0f / static_cast<float>((std::max)(1, w)), 1.0f / static_cast<float>((std::max)(1, h)) };
 			const float thrCodes10 = static_cast<float>(params.thresholdCodes * std::ldexp(1.0, 10 - safeDepth));
 			float p10Cu = static_cast<float>(codeUnit);
@@ -1050,10 +1057,49 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						if (!p11Crop)
 							memoP11 = VpSkeleton::AcquireResult();
 					}
-					// P12 has no crop owner (it needs the lane's light-level LUT and display facts): the private JND path, visibly.
-					++jndFallbacks;
-					if (frameJndFallback.empty())
-						frameJndFallback = "P12 crop variant not served (the light-level product needs the lane's LUT and display context); private JND path";
+					// E3b-2: the P12 crop owner (computed from the P11 crop product of the same rect, its own per-rect one-pole). A decline
+					// keeps the private JND path and says why (never the uncropped product).
+					std::string p12Why;
+					if (!fieldIsLuma)
+						p12Why = "P12 crop variant not asked: the field scale is not 1 (the crop grid is on the luma plane's own pixels)";
+					else
+					{
+						memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
+							Vpv::Regions::P12VariantFor(lw, lh, lumaRect));
+						const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
+						pl_tex s12c = lp != nullptr ? lp->light : nullptr;
+						if (lp == nullptr)
+						{
+							const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
+							p12Why = std::string("P12 crop variant unavailable (") + VpSkeleton::Token(memoP12.cause)
+								+ (detail.empty() ? ")" : ": " + detail + ")");
+						}
+						else if (!Vpv::Regions::P12CropMatches(*lp, lumaRect) || lp->block != regionBlock)
+							p12Why = "P12 crop product is stamped for another rect or block size (not read)";
+						else if (s12c == nullptr || !s12c->params.sampleable || s12c->params.w != lp->gw || s12c->params.h != lp->gh
+							|| s12c->params.format == nullptr || s12c->params.format->num_components < 4)
+							p12Why = "P12 crop light-level texture missing/unusable";
+						else
+						{
+							p12LightTex = s12c;
+							p12Crop = true;
+							const double spanX = static_cast<double>(regionBlock) * static_cast<double>(lp->gw);
+							const double spanY = static_cast<double>(regionBlock) * static_cast<double>(lp->gh);
+							p12Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
+							p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
+							p12Org[0] = static_cast<float>(static_cast<double>(lumaRect.x0) / spanX);
+							p12Org[1] = static_cast<float>(static_cast<double>(lumaRect.y0) / spanY);
+							++jndHits;
+						}
+						if (!p12Crop)
+							memoP12 = VpSkeleton::AcquireResult();
+					}
+					if (!p12Crop)
+					{
+						++jndFallbacks;
+						if (frameJndFallback.empty())
+							frameJndFallback = p12Why + "; private JND path";
+					}
 					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
 						Vpv::Regions::EdgeMapVariantFor(lw, lh, lumaRect));
 					pl_tex emc = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
@@ -1637,6 +1683,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				v[nv++] = { pl_var_vec2("p11_org"), p11Org, true };
 			if (useP12)
 				v[nv++] = { pl_var_vec2("p12_scale"), p12Scale, true };
+			if (useP12 && p12Crop)
+				v[nv++] = { pl_var_vec2("p12_org"), p12Org, true };
 			if (useEdgeMap)
 				v[nv++] = { pl_var_vec2("to_edge"), toEdge, true };
 			if (useP11 || useEdgeMap)
@@ -1669,6 +1717,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			if (useP11) headerScratch += "#define P11_TENSOR 1\n";
 			if (useP11 && p11Crop) headerScratch += "#define P11_CROP 1\n";
 			if (useP12) headerScratch += "#define P12_JND 1\n";
+			if (useP12 && p12Crop) headerScratch += "#define P12_CROP 1\n";
 			if (useEdgeMap) headerScratch += "#define EDGE_MAP 1\n";
 			if (useSplit)
 			{

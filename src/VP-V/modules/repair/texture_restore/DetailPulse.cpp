@@ -6,6 +6,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
@@ -1265,6 +1266,25 @@ for (int q = 0; q < 4; q++) {
 			bool pict = false;
 			float picRect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 		};
+
+		// E3b-2: where a P11 CROP product sits in the plane (its grid is rect-anchored): the rect origin and size in luma pixels.
+		struct P11CropGeom
+		{
+			bool crop = false;
+			int org[2] = { 0, 0 };
+			int size[2] = { 0, 0 };
+		};
+
+		// The P11 measure body for a crop grid: the same text with the tile clipped to the rect and re-based on its origin (the
+		// crop grid starts at the rect). Built once; a missing pattern appends #error (visible), never a silent change.
+		inline const char* P11CropMeasureBody()
+		{
+			static const std::string body = RegionEvidence::GlslReplaceOnce(RegionEvidence::GlslReplaceOnce(std::string(P11_MEASURE_BODY),
+				"ivec2 t0 = origin;", "ivec2 t0 = max(origin, p11_org) - p11_org;"),
+				"ivec2 t1 = min(origin + ivec2(BLK), sz);",
+				"ivec2 t1 = max(min(min(origin + ivec2(BLK), sz), p11_org + p11_rect_size) - p11_org, t0);");
+			return body.c_str();
+		}
 	}
 
 	struct Module::Impl
@@ -1487,10 +1507,11 @@ for (int q = 0; q < 4; q++) {
 		// false = visible fallback reason in `why` (15c C3b, Rule 4).
 		bool TryAcquireP11BandEnergies(const Params& params, uint64_t seq, const Constants& c, pl_tex luma,
 			bool skipReasonRepeat, bool didDeband, VpSkeleton::AcquireResult& pin,
-			VpLaneProducts::P11BandTextures& texOut, int& p11BlockOut, std::string& why)
+			VpLaneProducts::P11BandTextures& texOut, int& p11BlockOut, P11CropGeom& cropOut, std::string& why)
 		{
 			texOut = VpLaneProducts::P11BandTextures();
 			p11BlockOut = 0;
+			cropOut = P11CropGeom();
 			if (skipReasonRepeat)
 			{
 				why = "repeat frame (picture may differ from source seq)";
@@ -1506,12 +1527,6 @@ for (int q = 0; q < 4; q++) {
 				why = "RGB/multi-component plane (P11 serves YCbCr luma only)";
 				return false;
 			}
-			if (c.pict)
-			{
-				// E3b: the P11 crop product carries no grain-split bands (re_s2/re_s4.w), which this reader requires.
-				why = "active-picture crop: the P11 crop variant carries no grain-split band energies; private path";
-				return false;
-			}
 			if (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0))
 			{
 				why = "input plane rescaled relative to native P11 grid (ScalingRebase active)";
@@ -1522,32 +1537,76 @@ for (int q = 0; q < 4; q++) {
 				why = params.memo == nullptr ? "no skeleton memo bound" : "frame sequence 0 (unkeyed)";
 				return false;
 			}
-			pin = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu);
+			// E3b-2: an active picture crop asks the P11 CROP variant of its rect (luma pixels; picRect is inclusive); the crop product's
+			// grid is rect-anchored and its bands come from the P10 crop blocks of the same rect. A full-plane rect is the plain key.
+			GrainSplit::Gpu::ActiveRect rect;
+			if (c.pict)
+			{
+				rect.x0 = static_cast<int>(c.picRect[0]);
+				rect.y0 = static_cast<int>(c.picRect[1]);
+				rect.x1 = static_cast<int>(c.picRect[2]) + 1;
+				rect.y1 = static_cast<int>(c.picRect[3]) + 1;
+			}
+			const bool cropped = c.pict && !GrainSplit::Gpu::IsFull(rect, c.geometry.w, c.geometry.h);
+			pin = cropped ? params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::P11VariantFor(c.geometry.w, c.geometry.h, rect))
+				: params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu);
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
-				why = std::string("P11 unavailable (") + VpSkeleton::Token(pin.cause) + ")";
+				const std::string detail = cropped ? params.memo->LastCause(VpSkeleton::kP11RegionBlockStats) : std::string();
+				why = std::string(cropped ? "active-picture crop: P11 crop variant unavailable (" : "P11 unavailable (")
+					+ VpSkeleton::Token(pin.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				pin = VpSkeleton::AcquireResult();
 				return false;
 			}
 			const int p11B = RegionEvidence::BlockSizeFor(c.geometry.h);
-			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(c.geometry.w, c.geometry.h, p11B);
-			VpLaneProducts::P11BandTextures bt = VpLaneProducts::ExtractP11BandTextures(pin);
+			RegionEvidence::Grid g = RegionEvidence::MakeGrid(c.geometry.w, c.geometry.h, p11B);
+			VpLaneProducts::P11BandTextures bt;
+			if (cropped)
+			{
+				const Vpv::Regions::P11CropProduct* cp = Vpv::Regions::P11CropOf(pin);
+				if (cp == nullptr || !Vpv::Regions::P11CropMatches(*cp, rect) || cp->block != p11B)
+				{
+					why = "active-picture crop: the P11 crop product is stamped for another rect or block size (not read)";
+					pin = VpSkeleton::AcquireResult();
+					return false;
+				}
+				if (!cp->bands)
+				{
+					why = "active-picture crop: the P11 crop product has no grain-split bands (" + cp->note + "); private path";
+					pin = VpSkeleton::AcquireResult();
+					return false;
+				}
+				bt = Vpv::Regions::BandTexturesOf(*cp);
+				g.gw = cp->gw;
+				g.gh = cp->gh;
+				cropOut.crop = true;
+				cropOut.org[0] = rect.x0;
+				cropOut.org[1] = rect.y0;
+				cropOut.size[0] = rect.x1 - rect.x0;
+				cropOut.size[1] = rect.y1 - rect.y0;
+			}
+			else
+				bt = VpLaneProducts::ExtractP11BandTextures(pin);
 			if (bt.s2 == nullptr || bt.s2->params.w != g.gw || bt.s2->params.h != g.gh)
 			{
-				why = "P11 re_s2 missing or grid mismatch";
+				why = cropped ? "active-picture crop: P11 crop re_s2 missing or grid mismatch" : "P11 re_s2 missing or grid mismatch";
 				pin = VpSkeleton::AcquireResult();
+				cropOut = P11CropGeom();
 				return false;
 			}
 			if (!bt.hasBands)
 			{
 				why = "P11 published without P10 bands (re_have_split == 0)";
 				pin = VpSkeleton::AcquireResult();
+				cropOut = P11CropGeom();
 				return false;
 			}
 			if (bt.s4 == nullptr || bt.s4->params.w != g.gw || bt.s4->params.h != g.gh)
 			{
 				why = "P11 re_s4 missing or grid mismatch";
 				pin = VpSkeleton::AcquireResult();
+				cropOut = P11CropGeom();
 				return false;
 			}
 			texOut = bt;
@@ -1563,7 +1622,8 @@ for (int q = 0; q < 4; q++) {
 			pl_tex statsOut, pl_tex weightOut, pl_tex prevStats, pl_tex ring,
 			bool ahead, int cur, int nValid, int nUse, int sceneRestart, bool aheadValid, std::string& error, pl_tex lowTex = nullptr,
 			float historyKeep2 = 1.0f, bool lowPrecomputed = false, bool lowNormalised = false,
-			const VpLaneProducts::P11BandTextures* p11Tex = nullptr, int p11Block = 0, float aheadKeep2 = 1.0f)
+			const VpLaneProducts::P11BandTextures* p11Tex = nullptr, int p11Block = 0, float aheadKeep2 = 1.0f,
+			const P11CropGeom* p11Crop = nullptr)
 		{
 			const bool fast = (params.fast || lowPrecomputed) && lowTex != nullptr;
 			if (fast && !lowPrecomputed && !LowPass(dispatch, luma, c, lowTex, !ahead, error))
@@ -1579,6 +1639,7 @@ for (int q = 0; q < 4; q++) {
 			const float untrustedShare = static_cast<float>(kVetoUntrustedShare);
 			const float vetoCodes = static_cast<float>(VetoCodes(params.bitrateQuality, params.colorDepth));
 			const float energyJump = static_cast<float>(kTileEnergyJump);
+			const bool p11Cropped = useP11 && p11Crop != nullptr && p11Crop->crop;
 			const int p11Grid[2] = { useP11 ? p11Tex->s2->params.w : 0, useP11 ? p11Tex->s2->params.h : 0 };
 			const float p11CodeScale2 = static_cast<float>(std::pow(2.0, 2 * (params.colorDepth - 10)));
 			{
@@ -1592,7 +1653,7 @@ for (int q = 0; q < 4; q++) {
 				if (useField) d[nd++] = Sampled("field", params.field);
 				if (useP11) d[nd++] = Sampled("p11_s2", p11Tex->s2);
 				if (haveP11S4) d[nd++] = Sampled("p11_s4", p11Tex->s4);
-				pl_shader_var v[14];
+				pl_shader_var v[16];
 				int nv = CodeVars(c, v);
 				if (usePrev && !useField) v[nv++] = { pl_var_float("veto_codes"), &vetoCodes, true };
 				if (usePrev) v[nv++] = { pl_var_float("energy_jump"), &energyJump, true };
@@ -1608,9 +1669,14 @@ for (int q = 0; q < 4; q++) {
 					v[nv++] = { pl_var_int("p11_block"), &p11Block, true };
 					v[nv++] = { pl_var_float("p11_code_scale2"), &p11CodeScale2, true };
 				}
+				if (p11Cropped)
+				{
+					v[nv++] = { pl_var_ivec2("p11_org"), p11Crop->org, true };
+					v[nv++] = { pl_var_ivec2("p11_rect_size"), p11Crop->size, true };
+				}
 				const std::shared_ptr<const std::string> header = c.headers->MeasureHeader(
 					c.rgb, c.pict, fast, lowNormalised, ahead, usePrev, useField, useP11, haveP11S4);
-				const char* body = useP11 ? P11_MEASURE_BODY : (fast ? FAST_MEASURE_BODY : MEASURE_BODY);
+				const char* body = p11Cropped ? P11CropMeasureBody() : (useP11 ? P11_MEASURE_BODY : (fast ? FAST_MEASURE_BODY : MEASURE_BODY));
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: measure (look-ahead)" : "VideoProcessor detail pulse: measure",
 					*header, body, d, nd, v, nv, fast ? c.fastShmem : MeasureShmem(c), c.tilesX, c.tilesY, ahead ? -1 : 0))
 				{
@@ -1895,9 +1961,11 @@ for (int q = 0; q < 4; q++) {
 			VpSkeleton::AcquireResult memoP11;
 			VpLaneProducts::P11BandTextures p11Tex;
 			int p11Block = 0;
+			P11CropGeom p11Crop;
 			{
 				std::string p11Why;
-				if (TryAcquireP11BandEnergies(params, params.sequence, c, luma, false, upstreamModified, memoP11, p11Tex, p11Block, p11Why))
+				if (TryAcquireP11BandEnergies(params, params.sequence, c, luma, false, upstreamModified, memoP11, p11Tex, p11Block, p11Crop,
+						p11Why))
 				{
 					++p11EnergyHits;
 					lastP11EnergyFallback.clear();
@@ -1911,7 +1979,7 @@ for (int q = 0; q < 4; q++) {
 			if (!MeasureAndReduce(dispatch, luma, params, c, m.stats[next], m.weight,
 				consecutive && m.stats[m.statsIndex] ? m.stats[m.statsIndex] : nullptr, m.ring,
 				false, slot, nValid, nUse, sceneRestart, aheadAllowed, error, activeLow, historyKeep2, lowFromMemo, lowFromMemo,
-				p11Tex.s2 ? &p11Tex : nullptr, p11Block, aheadKeep2))
+				p11Tex.s2 ? &p11Tex : nullptr, p11Block, aheadKeep2, &p11Crop))
 			{
 				++failures;
 				m.decided = false;
@@ -2036,9 +2104,10 @@ for (int q = 0; q < 4; q++) {
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
 		int p11Block = 0;
+		P11CropGeom p11Crop;
 		{
 			std::string p11Why;
-			if (TryAcquireP11BandEnergies(params, sequence, c, luma, false, didDeband, memoP11, p11Tex, p11Block, p11Why))
+			if (TryAcquireP11BandEnergies(params, sequence, c, luma, false, didDeband, memoP11, p11Tex, p11Block, p11Crop, p11Why))
 			{
 				++p11EnergyHits;
 				lastP11EnergyFallback.clear();
@@ -2052,7 +2121,7 @@ for (int q = 0; q < 4; q++) {
 		m.aheadSequence = 0;
 		if (!MeasureAndReduce(dispatch, luma, params, c, m.aheadStats, m.aheadWeight, nullptr, m.ring,
 			true, 0, 0, 0, 0, false, error, lowFromMemo ? memoLowTex : (params.fast ? m.low : nullptr), 1.0f, lowFromMemo, lowFromMemo,
-			p11Tex.s2 ? &p11Tex : nullptr, p11Block))
+			p11Tex.s2 ? &p11Tex : nullptr, p11Block, 1.0f, &p11Crop))
 		{
 			++failures;
 			return false;
@@ -2109,9 +2178,10 @@ for (int q = 0; q < 4; q++) {
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
 		int p11Block = 0;
+		P11CropGeom p11Crop;
 		{
 			std::string p11Why;
-			if (TryAcquireP11BandEnergies(params, sequence, c, luma, false, false, memoP11, p11Tex, p11Block, p11Why))
+			if (TryAcquireP11BandEnergies(params, sequence, c, luma, false, false, memoP11, p11Tex, p11Block, p11Crop, p11Why))
 			{
 				++p11EnergyHits;
 				lastP11EnergyFallback.clear();
@@ -2125,7 +2195,7 @@ for (int q = 0; q < 4; q++) {
 		m.aheadSequence = 0;
 		if (!MeasureAndReduce(dispatch, luma, params, c, m.aheadStats, m.aheadWeight, nullptr, m.ring,
 			true, 0, 0, 0, 0, false, error, lowFromMemo ? memoLowTex : (params.fast ? m.low : nullptr), 1.0f, lowFromMemo, lowFromMemo,
-			p11Tex.s2 ? &p11Tex : nullptr, p11Block))
+			p11Tex.s2 ? &p11Tex : nullptr, p11Block, 1.0f, &p11Crop))
 		{
 			++failures;
 			return false;
