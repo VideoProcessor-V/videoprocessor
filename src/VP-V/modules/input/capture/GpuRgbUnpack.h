@@ -33,12 +33,11 @@
 //         formatter writes (its integer coefficients and rounding; 10-bit
 //         code << 6; R12 full range, R210 limited), so the matcher sees the
 //         same values as on the converted path.
-// The user's source_range override as the unpack sees it.
-enum class RangeOverride : uint8_t { Auto, Full, Limited };
-
 class GpuRgbUnpack
 {
 public:
+	// The user's source_range override as the unpack sees it.
+	enum class RangeOverride : uint8_t { Auto, Full, Limited };
 	// The rgb texture as libplacebo must read it: levels, color depth and shift (sample depth is always 16).
 	struct TextureRepr
 	{
@@ -46,9 +45,14 @@ public:
 		int colorDepth;
 		int bitShift;
 	};
-	static RangeOverride ParseRange(const std::string& sourceRange)
+	// "full" / "limited" / "auto" (or empty); any other text is Auto and sets *recognised to false so the caller can report it.
+	static RangeOverride ParseRangeOverride(const std::string& sourceRange, bool* recognised = nullptr)
 	{
-		return sourceRange == "full" ? RangeOverride::Full : sourceRange == "limited" ? RangeOverride::Limited : RangeOverride::Auto;
+		if (recognised)
+			*recognised = sourceRange.empty() || sourceRange == "auto" || sourceRange == "full" || sourceRange == "limited";
+		if (sourceRange == "full")
+			return RangeOverride::Full;
+		return sourceRange == "limited" ? RangeOverride::Limited : RangeOverride::Auto;
 	}
 	GpuRgbUnpack(pl_log log, pl_gpu gpu);
 	~GpuRgbUnpack();

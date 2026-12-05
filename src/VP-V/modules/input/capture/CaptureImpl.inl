@@ -556,7 +556,14 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 	const double uploadCpuStart = PassTimerHook::Hook::NowMs();
 	EarlyTake take;
 	const pl_tex early = VpvImpl::EarlyTexture(*this, payload, slot, &take);
-	drawRgbRange = GpuRgbUnpack::ParseRange(vpvSettings.sourceRange);
+	bool rangeRecognised = true;
+	drawRgbRange = GpuRgbUnpack::ParseRangeOverride(vpvSettings.sourceRange, &rangeRecognised);
+	if (!rangeRecognised && unknownSourceRangeLogged != vpvSettings.sourceRange)
+	{
+		unknownSourceRangeLogged = vpvSettings.sourceRange;
+		DebugLog::Log("VP-V source_range '%s' is not full, limited or auto; treated as auto",
+			vpvSettings.sourceRange.c_str());
+	}
 	bool unpacked = rgbUnpack->Unpack(
 		raw->rawEncoding,
 		bt2020,

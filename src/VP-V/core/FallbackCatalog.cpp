@@ -986,7 +986,7 @@ namespace FallbackCatalog
 	}
 
 	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
-		bool optionNativeOff, bool gpuFailed)
+		bool nativeRgbIngestOn, bool gpuFailed)
 	{
 		if (!notApplied)
 			return Released("source range override");
@@ -998,8 +998,8 @@ namespace FallbackCatalog
 			: encoding == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "BGRA";
 		std::string reason = "source_range " + setting + " is not applied: " + name +
 			" is converted on the CPU to 10-bit 4:2:0 with the format's own range";
-		if (optionNativeOff)
-			reason += "; turn native_rgb_ingest on to apply it";
+		if (!nativeRgbIngestOn)
+			reason += "; turn native_rgb_ingest on";
 		else if (gpuFailed)
 			reason += "; the GPU unpack failed this session";
 		return Engaged("source range override", reason);

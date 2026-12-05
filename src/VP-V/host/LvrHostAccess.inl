@@ -761,7 +761,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 namespace VpvLvrHelpers
 {
 	// The GPU RGB unpack's texture as libplacebo must read it: derived from what the kernel wrote (GpuRgbUnpack::Repr).
-	inline void SetKernelRgbRepr(pl_frame& image, VideoFrameEncoding enc, RangeOverride range)
+	inline void SetKernelRgbRepr(pl_frame& image, VideoFrameEncoding enc, GpuRgbUnpack::RangeOverride range)
 	{
 		const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(enc, range);
 		image.repr.sys = PL_COLOR_SYSTEM_RGB;
@@ -3142,7 +3142,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	{
 		s->SyncFallback(FallbackCatalog::SourceRangeOverride(
 			rangeNotApplied, s->vpvSettings.sourceRange, state.videoFrameEncoding,
-			!s->vpvSettings.nativeRgbIngest, s->rgbGpuFailed.load(std::memory_order_acquire)));
+			s->vpvSettings.nativeRgbIngest, s->rgbGpuFailed.load(std::memory_order_acquire)));
 		s->sourceRangeRowEngaged = rangeNotApplied;
 	}
 
