@@ -8,6 +8,7 @@
 // detach; Close with a reader attached leaves nothing to read.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 
 #include <d3d11_4.h>
@@ -334,7 +335,11 @@ namespace VideoProcessorTest
 		// Negative control (first): a dead reader whose detach completes in time - no timeout, the slot comes straight back.
 		// RED on the base: DetachReaderLocked releases every slot after the timeout (readerReleaseValue = 0 and the reader
 		// fence dropped), so the next Upload hands the slot out while the reader's GPU may still read it.
-		// Not covered here (no pinned name in the spec): the visible "early upload: reader detach timed out (N)" entry.
+		// Visible (round 2, blue's names): FallbackCatalog::EarlyUploadReaderDetach(N) built from the pool's
+		// Stats::readerDetachTimeouts is released at N == 0 and engaged as id "early upload reader detach" with the reason
+		// "early upload: reader detach timed out (N)" at N > 0 (the catalog function is pure; its sync site,
+		// CaptureImpl.inl SyncEarlyUpload, is a reviewer check). While a timed-out detach is still pending on the GPU,
+		// AttachReader refuses visibly (false, LastError non-empty); once the fence completed it accepts again.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DetachTimeoutKeepsTheSlotUntilTheReaderFenceCompletes)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -403,6 +408,9 @@ namespace VideoProcessorTest
 				L"negative control: a reader that signals in time is no timeout");
 			EarlyUpload::SlotHandle b = UploadWhenFree(early, frames[1], rowBytes, height);
 			Assert::IsTrue(b != nullptr, L"negative control: detached in time, the slot comes back");
+			const FallbackCatalog::Decision inTime = FallbackCatalog::EarlyUploadReaderDetach(early.GetStats().readerDetachTimeouts);
+			Assert::AreEqual(std::string("early upload reader detach"), inTime.id);
+			Assert::IsFalse(inTime.engaged, L"negative control: no timeout, no fallback entry");
 
 			// 2. A reader that never signals in time: its queue waits on the blocker after acquiring the slot.
 			Assert::IsTrue(early.AttachReader(reader), wide().c_str());
@@ -416,12 +424,23 @@ namespace VideoProcessorTest
 			Assert::IsFalse(early.HasReader(), L"the reader is detached");
 			Assert::IsTrue(StaysHeld(early, frames[2], rowBytes, height),
 				L"timed-out detach: the slot is not handed out before the reader's release fence completes");
+			const unsigned long long timeouts = early.GetStats().readerDetachTimeouts;
+			const FallbackCatalog::Decision timedOut = FallbackCatalog::EarlyUploadReaderDetach(timeouts);
+			Assert::AreEqual(std::string("early upload reader detach"), timedOut.id);
+			Assert::IsTrue(timedOut.engaged, L"a timed-out detach is a visible fallback entry");
+			Assert::IsTrue(timedOut.reason.find("early upload: reader detach timed out (" + std::to_string(timeouts) + ")") != std::string::npos,
+				std::wstring(timedOut.reason.begin(), timedOut.reason.end()).c_str());
+			Assert::IsFalse(early.AttachReader(reader), L"a timed-out detach still pending on the GPU: AttachReader refuses");
+			Assert::IsFalse(early.LastError().empty(), L"the refusal is visible (LastError names it)");
 
 			// 3. The reader's queue goes on: its final release completes and the slot comes back.
 			release.Now();
 			EarlyUpload::SlotHandle c = UploadWhenFree(early, frames[3], rowBytes, height);
 			Assert::IsTrue(c != nullptr, L"the reader's fence completed: the slot comes back");
 			Assert::AreEqual<uint64_t>(timeoutsBefore + 1, early.GetStats().readerDetachTimeouts, L"no further timeout");
+			Assert::IsTrue(early.AttachReader(reader), (L"the fence completed: AttachReader accepts again: " + wide()).c_str());
+			early.DetachReader();
+			Assert::AreEqual<uint64_t>(timeoutsBefore + 1, early.GetStats().readerDetachTimeouts, L"an idle reader detaches in time");
 			c.reset();
 			early.Close();
 		}
