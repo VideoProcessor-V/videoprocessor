@@ -261,6 +261,25 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 - S8 (`PrefillTargetLocked`): reduction. The `AlphaQueuePolicy::ClampDesiredDepthToCapacity(` line is Bill's text again; first and last lines stay wrapped.
 - S2, S4, S5, S6, S7 and the S1/S8 changed lines stay in place; justification in D:/codex/vp-handover/p3-audit/p-bill-2-spec.md.
 
+## SW-TOOLS records (2026-12-05, branch claude/sw-tools)
+
+- **S09 N7, Bill's beta GPU tests run against VP-V's patched libplacebo.** The Beta projects (`VideoProcessor-VPRendererBeta`,
+  `VideoProcessor-BetaTests`, `VideoProcessor-BetaTestsHost`, and `VideoProcessor-Test` when `VPTestLibplacebo=beta`) are
+  compiled and linked against the sidecar `src/VP-V/third_party/libplacebo-vpv` (include, lib) and stage its
+  `libplacebo-388.dll` beside the test binaries, through `src/VP-V/build/Vpv.Directory.Build.targets` (section 3,
+  `VpvStagePatchedLibplacebo`); Bill's `3rdparty/libplacebo-beta` is left untouched. So Bill's own beta GPU tests (for example
+  `BetaParametersTests`) exercise the VP-V fork patches (DR-M-LIBPLACEBO: limited-range clamp keeping BTB/WTW, rgba32f FBOs),
+  not an unpatched upstream build. This is the intended single-beta setup, not a divergence in Bill's test code (0 Bill test
+  edits); no separate unpatched-libplacebo lane exists or is planned.
+- **L-4, `LibplaceboPluginVideoRenderer.cpp:504-508` (`SetPostStallResetTelemetrySuppressedUntil`).** A five-line out-of-line
+  method body, every line tagged `// VPV-HOOK`, inside Bill's file. It is a VP-V-ADDED method on Bill's class (declared in
+  `LibplaceboPluginVideoRenderer.h:72` as a VPV-HOOK line, overriding the empty virtual added to `IRenderer.h:181`; it forwards to `m_renderer`), not an edit of any
+  Bill line, so it has no `bill-line-edits.json` entry (that register holds only changed or wrapped Bill lines); it is counted
+  in the honest H2 hook-lines baseline (`docs/audit/hook-lines-baseline.json`). Scope of the "0 out-of-line Bill methods under
+  src/VP-V/" claim (`docs/audit/regraft-landed.json`, gate 5 OUT-OF-LINE-BILL-METHOD of `tools/check_bill_statements.py`): it
+  covers only non-test files UNDER `src/VP-V/` that define a method of a Bill-owned class. It does NOT say that no VP-V method
+  body is defined in a Bill file; such bodies (this one) are hook lines, bounded by the hook-lines ratchet.
+
 ## Open (not yet a row)
 
 (e2) and (e3) items are in the sweep note, section 5: `D:\codex\videoprocessor\skeleton-notes\divergence-sweep-firstpass.md`. They become rows only after the owner decides revert, gate, or register.
