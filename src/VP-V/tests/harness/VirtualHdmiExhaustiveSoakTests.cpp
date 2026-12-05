@@ -4527,6 +4527,130 @@ namespace VideoProcessorTest
 			// B2: Session succeeded cleanly — allow %TEMP% manifest cleanup unless keep/custom dir requested!
 			manifestScope.MarkSessionPassed();
 		}
+
+		// X4 A-6 follow-up (train reviewer): the deband-yield ORDER through the REAL host. ApplyVpvSettingsToImpl
+		// (LvrHostAccess.inl) must run RefreshDebandYield BEFORE its `if (renderParams.deband_params)` grain block, so that a
+		// live un-yield (deband_vp on -> off) restores Bill's snapshot first and the block then grades its grain
+		// (deband_grain off -> grain 0). Observable: libplacebo's deband grain on a flat grey picture (dithering, temporal
+		// dither and VP's debander off after the toggle): grain 0 renders flat, Bill's grain (pl_deband_default_params.grain,
+		// Bill's AUTO deband from the high-quality preset) renders uniform noise.
+		//
+		// Mutation A (RefreshDebandYield moved after the block): at the live un-yield deband_params is still null (yielded),
+		// so the block is skipped; the refresh then restores Bill's snapshot WITH Bill's grain and nothing grades it, so the
+		// post-toggle capture carries Bill's grain: it matches the positive control leg G, not the trigger-off leg N -> FAIL.
+		// Ordering guarantee: Bill's own live profile intent (which would re-project and re-grade after a VP-V apply) is
+		// only queued when Bill's settings change; the legs differ only in vpv.cfg keys, and the test asserts that no Bill
+		// live update was queued, so ApplyVpvSettingsToImpl is the last writer of the deband params after the toggle.
+		//
+		// Mutation B (the LvrHostThunk.inl template capturing Bill's deband AFTER its Original return) has NO observable
+		// through the real host, so this test cannot catch it: within one ImplState the pathway never changes (a VP-V <->
+		// Original switch is ApplyPolicy::RestartRenderer, and Build makes a new Impl, so a new ImplState), and
+		// PrepareGpuDevice applies the settings BEFORE the initialization projection. On VP-V the capture runs either way;
+		// on Original the snapshot's only reader is RefreshDebandYield(original=true), which restores values equal to Bill's
+		// current projection (correct) or does nothing (mutated): bit-identical pixels. Reported to the integrator.
+		//
+		// Legs (one flat P010 grey frame, 1920x1080, no Bill config change between them):
+		//   G  positive control: deband_vp off, deband_grain on   -> Bill's grain visible (the observable works).
+		//   N  negative control (the yield's trigger off): deband_vp off, deband_grain off -> no yield, flat.
+		//   S  subject: deband_vp on (yield; "yields" log line), live -> the N config (un-yield; "restored" line) -> flat.
+		// Bar (derived from the two controls, not fitted): S must lie nearer N than G, and G - N must be at least half the
+		// predicted grain sigma (uniform noise of grain/1000 of the 10-bit code range: sigma = range / sqrt(12)).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock)
+		{
+			const char* const kTestName = "DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock";
+			FootageSessionEnv env;
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-a6"))
+				return;
+			const char* const kYields = "libplacebo deband: yields to VP's debander (deband_vp_exclusive)";
+			const char* const kRestored = "libplacebo deband: restored (VP's debander no longer replaces it)";
+			const char* const kBillLiveQueued = "libplacebo live profile update queued for render thread";
+			const std::vector<std::vector<BYTE>> pool = { BuildUniformLumaFrameP010(1920, 1080, 512) };
+
+			auto writeCfg = [&](const std::string& name, const char* input) {
+				SoakProfileSections sec = MakeProbeSec(input);
+				sec.base.clear();   // Bill's defaults: deband_strength auto + deband AUTO (the yield's eligibility)
+				const std::string path = env.shotsFolder->Path() + "\\" + name;
+				std::ofstream out(path, std::ios::trunc);
+				out << sec.Build("gpu", true);
+				return path;
+			};
+			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: on\n");
+			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+
+			const int kToggleFrame = 14;
+			auto options = [&](const std::string& name, const std::string& cfg) {
+				SoakLegOptions opt;
+				opt.name = name;
+				opt.plainConfig = true;
+				opt.configText = ReadFileText(cfg);
+				opt.encoding = VideoFrameEncoding::P010;
+				opt.applySnapshotBeforeBuild = true;
+				opt.totalFrames = 30;
+				opt.warmupFrames = 6;
+				opt.captureAtFrames = { 24 };
+				return opt;
+			};
+			auto findLine = [](const SoakLegResult& leg, const char* text) {
+				for (size_t i = 0; i < leg.log.size(); ++i)
+					if (leg.log[i].find(text) != std::string::npos)
+						return static_cast<long long>(i);
+				return -1LL;
+			};
+			const RectInt roi{ 480, 270, 1440, 810 };   // the picture's centre, away from every edge
+			auto sigmaOf = [&](const std::string& label, const SoakLegResult& leg) {
+				CapturedImage10 img;
+				const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[0], 1920, 1080, &img, true);
+				Assert::IsTrue(cv.valid && img.Valid(), WideOf(label + ": invalid capture").c_str());
+				const double sigma = MeasureHighPassGrainStd(img, roi).sigmaY;
+				Logger::WriteMessage((label + " sigmaY=" + std::to_string(sigma) + "\n").c_str());
+				return sigma;
+			};
+
+			const SoakLegResult legG = RunSoakLeg(options("A6-G-GrainOn", cfgGrainOn), pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-G-GrainOn", legG, 1u);
+			const SoakLegResult legN = RunSoakLeg(options("A6-N-TriggerOff", cfgOff), pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-N-TriggerOff", legN, 1u);
+			Assert::AreEqual(-1LL, findLine(legN, kYields), WideOf("negative control: no yield with deband_vp off\n" + LogTail(legN.log)).c_str());
+
+			bool toggled = false, toggleRestart = true, toggleLive = false;
+			SoakLegOptions optS = options("A6-S-LiveUnyield", cfgYield);
+			optS.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+				std::memcpy(slotBuf.data(), pool[0].data(), (std::min)(pool[0].size(), slotBuf.size()));
+				if (f == kToggleFrame)
+				{
+					ApplyConfigLiveOrAssert(*h.renderer, cfgOff, toggleRestart, toggleLive, "A6 live un-yield (deband_vp on -> off)");
+					toggled = true;
+				}
+				return FrameAction{};
+			};
+			const SoakLegResult legS = RunSoakLeg(optS, pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-S-LiveUnyield", legS, 1u);
+			Assert::IsTrue(toggled && !toggleRestart, L"the un-yield must be a live settings apply (no renderer restart)");
+			const long long yieldAt = findLine(legS, kYields);
+			const long long restoredAt = findLine(legS, kRestored);
+			Assert::IsTrue(yieldAt >= 0, WideOf("subject: the yield engaged (\"" + std::string(kYields) + "\")\n" + LogTail(legS.log)).c_str());
+			Assert::IsTrue(restoredAt > yieldAt,
+				WideOf("subject: the live un-yield restored libplacebo's deband (\"" + std::string(kRestored) + "\")\n" + LogTail(legS.log)).c_str());
+			Assert::AreEqual(-1LL, findLine(legS, kBillLiveQueued),
+				WideOf("precondition: no Bill live profile update may follow the VP-V apply (it would re-grade the grain and hide the "
+					"order)\n" + LogTail(legS.log)).c_str());
+
+			const double sigmaG = sigmaOf("A6-G", legG);
+			const double sigmaN = sigmaOf("A6-N", legN);
+			const double sigmaS = sigmaOf("A6-S", legS);
+			const double predicted = pl_deband_default_params.grain / 1000.0 * 1023.0 / std::sqrt(12.0);
+			Assert::IsTrue(sigmaG - sigmaN >= predicted / 2.0,
+				WideOf("positive control: Bill's grain must be visible on the flat picture (G=" + std::to_string(sigmaG) + " N=" +
+					std::to_string(sigmaN) + " predicted=" + std::to_string(predicted) + ")").c_str());
+			Assert::IsTrue(sigmaS <= sigmaN + (sigmaG - sigmaN) / 2.0,
+				WideOf("after the live un-yield with deband_grain off libplacebo's deband must run grain 0 (S=" + std::to_string(sigmaS) +
+					" N=" + std::to_string(sigmaN) + " G=" + std::to_string(sigmaG) +
+					"): the yield refresh ran after the deband-params grain block").c_str());
+		}
 	};
 }
 
