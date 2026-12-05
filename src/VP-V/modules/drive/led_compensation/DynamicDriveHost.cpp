@@ -1010,6 +1010,9 @@ namespace LedDrive
 			snprintf(panText, sizeof(panText), ", pan damping %.2f", panDamp);
 			out += panText;
 		}
+		const std::string restoreStatus = led->RestoreStatus();
+		if (!restoreStatus.empty())
+			out += ", " + restoreStatus;
 		const unsigned long long cntrLate = led->CntrPrepositionLate();
 		if (cntrLate > 0)
 			out += ", CNTR pre-position late: " + std::to_string(cntrLate);

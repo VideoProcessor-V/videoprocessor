@@ -375,7 +375,6 @@ namespace VideoProcessorTest
                 { "intent_motion", { "off", "on" }, { "auto", "true", "1", "" } },
                 { "intent_motion_policy", { "display", "ease_fast", "ease_slow", "visibility", "metadata" },
                     { "on", "off", "ease", "Display only", "" } },
-                { "ambient_adapt", { "off", "on" }, { "auto", "yes", "" } },
                 { "intent_black", { "off", "report", "led_protect" }, { "on", "protect", "led", "" } },
                 { "intent_display", { "off", "report" }, { "on", "led_protect", "" } } };
             for (const auto& c : choices)
@@ -389,7 +388,7 @@ namespace VideoProcessorTest
             const Number numbers[] = {
                 { "intent_motion_min", 0.0, 1.0 }, { "intent_motion_min_shot_s", 0.5, 30.0 },
                 { "intent_ease_s", 0.0, 5.0 },
-                { "ambient_adapt_strength", 0.0, 1.0 }, { "ambient_screen_reflect", 0.0, 1.0 },
+                { "ambient_screen_reflect", 0.0, 1.0 },
                 { "ambient_max_black_nits", 0.0, 10.0 }, { "ambient_tau_up_s", 1.0, 600.0 },
                 { "ambient_tau_down_s", 1.0, 1800.0 } };
             for (const auto& n : numbers)
@@ -404,6 +403,21 @@ namespace VideoProcessorTest
                 for (const char* v : { "abc", "", "on" })
                     Assert::IsFalse(ValidateVpvProfileKey("input", key, v), wide(key.c_str()).c_str());
             }
+            // CF-C AMBIENT (owner 2026-11-12, 2026-12-05 10:18): ambient_adapt and ambient_adapt_strength are retired VP-V keys
+            // (RetiredSettings::FindVpvKey): an old file still loads with any value and the keys do nothing. Their choice /
+            // range rows above were removed with the live keys.
+            for (const char* key : { "ambient_adapt", "ambient_adapt_strength" })
+            {
+                const RetiredSettings::Key* retired = RetiredSettings::FindVpvKey(key);
+                Assert::IsNotNull(retired, wide(key).c_str());
+                Assert::AreEqual(std::string("retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap"),
+                    std::string(retired->replacement), wide(key).c_str());
+                for (const char* v : { "on", "off", "auto", "yes", "", "-1", "0.5" })
+                    Assert::IsTrue(ValidateVpvProfileKey("input", key, v), wide(key).c_str());
+            }
+            Assert::IsNull(RetiredSettings::FindVpvKey("ambient_screen_reflect"), L"negative control: the kept [ambient] keys stay live");
+            Assert::IsFalse(ValidateVpvProfileKey("input", "ambient_screen_reflect", "2"),
+                L"negative control: a kept [ambient] key still rejects an out-of-range value");
             // Unknown intent-like keys stay rejected.
             for (const char* key : { "intent_motion_policies", "ambient_adapt_mode", "intent_black_mode", "intent_displays" })
                 Assert::IsFalse(ValidateVpvProfileKey("input", key, "on"), wide(key).c_str());

@@ -361,6 +361,7 @@ namespace TdV2
 		int cellsH = 0;
 		size_t activeRefCount = 0;            // Number of references fused (peaks + carry)
 		size_t guardViolationCells = 0;       // Layer-4 TdGuardPort interventions
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 		size_t focusVetoCells = 0;            // Focus-change cells vetoed (M/H)
 		size_t nonFiniteCells = 0;            // Unique cells closed to zero on non-finite input
 		size_t singularCells = 0;             // Unique cells closed to zero on singular covariance solve
@@ -405,6 +406,9 @@ namespace TdV2
 		// Pass 4 telemetry (Rule 4 visible off-state / mask observability):
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 	};
 
 	// ---- Corner-Tapered Spatial-Only Bilinear Weight Interpolation (Zero New Constants) ----

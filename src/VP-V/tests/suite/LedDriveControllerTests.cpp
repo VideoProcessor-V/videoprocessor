@@ -5,9 +5,13 @@
 #include <VP-V/modules/drive/projector_control/ProjectorDriver.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -200,6 +204,108 @@ namespace
 			// the oracle covers every APL (76, 82, 88 and 94 included).
 		}
 	};
+
+	// S05 N6 (SW-DRIVE): the golden fixture test-fixtures\led-script-ramp. The owner's script
+	// (tools\led-reference\main_vp.py, whose rules are beta_22.py's) was run once, unchanged, through
+	// tools\led_script_sim.py on ramp-timeline.csv (the 200-frame synthetic brightness ramp of
+	// ScriptControllerWireParityOn200FrameBrightnessRamp, one frame per 100 ms); the command line is in the golden
+	// files' '#' header. Golden: ramp-golden_ticks.csv (every script loop: the frame its screenshot saw, the targets
+	// tp / tc it chose) and ramp-golden_commands.csv (every LPW1 / CNTR it sent, timed on the virtual clock).
+	std::string RampFixtureFolder()
+	{
+		std::string path = __FILE__;
+		std::replace(path.begin(), path.end(), '/', '\\');
+		const size_t at = path.rfind("\\src\\VP-V\\tests\\");
+		return path.substr(0, at) + "\\test-fixtures\\led-script-ramp\\";
+	}
+
+	// The data rows of a fixture CSV: '#' lines and the column header skipped, cells split at commas.
+	std::vector<std::vector<std::string>> ReadFixtureRows(const std::string& path)
+	{
+		std::vector<std::vector<std::string>> rows;
+		std::ifstream in(path);
+		bool header = true;
+		for (std::string line; std::getline(in, line);)
+		{
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
+			if (line.empty() || line[0] == '#')
+				continue;
+			if (header)
+			{
+				header = false;
+				continue;
+			}
+			std::vector<std::string> cells;
+			std::stringstream row(line);
+			for (std::string cell; std::getline(row, cell, ',');)
+				cells.push_back(cell);
+			rows.push_back(cells);
+		}
+		return rows;
+	}
+
+	struct GoldenParity
+	{
+		int loops = 0;
+		int differ = 0;            // loops whose targets or commands differ from the script's
+		std::wstring first;        // the first divergence
+	};
+
+	// ScriptController ticked once per script loop, on exactly the frame that loop's screenshot saw (the timeline's
+	// apl / max: the script truncates the mean, int(mean), and tests max >= 215 as ScriptController does), compared
+	// loop by loop with the script: its targets (tp, tc) and the commands it sent from that loop until the next.
+	// The same rule-level comparison as LedScriptCorrelationTests section A, on a checked-in golden instead of a
+	// live run of the script.
+	GoldenParity CompareWithGolden(const LedDriveConfig& config, const std::vector<std::vector<std::string>>& timeline,
+		const std::vector<std::vector<std::string>>& ticks, const std::vector<std::vector<std::string>>& commands)
+	{
+		GoldenParity parity;
+		ScriptController controller(config);
+		controller.Reset(255, 50);   // the script's start: LPW1 255, CNTR 50
+		size_t next = 0;
+		while (next < commands.size() && !ticks.empty() && std::stod(commands[next][0]) < std::stod(ticks[0][0]))
+			++next;
+		for (size_t i = 0; i < ticks.size(); ++i)
+		{
+			const std::vector<std::string>& tick = ticks[i];
+			const size_t frame = static_cast<size_t>(std::stoi(tick[1]));
+			FrameStats stats;
+			stats.apl = std::stod(timeline[frame][1]);
+			stats.maximum = std::stoi(timeline[frame][2]);
+			const ControllerOutput out = controller.Tick(stats);
+			std::vector<std::pair<std::string, int>> mine, theirs;
+			if (out.lightCommand >= 0)
+				mine.push_back({ "LPW1", out.lightCommand });
+			for (const ContrastStep& step : out.contrastSchedule)
+				mine.push_back({ "CNTR", step.contrast });
+			const double until = i + 1 < ticks.size() ? std::stod(ticks[i + 1][0]) : 1e18;
+			while (next < commands.size() && std::stod(commands[next][0]) < until)
+			{
+				theirs.push_back({ commands[next][1], std::stoi(commands[next][2]) });
+				++next;
+			}
+			++parity.loops;
+			const bool targets = out.lightTarget == std::stoi(tick[5]) && out.contrastTarget == std::stoi(tick[6]);
+			if (targets && mine == theirs)
+				continue;
+			++parity.differ;
+			if (parity.first.empty())
+			{
+				std::wstring text = L"first divergence at loop " + std::to_wstring(i) + L" (frame " + std::to_wstring(frame) +
+					L"): script targets " + std::wstring(tick[5].begin(), tick[5].end()) + L"/" +
+					std::wstring(tick[6].begin(), tick[6].end()) + L", VP " + std::to_wstring(out.lightTarget) + L"/" +
+					std::to_wstring(out.contrastTarget) + L"; script sent";
+				for (const auto& c : theirs)
+					text += L" " + std::wstring(c.first.begin(), c.first.end()) + L" " + std::to_wstring(c.second);
+				text += L"; VP would send";
+				for (const auto& c : mine)
+					text += L" " + std::wstring(c.first.begin(), c.first.end()) + L" " + std::to_wstring(c.second);
+				parity.first = text;
+			}
+		}
+		return parity;
+	}
 }
 
 namespace VideoProcessorTest
@@ -583,6 +689,45 @@ namespace VideoProcessorTest
 					(L"wire command mismatch at index " + std::to_wstring(i)).c_str());
 			Assert::IsTrue(highlightDivergences > 0,
 				L"negative control: altered highlight threshold must diverge on highlight frames");
+		}
+
+		// S05 N6 (SW-DRIVE; Gemini G9c): the wire parity test above builds its expected wire from ScriptController
+		// itself, so a rule defect in ScriptController cannot fail it. Here the reference is the owner's script:
+		// its loop-by-loop targets and commands on the same 200-frame ramp, generated once by led_script_sim.py and
+		// checked in (test-fixtures\led-script-ramp). Bar: exact equality on every loop (the rules are integer
+		// arithmetic on the same truncated mean and maximum; LedScriptCorrelationTests section A demands the same).
+		// GREEN at the base if ScriptController is the script's copy (a gap test). Negative controls (rule 14): two
+		// rule mutants made through the configuration ScriptController reads - the highlight level (215 -> 30: the
+		// 45-60 APL band's CNTR target turns 50 instead of 51) and the dimming step table (100:9, 0:3 instead of the
+		// script's) - must each diverge from the golden, so the comparison can fail.
+		TEST_METHOD(ScriptControllerMatchesTheScriptSimulatorGoldenOnTheRamp)
+		{
+			const std::string folder = RampFixtureFolder();
+			const auto timeline = ReadFixtureRows(folder + "ramp-timeline.csv");
+			const auto ticks = ReadFixtureRows(folder + "ramp-golden_ticks.csv");
+			const auto commands = ReadFixtureRows(folder + "ramp-golden_commands.csv");
+			Assert::AreEqual<size_t>(200, timeline.size(), L"fixture: the 200-frame ramp");
+			Assert::IsTrue(ticks.size() >= 30, L"fixture: the script's loops over the 20 s ramp");
+			Assert::IsTrue(commands.size() >= 2 * ticks.size(), L"fixture: the script's commands");
+			for (const auto& row : ticks)
+				Assert::IsTrue(row.size() == 7 && std::stoi(row[1]) >= 0 && std::stoi(row[1]) < 200, L"fixture: tick rows");
+			// The script's start, before its first loop: LPW1 255 then CNTR 50 (ScriptController::Reset(255, 50)).
+			Assert::IsTrue(commands[0][1] == "LPW1" && commands[0][2] == "255" && commands[1][1] == "CNTR" &&
+				commands[1][2] == "50", L"fixture: the script's start");
+
+			LedDriveConfig config;
+			const GoldenParity golden = CompareWithGolden(config, timeline, ticks, commands);
+			Assert::AreEqual(static_cast<int>(ticks.size()), golden.loops);
+			Assert::AreEqual(0, golden.differ, golden.first.c_str());
+
+			LedDriveConfig highlightMutant = config;
+			highlightMutant.scriptHighlightCode = 30;
+			Assert::IsTrue(CompareWithGolden(highlightMutant, timeline, ticks, commands).differ > 0,
+				L"negative control: a highlight-level mutant must diverge from the script");
+			LedDriveConfig stepMutant = config;
+			Assert::IsTrue(ParseStepTable("100:9, 0:3", stepMutant.stepsDown));
+			Assert::IsTrue(CompareWithGolden(stepMutant, timeline, ticks, commands).differ > 0,
+				L"negative control: a dimming-step mutant must diverge from the script");
 		}
 	};
 }

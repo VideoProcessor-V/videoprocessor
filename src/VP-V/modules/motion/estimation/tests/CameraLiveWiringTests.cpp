@@ -134,7 +134,56 @@ namespace CameraLiveWiringTestsNs
 		bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
 		bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
 		bool FlowIsCpuResident() const override { return false; }
-		bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+		// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads ONLY the camera stream (CameraSeedFieldOf for the bridge,
+		// CameraFlowOf for the ahead fit). By default the fake's camera stream answers exactly as its shared one (the interface
+		// default), so every test above is unchanged; cameraSeedMissing / cameraFlowMissing make the camera stream answer none while
+		// the shared stream still answers. flowPairs: FlowOf / CameraFlowOf answer a pair for every seq (no backward vectors, so
+		// CopyAhead judges it Incomplete: proof the pair was read, without a GPU).
+		bool cameraSeedMissing = false;
+		bool cameraFlowMissing = false;
+		bool flowPairs = false;
+		mutable int flowOfCalls = 0, cameraFlowOfCalls = 0, cameraSeedCalls = 0;
+		std::vector<int16_t> rawForward = std::vector<int16_t>(2 * 2 * 2, 0);
+		bool PairView(uint64_t seq, VpMotion::FlowView& v) const
+		{
+			if (!flowPairs || seq == 0)
+				return false;
+			v = VpMotion::FlowView();
+			v.from = seq - 1;
+			v.to = seq;
+			v.gridW = 2;
+			v.gridH = 2;
+			v.engineW = 8;
+			v.engineH = 8;
+			v.cellEnginePx = 4;
+			v.rawUnitsPerEnginePx = 32;
+			v.enginePxToSource = 2.0;
+			v.enginePxToSourceY = 2.0;
+			v.blockSize = 8;
+			v.blockSizeY = 8;
+			v.rawForward = rawForward.data();
+			return true;
+		}
+		bool FlowOf(uint64_t seq, VpMotion::FlowView& v) const override
+		{
+			++flowOfCalls;
+			return PairView(seq, v);
+		}
+		bool CameraFlowOf(uint64_t seq, VpMotion::FlowView& v) const override
+		{
+			++cameraFlowOfCalls;
+			return !cameraFlowMissing && PairView(seq, v);
+		}
+		bool CameraSeedFieldOf(uint64_t seq, VpMotion::SeedField& out) const override
+		{
+			++cameraSeedCalls;
+			if (cameraSeedMissing)
+			{
+				out = VpMotion::SeedField();   // NotSeeded: the camera stream has no pair (not a cut)
+				return false;
+			}
+			return SeedFieldOf(seq, out);
+		}
 		void SetPreEstimateHook(VpMotion::IPreEstimateHook* h) override
 		{
 			if (onSet)
@@ -530,6 +579,64 @@ namespace VideoProcessorTest
 			c.host = rig.Host();
 			Assert::IsTrue(rig.ext.OnCommand(c, "camera", "status", reply));
 			Assert::IsTrue(reply.find("camera fit skipped this pair (cut: no seed)") != std::string::npos);
+		}
+
+		// P-NVOF-SPLIT (owner decision 2026-12-05): the bridge seed comes ONLY from the camera stream. The shared stream has a seed
+		// (SeedFieldOf answers) but the camera stream has none (CameraSeedFieldOf answers none): the camera graph is not built from the
+		// shared seed and the visible camera_fit "needs the optical-flow seed" entry says why.
+		// Fails on the base: the bridge read SeedFieldOf (the shared, hinted stream's seed), so the graph was built (LiveBuilt true).
+		// Negative control: the camera stream's seed returns -> it is used (LiveBuilt) and the entry is released.
+		TEST_METHOD(TheBridgeSeedComesOnlyFromTheCameraStream)
+		{
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n");
+			rig.engine.seeded = true;
+			rig.engine.cameraSeedMissing = true;
+			rig.Start(4);
+			Assert::IsTrue(rig.engine.cameraSeedCalls > 0, L"the bridge asked the camera stream");
+			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()), L"the shared stream's seed is never the camera's bridge seed");
+			const std::string want = std::string("camera_fit: ") + CameraLink::kSeedAbsentText;
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), want.c_str()), L"no camera seed is a visible camera_fit entry");
+			rig.engine.cameraSeedMissing = false;
+			for (int64_t s = 5; s <= 8; ++s)
+				rig.Frame(s);
+			Assert::IsTrue(rig.ext.LiveBuilt(rig.Host()), L"negative control: the camera stream's seed is used");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), "optical-flow seed"), L"released with the camera seed");
+		}
+
+		// P-NVOF-SPLIT (owner decision 2026-12-05): the ahead fit reads ONLY the camera stream's pair (CameraFlowOf). The shared stream
+		// answers a pair for every frame (FlowOf), the camera stream answers none: the ahead poll sees NoPair (nothing read, nothing
+		// counted: aheadSubmitted / aheadIncomplete / aheadLayout stay 0) and FlowOf is never called by the camera.
+		// Fails on the base: TakeAhead read FlowOf (flowOfCalls > 0) and judged the shared pair (aheadIncomplete > 0).
+		// Negative control: the camera stream answers the same pair -> it is read and judged (aheadIncomplete > 0), FlowOf still unused.
+		TEST_METHOD(TheAheadFitReadsOnlyTheCameraStream)
+		{
+			const std::string cfg = std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_ahead_fit=on\n";
+			const auto judged = [](const CameraLink::CameraLinkCore* core) {
+				const CameraLink::FitCounters& c = core->Counters();
+				return c.aheadSubmitted.load() + c.aheadIncomplete.load() + c.aheadLayout.load();
+			};
+			{
+				Rig rig(cfg);
+				rig.engine.flowPairs = true;
+				rig.engine.cameraFlowMissing = true;
+				rig.Start(8);
+				CameraLink::CameraLinkCore* core = rig.ext.CoreOf(rig.Host());
+				Assert::IsNotNull(core);
+				Assert::IsTrue(core->AheadActive(), L"the ahead fit is on (camera seed present, not deterministic)");
+				Assert::IsTrue(rig.engine.cameraFlowOfCalls > 0, L"the ahead poll asked the camera stream");
+				Assert::AreEqual(0, rig.engine.flowOfCalls, L"the camera never reads the shared (hinted) pair");
+				Assert::AreEqual<uint64_t>(0, judged(core), L"no camera pair: NoPair, nothing taken from the shared stream");
+			}
+			{
+				Rig rig(cfg);
+				rig.engine.flowPairs = true;
+				rig.Start(8);
+				CameraLink::CameraLinkCore* core = rig.ext.CoreOf(rig.Host());
+				Assert::IsNotNull(core);
+				Assert::IsTrue(core->AheadActive());
+				Assert::IsTrue(judged(core) > 0, L"negative control: the camera stream's pair is read and judged");
+				Assert::AreEqual(0, rig.engine.flowOfCalls, L"still never the shared pair");
+			}
 		}
 
 		// ---- camera-live step 2: the lag bridge on the lease path -------------------------------------------------------------

@@ -85,6 +85,7 @@
     "src/VP-V/modules/motion/estimation/tests/P3FieldViewTests.cpp",
     "src/VP-V/modules/motion/estimation/VectorDemand.h",
     "src/VP-V/modules/motion/estimation/tests/VectorDemandTests.cpp",
+    "src/VP-V/modules/motion/estimation/tests/VectorDemandStartersTests.cpp",
     "src/VP-V/modules/motion/estimation/VectorDemandProducts.h",
     "src/VP-V/modules/motion/estimation/tests/VectorDemandProductsTests.cpp",
     "src/VP-V/modules/motion/estimation/global_model/CameraProducts.h",
@@ -96,6 +97,7 @@
     "src/VP-V/core/FrameAnalysisValidity.h",
     "src/VP-V/modules/motion/estimation/VectorEngineInterface.h",
     "src/VP-V/modules/motion/estimation/ProducerPlan.h",
+    "src/VP-V/modules/motion/estimation/DejudderExtrasGate.h",
     "src/VP-V/modules/motion/estimation/OnDemandEstimate.h",
     "src/VP-V/modules/motion/estimation/OnDemandIssue.h",
     "src/VP-V/modules/motion/estimation/ProducerJobs.h",
@@ -228,7 +230,9 @@
     "src/VP-V/modules/motion/estimation/DitherVectorSource.h",
     "src/VP-V/modules/motion/estimation/tests/OutputDomainSearchTests.cpp",
     "src/VP-V/modules/motion/estimation/tests/DitherVectorSourceTests.cpp",
-    "src/VP-V/modules/motion/estimation/tests/CameraTestSeamTests.cpp",
+    "src/VP-V/modules/motion/estimation/tests/CameraTestSeamTests.cpp"
+  ],
+  "parked_files": [
     "src/VP-V/modules/motion/estimation/fast_objects/README.md",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h",

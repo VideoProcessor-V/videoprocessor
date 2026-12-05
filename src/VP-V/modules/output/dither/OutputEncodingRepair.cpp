@@ -8,10 +8,20 @@
 
 namespace OutputEncodingRepair
 {
+	bool DisabledBy(const pl_render_errors& errors)
+	{
+		for (int i = 0; i < errors.num_disabled_hooks; ++i)
+			if (errors.disabled_hooks && errors.disabled_hooks[i] == kSignature)
+				return true;
+		return false;
+	}
+
 	bool Needed(const std::vector<const pl_hook*>& hooks, const pl_render_errors* errors,
-		enum pl_lut_type targetLut)
+		enum pl_lut_type targetLut, const DisableLatch* latch)
 	{
 		if (targetLut == PL_LUT_CONVERSION)
+			return false;
+		if (latch && latch->Disabled())
 			return false;
 #if PL_API_VER >= 377
 		// The VP Renderer Beta's libplacebo (master, API 377) applies the
@@ -44,7 +54,7 @@ namespace OutputEncodingRepair
 		hook.input = PL_HOOK_SIG_TEX;
 		hook.priv = this;
 		hook.hook = &Hook::Run;
-		hook.signature = 0x56504F5554524550ull;   // "VPOUTREP"
+		hook.signature = kSignature;   // "VPOUTREP"
 	}
 
 	pl_hook_res Hook::Run(void* priv, const pl_hook_params* params)

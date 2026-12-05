@@ -46,23 +46,24 @@ public:
     const ReadbackCounters& Counters() const { return counters_; }
 
     // Inspection & lifecycle helpers for non-blocking async readback owners (S#2 / R2).
-    bool HasInFlight(uint64_t seq) const
+    // LN-4: every lookup is keyed by (epoch, seq). epoch defaults to 0 (callers with no epoch are unchanged).
+    bool HasInFlight(uint64_t seq, uint64_t epoch = 0) const
     {
         for (size_t i = 0; i < slots_.size(); ++i)
-            if (slots_[i].state == State::Copying && slots_[i].seq == seq)
+            if (slots_[i].state == State::Copying && slots_[i].seq == seq && slots_[i].epoch == epoch)
                 return true;
         return false;
     }
 
-    bool HasReady(uint64_t seq) const
+    bool HasReady(uint64_t seq, uint64_t epoch = 0) const
     {
         for (size_t i = 0; i < slots_.size(); ++i)
-            if (slots_[i].state == State::Ready && slots_[i].seq == seq)
+            if (slots_[i].state == State::Ready && slots_[i].seq == seq && slots_[i].epoch == epoch)
                 return true;
         return false;
     }
 
-    bool HasPending(uint64_t seq) const { return HasInFlight(seq) || HasReady(seq); }
+    bool HasPending(uint64_t seq, uint64_t epoch = 0) const { return HasInFlight(seq, epoch) || HasReady(seq, epoch); }
 
     bool HasFreeSlot() const
     {
@@ -99,6 +100,7 @@ public:
                 device_->Discard(int(i));
             slots_[i].state = State::Free;
             slots_[i].seq = 0;
+            slots_[i].epoch = 0;
         }
         for (size_t i = 0; i < recentFailed_.size(); ++i) {
             recentFailed_[i].valid = false;
@@ -145,7 +147,7 @@ public:
     }
 
     // Needs a Free buffer (lowest index first). False: none free (counted) or the copy failed.
-    bool Submit(ProductId product, uint64_t seq)
+    bool Submit(ProductId product, uint64_t seq, uint64_t epoch = 0)
     {
         if (device_ == nullptr)
             return false;
@@ -158,6 +160,7 @@ public:
             }
             slots_[i].state = State::Copying;
             slots_[i].seq = seq;
+            slots_[i].epoch = epoch;
             ClearFailedSeq(seq);
             ++counters_.submitted;
             return true;
@@ -189,12 +192,13 @@ public:
 
     // Ready(seq): map without waiting; null keeps it Ready (counted) unless the slot failed (reclaimed).
     // On success consume, unmap, free, and free Ready results older than `seq - keepOlder` (stale, counted).
-    bool Take(uint64_t seq, const std::function<void(const void*, size_t)>& consume, uint64_t keepOlder = 0)
+    // LN-4: only a slot of the same epoch is returned; a Ready slot of an older epoch is stale (freed with the sweep).
+    bool Take(uint64_t seq, const std::function<void(const void*, size_t)>& consume, uint64_t keepOlder = 0, uint64_t epoch = 0)
     {
         if (device_ == nullptr)
             return false;
         for (size_t i = 0; i < slots_.size(); ++i) {
-            if (slots_[i].state != State::Ready || slots_[i].seq != seq)
+            if (slots_[i].state != State::Ready || slots_[i].seq != seq || slots_[i].epoch != epoch)
                 continue;
             size_t bytes = 0;
             const void* p = device_->MapNoWait(int(i), &bytes);
@@ -218,7 +222,8 @@ public:
             slots_[i].seq = 0;
             ++counters_.taken;
             for (size_t j = 0; j < slots_.size(); ++j)
-                if (slots_[j].state == State::Ready && slots_[j].seq < seq && (seq - slots_[j].seq) > keepOlder) {
+                if (slots_[j].state == State::Ready &&
+                    (slots_[j].epoch < epoch || (slots_[j].epoch == epoch && slots_[j].seq < seq && (seq - slots_[j].seq) > keepOlder))) {
                     device_->Discard(int(j));
                     slots_[j].state = State::Free;
                     slots_[j].seq = 0;
@@ -233,6 +238,7 @@ private:
     struct Slot {
         State state = State::Free;
         uint64_t seq = 0;
+        uint64_t epoch = 0;
     };
     struct FailedEntry {
         uint64_t seq = 0;
