@@ -248,7 +248,7 @@ namespace Vpv
                 u.toggles.push_back({ "detail_pulse_fast", "Detail pulse: fast path", { "on", "off" }, "repair.texture_restore" });
                 u.toggles.push_back({ "low_bitrate_handling", "Deband reacts to compression", { "auto", "off", "on" }, "repair.deband" });
                 u.toggles.push_back({ "cut_soft_reset", "Soft reset on a near-cut (high bar)", { "on", "off" }, "repair.texture_restore" });
-                u.toggles.push_back({ "temporal_detail", "Temporal detail (library ready, not wired to live renderer yet)", { "off", "shadow", "on" }, "repair.encoding" });
+                u.toggles.push_back({ "temporal_detail", "Temporal detail (read path wired (shadow); picture pass not connected yet)", { "off", "shadow", "on" }, "repair.encoding" });
                 u.toggles.push_back({ "td_limit_kappa", "Temporal detail: output limit strictness (kappa)", { "1.0", "1.5", "2.0", "2.5", "3.0" }, "repair.encoding" });
                 u.toggles.push_back({ "td_mode", "Temporal detail: 8x8 residual mode (inactive when transform unknown)", { "cell", "strict" }, "repair.encoding" });
                 u.toggles.push_back({ "td_overlay", "Temporal detail: diagnostic overlay", { "off", "weights", "maps", "focus", "motion" }, "repair.encoding" });

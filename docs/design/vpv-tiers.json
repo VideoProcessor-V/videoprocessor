@@ -453,7 +453,7 @@
         },
         {
           "key": "temporal_detail",
-          "label": "Temporal detail (library ready, not wired to live renderer yet)",
+          "label": "Temporal detail (read path wired (shadow); picture pass not connected yet)",
           "values": [
             "off",
             "shadow",
