@@ -11,6 +11,8 @@
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 
+#include <limits>
+
 namespace QualityPattern
 {
 	// C++14 out-of-line definitions for ODR-used static constexpr class members.
@@ -707,6 +709,15 @@ namespace QualityPattern
 			window_[targetIdx].emitted = true;
 		outDec.flushedBeforeCut = std::move(pendingFlushed);
 		return outDec;
+	}
+
+	FrameRoleDecision FrameRoleDetector::PushMissingEvidence(uint64_t seq, int sourceBits)
+	{
+		FrameRoleEvidence ev;
+		ev.seq = seq;
+		ev.sourceBits = sourceBits;
+		ev.qualityScore = std::numeric_limits<double>::quiet_NaN();   // the non-finite closure of PushAndClassify
+		return PushAndClassify(ev);
 	}
 
 	std::vector<FrameRoleDecision> FrameRoleDetector::FlushEndOfStream()
