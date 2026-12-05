@@ -96,6 +96,7 @@ namespace VpMotion
 			out.liveGridH = live->params.h;
 			return true;
 		}
+		std::string LiveCameraSeedError() const override { return dejudder ? dejudder->CameraSeedError() : std::string(); }
 		bool LiveCameraSeed(Seed& out) const override
 		{
 			Dejudder::MotionWarp::SeedState s;

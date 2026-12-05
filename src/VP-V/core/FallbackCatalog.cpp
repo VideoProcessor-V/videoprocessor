@@ -264,13 +264,13 @@ namespace FallbackCatalog
 	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable)
 	{
 		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the shared pair stream (de-judder, interpolation and "
-			"every other consumer; the everyday setting governs it, also while the camera fit is on); camera fit: ";
+			"every other consumer; the everyday setting governs it, also while the camera fit is on); ";
 		if (!cameraActive)
-			s += "inactive, no second session";
+			s += "camera fit inactive, no second session";
 		else if (cameraUnavailable)
-			s += "its own optical-flow stream is unavailable (the second session could not open)";
+			s += "camera fit active: its own optical-flow stream is unavailable (the second session could not open)";
 		else
-			s += std::string("its own optical-flow session, ") + (cameraOn ? "hinted by the diagnostic setting" : "unhinted");
+			s += std::string("camera fit active: its own optical-flow session, ") + (cameraOn ? "hinted by the diagnostic setting" : "unhinted");
 		s += std::string(" (settings: camera fit ") + (cameraOn ? "ON" : "off") + ", everyday " + (otherOn ? "ON" : "off") +
 			"; defaults camera off, everyday ON; VP_NVOF_TEMPORAL_HINTS=1 is the camera diagnostic opt-in)";
 		return s;
@@ -288,7 +288,7 @@ namespace FallbackCatalog
 		if (!wanted || open)
 			return Released("nvof camera session");
 		return Engaged("nvof camera session", "camera fit needs its own optical-flow session: " + (error.empty() ? std::string("it is not open") : error) +
-			"; the camera fit is paused (it never reads the shared, hinted stream); the other motion consumers are unaffected");
+			"; the camera fit gets no input from it and never reads the shared, hinted stream; the other motion consumers are unaffected");
 	}
 
 	Decision MotionEnginePressure(bool pressured)

@@ -509,12 +509,18 @@ namespace VpMotion
 				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn,
 					hs.camera == MotionAhead::CameraSessionState::Failed));
 			}
-			const std::string sessionKey = sessionFailed ? sessionError : std::string();
-			if (sessionFailed != motionCameraSessionShown || sessionKey != motionCameraSessionShownError)
+			// A camera seed the matcher could not make (its conversion failed) is shown on the same entry: the camera fit does not
+			// gate on it (the ahead pair may still serve), but the cause is never log-only.
+			const std::string seedError = (producer && cameraWanted && !cameraGatedBase && !sessionFailed && matcher_) ?
+				matcher_->LiveCameraSeedError() : std::string();
+			const bool entryShown = sessionFailed || !seedError.empty();
+			const std::string entryError = sessionFailed ? sessionError :
+				(seedError.empty() ? std::string() : "the camera seed could not be made: " + seedError);
+			if (entryShown != motionCameraSessionShown || entryError != motionCameraSessionShownError)
 			{
-				motionCameraSessionShown = sessionFailed;
-				motionCameraSessionShownError = sessionKey;
-				host.SyncFallback(FallbackCatalog::NvofCameraSession(cameraWanted && !cameraGatedBase, !sessionFailed, sessionError));
+				motionCameraSessionShown = entryShown;
+				motionCameraSessionShownError = entryError;
+				host.SyncFallback(FallbackCatalog::NvofCameraSession(cameraWanted && !cameraGatedBase, !entryShown, entryError));
 			}
 		}
 		// Batch B (plan-motion-engine-switch.md (b)): optical-flow pairs are EXPECTED when the optical-flow producer is configured and
