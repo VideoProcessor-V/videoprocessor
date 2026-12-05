@@ -328,6 +328,30 @@ namespace SourcePlanesSlotTestsNs
 			Assert::IsTrue(SourcePlanes::SlotScopedCount(&hostKey) == 1u, L"VP-V: the just-rendered frame kept for its slot");
 			Assert::IsTrue(r.Acquire(51).Ok(), L"VP-V: served in the slot");
 		}
+
+		// R8-M3: a Begin of the SAME seq (a re-render / cadence repeat of the frame just presented) drops the kept slot set; the
+		// frame is served again only from its new Entrance offer. Fails on the pre-R8-M3 code (it dropped kept sets only at a Begin of
+		// a different seq): SlotScopedCount stays 1 and the plane first asked after the same-seq Begin is served from the stale set.
+		// Negative control: after the re-render's own Entrance the frame is served again (from the fresh offer, not the kept set).
+		TEST_METHOD(SameSeqBeginDropsTheKeptSlotSet)
+		{
+			static int hostKey = 0;
+			SlotRig r(&hostKey);
+			r.RenderAndPresent(60);
+			Assert::IsTrue(SourcePlanes::SlotScopedCount(&hostKey) == 1u, L"precondition: frame 60 kept for its slot");
+
+			r.Begin(60);   // the same seq begins again (re-render)
+			Assert::IsTrue(SourcePlanes::SlotScopedCount(&hostKey) == 0u, L"a Begin of the same seq drops the kept set");
+			// Chroma: a key not acquired before, so the owner fill must look for a set; none may be left.
+			const AcquireResult stale = r.Acquire(60, 2);
+			Assert::IsTrue(!stale.Ok() && stale.gpu.resource != &r.chroma,
+				L"after the same-seq Begin the kept set is not served (before this frame's Entrance)");
+
+			// Negative control: the re-render's Entrance offers the frame again and it is served from that offer.
+			r.Entrance(60);
+			const AcquireResult fresh = r.Acquire(60);
+			Assert::IsTrue(fresh.Ok() && fresh.gpu.resource == &r.luma, L"after the re-render's Entrance the frame is served again");
+		}
 	};
 
 	// GPU: a queued P010 frame's luma is served in the slot with the slot's GPU context (memo-owned R16, Window scope) and equals
