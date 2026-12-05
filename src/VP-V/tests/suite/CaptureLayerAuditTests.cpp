@@ -31,8 +31,8 @@ namespace CaptureLayerAuditEotfScan
 	std::string RepoRoot()
 	{
 		std::string path = __FILE__;
-		std::replace(path.begin(), path.end(), '/', '\');
-		path.resize(path.rfind("\src\\") + 1);
+		std::replace(path.begin(), path.end(), '/', '\\');
+		path.resize(path.rfind("\\src\\") + 1);
 		return path;
 	}
 
@@ -396,7 +396,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(DeckLinkReservedEotfIsFilteredBeforeTranslate)
 		{
 			using namespace CaptureLayerAuditEotfScan;
-			const std::string text = ReadSource("src\VideoProcessor-Lib\blackmagic_decklink\BlackMagicDeckLinkCaptureDevice.cpp");
+			const std::string text = ReadSource("src\\VideoProcessor-Lib\\blackmagic_decklink\\BlackMagicDeckLinkCaptureDevice.cpp");
 			Assert::IsFalse(text.empty(), L"BlackMagicDeckLinkCaptureDevice.cpp is readable from the repository root");
 			size_t calls = 0;
 			size_t assignments = 0;

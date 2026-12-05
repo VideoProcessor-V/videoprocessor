@@ -317,7 +317,7 @@ namespace TdHostConnectionTestsNs
 			VpvRenderer::Fields originalOn = FieldsWith("on");
 			originalOn.pipelineOriginalPathway = true;
 			const VpvRenderer::Fields shadow = FieldsWith("shadow");   // ruling 12-05: a placeholder until the picture pass exists
-			for (const VpvRenderer::Fields* s : { &defaults, &originalOn, &shadow })
+			for (const VpvRenderer::Fields* s : std::initializer_list<const VpvRenderer::Fields*>{ &defaults, &originalOn, &shadow })
 			{
 				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(*s);
 				Assert::IsFalse(plan.next.Runs(td), L"TD off / Original / shadow: the TD slot runs no pass and registers no hook");
