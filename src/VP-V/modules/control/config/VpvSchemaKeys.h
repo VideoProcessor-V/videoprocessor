@@ -168,6 +168,8 @@ namespace ProfileSchemaHooks
 				return V(IsChoice(value, { "on", "off" }));
 			// W2-C5b: render-time pairs on the producer's session while idle (auto = not on the low-latency path).
 			if (key == "optical_flow_on_demand") return V(IsChoice(value, { "auto", "on", "off" }));
+			// CFA-3B: P3 made once per queued pair in the post-present slot (auto = off until the S1 acceptance row).
+			if (key == "motion_estimate_ahead_spare") return V(IsChoice(value, { "auto", "on", "off" }));
 			// VP's 50/60p frame interpolation (docs/VP-interpolator-50-60-plan.md): off by default.
 			if (key == "interpolation") return V(IsChoice(value, { "off", "auto", "always" }));
 			if (key == "interpolation_fallback") return V(IsChoice(value, { "hold", "blend" }));

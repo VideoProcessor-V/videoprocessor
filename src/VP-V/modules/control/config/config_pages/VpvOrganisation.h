@@ -127,6 +127,7 @@ namespace Vpv
 			{ "motion", "shaping", "De-judder shaping (yours; the slider does not set these)",
 				"Fade matching, pulldown handling and the motion-vector options: independent of the amount.", true, false, {
 				{ K::Section, "dejudder" }, { K::Toggle, "dejudder_estimate_ahead" }, { K::Toggle, "optical_flow_on_demand" },
+				{ K::Toggle, "motion_estimate_ahead_spare" },
 				{ K::Row, "optical_flow_global" }, { K::Row, "optical_flow_global_fallback" }, { K::Row, "optical_flow_fb_check" },
 				{ K::Row, "source_class" } } },
 			{ "motion", "render_ahead_tuning", "Render ahead: tuning", "How render ahead budgets its early frames. Used only while render ahead is on.", true, false, {

@@ -846,6 +846,15 @@ namespace VpvRendererSettings
 				DebugLog::Log("profile '%s': invalid optical_flow_on_demand '%s'; keeping %s",
 					rule.section.c_str(), raw.c_str(), settings.opticalFlowOnDemand.c_str());
 		}
+		if (config.TryGetString(rule.section, "motion_estimate_ahead_spare", raw))
+		{
+			const std::string v = ConfigFile::NormalizeName(raw);
+			if (v == "auto" || v == "on" || v == "off")
+				settings.motionEstimateAheadSpare = v;
+			else
+				DebugLog::Log("profile '%s': invalid motion_estimate_ahead_spare '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.motionEstimateAheadSpare.c_str());
+		}
 		if (config.TryGetString(rule.section, "temporal_dither", raw))
 		{
 			const std::string v = ConfigFile::NormalizeName(raw);
@@ -1478,6 +1487,7 @@ namespace VpvRendererSettings
 			<< settings.opticalFlowCostTrust << '|'
 			<< settings.opticalFlowFbCheck << '|'
 			<< settings.opticalFlowOnDemand << '|'
+			<< settings.motionEstimateAheadSpare << '|'
 			<< static_cast<int>(settings.interpolationGrain) << '|'
 			<< settings.dejudderSourceWarpCatmull << '|'
 			<< settings.nlsSamplingCatmull << '|'
@@ -1752,6 +1762,7 @@ namespace VpvRendererSettings
 		currentTransport.opticalFlowCostTrust = next.opticalFlowCostTrust;
 		currentTransport.opticalFlowFbCheck = next.opticalFlowFbCheck;
 		currentTransport.opticalFlowOnDemand = next.opticalFlowOnDemand;
+		currentTransport.motionEstimateAheadSpare = next.motionEstimateAheadSpare;
 		currentTransport.interpolationGrain = next.interpolationGrain;
 		currentTransport.dejudderSourceWarpCatmull = next.dejudderSourceWarpCatmull;
 		currentTransport.nlsSamplingCatmull = next.nlsSamplingCatmull;
@@ -1888,6 +1899,7 @@ namespace VpvRendererSettings
 		changed(current.opticalFlowCostTrust != next.opticalFlowCostTrust, "optical_flow_cost_trust");
 		changed(current.opticalFlowFbCheck != next.opticalFlowFbCheck, "optical_flow_fb_check");
 		changed(current.opticalFlowOnDemand != next.opticalFlowOnDemand, "optical_flow_on_demand");
+		changed(current.motionEstimateAheadSpare != next.motionEstimateAheadSpare, "motion_estimate_ahead_spare");
 		changed(current.interpolationGrain != next.interpolationGrain, "interpolation_grain");
 		changed(current.dejudderSourceWarpCatmull != next.dejudderSourceWarpCatmull, "dejudder_source_warp_filter");
 		changed(current.nlsSamplingCatmull != next.nlsSamplingCatmull, "nls_sampling");
@@ -2067,6 +2079,7 @@ namespace VpvRendererSettings
 		<< "optical_flow_cost_trust=" << (s.opticalFlowCostTrust ? "on" : "off") << "\n"
 		<< "optical_flow_fb_check=" << (s.opticalFlowFbCheck ? "on" : "off") << "\n"
 		<< "optical_flow_on_demand=" << s.opticalFlowOnDemand << "\n"
+		<< "motion_estimate_ahead_spare=" << s.motionEstimateAheadSpare << "\n"
 		<< "motion=" << motionFingerprint << "\n"
 		<< "interpolation_grain=" << InterpolationPolicy::Name(s.interpolationGrain) << "\n"
 		<< "dejudder_source_warp_filter=" << (s.dejudderSourceWarpCatmull ? "catmull" : "bilinear") << "\n"
