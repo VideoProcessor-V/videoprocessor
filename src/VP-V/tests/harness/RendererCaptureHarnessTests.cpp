@@ -367,6 +367,47 @@ namespace
 				if (line.find(text) != std::string::npos) return true;
 			return false;
 		}
+		// PKG-INA1: both texts on ONE log line (a "Fallbacks engaged: " heading names its rows on its own line).
+		bool LoggedOnOneLine(const std::string& a, const std::string& b) const
+		{
+			for (const std::string& line : log)
+				if (line.find(a) != std::string::npos && line.find(b) != std::string::npos) return true;
+			return false;
+		}
+		// PKG-INA1 T3: the last DV black episode ("presenting black" followed by "trusted DV picture restored") and
+		// whether a "Fallbacks engaged: " heading naming "Dolby Vision metadata (" was logged inside it. PlanOutputs runs
+		// before RenderLocked, so the engaging heading of the first black frame comes just BEFORE that frame's "presenting
+		// black" line, and the releasing heading just before "restored": the episode is counted from the previous trusted
+		// picture (or the DV lock, whichever is later) to the restore line.
+		struct DvBlackEpisode { bool found = false, listed = false; size_t begin = 0, black = 0, restore = 0; };
+		DvBlackEpisode LastDvBlackEpisode() const
+		{
+			DvBlackEpisode e;
+			const size_t none = static_cast<size_t>(-1);
+			size_t black = none;
+			for (size_t i = 0; i < log.size(); ++i)
+			{
+				if (log[i].find("Dolby Vision transition: presenting black") != std::string::npos)
+					black = i;
+				else if (black != none && log[i].find("Dolby Vision transition: trusted DV picture restored") != std::string::npos)
+				{
+					e.found = true;
+					e.black = black;
+					e.restore = i;
+					black = none;
+				}
+			}
+			if (!e.found)
+				return e;
+			for (size_t i = 0; i < e.black; ++i)
+				if (log[i].find("Dolby Vision transition: trusted") != std::string::npos ||
+					log[i].find("Dolby Vision RGB tunnel: CRC-validated") != std::string::npos)
+					e.begin = i + 1;
+			for (size_t i = e.begin; i < e.restore && !e.listed; ++i)
+				e.listed = log[i].find("Fallbacks engaged: ") != std::string::npos &&
+					log[i].find("Dolby Vision metadata (") != std::string::npos;
+			return e;
+		}
 		std::wstring Tail() const
 		{
 			std::string text;
@@ -4631,6 +4672,27 @@ namespace Tests
 				Assert::IsTrue(r.Logged("Dolby Vision transition: trusted DV picture restored"), (std::wstring(name) + L": picture restored\n" + r.Tail()).c_str());
 				Assert::IsFalse(r.Logged("Alpha conversion failed"), (std::wstring(name) + L": no conversion failure\n" + r.Tail()).c_str());
 				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), (std::wstring(name) + L": no unrecoverable picture\n" + r.Tail()).c_str());
+				// PKG-INA1 T3 (no silent fallbacks): while the picture is black for the lost header / DM, the row is
+				// listed by the renderer's per-frame call site (PlanOutputs), on one heading line, inside the episode;
+				// it is released by the end of the run. This is the only check that PlanOutputs runs on black frames.
+				const RunResult::DvBlackEpisode episode = r.LastDvBlackEpisode();
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": black episode lines " + std::to_string(episode.begin) +
+					".." + std::to_string(episode.black) + ".." + std::to_string(episode.restore) + ", final '" + r.fallbacksStatus + "'\n").c_str());
+				Assert::IsTrue(episode.found, (std::wstring(name) + L": a black episode with its restore\n" + r.Tail()).c_str());
+				Assert::IsTrue(episode.listed,
+					(std::wstring(name) + L": \"Dolby Vision metadata\" listed under Fallbacks engaged while black\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("Fallbacks engaged") != std::string::npos,
+					(std::wstring(name) + L": the final status was read\n" + r.Tail()).c_str());
+				const std::wstring finalStatus(r.fallbacksStatus.begin(), r.fallbacksStatus.end());
+				Assert::IsTrue(r.fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
+					(std::wstring(name) + L": released after the restore: " + finalStatus).c_str());
+			}
+			// PKG-INA1 T3 negative control: the clean still-picture runs end with nothing listed for the DM.
+			for (const RunResult* clean : { &off, &on })
+			{
+				const std::wstring cleanStatus(clean->fallbacksStatus.begin(), clean->fallbacksStatus.end());
+				Assert::IsTrue(clean->fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
+					(L"clean run: no DM row at the end: " + cleanStatus).c_str());
 			}
 			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", nullptr);
 			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
@@ -5628,7 +5690,8 @@ namespace Tests
 				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name).c_str());
 				Assert::IsTrue(r.Logged("EOS boundary; allowing SDR RGB passthrough"), (HarnessWide(name) + L": EOS -> SDR\n" + r.Tail()).c_str());
 				// Owner rule (no silent fallbacks): the DM loss is listed while it lasts and released after.
-				Assert::IsTrue(r.Logged("Fallbacks engaged: ") && r.Logged("Dolby Vision metadata"),
+				// PKG-INA1: the same heading line names the row (two separate lines proved nothing).
+				Assert::IsTrue(r.LoggedOnOneLine("Fallbacks engaged: ", "Dolby Vision metadata ("),
 					(HarnessWide(name) + L": the DM loss under Fallbacks engaged\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
 					HarnessWide(std::string(name) + ": released after recovery: " + r.fallbacksStatus).c_str());
