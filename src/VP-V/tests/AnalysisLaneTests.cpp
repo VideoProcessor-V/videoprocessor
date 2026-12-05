@@ -3209,7 +3209,9 @@ namespace AnalysisLaneTestsNs
 		struct FakeLed
 		{
 			unsigned restarts = 0;
+			unsigned periodResets = 0;
 			void OnSourceRestart(uint64_t, double) { ++restarts; }
+			void ResetPeriodSmoothing(double) { ++periodResets; }
 		};
 
 		struct Result
@@ -3218,6 +3220,7 @@ namespace AnalysisLaneTestsNs
 			unsigned eras = 0;
 			uint64_t fulls = 0, minors = 0, frames = 0;
 			unsigned pulldownAbsorbs = 0, pulldownResets = 0, ledRestarts = 0, expectedLedRestarts = 0, dvRelatches = 0, dvHolds = 0;
+			unsigned ledPeriodResets = 0, expectedLedPeriodResets = 0;   // P6-LEDRESYNC: TIMING without FULL
 			unsigned stormFrames = 0, metricsLines = 0;
 			uint64_t metricsTracked = 0, metricsSettled = 0, metricsUnsettled = 0;
 			bool violation = false;
@@ -3454,8 +3457,15 @@ namespace AnalysisLaneTestsNs
 						if (act.reset) ++res.pulldownResets; else ++res.pulldownAbsorbs;
 					}
 					Mix(h, (act.reset ? 4u : 0u) | (act.absorb ? 2u : 0u) | (act.rederiveHz ? 1u : 0u));
-					if (VpResync::ApplyFullToLed(led, changed, f, 0.0))
+					const bool timingOnly = (changed & VpIndicator::Bit(VpIndicator::kFull)) == 0 &&
+						(changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
+					if (timingOnly)
+						++res.expectedLedPeriodResets;
+					const VpResync::ResyncAction ledAct = VpResync::ApplyToLed(led, changed, f, 0.0);
+					if (ledAct == VpResync::ResyncAction::Restart)
 						Mix(h, 77);
+					else if (ledAct == VpResync::ResyncAction::PeriodReset)
+						Mix(h, 78);
 					lastCursorSeq = f;
 					lastCursorEra = cur->Era();
 				}
@@ -3513,6 +3523,7 @@ namespace AnalysisLaneTestsNs
 			if (!concurrentWriter && metrics.Tracked() != metrics.Settled() + metrics.Unsettled() + metrics.PendingCount())
 				Fail(res, "metrics accounting");
 			res.ledRestarts = led.restarts;
+			res.ledPeriodResets = led.periodResets;
 			res.dvRelatches = dvRelatch;
 			res.dvHolds = dvHold;
 			res.metricsTracked = metrics.Tracked();
@@ -3552,6 +3563,9 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(a.dvRelatches > 0 && a.dvHolds > 0, L"both DV outcomes occur");
 			Assert::AreEqual(a.expectedLedRestarts, a.ledRestarts, L"LED restarts must match FULL cursor transitions");
 			Assert::IsTrue(a.ledRestarts > 0, L"expected at least one LED restart");
+			Assert::AreEqual(a.expectedLedPeriodResets, a.ledPeriodResets, L"LED period resets must match TIMING-without-FULL transitions");
+			// The script draws a timing step on 2% of frames (rolls 40..59 of 1000): about 18 in 900.
+			Assert::IsTrue(a.ledPeriodResets > 0, L"expected at least one LED period reset");
 			Assert::IsTrue(a.metricsTracked > 0);
 		}
 

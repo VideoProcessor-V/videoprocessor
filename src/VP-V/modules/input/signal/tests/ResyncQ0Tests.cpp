@@ -41,13 +41,58 @@ namespace Tests
 			};
 		}
 
+		// Records every call the LED resync policy makes (P6-LEDRESYNC: FULL -> OnSourceRestart,
+		// else TIMING -> ResetPeriodSmoothing, else nothing).
 		struct FakeLed
 		{
 			int restarts = 0;
 			uint64_t seq = 0;
 			double fps = -1.0;
+			int periodResets = 0;
+			double periodFps = -1.0;
 			void OnSourceRestart(uint64_t s, double f) { ++restarts; seq = s; fps = f; }
+			void ResetPeriodSmoothing(double f) { ++periodResets; periodFps = f; }
 		};
+
+		// P6-LEDRESYNC negative control: the policy with FULL and TIMING swapped in priority (TIMING
+		// checked first). The FULL|TIMING contract check must reject it.
+		struct SwappedPriorityPolicy
+		{
+			template <class LedModule>
+			VpResync::ResyncAction operator()(LedModule& led, VpIndicator::CounterMask changed, uint64_t seq, double hz) const
+			{
+				if ((changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0) {
+					led.ResetPeriodSmoothing(hz);
+					return VpResync::ResyncAction::PeriodReset;
+				}
+				if ((changed & VpIndicator::Bit(VpIndicator::kFull)) != 0) {
+					led.OnSourceRestart(seq, hz);
+					return VpResync::ResyncAction::Restart;
+				}
+				return VpResync::ResyncAction::None;
+			}
+		};
+
+		// The production policy as a callable, so the same contract check runs on it and on the mutant.
+		struct ProductionPolicy
+		{
+			template <class LedModule>
+			VpResync::ResyncAction operator()(LedModule& led, VpIndicator::CounterMask changed, uint64_t seq, double hz) const
+			{
+				return VpResync::ApplyToLed(led, changed, seq, hz);
+			}
+		};
+
+		// The FULL-wins contract: FULL|TIMING restarts the LED exactly once and never resets the period
+		// smoothing on its own (OnSourceRestart already restarts it at the new rate).
+		template <class Policy>
+		bool FullWinsOverTiming(const Policy& policy)
+		{
+			FakeLed led;
+			const VpIndicator::CounterMask both = VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kTiming);
+			const VpResync::ResyncAction act = policy(led, both, 7, 25.0);
+			return act == VpResync::ResyncAction::Restart && led.restarts == 1 && led.periodResets == 0;
+		}
 
 		ResyncInject::Getter Env(const char* value)
 		{
@@ -375,19 +420,74 @@ namespace Tests
 	TEST_CLASS(LedResyncPolicyTests)
 	{
 	public:
-		TEST_METHOD(OnlyFullRestartsTheLed)
+		// P6-LEDRESYNC: the one LED resync policy (VpResync::ApplyToLed) that production's
+		// DynamicDriveFrame::OnResync goes through.
+		TEST_METHOD(FullRestartsTheLedOnceWithSeqAndRate)
 		{
 			ResyncQ0::FakeLed led;
-			Assert::IsFalse(VpResync::ApplyFullToLed(led, 0, 10, 24.0));
-			Assert::IsFalse(VpResync::ApplyFullToLed(led, Bit(VpIndicator::kContinuity) | Bit(VpIndicator::kTiming), 10, 24.0));
-			Assert::AreEqual(0, led.restarts);
-			Assert::IsTrue(VpResync::ApplyFullToLed(led, Bit(VpIndicator::kFull) | Bit(VpIndicator::kContinuity), 42, 59.94));
+			const ResyncAction act = VpResync::ApplyToLed(led, Bit(VpIndicator::kFull), 42, 59.94);
+			Assert::IsTrue(act == ResyncAction::Restart, L"FULL -> Restart");
 			Assert::AreEqual(1, led.restarts);
 			Assert::AreEqual<uint64_t>(42, led.seq);
 			Assert::AreEqual(59.94, led.fps, 1e-12);
-			Assert::IsTrue(VpResync::ApplyFullToLed(led, VpIndicator::kAllCounters, 43, 0.0));
+			Assert::AreEqual(0, led.periodResets, L"FULL alone does not reset the period separately");
+			// 0 = rate unknown, passed through unchanged.
+			Assert::IsTrue(VpResync::ApplyToLed(led, Bit(VpIndicator::kFull) | Bit(VpIndicator::kContinuity), 43, 0.0) == ResyncAction::Restart);
 			Assert::AreEqual(2, led.restarts);
+			Assert::AreEqual<uint64_t>(43, led.seq);
 			Assert::AreEqual(0.0, led.fps, 0.0, L"0 = rate unknown, passed through");
+			Assert::AreEqual(0, led.periodResets);
+		}
+
+		TEST_METHOD(FullTakesPriorityOverTiming)
+		{
+			ResyncQ0::FakeLed led;
+			const ResyncAction act = VpResync::ApplyToLed(led, Bit(VpIndicator::kFull) | Bit(VpIndicator::kTiming), 50, 23.976);
+			Assert::IsTrue(act == ResyncAction::Restart, L"FULL|TIMING -> Restart");
+			Assert::AreEqual(1, led.restarts);
+			Assert::AreEqual<uint64_t>(50, led.seq);
+			Assert::AreEqual(23.976, led.fps, 1e-12);
+			Assert::AreEqual(0, led.periodResets, L"FULL|TIMING must not call ResetPeriodSmoothing");
+			// Every counter at once (a new era) is a FULL.
+			ResyncQ0::FakeLed all;
+			Assert::IsTrue(VpResync::ApplyToLed(all, VpIndicator::kAllCounters, 51, 60.0) == ResyncAction::Restart);
+			Assert::AreEqual(1, all.restarts);
+			Assert::AreEqual(0, all.periodResets, L"kAllCounters must not call ResetPeriodSmoothing");
+		}
+
+		TEST_METHOD(TimingWithoutFullResetsThePeriodOnly)
+		{
+			ResyncQ0::FakeLed led;
+			Assert::IsTrue(VpResync::ApplyToLed(led, Bit(VpIndicator::kTiming), 60, 50.0) == ResyncAction::PeriodReset,
+				L"TIMING -> PeriodReset");
+			Assert::AreEqual(1, led.periodResets);
+			Assert::AreEqual(50.0, led.periodFps, 1e-12);
+			Assert::AreEqual(0, led.restarts, L"TIMING never restarts the LED");
+			// A continuity slip riding along does not turn TIMING into a restart.
+			Assert::IsTrue(VpResync::ApplyToLed(led, Bit(VpIndicator::kTiming) | Bit(VpIndicator::kContinuity), 61, 0.0) ==
+				ResyncAction::PeriodReset);
+			Assert::AreEqual(2, led.periodResets);
+			Assert::AreEqual(0.0, led.periodFps, 0.0, L"0 = rate unknown, passed through");
+			Assert::AreEqual(0, led.restarts);
+		}
+
+		TEST_METHOD(ContinuityOnlyAndNothingDoNothing)
+		{
+			ResyncQ0::FakeLed led;
+			Assert::IsTrue(VpResync::ApplyToLed(led, Bit(VpIndicator::kContinuity), 70, 24.0) == ResyncAction::None,
+				L"CONTINUITY -> None (hold)");
+			Assert::IsTrue(VpResync::ApplyToLed(led, 0, 71, 24.0) == ResyncAction::None, L"0 -> None");
+			Assert::AreEqual(0, led.restarts);
+			Assert::AreEqual(0, led.periodResets);
+		}
+
+		// Negative control (rule 14): the FULL-wins check accepts the production policy and rejects
+		// a mutant with the FULL/TIMING priority swapped, so the priority assertions can fail.
+		TEST_METHOD(SwappedFullTimingPriorityIsCaught)
+		{
+			Assert::IsTrue(ResyncQ0::FullWinsOverTiming(ResyncQ0::ProductionPolicy()), L"production: FULL wins");
+			Assert::IsFalse(ResyncQ0::FullWinsOverTiming(ResyncQ0::SwappedPriorityPolicy()),
+				L"the swapped-priority mutant must fail the FULL-wins contract");
 		}
 
 		TEST_METHOD(RealModuleRestartHoldsGainAndBaselinesCntr)
@@ -404,9 +504,15 @@ namespace Tests
 			module.BeginFrameAt(100, 1000.0, 24.0);
 			module.BeginFrameAt(101, 1041.7, 24.0);
 			const uint64_t epoch = module.LookaheadEpoch();
-			Assert::IsFalse(VpResync::ApplyFullToLed(module, Bit(VpIndicator::kTiming), 102, 60.0));
+			Assert::IsTrue(VpResync::ApplyToLed(module, Bit(VpIndicator::kContinuity), 102, 30.0) == ResyncAction::None);
 			Assert::AreEqual(epoch, module.LookaheadEpoch());
-			Assert::IsTrue(VpResync::ApplyFullToLed(module, Bit(VpIndicator::kFull), 102, 60.0));
+			Assert::IsTrue(module.PredictionFor(105, prediction), L"a continuity slip keeps the look-ahead");
+			// TIMING: the period smoothing restarts at the new rate; the look-ahead is kept.
+			Assert::IsTrue(VpResync::ApplyToLed(module, Bit(VpIndicator::kTiming), 102, 50.0) == ResyncAction::PeriodReset);
+			Assert::AreEqual(epoch, module.LookaheadEpoch(), L"TIMING does not restart the look-ahead");
+			Assert::IsTrue(module.PredictionFor(105, prediction));
+			Assert::AreEqual(20.0, module.FramePeriodMsForTest(), 1e-9);
+			Assert::IsTrue(VpResync::ApplyToLed(module, Bit(VpIndicator::kFull), 102, 60.0) == ResyncAction::Restart);
 			Assert::IsTrue(module.LookaheadEpoch() > epoch);
 			Assert::IsFalse(module.PredictionFor(105, prediction), L"old predictions dropped on restart");
 			Assert::IsFalse(module.HaveStatsForTest());
