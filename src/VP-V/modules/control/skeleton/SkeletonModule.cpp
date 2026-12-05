@@ -2405,6 +2405,10 @@ namespace Vpv
 				prod->Stop();   // joins the worker before the replacement exists
 				prod.reset();
 			}
+			// An open that failed only because the adapter was unknown / not found (LUID unchanged) is retried here, at each reconcile
+			// (not per frame); the absence stays visible until an open succeeds.
+			if (prod && prod->NeedsReopen())
+				prod->Reopen(luid);
 			if (!prod)
 			{
 				FaceMask::DetectorConfig cfg;

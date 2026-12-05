@@ -154,8 +154,33 @@ namespace FaceMask
 		const std::shared_ptr<ProducerStats>& Stats() const { return stats_; }
 		const DetectorConfig& Config() const { return cfg_; }
 
+		// True when the DirectML open failed because the renderer's adapter was unknown or not found (the failure stays the visible
+		// absence until an open succeeds). Only that failure is retried: a missing runtime or model is not.
+		bool NeedsReopen() const
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			return NeedsReopenLocked();
+		}
+
+		// Called by the owner at each reconcile (not per frame). With the SAME adapter LUID the producer was made for and a
+		// NeedsReopen() failure, the next processed frame opens the detector again; returns whether that retry was requested.
+		// A different LUID is not handled here: the owner recreates the producer for it.
+		bool Reopen(uint64_t adapterLuid)
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (adapterLuid != cfg_.adapterLuid || !NeedsReopenLocked())
+				return false;
+			reopenPending_ = true;
+			return true;
+		}
+
 	private:
 		bool openFailed() const { return openAbsence_ != Absence::None; }   // under mu_
+		bool NeedsReopenLocked() const   // under mu_
+		{
+			return cfg_.backend == Backend::DirectMl && openAbsence_ == Absence::NoDevice
+				&& (openError_ == kAdapterUnknownText || openError_ == kAdapterNotFoundText);
+		}
 
 		static Result Absent(uint64_t seq, Absence a)
 		{
@@ -190,7 +215,13 @@ namespace FaceMask
 				r.absence = Absence::BadGeometry;
 			else
 			{
-				if (!opened_)
+				bool reopen = false;
+				{
+					std::lock_guard<std::mutex> lk(mu_);
+					reopen = reopenPending_;
+					reopenPending_ = false;
+				}
+				if (!opened_ || reopen)
 				{
 					opened_ = true;
 					const bool ok = det_.Open(cfg_);
@@ -266,6 +297,7 @@ namespace FaceMask
 		const bool threaded_;
 		Detector det_;                       // worker thread only
 		bool opened_ = false;                // worker thread only
+		bool reopenPending_ = false;         // under mu_: Reopen() asked for another open at the next processed frame
 		mutable std::mutex mu_;
 		std::condition_variable cv_;
 		bool stop_ = false;
