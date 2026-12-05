@@ -837,6 +837,20 @@ namespace Tests
 			const double perturbed = std::nextafter(vrLive.candidates[0].stat, vrLive.candidates[0].stat + 1.0);
 			Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[0].stat, perturbed),
 				L"negative control: 1-ULP drift must fail W1DescaleRef::MemEq");
+
+			// LS-IN-SIDT2 B16: mutated-verifier control. The whole live-vs-W1 comparison passes on the real pair and FAILS against a
+			// W1 verifier whose arithmetic was changed by one setting (epsCodes doubled: the numerical floor added in quadrature to
+			// every line's rms, so every lineStat / floorCodes moves), on the same input. This shows the comparison detects a real
+			// verifier change, which the 1-ULP control above (MemEq on a hand-made value) cannot.
+			const wchar_t* realMismatch = W1DescaleRef::FirstVerifyMismatch(vrLive, vrW1);
+			Assert::IsTrue(realMismatch == nullptr, realMismatch);
+			C::VerifierSettings mutVs = defVs;
+			mutVs.epsCodes = 2.0 * defVs.epsCodes;
+			W1DescaleRef::DescaleVerifierW1 w1MutVer(mutVs);
+			C::VerifyResult vrMut;
+			Assert::IsTrue(w1MutVer.Evaluate(lsH, candsW1, 2, defOpt, vrMut));
+			Assert::IsTrue(W1DescaleRef::FirstVerifyMismatch(vrLive, vrMut) != nullptr,
+				L"negative control: a verifier with epsCodes doubled must fail the live-vs-W1 comparison");
 		}
 
 		// 4. SOTA1-HIGH-1 regression: high-contrast native HDR10 PQ stream confirms NativeCoded with probeSeen == true
