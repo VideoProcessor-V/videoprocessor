@@ -300,9 +300,9 @@ namespace FallbackCatalog
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());
 
 	// ---- input.capture: source_range full / limited not applied to an RGB format converted on the CPU ------------------
-	// setting: the source_range value; optionNativeOff: native_rgb_ingest is off; gpuFailed: the GPU unpack failed this session.
+	// setting: the source_range value; nativeRgbIngestOn: native_rgb_ingest is on; gpuFailed: the GPU unpack failed this session.
 	Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding encoding,
-		bool optionNativeOff = false, bool gpuFailed = false);
+		bool nativeRgbIngestOn = true, bool gpuFailed = false);
 
 	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
 	std::vector<std::string> AllIds();

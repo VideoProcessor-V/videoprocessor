@@ -850,7 +850,8 @@ struct VpvHostAccess::ImplState
 	bool drawRgbCpuFallback = false;
 	bool vpUploadedRgbCpuFallback = false;
 	VideoFrameFormatterOutputContract drawRgbCpuContract{};
-	RangeOverride drawRgbRange = RangeOverride::Auto;
+	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
+	std::string unknownSourceRangeLogged;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
 	bool lastRawFullRange = false;

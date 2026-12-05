@@ -160,7 +160,7 @@ bool GpuRgbUnpack::Supports(VideoFrameEncoding encoding)
 }
 
 bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* data, size_t rowBytes, int width, int height,
-	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded, RangeOverride range)
+	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded, GpuRgbUnpack::RangeOverride range)
 {
 	error.clear();
 	if (forceFail) { error = "forced by VP_TEST_RGB_UNPACK_FAIL"; return false; }
@@ -229,7 +229,7 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 		VpvGpu::Storage("dst_luma", luma),
 		VpvGpu::Storage("dst_rgb", rgb) };
 	const int lumaWide = wideLuma ? 1 : 0;
-	const int r210Full = encoding == VideoFrameEncoding::R210 && range == RangeOverride::Full ? 1 : 0;
+	const int r210Full = encoding == VideoFrameEncoding::R210 && range == GpuRgbUnpack::RangeOverride::Full ? 1 : 0;
 	pl_shader_var variables[7] = {
 		{ pl_var_int("pairs"), &pairs, false },
 		{ pl_var_int("frame_width"), &width, false },
