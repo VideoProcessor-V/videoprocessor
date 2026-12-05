@@ -593,7 +593,9 @@ namespace FastObjects
 			// Count moderately blurred open-air bright blobs (>= 0.5 * kLargeBallMinCircularity = 0.25, excluding thin
 			// limb sticks < 0.25) toward the bright clutter-storm count so motion-blurred confetti storms cannot disguise
 			// themselves as 1-2 isolated balls while only compact (>= kLargeBallMinCircularity) balls can trigger wake.
-			if (b.circularity < static_cast<float>(kLargeBallMinCircularity))
+			// A strong streak (a motion-blurred fast ball) is a ball candidate and counts in BOTH tallies, so a confetti / spark storm of
+			// streaks still meets the strong-ball storm ceiling and stays asleep.
+			if (!IsBallLike(b))
 			{
 				if (b.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) &&
 					b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
