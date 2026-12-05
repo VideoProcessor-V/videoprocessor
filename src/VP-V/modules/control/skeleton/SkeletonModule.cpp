@@ -2143,7 +2143,17 @@ namespace Vpv
 					}
 					// Step 3: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
 					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+					{
+						// CB-C-3: the next GpuCreated builds a new HostState and hooks the seal again, so drop this cycle's hooks by name
+						// (the weak references would otherwise pile up one provider + subscriber per cycle).
+						if (st->sealHooked)
+							if (const std::shared_ptr<Resync::HostResync> hr = Resync::ResyncExtension::LookupFor(f.host))
+							{
+								hr->seal.RemoveProvider(kName);
+								hr->seal.Unsubscribe(kName);
+							}
 						Teardown(st, false, true);
+					}
 				}
 				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
 				records_.Remove(f.host, true);
