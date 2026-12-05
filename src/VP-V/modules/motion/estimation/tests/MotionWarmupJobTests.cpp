@@ -5,8 +5,8 @@
 // the integrator, blue 0a0bb061e): the motion warm-up worker really takes the compile off the render thread.
 // Judged by the render-thread compile counter (VP-V/core/ShaderCompileCounter.h), never by log text.
 //
-// Spec 5d S2b (adopt flow): the job compiles on the worker's PRIVATE device into a PRIVATE pl_cache; its saved
-// blob is adopted into the render device's shared cache by ShaderCompileCounter::AdoptWorkerCache between
+// Spec 5d S2b (adopt flow): Job::Compile(blob) compiles on the worker's PRIVATE device into the job's own
+// PRIVATE pl_cache and publishes its saved blob, which is adopted into the render device's shared cache by ShaderCompileCounter::AdoptWorkerCache between
 // windows (counted as worker, never render, no ambiguity). Spec 5d S2: Contract::hooks comes from
 // VpMotionWarmup::EngagedHooks with a pre-engagement fact set (the hooks de-judder WILL submit).
 //
@@ -109,15 +109,18 @@ namespace VideoProcessorTest
 			return static_cast<unsigned long long>(counter.Snapshot().ambiguousCompiles);
 		}
 
-		// The hooks de-judder will submit once engaged, from the facts known before engagement (spec 5d S2).
+		// The hooks de-judder will submit once engaged, from the facts known before engagement (spec 5d S2). The
+		// repair decision is the production rule, OutputEncodingRepair::Needed, for the chain the cache joins.
 		inline std::vector<std::string> PreEngagementHooks(const pl_frame& target)
 		{
-			VpMotionWarmup::EngagementFacts facts;
-			facts.extrasAllowed = true;
+			DejudderRendered::Cache probe;
+			VpMotionWarmup::EngagedFacts facts;
+			facts.extrasConfigured = true;
 			facts.warpRendered = true;
-			facts.active = false;
-			facts.targetRepr = target.repr;
-			facts.targetLut = PL_LUT_UNKNOWN;
+			facts.interpolationOff = true;
+			facts.nlsMapped = true;
+			facts.repairNeeded = OutputEncodingRepair::Needed({ probe.Hook() }, nullptr,
+				target.lut ? target.lut_type : PL_LUT_UNKNOWN);
 			return VpMotionWarmup::EngagedHooks({}, facts);
 		}
 
@@ -211,8 +214,8 @@ namespace VideoProcessorTest
 			return params;
 		}
 
-		// The worker side of the adopt flow: Job::Compile on its private device into a PRIVATE cache, on another
-		// thread; then the render side adopts the saved blob between windows. Asserts the adoption is counted as
+		// The worker side of the adopt flow: Job::Compile on its private device into the job's own PRIVATE cache, on
+		// another thread, publishing the blob; then the render side adopts it between windows. Asserts the adoption is counted as
 		// worker compiles (exactly the objects it added) and never as render or ambiguous.
 		inline void WarmPrivatelyAndAdopt(TargetLutGpuFixture& fixture, pl_cache shared, ShaderCompileCounter& counter,
 			const pl_frame& source, const pl_frame& target, const pl_render_params& params, const PathSetup& setup)
@@ -228,13 +231,13 @@ namespace VideoProcessorTest
 			job.featureLevel = fixture.Device()->GetFeatureLevel();
 			job.noCompute = false;
 
-			OwnedCache privateCache;
+			std::vector<uint8_t> blob;
 			bool compiled = false;
 			std::string error;
 			std::thread worker([&]() {
 				try
 				{
-					compiled = job.Compile(privateCache.cache);
+					compiled = job.Compile(blob);
 				}
 				catch (const std::exception& e)
 				{
@@ -243,10 +246,7 @@ namespace VideoProcessorTest
 			});
 			worker.join();
 			Assert::IsTrue(compiled, ExtendedRangeGpuProbe::ToWide("the motion warm-up job failed on its private device: " + error).c_str());
-			const size_t size = pl_cache_save(privateCache.cache, nullptr, 0);
-			Assert::IsTrue(size > 0, L"the private cache holds the warmed shaders");
-			std::vector<uint8_t> blob(size);
-			Assert::AreEqual(size, pl_cache_save(privateCache.cache, blob.data(), blob.size()));
+			Assert::IsFalse(blob.empty(), L"the job published the warmed shaders");
 
 			const int objectsBefore = pl_cache_objects(shared);
 			const unsigned long long workerBefore = WorkerCompiles(counter);
