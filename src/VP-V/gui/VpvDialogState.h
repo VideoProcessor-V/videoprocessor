@@ -133,7 +133,7 @@ struct DialogState
 	FallbackStatus::Notices fallbackNotices;
 	Vpv::Gui::LiveReloadStatus liveReload;   // CB-D-3: a rejected live vpv.cfg reload
 	std::string lastFallbacksHeading;
-	std::string intentLogKeys[4];
+	std::string intentLogKeys[3];
 
 	// Delta 6 runtime settings and session key overrides
 	bool shortcutsGlobalHotkeys = false;

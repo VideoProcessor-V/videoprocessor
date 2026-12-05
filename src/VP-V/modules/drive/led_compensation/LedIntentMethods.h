@@ -16,7 +16,7 @@ namespace Vpv
 		double RoomLightAmbientBlackNits(const RoomLight::Record& r, double reflectNitsPerLux, double maxBlackNits,
 			double displayBlackNits, bool ledProtect);
 
-		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& settings, bool appearanceActive = false);
+		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& settings);
 
 		double TargetBlackNits(LedIntentState& ledIntent, MotionIntentState& motionIntent,
 			double sdrBlackNits, uint64_t sourceSequence);

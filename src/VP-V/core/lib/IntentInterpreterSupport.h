@@ -7,9 +7,6 @@
 // - the lux the GUI hands the renderer (IRenderer::SetAmbientLux) from the
 //   [ambient] detector (contract: sensor = newest reading; manual lit =
 //   lux_lit, dark = 0 lux; off or detector lost = invalid);
-// - the ambient target-black step (applied at cuts, or the slew on a static
-//   picture) with the owner's black returned EXACTLY while ambient_adapt is
-//   off or its strength is 0 (bit-identical rendering);
 // - change detection for the LED intent limits.
 
 #include <VP-V/modules/colour/display_mapping/AmbientAdaptation.h>
@@ -43,44 +40,6 @@ namespace IntentInterpreter
         }
     }
 
-    // The black the renderer renders to (B_eff), stepped only at cuts (or by
-    // AmbientAdapt::NextAppliedBlackNits' slew on a picture without cuts).
-    struct AmbientApplyState
-    {
-        bool valid = false;
-        double applied = 0.0, quantised = 0.0, ownerBlack = 0.0;
-        double lastStepSeconds = 0.0;
-    };
-
-    inline double AmbientStep(AmbientApplyState& st, const AmbientAdapt::Settings& s, bool filterValid,
-        double smoothedLux, double ownerBlackNits, bool atCut, double nowSeconds)
-    {
-        if (!s.enabled || !(s.strength > 0.0))
-        {
-            st.valid = false;
-            st.quantised = 0.0;
-            return ownerBlackNits;   // exactly the owner's black: bit-identical
-        }
-        if (!st.valid || st.ownerBlack != ownerBlackNits)
-        {
-            st.valid = true;
-            st.applied = st.quantised = st.ownerBlack = ownerBlackNits;
-            st.lastStepSeconds = nowSeconds;
-        }
-        const double wanted = filterValid ?
-            AmbientAdapt::QuantisedBlackNits(s, ownerBlackNits, smoothedLux, st.quantised) : ownerBlackNits;
-        st.quantised = wanted;
-        const double next = AmbientAdapt::NextAppliedBlackNits(st.applied, wanted, atCut,
-            nowSeconds - st.lastStepSeconds);
-        if (std::isfinite(next) && next != st.applied)
-        {
-            // Never below the owner's black (BTB and the floor never move down).
-            st.applied = next < ownerBlackNits ? ownerBlackNits : next;
-            st.lastStepSeconds = nowSeconds;
-        }
-        return st.applied;
-    }
-
     // What the renderer last handed LedDriveModule::SetIntentLimits.
     struct LedIntentLimits
     {
@@ -107,20 +66,6 @@ namespace IntentInterpreter
         if (m.sceneRecordPairs != 0 || m.privateCutPairs != 0)   // row 2: visible cut source (record, or the private-rule step down)
             line += ", cut: scene record " + std::to_string(m.sceneRecordPairs) + " / private rule " + std::to_string(m.privateCutPairs);
         return line;
-    }
-
-    inline std::string AmbientIntentLine(const AmbientIntentStatus& a)
-    {
-        if (!a.enabled) return std::string();
-        char text[256];
-        if (!a.sensorValid)
-            std::snprintf(text, sizeof(text), "black %.4f nits (owner %.4f); %s", a.appliedBlackNits, a.displayBlackNits,
-                a.reason[0] ? a.reason : "no room reading");
-        else
-            std::snprintf(text, sizeof(text), "black %.4f nits (target %.4f, owner %.4f), %.1f lux, veil %.4f nits%s%s",
-                a.appliedBlackNits, a.targetBlackNits, a.displayBlackNits, a.smoothedLux, a.veilNits,
-                a.reason[0] ? "; " : "", a.reason);
-        return text;
     }
 
     inline std::string BlackIntentLine(const BlackIntentStatus& b)
@@ -151,14 +96,6 @@ namespace IntentInterpreter
         if (!m.enabled) return std::string();
         char text[160];
         std::snprintf(text, sizeof(text), "%s x%.2f (%s) %s", ToString(m.policy), m.appliedScale, DisplayName(m.source), m.reason);
-        return text;
-    }
-
-    inline std::string AmbientLogKey(const AmbientIntentStatus& a)
-    {
-        if (!a.enabled) return std::string();
-        char text[96];
-        std::snprintf(text, sizeof(text), "black %.4f nits valid=%d", a.appliedBlackNits, a.sensorValid ? 1 : 0);
         return text;
     }
 

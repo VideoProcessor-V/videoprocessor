@@ -1121,8 +1121,6 @@ struct VpvHostAccess::ImplState
 	double IntentTargetBlackNits(uint64_t sourceSequence);
 	double EaseBlackShare(double measured, bool haveMeasurement);
 	void EvaluateIntentBlackDisplay(const SceneDescriptor& scene, const DisplayProfile& display);
-	double IntentFrameBlackNits(uint64_t sourceSequence, bool inputIsSdr, const pl_frame& image);
-	void UpdateAmbientSdrLift(double renderBlackNits, bool inputIsSdr, const pl_frame& image);
 	static double LedDisplayGamma(enum pl_color_transfer transfer);
 	bool PresentCalibrationPattern();
 	static double RenderAheadNow();

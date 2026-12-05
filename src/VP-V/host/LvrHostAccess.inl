@@ -181,8 +181,7 @@ void VpvHostAccess::ImplState::ConfigureIntentAmbient()
 {
 	Vpv::LedIntent::ConfigureAmbient(
 		vpv.led.intent,
-		vpvSettings,
-		dvStage.AppearanceDecision().active);
+		vpvSettings);
 }
 
 double VpvHostAccess::ImplState::IntentTargetBlackNits(uint64_t sourceSequence)
@@ -748,8 +747,7 @@ void VpvHostAccess::ImplState::ConfigureIntentMotion()
 	Vpv::IntentMotion::Configure(
 		vpv.motion.intent,
 		vpvSettings,
-		contentIntent.get(),
-		dvStage.AppearanceDecision().active);
+		contentIntent.get());
 }
 
 double VpvHostAccess::ImplState::EaseBlackShare(double measured, bool haveMeasurement)
@@ -759,30 +757,6 @@ double VpvHostAccess::ImplState::EaseBlackShare(double measured, bool haveMeasur
 		vpvSettings.intentEaseSeconds,
 		measured,
 		haveMeasurement);
-}
-
-double VpvHostAccess::ImplState::IntentFrameBlackNits(
-	uint64_t sourceSequence,
-	bool inputIsSdr,
-	const pl_frame& image)
-{
-	const double renderBlackNits = IntentTargetBlackNits(sourceSequence);
-	UpdateAmbientSdrLift(renderBlackNits, inputIsSdr, image);
-	return renderBlackNits;
-}
-
-void VpvHostAccess::ImplState::UpdateAmbientSdrLift(
-	double renderBlackNits,
-	bool inputIsSdr,
-	const pl_frame& image)
-{
-	Vpv::LedSdrLift::UpdateAmbientSdrLift(
-		vpv.led.sdrLift,
-		sdrBlackNits,
-		sdrTargetNits,
-		renderBlackNits,
-		inputIsSdr,
-		image.color.transfer);
 }
 
 double VpvHostAccess::ImplState::LedDisplayGamma(enum pl_color_transfer transfer)

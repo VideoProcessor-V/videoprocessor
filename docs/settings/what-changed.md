@@ -48,7 +48,7 @@ setting is still there, once. Details: `organisation.md` (the map) and `VP-setti
 | Motion, Low | matcher only | matcher at quarter-pixel precision (the only difference from Classic) | Classic and Low need a real difference now that neither sets the amount. |
 | Scaling, Low | the hybrid downscale without re-base | **re-base, plain scaling** (what VP ships) | The shipped values matched no tier, so a fresh setup showed Custom and some buttons wrote Classic. |
 | Scaling, Mid | re-base + hybrid downscale | unchanged | |
-| Output, Low | always VP's sigma-delta | **as shipped**: the shader list decides (the cinema list loads the sigma-delta) | Same reason; a button could otherwise switch the 8-bit link's sigma-delta off. |
+| Output, Low | always VP's sigma-delta | **auto**: VP's sigma-delta is the VP-V default (CF-C DITHER) | Same reason; a button could otherwise switch the 8-bit link's sigma-delta off. |
 | Output, Mid | (none) | always VP's sigma-delta | The explicit choice moved up one step. |
 | The tiers VP ships with | matched no tier on Scaling and Output | Motion Mid, Repair Low, Scaling Low, Output Low | A fresh configuration now reads as tiers, never Custom. |
 

@@ -1544,9 +1544,8 @@
       "slot": "colour.appearance",
       "order": 210,
       "status": "built",
-      "code_location": "module (ambient adaptation config/logic, SdrAmbientLift; CAM16 appearance pass (AppearanceStage + shaders/vp_cam16_appearance.glsl), CPU reference CAM16 + uniform pack + room_light reader; the appearance switch and its keys (CAM-4), off by default; AppearanceStatus the Config status sentence)",
+      "code_location": "module (room light sensor config/logic; CAM16 appearance pass (AppearanceStage + shaders/vp_cam16_appearance.glsl), CPU reference CAM16 + uniform pack + room_light reader; the appearance switch and its keys (CAM-4), off by default; AppearanceStatus the Config status sentence)",
       "live_files": [
-        "src/VP-V/modules/colour/appearance/SdrAmbientLift.h",
         "src/VP-V/modules/colour/appearance/AmbientConfig.h",
         "src/VP-V/modules/colour/appearance/Cam16.h",
         "src/VP-V/modules/colour/appearance/Cam16Uniforms.h",
@@ -1662,7 +1661,6 @@
         "src/VP-V/modules/drive/led_compensation/LedIntentState.h",
         "src/VP-V/modules/drive/led_compensation/LedIntentMethods.h",
         "src/VP-V/modules/drive/led_compensation/LedIntentMethods.cpp",
-        "src/VP-V/modules/drive/led_compensation/LedSdrLiftState.h",
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h",
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.cpp",
         "src/VP-V/modules/drive/led_compensation/tests/LedSdrLiftMethodsTests.cpp",

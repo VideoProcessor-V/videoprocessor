@@ -206,7 +206,6 @@ namespace VpStatusText
 		std::basic_string<Char> room;           // Stage 9 room lights
 		std::basic_string<Char> content;        // content intent
 		std::basic_string<Char> motionIntent;   // intent interpreter items 2-5
-		std::basic_string<Char> ambientIntent;
 		std::basic_string<Char> blackIntent;
 		std::basic_string<Char> displayIntent;
 		std::basic_string<Char> dejudder;       // renderer de-judder line (VP Renderer only)
@@ -238,7 +237,6 @@ namespace VpStatusText
 		add(rows.afterShaderRule, "Room:", lines.room);
 		add(rows.afterShaderRule, "Content:", lines.content);
 		add(rows.afterShaderRule, "Motion intent:", lines.motionIntent);
-		add(rows.afterShaderRule, "Ambient:", lines.ambientIntent);
 		add(rows.afterShaderRule, "Black:", lines.blackIntent);
 		add(rows.afterShaderRule, "Display:", lines.displayIntent);
 		add(rows.afterShaders, "De-judder:", lines.dejudder);
@@ -256,13 +254,13 @@ namespace VpStatusText
 	// key "-" when there is no renderer (audit 2026-10-16: no dead renderer's values).
 	constexpr const char* kCrashStateRendererKeys[] = {
 		"de-judder", "fallbacks", "presentation", "render stall", "Dynamic Drive", "source resolution", "content",
-		"motion intent", "ambient", "black intent", "display intent" };
+		"motion intent", "black intent", "display intent" };
 
 	template <class Char>
 	struct CrashStateInputs
 	{
 		Line<Char> dejudder, fallbacks, presentation, renderStall, ledDrive, sourceResolution;
-		std::basic_string<Char> content, motionIntent, ambientIntent, blackIntent, displayIntent;   // always "known"
+		std::basic_string<Char> content, motionIntent, blackIntent, displayIntent;   // always "known"
 	};
 
 	// (key, value) pairs; `narrow` converts a line the way the old code did (CStringA).
@@ -295,7 +293,6 @@ namespace VpStatusText
 		line("source resolution", in.sourceResolution);
 		always("content", in.content);
 		always("motion intent", in.motionIntent);
-		always("ambient", in.ambientIntent);
 		always("black intent", in.blackIntent);
 		always("display intent", in.displayIntent);
 		return lines;
