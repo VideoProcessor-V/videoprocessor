@@ -73,6 +73,7 @@ bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
 		if (!unpacked && early)
 			unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
 				l.width, l.height, self.dejudderRgbScratch, dst[0], true);
+		self.NoteDejudderPairUnpack(!unpacked, unpacked ? std::string() : self.rgbUnpack->Error());
 		if (unpacked)
 			return true;
 		DebugLog::Log("Native RGB ingest: a de-judder frame's GPU unpack failed (%s); that frame skipped",

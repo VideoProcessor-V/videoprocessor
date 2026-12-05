@@ -872,6 +872,10 @@ struct VpvHostAccess::ImplState
 	FeatureTextureIdle::Releaser debanderIdle, detailPulseIdle, textureRestoreIdle;
 	void NoteRepairTextureIdle(pl_gpu gpu);
 	FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+	// CB-A-4: the de-judder pair's GPU unpack results (the look-ahead worker and the render thread both feed it).
+	FallbackCatalog::LookAheadFailures dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
+	std::mutex dejudderPairFailuresMutex;
+	void NoteDejudderPairUnpack(bool failed, const std::string& what);
 	FallbackCatalog::LookAheadFailures sourceAheadFailures =
 		FallbackCatalog::SourceResolutionWorker();
 	double pulldownFilmHz = 0.0;
