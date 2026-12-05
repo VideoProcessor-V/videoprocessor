@@ -1177,6 +1177,7 @@ namespace FallbackCatalog
 			"resync_seal",
 			"resync_storm",
 			"retired setting value",
+			"invalid setting value",
 			"room light sensor",
 			"room-light: LED shadow cap",
 			"saturation: replaced by appearance",

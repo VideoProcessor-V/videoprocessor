@@ -27,6 +27,7 @@ namespace FallbackPlainText
 			{ "BTB/WTW", "Blacker-than-black and whiter-than-white detail is being clipped" },
 			{ "re-base", "Picture scaling is using the native frame for now" },
 			{ "source resolution held", "An unusual source size was found; the picture keeps its native size instead of re-scaling" },
+			{ "invalid setting value", "A saved setting has a value VP-V does not recognise, so the previous value is kept; open Config and fix it" },
 			{ "retired setting value", "A saved setting used a choice that was removed, so its default is used; open Config and save to update the file" },
 			{ "source geometry detect", "Some source sizes named in the detection setting are unknown and were ignored" },
 			{ "re-base warm-up", "A resolution change is waiting for its shaders; the picture stays as it was" },
