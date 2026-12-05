@@ -1576,9 +1576,23 @@ namespace LedDrive
 	// engaged), CNTR to 50 when it is or may be elsewhere, the LED to the
 	// ceiling; the controller and models start again from there, waiting for
 	// a fresh measurement.
+	// SCO-D-6: the level every restore returns to (the pre-VP light, else the ceiling), recorded for the status
+	// line and the "LED restore" fallback entry. Mutex held.
+	RestoreChoice LedDriveModule::NoteRestoreChoiceLocked()
+	{
+		const RestoreChoice choice = ChooseRestoreLevel(preVpLight, led.ledCeiling);
+		restoreStatus = choice.status;
+		if (choice.preVpKnown)
+			fallbacks.Release(kRestoreFallbackId);
+		else
+			fallbacks.Engage(kRestoreFallbackId, choice.status);
+		return choice;
+	}
+
 	void LedDriveModule::RestoreIdleCompensateLocked()
 	{
 		if (!driver) return;
+		const int restoreLevel = NoteRestoreChoiceLocked().level;
 		const DriverStatus status = driver->Status();
 		if (fadeToBlack != FadeToBlack::Normal || led.ftbCustomDim != FtbCustomDim::Off)
 			driver->QueueSequenceNow(CustomDimUp(led), led.ftbStepMs);
@@ -1587,8 +1601,8 @@ namespace LedDrive
 		if (pairing.Contrast() != 50 || status.contrastBusy ||
 			(status.lastSentContrast >= 0 && status.lastSentContrast != 50))
 			driver->SetContrastAsync(50);
-		driver->SetLightJump(led.ledCeiling);
-		compensator.Reset(led.ledCeiling);
+		driver->SetLightJump(restoreLevel);
+		compensator.Reset(restoreLevel);
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
 		recovery.Stop();
@@ -1596,7 +1610,7 @@ namespace LedDrive
 		recoveryLimit = 1e9;
 		policy = ControllerOutput();
 		holding = false;
-		modelledLevel = led.ledCeiling;
+		modelledLevel = restoreLevel;
 		commands.clear();
 		queuedLight = -1;
 		ledModel.Reset(LedFractionLocked(modelledLevel));
@@ -1903,7 +1917,7 @@ namespace LedDrive
 					{
 						RestoreIdleCompensateLocked();
 						DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d, CNTR 50 (led_idle_restore_s)",
-							current.idleRestoreS, led.ledCeiling);
+							current.idleRestoreS, modelledLevel);
 					}
 					else if (current.mode == Mode::Script && applyGain)
 						restoreScriptIdle = true;
@@ -1972,25 +1986,30 @@ namespace LedDrive
 				// not only the controller's belief (a failed write of 50 left
 				// the projector at 51 while the script believed 50).
 				const DriverStatus status = driver->Status();
+				int idleLevel = current.ledCeiling;
+				{
+					std::lock_guard<std::mutex> guard(mutex);
+					idleLevel = NoteRestoreChoiceLocked().level;   // SCO-D-6: pre-VP level, else the ceiling
+				}
 				// Bug hunt 2: a pending resend counts only while the port has not
 				// seen the value since (the driver's reopen resync may have
 				// written it): never sent twice.
-				const bool lightAt = controller.Light() == current.ledCeiling && !status.busy &&
-					(status.lastSentLight < 0 ? resendLight < 0 : status.lastSentLight == current.ledCeiling);
+				const bool lightAt = controller.Light() == idleLevel && !status.busy &&
+					(status.lastSentLight < 0 ? resendLight < 0 : status.lastSentLight == idleLevel);
 				const bool contrastAt = controller.Contrast() == 50 && !status.contrastBusy &&
 					(status.lastSentContrast < 0 ? resendContrast < 0 : status.lastSentContrast == 50);
 				bool lightWritten = lightAt, contrastWritten = contrastAt;
-				const bool light = lightAt || driver->SendScript("LPW1", current.ledCeiling, &lightWritten);
+				const bool light = lightAt || driver->SendScript("LPW1", idleLevel, &lightWritten);
 				const bool contrast = contrastAt || driver->SendScript("CNTR", 50, &contrastWritten);
 				// Bug hunt 2: a write that failed (not a missing reply) is tried
 				// again - at the next pass while video is still away, or as a
 				// resend at the first tick once it returns (the controller
 				// believes full light and 50 and would never send them itself).
-				resendLight = lightWritten ? -1 : current.ledCeiling;
+				resendLight = lightWritten ? -1 : idleLevel;
 				resendContrast = contrastWritten ? -1 : 50;
 				completeContrast = -1;
 				const bool retry = !lightWritten || !contrastWritten;
-				controller.Reset(current.ledCeiling, 50);
+				controller.Reset(idleLevel, 50);
 				{
 					std::lock_guard<std::mutex> guard(mutex);
 					if (smoothing) smoother.Reset(50);
@@ -1999,7 +2018,7 @@ namespace LedDrive
 				sendsDone = clock->Now();
 				if (idleRetries == 0)
 					DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d%s, CNTR 50%s (led_idle_restore_s)",
-						current.idleRestoreS, current.ledCeiling, light ? "" : " (not confirmed)",
+						current.idleRestoreS, idleLevel, light ? "" : " (not confirmed)",
 						contrast ? "" : " (not confirmed)");
 				else if (!retry)
 					DebugLog::Log("Dynamic Drive: idle restore written after %d more attempt(s) (led_idle_restore_s)",
