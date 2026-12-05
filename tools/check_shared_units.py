@@ -80,7 +80,8 @@ REGISTRY = [
      # kP11RegionBlockStats: the catalog product id, naming the published product to Acquire/route it (same precedent as kP1HalfLuma);
      # allowed ONLY as the argument of skeleton access/routing calls or id comparisons, so a line that computes block statistics and merely mentions the id is still counted.
      "allow": _c(r"vpu_block_stats",
-                 r"(Acquire|ReadOf|TexturesOf|KernelOf|AddConsume|LeaseFor|ReadPublishedBytes|CopyPublished|HasReadyCpu|HasOwnerFill|AheadAdmittedProduct)\s*\([^)]*kP11RegionBlockStats",
+                # P3-GATES-2 R5: LastCause is a skeleton call that may carry the id.
+                r"(Acquire|ReadOf|TexturesOf|KernelOf|AddConsume|LeaseFor|ReadPublishedBytes|CopyPublished|HasReadyCpu|HasOwnerFill|AheadAdmittedProduct|LastCause)\s*\([^)]*kP11RegionBlockStats",
                  r"==\s*(VpSkeleton::)?kP11RegionBlockStats",
                  r"\bAcquireP11BlockMeans\b")},
     {"id": "U5", "name": "laplacian_ringing",
@@ -95,12 +96,15 @@ REGISTRY = [
     {"id": "U7", "name": "cut_fade_flash_judge",
      "owning_unit": ["src/VP-V/modules/input/source_analysis"],
      "signatures": _c(r"cut[_ ]?(fade|detect|judge)", r"FrameCutJudge",
-                      r"fade[_ ]?(detect|judge|gain)", r"scene[_ ]?cut",
+                      # P3-GATES-2 R6: the plural (sceneCuts, "scene_cuts") is a count/line/label of U7's answers, not a judge of one cut.
+                      r"fade[_ ]?(detect|judge|gain)", r"scene[_ ]?cut(?!s\b)",
                       # the GLSL / CPU laws of the matcher's M4 fade test, M3 trust cut and AdaptiveDownscale's mean-step cut
                       r"\bfade_on\b", r"f?abs\(1\.0f? - g\)", r"hist_d\s*>\s*cut_hist", r"luma_mean\s*-\s*prev",
                       # refs/126 s4 X2: DetailPulse's and TextureRestore's private tile-change cut / fade judges
                       r"kCutShare", r"kFadeStepShare"),
-     "allow": _c(r"CutFadeJudge::", r"shared/CutFadeJudge\.h")},
+     # P3-GATES-2 R7: U7's own unavailability entry (same class as the product-id allows of U4/U10).
+     "allow": _c(r"CutFadeJudge::", r"shared/CutFadeJudge\.h",
+                 r"\bFallbackCatalog::SceneCutU7Unknown\b", r"\"input\.scene_cut_u7_unknown\"")},
     {"id": "U8", "name": "active_picture_rect",
      "owning_unit": ["src/VP-V/modules/input/source_analysis/picture"],
      "signatures": _c(r"\bPictureArea\b"),
@@ -250,6 +254,12 @@ OUTPUT_DOMAIN_PATHS = _c(r"^src/VP-V/modules/drive/led_", r"^src/VP-V/modules/ou
 # A line of switch case LABELS only (`case kP11RegionBlockStats: case kCodingEvidence:`) names catalog ids to branch on; it computes
 # nothing, so it is a declaration (PREC2-S3A audit MUST 5). A label line with a statement after it is scanned as code.
 CASE_LABEL_LINE = re.compile(r"^\s*(case\s+[A-Za-z_][\w:]*\s*:\s*)+(//.*)?$")
+# P3-GATES-2 R2: a string-table row (only string literals, commas, braces; opens with `{`) names things, it computes nothing.
+STRING_TABLE_ROW = re.compile(r'^\s*\{\s*"[^"]*"\s*(,\s*"[^"]*"\s*)*(\}\s*)?,?\s*(//.*)?$')
+# P3-GATES-2 R3: a hub X-macro registration row (module id + register fn) is a declaration.
+REGISTRATION_ROW = re.compile(r'^\s*X\(\s*"[\w.]+"\s*,\s*[\w:]+\s*\)\s*\\?\s*$')
+# P3-GATES-2 R4: a line of only `ident.field` items separated by commas (optional closing `}` / `})`) computes nothing.
+FIELD_NAME_LIST = re.compile(r"^\s*\w+\.\w+\s*(,\s*\w+\.\w+\s*)*,?\s*(\}\s*\)?\s*;?\s*)?(//.*)?$")
 ROLES = ("declaration", "consumer", "output_domain", "bill",
          "known_false_positive", "duplicate")
 
@@ -341,15 +351,35 @@ def _strip_allowed(entry, text):
     return out, hit
 
 
+def _code_part(text):
+    """P3-GATES-2 R1: the text before a `//` that lies outside a double-quoted string (even number of unescaped quotes)."""
+    in_str, i = False, 0
+    while i < len(text):
+        c = text[i]
+        if in_str and c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            in_str = not in_str
+        elif not in_str and text.startswith("//", i):
+            return text[:i]
+        i += 1
+    return text
+
+
 def classify(entry, rel, text, kfps, comment=False):
     if _is_bill(rel):
         return "bill", ""
     if comment or any(p.search(rel) for p in DECLARATION_PATHS) or CASE_LABEL_LINE.match(text):
         return "declaration", ""
+    if STRING_TABLE_ROW.match(text) or REGISTRATION_ROW.match(text) or FIELD_NAME_LIST.match(text):
+        return "declaration", ""
     stripped, used = _strip_allowed(entry, text)
+    # P3-GATES-2 R1: the duplicate decision reads the code part; a signature only in a trailing comment is a declaration.
+    code = _code_part(stripped)
     # A line that holds an accessor AND a private signature is still a duplicate.
-    if used and not any(sg.search(stripped) for sg in entry["signatures"]):
-        return "consumer", ""
+    if not any(sg.search(code) for sg in entry["signatures"]):
+        return ("consumer", "") if used else ("declaration", "")
     if any(p.search(rel) for p in OUTPUT_DOMAIN_PATHS):
         return "output_domain", ""
     kind, reason = _kfp_reason(kfps, rel, text)
