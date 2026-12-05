@@ -4,7 +4,8 @@
 // P-REPAIR E3b red-test rig (tests only), shared by CropVariantE3bTests.cpp and RegionCropOwnerE3bTests.cpp: a WARP device, a
 // letterboxed 10-bit luma (BTB bars; flat, noisy or edge-replicated bars around one fixed picture) with its 2 x 2 half plane, and
 // memos ("sides", one host each) offering P13 with optional real owners (P10 variant owner, kEdgeMap, GPU kBandMemo), a kP1HalfLuma
-// view, forwarding stand-ins (a second memo's real product, optionally under another rect: the stamp check) and counting declines.
+// view, forwarding stand-ins (a second memo's real product; crop keys optionally declined), counting declines, and a lane-slot
+// stand-in (LaneStub: the first G2 source, which is never to answer a crop key; INTEGRATOR AMENDMENT 2).
 // Anonymous namespace (as VpLutGpuTestSupport.h, whose WARP fixture it holds): one copy per test file.
 #pragma once
 
@@ -28,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -49,15 +51,15 @@ namespace VideoProcessorTest
 		constexpr int kW = 256;
 		constexpr int kH = 128;
 		constexpr int kBar = 16;     // rows [0, 16) and [112, 128) are bars; the half plane's bars are 8 rows
-		constexpr int kShift = 2;    // rows a forwarded crop rect is moved by (E3b-S)
 		constexpr uint64_t kSeqA = 5101u, kSeqB = 5102u, kSeqPad = 5103u;
 
 		// Flat: BTB bars at code 40. Noisy: bars of random codes over the whole 10-bit range (a perturbation any tap reading a bar
 		// sees). Replicated: every bar row copies the nearest picture row (what clamp-replicate at the rect edge reads).
 		enum class Bars { Flat, Noisy, Replicated };
 
-		// 10-bit codes of a letterboxed luma; the picture rows are identical for every Bars (one seed, picture rows only).
-		std::vector<int> LetterboxCodes(Bars bars)
+		// 10-bit codes of a letterboxed luma; the picture rows are identical for every Bars (one seed, picture rows only). `lift`
+		// raises the picture rows only (a frame of another light level for the P12 one-pole; 0 = the fixed picture).
+		std::vector<int> LetterboxCodes(Bars bars, int lift = 0)
 		{
 			std::mt19937 rng(77u);
 			std::normal_distribution<double> grain(0.0, 2.0);
@@ -67,7 +69,7 @@ namespace VideoProcessorTest
 				{
 					const double ramp = 300.0 + 4.0 * (x / 16);
 					const double texture = ((x / 3 + y / 3) % 2) ? 6.0 : -6.0;
-					c[static_cast<size_t>(y) * kW + x] = static_cast<int>(std::lround(ramp + (x > kW / 2 ? texture : 0.0) + grain(rng)));
+					c[static_cast<size_t>(y) * kW + x] = static_cast<int>(std::lround(ramp + lift + (x > kW / 2 ? texture : 0.0) + grain(rng)));
 				}
 			std::mt19937 barRng(991u);
 			std::uniform_int_distribution<int> barCode(4, 1019);
@@ -327,14 +329,12 @@ namespace VideoProcessorTest
 		};
 
 		// A view fill on a reader's memo that answers one product from `source`'s real owner. Crop keys are counted; with
-		// forwardCrop false they are declined (the c9a7edae8 serving contract: no crop axis); the crop rect of `shiftedSeq` is moved
-		// kShift rows inward, so the product carries ANOTHER rect's stamp than the one asked (E3b-S).
+		// forwardCrop false they are declined (the c9a7edae8 serving contract: no crop axis).
 		struct Forward
 		{
 			Side* source = nullptr;
 			VpSkeleton::ProductId id = VpSkeleton::kNoProduct;
 			bool forwardCrop = true;
-			uint64_t shiftedSeq = 0;
 			int cropAsks = 0;
 			VK lastCrop;
 			std::vector<VpSkeleton::AcquireResult> held;
@@ -348,7 +348,7 @@ namespace VideoProcessorTest
 			base.reserveFor = nullptr;
 			base.variantAxes |= VK::kAxisCrop;
 			base.fill = [&fw](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-				VK k = req.variant;
+				const VK k = req.variant;
 				if (k.HasCrop())
 				{
 					++fw.cropAsks;
@@ -357,11 +357,6 @@ namespace VideoProcessorTest
 					{
 						out.declineReason = "test: c9a7edae8 serving (no crop axis)";
 						return false;
-					}
-					if (req.seq == fw.shiftedSeq)
-					{
-						k.cropY += kShift;
-						k.cropH -= 2 * kShift;
 					}
 				}
 				const VpSkeleton::AcquireResult r = fw.source->memo->Acquire(fw.id, req.seq, VpSkeleton::AcquireForm::Gpu, k);
@@ -402,6 +397,50 @@ namespace VideoProcessorTest
 			};
 			return f;
 		}
+
+		// The lane's slots as the memo's first G2 source (LaneSlotSource, as BindLaneToMemo binds it; no variant predicate, like every
+		// product but P10 in SkeletonModule). Its read has NO variant argument, so a crop key that reached it could not be told from
+		// the plain one: the product of one unit (the owner) is the only server of a crop key. Asks of `watched` products are counted;
+		// `answer` true = Present with `sentinel` (the lane's plain product), false = Absent (the memo goes on to the owner fill).
+		// Declare it BEFORE the World: the memo keeps its read until the sides go.
+		struct LaneStub
+		{
+			std::vector<VpSkeleton::ProductId> watched;
+			pl_tex sentinel = nullptr;
+			bool answer = true;
+			std::map<VpSkeleton::ProductId, int> asks;
+
+			void Bind(VpSkeleton::SkeletonMemo& memo)
+			{
+				VpSkeleton::LaneSlotSource src;
+				src.token = this;
+				src.read = [this](VpSkeleton::ProductId id, uint64_t, VpSkeleton::AcquireForm, VpSkeleton::LaneSlotSource::Read* out) {
+					if (std::find(watched.begin(), watched.end(), id) == watched.end())
+						return VpSkeleton::LaneSlotSource::State::NotLaneProduct;
+					++asks[id];
+					if (!answer || sentinel == nullptr)
+						return VpSkeleton::LaneSlotSource::State::Absent;
+					out->gpu.resource = sentinel;
+					out->gpu.view = sentinel;
+					out->gpu.width = static_cast<uint32_t>(sentinel->params.w);
+					out->gpu.height = static_cast<uint32_t>(sentinel->params.h);
+					return VpSkeleton::LaneSlotSource::State::Present;
+				};
+				memo.SetLaneSource(src);
+			}
+			int Asks(VpSkeleton::ProductId id) const
+			{
+				const auto it = asks.find(id);
+				return it == asks.end() ? 0 : it->second;
+			}
+			int Total() const
+			{
+				int n = 0;
+				for (const auto& a : asks)
+					n += a.second;
+				return n;
+			}
+		};
 
 		// The device, the frames and the memos (released before the device).
 		struct World
@@ -446,12 +485,12 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(t, L"r16 upload");
 				return t;
 			}
-			const FrameTex& Frame(uint64_t seq, Bars bars)
+			const FrameTex& Frame(uint64_t seq, Bars bars, int lift = 0)
 			{
 				frames.push_back(std::make_unique<FrameTex>());
 				FrameTex& f = *frames.back();
 				f.seq = seq;
-				f.codes = LetterboxCodes(bars);
+				f.codes = LetterboxCodes(bars, lift);
 				f.luma = Upload(ToRaw(f.codes), kW, kH);
 				f.half = Upload(HalfRaw(f.codes), kW / 2, kH / 2);
 				return f;
