@@ -1460,6 +1460,36 @@ namespace VpMotion
 		return true;
 	}
 
+	// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads ONLY unhinted camera-stream pairs. While the producer's camera
+	// stream is wanted this never answers from the matcher's seed (which is made from the shared, hinted pair): it answers for a pair
+	// that has a camera pair, with the live field's grid (geometry only) and the pair's ids / stamp, and fwd / bwd null (no seed
+	// textures exist for the camera stream, so the bridge requests no readback; the ahead fit reads the camera pair through
+	// CameraFlowOf). A pair with no camera pair (not made, session not open, pruned, another generation) = no seed.
+	bool VectorEngine::CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const
+	{
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		if (!producer || !producer->CameraConsumes())
+			return SeedFieldOf(pairTo, out);   // the camera stream is not in play (the fit is gated or off): unchanged
+		out = SeedField();
+		if (!matcher_ || pairTo < 2 ||
+			!motionValidity.PairServes(pairTo - 1, pairTo, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))
+			return false;
+		bool stale = false;
+		const MotionAhead::FlowPtr flow = FindCurrent(pairTo - 1, pairTo, &stale);
+		if (stale || !flow || !flow->camera || flow->camera->gridW <= 0 || flow->camera->gridH <= 0)
+			return false;
+		const pl_tex live = matcher_->LiveField();
+		if (!live || live->params.w <= 0 || live->params.h <= 0)
+			return false;
+		out.seq = pairTo;
+		out.pairFrom = pairTo - 1;
+		out.pairTo = pairTo;
+		out.sourceGridW = live->params.w;
+		out.sourceGridH = live->params.h;
+		motionValidity.StampAt(pairTo, out.stamp);
+		return true;
+	}
+
 	bool VectorEngine::GlobalFromEngine() const
 	{
 		return matcher_ && matcher_->MatcherGlobalFromEngine();

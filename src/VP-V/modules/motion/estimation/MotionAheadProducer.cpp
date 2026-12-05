@@ -291,31 +291,70 @@ namespace MotionAhead
 			return;
 		}
 		// A false -> true change is a retry point (Producer.h): a failed open is tried again here, never every frame.
+		ApplyForcedCameraStateLocked();
+	}
+
+	// The test seams that force the open to fail: "forced by test" (FailCameraSessionOpenForTest) and the VRAM pre-open check
+	// refusing (ForceCameraVramShortForTest; the words name video memory exactly as the production refusal does).
+	bool Producer::ForcedCameraFailure(std::string& why) const
+	{
 		if (failCameraOpenForTest.load(std::memory_order_acquire))
 		{
+			why = "forced by test";
+			return true;
+		}
+		if (forceCameraVramShort.load(std::memory_order_acquire))
+		{
+			why = "video memory (VRAM) refused it: forced short by test";
+			return true;
+		}
+		return false;
+	}
+
+	// Under cameraMutex, camera wanted: the state a (re)start of the session has now (Failed when a seam forces it).
+	void Producer::ApplyForcedCameraStateLocked()
+	{
+		std::string why;
+		if (ForcedCameraFailure(why))
+		{
 			cameraState = CameraSessionState::Failed;
-			cameraError = "forced by test";
+			cameraError = why;
 		}
 		else
+		{
+			cameraError.clear();
 			cameraState = cpuOnlyForTest.load(std::memory_order_acquire) ? CameraSessionState::Open : CameraSessionState::Opening;
+		}
 	}
 
 	void Producer::FailCameraSessionOpenForTest(bool fail)
 	{
 		failCameraOpenForTest.store(fail, std::memory_order_release);
+		ReevaluateForcedCameraState();
+	}
+
+	void Producer::ForceCameraVramShortForTest(bool on)
+	{
+		forceCameraVramShort.store(on, std::memory_order_release);
+		ReevaluateForcedCameraState();
+	}
+
+	// A seam changed: a wanted session fails now (a session already open is closed by the worker at its next pair), or a failure the
+	// seam caused is forgotten (the retry point (d)).
+	void Producer::ReevaluateForcedCameraState()
+	{
 		std::lock_guard<std::mutex> lock(cameraMutex);
 		if (!cameraConsumes.load(std::memory_order_acquire))
 			return;
-		if (fail)
+		std::string why;
+		if (ForcedCameraFailure(why))
 		{
-			cameraState = CameraSessionState::Failed;   // a session already open is closed by the worker at its next pair
-			cameraError = "forced by test";
+			cameraState = CameraSessionState::Failed;
+			cameraError = why;
 		}
-		else if (cameraState == CameraSessionState::Failed && cameraError == "forced by test")
-		{
-			cameraError.clear();
-			cameraState = cpuOnlyForTest.load(std::memory_order_acquire) ? CameraSessionState::Open : CameraSessionState::Opening;
-		}
+		else if (cameraState == CameraSessionState::Failed && (cameraError == "forced by test" ||
+			cameraError == "video memory (VRAM) refused it: forced short by test"))
+			ApplyForcedCameraStateLocked();
 	}
 
 	// Start / StartForTest: the camera state follows what is wanted now, a failed open is forgotten (the retry point for a re-plan).
@@ -327,13 +366,8 @@ namespace MotionAhead
 		cameraError.clear();
 		if (!cameraConsumes.load(std::memory_order_acquire))
 			cameraState = CameraSessionState::NotWanted;
-		else if (failCameraOpenForTest.load(std::memory_order_acquire))
-		{
-			cameraState = CameraSessionState::Failed;
-			cameraError = "forced by test";
-		}
 		else
-			cameraState = cpuOnlyForTest.load(std::memory_order_acquire) ? CameraSessionState::Open : CameraSessionState::Opening;
+			ApplyForcedCameraStateLocked();
 	}
 
 	void Producer::FailCameraSession(const std::string& why)
@@ -400,13 +434,15 @@ namespace MotionAhead
 		if (open || camFlowTex[0])
 			CloseCameraSession(true);   // failed while open, or a new engine size (the size change is a retry point)
 		const bool failed = CameraSession() == CameraSessionState::Failed;
-		if (failed && (failCameraOpenForTest.load(std::memory_order_acquire) || (cameraTriedW == halfW && cameraTriedH == halfH)))
+		std::string forcedWhy;
+		const bool forced = ForcedCameraFailure(forcedWhy);
+		if (failed && (forced || (cameraTriedW == halfW && cameraTriedH == halfH)))
 			return false;   // not retried per frame (Producer.h retry policy)
 		cameraTriedW = halfW;
 		cameraTriedH = halfH;
-		if (failCameraOpenForTest.load(std::memory_order_acquire))
+		if (forced)
 		{
-			FailCameraSession("forced by test");
+			FailCameraSession(forcedWhy);
 			return false;
 		}
 		// Bytes this session holds in video memory: its forward / backward flow and cost textures. NvOpticalFlow::RingBytes (MV7) is the
@@ -785,6 +821,7 @@ namespace MotionAhead
 				const bool general = item.generalRates;
 				const bool hinted = item.hinted;
 				const bool cameraRan = item.cameraRan, cameraHinted = item.cameraHinted;
+				const double cameraMs = item.cameraMs;
 				const bool hasComputeStamp = item.hasComputeStamp;
 				const VpIndicator::Stamp computeStamp = item.computeStamp;
 				const auto submitTime = item.submitTime;
@@ -795,7 +832,8 @@ namespace MotionAhead
 					backQueue.ReleaseExternalBusy();
 				});
 				r6ExtrasWorker.Submit([this, flow, fromSeq, toSeq, gen, entryGen, entryEpoch, entryIgnoreGen,
-						general, hinted, cameraRan, cameraHinted, hasComputeStamp, computeStamp, submitTime, baseStage, submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
+						general, hinted, cameraRan, cameraHinted, cameraMs, hasComputeStamp, computeStamp, submitTime, baseStage,
+						submitter, externalBusyToken = std::move(externalBusyToken)]() mutable {
 					(void)externalBusyToken;
 					if (!backQueue.IsLive(entryGen, entryEpoch, entryIgnoreGen))
 						return;
@@ -833,7 +871,10 @@ namespace MotionAhead
 						if (hinted)
 							++stats.hintedPairs;
 						if (cameraRan)
+						{
 							++stats.cameraPairs;
+							stats.cameraPairMsSum += cameraMs;
+						}
 						if (cameraHinted)
 							++stats.cameraHintedPairs;
 						stats.extrasMs = combinedExtrasMs;
@@ -893,7 +934,10 @@ namespace MotionAhead
 					if (item.hinted)
 						++stats.hintedPairs;
 					if (item.cameraRan)
+					{
 						++stats.cameraPairs;
+						stats.cameraPairMsSum += item.cameraMs;
+					}
 					if (item.cameraHinted)
 						++stats.cameraHintedPairs;
 					stats.extrasMs = combinedExtrasMs;
@@ -917,7 +961,10 @@ namespace MotionAhead
 					if (item.hinted)
 						++stats.hintedPairs;
 					if (item.cameraRan)
+					{
 						++stats.cameraPairs;
+						stats.cameraPairMsSum += item.cameraMs;
+					}
 					if (item.cameraHinted)
 						++stats.cameraHintedPairs;
 				}
@@ -1560,6 +1607,7 @@ namespace MotionAhead
 		s.isRequest = s.publishToSlot = s.forceOffChain = false;
 		s.hinted = false;
 		s.cameraRan = s.cameraHinted = false;
+		s.cameraSubmitTime = std::chrono::steady_clock::time_point{};
 		s.hasComputeStamp = false;
 		s.computeStamp = VpIndicator::Stamp{};
 		s.lumaFrom.reset();
@@ -1621,6 +1669,7 @@ namespace MotionAhead
 		// shared pair above is unaffected and still published.
 		if (cameraEngine && cameraEngine->IsOpen() && CameraSession() != CameraSessionState::Failed)
 		{
+			const auto cameraStart = std::chrono::steady_clock::now();
 			if (cameraEngine->Run(a, b, camFlowTex[0], camFlowTex[1], camCostTex[0], camCostTex[1], nullptr, cameraContinuous))
 			{
 				for (int i = 0; i < 2; ++i)
@@ -1629,6 +1678,7 @@ namespace MotionAhead
 					context->CopyResource(s.camCostRead[i], camCostTex[i]);
 				}
 				cameraRan = true;
+				s.cameraSubmitTime = cameraStart;
 				s.cameraRan = true;
 				s.cameraHinted = cameraContinuous;
 			}
@@ -1727,6 +1777,9 @@ namespace MotionAhead
 			s.lumaTo.reset();
 		}
 		item.cameraRan = cameraFlow != nullptr;
+		// The camera stream's own cost, timed like the shared engineMs (wall, submit -> readback mapped): from the camera run's submit.
+		item.cameraMs = cameraFlow ? (std::max)(0.0,
+			std::chrono::duration<double, std::milli>(mapStart - s.cameraSubmitTime).count()) : 0.0;
 		item.cameraHinted = cameraFlow != nullptr && s.cameraHinted;
 		flow->camera = std::move(cameraFlow);
 		item.flow = std::move(flow);
@@ -2225,7 +2278,8 @@ namespace MotionAhead
 		}
 		// The temporal hints only for an adjacent Chain pair right after the engine's last pair ended at `from`.
 		// Camfix R1: through HintsApply like the scheduled path, so the displayed hints state is the real one.
-		const bool continuous = HintsApply(PairStream::Shared, mode == Mode::Chain && rq.Adjacent() && hintSequence == rq.from && hintGeneration == rq.generation);
+		const bool continuous = HintsApply(PairStream::Shared,
+			mode == Mode::Chain && rq.Adjacent() && hintSequence == rq.from && hintGeneration == rq.generation);
 		const bool cameraContinuous = cameraOpen &&
 			HintsApply(PairStream::Camera, mode == Mode::Chain && rq.Adjacent() && camHintSequence == rq.from && camHintGeneration == rq.generation);
 		camHintSequence = UINT64_MAX;
