@@ -93,7 +93,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		}
 	}
 	// U7 demand-driven (owner 2026-12-05 10:18): only "auto" latches (native / fixed factors never do): then the latch reads U7.
-	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, vpvSettings.sourceResolution == "auto" && vpv.sourceAnalysis.sourceMonitorSequence != 0);
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this,
+		SourceResolutionMonitor::LatchUsesU7(vpvSettings.sourceResolution) && vpv.sourceAnalysis.sourceMonitorSequence != 0);
 	double wanted = 1.0, wantedX = 1.0;
 	vpv.sourceAnalysis.sourceMonitor.SetSelection(vpvSettings.sourceResolution);
 	vpv.sourceAnalysis.sourceMonitor.SetTextGuard(vpvSettings.sourceResolutionTextGuard);
