@@ -22,6 +22,7 @@
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/core/SlotSwitchSettings.h>
 #include <VP-V/core/StatusText.h>
+#include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostState.h>
 #include <VP-V/core/lib/BlackIntent.h>
 #include <VP-V/core/lib/ContentIntentObserver.h>
@@ -1490,6 +1491,19 @@ namespace VpvHostStore
 		}
 		// Destroy outside StoreMutex so destructors/callbacks cannot deadlock on StoreMutex.
 		doomed.reset();
+		// The hub keys its host entry, Original-pathway fact, fix switches and current frame by this address: forget them
+		// here so every DestroyImpl-only branch (not just GpuReleased) leaves nothing behind. Idempotent. A host the hub still
+		// holds as gpuLive was freed without GpuReleased: said once per destroy, never silent.
+		try
+		{
+			auto& hub = Vpv::Hub::ExtensionHub::Instance();
+			if (hub.HasHost(billImpl))
+				DebugLog::Log("VP-V host %p destroyed without GpuReleased", billImpl);
+			hub.ForgetHost(billImpl);
+		}
+		catch (...)
+		{
+		}
 	}
 
 	inline VpvHostAccess::RendererState& RendererOf(LibplaceboVideoRenderer& billRenderer)
