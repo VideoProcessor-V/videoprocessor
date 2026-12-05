@@ -1048,6 +1048,11 @@ namespace CodingEvidence
 	void SummaryRegistry::Publish(const void* host, const SummaryEntry& entry)
 	{
 		std::lock_guard<std::mutex> g(mutex_);
+		PublishLocked(host, entry);
+	}
+
+	void SummaryRegistry::PublishLocked(const void* host, const SummaryEntry& entry)
+	{
 		std::vector<SummaryEntry>& vec = hosts_[host].entries;
 		bool replaced = false;
 		for (SummaryEntry& e : vec)
@@ -1168,9 +1173,12 @@ namespace CodingEvidence
 
 	bool SummaryRegistry::PublishIfCurrent(const void* host, uint64_t generation, const SummaryEntry& entry)
 	{
-		if (Generation(host) != generation)
+		// ONE critical section: a ClearHost cannot slip in between the generation check and the store.
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = generations_.find(host);
+		if ((it == generations_.end() ? 0u : it->second) != generation)
 			return false;
-		Publish(host, entry);
+		PublishLocked(host, entry);
 		return true;
 	}
 

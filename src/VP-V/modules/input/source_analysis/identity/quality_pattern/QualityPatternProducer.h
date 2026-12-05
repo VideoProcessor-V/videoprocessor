@@ -35,6 +35,7 @@
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/FrameRoleDetector.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -43,16 +44,17 @@
 
 namespace QualityPattern
 {
+	// Atomic: the lane thread counts, the status reader (any thread, SkeletonModule::QualityPatternStatusOf) reads.
 	struct ProducerCounters
 	{
-		uint64_t jobs = 0;                  // jobs completed (records written)
-		uint64_t chainStarts = 0;           // jobs that started a chain (chainReduced, first job, gap): the detector got a resync
-		uint64_t evidencePushed = 0;        // frames whose evidence was pushed to the detector
-		uint64_t codingEvidenceLate = 0;    // frames whose summary was missing or late: pushed as missing, shown "coding evidence late"
-		uint64_t noSummarySource = 0;       // Begin refused: no P16 summary readback is running for the host (shown)
-		uint64_t scenePairMissing = 0;      // frames whose P4 pair was not available (cut / fade unknown, taken as none)
-		uint64_t recordAbsent = 0;          // the detector had no record for the job's own frame: an Unknown record was written
-		uint64_t waitedChunks = 0;          // RunChunk calls that waited for a summary (More)
+		std::atomic<uint64_t> jobs{ 0 };                  // jobs completed (records written)
+		std::atomic<uint64_t> chainStarts{ 0 };           // jobs that started a chain (chainReduced, first job, gap): the detector got a resync
+		std::atomic<uint64_t> evidencePushed{ 0 };        // frames whose evidence was pushed to the detector
+		std::atomic<uint64_t> codingEvidenceLate{ 0 };    // frames whose summary was missing or late: pushed as missing, shown "coding evidence late"
+		std::atomic<uint64_t> noSummarySource{ 0 };       // Begin refused: no P16 summary readback is running for the host (shown)
+		std::atomic<uint64_t> scenePairMissing{ 0 };      // frames whose P4 pair was not available (cut / fade unknown, taken as none)
+		std::atomic<uint64_t> recordAbsent{ 0 };          // the detector had no record for the job's own frame: an Unknown record was written
+		std::atomic<uint64_t> waitedChunks{ 0 };          // RunChunk calls that waited for a summary (More)
 	};
 
 	class QualityPatternProducer : public VpSkeleton::ILaneProducer

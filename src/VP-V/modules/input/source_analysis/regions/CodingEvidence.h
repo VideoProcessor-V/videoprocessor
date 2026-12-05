@@ -255,6 +255,7 @@ namespace CodingEvidence
 		unsigned long long Published() const { return published_.load(std::memory_order_relaxed); }
 		unsigned long long MissingMarked() const { return missing_.load(std::memory_order_relaxed); }
 	private:
+		void PublishLocked(const void* host, const SummaryEntry& entry);   // mutex_ held
 		struct HostEntries
 		{
 			std::vector<SummaryEntry> entries;

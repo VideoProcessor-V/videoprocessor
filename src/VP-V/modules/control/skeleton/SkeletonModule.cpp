@@ -1553,6 +1553,24 @@ namespace Vpv
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st && st->active.load(std::memory_order_acquire);
 		}
+		std::string SkeletonModule::QualityPatternStatusOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			if (!st)
+				return std::string();
+			const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle);
+			if (!b)
+				return std::string();
+			std::string out;
+			for (const std::unique_ptr<VpSkeleton::ILaneProducer>* p : { &b->qualityP15, &b->qualityP15c })
+				if (const QualityPattern::QualityPatternProducer* q = dynamic_cast<const QualityPattern::QualityPatternProducer*>(p->get()))
+				{
+					const std::string line = q->StatusLine();
+					if (!line.empty())
+						out += (out.empty() ? "" : "; ") + line;
+				}
+			return out;
+		}
 		bool SkeletonModule::TapRegistered(const void* host) const { return VpFrameAnalysis::SourceFrameTap::Wants(host); }
 		size_t SkeletonModule::HostStates() const
 		{

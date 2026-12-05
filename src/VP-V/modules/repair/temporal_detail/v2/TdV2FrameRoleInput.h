@@ -30,7 +30,10 @@ namespace TdV2
 	//   not produced   -> role Unknown, no confirmed peak; P15FramePattern engaged ("frame pattern: not produced (<why>)")
 	//   provisional    -> the view's role, never a confirmed peak; P15FramePattern engaged ("frame pattern: provisional (causal)")
 	//   produced P15   -> the view's role; a Peak is confirmed; P15FramePattern NOT engaged
-	inline FrameRoleInput FrameRoleInputFromView(const QualityPattern::View& view, StandInRegistry* standIns)
+	//   produced, no role (`rec` has no kValidRole: late coding evidence, an abstain, a flash / fade / cut record) -> role Unknown, no confirmed
+	//                    peak; P15FramePattern engaged ("frame pattern: no role (abstained or evidence late)"). `rec` null = not checked.
+	inline FrameRoleInput FrameRoleInputFromView(const QualityPattern::View& view, StandInRegistry* standIns,
+		const QualityPattern::Record* rec = nullptr)
 	{
 		FrameRoleInput in;
 		in.produced = view.available;
@@ -41,6 +44,13 @@ namespace TdV2
 				const std::string detail = "frame pattern: not produced (" + view.reason + ")";
 				standIns->Engage(StandInKind::P15FramePattern, detail.c_str());
 			}
+			return in;
+		}
+		if (rec != nullptr && (rec->validityBits & QualityPattern::kValidRole) == 0)
+		{
+			in.provisional = view.provisional;
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::P15FramePattern, "frame pattern: no role (abstained or evidence late)");
 			return in;
 		}
 		in.role = view.role;
