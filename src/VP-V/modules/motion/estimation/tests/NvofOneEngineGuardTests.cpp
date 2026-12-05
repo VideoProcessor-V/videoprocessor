@@ -673,6 +673,46 @@ namespace VideoProcessorTest
 				optInActive.reason.find("camera fit ON") != std::string::npos && optInActive.reason.find("everyday ON") != std::string::npos,
 				L"camera opt-in text (base pin, adapted)");
 			Assert::IsTrue(optInActive.reason != active.reason, L"the camera stream's hinted (diagnostic) state differs from unhinted");
+
+			// R7 F1: the base's camera-active positive pins (3120565ac^ HintsStateIsPerSharedStreamAndShownAsInForce), adapted only where
+			// the owner decision changed what they state:
+			//   base "hints OFF for the whole shared pair stream (all consumers)" -> the shared stream is now ON (everyday setting) and
+			//   not "the whole" stream: "hints ON for the shared pair stream (de-judder, interpolation and every other consumer";
+			//   base "camera fit active" -> kept verbatim;
+			//   base "de-judder and interpolation included" (the consumers the camera setting governed) -> the same consumers, now named
+			//   as the shared stream's: "de-judder, interpolation and every other consumer".
+			Assert::IsTrue(active.reason.find("hints ON for the shared pair stream (de-judder, interpolation and every other consumer") !=
+				std::string::npos, L"names the state in force for the shared stream's consumers (base pin, adapted)");
+			Assert::IsTrue(active.reason.find("camera fit active") != std::string::npos, L"names why (base pin)");
+			Assert::IsTrue(active.reason.find("unhinted") != std::string::npos, L"and the camera stream's own state");
+			Assert::IsTrue(optInActive.reason.find("hinted by the diagnostic setting") != std::string::npos, L"the opt-in's camera state");
+
+			// R7 F1: the entry built from HintsShown (as VectorEngine does) == the state HintsApply uses (base assert restored).
+			using HC = MotionAhead::Producer::HintConsumer;
+			using PS = MotionAhead::Producer::PairStream;
+			MotionAhead::Producer producer;
+			producer.SetTemporalHints(HC::Camera, false);   // the default, independent of the environment opt-in
+			const auto entryOf = [](const MotionAhead::Producer::HintsState& s)
+			{ return FallbackCatalog::NvofTemporalHints(s.cameraActive, s.inForce, s.cameraOn, s.otherOn); };
+			producer.SetCameraConsumes(false);
+			MotionAhead::Producer::HintsState s = producer.HintsShown();
+			Assert::IsTrue(s.inForce == producer.HintsApply(PS::Shared, true), L"shown == in force (camera inactive)");
+			Assert::IsFalse(entryOf(s).engaged, L"today's everyday state: no entry");
+			producer.SetCameraConsumes(true);
+			s = producer.HintsShown();
+			Assert::IsTrue(s.inForce && s.inForce == producer.HintsApply(PS::Shared, true), L"shown == in force (camera active): shared ON");
+			const FallbackCatalog::Decision shown = entryOf(s);
+			Assert::IsTrue(shown.engaged, L"camera active: never silent (built from HintsShown)");
+			Assert::IsTrue(shown.reason.find("hints ON for the shared pair stream") != std::string::npos &&
+				shown.reason.find("camera fit active") != std::string::npos, L"the entry states the shown state");
+			producer.SetTemporalHints(HC::Camera, true);   // the diagnostic opt-in while the camera is active
+			s = producer.HintsShown();
+			Assert::IsTrue(s.inForce == producer.HintsInForce() && s.cameraOn, L"shown == in force (opt-in)");
+			Assert::IsTrue(entryOf(s).reason.find("hinted by the diagnostic setting") != std::string::npos);
+			producer.SetTemporalHints(HC::Camera, false);
+			producer.SetCameraConsumes(false);
+			s = producer.HintsShown();
+			Assert::IsTrue(s.inForce && !entryOf(s).engaged, L"camera off again: hints ON, no entry");
 		}
 
 		// Red D (CPU), owner decision P-NVOF-SPLIT 2026-12-05: the camera fit's own session is counted under SessionKind::Camera, apart
