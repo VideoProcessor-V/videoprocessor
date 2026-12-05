@@ -119,6 +119,7 @@ if (p.x < size.x && p.y < size.y) {
 
 	pl_hook_res Hook::Run(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("occlusion_mask");
 		return static_cast<Hook*>(priv)->Apply(params);
 	}
 
@@ -221,8 +222,6 @@ if (p.x < size.x && p.y < size.y) {
 		compute.dispatch_size[0] = (w + 15) / 16;
 		compute.dispatch_size[1] = (h + 15) / 16;
 		compute.dispatch_size[2] = 1;
-		if (::ComputeOnce::Enabled())
-			GpuAttribution::Watch(params->dispatch, "occlusion_mask");
 		if (!pl_dispatch_compute(params->dispatch, &compute))
 		{
 			++failed;

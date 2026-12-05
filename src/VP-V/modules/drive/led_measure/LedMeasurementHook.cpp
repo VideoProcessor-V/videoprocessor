@@ -4,6 +4,7 @@
 
 #include <DebugLog.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
+#include <VP-V/core/GpuAttribution.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -300,6 +301,7 @@ if (i < READBACK_WORDS) {
 
 	pl_hook_res MeasurementHook::Measure(const struct pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("dynamic_drive");
 		pl_hook_res none{};
 		none.output = PL_HOOK_SIG_NONE;
 		if (!params) return none;

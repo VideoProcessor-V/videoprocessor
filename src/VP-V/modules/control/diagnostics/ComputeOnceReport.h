@@ -8,6 +8,7 @@
 //   Compute-once unit <unit> variant <v> frames <n> calls <n> max/frame <n> dup-frames <n> callers <a> | <b> ...
 //   Compute-once DUPLICATE <unit> variant <v> dup-frames <n> max/frame <n> callers <a> | <b> ...
 //   Compute-once HIDDEN-COPY <unit> variant private:<site> frames <n> calls <n> callers <a> | ...
+//   Compute-once re-walk <site> eras <n> frames <n> last-cause <cause>   (frames walked again after a reset; a recompute, not a duplicate)
 //   Compute-once gap <unit> calls <n> callers <a> | ...
 //   Compute-once gpu owner <owner> passes <n> ms <avg per pass>
 //   Compute-once gpu UNATTRIBUTED "<step>" passes <n> ms <avg> in "<description>"
@@ -16,6 +17,8 @@
 //   Compute-once not-instrumented <unit> <name>: <why> (trigger: <when it gains a counter>)
 //   Compute-once summary units <n> duplicates <n> hidden-copies <n> gaps <n> gpu-frames <n> gpu-passes <n> gpu-owners <n> gpu-unattributed <n>
 //     gpu-hidden-copies <n> gpu-rules <n> gpu-rules-matched <n> gpu-private-rules-matched <n> not-instrumented <n>
+//     gpu-undescribed <n>   (passes libplacebo left undescribed, owner pathway:libplacebo_undescribed; appended last)
+//   Compute-once gpu undescribed passes <n> ms <avg per pass>   (only when n > 0; not counted as unattributed)
 // A caller reads "<symbol>+0x<off> [<file>:<line>] @<context>"; symbols come from DbgHelp when the PDB is beside the
 // module, else "<module>+0x<offset>". Built only on demand (status command, teardown log, the 30 s log while on).
 
@@ -210,6 +213,7 @@ namespace ComputeOnceReport
 		uint64_t gpuFrames = 0, gpuPasses = 0;
 		size_t gpuOwners = 0, gpuUnattributed = 0, gpuHiddenCopies = 0;
 		size_t gpuRules = 0, gpuRulesMatched = 0, gpuPrivateRulesMatched = 0;
+		uint64_t gpuUndescribed = 0;
 	};
 
 	inline Totals Count()
@@ -230,6 +234,7 @@ namespace ComputeOnceReport
 		t.gpuOwners = g.Owners().size();
 		t.gpuUnattributed = g.Unattributed().size();
 		t.gpuHiddenCopies = g.PrivateCopies().size();
+		t.gpuUndescribed = g.UndescribedPasses();
 		for (const GpuAttribution::Rule& r : g.Rules())
 		{
 			++t.gpuRules;
@@ -270,9 +275,15 @@ namespace ComputeOnceReport
 		}
 		for (const ComputeOnce::GapRow& g : ComputeOnce::Global().Gaps())
 			out.push_back("Compute-once gap " + g.unit + " calls " + std::to_string(g.calls) + " callers " + Callers(g.callers));
+		for (const ComputeOnce::ReWalkRow& w : ComputeOnce::Global().ReWalks())
+			out.push_back("Compute-once re-walk " + w.site + " eras " + std::to_string(w.eras) + " frames " + std::to_string(w.frames)
+				+ " last-cause " + w.lastCause);
 		const GpuAttribution::Registry& gpu = GpuAttribution::Global();
 		for (const GpuAttribution::OwnerRow& o : gpu.Owners())
 			out.push_back("Compute-once gpu owner " + o.owner + " passes " + std::to_string(o.passes) + " ms " + Ms(o.ns, o.passes));
+		if (gpu.UndescribedPasses() > 0)
+			out.push_back("Compute-once gpu undescribed passes " + std::to_string(gpu.UndescribedPasses()) + " ms "
+				+ Ms(gpu.UndescribedNs(), gpu.UndescribedPasses()));
 		for (const GpuAttribution::StepRow& s : gpu.Unattributed())
 			out.push_back("Compute-once gpu UNATTRIBUTED \"" + s.step + "\" passes " + std::to_string(s.passes) + " ms " + Ms(s.ns, s.passes)
 				+ " in \"" + s.example + "\"");
@@ -295,7 +306,7 @@ namespace ComputeOnceReport
 			+ " gpu-unattributed " + std::to_string(t.gpuUnattributed) + " gpu-hidden-copies " + std::to_string(t.gpuHiddenCopies)
 			+ " gpu-rules " + std::to_string(t.gpuRules) + " gpu-rules-matched " + std::to_string(t.gpuRulesMatched)
 			+ " gpu-private-rules-matched " + std::to_string(t.gpuPrivateRulesMatched)
-			+ " not-instrumented " + std::to_string(NotInstrumented().size()));
+			+ " not-instrumented " + std::to_string(NotInstrumented().size()) + " gpu-undescribed " + std::to_string(t.gpuUndescribed));
 		return out;
 	}
 

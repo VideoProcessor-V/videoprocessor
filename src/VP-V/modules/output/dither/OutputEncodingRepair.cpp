@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
+#include <VP-V/core/GpuAttribution.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/colorspace.h>
@@ -53,6 +54,7 @@ namespace OutputEncodingRepair
 
 	pl_hook_res Hook::Repair(const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("output_encoding_repair");
 		pl_hook_res none{};
 		none.output = PL_HOOK_SIG_NONE;
 		if (!params->tex) return none;
