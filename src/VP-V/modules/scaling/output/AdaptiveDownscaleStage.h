@@ -135,11 +135,6 @@ namespace AdaptiveDownscaleStage
 	// G12: VP-V pathway default downscaler is Lanczos when downscaler == "auto" and quality != "fast".
 	bool UseVpvDefaultDownscaler(bool originalPathway, const std::string& downscaler, const std::string& quality);
 
-	// S04 N7: the resolved `downscaler` setting token as the filter the render params carry into ApplyLight: "mitchell" and
-	// "hermite" select their libplacebo filters; every other token ("auto", "gpu", "lanczos", ...) leaves `current` alone
-	// (the "auto" VP-V default is ApplyLight's own Light::vpvDefaultDownscaler).
-	const pl_filter_config* DownscalerForToken(const std::string& token, const pl_filter_config* current);
-
 	struct Light
 	{
 		bool downscaleGamma = false;   // downscale_light == gamma
