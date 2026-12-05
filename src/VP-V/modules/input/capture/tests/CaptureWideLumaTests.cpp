@@ -78,11 +78,33 @@ namespace VideoProcessorTest
 						Assert::IsTrue(withinGap(on[i], off[i]), L"wide luma must stay within derived 73 Q6 rounding bound of legacy");
 						if ((on[i] & 63u) != 0u) sawFraction = true;
 					}
-					// Negative control: corrupting a pixel by kMaxDerivedQ6Gap + 1 Q6 units violates the derived bound.
-					const uint16_t corrupted = (off[0] + static_cast<uint16_t>(kMaxDerivedQ6Gap + 1) <= 65535u)
-						? static_cast<uint16_t>(off[0] + kMaxDerivedQ6Gap + 1)
-						: static_cast<uint16_t>(off[0] - (kMaxDerivedQ6Gap + 1));
-					Assert::IsFalse(withinGap(corrupted, off[0]), L"negative control: perturbation beyond kMaxDerivedQ6Gap must fail");
+					// Negative control (LS-IN-CAP item 6, S01 L12): perturb the PRODUCTION output, not a value built here.
+					// The first 36-byte block of row 0 (R12 pixels 0-7) is set to all ones or all zeros, whichever is
+					// farther from pixel 0's legacy luma (every R12B / R12L channel then reads 4095 or 0; all-equal bytes
+					// are invariant under R12B's word byte swap), and GpuRgbUnpack runs again with the wide luma on.
+					// Its output must then fail BOTH checks above against the unperturbed frame's values at pixel 0:
+					//   - the axis law of the unperturbed picture: y12 moves to 4095 (white) or 0 (black);
+					//   - the 73-unit gap to the unperturbed legacy luma: off[0] < 32768 and the new luma is AxisQ6(4095)
+					//     (the top of the axis), or off[0] >= 32768 and the new luma is 0, a distance of more than 73.
+					{
+						std::vector<BYTE> perturbed = source;
+						const BYTE fill = off[0] < 32768u ? BYTE(0xFF) : BYTE(0x00);
+						std::fill(perturbed.begin(), perturbed.begin() + 36, fill);
+						pl_tex perturbedRgb = nullptr, perturbedLuma = nullptr;
+						unpack.SetWideLuma(true);
+						Assert::IsTrue(unpack.Unpack(encoding, bt2020, perturbed.data(), rowBytes, width, height, perturbedRgb, perturbedLuma));
+						unpack.SetWideLuma(false);
+						const std::vector<uint16_t> mutated = download(perturbedLuma);
+						const int64_t q0 = picture[0] >> 4, q1 = picture[1] >> 4, q2 = picture[2] >> 4;
+						const uint32_t unperturbedWant = Vpv::AnalysisDomain::AxisQ6(
+							Vpv::AnalysisDomain::Luma12FromRgb12(cy[0], cy[1], cy[2], q0, q1, q2), 4095, Vpv::AnalysisDomain::AxisLaw::Scale);
+						Assert::AreNotEqual(unperturbedWant, static_cast<uint32_t>(mutated[0]),
+							L"negative control: a perturbed production output fails the axis-law check");
+						Assert::IsFalse(withinGap(mutated[0], off[0]),
+							L"negative control: a perturbed production output fails the 73-unit gap check");
+						pl_tex_destroy(gpu, &perturbedRgb);
+						pl_tex_destroy(gpu, &perturbedLuma);
+					}
 					pl_tex_destroy(gpu, &rgb);
 					pl_tex_destroy(gpu, &legacyLuma);
 					pl_tex_destroy(gpu, &wideLuma);
