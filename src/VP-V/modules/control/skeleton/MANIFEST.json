@@ -58,6 +58,7 @@
     "src/VP-V/modules/control/skeleton/SkeletonAccess.h",
     "src/VP-V/modules/control/skeleton/RendererHostHelpers.h",
     "src/VP-V/modules/control/skeleton/RendererHostHelpers.cpp",
+    "src/VP-V/modules/control/skeleton/ShaderSelectionRecord.h",
     "src/VP-V/modules/control/skeleton/tests/RendererHostHelpersTests.cpp",
     "src/VP-V/tests/SkeletonCoreContextTests.cpp",
     "src/VP-V/tests/CorePrimitivesUnitTests.cpp",

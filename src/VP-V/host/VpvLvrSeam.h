@@ -178,6 +178,14 @@ struct VpvHostAccess
 	template<class HostImpl>
 	static void OnGpuReleased(HostImpl& h);
 
+	// CF-C SHADERSEL: Bill's SetConfiguredShaderSelection hands VP-V the resolved selection (notify only).
+	static void OnShaderSelection(void* h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
+	template<class HostImpl>
+	static void OnShaderSelection(HostImpl& h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
 	static void OnQueueFlush(
 		LibplaceboVideoRenderer& r,
 		uint64_t generation,

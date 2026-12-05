@@ -59,6 +59,7 @@
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
+#include <VP-V/modules/control/skeleton/ShaderSelectionRecord.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>
@@ -877,9 +878,10 @@ struct VpvHostAccess::ImplState
 	int pulldownCadence = 0;
 	bool pulldownAcquiring = false;
 	uint64_t pulldownSkipped = 0;
-	std::vector<ConfiguredShaderRule> requestedShaderSelection;
-	std::string requestedShaderSelectorRaw;
-	bool requestedShaderSelectionSet = false;
+	// CF-C SHADERSEL: the user's resolved shader selection, recorded by Bill's SetConfiguredShaderSelection through
+	// VpvHostAccess::OnShaderSelection; the chain reconfigures when its generation moves past the applied one.
+	Vpv::RendererHost::ShaderSelectionRecord shaderSelection;
+	uint64_t appliedShaderGeneration = 0;
 	std::string appliedTemporalDither;   // empty until the first frame configures the chain
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;

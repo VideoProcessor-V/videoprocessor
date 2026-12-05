@@ -397,12 +397,15 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     hookTemplates.sourceFps = nominalSourceRateHz;
     // Owner 2026-12-05: auto is VP's sigma-delta too, so a fresh profile with no shader selection
     // configures the chain on its first frame (appliedTemporalDither starts empty).
-    if (!h.pipelineSlots.OriginalPathway() && h.vpvSettings.temporalDither != h.appliedTemporalDither)
+    // A new user shader selection (Bill's SetConfiguredShaderSelection, recorded by the seam) reconfigures it too.
+    if (Vpv::RendererHost::ChainNeedsConfigure(h.vpvSettings.temporalDither, h.appliedTemporalDither,
+            h.shaderSelection.generation, h.appliedShaderGeneration, h.pipelineSlots.OriginalPathway()))
     {
         h.appliedTemporalDither = h.vpvSettings.temporalDither;
+        h.appliedShaderGeneration = h.shaderSelection.generation;
         const std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
-                h.requestedShaderSelection, h.appliedTemporalDither);
+                h.shaderSelection.requested, h.appliedTemporalDither);
         for (const uint64_t sig : h.customHooks.Configure(effective))
             NlsHookRecovery::ResetFailedHook(h.renderer, sig);
         h.PublishCustomShaderStatus();
@@ -725,7 +728,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // A cadence repeat shows the previous picture again: the sigma-delta skips its motion search (zero motion; owner 2026-10-13 efficiency).
     for (const pl_hook* hook : h.frameHooks)
         CustomHookChain::SetHookParameter(hook, "static_refresh", cadenceRepeat ? 1.0 : 0.0);
-    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.requestedShaderSelection, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
+    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.shaderSelection.requested, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(),
     	h.entrance.PostScalingFactorY());
     // Stage 8-2 / 8b (scaling.output): the adaptive blend's measure and blend hooks, its bitrate weighting,
     // residual motion and grain field (VP-V/modules/scaling/output/AdaptiveDownscaleStage.h; WP-13).

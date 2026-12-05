@@ -385,6 +385,14 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 	OnGpuReleased(static_cast<void*>(&h));
 }
 
+template<class HostImpl>
+void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	if (OriginalPathwayOf(h)) return;
+	OnShaderSelection(static_cast<void*>(&h), selector, selection);
+}
+
 // VPV-GATED
 template<class VideoStatePtrT>
 bool VpvHostAccess::DecideIngress(LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const VideoStatePtrT& frameState)
