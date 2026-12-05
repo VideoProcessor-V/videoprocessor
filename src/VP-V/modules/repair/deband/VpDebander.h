@@ -111,8 +111,6 @@ namespace VpDebander
 		// The non-empty product fallback reasons (grain guard, band memo, JND, edge map), in that order, joined by "; ".
 		std::string ProductFallbackReason() const;
 		unsigned long long HeldFrames() const { return held; }
-		// Count of deband shader dispatches that succeeded (one per plane per Apply); a probe for reuse of a cached result.
-		unsigned long long Dispatches() const { return dispatches; }
 		unsigned long long BandMemoHits() const;
 		unsigned long long BandMemoFallbacks() const;
 		const std::string& LastBandMemoFallback() const;
@@ -150,7 +148,7 @@ namespace VpDebander
 		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
 		int cachedBandRadius[PL_MAX_PLANES] = {};
 		TdProducts::ReadResult tdRead;
-		unsigned long long failures = 0, held = 0, dispatches = 0, bandMemoHits = 0, bandMemoFallbacks = 0;
+		unsigned long long failures = 0, held = 0, bandMemoHits = 0, bandMemoFallbacks = 0;
 		unsigned long long grainGuardHits = 0, grainGuardFallbacks = 0, jndHits = 0, jndFallbacks = 0;
 		unsigned long long edgeMapHits = 0, edgeMapFallbacks = 0;
 	};
