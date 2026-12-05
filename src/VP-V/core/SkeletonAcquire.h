@@ -428,6 +428,18 @@ public:
     // S-C level). The top level is the full window (GpuNeedBytes).
     std::vector<uint64_t> GpuNeedLevels(QueueMode mode = QueueMode::Normal, const DelayBudget::Inputs* budget = nullptr) const;
     uint64_t GpuNeedBytes() const;
+    // CB-C-5: the same levels (Normal mode, no budget) filled into the caller's reused buffer, without a heap allocation once the buffers
+    // have grown. They are recomputed only when the INPUTS of the ladder changed (the window's back / aheadCompute and every costed GPU
+    // fill's bytes, class and declared depth, compared by a signature, so a callback such as aheadActive is honoured too); otherwise the
+    // cached levels are copied. Returns GpuNeedVersion() after the call.
+    uint64_t GpuNeedLevelsInto(std::vector<uint64_t>& out) const;
+    // Counts the recomputations GpuNeedLevelsInto made (a changed input signature): a caller whose last seen version is current knows
+    // the need is unchanged.
+    uint64_t GpuNeedVersion() const
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        return needVersion_;
+    }
     // OnSeal calls so far (the skeleton seals once per Begin: with the lane after its seal, else directly).
     uint64_t Seals() const
     {
@@ -542,6 +554,8 @@ public:
     // `w` is described as given: the Configure-time admission (S-3a S3) plans a window BEFORE the memo has one set, so the memo's
     // no-window state never overrides the caller's window (GpuNeedLevels applies it to the memo's own window).
     AheadNeed AheadNeedLocked(const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget, bool gpuOnly) const;
+    // The same, into `n` (its costs buffer is reused: no allocation once grown). AheadNeedLocked is this on a fresh AheadNeed.
+    void FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget, bool gpuOnly) const;
     // QKP-BCE read-only accessors (R14-61). Both read the registered owner fills (the bound lane's fill shadows a module's) under
     // the memo mutex and change nothing.
     // The window history term H's owner input: the largest DECLARED reader lag (OwnerFill::DeclaredHistory) of any registered
@@ -885,6 +899,11 @@ private:
     uint64_t seals_ = 0;
     // The queue window (SetWindow; design s2.3).
     bool windowSet_ = false;
+    mutable AheadNeed needScratch_;            // CB-C-5: GpuNeedLevelsInto's reused input buffer (under mutex_)
+    mutable std::vector<uint64_t> needLevels_; // the levels of needSig_
+    mutable uint64_t needSig_ = 0;
+    mutable bool needCached_ = false;
+    mutable uint64_t needVersion_ = 0;
     uint16_t ahead_ = 0;
     uint16_t history_ = 0;
     bool presentKnown_ = false;

@@ -1380,6 +1380,8 @@ namespace Vpv
 			bool planned = false;
 			bool plannedGpuPresent = false;
 			uint64_t plannedNeed = 0, plannedVramVersion = 0, plannedBinds = 0;
+			uint64_t plannedNeedVersion = 0;               // CB-C-5: SkeletonMemo::GpuNeedVersion() the last no-lane plan was made for
+			std::vector<uint64_t> needLevels;              // CB-C-5: the reused buffer GpuNeedLevelsInto fills each frame (no per-frame allocation)
 			uint32_t framesSincePlan = 0;
 			VpSkeleton::MemoGpuGrant grant;
 			std::string cardWhy;
@@ -1746,12 +1748,14 @@ namespace Vpv
 			VpSkeleton::SkeletonMemo& memo = *mh->memo;
 			const void* const gpu = rec->plGpu.load(std::memory_order_acquire);
 			const bool gpuPresent = gpu != nullptr;
-			const std::vector<uint64_t> levels = memo.GpuNeedLevels();   // QKP B (amendment M6): one level per ahead-ladder step
+			// QKP B (amendment M6): one level per ahead-ladder step; CB-C-5: into the host's reused buffer, with the memo's need version.
+			const uint64_t needVersion = memo.GpuNeedLevelsInto(mh->needLevels);
+			const std::vector<uint64_t>& levels = mh->needLevels;
 			const uint64_t need = levels.empty() ? 0u : levels.front();
 			const uint64_t vramVersion = VpSkeleton::VramUsers::Instance().Version();
 			const uint64_t binds = memo.LaneBinds();
 			++mh->framesSincePlan;
-			if (mh->planned && mh->plannedGpuPresent == gpuPresent && mh->plannedNeed == need
+			if (mh->planned && mh->plannedGpuPresent == gpuPresent && mh->plannedNeedVersion == needVersion && mh->plannedNeed == need
 				&& mh->plannedVramVersion == vramVersion && mh->plannedBinds == binds
 				&& mh->framesSincePlan < kNoLaneReplanFrames)
 				return;
@@ -1759,6 +1763,7 @@ namespace Vpv
 			mh->planned = true;
 			mh->plannedGpuPresent = gpuPresent;
 			mh->plannedNeed = need;
+			mh->plannedNeedVersion = needVersion;
 			mh->plannedVramVersion = vramVersion;
 			mh->plannedBinds = binds;
 			mh->framesSincePlan = 0;

@@ -155,6 +155,39 @@ std::vector<uint64_t> SkeletonMemo::GpuNeedLevels(QueueMode mode, const DelayBud
     return AheadLevels(n);
 }
 
+uint64_t SkeletonMemo::GpuNeedLevelsInto(std::vector<uint64_t>& out) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    QueueWindow own = window_;
+    if (!windowSet_) {
+        own.ahead = ahead_;
+        own.aheadCompute = 0;
+    }
+    FillAheadNeedLocked(needScratch_, own, QueueMode::Normal, nullptr, true);
+    // The ladder's levels depend on exactly: window.back, window.aheadCompute and each cost's id / form / bytes / class / declared depth
+    // (mode Normal and no budget: no S-C step). FNV-1a over those.
+    uint64_t sig = 0xCBF29CE484222325ull;
+    const auto mix = [&sig](uint64_t v) { sig = (sig ^ v) * 0x100000001B3ull; };
+    mix(needScratch_.window.back);
+    mix(needScratch_.window.aheadCompute);
+    mix(needScratch_.costs.size());
+    for (const AheadCost& c : needScratch_.costs) {
+        mix(c.id);
+        mix(c.form);
+        mix(c.bytesPerFrame);
+        mix(uint64_t(c.cls));
+        mix(c.declaredDepth);
+    }
+    if (!needCached_ || sig != needSig_) {
+        needLevels_ = AheadLevels(needScratch_);
+        needSig_ = sig;
+        needCached_ = true;
+        ++needVersion_;
+    }
+    out.assign(needLevels_.begin(), needLevels_.end());
+    return needVersion_;
+}
+
 uint64_t SkeletonMemo::GpuNeedBytes() const
 {
     const std::vector<uint64_t> levels = GpuNeedLevels();
@@ -294,10 +327,18 @@ AheadNeed SkeletonMemo::MakeAheadNeed(const QueueWindow& w, QueueMode mode, cons
 AheadNeed SkeletonMemo::AheadNeedLocked(const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget, bool gpuOnly) const
 {
     AheadNeed n;
+    FillAheadNeedLocked(n, w, mode, budget, gpuOnly);
+    return n;
+}
+
+void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget, bool gpuOnly) const
+{
     n.window = w;
     n.grantBytes = gpuGranted_ ? gpuBudget_ : 0u;
     n.heldBytes = gpuBytes_;
     n.mode = mode;
+    n.costs.clear();
+    n.budgetFed = false;
     if (budget != nullptr) {
         n.budget = *budget;
         n.budgetFed = true;
@@ -338,7 +379,6 @@ AheadNeed SkeletonMemo::AheadNeedLocked(const QueueWindow& w, QueueMode mode, co
     });
     if (gpuOnly)
         n.window.back = back;
-    return n;
 }
 
 uint16_t SkeletonMemo::DeclaredFillHistory() const
