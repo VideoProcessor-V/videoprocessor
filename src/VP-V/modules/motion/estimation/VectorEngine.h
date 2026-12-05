@@ -268,6 +268,10 @@ namespace VpMotion
 		// Whole-frame motion for the statistics consumers: a producer pair (hit) or none (miss). A miss run is visible
 		// (never log-only): hysteresis, so a single missed pair does not flap the entry.
 		void NoteGlobalPair(bool hit);
+		// MOA-8: the sustain thresholds at the measured source period (ms; <= 0 = unknown: the 60 Hz reference counts); thin forwards of
+		// MotionAhead::SustainFramesFor, the one formula.
+		static unsigned GlobalPairRunFrames(double periodMs) { return MotionAhead::GlobalPairRunFrames(periodMs); }
+		static unsigned ProducerSkipRunFrames(double periodMs) { return MotionAhead::ProducerSkipSustainFrames(periodMs); }
 		// Once: the first vectors the engine delivered and where they came from (forward; the backward mode is retired).
 		void NoteVectorsDelivered(const char* source);
 		// Engine size the producer works at for a picture of this size, as the matcher would use it (halvings of the

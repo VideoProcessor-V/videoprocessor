@@ -606,7 +606,7 @@ namespace VpMotion
 			producerStats = motionProducer->GetStats();
 			if (producerStats.pairs > 0) vectorProducerSkipSustained = false;
 			else if (vectorProducerFirstSubmit != 0 &&
-				last >= vectorProducerFirstSubmit + MotionAhead::ProducerSkipSustainFrames(motionSourcePeriodMs))
+				last >= vectorProducerFirstSubmit + ProducerSkipRunFrames(motionSourcePeriodMs))
 				vectorProducerSkipSustained = true;
 		}
 		else
@@ -697,7 +697,7 @@ namespace VpMotion
 			vectorGlobalMissSustained = false;
 			return;
 		}
-		const unsigned kRun = MotionAhead::GlobalPairRunFrames(motionSourcePeriodMs);   // MOA-8: consecutive pairs (0.4 s), either way, before the entry changes
+		const unsigned kRun = GlobalPairRunFrames(motionSourcePeriodMs);   // MOA-8: consecutive pairs (0.4 s), either way, before the entry changes
 		if (hit) { ++vectorGlobalHits; vectorGlobalMisses = 0; if (vectorGlobalHits >= kRun) vectorGlobalMissSustained = false; }
 		else { ++vectorGlobalMisses; vectorGlobalHits = 0; if (vectorGlobalMisses >= kRun) vectorGlobalMissSustained = true; }
 	}
