@@ -153,8 +153,8 @@ ALLOW_CALLEES = [
                "Proof: LibplaceboPluginProxyTests, BillIdenticalSchemaTests."},
     {"callee": r"(?:Vpv::HostAccess|VpvHostAccess)::(ApplyDeviceParamsFromEnvironment|PlanPresentFor|AfterPresentFor|PlanOutputsFor|DecideIngressFor|IngressFor|"
                r"OnConvertedFrameFor|AfterPublishFor|PlanMotionProducer|CollectFrameHooks|DrawFrame|"
-               r"OnProfileRuleApplied|OnSettingsLoaded|PrepareGpuDevice|OnGpuReleased|OnQueueFlush|"
-               r"OnStateAccepted|IsOriginalPathway|PlanPresentInterval|TryCreateAlphaFormatter|FillNativeAnalysisBytes)",
+               r"OnProfileRuleApplied|OnSettingsLoaded|PrepareGpuDevice|OnGpuReleased|"
+               r"IsOriginalPathway|PlanPresentInterval|TryCreateAlphaFormatter|FillNativeAnalysisBytes)",
      "reason": "Re-graft minimal host seams (host\\VpvLvrSeam.h, host\\LvrHostAccess.inl, segments\\CoreSegments.inl, "
                "segments\\EntranceHostMembers.inl): pathway-plumbing / lifecycle seams + VP-V-only NV12/P016 file-source encoding dispatch (VP-V-only encodings; Bill encodings fall through to Bill's lines; all 16 runtime hooks are verified // VPV-GATED directly). "
                "Proof: OriginalPathwayByteIdenticalToBill, OriginalPathwayMatrixTests, EntranceHookTests, VectorEngineHookTests, FileFrameTests."},
