@@ -69,6 +69,7 @@
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 #include <VP-V/modules/input/capture/GpuCaptureUnpack.h>
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
+#include <video_frame_formatter/CDeckLinkRGBToP010VideoFrameFormatter.h>
 #include <VP-V/modules/input/capture/UploadReuse.h>
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/queue_timing/IngressPolicy.h>
@@ -520,6 +521,11 @@ struct VpvHostAccess::ImplState
 	bool dejudderRgbBt2020 = false;
 	pl_tex dejudderRgbScratch = nullptr;
 	bool rgbGpuLogged = false;
+	// IN-A-04: Bill's packed RGB formatter, called (never edited) for raw RGB frames queued before a GPU unpack failure.
+	// Render thread only. The signature names the state it was last told about.
+	std::unique_ptr<CDeckLinkRGBToP010VideoFrameFormatter> rgbCpuFormatter;
+	std::string rgbCpuFormatterSignature;
+	std::vector<BYTE> rgbCpuPixels;
 	std::vector<BYTE> dvFallbackPixels;
 	std::vector<uint32_t> tunnelSdrBgra;
 
@@ -841,6 +847,9 @@ struct VpvHostAccess::ImplState
 	bool drawUploadAttempted = false;
 	bool drawUploadReused = false;
 	bool drawUploadedRgbRaw = false;
+	bool drawRgbCpuFallback = false;
+	bool vpUploadedRgbCpuFallback = false;
+	VideoFrameFormatterOutputContract drawRgbCpuContract{};
 	RangeOverride drawRgbRange = RangeOverride::Auto;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
@@ -927,6 +936,7 @@ struct VpvHostAccess::ImplState
 		bool bt2020,
 		pl_tex& rgb,
 		pl_tex& luma);
+	bool UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state);
 	bool UnpackDolbyVisionOnCpu(
 		const ConvertedPayload& payload,
 		int width,
