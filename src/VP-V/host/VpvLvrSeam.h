@@ -18,6 +18,7 @@
 #include <vector>
 
 class ConfigFile;
+struct ConfiguredShaderRule;
 class IVideoFrameFormatter;
 class LibplaceboVideoRenderer;
 class VideoFrame;
