@@ -1137,6 +1137,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\VP-V\tests\VpLutGpuTestSupport.h" />
+    <ClInclude Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitV3GpuShared.h" />
     <ClInclude Include="..\VP-V\tests\SettingsTestSupport.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\DejudderDecisionLegacyCopy.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\DejudderDecisionSequences.h" />
@@ -1348,6 +1349,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitV3GpuTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitFastPathTimingTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\grain_split\tests\GrainSplitAxisLawTests.cpp">
