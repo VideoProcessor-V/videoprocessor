@@ -29,10 +29,11 @@ namespace VpSkeleton {
 enum class StepOutcome : uint8_t {
     NoProducer,     // nothing registered for the product
     NotLaned,       // the plan gave the product no lane
-    WaitingSource,  // the next frame has not arrived
-    WaitingSlot,    // claim too early / release pending / lane buffer still pinned
-    WaitingInputs,  // an input has no content yet (retry next Step)
-    WaitingDevice,  // producer fence not passed yet (publish or abandon retried)
+    WaitingSource,        // the next frame has not arrived
+    WaitingSlot,          // claim too early / release pending / lane buffer still pinned
+    WaitingInputs,        // an input has no content yet (retry next Step)
+    WaitingDevice,        // producer fence not passed yet (publish or abandon retried)
+    WaitingDiscontinuity, // Indicator discontinuity moved past this graph's built stamp; deferred until Configure rebuilds
     Ran,            // one chunk ran (a job in progress)
     Published,      // the job's result was published
     Late,           // the frame was skipped or its result was discarded by the seal
@@ -55,7 +56,22 @@ struct LaneProductCounters {
     std::atomic<uint64_t> chainRefused{ 0 };     // ordered chain: out-of-order work refused (never run, never published)
     std::atomic<uint64_t> workerAdopted{ 0 };    // C5-SKREDS MUST-1: frames a reader's owner fill had published (the memo's spot): copied, not recomputed
     std::atomic<uint64_t> renderAssisted{ 0 };   // R22: in-flight pure-CPU jobs finished cooperatively on the render thread (0 duplicate computes)
+    std::atomic<uint64_t> discontinuityDeferred{ 0 }; // distinct frames deferred because Indicator discontinuity already moved past this graph's built stamp
 };
+
+// Discontinuity stamp comparison matching GraphOwner::KeyOf / RebuildReasons: compares `era` and the
+// counter bits in `mask`, intentionally ignoring `Stamp::ancient` so ancient stamps never paralyze workers
+// or trigger no-op Configure thrashing.
+inline bool SameDiscontinuityStamp(const VpIndicator::Stamp& a, const VpIndicator::Stamp& b,
+                                   VpIndicator::CounterMask mask)
+{
+    if (a.era != b.era)
+        return false;
+    for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
+        if ((mask & VpIndicator::Bit(VpIndicator::Counter(i))) != 0u && a.v[i] != b.v[i])
+            return false;
+    return true;
+}
 
 class LaneRunner {
 public:
@@ -118,6 +134,13 @@ public:
     {
         if (State* st = StateOf(id))
             st->readsSource = reads;
+    }
+    // Setup only (before lane threads start): defer ahead claims/dispatches once Indicator::StampOf(seq) has
+    // moved past `builtStamp` on `mask` (discontinuity counters that guarantee Configure will rebuild this graph).
+    void SetDiscontinuityGuard(const VpIndicator::Stamp& builtStamp, VpIndicator::CounterMask mask)
+    {
+        builtStamp_ = builtStamp;
+        discontinuityMask_ = mask;
     }
 
     // ---- any thread ----
@@ -307,6 +330,7 @@ private:
         std::atomic<Phase> phase{ Phase::Idle };
         std::atomic<uint64_t> activeSeq{ ~uint64_t(0) };   // X1 SHOULD (102b:255): seq of the Running/Completing job (~0 = none)
         uint64_t nextSeq = 0;
+        uint64_t lastDeferredSeq = ~uint64_t(0);   // dedupe discontinuityDeferred to distinct frames
         uint64_t seq = 0;
         LaneTicket ticket;
         LaneInputs pins;
@@ -372,6 +396,11 @@ private:
             st.nextSeq = seq + 1u;
             st.counters.chainRefused.fetch_add(1, std::memory_order_relaxed);
             *out = StepOutcome::Late;
+            return false;
+        }
+        if (DiscontinuityMoved(seq)) {
+            RecordDiscontinuityDeferred(st, seq);
+            *out = StepOutcome::WaitingDiscontinuity;
             return false;
         }
         const Provenance prov = st.node->backend == Backend::Ofa ? Provenance::AheadOfa : Provenance::AheadLane;
@@ -445,6 +474,15 @@ private:
         // The stamp is read AFTER the pins: a late event then either precedes the Begin (honoured) or
         // is seen by the seal (mismatch -> live).
         hdr.honoured = indicator_ ? indicator_->StampOf(st.seq) : VpIndicator::Stamp();
+        if (DiscontinuityMoved(st.seq, &hdr.honoured)) {
+            st.pins.Unpin();
+            st.src = SourceFrameView();
+            st.set->Unclaim(st.ticket);
+            st.phase.store(Phase::Idle, std::memory_order_release);
+            RecordDiscontinuityDeferred(st, st.seq);
+            *out = StepOutcome::WaitingDiscontinuity;
+            return false;
+        }
         hdr.costUs = 0;
 
         LaneJobContext& job = st.job;
@@ -608,9 +646,29 @@ private:
         return AbandonJobLocked(st, nullptr);
     }
 
+    static void RecordDiscontinuityDeferred(State& st, uint64_t seq)
+    {
+        if (st.lastDeferredSeq != seq) {
+            st.lastDeferredSeq = seq;
+            st.counters.discontinuityDeferred.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    bool DiscontinuityMoved(uint64_t seq, const VpIndicator::Stamp* stampOpt = nullptr) const
+    {
+        if (discontinuityMask_ == 0u || indicator_ == nullptr || builtStamp_.era == 0u)
+            return false;
+        if (indicator_->HandedOver())
+            return true;
+        const VpIndicator::Stamp cur = stampOpt != nullptr ? *stampOpt : indicator_->StampOf(seq);
+        return !SameDiscontinuityStamp(builtStamp_, cur, discontinuityMask_);
+    }
+
     SlotTable& table_;
     const VpIndicator::Indicator* indicator_;
     std::function<uint64_t()> nowUs_;
+    VpIndicator::Stamp builtStamp_;
+    VpIndicator::CounterMask discontinuityMask_ = 0;
     std::vector<State> states_;
     std::function<uint8_t*(ProductId, int)> ring_;
     std::function<const uint8_t*(ProductId, uint64_t, int)> input_;

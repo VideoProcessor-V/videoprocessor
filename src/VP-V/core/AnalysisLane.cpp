@@ -452,6 +452,11 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         out.why = "before the lane's first frame";
         return out;
     }
+    if (deferAheadOnDiscontinuity_ && st->discontinuityMask != 0u && st->builtStamp.era != 0u
+        && (ind_->HandedOver() || !SameDiscontinuityStamp(st->builtStamp, ind_->StampOf(seq), st->discontinuityMask))) {
+        out.why = "awaiting discontinuity graph rebuild";
+        return out;
+    }
     if (!optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(id)) {
         out.why = "shed by OverloadArbiter (FillOff)";
         return out;
@@ -702,6 +707,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         // `cfg` may alias the previously saved copy (the rebuild passes a local copy, so it does not).
         cfg_.reset(new SavedConfig{ reg, consumers, gs, card, tier, hostDeterministic });
     }
+    const bool wasRebindPending = rebuildPending_;
     rebuildPending_ = false;
     if (s.mode == LaneSettings::Mode::Off || ind_ == nullptr) {
         Clear();
@@ -787,7 +793,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         return 0;
     }
 
-    std::shared_ptr<LaneState> st = BuildState(reg, consumers, gs, card, tier, fromSeq, workerSkipBefore);
+    std::shared_ptr<LaneState> st = BuildState(reg, consumers, gs, card, tier, fromSeq, workerSkipBefore, stamp);
     if (!st->capsMismatch.empty()) {
         // The graph was sized for the trial's history grant but the real plan grants otherwise: the memory plan
         // does not describe the rings. Fail closed and visibly (Analysis lane unavailable + the Fallbacks entry).
@@ -798,7 +804,15 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         return reasons;
     }
     // Regulator products from the new graph.
+    if (wasRebindPending && reasons != 0u)
+        ++rebindRebuilds_;
     ConfigureRegulatorFor(*st, reg, consumers, gs, card, tier);
+    if ((reasons & kRebuildFull) != 0u)
+        regulator_.OnIndicatorChange(VpIndicator::Bit(VpIndicator::kFull));
+    if (stormHold_) {
+        stormEdgePending_ = true;
+        ApplyStorm();
+    }
     lateRingSize_ = periodMs_ > 0.0 ? size_t((std::max)(1.0, 10000.0 / periodMs_ + 0.5)) : size_t(0);
     lateRing_.assign(lateRingSize_, 0u);
     lateRingPos_ = 0;
@@ -1859,13 +1873,30 @@ void AnalysisLane::NotifyNewest(LaneState& st)
         st.runner->OnSourceFrame(n);
 }
 
+bool AnalysisLane::NeedsDiscontinuityRebuild(uint64_t seq) const
+{
+    const LaneState* st = renderState_.get();
+    if (st == nullptr || ind_ == nullptr || st->discontinuityMask == 0u || st->builtStamp.era == 0u)
+        return false;
+    return !SameDiscontinuityStamp(st->builtStamp, ind_->StampOf(seq), st->discontinuityMask);
+}
+
 std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const std::vector<ConsumerDecl>& consumers,
                                                     const GraphSettings& gs, const CardProfile& card, const TierInput& tier,
-                                                    uint64_t fromSeq, uint64_t workerSkipBefore)
+                                                    uint64_t fromSeq, uint64_t workerSkipBefore,
+                                                    const VpIndicator::Stamp& builtStamp)
 {
     (void)consumers;
     std::shared_ptr<LaneState> st = std::make_shared<LaneState>();
     st->graph = owner_.Current();
+    st->builtStamp = builtStamp;
+    st->discontinuityMask = VpIndicator::Bit(VpIndicator::kFull)
+                            | VpIndicator::Bit(VpIndicator::kSettingsAnalysis)
+                            | VpIndicator::Bit(VpIndicator::kSettingsMotion)
+                            | VpIndicator::Bit(VpIndicator::kSettingsRebase)
+                            | VpIndicator::Bit(VpIndicator::kSettingsOutput);
+    if (st->graph.hasRebasedPlane)
+        st->discontinuityMask |= VpIndicator::Bit(VpIndicator::kRebaseH) | VpIndicator::Bit(VpIndicator::kRebaseV);
     st->firstSeq = fromSeq;
     st->nextExpectedRetire = fromSeq;
     st->generation = stateGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1u;
@@ -1947,6 +1978,8 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
     }
     st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
     st->runner->SetSkipBefore(workerSkipBefore != 0 ? workerSkipBefore : fromSeq);
+    if (deferAheadOnDiscontinuity_)
+        st->runner->SetDiscontinuityGuard(st->builtStamp, st->discontinuityMask);
 
     // Worker order: tier, then topological, per backend.
     const Tier tiers[3] = { Tier::T0, Tier::T1, Tier::T2 };
@@ -2215,6 +2248,7 @@ bool AnalysisLane::IsFailed(ProductId id, uint64_t seq) const
 
 void AnalysisLane::RebuildOnRebind(uint64_t seq)
 {
+    const bool wasRebindPending = rebuildPending_;
     rebuildPending_ = false;
     if (!cfg_)
         return;

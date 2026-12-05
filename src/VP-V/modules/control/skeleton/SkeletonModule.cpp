@@ -295,6 +295,7 @@ namespace Vpv
 				  p1(clock), p4(d, clock), lane(std::shared_ptr<VpIndicator::Indicator>(), clock), threads(lane)
 			{
 				lane.SetExternalSeal(true);   // FrameSeal owns the one seal
+				lane.SetDeferAheadOnDiscontinuity(true);   // Begin() triggers Configure on NeedsDiscontinuityRebuild(seq)
 				if (externalLiveFill)
 					lane.SetExternalLiveFill(std::move(externalLiveFill));
 				lane.RegisterProducer(&p1);
@@ -4485,7 +4486,8 @@ namespace Vpv
 			const bool memoNeedMoved = b->configuredMemoNeed != memoNeed && b->framesSinceConfigure >= kReconfigureMinFrames;
 			const bool wantNonDiscontinuityReconfig = queueMoved || vramMoved || extMoved || memoNeedMoved
 				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames);
-			if (rebuild || b->configuredGen != gen || (wantNonDiscontinuityReconfig && !b->lane.HasInFlightGpuJob()))
+			const bool discontinuityRebuild = b->lane.NeedsDiscontinuityRebuild(seq);
+			if (rebuild || b->configuredGen != gen || discontinuityRebuild || (wantNonDiscontinuityReconfig && !b->lane.HasInFlightGpuJob()))
 			{
 				CardProfile card;
 				std::string why;

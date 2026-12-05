@@ -266,6 +266,8 @@ struct LaneState {
     uint64_t lastReleaseFence = 0;                    // FIX3-D2: monotonic max releaseFenceValue seen in OnFrameRetired (render thread)
     uint64_t generation = 0;                          // 1,2,3...: one per built state (LaneLease staleness check)
     std::string capsMismatch;                         // non-empty: the real plan's history caps differ from the trial's
+    VpIndicator::Stamp builtStamp;                    // Indicator stamp GraphOwner::Update built this graph for
+    VpIndicator::CounterMask discontinuityMask = 0;   // counters whose advance guarantees a discontinuity rebuild
     std::vector<std::pair<ProductId, uint64_t>> gpuCarried; // published GPU slots carried across a non-discontinuity rebuild
 
     int IndexOf(ProductId id) const { return id < indexOfId.size() ? indexOfId[id] : -1; }
@@ -379,6 +381,13 @@ public:
     // through OnSealed (called by FrameSeal before OnRenderStart of the same frame).
     void SetExternalSeal(bool on) { externalSeal_ = on; }
     bool ExternalSeal() const { return externalSeal_; }
+    // When enabled by a host that drives Configure on NeedsDiscontinuityRebuild(seq), ahead workers and
+    // RunAheadNow defer frames whose Indicator::StampOf(seq) already moved past this graph's built discontinuity
+    // stamp (kFull / kSettings* / kRebase* / era), avoiding duplicate computes on a doomed pre-discontinuity graph.
+    void SetDeferAheadOnDiscontinuity(bool on) { deferAheadOnDiscontinuity_ = on; }
+    bool DeferAheadOnDiscontinuity() const { return deferAheadOnDiscontinuity_; }
+    // Render thread: true when Indicator::StampOf(seq) has moved past the active state's built discontinuity stamp.
+    bool NeedsDiscontinuityRebuild(uint64_t seq) const;
     // Render thread. `changed` is FrameSeal's SealAndObserve result for `seq`.
     void OnSealed(uint64_t seq, VpIndicator::CounterMask changed);
     // The resync storm hold (Shadow::StormSafeSettings().laneT0): while held the regulator is kept at the
@@ -689,7 +698,8 @@ private:
 
     std::shared_ptr<LaneState> BuildState(const Registry& reg, const std::vector<ConsumerDecl>& consumers,
                                           const GraphSettings& gs, const CardProfile& card, const TierInput& tier,
-                                          uint64_t fromSeq, uint64_t workerSkipBefore);
+                                          uint64_t fromSeq, uint64_t workerSkipBefore,
+                                          const VpIndicator::Stamp& builtStamp);
 
     // Regulator products of a graph: lane products with their identical / reduced-mode / measured cost.
     void ConfigureRegulatorFor(const LaneState& st, const Registry& reg, const std::vector<ConsumerDecl>& consumers,
@@ -751,6 +761,7 @@ private:
     uint32_t indEra_ = 0;                                 // render thread only; ind_'s era (0 = none)
     std::shared_ptr<VpIndicator::Indicator> indHandle_;   // render thread only
     bool externalSeal_ = false;
+    bool deferAheadOnDiscontinuity_ = false;
     bool haveSealedSeq_ = false;
     uint64_t sealedSeq_ = 0;
     bool stormHold_ = false;
