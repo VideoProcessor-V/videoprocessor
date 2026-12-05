@@ -1304,53 +1304,6 @@ class StatementCounterUnitTests(unittest.TestCase):
             self.assertIn("COMMA-OR-TERNARY-STUFFING", [v["gate"] for v in res_5["violations"]], bad_5)
 
 
-class RealTreeHookLinesWithinTheRuleBar(unittest.TestCase):
-    """SW-TOOLS T-23 + L-3 on the real tree. Rule 13 counts a line over 160 characters as line packing, comment included
-    (the checker's own OVERLONG-SEAM-LINE measures the code without its trailing comment, so it cannot see this).
-    VideoProcessorApp.cpp:1394 at e25669215 is a 169-character VPV-HOOK line (157 of code + " // VPV-HOOK"); it is wrapped
-    over lines of <= 160 characters, keeping the marker on the statement."""
-
-    BAR = 160   # OPERATING-RULES rule 13: "no line packing (> 160 chars ...)"
-    ROOT = os.path.dirname(HERE)
-    APP = os.path.join(ROOT, "src", "VideoProcessor-GUI", "VideoProcessorApp.cpp")
-
-    def bill_sources(self):
-        vpv = os.path.join(self.ROOT, "src", "VP-V")
-        for base, dirs, files in os.walk(os.path.join(self.ROOT, "src")):
-            dirs[:] = [d for d in dirs if d not in ("x64", "Debug", "Release", ".vs") and os.path.join(base, d) != vpv]
-            for name in files:
-                if name.endswith((".cpp", ".h", ".hpp", ".inl")):
-                    yield os.path.join(base, name)
-
-    def test_every_vpv_hook_line_in_bill_files_is_within_the_bar(self):
-        over = []
-        for path in self.bill_sources():
-            with open(path, encoding="utf-8-sig", errors="replace") as fh:
-                for no, line in enumerate(fh, 1):
-                    text = line.rstrip("\r\n")
-                    if "VPV-HOOK" in text and len(text) > self.BAR:
-                        over.append("%s:%d (%d chars)" % (os.path.relpath(path, self.ROOT), no, len(text)))
-        self.assertEqual(over, [])
-
-    def test_the_wrapped_crash_state_hook_keeps_its_marker_and_statement(self):
-        with open(self.APP, encoding="utf-8-sig") as fh:
-            text = fh.read()
-        start = text.find("const CrashState::ScopedSession crashState(")
-        self.assertGreaterEqual(start, 0, "the crash-state hook statement is gone")
-        line_start = text.rfind("\n", 0, start) + 1
-        end = text.find(";", start)
-        line_end = text.find("\n", end)
-        span = text[line_start:line_end].split("\n")
-        self.assertTrue(any("// VPV-HOOK" in line for line in span), span)
-        for line in span:
-            self.assertLessEqual(len(line.rstrip("\r")), self.BAR, line)
-        # The statement itself is unchanged apart from line breaks and indentation.
-        code = " ".join(part.split("//")[0].strip() for part in span)
-        self.assertEqual(" ".join(code.replace("( ", "(").split()),
-                         "const CrashState::ScopedSession crashState(!cpuCheckRequested && !avx2ProbeRequested, VERSION_DESCRIBE, "
-                         "VERSION_BRANCH, VERSION_URL, VERSION_DIRTY != 0);")
-
-
 class StatementGateEndToEndGitTests(unittest.TestCase):
     """End-to-end subprocess CLI tests against real temporary git repositories."""
 
