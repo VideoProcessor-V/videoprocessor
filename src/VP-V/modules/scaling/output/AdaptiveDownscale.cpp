@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
 
 #include <libplacebo/dispatch.h>
@@ -736,11 +737,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 	pl_hook_res Module::RunMeasure(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("adaptive_scaling");
 		return static_cast<Module*>(priv)->Measuring(params);
 	}
 
 	pl_hook_res Module::RunBlend(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("adaptive_scaling");
 		return static_cast<Module*>(priv)->Blending(params);
 	}
 

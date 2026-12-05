@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <VP-V/core/GpuAttribution.h>
 
 #include <libplacebo/colorspace.h>
 #include <libplacebo/dispatch.h>
@@ -863,6 +864,7 @@ color.a = 1.0;
 	// a one-pass failure, latched with its reason) the two original passes.
 	pl_hook_res Hooks::RunCarry(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("extended_range");
 		Hooks* self = static_cast<Hooks*>(priv);
 		if (!params->tex)
 			return Failure();
@@ -1088,6 +1090,7 @@ color.a = 1.0;
 	// Inline, in the scaler's own pass (no intermediate texture): exact.
 	pl_hook_res Hooks::RunRestore(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("extended_range");
 		Hooks* self = static_cast<Hooks*>(priv);
 		pl_color_space color = params->color;
 		if (!self->AppendRestore(params->sh, color, params->rect))
@@ -1136,6 +1139,7 @@ color.a = 1.0;
 	// fbo_float32 off by hand.)
 	pl_hook_res Hooks::RunRestoreTexture(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("extended_range");
 		Hooks* self = static_cast<Hooks*>(priv);
 		if (!params->tex)
 			return Failure();
@@ -1328,6 +1332,7 @@ color.a = 1.0;
 	// half float - about 1/4 code - only on Stable 7.360 or fbo_float32 off).
 	pl_hook_res Hooks::RunLate(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("extended_range");
 		Hooks* self = static_cast<Hooks*>(priv);
 		if (!params->tex)
 			return Failure();

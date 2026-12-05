@@ -41,6 +41,8 @@
 #include <utility>
 #include <vector>
 
+namespace SourceResolutionMonitor { class Monitor; }   // opaque pointer in LookAheadTap12State (defined in SourceResolutionMonitor.h)
+
 namespace VpFrameAnalysis
 {
 	// ---- Range model (WP-23 decision; docs/design/wp23-frame-analysis-store.md) ----
@@ -210,6 +212,9 @@ namespace VpFrameAnalysis
 		VpvAnalysisLumaSource source;
 		VpSkeleton::SourceFrameView shared;
 		int how = 0;   // 0 = no sample read yet, 1 = the shared 12-bit decode, 2 = own samples (counted)
+		// The monitor whose look-ahead era the private read is counted in (null: era 0). A re-read after the monitor's era moved
+		// (a discontinuity, a frame-bound change) is a recompute after invalidation, a fresh compute-once cell.
+		const SourceResolutionMonitor::Monitor* monitor = nullptr;
 	};
 	SourceResolutionMonitor::CodedLumaSampler MakeLookAheadSampler(uint64_t sequence, const VpvAnalysisLumaSource& luma,
 		const void* host, LookAheadTap12State& state);

@@ -432,33 +432,50 @@ if (tile < int(tiles) && g.y < ts) {
 		p4StatsFallbackWhyLast = (why != nullptr && why[0] != 0) ? why : "unavailable";
 	}
 
+	// A new look-ahead era (the epoch moved): the walk state restarts and the old era's high-water mark is kept to count the re-walk.
+	void Monitor::BeginAheadEra(uint64_t newEpoch)
+	{
+		if (aheadLastSequence != 0)
+			aheadPrevEraHigh = aheadLastSequence;
+		aheadSeenEpoch = newEpoch;
+		aheadLastSequence = 0;
+		aheadLastMean = -1.0;
+		aheadLastPattern.clear();
+		aheadCutJudge = {};
+		aheadReWalkFrames.store(0, std::memory_order_relaxed);
+		const char* cause = lastRenderCause.load(std::memory_order_acquire);
+		aheadReWalkCause.store(cause ? cause : "era change", std::memory_order_release);
+	}
+
+	// One queued frame walked again after a reset (visible in the status line and the compute-once report; never silent).
+	void Monitor::NoteAheadReWalk()
+	{
+		const unsigned long long n = aheadReWalkFrames.fetch_add(1, std::memory_order_relaxed) + 1;
+		ComputeOnce::NoteReWalk("source-look-ahead", aheadReWalkCause.load(std::memory_order_acquire), n == 1);
+	}
+
 	void Monitor::LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
 		int left, int top, int right, int bottom)
 	{
+		// Host call order: the look-ahead walk runs BEFORE the render's AutoFactors. After a Discontinuity() or SetFrameBound()
+		// the era is already new but AutoFactors has not yet consumed autoReset and will start the ahead era (BeginAheadEra).
+		// Walking now would read the queue in the old state and again after that reset (a duplicate); skip until it is consumed.
+		// autoReset is a std::atomic<bool>: written release by the reset side, exchanged acq_rel by the consumer.
+		// The skip is bounded: the host fills the ahead queue only while source_resolution is auto (LvrHostAccess.inl, sourceAutoActive)
+		// and every such render calls AutoFactors, which consumes autoReset (frame-bound: ReleaseHeldFor via BeginBoundFrame/AutoFactor),
+		// so the walk is suspended at most until the next auto render; a reset raised while not in auto is consumed before the next walk.
+		if (autoReset.load(std::memory_order_acquire)) return;
 		const uint64_t curEpoch = epoch.load(std::memory_order_acquire);
 		if (aheadSeenEpoch != curEpoch)
-		{
-			aheadSeenEpoch = curEpoch;
-			aheadLastSequence = 0;
-			aheadLastMean = -1.0;
-			aheadLastPattern.clear();
-			aheadCutJudge = {};
-		}
+			BeginAheadEra(curEpoch);
+		// The within-era dedup: a sequence at or below the last walked one was already judged in this era. A new era (a
+		// discontinuity or a frame-bound change) starts with aheadLastSequence 0, so the queued frames are walked again
+		// and the cut or black frame already in the queue is judged again.
 		if (!luma || sequence <= aheadLastSequence || codeMaximum == 0) return;
-		// True stream/timeline sequence restart (matching ComputeOnce::kKeepFrames window): clear the recent-walk
-		// deduplication ring so restarted sequences < previous high-water mark are never starved.
-		if (!aheadWalkedRecent.empty() && sequence + static_cast<uint64_t>(ComputeOnce::kKeepFrames) < aheadWalkedRecent.back())
-			aheadWalkedRecent.clear();
-		for (uint64_t seenSeq : aheadWalkedRecent)
-		{
-			if (seenSeq == sequence)
-				return;
-		}
-		aheadWalkedRecent.push_back(sequence);
-		while (aheadWalkedRecent.size() > static_cast<size_t>(ComputeOnce::kKeepFrames))
-			aheadWalkedRecent.pop_front();
 		const double axisRange = static_cast<double>(Vpv::AnalysisDomain::kAxisMax);   // axis-level thresholds (spread, noise) keep their meaning
 		aheadLastSequence = sequence;
+		if (aheadPrevEraHigh != 0 && sequence <= aheadPrevEraHigh)
+			NoteAheadReWalk();
 		left = (std::max)(0, left); top = (std::max)(0, top);
 		right = (std::min)(width, right); bottom = (std::min)(height, bottom);
 		const int w = right - left, h = bottom - top;
@@ -828,6 +845,12 @@ if (tile < int(tiles) && g.y < ts) {
 		wake.notify_all();
 	}
 
+	std::string Monitor::ReWalkCauseText() const
+	{
+		const char* cause = aheadReWalkCause.load(std::memory_order_acquire);
+		return cause ? cause : "";
+	}
+
 	Snapshot Monitor::Read() const
 	{
 		const std::string chainText = chainEnabled.load(std::memory_order_acquire) ? ChainStatusCached() : std::string();
@@ -862,6 +885,8 @@ if (tile < int(tiles) && g.y < ts) {
 			plain.waitMissLatePoll = waitMissLatePollCount.load(std::memory_order_relaxed);
 			plain.waitMissDropOrBacklog = waitMissDropOrBacklogCount.load(std::memory_order_relaxed);
 			plain.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
+			plain.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+			plain.aheadReWalkCause = ReWalkCauseText();
 			return plain;
 		}
 		// Frame-bound: the released analysis; the GPU-side status and the counters are live.
@@ -894,6 +919,8 @@ if (tile < int(tiles) && g.y < ts) {
 		out.waitMissDropOrBacklog = waitMissDropOrBacklogCount.load(std::memory_order_relaxed);
 		out.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 		out.clockStepsBack = clockStepsBack.load(std::memory_order_relaxed);
+		out.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+		out.aheadReWalkCause = ReWalkCauseText();
 		return out;
 	}
 
@@ -2664,11 +2691,7 @@ if (tile < int(tiles) && g.y < ts) {
 				frameJudge.Reset();
 				u7AheadHistory.clear();
 			}
-			aheadSeenEpoch = epoch.load(std::memory_order_acquire);
-			aheadLastSequence = 0;
-			aheadLastMean = -1.0;
-			aheadLastPattern.clear();
-			aheadCutJudge = {};
+			BeginAheadEra(epoch.load(std::memory_order_acquire));
 			autoNotBeforeCuts = 0;
 			lastDecisionSequence = 0;
 			cutsNotUsable = ~0ull;
@@ -3724,6 +3747,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (s.codingWithoutMemo || s.codingWithoutMemoFrames > 0)   // P16's no-store fallback: shown, never silent
 			text += "; coding evidence measured by its owner without a memo (no renderer store; " + std::to_string(s.codingWithoutMemoFrames) + " frame(s))";
 		if (s.aheadCodingNeutral) text += "; look-ahead reads the ratio only (coding evidence not measured there)";
+		if (s.aheadReWalkFrames > 0)   // the queued frames walked again after a reset: shown, never log-only
+			text += "; look-ahead re-walk after reset: " + std::to_string(s.aheadReWalkFrames) + " frames, last cause " + s.aheadReWalkCause;
 		return text;
 	}
 

@@ -151,6 +151,8 @@ namespace SourceResolutionMonitor
 		unsigned long long p4StatsShared = 0, p4StatsFallback = 0;
 		std::string p4StatsFallbackWhy;
 		bool nativeReadbackFailed = false;   // W23-NEON-M5: D3D11 staging creation failed -> blocking libplacebo readback
+		unsigned long long aheadReWalkFrames = 0;   // queued frames walked again in the current look-ahead era (after a reset)
+		std::string aheadReWalkCause;               // why that era began (the discontinuity cause or "frame-bound mode changed")
 	};
 
 	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
@@ -291,6 +293,9 @@ namespace SourceResolutionMonitor
 		unsigned long long EngagedReactive() const { return engagedReactive.load(std::memory_order_relaxed); }
 		unsigned long long SubmitSkipped() const { return submitSkipped.load(std::memory_order_relaxed); }
 		unsigned long long AheadMissed() const { return aheadMissedCount.load(std::memory_order_relaxed); }
+		// The look-ahead era the walk is in: the epoch it last latched. A private re-read of a frame in a new era is a recompute
+		// after the reset, not a second consumer (ComputeOnce era argument). Render-loop thread only.
+		uint64_t LookAheadEra() const { return aheadSeenEpoch; }
 		// Frame-bound: true while nothing timing-dependent has dropped or skipped an analysis in this
 		// era (no job-queue drop, no held-queue drop, no skipped copy, no missed bounded wait, no look-ahead verdict missed). The
 		// counters restart with each SetFrameBound era. When
@@ -953,7 +958,12 @@ namespace SourceResolutionMonitor
 		AheadState ahead;
 		uint64_t aheadSeenEpoch = 0;
 		uint64_t aheadLastSequence = 0;
-		std::deque<uint64_t> aheadWalkedRecent;   // bounded to ComputeOnce::kKeepFrames; deduplicates monotonic epoch-bump re-walks without starving stream restarts
+		uint64_t aheadPrevEraHigh = 0;   // the highest sequence walked before the last era change (frames at or below it are re-walks)
+		std::atomic<unsigned long long> aheadReWalkFrames{ 0 };
+		std::atomic<const char*> aheadReWalkCause{ nullptr };
+		void BeginAheadEra(uint64_t newEpoch);
+		void NoteAheadReWalk();
+		std::string ReWalkCauseText() const;
 		double aheadLastMean = -1.0;
 		std::vector<double> aheadLastPattern;   // latch fixes: the last ahead frame with a shape
 		SourceResolution::Tracker::CutJudge aheadCutJudge;

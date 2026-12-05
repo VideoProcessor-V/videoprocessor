@@ -6,6 +6,7 @@
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/signal/DvTunnelGlsl.h>
 #include <VP-V/modules/input/capture/CaptureUnpackGlsl.h>
+#include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 
 #include <libplacebo/shaders/custom.h>
@@ -193,6 +194,7 @@ namespace SourceUnpack
 		: gpu(gpuIn)
 	{
 		dispatch = gpu ? pl_dispatch_create(log, gpu) : nullptr;
+		GpuAttribution::Watch(dispatch, "capture_unpack");
 	}
 
 	SourceUnpackGpu::~SourceUnpackGpu()
