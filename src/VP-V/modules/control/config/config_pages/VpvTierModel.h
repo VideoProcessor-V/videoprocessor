@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP-V tier model (settings agent, 2026-10-24). Pure C++17: no Qt, no Windows, so the Config

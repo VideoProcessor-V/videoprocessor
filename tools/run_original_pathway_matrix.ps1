@@ -32,7 +32,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
 
-$requested = @('OriginalPathwayFullMatrixIdentityVsBill', 'OriginalPathwayExtendedBillIdentity')
+$requested = @('OriginalPathwayFullMatrixIdentityVsBill', 'OriginalPathwayExtendedBillIdentity',
+    'OriginalPathwayMotionCadenceBillIdentity')
 if (-not [string]::IsNullOrWhiteSpace($BaselineRendererDll)) {
     $requested += 'BaselineMatrixIdentityVsPreRegraft'
 }

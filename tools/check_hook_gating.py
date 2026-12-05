@@ -153,8 +153,8 @@ ALLOW_CALLEES = [
                "Proof: LibplaceboPluginProxyTests, BillIdenticalSchemaTests."},
     {"callee": r"(?:Vpv::HostAccess|VpvHostAccess)::(ApplyDeviceParamsFromEnvironment|PlanPresentFor|AfterPresentFor|PlanOutputsFor|DecideIngressFor|IngressFor|"
                r"OnConvertedFrameFor|AfterPublishFor|PlanMotionProducer|CollectFrameHooks|DrawFrame|"
-               r"OnProfileRuleApplied|OnSettingsLoaded|PrepareGpuDevice|OnGpuReleased|OnQueueFlush|"
-               r"OnStateAccepted|IsOriginalPathway|PlanPresentInterval|TryCreateAlphaFormatter|FillNativeAnalysisBytes)",
+               r"OnProfileRuleApplied|OnSettingsLoaded|PrepareGpuDevice|OnGpuReleased|"
+               r"IsOriginalPathway|PlanPresentInterval|TryCreateAlphaFormatter|FillNativeAnalysisBytes)",
      "reason": "Re-graft minimal host seams (host\\VpvLvrSeam.h, host\\LvrHostAccess.inl, segments\\CoreSegments.inl, "
                "segments\\EntranceHostMembers.inl): pathway-plumbing / lifecycle seams + VP-V-only NV12/P016 file-source encoding dispatch (VP-V-only encodings; Bill encodings fall through to Bill's lines; all 16 runtime hooks are verified // VPV-GATED directly). "
                "Proof: OriginalPathwayByteIdenticalToBill, OriginalPathwayMatrixTests, EntranceHookTests, VectorEngineHookTests, FileFrameTests."},
@@ -2044,6 +2044,78 @@ def resolve_default_base(root):
     return DEFAULT_BASE
 
 
+CALLBACK_GATE_RENDERER = "src/VP-V/modules/control/renderer/VpvRenderer.cpp"
+CALLBACK_GATE_BASE = "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
+CALLBACK_GATE_DRAINED = ("Renderer::~Renderer() noexcept", "void Renderer::Build()", "void Renderer::Retire() noexcept",
+                         "bool Renderer::FinalizeRetirementForShutdown() noexcept")
+
+
+def _function_body(code, signature):
+    """The balanced-brace body of the first `signature` in comment-stripped code ('' when absent)."""
+    at = code.find(signature)
+    if at < 0:
+        return ""
+    open_at = code.find("{", at)
+    if open_at < 0:
+        return ""
+    depth = 0
+    for i in range(open_at, len(code)):
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_at:i + 1]
+    return ""
+
+
+def callback_gate_errors(renderer_text, base_text):
+    """CALLBACK-GATE-ORDER (S10 N8; replaces the source-text assertions of CallbackGateCoverageTests): every override that
+    reaches Bill's m_impl mutation drains the ingress CallbackGate first, Build() drains before its RAII GateReopen and
+    reopens only after LibplaceboVideoRenderer::Build(), and Bill's base keeps exactly the 4 m_impl.reset( sites those
+    overrides cover (no m_impl.swap). Comment- and string-stripped source; returns the list of failures (empty = ok)."""
+    errors = []
+    renderer = strip_code(renderer_text)
+    base = strip_code(base_text)
+    for sig in CALLBACK_GATE_DRAINED:
+        body = _function_body(renderer, sig)
+        if not body:
+            errors.append("CALLBACK-GATE-ORDER: override %s not found in %s" % (sig, CALLBACK_GATE_RENDERER))
+        elif ".CloseAndDrain();" not in body:
+            errors.append("CALLBACK-GATE-ORDER: %s does not drain the CallbackGate (.CloseAndDrain();) before the base m_impl mutation" % sig)
+    build = _function_body(renderer, "void Renderer::Build()")
+    if build:
+        drain = build.find(".CloseAndDrain();")
+        reopen = build.find("~GateReopen()")
+        base_build = build.find("LibplaceboVideoRenderer::Build();")
+        if drain < 0 or reopen < 0 or base_build < 0:
+            errors.append("CALLBACK-GATE-ORDER: Build() lacks CloseAndDrain, the RAII ~GateReopen() or the base LibplaceboVideoRenderer::Build() call")
+        else:
+            if not drain < reopen:
+                errors.append("CALLBACK-GATE-ORDER: Build() reopens (~GateReopen()) before the gate is drained (.CloseAndDrain();)")
+            if not reopen < base_build:
+                errors.append("CALLBACK-GATE-ORDER: Build() declares ~GateReopen() after LibplaceboVideoRenderer::Build() "
+                              "(the gate would not reopen on every exit)")
+            if "gate.Open();" not in _function_body(build, "~GateReopen()"):
+                errors.append("CALLBACK-GATE-ORDER: ~GateReopen() does not reopen the gate (gate.Open();)")
+    resets = len(re.findall(r"m_impl\.reset\(", base))
+    if resets != 4:
+        errors.append("CALLBACK-GATE-ORDER: %s has %d m_impl.reset( sites (expected 4: the 4 drained overrides); a new site needs a drained override" % (
+            CALLBACK_GATE_BASE, resets))
+    if "m_impl.swap(" in base:
+        errors.append("CALLBACK-GATE-ORDER: %s has an untracked m_impl.swap( site" % CALLBACK_GATE_BASE)
+    return errors
+
+
+def callback_gate_check(tree):
+    """Applies only to a tree that holds Bill's renderer; a missing VpvRenderer.cpp there is itself a failure (fail closed)."""
+    if not tree.exists(CALLBACK_GATE_BASE):
+        return []
+    if not tree.exists(CALLBACK_GATE_RENDERER):
+        return ["CALLBACK-GATE-ORDER: %s is missing" % CALLBACK_GATE_RENDERER]
+    return callback_gate_errors(tree.read(CALLBACK_GATE_RENDERER), tree.read(CALLBACK_GATE_BASE))
+
+
 def run(root, base_ref, only=None, no_git=False, fail_untagged=False, rev=None, since=None):
     tree = Tree(root, rev)
     if not no_git and bill_tip_check(root, base_ref):
@@ -2137,6 +2209,7 @@ def run(root, base_ref, only=None, no_git=False, fail_untagged=False, rev=None, 
         sc["new"] = [x for x in sc["new"] if _new_site(x)]
         sc["approved"] = [x for x in sc["approved"] if _new_site(x)]
     regraft_errors = regraft_expiry(tree)
+    gate_order_errors = callback_gate_check(tree)
     hl = hook_lines_metric(tree, per_file, h2, added_by_file, no_git, root)
     if diff_error:
         hl["errors"].append(diff_error)
@@ -2148,14 +2221,14 @@ def run(root, base_ref, only=None, no_git=False, fail_untagged=False, rev=None, 
     rc = 1 if (hl["over"] or hl["ratchet"] or hl["fragment_hits"] or hl["macro_hits"] or hits or unverified or
                (fail_untagged and untagged) or sc["new"] or sc["over"] or sc["expired"] or sc["unknown"] or
                sc["trigger_errors"] or sc["approval_missing"] or sc["budget_errors"] or sc["approval_over"] or
-               untagged_vpv or regraft_errors) else 0
+               untagged_vpv or regraft_errors or gate_order_errors) else 0
     if hl["errors"] or hl["baseline_error"]:
         rc = 2   # fail closed: an unresolved class / function-scope include or a retired (v1) baseline gives no verdict
     return {"base_ref": base_ref, "rev": rev, "since": since, "vp_slots": sorted(vp_slots), "site_checks": sc,
             "gated": {k: [list(d) for d in v] for k, v in gated.items()},
             "files": per_file, "counts": counts, "hits": hits, "unverified": unverified, "untagged": untagged, "untagged_vpv": untagged_vpv,
             "allowed": allowed, "allow_used": {"%s:%d" % k: v for k, v in allow_used.items()}, "stale_allow": stale,
-            "regraft_errors": regraft_errors, "rc": rc}
+            "regraft_errors": regraft_errors, "gate_order_errors": gate_order_errors, "rc": rc}
 
 
 def render(res):
@@ -2295,6 +2368,8 @@ def render(res):
                    "function with `if (originalPathway) return;`, or ask the lead for an allow-list entry with a reason.")
     for e in res.get("regraft_errors", []):
         out.append("FAIL (REGRAFT_EXPIRY): " + e)
+    for e in res.get("gate_order_errors", []):
+        out.append("FAIL (CALLBACK-GATE-ORDER): " + e)
     if res.get("since"):
         uv = res.get("untagged_vpv", [])
         for u in uv:
@@ -2545,6 +2620,31 @@ def selftest():
         assert rc == 2 and "tu measure" in out, out
         rc, out = cli(root, "--write-hook-lines-baseline", "--migrate", "WAIVER-GAME")
         assert rc == 1 and "h2 7 > ceiling 5" in out, out
+    # CALLBACK-GATE-ORDER: the good order passes; each reversal / omission fails; comments never satisfy it
+    good = ("Renderer::~Renderer() noexcept { gate.CloseAndDrain(); }\n"
+            "void Renderer::Build()\n{\n\tgate.CloseAndDrain();\n\tstruct GateReopen\n\t{\n\t\t~GateReopen()\n\t\t{\n\t\t\tgate.Open();\n\t\t}\n\t};\n"
+            "\tLibplaceboVideoRenderer::Build();\n}\n"
+            "void Renderer::Retire() noexcept { g.CloseAndDrain(); }\n"
+            "bool Renderer::FinalizeRetirementForShutdown() noexcept { g.CloseAndDrain(); return true; }\n")
+    lvr_ok = "void A() { m_impl.reset(); }\nvoid B() { m_impl.reset(); }\nvoid C() { m_impl.reset(); }\nvoid D() { m_impl.reset(); }\n"
+    assert callback_gate_errors(good, lvr_ok) == [], callback_gate_errors(good, lvr_ok)
+    reversed_build = good.replace("\tgate.CloseAndDrain();\n\tstruct GateReopen", "\tstruct GateReopen").replace(
+        "\tLibplaceboVideoRenderer::Build();", "\tgate.CloseAndDrain();\n\tLibplaceboVideoRenderer::Build();")
+    assert any("before the gate is drained" in e for e in callback_gate_errors(reversed_build, lvr_ok)), "reversed order must fail"
+    late_reopen = good.replace("\tstruct GateReopen", "\tLibplaceboVideoRenderer::Build();\n\tstruct GateReopen", 1).replace(
+        "\t};\n\tLibplaceboVideoRenderer::Build();", "\t};\n")
+    assert any("after LibplaceboVideoRenderer::Build()" in e for e in callback_gate_errors(late_reopen, lvr_ok)), "late reopen must fail"
+    undrained = good.replace("void Renderer::Retire() noexcept { g.CloseAndDrain(); }", "void Renderer::Retire() noexcept { /* g.CloseAndDrain(); */ }")
+    assert any("Retire" in e for e in callback_gate_errors(undrained, lvr_ok)), "a commented-out drain must not count"
+    assert callback_gate_errors(good, lvr_ok + "void E() { m_impl.reset(); }\n"), "a fifth m_impl.reset( site must fail"
+    assert callback_gate_errors(good, lvr_ok + "void F() { m_impl.swap(x); }\n"), "an m_impl.swap( site must fail"
+    with tempfile.TemporaryDirectory() as root:
+        w(root, CALLBACK_GATE_BASE, lvr_ok)
+        assert callback_gate_check(Tree(root)) == ["CALLBACK-GATE-ORDER: %s is missing" % CALLBACK_GATE_RENDERER]
+        w(root, CALLBACK_GATE_RENDERER, good)
+        assert callback_gate_check(Tree(root)) == []
+        w(root, CALLBACK_GATE_RENDERER, reversed_build)
+        assert callback_gate_check(Tree(root)), "end to end: reversed order fails"
     print("selftest OK")
     return 0
 

@@ -351,6 +351,8 @@ namespace ProfileSchemaHooks
 			if (key == "resync_event") return V(IsChoice(value, { "off", "shadow", "on" }));   // R1 shadow; R3/L1/R4a on
 			if (key == "entrance_gpu_drain") return V(IsChoice(value, { "off", "flush", "finish" }));   // expert workaround
 			if (key == "dither_need") return V(IsChoice(value, { "off", "auto" }));   // output.dither per-block extra amplitude
+			// VP-V RPC sidecar reach (owner Q7 2026-12-05): off = this PC only; read at the next start (VpvRpcSidecarPolicy.h).
+			if (key == "rpc_sidecar_allow_lan") return V(IsBoolean(value));
 			// Config usability (2026-10-25): the owner's Approve / Keep decision per retirement group (A-D; keys retirement_a .. retirement_d, names are case-insensitive), recorded by the VP-V page's
 			// Proposed retirement tab. A UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it.
 			if (key == "retirement_a" || key == "retirement_b" || key == "retirement_c" || key == "retirement_d")
@@ -419,8 +421,9 @@ namespace ProfileSchemaHooks
 		for (const char* candidate : vpvKeys) known = known || key == candidate;
 		for (const char* candidate : {
 				"retirement_a", "retirement_b", "retirement_c", "retirement_d",
-				"activity_toast", "activity_toast_corner", "activity_toast_seconds" })
-			known = known || key == candidate;   // UI-only decisions & activity toast
+				"activity_toast", "activity_toast_corner", "activity_toast_seconds",
+				"rpc_sidecar_allow_lan" })
+			known = known || key == candidate;   // UI-only decisions, activity toast, sidecar LAN switch (GUI-only, not a renderer key)
 		return known;
 	}
 

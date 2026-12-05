@@ -256,6 +256,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(LaneBindingIsByTokenAndModuleFillsStay)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> moduleCalls{ 0 }, laneACalls{ 0 }, laneBCalls{ 0 };
 			m.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Cpu, kLaneUnit, CpuFill(&moduleCalls, 0x01));
 			int laneA = 0, laneB = 0;
@@ -510,6 +511,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(RanServesTheLaneSlotAndCountsOneMadeFrame)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -525,6 +527,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(ClaimedIsLanePendingDeclinedIsVisibleNotNodeFallsBack)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -544,6 +547,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(TheRenderFrameAndEarlierNeverAskTheLane)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -569,6 +573,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(EarlierFramesDoNotAskTheLaneEither)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -581,6 +586,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(RanWithAnUnreadableSlotIsLanePendingAndAnEmptyReasonIsStillDeclined)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -598,6 +604,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(DeviceFormAndNonDefaultVariantNeverAskTheLane)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11, VariantKey::kAxisStage));
 			FakeLane lane;
@@ -613,6 +620,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(NotNodeAsksOnceAndANestedFillDuringTheAskIsNotFilledTwice)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			std::atomic<int> asked{ 0 };
@@ -951,6 +959,7 @@ namespace SkeletonCoreContextTestsNs
 			AddConsume(deep, kP4SourceStats);
 			deep.aheadDepth = 9;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m, LaneGpuHandleOf(), LaneLeaseOf(), std::vector<ConsumerDecl>{ deep });
 			const std::vector<SkeletonMemo::AheadDemand> demands = m.ActiveAheadDemands();
 			const SkeletonMemo::AheadDemand* p4 = nullptr;
@@ -985,6 +994,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane quiet;
 			Assert::IsTrue(quiet.lane.Active(), L"built");
 			SkeletonMemo mq;
+			mq.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			ConsumerDecl shallow;
 			shallow.id = 10;
 			shallow.name = "shallow reader";
@@ -1092,6 +1102,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane r;
 			Assert::IsTrue(r.lane.Active(), L"built");
 			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, memo);
 			for (uint64_t s = 1; s <= 3; ++s)
 				r.lane.OnSourceFrame(r.View(s));
@@ -1209,6 +1220,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane r;
 			Assert::IsTrue(r.lane.Active(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));   // the lane has not run (no pump): the frame exists nowhere
 			const AcquireResult a = m.Acquire(kP4SourceStats, 0, AcquireForm::Cpu);
@@ -1230,6 +1242,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane r;
 			Assert::IsTrue(r.lane.Active(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));
 			r.lane.OnRenderStart(0, 4000);   // no publication: the seal computes (its result is the publication: the slot)
@@ -1374,6 +1387,79 @@ namespace SkeletonCoreContextTestsNs
 				rel.kind = RE::Lifecycle::GpuReleased;
 				sk.OnLifecycle(rel);
 			}
+		}
+
+		// SW-SKEL item 3 (CB-C-5): with analysis_lane off, Begin re-derived the no-lane plan inputs every frame (a fresh copy of
+		// GpuNeedLevels per frame, K#10). Contract: SkeletonModule::NoLanePlanRecomputes() counts the no-lane re-plans actually
+		// computed; frames whose need did not move compute none, a moved need computes exactly one.
+		// Fails on the base: NoLanePlanRecomputes does not exist (compile error; the contract adds it). The base's PlanNoLaneGpu
+		// already returns before re-planning an unchanged need, so this test pins that the refactor keeps exactly that (no extra,
+		// no missed re-plan) while the per-frame copy goes.
+		// Bar (derived): K = 100 frames stays below kNoLaneReplanFrames (240, the deliberate periodic re-read of the card's free
+		// memory, which is a re-plan by design), so any increment inside the window is an unchanged-need re-plan.
+		// Negative control: a second allocating GPU owner fill moves the need (1 MiB -> 3 MiB): the next Begin re-plans once.
+		TEST_METHOD(NoLaneBeginsReplanOnlyWhenTheNeedMoves)
+		{
+			LaneOffCfg offCfg;
+			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
+			CardProfile card;
+			card.vramBudgetBytes = 1ull << 30;
+			card.vramUsageBytes = 0;
+			sk.SetCardForTesting(card);
+			int host = 0;
+			int fakeGpu = 0;
+			RE::LifecycleFacts created;
+			created.host = &host;
+			created.kind = RE::Lifecycle::GpuCreated;
+			created.gpu = reinterpret_cast<pl_gpu>(&fakeGpu);   // never dereferenced: presence only
+			sk.OnLifecycle(created);   // also records this thread as the render thread
+			auto gpuFill = [](uint32_t bytes) {
+				OwnerFill g;
+				g.reserveBytes = bytes;
+				g.fill = [bytes](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+					static int tex = 0;
+					out.gpu.resource = &tex;
+					out.gpu.bytes = bytes;
+					return true;
+				};
+				return g;
+			};
+			Assert::IsTrue(sk.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, kGrainUnit, gpuFill(1u << 20)) == SkeletonMemo::Registration::Registered);
+			const Vpv::Skeleton::FrameMemo fm = sk.MemoFor(&host, 1);
+			Assert::IsTrue(fm.Valid() && !fm.memo->LaneBound(), L"a memo without a lane");
+			int64_t seq = 1;
+			for (int i = 0; i < 5; ++i)   // warm-up: the first plan and the first window
+			{
+				RE::FrameContext b = Phase(&host, RE::FramePhase::Begin, ++seq);
+				sk.OnFrame(b);
+			}
+			const uint64_t settled = sk.NoLanePlanRecomputes();
+			Assert::IsTrue(settled >= 1u, L"the no-lane memo was planned");
+			const int kFrames = 100;
+			for (int i = 0; i < kFrames; ++i)
+			{
+				RE::FrameContext b = Phase(&host, RE::FramePhase::Begin, ++seq);
+				sk.OnFrame(b);
+			}
+			Assert::AreEqual(settled, sk.NoLanePlanRecomputes(), L"CB-C-5: an unchanged need computes no re-plan");
+
+			const uint64_t needBefore = fm.memo->GpuNeedBytes();
+			Assert::IsTrue(sk.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Gpu, kRegionUnit, gpuFill(2u << 20))
+				== SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(fm.memo->GpuNeedBytes() > needBefore, L"precondition: the need moved");
+			RE::FrameContext moved = Phase(&host, RE::FramePhase::Begin, ++seq);
+			sk.OnFrame(moved);
+			Assert::AreEqual(settled + 1u, sk.NoLanePlanRecomputes(), L"negative control: a moved need re-plans once");
+			for (int i = 0; i < 10; ++i)
+			{
+				RE::FrameContext b = Phase(&host, RE::FramePhase::Begin, ++seq);
+				sk.OnFrame(b);
+			}
+			Assert::AreEqual(settled + 1u, sk.NoLanePlanRecomputes(), L"and none after it while the need holds");
+			RE::LifecycleFacts rel;
+			rel.host = &host;
+			rel.kind = RE::Lifecycle::GpuReleased;
+			sk.OnLifecycle(rel);
 		}
 
 		// GF-P2b S10: the memo is its OWN governor user (kUserSkeletonMemo), never the scratch arena's id; it is a lane-level user (below

@@ -200,66 +200,8 @@ namespace TdV2SchedulerConfigNs
 			Assert::IsTrue(VpSkeleton::GapEligible(fillDecl, VpSkeleton::ScheduleMode::CoreFirst),
 				L"Negative control: Fill-classed job MUST be GapEligible in CoreFirst");
 
-			// ---- Part B: AdmissionTable — TD products NEVER in OptionalFillIds, Fill jobs ARE ----
-			VpSkeleton::Admission::AdmissionFacts facts;
-			facts.periodMs = 1000.0 / 24.0;
-			facts.renderMs = 20.0; // Budget = 41.67 - 20.0 - 4.17 = 17.50 ms
-			facts.mode = VpSkeleton::Admission::LatencyMode::Standard;
-			facts.tdMinMs = 2.0;
-			facts.tdWantMs = 4.0;
-
-			// Present core + TD slice + competing optional Fill products.
-			const VpSkeleton::ProductId coreIds[] = {
-				VpSkeleton::kP1HalfLuma, VpSkeleton::kP2VectorPair, VpSkeleton::kP3AnalysisField,
-				VpSkeleton::kQualityPattern, VpSkeleton::kCodingEvidence
-			};
-			for (VpSkeleton::ProductId id : coreIds)
-			{
-				facts.present[id] = true;
-				facts.measured[id] = true;
-				facts.costMs[id] = 0.8;
-			}
-			const VpSkeleton::ProductId tdIds[] = {
-				VpSkeleton::kTdBlocks, VpSkeleton::kTdMemory, VpSkeleton::kTdAnchorPass,
-				VpSkeleton::kTdAnchorRefs, VpSkeleton::kTdDelta, VpSkeleton::kTdMaps, VpSkeleton::kTdTrailSummary
-			};
-			for (VpSkeleton::ProductId id : tdIds)
-			{
-				facts.present[id] = true;
-				facts.measured[id] = true;
-				facts.costMs[id] = 0.5;
-			}
-			const VpSkeleton::ProductId fillIds[] = {
-				VpSkeleton::kP5MonitorTiles, VpSkeleton::kP10GrainSplit
-			};
-			for (VpSkeleton::ProductId id : fillIds)
-			{
-				facts.present[id] = true;
-				facts.measured[id] = true;
-				facts.costMs[id] = 1.2;
-			}
-
-			const VpSkeleton::Admission::Result adm = VpSkeleton::Admission::Admit(facts);
-			Assert::IsTrue(adm.sliceMs > 0.0 && adm.sliceMs <= facts.tdWantMs,
-				FormatMsg("Expected valid TD sliceMs in (0, %.2f], got %.2f", facts.tdWantMs, adm.sliceMs).c_str());
-			const std::vector<VpSkeleton::ProductId> optFills = VpSkeleton::Admission::OptionalFillIds(adm);
-
-			for (VpSkeleton::ProductId id : tdIds)
-			{
-				Assert::IsTrue(adm.admitted[id], L"Every demanded TD product must be admitted with TD ON");
-				Assert::AreEqual(static_cast<int>(VpSkeleton::JobClass::Slice), static_cast<int>(adm.cls[id]),
-					L"TD product must keep JobClass::Slice");
-				const bool inOpt = std::find(optFills.begin(), optFills.end(), id) != optFills.end();
-				Assert::IsFalse(inOpt, L"TD Slice product must NEVER appear in OptionalFillIds (never shed by FillOff)");
-			}
-
-			// NEGATIVE CONTROL (AdmissionTable OptionalFillIds): Fill jobs on the EXACT SAME table ARE in OptionalFillIds!
-			for (VpSkeleton::ProductId id : fillIds)
-			{
-				Assert::IsTrue(adm.admitted[id], L"Negative control: Fill job must be admitted in remaining budget");
-				const bool inOpt = std::find(optFills.begin(), optFills.end(), id) != optFills.end();
-				Assert::IsTrue(inOpt, L"Negative control: Fill job MUST appear in OptionalFillIds (sheddable by FillOff)");
-			}
+			// ---- Part B (removed, SW-COREMISC item 7 / OWNER Q1 2026-12-05): it ran AdmissionTable.h Admit(), removed with its tests
+			// (never delivered). OptionalFillIds keeps its check in AdmissionOverloadTests::OptionalFillIdsListsAdmittedFillJobsOnly. ----
 
 			// ---- Part C: Real SpareHost + Row-Splittable Anchor Work + Competing Fill Job ----
 			VpSkeleton::SpareHost host;

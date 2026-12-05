@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include "SourceAnalysisState.h"
@@ -831,7 +833,12 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::PostDiscontinuity(const char* cause)
 	{
 		std::lock_guard<std::mutex> lock(postMutex);
-		if (postedCauses.size() >= 64) postedCauses.erase(postedCauses.begin());   // bounded while no frame runs; each cause is one era change, the newest are kept
+		// Bounded while no frame runs. Each cause is one era change, so the newest are kept; a dropped one is counted and shown.
+		if (postedCauses.size() >= 64)
+		{
+			postedCauses.erase(postedCauses.begin());
+			postedDropped.fetch_add(1, std::memory_order_relaxed);
+		}
 		postedCauses.emplace_back(cause ? cause : "discontinuity");
 		postedAny.store(true, std::memory_order_release);
 	}
@@ -929,6 +936,7 @@ if (tile < int(tiles) && g.y < ts) {
 			plain.waitMissDropOrBacklog = waitMissDropOrBacklogCount.load(std::memory_order_relaxed);
 			plain.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 			plain.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+			plain.postedDropped = postedDropped.load(std::memory_order_relaxed);
 			plain.aheadReWalkCause = ReWalkCauseText();
 			return plain;
 		}
@@ -963,6 +971,7 @@ if (tile < int(tiles) && g.y < ts) {
 		out.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
 		out.clockStepsBack = clockStepsBack.load(std::memory_order_relaxed);
 		out.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
+		out.postedDropped = postedDropped.load(std::memory_order_relaxed);
 		out.aheadReWalkCause = ReWalkCauseText();
 		return out;
 	}
@@ -1257,8 +1266,16 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SetSourceIdSafetyRules(bool on) { chainEst->SetSafetyRules(on); }
 	void Monitor::SetSourceIdLatchAbrTrigger(bool on) { chainEst->SetLatchAbrStepTrigger(on); }
-	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s) { chainEst->SetJointLatchSettings(s); }
-	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s) { chainEst->SetStepMarkSettings(s); }
+	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s)
+	{
+		chainEst->SetJointLatchSettings(s);
+		chainJointLatchOn.store(chainEst->GetJointLatchSettings().enabled, std::memory_order_release);   // the gated value the estimator keeps
+	}
+	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s)
+	{
+		chainEst->SetStepMarkSettings(s);
+		chainStepMarkOn.store(chainEst->GetStepMarkSettings().enabled, std::memory_order_release);
+	}
 	void Monitor::SetChainConventionProposals(bool on) { chainEst->SetConventionDrivenProposals(on); }
 	void Monitor::SetChainEdgeStats(const SourceIdentity::Chain::EdgeStatsSettings& s, bool empiricalFloor)
 	{
@@ -2199,7 +2216,9 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceResolution::FrameReading frameH = SourceResolution::AxisFrame(frame, false);
 		// NEW-H1: snapshot tracker ReferenceDetail BEFORE tracker.Update() runs so Shadow mode's window.clear()
 		// on the first native 4K frame does not wipe the observed upscale reference before BuildClassicalFreshForChain.
-		ClassicalRefDetailSnapshot refsForChain = (idOn && chainEnabled.load(std::memory_order_acquire))
+		// Only ChainJointLatch / ChainStepMark read the per-frame classical snapshot: capture and build it only while one is enabled.
+		const bool chainSnapshotWanted = chainJointLatchOn.load(std::memory_order_acquire) || chainStepMarkOn.load(std::memory_order_acquire);
+		ClassicalRefDetailSnapshot refsForChain = (idOn && chainEnabled.load(std::memory_order_acquire) && chainSnapshotWanted)
 			? CaptureTrackerReferenceDetails(tracker, trackerH, trackerV, j.nativeWidth, j.nativeHeight,
 				chainContradicts, &lastUpscaleRefTable)
 			: ClassicalRefDetailSnapshot();
@@ -2250,7 +2269,7 @@ if (tile < int(tiles) && g.y < ts) {
 			if (bound) workerReset = true;
 			else autoReset.store(true, std::memory_order_release);
 		}
-		else if (idOn && chainEnabled.load(std::memory_order_acquire) &&
+		else if (idOn && chainEnabled.load(std::memory_order_acquire) && chainSnapshotWanted &&
 			frame.informative() && (frame.ratio < 1.0 || frame.ratioH < 1.0 || frame.ratioV < 1.0))
 		{
 			// An upscaled frame adds samples to the tracker windows without clearing them; refresh refsForChain
@@ -2484,9 +2503,13 @@ if (tile < int(tiles) && g.y < ts) {
 				snapshot.axisRatioY < 1.0 ? snapshot.axisRatioY : snapshot.declaredRatio);
 			// Stage S2 (B1 / M1 / NEW-H1): forward fresh per-frame informative classical reading via the exact
 			// public production helper (pre-update & latch-retained ReferenceDetail + PositiveDetailAboveNoRef fallback).
-			chainEst->SetClassicalFresh(BuildClassicalFreshForChain(
-				frame, refsForChain, mixedNow, rowSequence,
-				static_cast<int64_t>(std::llround(j.seconds * 1e6)), intervalSeconds));
+			if (chainSnapshotWanted)
+			{
+				chainEst->SetClassicalFresh(BuildClassicalFreshForChain(
+					frame, refsForChain, mixedNow, rowSequence,
+					static_cast<int64_t>(std::llround(j.seconds * 1e6)), intervalSeconds));
+				chainSnapshotsBuilt.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 		bool haveRecord = false;
 		SourceIdentity::Record rec;
@@ -3796,6 +3819,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (s.codingWithoutMemo || s.codingWithoutMemoFrames > 0)   // P16's no-store fallback: shown, never silent
 			text += "; coding evidence measured by its owner without a memo (no renderer store; " + std::to_string(s.codingWithoutMemoFrames) + " frame(s))";
 		if (s.aheadCodingNeutral) text += "; look-ahead reads the ratio only (coding evidence not measured there)";
+		if (s.postedDropped > 0)   // capture-thread discontinuities lost to the queue bound: shown, never silent
+			text += "; posted discontinuities dropped: " + std::to_string(s.postedDropped);
 		if (s.aheadReWalkFrames > 0)   // the queued frames walked again after a reset: shown, never log-only
 			text += "; look-ahead re-walk after reset: " + std::to_string(s.aheadReWalkFrames) + " frames, last cause " + s.aheadReWalkCause;
 		return text;

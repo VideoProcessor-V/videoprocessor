@@ -338,6 +338,119 @@ class EndToEnd(Base):
         self.assertNotEqual(by["psnr_Y"][4], "NA")
 
 
+class DegradedStreamControls(Base):
+    """SW-COREMISC item 6 (test-sweep-2 S07 P11 / #21): negative controls for a TRUNCATED YUV input and a DROPPED frame. A degraded
+    stream must be rejected (an error naming what is missing) or caught by the alignment check, never scored as if it were whole. Each
+    test runs the intact twin of the same stream first (positive control), so a reader or check that rejected everything fails too."""
+
+    W, H, N = 128, 96, 6
+
+    def clip(self):
+        return es.tiny_clip(n=self.N, w=self.W, h=self.H, seed=21, bitdepth=10, speed=4.0)
+
+    def suite(self, coded_path, name):
+        s = {"name": name, "cases": [{
+            "content_type": "film24", "clip": "synthetic", "case": "c", "protocol": "chroma444", "frames": self.N,
+            "gop": 4, "minigop": 2,
+            "master": {"kind": "raw", "path": self.p("master.yuv"), "width": self.W, "height": self.H,
+                       "pix_fmt": "yuv420p10le", "start": 0},
+            "coded": {"kind": "raw", "path": coded_path, "width": self.W, "height": self.H,
+                      "pix_fmt": "yuv420p10le", "start": 0}}]}
+        path = self.p(name + ".json")
+        with open(path, "w") as f:
+            json.dump(s, f)
+        return path
+
+    def run_suite(self, suite_path, out):
+        return eh.main(["run", "--suite", suite_path, "--candidate", "chroma_lanczos3", "--baseline", "chroma_bicubic",
+                        "--out", out, "--no-cost"])
+
+    def test_truncated_coded_yuv_is_rejected_not_scored(self):
+        fr = self.clip()
+        eio.write_raw(self.p("master.yuv"), fr)
+        eio.write_raw(self.p("coded.yuv"), fr)
+        self.assertEqual(self.run_suite(self.suite(self.p("coded.yuv"), "whole"), self.p("o_whole")), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.p("o_whole"), "results.csv")), "control: the whole stream is scored")
+
+        fb = eio.frame_bytes(self.W, self.H, "yuv420p10le")
+        with open(self.p("coded.yuv"), "rb") as f:
+            data = f.read()
+        with open(self.p("cut.yuv"), "wb") as f:
+            f.write(data[:len(data) - fb // 2])   # the last frame cut in half (an interrupted capture or copy)
+        cut = eio.read_raw_frames(self.p("cut.yuv"), self.W, self.H, "yuv420p10le", 0, self.N)
+        self.assertEqual(len(cut), self.N - 1, "the half frame is never decoded as a frame")
+        self.assertEqual(eio.raw_frame_count(self.p("cut.yuv"), self.W, self.H, "yuv420p10le"), self.N - 1)
+        with self.assertRaises(ValueError) as ctx:
+            self.run_suite(self.suite(self.p("cut.yuv"), "cut"), self.p("o_cut"))
+        self.assertIn("only %d of %d frames" % (self.N - 1, self.N), str(ctx.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.p("o_cut"), "results.csv")), "a truncated stream is never scored")
+
+    def test_truncated_y4m_frame_is_never_decoded(self):
+        fr = self.clip()
+        eio.write_y4m(self.p("whole.y4m"), fr)
+        self.assertEqual(eio.y4m_info(self.p("whole.y4m"))["frames"], self.N)
+        self.assertEqual(len(eio.read_y4m_frames(self.p("whole.y4m"), 0, self.N)), self.N)
+        with open(self.p("whole.y4m"), "rb") as f:
+            data = f.read()
+        with open(self.p("cut.y4m"), "wb") as f:
+            f.write(data[:-10])   # the last frame loses its tail
+        self.assertEqual(eio.y4m_info(self.p("cut.y4m"))["frames"], self.N - 1)
+        self.assertEqual(len(eio.read_y4m_frames(self.p("cut.y4m"), 0, self.N)), self.N - 1)
+        with self.assertRaises(ValueError):
+            eh.load_source({"kind": "y4m", "path": self.p("cut.y4m")}, self.N)
+
+    def test_dropped_coded_frame_is_caught_by_the_alignment_check(self):
+        fr = self.clip()
+        drop = 2
+        dropped = fr[:drop] + fr[drop + 1:] + [fr[-1]]   # frame 2 lost; the stream keeps its length by repeating the last frame
+        for k in range(self.N - 1):
+            whole = ep.verify_alignment(fr[k], fr, 0)["best_offset"]
+            self.assertEqual(whole, k, "control: an intact stream aligns frame for frame")
+            got = ep.verify_alignment(dropped[k], fr, 0)["best_offset"]
+            self.assertEqual(got, k if k < drop else k + 1, "after the drop every coded frame is the NEXT master frame")
+
+    def test_capture_missing_a_frame_is_rejected_not_scored(self):
+        fr = self.clip()[:3]
+        truth = []
+        for i, f in enumerate(fr):
+            f.index = 20 + i
+            truth.append(f)
+
+        def write_capture(folder, keep):
+            os.makedirs(folder)
+            frames = []
+            for i, f in enumerate(fr):
+                if i not in keep:
+                    continue
+                name = "%06d.yuv" % i
+                with open(os.path.join(folder, name), "wb") as fh:
+                    fh.write(eio.encode_planar(f))
+                frames.append({"file": name, "source_frame_index": 20 + i, "gpu_ms": 1.0})
+            meta = {"schema": 1, "producer": "unit-test", "vp_commit": "abc", "config_hash": "def", "width": self.W,
+                    "height": self.H, "pix_fmt": "yuv420p10le", "bitdepth": 10, "range": "limited", "matrix": "709",
+                    "transfer": "sdr", "fps": 24.0, "frames": frames}
+            with open(os.path.join(folder, "capture.json"), "w") as fh:
+                json.dump(meta, fh)
+            return ec.load_candidate("capture:" + folder)
+
+        whole = write_capture(self.p("cap_whole"), {0, 1, 2})
+        outs, cost = eh.run_candidate(whole, truth, truth)
+        self.assertEqual([o.index for o in outs], [20, 21, 22], "control: a complete capture is used frame for frame")
+        gap = write_capture(self.p("cap_gap"), {0, 2})   # the renderer dropped source frame 21
+        with self.assertRaises(KeyError) as ctx:
+            eh.run_candidate(gap, truth, truth)
+        self.assertIn("21", str(ctx.exception))
+
+    def test_output_missing_a_frame_is_not_scored(self):
+        fr = self.clip()
+        out = [f.with_planes(Y=np.clip(f.Y + 1.0, 0, 1023)) for f in fr]
+        case = {"gop": 4, "minigop": 2}
+        m = eh.compute_metrics(fr, out, case)
+        self.assertTrue(m["psnr_Y"] is not None and math.isfinite(m["psnr_Y"]), "control: a whole output sequence is scored")
+        with self.assertRaises(ValueError):
+            eh.compute_metrics(fr, out[:2] + out[3:], case)   # one output frame dropped: the sequences no longer line up
+
+
 class InputRelativeGates(unittest.TestCase):
     """Candidate judged against the default AND against its own input."""
 

@@ -19,6 +19,7 @@
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/gui/VpvActivityToast.h>
+#include <VP-V/gui/VpvLiveReloadStatus.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationController.h>
@@ -130,6 +131,7 @@ struct DialogState
 	ContentRuleHold contentRuleHold;
 	IntentStatus intentStatus;
 	FallbackStatus::Notices fallbackNotices;
+	Vpv::Gui::LiveReloadStatus liveReload;   // CB-D-3: a rejected live vpv.cfg reload
 	std::string lastFallbacksHeading;
 	std::string intentLogKeys[4];
 

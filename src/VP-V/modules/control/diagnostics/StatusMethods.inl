@@ -171,6 +171,13 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 			take(lines.sourceResolution, GetSourceResolutionStatus(line));
 			if (impl && !impl->pipelineSlots.OriginalPathway())
 			{
+				// FP4: temporal detail's read path, shown only while it is on (known = false otherwise: the module text is unchanged when off)
+				const std::string tdLine = impl->tdHost.StatusShown();
+				if (!tdLine.empty())
+				{
+					const CString td(tdLine.c_str());
+					lines.temporalDetail.Set(true, td.GetString());
+				}
 				// CF-1 FIX1 SHOULD 5: colour.appearance in Ctrl+I, OFF included (silent on Original)
 				const CString appearance(impl->dvStage.AppearanceStatusShown().c_str());
 				lines.appearance.Set(true, appearance.GetString());

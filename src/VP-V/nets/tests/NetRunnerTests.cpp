@@ -32,8 +32,10 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 //
 // Real exports: read from %VP_NETS_EXPORT_DIR% (default E:\VP-NN-TrainKit\work\staging, read only).
 // The PyTorch reference cases (tests/data, written by tests/make_reference.py) record each
-// shader's sha256; a missing or different export logs SKIPPED for that case (the weights are not
-// committed). The synthetic package below always runs.
+// shader's sha256; a missing or different export leaves that case out, and a test with no case
+// loaded logs the named marker SKIP-NO-CORPUS through HardwarePrerequisites::RequireOrSkip
+// (Kind::Corpus; fails under VP_TEST_REQUIRE_CORPUS=1). The weights are not committed. The
+// synthetic package below always runs.
 namespace NetRunnerTestsNs
 {
 	using namespace VpNets;

@@ -433,7 +433,8 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(31, "temporal detail (focus map)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 24,
                             { kFocusMap }, own, "product.focus_map"));
         r.back().family = "temporal detail";
-        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch, listed in UnwiredConsumers until then).
+        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch).
+        // Rows 32 and 33 (TD luma / chroma) are read by the FP4 host unit (shadow, face_detect on).
         r.push_back(MakeRow(32, "temporal detail luma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 25,
                             { kFaceMask }, own, "product.face_mask"));
         r.back().family = "temporal detail";
@@ -732,7 +733,8 @@ inline const ConsumerFlag* ConsumerFlagOf(uint16_t consumerId, ProductId input)
 }
 
 // Consumer rows with no renderer call site today (AUDIT-R2 F1; doc 91 G correction): every declared read is "not read" until the
-// row is wired. The temporal-detail family: the module row, its vector-demand and camera rows and the engine / read-path rows.
+// row is wired. The temporal-detail family: the module row and the engine / read-path rows (FP4 wired the vector-demand row, the camera
+// row and the face-mask rows through the host unit: repair/temporal_detail/host/TdHostConnection; the picture pass is not connected).
 struct UnwiredConsumer {
     uint16_t consumerId;
     const char* item;
@@ -742,20 +744,17 @@ struct UnwiredConsumer {
 inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
 {
     static const std::vector<UnwiredConsumer> rows = {
-        { uint16_t(kCatalogConsumerIdBase + 10), "TD", "no renderer call site" },
-        { uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::TemporalDetail)), "TD", "no renderer call site" },
-        { uint16_t(CameraLink::kCameraConsumerIdBase + int(CameraLink::CameraConsumer::TemporalDetail)), "TD", "no renderer call site" },
-        { uint16_t(kCatalogConsumerIdBase + 24), "TD", "no renderer call site (engine reserved)" },
-        { uint16_t(kCatalogConsumerIdBase + 25), "TD", "no renderer call site (engine reserved)" },
+        { uint16_t(kCatalogConsumerIdBase + 10), "TD", "no renderer call site (the picture pass reads these; not connected)" },
+        { uint16_t(kCatalogConsumerIdBase + 24), "TD", "no renderer call site (engine reserved; picture pass not connected)" },
+        { uint16_t(kCatalogConsumerIdBase + 25), "TD", "no renderer call site (engine reserved; picture pass not connected)" },
         { uint16_t(kCatalogConsumerIdBase + 26), "TD", "no renderer call site" },
         // L-FOCUS: the temporal-detail focus read path (row 31) is DECLARED ONLY. Wiring waits for the owner's focus rule review.
         // P6-CATALOG (SCO-S-1): the chroma modules are placeholders (scaling/chroma_upscale: CflModule, BasicChroma); nothing in the renderer calls them.
         { uint16_t(kCatalogConsumerIdBase + 11), "chroma from luma", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
         { uint16_t(kCatalogConsumerIdBase + 21), "chroma upscale (TD read path)", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
-        { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule", "no renderer call site (declared read path only)" },
+        { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule",
+          "no renderer call site (declared read path only; the focus read is wired in shadow, the rule applies at the picture pass)" },
         // FACE-C: declared face.mask readers (rows 32-36), each wired later behind its own switch.
-        { uint16_t(kCatalogConsumerIdBase + 32), "TD face (luma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
-        { uint16_t(kCatalogConsumerIdBase + 33), "TD face (chroma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
         { uint16_t(kCatalogConsumerIdBase + 34), "scaler face", "no renderer call site (declared read path only)" },
         { uint16_t(kCatalogConsumerIdBase + 35), "sharpening face", "no renderer call site (declared read path only)" },
         { uint16_t(kCatalogConsumerIdBase + 36), "dither face", "no renderer call site (declared read path only)" },

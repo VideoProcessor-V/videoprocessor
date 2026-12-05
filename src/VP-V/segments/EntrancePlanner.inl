@@ -27,6 +27,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	double nominalSourceRateHz,
 	const VideoState& state)
 {
+	NoteTemporalDetailHost(renderImage, sourceSequence);   // FP4: temporal-detail read path (returns at once while off / Original)
 	// fx/dv-frame-quiet (refs/121): VP issues no native D3D11 work inside libplacebo's frame. Arm here (VP pathways only); the R12 AfterPresent
 	// seam ends the frame (the monitor's tile pass + copy, the hooks' deferred copies, one flush only if that work ran).
 	FrameQuiet::Deferred& frameQuiet = FrameQuiet::Deferred::ForThisThread();
@@ -254,6 +255,9 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		DiagnosticHistory::Global().RecordDecision("srcres-factor", vpvSettings.sourceResolution.c_str(),
 			nativeHeight, static_cast<int64_t>(sourceSequence), rebaseFactorX, rebaseFactor);
 	}
+	// CB-B-8: visible, not only logged (motion-engine exclusivity is unchanged).
+	SyncFallback(FallbackCatalog::RebaseForcedToOne(wanted < 1.0 || wantedX < 1.0, temporal,
+		temporalRenderer.Mixing() ? "smooth motion" : "deinterlace"));
 	std::string state;
 	if ((wanted < 1.0 || wantedX < 1.0) && rebasePaused)
 		state = "Re-base: paused " + std::to_string(rebasePauseSeconds) + " s after a failure (" + sourceRebase.LastError() +

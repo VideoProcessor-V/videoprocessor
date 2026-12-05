@@ -73,6 +73,8 @@ namespace Vpv
 		{
 			if (IsVpvRestartKey(section, key))
 				return ActionT::RestartRenderer;
+			if (section == "vpv" && key == "rpc_sidecar_allow_lan")
+				return ActionT::SaveOnly;   // read when the sidecar server starts
 			if (IsVpvInterfaceKey(section, key))
 				return ActionT::ApplyInterface;
 			return baseAction;
