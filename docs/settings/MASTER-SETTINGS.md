@@ -45,10 +45,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Repair | `repair.temporal_detail.products` | draft | [README](../../src/VP-V/modules/repair/temporal_detail/products/README.md) | 1 | 0 | 0/0 |
 | Repair | `repair.temporal_detail.shared` | draft | [README](../../src/VP-V/modules/repair/temporal_detail/shared/README.md) | 0 | 0 | 0/0 |
 | Scaling | `scaling.rebase` | built | [README](../../src/VP-V/modules/scaling/rebase/README.md) | 2 | 4 | 2/4 |
-| Scaling | `scaling.route_4k` | built | [README](../../src/VP-V/modules/scaling/route_4k/README.md) | 1 | 1 | 1/1 |
-| Scaling | `scaling.refine` | placeholder | [README](../../src/VP-V/modules/scaling/refine/README.md) | 0 | 1 | 0/1 |
 | Scaling | `scaling.chroma_upscale` | placeholder | [README](../../src/VP-V/modules/scaling/chroma_upscale/README.md) | 1 | 2 | 1/2 |
 | Scaling | `scaling.chroma_upscale.basic` | draft | [README](../../src/VP-V/modules/scaling/chroma_upscale/basic/README.md) | 1 | 0 | 0/0 |
+| Scaling | `scaling.route_4k` | built | [README](../../src/VP-V/modules/scaling/route_4k/README.md) | 1 | 1 | 1/1 |
+| Scaling | `scaling.refine` | placeholder | [README](../../src/VP-V/modules/scaling/refine/README.md) | 0 | 1 | 0/1 |
 | Scaling | `scaling.shared` | placeholder | [README](../../src/VP-V/modules/scaling/shared/README.md) | 0 | 0 | 0/0 |
 | Scaling | `scaling.geometry` | built | [README](../../src/VP-V/modules/scaling/geometry/README.md) | 5 | 8 | 1/8 |
 | Scaling | `scaling.output` | partial | [README](../../src/VP-V/modules/scaling/output/README.md) | 33 | 34 | 33/34 |
@@ -273,7 +273,7 @@ Modules: `repair.encoding`, `repair.temporal_detail`, `repair.deband`, `repair.g
 
 ## Scaling
 
-Modules: `scaling.rebase`, `scaling.route_4k`, `scaling.refine`, `scaling.chroma_upscale`, `scaling.chroma_upscale.basic`, `scaling.shared`, `scaling.geometry`, `scaling.output`.
+Modules: `scaling.rebase`, `scaling.chroma_upscale`, `scaling.chroma_upscale.basic`, `scaling.route_4k`, `scaling.refine`, `scaling.shared`, `scaling.geometry`, `scaling.output`.
 
 | Key | Module | Section | Type | Range / values | Default | Golden default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|---|---|

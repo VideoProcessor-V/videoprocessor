@@ -69,7 +69,7 @@ MOTION_KEYS = {"motion_engine", "occlusion_mask", "motion_vectors"}
 # VP front-end slots that modify the picture and sit between scaling.rebase and scaling.output in
 # VP's designed order; the render settings must show them off for a net after them.
 FRONT_END_SETTINGS_OFF = ["deband", "deband_vp", "texture_restore", "detail_pulse_stabilise"]
-SLOT_ORDER = {"repair.encoding": 70, "scaling.rebase": 60, "repair.deband": 80, "scaling.route_4k": 100, "scaling.output": 160}
+SLOT_ORDER = {"repair.encoding": 70, "scaling.rebase": 60, "repair.deband": 80, "scaling.route_4k": 125, "scaling.output": 160}
 
 
 class Refuse(Exception):
