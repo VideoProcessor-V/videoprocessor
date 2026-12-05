@@ -67,6 +67,8 @@ namespace VideoProcessorTest
 				core.Producer()->NoteTiming();
 				fill.reset(new CameraLink::CameraLabelFill(lane.Source(VpSkeleton::kP8CameraLabels), *core.Link(), device));
 				fill->SetFieldSource(lane.Source(VpSkeleton::kCameraFitField));
+				// P-CAMERA-ACQUIRE: P8 reads the P7 record from the P7 slot (CameraLabelFill::SetP7Source; no-op at base).
+				CameraLinkTest::TrySetP7Source(*fill, lane.Source(VpSkeleton::kP7CameraFit), 0);
 			}
 
 			void PrepareAndFit(uint64_t seq)

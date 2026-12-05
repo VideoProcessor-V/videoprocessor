@@ -408,6 +408,8 @@ namespace VideoProcessorTest
 			FakeLabelDevice labelDev;
 			CameraLink::CameraLabelFill fill(rig.lane.Source(VpSkeleton::kP8CameraLabels), *rig.core.Link(), labelDev);
 			fill.SetFieldSource(rig.lane.Source(VpSkeleton::kCameraFitField));
+			// P-CAMERA-ACQUIRE: P8 reads the P7 record from the P7 slot (CameraLabelFill::SetP7Source; no-op at base).
+			CameraLinkTest::TrySetP7Source(fill, rig.lane.Source(VpSkeleton::kP7CameraFit), 0);
 			rig.lane.SetLabelFill(&fill);
 
 			// 1. Camera-OFF / unattached state: strictly inert (0 hooks attached, 0 observations, 0 fills).
