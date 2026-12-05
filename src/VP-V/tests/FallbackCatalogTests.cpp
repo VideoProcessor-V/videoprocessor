@@ -14,6 +14,7 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 #include <VideoFrameEncoding.h>   // PKG-INA2 B1: the source range override row names the RGB encoding
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -98,6 +99,29 @@ namespace FallbackCatalogTest
 			Assert::IsTrue(Sync(registry, off), L"an empty list releases the entry");
 			Assert::IsFalse(registry.Engaged("bill settings replaced"));
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+		}
+
+		// P-N4-VISIBLE: "bill settings replaced" is a catalog id like every other (AllIds, so the
+		// one-time notice and the plain-text coverage see it) and has its own plain sentence, not the
+		// generic fall-through. Same API as FallbackPlainTextTests::EveryCatalogIdHasItsOwnSentence;
+		// the sentence wording is not pinned here.
+		TEST_METHOD(BillChoicesReplacedIsCataloguedWithItsOwnSentence)
+		{
+			const std::string id = BillChoicesReplaced("lanczos replaced by auto (VP-V)").id;
+			Assert::AreEqual(std::string("bill settings replaced"), id);
+			const std::vector<std::string> ids = AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), id) != ids.end(),
+				L"FallbackCatalog::AllIds must list 'bill settings replaced'");
+			Assert::AreEqual(1, static_cast<int>(std::count(ids.begin(), ids.end(), id)), L"listed once");
+
+			const std::string direct = FallbackPlainText::Sentence(id);
+			Assert::IsFalse(direct.empty(), L"FallbackPlainText::Sentence must have a sentence for 'bill settings replaced'");
+			const std::string unknownPrefix = "A processing step was switched off";
+			const std::string text = FallbackNoticeText(id, std::string());
+			Assert::IsFalse(text.empty(), L"sentence is empty");
+			Assert::IsTrue(text.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"id fell through to the generic default");
+			Assert::IsTrue(text != id, L"sentence is the raw id");
+			Assert::IsTrue(text.find(' ') != std::string::npos, L"sentence is not a sentence");
 		}
 
 		TEST_METHOD(DitherOnlyWhenTheSigmaDeltaWasAskedFor)
