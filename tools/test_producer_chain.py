@@ -540,19 +540,43 @@ P7G_REQUIRED_FILES = (LINK + "GuidanceContext.h", LINK + "GuideLaneJob.cpp")
 OWNER_FILES = (LINK + "CameraLinkCore.cpp", LINK + "CameraSmoother.cpp")
 
 
+def covering_bypass(cmap, wanted):
+    """The bypass entries with `wanted`'s input, regex and kind verbatim whose products include all of `wanted`'s products."""
+    return [b for b in cmap.get("bypass", []) if b.get("input") == wanted["input"] and b.get("regex") == wanted["regex"]
+            and b.get("kind") == wanted["kind"] and set(wanted["products"]) <= set(b.get("products", []))]
+
+
 class CameraAcquireAddendum2RepoTests(unittest.TestCase):
     """The real map at the package tip (Addendum 2)."""
 
     def test_pool_read_bypass_entry_is_pinned(self):
         # Fails at base: the map has no signature for FitEntryOf / OnTimeRecord / CausalRecord / SealedRecord in P8 / P7g files.
         cmap = load_map()
-        self.assertEqual(missing_bypass(cmap, (ADDENDUM2_BYPASS,)), [], "the Addendum 2 bypass entry, verbatim")
+        # Verbatim except that the products may grow (review M3 adds P9 to the pool-read signature).
+        self.assertTrue(covering_bypass(cmap, ADDENDUM2_BYPASS), "the Addendum 2 bypass entry (input, regex, kind verbatim; P8 + P7g covered)")
         # The earlier signatures stay as they were (a strengthening, not a replacement).
         self.assertEqual(missing_bypass(cmap, PINNED_BYPASS + OTHER_BASE_BYPASS), [])
         # Negative control: a narrowed entry (one name dropped, or P7g left out) is reported missing.
         narrowed = dict(ADDENDUM2_BYPASS, regex="\\b(FitEntryOf|CausalRecord|SealedRecord)\\(")
         partial = dict(ADDENDUM2_BYPASS, products=["kP8CameraLabels"])
         self.assertEqual(missing_bypass({"bypass": [narrowed, partial]}, (ADDENDUM2_BYPASS,)), [ADDENDUM2_BYPASS])
+        self.assertEqual(covering_bypass({"bypass": [narrowed, partial]}, ADDENDUM2_BYPASS), [])
+        widened = dict(ADDENDUM2_BYPASS, products=["kP8CameraLabels", "kP7gCameraGuide", "kP9CameraSmoothed"])
+        self.assertEqual(covering_bypass({"bypass": [widened]}, ADDENDUM2_BYPASS), [widened], "control: a widened entry still covers")
+
+    def test_p9_reads_p7_only_through_the_slot(self):
+        # Review M3 (pinned 2026-12-05): P9 reads P7 only through the P7 slot (ReadP7Slot). Fails at base: P9<-P7 is X (a pool read in
+        # its file) and no signature flags CausalRecord( / SealedRecord( in a P9 file (P9's only one is m_pool->Get().
+        cmap = load_map()
+        p9 = [b for b in cmap.get("bypass", []) if b.get("input") == "kP7CameraFit" and "kP9CameraSmoothed" in b.get("products", [])
+              and b.get("kind") == "outside-acquire"]
+        for call in ("m_link.CausalRecord(seq)", "core->SealedRecord(seq)"):
+            self.assertTrue(any(re.search(b["regex"], call) for b in p9), "a P9 bypass signature catches " + call)
+        e = edge(PC.build(REPO), "kP9CameraSmoothed", "kP7CameraFit")
+        self.assertEqual(e["status"], "R", "P9<-P7 on the real tree: read through the slot, no pool read left: %r" % (e,))
+        # Negative control: the signature check does not pass on P9's base signature alone.
+        self.assertFalse(any(re.search(b["regex"], "m_link.CausalRecord(seq)") for b in PINNED_BYPASS
+                             if "kP9CameraSmoothed" in b["products"]))
 
     def test_guide_and_label_file_lists(self):
         # Fails at base: P7g lists GuideLaneJob.cpp only (GuidanceContext.h builds the guide's context and reads P7 too).
@@ -618,6 +642,14 @@ class CameraAcquireAddendum2DetectorControls(unittest.TestCase):
         for line in ("    auto a = l->SealedRecord(seq);\n", "    auto b = link.CausalRecord(seq);\n"):
             code = "void G(const VpSkeleton::LaneLease& lease, SkeletonMemo& memo, uint64_t seq) {\n" + self.P7G_SLOT_READS + line + "}\n"
             self.assert_x_then_r("kP7gCameraGuide", code, line)
+
+    def test_causal_record_read_in_p9_file_is_X(self):
+        # Review M3: a CausalRecord / SealedRecord read in a P9 file is X like in P8 / P7g; without it the slot read is R. Fails at base
+        # (P9's only signature is m_pool->Get(, so the record read stays R).
+        for line in ("    auto own = m_link.CausalRecord(seq);\n", "    auto sealed = link->SealedRecord(seq);\n"):
+            code = ("void Fill(const VpSkeleton::LaneLease& lease, SkeletonMemo& memo, uint64_t seq) {\n" + self.P7G_SLOT_READS
+                    + line + "}\n")
+            self.assert_x_then_r("kP9CameraSmoothed", code, line)
 
 
 if __name__ == "__main__":
