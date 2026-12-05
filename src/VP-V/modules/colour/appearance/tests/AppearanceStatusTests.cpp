@@ -11,11 +11,15 @@
 #if defined(_WIN64)
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/segments/OutputSegments.h>
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+#include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>
+#include <VP-V/modules/motion/consumers/IntentMotionMethods.h>
 #endif
 #include "../../../../tests/SettingsTestSupport.h"
 
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -179,6 +183,112 @@ namespace Tests
 				!AppearanceStage::AmbientAdaptGivenBack(true, blockedDec.active)).engaged,
 				L"ambient_adapt replaced fallback must release when appearance stops acting");
 		}
+
+#if defined(_WIN64)
+		// P6-APPEARANCE-TESTS (S05 N3 a): the per-frame wiring through COMPILED production code, restoring what 67bc9277f
+		// replaced with helper identities (its removed asserts pinned, as source text, LvrHostAccess.inl ConfigureIntentAmbient /
+		// ConfigureIntentMotion handing dvStage.AppearanceDecision().active to Vpv::LedIntent::ConfigureAmbient and
+		// Vpv::IntentMotion::Configure). Here each frame runs: settings through VpvRendererSettings::PostLoad, the decision
+		// through DvHostStage::PrepareAppearance (the host's stage object; CPU, no GPU), and that stage's AppearanceDecision()
+		// into the two compiled consumers (LedIntentMethods.cpp, IntentMotionMethods.cpp). The asserts read the consumers'
+		// own state: the ambient filter settings the LED intent renders to, and the intent interpreter's switches.
+		// Not reached (no production seam; reported): the three-line ImplState forwarders themselves and the CollectFrameHooks
+		// SyncFallback expression live in VpvHostImpl.cpp's renderer TU, which this test DLL does not link.
+		TEST_METHOD(AppearanceDecisionDrivesTheCompiledIntentConsumersPerFrame)
+		{
+			static pl_hook stubHook{};
+			stubHook.stages = PL_HOOK_PRE_OUTPUT;
+			const CustomHookChain::Loader loader{
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK PREOUTPUT\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return &stubHook; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+			struct Consumers
+			{
+				Vpv::LedIntentState led;
+				Vpv::MotionIntentState motion;
+			};
+			// One render-thread frame in the host's order: decide (CoreSegments.inl), then the forwarders' calls.
+			auto runFrame = [](DvHostStage& stage, const VpvRenderer::Fields& s, Consumers& c, bool lutBefore, uint64_t cuts)
+			{
+				AppearanceStage::Inputs in;
+				in.on = s.appearance && !s.pipelineOriginalPathway;
+				in.strength = s.appearanceStrength;
+				in.screenWhiteNits = s.appearanceScreenWhiteNits;
+				in.calibrationLutBefore = lutBefore;
+				CustomHookChain::TemplateValues tv;
+				tv.outputWidth = tv.outputHeight = 16;
+				(void)stage.PrepareAppearance(in, tv, cuts, nullptr);
+				Vpv::LedIntent::ConfigureAmbient(c.led, s, stage.AppearanceDecision().active);
+				Vpv::IntentMotion::Configure(c.motion, s, nullptr, stage.AppearanceDecision().active);
+				return stage.AppearanceDecision().active;
+			};
+			auto makeStage = [&loader]()
+			{
+				return std::make_unique<DvHostStage>(loader, [](const char*, const std::string&) {}, [](const char*) {});
+			};
+			// The owner's settings: ambient_adapt on, appearance configured on top (every other intent switch off, so the
+			// interpreter's Active() is the ambient switch alone).
+			VpvRenderer::Fields s;
+			s.appearance = true;
+			s.appearanceStrength = 0.6;
+			s.ambientAdapt = true;
+			s.ambientAdaptStrength = 0.75;
+			s.ambientScreenReflect = 0.02;
+			s.pipelineOriginalPathway = false;
+			(void)VpvRendererSettings::PostLoad(s, false);
+			Assert::IsTrue(s.ambientAdaptReplaced && !s.ambientAdapt, L"premise: PostLoad replaced the stored ambient_adapt");
+
+			const std::unique_ptr<DvHostStage> stage = makeStage();
+			Consumers c;
+			// Frame 1: appearance acts -> both consumers keep ambient_adapt off.
+			Assert::IsTrue(runFrame(*stage, s, c, false, 1), L"frame 1: appearance acts");
+			Assert::IsFalse(c.led.ambientSettings.enabled, L"frame 1: the LED intent's ambient filter stays off");
+			Assert::IsFalse(c.motion.intentInterpreter->Active(), L"frame 1: the interpreter's ambient switch stays off");
+			Assert::IsTrue(c.led.roomLightFeed, L"frame 1: the sensor filter is still fed for the appearance stage");
+			// Frame 2: a calibration LUT before the pass -> appearance idle -> ambient_adapt given back to both consumers, with
+			// the owner's own ambient values (not defaults).
+			Assert::IsFalse(runFrame(*stage, s, c, true, 2), L"frame 2: appearance idle (calibration LUT before it)");
+			Assert::IsTrue(c.led.ambientSettings.enabled, L"frame 2: the LED intent's ambient filter is given back");
+			Assert::AreEqual(s.ambientAdaptStrength, c.led.ambientSettings.strength, 0.0, L"frame 2: the owner's strength");
+			Assert::AreEqual(s.ambientScreenReflect, c.led.ambientSettings.screenReflectNitsPerLux, 0.0, L"frame 2: the owner's reflect");
+			Assert::IsTrue(c.motion.intentInterpreter->Active(), L"frame 2: the interpreter's ambient switch is given back");
+			// Frame 3: appearance acts again -> taken back (a consumer that latched the give-back fails here).
+			Assert::IsTrue(runFrame(*stage, s, c, false, 3), L"frame 3: appearance acts again");
+			Assert::IsFalse(c.led.ambientSettings.enabled, L"frame 3: the LED intent's ambient filter is off again");
+			Assert::IsFalse(c.motion.intentInterpreter->Active(), L"frame 3: the interpreter's ambient switch is off again");
+			stage->ReleaseHooks();
+
+			// Negative controls through the same production path (each would fail a consumer that ignores the decision or
+			// the settings): (a) strength 0 is never a replacement, so the owner's ambient_adapt runs on every frame;
+			// (b) the owner never asked for ambient_adapt, so an idle appearance must not turn it on.
+			VpvRenderer::Fields zero = s;
+			zero.ambientAdapt = true;
+			zero.ambientAdaptReplaced = false;
+			zero.appearanceStrength = 0.0;
+			(void)VpvRendererSettings::PostLoad(zero, false);
+			Assert::IsFalse(zero.ambientAdaptReplaced, L"premise: strength 0 replaces nothing");
+			VpvRenderer::Fields never = s;
+			never.ambientAdapt = false;
+			never.ambientAdaptReplaced = false;
+			(void)VpvRendererSettings::PostLoad(never, false);
+			Assert::IsFalse(never.ambientAdaptReplaced || never.ambientAdapt, L"premise: nothing to replace, nothing asked");
+			for (const bool lutBefore : { false, true })
+			{
+				const std::unique_ptr<DvHostStage> zeroStage = makeStage();
+				Consumers zc;
+				Assert::IsFalse(runFrame(*zeroStage, zero, zc, lutBefore, 1), L"strength 0: appearance never acts");
+				Assert::IsTrue(zc.led.ambientSettings.enabled, L"negative control (a): the owner's ambient_adapt runs");
+				Assert::IsTrue(zc.motion.intentInterpreter->Active(), L"negative control (a): interpreter ambient on");
+				zeroStage->ReleaseHooks();
+				const std::unique_ptr<DvHostStage> neverStage = makeStage();
+				Consumers nc;
+				Assert::AreEqual(!lutBefore, runFrame(*neverStage, never, nc, lutBefore, 1), L"premise: acts unless the LUT is before");
+				Assert::IsFalse(nc.led.ambientSettings.enabled, L"negative control (b): an idle appearance never turns ambient on");
+				Assert::IsFalse(nc.motion.intentInterpreter->Active(), L"negative control (b): interpreter ambient stays off");
+				neverStage->ReleaseHooks();
+			}
+		}
+#endif
 
 		// CF1-G7b residual (gate G1 MUST-5): the host's LED intent evaluation is gated on the SAVED ambient_adapt (or intent_black,
 		// intent_display, or a non-zero LED limit already sent). LedShadowCapUsesSavedAmbient is true ONLY while ambient_adapt is given
