@@ -10,16 +10,25 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <ConfigFile.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedController.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
+#include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
+#include <Windows.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <fstream>
+#include <regex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -167,6 +176,158 @@ namespace
 		module.Stop();
 		return run;
 	}
+
+	// P-TOOLS Item 4b (owner 12-05: CNTR above need is a defect, no named exceptions): a scene (true black, or a dim scene
+	// with highlights) and a bright cut through the real module on the test clock, with the LED's settle off so the
+	// modelled LED is the landed LED. Records every CNTR write (time on the module clock, value) and, per frame, the
+	// modelled LED; a write lands cntr_latency_ms after it is written.
+	struct LandingRun
+	{
+		bool started = false;
+		double period = 0.0;
+		double cutMs = 0.0;
+		double latencyMs = 0.0;
+		size_t cutIndex = 0;
+		int before = 0;
+		std::vector<std::pair<double, int>> contrastWrites;
+		std::vector<double> frameMs;
+		std::vector<double> ledLevel;
+		int maxLightBeforeCut = 0;
+		FluxModel flux;
+		std::wstring trace;
+
+		// The CNTR on screen at `ms`: the last write landed by then (the projector starts at 50).
+		int LandedAt(double ms) const
+		{
+			int value = 50;
+			for (const auto& write : contrastWrites)
+				if (write.first + latencyMs <= ms + 0.5 * period)
+					value = write.second;
+			return value;
+		}
+
+		// The largest CNTR the frame's need can call for: software 1 (VP's gain adding nothing), the LED as landed.
+		int NeedCeilingAt(size_t frame) const
+		{
+			return SmallestCovering(flux.Gain(255, std::max(1.0, ledLevel[frame])));
+		}
+	};
+
+	LandingRun RunLanding(double fps, bool blackBefore, size_t depth, int cutLevel)
+	{
+		LandingRun run;
+		auto projector = std::make_shared<FakeProjector>();
+		projector->contrast = 50;
+		LedDriveConfig config;
+		config.enabled = true;
+		config.mode = Mode::Compensate;
+		config.ledFloor = 60;
+		config.ledFloorReactive = 60;
+		config.ledFloorBlack = 60;
+		ParseCurve("0:60, 20:60, 40:200, 70:230, 100:255, 255:255", config.curve);
+		config.cntrAssist = true;
+		ApplyRatePreset(config, true);
+		config.maxCutDip = 0.3;
+		config.shapedRecovery = true;
+		config.cutCntrDump = true;
+		config.cutCntrLevel = cutLevel;
+		config.blackPreliftMax = 120;   // the LED's own pre-lift stays (LED light, not CNTR)
+		config.lookahead = depth > 0;
+		config.cntrPairPredict = true;
+		ProjectorConfig port;
+		port.protocol = "barco_ascii";
+		port.terminator = Terminator::Cr;
+		port.ackTimeoutMs = 60;
+		port.minCommandGapMs = 0;
+		port.readBack = true;
+		port.ledSettleMs = 0;
+		run.latencyMs = port.cntrLatencyMs;
+		run.flux = port.fluxTable.empty() ? FluxModel() : FluxModel(port.fluxTable);
+		TestClock clock;
+		LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+		Bind(clock, module, projector);
+		module.Start();
+		if (!clock.RunUntil([&] { return module.DrivingProjector(); }, 5000))
+			return run;
+		run.started = true;
+		run.period = 1000.0 / fps;
+		const double time0 = clock.Ms();
+		const uint64_t cut = static_cast<uint64_t>(std::lround(6.0 * fps)) + 1;
+		const uint64_t last = cut + static_cast<uint64_t>(std::lround(3.0 * fps));
+		run.cutMs = time0 + cut * run.period;
+		auto rawFor = [&](uint64_t s) {
+			if (s >= cut) return Frame(120.0, 100, 235);
+			return blackBefore ? Frame(16.0, 0, 16) : Frame(18.0, 100, 200);
+		};
+		module.SetSceneReaderForTesting(SceneCutsAt({ cut }));
+		if (depth > 0)
+		{
+			StatsBuilder builder(module.Config());
+			builder.SetSceneReader(module.SceneReader());
+			for (uint64_t s = 1; s <= last + depth; ++s)
+				module.SubmitPrediction(s, builder.Build(rawFor(s), time0 + s * run.period, 0.0, s));
+		}
+		for (uint64_t s = 1; s <= last; ++s)
+		{
+			module.SubmitMeasurement(rawFor(s), s);
+			const double t = time0 + s * run.period;
+			clock.To(t);
+			if (depth > 0) module.SetLookaheadDepth(depth);
+			module.BeginFrameAt(s, t, fps);
+			clock.Settle();
+			if (s == cut) run.cutIndex = run.frameMs.size();
+			if (s + 1 == cut) run.before = module.AssistContrast();
+			run.frameMs.push_back(t);
+			run.ledLevel.push_back(module.ModelledLight());
+			std::lock_guard<std::mutex> guard(projector->mutex);
+			if (s < cut) run.maxLightBeforeCut = std::max(run.maxLightBeforeCut, projector->light);
+		}
+		const auto writes = projector->Writes();
+		const auto times = projector->WriteTimes();
+		run.trace = L"(" + std::to_wstring(fps) + L" fps, " + (blackBefore ? L"black" : L"dim") + L", depth " +
+			std::to_wstring(depth) + L", cut level " + std::to_wstring(cutLevel) + L") CNTR writes (ms from the cut):";
+		for (size_t i = 0; i < writes.size(); ++i)
+			if (writes[i].rfind(":CNTR", 0) == 0 && writes[i].find('?') == std::string::npos)
+			{
+				const double ms = std::chrono::duration<double, std::milli>(times[i] - clock.origin).count();
+				const int value = std::stoi(writes[i].substr(5));
+				run.contrastWrites.push_back({ ms, value });
+				run.trace += L" " + std::to_wstring(value) + L"@" + std::to_wstring(static_cast<int>(std::lround(ms - run.cutMs)));
+			}
+		module.Stop();
+		return run;
+	}
+
+	// No CNTR above 50 (the black frames' need) lands before the cut frame is on screen.
+	void AssertNothingAboveTheBlackNeedLandsBeforeTheCut(const LandingRun& run)
+	{
+		for (const auto& write : run.contrastWrites)
+			if (write.second > 50 && write.first + run.latencyMs < run.cutMs - 1e-6)
+				Assert::Fail((L"CNTR " + std::to_wstring(write.second) + L" lands " +
+					std::to_wstring(run.cutMs - write.first - run.latencyMs) + L" ms before the cut, on black " + run.trace).c_str());
+	}
+
+	// From the cut frame on, the landed CNTR is never above what the frame's need can call for.
+	void AssertLandedNeverAboveTheNeedFromTheCut(const LandingRun& run)
+	{
+		for (size_t i = run.cutIndex; i < run.frameMs.size(); ++i)
+		{
+			const int landed = run.LandedAt(run.frameMs[i]);
+			const int ceiling = run.NeedCeilingAt(i);
+			if (landed > ceiling)
+				Assert::Fail((L"frame " + std::to_wstring(i - run.cutIndex) + L" after the cut: CNTR " + std::to_wstring(landed) +
+					L" on screen, the need calls for at most " + std::to_wstring(ceiling) + L" (LED " +
+					std::to_wstring(run.ledLevel[i]) + L") " + run.trace).c_str());
+		}
+	}
+
+	// The "CNTR pre-position late" counter in the Dynamic Drive status text (0 when it is not shown).
+	unsigned long long PrepositionLateCount(const std::string& status)
+	{
+		static const std::regex rx("pre-position late\\D{0,4}(\\d+)", std::regex::icase);
+		std::smatch m;
+		return std::regex_search(status, m, rx) ? std::stoull(m[1].str()) : 0ULL;
+	}
 }
 
 namespace VideoProcessorTest
@@ -269,6 +430,134 @@ namespace VideoProcessorTest
 						Assert::AreEqual(reference.projector, run.projector, (L"the projector ends at the need, " + both).c_str());
 					}
 				}
+		}
+	};
+
+	// P-TOOLS Item 4b red contract R4b (owner 12-05). Mutation proof (R4b.4): at c9a7edae8 the 7c-3 hold sends
+	// cut_cntr_level (59) on black as soon as the bright scene is seen (it lands on black frames: R4b.1 red), and the
+	// bright cut dumps to cut_cntr_level whatever the landing frame needs (R4b.2 red); there is no late counter (R4b.3).
+	TEST_CLASS(LedCntrPrepositionTests)
+	{
+	public:
+		// R4b.1: black, then a bright cut further ahead than cntr_latency_ms (the look-ahead covers 300 ms). Every CNTR on
+		// screen on a black frame is 50 (true black's need); from the first bright frame on the CNTR on screen is never above
+		// that frame's need; the LED's own pre-lift (black_prelift_max) still works.
+		TEST_METHOD(PrepositionOnBlackNeverLandsAboveTheNeed)
+		{
+			for (const double fps : { 24.0, 60.0 })
+			{
+				const size_t depth = static_cast<size_t>(std::ceil(0.3 * fps));
+				const LandingRun run = RunLanding(fps, true, depth, -1);
+				Logger::WriteMessage((run.trace + L"\n").c_str());
+				Assert::IsTrue(run.started, run.trace.c_str());
+				Assert::IsTrue(depth * run.period > run.latencyMs, L"the cut is seen further ahead than the CNTR latency");
+				for (size_t i = 0; i < run.cutIndex; ++i)
+					Assert::AreEqual(50, run.LandedAt(run.frameMs[i]),
+						(L"black frame " + std::to_wstring(i) + L": CNTR above the black need " + run.trace).c_str());
+				AssertNothingAboveTheBlackNeedLandsBeforeTheCut(run);
+				AssertLandedNeverAboveTheNeedFromTheCut(run);
+				Assert::IsTrue(run.maxLightBeforeCut <= 120, L"the LED's pre-lift is capped at black_prelift_max (unchanged)");
+			}
+		}
+
+		// R4b.2: a dim scene that raised CNTR, then a bright cut (reactive): cut_cntr_level is an upper limit. The cut's CNTR
+		// is never above it (need above the level: capped), and the CNTR on screen is never above the landing frame's need
+		// (need below the level: the need, not the level); swept over cut levels from 51 up to the pre-cut CNTR.
+		TEST_METHOD(CutLevelIsAnUpperLimitNeverATargetAboveTheNeed)
+		{
+			int levels = 0;
+			for (int level = 51; level <= 59; level += 2)
+			{
+				const LandingRun run = RunLanding(60.0, false, 0, level);
+				Logger::WriteMessage((run.trace + L"\n").c_str());
+				Assert::IsTrue(run.started, run.trace.c_str());
+				Assert::IsTrue(run.before > 50, (L"the dim scene raised CNTR " + run.trace).c_str());
+				if (run.before <= level)
+					continue;   // no dump: CNTR is already at or below this level
+				++levels;
+				const auto first = std::find_if(run.contrastWrites.begin(), run.contrastWrites.end(),
+					[&](const std::pair<double, int>& w) { return w.first >= run.frameMs[run.cutIndex] - 1e-6; });
+				Assert::IsTrue(first != run.contrastWrites.end(), (L"a CNTR command on the cut " + run.trace).c_str());
+				Assert::IsTrue(first->second <= level, (L"the cut's CNTR above cut_cntr_level " + run.trace).c_str());
+				AssertLandedNeverAboveTheNeedFromTheCut(run);
+			}
+			Assert::IsTrue(levels >= 2, L"at least two cut levels below the pre-cut CNTR were exercised");
+		}
+
+		// R4b.3 (timing): the cut nearer than the CNTR latency (one frame of look-ahead): the raise goes out at once and lands
+		// at or after the cut, never before it, and never above the need once on screen.
+		TEST_METHOD(ShortQueueRaiseGoesOutAtOnceAndNeverLandsBeforeTheCut)
+		{
+			const LandingRun run = RunLanding(60.0, true, 1, -1);
+			Logger::WriteMessage((run.trace + L"\n").c_str());
+			Assert::IsTrue(run.started, run.trace.c_str());
+			Assert::IsTrue(run.period < run.latencyMs, L"the queue is shorter than the CNTR latency");
+			AssertNothingAboveTheBlackNeedLandsBeforeTheCut(run);
+			const auto raise = std::find_if(run.contrastWrites.begin(), run.contrastWrites.end(),
+				[](const std::pair<double, int>& w) { return w.second > 50; });
+			Assert::IsTrue(raise != run.contrastWrites.end(), (L"the bright scene needs a raise " + run.trace).c_str());
+			Assert::IsTrue(raise->first <= run.cutMs + 1e-6, (L"the raise goes out at once, by the cut frame " + run.trace).c_str());
+			AssertLandedNeverAboveTheNeedFromTheCut(run);
+		}
+
+		// R4b.3 (visibility): the late pre-position is counted and shown in the Dynamic Drive status text (not log-only).
+		TEST_METHOD(ShortQueuePrepositionLateIsCountedInTheStatus)
+		{
+			char directory[MAX_PATH]{}, file[MAX_PATH]{};
+			GetTempPathA(MAX_PATH, directory);
+			GetTempFileNameA(directory, "vpc", 0, file);
+			std::ofstream(file, std::ios::trunc) <<
+				"[projector.default]\nprotocol: barco_ascii\nport: COM250\nterminator: cr\nack_timeout_ms: 60\n"
+				"min_command_gap_ms: 0\nread_back: true\nled_settle_ms: 0\n"
+				"[led_drive.default]\nenabled: true\nmode: compensate\nlookahead: true\nblack_prelift_max: 120\n";
+			auto config = std::make_shared<ConfigFile>();
+			const bool loaded = config->Load(file);
+			DeleteFileA(file);
+			Assert::IsTrue(loaded);
+			auto projector = std::make_shared<FakeProjector>();
+			projector->contrast = 50;
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			LedDrive::DynamicDriveShared shared(walkObserver);
+			std::mutex state;
+			LedDrive::DynamicDriveHost host(state);
+			host.SetPortFactoryForTest([projector] { return std::make_unique<FakePort>(projector); });
+			LedDrive::HostContext context;
+			context.frame = &shared;
+			{
+				std::lock_guard<std::mutex> lock(state);
+				host.ApplySnapshot(config, std::string(), context);
+			}
+			Assert::IsTrue(host.Rejection().empty(), std::wstring(host.Rejection().begin(), host.Rejection().end()).c_str());
+			const std::shared_ptr<LedDriveModule> module = host.Module();
+			Assert::IsTrue(static_cast<bool>(module), L"the host runs a Dynamic Drive module");
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			while (!module->DrivingProjector() && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			Assert::IsTrue(module->DrivingProjector(), L"driving the fake projector");
+			const double fps = 60.0;
+			const uint64_t cut = 121;
+			const uint64_t last = cut + 30;
+			auto rawFor = [&](uint64_t s) { return s < cut ? Frame(16.0, 0, 16) : Frame(120.0, 100, 235); };
+			module->SetSceneReaderForTesting(SceneCutsAt({ cut }));
+			StatsBuilder builder(module->Config());
+			builder.SetSceneReader(module->SceneReader());
+			for (uint64_t s = 1; s <= last + 1; ++s)
+				module->SubmitPrediction(s, builder.Build(rawFor(s), s * 1000.0 / fps, 0.0, s));
+			const unsigned long long before = PrepositionLateCount(host.StatusText());
+			for (uint64_t s = 1; s <= last; ++s)
+			{
+				module->SubmitMeasurement(rawFor(s), s);
+				module->SetLookaheadDepth(1);
+				module->BeginFrame(s, fps);
+				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+			}
+			const std::string status = host.StatusText();
+			Logger::WriteMessage((status + "\n").c_str());
+			const unsigned long long after = PrepositionLateCount(status);
+			Assert::IsTrue(status.find("pre-position late") != std::string::npos,
+				(L"the Dynamic Drive status shows the late pre-position: " + std::wstring(status.begin(), status.end())).c_str());
+			Assert::IsTrue(after > before, L"the late counter increments on a cut nearer than the CNTR latency");
+			host.StopForShutdown(context);
 		}
 	};
 }

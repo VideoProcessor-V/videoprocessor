@@ -106,6 +106,9 @@ namespace LedDrive
 		// W4-SEAL-FIX (H-2): visible P11 look-ahead hit / fallback diagnostics for DynamicDriveHost::StatusText.
 		unsigned long long P11LookaheadHits() const { return lookahead.P11LookaheadHits(); }
 		unsigned long long P11LookaheadFallbacks() const { return lookahead.P11LookaheadFallbacks(); }
+		// 12-05: CNTR commands sent on a bright cut's frame whose landing falls after that frame's display (the queue
+		// is shorter than cntr_latency_ms). Shown in the Dynamic Drive status as "CNTR pre-position late: N".
+		unsigned long long CntrPrepositionLate() const { return cntrPrepositionLate.load(std::memory_order_relaxed); }
 		std::string LastP11LookaheadFallback() const { return lookahead.LastP11LookaheadFallback(); }
 		void SubmitPrediction(uint64_t sequence, const FrameStats& predicted) override;
 		// FIX-LED-CUT-U7: the scene-cut reader of this module's measured and look-ahead builders (empty = the default get-or-compute reader
@@ -419,6 +422,7 @@ namespace LedDrive
 		double pendingRecoveryCeiling = 1.0;
 		double recoveryLimit = 1e9;
 		uint64_t lastBrightCutSequence = 0;
+		std::atomic<unsigned long long> cntrPrepositionLate{0};
 		int DmdClipLocked() const;
 		int CutLevelLocked() const;
 		// cntr_pair_predict (post-merge audit 2026-10-17) + GEM-206 (MISS-dynamic-drive-2 AMEND):
