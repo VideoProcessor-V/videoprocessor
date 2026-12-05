@@ -82,6 +82,7 @@ namespace Gpu
 		size_t activeRefCount = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -117,6 +118,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool succeeded = false;
 		std::string lastError;
 	};
@@ -281,6 +285,7 @@ namespace Gpu
 		size_t activeRefCount = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -319,6 +324,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool succeeded = false;
 		std::string lastError;
 		std::vector<TdMapsView::Block> tdMaps;
@@ -367,6 +375,15 @@ namespace Gpu
 
 	namespace Detail
 	{
+		// P-TD C1: P4 smooth-guard scratch slot. The Kalman update reads refBandsMH[anchoredCarryRefIdx] AFTER P4,
+		// so the scratch must be any other slot. Lowest index in [0, kMaxGpuRefs) that differs from the anchor index;
+		// a negative index (no anchor) selects 0.
+		static_assert(kMaxGpuRefs >= 2, "P4 scratch slot needs a slot other than the anchor reference");
+		inline int SelectP4ScratchRefSlot(int anchoredCarryRefIdx)
+		{
+			return (anchoredCarryRefIdx == 0) ? 1 : 0;
+		}
+
 		// RAII scope guard for ScratchArena: closes scope on every exit path if and only if BeginScope succeeded.
 		struct ArenaScopeGuard
 		{
@@ -809,6 +826,7 @@ namespace Gpu
 		{
 			int dispatches = 0;
 			size_t guardViolationCells = 0;
+			size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 			size_t focusVetoCells = 0;
 			size_t faceMaskedCells = 0;
 			size_t nonFiniteCells = 0;
@@ -831,6 +849,9 @@ namespace Gpu
 			bool fadeFrozenBank = false;
 			bool realTimeLmOnlyActive = false;
 			size_t fastObjectMaskedCells = 0;
+			// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+			size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+			bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 			std::vector<TdMapsView::Block> tdMaps;
 		};
 
@@ -1011,6 +1032,7 @@ namespace Gpu
 		pl_tex outTdMapsTex_ = nullptr;
 		pl_tex outDiagFlagsTex_ = nullptr;
 		pl_tex outGuardCellTex_ = nullptr;
+		pl_tex guardDilTex_ = nullptr; // P-TD C7: R32F cells, 3x3-dilated guard add-back fractions read by Pass 4B
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex outLumaCellWeightsTex_ = nullptr;
 		pl_tex outLumaCellDiagCTex_ = nullptr;
@@ -1186,6 +1208,7 @@ namespace Gpu
 			std::array<std::string, 8> lmHdr;
 			std::array<std::string, 8> p4Hdr;
 			std::string sgHdr;
+			std::string dilGuardHdr; // P-TD C7: td_v2_p4c_dilate_guard header
 			std::string dpbKalmanHdr;
 			std::string dpbInitPrecHdr;
 			std::string csumHdr;

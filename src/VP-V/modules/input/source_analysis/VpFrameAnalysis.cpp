@@ -723,7 +723,8 @@ namespace VpFrameAnalysis
 	void Producer::Submit(Job job)
 	{
 		const uint32_t groups = job.measure ? FrameAnalysis::kMeasuredGroups : 0u;
-		if (!m_store.Begin(job.identity, groups))
+		job.epoch = m_store.Begin(job.identity, groups);
+		if (job.epoch == 0)
 			return;   // store off
 		const size_t capacity = m_store.Depth();
 		{
@@ -752,9 +753,19 @@ namespace VpFrameAnalysis
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			if (DropIfStale(job))
+				continue;
 			Process(m_store, job);
 			m_processed.fetch_add(1, std::memory_order_relaxed);
 		}
+	}
+
+	bool Producer::DropIfStale(const Job& job)
+	{
+		if (job.epoch == m_store.Epoch())
+			return false;
+		m_staleDropped.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
 
 	bool Producer::Behind(std::string& reason) const
@@ -780,6 +791,8 @@ namespace VpFrameAnalysis
 				job = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
+			if (DropIfStale(job))
+				continue;
 			const auto started = std::chrono::steady_clock::now();
 			Process(m_store, job);
 			m_lastMs.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),

@@ -8,6 +8,7 @@
 
 #include <DebugLog.h>
 #include "CrashLogObserver.h"
+#include "LogSizeGuard.h"
 #include <VP-V/abi/VpBuildIdentity.h>
 #include <cstdlib>
 
@@ -506,6 +507,10 @@ namespace CrashState
 			}
 			if (stopping.load()) break;
 			WriteNow();
+			// P-LOST A12: the vp.log size cap runs here, on this VP-V thread (never a producer).
+			const Vpv::Diagnostics::LogSizeGuardResult cap = Vpv::Diagnostics::GlobalLogSizeGuard().Check();
+			if (cap.rolled)
+				SetValue("log_rollovers", std::to_string(Vpv::Diagnostics::GlobalLogSizeGuard().Rollovers()));
 		}
 	}
 
@@ -645,6 +650,7 @@ namespace CrashState
 	void InstallLogRing()
 	{
 		Vpv::CrashLogObserver::Set(&LogLineObserver);
+		Vpv::Diagnostics::InstallLogSizeGuardObserver();
 	}
 
 	void StartWithVersion(const wchar_t* versionDescribe, const wchar_t* versionBranch,

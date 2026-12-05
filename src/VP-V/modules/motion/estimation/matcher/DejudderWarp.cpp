@@ -19,6 +19,7 @@
 #include <VP-V/core/RobustStatsShaders.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/ShaderHeaderCache.h>
+#include <VP-V/core/VramUsers.h>
 
 #include <chrono>
 
@@ -2315,9 +2316,12 @@ if (q.x < size.x && q.y < size.y) {
 			&sweep[0], &sweep[1], &ofSearch[0], &ofSearch[1], &ofNone, &previousSearch[0], &previousSearch[1], &qpelField, &subField,
 			&subSearch[0], &subSearch[1], &holdState[0], &holdState[1], &subHoldState[0], &subHoldState[1],
 			&hystField, &hystSub, &globalSad2, &globalSad1, &globalPick, &globalBothSad2, &globalBothSad1, &globalBothPick, &snapField, &snapTrust, &snapSub, &snapCamera, &camera, &globalSecond[0], &globalSecond[1], &fadeState, &aheadTrust, &verifyField, &stillField, &stillSub, &pixelMask, &snapMask, &vectorOk, &snapVectorOk, &picture,
+			&camSearch[0], &camSearch[1], &camFlowTex[0], &camFlowTex[1], &camWeight,
 			&ofFlowTex[0], &ofFlowTex[1], &ofWeight, &cgGuide, &cgCode, &cgKeep[0], &cgKeep[1], &cgCounts, &seedCheck })
 			pl_tex_destroy(gpu, tex);
-		for (int i = 0; i < 2; ++i) { ofFlow[i].Release(); }
+		for (int i = 0; i < 2; ++i) { ofFlow[i].Release(); camFlow[i].Release(); }
+		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
 		inner.reset();   // its textures before the dispatch and the device
 		for (auto& entry : passTimers)
 			pl_timer_destroy(gpu, &entry.second);
@@ -3833,6 +3837,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// The pair computed ahead belongs to the instance that searches.
 		inner->SetExternalFlow(std::move(externalFlow));
 		externalFlow.reset();
+		inner->SetExternalCameraFlow(std::move(externalCameraFlow));   // the camera stream's pair belongs to the searching instance too
+		externalCameraFlow.reset();
 		// Plan 19 phase 2: the camera guidance belongs to the instance that searches (its pixels are half ours).
 		inner->SetCameraGuidance(cameraGuidance);
 		inner->cgInputScale = cgInputScale * 0.5f;
@@ -3912,9 +3918,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		return true;
 	}
 
-	bool MotionWarp::UploadEngineWeights(const MotionAhead::Flow& flow)
+	bool MotionWarp::UploadEngineWeights(const MotionAhead::Flow& flow, const OfTargets& t)
 	{
-		ofWeighted = false;
+		*t.weighted = false;
 		if (!settings.opticalFlowCostTrust && !settings.opticalFlowFbCheck)
 			return true;
 		// The producer's blocks are this instance's (the same half size, 8-px blocks).
@@ -3923,11 +3929,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const size_t blocks = static_cast<size_t>(blocksX) * blocksY;
 		const bool fb = settings.opticalFlowFbCheck &&
 			OpticalFlowTrust::FbWeights(flow.fbError, flow.gridW, flow.gridH, NvOpticalFlow::Engine::Grid,
-				MotionAhead::Flow::kBlockPx, blocksX, blocksY, ConsistencyPixels(), ofFbWeights);
-		if (!OpticalFlowTrust::Combine(settings.opticalFlowCostTrust ? &flow.costWeight : nullptr, fb ? &ofFbWeights : nullptr,
-				blocks, ofWeights))
+				MotionAhead::Flow::kBlockPx, blocksX, blocksY, ConsistencyPixels(), *t.fbWeights);
+		if (!OpticalFlowTrust::Combine(settings.opticalFlowCostTrust ? &flow.costWeight : nullptr, fb ? t.fbWeights : nullptr,
+				blocks, *t.weights))
 			return true;   // nothing to apply: exactly as without the extras
-		if (!ofWeight || ofWeight->params.w != blocksX || ofWeight->params.h != blocksY)
+		if (!*t.weight || (*t.weight)->params.w != blocksX || (*t.weight)->params.h != blocksY)
 		{
 			pl_fmt r32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			pl_tex_params params{};
@@ -3936,16 +3942,16 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			params.format = r32;
 			params.sampleable = true;
 			params.host_writable = true;
-			if (!r32 || !pl_tex_recreate(gpu, &ofWeight, &params))
+			if (!r32 || !pl_tex_recreate(gpu, t.weight, &params))
 				return true;   // no float texture: the weights are skipped (as without them)
 		}
 		pl_tex_transfer_params upload{};
-		upload.tex = ofWeight;
-		upload.ptr = ofWeights.data();
+		upload.tex = *t.weight;
+		upload.ptr = t.weights->data();
 		upload.row_pitch = static_cast<size_t>(blocksX) * sizeof(float);
 		if (!pl_tex_upload(gpu, &upload))
 			return true;
-		ofWeighted = true;
+		*t.weighted = true;
 		return true;
 	}
 
@@ -3964,22 +3970,47 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		ofWeighted = false;
 		noPairAhead = false;
 		pairSizeMismatch = false;
-		const bool dimsOk = ahead && ahead->halfW == halfW && ahead->halfH == halfH &&
-			ahead->gridW > 0 && ahead->gridH > 0 &&
-			ahead->gridW == (halfW + 3) / 4 && ahead->gridH == (halfH + 3) / 4;
-		const size_t expectedInts = dimsOk ?
-			static_cast<size_t>(ahead->gridW) * static_cast<size_t>(ahead->gridH) * 2u : 0u;
-		const bool dataOk = dimsOk && expectedInts > 0 &&
-			ahead->forward.size() >= expectedInts && ahead->backward.size() >= expectedInts;
+		const bool dataOk = FlowFitsPair(ahead.get());
 		if (!dataOk)
 		{
 			noPairAhead = true;
 			pairSizeMismatch = static_cast<bool>(ahead);   // a pair was handed over and did not fit: told apart from a missing pair
 			return false;
 		}
-		auto fail = [this](const std::string& why) {
-			opticalFlowFailed = true;
-			opticalFlowError = why;   // the renderer logs it (OpticalFlowError)
+		const OfTargets shared{ ofFlow, ofFlowTex, &ofW, &ofH, &ofWeight, &ofWeights, &ofFbWeights, &ofWeighted, true };
+		if (!OpticalFlowBlocks(*ahead, outForward, outBackward, shared))
+			return false;
+		externalFlowUsed = true;
+		if (outPairRecord != nullptr)
+			*outPairRecord = VpMotion::MakeP2PairRecord(0, 0, 0, ahead->global, ahead->second, true, ahead->globalGeneral);
+		return true;
+	}
+
+	// A pair computed ahead fits this instance's half size and carries both directions (the shared and the camera stream alike).
+	bool MotionWarp::FlowFitsPair(const MotionAhead::Flow* ahead) const
+	{
+		const bool dimsOk = ahead && ahead->halfW == halfW && ahead->halfH == halfH &&
+			ahead->gridW > 0 && ahead->gridH > 0 &&
+			ahead->gridW == (halfW + 3) / 4 && ahead->gridH == (halfH + 3) / 4;
+		const size_t expectedInts = dimsOk ?
+			static_cast<size_t>(ahead->gridW) * static_cast<size_t>(ahead->gridH) * 2u : 0u;
+		return dimsOk && expectedInts > 0 && ahead->forward.size() >= expectedInts && ahead->backward.size() >= expectedInts;
+	}
+
+	// The ONE conversion of a pair's CPU flow fields into the searches' block vectors (rgba = vx, vy, SAD, weight): upload into the
+	// targets' flow textures, the trust weights, then the OF_TO_SEARCH passes on this estimate's luma. The shared stream
+	// (OpticalFlowSearch, its own targets) and the camera stream (CameraSeedSearch, owner decision P-NVOF-SPLIT 2026-12-05) both
+	// run exactly this; only the targets differ, so the camera seed is made by the same law as the shared seed.
+	bool MotionWarp::OpticalFlowBlocks(const MotionAhead::Flow& ahead, pl_tex outForward, pl_tex outBackward, const OfTargets& t)
+	{
+		auto fail = [this, &t](const std::string& why) {
+			if (t.shared)
+			{
+				opticalFlowFailed = true;
+				opticalFlowError = why;   // the renderer logs it (OpticalFlowError)
+			}
+			else
+				camSeedError = why;   // the camera stream's own seed only: the shared searches are never switched off by it
 			return false;
 		};
 		pl_d3d11 d3d = pl_d3d11_get(gpu);
@@ -3989,16 +4020,16 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		d3d->device->GetImmediateContext(&context);
 		const int w = halfW, h = halfH;
 		// The flow textures of the half size's grid (the engine's grid: 4 x 4), written from the pair's CPU fields.
-		if (w != ofW || h != ofH || !ofFlow[0] || !ofFlow[1] || !ofFlowTex[0] || !ofFlowTex[1])
+		if (w != *t.w || h != *t.h || !t.flow[0] || !t.flow[1] || !t.flowTex[0] || !t.flowTex[1])
 		{
 			auto releaseFlow = [&]() {
 				for (int i = 0; i < 2; ++i)
 				{
-					pl_tex_destroy(gpu, &ofFlowTex[i]);
-					ofFlow[i].Release();
+					pl_tex_destroy(gpu, &t.flowTex[i]);
+					t.flow[i].Release();
 				}
-				ofW = 0;
-				ofH = 0;
+				*t.w = 0;
+				*t.h = 0;
 			};
 			releaseFlow();
 			auto make = [&](int tw, int th, DXGI_FORMAT format, CComPtr<ID3D11Texture2D>& out) {
@@ -4012,32 +4043,32 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			const int gw = (w + 3) / 4, gh = (h + 3) / 4;
 			for (int i = 0; i < 2; ++i)
 			{
-				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), ofFlow[i]))
+				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), t.flow[i]))
 				{
 					releaseFlow();
 					return fail("cannot create its textures");
 				}
-				pl_d3d11_wrap_params wrapFlow{}; wrapFlow.tex = ofFlow[i];
-				ofFlowTex[i] = pl_d3d11_wrap(gpu, &wrapFlow);
-				if (!ofFlowTex[i])
+				pl_d3d11_wrap_params wrapFlow{}; wrapFlow.tex = t.flow[i];
+				t.flowTex[i] = pl_d3d11_wrap(gpu, &wrapFlow);
+				if (!t.flowTex[i])
 				{
 					releaseFlow();
 					return fail("cannot share its textures with libplacebo");
 				}
 			}
-			ofW = w; ofH = h;
+			*t.w = w; *t.h = h;
 		}
 		// The flow fields straight into the flow textures: no input passes, no engine run here.
-		context->UpdateSubresource(ofFlow[0], 0, nullptr, ahead->forward.data(), static_cast<UINT>(ahead->gridW * 4), 0);
-		context->UpdateSubresource(ofFlow[1], 0, nullptr, ahead->backward.data(), static_cast<UINT>(ahead->gridW * 4), 0);
-		externalFlowUsed = true;
+		context->UpdateSubresource(t.flow[0], 0, nullptr, ahead.forward.data(), static_cast<UINT>(ahead.gridW * 4), 0);
+		context->UpdateSubresource(t.flow[1], 0, nullptr, ahead.backward.data(), static_cast<UINT>(ahead.gridW * 4), 0);
 		// The engine's extras as trust weights per block (cost; its own consistency).
-		UploadEngineWeights(*ahead);   // none applied when it cannot (as without them)
+		UploadEngineWeights(ahead, t);   // none applied when it cannot (as without them)
 		static const std::string header = std::string(RESCORE_HEADER);
 		static const std::string weightedHeader = std::string("#define OF_WEIGHT 1\n") + RESCORE_HEADER;
-		const pl_shader_desc fw[5] = { Sampled("flow", ofFlowTex[0], false), Sampled("from_half", halfA, false),
-			Sampled("to_half", halfB, true), Storage("dst", outForward), Sampled("of_weight", ofWeight, false) };
-		const pl_shader_desc bw[4] = { Sampled("flow", ofFlowTex[1], false), Sampled("from_half", halfB, false),
+		const bool weighted = *t.weighted;
+		const pl_shader_desc fw[5] = { Sampled("flow", t.flowTex[0], false), Sampled("from_half", halfA, false),
+			Sampled("to_half", halfB, true), Storage("dst", outForward), Sampled("of_weight", *t.weight, false) };
+		const pl_shader_desc bw[4] = { Sampled("flow", t.flowTex[1], false), Sampled("from_half", halfB, false),
 			Sampled("to_half", halfA, true), Storage("dst", outBackward) };
 		// The searches' reach in half-size pixels: the coarse search at 1/32 of the
 		// source (1/16 of the half size), +-coarseRange texels, plus the finer steps.
@@ -4045,13 +4076,50 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const float reach = DejudderPolicy::OpticalFlowReach(
 			DejudderPolicy::ScaledSearchRange(settings.coarseRange, settings.referenceHeight, height));
 		const pl_shader_var reachVar[1] = { { pl_var_float("reach"), &reach, true } };
-		if (!Dispatch("VideoProcessor de-judder: optical flow to blocks (forward)", ofWeighted ? weightedHeader.c_str() : header.c_str(),
-				OF_TO_SEARCH_BODY, fw, ofWeighted ? 5 : 4, reachVar, 1, blocksX, blocksY, 8) ||
+		if (!Dispatch("VideoProcessor de-judder: optical flow to blocks (forward)", weighted ? weightedHeader.c_str() : header.c_str(),
+				OF_TO_SEARCH_BODY, fw, weighted ? 5 : 4, reachVar, 1, blocksX, blocksY, 8) ||
 			!Dispatch("VideoProcessor de-judder: optical flow to blocks (backward)", header.c_str(), OF_TO_SEARCH_BODY, bw, 4,
 				reachVar, 1, blocksX, blocksY, 8))
 			return fail("its block pass failed");
-		if (outPairRecord != nullptr)
-			*outPairRecord = VpMotion::MakeP2PairRecord(0, 0, 0, ahead->global, ahead->second, true, ahead->globalGeneral);
+		return true;
+	}
+
+	// P-NVOF-SPLIT: the camera stream's seed for this Estimate's pair (the camera fit's bridge reads ONLY this, never ofSearch):
+	// the camera pair's flow through the same conversion into camSearch. Textures made on first use only (camera off: nothing).
+	bool MotionWarp::CameraSeedSearch()
+	{
+		const std::shared_ptr<const MotionAhead::Flow> cam = std::move(externalCameraFlow);
+		externalCameraFlow.reset();
+		camSeedError.clear();
+		if (!cam || !FlowFitsPair(cam.get()))
+			return false;
+		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
+		pl_fmt vec4f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16, caps);
+		if (!vec4f)
+			return false;
+		for (int i = 0; i < 2; ++i)
+			if (!camSearch[i] || camSearch[i]->params.w != blocksX || camSearch[i]->params.h != blocksY)
+			{
+				pl_tex_params params{};
+				params.w = blocksX;
+				params.h = blocksY;
+				params.format = vec4f;
+				params.sampleable = true;
+				params.storable = true;
+				params.host_readable = settings.hostReadable && (vec4f->caps & PL_FMT_CAP_HOST_READABLE);
+				if (!pl_tex_recreate(gpu, &camSearch[i], &params))
+					return false;
+			}
+		const OfTargets camera{ camFlow, camFlowTex, &camW, &camH, &camWeight, &camWeights, &camFbWeights, &camWeighted, false };
+		if (!OpticalFlowBlocks(*cam, camSearch[0], camSearch[1], camera))
+			return false;
+		// MV7: the camera seed's textures are VRAM the governor counts: under the camera session's user (kUserNvofCamera), its own
+		// entry (owner = this instance), T1, sheddable like the producer's.
+		uint64_t bytes = 0;
+		for (pl_tex tex : { camSearch[0], camSearch[1], camFlowTex[0], camFlowTex[1], camWeight })
+			bytes += VpSkeleton::TexBytesOf(tex);
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
+		VpSkeleton::VramUsers::Instance().DeclareSheddable(this, VpSkeleton::kUserNvofCamera, bytes, VpSkeleton::Tier::T1);
 		return true;
 	}
 
@@ -4348,6 +4416,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				globalFromEngine = false;
 				refineCarriesWeight = false;
 				externalFlow.reset();   // a pair computed ahead is for this Estimate only
+				externalCameraFlow.reset();
+				camSeedFed = false;
 				externalFlowUsed = false;
 				cameraGuidanceUse.matcherSkipped = true;
 				seedSkipped = true;   // F2: no seed for this pair (LastSeed says why)
@@ -4365,6 +4435,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// Seed: the engine's vectors stand in for the first sweep (no searches).
 			const bool seeded = opticalFlowUsed && candidateMode && settings.opticalFlowSeed;
 			seedFed = seeded;   // F2: LastSeed (CPU record only)
+			camSeedFed = seeded && externalCameraFlow && CameraSeedSearch();   // P-NVOF-SPLIT: the camera stream's seed (LastCameraSeed)
+			externalCameraFlow.reset();
 			globalFromEngine = false;
 
 			// U10 C3: pair-global selection law + GPU fill live in ONE owner (global_model/PairGlobalFill.h).

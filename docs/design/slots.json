@@ -2242,8 +2242,7 @@
           "intent_content": "off",
           "intent_motion": "off",
           "intent_display": "off",
-          "intent_black": "off",
-          "ambient_adapt": "off"
+          "intent_black": "off"
         }
       },
       "zone": "host",

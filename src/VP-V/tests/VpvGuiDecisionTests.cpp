@@ -29,6 +29,7 @@
 #include <vprenderer/OptionalRendererLayout.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -122,17 +123,39 @@ namespace VpvGuiDecisionTestsNs
 		}
 
 		// VpvQueuePolicyBridge.cpp: QueueLatency::ResolveTargetFrames & ClampToCapacity.
+		// SW-CONFIGGUI item 6 (S06 N8): exact values from the policy's own rule (QueueLatency.h FramesForLatency:
+		// ceil(ms x rate / 1000 - 1e-6), at least 1, at most MaxFramesForLatency; an unknown rate keeps the frame count
+		// the profile would use without the time target). The old 2..4 bar admitted both off-by-one errors.
+		// Derivation: 100 ms x 24000/1001 Hz = 2.3976 frames -> ceil = 3 frames = 3 x 1001/24 ms = 125.125 ms.
+		// Zero rate: the time target cannot be converted -> the inherited target_frames (7 here, distinct from 3).
+		// Base: passes (the policy is right; the bar was loose). Negative control: off-by-one mutants of the same formula.
 		TEST_METHOD(QueuePolicyBridgeResolvesAndClampsTargetFrames)
 		{
-			const auto dec24 = QueueLatency::ResolveTargetFrames(true, 100, false, 0, 0, 3, 24000.0 / 1001.0, true);
-			Assert::IsTrue(dec24.frames >= 2u && dec24.frames <= 4u, L"100 ms at 23.976 Hz resolves to ~2-3 frames");
+			const double rate24 = 24000.0 / 1001.0;
+			const size_t baseFrames = 7;
+			const auto dec24 = QueueLatency::ResolveTargetFrames(true, 100, false, 0, 0, baseFrames, rate24, true);
+			Assert::AreEqual(static_cast<size_t>(3), dec24.frames, L"100 ms at 23.976 Hz is ceil(2.3976) = 3 frames");
+			Assert::IsTrue(dec24.fromLatency, L"the 3 frames come from target_latency_ms, not the inherited frame count");
+			Assert::AreEqual(125.125, dec24.effectiveMs, 1e-9, L"3 frames at 23.976 Hz are 125.125 ms");
 
-			const auto clamped = QueueLatency::ClampToCapacity(dec24, 1u);
-			Assert::IsTrue(clamped.frames <= 1u, L"ClampToCapacity must never exceed queue capacity");
+			// Negative control: the same formula one frame high (ceil + 1) or one frame low (floor) gives a different count.
+			const double exact = 100.0 * rate24 / 1000.0;
+			const size_t mutantHigh = static_cast<size_t>(std::ceil(exact - 1e-6)) + 1u;
+			const size_t mutantLow = static_cast<size_t>(std::floor(exact));
+			Assert::AreNotEqual(mutantHigh, dec24.frames, L"negative control: an off-by-one-high policy must fail the exact count");
+			Assert::AreNotEqual(mutantLow, dec24.frames, L"negative control: an off-by-one-low policy must fail the exact count");
 
-			// Negative control: invalid/zero source rate falls back safely without NaN or huge frame count.
-			const auto badRate = QueueLatency::ResolveTargetFrames(true, 100, false, 0, 0, 3, 0.0, true);
-			Assert::IsTrue(badRate.frames <= 16u, L"negative control: zero source rate must stay bounded");
+			bool wasClamped = false;
+			const auto clamped = QueueLatency::ClampToCapacity(dec24, 1u, &wasClamped);
+			Assert::AreEqual(static_cast<size_t>(1), clamped.frames, L"ClampToCapacity: capacity 1 gives exactly 1 frame");
+			Assert::IsTrue(wasClamped, L"ClampToCapacity reports the clamp");
+			Assert::AreEqual(1001.0 / 24.0, clamped.effectiveMs, 1e-9, L"1 frame at 23.976 Hz is 41.708 ms");
+
+			// Zero source rate: exactly the inherited frame count, not derived from the time target, no time value.
+			const auto badRate = QueueLatency::ResolveTargetFrames(true, 100, false, 0, 0, baseFrames, 0.0, true);
+			Assert::AreEqual(baseFrames, badRate.frames, L"zero source rate keeps the inherited target_frames exactly");
+			Assert::IsFalse(badRate.fromLatency, L"zero source rate: the time target is not applied");
+			Assert::AreEqual(0.0, badRate.effectiveMs, L"zero source rate: no effective latency");
 		}
 
 		// VpStatusAdapter.h & VpShortcuts.h: Poll, WithHostFallbacks, FillCtrlIRows, DispatchCommand.

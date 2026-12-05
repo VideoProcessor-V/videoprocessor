@@ -30,6 +30,8 @@ public:
 	GpuCaptureUnpack& operator=(const GpuCaptureUnpack&) = delete;
 
 	static bool Supports(VideoFrameEncoding encoding);
+	// IN-A-06: process-wide count of VP_TEST_CAPTURE_UNPACK_FAIL reads (one per constructed object, none per Unpack).
+	static uint64_t ForceFailEnvReads();
 	// The contract of the planes: as the CPU formatter's.
 	static VideoFrameFormatterOutputContract Contract(VideoFrameEncoding encoding);
 
@@ -48,6 +50,7 @@ public:
 	void SetTimerForTest(pl_timer t) { timer = t; }
 
 private:
+	bool forceFail = false;   // VP_TEST_CAPTURE_UNPACK_FAIL, read in the constructor
 	bool hostReadable = false;
 	pl_timer timer = nullptr;
 	pl_gpu gpu = nullptr;

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <VP-V/modules/output/presentation/OpenLoopDisplayRate.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/RobustStats.h>
 
 // Render-ahead (docs/VP-render-ahead-design.md, owner's top priority 2026-10-17):
@@ -612,7 +613,35 @@ namespace RenderAhead
 	// What the gate's measurements belong to (bug hunt 05 H3): a new queue generation,
 	// a new cadence (refreshes per source frame) or render_ahead switched on starts the
 	// gate, its cost windows and the queue credit again. Changed reports a new epoch
-	// (the first call too).
+	// (the first call too). The temporal-detail key (mode and look-ahead depth, TdEpochState)
+	// is a further epoch input: a change of it starts the gate again (owner decision OUTPUT 22).
+	enum class TdEpochMode : uint8_t { Off = 0, Shadow = 1, On = 2 };
+
+	struct TdEpochState
+	{
+		TdEpochMode mode = TdEpochMode::Off;
+		int aheadFrames = 0;
+
+		// Off is 0 whatever the depth, so TD off leaves the epoch as it was.
+		uint32_t Key() const
+		{
+			if (mode == TdEpochMode::Off)
+				return 0;
+			const int depth = std::max(0, std::min(aheadFrames, 255));
+			return static_cast<uint32_t>(mode) | (static_cast<uint32_t>(depth) << 8);
+		}
+	};
+
+	// The temporal_detail setting (off | shadow | on) as an epoch state; anything else is off.
+	inline TdEpochState TdEpochStateFor(const std::string& temporalDetail)
+	{
+		if (temporalDetail == "shadow")
+			return { TdEpochMode::Shadow, DelayBudget::kDesignDepth };
+		if (temporalDetail == "on")
+			return { TdEpochMode::On, DelayBudget::kDesignDepth };
+		return {};
+	}
+
 	class GateEpoch
 	{
 	public:
@@ -621,8 +650,19 @@ namespace RenderAhead
 		void Invalidate() { valid = false; }
 		bool Changed(uint64_t generation, double cadenceRatio);
 
+		// A new temporal-detail key starts a new epoch; the same key changes nothing.
+		bool SetTdKey(uint32_t key)
+		{
+			if (key == tdKey)
+				return false;
+			tdKey = key;
+			valid = false;
+			return true;
+		}
+
 	private:
 		bool valid = false;
+		uint32_t tdKey = 0;
 		uint64_t currentGeneration = 0;
 		double currentRatio = 0.0;
 	};
@@ -704,7 +744,7 @@ namespace RenderAhead
 		// X per vector mode (bug hunt 05 M7): the sigma-delta's own search / the de-judder's
 		// vectors; E, the estimate ahead. Each holds its last p95 for a while when it empties.
 		KnownCost extraCostOwn{ 4 }, extraCostExternal{ 4 }, estimateCost{ 1 };
-		GateEpoch epoch;                 // generation / cadence / render_ahead on (H3)
+		GateEpoch epoch;                 // generation / cadence / render_ahead on (H3) / TD key
 		SustainedLateness driftLateness; // open-loop drift corrections (M5)
 		CreditLatch credit;              // render_ahead_queue_credit, latched (M4)
 		ChainDepth chainDepth;           // the VP-owned chain as created (M6)
@@ -855,6 +895,15 @@ namespace RenderAhead
 			if (on)
 				epoch.Invalidate();
 			return on;
+		}
+
+		// The temporal_detail setting's epoch key (mode and look-ahead depth): any change starts
+		// the gate again; true when it did. Activation (tdOn) is not touched here.
+		TdEpochState temporalDetail;
+		bool SetTemporalDetail(const TdEpochState& s)
+		{
+			temporalDetail = s;
+			return epoch.SetTdKey(s.Key());
 		}
 
 		// The TD wiring's switch: on while the Presenter was off starts the gate again.

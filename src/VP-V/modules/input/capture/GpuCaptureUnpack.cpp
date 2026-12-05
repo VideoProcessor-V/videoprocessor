@@ -9,10 +9,12 @@
 
 #include <libplacebo/shaders/custom.h>
 
+#include <atomic>
 #include <cstdlib>
 
 namespace
 {
+	std::atomic<uint64_t> envReads{ 0 };
 	// The raw-frame helpers (cu_bytes / cu_word / cu_u16) are the shared CaptureUnpackGlsl::kHeader.
 
 	// One invocation per pixel pair: its two luma samples and its CbCr.
@@ -64,6 +66,18 @@ GpuCaptureUnpack::GpuCaptureUnpack(pl_log log, pl_gpu gpuIn)
 {
 	dispatch = gpu ? pl_dispatch_create(log, gpu) : nullptr;
 	GpuAttribution::Watch(dispatch, "capture_unpack");
+	// Tests: VP_TEST_CAPTURE_UNPACK_FAIL=1 forces the fallback (renderer harness). Read once per object, not per frame
+	// (as GpuDolbyVisionTunnelUnpack does), so an env change after construction has no effect.
+	envReads.fetch_add(1, std::memory_order_relaxed);
+	char* v = nullptr;
+	size_t n = 0;
+	forceFail = _dupenv_s(&v, &n, "VP_TEST_CAPTURE_UNPACK_FAIL") == 0 && v && v[0] == '1';
+	std::free(v);
+}
+
+uint64_t GpuCaptureUnpack::ForceFailEnvReads()
+{
+	return envReads.load(std::memory_order_relaxed);
 }
 
 GpuCaptureUnpack::~GpuCaptureUnpack()
@@ -93,9 +107,7 @@ bool GpuCaptureUnpack::Unpack(VideoFrameEncoding encoding, const void* data, siz
 	pl_tex (&planes)[2], pl_tex uploaded)
 {
 	error.clear();
-	// Tests: VP_TEST_CAPTURE_UNPACK_FAIL=1 forces the fallback (renderer harness).
-	const bool forceFail = [] { char* v = nullptr; size_t n = 0; const bool on = _dupenv_s(&v, &n,
-		"VP_TEST_CAPTURE_UNPACK_FAIL") == 0 && v && v[0] == '1'; std::free(v); return on; }();
+	// IN-A-06: forceFail was read once, in the constructor.
 	if (forceFail) { error = "forced by VP_TEST_CAPTURE_UNPACK_FAIL"; return false; }
 	if (!gpu || !dispatch) { error = "no GPU"; return false; }
 	if (!Supports(encoding)) { error = "unsupported encoding"; return false; }

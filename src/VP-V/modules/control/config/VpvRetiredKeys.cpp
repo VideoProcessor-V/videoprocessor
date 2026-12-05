@@ -17,6 +17,8 @@ namespace RetiredSettings
 	{
 		static const Key keys[] = {
 			{ "preserve_extended_range", "BTB/WTW are always kept on the VP-V pathway (owner 2026-11-15 12:20: no off switch)" },
+			{ "ambient_adapt", "retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap" },
+			{ "ambient_adapt_strength", "retired (owner 2026-11-12): room light now feeds colour appearance and the LED shadow cap" },
 		};
 		for (const Key& entry : keys)
 			if (key == entry.key) return &entry;

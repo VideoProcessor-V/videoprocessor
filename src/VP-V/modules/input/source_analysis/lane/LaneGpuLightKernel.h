@@ -147,7 +147,7 @@ namespace VpLaneProducts
 		bool Fail(KernelContext& c, const std::string& why);
 		bool EnsureDummy(pl_gpu gpu);
 		bool EnsureLut(pl_gpu gpu);
-		bool FullRecorded(uint64_t seq) const;
+		bool FullRecorded(uint64_t epoch, uint64_t seq) const;
 		// The one pass of P12 (Step and RunCrop): the vars / descriptors and the dispatch, the law's single text.
 		struct PassIn
 		{
@@ -157,7 +157,7 @@ namespace VpLaneProducts
 			int radius, reset, mode;
 		};
 		bool RunPass(const PassIn& in);
-		void Record(uint64_t seq, bool full);
+		void Record(uint64_t epoch, uint64_t seq, bool full);
 
 		// The S0 / S3 / S4 / previous-frame stand-ins (1 x 1, never read in the modes that bind them). FOUR textures, not one:
 		// libplacebo refuses to bind one object to two descriptors of a pass (the frame-level pass binds all four stand-ins).
@@ -183,6 +183,8 @@ namespace VpLaneProducts
 		bool m_lastFull = true;
 		bool m_lastUsedPrev = false;
 		bool m_resetUnexpected = false;
-		std::vector<std::pair<uint64_t, bool>> m_history;   // (seq, made in the full mode), newest last, bounded
+		// LN-3: keyed by (epoch, seq): a resync that keeps seq continuous but bumps the epoch must not feed the one-pole.
+		struct HistoryEntry { uint64_t epoch; uint64_t seq; bool full; };
+		std::vector<HistoryEntry> m_history;   // (epoch, seq, made in the full mode), newest last, bounded
 	};
 }

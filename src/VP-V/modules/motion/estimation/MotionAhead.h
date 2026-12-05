@@ -171,25 +171,46 @@ namespace MotionAhead
 	{
 		return depth > kMaxLead;
 	}
+	// MOA-8: the sustain thresholds as TIMES. Each was a frame count tuned at 60 Hz; no design rate is stated in the comments or the
+	// 115 register, so the reference is that 60 Hz: 48 frames = 0.8 s (the producer made no pair), 24 frames = 0.4 s (a global-pair
+	// run, the lead-cap run). A threshold is its seconds at the MEASURED source period, rounded to whole frames, at least 1:
+	//   frames = round(referenceFrames * kSustainReferencePeriodMs / periodMs)
+	// which is exactly referenceFrames at the 60 Hz period, 40 / 20 at 50 Hz, 19 / 10 at 24 Hz (0.8 s / 0.4 s each, within one frame).
+	// An unknown period (<= 0 or not finite) keeps the reference counts.
+	constexpr double kSustainReferencePeriodMs = 1000.0 / 60.0;
+	constexpr unsigned kProducerSkipReferenceFrames = 48;   // 0.8 s at 60 Hz: submitted with no pair made
+	constexpr unsigned kGlobalPairRunReferenceFrames = 24;  // 0.4 s at 60 Hz: global-pair hits / misses in a row
+	constexpr unsigned kLeadCapReferenceFrames = 24;        // 0.4 s at 60 Hz: the lead cap binds / frees in a row
+	inline unsigned SustainFramesFor(unsigned referenceFrames, double periodMs)
+	{
+		if (!(periodMs > 0.0) || !std::isfinite(periodMs))
+			return referenceFrames;
+		const double frames = std::floor(static_cast<double>(referenceFrames) * kSustainReferencePeriodMs / periodMs + 0.5);
+		return frames < 1.0 ? 1u : static_cast<unsigned>(frames);
+	}
+	inline unsigned ProducerSkipSustainFrames(double periodMs) { return SustainFramesFor(kProducerSkipReferenceFrames, periodMs); }
+	inline unsigned GlobalPairRunFrames(double periodMs) { return SustainFramesFor(kGlobalPairRunReferenceFrames, periodMs); }
+	inline unsigned LeadCapRunFrames(double periodMs) { return SustainFramesFor(kLeadCapReferenceFrames, periodMs); }
+
 	// The queue level swings by a frame as frames arrive and are shown: the visible state changes only after kLeadCapRun frames in a
 	// row either way (the same 24-frame run as the global-pair miss, VectorEngine::NoteGlobalPair). Render thread.
 	struct LeadCapTracker
 	{
-		static constexpr unsigned kLeadCapRun = 24;
+		static constexpr unsigned kLeadCapRun = kLeadCapReferenceFrames;   // the reference count (60 Hz); Note takes the run at the measured rate
 		bool sustained = false;
 		unsigned boundRun = 0;
 		unsigned freeRun = 0;
-		void Note(bool binds)
+		void Note(bool binds, unsigned run = kLeadCapRun)
 		{
 			if (binds) {
 				++boundRun;
 				freeRun = 0;
-				if (boundRun >= kLeadCapRun) sustained = true;
+				if (boundRun >= run) sustained = true;
 			}
 			else {
 				++freeRun;
 				boundRun = 0;
-				if (freeRun >= kLeadCapRun) sustained = false;
+				if (freeRun >= run) sustained = false;
 			}
 		}
 	};
@@ -202,10 +223,10 @@ namespace MotionAhead
 		LeadCapTracker atCeiling;      // LeadCapped: binds at all
 		LeadCapTracker shortOfDepth;   // LeadShortOfDepth: the consumer gets less than it asks
 		int asked = 0;                 // the last depth above the ceiling
-		void Note(int depth, size_t queuedAhead)
+		void Note(int depth, size_t queuedAhead, unsigned run = LeadCapTracker::kLeadCapRun)
 		{
-			atCeiling.Note(LeadCapped(depth, queuedAhead));
-			shortOfDepth.Note(LeadShortOfDepth(depth));
+			atCeiling.Note(LeadCapped(depth, queuedAhead), run);
+			shortOfDepth.Note(LeadShortOfDepth(depth), run);
 			if (LeadShortOfDepth(depth))
 				asked = depth;
 		}
@@ -241,6 +262,26 @@ namespace MotionAhead
 		const auto delta = std::chrono::duration_cast<typename TimePoint::duration>(
 			std::chrono::duration<double, std::milli>(budgetMs));
 		return submit + delta;
+	}
+
+	// MOA-6: the lead a job's deadline is budgeted with. `framesAhead` is the frame's own place in the queue: 0 = on screen now,
+	// 1 = the next frame to be shown, k = shown k periods from now; kFramesAheadUnknown (-1) = not known: the lead alone, as before.
+	// A frame is never given more than the periods before its own display, so at an engage (the whole queue submitted in one pass)
+	// the front frames are skipped as late instead of computed after they were shown. At steady state the one new frame sits at the
+	// queue's back (framesAhead >= lead): the result is the lead itself, bit-equal to the former deadline.
+	constexpr int kFramesAheadUnknown = -1;
+	inline int DeadlineLeadFor(int lead, int framesAhead)
+	{
+		return framesAhead >= 0 && framesAhead < lead ? framesAhead : lead;
+	}
+	// The deadline of a job submitted at `submit`: framesAhead periods after it, the lead cap and an unknown period as DeadlineFor.
+	// A frame on screen now (0) is due at the submit itself, so it is skipped as late as soon as any time has passed.
+	template <class TimePoint>
+	inline TimePoint DeadlineForFrame(TimePoint submit, int lead, int framesAhead, double periodMs)
+	{
+		if (framesAhead == 0 && periodMs > 0.0 && std::isfinite(periodMs))
+			return submit;
+		return DeadlineFor(submit, DeadlineLeadFor(lead, framesAhead), periodMs);
 	}
 
 	template <class TimePoint>

@@ -28,9 +28,9 @@
 //       DecideIngress, OnFrameEnqueued, ConvertFrame, OnConvertedPublished
 //  7. S2: RenderLoop Lookahead, Dequeue, Output Planning & Queue Target
 //       CollectPreviewAhead, RunPreviewAheadWalks, OnFrameDequeued,
-//       ResolveMotionEngine, ResolvedMotionSettings, PlanOutputs,
+//       ResolveMotionEngine, TryResolvedMotionSettings, PlanOutputs, KeepsDisplayRepeat,
 //       VpSchedulesRefreshes, TryPresentCalibrationPattern, WaitForDequeueLocked,
-//       ResolveQueueTarget
+//       TryResolveQueueTarget
 //  8. S3 / S4 / S5: RenderLocked Upload, Scene Analysis, Entrance, Draw & Present
 //       PrepareRawPayload, AnalyzeScene, RestoreLockedBillChroma,
 //       ApplyRenderParameters, TryCreateAlphaFormatter, FillNativeAnalysisBytes,
@@ -58,6 +58,7 @@
 // 1. Includes, Original-Pathway Dispatch Helpers & ImplState .inl Imports
 // =========================================================================
 
+#include <PresentationConfig.h>
 #include <VP-V/abi/RendererAbiBridge.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
@@ -687,7 +688,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		textureRestoreLogged,
 		textureRestore.LastP11EnergyFallback(),
 		shaderStatusMutex,
-		activeCustomShaders
+		activeCustomShaders,
+		pipelineSlots.OriginalPathway()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 }
@@ -777,6 +779,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 	pin.sourceHz = dejudderSourceHz;
 	pin.gpu = d3d11 ? d3d11->gpu : nullptr;
 	pin.dejudderPresent = dejudder != nullptr;
+	pin.vectorDemand = vpvSettings.vectorDemand;   // MOA-9
 	pin.dejudderEstimating = dejudder &&
 		(dejudderReason == DejudderPolicy::Reason::Active ||
 		 dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
@@ -890,6 +893,15 @@ namespace VpvLvrHelpers
 		}
 		if (effectiveVpv.renderAhead && !s.vpvSettings.renderAhead)
 			s.renderAheadEpoch.Invalidate();
+		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(effectiveVpv.temporalDetail);
+		if (s.renderAheadPresenter.SetTemporalDetail(td))
+		{
+			const char* const mode = td.mode == RenderAhead::TdEpochMode::On ? "on" :
+				td.mode == RenderAhead::TdEpochMode::Shadow ? "shadow" : "off";
+			const std::string text = "temporal detail " + std::string(mode) + ", " + std::to_string(td.aheadFrames) +
+				" ahead: the render-ahead gate starts again";
+			DiagnosticHistory::Global().RecordDecision("ra-epoch", text.c_str(), static_cast<int64_t>(td.Key()));
+		}
 		s.vpvSettings = effectiveVpv;
 		++s.activeSettingsGeneration;
 		s.UpdatePipelineSlots(s.vpvSettings);
@@ -1456,6 +1468,20 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 		&s,
 		static_cast<pl_gpu>(gpu),
 		device);
+}
+
+// CF-C LUT: W6 called this at the top of ConfigureDisplayLutForTarget; REGRAFT-1 dropped it, so calibration_lut_stage
+// vp/auto never took effect. The decision stays in CalibrationLutHost (FrameStageFacts, AutoKeepsVpStage, UseVpStage).
+bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
+{
+	if (OriginalPathwayOf(h))
+		return false;
+	ImplState& s = VpvHostStore::ImplOf(h);
+	const CalibrationLutHost::StageFacts facts = CalibrationLutHost::FrameStageFacts(
+		s.vpvSettings.calibrationLutStageConfigured, s.vpvSettings.calibrationLutStage,
+		s.pipelineSlots.OriginalPathway(), s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+	return static_cast<bool>(s.calibrationHost.TakeLut(
+		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
 }
 
 void VpvHostAccess::OnGpuReleased(void* h)
@@ -2358,17 +2384,18 @@ MotionConfig::Settings VpvHostAccess::ResolveMotionEngine(
 }
 
 // VPV-GATED
-MotionConfig::Settings VpvHostAccess::ResolvedMotionSettings(
+bool VpvHostAccess::TryResolvedMotionSettings(
 	const LibplaceboVideoRenderer& r,
-	const MotionConfig::Settings& billMotion)
+	MotionConfig::Settings& out)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
-		return billMotion;
+		return false;
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
 	if (!s || !s->hasResolvedMotionSettings)
-		return billMotion;
-	return s->resolvedMotionSettings;
+		return false;
+	out = s->resolvedMotionSettings;
+	return true;
 }
 
 // VPV-GATED
@@ -2481,6 +2508,18 @@ void VpvHostAccess::PlanOutputs(
 }
 
 // VPV-GATED
+bool VpvHostAccess::KeepsDisplayRepeat(LibplaceboVideoRenderer& r, bool presentEveryVsync, bool mixing)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return true;
+	// No side effects while Bill's rule rejects the repeat cadence anyway: the "display repeat" notice must not engage.
+	if (!PresentationConfig::UseRepeatCadence(presentEveryVsync, mixing))
+		return true;
+	return !VpSchedulesRefreshes(r);
+}
+
+// VPV-GATED
 bool VpvHostAccess::VpSchedulesRefreshes(LibplaceboVideoRenderer& r)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
@@ -2571,17 +2610,32 @@ bool VpvHostAccess::WaitForDequeueLocked(
 }
 
 // VPV-GATED
-size_t VpvHostAccess::ResolveQueueTarget(
+bool VpvHostAccess::TryResolveQueueTarget(
 	const LibplaceboVideoRenderer& r,
-	size_t billTarget)
+	size_t& out)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
-		return billTarget;
+		return false;
+	// Re-entry guard: the nested PrefillTargetLocked() below returns Bill's own expression.
+	thread_local bool resolving = false;
+	if (resolving)
+		return false;
+	struct ResolvingScope
+	{
+		ResolvingScope() { resolving = true; }
+		~ResolvingScope() { resolving = false; }
+	};
+	size_t billTarget = 0;
+	{
+		const ResolvingScope scope;
+		billTarget = r.PrefillTargetLocked();
+	}
 	RendererExtension::QueueTargetContext qc;
 	qc.desired = r.m_frameQueueDesiredDepth;
 	qc.capacity = r.m_frameQueueMaxSize;
-	return RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	out = RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	return true;
 }
 
 // =========================================================================
@@ -3671,6 +3725,10 @@ void VpvHostAccess::AfterPresent(
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
+	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
+	if (bool* attached = s.bill.bridge.calibrationLutAttached)
+		*attached = *attached || s.calibrationHost.LutAttached(rendered, false);
 	s.dejudderExtrasSpentTime = false;
 
 	LARGE_INTEGER qpcFreq{};
@@ -3962,7 +4020,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s);
 		s->motionLastStateReset.store(true, std::memory_order_release);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity("resync or source change");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
@@ -3973,8 +4031,8 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
-			"live queue reset (seek or skip)");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
+			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }

@@ -269,7 +269,7 @@ namespace HalfLumaEngineViewTestsNs
 			}
 		}
 
-		TEST_METHOD(FrozenCopyIsTheLiveProducer)
+		TEST_METHOD(LiveHalfLuma8MatchesTheIndependentReference)
 		{
 			// Live MotionAhead::HalfLuma8 must match the independent Sample() + FinishEngine8(Box4) reference bit-for-bit across all formats.
 			for (int k = 0; k < static_cast<int>(Kind::Count); ++k)

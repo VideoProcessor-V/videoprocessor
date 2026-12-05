@@ -576,7 +576,9 @@ namespace CameraLink
 					continue;
 				// F2: the fit reads the optical-flow SEED only (never FieldOf, the guided live field).
 				VpMotion::SeedField vf;
-				if (!m_engine->SeedFieldOf(s, vf))
+				// P-NVOF-SPLIT: the bridge reads the camera stream's seed only (CameraSeedFieldOf: the camera pair's flow through the same
+				// conversion as the shared seed); a frame with no camera seed is counted as an absent seed, never the shared hinted seed.
+				if (!m_engine->CameraSeedFieldOf(s, vf) || !vf.fwd)
 				{
 					if (s == latest)
 						m_counters.seedAbsent.fetch_add(1, std::memory_order_relaxed);   // the engine has the pair but no seed
