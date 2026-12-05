@@ -275,7 +275,10 @@
       "planned_keys": [
         "label_detector",
         "source_id_abr_notice",
-        "source_id_consensus"
+        "source_id_consensus",
+        "source_id_safety_rules",
+        "source_identity_abr_relatch",
+        "source_resolution_single_axis"
       ],
       "tiers": "not tiered; label-detector net optional",
       "fallback": {
@@ -319,6 +322,11 @@
           "source_resolution_cut_fixes": "off",
           "source_resolution_frame_bound": "off",
           "source_geometry_detect": "all",
+          "source_id_consensus": "off",
+          "source_id_abr_notice": "off",
+          "source_id_safety_rules": "off",
+          "source_identity_abr_relatch": "off",
+          "source_resolution_single_axis": "off",
           "active_picture_startup_hold": "off",
           "frame_analysis_store": "off"
         }

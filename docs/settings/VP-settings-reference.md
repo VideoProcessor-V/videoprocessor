@@ -307,6 +307,11 @@ projector with the hybrid SSIM scaler.*
 | `source_resolution_auto_min_confidence`, `_evidence_seconds`, `_evidence_shots` | How sure Auto must be (score, seconds, separate shots) before it re-bases. | One soft shot of real 4K must never decide alone. | 0.8 / 10 s / 3 |
 | `source_resolution_engage_max_wait_s`, `_crossfade_s`, `_release_fade_s` | When Auto is sure, it switches at the next cut or dark moment, else crossfades; the return to native is quick. | The change must never be visible. | 20 s / 1.5 s / 0.25 s |
 | `source_resolution_frame_bound` | Decides source resolution at a fixed 8-frame source-time delay (`on` / `off`), with GPU work after frame submit. | Makes re-base decisions deterministic per clip and keeps analysis work off the in-flight frame. | on |
+| `source_id_consensus` | Source identity by consensus (`off` / `shadow` / `on`): shadow runs it and shows it in Ctrl+I, on lets it decide the source size and quality. | Re-base then no longer depends on one detector's guess; shadow nights prove it before it is trusted. | off |
+| `source_id_abr_notice` | One brief notice when the streaming player drops to a lower-quality stream (only while source identity is on). | A drop VP cannot repair is told once, not hidden. | on |
+| `source_id_safety_rules` | Stricter latch rules for source identity (conventional sizes only, asymmetric latch, no latch into a menu). | Fewer false latches; off until the shadow nights prove them. | off |
+| `source_identity_abr_relatch` | Lets a stream-quality step drop an upscaled latch so it can be decided again. | Helps only after a rendition change; off = a step alone never re-latches. | off |
+| `source_resolution_single_axis` | Allows a re-base when only one axis reads below native. | One axis alone is far more often a codec-grid fluke than a real anamorphic source. | off |
 | `source_resolution_text_guard` | Ignores the player's own sharp 4K subtitles when judging. | Text would block or fake the detection. | on |
 | `source_resolution_mixed_guard` | Never re-bases a mixed screen (a menu with a small video, picture-in-picture). | The re-base is one size for the whole picture. | on |
 | `source_resolution_latch_fixes`, `_cut_fixes`, `active_picture_startup_hold` | Latch and cut-judge fixes, and holding the start-up picture until it is cropped. | Under test, default on. | on |
