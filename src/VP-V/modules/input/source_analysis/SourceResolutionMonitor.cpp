@@ -284,6 +284,61 @@ if (tile < int(tiles) && g.y < ts) {
 		ClearAheadEventLocked();
 	}
 
+	namespace
+	{
+		// The deterministic run's wait policy: an explicit bound when configured, else the present slack less the guard.
+		VpSkeleton::WaitPolicy MakeDeterministicPolicy(uint32_t configuredBoundUs, uint32_t slackUs, uint32_t guardUs)
+		{
+			VpSkeleton::WaitPolicy policy;
+			policy.deterministicRun = true;
+			if (configuredBoundUs > 0)
+			{
+				policy.explicitTestWait = true;
+				policy.testWaitUs = configuredBoundUs;
+			}
+			else
+			{
+				policy.explicitTestWait = false;
+				policy.presentSlackUs = slackUs;
+				policy.guardUs = guardUs;
+			}
+			return policy;
+		}
+	}
+
+	void Monitor::DropAheadEventMissed(uint64_t eventSequence)
+	{
+		{
+			std::lock_guard<std::mutex> lock(aheadMutex);
+			if (ahead.eventSequence == eventSequence) ClearAheadEventLocked();
+		}
+		aheadMissedCount.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	bool Monitor::WaitForAheadVerdict(uint64_t eventSequence)
+	{
+		// The bounded wait of the deterministic frame-bound run (the same bound / slack as WaitForReadyDeterministic), here for the
+		// look-ahead job of the event. Nothing in flight for it: no wait.
+		const VpSkeleton::WaitPolicy policy = MakeDeterministicPolicy(deterministicWaitBoundUs.load(std::memory_order_acquire),
+			deterministicSlackUs.load(std::memory_order_acquire), deterministicGuardUs.load(std::memory_order_acquire));
+		const auto start = std::chrono::steady_clock::now();
+		for (;;)
+		{
+			const long long elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+			const uint32_t waitedUs = elapsed > 0 ?
+				static_cast<uint32_t>((std::min)(elapsed, static_cast<long long>((std::numeric_limits<uint32_t>::max)()))) : 0u;
+			uint32_t waitMoreUs = 0;
+			const VpSkeleton::WaitDecision decision = VpSkeleton::DecideWait(
+				VpSkeleton::Variants::NonIdentical, true, VpSkeleton::SlotState::Writing, policy, waitedUs, &waitMoreUs);
+			std::unique_lock<std::mutex> lock(aheadMutex);
+			const bool current = ahead.eventSequence == eventSequence;
+			if (aheadStopping || !current || ahead.ready || (!aheadHaveJob && !aheadBusy)) return current && ahead.ready;
+			if (decision == VpSkeleton::WaitDecision::SealNow || decision == VpSkeleton::WaitDecision::BoundMissed) return false;
+			aheadDone.wait_for(lock, std::chrono::microseconds(waitMoreUs > 0 ? waitMoreUs : 1u),
+				[&] { return aheadStopping || ahead.eventSequence != eventSequence || ahead.ready; });
+		}
+	}
+
 	void Monitor::SetAheadWorkerHoldForTest(bool hold)
 	{
 		{
@@ -823,6 +878,7 @@ if (tile < int(tiles) && g.y < ts) {
 		out.jobsDropped = jobsDropped.load(std::memory_order_relaxed);
 		out.submitSkipped = submitSkipped.load(std::memory_order_relaxed);
 		out.engagedReactive = engagedReactive.load(std::memory_order_relaxed);
+		out.aheadMissed = aheadMissedCount.load(std::memory_order_relaxed);
 		out.waitsMissed = waitsMissed.load(std::memory_order_relaxed);
 		out.lastWaitMissCause = lastWaitMissCause;
 		out.lastWaitMissFramesLate = lastWaitMissFramesLate;
@@ -2575,6 +2631,7 @@ if (tile < int(tiles) && g.y < ts) {
 			aheadLastPattern.clear();
 			aheadCutJudge = {};
 			autoNotBeforeCuts = 0;
+			lastDecisionSequence = 0;
 			cutsNotUsable = ~0ull;
 			clockSequence = 0;
 			panSequence = 0;
@@ -2708,6 +2765,28 @@ if (tile < int(tiles) && g.y < ts) {
 				std::lock_guard<std::mutex> lock(aheadMutex);
 				a = ahead;
 			}
+			// SR-3: the look-ahead event is consumed only on the decision whose window (lastDecisionSequence, renderSequence] holds it.
+			// A seek back (the render sequence below the last decision) starts the window at the beginning; a repeated one has none.
+			const uint64_t windowLow = renderSequence < lastDecisionSequence ? 0 : lastDecisionSequence;
+			if (renderSequence != 0 && a.eventSequence != 0)
+			{
+				bool missed = a.eventSequence <= windowLow;   // found late: its frame has been decided already
+				if (!missed && a.eventSequence <= renderSequence && !a.ready)
+				{
+					if (bound && deterministicWait.load(std::memory_order_acquire))
+						WaitForAheadVerdict(a.eventSequence);
+					{
+						std::lock_guard<std::mutex> lock(aheadMutex);
+						a = ahead;
+					}
+					missed = a.eventSequence != 0 && !a.ready;
+				}
+				if (missed)
+				{
+					DropAheadEventMissed(a.eventSequence);
+					a.eventSequence = 0;
+				}
+			}
 			// Frame-bound too (refs/121 decision (i)): the look-ahead lands the engage on the next detected cut.
 			// Arming does not consume this check: the arm frame evaluates the look-ahead verdict with the new pending value.
 			const bool aheadDue = renderSequence != 0 && a.eventSequence != 0 && a.ready && renderSequence >= a.eventSequence;
@@ -2775,6 +2854,7 @@ if (tile < int(tiles) && g.y < ts) {
 			autoPending = autoApplied;
 			if (!disengagePending) ClearAheadEvent();
 		}
+		lastDecisionSequence = renderSequence;
 		autoAppliedShared.store(autoApplied, std::memory_order_release);
 		if (!why.empty())
 		{
@@ -3159,6 +3239,7 @@ if (tile < int(tiles) && g.y < ts) {
 		heldDropped.store(0, std::memory_order_relaxed);
 		submitSkipped.store(0, std::memory_order_relaxed);
 		engagedReactive.store(0, std::memory_order_relaxed);
+		aheadMissedCount.store(0, std::memory_order_relaxed);
 		waitsMissed.store(0, std::memory_order_relaxed);
 		waitMissLatePollCount.store(0, std::memory_order_relaxed);
 		waitMissDropOrBacklogCount.store(0, std::memory_order_relaxed);
@@ -3398,22 +3479,10 @@ if (tile < int(tiles) && g.y < ts) {
 		if (ReadyFor(renderSequence))
 			return true;
 
-		const uint32_t configuredBoundUs = deterministicWaitBoundUs.load(std::memory_order_acquire);
-		VpSkeleton::WaitPolicy policy;
-		policy.deterministicRun = true;
-		if (configuredBoundUs > 0)
-		{
-			policy.explicitTestWait = true;
-			policy.testWaitUs = configuredBoundUs;
-		}
-		else
-		{
-			policy.explicitTestWait = false;
-			const bool useStoredSlack = (presentSlackUs == 0 && guardUs == 0);
-			policy.presentSlackUs = useStoredSlack ? deterministicSlackUs.load(std::memory_order_acquire) : presentSlackUs;
-			policy.guardUs = useStoredSlack ? deterministicGuardUs.load(std::memory_order_acquire) : guardUs;
-		}
-
+		const bool useStoredSlack = (presentSlackUs == 0 && guardUs == 0);
+		const VpSkeleton::WaitPolicy policy = MakeDeterministicPolicy(deterministicWaitBoundUs.load(std::memory_order_acquire),
+			useStoredSlack ? deterministicSlackUs.load(std::memory_order_acquire) : presentSlackUs,
+			useStoredSlack ? deterministicGuardUs.load(std::memory_order_acquire) : guardUs);
 		const auto start = std::chrono::steady_clock::now();
 		for (;;)
 		{
@@ -3613,6 +3682,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (!s.historyNote.empty()) text += "; " + s.historyNote;
 		if (!s.chainNote.empty()) text += "; " + s.chainNote;
 		if (autoSelected && !s.conventionNote.empty()) text += "; " + s.conventionNote;   // AutoFactors refreshes it only under auto
+		if (s.aheadMissed != 0)
+			text += "; look-ahead verdict missed " + std::to_string(s.aheadMissed) + "x (not ready at its cut: no engage on it)";
 		if (!s.frameBound) return text;
 		char bound[200];
 		snprintf(bound, sizeof(bound), "; frame-bound D=%u: held %u, dropped %llu, stale %llu, jobs dropped %llu, copies skipped %llu, waits missed %llu, clock steps back %llu",
