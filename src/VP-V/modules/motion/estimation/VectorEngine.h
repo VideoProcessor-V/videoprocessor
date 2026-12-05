@@ -17,6 +17,7 @@
 
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/control/skeleton/SceneDemand.h>
 #include <VP-V/modules/motion/estimation/GapSeed.h>
 #include <VP-V/modules/motion/estimation/OnDemandEstimate.h>
 #include <VP-V/modules/motion/estimation/ProducerPlan.h>
@@ -235,6 +236,12 @@ namespace VpMotion
 		// visible: fallback entry, status line, Ctrl+Alt+D record and the logs (on change, once per mode, every 5 s
 		// while on). Render thread.
 		void UpdateVectorEngine(const VectorDemand::Input& input, const UpdateFacts& facts, IVectorEngineHost& host);
+		// U7 demand-driven (owner 2026-12-05 10:18): `vectorsRunning` = the engine produces or estimates (VectorDemand decision
+		// producer || estimate) or the de-judder synthesis path runs, on the VP-V pathway. True holds the frame-analysis store raise
+		// (reason "motion cut veto") for renderer `host`: ONE raise serves the matcher's U7 read (DejudderWarp) and MotionValidity's
+		// confirmed-cut veto. False (idle, Original pathway, teardown) withdraws it. Called by UpdateVectorEngine every frame; any thread.
+		void SyncSceneDemand(const void* host, bool vectorsRunning);
+		bool SceneDemandActive() const { return sceneDemand_.Active(); }
 
 		// ---- W2-C1 (B9): the one engine state and its work counters ---------------------------------------------------
 		// State: derived at the end of UpdateVectorEngine and PlanProducer (render thread; VectorEngineState.h, the one-frame lag).
@@ -606,6 +613,7 @@ namespace VpMotion
 		FallbackCatalog::Decision NoteHookOutcome(bool failed, const std::string& what);   // counts and logs a failure
 		FallbackCatalog::Decision ReleaseHookFailures();
 
+		Vpv::Skeleton::SceneDemand sceneDemand_;   // the U7 raise (SyncSceneDemand); owner key = this
 		const void* host_ = nullptr;
 		void SyncP1AheadDemand(uint8_t aheadDepth);
 		void ClearP1AheadDemand();

@@ -127,6 +127,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	Monitor::~Monitor()
 	{
+		sceneDemand.Clear(this);   // the U7 raise never outlives the monitor
 		{
 			std::lock_guard<std::mutex> lock(outMutex);
 			outStopping = true;
@@ -376,6 +377,15 @@ if (tile < int(tiles) && g.y < ts) {
 	{
 		std::lock_guard<std::mutex> lock(sharedReaderMutex);
 		sharedP4Reader = std::move(reader);
+	}
+
+	void Monitor::SyncSceneDemand(const void* host, bool running)
+	{
+		if (running)
+			sceneDemand.Ensure(host, this, Vpv::Skeleton::kSceneDemandSourceResolution, "input.source_resolution (scene cuts)",
+				Vpv::Skeleton::kSceneDemandReasonSourceResolution);
+		else
+			sceneDemand.Clear(this);
 	}
 
 	bool Monitor::ReadSharedScene(uint64_t seq, SharedSceneInput& out, const char** why) const
