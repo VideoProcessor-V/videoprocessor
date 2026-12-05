@@ -491,6 +491,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(DeviceBudgetGrantAndFenceRetire)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			m.SetGpuDispatcherPresent(true);
 			int calls = 0;
@@ -532,6 +533,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(NoDispatcherOwnershipAndCausesAreVisible)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			int gpuCalls = 0;
 			Assert::IsTrue(SkeletonMemo::OwnerUnitOf(kP1HalfLuma) == kLaneUnit, L"P1 is owned by the lane unit (catalog)");
@@ -590,6 +592,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(ReentrancyAndLaneCauses)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			AcquireCause inner = AcquireCause::None;
 			OwnerFill f;
 			f.fill = [&inner](const OwnerFillRequest& r, SkeletonMemo& memo, OwnerFillOutput& out) {
@@ -620,6 +623,7 @@ namespace SkeletonAcquireTestsNs
 			LaneRig r;
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(&r.reg);
 			BindLaneToMemo(r.lane, m);
 			Assert::IsTrue(m.HasOwnerFill(kP1HalfLuma, AcquireForm::Cpu) && m.HasOwnerFill(kP4SourceStats, AcquireForm::Cpu) && m.Refusals() == 0,
@@ -656,6 +660,7 @@ namespace SkeletonAcquireTestsNs
 			LaneRig r;
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));   // the lane has not run (no pump)
 			const AcquireResult a = m.Acquire(kP4SourceStats, 0, AcquireForm::Cpu);
@@ -685,6 +690,7 @@ namespace SkeletonAcquireTestsNs
 			r.AddLaggedCpuProduct();
 			Assert::IsTrue(r.Configure(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));
 			const AcquireResult a = m.Acquire(kP5MonitorTiles, 0, AcquireForm::Cpu);
@@ -727,6 +733,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(r.Configure(), L"built");
 			Assert::IsFalse(r.lane.HasGpuDispatcher(), L"the lane has no GPU dispatcher");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDevice(&device);
 			Assert::IsTrue(m.HasGpuDevice(), L"the owner device is attached");
 			m.SetGpuBudget(true, 1u << 20);
@@ -747,6 +754,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(r.Configure(), L"built");
 			Assert::IsFalse(r.lane.HasGpuDispatcher(), L"the lane has no GPU dispatcher");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsFalse(m.HasGpuDevice(), L"no owner device");
 			m.SetGpuBudget(true, 1u << 20);
 			int gpuCalls = 0;
@@ -1196,6 +1204,7 @@ namespace SkeletonAcquireTestsNs
 		TEST_METHOD(OnSealSinglePassMatchesAllThreePredicates)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetKeepFrames(2u);   // back = 2 -> EdgeLocked(10, 0) = 8; EdgeLocked(10, 6) = 4
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -1333,6 +1342,7 @@ namespace SkeletonAcquireTestsNs
 		{
 			ComputeOnceScope co(true);
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			int texA = 0;
 			int texB = 0;
 			void* current = &texA;
@@ -1419,6 +1429,7 @@ namespace SkeletonAcquireTestsNs
 			const uint64_t n = 21;
 			{
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				m.SetGpuDispatcherPresent(true);
 				m.SetGpuBudget(true, 1u << 20);
 				static int ownedTex = 0;
@@ -1461,6 +1472,7 @@ namespace SkeletonAcquireTestsNs
 					}
 				} device;
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				m.SetGpuDispatcherPresent(true);
 				m.SetGpuBudget(true, 1u << 20);
 				m.SetGpuDevice(&device);
@@ -1912,6 +1924,7 @@ namespace SkeletonAcquireTestsNs
 			Assert::AreEqual<uint64_t>(256, planeBytes);
 
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetNames(nullptr);
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -2314,6 +2327,7 @@ namespace SkeletonAcquireTestsNs
 			// 3. POD1-M2: stale GPU spot with readFence > completed defers destruction via retired_ at OnSeal().
 			{
 				SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				memo.SetGpuDispatcherPresent(true);
 				memo.SetGpuBudget(true, 1024);
 				uint64_t completedFence = 0;

@@ -341,6 +341,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			Rig rig;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(RegisterFill(m, [](const void*) -> VpMotion::IVectorEngine* { return nullptr; }));
 			Assert::IsTrue(m.Acquire(kP2VectorPair, 11, AcquireForm::Cpu).cause == AcquireCause::OwnerDeclined);
 			Assert::IsTrue(Has(m.LastCause(kP2VectorPair), "(p2 cpu form: engine absent)"));
@@ -450,6 +451,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			Rig rig;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(RegisterFill(m, rig.EngineOf()));
 			Assert::IsTrue(m.Acquire(kP2VectorPair, 11, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead);
 			Assert::AreEqual(std::string(), rig.engine.ProducerStatusSegment(), L"served only: nothing shown");
@@ -759,6 +761,7 @@ namespace VideoProcessorTest
 			// Negative control 1 (EXACT SAME seq = 11, P2 absent): declines visibly and engages motion.pair_global_unavailable.
 			{
 				SkeletonMemo memoNoP2;
+				memoNoP2.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				Assert::IsTrue(memoNoP2.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, VpMotion::kPairGlobalUnit,
 					VpMotion::MakeP7PairGlobalCpuOwnerFill()) == SkeletonMemo::Registration::Registered);
 				VpMotion::PairGlobal recMissing = rec1;
@@ -792,6 +795,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(directP2.GlobalSet(), L"precondition: P2 record has GlobalSet() == false");
 
 				SkeletonMemo memoUnset;
+				memoUnset.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				VpMotion::IVectorEngine* enginePtr = &unsetEngine;
 				Assert::IsTrue(RegisterFill(memoUnset, [enginePtr](const void*) { return enginePtr; }));
 				Assert::IsTrue(memoUnset.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, VpMotion::kPairGlobalUnit,
@@ -815,6 +819,7 @@ namespace VideoProcessorTest
 			{
 				const VpMotion::PairGlobal customOk = MakePairGlobalSample(VpMotion::PairGlobalSource::CameraModel, true, 77u, -5.5f);
 				SkeletonMemo memoCustom;
+				memoCustom.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				Assert::IsTrue(memoCustom.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, VpMotion::kPairGlobalUnit,
 					VpMotion::MakeP7PairGlobalCpuOwnerFill([&](const OwnerFillRequest& req, SkeletonMemo&, VpMotion::PairGlobal& out, std::string& why) {
 						if (req.seq == 20)
@@ -1588,6 +1593,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(engine.p2Slot->Publish(10, 11, engine.p2Slot->Generation(), memoFlow));
 
 			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			IVectorEngine* enginePtr = &engine;
 			Assert::IsTrue(RegisterFill(memo, [enginePtr](const void*) { return enginePtr; }));
 
@@ -1621,6 +1627,7 @@ namespace VideoProcessorTest
 			// Case 2a (Negative control — no silent fallback when memo has no kP2VectorPair fill registered):
 			{
 				SkeletonMemo emptyMemo;
+				emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				PairGlobalSelectionInput in;
 				dirtyEngineFields(in);
 				Assert::IsFalse(LoadEngineGlobalFromP2(&emptyMemo, 11, &directFallback, in),
@@ -1649,6 +1656,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(unsetEngine.p2Slot->Publish(10, 11, unsetEngine.p2Slot->Generation(),
 					MakeClearGlobalFlow(2.5f, -1.25f, /*globalSet=*/false)));
 				SkeletonMemo unsetMemo;
+				unsetMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				IVectorEngine* unsetPtr = &unsetEngine;
 				Assert::IsTrue(RegisterFill(unsetMemo, [unsetPtr](const void*) { return unsetPtr; }));
 

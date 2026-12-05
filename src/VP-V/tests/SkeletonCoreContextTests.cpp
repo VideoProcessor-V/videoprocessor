@@ -256,6 +256,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(LaneBindingIsByTokenAndModuleFillsStay)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> moduleCalls{ 0 }, laneACalls{ 0 }, laneBCalls{ 0 };
 			m.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Cpu, kLaneUnit, CpuFill(&moduleCalls, 0x01));
 			int laneA = 0, laneB = 0;
@@ -510,6 +511,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(RanServesTheLaneSlotAndCountsOneMadeFrame)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -525,6 +527,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(ClaimedIsLanePendingDeclinedIsVisibleNotNodeFallsBack)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -544,6 +547,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(TheRenderFrameAndEarlierNeverAskTheLane)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -569,6 +573,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(EarlierFramesDoNotAskTheLaneEither)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -581,6 +586,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(RanWithAnUnreadableSlotIsLanePendingAndAnEmptyReasonIsStillDeclined)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			FakeLane lane;
@@ -598,6 +604,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(DeviceFormAndNonDefaultVariantNeverAskTheLane)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11, VariantKey::kAxisStage));
 			FakeLane lane;
@@ -613,6 +620,7 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(NotNodeAsksOnceAndANestedFillDuringTheAskIsNotFilledTwice)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			std::atomic<int> calls{ 0 };
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, CpuFill(&calls, 0x11));
 			std::atomic<int> asked{ 0 };
@@ -951,6 +959,7 @@ namespace SkeletonCoreContextTestsNs
 			AddConsume(deep, kP4SourceStats);
 			deep.aheadDepth = 9;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m, LaneGpuHandleOf(), LaneLeaseOf(), std::vector<ConsumerDecl>{ deep });
 			const std::vector<SkeletonMemo::AheadDemand> demands = m.ActiveAheadDemands();
 			const SkeletonMemo::AheadDemand* p4 = nullptr;
@@ -985,6 +994,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane quiet;
 			Assert::IsTrue(quiet.lane.Active(), L"built");
 			SkeletonMemo mq;
+			mq.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			ConsumerDecl shallow;
 			shallow.id = 10;
 			shallow.name = "shallow reader";
@@ -1092,6 +1102,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane r;
 			Assert::IsTrue(r.lane.Active(), L"built");
 			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, memo);
 			for (uint64_t s = 1; s <= 3; ++s)
 				r.lane.OnSourceFrame(r.View(s));
@@ -1209,6 +1220,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane r;
 			Assert::IsTrue(r.lane.Active(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));   // the lane has not run (no pump): the frame exists nowhere
 			const AcquireResult a = m.Acquire(kP4SourceStats, 0, AcquireForm::Cpu);
@@ -1230,6 +1242,7 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane r;
 			Assert::IsTrue(r.lane.Active(), L"built");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			BindLaneToMemo(r.lane, m);
 			r.lane.OnSourceFrame(r.View(0));
 			r.lane.OnRenderStart(0, 4000);   // no publication: the seal computes (its result is the publication: the slot)

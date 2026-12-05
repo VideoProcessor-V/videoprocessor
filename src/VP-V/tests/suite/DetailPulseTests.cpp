@@ -1840,6 +1840,7 @@ namespace DetailPulseTestsNs
 			pl_tex fullTexs[2] = { tex0.tex, tex1.tex };
 			pl_frame outA{}, outB{}, outFallback{}, outUnreg{}, outZero{};
 			VpSkeleton::SkeletonMemo unregMemo;
+			unregMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 
 			MemoGpuGuard zeroMemo(gpu);
 			zeroMemo.memo.SetHost(&hostTag);
@@ -2185,6 +2186,7 @@ namespace DetailPulseTestsNs
 			Assert::IsTrue(tex0.t != nullptr && tex1.t != nullptr);
 
 			VpSkeleton::SkeletonMemo memoP7;
+			memoP7.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			CameraModel::CameraMotion cam;
 			cam.seq = 2u; cam.pairFrom = 1u; cam.pairTo = 2u;
 			cam.pairSeconds = 1.0 / 23.976;
@@ -2672,6 +2674,7 @@ namespace DetailPulseBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 50u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -2732,6 +2735,7 @@ namespace DetailPulseBandFromBaseNs
 
 			// Negative controls: memo=nullptr, seq=0, unregistered memo visibly report fallback while staying bit-exact.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const DetailPulse::CpuBandResult fineNull = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult wideNull = DetailPulse::AcquireWideCpuBand(halfFloat, HW, HH, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult fineUnreg = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
