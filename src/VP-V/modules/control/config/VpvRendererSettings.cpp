@@ -1459,6 +1459,7 @@ namespace VpvRendererSettings
 			<< settings.entranceGpuDrain << '|'
 			<< settings.ditherNeed << '|'
 			<< settings.pipelineSettingsProblems << '|'
+			<< settings.billChoicesReplaced << '|'
 			<< settings.repeatRenderReuse << '|'
 			<< settings.hdrInference << '|'
 			<< settings.adaptive.cnnResidualStabilise << '|'
@@ -1736,6 +1737,7 @@ namespace VpvRendererSettings
 		currentTransport.calibrationLutStageConfigured = next.calibrationLutStageConfigured;
 		currentTransport.ditherNeed = next.ditherNeed;
 		currentTransport.pipelineSettingsProblems = next.pipelineSettingsProblems;
+		currentTransport.billChoicesReplaced = next.billChoicesReplaced;
 		currentTransport.hdrInference = next.hdrInference;
 		currentTransport.ssimBitrateAware = next.ssimBitrateAware;
 		currentTransport.ssimBitrateFloor = next.ssimBitrateFloor;
@@ -1829,6 +1831,7 @@ namespace VpvRendererSettings
 		changed(current.saturation != next.saturation || current.saturationReplaced != next.saturationReplaced ||
 			current.saturationConfigured != next.saturationConfigured, "saturation");
 		changed(current.pipelineSettingsProblems != next.pipelineSettingsProblems, "pipeline_settings_problems");
+		changed(current.billChoicesReplaced != next.billChoicesReplaced, "bill_choices_replaced");
 		changed(current.engineOffForced != next.engineOffForced, "engine_off_forced");
 		changed(current.presentEveryVsyncWithheld != next.presentEveryVsyncWithheld, "present_every_vsync_withheld");
 		changed(current.ambientAdaptReplaced != next.ambientAdaptReplaced, "ambient_adapt_replaced");

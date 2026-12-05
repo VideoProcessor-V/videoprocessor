@@ -219,6 +219,18 @@ namespace FallbackCatalog
 		return Engaged("composed vectors", text.empty() ? std::string("composed vectors reach fewer frames than asked") : text);
 	}
 
+	std::string BillChoiceReplacedText(const std::string& billValue, const std::string& vpvValue)
+	{
+		return billValue + " replaced by " + vpvValue + " (VP-V)";
+	}
+
+	Decision BillChoicesReplaced(const std::string& replacements)
+	{
+		if (replacements.empty())
+			return Released("bill settings replaced");
+		return Engaged("bill settings replaced", replacements);
+	}
+
 	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn)
 	{
 		std::string s = std::string("NVOF temporal hints ") + (inForce ? "ON" : "OFF") + " for the whole shared pair stream (all consumers): ";

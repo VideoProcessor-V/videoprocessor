@@ -335,6 +335,10 @@ namespace VpvRenderer
 		// "auto" = on. A missing or stale product is a visible fallback (Ctrl+I, Config status). Original pathway: not run.
 		std::string ditherNeed = "off";
 		std::string pipelineSettingsProblems;   // refused values, shown under "Fallbacks engaged" (audit item 4)
+		// OD-2 2026-12-05: an EXPLICIT Bill chroma_upscaler / dithering that VP-V replaced on the VP-V pathway, as
+		// "<bill> replaced by <final> (VP-V)" entries joined by "; " (text from FallbackCatalog::BillChoiceReplacedText).
+		// Shown under "Fallbacks engaged" (Ctrl+I, Config status). Empty on the Original pathway and for defaults.
+		std::string billChoicesReplaced;
 		// Kernel-matched re-base (docs/VP-stage12-build-plan.md; owner 2026-10-16: optimise
 		// 1080p): the identified player kernel's inverse for an exact 2:1 luma re-base.
 		bool rebaseKernelMatch = false;   // SID r2: default OFF (the kernel-matched re-base is opt-in; the generic faithful re-base runs when no kernel is identified)
