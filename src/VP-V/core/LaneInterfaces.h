@@ -67,6 +67,9 @@ struct LaneJobContext {
 
 // A lane producer for one product. All calls for one product come from ONE thread (the lane side of
 // its SlotSet): the OFA worker, the CPU worker, or the render thread for GPU-compute products.
+// Budget passed by the render-thread takeover (LaneRunner::TakeOverCpuInFlight): the producer must finish without external waits.
+constexpr uint32_t kTakeoverBudgetUs = ~uint32_t(0);
+
 class ILaneProducer {
 public:
     virtual ~ILaneProducer() {}
@@ -77,6 +80,8 @@ public:
     // left): Begin must reset ALL job state. Device work of such an abandoned job lands in the old
     // graph's buffers, which the host keeps until the old LaneState is released.
     virtual bool Begin(const LaneJobContext& job) = 0;
+    // Called with kTakeoverBudgetUs (render-thread takeover), a producer must finish (Done or Failed) without waiting on any
+    // external event; More is allowed only for its own remaining CPU work that strictly shrinks.
     // One bounded chunk of about budgetUs. Deterministic: the finished result never depends on how
     // the work was chunked.
     virtual ChunkResult RunChunk(const LaneJobContext& job, uint32_t budgetUs) = 0;
