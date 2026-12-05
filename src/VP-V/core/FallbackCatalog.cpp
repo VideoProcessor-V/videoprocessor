@@ -1138,6 +1138,7 @@ namespace FallbackCatalog
 			"motion_field_ahead",
 			"motion_lookahead_capped",
 			"native readback",
+			"native RGB CPU conversion",
 			"nvof sessions",
 			"nvof temporal hints",
 			"occlusion mask",
