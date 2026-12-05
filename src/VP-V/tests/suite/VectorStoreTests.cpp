@@ -120,34 +120,71 @@ namespace VectorStoreTest
 
 		TEST_METHOD(ProducerAndConsumerThreads)
 		{
-			// F-12: Pre-seed deterministic pairs (1..8) before spawning threads so hits >= 8 is guaranteed
-			// independent of OS thread scheduling, while exercising concurrent Put(9..2000) vs Get/Prune.
+			// F-12 / N-09: why every bar below holds under ANY thread scheduling (VectorStore.h rules):
+			// - Only Put evicts (entries.size() > capacity drops the smallest `from`); Get/Prune never add entries.
+			// - Phase 1 runs on this thread alone, before the producer exists (std::thread's constructor
+			//   synchronises-with the start of the thread, so no producer Put can precede these reads). 8 pairs in a
+			//   store of capacity 16 are never evicted and Prune(f) only drops pairs ending before f, so each
+			//   Get(f, f+1), f = 1..8, is a hit: exactly kSeeded hits, independent of the OS.
+			// - Phase 2 (concurrent): the producer's Puts can evict or race any read, so the number of hits is
+			//   scheduling dependent and is NOT bounded below. What holds for every interleaving: each Get takes the
+			//   mutex and adds exactly one to hits or misses, and returns true exactly when it added to hits; a hit
+			//   returns the payload Put for that pair (one generation, one payload per pair).
+			// - After join() the producer's last Put (2000, 2001) has the largest `from`, so no later Put evicted it,
+			//   and the consumer's last Prune(2000) keeps pairs ending at >= 2000: one more deterministic hit.
+			// Fails on mutants: a Get that never hits (phase 1 gives 0 hits), a hit counter not incremented
+			// (s.hits != observed), a miss counter not incremented (hits + misses != requests), a wrong payload.
+			// The old `hits >= 8` bar counted pre-seeded hits that a fast producer could evict (9 Puts past 16).
+			constexpr uint64_t kSeeded = 8;
+			constexpr uint64_t kLast = 2000;
 			VectorStore<int> store(16);
 			store.SetGeneration(1);
-			for (uint64_t f = 1; f <= 8; ++f)
+			for (uint64_t f = 1; f <= kSeeded; ++f)
 				Assert::IsTrue(store.Put(f, f + 1, 1, static_cast<int>(f)), L"pre-seed pair");
-			std::atomic<uint64_t> produced{ 8 };
-			std::thread producer([&] {
-				for (uint64_t f = 9; f <= 2000; ++f) { store.Put(f, f + 1, 1, static_cast<int>(f)); produced = f; }
-			});
-			unsigned long long hits = 0;
-			for (uint64_t f = 1; f <= 2000; ++f)
+			unsigned long long seededHits = 0;
+			for (uint64_t f = 1; f <= kSeeded; ++f)
 			{
 				VectorStore<int>::Entry e;
-				if (store.Get(f, f + 1, e)) { ++hits; Assert::AreEqual(static_cast<int>(f), e.payload); }
+				if (store.Get(f, f + 1, e))
+				{
+					++seededHits;
+					Assert::AreEqual(static_cast<int>(f), e.payload, L"pre-seeded payload");
+				}
+				store.Prune(f);
+			}
+			Assert::AreEqual(static_cast<unsigned long long>(kSeeded), seededHits, L"phase 1: every pre-seeded pair is a hit");
+			Assert::AreEqual(static_cast<unsigned long long>(kSeeded), store.GetStats().hits, L"phase 1: the store counted each hit");
+			Assert::AreEqual(0ull, store.GetStats().misses, L"phase 1: no misses");
+
+			std::thread producer([&] {
+				for (uint64_t f = kSeeded + 1; f <= kLast; ++f)
+					store.Put(f, f + 1, 1, static_cast<int>(f));
+			});
+			unsigned long long concurrentHits = 0;
+			for (uint64_t f = kSeeded + 1; f <= kLast; ++f)
+			{
+				VectorStore<int>::Entry e;
+				if (store.Get(f, f + 1, e))
+				{
+					++concurrentHits;
+					Assert::AreEqual(static_cast<int>(f), e.payload, L"a concurrent hit returns that pair's payload");
+				}
 				store.Prune(f);
 			}
 			producer.join();
-			Assert::IsTrue(store.Size() <= 16);
+			Assert::IsTrue(store.Size() <= 16, L"bounded under concurrency");
+			VectorStore<int>::Entry lastPair;
+			Assert::IsTrue(store.Get(kLast, kLast + 1, lastPair), L"after join: the newest pair is stored (never evicted)");
+			Assert::AreEqual(static_cast<int>(kLast), lastPair.payload);
 			const auto s = store.GetStats();
-			Assert::IsTrue(hits >= 8ull && s.hits > 0ull, L"pre-seeded pairs guarantee real hits (non-vacuous)");
-			Assert::AreEqual(hits, s.hits, L"observed hits equal store hit counter");
-			Assert::AreEqual(2000ull, s.hits + s.misses, L"every request answered: a hit or a miss");
+			Assert::IsTrue(s.hits > 0ull, L"real hits (non-vacuous)");
+			Assert::AreEqual(seededHits + concurrentHits + 1ull, s.hits, L"observed hits equal the store hit counter");
+			Assert::AreEqual(kLast + 1ull, s.hits + s.misses, L"every request answered: a hit or a miss");
 			// Negative control: generation bump rejects stale reads and stale writes.
 			store.SetGeneration(2);
 			VectorStore<int>::Entry stale;
-			Assert::IsFalse(store.Get(2000, 2001, stale), L"generation bump rejects prior-generation Get");
-			Assert::IsFalse(store.Put(2001, 2002, 1, 99), L"generation bump rejects prior-generation Put");
+			Assert::IsFalse(store.Get(kLast, kLast + 1, stale), L"generation bump rejects prior-generation Get");
+			Assert::IsFalse(store.Put(kLast + 1, kLast + 2, 1, 99), L"generation bump rejects prior-generation Put");
 		}
 	};
 }
