@@ -775,7 +775,7 @@ namespace Tests
 			Assert::AreEqual(capOff.finalPlan.costMs, capOn.finalPlan.costMs, 0.0);
 			Assert::AreEqual(capOff.finalPlan.intervalSec, capOn.finalPlan.intervalSec, 0.0);
 
-			// Parse emitted b_evals.csv and verify both rows against the 76-column Dump v4 contract:
+			// Parse emitted b_evals.csv and verify both rows against the 77-column Dump v4 contract:
 			const std::string csvPath = dumpGuard.Dir() + "\\minors_lowb.b_evals.csv";
 			std::ifstream in(csvPath);
 			Assert::IsTrue(in.good(), L"b_evals.csv must be written when VP_SID_DUMP_V4_DIR is set");
