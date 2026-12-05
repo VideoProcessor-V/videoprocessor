@@ -1898,6 +1898,9 @@ namespace SoakCommon
 		int logErrorsOrNans = 0;
 		// soak-shader B1: libplacebo 7.360.1 PRE_OUTPUT-bug lines accepted because the repair was active.
 		int allowedKnownPreOutputErrors = 0;
+		// soak-shader S1: render attempts of the leg, summed over its renderer instances (-1 = unknown); bounds
+		// the accepted known-bug lines (LibplaceboErrorScan::BudgetExceeded).
+		long long renderAttempts = -1;
 		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
@@ -2092,6 +2095,13 @@ namespace SoakCommon
 			}
 		}
 		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
+		if (libplaceboErrors.BudgetExceeded(out.renderAttempts))
+		{
+			++out.logErrorsOrNans;
+			if (out.errorDetail.empty())
+				out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
+					") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
+		}
 	}
 
 	inline std::string LogTail(const std::vector<std::string>& log, size_t maxLines = 25)
@@ -2381,6 +2391,11 @@ namespace SoakCommon
 				const bool prevOwnsHwnd = handle.ownsHwnd;
 				// soak-shader: close the old instance's counter window; the new instance is measured from its
 				// first rendered frame of this leg (its counter starts at zero with its own pl_cache).
+				{
+					const long long attempts = RenderAttempts(handle.renderer);
+					if (attempts >= 0)
+						res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+				}
 				if (compileWindow.open)
 				{
 					compileWindow.Close(SampleShaderCompiles(handle.extension), "a mid-leg rebuild");
@@ -2661,6 +2676,11 @@ namespace SoakCommon
 				compileWindow.Fail("the rebuilt renderer never rendered a frame of this leg");
 		}
 
+		{
+			const long long attempts = RenderAttempts(handle.renderer);
+			if (attempts >= 0)
+				res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+		}
 		const auto closeStart = std::chrono::steady_clock::now();
 		handle.Close();
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(

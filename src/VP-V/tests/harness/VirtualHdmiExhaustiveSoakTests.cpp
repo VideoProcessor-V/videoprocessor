@@ -4717,3 +4717,81 @@ namespace VideoProcessorTest
 		}
 	};
 }
+
+// soak-shader train-2 review S1 (spec 5d): the known-bug allowance is per renderer and per active repair. A new
+// renderer (its creation line) or a disabled repair ends it; a disabled repair fails the leg itself; accepted
+// lines are bounded by the leg's render attempts. Same scanner, negative controls next to the positive one.
+namespace SoakLibplaceboErrorScanS1Test
+{
+	const char* const kCreated = "W 57 | VP build identity: module=renderer commit=x branch=y dirty=0 build=z vpv_commit=a vpv_build_id=b";
+	const char* const kDisabled =
+		"P 5100 | libplacebo output encoding repair was disabled by libplacebo (the hook failed); the output encoding is not applied";
+
+	inline SoakLegResult ScanWith(const std::vector<std::string>& log, long long renderAttempts)
+	{
+		SoakLegResult res;
+		res.renderAttempts = renderAttempts;
+		const std::vector<std::chrono::steady_clock::time_point> noTimes;
+		ParseLogDiagnostics(log, noTimes, 0, res);
+		return res;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakLibplaceboErrorScanS1Tests)
+	{
+	public:
+		TEST_METHOD(RendererCreationEndsTheAllowance)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult res = ScanWith({ kRepairLine, kCreated, kKnownBugLine }, -1);
+			Assert::AreEqual(1, res.logErrorsOrNans, L"a new renderer has not activated the repair: the known line fails");
+			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(NewRendererThatActivatesTheRepairIsAcceptedAgain)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult res = ScanWith({ kRepairLine, kCreated, kRepairLine, kKnownBugLine }, -1);
+			Assert::AreEqual(0, res.logErrorsOrNans, L"positive control: the new renderer's own active repair re-allows it");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(DisabledRepairFailsAndEndsTheAllowance)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult disabledOnly = ScanWith({ kRepairLine, kDisabled }, -1);
+			Assert::AreEqual(1, disabledOnly.logErrorsOrNans, L"the disabled-repair line itself fails the leg");
+			const SoakLegResult res = ScanWith({ kRepairLine, kKnownBugLine, kDisabled, kKnownBugLine }, -1);
+			Assert::AreEqual(2, res.logErrorsOrNans, L"the disabled line fails, and so does the known line after it");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors, L"only the line before the disable was accepted");
+		}
+
+		TEST_METHOD(AcceptedLinesAreBoundedByRenderAttempts)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const long long attempts = 10;
+			const long long limit = LibplaceboErrorScan::kKnownBugPerFrame * (attempts + LibplaceboErrorScan::kRenderAttemptSlack);
+			std::vector<std::string> atLimit = { kRepairLine };
+			for (long long i = 0; i < limit; ++i)
+				atLimit.push_back(kKnownBugLine);
+			const SoakLegResult within = ScanWith(atLimit, attempts);
+			Assert::AreEqual(0, within.logErrorsOrNans, L"up to the per-frame bound the known lines are accepted");
+			Assert::AreEqual(static_cast<int>(limit), within.allowedKnownPreOutputErrors);
+
+			std::vector<std::string> over = atLimit;
+			over.push_back(kKnownBugLine);
+			const SoakLegResult beyond = ScanWith(over, attempts);
+			Assert::AreEqual(1, beyond.logErrorsOrNans, L"more than the renders can produce is not the known bug");
+			Assert::IsFalse(beyond.errorDetail.empty());
+
+			const SoakLegResult unknown = ScanWith(over, -1);
+			Assert::AreEqual(0, unknown.logErrorsOrNans, L"no render count: no bound (the other rules still apply)");
+		}
+	};
+}
