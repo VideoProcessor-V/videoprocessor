@@ -471,19 +471,23 @@ namespace Vpv
 					"recovery. Off: the earlier recovery, which keeps the frame counter. Takes effect when VP restarts."));
 				column->addWidget(boundedRecovery);
 			}
-			// Restore switch 2026-10-17: [general] magewell_recover_faults (both pathways; MUST-C).
-			if (QCheckBox* magewellRecover = kit.bindCheckField(QStringLiteral("Magewell: recover from capture faults (fix under test)"),
-				QStringLiteral("general"), QStringLiteral("magewell_recover_faults"), true))
+			// P-LOST A14: the VP-V recovery switch is inactive (Bill's recovery is in force, the VP-V fix is
+			// offered to Bill). The checkbox shows the stored value, greyed; the key is never rewritten.
+			QCheckBox* magewellRecover = kit.bindCheckField(
+				QStringLiteral("Magewell: recover from capture faults (inactive: Bill's recovery in force)"),
+				QStringLiteral("general"), QStringLiteral("magewell_recover_faults"), true);
+			if (magewellRecover)
 			{
+				magewellRecover->setEnabled(false);
 				magewellRecover->setToolTip(QStringLiteral(
-					"On (default): a Magewell fault the card recovers from (no frames for 2 s, a failed start, the capture "
-					"memory budget, a slow frame copy) holds the video invalid and restarts the device by itself. Off: the "
-					"earlier behaviour - capture stops and needs a manual Restart."));
+					"Inactive. VideoProcessor uses Bill's Magewell recovery in both pathways; the VP-V recovery fix is "
+					"offered to Bill and this setting has no effect now. The value in the configuration file is kept as it is."));
 				column->addWidget(magewellRecover);
 			}
-			auto* magewellNote = Note(kit, QStringLiteral(
-				"Original pathway: forced off (Original matches Bill's Magewell capture behaviour). Read when VideoProcessor starts."));
+			auto* magewellNote = Note(kit, QStringLiteral("Magewell recovery: Bill's in force; magewell_recover_faults ignored"));
 			magewellNote->setObjectName(QStringLiteral("vpv.both.magewell_recovery.note"));
+			// Shown only when the stored value asks for non-default behaviour (false): no silent no-op.
+			magewellNote->setVisible(magewellRecover != nullptr && !magewellRecover->isChecked());
 			column->addWidget(magewellNote);
 			addCard(cards, kit, QStringLiteral("capture_bridges"), QStringLiteral("Capture & Signal Bridges"),
 				QStringLiteral("Capture format, Dolby Vision hand-off, and capture recovery switches that act on both pathways."), body);

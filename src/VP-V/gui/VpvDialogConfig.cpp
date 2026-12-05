@@ -18,6 +18,7 @@
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
+#include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <VP-V/modules/input/capture/MagewellCapturePolicy.h>
@@ -240,8 +241,10 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		if (!ReadGeneralBoolean(profileConfig, "magewell_recover_faults", true, recoverFaults, delta6Error))
 			DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
 		MagewellBackend::SetOriginalPathway(originalPathway);
-		MagewellBackend::SetRecoverFaults(originalPathway ? false : recoverFaults);
-		MagewellBackend::SetFaultRecoveryDisabled(!originalPathway && !recoverFaults);
+		Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(originalPathway);
+		// P-LOST A14: Bill's Magewell recovery is in force; the VP-V recovery setters are parked.
+		if (!recoverFaults)
+			DebugLog::Log("Magewell recovery: Bill's in force; magewell_recover_faults ignored");
 	}
 	{
 		std::string configFolder = profileConfig.GetLoadedPath();
@@ -362,10 +365,7 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 		s.activityToast.SetOriginalPathway(originalPath, host.liveRenderer);
 	}
 	MagewellBackend::SetOriginalPathway(originalPath);
-	MagewellBackend::SetRecoverFaults(
-		originalPath ? false : s.stagedDelta6.magewellRecoverFaults);
-	MagewellBackend::SetFaultRecoveryDisabled(
-		!originalPath && !s.stagedDelta6.magewellRecoverFaults);
+	Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(originalPath);
 	// Restore switch: [general] capture_display_fixes.
 	if (CaptureDisplayFixes::Set(s.stagedDelta6.captureDisplayFixes))
 	{
