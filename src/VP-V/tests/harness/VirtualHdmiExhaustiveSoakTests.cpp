@@ -2203,8 +2203,9 @@ namespace VideoProcessorTest
 						WideOf("Phase 10a: positive VRAM leak slope across 20x dither_need cycles: " +
 							std::to_string(slopePer100) + " MiB/100 cycles > 0.05").c_str());
 					// P-LATENCY L1: median over fresh gauge samples only (a stale sample re-reports an older submit).
+					// R1-B1: a stale sample in the window fails the leg as a render stall; the window is never filtered.
 					std::vector<double> latVals;
-					for (const LatencySample& ls : RequireFreshLatencySamples(legCycle.latencySamples, 1u, optCycle.name))
+					for (const LatencySample& ls : RequireStallFreeLatencyWindow(legCycle.latencySamples, kLatencyWindowPhase10aCycle, optCycle.name))
 						latVals.push_back(ls.exitLatencyMs);
 					vpvMedianExitMs = ComputeTimingStats(latVals).p50;
 				}
@@ -2235,7 +2236,10 @@ namespace VideoProcessorTest
 						", vpvMedianExitMs=" + std::to_string(vpvMedianExitMs) + ")").c_str());
 				{
 					std::vector<double> origLat;
-					for (const LatencySample& ls : RequireFreshLatencySamples(postOrig.latencySamples, 1u, optLiveOrig.name))
+					// R1-B1: stall-free window (a stale sample fails as a render stall), never filtered.
+					const std::vector<LatencySample>& origWindow =
+						RequireStallFreeLatencyWindow(postOrig.latencySamples, kLatencyWindowPhase10aPostFlipOriginal, optLiveOrig.name);
+					for (const LatencySample& ls : origWindow)
 						origLat.push_back(ls.exitLatencyMs);
 					const double origMedianExitMs = ComputeTimingStats(origLat).p50;
 					Assert::IsTrue(origMedianExitMs < vpvMedianExitMs,
@@ -2312,9 +2316,10 @@ namespace VideoProcessorTest
 					}
 					// P-LATENCY L1: the drift slope is fitted on fresh gauge samples only; fewer than 3 fresh samples fails
 					// closed (the old size guard skipped silently; 80 measured frames at stride 20 always yield 4 samples).
+					// R1-B1: any stale sample in the window fails as a render stall (no filtering, no allowance).
 					{
 						std::vector<double> xs, ys;
-						for (const LatencySample& ls : RequireFreshLatencySamples(leg.latencySamples, 3u, cs.tag))
+						for (const LatencySample& ls : RequireStallFreeLatencyWindow(leg.latencySamples, kLatencyWindowPhase10bDrift, cs.tag))
 						{
 							xs.push_back(static_cast<double>(ls.frameIndex));
 							ys.push_back(ls.exitLatencyMs);
@@ -2901,13 +2906,14 @@ namespace VideoProcessorTest
 						Assert::IsTrue(!legOn.latencySamples.empty() && !legOff.latencySamples.empty(),
 							L"Phase 11 InputQueueTiming (H1): missing latency/queue telemetry");
 						// P-LATENCY L1: latency and queue depth are taken from the same fresh gauge samples only.
+						// R1-B1: both windows must be stall-free (a stale sample fails as a render stall), never filtered.
 						std::vector<double> latOn, latOff, qOn, qOff;
-						for (const LatencySample& s : RequireFreshLatencySamples(legOn.latencySamples, 1u, "Phase 11 InputQueueTiming ON"))
+						for (const LatencySample& s : RequireStallFreeLatencyWindow(legOn.latencySamples, kLatencyWindowPhase11QueueTimingOn, probe.slotName))
 						{
 							latOn.push_back(s.exitLatencyMs);
 							qOn.push_back(static_cast<double>(s.queueDepth));
 						}
-						for (const LatencySample& s : RequireFreshLatencySamples(legOff.latencySamples, 1u, "Phase 11 InputQueueTiming OFF"))
+						for (const LatencySample& s : RequireStallFreeLatencyWindow(legOff.latencySamples, kLatencyWindowPhase11QueueTimingOff, probe.slotName))
 						{
 							latOff.push_back(s.exitLatencyMs);
 							qOff.push_back(static_cast<double>(s.queueDepth));
@@ -3335,8 +3341,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(legA1.latencySamples.size() >= 3u, L"Phase 12a A1: missing latency samples");
 				{
 					// P-LATENCY L1: gauge accuracy vs queue depth is judged on fresh samples only (>= 3, as before).
+					// R1-B1: the whole window must be fresh; a stale sample fails as a render stall, never filtered.
 					std::vector<double> latMs, qDepth;
-					for (const LatencySample& ls : RequireFreshLatencySamples(legA1.latencySamples, 3u, "Phase 12a A1"))
+					for (const LatencySample& ls : RequireStallFreeLatencyWindow(legA1.latencySamples, kLatencyWindowPhase12aA1, optA1.name))
 					{
 						latMs.push_back(ls.exitLatencyMs);
 						qDepth.push_back(static_cast<double>(ls.queueDepth));
@@ -3409,7 +3416,8 @@ namespace VideoProcessorTest
 					else if (ms.frameIndex >= 300) postVram.push_back(ms.vramMiB);
 				}
 				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
-				for (const LatencySample& ls : RequireFreshLatencySamples(legA2.latencySamples, 1u, "Phase 12a A2"))
+				// R1-B1: a stale sample anywhere in the leg (pre, overload or recovery) fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legA2.latencySamples, kLatencyWindowPhase12aA2, optA2.name))
 				{
 					if (ls.frameIndex < 25) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 300) postLat.push_back(ls.exitLatencyMs);
@@ -3600,8 +3608,9 @@ namespace VideoProcessorTest
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 
 				// P-LATENCY L1: OLS drift and gauge accuracy use fresh gauge samples only (>= 10, as before).
+				// R1-B1: the whole window must be fresh; a stale sample fails as a render stall, never filtered.
 				std::vector<double> lX, lMs, qDepth;
-				for (const LatencySample& ls : RequireFreshLatencySamples(legB1.latencySamples, 10u, "Phase 12b B1"))
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legB1.latencySamples, kLatencyWindowPhase12bB1, optB1.name))
 				{
 					lX.push_back(static_cast<double>(ls.frameIndex));
 					lMs.push_back(ls.exitLatencyMs);
@@ -3678,7 +3687,8 @@ namespace VideoProcessorTest
 					else if (ms.frameIndex >= 2270) postVram.push_back(ms.vramMiB);
 				}
 				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
-				for (const LatencySample& ls : RequireFreshLatencySamples(legB2.latencySamples, 1u, "Phase 12b B2"))
+				// R1-B1: a stale sample anywhere in the leg (pre, overload or recovery) fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legB2.latencySamples, kLatencyWindowPhase12bB2, optB2.name))
 				{
 					if (ls.frameIndex < 70) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 2270) postLat.push_back(ls.exitLatencyMs);
@@ -3927,7 +3937,8 @@ namespace VideoProcessorTest
 					if (ms.handleCount > maxH) maxH = ms.handleCount;
 				}
 				// P-LATENCY L1: the drift OLS must track real capture-to-submit latency, so only fresh gauge samples count.
-				for (const LatencySample& ls : RequireFreshLatencySamples(legCan.latencySamples, 1u, optCan.name + " (B1 canonical)"))
+				// R1-B1: a stale sample in the canonical window fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legCan.latencySamples, kLatencyWindowPhase13Canonical, optCan.name))
 					lt.push_back(ls.exitLatencyMs);
 				CanonicalCheckpoint ck;
 				ck.vramMiB = ComputeTimingStats(vr).p50;
@@ -4527,6 +4538,130 @@ namespace VideoProcessorTest
 			// B2: Session succeeded cleanly — allow %TEMP% manifest cleanup unless keep/custom dir requested!
 			manifestScope.MarkSessionPassed();
 		}
+
+		// X4 A-6 follow-up (train reviewer): the deband-yield ORDER through the REAL host. ApplyVpvSettingsToImpl
+		// (LvrHostAccess.inl) must run RefreshDebandYield BEFORE its `if (renderParams.deband_params)` grain block, so that a
+		// live un-yield (deband_vp on -> off) restores Bill's snapshot first and the block then grades its grain
+		// (deband_grain off -> grain 0). Observable: libplacebo's deband grain on a flat grey picture (dithering, temporal
+		// dither and VP's debander off after the toggle): grain 0 renders flat, Bill's grain (pl_deband_default_params.grain,
+		// Bill's AUTO deband from the high-quality preset) renders uniform noise.
+		//
+		// Mutation A (RefreshDebandYield moved after the block): at the live un-yield deband_params is still null (yielded),
+		// so the block is skipped; the refresh then restores Bill's snapshot WITH Bill's grain and nothing grades it, so the
+		// post-toggle capture carries Bill's grain: it matches the positive control leg G, not the trigger-off leg N -> FAIL.
+		// Ordering guarantee: Bill's own live profile intent (which would re-project and re-grade after a VP-V apply) is
+		// only queued when Bill's settings change; the legs differ only in vpv.cfg keys, and the test asserts that no Bill
+		// live update was queued, so ApplyVpvSettingsToImpl is the last writer of the deband params after the toggle.
+		//
+		// Mutation B (the LvrHostThunk.inl template capturing Bill's deband AFTER its Original return) has NO observable
+		// through the real host, so this test cannot catch it: within one ImplState the pathway never changes (a VP-V <->
+		// Original switch is ApplyPolicy::RestartRenderer, and Build makes a new Impl, so a new ImplState), and
+		// PrepareGpuDevice applies the settings BEFORE the initialization projection. On VP-V the capture runs either way;
+		// on Original the snapshot's only reader is RefreshDebandYield(original=true), which restores values equal to Bill's
+		// current projection (correct) or does nothing (mutated): bit-identical pixels. Reported to the integrator.
+		//
+		// Legs (one flat P010 grey frame, 1920x1080, no Bill config change between them):
+		//   G  positive control: deband_vp off, deband_grain on   -> Bill's grain visible (the observable works).
+		//   N  negative control (the yield's trigger off): deband_vp off, deband_grain off -> no yield, flat.
+		//   S  subject: deband_vp on (yield; "yields" log line), live -> the N config (un-yield; "restored" line) -> flat.
+		// Bar (derived from the two controls, not fitted): S must lie nearer N than G, and G - N must be at least half the
+		// predicted grain sigma (uniform noise of grain/1000 of the 10-bit code range: sigma = range / sqrt(12)).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock)
+		{
+			const char* const kTestName = "DebandLiveUnyieldRunsTheYieldRefreshBeforeTheGrainBlock";
+			FootageSessionEnv env;
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-a6"))
+				return;
+			const char* const kYields = "libplacebo deband: yields to VP's debander (deband_vp_exclusive)";
+			const char* const kRestored = "libplacebo deband: restored (VP's debander no longer replaces it)";
+			const char* const kBillLiveQueued = "libplacebo live profile update queued for render thread";
+			const std::vector<std::vector<BYTE>> pool = { BuildUniformLumaFrameP010(1920, 1080, 512) };
+
+			auto writeCfg = [&](const std::string& name, const char* input) {
+				SoakProfileSections sec = MakeProbeSec(input);
+				sec.base.clear();   // Bill's defaults: deband_strength auto + deband AUTO (the yield's eligibility)
+				const std::string path = env.shotsFolder->Path() + "\\" + name;
+				std::ofstream out(path, std::ios::trunc);
+				out << sec.Build("gpu", true);
+				return path;
+			};
+			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: on\n");
+			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+
+			const int kToggleFrame = 14;
+			auto options = [&](const std::string& name, const std::string& cfg) {
+				SoakLegOptions opt;
+				opt.name = name;
+				opt.plainConfig = true;
+				opt.configText = ReadFileText(cfg);
+				opt.encoding = VideoFrameEncoding::P010;
+				opt.applySnapshotBeforeBuild = true;
+				opt.totalFrames = 30;
+				opt.warmupFrames = 6;
+				opt.captureAtFrames = { 24 };
+				return opt;
+			};
+			auto findLine = [](const SoakLegResult& leg, const char* text) {
+				for (size_t i = 0; i < leg.log.size(); ++i)
+					if (leg.log[i].find(text) != std::string::npos)
+						return static_cast<long long>(i);
+				return -1LL;
+			};
+			const RectInt roi{ 480, 270, 1440, 810 };   // the picture's centre, away from every edge
+			auto sigmaOf = [&](const std::string& label, const SoakLegResult& leg) {
+				CapturedImage10 img;
+				const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[0], 1920, 1080, &img, true);
+				Assert::IsTrue(cv.valid && img.Valid(), WideOf(label + ": invalid capture").c_str());
+				const double sigma = MeasureHighPassGrainStd(img, roi).sigmaY;
+				Logger::WriteMessage((label + " sigmaY=" + std::to_string(sigma) + "\n").c_str());
+				return sigma;
+			};
+
+			const SoakLegResult legG = RunSoakLeg(options("A6-G-GrainOn", cfgGrainOn), pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-G-GrainOn", legG, 1u);
+			const SoakLegResult legN = RunSoakLeg(options("A6-N-TriggerOff", cfgOff), pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-N-TriggerOff", legN, 1u);
+			Assert::AreEqual(-1LL, findLine(legN, kYields), WideOf("negative control: no yield with deband_vp off\n" + LogTail(legN.log)).c_str());
+
+			bool toggled = false, toggleRestart = true, toggleLive = false;
+			SoakLegOptions optS = options("A6-S-LiveUnyield", cfgYield);
+			optS.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+				std::memcpy(slotBuf.data(), pool[0].data(), (std::min)(pool[0].size(), slotBuf.size()));
+				if (f == kToggleFrame)
+				{
+					ApplyConfigLiveOrAssert(*h.renderer, cfgOff, toggleRestart, toggleLive, "A6 live un-yield (deband_vp on -> off)");
+					toggled = true;
+				}
+				return FrameAction{};
+			};
+			const SoakLegResult legS = RunSoakLeg(optS, pool, env.nvMon, env.cfgPath);
+			AssertLegHealthy("A6-S-LiveUnyield", legS, 1u);
+			Assert::IsTrue(toggled && !toggleRestart, L"the un-yield must be a live settings apply (no renderer restart)");
+			const long long yieldAt = findLine(legS, kYields);
+			const long long restoredAt = findLine(legS, kRestored);
+			Assert::IsTrue(yieldAt >= 0, WideOf("subject: the yield engaged (\"" + std::string(kYields) + "\")\n" + LogTail(legS.log)).c_str());
+			Assert::IsTrue(restoredAt > yieldAt,
+				WideOf("subject: the live un-yield restored libplacebo's deband (\"" + std::string(kRestored) + "\")\n" + LogTail(legS.log)).c_str());
+			Assert::AreEqual(-1LL, findLine(legS, kBillLiveQueued),
+				WideOf("precondition: no Bill live profile update may follow the VP-V apply (it would re-grade the grain and hide the "
+					"order)\n" + LogTail(legS.log)).c_str());
+
+			const double sigmaG = sigmaOf("A6-G", legG);
+			const double sigmaN = sigmaOf("A6-N", legN);
+			const double sigmaS = sigmaOf("A6-S", legS);
+			const double predicted = pl_deband_default_params.grain / 1000.0 * 1023.0 / std::sqrt(12.0);
+			Assert::IsTrue(sigmaG - sigmaN >= predicted / 2.0,
+				WideOf("positive control: Bill's grain must be visible on the flat picture (G=" + std::to_string(sigmaG) + " N=" +
+					std::to_string(sigmaN) + " predicted=" + std::to_string(predicted) + ")").c_str());
+			Assert::IsTrue(sigmaS <= sigmaN + (sigmaG - sigmaN) / 2.0,
+				WideOf("after the live un-yield with deband_grain off libplacebo's deband must run grain 0 (S=" + std::to_string(sigmaS) +
+					" N=" + std::to_string(sigmaN) + " G=" + std::to_string(sigmaG) +
+					"): the yield refresh ran after the deband-params grain block").c_str());
+		}
 	};
 }
 
@@ -4784,6 +4919,84 @@ namespace VideoProcessorTest
 			backwards.Close(Sample(1, 0), "end");
 			Assert::IsTrue(backwards.wentBackwards);
 			Assert::AreEqual(1LL, ChargeShaderCompileWindow(backwards, false, false, why), L"a backward counter always fails");
+		}
+	};
+}
+
+// soak-shader train-2 review S1 (spec 5d): the known-bug allowance is per renderer and per active repair. A new
+// renderer (its creation line) or a disabled repair ends it; a disabled repair fails the leg itself; accepted
+// lines are bounded by the leg's render attempts. Same scanner, negative controls next to the positive one.
+namespace SoakLibplaceboErrorScanS1Test
+{
+	const char* const kCreated = "W 57 | VP build identity: module=renderer commit=x branch=y dirty=0 build=z vpv_commit=a vpv_build_id=b";
+	const char* const kDisabled =
+		"P 5100 | libplacebo output encoding repair was disabled by libplacebo (the hook failed); the output encoding is not applied";
+
+	inline SoakLegResult ScanWith(const std::vector<std::string>& log, long long renderAttempts)
+	{
+		SoakLegResult res;
+		res.renderAttempts = renderAttempts;
+		const std::vector<std::chrono::steady_clock::time_point> noTimes;
+		ParseLogDiagnostics(log, noTimes, 0, res);
+		return res;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakLibplaceboErrorScanS1Tests)
+	{
+	public:
+		TEST_METHOD(RendererCreationEndsTheAllowance)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult res = ScanWith({ kRepairLine, kCreated, kKnownBugLine }, -1);
+			Assert::AreEqual(1, res.logErrorsOrNans, L"a new renderer has not activated the repair: the known line fails");
+			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(NewRendererThatActivatesTheRepairIsAcceptedAgain)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult res = ScanWith({ kRepairLine, kCreated, kRepairLine, kKnownBugLine }, -1);
+			Assert::AreEqual(0, res.logErrorsOrNans, L"positive control: the new renderer's own active repair re-allows it");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors);
+		}
+
+		TEST_METHOD(DisabledRepairFailsAndEndsTheAllowance)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const SoakLegResult disabledOnly = ScanWith({ kRepairLine, kDisabled }, -1);
+			Assert::AreEqual(1, disabledOnly.logErrorsOrNans, L"the disabled-repair line itself fails the leg");
+			const SoakLegResult res = ScanWith({ kRepairLine, kKnownBugLine, kDisabled, kKnownBugLine }, -1);
+			Assert::AreEqual(2, res.logErrorsOrNans, L"the disabled line fails, and so does the known line after it");
+			Assert::AreEqual(1, res.allowedKnownPreOutputErrors, L"only the line before the disable was accepted");
+		}
+
+		TEST_METHOD(AcceptedLinesAreBoundedByRenderAttempts)
+		{
+			using namespace SoakLibplaceboErrorScanTest;
+			using namespace SoakLibplaceboErrorScanS1Test;
+			const long long attempts = 10;
+			const long long limit = LibplaceboErrorScan::kKnownBugPerFrame * (attempts + LibplaceboErrorScan::kRenderAttemptSlack);
+			std::vector<std::string> atLimit = { kRepairLine };
+			for (long long i = 0; i < limit; ++i)
+				atLimit.push_back(kKnownBugLine);
+			const SoakLegResult within = ScanWith(atLimit, attempts);
+			Assert::AreEqual(0, within.logErrorsOrNans, L"up to the per-frame bound the known lines are accepted");
+			Assert::AreEqual(static_cast<int>(limit), within.allowedKnownPreOutputErrors);
+
+			std::vector<std::string> over = atLimit;
+			over.push_back(kKnownBugLine);
+			const SoakLegResult beyond = ScanWith(over, attempts);
+			Assert::AreEqual(1, beyond.logErrorsOrNans, L"more than the renders can produce is not the known bug");
+			Assert::IsFalse(beyond.errorDetail.empty());
+
+			const SoakLegResult unknown = ScanWith(over, -1);
+			Assert::AreEqual(0, unknown.logErrorsOrNans, L"no render count: no bound (the other rules still apply)");
 		}
 	};
 }

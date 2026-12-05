@@ -376,15 +376,23 @@ color = acc;
 
 	void Module::Release(pl_gpu gpu)
 	{
+		// SCO-S-3: handles of another device are forgotten, never destroyed through this one.
+		const bool stale = ownerGpu && gpu && ownerGpu != gpu;
 		for (int s = 0; s < kSlots; ++s)
 		{
-			if (textures[s] && gpu) pl_tex_destroy(gpu, &textures[s]);
+			if (textures[s] && gpu && !stale) pl_tex_destroy(gpu, &textures[s]);
 			textures[s] = nullptr;
-			if (temps[s] && gpu) pl_tex_destroy(gpu, &temps[s]);
+			if (temps[s] && gpu && !stale) pl_tex_destroy(gpu, &temps[s]);
 			temps[s] = nullptr;
-			pl_shader_obj_destroy(&luts[s][0]);
-			pl_shader_obj_destroy(&luts[s][1]);
+			if (stale)
+				luts[s][0] = luts[s][1] = nullptr;
+			else
+			{
+				pl_shader_obj_destroy(&luts[s][0]);
+				pl_shader_obj_destroy(&luts[s][1]);
+			}
 		}
+		ownerGpu = nullptr;
 	}
 
 	size_t Module::TextureBytes() const
@@ -448,6 +456,19 @@ color = acc;
 		if (!gpu || !dispatch || !src.tex || !src.tex->params.sampleable) return fail("no sampleable source");
 		if (st.light == Light::Linear) return fail("linear light is not built (B0 scales in the signal domain)");
 		if (slot < 0 || slot >= kSlots) return fail("slot out of range (0..2)");
+		if (ownerGpu && ownerGpu != gpu)
+		{
+			// SCO-S-3: the handles belong to another device (a skipped host Release). That device may be gone, so they are
+			// forgotten, not destroyed through it; recreating them through the new gpu would use freed memory.
+			for (int s = 0; s < kSlots; ++s)
+			{
+				textures[s] = nullptr;
+				temps[s] = nullptr;
+				luts[s][0] = nullptr;
+				luts[s][1] = nullptr;
+			}
+		}
+		ownerGpu = gpu;
 
 		const float sx0 = (src.x1 > src.x0 && src.y1 > src.y0) ? src.x0 : 0.0f;
 		const float sy0 = (src.x1 > src.x0 && src.y1 > src.y0) ? src.y0 : 0.0f;

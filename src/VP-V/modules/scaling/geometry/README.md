@@ -73,7 +73,7 @@ The keys `nls_active`, `nls_curve`, `nls_geometry`, `nls_protect` and `nls_scale
 
 ### User-visible fallbacks / notices
 
-- NLS hook failure: libplacebo disables the hook; `NlsHookRecovery::RenderOwned` withdraws it and redraws the frame with the lens-aware linear fit. The mode becomes `SAFE_FIT`; the shader status line shows "NLS: Safe fit (hook failure)"; this frame's de-judder extras hold.
+- NLS hook failure: libplacebo disables the hook; Bill's `NlsHookRecovery::Render` nulls the hook list and redraws with the lens-aware linear fit; on the VP-V pathway `Vpv::NlsRetry::Hooks::WithdrawOnly` (NlsRetryHooks.h) restores every other hook from a per-frame snapshot and withdraws only the failed NLS hook (log: `NLS retry: withdrew only the failed NLS hook; N VP-V/Bill hook(s) kept`, once per episode). The mode becomes `SAFE_FIT`; the shader status line shows "NLS: Safe fit (hook failure)"; this frame's de-judder extras hold.
 - The planned "Fallbacks engaged" entry `Geometry: NLS safe fit (hook failure)` is not implemented: no `EngageFallback` call exists for NLS.
 - A ratio above `max_stretch_ratio` gives `SAFE_FIT` by design (the decision carries the reason); it is not a fallback.
 

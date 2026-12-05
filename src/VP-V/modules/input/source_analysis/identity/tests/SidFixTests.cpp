@@ -10,6 +10,7 @@
 #include "CppUnitTest.h"
 
 #include "ChainEstimatorFixtures.h"
+#include "SidSynthSnapshot.h"
 
 #include <VP-V/core/Radix2Fft.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
@@ -825,25 +826,60 @@ namespace Tests
 		}
 
 		// ---- Review M4: the joint latch's pre-step guard is fed ABR marks with the step mark OFF --------------------------
+		// LS-IN-SIDT3 C10: the test asserted only the plumbing counter (abrMarksForJoint); it now asserts the REFUSED EVIDENCE. Stream:
+		// SourceIdStageS2Tests::EndToEndChainEstimatorJointLatchEntriesAndOd2HardBoundG1VsG2 part (b), sample for sample (SidSynthSnapshot.h):
+		// one cut-free 5 s shot of 1080p-in-4K with classical A reading 0.5 x 0.5, on which the joint latch enters (proven there and by the
+		// unmarked twin below). Here an ABR mark at t0 = 1 s, after the shot started at 0 s, makes every joint entry of that shot pre-step
+		// evidence (ChainJointLatch: the chain shot began before the newest mark), with the step mark OFF.
+		// Fails if: the estimator feeds lastAbrMarkUs to the joint latch only while the step mark is on (the M4 defect: then the marked run
+		// enters like its twin), or the joint latch's pre-step guard is removed.
 		TEST_METHOD(M4_JointLatchPreStepGuardIsFedWithTheStepMarkOff)
 		{
-			C::EstimatorSettings cfg;
-			cfg.jointLatch.enabled = true;   // evaluation construction
-			cfg.stepMark.enabled = false;
-			ChainFx::ManualClock clock;
-			C::ChainEstimator est(cfg, clock.Fn());
-			est.SetSynchronous(true);
-			est.SetMode(C::EstimatorMode::On);
-			const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 41, 1);
-			for (int i = 0; i < 12; ++i)
+			namespace Syn = SidSynth;
+			struct RunOut
 			{
-				const double t = 0.5 * i;
-				clock.Set(t * 1000.0);
-				if (i == 4)
-					est.NoteAbrStepEvent(2000000, -0.25, static_cast<uint64_t>(i) + 1);
-				ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
-			}
-			Assert::AreEqual<uint64_t>(1, est.GetCounters().abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+				int latchNx = -1;
+				C::EstimatorCounters counters;
+			};
+			auto run = [](bool noteMark) {
+				RunOut out;
+				C::EstimatorSettings cfg;
+				cfg.jointLatch.enabled = true;   // evaluation construction
+				cfg.stepMark.enabled = false;
+				cfg.conventionDrivenProposals = true;
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(cfg, clock.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::On);
+				est.SetClassicalFresh(true, 0.5, 0.5, false);
+				for (int s = 0; s <= 5; ++s)
+				{
+					clock.Set(static_cast<double>(s) * 1500.0);
+					const uint64_t seq = static_cast<uint64_t>(10 + s);
+					if (noteMark && s == 1)
+						est.NoteAbrStepEvent(1000000, 0.25, seq);
+					const C::LineSnapshot up = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 4101u + static_cast<uint64_t>(s), s == 0);
+					Assert::IsTrue(est.SubmitLines(up));
+				}
+				out.latchNx = est.StatusInput().latchNx;
+				out.counters = est.GetCounters();
+				return out;
+			};
+
+			const RunOut marked = run(true);
+			Assert::AreEqual<uint64_t>(1, marked.counters.abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+			Assert::AreEqual(0, marked.latchNx, L"the shot straddles the mark: no joint entry");
+			Assert::AreEqual<uint64_t>(0, marked.counters.jointLatch.entriesJoint);
+			Assert::IsTrue(marked.counters.jointLatch.preStepEvidenceRefused >= 1u, L"the refused entry is the pre-step guard's, visibly counted");
+			Assert::AreEqual<uint64_t>(0, marked.counters.stepMark.marksRaised, L"the step mark itself stayed off");
+
+			// Negative control: the identical stream without the mark enters jointly (S2 5 (b)), so the refusal above is the mark's.
+			const RunOut unmarked = run(false);
+			Assert::AreEqual(1920, unmarked.latchNx, L"control: without the mark the same shot latches 1920x1080 jointly");
+			Assert::AreEqual<uint64_t>(1, unmarked.counters.jointLatch.entriesJoint);
+			Assert::AreEqual<uint64_t>(0, unmarked.counters.jointLatch.preStepEvidenceRefused);
+			Assert::AreEqual<uint64_t>(0, unmarked.counters.abrMarksForJoint);
 		}
 
 		// ---- Review L3: a FALSE latch released by a menu may resume, and is then released again by its own evidence -------

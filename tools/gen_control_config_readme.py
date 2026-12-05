@@ -252,6 +252,11 @@ def build():
             a, d = BOOL_WORDS.get(a0.get("default", "").lower()), BOOL_WORDS.get(ms0["default"].strip("`").lower())
             if a is not None and d is not None and a != d:
                 a0["default"] = shown_default(ms0["default"])   # the shipped default (golden-checked)
+        elif (ms0 and ms0["type"] in ("int", "integer") and a0.get("default", "").lower() == "off"
+                and re.match(r"^`?[0-9]+ ms", ms0["default"])):
+            # the audit's "Off" is what the Config row showed when the inventory ran; a module default that
+            # names a delay in ms (the VP-V standard queue delay) is the shipped default
+            a0["default"] = shown_default(ms0["default"])
         place = []
         if a0.get("upstream") and a0["upstream"] != "-":
             # a key on a VP-V card: the audit's coarse VP-V entry gives way to the card (Bill pages stay)

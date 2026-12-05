@@ -145,7 +145,7 @@ namespace VpSkeleton
 						return false;
 					seqMatch = (recSeq == expectedSeq);
 				}
-				else if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV1)
+				else if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3 || magic == CameraLink::kRecordPodMagicV1)
 				{
 					const uint64_t recSeq = r.Get<uint64_t>();
 					(void)r.Get<uint64_t>();   // pairFrom
@@ -483,24 +483,16 @@ namespace VpSkeleton
 				if (lease.Valid() && lease.bytes != nullptr && lease.bytes->Bytes() >= sizeof(uint32_t))
 				{
 					std::array<uint8_t, CameraLink::kRecordPodMaxBytes> stackBuf{};
-					std::vector<uint8_t> overflowBuf;
 					const uint8_t* ptr = nullptr;
 					size_t bytesN = 0;
+					// The pan decoder reads the record's fixed prefix only. A P7 slot is now fixed part + block section (hundreds of KB at 4K), so
+					// copy at most the fixed size: never the whole slot (the prefix of a CRD1 / CRD2 / CRD3 / CRD4 record is at identical offsets).
 					const VpSkeleton::PublishedRead pr = VpSkeleton::ReadPublishedBytes(
 						lease, pid, seq, lease.bytes->Bytes(),
-						[&stackBuf, &overflowBuf, &ptr, &bytesN](const uint8_t* src, size_t n) {
-							if (n <= stackBuf.size())
-							{
-								std::memcpy(stackBuf.data(), src, n);
-								ptr = stackBuf.data();
-								bytesN = n;
-							}
-							else
-							{
-								overflowBuf.assign(src, src + n);
-								ptr = overflowBuf.data();
-								bytesN = overflowBuf.size();
-							}
+						[&stackBuf, &ptr, &bytesN](const uint8_t* src, size_t n) {
+							bytesN = n <= stackBuf.size() ? n : stackBuf.size();
+							std::memcpy(stackBuf.data(), src, bytesN);
+							ptr = stackBuf.data();
 						});
 					if (pr == VpSkeleton::PublishedRead::Copied
 						&& DecodeCameraPanPod(ptr, bytesN, seq, panSpeedPxPerFrame, frameWidth))

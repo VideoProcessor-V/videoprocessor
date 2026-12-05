@@ -93,6 +93,49 @@ struct RegTrace {
     float predictedDeltaMs = 0.f;
 };
 
+// Monitoring only (CF-C REGULATOR): what the regulator has done since Configure, by class. The decisions
+// themselves are unchanged.
+struct RegCounts {
+    uint64_t shed = 0;        // MoveToRender, Drop, ForcedLive
+    uint64_t restored = 0;    // MoveToLane, Restore
+    uint64_t levelDown = 0;   // BackOff, StepDownCut, StepDownMinor, ConservativeFloor
+    uint64_t levelUp = 0;     // Grow
+    uint64_t other = 0;       // SkipToNext, PinnedMin
+};
+
+inline const char* RegActionName(RegAction a)
+{
+    switch (a) {
+        case RegAction::None: return "none";
+        case RegAction::BackOff: return "back-off";
+        case RegAction::Grow: return "grow";
+        case RegAction::MoveToRender: return "moved into the render";
+        case RegAction::MoveToLane: return "moved back to the lane";
+        case RegAction::Drop: return "dropped";
+        case RegAction::Restore: return "restored";
+        case RegAction::ForcedLive: return "forced live";
+        case RegAction::ConservativeFloor: return "conservative floor";
+        case RegAction::StepDownCut: return "step-down at a cut";
+        case RegAction::StepDownMinor: return "step-down at a minor change";
+        case RegAction::SkipToNext: return "skipped to the next frame";
+        case RegAction::PinnedMin: return "pinned at minimum";
+    }
+    return "none";
+}
+
+// One reviewable ledger line per regulator action (logged as it happens by the analysis lane).
+inline std::string RegLedgerLine(const RegTrace& t)
+{
+    char b[160];
+    std::snprintf(b, sizeof(b), " level %u slack5 %.2f ms margin %.2f ms delta %.2f ms", unsigned(t.level),
+                  double(t.slackLowMs), double(t.marginMs), double(t.predictedDeltaMs));
+    std::string out = "Regulator ledger: frame " + std::to_string((unsigned long long)t.seq) + " " +
+                      RegActionName(t.action);
+    if (t.id != kNoProduct)
+        out += " product " + std::to_string(unsigned(t.id));
+    return out + b;
+}
+
 class Regulator {
 public:
     static constexpr size_t kTraceCapacity = 256;
@@ -147,6 +190,7 @@ public:
         pinned_ = false;
         lastSeq_ = 0;
         traceCount_ = 0;
+        counts_ = RegCounts();
         unfedFrames_ = 0;
     }
 
@@ -296,6 +340,49 @@ public:
         return n;
     }
 
+    // Every action since Configure, never limited by the trace ring.
+    RegCounts Counts() const { return counts_; }
+
+    // Actions recorded since Configure.
+    uint64_t TraceTotal() const { return traceCount_; }
+
+    // The actions with index >= cursor that are still in the ring, oldest first; `lost` is the number of actions
+    // after the cursor that were already overwritten. Returns the number written.
+    size_t TracesSince(uint64_t cursor, RegTrace* out, size_t max, uint64_t& lost) const
+    {
+        lost = 0;
+        if (cursor >= traceCount_)
+            return 0;
+        const uint64_t oldest = traceCount_ > kTraceCapacity ? traceCount_ - kTraceCapacity : 0;
+        uint64_t first = cursor;
+        if (first < oldest) {
+            lost = oldest - first;
+            first = oldest;
+        }
+        if (out == nullptr || max == 0)
+            return 0;
+        const uint64_t avail = traceCount_ - first;
+        const size_t n = avail < max ? size_t(avail) : max;
+        for (size_t k = 0; k < n; ++k)
+            out[k] = trace_[size_t((first + k) % kTraceCapacity)];
+        return n;
+    }
+
+    std::string SummaryLine() const
+    {
+        if (traceCount_ == 0)
+            return "Regulator: active, no actions yet";
+        const RegTrace& last = trace_[size_t((traceCount_ - 1) % kTraceCapacity)];
+        std::string out = "Regulator: " + std::to_string((unsigned long long)counts_.shed) + " shed, " +
+                          std::to_string((unsigned long long)counts_.restored) + " restored, " +
+                          std::to_string((unsigned long long)counts_.levelDown) + " level down, " +
+                          std::to_string((unsigned long long)counts_.levelUp) + " level up; last: " +
+                          RegActionName(last.action) + " ";
+        if (last.id != kNoProduct)
+            out += "product " + std::to_string(unsigned(last.id)) + " ";
+        return out + "at frame " + std::to_string((unsigned long long)last.seq);
+    }
+
 private:
     struct Item {
         RegProduct p;
@@ -341,6 +428,21 @@ private:
         t.marginMs = float(decisionMargin_);
         t.predictedDeltaMs = delta;
         ++traceCount_;
+        switch (a) {
+            case RegAction::MoveToRender:
+            case RegAction::Drop:
+            case RegAction::ForcedLive: ++counts_.shed; break;
+            case RegAction::MoveToLane:
+            case RegAction::Restore: ++counts_.restored; break;
+            case RegAction::BackOff:
+            case RegAction::StepDownCut:
+            case RegAction::StepDownMinor:
+            case RegAction::ConservativeFloor: ++counts_.levelDown; break;
+            case RegAction::Grow: ++counts_.levelUp; break;
+            case RegAction::SkipToNext:
+            case RegAction::PinnedMin: ++counts_.other; break;
+            case RegAction::None: break;
+        }
     }
 
     void SetLane(uint16_t newLane, RegAction why, bool fresh)
@@ -548,6 +650,7 @@ private:
     uint64_t lastSeq_ = 0;
     std::array<RegTrace, kTraceCapacity> trace_{};
     uint64_t traceCount_ = 0;
+    RegCounts counts_;
     uint64_t unfedFrames_ = 0;   // rendered frames since the last OnFrame (B4 S3)
 };
 

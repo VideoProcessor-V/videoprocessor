@@ -358,11 +358,13 @@ if (p.x < size.x && p.y < size.y) {
 
 	void Module::Release(pl_gpu gpu)
 	{
+		// SCO-S-3: textures of another device are forgotten, never destroyed through this one.
+		const bool stale = ownerGpu && gpu && ownerGpu != gpu;
 		for (int slot = 0; slot < kSlots; ++slot)
 		{
-			if (inverseTemp[slot] && gpu) pl_tex_destroy(gpu, &inverseTemp[slot]);
+			if (inverseTemp[slot] && gpu && !stale) pl_tex_destroy(gpu, &inverseTemp[slot]);
 			inverseTemp[slot] = nullptr;
-			if (textures[slot][0] && gpu) pl_tex_destroy(gpu, &textures[slot][0]);
+			if (textures[slot][0] && gpu && !stale) pl_tex_destroy(gpu, &textures[slot][0]);
 			textures[slot][0] = nullptr;
 		}
 		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
@@ -370,6 +372,7 @@ if (p.x < size.x && p.y < size.y) {
 			scalerPasses[plane].Release(gpu);
 			chromaTempPasses[plane].Release(gpu);
 		}
+		ownerGpu = nullptr;
 	}
 
 	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, double factorX, double factorY, pl_frame& out, int slot)
@@ -383,6 +386,16 @@ if (p.x < size.x && p.y < size.y) {
 			error = "nothing to re-base";
 			return false;
 		}
+		if (ownerGpu && ownerGpu != gpu)
+		{
+			// SCO-S-3: a skipped host Release left handles of another device; forget them, never recreate through the new gpu.
+			for (int s = 0; s < kSlots; ++s)
+			{
+				inverseTemp[s] = nullptr;
+				textures[s][0] = nullptr;
+			}
+		}
+		ownerGpu = gpu;
 		const bool oneAxis = factorX >= 1.0 || factorY >= 1.0;
 		slot = (std::max)(0, (std::min)(slot, kSlots - 1));
 		pl_frame result = source;

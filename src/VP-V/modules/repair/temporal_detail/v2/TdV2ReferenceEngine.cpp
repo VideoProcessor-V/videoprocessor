@@ -1287,6 +1287,24 @@ namespace TdV2
 				standIns->Engage(StandInKind::P10gGrainSeparator, "no upstream P10g split supplied");
 			curClean = in.receivedY;
 		}
+		// P-TD C8/C8b (owner 12-05 O2): without an upstream split curClean is receivedY (grain included). Carry, anchor and
+		// bank writes are suppressed (they would store this frame's grain as grain-free), the existing carry is invalidated
+		// (it would be used at the wrong frame distance) and the fine band stays untouched (per-frame L+M-only).
+		const bool carryWritesAllowed = splitActive;
+		const bool lmOnlyThisFrame = cfg_.realTimeLmOnly || !splitActive;
+		auto noteNoSplitCarrySkip = [&]()
+		{
+			++res.noSplitCarrySkips;
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2ReferenceEngine no upstream split: carry and bank not written");
+		};
+		if (!splitActive)
+		{
+			res.noSplitFineBandUntouched = true;
+			hasCarry_ = false;
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ReferenceEngine no upstream split: fine band untouched");
+		}
 		res.outputClean = curClean;
 
 		// Assemble available grain-free reference specifications (prevPeak, nextPeak, optional prevPeak2, recurrent carry)
@@ -1515,10 +1533,24 @@ namespace TdV2
 			// MEDIUM-1: Never overwrite carryClean_ on a 3:2 pulldown repeat!
 			if (!in.isPulldownRepeat)
 			{
-				carryClean_ = curClean;
-				hasCarry_ = true;
+				if (carryWritesAllowed)
+				{
+					carryClean_ = curClean;
+					hasCarry_ = true;
+				}
+				else
+				{
+					noteNoSplitCarrySkip();
+				}
 			}
-			if (in.isConfirmedPeak && !isFadeActive && !in.isPulldownRepeat)
+			if (in.isConfirmedPeak && !isFadeActive && !in.isPulldownRepeat && !carryWritesAllowed)
+			{
+				// No split: bank frozen, anchor age continues so it expires normally (C8).
+				noteNoSplitCarrySkip();
+				if (hasAnchor_)
+					++anchorAgeFrames_;
+			}
+			else if (in.isConfirmedPeak && !isFadeActive && !in.isPulldownRepeat)
 			{
 				anchorClean_ = curClean;
 				hasAnchor_ = true;
@@ -1596,8 +1628,15 @@ namespace TdV2
 				res.tdMaps[ci].f[TdMapsView::kBandMask] = 0.0f;
 				res.tdMaps[ci].f[TdMapsView::kLightGain] = 1.0f;
 			}
-			carryClean_ = curClean;
-			hasCarry_ = true;
+			if (carryWritesAllowed)
+			{
+				carryClean_ = curClean;
+				hasCarry_ = true;
+			}
+			else
+			{
+				noteNoSplitCarrySkip();
+			}
 			hasLastSeq_ = true;
 			lastSeq_ = in.seq;
 			return res;
@@ -2210,7 +2249,7 @@ namespace TdV2
 			const bool vetoM = (effBokehMatchDelta > 0.0)
 				? (fi.explicitFocusChange || (curOOF && !bokehAllowM))
 				: (fi.focusChange || (fi.isExplicitBokeh && !bokehAllowM));
-			const bool vetoH = vetoM || cfg_.realTimeLmOnly || (fi.isExplicitBokeh && bokehAllowM) ||
+			const bool vetoH = vetoM || lmOnlyThisFrame || (fi.isExplicitBokeh && bokehAllowM) ||
 			                   (bokehFineRule && bokehConf <= kEngineNumFloor);
 
 			int mL = 0, mM = 0, mH = 0, eL = 0, eM = 0, eH = 0;
@@ -2250,7 +2289,7 @@ namespace TdV2
 
 		auto isFocusVetoedBand = [&](size_t cellIndex, int bandIdx) -> bool
 		{
-			if (cfg_.realTimeLmOnly && bandIdx == 2)
+			if (lmOnlyThisFrame && bandIdx == 2)
 				return true;
 			const FocusCellInfo& fi = focusCells[cellIndex];
 			const bool bokehAllowL = (cfg_.bokehMode == BokehMode::LowBandCellOnly || cfg_.bokehMode == BokehMode::LowMidCellOnly);
@@ -3232,7 +3271,7 @@ namespace TdV2
 				for (int b = 0; !cellRegionNonFinite && cellStepScaleVal > 0.0 && b < 3; ++b)
 				{
 					// Pass 4 (Workstream 4 / Owner Option 4): RealTime L+M-only tier leaves H-band untouched.
-					if (cfg_.realTimeLmOnly && b == 2)
+					if (lmOnlyThisFrame && b == 2)
 						continue;
 					const CellBandMoments& cm = cellMoments[b][cIdx];
 					if (cm.sampleCount == 0)
@@ -3371,9 +3410,9 @@ namespace TdV2
 						}
 						else if (!refs[k].isExactCopy && cfg_.enableA2eEmpiricalPrior &&
 						         !in.transformIdentified8x8 && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
-						         ((cfg_.realTimeLmOnly && b == 1) || (b == 2 && cm.hasIndependentPartner[k])))
+						         ((lmOnlyThisFrame && b == 1) || (b == 2 && cm.hasIndependentPartner[k])))
 						{
-							if (cfg_.realTimeLmOnly && b == 1)
+							if (lmOnlyThisFrame && b == 1)
 							{
 								const double deltaE = EstimateEnergyDeficitC(cellRefMidE[k][cIdx], cellCurMidE[cIdx], effRetainedGrainVar2b, bandTransfer[1], psdScale);
 								if (deltaE > rawA2)
@@ -3588,7 +3627,7 @@ namespace TdV2
 				// Skipped when realTimeLmOnly == true because W_H == 0 preserves 100% of fine-band grain algebraically.
 				const bool minorSplitLeak = splitActive && (cellOwnGrainVar > cellRetainedGrainVar);
 				const bool rawUnsplitGrain = !splitActive;
-				if (!cfg_.realTimeLmOnly && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
+				if (!lmOnlyThisFrame && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
 				    cellRetainedGrainVar > kEngineNumFloor && (minorSplitLeak || rawUnsplitGrain))
 				{
 					double alphaLeak = 1.0;
@@ -3856,7 +3895,7 @@ namespace TdV2
 				double sumBandVar = 0.0;
 				for (int b = 0; b < 3; ++b)
 				{
-					if (cfg_.realTimeLmOnly && b == 2)
+					if (lmOnlyThisFrame && b == 2)
 						continue;
 					const TdV2Plane& curBandPlane = bandPlaneOf(curBands, b);
 					const double curV = curBandPlane.at(x, y);
@@ -4136,7 +4175,7 @@ namespace TdV2
 		// - Face-masked cells stay bit-exact untouched (`candOut == in.receivedY`, `delta == 0`).
 		// Adds missing fine variance strictly to `candOut` ONLY — NEVER touching `candClean` / `carryClean_`
 		// so own grain NEVER enters frame t+1's recurrent carry as foreign grain (BLOCKER-2)!
-		if (!cfg_.realTimeLmOnly)
+		if (!lmOnlyThisFrame)
 		{
 		const ThreeBandPlanes inFullBands = DecomposeActiveBands(in.receivedY, active, nullptr);
 		const ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr);
@@ -4145,6 +4184,7 @@ namespace TdV2
 			: ThreeBandPlanes{};
 
 		std::vector<double> cellAddBackFrac(numCells, 0.0);
+		std::vector<uint8_t> guardNonFiniteSource(numCells, 0u); // P-TD C7: cells whose f came from non-finite statistics
 		for (int cy = 0; cy < res.cellsH; ++cy)
 		{
 			const int y0 = (std::max)(active.y0, cy * cellPx);
@@ -4165,6 +4205,7 @@ namespace TdV2
 				double ownGrainEnergy = 0.0;
 				double ownGrainFineE = 0.0;
 				double inFineE = 0.0, outFineE = 0.0;
+				double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 				double inCovOwn = 0.0, outCovOwn = 0.0;
 				double covGd = 0.0, varD = 0.0;
 				size_t cnt = 0;
@@ -4188,6 +4229,7 @@ namespace TdV2
 						}
 						inFineE += inf * inf;
 						outFineE += outf * outf;
+						inOutFineE += inf * outf;
 						++cnt;
 					}
 				}
@@ -4246,11 +4288,16 @@ namespace TdV2
 						effOutFineE = covImpliedOutE;
 				}
 
-				const auto gDec = TdGuardPort::Evaluate(targetGrainFineE, effOutFineE, standIns);
+				// P-TD C6: quadrature add-back law on the operand moments (Vi, Vo, C) with the guard target and measured energy.
+				const auto gDec = TdGuardPort::EvaluateQuadrature(
+					inFineE * invC, outFineE * invC, inOutFineE * invC, targetGrainFineE, effOutFineE, standIns);
+				if (gDec.unreachable)
+					++res.guardUnreachableCells;
 				if (gDec.violated && gDec.addBackFraction > 0.0)
 				{
 					++res.guardViolationCells;
 					cellAddBackFrac[cIdx] = gDec.addBackFraction;
+					guardNonFiniteSource[cIdx] = gDec.nonFinite ? 1u : 0u;
 					if (!cfg_.enableSmoothLayer4Guard)
 					{
 						for (int y = y0; y < y1; ++y)
@@ -4271,6 +4318,7 @@ namespace TdV2
 		// while keeping Pass-1 face-masked cells strictly untouched and candClean 100% grain-free).
 		if (cfg_.enableSmoothLayer4Guard && res.guardViolationCells > 0)
 		{
+			const std::vector<double> cellAddBackDil = DilateCellFractions3x3(cellAddBackFrac, guardNonFiniteSource, res.cellsW, res.cellsH);
 			for (int y = active.y0; y < active.y1; ++y)
 			{
 				const int cy = (std::min)(res.cellsH - 1, y / cellPx);
@@ -4281,14 +4329,14 @@ namespace TdV2
 					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
 						continue;
 					const double frac = SpatialBilinearWeight(
-						cellAddBackFrac.data(), res.cellsW, res.cellsH,
+						cellAddBackDil.data(), res.cellsW, res.cellsH,
 						static_cast<double>(x), static_cast<double>(y), cellPx);
 					if (frac > 0.0)
 						candOut.at(x, y) += frac * (inFullBands.H.at(x, y) - outFullBands.H.at(x, y));
 				}
 			}
 		}
-		} // end if (!cfg_.realTimeLmOnly)
+		} // end if (!lmOnlyThisFrame)
 
 		// Tally harmonized unique-cell non-finite counter.
 		for (size_t ci = 0; ci < numCells; ++ci)
@@ -4296,7 +4344,11 @@ namespace TdV2
 
 		// Update legacy recurrent carry-forward buffer strictly with the grain-free estimate `candClean`.
 		// M1 (s3.5): Do NOT overwrite carryClean_ on 3:2 pulldown repeat frames!
-		if (!in.isPulldownRepeat)
+		if (!in.isPulldownRepeat && !carryWritesAllowed)
+		{
+			noteNoSplitCarrySkip();
+		}
+		else if (!in.isPulldownRepeat)
 		{
 			if (effFadeKeep < 1.0)
 			{
@@ -4322,6 +4374,13 @@ namespace TdV2
 				// s3.5 Fade: freeze bank updates (never write mid-fade frames into the golden bank!).
 				res.fadeFrozenBank = true;
 				++fadeFreezeCount_;
+			}
+			else if (!in.isPulldownRepeat && !carryWritesAllowed)
+			{
+				// C8: no upstream split -> bank frozen (like the fade freeze); anchor age continues so it expires normally.
+				noteNoSplitCarrySkip();
+				if (hasAnchor_)
+					++anchorAgeFrames_;
 			}
 			else if (!in.isPulldownRepeat)
 			{

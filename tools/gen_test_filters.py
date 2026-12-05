@@ -23,6 +23,10 @@ Usage: python tools/gen_test_filters.py [--cpu] [--gpu [--categories A,B]] [--gp
              vstest /Tests:, or one per line with --per-line) for the selected lane (--cpu, --gpu, --gpuwarp),
              strictly dropping all excluded categories (GpuHardware/GpuOnScreen/dedicated jobs) by both attribute
              and manifest (B11 M5)
+  --expected-red  print the expected-red lane selection (UpstreamPrExpectedRed: tests asserting an unmerged upstream
+             fix; they fail by design): comma-separated Class::Method, or one per line with --per-line. Used by
+             tools/run_expected_red.ps1 and tools/expected_red_verdict.py
+  --list-parked  print the Class/method names of the ParkedCode tests (code not in the shipping build), one per line
   --compare  compare the CPU filter's clauses with a canonical filter (set comparison)
 """
 import argparse
@@ -317,6 +321,8 @@ def explicit_tests_list(manifest, mode='cpu', cats=None):
                 keep = not excluded_from_cpu
             elif mode == 'gpuwarp':
                 keep = ('GpuWarp' in effective) and not excluded_from_cpu
+            elif mode == 'expected_red':
+                keep = any(c in lib.EXPECTED_RED for c in effective)
             elif mode == 'gpu':
                 keep = any(c in target_cats for c in effective) and not _shadowed_out_of_gpu_cats(entries, t, target_cats)
             else:
@@ -341,6 +347,19 @@ def explicit_tests_list(manifest, mode='cpu', cats=None):
     return selected
 
 
+def parked_names(manifest):
+    """Names of the ParkedCode tests: manifest entry values (class, prefix or method) plus Category-attributed methods."""
+    names = [e['value'] for e in manifest['entries'] if e['category'] == 'ParkedCode']
+    for path in _native_test_sources(lib.repo_root()):
+        for t in lib.scan_file(path):
+            cats = t.get('categories') or ([t['category']] if t['category'] else [])
+            if 'ParkedCode' in cats:
+                token = f"{t['cls']}::{t['method']}" if t['cls'] else t['method']
+                if token not in names:
+                    names.append(token)
+    return sorted(names)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--cpu', action='store_true')
@@ -354,6 +373,8 @@ def main():
     ap.add_argument('--names-only', action='store_true')
     ap.add_argument('--emit-tests-list', action='store_true')
     ap.add_argument('--per-line', action='store_true')
+    ap.add_argument('--expected-red', action='store_true')
+    ap.add_argument('--list-parked', action='store_true')
     a = ap.parse_args()
     if a.categories and not a.gpu:
         ap.error('--categories needs --gpu')
@@ -365,6 +386,16 @@ def main():
         print(';'.join(f'{k}={v}' for k, v in lib.JOB_ENV[a.job_env].items()))
         return 0
     manifest = lib.load_manifest()
+    if a.list_parked:
+        print('\n'.join(parked_names(manifest)))
+        return 0
+    if a.expected_red:
+        names = explicit_tests_list(manifest, mode='expected_red')
+        if not names:
+            print('gen_test_filters: error: --expected-red matched no tests', file=sys.stderr)
+            return 2
+        print('\n'.join(names) if a.per_line else ','.join(names))
+        return 0
     if a.names is not None:
         allow_cats = []
         if a.allow_categories:

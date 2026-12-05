@@ -360,8 +360,10 @@ namespace MotionAhead
 			bool p1Submitted = false;
 			uint64_t p1BypassSeq = 0;
 			unsigned long long p1BypassPasses = 0;
+			size_t aheadPosition = 0;   // MOA-6: this frame's place among the frames taken (oldest first), for its own deadline
 			for (Queued& ahead : view.frames)
 			{
+				const size_t takenAfter = view.frames.size() - ++aheadPosition;   // frames taken behind this one
 				const auto& aheadState = *ahead.state;
 				const auto producer = std::atomic_load(&impl.vectorEngine.motionProducer);   // hardening: one copy per frame
 				if (!framesAhead || !aheadState.displayMode || !producer) continue;
@@ -429,7 +431,9 @@ namespace MotionAhead
 					}
 				}
 				detail::ResetP1DeferStreak(impl.vectorEngine);
-				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore);
+				// The taken frames are the queue's back: this one is shown (queued - taken behind it) periods from now.
+				const size_t framesAheadOfThis = queuedAhead > takenAfter ? queuedAhead - takenAfter : 1;
+				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore, static_cast<int>(framesAheadOfThis));
 				p1Submitted = true;
 				impl.vectorEngine.motionAheadPrevKnown = true;
 				impl.vectorEngine.motionAheadPrevGeneration = generation;

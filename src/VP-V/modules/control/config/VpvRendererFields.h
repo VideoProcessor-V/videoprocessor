@@ -232,8 +232,6 @@ namespace VpvRenderer
 		double intentMotionMin = 0.5;
 		double intentMotionMinShotSeconds = 2.0;
 		double intentEaseSeconds = 1.5;   // intent_ease_s: the fade model (0 = instant at the cut)
-		bool ambientAdapt = false;
-		double ambientAdaptStrength = 1.0;
 		double ambientScreenReflect = 0.01;
 		double ambientMaxBlackNits = 1.0;
 		double ambientLuxDark = 8.0;    // CF-1 FIX1 SHOULD 3: [ambient] lux_dark (Ambient::Read), the appearance room anchors
@@ -250,7 +248,6 @@ namespace VpvRenderer
 		double appearanceScreenWhiteNits = 48.0;          // the placeholder until measured
 		bool appearanceScreenWhiteMeasured = false;
 		bool appearanceHonourL11 = true;
-		bool ambientAdaptReplaced = false;                // CAM-4: ambient_adapt was on and appearance (the one owner) switched it off (PostLoad)
 		bool saturationReplaced = false;                  // FIX1 MUST 6: saturation was set and appearance (the one owner) switched it off (PostLoad)
 		int saturationConfigured = 0;                     // FIX1 MUST 6: the user's saturation while it is replaced (for the Fallbacks line)
 		// Film grain (owner 2026-10-17: never averaged or interpolated away; each switch's
