@@ -1003,6 +1003,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.NoteLiveHooks(h.frameHooks, submittedNls);   // fix soak-shader: the chain's real order, for the motion warm-up's key
     if (&frameParams != &h.renderParams)
         frameParams = h.renderParams;
+    h.shaderCompile.Mark(h.cache, "frame hook collection");   // L2 stage A mark: what the host compiled before the render call
     h.passTimerHook.Install(frameParams);
     // R2-FIX-DVFID H1: dv_l1_authority removes peak detection while L1 drives the curve;
     // dv_l5_bounds seeds its crop from L5 at cold start.

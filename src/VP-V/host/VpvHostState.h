@@ -863,7 +863,7 @@ struct VpvHostAccess::ImplState
 		calibrationHost.Stage()
 	};
 	OutputSegments::OutputFinishSegment outputFinish{ outputEncodingRepair, occlusionMaskHook };
-	PassTimerHook::Hook passTimerHook;
+	PassTimerHook::Hook passTimerHook{ &shaderCompile };   // L2 stage A: also names the pass behind a render-thread shader compile
 	GpuSpanTimers entranceSpans;
 	FeatureTextureIdle::Releaser extendedRangeIdle;
 	// P6-IDLE: the repair stack's textures, released after the feature has been off/idle (efficiencyFixes).

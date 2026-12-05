@@ -2299,7 +2299,13 @@ void VpvHostAccess::OnFrameDequeued(
 	// the Original pathway; the blob stays published until the first VP-V frame after a return).
 	if (!s->pipelineSlots.OriginalPathway())
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
-	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
+	// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
+	const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache);
+	if (gapCompile.logLine)
+		DebugLog::Log("%s", ShaderCompileCounter::FormatEventLine(gapCompile, sourceSequence, true).c_str());
+	if (gapCompile.summaryLine)
+		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+			static_cast<unsigned long long>(s->shaderCompile.Snapshot().renderCompiles));
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
 		s,
@@ -3523,6 +3529,8 @@ void VpvHostAccess::OnEntrance(
 	Vpv::RenderParameters::ApplyDisplayBitDepthOverride(
 		s.activeSettings.displayBitDepth, target.repr);
 
+	// L2 stage A mark: everything since the dequeue (scene analysis, the raw / DV upload, the settings) is charged here.
+	s.shaderCompile.Mark(s.cache, "before entrance (dequeue, upload, scene analysis)");
 	s.entranceStartQpc = PerformanceCounterNow();
 	s.currentFrameCounter = videoFrame.GetCounter();
 	s.passTimerHook.BeginFrame();
@@ -3584,6 +3592,7 @@ void VpvHostAccess::OnEntrance(
 		captureRateHz,
 		nominalSourceRateHz,
 		state);
+	s.shaderCompile.Mark(s.cache, "entrance planner (analysis lane, source analysis, entrance params)");   // L2 stage A mark
 }
 
 bool VpvHostAccess::IsOriginalPathway(const void* h) noexcept
@@ -3624,9 +3633,8 @@ void VpvHostAccess::AfterRender(
 	// Fix soak-shader: the frame window closes. Growth of the shared pl_cache inside it is a shader compile on this thread
 	// (the worker's own jobs are told apart by their bracket); logged with the source sequence, the first kMaxLogged only.
 	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
-	if (compiled.logLine)
-		DebugLog::Log("Shader compile while playing: +%d objects at source seq %llu (stage: unknown)", compiled.added,
-			static_cast<unsigned long long>(sourceSequence));
+	if (compiled.logLine)   // L2 stage A: the owners of the growth (render_image passes, marked stages, the unmarked rest)
+		DebugLog::Log("%s", ShaderCompileCounter::FormatEventLine(compiled, sourceSequence, false).c_str());
 	if (compiled.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
