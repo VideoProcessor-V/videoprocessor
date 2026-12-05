@@ -55,6 +55,7 @@
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakPreflight.h>
 #include <VP-V/tests/support/DolbyVisionTunnelSender.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
@@ -81,6 +82,7 @@
 
 namespace SoakCommon
 {
+	using SoakPreflight::RequireWritableTesthostScreenshots;
 	using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 	inline std::mutex& LogMutex()

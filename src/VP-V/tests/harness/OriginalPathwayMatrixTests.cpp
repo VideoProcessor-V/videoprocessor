@@ -64,14 +64,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -248,7 +251,6 @@ namespace
 	// All harness env vars saved and restored by MatrixEnvScope (includes caller-owned
 	// VP_TEST_ADAPTER / VP_TEST_ENTRANCE_ONCE so every test method restores caller state).
 	const wchar_t* const kMatrixSavedEnvVars[] = {
-		L"VP_TEST_SCREENSHOT_DIR",
 		L"VP_TEST_ADAPTER",
 		L"VP_TEST_ENTRANCE_ONCE",
 		L"VP_TEST_SHADER_DIR",
@@ -259,7 +261,6 @@ namespace
 	// Strictly test-owned env vars cleared by TEST_METHOD_CLEANUP (never wipes caller-owned
 	// VP_TEST_ADAPTER or VP_TEST_ENTRANCE_ONCE between test methods).
 	const wchar_t* const kMatrixTestOwnedEnvVars[] = {
-		L"VP_TEST_SCREENSHOT_DIR",
 		L"VP_TEST_SHADER_DIR",
 		L"VP_TEST_SHADER_CACHE_DIR",
 		L"VP_TEST_HARNESS_BETA"
@@ -329,41 +330,6 @@ namespace
 		}
 		RemoveDirectoryW(folder.c_str());
 	}
-
-	struct ScratchCaptureFolder
-	{
-		explicit ScratchCaptureFolder(const wchar_t* name)
-		{
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			path = std::wstring(tempPath) + name;
-			CreateDirectoryW(path.c_str(), nullptr);
-			Clear();
-			SetBothEnvW(L"VP_TEST_SCREENSHOT_DIR", &path);
-		}
-		ScratchCaptureFolder(const ScratchCaptureFolder&) = delete;
-		ScratchCaptureFolder& operator=(const ScratchCaptureFolder&) = delete;
-		~ScratchCaptureFolder()
-		{
-			SetBothEnvW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
-			Clear();
-			RemoveDirectoryW(path.c_str());
-		}
-		void Clear() const
-		{
-			WIN32_FIND_DATAW data{};
-			const HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
-			if (find == INVALID_HANDLE_VALUE)
-				return;
-			do
-			{
-				if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-					DeleteFileW((path + L"\\" + data.cFileName).c_str());
-			} while (FindNextFileW(find, &data));
-			FindClose(find);
-		}
-		std::wstring path;
-	};
 
 	// Negative Control B (Blueprint Section 12.1): Test-only RAII perturbation guard (zero Bill-file edits).
 	// Stages an explicit 1-LSB (1/1023) R-channel perturbation mpv GLSL hook in
@@ -1702,6 +1668,245 @@ namespace
 		}};
 		return kCases;
 	}
+
+	// ---- P-BILL identity matrix: the "Bill" DLL must really be Bill's ---------------------------------------------
+	// Every check here is a hard failure, never a skip: a VP-V DLL passed as VP_TEST_BILL_RENDERER_DLL would make the
+	// whole identity proof compare VP-V with itself. Two independent proofs:
+	//   (1) its PE export table has none of VP-V's extension exports (it does have Bill's factory, so the parse is real);
+	//   (2) its factory's Bill identity line (A3 keeps Bill's exact string) names a commit whose hash starts with
+	//       VP_TEST_BILL_RENDERER_COMMIT (set by tools/run_original_pathway_matrix.ps1) and dirty=0.
+	const char* const kVpvOnlyExports[] = {
+		"VideoProcessorLibplaceboVpvAbi",
+		"VideoProcessorLibplaceboVpvAttach",
+		"VideoProcessorLibplaceboGetBuildId",
+		"VideoProcessorLibplaceboVpvQueryExtension",
+	};
+
+	// Export names from the DLL file itself (no load, no DllMain). False when the file is not a readable PE32+ image.
+	bool ReadPeExportNames(const std::string& path, std::vector<std::string>& names, std::string& error)
+	{
+		std::ifstream in(path, std::ios::binary);
+		const std::vector<unsigned char> image((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		auto read32 = [&](size_t at, uint32_t& v) {
+			if (at + 4 > image.size())
+				return false;
+			std::memcpy(&v, image.data() + at, 4);
+			return true;
+		};
+		auto read16 = [&](size_t at, uint16_t& v) {
+			if (at + 2 > image.size())
+				return false;
+			std::memcpy(&v, image.data() + at, 2);
+			return true;
+		};
+		uint16_t mz = 0;
+		uint32_t peAt = 0;
+		uint32_t signature = 0;
+		if (!read16(0, mz) || mz != 0x5A4D || !read32(0x3C, peAt) || !read32(peAt, signature) || signature != 0x00004550)
+		{
+			error = "not a PE image: " + path;
+			return false;
+		}
+		const size_t fileHeader = peAt + 4;
+		uint16_t sectionCount = 0;
+		uint16_t optionalSize = 0;
+		uint16_t magic = 0;
+		if (!read16(fileHeader + 2, sectionCount) || !read16(fileHeader + 16, optionalSize) || !read16(fileHeader + 20, magic) ||
+			magic != 0x20B)
+		{
+			error = "not a PE32+ (x64) image: " + path;
+			return false;
+		}
+		const size_t optional = fileHeader + 20;
+		uint32_t exportRva = 0;
+		if (!read32(optional + 112, exportRva) || exportRva == 0)
+		{
+			error = "no export directory: " + path;
+			return false;
+		}
+		const size_t sections = optional + optionalSize;
+		auto toOffset = [&](uint32_t rva, size_t& offset) {
+			for (uint16_t s = 0; s < sectionCount; ++s)
+			{
+				const size_t header = sections + static_cast<size_t>(s) * 40;
+				uint32_t virtualSize = 0;
+				uint32_t virtualAddress = 0;
+				uint32_t rawSize = 0;
+				uint32_t rawAt = 0;
+				if (!read32(header + 8, virtualSize) || !read32(header + 12, virtualAddress) ||
+					!read32(header + 16, rawSize) || !read32(header + 20, rawAt))
+					return false;
+				const uint32_t span = virtualSize > rawSize ? virtualSize : rawSize;
+				if (rva >= virtualAddress && rva < virtualAddress + span)
+				{
+					offset = static_cast<size_t>(rva - virtualAddress) + rawAt;
+					return offset < image.size();
+				}
+			}
+			return false;
+		};
+		size_t exportAt = 0;
+		uint32_t nameCount = 0;
+		uint32_t namesRva = 0;
+		size_t namesAt = 0;
+		if (!toOffset(exportRva, exportAt) || !read32(exportAt + 24, nameCount) || !read32(exportAt + 32, namesRva) ||
+			!toOffset(namesRva, namesAt))
+		{
+			error = "unreadable export directory: " + path;
+			return false;
+		}
+		for (uint32_t i = 0; i < nameCount; ++i)
+		{
+			uint32_t nameRva = 0;
+			size_t nameAt = 0;
+			if (!read32(namesAt + static_cast<size_t>(i) * 4, nameRva) || !toOffset(nameRva, nameAt))
+			{
+				error = "unreadable export name: " + path;
+				return false;
+			}
+			std::string name;
+			while (nameAt < image.size() && image[nameAt] != 0)
+				name.push_back(static_cast<char>(image[nameAt++]));
+			names.push_back(name);
+		}
+		return true;
+	}
+
+	bool IsHex(const std::string& text)
+	{
+		return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+	}
+
+	std::string LowerOf(std::string text)
+	{
+		std::transform(text.begin(), text.end(), text.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+		return text;
+	}
+
+	struct BillIdentityLine
+	{
+		bool found = false;
+		std::string hash;
+		std::string dirty;
+		std::string line;
+	};
+
+	// Bill's factory line: "VP build identity: module=renderer commit=<url ending in the hash> branch=.. dirty=N build=..".
+	BillIdentityLine ParseBillIdentity(const std::vector<std::string>& log)
+	{
+		static const std::regex identity(R"(^VP build identity: module=renderer commit=(\S+) branch=\S+ dirty=([01]) build=\S+$)");
+		BillIdentityLine result;
+		for (const std::string& raw : log)
+		{
+			std::string line = raw;
+			while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+				line.pop_back();
+			std::smatch m;
+			if (!std::regex_match(line, m, identity))
+				continue;
+			const std::string url = m[1].str();
+			const size_t slash = url.find_last_of('/');
+			result.found = true;
+			result.hash = LowerOf(slash == std::string::npos ? url : url.substr(slash + 1));
+			result.dirty = m[2].str();
+			result.line = line;
+			return result;
+		}
+		return result;
+	}
+
+	// The commit the runner pins (tools/run_original_pathway_matrix.ps1 -BillCommit, default base_ref). Hard failure
+	// when unset or not a usable hash prefix (at least 7 hex digits).
+	std::string RequiredBillCommit(const char* testName)
+	{
+		const std::string commit = LowerOf(MatrixEnvText("VP_TEST_BILL_RENDERER_COMMIT"));
+		Assert::IsTrue(commit.size() >= 7 && IsHex(commit), WideOf(std::string(testName) +
+			": VP_TEST_BILL_RENDERER_COMMIT must name Bill's commit (>= 7 hex digits); got '" + commit +
+			"'. Run through tools/run_original_pathway_matrix.ps1.").c_str());
+		return commit;
+	}
+
+	// Fails the test unless billDll is Bill's renderer at the pinned commit. Returns the identity hash for the per-run
+	// checks. Runs before any GPU work.
+	std::string RequireBillRendererIdentity(const char* testName, const std::string& billDll)
+	{
+		const std::string commit = RequiredBillCommit(testName);
+		std::vector<std::string> exports;
+		std::string error;
+		Assert::IsTrue(ReadPeExportNames(billDll, exports, error), WideOf(std::string(testName) + ": " + error).c_str());
+		Assert::IsTrue(std::find(exports.begin(), exports.end(), "VideoProcessorLibplaceboCreateRenderer") != exports.end(),
+			WideOf(std::string(testName) + ": the Bill DLL exports no renderer factory: " + billDll).c_str());
+		for (const char* vpvExport : kVpvOnlyExports)
+			Assert::IsTrue(std::find(exports.begin(), exports.end(), vpvExport) == exports.end(), WideOf(std::string(testName) +
+				": VP_TEST_BILL_RENDERER_DLL exports VP-V's " + vpvExport + ", so it is not Bill's renderer: " + billDll).c_str());
+
+		// The factory's identity line, from an isolated temp copy (a null callback: Bill logs identity, then refuses).
+		wchar_t tempDir[MAX_PATH] = {};
+		Assert::IsTrue(GetTempPathW(MAX_PATH, tempDir) != 0, L"GetTempPathW failed for the Bill identity probe");
+		const std::wstring wideDll = WideOf(billDll);
+		const std::wstring pluginDir = wideDll.substr(0, wideDll.find_last_of(L"\\/"));
+		const std::wstring probePath = std::wstring(tempDir) + L"vp-matrix-bill-identity-" +
+			std::to_wstring(GetCurrentProcessId()) + L".dll";
+		Assert::IsTrue(CopyFileW(wideDll.c_str(), probePath.c_str(), FALSE) != FALSE, L"CopyFileW failed for the Bill identity probe");
+		struct ProbeGuard
+		{
+			HMODULE dll = nullptr;
+			DLL_DIRECTORY_COOKIE cookie = nullptr;
+			std::wstring path;
+			~ProbeGuard()
+			{
+				if (dll) FreeLibrary(dll);
+				if (cookie) RemoveDllDirectory(cookie);
+				DeleteFileW(path.c_str());
+			}
+		} guard;
+		guard.path = probePath;
+		guard.cookie = AddDllDirectory(pluginDir.c_str());
+		guard.dll = LoadLibraryExW(probePath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+		Assert::IsNotNull(guard.dll, WideOf(std::string(testName) + ": cannot load the Bill DLL copy for the identity probe").c_str());
+		using CreateFn = IVideoRenderer* (__cdecl*)(
+			IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
+			VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
+		const auto create = reinterpret_cast<CreateFn>(GetProcAddress(guard.dll, "VideoProcessorLibplaceboCreateRenderer"));
+		Assert::IsTrue(create != nullptr, L"the Bill DLL copy exports the factory");
+		{
+			std::lock_guard<std::mutex> lock(g_matrixLogMutex);
+			g_matrixLog.clear();
+		}
+		Assert::IsNull(create(nullptr, 0, nullptr, nullptr, false, 0, VideoConversionOverride::VIDEOCONVERSION_NONE, "", &MatrixCaptureLog),
+			L"Bill's factory refuses a null callback");
+		std::vector<std::string> log;
+		{
+			std::lock_guard<std::mutex> lock(g_matrixLogMutex);
+			log = g_matrixLog;
+			g_matrixLog.clear();
+		}
+		const BillIdentityLine identity = ParseBillIdentity(log);
+		Assert::IsTrue(identity.found, WideOf(std::string(testName) +
+			": the Bill DLL logged no 'VP build identity: module=renderer commit=...' line in Bill's format").c_str());
+		Assert::IsTrue(identity.hash.size() >= commit.size() && IsHex(identity.hash) && identity.hash.compare(0, commit.size(), commit) == 0,
+			WideOf(std::string(testName) + ": the Bill DLL was built from " + identity.hash + ", not VP_TEST_BILL_RENDERER_COMMIT " +
+				commit + " (" + identity.line + ")").c_str());
+		Assert::AreEqual(std::string("0"), identity.dirty, WideOf(std::string(testName) +
+			": the Bill DLL was built from a dirty tree (" + identity.line + ")").c_str());
+		Logger::WriteMessage(("   Bill renderer identity: " + identity.line + "\n").c_str());
+		return identity.hash;
+	}
+
+	// Each Bill run must log the same identity (the DLL compared is the DLL proven above).
+	void CheckBillRunIdentity(const MatrixRunResult& billRes, const std::string& hash, const std::string& label, std::string& failures)
+	{
+		const BillIdentityLine identity = ParseBillIdentity(billRes.log);
+		if (!identity.found || identity.hash != hash || identity.dirty != "0")
+			failures += label + ": the Bill run did not log Bill's identity " + hash + " dirty=0; ";
+	}
+
+	// The runner's per-test evidence line (tools/run_original_pathway_matrix.ps1 requires one per requested test, N > 0).
+	void WriteMatrixResult(const char* testName, size_t identityCases, size_t identical)
+	{
+		Logger::WriteMessage((std::string("MATRIX-RESULT ") + testName + " identity_cases=" + std::to_string(identityCases) +
+			" identical=" + std::to_string(identical) + "\n").c_str());
+	}
 }
 
 namespace Tests
@@ -1737,6 +1942,9 @@ namespace Tests
 				VP_LIBPLACEBO_PLUGIN_API_VERSION,
 				billDll))
 				return;
+			const std::string billHash = RequireBillRendererIdentity("OriginalPathwayFullMatrixIdentityVsBill", billDll);
+			size_t identityCases = 0;
+			size_t identical = 0;
 
 			// Fail-closed policy: zero allowed mismatches (never add an entry without an Owner divergence ID).
 			struct AllowedMismatch { const char* testCase; const char* divergenceId; const char* reason; };
@@ -1748,7 +1956,6 @@ namespace Tests
 				return false;
 			};
 
-			const ScratchCaptureFolder shots(L"vp-original-matrix-vs-bill");
 			const std::string origAdapterEnv = MatrixEnvText("VP_TEST_ADAPTER");
 			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
 			// DIV-ORIG-01: Bill's renderer has no VP_TEST_ADAPTER selector, so clear VP_TEST_ADAPTER
@@ -1793,6 +2000,7 @@ namespace Tests
 				billOpt.rendererDll = billDll;
 				billOpt.extraConfig = billConfig;
 				const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt, dvFrame);
+				CheckBillRunIdentity(billRes, billHash, c.name, failures);
 
 				// 2) Our renderer DLL on Original pathway (`pipeline_original_pathway: on`)
 				SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
@@ -1855,11 +2063,17 @@ namespace Tests
 						failures += std::string(c.name) + ": degenerate uniform capture (std ours=" +
 							std::to_string(oursRes.stdDev) + ", bill=" + std::to_string(billRes.stdDev) + "); ";
 					const std::string vsBill = std::string(c.name) + " vs bill";
+					++identityCases;
+					if (oursRes.captureHash == billRes.captureHash)
+						++identical;
 					if (oursRes.captureHash != billRes.captureHash && !isAllowedMismatch(vsBill))
 						failures += vsBill + ": Original pathway output differs (" +
 							oursRes.captureHash + " vs " + billRes.captureHash + "); ";
 				}
 			}
+			WriteMatrixResult("OriginalPathwayFullMatrixIdentityVsBill", identityCases, identical);
+			if (identityCases == 0)
+				failures += "no Original-vs-Bill case was compared; ";
 
 			// ---- Mandatory Negative Control A: Cross-Domain VP-V Active Control (SDR, HDR10, DV) ----
 			// Proves on the exact same 3-domain stimuli that active VP-V processing visibly diverges
@@ -2037,8 +2251,10 @@ namespace Tests
 				VP_LIBPLACEBO_PLUGIN_API_VERSION,
 				billDll))
 				return;
+			const std::string billHash = RequireBillRendererIdentity("OriginalPathwayExtendedBillIdentity", billDll);
+			size_t identityCases = 0;
+			size_t identical = 0;
 
-			const ScratchCaptureFolder shots(L"vp-original-extended-vs-bill");
 			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
 			SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 
@@ -2067,6 +2283,7 @@ namespace Tests
 				billOpt.rendererDll = billDll;
 				billOpt.extraConfig = pureBillConfig;
 				const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt);
+				CheckBillRunIdentity(billRes, billHash, label, failures);
 
 				SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
 				SetBothEnvA("VP_TEST_ADAPTER", nullptr);
@@ -2103,6 +2320,9 @@ namespace Tests
 				{
 					if (unattachedRes.stdDev <= kMinTenBitContrastStdDev || billRes.stdDev <= kMinTenBitContrastStdDev)
 						failures += label + ": degenerate uniform capture; ";
+					++identityCases;
+					if (unattachedRes.captureHash == billRes.captureHash)
+						++identical;
 					if (unattachedRes.captureHash != billRes.captureHash)
 						failures += label + ": unattached direct-DLL output differs from Bill (" +
 							unattachedRes.captureHash + " vs " + billRes.captureHash + "); ";
@@ -2184,6 +2404,7 @@ namespace Tests
 				billOpt.extraConfig = upscaleBillConfig;
 				billOpt.shaderProfiles = { "nls.standard" };
 				const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt);
+				CheckBillRunIdentity(billRes, billHash, label, failures);
 
 				SetBothEnvA("VP_TEST_SHADER_DIR", nullptr);
 				SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
@@ -2226,6 +2447,9 @@ namespace Tests
 				{
 					if (oursRes.stdDev <= kMinTenBitContrastStdDev || billRes.stdDev <= kMinTenBitContrastStdDev)
 						failures += label + ": degenerate uniform capture; ";
+					++identityCases;
+					if (oursRes.captureHash == billRes.captureHash)
+						++identical;
 					if (oursRes.captureHash != billRes.captureHash)
 						failures += label + ": upscale+NLS Original output differs from Bill (" +
 							oursRes.captureHash + " vs " + billRes.captureHash + "); ";
@@ -2305,6 +2529,7 @@ namespace Tests
 				billOpt.rendererDll = billDll;
 				billOpt.extraConfig = pureBillConfig;
 				const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt, &corruptedDvBgra);
+				CheckBillRunIdentity(billRes, billHash, label, failures);
 
 				SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
 				SetBothEnvA("VP_TEST_ADAPTER", nullptr);
@@ -2346,6 +2571,9 @@ namespace Tests
 				{
 					if (oursRes.stdDev <= kMinTenBitContrastStdDev || billRes.stdDev <= kMinTenBitContrastStdDev)
 						failures += label + ": degenerate uniform capture (fallback should render RGB8 pixels, not black); ";
+					++identityCases;
+					if (oursRes.captureHash == billRes.captureHash)
+						++identical;
 					if (oursRes.captureHash != billRes.captureHash)
 						failures += label + ": DV SDR-fallback Original output differs from Bill (" +
 							oursRes.captureHash + " vs " + billRes.captureHash + "); ";
@@ -2369,6 +2597,9 @@ namespace Tests
 					failures += label + " [NegControl valid DV]: locked DV hash unexpectedly matched SDR-fallback hash; ";
 			}
 
+			WriteMatrixResult("OriginalPathwayExtendedBillIdentity", identityCases, identical);
+			if (identityCases == 0)
+				failures += "no Original-vs-Bill case was compared; ";
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
 		}
 
@@ -2393,7 +2624,6 @@ namespace Tests
 				baselineDll))
 				return;
 
-			const ScratchCaptureFolder shots(L"vp-baseline-matrix");
 			const std::string wantAdapter = MatrixEnvText("VP_TEST_ADAPTER");
 			const bool extractionMode = MatrixEnvText("VP_TEST_BASELINE_CONFIGS") == "extraction";
 
@@ -2422,6 +2652,8 @@ namespace Tests
 			}
 
 			std::string failures;
+			size_t identityCases = 0;
+			size_t identical = 0;
 			for (const MatrixCase& c : Step0MatrixCases())
 			{
 				const std::vector<BYTE>* dvFrame = dvFrameFor(c);
@@ -2481,6 +2713,9 @@ namespace Tests
 					{
 						if (afterRes.stdDev <= kMinTenBitContrastStdDev || beforeRes.stdDev <= kMinTenBitContrastStdDev)
 							failures += label + ": degenerate uniform capture; ";
+						++identityCases;
+						if (afterRes.captureHash == beforeRes.captureHash)
+							++identical;
 						if (afterRes.captureHash != beforeRes.captureHash)
 							failures += label + ": output differs from pre-regraft baseline (" +
 								afterRes.captureHash + " vs " + beforeRes.captureHash + "); ";
@@ -2488,6 +2723,9 @@ namespace Tests
 				}
 			}
 
+			WriteMatrixResult("BaselineMatrixIdentityVsPreRegraft", identityCases, identical);
+			if (identityCases == 0)
+				failures += "no after-vs-baseline case was compared; ";
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
 		}
 	};

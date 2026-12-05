@@ -589,7 +589,7 @@ namespace
 		return holds;
 	}
 
-	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_SCREENSHOT_DIR", L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
+	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
 		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
 		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
 		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR" };
@@ -700,16 +700,6 @@ namespace
 		bool started = false;
 		HWND hwnd = nullptr;
 	};
-
-	// A writable folder for rendered-output captures (the test runner lives in Program Files).
-	std::wstring HarnessTempFolder(const wchar_t* name)
-	{
-		wchar_t tempPath[MAX_PATH] = {};
-		GetTempPathW(MAX_PATH, tempPath);
-		const std::wstring folder = std::wstring(tempPath) + name;
-		CreateDirectoryW(folder.c_str(), nullptr);
-		return folder;
-	}
 
 	// The capture's raw_r10_sha256 (VP-0133 sidecar); empty when missing.
 	std::string CaptureHash(const RunResult& r)
@@ -1260,42 +1250,6 @@ namespace
 		}
 		return out;
 	}
-
-	// A scratch folder for the rendered-output captures, handed to the renderer through
-	// VP_TEST_SCREENSHOT_DIR; emptied and removed again when it goes out of scope (also on a failure).
-	struct ScratchCaptureFolder
-	{
-		explicit ScratchCaptureFolder(const wchar_t* name)
-		{
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			path = std::wstring(tempPath) + name;
-			CreateDirectoryW(path.c_str(), nullptr);
-			Clear();
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", path.c_str());
-		}
-		ScratchCaptureFolder(const ScratchCaptureFolder&) = delete;
-		ScratchCaptureFolder& operator=(const ScratchCaptureFolder&) = delete;
-		~ScratchCaptureFolder()
-		{
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
-			Clear();
-			RemoveDirectoryW(path.c_str());
-		}
-		void Clear() const
-		{
-			WIN32_FIND_DATAW data{};
-			HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
-			if (find == INVALID_HANDLE_VALUE) return;
-			do
-			{
-				if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-					DeleteFileW((path + L"\\" + data.cFileName).c_str());
-			} while (FindNextFileW(find, &data));
-			FindClose(find);
-		}
-		std::wstring path;
-	};
 
 	// One still-picture run (5 s, capture from 2.5 s) and the capture's raw R10 hash ("" = no capture).
 	// RTX run 2026-10-31: a start-up slower than 2.5 s refused the request ("requires an active VP
@@ -1883,7 +1837,6 @@ namespace Tests
 			if (!HardwarePrerequisites::BaselineRendererOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff",
 				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
 				return;
-			const ScratchCaptureFolder shots(L"vp-byte-identity");
 			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
@@ -1987,7 +1940,6 @@ namespace Tests
 				slots.resize(2);
 			for (const std::string& slot : slots)
 				configs.push_back({ "slot off " + slot, "pipeline_slots_off: " + slot + "\n" });
-			const ScratchCaptureFolder shots(L"vp-determinism");
 			auto extraFor = [](const Config& c, const char* drain) {
 				return std::string(kStillPictureSettings) + "[vpv]\nentrance_gpu_drain: " + drain + "\n" + c.vpv;
 			};
@@ -2046,7 +1998,6 @@ namespace Tests
 					if (testCase == f.testCase) return true;
 				return false;
 			};
-			const ScratchCaptureFolder shots(L"vp-original-vs-bill");
 			const std::string ours = std::string(kStillPictureSettings) + "[vpv]\npipeline_original_pathway: on\n";
 			const std::string theirs = StripVpOnlyConfig(ours);
 			struct Case
@@ -2221,7 +2172,6 @@ namespace Tests
 			// with the slot's own override value when it has one, else "finish". Failures are collected
 			// and asserted once.
 			if (!RequireHardwareOrSkip("EverySlotOffEqualsItsOriginalOverrides")) return;
-			const ScratchCaptureFolder shots(L"vp-slot-overrides");
 			const std::vector<std::string> slots = SwitchableSlotNames();
 			const std::string drain = "[vpv]\nentrance_gpu_drain: finish\n";
 			std::string failures;
@@ -2850,12 +2800,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			// Captures into a writable temporary folder (the test runner lives in Program Files).
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-pixel-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -2887,7 +2831,6 @@ namespace Tests
 			Assert::AreEqual(base, hashOf("deband_vp: off\nlow_bitrate_handling: off\ncnn_residual_stabilise: off\n"
 				"ssim_residual_stabilise: off\nssim_bitrate_aware: off\n", L"new settings off"), L"every new setting off: identical");
 			Assert::AreNotEqual(base, hashOf("source_resolution: 1080\n", L"re-based 1080"), L"a re-base changes the codes (the check sees changes)");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -2905,11 +2848,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-resync-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -2932,7 +2870,6 @@ namespace Tests
 			Assert::IsFalse(fullLogged, L"off: no shadow event is logged");
 			Assert::AreEqual(base, hashOf("[vpv]\nresync_event: shadow\n", L"resync_event shadow"), L"shadow: identical pixels");
 			Assert::IsTrue(fullLogged, L"shadow: the start FULL event is logged");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -2952,11 +2889,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-resync-on";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -3023,7 +2955,6 @@ namespace Tests
 					(std::wstring(a.name) + L": on: the capture follows the re-base's start (not a held native frame)\n" + last.Tail()).c_str());
 				Assert::IsTrue(last.Logged(a.logged), (std::wstring(a.name) + L": the moved axes are stamped\n" + last.Tail()).c_str());
 			}
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -3042,11 +2973,6 @@ namespace Tests
 			// (48 frames) and the capture is taken mid-segment (3 s), so every frame around it is the
 			// same picture (dithering off): a reuse showing stale or wrong planes would differ from off.
 			if (!RequireHardwareOrSkip("EfficiencyFixesArePixelIdentical")) return;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-efficiency-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 3.0;
 			plan.step = [](int n) { return FrameStep{ true, n / 48, 0 }; };
@@ -3092,7 +3018,6 @@ namespace Tests
 				Assert::IsTrue(on.reused, (route + L": on reuses the next frame's planes").c_str());
 				Assert::AreEqual(off.hash, on.hash, (route + L": identical presented codes").c_str());
 			}
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisRebaseKeepsTheAspectRatio)
@@ -3109,11 +3034,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-aspect";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
@@ -3317,11 +3237,6 @@ namespace Tests
 			g_harnessHeight = 2160;
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-layout";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			// NLS.glsl from the build's shaders folder (the runner's executable lives elsewhere).
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
@@ -3585,7 +3500,6 @@ namespace Tests
 			const std::string here = Here();
 			const std::vector<std::string> saved = g_harnessShaderProfiles;
 			g_harnessShaderProfiles = { "standard.sigma_delta" };
-			const ScratchCaptureFolder shots(L"vp-c8-own");
 			// Lead 19 fix-D: the comparison is void unless both folders really load their sigma-delta. The renderer reads
 			// <VP_TEST_SHADER_DIR>\shaders\<glsl_file> (MadVRShaderLoader::ResolveShaderFilename), so VP_C8_ORIG_SHADER_DIR must
 			// name a folder HOLDING shaders\Temporal sigma-delta.glsl, the b5ae6eda5 file with the GEM-W1B V1 sigma-delta MUST-1
@@ -3800,7 +3714,6 @@ namespace Tests
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			const std::vector<std::string> saved = g_harnessShaderProfiles;
 			g_harnessShaderProfiles = { "standard.sigma_delta" };
-			const ScratchCaptureFolder shots(L"vp-c8-mc");
 			auto rule = [](bool before) {
 				return std::string("temporal_dither: auto\n"
 					"[shader.standard]\ntype: multi\nlabel: Off\n"
@@ -4095,11 +4008,6 @@ namespace Tests
 			const std::vector<std::string> savedShaders = g_harnessShaderProfiles;
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-chain";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			FramePlan plan;
@@ -4550,11 +4458,6 @@ namespace Tests
 			damaged.CorruptAllCopies(0);
 			g_harnessDolbyVision = true;
 			g_harnessDvFrames = { picture.input, damaged.input };
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-gpu-unpack";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
 			const std::string gpuLine = "Dolby Vision RGB tunnel: picture unpacked on the GPU";
 			const std::string failLine = "Dolby Vision RGB tunnel: the GPU unpack failed";
@@ -4633,7 +4536,6 @@ namespace Tests
 				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), (std::wstring(name) + L": no unrecoverable picture\n" + r.Tail()).c_str());
 			}
 			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessDolbyVision = false;
 			g_harnessDvFrames.clear();
 			g_harnessWidth = savedW;
@@ -4673,11 +4575,6 @@ namespace Tests
 				g_harnessDvFrames.push_back(bytes);
 			}
 			g_harnessDolbyVision = true;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-autotest";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
 			FramePlan stream;
 			stream.rateNumerator = 24000;
@@ -4743,11 +4640,6 @@ namespace Tests
 			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
 			g_harnessDvFrames = { bytes };
 			g_harnessDolbyVision = true;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-autotest";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan still;
 			still.rateNumerator = 24000;
 			still.captureAtSeconds = 2.5;
@@ -4828,7 +4720,6 @@ namespace Tests
 			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
 			g_harnessDvFrames = { bytes };
 			g_harnessDolbyVision = true;
-			const ScratchCaptureFolder shots(L"vp-dv-fidelity-defaults");
 			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			auto shaderDirForDll = [](const std::string& dllPath) -> std::string
 			{
@@ -4981,11 +4872,6 @@ namespace Tests
 			const VideoFrameEncoding replayEncoding = seg.ReplayEncoding(true);
 			g_harnessDolbyVision = true;
 			CreateDirectoryA(out.c_str(), nullptr);
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-render";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			size_t rendered = 0;
 			for (size_t j = 0; j < seg.frames.size(); j += static_cast<size_t>(every))
 			{
@@ -5245,8 +5131,6 @@ namespace Tests
 				return;
 			if (!RequireHardwareOrSkip("DvSynthGpuRendersJobs")) return;
 			CreateDirectoryA(out.c_str(), nullptr);
-			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			// The shaders beside the test DLL (dv_trims' DV trims.glsl), as beside VP's exe.
 			{
 				const std::string here = Here();
@@ -5415,8 +5299,6 @@ namespace Tests
 				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
 				return;
 			if (!RequireHardwareOrSkip(testName)) return;
-			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth-cuts");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string settings = std::string("[vprenderer.Default]\n") + (faithful ? DvSynthFaithfulSettings() : "dithering: off\n") +
 				"tone_mapping: spline\npeak_detection: off\nsdr_target_nits: 100\ncontrast_recovery: 0\n" + DvSynthEnv("VP_TEST_DV_SYNTH_EXTRA");
 			auto checkFaithful = [faithful](const RunResult& r, const std::string& what)
@@ -6144,11 +6026,6 @@ namespace Tests
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"NearBlackTimelineVsPlainProbe", LoadClipV210("tos_1920x800_24p", 48, clip, error), error))
 				return;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-near-black";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			g_harnessWindowWidth = 1920;
 			g_harnessWindowHeight = 1080;
 			g_harnessDvFrames = { clip[clip.size() / 2] };
@@ -6220,7 +6097,6 @@ namespace Tests
 				Logger::WriteMessage(("   plain: " + drawDebugOf(json) + "\n").c_str());
 			Logger::WriteMessage(("== near-black probe [" + profile + " | " + defaults + "]: timeline pictures differing from the plain draw (pixels): " +
 				counts + "\n").c_str());
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			Assert::IsFalse(plain.empty() || timeline.empty(), L"captures");
 			Assert::IsTrue(pw == 1920 && ph == 1080, L"reference capture must be 1920x1080");
 			Assert::IsTrue(worst != static_cast<size_t>(-1), L"every timeline capture must match reference dimensions");
@@ -6682,7 +6558,6 @@ namespace Tests
 			GetTempPathW(MAX_PATH, tempPath);
 			const std::wstring shots = std::wstring(tempPath) + L"vp-b3-acceptance";
 			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			g_harnessWindowWidth = 1920;
 			g_harnessWindowHeight = 1080;
 			const std::string stages = "source_resolution: 720\ndeband_vp: on\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
@@ -6824,7 +6699,6 @@ namespace Tests
 				}
 			}
 			g_harnessDvFrames.clear();
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
 		}
 
@@ -7268,8 +7142,6 @@ namespace Tests
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
 			g_harnessBarRows = 276;
-			const std::wstring shots = HarnessTempFolder(L"vp-gate-verify-crop");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			auto firstNumber = [](const RunResult& r, const std::string& marker, const char* need) -> long long {
@@ -7762,8 +7634,6 @@ namespace Tests
 			// interpolation: auto are identical.
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("InterpolationOffIsPixelIdenticalAtAWholeRatio")) return;
-			const std::wstring shots = HarnessTempFolder(L"vp-interpolation-off");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan = RatePlan(HarnessMonitorHz());
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -7805,8 +7675,6 @@ namespace Tests
 			for (int y = 0; y < h; ++y)
 				for (int x = 0; x < w; ++x)
 					g_harnessLumaPicture[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(codes[(std::min)(3, x * 4 / w)]);
-			const std::wstring shots = HarnessTempFolder(L"vp-btb-wtw");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
@@ -8873,11 +8741,6 @@ namespace Tests
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-vector-demand-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
@@ -8893,7 +8756,6 @@ namespace Tests
 			// No vector consumer in either run (the debander off): demand off and on are the same picture.
 			const std::string demandOff = hashOf("vector_demand: off\ndeband_vp: off\ndetail_pulse_stabilise: off\nlow_bitrate_handling: off\n", L"vector_demand off");
 			const std::string demandOn = hashOf("vector_demand: on\ndeband_vp: off\ndetail_pulse_stabilise: off\nlow_bitrate_handling: off\n", L"vector_demand on, no consumer");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 			Assert::AreEqual(demandOff, demandOn, L"vector_demand off is pixel-identical to a default run with no vector consumer");
