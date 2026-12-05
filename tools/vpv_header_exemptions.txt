@@ -1,0 +1,6 @@
+# Paths exempt from the VP-V copyright header (tools/test_vpv_headers.py). One path per line; text after '#' is a comment.
+# These three are vendored third-party headers (LAV Filters GPL-2.0-or-later, libplacebo LGPL-2.1+): not VP-V-authored,
+# so they keep only their own notices. Bill's tree 246353416 carries the same files under 3rdparty/, not at these paths.
+src/VP-V/third_party/lavfilters/IMediaSideData.h  # vendored third party; Bill file at 246353416: 3rdparty/lavfilters/IMediaSideData.h
+src/VP-V/third_party/libplacebo-vpv/include/libplacebo/renderer.h  # vendored third party; Bill file at 246353416: 3rdparty/libplacebo/include/libplacebo/renderer.h
+src/VP-V/third_party/libplacebo-vpv/include/libplacebo/shaders/custom.h  # vendored third party; Bill file at 246353416: 3rdparty/libplacebo/include/libplacebo/shaders/custom.h

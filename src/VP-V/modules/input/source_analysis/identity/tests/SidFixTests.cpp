@@ -10,6 +10,7 @@
 #include "CppUnitTest.h"
 
 #include "ChainEstimatorFixtures.h"
+#include "SidSynthSnapshot.h"
 
 #include <VP-V/core/Radix2Fft.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
@@ -650,6 +651,87 @@ namespace Tests
 			}
 		}
 
+		// ---- SW-COREMISC item 5 (FS-7): U28 refuses a length that is not a power of two ---------------------------------------
+		// Forward's butterflies assume n = 2^k: at n = 12 the last stage (len 8, start 8) writes re / im[12..15], past the caller's n
+		// samples. Each buffer carries kGuard sentinels after its n samples (16 >= the 4 past-the-end writes, so even an out-of-bounds
+		// write stays inside the test's own allocation and is SEEN instead of corrupting the heap). Refused = no sample written, no
+		// sentinel touched, the plan never Ready for 12. The power-of-two n = 16 in the same kind of buffers is the positive control
+		// (transformed, against the naive DFT, sentinels intact).
+		TEST_METHOD(FS7_Radix2FftRefusesANonPowerOfTwoLengthWithoutWriting)
+		{
+			namespace F = VpCore::Radix2Fft;
+			const double kPi = 3.14159265358979323846;
+			const size_t kGuard = 16;
+			const double kSentinel = -7777.25;
+			auto filled = [&](size_t n) {
+				std::vector<double> v(n + kGuard, kSentinel);
+				for (size_t i = 0; i < n; ++i)
+					v[i] = std::sin(0.7 * static_cast<double>(i) + 0.3);
+				return v;
+			};
+			auto guardsIntact = [&](const std::vector<double>& v, size_t n) {
+				for (size_t i = n; i < v.size(); ++i)
+					if (v[i] != kSentinel)
+						return false;
+				return true;
+			};
+
+			const size_t bad = 12;
+			Assert::IsFalse(F::IsPowerOfTwo(bad));
+			std::vector<size_t> bitRev(bad, 0u);
+			std::vector<double> twRe(bad - 1, 0.0);
+			std::vector<double> twIm(bad - 1, 0.0);
+			F::BuildBitReverse(bad, bitRev.data());
+			F::BuildStageTwiddles(bad, twRe.data(), twIm.data());
+
+			std::vector<double> re = filled(bad);
+			std::vector<double> im = filled(bad);
+			const std::vector<double> re0 = re;
+			const std::vector<double> im0 = im;
+			F::Forward(re.data(), im.data(), bitRev.data(), twRe.data(), twIm.data(), bad);
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"Forward(n = 12) wrote past the n samples");
+			Assert::IsTrue(re == re0 && im == im0, L"Forward(n = 12) is refused: no sample changed");
+
+			re = filled(bad);
+			im = filled(bad);
+			F::InverseScaled(re.data(), im.data(), bitRev.data(), twRe.data(), twIm.data(), bad);
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"InverseScaled(n = 12) wrote past the n samples");
+
+			F::Plan plan;
+			plan.Ensure(bad);
+			Assert::IsFalse(plan.Ready(bad), L"Plan::Ensure(12) is refused: never Ready for a non-power-of-two length");
+			re = filled(bad);
+			im = filled(bad);
+			plan.Forward(re.data(), im.data());
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"a refused plan writes nothing past n");
+			Assert::IsTrue(re == re0 && im == im0, L"a refused plan transforms nothing");
+
+			// Positive control: n = 16 in the same kind of guarded buffers.
+			const size_t good = 16;
+			plan.Ensure(good);
+			Assert::IsTrue(plan.Ready(good), L"Plan::Ensure(16) builds");
+			re = filled(good);
+			im = std::vector<double>(good + kGuard, kSentinel);
+			for (size_t i = 0; i < good; ++i)
+				im[i] = 0.0;
+			const std::vector<double> x = re;
+			plan.Forward(re.data(), im.data());
+			Assert::IsTrue(guardsIntact(re, good) && guardsIntact(im, good), L"n = 16 stays inside its samples");
+			Assert::IsTrue(re != x, L"n = 16 is transformed");
+			for (size_t k = 0; k < good; ++k)
+			{
+				double dr = 0.0;
+				double di = 0.0;
+				for (size_t i = 0; i < good; ++i)
+				{
+					dr += x[i] * std::cos(-2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(good));
+					di += x[i] * std::sin(-2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(good));
+				}
+				Assert::AreEqual(dr, re[k], 1e-9);
+				Assert::AreEqual(di, im[k], 1e-9);
+			}
+		}
+
 		// ---- Review M5: the shared Welch-PSD building blocks are bit-identical to the private loops they replaced -----------
 		TEST_METHOD(M5_SharedWindowedPsdIsBitIdenticalToTheReplacedLoops)
 		{
@@ -744,25 +826,60 @@ namespace Tests
 		}
 
 		// ---- Review M4: the joint latch's pre-step guard is fed ABR marks with the step mark OFF --------------------------
+		// LS-IN-SIDT3 C10: the test asserted only the plumbing counter (abrMarksForJoint); it now asserts the REFUSED EVIDENCE. Stream:
+		// SourceIdStageS2Tests::EndToEndChainEstimatorJointLatchEntriesAndOd2HardBoundG1VsG2 part (b), sample for sample (SidSynthSnapshot.h):
+		// one cut-free 5 s shot of 1080p-in-4K with classical A reading 0.5 x 0.5, on which the joint latch enters (proven there and by the
+		// unmarked twin below). Here an ABR mark at t0 = 1 s, after the shot started at 0 s, makes every joint entry of that shot pre-step
+		// evidence (ChainJointLatch: the chain shot began before the newest mark), with the step mark OFF.
+		// Fails if: the estimator feeds lastAbrMarkUs to the joint latch only while the step mark is on (the M4 defect: then the marked run
+		// enters like its twin), or the joint latch's pre-step guard is removed.
 		TEST_METHOD(M4_JointLatchPreStepGuardIsFedWithTheStepMarkOff)
 		{
-			C::EstimatorSettings cfg;
-			cfg.jointLatch.enabled = true;   // evaluation construction
-			cfg.stepMark.enabled = false;
-			ChainFx::ManualClock clock;
-			C::ChainEstimator est(cfg, clock.Fn());
-			est.SetSynchronous(true);
-			est.SetMode(C::EstimatorMode::On);
-			const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 41, 1);
-			for (int i = 0; i < 12; ++i)
+			namespace Syn = SidSynth;
+			struct RunOut
 			{
-				const double t = 0.5 * i;
-				clock.Set(t * 1000.0);
-				if (i == 4)
-					est.NoteAbrStepEvent(2000000, -0.25, static_cast<uint64_t>(i) + 1);
-				ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
-			}
-			Assert::AreEqual<uint64_t>(1, est.GetCounters().abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+				int latchNx = -1;
+				C::EstimatorCounters counters;
+			};
+			auto run = [](bool noteMark) {
+				RunOut out;
+				C::EstimatorSettings cfg;
+				cfg.jointLatch.enabled = true;   // evaluation construction
+				cfg.stepMark.enabled = false;
+				cfg.conventionDrivenProposals = true;
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(cfg, clock.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::On);
+				est.SetClassicalFresh(true, 0.5, 0.5, false);
+				for (int s = 0; s <= 5; ++s)
+				{
+					clock.Set(static_cast<double>(s) * 1500.0);
+					const uint64_t seq = static_cast<uint64_t>(10 + s);
+					if (noteMark && s == 1)
+						est.NoteAbrStepEvent(1000000, 0.25, seq);
+					const C::LineSnapshot up = Syn::MakeSynthSnapshot(Syn::kUhdW, Syn::kUhdH, 1920, 1080, Syn::kBilinear, 1, seq,
+						static_cast<int64_t>(s) * 1000000, 4101u + static_cast<uint64_t>(s), s == 0);
+					Assert::IsTrue(est.SubmitLines(up));
+				}
+				out.latchNx = est.StatusInput().latchNx;
+				out.counters = est.GetCounters();
+				return out;
+			};
+
+			const RunOut marked = run(true);
+			Assert::AreEqual<uint64_t>(1, marked.counters.abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+			Assert::AreEqual(0, marked.latchNx, L"the shot straddles the mark: no joint entry");
+			Assert::AreEqual<uint64_t>(0, marked.counters.jointLatch.entriesJoint);
+			Assert::IsTrue(marked.counters.jointLatch.preStepEvidenceRefused >= 1u, L"the refused entry is the pre-step guard's, visibly counted");
+			Assert::AreEqual<uint64_t>(0, marked.counters.stepMark.marksRaised, L"the step mark itself stayed off");
+
+			// Negative control: the identical stream without the mark enters jointly (S2 5 (b)), so the refusal above is the mark's.
+			const RunOut unmarked = run(false);
+			Assert::AreEqual(1920, unmarked.latchNx, L"control: without the mark the same shot latches 1920x1080 jointly");
+			Assert::AreEqual<uint64_t>(1, unmarked.counters.jointLatch.entriesJoint);
+			Assert::AreEqual<uint64_t>(0, unmarked.counters.jointLatch.preStepEvidenceRefused);
+			Assert::AreEqual<uint64_t>(0, unmarked.counters.abrMarksForJoint);
 		}
 
 		// ---- Review L3: a FALSE latch released by a menu may resume, and is then released again by its own evidence -------

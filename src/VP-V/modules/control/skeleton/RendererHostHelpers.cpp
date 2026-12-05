@@ -5,6 +5,7 @@
 
 #include <DebugLog.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 #include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
 
 #include <algorithm>
@@ -114,7 +115,7 @@ namespace Vpv
 				}
 				out.push_back(rule);
 			}
-			if (mode == "sigma_delta" && !have)
+			if (TemporalDitherDefault::LoadsSigmaDelta(mode) && !have)
 			{
 				ConfiguredShaderRule rule;
 				rule.name = "vp.temporal_dither";
@@ -129,6 +130,10 @@ namespace Vpv
 		void PublishCustomShaderStatus(CustomShaderStatusHost& h)
 		{
 			auto descriptions = h.customHooks.ActiveDescriptions(h.lowLatency);
+			// Owner 2026-12-05: the dither is always stated (the Original pathway keeps libplacebo's, no line).
+			if (!h.originalPathway)
+				descriptions.push_back(TemporalDitherDefault::StatusLine(
+					h.activeSettings.temporalDither, h.customHooks.QuantizerLoaded()));
 			// Stage 8-2: the blend's own line (what it is doing on this disc).
 			if (h.activeSettings.adaptiveDownscale)
 			{
@@ -160,12 +165,16 @@ namespace Vpv
 					line += "; held along the vectors (" + std::to_string(h.debander.HeldFrames()) + " frames)";
 				if (h.debanderIdle.Releases() > 0)
 					line += "; textures released when idle " + std::to_string(h.debanderIdle.Releases()) + "x";
+				if (!h.debander.LastCropProductNote().empty())
+					line += "; reads the shared crop products of the active picture: " + h.debander.LastCropProductNote();
 				descriptions.push_back(line);
 			}
 			// detail_pulse_stabilise / texture_restore: one line each while they run.
 			if (h.detailPulseRuns && !h.detailPulseLogged.empty())
 				descriptions.push_back(h.detailPulseLogged + (h.detailPulseIdle.Releases() > 0
-					? "; textures released when idle " + std::to_string(h.detailPulseIdle.Releases()) + "x" : std::string()));
+					? "; textures released when idle " + std::to_string(h.detailPulseIdle.Releases()) + "x" : std::string())
+					+ (h.detailPulseCropNote != nullptr && !h.detailPulseCropNote->empty()
+						? "; reads the shared crop products of the active picture: " + *h.detailPulseCropNote : std::string()));
 			if (h.textureRestoreRuns && !h.textureRestoreLogged.empty())
 				descriptions.push_back((h.textureRestoreFallback.empty()
 					? h.textureRestoreLogged

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Owner decision 2026-10-17 (newlldv repurposed): BT.2020 10/12-bit without DRM InfoFrame is treated as PQ/BT.2020
@@ -184,6 +186,17 @@ private:
 	uint64_t m_suspendedSinceMs = 0;
 	bool m_resumedAfterGap = false;
 };
+
+// U7 demand-driven (owner 2026-12-05 10:18): the SDR veto reads U7 for its shot boundaries (HdrVetoCutDetector via
+// SceneRecordReader::CutOf). `running` = the veto measures pictures on the VP-V pathway (the caller's measure flag). True holds the
+// frame-analysis store raise (reason "HDR veto") for renderer `host`; false (stopped, Original pathway, teardown) withdraws it.
+// A null host (no single renderer to key it) holds nothing: the veto keeps its visible GridHistCut fallback. Idempotent; any thread.
+namespace HdrInference
+{
+	void SyncSceneDemand(const void* host, bool running);
+	// Whether this veto currently holds the raise (tests, status).
+	bool SceneDemandActive();
+}
 
 // Picture statistics for the veto (sparse limited 10-bit luma grid): SDR evidence when active
 // picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827).

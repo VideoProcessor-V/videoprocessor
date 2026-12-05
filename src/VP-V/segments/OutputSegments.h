@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/core/FallbackStatus.h>
@@ -212,8 +214,9 @@ namespace OutputSegments
 		//    disabled_hooks). Latches for the session (the hook stays disabled in libplacebo); true only on the call that latched.
 		//    While latched the host installs neither the mask nor the grain map (install = grainInstall = false).
 		// 6. GEM-025(b) (sigma-delta MUST-8): the NLS retry redraw must not read the failed draw's vectors or mask.
-		//    NlsHookRecovery::RenderOwned calls the frame's draw exactly twice only on an NLS retry, so the 2nd OnDraw of a frame is
-		//    the retry. The callback is type-erased: SigmaDeltaVectors::NextVectorGuard is internal to each translation unit.
+		//    NlsHookRecovery::Render calls the frame's draw exactly twice only on an NLS retry, so the 2nd OnDraw of a frame is
+		//    the retry. DrawFrame first calls Vpv::NlsRetry::Hooks::WithdrawOnly, so the list OnDraw walks holds every hook but the failed
+		//    NLS one. The callback is type-erased: SigmaDeltaVectors::NextVectorGuard is internal to each translation unit.
 		//    BeginFrameDraws: per frame, before the render; resets the draw count (an empty callback = Original pathway, OnDraw no-op).
 		void BeginFrameDraws(std::function<void()> releaseVectors);
 		//    OnDraw: ++draws; on the 2nd: releaseVectors(), occlusion_mask 0 on every parameters.hooks entry, maskParamSet = false,

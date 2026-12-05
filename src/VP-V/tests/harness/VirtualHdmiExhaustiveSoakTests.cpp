@@ -2203,8 +2203,9 @@ namespace VideoProcessorTest
 						WideOf("Phase 10a: positive VRAM leak slope across 20x dither_need cycles: " +
 							std::to_string(slopePer100) + " MiB/100 cycles > 0.05").c_str());
 					// P-LATENCY L1: median over fresh gauge samples only (a stale sample re-reports an older submit).
+					// R1-B1: a stale sample in the window fails the leg as a render stall; the window is never filtered.
 					std::vector<double> latVals;
-					for (const LatencySample& ls : RequireFreshLatencySamples(legCycle.latencySamples, 1u, optCycle.name))
+					for (const LatencySample& ls : RequireStallFreeLatencyWindow(legCycle.latencySamples, kLatencyWindowPhase10aCycle, optCycle.name))
 						latVals.push_back(ls.exitLatencyMs);
 					vpvMedianExitMs = ComputeTimingStats(latVals).p50;
 				}
@@ -2235,7 +2236,10 @@ namespace VideoProcessorTest
 						", vpvMedianExitMs=" + std::to_string(vpvMedianExitMs) + ")").c_str());
 				{
 					std::vector<double> origLat;
-					for (const LatencySample& ls : RequireFreshLatencySamples(postOrig.latencySamples, 1u, optLiveOrig.name))
+					// R1-B1: stall-free window (a stale sample fails as a render stall), never filtered.
+					const std::vector<LatencySample>& origWindow =
+						RequireStallFreeLatencyWindow(postOrig.latencySamples, kLatencyWindowPhase10aPostFlipOriginal, optLiveOrig.name);
+					for (const LatencySample& ls : origWindow)
 						origLat.push_back(ls.exitLatencyMs);
 					const double origMedianExitMs = ComputeTimingStats(origLat).p50;
 					Assert::IsTrue(origMedianExitMs < vpvMedianExitMs,
@@ -2312,9 +2316,10 @@ namespace VideoProcessorTest
 					}
 					// P-LATENCY L1: the drift slope is fitted on fresh gauge samples only; fewer than 3 fresh samples fails
 					// closed (the old size guard skipped silently; 80 measured frames at stride 20 always yield 4 samples).
+					// R1-B1: any stale sample in the window fails as a render stall (no filtering, no allowance).
 					{
 						std::vector<double> xs, ys;
-						for (const LatencySample& ls : RequireFreshLatencySamples(leg.latencySamples, 3u, cs.tag))
+						for (const LatencySample& ls : RequireStallFreeLatencyWindow(leg.latencySamples, kLatencyWindowPhase10bDrift, cs.tag))
 						{
 							xs.push_back(static_cast<double>(ls.frameIndex));
 							ys.push_back(ls.exitLatencyMs);
@@ -2901,13 +2906,14 @@ namespace VideoProcessorTest
 						Assert::IsTrue(!legOn.latencySamples.empty() && !legOff.latencySamples.empty(),
 							L"Phase 11 InputQueueTiming (H1): missing latency/queue telemetry");
 						// P-LATENCY L1: latency and queue depth are taken from the same fresh gauge samples only.
+						// R1-B1: both windows must be stall-free (a stale sample fails as a render stall), never filtered.
 						std::vector<double> latOn, latOff, qOn, qOff;
-						for (const LatencySample& s : RequireFreshLatencySamples(legOn.latencySamples, 1u, "Phase 11 InputQueueTiming ON"))
+						for (const LatencySample& s : RequireStallFreeLatencyWindow(legOn.latencySamples, kLatencyWindowPhase11QueueTimingOn, probe.slotName))
 						{
 							latOn.push_back(s.exitLatencyMs);
 							qOn.push_back(static_cast<double>(s.queueDepth));
 						}
-						for (const LatencySample& s : RequireFreshLatencySamples(legOff.latencySamples, 1u, "Phase 11 InputQueueTiming OFF"))
+						for (const LatencySample& s : RequireStallFreeLatencyWindow(legOff.latencySamples, kLatencyWindowPhase11QueueTimingOff, probe.slotName))
 						{
 							latOff.push_back(s.exitLatencyMs);
 							qOff.push_back(static_cast<double>(s.queueDepth));
@@ -3335,8 +3341,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(legA1.latencySamples.size() >= 3u, L"Phase 12a A1: missing latency samples");
 				{
 					// P-LATENCY L1: gauge accuracy vs queue depth is judged on fresh samples only (>= 3, as before).
+					// R1-B1: the whole window must be fresh; a stale sample fails as a render stall, never filtered.
 					std::vector<double> latMs, qDepth;
-					for (const LatencySample& ls : RequireFreshLatencySamples(legA1.latencySamples, 3u, "Phase 12a A1"))
+					for (const LatencySample& ls : RequireStallFreeLatencyWindow(legA1.latencySamples, kLatencyWindowPhase12aA1, optA1.name))
 					{
 						latMs.push_back(ls.exitLatencyMs);
 						qDepth.push_back(static_cast<double>(ls.queueDepth));
@@ -3409,7 +3416,8 @@ namespace VideoProcessorTest
 					else if (ms.frameIndex >= 300) postVram.push_back(ms.vramMiB);
 				}
 				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
-				for (const LatencySample& ls : RequireFreshLatencySamples(legA2.latencySamples, 1u, "Phase 12a A2"))
+				// R1-B1: a stale sample anywhere in the leg (pre, overload or recovery) fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legA2.latencySamples, kLatencyWindowPhase12aA2, optA2.name))
 				{
 					if (ls.frameIndex < 25) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 300) postLat.push_back(ls.exitLatencyMs);
@@ -3600,8 +3608,9 @@ namespace VideoProcessorTest
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
 
 				// P-LATENCY L1: OLS drift and gauge accuracy use fresh gauge samples only (>= 10, as before).
+				// R1-B1: the whole window must be fresh; a stale sample fails as a render stall, never filtered.
 				std::vector<double> lX, lMs, qDepth;
-				for (const LatencySample& ls : RequireFreshLatencySamples(legB1.latencySamples, 10u, "Phase 12b B1"))
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legB1.latencySamples, kLatencyWindowPhase12bB1, optB1.name))
 				{
 					lX.push_back(static_cast<double>(ls.frameIndex));
 					lMs.push_back(ls.exitLatencyMs);
@@ -3678,7 +3687,8 @@ namespace VideoProcessorTest
 					else if (ms.frameIndex >= 2270) postVram.push_back(ms.vramMiB);
 				}
 				// P-LATENCY L1: fresh gauge samples only; an empty pre/post subset still fails below (fail closed).
-				for (const LatencySample& ls : RequireFreshLatencySamples(legB2.latencySamples, 1u, "Phase 12b B2"))
+				// R1-B1: a stale sample anywhere in the leg (pre, overload or recovery) fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legB2.latencySamples, kLatencyWindowPhase12bB2, optB2.name))
 				{
 					if (ls.frameIndex < 70) preLat.push_back(ls.exitLatencyMs);
 					else if (ls.frameIndex >= 2270) postLat.push_back(ls.exitLatencyMs);
@@ -3927,7 +3937,8 @@ namespace VideoProcessorTest
 					if (ms.handleCount > maxH) maxH = ms.handleCount;
 				}
 				// P-LATENCY L1: the drift OLS must track real capture-to-submit latency, so only fresh gauge samples count.
-				for (const LatencySample& ls : RequireFreshLatencySamples(legCan.latencySamples, 1u, optCan.name + " (B1 canonical)"))
+				// R1-B1: a stale sample in the canonical window fails as a render stall, never filtered.
+				for (const LatencySample& ls : RequireStallFreeLatencyWindow(legCan.latencySamples, kLatencyWindowPhase13Canonical, optCan.name))
 					lt.push_back(ls.exitLatencyMs);
 				CanonicalCheckpoint ck;
 				ck.vramMiB = ComputeTimingStats(vr).p50;

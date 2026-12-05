@@ -2,7 +2,7 @@
   "schema": "vp-module-manifest/1",
   "slot": "scaling.route_4k",
   "unit": "scaling",
-  "order": 100,
+  "order": 125,
   "status": "built",
   "code_location": "migrated",
   "live_files": [

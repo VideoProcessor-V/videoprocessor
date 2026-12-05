@@ -234,6 +234,64 @@ namespace SkeletonRegulatorTestsNs
 			Assert::IsTrue(CountAction(r, RegAction::ForcedLive) > 0);
 		}
 
+		// SW-SKEL item 8 (CB-B-7): the notice names the products it reduced by their catalog names (the registry's display name or
+		// token, the words every other status line uses), never as a bare number list ("analysis products 5, 12 dropped").
+		// Fails on the base: Notice() lists std::to_string(id) ("products 5, 8 dropped", "forced live: products 6").
+		// Negative controls: the bare-list detector flags the base's wording (so it can fail), and a regulator that reduced nothing
+		// still says nothing.
+		static bool NamesProduct(const std::string& notice, ProductId id)
+		{
+			const Registry reg = SkeletonProducts();
+			const ProductDecl& d = reg.Get(id);
+			const bool byName = d.name != nullptr && d.name[0] != '\0' && notice.find(d.name) != std::string::npos;
+			const bool byToken = d.token != nullptr && d.token[0] != '\0' && notice.find(d.token) != std::string::npos;
+			return byName || byToken;
+		}
+		// True when the text has "products " directly followed by a digit: a product named by its number.
+		static bool HasBareProductNumbers(const std::string& text)
+		{
+			const std::string key = "products ";
+			for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1))
+			{
+				const size_t next = at + key.size();
+				if (next < text.size() && text[next] >= '0' && text[next] <= '9')
+					return true;
+			}
+			return false;
+		}
+
+		TEST_METHOD(TheNoticeNamesTheReducedProductsByTheirCatalogNames)
+		{
+			Assert::IsTrue(HasBareProductNumbers("reduced: analysis products 5, 12 dropped"), L"negative control: the base's wording is detected");
+			Assert::IsTrue(HasBareProductNumbers("forced live: products 6, charged 3.00 ms"), L"negative control: the forced-live wording too");
+			Assert::IsFalse(HasBareProductNumbers("reduced: analysis products monitor tiles dropped"), L"a name is not a number");
+
+			const std::vector<RegProduct> prods = Products();
+			Regulator calm;
+			calm.Configure(prods, kPeriod, false);
+			Assert::AreEqual(std::string(), calm.Notice(), L"negative control: nothing reduced, nothing said");
+
+			Regulator r;
+			r.Configure(prods, kPeriod, false);
+			uint64_t seq = 0;
+			RunPlant(r, prods, 10, 10, 16.6, 10.0, seq);   // the overload of OverloadDropsOrForcesLiveInsteadOfMoving
+			const std::vector<ProductId> dropped = r.Dropped();
+			const std::vector<ProductId> forced = r.ForcedLiveIds();
+			Assert::IsFalse(dropped.empty(), L"precondition: products were dropped");
+			Assert::IsFalse(forced.empty(), L"precondition: a product was forced live");
+			const std::string notice = r.Notice();
+			for (ProductId id : dropped)
+				Assert::IsTrue(NamesProduct(notice, id), L"CB-B-7: every dropped product is named in the notice");
+			for (ProductId id : forced)
+				Assert::IsTrue(NamesProduct(notice, id), L"CB-B-7: every forced-live product is named in the notice");
+			for (const RegProduct& p : prods)
+				if (r.StateOf(p.id) == ProductState::MovedToRender)
+					Assert::IsTrue(NamesProduct(notice, p.id), L"CB-B-7: every product moved into the render is named");
+			Assert::IsFalse(HasBareProductNumbers(notice), L"CB-B-7: no bare product number list");
+			Assert::IsTrue(notice.find("dropped") != std::string::npos && notice.find("forced live") != std::string::npos,
+				L"the reductions themselves are still said");
+		}
+
 		// 2. The margin is measured on render-only time and frozen during a back-off.
 		TEST_METHOD(MarginFollowsRenderOnlyTimeAndFreezesAtBackoff)
 		{

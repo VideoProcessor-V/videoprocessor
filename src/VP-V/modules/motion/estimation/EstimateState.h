@@ -96,6 +96,26 @@ namespace VpMotion
 			out.liveGridH = live->params.h;
 			return true;
 		}
+		std::string LiveCameraSeedError() const override { return dejudder ? dejudder->CameraSeedError() : std::string(); }
+		bool LiveCameraSeed(Seed& out) const override
+		{
+			Dejudder::MotionWarp::SeedState s;
+			out = Seed();
+			const pl_tex live = dejudder ? dejudder->Field() : nullptr;
+			if (!live || !dejudder->LastCameraSeed(s))
+				return false;
+			out.fwd = s.fwd;
+			out.bwd = s.bwd;
+			out.gridW = s.gridW;
+			out.gridH = s.gridH;
+			out.halvings = s.halvings;
+			out.tolerance = s.tolerance;
+			out.weightPenalty = s.weightPenalty;
+			out.consistencyPx = s.consistencyPx;
+			out.liveGridW = live->params.w;
+			out.liveGridH = live->params.h;
+			return true;
+		}
 		uint64_t SnapFieldFrom() const override {
 			Dejudder::IFieldSource::Set s;
 			if (!dejudder) return 0;

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include <VP-V/modules/input/capture/EarlyUploadBudget.h>
@@ -152,6 +154,8 @@ void EarlyUpload::CloseLocked()
 		e.uploadTex.Release();
 	}
 	entries.clear();
+	timedOutFence.Release();
+	timedOutValue = 0;
 	uploadedFenceR.Release();
 	releasedFenceR.Release();
 	uploadedFence.Release();
@@ -214,8 +218,11 @@ EarlyUpload::SlotHandle EarlyUpload::Upload(const void* data, size_t rowBytes, i
 		// A free slot whose every GPU use has been released.
 		const uint64_t released = releasedFence->GetCompletedValue();
 		// refs/105 5a: the second reader's releases too (a slot it still reads is not free).
-		const bool reader = readerReleasedFence != nullptr;
-		const uint64_t readerReleased = reader ? readerReleasedFence->GetCompletedValue() : 0;
+		RefreshTimedOutDetachLocked();
+		// A detached reader whose wait ran out still holds its slots until timedOutFence reaches its value.
+		ID3D11Fence* const readerFence = readerReleasedFence ? readerReleasedFence.p : timedOutFence.p;
+		const bool reader = readerFence != nullptr;
+		const uint64_t readerReleased = reader ? readerFence->GetCompletedValue() : 0;
 		// audit 2026-10-16: after a frame size change, free the textures the
 		// new size will not reuse (beyond the slots the cap allows, or of the
 		// old size), so the pool stays within its byte cap. Slots still held
@@ -412,6 +419,12 @@ bool EarlyUpload::AttachReader(ID3D11Device* readerDeviceIn)
 		error = "no pool or no reader device";
 		return false;
 	}
+	if (timedOutFence)
+	{
+		// A reader detached earlier is still reading slots: a new reader's fence would lose that hold.
+		error = "the previous reader's detach has not completed on the GPU";
+		return false;
+	}
 	CComPtr<ID3D11Device5> reader5;
 	CComPtr<ID3D11DeviceContext> immediate;
 	readerDeviceIn->GetImmediateContext(&immediate);
@@ -454,8 +467,19 @@ void EarlyUpload::DetachReader()
 	DetachReaderLocked();
 }
 
+void EarlyUpload::RefreshTimedOutDetachLocked()
+{
+	if (!timedOutFence || timedOutFence->GetCompletedValue() < timedOutValue)
+		return;
+	timedOutFence.Release();
+	timedOutValue = 0;
+	for (Entry& e : entries)
+		e.readerReleaseValue = 0;
+}
+
 void EarlyUpload::DetachReaderLocked()
 {
+	RefreshTimedOutDetachLocked();
 	if (readerContext && readerReleasedFenceR && readerReleasedFence)
 	{
 		// A final release after everything the reader queued (a dead reader's acquired slots included), then a
@@ -472,14 +496,20 @@ void EarlyUpload::DetachReaderLocked()
 			if (done)
 				CloseHandle(done);
 			if (readerReleasedFence->GetCompletedValue() < value)
+			{
 				++stats.readerDetachTimeouts;
+				// IN-A-09: the reader's GPU work may still read the slots: keep them busy until the fence reaches
+				// `value` (the final release was queued after everything the reader submitted).
+				timedOutFence = readerReleasedFence;
+				timedOutValue = value;
+			}
 		}
 	}
 	for (Entry& e : entries)
 	{
 		e.readerTex.Release();
 		e.readerGeneration = 0;
-		e.readerReleaseValue = 0;
+		e.readerReleaseValue = timedOutFence ? timedOutValue : 0;
 	}
 	readerUploadedFenceR.Release();
 	readerReleasedFenceR.Release();

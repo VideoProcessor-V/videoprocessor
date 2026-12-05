@@ -1,12 +1,14 @@
 # 4K route (entrance stage 2b) (`scaling.route_4k`)
 
-Unit: **scaling** | side: input | order: 100 | status: **built** | hook point: prepass
+Unit: **scaling** | side: input | order: 125 | status: **built** | hook point: prepass
 
 ## Purpose / why
 
 Upscale planes to the derived processing geometry (`target = max(delivered, output)`, `dst = max(input, target)`) before render-time stages using the single `ScalerPass` unit (`scaling/shared/ScalerPass.h`) and the single `HybridBlend` law (`scaling/shared/HybridBlend.h`). Geometry ratios are derived from active delivered/output dimensions and `Scaling::GeometrySet` (`scaling/geometry/SourceGeometrySet.h`) — never hard-coded fixed x2 shaders or fixed resolution literals, and never downscaling an axis.
 
 When `upscale_route` is `off` (default), the slot runs zero GPU passes and zero allocations, leaving the picture byte-identical straight to output scaling.
+
+Order 125 (after `scaling.chroma_upscale` 120, before `scaling.refine` 127): until the chroma stage is built the route resamples chroma itself.
 
 ## Contract
 

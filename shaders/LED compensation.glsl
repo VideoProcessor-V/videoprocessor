@@ -18,7 +18,7 @@
  *                projector's CNTR control); 1 = multiply linear light
  *                (mode: compensate), linearised with compensation_eotf
  *   compensation_eotf  the projector's measured light exponent on the final
- *                code (FL35 light-meter fit: 2.41, delta 4); used once, at
+ *                code (projector light-meter fit: 2.41, delta 4); used once, at
  *                the end, for the gain in linear light
  *   boost        gamma boost exponent, output gamma / gamma_boost (2.2 / 2.4
  *                for the old output_gamma 2.4 lift on VP's 2.2 output);

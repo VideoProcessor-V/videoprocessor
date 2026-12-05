@@ -35,7 +35,6 @@ SKIP_DIRS = {"__pycache__", "testclips", "td-cli", "3rdparty"}
 # never be renamed or edited under the Bill-file rule. Only excluded in top-level "tools"; any
 # new or broken VP-V test_*.py fails closed.
 BILL_CLI_SCRIPTS = frozenset({
-    "test_libplacebo_variants.py",
     "test_subtitle_bbox_corpus.py",
     "test_subtitle_gap_diagnostics.py",
     "test_subtitle_large_font.py",
@@ -45,6 +44,8 @@ BILL_CLI_SCRIPTS = frozenset({
     "test_subtitle_rendered_loops.py",
     "test_subtitle_worker_recording.py",
 })
+# test_avx2_boundary.py -> tools/test_vpv_avx2_kernel_set.py: the VP-V file is the live replacement; this entry only keeps Bill's
+# stale file out of the lane (it is not deleted or edited).
 # Upstream Bill unit test stale at v2.0.11-beta (246353416): asserts 9 kernels against Bill's own 11 in
 # VideoProcessor-Lib.vcxproj. Kept byte-identical (0 Bill edits) and superseded check-for-check across all
 # 12 kernels (Bill 11 + VP-V 1) by tools/test_vpv_avx2_kernel_set.py.

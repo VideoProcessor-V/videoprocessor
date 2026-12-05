@@ -2079,7 +2079,7 @@ public:
 		fCfg.enableCadenceLock = true;
 
 		// (A) Period-5 Mini-GOP cadence (noct120-style P = 5, peak at phase 2):
-		TdV2FrameRoleDetector detP5(2, fCfg);
+		QualityPattern::FrameRoleDetector detP5(2, fCfg);
 		for (uint64_t t = 0; t < 20u; ++t)
 		{
 			const bool isP5Peak = ((t % 5u) == 2u);
@@ -2099,7 +2099,7 @@ public:
 		Assert::AreEqual(-1, detP5.CadenceLock().SecondaryPhase(), L"Single-peak P=5 must have SecondaryPhase == -1");
 
 		// (B) Asymmetric 3 + 5 Mini-GOP (P = 8, primary I/P at phase 0, secondary anchor B at phase 3, mer_dark-style):
-		TdV2FrameRoleDetector det35(2, fCfg);
+		QualityPattern::FrameRoleDetector det35(2, fCfg);
 		std::vector<QualityPattern::FrameRole> roles35(32, QualityPattern::FrameRole::Unknown);
 		auto recordDec = [&](const FrameRoleDecision& d)
 		{
@@ -2147,7 +2147,7 @@ public:
 			WMsg("Pass 4 median-normalized innovation cue must restore >0.35 peak-valley contrast, got %.4f", medContrastPass4).c_str());
 
 		// (D) AlignedSharpness Precision Gate: reject spurious motion-only periodic spikes when alignedSharpness disagrees!
-		TdV2FrameRoleDetector detSpurious(2, fCfg);
+		QualityPattern::FrameRoleDetector detSpurious(2, fCfg);
 		for (uint64_t t = 0; t < 24u; ++t)
 		{
 			const bool fakeSpike = ((t % 4u) == 0u);

@@ -293,5 +293,46 @@ class RunComplianceTests(unittest.TestCase):
         self.assertIn('@("tools/check_bill_statements.py", "--enforce")', gate)
 
 
+class ReadmeCheckerMappingIsNarrowed(unittest.TestCase):
+    """SW-TOOLS T-13: check_readme_vs_code.py compares a module README's header metadata (slot, unit, order, status) and
+    the manifest's live files with MANIFEST.json (its docstring, checks 1-4). Base credits it for A8 and also for D1
+    (fallbacks visible), E3 (every setting in README + master list) and F1 (read + cite before claiming new), none of which
+    it inspects, so a clean README header turned those rows PASS. It may only be credited for A8, under a row named for
+    what it checks ("README metadata")."""
+
+    UNCHECKED = ("D1", "E3", "F1")
+
+    @staticmethod
+    def readme_checker():
+        hits = [entry for entry in RC.TOOLS + RC.FULL_SCAN_TOOLS if entry[1] == "check_readme_vs_code.py"]
+        if len(hits) != 1:
+            raise AssertionError("check_readme_vs_code.py registered %d times" % len(hits))
+        return hits[0][0]
+
+    def test_the_readme_checker_is_credited_for_a8_only(self):
+        name = self.readme_checker()
+        credited = [pid for pid, _title, checkers in RC.DOC124_PRINCIPLE_MAP if name in checkers]
+        self.assertEqual(credited, ["A8"])
+
+    def test_the_row_is_named_readme_metadata(self):
+        # The rename may sit on the checker's row in the tool table or on the P-id row that credits it.
+        name = self.readme_checker()
+        titles = [title for _pid, title, checkers in RC.DOC124_PRINCIPLE_MAP if name in checkers]
+        self.assertTrue(any("README metadata" in text for text in [name] + titles), (name, titles))
+
+    def test_the_uncredited_rows_do_not_pass_on_the_readme_checker(self):
+        # Full scan with only the README checker run (and passing): base prints PASS for D1, E3 and F1 on its result
+        # alone. Narrowed, those rows no longer list it, so its PASS cannot reach them (NOT-RUN / NOT-CHECKED instead).
+        # Negative control: A8 still reports the checker's PASS.
+        name = self.readme_checker()
+        lines = RC.format_doc124_table([{"name": name, "status": "PASS"}])
+        rows = {line.split()[0]: line for line in lines[2:] if line.strip()}
+        self.assertRegex(rows["A8"], r"^A8\s+PASS\b")
+        for pid in self.UNCHECKED:
+            with self.subTest(pid=pid):
+                self.assertNotRegex(rows[pid], r"^%s\s+PASS\b" % pid)
+                self.assertNotIn(name, rows[pid])
+
+
 if __name__ == "__main__":
     unittest.main()

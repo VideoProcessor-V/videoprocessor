@@ -280,6 +280,7 @@ namespace QueueKeyedMemoTestsNs
 		TEST_METHOD(PlanMissRefusedVisiblyNothingEvicted)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 3000);
 			std::atomic<int> calls{ 0 };
@@ -312,6 +313,7 @@ namespace QueueKeyedMemoTestsNs
 		{
 			int host = 0;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetHost(&host);
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 20);
@@ -486,6 +488,7 @@ namespace QueueKeyedMemoTestsNs
 		TEST_METHOD(GrantBetweenLevelsYieldsThatLevel)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDispatcherPresent(true);
 			const uint16_t ids[] = { uint16_t(kP10GrainSplit), uint16_t(kP11RegionBlockStats) };
 			const char* units[] = { kGrainUnit, kRegionUnit };
@@ -523,6 +526,7 @@ namespace QueueKeyedMemoTestsNs
 		TEST_METHOD(PlanConstrainsAcquire)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 6u << 20);
 			OwnerFill g;
@@ -552,6 +556,7 @@ namespace QueueKeyedMemoTestsNs
 		TEST_METHOD(AheadNeedDescribesTheRegisteredWork)
 		{
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetGpuDispatcherPresent(true);
 			m.SetGpuBudget(true, 1u << 30);
 			OwnerFill g;

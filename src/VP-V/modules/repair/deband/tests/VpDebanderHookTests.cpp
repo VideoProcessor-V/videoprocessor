@@ -970,6 +970,7 @@ namespace VideoProcessorTest
 
 			// 4. Negative control (b): unregistered kBandMemo visibly falls back and preserves output parity.
 			VpSkeleton::SkeletonMemo unregMemo;
+			unregMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			VpDebander::Params unregParams = params;
 			unregParams.memo = &unregMemo;
 			DebandGuard debandUnreg(gpu);
@@ -1461,6 +1462,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(debandNull.mod.LastGrainGuardFallback().empty(), L"memo=nullptr records visible fallback reason");
 
 				VpSkeleton::SkeletonMemo emptyMemo;
+				emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				VpDebander::Params emptyParams = params;
 				emptyParams.memo = &emptyMemo;
 				DebandGuard debandEmpty(gpu);

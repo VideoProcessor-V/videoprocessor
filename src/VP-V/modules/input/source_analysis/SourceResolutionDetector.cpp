@@ -1,6 +1,9 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include "pch.h"
 #include "SourceResolutionDetector.h"
 #include <VP-V/core/OnePole.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1964,7 +1967,11 @@ namespace SourceResolution
 		if (!runs.empty() && sequence <= runs.back().second) return false;   // seen already
 		Seen(sequence);
 		if (pattern.empty()) return false;
-		const double per = secondsPerFrame > 0.0 && secondsPerFrame < 1.0 ? secondsPerFrame : 1.0 / 24.0;
+		// SR-7: an unmeasured period is assumed (24 Hz) and reported through GeneralRate (the "rate assumed" status), not silent.
+		static GeneralRate::FallbackNotice periodNotice;
+		const bool periodMeasured = GeneralRate::NoteFallback(periodNotice, secondsPerFrame > 0.0 && secondsPerFrame < 1.0,
+			"frame cut judge period", 24.0);
+		const double per = periodMeasured ? secondsPerFrame : 1.0 / 24.0;
 		double sum = 0.0;
 		for (double v : pattern) sum += v;
 		// A dark frame is not compared (as the tracker's Dark).

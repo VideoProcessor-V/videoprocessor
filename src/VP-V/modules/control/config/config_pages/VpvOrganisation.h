@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP-V Config organisation (organisation passes 1 and 2, 2026-10-24; docs/settings/organisation.md).
@@ -20,11 +22,13 @@
 //             "config.vprenderer.<key>" or "config.vprenderer.<key>.<part>");
 //   Hide    - upstream rows hidden while the VP-V pathway is on (headings of hidden rows);
 //   Note    - a line of help text.
-// Upstream controls MOVE (one live control per key, never a copy); they stay bound to the
-// Rendering page's selected profile, which the VP-V profile picker follows. The rows of keys a
-// VP-V toggle owns are hidden wherever they are while the VP-V pathway is on (the toggle is the
-// one live control); the rows of TIER keys move into the unit's "Set by the tier" card and are the
-// one control for those keys (locked to the tier until Custom).
+// Where these cards live (updated 2026-12-05; the earlier "upstream controls MOVE onto the VP-V
+// page" model is superseded): the cards are shown in the detached VP-V settings dialog (backed by
+// vpv.cfg), never on Bill's Rendering/Queue pages, and nothing is added to Bill's navigation.
+// Bill controls that VP-V manages stay on Bill's page, greyed with a pointer ("Managed by VP-V:
+// change it on the VP-V page"; ManagedBillGrey in VpvSection.cpp, VpvQueueBillGrey.h for Queue).
+// Row/Section/Hide items are looked up in the dialog's upstreamRoot and are listed as "missing"
+// when that root does not hold them. The Original pathway shows Bill's page exactly.
 //
 // A card's lock (the master -> derived rule):
 //   Tier     - locked to the unit's tier; Custom unlocks; unticking Custom puts the tier back;
@@ -127,11 +131,14 @@ namespace Vpv
 			{ "motion", "shaping", "De-judder shaping (yours; the slider does not set these)",
 				"Fade matching, pulldown handling and the motion-vector options: independent of the amount.", true, false, {
 				{ K::Section, "dejudder" }, { K::Toggle, "dejudder_estimate_ahead" }, { K::Toggle, "optical_flow_on_demand" },
+				{ K::Toggle, "motion_estimate_ahead_spare" },
 				{ K::Row, "optical_flow_global" }, { K::Row, "optical_flow_global_fallback" }, { K::Row, "optical_flow_fb_check" },
 				{ K::Row, "source_class" } } },
 			{ "motion", "render_ahead_tuning", "Render ahead: tuning", "How render ahead budgets its early frames. Used only while render ahead is on.", true, false, {
 				{ K::Row, "dejudder_gate" }, { K::Row, "render_ahead_utilisation" }, { K::Row, "render_ahead_queue_credit" } },
 				{ L::Feature, "Render ahead", "render_ahead", nullptr, "off", "off" } },
+			{ "motion", "fast_objects", "Fast objects", "Tuning of the parked fast-object tracker (not wired to the picture yet).", true, false, {
+				{ K::Number, "fast_object_storm_ceiling" } } },
 			{ "motion", "easing_tuning", "Per-shot easing: tuning", "How strongly and how quickly the de-judder eases per shot. Used only while easing is on.", true, false, {
 				{ K::Row, "intent_motion_policy" }, { K::Row, "intent_motion_min" }, { K::Row, "intent_motion_min_shot_s" },
 				{ K::Row, "intent_ease_s" } },
@@ -140,7 +147,7 @@ namespace Vpv
 			// ---- Repair ----
 			{ "repair", "temporal_detail", "Temporal detail",
 				"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-				"Off by default (library ready; not wired to live renderer yet - connects at Wave 4-6 integration).", false, false, {
+				"Off by default (read path wired (shadow); picture pass not connected yet).", false, false, {
 				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } } },
 			{ "repair", "deband", "Deband",
 				"VP's debander: removes banding from compressed sources and leaves film grain alone.", false, false, {
@@ -224,13 +231,8 @@ namespace Vpv
 				{ K::Note, "Full precision (32-bit float intermediates) is chosen once for every tier, on the Overview tab." } } },
 			{ "colour", "sdr", "SDR tone shape", "A gentle highlight knee for SDR sources.", false, false, {
 				{ K::Toggle, "sdr_tone_shape" } } },
-			{ "colour", "room", "Room-light adaptation (experimental)",
-				"Adjusts black and contrast to the room light the sensor measures. The room and the light sensor are set on "
-				"this page's System > Room Light Sensor card.", false, false, {
-				{ K::Toggle, "ambient_adapt" } },
-				{ L::ReplacedBy, "CAM16 Appearance", "appearance", nullptr, "on", "off", { "ambient_adapt" } } },
 			{ "colour", "appearance", "Room and appearance (experimental)",
-				"Adapts the picture to the room and to the screen white (CAM16). While on it replaces the gamma boost and the saturation steps and takes over from room-light adaptation.", false, false, {
+				"Adapts the picture to the room and to the screen white (CAM16). While on it replaces the gamma boost and the saturation steps.", false, false, {
 				{ K::Toggle, "appearance" }, { K::Toggle, "appearance_room" }, { K::Number, "appearance_strength" }, { K::Number, "appearance_screen_white_nits" },
 				{ K::Note, "@appearance_status" } },
 				{ L::Feature, "CAM16 Appearance", "appearance", nullptr, "off", "off",
@@ -244,10 +246,9 @@ namespace Vpv
 			{ "colour", "sdr_tuning", "SDR tone shape: values", "Where the highlight knee starts and how strong it is. Used only while SDR tone shape is on.", true, false, {
 				{ K::Section, "sdrHighlights" } },
 				{ L::Feature, "SDR tone shape", "sdr_tone_shape", nullptr, "off", "off" } },
-			{ "colour", "room_tuning", "Room-light adaptation: values", "How strongly and how fast the picture follows the room light. Used only while room-light adaptation is on.", true, false, {
-				{ K::Row, "ambient_adapt_strength" }, { K::Row, "ambient_screen_reflect" }, { K::Row, "ambient_max_black_nits" },
-				{ K::Row, "ambient_tau_up_s" }, { K::Row, "ambient_tau_down_s" } },
-				{ L::Feature, "Room-light adaptation", "ambient_adapt", nullptr, "off", "off", {}, "appearance", "CAM16 Appearance" } },
+			{ "colour", "room_tuning", "Room light: values", "How the room light sensor reading becomes a screen veil and how fast it is followed. Read by CAM16 appearance and by the LED shadow cap (black protection: protect shadows from LED dimming).", true, false, {
+				{ K::Row, "ambient_screen_reflect" }, { K::Row, "ambient_max_black_nits" },
+				{ K::Row, "ambient_tau_up_s" }, { K::Row, "ambient_tau_down_s" } } },
 			{ "colour", "appearance_tuning", "Room and appearance: tuning", "Measurement and reference-mode options for CAM16 appearance. Used only while CAM16 Appearance is on.", true, false, {
 				{ K::Toggle, "appearance_screen_white_measured" }, { K::Toggle, "appearance_honour_l11" } },
 				{ L::Feature, "CAM16 Appearance", "appearance", nullptr, "off", "off" } },

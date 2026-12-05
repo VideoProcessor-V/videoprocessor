@@ -265,7 +265,9 @@ namespace Vpv
 				// provenance is unknown: refused and counted (aheadEpochRace), never stamped with a guess.
 				const uint64_t e0 = engine.FieldEra();
 				VpMotion::FlowView v;
-				if (!engine.FlowOf(seq, v))
+				// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads its OWN optical-flow pair (CameraFlowOf: its own unhinted
+				// session), never the shared hinted one the de-judder reads; a pair without a camera stream is NoPair, shown.
+				if (!engine.CameraFlowOf(seq, v))
 					return CameraLink::AheadRefusal::NoPair;
 				const uint64_t e1 = engine.FieldEra();
 				if (e0 != e1)
@@ -545,7 +547,7 @@ namespace Vpv
 			VpMotion::SeedField sf;
 			if (latest == 0)
 				return false;
-			if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)
+			if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)   // P-NVOF-SPLIT: camera stream only
 			{
 				st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
 				return false;
@@ -719,12 +721,12 @@ namespace Vpv
 				for (uint64_t s = first; s <= latest && latest != 0; ++s)
 				{
 					VpMotion::SeedField sf;   // F2: a frame has a fit input only when its pair has a seed
-					if (engine->SeedFieldOf(s, sf))
+					if (engine->CameraSeedFieldOf(s, sf))
 						st.lane.NoteField(s);
 				}
 				{
 					VpMotion::SeedField sf;
-					if (latest != 0 && !engine->SeedFieldOf(latest, sf))
+					if (latest != 0 && !engine->CameraSeedFieldOf(latest, sf))
 						st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
 					else if (latest != 0)
 						st.seedProblem.clear();

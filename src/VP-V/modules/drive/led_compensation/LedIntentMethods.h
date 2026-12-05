@@ -11,7 +11,12 @@ namespace Vpv
 {
 	namespace LedIntent
 	{
-		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& settings, bool appearanceActive = false);
+		// The LED shadow cap's ambient term: the room_light veil (RoomLight::VeilNits) while led_protect is on and the record is
+		// valid and not lost, and only when it exceeds the display black; otherwise 0.
+		double RoomLightAmbientBlackNits(const RoomLight::Record& r, double reflectNitsPerLux, double maxBlackNits,
+			double displayBlackNits, bool ledProtect);
+
+		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& settings);
 
 		double TargetBlackNits(LedIntentState& ledIntent, MotionIntentState& motionIntent,
 			double sdrBlackNits, uint64_t sourceSequence);

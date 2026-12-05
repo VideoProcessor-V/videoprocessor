@@ -23,7 +23,8 @@
 //         (c) face_detect = on + analysis_lane = on + Original pathway -> forced OFF;
 //         (d) live on -> off & teardown -> removes tap sink and owner fill, joins worker cleanly;
 //         (e) SkeletonModule::OnQueue Reset clears face producer monotonic seq tracking across restarts;
-//         (f) VpvSchemaValidation (face_detect valid/invalid) & VpvSection.cpp ("expert.face_detect") wiring.
+//         (f) VpvSchemaValidation (face_detect valid/invalid) & the settings model the "expert.face_detect" control drives
+//             (on / key removed / Original; the dialog itself is VpvConfigTests testFaceDetectDeveloperControl).
 //   - FaceMaskModelCorpusTests (Category "Corpus", guarded 1:1 by HardwarePrerequisites::RequireOrSkip(Kind::Corpus)):
 //       * Real YuNet ONNX weights (VP_FACE_MODEL) on procedural two-face and no-face 1080p fixtures, OwnerFill, and
 //         threaded skip non-vacuity.
@@ -123,15 +124,6 @@ namespace VideoProcessorTest
 			return false;
 		}
 
-		std::string ReadWholeUtf8File(const std::wstring& path)
-		{
-			std::ifstream in(path, std::ios::binary);
-			if (!in) return std::string();
-			std::ostringstream ss;
-			ss << in.rdbuf();
-			return ss.str();
-		}
-
 		// Synthetic head buffers: every anchor score 0 except explicitly populated anchors.
 		struct SyntheticHeads {
 			std::vector<float> cls[3], obj[3], bbox[3];
@@ -154,7 +146,10 @@ namespace VideoProcessorTest
 				cls[head][k] = clsV;
 				obj[head][k] = objV;
 				float* b = &bbox[head][4 * k];
-				b[0] = b0; b[1] = b1; b[2] = b2; b[3] = b3;
+				b[0] = b0;
+				b[1] = b1;
+				b[2] = b2;
+				b[3] = b3;
 			}
 			FaceMask::HeadOutputs View() const
 			{
@@ -317,13 +312,21 @@ namespace VideoProcessorTest
 			const int sizes[4][2] = { { 1920, 1080 }, { 3840, 2160 }, { 1280, 720 }, { 1918, 1077 } };
 			for (const auto& s : sizes)
 			{
-				Dims dims; dims.width = uint32_t(s[0]); dims.height = uint32_t(s[1]);
-				FaceMask::Grid g; g.width = s[0]; g.height = s[1];
+				Dims dims;
+				dims.width = uint32_t(s[0]);
+				dims.height = uint32_t(s[1]);
+				FaceMask::Grid g;
+				g.width = s[0];
+				g.height = s[1];
 				Assert::AreEqual(uint64_t(g.PayloadBytes()), BytesOf(d.size, dims), L"declared size == Pack() size");
 			}
-			FaceMask::Grid g; g.width = 1920; g.height = 1080;
-			Assert::AreEqual(120, g.CellsW()); Assert::AreEqual(68, g.CellsH());
-			Assert::AreEqual(480, g.SoftW()); Assert::AreEqual(270, g.SoftH());
+			FaceMask::Grid g;
+			g.width = 1920;
+			g.height = 1080;
+			Assert::AreEqual(120, g.CellsW());
+			Assert::AreEqual(68, g.CellsH());
+			Assert::AreEqual(480, g.SoftW());
+			Assert::AreEqual(270, g.SoftH());
 		}
 
 		TEST_METHOD(FaceMaskIsDerivedNotJobbedOwnedByTheFaceUnitAndHasFiveDeclaredReaders)
@@ -352,7 +355,13 @@ namespace VideoProcessorTest
 			for (const ConsumerRow* r : declaredRows)
 			{
 				Assert::AreEqual(std::string(FaceMask::kFallbackId), std::string(r->fallbackId));
-				Assert::IsNotNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": declared only until wired with its own switch").c_str());
+				// FP4: the temporal-detail face readers (rows 32 / 33) are read by the TD host unit (shadow, face_detect on), so they are wired;
+				// the scaler / sharpening / dither readers stay declared only until wired with their own switch.
+				const bool tdFamily = r->family != nullptr && std::string(r->family) == "temporal detail";
+				if (tdFamily)
+					Assert::IsNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": wired by the TD host unit (FP4)").c_str());
+				else
+					Assert::IsNotNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": declared only until wired with its own switch").c_str());
 				Assert::IsNotNull(FallbackCatalog::FindProductEntry(r->fallbackId));
 			}
 			// ConsumersOf merges TD luma + TD chroma under the shared "temporal detail" family -> 4 distinct families.
@@ -387,7 +396,9 @@ namespace VideoProcessorTest
 			FaceMask::ModelInput m;
 			const FaceFixture::Plane flat = FaceFixture::UniformPlane(1920, 1080, 502u);   // 10-bit code 502 = gray 127.5
 			Assert::IsTrue(FaceMask::BuildModelInput(flat.View(1), 640, m));
-			Assert::AreEqual(640, m.width); Assert::AreEqual(384, m.height); Assert::AreEqual(360, m.usedHeight);
+			Assert::AreEqual(640, m.width);
+			Assert::AreEqual(384, m.height);
+			Assert::AreEqual(360, m.usedHeight);
 			const size_t plane = size_t(640) * 384;
 			Assert::AreEqual(size_t(3) * plane, m.planes.size());
 			Assert::AreEqual(127.5f, m.planes[size_t(100) * 640 + 100], 0.01f);
@@ -396,7 +407,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0f, m.planes[size_t(370) * 640 + 10], L"padding rows are black");
 			const FaceFixture::Plane clip = FaceFixture::UniformPlane(64, 64, 1019u);   // above 940 clips to 255
 			Assert::IsTrue(FaceMask::BuildModelInput(clip.View(1), 640, m));
-			Assert::AreEqual(64, m.width); Assert::AreEqual(255.0f, m.planes[0]);
+			Assert::AreEqual(64, m.width);
+			Assert::AreEqual(255.0f, m.planes[0]);
 			Assert::IsFalse(FaceMask::BuildModelInput(VpSkeleton::SourceFrameView(), 640, m), L"an invalid view is refused");
 		}
 
@@ -413,8 +425,10 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t(2), boxes.size());
 			Assert::AreEqual(0.9f, boxes[0].score, 1e-5f, L"sorted by score: sqrt(0.81 x 1)");
 			const float w = std::exp(1.0f) * 16.0f, hh = std::exp(1.2f) * 16.0f;
-			Assert::AreEqual(328.0f - w / 2, boxes[0].x0, 1e-3f); Assert::AreEqual(164.0f - hh / 2, boxes[0].y0, 1e-3f);
-			Assert::AreEqual(328.0f + w / 2, boxes[0].x1, 1e-3f); Assert::AreEqual(164.0f + hh / 2, boxes[0].y1, 1e-3f);
+			Assert::AreEqual(328.0f - w / 2, boxes[0].x0, 1e-3f);
+			Assert::AreEqual(164.0f - hh / 2, boxes[0].y0, 1e-3f);
+			Assert::AreEqual(328.0f + w / 2, boxes[0].x1, 1e-3f);
+			Assert::AreEqual(164.0f + hh / 2, boxes[0].y1, 1e-3f);
 			Assert::AreEqual(0.9f, boxes[1].score, 1e-5f);
 			Assert::AreEqual(96.0f, (boxes[1].x0 + boxes[1].x1) / 2, 1e-3f);
 			FaceMask::HeadOutputs bad = h.View();
@@ -424,12 +438,22 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(CellsAreScoreTimesCoverageAndTheSoftMaskFeathersOutsideTheEllipse)
 		{
-			FaceMask::Grid g; g.width = 160; g.height = 96;
-			FaceMask::Box b; b.x0 = 32; b.y0 = 16; b.x1 = 72; b.y1 = 64; b.score = 0.8f;
+			FaceMask::Grid g;
+			g.width = 160;
+			g.height = 96;
+			FaceMask::Box b;
+			b.x0 = 32;
+			b.y0 = 16;
+			b.x1 = 72;
+			b.y1 = 64;
+			b.score = 0.8f;
 			std::vector<FaceMask::Box> boxes(1, b);
 			std::vector<uint8_t> out;
 			FaceMask::Pack(g, boxes, FaceMask::kDetectorRan, out);
-			FaceMask::View v; v.data = out.data(); v.bytes = out.size(); v.grid = g;
+			FaceMask::View v;
+			v.data = out.data();
+			v.bytes = out.size();
+			v.grid = g;
 			Assert::IsTrue(v.Valid());
 			Assert::IsTrue(v.DetectorRan());
 			Assert::AreEqual(1, v.FaceCount());
@@ -446,13 +470,16 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, int(s[(4 / 4) * sw + (140 / 4)]), L"far away = 0");
 			const int tx = (72 + 2) / 4, ty = 40 / 4;
 			Assert::IsTrue(s[ty * sw + tx] > 0 && s[ty * sw + tx] < 204, L"feather ramps down outside the ellipse");
-			FaceMask::View wrong = v; wrong.grid.width = 176;
+			FaceMask::View wrong = v;
+			wrong.grid.width = 176;
 			Assert::IsFalse(wrong.Valid());
 		}
 
 		TEST_METHOD(PackSetsTruncatedFlagAboveMaxFacesEvenWhenCallerFlagsAreZero)
 		{
-			FaceMask::Grid g; g.width = 512; g.height = 512;
+			FaceMask::Grid g;
+			g.width = 512;
+			g.height = 512;
 
 			// Negative control: exactly kMaxFaces (32) boxes with flags == 0 must NOT set kTruncated.
 			std::vector<FaceMask::Box> exact(static_cast<size_t>(FaceMask::kMaxFaces));
@@ -464,7 +491,10 @@ namespace VideoProcessorTest
 			}
 			std::vector<uint8_t> exactBytes;
 			FaceMask::Pack(g, exact, 0u, exactBytes);
-			FaceMask::View ev; ev.data = exactBytes.data(); ev.bytes = exactBytes.size(); ev.grid = g;
+			FaceMask::View ev;
+			ev.data = exactBytes.data();
+			ev.bytes = exactBytes.size();
+			ev.grid = g;
 			Assert::IsTrue(ev.Valid());
 			Assert::AreEqual(FaceMask::kMaxFaces, ev.FaceCount());
 			Assert::AreEqual(0, int(ev.Flags() & FaceMask::kTruncated),
@@ -480,7 +510,10 @@ namespace VideoProcessorTest
 			}
 			std::vector<uint8_t> overBytes;
 			FaceMask::Pack(g, over, 0u, overBytes);
-			FaceMask::View ov; ov.data = overBytes.data(); ov.bytes = overBytes.size(); ov.grid = g;
+			FaceMask::View ov;
+			ov.data = overBytes.data();
+			ov.bytes = overBytes.size();
+			ov.grid = g;
 			Assert::IsTrue(ov.Valid());
 			Assert::AreEqual(FaceMask::kMaxFaces, ov.FaceCount());
 			Assert::IsTrue((ov.Flags() & FaceMask::kTruncated) != 0,
@@ -565,7 +598,11 @@ namespace VideoProcessorTest
 
 			const VpSkeleton::AcquireResult got = memo.Acquire(VpSkeleton::kFaceMask, 11u, VpSkeleton::AcquireForm::Cpu);
 			Assert::IsTrue(got.Ok());
-			FaceMask::View view; view.data = got.cpu; view.bytes = got.cpuBytes; view.grid.width = 128; view.grid.height = 128;
+			FaceMask::View view;
+			view.data = got.cpu;
+			view.bytes = got.cpuBytes;
+			view.grid.width = 128;
+			view.grid.height = 128;
 			Assert::IsTrue(view.Valid() && view.DetectorRan());
 			Assert::AreEqual(FaceMask::kMaxFaces, view.FaceCount());
 			Assert::IsTrue((view.Flags() & FaceMask::kTruncated) != 0);
@@ -640,7 +677,11 @@ namespace VideoProcessorTest
 			prod->Offer(plane.View(1));
 			const AcquireResult postResetServed = memo.Acquire(kFaceMask, 1u, AcquireForm::Cpu);
 			Assert::IsTrue(postResetServed.Ok(), L"restarted seq=1 serves cleanly once offered");
-			FaceMask::View v; v.data = postResetServed.cpu; v.bytes = postResetServed.cpuBytes; v.grid.width = 128; v.grid.height = 128;
+			FaceMask::View v;
+			v.data = postResetServed.cpu;
+			v.bytes = postResetServed.cpuBytes;
+			v.grid.width = 128;
+			v.grid.height = 128;
 			Assert::IsTrue(v.Valid() && v.FaceCount() == 2);
 		}
 
@@ -689,8 +730,13 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireResult skippedAcq = memo.Acquire(VpSkeleton::kFaceMask, sampleSkippedSeq, VpSkeleton::AcquireForm::Cpu);
 			Assert::IsFalse(skippedAcq.Ok());
 			Assert::IsTrue(skippedAcq.cause == VpSkeleton::AcquireCause::OwnerDeclined);
-			Assert::IsTrue(memo.LastCause(VpSkeleton::kFaceMask).find("Faces: not detected (detector did not reach this frame)") != std::string::npos,
-				FaceWide(memo.LastCause(VpSkeleton::kFaceMask)).c_str());
+			// LS-IN-SIDT3 C12: the exact cause line, not a contains-match. Composition (SkeletonMemo::Fail + the declining fill's reason):
+			// "<AcquireCause token>, frame <seq>" then " (<declineReason>)"; the owner fill's reason for Absence::NotRun is
+			// "Faces: not detected (<Absence token>)". Fails if: the frame number, the cause token or the NotRun reason changes, or text is
+			// prepended / appended to the line (all of which the former find() accepted).
+			const std::string expectedCause = "owner fill declined, frame " + std::to_string(sampleSkippedSeq) +
+				" (Faces: not detected (detector did not reach this frame))";
+			Assert::AreEqual(expectedCause, memo.LastCause(VpSkeleton::kFaceMask), FaceWide(memo.LastCause(VpSkeleton::kFaceMask)).c_str());
 			prod->Stop();
 		}
 
@@ -934,17 +980,25 @@ namespace VideoProcessorTest
 				Assert::IsFalse(Vpv::Schema::ValidateVpvConfig(cfg, err), L"invalid face_detect must fail ValidateVpvConfig");
 			}
 
-			// VpvSection.cpp Developer control contract ("expert.face_detect" -> [vpv.skeleton] face_detect, Original greyed).
-			const std::wstring vpvSectionPath = FaceFixture::RepoRoot() + L"\\src\\VP-V\\modules\\control\\config\\config_pages\\VpvSection.cpp";
-			const std::string src = ReadWholeUtf8File(vpvSectionPath);
-			Assert::IsFalse(src.empty(), L"VpvSection.cpp readable");
-			Assert::IsTrue(src.find("ObjectName(QStringLiteral(\"expert.face_detect\"))") != std::string::npos,
-				L"VpvSection.cpp declares expert.face_detect control");
-			Assert::IsTrue(src.find("setValue(skelSection, QStringLiteral(\"face_detect\"), on ? QStringLiteral(\"on\") : QString())") != std::string::npos,
-				L"expert.face_detect writes [vpv.skeleton] face_detect = on and removes key when off");
-			Assert::IsTrue(src.find("getSec(skelSection, \"face_detect\")") != std::string::npos);
-			Assert::IsTrue(src.find("faceDetect->setEnabled(!original)") != std::string::npos,
-				L"expert.face_detect is disabled on the Original pathway");
+			// LS-IN-SIDT3 C11: the VpvSection.cpp SOURCE GREP was replaced by the model the control drives. The Developer control
+			// "expert.face_detect" writes [vpv.skeleton] face_detect = on when checked, REMOVES the key when unchecked, and is greyed on
+			// the Original pathway; the dialog itself (checkbox, save, reopen, Original grey reason) is exercised by VpvConfigTests
+			// testFaceDetectDeveloperControl (Qt, run_config_tests.ps1). Here: the states that control can leave in the file read back
+			// as the settings model says, through the same parser the skeleton uses (Vpv::Skeleton::Parse).
+			// Fails if: the parser ignores face_detect = on, treats the removed key as on, reports the key as unknown, or lets the
+			// Original pathway produce faces.
+			const Vpv::Skeleton::Settings checkedState = ParseFaceSkeletonCfg("[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
+			Assert::IsTrue(checkedState.faceDetect, L"checked: face_detect = on reads as on");
+			Assert::IsTrue(checkedState.FaceWanted(), L"checked with the lane on: faces are produced");
+			Assert::IsTrue(checkedState.laneProblems.empty(), L"face_detect is a known [vpv.skeleton] key (no problem line)");
+			const Vpv::Skeleton::Settings uncheckedState = ParseFaceSkeletonCfg("[vpv.skeleton]\nanalysis_lane = on\n");
+			Assert::IsFalse(uncheckedState.faceDetect, L"unchecked: the removed key reads as off (default)");
+			Assert::IsFalse(uncheckedState.FaceWanted());
+			Assert::IsTrue(uncheckedState.laneProblems.empty());
+			const Vpv::Skeleton::Settings originalState =
+				ParseFaceSkeletonCfg("[vpv]\npipeline_original_pathway = on\n[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
+			Assert::IsTrue(originalState.originalPathway, L"fixture: the Original pathway is read");
+			Assert::IsFalse(originalState.FaceWanted(), L"Original pathway: no faces whatever the (greyed) control left in the file");
 		}
 	};
 
@@ -969,7 +1023,11 @@ namespace VideoProcessorTest
 			Assert::IsTrue(p.Lookup(7, r));
 			Assert::IsTrue(r.absence == FaceMask::Absence::None,
 				FaceWide(std::string("present: ") + FaceMask::Token(r.absence) + " " + p.DetectorError()).c_str());
-			FaceMask::View v; v.data = r.bytes.data(); v.bytes = r.bytes.size(); v.grid.width = 1920; v.grid.height = 1080;
+			FaceMask::View v;
+			v.data = r.bytes.data();
+			v.bytes = r.bytes.size();
+			v.grid.width = 1920;
+			v.grid.height = 1080;
 			Assert::IsTrue(v.Valid() && v.DetectorRan());
 			Assert::AreEqual(2, v.FaceCount(), L"two faces drawn, two found");
 			size_t n = 0;
@@ -1011,7 +1069,11 @@ namespace VideoProcessorTest
 			FaceMask::Producer::Result r;
 			Assert::IsTrue(p.Lookup(3, r));
 			Assert::IsTrue(r.absence == FaceMask::Absence::None, L"ran: zero faces is a real answer, not an absence");
-			FaceMask::View v; v.data = r.bytes.data(); v.bytes = r.bytes.size(); v.grid.width = 1920; v.grid.height = 1080;
+			FaceMask::View v;
+			v.data = r.bytes.data();
+			v.bytes = r.bytes.size();
+			v.grid.width = 1920;
+			v.grid.height = 1080;
 			Assert::IsTrue(v.Valid() && v.DetectorRan());
 			Assert::AreEqual(0, v.FaceCount());
 			for (size_t i = 0; i < v.grid.Cells(); ++i)
@@ -1040,7 +1102,11 @@ namespace VideoProcessorTest
 			producer->Offer(plane.View(11));
 			const AcquireResult got = m.Acquire(kFaceMask, 11u, AcquireForm::Cpu);
 			Assert::IsTrue(got.Ok(), L"served after the run (the pending did not latch)");
-			FaceMask::View v; v.data = got.cpu; v.bytes = got.cpuBytes; v.grid.width = 1920; v.grid.height = 1080;
+			FaceMask::View v;
+			v.data = got.cpu;
+			v.bytes = got.cpuBytes;
+			v.grid.width = 1920;
+			v.grid.height = 1080;
 			Assert::IsTrue(v.Valid() && v.FaceCount() == 2);
 			const AcquireResult again = m.Acquire(kFaceMask, 11u, AcquireForm::Cpu);
 			Assert::IsTrue(again.status == AcquireStatus::Reused, L"computed once per frame, then reused");

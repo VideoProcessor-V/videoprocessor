@@ -3,6 +3,7 @@
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
@@ -10,6 +11,8 @@
 #include <libplacebo/gpu.h>
 #include <libplacebo/renderer.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 // fx/dv-frame-quiet: no native D3D11 work inside libplacebo's frame, and the source-resolution
@@ -39,7 +42,17 @@ namespace FrameQuiet
 	// worker in milliseconds, and applied at frame s + D. Frames, not seconds: general over frame rates.
 	// A result that still arrives after its release point is counted as a missed wait (Reproducible()
 	// turns false, Describe says so): the lead is a margin, and a miss is visible.
-	inline uint32_t LeadFrames() { return 8; }
+	//
+	// SR-7 (owner: a FIXED TIME): the lead is kLeadSeconds, 8 frames at the 24p film design rate (FrameQuietLead.h, refs/121 D-2),
+	// so lead = max(1, round(kLeadSeconds * rateHz)). An unmeasured rate (<= 0 or not finite) keeps 8 and is reported through
+	// GeneralRate (site "frame quiet lead"). The monitor's held ring is sized from the lead at the highest accepted source rate.
+	inline uint32_t LeadFrames(double rateHz)
+	{
+		static GeneralRate::FallbackNotice notice;
+		const bool measured = GeneralRate::NoteFallback(notice, rateHz > 0.0 && std::isfinite(rateHz), "frame quiet lead", kDesignRateHz);
+		return measured ? LeadFramesAt(rateHz) : kDesignLeadFrames;
+	}
+	inline uint32_t LeadFrames() { return kDesignLeadFrames; }   // the design lead (rate not measured)
 
 	// Source seconds for the monitor's frame-bound mode: the frames elapsed times the source period (the
 	// measured rate), never the wall clock. A rate that is unknown (0) holds the time still, a sequence
@@ -135,13 +148,13 @@ namespace FrameQuiet
 		{
 			if (!frameBound)
 			{
-				monitor.SetFrameBound(false, LeadFrames());   // idempotent
+				monitor.SetFrameBound(false, LeadFrames(sourceRateHz));   // idempotent
 				time.Reset();
 				boundNow = false;
 				monitor.Frame(armedGpu, dispatch, image, sequence, wallSeconds);
 				return;
 			}
-			monitor.SetFrameBound(true, LeadFrames());   // idempotent
+			monitor.SetFrameBound(true, LeadFrames(sourceRateHz));   // idempotent
 			boundNow = true;
 			time.Advance(sequence, sourceRateHz);
 			frame = image;

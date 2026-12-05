@@ -28,7 +28,7 @@ Layout and the reader's `View` (magic, version, grid check): `FaceMask.h`. Unit 
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `face_detect` | [vpv.skeleton] | enum | off, on | off | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached or evicted; stopping); Ctrl+I `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
+| `face_detect` | [vpv.skeleton] | enum | off, on | off | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached or evicted; stopping); `skeleton status` / Ctrl+Alt+D `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
 
 `face_detect = on` needs the analysis lane (`analysis_lane = on`). An invalid value keeps off and is listed with the lane's key problems.
 
@@ -37,7 +37,7 @@ Layout and the reader's `View` (magic, version, grid check): `FaceMask.h`. Unit 
 | case | what the reader gets | where it shows |
 |---|---|---|
 | `face_detect = off` (default) | no owner fill: `NoOwnerFill`; nothing decoded, no thread, no cost | memo "skeleton acquire face.mask" line if a reader asks |
-| runtime / DirectML / model missing, no DirectML device, render adapter unknown or not found (the detector never runs on another adapter) | declined, `Faces: not detected (<reason>)` | Fallbacks `product.face_mask`, Ctrl+I `faces:` line, Config status |
+| runtime / DirectML / model missing, no DirectML device, render adapter unknown or not found (the detector never runs on another adapter) | declined, `Faces: not detected (<reason>)` | Fallbacks `product.face_mask`, `skeleton status` / Ctrl+Alt+D `faces:` line, Config status |
 | run failed for a frame | declined for that frame (not latched) | as above |
 | frame not reached yet | non-latched pending (`ReadbackPending`), retried at the next Acquire | memo line while it lasts |
 | frame skipped by the mailbox | declined, `Faces: not detected (detector did not reach this frame)` (`NotRun`) | as above |

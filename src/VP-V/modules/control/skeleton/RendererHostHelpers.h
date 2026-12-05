@@ -8,6 +8,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/vprenderer/FeatureTextureIdle.h>
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
@@ -82,13 +83,18 @@ namespace Vpv
 			const SourceResolutionMonitor::Monitor& sourceMonitor;
 			const std::string& debandLogged;
 			const VpDebander::Module& debander;
+			const FeatureTextureIdle::Releaser& debanderIdle;
 			bool detailPulseRuns = false;
 			const std::string& detailPulseLogged;
+			const FeatureTextureIdle::Releaser& detailPulseIdle;
 			bool textureRestoreRuns = false;
 			const std::string& textureRestoreLogged;
+			const FeatureTextureIdle::Releaser& textureRestoreIdle;
 			const std::string& textureRestoreFallback;
 			std::mutex& shaderStatusMutex;
 			std::vector<std::string>& activeCustomShaders;
+			bool originalPathway = false;
+			const std::string* detailPulseCropNote = nullptr;   // the detail pulse's crop product success line (status line only)
 		};
 
 		void PublishCustomShaderStatus(CustomShaderStatusHost& h);

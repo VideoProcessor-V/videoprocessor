@@ -576,7 +576,7 @@ void FinishGovernorPlan(const GovernorInput& in, const std::vector<size_t>& leve
     plan.lines.clear();
     uint64_t t = in.transientBytes;
     for (size_t i = 0; i < in.users.size(); ++i)
-        t += LevelBytes(in.users[i], level[i]);
+        t += CostBytes(in.users[i], level[i]);
     plan.totalBytes = t;
     plan.fits = t <= plan.budgetBytes;
     for (size_t i = 0; i < in.users.size(); ++i) {
@@ -609,10 +609,14 @@ GovernorPlan PlanVram(const GovernorInput& in, std::vector<size_t>* levels)
     GovernorPlan plan;
     plan.budgetBytes = GovernorBudget(in.card, in.ownUsageBytes, in.headroom);
     std::vector<size_t> level(in.users.size(), 0);
+    // CB-B-4: a user held at its last level (holdLevel) starts there and is never a shed candidate below.
+    for (size_t i = 0; i < in.users.size(); ++i)
+        if (in.users[i].holdLevel != VramUser::kNoHold && !in.users[i].levels.empty())
+            level[i] = in.users[i].holdLevel < in.users[i].levels.size() ? in.users[i].holdLevel : in.users[i].levels.size() - 1;
     auto total = [&]() {
         uint64_t t = in.transientBytes;
         for (size_t i = 0; i < in.users.size(); ++i)
-            t += LevelBytes(in.users[i], level[i]);
+            t += CostBytes(in.users[i], level[i]);
         return t;
     };
     // Deterministic shed rank: tier (T2 first), lossless before lossy, shed order, id.
@@ -633,6 +637,8 @@ GovernorPlan PlanVram(const GovernorInput& in, std::vector<size_t>* levels)
         for (size_t i = 0; i < in.users.size(); ++i) {
             if (level[i] + 1 >= in.users[i].levels.size())
                 continue;   // at its minimum (or fixed)
+            if (in.users[i].holdLevel != VramUser::kNoHold)
+                continue;   // CB-B-4: held at its current level while it still holds a shortfall
             if (pick == in.users.size() || before(i, pick))
                 pick = i;
         }

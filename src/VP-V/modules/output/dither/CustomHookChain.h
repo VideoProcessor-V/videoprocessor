@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <cstdint>
@@ -125,6 +127,10 @@ namespace CustomHookChain
         // this chain, so the renderer can confirm one is still in the frame's
         // hook list (it drops the sigma-delta on an unsupported code domain).
         bool IsQuantizerHook(const pl_hook* hook) const;
+
+        // True when an output quantiser (the sigma-delta) of this chain is compiled and not failed:
+        // the Ctrl+I dither line says "loaded" only then.
+        bool QuantizerLoaded() const;
 
         // W2-C8: the current value of a //!PARAM of the loaded output quantiser (the sigma-delta), as the hook holds it
         // (the rule's parameter or the shader's default). False when no quantiser is loaded or it has no such parameter.

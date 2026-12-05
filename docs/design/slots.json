@@ -364,6 +364,7 @@
         "dejudder_vector_smooth",
         "dejudder_verify",
         "dejudder_verify_share",
+        "fast_object_storm_ceiling",
         "general_rate_fixes",
         "motion_ahead_frames",
         "motion_engine",
@@ -552,6 +553,82 @@
       },
       "zone": "front_end",
       "movable": true
+    },
+    {
+      "id": "repair.temporal_detail",
+      "name": "Temporal detail (read path)",
+      "unit": "repair",
+      "side": "input",
+      "order": 75,
+      "status": "placeholder",
+      "hook_point": "prepass",
+      "purpose": "Recover detail the encoder quantised away by blending the same content from other frames, bounded by the coding quantisation cells (never grain, never across a focus change or a face). FP4: the READ PATH is wired in shadow (demand, the shared products P15 / P16 / focus map / face mask read per frame, status); the picture pass (TdV2GpuEngine) is NOT connected yet, so no picture pixel changes in any mode. Runs before deband.",
+      "contract": {
+        "input": "the source planes at the processing-entry size + the shared products frame pattern (P15), coding evidence (P16), focus map and face mask (when face_detect is on)",
+        "output": "today: none (shadow, read path only); when connected: same size and format, luma (and chroma) detail restored inside the quantisation cell",
+        "geometry": "active area; TD cells are 16-px cells derived from the delivered size",
+        "delay_share": "0 frames today (the read path asks for no look-ahead lead)",
+        "lookahead": "none today; the 6-ahead option and the render-ahead epoch key are later packages"
+      },
+      "settings_keys": [
+        "td_anchored_carry",
+        "td_bokeh_match_delta",
+        "td_chroma_weights",
+        "td_edge_upsample",
+        "td_hard_fb_gate",
+        "td_limit_kappa",
+        "td_mode",
+        "td_neighborhood_clamp",
+        "td_overlay",
+        "td_quality_signal",
+        "td_region_deband",
+        "td_region_tailoring",
+        "td_smooth_grain_guard",
+        "td_smooth_warp",
+        "td_solver",
+        "td_stats_pooling",
+        "td_subpixel_debias",
+        "temporal_detail",
+        "temporal_detail_boost",
+        "temporal_detail_boost_max",
+        "temporal_detail_max_age",
+        "temporal_detail_strength"
+      ],
+      "planned_keys": [],
+      "tiers": "none: temporal_detail is off by default in every tier (unaccepted feature, owner 2026-12-05: current defaults stay)",
+      "fallback": {
+        "entry": "Temporal detail: inactive (<reason>)",
+        "behaviour": "Off or the Original pathway: nothing runs and nothing is shown. Shadow / on: the Ctrl+I line says the picture pass is not connected and names every engaged stand-in; a missing shared product shows its named stand-in, never silence."
+      },
+      "upstream": [
+        "input.source_analysis",
+        "motion.estimation"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with temporal_detail off or on the Original pathway (no demand, no allocation, no product read)"
+        ],
+        "isolation": [
+          "TdHostConnection shadow demand and snapshot validity; the P16 / focus / face adapters at two raster sizes"
+        ],
+        "contract": [
+          "the VectorDemand TD want follows the host unit; the slot is ordered before deband"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "connect the picture pass (needs the td.anchor_refs ring)",
+        "how the focus map maps to TD's bokeh rule is left to the TD bokeh work"
+      ],
+      "decisions": [],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "front_end",
+      "movable": false
     },
     {
       "id": "repair.deband",
@@ -751,7 +828,7 @@
       "name": "4K route (entrance stage 2b)",
       "unit": "scaling",
       "side": "input",
-      "order": 100,
+      "order": 125,
       "status": "built",
       "hook_point": "prepass",
       "purpose": "Upscale planes to derived processing geometry = max(input, max(delivered, output)) via ScalerPass + HybridBlend (SourceGeometrySet ratios; never downscales an axis, zero fixed x2 shaders). Controlled by upscale_route (off | rebased_only | always_4k); off = zero GPU passes, byte-identical straight to output scaling.",
@@ -813,7 +890,7 @@
       "name": "Refine net",
       "unit": "scaling",
       "side": "input",
-      "order": 110,
+      "order": 127,
       "status": "placeholder",
       "hook_point": "prepass (VP NetRunner, once per source frame)",
       "purpose": "ONE refine net at the end of the 4K route, trained to the truth: inputs = picture + continuous per-axis scale (sx, sy) + A-ran flag. Corrects the combined artifacts of the fixed 1-D chain. Per-axis C is dropped (harmful in round 1).",
@@ -932,7 +1009,7 @@
       "name": "Shared scaler unit (ScalerPass)",
       "unit": "scaling",
       "side": "input",
-      "order": 125,
+      "order": 129,
       "status": "placeholder",
       "hook_point": "host",
       "purpose": "One shared separable scaler unit (ScalerPass + kernel table) that the scaling slots will call instead of each carrying its own copy (rule 20). Function-only today: nothing in the pipeline calls it yet, so it changes no picture.",
@@ -2242,8 +2319,7 @@
           "intent_content": "off",
           "intent_motion": "off",
           "intent_display": "off",
-          "intent_black": "off",
-          "ambient_adapt": "off"
+          "intent_black": "off"
         }
       },
       "zone": "host",

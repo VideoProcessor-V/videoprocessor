@@ -6,7 +6,7 @@ Usage: python -I tools/check_shared_units.py [--json] [--root PATH] [--strict]
                                              [--write-baseline] [--baseline FILE]
 
 Default run: report only, always exits 0. Every hit of a registered shared
-computation (units U1..U22 of doc 62/72; U17 is undefined/reserved) gets a role:
+computation (units U1..U28 of doc 62/72; U17 is undefined/reserved) gets a role:
 
   owner               inside the owning unit's folder (counted, not listed)
   declaration         catalogs, manifests, config, diagnostics, comment-only lines
@@ -232,6 +232,13 @@ REGISTRY = [
      "owning_unit": ["src/VP-V/modules/motion/estimation/composed/WarpSampler"],
      "signatures": _c(r"\bCatmullRom\w*\s*\(", r"\bKeysWeights\s*\(", r"\bvec4\s+rw_cubic\s*\("),
      "allow": _c(r"\bVpComposed::\w+", r"\bScalerKernels::CatmullRomTapWeights\b", r"WarpSampler\.h")},
+    # FS-7 (SID fix M4, review M5): U28 core/Radix2Fft.h is the ONE iterative radix-2 FFT of the CPU analysis code (Plan, Forward,
+    # InverseScaled, WindowedSegmentSpectrum, AccumulatePower). A private bit-reversal table or twiddle builder is a copy.
+    {"id": "U28", "name": "radix2_fft",
+     "owning_unit": ["src/VP-V/core/Radix2Fft"],
+     "signatures": _c(r"\bBitRev\w*\s*\(", r"\bBitReverse\w*\s*\(", r"\b(?:Fft|FFT)\w*\s*\(", r"\bTwiddle\w*\s*\(",
+                    r"\bBuild\w*(?:BitRev|Twiddle)\w*\s*\("),
+     "allow": _c(r"\bRadix2Fft::\w+", r"core/Radix2Fft\.h")},
 ]
 
 DECLARATION_PATHS = _c(

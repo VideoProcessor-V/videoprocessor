@@ -278,6 +278,7 @@ namespace VideoProcessorTest
 				const std::vector<uint8_t> softLeftEdge = EdgeScene(g, [](int bx, int) { return bx >= 8; });
 
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				std::atomic<int> p11Calls{ 0 }, p10Calls{ 0 }, p2Calls{ 0 }, p7Calls{ 0 }, edgeCalls{ 0 };
 				std::vector<uint64_t> edgeSeqsAsked;
 				OwnerFill fe;
@@ -374,6 +375,7 @@ namespace VideoProcessorTest
 				// Case 1: no kEdgeMap CPU owner fill registered -> declines visibly, ZERO interim fallback.
 				{
 					SkeletonMemo m;
+					m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 					OwnerFill f11;
 					f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) { o.bytes = FloatBytes(p11); return true; };
 					Assert::IsTrue(m.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, "input/source_analysis/regions", f11) == SkeletonMemo::Registration::Registered);
@@ -414,6 +416,7 @@ namespace VideoProcessorTest
 				// Positive control: once valid kEdgeMap CPU is supplied, Acquire(kFocusMap, 5) succeeds with v2 edge law and releases decision.
 				{
 					SkeletonMemo m;
+					m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 					OwnerFill f11;
 					f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) { o.bytes = FloatBytes(p11); return true; };
 					OwnerFill fe;
@@ -444,6 +447,7 @@ namespace VideoProcessorTest
 				const std::vector<uint8_t> softLeft = EdgeScene(g, [](int bx, int) { return bx >= 8; });
 
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				std::atomic<bool> readyEdge4{ false };
 				std::atomic<bool> readyEdge5{ false };
 				std::atomic<int> edge4Calls{ 0 }, edge5Calls{ 0 }, edge8Calls{ 0 };
@@ -833,6 +837,7 @@ namespace VideoProcessorTest
 				for (int withEdge = 1; withEdge >= 0; --withEdge)
 				{
 					SkeletonMemo m;
+					m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 					std::atomic<int> p11Calls{ 0 }, edgeCalls{ 0 };
 					std::vector<uint64_t> edgeSeqs;
 					OwnerFill f11;
@@ -891,6 +896,7 @@ namespace VideoProcessorTest
 				const std::vector<float> sharpP11 = ConfidentP11Scene(g);
 				const std::vector<uint8_t> soft = EdgeField([](int x, int) { return x < kW / 2 ? 5.0f : 60.0f; });
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				OwnerFill f11;
 				f11.keepFrames = 2;
 				f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) { o.bytes = FloatBytes(sharpP11); return true; };
@@ -931,6 +937,7 @@ namespace VideoProcessorTest
 				for (int keep = 2; keep >= 1; --keep)
 				{
 					SkeletonMemo m;
+					m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 					std::atomic<int> p11Calls{ 0 };
 					OwnerFill f11;
 					f11.keepFrames = static_cast<uint8_t>(keep);
@@ -1004,6 +1011,7 @@ namespace VideoProcessorTest
 				const double isolatedMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / reps;
 
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				const std::vector<uint8_t> b11 = FloatBytes(scene);
 				OwnerFill fe;
 				fe.keepFrames = 2;
@@ -1240,6 +1248,7 @@ namespace VideoProcessorTest
 				// 3. Lag-1 geometry validation (resolution switch at req.seq == 5) & lag-2 ReadbackPending BEFORE P11/EdgeSums.
 				{
 					SkeletonMemo m;
+					m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 					std::atomic<int> p11Calls{ 0 };
 					std::atomic<bool> lag2Pending{ true };
 
@@ -1301,6 +1310,7 @@ namespace VideoProcessorTest
 
 					auto runTransition = [&](bool inheritBugOnPrev) {
 						SkeletonMemo m;
+						m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 						OwnerFill fe;
 						fe.keepFrames = 2;
 						fe.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& o) {
