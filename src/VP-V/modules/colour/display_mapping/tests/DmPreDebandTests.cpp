@@ -1386,8 +1386,14 @@ namespace VideoProcessorTest
 			AssertAllRgbFinite(unprotectedOut, L"Grain guard disabled negative control");
 			const double unprotectedRetention = interiorGrainRms(unprotectedOut) / inputRms;
 
-			Assert::IsTrue(guardedRetention >= 0.90 && guardedRetention <= 1.05,
-				(L"Grain guard must retain >= 0.90 of input grain RMS (guarded=" +
+			// DB-9 (P-REPAIR): the bar follows the guard's physics instead of 0.90. This guard is spatial (not a split): it vetoes
+			// extrema and non-monotone pixels and still averages a pixel that is monotone along BOTH axes - for i.i.d. grain
+			// P = (1/3)^2 = 1/9 of the pixels, each replaced by a 4-tap mean (variance / 4) - so the expected retention is
+			// sqrt(1 - (1/9)(3/4)) = 0.957. The interior holds 96 x 96 = 9216 px: the RMS ratio's sampling sigma is about
+			// 1 / sqrt(2 x 9216) = 0.0074, so the lower bar is 0.957 - 3 sigma = 0.935 -> 0.93 (the private split's 0.95 is
+			// not reachable by a spatial guard on i.i.d. grain). Upper bar unchanged: the debander adds no grain.
+			Assert::IsTrue(guardedRetention >= 0.93 && guardedRetention <= 1.05,
+				(L"Grain guard must retain >= 0.93 of input grain RMS (guarded=" +
 					std::to_wstring(guardedRetention) + L", unprotected=" +
 					std::to_wstring(unprotectedRetention) + L")").c_str());
 			Assert::IsTrue(unprotectedRetention < 0.75,
