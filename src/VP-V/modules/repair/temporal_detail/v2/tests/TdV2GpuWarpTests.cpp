@@ -7717,8 +7717,10 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 					else
 					{
-						Assert::IsTrue(actualMseCb <= 1.05 * k2LeanMseCb + 1e-3 && actualMseCr <= 1.05 * k2LeanMseCr + 1e-3 &&
-							actualMseCb < noopMseCb && actualMseCr < noopMseCr,
+						// P-TD C3 item 4: the former "K=3 MSE <= 1.05 * K=2 MSE" bar is deleted (underived literal). K=3 adds
+						// the coded-grid DPB anchor while K=2 has none; with the anchor geometry open (audit C4, separate
+						// package) the two MSEs are not comparable. Kept: the no-op sanity floor; k2LeanMse* stays logged.
+						Assert::IsTrue(actualMseCb < noopMseCb && actualMseCr < noopMseCr,
 							FormatMsg("Lean reuse K=3 MSE/K2 Cb=%.3f Cr=%.3f",
 								actualMseCb / (k2LeanMseCb + 1e-9), actualMseCr / (k2LeanMseCr + 1e-9)).c_str());
 					}
@@ -7982,6 +7984,39 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						finCurCr.at(cx, cy) = mCr - 5.5 * std::sin(2.0 * kPi * (cx - cy + 2) / 9.0);
 					}
 				}
+				// P-TD C3 item 1 (ptd-spec.md): two coded tiles known by construction, far from the NaN cell (0, 0) and outside
+				// the 5x5-cell pooling support (16 coded px) of cleanCodedTiles (x >= 96):
+				//   flat tile   coded [8, 40) x [96, 128): constant picture, cur carries a SMOOTH (period 32 coded px) error;
+				//   detail tile coded [40, 72) x [96, 128): fine detail (luma period 5 px) moving with the pan, cur exact (no error).
+				const ActiveRect flatTileFull{ 8, 96, 40, 128 };
+				const ActiveRect detailTileFull{ 40, 96, 72, 128 };
+				for (int cy = flatTileFull.y0; cy < flatTileFull.y1; ++cy)
+				{
+					const double ly = siting.CodedToLumaY(static_cast<double>(cy), 2);
+					for (int cx = flatTileFull.x0; cx < detailTileFull.x1; ++cx)
+					{
+						const double lx = siting.CodedToLumaX(static_cast<double>(cx), 2);
+						if (cx < flatTileFull.x1)
+						{
+							finPrevCb.at(cx, cy) = 500.0;
+							finPrevCr.at(cx, cy) = 530.0;
+							finNextCb.at(cx, cy) = 500.0;
+							finNextCr.at(cx, cy) = 530.0;
+							finCurCb.at(cx, cy) = 500.0 + 6.0 * std::cos(2.0 * kPi * cx / 32.0);
+							finCurCr.at(cx, cy) = 530.0 - 5.5 * std::sin(2.0 * kPi * cy / 32.0);
+						}
+						else
+						{
+							auto detail = [](double x) { return 512.0 + 20.0 * std::sin(2.0 * kPi * x / 5.0); };
+							finPrevCb.at(cx, cy) = detail(lx);
+							finPrevCr.at(cx, cy) = detail(lx + 1.3);
+							finNextCb.at(cx, cy) = detail(lx - 2.0 * panX);
+							finNextCr.at(cx, cy) = detail(lx - 2.0 * panX + 1.3);
+							finCurCb.at(cx, cy) = detail(lx - panX);
+							finCurCr.at(cx, cy) = detail(lx - panX + 1.3);
+						}
+					}
+				}
 
 				Config chCfg = MakePreset(Preset::Reference, Mode::On);
 				chCfg.enableLongAnchor = false;
@@ -8230,12 +8265,53 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 					else
 					{
-						// Mode 2 (hasCleanSplit=false): blind unsplit chroma conservatively protects fine detail;
-						// clean tiles already matched cpuFinNoSplitRes <= 2e-3 above — confirm non-zero repair matches CPU.
-						Assert::IsTrue(MaxAbsDiffRect(gOutCb, finCurCb, cleanCodedTiles) > 0.1 ||
-						               MaxAbsDiffRect(gOutCr, finCurCr, cleanCodedTiles) > 0.1 ||
-						               MaxAbsDiffRect(cpuFinNoSplitRes.outputCb, finCurCb, cleanCodedTiles) <= 0.1,
-							L"Chroma K=2 cur_uv NaN unsplit mode must retain CPU clean-tile repair");
+						// Mode 2 (hasCleanSplit=false): P-TD C3 item 1 - the former third disjunct (CPU does not repair) made this
+						// assert unfailable; it is removed. Instead, on tiles known by construction (interiors, 4 coded px margin):
+						//   flat tile: the smooth injected error (amplitudes known analytically) must be repaired by BOTH GPU and CPU
+						//     by more than its measurement floor: the 3-sigma sampling error of an RMS estimate over the N interior
+						//     coded pixels, 3 * rms(err) / sqrt(2 N) (chi-square), so a "repair" is never noise.
+						//   detail tile (no error, exact refs): fine detail protected, |out - cur| <= the chroma parity bound (2e-3),
+						//     and GPU == CPU within the same bound.
+						const ActiveRect flatTile{ 12, 100, 36, 124 };
+						const ActiveRect detailTile{ 44, 100, 68, 124 };
+						constexpr double kTileParity = 2e-3;   // existing chroma parity bound (cleanCodedTiles above)
+						const double nFlat = static_cast<double>(flatTile.Width() * flatTile.Height());
+						auto rmsErr = [&](const TdV2Plane& out, bool cr) -> double
+						{
+							double s = 0.0;
+							size_t n = 0;
+							for (int y = flatTile.y0; y < flatTile.y1; ++y)
+							{
+								for (int x = flatTile.x0; x < flatTile.x1; ++x)
+								{
+									const double master = cr ? 530.0 : 500.0;
+									s += (out.at(x, y) - master) * (out.at(x, y) - master);
+									++n;
+								}
+							}
+							return std::sqrt(s / static_cast<double>(n));
+						};
+						const double errCb = rmsErr(finCurCb, false);
+						const double errCr = rmsErr(finCurCr, true);
+						const double floorCb = 3.0 * errCb / std::sqrt(2.0 * nFlat);
+						const double floorCr = 3.0 * errCr / std::sqrt(2.0 * nFlat);
+						// Negative control (Rule 3): an un-repaired output (out == cur) must fail the floor.
+						Assert::IsFalse(errCb - rmsErr(finCurCb, false) > floorCb, L"C3 negative control: no repair must fail the floor");
+						const double gRemCb = errCb - rmsErr(gOutCb, false);
+						const double gRemCr = errCr - rmsErr(gOutCr, true);
+						const double cRemCb = errCb - rmsErr(cpuFinNoSplitRes.outputCb, false);
+						const double cRemCr = errCr - rmsErr(cpuFinNoSplitRes.outputCr, true);
+						Assert::IsTrue(gRemCb > floorCb && gRemCr > floorCr,
+							FormatMsg("C3 Mode 2 flat tile: GPU removed Cb %.4f Cr %.4f <= floor %.4f / %.4f", gRemCb, gRemCr, floorCb, floorCr).c_str());
+						Assert::IsTrue(cRemCb > floorCb && cRemCr > floorCr,
+							FormatMsg("C3 Mode 2 flat tile: CPU removed Cb %.4f Cr %.4f <= floor %.4f / %.4f", cRemCb, cRemCr, floorCb, floorCr).c_str());
+						Assert::IsTrue(MaxAbsDiffRect(gOutCb, finCurCb, detailTile) <= kTileParity &&
+						               MaxAbsDiffRect(gOutCr, finCurCr, detailTile) <= kTileParity,
+							FormatMsg("C3 Mode 2 detail tile: GPU changed protected fine detail by Cb %.6f Cr %.6f",
+								MaxAbsDiffRect(gOutCb, finCurCb, detailTile), MaxAbsDiffRect(gOutCr, finCurCr, detailTile)).c_str());
+						Assert::IsTrue(MaxAbsDiffRect(gOutCb, cpuFinNoSplitRes.outputCb, detailTile) <= kTileParity &&
+						               MaxAbsDiffRect(gOutCr, cpuFinNoSplitRes.outputCr, detailTile) <= kTileParity,
+							L"C3 Mode 2 detail tile: GPU vs CPU no-split parity <= 2e-3");
 					}
 				}
 			}
