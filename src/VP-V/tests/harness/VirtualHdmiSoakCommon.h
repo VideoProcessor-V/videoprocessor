@@ -54,6 +54,7 @@
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
 #include <VP-V/tests/support/DolbyVisionTunnelSender.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
@@ -1974,56 +1975,6 @@ namespace SoakCommon
 		return false;
 	}
 
-	// soak-shader B1 (spec 5c, "B1 outcome"): every libplacebo error or fatal line fails a leg. The ONE
-	// documented allow-list entry: libplacebo 7.360.1's own symptom of its PRE_OUTPUT texture-hook bug,
-	// exactly "Attempted to modify an immutable shader!", and only AFTER this leg's log has shown that VP's
-	// OutputEncodingRepair is active (the repair compensates for that bug; docs/audit/fix-output-encoding.md,
-	// "Verified OK (a)"). The same message without an active repair, or any other libplacebo error, fails.
-	struct LibplaceboErrorScan
-	{
-		static constexpr const char* kRepairActive = "output encoding repair active";
-		static constexpr const char* kKnownPreOutputBug = "Attempted to modify an immutable shader!";
-
-		bool repairActive = false;
-		int allowedKnownBug = 0;
-
-		// The text after "libplacebo [error]: ", without trailing CR / spaces; empty when not an error line.
-		static bool ErrorText(const std::string& line, std::string& text)
-		{
-			static const std::string tag = "libplacebo [error]";
-			const size_t at = line.find(tag);
-			if (at == std::string::npos)
-				return false;
-			size_t start = at + tag.size();
-			if (start < line.size() && line[start] == ':')
-				++start;
-			while (start < line.size() && line[start] == ' ')
-				++start;
-			text = line.substr(start);
-			while (!text.empty() && (text.back() == '\r' || text.back() == ' '))
-				text.pop_back();
-			return true;
-		}
-
-		// True when `line` fails the leg. Lines are fed in log order.
-		bool Fails(const std::string& line)
-		{
-			if (line.find(kRepairActive) != std::string::npos)
-				repairActive = true;
-			if (line.find("libplacebo [fatal]") != std::string::npos)
-				return true;
-			std::string text;
-			if (!ErrorText(line, text))
-				return false;
-			if (repairActive && text == kKnownPreOutputBug)
-			{
-				++allowedKnownBug;
-				return false;
-			}
-			return true;
-		}
-	};
-
 	inline void ParseLogDiagnostics(const std::vector<std::string>& log,
 		const std::vector<std::chrono::steady_clock::time_point>& logTimes,
 		size_t warmupLogMark, SoakLegResult& out)
@@ -2166,143 +2117,6 @@ namespace SoakCommon
 		bool reanchorClock = false; // M3: re-anchors timestamps/sleep loop at current frame
 		const std::vector<BYTE>* customBuffer = nullptr;
 	};
-
-	// -------------------------------------------------------------------------
-	// soak-shader: render-thread shader-compile counter windows (spec 4b harness side)
-	// -------------------------------------------------------------------------
-	struct ShaderCompileSample
-	{
-		bool valid = false;
-		long long render = 0;
-		long long ambiguous = 0;
-		long long objects = 0;
-	};
-
-	// Deduces the counter types from the VpvCalls signature, so the harness reads whatever integer
-	// widths the export uses. Returns an invalid sample when the renderer cannot answer.
-	template <class R, class A, class O>
-	inline ShaderCompileSample ReadShaderCompileStats(bool (*get)(IVideoRenderer*, R&, A&, O&), IVideoRenderer* extension)
-	{
-		ShaderCompileSample sample;
-		R render{};
-		A ambiguous{};
-		O objects{};
-		if (!extension || !get(extension, render, ambiguous, objects))
-			return sample;
-		sample.valid = true;
-		sample.render = static_cast<long long>(render);
-		sample.ambiguous = static_cast<long long>(ambiguous);
-		sample.objects = static_cast<long long>(objects);
-		return sample;
-	}
-
-	inline ShaderCompileSample SampleShaderCompiles(IVideoRenderer* extension)
-	{
-		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats, extension);
-	}
-
-	// The renderer itself (not the harness's send count) has reached `targetSeq`: presented, or GPU-completed
-	// under VP_TEST_ALLOW_OCCLUDED_DESKTOP; both advance latestGpuSourceSequence.
-	inline bool RendererReachedSourceSeq(IVideoRenderer* renderer, uint64_t targetSeq)
-	{
-		RendererRenderLoad load{};
-		return renderer && renderer->GetRenderLoad(load) && load.latestGpuSourceSequence >= targetSeq;
-	}
-
-	// Accumulates counter deltas over the measured windows of one leg: from the renderer-side warm-up mark
-	// to the leg's end, split at mid-leg renderer rebuilds (each renderer instance has its own counter).
-	// Anything that makes a delta unmeasurable marks the window broken: the leg then fails closed.
-	struct ShaderCompileWindow
-	{
-		bool open = false;
-		bool everOpened = false;
-		bool broken = false;
-		bool wentBackwards = false;   // readable but inconsistent: never acceptable, whatever the leg expects
-		ShaderCompileSample base;
-		long long render = 0;
-		long long ambiguous = 0;
-		std::string detail;
-
-		void Fail(const std::string& why)
-		{
-			broken = true;
-			if (!detail.empty())
-				detail += "; ";
-			detail += why;
-		}
-
-		void Open(const ShaderCompileSample& sample, const std::string& where)
-		{
-			everOpened = true;
-			if (!sample.valid)
-			{
-				Fail("compile counter unavailable at " + where);
-				return;
-			}
-			base = sample;
-			open = true;
-		}
-
-		void Close(const ShaderCompileSample& sample, const std::string& where)
-		{
-			if (!open)
-				return;
-			open = false;
-			if (!sample.valid)
-			{
-				Fail("compile counter unavailable at " + where);
-				return;
-			}
-			if (sample.render < base.render || sample.ambiguous < base.ambiguous)
-			{
-				wentBackwards = true;
-				Fail("compile counter went backwards at " + where);
-				return;
-			}
-			const long long renderDelta = sample.render - base.render;
-			const long long ambiguousDelta = sample.ambiguous - base.ambiguous;
-			render += renderDelta;
-			ambiguous += ambiguousDelta;
-			if (renderDelta > 0 || ambiguousDelta > 0)
-			{
-				if (!detail.empty())
-					detail += "; ";
-				detail += "+" + std::to_string(renderDelta) + " render / +" + std::to_string(ambiguousDelta) +
-					" ambiguous compiles up to " + where + " (cache objects " + std::to_string(sample.objects) + ")";
-			}
-		}
-	};
-
-	// What one leg's counter window adds to postWarmupShaderCompiles.
-	//  - expectCounter (VP-V legs): an unmeasurable window fails closed (1); otherwise render compiles, plus
-	//    ambiguous ones unless the leg expects worker warm-ups.
-	//  - !expectCounter (Original-pathway legs): an unreadable counter is the expected "inactive" state (0); a
-	//    readable one must show no growth (any growth is charged); a counter that went backwards always fails.
-	inline long long ChargeShaderCompileWindow(const ShaderCompileWindow& window, bool expectCounter, bool expectWorkerWarmups,
-		std::string& why)
-	{
-		why.clear();
-		if (expectCounter)
-		{
-			if (window.broken)
-			{
-				why = "shader-compile counter unmeasurable on a leg that expects it (fail closed)";
-				return 1;
-			}
-			return window.render + (expectWorkerWarmups ? 0 : window.ambiguous);
-		}
-		if (window.wentBackwards)
-		{
-			why = "shader-compile counter went backwards on a leg that expects it inactive";
-			return 1;
-		}
-		if (window.broken)
-			return 0;
-		const long long growth = window.render + window.ambiguous;
-		if (growth > 0)
-			why = "shader-compile counter active (growth) on a leg that expects it inactive";
-		return growth;
-	}
 
 	struct SoakLegOptions
 	{
