@@ -107,6 +107,8 @@ namespace FallbackCatalog
 	{
 		if (!preserveRequested || clip == BtbWtwClip::None)
 			return Released("BTB/WTW");
+		if (clip == BtbWtwClip::Refused)
+			return Engaged("BTB/WTW", detail.empty() ? std::string("not kept") : "not kept: " + detail);
 		const char* why = clip == BtbWtwClip::HookFailed ? "clipped: the carry hook was disabled by libplacebo" :
 			clip == BtbWtwClip::FrameMixing ? "clipped: libplacebo's frame mix" :
 			"BTB clipped on mixed refreshes (libplacebo smooth motion; VP's motion engine keeps both)";
