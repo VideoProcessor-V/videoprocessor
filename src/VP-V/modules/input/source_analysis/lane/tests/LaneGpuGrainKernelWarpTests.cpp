@@ -267,19 +267,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(kernel->Fallbacks().size() == 1, L"the storage decision is listed");
 		}
 
-		// The pass text is the v3 text: its FNV-1a 64 is pinned (the value also pinned by GrainUnitGpuTests; the kernel adds no
-		// GLSL of its own).
-		BEGIN_TEST_METHOD_ATTRIBUTE(PassTextFingerprintIsPinned)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(PassTextFingerprintIsPinned)
-		{
-			// Shader fingerprint history: 0x41cef8707edf809d (v2) -> 0x8949becef0aab5c9 (v3) -> 0x7fe213d86466cc12 (v4 LEVEL/NLF/depth)
-			// -> 0xf33e0215cda77a66 (v5 STATS/REDUCE) -> 0x25867c1fa10f515b (GS-155 NaN/+Inf guard) -> 0xc36376ebb10388d7 (19d10c929)
-			// -> 0xf87972fcfd6ff22c (432818710 + 3ad95bc94) -> 0xb91bc301c48fd99f (Wave P3 bit-exact 32x32 4K kernels, Owner-approved 2026-12-03).
-			constexpr uint64_t kPinned = 0xb91bc301c48fd99full;
-			Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint");
-		}
+		// P6-GRAIN-TESTS item 3 (FP M-12): PassTextFingerprintIsPinned (a duplicate FullShaderFingerprint() pin with no in-test
+		// check) was removed; the one pin, with its history, is GrainSplitV3GpuTests::V3PinnedPassTextMatchesCpuLawWithinDerivedFp32Bound,
+		// backed there by CPU-law parity at a derived FP32 bound. The kernel adds no GLSL of its own.
 	};
 
 	// 70b: the private working memory the governor does not see (CPU only; no device). v3 (refs/116): two half-size rg32f planes
