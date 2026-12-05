@@ -18,7 +18,9 @@
 #include <vprenderer/AlphaQueuePolicy.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -269,6 +271,67 @@ namespace Tests
 				Assert::IsNull(ResyncExtension::For(gone));
 				RE::IngressContext c = Frame(gone, 1);
 				ext.OnIngress(c);   // a retired host: nothing happens
+			}
+
+			// LS-IN-CAP item 5 (IN-A-10). Contract (ls-in-cap-spec.md 5): HostBinding's destructor never spins without bound
+			// on an outstanding snapshot copy (LookupFor's shared_ptr); it returns within a bound and
+			// ResyncExtension::LeakedSnapshotsAtTeardown() counts every destructor that hit the bound / found such a copy.
+			// The destructor runs on a teardown thread; the test waits at most kTeardownLimit. If it has not returned by then
+			// the test drops the copy itself (so the base's spin ends and the thread joins) and FAILS rather than hangs.
+			// kTeardownLimit (derived): the legitimate off-render-thread reader sections (SetSealDemand / SealDemanded /
+			// StormHeld / status reads) hold a snapshot for one short locked update, far below one frame at the lowest
+			// capture rate the renderer runs (1 / 23.976 Hz = 41.7 ms), so any stated teardown bound is of that order; 5 s
+			// is over 100 times that, short of the test host's timeout. The base never returns while the copy is held.
+			// Negative control: a binding destroyed with no outstanding copy leaves the counter unchanged.
+			// RED on the base: LeakedSnapshotsAtTeardown does not exist; behaviourally ~HostBinding spins on
+			// use_count() > 1 until the copy is dropped.
+			TEST_METHOD(HostBindingTeardownWithALeakedSnapshotIsBoundedAndCounted)
+			{
+				constexpr std::chrono::milliseconds kTeardownLimit(5000);
+				// Runs `teardown` on its own thread; true when it returned within the limit. Otherwise `unstick` runs
+				// first (so the thread can finish) and the result is false.
+				auto boundedTeardown = [&kTeardownLimit](const std::function<void()>& teardown, const std::function<void()>& unstick)
+				{
+					std::atomic<bool> returned{ false };
+					std::thread worker([&]() { teardown(); returned.store(true, std::memory_order_release); });
+					const auto deadline = std::chrono::steady_clock::now() + kTeardownLimit;
+					while (!returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					const bool inTime = returned.load(std::memory_order_acquire);
+					if (!inTime)
+						unstick();
+					worker.join();
+					return inTime;
+				};
+
+				// Negative control: no outstanding copy.
+				{
+					VpResync::Shadow shadow;
+					VpResync::Drive drive;
+					int key = 0;
+					std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
+					Assert::IsTrue(binding->Registered());
+					const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
+					Assert::IsTrue(boundedTeardown([&]() { binding.reset(); }, []() {}), L"no copy: the destructor returns");
+					Assert::AreEqual<uint64_t>(before, ResyncExtension::LeakedSnapshotsAtTeardown(),
+						L"negative control: no outstanding copy, nothing counted");
+				}
+
+				// A snapshot copy that is never released before the teardown.
+				VpResync::Shadow shadow;
+				VpResync::Drive drive;
+				int key = 0;
+				std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
+				Assert::IsTrue(binding->Registered());
+				std::shared_ptr<Vpv::Resync::HostResync> leaked = ResyncExtension::LookupFor(&key);
+				Assert::IsTrue(leaked != nullptr, L"the snapshot copy");
+				const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
+				const bool inTime = boundedTeardown([&]() { binding.reset(); }, [&]() { leaked.reset(); });
+				Assert::IsTrue(inTime, L"a leaked snapshot copy must not hang the HostBinding destructor (bounded wait or weak_ptr readers)");
+				Assert::AreEqual<uint64_t>(before + 1, ResyncExtension::LeakedSnapshotsAtTeardown(),
+					L"the destructor that met an outstanding copy is counted once");
+				Assert::IsNull(ResyncExtension::For(&key), L"the host is unregistered all the same");
+				leaked.reset();
 			}
 
 			TEST_METHOD(SignalRateIsBillsValueUnlessDriving)
