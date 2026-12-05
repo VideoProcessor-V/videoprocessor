@@ -20,11 +20,13 @@
 //             "config.vprenderer.<key>" or "config.vprenderer.<key>.<part>");
 //   Hide    - upstream rows hidden while the VP-V pathway is on (headings of hidden rows);
 //   Note    - a line of help text.
-// Upstream controls MOVE (one live control per key, never a copy); they stay bound to the
-// Rendering page's selected profile, which the VP-V profile picker follows. The rows of keys a
-// VP-V toggle owns are hidden wherever they are while the VP-V pathway is on (the toggle is the
-// one live control); the rows of TIER keys move into the unit's "Set by the tier" card and are the
-// one control for those keys (locked to the tier until Custom).
+// Where these cards live (updated 2026-12-05; the earlier "upstream controls MOVE onto the VP-V
+// page" model is superseded): the cards are shown in the detached VP-V settings dialog (backed by
+// vpv.cfg), never on Bill's Rendering/Queue pages, and nothing is added to Bill's navigation.
+// Bill controls that VP-V manages stay on Bill's page, greyed with a pointer ("Managed by VP-V:
+// change it on the VP-V page"; ManagedBillGrey in VpvSection.cpp, VpvQueueBillGrey.h for Queue).
+// Row/Section/Hide items are looked up in the dialog's upstreamRoot and are listed as "missing"
+// when that root does not hold them. The Original pathway shows Bill's page exactly.
 //
 // A card's lock (the master -> derived rule):
 //   Tier     - locked to the unit's tier; Custom unlocks; unticking Custom puts the tier back;
