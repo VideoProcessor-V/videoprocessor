@@ -8,11 +8,10 @@ engaged" entry (no silent fallbacks works both ways: a row the user can never se
 Production = src/**/*.{cpp,h,inl,hpp} outside tests folders, *Tests.cpp / *Test.cpp, 3rdparty and x64, with comments
 stripped, and excluding the catalog files themselves (FallbackCatalog.cpp/.h, FallbackPlainText.h).
 
-PRE_EXISTING lists the ids that were already caller-less at 953515e85 for causes outside CF-D (reported to the CF-D
-integrator for the LOW sweep). It is a ratchet, not an allow-list for new rows: an id listed there that gains a caller
-or leaves the catalog fails the census until it is removed from the list, and no id may be added to it.
-grain_sep.repeat_gate_off is deliberately NOT listed: at 953515e85 it has no production caller, so this census fails
-there; the CF-D blue removal of the row turns it green.
+No exceptions (CF-D spec ADDENDUM 1, Lead 2): every caller-less id is either wired at its real downgrade site or
+removed from the catalog. At 953515e85 the census fails with 10 ids: grain_sep.repeat_gate_off (item 4) and composed
+vectors, custom hooks, diagnostic override, output range, output request, refresh rate, skeleton_admission, subtitle
+detection, td motion (the job B round 2 LOW sweep).
 
 Run: python -I tools/test_fallback_catalog_callers.py
 """
@@ -42,19 +41,6 @@ PLAIN = "src/VP-V/core/FallbackPlainText.h"
 CATALOG_FILES = (CATALOG_CPP, CATALOG_H, PLAIN)
 EXTS = (".cpp", ".h", ".inl", ".hpp")
 SKIP_PARTS = ("3rdparty", "x64", "tests")
-
-# Caller-less at 953515e85 (base of claude/cfd-slot-red), causes outside CF-D. Shrink only.
-PRE_EXISTING = frozenset({
-    "composed vectors",
-    "custom hooks",
-    "diagnostic override",
-    "output range",
-    "output request",
-    "refresh rate",
-    "skeleton_admission",
-    "subtitle detection",
-    "td motion",
-})
 
 HEADER_NAME = re.compile(r"\b(?:class|struct)\s+(\w+)|(\w+)\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?:const\s*)?(?:noexcept\s*)?$")
 STRING_LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
@@ -154,20 +140,12 @@ class CatalogCallerCensus(unittest.TestCase):
         cls.dead = callerless(ROOT)   # one scan of the repository for the class
 
     def test_every_catalog_id_has_a_production_caller(self):
-        missing = [i for i in self.dead if i not in PRE_EXISTING]
-        self.assertEqual(missing, [], "catalog ids nothing in production can engage (dead Fallbacks engaged rows): %s" % missing)
+        self.assertEqual(self.dead, [], "catalog ids nothing in production can engage (dead Fallbacks engaged rows): %s" % self.dead)
 
-    def test_dead_repeat_gate_row_is_not_excused(self):
-        # The R13 row may only go green by leaving the catalog (or by gaining a real caller), never by being listed.
-        self.assertNotIn("grain_sep.repeat_gate_off", PRE_EXISTING)
-
-    def test_pre_existing_list_only_shrinks(self):
-        ids = set(all_ids(L.read(os.path.join(ROOT, CATALOG_CPP))))
-        dead = set(self.dead)
-        gone = sorted(PRE_EXISTING - ids)
-        wired = sorted((PRE_EXISTING & ids) - dead)
-        self.assertEqual(gone, [], "listed ids no longer in the catalog: remove them from PRE_EXISTING")
-        self.assertEqual(wired, [], "listed ids now have a production caller: remove them from PRE_EXISTING")
+    def test_the_census_has_no_exception_list(self):
+        # ADDENDUM 1: no pre-existing / allow list may come back (a listed id would make the alarm quiet, rule 13).
+        names = [n for n in globals() if re.search(r"PRE_?EXISTING|ALLOW|BASELINE|EXEMPT|KNOWN", n)]
+        self.assertEqual(names, [])
 
 
 class CensusNegativeControls(unittest.TestCase):
