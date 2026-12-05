@@ -13,6 +13,10 @@
 //   4. Sota3NativeHoriz1920x1080MotionBobDetectsDemotesBumpsAppliedGenAndSurfacesStatus
 //   5. Sota3Letterboxed239ScopeWeaveCombDoesNotDiluteFlatCombVarAndSurfacesStatus
 //   6. Sota3StateTransitionAndSafetyRulesWeaveCombZeroLatchPollutionAndExactAppliedGen
+// B5 (P6-SID-GATE, QUESTION-FOR-AUTHOR resolved as labelled pins): the former "hazard proof (negative control)" asserts
+// state that the UNPROTECTED default path (interlaced = false) reaches the wrong answer on the hazard input. They are KNOWN-DEFECT
+// PINS, registered in tests/README.md: a red pin after an improvement to the default path is a fixed defect (update the pin
+// and its register row), never a regression of the protected feature. The protected legs and the traps carry the claims.
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -413,7 +417,7 @@ namespace Tests
 				Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 				const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, deliv);
 				Assert::IsTrue(cgOff.axis[1].confident && std::abs(cgOff.axis[1].n - 540) <= 2,
-					L"hazard proof (negative control): with interlaced=false, ChainEstimator falsely latches confident progressive 540p on V");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with interlaced=false, ChainEstimator falsely latches confident progressive 540p on V");
 				Assert::AreEqual(uint64_t(0), estOff.GetCounters().interlacedBobDetections);
 				Assert::AreEqual(uint32_t(0), recOff.applied[1].reasonBits & C::kReasonInterlacedBob);
 				estOff.Stop();
@@ -824,7 +828,7 @@ namespace Tests
 				Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 				const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, deliv);
 				Assert::IsTrue(cgOff.axis[1].confident && std::abs(cgOff.axis[1].n - 540) <= 2,
-					L"hazard proof (negative control): with interlaced=false, 1920x1080 motion-bob falsely latches progressive 540 -> 1080");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with interlaced=false, 1920x1080 motion-bob falsely latches progressive 540 -> 1080");
 				Assert::IsTrue(recOff.codedRaster == G::CodedRaster::PlayerUpscaled);
 				Assert::AreEqual(uint64_t(0), estOff.GetCounters().interlacedBobDetections);
 				Assert::IsTrue(estOff.StatusLine().find("540 -> 1080") != std::string::npos);
@@ -941,7 +945,7 @@ namespace Tests
 				const C::InterlacedResult rUncropped = C::AnalyzeWeaveComb(
 					lbGrating.luma.data(), kFhdW, kFhdH, kFhdW, floorCodes, onCfg);
 				Assert::IsTrue(rUncropped.interlacedDetected && rUncropped.kind == C::InterlacedKind::WeaveComb,
-					L"hazard proof (negative control): uncropped 2.39:1 black bars dilute flatCombVar and falsely fire WeaveComb");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): uncropped 2.39:1 black bars dilute flatCombVar and falsely fire WeaveComb");
 				Assert::IsTrue(rUncropped.flatToEdgeCombRatio <= onCfg.weaveMaxUniformGratingShare);
 
 				// Cropped to active: flatCombVar stays undiluted (> 0.5 * edgeCombVar) -> NativeHorizontalGratingRejected!
@@ -1022,9 +1026,9 @@ namespace Tests
 					Assert::IsTrue(estOff.Held().ReadLatest(0, recOff));
 					const SourceGeometry::ConfidentGeometry cgOff = SourceGeometry::ConfidentOf(recOff, delivActive);
 					Assert::IsTrue(cgOff.AnyConfident(),
-						L"hazard proof (negative control): with interlaced=false, letterboxed 2x weave falsely latches Confident progressive upscale");
+						L"KNOWN-DEFECT PIN B5 (tests/README.md): with interlaced=false, letterboxed 2x weave falsely latches Confident progressive upscale");
 					Assert::IsTrue(recOff.appliedGen >= 1u,
-						L"hazard proof (negative control): interlaced=false latches progressive upscale and bumps appliedGen");
+						L"KNOWN-DEFECT PIN B5 (tests/README.md): interlaced=false latches progressive upscale and bumps appliedGen");
 					Assert::IsTrue(estOff.StatusLine().find("confident") != std::string::npos);
 					Assert::IsTrue(estOff.StatusLine().find("interlaced broadcast") == std::string::npos);
 					estOff.Stop();
@@ -1202,7 +1206,7 @@ namespace Tests
 				const C::ChainStatusInput stInOff = estOff.StatusInput();
 				Assert::IsTrue(stInOff.safetyRules);
 				Assert::AreEqual(1920, stInOff.latchNx,
-					L"hazard proof (negative control): with safetyRules=true & interlaced=false, 1080i->2160p weave enters UpscaleLatch 1920x1080");
+					L"KNOWN-DEFECT PIN B5 (tests/README.md): with safetyRules=true & interlaced=false, 1080i->2160p weave enters UpscaleLatch 1920x1080");
 				Assert::AreEqual(1080, stInOff.latchNy);
 				Assert::AreEqual(uint64_t(1), estOff.GetCounters().latch.entries);
 				Assert::AreEqual(uint64_t(1), recOff.appliedGen);
