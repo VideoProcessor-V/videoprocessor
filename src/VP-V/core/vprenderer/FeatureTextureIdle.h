@@ -21,8 +21,9 @@
 // re-checks this per feature, docs/design/efficiency-byte-identical-tests.md #8b).
 // Wired today (a Releaser member in VpvHostState.h): ExtendedRange (extendedRangeIdle, CoreSegments.inl),
 // the debander, detail pulse and texture restore (debanderIdle / detailPulseIdle / textureRestoreIdle,
-// ImplState::NoteRepairTextureIdle, once per picture at the end of PlanEntrance). AdaptiveDownscale,
-// CrossfadeMix and the re-base are NOT wired here (CrossfadeMix has its own idle releaser).
+// ImplState::NoteRepairTextureIdle, once per picture at the end of PlanEntrance). CrossfadeMix is wired
+// through its own releaser inside the Mixer (Mixer::TickIdle, called from EntranceHostMembers.inl), not
+// a VpvHostState member. AdaptiveDownscale and the re-base are not wired to a Releaser.
 // Pure, CPU-tested; the renderer calls Note() once per frame per feature and, when it returns
 // true, the feature's Release().
 namespace FeatureTextureIdle

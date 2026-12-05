@@ -207,14 +207,15 @@ void VpvHostAccess::ImplState::EvaluateIntentBlackDisplay(
 // ---- 2b'. P6-IDLE: the repair stack's idle texture release ---------------
 // Called once per picture at the end of PlanEntrance, after the run flags are decided. A module is "active" while it runs this
 // frame, or while its switch is on (its history/hold state must not be dropped under a feature that is on); only after a
-// switch-off, or a deband threshold that stays 0, does the Releaser free the textures. Release() gives every module the same
+// switch-off does the Releaser free the textures (deband auto sits at threshold 0 on clean content while on: still active). Release() gives every module the same
 // state as after a GPU teardown, so its next run is a first frame (history restart) exactly as after a fresh start.
 void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 {
 	if (!vpvSettings.efficiencyFixes || !gpu)
 		return;
 	const double now = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
-	if (debanderIdle.Note(debandThreshold > 0.0, debander.HoldsTextures(), now))
+	const bool debandOn = vpvSettings.debandVp != "off" && pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
+	if (debanderIdle.Note(debandOn || debandThreshold > 0.0, debander.HoldsTextures(), now))
 	{
 		debander.Release(gpu);
 		DebugLog::Log("VP deband: idle, textures released (%llu so far)", static_cast<unsigned long long>(debanderIdle.Releases()));
