@@ -5969,7 +5969,6 @@ namespace SkeletonModuleTestsNs
 			Assert::IsTrue(std::is_empty<Vpv::HostState::Status>::value);
 			Assert::IsFalse(std::is_empty<Vpv::HostState::Calibration>::value);
 			Assert::IsFalse(std::is_empty<Vpv::HostState::SourceAnalysis>::value);
-			Assert::IsFalse(std::is_empty<Vpv::HostState::Led::SdrLift>::value);
 			Assert::IsFalse(std::is_empty<Vpv::HostState::Motion::Intent>::value);
 			Assert::IsFalse(std::is_empty<Vpv::HostState::Led::Intent>::value);
 			// The moved fields keep their old types.
@@ -5994,9 +5993,6 @@ namespace SkeletonModuleTestsNs
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::ledIntentLimitsSent), IntentInterpreter::LedIntentLimits>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::blackIntentLogged), int>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::Intent::displayIntentLogged), std::string>::value);
-			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::SdrLift::ambientSdrContrast), float>::value);
-			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::SdrLift::ambientSdrBrightness), float>::value);
-			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Led::SdrLift::ambientSdrLogged), std::string>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Calibration::calibrationStatusAvailable), bool>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Calibration::lastRenderedTargetTransfer), LibplaceboOutput::SdrTransfer>::value);
 			Assert::IsTrue(std::is_same<decltype(Vpv::HostState::Calibration::calibrationLutAttached), bool>::value);
@@ -6014,9 +6010,6 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(state.led.intent.intentDisplayPublished);
 			Assert::AreEqual(-1, state.led.intent.blackIntentLogged);
 			Assert::IsTrue(state.led.intent.displayIntentLogged.empty());
-			Assert::AreEqual(1.0f, state.led.sdrLift.ambientSdrContrast);
-			Assert::AreEqual(0.0f, state.led.sdrLift.ambientSdrBrightness);
-			Assert::IsTrue(state.led.sdrLift.ambientSdrLogged.empty());
 			Assert::IsFalse(state.calibration.calibrationStatusAvailable);
 			Assert::IsTrue(state.calibration.lastRenderedTargetTransfer == LibplaceboOutput::SdrTransfer::UNKNOWN);
 			Assert::IsFalse(state.calibration.calibrationLutAttached);
