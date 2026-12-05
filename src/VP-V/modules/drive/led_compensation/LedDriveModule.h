@@ -355,6 +355,7 @@ namespace LedDrive
 		bool stoppedConfirmed = true;    // restoreConfirmed as the last Stop() saw it
 		int preVpLight = -1;             // SCO-D-6: the LED level the projector reported at takeover (-1 unknown)
 		std::string restoreStatus;       // SCO-D-6: see RestoreStatus()
+		RestoreChoice NoteRestoreChoiceLocked();   // SCO-D-6: idle restore level + status (mutex held)
 
 		uint64_t configGeneration = 0;
 		StatsBuilder statsBuilder;
