@@ -944,7 +944,12 @@ namespace Vpv
 							interpOk = frameInterpolator->Run(processedA, processedB, motion, shift, activeSettings.interpolationFallback, warped,
 								a.luma->params.w, a.luma->params.h);
 							// W23-IR-H4: processed S1 planes intentionally carry post-entrance luma -> release stale product.interpolator.
-							calls.SyncFallback(FallbackCatalog::Released("product.interpolator"));
+							// LS-MO-CONS item 2 (MOB-9): a private low band (the shared band memo declined) is posted with its reason.
+							const std::string& bandWhy = frameInterpolator->LastBandMemoFallback();
+							calls.SyncFallback(bandWhy.empty()
+								? FallbackCatalog::Released("product.interpolator")
+								: FallbackCatalog::ProductFallback("product.interpolator",
+									std::string("processed planes: private low band (") + bandWhy + ")"));
 						}
 						else
 						{
