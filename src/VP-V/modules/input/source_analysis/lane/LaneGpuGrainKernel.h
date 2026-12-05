@@ -41,6 +41,8 @@ namespace VpLaneProducts
 		GrainSplit::Storage Granted() const { return Choice().storage; }
 		// The last Frame the lane / live form produced (valid after its last step, 6 under unit 5; reset when a run fails).
 		const GrainSplit::Gpu::Frame& LastFrame(bool live) const { return live ? m_live.Out() : m_lane.Out(); }
+		// The STATS variant of the last step 0 of the lane / live form (test/diagnostic engagement query).
+		GrainSplit::Gpu::StatsPath LastStatsPath(bool live) const { return live ? m_live.LastStatsPath() : m_lane.LastStatsPath(); }
 
 		// The plane the kernel reads: R16 unorm, codeUnit 64 / 65535 (the tap law).
 		static double CodeUnit() { return 64.0 / 65535.0; }
