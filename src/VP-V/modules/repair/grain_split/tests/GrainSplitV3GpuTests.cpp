@@ -163,17 +163,21 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		bool compact = false;
 		int w = 0, h = 0, bw = 0, bh = 0;
 		std::vector<float> a, b, blocks;
+		// P6-GRAIN-TESTS item 2: what the run really did, read before Release (Release resets both).
+		GrainSplit::Gpu::StatsPath statsPath = GrainSplit::Gpu::StatsPath::None;
+		size_t unit6Bytes = 0;
 	};
 
 	// One run on the device: Splitter::Compute, or (stepLoop) the six Step calls with the same arguments.
 	Product Run(GpuDevice& dev, pl_tex tex, int B, double scale, Storage storage, bool stepLoop = false, uint32_t component = 0,
-		const GrainSplit::Params& params = GrainSplit::Params())
+		const GrainSplit::Params& params = GrainSplit::Params(), bool unit6SingleG1 = false)
 	{
 		Product r;
 		pl_gpu gpu = dev.Gpu();
 		GrainSplit::Gpu::Splitter splitter;
 		GrainSplit::Gpu::Options o;
 		o.storage = storage;
+		o.unit6SingleG1 = unit6SingleG1;
 		bool ok = true;
 		if (stepLoop)
 		{
@@ -193,9 +197,36 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			if (r.compact) r.b = DownloadRGBA(gpu, dev.dispatch, f.splitB);
 			r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 		}
+		r.statsPath = splitter.LastStatsPath();
+		r.unit6Bytes = splitter.Unit6ScratchBytes();
 		splitter.Release(gpu);
 		return r;
 	}
+
+	// P6-GRAIN-TESTS item 2 (FP M-13, TG #8): the STATS variant a private-texture Compute must take, from the gates of
+	// GrainSplitGpu.cpp step 2 (stated here as the expectation; the run's Splitter::LastStatsPath() is the observation).
+	// D3D11 compute shaders get at most 32768 B of groupshared memory (cs_5_0, on WARP and on hardware alike).
+	//   Unit-5 Whole32 ("grain level (32x32)"): B == 32, subBlocks == 4, ap32 = 32 + 2 r1 >= 46 and
+	//     4 (ap32^2 + 32 ap32 + 2 la32^2 + 1024) <= 32768 B, la32 = 19; r1 = GaussRadius(sigmaFine scale) = ceil(3 sigmaFine scale).
+	//     At the lane pairing B = 32 / scale 2 with sigmaFine 1: r1 = 6, ap32 = 44 < 46: Chunked (the fast path is dead there).
+	//     At scale 2.5: r1 = ceil(7.5) = 8, ap32 = 48, 4 (2304 + 1536 + 722 + 1024) = 22344 B: Whole32.
+	//   Unit-6 Unit6Whole32 ("grain level + G1V (32x32)"): B == 32, subBlocks == 4 and 4 max(32 ap32, 4096) + 8 la32^2 <= 32768
+	//     (no ap32 gate). Otherwise the chunked variant of the same unit.
+	inline GrainSplit::Gpu::StatsPath ExpectedStatsPath(int B, double scale, const GrainSplit::Params& p, bool unit6)
+	{
+		constexpr uint64_t kGroupShared = 32768u;
+		const uint64_t r1 = static_cast<uint64_t>(GrainSplit::Gpu::GaussRadius(p.sigmaFine * scale));
+		const uint64_t ap32 = 32u + 2u * r1, la32 = 32u / 2u + 3u;
+		const bool b32 = B == 32 && p.subBlocks == 4;
+		if (unit6)
+		{
+			const uint64_t sh = 4u * (std::max)(ap32 * 32u, uint64_t(4096u)) + 8u * la32 * la32;
+			return b32 && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Unit6Whole32 : GrainSplit::Gpu::StatsPath::Unit6Chunked;
+		}
+		const uint64_t sh = 4u * (ap32 * ap32 + ap32 * 32u + 2u * la32 * la32 + 1024u);
+		return b32 && ap32 >= 46u && sh <= kGroupShared ? GrainSplit::Gpu::StatsPath::Whole32 : GrainSplit::Gpu::StatsPath::Chunked;
+	}
+	inline int PathCode(GrainSplit::Gpu::StatsPath s) { return static_cast<int>(s); }
 
 	bool SameBits(const std::vector<float>& x, const std::vector<float>& y)
 	{
@@ -787,6 +818,12 @@ public:
 	// (e) unit 5 against unit 4 (condition a): the chunked STATS + REDUCE leave every live block edge
 	// bit-identical. The pins are the FNV-1a 64 of (product, blocks) the unit-4 kernel (one workgroup per block) wrote for
 	// these planes on the WARP device, recorded at r2/job1-base f61d18823 with this test before the restructure.
+	// P6-GRAIN-TESTS item 2 (FP M-13): the claim is WARP-only and covers the CHUNKED STATS path only. Every pinned case runs
+	// Chunked, asserted per run through Splitter::LastStatsPath(): B 8 / 16 / 64 are not 32, and B 32 at its lane scale 2 has
+	// r1 = 6, ap32 = 44 < 46, so the Unit-5 32x32 STATS fast path is never taken at the lane pairing (asserted, so the dead fast
+	// path stays visible). The 32x32 path (Whole32) is exercised by an extra case, 257x143 B 32 at scale 2.5 (r1 = 8, ap32 = 48,
+	// 22344 B of groupshared memory <= 32768; ExpectedStatsPath), asserted Whole32 and checked against the CPU law at the derived
+	// FP32 budget (CheckV3Bound): there is no unit-4 pin for it. Hardware: see V5V6HardwareParityWithinDerivedFp32Bound.
 	TEST_METHOD(V5ChunkedStatsEqualsUnit4)
 	{
 		using namespace GrainSplitV3GpuTestsNs;
@@ -818,6 +855,8 @@ public:
 				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
 				const Product p = Run(dev, tex, cs.B, cs.B / 16.0, storage, false);
 				Assert::IsTrue(p.ok, Wide(p.error).c_str());
+				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(p.statsPath),
+					L"every pinned unit-4 case (incl. B 32 at the lane scale 2: ap32 = 44 < 46) must have run the chunked STATS path");
 				const uint64_t h = fnv(fnv(fnv(14695981039346656037ull, p.a), p.b), p.blocks);
 				const uint64_t pin = st == 0 ? cs.full : cs.compact;
 				if (warp)
@@ -844,6 +883,108 @@ public:
 			pl_tex_destroy(gpu, &tex);
 		}
 		Assert::IsTrue(all, L"unit 5 output is bit-identical to the unit-4 output at every live block edge");
+
+		// The 32x32 STATS fast path, on a geometry that provably satisfies its gate (derivation above).
+		{
+			const int w = 257, h = 143, B = 32;
+			const double scale = 2.5;
+			const GrainSplit::Params nominal;
+			Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Whole32), PathCode(ExpectedStatsPath(B, scale, nominal, false)),
+				L"precondition: B 32 at scale 2.5 satisfies the Unit-5 32x32 STATS gate");
+			const Plane y = MakePlane(w, h, 433u);
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				const Product p = Run(dev, tex, B, scale, storage, false);
+				Assert::IsTrue(p.ok, Wide(p.error).c_str());
+				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Whole32), PathCode(p.statsPath),
+					L"B 32 at scale 2.5 must run the 32x32 STATS path");
+				const V3BoundResult r = CheckV3Bound(y, scale, B, nominal, p);
+				LogF("v5 32x32 STATS layout %.0f (0 full, 1 compact) 257x143 B 32 scale 2.5: checked %.0f, violations %.0f", st == 0 ? 0.0 : 1.0,
+					static_cast<double>(r.checked), static_cast<double>(r.violations));
+				Assert::IsTrue(r.precondition, Wide("fixture precondition: " + r.preconditionMiss).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r.violations, Wide("32x32 STATS vs CPU law: " + r.firstViolation).c_str());
+				// Negative control: the lane pairing (scale 2) runs Chunked, so the path query distinguishes the two.
+				const Product lane = Run(dev, tex, B, 2.0, storage, false);
+				Assert::IsTrue(lane.ok, Wide(lane.error).c_str());
+				Assert::AreEqual(PathCode(GrainSplit::Gpu::StatsPath::Chunked), PathCode(lane.statsPath),
+					L"negative control: B 32 at the lane scale 2 runs Chunked, not Whole32");
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// P6-GRAIN-TESTS item 2 (FP M-13, audit-td-grain #8, sweep S03 N3): the hardware twin. The 0-ULP claims (Unit-6 == Unit-5,
+	// chunked == unit 4) are proven on WARP only; a hardware driver may contract a * b + c into an FMA, reorder sums or use its
+	// own conversions, so 0 ULP is not assumable there. On the hardware adapter (VP_TEST_GPU=hardware; this test FAILS, never
+	// skips, without it):
+	//   - every run asserts the STATS variant its gate selects (ExpectedStatsPath) and, for Unit-6, the engaged scratch bytes;
+	//   - Unit-5 (chunked, and the 32x32 STATS at B 32 / scale 2.5) is held to the CPU law at the derived FP32 budget of
+	//     CheckV3Bound. That budget is order- and contraction-independent: an FMA rounds once where mul + add rounds twice, so
+	//     every per-operation term (k + 2) u M already covers it. The unit-4 kernel no longer exists, so on hardware the CPU law
+	//     stands in for it (the WARP pins of V5ChunkedStatsEqualsUnit4 stay the unit-4 reference);
+	//   - Unit-6 is held to the same budget, so |Unit-6 - Unit-5| <= the width of that interval per value (both lie in it): the
+	//     derived FP32-contraction bound of the Unit-6 vs Unit-5 comparison. The bit-differing value count is logged.
+	// Negative control: the hardware Unit-6 run with kappa x 1.05 must violate the budget.
+	BEGIN_TEST_METHOD_ATTRIBUTE(V5V6HardwareParityWithinDerivedFp32Bound)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(V5V6HardwareParityWithinDerivedFp32Bound)
+	{
+		using namespace GrainSplitV3GpuTestsNs;
+		Assert::IsTrue(ExtendedRangeGpuProbe::OnHardwareGpu(), L"GpuHardware test: set VP_TEST_GPU=hardware (a WARP run is not this test)");
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo hardware test device");
+		pl_gpu gpu = dev.Gpu();
+		struct Case { int w, h, B; double scale; };
+		const Case cases[] = { { 257, 143, 16, 1.0 }, { 137, 91, 17, 17.0 / 16.0 }, { 257, 143, 32, 2.0 }, { 257, 143, 32, 2.5 } };
+		const GrainSplit::Params nominal;
+		for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
+		{
+			const Case& cs = cases[ci];
+			const Plane y = MakePlane(cs.w, cs.h, 1601u + static_cast<uint32_t>(ci));
+			pl_tex tex = UploadLuma(gpu, y);
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				char head[192];
+				std::snprintf(head, sizeof head, "hardware %s %dx%d B %d scale %.4f", GrainSplit::Token(storage), cs.w, cs.h, cs.B, cs.scale);
+				const std::wstring tag = Wide(head);
+				const Product u5 = Run(dev, tex, cs.B, cs.scale, storage, false, 0, nominal, false);
+				const Product u6 = Run(dev, tex, cs.B, cs.scale, storage, false, 0, nominal, true);
+				Assert::IsTrue(u5.ok && u6.ok, Wide(u5.error + u6.error).c_str());
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.scale, nominal, false)), PathCode(u5.statsPath), (tag + L": Unit-5 STATS path").c_str());
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cs.B, cs.scale, nominal, true)), PathCode(u6.statsPath), (tag + L": Unit-6 STATS path").c_str());
+				Assert::AreEqual(static_cast<size_t>(0), u5.unit6Bytes, (tag + L": Unit-5 holds no Unit-6 scratch").c_str());
+				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cs.w) * static_cast<size_t>(cs.h) * sizeof(float), u6.unit6Bytes,
+					(tag + L": Unit-6 engaged (2 R32F planes)").c_str());
+				const V3BoundResult r5 = CheckV3Bound(y, cs.scale, cs.B, nominal, u5);
+				const V3BoundResult r6 = CheckV3Bound(y, cs.scale, cs.B, nominal, u6);
+				size_t bitDiff = 0;
+				for (size_t i = 0; i < u5.a.size() && i < u6.a.size(); ++i) bitDiff += std::memcmp(&u5.a[i], &u6.a[i], sizeof(float)) != 0 ? 1u : 0u;
+				for (size_t i = 0; i < u5.b.size() && i < u6.b.size(); ++i) bitDiff += std::memcmp(&u5.b[i], &u6.b[i], sizeof(float)) != 0 ? 1u : 0u;
+				for (size_t i = 0; i < u5.blocks.size() && i < u6.blocks.size(); ++i)
+					bitDiff += std::memcmp(&u5.blocks[i], &u6.blocks[i], sizeof(float)) != 0 ? 1u : 0u;
+				Logger::WriteMessage(head);
+				LogF("  Unit-5 violations %.0f of %.0f, Unit-6 violations %.0f of %.0f, Unit-6 vs Unit-5 bit-differing values %.0f",
+					static_cast<double>(r5.violations), static_cast<double>(r5.checked), static_cast<double>(r6.violations),
+					static_cast<double>(r6.checked), static_cast<double>(bitDiff));
+				Assert::IsTrue(r5.precondition && r6.precondition, (tag + L": fixture precondition: " + Wide(r5.preconditionMiss)).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r5.violations, (tag + L": Unit-5 vs CPU law; first: " + Wide(r5.firstViolation)).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), r6.violations, (tag + L": Unit-6 vs CPU law; first: " + Wide(r6.firstViolation)).c_str());
+
+				GrainSplit::Params badKappa = nominal;
+				badKappa.kappa *= 1.05;
+				const Product bad = Run(dev, tex, cs.B, cs.scale, storage, false, 0, badKappa, true);
+				Assert::IsTrue(bad.ok, Wide(bad.error).c_str());
+				const V3BoundResult rb = CheckV3Bound(y, cs.scale, cs.B, nominal, bad);
+				Assert::IsTrue(rb.precondition && rb.violations > 0u, (tag + L": negative control kappa x 1.05 must violate the budget").c_str());
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
 	}
 
 	// S2-H7: Splitter::Release(nullptr) (detached/lost GPU) must null all 9 private texture handles AND reset the active
@@ -1259,6 +1400,7 @@ public:
 		// 2 planes x w x h x 4 B (one R32F texel), the same law as WorkingBytes(..., unit6SingleG1 = true). The bar is exact
 		// (a byte count, no tolerance). lastUnit6Bytes is read BEFORE Release (Release zeroes it).
 		size_t lastUnit6Bytes = 0;
+		GrainSplit::Gpu::StatsPath lastStatsPath = GrainSplit::Gpu::StatsPath::None;
 		auto expectedUnit6Bytes = [](pl_tex tex) -> size_t {
 			return static_cast<size_t>(2) * static_cast<size_t>(tex->params.w) * static_cast<size_t>(tex->params.h) * sizeof(float);
 		};
@@ -1292,6 +1434,7 @@ public:
 				r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 			}
 			lastUnit6Bytes = sp.Unit6ScratchBytes();
+			lastStatsPath = sp.LastStatsPath();
 			sp.Release(gpu);
 			return r;
 		};
@@ -1311,6 +1454,9 @@ public:
 				Assert::IsTrue(unit6Engaged(tex, lastUnit6Bytes), Wide(std::string("Unit-6 requested but not engaged: ") + tag).c_str());
 			else
 				Assert::AreEqual(static_cast<size_t>(0), lastUnit6Bytes, Wide(std::string("Unit-5 run holds Unit-6 scratch: ") + tag).c_str());
+			// P6-GRAIN-TESTS item 2: the STATS variant actually run is the one its gate selects (ExpectedStatsPath).
+			Assert::AreEqual(PathCode(ExpectedStatsPath(B, scale, params, opts.unit6SingleG1)), PathCode(lastStatsPath),
+				Wide(std::string("STATS path (0 None, 1 Chunked, 2 Whole32, 3 Unit6Chunked, 4 Unit6Whole32): ") + tag).c_str());
 			return r;
 		};
 
@@ -1437,11 +1583,14 @@ public:
 				o6Arena.storage = storage; o6Arena.unit6SingleG1 = true; o6Arena.arena = &arena;
 				const Product forced = runOptsRaw(texFb.tex, 0, scale, B, nominalParams, o6Arena, false);
 				const size_t forcedBytes = lastUnit6Bytes;
+				const GrainSplit::Gpu::StatsPath forcedPath = lastStatsPath;
 				Assert::IsTrue(forced.ok, Wide("forced Unit-5 (arena) run failed: " + forced.error).c_str());
 				Assert::AreEqual(static_cast<size_t>(0), forcedBytes,
 					L"negative control: the arena-forced Unit-5 run must report Unit6ScratchBytes() == 0");
 				Assert::IsFalse(unit6Engaged(texFb.tex, forcedBytes),
 					L"negative control: the engagement check must reject the arena-forced Unit-5 run");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(B, scale, nominalParams, false)), PathCode(forcedPath),
+					L"negative control: the arena-forced run took a Unit-5 STATS path, not a Unit-6 one");
 				const Product u5 = runOpts(texFb.tex, 0, scale, B, nominalParams, o5, false);
 				Assert::IsTrue(sameProductBits(forced, u5),
 					Wide("negative control: the forced Unit-5 run equals Unit-5 0-ULP (the old check passes it): " + diffReport(forced, u5)).c_str());
@@ -1645,6 +1794,8 @@ public:
 				Assert::IsTrue(refSplitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o5),
 					Wide("Unit5 cropped Compute failed: " + refSplitter.LastError()).c_str());
 				Assert::AreEqual(static_cast<size_t>(0), refSplitter.Unit6ScratchBytes(), L"the cropped Unit-5 reference holds no Unit-6 scratch");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cc.B, scale, params, false)), PathCode(refSplitter.LastStatsPath()),
+					L"the cropped Unit-5 reference took the Unit-5 STATS variant its gate selects");
 				const std::vector<float> refA = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().split);
 				const std::vector<float> refB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> refBlocks = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().blocks);
@@ -1685,6 +1836,8 @@ public:
 				// holds 0), so the 0-ULP comparison below is Unit-6 vs Unit-5 and not Unit-5 vs Unit-5.
 				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cc.w) * static_cast<size_t>(cc.h) * sizeof(float),
 					u6Splitter.Unit6ScratchBytes(), L"cropped Unit-6 run must hold exactly 2 * w * h * 4 B of Unit-6 scratch (engaged)");
+				Assert::AreEqual(PathCode(ExpectedStatsPath(cc.B, scale, params, true)), PathCode(u6Splitter.LastStatsPath()),
+					L"cropped Unit-6 run took the Unit-6 STATS variant its gate selects");
 				const std::vector<float> gotA = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().split);
 				const std::vector<float> gotB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> gotBlocks = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().blocks);
