@@ -137,6 +137,9 @@ GpuRgbUnpack::GpuRgbUnpack(pl_log log, pl_gpu gpuIn)
 {
 	dispatch = gpu ? pl_dispatch_create(log, gpu) : nullptr;
 	GpuAttribution::Watch(dispatch, "capture_rgb_unpack");
+	// Tests: VP_TEST_RGB_UNPACK_FAIL=1, read once per unpack object, not per frame.
+	char v[4] = {};
+	forceFail = GetEnvironmentVariableA("VP_TEST_RGB_UNPACK_FAIL", v, sizeof(v)) > 0 && v[0] == '1';
 }
 
 GpuRgbUnpack::~GpuRgbUnpack()
@@ -157,6 +160,7 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded)
 {
 	error.clear();
+	if (forceFail) { error = "forced by VP_TEST_RGB_UNPACK_FAIL"; return false; }
 	if (!gpu || !dispatch) { error = "no GPU"; return false; }
 	if (!Supports(encoding)) { error = "unsupported encoding"; return false; }
 	const bool r12 = encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L;
