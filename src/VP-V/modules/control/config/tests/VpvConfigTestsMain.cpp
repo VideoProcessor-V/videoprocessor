@@ -49,6 +49,11 @@ int RunHookLayerConfigTests(
 	const std::function<int(const char*, const std::function<void()>&)>& run,
 	const std::function<void(bool, const char*)>& requireHelper,
 	const std::function<void(ConfigEditorWindow&)>& saveHelper);
+int RunVpvRestoredConfigTests(
+	const std::function<int(const char*, const std::function<void()>&)>& run,
+	const std::function<void(bool, const char*)>& requireHelper,
+	const std::function<void(ConfigEditorWindow&)>& saveHelper);
+std::vector<std::string> VpvBillConfigTestNames();
 
 namespace
 {
@@ -206,6 +211,13 @@ namespace
 		"normal window architecture has no lease polling"
 	};
 
+	// Bill's tests the runner dispatches outside kBillConfigTests (special handling in main below).
+	const char* const kBillSpecialTests[] = {
+		"Tone charts real editor updates",
+		"Tone charts real configured profiles",
+		"persistent update panel bridge"
+	};
+
 	void requireImpl(bool condition, const char* message)
 	{
 		if (!condition)
@@ -263,6 +275,17 @@ namespace
 			throw std::runtime_error(detail);
 		}
 	}
+}
+
+// S06 N10 guard input (VpvConfigRestoredTests2.cpp): every Bill test name this runner dispatches.
+std::vector<std::string> VpvBillConfigTestNames()
+{
+	std::vector<std::string> names;
+	for (const char* name : kBillConfigTests)
+		names.push_back(name);
+	for (const char* name : kBillSpecialTests)
+		names.push_back(name);
+	return names;
 }
 
 int main(int argc, char** argv)
@@ -433,6 +456,7 @@ int main(int argc, char** argv)
 	failures += RunLedDrivePageTests(run, requireImpl, saveImpl);
 	failures += RunCalibrationPageTests(run, requireImpl, saveImpl);
 	failures += RunHookLayerConfigTests(run, requireImpl, saveImpl);
+	failures += RunVpvRestoredConfigTests(run, requireImpl, saveImpl);   // P-CONFIG H1: the 58 restored VP-V tests + guards
 
 	if ((!testNameFilter.isEmpty() || !testNameMatches.isEmpty()) && selectedTestsRun == 0)
 		return 2;

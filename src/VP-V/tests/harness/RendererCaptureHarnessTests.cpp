@@ -3473,10 +3473,12 @@ namespace Tests
 		}
 
 		// W2-C8 (sigma-delta with motion compensation through the real renderer): the shader list rule of the C8 runs.
-		static std::string C8SigmaRule(const char* ditherVectors)
+		// P-CONFIG D11 (owner 12-05): dither_vectors=own is removed; the sigma-delta's own output-domain search is the visible
+		// vector_source=0 fallback it runs when no motion starter serves it vectors (MOB-5), so the rule names no dither_vectors.
+		static std::string C8SigmaRule()
 		{
-			return std::string("temporal_dither: auto\ndither_vectors: ") + ditherVectors + "\n"
-				"[shader.standard]\ntype: multi\nlabel: Off\n"
+			return std::string("temporal_dither: auto\n")
+				+ "[shader.standard]\ntype: multi\nlabel: Off\n"
 				"[shader.standard.sigma_delta]\nshader_type: custom\nlabel: Temporal sigma-delta\nstage: post_resize\norder: 90\n"
 				"glsl_file: Temporal sigma-delta.glsl\nparam_motion_compensation: 1\n";
 		}
@@ -3487,7 +3489,8 @@ namespace Tests
 		TEST_METHOD(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 		{
 			const HarnessScope harnessScope;
-			// W2-C8 step 1, GPU form: dither_vectors own (the moved output-domain search) renders the same codes from the split
+			// W2-C8 step 1, GPU form: the sigma-delta's own search (the moved output-domain search; with no motion starter the
+			// sigma-delta is not served and searches itself, the D11 end state of the removed dither_vectors=own) renders the same codes from the split
 			// shader (this build's shaders folder: `// VP_INCLUDE motion.output_domain_search`) and from the b5ae6eda5 file + the
 			// GEM-W1B MUST-1 quantiser hunk (a folder VP_C8_ORIG_SHADER_DIR holding shaders\ with that unsplit file). With the sigma-delta on the capture is
 			// temporal, so the two folders are compared at the same captured source frame (see the loop: FAIL, never REPORT,
@@ -3529,7 +3532,7 @@ namespace Tests
 				for (const std::string& folder : { splitFolder, original })
 				{
 					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", folder.c_str());
-					const RunResult probe = Run(VideoFrameEncoding::V210, "standard", 3.0, false, C8SigmaRule("own"));
+					const RunResult probe = Run(VideoFrameEncoding::V210, "standard", 3.0, false, C8SigmaRule());
 					bool loaded = false, refused = false;
 					for (const std::string& line : probe.log)
 					{
@@ -3574,7 +3577,7 @@ namespace Tests
 				std::string droppedFailures;
 				auto sampleWith = [&](const std::string& dir, const char* role, int tryIndex) {
 					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", dir.c_str());
-					const RunResult r = Run(c.encoding, c.path, 4.0, c.film, C8SigmaRule("own"), false, &plan);
+					const RunResult r = Run(c.encoding, c.path, 4.0, c.film, C8SigmaRule(), false, &plan);
 					static const std::string kDonePrefix = "Rendered-output capture complete";
 					std::vector<std::string> completionLines;
 					for (const std::string& logLine : r.log)
@@ -3762,7 +3765,8 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			// W2-C8 step 7 (the owner's default decision, doc 93 :280): the sigma-delta with motion compensation, the moving
-			// pattern, dither_vectors auto vs own, at VP_C8_W x VP_C8_H and VP_C8_FPS (1080p60 / 4K30 by the run script). REPORT
+			// pattern, shared vectors (auto) vs the sigma-delta's own search (D11: unserved, no starter),
+			// at VP_C8_W x VP_C8_H and VP_C8_FPS (1080p60 / 4K30 by the run script). REPORT
 			// only: the chain's step shares (status segment), the sigma-delta pass GPU times (the pass-timer readout lines) and
 			// the "Fallbacks engaged" line. Assertions: both runs present, own never reuses, the status line exists.
 			if (!RequireHardwareOrSkip("C8DitherVectorsAutoVersusOwn")) return;
@@ -3786,7 +3790,11 @@ namespace Tests
 			{
 				// A starter (the de-judder's standing demand) runs the engine: the sigma-delta is a reuse-only consumer (doc 91 D
 				// 2026-11-11 06:30), so without one the chain is never asked (it searches itself, "not served").
-				const std::string starter = HarnessEnvText("VP_C8_NO_STARTER") == "1" ? std::string() : std::string("dejudder_strength: 0.25\n");
+				// P-CONFIG D11 (owner 12-05): dither_vectors=own is removed, so "own" is now the unserved run (no starter): the
+				// sigma-delta's own search, the visible vector_source=0 fallback. "auto" keeps the starter unless VP_C8_NO_STARTER.
+				const bool ownSearch = std::string(mode) == "own";
+				const bool noStarter = ownSearch || HarnessEnvText("VP_C8_NO_STARTER") == "1";
+				const std::string starter = noStarter ? std::string() : std::string("dejudder_strength: 0.25\n");
 				// VPVEC can be bound only on the Beta flavour (libplacebo with the fork's set-texture call; the default flavour
 				// searches itself: "no fork patch 0004"), as VectorEngineSmoothMotionKeepsAnalysis. A 24p source on the ~60 Hz
 				// harness display is cadence-eligible, so the de-judder's standing demand starts the engine.
@@ -3794,7 +3802,7 @@ namespace Tests
 				if (beta)
 					_putenv_s("VP_TEST_HARNESS_BETA", "1");
 				const bool film = fps > 0 && fps < 30;
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", seconds, film, starter + C8SigmaRule(mode), false, &plan);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", seconds, film, starter + C8SigmaRule(), false, &plan);
 				if (beta)
 					_putenv_s("VP_TEST_HARNESS_BETA", "");
 				if (!r.presented)

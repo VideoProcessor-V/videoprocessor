@@ -10,6 +10,8 @@
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/host/MainSchemaHooks.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
@@ -457,7 +459,7 @@ namespace VideoProcessorTest
 		}
 
 		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02, P8A-04 (B9 M-1):
-		// CopyLive must copy EVERY SINGLE ONE of the 170 live-safe fields hashed by Fingerprint(..., false)
+		// CopyLive must copy EVERY SINGLE ONE of the 169 live-safe fields hashed by Fingerprint(..., false)
 		// (verified individually one-by-one so deleting any single CopyLive line fails closed naming that field)
 		// while rejecting every one of the 7 VpvSchemaValidation::IsVpvRestartKey fields.
 		TEST_METHOD(CopyLiveMatchesFingerprintForAllLiveSafeFieldsAndRejectsSevenRestartKeys)
@@ -502,7 +504,7 @@ namespace VideoProcessorTest
 					(L"CopyLive missed live-only snapshot field: " + wname).c_str());
 			};
 
-			// All 170 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
+			// All 169 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
 			checkLiveField("saturation", [](VpvRenderer::Fields& f) { f.saturation = 12; });
 			checkLiveField("saturationReplaced", [](VpvRenderer::Fields& f) { f.saturationReplaced = !f.saturationReplaced; });
 			checkLiveField("saturationConfigured", [](VpvRenderer::Fields& f) { f.saturationConfigured = 7; });
@@ -553,7 +555,6 @@ namespace VideoProcessorTest
 			checkLiveField("dejudderBlockTaper", [](VpvRenderer::Fields& f) { f.dejudderBlockTaper = !f.dejudderBlockTaper; });
 			checkLiveField("dejudderTaperSad", [](VpvRenderer::Fields& f) { f.dejudderTaperSad = 5.5; });
 			checkLiveField("ditherGrainToleranceScale", [](VpvRenderer::Fields& f) { f.ditherGrainToleranceScale = 2.25; });
-			checkLiveField("ditherVectorsOwn", [](VpvRenderer::Fields& f) { f.ditherVectorsOwn = !f.ditherVectorsOwn; });
 			checkLiveField("fboFloat32", [](VpvRenderer::Fields& f) { f.fboFloat32 = 1; });
 			checkLiveField("preserveExtendedRange", [](VpvRenderer::Fields& f) { f.preserveExtendedRange = !f.preserveExtendedRange; });
 			checkLiveField("extendedRangeMoreCases", [](VpvRenderer::Fields& f) { f.extendedRangeMoreCases = !f.extendedRangeMoreCases; });
@@ -692,7 +693,7 @@ namespace VideoProcessorTest
 			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
 			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
 
-			Assert::AreEqual(170, liveFieldsChecked, L"Every single one of the 170 CopyLive fields must be checked individually");
+			Assert::AreEqual(169, liveFieldsChecked, L"Every single one of the 169 CopyLive fields must be checked individually");
 
 			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
 			{
@@ -711,10 +712,10 @@ namespace VideoProcessorTest
 			VpvRendererSettings::CopyLive(copiedAll, allLiveEdited);
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, false),
 				VpvRendererSettings::Fingerprint(copiedAll, false),
-				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., false)");
+				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., false)");
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, true),
 				VpvRendererSettings::Fingerprint(copiedAll, true),
-				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., true)");
+				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., true)");
 
 			// Negative control: each of the 7 IsVpvRestartKey fields MUST NOT be copied by CopyLive.
 			auto checkRestartKeyNotCopied = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {
@@ -759,6 +760,92 @@ namespace VideoProcessorTest
 				Assert::AreEqual(nextFp, VpvRendererSettings::Fingerprint(copied, false),
 					(std::wstring(L"CopyLive must match Fingerprint for DV fidelity switch: ") + std::wstring(keys[i].key, keys[i].key + std::strlen(keys[i].key))).c_str());
 			}
+		}
+
+		// P-CONFIG D11 (owner 12-05): interpolation_grain=blend and dither_vectors=own are removed. A file that still holds
+		// them (never opened in Config) reads exactly as the defaults (preserve / auto): same effective settings, same
+		// fingerprint. An invalid value stays a validation fault (negative control).
+		TEST_METHOD(D11RetiredBlendAndOwnReadAsTheDefaults)
+		{
+			auto fingerprintOf = [](const std::string& body)
+			{
+				VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_d11_retired", ".cfg"));
+				{
+					std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"D11: failed to write the fixture");
+					out << "[vprenderer]\n" << body;
+				}
+				ConfigFile config;
+				Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"D11: the fixture loads");
+				VpvRenderer::Fields fields;
+				VpvRendererSettings::ReadProfile(config, "vprenderer", "vprenderer", false, fields);
+				(void)VpvRendererSettings::PostLoad(fields, false);
+				return VpvRendererSettings::Fingerprint(fields, true);
+			};
+			const std::string defaults = fingerprintOf("");
+			Assert::AreEqual(defaults, fingerprintOf("interpolation_grain: preserve\ndither_vectors: auto\n"),
+				L"D11: the explicit defaults read as the defaults");
+			Assert::AreEqual(defaults, fingerprintOf("interpolation_grain: blend\n"), L"D11: a saved blend must read as preserve");
+			Assert::AreEqual(defaults, fingerprintOf("dither_vectors: own\n"), L"D11: a saved own must read as auto");
+			Assert::AreNotEqual(defaults, fingerprintOf("dejudder_gate: period\n"),
+				L"D11 negative control: a live setting away from its default still changes the fingerprint");
+			using RendererProfileConfig::ProfileSchemaHooks::Verdict;
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "interpolation_grain", "foo") == Verdict::Invalid,
+				L"D11 negative control: an invalid interpolation_grain value is still a validation fault");
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "dither_vectors", "foo") == Verdict::Invalid,
+				L"D11 negative control: an invalid dither_vectors value is still a validation fault");
+		}
+
+		// P-CONFIG D11 runtime notice: parsing a file that still holds a removed value raises exactly ONE visible notice per
+		// key per session (RetiredChoice, shown through the FallbackCatalog entry "retired setting value"); re-parsing the
+		// same profile adds none. Negative controls: the default values and an invalid value raise no notice, and the
+		// invalid value is still a validation fault.
+		TEST_METHOD(D11RetiredValuesRaiseOneVisibleNoticePerKeyPerSession)
+		{
+			RetiredChoice::ResetSessionForTests();
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11: the session starts with no notice");
+			Assert::IsTrue(!!RetiredChoice::Find("interpolation_grain", "blend"), L"D11: blend is a retired interpolation_grain value");
+			Assert::IsTrue(!!RetiredChoice::Find("dither_vectors", "own"), L"D11: own is a retired dither_vectors value");
+			Assert::IsFalse(!!RetiredChoice::Find("interpolation_grain", "preserve"), L"D11 negative control: the default is not retired");
+			Assert::IsFalse(!!RetiredChoice::Find("interpolation_grain", "foo"), L"D11 negative control: an invalid value is not retired");
+			auto parse = [](const std::string& body)
+			{
+				VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_d11_notice", ".cfg"));
+				{
+					std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open(), L"D11: failed to write the fixture");
+					out << "[vprenderer.Cinema]\n" << body;
+				}
+				ConfigFile config;
+				Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"D11: the fixture loads");
+				VpvRenderer::Fields fields;
+				VpvRendererSettings::ReadProfile(config, "vprenderer.cinema", "Cinema", false, fields);
+			};
+			parse("interpolation_grain: preserve\ndither_vectors: auto\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11 negative control: the defaults raise a notice");
+			parse("interpolation_grain: foo\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11 negative control: an invalid value raises a retired-value notice");
+			Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Validate("input", "interpolation_grain", "foo") ==
+				RendererProfileConfig::ProfileSchemaHooks::Verdict::Invalid, L"D11 negative control: foo is still a validation fault");
+			parse("interpolation_grain: blend\ndither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 2, L"D11: one notice per retired key");
+			const std::string text = RetiredChoice::SessionText();
+			Assert::IsTrue(text.find("interpolation_grain") != std::string::npos && text.find("dither_vectors") != std::string::npos,
+				L"D11: the session notice names both keys");
+			parse("interpolation_grain: blend\ndither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 2, L"D11: re-parsing the same profile raised a second notice");
+			Assert::IsTrue(RetiredChoice::SessionText() == text, L"D11: re-parsing changed the session notice");
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"),
+				L"D11: a second report of the same key in the session was not refused");
+			const FallbackCatalog::Decision shown = FallbackCatalog::RetiredSettingValues(text);
+			Assert::IsTrue(shown.engaged && shown.id == "retired setting value" && shown.reason.find("interpolation_grain") != std::string::npos,
+				L"D11: the notice is not the visible \"retired setting value\" entry naming the key");
+			Assert::IsFalse(FallbackCatalog::RetiredSettingValues(std::string()).engaged,
+				L"D11 negative control: no retired value, no visible entry");
+			const std::vector<std::string> ids = FallbackCatalog::AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string("retired setting value")) != ids.end(),
+				L"D11: \"retired setting value\" is not in FallbackCatalog::AllIds");
+			RetiredChoice::ResetSessionForTests();
 		}
 	};
 }

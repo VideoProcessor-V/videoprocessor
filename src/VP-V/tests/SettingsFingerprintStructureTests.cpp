@@ -14,7 +14,7 @@
 // real gaps found by this test (reported, not fixed here).
 //
 // Config-control coverage (every setting has a Config widget) is NOT repeated here: the Qt Config tests
-// enforce it (ConfigEditorWindowTests.cpp, CoverageAllowList).
+// enforce it (src/VP-V/modules/control/config/tests/VpvConfigRestoredTests2.cpp, CoverageAllowList).
 //
 // Needs the renderer DLL next to the test DLL (vprenderer\VideoProcessorVPRenderer.dll); loaded without
 // creating a device.

@@ -111,7 +111,7 @@ namespace Tests
 				"ssim_bitrate_floor: 0.5\n", "dejudder_strength: 0.25\n", "dejudder_object_strength: 0.5\n",
 				// Integration 2026-10-17: the engine's extras, the grain switches, dv_tunnel_fixes.
 				"optical_flow_global_fallback: off\n", "optical_flow_cost_trust: on\n", "optical_flow_fb_check: on\n",
-				"interpolation_grain: blend\n", "dejudder_source_warp_filter: bilinear\n", "deband_vp_grain_guard: off\n",
+				"dejudder_source_warp_filter: bilinear\n", "deband_vp_grain_guard: off\n",
 				"deband_grain: on\n", "residual_stabilise_grain_guard: off\n", "dv_tunnel_fixes: off\n",
 				"deband_vp_grain_guard: veto\n", "deband_vp_exclusive: off\n",
 				"queue_timing_fixes: off\n", "cadence_class_fixes: off\n", "motion_history_fixes: off\n",   // hunt 2 group 5
@@ -121,6 +121,10 @@ namespace Tests
 			for (const char* change : changes)
 				Assert::AreNotEqual(base, fingerprint(change).second,
 					(L"no fingerprint change for: " + std::wstring(change, change + std::strlen(change))).c_str());
+			// P-CONFIG D11 (owner 12-05): the removed values migrate to the defaults, so they read exactly as the defaults.
+			for (const char* retired : { "interpolation_grain: blend\n", "dither_vectors: own\n" })
+				Assert::AreEqual(base, fingerprint(retired).second,
+					(L"a removed value changed the fingerprint: " + std::wstring(retired, retired + std::strlen(retired))).c_str());
 			// Structural guarantee for future uninvented VP-V profile keys placed in sibling vpv.cfg:
 			const std::string baseHost = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
 			const auto futureKeyFp = SplitFingerprint(CallSettingsExportSplit(
@@ -207,7 +211,7 @@ namespace Tests
 					(L"default of " + std::wstring(entry.first, entry.first + std::strlen(entry.first))).c_str());
 			// Each key flipped: its dump line and the stripped settings fingerprint change.
 			const std::pair<const char*, const char*> flips[] = {
-				{ "interpolation_grain", "blend" }, { "dejudder_source_warp_filter", "bilinear" },
+				{ "dejudder_source_warp_filter", "bilinear" },
 				{ "deband_vp_grain_guard", "off" }, { "deband_grain", "on" }, { "residual_stabilise_grain_guard", "off" },
 				{ "deband_vp_grain_guard", "veto" }, { "deband_vp_exclusive", "off" },
 				{ "optical_flow_global_fallback", "off" }, { "optical_flow_cost_trust", "on" }, { "optical_flow_fb_check", "on" },
@@ -218,6 +222,13 @@ namespace Tests
 				const std::wstring name(flip.first, flip.first + std::strlen(flip.first));
 				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
 				Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, text)), (L"fingerprint: " + name).c_str());
+			}
+			// P-CONFIG D11: interpolation_grain blend is removed; a saved blend parses as the default preserve and leaves the
+			// stripped settings fingerprint unchanged.
+			{
+				const std::string retired = head + "interpolation_grain: blend\n";
+				Assert::AreEqual(std::string("preserve"), line(call(describe, retired), "interpolation_grain"), L"parsed: removed blend");
+				Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, retired)), L"fingerprint: removed blend");
 			}
 			// The sample's renamed motion section reaches the motion settings (a value
 			// changed from the default so the read is visible).

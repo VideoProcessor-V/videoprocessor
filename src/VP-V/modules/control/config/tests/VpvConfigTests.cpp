@@ -5236,11 +5236,29 @@ namespace
 		QDialog& dlg = openVpv(window);
 		QCoreApplication::processEvents();
 
-		// Staged VP-V managed controls inside VpvConfigDialog's allRawGroup.
-		static const char* kManagedNames[] = {
-			"config.vprenderer.low_bitrate_handling",
-			"config.vprenderer.capture_path",
-			"config.vprenderer.dv_trims",
+		// P-CONFIG H3 (end state): each of these VP-V keys has exactly ONE value control in the dialog (its VP-V card
+		// control, or the one widget carrying config.vprenderer.<key>); no hidden staged duplicate row is required.
+		static const char* kOneControlKeys[] = {
+			"upscale_sharp_antiring",
+			"low_bitrate_handling",
+			"capture_path",
+			"dv_trims",
+		};
+		auto oneControl = [&dlg](const char* key) -> QWidget*
+		{
+			const QString name = QStringLiteral("config.vprenderer.") + QString::fromLatin1(key);
+			const QRegularExpression card(QStringLiteral("^vpv\\.[^.]+\\.%1$").arg(QString::fromLatin1(key)));
+			QSet<QWidget*> controls;
+			for (QWidget* w : dlg.findChildren<QWidget*>(name))
+				if (!qobject_cast<QLabel*>(w)) controls.insert(w);
+			for (QWidget* w : dlg.findChildren<QWidget*>(card))
+				if (!qobject_cast<QLabel*>(w)) controls.insert(w);
+			for (QObject* alias : dlg.findChildren<QObject*>(name))
+				if (!alias->isWidgetType() && alias->parent() && alias->parent()->isWidgetType())
+					controls.insert(static_cast<QWidget*>(alias->parent()));
+			require(controls.size() == 1, (std::string("H3: the VP-V dialog must hold exactly one control for ") + key +
+				" (got " + std::to_string(controls.size()) + ")").c_str());
+			return *controls.begin();
 		};
 		// Moved managed control inside vpv.developer.card.scaling_internals (vpv.developer tab is disabled on Original).
 		auto* devTab = control<QWidget>(dlg, Vpv::ObjectName("developer"));
@@ -5250,48 +5268,24 @@ namespace
 
 		auto checkManagedState = [&](bool expectManaged, const char* phase)
 		{
-			for (const char* name : kManagedNames)
+			for (const char* key : kOneControlKeys)
 			{
-				auto* w = control<QWidget>(dlg, QString::fromLatin1(name));
+				QWidget* w = oneControl(key);
 				require(!w->property("derivedSetting").toBool(),
-					(std::string("GEM-040 (") + phase + "): " + name +
+					(std::string("GEM-040 (") + phase + "): the one control of " + key +
 						" must keep derivedSetting == false (preserves save-time freeze)").c_str());
 				if (expectManaged)
-				{
-					require(!w->isEnabled() && w->property("vpvManaged").toBool() &&
-						!w->property("vpvOrigDisabled").toBool() &&
-						w->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
-						(std::string("GEM-040 (") + phase + "): " + name +
-							" must remain disabled and marked Managed by VP-V (with vpvOrigDisabled == false)").c_str());
-				}
+					require(w->isEnabled(), (std::string("H3 (") + phase + "): the one control of " + key +
+						" must be enabled on the VP-V pathway").c_str());
 				else
-				{
-					// W23-CFG-M2 / W23-REG-H5 / W23-C2-S5-M1 (WAIVER-W23-POSTSEAL-REDTEAM): low_bitrate_handling,
-					// capture_path, and dv_trims are IsVpvOnlyKey additions overridden on the Original pathway, so
-					// switching to Original clears vpvManaged == false and reversibly engages vpvOrigDisabled == true,
-					// while Bill's own upstream controls (e.g. scaling.deband_strength) stay live and enabled!
-					require(!w->property("vpvManaged").toBool() && w->property("vpvOrigDisabled").toBool() &&
-						!w->isEnabled() && w->toolTip().startsWith(QStringLiteral("Disabled on the Original pathway")),
-						(std::string("GEM-040 (") + phase + "): " + name +
-							" must clear vpvManaged and engage vpvOrigDisabled on Original pathway").c_str());
-				}
+					require(!w->isEnabled() && w->toolTip().startsWith(QStringLiteral("Disabled on the Original pathway")),
+						(std::string("H3 (") + phase + "): the one control of " + key +
+							" must be disabled with the 'Disabled on the Original pathway' tooltip on Original").c_str());
 			}
 			// Negative control on Bill's window: Bill's own upstream control stays live & enabled on Original!
 			auto* billDeband = control<QWidget>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"));
 			require(billDeband->isEnabled() && !billDeband->property("vpvOrigDisabled").toBool(),
 				(std::string("GEM-040 negative control (") + phase + "): Bill's scaling.deband_strength must remain enabled").c_str());
-
-			// W23-C2-S5-M1 + S5-M3: mandatory lookup (never silently skipped via if-findChild!) so a missing or renamed
-			// duplicate upstream upscale_sharp_antiring row fails unconditionally.
-			auto* sharpAr = control<QWidget>(dlg, QStringLiteral("config.vprenderer.upscale_sharp_antiring"));
-			require(!RowShown(sharpAr),
-				(std::string("S5-M1 (") + phase + "): duplicate config.vprenderer.upscale_sharp_antiring row must stay hidden").c_str());
-			if (expectManaged)
-				require(sharpAr->property("vpvManaged").toBool() && !sharpAr->property("vpvOrigDisabled").toBool(),
-					(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvManaged on VP-V").c_str());
-			else
-				require(!sharpAr->property("vpvManaged").toBool() && sharpAr->property("vpvOrigDisabled").toBool(),
-					(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvOrigDisabled on Original").c_str());
 
 			require(!adaptiveUpscale->property("derivedSetting").toBool(),
 				(std::string("GEM-040 (") + phase + "): config.vprenderer.adaptive_upscale" +
