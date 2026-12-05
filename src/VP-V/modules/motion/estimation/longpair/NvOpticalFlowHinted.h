@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The SECOND NVOF session of the vector engine: external hints on (NV_OF_INIT_PARAMS::enableExternalHints = TRUE, hint
+// RETIRED by CFA-4 (deleted in the next commit; nothing includes it): the SECOND NVOF session of the vector engine: external hints on (NV_OF_INIT_PARAMS::enableExternalHints = TRUE, hint
 // grid 4x4 = the output grid), for the I-to-I long pair. NvOpticalFlow::Engine (the first session: hints off, temporal
 // hints on, used by the look-ahead producer and the render-time engine) is untouched. This class has its own handle
 // and registered-texture map; the driver library is loaded once per process either way.
@@ -64,9 +64,4 @@ namespace NvOpticalFlow
 		int width = 0, height = 0;
 		std::string error;
 	};
-
-	// Copies `rows` rows of `rowBytes` bytes from a D3D11_USAGE_STAGING / CPU_ACCESS_READ texture into dst (tightly packed).
-	// A failed Map returns false with hr set, leaves dst untouched and never leaves the texture mapped: the caller latches
-	// the session (a failed readback must never fall through to stale or half-filled data).
-	bool ReadStagingRows(ID3D11DeviceContext* context, ID3D11Texture2D* staging, int rows, size_t rowBytes, uint8_t* dst, HRESULT& hr);
 }

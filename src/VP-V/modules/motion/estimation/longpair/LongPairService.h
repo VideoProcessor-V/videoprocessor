@@ -5,17 +5,19 @@
 // async forward/backward field + cost on the NVOF 4x4 grid of half luma, once per detected I (previous I vs new I),
 // seeded with TD's composed trail field. NOT a skeleton product: the pair distance is the measured GOP length.
 //
-// Paths (never silent): the second NVOF session with external hints (NvOpticalFlowHinted.h) when it opens; otherwise
-// the matcher seeded search (the CPU reference in SeededSearch.h, or the matcher backend P5a binds through
-// ISeededBackend) with the visible entry LongPair::Decision / StatusLine ("motion: long-pair seeded search (NVOF with
-// hints unavailable: <reason>)"). A pair submitted WITHOUT a hint runs the same session unhinted (not a fallback).
+// Paths (never silent): the producer's ONE NVOF session (CFA-4: the long pair is its third job class, external hints on that
+// session, INvofExecutor in LongPairNvof.h) when the producer can run it; otherwise the matcher seeded search (the CPU reference
+// in SeededSearch.h, or the matcher backend P5a binds through ISeededBackend) with the visible entry LongPair::Decision /
+// StatusLine ("motion: long-pair seeded search (NVOF with hints unavailable: <reason>)"). A pair submitted WITHOUT a hint runs
+// the same session unhinted (not a fallback). The service owns no GPU object and no NVOF session any more.
 //
-// Inputs are CPU 8-bit half-luma planes (as the look-ahead producer's HalfLuma8 makes them); the service copies them
-// on submit. All GPU work happens on the service's own D3D11 device on the render adapter, never on the render thread.
-// Module side only: bound to IVectorEngine at P5a (the renderer item lists do not compile this file yet).
+// Inputs are CPU 8-bit half-luma planes (as the look-ahead producer's HalfLuma8 makes them); the service copies them on submit.
+// Its own thread only queues, resamples the hint, waits for the producer and runs the CPU fallback; GPU work is the producer's.
+// Bound to IVectorEngine through VectorEngine::SubmitLongPairPlanes (CFA-4).
 #pragma once
 
 #include "LongPairTypes.h"
+#include "LongPairNvof.h"
 #include "SeededSearch.h"
 
 #include <atomic>
@@ -28,7 +30,6 @@
 #include <thread>
 #include <vector>
 
-struct IDXGIAdapter;
 namespace MotionValidity { class State; }
 
 namespace VpLongPair
@@ -57,7 +58,6 @@ namespace VpLongPair
 	struct Config
 	{
 		bool useNvof = true;      // code default; false = seeded search only (tests, machines without the engine)
-		int nvofPreset = 0;       // 0 slow, 1 medium, 2 fast (NvOpticalFlow::Preset order)
 		int searchRadius = kSearchRadius;
 		size_t maxPending = 2;    // beyond this a submit is refused (counted), never queued without bound
 		size_t maxResults = 8;
@@ -80,11 +80,11 @@ namespace VpLongPair
 		Service(const Service&) = delete;
 		Service& operator=(const Service&) = delete;
 
-		// The adapter the render device runs on (the service creates its own device on it). REQUIRED for the NVOF session: until
-		// it is called with a non-null adapter the session refuses to run and every pair takes the visible seeded-search path
-		// ("SetAdapter was not called ..."); there is no default-adapter guess. A different adapter replaces the device and
-		// clears the latch. Call before the first submit (it waits for a pair running on the GPU).
-		void SetAdapter(IDXGIAdapter* adapter);
+		// CFA-4: the session's owner (the look-ahead producer). REQUIRED for the NVOF path: until it is bound every pair takes the visible
+		// seeded-search path ("no NVOF session is bound ..."). The service keeps the owner alive while a pair runs on it; binding another
+		// (or null) waits for a pair in flight on the old one, so never call it from inside INvofExecutor::RunNvofLongPair.
+		void SetNvofExecutor(std::shared_ptr<INvofExecutor> executor);
+		bool NvofExecutorBound() const;
 
 		// W1-C2a A7 (doc 88 gap 6) RESYNC CONTRACT: the owner that wires this service to IVectorEngine MUST bind the engine's
 		// vectors-valid state here BEFORE the first submit. Each submit records that state's epoch; TryTake refuses (counts
@@ -98,15 +98,12 @@ namespace VpLongPair
 		uint64_t SubmitLongPair(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h, const HintField* hint);
 		// Non-blocking: moves the finished result for `ticket` out; false while pending / unknown.
 		bool TryTake(uint64_t ticket, Result& out);
-		// Synchronous (tests, the bench dump): same path logic on the calling thread.
+		// Synchronous (tests, the bench dump): same path logic on the calling thread (the producer still runs the NVOF part).
 		Result RunNow(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h, const HintField* hint);
 
 		// Blocks while a pair is inside the old backend's Run, so the caller may destroy the old backend once this returns.
 		// Never call it from inside ISeededBackend::Run (self-deadlock).
 		void SetBackend(ISeededBackend* backend);
-		// Test seam only: the next device-fault check behaves as if GetDeviceRemovedReason() returned hr (a removed / reset
-		// device), so the release + visible latch path runs on machines without a failing GPU.
-		void InjectDeviceRemovedForTest(long hr);
 		Stats GetStats() const;
 		// The visible-status state of the most recent finished pair.
 		std::string StatusLine() const;

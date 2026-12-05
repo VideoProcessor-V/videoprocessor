@@ -530,6 +530,9 @@ namespace MotionAhead
 		stoppingAtomic.store(false, std::memory_order_release);
 		jobs.clear();
 		requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b (Stop answered them already; never a broken promise)
+		FailLongPairsLocked("the producer was restarted");
+		longPairHintsWanted = false;
+		longPairHintsWhy.clear();
 		testEngine.reset();
 		havePrevious = false;
 		testPrevLuma.clear();
@@ -559,6 +562,7 @@ namespace MotionAhead
 				error = why;
 				running = false;
 				requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: never a broken promise
+				FailLongPairsLocked("the producer's device could not be created");
 				return;
 			}
 			Worker();
@@ -1033,6 +1037,7 @@ namespace MotionAhead
 			lumaTex[i].Release();
 		lumaRing.Clear();
 		ReleaseRequestTextures();   // W2-C5b
+		ReleaseLongPairTextures();   // CFA-4
 		sizeW = sizeH = 0;
 		havePrevious = false;
 		hintSequence = UINT64_MAX;
@@ -1064,6 +1069,7 @@ namespace MotionAhead
 			stoppingAtomic.store(true, std::memory_order_release);
 			jobs.clear();
 			requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: every waiting request answered
+			FailLongPairsLocked("the producer is stopping");
 		}
 		backQueue.Close();   // wake BACK and unblock any Push on ENGINE before joining
 		wake.notify_all();
@@ -1141,6 +1147,7 @@ namespace MotionAhead
 		engineReady = false;
 		jobs.clear();
 		requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b
+		FailLongPairsLocked("the producer stopped (three failed jobs in a row)");
 		stopError = error.empty() ? std::string("three failed jobs in a row") : error;
 		for (;;)
 		{
@@ -1210,12 +1217,13 @@ namespace MotionAhead
 
 			Job job;
 			OnDemand::Pending request;   // W2-C5b: an on-demand request, taken after the waiting look-ahead (core) jobs
+			std::shared_ptr<LongPairWork> longPair;   // CFA-4: a long pair, taken only when neither a core job nor a request waits
 			bool isRequest = false;
 			bool hasWork = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
 				const bool canSubmit = testEngine || stagingRing.AcquireFree() != Pipeline::StagingRing<kStagingSets>::kNoSlot;
-				if (!stopping && !(canSubmit && (!requests.Empty() || !jobs.empty())))
+				if (!stopping && !(canSubmit && AnyWorkLocked()))
 				{
 					if (!testEngine && context && stagingRing.SubmittedCount() > 0)
 					{
@@ -1244,13 +1252,13 @@ namespace MotionAhead
 						if (completed)
 							continue;
 						lock.lock();
-						if (!stopping && !(canSubmit && (!requests.Empty() || !jobs.empty())))
+						if (!stopping && !(canSubmit && AnyWorkLocked()))
 							wake.wait_for(lock, std::chrono::microseconds(500), [this, canSubmit] {
-								return stopping || (canSubmit && (!requests.Empty() || !jobs.empty()));
+								return stopping || (canSubmit && AnyWorkLocked());
 							});
 						continue;
 					}
-					wake.wait(lock, [this] { return stopping || !requests.Empty() || !jobs.empty(); });
+					wake.wait(lock, [this] { return stopping || AnyWorkLocked(); });
 				}
 				if (stopping) return;
 				if (!canSubmit)
@@ -1259,10 +1267,24 @@ namespace MotionAhead
 				ProducerJobs::Queues queues;
 				queues.corePairs = jobs.size();
 				queues.onDemand = requests.Size();
+				queues.longPairs = longPairQueue.size();
 				const ProducerJobs::Choice choice = ProducerJobs::NextJob(queues);
 				if (!choice.any)
 					continue;   // woken with nothing to do: never touch an empty queue
-				if (choice.cls == ProducerJobs::JobClass::OnDemand)
+				if (choice.longPairDeferred)
+					for (const std::shared_ptr<LongPairWork>& waiting : longPairQueue)
+						if (!waiting->deferredCounted)
+						{
+							waiting->deferredCounted = true;   // once per long pair, however many core pairs pass it
+							++stats.longPairsDeferred;
+						}
+				if (choice.cls == ProducerJobs::JobClass::LongPair)
+				{
+					longPair = std::move(longPairQueue.front());
+					longPairQueue.pop_front();
+					hasWork = true;
+				}
+				else if (choice.cls == ProducerJobs::JobClass::OnDemand)
 				{
 					isRequest = requests.Pop(request);
 					requestRunning = isRequest;
@@ -1285,8 +1307,14 @@ namespace MotionAhead
 			// Three failures IN A ROW stop the producer (audit 2026-10-16: three over a whole session did).
 			bool ok = false;
 			bool engineRan = true;   // W2-C5b: a request or job skipped without engine work leaves the failure count alone
-			try { ok = isRequest ? ProcessRequest(request, engineRan) : testEngine ? ProcessJobForTest(job) : Process(job, engineRan); }
+			try
+			{
+				ok = longPair ? ProcessLongPair(longPair) : isRequest ? ProcessRequest(request, engineRan) :
+					testEngine ? ProcessJobForTest(job) : Process(job, engineRan);
+			}
 			catch (...) { ok = false; }
+			if (longPair)
+				FinishLongPair(*longPair, false, "the producer's long-pair run failed unexpectedly", false);   // no-op once answered
 			if (isRequest && request.state && !request.state->fulfilled.load(std::memory_order_acquire))
 			{
 				OnDemand::PairResult failed;   // an exception before the answer: never a broken promise
@@ -1308,7 +1336,7 @@ namespace MotionAhead
 
 	bool Producer::EnsureSize(int halfW, int halfH)
 	{
-		if (halfW == sizeW && halfH == sizeH && engine && engine->IsOpen()) return true;
+		if (halfW == sizeW && halfH == sizeH && engine && engine->IsOpen() && engine->ExternalHints() == longPairHintsWanted) return true;
 		// Drain all in-flight staging sets and wait for BACK before destroying the old staging textures.
 		if (!DrainStagingSets(false))
 			return false;
@@ -1378,8 +1406,24 @@ namespace MotionAhead
 			if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)))
 				return fail("cannot create its event query");
 		}
-		engine = std::make_unique<NvOpticalFlow::Engine>();
-		if (!engine->Open(device, context, halfW, halfH, preset, true))
+		// CFA-4: with external hints only once a long pair asked for them (longPairHintsWanted); a driver that refuses them keeps the plain
+		// session (the long pair then declines with the reason, visibly) and the producer is not failed for an optional feature.
+		bool opened = false;
+		for (int attempt = 0; attempt < 2 && !opened; ++attempt)
+		{
+			engine = std::make_unique<NvOpticalFlow::Engine>();
+			opened = engine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Engine, longPairHintsWanted);
+			if (opened || !longPairHintsWanted)
+				break;
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				longPairHintsWhy = engine->LastError();
+			}
+			DebugLog::Log("Motion ahead: the session could not open with external hints for the long pair (%s); it opens without",
+				longPairHintsWhy.c_str());
+			longPairHintsWanted = false;
+		}
+		if (!opened)
 			return fail(engine->LastError());
 		sizeW = halfW;
 		sizeH = halfH;
@@ -2389,6 +2433,276 @@ namespace MotionAhead
 			ReleaseRequestTextures();
 	}
 
+	// ---- CFA-4: the long pair, the worker's third job class (core pair > on-demand request > long pair; ProducerJobs.h) ----------------
+
+	bool Producer::RunNvofLongPair(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound)
+	{
+		hintBound = false;
+		auto work = std::make_shared<LongPairWork>();
+		work->job = job;
+		work->out = &out;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			if (!running.load(std::memory_order_acquire) || stopping)
+			{
+				++stats.longPairsDeclined;
+				why = "the producer's NVOF session is not running (the producer is stopped or restarting)";
+				return false;
+			}
+			if (longPairQueue.size() >= static_cast<size_t>(kMaxLongPairs))
+			{
+				++stats.longPairsDeclined;
+				why = "the producer already holds the most long pairs it queues";
+				return false;
+			}
+			longPairQueue.push_back(work);
+		}
+		wake.notify_all();
+		std::unique_lock<std::mutex> waitLock(work->m);
+		work->cv.wait(waitLock, [&work] { return work->done; });
+		why = work->why;
+		hintBound = work->hintBound;
+		return work->ok;
+	}
+
+	std::string Producer::LongPairHintsUnavailable() const
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		return longPairHintsWhy;
+	}
+
+	void Producer::FinishLongPair(LongPairWork& work, bool ok, const std::string& why, bool hintBound)
+	{
+		{
+			std::lock_guard<std::mutex> lock(work.m);
+			if (work.done)
+				return;
+			work.ok = ok;
+			work.hintBound = ok && hintBound;
+			work.why = ok ? std::string() : why;
+			work.done = true;
+		}
+		work.cv.notify_all();
+	}
+
+	size_t Producer::FailLongPairsLocked(const char* why)
+	{
+		const size_t n = longPairQueue.size();
+		for (const std::shared_ptr<LongPairWork>& work : longPairQueue)
+			FinishLongPair(*work, false, why, false);
+		longPairQueue.clear();
+		stats.longPairsDeclined += n;
+		return n;
+	}
+
+	bool Producer::ProcessLongPair(const std::shared_ptr<LongPairWork>& work)
+	{
+		std::string why;
+		bool hintBound = false;
+		const bool ok = stoppingAtomic.load(std::memory_order_acquire) ? false :
+			RunLongPairOnSession(work->job, *work->out, why, hintBound);
+		if (stoppingAtomic.load(std::memory_order_acquire) && why.empty())
+			why = "the producer is stopping";
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			if (ok)
+				++stats.longPairs;
+			else
+				++stats.longPairsDeclined;
+		}
+		FinishLongPair(*work, ok, why, hintBound);
+		return true;   // a decline is the long pair's visible answer, never an engine failure (the core pairs' failure count is untouched)
+	}
+
+	// The pair on the ONE session: its inputs go through the request textures (the off-chain pair's), its outputs through the pair
+	// ring's flow / cost textures (the readback copy of an earlier pair is already queued on the same context, so reuse is ordered).
+	bool Producer::RunLongPairOnSession(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound)
+	{
+		hintBound = false;
+		auto resetChain = [this] {
+			if (hintSequence != UINT64_MAX)
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				++stats.longPairChainResets;   // the engine's previous execute is now the long pair's: the next core pair runs unhinted
+			}
+			hintSequence = UINT64_MAX;
+			requestResetHints = true;   // counted once by the walk's next job (RequestStats::hintsLost)
+		};
+		if (testEngine)
+		{
+			if (!testEngine->longPair)
+			{
+				why = "the test engine has no long-pair seam";
+				return false;
+			}
+			resetChain();
+			return testEngine->longPair(job, out, hintBound, why);
+		}
+		if (!context || !device || !engine || !engine->IsOpen() || sizeW <= 0 || sizeH <= 0)
+		{
+			why = "the producer's NVOF session is not open yet (it opens with the first frame)";
+			return false;
+		}
+		if (job.w != sizeW || job.h != sizeH)
+		{
+			why = "the pair is " + std::to_string(job.w) + "x" + std::to_string(job.h) + ", the producer's NVOF session is " +
+				std::to_string(sizeW) + "x" + std::to_string(sizeH);
+			return false;
+		}
+		const int gridW = (job.w + 3) / 4, gridH = (job.h + 3) / 4;
+		if (job.hint && job.hint->size() != static_cast<size_t>(gridW) * static_cast<size_t>(gridH) * 2)
+		{
+			why = "the hint is not on the session's 4x4 grid";
+			return false;
+		}
+		if (job.hint && !engine->ExternalHints())
+		{
+			// The first long pair with a hint reopens the session with external hints (once; the chain breaks, counted).
+			if (!longPairHintsWanted && LongPairHintsUnavailable().empty())
+			{
+				longPairHintsWanted = true;
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					++stats.longPairReopens;
+				}
+				const int w = sizeW, h = sizeH;
+				if (!EnsureSize(w, h))
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					why = "the session could not reopen with external hints: " + error;
+					return false;
+				}
+			}
+			if (!engine || !engine->IsOpen() || !engine->ExternalHints())
+			{
+				const std::string reason = LongPairHintsUnavailable();
+				why = "external hints are not available on the producer's session" + (reason.empty() ? std::string() : ": " + reason);
+				return false;
+			}
+		}
+		if (!WaitForRequestTexFree() || !EnsureRequestTextures(job.w, job.h) || !EnsureLongPairTextures(gridW, gridH))
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			why = error.empty() ? std::string("cannot create the long pair's textures") : error;
+			return false;
+		}
+		context->UpdateSubresource(requestTex[0], 0, nullptr, job.lumaA, static_cast<UINT>(job.w), 0);
+		context->UpdateSubresource(requestTex[1], 0, nullptr, job.lumaB, static_cast<UINT>(job.w), 0);
+		ID3D11Texture2D* hintTexture = nullptr;
+		if (job.hint)
+		{
+			context->UpdateSubresource(longPairHintTex, 0, nullptr, job.hint->data(), static_cast<UINT>(gridW * 4), 0);
+			hintTexture = longPairHintTex;
+		}
+		resetChain();
+		// Independent pair (disableTemporalHints): its distance is the GOP length, the previous execute is no predictor for it.
+		if (!engine->Run(requestTex[0], requestTex[1], flowTex[0], flowTex[1], costTex[0], costTex[1], nullptr, false, hintTexture))
+		{
+			why = engine->LastError();
+			return false;
+		}
+		for (int i = 0; i < 2; ++i)
+		{
+			context->CopyResource(longPairFlowRead[i], flowTex[i]);
+			context->CopyResource(longPairCostRead[i], costTex[i]);
+		}
+		context->End(longPairEvent);
+		context->Flush();
+		const auto waitStart = std::chrono::steady_clock::now();
+		for (;;)
+		{
+			const HRESULT hr = context->GetData(longPairEvent, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (hr == S_OK)
+				break;
+			if (FAILED(hr))
+			{
+				why = "the long pair's completion query failed";
+				return false;
+			}
+			if (stoppingAtomic.load(std::memory_order_acquire) || std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(10))
+			{
+				why = stoppingAtomic.load(std::memory_order_acquire) ? "the producer is stopping" : "the long pair did not finish within 10 s";
+				return false;
+			}
+			std::this_thread::yield();
+		}
+		// Read into a local field; `out` is only set when every Map succeeded (never half-filled data).
+		VpLongPair::Field tmp;
+		tmp.gridW = gridW;
+		tmp.gridH = gridH;
+		for (int i = 0; i < 2; ++i)
+		{
+			std::vector<int16_t>& vectors = i == 0 ? tmp.forward : tmp.backward;
+			std::vector<uint8_t>& costs = i == 0 ? tmp.forwardCost : tmp.backwardCost;
+			vectors.resize(static_cast<size_t>(gridW) * static_cast<size_t>(gridH) * 2);
+			costs.resize(static_cast<size_t>(gridW) * static_cast<size_t>(gridH));
+			HRESULT hr = S_OK;
+			if (!NvOpticalFlow::ReadStagingRows(context, longPairFlowRead[i], gridH, static_cast<size_t>(gridW) * 4,
+					reinterpret_cast<uint8_t*>(vectors.data()), hr) ||
+				!NvOpticalFlow::ReadStagingRows(context, longPairCostRead[i], gridH, static_cast<size_t>(gridW), costs.data(), hr))
+			{
+				char hex[16];
+				std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(hr));
+				why = std::string("cannot read the long pair's flow back (Map failed ") + hex + ")";
+				return false;
+			}
+		}
+		out = std::move(tmp);
+		hintBound = hintTexture != nullptr;
+		return true;
+	}
+
+	bool Producer::EnsureLongPairTextures(int gridW, int gridH)
+	{
+		if (longPairHintTex && longPairFlowRead[0] && longPairEvent && longPairGridW == gridW && longPairGridH == gridH)
+			return true;
+		ReleaseLongPairTextures();
+		auto make = [&](DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = static_cast<UINT>(gridW);
+			desc.Height = static_cast<UINT>(gridH);
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = format;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+			return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
+		};
+		D3D11_QUERY_DESC qd{};
+		qd.Query = D3D11_QUERY_EVENT;
+		bool ok = make(NvOpticalFlow::Engine::FlowFormat(), false, longPairHintTex) && SUCCEEDED(device->CreateQuery(&qd, &longPairEvent));
+		for (int i = 0; i < 2 && ok; ++i)
+			ok = make(NvOpticalFlow::Engine::FlowFormat(), true, longPairFlowRead[i]) && make(NvOpticalFlow::Engine::CostFormat(), true, longPairCostRead[i]);
+		if (!ok)
+		{
+			ReleaseLongPairTextures();
+			std::lock_guard<std::mutex> lock(mutex);
+			error = "cannot create its long-pair textures";
+			return false;
+		}
+		longPairGridW = gridW;
+		longPairGridH = gridH;
+		// The hint texture is video memory (one flow-sized texture: NvOpticalFlow::RingBytes' hint term); the readback copies are system RAM.
+		VpSkeleton::VramUsers::Instance().DeclareFixed(&longPairHintTex, VpSkeleton::kUserNvofProducer, static_cast<uint64_t>(gridW) * gridH * 4);
+		return true;
+	}
+
+	void Producer::ReleaseLongPairTextures()
+	{
+		if (longPairHintTex)
+			VpSkeleton::VramUsers::Instance().Withdraw(&longPairHintTex, VpSkeleton::kUserNvofProducer);
+		longPairHintTex.Release();
+		longPairEvent.Release();
+		for (int i = 0; i < 2; ++i)
+		{
+			longPairFlowRead[i].Release();
+			longPairCostRead[i].Release();
+		}
+		longPairGridW = longPairGridH = 0;
+	}
+
 	bool Producer::StartForTest(std::shared_ptr<TestEngine> seam)
 	{
 		Stop();
@@ -2398,6 +2712,9 @@ namespace MotionAhead
 		stoppingAtomic.store(false, std::memory_order_release);
 		jobs.clear();
 		requests.FailAll(OnDemand::Status::Unavailable);
+		FailLongPairsLocked("the producer was restarted");
+		longPairHintsWanted = false;
+		longPairHintsWhy.clear();
 		testEngine = seam ? std::move(seam) : std::make_shared<TestEngine>();
 		havePrevious = false;
 		testPrevLuma.clear();

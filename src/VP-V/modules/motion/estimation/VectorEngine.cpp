@@ -978,6 +978,68 @@ namespace VpMotion
 			Engines().Remove(host_, this);
 	}
 
+	LongPairResult VectorEngine::SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h,
+		const VpLongPair::HintField* hint, uint64_t& ticket)
+	{
+		ticket = 0;
+		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+		if (!producer || !producer->Running())
+			return LongPairResult::Unavailable;   // no session to run on: the caller falls back, visibly (kLongPairFallbackText)
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			if (!longPairService_)
+			{
+				longPairService_ = std::make_shared<VpLongPair::Service>();
+				longPairService_->SetEpochSource(&motionValidity);   // the resync contract: bound before the first submit
+			}
+			service = longPairService_;
+		}
+		service->SetNvofExecutor(producer);   // idempotent; follows a restarted producer (the old one is released when replaced)
+		ticket = service->SubmitLongPair(lumaA, lumaB, w, h, hint);
+		return ticket != 0 ? LongPairResult::Accepted : LongPairResult::Rejected;
+	}
+
+	bool VectorEngine::TakeLongPair(uint64_t ticket, VpLongPair::Result& out)
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service && service->TryTake(ticket, out);
+	}
+
+	VpLongPair::Stats VectorEngine::LongPairStats() const
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service ? service->GetStats() : VpLongPair::Stats();
+	}
+
+	std::string VectorEngine::LongPairStatusLine() const
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service ? service->StatusLine() : std::string();
+	}
+
+	FallbackCatalog::Decision VectorEngine::LongPairDecision() const
+	{
+		std::shared_ptr<VpLongPair::Service> service;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			service = longPairService_;
+		}
+		return service ? service->CurrentDecision() : FallbackCatalog::Released("motion long pair");
+	}
+
 	IVectorEngineDirectory& VectorEngine::Directory()
 	{
 		return Engines();

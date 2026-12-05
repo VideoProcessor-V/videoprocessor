@@ -35,6 +35,7 @@
 #include <VP-V/modules/motion/estimation/OnDemandEstimate.h>
 #include <VP-V/modules/motion/estimation/R6LumaPass.h>
 #include <VP-V/modules/motion/estimation/R6PipelineOverlap.h>
+#include <VP-V/modules/motion/estimation/longpair/LongPairNvof.h>
 
 #include <d3d11.h>
 #include <atlbase.h>
@@ -149,7 +150,9 @@ namespace MotionAhead
 	using HalfLumaPool = VpLaneProducts::HalfLumaPool;
 	bool HalfLuma8(const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLumaPool* pool = nullptr); // PRECISION-OK NVOF-8BIT: thin forwarder to P1 lane owner ComputeEngine8Half
 
-	class Producer
+	// CFA-4: the producer is also the owner of the ONE NVOF session the long-pair service runs on (VpLongPair::INvofExecutor). It runs a
+	// long pair as the THIRD job class of its worker (core pair > on-demand request > long pair, ProducerJobs.h).
+	class Producer : public VpLongPair::INvofExecutor
 	{
 	public:
 		Producer();
@@ -280,6 +283,21 @@ namespace MotionAhead
 				// next pair or request, not at once; a paused stream keeps it open until then (owner decision P-NVOF-SPLIT: acceptable).
 		CameraSessionState CameraSession() const;
 		std::string CameraSessionError() const;
+		// CFA-4 (owner 2026-12-05, OD:1176; longpair/README.md): the long pair runs HERE, on the producer's one engine session, as the third
+		// job class: a long pair starts only when no core pair and no on-demand request waits (a waiting one is counted once in
+		// Stats::longPairsDeferred). Called from the long-pair service's thread, never the render thread; blocks until the worker has run
+		// it or declined it (no session yet, a size other than the session's, no hint support, execute / readback failure, stopping),
+		// the decline being the visible reason the service's seeded search then reports. At most kMaxLongPairs wait (the service queues two).
+		// The session is opened WITH external hints only once a long pair carrying a hint asks for it (one reopen, counted in
+		// Stats::longPairReopens; a driver that refuses hints keeps the plain session and says so): until then the session is exactly the
+		// one a producer without long pairs opens. Each long pair moves the engine's temporal-hint chain, so the NEXT core pair of the
+		// shared stream runs unhinted (Stats::longPairChainResets, RequestStats::hintsLost); the camera session is a separate session
+		// and keeps its own chain. The chain cannot be restored: the driver feeds the previous execute's output to the next one.
+		enum : size_t { kMaxLongPairs = 2 };
+		bool RunNvofLongPair(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound) override;
+		// Why the shared session was opened without external hints although a long pair asked for them ("" = it has them, or none asked).
+		std::string LongPairHintsUnavailable() const;
+
 		// Test seam: the next camera session open fails with the error "forced by test" (a producer without a device decides at once).
 		void FailCameraSessionOpenForTest(bool fail);
 		// Test seam: the camera session's VRAM pre-open check refuses (error "video memory (VRAM) refused it: forced short by test"), the
@@ -342,6 +360,8 @@ namespace MotionAhead
 			std::function<bool(const OnDemand::PairRequest& request, OnDemand::Mode mode, Flow& flow)> request;
 			std::function<bool(uint64_t sequence, uint64_t generation)> lostPairStart;
 			std::function<void(uint64_t sequence, bool continuous)> onPairContinuous;
+			// CFA-4: a long pair on the seam's engine (no device): fill `out` (false = declined with `why`); hintBound = ran with its hint.
+			std::function<bool(const VpLongPair::NvofJob& job, VpLongPair::Field& out, bool& hintBound, std::string& why)> longPair;
 		};
 		bool StartForTest(std::shared_ptr<TestEngine> engine);
 
@@ -372,6 +392,10 @@ namespace MotionAhead
 			unsigned long long frames = 0, pairs = 0, dropped = 0, failures = 0, late = 0;
 			double lastPairMs = 0.0, lumaMs = 0.0, extrasMs = 0.0;
 			double pairMsSum = 0.0; /* SK-MV: the sum of all pair times, for the standing-cost line */
+			// CFA-4 (long pair, third job class): runs on the shared session; deferred = waited while a core pair or request was chosen
+			// (once per long pair); declined = not run on the session (the service's seeded search takes it, visibly); chainResets = ran
+			// while the temporal-hint chain was live (the next core pair then runs unhinted); reopens = the session was reopened with hints.
+			unsigned long long longPairs = 0, longPairsDeferred = 0, longPairsDeclined = 0, longPairChainResets = 0, longPairReopens = 0;
 			unsigned long long hintedPairs = 0; /* camfix R1: SHARED-stream pairs run with temporal hints (P-NVOF-SPLIT: never the camera stream's) */
 			unsigned long long cameraPairs = 0;        /* P-NVOF-SPLIT: pairs the camera session ran (published with the pair) */
 			unsigned long long cameraHintedPairs = 0;  /* P-NVOF-SPLIT: of those, run with temporal hints (continuous == true; default 0) */
@@ -415,6 +439,25 @@ namespace MotionAhead
 			std::chrono::steady_clock::time_point deadline{};
 		};
 		void Worker();
+		// CFA-4: one long pair waiting for (or running on) the worker. `out` is the caller's field; the caller blocks on `cv` until `done`.
+		struct LongPairWork
+		{
+			VpLongPair::NvofJob job;
+			VpLongPair::Field* out = nullptr;
+			bool deferredCounted = false;   // under the producer's mutex: Stats::longPairsDeferred counted for this pair
+			std::mutex m;
+			std::condition_variable cv;
+			bool done = false, ok = false, hintBound = false;
+			std::string why;
+		};
+		bool AnyWorkLocked() const { return !requests.Empty() || !jobs.empty() || !longPairQueue.empty(); }
+		// The worker's third job class (engine thread); false only for an exception-grade failure, a decline is a normal answer.
+		bool ProcessLongPair(const std::shared_ptr<LongPairWork>& work);
+		bool RunLongPairOnSession(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound);
+		bool EnsureLongPairTextures(int gridW, int gridH);
+		void ReleaseLongPairTextures();
+		static void FinishLongPair(LongPairWork& work, bool ok, const std::string& why, bool hintBound);
+		size_t FailLongPairsLocked(const char* why);   // under mutex: every waiting long pair declined (stop, restart)
 		bool Process(const Job& job, bool& engineRan);
 		bool ProcessJobForTest(const Job& job);
 		// W2-C5b; false = an engine failure (counted like a job's). engineRan = the engine did work (only that resets the
@@ -559,7 +602,10 @@ namespace MotionAhead
 		bool requestOwnsGeneration = false; // W2-C5b, worker only: a no-walk request set the slot's generation (no job since)
 		uint64_t lastJobMs = 0;             // W2-C5b, under mutex: NowMs() of the last look-ahead job (0 = none yet)
 		bool adoptOverWalk = false;         // W2-C5b, worker only: an Adopt moved the chain while the walk was present
-		bool requestResetHints = false;     // W2-C5b, worker only: a request run reset the temporal hints
+		bool requestResetHints = false;     // W2-C5b, worker only: a request run (CFA-4: or a long pair) reset the temporal hints
+		std::deque<std::shared_ptr<LongPairWork>> longPairQueue;   // CFA-4, under mutex: the third job class (after core pairs and requests)
+		bool longPairHintsWanted = false;   // CFA-4, worker only: open the session with external hints (a long pair with a hint asked for it)
+		std::string longPairHintsWhy;       // CFA-4, under mutex: why the session has no hints although they were asked for
 		std::shared_ptr<TestEngine> testEngine;   // W2-C5b test seam (set before the worker starts)
 		bool stopping = false;
 		std::thread worker;
@@ -645,6 +691,10 @@ namespace MotionAhead
 		std::vector<uint8_t> testPrevLuma;          // CPU test-seam previous half-luma for deterministic synthetic Flow // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
 		int testPrevHalfW = 0, testPrevHalfH = 0;
 		std::vector<uint8_t> requestLumaBuffer;   // W2-C5b: a request's `from` frame (Adopt / OffChain)
+		CComPtr<ID3D11Texture2D> longPairHintTex;                          // CFA-4: the long pair's hint (R16G16_SINT, grid 4), worker only
+		CComPtr<ID3D11Texture2D> longPairFlowRead[2], longPairCostRead[2];   // CFA-4: its CPU readback copies (system RAM), worker only
+		CComPtr<ID3D11Query> longPairEvent;
+		int longPairGridW = 0, longPairGridH = 0;
 		CComPtr<ID3D11Texture2D> requestTex[2];   // W2-C5b: the off-chain pair (from, to); empty until an OffChain request
 		int requestTexW = 0, requestTexH = 0;
 		std::shared_ptr<VpMotion::P2Slot> slot{ std::make_shared<VpMotion::P2Slot>(MotionAhead::kP2RingPairs) };   // published into (SetSlot injects the engine's)

@@ -6,6 +6,7 @@
 #include <dxgi.h>
 
 #include <VP-V/core/GpuAttribution.h>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -137,7 +138,8 @@ namespace NvOpticalFlow
 		handle = nullptr;
 	}
 
-	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts, SessionKind kind)
+	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts, SessionKind kind,
+		bool externalHints)
 	{
 		Close();
 		error.clear();
@@ -184,15 +186,27 @@ namespace NvOpticalFlow
 		width = w;
 		height = h;
 		costs = wantCosts;
+		hintsEnabled = false;
+		if (externalHints)
+		{
+			// The hint capability is checked first so a refusal carries its own words (the caller opens again without hints).
+			uint32_t hintCap = 0, capSize = 1;
+			if (!f->nvOFGetCaps || f->nvOFGetCaps(h0, NV_OF_CAPS_SUPPORT_HINT_WITH_OF_MODE, &hintCap, &capSize) != NV_OF_SUCCESS || hintCap == 0)
+			{
+				error = "this driver / GPU does not support external hints for optical flow";
+				Close();
+				return false;
+			}
+		}
 		NV_OF_INIT_PARAMS init{};
 		init.width = static_cast<uint32_t>(w);
 		init.height = static_cast<uint32_t>(h);
 		init.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
-		init.hintGridSize = NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
+		init.hintGridSize = externalHints ? NV_OF_HINT_VECTOR_GRID_SIZE_4 : NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;   // hintGridSize >= outGridSize
 		init.mode = NV_OF_MODE_OPTICALFLOW;
 		init.perfLevel = preset == Preset::Slow ? NV_OF_PERF_LEVEL_SLOW : preset == Preset::Fast ? NV_OF_PERF_LEVEL_FAST :
 			NV_OF_PERF_LEVEL_MEDIUM;
-		init.enableExternalHints = NV_OF_FALSE;
+		init.enableExternalHints = externalHints ? NV_OF_TRUE : NV_OF_FALSE;
 		init.enableOutputCost = wantCosts ? NV_OF_TRUE : NV_OF_FALSE;
 		init.predDirection = NV_OF_PRED_DIRECTION_BOTH;
 		init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
@@ -202,10 +216,11 @@ namespace NvOpticalFlow
 			char text[256] = {};
 			uint32_t size = sizeof(text);
 			f->nvOFGetLastError(static_cast<NvOFHandle>(handle), text, &size);
-			error = std::string("optical flow init failed: ") + text;
+			error = std::string(externalHints ? "optical flow (external hints) init failed: " : "optical flow init failed: ") + text;
 			Close();
 			return false;
 		}
+		hintsEnabled = externalHints;
 		D3D11_QUERY_DESC q{};
 		q.Query = D3D11_QUERY_EVENT;
 		queryStart.Release();
@@ -226,11 +241,16 @@ namespace NvOpticalFlow
 	}
 
 	bool Engine::Run(ID3D11Texture2D* from, ID3D11Texture2D* to, ID3D11Texture2D* forward, ID3D11Texture2D* backward,
-		ID3D11Texture2D* forwardCost, ID3D11Texture2D* backwardCost, Result* result, bool continuous)
+		ID3D11Texture2D* forwardCost, ID3D11Texture2D* backwardCost, Result* result, bool continuous, ID3D11Texture2D* hint)
 	{
 		if (!handle)
 		{
 			error = "not open";
+			return false;
+		}
+		if (hint && !hintsEnabled)
+		{
+			error = "this session was opened without external hints";
 			return false;
 		}
 		void* in = Registered(from);
@@ -239,7 +259,8 @@ namespace NvOpticalFlow
 		void* bwd = Registered(backward);
 		void* cost = costs && forwardCost ? Registered(forwardCost) : nullptr;
 		void* bwdCost = costs && backwardCost ? Registered(backwardCost) : nullptr;
-		if (!in || !ref || !fwd || !bwd || (costs && (!cost || !bwdCost)))
+		void* hints = hint ? Registered(hint) : nullptr;
+		if (!in || !ref || !fwd || !bwd || (costs && (!cost || !bwdCost)) || (hint && !hints))
 		{
 			error = "a texture was not accepted by the optical flow engine";
 			return false;
@@ -247,6 +268,7 @@ namespace NvOpticalFlow
 		NV_OF_EXECUTE_INPUT_PARAMS input{};
 		input.inputFrame = static_cast<NvOFGPUBufferHandle>(in);
 		input.referenceFrame = static_cast<NvOFGPUBufferHandle>(ref);
+		input.externalHints = static_cast<NvOFGPUBufferHandle>(hints);   // null without a hint: the SDK's optional input
 		input.disableTemporalHints = continuous ? NV_OF_FALSE : NV_OF_TRUE;
 		NV_OF_EXECUTE_OUTPUT_PARAMS output{};
 		output.outputBuffer = static_cast<NvOFGPUBufferHandle>(fwd);
@@ -288,6 +310,28 @@ namespace NvOpticalFlow
 				GpuAttribution::NoteExternalTimed("nvof execute (wall)", "motion_engine_nvof",
 					static_cast<uint64_t>(result->gpuMs * 1e6 + 0.5));
 		}
+		return true;
+	}
+
+	bool ReadStagingRows(ID3D11DeviceContext* context, ID3D11Texture2D* staging, int rows, size_t rowBytes, uint8_t* dst, HRESULT& hr)
+	{
+		hr = E_POINTER;
+		if (!context || !staging || !dst || rows <= 0 || rowBytes == 0)
+			return false;
+		D3D11_MAPPED_SUBRESOURCE map{};
+		hr = context->Map(staging, 0, D3D11_MAP_READ, 0, &map);
+		if (FAILED(hr) || !map.pData)
+		{
+			if (SUCCEEDED(hr))
+			{
+				context->Unmap(staging, 0);
+				hr = E_FAIL;
+			}
+			return false;
+		}
+		for (int y = 0; y < rows; ++y)
+			std::memcpy(dst + static_cast<size_t>(y) * rowBytes, static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch, rowBytes);
+		context->Unmap(staging, 0);
 		return true;
 	}
 }

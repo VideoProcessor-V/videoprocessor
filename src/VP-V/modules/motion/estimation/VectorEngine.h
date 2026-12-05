@@ -24,6 +24,7 @@
 #include <VP-V/modules/motion/estimation/matcher/MatcherPyramidSource.h>
 #include <VP-V/modules/motion/estimation/VectorEngineState.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
+#include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 // VectorEngineHookTests.cpp:83 calls std::make_shared<CameraModel::GuidanceFrame>() without directly
 // including CameraGuidanceGpu.h; keep the complete definition reachable from VectorEngine.h while
 // VectorEngineInterface.h itself stays decoupled (20 interface-only TUs drop CameraGuidanceGpu.h).
@@ -471,7 +472,23 @@ namespace VpMotion
 		// does on an adapter or size it cannot serve, without a device (PlanProducer then treats the device as present). Empty (the
 		// default; nothing in the product sets it) = the real start. CPU tests only: EngineAbsentPipelineTests scenario 2.
 		void FailProducerStartsForTesting(const std::string& reason);
-		// Reservations (RefinedFieldOf, SubmitLongPair ...): IVectorEngine's "absent" defaults.
+		// Reservations (RefinedFieldOf, the pl_tex SubmitLongPair ...): IVectorEngine's "absent" defaults.
+
+		// ---- CFA-4: the long-pair service on the ONE NVOF session (owner 2026-12-05, OD:1176; longpair/README.md) ---------------------
+		// The CPU-plane entry of IVectorEngine's long-pair reservation: two 8-bit luma planes of the producer's engine size (as
+		// MotionAhead::HalfLuma8 makes them) and an optional hint in half-luma px. The service is made on the first call with its resync
+		// contract met (SetEpochSource = motionValidity, bound before the first submit) and runs the pair as the producer's THIRD job class
+		// on its one session (core pair > on-demand > long pair), or takes the seeded search with a visible reason. Unavailable = no running
+		// producer (the caller falls back and says kLongPairFallbackText); Rejected = bad planes or the service's queue is full (counted).
+		// Any thread except the render thread under renderMutex. A pair is taken once through TakeLongPair (false while pending, or when
+		// the epoch moved since the submit: Stats::staleEpoch). The pl_tex SubmitLongPair stays the reservation: it carries GPU textures
+		// and answers with a VerifiedField, neither of which the CPU service produces or consumes.
+		LongPairResult SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h, const VpLongPair::HintField* hint,
+			uint64_t& ticket);
+		bool TakeLongPair(uint64_t ticket, VpLongPair::Result& out);
+		VpLongPair::Stats LongPairStats() const;           // all zero until the first submit
+		std::string LongPairStatusLine() const;            // "" until the first submit
+		FallbackCatalog::Decision LongPairDecision() const;
 
 		// ---- W2-C5b: the ON-DEMAND estimate entry (OnDemandEstimate.h; refs\93-prep-C5b.md); render thread --------------------
 		// A render-time consumer with no pair computed ahead asks the look-ahead producer's ONE session for (from, to) now. Never starts
@@ -659,6 +676,8 @@ namespace VpMotion
 		InvalidateSink invalidateSink_ = nullptr;
 		const IMatcherView* matcher_ = nullptr;
 		std::atomic<IPreEstimateHook*> preEstimateHook_{ nullptr };
+		mutable std::mutex longPairMutex_;                         // CFA-4: guards the pointer only (never held across a service call)
+		std::shared_ptr<VpLongPair::Service> longPairService_;      // CFA-4: made by the first SubmitLongPairPlanes; after the base state's members
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision
 		std::string producerStartFailureForTesting_;   // C1-4 test seam (FailProducerStartsForTesting); empty in the product
 		struct FieldRecord
