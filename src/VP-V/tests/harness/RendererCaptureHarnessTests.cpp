@@ -636,7 +636,8 @@ namespace
 		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
 		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
 		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR",
-		L"VP_TEST_RGB_UNPACK_FAIL" };   // PKG-INA2: the forced native RGB GPU unpack failure
+		L"VP_TEST_RGB_UNPACK_FAIL",   // PKG-INA2: the forced native RGB GPU unpack failure
+		L"VP_TEST_RGB_CPU_FAIL" };   // X5 (B-FC2): the forced native RGB CPU conversion failure (throw:N / false:N)
 
 	// Both copies of the environment: the tests set these through the Win32 block
 	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
@@ -9202,6 +9203,99 @@ namespace Tests
 			}
 		}
 
+		// ---- X5 = B-FC2 reopened (red team): a failed CPU conversion of an in-flight native RGB frame after the GPU unpack
+		// session fallback is listed under its own id "native RGB CPU conversion", released by the next good conversion, and
+		// never overwrites the GPU session row "native RGB GPU unpack".
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow)
+		{
+			// The INA2 C1-C3 setup: r210 still picture, native_rgb_ingest on, VP_TEST_RGB_UNPACK_FAIL=1. The first draw's GPU
+			// unpack fails (FinishSession engages the session row), new frames take Bill's CPU route (ChooseRoute sees
+			// rgbGpuFailed), and every frame already converted as raw RGB, the failing one included, reaches
+			// ImplState::UnpackRgbOnCpu through RgbCpuFallbackUpload. Those frames were all converted before the first draw,
+			// so their count K is the largest "Capture raw route: up to K capture buffers held" logged before the GPU failure
+			// line (nothing is released before the first draw). The seam fails the first N calls that reach the formatter;
+			// N = 1 (the smallest the contract allows) leaves K - 1 later calls to succeed, so K >= 2 is a precondition.
+			// For VP_TEST_RGB_CPU_FAIL=throw:1 and =false:1: a "Fallbacks engaged: " line names "native RGB CPU conversion (";
+			// a later heading of the same registry (it still names the GPU row) no longer does, nor does the final status;
+			// every heading naming the GPU row carries the control's session reason; exactly N frames are aborted.
+			// Negative control (run first): the same run without VP_TEST_RGB_CPU_FAIL never names the CPU-conversion row.
+			// RED at e439a276e: the seam is absent, so the variable is inert and no "native RGB CPU conversion" row is ever
+			// engaged (the throw exit only logs, the false exit is silent). The c5c045cf0 variant (no seam either) engaged the
+			// GPU id from the catch, which the session-reason check below rejects.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("X5RgbCpuConversionFailureIsListedThenReleasedAndKeepsTheGpuRow")) return;
+			const std::string cpuId = "native RGB CPU conversion", gpuId = "native RGB GPU unpack";
+			const std::string heading = "Fallbacks engaged: ", gpuFailed = "Native RGB ingest: the GPU unpack failed";
+			const std::string abortLine = "VP-V native RGB raw GPU unpack failed; aborting frame upload";
+			const std::string settings = "native_rgb_ingest: on\n" + Ina2Quiet();
+			const std::wstring one = L"1";
+			const int failures = 1;
+			g_harnessDvFrames = { Ina2CodePicture(VideoFrameEncoding::R210) };
+
+			SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", nullptr);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+			const RunResult control = Ina2StillRun(VideoFrameEncoding::R210, settings);
+			SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+			const int inFlight = X5RawFramesHeldBefore(control, gpuFailed);
+			const std::string sessionReason = X5ReasonOf(control.fallbacksStatus, gpuId);
+			Logger::WriteMessage(("X5 control: K " + std::to_string(inFlight) + "; " + control.fallbacksStatus + "\n").c_str());
+			Assert::IsTrue(control.presented && control.Logged(gpuFailed), (L"control: the forced GPU failure ran\n" + control.Tail()).c_str());
+			Assert::IsFalse(control.Logged(cpuId), (L"control: the CPU-conversion row never appears\n" + control.Tail()).c_str());
+			Assert::IsTrue(control.fallbacksStatus.find(cpuId) == std::string::npos,
+				HarnessWide("control: not in the final status: " + control.fallbacksStatus).c_str());
+			Assert::AreEqual(0, Ina2CountLogged(control, abortLine), (L"control: no frame aborted\n" + control.Tail()).c_str());
+			Assert::IsFalse(sessionReason.empty(), HarnessWide("control: the GPU session row: " + control.fallbacksStatus).c_str());
+			Assert::IsTrue(inFlight >= failures + 1, HarnessWide("precondition: K = " + std::to_string(inFlight) +
+				" raw frames reach the CPU conversion; N + 1 = " + std::to_string(failures + 1) + " are needed").c_str());
+
+			for (const std::string mode : { "throw", "false" })
+			{
+				const std::string spec = mode + ":" + std::to_string(failures);
+				const std::wstring value(spec.begin(), spec.end());
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", &one);
+				SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", &value);
+				const RunResult r = Ina2StillRun(VideoFrameEncoding::R210, settings);
+				SetHarnessEnvironment(L"VP_TEST_RGB_CPU_FAIL", nullptr);
+				SetHarnessEnvironment(L"VP_TEST_RGB_UNPACK_FAIL", nullptr);
+				const std::string name = "X5 " + spec;
+				Logger::WriteMessage((name + ": aborts " + std::to_string(Ina2CountLogged(r, abortLine)) + "; " + r.fallbacksStatus + "\n").c_str());
+				Assert::IsTrue(r.presented && r.Logged(gpuFailed), (HarnessWide(name + ": the forced GPU failure ran\n") + r.Tail()).c_str());
+				size_t engaged = r.log.size();
+				for (size_t i = 0; i < r.log.size(); ++i)
+				{
+					if (r.log[i].find(heading) == std::string::npos || r.log[i].find(cpuId + " (") == std::string::npos)
+						continue;
+					engaged = i;
+					break;
+				}
+				Assert::IsTrue(engaged < r.log.size(), (HarnessWide(name + ": a heading names " + cpuId + " (\n") + r.Tail()).c_str());
+				bool released = false;
+				for (size_t i = engaged + 1; i < r.log.size(); ++i)
+				{
+					const std::string& line = r.log[i];
+					const bool sameRegistry = line.find(heading) != std::string::npos && line.find(gpuId + " (") != std::string::npos;
+					released = released || (sameRegistry && line.find(cpuId) == std::string::npos);
+				}
+				Assert::IsTrue(released, (HarnessWide(name + ": a later heading no longer names the row\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find(cpuId) == std::string::npos,
+					HarnessWide(name + ": released in the final status: " + r.fallbacksStatus).c_str());
+				for (const std::string& line : r.log)
+				{
+					if (line.find(heading) == std::string::npos || line.find(gpuId + " (") == std::string::npos)
+						continue;
+					Assert::AreEqual(sessionReason, X5ReasonOf(line, gpuId), HarnessWide(name + ": the GPU row keeps its reason: " + line).c_str());
+				}
+				Assert::AreEqual(sessionReason, X5ReasonOf(r.fallbacksStatus, gpuId),
+					HarnessWide(name + ": the final GPU row: " + r.fallbacksStatus).c_str());
+				Assert::AreEqual(failures, Ina2CountLogged(r, abortLine), (HarnessWide(name + ": only the forced frames dropped\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name + ": no unrecoverable picture").c_str());
+			}
+		}
+
 		// ---- X1 / A-1 (red team): Bill's SourceUploadBatch::Restore hands VP-V's GPU-unpacked RGB texture to a repeated
 		// temporal output; that output must still be described by the kernel's repr (GpuRgbUnpack::Repr), not Bill's.
 
@@ -9493,6 +9587,40 @@ namespace Tests
 			for (size_t i = 0; i < a.size(); ++i)
 				most = (std::max)(most, std::abs(a[i] - b[i]));
 			return most;
+		}
+
+		// X5: the largest "Capture raw route: up to <n> capture buffers held at once" logged before the first line holding
+		// `marker` (0: none). Before the first draw no raw frame has been drawn, so it counts the raw frames in flight.
+		static int X5RawFramesHeldBefore(const RunResult& r, const std::string& marker)
+		{
+			const std::string key = "Capture raw route: up to ";
+			int most = 0;
+			for (const std::string& line : r.log)
+			{
+				if (line.find(marker) != std::string::npos)
+					break;
+				const size_t at = line.find(key);
+				if (at != std::string::npos)
+					most = (std::max)(most, std::atoi(line.c_str() + at + key.size()));
+			}
+			return most;
+		}
+
+		// X5: the parenthesised reason of `id` in a "Fallbacks engaged: " heading, nested parentheses kept ("": not named).
+		static std::string X5ReasonOf(const std::string& heading, const std::string& id)
+		{
+			const size_t at = heading.find(id + " (");
+			if (at == std::string::npos)
+				return std::string();
+			const size_t start = at + id.size() + 2;
+			int depth = 1;
+			for (size_t i = start; i < heading.size(); ++i)
+			{
+				depth += heading[i] == '(' ? 1 : heading[i] == ')' ? -1 : 0;
+				if (depth == 0)
+					return heading.substr(start, i - start);
+			}
+			return std::string();
 		}
 
 		static int Ina2CountLogged(const RunResult& r, const std::string& text)
