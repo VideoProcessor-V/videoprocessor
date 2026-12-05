@@ -98,6 +98,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	vpv.sourceAnalysis.sourceMonitor.SetCodingFixes(vpvSettings.sourceCodingFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetLatchFixes(vpvSettings.sourceResolutionLatchFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetCutFixes(vpvSettings.sourceResolutionCutFixes);
+	vpv.sourceAnalysis.sourceMonitor.SetKernelMatch(vpvSettings.rebaseKernelMatch);
 	vpv.sourceAnalysis.sourceMonitor.SetEngageTiming(
 		vpvSettings.sourceResolutionEngageMaxWait,
 		vpvSettings.sourceResolutionCrossfade,

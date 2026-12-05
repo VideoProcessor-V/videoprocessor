@@ -13,6 +13,7 @@
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <RendererConfigView.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/core/OriginalPathway.h>
@@ -281,8 +282,11 @@ namespace VpvRendererSettings
 				if (value == "native" || value == "auto" || SourceRebase::ClassHeight(value) > 0)
 					settings.sourceResolution = value;
 				else
+				{
 					DebugLog::Log("display rule '%s': invalid source_resolution '%s'; retaining base setting",
 						rule.name.c_str(), value.c_str());
+					InvalidChoice::Report(rule.section, "source_resolution", value, settings.sourceResolution);   // SR-13: visible, once
+				}
 			}
 			if (config.TryGetString(rule.section, "source_resolution_auto_min_confidence", value))
 			{
