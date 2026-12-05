@@ -23,6 +23,9 @@ namespace TdV2
 {
 namespace Gpu
 {
+	// Width of chCounterSummaryTex_: texels 0-1 = C5 live summary, texel 2 = P-TD2 D1 anchor held-out veto count.
+	constexpr int kChCounterTexW = 3;
+
 	namespace ChromaShaders
 	{
 		// Exact U2 BandFromBase L/M/H tap arrays for coded-grid chroma (sigmaFine = 1.0, sigmaBase = 2.5).
@@ -3704,6 +3707,7 @@ shared vec4 td_cg_out;
 shared vec2 td_cg_g[(8 + 2 * TD_RAD_FINE) * (8 + 2 * TD_RAD_FINE)];
 shared vec2 td_cg_gh[(8 + 2 * TD_RAD_FINE) * 9];
 shared vec2 td_cg_cov2[64];
+shared vec2 td_cg_inout[64]; // P-TD C6: in x out cross term (!TD_SAME_CLEAN_REC; SAME reuses td_cg_dh)
 #endif
 )GLSL";
 
@@ -3768,6 +3772,7 @@ vec2 sumOgE = vec2(0.0);
 vec2 sumOgFineE = vec2(0.0);
 vec2 sumInFineE = vec2(0.0);
 vec2 sumOutFineE = vec2(0.0);
+vec2 sumInOutFineE = vec2(0.0);
 vec2 sumInCovOwn = vec2(0.0);
 vec2 sumOutCovOwn = vec2(0.0);
 float sumCnt = 0.0;
@@ -3911,6 +3916,7 @@ for (int sy = 0; sy < subY; ++sy)
                 }
                 sumInFineE += inFullH * inFullH;
                 sumOutFineE += outFullH * outFullH;
+                sumInOutFineE += inFullH * outFullH;
                 sumCnt += 1.0;
 
                 vec2 fineDiffVal = inFullH - outFullH;
@@ -3939,6 +3945,7 @@ for (int sy = 0; sy < subY; ++sy)
 td_cg_r[tid]    = sumInFineE;
 td_cg_d[tid]    = sumOutFineE;
 td_cg_rh[tid]   = vec2(sumCnt, 0.0);
+td_cg_dh[tid]   = sumInOutFineE;
 memoryBarrierShared();
 barrier();
 
@@ -3946,11 +3953,14 @@ if (lx == 0)
 {
     int ro = ly * 8;
     vec2 s0 = vec2(0.0), s1 = vec2(0.0), s2 = vec2(0.0);
+    vec2 sIO = vec2(0.0);
     for (int i = 0; i < 8; ++i)
     {
         s0 += td_cg_r[ro + i]; s1 += td_cg_d[ro + i]; s2 += td_cg_rh[ro + i];
+        sIO += td_cg_dh[ro + i];
     }
     td_cg_r[ro] = s0; td_cg_d[ro] = s1; td_cg_rh[ro] = s2;
+    td_cg_dh[ro] = sIO;
 }
 memoryBarrierShared();
 barrier();
@@ -3959,11 +3969,13 @@ if (tid == 0)
 {
     vec2 totOgE = vec2(0.0), totOgF = vec2(0.0), totInF = vec2(0.0), totOutF = vec2(0.0);
     vec2 totInC = vec2(0.0), totOutC = vec2(0.0);
+    vec2 totInOut = vec2(0.0);
     float totCnt = 0.0;
     for (int r = 0; r < 8; ++r)
     {
         int ro = r * 8;
         totInF += td_cg_r[ro]; totOutF += td_cg_d[ro]; totCnt += td_cg_rh[ro].x;
+        totInOut += td_cg_dh[ro];
     }
 #else
 td_cg_r[tid]    = sumOgE;
@@ -3973,6 +3985,7 @@ td_cg_rh[tid]   = sumOutFineE;
 td_cg_dh[tid]   = vec2(sumCnt, 0.0);
 td_cg_gh[tid]   = sumInCovOwn;
 td_cg_cov2[tid] = sumOutCovOwn;
+td_cg_inout[tid] = sumInOutFineE;
 memoryBarrierShared();
 barrier();
 
@@ -3980,13 +3993,16 @@ if (lx == 0)
 {
     int ro = ly * 8;
     vec2 s0 = vec2(0.0), s1 = vec2(0.0), s2 = vec2(0.0), s3 = vec2(0.0), s4 = vec2(0.0), s5 = vec2(0.0), s6 = vec2(0.0);
+    vec2 sIO = vec2(0.0);
     for (int i = 0; i < 8; ++i)
     {
+        sIO += td_cg_inout[ro + i];
         s0 += td_cg_r[ro + i]; s1 += td_cg_d[ro + i]; s2 += td_cg_g[ro + i];
         s3 += td_cg_rh[ro + i]; s4 += td_cg_dh[ro + i]; s5 += td_cg_gh[ro + i]; s6 += td_cg_cov2[ro + i];
     }
     td_cg_r[ro] = s0; td_cg_d[ro] = s1; td_cg_g[ro] = s2;
     td_cg_rh[ro] = s3; td_cg_dh[ro] = s4; td_cg_gh[ro] = s5; td_cg_cov2[ro] = s6;
+    td_cg_inout[ro] = sIO;
 }
 memoryBarrierShared();
 barrier();
@@ -3995,10 +4011,12 @@ if (tid == 0)
 {
     vec2 totOgE = vec2(0.0), totOgF = vec2(0.0), totInF = vec2(0.0), totOutF = vec2(0.0);
     vec2 totInC = vec2(0.0), totOutC = vec2(0.0);
+    vec2 totInOut = vec2(0.0);
     float totCnt = 0.0;
     for (int r = 0; r < 8; ++r)
     {
         int ro = r * 8;
+        totInOut += td_cg_inout[ro];
         totOgE += td_cg_r[ro]; totOgF += td_cg_d[ro]; totInF += td_cg_g[ro];
         totOutF += td_cg_rh[ro]; totCnt += td_cg_dh[ro].x; totInC += td_cg_gh[ro]; totOutC += td_cg_cov2[ro];
     }
@@ -4021,6 +4039,7 @@ if (tid == 0)
             float ogFineMean = (c == 0 ? totOgF.x : totOgF.y) * invC;
             float inFineMean = (c == 0 ? totInF.x : totInF.y) * invC;
             float outFineMean = (c == 0 ? totOutF.x : totOutF.y) * invC;
+            float inOutMean = (c == 0 ? totInOut.x : totInOut.y) * invC;
             float inCov = (c == 0 ? totInC.x : totInC.y);
             float outCov = (c == 0 ? totOutC.x : totOutC.y);
             float rGv = (c == 0) ? retG.x : retG.y;
@@ -4043,21 +4062,20 @@ if (tid == 0)
                 }
                 int fl = 2;
                 float ab = 0.0;
-                if (td_is_bad(targetFineE) || td_is_bad(effOut))
+                if (td_is_bad(targetFineE) || td_is_bad(effOut) || td_is_bad(inFineMean) || td_is_bad(outFineMean) || td_is_bad(inOutMean))
                 {
-                    fl |= 1; ab = 1.0;
+                    fl |= 1;
+                    fl |= 32; // P-TD C6/C7: fraction from non-finite statistics (not a dilation source)
+                    ab = 1.0;
                 }
                 else if (targetFineE > TD_NUM_FLOOR)
                 {
-                    float ratio = effOut / targetFineE;
-                    if (ratio < TD_MIN_VAR_RETENTION)
-                    {
+                    bool unreach = false;
+                    ab = td_guard_addback_quadrature(inFineMean, outFineMean, inOutMean, targetFineE, effOut, unreach);
+                    if (ab > 0.0)
                         fl |= 1;
-                        float tStd = sqrt(TD_MIN_VAR_RETENTION) * sqrt(targetFineE);
-                        float cStd = (effOut > 0.0) ? sqrt(effOut) : 0.0;
-                        float den = sqrt(targetFineE) - cStd;
-                        ab = (den > TD_NUM_FLOOR) ? clamp((tStd - cStd) / den, 0.0, 1.0) : 1.0;
-                    }
+                    if (unreach)
+                        fl |= 16; // P-TD C6: target unreachable, counted into guardUnreachableCells
                 }
                 if (c == 0) { addBack.x = ab; gFlags.x = fl; }
                 else        { addBack.y = ab; gFlags.y = fl; }
@@ -4275,18 +4293,10 @@ if (!cellSkipFineGuard)
     float tx = clamp(gx - float(x0), 0.0, 1.0);
     float ty = clamp(gy - float(y0), 0.0, 1.0);
 
-    vec4 g00 = texelFetch(guard_cell, ivec2(x0, y0), 0);
-    vec4 g10 = texelFetch(guard_cell, ivec2(x1, y0), 0);
-    vec4 g01 = texelFetch(guard_cell, ivec2(x0, y1), 0);
-    vec4 g11 = texelFetch(guard_cell, ivec2(x1, y1), 0);
-    vec2 ab00 = vec2(((int(round(g00.y)) & 1) != 0) ? max(0.0, g00.x) : 0.0,
-                     ((int(round(g00.w)) & 1) != 0) ? max(0.0, g00.z) : 0.0);
-    vec2 ab10 = vec2(((int(round(g10.y)) & 1) != 0) ? max(0.0, g10.x) : 0.0,
-                     ((int(round(g10.w)) & 1) != 0) ? max(0.0, g10.z) : 0.0);
-    vec2 ab01 = vec2(((int(round(g01.y)) & 1) != 0) ? max(0.0, g01.x) : 0.0,
-                     ((int(round(g01.w)) & 1) != 0) ? max(0.0, g01.z) : 0.0);
-    vec2 ab11 = vec2(((int(round(g11.y)) & 1) != 0) ? max(0.0, g11.x) : 0.0,
-                     ((int(round(g11.w)) & 1) != 0) ? max(0.0, g11.z) : 0.0);
+    vec2 ab00 = texelFetch(guard_dil_uv, ivec2(x0, y0), 0).xy;
+    vec2 ab10 = texelFetch(guard_dil_uv, ivec2(x1, y0), 0).xy;
+    vec2 ab01 = texelFetch(guard_dil_uv, ivec2(x0, y1), 0).xy;
+    vec2 ab11 = texelFetch(guard_dil_uv, ivec2(x1, y1), 0).xy;
     vec2 topAb = ab00 + (ab10 - ab00) * tx;
     vec2 botAb = ab01 + (ab11 - ab01) * tx;
     vec2 addBack = topAb + (botAb - topAb) * ty;
@@ -4298,6 +4308,30 @@ if (!cellSkipFineGuard)
 }
 if (u_fade_keep < 1.0) outD *= u_fade_keep;
 imageStore(out_coded_delta, p, vec4(outD, 0.0, 0.0));
+)GLSL";
+
+		// ---- PASS C4C (P-TD C7): 3x3 max-dilation of per-channel add-back fractions (smooth guard only) ----
+		// Sources: violated (bit 1), finite, not from non-finite statistics (bit 32). One thread per cell, 8x8 groups.
+		extern const char* const kPassChromaDilateGuard = R"GLSL(
+ivec2 c = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(gl_LocalInvocationID.xy);
+if (c.x >= TD_CW || c.y >= TD_CH)
+    return;
+vec2 m = vec2(0.0);
+for (int dy = -1; dy <= 1; ++dy)
+{
+    for (int dx = -1; dx <= 1; ++dx)
+    {
+        ivec2 q = clamp(c + ivec2(dx, dy), ivec2(0), ivec2(TD_CW - 1, TD_CH - 1));
+        vec4 g = texelFetch(guard_cell, q, 0);
+        int fb = int(round(g.y));
+        int fr = int(round(g.w));
+        if ((fb & 1) != 0 && (fb & 32) == 0 && !td_is_bad(g.x))
+            m.x = max(m.x, max(0.0, g.x));
+        if ((fr & 1) != 0 && (fr & 32) == 0 && !td_is_bad(g.z))
+            m.y = max(m.y, max(0.0, g.z));
+    }
+}
+imageStore(guard_dil_uv, c, vec4(m, 0.0, 0.0));
 )GLSL";
 
 		// ---- PASS C4-LM-ONLY (Pass 4 SC-11 realTimeLmOnly): Ultra-light 0-LDS L+M apply skipping Layer-4 blur & smooth guard ----
@@ -4555,6 +4589,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.x += (df.w > 0.5) ? 1.0 : 0.0;
     a1.y += ((wMask & 8) != 0) ? 1.0 : 0.0;
     a1.z += max(0.0, wd.x);
+    a1.w += (((gFlCb | gFlCr) & 16) != 0) ? 1.0 : 0.0; // P-TD C6: add-back target unreachable
 }
 
 td_ch_csum0[tid] = a0;
@@ -4576,6 +4611,167 @@ if (tid == 0)
     imageStore(counter_summary, ivec2(0, 0), td_ch_csum0[0]);
     imageStore(counter_summary, ivec2(1, 0), td_ch_csum1[0]);
 }
+)GLSL";
+
+		// ---- P-TD2 D1: GPU mirror of the CPU CHR-HIGH-4 anchor held-out veto (TdV2Chroma.cpp; Cb only, like the CPU) ----
+		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (64 threads stride the cell's coded pixels; two LDS reductions, mean-centred like CPU).
+		// Per cell on the anchor ref's slot: mid-band NCC(cur M, anchor M) below nccMin, or |mean(anchor L) - mean(cur L)| above cLim,
+		// or no valid anchor pixel -> gateL = gateMH = gateH = 0 (nonfinite .z kept). veto_flag.x = 1 marks the cell for the counter pass.
+		extern const char* const kPassChromaAnchorVetoHeader = R"GLSL(
+shared vec4 td_av_s0[64];
+shared float td_av_n[64];
+
+bool td_av_fetch(ivec2 p, out float cM, out float aM, out float cL, out float aL)
+{
+    cM = 0.0;
+    aM = 0.0;
+    cL = 0.0;
+    aL = 0.0;
+    uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
+    if ((td_unpack_ref_flags(packedFl, int(round(u_anchor_k))) & 1) == 0)
+        return false;
+    ivec4 cHalfActive = ivec4(int(round(u_chax0)), int(round(u_chay0)), int(round(u_chax1)), int(round(u_chay1)));
+    vec2 cLv = td_ch_fetch_l(cur_l, p, cHalfActive);
+    vec2 aLv = td_ch_fetch_l(ref_l, p, cHalfActive);
+    vec4 cMH = td_ch_unpack_mh(texelFetch(cur_mh, p, 0));
+    vec4 aMH = td_ch_unpack_mh(texelFetch(ref_mh, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+    cMH.xy = cMH.xy - cLv;
+    aMH.xy = aMH.xy - aLv;
+#endif
+    cM = (u_coarse_only > 0.5) ? 0.0 : cMH.x;
+    aM = (u_coarse_only > 0.5) ? 0.0 : aMH.x;
+    cL = cLv.x;
+    aL = aLv.x;
+    return true;
+}
+
+void td_av_reduce(int tid)
+{
+    memoryBarrierShared();
+    barrier();
+    for (int s = 32; s > 0; s >>= 1)
+    {
+        if (tid < s)
+        {
+            td_av_s0[tid] += td_av_s0[tid + s];
+            td_av_n[tid] += td_av_n[tid + s];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}
+)GLSL";
+
+		extern const char* const kPassChromaAnchorVeto = R"GLSL(
+ivec2 cell = ivec2(gl_WorkGroupID.xy);
+int tid = int(gl_LocalInvocationID.y) * 8 + int(gl_LocalInvocationID.x);
+ivec2 gp = ivec2(int(round(u_anchor_k)) * TD_CW + cell.x, cell.y);
+vec4 mg = imageLoad(motion_gate, gp);
+if (!(mg.x > 0.0) && !(mg.y > 0.0))
+{
+    if (tid == 0)
+        imageStore(veto_flag, cell, vec4(0.0));
+    return;
+}
+ivec4 cAct = ivec4(int(round(u_cax0)), int(round(u_cay0)), int(round(u_cax1)), int(round(u_cay1)));
+// Same pixel range as the CPU veto in TdV2Chroma.cpp (not the exact-siting set C2A uses).
+int x0 = max(cAct.x, (cell.x * TD_CELL_PX) / TD_CSUB_X);
+int x1 = min(cAct.z, ((cell.x + 1) * TD_CELL_PX + TD_CSUB_X - 1) / TD_CSUB_X);
+int y0 = max(cAct.y, (cell.y * TD_CELL_PX) / TD_CSUB_Y);
+int y1 = min(cAct.w, ((cell.y + 1) * TD_CELL_PX + TD_CSUB_Y - 1) / TD_CSUB_Y);
+int rowW = max(1, x1 - x0);
+int nPx = max(0, x1 - x0) * max(0, y1 - y0);
+float cM, aM, cL, aL;
+
+vec4 acc = vec4(0.0);
+float cnt = 0.0;
+for (int i = tid; i < nPx; i += 64)
+{
+    if (td_av_fetch(ivec2(x0 + (i % rowW), y0 + (i / rowW)), cM, aM, cL, aL))
+    {
+        acc += vec4(cM, aM, cL, aL);
+        cnt += 1.0;
+    }
+}
+td_av_s0[tid] = acc;
+td_av_n[tid] = cnt;
+td_av_reduce(tid);
+float n = td_av_n[0];
+vec4 sums = td_av_s0[0];
+memoryBarrierShared();
+barrier();
+float invN = 1.0 / max(n, 1.0);
+float muCM = sums.x * invN;
+float muAM = sums.y * invN;
+vec4 acc2 = vec4(0.0);
+for (int i = tid; i < nPx; i += 64)
+{
+    if (td_av_fetch(ivec2(x0 + (i % rowW), y0 + (i / rowW)), cM, aM, cL, aL))
+    {
+        float dc = cM - muCM;
+        float da = aM - muAM;
+        acc2 += vec4(dc * dc, da * da, dc * da, 0.0);
+    }
+}
+td_av_s0[tid] = acc2;
+td_av_n[tid] = 0.0;
+td_av_reduce(tid);
+if (tid != 0)
+    return;
+bool ok = (n > 0.5);
+if (ok)
+{
+    vec4 r = td_av_s0[0] * invN;
+    if (r.x > u_mid_floor && r.y > u_mid_floor)
+    {
+        float ncc = r.z / sqrt(r.x * r.y);
+        float nEff = max(1.0, n / u_corr_area);
+        float nccMin = min(u_ncc_cap, u_ncc_gamma / sqrt(nEff));
+        if (td_is_bad(ncc) || ncc < nccMin)
+            ok = false;
+    }
+    float rawSc = (u_cell_prior_has_step_scale > 0.5) ? texelFetch(cell_prior, cell, 0).z : 1.0;
+    float stepSc = (td_is_bad(rawSc) || !(rawSc > 0.0)) ? 1.0 : clamp(rawSc, u_step_scale_min, u_step_scale_max);
+    float cLim = u_limit_kappa * sqrt(max(u_step_noise_var * stepSc * stepSc, u_quant_var) * u_gain_low);
+    if (abs((sums.w - sums.z) * invN) > cLim)
+        ok = false;
+}
+if (!ok)
+    imageStore(motion_gate, gp, vec4(0.0, 0.0, mg.z, 0.0));
+imageStore(veto_flag, cell, vec4(ok ? 0.0 : 1.0, 0.0, 0.0, 0.0));
+)GLSL";
+
+		// P-TD2 D1: copy of the (shared, read-only) luma motion gate into scratch so the veto may zero anchor texels.
+		extern const char* const kPassChromaGateCopy = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x < 3 * TD_CW && p.y < TD_CH)
+    imageStore(motion_gate_dst, p, texelFetch(motion_gate_src, p, 0));
+)GLSL";
+
+		// P-TD2 D1: single-workgroup reduction of veto_flag.x into counter_summary texel (2,0).x (texels 0,1 belong to the C5 summary).
+		extern const char* const kPassChromaAnchorVetoCountHeader = R"GLSL(
+shared float td_avc[256];
+)GLSL";
+
+		extern const char* const kPassChromaAnchorVetoCount = R"GLSL(
+int tid = int(gl_LocalInvocationID.y) * 16 + int(gl_LocalInvocationID.x);
+int totalCells = TD_CW * TD_CH;
+float a = 0.0;
+for (int idx = tid; idx < totalCells; idx += 256)
+    a += (texelFetch(veto_flag, ivec2(idx % TD_CW, idx / TD_CW), 0).x > 0.5) ? 1.0 : 0.0;
+td_avc[tid] = a;
+memoryBarrierShared();
+barrier();
+for (int s = 128; s > 0; s >>= 1)
+{
+    if (tid < s)
+        td_avc[tid] += td_avc[tid + s];
+    memoryBarrierShared();
+    barrier();
+}
+if (tid == 0)
+    imageStore(counter_summary, ivec2(2, 0), vec4(td_avc[0], 0.0, 0.0, 0.0));
 )GLSL";
 
 		// ---- Pillar-2 Speedup #2 + BLOCKER-2: 100% GPU-Resident 32-Slot Chroma Rolling-Median A2ePriorHistory ----
@@ -4999,7 +5195,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilUvTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 			{
 				if (*t != nullptr)
@@ -5020,7 +5216,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilUvTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 			{
 				*t = nullptr;
@@ -5036,7 +5232,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			inRecUvTex_, inRecRgbTex_, inCleanUvTex_, inRefUvTex_, chromaAnchorUvTex_,
 			inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 			outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
-			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
+			outDiagFlagsTex_, outGuardCellTex_, guardDilUvTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
 			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_ })
 		{
 			total += VpSkeleton::TexBytesOf(t);
@@ -5106,10 +5302,11 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		}
 		if (cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry)
 			total += cPx * bRG32;                        // chromaAnchorUvTex_
+		total += cells * bRG32;                          // guardDilUvTex_ (P-TD C7, smooth guard)
 		if (includeDiagnosticReadback)
 			total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
-		else if (cfg.enableGpuCounterSummary)
-			total += 2u * bRGBA32;                       // chCounterSummaryTex_ (2x1 RGBA32F = 32 B live GPU counter summary)
+		if (includeDiagnosticReadback || cfg.enableGpuCounterSummary)
+			total += static_cast<uint64_t>(kChCounterTexW) * bRGBA32; // chCounterSummaryTex_ (texel 2 = P-TD2 D1 veto count)
 		if (includeCpuStaging)
 		{
 			const bool isRgb = (deliveredFormat == DeliveredChromaFormat::Rgb444);
@@ -5250,6 +5447,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		out.activeRefCount = 0;
 		out.dispatchCount = 0;
 		out.guardViolationCells = 0;
+		out.guardUnreachableCells = 0;
+		out.anchorHeldOutVetoCells = 0;
 		out.focusVetoCells = 0;
 		out.faceMaskedCells = 0;
 		out.nonFiniteCells = 0;
@@ -5631,6 +5830,12 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::CadenceSuspendedFade, "TdV2ChromaGpuEngine U7 fade froze chroma anchor bank");
 				return true;
+			}
+			if (in.isAnchorFrame && !in.isPulldownRepeat && effFadeKeep > 0.0 && !isFadeActive && !in.hasCleanSplit)
+			{
+				++out.noSplitCarrySkips; // P-TD C8: chroma anchor snapshot not written without a grain-free split
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2ChromaGpuEngine no chroma split: anchor not written");
 			}
 			if (in.isAnchorFrame && !in.isPulldownRepeat && effFadeKeep > 0.0 && !isFadeActive &&
 			    in.hasCleanSplit && snapshotSrcTex != nullptr)
@@ -6116,10 +6321,15 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		out.fastObjectMaskedCells = cpuFastObjMasked;
 		if (hasFastObjMask && standIns != nullptr)
 			standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2ChromaGpuEngine fastObjectMask hard-0 veto active");
-		const bool realTimeLmOnly = cfg_.realTimeLmOnly;
+		// P-TD C8/C8b (owner 12-05 O2): without an upstream chroma split the fine band stays untouched (per-frame L+M-only).
+		const bool chromaSplitAvailable = (in.hasCleanSplit && in.cleanUvTex != nullptr);
+		const bool realTimeLmOnly = cfg_.realTimeLmOnly || !chromaSplitAvailable;
 		const float uRealTimeLmOnly = realTimeLmOnly ? 1.0f : 0.0f;
 		out.realTimeLmOnlyActive = realTimeLmOnly;
-		if (realTimeLmOnly && standIns != nullptr)
+		out.noSplitFineBandUntouched = !chromaSplitAvailable;
+		if (!chromaSplitAvailable && standIns != nullptr)
+			standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaGpuEngine no chroma split: fine band untouched");
+		if (cfg_.realTimeLmOnly && standIns != nullptr)
 			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
 
 		const ChromaStaticPhysics& phys = GetChromaStaticPhysics();
@@ -6659,6 +6869,79 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const float uLumaSlot1 = static_cast<float>(lumaSlotForChroma[1]);
 		const float uLumaSlot2 = static_cast<float>(lumaSlotForChroma[2]);
 
+		// ---- P-TD2 D1: CHR-HIGH-4 anchor held-out veto (GPU mirror of TdV2Chroma.cpp; Cb only). Zeroes the anchor ref's gates in the gate texture. ----
+		bool vetoCountWritten = false;
+		int anchorSlotK = -1;
+		for (int k = 0; k < K; ++k)
+			if (refSpecs[static_cast<size_t>(k)].refRole == static_cast<int>(RefRole::PrevPeak2))
+				anchorSlotK = k;
+		const bool wantVetoCount = out.readbackCellDiagnostics || cfg_.enableGpuCounterSummary;
+		if (anchorSlotK >= 0 && Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
+		{
+			if (canReuseLumaMg)
+			{
+				// The luma gate is shared and read-only: copy it so the veto may zero anchor texels without touching luma.
+				pl_shader_desc dgc[2] = {
+					VpvGpu::Sampled("motion_gate_src", activeMotionGateTex),
+					VpvGpu::Storage("motion_gate_dst", sc.motionGate)
+				};
+				if (!runPass("td_v2_c1d_gate_copy", staticGeom, ChromaShaders::kPassChromaGateCopy, dgc, 2, nullptr, 0,
+				             Detail::GroupsFor(3 * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
+					return failVisible("td_v2_c1d_gate_copy dispatch failed", StandInKind::GpuDispatchFailed);
+				activeMotionGateTex = sc.motionGate;
+				out.reusedLumaMotionGate = false;
+			}
+			const double vetoQuant = baseQuantVarCh;
+			const float uAnchorK = static_cast<float>(anchorSlotK);
+			const float uAvMidFloor = static_cast<float>(kAnchorHeldOutMidFloorFactor * gains.mid * vetoQuant);
+			const float uAvCorrArea = static_cast<float>(2.0 * kDctPi * VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine);
+			const float uAvNccCap = static_cast<float>(kAnchorHeldOutNccCap);
+			const float uAvNccGamma = static_cast<float>(std::sqrt(kHuberKneeSq));
+			const float uAvKappa = static_cast<float>(ClampPixelBoundKappa(cfg_.pixelBoundKappa));
+			const float uAvQuant = static_cast<float>(vetoQuant);
+			const float uAvGainLow = static_cast<float>(gains.low);
+			const float uAvStepMin = static_cast<float>(kCellStepScaleMin);
+			const float uAvStepMax = static_cast<float>(maxAllowedStepScale);
+			std::string& avHdr = chromaCoreHeaderCache_.anchorVetoHdr;
+			if (avHdr.empty())
+				avHdr = chromaGeom + chOpt3Defines + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper +
+				        ChromaShaders::kPassChromaAnchorVetoHeader;
+			pl_shader_desc dav[8] = {
+				VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
+				VpvGpu::Sampled("ref_l", sc.refL[anchorSlotK]), VpvGpu::Sampled("ref_mh", sc.refMH[anchorSlotK]),
+				VpvGpu::Sampled("ref_flags", finalFlagsTex), VpvGpu::Sampled("cell_prior", cellPriorTex),
+				VpvGpu::Storage("motion_gate", activeMotionGateTex, PL_DESC_ACCESS_READWRITE),
+				VpvGpu::Storage("veto_flag", sc.statsCr) // sc.statsCr is free until C2A (and unused on the lean path)
+			};
+			pl_shader_var vav[21] = {
+				VpvGpu::Var("u_anchor_k", &uAnchorK),
+				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0), VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
+				VpvGpu::Var("u_chax0", &uCHAx0), VpvGpu::Var("u_chay0", &uCHAy0), VpvGpu::Var("u_chax1", &uCHAx1), VpvGpu::Var("u_chay1", &uCHAy1),
+				VpvGpu::Var("u_coarse_only", &uCoarseOnly), VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
+				VpvGpu::Var("u_mid_floor", &uAvMidFloor), VpvGpu::Var("u_corr_area", &uAvCorrArea),
+				VpvGpu::Var("u_ncc_cap", &uAvNccCap), VpvGpu::Var("u_ncc_gamma", &uAvNccGamma), VpvGpu::Var("u_limit_kappa", &uAvKappa),
+				VpvGpu::Var("u_step_noise_var", &uStepNoiseVarCh), VpvGpu::Var("u_quant_var", &uAvQuant),
+				VpvGpu::Var("u_gain_low", &uAvGainLow), VpvGpu::Var("u_step_scale_min", &uAvStepMin), VpvGpu::Var("u_step_scale_max", &uAvStepMax)
+			};
+			const size_t shAv = (64u * 4u + 64u) * sizeof(float);
+			if (!runPass("td_v2_c1e_anchor_veto", avHdr, ChromaShaders::kPassChromaAnchorVeto, dav, 8, vav, 21, cw, ch, 8, 8, shAv))
+				return failVisible("td_v2_c1e_anchor_veto dispatch failed", StandInKind::GpuDispatchFailed);
+			if (wantVetoCount)
+			{
+				std::string& avcHdr = chromaCoreHeaderCache_.anchorVetoCountHdr;
+				if (avcHdr.empty())
+					avcHdr = chromaGeom + ChromaShaders::kPassChromaAnchorVetoCountHeader;
+				pl_shader_desc davc[2] = {
+					VpvGpu::Sampled("veto_flag", sc.statsCr),
+					VpvGpu::Storage("counter_summary", chCounterSummaryTex_)
+				};
+				if (!runPass("td_v2_c1f_anchor_veto_count", avcHdr, ChromaShaders::kPassChromaAnchorVetoCount, davc, 2, nullptr, 0,
+				             1, 1, 16, 16, 256u * sizeof(float)))
+					return failVisible("td_v2_c1f_anchor_veto_count dispatch failed", StandInKind::GpuDispatchFailed);
+				vetoCountWritten = true;
+			}
+		}
+
 		if (!leanLumaReuseGpu)
 		{
 		// Always ensure 6x2 RGBA32F ebPriorTex_, 3*cw x 2*ch RGBA32F ebScratchTex_, 2*cw x 2*ch RGBA32F chProjIrTex_ & chRefEnergyTex_ are allocated!
@@ -7138,7 +7421,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			const size_t fineTile = static_cast<size_t>(8 + 2 * rFine);
 			const size_t shC4 = ((sameCleanRec ? 2u : 3u) * fineTile * fineTile +
 			                     (sameCleanRec ? 2u : 3u) * fineTile * 9u +
-			                     (smoothGuard ? 0u : 64u) + (sameCleanRec ? 0u : 64u) + 2u) * 2u * sizeof(float);
+			                     (smoothGuard ? 0u : 64u) + (sameCleanRec ? 0u : 128u) + 2u) /* P-TD C6: +64 td_cg_inout */ * 2u * sizeof(float);
 			const size_t c4HdrIdx = (sameCleanRec ? 1u : 0u) | (smoothGuard ? 2u : 0u);
 			std::string& c4Hdr = chromaCoreHeaderCache_.c4Hdr[c4HdrIdx];
 			if (c4Hdr.empty())
@@ -7150,6 +7433,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				c4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
 				c4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
 				c4Hdr += Shaders::kCoreHelpers;
+				c4Hdr += Shaders::kGuardAddBackLawGlsl;
 				c4Hdr += ChromaShaders::kSitedCoordHelpers;
 				c4Hdr += ChromaShaders::kPassChromaGuardHeader;
 			}
@@ -7186,10 +7470,20 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 
 			if (smoothGuard)
 			{
+				if (!Detail::EnsureTex(gpu, guardDilUvTex_, cw, ch, fmtRG32, true, true, false, false))
+					return failVisible("td_v2_c4c guard dilation target alloc failed", StandInKind::GpuDispatchFailed);
+				pl_shader_desc d4c[2] = {
+					VpvGpu::Sampled("guard_cell", dstGuardCell),
+					VpvGpu::Storage("guard_dil_uv", guardDilUvTex_)
+				};
+				if (!runPass("td_v2_c4c_dilate_guard", getChromaGeomCoreHdr(),
+				             ChromaShaders::kPassChromaDilateGuard, d4c, 2, nullptr, 0,
+				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+					return failVisible("td_v2_c4c_dilate_guard dispatch failed", StandInKind::GpuDispatchFailed);
 				pl_shader_desc d4b[8] = {
 					VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
 					VpvGpu::Sampled("fine_diff", sc.warpedUv),
-					VpvGpu::Sampled("guard_cell", dstGuardCell),
+					VpvGpu::Sampled("guard_dil_uv", guardDilUvTex_),
 					VpvGpu::Sampled("cell_prior", cellPriorTex),
 					VpvGpu::Sampled("face_mask", c4FaceBind),
 					VpvGpu::Sampled("cell_own_grain", sc.ownGrain),
@@ -7234,6 +7528,9 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			{
 				return failVisible("TdV2ChromaGpuEngine diagnostic download failed", StandInKind::GpuDispatchFailed);
 			}
+			float vetoBuf[4 * kChCounterTexW] = {};
+			if (vetoCountWritten && Detail::DownloadFloats(gpu, chCounterSummaryTex_, vetoBuf))
+				out.anchorHeldOutVetoCells = Detail::NonNegRoundToSize(vetoBuf[8]);
 			for (size_t i = 0; i < numCells; ++i)
 			{
 				if (scratchDiagBuf_[i * 4u + 0u] > 0.5f) ++out.focusVetoCells;
@@ -7245,6 +7542,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				if (((gFlCb & 1u) != 0u && scratchGuardBuf_[i * 4u + 0u] > 0.0f) ||
 				    ((gFlCr & 1u) != 0u && scratchGuardBuf_[i * 4u + 2u] > 0.0f))
 					++out.guardViolationCells;
+				if (((gFlCb | gFlCr) & 16u) != 0u)
+					++out.guardUnreachableCells;
 				out.borderBilinearPixels += Detail::NonNegRoundToSize(scratchWarpBuf_[i * 2u + 0u]);
 				const unsigned wMask = static_cast<unsigned>(Detail::NonNegRoundToSize(scratchWarpBuf_[i * 2u + 1u]));
 				if ((wMask & 8u) != 0u) ++out.faceMaskedCells;
@@ -7257,6 +7556,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				if (out.singularCells > 0) standIns->Engage(StandInKind::SingularSolveClosure, "TdV2ChromaGpuEngine singular solve");
 				if (out.singleRefA2Cells > 0) standIns->Engage(StandInKind::SingleRefA1ToA2Fallback);
 				if (out.faceMaskedCells > 0) standIns->Engage(StandInKind::FaceNonRigidMask);
+				if (out.guardUnreachableCells > 0)
+					standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2ChromaGpuEngine add-back target unreachable");
 			}
 		}
 		else
@@ -7264,7 +7565,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			// HIGH-NEW-01: Compact 2-texel (8-float / 32-byte) live zero-copy chroma GPU counter summary readback!
 			bool summaryRead = false;
 			if (cfg_.enableGpuCounterSummary &&
-			    Detail::EnsureTex(gpu, chCounterSummaryTex_, 2, 1, fmtRGBA32, true, true, false, true))
+			    Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
 			{
 				if (chromaCoreHeaderCache_.csumHdr.empty())
 					chromaCoreHeaderCache_.csumHdr = chromaGeom + ChromaShaders::kPassChromaCounterSummaryHeader;
@@ -7280,7 +7581,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				{
 					out.dispatchCount = dispatches;
 					lastDispatchCount_ = dispatches;
-					float sBuf[8] = {};
+					float sBuf[4 * kChCounterTexW] = {};
 					if (Detail::DownloadFloats(gpu, chCounterSummaryTex_, sBuf))
 					{
 						out.focusVetoCells = Detail::NonNegRoundToSize(sBuf[0]);
@@ -7290,6 +7591,9 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 						out.singleRefA2Cells = Detail::NonNegRoundToSize(sBuf[4]);
 						out.faceMaskedCells = Detail::NonNegRoundToSize(sBuf[5]);
 						out.borderBilinearPixels = Detail::NonNegRoundToSize(sBuf[6]);
+						out.guardUnreachableCells = Detail::NonNegRoundToSize(sBuf[7]);
+						if (vetoCountWritten)
+							out.anchorHeldOutVetoCells = Detail::NonNegRoundToSize(sBuf[8]);
 						summaryRead = true;
 						if (standIns != nullptr)
 						{
@@ -7298,6 +7602,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 							if (out.singularCells > 0) standIns->Engage(StandInKind::SingularSolveClosure, "TdV2ChromaGpuEngine live summary: singular solve");
 							if (out.singleRefA2Cells > 0) standIns->Engage(StandInKind::SingleRefA1ToA2Fallback);
 							if (out.faceMaskedCells > 0) standIns->Engage(StandInKind::FaceNonRigidMask);
+							if (out.guardUnreachableCells > 0)
+								standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2ChromaGpuEngine live summary: add-back target unreachable");
 						}
 					}
 				}
@@ -7580,6 +7886,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		res.activeRefCount = gOut.activeRefCount;
 		res.dispatchCount = gOut.dispatchCount;
 		res.guardViolationCells = gOut.guardViolationCells;
+		res.guardUnreachableCells = gOut.guardUnreachableCells;
+		res.anchorHeldOutVetoCells = gOut.anchorHeldOutVetoCells;
 		res.focusVetoCells = gOut.focusVetoCells;
 		res.faceMaskedCells = gOut.faceMaskedCells;
 		res.nonFiniteCells = gOut.nonFiniteCells;
@@ -7600,6 +7908,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		res.fadeFrozenAnchor = gOut.fadeFrozenAnchor;
 		res.pulldownRepeatSkipped = gOut.pulldownRepeatSkipped;
 		res.realTimeLmOnlyActive = gOut.realTimeLmOnlyActive;
+		res.noSplitCarrySkips = gOut.noSplitCarrySkips;
+		res.noSplitFineBandUntouched = gOut.noSplitFineBandUntouched;
 		res.fastObjectMaskedCells = gOut.fastObjectMaskedCells;
 		res.scratchShort = gOut.scratchShort;
 		res.lastError = gOut.lastError;

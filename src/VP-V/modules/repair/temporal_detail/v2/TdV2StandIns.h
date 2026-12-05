@@ -8,6 +8,7 @@
 // Header-only, C++14/17, no Windows headers.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -69,6 +70,9 @@ namespace TdV2
 		RealTimeLmOnlyActive,
 		FastObjectMaskActive,
 		AnchorHomographyChainAbsent,
+		NoSplitCarryAndBankSkipped,   // P-TD C8: no upstream split -> carry/anchor/bank writes suppressed
+		NoSplitFineBandUntouched,     // P-TD C8b (owner 12-05 O2): no upstream split -> fine band left untouched
+		GuardTargetUnreachable,       // P-TD C6: add-back of the input fine band cannot reach the 0.98 energy bar (f = 1, counted)
 		Count
 	};
 
@@ -180,7 +184,13 @@ namespace TdV2
 			{ StandInKind::FastObjectMaskActive, "td.mask.fast_object",
 			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" },
 			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_homography_absent",
-			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" }
+			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" },
+			{ StandInKind::NoSplitCarryAndBankSkipped, "td.nosplit.carry_bank_skipped",
+			  "no upstream split: carry and bank not written", "Upstream P10g grain split (clean plane)" },
+			{ StandInKind::NoSplitFineBandUntouched, "td.nosplit.fine_band_untouched",
+			  "no upstream split: fine band untouched", "Upstream P10g grain split (clean plane)" },
+			{ StandInKind::GuardTargetUnreachable, "td.guard.target_unreachable",
+			  "grain guard target unreachable by add-back (full add-back applied)", "Fine-band energy of the input" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))
@@ -298,42 +308,73 @@ namespace TdV2
 		{
 			bool violated = false;
 			double addBackFraction = 0.0; // fraction of (inFine - outFine) to add back in [0, 1]
+			bool unreachable = false;     // P-TD C6: required energy exceeds the input fine energy (f = 1, counted, visible)
+			bool nonFinite = false;       // P-TD C7: f came from the non-finite branch (excluded as a dilation source)
 		};
 
-		static Decision Evaluate(double inFineVar, double outFineVar, StandInRegistry* standIns = nullptr)
+		// P-TD C6 (spec C6; owner 12-05): add-back law in the variance domain. The applied operand is
+		// restored = (1 - f) * outH + f * inH, so Var(restored) = A(f) = (1 - f)^2 Vo + f^2 Vi + 2 f (1 - f) C
+		// with C = cov(inH, outH). Violated iff Veff < kMinVarianceRetention * T. The required energy is
+		// R = Vo + (kMinVarianceRetention * T - Veff) (unsplit: Veff = Vo, T = Vi, so R = 0.9604 * Vi exactly).
+		// Solve A(f) = R: a = Vo + Vi - 2C, b = 2 (C - Vo), c = Vo - R (< 0). A is convex with A(0) = Vo < R, so the
+		// crossing is the larger root. Grain-faithful property: for f in [0, 1], A(f) <= max(Vo, Vi), so add-back never
+		// lifts grain above the input's fine energy. If R > A(1) = Vi the target is unreachable: f = 1 and
+		// Decision::unreachable is set (counted by the caller, never a silent cap). Non-finite input: violated, f = 1.
+		// The larger root is evaluated in the cancellation-free form (algebraically identical to (-b + sqrt(disc)) / (2a)).
+		static Decision EvaluateQuadrature(double inFineVar, double outFineVar, double covInOut, double targetVar,
+			double measuredOutVar, StandInRegistry* standIns = nullptr)
 		{
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::GrainGuardW4c);
 			Decision d;
-			if (!std::isfinite(inFineVar) || !std::isfinite(outFineVar))
+			if (!std::isfinite(inFineVar) || !std::isfinite(outFineVar) || !std::isfinite(covInOut) ||
+			    !std::isfinite(targetVar) || !std::isfinite(measuredOutVar))
 			{
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::NonFiniteClosure, "TdGuardPort non-finite variance");
 				d.violated = true;
 				d.addBackFraction = 1.0;
+				d.nonFinite = true;
 				return d;
 			}
-			if (inFineVar <= kVarianceFloor)
+			if (targetVar <= kVarianceFloor)
 				return d;
-			const double ratio = outFineVar / inFineVar;
-			if (ratio < kMinVarianceRetention)
+			if (!(measuredOutVar < kMinVarianceRetention * targetVar))
+				return d;
+			d.violated = true;
+			const double required = outFineVar + (kMinVarianceRetention * targetVar - measuredOutVar);
+			if (required > inFineVar)
 			{
-				d.violated = true;
-				// Solve linearly in std-dev space: bring sqrt(outFineVar) back up to 0.98 * sqrt(inFineVar).
-				const double targetStd = 0.98 * std::sqrt(inFineVar);
-				const double curStd = outFineVar > 0.0 ? std::sqrt(outFineVar) : 0.0;
-				const double denom = std::sqrt(inFineVar) - curStd;
-				if (denom > kVarianceFloor)
-				{
-					const double frac = (targetStd - curStd) / denom;
-					d.addBackFraction = frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac);
-				}
-				else
-				{
-					d.addBackFraction = 1.0;
-				}
+				d.unreachable = true;
+				d.addBackFraction = 1.0;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::GuardTargetUnreachable, "TdGuardPort required energy exceeds input fine energy");
+				return d;
 			}
+			const double a = outFineVar + inFineVar - 2.0 * covInOut;
+			const double b = 2.0 * (covInOut - outFineVar);
+			const double c = outFineVar - required;
+			double f = 1.0;
+			if (a > kVarianceFloor)
+			{
+				const double s = std::sqrt((std::max)(0.0, b * b - 4.0 * a * c));
+				f = (b >= 0.0) ? ((b + s) > 0.0 ? (-2.0 * c) / (b + s) : 1.0) : (s - b) / (2.0 * a);
+			}
+			else if (std::fabs(b) > kVarianceFloor)
+			{
+				f = -c / b;
+			}
+			d.addBackFraction = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
 			return d;
+		}
+
+		// Legacy two-argument entry (old std-dev law == fully correlated operands, C = sqrt(Vi * Vo)); kept as a wrapper only.
+		// No production call site may use it after P-TD C6 (they call EvaluateQuadrature with the measured covariance).
+		static Decision Evaluate(double inFineVar, double outFineVar, StandInRegistry* standIns = nullptr)
+		{
+			const double outClamped = outFineVar > 0.0 ? outFineVar : 0.0;
+			const double cov = std::sqrt((inFineVar > 0.0 ? inFineVar : 0.0) * outClamped);
+			return EvaluateQuadrature(inFineVar, outFineVar, cov, inFineVar, outFineVar, standIns);
 		}
 	};
 }
