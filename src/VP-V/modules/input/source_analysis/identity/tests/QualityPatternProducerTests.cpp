@@ -1,0 +1,488 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// FP3 T2 (fp3-spec.md scope 3): QualityPattern::QualityPatternProducer, the lane CPU job of P15 (lead 2) and P15c (lead 0) over the shared
+// P16 per-frame summary (CodingEvidence::SummaryRegistry) and the shared U7 judge over the declared P4 pair. Driven here exactly as the
+// lane drives it (Begin + RunChunk on a LaneJobContext whose node carries the declared P4 inputs).
+//
+// RED on 6bd6f7e0e: no producer exists (P15 is "reserved (lane CPU job)") - compile-excluded in the red phase. Fixtures are synthetic and
+// derived, never pasted: a 1-peak-in-N saw-tooth of P16 blockiness (peak 1.0 = no grid stands out, others 2.0), each frame a distinct
+// hash; the P4 records are computed with the real SourceStats law from synthetic half planes and the test first ASSERTS what the shared
+// U7 judge says of them (a cut or nothing), so the producer is checked against the judge, not against a guess. Every method has a
+// negative control.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+#include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/ProductGraph.h>
+#include <VP-V/core/RingContract.h>
+#include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests
+{
+	namespace QualityPatternProducerNs
+	{
+		using QualityPattern::FrameRole;
+		using QualityPattern::QualityPatternProducer;
+		using QualityPattern::Record;
+		using VpUnit::CodingEvidence::SummaryEntry;
+		using VpUnit::CodingEvidence::SummaryRegistry;
+
+		constexpr uint32_t kHalfW = 64, kHalfH = 64;
+
+		// A P4 buffer computed with the real SourceStats law from a half plane: `bright` = the 20000..40000 picture of the U7 event test,
+		// else the 5000..7000 one (LaneProductsTests EventClassification: a histogram jump between them is a cut).
+		std::vector<uint8_t> P4Of(bool bright)
+		{
+			std::vector<uint16_t> half(size_t(kHalfW) * kHalfH);
+			uint32_t x = 11u;
+			for (size_t i = 0; i < half.size(); ++i)
+			{
+				x = x * 1664525u + 1013904223u;
+				half[i] = bright ? uint16_t(20000u + (x >> 8) % 20000u) : uint16_t(5000u + (x >> 8) % 2000u);
+			}
+			std::vector<uint8_t> buf(VpUnit::SourceStats::kRecordBytes, 0);
+			Assert::IsTrue(VpUnit::SourceStats::ComputeRecord(half.data(), kHalfW, kHalfH, buf.data(), buf.size()), L"fixture: P4 record");
+			return buf;
+		}
+
+		VpUnit::SourceStats::Record RecordOf(const std::vector<uint8_t>& buf)
+		{
+			VpUnit::SourceStats::Record r;
+			Assert::IsTrue(VpUnit::SourceStats::ReadRecord(buf.data(), buf.size(), &r));
+			return r;
+		}
+
+		// Distinct non-zero frame hash per seq (an exact copy only where a test makes one).
+		uint32_t HashOf(uint64_t seq) { return uint32_t(seq * 2654435761u) | 1u; }
+
+		// The job rig: one producer, its node (the catalog's P4 pair as declared by FP3), the host's summaries and P4 buffers.
+		struct Rig
+		{
+			const void* host;
+			VpSkeleton::Node node;
+			QualityPatternProducer producer;
+			std::map<uint64_t, std::vector<uint8_t>> p4;
+
+			Rig(const void* h, VpSkeleton::ProductId id)
+				: host(h), producer(h, id)
+			{
+				SummaryRegistry::Instance().ClearHost(host);
+				SummaryRegistry::Instance().SetActive(host, true);
+				node.id = id;
+				node.lead = id == VpSkeleton::kQualityPattern ? 2u : 0u;
+				node.orderedChain = true;
+				auto add = [this](uint8_t lag, uint8_t lead) {
+					VpSkeleton::InputRef in;
+					in.product = VpSkeleton::kP4SourceStats;
+					in.lag = lag;
+					in.lead = lead;
+					node.inputs[node.inputCount++] = in;
+				};
+				add(1, 0);
+				add(0, 0);
+				if (id == VpSkeleton::kQualityPattern)
+				{
+					add(0, 1);
+					add(0, 2);
+				}
+			}
+			~Rig() { SummaryRegistry::Instance().ClearHost(host); }
+
+			void Publish(uint64_t seq, double blockiness, uint32_t hash)
+			{
+				SummaryEntry e;
+				e.seq = seq;
+				e.epoch = 0;
+				e.summary.blockiness = blockiness;
+				e.summary.blockiness8 = blockiness;
+				e.summary.dominantPeriod = 8.0;
+				e.summary.frameHash32 = hash;
+				e.sourceBits = 10;
+				SummaryRegistry::Instance().Publish(host, e);
+			}
+
+			// One saw-tooth frame: 1 peak in `period` frames, phase 0 at `origin`.
+			void PublishSaw(uint64_t seq, uint64_t origin, uint64_t period)
+			{
+				Publish(seq, (seq - origin) % period == 0 ? 1.0 : 2.0, HashOf(seq));
+			}
+
+			const uint8_t* P4At(uint64_t seq) const
+			{
+				const auto it = p4.find(seq);
+				return it == p4.end() ? nullptr : it->second.data();
+			}
+
+			// One lane job of frame `seq`: Begin, then ONE RunChunk. The record is copied out only when the job is Done.
+			VpSkeleton::ChunkResult Run(uint64_t seq, bool chainReduced, Record& out)
+			{
+				std::vector<uint8_t> buf(sizeof(Record), 0xCD);
+				VpSkeleton::LaneJobContext job;
+				job.node = &node;
+				job.seq = seq;
+				job.out = buf.data();
+				job.outBytes = buf.size();
+				job.chainReduced = chainReduced;
+				// Positional like the node: lag 1 = seq - 1, lag 0 = seq, lead k = seq + k.
+				job.inputData[0] = seq > 0 ? P4At(seq - 1) : nullptr;
+				job.inputData[1] = P4At(seq);
+				if (node.inputCount > 2)
+				{
+					job.inputData[2] = P4At(seq + 1);
+					job.inputData[3] = P4At(seq + 2);
+				}
+				Assert::IsTrue(producer.Begin(job), L"Begin");
+				const VpSkeleton::ChunkResult r = producer.RunChunk(job, 1000u);
+				if (r == VpSkeleton::ChunkResult::Done)
+					std::memcpy(&out, buf.data(), sizeof(Record));
+				return r;
+			}
+
+			// Steady scene P4 for frames [from, to].
+			void SceneP4(uint64_t from, uint64_t to, bool bright)
+			{
+				const std::vector<uint8_t> b = P4Of(bright);
+				for (uint64_t s = from; s <= to; ++s)
+					p4[s] = b;
+			}
+		};
+
+		bool HasRole(const Record& r) { return (r.validityBits & QualityPattern::kValidRole) != 0; }
+
+		// Runs P15 jobs first..first+jobs-1 over a saw-tooth of `period`, all evidence present; returns the records by seq.
+		std::map<uint64_t, Record> RunSaw(Rig& rig, uint64_t first, size_t jobs, uint64_t period)
+		{
+			const uint64_t lead = rig.node.lead;
+			for (uint64_t s = first; s < first + jobs + lead; ++s)
+				rig.PublishSaw(s, first, period);
+			rig.SceneP4(first - 1, first + jobs + lead, true);
+			std::map<uint64_t, Record> out;
+			for (uint64_t s = first; s < first + jobs; ++s)
+			{
+				Record r;
+				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done, L"all evidence present: one chunk");
+				Assert::AreEqual(s, r.seq, L"the job writes its own frame's record");
+				out[s] = r;
+			}
+			return out;
+		}
+	}
+
+	using namespace QualityPatternProducerNs;
+
+	TEST_CLASS(QualityPatternProducerTests)
+	{
+	public:
+		TEST_METHOD(FixturesAreWhatTheSharedU7JudgeSays)
+		{
+			const VpUnit::SourceStats::Record a = RecordOf(P4Of(true)), n = RecordOf(P4Of(false));
+			const VpUnit::CutFadeJudge::EventSignals same = VpUnit::CutFadeJudge::ClassifyEvents(a, a, false, false);
+			Assert::IsTrue(!same.cut && !same.fade && !same.flash, L"a steady scene: nothing");
+			const VpUnit::CutFadeJudge::EventSignals jump = VpUnit::CutFadeJudge::ClassifyEvents(a, n, false, false);
+			Assert::IsTrue(jump.cut && !jump.fade && !jump.flash, L"the histogram jump: a cut");
+			const VpUnit::CutFadeJudge::EventSignals after = VpUnit::CutFadeJudge::ClassifyEvents(n, n, false, false);
+			Assert::IsTrue(!after.cut && !after.fade && !after.flash, L"the new scene: nothing");
+		}
+
+		// The evidence reduction documented in QualityPatternProducer.h, checked on its seam.
+		TEST_METHOD(EvidenceFromTheSummaryFollowsTheDocumentedReduction)
+		{
+			VpUnit::CodingEvidence::GpuFrameSummary s;
+			s.blockiness = 2.0;
+			s.dominantPeriod = 8.0;
+			s.frameHash32 = 0x1234u;
+			const QualityPattern::FrameRoleEvidence e = QualityPatternProducer::BuildEvidence(7, s, 10, 0x1234u, 0x9999u);
+			Assert::AreEqual(uint64_t(7), e.seq);
+			Assert::AreEqual(0.5, e.qualityScore, 1e-12, L"1 / blockiness");
+			Assert::AreEqual(1.0, e.stepMean, 1e-12, L"blockiness - 1");
+			Assert::AreEqual(uint16_t(8), e.periodX);
+			Assert::AreEqual(uint16_t(8), e.periodY);
+			Assert::AreEqual(1.0, e.exactCopyFracPrev1, L"same hash as N-1: a whole-frame copy");
+			Assert::AreEqual(0.0, e.exactCopyFracPrev2);
+			// Negative controls: no grid (blockiness 1) is the clean score with no step; an unknown hash (0) is never a copy.
+			s.blockiness = 1.0;
+			s.frameHash32 = 0u;
+			const QualityPattern::FrameRoleEvidence c = QualityPatternProducer::BuildEvidence(8, s, 10, 0u, 0u);
+			Assert::AreEqual(1.0, c.qualityScore);
+			Assert::AreEqual(0.0, c.stepMean);
+			Assert::AreEqual(0.0, c.exactCopyFracPrev1);
+		}
+
+		// P15 at lead 2 marks exactly the peaks of a 1-in-N saw-tooth for N in {3, 4, 8} (8 fills the detector's 9-frame window with
+		// one peak per window). Non-peaks carry a role but are never Peak. Records are lead 2, P15 (not causal), not provisional.
+		TEST_METHOD(P15MarksTheSawToothPeaksAtLeadTwo)
+		{
+			for (uint64_t period : { 3u, 4u, 8u })
+			{
+				static const int hostTag = 0;
+				Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+				const uint64_t first = 10;
+				const size_t jobs = size_t(3 * period + 1);
+				const std::map<uint64_t, Record> recs = RunSaw(rig, first, jobs, period);
+				size_t peaks = 0;
+				for (const auto& kv : recs)
+				{
+					const Record& r = kv.second;
+					Assert::AreEqual(QualityPattern::kUnitVersion, r.unit);
+					Assert::AreEqual(uint8_t(2), r.leadUsed);
+					Assert::AreEqual(uint8_t(0), r.causal);
+					Assert::IsTrue((r.validityBits & QualityPattern::kProvisional) == 0, L"a full lead-2 record");
+					Assert::IsTrue(HasRole(r));
+					const bool isPeakPhase = (kv.first - first) % period == 0;
+					Assert::AreEqual(isPeakPhase, r.role == uint8_t(FrameRole::Peak), (L"peak exactly on the peaks, N = " + std::to_wstring(period)).c_str());
+					peaks += isPeakPhase ? 1u : 0u;
+				}
+				Assert::AreEqual(size_t(4), peaks, L"3 N + 1 jobs hold 4 peaks");
+				Assert::AreEqual(uint64_t(jobs), rig.producer.Counters().jobs.load());
+				Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts.load());
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load());
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing.load(), L"the P4 pair was there for every frame");
+				Assert::AreEqual(std::string(), rig.producer.StatusLine(), L"nothing degraded: no status line");
+			}
+		}
+
+		// Negative control of the saw-tooth: a flat rhythm (every frame the same blockiness) has no peak; the detector abstains visibly.
+		TEST_METHOD(AFlatRhythmAbstainsWithLowRhythmContrast)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			const std::map<uint64_t, Record> recs = RunSaw(rig, 10, 8, 1);   // period 1: every frame a "peak" = every frame the same
+			for (const auto& kv : recs)
+			{
+				Assert::IsTrue(kv.second.role != uint8_t(FrameRole::Peak));
+				Assert::IsFalse(HasRole(kv.second), L"an abstain record carries no role");
+			}
+			// Each of the 8 jobs classifies its own frame (the chain start's frame at the third push): 8 low-contrast abstains.
+			Assert::AreEqual(uint64_t(8), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::LowRhythmContrast),
+				L"every classified frame of the flat run abstains");
+		}
+
+		// P15c (lead 0): causal, provisional records; a peak is marked once the window has seen a full period, never off phase.
+		TEST_METHOD(P15cIsCausalProvisionalAndMarksPeaksOnPhase)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPatternCausal);
+			const uint64_t first = 10, period = 4;
+			const std::map<uint64_t, Record> recs = RunSaw(rig, first, size_t(3 * period + 1), period);
+			size_t peaks = 0;
+			for (const auto& kv : recs)
+			{
+				const Record& r = kv.second;
+				Assert::AreEqual(uint8_t(0), r.leadUsed);
+				Assert::AreEqual(uint8_t(1), r.causal);
+				Assert::IsTrue((r.validityBits & QualityPattern::kProvisional) != 0, L"the causal form is provisional");
+				const bool isPeakPhase = (kv.first - first) % period == 0;
+				if (!isPeakPhase)
+					Assert::IsTrue(r.role != uint8_t(FrameRole::Peak), L"never a peak off phase");
+				else if (kv.first >= first + period)
+				{
+					Assert::AreEqual(uint8_t(FrameRole::Peak), r.role, L"a peak after the first full period");
+					++peaks;
+				}
+			}
+			Assert::AreEqual(size_t(3), peaks);
+			// The chain start frame is the resync's visible abstain (no role from one frame).
+			Assert::IsFalse(HasRole(recs.at(first)));
+			Assert::AreEqual(uint64_t(1), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
+		}
+
+		// A frame whose P16 hash equals frame N-1's is an ExactCopy record (kCopyOfPrev1); the next unique frame is not.
+		TEST_METHOD(AnExactCopyHashIsAnExactCopyRecord)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			const uint64_t first = 10, period = 4, copy = 15;
+			for (uint64_t s = first; s < first + 12; ++s)
+				rig.PublishSaw(s, first, period);
+			rig.Publish(copy, 2.0, HashOf(copy - 1));   // frame 15 repeats frame 14 (3:2 style repeat)
+			rig.SceneP4(first - 1, first + 12, true);
+			std::map<uint64_t, Record> recs;
+			for (uint64_t s = first; s < first + 10; ++s)
+				Assert::IsTrue(rig.Run(s, s == first, recs[s]) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint8_t(FrameRole::ExactCopy), recs[copy].role);
+			Assert::IsTrue((recs[copy].exactCopyFlags & QualityPattern::kCopyOfPrev1) != 0);
+			// Negative controls: the frame it copies and the next unique frame are not copies.
+			Assert::IsTrue(recs[copy - 1].role != uint8_t(FrameRole::ExactCopy));
+			Assert::IsTrue(recs[copy + 1].role != uint8_t(FrameRole::ExactCopy) && recs[copy + 1].exactCopyFlags == 0);
+		}
+
+		// A cut judged by the shared U7 judge on the declared P4 pair resets the detector window (CutReset) and the frames before it are
+		// flushed provisional (no peak is bridged across the cut). Negative control: the same frames without the cut.
+		TEST_METHOD(ACutFromTheU7JudgeResetsTheWindow)
+		{
+			const uint64_t first = 10, period = 4, cut = 17;
+			std::map<uint64_t, Record> withCut, without;
+			for (int pass = 0; pass < 2; ++pass)
+			{
+				static const int hostTag = 0;
+				Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+				for (uint64_t s = first; s < first + 14; ++s)
+					rig.PublishSaw(s, first, period);
+				rig.SceneP4(first - 1, first + 14, true);
+				if (pass == 0)
+					rig.SceneP4(cut, first + 14, false);   // the scene changes at frame 17
+				std::map<uint64_t, Record>& recs = pass == 0 ? withCut : without;
+				for (uint64_t s = first; s < first + 12; ++s)
+					Assert::IsTrue(rig.Run(s, s == first, recs[s]) == VpSkeleton::ChunkResult::Done);
+				Assert::AreEqual(uint64_t(pass == 0 ? 1u : 0u), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::CutReset));
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing.load());
+			}
+			for (uint64_t s : { cut - 2, cut - 1 })
+			{
+				Assert::IsTrue((withCut[s].validityBits & QualityPattern::kProvisional) != 0, L"flushed before the cut: provisional");
+				Assert::IsTrue(withCut[s].leadUsed < 2u, L"with the lead it really had");
+				Assert::IsTrue((without[s].validityBits & QualityPattern::kProvisional) == 0, L"negative control: no cut, a full record");
+			}
+		}
+
+		// A chain start (chainReduced) or a gap in the job seqs is a resync: the detector cold-starts (ResyncReset), counted.
+		TEST_METHOD(ChainStartsAndGapsAreDetectorResyncs)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			const uint64_t first = 10;
+			for (uint64_t s = first; s < first + 40; ++s)
+				rig.PublishSaw(s, first, 4);
+			rig.SceneP4(first - 1, first + 40, true);
+			Record r;
+			for (uint64_t s = first; s < first + 6; ++s)
+				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
+			// Negative control: a continuous run is one chain start.
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts.load());
+			Assert::AreEqual(uint64_t(1), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
+			// The lane says the predecessor is missing (chainReduced) at frame 16.
+			Assert::IsTrue(rig.Run(first + 6, true, r) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts.load());
+			Assert::AreEqual(uint64_t(2), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
+			for (uint64_t s = first + 7; s < first + 10; ++s)
+				Assert::IsTrue(rig.Run(s, false, r) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts.load(), L"continuous again");
+			// A gap (frames 20 .. 24 never ran) without the flag is a resync too.
+			Assert::IsTrue(rig.Run(first + 15, false, r) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(3), rig.producer.Counters().chainStarts.load());
+			Assert::AreEqual(uint64_t(3), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
+		}
+
+		// A summary that has not arrived: the job waits (More, nothing touched) until the registry is a readback ring depth past the frame
+		// (derived bound: SummaryRegistry::CapacityPerHost() = RingWindowFrames(2, kAheadCeiling), the readback's slots); then the frame is
+		// LATE: an Unknown record without kValidRole, counted and shown "frame pattern: coding evidence late 1". One frame short of the
+		// bound it still waits (the edge of the bound is the negative control).
+		TEST_METHOD(ALateSummaryWaitsToTheDerivedBoundThenWritesUnknownVisibly)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			const uint64_t first = 10, late = 16;
+			const uint64_t cap = SummaryRegistry::CapacityPerHost();
+			Assert::AreEqual(uint64_t(VpSkeleton::RingWindowFrames(2u, VpSkeleton::kAheadCeiling)), cap);
+			for (uint64_t s = first; s <= first + 4; ++s)
+				rig.PublishSaw(s, first, 4);   // 10 .. 14 present; 15 and 16 not yet
+			rig.Publish(15, 2.0, HashOf(15));
+			rig.SceneP4(first - 1, late + cap + 4, true);
+			Record r;
+			for (uint64_t s = first; s < late - 2; ++s)
+				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
+			// Job 14 needs frame 16 (lead 2): absent, newest 15 < 16 + cap: wait.
+			const uint64_t jobsBefore = rig.producer.Counters().jobs.load();
+			Assert::IsTrue(rig.Run(late - 2, false, r) == VpSkeleton::ChunkResult::More);
+			// Frames arrive up to one short of the bound: still waiting.
+			for (uint64_t s = late + 1; s < late + cap; ++s)
+				rig.PublishSaw(s, first, 4);
+			Assert::IsTrue(rig.Run(late - 2, false, r) == VpSkeleton::ChunkResult::More, L"newest = 16 + cap - 1: not late yet");
+			Assert::AreEqual(jobsBefore, rig.producer.Counters().jobs.load(), L"a wait completes nothing");
+			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load());
+			// The frame at the bound arrives: 16 is late.
+			rig.PublishSaw(late + cap, first, 4);
+			Assert::IsTrue(rig.Run(late - 2, false, r) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load());
+			Assert::IsTrue(rig.producer.StatusLine().find("frame pattern: coding evidence late 1") != std::string::npos);
+			Record r15, r16;
+			Assert::IsTrue(rig.Run(late - 1, false, r15) == VpSkeleton::ChunkResult::Done);
+			Assert::IsTrue(rig.Run(late, false, r16) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(late, r16.seq);
+			Assert::AreEqual(uint8_t(FrameRole::Unknown), r16.role);
+			Assert::IsFalse(HasRole(r16), L"no kValidRole: the late frame has no inferred role");
+		}
+
+		// The readback's visible missing mark is late at once (no wait).
+		TEST_METHOD(AMissingMarkIsLateAtOnce)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			const uint64_t first = 10;
+			for (uint64_t s = first; s <= first + 3; ++s)
+				rig.PublishSaw(s, first, 4);
+			SummaryRegistry::Instance().MarkMissing(&hostTag, first + 4, 0, 10);
+			rig.SceneP4(first - 1, first + 6, true);
+			Record r;
+			Assert::IsTrue(rig.Run(first, true, r) == VpSkeleton::ChunkResult::Done);
+			Assert::IsTrue(rig.Run(first + 1, false, r) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load(), L"negative control: all present so far");
+			Assert::IsTrue(rig.Run(first + 2, false, r) == VpSkeleton::ChunkResult::Done, L"frame 14 is marked missing: no wait");
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load());
+		}
+
+		// Deterministic regardless of chunking: the same frames give byte-identical records whether every job found its evidence at once
+		// or waited (More) for its newest summary first. Negative control: only the waiting run counted waits.
+		TEST_METHOD(ChunkedAndSingleChunkRecordsAreByteIdentical)
+		{
+			static const int hostA = 0, hostB = 0;
+			const uint64_t first = 10, period = 4;
+			const size_t jobs = 14;
+			Rig a(&hostA, VpSkeleton::kQualityPattern);
+			const std::map<uint64_t, Record> single = RunSaw(a, first, jobs, period);
+			Rig b(&hostB, VpSkeleton::kQualityPattern);
+			b.SceneP4(first - 1, first + jobs + 2, true);
+			b.PublishSaw(first, first, period);
+			b.PublishSaw(first + 1, first, period);
+			for (uint64_t s = first; s < first + jobs; ++s)
+			{
+				Record r;
+				Assert::IsTrue(b.Run(s, s == first, r) == VpSkeleton::ChunkResult::More, L"the newest summary (N + 2) is not there yet");
+				b.PublishSaw(s + 2, first, period);
+				Assert::IsTrue(b.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
+				Assert::AreEqual(0, std::memcmp(&single.at(s), &r, sizeof(Record)), L"the same 64 bytes whatever the chunking");
+			}
+			Assert::AreEqual(uint64_t(0), a.producer.Counters().waitedChunks.load());
+			Assert::AreEqual(uint64_t(jobs), b.producer.Counters().waitedChunks.load());
+		}
+
+		// Without a running P16 summary source the job is refused visibly (never waits forever).
+		TEST_METHOD(BeginIsRefusedVisiblyWithoutASummarySource)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			std::vector<uint8_t> buf(sizeof(Record), 0);
+			VpSkeleton::LaneJobContext job;
+			job.node = &rig.node;
+			job.seq = 10;
+			job.out = buf.data();
+			job.outBytes = buf.size();
+			// Negative control first: the rig's host is active.
+			Assert::IsTrue(rig.producer.Begin(job));
+			SummaryRegistry::Instance().SetActive(&hostTag, false);
+			Assert::IsFalse(rig.producer.Begin(job));
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().noSummarySource.load());
+			Assert::IsTrue(rig.producer.StatusLine().find("frame pattern: no coding evidence source 1") != std::string::npos);
+			// A node of another product is refused too.
+			VpSkeleton::Node other = rig.node;
+			other.id = VpSkeleton::kQualityPatternCausal;
+			job.node = &other;
+			SummaryRegistry::Instance().SetActive(&hostTag, true);
+			Assert::IsFalse(rig.producer.Begin(job));
+		}
+	};
+}
