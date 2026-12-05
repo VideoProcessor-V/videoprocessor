@@ -839,11 +839,12 @@ namespace Tests
 		// active picture's p95 at or above the diffuse-white cut HdrInference::SdrDiffuseWhiteCutCode (read from production, no
 		// literal cut here). Checks:
 		// (a) the cut lies strictly between the PQ BT.2408 diffuse white (203 nits: 64 + 876 x PqOetf(203) ~ 572.6, derived here
-		//     from the PQ formula) and the lowest SDR p95 blue measured over the SDR scenes (code 587, kLowestMeasuredSdrP95);
+		//     from the PQ formula) and the lowest SDR p95 measured over the SDR scenes (code 587, kLowestMeasuredSdrP95: option-A brief data);
 		// (b) a flat frame whose p95 is the first code at or above the cut, with 1% highlights at SDR white 940 (5x the 0.2%
 		//     highFraction, p99.9 = 940), IS SDR evidence; (c) the same frame one code lower, with the SAME highlight positions, is
-		//     NOT, and the disarm is visible: HdrVetoFrameStats::diffuseBlocked is set and the FallbackCatalog entry "input.hdr_veto_diffuse" is
-		//     engaged, naming "diffuse white p95" and the cut; (d) negative control: SDR in a BT.2020 container (the 20 SDR scenes
+		//     NOT, and the disarm is visible: HdrVetoFrameStats::diffuseBlocked is set and the FallbackCatalog entry
+		//     "input.hdr_veto_diffuse" is engaged, naming the frame's diffuse white p95 and the cut it needed (diffuseNeeded, the cut
+		//     rounded up), both as the host passes them; (d) negative control: SDR in a BT.2020 container (the 20 SDR scenes
 		//     of TenThousandNitGradeWithSpecularsNeverArmsTheVeto) still vetoes. The p95 of a flat body with 1% highlights is the
 		//     body code (the highlights sit above the 95th percentile).
 		// Old behaviour that fails it: no diffuse-white condition (no cut, no entry); the "below" frame is evidence.
@@ -875,16 +876,18 @@ namespace Tests
 			Assert::IsTrue(below.diffuseBlocked, L"the disarm is visible on the observation (diffuseBlocked)");
 			Assert::AreEqual(atOrAbove - 1, static_cast<int>(below.diffuseWhite), L"diffuseWhite is the frame's p95 code");
 			Assert::AreEqual(atOrAbove, static_cast<int>(below.diffuseNeeded), L"diffuseNeeded is the cut rounded up");
-			const FallbackCatalog::Decision shown = FallbackCatalog::HdrVetoDiffuse(below.diffuseBlocked, atOrAbove - 1.0, cut);
+			// The host passes the frame's own diffuseWhite (p95 code) and diffuseNeeded (the cut rounded up), as here.
+			const FallbackCatalog::Decision shown = FallbackCatalog::HdrVetoDiffuse(below.diffuseBlocked, below.diffuseWhite, below.diffuseNeeded);
 			const std::string detail = "entry '" + shown.id + "': " + shown.reason;
 			Logger::WriteMessage((detail + "\n").c_str());
 			Assert::AreEqual(std::string("input.hdr_veto_diffuse"), shown.id, L"the entry id");
 			Assert::IsTrue(shown.engaged, std::wstring(detail.begin(), detail.end()).c_str());
-			Assert::IsTrue(shown.reason.find("diffuse white p95") != std::string::npos, L"the entry names the diffuse white p95");
-			char cutText[32];
-			snprintf(cutText, sizeof(cutText), "%.0f", cut);
-			Assert::IsTrue(shown.reason.find(cutText) != std::string::npos, L"the entry names the cut");
-			Assert::IsFalse(FallbackCatalog::HdrVetoDiffuse(above.diffuseBlocked, static_cast<double>(atOrAbove), cut).engaged, L"control: no entry above the cut");
+			const std::string p95Text = "diffuse white p95 " + std::to_string(below.diffuseWhite);
+			const std::string cutText = "below the SDR cut " + std::to_string(below.diffuseNeeded);
+			Assert::IsTrue(shown.reason.find(p95Text) != std::string::npos, L"the entry names the frame's diffuse white p95");
+			Assert::IsTrue(shown.reason.find(cutText) != std::string::npos, L"the entry names the cut the frame needed");
+			const FallbackCatalog::Decision released = FallbackCatalog::HdrVetoDiffuse(above.diffuseBlocked, above.diffuseWhite, above.diffuseNeeded);
+			Assert::IsFalse(released.engaged, L"control: no entry above the cut");
 			// (d) SDR in BT.2020 still vetoes.
 			uint64_t now = 0;
 			HdrInferenceTracker tracker = InferredTracker(Hdr10FlagDroppedSignal(), now);
