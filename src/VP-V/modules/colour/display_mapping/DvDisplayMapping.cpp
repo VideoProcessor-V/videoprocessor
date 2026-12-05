@@ -7,6 +7,7 @@
 #endif
 #include <pch.h>
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+#include <VP-V/modules/input/signal/DvFallbacks.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1258,16 +1259,20 @@ void DvHostStage::OnDvResyncRelatch(pl_renderer processingRenderer, pl_color_map
 	m_toneSwitch.Reset(colorMapParams);
 }
 
-void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm)
+void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm, bool container12Bit)
 {
+	// A black tunnel picture (lost DM or header) lists "Dolby Vision metadata" and shows no held or static DM.
+	const VpDvResync::DvBlackFacts black{ tunnelActive, dm != nullptr, dm && dm->valid, dm && dm->requiresBlackFrame, container12Bit };
+	const char* blackReason = VpDvResync::DvMetadataBlackReason(black);   // a literal: no allocation unless engaged
+	if (blackReason) m_engage(VpDvResync::DvMetadataBlackId(), blackReason);
+	else m_release(VpDvResync::DvMetadataBlackId());
 	std::string dvMetadataReason;
-	if (tunnelActive && dm && DvMetadataHold::FallbackReason(*dm, dvMetadataReason))
+	if (!blackReason && tunnelActive && dm && DvMetadataHold::FallbackReason(*dm, dvMetadataReason))
 		m_engage("DV metadata", dvMetadataReason);
 	else
 		m_release("DV metadata");
 	if (!tunnelActive)
 	{
-		m_release("Dolby Vision metadata");
 		m_release("Dolby Vision source range");
 		m_release("Dolby Vision scene metadata");
 		m_release("Dolby Vision trims");
