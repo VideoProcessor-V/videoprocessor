@@ -91,6 +91,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			vpv.sourceAnalysis.sourceMonitorDvLogged = true;
 		}
 	}
+	// U7 demand-driven (owner 2026-12-05 10:18): the monitor is fed on the VP-V pathway, so its latch reads U7 (store raised by demand).
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, vpv.sourceAnalysis.sourceMonitorSequence != 0);
 	vpv.sourceAnalysis.abrNotice.PollSync(vpv.sourceAnalysis.sourceMonitor, [this](const FallbackCatalog::Decision& d) { SyncFallback(d); });   // FP2
 	double wanted = 1.0, wantedX = 1.0;
 	vpv.sourceAnalysis.sourceMonitor.SetSelection(vpvSettings.sourceResolution);
@@ -99,6 +101,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	vpv.sourceAnalysis.sourceMonitor.SetCodingFixes(vpvSettings.sourceCodingFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetLatchFixes(vpvSettings.sourceResolutionLatchFixes);
 	vpv.sourceAnalysis.sourceMonitor.SetCutFixes(vpvSettings.sourceResolutionCutFixes);
+	vpv.sourceAnalysis.sourceMonitor.SetKernelMatch(vpvSettings.rebaseKernelMatch);
 	vpv.sourceAnalysis.sourceMonitor.SetEngageTiming(
 		vpvSettings.sourceResolutionEngageMaxWait,
 		vpvSettings.sourceResolutionCrossfade,
@@ -487,6 +490,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 void VpvHostAccess::ImplState::ResetEntrancePlan()
 {
 	sourceAutoActive.store(false, std::memory_order_release);
+	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, false);   // Original pathway: the U7 raise is withdrawn
 	if (sourceRebase.Kernel() != -1)
 		sourceRebase.SetKernel(-1);
 	if (vpv.sourceAnalysis.sourceMonitorSequence != 0)

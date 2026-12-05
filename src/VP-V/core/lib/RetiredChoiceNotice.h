@@ -5,6 +5,7 @@
 #include "RetiredSettings.h"
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -29,6 +30,7 @@ namespace RetiredChoice
 		static const Migration table[] = {
 			{ "interpolation_grain", "blend", "preserve" },
 			{ "dither_vectors", "own", "auto" },
+			{ "ambient_adapt", "on", "off" },   // retired 2026-11-12: a saved "on" does nothing now (one notice)
 		};
 		count = sizeof(table) / sizeof(table[0]);
 		return table;
@@ -59,6 +61,7 @@ namespace RetiredChoice
 			std::vector<std::vector<std::string>> sections;  // the profile sections that held the old value, per key
 			std::vector<const Migration*> migrations;
 			std::atomic<size_t> count{ 0 };
+			std::atomic<uint64_t> generation{ 0 };         // bumped only when SessionText() would change
 		};
 
 		inline Session& State()
@@ -81,13 +84,18 @@ namespace RetiredChoice
 			{
 				bool known = false;
 				for (const std::string& name : s.sections[i]) known = known || name == section;
-				if (!known) s.sections[i].push_back(section);
+				if (!known)
+				{
+					s.sections[i].push_back(section);
+					s.generation.fetch_add(1, std::memory_order_release);   // a new section: the text changed
+				}
 				return false;
 			}
 		s.keys.push_back(key);
 		s.sections.push_back({ section });
 		s.migrations.push_back(migration);
 		s.count.store(s.keys.size(), std::memory_order_release);
+		s.generation.fetch_add(1, std::memory_order_release);   // a new key: the text changed
 		return true;
 	}
 
@@ -109,6 +117,13 @@ namespace RetiredChoice
 		return out;
 	}
 
+	// Changes exactly when SessionText() would return different text (a new key or a new section of a known key); lets the
+	// per-frame sync skip building the string. Starts at 0.
+	inline uint64_t SessionGeneration()
+	{
+		return detail::State().generation.load(std::memory_order_acquire);
+	}
+
 	// Number of keys reported this session (the number of notices raised).
 	inline size_t SessionCount()
 	{
@@ -120,9 +135,11 @@ namespace RetiredChoice
 	{
 		detail::Session& s = detail::State();
 		std::lock_guard<std::mutex> guard(s.lock);
+		const bool hadReports = !s.keys.empty();
 		s.keys.clear();
 		s.sections.clear();
 		s.migrations.clear();
 		s.count.store(0, std::memory_order_release);
+		if (hadReports) s.generation.fetch_add(1, std::memory_order_release);
 	}
 }

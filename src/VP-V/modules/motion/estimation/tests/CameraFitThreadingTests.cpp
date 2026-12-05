@@ -23,7 +23,7 @@ namespace VideoProcessorTest
 	public:
 		TEST_METHOD(TenThousandResetRequestsDuringFitsAreSafeAndResetsAreCoalesced)
 		{
-			CameraLinkTest::Rig rig(2);
+			CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::CameraRecordPool pool(rig.Ring());
 			CameraLink::FitCounters counters;
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -61,7 +61,7 @@ namespace VideoProcessorTest
 			uint64_t hashes[2] = { 0, 0 };
 			for (int run = 0; run < 2; ++run)
 			{
-				CameraLinkTest::Rig rig(2);
+				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 				CameraLink::CameraRecordPool pool(rig.Ring());
 				CameraLink::FitCounters counters;
 				CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -136,7 +136,7 @@ namespace VideoProcessorTest
 		// stop state) and Submit is accepted and fitted again. A never-started worker (deterministic mode) still queues: QueuedHistory.
 		TEST_METHOD(SubmitBeforeStopIsFittedAndStartAfterStopAcceptsAgain)
 		{
-			CameraLinkTest::Rig rig(2);
+			CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::CameraRecordPool pool(rig.Ring());
 			CameraLink::FitCounters counters;
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -248,7 +248,7 @@ namespace VideoProcessorTest
 				, lane(&ind, [this]() { return clock.fetch_add(3) + 3; })
 				, reg(VpSkeleton::SkeletonProducts())
 				, consumers(CameraLinkTest::Consumers({ CameraLink::CameraConsumer::Diagnostics }))
-				, gs(CameraLinkTest::Settings(2))
+				, gs(CameraLinkTest::Settings(2, CameraLinkTest::SynthDims()))   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			{
 				card.vramBudgetBytes = 1ull << 33;
 				card.systemRamFreeBytes = 1ull << 33;

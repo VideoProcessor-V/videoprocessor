@@ -35,6 +35,16 @@ namespace VectorDemandTest
 				in.wants[static_cast<int>(c)] = true;
 			return in;
 		}
+		// CFA-2 (owner OD:1176 / OD:814 / OD:634): a reuse-only want is served only while the producer runs for a starter (output dither,
+		// residual stabilise, camera fit) or for the de-judder / hiccup synthesis demand (Input::synthesisRunsProducer, set by the host).
+		// The tests below that pin ANOTHER rule (smooth motion, low latency, no pairs, wording) with reuse-only wants run with that demand
+		// held, so the rule under test decides exactly as before; the idle case is pinned here and in VectorDemandStartersTests.
+		Input MakeRunning(std::initializer_list<Consumer> wants)
+		{
+			Input in = Make(wants);
+			in.synthesisRunsProducer = true;
+			return in;
+		}
 		bool Same(const Decision& a, const Decision& b)
 		{
 			// Batch B: the no-pairs fields are compared too (a disabled decision carries none of them).
@@ -56,18 +66,28 @@ namespace VectorDemandTest
 	TEST_CLASS(VectorDemandTests)
 	{
 	public:
-		TEST_METHOD(EachNonSynthesisConsumerAloneIsServedForward)
+		// CFA-2 (OD:1176; was EachNonSynthesisConsumerAloneIsServedForward, which pinned batch B's "every want starts the engine"):
+		// a starter alone is served and runs the producer; a reuse-only consumer alone is unserved (ReuseOnly, no producer) and is
+		// served exactly as before while the producer runs for the synthesis demand.
+		TEST_METHOD(EachNonSynthesisConsumerIsServedForwardWhileTheProducerRuns)
 		{
 			for (Consumer c : kNonSynthesis)
 			{
-				const Decision d = DecideForHost(Make({ c }));
+				if (!Starts(c))
+				{
+					const Decision idle = DecideForHost(Make({ c }));
+					Assert::IsTrue(idle.mode == Mode::Off && idle.reason == Reason::ReuseOnly, L"reuse only alone: idle");
+					Assert::AreEqual(Bit(c), idle.unserved, L"reuse only alone: unserved");
+					Assert::IsFalse(idle.producer || idle.estimate, L"reuse only alone: nothing starts");
+				}
+				const Decision d = DecideForHost(Starts(c) ? Make({ c }) : MakeRunning({ c }));
 				Assert::IsTrue(d.mode == Mode::Forward, L"forward");
 				Assert::IsTrue(d.Serves(c), L"served");
 				Assert::AreEqual(0u, d.unserved);
-				// Batch B: the ON engine runs the producer for any served want (no starter); with pairs expected the render-time matcher
-				// estimate does not run (it is the fallback without pairs; the camera fit is not in this list).
+				// With pairs expected the render-time matcher estimate does not run (it is the fallback without pairs; the camera fit is
+				// not in this list).
 				Assert::IsFalse(d.estimate, L"pairs expected: no render-time estimate");
-				Assert::IsTrue(d.producer, L"the ON engine runs the producer for any served want");
+				Assert::IsTrue(d.producer, L"the producer runs for a starter or for the synthesis demand");
 				Assert::IsFalse(d.matcherFallback, L"pairs expected: no matcher fallback");
 				Assert::IsTrue(d.reason == Reason::Forward, L"reason");
 			}
@@ -75,13 +95,14 @@ namespace VectorDemandTest
 
 		TEST_METHOD(StatisticsOnlyForwardHasNoEstimateAndFieldConsumerAddsOne)
 		{
-			const Decision stats = DecideForHost(Make({ Consumer::SourceMonitorPan, Consumer::MotionIntent }));
+			// CFA-2: the statistics / grain map consumers are reuse-only, so the producer runs here for the synthesis demand.
+			const Decision stats = DecideForHost(MakeRunning({ Consumer::SourceMonitorPan, Consumer::MotionIntent }));
 			Assert::IsTrue(stats.mode == Mode::Forward, L"forward");
 			Assert::IsFalse(stats.estimate, L"no render-time estimate");
-			Assert::IsTrue(stats.producer, L"batch B: the producer runs for the served statistics consumers");
-			const Decision both = DecideForHost(Make({ Consumer::SourceMonitorPan, Consumer::GrainMap }));
+			Assert::IsTrue(stats.producer, L"the producer runs for the served statistics consumers");
+			const Decision both = DecideForHost(MakeRunning({ Consumer::SourceMonitorPan, Consumer::GrainMap }));
 			Assert::IsFalse(both.estimate, L"pairs expected: a field consumer brings no render-time estimate");
-			Assert::IsTrue(both.producer, L"batch B: the producer runs");
+			Assert::IsTrue(both.producer, L"the producer runs");
 			const Decision camera = DecideForHost(Make({ Consumer::SourceMonitorPan, Consumer::CameraFit }));
 			Assert::IsTrue(camera.estimate && camera.producer, L"the camera fit (its own matcher field) brings the estimate and the producer");
 		}
@@ -92,7 +113,7 @@ namespace VectorDemandTest
 		{
 			for (Consumer c : { Consumer::SourceMonitorPan, Consumer::MotionIntent })
 			{
-				Input in = Make({ c });
+				Input in = MakeRunning({ c });   // CFA-2: the producer would run (synthesis demand); competitive still decides
 				in.lowLatency = true;
 				in.queueAheadCapacity = 0;
 				const Decision d = DecideForHost(in);
@@ -137,7 +158,7 @@ namespace VectorDemandTest
 		{
 			// C1-5-R: when optical-flow pairs are absent, source-field consumers fall back to the matcher (served != 0)
 			// while statistics consumers go unserved (unserved != 0) -> EnginePartial() is true.
-			Input divIn = Make({ Consumer::GrainMap, Consumer::SourceMonitorPan });
+			Input divIn = MakeRunning({ Consumer::GrainMap, Consumer::SourceMonitorPan });   // CFA-2: reuse-only, the synthesis demand runs
 			divIn.pairsExpected = false;
 			const Decision div = DecideForHost(divIn);
 			Assert::AreEqual(Bit(Consumer::GrainMap), div.served);
@@ -240,7 +261,7 @@ namespace VectorDemandTest
 
 		TEST_METHOD(InterlacedServesNothing)
 		{
-			Input in = Make({ Consumer::GrainMap, Consumer::MotionIntent });
+			Input in = MakeRunning({ Consumer::GrainMap, Consumer::MotionIntent });   // CFA-2: reuse-only, the synthesis demand runs
 			in.interlaced = true;
 			const Decision d = DecideForHost(in);
 			Assert::IsTrue(d.reason == Reason::Interlaced, L"interlaced");
@@ -261,7 +282,8 @@ namespace VectorDemandTest
 			// backward pairs for the statistics consumers): every consumer falls back visibly, nothing starts.
 			for (int capacity = 0; capacity <= 8; ++capacity)
 			{
-				Input in = Make({ Consumer::GrainMap, Consumer::DebandHold, Consumer::SourceMonitorPan });
+				// CFA-2: reuse-only wants, so the producer runs for the synthesis demand (games then serves them as before).
+				Input in = MakeRunning({ Consumer::GrainMap, Consumer::DebandHold, Consumer::SourceMonitorPan });
 				in.lowLatency = true;
 				in.queueAheadCapacity = capacity;
 				const Decision d = DecideForHost(in);
@@ -335,13 +357,13 @@ namespace VectorDemandTest
 
 		TEST_METHOD(FallbackCatalogWordingAndRelease)
 		{
-			const Decision served = DecideForHost(Make({ Consumer::GrainMap }));
+			const Decision served = DecideForHost(MakeRunning({ Consumer::GrainMap }));   // CFA-2: served while the producer runs
 			Assert::IsFalse(FallbackCatalog::VectorEngine(served).engaged, L"released when nothing unserved");
 			Assert::AreEqual(std::string("vector_engine"), FallbackCatalog::VectorEngine(served).id);
 
 			// Batch B fold (WAIVER-B1-ENGINE-06, review b1-fin L1): the competitive why was "needs a frame ahead" (the retired
 			// backward-pair cause).
-			Input in = Make({ Consumer::DebandHold });
+			Input in = MakeRunning({ Consumer::DebandHold });
 			in.lowLatency = true;
 			in.queueAheadCapacity = 0;
 			const FallbackCatalog::Decision f = FallbackCatalog::VectorEngine(DecideForHost(in));
@@ -403,7 +425,7 @@ namespace VectorDemandTest
 			t.Note(false);
 			Assert::IsFalse(t.sustained, L"released");
 
-			const Decision forward = DecideForHost(Make({ Consumer::GrainMap }));
+			const Decision forward = DecideForHost(MakeRunning({ Consumer::GrainMap }));   // CFA-2: the producer runs (synthesis demand)
 			Assert::IsTrue(forward.mode == Mode::Forward);
 			Assert::AreEqual(StatusLine(forward), StatusLine(forward, 0), L"not capped: the line is unchanged");
 			Assert::AreEqual(StatusLine(forward) + "; look-ahead computes " + std::to_string(MotionAhead::kMaxLead) +
@@ -430,11 +452,11 @@ namespace VectorDemandTest
 		TEST_METHOD(StatusLinesAreExact)
 		{
 			Assert::AreEqual(std::string("Vector engine: on (forward) for grain map, deband hold"),
-				StatusLine(DecideForHost(Make({ Consumer::GrainMap, Consumer::DebandHold }))));
+				StatusLine(DecideForHost(MakeRunning({ Consumer::GrainMap, Consumer::DebandHold }))));   // CFA-2: the producer runs
 
 			// Batch B fold (WAIVER-B1-ENGINE-06): competitive low latency is motion-free (was "backward pairs (no frame ahead) for source
 			// monitor, intent; deband hold without vectors (needs a frame ahead)"): every consumer named, with review b1-fin L1's why.
-			Input in = Make({ Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::DebandHold });
+			Input in = MakeRunning({ Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::DebandHold });
 			in.lowLatency = true;
 			in.queueAheadCapacity = 0;
 			Assert::AreEqual(std::string("Vector engine: off; deband hold, source monitor, intent without vectors (competitive low latency "
@@ -444,7 +466,7 @@ namespace VectorDemandTest
 
 			for (Consumer c : kNonSynthesis)
 			{
-				Input w = Make({ c });
+				Input w = MakeRunning({ c });
 				w.lowLatency = true;
 				w.queueAheadCapacity = 0;
 				const std::string s = StatusLine(DecideForHost(w));
@@ -452,32 +474,45 @@ namespace VectorDemandTest
 			}
 		}
 		// ---- Batch B (lead18 plan-motion-engine-switch.md): the engine is ONE switch; no starter gate -----------------------
-		// Replaces StarterMaskIsDejudderInterpolatorHiccupAndCameraFit: the starter set is retired (IsStarter / StarterMask removed);
-		// ON serves every reuse-only want alone. The enum values stay append-only.
-		TEST_METHOD(OnEngineServesEveryReuseOnlyWant)
+		// CFA-2 (OD:1176 / OD:814 / OD:634; was OnEngineServesEveryReuseOnlyWant, batch B's "ON serves every reuse-only want alone"):
+		// the owner's users start the engine (Starts: output dither, residual stabilise, camera fit); a reuse-only want alone is
+		// unserved with Reason::ReuseOnly and starts nothing, and is served as before while the producer runs for the synthesis demand.
+		// The enum values stay append-only (ReuseOnly appended after NoPairs).
+		TEST_METHOD(OnEngineServesAReuseOnlyWantOnlyWhileTheProducerRuns)
 		{
 			for (int i = 0; i < kConsumerCount; ++i)
 			{
 				const Consumer c = ConsumerAt(i);
 				const Decision d = DecideForHost(Make({ c }));
 				Assert::AreEqual(Bit(c), d.wants, L"the want is recorded");
-				Assert::AreEqual(0u, d.unserved, L"never refused while ON");
 				if (DomainOf(c) == Domain::Synthesis)
 				{
+					Assert::AreEqual(0u, d.unserved, L"synthesis: never refused here");
 					Assert::AreEqual(0u, d.served, L"synthesis: its own policy, never in served");
 					Assert::IsTrue(d.synthesisOnly && d.reason == Reason::NoConsumer, L"synthesis only");
 					Assert::IsFalse(d.producer || d.estimate, L"synthesis decides for itself");
 					continue;
 				}
-				Assert::IsTrue(d.mode == Mode::Forward && d.reason == Reason::Forward, L"forward");
-				Assert::IsTrue(d.Serves(c), L"served alone (no starter needed)");
-				Assert::IsTrue(d.producer, L"the producer runs for it");
-				const std::string s = StatusLine(d);
+				if (!Starts(c))
+				{
+					Assert::IsTrue(d.mode == Mode::Off && d.reason == Reason::ReuseOnly, L"reuse only alone: idle");
+					Assert::AreEqual(0u, d.served, L"reuse only alone: not served");
+					Assert::AreEqual(Bit(c), d.unserved, L"reuse only alone: unserved");
+					Assert::IsFalse(d.producer || d.estimate, L"reuse only alone: nothing starts");
+					Assert::IsTrue(StatusLine(d).find(Name(c)) != std::string::npos, L"reuse only alone: named in the status");
+				}
+				const Decision r = Starts(c) ? d : DecideForHost(MakeRunning({ c }));
+				Assert::IsTrue(r.mode == Mode::Forward && r.reason == Reason::Forward, L"forward");
+				Assert::AreEqual(0u, r.unserved, L"never refused while the producer runs");
+				Assert::IsTrue(r.Serves(c), L"served (a starter, or reuse while the producer runs)");
+				Assert::IsTrue(r.producer, L"the producer runs");
+				const std::string s = StatusLine(r);
 				Assert::IsTrue(s.find(Name(c)) != std::string::npos, L"named in the status");
-				Assert::IsTrue(s.find("starter") == std::string::npos, L"the starter wording is retired");
+				Assert::IsTrue(s.find("starter") == std::string::npos, L"the starter wording of W2-C1 is not back");
 			}
 			Assert::AreEqual(8, static_cast<int>(Reason::NoStarter), L"NoStarter kept (retired), no index moved");
 			Assert::AreEqual(9, static_cast<int>(Reason::NoPairs), L"NoPairs appended");
+			Assert::AreEqual(10, static_cast<int>(Reason::ReuseOnly), L"CFA-2: ReuseOnly appended");
 		}
 
 		// Replaces LoadedEngineWithoutAStarterIsNamedNotIdle (the loaded / no-starter wording is retired). Engine OFF by the setting:
@@ -510,7 +545,7 @@ namespace VectorDemandTest
 
 			for (Consumer c : { Consumer::SourceMonitorPan, Consumer::DetailPulse, Consumer::OcclusionMask })
 			{
-				Input on = Make({ c });
+				Input on = MakeRunning({ c });   // CFA-2: the ON line while the producer runs
 				const std::string s = StatusLine(DecideForHost(on));
 				Assert::IsTrue(s.find("starter") == std::string::npos && s.find("loaded") == std::string::npos, L"ON: no starter / loaded wording");
 				on.enabled = false;
@@ -519,12 +554,13 @@ namespace VectorDemandTest
 		}
 
 		// Replaces ReuseOnlyConsumersWithoutAStarterAreRefusedVisibly: ON serves them; the refusal (each consumer named, visible
-		// entry) moves to the hard absences that remain: interlaced and exclusive smooth motion.
+		// entry) moves to the hard absences that remain: interlaced and exclusive smooth motion. CFA-2: served while the producer runs
+		// (here for the synthesis demand; alone they are idle, VectorDemandStartersTests), so the hard absences decide as before.
 		TEST_METHOD(ReuseOnlyConsumersAreServedAndHardAbsencesNameEachOne)
 		{
 			for (Consumer c : kNonSynthesis)
 			{
-				Input in = Make({ c });
+				Input in = MakeRunning({ c });
 				const Decision on = DecideForHost(in);
 				Assert::IsTrue(on.mode == Mode::Forward && on.Serves(c) && on.unserved == 0u && on.producer, L"ON: served");
 				Assert::IsFalse(FallbackCatalog::VectorEngine(on).engaged, L"ON: nothing unserved");
@@ -553,7 +589,7 @@ namespace VectorDemandTest
 			}
 			// Batch B fold (WAIVER-B1-ENGINE-06): competitive low latency is a hard absence for every consumer (was: the statistics
 			// consumer served by a backward producer): off, nothing served, each named with why.
-			Input low = Make({ Consumer::SourceMonitorPan, Consumer::GrainMap });
+			Input low = MakeRunning({ Consumer::SourceMonitorPan, Consumer::GrainMap });
 			low.lowLatency = true;
 			low.queueAheadCapacity = 0;
 			const Decision d = DecideForHost(low);
@@ -578,11 +614,15 @@ namespace VectorDemandTest
 			Assert::AreEqual(0u, a.served);
 			Assert::AreEqual(0u, a.unserved, L"mask alone: not unserved");
 			Assert::IsFalse(a.estimate || a.producer, L"synthesis: the engine starts nothing for it here");
-			const Decision b = DecideForHost(Make({ Consumer::OcclusionMask, Consumer::GrainMap, Consumer::DetailPulse }));
+			// CFA-2: the reuse consumers ride the producer the de-judder's synthesis demand runs (the mask is no starter, OD:1176).
+			const Decision b = DecideForHost(MakeRunning({ Consumer::OcclusionMask, Consumer::GrainMap, Consumer::DetailPulse }));
 			Assert::AreEqual(Bit(Consumer::GrainMap) | Bit(Consumer::DetailPulse), b.served, L"mask + reuse: the reuse consumers are served");
 			Assert::AreEqual(0u, b.unserved, L"mask + reuse: nothing unserved");
 			Assert::AreEqual(std::string(), UnservedText(b));
 			Assert::IsTrue(b.producer && !b.synthesisOnly, L"mask + reuse: the producer runs");
+			const Decision m = DecideForHost(Make({ Consumer::OcclusionMask, Consumer::GrainMap, Consumer::DetailPulse }));
+			Assert::IsTrue(m.reason == Reason::ReuseOnly && !m.producer, L"mask + reuse without the synthesis demand: idle");
+			Assert::AreEqual(Bit(Consumer::GrainMap) | Bit(Consumer::DetailPulse), m.unserved, L"the reuse consumers named unserved");
 		}
 
 		TEST_METHOD(TheCameraFitIsServedWithTheReuseOnlyConsumers)
@@ -609,14 +649,24 @@ namespace VectorDemandTest
 			Assert::AreEqual(0u, without.unserved);
 			Assert::IsTrue(with.reason == Reason::Forward && without.reason == Reason::Forward);
 			Assert::IsTrue(with.producer && without.producer);
+			// CFA-2: both rows hold the output dither, a starter (OD:1176). Without it, and without the synthesis demand, the same reuse
+			// consumers are idle (ReuseOnly); with the de-judder's demand running the producer they are served again.
+			const unsigned rest = reuse & ~Bit(Consumer::SigmaDelta);
+			const Decision noDither = DecideForHost(Make({ Consumer::DejudderExtras, Consumer::DetailPulse, Consumer::DebandHold,
+				Consumer::SourceMonitorPan }));
+			Assert::IsTrue(noDither.reason == Reason::ReuseOnly && !noDither.producer && noDither.unserved == rest, L"no starter: idle");
+			const Decision demand = DecideForHost(MakeRunning({ Consumer::DejudderExtras, Consumer::DetailPulse, Consumer::DebandHold,
+				Consumer::SourceMonitorPan }));
+			Assert::IsTrue(demand.producer && demand.served == rest && demand.unserved == 0u, L"the de-judder's demand: served");
 		}
 
 		TEST_METHOD(SynthesisWantsAreRecordedButNeverServedHere)
 		{
-			const Decision d = DecideForHost(Make({ Consumer::DejudderExtras, Consumer::HiccupRepair, Consumer::GrainMap }));
+			// CFA-2: the grain map is reuse-only; the de-judder / hiccup demand (host fact) runs the producer it rides.
+			const Decision d = DecideForHost(MakeRunning({ Consumer::DejudderExtras, Consumer::HiccupRepair, Consumer::GrainMap }));
 			Assert::AreEqual(Bit(Consumer::DejudderExtras) | Bit(Consumer::HiccupRepair) | Bit(Consumer::GrainMap), d.wants, L"every want recorded");
 			Assert::AreEqual(Bit(Consumer::GrainMap), d.served, L"synthesis never in served");
-			Assert::IsTrue(d.producer, L"batch B: the producer runs for the served grain map");
+			Assert::IsTrue(d.producer, L"the producer runs (synthesis demand) for the served grain map");
 			Assert::IsFalse(d.estimate, L"pairs expected: no render-time estimate (synthesis runs through its own policies)");
 		}
 
@@ -637,7 +687,7 @@ namespace VectorDemandTest
 		// ---- Batch B: no optical-flow pairs expected (optical flow off, NVOF start failed, producer recovering) ---------------
 		TEST_METHOD(WithoutPairsTheFieldConsumersUseTheMatcherFallback)
 		{
-			Input in = Make({ Consumer::GrainMap, Consumer::DebandHold });
+			Input in = MakeRunning({ Consumer::GrainMap, Consumer::DebandHold });   // CFA-2: reuse-only, the synthesis demand runs
 			in.pairsExpected = false;
 			const Decision d = DecideForHost(in);
 			Assert::IsTrue(d.mode == Mode::Forward && d.reason == Reason::Forward, L"forward");
@@ -670,7 +720,7 @@ namespace VectorDemandTest
 		{
 			for (Consumer c : { Consumer::SourceMonitorPan, Consumer::MotionIntent })
 			{
-				Input in = Make({ c });
+				Input in = MakeRunning({ c });   // CFA-2: reuse-only, the synthesis demand runs (the no-pairs rule decides as before)
 				in.pairsExpected = false;
 				const Decision d = DecideForHost(in);
 				Assert::IsTrue(d.mode == Mode::Off && d.reason == Reason::NoPairs, L"statistics alone: NoPairs");
@@ -685,7 +735,7 @@ namespace VectorDemandTest
 				Assert::IsTrue(f.engaged, L"not deliberate: a visible fallback");
 				Assert::AreEqual(why, f.reason);
 			}
-			Input mixed = Make({ Consumer::SourceMonitorPan, Consumer::GrainMap });
+			Input mixed = MakeRunning({ Consumer::SourceMonitorPan, Consumer::GrainMap });
 			mixed.pairsExpected = false;
 			const Decision m = DecideForHost(mixed);
 			Assert::IsTrue(m.mode == Mode::Forward && m.reason == Reason::Forward);
@@ -701,7 +751,7 @@ namespace VectorDemandTest
 		// named in Ctrl+I (StatusLine / UnservedText) but are not a vector_engine Fallbacks entry. Any other unserved cause still is one.
 		TEST_METHOD(ADeliberateNoPairsIsNamedButIsNotAFallbacksEntry)
 		{
-			Input in = Make({ Consumer::SourceMonitorPan });
+			Input in = MakeRunning({ Consumer::SourceMonitorPan });   // CFA-2: reuse-only, the synthesis demand runs
 			in.pairsExpected = false;
 			in.pairsDeliberatelyOff = true;
 			const Decision d = DecideForHost(in);
@@ -750,7 +800,8 @@ namespace VectorDemandTest
 		TEST_METHOD(EngineStatusMapsEachReason)
 		{
 			EngineFacts f;
-			f.decision = DecideForHost(Make({ Consumer::DejudderExtras, Consumer::GrainMap }));
+			// CFA-2: the de-judder's synthesis demand runs the producer the grain map rides (host fact synthesisRunsProducer).
+			f.decision = DecideForHost(MakeRunning({ Consumer::DejudderExtras, Consumer::GrainMap }));
 			f.producerRunning = true;
 			f.frame = 7;
 			MotionEngineStatus st = DeriveEngineStatus(f);
@@ -788,14 +839,14 @@ namespace VectorDemandTest
 			Assert::AreEqual(0u, st.affected);
 			Assert::IsFalse(FallbackCatalog::MotionEngine(st).engaged, L"nothing wanted: released");
 			EngineFacts shallow = f;
-			Input ll = Make({ Consumer::DejudderExtras, Consumer::GrainMap });
+			Input ll = MakeRunning({ Consumer::DejudderExtras, Consumer::GrainMap });
 			ll.lowLatency = true;
 			ll.queueAheadCapacity = 1;
 			shallow.decision = DecideForHost(ll);
 			st = DeriveEngineStatus(shallow);
 			Assert::IsTrue(st.state == MotionEngineState::Degraded && st.reason == MotionEngineReason::LowLatency, L"ForwardShallow = degraded");
 			EngineFacts inter = f;
-			Input il = Make({ Consumer::GrainMap });
+			Input il = MakeRunning({ Consumer::GrainMap });
 			il.interlaced = true;
 			inter.decision = DecideForHost(il);
 			st = DeriveEngineStatus(inter);
@@ -902,7 +953,7 @@ namespace VectorDemandTest
 
 			for (Consumer c : kNonSynthesis)
 			{
-				Input one = Make({ c });
+				Input one = MakeRunning({ c });   // CFA-2: a reuse-only want rides the synthesis demand; smooth motion still decides
 				one.smoothMotion = true;
 				const Decision x = DecideForHost(one);
 				Assert::IsTrue(x.mode == Mode::Off && x.reason == Reason::SmoothMotionExclusive, L"each alone: off, exclusive");
@@ -915,7 +966,8 @@ namespace VectorDemandTest
 
 		TEST_METHOD(CompetitiveLowLatencyIsMotionFreeOffWithTheReason)
 		{
-			Input in = Make({ Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::DebandHold });
+			// CFA-2: reuse-only wants, so the synthesis demand would run the producer; competitive low latency still decides.
+			Input in = MakeRunning({ Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::DebandHold });
 			in.lowLatency = true;
 			in.queueAheadCapacity = 0;
 			const Decision d = DecideForHost(in);
@@ -953,7 +1005,7 @@ namespace VectorDemandTest
 
 			for (Consumer c : kNonSynthesis)
 			{
-				Input one = Make({ c });
+				Input one = MakeRunning({ c });
 				one.lowLatency = true;
 				one.queueAheadCapacity = 0;
 				const Decision x = DecideForHost(one);
@@ -974,9 +1026,11 @@ namespace VectorDemandTest
 		// exactly the decisions the host made before the fold; only those two cases are Off with the reason (the tests above).
 		TEST_METHOD(GamesAndOrdinaryInputsKeepTheirDecisions)
 		{
+			// CFA-2: the inputs below hold the de-judder's synthesis demand (synthesisRunsProducer), so the reuse-only wants ride a
+			// running producer and keep exactly their decisions; without it they are idle (VectorDemandStartersTests).
 			for (int capacity = 1; capacity <= 8; ++capacity)
 			{
-				Input in = Make({ Consumer::GrainMap, Consumer::DebandHold, Consumer::SourceMonitorPan });
+				Input in = MakeRunning({ Consumer::GrainMap, Consumer::DebandHold, Consumer::SourceMonitorPan });
 				in.lowLatency = true;
 				in.queueAheadCapacity = capacity;
 				const Decision h = DecideForHost(in);
@@ -995,7 +1049,7 @@ namespace VectorDemandTest
 				const Consumer c = ConsumerAt(i);
 				const unsigned wanted = (DomainOf(c) == Domain::Synthesis ? 0u : Bit(c)) | Bit(Consumer::DetailPulse);
 				const unsigned stats = DomainOf(c) == Domain::SourceStatistics ? Bit(c) : 0u;
-				Input in = Make({ c, Consumer::DetailPulse });
+				Input in = MakeRunning({ c, Consumer::DetailPulse });
 				Decision ordinary;   // forward, every non-synthesis want served; the render-time matcher only for the camera fit's field
 				ordinary.mode = Mode::Forward;
 				ordinary.reason = Reason::Forward;

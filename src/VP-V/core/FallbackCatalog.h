@@ -65,6 +65,10 @@ namespace FallbackCatalog
 	// `sessionText` = RetiredChoice::SessionText(): empty releases the entry.
 	Decision RetiredSettingValues(const std::string& sessionText);
 
+	// ---- control.config: a saved value the parser does not recognise keeps the base setting (SR-13, InvalidChoiceNotice.h) -----------
+	// `sessionText` = InvalidChoice::SessionText(): empty releases the entry.
+	Decision InvalidSettingValues(const std::string& sessionText);
+
 	// ---- input.scene_cut_u7_unknown: U7 cannot answer the scene seam for over 1 s of source time (P6-CUTLAW) ----
 	// On the VP-V pathway Bill's NLS / crop / subtitle resets follow U7; with no answer they see no cuts. `why` is U7's own reason.
 	Decision SceneCutU7Unknown(bool persistent, const std::string& why);
@@ -83,6 +87,9 @@ namespace FallbackCatalog
 	};
 	Decision Dither(bool requested, DitherDrop drop, const std::string& detail = std::string());
 
+	// ---- output.encoding_repair (SCO-O-1): libplacebo disabled the output-encoding repair hook ----------------
+	Decision OutputEncodingRepairDisabled(bool disabled);
+
 	// ---- output.dither: where the sigma-delta's block vectors come from (W2-C8) -----------------------
 	Decision DitherVectorsMatcherField(bool recent);
 	Decision DitherVectorsOnDemand(bool recent);
@@ -96,7 +103,8 @@ namespace FallbackCatalog
 		None,           // BTB and WTW both carried
 		HookFailed,     // libplacebo disabled the carry hook (latched for the session)
 		FrameMixing,    // a late restore cannot follow libplacebo's frame mix (ForTemporal)
-		MixClipsBtb     // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+		MixClipsBtb,    // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+		Refused         // the carry is refused for this source/target (detail = ExtendedRange::Describe text)
 	};
 	Decision BtbWtw(bool preserveRequested, BtbWtwClip clip, const std::string& detail = std::string());
 
@@ -143,8 +151,14 @@ namespace FallbackCatalog
 	// OD-2 2026-12-05: an explicit Bill chroma_upscaler / dithering replaced by VP-V on the VP-V pathway.
 	std::string BillChoiceReplacedText(const std::string& billValue, const std::string& vpvValue);
 	Decision BillChoicesReplaced(const std::string& replacements);
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn);
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn);
+	// P-NVOF-SPLIT (owner decision 2026-12-05): `inForce` is the SHARED stream's hints state (everyday setting; never changed by the camera
+	// fit); `cameraActive` = the camera fit consumes pairs, which then run in their OWN session (hinted only when `cameraOn`, the
+	// diagnostic setting); `cameraUnavailable` = that session could not open (the NvofCameraSession entry names why).
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false);
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false);
+	// P-NVOF-SPLIT: the camera fit's own optical-flow session. Absent while the camera fit is not wanted or the session is open (or still
+	// opening); engaged with the error when it could not open / died (the camera fit is gated, the shared stream is untouched).
+	Decision NvofCameraSession(bool wanted, bool open, const std::string& error);
 	Decision MotionEnginePressure(bool pressured);
 	Decision MotionEngine(const VectorDemand::MotionEngineStatus& st);
 
@@ -220,7 +234,6 @@ namespace FallbackCatalog
 	Decision AppearanceShader(bool missing, const std::string& path = "shaders\\vp_cam16_appearance.glsl");
 	Decision RoomLightSensor(bool held, bool decaying, bool missing);
 	Decision AppearanceL11Reference(bool ignored);
-	Decision AmbientAdaptReplaced(bool replaced);
 	Decision GammaBoostReplaced(bool replaced);
 	Decision SaturationReplaced(bool replaced, int configured);
 	Decision AppearanceCalibrationLut(bool conflict);
@@ -232,6 +245,9 @@ namespace FallbackCatalog
 	Decision NativeReadback(unsigned liveWithoutFence, unsigned long long copiesIssuedLate, unsigned long long signalsRefused = 0,
 		unsigned long long framesNotEnded = 0);
 	Decision EarlyUpload(bool requested, bool open, const std::string& error);
+	// IN-A-09: engaged while the early-upload pool has counted reader-detach timeouts (the reader's GPU work had not
+	// completed within the bounded wait, so its slots stay held until its fence completes).
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts);
 
 	struct EarlyUploadRenderUploads
 	{
@@ -309,11 +325,14 @@ namespace FallbackCatalog
 	// Engaged while any site assumes a rate (GeneralRate::AssumedRatesSnapshot of this module image);
 	// the reason lists "assuming <hz> Hz for <site>" per site, sorted by site.
 	Decision RateAssumed(const std::vector<GeneralRate::AssumedRate>& assumed);
+	// ---- repair.temporal_detail: temporal_detail is on (or shadow) but the TD v2 engine is not wired (SW-REPAIR TD-12b) ---
+	// Engaged iff the setting is not off; released otherwise.
+	Decision TemporalDetailNotWired(bool settingOn);
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged);
 	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest);
 	std::string GrainSepRepeatDiagLine(bool keyOff, int offered, int droppedByFacts, int droppedByBlockTest, int blockTestRuns);
 	Decision ProductFallback(const char* id, const std::string& why);
-	Decision AmbientAdaptLedShadowCapSaved(bool stale);
+	Decision LedShadowCapNoRoomLight(bool noReading);   // led_protect on but room_light has no usable record
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail = std::string());
 	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());

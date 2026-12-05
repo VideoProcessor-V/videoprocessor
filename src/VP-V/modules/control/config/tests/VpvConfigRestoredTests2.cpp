@@ -26,9 +26,11 @@
 #include "VpvRestoredTestSupport.h"
 
 #include <VP-V/modules/control/config/config_pages/VpvConfigPages.h>
+#include <VP-V/modules/control/config/config_pages/VpvQueueRows.h>   // CFB-LAT: QueueFallback
 #include <VP-V/modules/control/config/config_pages/VpvSection.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
+#include <VP-V/core/DelayBudgetLadder.h>   // CFB-LAT: the standard delay and its plan
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/colour/appearance/AmbientConfig.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationConfig.h>
@@ -297,9 +299,10 @@ namespace
 	void testQueueTargetByFramesOrTime()
 	{
 		// Owner 2026-10-16: the queue target is by frames or by time; by frames writes the time off, by time a delay.
+		// CFB-LAT: an unset delay is now the standard (By time), so the frames queue states its Off explicitly.
 		QTemporaryDir dir;
-		const QString path = writeSplit(dir, "[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n[queue.Timed]\nqueue_size: 16\n"
-			"target_latency_ms: 300\n");
+		const QString path = writeSplit(dir, "[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\ntarget_latency_ms: 0\n"
+			"[queue.Timed]\nqueue_size: 16\ntarget_latency_ms: 300\n");
 		const QString vpv = vpvPathFor(path);
 		ConfigEditorWindow window(path, 0, true);
 		QDialog& dlg = openVpv(window);
@@ -316,9 +319,11 @@ namespace
 		require(latency->value() == 0 && !byTime->isChecked(), "By frames did not switch the time off");
 		byTime->click();
 		QCoreApplication::processEvents();
-		require(latency->value() == 200, "By time did not start at 200 ms");
+		// CFB-LAT: By time from Off starts at the standard delay (DelayBudget::Inputs().budgetMs), not 200 ms.
+		require(latency->value() == static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)), "By time did not start at the standard delay");
 		saveVpv(dlg);
-		require(sectionBlock(readText(vpv), "[queue.Timed]").contains("target_latency_ms: 200"), "the time target not saved");
+		const QByteArray startSaved = "target_latency_ms: " + QByteArray::number(static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)));
+		require(sectionBlock(readText(vpv), "[queue.Timed]").contains(startSaved), "the time target (the standard) not saved");
 	}
 
 	void testQueueTargetDelayIsOnTheQueuePage()
@@ -397,6 +402,170 @@ namespace
 			"a saved 49-61 rule is not shown as the rate button");
 		require(!requireControl<QRadioButton>(again, QStringLiteral("config.queue.use_mode.rules"))->isChecked(),
 			"a saved 49-61 rule is shown as By rules");
+	}
+
+	// ---- CFB-LAT (cf-b-spec.md Job 1): the VP-V default delay is the decided standard ----------------------------
+	// Standard = DelayBudget::Inputs().budgetMs (the 250 ms tier, full strength); AVR-safe = 4/5 of it (a ceiling).
+	// Old code (953515e85): QueueFallback gives "0", so an unset Target delay shows Off, By frames, Bill's Target
+	// frames live and the Input tab card "Not set".
+
+	int cfbStandardDelayMs() { return static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)); }
+	int cfbAvrSafeDelayMs() { return static_cast<int>(std::lround((4.0 / 5.0) * DelayBudget::Inputs().budgetMs)); }
+
+	// The per-rate rows of the VP-V Input tab's delay card: the rate as printed (3 decimals) -> its queued frames.
+	std::map<QString, int> delayCardFrames(const QString& html)
+	{
+		std::map<QString, int> rows;
+		const QRegularExpression row(QStringLiteral("<tr><td>([0-9.]+)p</td><td[^>]*>(\\d+)</td>"));
+		for (auto it = row.globalMatch(html); it.hasNext();)
+		{
+			const QRegularExpressionMatch m = it.next();
+			rows[m.captured(1)] = m.captured(2).toInt();
+		}
+		return rows;
+	}
+
+	void testCfbLatVpvTargetDelayShowsTheStandardWhenUnset()
+	{
+		const int standard = cfbStandardDelayMs();
+		const int avrSafe = cfbAvrSafeDelayMs();
+		require(standard > 0 && avrSafe > 0 && avrSafe < standard, "the derived standard / AVR-safe delays are not ordered");
+		require(Vpv::QueueFallback(false, QStringLiteral("target_latency_ms")).toInt() == standard,
+			("VP-V: the Target delay fallback is not the standard: " + S(Vpv::QueueFallback(false, QStringLiteral("target_latency_ms")))).c_str());
+		QTemporaryDir dir;
+		const QString path = writeSplit(dir, "[vprenderer.First]\nquality: high\n"
+			"[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n[queue.Game]\nqueue_size: 2\ntarget_frames: 1\n"
+			"[queue.Timed]\nqueue_size: 16\ntarget_latency_ms: 300\n");
+		const QString vpv = vpvPathFor(path);
+		const QByteArray hostBefore = readBytes(path);
+		const QByteArray vpvBefore = readBytes(vpv);
+		ConfigEditorWindow window(path, 0, true);
+		QDialog& dlg = openVpv(window);
+		QListWidget* profiles = billQueueProfiles(window);
+		auto* delay = requireControl<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+		auto* note = requireControl<QLabel>(dlg, QStringLiteral("config.queue.target_latency_note"));
+		auto* byTime = requireControl<QRadioButton>(dlg, QStringLiteral("config.queue.target_mode.time"));
+		auto* target = requireControl<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+		require(selectSection(profiles, QStringLiteral("queue.normal")), "Normal missing");
+		require(delay->isEnabled() && delay->value() == standard,
+			("VP-V, unset: Target delay does not show the standard: " + std::to_string(delay->value())).c_str());
+		require(byTime->isChecked(), "VP-V, unset: the standard delay is not shown as By time");
+		require(!target->isEnabled() && target->toolTip().contains(QStringLiteral("Set on the VP-V page")),
+			"VP-V, unset: Bill's Target frames is not greyed while the standard delay runs");
+		// The note / tooltip states the decided values: the standard and the AVR-safe ceiling (no silent change).
+		const QString stated = delay->toolTip() + QLatin1Char('\n') + note->text();
+		require(stated.contains(QStringLiteral("%1 ms").arg(standard)) && stated.contains(QStringLiteral("%1 ms").arg(avrSafe)) &&
+			stated.contains(QStringLiteral("AVR-safe")),
+			("VP-V: the Target delay note does not state the standard and the AVR-safe value: " + S(stated)).c_str());
+		const double stale = DelayBudget::BudgetForFrames(DelayBudget::kDesignDepth, DelayBudget::StandardRates());
+		require(!delay->toolTip().contains(QStringLiteral("Recommended: %1 ms").arg(stale, 0, 'f', 0)),
+			"VP-V: the Target delay tooltip keeps the stale 4-frame recommendation");
+		// The Input tab's delay card plans the standard: its frames at every rate are DelayBudget's plan (60 Hz reference).
+		const QString card = requireControl<QLabel>(dlg, Vpv::ObjectName(QStringLiteral("input.delay")))->text();
+		require(card.contains(QStringLiteral("<b>%1 ms</b>").arg(standard)),
+			("VP-V, unset: the Input tab delay card does not show the standard: " + S(card)).c_str());
+		// The card marks the unset delay as the default and states the AVR-safe ceiling.
+		require(card.contains(QStringLiteral("(default)")) && card.contains(QStringLiteral("AVR-safe: %1 ms").arg(avrSafe)),
+			("VP-V, unset: the Input tab delay card lacks the (default) marker or the AVR-safe value: " + S(card)).c_str());
+		const std::map<QString, int> rows = delayCardFrames(card);
+		for (const double fps : { 24000.0 / 1001.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0 })
+		{
+			const DelayBudget::Plan want = DelayBudget::Compute(DelayBudget::InputsFor(DelayBudget::Inputs().budgetMs, fps));
+			const QString key = QString::number(fps, 'f', 3);
+			const auto found = rows.find(key);
+			require(want.feasible && found != rows.end() && found->second == want.queueFrames,
+				("VP-V, unset: the delay card's frames at " + S(key) + "p are not the plan's " + std::to_string(want.queueFrames) +
+					": " + S(card)).c_str());
+		}
+		// Negative controls (pass on old and new code): a variant with its own Target frames shows Off; an explicit value wins.
+		require(selectSection(profiles, QStringLiteral("queue.game")), "Game missing");
+		require(delay->value() == 0 && delay->text() == QStringLiteral("Off"), "control: a variant with its own Target frames does not show Off");
+		require(target->isEnabled(), "control: Bill's Target frames greyed with the delay Off");
+		require(selectSection(profiles, QStringLiteral("queue.timed")), "Timed missing");
+		require(delay->value() == 300, "control: an explicit Target delay is not shown");
+		require(readBytes(path) == hostBefore && readBytes(vpv) == vpvBefore, "showing the standard wrote a file");
+	}
+
+	// CFB-LAT (reviewer MEDIUM): a queue on VP's low-latency path sends no delay budget, so with no delay of its own its
+	// Target delay row shows Off (By frames, Bill's Target frames live) - for the Low_Latency name default and for an explicit
+	// low_latency_path: on. A plain variant with no target of its own still shows the inherited standard; the Original
+	// pathway shows Off everywhere with Bill's Target frames live. Fails on blue 602390d22: the low-latency queues show the
+	// standard (QueueFallback gives it to every unset queue). On 953515e85 it fails at the plain variant (shows Off).
+	void testCfbLatLowLatencyQueuesShowTheDelayOff()
+	{
+		const int standard = cfbStandardDelayMs();
+		const QByteArray queues = "[vprenderer.First]\nquality: high\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n"
+			"[queue.Low_Latency]\nqueue_size: 2\n[queue.Fast]\nqueue_size: 2\nlow_latency_path: on\n[queue.Plain]\nqueue_size: 8\n";
+		{
+			QTemporaryDir dir;
+			const QString path = writeSplit(dir, queues);
+			const QString vpv = vpvPathFor(path);
+			const QByteArray hostBefore = readBytes(path);
+			const QByteArray vpvBefore = readBytes(vpv);
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QListWidget* profiles = billQueueProfiles(window);
+			auto* delay = requireControl<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+			auto* byFrames = requireControl<QRadioButton>(dlg, QStringLiteral("config.queue.target_mode.frames"));
+			auto* target = requireControl<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+			for (const char* section : { "queue.low_latency", "queue.fast" })
+			{
+				require(selectSection(profiles, QString::fromLatin1(section)), (std::string(section) + " missing").c_str());
+				require(delay->value() == 0 && delay->text() == QStringLiteral("Off"),
+					("VP-V: the low-latency queue " + std::string(section) + " shows a delay it never sends: " +
+						std::to_string(delay->value())).c_str());
+				require(byFrames->isChecked(), ("VP-V: the low-latency queue " + std::string(section) + " is not shown By frames").c_str());
+				require(target->isEnabled(), ("VP-V: Bill's Target frames greyed on the low-latency queue " + std::string(section)).c_str());
+			}
+			// Control: a plain variant with no target of its own inherits the standard (fails on 953515e85: Off).
+			require(selectSection(profiles, QStringLiteral("queue.plain")), "Plain missing");
+			require(delay->value() == standard,
+				("VP-V: a plain variant does not show the inherited standard: " + std::to_string(delay->value())).c_str());
+			require(readBytes(path) == hostBefore && readBytes(vpv) == vpvBefore, "VP-V: showing the queues wrote a file");
+		}
+		{
+			// Original (passes on every tree): Bill's queue, VP-V's delay off and Off for every queue.
+			QTemporaryDir dir;
+			const QString path = writeSplit(dir, QByteArray("[vpv]\npipeline_original_pathway: on\n") + queues);
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QListWidget* profiles = billQueueProfiles(window);
+			auto* delay = requireControl<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+			auto* target = requireControl<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+			for (const char* section : { "queue.normal", "queue.low_latency", "queue.fast", "queue.plain" })
+			{
+				require(selectSection(profiles, QString::fromLatin1(section)), (std::string(section) + " missing (Original)").c_str());
+				require(!delay->isEnabled() && delay->value() == 0, ("Original: VP-V's Target delay live or set on " + std::string(section)).c_str());
+				require(target->isEnabled(), ("Original: Bill's Target frames greyed on " + std::string(section)).c_str());
+			}
+		}
+	}
+
+	// GUARD (passes on old and new code): on the Original pathway nothing VP-V supplies a fallback and Bill's queue row
+	// is his - Target frames live with his value, no pointer, VP-V's Target delay off and showing Off.
+	void testCfbLatOriginalQueueRowsStayBillsWhenUnset()
+	{
+		for (const char* key : { "target_latency_ms", "active_picture_lookahead_frames", "low_latency_path" })
+			require(Vpv::QueueFallback(true, QString::fromLatin1(key)).isEmpty(), (std::string("Original: a VP-V fallback for ") + key).c_str());
+		require(Vpv::QueueFallback(false, QStringLiteral("active_picture_lookahead_frames")) == QStringLiteral("auto"),
+			"control: the VP-V pathway lost its look-ahead fallback");
+		QTemporaryDir dir;
+		const QString path = writeSplit(dir, "[vpv]\npipeline_original_pathway: on\n[vprenderer.First]\nquality: high\n"
+			"[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n");
+		const QString vpv = vpvPathFor(path);
+		const QByteArray hostBefore = readBytes(path);
+		const QByteArray vpvBefore = readBytes(vpv);
+		ConfigEditorWindow window(path, 0, true);
+		QDialog& dlg = openVpv(window);
+		require(selectSection(billQueueProfiles(window), QStringLiteral("queue.normal")), "Normal missing");
+		auto* target = requireControl<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+		auto* billLook = requireControl<QSpinBox>(window, QStringLiteral("config.queue.active_picture_lookahead_frames"));
+		auto* delay = requireControl<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+		require(target->isEnabled() && target->value() == 5 && !target->toolTip().contains(QStringLiteral("VP-V page")),
+			"Original: Bill's Target frames is not his (greyed, pointed or changed)");
+		require(billLook->isEnabled() && billLook->value() == 0, "Original: Bill's look-ahead is not his 0");
+		require(!delay->isEnabled() && delay->value() == 0, "Original: VP-V's Target delay is live or shows a delay");
+		require(readBytes(path) == hostBefore && readBytes(vpv) == vpvBefore, "Original: opening wrote a file");
 	}
 
 	// ---- Dynamic Drive (#3 #4 #8 #15) ------------------------------------------------------------------------------
@@ -2190,6 +2359,64 @@ namespace
 		require(readText(vpvPathFor(cleanPath)) == clean && filesMatching(cleanDir, QStringLiteral("*.bak")).isEmpty(),
 			"D11 negative control: a file at the defaults was rewritten or backed up");
 	}
+
+	void testRetiredAmbientAdaptOnMigratesOnLoad()
+	{
+		// CF-C AMBIENT (owner 2026-11-12 + 2026-12-05 10:18; p3-audit\cf-c-spec.md "Job AMBIENT"): ambient_adapt is retired. A
+		// saved ambient_adapt = on is rewritten on load like the D11 choices (RetiredChoice on -> off), with a backup and ONE
+		// visible notice naming the profile and the key; no control offers ambient_adapt or ambient_adapt_strength any more.
+		// Negative control: a saved ambient_adapt = off raises no notice. Fails on base: the key is a live toggle (a control
+		// exists, nothing is migrated, no notice).
+		const auto noticeLabels = [](QDialog& dlg)
+		{
+			int count = 0;
+			for (QLabel* label : dlg.findChildren<QLabel*>())
+			{
+				const QString text = label->text();
+				if (label->objectName().startsWith(QStringLiteral("vpv.")) && text.contains(QStringLiteral("ambient_adapt")) &&
+					text.contains(QStringLiteral("Cinema")))
+					++count;
+			}
+			return count;
+		};
+		QTemporaryDir dir;
+		const QByteArray legacy = "[vprenderer.Cinema]\nambient_adapt: on\n";
+		const QString path = writePair(dir, "[general]\nrenderer: VP Renderer\n[vprenderer.Cinema]\nquality: high\n", legacy);
+		const QString vpv = vpvPathFor(path);
+		{
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			require(vpvApply(dlg)->isEnabled(), "CF-C AMBIENT: a saved ambient_adapt = on does not show as a pending load migration");
+			require(noticeLabels(dlg) == 1, "CF-C AMBIENT: no single visible notice names [vprenderer.Cinema] ambient_adapt");
+			for (const QString& name : { Vpv::ObjectName("colour.ambient_adapt"), QStringLiteral("config.vprenderer.ambient_adapt"),
+					QStringLiteral("config.vprenderer.ambient_adapt_strength") })
+				require(dlg.findChild<QWidget*>(name) == nullptr, ("CF-C AMBIENT: a retired control is still offered: " + S(name)).c_str());
+			saveVpv(dlg);
+		}
+		const QByteArray saved = readText(vpv);
+		require(!saved.contains("ambient_adapt: on"), ("CF-C AMBIENT: ambient_adapt = on was not migrated: " + saved).constData());
+		const std::string value = configValue(vpv, "vprenderer.cinema", "ambient_adapt");
+		require(value == "off" || value == "(unset)", ("CF-C AMBIENT: not migrated to off: " + value).c_str());
+		ConfigFile config;
+		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "vpv.cfg reloads");
+		std::string error;
+		require(Vpv::SidecarConfig::ValidateVpvConfig(config, error), ("CF-C AMBIENT: the migrated vpv.cfg is invalid: " + error).c_str());
+		const QStringList backups = filesMatching(dir, QStringLiteral("vpv.cfg.before-config-migration.*.bak"));
+		require(backups.size() == 1 && readText(dir.filePath(backups.front())) == legacy, "CF-C AMBIENT: the migration kept no exact backup");
+		{
+			ConfigEditorWindow reopened(path, 0, true);
+			QDialog& dlg = openVpv(reopened);
+			require(noticeLabels(dlg) == 0, "CF-C AMBIENT: the notice came back after the save");
+		}
+		QTemporaryDir offDir;
+		const QString offPath = writePair(offDir, "[general]\nrenderer: VP Renderer\n[vprenderer.Cinema]\nquality: high\n",
+			"[vprenderer.Cinema]\nambient_adapt: off\n");
+		{
+			ConfigEditorWindow window(offPath, 0, true);
+			QDialog& dlg = openVpv(window);
+			require(noticeLabels(dlg) == 0, "CF-C AMBIENT negative control: a saved ambient_adapt = off raised a notice");
+		}
+	}
 }
 
 int RunVpvRestoredConfigTestsA(
@@ -2260,5 +2487,10 @@ int RunVpvRestoredConfigTests(
 	failures += run("P-CONFIG H3: upscale_sharp_antiring round trip through its one control", testSharpAntiringRoundTripsThroughItsOneControl);
 	failures += run("P-CONFIG D11: retired dither_vectors own and interpolation_grain blend migrate on load",
 		testRetiredDitherAndGrainValuesMigrateOnLoad);
+	// CFB-LAT (cf-b-spec.md Job 1; not part of the 58 restored tests).
+	failures += run("CFB-LAT: VP-V Target delay shows the standard when unset", testCfbLatVpvTargetDelayShowsTheStandardWhenUnset);
+	failures += run("CFB-LAT: Original queue rows stay Bill's when the delay is unset", testCfbLatOriginalQueueRowsStayBillsWhenUnset);
+	failures += run("CFB-LAT: low-latency queues show the Target delay Off", testCfbLatLowLatencyQueuesShowTheDelayOff);
+	failures += run("CF-C AMBIENT: a saved ambient_adapt = on migrates on load with one notice", testRetiredAmbientAdaptOnMigratesOnLoad);
 	return failures;
 }

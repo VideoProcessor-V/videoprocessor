@@ -48,7 +48,8 @@ namespace VideoProcessorTest
 
 		struct Setup
 		{
-			CameraLinkTest::Rig rig;
+			// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the fit's blocks (PanJob: 240 x 135), so the graph is sized for that picture.
+			CameraLinkTest::Rig rig{ 2, CameraLinkTest::SynthDims() };
 			FrameAnalysis::Store store;
 			CameraLink::CameraLinkCore core;
 			FakeDevice device;

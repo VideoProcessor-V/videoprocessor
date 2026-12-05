@@ -14,6 +14,7 @@
 #include <DisplayRefreshRatePolicy.h>
 #include <VP-V/core/RateBounds.h>
 #include <VP-V/core/OverloadOrder.h>
+#include <VP-V/core/DelayBudget.h>
 
 #include <algorithm>
 #include <chrono>
@@ -3660,6 +3661,185 @@ namespace RenderAheadPolicyTest
 				p.UpdateGate(now, f);
 				Assert::AreEqual(e1 + 1u, totalEvals(), L"only newFrameCost changed -> +1 evaluation");
 			}
+		}
+	};
+
+	// P1 ra-td-epoch (115 OUTPUT 22; p6-4 retro gate F2; conformance C25): the gate's epoch keys on
+	// render_ahead OR temporal detail, and the TD key is its mode AND its look-ahead depth. Any change
+	// of either starts the gate again; TD off is key 0, the epoch's initial key, so TD off changes nothing.
+	TEST_CLASS(PresenterTdEpochTests)
+	{
+	public:
+		// The TD look-ahead depth at full strength (core/DelayBudget.h); never a new literal.
+		static constexpr int kTdDepth = DelayBudget::kDesignDepth;
+
+		static TdEpochState Td(TdEpochMode mode, int aheadFrames)
+		{
+			TdEpochState s;
+			s.mode = mode;
+			s.aheadFrames = aheadFrames;
+			return s;
+		}
+
+		TEST_METHOD(TdEpochKeyIsZeroWhenOffWhateverTheDepth)
+		{
+			Assert::AreEqual<uint32_t>(0u, TdEpochState{}.Key(), L"a default state is TD off");
+			const int depths[] = { 0, kTdDepth - 1, kTdDepth, kTdDepth + 2 };
+			for (const int d : depths)
+				Assert::AreEqual<uint32_t>(0u, Td(TdEpochMode::Off, d).Key(), L"TD off: key 0 whatever the depth");
+
+			const uint32_t shadow = Td(TdEpochMode::Shadow, kTdDepth).Key();
+			const uint32_t on = Td(TdEpochMode::On, kTdDepth).Key();
+			const uint32_t onShallower = Td(TdEpochMode::On, kTdDepth - 1).Key();
+			Assert::AreNotEqual<uint32_t>(0u, shadow, L"shadow is not off");
+			Assert::AreNotEqual<uint32_t>(0u, on, L"on is not off");
+			Assert::AreNotEqual<uint32_t>(shadow, on, L"the mode is in the key");
+			Assert::AreNotEqual<uint32_t>(on, onShallower, L"the depth is in the key");
+			Assert::AreNotEqual<uint32_t>(0u, Td(TdEpochMode::On, 0).Key(), L"on with no look-ahead is still on");
+			// Negative control: the same depth with the mode changed is a different key.
+			Assert::AreNotEqual(Td(TdEpochMode::Off, kTdDepth).Key(), shadow, L"Shadow 4 != Off 4");
+
+			// The depth is clamped to 0..255 (spec Scope 1): out-of-range depths alias the bounds, never wrap.
+			Assert::AreEqual(Td(TdEpochMode::On, 0).Key(), Td(TdEpochMode::On, -1).Key(), L"below 0 clamps to 0");
+			Assert::AreEqual(Td(TdEpochMode::On, 255).Key(), Td(TdEpochMode::On, 256).Key(), L"above 255 clamps to 255");
+			Assert::AreNotEqual(Td(TdEpochMode::On, 0).Key(), Td(TdEpochMode::On, 256).Key(), L"256 does not wrap to 0");
+			// Pure: the same state gives the same key.
+			Assert::AreEqual(on, Td(TdEpochMode::On, kTdDepth).Key());
+		}
+
+		// One TD settings step: SetTemporalDetail reports a new key exactly when the epoch restarts.
+		static void Step(Presenter& p, const TdEpochState& s, bool expectNew, const wchar_t* what)
+		{
+			Assert::AreEqual(expectNew, p.SetTemporalDetail(s), what);
+			Assert::AreEqual(s.Key(), p.temporalDetail.Key(), L"the Presenter keeps the state it was given");
+			Assert::AreEqual(expectNew, p.epoch.Changed(5, 2.5), what);
+			Assert::IsFalse(p.epoch.Changed(5, 2.5), L"and the new epoch is settled after one frame");
+		}
+
+		TEST_METHOD(ATdModeOrDepthChangeStartsANewGateEpoch)
+		{
+			for (int renderAhead = 0; renderAhead < 2; ++renderAhead)
+			{
+				Presenter p;
+				if (renderAhead != 0)
+					Assert::IsTrue(p.ActivatesOn(false, true), L"render_ahead switched on first");
+				Assert::IsTrue(p.epoch.Changed(5, 2.5), L"the first frame starts the epoch");
+				Assert::IsFalse(p.epoch.Changed(5, 2.5), L"settled");
+
+				// Control: TD off at another depth is still key 0, no new epoch (the key, not the call, resets).
+				Step(p, Td(TdEpochMode::Off, kTdDepth + 2), false, L"off -> off at another depth: no reset");
+				Step(p, Td(TdEpochMode::On, kTdDepth), true, L"off -> on: a new epoch");
+				Step(p, Td(TdEpochMode::On, kTdDepth), false, L"the same state again: no reset");
+				Step(p, Td(TdEpochMode::Shadow, kTdDepth), true, L"on -> shadow: a new epoch");
+				Step(p, Td(TdEpochMode::On, kTdDepth), true, L"shadow -> on: a new epoch");
+				Step(p, Td(TdEpochMode::On, kTdDepth - 1), true, L"on, depth 4 -> 3: a new epoch");
+				Step(p, Td(TdEpochMode::Off, kTdDepth - 1), true, L"-> off: a new epoch");
+				Step(p, Td(TdEpochMode::Off, 0), false, L"off stays off: no reset");
+
+				// Separation: the epoch key does not activate the Presenter (TD's render wiring does, later).
+				Step(p, Td(TdEpochMode::On, kTdDepth), true, L"on again");
+				Assert::IsFalse(p.tdOn, L"SetTemporalDetail leaves tdOn alone");
+				Assert::IsFalse(p.Active(false), L"TD keyed on without render_ahead: the Presenter stays off");
+				Assert::AreEqual(renderAhead != 0, p.Active(renderAhead != 0), L"Active is still render_ahead alone");
+			}
+		}
+
+		TEST_METHOD(TdOffLeavesTheEpochSequenceBitIdentical)
+		{
+			// A random walk over the epoch's inputs. The seed is arbitrary (any seed must pass: the
+			// claim is exact identity). Cadences are exact ratios with no jitter, so after a reset both
+			// epochs hold the same reference ratio and the negative control can differ at one step only.
+			struct Op
+			{
+				uint64_t generation;
+				double cadence;
+				bool invalidate;
+				int depth;
+			};
+			std::mt19937 rng(0x7D0E9u);
+			std::uniform_int_distribution<int> pick(0, 99);
+			const double cadences[] = { 60.0 / 24.0, 60.0 / 30.0, 60.0 / 60.0, 120.0 / 24.0 };
+			std::vector<Op> ops;
+			uint64_t generation = 1;
+			int cadence = 0;
+			for (int i = 0; i < 2000; ++i)
+			{
+				if (pick(rng) < 3)
+					++generation;
+				if (pick(rng) < 3)
+					cadence = pick(rng) % 4;
+				const bool invalidate = pick(rng) < 2;
+				ops.push_back({ generation, cadences[cadence], invalidate, pick(rng) % (kTdDepth + 3) });
+			}
+
+			// viaPresenter false: a plain GateEpoch; true: Presenter.epoch with TD off, shadow from step injectAt on.
+			const auto run = [&ops](bool viaPresenter, size_t injectAt) {
+				GateEpoch plain;
+				Presenter p;
+				std::vector<bool> seq;
+				for (size_t i = 0; i < ops.size(); ++i)
+				{
+					const Op& op = ops[i];
+					GateEpoch& e = viaPresenter ? p.epoch : plain;
+					if (viaPresenter)
+					{
+						const bool shadow = i >= injectAt;
+						const TdEpochState s = shadow ? Td(TdEpochMode::Shadow, kTdDepth) : Td(TdEpochMode::Off, op.depth);
+						Assert::AreEqual(i == injectAt, p.SetTemporalDetail(s), L"only the switch to shadow is a new key");
+					}
+					if (op.invalidate)
+						e.Invalidate();
+					seq.push_back(e.Changed(op.generation, op.cadence));
+				}
+				return seq;
+			};
+			const size_t never = ops.size();
+			const std::vector<bool> plain = run(false, never);
+			const std::vector<bool> tdOff = run(true, never);
+			Assert::IsTrue(plain == tdOff, L"TD off at any depth: the same Changed() sequence as a plain GateEpoch");
+
+			// The walk is not trivial: both new epochs and settled frames occur.
+			const auto resets = std::count(plain.begin(), plain.end(), true);
+			Assert::IsTrue(resets > 1 && static_cast<size_t>(resets) < plain.size(), L"the walk exercises both answers");
+
+			// Negative control: switch to shadow at the first settled frame from the middle on.
+			size_t k = plain.size() / 2;
+			while (k < plain.size() && plain[k])
+				++k;
+			Assert::IsTrue(k < plain.size(), L"a settled frame exists after the middle");
+			const std::vector<bool> injected = run(true, k);
+			std::vector<size_t> differ;
+			for (size_t i = 0; i < plain.size(); ++i)
+				if (plain[i] != injected[i])
+					differ.push_back(i);
+			Assert::AreEqual<size_t>(1u, differ.size(), L"TD shadow differs at exactly one step");
+			Assert::AreEqual(k, differ.front(), L"the step where TD switched");
+			Assert::IsTrue(injected[k], L"there, a new epoch");
+		}
+
+		TEST_METHOD(TdEpochStateForMapsTheTemporalDetailSetting)
+		{
+			// Only the exact setting values "shadow" and "on" key TD; anything else is off.
+			const char* offValues[] = { "off", "", "steady", "ON", "Shadow", " on" };
+			for (const char* v : offValues)
+			{
+				const TdEpochState s = TdEpochStateFor(v);
+				Assert::IsTrue(s.mode == TdEpochMode::Off, L"not a TD value: off");
+				Assert::AreEqual(0, s.aheadFrames, L"off: no look-ahead");
+				Assert::AreEqual<uint32_t>(0u, s.Key(), L"off: key 0");
+			}
+			const TdEpochState shadow = TdEpochStateFor("shadow");
+			Assert::IsTrue(shadow.mode == TdEpochMode::Shadow);
+			Assert::AreEqual(kTdDepth, shadow.aheadFrames, L"shadow looks ahead the design depth");
+			const TdEpochState on = TdEpochStateFor("on");
+			Assert::IsTrue(on.mode == TdEpochMode::On);
+			Assert::AreEqual(kTdDepth, on.aheadFrames, L"on looks ahead the design depth");
+			Assert::AreNotEqual(shadow.Key(), on.Key());
+
+			// TD's default setting value is "off" (VpvRendererFields.h temporalDetail). The settings struct is not
+			// included here: RendererSettingsExtension pulls libplacebo and the repair/scaling headers into this
+			// CPU-only TU, so the default's string is mapped directly.
+			Assert::AreEqual<uint32_t>(0u, TdEpochStateFor(std::string("off")).Key(), L"TD off by default: key 0");
 		}
 	};
 }

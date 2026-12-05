@@ -114,7 +114,6 @@ namespace OriginalPathway
 			{ "intent_motion", "off", "control.config" },
 			{ "intent_display", "off", "control.config" },
 			{ "intent_black", "off", "control.config" },
-			{ "ambient_adapt", "off", "control.config" },
 			{ "appearance", "off", "colour.appearance" },        // CF-1 CAM-4: VP addition, never in Bill's pathway
 			{ "appearance_room", "cinema", "colour.appearance" },
 			{ "temporal_dither", "libplacebo", "output.dither" },
