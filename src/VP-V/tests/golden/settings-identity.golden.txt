@@ -180,6 +180,7 @@ sourceResolution=auto
 sourceResolutionAutoMinConfidence=0.80000000000000004
 sourceResolutionEvidenceShots=3
 sourceResolutionEvidenceSeconds=10
+fastObjectStormCeiling=4
 debandVp=off
 lowBitrateHandling=auto
 ssimBitrateAware=1
