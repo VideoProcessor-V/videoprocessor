@@ -6,7 +6,7 @@
 // Not here yet: S3-T6 (refs/123 tier row: needs the 123 tier rows in code), S4-T6 (gap demotion: wiring) and the live GPU overload run.
 // SW-COREMISC item 7 (OWNER Q1, 2026-12-05): AdmissionTable.h's Admit / PlanAhead were removed, never delivered (no production caller),
 // together with their tests (the S3-T1.. / ahead-plan / TD-demand methods of AdmissionTableTests). The surviving parts are tested here:
-// CostMark and OptionalFillIds (ClassOf in SchedulerS2Tests::P10ClassFollowsProof).
+// CostMark (ClassOf in SchedulerS2Tests::P10ClassFollowsProof). Result / OptionalFillIds went with Admit (77b14d9e6).
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -53,31 +53,6 @@ namespace AdmissionOverloadTest
 			Assert::AreEqual(std::string("+"), std::string(CostMark(0.4, true)));
 			Assert::AreEqual(std::string("++"), std::string(CostMark(1.5, true)));
 			Assert::AreEqual(std::string("+++"), std::string(CostMark(2.5, true)));
-		}
-
-		// OptionalFillIds survives the Q1 removal (the wiring hands it to OverloadArbiter::SetOptionalFills): it lists a product only when it
-		// is Fill class AND admitted AND a job (OD:391 (2): FillOff switches off optional extras only, never core, never TD). Kept from the
-		// removed Admit-based checks (TdV2SchedulerAndConfigTests part B, TdProductsAreTheSlicesJobsNeverOptionalFill) on a hand-made Result:
-		// each excluded entry differs from the listed one in exactly one of the three conditions, so dropping any condition lists it.
-		TEST_METHOD(OptionalFillIdsListsAdmittedFillJobsOnly)
-		{
-			Result r;
-			for (size_t i = 0; i < kProductCount; ++i)
-				r.cls[i] = JobClass::Core;
-			auto set = [&r](ProductId id, JobClass cls, bool admitted, bool jobbed) {
-				r.cls[id] = cls;
-				r.admitted[id] = admitted;
-				r.jobbed[id] = jobbed;
-			};
-			set(kP5MonitorTiles, JobClass::Fill, true, true);      // listed
-			set(kP10GrainSplit, JobClass::Fill, false, true);      // not admitted
-			set(kP9CameraSmoothed, JobClass::Fill, true, false);   // Derived-live through Acquire: no job
-			set(kTdAnchorPass, JobClass::Slice, true, true);       // a TD slice job: never shed by FillOff
-			set(kTdMaps, JobClass::Derived, true, true);           // TD OFF, filled for another consumer: never shed
-			set(kP1HalfLuma, JobClass::Core, true, true);          // core: never shed
-			const std::vector<ProductId> ids = OptionalFillIds(r);
-			Assert::AreEqual(size_t(1), ids.size(), L"exactly one admitted Fill job");
-			Assert::IsTrue(ids[0] == kP5MonitorTiles, L"the admitted Fill job is listed");
 		}
 	};
 
