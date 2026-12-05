@@ -56,6 +56,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		vpPhasePlanesValid = false;
 		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.EnterOriginalPathway();
 		if (warm.fallbackChanged) SyncFallback(warm.fallback);
+		const VpMotionWarmup::Controller::Outcome motionWarm = motionWarmup.EnterOriginalPathway();   // fix soak-shader
+		if (motionWarm.fallbackChanged) SyncFallback(motionWarm.fallback);
 		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
 		ResetEntrancePlan();
 	}
@@ -1329,7 +1331,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         toastIn.rebaseFactorY = h.rebaseFactor;
         toastIn.rebaseFactorX = h.rebaseFactorX;
         toastIn.rebaseFade = h.rebaseFade;
-        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending();
+        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending() || h.motionWarmup.Pending();   // fix soak-shader: motion warm-up too
         toastIn.resyncFlushes = static_cast<uint64_t>(h.resyncLibplaceboFlushes);
         toastIn.hasResyncIndicator = ind != nullptr;
         toastIn.resyncEra = ind ? ind->Era() : 0u;

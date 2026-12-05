@@ -13,6 +13,8 @@
 
 #include <VP-V/core/VramUsers.h>
 
+#include "MotionWarmupHost.inl"
+
 // H3 F4 follow-up: create the matcher, its optical-flow engine and textures, and the
 // interpolator's planes and passes once, on A's own planes (A -> A); nothing they produce
 // is used (no live field, no picture), and the history is forgotten.
@@ -31,7 +33,8 @@ void VpvHostAccess::ImplFn::WarmIdleMotionEngine(
 		DebugLog::Log("Motion engine: idle warm-up skipped (%s)", nativeRgb ? "native RGB" : "RGB luma");
 		return;
 	}
-	const char* transient = !self.d3d11 || !self.d3d11->gpu ? "no render device yet" : (!self.textures[0] || !self.textures[1]) ? "no source textures yet" : nullptr;
+	const char* transient = !self.d3d11 || !self.d3d11->gpu ? "no render device yet" : (!self.textures[0] || !self.textures[1]) ? "no source textures yet" :
+		self.MotionEstimateHeld() ? "motion shader warm-up not ready" : nullptr;   // fix soak-shader: the worker compiles, this finds a cache hit
 	if (transient)
 	{
 		if (self.vectorEngine.motionWarmSkipLogged != transient)

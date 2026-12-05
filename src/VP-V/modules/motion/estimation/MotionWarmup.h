@@ -1,0 +1,415 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <sstream>
+#include <string>
+#include <vector>
+
+// Motion engine shader warm-up: the contract (key), the gate and the decision of when the engine is wanted
+// (fix soak-shader, spec 4a). The de-judder's matcher / estimate passes, the interpolator, the rendered warp (6d) and the
+// render variant with its PRE_OUTPUT cache hook and the output-encoding repair were compiled lazily on the render
+// thread at their first use: a 3-4 s stall and dropped frames (HLSL -> DXBC takes 1.6-2.2 s per large shader). A
+// preparation worker (MotionWarmupJob.h) compiles them into the renderer's shared pl_cache on a private device;
+// until it reports Ready this gate holds the engine's first live estimate on the current path (no motion: the
+// vectors' users fall back until a fresh pair), visibly, and never longer than a hold budget.
+//
+// Pure, header-only, C++14, no clock of its own (the caller passes seconds): unit-tested on the CPU. The gate is the
+// twin of VpRebaseWarmup::Gate (same policy constants, one message family for the motion engine): that class names the
+// re-base in every status and fallback text, so it cannot be shared without changing those texts.
+namespace VpMotionWarmup
+{
+	enum class Status { Missing, Pending, Ready, Failed };
+
+	// The motion engine may be used for this source: de-judder strength above zero, an interpolation mode, the
+	// occlusion mask, hiccup repair (fill_gaps) or an analysis demand for an estimate.
+	template <class Settings>
+	inline bool Wanted(const Settings& s, bool analysisEstimateDemand)
+	{
+		using Mode = decltype(s.interpolation);
+		return s.dejudderStrength > 0.0 || s.dejudderStrengthEven > 0.0 || s.interpolation != Mode::Off || s.occlusionMask ||
+			s.interpolationFillGaps || analysisEstimateDemand;
+	}
+
+	// ---- the contract -------------------------------------------------------------------------------------------
+	struct PlaneDesc
+	{
+		std::string format;   // the libplacebo format name ("" = no plane)
+		int w = 0, h = 0;
+	};
+
+	// The hooks the 6d render variant brings in, in the order they run in the frame's list.
+	struct HookSet
+	{
+		bool cacheHook = false;        // DejudderRendered::Cache (PRE_OUTPUT, texture input)
+		bool encodingRepair = false;   // OutputEncodingRepair::Hook (OUTPUT)
+		bool occlusionMask = false;    // OcclusionMaskHook (6c)
+		bool nls = false;              // an NLS mapping is part of the render
+	};
+
+	struct Contract
+	{
+		unsigned long long revision = 0;   // device / settings generation
+		int lumaPath = 0;                  // 0 YUV planes, 1 RGB luma from the unpack, 2 native RGB
+		PlaneDesc luma, chroma;
+		int chromaShiftX = 1, chromaShiftY = 1;
+		bool fullRange = false;
+		Dejudder::Settings matcher;        // the shader text depends on every field but sourceHz / referenceRateHz (floats are baked)
+		bool warpRendered = false;         // the extras warp A's rendered picture (6d); else the source warp
+		bool interpolator = false;
+		int grain = 0;                     // InterpolationPolicy::Grain
+		HookSet hooks;
+		bool hasRender = false;            // the render contract below is known (it is, once a frame reached the entrance)
+		PlaneDesc target;                  // the frame's target plane 0
+		int targetPlanes = 0;
+		int reprSys = 0, reprLevels = 0, reprAlpha = 0, bitDepth = 0, colorDepth = 0;
+		int primaries = 0, transfer = 0;
+		int sourcePlanes = 0;
+		PlaneDesc source;                  // the render image's plane 0
+	};
+
+	namespace detail
+	{
+		struct StringSink
+		{
+			std::ostringstream out;
+			void Text(const char* text) { out << '|' << text; }
+			void Int(long long value) { out << '|' << value; }
+			void Real(double value) { out << '|' << value; }
+		};
+		struct HashSink
+		{
+			unsigned long long hash = 14695981039346656037ULL;
+			void Byte(unsigned char value) {
+				hash ^= value;
+				hash *= 1099511628211ULL;
+			}
+			void Mix(unsigned long long value) { for (int i = 0; i < 8; ++i) Byte(static_cast<unsigned char>(value >> (8 * i))); }
+			void Text(const char* text) {
+				for (; *text; ++text) Byte(static_cast<unsigned char>(*text));
+				Byte(0xFF);
+			}
+			void Int(long long value) { Mix(static_cast<unsigned long long>(value)); }
+			void Real(double value) {
+				unsigned long long bits = 0;
+				std::memcpy(&bits, &value, sizeof(bits));
+				Mix(bits);
+			}
+		};
+
+		template <class Sink>
+		inline void Plane(const PlaneDesc& p, Sink& sink)
+		{
+			sink.Text(p.format.c_str());
+			sink.Int(p.w);
+			sink.Int(p.h);
+		}
+
+		// Every matcher setting that is baked into shader text (WarpHeader), as the matcher is built from it. The measured
+		// rates (sourceHz, referenceRateHz) move with the clock and are NOT part of the key.
+		template <class Sink>
+		inline void MatcherSettings(const Dejudder::Settings& m, Sink& sink)
+		{
+			for (float v : { m.matchTolerance, m.consistencyPixels, m.minTrustedShare, m.motionScaleLo, m.motionScaleHi, m.trustScaleFull,
+				m.strengthRate, m.estLambda, m.estSplitSad, m.holdFeatherPx, m.taperSad, m.rollLo, m.rollHi, m.rollFloor, m.objectStrength,
+				m.textureTolerance, m.cutHistogram, m.fadeFloor, m.verifyShare, m.verifyFactor, m.pixelTrustLo, m.pixelTrustHi,
+				m.pixelTrustLoUntrusted, m.pixelTrustHiUntrusted, m.landingCheck, m.referenceHeight, m.pixelOwnTexture, m.pixelOwnError,
+				m.pixelFastFrom, m.pixelFastFloor })
+				sink.Real(v);
+			for (int v : { m.coarseRange, m.holdHysteresis })
+				sink.Int(v);
+			for (bool v : { m.globalPrior, m.vectorSmooth, m.occlusionFill, m.estCandidates, m.estQpel, m.estStillZero, m.estGate, m.estSplit,
+				m.blockTaper, m.motionRolloff, m.lowRes, m.lowResAll, m.globalTwo, m.regionalHold, m.fadeMatch, m.verifyPixels, m.pixelTrust,
+				m.sourceWarpCatmull, m.generalRates, m.pictureArea, m.opticalFlow, m.opticalFlowCandidate, m.opticalFlowSeed,
+				m.opticalFlowGlobal, m.opticalFlowGlobalFallback, m.opticalFlowCostTrust, m.opticalFlowFbCheck, m.historyFixes,
+				m.pixelTrustedVectors, m.pixelTrustMotion })
+				sink.Int(v ? 1 : 0);
+		}
+	}
+
+	// The contract visited into a sink (readable text or a hash): false when it cannot be keyed (no luma plane).
+	template <class Sink>
+	inline bool VisitContract(const Contract& c, Sink& sink)
+	{
+		sink.Text("motion");
+		sink.Int(static_cast<long long>(c.revision));
+		sink.Int(c.lumaPath);
+		detail::Plane(c.luma, sink);
+		detail::Plane(c.chroma, sink);
+		sink.Int(c.chromaShiftX);
+		sink.Int(c.chromaShiftY);
+		sink.Int(c.fullRange ? 1 : 0);
+		detail::MatcherSettings(c.matcher, sink);
+		sink.Int(c.warpRendered ? 1 : 0);
+		sink.Int(c.interpolator ? 1 : 0);
+		sink.Int(c.grain);
+		sink.Int(c.hooks.cacheHook ? 1 : 0);
+		sink.Int(c.hooks.encodingRepair ? 1 : 0);
+		sink.Int(c.hooks.occlusionMask ? 1 : 0);
+		sink.Int(c.hooks.nls ? 1 : 0);
+		sink.Int(c.hasRender ? 1 : 0);
+		if (c.hasRender)
+		{
+			detail::Plane(c.target, sink);
+			detail::Plane(c.source, sink);
+			sink.Int(c.targetPlanes);
+			sink.Int(c.sourcePlanes);
+			for (int v : { c.reprSys, c.reprLevels, c.reprAlpha, c.bitDepth, c.colorDepth, c.primaries, c.transfer })
+				sink.Int(v);
+		}
+		return !c.luma.format.empty() && c.luma.w > 0 && c.luma.h > 0;
+	}
+
+	// A stable, readable identity of the contract; empty when it cannot be keyed.
+	inline std::string MakeKey(const Contract& c)
+	{
+		detail::StringSink sink;
+		if (!VisitContract(c, sink)) return std::string();
+		return sink.out.str();
+	}
+
+	// A cheap signature, to notice a changed contract without building the text every frame.
+	inline unsigned long long Signature(const Contract& c)
+	{
+		detail::HashSink sink;
+		return VisitContract(c, sink) ? sink.hash : 0ULL;
+	}
+
+	inline std::string Label(const Contract& c)
+	{
+		return std::to_string(c.luma.w) + "x" + std::to_string(c.luma.h) + (c.lumaPath == 0 ? "" : c.lumaPath == 1 ? " RGB luma" : " RGB");
+	}
+
+	// ---- the gate -----------------------------------------------------------------------------------------------
+	struct Step
+	{
+		bool allow = true;     // true: the engine's estimate may run this frame; false: stay on the current path
+		bool submit = false;   // true: hand the key to the worker now
+		bool pending = false;  // the status line / "preparing" flag: warm-up in flight
+		bool failed = false;   // visible failure: warm-up unavailable or too slow, current path until retry
+		bool bypass = false;   // allowed WITHOUT a compiled warm-up (budget, failures, no key, no cache); visible
+		std::string log;       // a line to log (only on a state change; empty otherwise)
+		std::string status;    // a plain-language status for the fallback / status surfaces (empty = none)
+	};
+
+	// The "Fallbacks engaged" entry: engaged while there is a status, released otherwise.
+	inline FallbackCatalog::Decision FallbackDecision(const std::string& status)
+	{
+		return status.empty() ? FallbackCatalog::Released("motion warm-up") : FallbackCatalog::Engaged("motion warm-up", status);
+	}
+
+	class Gate
+	{
+	public:
+		// The same policy constants as VpRebaseWarmup::Gate.
+		static constexpr double kTimeoutSeconds = 45.0;
+		static constexpr double kRetryFirstSeconds = 5.0;
+		static constexpr double kRetryMaxSeconds = 60.0;
+		static constexpr size_t kMaxReadyKeys = 16;
+		static constexpr int kMaxFailures = 3;
+		static constexpr double kHoldBudgetSeconds = 3.0 * kTimeoutSeconds;
+		static constexpr double kEpochGraceSeconds = 10.0;
+
+		Step Evaluate(bool wanted, const std::string& key, const std::string& label, Status status, double nowSeconds)
+		{
+			Step step;
+			if (!wanted)
+			{
+				announced = false;
+				resumed = true;
+				return step;
+			}
+			if (key.empty())
+				return Skip("the motion contract cannot be keyed", label);
+			skipReason.clear();
+			if (key != activeKey)
+			{
+				activeKey = key;
+				since = nowSeconds;
+				retryAt = 0.0;
+				retrySeconds = kRetryFirstSeconds;
+				announced = false;
+				timedOut = false;
+				failures = 0;
+				bypassLogged = false;
+				resumed = false;
+			}
+			else if (resumed)
+			{
+				since = nowSeconds;
+				resumed = false;
+			}
+			if (IsKnownReady(key) || status == Status::Ready)
+			{
+				Remember(key);
+				if (announced)
+				{
+					char text[160];
+					std::snprintf(text, sizeof(text), "Motion shader warm-up ready for %s after %.1f s; the motion engine starts",
+						label.c_str(), nowSeconds - since);
+					step.log = text;
+					announced = false;
+				}
+				timedOut = false;
+				epochActive = false;
+				epochBypass = false;
+				return step;
+			}
+			if (!epochActive || nowSeconds - epochLast > kEpochGraceSeconds)
+			{
+				epochActive = true;
+				epochStart = nowSeconds;
+				epochBypass = false;
+				epochLogged = false;
+			}
+			epochLast = nowSeconds;
+			if (!epochBypass && nowSeconds - epochStart > kHoldBudgetSeconds)
+				epochBypass = true;
+			if (epochBypass)
+			{
+				char text[200];
+				std::snprintf(text, sizeof(text), "motion shader warm-up for %s did not finish within %.0f s; compiling on demand",
+					label.c_str(), kHoldBudgetSeconds);
+				step.bypass = true;
+				step.status = text;
+				if (!epochLogged)
+				{
+					epochLogged = true;
+					step.log = std::string("Motion shader warm-up for ") + label + " did not finish within " +
+						std::to_string(static_cast<int>(kHoldBudgetSeconds)) + " s of holding; the motion engine now compiles on demand (a stall is possible)";
+				}
+				return step;
+			}
+			if (failures >= kMaxFailures)
+				return FailureBypass(label);
+			step.allow = false;
+			if (status == Status::Failed)
+			{
+				step.failed = true;
+				step.status = "motion engine waiting: shader warm-up for " + label + " failed; current path continues, retrying";
+				if (nowSeconds >= retryAt)
+				{
+					if (++failures >= kMaxFailures) return FailureBypass(label);
+					step.submit = true;
+					retryAt = nowSeconds + retrySeconds;
+					char text[200];
+					std::snprintf(text, sizeof(text), "Motion shader warm-up for %s failed; staying on the current path, retry in %.0f s",
+						label.c_str(), retrySeconds);
+					step.log = text;
+					const double cap = kRetryMaxSeconds;   // by value: a constexpr static member is not ODR-used (C++14)
+					retrySeconds = (std::min)(cap, retrySeconds * 2.0);
+					since = nowSeconds;
+					timedOut = false;
+				}
+				return step;
+			}
+			step.pending = true;
+			if (status == Status::Missing)
+				step.submit = true;
+			if (nowSeconds - since > kTimeoutSeconds)
+			{
+				since = nowSeconds;
+				if (++failures >= kMaxFailures) return FailureBypass(label);
+				timedOut = true;
+				step.log = "Motion shader warm-up for " + label + " is taking too long (" + std::to_string(failures) + " of " +
+					std::to_string(kMaxFailures) + "); staying on the current path until it finishes";
+			}
+			if (timedOut)
+			{
+				step.failed = true;
+				step.pending = false;
+				step.status = "motion engine waiting: shader warm-up for " + label + " is taking too long; current path continues";
+				return step;
+			}
+			if (!announced)
+			{
+				announced = true;
+				step.log = "Motion engine pending shader warm-up for " + label + " (current path continues)";
+			}
+			step.status = "motion engine pending shader warm-up for " + label + " (current path continues)";
+			return step;
+		}
+
+		// The warm-up cannot work for a reason known to the caller (no key, shader cache disabled, no worker): the engine
+		// proceeds on demand, visibly, and the reason is logged once until it changes.
+		Step Skip(const std::string& why, const std::string& label)
+		{
+			Step step;
+			step.bypass = true;
+			step.status = "motion shader warm-up skipped for " + label + " (" + why + "); compiling on demand";
+			if (skipReason != why)
+			{
+				skipReason = why;
+				step.log = "Motion shader warm-up skipped for " + label + ": " + why +
+					"; the motion engine compiles on demand (a stall is possible)";
+			}
+			return step;
+		}
+
+		void NoteReady(const std::string& key) { if (!key.empty()) Remember(key); }
+
+		// A device / settings change: the compiled variants no longer apply.
+		void Reset()
+		{
+			ready.clear();
+			activeKey.clear();
+			announced = false;
+			timedOut = false;
+			failures = 0;
+			bypassLogged = false;
+			resumed = false;
+			epochActive = false;
+			epochBypass = false;
+			epochLogged = false;
+			skipReason.clear();
+		}
+
+		bool IsKnownReady(const std::string& key) const { return std::find(ready.begin(), ready.end(), key) != ready.end(); }
+
+	private:
+		Step FailureBypass(const std::string& label)
+		{
+			Step step;
+			step.bypass = true;
+			step.status = "motion shader warm-up unavailable for " + label + "; compiling on demand";
+			if (!bypassLogged)
+			{
+				bypassLogged = true;
+				step.log = "Motion shader warm-up for " + label + " failed or timed out " + std::to_string(failures) +
+					" times; the motion engine now compiles on demand (a stall is possible)";
+			}
+			return step;
+		}
+		void Remember(const std::string& key)
+		{
+			if (IsKnownReady(key)) return;
+			if (ready.size() >= kMaxReadyKeys) ready.erase(ready.begin());
+			ready.push_back(key);
+		}
+		std::vector<std::string> ready;
+		std::string activeKey;
+		std::string skipReason;
+		double since = 0.0;
+		double retryAt = 0.0;
+		double retrySeconds = kRetryFirstSeconds;
+		double epochStart = 0.0;
+		double epochLast = 0.0;
+		bool announced = false;
+		bool timedOut = false;
+		bool bypassLogged = false;
+		bool resumed = false;
+		bool epochActive = false;
+		bool epochBypass = false;
+		bool epochLogged = false;
+		int failures = 0;
+	};
+}

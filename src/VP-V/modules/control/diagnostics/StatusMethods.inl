@@ -198,6 +198,13 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 	const char* module, const char* command, CString& reply)
 {
 	std::string text;
+	// Fix soak-shader: the render-thread shader-compile counter (any thread; atomics). Not a hub module: it needs the renderer's own state.
+	const ImplState* counted = FindImpl();
+	if (counted && module && command && std::string(module) == "shader_compile" && std::string(command) == "stats")
+	{
+		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Get()).c_str());
+		return true;
+	}
 	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);
 	reply = CString(text.c_str());
 	return handled;

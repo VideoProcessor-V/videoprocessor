@@ -133,6 +133,8 @@
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
 #include <VP-V/modules/scaling/rebase/RebaseDecision.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
+#include <VP-V/modules/motion/estimation/MotionWarmupJob.h>
+#include <VP-V/modules/motion/estimation/ShaderCompileCounter.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/segments/OutputSegments.h>
@@ -541,6 +543,11 @@ struct VpvHostAccess::ImplState
 	double rebaseFactorX = 1.0;
 	std::string rebaseLogged;
 	VpRebaseWarmup::Controller rebaseWarmup;
+	// Fix soak-shader: the motion engine's shader warm-up (a worker compiles into the shared pl_cache before the engine's first estimate)
+	// and the render-thread shader-compile counter (cache growth between the frame's Begin and AfterRender, worker jobs excluded).
+	VpMotionWarmup::Controller motionWarmup;
+	VpShaderCompile::WorkerBracket shaderCompileWorker;
+	VpShaderCompile::RenderCounter shaderCompile;
 	VpDebander::Module debander;
 	VpDebander::Params vpDebandParams;
 	double debandThreshold = 0.0;
@@ -937,6 +944,10 @@ struct VpvHostAccess::ImplState
 		int height,
 		pl_tex (&planes)[2],
 		bool sessionFallback = true);
+	// Fix soak-shader: one call per picture from the entrance planner (MotionWarmupHost.inl).
+	void PlanMotionWarmup(const pl_frame& renderImage, const pl_frame& target);
+	// The motion engine is wanted but its shaders are not compiled yet (the warm-up gate holds the estimate, visibly).
+	bool MotionEstimateHeld() const;
 	void PlanEntrance(
 		pl_frame& renderImage,
 		pl_frame& target,

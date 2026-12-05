@@ -11,6 +11,7 @@
 #include <VP-V/abi/VpvInterfaces.h>
 #include <VP-V/abi/VpvRendererAccess.h>
 #include <VP-V/abi/VpvText.h>
+#include <VP-V/modules/motion/estimation/ShaderCompileStats.h>
 
 #include <atlstr.h>
 #include <string.h>
@@ -245,5 +246,26 @@ namespace VpvCalls
 		const bool handled = i->ToggleDvCompareCapture(sink);
 		status = detail::Text(sink);
 		return handled;
+	}
+
+	// ---- shader-compile counter (fix soak-shader; the module command entry of vpv.modules.v1, no new interface) -----------
+	// The render thread's shader compiles while playing: renderCompiles = objects the renderer's shared cache gained inside
+	// frame windows with no worker job overlapping; ambiguousCompiles = the same with a worker job overlapping; objects = the
+	// cache's object count. Default (no interface, no renderer): false, every output zero. Any thread.
+	template <class Compiles, class Ambiguous, class Objects>
+	inline bool GetShaderCompileStats(IVideoRenderer* renderer, Compiles& renderCompiles, Ambiguous& ambiguousCompiles, Objects& objects)
+	{
+		renderCompiles = Compiles();
+		ambiguousCompiles = Ambiguous();
+		objects = Objects();
+		CString reply;
+		VpShaderCompile::Stats stats;
+		if (!InvokeModuleCommand(renderer, "shader_compile", "stats", reply) ||
+			!VpShaderCompile::ParseStats(std::string(CStringA(reply).GetString()), stats))
+			return false;
+		renderCompiles = static_cast<Compiles>(stats.renderCompiles);
+		ambiguousCompiles = static_cast<Ambiguous>(stats.ambiguousCompiles);
+		objects = static_cast<Objects>(stats.objects);
+		return true;
 	}
 }
