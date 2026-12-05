@@ -2006,7 +2006,7 @@ namespace CameraModel
 										evalThird(bestP);
 									const double thirdRatio = ownCount > 0 ? static_cast<double>(thirdSup) / ownCount : 1.0;
 									const double thirdAmb = 1.0 - RampMath::Clamp01<double>(thirdRatio / 0.5);
-									Params cam = winnerLarger ? cdA.model : lb;
+									Params cam = winnerLarger ? la : lb;
 									if (thirdAmb >= kAmbiguousGate
 										&& Refine(f, own, cam, std::max(1, irls), &F.m_scratchRefineBuf)
 										&& !IsDegenerate(cam, f.pic))
