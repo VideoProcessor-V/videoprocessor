@@ -82,7 +82,10 @@ namespace VpDebander
 		uint64_t HoldSequence() const { return weightSequence; }
 		void SetHoldSequenceForTest(uint64_t sequence) { weightSequence = sequence; }
 		// The grain guard's busy-share texture of a slot's plane (grainGuard on, grainSplit off; null otherwise): the guard parity test.
-		pl_tex GuardTextureForTest(int slot, int plane) const { return (slot >= 0 && slot < kSlots && plane >= 0 && plane < PL_MAX_PLANES) ? guard[slot][plane] : nullptr; }
+		pl_tex GuardTextureForTest(int slot, int plane) const
+		{
+			return (slot >= 0 && slot < kSlots && plane >= 0 && plane < PL_MAX_PLANES) ? guard[slot][plane] : nullptr;
+		}
 		// Fallback coarse tensor texture (allocated only when !useP11) and private low-band texture (allocated only when P10/kBandMemo absent).
 		pl_tex SplitTensorTextureForTest(int slot, int plane) const {
 			return (slot >= 0 && slot < kSlots && plane >= 0 && plane < PL_MAX_PLANES) ? splitTensor[slot][plane] : nullptr;
@@ -147,6 +150,8 @@ namespace VpDebander
 		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
 		int cachedBandRadius[PL_MAX_PLANES] = {};
 		TdProducts::ReadResult tdRead;
-		unsigned long long failures = 0, held = 0, dispatches = 0, bandMemoHits = 0, bandMemoFallbacks = 0, grainGuardHits = 0, grainGuardFallbacks = 0, jndHits = 0, jndFallbacks = 0, edgeMapHits = 0, edgeMapFallbacks = 0;
+		unsigned long long failures = 0, held = 0, dispatches = 0, bandMemoHits = 0, bandMemoFallbacks = 0;
+		unsigned long long grainGuardHits = 0, grainGuardFallbacks = 0, jndHits = 0, jndFallbacks = 0;
+		unsigned long long edgeMapHits = 0, edgeMapFallbacks = 0;
 	};
 }

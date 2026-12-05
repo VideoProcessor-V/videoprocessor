@@ -33,7 +33,9 @@ namespace TextureRestore
 	// constants are repair.grain_split's ONE law (GrainSplit::DefaultParams: 16 px tile, 4 sub-blocks, 4 quiet, 2,
 	// 2.2 / 3.8, kappa 2). Read here by name, never copied; the values are unchanged.
 	constexpr GrainSplit::Params kGrainLaw = GrainSplit::DefaultParams();
-	constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase, kSigma3 = VpUnit::BandFromBase::kSigmaLow;   // band splits (px at <= 2160 lines)
+	// band splits (px at <= 2160 lines)
+	constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase;
+	constexpr double kSigma3 = VpUnit::BandFromBase::kSigmaLow;
 	constexpr double kTilePx = kGrainLaw.blockPx;                     // tile size at <= 2160 lines (x GrainScale)
 	constexpr int kSubBlocks = kGrainLaw.subBlocks;                   // per tile axis (16 sub-blocks)
 	constexpr int kQuietSubBlocks = kGrainLaw.quietSubBlocks;         // the quietest sub-blocks averaged for the grain level
@@ -91,7 +93,10 @@ namespace TextureRestore
 		return 0.5 + 2.5 * (1.0 - q);
 	}
 	// The low-band change allowance (RMS of the change), in the signal's codes.
-	inline double MeanAllowanceCodes(double bitrateQuality, int colorDepth) { return kMeanAllowance * CodingNoiseCodes8(bitrateQuality) * EightBitStep(colorDepth); }
+	inline double MeanAllowanceCodes(double bitrateQuality, int colorDepth)
+	{
+		return kMeanAllowance * CodingNoiseCodes8(bitrateQuality) * EightBitStep(colorDepth);
+	}
 	// The per-frame decay of the reference energies.
 	inline double Decay(double sourceHz)
 	{
