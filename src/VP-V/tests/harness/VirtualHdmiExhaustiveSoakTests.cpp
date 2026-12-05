@@ -157,8 +157,13 @@ namespace
 			WideOf(label + ": Compute-once DUPLICATE detected:\n" + leg.computeOnceDuplicateDetail + LogTail(leg.log)).c_str());
 		Assert::AreEqual(0, leg.exactTokens.computeOnceGpuUnattributed,
 			WideOf(label + ": Compute-once gpu UNATTRIBUTED: " + leg.gpuUnattributedDetail).c_str());
-		if (checkAttribution && leg.gpuPasses >= 0)
+		// A2 (soak-detectors spec section A): VP_DEBUG_COMPUTE_ONCE is on for every Footage phase (FootageSessionEnv), so a
+		// VP-V leg checked for attribution must log its compute-once summary: a missing summary fails closed instead of
+		// silently skipping the attribution bars below.
+		if (checkAttribution)
 		{
+			Assert::IsTrue(leg.gpuPasses >= 0,
+				WideOf(label + ": compute-once summary missing (no \"Compute-once summary\" line in the leg log)\n" + LogTail(leg.log)).c_str());
 			Assert::IsTrue(leg.gpuPasses > 0, WideOf(label + ": GpuAttribution recorded 0 passes").c_str());
 			Assert::AreEqual(0LL, leg.gpuUnattributed,
 				WideOf(label + ": gpuUnattributed=" + std::to_string(leg.gpuUnattributed) +
@@ -168,6 +173,20 @@ namespace
 			WideOf(label + ": unexpected capture count").c_str());
 		Assert::IsTrue(leg.stopAndDestroyMs < 3000.0,
 			WideOf(label + ": Stop()+Destroy() exceeded 3000 ms (" + std::to_string(leg.stopAndDestroyMs) + " ms)").c_str());
+	}
+
+	// A1 (soak-detectors spec section A): the Original pathway never engages compute-once (no GpuCreated notification reaches
+	// ComputeOnceModule on Original), so its leg log has no compute-once report or summary and the parser keeps gpuPasses at -1.
+	// Asserted unconditionally (the old guarded "gpuPasses >= 0 -> 0" form could never run). The parser's non-vacuity is the
+	// VP-V twin of the same run, held to a summary with gpuPasses > 0 by AssertLegHealthy (A2).
+	void AssertOriginalLegHasNoComputeOnce(const std::string& label, const SoakLegResult& leg)
+	{
+		Assert::IsFalse(leg.log.empty(), WideOf(label + ": the leg log was not read").c_str());
+		Assert::AreEqual(-1LL, leg.gpuPasses,
+			WideOf(label + ": Original pathway must not engage compute-once (gpu-passes " + std::to_string(leg.gpuPasses) + ")").c_str());
+		for (const std::string& line : leg.log)
+			Assert::IsTrue(line.find("Compute-once report") == std::string::npos && line.find("Compute-once summary") == std::string::npos,
+				WideOf(label + ": Original pathway must not engage compute-once: " + line).c_str());
 	}
 
 	// H4: Enforces GPU percentile budgets strictly on AC + steady P0 clocks; visibly labels report-only
@@ -2074,7 +2093,8 @@ namespace VideoProcessorTest
 				optRefOrig.latencySampleStride = 4;
 				optRefOrig.captureAtFrames = { 12 };
 				const SoakLegResult refOrig = RunSoakLeg(optRefOrig, { pool24[0] }, env.nvMon, env.cfgPath);
-				AssertLegHealthy(optRefOrig.name, refOrig, 1u);
+				AssertLegHealthy(optRefOrig.name, refOrig, 1u, /*checkAttribution=*/false);
+				AssertOriginalLegHasNoComputeOnce(optRefOrig.name, refOrig);
 				const std::string cleanOrigSha = VerifyCaptureJson(refOrig.captureJsons[0], 1920, 1080).sha256;
 
 				// 20x live dither_need: auto <-> off toggles inside ONE renderer (MUST-5)
@@ -2159,7 +2179,8 @@ namespace VideoProcessorTest
 				optLiveOrig.queueStartupPolicy = 1;
 				optLiveOrig.queueSteadyPolicy = 1;
 				const SoakLegResult postOrig = RunSoakLeg(optLiveOrig, { pool24[0] }, env.nvMon, env.cfgPath);
-				AssertLegHealthy(optLiveOrig.name, postOrig, 1u);
+				AssertLegHealthy(optLiveOrig.name, postOrig, 1u, /*checkAttribution=*/false);
+				AssertOriginalLegHasNoComputeOnce(optLiveOrig.name, postOrig);
 				const std::string postOrigSha = VerifyCaptureJson(postOrig.captureJsons[0], 1920, 1080).sha256;
 				Assert::AreEqual(cleanOrigSha, postOrigSha,
 					L"Phase 10a: Original pathway after VP-V -> Original flip was not bit-exact to clean Original (blank_left/appearance/led_drive leaked?)");
@@ -4059,9 +4080,7 @@ namespace VideoProcessorTest
 						optCleanOrig.captureAtFrames = { 10 };
 						const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
 						AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u, /*checkAttribution=*/false);
-						if (legCleanOrig.gpuPasses >= 0)
-							Assert::AreEqual(0LL, legCleanOrig.gpuPasses,
-								WideOf(optCleanOrig.name + ": Original pathway must record 0 VP-V GPU attribution passes").c_str());
+						AssertOriginalLegHasNoComputeOnce(optCleanOrig.name, legCleanOrig);
 						const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
 						Assert::IsTrue(cvCleanOrig.valid);
 						cleanOrigSha = cvCleanOrig.sha256;
@@ -4358,9 +4377,7 @@ namespace VideoProcessorTest
 						optOrig.captureAtFrames = { 10 };
 						const SoakLegResult legOrig = RunSoakLeg(optOrig, { baseFrame }, env.nvMon, env.cfgPath);
 						AssertLegHealthy(optOrig.name, legOrig, 1u, /*checkAttribution=*/false);
-						if (legOrig.gpuPasses >= 0)
-							Assert::AreEqual(0LL, legOrig.gpuPasses,
-								WideOf(optOrig.name + ": Original pathway must record 0 VP-V GPU attribution passes").c_str());
+						AssertOriginalLegHasNoComputeOnce(optOrig.name, legOrig);
 						const CaptureVerification cvFlippedOrig = VerifyCaptureJson(legOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
 						Assert::IsTrue(cvFlippedOrig.valid);
 						DeleteCaptureFiles(legOrig.captureJsons[0]);
