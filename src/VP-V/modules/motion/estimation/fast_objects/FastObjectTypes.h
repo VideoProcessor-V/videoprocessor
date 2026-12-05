@@ -825,6 +825,12 @@ namespace FastObjects
 		}
 	};
 
+	// FC #10: the effective storm ceiling, computed once for the tracker and the trajectory.
+	inline uint32_t StormCeilingFor(const Config& cfg)
+	{
+		return std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs);   // VPV-FALLBACK none: config clamp; every storm veto is counted (diag.stormSuppressed)
+	}
+
 	// Exact count of 4x4 half-res cells spanning the active picture rectangle (shared CPU/GPU derivation).
 	inline int ActivePictureCellCount(const CameraModel::Rect& pic, double scale)
 	{
