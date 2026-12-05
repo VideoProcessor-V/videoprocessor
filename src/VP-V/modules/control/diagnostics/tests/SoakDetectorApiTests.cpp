@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Soak-detector fixes (D:\codex\vp-handover\p3-audit\soak-detectors-spec.md): the tests that need the NEW interfaces of the
+// Soak-detector fixes (soak-detectors-spec.md): the tests that need the NEW interfaces of the
 // spec. Kept in their own file so the other red tests of the package still build and run on c9a7edae8 without them (this
 // file does not compile there: that is its expected red).
 //

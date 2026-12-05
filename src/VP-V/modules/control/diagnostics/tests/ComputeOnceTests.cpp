@@ -534,7 +534,7 @@ namespace ComputeOnceTestsNs
 		}
 	};
 
-	// ---- Soak-detector fixes, section B (D:\codex\vp-handover\p3-audit\soak-detectors-spec.md, B-T1 .. B-T9) -----------------
+	// ---- Soak-detector fixes, section B (soak-detectors-spec.md, B-T1 .. B-T9) -----------------
 	// CPU tests on the real GpuAttribution::Registry and its seed rules. A seed Owner row must not take a pass away from the
 	// dispatch's own default owner (B-P1); "(unknown shader)" is no longer Bill's pathway (B-P3); the sigma-delta's own motion
 	// search is a hidden copy of the motion engine, unit U22 (B-P5, lead decision: U22 for all three passes).
