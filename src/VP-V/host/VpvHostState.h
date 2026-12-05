@@ -1568,6 +1568,13 @@ namespace VpvHostStore
 		return it != RendererMap().end() ? it->second.get() : nullptr;
 	}
 
+	// True while a VP-V RendererState exists for this renderer address. Only Vpv::Renderer creates one (its constructor); a plain
+	// LibplaceboVideoRenderer never gets one (every host hook reads the pathway first and a renderer without state is Original).
+	inline bool HasRendererState(const LibplaceboVideoRenderer* billRenderer)
+	{
+		return FindRenderer(billRenderer) != nullptr;
+	}
+
 	inline void DestroyRenderer(const LibplaceboVideoRenderer* billRenderer) noexcept
 	{
 		if (!billRenderer)
