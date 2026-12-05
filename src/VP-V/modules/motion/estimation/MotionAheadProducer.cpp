@@ -269,11 +269,21 @@ namespace MotionAhead
 	}
 
 	// ---- P-NVOF-SPLIT (owner decision 2026-12-05): the camera stream's own NVOF session ------------------------------------------
-	void Producer::SetCameraSessionState(CameraSessionState state, const std::string& why)
+	// The ONE construction site of an NVOF session in this file. The producer is the sole owner of NVOF sessions (rule 21, one motion
+	// source); the camera stream's session is its sub-session by owner decision P-NVOF-SPLIT 2026-12-05. The kind is passed at Open
+	// (SessionKind::Engine for the shared stream, ::Camera for the camera stream), so the runtime guard NvOpticalFlow::Sessions still
+	// counts them apart and bounds them to one Engine and one Camera per GPU.
+	std::unique_ptr<NvOpticalFlow::Engine> Producer::MakeEngine()
+	{
+		return std::make_unique<NvOpticalFlow::Engine>();
+	}
+
+	void Producer::SetCameraSessionState(CameraSessionState state, const std::string& why, bool bySeam)
 	{
 		std::lock_guard<std::mutex> lock(cameraMutex);
 		cameraState = state;
 		cameraError = why;
+		cameraFailedBySeam = bySeam && state == CameraSessionState::Failed;
 	}
 
 	Producer::CameraSessionState Producer::CameraSession() const
@@ -298,6 +308,7 @@ namespace MotionAhead
 		if (!on)
 		{
 			cameraState = CameraSessionState::NotWanted;   // the worker closes the session (engine, textures, VRAM) at its next pair
+			cameraFailedBySeam = false;
 			return;
 		}
 		// A false -> true change is a retry point (Producer.h): a failed open is tried again here, never every frame.
@@ -329,9 +340,11 @@ namespace MotionAhead
 		{
 			cameraState = CameraSessionState::Failed;
 			cameraError = why;
+			cameraFailedBySeam = true;
 		}
 		else
 		{
+			cameraFailedBySeam = false;
 			cameraError.clear();
 			cameraState = cpuOnlyForTest.load(std::memory_order_acquire) ? CameraSessionState::Open : CameraSessionState::Opening;
 		}
@@ -361,10 +374,10 @@ namespace MotionAhead
 		{
 			cameraState = CameraSessionState::Failed;
 			cameraError = why;
+			cameraFailedBySeam = true;
 		}
-		else if (cameraState == CameraSessionState::Failed && (cameraError == "forced by test" ||
-			cameraError == "video memory (VRAM) refused it: forced short by test"))
-			ApplyForcedCameraStateLocked();
+		else if (cameraState == CameraSessionState::Failed && cameraFailedBySeam)
+			ApplyForcedCameraStateLocked();   // the seam that caused the failure is off: forgotten (retry point d)
 	}
 
 	// Start / StartForTest: the camera state follows what is wanted now, a failed open is forgotten (the retry point for a re-plan).
@@ -375,14 +388,17 @@ namespace MotionAhead
 		std::lock_guard<std::mutex> lock(cameraMutex);
 		cameraError.clear();
 		if (!cameraConsumes.load(std::memory_order_acquire))
+		{
 			cameraState = CameraSessionState::NotWanted;
+			cameraFailedBySeam = false;
+		}
 		else
 			ApplyForcedCameraStateLocked();
 	}
 
-	void Producer::FailCameraSession(const std::string& why)
+	void Producer::FailCameraSession(const std::string& why, bool bySeam)
 	{
-		SetCameraSessionState(CameraSessionState::Failed, why);
+		SetCameraSessionState(CameraSessionState::Failed, why, bySeam);
 		// VPV-FALLBACK nvof camera session: shown by VectorEngine (FallbackCatalog::NvofCameraSession); this line only logs the cause
 		DebugLog::Log("Motion ahead: the camera fit's own optical-flow session is unavailable: %s", why.c_str());
 	}
@@ -453,7 +469,7 @@ namespace MotionAhead
 		cameraTriedH = halfH;
 		if (forced)
 		{
-			FailCameraSession(forcedWhy);
+			FailCameraSession(forcedWhy, true);
 			return false;
 		}
 		// Bytes this session holds in video memory: its forward / backward flow and cost textures. NvOpticalFlow::RingBytes (MV7) is the
@@ -503,7 +519,7 @@ namespace MotionAhead
 			FailCameraSession(outOfMemory ? "video memory (VRAM) refused it: cannot create its textures" : "cannot create its textures");
 			return false;
 		}
-		cameraEngine = std::make_unique<NvOpticalFlow::Engine>();
+		cameraEngine = MakeEngine();
 		if (!cameraEngine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Camera))
 		{
 			const std::string why2 = cameraEngine->LastError();
@@ -1411,7 +1427,7 @@ namespace MotionAhead
 			if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)))
 				return fail("cannot create its event query");
 		}
-		engine = std::make_unique<NvOpticalFlow::Engine>();
+		engine = MakeEngine();
 		if (!engine->Open(device, context, halfW, halfH, preset, true))
 			return fail(engine->LastError());
 		sizeW = halfW;
