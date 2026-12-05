@@ -31,9 +31,17 @@
 #include <process.h>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+// CONTRACT (Addendum 2, pinned): struct CameraLink::P7SlotRead (complete at the package tip through GuidanceContext.h). Declared here so
+// the provider probe below names it at the base too, where it does not exist.
+namespace CameraLink
+{
+	struct P7SlotRead;
+}
 
 namespace VideoProcessorTest
 {
@@ -118,6 +126,44 @@ namespace VideoProcessorTest
 				Sync(seq);
 			}
 		};
+
+		template <class T, class = void>
+		struct IsComplete : std::false_type {};
+		template <class T>
+		struct IsComplete<T, decltype(void(sizeof(T)))> : std::true_type {};
+
+		// P-CAMERA-ACQUIRE (pinned, integrator 2026-12-05): GuidanceContext.h
+		//   using P7SlotReader = std::function<bool(uint64_t recordSeq, bool withBlocks, P7SlotRead& out)>;
+		//   MakeContextProvider(engine, link, p4, renderThread, flowMayBeResident, P7SlotReader p7Slot = nullptr)
+		// The provider reads camera(N) (its pairFrom, its block grid) from the P7 slot through the reader; here the reader reads the fake
+		// link's P7SlotFeed with ReadP7Slot. Detected: at the base the parameter does not exist and the provider reads the link (unchanged).
+		namespace ProviderProbe
+		{
+			using namespace ::CameraLink;
+			using Provider = std::function<bool(uint64_t, PairContext&)>;
+			template <class R, typename std::enable_if<IsComplete<R>::value, int>::type = 0>
+			auto Make(VpMotion::IVectorEngine* engine, ICameraLink& link, P4Reader p4, std::function<bool()> render,
+				std::function<bool()> flow, VpSkeleton::LaneLeaseSource slot, int)
+				-> decltype(MakeContextProvider(engine, link, p4, render, flow, std::function<bool(uint64_t, bool, R&)>()))
+			{
+				std::function<bool(uint64_t, bool, R&)> reader = [slot](uint64_t recordSeq, bool, R& out) {
+					return ReadP7Slot(slot(), recordSeq, out);
+				};
+				return MakeContextProvider(engine, link, p4, render, flow, reader);
+			}
+			template <class R>
+			Provider Make(VpMotion::IVectorEngine* engine, ICameraLink& link, P4Reader p4, std::function<bool()> render,
+				std::function<bool()> flow, VpSkeleton::LaneLeaseSource, long)
+			{
+				return MakeContextProvider(engine, link, p4, render, flow);
+			}
+		}
+
+		ProviderProbe::Provider ProviderFromSlot(VpMotion::IVectorEngine* engine, WireLink& link, CameraLink::P4Reader p4,
+			std::function<bool()> render = nullptr, std::function<bool()> flow = nullptr)
+		{
+			return ProviderProbe::Make<CameraLink::P7SlotRead>(engine, link, std::move(p4), std::move(render), std::move(flow), link.feed.Source(), 0);
+		}
 
 		void PansAt(WireLink& l, std::initializer_list<uint64_t> seqs)
 		{
@@ -713,7 +759,8 @@ namespace VideoProcessorTest
 			CameraLink::PairContext facts;
 			facts.cut = true; facts.fade = true; facts.flash = true;
 			facts.fadeGain = 0.5; facts.fadeOffset = 3; facts.nextPairSeconds = 0.04; facts.ancientStamp = true;
-			auto provider = CameraLink::MakeContextProvider(&engine, link,
+			// Addendum 2: camera(N) reaches the provider through the pinned P7 slot reader (ProviderFromSlot).
+			auto provider = ProviderFromSlot(&engine, link,
 				[&](uint64_t, CameraLink::PairContext& out) { if (!published) return false; out = facts; return true; },
 				[]() { return true; });
 			CameraLink::PairContext ctx;
@@ -792,7 +839,8 @@ namespace VideoProcessorTest
 			engine.view.gridW = 4;
 			engine.view.gridH = 2;
 			engine.view.blockSize = bd->gridW * bd->blockSize / 4.0;   // the 4 x 2 cells cover the picture
-			auto provider = CameraLink::MakeContextProvider(&engine, link,
+			// Addendum 2: camera(1)'s block grid reaches the provider through the pinned P7 slot reader (ProviderFromSlot).
+			auto provider = ProviderFromSlot(&engine, link,
 				[](uint64_t, CameraLink::PairContext&) { return true; }, []() { return true; });
 			CameraLink::PairContext ctx;
 			ctx.recordSeq = 1;

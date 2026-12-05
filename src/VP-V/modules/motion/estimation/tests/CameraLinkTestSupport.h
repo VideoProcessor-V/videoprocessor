@@ -201,6 +201,18 @@ namespace CameraLinkTest
 	template <class T>
 	bool TrySetP7Source(T&, VpSkeleton::LaneLeaseSource, long) { return false; }
 
+	// P-CAMERA-ACQUIRE (pinned, integrator 2026-12-05): `GuidanceScheduler::SetP7Source(LaneLeaseSource source, LaneLeaseSource bridge = {})`:
+	// the on-time lane's P7 first, the lag bridge's P7 read only when the on-time slot is empty. Detected like TrySetP7Source.
+	template <class T>
+	auto TrySetP7Sources(T& target, VpSkeleton::LaneLeaseSource source, VpSkeleton::LaneLeaseSource bridge, int)
+		-> decltype(target.SetP7Source(source, bridge), bool())
+	{
+		target.SetP7Source(std::move(source), std::move(bridge));
+		return true;
+	}
+	template <class T>
+	bool TrySetP7Sources(T&, VpSkeleton::LaneLeaseSource, VpSkeleton::LaneLeaseSource, long) { return false; }
+
 	// P-CAMERA-ACQUIRE (pinned contract): CameraMotion::blockGridW / blockGridH (the label grid carried by the CRD3 P7 slot record). Sets
 	// them when they exist (true), else nothing (false, the base).
 	template <class M>
