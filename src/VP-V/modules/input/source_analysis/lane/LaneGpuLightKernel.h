@@ -113,6 +113,21 @@ namespace VpLaneProducts
 		// no LUT fingerprint, so the integrator sets it when it knows better. Default 1.
 		void SetFrameGate(float gate) { m_gate = gate; }
 
+		// E3b-2: the crop form (regions/P12CropFill.h). The SAME law and shader text as Step (one shared RunPass), over the grids of
+		// a P11 CROP product (rect-anchored, rectW x rectH picture): the LUT, stand-ins and settings are this kernel's own; the
+		// one-pole history (m_history) is NOT touched (the crop owner holds its own per-rect state). Render thread only.
+		struct CropRun
+		{
+			pl_dispatch dispatch = nullptr;
+			pl_timer timer = nullptr;
+			int rectW = 0, rectH = 0;   // the rect's size in plane pixels (the picture the window sigma is derived from)
+			int B = 0, gw = 0, gh = 0;  // block edge and the rect-anchored grid
+			pl_tex s0 = nullptr, s3 = nullptr, s4 = nullptr;   // the crop P11 grids (terms 0 / 3 / 4)
+			pl_tex prev = nullptr;                              // the previous frame's crop P12 grid of the same rect (null = reset)
+			pl_tex out = nullptr;                               // the output grid (rgba32f, gw x gh)
+		};
+		bool RunCrop(pl_gpu gpu, const CropRun& run, std::string& why);
+
 		uint32_t Generation() const { return m_generation; }
 		const std::string& LutFingerprint() const { return m_fingerprint; }
 		// The last Step: the full per-block mode (false = frame level / code only), whether the previous frame was used.
@@ -132,8 +147,17 @@ namespace VpLaneProducts
 		bool Fail(KernelContext& c, const std::string& why);
 		bool EnsureDummy(pl_gpu gpu);
 		bool EnsureLut(pl_gpu gpu);
-		bool FullRecorded(uint64_t seq) const;
-		void Record(uint64_t seq, bool full);
+		bool FullRecorded(uint64_t epoch, uint64_t seq) const;
+		// The one pass of P12 (Step and RunCrop): the vars / descriptors and the dispatch, the law's single text.
+		struct PassIn
+		{
+			pl_dispatch dispatch; pl_timer timer; int gw, gh;
+			pl_tex s0, s3, s4, prev, out;
+			float frameJ, frameVOut, frameConf, alpha, sigma;
+			int radius, reset, mode;
+		};
+		bool RunPass(const PassIn& in);
+		void Record(uint64_t epoch, uint64_t seq, bool full);
 
 		// The S0 / S3 / S4 / previous-frame stand-ins (1 x 1, never read in the modes that bind them). FOUR textures, not one:
 		// libplacebo refuses to bind one object to two descriptors of a pass (the frame-level pass binds all four stand-ins).
@@ -159,6 +183,8 @@ namespace VpLaneProducts
 		bool m_lastFull = true;
 		bool m_lastUsedPrev = false;
 		bool m_resetUnexpected = false;
-		std::vector<std::pair<uint64_t, bool>> m_history;   // (seq, made in the full mode), newest last, bounded
+		// LN-3: keyed by (epoch, seq): a resync that keeps seq continuous but bumps the epoch must not feed the one-pole.
+		struct HistoryEntry { uint64_t epoch; uint64_t seq; bool full; };
+		std::vector<HistoryEntry> m_history;   // (epoch, seq, made in the full mode), newest last, bounded
 	};
 }

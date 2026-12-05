@@ -97,11 +97,12 @@ namespace DvDolbyStyle
 
 	Mode ParseMode(const std::string& value);
 
-	// The fallback's own name: bt2390, with the luminance trims only when dv_trims is on.
-	std::string FallbackName(bool trimsOn);
+	// The fallback's own name: the configured libplacebo curve (it stays in force when Dolby-style cannot run), with
+	// the luminance trims only when dv_trims is on: "<curve>" / "<curve> + trims".
+	std::string FallbackName(bool trimsOn, const std::string& libplaceboCurve);
 
 	// "DV tone mapping: Dolby-style (approx.)" [+ "; L1 missing -> mid-range fallback"] /
-	// "... libplacebo (<curve>)" / "... bt2390 [+ trims] (Dolby-style could not run: why)".
+	// "... libplacebo (<curve>)" / "... <curve> [+ trims] (Dolby-style could not run: why)".
 	std::string StatusText(Mode requested, bool running, const std::string& libplaceboCurve, const std::string& fallbackReason,
 		bool trimsOn = true, bool l1Missing = false);
 

@@ -705,18 +705,33 @@ namespace Tests
 			Assert::IsTrue(W1DescaleRef::MemEq(rReused.ewaMarginOverSeparable, rFresh.ewaMarginOverSeparable));
 			Assert::IsTrue(W1DescaleRef::MemEq(rReused.baselineRms, rFresh.baselineRms));
 
-			// Original pathway forces ChainEstimator OFF:
+			// Original pathway forces ChainEstimator OFF. LS-IN-SIDT2 B8: the genuine EWA-Jinc3 plane of test 2 (same latent seed, which
+			// verifies on one Feed there) IS delivered while Original is on (before, no frame was submitted, so the zero counter could
+			// not fail); the same estimator then leaves Original and verifies the next delivery of that plane (negative control).
 			{
+				const std::vector<double> latent1080 = BuildLatent2D(1920, 1080, 0x6601ull);
+				const ChainFx::Plane ewaPlane = Upscale2xEwaJinc3(latent1080, 1920, 1080);
 				ChainFx::ManualClock clk;
 				clk.Set(1000.0);
 				C::EstimatorSettings cfg;
+				cfg.outputStepOverride = 1;
 				cfg.ewaJinc.enabled = true;
 				C::ChainEstimator est(cfg, clk.Fn());
 				est.SetSynchronous(true);
 				est.SetMode(C::EstimatorMode::On);
 				est.SetOriginalPathway(true);
 				Assert::IsFalse(est.Running());
-				Assert::AreEqual(uint64_t(0), est.GetCounters().ewaJincVerifications);
+				ChainFx::Feed(est, ewaPlane, 1, 1.0);
+				Assert::AreEqual(uint64_t(0), est.GetCounters().evaluations, L"Original pathway: a delivered frame is not evaluated");
+				Assert::AreEqual(uint64_t(0), est.GetCounters().ewaJincVerifications,
+					L"Original pathway: a delivered EWA-Jinc3 frame is not verified");
+
+				est.SetOriginalPathway(false);
+				Assert::IsTrue(est.Running());
+				clk.Set(2500.0);
+				ChainFx::Feed(est, ewaPlane, 2, 2.5);
+				Assert::IsTrue(est.GetCounters().ewaJincVerifications >= 1u,
+					L"negative control: leaving Original, the same EWA-Jinc3 plane is verified (bar as in test 2: one frame, >= 1)");
 				est.Stop();
 			}
 
@@ -775,6 +790,20 @@ namespace Tests
 			const double ulpShift = std::nextafter(vrLive.candidates[1].stat, vrLive.candidates[1].stat - 1.0);
 			Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[1].stat, ulpShift),
 				L"negative control: 1-ULP perturbation must fail W1DescaleRef::MemEq");
+
+			// LS-IN-SIDT2 B16: mutated-verifier control. The whole live-vs-W1 comparison passes on the real pair and FAILS against a
+			// W1 verifier whose arithmetic was changed by one setting (epsCodes doubled: the numerical floor added in quadrature to
+			// every line's rms, so every lineStat / floorCodes moves), on the same input. This shows the comparison detects a real
+			// verifier change, which the 1-ULP control above (MemEq on a hand-made value) cannot.
+			const wchar_t* realMismatch = W1DescaleRef::FirstVerifyMismatch(vrLive, vrW1);
+			Assert::IsTrue(realMismatch == nullptr, realMismatch);
+			C::VerifierSettings mutVs = defVs;
+			mutVs.epsCodes = 2.0 * defVs.epsCodes;
+			W1DescaleRef::DescaleVerifierW1 w1MutVer(mutVs);
+			C::VerifyResult vrMut;
+			Assert::IsTrue(w1MutVer.Evaluate(subPxLs, candsW1, 3, defOpt, vrMut));
+			Assert::IsTrue(W1DescaleRef::FirstVerifyMismatch(vrLive, vrMut) != nullptr,
+				L"negative control: a verifier with epsCodes doubled must fail the live-vs-W1 comparison");
 		}
 	};
 }

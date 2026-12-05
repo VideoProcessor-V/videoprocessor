@@ -1,7 +1,8 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// D5-QK K1: the P13 unpack kernel (SourceUnpackGpu) against the PRODUCTION CPU decoders, sample for sample:
+// D5-QK K1: the P13 unpack kernel (the production entry SourceUnpack::UnpackToTarget since LS-IN-CAP item 1) against the
+// PRODUCTION CPU decoders, sample for sample:
 // AnalysisLumaSource::Sample().luma << 6 for P010 / P210 / v210 / UYVY / HDYC, DvTunnelTapLaw::Tap16 for the DV tunnel.
 // Runs on WARP by default (the fixture's device). Fed through a real early-upload style rgba8 texture and through
 // the host-bytes route; padded strides, odd and mid-group widths.
@@ -27,12 +28,16 @@ namespace VideoProcessorTest
 	TEST_CLASS(SourceUnpackGpuTests)
 	{
 	public:
+		// LS-IN-CAP item 1 (IN-A-05): the harness drives the PRODUCTION entry, SourceUnpack::UnpackToTarget (the one the
+		// P13 owner fill calls), into a caller-owned host-readable R16 plane; the SourceUnpackGpu class is not used here.
 		struct Harness
 		{
 			TargetLutGpuFixture fixture;
-			std::unique_ptr<SourceUnpack::SourceUnpackGpu> unpack;
+			pl_dispatch dispatch = nullptr;
 			pl_tex plane = nullptr;
 			pl_gpu gpu = nullptr;
+			SourceUnpack::Cause cause = SourceUnpack::Cause::None;
+			std::string error;
 			uint32_t seed = 0x9e3779b9u;
 
 			bool Init()
@@ -40,12 +45,47 @@ namespace VideoProcessorTest
 				if (!fixture.Create())
 					return false;
 				gpu = fixture.Gpu();
-				unpack.reset(new SourceUnpack::SourceUnpackGpu(fixture.Log(), gpu));
-				unpack->SetHostReadableForTest(true);
-				return true;
+				dispatch = pl_dispatch_create(fixture.Log(), gpu);
+				return dispatch != nullptr;
 			}
-			~Harness() { if (gpu) pl_tex_destroy(gpu, &plane); }
+			~Harness()
+			{
+				if (gpu)
+				{
+					pl_tex_destroy(gpu, &plane);
+					// The fixture's pl_gpu goes with the harness: drop its cached DV range table first, so a later
+					// fixture that happens to get the same pl_gpu address never meets this one's table.
+					SourceUnpack::ResetRangeTableCacheForTest(gpu);
+				}
+				pl_dispatch_destroy(&dispatch);
+			}
 			uint32_t Next() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
+
+			// The caller-owned target: R16 unorm, storable, host-readable, width x height (recreated on a size change).
+			bool EnsurePlane(int width, int height)
+			{
+				pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16,
+					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+				if (!r16 || width <= 0 || height <= 0)
+					return false;
+				pl_tex_params params{};
+				params.w = width;
+				params.h = height;
+				params.format = r16;
+				params.sampleable = true;
+				params.storable = true;
+				params.host_readable = true;
+				return pl_tex_recreate(gpu, &plane, &params);
+			}
+
+			// One production unpack into `plane`; false with LastCause() / LastError() as UnpackToTarget reports them.
+			bool Unpack(const SourceUnpack::Request& request, const void* data, pl_tex uploaded)
+			{
+				Assert::IsTrue(EnsurePlane(request.width, request.height), L"cannot create the caller-owned R16 plane");
+				return SourceUnpack::UnpackToTarget(gpu, dispatch, request, data, uploaded, plane, &cause, &error);
+			}
+			SourceUnpack::Cause LastCause() const { return cause; }
+			const std::string& LastError() const { return error; }
 
 			std::vector<uint16_t> Download()
 			{
@@ -61,8 +101,8 @@ namespace VideoProcessorTest
 			void RunBoth(const SourceUnpack::Request& request, const std::vector<uint8_t>& raw,
 				const std::function<void(const std::vector<uint16_t>&, const wchar_t*)>& check)
 			{
-				Assert::IsTrue(unpack->Unpack(request, raw.data(), nullptr, &plane),
-					(L"host route: " + ExtendedRangeGpuProbe::ToWide(unpack->LastError())).c_str());
+				Assert::IsTrue(Unpack(request, raw.data(), nullptr),
+					(L"host route: " + ExtendedRangeGpuProbe::ToWide(LastError())).c_str());
 				Assert::AreEqual(request.width, plane->params.w);
 				Assert::AreEqual(request.height, plane->params.h);
 				check(Download(), L"host route");
@@ -81,8 +121,8 @@ namespace VideoProcessorTest
 				up.ptr = const_cast<uint8_t*>(raw.data());
 				up.row_pitch = request.rowBytes;
 				Assert::IsTrue(pl_tex_upload(gpu, &up));
-				Assert::IsTrue(unpack->Unpack(request, nullptr, early, &plane),
-					(L"early route: " + ExtendedRangeGpuProbe::ToWide(unpack->LastError())).c_str());
+				Assert::IsTrue(Unpack(request, nullptr, early),
+					(L"early route: " + ExtendedRangeGpuProbe::ToWide(LastError())).c_str());
 				check(Download(), L"early route");
 				pl_tex_destroy(gpu, &early);
 			}
@@ -436,7 +476,8 @@ namespace VideoProcessorTest
 			dvFull.fullRange = true;
 			Assert::IsTrue(Validate(dvFull) == Cause::None, L"positive control: full-range DvTunnel is accepted");
 
-			// Cause::UploadedSizeDiffers & Cause::FullRangeYuv through Unpack() on WARP: LastCause() and LastError() are populated.
+			// Cause::UploadedSizeDiffers & Cause::FullRangeYuv through the production UnpackToTarget on WARP: the cause and
+			// the error text are populated.
 			Harness h;
 			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
 			{
@@ -447,9 +488,9 @@ namespace VideoProcessorTest
 				fullReq.rowBytes = 128;
 				fullReq.fullRange = true;
 				std::vector<uint8_t> raw(128 * 8, 0);
-				Assert::IsFalse(h.unpack->Unpack(fullReq, raw.data(), nullptr, &h.plane));
-				Assert::IsTrue(h.unpack->LastCause() == Cause::FullRangeYuv);
-				Assert::AreEqual(std::string("full-range yuv"), h.unpack->LastError());
+				Assert::IsFalse(h.Unpack(fullReq, raw.data(), nullptr));
+				Assert::IsTrue(h.LastCause() == Cause::FullRangeYuv);
+				Assert::AreEqual(std::string("full-range yuv"), h.LastError());
 			}
 			{
 				Assert::AreEqual(std::string("uploaded size"), std::string(CauseName(Cause::UploadedSizeDiffers)));
@@ -471,18 +512,54 @@ namespace VideoProcessorTest
 					tp.sampleable = true;
 					pl_tex badUploaded = pl_tex_create(h.gpu, &tp);
 					Assert::IsNotNull(badUploaded);
-					const bool ok = h.unpack->Unpack(validReq, nullptr, badUploaded, &h.plane);
+					const bool ok = h.Unpack(validReq, nullptr, badUploaded);
 					pl_tex_destroy(h.gpu, &badUploaded);
-					Assert::IsFalse(ok, L"mismatched uploaded texture dimensions must fail Unpack");
-					Assert::IsTrue(h.unpack->LastCause() == Cause::UploadedSizeDiffers);
-					Assert::IsFalse(h.unpack->LastError().empty());
+					Assert::IsFalse(ok, L"mismatched uploaded texture dimensions must fail UnpackToTarget");
+					Assert::IsTrue(h.LastCause() == Cause::UploadedSizeDiffers);
+					Assert::IsFalse(h.LastError().empty());
 				}
 			}
 		}
 
+		// One luma sample decoded from the format definitions (never from the kernel's GLSL), MSB-aligned in 16 bits:
+		//   Planar16  P010 / P210 little-endian word16, the 10-bit code is its top ten bits: (w >> 6) << 6
+		//   V210      SMPTE v210 group of six pixels in four little-endian words: Y0 w0[10..19], Y1 w1[0..9], Y2 w1[20..29],
+		//             Y3 w2[10..19], Y4 w3[0..9], Y5 w3[20..29]; code << 6
+		//   Uyvy8     U Y0 V Y1 per four bytes; byte << 8
+		//   DvTunnel  the independent wire-bit unpacker above (HDMI 1.4a 6.5.4, BT.2100 narrow law for full range)
+		static uint16_t IndependentLuma16(const SourceUnpack::Request& req, const std::vector<uint8_t>& raw, int x, int y)
+		{
+			const uint8_t* row = raw.data() + req.rowBytes * static_cast<size_t>(y);
+			auto word32 = [row](size_t byteOffset) {
+				return uint32_t(row[byteOffset]) | (uint32_t(row[byteOffset + 1]) << 8) | (uint32_t(row[byteOffset + 2]) << 16) |
+					(uint32_t(row[byteOffset + 3]) << 24);
+			};
+			switch (req.packing)
+			{
+			case SourceUnpack::Packing::Planar16:
+			{
+				const uint32_t w16 = uint32_t(row[size_t(x) * 2]) | (uint32_t(row[size_t(x) * 2 + 1]) << 8);
+				return static_cast<uint16_t>((w16 >> 6) << 6);
+			}
+			case SourceUnpack::Packing::V210:
+			{
+				static const int kYWord[6] = { 0, 1, 1, 2, 3, 3 };
+				static const int kYShift[6] = { 10, 0, 20, 10, 0, 20 };
+				const int k = x % 6;
+				const uint32_t w = word32(size_t(x / 6) * 16 + size_t(kYWord[k]) * 4);
+				return static_cast<uint16_t>(((w >> kYShift[k]) & 1023u) << 6);
+			}
+			case SourceUnpack::Packing::Uyvy8:
+				return static_cast<uint16_t>(uint32_t(row[size_t(x / 2) * 4 + ((x & 1) != 0 ? 3 : 1)]) << 8);
+			default:
+				return UnpackWireDvTap16(row + size_t(x) * 4, req.container, req.rgbBitAlignment, req.fullRange);
+			}
+		}
+
 		// W5-4a (G5 / G8 / SA10): SourceUnpack::UnpackToTarget unpacks directly into a caller-owned R16 unorm storable
-		// texture across 8-bit Uyvy8, 10-bit Planar16 / V210, and 12-bit DvTunnel (limited + full-range) with bit-for-bit
-		// parity against SourceUnpackGpu::Unpack and zero target reallocation; negative controls verify non-storable,
+		// texture across 8-bit Uyvy8, 10-bit Planar16 / V210, and 12-bit DvTunnel (limited + full-range) bit-for-bit
+		// against an independent decode of the format definitions (IndependentLuma16; LS-IN-CAP item 1 retired the
+		// SourceUnpackGpu::Unpack parity reference) and zero target reallocation; negative controls verify non-storable,
 		// wrong-dimension, and full-range YUV targets fail closed with named Causes.
 		TEST_METHOD(UnpackToTargetWritesCallerOwnedR16AcrossBitDepthsAndRefusesInvalidTargets)
 		{
@@ -555,8 +632,12 @@ namespace VideoProcessorTest
 				up.row_pitch = req.rowBytes;
 				Assert::IsTrue(pl_tex_upload(h.gpu, &up));
 
-				Assert::IsTrue(h.unpack->Unpack(req, nullptr, early, &h.plane));
-				const std::vector<uint16_t> refSamples = h.Download();
+				// The reference: each sample decoded here from the format definitions (IndependentLuma16), not by a
+				// second run of the kernel.
+				std::vector<uint16_t> refSamples(static_cast<size_t>(w) * hgt, 0u);
+				for (int y = 0; y < hgt; ++y)
+					for (int x = 0; x < w; ++x)
+						refSamples[static_cast<size_t>(y) * w + x] = IndependentLuma16(req, raw, x, y);
 
 				SourceUnpack::Cause cause = SourceUnpack::Cause::Count;
 				std::string err = "stale";
@@ -572,7 +653,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(pl_tex_download(h.gpu, &dl));
 				Assert::AreEqual(refSamples.size(), gotSamples.size());
 				Assert::AreEqual(0, std::memcmp(refSamples.data(), gotSamples.data(), gotSamples.size() * sizeof(uint16_t)),
-					L"UnpackToTarget matches SourceUnpackGpu::Unpack bit-for-bit");
+					L"UnpackToTarget matches the independent format decode bit-for-bit");
 
 				pl_tex_destroy(h.gpu, &early);
 			}
@@ -616,6 +697,98 @@ namespace VideoProcessorTest
 
 			pl_tex_destroy(h.gpu, &callerDst);
 			pl_dispatch_destroy(&dispatch);
+		}
+
+		// LS-IN-CAP item 1 (IN-A-05). Contract (ls-in-cap-spec.md 1): the production UnpackToTarget keeps ONE 4096-entry DV
+		// full-range table per pl_gpu; SourceUnpack::RangeTableCreations() counts creations process-wide (monotonic) and
+		// SourceUnpack::ResetRangeTableCacheForTest(gpu) drops that gpu's table so the next call creates it once.
+		// Bars (derived, not fitted):
+		//   - kFrames full-range unpacks on one gpu after a reset: creations delta == 1 (one table per pl_gpu). The base
+		//     creates and uploads the table inside every call (SourceUnpackGpu.cpp UnpackToTarget: CreateDvRangeTable per
+		//     call, destroyed after the dispatch), i.e. delta == kFrames; kFrames = 8 > 1 so the two cannot coincide.
+		//   - limited-range DV and YUV packings never read the table: delta == 0 (DV_LIMITED_BODY has no range_tab).
+		//   - every warm-cache output equals the first (cold) one AND the independent BT.2100 law, bit for bit (item 1 is a
+		//     no-picture-change item: the cached table is the same table).
+		// Negative control: after ResetRangeTableCacheForTest the next full-range call creates exactly once again (1, never
+		// 0: the reset really drops the table) and still gives the cold output; a further call adds nothing.
+		// RED on the base: RangeTableCreations / ResetRangeTableCacheForTest do not exist (and the base would count kFrames).
+		TEST_METHOD(DvRangeTableIsCreatedOncePerGpuAndMatchesAColdCacheUnpack)
+		{
+			Harness h;
+			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
+			const int w = 128, hgt = 33;   // 4224 pixels: every 12-bit intensity code appears at least once
+			SourceUnpack::Request req;
+			req.packing = SourceUnpack::Packing::DvTunnel;
+			req.width = w;
+			req.height = hgt;
+			req.rowBytes = static_cast<size_t>(w) * 4 + 8;
+			req.container = VideoFrameEncoding::R10l;
+			req.rgbBitAlignment = 2;
+			req.fullRange = true;
+			std::vector<uint8_t> raw(req.rowBytes * hgt);
+			for (auto& b : raw)
+				b = static_cast<uint8_t>(h.Next() >> 9);
+			for (int y = 0; y < hgt; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const uint16_t code = static_cast<uint16_t>(static_cast<uint32_t>(y * w + x) % 4096u);
+					uint8_t* p = raw.data() + req.rowBytes * y + static_cast<size_t>(x) * 4;
+					PackWireDvTunnelWord(p, req.container, req.rgbBitAlignment, code, static_cast<uint16_t>(h.Next() & 0xFFFu), h.Next());
+				}
+			std::vector<uint16_t> law(static_cast<size_t>(w) * hgt);
+			for (int y = 0; y < hgt; ++y)
+				for (int x = 0; x < w; ++x)
+					law[static_cast<size_t>(y) * w + x] = IndependentLuma16(req, raw, x, y);
+
+			constexpr int kFrames = 8;
+			SourceUnpack::ResetRangeTableCacheForTest(h.gpu);
+			const uint64_t before = SourceUnpack::RangeTableCreations();
+			std::vector<uint16_t> cold;
+			for (int frame = 0; frame < kFrames; ++frame)
+			{
+				Assert::IsTrue(h.Unpack(req, raw.data(), nullptr), ExtendedRangeGpuProbe::ToWide(h.LastError()).c_str());
+				const std::vector<uint16_t> got = h.Download();
+				if (frame == 0)
+				{
+					cold = got;
+					Assert::IsTrue(cold == law, L"the cold-cache unpack follows the BT.2100 narrow law exactly");
+				}
+				else
+					Assert::IsTrue(got == cold, (L"warm-cache frame " + std::to_wstring(frame) + L" differs from the cold one").c_str());
+			}
+			const uint64_t fullDelta = SourceUnpack::RangeTableCreations() - before;
+			Assert::AreEqual<uint64_t>(1, fullDelta,
+				(L"one DV range table per pl_gpu over " + std::to_wstring(kFrames) + L" unpacks, got " +
+					std::to_wstring(fullDelta) + L" (the base creates one per call)").c_str());
+
+			// Limited-range DV and a YUV packing never create the table.
+			SourceUnpack::Request limited = req;
+			limited.fullRange = false;
+			SourceUnpack::Request yuv;
+			yuv.packing = SourceUnpack::Packing::Uyvy8;
+			yuv.width = w;
+			yuv.height = hgt;
+			yuv.rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Uyvy8, w);
+			std::vector<uint8_t> yuvRaw(yuv.rowBytes * hgt, 0x5Au);
+			SourceUnpack::ResetRangeTableCacheForTest(h.gpu);
+			const uint64_t beforeOthers = SourceUnpack::RangeTableCreations();
+			for (int frame = 0; frame < 3; ++frame)
+			{
+				Assert::IsTrue(h.Unpack(limited, raw.data(), nullptr), ExtendedRangeGpuProbe::ToWide(h.LastError()).c_str());
+				Assert::IsTrue(h.Unpack(yuv, yuvRaw.data(), nullptr), ExtendedRangeGpuProbe::ToWide(h.LastError()).c_str());
+			}
+			Assert::AreEqual<uint64_t>(0, SourceUnpack::RangeTableCreations() - beforeOthers,
+				L"limited-range DV and YUV unpacks never create the DV range table");
+
+			// Negative control: a cold cache creates exactly once again, with the same output.
+			SourceUnpack::ResetRangeTableCacheForTest(h.gpu);
+			const uint64_t beforeCold = SourceUnpack::RangeTableCreations();
+			Assert::IsTrue(h.Unpack(req, raw.data(), nullptr), ExtendedRangeGpuProbe::ToWide(h.LastError()).c_str());
+			Assert::AreEqual<uint64_t>(1, SourceUnpack::RangeTableCreations() - beforeCold,
+				L"negative control: after ResetRangeTableCacheForTest the next full-range unpack creates the table (1, never 0)");
+			Assert::IsTrue(h.Download() == cold, L"the re-created table gives the cold output");
+			Assert::IsTrue(h.Unpack(req, raw.data(), nullptr), ExtendedRangeGpuProbe::ToWide(h.LastError()).c_str());
+			Assert::AreEqual<uint64_t>(1, SourceUnpack::RangeTableCreations() - beforeCold, L"and the call after it reuses it");
 		}
 
 		// W5-SEAL-FIX (M-01): full-range DV tunnel unpacked by Case (ii) Capture::FillSourcePlane produces studio-limited

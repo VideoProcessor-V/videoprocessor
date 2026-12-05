@@ -1022,5 +1022,137 @@ public:
         self.assertIn("FullyQualifiedName!~DvTunnelUnpackHookTests::GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus", combined_full)
 
 
+EXPECTED_RED_NAMES = sorted([
+    "CaptureLayerAuditTests::DisplayModeConstructorFollowsRefreshPolicy",
+    "CaptureLayerAuditTests::BitsPerPixelCoversEveryDeckLinkRgbPacking",
+    "FileFrameFormatterTests::NoopFormatterDeclaresTheFileContracts",
+    "DisplayRuleExpressionAuditTests::UnknownVariableIsConsistentAcrossNotEqualAndNegation",
+    "DisplayRuleExpressionAuditTests::ExponentNumbersAreNotSplitAsRanges",
+    "DisplayRuleExpressionAuditTests::SourceRateRoundsToTheNearestWholeRate",
+    "BugHunt20261017CaptureTests::DeckLinkRec601MapsActiveLinesToTheStandard",
+    "BugHunt2CaptureTests::TimingClockDiffKeepsSubMillisecondPrecision",
+    "QueueTimingFixesTests::TimingClockDiffKeepsTheFraction",
+])
+
+
+def _class_method(token):
+    """The Class::Method tail of a /Tests: token (a namespace prefix is dropped)."""
+    parts = token.strip().split("::")
+    return "::".join(parts[-2:])
+
+
+def _run_generator(*args):
+    proc = subprocess.run([sys.executable, os.path.join(_dir, "gen_test_filters.py")] + list(args),
+                          capture_output=True, text=True, timeout=600)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class ExpectedRedLane(unittest.TestCase):
+    """P-LOST A15: the 9 tests asserting VP-V fixes on untouched Bill files run in a named expected-red lane."""
+
+    def test_library_declares_the_lane_and_rejects_the_legacy_name(self):
+        self.assertEqual(L.EXPECTED_RED, ["UpstreamPrExpectedRed"])
+        self.assertEqual(L.LEGACY_REJECTED_CATEGORIES, ["UpstreamPrPending"])
+        self.assertEqual(L.QUARANTINED, ["UpstreamStale"])
+        self.assertIn("UpstreamPrExpectedRed", L.EXCLUDED_FROM_CPU)
+        self.assertNotIn("UpstreamPrExpectedRed", L.GPU_DEFAULT_EXCLUDED)
+        self.assertNotIn("UpstreamPrPending", L.KNOWN_CATEGORIES)
+        # Contrast: the quarantine list keeps its one remaining member.
+        self.assertIn("UpstreamStale", L.EXCLUDED_FROM_CPU)
+
+    def test_manifest_lists_exactly_the_nine_under_the_new_category(self):
+        entries = L.load_manifest()["entries"]
+        red = sorted(e["value"] for e in entries if e["category"] in L.EXPECTED_RED)
+        self.assertEqual(red, EXPECTED_RED_NAMES)
+        legacy = [e["value"] for e in entries if e["category"] in L.LEGACY_REJECTED_CATEGORIES]
+        self.assertEqual(legacy, [])
+
+    def test_expected_red_selects_exactly_the_nine(self):
+        rc, out, err = _run_generator("--expected-red")
+        self.assertEqual(rc, 0, err)
+        tokens = [t for t in out.strip().split(",") if t]
+        self.assertEqual(sorted(_class_method(t) for t in tokens), EXPECTED_RED_NAMES)
+        rc, out, err = _run_generator("--expected-red", "--per-line")
+        self.assertEqual(rc, 0, err)
+        lines = [t for t in out.splitlines() if t.strip()]
+        self.assertEqual(sorted(_class_method(t) for t in lines), EXPECTED_RED_NAMES)
+
+    def test_the_nine_are_in_neither_the_cpu_nor_the_default_gpu_selection(self):
+        rc, cpu, err = _run_generator("--emit-tests-list", "--cpu", "--per-line")
+        self.assertEqual(rc, 0, err)
+        rc, gpu, err = _run_generator("--emit-tests-list", "--gpu", "--per-line")
+        self.assertEqual(rc, 0, err)
+        cpu_names = set(_class_method(t) for t in cpu.splitlines() if t.strip())
+        gpu_names = set(_class_method(t) for t in gpu.splitlines() if t.strip())
+        for name in EXPECTED_RED_NAMES:
+            self.assertNotIn(name, cpu_names)
+            self.assertNotIn(name, gpu_names)
+        # Contrast: an ordinary CPU test of the same class is still in the CPU list.
+        self.assertIn("CaptureLayerAuditTests::DeckLinkDci60IsInTheTable", cpu_names)
+        rc, gpu_filter, err = _run_generator("--gpu")
+        self.assertEqual(rc, 0, err)
+        for name in EXPECTED_RED_NAMES:
+            self.assertNotIn("Name=" + name.split("::")[-1], gpu_filter.split("|"))
+
+    def test_legacy_category_name_is_rejected(self):
+        rc, _out, err = _run_generator("--gpu", "--categories", "UpstreamPrPending")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("UpstreamPrPending", err)
+        # Contrast: the new name is not a GPU category either, but the lane switch selects it.
+        rc, _out, err = _run_generator("--expected-red")
+        self.assertEqual(rc, 0, err)
+
+    def test_empty_expected_red_list_fails_closed(self):
+        manifest = L.load_manifest()
+        kept = [e for e in manifest["entries"] if e["category"] not in L.EXPECTED_RED]
+        self.assertEqual(len(manifest["entries"]) - len(kept), 9)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "manifest.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"entries": kept}, f)
+            real = L.load_manifest
+            L.load_manifest = lambda p=None: real(path)
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    old_argv = sys.argv
+                    sys.argv = ["gen_test_filters.py", "--expected-red"]
+                    try:
+                        rc = G.main()
+                    except SystemExit as e:
+                        rc = e.code
+                    finally:
+                        sys.argv = old_argv
+            finally:
+                L.load_manifest = real
+        self.assertNotEqual(rc, 0, "an empty expected-red selection must not print an empty /Tests: list")
+
+
+class ParkedCodeLane(unittest.TestCase):
+    """P-LOST A11b: ParkedCode tests run in the CPU lane and are listed, never hidden."""
+
+    def test_parked_code_is_known_and_stays_in_the_cpu_lane(self):
+        self.assertIn("ParkedCode", L.KNOWN_CATEGORIES)
+        self.assertNotIn("ParkedCode", L.EXCLUDED_FROM_CPU)
+        self.assertNotIn("ParkedCode", L.GPU_DEFAULT_EXCLUDED)
+
+    def test_list_parked_prints_the_parked_manifest_names(self):
+        parked = sorted(e["value"] for e in L.load_manifest()["entries"] if e["category"] == "ParkedCode")
+        self.assertGreaterEqual(len(parked), 30)
+        rc, out, err = _run_generator("--list-parked")
+        self.assertEqual(rc, 0, err)
+        listed = sorted(set(_class_method(t) for t in out.replace(",", "\n").splitlines() if t.strip()))
+        self.assertEqual(listed, parked)
+        # Contrast: an expected-red test is not parked code.
+        self.assertNotIn("BugHunt20261017CaptureTests::DeckLinkRec601MapsActiveLinesToTheStandard", listed)
+
+    def test_parked_tests_are_selected_by_the_cpu_list(self):
+        rc, cpu, err = _run_generator("--emit-tests-list", "--cpu", "--per-line")
+        self.assertEqual(rc, 0, err)
+        cpu_names = set(_class_method(t) for t in cpu.splitlines() if t.strip())
+        parked = [e["value"] for e in L.load_manifest()["entries"] if e["category"] == "ParkedCode"]
+        missing = [p for p in parked if p not in cpu_names]
+        self.assertEqual(missing, [])
+
 if __name__ == "__main__":
     unittest.main()

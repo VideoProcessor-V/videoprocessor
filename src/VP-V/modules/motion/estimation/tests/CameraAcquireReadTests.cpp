@@ -14,6 +14,15 @@
 //   * GuidanceSkipConfirmationReadsTheP7Slot (integrator follow-up, contract item 3): the guidance scheduler confirms a cut skip from the
 //     pair's P7 SLOT record (GuidanceScheduler::SetP7Source), not from the pool (m_link.CausalRecord). Fails at 6d216ca55. The same test
 //     carries its negative control (a slot fit that saw no cut leaves the skip unconfirmed: the governor trips).
+// P-CAMERA-ACQUIRE Addendum 2 (red at blue 27856214d + red 064d540c4; spec p3-audit/p-camera-acquire-spec.md "Addendum 2"): the P7 slot
+// record is CRD4 (the record's `blocks` and an on-time block), so P8 and the guide need no pool read at all.
+//   * LabelFillNeedsNoPoolRecord: the fake link's FitEntryOf / CausalRecord give nothing; the CRD4 slot record feeds the device its blocks
+//     (Upload and Compute). Control: a CRD3 slot record (no blocks) gives nothing and is counted, although the pool has the record.
+//   * ReadP7SlotFillsTheFactsFromTheSlot / OnTimeVerdictOfSlotMatchesTheLinkRule: the one on-time rule over the slot facts, as a table
+//     whose bars are the rule documented for CameraLinkCore::OnTimeRecord (CameraLink.h OnTimeMiss / OnTimeRecord).
+//   * GuideReadsOnTimeFromTheP7Slot: the guide (and the lane job's "wanted") follow the slot's on-time bit, not the link's OnTimeRecord.
+//   * LaneResultReusedOnlyForTheSameSlotRecord: a lane result is reused for the same slot record and refused once the slot holds another
+//     record for the same frame (the P7RecordId key), with the identical-record control.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -22,9 +31,13 @@
 #include "CameraLinkTestSupport.h"
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitFieldPod.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraLabelPack.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/GuidanceContext.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.h>
+#include <VP-V/modules/motion/estimation/global_model/link/GuideLaneJob.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 
 #include <algorithm>
@@ -34,10 +47,19 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+// CONTRACT (Addendum 2, pinned): struct CameraLink::P7SlotRead { bool present, sealedAccepted, rejected, stampHonoured;
+// CameraModel::CameraMotion rec; }. Declared here so this file names it at the base too, where it is never defined (the probes below
+// then report the seam missing). At the package tip it is complete through GuidanceContext.h (its provider reads the slot).
+namespace CameraLink
+{
+	struct P7SlotRead;
+}
 
 namespace VideoProcessorTest
 {
@@ -72,9 +94,35 @@ namespace VideoProcessorTest
 
 		// One camera rig: the graph (P7, its fit field, P8), the camera link core attached to it (its pool is filled ONLY by SubmitField)
 		// and a label fill over `fillRig` (this rig unless another is given).
+		// The fit field of `seq` published by hand into rig `r`'s field product, under P7(seq)'s honoured stamp (as the worker would).
+		bool PublishFieldUnderP7(CameraLinkTest::Rig& r, uint64_t seq, const CameraLink::FieldCopy& f)
+		{
+			const VpSkeleton::ReadInfo info = r.table->Find(VpSkeleton::kP7CameraFit)->Read(seq, true);
+			if (!info.header || !r.fieldBytes)
+				return false;
+			std::vector<uint8_t> pod(CameraLink::FitFieldPodBytes(f.Blocks(), f.fwdTrust.size() == f.Blocks()));
+			if (CameraLink::EncodeFitFieldPod(f, pod.data(), pod.size()) == 0)
+				return false;
+			VpSkeleton::SlotSet* pf = r.table->Find(VpSkeleton::kCameraFitField);
+			VpSkeleton::LaneTicket t;
+			if (!pf || pf->Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t) != VpSkeleton::ClaimResult::Claimed)
+				return false;
+			VpAncestry::Header& h = pf->LaneHeader(t);
+			VpSkeleton::LaneInputs pins;
+			r.table->LaneAncestors(VpSkeleton::kCameraFitField, seq, h, pins);
+			uint8_t* dst = r.fieldBytes->Ring(static_cast<size_t>(t.slot));
+			std::memset(dst, 0, r.fieldBytes->Bytes());
+			std::memcpy(dst, pod.data(), (std::min)(pod.size(), r.fieldBytes->Bytes()));
+			h.honoured = info.header->honoured;
+			const bool ok = pf->Publish(t) == VpSkeleton::PublishResult::Published;
+			pins.Unpin();
+			return ok;
+		}
+
 		struct Bench
 		{
-			CameraLinkTest::Rig rig;
+			// Addendum 2: the graph is sized for the synthetic fields' picture (the worker's records carry their 240 x 135 blocks).
+			CameraLinkTest::Rig rig{ 2, CameraLinkTest::SynthDims() };
 			FrameAnalysis::Store store;
 			CameraLink::CameraLinkCore core;
 
@@ -98,29 +146,7 @@ namespace VideoProcessorTest
 			bool PublishP7Slot(uint64_t seq, const CameraModel::CameraMotion& rec) { return CameraLinkTest::PublishP7Record(rig, seq, rec); }
 
 			// The fit field of `seq` published by hand under P7's stamp (as the worker would).
-			bool PublishField(uint64_t seq, const CameraLink::FieldCopy& f)
-			{
-				const VpSkeleton::ReadInfo r = rig.table->Find(VpSkeleton::kP7CameraFit)->Read(seq, true);
-				if (!r.header)
-					return false;
-				std::vector<uint8_t> pod(CameraLink::FitFieldPodBytes(f.Blocks(), f.fwdTrust.size() == f.Blocks()));
-				if (CameraLink::EncodeFitFieldPod(f, pod.data(), pod.size()) == 0)
-					return false;
-				VpSkeleton::SlotSet* pf = rig.table->Find(VpSkeleton::kCameraFitField);
-				VpSkeleton::LaneTicket t;
-				if (!pf || pf->Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t) != VpSkeleton::ClaimResult::Claimed)
-					return false;
-				VpAncestry::Header& h = pf->LaneHeader(t);
-				VpSkeleton::LaneInputs pins;
-				rig.table->LaneAncestors(VpSkeleton::kCameraFitField, seq, h, pins);
-				uint8_t* dst = rig.fieldBytes->Ring(static_cast<size_t>(t.slot));
-				std::memset(dst, 0, rig.fieldBytes->Bytes());
-				std::memcpy(dst, pod.data(), (std::min)(pod.size(), rig.fieldBytes->Bytes()));
-				h.honoured = r.header->honoured;
-				const bool ok = pf->Publish(t) == VpSkeleton::PublishResult::Published;
-				pins.Unpin();
-				return ok;
-			}
+			bool PublishField(uint64_t seq, const CameraLink::FieldCopy& f) { return PublishFieldUnderP7(rig, seq, f); }
 		};
 
 		const std::vector<VpSkeleton::ProductFrameResult>& SealWith(CameraLinkTest::Rig& rig, CameraLink::CameraLabelFill& fill, uint64_t seq)
@@ -321,6 +347,221 @@ namespace VideoProcessorTest
 				s += x + L"; ";
 			return s;
 		}
+
+		// ---- Addendum 2 seams (pinned contract), detected so this file compiles at the base ---------------------------------------------
+
+		template <class T, class = void>
+		struct IsComplete : std::false_type {};
+		template <class T>
+		struct IsComplete<T, decltype(void(sizeof(T)))> : std::true_type {};
+
+		// The four slot facts and the record of CameraLink::P7SlotRead, in a type this file owns.
+		struct SlotFacts
+		{
+			bool present = false, sealedAccepted = false, rejected = false, stampHonoured = false;
+			CameraModel::CameraMotion rec;
+		};
+
+		namespace SlotProbe
+		{
+			using namespace ::CameraLink;
+			// CONTRACT: CameraLink::OnTimeMiss CameraLink::OnTimeVerdictOfSlot(const P7SlotRead&, uint64_t seq, OnTimeCheck,
+			//           uint64_t p2EpochNow, bool haveP2EpochNow). False = not there (the base).
+			template <class R, typename std::enable_if<IsComplete<R>::value, int>::type = 0>
+			auto Verdict(const SlotFacts& f, uint64_t seq, OnTimeCheck c, uint64_t p2Now, bool haveP2Now, OnTimeMiss& out, int)
+				-> decltype(OnTimeVerdictOfSlot(std::declval<const R&>(), seq, c, p2Now, haveP2Now), bool())
+			{
+				R r;
+				r.present = f.present;
+				r.sealedAccepted = f.sealedAccepted;
+				r.rejected = f.rejected;
+				r.stampHonoured = f.stampHonoured;
+				r.rec = f.rec;
+				out = OnTimeVerdictOfSlot(r, seq, c, p2Now, haveP2Now);
+				return true;
+			}
+			template <class R>
+			bool Verdict(const SlotFacts&, uint64_t, OnTimeCheck, uint64_t, bool, OnTimeMiss&, long) { return false; }
+
+			// CONTRACT: bool CameraLink::ReadP7Slot(const VpSkeleton::LaneLease&, uint64_t seq, P7SlotRead& out). False = not there.
+			template <class R, typename std::enable_if<IsComplete<R>::value, int>::type = 0>
+			auto Read(const VpSkeleton::LaneLease& lease, uint64_t seq, SlotFacts& out, bool& result, int)
+				-> decltype(ReadP7Slot(lease, seq, std::declval<R&>()), bool())
+			{
+				R r;
+				result = ReadP7Slot(lease, seq, r);
+				out.present = r.present;
+				out.sealedAccepted = r.sealedAccepted;
+				out.rejected = r.rejected;
+				out.stampHonoured = r.stampHonoured;
+				out.rec = r.rec;
+				return true;
+			}
+			template <class R>
+			bool Read(const VpSkeleton::LaneLease&, uint64_t, SlotFacts&, bool&, long) { return false; }
+		}
+
+		bool VerdictOfSlot(const SlotFacts& f, uint64_t seq, CameraLink::OnTimeCheck c, uint64_t p2Now, bool haveP2Now, CameraLink::OnTimeMiss& out)
+		{
+			return SlotProbe::Verdict<CameraLink::P7SlotRead>(f, seq, c, p2Now, haveP2Now, out, 0);
+		}
+
+		bool ReadSlot(const VpSkeleton::LaneLease& lease, uint64_t seq, SlotFacts& out, bool& result)
+		{
+			return SlotProbe::Read<CameraLink::P7SlotRead>(lease, seq, out, result, 0);
+		}
+
+		// THE ON-TIME RULE, as documented for CameraLinkCore::OnTimeRecord (CameraLink.h: OnTimeMiss causes, OnTimeRecord's "published
+		// on time into the on-time target, an AHEAD field, and with check == Full also the P2 epoch, the stamp honoured at the publish and
+		// the seal verdict") and pinned by Addendum 2 design 4 in this order: not present -> NotPublished; origin not Ahead ->
+		// NoAheadPair; on-time bit clear -> Bridged; PublishOnly stops there (None); Full adds Stale when the seal rejected it, the P2
+		// epoch moved, or the stamp is not honoured. The seal's acceptance is not a condition (the matcher of N runs before N's seal).
+		CameraLink::OnTimeMiss DocumentedRule(const SlotFacts& f, bool originAhead, bool onTime, CameraLink::OnTimeCheck c,
+			uint64_t p2Now, bool haveP2Now, uint64_t p2AtFit)
+		{
+			using CameraLink::OnTimeMiss;
+			if (!f.present)
+				return OnTimeMiss::NotPublished;
+			if (!originAhead)
+				return OnTimeMiss::NoAheadPair;
+			if (!onTime)
+				return OnTimeMiss::Bridged;
+			if (c == CameraLink::OnTimeCheck::PublishOnly)
+				return OnTimeMiss::None;
+			if (f.rejected || (haveP2Now && p2Now != p2AtFit) || !f.stampHonoured)
+				return OnTimeMiss::Stale;
+			return OnTimeMiss::None;
+		}
+
+		const wchar_t* MissName(CameraLink::OnTimeMiss m)
+		{
+			switch (m)
+			{
+			case CameraLink::OnTimeMiss::None: return L"None";
+			case CameraLink::OnTimeMiss::NoAheadPair: return L"NoAheadPair";
+			case CameraLink::OnTimeMiss::NotPublished: return L"NotPublished";
+			case CameraLink::OnTimeMiss::Bridged: return L"Bridged";
+			case CameraLink::OnTimeMiss::Stale: return L"Stale";
+			case CameraLink::OnTimeMiss::NotThePair: return L"NotThePair";
+			default: return L"?";
+			}
+		}
+
+		// A link whose pool has nothing (FitEntryOf / CausalRecord / SealedRecord / the default OnTimeRecord give no record) unless `pool`
+		// is set, then that record for every frame.
+		struct NullPoolLink : CameraLink::ICameraLink
+		{
+			std::shared_ptr<const CameraModel::CameraMotion> pool;
+			std::shared_ptr<const CameraModel::CameraMotion> SealedRecord(uint64_t) const override { return pool; }
+			std::shared_ptr<const CameraModel::CameraMotion> CausalRecord(uint64_t) const override { return pool; }
+			bool FitEntryOf(uint64_t, std::shared_ptr<const CameraModel::CameraMotion>& out) const override
+			{
+				out = pool;
+				return out != nullptr;
+			}
+			bool LabelsFor(uint64_t, CameraLink::CameraConsumer, CameraLink::CameraLabelsView&) override { return false; }
+			std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t) override { return nullptr; }
+		};
+
+		// The two label devices of CameraLabelProducer, reduced to their CPU reads of the record (CameraLabelProducer.h):
+		//   Upload   packs the CPU labels (CameraLabelPack.h PackLabelTexels: gridW/H, label, modelX/Y, resX/Y, tinyMover);
+		//   Compute  prepares the label pass input (PrepareComputePairInput: gridW/H, blockSize, excluded) and reads the thresholds.
+		// It keeps a copy of the blocks it was given, so a test compares them with the published ones.
+		struct ModeDevice : CameraLink::ILabelDevice
+		{
+			bool compute = false;
+			int calls = 0, produced = 0;
+			CameraModel::BlockData got;
+			std::vector<float> texels;
+			bool Produce(const CameraModel::CameraMotion& rec, const CameraLink::FieldCopy* field, CameraLink::LabelTarget) override
+			{
+				++calls;
+				if (!rec.blocks)
+					return false;
+				bool ok = false;
+				if (compute)
+				{
+					CameraModel::PairInput in;
+					std::vector<float> rx, ry, rt;
+					ok = field && CameraLink::PrepareComputePairInput(*field, *rec.blocks, rec.picture, in, rx, ry, rt);
+				}
+				else
+					ok = CameraLink::PackLabelTexels(*rec.blocks, texels);
+				if (!ok)
+					return false;
+				got = *rec.blocks;
+				++produced;
+				return true;
+			}
+			pl_tex TextureOf(CameraLink::LabelTarget t) const override
+			{
+				return reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x3000 + (t.live ? 0x100 : 0) + t.index));
+			}
+		};
+
+		// A valid record for `seq` on the grid of `field`. Upload (compute false): the eight per-block arrays, every value distinct;
+		// Compute: a labelsOnGpu record, `excluded` and the thresholds only (CameraMotion.h: the GPU pass computes the rest).
+		CameraModel::CameraMotion BlockRecord(uint64_t seq, const CameraLink::FieldCopy& field, bool compute)
+		{
+			CameraModel::CameraMotion m = MarkedRecord(seq, field, 21.5);
+			auto b = std::make_shared<CameraModel::BlockData>();
+			b->gridW = field.gridW;
+			b->gridH = field.gridH;
+			b->blockSize = field.blockSize;
+			b->absThresholdPx = 0.75f;
+			b->relThreshold = 0.125f;
+			const size_t n = field.Blocks();
+			b->excluded.assign(n, 0);
+			for (size_t i = 0; i < n; i += 7)
+				b->excluded[i] = 1;
+			m.labelsOnGpu = compute;
+			if (!compute)
+			{
+				b->label.resize(n);
+				b->resX.resize(n);
+				b->resY.resize(n);
+				b->modelX.resize(n);
+				b->modelY.resize(n);
+				b->objectId.assign(n, 0);
+				b->tinyMover.resize(n);
+				for (size_t i = 0; i < n; ++i)
+				{
+					b->label[i] = uint8_t(i % 3 == 0 ? CameraModel::Label::Object : CameraModel::Label::Camera);
+					b->resX[i] = 0.25f * static_cast<float>(i % 13) - 1.0f;
+					b->resY[i] = -0.125f * static_cast<float>(i % 11);
+					b->modelX[i] = 8.0f + 1.0e-4f * static_cast<float>(i);
+					b->modelY[i] = -2.0e-4f * static_cast<float>(i);
+					b->tinyMover[i] = uint8_t(i % 17 == 0 ? 1 : 0);
+				}
+			}
+			m.blocks = b;
+			m.absThresholdPx = b->absThresholdPx;
+			return m;
+		}
+
+		template <class T>
+		bool SameBytes(const std::vector<T>& a, const std::vector<T>& b)
+		{
+			return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+		}
+
+		// The blocks the device got are exactly the published ones (every array the mode reads, bit for bit).
+		bool SameBlocks(const CameraModel::BlockData& a, const CameraModel::BlockData& b)
+		{
+			return a.gridW == b.gridW && a.gridH == b.gridH && a.blockSize == b.blockSize && a.absThresholdPx == b.absThresholdPx
+				&& a.relThreshold == b.relThreshold && SameBytes(a.label, b.label) && SameBytes(a.resX, b.resX) && SameBytes(a.resY, b.resY)
+				&& SameBytes(a.modelX, b.modelX) && SameBytes(a.modelY, b.modelY) && SameBytes(a.tinyMover, b.tinyMover)
+				&& SameBytes(a.excluded, b.excluded);
+		}
+
+		CameraLink::GuidanceSettings GuideOn()
+		{
+			CameraLink::GuidanceSettings s;
+			s.switches.modelGlobal = true;
+			s.switches.narrowWindow = true;
+			s.switches.e1Skip = true;
+			return s;
+		}
 	}
 
 	TEST_CLASS(CameraAcquireReadTests)
@@ -376,7 +617,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(a.rig.table->Find(VpSkeleton::kP7CameraFit)->StateOf(1) == VpSkeleton::SlotState::Published,
 				L"premise: the worker fitted frame 1 (its pool entry and its own graph's slot exist)");
 
-			CameraLinkTest::Rig other;   // the label fill's graph: P7(1) never published here
+			CameraLinkTest::Rig other(2, CameraLinkTest::SynthDims());   // the label fill's graph: P7(1) never published here
 			RecordingDevice device;
 			CameraLink::CameraLabelFill fill(*other.table, *a.core.Link(), device, other.indicator.get());
 			fill.SetFieldSource(other.FieldSource());
@@ -480,7 +721,7 @@ namespace VideoProcessorTest
 				PoolLink link;
 				link.AddPan(1);
 				Assert::IsTrue(link.records[1]->valid && link.records[1]->reason == CameraModel::Reason::Ok, L"premise: the pool's fit is usable");
-				CameraLinkTest::Rig rig;
+				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: the slot holds the record's 240 x 135 blocks
 				CameraModel::CameraMotion slotRec = *link.records[1];
 				slotRec.reason = slotSawCut ? CameraModel::Reason::Cut : CameraModel::Reason::Ok;
 				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, slotRec), L"premise: P7(1) published into the slot");
@@ -503,6 +744,300 @@ namespace VideoProcessorTest
 					Assert::IsFalse(sched.Governor().Tripped(), (L"the slot's fit saw the cut: the skip is confirmed (no trip)" + seamNote).c_str());
 				else
 					Assert::IsTrue(sched.Governor().Tripped(), L"control: the slot's fit saw no cut: the skip is unconfirmed (trip)");
+			}
+		}
+
+		// ---- P-CAMERA-ACQUIRE Addendum 2 --------------------------------------------------------------------------------------------
+
+		// RED (fails at 27856214d + 064d540c4: CameraLabelFill takes the record from m_link.FitEntryOf, the P7 pool): the link's pool is
+		// EMPTY (FitEntryOf / CausalRecord give nothing); P7(1) is a CRD4 record WITH its blocks in the P7 slot. The fill produces labels in
+		// both device modes and the device gets exactly the slot's blocks (Upload: the eight arrays it packs; Compute: grid, block size,
+		// excluded and the thresholds), then serves them.
+		TEST_METHOD(LabelFillNeedsNoPoolRecord)
+		{
+			for (const bool compute : { false, true })
+			{
+				const wchar_t* mode = compute ? L"Compute: " : L"Upload: ";
+				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());
+				NullPoolLink link;
+				ModeDevice device;
+				device.compute = compute;
+				CameraLink::CameraLabelFill fill(*rig.table, link, device, rig.indicator.get());
+				fill.SetFieldSource(rig.FieldSource());
+				const bool seam = TrySetP7Source(fill, CameraLinkTest::P7SourceOf(rig), 0);
+				const std::shared_ptr<const CameraLink::FieldCopy> field = CameraLinkTest::PanJob(1, 8).field;
+				const CameraModel::CameraMotion rec = BlockRecord(1, *field, compute);
+				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, rec), L"premise: the CRD4 record is in the P7 slot");
+				Assert::IsTrue(PublishFieldUnderP7(rig, 1, *field), L"premise: its fit field under P7's stamp");
+				std::shared_ptr<const CameraModel::CameraMotion> none;
+				Assert::IsFalse(link.FitEntryOf(1, none) || link.CausalRecord(1), L"premise: the pool has no record");
+				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam CameraLabelFill::SetP7Source(LaneLeaseSource) not present]";
+
+				fill.GapWork()->RunChunk(1000);
+				Assert::AreEqual(1, device.produced, (mode + std::wstring(L"labels produced from the slot record alone") + seamNote).c_str());
+				Assert::IsTrue(SameBlocks(*rec.blocks, device.got), (mode + std::wstring(L"the device got the slot's blocks, bit for bit")).c_str());
+				if (!compute)
+				{
+					std::vector<float> want;
+					Assert::IsTrue(CameraLink::PackLabelTexels(*rec.blocks, want) && want == device.texels, L"Upload: the packed texels");
+				}
+				SealWith(rig, fill, 1);
+				CameraLink::CameraLabelsView v;
+				Assert::IsTrue(fill.LabelsFor(1, CameraLink::CameraConsumer::GrainMap, v) && v.available, (mode + std::wstring(L"served")).c_str());
+				Assert::AreEqual(field->gridW, v.gridW);
+				Assert::AreEqual(field->gridH, v.gridH);
+			}
+		}
+
+		// Negative control: the slot holds a CRD3 record (the same record, no block section: the CRD4 bytes cut at 611 with the CRD3 magic)
+		// while the pool HAS the full record. Nothing is produced, the miss is counted (lane blocked or seal declined) and the consumer
+		// gets "unavailable", counted absent. (At 27856214d this fails too: the fill reads the pool and produces.)
+		TEST_METHOD(LabelFillAbsentWhenTheSlotRecordHasNoBlocks)
+		{
+			constexpr size_t kCrd3Bytes = 611;
+			constexpr uint32_t kCrd3Magic = 0x43524433u;
+			for (const bool compute : { false, true })
+			{
+				const wchar_t* mode = compute ? L"Compute: " : L"Upload: ";
+				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());
+				NullPoolLink link;
+				ModeDevice device;
+				device.compute = compute;
+				CameraLink::CameraLabelFill fill(*rig.table, link, device, rig.indicator.get());
+				fill.SetFieldSource(rig.FieldSource());
+				TrySetP7Source(fill, CameraLinkTest::P7SourceOf(rig), 0);
+				const std::shared_ptr<const CameraLink::FieldCopy> field = CameraLinkTest::PanJob(1, 8).field;
+				const CameraModel::CameraMotion rec = BlockRecord(1, *field, compute);
+				link.pool = std::make_shared<const CameraModel::CameraMotion>(rec);
+				CameraModel::CameraMotion withBlock = rec;
+				CameraLinkTest::SetOnTimeBlock(withBlock, CameraLinkTest::kOnTimeAhead, 0, 0);
+				std::vector<uint8_t> pod = CameraLinkTest::SlotPodOf(rig, withBlock);
+				Assert::IsTrue(pod.size() > kCrd3Bytes, L"premise: the encoder writes CRD4 (CRD3 + the appended on-time block and block section)");
+				pod.resize(kCrd3Bytes);
+				std::memcpy(pod.data(), &kCrd3Magic, sizeof(kCrd3Magic));
+				CameraModel::CameraMotion decoded;
+				Assert::IsTrue(CameraLink::DecodeRecordPod(pod.data(), pod.size(), decoded) && !decoded.blocks, L"premise: a CRD3 record without blocks");
+				Assert::IsTrue(CameraLinkTest::PublishP7Bytes(rig, 1, pod), L"premise: the CRD3 record is in the P7 slot");
+				Assert::IsTrue(PublishFieldUnderP7(rig, 1, *field), L"premise: its fit field under P7's stamp");
+
+				fill.GapWork()->RunChunk(1000);
+				SealWith(rig, fill, 1);
+				Assert::AreEqual(0, device.produced, (mode + std::wstring(L"no labels from a slot record without blocks, though the pool has it")).c_str());
+				const uint64_t counted = fill.Counters().laneBlocked.load() + fill.Counters().declined.load();
+				Assert::IsTrue(counted >= 1, (mode + std::wstring(L"the miss is counted (lane blocked / seal declined)")).c_str());
+				const uint64_t absentBefore = fill.Counters().absent.load();
+				CameraLink::CameraLabelsView v;
+				Assert::IsFalse(fill.LabelsFor(1, CameraLink::CameraConsumer::GrainMap, v) || v.available);
+				Assert::AreEqual(absentBefore + 1, fill.Counters().absent.load(), L"counted absent");
+			}
+		}
+
+		// RED (no ReadP7Slot at the base): the facts come from the slot. Published and honoured; published under a stamp a resync has since
+		// moved (not honoured); sealed (accepted); not published. The record is the published one, on-time block included.
+		TEST_METHOD(ReadP7SlotFillsTheFactsFromTheSlot)
+		{
+			PoolLink link;
+			link.AddPan(1);
+			link.AddPan(2);
+			CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());
+			Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, *link.records[1], CameraLinkTest::kOnTimeAhead, true, 77));
+			Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 2, *link.records[2], CameraLinkTest::kOnTimeFlagOriginAhead, false, 78));
+			const VpSkeleton::LaneLease lease = CameraLinkTest::P7SourceOf(rig)();
+			SlotFacts f;
+			bool ok = false;
+			Assert::IsTrue(ReadSlot(lease, 1, f, ok), L"CONTRACT: CameraLink::ReadP7Slot(LaneLease, seq, P7SlotRead&) / P7SlotRead exist");
+			Assert::IsTrue(ok && f.present && f.stampHonoured && !f.rejected && !f.sealedAccepted, L"1: published, honoured, not sealed yet");
+			Assert::AreEqual(link.records[1]->params.h[2], f.rec.params.h[2], L"1: the slot's record");
+			Assert::IsTrue(f.rec.blocks != nullptr && f.rec.blocks->gridW == link.records[1]->blocks->gridW, L"1: with its blocks");
+			CameraLinkTest::OnTimeBlock ot = CameraLinkTest::OnTimeBlockOf(f.rec, 0);
+			Assert::IsTrue(ot.flags == CameraLinkTest::kOnTimeAhead && ot.p2Epoch == 77, L"1: and its on-time block");
+			ReadSlot(lease, 2, f, ok);
+			Assert::IsTrue(f.present && !f.stampHonoured, L"2: published under a stamp that is no longer frame 2's: not honoured");
+			ot = CameraLinkTest::OnTimeBlockOf(f.rec, 0);
+			Assert::IsTrue(ot.flags == CameraLinkTest::kOnTimeFlagOriginAhead && ot.p2Epoch == 78, L"2: its on-time block (bridged)");
+			ReadSlot(lease, 3, f, ok);
+			Assert::IsFalse(f.present, L"3: nothing published");
+			rig.table->Find(VpSkeleton::kP7CameraFit)->Seal(1, [](const VpAncestry::Header&) { return VpSkeleton::SealReason::Accepted; });
+			ReadSlot(lease, 1, f, ok);
+			Assert::IsTrue(f.present && f.sealedAccepted && !f.rejected, L"1 after its seal accepted it: sealed, accepted");
+			rig.table->Find(VpSkeleton::kP7CameraFit)->Seal(2, [](const VpAncestry::Header&) { return VpSkeleton::SealReason::StampMismatch; });
+			ReadSlot(lease, 2, f, ok);
+			Assert::IsTrue(f.rejected && !f.sealedAccepted, L"2 after its seal rejected it: rejected");
+		}
+
+		// RED (no OnTimeVerdictOfSlot at the base): the one on-time rule over the slot facts, every combination of present / origin /
+		// on-time bit / rejected / stamp honoured / seal accepted / P2 epoch (none now, unchanged, moved) x {PublishOnly, Full}. The bars
+		// are the documented rule (DocumentedRule above), plus literal anchor rows.
+		TEST_METHOD(OnTimeVerdictOfSlotMatchesTheLinkRule)
+		{
+			using CameraLink::OnTimeCheck;
+			using CameraLink::OnTimeMiss;
+			const uint64_t seq = 9, p2AtFit = 40;
+			SlotFacts probe;
+			OnTimeMiss got = OnTimeMiss::Count;
+			Assert::IsTrue(VerdictOfSlot(probe, seq, OnTimeCheck::Full, 0, false, got),
+				L"CONTRACT: CameraLink::OnTimeVerdictOfSlot(const P7SlotRead&, seq, OnTimeCheck, p2EpochNow, haveP2EpochNow) / P7SlotRead exist");
+			size_t rows = 0, mismatches = 0;
+			std::map<OnTimeMiss, size_t> seen;
+			std::wstring first;
+			for (int bits = 0; bits < 64; ++bits)
+				for (int p2 = 0; p2 < 3; ++p2)
+					for (const OnTimeCheck c : { OnTimeCheck::PublishOnly, OnTimeCheck::Full })
+					{
+						SlotFacts f;
+						f.present = (bits & 1) != 0;
+						const bool ahead = (bits & 2) != 0, onTime = (bits & 4) != 0;
+						f.rejected = (bits & 8) != 0;
+						f.stampHonoured = (bits & 16) != 0;
+						f.sealedAccepted = (bits & 32) != 0;
+						f.rec.seq = seq;
+						const uint8_t flags = uint8_t((onTime ? CameraLinkTest::kOnTimeFlagOnTime : 0) | (ahead ? CameraLinkTest::kOnTimeFlagOriginAhead : 0));
+						Assert::IsTrue(CameraLinkTest::SetOnTimeBlock(f.rec, flags, p2AtFit, 0), L"CONTRACT: CameraMotion::onTimeFlags / p2Epoch");
+						const bool haveP2Now = p2 != 0;
+						const uint64_t p2Now = p2 == 2 ? p2AtFit + 1 : p2AtFit;
+						const OnTimeMiss want = DocumentedRule(f, ahead, onTime, c, p2Now, haveP2Now, p2AtFit);
+						VerdictOfSlot(f, seq, c, p2Now, haveP2Now, got);
+						++rows;
+						++seen[want];
+						if (got != want && ++mismatches == 1)
+							first = L"bits " + std::to_wstring(bits) + L" p2 " + std::to_wstring(p2) + (c == OnTimeCheck::Full ? L" Full" : L" PublishOnly")
+								+ L": want " + MissName(want) + L", got " + MissName(got);
+					}
+			Assert::AreEqual(size_t(64 * 3 * 2), rows);
+			Assert::AreEqual(size_t(0), mismatches, (L"the slot verdict departs from the documented rule, first at " + first).c_str());
+			// Literal anchors (not computed by DocumentedRule): the four causes and the on-time answer.
+			auto at = [&](bool present, bool ahead, bool onTime, bool rejected, bool honoured, OnTimeCheck c, bool haveP2Now, uint64_t p2Now) {
+				SlotFacts f;
+				f.present = present;
+				f.rejected = rejected;
+				f.stampHonoured = honoured;
+				f.rec.seq = seq;
+				const uint8_t flags = uint8_t((onTime ? CameraLinkTest::kOnTimeFlagOnTime : 0) | (ahead ? CameraLinkTest::kOnTimeFlagOriginAhead : 0));
+				CameraLinkTest::SetOnTimeBlock(f.rec, flags, p2AtFit, 0);
+				OnTimeMiss m = OnTimeMiss::Count;
+				VerdictOfSlot(f, seq, c, p2Now, haveP2Now, m);
+				return m;
+			};
+			Assert::IsTrue(at(false, true, true, false, true, OnTimeCheck::Full, false, 0) == OnTimeMiss::NotPublished, L"not present");
+			Assert::IsTrue(at(true, false, true, false, true, OnTimeCheck::PublishOnly, false, 0) == OnTimeMiss::NoAheadPair, L"a seed record");
+			Assert::IsTrue(at(true, true, false, false, true, OnTimeCheck::PublishOnly, false, 0) == OnTimeMiss::Bridged, L"bridged");
+			Assert::IsTrue(at(true, true, true, true, false, OnTimeCheck::PublishOnly, true, 99) == OnTimeMiss::None, L"publish-only ignores the Full checks");
+			Assert::IsTrue(at(true, true, true, true, true, OnTimeCheck::Full, false, 0) == OnTimeMiss::Stale, L"rejected by the seal");
+			Assert::IsTrue(at(true, true, true, false, true, OnTimeCheck::Full, true, 41) == OnTimeMiss::Stale, L"the P2 epoch moved");
+			Assert::IsTrue(at(true, true, true, false, false, OnTimeCheck::Full, false, 0) == OnTimeMiss::Stale, L"the stamp moved");
+			Assert::IsTrue(at(true, true, true, false, true, OnTimeCheck::Full, true, 40) == OnTimeMiss::None, L"on time");
+			// Negative control: the table separates every cause, and it pins the ORDER (a rule that judged the on-time bit before the
+			// origin would differ on the rows that are both seed and bridged).
+			for (const OnTimeMiss m : { OnTimeMiss::None, OnTimeMiss::NoAheadPair, OnTimeMiss::NotPublished, OnTimeMiss::Bridged, OnTimeMiss::Stale })
+				Assert::IsTrue(seen[m] > 0, (std::wstring(L"the table reaches ") + MissName(m)).c_str());
+			SlotFacts seedBridged;
+			seedBridged.present = true;
+			Assert::IsTrue(DocumentedRule(seedBridged, false, false, OnTimeCheck::Full, 0, false, 0) == OnTimeMiss::NoAheadPair,
+				L"control: a seed record that is also bridged is NoAheadPair (origin before the on-time bit)");
+		}
+
+		// RED (fails at 27856214d + 064d540c4: Guide and the lane job ask m_link.OnTimeRecord): the fake link says camera(1) is on time,
+		// the P7 slot holds it with the on-time bit CLEAR (published through the lag bridge): the pair runs unguided, miss Bridged, and the
+		// lane job does not want it. Control: the bit set: guided, and wanted.
+		TEST_METHOD(GuideReadsOnTimeFromTheP7Slot)
+		{
+			for (const bool onTimeBit : { false, true })
+			{
+				PoolLink link;
+				link.AddPan(1);
+				CameraLink::OnTimeMiss why = CameraLink::OnTimeMiss::Count;
+				Assert::IsTrue(link.OnTimeRecord(1, CameraLink::OnTimeCheck::Full, why) != nullptr && why == CameraLink::OnTimeMiss::None,
+					L"premise: the link's OnTimeRecord says camera(1) is on time");
+				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());
+				const uint8_t flags = onTimeBit ? CameraLinkTest::kOnTimeAhead : CameraLinkTest::kOnTimeFlagOriginAhead;
+				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, *link.records[1], flags), L"premise: camera(1) in the P7 slot");
+				CameraLink::GuidanceSettings s;
+				s.switches.modelGlobal = true;
+				CameraLink::GuidanceScheduler sched(link, s);
+				const bool seam = TrySetP7Source(sched, CameraLinkTest::P7SourceOf(rig), 0);
+				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam GuidanceScheduler::SetP7Source(LaneLeaseSource) not present]";
+				const CameraLink::GuideResult g = sched.Guide(1, 1.0 / 24);
+				if (!onTimeBit)
+					Assert::IsTrue(g.frame == nullptr && g.refusal == CameraLink::Refusal::NotOnTime && g.miss == CameraLink::OnTimeMiss::Bridged,
+						(L"the slot says bridged: unguided, miss Bridged" + seamNote).c_str());
+				else
+					Assert::IsTrue(g.frame != nullptr, L"control: the slot says on time: guided");
+
+				CameraLink::GuidanceScheduler laneSched(link, s);
+				TrySetP7Source(laneSched, CameraLinkTest::P7SourceOf(rig), 0);
+				CameraLink::GuideLaneJob job(laneSched, link);
+				const bool jobSeam = TrySetP7Source(job, CameraLinkTest::P7SourceOf(rig), 0);
+				job.OnFitDone(1);
+				const std::wstring jobNote = jobSeam ? L"" : L" [CONTRACT seam GuideLaneJob::SetP7Source(LaneLeaseSource) not present]";
+				Assert::AreEqual(size_t(onTimeBit ? 1 : 0), job.Pending(),
+					(onTimeBit ? std::wstring(L"control: on time in the slot: the pair is wanted") : L"bridged in the slot: nothing wanted" + jobNote).c_str());
+			}
+		}
+
+		// RED (fails at 27856214d + 064d540c4: the stored lane result is matched to the pool's shared_ptr, which does not change): a lane
+		// result of pair 2 is used while the slot holds the record it was built from, and refused once P7(2) holds ANOTHER record (the same
+		// frame, the same stamp, other content: the P7RecordId differs only in its content hash). Control: the slot rewritten with the SAME
+		// record (identical bytes) keeps the lane result.
+		TEST_METHOD(LaneResultReusedOnlyForTheSameSlotRecord)
+		{
+			for (const bool changed : { false, true })
+			{
+				PoolLink link;
+				link.AddPan(2);
+				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());
+				const CameraModel::CameraMotion built = *link.records[2];
+				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 2, built), L"premise: camera(2) in the P7 slot");
+				CameraLink::GuidanceScheduler sched(link, GuideOn());
+				const bool seam = TrySetP7Source(sched, CameraLinkTest::P7SourceOf(rig), 0);
+				Assert::IsTrue(sched.PublishLane(2), L"premise: the lane stored the guide of pair 2");
+				CameraModel::CameraMotion now = built;
+				if (changed)
+					now.params.h[2] += 0.5;   // another fit of the same pair: a usable record, other content
+				Assert::IsTrue(CameraLinkTest::RewriteP7Record(rig, 2, now), L"premise: P7(2) rewritten in place");
+				const CameraLink::GuideResult g = sched.Guide(2);
+				Assert::IsTrue(g.frame != nullptr, L"premise: the pair is guided (lane or live)");
+				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam GuidanceScheduler::SetP7Source(LaneLeaseSource) not present]";
+				if (changed)
+				{
+					Assert::IsFalse(g.fromLane, (L"another slot record: the lane result is refused, the guide is computed live" + seamNote).c_str());
+					Assert::AreEqual(uint64_t(0), sched.Counters().fromLane);
+				}
+				else
+					Assert::IsTrue(g.fromLane, L"control: the same slot record: the lane result is used");
+			}
+		}
+
+		// RED (fails at the base, where Guide asks m_link.OnTimeRecord, which says camera(1) is on time): the scheduler reads the on-time
+		// lane's P7 first and the lag bridge's P7 only when the on-time slot is empty (SetP7Source(source, bridge), pinned 2026-12-05).
+		//   on-time slot: the on-time record; bridge: a bridged record  -> guided (the on-time slot wins; control, passes at the base too)
+		//   on-time slot empty; bridge: the bridged record              -> unguided, miss Bridged (the bridge was read)
+		//   both empty                                                  -> unguided, miss NotPublished
+		TEST_METHOD(GuideReadsTheBridgeSlotOnlyWhenTheOnTimeSlotIsEmpty)
+		{
+			for (int c = 0; c < 3; ++c)
+			{
+				PoolLink link;
+				link.AddPan(1);
+				CameraLinkTest::Rig onTime(2, CameraLinkTest::SynthDims()), bridge(2, CameraLinkTest::SynthDims());
+				if (c == 0)
+					Assert::IsTrue(CameraLinkTest::PublishP7Record(onTime, 1, *link.records[1], CameraLinkTest::kOnTimeAhead), L"premise: on time");
+				if (c <= 1)
+					Assert::IsTrue(CameraLinkTest::PublishP7Record(bridge, 1, *link.records[1], CameraLinkTest::kOnTimeFlagOriginAhead),
+						L"premise: the bridged record in the lag bridge");
+				CameraLink::GuidanceSettings s;
+				s.switches.modelGlobal = true;
+				CameraLink::GuidanceScheduler sched(link, s);
+				const bool seam = CameraLinkTest::TrySetP7Sources(sched, CameraLinkTest::P7SourceOf(onTime), CameraLinkTest::P7SourceOf(bridge), 0);
+				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam GuidanceScheduler::SetP7Source(source, bridge) not present]";
+				const CameraLink::GuideResult g = sched.Guide(1, 1.0 / 24);
+				if (c == 0)
+					Assert::IsTrue(g.frame != nullptr, L"control: the on-time slot holds camera(1): guided");
+				else if (c == 1)
+					Assert::IsTrue(g.frame == nullptr && g.miss == CameraLink::OnTimeMiss::Bridged,
+						(L"on-time slot empty: the bridge's record is read, bridged" + seamNote).c_str());
+				else
+					Assert::IsTrue(g.frame == nullptr && g.miss == CameraLink::OnTimeMiss::NotPublished,
+						(L"both slots empty: not published" + seamNote).c_str());
 			}
 		}
 	};

@@ -340,13 +340,8 @@ namespace VideoProcessorTest
 			AdaptiveDownscaleStage::UpscaleFallbackInputs off = gpu;
 			off.requested = false;
 			Assert::IsFalse(AdaptiveDownscaleStage::UpscaleScalingFallback(off).engaged);
-			// The rest keep "output scaling": P3 motion read through the ExternalView is a route, not a missing input.
-			AdaptiveDownscaleStage::UpscaleFallbackInputs route;
-			route.requested = true;
-			route.motionExternalView = true;
-			const FallbackCatalog::Decision routeDecision = AdaptiveDownscaleStage::UpscaleScalingFallback(route);
-			Assert::IsTrue(routeDecision.engaged);
-			Assert::AreEqual(std::string("output scaling"), routeDecision.id);
+			// (The ExternalView route control was dropped at the e1b1def2d merge: the tip removed that branch and its field.
+			// "The rest keep output scaling" is pinned in FallbackCatalogTests by the SSimDownscaler case.)
 
 			// The visible consequence: a missing-input notice first, then a GPU failure, gives a second notice.
 			FallbackStatus::Registry registry;

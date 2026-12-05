@@ -522,8 +522,13 @@ namespace VramGovernorTestsNs
 			const uint16_t* ids = DeclarableVramUsers(&n);
 			// coordinator-approved 2026-11-08 (long-pair T2 user): kUserLongPair is the 7th declarable user (6 -> 7).
 			// WAIVER-C1-05 (W2-C1 C1-3, approved by the coordinator): kUserMotionMatcher is the 8th (7 -> 8), declared at the matcher's create site.
-			Assert::AreEqual(size_t(8), n, L"the five motion / repair users, BasicChroma, the long-pair T2 user and the motion engine matcher");
-			const uint16_t expected[] = { kUserNvofProducer, kUserTemporalDetail, kUserCameraModel, kUserInterpolator, kUserEnhancers, kUserBasicChroma, kUserLongPair, kUserMotionMatcher };
+			// P-NVOF-SPLIT (owner decision 2026-12-05): kUserNvofCamera is the 9th (8 -> 9): the camera fit's own optical-flow session holds its
+			// own flow / cost rings while open (a sheddable T1 user, declared and withdrawn with that session), so it must declare while active.
+			Assert::AreEqual(size_t(9), n,
+				L"the five motion / repair users, BasicChroma, the long-pair T2 user, the motion engine matcher and the camera session");
+			const uint16_t expected[] = { kUserNvofProducer, kUserTemporalDetail, kUserCameraModel, kUserInterpolator, kUserEnhancers,
+				kUserBasicChroma, kUserLongPair, kUserMotionMatcher,
+				kUserNvofCamera };
 			for (size_t i = 0; i < n; ++i)
 				Assert::AreEqual(int(expected[i]), int(ids[i]));
 			VramUsers& r = VramUsers::Instance();

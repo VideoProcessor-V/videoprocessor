@@ -218,13 +218,15 @@ namespace FallbackVisibilitySourceTest
 			return unlisted;
 		}
 
-		// Positions of string literals that directly follow another literal with only white space between them (a
-		// concatenation), in comment-stripped code: the start of the second literal.
+		// Table ids split into concatenated literals, in comment-stripped code: a literal that directly follows another
+		// literal (only white space between them) where that run of literals opens a table row ("{" before it: the id
+		// field of { id, sentence }). Each find is "<previous> <next>". A sentence (second field) may wrap across lines.
 		std::vector<std::string> ConcatenatedLiterals(const std::string& code)
 		{
 			std::vector<std::string> found;
 			size_t previousEnd = npos;
 			std::string previous;
+			bool runIsId = false;
 			size_t i = 0;
 			while (i < code.size())
 			{
@@ -233,7 +235,13 @@ namespace FallbackVisibilitySourceTest
 				{
 					const size_t end = QuotedEnd(code, i);
 					const std::string text = code.substr(i, end - i);
-					if (previousEnd != npos && SkipSpace(code, previousEnd) == i)
+					const bool continues = previousEnd != npos && SkipSpace(code, previousEnd) == i;
+					if (!continues)
+					{
+						const size_t before = code.find_last_not_of(" \t\r\n", i == 0 ? npos : i - 1);
+						runIsId = i > 0 && before != npos && code[before] == '{';
+					}
+					if (continues && runIsId)
 						found.push_back(previous + " " + text);
 					previous = text;
 					previousEnd = end;
@@ -337,7 +345,7 @@ namespace FallbackVisibilitySourceTest
 		// Item 7 (S06 N9): AllIds() is a hand list, so an id engaged in a module can be missing from it (and from the
 		// sentence check of FallbackPlainTextTests::EveryCatalogIdHasItsOwnSentence). RED on e25669215: the scan finds ids
 		// engaged by literal and listed nowhere (e.g. "picture precision", "motion warm-up", "re-base warm-up",
-		// "scratch_arena", "light_level_frame", "bill settings replaced", "rate assumed": 27 ids).
+		// "scratch_arena", "light_level_frame", "rate assumed": 27 ids at e25669215, 26 at e1b1def2d, which lists "bill settings replaced").
 		TEST_METHOD(EveryLiteralEngagedOrReleasedIdIsListedByAllIds)
 		{
 			const std::vector<SourceFile> files = ProductionSources();
@@ -420,6 +428,7 @@ namespace FallbackVisibilitySourceTest
 				"{ \"LED cut\" \" judge\", \"sentence\" },\n"
 				"{ \"whole id\", \"a sentence\" },\n"
 				"{ \"long id\",\n  \"a sentence on the next line\" },\n"
+				"{ \"wrapped sentence id\", \"a long sentence, \"\n  \"wrapped onto the next line\" },\n"
 				"// { \"commented\" \" split\", \"x\" },\n"
 				"const char c = '\"'; const char* s = \"after a quote character\";\n";
 			const std::vector<std::string> found = ConcatenatedLiterals(StripComments(fixture));
