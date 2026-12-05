@@ -89,6 +89,12 @@ namespace VpMotion
 			out = Seed();
 			return false;
 		}
+		// P-NVOF-SPLIT: the same for the camera stream's seed (MotionWarp::LastCameraSeed), made from the pair's camera flow by the same
+		// conversion; false = none made. Default: none.
+		virtual bool LiveCameraSeed(Seed& out) const {
+			out = Seed();
+			return false;
+		}
 		// Y1b: the matcher's SNAPSHOT of the pair before the live one (captured by SnapshotForWarp ahead of an ahead estimate) and the A of the
 		// pair it holds; null / 0 = none or the snapshot lease was lost (the implementer counts that: motion snapshot fallback). Defaults: none.
 		virtual pl_tex SnapField() const { return nullptr; }
@@ -382,6 +388,7 @@ namespace VpMotion
 		// F2: the seed of the live pair under FieldOf's rules (VectorEngine.cpp; HOOKS.md section 7).
 		bool SeedFieldOf(uint64_t pairTo, SeedField& out) const override;
 		bool CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const override;   // P-NVOF-SPLIT: from the camera stream only
+
 		bool GlobalFromEngine() const override;
 		bool EngineGlobal(uint64_t seq, GlobalVec& out) const override;
 		// True unless every adjacent pair in [from, to] is valid in the current epoch and lies at or after the first
@@ -671,6 +678,8 @@ namespace VpMotion
 		uint64_t snapshotOfFrom_ = 0;       // the A of the live pair the last ahead snapshot captured (0 = none pending)
 		uint64_t aheadRingVramBytes_ = 0;   // Z3 (N#5): declared kUserMotionMatcher ahead field ring VRAM (0 = none)
 		FieldRecord& RecordLive();
+		// SeedFieldOf (camera false) / CameraSeedFieldOf (true): the one build of a SeedField from the matcher's seed of that stream.
+		bool SeedFieldFrom(uint64_t pairTo, bool camera, SeedField& out) const;
 		const FieldRecord& RecordLive() const;
 		const FieldRecord& RecordSnapshot(size_t i) const;
 		size_t FindByTo(uint64_t to) const;

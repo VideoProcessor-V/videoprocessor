@@ -363,6 +363,9 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			vectorEngine.motionLastSharedTo = bSequence;
 			vectorEngine.motionLastSharedEpoch = motionShadowEpoch;
 		}
+		// P-NVOF-SPLIT: the same pair's camera-stream flow, for the camera seed (only while the camera fit consumes pairs).
+		dejudder->SetExternalCameraFlow(flow && vectorEngine.motionProducer->CameraConsumes() ?
+			std::shared_ptr<const MotionAhead::Flow>(flow->camera) : std::shared_ptr<const MotionAhead::Flow>());
 		dejudder->SetExternalFlow(std::move(flow));
 		if (!ahead)   // GEM VE-P2-LIFE: an ahead estimate's frame is past the render frame: it never prunes (the render path does)
 			vectorEngine.PruneBehindRender(aSequence);
