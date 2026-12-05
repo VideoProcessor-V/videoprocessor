@@ -396,8 +396,10 @@ namespace VpMotion
 		const ProducerPlan::DepthOutput plan = ProducerPlan::Depth(depth);
 		if (motionProducer && motionProducer->Running())
 		{
+			// MOA-2: the ahead branch declares the LEAD the walk really takes (MotionAhead::LeadFor, B1: every queued frame, at most
+			// kMaxLead), not the configured depth, so P1 is planned ahead for every frame the walk consumes. The on-demand branch is unchanged.
 			const int rawDemand = plan.ahead.configured > 0
-				? plan.ahead.configured
+				? MotionAhead::LeadFor(plan.ahead.depth, depth.queuedFutureFrames)
 				: (life.onDemandWanted ? VpMotion::kOnDemandMaxLookAhead : 0);
 			if (rawDemand > 0)
 				SyncP1AheadDemand(static_cast<uint8_t>((std::min)(MotionAhead::kMaxLead, rawDemand))); // VPV-FALLBACK motion_lookahead_capped: P1 ahead lead cap reported via FallbackCatalog::MotionLookaheadCapped
