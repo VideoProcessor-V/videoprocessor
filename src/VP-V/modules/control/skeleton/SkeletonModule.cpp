@@ -2432,7 +2432,9 @@ namespace Vpv
 					st.faceTapOn = false;
 				}
 				std::atomic_store(&st.face, std::shared_ptr<FaceMask::Producer>());
-				prod->Stop();   // joins the worker before the replacement exists
+				// Retired, not joined: a detector stuck in Open must not stall the render thread. The old owner fill holds its own shared_ptr
+				// (valid until ReplaceOwnerFill below swaps it in this call); the stopped producer answers pending / declines meanwhile.
+				FaceMask::Retire(std::move(prod));
 				prod.reset();
 			}
 			// An open that failed only because the adapter was unknown / not found (LUID unchanged) is retried here, at each reconcile
