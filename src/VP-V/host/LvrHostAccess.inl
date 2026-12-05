@@ -2556,7 +2556,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	static_cast<void>(timingTimestamp);
 	static_cast<void>(enabled);
 	sa.sceneDetectorSentinelArmed = true;
-	EnsureSceneSeamDemand(sa, h, s);
+	EnsureSceneSeamDemand(sa, s, s);   // the extension host key is the ImplState (NotifyLifecycle/NotifyFrame pass &s), not the Bill Impl h
 	const bool resyncFull = sa.sceneDetector12.ApplyResyncMask(
 		VpResync::TakeIfDriving(s->resync, s->resyncDrive, VpResync::Reader::SceneDetector),
 		sceneDetectorGeneration);
