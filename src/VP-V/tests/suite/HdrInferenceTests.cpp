@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
@@ -1242,6 +1243,152 @@ namespace Tests
 				Assert::IsTrue(uiIters.load(std::memory_order_acquire) > 0u,
 					L"uiThread must execute concurrently with main-thread Observe loop");
 				Assert::IsTrue(gate.FallbackCutCount() > 0, L"synchronized concurrent observes completed cleanly");
+			}
+		}
+	};
+
+	// ---- P-INPUT F (HI-1) and G (HI-3): the SDR veto's fallbacks are visible ------------------------------------------------------
+	// The MFC dialog (gui/VpvHdrInference.cpp) is not part of the test build, so its two call sites are pinned on the source text (as
+	// SourceResolutionFrameQuietTests pins the host's call order); the capture gate they drive is tested as a unit.
+	namespace HdrVetoVisibility
+	{
+		inline std::string RepositoryRoot()
+		{
+			std::string root = __FILE__;
+			std::replace(root.begin(), root.end(), '/', '\\');
+			const size_t at = root.rfind("\\src\\VP-V\\tests\\");
+			return at == std::string::npos ? std::string() : root.substr(0, at);
+		}
+
+		inline std::string ReadSource(const char* relative)
+		{
+			std::ifstream in(RepositoryRoot() + "\\" + relative, std::ios::binary);
+			return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		}
+
+		// The brace block opened by the first '{' at or after `from` (braces inside it balanced), "" when there is none.
+		inline std::string BlockAfter(const std::string& text, size_t from)
+		{
+			const size_t open = from == std::string::npos ? std::string::npos : text.find('{', from);
+			if (open == std::string::npos) return std::string();
+			int depth = 0;
+			for (size_t i = open; i < text.size(); ++i)
+			{
+				if (text[i] == '{') ++depth;
+				else if (text[i] == '}' && --depth == 0) return text.substr(open, i - open + 1);
+			}
+			return std::string();
+		}
+
+		// The FallbackCatalog function a block publishes through ("Engaged", or a named builder), "" when none.
+		inline std::string CatalogCall(const std::string& block)
+		{
+			const std::string tag = "FallbackCatalog::";
+			const size_t at = block.find(tag);
+			if (at == std::string::npos) return std::string();
+			const size_t end = block.find('(', at);
+			return end == std::string::npos ? std::string() : block.substr(at + tag.size(), end - at - tag.size());
+		}
+
+		uint64_t g_cutAt = 0;
+		bool SceneReader(uint64_t sequence, bool& cutOut, const char** whyOut)
+		{
+			cutOut = sequence == g_cutAt;
+			if (whyOut) *whyOut = nullptr;
+			return true;
+		}
+	}
+
+	TEST_CLASS(HdrVetoVisibilityTests)
+	{
+	public:
+		// HI-1 (red at c9a7edae8: DebugLog only): an unsupported capture format raises a visible fallback while it lasts and releases it.
+		TEST_METHOD(HI1UnsupportedCaptureFormatIsAVisibleFallbackNotLogOnly)
+		{
+			using namespace HdrVetoVisibility;
+			const std::string gui = ReadSource("src\\VP-V\\gui\\VpvHdrInference.cpp");
+			Assert::IsFalse(gui.empty(), L"the dialog source");
+			const size_t handlerAt = gui.find("LRESULT HandleHdrInferencePictureMessage(");
+			const std::string handler = BlockAfter(gui, handlerAt);
+			const size_t branchAt = handler.find("if (!message->supported)");
+			const std::string branch = BlockAfter(handler, branchAt);
+			// Negative control: the extractor reads the unsupported branch (its log line is there before and after the fix).
+			Assert::IsTrue(branch.find("the veto cannot act") != std::string::npos, L"the unsupported branch was found");
+			Assert::IsTrue(branch.find("DebugLog::Log") != std::string::npos, L"the log line is kept");
+			const std::string raise = CatalogCall(branch);
+			Assert::IsFalse(raise.empty(), L"the unsupported branch publishes through FallbackCatalog (visible), not only the log");
+			const std::string ids = gui + ReadSource("src\\VP-V\\core\\FallbackCatalog.h") + ReadSource("src\\VP-V\\core\\FallbackCatalog.cpp");
+			Assert::IsTrue(ids.find("input.hdr_veto_unsupported") != std::string::npos, L"the stable id input.hdr_veto_unsupported");
+			// Released when a supported generation arrives: the handler outside the branch publishes the release.
+			std::string rest = handler;
+			rest.erase(rest.find(branch), branch.size());
+			const std::string release = raise == "Engaged" ? "FallbackCatalog::Released(" : "FallbackCatalog::" + raise + "(";
+			Assert::IsTrue(rest.find(release) != std::string::npos, L"a supported picture releases the entry");
+		}
+
+		// HI-3 (red at c9a7edae8): while the veto is armed (the only time a cut matters) the capture frame is still resolved to the renderer
+		// sequence, so the shared U7 decision is used; the local law remains only for a frame that does not resolve, and is shown.
+		TEST_METHOD(HI3ArmedVetoResolvesTheCaptureSequenceAndShowsItsFallback)
+		{
+			using namespace HdrVetoVisibility;
+			const std::string gui = ReadSource("src\\VP-V\\gui\\VpvHdrInference.cpp");
+			const std::string measure = BlockAfter(gui, gui.find("VideoStateComPtr MeasureHdrVetoPicture("));
+			const size_t declared = measure.find("rendererSequence = 0");
+			const size_t resolved = measure.find("ResolveCaptureSequence(");
+			Assert::IsTrue(declared != std::string::npos && resolved != std::string::npos && declared < resolved,
+				L"negative control: the sequence and its resolution were found");
+			const std::string between = measure.substr(declared, resolved - declared);
+			Assert::IsTrue(between.find("Armed(") == std::string::npos, L"resolved in the armed state too");
+			Assert::IsTrue(gui.find("FallbackCutCount()") != std::string::npos,
+				L"the gate's fallback cut count has a production reader (the HDR inference status)");
+		}
+
+		// HI-3 unit contract (green before and after): the armed gate given a resolved sequence uses the shared U7 decision; sequence 0
+		// uses the local law and says so; unarmed, the same decision without a switch.
+		TEST_METHOD(HI3ArmedGateUsesTheSharedCutForAResolvedSequence)
+		{
+			using namespace HdrVetoVisibility;
+			VideoStateComPtr sdr(new VideoState());
+			sdr->valid = true;
+			sdr->eotf = EOTF::SDR;
+			const uint64_t generation = 5, first = 100, second = 101;
+			g_cutAt = second;
+			// The same shot (a slow pan): the local grid / histogram law reads no cut; only the shared U7 reader says there is one.
+			const HdrVetoFrameStats a = Measure(SdrGrid(SceneLinear(3, 1.0, 0.01, 0)));
+			const HdrVetoFrameStats b = Measure(SdrGrid(SceneLinear(3, 1.0, 0.01, 1)));
+			{
+				HdrVetoCaptureGate gate;
+				gate.SetSceneReader(&SceneReader);
+				gate.Arm(generation, sdr);
+				gate.WantsSample(generation, 1000);
+				gate.Observe(generation, a, first);
+				gate.WantsSample(generation, 1001);
+				const HdrVetoCaptureGate::Observation o = gate.Observe(generation, b, second);
+				Assert::IsTrue(o.cut && o.switchState != nullptr, L"armed + resolved: the shared cut switches");
+				Assert::IsFalse(o.usedFallback);
+				Assert::AreEqual<uint64_t>(0u, gate.FallbackCutCount());
+				Assert::AreEqual<uint64_t>(1u, gate.SharedCutHits());
+			}
+			{
+				HdrVetoCaptureGate gate;
+				gate.SetSceneReader(&SceneReader);
+				gate.Arm(generation, sdr);
+				gate.WantsSample(generation, 1000);
+				gate.Observe(generation, a, 0);
+				gate.WantsSample(generation, 1001);
+				const HdrVetoCaptureGate::Observation o = gate.Observe(generation, b, 0);
+				Assert::IsFalse(o.cut, L"unresolved: the local law, which reads no cut in a pan");
+				Assert::IsTrue(o.usedFallback && o.fallbackReason != nullptr, L"the fallback is reported with its reason");
+				Assert::IsTrue(gate.FallbackCutCount() >= 1u);
+			}
+			{
+				HdrVetoCaptureGate gate;   // negative control: never armed
+				gate.SetSceneReader(&SceneReader);
+				gate.WantsSample(generation, 1000);
+				gate.Observe(generation, a, first);
+				gate.WantsSample(generation, 1100);
+				const HdrVetoCaptureGate::Observation o = gate.Observe(generation, b, second);
+				Assert::IsTrue(o.cut && o.switchState == nullptr, L"unarmed: the same shared decision, no switch");
 			}
 		}
 	};
