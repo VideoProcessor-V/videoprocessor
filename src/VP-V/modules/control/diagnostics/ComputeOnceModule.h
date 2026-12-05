@@ -26,6 +26,8 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -42,12 +44,31 @@ namespace Vpv
 			{
 				if (f.kind == RendererExtension::Lifecycle::GpuCreated && ComputeOnce::RefreshFromEnvironment())
 				{
+					{
+						std::lock_guard<std::mutex> lock(activeMutex_);
+						activeHosts_.insert(f.host);
+					}
 					ComputeOnce::Global().Reset();
 					GpuAttribution::Global().Reset();
 					started_ = false;
 				}
 				else if (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown)
+				{
+					bool wasActive = false;
+					{
+						std::lock_guard<std::mutex> lock(activeMutex_);
+						wasActive = (activeHosts_.erase(f.host) > 0);
+					}
+					if (!wasActive)
+						return;
 					LogReport("teardown");
+					if (ComputeOnce::Enabled())
+					{
+						ComputeOnce::Global().Reset();
+						GpuAttribution::Global().Reset();
+					}
+					started_ = false;
+				}
 			}
 
 			bool OnFrame(RendererExtension::FrameContext& c) override
@@ -100,6 +121,8 @@ namespace Vpv
 					DebugLog::Log("%s", l.c_str());
 			}
 
+			std::mutex activeMutex_;
+			std::set<const void*> activeHosts_;
 			bool started_ = false;
 			std::chrono::steady_clock::time_point last_;
 		};
