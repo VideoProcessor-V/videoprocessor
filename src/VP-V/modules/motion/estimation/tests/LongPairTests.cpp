@@ -12,8 +12,12 @@
 #include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
+
+#include <atlbase.h>
+#include <d3d11.h>
 
 #include <atomic>
 #include <chrono>
@@ -21,6 +25,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+
+#pragma comment(lib, "d3d11.lib")
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -386,10 +392,11 @@ namespace VideoProcessorTest
 		}
 	};
 
-	// The pre-P5a fixes (opus gate): backend lifetime, the session latch logic, eviction count. CPU only.
-	// CFA-4 (tests): the Map-failure (ReadStagingRows), device-removed, SetAdapter-required and SetAdapter-lifts tests were removed
+	// The pre-P5a fixes (opus gate): backend lifetime, Map-failure readback (WARP), the session latch logic, eviction count.
+	// CFA-4 (tests): the device-removed, SetAdapter-required and SetAdapter-lifts tests were removed
 	// with the service's own session (NvOpticalFlowHinted, deleted by CFA-4: the long pair runs on the producer's ONE session, whose
-	// readback, device loss and recovery are the producer's, ProducerRecovery.h). The unbound-service visibility they also pinned is
+	// device loss and recovery are the producer's, ProducerRecovery.h; SetAdapter / InjectDeviceRemovedForTest no longer exist). The
+	// unbound-service visibility they also pinned is
 	// LongPairOneSessionTests::AnUnboundServiceOpensNoSessionAndTakesTheVisibleSeededSearch.
 	TEST_CLASS(LongPairFixTests)
 	{
@@ -467,6 +474,58 @@ namespace VideoProcessorTest
 			Assert::IsTrue(r.field.forward.empty() && r.field.gridW == 0, L"a failed pair carries no field");
 			Assert::IsTrue(r.error == "backend down");
 			Assert::IsTrue(svc.StatusLine().find("long-pair flow failed (backend down)") != std::string::npos);
+		}
+
+		// Fix 2 (CFA-4: ReadStagingRows moved into NvOpticalFlow with the producer's readback): a failed Map must latch a visible
+		// state and never read stale data. A DEFAULT texture without CPU access cannot
+		// be mapped, which is a real Map failure on WARP.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AFailedMapReturnsFalseWithAnHresultAndLeavesTheDestinationUntouched)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AFailedMapReturnsFalseWithAnHresultAndLeavesTheDestinationUntouched)
+		{
+			CComPtr<ID3D11Device> device;
+			CComPtr<ID3D11DeviceContext> context;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)));
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = 8; desc.Height = 4; desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = DXGI_FORMAT_R8_UNORM;
+			desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			CComPtr<ID3D11Texture2D> unmappable;
+			Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &unmappable)));
+			std::vector<uint8_t> dst(32, 0xAB);
+			HRESULT hr = S_OK;
+			Assert::IsFalse(NvOpticalFlow::ReadStagingRows(context, unmappable, 4, 8, dst.data(), hr));
+			Assert::IsTrue(FAILED(hr), L"the Map failure is reported with its HRESULT");
+			for (uint8_t v : dst)
+				Assert::AreEqual(0xAB, static_cast<int>(v), L"no stale or partial data is written");
+			// Null arguments are failures, not crashes.
+			Assert::IsFalse(NvOpticalFlow::ReadStagingRows(nullptr, unmappable, 4, 8, dst.data(), hr));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AMappableStagingTextureIsReadRowByRow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AMappableStagingTextureIsReadRowByRow)
+		{
+			CComPtr<ID3D11Device> device;
+			CComPtr<ID3D11DeviceContext> context;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)));
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = 6; desc.Height = 3; desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = DXGI_FORMAT_R8_UNORM;
+			desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			CComPtr<ID3D11Texture2D> src, staging;
+			Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &src)));
+			desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)));
+			std::vector<uint8_t> pattern(18);
+			for (size_t i = 0; i < pattern.size(); ++i)
+				pattern[i] = static_cast<uint8_t>(10 + i);
+			context->UpdateSubresource(src, 0, nullptr, pattern.data(), 6, 0);
+			context->CopyResource(staging, src);
+			std::vector<uint8_t> dst(18, 0);
+			HRESULT hr = E_FAIL;
+			Assert::IsTrue(NvOpticalFlow::ReadStagingRows(context, staging, 3, 6, dst.data(), hr));
+			Assert::IsTrue(dst == pattern, L"rows are copied by RowPitch into a tight buffer");
 		}
 
 		TEST_METHOD(TheSessionLatchHoldsThirtySecondsThenRetriesAndCountsExecuteFailures)

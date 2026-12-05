@@ -257,7 +257,7 @@ namespace VideoProcessorTest
 				VpLongPair::Config cfg;
 				cfg.useNvof = true;
 				VpLongPair::Service svc(cfg);
-				svc.BindProducer(producer);
+				svc.SetNvofExecutor(producer);
 				VpLongPair::Path last = VpLongPair::Path::None;
 				for (const auto& p : list)
 				{
@@ -383,7 +383,7 @@ namespace VideoProcessorTest
 						Logger::WriteMessage((std::string("LONGPAIR_BENCH fallback: ") + svc.StatusLine() + "\n").c_str());
 				}
 				std::ofstream(dir + "\\out\\" + mode + "\\path.txt") << VpLongPair::PathName(last) << "\n";
-				svc.BindProducer(nullptr);
+				svc.SetNvofExecutor(nullptr);
 			}
 			producer->Stop();
 			// F-20: verify NVOF actually ran and seeded hints do not degrade large-displacement pairs vs unseeded control.

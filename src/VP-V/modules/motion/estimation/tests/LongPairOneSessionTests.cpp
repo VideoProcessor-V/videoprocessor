@@ -6,14 +6,17 @@
 // the producer's ONE optical-flow session (priority core pair > on-demand request > long pair, ProducerJobs.h). There is no second
 // (hinted) session any more: NvOpticalFlow::Sessions counts Engine == 1 and Hinted == 0 while long pairs run.
 //
-// Contract pinned here (spec names): MotionAhead::Producer::Stats::longPairs / ::longPairsDeferred, NvOpticalFlow::Sessions counts,
-// IVectorEngine::SubmitLongPair. Test seams this file assumes (red's reading of the spec, reported to the integrator):
-//   * VpLongPair::Service::BindProducer(std::shared_ptr<MotionAhead::Producer>): the service's NVOF pairs run on that producer's
-//     worker and session (null unbinds);
-//   * MotionAhead::Producer::TestEngine::longPair, the CPU seam's stand-in for the session run of one long pair, with the
-//     ISeededBackend::Run signature (lumaA, lumaB, w, h, hint, Field& out, std::string& error);
-//   * a long pair that breaks the core pairs' temporal-hint chain is counted in RequestStats::hintsLost (the counter the on-demand
-//     path already uses for "a walk pair ran without its hints because another run moved the engine's hint state").
+// Contract (spec names + the CF-A integrator's ruling of 2026-12-05 on the implemented names):
+//   * MotionAhead::Producer::Stats::longPairs / longPairsDeferred (once per long pair that waited while a core pair or a request
+//     was chosen) / longPairsDeclined / longPairChainResets / longPairReopens; NvOpticalFlow::Sessions counts;
+//   * VpLongPair::Service::SetNvofExecutor(std::shared_ptr<VpLongPair::INvofExecutor>) (null unbinds); the producer implements
+//     INvofExecutor (longpair/LongPairNvof.h, RunNvofLongPair blocks the service thread until the worker ran or declined the pair);
+//   * MotionAhead::Producer::TestEngine::longPair(const VpLongPair::NvofJob&, Field&, bool& hintBound, std::string& why): the CPU
+//     seam's stand-in for the session run (NvofJob::hint = the hint resampled to the 4x4 grid, S10.5, null = no hint);
+//   * the driver offers no restore of the temporal-hint chain: a long pair RESETS it, counted in longPairChainResets and
+//     RequestStats::hintsLost, and the next core pair runs unhinted;
+//   * VectorEngine::SubmitLongPairPlanes / TakeLongPair: the engine's route to the producer's service (Unavailable with no running
+//     producer). The pl_tex IVectorEngine::SubmitLongPair stays Unavailable (no caller until TD wiring).
 //
 // Base behaviour (claude/p-nvof-split-tests @ 706a84cba with the P-NVOF-SPLIT production): the long pair runs on the service's OWN
 // thread and its OWN HintedEngine session (counted SessionKind::Hinted), never on the producer's worker; IVectorEngine::SubmitLongPair
@@ -31,6 +34,7 @@
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/modules/motion/estimation/OnDemandEstimate.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/longpair/LongPairNvof.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
@@ -61,7 +65,8 @@ namespace VideoProcessorTest
 		using NvOpticalFlow::Sessions;
 		using NvOpticalFlow::SessionKind;
 
-		// Long pairs appear in the trace as kLongMark + the pair's id (the first hint cell's vx, 0 for an unhinted pair); look-ahead
+		// Long pairs appear in the trace as kLongMark + the pair's id (the first resampled hint cell's vx in whole half px: a constant
+		// hint resamples to the same constant; 0 for an unhinted pair); look-ahead
 		// (core) jobs as their sequence; on-demand requests as the negative of their `to`.
 		constexpr long long kLongMark = 1000000;
 
@@ -151,13 +156,14 @@ namespace VideoProcessorTest
 				return true;
 			};
 			seam->onPairContinuous = [&trace](uint64_t sequence, bool continuous) { trace.Continuity(sequence, continuous); };
-			seam->longPair = [&trace, longGate](const uint8_t*, const uint8_t*, int w, int h, const VpLongPair::HintField* hint,
-				VpLongPair::Field& out, std::string&) {
-				const int id = hint && hint->Valid() ? static_cast<int>(hint->vx[0]) : 0;
+			seam->longPair = [&trace, longGate](const VpLongPair::NvofJob& job, VpLongPair::Field& out, bool& hintBound, std::string&) {
+				const bool hinted = job.hint && !job.hint->empty();
+				const int id = hinted ? static_cast<int>(VpLongPair::FromS105((*job.hint)[0])) : 0;
 				if (longGate && id == 1)
 					longGate->Enter();
 				trace.Push(kLongMark + id);
-				FillField(w, h, out);
+				hintBound = hinted;
+				FillField(job.w, job.h, out);
 				return true;
 			};
 			return seam;
@@ -359,7 +365,7 @@ namespace VideoProcessorTest
 		// producer's worker (it appears in the worker's own trace), counted in Stats::longPairs, its wait counted in longPairsDeferred;
 		// its result is the NVOF path (hinted: a hint was supplied) with no fallback engaged, and no Hinted session was opened.
 		// Fails on the base: the service runs the pair on its OWN thread (never in the producer's trace) and, with no adapter, takes the
-		// visible seeded search ("SetAdapter was not called"); Producer::Stats has no long-pair counters, no BindProducer, no seam.
+		// visible seeded search ("SetAdapter was not called"); Producer::Stats has no long-pair counters, no executor binding, no seam.
 		// Negative control: ALongPairOnAnIdleWorkerRunsAtOnceAndIsNotDeferred (no core pair waits -> longPairsDeferred stays 0).
 		TEST_METHOD(ALongPairRunsOnTheProducerWorkerAfterTheCorePairsOfTheTick)
 		{
@@ -371,7 +377,7 @@ namespace VideoProcessorTest
 			MotionValidity::State validity;
 			VpLongPair::Service svc;   // default config: useNvof = true (the NVOF path is the producer's session)
 			svc.SetEpochSource(&validity);
-			svc.BindProducer(producer);
+			svc.SetNvofExecutor(producer);
 			AnalysisLumaSource luma;
 			producer->Submit(1, 1, luma);
 			Assert::IsTrue(gate.WaitEntered(), L"the worker is busy on core job 1");
@@ -395,13 +401,14 @@ namespace VideoProcessorTest
 			Assert::AreEqual(LongPairOneSession::kLongMark + 1, order[3], L"the long pair ran once no core job waited");
 			const Producer::Stats stats = producer->GetStats();
 			Assert::AreEqual(1ull, stats.longPairs, L"one long pair served by the producer");
-			Assert::IsTrue(stats.longPairsDeferred >= 1, L"its wait behind the core pairs is counted");
+			Assert::AreEqual(1ull, stats.longPairsDeferred, L"its wait behind the core pairs is counted once (once per long pair)");
+			Assert::AreEqual(0ull, stats.longPairsDeclined, L"not declined");
 			Assert::IsTrue(r.ok && r.ticket == ticket, L"a field");
 			Assert::IsTrue(r.path == VpLongPair::Path::NvofHinted, L"the NVOF path with its hint (the producer's session), not the seeded search");
 			Assert::IsFalse(svc.CurrentDecision().engaged, L"no fallback engaged");
 			Assert::AreEqual(0ull, svc.GetStats().seeded, L"the seeded search did not run");
 			Assert::AreEqual(0, Sessions::Peak(SessionKind::Hinted, 0), L"no second (hinted) session");
-			svc.BindProducer(nullptr);
+			svc.SetNvofExecutor(nullptr);
 			producer->Stop();
 		}
 
@@ -416,7 +423,7 @@ namespace VideoProcessorTest
 			VpLongPair::Service svc;
 			MotionValidity::State validity;
 			svc.SetEpochSource(&validity);
-			svc.BindProducer(producer);
+			svc.SetNvofExecutor(producer);
 			const int w = 48, h = 32;
 			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 100), b(a.size(), 110);
 			const uint64_t ticket = svc.SubmitLongPair(a.data(), b.data(), w, h, nullptr);
@@ -430,7 +437,7 @@ namespace VideoProcessorTest
 			const Producer::Stats stats = producer->GetStats();
 			Assert::AreEqual(1ull, stats.longPairs);
 			Assert::AreEqual(0ull, stats.longPairsDeferred, L"nothing waited ahead of it: not deferred");
-			svc.BindProducer(nullptr);
+			svc.SetNvofExecutor(nullptr);
 			producer->Stop();
 		}
 
@@ -446,7 +453,7 @@ namespace VideoProcessorTest
 			VpLongPair::Service svc;
 			MotionValidity::State validity;
 			svc.SetEpochSource(&validity);
-			svc.BindProducer(producer);
+			svc.SetNvofExecutor(producer);
 			AnalysisLumaSource luma;
 			producer->Submit(1, 1, luma);
 			Assert::IsTrue(gate.WaitEntered());
@@ -474,8 +481,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2ll, order[1], L"the core job first");
 			Assert::AreEqual(-11ll, order[2], L"then the request");
 			Assert::AreEqual(LongPairOneSession::kLongMark + 1, order[3], L"the long pair last, although it was submitted first");
-			Assert::IsTrue(producer->GetStats().longPairsDeferred >= 1, L"its wait is counted");
-			svc.BindProducer(nullptr);
+			Assert::AreEqual(1ull, producer->GetStats().longPairsDeferred, L"its wait is counted once");
+			svc.SetNvofExecutor(nullptr);
 			producer->Stop();
 		}
 
@@ -491,7 +498,7 @@ namespace VideoProcessorTest
 			VpLongPair::Service svc;
 			MotionValidity::State validity;
 			svc.SetEpochSource(&validity);
-			svc.BindProducer(producer);
+			svc.SetNvofExecutor(producer);
 			const int w = 48, h = 32;
 			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 100), b(a.size(), 110);
 			const VpLongPair::HintField first = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
@@ -515,14 +522,15 @@ namespace VideoProcessorTest
 			Assert::AreEqual(5ll, order[1], L"the core job that arrived goes before the next long pair");
 			Assert::AreEqual(LongPairOneSession::kLongMark + 2, order[2]);
 			Assert::AreEqual(2ull, producer->GetStats().longPairs);
-			svc.BindProducer(nullptr);
+			svc.SetNvofExecutor(nullptr);
 			producer->Stop();
 		}
 
-		// Spec item 3: a long pair executed between two core pairs must not silently break the core pairs' temporal-hint chain: the next
-		// core pair either keeps its hints (the chain was restored) or the reset is COUNTED (RequestStats::hintsLost). Never a silent loss.
-		// Fails on the base: the long pair never runs on the producer (no binding / seam), so nothing is tested there; with a blue that
-		// resets the chain without counting it, the (2,3) pair is unhinted while hintsLost stays 0 and the assertion fails.
+		// Spec item 3 (integrator ruling: the driver offers no restore, so the chain is RESET): a long pair executed between two core
+		// pairs breaks the core pairs' temporal-hint chain, the next core pair runs UNHINTED (never with the polluted engine state) and
+		// the reset is COUNTED once in longPairChainResets and RequestStats::hintsLost. Never a silent loss.
+		// Fails on the base: the long pair never runs on the producer (no executor / seam); with a blue that resets the chain without
+		// counting it, or keeps (2,3) "continuous" after the long pair, the assertions fail.
 		// Negative control (same producer rules, no long pair): pair (2,3) is hinted and nothing is counted.
 		TEST_METHOD(TheCorePairHintChainSurvivesALongPairOrItsResetIsCounted)
 		{
@@ -537,7 +545,7 @@ namespace VideoProcessorTest
 				VpLongPair::Service svc;
 				MotionValidity::State validity;
 				svc.SetEpochSource(&validity);
-				svc.BindProducer(producer);
+				svc.SetNvofExecutor(producer);
 				AnalysisLumaSource luma;
 				producer->Submit(1, 1, luma);
 				producer->Submit(2, 1, luma);
@@ -560,26 +568,28 @@ namespace VideoProcessorTest
 				}
 				else
 				{
+					Assert::IsTrue(c2, L"(1,2) before the long pair was hinted (the chain was real)");
 					Assert::AreEqual(1ull, producer->GetStats().longPairs);
-					Assert::IsTrue(c3 || lost == 1, L"the chain is restored, or its reset is counted exactly once");
-					Assert::IsTrue(!c3 || lost == 0, L"a restored chain is not counted as lost");
+					Assert::IsFalse(c3, L"after a long pair the next core pair runs unhinted (the chain cannot be restored)");
+					Assert::AreEqual(1ull, lost, L"the lost hint is counted once (RequestStats::hintsLost)");
+					Assert::AreEqual(1ull, producer->GetStats().longPairChainResets, L"the reset is counted once (longPairChainResets)");
 				}
-				svc.BindProducer(nullptr);
+				svc.SetNvofExecutor(nullptr);
 				producer->Stop();
 			}
 		}
 
-		// IVectorEngine::SubmitLongPair routes to the service bound to the engine's producer: with a running producer published, bad
-		// arguments (null textures) are REJECTED by the service (LongPairResult::Rejected, ticket 0), not answered Unavailable.
-		// Fails on the base: the IVectorEngine default answers Unavailable whatever producer is published.
-		// Negative control: no producer published -> Unavailable, ticket 0 (the existing VectorEngineTests / VectorEngineHookTests pins).
-		TEST_METHOD(VectorEngineSubmitLongPairRoutesToTheProducersService)
+		// The engine's long-pair route goes to the service bound to its producer: VectorEngine::SubmitLongPairPlanes with a running producer
+		// published answers bad arguments (null planes) Rejected, ticket 0 - the service is there. The pl_tex IVectorEngine::SubmitLongPair
+		// stays Unavailable (no caller until TD wiring; integrator ruling).
+		// Fails on the base: SubmitLongPairPlanes does not exist (the only route is the pl_tex default, Unavailable whatever is published).
+		// Negative control: no producer published -> Unavailable, ticket 0.
+		TEST_METHOD(VectorEngineSubmitLongPairPlanesRoutesToTheProducersService)
 		{
 			VpMotion::VectorEngine engine;
 			engine.motionEngineStatus.state = VectorDemand::MotionEngineState::On;
-			VpMotion::HintField hint;
 			uint64_t ticket = 77;
-			Assert::IsTrue(engine.SubmitLongPair(nullptr, nullptr, &hint, 3, 9, ticket) == VpMotion::LongPairResult::Unavailable,
+			Assert::IsTrue(engine.SubmitLongPairPlanes(nullptr, nullptr, 48, 32, nullptr, ticket) == VpMotion::LongPairResult::Unavailable,
 				L"negative control: no producer, no service");
 			Assert::AreEqual<uint64_t>(0, ticket);
 			auto producer = std::make_shared<Producer>();
@@ -587,9 +597,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace)));
 			engine.PublishProducer(producer);
 			ticket = 77;
-			Assert::IsTrue(engine.SubmitLongPair(nullptr, nullptr, &hint, 3, 9, ticket) == VpMotion::LongPairResult::Rejected,
-				L"the producer's service answers: null textures are bad arguments (Rejected), the service is there");
+			Assert::IsTrue(engine.SubmitLongPairPlanes(nullptr, nullptr, 48, 32, nullptr, ticket) == VpMotion::LongPairResult::Rejected,
+				L"the producer's service answers: null planes are bad arguments (Rejected), the service is there");
 			Assert::AreEqual<uint64_t>(0, ticket, L"no ticket for a rejected pair");
+			VpMotion::HintField tex;
+			ticket = 77;
+			Assert::IsTrue(engine.SubmitLongPair(nullptr, nullptr, &tex, 3, 9, ticket) == VpMotion::LongPairResult::Unavailable,
+				L"the pl_tex reservation stays Unavailable (no caller until TD wiring)");
 			engine.PublishProducer(nullptr);
 			producer->Stop();
 		}
@@ -652,7 +666,7 @@ namespace VideoProcessorTest
 				MotionValidity::State validity;
 				VpLongPair::Service svc;
 				svc.SetEpochSource(&validity);
-				svc.BindProducer(producer);
+				svc.SetNvofExecutor(producer);
 				if (!producer->Start(device, NvOpticalFlow::Preset::Medium))
 				{
 					const std::string err = producer->Error();
@@ -691,11 +705,13 @@ namespace VideoProcessorTest
 					Assert::AreEqual(0, Sessions::Open(SessionKind::Hinted, gpu), L"no Hinted session for the long pair");
 				}
 				out.stats = producer->GetStats();
+				Assert::AreEqual(0ull, out.stats.longPairsDeclined, L"no long pair was declined");
+				Assert::IsTrue(out.stats.longPairReopens <= (interleave ? 1ull : 0ull), L"the session reopens with hints at most once");
 				out.enginePeak = Sessions::Peak(SessionKind::Engine, gpu);
 				out.hintedPeak = Sessions::Peak(SessionKind::Hinted, gpu);
 				out.cameraPeak = Sessions::Peak(SessionKind::Camera, gpu);
 				out.violations = Sessions::Violations();
-				svc.BindProducer(nullptr);
+				svc.SetNvofExecutor(nullptr);
 				producer->Stop();
 				return true;
 			};
@@ -758,7 +774,7 @@ namespace VideoProcessorTest
 			MotionValidity::State validity;
 			VpLongPair::Service svc;
 			svc.SetEpochSource(&validity);
-			svc.BindProducer(producer);
+			svc.SetNvofExecutor(producer);
 			if (!producer->Start(device, NvOpticalFlow::Preset::Slow) && EngineMissingOrFail(test, producer->Error()))
 				return;
 			producer->Submit(1, 1, pan.Frame(1));
@@ -807,10 +823,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(gh >= n * 9 / 10, L"the hinted long pair recovers the (10, -7) shift");
 			const Producer::Stats stats = producer->GetStats();
 			Assert::AreEqual(2ull, stats.longPairs, L"both long pairs were served by the producer");
+			Assert::AreEqual(0ull, stats.longPairsDeclined, L"none declined (same size as the session)");
+			Assert::AreEqual(1ull, stats.longPairReopens, L"the session reopened once with external hints for the first hinted long pair");
 			Assert::AreEqual(1, Sessions::Peak(SessionKind::Engine, gpu), L"one Engine session");
 			Assert::AreEqual(0, Sessions::Peak(SessionKind::Hinted, gpu), L"no Hinted session");
 			Assert::AreEqual(0ull, Sessions::Violations());
-			svc.BindProducer(nullptr);
+			svc.SetNvofExecutor(nullptr);
 			producer->Stop();
 		}
 

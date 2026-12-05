@@ -584,7 +584,7 @@ namespace VideoProcessorTest
 						hr[static_cast<size_t>(y) * (W / 2) + x] = lumaAt(1, 2 * x, 2 * y);
 					}
 				VpLongPair::Service service;
-				service.BindProducer(std::shared_ptr<MotionAhead::Producer>(&producer, [](MotionAhead::Producer*) {}));   // non-owning
+				service.SetNvofExecutor(std::shared_ptr<MotionAhead::Producer>(&producer, [](MotionAhead::Producer*) {}));   // non-owning
 				const uint64_t ticket = service.SubmitLongPair(hl.data(), hr.data(), W / 2, H / 2, nullptr);
 				Assert::IsTrue(ticket > 0, L"the long pair was accepted");
 				VpLongPair::Result r;
@@ -600,7 +600,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the long pair opened no Engine");
 				Assert::AreEqual(0, Sessions::Peak(SessionKind::Hinted, gpu), L"and no Hinted session: the long pair has none of its own");
 				Assert::AreEqual(1ull, producer.GetStats().longPairs, L"the producer served it");
-				// The producer's ring stays in the governor's ledger (protected, fixed T0); every active optical-flow user is declared.
+				// The producer's ring stays in the governor's ledger (protected, fixed T0; the long pair's hint texture is declared under
+				// the same user, integrator ruling), kUserLongPair is no longer declared, and every active optical-flow user is declared.
 				const VpSkeleton::VramUsers::Snapshot held = VpSkeleton::VramUsers::Instance().Take();
 				uint64_t nvof = 0, longPair = 0;
 				for (const auto& h : held.heldById)
@@ -610,10 +611,11 @@ namespace VideoProcessorTest
 				}
 				Assert::IsTrue(nvof >= NvOpticalFlow::RingBytes(W / 2, H / 2, false, false), L"the producer's ring");
 				Assert::IsTrue(held.unpopulated.empty(), L"no active optical-flow user is undeclared");
+				Assert::AreEqual<uint64_t>(0, longPair, L"no separate long-pair ring (it runs in the producer's)");
 				Logger::WriteMessage(("long-pair path " + std::string(VpLongPair::PathName(r.path)) + ", producer ring " + std::to_string(nvof) +
 					" B, long-pair user " + std::to_string(longPair) + " B, hinted sessions at peak: " +
 					std::to_string(Sessions::Peak(SessionKind::Hinted, gpu)) + "\n").c_str());
-				service.BindProducer(nullptr);
+				service.SetNvofExecutor(nullptr);
 			}
 
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations(), L"a second Engine was never opened");
