@@ -3526,6 +3526,16 @@ namespace Tests
 				"glsl_file: Temporal sigma-delta.glsl\nparam_motion_compensation: 1\n";
 		}
 
+		// SW-OUTPUT SCO-O-9 (Gemini G7b; integrator ruling 2026-12-05, option 2): what backs the sigma-delta's codes
+		// independently. This capture test and the expanded-shader byte golden (OutputDomainSearchTests.cpp, re-pinned four times
+		// under waivers) are both A/B or text forms: neither derives a code from first principles, and the capture hashes cannot
+		// be re-derived from a CPU model here (the capture is post-quantiser; the model needs the pre-quantiser float input, the
+		// per-refresh noise phase and the carried residual, and the harness has no tap for them). The independent derivation is
+		// DitherNeedWarpTests::DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel (SigmaDeltaHookTests.cpp, WARP): the CPU
+		// model SigmaDeltaDomain::QuantiseStep + Ign (P6-DITHERMODEL: mirrors the shader's code_min black clamp and exact-code
+		// zeroing) fitted once per grey (phase, arrival x), then equal code-for-code on the plain and three raised-amplitude runs.
+		// Its shader-mutant control, DitherNeedWarpShaderMutantBreaksTheCpuQuantiserModel, shows the equality can fail (the noise
+		// scaled by 1.5 in a loaded copy leaves the model). A shader change that moves this capture must keep both passing.
 		BEGIN_TEST_METHOD_ATTRIBUTE(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
