@@ -29,7 +29,7 @@ namespace FallbackPlainText
 			{ "source resolution held", "An unusual source size was found; the picture keeps its native size instead of re-scaling" },
 			{ "retired setting value", "A saved setting used a choice that was removed, so its default is used; open Config and save to update the file" },
 			{ "source geometry detect", "Some source sizes named in the detection setting are unknown and were ignored" },
-			{ "abr_quality_drop", "The streaming player switched to a lower-quality stream; restarting playback may bring full quality back" },
+			{ "abr_quality_drop", "The streaming player changed the stream quality" },
 			{ "re-base warm-up", "A resolution change is waiting for its shaders; the picture stays as it was" },
 			{ "detail pulse", "The detail stabiliser was skipped for this frame" },
 			{ "detail pulse scene judge", "Detail pulse scene detection fell back to basic frame comparison" },
@@ -197,71 +197,10 @@ namespace FallbackPlainText
 	}
 
 	// Extracts the top-level parenthesised reason for `id` from a FallbackStatus::Format() heading
-	// ("Fallbacks engaged: id1 (reason1); id2 (reason2)"), respecting nested parentheses and "; " inside reasons.
+	// ("Fallbacks engaged: id1 (reason1); id2 (reason2)"); the parser lives in FallbackStatus::ReasonInHeading.
 	inline std::string ExtractReasonFromHeading(const std::string& id, const std::string& heading)
 	{
-		if (id.empty() || heading.empty())
-			return std::string();
-		const std::string prefix = FallbackStatus::kHeading;
-		std::string body = heading.compare(0, prefix.size(), prefix) == 0 ? heading.substr(prefix.size()) : heading;
-		if (body.empty() || body == FallbackStatus::kNone)
-			return std::string();
-		auto trim = [](const std::string& s) -> std::string {
-			const size_t start = s.find_first_not_of(' ');
-			if (start == std::string::npos)
-				return std::string();
-			const size_t end = s.find_last_not_of(' ');
-			return s.substr(start, end - start + 1);
-		};
-		int depth = 0;
-		bool inReason = false;
-		std::string curId;
-		std::string curReason;
-		for (size_t i = 0; i <= body.size(); ++i)
-		{
-			const bool atEnd = (i == body.size());
-			const bool atSep = (!atEnd && depth == 0 && body[i] == ';' && i + 1 < body.size() && body[i + 1] == ' ');
-			if (atEnd || atSep)
-			{
-				if (trim(curId) == id)
-					return trim(curReason);
-				curId.clear();
-				curReason.clear();
-				inReason = false;
-				if (atSep)
-					++i;
-				continue;
-			}
-			const char c = body[i];
-			if (c == '(')
-			{
-				if (depth++ == 0 && !inReason)
-				{
-					inReason = true;
-					continue;
-				}
-				if (inReason)
-					curReason += c;
-				continue;
-			}
-			if (c == ')')
-			{
-				if (depth > 0)
-				{
-					--depth;
-					if (depth == 0)
-						continue;
-				}
-				if (inReason)
-					curReason += c;
-				continue;
-			}
-			if (depth == 0 && !inReason)
-				curId += c;
-			else if (depth > 0 && inReason)
-				curReason += c;
-		}
-		return std::string();
+		return FallbackStatus::ReasonInHeading(id, heading);
 	}
 
 	// Formats a user-facing plain-English notice for `id` using its matching reason from `heading` (if any).

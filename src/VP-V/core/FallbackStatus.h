@@ -173,6 +173,75 @@ namespace FallbackStatus
 		std::atomic<size_t> entryCount_{ 0 };
 	};
 
+	// FP2 F3: the one parser (FallbackPlainText::ExtractReasonFromHeading forwards here).
+	// Extracts the top-level parenthesised reason for `id` from a FallbackStatus::Format() heading
+	// ("Fallbacks engaged: id1 (reason1); id2 (reason2)"), respecting nested parentheses and "; " inside reasons.
+	inline std::string ReasonInHeading(const std::string& id, const std::string& heading)
+	{
+		if (id.empty() || heading.empty())
+			return std::string();
+		const std::string prefix = kHeading;
+		std::string body = heading.compare(0, prefix.size(), prefix) == 0 ? heading.substr(prefix.size()) : heading;
+		if (body.empty() || body == kNone)
+			return std::string();
+		auto trim = [](const std::string& s) -> std::string {
+			const size_t start = s.find_first_not_of(' ');
+			if (start == std::string::npos)
+				return std::string();
+			const size_t end = s.find_last_not_of(' ');
+			return s.substr(start, end - start + 1);
+		};
+		int depth = 0;
+		bool inReason = false;
+		std::string curId;
+		std::string curReason;
+		for (size_t i = 0; i <= body.size(); ++i)
+		{
+			const bool atEnd = (i == body.size());
+			const bool atSep = (!atEnd && depth == 0 && body[i] == ';' && i + 1 < body.size() && body[i + 1] == ' ');
+			if (atEnd || atSep)
+			{
+				if (trim(curId) == id)
+					return trim(curReason);
+				curId.clear();
+				curReason.clear();
+				inReason = false;
+				if (atSep)
+					++i;
+				continue;
+			}
+			const char c = body[i];
+			if (c == '(')
+			{
+				if (depth++ == 0 && !inReason)
+				{
+					inReason = true;
+					continue;
+				}
+				if (inReason)
+					curReason += c;
+				continue;
+			}
+			if (c == ')')
+			{
+				if (depth > 0)
+				{
+					--depth;
+					if (depth == 0)
+						continue;
+				}
+				if (inReason)
+					curReason += c;
+				continue;
+			}
+			if (depth == 0 && !inReason)
+				curId += c;
+			else if (depth > 0 && inReason)
+				curReason += c;
+		}
+		return std::string();
+	}
+
 	// The GUI side: each fallback id is announced once per session (a brief transient notice),
 	// however often it engages and releases afterwards.
 	class Notices
@@ -187,10 +256,15 @@ namespace FallbackStatus
 		std::vector<std::string> Take(const std::string& heading, const std::vector<std::string>& reannounceIds)
 		{
 			std::vector<std::string> fresh;
-			for (const std::string& id : Ids(heading))
+			const std::vector<std::string> present = Ids(heading);
+			// F2: an opted-in id absent from the heading forgets its last reason, so its next appearance is announced.
+			for (const std::string& id : reannounceIds)
+				if (std::find(present.begin(), present.end(), id) == present.end())
+					lastReason.erase(id);
+			for (const std::string& id : present)
 			{
 				const bool again = std::find(reannounceIds.begin(), reannounceIds.end(), id) != reannounceIds.end();
-				const std::string reason = again ? ReasonOf(heading, id) : std::string();
+				const std::string reason = again ? ReasonInHeading(id, heading) : std::string();
 				if (announced.insert(id).second)
 				{
 					if (again) lastReason[id] = reason;
@@ -207,19 +281,6 @@ namespace FallbackStatus
 		bool Announced(const std::string& id) const { return announced.count(id) != 0; }
 
 	private:
-		// The reason text of `id` in a Format()ted heading ("id (reason)"); "" when it has none.
-		static std::string ReasonOf(const std::string& heading, const std::string& id)
-		{
-			const size_t at = heading.find(id + " (");
-			if (at == std::string::npos)
-				return std::string();
-			const size_t open = at + id.size() + 2;
-			int depth = 1;
-			size_t i = open;
-			for (; i < heading.size() && depth > 0; ++i)
-				depth += heading[i] == '(' ? 1 : (heading[i] == ')' ? -1 : 0);
-			return heading.substr(open, (depth == 0 ? i - 1 : i) - open);
-		}
 		std::set<std::string> announced;
 		std::map<std::string, std::string> lastReason;
 	};
