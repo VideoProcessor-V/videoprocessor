@@ -2914,6 +2914,9 @@ void VpvHostAccess::ImplState::ApplyYieldedDebandGrainPolicy()
 // VPV-GATED
 void VpvHostAccess::CaptureBillDeband(void* h, const std::string& debandStrength, bool debandIsAuto)
 {
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
 	s.billDeband = Vpv::DebandYield::Capture(debandStrength, debandIsAuto, s.renderParams);
 	s.billDebandCaptured = true;

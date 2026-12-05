@@ -503,11 +503,11 @@ template<class HostImpl, class SettingsT>
 void VpvHostAccess::ApplyRenderParameters(HostImpl& h, const SettingsT& settings)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return RestoreLockedBillChroma(static_cast<void*>(&h));
 	CaptureBillDeband(
 		static_cast<void*>(&h), settings.debandStrength,
 		settings.deband == decltype(settings.deband)::AUTO);
-	if (originalPathway)
-		return RestoreLockedBillChroma(static_cast<void*>(&h));
 	ApplyRenderParameters(static_cast<void*>(&h), settings.chromaUpscaler);
 }
 
