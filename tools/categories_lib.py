@@ -31,11 +31,22 @@ REQUIRE_KIND_RE = re.compile(
 )
 HELPER_DEF_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:(?:const|noexcept|override|final)\s*)*\{')
 
-# Bill's own tests that a later Bill (upstream) commit made stale (UpstreamStale), plus W6 unit tests
-# strictly asserting unmerged Bill-upstream PR fixes on untouched Bill-Reset (0) files (UpstreamPrPending,
-# coordinator ruling #798): kept out of the CPU run without deleting or weakening any test; select explicitly
-# with --gpu --categories UpstreamStale or --gpu --categories UpstreamPrPending.
-QUARANTINED = ['UpstreamStale', 'UpstreamPrPending']
+# Bill's own tests that a later Bill (upstream) commit made stale (UpstreamStale): kept out of the CPU run without
+# deleting or weakening any test; select explicitly with --gpu --categories UpstreamStale.
+QUARANTINED = ['UpstreamStale']
+# Expected-red lane: W6 unit tests that strictly assert an unmerged Bill-upstream PR fix on untouched Bill files.
+# They FAIL by design until Bill merges the fix, so they run only in their own lane (tools/run_expected_red.ps1 and
+# tools/expected_red_verdict.py: every test must fail with an assertion; a pass means Bill fixed it upstream and the
+# test moves to Cpu). Excluded from the CPU run and the default GPU run.
+EXPECTED_RED = ['UpstreamPrExpectedRed']
+# UpstreamPrPending is the rejected old name of the expected-red category (a quarantine that hid the tests as
+# "not run"); no manifest entry or Category attribute may use it any more.
+LEGACY_REJECTED_CATEGORIES = ['UpstreamPrPending']
+# ParkedCode: tests of VP-V units whose code is not in the shipping build (no production caller). They DO run in the
+# CPU run (they test real code); the category only marks them so the summary can list them and
+# tools/check_test_categories.py can fail a stale park (the unit gained a production caller). The note of each entry
+# must carry unit=<path> and register=<id>.
+PARKED_CODE = ['ParkedCode']
 # Categories that must not run in the CPU CI (a real device, a screen, a meter, a projector, real footage,
 # a corpus, a benchmark).
 # LoopRig: needs the DeckLink loop rig; run by tools/looprig/run_loop_tier.ps1 only.
@@ -54,10 +65,11 @@ JOB_ENV = {
 }
 # ParkedNets (ced6d204a): owner-parked neural-net tests log SKIP-PARKED-NETS; excluded everywhere, no dedicated job (parked).
 DEDICATED_JOB_ONLY = ['LoopRig'] + list(JOB_ENV) + ['ParkedNets']
-EXCLUDED_FROM_CPU = ['GpuHardware', 'GpuOnScreen', 'MeterHardware', 'ProjectorHardware', 'Slow'] + DEDICATED_JOB_ONLY + QUARANTINED
-GPU_DEFAULT_EXCLUDED = [c for c in EXCLUDED_FROM_CPU if c not in DEDICATED_JOB_ONLY and c not in QUARANTINED]
+EXCLUDED_FROM_CPU = ['GpuHardware', 'GpuOnScreen', 'MeterHardware', 'ProjectorHardware', 'Slow'] + DEDICATED_JOB_ONLY + QUARANTINED + EXPECTED_RED
+GPU_DEFAULT_EXCLUDED = [c for c in EXCLUDED_FROM_CPU if c not in DEDICATED_JOB_ONLY and c not in QUARANTINED
+                       and c not in EXPECTED_RED]
 DEDICATED_ONLY = tuple(DEDICATED_JOB_ONLY)   # ced6d204a's name for the same set
-KNOWN_CATEGORIES = EXCLUDED_FROM_CPU + ['GpuWarp', 'Cpu']
+KNOWN_CATEGORIES = EXCLUDED_FROM_CPU + PARKED_CODE + ['GpuWarp', 'Cpu']
 
 
 def repo_root():

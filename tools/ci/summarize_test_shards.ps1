@@ -103,6 +103,14 @@ $md.Add('')
 $md.Add("**Skipped for missing hardware: $($noHardware.Count)$(if ($noHardware.Count) { ', ' + ($noHardwareNames -join ', ') })**")
 foreach ($line in $noHardware) { $md.Add("- ``$line``") }
 $md.Add('')
+# Lanes outside the CPU run, counted so a missing lane is visible (tools/gen_test_filters.py).
+$genScript = Join-Path $PSScriptRoot '..\gen_test_filters.py'
+$expectedRed = @(& python $genScript --expected-red --per-line | Where-Object { $_ })
+$md.Add("Expected-red lane (upstream PR pending): $($expectedRed.Count) tests, not run here; run tools/run_expected_red.ps1")
+$parked = @(& python $genScript --list-parked | Where-Object { $_ })
+$md.Add("ParkedCode (code not in the shipping build): $($parked.Count) tests")
+foreach ($name in $parked) { $md.Add("- ``$name``") }
+$md.Add('')
 if ($shardRows.Count) {
     $md.Add('| Shard | Classes + single tests | Planned | Ran | vstest wall-clock |'); $md.Add('|---|---|---|---|---|')
     foreach ($r in $shardRows) { $md.Add($r) }
