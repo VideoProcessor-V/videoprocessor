@@ -898,6 +898,7 @@
     <ClCompile Include="..\VP-V\tests\ActivityToastTests.cpp" />
     <ClCompile Include="..\VP-V\tests\OriginalPathwayV211KeysTests.cpp" />
     <ClCompile Include="..\VP-V\tests\PluginGuardTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\BillSceneU7HostTests.cpp" />
     <ClCompile Include="..\VP-V\tests\QueryNoCacheTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1251,6 +1252,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\tests\SceneDetector12Tests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\tests\BillSceneFromU7Tests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\tests\CameraExtensionTests.cpp">
