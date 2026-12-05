@@ -446,6 +446,120 @@ namespace TdV2PtdRedNs
 	{
 	public:
 		// =========================================================================
+		// C8: no split -> no carry, anchor or bank writes; frame t+1 carries no foreign grain G_t. CPU + WARP.
+		// RED at c9a7edae8: curClean = receivedY (grain included) seeds carry/anchor and feeds frame t+1.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd_C8_NoSplitWritesNoCarryOrBankAndCarriesNoForeignGrain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd_C8_NoSplitWritesNoCarryOrBankAndCarriesNoForeignGrain)
+		{
+			WarpCtx ctx;
+			const int w = 64;
+			const int h = 64;
+			const int cw = w / kCanonicalBlockPx;
+			const int ch = h / kCanonicalBlockPx;
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const TdV2Plane scene = TexturedScene(w, h, 1.0);
+			const CellMotionField still = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			TdV2Plane grain[3];
+			TdV2Plane coding[3];
+			for (int t = 0; t < 3; ++t)
+			{
+				grain[t] = WhiteGrain(w, h, 4.0, 8100u + static_cast<uint32_t>(t));
+				coding[t] = WhiteGrain(w, h, 6.0, 8200u + static_cast<uint32_t>(t));
+			}
+
+			Config cfg = MakePreset(Preset::Reference, Mode::On);
+			cfg.enableLongAnchor = false;
+			cfg.enableCarryForward = true;
+			cfg.enableAnchoredCarry = true;
+			cfg.enableDpbDetailBankV2 = true;
+			cfg.enableA2eEmpiricalPrior = false;
+			cfg.estimator = VarianceEstimator::A2_RoundingCells;
+
+			auto makeIn = [&](int t, bool split) -> FrameProcessInput
+			{
+				FrameProcessInput in;
+				in.seq = static_cast<uint64_t>(t);
+				const TdV2Plane clean = Add(scene, coding[t]);
+				in.receivedY = Add(clean, grain[t]);
+				in.hasCleanSplit = split;
+				if (split)
+					in.cleanY = clean;
+				in.activeRect = full;
+				in.hasStepPrior = true;
+				in.estimatedStepDelta = 24.0;
+				in.deadZonePhi = kDeadZonePhiInter;
+				in.zeroCoeffFraction = 0.35;
+				in.carryMotion = still;
+				in.hasCarryMotion = true;
+				in.hasAnchorComposedMotion = true;
+				in.anchorComposedMotion = still;
+				in.isConfirmedPeak = (t != 1);
+				return in;
+			};
+
+			// ---- Control: WITH a split, carry and bank are written and used as before (and carry no foreign grain). ----
+			{
+				TdV2ReferenceEngine cpu(cfg);
+				GpuEng g(ctx.gpu, cfg);
+				const FrameProcessInput in0 = makeIn(0, true);
+				(void)cpu.ProcessFrame(in0, nullptr);
+				(void)RunGpu(ctx, g, in0, nullptr);
+				Assert::IsTrue(cpu.HasCarry() && cpu.HasAnchor(), L"C8 control: split frame 0 must seed carry and anchor (CPU)");
+				Assert::IsTrue(g.engine.HasCarry(), L"C8 control: split frame 0 must seed carry (GPU)");
+				const FrameProcessInput in1 = makeIn(1, true);
+				const FrameProcessResult c1 = cpu.ProcessFrame(in1, nullptr);
+				const GpuProcessResult g1 = RunGpu(ctx, g, in1, nullptr);
+				Assert::IsTrue(c1.carryUsed && c1.activeRefCount >= 1, L"C8 control: split frame 1 must use carry/anchor (CPU)");
+				Assert::IsTrue(g1.carryUsed && g1.activeRefCount >= 1, L"C8 control: split frame 1 must use carry/anchor (GPU)");
+				const GrainTransferReport rep = EvaluateGrainTransfer(scene.v.data(), grain[1].v.data(), grain[0].v.data(),
+					c1.outputY.v.data(), scene.v.size());
+				Assert::IsTrue(rep.valid, L"C8 control: grain transfer evaluation must be valid");
+				Assert::IsTrue(std::fabs(rep.betaForeign) <= kGrainBarMaxBetaForeign,
+					Fmt("C8 control: split carry is grain-free, foreign beta %.4f", rep.betaForeign).c_str());
+				Assert::IsTrue(MaxAbsDiff(c1.outputY, g1.outputY) <= kGpuCpuParityTol, L"C8 control: split CPU vs GPU parity");
+				// Negative control (Rule 3): the metric must see foreign grain deliberately added to the output.
+				const TdV2Plane leaked = Add(c1.outputY, grain[0], 0.5);
+				const GrainTransferReport bad = EvaluateGrainTransfer(scene.v.data(), grain[1].v.data(), grain[0].v.data(),
+					leaked.v.data(), scene.v.size());
+				Assert::IsTrue(bad.valid && bad.betaForeign > kGrainBarMaxBetaForeign,
+					Fmt("C8 negative control: 0.5 G_t in the output must exceed the foreign bar (beta %.4f)", bad.betaForeign).c_str());
+			}
+
+			// ---- No split: carry, anchor and bank must not be written; frame t+1 holds no G_t. ----
+			TdV2ReferenceEngine cpu(cfg);
+			GpuEng g(ctx.gpu, cfg);
+			for (int t = 0; t < 3; ++t)
+			{
+				const FrameProcessInput in = makeIn(t, false);
+				StandInRegistry csi;
+				StandInRegistry gsi;
+				const FrameProcessResult cr = cpu.ProcessFrame(in, &csi);
+				const GpuProcessResult gr = RunGpu(ctx, g, in, &gsi);
+				// Engagement (fail closed): the no-split path really ran, visibly.
+				Assert::IsTrue(csi.IsActive(StandInKind::P10gGrainSeparator), L"C8: no-split stand-in must engage (CPU)");
+				Assert::IsTrue(gsi.IsActive(StandInKind::P10gGrainSeparator), L"C8: no-split stand-in must engage (GPU)");
+				Assert::IsTrue(MaxAbsDiff(cr.outputY, gr.outputY) <= kGpuCpuParityTol,
+					Fmt("C8 frame %.0f: CPU vs GPU outputY parity", t).c_str());
+				if (t > 0)
+				{
+					const GrainTransferReport rep = EvaluateGrainTransfer(scene.v.data(), grain[t].v.data(), grain[t - 1].v.data(),
+						cr.outputY.v.data(), scene.v.size());
+					Assert::IsTrue(rep.valid, L"C8: grain transfer evaluation must be valid");
+					Assert::IsTrue(!cr.carryUsed && !gr.carryUsed,
+						Fmt("C8 frame %.0f: a no-split carry/anchor must not exist to be used", t).c_str());
+					Assert::IsTrue(std::fabs(rep.betaForeign) <= kGrainBarMaxBetaForeign,
+						Fmt("C8 frame %.0f: foreign grain G_(t-1) beta %.4f > bar %.4f", t, rep.betaForeign, kGrainBarMaxBetaForeign).c_str());
+				}
+				Assert::IsFalse(cpu.HasCarry(), Fmt("C8 frame %.0f: CPU carry written without a split", t).c_str());
+				Assert::IsFalse(cpu.HasAnchor(), Fmt("C8 frame %.0f: CPU anchor/bank written without a split", t).c_str());
+				Assert::IsFalse(g.engine.HasCarry(), Fmt("C8 frame %.0f: GPU carry written without a split", t).c_str());
+			}
+		}
+
+		// =========================================================================
 		// C1: K = 1 (anchoredCarryRefIdx == 0), RealTime compact FP32 bands, zero-copy (no tdDeltaTex), smooth guard ON,
 		// DPB bank v2 + Kalman + anchored carry: the Kalman update must read the anchor's bands, not P4's scratch.
 		// RED at c9a7edae8: P4 writes (candOut, fineDiff) into refBandsMH[0], which the Kalman pass then reads.
