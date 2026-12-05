@@ -586,6 +586,33 @@ namespace VideoProcessorTest
 	TEST_CLASS(NvofCameraStreamTests)
 	{
 	public:
+		// MO-22 item 2 (blue b3829c4c0): the "nvof temporal hints" entry states the camera stream's cost as "; camera stream: X.X
+		// ms/pair" right after the camera-fit state words and before " (settings: ...", ONLY while the camera fit is active, its
+		// session is available and it has pairs (cameraMsPerPair > 0; 0.0 = no pairs). The number is formatted from the value passed
+		// with one decimal: 5.44 -> "5.4" and 5.46 -> "5.5" (round to nearest at one decimal; neither value is a tie, so the result
+		// does not depend on the tie rule). Every other character of the text is the same with and without the number.
+		// Fails on the base: the base text had no camera stream cost at all (and no cameraUnavailable / cameraMsPerPair arguments).
+		// Negative controls: 0.0, the camera fit inactive and the camera session unavailable each leave the text without it.
+		TEST_METHOD(TheCameraStreamCostIsShownOnlyWhileTheCameraRunsPairs)
+		{
+			const std::string plain = FallbackCatalog::NvofTemporalHintsText(true, true, false, true, false, 0.0);
+			const std::string costed = FallbackCatalog::NvofTemporalHintsText(true, true, false, true, false, 5.44);
+			const std::string segment = "; camera stream: 5.4 ms/pair";
+			const size_t at = costed.find(segment);
+			Assert::IsTrue(at != std::string::npos, NvofCameraStream::Wide(costed).c_str());
+			Assert::AreEqual(std::string(" (settings: "), costed.substr(at + segment.size(), 12), L"the cost sits right before the settings");
+			Assert::AreEqual(plain, costed.substr(0, at) + costed.substr(at + segment.size()), L"the rest of the text is unchanged");
+			Assert::IsTrue(plain.find("camera stream:") == std::string::npos, L"0.0 = no pairs: no cost");
+			Assert::IsTrue(FallbackCatalog::NvofTemporalHintsText(true, true, false, true, false, 5.46).find("; camera stream: 5.5 ms/pair") !=
+				std::string::npos, L"formatted from the value passed (5.46 -> 5.5)");
+			const FallbackCatalog::Decision entry = FallbackCatalog::NvofTemporalHints(true, true, false, true, false, 5.44);
+			Assert::IsTrue(entry.engaged && entry.reason.find(segment) != std::string::npos, L"the Ctrl+I entry carries it");
+			Assert::IsTrue(FallbackCatalog::NvofTemporalHintsText(false, true, false, true, false, 5.44).find("camera stream:") ==
+				std::string::npos, L"camera fit inactive: no cost");
+			Assert::IsTrue(FallbackCatalog::NvofTemporalHintsText(true, true, false, true, true, 5.44).find("camera stream:") ==
+				std::string::npos, L"camera session unavailable: no cost");
+		}
+
 		// Red C (CPU, catalog): FallbackCatalog::NvofCameraSession(wanted, open, error) is engaged exactly while the camera fit wants its
 		// own session and it is not open, names the error (built from it, never a fixed string), and has a plain-text one-time notice
 		// sentence (FallbackPlainText, the catalog's rule for every id). Absent (released, same id) when not wanted or Open.
