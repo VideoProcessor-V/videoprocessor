@@ -1391,7 +1391,8 @@ BOOL CVideoProcessorApp::InitInstance()
             LogStartupPlatformInventory();
 	}
 
-    const CrashState::ScopedSession crashState(!cpuCheckRequested && !avx2ProbeRequested, VERSION_DESCRIBE, VERSION_BRANCH, VERSION_URL, VERSION_DIRTY != 0); // VPV-HOOK
+    const CrashState::ScopedSession crashState // VPV-HOOK
+        (!cpuCheckRequested && !avx2ProbeRequested, VERSION_DESCRIBE, VERSION_BRANCH, VERSION_URL, VERSION_DIRTY != 0); // VPV-HOOK
     if (!cpuCheckRequested && !avx2ProbeRequested) {
         ConfigFile config; bool enabled = false;
         if (config.Load()) config.TryGetBool("logging", "auto_raster_diagnostics", enabled);
