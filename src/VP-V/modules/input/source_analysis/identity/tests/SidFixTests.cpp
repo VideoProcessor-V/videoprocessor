@@ -35,6 +35,32 @@ namespace Tests
 		namespace C = SourceIdentity::Chain;
 		namespace G = SourceIdentity::Geometry;
 
+		// C4: feed 12 synthetic 1080p frames (0.5 s apart) and count evaluations and evaluations on which any SOTA detector filled its
+		// raw-score block (EvaluationDetail::sota: nsrRan / intlBobRan / intlWeaveRan / rankValid / ewaRan).
+		inline void RunSotaProbe(C::ChainEstimator& est, ChainFx::ManualClock& clock, int& evals, int& sotaRan)
+		{
+			evals = 0;
+			sotaRan = 0;
+			est.SetSynchronous(true);
+			est.SetEvaluationObserver([&evals, &sotaRan](const C::EvaluationDetail& d) {
+				++evals;
+				const C::EvaluationDetail::SotaRaw& r = d.sota;
+				const bool ran = r.nsrRan[0] || r.nsrRan[1] || r.intlBobRan || r.intlWeaveRan || r.rankValid[0] || r.rankValid[1] || r.ewaRan;
+				if (ran)
+					++sotaRan;
+			});
+			est.SetMode(C::EstimatorMode::Shadow);
+			const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 33, 1);
+			for (int i = 0; i < 12; ++i)
+			{
+				const double t = 0.5 * i;
+				clock.Set(t * 1000.0);
+				ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
+			}
+			est.Stop();
+			est.SetEvaluationObserver(C::EvaluationObserver());
+		}
+
 		constexpr int kW = 1920, kH = 1080;
 
 		inline C::JointLatchSettings JointOn()
@@ -180,6 +206,31 @@ namespace Tests
 			Assert::AreEqual<uint64_t>(5, est.GetCounters().gatedRuntimeRequests, L"all five SOTA requests are refused and counted");
 			const std::string st = est.StatusLine();
 			Assert::IsTrue(st.find("SOTA #2 neural SR") != std::string::npos && st.find("SOTA #5 EWA-Jinc") != std::string::npos, L"and named");
+
+			// C4 (P6-SID-GATE): counts and status text survive a pass-through mutant (a setter that counts and names the refusal but still
+			// applies the settings). Evaluate frames and read the detectors' own raw-score block, EvaluationDetail::sota, which each
+			// detector fills only while it is enabled (ChainEstimator.h SotaRaw): with every request held, none may have run.
+			int heldEvals = 0;
+			int heldSotaRan = 0;
+			RunSotaProbe(est, clock, heldEvals, heldSotaRan);
+			Assert::IsTrue(heldEvals > 0, L"fixture: the held estimator evaluated frames");
+			Assert::AreEqual(0, heldSotaRan, L"no SOTA detector ran on any evaluation (every runtime request held off)");
+
+			// Control: the same frames with the same five detectors given at CONSTRUCTION (the evaluation-build route, honoured in the
+			// test project) do run, so "nothing ran" above is the gate, not an input on which the detectors never run.
+			C::EstimatorSettings evalCfg;
+			evalCfg.hdrNoise.enabled = true;
+			evalCfg.neuralSr.enabled = true;
+			evalCfg.interlaced.enabled = true;
+			evalCfg.staticPatchRank.enabled = true;
+			evalCfg.ewaJinc.enabled = true;
+			ChainFx::ManualClock evalClock;
+			C::ChainEstimator evalEst(evalCfg, evalClock.Fn());
+			int evalEvals = 0;
+			int evalSotaRan = 0;
+			RunSotaProbe(evalEst, evalClock, evalEvals, evalSotaRan);
+			Assert::IsTrue(evalEvals > 0, L"control fixture: the evaluation-build estimator evaluated frames");
+			Assert::IsTrue(evalSotaRan > 0, L"control: given at construction, the SOTA detectors run on the same frames");
 		}
 
 		// ---- H2 / E1c criterion (4): classical frames never confirm an ABR step mark -----------------------------------------------
@@ -378,12 +429,31 @@ namespace Tests
 		// ---- M7: the Live empirical floor needs a calibrated null for its own statistic ---------------------------------------
 		TEST_METHOD(M7_LiveEmpiricalFloorIsHeldToShadowWithoutACalibratedNull)
 		{
-			auto run = [](C::EmpiricalFloorMode mode, uint64_t* held) {
+			// C6 (P6-SID-GATE): per-evaluation floors, so the test can tell "held" (measured != theory, applied == theory) from "no
+			// effect" (nothing measured, or a measured floor equal to theory, where holding it changes nothing).
+			struct FloorSeen
+			{
+				int evals = 0;
+				int measuredDiffers = 0;   // valid measured floor differing from the theoretical one by > 10 %
+				int appliedNotTheory = 0;  // applied floor != theoretical floor
+			};
+			auto run = [](C::EmpiricalFloorMode mode, uint64_t* held, FloorSeen* seen) {
 				C::EstimatorSettings s;
 				s.empiricalFloorMode = mode;
 				ChainFx::ManualClock clock;
 				C::ChainEstimator est(s, clock.Fn());
 				est.SetSynchronous(true);
+				if (seen)
+				{
+					est.SetEvaluationObserver([seen](const C::EvaluationDetail& d) {
+						++seen->evals;
+						const double theory = d.theoreticalFloorCodes;
+						if (d.empiricalFloorValid[0] && std::fabs(d.empiricalFloorCodes[0] - theory) > 0.1 * theory)
+							++seen->measuredDiffers;
+						if (std::fabs(d.floorCodes - theory) > 1e-12)
+							++seen->appliedNotTheory;
+					});
+				}
 				est.SetMode(C::EstimatorMode::Shadow);
 				const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 21, 4);   // an 8-bit ladder: the measured floor differs from theory
 				std::string trace;
@@ -405,10 +475,21 @@ namespace Tests
 				return trace;
 			};
 			uint64_t held = 0;
-			const std::string off = run(C::EmpiricalFloorMode::Off, nullptr);
-			const std::string live = run(C::EmpiricalFloorMode::Live, &held);
+			FloorSeen liveSeen;
+			const std::string off = run(C::EmpiricalFloorMode::Off, nullptr, nullptr);
+			const std::string live = run(C::EmpiricalFloorMode::Live, &held, &liveSeen);
 			Assert::IsTrue(held > 0, L"the Live floor was measured and held (counted)");
+			// C6: "" == "" would pass if ReadLatest never succeeded; both traces must hold published records.
+			Assert::IsFalse(off.empty(), L"fixture: the Off run published records");
+			Assert::IsFalse(live.empty(), L"fixture: the Live run published records");
+			Assert::AreEqual(off.size(), live.size(), L"the same number of records was read in both runs");
 			Assert::IsTrue(off == live, L"without a calibrated null the Live floor cannot change a published record");
+			// C6 control, held vs no effect: on this input the measured floor differs from theory (sd of the +-7 code uniform noise is
+			// 14 / sqrt(12) = 4.0 codes, against a step-4 rounding floor of 4 / sqrt(12) = 1.15: > 3x, so a 10 % bar has wide margin), so
+			// applying it WOULD change the gate statistic; the hold is what kept the applied floor on theory.
+			Assert::IsTrue(liveSeen.evals > 0, L"fixture: the Live run evaluated");
+			Assert::IsTrue(liveSeen.measuredDiffers > 0, L"control: the Live floor measured a value that differs from theory");
+			Assert::AreEqual(0, liveSeen.appliedNotTheory, L"held: the applied floor stayed the theoretical one on every evaluation");
 		}
 
 		// ---- M5: candidate ratios come from the scaling module, never from a private list ----------------------------------
@@ -627,21 +708,39 @@ namespace Tests
 		TEST_METHOD(M3_ConstructionSettingsCannotOpenAGateInAProductionBuild)
 		{
 			Assert::IsTrue(C::Gates::kEvaluationBuild, L"fixture: the test project is the evaluation build (VP_SID_EVALUATION_BUILD)");
+			// C3 (P6-SID-GATE): all SIX construction-gated items (ApplyConstructionGates' table), not 3 of them. The build-file side (no
+			// product project defines VP_SID_EVALUATION_BUILD) is tools/test_sid_evaluation_define.py in the PY lane.
 			C::EstimatorSettings s;
 			s.jointLatch.enabled = true;
+			s.hdrNoise.enabled = true;
 			s.neuralSr.enabled = true;
+			s.interlaced.enabled = true;
+			s.staticPatchRank.enabled = true;
 			s.ewaJinc.enabled = true;
+			const uint32_t allSix = C::Gates::kGateJointLatch | C::Gates::kGateHdrNoise | C::Gates::kGateNeuralSr |
+				C::Gates::kGateInterlaced | C::Gates::kGateStaticPatchRank | C::Gates::kGateEwaJinc;
 			uint32_t held = 0u, evaluation = 0u;
 			C::EstimatorSettings product = s;
 			C::ApplyConstructionGates(product, false, held, evaluation);   // the production build's call (kEvaluationBuild == false)
-			Assert::IsFalse(product.jointLatch.enabled || product.neuralSr.enabled || product.ewaJinc.enabled, L"production: all stripped");
-			Assert::AreEqual(static_cast<uint32_t>(C::Gates::kGateJointLatch | C::Gates::kGateNeuralSr | C::Gates::kGateEwaJinc), held);
+			Assert::IsFalse(product.jointLatch.enabled, L"production: joint latch stripped");
+			Assert::IsFalse(product.hdrNoise.enabled, L"production: SOTA #1 HDR noise floor stripped");
+			Assert::IsFalse(product.neuralSr.enabled, L"production: SOTA #2 neural SR stripped");
+			Assert::IsFalse(product.interlaced.enabled, L"production: SOTA #3 interlaced stripped");
+			Assert::IsFalse(product.staticPatchRank.enabled, L"production: SOTA #4 static rank stripped");
+			Assert::IsFalse(product.ewaJinc.enabled, L"production: SOTA #5 EWA-Jinc stripped");
+			Assert::AreEqual(allSix, held, L"production: each of the six is reported held");
 			Assert::AreEqual(0u, evaluation);
 			C::EstimatorSettings eval = s;
 			C::ApplyConstructionGates(eval, true, held, evaluation);
-			Assert::IsTrue(eval.jointLatch.enabled && eval.neuralSr.enabled && eval.ewaJinc.enabled, L"evaluation build: honoured");
+			Assert::IsTrue(eval.jointLatch.enabled && eval.hdrNoise.enabled && eval.neuralSr.enabled, L"evaluation build: honoured");
+			Assert::IsTrue(eval.interlaced.enabled && eval.staticPatchRank.enabled && eval.ewaJinc.enabled, L"evaluation build: honoured");
 			Assert::AreEqual(0u, held);
-			Assert::AreNotEqual(0u, evaluation);
+			Assert::AreEqual(allSix, evaluation, L"evaluation build: each of the six is labelled EVALUATION ONLY");
+			// Control: items that were not requested are neither held nor labelled.
+			C::EstimatorSettings none;
+			C::ApplyConstructionGates(none, false, held, evaluation);
+			Assert::AreEqual(0u, held, L"control: nothing requested, nothing held");
+			Assert::AreEqual(0u, evaluation);
 		}
 
 		// ---- Review M4: the joint latch's pre-step guard is fed ABR marks with the step mark OFF --------------------------
