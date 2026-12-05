@@ -67,6 +67,54 @@ namespace W1DescaleRef
 		return std::memcmp(&a, &b, sizeof(T)) == 0;
 	}
 
+	template <typename T>
+	inline bool VecMemEq(const std::vector<T>& a, const std::vector<T>& b)
+	{
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+			if (!MemEq(a[i], b[i]))
+				return false;
+		return true;
+	}
+
+	// LS-IN-SIDT2 B16: the whole live-vs-W1 verifier comparison as one function, so a test can show that it detects a REAL verifier
+	// change (a mutated verifier), not only that MemEq sees a hand-made 1-ULP difference. Returns nullptr when every compared field
+	// of every candidate is bit-identical, else the name of the first field that differs.
+	inline const wchar_t* FirstVerifyMismatch(const VerifyResult& a, const VerifyResult& b)
+	{
+		if (!MemEq(a.reason, b.reason))
+			return L"reason";
+		if (a.candidates.size() != b.candidates.size())
+			return L"candidate count";
+		for (size_t ci = 0; ci < a.candidates.size(); ++ci)
+		{
+			const CandidateResult& x = a.candidates[ci];
+			const CandidateResult& y = b.candidates[ci];
+			if (!MemEq(x.n, y.n))
+				return L"n";
+			if (!MemEq(x.kernel, y.kernel))
+				return L"kernel";
+			if (!MemEq(x.phase, y.phase))
+				return L"phase";
+			if (!MemEq(x.stat, y.stat))
+				return L"stat";
+			if (!MemEq(x.coarseStat, y.coarseStat))
+				return L"coarseStat";
+			if (!MemEq(x.floorCodes, y.floorCodes))
+				return L"floorCodes";
+			if (!MemEq(x.baselineMedian, y.baselineMedian))
+				return L"baselineMedian";
+			if (!VecMemEq(x.lineStat, y.lineStat))
+				return L"lineStat";
+			if (!VecMemEq(x.lineBase, y.lineBase))
+				return L"lineBase";
+			if (!VecMemEq(x.lineRms, y.lineRms))
+				return L"lineRms";
+		}
+		return nullptr;
+	}
+
 	// Verbatim bfd055d1f DescaleVerifier (git show bfd055d1f:src/VP-V/modules/input/source_analysis/identity/chain/DescaleVerifier.h).
 	class DescaleVerifierW1
 	{
