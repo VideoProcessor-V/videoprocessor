@@ -3704,6 +3704,7 @@ shared vec4 td_cg_out;
 shared vec2 td_cg_g[(8 + 2 * TD_RAD_FINE) * (8 + 2 * TD_RAD_FINE)];
 shared vec2 td_cg_gh[(8 + 2 * TD_RAD_FINE) * 9];
 shared vec2 td_cg_cov2[64];
+shared vec2 td_cg_inout[64]; // P-TD C6: in x out cross term (!TD_SAME_CLEAN_REC; SAME reuses td_cg_dh)
 #endif
 )GLSL";
 
@@ -3768,6 +3769,7 @@ vec2 sumOgE = vec2(0.0);
 vec2 sumOgFineE = vec2(0.0);
 vec2 sumInFineE = vec2(0.0);
 vec2 sumOutFineE = vec2(0.0);
+vec2 sumInOutFineE = vec2(0.0);
 vec2 sumInCovOwn = vec2(0.0);
 vec2 sumOutCovOwn = vec2(0.0);
 float sumCnt = 0.0;
@@ -3911,6 +3913,7 @@ for (int sy = 0; sy < subY; ++sy)
                 }
                 sumInFineE += inFullH * inFullH;
                 sumOutFineE += outFullH * outFullH;
+                sumInOutFineE += inFullH * outFullH;
                 sumCnt += 1.0;
 
                 vec2 fineDiffVal = inFullH - outFullH;
@@ -3939,6 +3942,7 @@ for (int sy = 0; sy < subY; ++sy)
 td_cg_r[tid]    = sumInFineE;
 td_cg_d[tid]    = sumOutFineE;
 td_cg_rh[tid]   = vec2(sumCnt, 0.0);
+td_cg_dh[tid]   = sumInOutFineE;
 memoryBarrierShared();
 barrier();
 
@@ -3946,11 +3950,14 @@ if (lx == 0)
 {
     int ro = ly * 8;
     vec2 s0 = vec2(0.0), s1 = vec2(0.0), s2 = vec2(0.0);
+    vec2 sIO = vec2(0.0);
     for (int i = 0; i < 8; ++i)
     {
         s0 += td_cg_r[ro + i]; s1 += td_cg_d[ro + i]; s2 += td_cg_rh[ro + i];
+        sIO += td_cg_dh[ro + i];
     }
     td_cg_r[ro] = s0; td_cg_d[ro] = s1; td_cg_rh[ro] = s2;
+    td_cg_dh[ro] = sIO;
 }
 memoryBarrierShared();
 barrier();
@@ -3959,11 +3966,13 @@ if (tid == 0)
 {
     vec2 totOgE = vec2(0.0), totOgF = vec2(0.0), totInF = vec2(0.0), totOutF = vec2(0.0);
     vec2 totInC = vec2(0.0), totOutC = vec2(0.0);
+    vec2 totInOut = vec2(0.0);
     float totCnt = 0.0;
     for (int r = 0; r < 8; ++r)
     {
         int ro = r * 8;
         totInF += td_cg_r[ro]; totOutF += td_cg_d[ro]; totCnt += td_cg_rh[ro].x;
+        totInOut += td_cg_dh[ro];
     }
 #else
 td_cg_r[tid]    = sumOgE;
@@ -3973,6 +3982,7 @@ td_cg_rh[tid]   = sumOutFineE;
 td_cg_dh[tid]   = vec2(sumCnt, 0.0);
 td_cg_gh[tid]   = sumInCovOwn;
 td_cg_cov2[tid] = sumOutCovOwn;
+td_cg_inout[tid] = sumInOutFineE;
 memoryBarrierShared();
 barrier();
 
@@ -3980,13 +3990,16 @@ if (lx == 0)
 {
     int ro = ly * 8;
     vec2 s0 = vec2(0.0), s1 = vec2(0.0), s2 = vec2(0.0), s3 = vec2(0.0), s4 = vec2(0.0), s5 = vec2(0.0), s6 = vec2(0.0);
+    vec2 sIO = vec2(0.0);
     for (int i = 0; i < 8; ++i)
     {
+        sIO += td_cg_inout[ro + i];
         s0 += td_cg_r[ro + i]; s1 += td_cg_d[ro + i]; s2 += td_cg_g[ro + i];
         s3 += td_cg_rh[ro + i]; s4 += td_cg_dh[ro + i]; s5 += td_cg_gh[ro + i]; s6 += td_cg_cov2[ro + i];
     }
     td_cg_r[ro] = s0; td_cg_d[ro] = s1; td_cg_g[ro] = s2;
     td_cg_rh[ro] = s3; td_cg_dh[ro] = s4; td_cg_gh[ro] = s5; td_cg_cov2[ro] = s6;
+    td_cg_inout[ro] = sIO;
 }
 memoryBarrierShared();
 barrier();
@@ -3995,10 +4008,12 @@ if (tid == 0)
 {
     vec2 totOgE = vec2(0.0), totOgF = vec2(0.0), totInF = vec2(0.0), totOutF = vec2(0.0);
     vec2 totInC = vec2(0.0), totOutC = vec2(0.0);
+    vec2 totInOut = vec2(0.0);
     float totCnt = 0.0;
     for (int r = 0; r < 8; ++r)
     {
         int ro = r * 8;
+        totInOut += td_cg_inout[ro];
         totOgE += td_cg_r[ro]; totOgF += td_cg_d[ro]; totInF += td_cg_g[ro];
         totOutF += td_cg_rh[ro]; totCnt += td_cg_dh[ro].x; totInC += td_cg_gh[ro]; totOutC += td_cg_cov2[ro];
     }
@@ -4021,6 +4036,7 @@ if (tid == 0)
             float ogFineMean = (c == 0 ? totOgF.x : totOgF.y) * invC;
             float inFineMean = (c == 0 ? totInF.x : totInF.y) * invC;
             float outFineMean = (c == 0 ? totOutF.x : totOutF.y) * invC;
+            float inOutMean = (c == 0 ? totInOut.x : totInOut.y) * invC;
             float inCov = (c == 0 ? totInC.x : totInC.y);
             float outCov = (c == 0 ? totOutC.x : totOutC.y);
             float rGv = (c == 0) ? retG.x : retG.y;
@@ -4043,21 +4059,20 @@ if (tid == 0)
                 }
                 int fl = 2;
                 float ab = 0.0;
-                if (td_is_bad(targetFineE) || td_is_bad(effOut))
+                if (td_is_bad(targetFineE) || td_is_bad(effOut) || td_is_bad(inFineMean) || td_is_bad(outFineMean) || td_is_bad(inOutMean))
                 {
-                    fl |= 1; ab = 1.0;
+                    fl |= 1;
+                    fl |= 32; // P-TD C6/C7: fraction from non-finite statistics (not a dilation source)
+                    ab = 1.0;
                 }
                 else if (targetFineE > TD_NUM_FLOOR)
                 {
-                    float ratio = effOut / targetFineE;
-                    if (ratio < TD_MIN_VAR_RETENTION)
-                    {
+                    bool unreach = false;
+                    ab = td_guard_addback_quadrature(inFineMean, outFineMean, inOutMean, targetFineE, effOut, unreach);
+                    if (ab > 0.0)
                         fl |= 1;
-                        float tStd = sqrt(TD_MIN_VAR_RETENTION) * sqrt(targetFineE);
-                        float cStd = (effOut > 0.0) ? sqrt(effOut) : 0.0;
-                        float den = sqrt(targetFineE) - cStd;
-                        ab = (den > TD_NUM_FLOOR) ? clamp((tStd - cStd) / den, 0.0, 1.0) : 1.0;
-                    }
+                    if (unreach)
+                        fl |= 16; // P-TD C6: target unreachable, counted into guardUnreachableCells
                 }
                 if (c == 0) { addBack.x = ab; gFlags.x = fl; }
                 else        { addBack.y = ab; gFlags.y = fl; }
@@ -4555,6 +4570,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.x += (df.w > 0.5) ? 1.0 : 0.0;
     a1.y += ((wMask & 8) != 0) ? 1.0 : 0.0;
     a1.z += max(0.0, wd.x);
+    a1.w += (((gFlCb | gFlCr) & 16) != 0) ? 1.0 : 0.0; // P-TD C6: add-back target unreachable
 }
 
 td_ch_csum0[tid] = a0;
@@ -5250,6 +5266,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		out.activeRefCount = 0;
 		out.dispatchCount = 0;
 		out.guardViolationCells = 0;
+		out.guardUnreachableCells = 0;
 		out.focusVetoCells = 0;
 		out.faceMaskedCells = 0;
 		out.nonFiniteCells = 0;
@@ -7149,7 +7166,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			const size_t fineTile = static_cast<size_t>(8 + 2 * rFine);
 			const size_t shC4 = ((sameCleanRec ? 2u : 3u) * fineTile * fineTile +
 			                     (sameCleanRec ? 2u : 3u) * fineTile * 9u +
-			                     (smoothGuard ? 0u : 64u) + (sameCleanRec ? 0u : 64u) + 2u) * 2u * sizeof(float);
+			                     (smoothGuard ? 0u : 64u) + (sameCleanRec ? 0u : 128u) + 2u) /* P-TD C6: +64 td_cg_inout */ * 2u * sizeof(float);
 			const size_t c4HdrIdx = (sameCleanRec ? 1u : 0u) | (smoothGuard ? 2u : 0u);
 			std::string& c4Hdr = chromaCoreHeaderCache_.c4Hdr[c4HdrIdx];
 			if (c4Hdr.empty())
@@ -7161,6 +7178,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				c4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
 				c4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
 				c4Hdr += Shaders::kCoreHelpers;
+				c4Hdr += Shaders::kGuardAddBackLawGlsl;
 				c4Hdr += ChromaShaders::kSitedCoordHelpers;
 				c4Hdr += ChromaShaders::kPassChromaGuardHeader;
 			}
@@ -7256,6 +7274,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				if (((gFlCb & 1u) != 0u && scratchGuardBuf_[i * 4u + 0u] > 0.0f) ||
 				    ((gFlCr & 1u) != 0u && scratchGuardBuf_[i * 4u + 2u] > 0.0f))
 					++out.guardViolationCells;
+				if (((gFlCb | gFlCr) & 16u) != 0u)
+					++out.guardUnreachableCells;
 				out.borderBilinearPixels += Detail::NonNegRoundToSize(scratchWarpBuf_[i * 2u + 0u]);
 				const unsigned wMask = static_cast<unsigned>(Detail::NonNegRoundToSize(scratchWarpBuf_[i * 2u + 1u]));
 				if ((wMask & 8u) != 0u) ++out.faceMaskedCells;
@@ -7268,6 +7288,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				if (out.singularCells > 0) standIns->Engage(StandInKind::SingularSolveClosure, "TdV2ChromaGpuEngine singular solve");
 				if (out.singleRefA2Cells > 0) standIns->Engage(StandInKind::SingleRefA1ToA2Fallback);
 				if (out.faceMaskedCells > 0) standIns->Engage(StandInKind::FaceNonRigidMask);
+				if (out.guardUnreachableCells > 0)
+					standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2ChromaGpuEngine add-back target unreachable");
 			}
 		}
 		else
@@ -7301,6 +7323,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 						out.singleRefA2Cells = Detail::NonNegRoundToSize(sBuf[4]);
 						out.faceMaskedCells = Detail::NonNegRoundToSize(sBuf[5]);
 						out.borderBilinearPixels = Detail::NonNegRoundToSize(sBuf[6]);
+						out.guardUnreachableCells = Detail::NonNegRoundToSize(sBuf[7]);
 						summaryRead = true;
 						if (standIns != nullptr)
 						{
@@ -7309,6 +7332,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 							if (out.singularCells > 0) standIns->Engage(StandInKind::SingularSolveClosure, "TdV2ChromaGpuEngine live summary: singular solve");
 							if (out.singleRefA2Cells > 0) standIns->Engage(StandInKind::SingleRefA1ToA2Fallback);
 							if (out.faceMaskedCells > 0) standIns->Engage(StandInKind::FaceNonRigidMask);
+							if (out.guardUnreachableCells > 0)
+								standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2ChromaGpuEngine live summary: add-back target unreachable");
 						}
 					}
 				}
@@ -7591,6 +7616,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		res.activeRefCount = gOut.activeRefCount;
 		res.dispatchCount = gOut.dispatchCount;
 		res.guardViolationCells = gOut.guardViolationCells;
+		res.guardUnreachableCells = gOut.guardUnreachableCells;
 		res.focusVetoCells = gOut.focusVetoCells;
 		res.faceMaskedCells = gOut.faceMaskedCells;
 		res.nonFiniteCells = gOut.nonFiniteCells;

@@ -898,6 +898,7 @@ namespace Gpu
 		out.activeRefCount = 0;
 		out.dispatchCount = 0;
 		out.guardViolationCells = 0;
+		out.guardUnreachableCells = 0;
 		out.focusVetoCells = 0;
 		out.faceMaskedCells = 0;
 		out.nonFiniteCells = 0;
@@ -1822,6 +1823,7 @@ namespace Gpu
 
 		out.dispatchCount = oc.dispatches;
 		out.guardViolationCells = oc.guardViolationCells;
+		out.guardUnreachableCells = oc.guardUnreachableCells;
 		out.focusVetoCells = oc.focusVetoCells;
 		out.faceMaskedCells = oc.faceMaskedCells;
 		out.nonFiniteCells += oc.nonFiniteCells;
@@ -2559,6 +2561,7 @@ namespace Gpu
 
 		res.dispatchCount = oc.dispatches;
 		res.guardViolationCells = oc.guardViolationCells;
+		res.guardUnreachableCells = oc.guardUnreachableCells;
 		res.focusVetoCells = oc.focusVetoCells;
 		res.faceMaskedCells = oc.faceMaskedCells;
 		res.nonFiniteCells = oc.nonFiniteCells;
@@ -5414,6 +5417,7 @@ namespace Gpu
 				p4Hdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
 				p4Hdr += VpvGpu::Define("TD_HUBER_KNEE_SQ", kHuberKneeSq);
 				p4Hdr += Shaders::kCoreHelpers;
+				p4Hdr += Shaders::kGuardAddBackLawGlsl;
 				p4Hdr += Shaders::kPass4FusedApplyGuardHeader;
 			}
 
@@ -5683,6 +5687,7 @@ namespace Gpu
 						oc.borderBilinearPixels = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[7])));
 						const size_t activeValidCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[8])));
 						oc.tdMapsResidualSaturatedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[11])));
+						oc.guardUnreachableCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[9]))); // a2.y
 						summaryRead = true;
 						if (numCells > 0)
 						{
@@ -5703,6 +5708,8 @@ namespace Gpu
 								standIns->Engage(StandInKind::TransformUnknownBound);
 							if (oc.faceMaskedCells > 0)
 								standIns->Engage(StandInKind::FaceNonRigidMask);
+							if (oc.guardUnreachableCells > 0)
+								standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2GpuEngine live summary: add-back target unreachable");
 						}
 					}
 				}
@@ -5849,6 +5856,8 @@ namespace Gpu
 					anyGuardEvaluated = true;
 				if ((gFlags & 1u) != 0u && guardBuf[cIdx * 2u + 0u] > 0.0f)
 					++oc.guardViolationCells;
+				if ((gFlags & 16u) != 0u)
+					++oc.guardUnreachableCells;
 				const bool cellGuardNonFinite = ((gFlags & 4u) != 0u);
 				if ((gFlags & 8u) != 0u)
 					anyBoundEngaged = true;
@@ -5887,6 +5896,8 @@ namespace Gpu
 				standIns->Engage(StandInKind::FaceNonRigidMask);
 			if (oc.voterCarryVetoCells > 0)
 				standIns->Engage(StandInKind::VoterCarryVetoed, "TdV2GpuEngine Pass 3C L-band 2-vs-1 voter vetoed carry");
+			if (oc.guardUnreachableCells > 0)
+				standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2GpuEngine GPU add-back target unreachable");
 		}
 
 		return true;

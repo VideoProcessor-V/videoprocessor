@@ -361,6 +361,7 @@ namespace TdV2
 		int cellsH = 0;
 		size_t activeRefCount = 0;            // Number of references fused (peaks + carry)
 		size_t guardViolationCells = 0;       // Layer-4 TdGuardPort interventions
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 		size_t focusVetoCells = 0;            // Focus-change cells vetoed (M/H)
 		size_t nonFiniteCells = 0;            // Unique cells closed to zero on non-finite input
 		size_t singularCells = 0;             // Unique cells closed to zero on singular covariance solve

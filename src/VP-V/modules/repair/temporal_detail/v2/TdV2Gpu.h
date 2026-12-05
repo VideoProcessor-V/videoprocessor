@@ -82,6 +82,7 @@ namespace Gpu
 		size_t activeRefCount = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -284,6 +285,7 @@ namespace Gpu
 		size_t activeRefCount = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
+		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -824,6 +826,7 @@ namespace Gpu
 		{
 			int dispatches = 0;
 			size_t guardViolationCells = 0;
+			size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
 			size_t focusVetoCells = 0;
 			size_t faceMaskedCells = 0;
 			size_t nonFiniteCells = 0;

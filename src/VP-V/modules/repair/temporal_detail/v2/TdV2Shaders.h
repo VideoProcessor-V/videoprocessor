@@ -38,6 +38,7 @@ namespace Gpu
 namespace Shaders
 {
 	extern const char* const kCoreHelpers;
+	extern const char* const kGuardAddBackLawGlsl; // P-TD C6: td_guard_addback_quadrature (luma P4 + chroma C4)
 	extern const char* const kHalfBandSamplerHelper;
 	const std::string& CachedBandTapsHeader();
 	const std::string& CachedHalfBandTapsHeader();

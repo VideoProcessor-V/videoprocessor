@@ -4204,6 +4204,7 @@ namespace TdV2
 				double ownGrainEnergy = 0.0;
 				double ownGrainFineE = 0.0;
 				double inFineE = 0.0, outFineE = 0.0;
+				double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 				double inCovOwn = 0.0, outCovOwn = 0.0;
 				double covGd = 0.0, varD = 0.0;
 				size_t cnt = 0;
@@ -4227,6 +4228,7 @@ namespace TdV2
 						}
 						inFineE += inf * inf;
 						outFineE += outf * outf;
+						inOutFineE += inf * outf;
 						++cnt;
 					}
 				}
@@ -4285,7 +4287,11 @@ namespace TdV2
 						effOutFineE = covImpliedOutE;
 				}
 
-				const auto gDec = TdGuardPort::Evaluate(targetGrainFineE, effOutFineE, standIns);
+				// P-TD C6: quadrature add-back law on the operand moments (Vi, Vo, C) with the guard target and measured energy.
+				const auto gDec = TdGuardPort::EvaluateQuadrature(
+					inFineE * invC, outFineE * invC, inOutFineE * invC, targetGrainFineE, effOutFineE, standIns);
+				if (gDec.unreachable)
+					++res.guardUnreachableCells;
 				if (gDec.violated && gDec.addBackFraction > 0.0)
 				{
 					++res.guardViolationCells;

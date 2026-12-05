@@ -2367,6 +2367,7 @@ namespace TdV2
 							if (isFaceMaskedCell(static_cast<size_t>(cy) * res.cellsW + cx))
 								continue;
 							double inFineE = 0.0, outFineE = 0.0;
+							double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 							size_t cnt = 0;
 							for (int y = y0; y < y1; ++y)
 							{
@@ -2380,12 +2381,17 @@ namespace TdV2
 									const double outf = outFullBands.H.at(x, y);
 									inFineE += inf * inf;
 									outFineE += outf * outf;
+									inOutFineE += inf * outf;
 									++cnt;
 								}
 							}
 							if (cnt == 0) continue;
 							const double invC = 1.0 / static_cast<double>(cnt);
-							const auto gDec = TdGuardPort::Evaluate(inFineE * invC, outFineE * invC, standIns);
+							// P-TD C6: unsplit quadrature law (target = Vi, measured = Vo).
+							const auto gDec = TdGuardPort::EvaluateQuadrature(
+								inFineE * invC, outFineE * invC, inOutFineE * invC, inFineE * invC, outFineE * invC, standIns);
+							if (gDec.unreachable)
+								++res.guardUnreachableCells;
 							if (gDec.violated && gDec.addBackFraction > 0.0)
 							{
 								++res.guardViolationCells;
@@ -3077,6 +3083,7 @@ namespace TdV2
 		};
 
 		std::vector<uint8_t> guardViolatedCell(numCells, 0u);
+		std::vector<uint8_t> guardUnreachableCell(numCells, 0u); // P-TD C6: unique cells (Cb || Cr) the add-back cannot reach
 		auto fuseCodedPlane = [&](
 			bool isCb,
 			const TdV2Plane& codedRec,
@@ -4339,6 +4346,7 @@ namespace TdV2
 					    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 						continue;
 					double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
+					double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 					double inCovOwn = 0.0, outCovOwn = 0.0;
 					size_t cnt = 0;
 					for (int y = y0; y < y1; ++y)
@@ -4364,6 +4372,7 @@ namespace TdV2
 							}
 							inFineE += inf * inf;
 							outFineE += outf * outf;
+							inOutFineE += inf * outf;
 							++cnt;
 						}
 					}
@@ -4388,7 +4397,14 @@ namespace TdV2
 							effOutFineE = covImpliedOutE;
 					}
 
-					const auto gDec = TdGuardPort::Evaluate(targetFineE, effOutFineE, standIns);
+					// P-TD C6: quadrature add-back law on the operand moments (Vi, Vo, C) with the guard target and measured energy.
+					const auto gDec = TdGuardPort::EvaluateQuadrature(
+						inFineE * invC, outFineE * invC, inOutFineE * invC, targetFineE, effOutFineE, standIns);
+					if (gDec.unreachable && guardUnreachableCell[cIdx] == 0u)
+					{
+						guardUnreachableCell[cIdx] = 1u;
+						++res.guardUnreachableCells;
+					}
 					if (gDec.violated && gDec.addBackFraction > 0.0)
 					{
 						// Audit A-3: count unique violated luma-grid cells (Cb || Cr) 1:1 with GPU TdV2ChromaGpuEngine.
