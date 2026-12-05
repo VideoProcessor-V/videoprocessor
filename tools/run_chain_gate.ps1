@@ -55,9 +55,14 @@ environment) a SKIP-NO-DISPLAY-TIMING marker also fails it: an on-screen test wh
 no frame statistics tested nothing (render-ahead follow-up 2026-10-17). Prints totals, failures
 and every SKIP-* marker.
 
+Skip markers: tools/skip_markers.json is the one list of known SKIP-<KIND> markers (shared with check_bespoke_skips.py).
+Only a named marker in that list is classified (GPU evidence or not run); any other SKIP text, including free-text "SKIPPED..."
+lines, is unclassified and fails the gate.
+
 Chain gate clip and rig labels:
   - VP_TEST_FILTER_CLIP (a path; default D:\testclips\gate\gate_h264.mp4) is the clip for the file-source test.
-    Absent or invalid: that test reports SKIP-NO-CLIP, which fails under VP_TEST_REQUIRE_GPU=1.
+    Absent or invalid: that test reports SKIP-NO-FOOTAGE (HardwarePrerequisites Kind::Footage; it fails under
+    VP_TEST_REQUIRE_FOOTAGE=1 and under the -Footage lane). SKIP-NO-CLIP is no longer emitted by that test.
   - tools/make_gate_clips.ps1 writes the synthetic testsrc2 gate clips (no film frames).
   - A WARNING is printed (console only; the adapter choice is not changed) when the primary display is not on the render adapter.
   - "rig: no display timing" failures are still counted; the label reads "(suspected, ...)" when only the test name matched.
@@ -282,7 +287,7 @@ try {
     $gateClip = "D:\testclips\gate\gate_h264.mp4"
     if (-not $env:VP_TEST_FILTER_CLIP) {
         if (Test-Path $gateClip) { $env:VP_TEST_FILTER_CLIP = $gateClip }
-        else { "NOTE: $gateClip is absent and VP_TEST_FILTER_CLIP is unset: FileSourceLavVpRendererPlaysSeeksStepsAndStops cannot run (fails under VP_TEST_REQUIRE_GPU=1); run tools/make_gate_clips.ps1." }
+        else { "NOTE: $gateClip is absent and VP_TEST_FILTER_CLIP is unset: FileSourceLavVpRendererPlaysSeeksStepsAndStops reports SKIP-NO-FOOTAGE (fails under VP_TEST_REQUIRE_FOOTAGE=1); run tools/make_gate_clips.ps1." }
     }
     if ($env:VP_TEST_FILTER_CLIP -and -not (Test-Path $env:VP_TEST_FILTER_CLIP)) { "WARNING: VP_TEST_FILTER_CLIP=$($env:VP_TEST_FILTER_CLIP) does not exist; the clip test will fail" }
     # vstest writes "Test Run Failed." to stderr; under Stop that would end the script before the TRX
@@ -339,8 +344,9 @@ foreach ($name in $knownFailures.Keys) {
 if ($rigNoTiming.Count -gt 0) {
     "Chain gate: $($rigNoTiming.Count) of those failure(s) (including suspected) are 'rig: no display timing' (the display gave VP no frame statistics; timing tests are invalid on this rig, see the WARNING at the start)"
 }
-# Markers: "SKIP-<KIND> <name>", the colon form "SKIP-<KIND>: <text>" (normalised to a space) and the "SKIPPED: <text>" lines
-# the net runner tests log. Extracted ONLY from <Output><StdOut> / <Output><DebugTrace> of Passed <UnitTestResult> elements
+# Markers: "SKIP-<KIND> <name>" and the colon form "SKIP-<KIND>: <text>" (normalised to a space). Free text "SKIPPED..." lines are
+# extracted too, but they are never a named marker: they fall through to $unknownMarkers and fail the gate (T-14).
+# Extracted ONLY from <Output><StdOut> / <Output><DebugTrace> of Passed <UnitTestResult> elements
 # (never <ErrorInfo><Message> of failed/known-red tests, so a known-red Assert::Fail("SKIP-NO-PQ-OUTPUT ...") is classified as
 # KNOWN and does not trip $noGpu, while any Passed test logging SKIP-NO-PQ-OUTPUT still fails $noGpu).
 $markerPattern = 'SKIP-[A-Z0-9-]+[ :]+[A-Za-z0-9_]+|SKIPPED[ :][^\r\n<]{0,80}'
@@ -359,21 +365,28 @@ $markers = @(
     } | Sort-Object -Unique
 )
 $markers | ForEach-Object { "  marker: $_" }
+# The one list of known markers (tools/skip_markers.json, shared with check_bespoke_skips.py); missing or malformed fails the gate.
+$skipMarkersFile = Join-Path $PSScriptRoot "skip_markers.json"
+$knownMarkerNames = @()
+try { $knownMarkerNames = @((Get-Content -LiteralPath $skipMarkersFile -Raw -Encoding UTF8 | ConvertFrom-Json).markers | ForEach-Object { [string]$_.name }) }
+catch { "  skip marker list unreadable: $skipMarkersFile ($($_.Exception.Message))" }
+if ($knownMarkerNames.Count -eq 0 -or @($knownMarkerNames | Where-Object { $_ -notmatch '^SKIP-[A-Z0-9]+(-[A-Z0-9]+)*$' }).Count -gt 0) {
+    "  skip marker list empty or malformed: $skipMarkersFile"
+    "Chain gate: FAILED"; exit 1
+}
 # A skipped GPU-required test passes natively (CppUnitTest has no Inconclusive), so the gate fails on every marker that means
 # GPU evidence was not produced: no GPU/hardware, no baseline renderer (identity-vs-baseline tests), incompatible baseline, no
-# PQ output, no original shader/motion engine/filter clip, occluded/failed readback, missing before timing reference, and
-# "SKIPPED" lines that name the GPU switch or timer queries.
+# PQ output, no original shader/motion engine/filter clip, occluded/failed readback, missing before timing reference.
 $gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "SKIP-INCOMPATIBLE-BASELINE *", "SKIP-NO-PQ-OUTPUT *",
-    "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *", "SKIP-READBACK *", "SKIP-NO-BEFORE *",
-    "SKIPPED*VP_TEST_GPU*", "SKIPPED*timer quer*")
+    "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *", "SKIP-READBACK *", "SKIP-NO-BEFORE *")
 $noGpu = @($markers | Where-Object { $m = $_; @($gpuEvidence | Where-Object { $m -like $_ }).Count -gt 0 })
 $noGpu | ForEach-Object { "  GPU evidence missing (skipped, fails the gate): $_" }
 # Inputs the rig may lack, display-limited checks and opt-ins: listed as not run, not failed.
 # SKIP-READBACK (DXGI occlusion / broken readback) and SKIP-NO-BEFORE (fails under VP_TEST_REQUIRE_HARDWARE=1 since B2 9ae9551be)
 # are in $gpuEvidence above. SKIP-FORK-ONLY-PL0004 (Beta-host evidence) and SKIP-PARKED-NETS (owner-parked) stay listed here.
 # tools/test_run_chain_gate_markers.py fails when a marker a test can emit is in neither list; runtime unclassified markers also fail closed.
-$notRunKinds = @("SKIP-NO-CORPUS *", "SKIP-NO-FOOTAGE *", "SKIP-NO-LOOPBACK *", "SKIP-NO-RECORDINGS *", "SKIP-NO-METER *", "SKIP-NO-PROJECTOR *",
-    "SKIP-OPT-IN *", "SKIP-SOAK-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *", "SKIPPED*")
+# Not-run kinds are every listed marker that is not GPU evidence (derived from the shared list, so the lists cannot disagree).
+$notRunKinds = @($knownMarkerNames | Where-Object { $n = $_; @($gpuEvidence | Where-Object { $_ -eq "$n *" }).Count -eq 0 } | ForEach-Object { "$_ *" })
 $unknownMarkers = @()
 $markers | Where-Object { $m = $_; $noGpu -notcontains $m } | ForEach-Object {
     $m = $_
