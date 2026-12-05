@@ -14,6 +14,8 @@
 
 #include "SettingsTestSupport.h"
 
+#include <algorithm>
+#include <cstring>
 #include <regex>
 #include <string>
 #include <vector>
@@ -54,6 +56,31 @@ namespace QueryNoCacheTestsNs
 		std::string p = relative;
 		for (char& c : p) if (c == '/') c = '\\';
 		return SettingsTestSupport::RepoRoot() + p;
+	}
+
+	// F1: true when Bill's factory file cannot bypass Vpv::CreateRenderer. VP-V's `return Vpv::CreateRenderer(` is the
+	// first statement of its try block and appears once; Bill's `return new LibplaceboVideoRenderer(` (kept verbatim,
+	// HOOK-P3-GATES-EXPORTS) appears once, after it, with nothing between them but VP-V's own single statement (no
+	// preprocessor switch, no block, no second statement), so Bill's constructor call is unreachable.
+	bool FactoryCannotBypassVpv(const std::string& exports)
+	{
+		const char* const vpvCall = "return Vpv::CreateRenderer(";
+		const char* const billCall = "return new LibplaceboVideoRenderer(";
+		const size_t vpv = exports.find(vpvCall);
+		const size_t bill = exports.find(billCall);
+		if (vpv == std::string::npos || bill == std::string::npos || vpv > bill) return false;
+		if (exports.find(vpvCall, vpv + 1) != std::string::npos || exports.find(billCall, bill + 1) != std::string::npos) return false;
+		const size_t construct = exports.find("new LibplaceboVideoRenderer");
+		if (construct != bill + std::strlen("return ") || exports.find("new LibplaceboVideoRenderer", construct + 1) != std::string::npos)
+			return false;
+		const std::string between = exports.substr(vpv, bill - vpv);
+		if (between.find_first_of("#{}?") != std::string::npos) return false;
+		if (std::count(between.begin(), between.end(), ';') != 1) return false;
+		const size_t open = exports.rfind('{', vpv);
+		if (open == std::string::npos) return false;
+		if (exports.find_first_not_of(" \t\r\n", open + 1) != vpv) return false;
+		const size_t beforeOpen = exports.find_last_not_of(" \t\r\n", open - 1);
+		return beforeOpen != std::string::npos && beforeOpen >= 2 && exports.compare(beforeOpen - 2, 3, "try") == 0;
 	}
 
 	std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
@@ -160,14 +187,35 @@ namespace QueryNoCacheTestsNs
 		}
 
 		// F1 (source level): LibplaceboPluginExports.cpp delegates to Vpv::CreateRenderer (Stage B Y#1), which checks the
-		// attach gate before it logs, sets config path, checks callback, or constructs Vpv::Renderer.
+		// attach gate before it logs, sets config path, checks callback, or constructs Vpv::Renderer. Bill's own
+		// `return new LibplaceboVideoRenderer(` stays in his file verbatim (P-BILL A1 S6, HOOK-P3-GATES-EXPORTS) but must be
+		// unreachable behind VP-V's unconditional return.
 		TEST_METHOD(FactoryChecksTheAttachGateBeforeBuildingARenderer)
 		{
 			const std::string exports = SettingsTestSupport::ReadFile(Native("src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp"));
 			Assert::IsTrue(exports.find("return Vpv::CreateRenderer(") != std::string::npos, L"exports delegates to Vpv::CreateRenderer");
-			Assert::IsTrue(exports.find("new LibplaceboVideoRenderer") == std::string::npos &&
-				exports.find("new Vpv::Renderer") == std::string::npos && exports.find("new Renderer(") == std::string::npos,
+			Assert::IsTrue(FactoryCannotBypassVpv(exports),
+				L"Bill's constructor call must be unreachable: VP-V's return comes first and unconditionally in the try block");
+			Assert::IsTrue(exports.find("new Vpv::Renderer") == std::string::npos && exports.find("new Renderer(") == std::string::npos,
 				L"LibplaceboPluginExports.cpp must not bypass Vpv::CreateRenderer");
+
+			// Negative controls for FactoryCannotBypassVpv.
+			const std::string vpvLine = "\t\treturn Vpv::CreateRenderer(*callback, rendererGeneration, videoHwnd, timingClock,\r\n"
+				"\t\t\tuseFrameQueue, frameQueueMaxSize, videoConversionOverride); // VPV-HOOK\r\n";
+			const std::string billLines = "\t\treturn new LibplaceboVideoRenderer(\r\n\t\t\t*callback,\r\n\t\t\tvideoConversionOverride);\r\n";
+			const std::string open = "\ttry\r\n\t{\r\n";
+			const std::string close = "\t}\r\n\tcatch (...)\r\n\t{\r\n\t}\r\n";
+			Assert::IsTrue(FactoryCannotBypassVpv(open + vpvLine + billLines + close), L"control: the agreed form passes");
+			Assert::IsFalse(FactoryCannotBypassVpv(open + "#ifdef VPV_RENDERER_FACTORY // VPV-HOOK\r\n" + vpvLine +
+				"#else // VPV-HOOK\r\n" + billLines + "#endif // VPV-HOOK\r\n" + close), L"control: an #ifdef switch is rejected");
+			Assert::IsFalse(FactoryCannotBypassVpv(open + billLines + vpvLine + close), L"control: Bill's call first is rejected");
+			Assert::IsFalse(FactoryCannotBypassVpv(open + "\t\tif (useFrameQueue)\r\n" + vpvLine + billLines + close),
+				L"control: a conditional VP-V return is rejected");
+			Assert::IsFalse(FactoryCannotBypassVpv(open + vpvLine + "\t\tLog();\r\n" + billLines + close),
+				L"control: a second statement between the returns is rejected");
+			Assert::IsFalse(FactoryCannotBypassVpv(open + billLines + close), L"control: no VP-V return is rejected");
+			Assert::IsFalse(FactoryCannotBypassVpv(open + vpvLine + billLines + close + "auto* r = new LibplaceboVideoRenderer(cb);\r\n"),
+				L"control: a second Bill construction elsewhere is rejected");
 
 			const std::string factory = SettingsTestSupport::ReadFile(Native("src/VP-V/modules/control/renderer/VpvRenderer.cpp"));
 			const size_t fn = factory.find("IVideoRenderer* CreateRenderer(");

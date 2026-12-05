@@ -25,6 +25,7 @@
 #include <VideoFrameEncoding.h>
 #include <VideoState.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -110,6 +111,64 @@ namespace BillLinesInPlaceTestsNs
 		}
 
 		bool Has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+		// Bill 246353416 LibplaceboPluginExports.cpp:47-55, verbatim (Bill's 9 lines: the constructor call and the
+		// try block's closing brace). The repository stores LF; the checkout's CRs are folded out before comparing.
+		constexpr const char* kBillFactoryLines =
+			"\t\treturn new LibplaceboVideoRenderer(\n"
+			"\t\t\t*callback,\n"
+			"\t\t\trendererGeneration,\n"
+			"\t\t\tvideoHwnd,\n"
+			"\t\t\ttimingClock,\n"
+			"\t\t\tuseFrameQueue,\n"
+			"\t\t\tframeQueueMaxSize,\n"
+			"\t\t\tvideoConversionOverride);\n"
+			"\t}\n";
+		// Bill 246353416:56, the line after Bill's block, and Bill's try opening (:45-46).
+		constexpr const char* kBillCatchLine = "\tcatch (const std::exception& e)\n";
+		constexpr const char* kBillTryOpen = "\n\ttry\n\t{\n";
+		constexpr const char* kBillNullCallbackLine = "DebugLog::Log(\"libplacebo plugin factory rejected a null renderer callback\");";
+
+		std::string WithoutCarriageReturns(std::string text)
+		{
+			text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+			return text;
+		}
+
+		// HOOK-P3-GATES-EXPORTS form of the factory's try block: Bill's try opening, then VP-V's one unconditional
+		// `return Vpv::CreateRenderer(...)` statement, then Bill's 9 lines verbatim (unreachable), then Bill's catch.
+		// No preprocessor switch remains. Returns an empty string when the text has that form, else the first problem.
+		std::wstring FactoryFormProblem(const std::string& rawExports)
+		{
+			const std::string text = WithoutCarriageReturns(rawExports);
+			if (Has(text, "VPV_RENDERER_FACTORY"))
+				return L"the dead VPV_RENDERER_FACTORY switch is gone from Bill's file";
+			const size_t bill = text.find(kBillFactoryLines);
+			if (bill == std::string::npos)
+				return L"Bill's 9 factory lines are byte-identical to 246353416:47-55";
+			if (text.find(kBillFactoryLines, bill + 1) != std::string::npos)
+				return L"Bill's factory lines appear once";
+			const size_t afterBill = bill + std::strlen(kBillFactoryLines);
+			if (text.compare(afterBill, std::strlen(kBillCatchLine), kBillCatchLine) != 0)
+				return L"Bill's catch follows Bill's lines directly";
+			const size_t tryOpen = text.rfind(kBillTryOpen, bill);
+			if (tryOpen == std::string::npos)
+				return L"Bill's try block opens before Bill's lines";
+			const size_t nullCheck = text.find(kBillNullCallbackLine);
+			if (nullCheck == std::string::npos || nullCheck > tryOpen)
+				return L"Bill's null-callback line runs before the try block";
+			const size_t bodyStart = tryOpen + std::strlen(kBillTryOpen);
+			const std::string vpv = text.substr(bodyStart, bill - bodyStart);
+			if (vpv.compare(0, std::strlen("\t\treturn Vpv::CreateRenderer("), "\t\treturn Vpv::CreateRenderer(") != 0)
+				return L"VP-V's `return Vpv::CreateRenderer(` is the first statement of the try block";
+			if (std::count(vpv.begin(), vpv.end(), ';') != 1)
+				return L"VP-V's return is the only statement before Bill's lines";
+			if (vpv.find_first_of("#{}?") != std::string::npos || Has(vpv, "if (") || Has(vpv, "if("))
+				return L"VP-V's return is unconditional (no preprocessor, block, if or ?: before Bill's lines)";
+			if (!Has(vpv, "*callback") || !Has(vpv, "videoConversionOverride)"))
+				return L"VP-V's return forwards the factory's arguments";
+			return L"";
+		}
 	}
 
 	TEST_CLASS(BillLinesInPlaceTests)
@@ -217,21 +276,82 @@ namespace BillLinesInPlaceTestsNs
 			}
 		}
 
-		// S6 / A3: Bill's factory text is back in Bill's file under a compile-time switch VP-V's header turns on, and
-		// VP-V's factory no longer rewrites Bill's two log strings.
+		// S6 / A3, as amended by HOOK-P3-GATES-EXPORTS: VP-V's factory return comes first and unconditionally in Bill's
+		// try block, Bill's 9 factory lines follow byte-identical to 246353416 (compiled, unreachable), the dead
+		// VPV_RENDERER_FACTORY switch is gone, and VP-V's factory no longer rewrites Bill's two log strings.
 		TEST_METHOD(TheFactoryKeepsBillsLinesAndStrings)
 		{
 			const std::string exports = ReadRepoFile("src\\VideoProcessor-VPRenderer\\LibplaceboPluginExports.cpp");
-			Assert::IsTrue(Has(exports, "#ifdef VPV_RENDERER_FACTORY // VPV-HOOK"), L"the factory switch in Bill's file");
+			const std::wstring problem = FactoryFormProblem(exports);
+			Assert::IsTrue(problem.empty(), (L"factory form: " + problem).c_str());
 			Assert::IsTrue(Has(exports, "DebugLog::Log(\"libplacebo plugin factory rejected a null renderer callback\");"));
 			Assert::IsTrue(Has(exports, "DebugLog::Log(\"VP build identity: module=renderer commit=%ls branch=%ls dirty=%d build=%ls\","));
-			Assert::IsTrue(Has(exports, "return new LibplaceboVideoRenderer("), L"Bill's constructor call in the #else branch");
 			const std::string factoryHeader = ReadRepoFile("src\\VP-V\\modules\\control\\renderer\\VpvRendererFactory.h");
-			Assert::IsTrue(Has(factoryHeader, "#define VPV_RENDERER_FACTORY 1"), L"VP-V's header switches the factory on");
+			Assert::IsFalse(Has(factoryHeader, "VPV_RENDERER_FACTORY"), L"VP-V's header no longer defines (or describes) the dead switch");
+			Assert::IsTrue(Has(factoryHeader, "IVideoRenderer* CreateRenderer("), L"VP-V's header still declares the factory");
 			const std::string vpv = ReadRepoFile("src\\VP-V\\modules\\control\\renderer\\VpvRenderer.cpp");
 			Assert::IsFalse(Has(vpv, "VP build identity:"), L"VP-V does not emit (or extend) Bill's identity line");
 			Assert::IsFalse(Has(vpv, "factory failed: rejected"), L"VP-V does not rewrite Bill's null-callback line");
 			Assert::IsTrue(Has(vpv, "\"VP-V renderer identity: vpv_commit=%s vpv_build_id=%s\""), L"VP-V's own identity line");
+		}
+
+		// Negative controls for the factory-form pin above: the agreed form passes (LF and CRLF); a reintroduced
+		// #ifdef, a mutated or missing Bill line, Bill's lines placed first, a conditional VP-V return and a
+		// duplicated Bill block each fail.
+		TEST_METHOD(TheFactoryFormPinRejectsMutations)
+		{
+			const std::string head = "#include <VP-V/modules/control/renderer/VpvRendererFactory.h> // VPV-HOOK\n{\n"
+				"\tif (!callback)\n\t{\n\t\t" + std::string(kBillNullCallbackLine) + "\n\t\treturn nullptr;\n\t}\n";
+			const std::string vpvReturn = "\t\treturn Vpv::CreateRenderer(*callback, rendererGeneration, videoHwnd, timingClock, // VPV-HOOK\n"
+				"\t\t\tuseFrameQueue, frameQueueMaxSize, videoConversionOverride); // VPV-HOOK\n";
+			const std::string bill = kBillFactoryLines;
+			const std::string tail = std::string(kBillCatchLine) + "\t{\n\t}\n\treturn nullptr;\n}\n";
+			const std::string good = head + "\ttry\n\t{\n" + vpvReturn + bill + tail;
+			Assert::IsTrue(FactoryFormProblem(good).empty(), (L"good form: " + FactoryFormProblem(good)).c_str());
+			std::string crlf;
+			for (const char c : good) { if (c == '\n') crlf += '\r'; crlf += c; }
+			Assert::IsTrue(FactoryFormProblem(crlf).empty(), L"good form with CRLF line ends");
+
+			auto replaced = [&](const char* from, const char* to)
+			{
+				std::string text = good;
+				const size_t at = text.find(from);
+				Assert::IsTrue(at != std::string::npos, L"the mutation applies");
+				return text.replace(at, std::strlen(from), to);
+			};
+			const std::string mutants[] = {
+				// The old #ifdef form, reintroduced.
+				head + "\ttry\n\t{\n#ifdef VPV_RENDERER_FACTORY // VPV-HOOK\n" + vpvReturn + "#else // VPV-HOOK\n" +
+					bill.substr(0, bill.size() - 3) + "#endif // VPV-HOOK\n\t}\n" + tail,
+				// A switch under another name.
+				head + "\ttry\n\t{\n#if 1\n" + vpvReturn + "#endif\n" + bill + tail,
+				// Mutated Bill lines.
+				replaced("\t\t\tvideoHwnd,\n", "\t\t\tvideoHwnd ,\n"),
+				replaced("\t\t\ttimingClock,\n", "\t\t\tnullptr,\n"),
+				replaced("\t\treturn new LibplaceboVideoRenderer(\n", "\t\treturn new LibplaceboVideoRenderer(\n\t\t\t// VPV-HOOK\n"),
+				replaced("\t\t\tvideoConversionOverride);\n\t}\n\tcatch", "\t\t\tvideoConversionOverride);\n\t}\n\n\tcatch"),
+				// Bill's lines removed.
+				head + "\ttry\n\t{\n" + vpvReturn + "\t}\n" + tail,
+				// Bill's lines first, VP-V's return after them.
+				head + "\ttry\n\t{\n" + bill.substr(0, bill.size() - 3) + vpvReturn + "\t}\n" + tail,
+				// VP-V's return made conditional.
+				head + "\ttry\n\t{\n\t\tif (useFrameQueue)\n" + vpvReturn + bill + tail,
+				head + "\ttry\n\t{\n\t\t{\n" + vpvReturn + "\t\t}\n" + bill + tail,
+				// A switch or a second statement inside VP-V's region, after its return line.
+				replaced("// VPV-HOOK\n\t\t\tuseFrameQueue", "// VPV-HOOK\n#if 1\n\t\t\tuseFrameQueue"),
+				replaced("videoConversionOverride); // VPV-HOOK\n", "videoConversionOverride); // VPV-HOOK\n\t\tLog();\n"),
+				// Another statement before VP-V's return, or no VP-V return at all.
+				head + "\ttry\n\t{\n\t\tLog();\n" + vpvReturn + bill + tail,
+				head + "\ttry\n\t{\n" + bill + tail,
+				// Bill's block duplicated.
+				good + "\ttry\n\t{\n" + bill + tail,
+			};
+			int index = 0;
+			for (const std::string& mutant : mutants)
+			{
+				Assert::IsFalse(FactoryFormProblem(mutant).empty(), (L"mutant " + std::to_wstring(index) + L" is rejected").c_str());
+				++index;
+			}
 		}
 	};
 }
