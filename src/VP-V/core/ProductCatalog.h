@@ -151,8 +151,10 @@ inline const std::vector<ProductRow>& ProductRows()
         // (a placeholder publishes "absent"), so every consumer's read path finds them absent and takes its classical form visibly.
         { kP7gCameraGuide, "motion/estimation/global_model", kExpectedCameraUnit, "camera guide (camera worker)" },
         { kCodingEvidence, "input/source_analysis/regions", kExpectedCodingEvidenceUnit, "CPU per-tile owner fill (CodingEvidence.cpp); GPU fused pass reserved" },
-        { kQualityPattern, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit, "lane CPU job (quality_pattern/QualityPatternProducer)" },
-        { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit, "lane CPU job (quality_pattern/QualityPatternProducer)" },
+        { kQualityPattern, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
+          "lane CPU job (quality_pattern/QualityPatternProducer)" },
+        { kQualityPatternCausal, "input/source_analysis/identity/quality_pattern", kExpectedQualityPatternUnit,
+          "lane CPU job (quality_pattern/QualityPatternProducer)" },
         { kRefinedField, "motion/estimation/refine", kExpectedFieldRefineUnit, "reserved (field refine pass after P3)" },
         { kTdAnchorRefs, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },
         { kTdDelta, "repair/temporal_detail", kExpectedTemporalDetailUnit, "reserved (engine: reset 2)" },

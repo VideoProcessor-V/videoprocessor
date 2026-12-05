@@ -125,7 +125,8 @@ namespace TdProducts
 			  { { kCodingEvidence, 0, 0 }, { kCodingEvidence, 0, 1 }, { kCodingEvidence, 0, 2 }, { kQualityPattern, 1, 0 },
 			    { kP5MonitorTiles, 0, 0 }, { kSourceIdentity, 1, 0 },   // P15-DECL: FrameQuality view via the P5 tiles, P14 via SourceQualityView (held, lag 1)
 			    { kSourceGeometry, 1, 0 },   // P14g source_geometry (wave S2, provisional): held state, lag 1
-			    { kP4SourceStats, 0, 0 }, { kP4SourceStats, 1, 0 }, { kP4SourceStats, 0, 1 }, { kP4SourceStats, 0, 2 } }, {} },   // FP3: U7 cut / fade pair of the frame fed to the detector
+			    // FP3: the U7 cut / fade pair of the frame fed to the detector (P4 lag 0, lag 1, lead 1, lead 2)
+			    { kP4SourceStats, 0, 0 }, { kP4SourceStats, 1, 0 }, { kP4SourceStats, 0, 1 }, { kP4SourceStats, 0, 2 } }, {} },
 			{ kQualityPatternCausal, "quality_pattern.causal", "input/source_analysis/identity/quality_pattern", kQualityPatternUnit, "same unit, causal (no lead)",
 			  "same", "n/a (it is the reduced form)", "same POD as quality_pattern", { { kCodingEvidence, 0, 0 }, { kQualityPatternCausal, 1, 0 }, { kP5MonitorTiles, 0, 0 },
 			  	{ kSourceIdentity, 1, 0 }, { kP4SourceStats, 0, 0 }, { kP4SourceStats, 1, 0 } }, {} },   // FP3: U7 cut / fade pair (f - 1, f)
