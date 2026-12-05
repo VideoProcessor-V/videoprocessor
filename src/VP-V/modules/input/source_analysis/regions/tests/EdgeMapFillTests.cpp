@@ -111,6 +111,7 @@ namespace VideoProcessorTest
 		{
 			using namespace VpSkeleton;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const OwnerFill f = Vpv::Regions::MakeEdgeMapOwnerFill(Vpv::Regions::EdgeMapReserveBytes(DimsOf(1920, 1080)));
 			Assert::AreEqual(uint32_t(Vpv::Regions::kEdgeMapAxes), f.variantAxes, L"the default variant plus the stage variant's axes (CB-18 S2b)");
 			Assert::IsTrue(f.frameScoped, L"a per-frame memo");
@@ -127,6 +128,7 @@ namespace VideoProcessorTest
 		{
 			using namespace VpSkeleton;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			MemoDemand demand;
 			demand.memo = &m;
 			Vpv::Regions::EdgeMapModule module;
@@ -166,6 +168,7 @@ namespace VideoProcessorTest
 		{
 			using namespace VpSkeleton;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(m.RegisterOwnerFill(kEdgeMap, AcquireForm::Gpu, Vpv::Regions::kEdgeMapUnit, Vpv::Regions::MakeEdgeMapOwnerFill(64))
 				== SkeletonMemo::Registration::Registered, L"someone registered first");
 			MemoDemand demand;
@@ -184,6 +187,7 @@ namespace VideoProcessorTest
 		{
 			using namespace VpSkeleton;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const OwnerFill f = Vpv::Regions::MakeEdgeMapOwnerFill(Vpv::Regions::EdgeMapReserveBytes(DimsOf(64, 48)));
 			OwnerFillRequest req;
 			req.id = kEdgeMap;
