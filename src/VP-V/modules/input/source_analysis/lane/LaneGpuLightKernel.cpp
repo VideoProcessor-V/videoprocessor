@@ -230,21 +230,61 @@ namespace VpLaneProducts
 		else
 			m_frameWhy.clear();
 
-		const int grid[2] = { g.gw, g.gh }, radius = kern.radius, reset = usePrev ? 0 : 1, mode = full ? 0 : 1;
-		const float sigma = float(kern.sigmaBlocks), gate = m_gate, frameConf = float(p.frameLevelConf);
-		const float frameVOut = full ? 0.0f : frameV;
-		const pl_shader_var vars[10] = { { pl_var_ivec2("ll_grid"), grid, true }, { pl_var_float("ll_sigma"), &sigma, true },
-			{ pl_var_int("ll_radius"), &radius, true }, { pl_var_float("ll_frame_j"), &frameJ, true },
-			{ pl_var_float("ll_gate"), &gate, true }, { pl_var_int("ll_reset"), &reset, true },
-			{ pl_var_float("ll_alpha"), &alpha, true }, { pl_var_int("ll_mode"), &mode, true },
-			{ pl_var_float("ll_frame_v"), &frameVOut, true }, { pl_var_float("ll_frame_conf"), &frameConf, true } };
-		const pl_shader_desc desc[6] = { VpvGpu::Sampled("re_s0", full ? s0 : m_dummy[0]), VpvGpu::Sampled("re_s3", full ? s3 : m_dummy[1]),
-			VpvGpu::Sampled("re_s4", full ? s4 : m_dummy[2]), VpvGpu::Sampled("ll_prev", usePrev ? prev : m_dummy[3]),
-			VpvGpu::Sampled("light_level_lut", m_lutTex), VpvGpu::Storage("ll_out", c.out[0]) };
-		if (!VpvGpu::Pass(c.dispatch, "VideoProcessor P12 light level blocks", m_header, m_body.c_str(), desc, 6, vars, 10,
-				(g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
+		PassIn in = { c.dispatch, c.timer, g.gw, g.gh, full ? s0 : m_dummy[0], full ? s3 : m_dummy[1], full ? s4 : m_dummy[2],
+			usePrev ? prev : m_dummy[3], c.out[0], frameJ, full ? 0.0f : frameV, float(p.frameLevelConf), alpha, float(kern.sigmaBlocks),
+			kern.radius, usePrev ? 0 : 1, full ? 0 : 1 };
+		if (!RunPass(in))
 			return Fail(c, "P12: the block pass failed to build or dispatch");
 		Record(c.seq, full);
+		return true;
+	}
+
+	bool LightLevelKernel::RunPass(const PassIn& in)
+	{
+		const int grid[2] = { in.gw, in.gh };
+		const float gate = m_gate;
+		const pl_shader_var vars[10] = { { pl_var_ivec2("ll_grid"), grid, true }, { pl_var_float("ll_sigma"), &in.sigma, true },
+			{ pl_var_int("ll_radius"), &in.radius, true }, { pl_var_float("ll_frame_j"), &in.frameJ, true },
+			{ pl_var_float("ll_gate"), &gate, true }, { pl_var_int("ll_reset"), &in.reset, true },
+			{ pl_var_float("ll_alpha"), &in.alpha, true }, { pl_var_int("ll_mode"), &in.mode, true },
+			{ pl_var_float("ll_frame_v"), &in.frameVOut, true }, { pl_var_float("ll_frame_conf"), &in.frameConf, true } };
+		const pl_shader_desc desc[6] = { VpvGpu::Sampled("re_s0", in.s0), VpvGpu::Sampled("re_s3", in.s3),
+			VpvGpu::Sampled("re_s4", in.s4), VpvGpu::Sampled("ll_prev", in.prev),
+			VpvGpu::Sampled("light_level_lut", m_lutTex), VpvGpu::Storage("ll_out", in.out) };
+		return VpvGpu::Pass(in.dispatch, "VideoProcessor P12 light level blocks", m_header, m_body.c_str(), desc, 6, vars, 10,
+			(in.gw + 7) / 8, (in.gh + 7) / 8, 0, 8, 8, in.timer);
+	}
+
+	bool LightLevelKernel::RunCrop(pl_gpu gpu, const CropRun& run, std::string& why)
+	{
+		namespace LB = LightLevel::Blocks;
+		if (run.dispatch == nullptr || gpu == nullptr || run.out == nullptr || run.s0 == nullptr || run.s3 == nullptr || run.s4 == nullptr
+			|| run.rectW <= 0 || run.rectH <= 0 || run.B <= 0 || run.gw <= 0 || run.gh <= 0)
+		{
+			why = "P12 crop: incomplete inputs";
+			return false;
+		}
+		if (m_header.empty())
+		{
+			m_header = HeaderGlsl();
+			m_body = BodyGlsl();
+		}
+		if (!EnsureDummy(gpu) || !EnsureLut(gpu))
+		{
+			why = "P12 crop: no stand-in or LUT texture (" + m_error + ")";
+			return false;
+		}
+		LB::Params p = LB::ParamsFor(run.rectW, run.rectH, RegionEvidence::Rect(), run.B);   // the rect IS the picture
+		p.frameRateHz = m_frameRateHz;
+		const LB::Kernel kern = LB::KernelFor(p);
+		PassIn in = { run.dispatch, run.timer, run.gw, run.gh, run.s0, run.s3, run.s4, run.prev != nullptr ? run.prev : m_dummy[3], run.out,
+			0.0f, 0.0f, float(p.frameLevelConf), float(LB::TemporalAlpha(p)), float(kern.sigmaBlocks), kern.radius,
+			run.prev != nullptr ? 0 : 1, 0 };
+		if (!RunPass(in))
+		{
+			why = "P12 crop: the block pass failed to build or dispatch";
+			return false;
+		}
 		return true;
 	}
 

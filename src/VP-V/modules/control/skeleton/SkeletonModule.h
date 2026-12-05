@@ -224,6 +224,7 @@ namespace Vpv
 			// W23-4p (G-T1): render-thread GPU P10/P11 product reader and display-facts sync for live dither_need.
 			DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* host, uint64_t seq) const override;
 			void SyncDitherNeedDisplayFacts(const void* host, const DitherNeedDisplayFacts& facts) override;
+			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void* host) override;
 			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal, zero locks held) and external live-fill hook
 			// stored directly on HostRecord (P-04). Null = 0 callbacks, 0 allocations. Any thread.
 			void SetSealObserver(const void* host, SealObserver observer) override;
