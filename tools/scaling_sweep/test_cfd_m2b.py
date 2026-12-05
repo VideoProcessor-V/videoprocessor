@@ -401,7 +401,8 @@ class RecordDecisionTests(unittest.TestCase):
     """The winner rule: a point is declared only when its effect exceeds the A/A spread (refs/123 M4; spec Item 5 Red C).
     Effect = drop of the shimmer metric vs the strength-0 baseline; no edge loss beyond A/A."""
 
-    BASE = dict(flicker_excess_Y=0.20, smear_Y=1.00, grain_keep_vs_input_Y=1.00)
+    # Binary-exact values (powers of two) so the tie case is a true tie, not a rounding accident.
+    BASE = dict(flicker_excess_Y=0.25, smear_Y=1.00, grain_keep_vs_input_Y=1.00)
 
     def point(self, pid, flicker):
         return dict(id=pid, params={}, metrics=dict(self.BASE, flicker_excess_Y=flicker), fails=[], complete=True)
@@ -411,20 +412,20 @@ class RecordDecisionTests(unittest.TestCase):
         return fn(dict(self.BASE), dict(flicker_excess_Y=aa_flicker, smear_Y=0.0), points)
 
     def test_refuses_when_aa_spread_exceeds_effect(self):
-        d = self.decide(0.020, [self.point("p1", 0.19), self.point("p2", 0.188)])   # best effect 0.012 < spread 0.020
+        d = self.decide(0.125, [self.point("p1", 0.1875), self.point("p2", 0.15625)])   # best effect 0.09375 < spread 0.125
         self.assertFalse(d[DECLARED])
         self.assertIsNone(d[CHOSEN])
         self.assertTrue(d["reason"])
-        tie = self.decide(0.020, [self.point("p1", 0.18)])   # effect == spread: not beyond A/A
+        tie = self.decide(0.125, [self.point("p1", 0.125)])   # effect == spread: not beyond A/A (refs/123 "beyond A/A")
         self.assertFalse(tie[DECLARED])
 
     def test_picks_when_effect_beyond_aa(self):
-        pts = [self.point("p1", 0.17), self.point("p2", 0.188)]
-        d = self.decide(0.005, pts)
+        pts = [self.point("p1", 0.125), self.point("p2", 0.1875)]
+        d = self.decide(0.03125, pts)
         self.assertTrue(d[DECLARED])
         self.assertEqual(d[CHOSEN], "p1", "largest effect beyond A/A")
         # Negative control: the same points with a wider A/A spread must flip the decision.
-        self.assertFalse(self.decide(0.031, pts)[DECLARED])
+        self.assertFalse(self.decide(0.25, pts)[DECLARED])
 
 
 class RecordFileTests(unittest.TestCase):
