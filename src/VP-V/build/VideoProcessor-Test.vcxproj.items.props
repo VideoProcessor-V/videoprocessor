@@ -790,6 +790,7 @@
     <ClCompile Include="..\VP-V\modules\control\diagnostics\tests\DiagnosticsAdapterTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvProfileQueueAdviceTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvRendererSettingsPostLoadTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\tests\VpvRendererSettingsParseTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\StateReportTests.cpp" />
     <ClCompile Include="..\VP-V\tests\harness\RendererCaptureHarnessTests.cpp" />
     <ClCompile Include="..\VP-V\tests\harness\OriginalPathwayMatrixTests.cpp">
@@ -929,6 +930,7 @@
     </ClCompile>
     <ClCompile Include="..\VP-V\tests\VpStatusAdapterTests.cpp" />
     <ClCompile Include="..\VP-V\tests\ShortcutObserverStatusTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\VpvRpcSidecarPolicyTests.cpp" />
     <ClCompile Include="..\VP-V\tests\VpvAbiBridgeTests.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\ActivityToastGpuCore.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
