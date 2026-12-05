@@ -3593,4 +3593,227 @@ namespace VideoProcessorTest
 			Require(widened.computed && widened.staticShare > 0.99, "the fit's final precision sets the threshold, staticShare=" + std::to_string(widened.staticShare));
 		}
 	};
+
+	// ---- P-MOTION R3-GRAIN (red, tests only): the R3 photometric refiner on the N1 grainy low-light pair ----
+	// The c9a7edae8 run of CamfixR5N1VectorConsistencyAndHistoryRatesPreservedAcrossGrainyR3 ends FellBackNoImprovement on
+	// this pair (correctionPx 0.53, Huber cost 18.33 -> 19.41 codes^2, robustSigma 6.74): the +-8 code film grain dominates
+	// the template gradients, so the Gauss-Newton step does not lower the cost and the 0.636 px vector bias stays.
+	// Contract under test: PhotometricRefiner pre-filters A and B with the separable binomial [1 2 1]/4 3x3 kernel
+	// (edge-clamped) before candidate selection, template values, gradients and B sampling (public API unchanged).
+	// These tests call PhotometricRefiner::Refine directly. The Fitter is used only to capture the exact inputs the R3
+	// stage receives on the N1 pair (the vector fit's model and its inlier mask) through PhotometricInput::refineHook;
+	// the hook returns false, so the Fitter itself runs unchanged.
+	TEST_CLASS(PMotionR3GrainPrefilterTests)
+	{
+		// The N1 scene, built exactly as CamfixR5N1VectorConsistencyAndHistoryRatesPreservedAcrossGrainyR3 builds it
+		// (1080p, s = 2, waves seed 21 amplitude 60, offset -45, grain +-8 codes seeds 101 / 102, truth (0, 0), vector
+		// bias (+0.45, +0.45), 40% crowd movers, precisionPx 0.22, field noise seed 5101).
+		struct GrainyN1Scene
+		{
+			static const int kFrameW = 1920;
+			static const int kFrameH = 1080;
+			const double s = 2.0;
+			const double trueTx = 0.0, trueTy = 0.0;
+			const double biasX = 0.45, biasY = 0.45;
+			const double precPx = 0.22;
+			int lw = 0, lh = 0;
+			Rect pic;
+			std::vector<R3Scenes::Wave> waves;
+			std::vector<uint8_t> lumA, lumB;
+			// Captured R3 inputs.
+			int hookCalls = 0;
+			Params model;
+			Rect hookPicture;
+			std::vector<uint8_t> label, excluded;
+			InlierMask mask;
+
+			GrainyN1Scene()
+			{
+				lw = static_cast<int>(kFrameW / s);
+				lh = static_cast<int>(kFrameH / s);
+				pic = R3Scenes::Pic(kFrameW, kFrameH);
+				waves = R3Scenes::MakeWaves(21, s, 60.0);
+				const std::vector<R3Scenes::Layer> layerA(1, R3Scenes::Shifted(waves, 0.0, 0.0));
+				const std::vector<R3Scenes::Layer> layerB(1, R3Scenes::Shifted(waves, trueTx, trueTy));
+				lumA = R3Scenes::To8(R3Scenes::RenderD(lw, lh, s, layerA, 1.0, -45.0, 101, 8.0));
+				lumB = R3Scenes::To8(R3Scenes::RenderD(lw, lh, s, layerB, 1.0, -45.0, 102, 8.0));
+				CaptureR3Inputs();
+			}
+
+			Field BiasedCrowdField(uint64_t noiseSeed) const
+			{
+				GridSpec g;
+				g.w = (kFrameW + 15) / 16;
+				g.h = (kFrameH + 15) / 16;
+				g.blockSize = 16.0;
+				Field f(g, pic);
+				f.FromModel(PanModel(trueTx + biasX, trueTy + biasY), true);
+				f.AddNoise(0.12, noiseSeed);
+				SplitMix64 crng(noiseSeed ^ 0x55AA1234ull);
+				for (int y = 0; y + 1 < f.gridH; y += 2)
+					for (int x = 0; x + 1 < f.gridW; x += 2)
+						if (crng.Unit() < 0.40)
+							f.AddObject(x, y, 2, 2, (crng.Unit() - 0.5) * 60.0, (crng.Unit() - 0.5) * 60.0);
+				return f;
+			}
+
+			void CaptureR3Inputs()
+			{
+				const Field f1 = BiasedCrowdField(5101);
+				PhotometricInput photo;
+				photo.luma = R3Scenes::View8(lumA, lumB, lw, lh, s);
+				photo.refineHook = [this](const Params& m, const LumaPairView&, const Rect& p, const InlierMask& k, RefineResult&)
+				{
+					++hookCalls;
+					model = m;
+					hookPicture = p;
+					const size_t cells = static_cast<size_t>(k.gridW) * static_cast<size_t>(k.gridH);
+					label.assign(cells, 0);
+					excluded.clear();
+					if (k.label != nullptr)
+						label.assign(k.label, k.label + cells);
+					if (k.excluded != nullptr)
+						excluded.assign(k.excluded, k.excluded + cells);
+					mask = k;
+					mask.label = k.label != nullptr ? label.data() : nullptr;
+					mask.excluded = k.excluded != nullptr ? excluded.data() : nullptr;
+					return false;   // the Fitter runs its own CPU reference: the capture changes nothing
+				};
+				Fitter fitter;
+				PairInput in = f1.Input(kPairSeconds, 5);
+				in.precisionPx = precPx;
+				in.photometric = &photo;
+				(void)fitter.Fit(in);
+			}
+
+			int CameraBlocks() const
+			{
+				int n = 0;
+				for (size_t b = 0; b < label.size(); ++b)
+					if (label[b] == static_cast<uint8_t>(Label::Camera) && (excluded.empty() || excluded[b] == 0))
+						++n;
+				return n;
+			}
+
+			double ErrorPx(const Params& p) const { return std::hypot(p.h[2] - trueTx, p.h[5] - trueTy); }
+		};
+
+		static std::string DescribeRefine(const char* name, const RefineResult& r, double errPx)
+		{
+			char line[512];
+			std::snprintf(line, sizeof(line),
+				"%s: status=%s candidates=%u pixels=%u iterations=%d lastStepPx=%.4f correctionPx=%.4f"
+				" residualBefore=%.3f residualAfter=%.3f robustSigma=%.3f tx=%.4f ty=%.4f errPx=%.4f\n",
+				name, RefineStatusText(r.status), r.candidates, r.pixels, r.iterations, r.lastStepPx, r.correctionPx,
+				r.residualBefore, r.residualAfter, r.robustSigma, r.model.h[2], r.model.h[5], errPx);
+			return std::string(line);
+		}
+
+		// TEMPORARY (P-MOTION train diagnostics; removed before landing). Separable binomial [1 2 1]/4 x [1 2 1]/4,
+		// edge-clamped, written in the test (independent of production). Output in source codes (fractions of 1/16).
+		static std::vector<double> TestBinomial3x3(const std::vector<uint8_t>& src, int w, int h)
+		{
+			std::vector<double> rows(src.size()), out(src.size());
+			for (int j = 0; j < h; ++j)
+				for (int i = 0; i < w; ++i)
+				{
+					const int il = i > 0 ? i - 1 : 0;
+					const int ir = i + 1 < w ? i + 1 : w - 1;
+					const size_t row = static_cast<size_t>(j) * w;
+					rows[row + i] = 0.25 * src[row + il] + 0.5 * src[row + i] + 0.25 * src[row + ir];
+				}
+			for (int j = 0; j < h; ++j)
+				for (int i = 0; i < w; ++i)
+				{
+					const int jt = j > 0 ? j - 1 : 0;
+					const int jb = j + 1 < h ? j + 1 : h - 1;
+					const size_t idx = static_cast<size_t>(j) * w + i;
+					out[idx] = 0.25 * rows[static_cast<size_t>(jt) * w + i] + 0.5 * rows[idx] + 0.25 * rows[static_cast<size_t>(jb) * w + i];
+				}
+			return out;
+		}
+
+		// TEMPORARY (P-MOTION train diagnostics; removed before landing). VP_PMOTION_DIAG=1 only (off by default): the
+		// refiner's numbers on the raw N1 inputs and on test-pre-smoothed inputs (R16 so the 1/16-code smoothing survives),
+		// written to the TRX StdOut. On the pre-filtering code the smoothed run is filtered twice: it is a reading aid only.
+		static void TemporaryDiagnostic(const GrainyN1Scene& sc, const RefineResult& rawResult)
+		{
+			if (R3Scenes::EnvText("VP_PMOTION_DIAG") != "1")
+				return;
+			Logger::WriteMessage("TEMPORARY P-MOTION R3-GRAIN diagnostic (VP_PMOTION_DIAG=1; removed before landing)\n");
+			char head[256];
+			std::snprintf(head, sizeof(head), "input model: type=%d tx=%.4f ty=%.4f errPx=%.4f cameraBlocks=%d hookCalls=%d\n",
+				static_cast<int>(sc.model.type), sc.model.h[2], sc.model.h[5], sc.ErrorPx(sc.model), sc.CameraBlocks(), sc.hookCalls);
+			Logger::WriteMessage(head);
+			Logger::WriteMessage(DescribeRefine("raw inputs", rawResult, sc.ErrorPx(rawResult.model)).c_str());
+			const std::vector<uint16_t> smA = R3Scenes::To16(TestBinomial3x3(sc.lumA, sc.lw, sc.lh));
+			const std::vector<uint16_t> smB = R3Scenes::To16(TestBinomial3x3(sc.lumB, sc.lw, sc.lh));
+			LumaPairView v;
+			v.from.data16 = smA.data(); v.from.width = sc.lw; v.from.height = sc.lh; v.from.stride = sc.lw;
+			v.to.data16 = smB.data(); v.to.width = sc.lw; v.to.height = sc.lh; v.to.stride = sc.lw;
+			v.sourcePxPerPixel = sc.s;
+			v.codeScale = 255.0 / 65535.0;
+			PhotometricRefiner refiner;
+			const RefineResult sm = refiner.Refine(sc.model, v, sc.hookPicture, sc.mask);
+			Logger::WriteMessage(DescribeRefine("test-pre-smoothed inputs", sm, sc.ErrorPx(sm.model)).c_str());
+		}
+
+		TEST_METHOD(GrainyN1PairRefinesWithinN1BarOnDirectRefiner)
+		{
+			// Bar: 0.12 px (hypot of the refined translation vs truth), the N1 test's own bar for "R3 recovers the true pixel
+			// luma motion despite heavy film grain". A fall-back returns the input model, 0.636 px off: it cannot pass.
+			GrainyN1Scene sc;
+			Require(sc.hookCalls == 1, "premise: the N1 fit reaches the R3 stage once, hookCalls=" + std::to_string(sc.hookCalls));
+			Require(sc.ErrorPx(sc.model) > 0.5, "premise: the R3 input is the biased vector model, errPx=" + std::to_string(sc.ErrorPx(sc.model)));
+			Require(sc.mask.label != nullptr && sc.CameraBlocks() > 0,
+				"premise: the R3 input carries the fit's inlier mask, cameraBlocks=" + std::to_string(sc.CameraBlocks()));
+
+			PhotometricRefiner refiner;
+			const RefineResult r = refiner.Refine(sc.model, R3Scenes::View8(sc.lumA, sc.lumB, sc.lw, sc.lh, sc.s), sc.hookPicture, sc.mask);
+			TemporaryDiagnostic(sc, r);
+			const std::string line = DescribeRefine("grainy N1 direct refine", r, sc.ErrorPx(r.model));
+			Require(r.status == RefineStatus::Refined, "grainy N1 pair must refine (c9a7edae8: FellBackNoImprovement). " + line);
+			Require(r.residualAfter < r.residualBefore, "the refined model lowers the Huber cost. " + line);
+			Require(sc.ErrorPx(r.model) < 0.12, "refined translation within the N1 bar 0.12 px of truth. " + line);
+		}
+
+		TEST_METHOD(GrainyN1PairInvertedBStillRefusedOnDirectRefiner)
+		{
+			// Negative control (a): B contrast-inverted (255 - B) breaks brightness constancy; a pre-filter does not change the
+			// sign of the structure, so the refiner must still refuse and return the input model unchanged.
+			GrainyN1Scene sc;
+			Require(sc.hookCalls == 1 && sc.mask.label != nullptr, "premise: R3 inputs captured");
+			std::vector<uint8_t> inverted(sc.lumB.size());
+			for (size_t k = 0; k < sc.lumB.size(); ++k)
+				inverted[k] = static_cast<uint8_t>(255u - sc.lumB[k]);
+			PhotometricRefiner refiner;
+			const RefineResult r = refiner.Refine(sc.model, R3Scenes::View8(sc.lumA, inverted, sc.lw, sc.lh, sc.s), sc.hookPicture, sc.mask);
+			const std::string line = DescribeRefine("inverted B", r, sc.ErrorPx(r.model));
+			Require(RefineFellBack(r.status), "contrast-inverted B must fall back. " + line);
+			Require(std::memcmp(r.model.h, sc.model.h, sizeof(r.model.h)) == 0, "a fall-back returns the input model bit-for-bit. " + line);
+		}
+
+		TEST_METHOD(CleanFourKPanKeepsBiasedFourKPanBarOnDirectRefiner)
+		{
+			// Negative control (b): the grain-free 4K quarter-form pan of BiasedFourKPanRefinesToTrueLumaPanAcrossFitAndProducer
+			// (CameraPhotometricWiringTests.cpp: waves seed 21 amplitude 90, offset 0, +-1 code noise seeds 1 / 2, s = 4,
+			// truth (10, 0), vector model biased by +0.6 px) keeps that test's bar: Refined and within 0.05 px on each axis.
+			const int frameW = 3840, frameH = 2160;
+			const double s = 4.0, trueTx = 10.0, trueTy = 0.0, bias = 0.6;
+			const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+			const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(21, s, 90.0);
+			const std::vector<R3Scenes::Layer> layerA(1, R3Scenes::Shifted(waves, 0, 0));
+			const std::vector<R3Scenes::Layer> layerB(1, R3Scenes::Shifted(waves, trueTx, trueTy));
+			const std::vector<uint8_t> a = R3Scenes::To8(R3Scenes::RenderD(w, h, s, layerA, 1.0, 0.0, 1, 1.0));
+			const std::vector<uint8_t> b = R3Scenes::To8(R3Scenes::RenderD(w, h, s, layerB, 1.0, 0.0, 2, 1.0));
+			PhotometricRefiner refiner;
+			const RefineResult r = refiner.Refine(R3Scenes::Translation(trueTx + bias, trueTy), R3Scenes::View8(a, b, w, h, s),
+				R3Scenes::Pic(frameW, frameH), InlierMask());
+			const double err = std::hypot(r.model.h[2] - trueTx, r.model.h[5] - trueTy);
+			const std::string line = DescribeRefine("clean 4K pan", r, err);
+			Require(r.status == RefineStatus::Refined, "clean 4K pan must refine. " + line);
+			Require(std::fabs(r.model.h[2] - trueTx) < 0.05 && std::fabs(r.model.h[5] - trueTy) < 0.05,
+				"clean 4K pan within the BiasedFourKPan bar 0.05 px per axis. " + line);
+		}
+	};
 }
