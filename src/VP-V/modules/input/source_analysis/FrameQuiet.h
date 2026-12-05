@@ -3,6 +3,7 @@
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
@@ -42,26 +43,25 @@ namespace FrameQuiet
 	// A result that still arrives after its release point is counted as a missed wait (Reproducible()
 	// turns false, Describe says so): the lead is a margin, and a miss is visible.
 	//
-	// SR-7: the lead is a TIME margin for the copy, the fence and the analysis, so it is derived from the measured period:
-	// lead = round(kLeadSeconds / period), kLeadSeconds = kDesignLeadFrames at kDesignRateHz. The design rate is the 60 Hz
-	// reference of the frame-bound design (README "Frame-bound mode": D = 8 is 0.13 s at 60 Hz; the 60 Hz reference of
-	// MASTER-SETTINGS and core-pathways), so 8 frames at 60 Hz = 0.1333 s: 24 Hz gives 3, 60 Hz 8, 120 Hz 16. No other rate
-	// is named in the comments or the register (refs/121 says only "D = 8 frames"); a 24 Hz design (8 / 23.976 s) would ask
-	// 20 frames at 60 Hz and 40 at 120 Hz, beyond the held ring (Monitor::kHeldCap = 16). Clamped to 1 .. kHeldCap.
+	// SR-7: the lead is a pipeline margin in frames (copy, fence, collect) plus a ms-scale analysis, so it never drops below
+	// the design 8 frames and grows with the rate so the margin in time stays at least kLeadSeconds:
+	// lead = clamp(max(8, ceil(kLeadSeconds * rateHz)), 1, Monitor::kHeldCap), kLeadSeconds = 8 frames at the 60 Hz reference
+	// (README "Frame-bound mode": D = 8 is 0.13 s at 60 Hz) = 0.1333 s. 24 Hz and 60 Hz give 8, 120 Hz gives 16 (the held ring).
+	// An unmeasured rate (<= 0 or not finite) keeps 8 and is reported through GeneralRate (site "frame quiet lead").
 	constexpr uint32_t kDesignLeadFrames = 8;
 	constexpr double kDesignRateHz = 60.0;
 	constexpr double kLeadSeconds = static_cast<double>(kDesignLeadFrames) / kDesignRateHz;
 
-	// The lead for a measured source period (seconds); an unmeasured period (<= 0, not finite) keeps the design lead.
-	inline uint32_t LeadFrames(double periodSeconds)
+	inline uint32_t LeadFrames(double rateHz)
 	{
-		if (!(periodSeconds > 0.0) || !std::isfinite(periodSeconds)) return kDesignLeadFrames;
-		const double frames = std::floor(kLeadSeconds / periodSeconds + 0.5);
+		static GeneralRate::FallbackNotice notice;
+		const bool measured = GeneralRate::NoteFallback(notice, rateHz > 0.0 && std::isfinite(rateHz), "frame quiet lead", kDesignRateHz);
+		if (!measured) return kDesignLeadFrames;
+		const double frames = std::ceil(kLeadSeconds * rateHz - 1e-9);
 		const double cap = static_cast<double>(SourceResolutionMonitor::Monitor::kHeldCap);
-		return static_cast<uint32_t>((std::min)(cap, (std::max)(1.0, frames)));
+		return static_cast<uint32_t>((std::min)(cap, (std::max)(1.0, (std::max)(static_cast<double>(kDesignLeadFrames), frames))));
 	}
 	inline uint32_t LeadFrames() { return kDesignLeadFrames; }   // the design lead (rate not measured)
-	inline uint32_t LeadFramesForRate(double rateHz) { return rateHz > 0.0 ? LeadFrames(1.0 / rateHz) : kDesignLeadFrames; }
 
 	// Source seconds for the monitor's frame-bound mode: the frames elapsed times the source period (the
 	// measured rate), never the wall clock. A rate that is unknown (0) holds the time still, a sequence
@@ -157,13 +157,13 @@ namespace FrameQuiet
 		{
 			if (!frameBound)
 			{
-				monitor.SetFrameBound(false, LeadFramesForRate(sourceRateHz));   // idempotent
+				monitor.SetFrameBound(false, LeadFrames(sourceRateHz));   // idempotent
 				time.Reset();
 				boundNow = false;
 				monitor.Frame(armedGpu, dispatch, image, sequence, wallSeconds);
 				return;
 			}
-			monitor.SetFrameBound(true, LeadFramesForRate(sourceRateHz));   // idempotent
+			monitor.SetFrameBound(true, LeadFrames(sourceRateHz));   // idempotent
 			boundNow = true;
 			time.Advance(sequence, sourceRateHz);
 			frame = image;
