@@ -16,6 +16,7 @@
 //           serves nothing, the same frame runs the local split (the counter is live).
 //   R-E3-f  compute-once: two readers of the same crop key -> one owner compute; a different crop rect -> a second.
 // RED at c9a7edae8 by construction (ActiveRect, Frame::active, CheckFit's rect, VariantFor's rect, LocalSplitRuns).
+// P-REPAIR B2 (prepair-b2-spec.md s4): a crop Frame's block grid is ceil(rw/B) x ceil(rh/B) (was ceil(w/B) x ceil(h/B)).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/PRepairTextureFixtures.h>
@@ -243,6 +244,9 @@ namespace VideoProcessorTest
 			full.version = GrainSplit::kUnitVersion;
 			G::Frame cropped = full;
 			cropped.active = LetterboxRect();
+			// P-REPAIR B2 (rect-anchored lattice): a crop Frame's block grid is the rect grid, ceil(rw/B) x ceil(rh/B).
+			cropped.bw = (kCw + full.B - 1) / full.B;
+			cropped.bh = (kCh - 2 * kBar + full.B - 1) / full.B;
 			const G::ActiveRect fullRect{};
 			const G::ActiveRect explicitFull{ 0, 0, kCw, kCh };
 			auto fit = [&](const G::Frame& f, const G::ActiveRect& expected) {
@@ -319,6 +323,17 @@ namespace VideoProcessorTest
 			Assert::IsTrue(crop != plain, L"the crop key is a different spot");
 			Assert::IsTrue(SameRect(crop->active, LetterboxRect()), L"its Frame rect equals the key rect");
 			Assert::IsTrue(SameProduct(rig.gpu, *crop, croppedRef.Out()), L"crop key: the split clamped to the key rect");
+			// P-REPAIR B2: the crop Frame's blocks are the rect grid anchored at the rect origin; the split stays plane-sized.
+			{
+				const G::ActiveRect r = LetterboxRect();
+				Assert::AreEqual(kCw, crop->w, L"crop split: plane width");
+				Assert::AreEqual(kCh, crop->h, L"crop split: plane height");
+				Assert::AreEqual((r.x1 - r.x0 + crop->B - 1) / crop->B, crop->bw, L"B2: crop bw = ceil(rw / B)");
+				Assert::AreEqual((r.y1 - r.y0 + crop->B - 1) / crop->B, crop->bh, L"B2: crop bh = ceil(rh / B)");
+				Assert::AreEqual((kCw + plain->B - 1) / plain->B, plain->bw, L"uncropped bw = ceil(w / B)");
+				Assert::AreEqual((kCh + plain->B - 1) / plain->B, plain->bh, L"uncropped bh = ceil(h / B)");
+				Assert::IsTrue(crop->bh < plain->bh, L"control: the letterbox rect grid is shorter than the plane grid");
+			}
 			Assert::AreEqual(uint64_t(2), rig.owner.Computes(), L"one compute for the crop variant");
 
 			// R-E3-f: a second reader of the same crop key reuses it; another rect is another compute.
