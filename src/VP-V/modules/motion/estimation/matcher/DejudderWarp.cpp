@@ -4094,6 +4094,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			camFlow[i].Release();
 		camW = camH = 0;
 		camSeedFed = false;
+		camSeedError.clear();
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
 	}
@@ -4105,12 +4106,20 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const std::shared_ptr<const MotionAhead::Flow> cam = std::move(externalCameraFlow);
 		externalCameraFlow.reset();
 		camSeedError.clear();
-		if (!cam || !FlowFitsPair(cam.get()))
+		if (!cam)
 			return false;
+		if (!FlowFitsPair(cam.get()))
+		{
+			camSeedError = "camera flow size does not match the pair";
+			return false;
+		}
 		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
 		pl_fmt vec4f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16, caps);
 		if (!vec4f)
+		{
+			camSeedError = "no storable 16-bit float4 texture format available for the camera seed";
 			return false;
+		}
 		for (int i = 0; i < 2; ++i)
 			if (!camSearch[i] || camSearch[i]->params.w != blocksX || camSearch[i]->params.h != blocksY)
 			{
@@ -4122,7 +4131,10 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				params.storable = true;
 				params.host_readable = settings.hostReadable && (vec4f->caps & PL_FMT_CAP_HOST_READABLE);
 				if (!pl_tex_recreate(gpu, &camSearch[i], &params))
+				{
+					camSeedError = "cannot create the camera seed search texture";
 					return false;
+				}
 			}
 		const OfTargets camera{ camFlow, camFlowTex, &camW, &camH, &camWeight, &camWeights, &camFbWeights, &camWeighted, false };
 		if (!OpticalFlowBlocks(*cam, camSearch[0], camSearch[1], camera))

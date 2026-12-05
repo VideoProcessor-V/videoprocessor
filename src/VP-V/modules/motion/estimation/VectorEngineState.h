@@ -45,6 +45,18 @@ namespace VpMotion
 {
 	struct VectorEngineState
 	{
+		VectorEngineState()
+		{
+			// RA1-M3: stamp 4..6-arg P2Slot::Publish calls (unit fixtures without a compute-start epoch) with the engine's current epoch.
+			p2Slot->SetEpochSource([this]() { return motionValidity.Epoch(); });
+		}
+		~VectorEngineState()
+		{
+			p2Slot->SetEpochSource(P2Slot::EpochSource());
+		}
+		VectorEngineState(const VectorEngineState&) = delete;
+		VectorEngineState& operator=(const VectorEngineState&) = delete;
+
 		// ---- item b: vector engine on demand (VP-V/modules/motion/estimation/VectorDemand.h) ---------------------
 		// The decision uses the previous frame's state (one frame of latency); with vector_demand off it is the
 		// default-constructed Decision. Render thread.

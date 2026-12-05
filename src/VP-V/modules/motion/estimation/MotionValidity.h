@@ -512,15 +512,22 @@ namespace MotionValidity
 		{
 			return (pairGeneration != 0 ? pairGeneration : kInitialEpoch) == StreamGeneration();
 		}
-		// MOA-4: a stored pair computed in `computeEpoch` (the epoch at compute start; 0 = not recorded) is still servable when no cause
-		// other than a Gap moved the epoch since (a Gap moves it for frames the pair does not span: ahead pairs for the frames after a
-		// gap stay valid, see StreamGeneration). SettingsChange / MotionSourceChange / SmoothMotionMix / RebaseChange refuse it, and so
-		// do CadenceRepeat / DriftDrop / Resync (every non-Gap cause). Deliberately NOT strict Epoch() equality: that would drop the
-		// look-ahead pairs after every gap (decided at the LS-MO-VEC review).
+		// MOA-4 / RA1-M3: a stored pair computed in `computeEpoch` (the epoch at compute start; 0 = unstamped -> fail-closed,
+		// counted visibly in EpochUnstamped()) is still servable when no cause other than a Gap moved the epoch since (a Gap moves it
+		// for frames the pair does not span: ahead pairs for the frames after a gap stay valid, see StreamGeneration).
+		// SettingsChange / MotionSourceChange / SmoothMotionMix / RebaseChange refuse it, and so do CadenceRepeat / DriftDrop / Resync
+		// (every non-Gap cause). Deliberately NOT strict Epoch() equality: that would drop the look-ahead pairs after every gap.
 		bool PairEpochCurrent(uint64_t computeEpoch) const noexcept
 		{
-			return computeEpoch == 0 || lastNonGapEpoch.load(std::memory_order_acquire) <= computeEpoch;
+			if (computeEpoch == 0)
+			{
+				epochUnstamped_.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			return lastNonGapEpoch.load(std::memory_order_acquire) <= computeEpoch;
 		}
+		// RA1-M3: pairs refused because computeEpoch == 0 (unstamped; fail-closed, never silently served).
+		uint64_t EpochUnstamped() const noexcept { return epochUnstamped_.load(std::memory_order_relaxed); }
 		bool Current(uint64_t madeInEpoch) const noexcept { return madeInEpoch != 0 && madeInEpoch == Epoch(); }
 
 		uint64_t Count(Cause cause) const noexcept
@@ -715,6 +722,7 @@ namespace MotionValidity
 		std::atomic<int> lastRequest{ static_cast<int>(Cause::Resync) };   // the most recent request's cause
 		std::atomic<uint64_t> unbindMoves{ 0 };
 		mutable std::atomic<uint64_t> confirmedCutRefusals{ 0 };   // U7-accuracy: pairs refused at a confirmed cut
+		mutable std::atomic<uint64_t> epochUnstamped_{ 0 };        // RA1-M3: pairs refused fail-closed because computeEpoch == 0
 		std::atomic<const void*> host_{ nullptr };                 // K#9: renderer key for ConfirmedCutHostReader()
 
 		mutable std::mutex keptMutex;

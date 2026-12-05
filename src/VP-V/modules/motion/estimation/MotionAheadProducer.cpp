@@ -1080,6 +1080,7 @@ namespace MotionAhead
 				stagingSets[k].camCostRead[i].Release();
 			}
 			stagingSets[k].eventQuery.Release();
+			stagingSets[k].camEventQuery.Release();
 		}
 		for (int i = 0; i < kLumaRingSlots; ++i)
 			lumaTex[i].Release();
@@ -1410,6 +1411,7 @@ namespace MotionAhead
 				stagingSets[k].camCostRead[i].Release();
 			}
 			stagingSets[k].eventQuery.Release();
+			stagingSets[k].camEventQuery.Release();
 			ReleaseStagingSetMeta(k);
 		}
 		for (int i = 0; i < kLumaRingSlots; ++i)
@@ -1455,7 +1457,8 @@ namespace MotionAhead
 				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), true, stagingSets[k].flowRead[i]) ||
 					!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), true, stagingSets[k].costRead[i]))
 					return fail("cannot create its textures");
-			if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)))
+			if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)) ||
+				FAILED(device->CreateQuery(&qd, &stagingSets[k].camEventQuery)))
 				return fail("cannot create its event query");
 		}
 		// CFA-4: with external hints only once a long pair asked for them (longPairHintsWanted); a driver that refuses them keeps the plain
@@ -1705,6 +1708,9 @@ namespace MotionAhead
 		s.isRequest = s.publishToSlot = s.forceOffChain = false;
 		s.hinted = false;
 		s.cameraRan = s.cameraHinted = false;
+		s.sharedReady = false;
+		s.sharedEngineMs = 0.0;
+		s.sharedSubmitTime = std::chrono::steady_clock::time_point{};
 		s.cameraSubmitTime = std::chrono::steady_clock::time_point{};
 		s.hasComputeStamp = false;
 		s.computeStamp = VpIndicator::Stamp{};
@@ -1750,6 +1756,7 @@ namespace MotionAhead
 		}
 		// Slice 16 P2 (105 s3.6): steady path never drains inside NvOpticalFlow::Engine::Run (nullptr timing);
 		// wall time is measured non-blockingly from submit -> stagingSets[setIdx].eventQuery signalling S_OK.
+		const auto sharedStart = std::chrono::steady_clock::now();
 		if (!engine->Run(a, b, flowTex[0], flowTex[1], costTex[0], costTex[1], nullptr, continuous))
 		{
 			std::lock_guard<std::mutex> lock(mutex);
@@ -1763,11 +1770,18 @@ namespace MotionAhead
 			context->CopyResource(s.flowRead[i], flowTex[i]);
 			context->CopyResource(s.costRead[i], costTex[i]);
 		}
+		// RA1-M2: close the shared event query right after the shared readback copies so shared engineMs / serviceMs
+		// never include the camera NVOF run.
+		context->End(s.eventQuery);
+		s.sharedSubmitTime = sharedStart;
+		s.sharedReady = false;
+		s.sharedEngineMs = 0.0;
 		// P-NVOF-SPLIT: the camera fit's own session runs the SAME two textures after the shared run (serial on this thread; the shared
 		// run, its deadlines and its late accounting are already settled). A camera failure is the camera's: shown (Failed), the
 		// shared pair above is unaffected and still published.
 		if (cameraEngine && cameraEngine->IsOpen() && CameraSession() != CameraSessionState::Failed)
 		{
+			context->Flush();   // submit the shared query ahead of the camera NVOF run so it can signal independently
 			const auto cameraStart = std::chrono::steady_clock::now();
 			if (cameraEngine->Run(a, b, camFlowTex[0], camFlowTex[1], camCostTex[0], camCostTex[1], nullptr, cameraContinuous))
 			{
@@ -1776,6 +1790,8 @@ namespace MotionAhead
 					context->CopyResource(s.camFlowRead[i], camFlowTex[i]);
 					context->CopyResource(s.camCostRead[i], camCostTex[i]);
 				}
+				if (s.camEventQuery)
+					context->End(s.camEventQuery);
 				cameraRan = true;
 				s.cameraSubmitTime = cameraStart;
 				s.cameraRan = true;
@@ -1784,7 +1800,6 @@ namespace MotionAhead
 			else
 				FailCameraSession("the camera session's pair failed: " + cameraEngine->LastError());
 		}
-		context->End(s.eventQuery);
 		context->Flush();
 		outSetIndex = setIdx;
 		(void)halfW;
@@ -1839,6 +1854,8 @@ namespace MotionAhead
 		};
 		if (!readStream(*flow, s.flowRead, s.costRead))
 			return false;
+		// RA1-M2: capture shared mapMs before mapping the camera stream so shared serviceMs excludes camera readback.
+		const double mapMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mapStart).count();
 		// P-NVOF-SPLIT: the camera stream's readback rides the same pair. Its failure is the camera's (shown), never the shared pair's.
 		std::shared_ptr<Flow> cameraFlow;
 		if (s.cameraRan)
@@ -1854,7 +1871,6 @@ namespace MotionAhead
 				FailCameraSession("the camera session's readback failed");
 			}
 		}
-		const double mapMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mapStart).count();
 
 		if (PassTimers::Sampler().Take(s.toSeq) && engineMs > 0.0)
 			PassTimers::Inbox::Motion().Post(PassTimers::Kind::GpuGroup, "motion: NVOF producer engine (wall)", engineMs);
@@ -1923,21 +1939,41 @@ namespace MotionAhead
 			if (oldest == Pipeline::StagingRing<kStagingSets>::kNoSlot)
 				return true;
 			StagingSet& s = stagingSets[oldest];
-			const HRESULT hr = s.eventQuery ? context->GetData(s.eventQuery, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) : S_OK;
-			if (hr == S_FALSE)
-				return true;
-			if (FAILED(hr))
+			if (!s.sharedReady)
 			{
-				FailStagingSetRequest(oldest, OnDemand::Status::Failed);
-				ReleaseStagingSetMeta(oldest);
-				stagingRing.Release(oldest);
-				std::lock_guard<std::mutex> lock(mutex);
-				error = "staging event query failed";
-				return false;
+				const HRESULT hr = s.eventQuery ? context->GetData(s.eventQuery, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) : S_OK;
+				if (hr == S_FALSE)
+					return true;
+				if (FAILED(hr))
+				{
+					FailStagingSetRequest(oldest, OnDemand::Status::Failed);
+					ReleaseStagingSetMeta(oldest);
+					stagingRing.Release(oldest);
+					std::lock_guard<std::mutex> lock(mutex);
+					error = "staging event query failed";
+					return false;
+				}
+				const auto now = std::chrono::steady_clock::now();
+				const auto& slotMeta = stagingRing.At(oldest);
+				const auto start = s.sharedSubmitTime.time_since_epoch().count() != 0 ? s.sharedSubmitTime : slotMeta.submittedAt;
+				s.sharedEngineMs = (std::max)(0.0, std::chrono::duration<double, std::milli>(now - start).count());
+				s.sharedReady = true;
 			}
-			const auto now = std::chrono::steady_clock::now();
+			// RA1-M2: wait for the camera completion query before mapping or releasing camFlowRead/camCostRead, while
+			// preserving the already-frozen sharedEngineMs. A camera query failure affects only the camera stream.
+			if (s.cameraRan && s.camEventQuery)
+			{
+				const HRESULT camHr = context->GetData(s.camEventQuery, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				if (camHr == S_FALSE)
+					return true;
+				if (FAILED(camHr))
+				{
+					s.cameraRan = false;
+					FailCameraSession("the camera session's completion query failed");
+				}
+			}
 			const auto& slotMeta = stagingRing.At(oldest);
-			const double engineMs = (std::max)(0.0, std::chrono::duration<double, std::milli>(now - slotMeta.submittedAt).count());
+			const double engineMs = s.sharedEngineMs;
 			const bool discarded = slotMeta.discarded;
 			stagingRing.MarkReady(oldest);
 			bool ok = true;

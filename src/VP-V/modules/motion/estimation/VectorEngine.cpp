@@ -129,10 +129,12 @@ namespace VpMotion
 				+ std::to_string(motionValidity.StreamGeneration()) + ")";
 			return false;
 		}
-		// MOA-4: a setting / source / mix / re-base move since the pair's compute start refuses it too.
+		// MOA-4 / RA1-M3: a setting / source / mix / re-base move since the pair's compute start (or an unstamped pair) refuses it too.
 		if (!motionValidity.PairEpochCurrent(computeEpoch))
 		{
-			why = "p2 cpu form: pair for frame " + std::to_string(to) + " computed before a motion setting / source change";
+			why = computeEpoch == 0
+				? "p2 cpu form: pair for frame " + std::to_string(to) + " has no compute epoch (unstamped)"
+				: "p2 cpu form: pair for frame " + std::to_string(to) + " computed before a motion setting / source change";
 			return false;
 		}
 		// GF-P4 S7 (b): the vector-validity rule for a P2 CPU reader (camera / C8-10). An adjacent pair is asked the one stamp form
@@ -1021,8 +1023,12 @@ namespace VpMotion
 	VectorEngine::~VectorEngine()
 	{
 		if (auto prod = LoopProducer())
+		{
+			prod->SetComputeEpochSource(nullptr);
 			prod->SetComputeStampSource(nullptr);
+		}
 		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
+		p2Slot->SetEpochSource(VpMotion::P2Slot::EpochSource());   // RA1-M3: clear default epoch source before motionValidity goes
 		ReleaseAheadRingVram();   // Z3 (N#5): withdraw any declared ahead field ring VRAM on teardown
 		ClearP1AheadDemand();
 		if (laneAhead_)   // CFA-3B: the slot job leaves the host's SpareHost and its lane raise goes before the adapter does
@@ -1637,14 +1643,32 @@ namespace VpMotion
 		out = FlowView();
 		std::lock_guard<std::mutex> lock(flowMutex_);
 		++flowReads_.requests;
-		auto absent = [this](unsigned long long& counter) {
+		auto absent = [this, camera](unsigned long long& counter) {
 			++counter;
-			// Not fed (no board): today's single lease, nothing valid holds nothing. Fed: the window keeps the other pairs' leases (an
-			// absent read of one pair never drops a pair still inside the window; an epoch move does, below).
+			// Not fed (no board): single lease per stream (RA1-M1). Global invalidations (noProducer / invalidated) clear all leases;
+			// stream-local misses (noPair / unscaled) evict only leases of the same stream so a missing camera pair never evicts shared.
 			const VpSkeleton::QueueWindowBoard* const absentBoard = queueBoard_.load(std::memory_order_acquire);
 			if (absentBoard == nullptr)
 			{
-				leaseCounters_.droppedSingle += flowLeases_.size(), flowLeases_.clear();
+				const bool dropAll = (&counter == &flowReads_.noProducer || &counter == &flowReads_.invalidated);
+				if (dropAll)
+				{
+					leaseCounters_.droppedSingle += flowLeases_.size();
+					flowLeases_.clear();
+				}
+				else
+				{
+					for (auto it = flowLeases_.begin(); it != flowLeases_.end();)
+					{
+						if (std::get<4>(it->first) == camera)
+						{
+							++leaseCounters_.droppedSingle;
+							it = flowLeases_.erase(it);
+						}
+						else
+							++it;
+					}
+				}
 				return false;
 			}
 			// GF-P4 S8: fed, an absent read still drops EVERY lease when the producer has stopped or a validity / board epoch moved
@@ -1738,7 +1762,8 @@ namespace VpMotion
 		else
 			for (auto it = flowLeases_.begin(); it != flowLeases_.end();)
 			{
-				if (it->first != key)   // no board: the single lease (today's behaviour; not displayed yet, 102b QKP-E-HOST-WIRING)
+				// RA1-M1: single lease per stream (shared vs camera), so CameraFlowOf never evicts the shared FlowOf lease.
+				if (std::get<4>(it->first) == camera && it->first != key)
 				{
 					++leaseCounters_.droppedSingle;
 					it = flowLeases_.erase(it);
@@ -2621,7 +2646,7 @@ namespace VpMotion
 		in.key = LaneAhead::SpareKey::Auto;
 		LaneAhead::ParseKey(key.c_str(), in.key);
 		in.lowLatency = motionLowLatency;
-		in.matcherActive = LaneAhead::MatcherRunsForSlot(laneDejudderPresent_, laneDejudderAcquiring_, vectorDemand.estimate, motionLowLatency,
+		in.matcherActive = LaneAhead::MatcherRunsForSlot(laneDejudderPresent_, laneDejudderAcquiring_, motionLowLatency,
 			queueAheadCapacity.load(std::memory_order_acquire), originalPathway);
 		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
 		in.producerRunning = producer && producer->Running();

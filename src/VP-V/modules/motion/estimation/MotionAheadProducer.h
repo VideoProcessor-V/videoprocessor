@@ -491,8 +491,12 @@ namespace MotionAhead
 			// P-NVOF-SPLIT: the camera session's readback copies (system RAM, made with the camera session)
 			CComPtr<ID3D11Texture2D> camFlowRead[2], camCostRead[2];
 			bool cameraRan = false, cameraHinted = false;               // the camera session ran this pair (and hinted)
+			bool sharedReady = false;                                   // RA1-M2: shared eventQuery signalled while camEventQuery still runs
+			double sharedEngineMs = 0.0;                                // RA1-M2: shared-only GPU wall ms captured on eventQuery completion
+			std::chrono::steady_clock::time_point sharedSubmitTime{};   // RA1-M2: right before the shared NVOF run was submitted
 			std::chrono::steady_clock::time_point cameraSubmitTime{};   // just before the camera run was submitted (Stats::cameraPairMsSum)
 			CComPtr<ID3D11Query> eventQuery;
+			CComPtr<ID3D11Query> camEventQuery;                         // RA1-M2: separate completion query for the camera NVOF run
 			int halfW = 0, halfH = 0;
 			int lumaSlotA = EngineLumaRing::kNoSlot;
 			int lumaSlotB = EngineLumaRing::kNoSlot;

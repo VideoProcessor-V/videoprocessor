@@ -62,6 +62,9 @@ namespace VpMotion
 		// Y1b: what one successful publish tells the (single) observer. epoch / globalUsable are filled by the engine's wrapper of the observer
 		// (the slot knows neither); the slot fills from / to / generation.
 		using Observer = std::function<void(const P2Published&, const MotionAhead::FlowPtr&)>;
+		// RA1-M3: optional fallback epoch source for callers that omit computeEpoch (4..6-argument Publish overload);
+		// callers that pass computeEpoch explicitly (7-argument Publish, e.g. MotionAhead::Producer) always store their exact value.
+		using EpochSource = std::function<uint64_t()>;
 
 		explicit P2Slot(size_t capacity = 16) : store_(capacity) {}
 		P2Slot(const P2Slot&) = delete;
@@ -70,10 +73,20 @@ namespace VpMotion
 		// ---- publisher side (the producer's worker) ----
 		uint64_t Generation() const { return store_.Generation(); }
 		void SetGeneration(uint64_t value) { store_.SetGeneration(value); }
+		void SetEpochSource(EpochSource source) {
+			std::lock_guard<std::mutex> c(epochSourceMutex_);
+			epochSource_ = std::move(source);
+		}
+		// 4..6-argument Publish (omits computeEpoch): stamps with the engine's current epoch when wired via SetEpochSource.
+		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow, bool hasComputeStamp = false,
+			const VpIndicator::Stamp& computeStamp = VpIndicator::Stamp()) {
+			return Publish(from, to, computedGeneration, std::move(flow), hasComputeStamp, computeStamp, DefaultEpoch());
+		}
 		// False when the generation moved on while the pair was computed (a discontinuity): nothing is stored.
 		// On success the observer (if any) runs AFTER store_.Put, OUTSIDE the store's mutex, under observerMutex_.
-		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow, bool hasComputeStamp = false,
-			const VpIndicator::Stamp& computeStamp = VpIndicator::Stamp(), uint64_t computeEpoch = 0) {
+		// 7-argument Publish: stores the caller's explicit computeEpoch verbatim (0 stays 0 so unstamped pairs fail closed).
+		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow, bool hasComputeStamp,
+			const VpIndicator::Stamp& computeStamp, uint64_t computeEpoch) {
 			MotionAhead::FlowPtr k = flow;
 			if (!store_.Put(from, to, computedGeneration, std::move(flow), Store::Source::Engine, computeEpoch))
 				return false;
@@ -151,9 +164,15 @@ namespace VpMotion
 		Stats GetStats() const { return store_.GetStats(); }
 
 	private:
+		uint64_t DefaultEpoch() {
+			std::lock_guard<std::mutex> c(epochSourceMutex_);
+			return epochSource_ ? epochSource_() : 0;
+		}
 		Store store_;
 		std::mutex observerMutex_;
 		Observer observer_;
+		std::mutex epochSourceMutex_;
+		EpochSource epochSource_;
 	};
 
 	// SK-MV: when "no pair ahead" becomes a visible fallback. Not a bare frame count: a run must outlast the look-ahead depth at the
