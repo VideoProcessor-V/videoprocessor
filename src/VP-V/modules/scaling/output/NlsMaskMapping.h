@@ -106,9 +106,9 @@ namespace NlsMaskMapping
 				return m;
 			m.xProtect = m.yProtect = protect;
 		}
-		m.xProtect = std::max(0.0, std::min(0.45, m.xProtect));
-		m.yProtect = std::max(0.0, std::min(0.45, m.yProtect));
-		CenterScales(p, std::max(1.0, std::min(1.5, stretchRatio)), verticalWarp, m.xScale, m.yScale,
+		m.xProtect = (std::max)(0.0, (std::min)(0.45, m.xProtect));
+		m.yProtect = (std::max)(0.0, (std::min)(0.45, m.yProtect));
+		CenterScales(p, (std::max)(1.0, (std::min)(1.5, stretchRatio)), verticalWarp, m.xScale, m.yScale,
 			nullptr, nullptr, nullptr, plus ? 1 : 0);
 		m.valid = true;
 		return m;

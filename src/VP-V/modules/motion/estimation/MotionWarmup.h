@@ -248,6 +248,25 @@ namespace VpMotionWarmup
 		return status.empty() ? FallbackCatalog::Released("motion warm-up") : FallbackCatalog::Engaged("motion warm-up", status);
 	}
 
+	// Spec 5b: visible presentation of one gate step (hold/status/fallback appear only when engagement was requested).
+	struct Presentation
+	{
+		bool hold = false;
+		std::string status;
+		FallbackCatalog::Decision fallback = FallbackDecision(std::string());
+	};
+
+	inline Presentation Present(bool engagementRequested, const Step& step)
+	{
+		Presentation p;
+		if (!engagementRequested)
+			return p;
+		p.hold = !step.allow;
+		p.status = step.status;
+		p.fallback = FallbackDecision(step.status);
+		return p;
+	}
+
 	class Gate
 	{
 	public:

@@ -1,5 +1,8 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 
 #include <VP-V/core/SkeletonAcquire.h>

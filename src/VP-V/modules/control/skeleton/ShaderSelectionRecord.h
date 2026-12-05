@@ -13,7 +13,9 @@
 #include <string>
 #include <vector>
 
-namespace Vpv::RendererHost
+namespace Vpv
+{
+namespace RendererHost
 {
 	struct ShaderSelectionRecord
 	{
@@ -46,4 +48,5 @@ namespace Vpv::RendererHost
 			return false;
 		return mode != appliedMode || generation != appliedGeneration;
 	}
+}
 }

@@ -680,14 +680,20 @@ def _marker_like_paths(root, commits, paths):
     """{(commit, path)} for each listed path that holds a conflict-marker-like line in one of the commits (git grep)."""
     if not paths:
         return set()
-    r = subprocess.run(["git", "-C", root, "-c", "core.quotepath=false", "grep", "-l", "-I", "-E", "-e", MARKER_LIKE_GIT_RX]
-                       + list(commits) + ["--"] + list(paths), capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode not in (0, 1):
-        raise RuntimeError("git grep for conflict markers: %s" % r.stderr.strip()[:200])
+    path_list = list(paths)
+    commit_list = list(commits)
     out = set()
-    for line in r.stdout.splitlines():
-        c, _, p = line.partition(":")
-        out.add((c, p))
+    # Chunk path lists so large merge commits never overflow Windows' 32 KB CreateProcess command-line limit (WinError 206).
+    chunk_size = 100
+    for i in range(0, len(path_list), chunk_size):
+        r = subprocess.run(["git", "-C", root, "-c", "core.quotepath=false", "grep", "-l", "-I", "-E", "-e", MARKER_LIKE_GIT_RX]
+                           + commit_list + ["--"] + path_list[i:i + chunk_size],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode not in (0, 1):
+            raise RuntimeError("git grep for conflict markers: %s" % r.stderr.strip()[:200])
+        for line in r.stdout.splitlines():
+            c, _, p = line.partition(":")
+            out.add((c, p))
     return out
 
 
