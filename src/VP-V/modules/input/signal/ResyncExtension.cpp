@@ -39,7 +39,7 @@ namespace Vpv
 			struct Slot
 			{
 				const void* key = nullptr;
-				std::shared_ptr<HostResync> state;
+				std::weak_ptr<HostResync> state;   // IN-A-10: the table never owns; HostBinding is the sole owner
 			};
 			std::mutex& SlotMutex()
 			{
@@ -57,14 +57,32 @@ namespace Vpv
 					return nullptr;
 				std::lock_guard<std::mutex> lock(SlotMutex());
 				for (const Slot& s : Slots())
-					if (s.key == host && s.state && s.state->host == host)
-						return s.state;
+				{
+					if (s.key != host)
+						continue;
+					// lock() per use: the strong reference lives only as long as the caller's section.
+					std::shared_ptr<HostResync> strong = s.state.lock();
+					if (strong && strong->host == host)
+						return strong;
+				}
 				return nullptr;
 			}
 			std::atomic<unsigned long long>& Overflows()
 			{
 				static std::atomic<unsigned long long> n{ 0 };
 				return n;
+			}
+			// IN-A-10: a HostResync whose teardown wait expired is moved here and never destroyed (a counted, visible
+			// leak), so a reader that still holds a strong copy never sees its object freed under it.
+			std::vector<std::shared_ptr<HostResync>>& LeakedStates()
+			{
+				static std::vector<std::shared_ptr<HostResync>>* leaked = new std::vector<std::shared_ptr<HostResync>>();
+				return *leaked;
+			}
+			std::mutex& LeakedStatesMutex()
+			{
+				static std::mutex m;
+				return m;
 			}
 			std::atomic<uint64_t>& LeakedSnapshots()
 			{
@@ -279,7 +297,7 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(SlotMutex());
 				for (Slot& s : Slots())
 				{
-					if (!s.state && s.key == nullptr)
+					if (s.state.expired() && s.key == nullptr)
 					{
 						s.key = host;
 						s.state = state_;
@@ -301,7 +319,7 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(SlotMutex());
 				for (Slot& s : Slots())
 				{
-					if (s.state.get() == state_.get())
+					if (s.state.lock().get() == state_.get())
 					{
 						s.state.reset();
 						s.key = nullptr;
@@ -316,8 +334,8 @@ namespace Vpv
 			// status call on a capture or status thread (a handful of map lookups and one status string: well under
 			// a frame, so under 50 ms even when descheduled); kDrainBoundMs = 2000 is about 40x that, long enough
 			// that a healthy reader is never cut short, short enough that a LEAKED snapshot cannot hang shutdown.
-			// On expiry the leak is counted, logged and shown as a Fallbacks line; the leaked copy keeps only the
-			// HostResync object alive and is never used by a live reader, so the destructor goes on.
+			// On expiry the leak is counted, logged and shown as a Fallbacks line, and the HostResync is moved into
+			// a never-freed graveyard (below), so the destructor goes on without freeing what the reader holds.
 			constexpr std::chrono::milliseconds kDrainBoundMs(2000);
 			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + kDrainBoundMs;
 			while (state_.use_count() > 1)
@@ -326,8 +344,13 @@ namespace Vpv
 				{
 					LeakedSnapshots().fetch_add(1, std::memory_order_relaxed);
 					DebugLog::Log("Resync: a resync snapshot of a renderer was still held %lld ms after teardown began "
-						"(a leaked reader copy); teardown continues without it",
+						"(a leaked reader copy); its HostResync is leaked on purpose so the reader never sees it freed",
 						static_cast<long long>(kDrainBoundMs.count()));
+					// M1: the HostResync outlives this binding. (Its Shadow/Drive references belong to the host's own
+					// members, which this destructor cannot keep alive; a reader that outlives the bound can still be
+					// affected by those, which is why the leak is counted and shown.)
+					std::lock_guard<std::mutex> leakLock(LeakedStatesMutex());
+					LeakedStates().push_back(std::move(state_));
 					break;
 				}
 				std::this_thread::yield();
@@ -417,7 +440,7 @@ namespace Vpv
 			std::lock_guard<std::mutex> lock(SlotMutex());
 			size_t n = 0;
 			for (const Slot& s : Slots())
-				if (s.state != nullptr)
+				if (!s.state.expired())
 					++n;
 			return n;
 		}

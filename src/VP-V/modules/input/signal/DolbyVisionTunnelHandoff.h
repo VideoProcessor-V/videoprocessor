@@ -85,8 +85,8 @@ public:
 	{
 		m_signal = signal;
 		// IN-A-07: an unmeasured rate is a visible "rate assumed" fallback (the window length is unchanged).
-		static GeneralRate::FallbackNotice fallback;
-		const double rate = GeneralRate::NoteFallback(fallback, signal.frameRate > 0, "DV tunnel hand-off window",
+		// The notice is per probe: one probe's measured rate only clears the assumed line this probe raised itself.
+		const double rate = GeneralRate::NoteFallback(m_rateNotice.notice, signal.frameRate > 0, "DV tunnel hand-off window",
 			24000.0 / 1001.0) ? signal.frameRate : 24000.0 / 1001.0;
 		m_windowPictures = static_cast<uint64_t>((std::max)(1.0, std::ceil(rate * kHandoffSeconds - 1e-9)));
 		m_handedOff = false;
@@ -172,6 +172,15 @@ public:
 	uint64_t Analysed() const { return m_analysed; }
 
 private:
+	// FallbackNotice holds atomics; a copied or assigned probe starts with a fresh notice (it has raised nothing).
+	struct RateNotice
+	{
+		GeneralRate::FallbackNotice notice;
+		RateNotice() = default;
+		RateNotice(const RateNotice&) {}
+		RateNotice& operator=(const RateNotice&) { return *this; }
+	};
+	RateNotice m_rateNotice;
 	void ClearCandidate(const char* reason)
 	{
 		m_hasCandidate = false;
