@@ -565,7 +565,9 @@ namespace SoakCommon
 		size_t taken = 0;
 		for (const std::string& line : log)
 		{
-			if (taken >= maxLines || line.find("Shader compile while playing:") == std::string::npos)
+			if (taken >= maxLines ||
+				(line.find("Shader compile while playing:") == std::string::npos &&
+				 line.find("Shader compile between frames:") == std::string::npos))
 				continue;
 			text += "\n  " + line;
 			++taken;
