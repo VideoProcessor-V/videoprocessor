@@ -3,6 +3,7 @@
 
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
@@ -1522,6 +1523,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			const float restartF = restartAll || sceneRestart ? 1.0f : 0.0f;
 			const float fg = static_cast<float>(std::pow(kGrainFloorCodes8 * eight * cu, 2.0));
 			const float ft = static_cast<float>(std::pow(kTextureFloorCodes8 * eight * cu, 2.0));
+			GeneralRate::NoteFallback(rateNotice, params.sourceHz > 0.0, "texture_restore", kReferenceHz);
 			const float dec = static_cast<float>(Decay(params.sourceHz));
 			const float fadeKeep2 = static_cast<float>(historyKeep2);   // U7 v3: the fade keep^2 on the energies (1 off a fade)
 			const float sigFloor = static_cast<float>(std::pow(CodingNoiseCodes8(params.bitrateQuality) * eight * cu, 2.0));

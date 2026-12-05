@@ -1,6 +1,7 @@
 #pragma once
 
 #include <VP-V/core/ScratchArena.h>
+#include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
@@ -199,6 +200,7 @@ namespace TextureRestore
 		unsigned long long failures = 0, frames = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0, sceneVectorVetoes = 0, p11EnergyHits = 0, p11EnergyFallbacks = 0;
 		unsigned long long localSplitRuns = 0, pulseYields = 0;
+		GeneralRate::FallbackNotice rateNotice;   // TR-12: sourceHz == 0 (kReferenceHz assumed) shows as "rate assumed"
 		bool lastYieldedToPulse = false;
 		double sceneSoftStrengthSum = 0.0;
 		VpDetailRestore::SoftResetWatch softWatch;

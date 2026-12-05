@@ -4,6 +4,7 @@
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -1820,6 +1821,7 @@ for (int q = 0; q < 4; q++) {
 			}
 			const int slot = m.decided ? (m.cur + 1) % kRingSlots : 0;
 			const int nValid = consecutive ? (std::min)(m.behind + 1, kRingSlots - 2) : 0;
+			GeneralRate::NoteFallback(rateNotice, params.sourceHz > 0.0, "detail_pulse", kReferenceHz);
 			const int nUse = (std::min)(nValid, WindowFrames(params.sourceHz));
 			const bool aheadValid = m.aheadSequence != 0 && params.sequence != 0 && m.aheadSequence == params.sequence + 1 &&
 				m.aheadGeometry == c.geometry;

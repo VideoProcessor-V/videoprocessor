@@ -4,6 +4,7 @@
 
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/lib/GeneralRate.h>
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
@@ -265,6 +266,7 @@ namespace DetailPulse
 		unsigned long long failures = 0, frames = 0, aheadUsed = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0, sceneVectorVetoes = 0, bandMemoHits = 0, bandMemoFallbacks = 0, p11EnergyHits = 0, p11EnergyFallbacks = 0;
 		unsigned long long aheadSceneHits = 0, aheadSceneRestarts = 0, aheadSceneFallbacks = 0;
+		GeneralRate::FallbackNotice rateNotice;   // TR-12: sourceHz == 0 (kReferenceHz assumed) shows as "rate assumed"
 		double sceneSoftStrengthSum = 0.0;
 		VpDetailRestore::SoftResetWatch softWatch;
 		bool sceneUnavailable = false;
