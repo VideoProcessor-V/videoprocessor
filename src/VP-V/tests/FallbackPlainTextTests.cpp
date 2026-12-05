@@ -89,7 +89,8 @@ namespace FallbackPlainTextTest
 				"calibration LUT slope", "vector_engine_refined_field", "vector_engine_long_pair",
 				"grain_level_temporal", "Dolby Vision metadata", "Dolby Vision source range",
 				"Dolby Vision scene metadata", "Dolby Vision GPU unpack", "Dolby Vision trims",
-				"DV tone mapping", "VP deband", "4K route", "display repeat"
+				"DV tone mapping", "VP deband", "4K route", "display repeat",
+				"source range override"   // PKG-INA2 B1 (IN-A-03)
 			};
 			for (const char* id : extras)
 			{
