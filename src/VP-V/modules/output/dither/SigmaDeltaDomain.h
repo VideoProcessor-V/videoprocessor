@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 // Delta 5 (D5-1): the code domain the temporal sigma-delta quantises to,
 // from the frame's target representation. The shader works in 8- or 10-bit
@@ -44,9 +43,10 @@ namespace SigmaDeltaDomain
 		double min = 0.0;
 		double max = 255.0;
 		// Nominal black code, same units (shader black_code, GEM-026). A pixel at or above it is never
-		// quantised below it; one below it (BTB) may go down to min. Default = min: no such protection.
-		double black = std::numeric_limits<double>::quiet_NaN();
-		double Black() const { return std::isnan(black) ? min : black; }
+		// quantised below it; one below it (BTB) may go down to min. The default 0.0 equals the default
+		// min; a caller that sets only min is never clamped below min (see Black()).
+		double black = 0.0;
+		double Black() const { return (std::max)(black, min); }
 	};
 
 	inline CodeLimits Limits(int colorBits, bool full)
@@ -84,7 +84,7 @@ namespace SigmaDeltaDomain
 			r = 0.0;
 			d = 0.0;
 		}
-		const double codeMin = x >= limits.Black() ? limits.Black() : limits.min;
+		const double codeMin = x >= limits.black ? limits.Black() : limits.min;
 		const double k = (std::min)((std::max)(std::floor(x + r + d + 0.5), codeMin), limits.max);
 		const double bound = ResidualBound(noiseAmplitude);
 		r = exact ? 0.0 : (std::min)((std::max)(x + r - k, -bound), bound);
