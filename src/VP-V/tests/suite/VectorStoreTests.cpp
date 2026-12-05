@@ -705,8 +705,12 @@ namespace OpticalFlowTrustTest
 
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 
+#include <cmath>
+
 // U3 / C1: MotionAhead::HalfLuma8's 2x2 box now calls VpUnit::HalfLuma (taps, sum and the engine-view finish); the decode
-// path is untouched. The frozen loop below is the private box it replaced, applied to the decoded 10-bit codes.
+// path is untouched. HalfLuma8 delegates to the shared unit (VpLaneProducts::ComputeEngine8Half), so comparing the two is
+// a delegation check; the values themselves are pinned by the studio / full-range endpoints and by an independent BT.709
+// limited-domain reference on non-grey noise (N-17).
 namespace MotionAheadHalfLumaUnitTest
 {
 	TEST_CLASS(MotionAheadHalfLumaUnitIdentityTests)
@@ -715,7 +719,9 @@ namespace MotionAheadHalfLumaUnitTest
 		// F-09 / Seg-02 NEW-01: MotionAhead::HalfLuma8 delegates bit-identically to VpLaneProducts::ComputeEngine8Half
 		// across odd/even sizes for native studio-range R210 ([64..960] -> [16..235]), full-range BGRA_8BIT
 		// (limitedDomain=true [16..235] vs negative control limitedDomain=false [0..255]), and YUV P010.
-		TEST_METHOD(HalfLuma8IsByteIdenticalToTheFrozenBoxOnOddAndEvenSizes)
+		// N-17 (renamed from HalfLuma8IsByteIdenticalToTheFrozenBoxOnOddAndEvenSizes: there is no frozen box any more, and
+		// the delegation compare cannot fail on its own): leg 3 checks the values against BT.709 computed in this test.
+		TEST_METHOD(HalfLuma8MatchesTheSharedUnitAndAnIndependentBt709LimitedReference)
 		{
 			const int sizes[][2] = { { 1, 1 }, { 2, 2 }, { 3, 5 }, { 5, 3 }, { 7, 9 }, { 16, 8 }, { 33, 17 }, { 64, 3 }, { 129, 66 }, { 130, 65 } };
 			unsigned seed = 5;
@@ -799,6 +805,85 @@ namespace MotionAheadHalfLumaUnitTest
 							L"negative control: BGRA limitedDomain=false preserves full-range 0/255 endpoints");
 					}
 				}
+			// 3. N-17: independent BT.709 limited-domain reference on NON-GREY noise. The legs above feed R = G = B, where any
+			//    luma weights that sum to 1 give the same code, and they compare HalfLuma8 with the unit it delegates to.
+			//    Reference, from the standard's coefficients only (Rec. ITU-R BT.709: Kr 0.2126, Kb 0.0722, Kg = 1 - Kr - Kb),
+			//    never from production output or its Q20 tables:
+			//      r210 native code range [64..960] (896 steps; leg 1 pins 960 -> 235), E' = (code - 64) / 896 per channel
+			//      Y10 = 64 + 876 x (Kr E'R + Kg E'G + Kb E'B)          limited-domain 10-bit luma (876 steps)
+			//      engine byte = floor((Y10a + Y10b + Y10c + Y10d) / 16) 2x2 box of 10-bit codes, as an 8-bit mean code / 4
+			//    Bound (derived): production rounds each Y10 to an integer (error <= 0.5) and holds the three weights x 876/896
+			//    in Q20 (<= 1 LSB each over <= 896 codes: 3 x 896 / 2^20 < 0.0026), so its 4-sample sum is within
+			//    d = 4 x (0.5 + 3 x 896 / 2^20) = 2.0103 of the reference sum S, and its byte lies in
+			//    [floor((S - d) / 16), floor((S + d) / 16)] (one code, or two adjacent where S / 16 is near an integer).
+			//    Seeded production mutation that the delegation compare passes and this leg fails: swap yR and yB of
+			//    BT709_R210 in AnalysisLumaRowDecoder.cpp (grey input is unchanged by it; every pixel here moves).
+			{
+				const int W = 8, H = 6;   // even: every engine sample is a full 2x2 box (no edge replication)
+				const double kr = 0.2126, kb = 0.0722, kg = 1.0 - kr - kb;
+				auto rgb = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * H * 4, uint8_t(0));
+				std::vector<double> ePrime(static_cast<size_t>(W) * H * 3, 0.0);   // E'R, E'G, E'B per pixel
+				unsigned noise = 17;
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						uint32_t code[3] = {};
+						for (int c = 0; c < 3; ++c)
+						{
+							noise = noise * 1664525u + 1013904223u;
+							code[c] = 64u + (noise >> 8) % 897u;   // the whole legal r210 range [64..960]
+							ePrime[(static_cast<size_t>(y) * W + x) * 3 + c] = (static_cast<double>(code[c]) - 64.0) / 896.0;
+						}
+						const uint32_t word = (code[0] << 20) | (code[1] << 10) | code[2];
+						uint8_t* px = rgb->data() + (static_cast<size_t>(y) * W + x) * 4;
+						for (int b = 0; b < 4; ++b)   // big-endian r210 word
+							px[b] = uint8_t(word >> (24 - 8 * b));
+					}
+				VpvAnalysisLumaSource a;
+				a.data = rgb->data();
+				a.dataBytes = rgb->size();
+				a.width = W;
+				a.height = H;
+				a.rowBytes = static_cast<size_t>(W) * 4;
+				a.format = AnalysisLumaFormat::NativeRgb;
+				a.encoding = VideoFrameEncoding::R210;
+				a.backingOwner = rgb;
+				a.colorspace = ColorSpace::REC_709;
+				a.limitedDomain = true;
+				std::vector<uint8_t> out;
+				int hw = 0, hh = 0;
+				Assert::IsTrue(MotionAhead::HalfLuma8(a, out, hw, hh), L"HalfLuma8 R210 non-grey");
+				Assert::AreEqual(W / 2, hw);
+				Assert::AreEqual(H / 2, hh);
+				const double d = 4.0 * (0.5 + 3.0 * 896.0 / 1048576.0);
+				// The reference sum S of one engine sample under weights (wr, wg, wb).
+				auto refSum = [&](int i, int j, double wr, double wg, double wb) {
+					double s = 0.0;
+					for (int k = 0; k < 4; ++k)
+					{
+						const size_t p = (static_cast<size_t>(2 * j + (k >> 1)) * W + (2 * i + (k & 1))) * 3;
+						s += 64.0 + 876.0 * (wr * ePrime[p] + wg * ePrime[p + 1] + wb * ePrime[p + 2]);
+					}
+					return s;
+				};
+				auto inside = [&](uint8_t v, double s) {
+					return static_cast<int>(v) >= static_cast<int>(std::floor((s - d) / 16.0)) &&
+						static_cast<int>(v) <= static_cast<int>(std::floor((s + d) / 16.0));
+				};
+				int misses = 0, swappedMisses = 0;
+				for (int j = 0; j < hh; ++j)
+					for (int i = 0; i < hw; ++i)
+					{
+						const uint8_t v = out[static_cast<size_t>(j) * hw + i];
+						if (!inside(v, refSum(i, j, kr, kg, kb)))
+							++misses;
+						// Negative control: the same check against BT.709 with Kr and Kb exchanged must reject the output.
+						if (!inside(v, refSum(i, j, kb, kg, kr)))
+							++swappedMisses;
+					}
+				Assert::AreEqual(0, misses, L"R210 engine bytes match the independent BT.709 limited-domain reference");
+				Assert::IsTrue(swappedMisses > 0, L"negative control: Kr / Kb exchanged is rejected by the same bound");
+			}
 			// YUV P010 parity leg against shared unit ComputeEngine8Half (4:2:0 requires even W/H + UV chroma plane;
 			// W=34, H=18 exercises odd half-dimensions 17x9).
 			{

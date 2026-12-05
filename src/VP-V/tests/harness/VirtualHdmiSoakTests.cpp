@@ -751,6 +751,7 @@ namespace
 		long long postWarmupAmbiguousCompiles = -1;
 		std::string shaderCompileDetail;
 		int allowedKnownPreOutputErrors = 0;
+		long long renderAttempts = -1;   // soak-shader S1: bounds the accepted known-bug lines
 		int logErrorsOrNans = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		std::string errorDetail;
@@ -921,6 +922,18 @@ namespace
 		if (out.errorDetail.empty())
 			out.errorDetail = scan.errorDetail;
 		out.allowedKnownPreOutputErrors = scan.allowedKnownPreOutputErrors;
+		{
+			// soak-shader S1 (tip): accepted known-bug lines are bounded by the leg's render attempts.
+			SoakCommon::LibplaceboErrorScan knownBugBudget;
+			knownBugBudget.allowedKnownBug = out.allowedKnownPreOutputErrors;
+			if (knownBugBudget.BudgetExceeded(out.renderAttempts))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
+						") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
+			}
+		}
 	}
 
 	size_t CurrentLogCount()
@@ -1281,6 +1294,7 @@ namespace
 				compileWindow.Fail("the renderer never reached the warm-up mark (source seq " + std::to_string(warmupTargetSeq) + ")");
 		}
 
+		res.renderAttempts = SoakCommon::RenderAttempts(handle.renderer);
 		handle.Close();
 		{
 			std::lock_guard<std::mutex> guard(g_soakLogMutex);
@@ -1730,7 +1744,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n"
 					"[vprenderer.Default]\n"
 					"dv_tunnel_gpu_unpack: on\n"
@@ -1738,7 +1751,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n" +
 					kFullVpvStages;
 
@@ -2946,7 +2958,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n"
 					"dv_trims: on\n"
 					"optical_flow: on\n"
@@ -2962,7 +2973,6 @@ namespace VideoProcessorTest
 					"appearance: on\n"
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
-					"ambient_adapt_strength: 0.50\n"
 					"appearance_screen_white_nits: 48\n"
 					"temporal_dither: sigma_delta\n"
 					"[vpv]\n"

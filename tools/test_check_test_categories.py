@@ -364,5 +364,173 @@ public:
         self.assertNotIn("PureCpuDoesNotCallHelper uses the GPU", out)
 
 
+PARKED_SOURCE = r"""
+TEST_CLASS(KindTests)
+{
+public:
+	TEST_METHOD(TheTest) { }
+};
+"""
+
+
+def parked_entry(note):
+    return {"kind": "method", "value": "KindTests::TheTest", "category": "ParkedCode", "note": note}
+
+
+class ParkedCodeNotes(unittest.TestCase):
+    """P-LOST A11b: a ParkedCode entry names its unit (unit=) and its register row (register=)."""
+
+    def test_parked_entry_with_unit_and_register_passes(self):
+        rc, out = run_checker_source(PARKED_SOURCE, [parked_entry("unit=FakePolicy.cpp; register=DIV-CAP-99.")])
+        self.assertEqual(rc, 0, out)
+
+    def test_parked_entry_without_unit_fails(self):
+        rc, out = run_checker_source(PARKED_SOURCE, [parked_entry("register=DIV-CAP-99.")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("KindTests::TheTest", out)
+
+    def test_parked_entry_without_register_fails(self):
+        rc, out = run_checker_source(PARKED_SOURCE, [parked_entry("unit=FakePolicy.cpp.")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("KindTests::TheTest", out)
+
+    def test_parked_entry_without_note_fails(self):
+        entry = parked_entry("")
+        del entry["note"]
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 1, out)
+
+    def test_other_categories_need_no_unit_or_register(self):
+        entry = {"kind": "method", "value": "KindTests::TheTest", "category": "Cpu", "note": "plain"}
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 0, out)
+
+    def test_parked_attribute_is_a_known_category(self):
+        rc, out = run_checker("ParkedCode", [parked_entry("unit=FakePolicy.cpp; register=DIV-CAP-99.")])
+        self.assertEqual(rc, 0, out)
+
+    def test_real_manifest_parked_and_expected_red_notes_carry_their_fields(self):
+        entries = L.load_manifest()["entries"]
+        parked = [e for e in entries if e["category"] == "ParkedCode"]
+        self.assertGreaterEqual(len(parked), 30)
+        for e in parked:
+            with self.subTest(value=e["value"]):
+                self.assertIn("unit=", e.get("note", ""))
+                self.assertIn("register=", e.get("note", ""))
+        red = [e for e in entries if e["category"] in ("UpstreamPrExpectedRed", "UpstreamPrPending")]
+        self.assertEqual(len(red), 9)
+        for e in red:
+            with self.subTest(value=e["value"]):
+                self.assertIn("upstreamPr=", e.get("note", ""))
+                self.assertIn("register=DIV-", e.get("note", ""))
+
+
+class LegacyUpstreamPrPendingRejected(unittest.TestCase):
+    """P-LOST A15: a stale manifest entry under the legacy category name fails the checker."""
+
+    def test_legacy_category_entry_fails(self):
+        entry = {"kind": "method", "value": "KindTests::TheTest", "category": "UpstreamPrPending", "note": "stale"}
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UpstreamPrPending", out)
+
+    def test_new_category_entry_passes(self):
+        entry = {"kind": "method", "value": "KindTests::TheTest", "category": "UpstreamPrExpectedRed",
+                 "note": "upstreamPr=Bill Fake.cpp; register=DIV-CAP-99."}
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 0, out)
+
+TEST_PROPS = "src/VP-V/build/VideoProcessor-Test.vcxproj.items.props"
+LIB_PROPS = "src/VP-V/build/VideoProcessor-Lib.items.props"
+UNIT = "src/VP-V/fake/FakeRecoveryPolicy.cpp"
+CALLER = "src/VP-V/fake/RecoveryCaller.cpp"
+SYMBOLS_NOTE = "unit=FakeRecoveryPolicy.cpp; register=DIV-CAP-99; symbols=SetRecoverFaults,SetFaultRecoveryDisabled."
+
+
+def props(paths):
+    items = "".join('    <ClCompile Include="..\\%s" />\r\n' % p.replace("src/", "", 1).replace("/", "\\") for p in paths)
+    return '<?xml version="1.0" encoding="utf-8"?>\r\n<Project>\r\n  <ItemGroup>\r\n%s  </ItemGroup>\r\n</Project>\r\n' % items
+
+
+def run_checker_tree(files, entries):
+    """(rc, output) of check_test_categories.main with the repository root at a synthetic tree (relative path -> text)."""
+    with tempfile.TemporaryDirectory() as d:
+        for rel, text in files.items():
+            path = os.path.join(d, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        test_path = os.path.join(d, "src", "VP-V", "fake", "tests", "KindTests.cpp")
+        os.makedirs(os.path.dirname(test_path), exist_ok=True)
+        with open(test_path, "w", encoding="utf-8") as f:
+            f.write(PARKED_SOURCE)
+        real_sources, real_manifest, real_root = L.test_sources, L.load_manifest, L.repo_root
+        L.repo_root = lambda: d
+        L.test_sources = lambda _root: iter([test_path])
+        L.load_manifest = lambda path=None: {"entries": list(entries)}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = C.main()
+        finally:
+            L.test_sources, L.load_manifest, L.repo_root = real_sources, real_manifest, real_root
+        return rc, out.getvalue()
+
+
+def tree(test_only, shipping):
+    """The unit (Test project only) plus a caller of SetRecoverFaults listed in the given projects."""
+    files = {
+        UNIT: "void SetRecoverFaults(bool on) { g_on = on; }\r\nvoid SetFaultRecoveryDisabled(bool off) { g_off = off; }\r\n",
+        CALLER: "void Startup()\r\n{\r\n\tMagewellBackend::SetRecoverFaults(true);\r\n}\r\n",
+    }
+    files[TEST_PROPS] = props([UNIT] + ([CALLER] if test_only else []))
+    files[LIB_PROPS] = props([CALLER] if shipping else [])
+    return files
+
+
+class ParkedCodeStaleBySymbols(unittest.TestCase):
+    """P-LOST A11b/A14 (integrator contract extension): an optional symbols= field makes the stale-park check look
+    for calls of those names in shipping files; a caller compiled only into the Test project is not a production caller."""
+
+    def test_symbols_without_a_shipping_caller_pass(self):
+        files = tree(test_only=False, shipping=False)
+        rc, out = run_checker_tree(files, [parked_entry(SYMBOLS_NOTE)])
+        self.assertEqual(rc, 0, out)
+
+    def test_symbol_called_from_a_shipping_file_is_a_stale_park(self):
+        files = tree(test_only=False, shipping=True)
+        rc, out = run_checker_tree(files, [parked_entry(SYMBOLS_NOTE)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("KindTests::TheTest", out)
+        self.assertIn("SetRecoverFaults", out)
+
+    def test_caller_compiled_only_into_the_test_project_is_not_production(self):
+        files = tree(test_only=True, shipping=False)
+        rc, out = run_checker_tree(files, [parked_entry(SYMBOLS_NOTE)])
+        self.assertEqual(rc, 0, out)
+
+    def test_same_caller_also_listed_in_a_shipping_project_is_stale(self):
+        # Negative control for the test-only rule: the identical caller, now also in the Lib items.props.
+        files = tree(test_only=True, shipping=True)
+        rc, out = run_checker_tree(files, [parked_entry(SYMBOLS_NOTE)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("KindTests::TheTest", out)
+
+    def test_shipping_caller_of_a_symbol_not_listed_is_no_problem(self):
+        # Contrast: symbols= names only SetFaultRecoveryDisabled; the shipping file calls SetRecoverFaults.
+        files = tree(test_only=False, shipping=True)
+        note = "unit=FakeRecoveryPolicy.cpp; register=DIV-CAP-99; symbols=SetFaultRecoveryDisabled."
+        rc, out = run_checker_tree(files, [parked_entry(note)])
+        self.assertEqual(rc, 0, out)
+
+    def test_real_magewell_parked_notes_name_their_symbols(self):
+        entries = L.load_manifest()["entries"]
+        mw = [e for e in entries if e["category"] == "ParkedCode" and "MagewellRecoverFaults" in e["value"]]
+        self.assertEqual(len(mw), 2)
+        for e in mw:
+            with self.subTest(value=e["value"]):
+                self.assertIn("symbols=SetRecoverFaults,RecoverFaults,SetFaultRecoveryDisabled,IsFaultRecoveryDisabled,SetOriginalPathway",
+                              e["note"])
+
 if __name__ == "__main__":
     unittest.main()

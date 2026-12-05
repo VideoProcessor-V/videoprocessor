@@ -352,9 +352,11 @@ namespace VideoProcessorTest
 
 			// The same kernel with a lane-style context (ring slots, the own previous frame at ring slot `prev`) or the live
 			// form (live buffers, previous at live buffer `prev`); prev < 0 = none.
-			void RunKernel(uint64_t seq, bool live, int out, int prev, bool withP11 = true, bool withP4 = true)
+			// `epoch`: the memo/queue discontinuity epoch of the frame (KernelContext::epoch; LN-3 keys the one-pole on it).
+			void RunKernel(uint64_t seq, bool live, int out, int prev, bool withP11 = true, bool withP4 = true, uint64_t epoch = 0)
 			{
 				VpLaneProducts::KernelContext c = MakeContext(seq, live, withP11, withP4);
+				c.epoch = epoch;
 				c.out[0] = live ? c.own->Live(size_t(out), 0) : c.own->Ring(size_t(out), 0);
 				c.outCount = 1;
 				if (live)
@@ -591,6 +593,136 @@ namespace VideoProcessorTest
 			d = Find(r.kernel->Fallbacks(), "light_level_smoothing");
 			Assert::IsTrue(!d.id.empty() && d.engaged && d.reason.find("P12 smoothing reset") != std::string::npos, L"the reset is visible");
 			Assert::IsFalse(Find(r.kernel->Fallbacks(), "light_level_frame").engaged, L"frame-level released");
+		}
+
+		// LN-3: the one-pole history is keyed by (epoch, seq). A resync that keeps the seq numbering continuous (frame N - 1 in
+		// epoch 3, frame N in epoch 4, the previous frame's texture still bound) must restart the one-pole: the first output of
+		// the new epoch equals the no-history (reset) output of the same frame.
+		// Old behaviour that fails it: Step uses ll_prev whenever FullRecorded(seq - 1) (LaneGpuLightKernel.cpp: m_history keyed by
+		// seq only), so frame N is smoothed on the old epoch's frame and equals the smoothed mirror instead.
+		// Bar: Compare's 2e-4 relative tolerance (the kernel-vs-BlockOut<float> tolerance of this file); the test first shows that
+		// the smoothed and the reset mirrors differ beyond it, so the comparison can tell the two outputs apart.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EpochChangeWithContinuousSeqResetsTheOnePole)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EpochChangeWithContinuousSeqResetsTheOnePole)
+		{
+			Rig r;
+			r.Init();
+			const std::vector<float> texels = TexelsFor(Ctx(kSdr, 0.0));
+			const uint64_t seq = r.Seq0();
+			constexpr uint64_t kEpochBefore = 3, kEpochAfter = 4;
+			r.FillP11(0);
+			r.RunKernel(seq, false, 0, -1, true, true, kEpochBefore);
+			Assert::IsTrue(r.kernel->LastFull() && !r.kernel->LastUsedPrev(), L"frame N - 1: full, no previous frame");
+			const std::vector<float> frame0 = r.Mirror(r.stats[0], texels, nullptr, true, true);
+			Assert::IsTrue(Compare(r.Out(false, 0), frame0, "epoch_frame0") == 0, L"frame N - 1 equals the mirror");
+
+			const std::vector<float> reset = r.Mirror(r.stats[1], texels, nullptr, true, true);
+			const std::vector<float> smoothed = r.Mirror(r.stats[1], texels, &frame0, true, true);
+			Assert::IsTrue(Compare(smoothed, reset, "epoch_discriminator") > 0, L"non-vacuous: smoothing changes frame N beyond the bar");
+
+			r.FillP11(1);
+			r.RunKernel(seq + 1, false, 1, 0, true, true, kEpochAfter);
+			Assert::IsTrue(r.kernel->LastFull(), L"frame N: full mode");
+			Assert::IsFalse(r.kernel->LastUsedPrev(), L"a new epoch does not smooth on the old epoch's frame");
+			Assert::IsTrue(Compare(r.Out(false, 1), reset, "epoch_reset") == 0, L"the first output of the new epoch is the reset output");
+		}
+
+		// LN-3 negative control: the same two frames in ONE epoch keep the history (frame N smooths on frame N - 1).
+		BEGIN_TEST_METHOD_ATTRIBUTE(SameEpochKeepsTheOnePoleHistory)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SameEpochKeepsTheOnePoleHistory)
+		{
+			Rig r;
+			r.Init();
+			const std::vector<float> texels = TexelsFor(Ctx(kSdr, 0.0));
+			const uint64_t seq = r.Seq0();
+			constexpr uint64_t kEpoch = 3;
+			r.FillP11(0);
+			r.RunKernel(seq, false, 0, -1, true, true, kEpoch);
+			const std::vector<float> frame0 = r.Mirror(r.stats[0], texels, nullptr, true, true);
+			r.FillP11(1);
+			r.RunKernel(seq + 1, false, 1, 0, true, true, kEpoch);
+			Assert::IsTrue(r.kernel->LastFull() && r.kernel->LastUsedPrev(), L"same epoch: frame N uses ll_prev");
+			const std::vector<float> smoothed = r.Mirror(r.stats[1], texels, &frame0, true, true);
+			Assert::IsTrue(Compare(r.Out(false, 1), smoothed, "epoch_kept") == 0, L"frame N is the smoothed output");
+		}
+
+		// LN-7: the frame-level fallback (no P11) reads the PICTURE-RECT mean of P4, bars excluded. Two P4 records are made by the
+		// real P4 law (VpUnit::SourceStats::Accumulator) from half planes the test builds: a letterbox (bars at code 64 in half-plane
+		// rows [0, 64) and [320, 384), a flat picture at code 500 between them: both bar edges fall on the record's cell-row
+		// boundaries 3 * 384 / 18 and 15 * 384 / 18, so a cell-based picture mean is exact too) and the same picture without bars.
+		// Reference: the exact mean code of the picture samples, computed here, through the CPU LUT of the kernel's (default) context.
+		// Bar: 1 LSB of the 10-bit code, i.e. the larger LUT step |J(ref +- 1) - J(ref)| around the reference code.
+		// Old behaviour that fails it: Step takes rec.mean (the full-plane mean, bars included: (256 * 500 + 128 * 64) / 384 = 354.7
+		// codes here) as the frame code (LaneGpuLightKernel.cpp aplCode = rec.mean / 64), darkening a letterbox; the test first
+		// shows that this code is outside the bar.
+		// Negative control: the no-bars frame (picture = full frame) gives the reference on the base too.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FrameFallbackUsesThePictureRectMean)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FrameFallbackUsesThePictureRectMean)
+		{
+			Rig r;
+			r.Init();
+			const std::vector<float> texels = TexelsFor(Ctx(kSdr, 0.0));
+			const uint32_t hw = uint32_t(kW / 2), hh = uint32_t(kH / 2);
+			const uint32_t barTop = 64, barBottom = 320;   // half-plane rows: the picture is [64, 320)
+			const uint16_t pictureQ6 = uint16_t(500 * 64), barQ6 = uint16_t(64 * 64);
+			auto recordOf = [&](bool letterbox, double* pictureCode) {
+				std::vector<uint16_t> half(size_t(hw) * hh, pictureQ6);
+				uint64_t sum = 0, n = 0;
+				for (uint32_t y = 0; y < hh; ++y)
+					for (uint32_t x = 0; x < hw; ++x)
+					{
+						const bool bar = letterbox && (y < barTop || y >= barBottom);
+						if (bar)
+							half[size_t(y) * hw + x] = barQ6;
+						else
+						{
+							sum += half[size_t(y) * hw + x];
+							++n;
+						}
+					}
+				*pictureCode = double(sum) / double(n) / 64.0;
+				VpUnit::SourceStats::Accumulator acc;
+				acc.Reset(hw, hh);
+				acc.AddRows(half.data(), 0, hh);
+				VpLaneProducts::SourceStatsRecord rec;
+				acc.Finish(&rec);
+				return rec;
+			};
+			auto jAt = [&](double code) { return double(LightLevel::FetchPacked<float>(texels.data(), float(code)).J); };
+
+			double refCode = 0.0;
+			const VpLaneProducts::SourceStatsRecord boxed = recordOf(true, &refCode);
+			Assert::IsTrue(boxed.rectFound == 1 && boxed.rectX0 == 0 && boxed.rectX1 == hw && boxed.rectY0 == barTop &&
+				boxed.rectY1 == barBottom, L"precondition: P4's rect is the picture between the bars");
+			const double refJ = jAt(refCode);
+			const double lsb = (std::max)(std::fabs(jAt(refCode + 1.0) - refJ), std::fabs(refJ - jAt(refCode - 1.0)));
+			const double fullFrameCode = double(boxed.mean) / 64.0;
+			Assert::IsTrue(std::fabs(jAt(fullFrameCode) - refJ) > lsb, L"non-vacuous: the bars-included mean is outside the bar");
+
+			const uint64_t seq = r.Seq0();
+			VpLaneProducts::WriteStatsRecord(boxed, r.p4.data(), r.p4.size());
+			r.RunKernel(seq, false, 0, -1, false, true);
+			Assert::IsFalse(r.kernel->LastFull(), L"no P11: the frame-level fallback");
+			const double boxedJ = double(r.Out(false, 0)[0]);
+			char msg[200];
+			snprintf(msg, sizeof(msg), "P12_FRAME_FALLBACK letterbox J %.6g ref J %.6g (code %.3f) lsb %.3g bars-included J %.6g\n", boxedJ, refJ,
+				refCode, lsb, jAt(fullFrameCode));
+			Logger::WriteMessage(msg);
+			Assert::IsTrue(std::fabs(boxedJ - refJ) <= lsb, L"letterbox fallback == the picture mean within 1 LSB");
+
+			double plainCode = 0.0;
+			const VpLaneProducts::SourceStatsRecord plain = recordOf(false, &plainCode);
+			Assert::AreEqual(refCode, plainCode, 0.0, L"the no-bars frame shows the same picture");
+			VpLaneProducts::WriteStatsRecord(plain, r.p4.data(), r.p4.size());
+			r.RunKernel(seq + 1, false, 1, -1, false, true);
+			const double plainJ = double(r.Out(false, 1)[0]);
+			Assert::IsTrue(std::fabs(plainJ - refJ) <= lsb, L"control: the full-frame picture is unchanged");
 		}
 
 		// (e) The pass GLSL is pinned (FNV-1a 64 over header, newline, body).

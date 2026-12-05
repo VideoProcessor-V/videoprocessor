@@ -57,6 +57,7 @@
 #include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakPreflight.h>
 #include <VP-V/tests/support/DolbyVisionTunnelSender.h>
+#include <VP-V/tests/support/NvmlTelemetry.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
 
@@ -356,170 +357,6 @@ namespace SoakCommon
 		}
 		return snap;
 	}
-
-	struct GpuTelemetrySnapshot
-	{
-		bool available = false;
-		unsigned int graphicsMhz = 0;
-		unsigned int memoryMhz = 0;
-		int pstate = -1;
-		unsigned int temperatureC = 0;
-		unsigned long long throttleReasons = 0;
-		std::string reasonDetail;
-
-		std::string Format() const
-		{
-			if (!available)
-				return "NVML unavailable" + (reasonDetail.empty() ? std::string() : (" (" + reasonDetail + ")"));
-			std::ostringstream os;
-			os << "NVML gfx=" << graphicsMhz << "MHz mem=" << memoryMhz << "MHz P" << pstate
-			   << " temp=" << temperatureC << "C throttle=0x" << std::hex << throttleReasons << std::dec;
-			return os.str();
-		}
-	};
-
-	// Dynamic NVML reader (zero link dependency on nvml.lib; explicitly reports unavailability when absent).
-	class NvmlTelemetryMonitor
-	{
-	public:
-		NvmlTelemetryMonitor()
-		{
-			m_dll = LoadLibraryA("nvml.dll");
-			if (!m_dll)
-			{
-				const std::string progFiles = SoakEnv("ProgramFiles");
-				if (!progFiles.empty())
-					m_dll = LoadLibraryA((progFiles + "\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str());
-			}
-			if (!m_dll)
-			{
-				m_initError = "nvml.dll not found";
-				return;
-			}
-			auto initFn = reinterpret_cast<InitFn>(GetProcAddress(m_dll, "nvmlInit_v2"));
-			m_shutdownFn = reinterpret_cast<ShutdownFn>(GetProcAddress(m_dll, "nvmlShutdown"));
-			auto getHandleFn = reinterpret_cast<GetHandleByIndexFn>(GetProcAddress(m_dll, "nvmlDeviceGetHandleByIndex_v2"));
-			m_getClockFn = reinterpret_cast<GetClockInfoFn>(GetProcAddress(m_dll, "nvmlDeviceGetClockInfo"));
-			m_getPstateFn = reinterpret_cast<GetPstateFn>(GetProcAddress(m_dll, "nvmlDeviceGetPerformanceState"));
-			m_getTempFn = reinterpret_cast<GetTemperatureFn>(GetProcAddress(m_dll, "nvmlDeviceGetTemperature"));
-			m_getThrottleFn = reinterpret_cast<GetThrottleReasonsFn>(GetProcAddress(m_dll, "nvmlDeviceGetCurrentClocksThrottleReasons"));
-			if (!initFn || !m_shutdownFn || !getHandleFn || !m_getClockFn)
-			{
-				m_initError = "required NVML exports missing";
-				return;
-			}
-			if (initFn() != 0)
-			{
-				m_initError = "nvmlInit_v2 failed";
-				return;
-			}
-			m_initialized = true;
-			if (getHandleFn(0, &m_device) != 0 || !m_device)
-			{
-				m_initError = "nvmlDeviceGetHandleByIndex_v2(0) failed";
-				m_device = nullptr;
-			}
-		}
-
-		~NvmlTelemetryMonitor()
-		{
-			if (m_initialized && m_shutdownFn)
-				m_shutdownFn();
-			if (m_dll)
-				FreeLibrary(m_dll);
-		}
-
-		GpuTelemetrySnapshot Query() const
-		{
-			GpuTelemetrySnapshot snap;
-			if (!m_initialized || !m_device)
-			{
-				snap.reasonDetail = m_initError;
-				return snap;
-			}
-			// NVML ABI constants: NVML_CLOCK_GRAPHICS=0, NVML_CLOCK_MEM=2, NVML_TEMPERATURE_GPU=0.
-			unsigned int gfx = 0, mem = 0, temp = 0;
-			int pstate = -1;
-			unsigned long long throttle = 0;
-			const bool gotGfx = (m_getClockFn(m_device, 0, &gfx) == 0);
-			if (m_getClockFn(m_device, 2, &mem) == 0)
-				snap.memoryMhz = mem;
-			if (m_getPstateFn && m_getPstateFn(m_device, &pstate) == 0)
-				snap.pstate = pstate;
-			if (m_getTempFn && m_getTempFn(m_device, 0, &temp) == 0)
-				snap.temperatureC = temp;
-			if (m_getThrottleFn && m_getThrottleFn(m_device, &throttle) == 0)
-				snap.throttleReasons = throttle;
-			snap.graphicsMhz = gfx;
-			snap.available = gotGfx;
-			if (!gotGfx)
-				snap.reasonDetail = "nvmlDeviceGetClockInfo(GRAPHICS) failed";
-			return snap;
-		}
-
-		// Derived steady-clock criterion (Rule 1): NVIDIA GPU Boost steps in 15 MHz bins; <= 3 bins (45 MHz)
-		// drift in P0 with zero thermal/power-brake throttling indicates steady clock state.
-		static bool IsSteadyP0(const GpuTelemetrySnapshot& start, const GpuTelemetrySnapshot& end,
-			std::string& outWhyNot)
-		{
-			static constexpr double kThreeBoostBinsMhz = 45.0; // 3 x 15 MHz NVIDIA Boost bin
-			// NVML throttle bitmask: SwThermalSlowdown (0x20) | HwThermalSlowdown (0x40) | HwPowerBrakeSlowdown (0x80).
-			static constexpr unsigned long long kThermalOrPowerBrakeMask = 0x20ULL | 0x40ULL | 0x80ULL;
-			if (!start.available || !end.available)
-			{
-				outWhyNot = "NVML unavailable";
-				return false;
-			}
-			if (start.pstate != 0 || end.pstate != 0)
-			{
-				outWhyNot = "GPU not in P0 (start=P" + std::to_string(start.pstate) +
-					", end=P" + std::to_string(end.pstate) + ")";
-				return false;
-			}
-			const unsigned long long combinedThrottle = start.throttleReasons | end.throttleReasons;
-			if ((combinedThrottle & kThermalOrPowerBrakeMask) != 0)
-			{
-				std::ostringstream os;
-				os << "thermal/power-brake throttle active (start=0x" << std::hex << start.throttleReasons
-				   << ", end=0x" << end.throttleReasons << ")";
-				outWhyNot = os.str();
-				return false;
-			}
-			const double delta = std::fabs(static_cast<double>(end.graphicsMhz) - static_cast<double>(start.graphicsMhz));
-			if (delta > kThreeBoostBinsMhz)
-			{
-				std::ostringstream os;
-				os << "graphics clock shifted " << start.graphicsMhz << "->" << end.graphicsMhz
-				   << " MHz (>" << kThreeBoostBinsMhz << " MHz)";
-				outWhyNot = os.str();
-				return false;
-			}
-			outWhyNot.clear();
-			return true;
-		}
-
-		NvmlTelemetryMonitor(const NvmlTelemetryMonitor&) = delete;
-		NvmlTelemetryMonitor& operator=(const NvmlTelemetryMonitor&) = delete;
-
-	private:
-		using InitFn = int(__cdecl*)();
-		using ShutdownFn = int(__cdecl*)();
-		using GetHandleByIndexFn = int(__cdecl*)(unsigned int, void**);
-		using GetClockInfoFn = int(__cdecl*)(void*, int, unsigned int*);
-		using GetPstateFn = int(__cdecl*)(void*, int*);
-		using GetTemperatureFn = int(__cdecl*)(void*, int, unsigned int*);
-		using GetThrottleReasonsFn = int(__cdecl*)(void*, unsigned long long*);
-
-		HMODULE m_dll = nullptr;
-		bool m_initialized = false;
-		void* m_device = nullptr;
-		ShutdownFn m_shutdownFn = nullptr;
-		GetClockInfoFn m_getClockFn = nullptr;
-		GetPstateFn m_getPstateFn = nullptr;
-		GetTemperatureFn m_getTempFn = nullptr;
-		GetThrottleReasonsFn m_getThrottleFn = nullptr;
-		std::string m_initError;
-	};
 
 	inline double ExactMonitorHz()
 	{
@@ -1886,19 +1723,20 @@ namespace SoakCommon
 		return v;
 	}
 
-	// For latency consumers whose claim is NOT "stall-free" (live toggles, deliberate overload, accuracy/drift legs):
-	// measure on fresh samples only. Fails closed when the submission counter is unavailable or fewer than minFresh
-	// fresh samples exist; stale samples are written to the test log with the per-sample list, never dropped silently.
-	inline std::vector<LatencySample> RequireFreshLatencySamples(const std::vector<LatencySample>& samples, size_t minFresh,
-		const std::string& label)
+	// P-LATENCY rework (R1-B1): the single entry point for every soak phase that consumes ExitLatencyMs samples (except
+	// the Phase 13 per-run B1, which calls EvaluateLegLatency with its rate-aware ceiling). Fails the leg on ANY non-pass
+	// verdict of SoakInvariants::EvaluateLatencyWindow: a stale sample in the window is a "render stall" failure with
+	// the per-sample list; no samples, an unavailable counter or fewer than spec.minSamples samples fail closed. It never
+	// filters: on return every sample of the window is fresh, and the caller's (unchanged) bar uses exactly those.
+	inline const std::vector<LatencySample>& RequireStallFreeLatencyWindow(const std::vector<LatencySample>& samples,
+		const SoakInvariants::LatencyWindowSpec& spec, const std::string& legName)
 	{
 		const SoakInvariants::LatencyGaugeVerdict v =
-			EvaluateLegLatency(samples, std::numeric_limits<double>::infinity(), label);
-		Assert::IsTrue(v.kind != SoakInvariants::LatencyGaugeVerdictKind::CounterUnavailable, WideOf(v.message).c_str());
-		Assert::IsTrue(v.freshCount >= minFresh,
-			WideOf(label + ": only " + std::to_string(v.freshCount) + " fresh ExitLatencyMs samples of " +
-				std::to_string(samples.size()) + " (need " + std::to_string(minFresh) + "); samples:" + v.sampleTable).c_str());
-		return SoakInvariants::FreshLatencyGaugeSamples(samples);
+			SoakInvariants::EvaluateLatencyWindow(samples, spec, legName, std::numeric_limits<double>::infinity());
+		if (!v.Passed())
+			Logger::WriteMessage(("[latency-freshness] " + v.message + "\n").c_str());
+		Assert::IsTrue(v.Passed(), WideOf(v.message).c_str());
+		return samples;
 	}
 
 	// ExactLogTokenCounts: VirtualHdmiSoakDetectors.h (SW-HARNESS item 4, shared with VirtualHdmiSoakTests.cpp).
@@ -1946,6 +1784,9 @@ namespace SoakCommon
 		int logErrorsOrNans = 0;
 		// soak-shader B1: libplacebo 7.360.1 PRE_OUTPUT-bug lines accepted because the repair was active.
 		int allowedKnownPreOutputErrors = 0;
+		// soak-shader S1: render attempts of the leg, summed over its renderer instances (-1 = unknown); bounds
+		// the accepted known-bug lines (LibplaceboErrorScan::BudgetExceeded).
+		long long renderAttempts = -1;
 		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
@@ -2035,6 +1876,18 @@ namespace SoakCommon
 				renderMs = std::chrono::duration<double, std::milli>(logTimes[i] - out.legOriginTime).count() - elapsedMs;
 			}
 			out.captureRenderTimesMs.push_back(renderMs);
+		}
+		{
+			// soak-shader S1 (tip): accepted known-bug lines are bounded by the leg's render attempts.
+			SoakCommon::LibplaceboErrorScan knownBugBudget;
+			knownBugBudget.allowedKnownBug = out.allowedKnownPreOutputErrors;
+			if (knownBugBudget.BudgetExceeded(out.renderAttempts))
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = "accepted libplacebo PRE_OUTPUT-bug lines (" + std::to_string(out.allowedKnownPreOutputErrors) +
+						") exceed what " + std::to_string(out.renderAttempts) + " render attempts can produce";
+			}
 		}
 	}
 
@@ -2331,6 +2184,11 @@ namespace SoakCommon
 				const bool prevOwnsHwnd = handle.ownsHwnd;
 				// soak-shader: close the old instance's counter window; the new instance is measured from its
 				// first rendered frame of this leg (its counter starts at zero with its own pl_cache).
+				{
+					const long long attempts = RenderAttempts(handle.renderer);
+					if (attempts >= 0)
+						res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+				}
 				if (compileWindow.open)
 				{
 					compileWindow.Close(SampleShaderCompiles(handle.extension), "a mid-leg rebuild");
@@ -2610,6 +2468,11 @@ namespace SoakCommon
 				compileWindow.Fail("the rebuilt renderer never rendered a frame of this leg");
 		}
 
+		{
+			const long long attempts = RenderAttempts(handle.renderer);
+			if (attempts >= 0)
+				res.renderAttempts = (res.renderAttempts < 0 ? 0 : res.renderAttempts) + attempts;
+		}
 		const auto closeStart = std::chrono::steady_clock::now();
 		handle.Close();
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(

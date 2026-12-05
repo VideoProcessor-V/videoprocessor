@@ -398,21 +398,31 @@ namespace Tests
 			cmp.tone_mapping_function = &reapplied;   // a settings apply in between
 			sw.Apply(cmp, nullptr);
 			Assert::IsTrue(cmp.tone_mapping_function == &reapplied, L"a re-applied setting is kept");
-			// Fallback reasons (the renderer lists "DV tone mapping" and uses bt2390 + trims).
+			// Fallback reasons (the renderer lists "DV tone mapping" and keeps the configured libplacebo curve [+ trims]).
+			// SW-COLOUR SCO-C-4 / S05 N11 (owner OQ-2 YES, 2026-12-05): the substitute is the configured curve, not BT.2390.
+			// Contract: FallbackName(trimsOn, libplaceboCurve) returns the curve [+ " + trims"]; the one-argument overload is
+			// removed; StatusText names it. The pins use curves other than bt2390 ("spline", "mobius") so the old fixed
+			// substitute cannot pass them. Fails at e25669215: the two-argument FallbackName does not exist (compile) and
+			// StatusText names "bt2390".
 			Assert::AreEqual(std::string(), DvDolbyStyle::CannotRun(false, true, PL_COLOR_TRC_LINEAR, false), L"not asked: no fallback");
 			Assert::AreEqual(std::string(), DvDolbyStyle::CannotRun(true, false, PL_COLOR_TRC_GAMMA24, true));
 			Assert::AreEqual(std::string("a calibration LUT is active"), DvDolbyStyle::CannotRun(true, true, PL_COLOR_TRC_PQ, true));
 			Assert::AreEqual(std::string("unsupported output transfer"), DvDolbyStyle::CannotRun(true, false, PL_COLOR_TRC_HLG, true));
 			Assert::AreEqual(std::string("shaders/DV trims.glsl did not load"), DvDolbyStyle::CannotRun(true, false, PL_COLOR_TRC_PQ, true, true));
-			Assert::AreEqual(std::string("bt2390"), DvDolbyStyle::FallbackName(false), L"no '+ trims' when dv_trims is off");
-			Assert::AreEqual(std::string("DV tone mapping: bt2390 (Dolby-style could not run: a calibration LUT is active)"),
+			Assert::AreEqual(std::string("spline"), DvDolbyStyle::FallbackName(false, "spline"), L"no '+ trims' when dv_trims is off");
+			Assert::AreEqual(std::string("mobius + trims"), DvDolbyStyle::FallbackName(true, "mobius"), L"the configured curve + trims");
+			Assert::AreEqual(std::string("DV tone mapping: spline (Dolby-style could not run: a calibration LUT is active)"),
 				DvDolbyStyle::StatusText(DvDolbyStyle::Mode::DolbyStyle, false, "spline", "a calibration LUT is active", false));
+			Assert::AreEqual(std::string("DV tone mapping: mobius (Dolby-style could not run: unsupported output transfer)"),
+				DvDolbyStyle::StatusText(DvDolbyStyle::Mode::DolbyStyle, false, "mobius", "unsupported output transfer", false));
 			Assert::AreEqual(std::string("DV tone mapping: Dolby-style (approx.); L1 missing -> mid-range fallback"),
 				DvDolbyStyle::StatusText(DvDolbyStyle::Mode::DolbyStyle, true, "bt2390", "", true, true));
 			Assert::AreEqual(std::string("DV tone mapping: Dolby-style (approx.)"),
 				DvDolbyStyle::StatusText(DvDolbyStyle::Mode::DolbyStyle, true, "bt2390", ""));
+			Assert::AreEqual(std::string("DV tone mapping: spline + trims (Dolby-style could not run: a calibration LUT is active)"),
+				DvDolbyStyle::StatusText(DvDolbyStyle::Mode::DolbyStyle, false, "spline", "a calibration LUT is active"));
 			Assert::IsTrue(DvDolbyStyle::StatusText(DvDolbyStyle::Mode::DolbyStyle, false, "spline", "a calibration LUT is active")
-				.find("bt2390 + trims") != std::string::npos);
+				.find("bt2390") == std::string::npos, L"negative control: the old fixed substitute is not named");
 			Assert::AreEqual(std::string("DV tone mapping: libplacebo (spline)"),
 				DvDolbyStyle::StatusText(DvDolbyStyle::Mode::Libplacebo, false, "spline", ""));
 			const auto off = DvDolbyStyle::ShaderParameters(false, nullptr);
@@ -541,9 +551,11 @@ namespace Tests
 			Assert::IsTrue(r.contentType == 1 && r.referenceMode && r.sourcePrimaryIndex == 0);
 			Assert::IsTrue(r.dolbyStyleCurve && r.curve == "dolby_style");
 			// Below every target: the 100-nit trim's own target; libplacebo's curve named.
-			r = DvDolbyStyle::Conditions(dm, DvTrimSelection::Select(dm, 48.0), false, "bt2390");
+			// S05 N11: a curve other than bt2390 (the old fixed fallback name), so the pin shows the configured curve is
+			// what the record carries.
+			r = DvDolbyStyle::Conditions(dm, DvTrimSelection::Select(dm, 48.0), false, "mobius");
 			Assert::AreEqual(100.0, r.trimTargetMaxNits, 0.5);
-			Assert::IsTrue(!r.dolbyStyleCurve && r.curve == "bt2390");
+			Assert::IsTrue(!r.dolbyStyleCurve && r.curve == "mobius");
 			// No L6: the DM's source range (L0).
 			dm.hasL6 = false;
 			r = DvDolbyStyle::Conditions(dm, sel, false, "bt2390");

@@ -286,7 +286,7 @@ namespace Vpv
 			{
 				const double minConfidence = CameraModel::PolicyFor(CameraModel::Consumer::DejudderWarp).floor;
 				CameraModel::CameraMotion rec;
-				if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec) &&
+				if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec, /*withBlocks=*/false) &&
 					rec.valid && CameraModel::ReasonUsable(rec.reason) &&
 					std::isfinite(rec.confidence) && rec.confidence >= minConfidence &&
 					((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
