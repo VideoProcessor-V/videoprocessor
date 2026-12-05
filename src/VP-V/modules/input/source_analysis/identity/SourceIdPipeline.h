@@ -260,10 +260,12 @@ namespace SourceIdentity
 				rebaseCause_[r.axis] = r.cause;
 			}
 
-			if (haveEvent_ && lastEvent_.direction == AbrDirection::Drop)
+			if (haveEvent_)   // FP2 D1a: a drop AND a recovery each qualify (the policy decides; one notice per event)
 			{
 				NoticeContext ctx;
-				if (in.nativeHeight > 0 && result.Changed(Field::AxisV) && result.before.ratioV > result.value.ratioV)
+				const bool drop = lastEvent_.direction == AbrDirection::Drop;
+				if (in.nativeHeight > 0 && result.Changed(Field::AxisV) &&
+					(drop ? result.before.ratioV > result.value.ratioV : result.before.ratioV < result.value.ratioV))
 				{
 					ctx.fromHeight = static_cast<int>(result.before.ratioV * in.nativeHeight + 0.5);
 					ctx.toHeight = static_cast<int>(result.value.ratioV * in.nativeHeight + 0.5);

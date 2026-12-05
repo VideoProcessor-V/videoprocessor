@@ -5,7 +5,7 @@
 // FP2 (OD:357, 115 SID 46): the host-side relay of the one-time "stream quality dropped" notice (identity/AbrNoticePolicy.h).
 // The monitor fires the notice (Monitor::TakeSourceIdNotice, only in consensus On); this relay turns it into ONE "Fallbacks
 // engaged" decision (id "abr_quality_drop", whose plain sentence also makes the one brief GUI notice, FallbackStatus::Notices)
-// and releases it again at the next title (a resync FULL / discontinuity), when consensus is not On, when the notice key is off,
+// (D1: at EACH change, every dip and every recovery, with a "(change N)" reason so the reason differs each time) and releases it again at the next title (a resync FULL / discontinuity), when consensus is not On, when the notice key is off,
 // or on the Original pathway (consensusOn is false there). Pure header, standard library + FallbackCatalog only: no Windows, no clock.
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/input/source_analysis/identity/AbrNoticePolicy.h>
@@ -26,15 +26,16 @@ namespace SourceIdentity
 			if (engaged_ && (!active || newTitle))
 			{
 				engaged_ = false;
-				shown_.clear();
 				out = FallbackCatalog::Released(AbrNoticeId());
 				changed = true;
 			}
-			if (fired && active && (!engaged_ || shown_ != text))
+			if (!active || newTitle)
+				changes_ = 0;
+			if (fired && active)
 			{
+				// FP2 D1b: every fired notice (drop or recovery) is a new reason, so the GUI can announce each change.
 				engaged_ = true;
-				shown_ = text;
-				out = FallbackCatalog::Engaged(AbrNoticeId(), text);
+				out = FallbackCatalog::Engaged(AbrNoticeId(), text + " (change " + std::to_string(++changes_) + ")");
 				changed = true;
 			}
 			return changed;
@@ -45,7 +46,7 @@ namespace SourceIdentity
 			if (!engaged_)
 				return false;
 			engaged_ = false;
-			shown_.clear();
+			changes_ = 0;
 			out = FallbackCatalog::Released(AbrNoticeId());
 			return true;
 		}
@@ -53,6 +54,6 @@ namespace SourceIdentity
 
 	private:
 		bool engaged_ = false;
-		std::string shown_;
+		unsigned changes_ = 0;   // notices fired in the current title
 	};
 }

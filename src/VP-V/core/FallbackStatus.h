@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -180,15 +181,46 @@ namespace FallbackStatus
 		// The ids in `heading` not announced yet (now marked announced).
 		std::vector<std::string> Take(const std::string& heading)
 		{
+			return Take(heading, std::vector<std::string>());
+		}
+		// FP2 D1c: an id in `reannounceIds` is announced again whenever its reason text differs from the last announced one.
+		std::vector<std::string> Take(const std::string& heading, const std::vector<std::string>& reannounceIds)
+		{
 			std::vector<std::string> fresh;
 			for (const std::string& id : Ids(heading))
+			{
+				const bool again = std::find(reannounceIds.begin(), reannounceIds.end(), id) != reannounceIds.end();
+				const std::string reason = again ? ReasonOf(heading, id) : std::string();
 				if (announced.insert(id).second)
+				{
+					if (again) lastReason[id] = reason;
 					fresh.push_back(id);
+				}
+				else if (again && lastReason[id] != reason)
+				{
+					lastReason[id] = reason;
+					fresh.push_back(id);
+				}
+			}
 			return fresh;
 		}
 		bool Announced(const std::string& id) const { return announced.count(id) != 0; }
 
 	private:
+		// The reason text of `id` in a Format()ted heading ("id (reason)"); "" when it has none.
+		static std::string ReasonOf(const std::string& heading, const std::string& id)
+		{
+			const size_t at = heading.find(id + " (");
+			if (at == std::string::npos)
+				return std::string();
+			const size_t open = at + id.size() + 2;
+			int depth = 1;
+			size_t i = open;
+			for (; i < heading.size() && depth > 0; ++i)
+				depth += heading[i] == '(' ? 1 : (heading[i] == ')' ? -1 : 0);
+			return heading.substr(open, (depth == 0 ? i - 1 : i) - open);
+		}
 		std::set<std::string> announced;
+		std::map<std::string, std::string> lastReason;
 	};
 }

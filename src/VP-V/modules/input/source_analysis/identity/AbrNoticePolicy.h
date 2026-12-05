@@ -35,12 +35,20 @@ namespace SourceIdentity
 		int toHeight = 0;
 	};
 
+	inline std::string AbrNoticeText(const NoticeContext& c, bool recovery);
 	inline std::string AbrNoticeText(const NoticeContext& c)
 	{
-		std::string t = "Stream quality dropped: the player switched to a lower-quality stream";
+		return AbrNoticeText(c, false);
+	}
+
+	// FP2 D1a: `recovery` = the player switched to a HIGHER-quality stream (shown at each change, owner 12-05).
+	inline std::string AbrNoticeText(const NoticeContext& c, bool recovery)
+	{
+		std::string t = recovery ? "Stream quality recovered: the player switched to a higher-quality stream"
+			: "Stream quality dropped: the player switched to a lower-quality stream";
 		if (c.fromHeight > 0 && c.toHeight > 0)
 			t += " (about " + std::to_string(c.fromHeight) + "p to " + std::to_string(c.toHeight) + "p)";
-		t += ". Restarting playback on the player usually brings full quality back.";
+		t += recovery ? "." : ". Restarting playback on the player usually brings full quality back.";
 		return t;
 	}
 
@@ -63,7 +71,10 @@ namespace SourceIdentity
 		void NewTitle(uint64_t titleKey)
 		{
 			if (!haveTitle_ || titleKey != titleKey_)
+			{
 				fired_ = false;
+				haveSeq_ = false;
+			}
 			haveTitle_ = true;
 			titleKey_ = titleKey;
 		}
@@ -76,25 +87,30 @@ namespace SourceIdentity
 
 		bool Consider(const AbrEvent& event, const Result& after, std::string& text, const NoticeContext& context = NoticeContext())
 		{
-			if (!s_.enabled || fired_)
+			// FP2 D1a: one notice per qualifying event (drop or recovery), not once per title.
+			if (!s_.enabled || (haveSeq_ && event.seq == lastSeq_))
 				return false;
-			if (event.direction != AbrDirection::Drop || event.confidence < s_.minConfidence)
+			if (event.confidence < s_.minConfidence)
 				return false;
+			const bool recovery = event.direction == AbrDirection::Rise;
 			// A stale remembered event must not be paired with a later, unrelated latch.
 			if (after.timeUs < event.timeUs || after.timeUs - event.timeUs > s_.maxLatchDelayUs)
 				return false;
-			bool latchedLower = false;
+			const int sign = recovery ? -1 : 1;   // a Drop needs the consensus LOWER, a Rise needs it HIGHER
+			bool latched = false;
 			if (after.Changed(Field::Quality) && after.before.qualityTier >= 0 &&
-				after.before.qualityTier - after.value.qualityTier >= s_.minTierDrop)
-				latchedLower = true;
-			if (after.Changed(Field::AxisH) && after.before.ratioH - after.value.ratioH >= s_.minRatioDrop)
-				latchedLower = true;
-			if (after.Changed(Field::AxisV) && after.before.ratioV - after.value.ratioV >= s_.minRatioDrop)
-				latchedLower = true;
-			if (!latchedLower)
+				sign * (after.before.qualityTier - after.value.qualityTier) >= s_.minTierDrop)
+				latched = true;
+			if (after.Changed(Field::AxisH) && sign * (after.before.ratioH - after.value.ratioH) >= s_.minRatioDrop)
+				latched = true;
+			if (after.Changed(Field::AxisV) && sign * (after.before.ratioV - after.value.ratioV) >= s_.minRatioDrop)
+				latched = true;
+			if (!latched)
 				return false;
 			fired_ = true;
-			text = AbrNoticeText(context);
+			haveSeq_ = true;
+			lastSeq_ = event.seq;
+			text = AbrNoticeText(context, recovery);
 			return true;
 		}
 
@@ -102,7 +118,9 @@ namespace SourceIdentity
 		Settings s_;
 		bool haveTitle_ = false;
 		uint64_t titleKey_ = 0;
-		bool fired_ = false;
+		bool fired_ = false;     // a notice fired this title (kFlagNoticeFired)
+		bool haveSeq_ = false;
+		uint64_t lastSeq_ = 0;   // the last event that fired: the same event never fires twice
 	};
 
 	// The registry entry for a fired notice (engaged) or none (released).

@@ -335,4 +335,12 @@ namespace FallbackCatalog
 
 	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
 	std::vector<std::string> AllIds();
+
+	// FP2 D1c: ids whose GUI notice is shown again whenever the reason text changes (FallbackStatus::Notices::Take), not once per session.
+	// "abr_quality_drop": every stream-quality change (dip or recovery) is a notice.
+	inline const std::vector<std::string>& PerChangeNoticeIds()
+	{
+		static const std::vector<std::string> ids = { "abr_quality_drop" };
+		return ids;
+	}
 }

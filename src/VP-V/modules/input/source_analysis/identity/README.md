@@ -11,7 +11,7 @@ Today the classical source-resolution monitor (`input.source_analysis`) decides 
 - `SourceIdVote.h`: vote types, `Hypothesis`, and the voter adapters. They take plain structs the call site fills from the monitor's snapshot (`ClassicalReading`, `NetReading`), so nothing here includes the monitor.
 - `SourceIdConsensus.h`: `Consensus`, `Settings`, `Result`, `Stats`, and `IndicatorPort`.
 - `AbrStepDetector.h`: ABR boundary timing from per-frame quality samples.
-- `AbrNoticePolicy.h`: the one-time notice and its wording.
+- `AbrNoticePolicy.h`: the per-change notice (every dip and every recovery, owner 12-05) and its wording.
 - `SourceIdProduct.h`, `FrameQuality.h`, `SourceIdPipeline.h`, `SourceQualityView.h`: the P14 record and holder, the frame-level quality signal, the worker pipeline and the consumer read API (sections below).
 - `chain/`: the scaling-chain estimator (line sampler, polyphase proposer, descale verifier, chain evidence, power probe, the per-axis reading `ChainReading.h`, the worker `ChainEstimator`, governor, status texts and the evidence log); see `chain/README.md`.
 - `SourceGeometryProduct.h`: the P14g `source_geometry` product: unit version, size bound, byte order, staleness rule, the record (per axis MEASURED and the CONFIDENT applied reading), its codec, the holder and the absent placeholder. `SourceGeometryView.h`: the one read API of the record's content (`Confident()` / `Provisional()`, shared unit U21).
@@ -55,11 +55,11 @@ AV1, VVC and LCEVC switch behaviour (an LCEVC enhancement layer can drop indepen
 
 ## Notice policy
 
-`NoticePolicy::Consider(event, consensusResult, text)` fires only when notices are enabled, the event is a Drop of enough confidence, the consensus has LATCHED the lower state (quality tier and/or axis ratio went down in that Result, so the drop outlived the dwell: a flicker never latches), and it has not fired for this title key. `NewTitle(key)` re-arms; the call site passes the Indicator's FULL/era counter. The wording never claims an unmeasured cause:
+`NoticePolicy::Consider(event, consensusResult, text)` fires only when notices are enabled, the event is of enough confidence, the consensus has LATCHED the matching state (a Drop: quality tier and/or axis ratio went down in that Result; a Rise: they went UP by the same bars, so the change outlived the dwell: a flicker never latches), and that event (by `seq`) has not fired yet. It fires once per qualifying event, not once per title. `NewTitle(key)` clears the remembered event; the call site passes the Indicator's FULL/era counter. The wording never claims an unmeasured cause:
 
 > Stream quality dropped: the player switched to a lower-quality stream. Restarting playback on the player usually brings full quality back.
 
-With measured heights the clause "(about 2160p to 1080p)" is added after "stream". `NoticeDecision` returns a `FallbackCatalog::Decision` with the stable id `abr_quality_drop`.
+A recovery reads "Stream quality recovered: the player switched to a higher-quality stream." With measured heights the clause "(about 2160p to 1080p)" is added after "stream". The relay engages every fired notice as "<text> (change N)" (N = 1, 2, ... per title) so each change is a new reason, and `FallbackStatus::Notices::Take(heading, FallbackCatalog::PerChangeNoticeIds())` announces an id of that list again whenever its reason changes (other ids: once per session). `NoticeDecision` returns a `FallbackCatalog::Decision` with the stable id `abr_quality_drop`.
 
 ## Indicator interaction
 
@@ -158,7 +158,7 @@ Earlier text kept for the unchanged parts: the latch / crossfade still decide WH
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
 | `source_id_consensus` | input group | enum | off, shadow, on | off (shadow after phase A, doc 78 D16) | VP-V > Input > Advanced > Source identity | forced off | "Source identity: off" / "Source identity: shadow (classical decides)" / "Source identity: classical only (<reason>)" / "Source identity: consensus (tier N, level L)"; FallbackCatalog `product.source_quality` | same on all |
-| `source_id_abr_notice` | input group | bool | on, off | on | VP-V > Input > Advanced > Source identity: rules | forced off | one-time notice `abr_quality_drop` (only while `source_id_consensus` is on; never in shadow) | same on all |
+| `source_id_abr_notice` | input group | bool | on, off | on | VP-V > Input > Advanced > Source identity: rules | forced off | a brief notice at each change `abr_quality_drop` (only while `source_id_consensus` is on; never in shadow) | same on all |
 
 ### Stage S2 / S3 module settings (all default OFF / Off)
 
