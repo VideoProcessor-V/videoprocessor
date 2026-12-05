@@ -491,7 +491,9 @@ namespace OriginalPathwayV211KeysTest
 
 		TEST_METHOD(OriginalPathwayOverridesHaveZeroConflictsWithBillV211Keys)
 		{
-			Assert::AreEqual(size_t(95), OriginalPathway::Overrides().size());
+			// FP2 sid-keys: 95 + the five Source-ID keys (source_id_consensus, source_id_abr_notice, source_id_safety_rules,
+			// source_identity_abr_relatch, source_resolution_single_axis), each forced off on the Original pathway.
+			Assert::AreEqual(size_t(100), OriginalPathway::Overrides().size());
 
 			const char* const billV211Keys[] = {
 				"auto_raster_diagnostics",

@@ -254,6 +254,11 @@ sourceResolutionLatchFixes=1
 sourceResolutionCutFixes=1
 sourceGeometryDetect=all
 sourceResolutionFrameBound=1
+sourceIdConsensus=off
+sourceIdAbrNotice=1
+sourceIdSafetyRules=0
+sourceIdentityAbrRelatch=0
+sourceResolutionSingleAxis=0
 activePictureStartupHold=1
 sourceResolutionEngageMaxWait=20
 sourceResolutionCrossfade=1.5
@@ -14904,6 +14909,7 @@ fp live=g38 restart=g31
 + sourceResolutionLatchFixes=0
 + sourceResolutionCutFixes=0
 + sourceResolutionFrameBound=0
++ sourceIdAbrNotice=0
 + activePictureStartupHold=0
 + pulldownFixes=0
 + timingContinuityFixes=0
@@ -20076,6 +20082,7 @@ fp live=g62 restart=g45
 + sourceResolutionLatchFixes=0
 + sourceResolutionCutFixes=0
 + sourceResolutionFrameBound=0
++ sourceIdAbrNotice=0
 + activePictureStartupHold=0
 + pulldownFixes=0
 + timingContinuityFixes=0

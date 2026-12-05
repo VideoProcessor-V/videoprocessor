@@ -459,7 +459,7 @@ namespace VideoProcessorTest
 		}
 
 		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02, P8A-04 (B9 M-1):
-		// CopyLive must copy EVERY SINGLE ONE of the 169 live-safe fields hashed by Fingerprint(..., false)
+		// CopyLive must copy EVERY SINGLE ONE of the 174 live-safe fields hashed by Fingerprint(..., false)
 		// (verified individually one-by-one so deleting any single CopyLive line fails closed naming that field)
 		// while rejecting every one of the 7 VpvSchemaValidation::IsVpvRestartKey fields.
 		TEST_METHOD(CopyLiveMatchesFingerprintForAllLiveSafeFieldsAndRejectsSevenRestartKeys)
@@ -504,7 +504,7 @@ namespace VideoProcessorTest
 					(L"CopyLive missed live-only snapshot field: " + wname).c_str());
 			};
 
-			// All 169 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
+			// All 174 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
 			checkLiveField("saturation", [](VpvRenderer::Fields& f) { f.saturation = 12; });
 			checkLiveField("saturationReplaced", [](VpvRenderer::Fields& f) { f.saturationReplaced = !f.saturationReplaced; });
 			checkLiveField("saturationConfigured", [](VpvRenderer::Fields& f) { f.saturationConfigured = 7; });
@@ -670,6 +670,12 @@ namespace VideoProcessorTest
 			checkLiveField("sourceResolutionCutFixes", [](VpvRenderer::Fields& f) { f.sourceResolutionCutFixes = !f.sourceResolutionCutFixes; });
 			checkLiveField("sourceGeometryDetect", [](VpvRenderer::Fields& f) { f.sourceGeometryDetect = (f.sourceGeometryDetect == "conventional" ? "off" : "conventional"); });
 			checkLiveField("sourceResolutionFrameBound", [](VpvRenderer::Fields& f) { f.sourceResolutionFrameBound = !f.sourceResolutionFrameBound; });
+			// FP2 (sid-keys): the five Source-ID keys are live-safe like source_resolution_frame_bound (169 + 5 = 174).
+			checkLiveField("sourceIdConsensus", [](VpvRenderer::Fields& f) { f.sourceIdConsensus = (f.sourceIdConsensus == "shadow" ? "on" : "shadow"); });
+			checkLiveField("sourceIdAbrNotice", [](VpvRenderer::Fields& f) { f.sourceIdAbrNotice = !f.sourceIdAbrNotice; });
+			checkLiveField("sourceIdSafetyRules", [](VpvRenderer::Fields& f) { f.sourceIdSafetyRules = !f.sourceIdSafetyRules; });
+			checkLiveField("sourceIdentityAbrRelatch", [](VpvRenderer::Fields& f) { f.sourceIdentityAbrRelatch = !f.sourceIdentityAbrRelatch; });
+			checkLiveField("sourceResolutionSingleAxis", [](VpvRenderer::Fields& f) { f.sourceResolutionSingleAxis = !f.sourceResolutionSingleAxis; });
 			checkLiveField("activePictureStartupHold", [](VpvRenderer::Fields& f) { f.activePictureStartupHold = !f.activePictureStartupHold; });
 			checkLiveField("sourceResolutionEngageMaxWait", [](VpvRenderer::Fields& f) { f.sourceResolutionEngageMaxWait += 2.0; });
 			checkLiveField("sourceResolutionCrossfade", [](VpvRenderer::Fields& f) { f.sourceResolutionCrossfade += 0.5; });
@@ -693,7 +699,7 @@ namespace VideoProcessorTest
 			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
 			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
 
-			Assert::AreEqual(169, liveFieldsChecked, L"Every single one of the 169 CopyLive fields must be checked individually");
+			Assert::AreEqual(174, liveFieldsChecked, L"Every single one of the 174 CopyLive fields must be checked individually");
 
 			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
 			{
@@ -712,10 +718,10 @@ namespace VideoProcessorTest
 			VpvRendererSettings::CopyLive(copiedAll, allLiveEdited);
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, false),
 				VpvRendererSettings::Fingerprint(copiedAll, false),
-				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., false)");
+				L"Combined CopyLive of all 174 mutated fields must match Fingerprint(..., false)");
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, true),
 				VpvRendererSettings::Fingerprint(copiedAll, true),
-				L"Combined CopyLive of all 169 mutated fields must match Fingerprint(..., true)");
+				L"Combined CopyLive of all 174 mutated fields must match Fingerprint(..., true)");
 
 			// Negative control: each of the 7 IsVpvRestartKey fields MUST NOT be copied by CopyLive.
 			auto checkRestartKeyNotCopied = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {

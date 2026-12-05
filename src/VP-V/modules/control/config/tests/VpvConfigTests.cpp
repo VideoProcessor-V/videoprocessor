@@ -3103,6 +3103,126 @@ namespace
 		}
 	}
 
+	// FP2 sid-keys test 14 (D:\codex\vp-handover\p3-audit\features\fp2-spec.md; red). The five Source-ID keys are live controls
+	// on the VP-V pages only (vpv.input.source_id_consensus / _abr_notice / _safety_rules, vpv.input.source_identity_abr_relatch,
+	// vpv.scaling.source_resolution_single_axis), each exactly once, with no QWidget on Bill's pages (rule 16 "VP-V settings
+	// live on VP-V's own Config pages"); the "Source identity: rules" card is used only while source_id_consensus is not off;
+	// the single-axis toggle stays editable; every key writes to [vprenderer.Default] in vpv.cfg (never Bill's file, never the
+	// base [vprenderer]), reloads, and resetting to the default removes it. Mirrors testRule32ProfileControlsRoundTripWithoutBillDuplicates.
+	// Fails on 6bd6f7e0e (runtime): no control "vpv.input.source_id_consensus" exists ("not present exactly once").
+	void testSourceIdKeysOnVpvPagesOnlyRoundTrip()
+	{
+		struct SidKey
+		{
+			const char* page;
+			const char* key;
+			const char* value;   // a non-default value (the default is the unset index 0)
+			std::vector<const char*> offers;
+		};
+		const std::vector<SidKey> keys = {
+			{ "input", "source_id_consensus", "shadow", { "off", "shadow", "on" } },
+			{ "input", "source_id_abr_notice", "off", { "on", "off" } },
+			{ "input", "source_id_safety_rules", "on", { "on", "off" } },
+			{ "input", "source_identity_abr_relatch", "on", { "on", "off" } },
+			{ "scaling", "source_resolution_single_axis", "on", { "on", "off" } },
+		};
+		const auto nameOf = [](const SidKey& k) { return Vpv::ObjectName(QString::fromLatin1(k.page) + QLatin1Char('.') + QLatin1String(k.key)); };
+		const auto aliasOf = [](const SidKey& k) { return QStringLiteral("config.vprenderer.") + QLatin1String(k.key); };
+		// Exactly one live VP-V control per key, nothing of it on Bill's pages, one non-widget coverage alias owned by the control.
+		const auto checkPlacement = [&](ConfigEditorWindow& window, QDialog& dlg)
+		{
+			auto* section = control<QWidget>(dlg, Vpv::ObjectName(QStringLiteral("section")));
+			for (const SidKey& k : keys)
+			{
+				const std::string key = k.key;
+				require(dlg.findChildren<QComboBox*>(nameOf(k)).size() == 1, (S(nameOf(k)) + " is not present exactly once").c_str());
+				int anywhere = 0;
+				for (QComboBox* box : dlg.findChildren<QComboBox*>())
+					if (box->objectName().endsWith(QLatin1Char('.') + QLatin1String(k.key))) ++anywhere;
+				require(anywhere == 1, (key + " has a control on more than one VP-V page").c_str());
+				auto* box = control<QComboBox>(dlg, nameOf(k));
+				require(section->isAncestorOf(box), (S(nameOf(k)) + " is not on the VP-V page").c_str());
+				for (const char* v : k.offers)
+					require(box->findData(QString::fromLatin1(v)) >= 0, (S(nameOf(k)) + " does not offer " + v).c_str());
+				require(window.findChild<QWidget*>(aliasOf(k)) == nullptr && dlg.findChildren<QWidget*>(aliasOf(k)).isEmpty(),
+					("a QWidget for " + key + " leaked onto Bill's pages").c_str());
+				require(dlg.findChildren<QObject*>(aliasOf(k)).size() == 1, ("expected one coverage alias for " + key).c_str());
+				require(dlg.findChild<QObject*>(aliasOf(k))->parent() == box, ("the coverage alias of " + key + " is not the control's").c_str());
+			}
+		};
+
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir, "[general]\nrenderer: VP Renderer\n[vprenderer.Default]\nquality: high\n");
+		const QString vpv = VpvPath(path);
+		const std::string billBefore = FileText(path);
+		{
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			checkPlacement(window, dlg);
+			for (const SidKey& k : keys)
+				require(control<QComboBox>(dlg, nameOf(k))->currentData().toString().isEmpty(),
+					(S(nameOf(k)) + " did not start at its unset default").c_str());
+			auto* consensus = control<QComboBox>(dlg, nameOf(keys[0]));
+			auto* singleAxis = control<QComboBox>(dlg, nameOf(keys[4]));
+			// The rules card's Feature lock: master source_id_consensus, off values "off", fallback "off" (unset = off).
+			for (size_t i = 1; i < 4; ++i)
+				require(!control<QComboBox>(dlg, nameOf(keys[i]))->isEnabled(),
+					(S(nameOf(keys[i])) + " is usable while source identity is off").c_str());
+			require(consensus->isEnabled() && singleAxis->isEnabled(), "the consensus and single-axis controls are editable");
+			consensus->setCurrentIndex(consensus->findData(QString::fromLatin1(keys[0].value)));
+			QCoreApplication::processEvents();
+			for (size_t i = 1; i < keys.size(); ++i)
+			{
+				auto* box = control<QComboBox>(dlg, nameOf(keys[i]));
+				require(box->isEnabled(), (S(nameOf(keys[i])) + " is not editable while source identity is shadow").c_str());
+				box->setCurrentIndex(box->findData(QString::fromLatin1(keys[i].value)));
+			}
+			QCoreApplication::processEvents();
+			require(control<QPushButton>(dlg, QStringLiteral("vpv.applyConfiguration"))->isEnabled(),
+				"editing the source-identity controls did not mark the VP-V sidecar document edited");
+			saveVpv(dlg);
+		}
+		{
+			ConfigFile config;
+			require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "cannot reload saved vpv.cfg");
+			const std::string billText = FileText(path);
+			for (const SidKey& k : keys)
+			{
+				std::string v;
+				require(config.TryGetString("vprenderer.default", k.key, v) && Vpv::SameValue(v, k.value),
+					(std::string(k.key) + "=" + k.value + " was not written to [vprenderer.Default]\n" + FileText(vpv)).c_str());
+				require(!config.TryGetString("vprenderer", k.key, v), (std::string(k.key) + " leaked into the base [vprenderer] section").c_str());
+				require(billText.find(k.key) == std::string::npos, (std::string(k.key) + " was written to Bill's VideoProcessor.cfg").c_str());
+			}
+			require(billText == billBefore, "saving the VP-V page changed Bill's VideoProcessor.cfg");
+			requireVpReads(path);
+		}
+		{
+			ConfigEditorWindow reopened(path, 0, true);
+			QDialog& dlg = openVpv(reopened);
+			checkPlacement(reopened, dlg);
+			for (const SidKey& k : keys)
+				require(control<QComboBox>(dlg, nameOf(k))->currentData().toString().compare(QString::fromLatin1(k.value), Qt::CaseInsensitive) == 0,
+					(std::string(k.key) + "=" + k.value + " did not reload into the VP-V UI").c_str());
+			// Back to the unset defaults: the rules and single-axis first, the master last.
+			for (size_t i = keys.size(); i-- > 0;)
+				control<QComboBox>(dlg, nameOf(keys[i]))->setCurrentIndex(0);
+			QCoreApplication::processEvents();
+			saveVpv(dlg);
+		}
+		{
+			ConfigFile cleared;
+			require(cleared.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "cannot reload cleared vpv.cfg");
+			for (const SidKey& k : keys)
+			{
+				std::string v;
+				require(!cleared.TryGetString("vprenderer.default", k.key, v),
+					("resetting " + std::string(k.key) + " to default did not remove the key\n" + FileText(vpv)).c_str());
+			}
+			requireVpReads(path);
+		}
+	}
+
 	// Rule 8 Red Team (Failure 3): legacy [vprenderer] pipeline_original_pathway migrates cleanly to [vpv],
 	// never strands in [vprenderer.profile_1] or any other section, obeys [vpv] precedence, preserves co-located
 	// renderer profile settings, and never treats a named [vprenderer.*] profile section as global [vpv].
@@ -8316,6 +8436,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: editor state fixes (queue grey, global_actions placeholder, managed grey, calibration note)", testEditorStateFixes);
 	failures += run("VP-V: Both pathways tab unlocked and queue_target under Input (CB W4-5)", testBothPathwaysTabAndQueueTargetInInput);
 	failures += run("VP-V: rule-32 profile controls round trip without Bill duplicates", testRule32ProfileControlsRoundTripWithoutBillDuplicates);
+	failures += run("VP-V: FP2 source-identity keys on VP-V pages only, round trip on [vprenderer.Default]", testSourceIdKeysOnVpvPagesOnlyRoundTrip);
 	failures += run("VP-V: legacy vprenderer pathway migrates to vpv and survives save", testLegacyVprendererPathwayMigratesToVpvAndSurvivesSave);
 	failures += run("VP-V: hoisted styles stay single-sheet and isolated from Bill pages", testHoistedStylesStaySingleSheetAndIsolatedFromBillPages);
 	failures += run("VP-V: section state frees on close and shell rebuild without dangling timers", testSectionStateFreesOnCloseAndShellRebuildWithoutDanglingTimers);
