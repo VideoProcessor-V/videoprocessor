@@ -95,6 +95,7 @@
     "src/VP-V/modules/input/source_analysis/face/tests/FaceFixture.h",
     "src/VP-V/modules/input/source_analysis/face/tests/FaceMaskTests.cpp",
     "src/VP-V/modules/input/source_analysis/face/tests/FaceMaskWarpTests.cpp",
+    "src/VP-V/modules/input/source_analysis/face/tests/FaceMaskResidueTests.cpp",
     "src/VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h",
     "src/VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h",
     "src/VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h",

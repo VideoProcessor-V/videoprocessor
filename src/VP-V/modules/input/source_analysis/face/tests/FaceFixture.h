@@ -504,7 +504,7 @@ namespace FaceFixture
 			{
 				const int head = idx / 3, s = strides[idx % 3], m = DependentHeadChannels(head);
 				std::vector<float> w(size_t(m) * 3u * size_t(s) * size_t(s));
-				std::vector<float> b(size_t(m));
+				std::vector<float> b(static_cast<size_t>(m), 0.0f);
 				for (int ch = 0; ch < m; ++ch)
 				{
 					std::fill(w.begin() + ptrdiff_t(ch) * 3 * s * s, w.begin() + ptrdiff_t(ch + 1) * 3 * s * s, DependentWeight(head, ch, s));
