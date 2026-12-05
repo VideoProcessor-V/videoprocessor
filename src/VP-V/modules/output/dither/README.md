@@ -67,7 +67,7 @@ Checked against the code 2026-10-25 (M2 step 5 + WP-13).
 
 ### Public API
 
-- `SigmaDeltaDomain.h`: `FromTarget(repr)` gives the code domain (`full`, swapchain `sample` depth, `color` depth; `supported` only for 8- to 10-bit codes). `Limits`, `ResidualBound`, `QuantiseStep`, `Ign`: a CPU model of the shader's quantiser for tests.
+- `SigmaDeltaDomain.h`: `FromTarget(repr)` gives the code domain (`full`, swapchain `sample` depth, `color` depth; `supported` only for 8- to 10-bit codes). `Limits`, `ResidualBound`, `QuantiseStep`, `Ign`: a CPU model of the shader's quantiser for tests: `QuantiseStep` mirrors the enabled branch (code_min = `CodeLimits::black` for x >= black, else min; an exact code takes no dither and no residual), `QuantiseStepDisabled` the disabled branch. `Limits` fills `black` as the shader's black_code (limited 16 * 2^(n-8), full 0).
 - `CustomHookChain.h`: the `[shader.standard.*]` GLSL hooks other than NLS (the sigma-delta among them). `Chain::Configure`, `Ensure`, `Collect(lowLatency, hooks)`, `SubmitsFile`, `IsQuantizerHook` (a hook that quantises the output clears libplacebo's dither), `MarkRuntimeFailures`. `SetHookParameter(hook, name, value)` sets a `//!PARAM` per frame.
 - `OutputEncodingRepair.h`: `Needed(hooks, errors, lutType)` and `Hook` (first at OUTPUT): re-applies the output encoding libplacebo 7.360.1 drops after a texture-input PRE_OUTPUT hook (never needed with Beta 377).
 - `SigmaDeltaVectors.h` (WP-13): `Supported()`, `Set` (VPVEC), `SetPixel` (VPPIX) through the libplacebo fork's `pl_mpv_user_shader_set_texture` (patch 0004; absent in 7.360, where the shader searches itself), and `NextVectorGuard` (B's first present takes A's carried vectors; restored after the render).
