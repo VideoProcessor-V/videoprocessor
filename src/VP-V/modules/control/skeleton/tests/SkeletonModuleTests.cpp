@@ -6816,4 +6816,152 @@ namespace SkeletonModuleTestsNs
 			b.sk.ClearExternalDemand(b.Host(), &owner);
 		}
 	};
+
+	// FP3-FBCOV F4 (fp3-fbcov-spec.md scope 4): the P15 producer's lead reduction reaches the skeleton's Fallbacks list (Ctrl+I), the
+	// list the kernels' decisions reach. The bundle's P15 producer is the real QualityPatternProducer, gated so the lane's own workers
+	// never begin a job on it (they call the overridden Begin); the test runs its jobs on this thread with the lane graph's own P15 node,
+	// so the lead is the one the queue gave the graph. RED on 0db64e0f9: no Fallbacks() on the producer and no gather in the module.
+	TEST_CLASS(SkeletonQualityPatternFallbackTests)
+	{
+	public:
+		// The default producer with the lane's entry points closed; Drive runs the real Begin + RunChunk.
+		struct GatedP15 : QualityPattern::QualityPatternProducer
+		{
+			GatedP15(const void* host, VpSkeleton::ProductId p) : QualityPattern::QualityPatternProducer(host, p) {}
+			bool Begin(const VpSkeleton::LaneJobContext&) override { return false; }
+			VpSkeleton::ChunkResult RunChunk(const VpSkeleton::LaneJobContext&, uint32_t) override { return VpSkeleton::ChunkResult::Failed; }
+			VpSkeleton::ChunkResult Drive(const VpSkeleton::LaneJobContext& job)
+			{
+				Assert::IsTrue(QualityPattern::QualityPatternProducer::Begin(job), L"Begin");
+				return QualityPattern::QualityPatternProducer::RunChunk(job, 1000u);
+			}
+		};
+
+		static SkeletonModule::QualityPatternProducerFactory Gated(std::vector<GatedP15*>& made)
+		{
+			return [&made](const void* host, VpSkeleton::ProductId p) -> std::unique_ptr<VpSkeleton::ILaneProducer> {
+				if (p != VpSkeleton::kQualityPattern)
+					return QualityPattern::DefaultProducerFactory()(host, p);
+				GatedP15* q = new GatedP15(host, p);
+				made.push_back(q);
+				return std::unique_ptr<VpSkeleton::ILaneProducer>(q);
+			};
+		}
+
+		// The lane graph of a rig fed a queue of `queue` frames, with (or without) an external reader of P15.
+		static void Start(Rig& rig, bool consumer, size_t queue, const int* owner)
+		{
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			if (consumer)
+			{
+				VpSkeleton::ConsumerDecl c;
+				c.id = 0x0F16;
+				c.name = "frame pattern reader (fallback test)";
+				VpSkeleton::AddConsume(c, VpSkeleton::kQualityPattern);
+				rig.sk.SetExternalDemand(rig.Host(), owner, std::vector<VpSkeleton::ConsumerDecl>(1, c), std::vector<VpSkeleton::ProductId>());
+			}
+			for (int64_t s = 1; s <= 3; ++s)
+				rig.Frame(s);
+			Collect(rig, queue);
+			rig.Frame(4);
+		}
+
+		// The bundle's current P15 producer among those the factory made.
+		static GatedP15* Current(Rig& rig, const std::vector<GatedP15*>& made)
+		{
+			VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
+			Assert::IsNotNull(lane);
+			for (auto it = made.rbegin(); it != made.rend(); ++it)
+				if (lane->HasProducer(*it))
+					return *it;
+			Assert::Fail(L"the bundle holds a P15 producer from the factory");
+			return nullptr;
+		}
+
+		// Runs P15 jobs on the graph's node, every summary published (as the P16 readback would) before the jobs.
+		static void Drive(Rig& rig, GatedP15& q, const VpSkeleton::Node& node, size_t jobs)
+		{
+			using VpUnit::CodingEvidence::SummaryEntry;
+			using VpUnit::CodingEvidence::SummaryRegistry;
+			SummaryRegistry::Instance().SetActive(rig.Host(), true);
+			const uint64_t lead = (std::min)(node.lead, QualityPattern::FrameRoleDetector::kMaxLeadFrames);
+			const uint64_t first = 10;
+			for (uint64_t s = first; s < first + jobs + lead; ++s)
+			{
+				SummaryEntry e;
+				e.seq = s;
+				e.epoch = 0;
+				e.summary.blockiness = s % 4u == 0u ? 1.0 : 2.0;
+				e.summary.blockiness8 = e.summary.blockiness;
+				e.summary.dominantPeriod = 8.0;
+				e.summary.frameHash32 = uint32_t(s * 2654435761u) | 1u;
+				e.sourceBits = 10;
+				SummaryRegistry::Instance().Publish(rig.Host(), e);
+			}
+			for (uint64_t s = first; s < first + jobs; ++s)
+			{
+				std::vector<uint8_t> buf(sizeof(QualityPattern::Record), 0);
+				VpSkeleton::LaneJobContext job;
+				job.node = &node;
+				job.seq = s;
+				job.out = buf.data();
+				job.outBytes = buf.size();
+				job.chainReduced = s == first;
+				Assert::IsTrue(q.Drive(job) == VpSkeleton::ChunkResult::Done, L"every summary present: one chunk");
+				QualityPattern::Record r;
+				std::memcpy(&r, buf.data(), sizeof(r));
+				Assert::AreEqual(uint8_t(lead), r.leadUsed, L"fixture: the record is made at the graph node's lead");
+			}
+		}
+
+		static void ClearSummaries(Rig& rig)
+		{
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetActive(rig.Host(), false);
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(rig.Host());
+		}
+
+		// A one-frame-short queue gives the P15 node a lead below the full one: its jobs reduce the lead and the entry is on the module's
+		// Fallbacks list. Negative control: a queue deep enough for the full lead (kMaxLeadFrames) runs the same jobs and shows no entry.
+		TEST_METHOD(AShortQueueP15LeadReductionIsOnTheFallbackList)
+		{
+			const uint8_t full = QualityPattern::FrameRoleDetector::kMaxLeadFrames;
+			const size_t jobs = QualityPattern::FrameRoleDetector::kMaxWindowFrames;
+			for (size_t queue : { size_t(full - 1u), size_t(full + 4u) })
+			{
+				std::vector<GatedP15*> made;
+				Rig rig(Lane("on"));
+				rig.sk.SetQualityPatternProducerFactory(Gated(made));
+				int owner = 0;
+				Start(rig, true, queue, &owner);
+				const std::shared_ptr<VpSkeleton::LaneState> st = rig.sk.LaneOf(rig.Host())->State();
+				Assert::IsTrue(st != nullptr && st->graph.valid);
+				const VpSkeleton::Node* node = st->graph.Find(VpSkeleton::kQualityPattern);
+				Assert::IsNotNull(node, L"fixture: a partial lead keeps P15 itself (only lead 0 substitutes P15c)");
+				const uint8_t expectLead = uint8_t((std::min)(queue, size_t(full)));
+				Assert::AreEqual(expectLead, node->lead, L"fixture: the graph's P15 lead is the queue's, up to the full lead");
+				Assert::IsFalse(HasId(rig.Lines(RE::StatusKind::Fallbacks), "frame_pattern_lead_reduced"), L"no job ran yet: nothing shown");
+
+				const VpSkeleton::Node copy = *node;
+				Drive(rig, *Current(rig, made), copy, jobs);
+				const std::vector<std::string> fb = rig.Lines(RE::StatusKind::Fallbacks);
+				if (expectLead < full)
+					Assert::IsTrue(HasId(fb, "frame_pattern_lead_reduced"), L"the short lead is shown on Ctrl+I, never silent");
+				else
+					Assert::IsFalse(HasId(fb, "frame_pattern_lead_reduced"), L"negative control: the full lead shows nothing");
+				ClearSummaries(rig);
+				rig.sk.ClearExternalDemand(rig.Host(), &owner);
+			}
+			// Negative control: without a reader of P15 there is no P15 node and no job, so the list has no entry (the TD-off identity).
+			std::vector<GatedP15*> made;
+			Rig rig(Lane("on"));
+			rig.sk.SetQualityPatternProducerFactory(Gated(made));
+			Start(rig, false, size_t(full - 1u), nullptr);
+			const std::shared_ptr<VpSkeleton::LaneState> st = rig.sk.LaneOf(rig.Host())->State();
+			Assert::IsTrue(st != nullptr && st->graph.valid);
+			Assert::IsFalse(st->graph.Has(VpSkeleton::kQualityPattern) || st->graph.Has(VpSkeleton::kQualityPatternCausal));
+			Assert::IsFalse(made.empty(), L"fixture: the idle P15 producer exists");
+			Assert::IsFalse(HasId(rig.Lines(RE::StatusKind::Fallbacks), "frame_pattern_lead_reduced"));
+		}
+	};
 }
