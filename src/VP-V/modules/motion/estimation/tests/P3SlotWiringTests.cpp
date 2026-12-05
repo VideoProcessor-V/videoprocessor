@@ -11,7 +11,8 @@
 // VectorEngine::P3AheadCounts() returning { slotMade, renderMade, sourceNotServed }, the Ctrl+I line
 // "P3 ahead: N made in the slot, M at render (<top cause>)".
 // NOT PINNED (assumed; every such call is in namespace Seam below, so the integrator maps blue's names in ONE place):
-//   - header VP-V/modules/motion/estimation/VectorEngineLaneAhead.h declares VectorEngineLaneAhead;
+//   (integrator ruling 2026-12-05: the names below are the implemented ones; P3AheadCounts() returns LaneAhead::P3AheadTally)
+//   - header VP-V/modules/motion/estimation/VectorEngineLaneAhead.h declares VectorEngineLaneAhead and LaneAhead::EstimateFn;
 //   - VectorEngine::BindLaneAheadForTesting(SpareHost*, LaneAhead::AcquireFn, EstimateFn): the host's SpareOf(host), the memo's Acquire
 //     binding (production: LaneAhead::AcquireThrough(MemoOf(host))) and the matcher call the engine side makes (production: the ONE
 //     matcher through the renderer's estimate state). CPU tests have no GPU matcher and no P13 owner, so both are fakes here;
@@ -32,6 +33,9 @@
 //     (the old render path) -> renderMade + 1 and the fake matcher runs twice for one pair.
 //   UnservedSlotPlanesAreCountedAndTheRenderEstimatesVisibly: base counts nothing. Control: drop the sourceNotServed counter or the
 //     Ctrl+I line -> the counter / line assertions fail.
+//   P3AheadRaisesTheLaneOnlyWhileTheKeyIsOnAndTheMatcherRuns: base raises nothing for P3 (no "P3 ahead" demand entry). Control: key
+//     auto (default) / off, matcher stopped and Original raise nothing; drop the ClearExternalDemand on stop / Original / teardown -> the
+//     raise stays (the lane would stay up for a consumer that no longer runs).
 // Bars are derived (no fitted numbers): the render frame N's queue holds N+1 .. N+1+queuedAfterNext; LaneAhead::Decide gives
 // depth = min(RingCapacity(kDepthMin), queuedAfterNext) = 1 pair for queuedAfterNext 1, so ONE slot estimate of the pair after the render
 // frame's next pair, (N+1, N+2) (ILaneAheadEngine::PairFrom(0)); every count is the number of slots / renders the test drives.
@@ -43,6 +47,8 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/motion/estimation/LaneAheadSpareWork.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
@@ -51,6 +57,8 @@
 #include "CppUnitTest.h"
 
 #include <cstdint>
+#include <cstring>
+#include <map>
 #include <functional>
 #include <memory>
 #include <string>
@@ -75,7 +83,7 @@ namespace P3SlotWiringTest
 		using VpSkeleton::ProductId;
 		using VpSkeleton::SpareHost;
 
-		using EstimateFn = std::function<double(const EntryKey&, int, const AcquireResult&, const AcquireResult&)>;
+		using VpMotion::LaneAhead::EstimateFn;   // VectorEngineLaneAhead.h: the slot's matcher call
 
 		// ---- Seam: the ONLY calls into names the spec did not pin (see the file header) -------------------------------------------
 		namespace Seam
@@ -174,6 +182,95 @@ namespace P3SlotWiringTest
 		bool Contains(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
 
 		std::wstring W(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+		// The lane raise (integrator ruling 2026-12-05): IExternalDemand::SetRaisingExternalDemand with reason "P3 ahead" and the P3
+		// ahead consumer id while the key resolves on and the matcher runs; ClearExternalDemand withdraws it.
+		constexpr uint16_t kP3AheadConsumerId = 0x5033;
+		const char* const kP3AheadReason = "P3 ahead";
+
+		// Records the demand entries per owner; an entry is a P3 raise when its reason is "P3 ahead" and it names the P3 consumer.
+		class RecordingDemand : public Vpv::Skeleton::IExternalDemand
+		{
+		public:
+			struct Entry
+			{
+				const void* host = nullptr;
+				bool raising = false;
+				std::string reason;
+				std::vector<uint16_t> consumerIds;
+			};
+			std::map<const void*, Entry> entries;   // by owner; erased by ClearExternalDemand
+			int clears = 0;
+
+			void SetExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
+				const std::vector<VpSkeleton::ProductId>&) override
+			{
+				Note(host, owner, consumers, false, std::string());
+			}
+			void SetRaisingExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
+				const std::vector<VpSkeleton::ProductId>&, const std::string& reason) override
+			{
+				Note(host, owner, consumers, true, reason);
+			}
+			void ClearExternalDemand(const void*, const void* owner) override
+			{
+				++clears;
+				entries.erase(owner);
+			}
+			// The live P3 raises for `host` (0 or 1 expected).
+			int P3Raises(const void* host) const
+			{
+				int n = 0;
+				for (const auto& e : entries)
+				{
+					const Entry& x = e.second;
+					bool names = false;
+					for (uint16_t id : x.consumerIds) names = names || id == kP3AheadConsumerId;
+					if (x.host == host && x.raising && x.reason == kP3AheadReason && names) ++n;
+				}
+				return n;
+			}
+
+		private:
+			void Note(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers, bool raising,
+				const std::string& reason)
+			{
+				if (consumers.empty()) { entries.erase(owner); return; }   // an empty list raises nothing (SkeletonFacts.h)
+				Entry e;
+				e.host = host;
+				e.raising = raising;
+				e.reason = reason;
+				for (const VpSkeleton::ConsumerDecl& c : consumers) e.consumerIds.push_back(c.id);
+				entries[owner] = e;
+			}
+		};
+
+		class RecordingDemandModule : public Vpv::Hub::ISkeletonModule
+		{
+		public:
+			explicit RecordingDemandModule(RecordingDemand* d) : demand_(d) {}
+			const char* Name() const override { return "test.cfa3b.p3_ahead_demand"; }
+			void* Query(const char* iid) override
+			{
+				return iid != nullptr && std::strcmp(iid, Vpv::Skeleton::kExternalDemandQueryId) == 0
+					? static_cast<Vpv::Skeleton::IExternalDemand*>(demand_) : nullptr;
+			}
+
+		private:
+			RecordingDemand* demand_;
+		};
+
+		struct DemandHubScope
+		{
+			explicit DemandHubScope(RecordingDemand* d)
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new RecordingDemandModule(d)));
+			}
+			~DemandHubScope() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+			DemandHubScope(const DemandHubScope&) = delete;
+			DemandHubScope& operator=(const DemandHubScope&) = delete;
+		};
 	}
 
 	TEST_CLASS(P3SlotWiringTests)
@@ -342,6 +439,60 @@ namespace P3SlotWiringTest
 			Assert::IsTrue(Contains(line, want), W("Ctrl+I line from the counters: " + line).c_str());
 			const std::string cause = VpMotion::LaneAhead::ReasonName(Reason::SourceNotServed);
 			Assert::IsTrue(Contains(line, cause), W("the top cause is named: " + line).c_str());
+		}
+
+		// Integrator ruling 2026-12-05: the analysis lane is raised on demand (reason "P3 ahead", consumer 0x5033) ONLY while the key
+		// resolves on and the matcher runs, and withdrawn when either stops, in the Original pathway and at engine teardown. Defaults stay:
+		// key auto without the S1 acceptance row and key off raise nothing (analysis_lane is never flipped; the raise is the demand entry).
+		TEST_METHOD(P3AheadRaisesTheLaneOnlyWhileTheKeyIsOnAndTheMatcherRuns)
+		{
+			RecordingDemand demand;
+			DemandHubScope hub(&demand);   // outlives the engine: teardown's withdrawal reaches it
+			int renderer = 0;              // the renderer's host key
+			const void* const host = &renderer;
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			PublishQueue(board);
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			{
+				VectorEngine engine(host);
+				engine.SetQueueWindowBoard(&board);
+				Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+
+				Input dflt = OnFacts();
+				dflt.key = SpareKey::Auto;
+				dflt.autoAccepted = false;
+				Seam::Update(engine, dflt, kRenderFrame, false);
+				Assert::AreEqual(0, demand.P3Raises(host), L"key auto (default, no acceptance row): no raise");
+				Input off = OnFacts();
+				off.key = SpareKey::Off;
+				Seam::Update(engine, off, kRenderFrame + 1, false);
+				Assert::AreEqual(0, demand.P3Raises(host), L"key off: no raise");
+				Input idle = OnFacts();
+				idle.matcherActive = false;
+				Seam::Update(engine, idle, kRenderFrame + 2, false);
+				Assert::AreEqual(0, demand.P3Raises(host), L"key on, matcher not running: no raise");
+
+				Seam::Update(engine, OnFacts(), kRenderFrame + 3, false);
+				Assert::AreEqual(1, demand.P3Raises(host), L"key on + matcher running: ONE raise named \"P3 ahead\" for consumer 0x5033");
+				Seam::Update(engine, OnFacts(), kRenderFrame + 4, false);
+				Assert::AreEqual(1, demand.P3Raises(host), L"a repeat decision keeps one raise");
+
+				Seam::Update(engine, idle, kRenderFrame + 5, false);
+				Assert::AreEqual(0, demand.P3Raises(host), L"the matcher stopping withdraws the raise");
+				Seam::Update(engine, OnFacts(), kRenderFrame + 6, false);
+				Assert::AreEqual(1, demand.P3Raises(host), L"raised again (the control is live)");
+				Seam::Update(engine, off, kRenderFrame + 7, false);
+				Assert::AreEqual(0, demand.P3Raises(host), L"the key turned off withdraws the raise");
+				Seam::Update(engine, OnFacts(), kRenderFrame + 8, false);
+				Assert::AreEqual(1, demand.P3Raises(host));
+				Seam::Update(engine, OnFacts(), kRenderFrame + 9, true);
+				Assert::AreEqual(0, demand.P3Raises(host), L"Original pathway: withdrawn, never raised");
+				Seam::Update(engine, OnFacts(), kRenderFrame + 10, false);
+				Assert::AreEqual(1, demand.P3Raises(host), L"raised at teardown");
+			}
+			Assert::AreEqual(0, demand.P3Raises(host), L"engine teardown withdraws the raise (no lane kept up for a dead engine)");
 		}
 	};
 }
