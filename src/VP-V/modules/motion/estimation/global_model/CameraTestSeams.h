@@ -169,6 +169,23 @@ namespace CameraModel
 			return false;
 		}
 
+		// R-H2 (camera fix 2026-11-28): the next `count` non-blocking GPU collects of the fit worker's R3 report "not finished yet"
+		// (a GPU slower than the pair period). Unarmed = one relaxed load reading 0, zero behaviour change.
+		inline std::atomic<int>& GpuCollectNotReadyArmed()
+		{
+			static std::atomic<int> armed{ 0 };
+			return armed;
+		}
+		inline bool TakeGpuCollectNotReady()
+		{
+			std::atomic<int>& a = GpuCollectNotReadyArmed();
+			int n = a.load(std::memory_order_relaxed);
+			while (n > 0)
+				if (a.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+					return true;
+			return false;
+		}
+
 		class ScopedComposeFail
 		{
 		public:

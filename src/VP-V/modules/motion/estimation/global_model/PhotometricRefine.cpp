@@ -138,6 +138,7 @@ namespace CameraModel
 		case RefineStatus::SkippedNoLuma: return "skipped: no luma pair";
 		case RefineStatus::SkippedFewPixels: return "skipped: too few gradient pixels";
 		case RefineStatus::SkippedModel: return "skipped: no usable model";
+		case RefineStatus::SkippedLate: return "skipped: the GPU refine was later than the pair period";
 		}
 		return "?";
 	}

@@ -72,6 +72,9 @@ namespace CameraLink
 	public:
 		explicit CameraFitProducer(const CameraModel::Config& config = CameraModel::Config(), FitCounters* counters = nullptr);
 
+		// R-L3: the configuration the running fitter was built with (immutable after construction; any thread).
+		const CameraModel::Config& FitConfig() const { return m_fitter.GetConfig(); }
+
 		// ---- any thread (the reader hooks, the render thread) ----
 		void NoteReset() { m_resetGen.fetch_add(1, std::memory_order_acq_rel); }
 		void NoteTiming() { m_timingGen.fetch_add(1, std::memory_order_acq_rel); }

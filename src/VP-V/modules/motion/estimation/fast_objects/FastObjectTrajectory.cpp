@@ -1515,8 +1515,7 @@ namespace FastObjects
 				continue;
 			if ((cb.nearLargeObject && !cb.recoveredFromP8Split) || (pb.nearLargeObject && !pb.recoveredFromP8Split))
 				continue;
-			if (cb.circularity < static_cast<float>(kLargeBallMinCircularity) ||
-				pb.circularity < static_cast<float>(kLargeBallMinCircularity))
+			if (!IsBallLike(cb) || !IsBallLike(pb))
 				continue;
 			const bool strongSnr = (cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
 				pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
@@ -2687,8 +2686,8 @@ namespace FastObjects
 				return false;
 			if (b.nearLargeObject && !b.recoveredFromP8Split)
 				return false;
-			return (b.circularity >= static_cast<float>(kLargeBallMinCircularity)) &&
-				(b.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			const bool compact = b.circularity >= static_cast<float>(kLargeBallMinCircularity);
+			return (compact && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma)) || IsStrongStreak(b);
 		};
 
 		// Count unassociated ball-like candidates first: promote compact open-air / P8-split balls ahead of

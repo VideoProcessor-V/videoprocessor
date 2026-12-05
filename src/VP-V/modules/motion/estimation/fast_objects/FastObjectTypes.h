@@ -526,6 +526,20 @@ namespace FastObjects
 		bool hasMaskBits = false;
 	};
 
+	// A motion-blurred fast ball is a streak, not a disc: its deconvolved length exceeds its radius and it is a strong (>= 6 sigma)
+	// detection. The circularity gate alone drops it, so the streak is a ball candidate in its own right (D2). Stage A measures
+	// streakLenPx; nothing here is a new constant.
+	inline bool IsStrongStreak(const BlobCandidate& b)
+	{
+		return b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma);
+	}
+
+	// Ball-like = compact (circularity) OR a strong streak.
+	inline bool IsBallLike(const BlobCandidate& b)
+	{
+		return b.circularity >= static_cast<float>(kLargeBallMinCircularity) || IsStrongStreak(b);
+	}
+
 	struct FastObjectTrack
 	{
 		uint32_t id = 0;
