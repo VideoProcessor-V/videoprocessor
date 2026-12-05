@@ -10,9 +10,14 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 
 // Efficiency timer plan (audit 2026-10-24 section 4): the renderer side of VP-V/core/PassTimers.h.
 // The host gets one-line call sites only (vp-host-call-sites-only):
@@ -36,6 +41,7 @@ namespace PassTimerHook
 
 		bool BeginFrame()
 		{
+			ServeReadoutRequest();
 			sampling = sampler.Take(frames++);
 			// Compute-once pass attribution times every refresh while it is on (one flag load when off).
 			if (ComputeOnce::Enabled())
@@ -118,7 +124,38 @@ namespace PassTimerHook
 			return text;
 		}
 
+		// CF-D C (tools): a full readout for the bench (VpScaleRender, module command pass_timers/readout). The statistics map is only touched on
+		// the render thread, so another thread posts a request and BeginFrame (render thread) formats it; the statistics are NOT cleared. Returns
+		// the Readout text, or empty when no refresh served the request within timeoutMs (the caller must treat that as a failure).
+		std::string RequestReadout(unsigned timeoutMs)
+		{
+			const uint32_t ticket = readoutRequested.fetch_add(1) + 1;
+			const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+			while (readoutServed.load() != ticket && std::chrono::steady_clock::now() < end)
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			if (readoutServed.load() != ticket)
+				return std::string();
+			std::lock_guard<std::mutex> guard(readoutMutex);
+			return readoutText;
+		}
+
 	private:
+		void ServeReadoutRequest()
+		{
+			const uint32_t want = readoutRequested.load();
+			if (want == readoutServed.load())
+				return;
+			const std::string text = acc.Readout(sampler.EveryN(), (std::numeric_limits<size_t>::max)());
+			{
+				std::lock_guard<std::mutex> guard(readoutMutex);
+				readoutText = text;
+			}
+			readoutServed.store(want);
+		}
+		std::atomic<uint32_t> readoutRequested{ 0 };
+		std::atomic<uint32_t> readoutServed{ 0 };
+		std::mutex readoutMutex;
+		std::string readoutText;
 		void (*chainCallback)(void*, const struct pl_render_info*) = nullptr;
 		void* chainPriv = nullptr;
 		PassTimers::CpuSplit split;
