@@ -5,6 +5,8 @@
 // The libplacebo glue of GpuAttribution.h (iface-L-DET section 2).
 //   GpuAttribution::Watch(dispatch, "owner");   one line after a VP pl_dispatch_create
 //   GpuAttribution::NoteRenderPass(info);         the PassTimerHook info_callback (passes inside pl_render_image)
+//   GpuAttribution::OwnerScope scope("owner");    the first line of a VP C++ render hook that dispatches on params->dispatch
+//                                                 (never Watch() the renderer's dispatch: it would replace libplacebo's own callback)
 // Watch installs the pl_dispatch callback only while ComputeOnce::Enabled() (otherwise nothing is installed and
 // libplacebo keeps its timers off for that dispatch): the off cost is the one flag load at creation.
 
@@ -38,6 +40,6 @@ namespace GpuAttribution
 	inline void NoteRenderPass(const struct pl_render_info* info)
 	{
 		if (info)
-			NoteDispatchInfo(info->pass, nullptr);
+			NoteDispatchInfo(info->pass, detail::ScopeOwner());   // null outside a VP hook's OwnerScope
 	}
 }
