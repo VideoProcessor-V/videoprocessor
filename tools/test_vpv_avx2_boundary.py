@@ -68,18 +68,54 @@ def _in_runtime_cpuid_noinline(text: str, pos: int) -> bool:
     return False
 
 
+AVX_MACROS = r"__AVX(?:2|512\w*)?__"
+_DEFINED_AVX = r"defined\s*(?:\(\s*" + AVX_MACROS + r"\s*\)|\s+" + AVX_MACROS + r"\b)"
+_POSITIVE_TERM = re.compile(r"^\(?\s*" + _DEFINED_AVX + r"\s*\)?$")
+_NEGATED_EXPR = re.compile(r"^\(?\s*!\s*" + _DEFINED_AVX + r"\s*\)?$")
+_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b([^\n]*)", flags=re.M)
+
+
+def _implies_avx(kind: str, expr: str) -> bool:
+    """True when the branch condition being TRUE implies an AVX build (conservative: `||` never does)."""
+    expr = expr.strip()
+    if kind == "ifdef":
+        return re.fullmatch(AVX_MACROS, expr) is not None
+    if kind == "ifndef" or "||" in expr:
+        return False
+    return any(_POSITIVE_TERM.match(term.strip()) for term in expr.split("&&"))
+
+
+def _false_implies_avx(kind: str, expr: str) -> bool:
+    """True when the branch condition being FALSE implies an AVX build (`!defined(__AVX__)`, `#ifndef __AVX__`)."""
+    expr = expr.strip()
+    if kind == "ifndef":
+        return re.fullmatch(AVX_MACROS, expr) is not None
+    if kind in ("if", "elif"):
+        return _NEGATED_EXPR.match(expr) is not None
+    return False
+
+
 def _has_avx_guard(text: str, pos: int) -> bool:
-    before = text[:pos]
-    depth = 0
-    for m in re.finditer(r"^\s*#\s*(if\b[^\n]*|ifdef\b[^\n]*|ifndef\b[^\n]*|endif\b)", before, flags=re.M):
-        tok = m.group(1)
-        if tok.startswith("endif"):
-            depth = max(0, depth - 1)
-        elif "__AVX__" in tok and not tok.startswith("ifndef"):
-            depth += 1
-        elif depth > 0:
-            depth += 1
-    return depth > 0 or _in_runtime_cpuid_noinline(text, pos)
+    """True when `pos` lies in a preprocessor branch that can only be compiled for AVX, or in a runtime-gated helper.
+
+    Each open #if level is a frame: whether its current branch is guarded, and whether reaching a later #elif/#else
+    already implies AVX (a previous condition was `!defined(__AVX__)`). Any guarded frame on the stack guards pos."""
+    stack: list[dict] = []
+    for m in _DIRECTIVE.finditer(text[:pos]):
+        kind, expr = m.group(1), m.group(2)
+        if kind in ("if", "ifdef", "ifndef"):
+            stack.append({"guarded": _implies_avx(kind, expr), "rest_avx": _false_implies_avx(kind, expr)})
+        elif not stack:
+            continue
+        elif kind == "elif":
+            frame = stack[-1]
+            frame["guarded"] = frame["rest_avx"] or _implies_avx(kind, expr)
+            frame["rest_avx"] = frame["rest_avx"] or _false_implies_avx(kind, expr)
+        elif kind == "else":
+            stack[-1]["guarded"] = stack[-1]["rest_avx"]
+        else:
+            stack.pop()
+    return any(f["guarded"] for f in stack) or _in_runtime_cpuid_noinline(text, pos)
 
 
 def check_props_file(path: Path) -> list[str]:
