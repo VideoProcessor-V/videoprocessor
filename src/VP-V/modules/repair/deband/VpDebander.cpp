@@ -1149,79 +1149,78 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			{
 				if (cropServe)
 				{
-					// E3b: the CROP variants of the active picture rect (luma pixels): nothing outside the rect enters a measure, so the bars
-					// never bleed (S5-H1). A decline keeps today's private path with its reason (never a silent read of the uncropped product).
+					// E3b: the CROP variants of the active picture rect: nothing outside the rect enters a measure, so the bars never bleed
+					// (S5-H1). A decline keeps the shader's neutral read with its reason (never a silent read of the uncropped product).
+					// CF-D A: P11 / P12 are asked at the NATIVE luma size (the grid the lane and the P13 source ring are on) with the rect
+					// converted to native pixels, and sampled through the same toField mapping the uncropped lane read uses; a re-based
+					// plane (field scale != 1) needs no separate case. The kEdgeMap request below stays on the luma plane's own pixels.
 					const int lw = luma->params.w, lh = luma->params.h;
-					const bool fieldIsLuma = std::fabs(params.fieldScale - 1.0) < 1e-9 && nativeH == lh;
-					if (!fieldIsLuma)
-						p11Why = "P11 crop variant not asked: the field scale is not 1 (the crop grid is on the luma plane's own pixels)";
+					GrainSplit::Gpu::ActiveRect nativeRect;
+					nativeRect.x0 = (std::max)(0, (std::min)(nativeW - 1, static_cast<int>(std::floor(lumaRect.x0 * (double(nativeW) / lw)))));
+					nativeRect.y0 = (std::max)(0, (std::min)(nativeH - 1, static_cast<int>(std::floor(lumaRect.y0 * (double(nativeH) / lh)))));
+					nativeRect.x1 = (std::max)(nativeRect.x0 + 1, (std::min)(nativeW, static_cast<int>(std::ceil(lumaRect.x1 * (double(nativeW) / lw)))));
+					nativeRect.y1 = (std::max)(nativeRect.y0 + 1, (std::min)(nativeH, static_cast<int>(std::ceil(lumaRect.y1 * (double(nativeH) / lh)))));
+					if (GrainSplit::Gpu::IsFull(nativeRect, nativeW, nativeH))
+						nativeRect = fullRect;
+					memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu,
+						Vpv::Regions::P11VariantFor(nativeW, nativeH, nativeRect));
+					const Vpv::Regions::P11CropProduct* cp = Vpv::Regions::P11CropOf(memoP11);
+					pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
+					if (cp == nullptr)
+					{
+						const std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);
+						p11Why = std::string("P11 crop variant unavailable (") + VpSkeleton::Token(memoP11.cause)
+							+ (detail.empty() ? ")" : ": " + detail + ")");
+					}
+					else if (!Vpv::Regions::P11CropMatches(*cp, nativeRect) || cp->block != regionBlock)
+						p11Why = "P11 crop product is stamped for another rect or block size (not read)";
+					else if (s1 == nullptr || !s1->params.sampleable || s1->params.w != cp->gw || s1->params.h != cp->gh
+						|| s1->params.format == nullptr || s1->params.format->num_components < 3)
+						p11Why = "P11 crop re_s1 texture missing/unusable";
 					else
 					{
-						memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu,
-							Vpv::Regions::P11VariantFor(lw, lh, lumaRect));
-						const Vpv::Regions::P11CropProduct* cp = Vpv::Regions::P11CropOf(memoP11);
-						pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
-						if (cp == nullptr)
-						{
-							const std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);
-							p11Why = std::string("P11 crop variant unavailable (") + VpSkeleton::Token(memoP11.cause)
-								+ (detail.empty() ? ")" : ": " + detail + ")");
-						}
-						else if (!Vpv::Regions::P11CropMatches(*cp, lumaRect) || cp->block != regionBlock)
-							p11Why = "P11 crop product is stamped for another rect or block size (not read)";
-						else if (s1 == nullptr || !s1->params.sampleable || s1->params.w != cp->gw || s1->params.h != cp->gh
-							|| s1->params.format == nullptr || s1->params.format->num_components < 3)
-							p11Why = "P11 crop re_s1 texture missing/unusable";
-						else
-						{
-							p11TensorTex = s1;
-							p11Crop = true;
-							const double spanX = static_cast<double>(regionBlock) * static_cast<double>(cp->gw);
-							const double spanY = static_cast<double>(regionBlock) * static_cast<double>(cp->gh);
-							p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
-							p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
-							p11Org[0] = static_cast<float>(static_cast<double>(lumaRect.x0) / spanX);
-							p11Org[1] = static_cast<float>(static_cast<double>(lumaRect.y0) / spanY);
-						}
-						if (!p11Crop)
-							memoP11 = VpSkeleton::AcquireResult();
+						p11TensorTex = s1;
+						p11Crop = true;
+						const double spanX = static_cast<double>(regionBlock) * static_cast<double>(cp->gw);
+						const double spanY = static_cast<double>(regionBlock) * static_cast<double>(cp->gh);
+						p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
+						p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
+						p11Org[0] = static_cast<float>(static_cast<double>(nativeRect.x0) / spanX);
+						p11Org[1] = static_cast<float>(static_cast<double>(nativeRect.y0) / spanY);
 					}
+					if (!p11Crop)
+						memoP11 = VpSkeleton::AcquireResult();
 					// E3b-2: the P12 crop owner (computed from the P11 crop product of the same rect, its own per-rect one-pole). A decline
-					// keeps the private JND path and says why (never the uncropped product).
-					if (!fieldIsLuma)
-						p12Why = "P12 crop variant not asked: the field scale is not 1 (the crop grid is on the luma plane's own pixels)";
+					// says why (never the uncropped product).
+					memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
+						Vpv::Regions::P12VariantFor(nativeW, nativeH, nativeRect));
+					const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
+					pl_tex s12c = lp != nullptr ? lp->light : nullptr;
+					if (lp == nullptr)
+					{
+						const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
+						p12Why = std::string("P12 crop variant unavailable (") + VpSkeleton::Token(memoP12.cause)
+							+ (detail.empty() ? ")" : ": " + detail + ")");
+					}
+					else if (!Vpv::Regions::P12CropMatches(*lp, nativeRect) || lp->block != regionBlock)
+						p12Why = "P12 crop product is stamped for another rect or block size (not read)";
+					else if (s12c == nullptr || !s12c->params.sampleable || s12c->params.w != lp->gw || s12c->params.h != lp->gh
+						|| s12c->params.format == nullptr || s12c->params.format->num_components < 4)
+						p12Why = "P12 crop light-level texture missing/unusable";
 					else
 					{
-						memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
-							Vpv::Regions::P12VariantFor(lw, lh, lumaRect));
-						const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
-						pl_tex s12c = lp != nullptr ? lp->light : nullptr;
-						if (lp == nullptr)
-						{
-							const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
-							p12Why = std::string("P12 crop variant unavailable (") + VpSkeleton::Token(memoP12.cause)
-								+ (detail.empty() ? ")" : ": " + detail + ")");
-						}
-						else if (!Vpv::Regions::P12CropMatches(*lp, lumaRect) || lp->block != regionBlock)
-							p12Why = "P12 crop product is stamped for another rect or block size (not read)";
-						else if (s12c == nullptr || !s12c->params.sampleable || s12c->params.w != lp->gw || s12c->params.h != lp->gh
-							|| s12c->params.format == nullptr || s12c->params.format->num_components < 4)
-							p12Why = "P12 crop light-level texture missing/unusable";
-						else
-						{
-							p12LightTex = s12c;
-							p12Crop = true;
-							const double spanX = static_cast<double>(regionBlock) * static_cast<double>(lp->gw);
-							const double spanY = static_cast<double>(regionBlock) * static_cast<double>(lp->gh);
-							p12Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
-							p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
-							p12Org[0] = static_cast<float>(static_cast<double>(lumaRect.x0) / spanX);
-							p12Org[1] = static_cast<float>(static_cast<double>(lumaRect.y0) / spanY);
-							++jndHits;
-						}
-						if (!p12Crop)
-							memoP12 = VpSkeleton::AcquireResult();
+						p12LightTex = s12c;
+						p12Crop = true;
+						const double spanX = static_cast<double>(regionBlock) * static_cast<double>(lp->gw);
+						const double spanY = static_cast<double>(regionBlock) * static_cast<double>(lp->gh);
+						p12Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
+						p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
+						p12Org[0] = static_cast<float>(static_cast<double>(nativeRect.x0) / spanX);
+						p12Org[1] = static_cast<float>(static_cast<double>(nativeRect.y0) / spanY);
+						++jndHits;
 					}
+					if (!p12Crop)
+						memoP12 = VpSkeleton::AcquireResult();
 					if (!p12Crop)
 					{
 						++jndFallbacks;
