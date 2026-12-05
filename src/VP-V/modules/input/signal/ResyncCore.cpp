@@ -1941,15 +1941,4 @@ void Reader::OnChange(const VpIndicator::Indicator& ind, const VpIndicator::Indi
         m_observer(kName, c.seq);
 }
 
-const char* ModeName(Mode m)
-{
-    switch (m) {
-    case Mode::Tunnel: return "tunnel";
-    case Mode::Lldv: return "lldv";
-    case Mode::Hdr10: return "hdr10";
-    case Mode::Sdr: return "sdr";
-    }
-    return "tunnel";
-}
-
 } // namespace VpDvResync
