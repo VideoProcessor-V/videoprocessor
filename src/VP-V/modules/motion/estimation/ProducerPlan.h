@@ -31,7 +31,7 @@ namespace VpMotion
 			bool dejudderPresent = false;          // the de-judder's matcher exists
 			// MOA-9: the vector_demand setting (the ONE motion-engine switch). false: no producer is wanted and none is kept, whatever the
 			// de-judder or the other consumers hold (default true = the decision without the switch).
-			bool vectorDemandOn = true;
+			bool vectorDemandEnabled = true;
 			bool producerExists = false;           // a producer object is held
 			bool producerRunning = false;          // ... and its worker runs (meaningful with producerExists)
 			bool producerRecovering = false;       // GEM-112: producer is inside its own 3-strike backoff recovery (do not kill prematurely)
@@ -57,9 +57,9 @@ namespace VpMotion
 		inline LifecycleOutput Lifecycle(const LifecycleInput& in)
 		{
 			LifecycleOutput out;
-			const bool vectorProducer = in.vectorDemandOn && in.vectorProducer && in.opticalFlow && in.motionAheadFrames > 0 &&
+			const bool vectorProducer = in.vectorDemandEnabled && in.vectorProducer && in.opticalFlow && in.motionAheadFrames > 0 &&
 				(!in.lowLatency || in.vectorLowLatencyAllowed);
-			const bool dejudderPresent = in.dejudderPresent && in.vectorDemandOn;   // MOA-9: no engine, no de-judder consumer of it
+			const bool dejudderPresent = in.dejudderPresent && in.vectorDemandEnabled;   // MOA-9: no engine, no de-judder consumer of it
 			out.wanted = (dejudderPresent && in.opticalFlow && in.motionAheadFrames > 0 && !in.lowLatency) || vectorProducer ||
 				(in.onDemandWanted && dejudderPresent && in.opticalFlow && (!in.lowLatency || in.queueAheadCapacity >= 1));
 			if (out.wanted && !in.producerExists && (!in.startFailedLatched || in.retryDue) && !in.backoffActive && in.gpuAvailable)
@@ -74,7 +74,7 @@ namespace VpMotion
 			}
 			else if (!out.wanted)
 			{
-				const bool onlyReleased = in.vectorDemandOn && !in.dejudderPresent && in.opticalFlow && in.motionAheadFrames > 0 && !in.lowLatency;
+				const bool onlyReleased = in.vectorDemandEnabled && !in.dejudderPresent && in.opticalFlow && in.motionAheadFrames > 0 && !in.lowLatency;
 				out.keepBriefly = in.producerExists && in.producerRunning && onlyReleased;   // never a dead one
 				if (in.producerExists && !out.keepBriefly)
 					out.action = Action::Stop;
@@ -95,7 +95,7 @@ namespace VpMotion
 			bool vectorLowLatencyAllowed = false;
 			// Batch B fold: vectorBackward (vectorDemand.mode == Backward) is retired with the backward pairs.
 			bool vectorProducer = false;           // vectorDemand.producer
-			bool vectorDemandOn = true;            // MOA-9: the vector_demand setting; false = no motion consumer (the de-judder's own demand ignored)
+			bool vectorDemandEnabled = true;            // MOA-9: the vector_demand setting; false = no motion consumer (the de-judder's own demand ignored)
 			bool dejudderEstimating = false;       // the de-judder's reason is Active / NoNextFrame / NextFrameDiffers
 			// SK-MV warm engine (owner MUST KEEP): a STANDING demand, true whenever the de-judder is enabled (its matcher exists), whether
 			// or not it is estimating this frame. The shared engine is the de-judder's only optical-flow source now, so the producer keeps
@@ -118,7 +118,7 @@ namespace VpMotion
 		inline DepthOutput Depth(const DepthInput& in)
 		{
 			DepthOutput out;
-			out.motionConsumer = in.vectorDemandOn && (in.dejudderEstimating || in.vectorProducer || in.dejudderStanding);
+			out.motionConsumer = in.vectorDemandEnabled && (in.dejudderEstimating || in.vectorProducer || in.dejudderStanding);
 			out.ahead = MotionAhead::Decide(
 				MotionAhead::DepthAt(in.motionAheadFrames, in.sourceHz, in.generalRateFixes),
 				in.lowLatency && !in.vectorLowLatencyAllowed,
