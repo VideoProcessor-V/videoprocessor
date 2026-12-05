@@ -382,6 +382,12 @@
     <ClCompile Include="..\VP-V\modules\repair\deband\tests\DebandSharedGrainOnlyTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\deband\tests\DebandRgbSharedProductsTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\repair\deband\tests\DebandRebasedSlotPlanesTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\repair\temporal_detail\tests\TemporalDetailModelTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -1225,6 +1231,7 @@
     <ClInclude Include="..\VP-V\tests\support\DispatchPassCensus.h" />
     <ClInclude Include="..\VP-V\tests\support\LightLevelKernelRig.h" />
     <ClInclude Include="..\VP-V\tests\support\DebandSharedProductsRig.h" />
+    <ClInclude Include="..\VP-V\tests\support\DebandRgbRebasedRig.h" />
     <ClInclude Include="..\VP-V\modules\repair\deband\tests\DebanderFrozen953515e85.h" />
     <ClInclude Include="..\VP-V\tests\support\DvTrimsContractReference.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelGolden.generated.h" />
