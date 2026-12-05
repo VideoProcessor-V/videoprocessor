@@ -78,6 +78,7 @@ Header-only and pure: no Windows, C++14; no libplacebo except the two shared-uni
    hooks in the registry's order without moving any other hook.
    - The designed order gives today's chain unchanged.
    - With `calibration_lut_stage = vp`, the LUT becomes VP's last colour hook.
+   - With `auto` (the default) it does so per frame while appearance, DV display mapping or Dynamic Drive's measurement needs it.
 4. **Zero cost.** A slot that is off, or a placeholder without a component, has no case in the
    stage list and registers no hook. The picture is byte-identical to the slot not existing.
 

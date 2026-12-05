@@ -3685,6 +3685,10 @@ void VpvHostAccess::AfterPresent(
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
+	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
+	if (bool* attached = s.bill.bridge.calibrationLutAttached)
+		*attached = *attached || s.calibrationHost.LutAttached(rendered, false);
 	s.dejudderExtrasSpentTime = false;
 
 	LARGE_INTEGER qpcFreq{};

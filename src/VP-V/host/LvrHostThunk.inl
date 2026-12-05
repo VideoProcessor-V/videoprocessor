@@ -239,6 +239,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.displayLut = &h.displayLut;
 	b.displayLutCache = &h.displayLutCache;
 	b.displayLutParsed = &h.displayLutParsed;
+	b.calibrationLutAttached = &h.calibrationLutAttached;
 	b.displayLutPath = &h.displayLutPath;
 	b.displayLutStatus = &h.displayLutStatus;
 	b.formatter = &h.formatter;
