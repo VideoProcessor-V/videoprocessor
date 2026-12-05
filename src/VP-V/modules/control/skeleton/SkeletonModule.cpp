@@ -2446,7 +2446,7 @@ namespace Vpv
 				FaceMask::DetectorConfig cfg;
 				cfg.backend = FaceMask::Backend::DirectMl;
 				cfg.adapterLuid = luid;
-				prod = std::make_shared<FaceMask::Producer>(cfg, true);
+				prod = std::make_shared<FaceMask::Producer>(cfg, true, faceDetectorFactory_);
 				std::atomic_store(&st.face, prod);
 			}
 			if (!st.faceTapOn)
