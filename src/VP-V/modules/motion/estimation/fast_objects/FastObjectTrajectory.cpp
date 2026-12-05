@@ -1515,7 +1515,32 @@ namespace FastObjects
 				continue;
 			if ((cb.nearLargeObject && !cb.recoveredFromP8Split) || (pb.nearLargeObject && !pb.recoveredFromP8Split))
 				continue;
-			if (!IsBallLike(cb) || !IsBallLike(pb))
+			// Streak blobs must be motion blur along the track's own per-frame displacement. d is camera-relative: prev is mapped
+			// into cur's frame by the composed prev->cur homography about each frame's picture centre (as the tracker's own step).
+			// No usable camera chain means the camera-relative motion is unknown, so a streak is not a ball here (compact unchanged).
+			double stepX = 0.0, stepY = 0.0;
+			bool haveStep = false;
+			const bool needStep = cb.circularity < static_cast<float>(kLargeBallMinCircularity) ||
+				pb.circularity < static_cast<float>(kLargeBallMinCircularity);
+			CameraModel::Params hPrevToCur;
+			double camVar = 0.0;
+			if (needStep && ComposeHomographyBetween(prev.frameIndex, cur.frameIndex, hPrevToCur, camVar))
+			{
+				const int pSlot = FindRingSlot(prev.frameIndex);
+				const int cSlot = FindRingSlot(cur.frameIndex);
+				const double pCx = (pSlot >= 0 && !ring_[pSlot].picture.Empty()) ? ring_[pSlot].picture.CentreX() : 0.0;
+				const double pCy = (pSlot >= 0 && !ring_[pSlot].picture.Empty()) ? ring_[pSlot].picture.CentreY() : 0.0;
+				const double cCx = (cSlot >= 0 && !ring_[cSlot].picture.Empty()) ? ring_[cSlot].picture.CentreX() : 0.0;
+				const double cCy = (cSlot >= 0 && !ring_[cSlot].picture.Empty()) ? ring_[cSlot].picture.CentreY() : 0.0;
+				double mx = 0.0, my = 0.0;
+				CameraModel::Apply(hPrevToCur, pb.cx - pCx, pb.cy - pCy, &mx, &my);
+				stepX = (cb.cx - cCx) - mx;
+				stepY = (cb.cy - cCy) - my;
+				haveStep = true;
+			}
+			if (needStep && !haveStep)
+				continue;
+			if (!IsBallLike(cb, stepX, stepY) || !IsBallLike(pb, stepX, stepY))
 				continue;
 			const bool strongSnr = (cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
 				pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
@@ -2687,7 +2712,7 @@ namespace FastObjects
 			if (b.nearLargeObject && !b.recoveredFromP8Split)
 				return false;
 			const bool compact = b.circularity >= static_cast<float>(kLargeBallMinCircularity);
-			return (compact && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma)) || IsStrongStreak(b);
+			return (compact && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma)) || StreakIsMotionBlur(b);
 		};
 
 		// Count unassociated ball-like candidates first: promote compact open-air / P8-split balls ahead of

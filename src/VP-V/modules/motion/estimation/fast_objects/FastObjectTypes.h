@@ -526,18 +526,43 @@ namespace FastObjects
 		bool hasMaskBits = false;
 	};
 
-	// A motion-blurred fast ball is a streak, not a disc: its deconvolved length exceeds its radius and it is a strong (>= 6 sigma)
-	// detection. The circularity gate alone drops it, so the streak is a ball candidate in its own right (D2). Stage A measures
-	// streakLenPx; nothing here is a new constant.
-	inline bool IsStrongStreak(const BlobCandidate& b)
+	// A motion-blurred fast ball is a streak, not a disc, but an elongated blob is only a motion-blur streak when its
+	// elongation is explained by motion. Physics (no tuned constant):
+	//  - streak length = shutter time x speed, and the shutter is open for at most one frame period, so the per-frame
+	//    camera-relative displacement |d| >= streakLenPx;
+	//  - the streak lies along d, within the ellipse's own axis uncertainty: a minor radius r over a major length L blurs
+	//    the axis by atan2(2 r, L), so |cos(axis - angle(d))| >= cos(atan2(2 r, L)). The axis is undirected, hence |cos|.
+	// An articulating limb bar (elongated, strong, but moving ACROSS its axis or slower than its length) fails both tests.
+	inline bool StreakIsMotionBlur(const BlobCandidate& b, double dispX, double dispY)
 	{
-		return b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma);
+		if (!(b.streakLenPx > b.radiusPx) || !(b.peakSnr >= static_cast<float>(kIsolatedWakeSigma)))
+			return false;
+		const double speed = std::hypot(dispX, dispY);
+		if (!(speed >= static_cast<double>(b.streakLenPx)))
+			return false;
+		const double tol = std::atan2(2.0 * static_cast<double>(b.radiusPx), static_cast<double>(b.streakLenPx));
+		const double axis = static_cast<double>(b.streakAngleRad);
+		return std::fabs(std::cos(axis - std::atan2(dispY, dispX))) >= std::cos(tol);
 	}
 
-	// Ball-like = compact (circularity) OR a strong streak.
+	// Single-frame form: the motion is the blob's sampled NVOF camera-relative speed. The stored residual |res| has no direction,
+	// so only the speed condition (speed >= streak length) can be tested here, not the angle. Without an NVOF vector there is
+	// no motion evidence, so the streak is NOT a ball candidate (it falls to the moderately-blurred storm-count rule).
+	inline bool StreakIsMotionBlur(const BlobCandidate& b)
+	{
+		return b.hasNvofVector && b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
+			b.nvofResSpeedPx >= b.streakLenPx;
+	}
+
+	// Ball-like = compact (circularity) OR a motion-blur streak (single-frame: NVOF speed; two-frame: track displacement).
 	inline bool IsBallLike(const BlobCandidate& b)
 	{
-		return b.circularity >= static_cast<float>(kLargeBallMinCircularity) || IsStrongStreak(b);
+		return b.circularity >= static_cast<float>(kLargeBallMinCircularity) || StreakIsMotionBlur(b);
+	}
+
+	inline bool IsBallLike(const BlobCandidate& b, double dispX, double dispY)
+	{
+		return b.circularity >= static_cast<float>(kLargeBallMinCircularity) || StreakIsMotionBlur(b, dispX, dispY);
 	}
 
 	struct FastObjectTrack
