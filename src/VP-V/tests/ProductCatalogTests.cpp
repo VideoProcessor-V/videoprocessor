@@ -207,18 +207,22 @@ namespace ProductCatalogTestsNs
 				{ kEdgeMap, "focus map (screen pass)" },
 				{ kFocusMap, "temporal detail" },
 				{ kFaceMask, "temporal detail" },
+				// P6-CATALOG (SCO-S-2): row 3 declares the kP10gGrainLevel AdaptiveDownscaleStage.cpp Acquires (scaling 20, its only reader row).
+				{ kP10gGrainLevel, "adaptive downscale (grain map)" },
 			};
 			const Registry reg = SkeletonProducts();
-			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),
-				L"every product but the matcher pair, the three held-state records (source identity, source geometry, room light), the causal quality pattern, the grain level (no catalog reader row yet; owner fill only) and the camera fit field (read only by P8, as P8's declared input) has an expectation");
+			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 6u, sizeof(expected) / sizeof(expected[0]),
+				L"every product but the matcher pair, the three held-state records (source identity, source geometry, room light), "
+				L"the causal quality pattern and the camera fit field (read only by P8, as P8's declared input) has an expectation");
 			// CP-A1-D4-CAMLABEL-FIELDCOPY: p7f_camera_fit_field is written by the camera worker BEFORE P7 is published and read only by P8 (a
 			// declared product input, no consumer row): no consumer can fill it live, so it has no live-fill owner and no consumer.
 			Assert::IsNull(LiveFillOwner(kCameraFitField), L"the camera fit field has no live-fill owner (camera worker publishes it with P7)");
 			Assert::IsTrue(ConsumersOf(kCameraFitField).empty(), L"no consumer row reads the camera fit field; P8 is its one reader");
 			// WAIVER-S18-F0-TESTS: kEdgeMap now has a catalog reader row (row 30 "focus map (screen pass)"), so its exemption is dropped.
 			Assert::IsNotNull(LiveFillOwner(kEdgeMap), L"kEdgeMap has a live-fill owner: the focus map screen pass reads it");
-			// kP10gGrainLevel is exempt for the same reason (P10g T3 owner fill; its first reader, the hybrid upscaler, declares no row yet).
-			Assert::IsNull(LiveFillOwner(kP10gGrainLevel), L"kP10gGrainLevel has no live-fill owner until a reader row is declared; then give it an expectation and drop the exemption");
+			// P6-CATALOG (SCO-S-2): the kP10gGrainLevel exemption is dropped: row 3 (adaptive downscale) now declares the read it performs,
+			// so the grain level has an expectation in the table above.
+			Assert::IsNotNull(LiveFillOwner(kP10gGrainLevel), L"kP10gGrainLevel has a live-fill owner: the adaptive downscale row reads it");
 			// The causal quality pattern is a substitute (read as P15 by its declared id): nobody reads it by its own id.
 			Assert::IsNull(LiveFillOwner(kQualityPatternCausal));
 			for (const Expect& e : expected) {
@@ -248,7 +252,11 @@ namespace ProductCatalogTestsNs
 				if (ConsumersOf(d.id).empty() && d.backend != Backend::RenderOnly)
 					++unread;
 			// WAIVER-S18-F0-TESTS: kEdgeMap now has a reader row (row 30 "focus map (screen pass)"), so unread drops from 5 + kReservedProductCount to 4 + kReservedProductCount.
-			Assert::AreEqual(size_t(4) + kReservedProductCount, unread, L"the matcher pair, the causal quality pattern (substitutes read by the declared id), the P10g grain level (no reader row yet), the camera fit field (read only by P8 as its declared input, CP-A1-D4) and the reserved absent slots of the fixed id table (kEdgeMap is read by focus map row 30; room light is read by the appearance row, CF-1 FIX1 SHOULD 6)");
+			// P6-CATALOG (SCO-S-2): the P10g grain level is read by row 3, so unread drops from 4 + kReservedProductCount to 3 + kReservedProductCount.
+			Assert::AreEqual(size_t(3) + kReservedProductCount, unread,
+				L"the matcher pair, the causal quality pattern (substitutes read by the declared id), the camera fit field (read only by P8 "
+				L"as its declared input, CP-A1-D4) and the reserved absent slots of the fixed id table (kEdgeMap is read by focus map row 30; "
+				L"room light is read by the appearance row, CF-1 FIX1 SHOULD 6; the P10g grain level is read by row 3, P6-CATALOG)");
 
 			// Over the ACTIVE consumers: with the temporal-detail camera row off, P7's owner is the next lag-0 reader.
 			std::vector<uint16_t> active;
@@ -847,6 +855,7 @@ namespace ProductCatalogTestsNs
 			// WAIVER-15C-C3B-P11-TESTS: DP/TR P11 live reads remove 2 NotRead flags (10 -> 8).
 			// WAIVER-W23-O7-DP-ROW0: DP Row 0 P4 NotRead -> ViewIsActual (8 -> 7).
 			// WAIVER-W4-4-CATALOG-TESTS: DP/TR P10 (-2), producer P1 15b A6 (-1), identity P4 O#5 M5 NotRead->ViewIsActual (-1) (7 -> 3).
+			// P6-CATALOG (SCO-S-1): chroma from luma's P13 view flag is removed with its declaration (no production caller); NotRead stays 3.
 			Assert::AreEqual(size_t(3), cNotRead, L"matcher P1 / P4 + debander P16");
 			{
 				const ConsumerFlag* deb = ConsumerFlagOf(uint16_t(kCatalogConsumerIdBase + 23), kCodingEvidence);
@@ -873,11 +882,10 @@ namespace ProductCatalogTestsNs
 			Assert::AreEqual(std::string("D8"), std::string(ConsumerFlagOf(idTr, kP4SourceStats)->item), L"TR P4: register item D8");
 			Assert::IsTrue(std::string(ConsumerFlagOf(idTr, kP4SourceStats)->note).find("SceneRestart.h SceneRestartOf") != std::string::npos,
 				L"TR P4: the view is the scene group (SceneRestartOf)");
-			// WAIVER-15C-ROWS (gate-15c-X8-row11-P13): chroma from luma reads P13's data as the render-time source pl_frame (view, C9b).
-			Assert::IsTrue(ConsumerFlagOf(idCfl, kP13SourceRing) && ConsumerFlagOf(idCfl, kP13SourceRing)->kind == FlagKind::ViewIsActual, L"CfL P13: view");
-			Assert::AreEqual(std::string("C9b"), std::string(ConsumerFlagOf(idCfl, kP13SourceRing)->item), L"CfL P13: register item C9b");
-			Assert::IsTrue(std::string(ConsumerFlagOf(idCfl, kP13SourceRing)->note).find("ChromaCflGpu.cpp CflModule::Apply") != std::string::npos,
-				L"CfL P13: the note names the file the N1 view rule checks");
+			// WAIVER-15C-ROWS (gate-15c-X8-row11-P13) had chroma from luma read P13's data as the render-time source pl_frame (view, C9b).
+			// P6-CATALOG (SCO-S-1, spec amendment): CflModule has no production caller (placeholder module; ProductCatalogP6Tests scans
+			// the sources), so row 11 declares no P13 read and carries no P13 flag (it returns with a renderer call site); row 11 is unwired.
+			Assert::IsNull(ConsumerFlagOf(idCfl, kP13SourceRing), L"CfL P13: no flag (no declared P13 read)");
 			// WAIVER-15C-ROWS (gate-15c-X8-row2-P3-r2): the debander's declared P3 read is the live matcher field through its Params (view, C9b).
 			const uint16_t idDeband = uint16_t(kCatalogConsumerIdBase + 2);
 			Assert::IsTrue(ConsumerFlagOf(idDeband, kP3AnalysisField) && ConsumerFlagOf(idDeband, kP3AnalysisField)->kind == FlagKind::ViewIsActual, L"deband P3: view");
@@ -893,13 +901,14 @@ namespace ProductCatalogTestsNs
 			Assert::IsNull(ConsumerFlagOf(idTr, kP11RegionBlockStats), L"TR P11 is read live (no NotRead flag)");
 			const uint16_t idCamFit = uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit));
 			Assert::AreEqual(size_t(7), cExt, L"synthesis x4 + DP + TR + adaptive downscale: P3 read at render");
-			Assert::AreEqual(size_t(9), cViews, L"camera fit P2 + identity P5/P4 + DP/TR P4 + CfL P13 + deband/interp/sigma-delta P3");
-			Assert::AreEqual(size_t(19), ConsumerFlags().size());
+			// P6-CATALOG (SCO-S-1): the CfL P13 view flag is removed (views 9 -> 8; total 19 -> 18 = NotRead 3 + external 7 + views 8).
+			Assert::AreEqual(size_t(8), cViews, L"camera fit P2 + identity P5/P4 + DP/TR P4 + deband/interp/sigma-delta P3");
+			Assert::AreEqual(size_t(18), ConsumerFlags().size());
 			for (const ConsumerFlag& f : ConsumerFlags())
 				if (f.kind != FlagKind::NotRead && !(f.consumerId == idIdentity && (f.input == kP5MonitorTiles || f.input == kP4SourceStats))
-					&& !((f.consumerId == idDp || f.consumerId == idTr) && f.input == kP4SourceStats) && !(f.consumerId == idCfl && f.input == kP13SourceRing)
+					&& !((f.consumerId == idDp || f.consumerId == idTr) && f.input == kP4SourceStats)
 					&& !(f.consumerId == idCamFit && f.input == kP2VectorPair))
-					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and cam fit P2, 776 P5/P4, DP/TR P4, CfL P13)");
+					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and cam fit P2, 776 P5/P4, DP/TR P4)");
 
 			// 4b. AUDIT-R2 F1 rule: a read of a product without a producer is never actual, and an unwired row reads nothing.
 			const Registry regF1 = SkeletonProducts();
@@ -937,8 +946,13 @@ namespace ProductCatalogTestsNs
 						const bool isFaceC = (u.consumerId >= uint16_t(kCatalogConsumerIdBase + 32)
 							&& u.consumerId <= uint16_t(kCatalogConsumerIdBase + 36)
 							&& u.item != nullptr && std::string(u.item).find("face") != std::string::npos);
-						Assert::IsTrue(isTdFamily || isFaceC,
-							L"the unwired rows are the temporal-detail family or declared FACE-C consumers");
+						// P6-CATALOG (SCO-S-1): rows 11 and 21 of the placeholder module scaling/chroma_upscale (no production caller).
+						const bool isChromaPlaceholder = (u.consumerId == uint16_t(kCatalogConsumerIdBase + 11)
+							|| u.consumerId == uint16_t(kCatalogConsumerIdBase + 21))
+							&& std::string(r.module).find("VP-V/modules/scaling/chroma_upscale") == 0
+							&& u.note != nullptr && std::string(u.note).find("placeholder") != std::string::npos;
+						Assert::IsTrue(isTdFamily || isFaceC || isChromaPlaceholder,
+							L"the unwired rows are the temporal-detail family, declared FACE-C consumers or the chroma_upscale placeholder rows");
 					}
 			Assert::AreEqual(UnwiredConsumers().size(), unwiredFound, L"every unwired id names a catalog row");
 			Assert::IsNull(ConsumerFlagOf(idCamFit, kP3AnalysisField), L"S10J B-3: camera fit no longer flags kP3AnalysisField");
