@@ -2062,7 +2062,7 @@ namespace CameraModel
 										if (static_cast<int>(objSet.size()) >= MinimalCount(sizeObj.type))
 											objSamples = &objSet;
 										else
-											++F.m_sizeObjFloorRefineSkipped;   // visible: the exclusive set was too small, today's refine of the layer stays
+											++F.m_sizeObjFloorRefineSkipped;   // counted; shown in the camera fit status line ("object layer kept unfloored") via FitCounters::sizeObjFloorRefineSkipped
 										Params refinedObj = sizeObj;
 										const bool objRefined = (objSamples == &objSet)
 											? RefineAt(f, floorAbsThr, floorPrec, objSet, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf)
