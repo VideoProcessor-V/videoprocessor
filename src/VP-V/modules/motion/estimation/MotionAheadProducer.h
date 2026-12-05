@@ -165,8 +165,9 @@ namespace MotionAhead
 		// this frame follows a break the sequence does not show (a missed-capture gap,
 		// a film update, a pulldown lock change): no pair with the previous submission
 		// (MotionValidity step 1 F), so the store holds only valid pairs.
-		// framesAhead (MOA-6): the frame's own place in the queue (1 = next to be shown; 0 = unknown), see MotionAhead::DeadlineLeadFor.
-		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false, int framesAhead = 0);
+		// framesAhead (MOA-6): the frame's own place in the queue (0 = on screen now, 1 = next to be shown; -1 = unknown), see MotionAhead::DeadlineForFrame.
+		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false,
+			int framesAhead = MotionAhead::kFramesAheadUnknown);
 		// The engine input size the de-judder searches at (its half size, or a
 		// quarter with the half-size inner matcher); 0 = the frame's half size.
 		void SetTargetSize(int w, int h) {

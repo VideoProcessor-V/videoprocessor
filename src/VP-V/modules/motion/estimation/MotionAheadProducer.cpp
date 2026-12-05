@@ -849,7 +849,7 @@ namespace MotionAhead
 			const int lead = pendingLead.load(std::memory_order_acquire);
 			const int depth = pendingDepth.load(std::memory_order_acquire);
 			const int activeLead = lead > 0 ? lead : depth;
-			const auto deadline = DeadlineFor(submitNow, DeadlineLeadFor(activeLead, framesAhead), sourcePeriodMs.load(std::memory_order_acquire));
+			const auto deadline = DeadlineForFrame(submitNow, activeLead, framesAhead, sourcePeriodMs.load(std::memory_order_acquire));
 			jobs.push_back(Job{ sequence, generation, luma, breakBefore, submitNow, deadline });
 		}
 		lastSubmitted.store(sequence, std::memory_order_release);
