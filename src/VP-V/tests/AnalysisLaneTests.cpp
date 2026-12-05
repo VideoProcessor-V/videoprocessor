@@ -2330,6 +2330,399 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(elapsedMs < 500,
 				L"200 rapid wake cycles completed well below a single 500 ms timeout (zero lost wakeups)");
 		}
+
+		// Red-Team (Rule 3 + Rule 8): when SetDeferAheadOnDiscontinuity(true) is active, frames < discSeq still compute
+		// ahead normally while frames >= discSeq defer on the doomed pre-discontinuity graph (counting distinct frames in
+		// discontinuityDeferred, handling post-Claim PrepareJob TOCTOU unclaim, and declining RunAheadNow with
+		// ownerMayFill == false) so Configure(..., discSeq) produces 0 duplicate computes. Same-input negative control
+		// (SetDeferAheadOnDiscontinuity(false)) proves the duplicate-compute hazard is real.
+		TEST_METHOD(DeferAheadOnDiscontinuityPreventsDuplicateComputesAndNegativeControlProvesHazard)
+		{
+			struct ComputeOnceScope {
+				bool prev = false;
+				ComputeOnce::ThreadFrame prevFrame;
+				ComputeOnceScope() : prev(ComputeOnce::Enabled()), prevFrame(ComputeOnce::Current()) {
+					ComputeOnce::SetEnabled(true);
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+				}
+				~ComputeOnceScope() {
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = prevFrame;
+					ComputeOnce::SetEnabled(prev);
+				}
+			} coScope;
+
+			class CountingGpuDispatcher : public IGpuDispatcher {
+			public:
+				bool Dispatch(const LaneJobContext& job, uint32_t chunk, uint32_t chunkCount) override {
+					if (chunk + 1u == chunkCount && job.node != nullptr) {
+						++aheadFrames;
+						VPV_COMPUTE_ONCE_AT(("redteam.disc.gpu:" + std::to_string(int(job.node->id))).c_str(),
+							job.seq, ::ComputeOnce::Variant(0));
+					}
+					return true;
+				}
+				bool DispatchLive(const Node& n, uint64_t seq, int, const Header&, uint32_t) override {
+					++liveFrames;
+					VPV_COMPUTE_ONCE_AT(("redteam.disc.gpu:" + std::to_string(int(n.id))).c_str(),
+						seq, ::ComputeOnce::Variant(0));
+					return true;
+				}
+				int aheadFrames = 0;
+				int liveFrames = 0;
+			};
+
+			auto runScenario = [](bool deferDiscontinuity, uint64_t* outTotalDupFrames, uint32_t* outMaxPerFrame) {
+				ComputeOnce::Global().Reset();
+				ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+
+				Rig r(32);
+				r.reg = VpLaneProducts::TapFormProducts(SkeletonProducts());
+				r.consumers.clear();
+				r.consumers.push_back(Consumer(1, { kP10GrainSplit, kP11RegionBlockStats }));
+				CountingGpuDispatcher disp;
+				r.lane.SetGpuDispatcher(&disp);
+				r.lane.SetDeferAheadOnDiscontinuity(deferDiscontinuity);
+				VpLaneProducts::GpuComputeLaneJob p10(
+					VpLaneProducts::GpuComputeLaneJob::FixedStepsTag{}, kP10GrainSplit, &disp, []() { return 0.3; }, 2u);
+				VpLaneProducts::GpuComputeLaneJob p11(
+					VpLaneProducts::GpuComputeLaneJob::FixedStepsTag{}, kP11RegionBlockStats, &disp, []() { return 0.2; }, 1u);
+				r.Register();
+				r.lane.SetLiveFill(AnalysisLane::LiveFill());
+				r.lane.RegisterProducer(&p10);
+				r.lane.RegisterProducer(&p11);
+				r.gs.renderAhead = 0;
+				r.gs.laneLead = 3;
+				r.gs.queueDepth = 8;
+				Assert::AreEqual(uint32_t(kRebuildFirst),
+					r.lane.Configure(r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 1, false, 1));
+				Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(1));
+
+				auto pumpAll = [&]() {
+					for (int i = 0; i < 2000 && r.lane.StepWorker(Backend::Cpu, 1000); ++i) {}
+					r.lane.OnPostSubmitGap(r.clock.load() + 100000);
+				};
+
+				// Frame 1: ahead-published and sealed cleanly before any discontinuity.
+				r.lane.OnSourceFrame(r.View(1));
+				pumpAll();
+				const std::vector<ProductFrameResult> res1 = r.lane.OnRenderStart(1, 4000);
+				Assert::IsTrue(Rig::Res(res1, kP1HalfLuma).seal.reason == SealReason::Accepted);
+				Assert::IsTrue(Rig::Res(res1, kP10GrainSplit).seal.reason == SealReason::Accepted);
+				r.lane.OnFrameRetired(1, 0);
+
+				// Enqueue frame 2 (pre-discontinuity) and frames 3..4 (post-kFull discontinuity at discSeq = 3).
+				r.lane.OnSourceFrame(r.View(2));
+				r.lane.OnSourceFrame(r.View(3));
+				r.lane.OnSourceFrame(r.View(4));
+				r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
+				Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(2), L"frame 2 < discSeq does not need rebuild");
+				Assert::IsTrue(r.lane.NeedsDiscontinuityRebuild(3), L"frame 3 >= discSeq needs discontinuity rebuild");
+
+				// Poll workers + gap 5 times while still on the pre-discontinuity graph.
+				for (int poll = 0; poll < 5; ++poll)
+					pumpAll();
+
+				const std::shared_ptr<LaneState> preSt = r.lane.State();
+				Assert::IsNotNull(preSt.get());
+				const SlotSet* p1Pre = preSt->table->Find(kP1HalfLuma);
+				const SlotSet* p4Pre = preSt->table->Find(kP4SourceStats);
+				const SlotSet* p10Pre = preSt->table->Find(kP10GrainSplit);
+				const SlotSet* p11Pre = preSt->table->Find(kP11RegionBlockStats);
+				Assert::IsTrue(p1Pre && p4Pre && p10Pre && p11Pre);
+
+				// Frame 2 (< discSeq = 3) must ALWAYS still run ahead on the active pre-discontinuity graph.
+				Assert::IsTrue(p1Pre->StateOf(2) == SlotState::Published, L"frame 2 < discSeq published ahead for P1");
+				Assert::IsTrue(p4Pre->StateOf(2) == SlotState::Published, L"frame 2 < discSeq published ahead for P4");
+				Assert::IsTrue(p10Pre->StateOf(2) == SlotState::Published, L"frame 2 < discSeq published ahead for P10");
+				Assert::IsTrue(p11Pre->StateOf(2) == SlotState::Published, L"frame 2 < discSeq published ahead for P11");
+
+				if (deferDiscontinuity) {
+					Assert::IsTrue(p1Pre->StateOf(3) == SlotState::Empty && p1Pre->StateOf(4) == SlotState::Empty,
+						L"deferral ON: CPU P1 leaves >= discSeq slots unclaimed on doomed graph");
+					Assert::IsTrue(p10Pre->StateOf(3) == SlotState::Empty && p10Pre->StateOf(4) == SlotState::Empty,
+						L"deferral ON: GPU P10 leaves >= discSeq slots unclaimed on doomed graph");
+					Assert::AreEqual(uint64_t(1), preSt->runner->Counters(kP1HalfLuma).discontinuityDeferred.load(),
+						L"LOW-1: discontinuityDeferred counts distinct frame seq=3 (1), not 5 worker polls");
+					Assert::AreEqual(uint64_t(1), preSt->runner->Counters(kP10GrainSplit).discontinuityDeferred.load(),
+						L"LOW-1: GPU P10 discontinuityDeferred counts distinct frame seq=3 (1), not 5 gap polls");
+
+					const AnalysisLane::AheadRunResult aheadRes = r.lane.RunAheadNow(kP1HalfLuma, 3);
+					Assert::IsTrue(aheadRes.kind == AnalysisLane::AheadRun::Declined && !aheadRes.ownerMayFill
+						&& Has(aheadRes.why, "awaiting discontinuity graph rebuild"),
+						L"RunAheadNow declines >= discSeq with ownerMayFill == false before Configure");
+				} else {
+					Assert::IsTrue(p1Pre->StateOf(3) == SlotState::Published && p1Pre->StateOf(4) == SlotState::Published,
+						L"negative control (deferral OFF): doomed graph computed P1(3..4) ahead");
+					Assert::IsTrue(p10Pre->StateOf(3) == SlotState::Published && p10Pre->StateOf(4) == SlotState::Published,
+						L"negative control (deferral OFF): doomed graph computed P10(3..4) ahead");
+				}
+
+				// Frame 2 seals Accepted with 0 live fills.
+				const std::vector<ProductFrameResult> res2 = r.lane.OnRenderStart(2, 4000);
+				Assert::IsTrue(Rig::Res(res2, kP1HalfLuma).seal.reason == SealReason::Accepted);
+				Assert::IsTrue(Rig::Res(res2, kP10GrainSplit).seal.reason == SealReason::Accepted);
+				Assert::AreEqual(0, disp.liveFrames);
+				r.lane.OnFrameRetired(2, 0);
+
+				// Frame 3 (discSeq): SkeletonModule::Begin triggers Configure(fromSeq = 3, workerSkipBefore = 4),
+				// OnRenderStart(3) live-fills frame 3 once, and ahead workers compute frame 4 once on the fresh graph.
+				const uint32_t reasons = r.lane.Configure(
+					r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 3, false, 4);
+				Assert::AreEqual(uint32_t(kRebuildFull), reasons);
+				Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(3), L"rebuilt graph matches post-kFull stamp");
+
+				const std::vector<ProductFrameResult> res3 = r.lane.OnRenderStart(3, 4000);
+				Assert::IsTrue(Rig::Res(res3, kP1HalfLuma).liveFilled, L"discSeq frame 3 filled live once");
+				Assert::IsTrue(Rig::Res(res3, kP10GrainSplit).liveFilled, L"discSeq GPU P10(3) filled live once");
+				Assert::IsTrue(r.Bytes(kP1HalfLuma, 3) == r.ExpectedHalf(3));
+				Assert::IsTrue(r.Bytes(kP4SourceStats, 3) == r.ExpectedStats(r.ExpectedHalf(3)));
+				r.lane.OnFrameRetired(3, 0);
+
+				pumpAll();
+				const std::vector<ProductFrameResult> res4 = r.lane.OnRenderStart(4, 4000);
+				Assert::IsTrue(Rig::Res(res4, kP1HalfLuma).seal.reason == SealReason::Accepted && !Rig::Res(res4, kP1HalfLuma).liveFilled,
+					L"post-Configure frame 4 computed ahead on fresh graph with 0 live fills");
+				Assert::IsTrue(Rig::Res(res4, kP10GrainSplit).seal.reason == SealReason::Accepted && !Rig::Res(res4, kP10GrainSplit).liveFilled,
+					L"post-Configure GPU P10(4) computed ahead on fresh graph with 0 live fills");
+				Assert::IsTrue(r.Bytes(kP1HalfLuma, 4) == r.ExpectedHalf(4));
+				Assert::IsTrue(r.Bytes(kP4SourceStats, 4) == r.ExpectedStats(r.ExpectedHalf(4)));
+				r.lane.OnFrameRetired(4, 0);
+
+				uint64_t totalDups = 0;
+				uint32_t maxPer = 0;
+				for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows()) {
+					totalDups += row.dupFrames;
+					if (row.maxPerFrame > maxPer)
+						maxPer = row.maxPerFrame;
+				}
+				*outTotalDupFrames = totalDups;
+				*outMaxPerFrame = maxPer;
+			};
+
+			// 1. In-test negative control (deferral OFF on identical inputs) MUST violate compute-once on frames 3 & 4.
+			uint64_t negDups = 0;
+			uint32_t negMaxPer = 0;
+			runScenario(false, &negDups, &negMaxPer);
+			Assert::IsTrue(negDups >= 8u && negMaxPer == 2u,
+				L"negative control: without discontinuity deferral, frames 3..4 suffer real duplicate computes across P1/P4/P10/P11");
+
+			// 2. Protected path (deferral ON on identical inputs) achieves 0 duplicates across all CPU & GPU units.
+			uint64_t protDups = 0;
+			uint32_t protMaxPer = 0;
+			runScenario(true, &protDups, &protMaxPer);
+			Assert::AreEqual(uint64_t(0), protDups, L"deferral ON eliminates all duplicate computes across kFull rebuild");
+			Assert::AreEqual(uint32_t(1), protMaxPer, L"maxPerFrame == 1 for every CPU and GPU unit");
+
+			// 3. Direct post-Claim TOCTOU test on LaneRunner::PrepareJob: slot claimed while input is missing, then
+			//    discontinuity advances BEFORE PrepareJob reads StampOf(seq) -> unclaims cleanly back to Empty/Idle.
+			{
+				Indicator ind(VpIndicator::NextEra(), 128);
+				GraphSettings gs;
+				gs.dims = Dims{ kW, kH };
+				gs.laneLead = 2;
+				gs.queueDepth = 6;
+				const Graph g = BuildGraph(FirstProducts(), { Consumer(1, { kP4SourceStats }) }, gs);
+				SlotTable table(g);
+				table.SeedFrom(1);
+				LaneRunner runner(table, &ind, []() { return uint64_t(100); });
+				CpuBuffers p1Buf(*g.Find(kP1HalfLuma));
+				CpuBuffers p4Buf(*g.Find(kP4SourceStats));
+				VpLaneProducts::HalfLumaProducer prod1;
+				VpLaneProducts::SourceStatsProducer prod4(Dims{ kW, kH });
+				runner.Register(&prod1);
+				runner.Register(&prod4);
+				runner.SetBuffers(
+					[&](ProductId p, int slot) -> uint8_t* {
+						return p == kP1HalfLuma ? p1Buf.Ring(size_t(slot)) : (p == kP4SourceStats ? p4Buf.Ring(size_t(slot)) : nullptr);
+					},
+					[&](ProductId p, uint64_t s, int) -> const uint8_t* {
+						return p == kP1HalfLuma ? p1Buf.Ring(size_t(table.Find(kP1HalfLuma)->SlotOf(s))) : nullptr;
+					},
+					[&](ProductId p) -> size_t {
+						return p == kP1HalfLuma ? p1Buf.Bytes() : (p == kP4SourceStats ? p4Buf.Bytes() : 0u);
+					});
+				Rig viewHelper(8);
+				runner.SetSources([&](uint64_t s, SourceFrameView* out) {
+					if (out) *out = viewHelper.View(s);
+					return true;
+				});
+				runner.SetReadsSource(kP1HalfLuma, true);
+				runner.SetSkipBefore(1);
+				runner.SetDiscontinuityGuard(ind.StampOf(1), VpIndicator::Bit(VpIndicator::kSettingsAnalysis));
+				runner.OnSourceFrame(1);
+
+				// Step P4(1) BEFORE P1(1) is published: P4 claims slot(1) and parks in Phase::Claimed (WaitingInputs).
+				Assert::IsTrue(runner.Step(kP4SourceStats, 1000, true) == StepOutcome::WaitingInputs);
+				Assert::IsTrue(table.Find(kP4SourceStats)->StateOf(1) == SlotState::Claimed);
+
+				// Publish P1(1) (2 chunks: half rows then quarter rows), then advance kSettingsAnalysis at seq=1 BEFORE P4's PrepareJob runs!
+				Assert::IsTrue(runner.Step(kP1HalfLuma, 100000, true) == StepOutcome::Ran);
+				Assert::IsTrue(runner.Step(kP1HalfLuma, 100000, true) == StepOutcome::Published);
+				ind.Advance(VpIndicator::kSettingsAnalysis, Cause::SettingsApply, 1);
+
+				// P4's PrepareJob sees DiscontinuityMoved on StampOf(1): unpins P1(1), unclaims slot back to Empty, returns WaitingDiscontinuity.
+				Assert::IsTrue(runner.Step(kP4SourceStats, 1000, true) == StepOutcome::WaitingDiscontinuity);
+				Assert::IsTrue(table.Find(kP4SourceStats)->StateOf(1) == SlotState::Empty,
+					L"TOCTOU PrepareJob unclaimed slot back to Empty without running Begin");
+				Assert::AreEqual(uint64_t(1), runner.Counters(kP4SourceStats).discontinuityDeferred.load());
+			}
+		}
+
+		// Red-Team (HIGH-1 regression): in external-seal mode (SkeletonModule::Begin call order: FrameSeal::Seal runs
+		// BindIndicator + OnSealed FIRST, then NeedsDiscontinuityRebuild triggers Configure BEFORE OnRenderStart),
+		// Configure must preserve OnSealed's kFull ConservativeFloor step-down, preserve stormHold_ at T0, and increment
+		// RebindRebuilds() exactly once without double-counting in OnRenderStart.
+		TEST_METHOD(DiscontinuityConfigurePreservesRebindCountConservativeFloorAndStormHold)
+		{
+			Rig r(64);
+			r.AddFill(true);   // adds T1 sheddable kP5MonitorTiles so MaxLevel() > T0StepCount()
+			r.lane.SetExternalSeal(true);
+			r.lane.SetDeferAheadOnDiscontinuity(true);
+
+			std::shared_ptr<Indicator> h1 = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			VpSeal::FrameSeal fs;
+			fs.AddProvider("lane", [&r](const std::shared_ptr<Indicator>& i) { r.lane.BindIndicator(i); });
+			fs.Subscribe("lane", [&r](const std::shared_ptr<Indicator>&, uint64_t seq, VpIndicator::CounterMask c) {
+				r.lane.OnSealed(seq, c);
+			});
+
+			r.lane.BindIndicator(h1);
+			r.Configure(LaneSettings::Mode::On, false, 1);
+			Assert::IsTrue(r.lane.GetRegulator().MaxLevel() > r.lane.GetRegulator().T0StepCount(),
+				L"fixture has sheddable T1 product above T0 floor");
+
+			// Negative control baseline: normal frames 1..3 keep the regulator unshed at MaxLevel().
+			for (uint64_t s = 1; s <= 3; ++s) {
+				r.lane.OnSourceFrame(r.View(s));
+				r.Pump();
+				fs.Seal(h1, s);
+				r.lane.OnRenderStart(s, 4000);
+				r.End(s);
+			}
+			Assert::AreEqual(r.lane.GetRegulator().MaxLevel(), r.lane.GetRegulator().LaneLevel(),
+				L"negative control: regulator stays at MaxLevel before kFull discontinuity");
+
+			// 1. kFull at seq = 4: FrameSeal::Seal runs OnSealed(4, kFull) BEFORE Configure(4) runs in Begin(4).
+			r.lane.OnSourceFrame(r.View(4));
+			h1->Advance(VpIndicator::kFull, Cause::LiveQueueReset, 4);
+			fs.Seal(h1, 4);
+			Assert::IsTrue(r.lane.NeedsDiscontinuityRebuild(4));
+			Assert::AreEqual(uint32_t(kRebuildFull), r.Configure(LaneSettings::Mode::On, false, 4));
+			r.lane.OnRenderStart(4, 4000);
+			Assert::AreEqual(uint16_t(r.lane.GetRegulator().T0StepCount()), r.lane.GetRegulator().LaneLevel(),
+				L"HIGH-1: Configure on kRebuildFull preserves ConservativeFloor T0 step-down");
+			r.End(4);
+
+			// 2. Era rebind (h1 -> h2) + stormHold_ active: FrameSeal::Seal runs BindIndicator(h2) + OnSealed(5),
+			//    then Begin(5) calls Configure(5) BEFORE OnRenderStart(5).
+			r.lane.SetStormHold(true);
+			std::shared_ptr<Indicator> h2 = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			h1->HandOverTo(h2);
+			r.lane.OnSourceFrame(r.View(5));
+
+			// Before BindIndicator runs, h1->HandedOver() is already true: RunAheadNow must defer on handed-over era.
+			const AnalysisLane::AheadRunResult hoAhead = r.lane.RunAheadNow(kP1HalfLuma, 5);
+			Assert::IsTrue(hoAhead.kind == AnalysisLane::AheadRun::Declined && !hoAhead.ownerMayFill,
+				L"RunAheadNow defers immediately once previous Indicator era handed over");
+
+			fs.Seal(h2, 5);
+			Assert::IsTrue(r.lane.RebuildPending(), L"BindIndicator marked rebuildPending_");
+			Assert::AreEqual(uint64_t(2), r.lane.IndicatorRebinds());
+			Assert::IsTrue(r.lane.NeedsDiscontinuityRebuild(5), L"era change triggers NeedsDiscontinuityRebuild");
+
+			Assert::IsTrue((r.Configure(LaneSettings::Mode::On, false, 5) & kRebuildEra) != 0u);
+			Assert::IsFalse(r.lane.RebuildPending(), L"Configure cleared rebuildPending_");
+			Assert::AreEqual(uint64_t(1), r.lane.RebindRebuilds(),
+				L"HIGH-1: Configure ahead of OnRenderStart incremented RebindRebuilds() once");
+
+			r.lane.OnRenderStart(5, 4000);
+			Assert::AreEqual(uint64_t(1), r.lane.RebindRebuilds(),
+				L"HIGH-1: OnRenderStart did not double-increment RebindRebuilds()");
+			Assert::AreEqual(uint16_t(r.lane.GetRegulator().T0StepCount()), r.lane.GetRegulator().LaneLevel(),
+				L"HIGH-1: Configure preserved stormHold_ T0 floor in external-seal mode");
+			Assert::IsTrue(AnyLine(r.lane.StatusLines(), "Indicator rebound x2, graph rebuilt x1"),
+				L"StatusLines reports consistent Indicator rebound and graph rebuilt counts");
+		}
+
+		// Red-Team (HIGH-2 regression): ancient Indicator stamps (from folded non-GraphKey ring events or Configure at
+		// fromSeq < AncientBelow()) must NEVER spuriously trigger NeedsDiscontinuityRebuild or paralyze ahead workers,
+		// whereas SameFor(ancient) returns false (in-test negative control proving SameFor would fail here).
+		TEST_METHOD(AncientStampsDoNotParalyzeAheadWorkersOrTriggerSpuriousDiscontinuityRebuilds)
+		{
+			Rig r(32);
+			Indicator smallInd(VpIndicator::NextEra(), Indicator::kMinCapacity);   // 64-entry ring
+			AnalysisLane lane(&smallInd, [&r]() { return r.clock.fetch_add(3) + 3; });
+			VpLaneProducts::HalfLumaProducer p1([&r]() { return r.clock.fetch_add(3) + 3; });
+			VpLaneProducts::SourceStatsProducer p4(Dims{ kW, kH }, [&r]() { return r.clock.fetch_add(3) + 3; });
+			lane.SetDeferAheadOnDiscontinuity(true);
+			lane.RegisterProducer(&p1);
+			lane.RegisterProducer(&p4);
+			lane.RegisterCpuLiveCompute(kP1HalfLuma,
+				[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+				});
+			lane.RegisterCpuLiveCompute(kP4SourceStats,
+				[](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					return VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
+				});
+
+			r.consumers.clear();
+			r.consumers.push_back(Consumer(1, { kP4SourceStats }));
+			r.gs.laneLead = 2;
+			r.gs.queueDepth = 8;
+			Assert::AreEqual(uint32_t(kRebuildFirst),
+				lane.Configure(r.Settings(LaneSettings::Mode::On), FirstProducts(), r.consumers, r.gs, r.card, r.tier, 1, false, 1));
+
+			// Fold the 64-entry Indicator ring with 65 non-GraphKey kTiming events at fromSeq = 10 -> AncientBelow() == 10.
+			for (size_t i = 0; i < Indicator::kMinCapacity + 1u; ++i)
+				smallInd.Advance(VpIndicator::kTiming, Cause::RateStep, 10);
+			Assert::AreEqual(uint64_t(10), smallInd.AncientBelow());
+			const VpIndicator::Stamp stamp5 = smallInd.StampOf(5);
+			Assert::IsTrue(stamp5.ancient, L"seq=5 is below AncientBelow()=10");
+
+			// In-test negative control: VpIndicator::SameFor returns false on ancient stamps even for identical stamps!
+			const VpIndicator::CounterMask mask = VpIndicator::Bit(VpIndicator::kFull);
+			Assert::IsFalse(VpIndicator::SameFor(stamp5, stamp5, mask),
+				L"negative control: VpIndicator::SameFor rejects ancient stamps even when identical");
+			Assert::IsTrue(SameDiscontinuityStamp(stamp5, stamp5, mask),
+				L"SameDiscontinuityStamp ignores ancient when era and discontinuity counters match");
+
+			// Case A: builtStamp is non-ancient, StampOf(5) is ancient (GraphKey unchanged) -> 0 spurious rebuild, ahead runs.
+			Assert::IsFalse(lane.NeedsDiscontinuityRebuild(5),
+				L"HIGH-2: ancient StampOf(seq) with unchanged discontinuity counters must not trigger NeedsDiscontinuityRebuild");
+			lane.OnSourceFrame(r.View(5));
+			for (int i = 0; i < 500 && lane.StepWorker(Backend::Cpu, 1000); ++i) {}
+			Assert::IsTrue(lane.State()->table->Find(kP1HalfLuma)->StateOf(5) == SlotState::Published,
+				L"HIGH-2: ahead CPU worker publishes P1(5) without paralysis on ancient StampOf(5)");
+			Assert::AreEqual(uint64_t(0), lane.State()->runner->Counters(kP1HalfLuma).discontinuityDeferred.load());
+
+			// Case B: Configure rebuilds at fromSeq = 9 (< AncientBelow() = 10), so st->builtStamp.ancient == true,
+			// with workerSkipBefore = 11 so workers start at non-ancient seq = 11 (>= AncientBelow() = 10)!
+			r.gs.laneLead = 3;
+			Assert::AreEqual(uint32_t(kRebuildQueue),
+				lane.Configure(r.Settings(LaneSettings::Mode::On), FirstProducts(), r.consumers, r.gs, r.card, r.tier, 9, false, 11));
+			Assert::IsTrue(lane.State()->builtStamp.ancient, L"builtStamp itself has ancient == true");
+
+			// Non-ancient future frames 11 & 12 (>= AncientBelow() = 10) must NOT be paralyzed by builtStamp.ancient!
+			Assert::IsFalse(smallInd.StampOf(11).ancient);
+			Assert::IsFalse(lane.NeedsDiscontinuityRebuild(11),
+				L"HIGH-2: builtStamp.ancient must not trigger NeedsDiscontinuityRebuild on non-ancient future frames");
+			lane.OnSourceFrame(r.View(11));
+			lane.OnSourceFrame(r.View(12));
+			for (int i = 0; i < 500 && lane.StepWorker(Backend::Cpu, 1000); ++i) {}
+			Assert::IsTrue(lane.State()->table->Find(kP1HalfLuma)->StateOf(11) == SlotState::Published,
+				L"HIGH-2: ahead CPU worker publishes P1(11) when builtStamp.ancient == true");
+			Assert::IsTrue(lane.State()->table->Find(kP4SourceStats)->StateOf(11) == SlotState::Published,
+				L"HIGH-2: ahead CPU worker publishes P4(11) when builtStamp.ancient == true");
+			Assert::AreEqual(uint64_t(0), lane.State()->runner->Counters(kP1HalfLuma).discontinuityDeferred.load());
+
+			// Verify real kFull advance at seq = 12 STILL triggers deferral even when builtStamp.ancient == true!
+			smallInd.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 12);
+			Assert::IsTrue(lane.NeedsDiscontinuityRebuild(12),
+				L"real kFull counter move still triggers NeedsDiscontinuityRebuild when builtStamp.ancient == true");
+		}
 	};
 
 	// Resync Q0-B: FrameSeal owns the one seal; the lane holds the Indicator by shared handle.
