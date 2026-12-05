@@ -2248,7 +2248,6 @@ bool AnalysisLane::IsFailed(ProductId id, uint64_t seq) const
 
 void AnalysisLane::RebuildOnRebind(uint64_t seq)
 {
-    const bool wasRebindPending = rebuildPending_;
     rebuildPending_ = false;
     if (!cfg_)
         return;
@@ -2256,12 +2255,10 @@ void AnalysisLane::RebuildOnRebind(uint64_t seq)
     const uint64_t skipBefore = workersRunning_.load(std::memory_order_acquire) != 0 ? (seq + 1u) : seq;
     Configure(settings_, c.reg, c.consumers, c.gs, c.card, c.tier, seq, c.hostDet, skipBefore);
     ++rebindRebuilds_;
-    // The rebuild re-derived the regulator for the new graph: a storm hold in force must floor it at
-    // T0 again in THIS frame (OnSealed applied it to the previous graph's regulator before the rebuild).
-    if (stormHold_) {
-        stormEdgePending_ = true;
-        ApplyStorm();
-    }
+    // SK-10: no storm re-application here. Configure (above) already re-derives the regulator for the new graph and floors it at T0
+    // again for a storm hold in force (its own stormEdgePending_ / ApplyStorm block), so a second application in the same frame
+    // traced the ConservativeFloor twice. When Configure kept the graph (nothing to rebuild) the regulator is unchanged and the
+    // hold from OnSealed still stands.
 }
 
 void AnalysisLane::ApplyStorm()
