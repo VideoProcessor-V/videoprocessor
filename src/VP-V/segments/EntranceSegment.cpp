@@ -1385,6 +1385,7 @@ namespace EntranceSegment
 		{
 			host.ReleaseFallback("product.debander");
 			host.ReleaseFallback("product.debander.extra");
+			host.ReleaseFallback("deband.grain_products_missing");
 			return;
 		}
 		VpDebander::Module& debander = *b.debander;
@@ -1410,6 +1411,12 @@ namespace EntranceSegment
 			}
 			else
 				host.ReleaseFallback(productId);
+			// CF-D A: a plane returned unchanged for want of the shared grain products is shown (released by the next fully served Apply).
+			const FallbackCatalog::Decision gd = FallbackCatalog::DebandGrainProductsMissing(debander.GrainProductsMissingReason());
+			if (gd.engaged)
+				host.EngageFallback(gd.id, gd.reason);
+			else
+				host.ReleaseFallback(gd.id);
 		};
 		if (run.path == Path::Main)
 		{

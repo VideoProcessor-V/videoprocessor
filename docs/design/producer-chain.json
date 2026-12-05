@@ -680,7 +680,7 @@
       ],
       [
        "input/source_analysis/regions/P11CropFill.h",
-       183,
+       197,
        "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
@@ -718,7 +718,7 @@
      "evidence": [
       [
        "input/source_analysis/regions/P11CropFill.h",
-       151,
+       167,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -763,7 +763,7 @@
       ],
       [
        "input/source_analysis/regions/P12CropFill.h",
-       122,
+       120,
        "const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acq"
       ]
      ],

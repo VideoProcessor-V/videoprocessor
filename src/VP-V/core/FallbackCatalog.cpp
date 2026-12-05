@@ -924,8 +924,8 @@ namespace FallbackCatalog
 			{ "product.unit_version", "a shared product was made by another unit version: the reader runs its own reduced form" },
 			{ "product.detail_pulse", "detail pulse measures its own bands and tiles (shared split / block statistics unavailable)" },
 			{ "product.texture_restore", "texture restore: inactive (neutral gain; shared P11 unavailable)" },
-			{ "product.debander", "debander uses its own half split and tensor (shared split / block statistics unavailable)" },
-			{ "product.debander.extra", "debander on the de-judder extra frame uses its own half split and tensor (shared products for that frame unavailable)" },
+			{ "product.debander", "debander ran without a shared product (grain split, block statistics, light level or edge map unavailable)" },
+			{ "product.debander.extra", "debander on the de-judder extra frame ran without a shared product (products for that frame unavailable)" },
 			{ "product.adaptive_downscale", "adaptive downscale computes its own edge, grain and cut terms (shared products unavailable)" },
 			{ "product.sigma_delta", "output dither runs its own vector search (shared analysis field unavailable)" },
 			{ "product.led_lookahead", "LED look-ahead measures the queued frames itself (shared source statistics unavailable)" },
@@ -1047,6 +1047,13 @@ namespace FallbackCatalog
 		return degraded ? Engaged("motion_field_ahead", reason.empty() ? std::string("ahead field ring degraded") : reason) : Released("motion_field_ahead");
 	}
 
+	Decision DebandGrainProductsMissing(const std::string& reason)
+	{
+		if (reason.empty())
+			return Released("deband.grain_products_missing");
+		return Engaged("deband.grain_products_missing", "VP debanding paused on this picture: the shared grain measurements are not available (" + reason + ")");
+	}
+
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason)
 	{
 		return engaged ? Engaged("DV deband", reason.empty() ? std::string("off (fallback)") : reason) : Released("DV deband");
@@ -1124,6 +1131,7 @@ namespace FallbackCatalog
 			"crossfade mix",
 			"custom hooks",
 			"deband",
+			"deband.grain_products_missing",
 			"detail pulse",
 			"detail pulse scene judge",
 			"diagnostic override",

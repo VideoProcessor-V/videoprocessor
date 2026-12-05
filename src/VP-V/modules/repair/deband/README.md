@@ -25,11 +25,22 @@ Remove banding at source resolution, after repair (cheaper and correct for sourc
 
 Per plane the passes are, in this order:
 
-1. Shared skeleton acquisitions (uncropped YCbCr when memo/sequence are active): P11 (`re_s1` structure tensor + `lap_e`), P12 (JND light-level visibility), and `kEdgeMap` (3x3 Sobel `|G|`).
+1. Shared skeleton acquisitions (YCbCr when memo/sequence are active): P11 (`re_s1` structure tensor + `lap_e`), P12 (JND light-level visibility), and
+   `kEdgeMap` (3x3 Sobel `|G|`). Uncropped: the lane slot answers the default key (analysis_lane on); when it does not (analysis_lane off, the
+   default), the owner's SIZED full-plane key (`P11VariantFor(w, h)` / `P12VariantFor(w, h)`, the crop owners' kernels with the whole-plane rect)
+   answers, computed once per (frame, key). Cropped (a letterboxed picture): the crop variants of the active rect, asked at the NATIVE luma size with
+   the rect in native pixels and sampled through the same `toField` mapping, so a re-based plane (field scale != 1) reads them too.
 2. Grain split (`grainGuard` and `grainSplit`, the default):
    - Acquires shared `kP10GrainSplit` (luma — including Wave P3 Q6 depth-scaled `LaneSlot` P10 reuse on uncropped 8/12-bit limited-range UNORM sources) or `kP10cGrainSplitChroma` (chroma).
    - **Packed semi-planar `vec2` CbCr pair pass (Wave P3):** on P010/P210 2-component CbCr planes, acquires `GrainSplit::Gpu::ChromaPairVariantFor` (7-pass `Splitter::ComputePair` instead of 2x7=14 separate Cb+Cr passes), falling back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when the pair variant is declined.
-   - When P10/P10c is unavailable, acquires `kBandMemo` for the half-resolution low band (`GrainPreserve::kSplitSigma`) or runs local `splitLow` + coarse `splitTensor` prepass (`!useP11`). Only the low band is debanded; the residual (grain, noise) passes unchanged, and coherent sharp steps are preserved along the contour.
+   - When P10/P10c is unavailable, acquires the shared `kBandMemo` half-resolution low band (`GrainPreserve::kSplitSigma`, luma only). Only the low
+     band is debanded; the residual (grain, noise) passes unchanged, and coherent sharp steps are preserved along the contour.
+   - **No private grain split and no private tensor (CF-D A, owner 11-29):** the module computes neither. A plane needs (P10 or P10c or `kBandMemo`)
+     AND P11; a plane without them is returned bit-exact UNCHANGED (never debanded without the grain split), `LastGrainGuardFallback()` /
+     `LastBandMemoFallback()` carry the reasons, and `GrainProductsMissingReason()` engages the FallbackCatalog row `deband.grain_products_missing`
+     ("VP debanding paused on this picture: the shared grain measurements are not available (<reason>)"). It is released by the next Apply that served
+     every plane. RGB planes and re-based slot planes (stage > 0) have no shared grain products yet (owner question OQ1, producer work pending), so
+     they are returned unchanged and say so.
 3. Spatial veto (`grainGuard` on, `grainSplit` off, `deband_vp_grain_guard: veto`): per 16x16 block, the share of busy pixels (Laplacian or local extremum, `GrainPreserve::Guard*Codes`) vetoes the blur. The share is computed by the owner's kernel text (`RegionEvidence::BusyShareHeaderGlsl` / `BusyShareBodyGlsl`, input.source_analysis/regions, CPU oracle `BusyEdge::BusyShare`); the module keeps no private copy. It runs on the debander's own input planes (not necessarily the source planes), so it reuses the owner text rather than acquiring the S5 product; taps stay in the plane's normalised units (`bz_scale` 1) and the thresholds are passed in those units, which keeps the decisions bit-identical to the former private guard.
 4. Deband: four samples on a ring whose angle and distance come from a hash of the pixel position, so a still picture never shimmers. The ring mean replaces the pixel with weight 1 below 0.6 x threshold and 0 at the threshold. When `grainSplit` is off (`!SPLIT`), Wave P3 (`REP-15`) reuses the 4 `texelFetch` bilinear corners from the opposite-pair edge-stopped cross check (`BBAND`) to form fp32 bilinear `s1..s4` instead of issuing 4 redundant `texture()` fetches. No grain is added.
    - Hold (slot 0 only): with a field, on trusted blocks, inside this frame's blur band, the weight is mixed with the previous frame's weight read back along the vector.
@@ -71,7 +82,10 @@ The Original pathway sets `deband_vp`, `deband_vp_exclusive` and `low_bitrate_ha
 
 ### User-visible fallbacks / notices
 
-- "Fallbacks engaged: VP deband (off on the DV tunnel planes (no deband after decode yet))": `deband_vp` not `off` on a Dolby Vision tunnel picture. This is the only entry this slot produces.
+- "Fallbacks engaged: VP deband (off on the DV tunnel planes (no deband after decode yet))": `deband_vp` not `off` on a Dolby Vision tunnel picture.
+- "Fallbacks engaged: deband.grain_products_missing (VP debanding paused on this picture: the shared grain measurements are not available
+  (<reason>))": a plane lacked (P10 | P10c | kBandMemo) AND P11 and was returned unchanged (CF-D A). Also `product.debander` /
+  `product.debander.extra` with the joined product reasons (grain split, band memo, light level, edge map).
 - The planned entry `Deband: libplacebo deband (VP debander idle: <reason>)` is never produced. `FallbackCatalog::PlanDeband` (a libplacebo stand-in for a failed VP debander, id `deband`) exists and is tested but not wired into the host.
 - A failed `Apply` on the main frame renders the frame without VP deband. libplacebo's deband stays yielded, so the frame has no deband at all. This is log-only, and logged only when the debander's total failure count is 1 ("VP deband failed (...); the frame is rendered without it"). Failures on the extra, crossfade and look-ahead slots are silent.
 - Status line (the renderer's processing list, not "Fallbacks engaged"): "VP deband: threshold N codes", "idle (...)" or "not applied while smooth motion or deinterlacing runs", with "; held along the vectors (N frames)". With smooth motion or deinterlacing on, libplacebo's yielded deband is turned back on for those frames. That is log-only ("libplacebo deband: on for temporal frames").
@@ -107,7 +121,8 @@ Run single-threaded:
 
 ## Fallbacks
 
-- "Fallbacks engaged" entry: `VP deband (off on the DV tunnel planes ...)` is the only one produced. The listed `Deband: libplacebo deband (VP debander idle: <reason>)` is not implemented.
+- "Fallbacks engaged" entries: `VP deband (off on the DV tunnel planes ...)` and `deband.grain_products_missing` (CF-D A). The listed `Deband:
+  libplacebo deband (VP debander idle: <reason>)` is not implemented.
 - Behaviour: VP debander failure renders without it and without libplacebo's deband (log-only); temporal frames keep libplacebo's deband.
 
 ## Net fingerprint / upstream
