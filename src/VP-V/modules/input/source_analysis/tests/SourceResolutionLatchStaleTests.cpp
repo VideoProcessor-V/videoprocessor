@@ -808,9 +808,9 @@ namespace VideoProcessorTest
 				const std::string text = SourceResolutionMonitor::Describe(control.Read(), 1.0, true);
 				Assert::IsFalse(Has(text, "not read"), W(text).c_str());
 			}
-			const FakePicture small(smallW, smallH);
+			const FakePicture tinyPicture(smallW, smallH);
 			Monitor m;
-			m.FrameBegin(small.frame, 1, Seconds(1));
+			m.FrameBegin(tinyPicture.frame, 1, Seconds(1));
 			const std::string text = SourceResolutionMonitor::Describe(m.Read(), 1.0, true);
 			Assert::IsTrue(Has(text, "not read (picture too small)"), W(text).c_str());
 		}
