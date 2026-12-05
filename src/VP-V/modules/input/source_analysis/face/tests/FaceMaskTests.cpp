@@ -23,7 +23,8 @@
 //         (c) face_detect = on + analysis_lane = on + Original pathway -> forced OFF;
 //         (d) live on -> off & teardown -> removes tap sink and owner fill, joins worker cleanly;
 //         (e) SkeletonModule::OnQueue Reset clears face producer monotonic seq tracking across restarts;
-//         (f) VpvSchemaValidation (face_detect valid/invalid) & VpvSection.cpp ("expert.face_detect") wiring.
+//         (f) VpvSchemaValidation (face_detect valid/invalid); the expert.face_detect control is VpvConfigTests
+//             testFaceDetectDeveloperControl.
 //   - FaceMaskModelCorpusTests (Category "Corpus", guarded 1:1 by HardwarePrerequisites::RequireOrSkip(Kind::Corpus)):
 //       * Real YuNet ONNX weights (VP_FACE_MODEL) on procedural two-face and no-face 1080p fixtures, OwnerFill, and
 //         threaded skip non-vacuity.
@@ -121,15 +122,6 @@ namespace VideoProcessorTest
 				if (l.compare(0, prefix.size(), prefix) == 0)
 					return true;
 			return false;
-		}
-
-		std::string ReadWholeUtf8File(const std::wstring& path)
-		{
-			std::ifstream in(path, std::ios::binary);
-			if (!in) return std::string();
-			std::ostringstream ss;
-			ss << in.rdbuf();
-			return ss.str();
 		}
 
 		// Synthetic head buffers: every anchor score 0 except explicitly populated anchors.
@@ -689,7 +681,12 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireResult skippedAcq = memo.Acquire(VpSkeleton::kFaceMask, sampleSkippedSeq, VpSkeleton::AcquireForm::Cpu);
 			Assert::IsFalse(skippedAcq.Ok());
 			Assert::IsTrue(skippedAcq.cause == VpSkeleton::AcquireCause::OwnerDeclined);
-			Assert::IsTrue(memo.LastCause(VpSkeleton::kFaceMask).find("Faces: not detected (detector did not reach this frame)") != std::string::npos,
+			// FS-11d (audit-face-sid row 11d): a PREFIX match again (f949ca093 had loosened it to "contains"). SkeletonMemo::Fail words
+			// the cause as "<cause token>, frame <seq>" and appends the fill's decline reason in parentheses, so the face reason must be
+			// the first and only thing after the memo's own cause and frame: nothing may be worded before it.
+			const std::string expectedPrefix = std::string(VpSkeleton::Token(VpSkeleton::AcquireCause::OwnerDeclined)) + ", frame " +
+				std::to_string(sampleSkippedSeq) + " (Faces: not detected (detector did not reach this frame))";
+			Assert::IsTrue(memo.LastCause(VpSkeleton::kFaceMask).find(expectedPrefix) == 0,
 				FaceWide(memo.LastCause(VpSkeleton::kFaceMask)).c_str());
 			prod->Stop();
 		}
@@ -934,17 +931,10 @@ namespace VideoProcessorTest
 				Assert::IsFalse(Vpv::Schema::ValidateVpvConfig(cfg, err), L"invalid face_detect must fail ValidateVpvConfig");
 			}
 
-			// VpvSection.cpp Developer control contract ("expert.face_detect" -> [vpv.skeleton] face_detect, Original greyed).
-			const std::wstring vpvSectionPath = FaceFixture::RepoRoot() + L"\\src\\VP-V\\modules\\control\\config\\config_pages\\VpvSection.cpp";
-			const std::string src = ReadWholeUtf8File(vpvSectionPath);
-			Assert::IsFalse(src.empty(), L"VpvSection.cpp readable");
-			Assert::IsTrue(src.find("ObjectName(QStringLiteral(\"expert.face_detect\"))") != std::string::npos,
-				L"VpvSection.cpp declares expert.face_detect control");
-			Assert::IsTrue(src.find("setValue(skelSection, QStringLiteral(\"face_detect\"), on ? QStringLiteral(\"on\") : QString())") != std::string::npos,
-				L"expert.face_detect writes [vpv.skeleton] face_detect = on and removes key when off");
-			Assert::IsTrue(src.find("getSec(skelSection, \"face_detect\")") != std::string::npos);
-			Assert::IsTrue(src.find("faceDetect->setEnabled(!original)") != std::string::npos,
-				L"expert.face_detect is disabled on the Original pathway");
+			// The VpvSection.cpp Developer control ("expert.face_detect" -> [vpv.skeleton] face_detect, greyed on the Original pathway)
+			// is checked by its behaviour, not by its source text: VpvConfigTests testFaceDetectDeveloperControl drives the real Config
+			// dialog (default unchecked, untouched save writes nothing, checked saves "on", reopen reads it back, unchecked removes the
+			// key, Original greys it). SW-FACESID FS-11a removed the source-text grep that stood here (audit-face-sid row 11a).
 		}
 	};
 
