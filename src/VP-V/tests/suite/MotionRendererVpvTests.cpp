@@ -103,15 +103,15 @@ TEST_CLASS(MotionRendererTestsVpv){public:
         const auto directGamma28=read();
         g.temporal.outputPts=1./30;
         // Same prepared colour override across repeated renders reuses history consistently.
-        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params,0,&relabelled.color));
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,relabelled,g.output,params,0,&relabelled.color));
         const auto firstOverride=read();
-        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params,0,&relabelled.color));
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,relabelled,g.output,params,0,&relabelled.color));
         const auto reusedOverride=read();
         // Changing the override invalidates/re-applies the colour label to the retained history.
-        Assert::IsTrue(g.temporal.Render(g.renderer,alt,g.output,params,0,&alt.color));
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,alt,g.output,params,0,&alt.color));
         const auto changedOverride=read();
         // Rendering without an override falls back to the captured sRGB label (distinct by >= 20 codes).
-        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params,0,nullptr));
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,relabelled,g.output,params,0,nullptr));
         const auto noOverride=read();
         for(int c=0;c<3;++c){
             Assert::IsTrue(std::abs(firstOverride[c]-directLinear[c])<=1,L"prepared colour override not applied to history");
@@ -142,7 +142,8 @@ TEST_CLASS(MotionRendererTestsVpv){public:
             Assert::IsTrue(pl_tex_download(g.device->gpu,&r));const size_t o=(32*64+32)*4;return std::array<int,3>{pixels[o],pixels[o+1],pixels[o+2]};};
         Assert::IsTrue(pl_render_image(g.renderer,&prepared,&g.output,&params));const auto direct=read();
         g.temporal.outputPts=1./30;
-        Assert::IsTrue(g.temporal.Render(g.renderer,prepared,g.output,params,0,&prepared.color));const auto once=read();
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,prepared,g.output,params,0,&prepared.color));
+        const auto once=read();
         Assert::IsTrue(g.temporal.Render(g.renderer,prepared,g.output,params));const auto twice=read();
         const auto errors=pl_renderer_get_errors(g.renderer);
         hooks.Release();
@@ -153,7 +154,7 @@ TEST_CLASS(MotionRendererTestsVpv){public:
             Assert::IsTrue(std::abs(direct[c]-twice[c])>=4,L"the captured label should convert twice (fixture check)");
         }
     }
-    // P-BILL-3 C8 (red): the 6-argument Render (the VP-V overload in front of Bill's Render) sets
+    // P-BILL-3 C8 (red): RenderWithHistoryColor (the VP-V helper around Bill's untouched Render) sets
     // historyColorOverride for its own call only. Were the override left set, Bill's next 5-argument Render would
     // match the entry recorded with it and reuse it; scoped, that call reprocesses (nullptr != the override) and the
     // following one reuses (nullptr on both sides, the Original pathway).
@@ -173,8 +174,8 @@ TEST_CLASS(MotionRendererTestsVpv){public:
         other.transfer=PL_COLOR_TRC_GAMMA28;
         Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"no override before any render");
         g.temporal.outputPts=0;
-        Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params,0,&other));
-        Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"the 6-argument Render clears its override on return");
+        Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,g.input,g.output,params,0,&other));
+        Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"the helper clears its override on return");
         const auto withOverride=g.temporal.ProcessingSnapshot();
         g.temporal.outputPts=.005;
         Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params,0));
@@ -205,7 +206,7 @@ TEST_CLASS(MotionRendererTestsVpv){public:
         params.peak_detect_params=nullptr;
         const auto render=[&](double pts,const pl_color_space* color){
             g.temporal.outputPts=pts;
-            Assert::IsTrue(g.temporal.Render(g.renderer,g.input,g.output,params,0,color));
+            Assert::IsTrue(Vpv::TemporalHistoryColor::RenderWithHistoryColor(g.temporal,g.renderer,g.input,g.output,params,0,color));
             Assert::IsTrue(g.temporal.historyColorOverride==nullptr,L"the override is scoped to its call");
             return g.temporal.ProcessingSnapshot();
         };

@@ -13,7 +13,8 @@ tools/check_bill_lines_kept.py is clean:
   C5  DebugLog.h Log: Bill's `if (!sink && !GetLoggingEnabled()...)`, preceded by `if (!<observer>)`;
   C6  TemporalRenderer.h ProcessSource: Bill's cache-check if, preceded by a VP-V history-colour invalidation;
   C7  TemporalRenderer.h held branch: Bill's MatchesProcessedOutput if, preceded by the same invalidation;
-  C8  TemporalRenderer.h Bill's Render, with a VP-V 6-argument overload before it (no hook inside Bill's Render);
+  C8  TemporalRenderer.h Bill's Render untouched, only the historyColorOverride member added; VP-V callers use
+      Vpv::TemporalHistoryColor::RenderWithHistoryColor (scope the override, then Bill's 5-argument Render);
   C9  LibplaceboPluginVideoRenderer.cpp and Directory.Build.targets: every line added to Bill's file is tagged.
 plus the VP-V side the hooks call (VpvLvrSeam.h declarations; KeepsDisplayRepeat, TryResolveQueueTarget and
 BeginResolvedMotion bodies), whose behaviour runs only inside the renderer DLL (no CPU export): their order-of-effects
@@ -44,6 +45,7 @@ DEBUGLOG = "src/VideoProcessor-Lib/DebugLog.h"
 TR = "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h"
 PLUGIN = "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp"
 TARGETS = "Directory.Build.targets"
+HISTORY_COLOR = "src/VP-V/host/VpvTemporalHistoryColor.h"
 REGISTER = "docs/audit/bill-line-edits.json"
 HOST_DIR = "src/VP-V"
 SEAM = "src/VP-V/host/VpvLvrSeam.h"
@@ -436,29 +438,42 @@ class RestoredSitesInTree(unittest.TestCase):
         self.assertEqual(hook, "if(!" + expr + ")" + owner + "->valid=false;",
                          "C7: a history-colour mismatch marks the held entry invalid (Bill then reprocesses)")
 
-    def test_c8_overload_before_bill_render_and_none_inside(self):
+    def test_c8_member_only_and_bill_render_untouched(self):
+        # Contract (integrator, 12-05 revision): no Render overload in TemporalRenderer.h; the only addition at the
+        # site is the historyColorOverride member; VP-V callers go through Vpv::TemporalHistoryColor::
+        # RenderWithHistoryColor (test_c8_helper_scopes_the_override_around_bill_render).
         rb, rw, g = self.shape("C8")
-        self.assertEqual([k for k, _ in g], ["hook", "bill"], "C8: VP-V member + overload, then Bill's Render")
+        self.assertEqual([k for k, _ in g], ["hook", "bill"], "C8: the VP-V member line, then Bill's Render")
+        member = [ln for ln in self.ro("C8") if "historyColorOverride" in ln and "=" in ln and "MakeScope" not in ln]
+        self.assertEqual(len(member), 1)
+        self.assertEqual(g[0][1], member, "C8: the historyColorOverride member line is the only VP-V line at the site")
         bill = bill_lines(TR)
         work = self.work[TR]
         b = unique_index(bill, lambda x: x == rb[0], "C8 Bill Render")
         w = unique_index(work, lambda x: x == rb[0], "C8 work Render")
         self.assertEqual(work[w:block_end(work, w) + 1], bill[b:block_end(bill, b) + 1],
                          "C8: Bill's Render is byte-identical, no hook inside (the MakeScope line leaves it)")
-        member = [ln for ln in self.ro("C8") if "historyColorOverride" in ln and "=" in ln and "MakeScope" not in ln]
-        self.assertEqual(len(member), 1)
-        self.assertEqual(g[0][1][0], member[0], "C8: the historyColorOverride member line stays first")
-        overload = g[0][1][1:]
-        sig_bill = squeeze(rb)
+        overloads = [ln for ln in work if is_hook(ln) and re.search(r"\bbool\s+Render\(", ln)]
+        self.assertEqual(overloads, [], "C8: no VP-V Render overload in TemporalRenderer.h")
+
+    def test_c8_helper_scopes_the_override_around_bill_render(self):
+        with open(os.path.join(ROOT, *HISTORY_COLOR.split("/")), encoding="utf-8") as fh:
+            lines = lines_of(fh.read())
+        at = unique_index(lines, lambda x: "RenderWithHistoryColor(" in x, "RenderWithHistoryColor definition")
+        start = at - 1 if "template" in lines[at - 1] else at
+        code = squeeze(lines[start:block_end(lines, at) + 1])
+        # Bill's Render parameters (from git), with epoch's default dropped, after the renderer object, then the colour.
+        sig_bill = squeeze(region(bill_lines(TR), SITE["C8"]))
         self.assertIn("uint64_tepoch=0){", sig_bill)
-        prefix = sig_bill.split("uint64_tepoch=0){")[0] + "uint64_tepoch,constpl_color_space*"
-        code = squeeze(overload)
-        m = re.match(re.escape(prefix) + r"(\w+)\)\{", code)
-        self.assertTrue(m, "C8: overload = Bill's parameters, epoch without default, then a pl_color_space pointer "
-                           "without default: %r" % code)
-        self.assertIn("Vpv::TemporalHistoryColor::MakeScope(historyColorOverride,%s)" % m.group(1), code)
-        self.assertIn("returnRender(renderer,source,target,params,epoch);", code, "C8: delegates to Bill's Render")
-        self.assertTrue(code.endswith("}"), "C8: the overload closes before Bill's Render")
+        params = sig_bill[len("boolRender("):sig_bill.index("uint64_tepoch=0){")] + "uint64_tepoch,"
+        m = re.match(r"template<class(\w+)>inlineboolRenderWithHistoryColor\(\1&(\w+),%sconstpl_color_space\*(\w+)\)\{"
+                     % re.escape(params), code)
+        self.assertTrue(m, "C8 helper: template<class T> inline bool RenderWithHistoryColor(T& t, <Bill's Render "
+                           "parameters, epoch without default>, const pl_color_space* historyColor): %r" % code[:300])
+        t, color = m.group(2), m.group(3)
+        scope = code.index("MakeScope(%s.historyColorOverride,%s)" % (t, color))
+        call = code.index("return%s.Render(renderer,source,target,params,epoch);" % t)
+        self.assertLess(scope, call, "C8 helper: the override is scoped before Bill's 5-argument Render runs")
 
 
 # ================================================================ (c) the VP-V side the hooks call
@@ -555,6 +570,91 @@ class VpvSideContract(unittest.TestCase):
         head = text[max(0, text.rfind("static_assert", 0, at)):at]
         self.assertTrue(head.startswith("static_assert"), "the message belongs to a static_assert")
         self.assertIn("TemporalRenderer::Begin", head, "the static_assert pins TemporalRenderer::Begin's pointer type")
+
+
+# ================================================================ (c2) grant HOOK-P3-PBILL3-INPLACE: Original equivalence
+def host_definitions(name):
+    """[(path, header, body)] squeezed, for every definition of VpvHostAccess::<name> under src/VP-V (non-test)."""
+    pat = re.compile(r"^[A-Za-z_][\w:<> ]*\s+VpvHostAccess::%s\(" % name)
+    out = []
+    for path, text in vpv_sources():
+        lines = lines_of(text)
+        for i, ln in enumerate(lines):
+            if pat.match(ln):
+                code = squeeze(lines[i:block_end(lines, i) + 1])
+                brace = code.index("{")
+                out.append((path, code[:brace], code[brace + 1:-1]))
+    return out
+
+
+def param_names(header):
+    """Parameter names of a squeezed definition header (`...Name(T&r,constU&billMotion)`)."""
+    inner = header[header.index("(") + 1:header.rindex(")")]
+    return [re.search(r"(\w+)$", p).group(1) for p in inner.split(",") if p]
+
+
+def original_gate_first(body, host, value):
+    """True when the body's FIRST statement(s) return `value` on the Original pathway of `host`, before anything else.
+
+    Accepted forms: `const bool X = OriginalPathwayOf(host); if (X) return value;` or
+    `if (OriginalPathwayOf(host)) return value;`."""
+    h, v = re.escape(host), re.escape(value)
+    return re.match(r"(?:constbool(\w+)=OriginalPathwayOf\(%s\);if\(\1\)|if\(OriginalPathwayOf\(%s\)\))return%s;"
+                    % (h, h, v), body) is not None
+
+
+class OriginalInPlaceEquivalence(unittest.TestCase):
+    """The three LVR lines that stay edited in place (grant HOOK-P3-PBILL3-INPLACE) are Bill-identical on the Original
+    pathway only because their VP-V calls return Bill's value first: PlanPresentInterval -> 1u (Bill's
+    Present(1, 0)) without PlanPresent or the presenter; ResolveMotionEngine -> billMotion unchanged, without
+    ConsumePendingVpvSettingsLocked or hasResolvedMotionSettings. The bodies run only in the renderer DLL (no CPU
+    export), so the order is pinned on the source; the pixels by the identity matrix."""
+
+    def test_plan_present_interval_returns_1u_first_on_original(self):
+        defs = host_definitions("PlanPresentInterval")
+        self.assertTrue(defs, "VpvHostAccess::PlanPresentInterval is defined under src/VP-V")
+        for path, header, body in defs:
+            host = param_names(header)[0]
+            self.assertTrue(original_gate_first(body, host, "1u"),
+                            "%s: PlanPresentInterval(%s) must return 1u as its first statement on Original: %r"
+                            % (os.path.basename(path), host, body[:160]))
+            gate_end = body.index("return1u;") + len("return1u;")
+            for effect in ("PlanPresent(", "renderAheadPresenter"):
+                self.assertNotIn(effect, body[:gate_end], "the Original exit precedes %s" % effect)
+
+    def test_resolve_motion_engine_returns_bill_motion_first_on_original(self):
+        defs = host_definitions("ResolveMotionEngine")
+        self.assertEqual(len(defs), 1, "one VpvHostAccess::ResolveMotionEngine definition")
+        path, header, body = defs[0]
+        names = param_names(header)
+        self.assertEqual(len(names), 2, header)
+        host, bill = names
+        self.assertTrue(original_gate_first(body, host, bill),
+                        "ResolveMotionEngine must return %s unchanged as its first statement on Original: %r"
+                        % (bill, body[:160]))
+        gate_end = body.index("return%s;" % bill) + len("return%s;" % bill)
+        for effect in ("ConsumePendingVpvSettingsLocked", "hasResolvedMotionSettings", "resolvedMotionSettings="):
+            self.assertNotIn(effect, body[:gate_end], "no %s before the Original exit" % effect)
+
+    def test_negative_controls_on_mutated_bodies(self):
+        _, header, body = host_definitions("ResolveMotionEngine")[0]
+        host, bill = param_names(header)
+        self.assertTrue(original_gate_first(body, host, bill), "control: the real body passes")
+        gate = "constbooloriginalPathway=OriginalPathwayOf(%s);if(originalPathway)return%s;" % (host, bill)
+        self.assertTrue(original_gate_first(gate + "x();", host, bill), "control: the canonical form passes")
+        self.assertTrue(original_gate_first("if(OriginalPathwayOf(%s))return%s;x();" % (host, bill), host, bill))
+        late = "VpvLvrHelpers::ConsumePendingVpvSettingsLocked(*s);" + gate
+        self.assertFalse(original_gate_first(late, host, bill), "a side effect before the gate is caught")
+        wrong = gate.replace("return%s;" % bill, "returns->resolvedMotionSettings;")
+        self.assertFalse(original_gate_first(wrong, host, bill), "a VP-V value on Original is caught")
+        other = gate.replace("OriginalPathwayOf(%s)" % host, "OriginalPathwayOf(nullptr)")
+        self.assertFalse(original_gate_first(other, host, bill), "a gate on another object is caught")
+        plan = "constboolo=OriginalPathwayOf(h);if(o)return1u;"
+        self.assertTrue(original_gate_first(plan, "h", "1u"), "control: PlanPresentInterval's form passes")
+        self.assertFalse(original_gate_first("RendererExtension::PlanPresent(&s,plan);" + plan, "h", "1u"),
+                         "PlanPresent before the gate is caught")
+        self.assertFalse(original_gate_first(plan.replace("return1u;", "returnplan.interval;"), "h", "1u"),
+                         "returning the planned interval on Original is caught")
 
 
 # ================================================================ (d) negative controls on fixture repositories
