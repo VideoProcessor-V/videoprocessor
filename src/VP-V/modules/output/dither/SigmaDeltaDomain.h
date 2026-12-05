@@ -42,6 +42,11 @@ namespace SigmaDeltaDomain
 	{
 		double min = 0.0;
 		double max = 255.0;
+		// Nominal black code, same units (shader black_code, GEM-026). A pixel at or above it is never
+		// quantised below it; one below it (BTB) may go down to min. The default 0.0 equals the default
+		// min; a caller that sets only min is never clamped below min (see Black()).
+		double black = 0.0;
+		double Black() const { return (std::max)(black, min); }
 	};
 
 	inline CodeLimits Limits(int colorBits, bool full)
@@ -51,6 +56,8 @@ namespace SigmaDeltaDomain
 		CodeLimits l;
 		l.min = full ? 0.0 : unit;
 		l.max = full ? std::ldexp(1.0, bits) - 1.0 : 255.0 * unit - 1.0;
+		// Same as the shader's black_code: 16 * 2^(n-8) in limited range (8-bit 16, 10-bit 64), 0 in full range.
+		l.black = full ? 0.0 : 16.0 * unit;
 		return l;
 	}
 
@@ -62,19 +69,34 @@ namespace SigmaDeltaDomain
 		return 0.5 + std::max(0.0, noiseAmplitude);
 	}
 
-	// CPU model of one quantiser step of `Temporal sigma-delta.glsl` (one
-	// channel, same pixel, gate passed): x and r in output codes, d the
-	// decorrelation dither. Returns the emitted code; r is updated in place.
-	// GEM-W1B V1 sigma-delta MUST-1 (mirrors the shader): an exact code takes no carried residual in and
-	// carries none out, so with amplitude <= 0.5 it is emitted unchanged (black 16 stays 16).
+	// CPU model of one quantiser step of `Temporal sigma-delta.glsl` (one channel, same pixel, gate passed):
+	// x and r in output codes, d the decorrelation dither. Returns the emitted code; r is updated in place.
+	// Mirrors the shader's enabled branch (shader lines 612-638 and 685-687):
+	// - code_min = black for x >= black (GEM-026: no dithering below studio black), else timing min (BTB kept);
+	// - an exact code (x == floor(x + 0.5), GEM-W1B V1 MUST-1) takes no dither and no carried residual in and
+	//   carries none out, so with amplitude <= 0.5 it is emitted unchanged (black 16 stays 16).
+	// The input-side whole-code snap (shader 585-602) happens before the step and is not part of it.
 	inline double QuantiseStep(double x, double& r, double d, const CodeLimits& limits, double noiseAmplitude)
 	{
 		const bool exact = x == std::floor(x + 0.5);
-		if (exact) r = 0.0;
-		const double k = (std::min)((std::max)(std::floor(x + r + d + 0.5), limits.min), limits.max);
+		if (exact)
+		{
+			r = 0.0;
+			d = 0.0;
+		}
+		const double codeMin = x >= limits.black ? limits.Black() : limits.min;
+		const double k = (std::min)((std::max)(std::floor(x + r + d + 0.5), codeMin), limits.max);
 		const double bound = ResidualBound(noiseAmplitude);
 		r = exact ? 0.0 : (std::min)((std::max)(x + r - k, -bound), bound);
 		return k;
+	}
+
+	// The shader's disabled branch (shader line 697): no carried residual, k = clamp(floor(x + d + 0.5)),
+	// the same code_min and exact-code dither rule as QuantiseStep.
+	inline double QuantiseStepDisabled(double x, double d, const CodeLimits& limits)
+	{
+		double r = 0.0;
+		return QuantiseStep(x, r, d, limits, 0.0);
 	}
 
 	// The shader's interleaved gradient noise (Jimenez 2014) with its
