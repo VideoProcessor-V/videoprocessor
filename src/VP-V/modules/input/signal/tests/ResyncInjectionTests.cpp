@@ -757,7 +757,8 @@ namespace Tests
 				Assert::IsTrue(Vpv::Resync::ResyncExtension::LookupFor(&rig.r) && Vpv::Resync::ResyncExtension::LookupFor(&rig.r)->Sealing());
 				Assert::IsFalse(rig.r.resync.Driving(), L"BLK-01: resync_event=off must NOT drive resync readers");
 				Assert::IsFalse(VpMotion::VectorEngine::ResyncBoundFor(&rig.r), L"BLK-01: off must not bind VectorEngine resync");
-				Assert::IsFalse(Vpv::Resync::PulldownResyncStep(&rig.r, false).driving, L"BLK-01: off must not drive pulldown resync");
+				// P6-PULLDOWN signature: the resolved signal rate; 0 = unknown (off never reads it).
+				Assert::IsFalse(Vpv::Resync::PulldownResyncStep(&rig.r, false, 0.0).driving, L"BLK-01: off must not drive pulldown resync");
 			}
 			// Explicit resync_event=shadow + analysis_lane=on also seals cleanly without Driving().
 			{
