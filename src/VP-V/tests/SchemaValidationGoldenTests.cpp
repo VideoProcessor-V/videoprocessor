@@ -23,7 +23,11 @@
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <iterator>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -229,6 +233,253 @@ namespace SchemaValidationGoldenTest
 			};
 		}
 
+		// --- P6 N2: the oracle for MainRuleLists() is Bill's own text -------------------------------------
+		// Bill v2.0.11 keeps its startup rule vectors inside MainConfigSchema::Validate, so the key lists
+		// are read from that function's source (src\VideoProcessor-Lib\MainConfigSchema.h, a Bill file
+		// read only): every ConfigSchema::ValidateSection(config, <section>, <rules>, error) call names a
+		// section and a rule vector; each top-level element of the vector names one key (its first string
+		// literal, or commandLineRules[N] for the shared entries).
+
+		// `text` without // and /* */ comments; string and character literals are kept verbatim.
+		std::string StripComments(const std::string& text)
+		{
+			std::string out;
+			size_t i = 0;
+			const size_t n = text.size();
+			while (i < n)
+			{
+				const char c = text[i];
+				if (c == '/' && i + 1 < n && text[i + 1] == '/')
+				{
+					while (i < n && text[i] != '\n') ++i;
+					continue;
+				}
+				if (c == '/' && i + 1 < n && text[i + 1] == '*')
+				{
+					const size_t end = text.find("*/", i + 2);
+					i = end == std::string::npos ? n : end + 2;
+					continue;
+				}
+				if (c == '"' || c == '\'')
+				{
+					const size_t start = i++;
+					while (i < n && text[i] != c)
+						i += (text[i] == '\\' && i + 1 < n) ? 2 : 1;
+					i = std::min(n, i + 1);
+					out += text.substr(start, i - start);
+					continue;
+				}
+				out += c;
+				++i;
+			}
+			return out;
+		}
+
+		// Index just past the literal that starts at `i` (text[i] is a quote).
+		size_t SkipLiteral(const std::string& text, size_t i)
+		{
+			const char quote = text[i++];
+			while (i < text.size() && text[i] != quote)
+				i += (text[i] == '\\' && i + 1 < text.size()) ? 2 : 1;
+			return std::min(text.size(), i + 1);
+		}
+
+		// The text between the bracket at `open` (one of "({") and its matching close; literals are skipped.
+		std::string Bracketed(const std::string& text, size_t open)
+		{
+			if (open == std::string::npos || open >= text.size()) return std::string();
+			int depth = 0;
+			for (size_t i = open; i < text.size();)
+			{
+				const char c = text[i];
+				if (c == '"' || c == '\'') { i = SkipLiteral(text, i); continue; }
+				if (c == '(' || c == '{') ++depth;
+				if (c == ')' || c == '}')
+				{
+					if (--depth == 0) return text.substr(open + 1, i - open - 1);
+				}
+				++i;
+			}
+			return std::string();
+		}
+
+		// Splits on commas outside (), {} and literals; elements are trimmed, empty ones dropped.
+		std::vector<std::string> TopLevelElements(const std::string& text)
+		{
+			std::vector<std::string> parts;
+			std::string current;
+			int depth = 0;
+			for (size_t i = 0; i < text.size();)
+			{
+				const char c = text[i];
+				if (c == '"' || c == '\'')
+				{
+					const size_t end = SkipLiteral(text, i);
+					current += text.substr(i, end - i);
+					i = end;
+					continue;
+				}
+				if (c == '(' || c == '{') ++depth;
+				if (c == ')' || c == '}') --depth;
+				if (c == ',' && depth == 0)
+				{
+					parts.push_back(current);
+					current.clear();
+				}
+				else
+				{
+					current += c;
+				}
+				++i;
+			}
+			parts.push_back(current);
+			std::vector<std::string> trimmed;
+			for (std::string& p : parts)
+			{
+				const size_t b = p.find_first_not_of(" \t\r\n");
+				if (b == std::string::npos) continue;
+				const size_t e = p.find_last_not_of(" \t\r\n");
+				trimmed.push_back(p.substr(b, e - b + 1));
+			}
+			return trimmed;
+		}
+
+		// The first string literal's contents in `element`, or "" when it has none.
+		std::string FirstLiteral(const std::string& element)
+		{
+			const size_t q = element.find('"');
+			if (q == std::string::npos) return std::string();
+			const size_t end = SkipLiteral(element, q);
+			return element.substr(q + 1, end - q - 2);
+		}
+
+		struct BillStartupLists
+		{
+			std::string fault;                                          // non-empty when the text could not be read
+			std::map<std::string, std::vector<std::string>> sections;   // section -> Bill's keys, Bill's order
+		};
+
+		// Reads Bill's startup sections and keys from the text of MainConfigSchema.h.
+		BillStartupLists ParseBillStartupLists(const std::string& headerText)
+		{
+			BillStartupLists result;
+			const std::string marker = "inline bool Validate(const ConfigFile& config, std::string& error)";
+			const size_t at = headerText.find(marker);
+			if (at == std::string::npos) { result.fault = "Validate not found"; return result; }
+			const std::string code = StripComments(headerText.substr(at));
+			const std::string body = Bracketed(code, code.find('{'));
+			if (body.empty()) { result.fault = "Validate body not found"; return result; }
+
+			std::map<std::string, std::vector<std::string>> vectors;   // rule vector name -> keys
+			std::vector<std::string> commandLine;
+			const std::string vectorMarker = "const std::vector<ConfigSchema::KeyRule> ";
+			for (size_t p = body.find(vectorMarker); p != std::string::npos; p = body.find(vectorMarker, p + 1))
+			{
+				const size_t nameStart = p + vectorMarker.size();
+				const size_t eq = body.find('=', nameStart);
+				std::string name = body.substr(nameStart, eq - nameStart);
+				const auto isSpace = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+				name.erase(std::remove_if(name.begin(), name.end(), isSpace), name.end());
+				std::vector<std::string> keys;
+				for (const std::string& element : TopLevelElements(Bracketed(body, body.find('{', eq))))
+				{
+					const std::string ref = "commandLineRules[";
+					if (element.rfind(ref, 0) == 0)
+					{
+						const size_t index = static_cast<size_t>(std::atoi(element.c_str() + ref.size()));
+						keys.push_back(index < commandLine.size() ? commandLine[index] : std::string("(bad index)"));
+						continue;
+					}
+					keys.push_back(FirstLiteral(element));
+				}
+				if (name == "commandLineRules") commandLine = keys;
+				vectors[name] = keys;
+			}
+
+			// [general] = commandLineRules + recoveryRule (Bill: auto generalRules = commandLineRules; push_back).
+			const size_t recovery = body.find("recoveryRule = ");
+			const bool generalFromCommandLine = body.find("auto generalRules = commandLineRules;") != std::string::npos &&
+				body.find("generalRules.push_back(recoveryRule);") != std::string::npos;
+			if (recovery == std::string::npos || !generalFromCommandLine)
+			{
+				result.fault = "the [general] = commandLineRules + recoveryRule construction changed";
+				return result;
+			}
+			std::vector<std::string> general = commandLine;
+			general.push_back(FirstLiteral(body.substr(recovery, body.find(';', recovery) - recovery)));
+			vectors["generalRules"] = general;
+
+			// Bill's loops over named queue / lldv sections pass `section`; the base names are [queue] and [lldv].
+			const std::map<std::string, std::string> loopSection = { { "queueRules", "queue" }, { "lldvRules", "lldv" } };
+			const std::string call = "ConfigSchema::ValidateSection(";
+			for (size_t p = body.find(call); p != std::string::npos; p = body.find(call, p + 1))
+			{
+				const std::vector<std::string> args = TopLevelElements(Bracketed(body, p + call.size() - 1));
+				if (args.size() != 4) { result.fault = "unexpected ValidateSection call"; return result; }
+				const std::string& rules = args[2];
+				std::string section = FirstLiteral(args[1]);
+				if (section.empty())
+				{
+					const auto loop = loopSection.find(rules);
+					if (loop == loopSection.end()) { result.fault = "loop section for " + rules; return result; }
+					section = loop->second;
+				}
+				const auto keys = vectors.find(rules);
+				if (keys == vectors.end()) { result.fault = "rule vector " + rules + " not found"; return result; }
+				result.sections[section] = keys->second;
+			}
+			return result;
+		}
+
+		std::vector<std::string> KeysOf(const std::vector<ConfigSchema::KeyRule>& rules)
+		{
+			std::vector<std::string> keys;
+			for (const ConfigSchema::KeyRule& rule : rules) keys.push_back(rule.key);
+			return keys;
+		}
+
+		// Empty when `lists` holds exactly Bill's sections, each with exactly Bill's keys plus the keys VP-V
+		// appends to that list (MainConfigSchema::WithVpKeys; [command_line] shares VP-V's "general" list,
+		// as ValidateUnknownStartupKey maps it). Compared as sorted multisets: order only affects the golden's
+		// line order, which ValidationOfEveryKnownKeyMatchesTheCheckedInGolden freezes separately.
+		std::string CompareWithBill(const std::vector<std::pair<std::string, std::vector<ConfigSchema::KeyRule>>>& lists,
+			const BillStartupLists& bill)
+		{
+			if (!bill.fault.empty()) return "Bill text: " + bill.fault;
+			std::ostringstream problems;
+			std::set<std::string> listed;
+			for (const auto& list : lists)
+			{
+				if (!listed.insert(list.first).second) problems << " duplicate section [" << list.first << "];";
+				const auto billSection = bill.sections.find(list.first);
+				if (billSection == bill.sections.end())
+				{
+					problems << " [" << list.first << "] is not a Bill startup section;";
+					continue;
+				}
+				const std::string vpList = list.first == "command_line" ? "general" : list.first;
+				std::vector<std::string> expected = KeysOf(MainConfigSchema::WithVpKeys(vpList.c_str(), RulesForKeys({})));
+				expected.insert(expected.begin(), billSection->second.begin(), billSection->second.end());
+				std::vector<std::string> actual = KeysOf(list.second);
+				std::sort(expected.begin(), expected.end());
+				std::sort(actual.begin(), actual.end());
+				if (actual == expected) continue;
+				std::vector<std::string> missing, extra;
+				std::set_difference(expected.begin(), expected.end(), actual.begin(), actual.end(), std::back_inserter(missing));
+				std::set_difference(actual.begin(), actual.end(), expected.begin(), expected.end(), std::back_inserter(extra));
+				problems << " [" << list.first << "] missing:";
+				for (const std::string& k : missing) problems << " " << k;
+				problems << " extra:";
+				for (const std::string& k : extra) problems << " " << k;
+				problems << ";";
+			}
+			for (const auto& billSection : bill.sections)
+				if (listed.count(billSection.first) == 0) problems << " Bill section [" << billSection.first << "] not covered;";
+			return problems.str();
+		}
+
+		std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+
 		// Extra Bill v2.0.11-beta profile-key probes (beyond the frozen pre-v2.0.11 corpus),
 		// covering the 4 new profile keys and negative screen_edge_padding bounds.
 		const std::pair<const char*, const char*> kV211ProfileProbes[] = {
@@ -315,21 +566,45 @@ namespace SchemaValidationGoldenTest
 	TEST_CLASS(SchemaValidationGoldenTests)
 	{
 	public:
+		// P6 N2: MainRuleLists() is a hand list (Bill v2.0.11 keeps its rule vectors inside Validate), so it is
+		// compared with the key lists read from Bill's own text, section for section and key for key. A key Bill
+		// adds, removes or renames in MainConfigSchema.h fails here (old form: size-only asserts, which a hand
+		// list can satisfy whatever Bill's text says).
 		TEST_METHOD(MainRuleListsCoverAllElevenBillSections)
 		{
+			const std::string headerText = Normalise(ReadFile(RepoRoot() + "src\\VideoProcessor-Lib\\MainConfigSchema.h"));
+			const BillStartupLists bill = ParseBillStartupLists(headerText);
+			Assert::IsTrue(bill.fault.empty(), Wide("Bill's startup lists could not be read: " + bill.fault).c_str());
+			// Parser floor: every section Bill validates yields at least one non-empty key (an empty parse
+			// would otherwise compare equal to nothing and hide a parser break).
+			Assert::IsFalse(bill.sections.empty(), L"Bill's Validate yields sections");
+			for (const auto& section : bill.sections)
+			{
+				Assert::IsFalse(section.second.empty(), Wide("[" + section.first + "] has keys").c_str());
+				for (const std::string& key : section.second)
+					Assert::IsTrue(!key.empty() && key != "(bad index)", Wide("[" + section.first + "] key parsed").c_str());
+			}
 			const auto lists = MainRuleLists();
-			Assert::AreEqual<size_t>(11, lists.size(), L"all 11 Bill startup sections must be covered by MainRuleLists()");
-			Assert::IsTrue(lists[0].first == "general" && lists[0].second.size() > 42, L"[general] must include all 42 Bill keys plus VP-V keys");
-			Assert::IsTrue(lists[1].first == "command_line" && lists[1].second.size() > 41, L"[command_line] must include all 41 Bill keys plus VP-V keys");
-			Assert::IsTrue(lists[2].first == "queue" && lists[2].second.size() > 11, L"[queue] must include all 11 Bill keys plus VP-V keys");
-			Assert::IsTrue(lists[3].first == "directshow" && lists[3].second.size() == 11, L"[directshow] must include all 11 Bill keys");
-			Assert::IsTrue(lists[4].first == "vprenderer.input_processing" && lists[4].second.size() == 4, L"[vprenderer.input_processing] must include all 4 Bill keys");
-			Assert::IsTrue(lists[5].first == "decklink" && lists[5].second.size() > 3, L"[decklink] must include all 3 Bill keys plus VP-V keys");
-			Assert::IsTrue(lists[6].first == "directshow.conversion" && lists[6].second.size() == 4, L"[directshow.conversion] must include all 4 Bill keys");
-			Assert::IsTrue(lists[7].first == "directshow.ppm" && lists[7].second.size() == 1, L"[directshow.ppm] must include ppm");
-			Assert::IsTrue(lists[8].first == "queue_recovery" && lists[8].second.size() == 2, L"[queue_recovery] must include both Bill keys");
-			Assert::IsTrue(lists[9].first == "lldv" && lists[9].second.size() == 8, L"[lldv] must include all 8 Bill keys");
-			Assert::IsTrue(lists[10].first == "logging" && lists[10].second.size() > 4, L"[logging] must include all 4 Bill keys (incl. auto_raster_diagnostics) plus VP-V keys");
+			const std::string problems = CompareWithBill(lists, bill);
+			Assert::IsTrue(problems.empty(), Wide("MainRuleLists() differs from Bill's MainConfigSchema.h:" + problems).c_str());
+
+			// Negative control 1: a hand list missing one Bill key is caught.
+			auto missingOne = lists;
+			missingOne.back().second.erase(missingOne.back().second.begin());
+			Assert::IsFalse(CompareWithBill(missingOne, bill).empty(), L"negative control: a list missing one key must be caught");
+			// Negative control 2: Bill's text gains a key (the case the size-only form missed) -> caught.
+			const std::string loggingDebug = "ConfigSchema::Boolean(\"debug\"),";
+			const size_t debugAt = headerText.find(loggingDebug);
+			Assert::IsTrue(debugAt != std::string::npos, L"negative control fixture: Bill's [logging] debug rule found");
+			std::string grown = headerText;
+			grown.insert(debugAt, "ConfigSchema::Boolean(\"p6_new_bill_key\"),\n");
+			Assert::IsFalse(CompareWithBill(lists, ParseBillStartupLists(grown)).empty(),
+				L"negative control: a key Bill adds to his text must be caught");
+			// Negative control 3: Bill's text loses a key -> caught.
+			std::string shrunk = headerText;
+			shrunk.erase(debugAt, loggingDebug.size());
+			Assert::IsFalse(CompareWithBill(lists, ParseBillStartupLists(shrunk)).empty(),
+				L"negative control: a key Bill removes from his text must be caught");
 			// Bill-purity negative control: Bill's untouched schemas reject VP-V-only keys directly.
 			Assert::IsFalse(RendererProfileConfig::ValidateBaseSetting("hdr_inference", "vp"),
 				L"Bill purity negative control: Bill's base validator must reject VP-V hdr_inference");

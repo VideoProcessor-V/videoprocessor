@@ -26,6 +26,7 @@
 
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/tests/support/QueueStressHarness.h>
+#include "SettingsTestSupport.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -77,8 +78,8 @@ namespace CombinationRunnerTest
 			return v;
 		}
 
-		// The [vprenderer] profile text a combination implies.
-		std::string ProfileText(const std::map<std::string, std::string>& dims)
+		// The [vprenderer] profile keys a combination implies.
+		std::map<std::string, std::string> ProfileKeys(const std::map<std::string, std::string>& dims)
 		{
 			const Vpv::Table& table = Vpv::TierTable();
 			std::map<std::string, std::string> keys;
@@ -95,23 +96,81 @@ namespace CombinationRunnerTest
 					if (v != dims.end()) keys[t.key] = v->second;
 				}
 			}
+			return keys;
+		}
+
+		// The [vprenderer] profile text of `keys`.
+		std::string ProfileText(const std::map<std::string, std::string>& keys)
+		{
 			std::string text = "[vprenderer]\n";
 			for (const auto& kv : keys) text += kv.first + ": " + kv.second + "\n";
 			return text;
 		}
 
-		bool ConfigAccepted(const std::string& text, std::string& error)
+		// P6 N3: the profile text is split as the product stores it (WriteSplitConfigFiles: Bill's
+		// VideoProcessor.cfg + sibling vpv.cfg). Bill's own RendererProfileConfig::Read must accept the
+		// host file and Vpv::SidecarConfig::ValidateVpvConfig the vpv.cfg. Expected values: every key of
+		// `keys` is read back from exactly one of the two files with the value written, and a key/value
+		// Bill's base validator rejects never stays in Bill's file. (Old form: ValidateVpvConfig on the
+		// unsplit text only, so a Bill key Bill rejects passed.) `hostKeys` receives the keys found in
+		// the host file.
+		bool ConfigAccepted(const std::map<std::string, std::string>& keys, std::string& error,
+			std::map<std::string, std::string>* hostKeys = nullptr)
 		{
-			char dir[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, dir);
-			const std::string path = std::string(dir) + "vp-combo-" + std::to_string(GetCurrentProcessId()) + ".cfg";
-			std::ofstream(path, std::ios::binary) << text;
-			ConfigFile config;
-			bool ok = config.Load(path);
-			if (!ok) error = "config did not load";
-			if (ok) ok = Vpv::SidecarConfig::ValidateVpvConfig(config, error);
-			std::remove(path.c_str());
-			return ok;
+			SettingsTestSupport::ScopedSplitConfigDir dir("vp-combo", ProfileText(keys));
+			ConfigFile host;
+			if (!host.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh))
+			{
+				error = "host VideoProcessor.cfg did not load";
+				return false;
+			}
+			RendererProfileConfig::Model model;
+			std::string billError;
+			if (!RendererProfileConfig::Read(host, model, billError))
+			{
+				error = "Bill's RendererProfileConfig::Read rejected the host file: " + billError;
+				return false;
+			}
+			ConfigFile vpv;
+			const bool hasVpv = !dir.vpvPath.empty();
+			if (hasVpv)
+			{
+				if (!vpv.Load(dir.vpvPath, ConfigFile::ReadPolicy::Fresh))
+				{
+					error = "vpv.cfg did not load";
+					return false;
+				}
+				std::string vpvError;
+				if (!Vpv::SidecarConfig::ValidateVpvConfig(vpv, vpvError))
+				{
+					error = "ValidateVpvConfig rejected vpv.cfg: " + vpvError;
+					return false;
+				}
+			}
+			for (const auto& kv : keys)
+			{
+				std::string inHost, inVpv;
+				const bool isInHost = host.TryGetString("vprenderer", kv.first, inHost);
+				const bool isInVpv = hasVpv && vpv.TryGetString("vprenderer", kv.first, inVpv);
+				if (isInHost == isInVpv)
+				{
+					error = kv.first + (isInHost ? " is in both files" : " is in neither file");
+					return false;
+				}
+				const std::string& got = isInHost ? inHost : inVpv;
+				if (got != kv.second)
+				{
+					error = kv.first + " reads back '" + got + "', expected '" + kv.second + "'";
+					return false;
+				}
+				if (isInHost && !RendererProfileConfig::ValidateBaseSetting(kv.first, kv.second))
+				{
+					error = kv.first + "=" + kv.second + " stayed in Bill's file but Bill's validator rejects it";
+					return false;
+				}
+				if (isInHost && hostKeys) (*hostKeys)[kv.first] = got;
+			}
+			return true;
 		}
 
 		// Empty when the combination passes, else the reason.
@@ -124,7 +183,7 @@ namespace CombinationRunnerTest
 				return it == dims.end() ? std::string(fallback) : it->second;
 			};
 			std::string error;
-			if (!ConfigAccepted(ProfileText(dims), error)) return "config rejected: " + error;
+			if (!ConfigAccepted(ProfileKeys(dims), error)) return "config rejected: " + error;
 
 			const double rate = RateHz(get("rate", "23.976"));
 			const int frames = std::atoi(get("queue_frames", "4").c_str());
@@ -207,6 +266,31 @@ namespace CombinationRunnerTest
 			Logger::WriteMessage(summary.c_str());
 			const std::string message = summary + ": " + first;
 			Assert::AreEqual(0, failed, std::wstring(message.begin(), message.end()).c_str());
+		}
+
+		// P6 N3 controls for ConfigAccepted, each through the product split and Bill's reader:
+		//   positive twin: Bill's own [vprenderer] key (quality: high, the fixture Bill's config tests use)
+		//     stays in the host file with its value, beside the VP-V keys of a real tier preset;
+		//   negative: quality: zzz_invalid is rejected by Bill's RendererProfileConfig::Read (the old form,
+		//     ValidateVpvConfig on the unsplit text, accepted it).
+		TEST_METHOD(ConfigCheckRunsBillsReaderOnTheHostFile)
+		{
+			std::map<std::string, std::string> keys = ProfileKeys(ParseLine("motion.tier=Upper;repair.tier=Upper"));
+			Assert::IsFalse(keys.empty(), L"the Upper presets imply profile keys");
+			keys["quality"] = "high";
+			std::string error;
+			std::map<std::string, std::string> hostKeys;
+			const bool accepted = ConfigAccepted(keys, error, &hostKeys);
+			Assert::IsTrue(accepted, std::wstring(error.begin(), error.end()).c_str());
+			Assert::IsTrue(hostKeys.count("quality") == 1 && hostKeys.at("quality") == "high",
+				L"Bill's quality key stays in Bill's VideoProcessor.cfg with its value");
+			Assert::AreEqual<size_t>(1, hostKeys.size(), L"the tier presets' VP-V keys all move to vpv.cfg");
+
+			std::map<std::string, std::string> billBad = { { "quality", "zzz_invalid" } };
+			std::string badError;
+			Assert::IsFalse(ConfigAccepted(billBad, badError), L"a value Bill rejects must fail the combination");
+			Assert::IsTrue(badError.find("RendererProfileConfig::Read") != std::string::npos,
+				std::wstring(badError.begin(), badError.end()).c_str());
 		}
 	};
 }
