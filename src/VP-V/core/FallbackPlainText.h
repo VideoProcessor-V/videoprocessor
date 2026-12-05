@@ -149,6 +149,7 @@ namespace FallbackPlainText
 			{ "gamma boost", "Dynamic drive gamma boost was not applied; using plain output gamma" },
 			{ "Dynamic Drive", "Dynamic drive settings fell back to safe defaults" },
 			{ "LED drive", "Dynamic LED drive is held at full brightness" },
+			{ "LED restore", "The projector LED could not be returned to its level from before VP started, so it was set to the configured LED ceiling" },
 			{ "projector", "Projector connection is unavailable; LED drive is running in dry-run mode" },
 			{ "LED cut" " judge", "Scene-change detection for dynamic LED drive is unavailable on this frame" },
 			{ "LED look-ahead cut" " judge", "Look-ahead scene-change prediction for dynamic LED drive is unavailable" },
