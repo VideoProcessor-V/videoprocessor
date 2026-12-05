@@ -5710,6 +5710,78 @@
    "finding": "see waiver-grants/WAIVER-P3-CORE7-WORKER-ASSERT.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-P3-CORE7-WORKER-ASSERT.md",
    "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFC-AMBIENT-ANCHOR",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "the removed pins name fields that no longer exist (compile blocker at the train tip). The test keeps the same strength, one pin per live anchor field, and the replacement state is pinned. Not a weakening.",
+   "finding": "see waiver-grants/WAIVER-P3-CFC-AMBIENT-ANCHOR.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFC-AMBIENT-ANCHOR.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFC-AMBIENT-CLEANUP",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "every removed assertion targets code deleted under the owner's ambient_adapt retirement. Room-light coverage, the surviving behaviour, is kept intact.",
+   "finding": "see waiver-grants/WAIVER-P3-CFC-AMBIENT-CLEANUP.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFC-AMBIENT-CLEANUP.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFD-AD-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "review lead R9 tamper verdicts (R9-cf-cd.md ~305-320): ALL OK, none NEEDS-WAIVER, none REVERT. LOW noted: the renamed RGB test's negative control is slightly weaker; strengthen it in the rebase round.",
+   "finding": "see waiver-grants/WAIVER-P3-CFD-AD-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFD-AD-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-GATES-DEBANDYIELD",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "I read the diff. Under the P3-GATES ruling (12:40, p3-gates-spec.md) an Original ImplState never captures and never touches Bill's deband; VP-V only undoes its own yield. That is stricter Original identity, as the owner requires (Original = Bill's). The rewritten SwitchBackFromOriginalYieldsWithTheSnapshotTakenUnderOriginal models the pathway switch as the real host does (RestartRenderer = a new ImplState, consistent with the WAIVER-P3-A6-DEBANDYIELD precondition). It still requires the VP-V side to yield with the Original-time projection. The negative control (the f43425923 host, which repoints Bill's deband on Original) still fails the checks. The new python gate test P3GatesDebandRulingTest adds 5 mutation controls. Not a weakening: the removed asserts pinned the old Original-capture behaviour that the ruling removes.",
+   "finding": "see waiver-grants/WAIVER-P3-GATES-DEBANDYIELD.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-GATES-DEBANDYIELD.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-GATES2-2B-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "review lead R14: 2B is GO and its red edits to existing tests are OK. Only commits R14 rated OK are covered.",
+   "finding": "see waiver-grants/WAIVER-P3-GATES2-2B-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-GATES2-2B-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-LATE-TEST-EDITS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "Coordinator-granted late train-2 test edits (5c3240426 CFA-1 port, 99eb5bc0e SW-COREMISC deleted Admission API, c2700c7d5/0d1f12b9d CFA-4 stricter VRAM bar & restored failure coverage); see waiver-grants/WAIVER-P3-LATE-TEST-EDITS.md.",
+   "finding": "see waiver-grants/WAIVER-P3-LATE-TEST-EDITS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-LATE-TEST-EDITS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-LATE-TEST-EDITS-2",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "Coordinator-granted late train-2 test edits batch 2 (19b4d5c5f LS NVOF SkipMissing, fca81d56d P3-GATES exports stricter pin, HI-4 :834 fixture raise, test compile fixes, P-LATENCY C7525, HI-3 whitespace reflow); see waiver-grants/WAIVER-P3-LATE-TEST-EDITS-2.md.",
+   "finding": "see waiver-grants/WAIVER-P3-LATE-TEST-EDITS-2.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-LATE-TEST-EDITS-2.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-PREPAIR-C4-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "the coordinator ruled (12-05) that product.debander.crop / product.detail_pulse.crop engage ONLY when the crop bands are missing; on an ordinary letterboxed frame the default display facts change nothing, so it is not a fallback. The old entrance test asserted the former always-engaged behaviour. It is replaced by B2M3EntranceEngagesTheDebandersCropIdOnlyWhenBandsAreMissing, which checks both sides (bands present -> not engaged; bands missing -> engaged with the exact reason). The uncropped and decline controls are kept. FallbackPlainTextTests is renamed and checks the new texts exactly. Stricter, not weaker.",
+   "finding": "see waiver-grants/WAIVER-P3-PREPAIR-C4-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-PREPAIR-C4-TESTS.md",
+   "status": "granted"
   }
  ]
 }
