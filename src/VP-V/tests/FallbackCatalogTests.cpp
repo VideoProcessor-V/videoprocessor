@@ -12,6 +12,7 @@
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/modules/motion/estimation/ProducerRecovery.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
+#include <VideoFrameEncoding.h>   // PKG-INA2 B1: the source range override row names the RGB encoding
 
 #include <cmath>
 #include <string>
@@ -633,6 +634,56 @@ namespace FallbackCatalogTest
 			const Decision off = MotionAheadP1Deferral(false, 42u, 4ull);
 			Assert::AreEqual(std::string("motion ahead P1"), off.id);
 			Assert::IsFalse(off.engaged);
+		}
+
+		// PKG-INA2 B1 (IN-A-03; D:\codex\vp-handover\p3-audit\ina2-spec.md s5 commit B). Assumed builder:
+		//   Decision SourceRangeOverride(bool notApplied, const std::string& setting, VideoFrameEncoding enc,
+		//       bool nativeRgbIngestOn, bool gpuUnpackFailed);
+		// Wording from the spec: reason "source_range <setting> is not applied: <enc> is converted on the CPU to 10-bit 4:2:0
+		// with the format's own range", suffix "; turn native_rgb_ingest on to apply it" (ingest off) or "; the GPU unpack
+		// failed this session" (the session fallback). RED on c9a7edae8 by compile (no builder).
+		TEST_METHOD(Ina2SourceRangeOverrideRowNamesTheSettingTheFormatAndTheCause)
+		{
+			const char* const id = "source range override";
+			struct Format { VideoFrameEncoding encoding; const char* name; };
+			const Format formats[] = { { VideoFrameEncoding::R210, "r210" }, { VideoFrameEncoding::R10b, "R10b" },
+				{ VideoFrameEncoding::R10l, "R10l" }, { VideoFrameEncoding::R12B, "R12B" }, { VideoFrameEncoding::R12L, "R12L" } };
+			for (const Format& f : formats)
+				for (const char* setting : { "full", "limited" })
+				{
+					const std::string what = std::string(f.name) + " " + setting;
+					const std::wstring w(what.begin(), what.end());
+					const Decision off = SourceRangeOverride(true, setting, f.encoding, false, false);
+					Assert::AreEqual(std::string(id), off.id, (w + L": stable id").c_str());
+					Assert::IsTrue(off.engaged, (w + L": engaged while not applied").c_str());
+					const std::string head = std::string("source_range ") + setting + " is not applied: " + f.name + " is converted";
+					Assert::IsTrue(off.reason.compare(0, head.size(), head) == 0, (w + L": names the setting and the format").c_str());
+					Assert::IsTrue(Has(off, "10-bit 4:2:0") && Has(off, "the format's own range"), (w + L": says what runs").c_str());
+					Assert::IsTrue(Has(off, "; turn native_rgb_ingest on to apply it"), (w + L": ingest off: the remedy").c_str());
+					Assert::IsFalse(Has(off, "GPU unpack failed"), (w + L": ingest off: no failure suffix").c_str());
+					const Decision failed = SourceRangeOverride(true, setting, f.encoding, true, true);
+					Assert::AreEqual(std::string(id), failed.id, (w + L": stable id after a failure").c_str());
+					Assert::IsTrue(failed.engaged, (w + L": engaged after the session fallback").c_str());
+					Assert::IsTrue(failed.reason.compare(0, head.size(), head) == 0, (w + L": the same head after a failure").c_str());
+					Assert::IsTrue(Has(failed, "; the GPU unpack failed this session"), (w + L": failure suffix").c_str());
+					Assert::IsFalse(Has(failed, "turn native_rgb_ingest on"), (w + L": ingest is on: no remedy suffix").c_str());
+					const Decision honoured = SourceRangeOverride(false, setting, f.encoding, true, false);
+					Assert::AreEqual(std::string(id), honoured.id, (w + L": released under the same id").c_str());
+					Assert::IsFalse(honoured.engaged, (w + L": released when applied").c_str());
+				}
+			// Constant while the state lasts: the heading changes once, not per frame; release changes it back once.
+			FallbackStatus::Registry registry;
+			const Decision a = SourceRangeOverride(true, "full", VideoFrameEncoding::R210, false, false);
+			const Decision b = SourceRangeOverride(true, "full", VideoFrameEncoding::R210, false, false);
+			Assert::AreEqual(a.reason, b.reason, L"the same facts give the same reason");
+			Assert::IsTrue(Sync(registry, a), L"first engage changes the heading");
+			Assert::IsFalse(Sync(registry, b), L"the same state again changes nothing");
+			Assert::IsTrue(registry.Engaged(id), L"listed");
+			Assert::IsTrue(Sync(registry, SourceRangeOverride(false, "full", VideoFrameEncoding::R210, false, false)), L"release changes it");
+			Assert::IsFalse(registry.Engaged(id), L"released");
+			// The plain sentence (spec, FallbackPlainText).
+			Assert::AreEqual(std::string("Your source range setting is not applied on the processor conversion path; the format's own range is used"),
+				std::string(FallbackPlainText::Sentence(id)), L"plain sentence");
 		}
 	};
 }
