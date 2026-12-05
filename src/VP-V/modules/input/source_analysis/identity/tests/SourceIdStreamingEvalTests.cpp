@@ -105,6 +105,59 @@ namespace Tests
 			return reels;
 		}
 
+		// IN-16 (P6-SID-EVAL M3): the NATIVE controls of make_abr_reels.py. The writer names a constant-rung reel
+		// "<clip>_<preset>[_cbr]_const_<rung>" with kind "control" and rung "<height>p_<kbps>" (rung_info); the lower rungs of a clip are
+		// already scaled to the top raster (an upscale), the top rung (index 0 of the ladder: the greatest height, then the greatest
+		// kbps) is coded at the reel raster. So a reel is a native control when it is a control and its rung is the top rung of its clip.
+		struct RungName { int height = 0, kbps = 0; };
+		inline bool ParseRungName(const std::string& s, RungName& out)
+		{
+			const size_t p = s.find("p_");
+			if (p == std::string::npos || p == 0 || p + 2 >= s.size())
+				return false;
+			for (size_t i = 0; i < s.size(); ++i)
+				if (i != p && i != p + 1 && (s[i] < '0' || s[i] > '9'))
+					return false;
+			out.height = atoi(s.substr(0, p).c_str());
+			out.kbps = atoi(s.substr(p + 2).c_str());
+			return out.height > 0 && out.kbps > 0;
+		}
+		inline bool ControlRung(const Reel& r, std::string& base, RungName& rung)
+		{
+			static const std::string kConst = "_const_";
+			if (r.kind != "control")
+				return false;
+			const size_t at = r.id.rfind(kConst);
+			if (at == std::string::npos)
+				return false;
+			base = r.id.substr(0, at);
+			return ParseRungName(r.id.substr(at + kConst.size()), rung);
+		}
+		// One flag per reel of `all` (same order): true for the top-rung control of its clip.
+		inline std::vector<bool> NativeControlFlags(const std::vector<Reel>& all)
+		{
+			std::vector<bool> flags(all.size(), false);
+			for (size_t i = 0; i < all.size(); ++i)
+			{
+				std::string base;
+				RungName mine;
+				if (!ControlRung(all[i], base, mine))
+					continue;
+				bool top = true;
+				for (size_t j = 0; j < all.size() && top; ++j)
+				{
+					std::string otherBase;
+					RungName other;
+					if (j == i || !ControlRung(all[j], otherBase, other) || otherBase != base)
+						continue;
+					if (other.height > mine.height || (other.height == mine.height && other.kbps > mine.kbps))
+						top = false;
+				}
+				flags[i] = top;
+			}
+			return flags;
+		}
+
 		// Decodes a segment's frames (10-bit luma) through ffmpeg and calls back with each frame's samples.
 		template <class Fn>
 		inline bool DecodeSegment(const std::string& ffmpeg, const Segment& seg, int width, int height, Fn&& fn)
@@ -135,6 +188,38 @@ namespace Tests
 	TEST_CLASS(SourceIdStreamingEvalTests)
 	{
 	public:
+		// M3 control (no footage): reel ids and kinds exactly as make_abr_reels.py writes them (:106-146). Old form (id contains
+		// "native") selects none of them, so the top-rung controls below are the cases it fails on.
+		TEST_METHOD(NativeAbrGateSelectsTheTopRungControls)
+		{
+			using namespace SidEval;
+			auto reel = [](const char* id, const char* kind) {
+				Reel r;
+				r.id = id;
+				r.kind = kind;
+				return r;
+			};
+			const std::vector<Reel> all = {
+				reel("sintel_x265_const_1080p_6000", "control"),
+				reel("sintel_x265_const_1080p_4500", "control"),
+				reel("sintel_x265_const_720p_1500", "control"),
+				reel("sintel_x265_down_res_1080p_6000_to_720p_1500", "down_res"),
+				reel("sintel_x265_dip_720p_1500", "dip"),
+				reel("tos_x265_uhd_cbr_const_1080p_4500", "control"),
+				reel("tos_x265_uhd_cbr_const_2160p_16000", "control"),
+				reel("streaming_congestion_sintel", "congestion"),
+			};
+			const std::vector<bool> f = NativeControlFlags(all);
+			Assert::IsTrue(f[0], L"the top rung control of a clip is native");
+			Assert::IsFalse(f[1], L"a lower-rate rung of the same clip is not the top rung");
+			Assert::IsFalse(f[2], L"a lower-resolution rung (scaled to the top raster) is not native");
+			Assert::IsFalse(f[3], L"a switch reel is not a control");
+			Assert::IsFalse(f[4], L"a dip reel is not a control");
+			Assert::IsFalse(f[5], L"the 1080 rung of a 2160 ladder is an upscale");
+			Assert::IsTrue(f[6], L"the top rung of the UHD clip is native (listed after a lower rung: order does not decide)");
+			Assert::IsFalse(f[7], L"a congestion reel is not a control");
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReplayTheAbrReelsThroughTheRealMonitor)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -148,6 +233,14 @@ namespace Tests
 			const std::string manifest = dir + "\\reels.tsv";
 			const std::vector<Reel> all = ReadManifest(manifest);
 			Assert::IsFalse(all.empty(), L"VP_SOURCE_ID_EVAL_DIR is set but reels.tsv is missing or empty");
+			// M3: the zero-false-latch gate must be able to fire: at least one top-rung control in the manifest.
+			const std::vector<bool> nativeControl = NativeControlFlags(all);
+			int nativeInManifest = 0;
+			for (bool b : nativeControl)
+				nativeInManifest += b ? 1 : 0;
+			Logger::WriteMessage(("SourceIdStreamingEvalTests: " + std::to_string(nativeInManifest) + " native (top-rung control) reels of " +
+				std::to_string(all.size())).c_str());
+			Assert::IsTrue(nativeInManifest > 0, L"IN-16: no top-rung control reel in reels.tsv: the zero false latch gate would never run");
 			std::string ffmpeg = Env("VP_SOURCE_ID_EVAL_FFMPEG");
 			if (ffmpeg.empty())
 				ffmpeg = "D:\\tools\\ffmpeg-full\\bin\\ffmpeg.exe";
@@ -159,11 +252,13 @@ namespace Tests
 			engages << "reel,lane,t,from_y,to_y,why\n";
 			notices << "reel,t,text\n";
 
-			int done = 0;
-			for (const Reel& reel : all)
+			int done = 0, nativeDone = 0;
+			for (size_t ri = 0; ri < all.size(); ++ri)
 			{
+				const Reel& reel = all[ri];
 				if (!only.empty() && reel.id.find(only) == std::string::npos)
 					continue;
+				const bool isNativeControl = nativeControl[ri];
 				Lane off, on;
 				on.consensus = true;
 				on.monitor.SetSourceIdConsensus(true);
@@ -241,7 +336,7 @@ namespace Tests
 							l.monitor.AutoFactors(reel.width, reel.height, 0.8, why, nx, ny, t, seq);
 							Assert::IsTrue(std::isfinite(nx) && nx > 0.0 && nx <= 1.0 + 1e-9, L"IN-16: AutoFactors fx must stay finite in (0, 1]");
 							Assert::IsTrue(std::isfinite(ny) && ny > 0.0 && ny <= 1.0 + 1e-9, L"IN-16: AutoFactors fy must stay finite in (0, 1]");
-							if (reel.id.find("native") != std::string::npos)
+							if (isNativeControl)
 								Assert::IsTrue(nx >= 1.0 - 1e-9 && ny >= 1.0 - 1e-9, L"IN-16: native ABR rung must produce zero false upscale latches");
 							if (std::fabs(nx - l.fx) > 1e-9 || std::fabs(ny - l.fy) > 1e-9)
 							{
@@ -255,9 +350,11 @@ namespace Tests
 				}
 				Assert::IsTrue(g > 0, L"each evaluated ABR reel must decode at least one frame");
 				++done;
+				nativeDone += isNativeControl ? 1 : 0;
 				Logger::WriteMessage((reel.id + ": " + std::to_string(g) + " frames").c_str());
 			}
-			Logger::WriteMessage(("SourceIdStreamingEvalTests: " + std::to_string(done) + " reels").c_str());
+			Logger::WriteMessage(("SourceIdStreamingEvalTests: " + std::to_string(done) + " reels, zero false latch gate applied to " +
+				std::to_string(nativeDone)).c_str());
 			Assert::IsTrue(done > 0, L"at least one ABR reel must be evaluated");
 		}
 	};
