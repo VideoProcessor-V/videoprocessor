@@ -2105,6 +2105,95 @@ if (g.y == 0 && g.x < ap_px_count) {
 				L"libplacebo log must remain error-free across AP_LUT3D release/unbind/rebind");
 		}
 
+		// P-CAM16-FALLBACK (tests): an active appearance decision bakes the CAM16 3D LUT only where it can be bound.
+		//  - Stable lane (no PL_VP_MPV_USER_SHADER_SET_TEXTURE): DvHostStage must NOT bake (Rebuilds() == 0, Texture() == nullptr,
+		//    no VRAM) yet must record the capability reason (Cam16LutCache::kSetTextureUnavailableReason) so "appearance: 3D LUT"
+		//    stays engaged with that reason and the status keeps its "[analytic fallback: ...]" suffix. c9a7 bakes there on every
+		//    key change (PrepareAppearance -> Cache::Ensure), so Rebuilds() >= 1 and Texture() != nullptr fail it.
+		//  - Fork lane (the TestBeta binary, patch 0004): unchanged; the LUT is baked, bound by Collect, no LUT fallback engaged.
+		// The branch is chosen by the header this binary compiles against, i.e. the same lane as the DvHostStage under test.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Cam16LutBakesOnlyWhereSetTextureCanBindIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Cam16LutBakesOnlyWhereSetTextureCanBindIt)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string& file, std::string& src, std::string&) {
+				src = LoadBundledShader(file.c_str());
+				return !src.empty();
+			};
+			loader.parse = [gpu](const std::string& src) {
+				return pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			};
+			loader.destroy = [](const pl_hook*& h) {
+				if (h) pl_mpv_user_shader_destroy(&h);
+			};
+
+			std::map<std::string, std::string> activeFallbacks;
+			DvHostStage hostStage(
+				loader,
+				[&](const char* id, const std::string& reason) { activeFallbacks[id] = reason; },
+				[&](const char* id) { activeFallbacks.erase(id); });
+
+			CustomHookChain::Chain toneChain(loader), compChain(loader);
+			LedDrive::MeasurementHook measureHook;
+			CalibrationLutStage::Hook lutHook;
+			OutputSegments::OutputColourSegment s2(toneChain, hostStage.TrimsHook(), measureHook, compChain, lutHook);
+			PipelineSlots::Registry registry;
+
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.sourceSdr = true;
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 16; tv.outputHeight = 16; tv.sourceWidth = 16; tv.sourceHeight = 16;
+			const std::string lutId = FallbackCatalog::AppearanceLut(true).id;
+			const std::string capability(Cam16LutCache::kSetTextureUnavailableReason);
+			Assert::IsFalse(capability.empty(), L"the capability reason constant must not be empty");
+
+			// Three active ticks with a new screen white each (a new LUT key each time: c9a7 bakes on every one on the stable lane).
+			static const double kScreenWhiteNits[] = { 48.0, 80.0, 120.0 };
+			for (size_t tick = 0; tick < sizeof(kScreenWhiteNits) / sizeof(kScreenWhiteNits[0]); ++tick)
+			{
+				in.screenWhiteNits = kScreenWhiteNits[tick];
+				const AppearanceStage::Decision d = hostStage.PrepareAppearance(in, tv, tick + 1, gpu);
+				Assert::IsTrue(d.active, L"appearance must be an active decision");
+				OutputSegments::ColourFrame f;
+				f.appearance = true;
+				f.appearanceParams = d.parameters;
+				f.appearanceChain = &hostStage.AppearanceHook();
+				f.appearanceLut = &hostStage.AppearanceLut();
+				std::vector<const pl_hook*> hooks;
+				const OutputSegments::ColourCounts c = s2.Collect(f, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual(size_t{ 1 }, c.appearance, L"the appearance hook must run (analytic or LUT)");
+				hostStage.FinishAppearance(c.appearance);
+				const Cam16LutCache::Cache& lut = hostStage.AppearanceLut();
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+				Assert::IsTrue(Cam16LutCache::SetTextureSupported(), L"fork header: set_texture must be reported supported");
+				Assert::IsTrue(lut.Rebuilds() >= 1ull, L"fork lane: the active decision must bake the LUT");
+				Assert::IsNotNull(lut.Texture(), L"fork lane: the baked LUT must be available");
+				Assert::IsTrue(lut.LastFallbackReason().empty(), L"fork lane: Collect must bind the LUT (no fallback reason)");
+				Assert::AreEqual(size_t{ 0 }, activeFallbacks.count(lutId), L"fork lane: no appearance: 3D LUT fallback");
+				Assert::IsTrue(hostStage.AppearanceStatus().find("analytic fallback") == std::string::npos);
+#else
+				Assert::IsFalse(Cam16LutCache::SetTextureSupported(), L"stable header: set_texture must be reported unsupported");
+				Assert::AreEqual(0ull, lut.Rebuilds(), L"stable lane: a LUT that can never be bound must not be baked");
+				Assert::IsNull(lut.Texture(), L"stable lane: no LUT texture");
+				Assert::AreEqual(size_t{ 0 }, lut.VramBytes(), L"stable lane: no LUT VRAM");
+				Assert::AreEqual(capability, lut.LastFallbackReason(), L"stable lane: the capability reason is recorded");
+				Assert::AreEqual(size_t{ 1 }, activeFallbacks.count(lutId), L"stable lane: appearance: 3D LUT stays engaged (visible)");
+				Assert::AreEqual(capability, activeFallbacks[lutId], L"stable lane: the engaged reason is the capability reason");
+				Assert::IsTrue(hostStage.AppearanceStatus().find("[analytic fallback: " + capability + "]") != std::string::npos,
+					L"stable lane: the appearance status keeps the analytic fallback suffix");
+#endif
+			}
+
+			hostStage.ReleaseHooks();
+		}
+
 		// P7-18 (05-#25): Simultaneous 4-stage pipeline integration on WARP
 		// (display_mapping BT.2390 PQ->BT.1886 + appearance CAM16 with ambient veil + LED compensation + calibration_lut).
 		// Proves ambient veil and headroom are applied ONCE (<= 2 10-bit codes vs single-veil reference)
