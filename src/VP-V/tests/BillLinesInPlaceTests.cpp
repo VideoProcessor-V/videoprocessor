@@ -153,7 +153,7 @@ namespace BillLinesInPlaceTestsNs
 					const VideoStateComPtr state = StateFor(e, 1920, 1080);
 					size_t bytes = kSentinel;
 					size_t rowBytes = kSentinel;
-					const int got = fill(state.get(), &bytes, &rowBytes);
+					const int got = fill(state.p, &bytes, &rowBytes);
 					Assert::AreNotEqual(-1, got, (L"never throws: Bill encoding " + EncodingName(e)).c_str());
 					Assert::AreEqual(0, got, (L"false for Bill encoding " + EncodingName(e)).c_str());
 					Assert::IsTrue(bytes == kSentinel && rowBytes == kSentinel, (L"outputs untouched: " + EncodingName(e)).c_str());
@@ -167,7 +167,7 @@ namespace BillLinesInPlaceTestsNs
 						Assert::IsTrue(expectBytes > 0 && expectRow > 0 && expectRow < expectBytes, L"a real two-plane layout");
 						size_t bytes = kSentinel;
 						size_t rowBytes = kSentinel;
-						Assert::AreEqual(1, fill(state.get(), &bytes, &rowBytes), (L"true for " + EncodingName(e)).c_str());
+						Assert::AreEqual(1, fill(state.p, &bytes, &rowBytes), (L"true for " + EncodingName(e)).c_str());
 						Assert::AreEqual(expectBytes, bytes, (L"BytesPerFrame for " + EncodingName(e)).c_str());
 						Assert::AreEqual(expectRow, rowBytes, (L"BytesPerRow for " + EncodingName(e)).c_str());
 					}
