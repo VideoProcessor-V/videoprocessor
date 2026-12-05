@@ -42,6 +42,10 @@
 	X("scaling.rebase.owner_fills", VpRebase::OwnerFills::RegisterRebaseOwnerModule) \
 	/* L-B5: kEdgeMap owner fill (rule 3; needs the skeleton + P13 views) */ \
 	X("input.source_analysis.edge_map", Vpv::Regions::RegisterEdgeMapModule) \
+	/* E3b: kP11RegionBlockStats crop-variant owner fill (needs the skeleton + P13 view) */ \
+	X("input.source_analysis.p11_crop_owner", Vpv::Regions::RegisterP11CropModule) \
+	/* E3b-2: kP12LightLevel crop-variant owner fill (computed from the P11 crop product) */ \
+	X("input.source_analysis.p12_crop_owner", Vpv::Regions::RegisterP12CropModule) \
 	/* 15b A1: kP10GrainSplit + kP10cGrainSplitChroma variant owner fills (before P10g) */ \
 	X("repair.grain_split.variant_owner", GrainSplit::Gpu::RegisterGrainSplitOwnerModule) \
 	/* P10g T3: kP10gGrainLevel owner fill (sees P10 AlreadyRegistered from A1) */ \
