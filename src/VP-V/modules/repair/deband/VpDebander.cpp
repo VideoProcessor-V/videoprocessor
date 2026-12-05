@@ -1264,8 +1264,10 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 							// Fallback: acquire separate Cb (plane 1, comp 0) and Cr (plane 2, comp 1) from kP10cGrainSplitChroma.
 							const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth, planeRect);
 							const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth, planeRect);
-							const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0, "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
-							const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1, "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
+							const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0,
+								"kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
+							const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1,
+								"kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
 							if (!crOk)
 							{
 								p10Frame = nullptr;
@@ -1623,7 +1625,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						headerScratch += P10_BASE_HELPER_GLSL;
 				}
 			}
-			const char* debandDesc = useHold ? (useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
+			const char* debandDesc = useHold ?
+				(useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
 				(useSplit ? "VideoProcessor deband, grain split" : "VideoProcessor deband");
 			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailed(dispatch, debandDesc, headerScratch.c_str(), BODY,
 				descScratch.data(), static_cast<int>(descScratch.size()), v, nv, (w + 15) / 16, (h + 15) / 16);

@@ -299,6 +299,8 @@ namespace GrainSplit
 				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
 				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
 					return Decline(out, "grain split variant: no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
+				if (facts->rgb)
+					return Decline(out, "grain split variant: RGB source has no luma plane");
 				const pl_tex plane = static_cast<pl_tex>(src.gpu.resource);
 				if (static_cast<uint32_t>(plane->params.w) != v.width || static_cast<uint32_t>(plane->params.h) != v.height)
 					return Decline(out, "grain split variant: the source plane is not the requested size");
