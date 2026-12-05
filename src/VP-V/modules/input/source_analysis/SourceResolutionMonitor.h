@@ -832,7 +832,7 @@ namespace SourceResolutionMonitor
 		bool workerPausedForTest;   // guarded by `mutex` (initialized false in Monitor::Monitor)
 		Job job;
 		std::atomic<bool> discontinuityPending{ false };   // SR-10: a Discontinuity() cause waits for the worker (text in pendingCauseText)
-		std::mutex causeMutex;                              // leaf lock: the owned cause texts below
+		mutable std::mutex causeMutex;                              // leaf lock: the owned cause texts below
 		std::string pendingCauseText, renderCauseText;
 		bool haveRenderCause = false;
 		std::atomic<uint64_t> streamKey{ 0 };                       // R3 (SetStreamKey)
@@ -962,7 +962,7 @@ namespace SourceResolutionMonitor
 		uint64_t aheadLastSequence = 0;
 		uint64_t aheadPrevEraHigh = 0;   // the highest sequence walked before the last era change (frames at or below it are re-walks)
 		std::atomic<unsigned long long> aheadReWalkFrames{ 0 };
-		std::atomic<const char*> aheadReWalkCause{ nullptr };
+		std::string aheadReWalkCauseText;   // guarded by causeMutex (a leaf lock): written once per ahead era, read for the status text
 		void BeginAheadEra(uint64_t newEpoch);
 		void DiscontinuityImpl(const char* cause, const std::function<void()>* inWindow);   // the one Discontinuity body
 		void NoteAheadReWalk();

@@ -443,15 +443,17 @@ if (tile < int(tiles) && g.y < ts) {
 		aheadLastPattern.clear();
 		aheadCutJudge = {};
 		aheadReWalkFrames.store(0, std::memory_order_relaxed);
-		const char* cause = lastRenderCause.load(std::memory_order_acquire);
-		aheadReWalkCause.store(cause ? cause : "era change", std::memory_order_release);
+		// The cause is owned text (SR-4): copied under the leaf causeMutex; no other lock is held here (AutoFactors' scopes have ended).
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		aheadReWalkCauseText = renderCauseText.empty() ? std::string("era change") : renderCauseText;
 	}
 
 	// One queued frame walked again after a reset (visible in the status line and the compute-once report; never silent).
 	void Monitor::NoteAheadReWalk()
 	{
 		const unsigned long long n = aheadReWalkFrames.fetch_add(1, std::memory_order_relaxed) + 1;
-		ComputeOnce::NoteReWalk("source-look-ahead", aheadReWalkCause.load(std::memory_order_acquire), n == 1);
+		const std::string cause = ReWalkCauseText();
+		ComputeOnce::NoteReWalk("source-look-ahead", cause.c_str(), n == 1);
 	}
 
 	void Monitor::LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
@@ -861,8 +863,8 @@ if (tile < int(tiles) && g.y < ts) {
 
 	std::string Monitor::ReWalkCauseText() const
 	{
-		const char* cause = aheadReWalkCause.load(std::memory_order_acquire);
-		return cause ? cause : "";
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		return aheadReWalkCauseText;
 	}
 
 	Snapshot Monitor::Read() const
