@@ -361,13 +361,6 @@
    "note": "WARP unless VP_TEST_GPU=hardware."
   },
   {
-   "kind": "class",
-   "value": "AmbientSdrGpuTests",
-   "category": "GpuWarp",
-   "file": "src/VP-V/modules/colour/display_mapping/tests/AmbientAdaptationTests.cpp",
-   "note": "WARP unless VP_TEST_GPU=hardware."
-  },
-  {
    "kind": "method",
    "value": "MotionRendererTests::AllMixerFiltersRenderOnGpu",
    "category": "GpuHardware",

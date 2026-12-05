@@ -261,11 +261,19 @@ STRING_TABLE_ROW = re.compile(r'^\s*\{\s*"[^"]*"\s*(,\s*"[^"]*"\s*)*(\}\s*)?,?\s
 REGISTRATION_ROW = re.compile(r'^\s*X\(\s*"[\w.]+"\s*,\s*[\w:]+\s*\)\s*\\?\s*$')
 # P3-GATES-2 R4: a line of only `ident.field` items separated by commas (optional closing `}` / `})`) computes nothing.
 FIELD_NAME_LIST = re.compile(r"^\s*\w+\.\w+\s*(,\s*\w+\.\w+\s*)*,?\s*(\}\s*\)?\s*;?\s*)?(//.*)?$")
-# P3-GATES-2 R14 B1: U7's plural `sceneCuts` is a count/line/label unless the line computes (compares, counts, stores).
+# P3-GATES-2 R14 B1 / L1: U7's plural `sceneCuts` is a count/line/label unless the line computes (compares, counts, stores, assigns, or branches on it).
 U7_PLURAL = re.compile(r"scene[_ ]?cuts\b", re.IGNORECASE)
 U7_TEMPLATE_ARGS = re.compile(r"\w<[\w:,\s*&]*>")
 U7_COMPUTES = re.compile(r"[<>]=?|[!=]=|\+\+|--|[-+*/|&]=|\]\s*=|push_back\(|emplace_back\(|insert\(")
+U7_PLURAL_ASSIGN = re.compile(r"scene_?cuts\b\s*=(?!=)\s*(?:(?!(?:[LuU]|u8)?\")\S)", re.IGNORECASE)
+U7_PLURAL_BRANCH = re.compile(
+    r"(?:\b(?:if|while)\s*\(|\|\||&&)\s*\(*\s*!?\s*(?:[\w.>-]*(?:\.|->))?\w*scene_?cuts\b\s*\)*(?:\)|&&|\|\|)"
+    r"|\b(?:[\w.>-]*(?:\.|->))?\w*scene_?cuts\b\s*\?",
+    re.IGNORECASE,
+)
 STRING_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# P3-GATES-2 R14 L2: control keywords, boolean connectives, or spaced comparisons in a string-table literal carry code.
+ROW_CODE_EXPR = re.compile(r"\b(?:if|for|while|switch)\s*\(|\belse\s*(?:\{|if\b)|&&|\|\||\s[<>]\s")
 ROLES = ("declaration", "consumer", "output_domain", "bill",
          "known_false_positive", "duplicate")
 
@@ -380,18 +388,19 @@ def _code_part(text):
 
 
 def _row_has_code(text):
-    """P3-GATES-2 R14 B2: a string-table row whose literal holds `;` or a lone `=` carries code, not a name."""
-    return any(";" in m or "=" in m.replace("==", "") for m in STRING_LITERAL.findall(text))
+    """P3-GATES-2 R14 B2 / L2: a string-table row whose literal holds `;`, a lone `=`, or control/comparison code is not a name."""
+    return any(";" in m or "=" in m.replace("==", "") or ROW_CODE_EXPR.search(m) for m in STRING_LITERAL.findall(text))
 
 
 def _u7_plural_label(entry, code):
-    """P3-GATES-2 R14 B1: every U7 match in `code` is the plural scene-cuts AND the line does not compute."""
+    """P3-GATES-2 R14 B1 / L1: every U7 match in `code` is the plural scene-cuts AND the line does not compute."""
     if entry["id"] != "U7":
         return False
     rest = U7_PLURAL.sub(" ", code)
     if any(sg.search(rest) for sg in entry["signatures"]):
         return False
-    return not U7_COMPUTES.search(U7_TEMPLATE_ARGS.sub(" ", code))
+    cleaned = U7_TEMPLATE_ARGS.sub(" ", code)
+    return not (U7_COMPUTES.search(cleaned) or U7_PLURAL_ASSIGN.search(cleaned) or U7_PLURAL_BRANCH.search(cleaned))
 
 
 def classify(entry, rel, text, kfps, comment=False):
