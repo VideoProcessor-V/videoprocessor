@@ -4232,6 +4232,8 @@ namespace VideoProcessorTest
 					VideoFrameEncoding heldEnc = enc;
 					int heldSrcW = plan.width;
 					int heldSrcH = plan.height;
+					// L2: the span "after the first frame" is judged up to the first contract change (cut below) or the leg's end.
+					FirstFrameCompileCut firstFrameCut;
 					size_t evCursor = 0;
 					static const std::array<std::pair<int, int>, 4> kResizeCycle = { {
 						{ 1920, 1080 }, { 1280, 720 }, { 2561, 1441 }, { 1920, 1080 }
@@ -4257,6 +4259,7 @@ namespace VideoProcessorTest
 								break;
 							case ChaosEventKind::ResolutionFormatSwitch:
 							{
+								firstFrameCut.Take(h.renderer, h.extension, "a window/format switch at frame " + std::to_string(f));   // L2: contract change
 								const auto& ws = kResizeCycle[static_cast<size_t>(ev.param) % kResizeCycle.size()];
 								if (h.ResizeWindow(ws.first, ws.second))
 								{
@@ -4312,6 +4315,7 @@ namespace VideoProcessorTest
 								break;
 							case ChaosEventKind::LiveSettingsToggle:
 							{
+								firstFrameCut.Take(h.renderer, h.extension, "a live settings toggle at frame " + std::to_string(f));   // L2: contract change
 								bool lr = false, ll = false;
 								ApplyConfigLiveOrAssert(*h.renderer, liveToggleCfgPath, lr, ll, opt.name + " live settings toggle");
 								VpvCalls::SetAmbientLux(h.extension, 10.0 + static_cast<double>(ev.param * 25), true, static_cast<double>(f) * 0.03);
@@ -4378,6 +4382,8 @@ namespace VideoProcessorTest
 						return act;
 					};
 					opt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+						// L2: the leg's end (after RunSoakLeg's capture wait, so the last captured frame has rendered); before the flip.
+						firstFrameCut.Take(h.renderer, h.extension, "the leg's end");
 						if (flipScheduled)
 						{
 							bool live = false;
@@ -4387,6 +4393,22 @@ namespace VideoProcessorTest
 					};
 
 					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
+					// L2 GPU acceptance (l2-warm-spec.md): no render-thread shader compile on any frame after the first frame window,
+					// the post-reset frames included, up to the first contract change. Judged before the leg's other checks so a
+					// frame-2 compile is reported as itself; the B1 verdict is attached because such a compile is also a render stall.
+					{
+						std::string compileWhy;
+						const bool compileClean = JudgeCompilesAfterFirstFrame(firstFrameCut, compileWhy);
+						std::string b1;
+						if (!compileClean)
+						{
+							const double b1MaxMs = RateAwareMaxMedianLatencyMs(plan.rateNum, plan.rateDen);
+							const LatencyGaugeVerdict b1V = EvaluateLegLatency(leg.latencySamples, b1MaxMs, opt.name + " (B1)");
+							b1 = b1V.Passed() ? "\nB1: passed" : "\nB1: " + b1V.message;
+						}
+						Assert::IsTrue(compileClean, WideOf(opt.name + " (L2): " + compileWhy + CompileOwnerLines(leg.log, 24) + b1).c_str());
+						Logger::WriteMessage((opt.name + " (L2): " + compileWhy + "\n").c_str());
+					}
 					AssertLegHealthy(opt.name, leg, 2u);
 					// SW-HARNESS item 10 (audit L-8): every material format switch was answered by exactly one rebuild, and the
 					// runner performed each one the switches requested (a renderer that accepted a size/encoding change live,
@@ -4849,6 +4871,156 @@ namespace VideoProcessorTest
 			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsRefuse, fake).valid, L"a refusing renderer is not a zero");
 			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsAnswer, nullptr).valid, L"no renderer is not a zero");
 			Assert::IsFalse(SampleShaderCompiles(nullptr).valid, L"the real export path: no renderer, no sample");
+		}
+	};
+}
+
+// L2 (l2-warm-spec.md, GPU acceptance): CPU tests of the Phase13 "no compile after the first frame" judge. The
+// renderer's counter splits the first frame off itself; these prove the harness charges every later compile, keeps
+// ambiguous growth a failure, and fails closed on every span it cannot judge (never a silent zero).
+namespace SoakFirstFrameCompileJudgeTest
+{
+	inline FirstFrameCompileSample Exported(long long renderAfter, long long ambiguousAfter)
+	{
+		FirstFrameCompileSample sample;
+		sample.valid = true;
+		sample.exported = true;
+		sample.renderAfter = renderAfter;
+		sample.ambiguousAfter = ambiguousAfter;
+		sample.render = renderAfter + 9;   // the first frame's cold compiles are in the totals, never in the verdict
+		return sample;
+	}
+
+	inline bool FakeInvokeAnswer(IVideoRenderer*, const char* module, const char* command, CString& reply)
+	{
+		if (std::string(module) != "shader_compile" || std::string(command) != "stats")
+			return false;
+		reply = L"render_compiles=21\nambiguous_compiles=0\nobjects=40\nrender_compiles_after_first_frame=4\n"
+			L"ambiguous_compiles_after_first_frame=1\n";
+		return true;
+	}
+
+	inline bool FakeInvokeRefuse(IVideoRenderer*, const char*, const char*, CString& reply)
+	{
+		reply = L"render_compiles_after_first_frame=0\nambiguous_compiles_after_first_frame=0\n";
+		return false;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakFirstFrameCompileJudgeTests)
+	{
+	public:
+		TEST_METHOD(CompileAfterTheFirstFrameFailsAndACleanSpanPasses)
+		{
+			using namespace SoakFirstFrameCompileJudgeTest;
+			std::string why;
+			FirstFrameCompileCut dirty;
+			dirty.Record(Exported(15, 0), 93, "the leg's end");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(dirty, why), L"a frame-2 compile fails the leg");
+			Assert::IsTrue(why.find("+15 render") != std::string::npos, WideOf(why).c_str());
+			Assert::IsTrue(why.find("the leg's end") != std::string::npos, L"the message says where the span ended");
+
+			// Negative control: the same span with no compile after the first frame passes (first-frame totals ignored).
+			FirstFrameCompileCut clean;
+			clean.Record(Exported(0, 0), 93, "the leg's end");
+			Assert::IsTrue(JudgeCompilesAfterFirstFrame(clean, why), WideOf(why).c_str());
+		}
+
+		TEST_METHOD(AmbiguousGrowthAfterTheFirstFrameFails)
+		{
+			using namespace SoakFirstFrameCompileJudgeTest;
+			std::string why;
+			FirstFrameCompileCut cut;
+			cut.Record(Exported(0, 2), 50, "a live settings toggle at frame 33");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(cut, why), L"ambiguous growth is a failure (expectWorkerWarmups stays false)");
+			Assert::IsTrue(why.find("+2 ambiguous") != std::string::npos, WideOf(why).c_str());
+		}
+
+		TEST_METHOD(UnjudgeableSpansFailClosed)
+		{
+			using namespace SoakFirstFrameCompileJudgeTest;
+			std::string why;
+			const FirstFrameCompileCut never{};
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(never, why), L"no cut: never measured");
+
+			FirstFrameCompileCut unreadable;
+			unreadable.Record(FirstFrameCompileSample{}, 93, "the leg's end");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(unreadable, why), L"an unreadable counter is not a zero");
+
+			FirstFrameCompileSample old = Exported(0, 0);
+			old.exported = false;
+			FirstFrameCompileCut notExported;
+			notExported.Record(old, 93, "the leg's end");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(notExported, why), L"a renderer without the split is not a zero");
+
+			FirstFrameCompileCut early;
+			early.Record(Exported(0, 0), 1, "a window/format switch at frame 20");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(early, why), L"a span with one submission judged nothing after frame 1");
+			FirstFrameCompileCut unknown;
+			unknown.Record(Exported(0, 0), -1, "the leg's end");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(unknown, why), L"unknown submissions: fail closed");
+
+			// Positive control: the smallest judgeable span (a second submission) with no growth passes.
+			FirstFrameCompileCut minimal;
+			minimal.Record(Exported(0, 0), 2, "the leg's end");
+			Assert::IsTrue(JudgeCompilesAfterFirstFrame(minimal, why), WideOf(why).c_str());
+		}
+
+		TEST_METHOD(TheFirstContractChangeEndsTheSpan)
+		{
+			using namespace SoakFirstFrameCompileJudgeTest;
+			FirstFrameCompileCut cut;
+			cut.Record(Exported(0, 0), 40, "a live settings toggle at frame 30");
+			cut.Record(Exported(6, 0), 90, "the leg's end");   // compiles after a contract change are outside the span
+			Assert::AreEqual(std::string("a live settings toggle at frame 30"), cut.where);
+			Assert::AreEqual(40LL, cut.submissions);
+			Assert::AreEqual(0LL, cut.sample.renderAfter);
+			std::string why;
+			Assert::IsTrue(JudgeCompilesAfterFirstFrame(cut, why), WideOf(why).c_str());
+
+			// Negative control: the same compile before the contract change is inside the span and fails.
+			FirstFrameCompileCut before;
+			before.Record(Exported(6, 0), 40, "a live settings toggle at frame 30");
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(before, why));
+		}
+
+		TEST_METHOD(StatsTextMapsToTheSplitAndAnOldRendererIsNotExported)
+		{
+			const FirstFrameCompileSample old = ParseFirstFrameCompiles("render_compiles=3\nambiguous_compiles=0\nobjects=9\n");
+			Assert::IsTrue(old.valid, L"precondition: the 91a0aed22 stats text parses");
+			Assert::IsFalse(old.exported, L"without the new keys the split is unknown, not zero");
+
+			VpShaderCompile::Stats stats;
+			stats.renderCompiles = 12;
+			stats.renderCompilesAfterFirstFrame = 3;
+			stats.ambiguousCompilesAfterFirstFrame = 1;
+			const FirstFrameCompileSample current = ParseFirstFrameCompiles(VpShaderCompile::FormatStats(stats));
+			Assert::IsTrue(current.valid && current.exported, L"the renderer's own FormatStats exports the split");
+			Assert::AreEqual(3LL, current.renderAfter);
+			Assert::AreEqual(1LL, current.ambiguousAfter);
+			Assert::AreEqual(12LL, current.render);
+			Assert::IsFalse(StatsTextHasKey("xrender_compiles_after_first_frame=1\n", "render_compiles_after_first_frame="),
+				L"a key must start a line");
+		}
+
+		TEST_METHOD(ReadFirstFrameCompilesMapsAnswerAndRefusal)
+		{
+			using namespace SoakFirstFrameCompileJudgeTest;
+			int anchor = 0;
+			IVideoRenderer* fake = reinterpret_cast<IVideoRenderer*>(&anchor);   // never dereferenced by the fakes
+			const FirstFrameCompileSample answered = ReadFirstFrameCompiles(&FakeInvokeAnswer, fake);
+			Assert::IsTrue(answered.valid && answered.exported);
+			Assert::AreEqual(4LL, answered.renderAfter);
+			Assert::AreEqual(1LL, answered.ambiguousAfter);
+			Assert::AreEqual(21LL, answered.render);
+			Assert::IsFalse(ReadFirstFrameCompiles(&FakeInvokeRefuse, fake).valid, L"a refusing renderer is not a zero");
+			Assert::IsFalse(ReadFirstFrameCompiles(&FakeInvokeAnswer, nullptr).valid, L"no renderer is not a zero");
+			FirstFrameCompileCut real;
+			real.Take(nullptr, nullptr, "the leg's end");
+			std::string why;
+			Assert::IsFalse(JudgeCompilesAfterFirstFrame(real, why), L"the real export path without a renderer fails closed");
 		}
 	};
 }
