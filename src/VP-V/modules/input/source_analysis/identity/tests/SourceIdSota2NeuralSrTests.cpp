@@ -787,6 +787,16 @@ namespace Tests
 			//   f =  0..11 : 3 shots x 4 evals ClassicalLanczos2x (1920x1080 -> 3840x2160)
 			//   f = 12..15 : 1 shot  x 4 evals ShockNeuralSr2x    (AI-SR 1080p -> 4K)
 			//   f = 16..19 : 1 shot  x 4 evals ClassicalLanczos2x (1920x1080 -> 3840x2160)
+			// LS-IN-SIDT2 B10: the first confident evaluation is DERIVED, not fitted. ChainEvidence caps one shot's evidence at
+			// shotCapFraction (0.5) x c1, so c1 needs two shots, and a shot's evidence is credited only once the shot has lasted
+			// kMinShotDwellSec (3.0 s) of source time (ChainEvidence.h, MINIMUM SHOT DWELL). Shots start every kEvalsPerShot = 4
+			// evaluations (f = 0, 4, 8) at kCadenceSec = 1.05 s, so the second shot is credited at its evaluation
+			// ceil(3.0 / 1.05) = 3 (3.15 s >= 3.0 s; 2.1 s is short), i.e. f = 4 + 3 = 7 (each shot of the strong 2x fixture
+			// saturates its cap; the frames before it stay Unknown).
+			const int kEvalsPerShot = 4;
+			const double kCadenceSec = 1.05;
+			const int kFirstConfident = kEvalsPerShot + static_cast<int>(std::ceil(C::kMinShotDwellSec / kCadenceSec));
+			Assert::AreEqual(7, kFirstConfident, L"derivation: second shot start (4) + its first credited evaluation (3)");
 			std::vector<C::LineSnapshot> seqStream;
 			seqStream.reserve(20u);
 			for (int f = 0; f < 20; ++f)
@@ -861,10 +871,13 @@ namespace Tests
 					Assert::IsTrue(estOn.Held().ReadLatest(0, stepRec));
 					const SourceGeometry::ConfidentGeometry stepCg = SourceGeometry::ConfidentOf(stepRec, deliv);
 					const C::ChainStatusInput stIn = estOn.StatusInput();
-					Assert::AreEqual(0, stIn.latchNx, L"SOTA23-HIGH-2: zero latchNx pollution");
-					Assert::AreEqual(0, stIn.latchNy, L"SOTA23-HIGH-2: zero latchNy pollution");
+					// LS-IN-SIDT2 B7: the rules are off in this run, so the latch layer is inert and latchNx / latchNy are 0 by
+					// construction; these two lines only pin that. The live-latch pollution check is block (C) (safetyRules = true).
+					Assert::IsFalse(stIn.safetyRules || stIn.jointLatch, L"fixture: rules off in block (B)");
+					Assert::AreEqual(0, stIn.latchNx, L"rules off: the latch layer is inert (latchNx)");
+					Assert::AreEqual(0, stIn.latchNy, L"rules off: the latch layer is inert (latchNy)");
 
-					if (f < 7)
+					if (f < static_cast<size_t>(kFirstConfident))
 					{
 						Assert::IsFalse(stepCg.AnyConfident());
 						Assert::AreEqual(uint64_t(0), stepRec.appliedGen,
@@ -901,6 +914,42 @@ namespace Tests
 
 				Assert::IsTrue(estOn.GetCounters().neuralSrDetections >= 8u);
 				estOn.Stop();
+			}
+
+			// (C) LS-IN-SIDT2 B7: the EXACT SAME seqStream with safetyRules = true, so the upscale latch is LIVE and latchNx / latchNy
+			//     can be non-zero (in (B) the rules are off and they are 0 by construction). Phase 1 is a genuine 1920x1080 -> 4K
+			//     upscale, so the latch enters it (negative control: at f = 11, the last evaluation before the AI-SR shot, it holds
+			//     1920x1080); the first AI-SR detection must release it, and no AI-SR evaluation may re-enter it (zero pollution).
+			{
+				ChainFx::ManualClock clk;
+				C::EstimatorSettings cfgSafe;
+				cfgSafe.outputStepOverride = 1;
+				cfgSafe.neuralSr.enabled = true;
+				cfgSafe.safetyRules = true;
+				C::ChainEstimator estSafe(cfgSafe, clk.Fn());
+				estSafe.SetSynchronous(true);
+				estSafe.SetMode(C::EstimatorMode::On);
+				for (size_t f = 0; f < 16u; ++f)
+				{
+					clk.Set(static_cast<double>(f) * 1050.0);
+					Assert::IsTrue(estSafe.SubmitLines(seqStream[f]));
+					const C::ChainStatusInput st = estSafe.StatusInput();
+					Assert::IsTrue(st.safetyRules, L"fixture: the safety rules (and so the upscale latch) are on in block (C)");
+					if (f == 11u)
+					{
+						Assert::AreEqual(1920, st.latchNx,
+							L"negative control: the live latch holds the genuine progressive 1920x1080 upscale before the AI-SR shot");
+						Assert::AreEqual(1080, st.latchNy);
+					}
+					else if (f >= 12u)
+					{
+						Assert::AreEqual(0, st.latchNx, L"SOTA23-HIGH-2: AI-SR releases the latch and never re-enters it (latchNx)");
+						Assert::AreEqual(0, st.latchNy, L"SOTA23-HIGH-2: AI-SR releases the latch and never re-enters it (latchNy)");
+						Assert::IsTrue(estSafe.StatusLine().find("upscale latch 1920x1080") == std::string::npos);
+					}
+				}
+				Assert::IsTrue(estSafe.GetCounters().neuralSrDetections >= 4u, L"fixture: every AI-SR evaluation was detected");
+				estSafe.Stop();
 			}
 		}
 	};
