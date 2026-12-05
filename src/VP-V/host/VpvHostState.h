@@ -517,6 +517,7 @@ struct VpvHostAccess::ImplState
 	uint64_t earlyLate = 0;
 	uint64_t earlyWaited = 0;
 	FallbackCatalog::EarlyUploadRenderUploads earlyRenderUploads;
+	unsigned long long earlyPoolFullAtMs = 0;   // IN-C3: when it was last published (GetTickCount64)
 	unsigned long long earlyPoolFullShown = 0;   // IN-C3: the no-free-slot count last published to the fallback list
 	std::atomic<int> rawBuffersPeak{ 0 };
 	std::atomic<bool> rgbGpuFailed{ false };
