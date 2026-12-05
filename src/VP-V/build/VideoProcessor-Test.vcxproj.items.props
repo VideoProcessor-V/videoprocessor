@@ -626,6 +626,12 @@
     <ClCompile Include="..\VP-V\modules\output\calibration_lut\tests\CalibrationLutPatchOwnerTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\tests\CalibrationLutDynamicDriveTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\tests\CalibrationLutSeamSourceTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\suite\SdrToneShapeWtwTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\BugHunt20261017CaptureTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\BugHunt2GuiTests.cpp" />
