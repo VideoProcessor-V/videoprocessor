@@ -209,6 +209,14 @@ namespace Tests
 			"reel,variant,out_frame,t,seg,bits,state,meas_state_x,meas_state_y,app_state_x,app_state_y,meas_n_x,meas_n_y,app_n_x,app_n_y,"
 			"meas_bits_x,meas_bits_y,app_bits_x,app_bits_y,evaluations\n";
 
+		// LS-IN-SIDT3 C14: every replay variant name VariantSettings did not recognise (VP_SOURCE_ID_VARIANTS typos), in order. An unknown
+		// name is an error: it is logged, listed here and VariantSettings returns false; the caller fails the run instead of skipping it.
+		inline std::vector<std::string>& UnknownVariantNames()
+		{
+			static std::vector<std::string> names;
+			return names;
+		}
+
 		inline bool VariantSettings(const std::string& name, const std::string& reelId, C::EstimatorSettings& s)
 		{
 			// Owner 11-28 (evaluate at the intended operating point): "a+b" applies both variants' settings, e.g. "s2+nsr" runs SOTA #2 at
@@ -243,6 +251,8 @@ namespace Tests
 			if (name == "intl") { s.interlaced.enabled = true; return true; }
 			if (name == "rank") { s.staticPatchRank.enabled = true; return true; }
 			if (name == "ewa") { s.ewaJinc.enabled = true; return true; }
+			UnknownVariantNames().push_back(name);
+			Logger::WriteMessage(("SID replay: unknown variant name '" + name + "' (not run)\n").c_str());
 			return false;
 		}
 
@@ -426,7 +436,10 @@ namespace Tests
 					if (ch != ',') { name += ch; continue; }
 					C::EstimatorSettings vs;
 					ApplyLever(vs);
-					if (!name.empty() && VariantSettings(name, reelId, vs))
+					const bool known = name.empty() || VariantSettings(name, reelId, vs);
+					Assert::IsTrue(known, (L"VP_SOURCE_ID_VARIANTS names an unknown variant: " +
+						std::wstring(name.begin(), name.end())).c_str());
+					if (!name.empty())
 					{
 						std::unique_ptr<Variant> v(new Variant());
 						v->name = name;
@@ -998,8 +1011,9 @@ namespace Tests
 
 		// LS-IN-SIDT3 C14: an unknown replay variant name (VP_SOURCE_ID_VARIANTS) is an error that is recorded, not silently dropped.
 		// Contract (spec ls-in-sidt-spec.md SIDT3): VariantSettings returns false for an unknown name and appends the name to
-		// UnknownVariantNames() (the registration's namespace, SidChainReg). Base behaviour that fails it: the base has no such list
-		// (the seam does not exist, so this test does not compile against the base) and the caller skips the variant without a trace.
+		// UnknownVariantNames() (the registration's namespace, SidChainReg; this test file owns the helper, and the variant loop in
+		// ReelBegin fails the run on an unknown name). Behaviour that fails it: the base returned false without recording the name and the
+		// caller skipped the variant without a trace (no list entry; deleting the push_back makes both list asserts fail).
 		// Negative control: every known name (single and "a+b") still registers with exactly the settings it had, and adds nothing.
 		TEST_METHOD(UnknownReplayVariantNameIsAnErrorAndIsListedWhileKnownNamesAreUnchanged)
 		{
