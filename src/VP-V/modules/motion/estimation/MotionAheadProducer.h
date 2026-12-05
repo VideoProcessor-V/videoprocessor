@@ -482,7 +482,8 @@ namespace MotionAhead
 		std::deque<Job> jobs;
 		OnDemand::Queue requests;           // W2-C5b, under mutex: taken after waiting `jobs` (core first, ProducerJobs.h)
 		RequestStats requestStats;          // under mutex
-		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount, p1MissSkippedCount;   // LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;   // LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		std::atomic<unsigned long long> p1MissSkippedCount;   // MOA-1 skip count, folded into RequestStats::p1MissSkipped
 		bool requestRunning = false;        // W2-C5b, under mutex: the worker is serving a request now
 		bool requestOwnsGeneration = false; // W2-C5b, worker only: a no-walk request set the slot's generation (no job since)
 		uint64_t lastJobMs = 0;             // W2-C5b, under mutex: NowMs() of the last look-ahead job (0 = none yet)
