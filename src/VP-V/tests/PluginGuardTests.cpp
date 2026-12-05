@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,55 @@ namespace PluginGuardTestsNs
 
 		std::string g_factoryLog;
 		void __cdecl CollectFactoryLog(const char* message) { if (message) g_factoryLog += std::string(message) + "\n"; }
+
+		// P-BILL A3: Bill's factory strings, kept verbatim (tools/vplog/parse.py and the identity matrix parse them).
+		constexpr const char* kBillNullCallbackLine = "libplacebo plugin factory rejected a null renderer callback";
+		constexpr const char* kVpvIdentityPrefix = "VP-V renderer identity: vpv_commit=";
+
+		std::vector<std::string> LinesOf(const std::string& log)
+		{
+			std::vector<std::string> lines;
+			size_t start = 0;
+			for (size_t end = log.find('\n'); end != std::string::npos; end = log.find('\n', start))
+			{
+				lines.push_back(log.substr(start, end - start));
+				start = end + 1;
+			}
+			if (start < log.size())
+				lines.push_back(log.substr(start));
+			return lines;
+		}
+
+		size_t CountLines(const std::string& log, const char* exact)
+		{
+			const std::vector<std::string> lines = LinesOf(log);
+			return static_cast<size_t>(std::count(lines.begin(), lines.end(), std::string(exact)));
+		}
+
+		// One Bill identity line in Bill's exact format (no VP-V fields appended) plus one separate VP-V identity line.
+		void AssertIdentityLines(const std::string& log, const wchar_t* context)
+		{
+			static const std::regex billIdentity(
+				R"(^VP build identity: module=renderer commit=\S+ branch=\S+ dirty=[01] build=\S+$)");
+			size_t bill = 0;
+			size_t vpv = 0;
+			for (const std::string& line : LinesOf(log))
+			{
+				if (line.rfind("VP build identity:", 0) == 0)
+				{
+					++bill;
+					Assert::IsTrue(std::regex_match(line, billIdentity), (std::wstring(context) + L": Bill's identity format").c_str());
+					Assert::IsTrue(line.find("vpv_") == std::string::npos, (std::wstring(context) + L": no vpv_ fields").c_str());
+				}
+				if (line.rfind(kVpvIdentityPrefix, 0) == 0)
+				{
+					++vpv;
+					Assert::IsTrue(line.find(" vpv_build_id=") != std::string::npos, (std::wstring(context) + L": vpv_build_id").c_str());
+				}
+			}
+			Assert::AreEqual(size_t(1), bill, (std::wstring(context) + L": exactly one Bill identity line").c_str());
+			Assert::AreEqual(size_t(1), vpv, (std::wstring(context) + L": exactly one VP-V identity line").c_str());
+		}
 
 		struct NoopRendererCallback final : IRendererCallback
 		{
@@ -215,19 +265,23 @@ namespace PluginGuardTestsNs
 				// Wrong ABI numbers are always refused.
 				Assert::IsFalse(attach(Vpv::kVpvExtensionAbi + 1));
 				Assert::IsFalse(attach(0));
-				// Unattached null callback logs unattached Original lock and still rejects null callback.
+				// P-BILL A1/A3: Bill's factory lines run first, so a null callback is rejected with Bill's exact line before
+				// any VP-V code runs (no attach log, no VP-V identity line).
 				g_factoryLog.clear();
 				Assert::IsNull(create(nullptr, 1, nullptr, nullptr, true, 4, VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
-				Assert::IsTrue(Contains(g_factoryLog, "without VP-V extension attach"), L"unattached DLL must log unattached Original lock");
-				Assert::IsTrue(Contains(g_factoryLog, "Original pathway"), L"unattached DLL must report Original pathway lock");
-				Assert::IsTrue(Contains(g_factoryLog, "rejected a null renderer callback"), L"null callback must still be rejected");
+				Assert::AreEqual(size_t(1), CountLines(g_factoryLog, kBillNullCallbackLine), L"Bill's exact null-callback line, once");
+				Assert::IsFalse(Contains(g_factoryLog, "factory failed: rejected"), L"Bill's null-callback string is not rewritten");
+				Assert::IsFalse(Contains(g_factoryLog, "without VP-V extension attach"), L"a null callback returns before VP-V code");
+				Assert::IsFalse(Contains(g_factoryLog, kVpvIdentityPrefix), L"a null callback returns before VP-V's identity line");
 				// Unattached valid callback succeeds strictly on Original pathway with VP-V extensions blocked.
 				NoopRendererCallback callback;
 				g_factoryLog.clear();
 				std::unique_ptr<IVideoRenderer> unattachedRenderer(create(&callback, 1, nullptr, nullptr, true, 4,
 					VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
 				Assert::IsNotNull(unattachedRenderer.get(), L"unattached caller must succeed on Bill's Original pathway");
-				Assert::IsTrue(Contains(g_factoryLog, "without VP-V extension attach"));
+				Assert::IsTrue(Contains(g_factoryLog, "without VP-V extension attach"), L"unattached DLL must log unattached Original lock");
+				Assert::IsTrue(Contains(g_factoryLog, "Original pathway"), L"unattached DLL must report Original pathway lock");
+				AssertIdentityLines(g_factoryLog, L"unattached valid callback");
 				Assert::IsNull(Vpv::QueryExtension(unattachedRenderer.get(), Vpv::IVpvStatus::Iid()),
 					L"unattached renderer must block IVpvStatus extension");
 				Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(unattachedRenderer.get()),
@@ -261,6 +315,7 @@ namespace PluginGuardTestsNs
 					VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
 				Assert::IsNotNull(attachedRenderer.get(), L"attached caller constructs renderer");
 				Assert::IsFalse(Contains(g_factoryLog, "without VP-V extension attach"), L"attached DLL must not log unattached lock");
+				AssertIdentityLines(g_factoryLog, L"attached valid callback");
 				Assert::IsNotNull(Vpv::QueryExtension(attachedRenderer.get(), Vpv::IVpvStatus::Iid()),
 					L"attached renderer must expose IVpvStatus extension");
 				Assert::IsNotNull(Vpv::Query<Vpv::IVpvStatus>(attachedRenderer.get()),
