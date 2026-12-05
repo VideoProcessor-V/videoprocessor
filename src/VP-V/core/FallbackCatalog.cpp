@@ -667,10 +667,13 @@ namespace FallbackCatalog
 	{
 		// Statistics consumers unserved only because the pairs are deliberately off (optical flow off / motion_ahead_frames 0) are a
 		// setting, like OpticalFlowOff: named in Ctrl+I (UnservedText / StatusLine), not a Fallbacks entry. A producer fault stays one.
-		const unsigned u = demand.unserved & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
+		// CFA-2: reuse-only consumers waiting for a vector user are the designed idle state (Ctrl+I status line), never an entry.
+		const unsigned u = demand.unserved & ~demand.reuseOnly & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
 		if (u == 0)
 			return Released("vector_engine");
-		return Engaged("vector_engine", VectorDemand::UnservedText(demand));
+		VectorDemand::Decision failing = demand;
+		failing.unserved = demand.unserved & ~demand.reuseOnly;   // the idle reuse consumers are named by the status line only
+		return Engaged("vector_engine", VectorDemand::UnservedText(failing));
 	}
 
 	Decision VectorEngineProducer(bool sizeSkipSustained)
