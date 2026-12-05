@@ -787,8 +787,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         // ADR-0001 (findings 2026-10-25 #1): SSimDownscaler missing or a GPU failure is visible.
         const FallbackCatalog::Decision scalingFallback = h.adaptiveStage.Fallback();
         // CB-A-6: the kinds are exclusive per frame; the others are released so a stale one never lingers.
-        for (const char* scalingId : FallbackCatalog::kOutputScalingIds)
-            if (!scalingFallback.engaged || scalingFallback.id != scalingId) h.ReleaseFallback(scalingId);
+        for (int i = 0; i < FallbackCatalog::kOutputScalingIdCount; ++i)
+            if (!scalingFallback.engaged || scalingFallback.id != FallbackCatalog::OutputScalingId(i))
+                h.ReleaseFallback(FallbackCatalog::OutputScalingId(i));
         if (scalingFallback.engaged) h.EngageFallback(scalingFallback.id.c_str(), scalingFallback.reason);
     }
     // output.dither switched off (pipeline_slots_off): no quantiser hook, libplacebo's dither.
