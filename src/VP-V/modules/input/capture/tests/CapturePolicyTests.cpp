@@ -341,7 +341,9 @@ namespace Tests
 		// LS-IN-CAP item 7 (S01 L13): the order is the hub bootstrap's REGISTERED module order, queried at run time through
 		// the VP-V seam HubBootstrap::RegisteredModuleOrderForTest() (ls-in-cap-spec.md 7), no longer a grep of the source
 		// text (which needed the source tree at test time and passed on comments or dead code). The module names come from
-		// the modules themselves (kName / Name()), not restated here.
+		// the modules themselves (kName / Name()), not restated here: the seam's table (VPV_HUB_MODULE_TABLE in
+		// core/hub/HubBootstrap.h) holds literal copies of those names, so a table name that drifts from its module's
+		// Name() is caught as a missing module.
 		// Negative control: the same order check rejects the runtime order with CaptureExtension swapped before
 		// SkeletonModule, and with VectorEngineExtension swapped after CaptureExtension.
 		// RED on the base: the seam does not exist.
@@ -365,7 +367,7 @@ namespace Tests
 				const size_t posSkel = position(names, skeleton), posCap = position(names, capture);
 				if (posVec == std::string::npos || posPlanes == std::string::npos || posSkel == std::string::npos ||
 					posCap == std::string::npos)
-					return L"all four modules must be registered by the hub bootstrap";
+					return L"all four modules must be in the hub bootstrap table under their own Name() (missing or drifted name)";
 				if (!(posPlanes < posSkel))
 					return L"SourcePlanesModule must remain strictly before SkeletonModule (H-01)";
 				if (!(posVec < posCap))
