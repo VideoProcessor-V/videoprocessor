@@ -125,6 +125,7 @@ namespace FallbackPlainText
 			{ "skeleton_vram_users", "Shared graphics memory accounting fell back to per-step limits" },
 			{ "motion.pair_global_unavailable", "Whole-frame motion could not be measured for this frame, so motion estimation was skipped" },
 			{ "motion.u7_scene", "Scene-change guidance is temporarily unavailable, so motion estimation uses its own continuity checks" },
+			{ "input.scene_cut_u7_unknown", "Scene-change detection has no answer for now, so the noise, crop and subtitle resets that follow scene changes see no cuts" },
 			// Host, module, and segment runtime fallback IDs engaged directly outside FallbackCatalog::AllIds().
 			{ "global shortcuts", "Global keyboard shortcuts could not be registered" },
 			{ "frame analysis", "Background frame analysis fell behind and skipped work" },
