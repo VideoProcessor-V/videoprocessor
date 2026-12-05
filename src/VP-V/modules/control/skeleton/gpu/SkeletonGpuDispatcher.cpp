@@ -164,6 +164,16 @@ namespace Vpv
 			return false;
 		}
 
+		bool SkeletonGpuDispatcher::GpuQualityPatternSummaryDemand(const VpSkeleton::Graph& graph, const VpSkeleton::TierPlan& plan)
+		{
+			if (!GpuCodingEvidenceDemand(graph, plan))
+				return false;
+			for (const Node& n : graph.nodes)
+				if (n.id == VpSkeleton::kQualityPattern || n.id == VpSkeleton::kQualityPatternCausal)
+					return true;
+			return false;
+		}
+
 		std::vector<std::string> SkeletonGpuDispatcher::StatusNotes() const
 		{
 			std::vector<std::string> out;
@@ -184,7 +194,10 @@ namespace Vpv
 			if (!Valid())
 				return Fail("no GPU device for the analysis products");
 			if (VpLaneProducts::IProductKernel* p11 = KernelOf(VpSkeleton::kP11RegionBlockStats))
+			{
 				p11->SetOptionalOutputDemand(GpuCodingEvidenceDemand(graph, plan));
+				p11->SetSummaryDemand(GpuQualityPatternSummaryDemand(graph, plan));
+			}
 			auto sameLayout = [](const VpSkeleton::ProductTexLayout& a, const VpSkeleton::ProductTexLayout& b) -> bool {
 				if (a.terms.size() != b.terms.size())
 					return false;

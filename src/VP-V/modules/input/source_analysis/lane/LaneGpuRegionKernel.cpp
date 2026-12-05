@@ -11,6 +11,7 @@
 #include <VP-V/core/RingContract.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidenceSummaryReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 
@@ -179,6 +180,8 @@ namespace VpLaneProducts
 
 	RegionStatsKernel::~RegionStatsKernel()
 	{
+		if (m_summary)
+			m_summary->Abandon();   // a destructor never calls libplacebo (Release(gpu) already freed it when the device was alive)
 		ClearRecordedSlots();
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
@@ -699,11 +702,27 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		m_lastP16 = p16Out;
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().Publish(m_host, p16Out);
+		// FP3: the one CPU summary of this frame's P16 grids, read back without waiting (copy ordered right after the pass that wrote them).
+		if (m_summaryDemand && m_host != nullptr)
+		{
+			if (!m_summary)
+				m_summary.reset(new VpUnit::CodingEvidence::SummaryReadback());
+			if (m_summary->Prepare(c.gpu, g.gw, g.gh))
+			{
+				m_summary->Submit(m_host, p16Out);
+				m_summary->Poll(m_host);
+			}
+		}
 		return true;
 	}
 
 	void RegionStatsKernel::Release(pl_gpu gpu)
 	{
+		if (m_summary)
+		{
+			m_summary->Release(m_host);
+			m_summary.reset();
+		}
 		ClearRecordedSlots();
 		ReleaseP16(gpu);
 		if (m_store != nullptr)
@@ -720,6 +739,18 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			ReleaseP16(m_p16Pool ? m_p16Pool->gpu : nullptr);
 	}
 
+	void RegionStatsKernel::SetSummaryDemand(bool wanted)
+	{
+		if (wanted == m_summaryDemand)
+			return;
+		m_summaryDemand = wanted;
+		if (!wanted && m_summary)
+		{
+			m_summary->Release(m_host);   // the staging is freed at once; the registry's summaries stay until their host is cleared
+			m_summary.reset();
+		}
+	}
+
 	std::string RegionStatsKernel::StatusNote() const
 	{
 		return m_p16Demand ? std::string() : std::string("P16 GPU pass idle: no consumer");
@@ -727,6 +758,11 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 
 	void RegionStatsKernel::ReleaseP16(pl_gpu gpu)
 	{
+		if (m_summary)
+		{
+			m_summary->Release(m_host);   // the summary follows the P16 pass: no pass, nothing to read back
+			m_summary.reset();
+		}
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
 		m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
@@ -764,6 +800,11 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 	void RegionStatsKernel::Abandon()
 	{
 		// M-01: dead-device teardown — abandon all P16 pools and clear static pointers without calling libplacebo.
+		if (m_summary)
+		{
+			m_summary->Abandon();
+			m_summary.reset();
+		}
 		ClearRecordedSlots();
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);

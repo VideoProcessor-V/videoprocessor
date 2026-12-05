@@ -98,6 +98,9 @@ namespace Vpv
 			// CE-1: the fused P16 pass has a consumer = the graph has a node that reads kCodingEvidence AND the tier plan grants it
 			// a GPU compute entry. Configure() hands it to the P11 kernel on every call (also when nothing else changed).
 			static bool GpuCodingEvidenceDemand(const VpSkeleton::Graph& graph, const VpSkeleton::TierPlan& plan);
+			// FP3: the P16 pass has the demand above AND the graph holds a P15 (quality_pattern) or P15c node, so the P11 kernel also reads the
+			// P16 grids back as the per-frame CPU summary. False for every graph without such a node: nothing is read back, nothing allocated.
+			static bool GpuQualityPatternSummaryDemand(const VpSkeleton::Graph& graph, const VpSkeleton::TierPlan& plan);
 			// Plain status lines of the kernels (not fallbacks), e.g. "P16 GPU pass idle: no consumer".
 			std::vector<std::string> StatusNotes() const;
 			// Render thread, GPU-legal phase: destroy the texture sets queued by a size or graph change.
