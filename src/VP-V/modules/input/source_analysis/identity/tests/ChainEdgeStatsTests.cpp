@@ -9,6 +9,7 @@
 
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainEdgeStats.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -460,10 +461,53 @@ namespace Tests
 				for (int i = 0; i < ls.length; ++i)
 					ls.Line(li)[i] = 500.0 + 4.0 * rng.TpdfUnit();
 
+			// LS-IN-SIDT3 C16: the result is checked against an INDEPENDENT reference instead of a second call of the same pure function
+			// (which could not fail). The reference re-states the documented estimator with std::sort (no RobustStats): per line, segments of
+			// segPx (256) samples, second differences d_i = y[i-1] - 2 y[i] + y[i+1] inside the segment, sigma = 1.4826 x MAD(d) / sqrt(6)
+			// (textbook median: mean of the two middle values for even counts), zero-MAD segments skipped, then the type-7 (interpolated)
+			// quantile quietSegmentQuantile (1/4) of the segment sigmas, floored at the theoretical step / sqrt(12).
+			// Fails if: the segment length, the second-difference stencil, the MAD scale, the median rule, the quantile or its rank rule, or
+			// the theoretical floor changes in production.
+			auto median = [](std::vector<double> v) {
+				std::sort(v.begin(), v.end());
+				const size_t n = v.size();
+				return (n % 2u) != 0u ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+			};
+			std::vector<double> refSigmas;
+			for (int li = 0; li < ls.count; ++li)
+			{
+				const double* y = ls.Line(li);
+				for (int start = 0; start < ls.length; start += s.segPx)
+				{
+					const int end = (std::min)(start + s.segPx, ls.length);
+					if (end - start < 5)
+						continue;
+					std::vector<double> d;
+					for (int i = start + 1; i + 1 < end; ++i)
+						d.push_back(y[i - 1] - 2.0 * y[i] + y[i + 1]);
+					const double med = median(d);
+					std::vector<double> dev;
+					for (const double v : d)
+						dev.push_back(std::fabs(v - med));
+					const double mad = median(dev);
+					if (mad > 0.0)
+						refSigmas.push_back(1.4826 * mad / std::sqrt(6.0));
+				}
+			}
+			Assert::AreEqual(size_t(16), refSigmas.size(), L"fixture: 4 lines x 4 segments of 256, all with dither");
+			std::sort(refSigmas.begin(), refSigmas.end());
+			const double pos = s.quietSegmentQuantile * static_cast<double>(refSigmas.size() - 1);
+			const size_t lo = static_cast<size_t>(std::floor(pos));
+			const double frac = pos - static_cast<double>(lo);
+			const double refQuiet = refSigmas[lo] + frac * (refSigmas[lo + 1] - refSigmas[lo]);
+			const double refTheo = 4.0 / std::sqrt(12.0);
+
 			const auto r1 = EstimateEmpiricalFloor(ls, 4.0, s);
-			const auto r2 = EstimateEmpiricalFloor(ls, 4.0, s);
-			Assert::AreEqual(r1.floorCodes, r2.floorCodes);
-			Assert::AreEqual(r1.empiricalRawCodes, r2.empiricalRawCodes);
+			Assert::IsTrue(r1.valid);
+			Assert::AreEqual(16, r1.positiveSegments);
+			Assert::AreEqual(refTheo, r1.theoreticalCodes, 1e-12);
+			Assert::AreEqual(refQuiet, r1.empiricalRawCodes, 1e-12 * refQuiet, L"lower-quartile quiet sigma = independent reference");
+			Assert::AreEqual((std::max)(refQuiet, refTheo), r1.floorCodes, 1e-12 * refQuiet);
 		}
 
 		TEST_METHOD(AuditRegressionsBoundsNanCombFlatNativeAndZeroPhaseEnergy)

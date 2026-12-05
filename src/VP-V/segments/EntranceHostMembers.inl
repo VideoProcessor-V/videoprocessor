@@ -293,6 +293,8 @@ bool VpvHostAccess::DrawFrame(
 			std::chrono::steady_clock::now().time_since_epoch()).count();
 		s.crossfadeMixer.TickIdle(s.d3d11->gpu, fadeActive, nowSeconds);
 	}
+	// NLS retry: Bill nulls the hook list; keep every hook except the failed NLS one (before OnDraw reads the list).
+	s.nlsRetryHooks.WithdrawOnly(parameters);
 	const uint64_t nextSourceSequence = s.dejudderNextSourceSequence;
 	s.outputFinish.OnDraw(parameters, s.dejudderMaskParamSet);
 	pl_frame destWithToast = destination;

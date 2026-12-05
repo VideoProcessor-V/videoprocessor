@@ -44,6 +44,12 @@
 // soft resets, those within one frame of a manifest cut and those off it (false fires), the mean graded strength on non-cut
 // frames, and the eligible frames (confirmed candidate, not cut / flash / fade) at or above 0.5 / 0.75 / 0.9 / the bar; plus the
 // GPU modules' own SceneSoftResets(). On the D8PARTIAL line and as D8ROW / CSV columns, so the truth run can set the bar.
+// CFB-SOFT soft-reset measurement (D8SoftResetMeasurementTests, RowMode::SoftMeasure): the same per-frame U7 path, soft-reset
+// rule and CSV columns on more real footage with labelled cuts but NO fade labels (cosmos_23976p_3min and meridian_2997p_3min:
+// manifest cuts_s; cosmos_longtake_23976p_44s: manifest cut_free). Unlabelled fades would score as false under the truth and
+// partial gates, so a measurement row gates only what is valid without fade labels: every frame of the part decoded and
+// processed, every scene group published (and 0 SceneMissing on the GPU modules), and both CSV rows written. soft_off_truth is
+// measured, never gated (the owner's table sets the bar afterwards). Row names end in "_softmeasure".
 // Not covered: the skeleton's real seal timing, look-ahead (MeasureAhead), vector fields (cell-trust column is n/a).
 // GpuHardware: long real-clip rows, split into parts so that each test method stays within one GPU chunk.
 
@@ -150,6 +156,10 @@ namespace D8SceneJudgeAgreementNs
 	constexpr int kKeepInputTextures = 4;   // input textures kept alive after their Apply (the modules may still read them)
 
 	enum class Synthetic { None, Fade, Flash };
+	// Gated: the D8 agreement rows (every gate below). SoftMeasure: CFB-SOFT measurement only (see the file comment): cut truth
+	// from the manifest's cuts_s / cut_free, the fade truth and agreement gates off, soft_off_truth written but never gated.
+	enum class RowMode { Gated, SoftMeasure };
+	constexpr const char* kSoftMeasureSuffix = "_softmeasure";
 
 	inline std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
@@ -391,7 +401,8 @@ namespace D8SceneJudgeAgreementNs
 		return truth;
 	}
 
-	inline void WriteRow(const RowFacts& f, const char* module, const ModuleRow& r)
+	// Returns true when the row reached the CSV (the measurement rows gate it; the gated rows ignore the result).
+	inline bool WriteRow(const RowFacts& f, const char* module, const ModuleRow& r)
 	{
 		char line[1024];
 		snprintf(line, sizeof(line),
@@ -419,7 +430,7 @@ namespace D8SceneJudgeAgreementNs
 		if (fopen_s(&file, path.c_str(), "ab") != 0 || !file)
 		{
 			Assert::Fail(Wide("D8 cannot open the CSV " + path).c_str());
-			return;
+			return false;
 		}
 		std::fseek(file, 0, SEEK_END);
 		if (std::ftell(file) == 0)
@@ -431,9 +442,10 @@ namespace D8SceneJudgeAgreementNs
 				"tr_tile_restart_share_on_fades_max,"
 				"soft_resets,soft_at_truth_cut,soft_off_truth,noncut_mean_graded_strength,soft_eligible,soft_eligible_at_bar\r\n",
 				file);
-		std::fputs(row.c_str(), file);
-		std::fputs("\r\n", file);
-		std::fclose(file);
+		const bool rowPut = std::fputs(row.c_str(), file) >= 0;
+		const bool endPut = std::fputs("\r\n", file) >= 0;
+		const bool closed = std::fclose(file) == 0;
+		return rowPut && endPut && closed;
 	}
 
 	// the per-frame diagnostic CSV (see the file comment). Output only; never read by an assertion.
@@ -553,7 +565,7 @@ namespace D8SceneJudgeAgreementNs
 
 	// Shared body for real-clip and procedural synthetic rows (no Kind::Footage check inside).
 	inline void RunRowCore(const char* test, const RealClip::Manifest* manifest, const RealClip::Clip* clip,
-		Synthetic synthetic, const char* rowName, int part, int parts)
+		Synthetic synthetic, const char* rowName, int part, int parts, RowMode mode = RowMode::Gated)
 	{
 		const bool useProcedural = (manifest == nullptr);
 		Gpu g;
@@ -651,6 +663,7 @@ namespace D8SceneJudgeAgreementNs
 		bool havePrev = false;
 		uint64_t softFrameSeq = 0;                    // the last frame's seq, fade and delivered cut
 		bool softFade = false, softDelivered = false;
+		int scenesPublished = 0;                      // scene groups published for the part (seq >= 2)
 		for (int k = 0; k < end; ++k)
 		{
 			const auto t0 = std::chrono::steady_clock::now();
@@ -739,6 +752,7 @@ namespace D8SceneJudgeAgreementNs
 				scene.cutStrength = own.strength;
 				scene.fadeKeep = static_cast<float>(dumpFadeKeep);   // the skeleton publishes it on every frame
 				Assert::IsTrue(store.PublishScene(seq, scene), L"D8: the scene group is published");
+				++scenesPublished;
 				facts.u7Cuts += delivered ? 1 : 0;
 				facts.u7Fades += fade ? 1 : 0;
 				facts.u7Flashes += (confirmedPrev.known && confirmedPrev.flash) ? 1 : 0;
@@ -900,10 +914,32 @@ namespace D8SceneJudgeAgreementNs
 		for (pl_tex& t : inputs) pl_tex_destroy(g.gpu, &t);
 		inputs.clear();
 
-		WriteRow(facts, "DP", dp);
-		WriteRow(facts, "TR", tr);
+		const bool dpRowWritten = WriteRow(facts, "DP", dp);
+		const bool trRowWritten = WriteRow(facts, "TR", tr);
 		dump.Write();   // diagnostic only, before the gate asserts so a red part still dumps
 		Assert::AreEqual(end - begin, dp.frames, L"D8: every frame of the part was processed");
+		if (mode == RowMode::SoftMeasure)
+		{
+			// CFB-SOFT measurement: no fade labels on these clips, so none of the truth / partial / fade gates below applies.
+			// The soft-reset counts are written (CSV columns and this line) and never gated.
+			char measure[1024];
+			snprintf(measure, sizeof(measure), "D8SOFTMEASURE %s part %s, truth %d cuts (%s): soft resets %d (within 1 frame of a "
+				"truth cut %d, off truth %d), non-cut frames %d, mean graded strength on non-cut frames %.4f, eligible %d (>= 0.5: %d, "
+				">= 0.75: %d, >= 0.9: %d, >= bar %.2f: %d) | GPU soft resets DP %llu TR %llu | information: DP truth agreement %.3f %%, "
+				"TR %.3f %%, U7 cuts %d, fades %d, flashes %d | scene groups %d | gates: all frames processed, every scene group "
+				"published, 0 SceneMissing, both CSV rows written (soft_off_truth NOT gated)", rowName, facts.part.c_str(),
+				facts.truthRestarts, facts.truthLabels.c_str(), facts.softResets, facts.softAtTruth, facts.softOffTruth, facts.softNonCut,
+				facts.SoftNonCutMeanStrength(), facts.softEligible, facts.softEligible50, facts.softEligible75, facts.softEligible90,
+				static_cast<double>(VpUnit::CutFadeJudge::kSoftResetBar), facts.softEligibleBar, dpGpuSoft, trGpuSoft,
+				dp.TruthAgreementPct(), tr.TruthAgreementPct(), facts.u7Cuts, facts.u7Fades, facts.u7Flashes, scenesPublished);
+			Logger::WriteMessage((std::string(measure) + "\n").c_str());
+			Assert::AreEqual(end - begin, tr.frames, Wide(measure).c_str());
+			Assert::AreEqual(end - begin - 1, scenesPublished, Wide(measure).c_str());   // seq 1 has no pair, hence no group
+			Assert::AreEqual(0ull, dp.sceneMissing, Wide(measure).c_str());
+			Assert::AreEqual(0ull, tr.sceneMissing, Wide(measure).c_str());
+			Assert::IsTrue(dpRowWritten && trRowWritten, Wide(measure).c_str());
+			return;
+		}
 		char text[768];
 		snprintf(text, sizeof(text), "D8 %s part %s, truth %d restarts (%s): DP truth agreement %.3f %% (miss %d, extra %d), "
 			"SceneMissing %llu; TR truth agreement %.3f %% (miss %d, extra %d), SceneMissing %llu (gate: >= %.1f %% vs truth, 0 missing); "
@@ -1000,7 +1036,8 @@ namespace D8SceneJudgeAgreementNs
 		}
 	}
 
-	inline void RunRow(const char* test, const char* clipId, Synthetic synthetic, const char* rowName, int part, int parts)
+	inline void RunRow(const char* test, const char* clipId, Synthetic synthetic, const char* rowName, int part, int parts,
+		RowMode mode = RowMode::Gated)
 	{
 		Logger::WriteMessage((std::string("D8 ") + test + ": row " + rowName + " part " + std::to_string(part + 1) + "/" +
 			std::to_string(parts) + "\n").c_str());
@@ -1016,7 +1053,18 @@ namespace D8SceneJudgeAgreementNs
 		if (!HP::RequireOrSkip(HP::Kind::Footage, test, clip != nullptr && RealClip::FileExists(manifest.FullPath(*clip)),
 				std::string("clip ") + clipId + " not in the manifest or its file is missing (" + manifest.path + ")"))
 			return;
-		RunRowCore(test, &manifest, clip, synthetic, rowName, part, parts);
+		RunRowCore(test, &manifest, clip, synthetic, rowName, part, parts, mode);
+	}
+
+	// CFB-SOFT: a measurement row (real clip, no synthetic picture, cut truth only; see the file comment). The row name must carry
+	// the "_softmeasure" suffix so its CSV lines are never mistaken for a gated D8 row.
+	inline void RunSoftMeasureRow(const char* test, const char* clipId, const char* rowName, int part, int parts)
+	{
+		const std::string row(rowName ? rowName : "");
+		const std::string suffix(kSoftMeasureSuffix);
+		Assert::IsTrue(row.size() > suffix.size() && row.compare(row.size() - suffix.size(), suffix.size(), suffix) == 0,
+			Wide("D8 soft measure: row name " + row + " must end in " + suffix).c_str());
+		RunRow(test, clipId, Synthetic::None, rowName, part, parts, RowMode::SoftMeasure);
 	}
 
 	inline void RunSyntheticRow(const char* test, const char* clipId, Synthetic synthetic, const char* rowName, int part, int parts)
@@ -1041,6 +1089,15 @@ namespace D8SceneJudgeAgreementNs
 	TEST_METHOD(NAME) \
 	{ \
 		D8SceneJudgeAgreementNs::RunRow(#NAME, CLIP, SYNTH, ROW, PART, PARTS); \
+	}
+
+#define D8_SOFT_MEASURE_METHOD(NAME, CLIP, ROW, PART, PARTS) \
+	BEGIN_TEST_METHOD_ATTRIBUTE(NAME) \
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Footage") \
+	END_TEST_METHOD_ATTRIBUTE() \
+	TEST_METHOD(NAME) \
+	{ \
+		D8SceneJudgeAgreementNs::RunSoftMeasureRow(#NAME, CLIP, ROW, PART, PARTS); \
 	}
 
 #define D8_SYNTH_METHOD(NAME, CLIP, SYNTH, ROW, PART, PARTS) \
@@ -1083,5 +1140,33 @@ namespace D8SceneJudgeAgreementNs
 	public:
 		D8_SYNTH_METHOD(D8_SyntheticFadeWarp, "synthetic_fade", Synthetic::Fade, "fade_synthetic_warp", 0, 1)
 		D8_SYNTH_METHOD(D8_SyntheticFlashWarp, "synthetic_flash", Synthetic::Flash, "flash_synthetic_warp", 0, 1)
+	};
+
+	// CFB-SOFT: cut_soft_reset false-fire measurement on real cut-labelled footage without fade labels (no truth / fade gates).
+	// Parts of at most 720 frames at 1920x800, as the tos rows; no manifest cut falls within 2 frames of a part boundary.
+	TEST_CLASS(D8SoftResetMeasurementTests)
+	{
+	public:
+		// cosmos_23976p_3min (4320 frames, 16 cuts_s): six parts of 720.
+		D8_SOFT_MEASURE_METHOD(D8Soft_Cosmos23976p3min_Part1, "cosmos_23976p_3min", "cosmos_23976p_3min_softmeasure", 0, 6)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Cosmos23976p3min_Part2, "cosmos_23976p_3min", "cosmos_23976p_3min_softmeasure", 1, 6)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Cosmos23976p3min_Part3, "cosmos_23976p_3min", "cosmos_23976p_3min_softmeasure", 2, 6)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Cosmos23976p3min_Part4, "cosmos_23976p_3min", "cosmos_23976p_3min_softmeasure", 3, 6)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Cosmos23976p3min_Part5, "cosmos_23976p_3min", "cosmos_23976p_3min_softmeasure", 4, 6)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Cosmos23976p3min_Part6, "cosmos_23976p_3min", "cosmos_23976p_3min_softmeasure", 5, 6)
+		// meridian_2997p_3min (5395 frames, 19 cuts_s): eight parts of 674-675.
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part1, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 0, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part2, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 1, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part3, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 2, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part4, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 3, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part5, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 4, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part6, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 5, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part7, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 6, 8)
+		D8_SOFT_MEASURE_METHOD(D8Soft_Meridian2997p3min_Part8, "meridian_2997p_3min", "meridian_2997p_3min_softmeasure", 7, 8)
+		// cosmos_longtake_23976p_44s (1070 frames, cut_free): two parts of 535; every soft fire here is off truth.
+		D8_SOFT_MEASURE_METHOD(D8Soft_CosmosLongtake23976p44s_Part1, "cosmos_longtake_23976p_44s",
+			"cosmos_longtake_23976p_44s_softmeasure", 0, 2)
+		D8_SOFT_MEASURE_METHOD(D8Soft_CosmosLongtake23976p44s_Part2, "cosmos_longtake_23976p_44s",
+			"cosmos_longtake_23976p_44s_softmeasure", 1, 2)
 	};
 }

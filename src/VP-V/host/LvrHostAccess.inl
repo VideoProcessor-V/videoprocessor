@@ -687,7 +687,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		textureRestoreLogged,
 		textureRestore.LastP11EnergyFallback(),
 		shaderStatusMutex,
-		activeCustomShaders
+		activeCustomShaders,
+		pipelineSlots.OriginalPathway()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 }
@@ -777,6 +778,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 	pin.sourceHz = dejudderSourceHz;
 	pin.gpu = d3d11 ? d3d11->gpu : nullptr;
 	pin.dejudderPresent = dejudder != nullptr;
+	pin.vectorDemand = vpvSettings.vectorDemand;   // MOA-9
 	pin.dejudderEstimating = dejudder &&
 		(dejudderReason == DejudderPolicy::Reason::Active ||
 		 dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
@@ -3962,7 +3964,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s);
 		s->motionLastStateReset.store(true, std::memory_order_release);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity("resync or source change");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
@@ -3973,8 +3975,8 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
-			"live queue reset (seek or skip)");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
+			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }

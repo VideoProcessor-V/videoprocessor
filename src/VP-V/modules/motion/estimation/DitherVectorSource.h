@@ -444,7 +444,8 @@ namespace DitherVectors
 
 		// The five entries (four vector steps + motion compensation off), in a fixed order (stable ids: FallbackCatalog DitherVectors* +
 		// DitherMotionCompensationOff). Step 5 (static) is the configuration
-		// motion_compensation 0 - the shipped default of the sigma-delta rule - so it is in the status segment only.
+		// motion_compensation 0 (set explicitly in a rule; the shader PARAM default is 0 but the chain injects 1
+		// for a quantiser rule that does not set it, CustomHookChain.cpp:216-218), so it is in the status segment only.
 		std::vector<FallbackCatalog::Decision> Decisions(unsigned long long nowMs) const
 		{
 			std::vector<FallbackCatalog::Decision> out;
