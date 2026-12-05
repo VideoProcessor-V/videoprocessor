@@ -7,7 +7,7 @@
 // Links the exact production C++ headers unchanged (ZERO Python ports):
 //   - TdV2ReferenceEngine (luma recovery + 4-layer grain guard)
 //   - TdV2ChromaEngine (coded-grid chroma recovery + W4 colored-edge evaluation)
-//   - TdV2FrameRoleDetector + AlignedSharpnessTracker + TdV2NonBlockStepEstimator + TdV2CodingGridStandIn
+//   - QualityPattern::FrameRoleDetector + AlignedSharpnessTracker + TdV2NonBlockStepEstimator + TdV2CodingGridStandIn
 //   - GrainSplit::Compute (authoritative CPU v3 grain separator)
 //   - TdV2Metrics (W1-W4 worst-area masks, P2 worst-5% cells, s13a speed bins)
 //
@@ -1182,7 +1182,7 @@ public:
 			TdV2NonBlockStepEstimator nonBlockEst;
 			TdV2CodingGridStandIn leg8Est;
 			AlignedSharpnessTracker sharpTracker;
-			TdV2FrameRoleDetector detAligned(2), detNonBlock(2), detLeg8(2);
+			QualityPattern::FrameRoleDetector detAligned(2), detNonBlock(2), detLeg8(2);
 
 			auto recordDecision = [](std::vector<QualityPattern::Record>& dst, const FrameRoleDecision& d)
 			{
@@ -1256,9 +1256,9 @@ public:
 					static_cast<uint64_t>(t), asSum, nullptr, false, false, clipBits);
 				recordDecision(rolesAligned, detAligned.PushAndClassify(evAligned));
 				recordDecision(rolesNonBlock, detNonBlock.PushAndClassify(
-					FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), nonBlockSummaries[t], false, false, clipBits)));
+					EvidenceFromCodingGrid(static_cast<uint64_t>(t), nonBlockSummaries[t], false, false, clipBits)));
 				recordDecision(rolesLeg8, detLeg8.PushAndClassify(
-					FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), leg8Summaries[t], false, false, clipBits)));
+					EvidenceFromCodingGrid(static_cast<uint64_t>(t), leg8Summaries[t], false, false, clipBits)));
 			}
 			for (const auto& fd : detAligned.FlushEndOfStream())
 				if (fd.produced && fd.record.seq < rolesAligned.size()) rolesAligned[static_cast<size_t>(fd.record.seq)] = fd.record;
@@ -1329,7 +1329,7 @@ public:
 				ForensicPeakV2Config fCfgP4;
 				fCfgP4.enableForensicGopPeakV2 = true;
 				fCfgP4.enableCadenceLock = true;
-				TdV2FrameRoleDetector detForP4(2, fCfgP4);
+				QualityPattern::FrameRoleDetector detForP4(2, fCfgP4);
 				AlignedSharpnessTracker sharpTrackerP4;
 				std::vector<QualityPattern::Record> rolesForensicP4(static_cast<size_t>(nFrames));
 				for (int t = 0; t < nFrames; ++t)
@@ -1357,7 +1357,7 @@ public:
 				evalRoleMode("ForensicPeakV2_Pass4", rolesForensicP4);
 			}
 
-			// #2: Select detected peak indices strictly from TdV2FrameRoleDetector (seed frame 0 only; no forced 8-frame fake peaks!).
+			// #2: Select detected peak indices strictly from QualityPattern::FrameRoleDetector (seed frame 0 only; no forced 8-frame fake peaks!).
 			std::vector<bool> isPeakFrame(static_cast<size_t>(nFrames), false);
 			isPeakFrame[0] = true;
 			for (int t = 1; t < nFrames; ++t)
