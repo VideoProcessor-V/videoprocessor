@@ -1868,6 +1868,7 @@ namespace SoakCommon
 		int shaderCacheSavedObjects = -1;
 		long long gpuPasses = -1;
 		long long gpuUnattributed = -1;
+		std::string computeOnceDuplicateDetail;
 		std::string gpuUnattributedDetail;
 		int postWarmupShaderCompiles = 0;
 		int logErrorsOrNans = 0;
@@ -1972,7 +1973,10 @@ namespace SoakCommon
 			if (line.find("fill_declined") != std::string::npos)
 				++out.exactTokens.fillDeclined;
 			if (line.find("Compute-once DUPLICATE") != std::string::npos)
+			{
 				++out.exactTokens.computeOnceDuplicate;
+				out.computeOnceDuplicateDetail += line.substr(line.find("Compute-once DUPLICATE")) + "\n";
+			}
 			if (line.find("Compute-once gpu UNATTRIBUTED") != std::string::npos)
 			{
 				++out.exactTokens.computeOnceGpuUnattributed;

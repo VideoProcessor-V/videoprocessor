@@ -154,7 +154,7 @@ namespace
 		Assert::AreEqual(0, leg.exactTokens.configIgnoredOrWarned,
 			WideOf(label + ": schema/config warning or ignored profile: " + leg.configWarningDetail).c_str());
 		Assert::AreEqual(0, leg.exactTokens.computeOnceDuplicate,
-			WideOf(label + ": Compute-once DUPLICATE detected\n" + LogTail(leg.log)).c_str());
+			WideOf(label + ": Compute-once DUPLICATE detected:\n" + leg.computeOnceDuplicateDetail + LogTail(leg.log)).c_str());
 		Assert::AreEqual(0, leg.exactTokens.computeOnceGpuUnattributed,
 			WideOf(label + ": Compute-once gpu UNATTRIBUTED: " + leg.gpuUnattributedDetail).c_str());
 		if (checkAttribution && leg.gpuPasses >= 0)

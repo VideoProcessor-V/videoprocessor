@@ -3706,5 +3706,175 @@ namespace AnalysisLaneTestsNs
 				[](const uint8_t*, size_t) {}) == PublishedRead::Copied,
 				L"negative control: frame 1 before seek fromSeq=2 remains valid and returns Copied");
 		}
+
+		// Phase13 Red-Team: non-discontinuity Configure (same ring AND changed ring) carries published Backend::GpuCompute
+		// slots with 0 ComputeOnce duplicates, whereas discontinuity rebuilds (kRebuildDims, kFull stamp advance, and
+		// Indicator era rebind even while HasInFlightGpuJob() == true) NEVER carry stale GPU slots or block the discontinuity.
+		TEST_METHOD(CarryComputeSlotsPreservesNonDiscontinuityAheadAndRejectsDiscontinuityControls)
+		{
+			struct ComputeOnceScope {
+				bool prev = false;
+				ComputeOnce::ThreadFrame prevFrame;
+				ComputeOnceScope() : prev(ComputeOnce::Enabled()), prevFrame(ComputeOnce::Current()) {
+					ComputeOnce::SetEnabled(true);
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+				}
+				~ComputeOnceScope() {
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = prevFrame;
+					ComputeOnce::SetEnabled(prev);
+				}
+			} coScope;
+
+			class CountingGpuDispatcher : public IGpuDispatcher {
+			public:
+				explicit CountingGpuDispatcher(std::atomic<uint64_t>* clk) : clock(clk) {}
+				bool Dispatch(const LaneJobContext& job, uint32_t chunk, uint32_t chunkCount) override {
+					++dispatchedChunks;
+					if (exhaustGapAfterChunk0 && chunk == 0 && clock != nullptr)
+						clock->fetch_add(100000);
+					if (chunk + 1u == chunkCount && job.node != nullptr) {
+						++completedFrames;
+						VPV_COMPUTE_ONCE_AT(("redteam.gpu:" + std::to_string(int(job.node->id))).c_str(), job.seq, ::ComputeOnce::Variant(0));
+					}
+					return true;
+				}
+				bool DispatchLive(const Node& n, uint64_t seq, int, const Header&, uint32_t) override {
+					++liveFills;
+					VPV_COMPUTE_ONCE_AT(("redteam.gpu:" + std::to_string(int(n.id))).c_str(), seq, ::ComputeOnce::Variant(0));
+					return true;
+				}
+				std::atomic<uint64_t>* clock = nullptr;
+				bool exhaustGapAfterChunk0 = false;
+				int dispatchedChunks = 0;
+				int completedFrames = 0;
+				int liveFills = 0;
+			};
+
+			Rig r(64);
+			r.reg = VpLaneProducts::TapFormProducts(SkeletonProducts());
+			r.consumers.clear();
+			r.consumers.push_back(Consumer(1, { kP10GrainSplit, kP11RegionBlockStats }));
+			CountingGpuDispatcher disp(&r.clock);
+			r.lane.SetGpuDispatcher(&disp);
+			VpLaneProducts::GpuComputeLaneJob p10(
+				VpLaneProducts::GpuComputeLaneJob::FixedStepsTag{}, kP10GrainSplit, &disp, []() { return 0.4; }, 2u);
+			VpLaneProducts::GpuComputeLaneJob p11(
+				VpLaneProducts::GpuComputeLaneJob::FixedStepsTag{}, kP11RegionBlockStats, &disp, []() { return 0.2; }, 1u);
+			r.Register();
+			r.lane.SetLiveFill(AnalysisLane::LiveFill());   // route Backend::GpuCompute live fills to disp.DispatchLive
+			r.lane.RegisterProducer(&p10);
+			r.lane.RegisterProducer(&p11);
+			r.gs.renderAhead = 0;
+			r.gs.laneLead = 2;
+			r.gs.queueDepth = 8;
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+
+			auto pumpAll = [&]() {
+				for (int i = 0; i < 2000 && r.lane.StepWorker(Backend::Cpu, 1000); ++i) {}
+				r.lane.OnPostSubmitGap(r.clock.load() + 100000);
+			};
+			auto hasPair = [](const std::vector<std::pair<ProductId, uint64_t>>& v, ProductId id, uint64_t seq) {
+				for (const auto& kv : v)
+					if (kv.first == id && kv.second == seq)
+						return true;
+				return false;
+			};
+
+			// 1. Publish ahead frames 1..3, then trigger BOTH a same-ring consumer rebuild (kRebuildConsumers) and a
+			//    ring-growth + ring-shrink rebuild (kRebuildQueue): published GPU slots carry across all 3 with 0 live fills
+			//    and 0 ComputeOnce duplicates.
+			for (uint64_t s = 1; s <= 3; ++s)
+				r.lane.OnSourceFrame(r.View(s));
+			pumpAll();
+			Assert::AreEqual(6, disp.completedFrames, L"P10 + P11 completed once each for frames 1..3");
+
+			// (a) Same-ring consumer change (add kP1HalfLuma direct consumer; ring stays identical).
+			r.consumers.push_back(Consumer(2, { kP1HalfLuma }));
+			const uint32_t rCons = r.Configure(LaneSettings::Mode::On, false, 1);
+			Assert::AreEqual(uint32_t(kRebuildConsumers), rCons, L"same-ring consumer rebuild");
+			const auto carrySameRing = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(hasPair(carrySameRing, kP10GrainSplit, 2) && hasPair(carrySameRing, kP11RegionBlockStats, 2),
+				L"same-ring non-discontinuity rebuild carries P10 & P11");
+			Assert::IsTrue(r.lane.TakePendingGpuCarry().empty(), L"TakePendingGpuCarry drains pending list");
+
+			// (b) Ring-growth rebuild (laneLead 2 -> 4) + ring-shrink rebuild (laneLead 4 -> 2).
+			r.gs.laneLead = 4;
+			Assert::AreEqual(uint32_t(kRebuildQueue), r.Configure(LaneSettings::Mode::On, false, 1));
+			const auto carryGrow = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(hasPair(carryGrow, kP10GrainSplit, 3) && hasPair(carryGrow, kP11RegionBlockStats, 3),
+				L"ring-growth rebuild carries ahead P10 & P11");
+			r.gs.laneLead = 2;
+			Assert::AreEqual(uint32_t(kRebuildQueue), r.Configure(LaneSettings::Mode::On, false, 1));
+			const auto carryShrink = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(hasPair(carryShrink, kP10GrainSplit, 2) && hasPair(carryShrink, kP11RegionBlockStats, 2),
+				L"ring-shrink rebuild carries in-window ahead P10 & P11");
+
+			// Seal frames 1..3: accepted from carried slots with 0 re-dispatch and 0 live fills!
+			for (uint64_t s = 1; s <= 3; ++s) {
+				const std::vector<ProductFrameResult> res = r.lane.OnRenderStart(s, 4000);
+				Assert::IsTrue(Rig::Res(res, kP10GrainSplit).seal.reason == SealReason::Accepted, L"carried P10 accepted at seal");
+				Assert::IsTrue(Rig::Res(res, kP11RegionBlockStats).seal.reason == SealReason::Accepted, L"carried P11 accepted at seal");
+				r.lane.RunDeferredLive(s);
+				r.lane.OnFrameRetired(s, 0);
+			}
+			Assert::AreEqual(0, disp.liveFills, L"carried GPU slots required 0 live fills");
+			for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows()) {
+				Assert::AreEqual(uint64_t(0), row.dupFrames, L"0 ComputeOnce duplicate frames across non-discontinuity GPU carry");
+				Assert::AreEqual(uint32_t(1), row.maxPerFrame, L"maxPerFrame == 1 across non-discontinuity GPU carry");
+			}
+
+			// 2. Negative Control (i-a): kRebuildDims (resolution change) MUST NOT carry stale GPU slots!
+			r.lane.OnSourceFrame(r.View(4));
+			pumpAll();
+			r.gs.dims.width = kW + 16;
+			const uint32_t rDims = r.Configure(LaneSettings::Mode::On, false, 4);
+			Assert::IsTrue((rDims & kRebuildDims) != 0, L"dims change flagged kRebuildDims");
+			Assert::IsTrue(r.lane.TakePendingGpuCarry().empty(),
+				L"negative control: kRebuildDims must NOT carry GPU slots from older dimensions");
+			r.gs.dims.width = kW;
+			r.Configure(LaneSettings::Mode::On, false, 4);
+
+			// 3. Negative Control (i-b): unchanged-dims seek (kFull advance at seq=6 while configuring at fromSeq=5) keeps
+			//    reasons == kRebuildQueue (mayCarryCpu == true), so pre-seek seq=5 carries, while post-seek seq=6 MUST be
+			//    rejected by CarryGpuFrom's carryMask stamp check!
+			r.lane.OnSourceFrame(r.View(5));
+			r.lane.OnSourceFrame(r.View(6));
+			pumpAll();
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 6);
+			r.gs.laneLead = 3;
+			Assert::AreEqual(uint32_t(kRebuildQueue), r.Configure(LaneSettings::Mode::On, false, 5));
+			const auto carryPartialSeek = r.lane.TakePendingGpuCarry();
+			Assert::IsTrue(hasPair(carryPartialSeek, kP10GrainSplit, 5), L"frame 5 before kFull(6) still carries cleanly");
+			Assert::IsFalse(hasPair(carryPartialSeek, kP10GrainSplit, 6) || hasPair(carryPartialSeek, kP11RegionBlockStats, 6),
+				L"negative control: kFull stamp advance at seq=6 must block CarryGpuFrom on seq=6 even under kRebuildQueue");
+
+			// 4. Negative Control (ii): mid-chunk HasInFlightGpuJob() == true reports in-flight state accurately, and a real
+			//    era discontinuity (FrameSeal -> BindIndicator -> RebuildOnRebind) arriving mid-job is NOT dropped or corrupted.
+			for (uint64_t s = 5; s <= 6; ++s) {
+				r.lane.OnRenderStart(s, 4000);
+				r.lane.OnFrameRetired(s, 0);
+			}
+			r.lane.OnSourceFrame(r.View(7));
+			for (int i = 0; i < 2000 && r.lane.StepWorker(Backend::Cpu, 1000); ++i) {}
+			disp.exhaustGapAfterChunk0 = true;
+			r.lane.OnPostSubmitGap(r.clock.load() + 5000);
+			disp.exhaustGapAfterChunk0 = false;
+			Assert::IsTrue(r.lane.HasInFlightGpuJob(), L"2-chunk P10 job stopped after chunk 0 reports HasInFlightGpuJob() == true");
+
+			VpSeal::FrameSeal fs;
+			r.lane.SetExternalSeal(true);
+			fs.AddProvider("lane", [&r](const std::shared_ptr<Indicator>& i) { r.lane.BindIndicator(i); });
+			fs.Subscribe("lane", [&r](const std::shared_ptr<Indicator>&, uint64_t seq, VpIndicator::CounterMask c) { r.lane.OnSealed(seq, c); });
+			const std::shared_ptr<Indicator> newInd = std::make_shared<Indicator>(VpIndicator::NextEra(), 256);
+			fs.Seal(newInd, 7);
+			const std::vector<ProductFrameResult> resEra = r.lane.OnRenderStart(7, 4000);
+			Assert::IsFalse(r.lane.HasInFlightGpuJob(), L"era RebuildOnRebind replaces runner cleanly without hanging on in-flight GPU job");
+			Assert::IsTrue(r.lane.TakePendingGpuCarry().empty(), L"era discontinuity never carries partial/old-era GPU slots");
+			Assert::IsTrue(Rig::Res(resEra, kP10GrainSplit).seal.reason != SealReason::Accepted,
+				L"negative control: era discontinuity does not accept pre-era GPU slot");
+			Assert::IsTrue(disp.liveFills >= 1, L"post-discontinuity frame 7 filled live cleanly");
+		}
 	};
 }

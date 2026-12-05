@@ -855,6 +855,220 @@ namespace VideoProcessorTest
 				disp.Release();
 			}
 		}
+
+		// Phase13 Red-Team: SkeletonGpuDispatcher::Configure preserves carried GPU ring texels across both same-ring
+		// in-place reuse and changed-ring 1:1 blit (keeping pinned SharedTexturesOf handles valid until released),
+		// while rejecting stale carry on dimension-change discontinuities AND refusing silent uninitialized-VRAM
+		// publication when a texture is not blittable (Rule 4).
+		BEGIN_TEST_METHOD_ATTRIBUTE(CarryGpuAcrossSameAndChangedRingPreservesTexelsAndRejectsControls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CarryGpuAcrossSameAndChangedRingPreservesTexelsAndRejectsControls)
+		{
+			class P11RegionBlockStatsStubKernel : public VpLaneProducts::IProductKernel
+			{
+			public:
+				ProductId Product() const override { return kP11RegionBlockStats; }
+				ProductTexLayout Layout(Dims) const override
+				{
+					ProductTexLayout l;
+					TexTerm a;
+					a.shift = 4;
+					a.fmt = TexFormat::RGBA32F;
+					for (int i = 0; i < 6; ++i)
+						l.terms.push_back(a);
+					return l;
+				}
+				uint32_t Steps(Dims) const override { return 1u; }
+				bool NeedsTap() const override { return false; }
+				bool Step(VpLaneProducts::KernelContext&, uint32_t) override { return true; }
+				void Release(pl_gpu) override {}
+			};
+
+			class P12LightLevelStubKernel : public VpLaneProducts::IProductKernel
+			{
+			public:
+				ProductId Product() const override { return kP12LightLevel; }
+				ProductTexLayout Layout(Dims d) const override
+				{
+					ProductTexLayout l;
+					TexTerm blocks;
+					blocks.shift = 4;
+					blocks.fmt = TexFormat::RGBA32F;
+					blocks.absW = (d.width + 15u) >> 4;
+					blocks.absH = (d.height + 15u) >> 4;
+					l.terms.push_back(blocks);
+					return l;
+				}
+				uint32_t Steps(Dims) const override { return 1u; }
+				bool NeedsTap() const override { return false; }
+				bool Step(VpLaneProducts::KernelContext&, uint32_t) override { return true; }
+				void Release(pl_gpu) override {}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			SkeletonGpuDispatcher disp(gpu, true);
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new CopyKernel()));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new P11RegionBlockStatsStubKernel()));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new P12LightLevelStubKernel()));
+
+			const Dims d{ 64, 64 };
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts());
+			auto makeGraph = [&](uint8_t laneLead, Dims dims, bool withP11, bool withP12 = false) {
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP10GrainSplit);
+				if (withP11)
+					AddConsume(c, kP11RegionBlockStats);
+				if (withP12)
+					AddConsume(c, kP12LightLevel);
+				GraphSettings gs;
+				gs.dims = dims;
+				gs.queueDepth = 8;
+				gs.laneLead = laneLead;
+				return BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+			};
+			TierPlan plan;
+			for (ProductId pid : { kP10GrainSplit, kP11RegionBlockStats, kP12LightLevel })
+			{
+				TierEntry e;
+				e.id = pid;
+				e.backend = Backend::GpuCompute;
+				e.grant = Grant::Lane;
+				plan.entries.push_back(e);
+			}
+
+			const Graph gLead1 = makeGraph(1, d, true, false);
+			Assert::IsTrue(disp.Configure(gLead1, reg, plan, d, 0, true), L"initial Configure");
+			const size_t ring1 = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
+			Assert::IsTrue(ring1 >= 3u, L"initial P10 ring allocated");
+
+			const Node* p10 = gLead1.Find(kP10GrainSplit);
+			Assert::IsNotNull(p10);
+			const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
+
+			std::vector<uint16_t> codes5(size_t(d.width) * d.height, 777u);
+			std::vector<uint16_t> codes6(size_t(d.width) * d.height, 333u);
+			SourceFrameView v5 = ViewOf(codes5, int(d.width), int(d.height), 5u);
+			SourceFrameView v6 = ViewOf(codes6, int(d.width), int(d.height), 6u);
+
+			LaneJobContext j5{}; j5.node = p10; j5.seq = 5u; j5.ringSlot = uint16_t(5u % ring1); j5.source = &v5;
+			LaneJobContext j6{}; j6.node = p10; j6.seq = 6u; j6.ringSlot = uint16_t(6u % ring1); j6.source = &v6;
+			for (uint32_t i = 0; i < steps; ++i) Assert::IsTrue(disp.Dispatch(j5, i, steps));
+			for (uint32_t i = 0; i < steps; ++i) Assert::IsTrue(disp.Dispatch(j6, i, steps));
+
+			// 1. Same-ring + same-livePool rebuild for P10 (add P12 consumer, which reads P11 only, so m_graphKey moves
+			//    while P10's ring and livePool stay identical): canReuseInPlace preserves P10's exact pl_tex handle!
+			const pl_tex p10Slot5Before = disp.TexturesOf(kP10GrainSplit)->Ring(5u % ring1, 0);
+			const Graph gSameRingWithP12 = makeGraph(1, d, true, true);
+			const std::vector<std::pair<ProductId, uint64_t>> carried56 = { { kP10GrainSplit, 5u }, { kP10GrainSplit, 6u } };
+			Assert::IsTrue(disp.Configure(gSameRingWithP12, reg, plan, d, 0, true, &carried56), L"same-ring Configure");
+			Assert::IsTrue(disp.TexturesOf(kP10GrainSplit)->Ring(5u % ring1, 0) == p10Slot5Before, L"same-ring reused pl_tex in place");
+
+			// Pin SharedTexturesOf BEFORE ring-growth rebuild to verify zero UAF while external Acquire reader holds keepAlive!
+			std::shared_ptr<const VpLaneProducts::GpuProductTextures> pinnedOld = disp.SharedTexturesOf(kP10GrainSplit);
+			Assert::IsTrue(pinnedOld != nullptr);
+
+			// 2. Changed-ring rebuild (laneLead 1 -> 4, changing seq % ring mapping): 1:1 blit preserves texels for seq 5 & 6!
+			const Graph gLead4 = makeGraph(4, d, true);
+			Assert::IsTrue(disp.Configure(gLead4, reg, plan, d, 0, true, &carried56), L"ring-growth Configure with blit carry");
+			const size_t ring4 = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
+			Assert::IsTrue(ring4 > ring1, L"ring grew on laneLead 1 -> 4");
+
+			// Pinned old handle remains valid (queued in graveyard, not destroyed while use_count > 1).
+			Assert::IsTrue(disp.GraveyardBytes() > 0u, L"pinned old texture set stays alive in graveyard");
+			const auto pinnedRead = Download<float>(gpu, pinnedOld->Ring(5u % ring1, 0), 4);
+			Assert::AreEqual(777.0f, pinnedRead[0], 0.0f, L"pinned keepAlive old texture remains readable without UAF");
+			pinnedOld.reset();
+			disp.FlushReleases();
+			Assert::AreEqual(uint64_t(0), disp.GraveyardBytes(), L"FlushReleases reclaims graveyard once unpinned");
+
+			const auto carried5 = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(5u % ring4, 0), 4);
+			const auto carried6 = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(6u % ring4, 0), 4);
+			Assert::AreEqual(777.0f, carried5[0], 0.0f, L"seq 5 texels blitted to 5 % newRing");
+			Assert::AreEqual(333.0f, carried6[0], 0.0f, L"seq 6 texels blitted to 6 % newRing");
+
+			// 3. Negative control (i): dimension-change rebuild MUST NOT carry/blit old-resolution textures even if carriedSlots is non-null!
+			const Dims dResize{ 80, 64 };
+			const Graph gResize = makeGraph(4, dResize, true);
+			Assert::IsTrue(disp.Configure(gResize, reg, plan, dResize, 0, true, &carried56), L"resize Configure");
+			const pl_tex resizedTex = disp.TexturesOf(kP10GrainSplit)->Ring(5u % disp.TexturesOf(kP10GrainSplit)->RingBuffers(), 0);
+			Assert::IsNotNull(resizedTex);
+			Assert::AreEqual(80, resizedTex->params.w, L"negative control: resize allocated 80x64 texture");
+			const auto afterResize = Download<float>(gpu, resizedTex, 4);
+			Assert::AreNotEqual(777.0f, afterResize[0], 0.0f, L"negative control: resize must NOT carry 64x64 texels");
+			disp.Release();
+		}
+
+		// Phase13 Adversarial Red-Team (Rule 4 — Finding [H1]): when a carried ring texture lacks blit capability
+		// (PL_FMT_CAP_BLITTABLE == 0 -> blit_src == false), Configure MUST NOT silently succeed with 0 Fallbacks()
+		// while leaving a carried slot holding uninitialized 0.0f VRAM!
+		BEGIN_TEST_METHOD_ATTRIBUTE(NonBlittableCarriedSlotDoesNotSilentlyLeavePublishedSlotUninitialized)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NonBlittableCarriedSlotDoesNotSilentlyLeavePublishedSlotUninitialized)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			SkeletonGpuDispatcher disp(gpu, true);
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new CopyKernel()));
+
+			const Dims d{ 64, 64 };
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts());
+			auto makeGraph = [&](uint8_t laneLead) {
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP10GrainSplit);
+				GraphSettings gs;
+				gs.dims = d;
+				gs.queueDepth = 8;
+				gs.laneLead = laneLead;
+				return BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+			};
+			TierPlan plan;
+			TierEntry e;
+			e.id = kP10GrainSplit;
+			e.backend = Backend::GpuCompute;
+			e.grant = Grant::Lane;
+			plan.entries.push_back(e);
+
+			const Graph gBackTo64Lead1 = makeGraph(1);
+			Assert::IsTrue(disp.Configure(gBackTo64Lead1, reg, plan, d, 0, true), L"configure 64x64 lead 1");
+			const size_t ringBase = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
+			const Node* p10Base = gBackTo64Lead1.Find(kP10GrainSplit);
+			const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
+			std::vector<uint16_t> codes9(size_t(d.width) * d.height, 812u);
+			SourceFrameView v9 = ViewOf(codes9, int(d.width), int(d.height), 9u);
+			LaneJobContext j9{}; j9.node = p10Base; j9.seq = 9u; j9.ringSlot = uint16_t(9u % ringBase); j9.source = &v9;
+			for (uint32_t i = 0; i < steps; ++i) Assert::IsTrue(disp.Dispatch(j9, i, steps));
+
+			pl_tex nonBlittableSrc = disp.TexturesOf(kP10GrainSplit)->Ring(9u % ringBase, 0);
+			Assert::IsNotNull(nonBlittableSrc);
+			const bool savedBlitSrc = nonBlittableSrc->params.blit_src;
+			const_cast<pl_tex_t*>(nonBlittableSrc)->params.blit_src = false;
+			const std::vector<std::pair<ProductId, uint64_t>> carried9 = { { kP10GrainSplit, 9u } };
+			const Graph gBackTo64Lead4 = makeGraph(4);
+			const bool nonBlitCfgOk = disp.Configure(gBackTo64Lead4, reg, plan, d, 0, true, &carried9);
+			if (nonBlitCfgOk && disp.TexturesOf(kP10GrainSplit))
+			{
+				const size_t ringNew = disp.TexturesOf(kP10GrainSplit)->RingBuffers();
+				const auto slot9After = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(9u % ringNew, 0), 4);
+				const bool copiedViaFallback = (slot9After[0] == 812.0f);
+				const bool visiblyReported = !disp.Fallbacks().empty() || disp.Stats().failures > 0u;
+				Assert::IsTrue(copiedViaFallback || visiblyReported,
+					L"Rule 4 Red-Team [H1]: non-blittable carried slot must either copy via fallback or fail/report visibly — never silently leave published slot uninitialized!");
+			}
+			else
+			{
+				Assert::IsTrue(!disp.Fallbacks().empty() || disp.Stats().failures > 0u,
+					L"declined non-blittable Configure must record visible failure/fallback");
+			}
+			(void)savedBlitSrc;
+			disp.Release();
+		}
 	};
 
 	TEST_CLASS(SkeletonDispatcherCostTests)

@@ -497,5 +497,152 @@ namespace LookAheadAt4095TestsNs
 			}
 			Assert::AreEqual(0, seen.plainCalls);
 		}
+
+		// Phase13 Red-Team (1): mid-stream SetFrameBound / monotonic Discontinuity on a real SourceResolutionMonitor::Monitor
+		// does NOT re-walk an already-walked packed-DV sequence (ComputeOnce analysis.tap12 dupFrames == 0), while negative
+		// control proves un-deduplicated re-visits DO fire ComputeOnce duplicates on the exact same input.
+		TEST_METHOD(MidStreamEpochBumpDoesNotReWalkAlreadyVisitedPackedDvSequence)
+		{
+			ComputeOnceGuard guard;
+			const int dvW = FW, dvH = FH;   // 1024 x 512 >= 2 * TileFor(FH) so LookAheadFrameCoded runs the real tile sampling loop
+			std::vector<uint8_t> dvBytes(static_cast<size_t>(dvW) * dvH * 4, 0);
+			for (size_t px = 0; px < static_cast<size_t>(dvW) * dvH; ++px)
+			{
+				const uint32_t code = static_cast<uint32_t>((px * 17u) & 4095u);
+				const uint32_t word = ((code >> 4) << 10) | (code & 15u);
+				for (unsigned k = 0; k < 4; ++k) dvBytes[px * 4 + k] = static_cast<uint8_t>(word >> (24 - 8 * k));
+			}
+			VpvAnalysisLumaSource source{};
+			source.format = Vpv::AnalysisLuma::kPackedDolbyVision422;
+			source.encoding = VideoFrameEncoding::R210;
+			source.width = dvW;
+			source.height = dvH;
+			source.rgbBitAlignment = 2;
+			source.fullRangeYuv = false;
+			source.data = dvBytes.data();
+			source.dataBytes = dvBytes.size();
+			source.rowBytes = static_cast<size_t>(dvW) * 4;
+
+			auto walkRealMonitor = [&](Monitor& m, uint64_t seq) {
+				VpFrameAnalysis::LookAheadTap12State tapState;
+				m.LookAheadFrame(seq, source.width, source.height,
+					VpFrameAnalysis::MakeLookAheadSampler(seq, source, nullptr, tapState),
+					0, 0, source.width, source.height);
+			};
+
+			// Negative control on the exact same input: two separate monitors walking seq=90 both sample tap12 -> dupFrames == 1.
+			{
+				Monitor mA, mB;
+				walkRealMonitor(mA, 90u);
+				walkRealMonitor(mB, 90u);
+				uint64_t negDup = 0;
+				for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
+					if (r.unit == "analysis.tap12" && r.variant == "private:source-look-ahead samples")
+						negDup = r.dupFrames;
+				Assert::AreEqual<uint64_t>(1u, negDup, L"negative control: un-deduplicated second walk of seq=90 produces a real tap12 duplicate");
+				ComputeOnce::Global().Reset();
+			}
+
+			// Protected path: queue holds [100, 101], SetFrameBound + monotonic Discontinuity bump epoch, then RunAheadWalk
+			// re-presents [100, 101, 102]. 100 and 101 must NOT be re-sampled; 102 is sampled once (frames=3, calls=3, dupFrames=0).
+			Monitor m;
+			walkRealMonitor(m, 100u);
+			walkRealMonitor(m, 101u);
+			m.SetFrameBound(true, 2u);
+			m.Discontinuity("monotonic mid-stream resync");
+			walkRealMonitor(m, 100u);
+			walkRealMonitor(m, 101u);
+			walkRealMonitor(m, 102u);
+
+			uint32_t frames = 0;
+			uint64_t calls = 0;
+			uint64_t dupFrames = 0;
+			for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
+				if (r.unit == "analysis.tap12" && r.variant == "private:source-look-ahead samples")
+					dupFrames = r.dupFrames;
+			Assert::AreEqual(1, PrivateAheadRows(frames, calls), L"single private tap12 row");
+			Assert::AreEqual<uint32_t>(3u, frames, L"frames 100, 101, 102 each walked once");
+			Assert::AreEqual<uint64_t>(3u, calls, L"already-walked 100 & 101 were not re-sampled across epoch bump");
+			Assert::AreEqual<uint64_t>(0u, dupFrames, L"0 ComputeOnce tap12 duplicates across monotonic epoch bump");
+		}
+
+		// Phase13 Red-Team (2 — Adversarial Stream Restart): after walking seq=1..100 in Era 1, a true stream/timeline
+		// restart (Discontinuity + sequence restarting at 1, 2, 3...) MUST NOT silently starve/drop LookAheadFrame(1..100)
+		// AND MUST NOT leave stale aheadLastSequence=100 falsely asserting aheadLive=true in EngageTrigger!
+		TEST_METHOD(SequenceRestartAfterDiscontinuityDoesNotStarveLookAheadOrSuppressReactiveCuts)
+		{
+			// Part A: Look-ahead cut detection after Discontinuity + sequence restart from 100 -> 1..N (< 100).
+			{
+				Monitor m;
+				m.SetLatchFixes(false);
+				const std::vector<double> era1Frame = Upscaled(701, 0.40);
+				const Monitor::LumaSampler readEra1 = [&era1Frame](int x, int y) {
+					return Code10(era1Frame[static_cast<size_t>(y) * FW + x]);
+				};
+				for (uint64_t s = 1; s <= 100; ++s)
+					m.LookAheadFrame(s, FW, FH, readEra1, 0, 0, FW, FH);
+
+				// True stream restart: Discontinuity + new stream sequence numbers starting back at 1!
+				m.Discontinuity("stream restart to seq 1");
+				uint64_t seq = 0;
+				const double t = UntilWaiting(m, nullptr, seq);
+				Assert::IsTrue(t > 0.0 && seq + 2 < 100u, L"Era 2 reached waiting well below Era 1's seq=100");
+
+				const std::vector<double> preCut = Upscaled(999, 0.35);
+				const std::vector<double> atCut = Upscaled(1000, 0.75);
+				m.LookAheadFrame(seq + 1, FW, FH, [&preCut](int x, int y) { return Code10(preCut[static_cast<size_t>(y) * FW + x]); }, 0, 0, FW, FH);
+				m.LookAheadFrame(seq + 2, FW, FH, [&atCut](int x, int y) { return Code10(atCut[static_cast<size_t>(y) * FW + x]); }, 0, 0, FW, FH);
+
+				Assert::AreEqual<unsigned long long>(seq + 2, m.Ahead().eventSequence,
+					L"Red-Team [BLOCKER B1]: restarted stream seq < 100 after Discontinuity must NOT be silently dropped by stale aheadLastSequence=100!");
+			}
+
+			// Part B: Stale Era-1 aheadLastSequence=100 must NOT suppress reactive cut engagement in Era 2 when look-ahead is idle!
+			{
+				Monitor m, staleAheadControl;
+				m.SetLatchFixes(true);
+				staleAheadControl.SetLatchFixes(true);
+				const std::vector<double> era1Frame = Upscaled(801, 0.40);
+				for (uint64_t s = 1; s <= 100; ++s)
+					m.LookAheadFrame(s, FW, FH, [&era1Frame](int x, int y) { return Code10(era1Frame[static_cast<size_t>(y) * FW + x]); }, 0, 0, FW, FH);
+
+				m.Discontinuity("stream restart without look-ahead");
+				// Negative control on the exact same Era-2 inputs: simulate un-cleared aheadLastSequence=100.
+				staleAheadControl.SetAheadForTest(Monitor::AheadState{}, 100u);
+
+				SourceResolutionMonitor::Snapshot sWait{};
+				sWait.reading = true;
+				sWait.nativeWidth = FW;
+				sWait.nativeHeight = FH;
+				sWait.declaredRatio = 0.5;
+				sWait.confidence = 0.95;
+				sWait.frames = 10;
+				sWait.moments = 1;
+				sWait.momentSpan = 0.10;
+				m.InjectResultForTest(sWait, 10u);
+				staleAheadControl.InjectResultForTest(sWait, 10u);
+
+				std::string whyWait, whyCtrlWait;
+				Assert::AreEqual(1.0, m.AutoFactor(FH, 0.8, whyWait, 1.0, 10u), 1e-9, L"arms pending wait at seq=10");
+				Assert::AreEqual(1.0, staleAheadControl.AutoFactor(FH, 0.8, whyCtrlWait, 1.0, 10u), 1e-9);
+				Assert::IsTrue(whyWait.find("waiting for a cut") != std::string::npos, L"entered waiting state");
+
+				SourceResolutionMonitor::Snapshot sCut = sWait;
+				sCut.frames = 11;
+				sCut.moments = 2;
+				sCut.momentSpan = 0.10;   // <= 1.5 * intervalSeconds so reactive cut moment is usable
+				m.InjectResultForTest(sCut, 11u);
+				staleAheadControl.InjectResultForTest(sCut, 11u);
+
+				std::string why, whyStale;
+				const double fFixed = m.AutoFactor(FH, 0.8, why, 1.1, 11u);
+				const double fStaleCtrl = staleAheadControl.AutoFactor(FH, 0.8, whyStale, 1.1, 11u);
+				Assert::AreEqual(1.0, fStaleCtrl, 1e-9,
+					L"negative control: stale aheadLastSequence=100 > renderSequence(11) suppresses reactive cut engage on the exact same inputs");
+				Assert::AreEqual(0.5, fFixed, 1e-9,
+					L"Red-Team [BLOCKER B1]: Discontinuity cleared aheadLastSequence so Era 2 engages reactively at the cut!");
+				Assert::AreEqual(std::string("engaged at a cut"), why);
+			}
+		}
 	};
 }
