@@ -22,15 +22,43 @@
 //    reads pl_cache_objects / pl_cache_signature), so eviction and removal are exact and deterministic.
 //  - ShaderCompileCounterWarpTests (GpuWarp): real libplacebo compiles on a D3D11 device sharing the
 //    cache, including a worker compile on a PRIVATE device on another thread.
+//
+// L2 Stage A (spec D:\codex\vp-handover\p3-audit\l2-warm-spec.md, "Stage A" and "Red" item 1-2): the counter
+// names the pass that compiled. ASSUMED blue signatures (red proposal; the integrator reconciles names):
+//
+//   ShaderCompileCounter (VP-V/core/ShaderCompileCounter.h)
+//     struct StageGrowth { std::string stage; bool renderPass = false; int objects = 0; int events = 0; };
+//         renderPass: stage = the pass's pl_shader_info description; else a Mark() stage or kUnmarkedStage
+//         objects: cache objects charged to it in the frame; events: reads (passes / marks) that saw growth
+//     static constexpr const char* kUnmarkedStage = "unmarked";   // window growth after the last read (FrameEnd)
+//     FrameResult::stages (std::vector<StageGrowth>), in the order of each stage's first growth
+//     bool WindowOpen() const;                                     // between FrameBegin and FrameEnd
+//     void NotePass(pl_cache cache, const struct pl_render_info* info);   // the chained info_callback; open window only
+//     void Mark(pl_cache cache, const char* stage);               // VP-V pl_dispatch work outside pl_render_image
+//     static std::string FormatCompileLine(int added, unsigned long long sourceSeq, const std::vector<StageGrowth>& stages);
+//         "Shader compile while playing: +N objects at source seq S (stage: render_image pass '<d>' x k; <mark> +m; ...)"
+//   VpShaderCompile::Stats: uint64_t renderCompilesAfterFirstFrame, ambiguousCompilesAfterFirstFrame
+//     (growth judged after the counter's first closed frame window, gaps included); FormatStats / ParseStats
+//     keys render_compiles_after_first_frame= and ambiguous_compiles_after_first_frame=
+//   PassTimerHook::Hook (VP-V/core/vprenderer/PassTimerHook.h)
+//     void AttachCompileCounter(ShaderCompileCounter* counter, pl_cache cache);
+//     Install(params) chains on a sampled frame OR while the attached counter's window is open; Callback times
+//     only sampled frames, calls counter->NotePass(cache, info) while the window is open, then the chained
+//     callback with the same (priv, info).
+//  - ShaderCompileAttributionCpuTests: synthetic pl_cache objects and synthetic pl_render_info passes.
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/ShaderCompileCounter.h>
+#include <VP-V/core/vprenderer/PassTimerHook.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <libplacebo/cache.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
+#include <libplacebo/renderer.h>
+#include <libplacebo/shaders.h>
 #include <libplacebo/shaders/custom.h>
 
 #include <cstdint>
@@ -552,6 +580,515 @@ namespace VideoProcessorTest
 			Assert::IsTrue(pl_cache_objects(owner.cache) > afterWorker, L"precondition: a new shader was translated");
 			Assert::IsTrue(counter.Snapshot().renderCompiles > first.renderCompiles, L"without a warm-up the compile is counted");
 			Assert::AreEqual(5ull, static_cast<unsigned long long>(counter.Snapshot().lastGrowthSeq));
+		}
+	};
+}
+
+// L2 Stage A: attribution of render-thread compiles to the pass (inside pl_render_image) or the marked VP-V stage
+// (outside it) that grew the shared cache, and the counter's "after the first frame" figures for the Phase13 acceptance.
+namespace VideoProcessorTest
+{
+	namespace ShaderCompileAttributionTestDetail
+	{
+		// One synthetic pl_render_image pass, as libplacebo hands it to the info_callback (self-referencing: no copies).
+		struct FakePass
+		{
+			const char* steps[1];
+			struct pl_shader_info_t shader;
+			struct pl_dispatch_info dispatch;
+			struct pl_render_info render;
+
+			explicit FakePass(const char* description) : steps{ description }, shader{}, dispatch{}, render{}
+			{
+				shader.steps = steps;
+				shader.num_steps = 1;
+				shader.description = description;
+				dispatch.shader = &shader;
+				dispatch.last = 250000;   // ns: a completed measurement, so a timed frame has something to add
+				render.pass = &dispatch;
+				render.stage = PL_RENDER_STAGE_FRAME;
+			}
+			FakePass(const FakePass&) = delete;
+			FakePass& operator=(const FakePass&) = delete;
+		};
+
+		// The callback the host had installed before VP-V's hook chained in front of it.
+		struct Recorder
+		{
+			int calls = 0;
+			void* priv = nullptr;
+			const struct pl_render_info* info = nullptr;
+			static void Record(void* priv, const struct pl_render_info* info)
+			{
+				Recorder* self = static_cast<Recorder*>(priv);
+				++self->calls;
+				self->priv = priv;
+				self->info = info;
+			}
+		};
+
+		// ComputeOnce times every refresh while it is on; these tests need the default sampling (1 in N).
+		struct ComputeOnceOff
+		{
+			bool was = ComputeOnce::Enabled();
+			ComputeOnceOff() { ComputeOnce::SetEnabled(false); }
+			~ComputeOnceOff() { ComputeOnce::SetEnabled(was); }
+		};
+
+		inline const ShaderCompileCounter::StageGrowth* Find(const std::vector<ShaderCompileCounter::StageGrowth>& stages,
+			const std::string& stage)
+		{
+			for (const ShaderCompileCounter::StageGrowth& s : stages)
+				if (s.stage == stage)
+					return &s;
+			return nullptr;
+		}
+
+		inline int Sum(const std::vector<ShaderCompileCounter::StageGrowth>& stages)
+		{
+			int total = 0;
+			for (const ShaderCompileCounter::StageGrowth& s : stages)
+				total += s.objects;
+			return total;
+		}
+
+		inline std::wstring Describe(const std::vector<ShaderCompileCounter::StageGrowth>& stages)
+		{
+			std::string text;
+			for (const ShaderCompileCounter::StageGrowth& s : stages)
+				text += s.stage + (s.renderPass ? "(pass)" : "(mark)") + " +" + std::to_string(s.objects) + " x" + std::to_string(s.events) + "; ";
+			return std::wstring(text.begin(), text.end());
+		}
+	}
+
+	TEST_CLASS(ShaderCompileAttributionCpuTests)
+	{
+	public:
+		// Spec Stage A.1: the hook installs on EVERY frame while the counter's window is open (not only on timed frames),
+		// and the callback it replaced still runs with its own priv and the same info, once per pass.
+		TEST_METHOD(PassTimerHookChainsTheExistingCallbackOnEveryWindowFrame)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			ComputeOnceOff computeOnceOff;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			PassTimerHook::Hook hook;
+			hook.AttachCompileCounter(&counter, owner.cache);
+			Assert::IsTrue(hook.BeginFrame(), L"precondition: the first refresh is timed (1 in N)");
+			Assert::IsFalse(hook.BeginFrame(), L"precondition: the second refresh is NOT timed");
+
+			counter.FrameBegin(owner.cache);
+			Assert::IsTrue(counter.WindowOpen(), L"precondition: the frame window is open");
+			Recorder recorder;
+			pl_render_params params{};
+			params.info_callback = &Recorder::Record;
+			params.info_priv = &recorder;
+			hook.Install(params);
+			Assert::IsTrue(params.info_callback == &PassTimerHook::Hook::Callback, L"an untimed frame with an open window chains the hook");
+			Assert::IsTrue(params.info_priv == &hook);
+
+			FakePass pass("VP-V test pass");
+			Insert(owner.cache, 0xA001, 32);
+			params.info_callback(params.info_priv, &pass.render);
+			Assert::AreEqual(1, recorder.calls, L"the replaced callback ran exactly once for the pass");
+			Assert::IsTrue(recorder.priv == &recorder, L"the replaced callback got its own priv back");
+			Assert::IsTrue(recorder.info == &pass.render, L"the replaced callback got the same pl_render_info");
+			Assert::IsTrue(hook.acc.Empty(), L"an untimed frame adds no pass timing (the sampling is unchanged)");
+
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 2);
+			Assert::AreEqual(1, result.added, L"precondition: one object was added inside the window");
+			const ShaderCompileCounter::StageGrowth* owned = Find(result.stages, "VP-V test pass");
+			Assert::IsTrue(owned != nullptr, (L"the growth is charged to the pass: " + Describe(result.stages)).c_str());
+			Assert::IsTrue(owned->renderPass);
+			Assert::AreEqual(1, owned->objects);
+
+			// Negative control on the same hook: untimed refresh, window closed -> nothing is installed (no per-pass read).
+			Assert::IsFalse(hook.BeginFrame(), L"precondition: the third refresh is not timed either");
+			Assert::IsFalse(counter.WindowOpen(), L"precondition: the window is closed");
+			Recorder untouched;
+			pl_render_params closed{};
+			closed.info_callback = &Recorder::Record;
+			closed.info_priv = &untouched;
+			hook.Install(closed);
+			Assert::IsTrue(closed.info_callback == &Recorder::Record, L"no window, no timing: the params are left as they were");
+			Assert::IsTrue(closed.info_priv == &untouched);
+		}
+
+		// The chain on a TIMED refresh with an open window: timing, attribution and the replaced callback all run.
+		TEST_METHOD(TimedFrameStillTimesChargesAndChains)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			ComputeOnceOff computeOnceOff;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			PassTimerHook::Hook hook;
+			hook.AttachCompileCounter(&counter, owner.cache);
+			Assert::IsTrue(hook.BeginFrame(), L"precondition: a timed refresh");
+			counter.FrameBegin(owner.cache);
+			Recorder recorder;
+			pl_render_params params{};
+			params.info_callback = &Recorder::Record;
+			params.info_priv = &recorder;
+			hook.Install(params);
+			FakePass pass("VP-V timed pass");
+			Insert(owner.cache, 0xA101, 32);
+			params.info_callback(params.info_priv, &pass.render);
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 3);
+			Assert::IsFalse(hook.acc.Empty(), L"a timed frame still records the pass time");
+			Assert::AreEqual(1, recorder.calls, L"the replaced callback ran once");
+			Assert::IsTrue(recorder.priv == &recorder && recorder.info == &pass.render, L"same priv, same info");
+			Assert::IsTrue(Find(result.stages, "VP-V timed pass") != nullptr, (L"charged to the pass: " + Describe(result.stages)).c_str());
+		}
+
+		// Spec Red 1: growth between two passes belongs to the second; no growth, no owner.
+		TEST_METHOD(GrowthBetweenPassesIsChargedToTheLaterPass)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			FakePass first("pass A: color decoding");
+			FakePass second("pass B: frame mix");
+			FakePass third("pass C: output");
+			counter.FrameBegin(owner.cache);
+			counter.NotePass(owner.cache, &first.render);
+			Insert(owner.cache, 0xA201, 32);
+			counter.NotePass(owner.cache, &second.render);
+			counter.NotePass(owner.cache, &third.render);
+			const ShaderCompileCounter::FrameResult grown = counter.FrameEnd(owner.cache, 10);
+			Assert::IsTrue(grown.grew, L"precondition: the frame grew");
+			Assert::AreEqual(static_cast<size_t>(1), grown.stages.size(), (L"exactly one owner: " + Describe(grown.stages)).c_str());
+			Assert::AreEqual(std::string("pass B: frame mix"), grown.stages[0].stage, L"the pass after the growth owns it");
+			Assert::IsTrue(grown.stages[0].renderPass);
+			Assert::AreEqual(1, grown.stages[0].objects);
+			Assert::AreEqual(1, grown.stages[0].events);
+
+			// Negative control, same counter and passes: no growth -> no owner at all.
+			counter.FrameBegin(owner.cache);
+			counter.NotePass(owner.cache, &first.render);
+			counter.NotePass(owner.cache, &second.render);
+			counter.NotePass(owner.cache, &third.render);
+			const ShaderCompileCounter::FrameResult quiet = counter.FrameEnd(owner.cache, 11);
+			Assert::IsFalse(quiet.grew);
+			Assert::IsTrue(quiet.stages.empty(), (L"a quiet frame names no owner: " + Describe(quiet.stages)).c_str());
+		}
+
+		// Spec Red 1: eviction (a negative delta) is never growth; the next growth is measured from after the eviction.
+		TEST_METHOD(EvictionBetweenPassesIsNeverGrowth)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			Insert(owner.cache, 0xA301, 32);
+			Insert(owner.cache, 0xA302, 32);
+			ShaderCompileCounter counter;
+			FakePass evicting("pass E: after a removal");
+			FakePass growing("pass G: after an insert");
+			counter.FrameBegin(owner.cache);
+			Remove(owner.cache, 0xA301);
+			counter.NotePass(owner.cache, &evicting.render);
+			Assert::AreEqual(1, pl_cache_objects(owner.cache), L"precondition: an object was removed");
+			Insert(owner.cache, 0xA303, 32);
+			counter.NotePass(owner.cache, &growing.render);
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 20);
+			Assert::IsTrue(Find(result.stages, "pass E: after a removal") == nullptr,
+				(L"a removal is never charged as growth: " + Describe(result.stages)).c_str());
+			const ShaderCompileCounter::StageGrowth* g = Find(result.stages, "pass G: after an insert");
+			Assert::IsTrue(g != nullptr, (L"the insert after the removal is still growth: " + Describe(result.stages)).c_str());
+			Assert::AreEqual(1, g->objects, L"measured from the read after the removal, not from the frame's high-water mark");
+		}
+
+		// The counter's own rule: an insert that evicts (same count, new signature) is growth; so it is for the pass.
+		TEST_METHOD(InsertThatEvictsUnderATinyCacheIsGrowthForThePass)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			const size_t objectSize = 64;
+			CacheOwner owner(objectSize);   // room for exactly one object
+			Insert(owner.cache, 0xA401, objectSize);
+			ShaderCompileCounter counter;
+			FakePass pass("pass T: tiny cache");
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA402, objectSize);
+			counter.NotePass(owner.cache, &pass.render);
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 30);
+			Assert::AreEqual(1, pl_cache_objects(owner.cache), L"precondition: the insert evicted the older object");
+			const ShaderCompileCounter::StageGrowth* owned = Find(result.stages, "pass T: tiny cache");
+			Assert::IsTrue(owned != nullptr, (L"eviction must not hide the pass's compile: " + Describe(result.stages)).c_str());
+			Assert::AreEqual(1, owned->objects);
+		}
+
+		// Spec Stage A.2 / Red 1: marks outside pl_render_image split their growth; a mark with no growth names nothing.
+		TEST_METHOD(MarksSplitTheGrowthOutsideTheRender)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			FakePass pass("pass R: render");
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA501, 32);
+			counter.Mark(owner.cache, "entrance");
+			Insert(owner.cache, 0xA502, 32);
+			Insert(owner.cache, 0xA503, 32);
+			counter.Mark(owner.cache, "analysis_lane");
+			counter.Mark(owner.cache, "pre_render");
+			Insert(owner.cache, 0xA504, 32);
+			counter.NotePass(owner.cache, &pass.render);
+			Insert(owner.cache, 0xA505, 32);
+			counter.Mark(owner.cache, "post_render");
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 40);
+			const std::wstring seen = Describe(result.stages);
+			Assert::AreEqual(5, result.added, L"precondition: five objects inside the window");
+			Assert::AreEqual(static_cast<size_t>(4), result.stages.size(), (L"four owners: " + seen).c_str());
+			Assert::AreEqual(std::string("entrance"), result.stages[0].stage, (L"first growth first: " + seen).c_str());
+			Assert::AreEqual(1, result.stages[0].objects);
+			Assert::IsFalse(result.stages[0].renderPass);
+			Assert::AreEqual(std::string("analysis_lane"), result.stages[1].stage, seen.c_str());
+			Assert::AreEqual(2, result.stages[1].objects);
+			Assert::AreEqual(std::string("pass R: render"), result.stages[2].stage, seen.c_str());
+			Assert::IsTrue(result.stages[2].renderPass);
+			Assert::AreEqual(1, result.stages[2].objects);
+			Assert::AreEqual(std::string("post_render"), result.stages[3].stage, seen.c_str());
+			Assert::AreEqual(1, result.stages[3].objects);
+			Assert::IsTrue(Find(result.stages, "pre_render") == nullptr, (L"a mark with no growth names nothing: " + seen).c_str());
+			Assert::AreEqual(result.added, Sum(result.stages), (L"insert-only frame: every object has exactly one owner: " + seen).c_str());
+		}
+
+		// Nothing is hidden: growth after the last pass or mark of the window is reported as unmarked, not dropped.
+		TEST_METHOD(GrowthAfterTheLastReadIsUnmarkedNotLost)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			FakePass pass("pass U: last pass");
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA601, 32);
+			counter.NotePass(owner.cache, &pass.render);
+			Insert(owner.cache, 0xA602, 32);
+			Insert(owner.cache, 0xA603, 32);
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 50);
+			const ShaderCompileCounter::StageGrowth* rest = Find(result.stages, ShaderCompileCounter::kUnmarkedStage);
+			Assert::IsTrue(rest != nullptr, (L"growth after the last read is reported: " + Describe(result.stages)).c_str());
+			Assert::AreEqual(2, rest->objects);
+			Assert::IsFalse(rest->renderPass);
+			Assert::AreEqual(result.added, Sum(result.stages), L"every object of the window is owned");
+
+			// Negative control: the last read closes the growth -> no unmarked entry.
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA604, 32);
+			counter.NotePass(owner.cache, &pass.render);
+			const ShaderCompileCounter::FrameResult closed = counter.FrameEnd(owner.cache, 51);
+			Assert::IsTrue(Find(closed.stages, ShaderCompileCounter::kUnmarkedStage) == nullptr,
+				(L"no residual, no unmarked owner: " + Describe(closed.stages)).c_str());
+		}
+
+		// A pass reported while no window is open charges nothing and does not take growth from a later window.
+		TEST_METHOD(PassOutsideTheWindowChargesNothing)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			FakePass outside("pass O: outside");
+			FakePass inside("pass I: inside");
+			Insert(owner.cache, 0xA701, 32);
+			counter.NotePass(owner.cache, &outside.render);   // before the first window
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA702, 32);
+			counter.NotePass(owner.cache, &inside.render);
+			const ShaderCompileCounter::FrameResult first = counter.FrameEnd(owner.cache, 60);
+			Assert::IsTrue(Find(first.stages, "pass O: outside") == nullptr, (L"no window, no owner: " + Describe(first.stages)).c_str());
+			const ShaderCompileCounter::StageGrowth* in = Find(first.stages, "pass I: inside");
+			Assert::IsTrue(in != nullptr, (L"the window's own growth is charged: " + Describe(first.stages)).c_str());
+			Assert::AreEqual(1, in->objects, L"the growth before the window is not charged to the pass inside it");
+
+			// After the window closed: a pass between windows names nothing; the gap is still counted (render, no worker).
+			const uint64_t before = counter.Snapshot().renderCompiles;
+			Insert(owner.cache, 0xA703, 32);
+			counter.NotePass(owner.cache, &outside.render);
+			counter.FrameBegin(owner.cache);
+			const ShaderCompileCounter::FrameResult next = counter.FrameEnd(owner.cache, 61);
+			Assert::IsTrue(Find(next.stages, "pass O: outside") == nullptr, (L"between windows, no owner: " + Describe(next.stages)).c_str());
+			Assert::IsTrue(counter.Snapshot().renderCompiles > before, L"the gap growth is still a render compile (nothing hidden)");
+		}
+
+		// The same description compiling twice in one frame is tallied (x k), in the order of first growth.
+		TEST_METHOD(SamePassDescriptionIsTalliedInOrderOfFirstGrowth)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			FakePass mixFirst("frame mix");
+			FakePass output("output");
+			FakePass mixAgain("frame mix");   // a second pass object with the same description (another variant)
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA801, 32);
+			counter.NotePass(owner.cache, &mixFirst.render);
+			Insert(owner.cache, 0xA802, 32);
+			counter.NotePass(owner.cache, &output.render);
+			Insert(owner.cache, 0xA803, 32);
+			Insert(owner.cache, 0xA804, 32);
+			counter.NotePass(owner.cache, &mixAgain.render);
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 70);
+			const std::wstring seen = Describe(result.stages);
+			Assert::AreEqual(static_cast<size_t>(2), result.stages.size(), (L"one entry per description: " + seen).c_str());
+			Assert::AreEqual(std::string("frame mix"), result.stages[0].stage, seen.c_str());
+			Assert::AreEqual(3, result.stages[0].objects, seen.c_str());
+			Assert::AreEqual(2, result.stages[0].events, L"two passes of that description grew the cache");
+			Assert::AreEqual(std::string("output"), result.stages[1].stage, seen.c_str());
+			Assert::AreEqual(1, result.stages[1].events);
+		}
+
+		// Spec Red 2: the AfterRender line format, names included (pure function).
+		TEST_METHOD(CompileLineNamesEveryOwner)
+		{
+			std::vector<ShaderCompileCounter::StageGrowth> stages(3);
+			stages[0].stage = "color decoding, frame mix x2";
+			stages[0].renderPass = true;
+			stages[0].objects = 3;
+			stages[0].events = 2;
+			stages[1].stage = "entrance";
+			stages[1].objects = 1;
+			stages[1].events = 1;
+			stages[2].stage = ShaderCompileCounter::kUnmarkedStage;
+			stages[2].objects = 1;
+			stages[2].events = 1;
+			const std::string line = ShaderCompileCounter::FormatCompileLine(5, 463, stages);
+			Assert::AreEqual(std::string("Shader compile while playing: +5 objects at source seq 463 "
+				"(stage: render_image pass 'color decoding, frame mix x2' x 2; entrance +1; unmarked +1)"), line);
+			Assert::IsTrue(line.find("unknown") == std::string::npos, L"named owners replace the old (stage: unknown)");
+
+			// Negative control: a different owner list gives a different line (the names are not decorative).
+			stages[1].stage = "analysis_lane";
+			const std::string other = ShaderCompileCounter::FormatCompileLine(5, 463, stages);
+			Assert::IsTrue(other != line);
+			Assert::IsTrue(other.find("analysis_lane +1") != std::string::npos);
+			Assert::IsTrue(other.find("entrance") == std::string::npos);
+		}
+
+		// The line from a real frame result: what AfterRender logs is built from the counter's own attribution.
+		TEST_METHOD(CompileLineFromACountedFrame)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			using namespace ShaderCompileAttributionTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			FakePass pass("dv trims");
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xA901, 32);
+			Insert(owner.cache, 0xA902, 32);
+			counter.Mark(owner.cache, "entrance");
+			Insert(owner.cache, 0xA903, 32);
+			counter.NotePass(owner.cache, &pass.render);
+			const ShaderCompileCounter::FrameResult result = counter.FrameEnd(owner.cache, 547);
+			const std::string line = ShaderCompileCounter::FormatCompileLine(result.added, 547, result.stages);
+			const std::wstring wide(line.begin(), line.end());
+			Assert::IsTrue(line.find("+3 objects at source seq 547") != std::string::npos, wide.c_str());
+			Assert::IsTrue(line.find("entrance +2") != std::string::npos, wide.c_str());
+			Assert::IsTrue(line.find("render_image pass 'dv trims' x 1") != std::string::npos, wide.c_str());
+			Assert::IsTrue(line.find(ShaderCompileCounter::kUnmarkedStage) == std::string::npos, (L"nothing unmarked: " + wide).c_str());
+		}
+
+		// Phase13 acceptance support: render compiles after the counter's first frame window (first frame excluded).
+		TEST_METHOD(FirstFrameIsExcludedFromCompilesAfterFirstFrame)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xAA01, 32);   // the first frame's cold compile (Bill's main pipeline)
+			counter.FrameEnd(owner.cache, 1);
+			ShaderCompileCounter::Stats stats = counter.Snapshot();
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(stats.renderCompiles), L"precondition: the first frame compiled");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.renderCompilesAfterFirstFrame), L"the first frame is excluded");
+
+			counter.FrameBegin(owner.cache);
+			counter.FrameEnd(owner.cache, 2);
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame),
+				L"negative control: a quiet second frame adds nothing");
+
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xAA02, 32);   // a later frame's compile (the frame-2 VP-V variant)
+			counter.FrameEnd(owner.cache, 463);
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame),
+				L"a compile in a later frame window is counted");
+
+			Insert(owner.cache, 0xAA03, 32);   // render-thread work between windows (no worker): also after the first frame
+			counter.FrameBegin(owner.cache);
+			counter.FrameEnd(owner.cache, 547);
+			stats = counter.Snapshot();
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(stats.renderCompilesAfterFirstFrame), L"gap growth counts too");
+			Assert::AreEqual(3ull, static_cast<unsigned long long>(stats.renderCompiles), L"the total still includes the first frame");
+		}
+
+		// The false pass the figure must not allow: a warm first frame (cache hit) followed by a frame-2 compile.
+		TEST_METHOD(WarmFirstFrameThenLaterCompileIsCountedAfterFirstFrame)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner owner;
+			Insert(owner.cache, 0xAB01, 32);   // persistent cache already holds the first frame's shaders
+			ShaderCompileCounter counter;
+			counter.FrameBegin(owner.cache);
+			counter.FrameEnd(owner.cache, 1);
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0xAB02, 32);
+			counter.FrameEnd(owner.cache, 2);
+			const ShaderCompileCounter::Stats stats = counter.Snapshot();
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(stats.renderCompiles), L"precondition: one compile, in frame 2");
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(stats.renderCompilesAfterFirstFrame),
+				L"'after the first frame' is the first WINDOW, not the first growth");
+		}
+
+		TEST_METHOD(AmbiguousAndAdoptedGrowthAfterFirstFrameAreKeptApart)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner shared;
+			CacheOwner privateCache;
+			Insert(privateCache.cache, 0xAC01, 48);
+			const std::vector<uint8_t> blob = Save(privateCache.cache);
+			ShaderCompileCounter counter;
+			counter.FrameBegin(shared.cache);
+			counter.FrameEnd(shared.cache, 1);
+
+			counter.AdoptWorkerCache(shared.cache, blob.data(), blob.size());
+			counter.FrameBegin(shared.cache);
+			counter.FrameEnd(shared.cache, 2);
+			ShaderCompileCounter::Stats stats = counter.Snapshot();
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(stats.workerCompiles), L"precondition: the blob was adopted");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.renderCompilesAfterFirstFrame), L"adoption is never render");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.ambiguousCompilesAfterFirstFrame), L"nor ambiguous");
+
+			counter.FrameBegin(shared.cache);
+			counter.WorkerJobBegin(shared.cache);
+			Insert(shared.cache, 0xAC02, 48);
+			counter.WorkerJobEnd(shared.cache);
+			counter.FrameEnd(shared.cache, 3);
+			stats = counter.Snapshot();
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(stats.ambiguousCompilesAfterFirstFrame),
+				L"a shared-cache worker overlap after the first frame is ambiguous, and reported");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.renderCompilesAfterFirstFrame));
+		}
+
+		TEST_METHOD(StatsTextCarriesCompilesAfterFirstFrame)
+		{
+			VpShaderCompile::Stats s;
+			s.renderCompiles = 17;
+			s.renderCompilesAfterFirstFrame = 15;
+			s.ambiguousCompilesAfterFirstFrame = 2;
+			const std::string text = VpShaderCompile::FormatStats(s);
+			const std::wstring wide(text.begin(), text.end());
+			Assert::IsTrue(text.find("render_compiles_after_first_frame=15\n") != std::string::npos, wide.c_str());
+			Assert::IsTrue(text.find("ambiguous_compiles_after_first_frame=2\n") != std::string::npos, wide.c_str());
+			VpShaderCompile::Stats parsed;
+			Assert::IsTrue(VpShaderCompile::ParseStats(text, parsed));
+			Assert::AreEqual(15ull, static_cast<unsigned long long>(parsed.renderCompilesAfterFirstFrame));
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(parsed.ambiguousCompilesAfterFirstFrame));
+			Assert::AreEqual(17ull, static_cast<unsigned long long>(parsed.renderCompiles), L"the existing keys are unchanged");
 		}
 	};
 }

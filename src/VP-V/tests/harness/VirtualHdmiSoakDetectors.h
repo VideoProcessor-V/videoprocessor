@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace SoakCommon
 {
@@ -235,5 +236,134 @@ namespace SoakCommon
 		if (!renderer || !renderer->GetRenderLoad(load))
 			return -1;
 		return static_cast<long long>(load.latestGpuSubmissionSerial);
+	}
+
+	// -------------------------------------------------------------------------
+	// L2 (l2-warm-spec.md, GPU acceptance): no render-thread shader compile on any frame after the renderer's first
+	// frame window, the post-reset frames included. The renderer's counter does the per-frame split itself
+	// (Stats::renderCompilesAfterFirstFrame / ambiguousCompilesAfterFirstFrame), so the harness never races the render
+	// thread to find "frame 1". The judged span ends at the leg's first contract change (a live settings apply, a
+	// window or format switch, the VP-V -> Original flip) or at the leg's end: a changed contract may legitimately
+	// rebuild Bill's own shaders, which no VP-V warm-up can cover.
+	// -------------------------------------------------------------------------
+	struct FirstFrameCompileSample
+	{
+		bool valid = false;      // the renderer answered the stats command
+		bool exported = false;   // ... and the answer carries both after-first-frame keys (an older renderer does not)
+		long long renderAfter = 0;
+		long long ambiguousAfter = 0;
+		long long render = 0;    // the totals (first frame included), for the message
+		long long ambiguous = 0;
+	};
+
+	using ModuleCommandFn = bool (*)(IVideoRenderer*, const char*, const char*, CString&);
+
+	// True when `text` has a line starting with `key` (key includes the '=').
+	inline bool StatsTextHasKey(const std::string& text, const std::string& key)
+	{
+		return text.compare(0, key.size(), key) == 0 || text.find("\n" + key) != std::string::npos;
+	}
+
+	inline FirstFrameCompileSample ParseFirstFrameCompiles(const std::string& text)
+	{
+		FirstFrameCompileSample sample;
+		VpShaderCompile::Stats stats;
+		if (!VpShaderCompile::ParseStats(text, stats))
+			return sample;
+		sample.valid = true;
+		sample.exported = StatsTextHasKey(text, "render_compiles_after_first_frame=") &&
+			StatsTextHasKey(text, "ambiguous_compiles_after_first_frame=");
+		sample.renderAfter = static_cast<long long>(stats.renderCompilesAfterFirstFrame);
+		sample.ambiguousAfter = static_cast<long long>(stats.ambiguousCompilesAfterFirstFrame);
+		sample.render = static_cast<long long>(stats.renderCompiles);
+		sample.ambiguous = static_cast<long long>(stats.ambiguousCompiles);
+		return sample;
+	}
+
+	inline FirstFrameCompileSample ReadFirstFrameCompiles(ModuleCommandFn invoke, IVideoRenderer* extension)
+	{
+		CString reply;
+		if (!extension || !invoke(extension, "shader_compile", "stats", reply))
+			return FirstFrameCompileSample{};
+		return ParseFirstFrameCompiles(std::string(CStringA(reply).GetString()));
+	}
+
+	// The end of the judged span. The first call wins: the first contract change ends the span.
+	struct FirstFrameCompileCut
+	{
+		bool taken = false;
+		FirstFrameCompileSample sample;
+		long long submissions = -1;   // the renderer's latest GPU submission serial at the cut (RenderAttempts)
+		std::string where;
+
+		void Record(const FirstFrameCompileSample& at, long long submitted, const std::string& what)
+		{
+			if (taken)
+				return;
+			taken = true;
+			sample = at;
+			submissions = submitted;
+			where = what;
+		}
+
+		void Take(IVideoRenderer* renderer, IVideoRenderer* extension, const std::string& what)
+		{
+			if (taken)
+				return;
+			Record(ReadFirstFrameCompiles(&VpvCalls::InvokeModuleCommand, extension), RenderAttempts(renderer), what);
+		}
+	};
+
+	// The verdict (pure). Fails closed when the span was never cut, the counter is unreadable or does not export the
+	// split, or the span ended before the renderer's second submission (nothing after the first frame was judged).
+	// Ambiguous growth is a failure too (spec 5d: legs keep expectWorkerWarmups=false).
+	inline bool JudgeCompilesAfterFirstFrame(const FirstFrameCompileCut& cut, std::string& message)
+	{
+		if (!cut.taken)
+		{
+			message = "compiles after the first frame were never measured (fail closed)";
+			return false;
+		}
+		if (!cut.sample.valid)
+		{
+			message = "shader-compile counter unreadable at " + cut.where + " (fail closed)";
+			return false;
+		}
+		if (!cut.sample.exported)
+		{
+			message = "the renderer does not export compiles after the first frame (fail closed)";
+			return false;
+		}
+		if (cut.submissions < 2)
+		{
+			message = "the judged span ended at " + cut.where + " before a second render submission (" +
+				std::to_string(cut.submissions) + "): nothing after the first frame was judged (fail closed)";
+			return false;
+		}
+		const std::string totals = " (leg totals " + std::to_string(cut.sample.render) + " render / " +
+			std::to_string(cut.sample.ambiguous) + " ambiguous, first frame included; " + std::to_string(cut.submissions) + " submissions)";
+		if (cut.sample.renderAfter > 0 || cut.sample.ambiguousAfter > 0)
+		{
+			message = "+" + std::to_string(cut.sample.renderAfter) + " render / +" + std::to_string(cut.sample.ambiguousAfter) +
+				" ambiguous shader compiles after the first frame window, up to " + cut.where + totals;
+			return false;
+		}
+		message = "no shader compile after the first frame window, up to " + cut.where + totals;
+		return true;
+	}
+
+	// Diagnostics only (never a verdict): the renderer's own attribution lines, so a failure names the passes.
+	inline std::string CompileOwnerLines(const std::vector<std::string>& log, size_t maxLines)
+	{
+		std::string text;
+		size_t taken = 0;
+		for (const std::string& line : log)
+		{
+			if (taken >= maxLines || line.find("Shader compile while playing:") == std::string::npos)
+				continue;
+			text += "\n  " + line;
+			++taken;
+		}
+		return text;
 	}
 }
