@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -845,6 +846,82 @@ namespace VideoProcessorTest
 			const std::vector<std::string> ids = FallbackCatalog::AllIds();
 			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string("retired setting value")) != ids.end(),
 				L"D11: \"retired setting value\" is not in FallbackCatalog::AllIds");
+			RetiredChoice::ResetSessionForTests();
+		}
+	};
+
+	// X4 A-5 (preflight-fix-spec section X4): the renderer read RetiredChoice::SessionText() (a std::string built under a lock)
+	// every frame for a notice that changes at most a few times per session. RetiredChoice::SessionGeneration() lets the host
+	// sync on change only (as rateAssumedSynced does): it must change whenever, and only when, the session text changes.
+	// Compile-RED at 7f7640ac0 (SessionGeneration does not exist). Order-independent: every check is a delta from a baseline
+	// taken after ResetSessionForTests (whether the reset itself moves the generation is not part of the contract).
+	TEST_CLASS(RetiredChoiceSessionGenerationTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(GenerationChangesOncePerNewRetiredChoiceAndNotOnReadsOrRenotes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GenerationChangesOncePerNewRetiredChoiceAndNotOnReadsOrRenotes)
+		{
+			RetiredChoice::ResetSessionForTests();
+			const uint64_t g0 = RetiredChoice::SessionGeneration();
+			Assert::IsTrue(RetiredChoice::SessionText().empty(), L"precondition: no notice after the reset");
+			for (int i = 0; i < 3; ++i)
+				Assert::IsTrue(RetiredChoice::SessionText().empty(), L"precondition: reads of an empty session stay empty");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g0, L"A-5: reading SessionText moved the generation");
+
+			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: a new notice");
+			const uint64_t g1 = RetiredChoice::SessionGeneration();
+			Assert::IsTrue(g1 != g0, L"A-5: noting a new retired choice did not change the generation");
+			const std::string text1 = RetiredChoice::SessionText();
+			// SessionText itself is unchanged by A-5: the same one-line format as at 7f7640ac0.
+			Assert::AreEqual(std::string("interpolation_grain: blend -> preserve in [vprenderer.cinema]"), text1,
+				L"A-5: SessionText's content changed");
+			for (int i = 0; i < 3; ++i)
+				Assert::AreEqual(text1, RetiredChoice::SessionText(), L"A-5: repeated reads changed the text");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g1, L"A-5: repeated SessionText reads moved the generation");
+
+			// A re-note of the same choice (same key, same section) changes neither the text nor the generation.
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: not a new notice");
+			Assert::AreEqual(text1, RetiredChoice::SessionText(), L"precondition: a re-note keeps the text");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g1, L"A-5: re-noting the same choice moved the generation");
+			// Negative control: a value that is not retired is not a note at all.
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "preserve"), L"precondition: not retired");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g1, L"A-5: a non-retired value moved the generation");
+
+			// A second new retired choice: the text changes and the generation changes once more.
+			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "dither_vectors", "own"), L"precondition: a second new notice");
+			const uint64_t g2 = RetiredChoice::SessionGeneration();
+			const std::string text2 = RetiredChoice::SessionText();
+			Assert::IsTrue(text2 != text1, L"precondition: the second notice changes the text");
+			Assert::IsTrue(g2 != g1 && g2 != g0, L"A-5: the second new retired choice did not give a new generation");
+			Assert::AreEqual(text2, RetiredChoice::SessionText(), L"A-5: repeated reads changed the text");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g2, L"A-5: a read after the second notice moved the generation");
+			RetiredChoice::ResetSessionForTests();
+		}
+
+		// "Bumped when the session text changes": the same key reported from another profile section extends the text (the
+		// notice names every section), so the host's cached text would go stale if the generation stayed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GenerationChangesWhenAnotherSectionExtendsTheText)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GenerationChangesWhenAnotherSectionExtendsTheText)
+		{
+			RetiredChoice::ResetSessionForTests();
+			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: a new notice");
+			const uint64_t g1 = RetiredChoice::SessionGeneration();
+			const std::string text1 = RetiredChoice::SessionText();
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.film", "interpolation_grain", "blend"),
+				L"precondition: the same key is not a second notice");
+			const std::string text2 = RetiredChoice::SessionText();
+			Assert::AreEqual(std::string("interpolation_grain: blend -> preserve in [vprenderer.cinema], [vprenderer.film]"), text2,
+				L"precondition: the notice names both sections");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() != g1, L"A-5: the text changed but the generation did not");
+			const uint64_t g2 = RetiredChoice::SessionGeneration();
+			Assert::IsFalse(RetiredChoice::Report("vprenderer.film", "interpolation_grain", "blend"), L"precondition: a re-note");
+			Assert::IsTrue(RetiredChoice::SessionGeneration() == g2 && RetiredChoice::SessionText() == text2,
+				L"A-5: re-noting a known section moved the generation or the text");
+			Assert::IsTrue(text1 != text2, L"negative control: the two texts differ, so the check above is not vacuous");
 			RetiredChoice::ResetSessionForTests();
 		}
 	};
