@@ -325,6 +325,16 @@ namespace VpvRendererSettings
 				else
 					refuse("source_resolution_evidence_shots", value, "a whole number in 1..10");
 			}
+			if (config.TryGetString(rule.section, "fast_object_storm_ceiling", value))
+			{
+				char* end = nullptr;
+				const long v = std::strtol(value.c_str(), &end, 10);
+				if (end != value.c_str() && *end == '\0' && v >= 1 && v <= 32)
+					settings.fastObjectStormCeiling = static_cast<int>(v);
+				else
+					DebugLog::Log("display rule '%s': invalid fast_object_storm_ceiling '%s'; retaining base setting",
+						rule.name.c_str(), value.c_str());
+			}
 			if (config.TryGetString(rule.section, "source_resolution_evidence_seconds", value))
 			{
 				double v = 0.0;
@@ -1452,6 +1462,7 @@ namespace VpvRendererSettings
 			<< settings.dvCompareCaptureFolder << '|'
 			<< settings.sourceResolutionAutoMinConfidence << '|'
 			<< settings.sourceResolutionEvidenceShots << '|'
+			<< settings.fastObjectStormCeiling << '|'
 			<< settings.sourceResolutionEvidenceSeconds << '|'
 			<< settings.debandVp << '|'
 			<< settings.lowBitrateHandling << '|'
@@ -1733,6 +1744,7 @@ namespace VpvRendererSettings
 		currentTransport.dvCompareCaptureFolder = next.dvCompareCaptureFolder;
 		currentTransport.sourceResolutionAutoMinConfidence = next.sourceResolutionAutoMinConfidence;
 		currentTransport.sourceResolutionEvidenceShots = next.sourceResolutionEvidenceShots;
+		currentTransport.fastObjectStormCeiling = next.fastObjectStormCeiling;
 		currentTransport.sourceResolutionEvidenceSeconds = next.sourceResolutionEvidenceSeconds;
 		currentTransport.debandVp = next.debandVp;
 		currentTransport.lowBitrateHandling = next.lowBitrateHandling;
@@ -1841,6 +1853,7 @@ namespace VpvRendererSettings
 			current.sourceResolutionAutoMinConfidence != next.sourceResolutionAutoMinConfidence ||
 			current.sourceResolutionEvidenceShots != next.sourceResolutionEvidenceShots ||
 			current.sourceResolutionEvidenceSeconds != next.sourceResolutionEvidenceSeconds, "source_resolution");
+		changed(current.fastObjectStormCeiling != next.fastObjectStormCeiling, "fast_object_storm_ceiling");
 		changed(current.debandVp != next.debandVp || current.lowBitrateHandling != next.lowBitrateHandling, "deband_vp");
 		changed(current.temporalDetail != next.temporalDetail, "temporal_detail");
 		changed(current.tdLimitKappa != next.tdLimitKappa, "td_limit_kappa");
@@ -2048,6 +2061,7 @@ namespace VpvRendererSettings
 		<< "source_resolution_auto_min_confidence=" << s.sourceResolutionAutoMinConfidence << "\n"
 		<< "source_resolution_evidence_shots=" << s.sourceResolutionEvidenceShots << "\n"
 		<< "source_resolution_evidence_seconds=" << s.sourceResolutionEvidenceSeconds << "\n"
+		<< "fast_object_storm_ceiling=" << s.fastObjectStormCeiling << "\n"
 		<< "deband_vp=" << s.debandVp << "\n"
 		<< "low_bitrate_handling=" << s.lowBitrateHandling << "\n"
 		<< "cnn_residual_stabilise=" << (s.adaptive.cnnResidualStabilise ? "on" : "off") << "\n"

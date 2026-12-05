@@ -230,6 +230,7 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "sourceResolutionAutoMinConfidence", e.sourceResolutionAutoMinConfidence);
 	Put(o, "sourceResolutionEvidenceShots", e.sourceResolutionEvidenceShots);
 	Put(o, "sourceResolutionEvidenceSeconds", e.sourceResolutionEvidenceSeconds);
+	Put(o, "fastObjectStormCeiling", e.fastObjectStormCeiling);
 	Put(o, "debandVp", e.debandVp);
 	Put(o, "lowBitrateHandling", e.lowBitrateHandling);
 	Put(o, "ssimBitrateAware", e.ssimBitrateAware);

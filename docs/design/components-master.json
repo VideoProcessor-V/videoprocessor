@@ -687,6 +687,7 @@
           "dejudder_vector_smooth",
           "dejudder_verify",
           "dejudder_verify_share",
+          "fast_object_storm_ceiling",
           "general_rate_fixes",
           "motion_ahead_frames",
           "motion_ahead_ms",
