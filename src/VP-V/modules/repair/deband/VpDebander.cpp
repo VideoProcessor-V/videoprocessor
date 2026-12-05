@@ -672,6 +672,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 	unsigned long long Module::JndFallbacks() const { return jndFallbacks; }
 	const std::string& Module::LastJndFallback() const { return lastJndFallback; }
 	const std::string& Module::LastCropProductNote() const { return lastCropNote; }
+	bool Module::LastCropBandsMissing() const { return lastCropBandsMissing; }
 	unsigned long long Module::EdgeMapHits() const { return edgeMapHits; }
 	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
 	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
@@ -742,6 +743,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastBandMemoFallback.clear();
 		lastJndFallback.clear();
 		lastCropNote.clear();
+		lastCropBandsMissing = false;
 		lastEdgeMapFallback.clear();
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
@@ -925,6 +927,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
 		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback, frameCropNote;
+		bool frameCropBandsMissing = false;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -1127,6 +1130,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 							cropNoteP11 = "P11 crop rect (" + std::to_string(lumaRect.x0) + "," + std::to_string(lumaRect.y0) + ")-("
 								+ std::to_string(lumaRect.x1) + "," + std::to_string(lumaRect.y1) + ") block " + std::to_string(regionBlock)
 								+ ": " + cp->note;
+							if (!cp->bands)
+								frameCropBandsMissing = true;
 						}
 						if (!p11Crop)
 							memoP11 = VpSkeleton::AcquireResult();
@@ -1856,6 +1861,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastBandMemoFallback = frameBandFallback;
 		lastJndFallback = frameJndFallback;
 		lastCropNote = frameCropNote;
+		lastCropBandsMissing = frameCropBandsMissing;
 		lastEdgeMapFallback = frameEdgeMapFallback;
 		if (mainFrame)
 		{
