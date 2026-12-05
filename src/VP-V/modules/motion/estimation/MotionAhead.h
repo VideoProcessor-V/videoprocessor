@@ -230,6 +230,16 @@ namespace MotionAhead
 		return static_cast<double>(cappedLead) * periodMs;
 	}
 
+	// MOA-6: the lead a job's deadline is budgeted with. `framesAhead` is the frame's own place in the queue (1 = the next frame to be
+	// shown, k = it is shown k periods from now; 0 = not known: the lead alone, as before). A frame is never given more than the
+	// periods before its own display, so at an engage (the whole queue submitted in one pass) the front frames are skipped as late
+	// instead of computed after they were shown. At steady state the one new frame sits at the queue's back (framesAhead >= lead):
+	// the result is the lead itself, bit-equal to the former deadline.
+	inline int DeadlineLeadFor(int lead, int framesAhead)
+	{
+		return framesAhead > 0 && framesAhead < lead ? framesAhead : lead;
+	}
+
 	template <class TimePoint>
 	inline TimePoint DeadlineFor(TimePoint submit, int lead, double periodMs)
 	{
