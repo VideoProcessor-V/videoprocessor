@@ -135,6 +135,11 @@ namespace Vpv
 			constexpr uint64_t kEarlyRefreshFrames = 8;
 			constexpr uint64_t kRefreshEvery = 16;
 			constexpr uint64_t kReconfigureMinFrames = 60;
+			// CB-B-4: the least frames between two shortfall-driven VRAM re-plans (vramReplan). The VRAM governor re-plans once per Configure poll
+			// (kReconfigureMinFrames: a producer re-sizing its textures must not rebuild the graph every frame) and its headroom reacts over
+			// kHeadroomDwellWindows such polls; a stepped user frees its texture on its own schedule, so a re-plan sooner than one governor
+			// poll can only see the same held bytes again. The gap is therefore one governor poll.
+			constexpr uint64_t kVramReplanMinGapFrames = kReconfigureMinFrames;
 			using VpSkeleton::kLeadWindowSeconds;     // source time the lane-lead feed keeps its lowest value over (core/QueueFrames.h)
 			using VpSkeleton::kLeadPeakHoldSeconds;   // the lane lead's best value is held this long, then decays to the lead in use
 			constexpr size_t kFactsRing = 64;           // engine-field facts kept (frames)
@@ -4582,7 +4587,9 @@ namespace Vpv
 			const uint64_t vramVersion = VpSkeleton::VramUsers::Instance().Version();
 			const bool vramMoved = b->configuredVramVersion != vramVersion && b->framesSinceConfigure >= kReconfigureMinFrames;
 			const uint64_t extVersion = externalVersion_.load(std::memory_order_acquire);
-			const bool extMoved = b->configuredExtVersion != extVersion || st.vramReplan;   // external demand changed, or the shortfall did: re-plan at once (rare)
+			// external demand changed: re-plan at once (rare); the shortfall moved: re-plan, but at most once per kVramReplanMinGapFrames (CB-B-4)
+			const bool extMoved = b->configuredExtVersion != extVersion
+				|| (st.vramReplan && b->framesSinceConfigure >= kVramReplanMinGapFrames);
 			// GEM-W1A S1, restored by GF-P2b MUST-4 (GV AMEND 1): the memo's GPU need follows its window (re-derived every frame) and its
 			// lazily registered GPU fills (P1 GPU / edge map register at Entrance, after the first Begin's Configure), neither in QueueShape.
 			// A bound lane is planned only here (PlanNoLaneGpu returns early), so a moved need re-plans, rate-limited like vramMoved (as the
@@ -4633,7 +4640,21 @@ namespace Vpv
 				if (wiring.dispatcher != nullptr)
 					ownHeld += wiring.dispatcher->AllocatedBytes() + wiring.dispatcher->GraveyardBytes();
 				tier.ownUsageBytes = ownHeld;
-				tier.transientBytes = st.vramShortfall;
+				// CB-B-4: a user the last plan stepped down that still holds more than its grant is HELD at that level (VramUser::holdLevel):
+				// its held bytes count once inside the plan, not again as transient pressure that sheds it (or others) a second time.
+				uint64_t heldUsed = 0;
+				if (const std::shared_ptr<const VpSkeleton::GovernorPlan> prevPlan = b->lane.CurrentGovernorPlan())
+					for (VpSkeleton::VramUser& u : tier.otherUsers)
+						for (const std::pair<uint16_t, uint64_t>& h : declared.heldById)
+							if (h.first == u.id)
+								if (const VpSkeleton::UserGrant* g = prevPlan->Find(u.id))
+									if (g->reduced && g->bytes < h.second)
+									{
+										u.holdLevel = g->level;
+										u.heldBytes = h.second;
+										heldUsed += h.second - g->bytes;
+									}
+				tier.transientBytes = st.vramShortfall > heldUsed ? st.vramShortfall - heldUsed : 0u;
 				st.vramShortfallUsed = st.vramShortfall;
 				st.vramReplan = false;
 				GraphSettings gs;

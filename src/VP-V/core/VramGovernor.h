@@ -69,6 +69,13 @@ struct VramUser {
     bool lossless = false;            // its steps keep the picture (latency, robustness or render time)
     std::vector<uint64_t> levels;     // bytes, non-increasing; levels[0] = full need
     std::vector<const char*> levelText;   // optional: the reduced mode at each level (status wording)
+    // CB-B-4: a user the last plan stepped down that still physically holds more than that level gave it (its module frees the
+    // texture later). kNoHold (default) = an ordinary user. With a hold, PlanVram starts the user AT holdLevel and never steps it
+    // further (stepping frees nothing while it holds), and counts max(level bytes, heldBytes) once, so the bytes above the grant are
+    // neither fed back as transient (a second count) nor a reason to shed it again; other users still shed under genuine pressure.
+    static constexpr size_t kNoHold = static_cast<size_t>(-1);
+    size_t holdLevel = kNoHold;
+    uint64_t heldBytes = 0;
 };
 
 struct GovernorInput {
@@ -124,6 +131,13 @@ inline uint64_t LevelBytes(const VramUser& u, size_t level)
     if (u.levels.empty())
         return 0;
     return u.levels[level < u.levels.size() ? level : u.levels.size() - 1];
+}
+
+// What the user costs the budget at `level`: its level bytes, or what it still holds when that is more (CB-B-4).
+inline uint64_t CostBytes(const VramUser& u, size_t level)
+{
+    const uint64_t planned = LevelBytes(u, level);
+    return u.holdLevel != VramUser::kNoHold && u.heldBytes > planned ? u.heldBytes : planned;
 }
 
 void FinishGovernorPlan(const GovernorInput& in, const std::vector<size_t>& level, GovernorPlan& plan);
