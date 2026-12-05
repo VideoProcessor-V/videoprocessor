@@ -313,14 +313,17 @@ namespace GrainModel
 	// debanded and the residual passes; the pixel's own low band gets back the residual
 	// averaged along the contour (structure tensor of the low band per block, bilinear
 	// between block centres), weighted by coherence and consistency. Values in codes.
-	// Halo stop (P-REPAIR BTB/WTW, VpDebander split_foot): the low band read at a point
-	// reaches 2 LowRadius(kSplitSigma x scale) + 3 full px (the half-resolution taps each
-	// side, the 2x2 box, the bilinear read back at p / 2, the read at a fractional tap). The
-	// foot of a point is the largest |low - its own low| at the four Chebyshev corners of that
-	// reach (clamped to the plane); above 1.5 thr (the !SPLIT BBAND tap bound) it spans a
-	// step. A pixel whose own foot spans a step is not debanded; a ring tap pair is used only
-	// when both its taps' feet stay within the bound (the weighted mean of the kept pairs).
-	// Wherever every foot is within the bound the output is the unstopped split's.
+	// Halo stop (P-REPAIR BTB/WTW, VpDebander split_foot, spec REVISION 2): the low band read at a
+	// point reaches r = 2 LowRadius(kSplitSigma x scale) + 3 full px (the half-resolution taps each
+	// side, the 2x2 box, the bilinear read back at p / 2, the read at a fractional tap). The foot of
+	// a point: along each diagonal (+1, +1) and (+1, -1) the low band at t r for t = -1, -0.5, +0.5,
+	// +1 (clamped to the plane), v(0) = its own low; the largest of the three detrended second
+	// differences per diagonal, |v(-0.5) - (v(-1) + v(0)) / 2|, |v(0) - (v(-1) + v(1)) / 2|,
+	// |v(0.5) - (v(0) + v(1)) / 2|. A linear gradient gives 0; a step inside the reach shows.
+	// Above 0.75 thr (k confirmed by the model sweep) the foot spans a step. A pixel whose own foot
+	// spans a step is not debanded; a ring tap pair is used only when both its taps' feet stay
+	// within the bound (the weighted mean of the kept pairs). Wherever every foot is within the
+	// bound the output is the unstopped split's.
 	inline Image DebandSplit(const Image& img, double thr, double radius, double scale = 1.0, Image* gateOut = nullptr)
 	{
 		const Image low = Low(img, GrainPreserve::kSplitSigma * scale);
@@ -349,18 +352,23 @@ namespace GrainModel
 			}
 		const double tensorPx = 2.0 * tb, step = GrainPreserve::kSplitAlongStep * scale;
 		if (gateOut) *gateOut = Image(img.w, img.h);
-		const double reach = 2.0 * GrainPreserve::LowRadius(GrainPreserve::kSplitSigma * scale) + 3.0, bound = 1.5 * thr;
+		const double reach = 2.0 * GrainPreserve::LowRadius(GrainPreserve::kSplitSigma * scale) + 3.0, bound = 0.75 * thr;
 		const double hiX = img.w - 0.5, hiY = img.h - 0.5;
 		auto clampTo = [](double v, double lo, double hi) { return (std::max)(lo, (std::min)(hi, v)); };
 		auto foot = [&](double sx, double sy, double ref) {
 			const double cx = clampTo(sx, 0.5, hiX), cy = clampTo(sy, 0.5, hiY);
+			auto at = [&](double t, double dy) {
+				const double qx = clampTo(cx + t * reach, 0.5, hiX), qy = clampTo(cy + t * reach * dy, 0.5, hiY);
+				return Bilinear(low, qx * 0.5, qy * 0.5);
+			};
 			double worst = 0.0;
-			for (double dy : { -reach, reach })
-				for (double dx : { -reach, reach })
-				{
-					const double qx = clampTo(cx + dx, 0.5, hiX), qy = clampTo(cy + dy, 0.5, hiY);
-					worst = (std::max)(worst, std::fabs(Bilinear(low, qx * 0.5, qy * 0.5) - ref));
-				}
+			for (double dy : { 1.0, -1.0 })
+			{
+				const double vm = at(-1.0, dy), vmh = at(-0.5, dy), vph = at(0.5, dy), vp = at(1.0, dy);
+				worst = (std::max)(worst, std::fabs(vmh - 0.5 * (vm + ref)));
+				worst = (std::max)(worst, std::fabs(ref - 0.5 * (vm + vp)));
+				worst = (std::max)(worst, std::fabs(vph - 0.5 * (ref + vp)));
+			}
 			return worst;
 		};
 		Image out(img.w, img.h);
