@@ -24,7 +24,7 @@ Quantise last for output links/displays of limited bit depth (8- or 10-bit): tem
 | `dither_vectors` | profile ([vprenderer.Default] and matching profiles) | enum | auto | auto | none (single value, no control) | n/a (VP-only): unchanged by the Original pathway | auto = the motion module's chain (motion/estimation DitherVectorSource.h): a verified shared pair, else the matcher's field of this frame, else an on-demand pair, else the moved output-domain search, static when the rule's motion_compensation 0 (a rule that sets it; the default is 1 since owner 2026-11-11 22:39, doc 91:108; the shader //!PARAM stays 0.0); Removed choice (D11, owner 2026-12-05): `own` is no longer offered; a saved `own` migrates to `auto` on Config load (backup, one-time notice) and, unopened, runs as `auto` with a one-time notice ("retired setting value" in Fallbacks engaged). The output-domain search stays only as the visible vector_source=0 fallback (MOB-5); status: Ctrl+I segment "dither vectors: <step>" + counters, fallback entries dither vectors matcher / on demand / own search / unvalidated + dither motion compensation (Ctrl+I "dither motion compensation: on or off (<reason>)") | same on all (not tiered) |
 | `occlusion_mask` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | VP-V > Output > Main > Temporal dither | Original pathway sets `off` (ADR-0019) | Tells the sigma-delta where new picture appears so it carries no residual into it (no smears at moving edges); works with dejudder_strength 0 (mask-only mode). status line: dither: libplacebo dither | same on all (not tiered) |
 | `output_segments_merged` | [vpv] (global; also read from the profile) | bool | on, off | off | VP-V > Pipeline (expert) (stored in [vpv]) | Original pathway sets `off` (ADR-0019) | Draft: the S2/S3 output chain as one PRE_OUTPUT and one OUTPUT hook; off until its GPU tolerance gate passes | same on all (not tiered) |
-| `temporal_dither` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off, libplacebo, sigma_delta | auto | VP-V > Output > Advanced > Set by the Output tier | Original pathway sets `libplacebo` (ADR-0019) | The dither as one choice per profile: off, libplacebo's, or VP's temporal sigma-delta (loaded by the renderer itself); auto = the shader list and the dithering setting decide. Spreads steps finer than the output depth over time along the motion (keeps 10-bit smoothness through an 8-bit link) | Output Classic=libplacebo; Output Low=auto; Output Mid=sigma_delta |
+| `temporal_dither` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off, libplacebo, sigma_delta | auto | VP-V > Output > Advanced > Set by the Output tier | Original pathway sets `libplacebo` (ADR-0019) | The dither as one choice per profile: off, libplacebo's, or VP's temporal sigma-delta (loaded by the renderer itself); auto (the VP-V default since owner 2026-12-05) = VP's sigma-delta, added to the shader list like sigma_delta, and Ctrl+I says so ("Dither: VP temporal sigma-delta (VP-V default: ...)"). Spreads steps finer than the output depth over time along the motion (keeps 10-bit smoothness through an 8-bit link) | Output Classic=libplacebo; Output Low=auto; Output Mid=sigma_delta |
 
 
 - Existing keys: `temporal_dither`, `dithering`, `dither_vectors`, `dither_grain_tolerance_scale`
@@ -59,7 +59,12 @@ Chain tests:
 
 ## Known issues / open items
 
-- (none yet)
+- `OutputEncodingRepair` (SCO-O-1) works around a libplacebo 7.360.1 bug and is compiled out by `PL_API_VER >= 377`
+  (the VP-V fork at API 388 applies the output encoding after PRE_OUTPUT hooks itself, so `Needed()` is false there).
+  It is kept for any API < 377 build. In every API build `OutputEncodingRepair::DisabledBy(errors)` and
+  `DisableLatch` are compiled: once libplacebo disables the repair hook (signature 0x56504F5554524550), the latch
+  stops `Needed()` re-inserting it and the "Fallbacks engaged" entry `output.encoding_repair` ("output encoding
+  repair disabled by libplacebo") is shown. The latch is reset when the output segment releases its GPU.
 
 ## How the code works
 
@@ -67,6 +72,7 @@ Checked against the code 2026-10-25 (M2 step 5 + WP-13).
 
 ### Public API
 
+- `TemporalDitherDefault.h`: header-only. `LoadsSigmaDelta(mode)` (auto and sigma_delta put VP's rule in the list), `StatusLine(mode, loaded)` (the Ctrl+I dither line) and `kReason` (the default's stated reason, also used by the Config text).
 - `SigmaDeltaDomain.h`: `FromTarget(repr)` gives the code domain (`full`, swapchain `sample` depth, `color` depth; `supported` only for 8- to 10-bit codes). `Limits`, `ResidualBound`, `QuantiseStep`, `Ign`: a CPU model of the shader's quantiser for tests: `QuantiseStep` mirrors the enabled branch (code_min = `CodeLimits::black` for x >= black, else min; an exact code takes no dither and no residual), `QuantiseStepDisabled` the disabled branch. `Limits` fills `black` as the shader's black_code (limited 16 * 2^(n-8), full 0).
 - `CustomHookChain.h`: the `[shader.standard.*]` GLSL hooks other than NLS (the sigma-delta among them). `Chain::Configure`, `Ensure`, `Collect(lowLatency, hooks)`, `SubmitsFile`, `IsQuantizerHook` (a hook that quantises the output clears libplacebo's dither), `MarkRuntimeFailures`. `SetHookParameter(hook, name, value)` sets a `//!PARAM` per frame.
 - `OutputEncodingRepair.h`: `Needed(hooks, errors, lutType)` and `Hook` (first at OUTPUT): re-applies the output encoding libplacebo 7.360.1 drops after a texture-input PRE_OUTPUT hook (never needed with Beta 377).
@@ -82,7 +88,7 @@ Render thread only; the chain's lazy loads run there too. No locks.
 
 ### Config keys actually read
 
-- `temporal_dither`: `auto` / `off` / `libplacebo` / `sigma_delta` (the sigma-delta is added to the shader list if missing, or left out). `sigma_delta` is a value, not a key.
+- `temporal_dither`: `auto` / `off` / `libplacebo` / `sigma_delta` (the sigma-delta is added to the shader list if missing for `auto` and `sigma_delta`, or left out; `TemporalDitherDefault.h` holds the rule and the Ctrl+I text; the Original pathway pins `libplacebo`). `sigma_delta` is a value, not a key.
 - `dithering`: libplacebo's dither method (Bill's key; used when the sigma-delta does not run).
 - `dither_vectors`: `auto` (the choice `own` was removed, D11; auto = the motion module's chain (motion/estimation DitherVectorSource.h): a verified shared pair, else the matcher's field of this frame, else an on-demand pair, else the moved output-domain search, static when the rule's motion_compensation 0 (a rule that sets it; the default is 1 since owner 2026-11-11 22:39, doc 91:108; the shader //!PARAM stays 0.0); a saved `own` migrates to `auto`).
 - `dither_grain_tolerance_scale`: 1.0 to 8.0 (1 = off): the tolerance on grain from the adaptive blend's grain map.

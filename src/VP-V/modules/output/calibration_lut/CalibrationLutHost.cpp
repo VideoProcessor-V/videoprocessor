@@ -227,10 +227,17 @@ namespace CalibrationLutHost
 		return true;
 	}
 
+	void Adapter::DropPatchTexture(pl_gpu gpu)
+	{
+		if (patchTexture && gpu && gpu == patchOwner)
+			pl_tex_destroy(gpu, &patchTexture);
+		patchTexture = nullptr;
+		patchOwner = nullptr;
+	}
+
 	void Adapter::ReleaseGpu(pl_gpu gpu)
 	{
-		if (gpu)
-			pl_tex_destroy(gpu, &patchTexture);
+		DropPatchTexture(gpu);
 		stage.Release();   // R1: the VP calibration stage's LUT texture
 		slopeFallbackLogged = false;
 	}
@@ -311,7 +318,7 @@ namespace CalibrationLutHost
 		if (windowed && (!patchTexture || patchTexture->params.w != rect.Width() ||
 			patchTexture->params.h != rect.Height() || patchTexture->params.format != fbo->params.format))
 		{
-			pl_tex_destroy(gpu, &patchTexture);
+			DropPatchTexture(gpu);
 			pl_tex_params params{};
 			params.w = rect.Width();
 			params.h = rect.Height();
@@ -323,6 +330,7 @@ namespace CalibrationLutHost
 			// window read back code 0 instead of the patch (2026-11-01 gate, windowed mid-grey shot).
 			params.blit_dst = true;
 			patchTexture = pl_tex_create(gpu, &params);
+			patchOwner = patchTexture ? gpu : nullptr;
 			windowed = patchTexture != nullptr;
 			if (!windowed)
 				why = "the patch texture could not be created";

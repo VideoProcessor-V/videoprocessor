@@ -1359,8 +1359,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(maxBtbY < -0.10f, L"luma BTB (-0.15) stays strictly below 0.0 (unclamped)");
 			Assert::IsTrue(minWtwY > 1.12f, L"luma WTW (+1.18) stays strictly above 1.0 (unclamped)");
 			// DB-9 (P-REPAIR): a FLAT BTB / WTW patch has nothing to deband (avg == base == c), so it may not drift at all; the
-			// bar is 1 code (1/1023): the only physical drift is the P10 base's Gaussian tail from the other half (>= 20 px away,
-			// < 0.4 code). The old bars let -0.15 drift to -0.10 (51 codes).
+			// bar is 1 code (1/1023). Reach of a P10 base read at a ring tap: the v3 half-plane blur r = V3HalfRadius(2.5) = 5
+			// half px, so 2r + 1 (odd edge) + 1 (V3LowAt bilinear) + 1 (p10_base_at bilinear) = 13 full px; plus the ring
+			// (16 px luma / 8 px chroma) the split's taps see 29 / 21 px, past this patch's 20 / 10 px gaps to the other half
+			// and to Zone 2. Without a stop the halo beside an edge taller than ~3 thr is max m w(m) = 0.622 thr = 7.47 codes
+			// (measured 5.68 / 7.46 / 7.46); with the split's tap edge stop (feet above 0.75 thr dropped) the patch reads only
+			// flat taps and the expected drift is ~0. The old bars let -0.15 drift to -0.10 (51 codes).
 			auto flatDrift = [](const std::vector<float>& img, int w, int x0, int x1, int y0, int y1, float level) {
 				float worst = 0.0f;
 				for (int y = y0; y < y1; ++y)
@@ -1398,6 +1402,11 @@ namespace VideoProcessorTest
 
 			// 2. Negative control (a1): zero-tensor P11 vs strong-tensor P11 on the EXACT SAME input & P10/P10c split
 			//    proves P11 re_s1 tensor genuinely drives directional contour protection in Zone 2 (x = 238..241).
+			//    Under the split's halo stop (P-REPAIR BTB/WTW, spec REVISION 2, foot bound 0.75 thr = 9 codes) all four
+			//    columns stay open: the 5-point diagonal second differences of the P10 base across the +28-code step stay
+			//    within the bound there. The strong tensor puts the along-contour residual back (base == c) and keeps the
+			//    contour (modelled mean error 0.003 code); the zero tensor leaves base = lowc and moves it (modelled 0.34
+			//    code, up to 6.2 codes at x = 238 / 241), so the control is unchanged in form.
 			P10P11Rig zeroP11Rig(gpu);
 			VpDebander::Params zeroP11Params = params;
 			zeroP11Params.sequence = 202u;
@@ -1430,6 +1439,10 @@ namespace VideoProcessorTest
 			}
 			strongEdgeErr /= static_cast<double>(edgeCount);
 			zeroEdgeErr /= static_cast<double>(edgeCount);
+			char contourText[160];
+			snprintf(contourText, sizeof(contourText), "Zone 2 (codes): x 238..241 err strong %.4f zero %.4f, max P11 delta %.4f",
+				strongEdgeErr, zeroEdgeErr, maxP11Delta);
+			Logger::WriteMessage(contourText);
 			Assert::IsTrue(maxP11Delta > 0.5,
 				L"negative control: changing P11 re_s1 tensor from strong contour to zero measurably shifts contour pixels (>0.5 code)");
 			Assert::IsTrue(strongEdgeErr < zeroEdgeErr,
@@ -1483,6 +1496,301 @@ namespace VideoProcessorTest
 
 			strongRig.memo.OnSeal(params.sequence);
 			zeroP11Rig.memo.OnSeal(zeroP11Params.sequence);
+		}
+
+		// P-REPAIR BTB/WTW (prepair-btb-drift-spec): the grain split (P10/P10c + P11) leaves no halo on a flat field beside a
+		// strong edge. Physics: the split output is c + w (avg - base) with avg the mean of the P10 base at the 4 ring taps.
+		// A base read reaches 13 full px (V3HalfRadius(2.5) = 5 half px: 2r + 1 + 1 + 1), so with the 16 px luma / 8 px
+		// chroma ring the taps see the step's base tail up to 29 / 21 px away, while the flat pixel's own base is the flat
+		// level; without a tap edge stop m = |base - avg| rises through the threshold band and the output moves by up to
+		// max m w(m) = 0.622 thr = 7.47 codes (thr 12; modelled 7.47 on luma and chroma at the base commit). With the stop (a
+		// pixel or tap pair whose 13 px foot shows a step above 0.75 thr is not used) every flat pixel either reads only flat
+		// taps (avg == base) or is left as it is, so the bar is 1 code (1/1023) everywhere but the step column +/- 1.
+		// Positive control: a 4-code / 16-px staircase more than 29 px from the step (x 20..162, the strong contour tensor
+		// as in Zone 0 of the test above) is still smoothed by > 45 % (modelled 96 %, unchanged by the stop: its feet span
+		// at most one 4-code step). Negative control: a 2-code offset injected into the flat output fails the bar.
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderSplitNoHaloBesideStrongEdge)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpDebanderSplitNoHaloBesideStrongEdge)
+		{
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+			namespace G = GrainSplit::Gpu;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+
+			struct DispatchGuard
+			{
+				pl_dispatch dispatch = nullptr;
+				explicit DispatchGuard(pl_dispatch d) : dispatch(d) {}
+				~DispatchGuard() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+				DispatchGuard(const DispatchGuard&) = delete;
+				DispatchGuard& operator=(const DispatchGuard&) = delete;
+			};
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+			struct DebandGuard
+			{
+				pl_gpu gpu = nullptr;
+				VpDebander::Module mod;
+				explicit DebandGuard(pl_gpu g) : gpu(g) {}
+				~DebandGuard() { mod.Release(gpu); }
+				DebandGuard(const DebandGuard&) = delete;
+				DebandGuard& operator=(const DebandGuard&) = delete;
+			};
+			struct P10P11Rig
+			{
+				Vpv::Skeleton::OwnerGpuDevice ownerDev;
+				VpSkeleton::SkeletonMemo memo;
+				G::VariantOwner grainOwner;
+				explicit P10P11Rig(pl_gpu g) : ownerDev(g)
+				{
+					memo.SetHost(this);
+					memo.SetRenderThread(std::this_thread::get_id());
+					memo.SetGpuDispatcherPresent(true);
+					memo.SetGpuBudget(true, uint64_t(1) << 29);
+					memo.SetGpuDevice(&ownerDev);
+				}
+				~P10P11Rig()
+				{
+					memo.ReleaseGpuSpots();
+					Vpv::Capture::SourcePlanes::Forget(this);
+					ownerDev.Release();
+				}
+				P10P11Rig(const P10P11Rig&) = delete;
+				P10P11Rig& operator=(const P10P11Rig&) = delete;
+			};
+
+			DispatchGuard dispGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispGuard.dispatch;
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create succeeded");
+
+			const int W = 384, H = 128;
+			const int CW = 192, CH = 64;
+			const int stepX = 192, stepCX = 96;
+			const float kCodeUnit = 1.0f / 1023.0f;
+
+			// Picture A: flat 300 codes left of the step, flat 700 codes from it (luma at x = 192, Cb / Cr at x = 96).
+			// Picture B: the same step and chroma, with a 4-code / 16-px staircase on the left side of the luma.
+			std::vector<float> yA(static_cast<size_t>(W) * H, 0.0f), yB(static_cast<size_t>(W) * H, 0.0f);
+			std::vector<float> cA(static_cast<size_t>(CW) * CH, 0.0f);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					yA[static_cast<size_t>(y) * W + x] = (x < stepX ? 300.0f : 700.0f) * kCodeUnit;
+					yB[static_cast<size_t>(y) * W + x] = (x < stepX ? 300.0f + 4.0f * static_cast<float>(x / 16) : 700.0f) * kCodeUnit;
+				}
+			for (int y = 0; y < CH; ++y)
+				for (int x = 0; x < CW; ++x)
+					cA[static_cast<size_t>(y) * CW + x] = (x < stepCX ? 300.0f : 700.0f) * kCodeUnit;
+
+			pl_fmt r32fFmt = pl_find_named_fmt(gpu, "r32f");
+			pl_fmt rgba32fFmt = pl_find_named_fmt(gpu, "rgba32f");
+			Assert::IsNotNull(r32fFmt, L"r32f format available");
+			Assert::IsNotNull(rgba32fFmt, L"rgba32f format available");
+			auto uploadR32f = [&](int w, int h, const std::vector<float>& data) {
+				pl_tex_params p{};
+				p.w = w; p.h = h; p.format = r32fFmt; p.sampleable = true; p.initial_data = data.data();
+				pl_tex t = pl_tex_create(gpu, &p);
+				Assert::IsNotNull(t, L"r32f upload texture created");
+				return t;
+			};
+			auto downloadR32f = [&](pl_tex tex, int w, int h) {
+				pl_tex_params rp{};
+				rp.w = w; rp.h = h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex, L"readable float blit target created");
+				pl_tex_blit_params bp{};
+				bp.src = tex;
+				bp.dst = readable.tex;
+				pl_tex_blit(gpu, &bp);
+				pl_gpu_finish(gpu);
+				std::vector<float> out(static_cast<size_t>(w) * h, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = readable.tex;
+				dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"r32f download succeeded");
+				return out;
+			};
+			TexGuard yATex(gpu, uploadR32f(W, H, yA));
+			TexGuard yBTex(gpu, uploadR32f(W, H, yB));
+			TexGuard cbTex(gpu, uploadR32f(CW, CH, cA));
+			TexGuard crTex(gpu, uploadR32f(CW, CH, cA));
+
+			// P11 re_s1 (jxx, jyy, jxy, lap_e): zero tensor (the spec's rig) and the strong vertical-contour tensor of Zone 0.
+			const int p11Block = RegionEvidence::BlockSizeFor(H);
+			const int p11W = (W + p11Block - 1) / p11Block;
+			const int p11H = (H + p11Block - 1) / p11Block;
+			const std::vector<float> zeroTensor(static_cast<size_t>(p11W) * p11H * 4u, 0.0f);
+			std::vector<float> strongTensor(static_cast<size_t>(p11W) * p11H * 4u, 0.0f);
+			for (size_t i = 0; i < static_cast<size_t>(p11W) * p11H; ++i)
+			{
+				strongTensor[i * 4u + 0u] = 1000.0f;   // jxx: vertical contours (the staircase's bands)
+				strongTensor[i * 4u + 3u] = 100.0f;    // lap_e: below the texture damp (thr_local stays thr)
+			}
+			auto uploadTensor = [&](const std::vector<float>& tdata) {
+				pl_tex_params tp{};
+				tp.w = p11W; tp.h = p11H; tp.format = rgba32fFmt; tp.sampleable = true; tp.initial_data = tdata.data();
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t, L"P11 re_s1 rgba32f texture created");
+				return t;
+			};
+			TexGuard p11ZeroTex(gpu, uploadTensor(zeroTensor));
+			TexGuard p11StrongTex(gpu, uploadTensor(strongTensor));
+
+			auto frameOf = [&](pl_tex yTex) {
+				pl_frame f{};
+				f.num_planes = 3;
+				f.planes[0].texture = yTex;      f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.planes[1].texture = cbTex.tex; f.planes[1].components = 1; f.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+				f.planes[2].texture = crTex.tex; f.planes[2].components = 1; f.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 32;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.bit_shift = 0;
+				f.color = pl_color_space_bt709;
+				return f;
+			};
+			auto setupRig = [&](P10P11Rig& rig, pl_tex p11Tex, const pl_frame& frame, uint64_t seq) {
+				Assert::IsTrue(rig.memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == Reg::Registered,
+					L"P13 registered");
+				Assert::IsTrue(rig.grainOwner.Register(rig.memo, W, H) == Reg::Registered, L"P10 registered");
+				Assert::IsTrue(rig.grainOwner.RegisterChroma(rig.memo, CW, CH) == Reg::Registered, L"P10c registered");
+				VpSkeleton::OwnerFill p11Fill;
+				p11Fill.view = true;
+				p11Fill.frameScoped = true;
+				p11Fill.fill = [p11Tex, p11W, p11H, seq](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					if (req.seq != seq) return false;
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(p11Tex));
+					out.gpu.width = static_cast<uint32_t>(p11W);
+					out.gpu.height = static_cast<uint32_t>(p11H);
+					out.gpu.bytes = 0;
+					return true;
+				};
+				Assert::IsTrue(rig.memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(p11Fill)) == Reg::Registered,
+					L"P11 registered");
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = seq;
+				set.planes = 3;
+				set.tex[0] = frame.planes[0].texture; set.components[0] = 1;
+				set.tex[1] = frame.planes[1].texture; set.components[1] = 1;
+				set.tex[2] = frame.planes[2].texture; set.components[2] = 1;
+				set.rgb = false;
+				set.repr = frame.repr;
+				set.origin = "vpdebander split halo test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&rig, set), L"3-plane float P13 offered");
+			};
+
+			// Largest |out - in| in codes over columns [x0, x1), every row, skipping the step column +/- 1.
+			auto haloCodes = [](const std::vector<float>& out, const std::vector<float>& in, int w, int h, int x0, int x1, int step) {
+				float worst = 0.0f;
+				for (int y = 0; y < h; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						if (x >= step - 1 && x <= step + 1) continue;
+						const size_t i = static_cast<size_t>(y) * w + x;
+						worst = (std::max)(worst, std::fabs(out[i] - in[i]));
+					}
+				return static_cast<double>(worst) * 1023.0;
+			};
+			auto staircaseRms = [&](const std::vector<float>& img) -> double {
+				std::vector<double> col;
+				for (int x = 20; x < 163; ++x)
+				{
+					double m = 0.0;
+					for (int y = 20; y < H - 20; ++y)
+						m += static_cast<double>(img[static_cast<size_t>(y) * W + x]) / kCodeUnit;
+					col.push_back(m / static_cast<double>(H - 40));
+				}
+				double sx = 0, sy = 0, sxx = 0, sxy = 0;
+				const double k = static_cast<double>(col.size());
+				for (size_t i = 0; i < col.size(); ++i) { sx += i; sy += col[i]; sxx += double(i) * i; sxy += i * col[i]; }
+				const double b = (k * sxy - sx * sy) / (k * sxx - sx * sx), a = (sy - b * sx) / k;
+				double e = 0.0;
+				for (size_t i = 0; i < col.size(); ++i) e += (col[i] - a - b * i) * (col[i] - a - b * i);
+				return std::sqrt(e / k);
+			};
+
+			VpDebander::Params params;
+			params.thresholdCodes = 12.0;
+			params.colorDepth = 10;
+			params.radiusScale = 1.0;   // 16-px luma / 8-px chroma radius; splitScale == 1.0 for all planes
+			params.grainGuard = true;
+			params.grainSplit = true;
+
+			// 1. Picture A, zero-tensor P11: no halo on either flat side, luma and chroma.
+			const pl_frame frameA = frameOf(yATex.tex);
+			P10P11Rig rigA(gpu);
+			VpDebander::Params paramsA = params;
+			paramsA.sequence = 301u;
+			setupRig(rigA, p11ZeroTex.tex, frameA, paramsA.sequence);
+			paramsA.memo = &rigA.memo;
+			DebandGuard debandA(gpu);
+			pl_frame outA{};
+			Assert::IsTrue(debandA.mod.Apply(gpu, dispatch, frameA, paramsA, outA), ExtendedRangeGpuProbe::ToWide(debandA.mod.LastError()).c_str());
+			Assert::AreEqual(3ull, debandA.mod.GrainGuardHits(), L"all 3 planes take the P10/P10c + P11 split (not the BBAND path)");
+			Assert::AreEqual(0ull, debandA.mod.GrainGuardFallbacks(), L"zero grain-guard fallbacks");
+			const std::vector<float> yOutA = downloadR32f(outA.planes[0].texture, W, H);
+			const std::vector<float> cbOutA = downloadR32f(outA.planes[1].texture, CW, CH);
+			const std::vector<float> crOutA = downloadR32f(outA.planes[2].texture, CW, CH);
+			const double haloY = haloCodes(yOutA, yA, W, H, 0, W, stepX);
+			const double haloCb = haloCodes(cbOutA, cA, CW, CH, 0, CW, stepCX);
+			const double haloCr = haloCodes(crOutA, cA, CW, CH, 0, CW, stepCX);
+			char haloText[200];
+			snprintf(haloText, sizeof(haloText), "halo beside a 400-code step (codes): Y %.4f Cb %.4f Cr %.4f", haloY, haloCb, haloCr);
+			Logger::WriteMessage(haloText);
+			const std::wstring wHalo(haloText, haloText + strlen(haloText));
+			Assert::IsTrue(haloY <= 1.0, (L"luma: no halo beside the step (<= 1 code); " + wHalo).c_str());
+			Assert::IsTrue(haloCb <= 1.0, (L"Cb: no halo beside the step (<= 1 code); " + wHalo).c_str());
+			Assert::IsTrue(haloCr <= 1.0, (L"Cr: no halo beside the step (<= 1 code); " + wHalo).c_str());
+
+			// Negative control: a 2-code offset on part of the flat output fails the same bar.
+			{
+				std::vector<float> offset = yOutA;
+				for (int y = 40; y < 80; ++y)
+					for (int x = 100; x < 140; ++x)
+						offset[static_cast<size_t>(y) * W + x] += 2.0f * kCodeUnit;
+				Assert::IsTrue(haloCodes(offset, yA, W, H, 0, W, stepX) > 1.0, L"control: a 2-code offset fails the 1-code bar");
+			}
+
+			// 2. Picture B, strong contour tensor: the staircase > 29 px from the step is still debanded, and the flat side
+			//    beyond the step has no halo under this tensor either.
+			const pl_frame frameB = frameOf(yBTex.tex);
+			P10P11Rig rigB(gpu);
+			VpDebander::Params paramsB = params;
+			paramsB.sequence = 302u;
+			setupRig(rigB, p11StrongTex.tex, frameB, paramsB.sequence);
+			paramsB.memo = &rigB.memo;
+			DebandGuard debandB(gpu);
+			pl_frame outB{};
+			Assert::IsTrue(debandB.mod.Apply(gpu, dispatch, frameB, paramsB, outB), ExtendedRangeGpuProbe::ToWide(debandB.mod.LastError()).c_str());
+			Assert::AreEqual(3ull, debandB.mod.GrainGuardHits(), L"picture B: all 3 planes take the P10/P10c + P11 split");
+			Assert::AreEqual(0ull, debandB.mod.GrainGuardFallbacks(), L"picture B: zero grain-guard fallbacks");
+			const std::vector<float> yOutB = downloadR32f(outB.planes[0].texture, W, H);
+			const double stairIn = staircaseRms(yB);
+			const double stairOut = staircaseRms(yOutB);
+			const double haloB = haloCodes(yOutB, yB, W, H, stepX, W, stepX);
+			char stairText[200];
+			snprintf(stairText, sizeof(stairText), "staircase x 20..162 RMS (codes): in %.4f out %.4f; flat side halo %.4f", stairIn, stairOut, haloB);
+			Logger::WriteMessage(stairText);
+			const std::wstring wStair(stairText, stairText + strlen(stairText));
+			Assert::IsTrue(stairIn > 0.8 && stairOut < 0.55 * stairIn, (L"positive control: the staircase is smoothed by > 45 %; " + wStair).c_str());
+			Assert::IsTrue(haloB <= 1.0, (L"strong tensor: no halo on the flat side beyond the step; " + wStair).c_str());
+
+			rigA.memo.OnSeal(paramsA.sequence);
+			rigB.memo.OnSeal(paramsB.sequence);
 		}
 
 		// W23-Fix2 BLOCKER-1 & MED-2 regression:
@@ -2309,6 +2617,43 @@ namespace VideoProcessorTest
 				return codes;
 			};
 
+			// SW-REPAIR S03 N18: the bar and border pins of this test looked at the single column x = W / 2, so a bleed anywhere
+			// else on a row (edge columns, the shader's per-pixel tap offsets) passed. Every pin now takes the extreme over the FULL
+			// rows, as TextureRestoreTests.cpp's letterbox test does (max over every bar pixel, maxBarDiffMain / maxBarDiffForeign):
+			//   barDeviation(c)     = max |c - 64| over every pixel of both bars (rows [0, barH) and [H - barH, H)). Bar texels lie
+			//                         outside the active rect, which the shader passes through (VpDebander.cpp POD2-H4: "skip texels
+			//                         outside active picture rect"), and 64 << 6 survives the R16 round trip exactly: the bound is
+			//                         0 with the existing 1e-3 code tolerance (below one R16 step, 1/64 code).
+			//   borderMin(c, rows)  = min code over the `rows` active rows next to each bar (y in [barH, barH + rows) and
+			//                         [H - barH - rows, H - barH)), every column. The input is constant along each row (active rows
+			//                         879 / 881) and every deband tap is clamped into the active rect (ar_lo / ar_hi), so no column
+			//                         has a reason to differ from x = W / 2; the floor stays the existing 878 (one code below the
+			//                         lowest active code 879). A bar pull-down is > 15 codes (the negative controls below), so the
+			//                         one-code margin cannot hide one.
+			// Negative control of the checkers: part 1 (a) injects an off-centre bleed into a copy of its output; the full-row checks
+			// must see it while the old single-column probe still passes.
+			auto barDeviation = [&](const std::vector<double>& c) {
+				double worst = 0.0;
+				for (int y = 0; y < H; ++y)
+				{
+					if (y >= barH && y < H - barH)
+						continue;
+					for (int x = 0; x < W; ++x)
+						worst = (std::max)(worst, std::fabs(c[static_cast<size_t>(y) * W + x] - 64.0));
+				}
+				return worst;
+			};
+			auto borderMin = [&](const std::vector<double>& c, int rows) {
+				double lowest = 1.0e9;
+				for (int r = 0; r < rows; ++r)
+					for (int x = 0; x < W; ++x)
+					{
+						lowest = (std::min)(lowest, c[static_cast<size_t>(barH + r) * W + x]);
+						lowest = (std::min)(lowest, c[static_cast<size_t>(H - barH - 1 - r) * W + x]);
+					}
+				return lowest;
+			};
+
 			pl_frame baseFrame{};
 			baseFrame.num_planes = 1;
 			baseFrame.planes[0].texture = yTex; baseFrame.planes[0].components = 1; baseFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
@@ -2421,10 +2766,23 @@ namespace VideoProcessorTest
 				memo.OnSeal(601u);
 
 				// Bar pixels remain exact 64.0 and active-border row y = 24..26 stays >= 878.0 (zero pull-down):
-				Assert::AreEqual(64.0, croppedCodes[10 * W + W / 2], 1e-3, L"top black bar must stay exact code 64");
-				Assert::AreEqual(64.0, croppedCodes[(H - 10) * W + W / 2], 1e-3, L"bottom black bar must stay exact code 64");
-				Assert::IsTrue(croppedCodes[barH * W + W / 2] >= 878.0 && croppedCodes[(barH + 1) * W + W / 2] >= 878.0,
-					L"S5-H1: active border rows y=24..25 must suffer zero black-bar pull-down");
+				// S03 N18: over every bar pixel and the full width of the two border rows at each bar (was: column W / 2 only).
+				Assert::AreEqual(0.0, barDeviation(croppedCodes), 1e-3, L"S03 N18: every pixel of both black bars must stay exact code 64");
+				Assert::IsTrue(borderMin(croppedCodes, 2) >= 878.0,
+					L"S5-H1 + S03 N18: the two active border rows at each bar must suffer zero black-bar pull-down in every column");
+
+				// S03 N18 negative control of the checkers: a bleed injected OFF-CENTRE into a copy of this output. The old probe
+				// (column W / 2) still passes on it; the full-row checks must fail it. Values: 862 = the lowest active code 879
+				// minus a 17-code pull-down (the controls measure > 15); 65 = one code of change inside the bar.
+				{
+					std::vector<double> bled = croppedCodes;
+					bled[static_cast<size_t>(barH) * W + 5] = 862.0;
+					bled[static_cast<size_t>(barH - 1) * W + (W - 3)] = 65.0;
+					Assert::IsTrue(bled[barH * W + W / 2] >= 878.0 && bled[(barH - 1) * W + W / 2] == 64.0,
+						L"S03 N18 control: the single-column probe is blind to the off-centre bleed");
+					Assert::IsTrue(borderMin(bled, 2) < 878.0, L"S03 N18 control: the full-row border check catches an off-centre pull-down");
+					Assert::IsTrue(barDeviation(bled) > 1e-3, L"S03 N18 control: the full-bar check catches an off-centre bar change");
+				}
 
 				// (b) Mandatory same-input negative control: exact same frame with source.crop = {0,0,0,0} (uncropped)
 				//     acquires uncropped kBandMemo (BandMemoHits() == 1) and bleeds black-bar pull-down (> 15 codes darker) onto y = 24!
@@ -2451,10 +2809,11 @@ namespace VideoProcessorTest
 				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, pCroppedWide, outCroppedWide));
 				const std::vector<double> croppedWideCodes = downloadCodes(outCroppedWide.planes[0].texture);
 				memo.OnSeal(603u);
-				Assert::IsTrue(croppedWideCodes[barH * W + W / 2] >= 878.0,
-					L"S5-H1: cropped frame even at threshold=900 must keep y=24 >= 878 (zero bar bleed)");
-				Assert::AreEqual(64.0, croppedWideCodes[(barH - 1) * W + W / 2], 1e-3,
-					L"S5-H1: bar row y=23 immediately outside crop must remain untouched at code 64");
+				// S03 N18: full border rows and every bar pixel (was: column W / 2 of rows 24 and 23).
+				Assert::IsTrue(borderMin(croppedWideCodes, 1) >= 878.0,
+					L"S5-H1 + S03 N18: cropped frame even at threshold=900 must keep the border rows >= 878 in every column");
+				Assert::AreEqual(0.0, barDeviation(croppedWideCodes), 1e-3,
+					L"S5-H1 + S03 N18: every bar pixel outside the crop must remain untouched at code 64");
 
 				mod.Release(gpu);
 			}
@@ -2499,8 +2858,9 @@ namespace VideoProcessorTest
 				pl_frame outP10{};
 				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p, outP10));
 				const std::vector<double> p10Codes = downloadCodes(outP10.planes[0].texture);
-				Assert::AreEqual(64.0, p10Codes[(barH - 1) * W + W / 2], 1e-3, L"P10 path preserves bar row y=23 == 64");
-				Assert::IsTrue(p10Codes[barH * W + W / 2] >= 878.0, L"P10 path preserves active border row y=24 >= 878");
+				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows 23 and 24).
+				Assert::AreEqual(0.0, barDeviation(p10Codes), 1e-3, L"P10 path preserves every bar pixel == 64 (S03 N18)");
+				Assert::IsTrue(borderMin(p10Codes, 1) >= 878.0, L"P10 path preserves the active border rows >= 878 in every column (S03 N18)");
 
 				memo.OnSeal(610u);
 				mod.Release(gpu);
@@ -2624,8 +2984,9 @@ namespace VideoProcessorTest
 					L"E3a: the P10 crop key is the active rect in luma pixels");
 				const std::vector<double> codes24 = downloadCodes(out24.planes[0].texture);
 				memo.OnSeal(620u);
-				Assert::AreEqual(64.0, codes24[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=24): bar row y=barH-1 untouched at 64");
-				Assert::IsTrue(codes24[barH * W + W / 2] >= 878.0, L"HIGH-NEW-02 (thr=24): active border y=barH >= 878 (zero bar bleed)");
+				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows barH - 1 and barH).
+				Assert::AreEqual(0.0, barDeviation(codes24), 1e-3, L"HIGH-NEW-02 (thr=24): every bar pixel untouched at 64 (S03 N18)");
+				Assert::IsTrue(borderMin(codes24, 1) >= 878.0, L"HIGH-NEW-02 (thr=24): border rows >= 878 in every column (zero bar bleed)");
 
 				// (b) Cropped at wide thresholdCodes = 900.0: still rejects uncropped LaneSlot P10 and stays >= 878.0.
 				VpDebander::Params p900 = p24;
@@ -2639,8 +3000,9 @@ namespace VideoProcessorTest
 				Assert::AreEqual(2ull, mod.GrainGuardFallbacks());
 				const std::vector<double> codes900 = downloadCodes(out900.planes[0].texture);
 				memo.OnSeal(621u);
-				Assert::AreEqual(64.0, codes900[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=900): bar row y=barH-1 untouched at 64");
-				Assert::IsTrue(codes900[barH * W + W / 2] >= 878.0, L"HIGH-NEW-02 (thr=900): active border y=barH >= 878 (zero bar bleed)");
+				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows barH - 1 and barH).
+				Assert::AreEqual(0.0, barDeviation(codes900), 1e-3, L"HIGH-NEW-02 (thr=900): every bar pixel untouched at 64 (S03 N18)");
+				Assert::IsTrue(borderMin(codes900, 1) >= 878.0, L"HIGH-NEW-02 (thr=900): border rows >= 878 in every column (zero bar bleed)");
 
 				// (c) Mandatory same-input negative control (uncropped crop = {0,0,0,0}, thr = 900.0):
 				//     acquires uncropped LaneSlot P10 (laneP10Hits == 1) and bleeds > 15 codes of black-bar pull-down onto y = barH!

@@ -121,6 +121,13 @@ namespace CameraLink
 		if (m_counters)
 			m_counters->NotePhotometric(photo.outcome);
 		if (m_counters)
+		{
+			const uint64_t kept = m_fitter.SizeObjFloorRefineSkipped();   // the fitter's cumulative count; publish only the increase
+			if (kept > m_sizeObjSkippedSeen)
+				m_counters->sizeObjFloorRefineSkipped.fetch_add(kept - m_sizeObjSkippedSeen, std::memory_order_relaxed);
+			m_sizeObjSkippedSeen = kept;
+		}
+		if (m_counters)
 			m_counters->fitted.fetch_add(1, std::memory_order_relaxed);
 		// EWMA of the measured cost (1/4 weight): the producer's chunk prediction.
 		const uint32_t cost = rec->costMicros > 0 ? static_cast<uint32_t>(rec->costMicros) : 0u;
@@ -147,7 +154,7 @@ namespace CameraLink
 			return VpSkeleton::ChunkResult::Failed;
 		m_havePending = false;
 		const CameraFitResult r = Fit(m_pending);
-		if (!r.record || !job.out || job.outBytes < kRecordPodMaxBytes)
+		if (!r.record || !job.out || job.outBytes < kRecordPodFixedBytes + kBlockSectionHeaderBytes)
 			return VpSkeleton::ChunkResult::Failed;
 		if (EncodeRecordPod(*r.record, job.out, job.outBytes) == 0)
 			return VpSkeleton::ChunkResult::Failed;

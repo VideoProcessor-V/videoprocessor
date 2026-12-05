@@ -31,8 +31,30 @@ namespace OutputEncodingRepair
 	// (a disabled hook is skipped before the shader is finished, so it does
 	// not trigger the bug - repairing then would encode twice). False when
 	// the target LUT is a CONVERSION LUT: libplacebo does not encode then.
+	// SCO-O-1: the repair hook's own signature ("VPOUTREP").
+	constexpr unsigned long long kSignature = 0x56504F5554524550ull;
+
+	// True when libplacebo disabled the repair hook (its signature is in errors.disabled_hooks).
+	// Pure: compiled in every API build, no libplacebo render involved.
+	bool DisabledBy(const pl_render_errors& errors);
+
+	// Latches "libplacebo disabled the repair" until Reset() (renderer / hook rebuild), so that
+	// Needed() stops re-inserting a hook libplacebo has disabled even when the errors are gone.
+	class DisableLatch
+	{
+	public:
+		void Note(const pl_render_errors& errors) { if (DisabledBy(errors)) disabled = true; }
+		bool Disabled() const { return disabled; }
+		void Reset() { disabled = false; }
+
+	private:
+		bool disabled = false;
+	};
+
+	// Returns false when `latch` is given and has latched a disable.
 	bool Needed(const std::vector<const pl_hook*>& hooks,
-		const pl_render_errors* errors = nullptr, enum pl_lut_type targetLut = PL_LUT_UNKNOWN);
+		const pl_render_errors* errors = nullptr, enum pl_lut_type targetLut = PL_LUT_UNKNOWN,
+		const DisableLatch* latch = nullptr);
 
 	class Hook
 	{

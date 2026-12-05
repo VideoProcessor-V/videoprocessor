@@ -36,6 +36,31 @@
 // warped source) for A/B and as the fallback.
 namespace DejudderRendered
 {
+	// The shader's field grid pitch in source pixels (field_vector's FIELD_PITCH default).
+	constexpr float kFieldPitchPx = 16.0f;
+
+	// POD1-M6 / LS-MO-CONS item 1: the exact cell pitch of a grid texture, from the extent it covers and its size.
+	// A power-of-two block whose cell count matches the grid wins; otherwise the plain ratio. Shared by
+	// FrameInterpolator (estimate pixels) and the rendered warp (source pixels, label grid).
+	inline void DeriveGridPitch(int extentW, int extentH, int gridW, int gridH, float pitchOut[2])
+	{
+		if (gridW <= 0 || gridH <= 0 || extentW <= 0 || extentH <= 0)
+		{
+			pitchOut[0] = pitchOut[1] = 1.0f;
+			return;
+		}
+		for (int b = 1; b <= 256; b <<= 1)
+		{
+			if ((extentW + b - 1) / b == gridW && (extentH + b - 1) / b == gridH)
+			{
+				pitchOut[0] = pitchOut[1] = static_cast<float>(b);
+				return;
+			}
+		}
+		pitchOut[0] = static_cast<float>(extentW) / static_cast<float>(gridW);
+		pitchOut[1] = static_cast<float>(extentH) / static_cast<float>(gridH);
+	}
+
 	struct Geometry
 	{
 		pl_rect2df sourceCrop{};   // source pixels libplacebo maps onto...

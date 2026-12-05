@@ -382,6 +382,12 @@ struct VpvGuiHost::Detail
 			state.lastSyncedQueueDelayBudgetMs != desiredBudgetMs)
 		{
 			VpvCalls::SetQueueDelayBudget(renderer, desiredBudgetMs);
+			// CFB-LAT: say where the delay came from (the default standard, or a [queue] section's own value).
+			if (desiredBudgetMs > 0)
+			{
+				DebugLog::Log("Queue: delay budget %d ms (source: %s)", desiredBudgetMs,
+					advice.queue.latencyIsStandardDefault ? "default standard" : "[queue] section");
+			}
 			state.lastSyncedQueueDelayRenderer = renderer;
 			state.lastSyncedQueueDelayBudgetMs = desiredBudgetMs;
 		}

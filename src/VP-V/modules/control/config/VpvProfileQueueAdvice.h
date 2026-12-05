@@ -31,6 +31,10 @@ namespace Vpv
 		{
 			bool hasTargetLatencyMs = false;
 			int targetLatencyMs = 0;
+			// CFB-LAT: a section decided the delay (explicit value, or a variant's own target_frames switched it off).
+			bool latencyDecided = false;
+			// CFB-LAT: the delay is the VP-V standard default (nothing in the configuration set it); logged as such.
+			bool latencyIsStandardDefault = false;
 			bool hasLowLatencyPath = false;
 			bool lowLatencyPath = false;
 		};

@@ -54,6 +54,13 @@ namespace
 		p.Commit(c, ids);
 		p.targetLeadMs = targetLeadMs;
 	}
+
+	// SW-OUTPUT S05 N5: the precondition of the depth-hysteresis asserts (two depths the settle logic can move
+	// between). Kept as one predicate so its negative control exercises exactly what the precondition asserts.
+	bool DistinctChainDepths(const RenderAhead::ChainDepth& a, const RenderAhead::ChainDepth& b)
+	{
+		return a != b;
+	}
 }
 
 namespace VpvTests
@@ -1184,9 +1191,14 @@ namespace VpvTests
 		}
 
 		// P7-18 (05-#25): Dynamic cadence transitions (24p -> 60p -> 24p on a 60 Hz display)
-		// with swapchain buffer-depth hysteresis: transient glitches shorter than kChainSettleSeconds
-		// must NOT settle/recreate the chain, while sustained cadence transitions invalidate GateEpoch,
-		// settle ChainDepth cleanly, and hand off smoothly between matched-rate and 2.5x extras chains.
+		// with swapchain buffer-depth hysteresis, at the POLICY level only (SW-OUTPUT S05 N5): it drives the
+		// policy helpers (ChainDepthFor, HostSteps::ChainDepthSettled, GateEpoch::Changed) and the extension's
+		// PlanPresent / AfterPresent seams; no swapchain is created or recreated here. Checked: a transient glitch
+		// shorter than kChainSettleSeconds does not settle the depth, a sustained transition invalidates GateEpoch
+		// and settles ChainDepth, and the presenter hands off between matched-rate and the 2.5x extras schedule.
+		// The depth hysteresis asserts need depth24 != depth60: that is a PRECONDITION of this test (asserted), not a
+		// condition that silently skips them (S05 N5: they sat inside `if (depth24 != depth60)` and were skipped
+		// whenever the depths were equal). DistinctChainDepthsPreconditionFailsOnEqualDepths is its negative control.
 		TEST_METHOD(DynamicCadenceTransitions24To60To24AndBufferHysteresis)
 		{
 			PresenterExtension ext;
@@ -1207,28 +1219,27 @@ namespace VpvTests
 			// Negative control (hysteresis): brief 60p glitch (< kChainSettleSeconds) must NOT trigger chain settlement.
 			const RenderAhead::ChainDepth depth24 = RenderAhead::ChainDepthFor(true, false, ratio24);
 			const RenderAhead::ChainDepth depth60 = RenderAhead::ChainDepthFor(true, false, ratio60);
+			// Precondition (S05 N5): the 24p extras chain (ratio 2.5: MaxExtras 2, SwapchainBuffers(2.5) buffers and
+			// kQueuedFrameLatency) differs from the matched-rate 60p chain (MaxExtras 0: the default depth). If a policy
+			// change made them equal, the hysteresis below would test nothing: fail instead of skipping.
+			Assert::IsTrue(DistinctChainDepths(depth24, depth60),
+				L"precondition: the 24p@60 and 60p@60 chain depths differ (else the hysteresis asserts are vacuous)");
 			double wantedSince = -1.0;
-			if (!(depth24 == depth60))
-			{
-				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth60, 10.0, ratio60, false));
-				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(
-					wantedSince, depth24, depth60, 10.0 + RenderAhead::HostSteps::kChainSettleSeconds - 0.1, ratio60, false),
-					L"transient cadence blip below kChainSettleSeconds must not settle chain depth");
-				// Glitch ends, cadence returns to 24p: timer resets cleanly.
-				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth24, 10.95, ratio24, false));
-				Assert::AreEqual(-1.0, wantedSince, 1e-9, L"returning to current depth resets hysteresis timer");
-			}
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth60, 10.0, ratio60, false));
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(
+				wantedSince, depth24, depth60, 10.0 + RenderAhead::HostSteps::kChainSettleSeconds - 0.1, ratio60, false),
+				L"transient cadence blip below kChainSettleSeconds must not settle chain depth");
+			// Glitch ends, cadence returns to 24p: timer resets cleanly.
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth24, 10.95, ratio24, false));
+			Assert::AreEqual(-1.0, wantedSince, 1e-9, L"returning to current depth resets hysteresis timer");
 
 			// Phase 2: Sustained transition 24p -> 60p@60Hz (matched rate).
 			Assert::IsTrue(p.epoch.Changed(1, ratio60), L"24p -> 60p transition must invalidate gate epoch");
-			if (!(depth24 == depth60))
-			{
-				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth60, 20.0, ratio60, false));
-				Assert::IsTrue(RenderAhead::HostSteps::ChainDepthSettled(
-					wantedSince, depth24, depth60, 20.0 + RenderAhead::HostSteps::kChainSettleSeconds, ratio60, false),
-					L"sustained 60p transition must settle chain depth after kChainSettleSeconds");
-				p.chainDepth = depth60;
-			}
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth60, 20.0, ratio60, false));
+			Assert::IsTrue(RenderAhead::HostSteps::ChainDepthSettled(
+				wantedSince, depth24, depth60, 20.0 + RenderAhead::HostSteps::kChainSettleSeconds, ratio60, false),
+				L"sustained 60p transition must settle chain depth after kChainSettleSeconds");
+			p.chainDepth = depth60;
 			p.matchedRate.enabled = true;
 			p.matchedRate.sourceHz = 60.0;
 			p.matchedRate.displayHz = 60.0;
@@ -1267,6 +1278,24 @@ namespace VpvTests
 				Assert::IsFalse(p.matchedRate.active, L"returning to 24p@60Hz must exit matched-rate mode cleanly");
 				Assert::IsFalse(p.schedule.Active(), L"uncommitted non-matched frame breaks matched-rate chain cleanly");
 			}
+		}
+
+		// SW-OUTPUT S05 N5, negative control of the precondition above: with EQUAL depths it fails (it no longer skips).
+		// Equal depths arise from the policy itself: render_ahead off, or low latency, gives the default depth at every
+		// ratio (ChainDepthFor), so 24p@60 and 60p@60 then share one depth. The positive case is the test's own pair.
+		TEST_METHOD(DistinctChainDepthsPreconditionFailsOnEqualDepths)
+		{
+			const double ratio24 = 60.0 / 24.0;
+			const double ratio60 = 60.0 / 60.0;
+			const RenderAhead::ChainDepth off24 = RenderAhead::ChainDepthFor(false, false, ratio24);
+			const RenderAhead::ChainDepth off60 = RenderAhead::ChainDepthFor(false, false, ratio60);
+			Assert::IsFalse(DistinctChainDepths(off24, off60), L"render_ahead off: equal depths fail the precondition");
+			const RenderAhead::ChainDepth low24 = RenderAhead::ChainDepthFor(true, true, ratio24);
+			const RenderAhead::ChainDepth low60 = RenderAhead::ChainDepthFor(true, true, ratio60);
+			Assert::IsFalse(DistinctChainDepths(low24, low60), L"low latency: equal depths fail the precondition");
+			// Positive: the dynamic-cadence test's own pair differs.
+			Assert::IsTrue(DistinctChainDepths(RenderAhead::ChainDepthFor(true, false, ratio24),
+				RenderAhead::ChainDepthFor(true, false, ratio60)));
 		}
 	};
 }

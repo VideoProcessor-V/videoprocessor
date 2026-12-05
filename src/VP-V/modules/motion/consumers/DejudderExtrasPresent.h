@@ -322,6 +322,8 @@ namespace Vpv
 			const size_t& renderAheadBudgetCredit;
 
 			ExtrasHostCalls* calls = nullptr;
+			// SCO-O-1: libplacebo disabled the repair hook (latched by the host); null = never latched.
+			const OutputEncodingRepair::DisableLatch* repairLatch = nullptr;
 		};
 
 		// One line per 5 s while render-ahead queues extras (formerly Impl::LogRenderAhead).

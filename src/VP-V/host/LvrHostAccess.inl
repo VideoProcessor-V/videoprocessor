@@ -414,7 +414,8 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		sourceRebase.Kernel(),
 		DisplayLutSignature(),
 		fallbacks.Heading(),
-		pipelineSlots
+		pipelineSlots,
+		&outputFinish.RepairLatch()
 	};
 	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
 }
@@ -686,7 +687,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		textureRestoreLogged,
 		textureRestore.LastP11EnergyFallback(),
 		shaderStatusMutex,
-		activeCustomShaders
+		activeCustomShaders,
+		pipelineSlots.OriginalPathway()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 }
@@ -776,6 +778,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 	pin.sourceHz = dejudderSourceHz;
 	pin.gpu = d3d11 ? d3d11->gpu : nullptr;
 	pin.dejudderPresent = dejudder != nullptr;
+	pin.vectorDemand = vpvSettings.vectorDemand;   // MOA-9
 	pin.dejudderEstimating = dejudder &&
 		(dejudderReason == DejudderPolicy::Reason::Active ||
 		 dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
@@ -1108,7 +1111,8 @@ namespace VpvLvrHelpers
 			i.dejudderNextTextures,
 			i.dejudderAhead,
 			i.renderAheadBudgetCredit,
-			&calls
+			&calls,
+			&i.outputFinish.RepairLatch()
 		};
 		return Vpv::Dejudder::PresentExtras(host, i.dejudderExtras, f);
 	}
@@ -1461,6 +1465,7 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return;
+	s->vpUploadedRepr = VpvUploadedRepr{};
 	s->customHooks.Clear();
 	s->dynamicDrive.Release();
 	s->sdrToneShape.Clear();
@@ -1569,6 +1574,22 @@ bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses
 	billSceneAnalyses = s->vpv.sourceAnalysis.sceneDetector12.AnalysisCount();
 	u7UnknownFallbackEngaged = s->fallbacks.Engaged("input.scene_cut_u7_unknown");
 	return true;
+}
+
+const void* VpvHostAccess::PrepareSceneLiveHost(const void* h) noexcept
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return nullptr;
+	try
+	{
+		s->frameAnalysis.Owner(s).Configure(false);
+	}
+	catch (...)
+	{
+		return nullptr;
+	}
+	return s;
 }
 
 void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
@@ -2276,6 +2297,10 @@ void VpvHostAccess::OnFrameDequeued(
 	s->pulldownFilmHz = dequeuedMeta.filmHz;
 	s->fileFrameSource = dequeuedMeta.fileFrame;
 
+	// Fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows, on the VP-V pathway only (this spot also runs on
+	// the Original pathway; the blob stays published until the first VP-V frame after a return).
+	if (!s->pipelineSlots.OriginalPathway())
+		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
@@ -2594,6 +2619,47 @@ bool VpvHostAccess::PrepareRawPayload(
 	return true;
 }
 
+namespace
+{
+	constexpr uint16_t kSceneSeamConsumerId = 0x5343u;   // "SC": unique consumer id for the scene seam's U7 demand (0x444E dither, 0x0600 LED)
+
+	// P6-CUTLAW (prod): on default config (analysis_lane off) U7 has no lane, so the seam raises one (never changes the configuration).
+	void EnsureSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* host, const void* owner)
+	{
+		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+		if (!host || !demand)
+			return;
+		const uint64_t erasures = demand->ExternalErasures(host);
+		if (sa.billSceneDemandActive && sa.billSceneDemandHost == host && sa.billSceneDemandErasures == erasures)
+			return;
+		if (sa.billSceneDemandActive && sa.billSceneDemandHost != nullptr && sa.billSceneDemandHost != host)
+			demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		VpSkeleton::ConsumerDecl c;
+		c.id = kSceneSeamConsumerId;
+		c.name = "input.scene (scene cuts for Bill resets)";
+		VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 0);
+		VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 1);
+		const uint64_t before = demand->ExternalErasures(host);
+		demand->SetRaisingExternalDemand(host, owner, std::vector<VpSkeleton::ConsumerDecl>(1, c),
+			std::vector<VpSkeleton::ProductId>(), std::string("scene cuts (Bill resets)"));
+		sa.billSceneDemandActive = true;
+		sa.billSceneDemandHost = host;
+		sa.billSceneDemandErasures = before;
+	}
+
+	void ClearSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* owner)
+	{
+		if (!sa.billSceneDemandActive)
+			return;
+		if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+			if (sa.billSceneDemandHost != nullptr)
+				demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		sa.billSceneDemandActive = false;
+		sa.billSceneDemandHost = nullptr;
+		sa.billSceneDemandErasures = 0;
+	}
+}
+
 // VPV-GATED
 SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	void* h,
@@ -2612,7 +2678,11 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
+	{
+		if (ImplState* os = VpvHostStore::FindImpl(h))
+			ClearSceneSeamDemand(os->vpv.sourceAnalysis, os);
 		return SceneDetectorResult();
+	}
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return SceneDetectorResult{};
@@ -2636,6 +2706,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	static_cast<void>(timingTimestamp);
 	static_cast<void>(enabled);
 	sa.sceneDetectorSentinelArmed = true;
+	EnsureSceneSeamDemand(sa, s, s);   // the extension host key is the ImplState (NotifyLifecycle/NotifyFrame pass &s), not the Bill Impl h
 	const bool resyncFull = sa.sceneDetector12.ApplyResyncMask(
 		VpResync::TakeIfDriving(s->resync, s->resyncDrive, VpResync::Reader::SceneDetector),
 		sceneDetectorGeneration);
@@ -2911,6 +2982,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		s.vpUploadedSequence = 0;
 		s.vpUploadedPlanes[0] = pl_plane{};
 		s.vpUploadedPlanes[1] = pl_plane{};
+		s.vpUploadedRepr = VpvUploadedRepr{};
 	};
 
 	// Tunnel SDR passthrough repack (r210/R10b/R10l -> BGRA8) so libplacebo never endian-swaps 10-bit words.
@@ -3237,12 +3309,21 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	pl_frame& image)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
+	ImplState* s = VpvHostStore::FindImpl(h);
 	if (originalPathway)
+	{
+		if (s)
+			s->vpUploadedRepr = VpvUploadedRepr{};
 		return;
+	}
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
-	ImplState* s = VpvHostStore::FindImpl(h);
+	// A-1: Bill's batch restored the planes of an earlier upload (no VP-V upload attempt this draw). The record says what
+	// that texture is; a match re-applies its repr exactly as the upload frame did, anything else keeps Bill's repr.
+	const VpvUploadedRepr* const rec = s && !s->drawUploadAttempted && s->vpUploadedRepr.valid &&
+		image.num_planes == s->vpUploadedRepr.planes && image.planes[0].texture == s->vpUploadedRepr.tex0
+		? &s->vpUploadedRepr : nullptr;
 	bool rangeNotApplied = false;
 	const VideoFrameSampleRange preOverrideSampleRange =
 		image.repr.levels == PL_COLOR_LEVELS_FULL
@@ -3263,24 +3344,27 @@ void VpvHostAccess::FinishUploadedImageRepr(
 			image.repr.sys == PL_COLOR_SYSTEM_RGB;
 		// "GPU-unpacked RGB" is what the kernel produced this draw (drawUploadedRgbRaw), not that the payload is raw: a raw
 		// frame queued before a GPU failure is the CPU fallback's P010 or Bill's native upload, with their own repr.
-		const bool rgbRawUpload = !state.dolbyVisionTunnel && s && s->drawUploadAttempted && s->drawUploadedRgbRaw &&
+		const bool rgbRawUpload = !state.dolbyVisionTunnel && s && (rec ? rec->rgbRaw :
+			(s->drawUploadAttempted && s->drawUploadedRgbRaw &&
 			convertedPayload && Vpv::Capture::IsRaw(*convertedPayload) &&
-			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
+			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload))));
+		const bool cpuFallbackRepr = s && (rec ? rec->cpuFallback : (s->drawUploadAttempted && s->drawRgbCpuFallback));
 		if (rgbRawUpload)
 		{
 			// The kernel's texture carries the override in its repr (levels, depth and shift together).
-			const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-			VpvLvrHelpers::SetKernelRgbRepr(image, enc, s->drawRgbRange);
+			const VideoFrameEncoding enc = rec ? rec->rgbEncoding : Vpv::Capture::RawEncodingOf(*convertedPayload);
+			VpvLvrHelpers::SetKernelRgbRepr(image, enc, rec ? rec->rgbRange : s->drawRgbRange);
 		}
-		else if (s && s->drawUploadAttempted && s->drawRgbCpuFallback)
+		else if (cpuFallbackRepr)
 		{
 			// The in-flight frame's P010 from Bill's formatter: its own levels and bits, the matrix Bill already set from the state.
-			image.repr.levels = s->drawRgbCpuContract.sampleRange == VideoFrameSampleRange::FULL
+			const VideoFrameFormatterOutputContract& cc = rec ? rec->cpuContract : s->drawRgbCpuContract;
+			image.repr.levels = cc.sampleRange == VideoFrameSampleRange::FULL
 				? PL_COLOR_LEVELS_FULL
 				: PL_COLOR_LEVELS_LIMITED;
 			image.repr.bits.sample_depth = 16;
-			image.repr.bits.color_depth = s->drawRgbCpuContract.colorDepth;
-			image.repr.bits.bit_shift = s->drawRgbCpuContract.bitShift;
+			image.repr.bits.color_depth = cc.colorDepth;
+			image.repr.bits.bit_shift = cc.bitShift;
 		}
 		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
 		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
@@ -3314,6 +3398,10 @@ void VpvHostAccess::FinishUploadedImageRepr(
 
 	if (!s || s->pipelineSlots.OriginalPathway() || !s->drawUploadAttempted)
 		return;
+	// Recorded at every VP-V upload attempt (overwritten each time); Bill's restore of these planes re-reads it above.
+	s->vpUploadedRepr = VpvUploadedRepr{ true, image.planes[0].texture, image.num_planes, s->drawUploadedRgbRaw,
+		s->drawUploadedRgbRaw && convertedPayload ? Vpv::Capture::RawEncodingOf(*convertedPayload) : VideoFrameEncoding::UNKNOWN,
+		s->drawRgbRange, s->drawRgbCpuFallback, s->drawRgbCpuContract };
 	if (!s->drawUploadReused && !s->drawNativeRgbUpload && !s->drawUploadedRgbRaw &&
 		image.num_planes == 2)
 	{
@@ -3849,6 +3937,8 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 					// still live (render/conversion threads already joined above), so SkeletonModule never
 					// retains a stale pl_gpu pointer across ImplState address reuse and ComputeOnce logs
 					// its shutdown summary cleanly. Base RetireOutput()'s OnGpuReleased is then an idempotent no-op.
+					if (ImplState* bound = VpvHostStore::FindImpl(static_cast<void*>(rs->m_boundImpl)))
+						ClearSceneSeamDemand(bound->vpv.sourceAnalysis, bound);
 					VpvHostAccess::OnGpuReleased(static_cast<void*>(rs->m_boundImpl));
 				}
 				else
@@ -3874,7 +3964,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s);
 		s->motionLastStateReset.store(true, std::memory_order_release);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity("resync or source change");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
@@ -3885,8 +3975,8 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
-			"live queue reset (seek or skip)");
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
+			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }

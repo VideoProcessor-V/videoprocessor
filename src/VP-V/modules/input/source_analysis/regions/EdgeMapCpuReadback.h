@@ -366,6 +366,10 @@ if (li == 0u)
 			// Records the host's render pl_gpu from Lifecycle::GpuCreated (cleared by EdgeMapModule::Forget on GpuReleased/Shutdown).
 			void SetHostGpu(pl_gpu gpu) { hostGpu_ = gpu; }
 
+			// LN-4: the memo's discontinuity epoch (SkeletonMemo::Epoch(), the same source as KernelContext::epoch) for the frame about to be
+			// scheduled or taken; the ring keys every slot by (epoch, seq) so a restarted seq never takes a pre-discontinuity slot.
+			void SetEpoch(uint64_t epoch) { epoch_ = epoch; }
+
 			// Attaches a caller-owned IReadbackDevice (e.g. a CPU unit test fake) driving the exact same ReadbackRing +
 			// VramUsers contract. Declares declaredVramBytes under ProductVramUserId(kEdgeMap) when demanded_ && > 0.
 			void AttachExternalDevice(VpSkeleton::IReadbackDevice* device, uint8_t slots = kEdgeMapReadbackSlots,
@@ -419,7 +423,7 @@ if (li == 0u)
 					DeclareVram(device_.AllocatedBytes());
 				}
 				ring_->Poll();
-				if (ring_->HasPending(seq))
+				if (ring_->HasPending(seq, epoch_))
 					return true;
 				const uint64_t minKeep = seq > kEdgeMapCpuKeepFrames ? seq - kEdgeMapCpuKeepFrames : uint64_t(0);
 				ring_->EvictReadyOlderThan(minKeep);
@@ -427,7 +431,7 @@ if (li == 0u)
 					ring_->EvictOldestReady();
 				pendingSeq_ = seq;
 				pendingTex_ = edgeTex;
-				const bool submitted = ring_->Submit(VpSkeleton::kEdgeMap, seq);
+				const bool submitted = ring_->Submit(VpSkeleton::kEdgeMap, seq, epoch_);
 				pendingTex_ = nullptr;
 				return submitted;
 			}
@@ -468,7 +472,7 @@ if (li == 0u)
 					DeclareVram(blockSumsDevice_.AllocatedBytes());
 				}
 				ring_->Poll();
-				if (ring_->HasPending(seq))
+				if (ring_->HasPending(seq, epoch_))
 					return true;
 				const uint64_t minKeep = seq > kEdgeMapCpuKeepFrames ? seq - kEdgeMapCpuKeepFrames : uint64_t(0);
 				ring_->EvictReadyOlderThan(minKeep);
@@ -480,7 +484,7 @@ if (li == 0u)
 				pendingAy0_ = activeY0;
 				pendingAx1_ = activeX1;
 				pendingAy1_ = activeY1;
-				const bool submitted = ring_->Submit(VpSkeleton::kEdgeMap, seq);
+				const bool submitted = ring_->Submit(VpSkeleton::kEdgeMap, seq, epoch_);
 				pendingTex_ = nullptr;
 				return submitted;
 			}
@@ -508,13 +512,13 @@ if (li == 0u)
 				if (externalVramBytes_ > 0 && declaredVramBytes_ != externalVramBytes_)
 					DeclareVram(externalVramBytes_);
 				ring_->Poll();
-				if (ring_->HasPending(seq))
+				if (ring_->HasPending(seq, epoch_))
 					return true;
 				const uint64_t minKeep = seq > kEdgeMapCpuKeepFrames ? seq - kEdgeMapCpuKeepFrames : uint64_t(0);
 				ring_->EvictReadyOlderThan(minKeep);
 				if (!ring_->HasFreeSlot())
 					ring_->EvictOldestReady();
-				return ring_->Submit(VpSkeleton::kEdgeMap, seq);
+				return ring_->Submit(VpSkeleton::kEdgeMap, seq, epoch_);
 			}
 
 			// Non-blocking poll + take for the kEdgeMap CPU owner fill.
@@ -534,10 +538,10 @@ if (li == 0u)
 						const uint8_t* b = static_cast<const uint8_t*>(p);
 						outBytes.assign(b, b + n);
 					}
-				}, kEdgeMapCpuKeepFrames);
+				}, kEdgeMapCpuKeepFrames, epoch_);
 				if (taken && !outBytes.empty())
 					return true;
-				if (ring_->HasInFlight(seq) || ring_->HasReady(seq))
+				if (ring_->HasInFlight(seq, epoch_) || ring_->HasReady(seq, epoch_))
 				{
 					outPending = true;
 					outReason = "edge_map CPU: readback in flight";
@@ -575,8 +579,8 @@ if (li == 0u)
 			{
 				return ring_ ? ring_->Counters() : VpLaneProducts::ReadbackCounters();
 			}
-			bool HasInFlight(uint64_t seq) const { return ring_ && ring_->HasInFlight(seq); }
-			bool HasReady(uint64_t seq) const { return ring_ && ring_->HasReady(seq); }
+			bool HasInFlight(uint64_t seq) const { return ring_ && ring_->HasInFlight(seq, epoch_); }
+			bool HasReady(uint64_t seq) const { return ring_ && ring_->HasReady(seq, epoch_); }
 			bool Active() const { return (externalDevice_ != nullptr && ring_ != nullptr) || blockSumsDevice_.Active() || device_.Active(); }
 			int Width() const { return blockSumsDevice_.Active() ? blockSumsDevice_.GridWidth() : device_.Width(); }
 			int Height() const { return blockSumsDevice_.Active() ? blockSumsDevice_.GridHeight() : device_.Height(); }
@@ -618,6 +622,7 @@ if (li == 0u)
 			}
 
 			bool demanded_ = false;
+			uint64_t epoch_ = 0;   // LN-4: set by SetEpoch before each schedule / take
 			pl_gpu hostGpu_ = nullptr;
 			pl_gpu deviceGpu_ = nullptr;
 			LedDrive::NativeCopyReadbackDevice device_;

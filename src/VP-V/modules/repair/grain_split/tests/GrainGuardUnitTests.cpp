@@ -21,8 +21,11 @@ namespace GrainGuardUnitTestsNs
 {
 	using namespace GrainSplit::Guard;
 
-	// Pre-fix unguarded ternary violation formula used purely as an in-test negative control
-	// to prove that the planted NaN input genuinely fails open without the PROD-BUG-1 fix.
+	// DOCUMENTATION ONLY (SW-REPAIR S03 N13): the pre-fix unguarded ternary violation formula, kept to show that the planted
+	// NaN input fails open without the PROD-BUG-1 fix. It is a test-local copy, so a check on it cannot fail whatever
+	// production does; it is NOT the negative control. The control that can fail feeds the same planted inputs to the
+	// production GrainSplit::Guard::Violation / Step against a clean baseline that must not trip
+	// (NonFiniteAndNegativeSumsTripFailClosedWithNegativeControl, "production negative control").
 	double UnguardedViolationBaseline(const double* o)
 	{
 		double v = 0.0;
@@ -125,12 +128,50 @@ namespace VideoProcessorTest
 			const double negInf = -std::numeric_limits<double>::infinity();
 			const double badVals[3] = { nan, posInf, negInf };
 
-			// Mandatory in-test negative control: pre-fix unguarded formula on o[1] = NaN produces NaN and fails OPEN!
+			// Documentation (S03 N13: relabelled, it is NOT the negative control; it checks a test-local copy and cannot fail):
+			// the pre-fix unguarded formula on o[1] = NaN produces NaN and fails OPEN.
 			{
 				const double planted[kSums] = { 100.0, nan, 0.0, 0.0, 0.0, 100.0, 100.0 };
 				const double badV = UnguardedViolationBaseline(planted);
-				Assert::IsTrue(std::isnan(badV), L"negative control: unguarded formula propagates NaN");
-				Assert::IsFalse(badV > 1.0, L"negative control: unguarded formula fails OPEN (NaN > 1.0 is false)");
+				Assert::IsTrue(std::isnan(badV), L"documentation: unguarded formula propagates NaN");
+				Assert::IsFalse(badV > 1.0, L"documentation: unguarded formula fails OPEN (NaN > 1.0 is false)");
+			}
+
+			// S03 N13 production negative control: a mutation of the production guard's INPUT that must trip.
+			// Clean baseline kClean = { 100, 100, 0, 10, 10, 100, 100 }: L = sqrt(100 / 100) = 1, drop = max(1 - L, -0 / 100) = 0,
+			// rise = L - 1 = 0, freeze = 10 / sqrt(100 * 100) - 10 / sqrt(100 * 100) = 0, so Violation(kClean) = 0 exactly (every
+			// step is exact in binary floating point) and Step neither trips nor moves the weight. Then each slot alone is mutated
+			// (NaN, +Inf, -Inf; -1 in the squared-energy slots 0, 1, 5, 6) and the production guard must return
+			// kNonFiniteViolation and trip. This fails on a guard that ignores a slot (the mutant stays at 0: no trip), on the
+			// pre-fix formula (NaN: no trip, see the documentation above) and on a guard that trips unconditionally (the clean
+			// baseline trips).
+			{
+				const double kClean[kSums] = { 100.0, 100.0, 0.0, 10.0, 10.0, 100.0, 100.0 };
+				Assert::AreEqual(0.0, Violation(kClean), 0.0, L"production control: the clean baseline's violation is exactly 0");
+				bool onClean = false;
+				double wClean = 1.0;
+				Assert::IsFalse(Step(Violation(kClean), 0.25, 0.05, onClean, wClean), L"production control: the clean baseline does not trip");
+				Assert::IsFalse(onClean, L"production control: the clean baseline leaves the guard off");
+				Assert::AreEqual(1.0, wClean, 0.0, L"production control: the clean baseline keeps the weight at 1");
+				for (int slot = 0; slot < kSums; ++slot)
+				{
+					const bool squared = slot == 0 || slot == 1 || slot == 5 || slot == 6;
+					const double mutations[4] = { nan, posInf, negInf, -1.0 };
+					const int count = squared ? 4 : 3;
+					for (int m = 0; m < count; ++m)
+					{
+						double o[kSums];
+						for (int i = 0; i < kSums; ++i)
+							o[i] = kClean[i];
+						o[slot] = mutations[m];
+						const double v = Violation(o);
+						Assert::AreEqual(kNonFiniteViolation, v, 0.0, L"production control: the mutated slot reaches the guard (sentinel)");
+						bool on = false;
+						double w = 1.0;
+						Assert::IsTrue(Step(v, 0.25, 0.05, on, w), L"production control: the mutated input trips the production Step");
+						Assert::IsTrue(on && w < 1.0, L"production control: the trip latches and lowers the weight");
+					}
+				}
 			}
 
 			// Every non-finite value in every slot o[0..6] must return finite kNonFiniteViolation (> 1.0) and trip Step fail-closed.

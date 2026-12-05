@@ -50,15 +50,17 @@ namespace VideoProcessorTest
 
 		struct WorkerRig
 		{
-			CameraLinkTest::Rig rig;
+			CameraLinkTest::Rig rig;   // `dims` below (P-CAMERA-ACQUIRE Addendum 2: the P7 slot is sized from the picture)
 			CameraLink::CameraRecordPool pool;
 			CameraLink::FitCounters counters;
 			CameraLink::CameraFitProducer producer;
 			std::unique_ptr<CameraLink::CameraFitWorker> worker;
 
 			// `withField`: the bridge target gets the field product's storage (the production wiring); false = no field source.
-			explicit WorkerRig(bool withField = true, std::function<void(CameraLink::CameraFitEnv&)> edit = {})
-				: pool(rig.Ring()), producer(CameraModel::Config(), &counters)
+			// `dims`: the picture the graph is built for; the synthetic fields' picture by default (the fit's 240 x 135 blocks ride in P7).
+			explicit WorkerRig(bool withField = true, std::function<void(CameraLink::CameraFitEnv&)> edit = {},
+				const VpSkeleton::Dims& dims = CameraLinkTest::SynthDims())
+				: rig(2, dims), pool(rig.Ring()), producer(CameraModel::Config(), &counters)
 			{
 				CameraLink::TimingFacts tf;
 				tf.measuredSourceHz = 24.0;
@@ -147,11 +149,16 @@ namespace VideoProcessorTest
 		TEST_METHOD(ARealTenEightyAheadFieldFitsItsDeclaredProduct)
 		{
 			// audit4 MUST 1: the ahead field is the engine's native cell grid of the rig's source size, cells of 8 px (240 x 135 at 1080).
-			WorkerRig w;
+			WorkerRig w(true, {}, CameraLinkTest::Dims1080());
 			w.rig.PublishInputs(1);
 			const VpSkeleton::Dims dims = CameraLinkTest::Settings().dims;
 			const int cw = static_cast<int>((dims.width + 7) / 8), ch = static_cast<int>((dims.height + 7) / 8);
 			CameraLink::CameraFitJob job = CameraLinkTest::PanJob(1, 10.0);
+			// P-CAMERA-ACQUIRE Addendum 2: as in production (CameraLinkCore's ahead jobs), the record's per-block outputs go on the 16-px
+			// consumer grid of the picture (RegridToConsumerGrid), so P7's 1080 slot holds them; the field stays native.
+			job.ahead = true;
+			job.outGridW = static_cast<int>((dims.width + 15) / 16);
+			job.outGridH = static_cast<int>((dims.height + 15) / 16);
 			auto f = std::make_shared<CameraLink::FieldCopy>(MakeField(cw, ch, 8.0, true));
 			f->seq = 1;
 			f->pairFrom = 0;
@@ -201,6 +208,12 @@ namespace VideoProcessorTest
 				f->seq = 1;
 				f->stamp = job.field->stamp;
 				job.field = f;
+				// P-CAMERA-ACQUIRE Addendum 2: the record's per-block outputs go on the picture's 16-px consumer grid (as CameraLinkCore's
+				// ahead jobs do), so P7 itself fits its slot and only the FIELD is too big (the miss under test).
+				const VpSkeleton::Dims dims = CameraLinkTest::SynthDims();
+				job.ahead = true;
+				job.outGridW = static_cast<int>((dims.width + 15) / 16);
+				job.outGridH = static_cast<int>((dims.height + 15) / 16);
 				w.worker->ProcessJob(job);
 				Assert::IsFalse(w.Field()->StateOf(1) == VpSkeleton::SlotState::Published, L"too big: not published");
 				Assert::AreEqual(uint64_t(1), w.counters.fieldUndersized.load());

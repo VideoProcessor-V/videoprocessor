@@ -21,6 +21,35 @@ namespace VpLaneProducts
 		// P11's terms the shader reads: S0 (mean code), S3 (mean PQ), S4 (coverage, grain N).
 		constexpr size_t kS0Term = 0, kS3Term = 3, kS4Term = 4;
 		constexpr size_t kHistoryKept = 16;
+
+		// LN-7: the frame-level fallback code (16-bit scale) over the picture rect only, so letterbox/pillarbox bars do not bias it.
+		// P4's own mean covers the full frame; its (v2) 32 x 18 cell means are on the same code scale, so the picture mean is the
+		// mean of the cells that lie wholly inside the picture rect (cell bounds as SourceStats: floor(g * extent / grid)).
+		// No usable grid, an empty picture, a picture that is the whole frame, or no cell inside it: the full-frame mean (unchanged).
+		uint32_t PictureMeanCode(const SourceStatsRecord& rec, int w, int h, const RegionEvidence::Rect& pic)
+		{
+			namespace SS = VpUnit::SourceStats;
+			if (rec.gridFound == 0 || pic.Empty() || w <= 0 || h <= 0)
+				return rec.mean;
+			if (pic.left <= 0 && pic.top <= 0 && pic.right >= w && pic.bottom >= h)
+				return rec.mean;
+			uint64_t sum = 0, n = 0;
+			for (uint32_t gy = 0; gy < SS::kGridRows; ++gy)
+			{
+				const uint64_t y0 = uint64_t(gy) * uint64_t(h) / SS::kGridRows, y1 = uint64_t(gy + 1u) * uint64_t(h) / SS::kGridRows;
+				if (int64_t(y0) < int64_t(pic.top) || int64_t(y1) > int64_t(pic.bottom))
+					continue;
+				for (uint32_t gx = 0; gx < SS::kGridCols; ++gx)
+				{
+					const uint64_t x0 = uint64_t(gx) * uint64_t(w) / SS::kGridCols, x1 = uint64_t(gx + 1u) * uint64_t(w) / SS::kGridCols;
+					if (int64_t(x0) < int64_t(pic.left) || int64_t(x1) > int64_t(pic.right))
+						continue;
+					sum += rec.cells[gy * SS::kGridCols + gx];
+					++n;
+				}
+			}
+			return n == 0 ? rec.mean : uint32_t((sum + n / 2u) / n);
+		}
 	}
 
 	VpSkeleton::ProductTexLayout LightLevelKernel::Layout(VpSkeleton::Dims dims) const
@@ -133,23 +162,23 @@ namespace VpLaneProducts
 		return false;
 	}
 
-	bool LightLevelKernel::FullRecorded(uint64_t seq) const
+	bool LightLevelKernel::FullRecorded(uint64_t epoch, uint64_t seq) const
 	{
 		for (const auto& e : m_history)
-			if (e.first == seq)
-				return e.second;
+			if (e.epoch == epoch && e.seq == seq)
+				return e.full;
 		return false;
 	}
 
-	void LightLevelKernel::Record(uint64_t seq, bool full)
+	void LightLevelKernel::Record(uint64_t epoch, uint64_t seq, bool full)
 	{
 		for (auto& e : m_history)
-			if (e.first == seq)
+			if (e.epoch == epoch && e.seq == seq)
 			{
-				e.second = full;
+				e.full = full;
 				return;
 			}
-		m_history.push_back(std::make_pair(seq, full));
+		m_history.push_back(HistoryEntry{ epoch, seq, full });
 		if (m_history.size() > kHistoryKept)
 			m_history.erase(m_history.begin());
 	}
@@ -201,7 +230,7 @@ namespace VpLaneProducts
 		const GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);
 		SourceStatsRecord rec;
 		if (p4 != nullptr && !p4->missing && ReadSourceStats(p4->cpu, p4->cpuBytes, &rec) && rec.pixelCount > 0)
-			aplCode = double(rec.mean) / 64.0;
+			aplCode = double(PictureMeanCode(rec, w, h, c.picture)) / 64.0;   // LN-7: picture rect, bars excluded
 		float frameJ = 0.0f, frameV = 0.0f;
 		if (aplCode >= 0.0)
 		{
@@ -218,7 +247,7 @@ namespace VpLaneProducts
 		// The one-pole state: the product's own frame seq - 1, only when it was made in the full mode and is another texture.
 		pl_tex prev = c.OwnPrev(0);
 		const bool usePrev = full && c.seq > 0 && prev != nullptr && prev != c.out[0] && prev->params.w == g.gw &&
-			prev->params.h == g.gh && FullRecorded(c.seq - 1);
+			prev->params.h == g.gh && FullRecorded(c.epoch, c.seq - 1);
 		m_resetUnexpected = full && !usePrev && !m_history.empty();
 		m_lastFull = full;
 		m_lastUsedPrev = usePrev;
@@ -230,21 +259,61 @@ namespace VpLaneProducts
 		else
 			m_frameWhy.clear();
 
-		const int grid[2] = { g.gw, g.gh }, radius = kern.radius, reset = usePrev ? 0 : 1, mode = full ? 0 : 1;
-		const float sigma = float(kern.sigmaBlocks), gate = m_gate, frameConf = float(p.frameLevelConf);
-		const float frameVOut = full ? 0.0f : frameV;
-		const pl_shader_var vars[10] = { { pl_var_ivec2("ll_grid"), grid, true }, { pl_var_float("ll_sigma"), &sigma, true },
-			{ pl_var_int("ll_radius"), &radius, true }, { pl_var_float("ll_frame_j"), &frameJ, true },
-			{ pl_var_float("ll_gate"), &gate, true }, { pl_var_int("ll_reset"), &reset, true },
-			{ pl_var_float("ll_alpha"), &alpha, true }, { pl_var_int("ll_mode"), &mode, true },
-			{ pl_var_float("ll_frame_v"), &frameVOut, true }, { pl_var_float("ll_frame_conf"), &frameConf, true } };
-		const pl_shader_desc desc[6] = { VpvGpu::Sampled("re_s0", full ? s0 : m_dummy[0]), VpvGpu::Sampled("re_s3", full ? s3 : m_dummy[1]),
-			VpvGpu::Sampled("re_s4", full ? s4 : m_dummy[2]), VpvGpu::Sampled("ll_prev", usePrev ? prev : m_dummy[3]),
-			VpvGpu::Sampled("light_level_lut", m_lutTex), VpvGpu::Storage("ll_out", c.out[0]) };
-		if (!VpvGpu::Pass(c.dispatch, "VideoProcessor P12 light level blocks", m_header, m_body.c_str(), desc, 6, vars, 10,
-				(g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
+		PassIn in = { c.dispatch, c.timer, g.gw, g.gh, full ? s0 : m_dummy[0], full ? s3 : m_dummy[1], full ? s4 : m_dummy[2],
+			usePrev ? prev : m_dummy[3], c.out[0], frameJ, full ? 0.0f : frameV, float(p.frameLevelConf), alpha, float(kern.sigmaBlocks),
+			kern.radius, usePrev ? 0 : 1, full ? 0 : 1 };
+		if (!RunPass(in))
 			return Fail(c, "P12: the block pass failed to build or dispatch");
-		Record(c.seq, full);
+		Record(c.epoch, c.seq, full);
+		return true;
+	}
+
+	bool LightLevelKernel::RunPass(const PassIn& in)
+	{
+		const int grid[2] = { in.gw, in.gh };
+		const float gate = m_gate;
+		const pl_shader_var vars[10] = { { pl_var_ivec2("ll_grid"), grid, true }, { pl_var_float("ll_sigma"), &in.sigma, true },
+			{ pl_var_int("ll_radius"), &in.radius, true }, { pl_var_float("ll_frame_j"), &in.frameJ, true },
+			{ pl_var_float("ll_gate"), &gate, true }, { pl_var_int("ll_reset"), &in.reset, true },
+			{ pl_var_float("ll_alpha"), &in.alpha, true }, { pl_var_int("ll_mode"), &in.mode, true },
+			{ pl_var_float("ll_frame_v"), &in.frameVOut, true }, { pl_var_float("ll_frame_conf"), &in.frameConf, true } };
+		const pl_shader_desc desc[6] = { VpvGpu::Sampled("re_s0", in.s0), VpvGpu::Sampled("re_s3", in.s3),
+			VpvGpu::Sampled("re_s4", in.s4), VpvGpu::Sampled("ll_prev", in.prev),
+			VpvGpu::Sampled("light_level_lut", m_lutTex), VpvGpu::Storage("ll_out", in.out) };
+		return VpvGpu::Pass(in.dispatch, "VideoProcessor P12 light level blocks", m_header, m_body.c_str(), desc, 6, vars, 10,
+			(in.gw + 7) / 8, (in.gh + 7) / 8, 0, 8, 8, in.timer);
+	}
+
+	bool LightLevelKernel::RunCrop(pl_gpu gpu, const CropRun& run, std::string& why)
+	{
+		namespace LB = LightLevel::Blocks;
+		if (run.dispatch == nullptr || gpu == nullptr || run.out == nullptr || run.s0 == nullptr || run.s3 == nullptr || run.s4 == nullptr
+			|| run.rectW <= 0 || run.rectH <= 0 || run.B <= 0 || run.gw <= 0 || run.gh <= 0)
+		{
+			why = "P12 crop: incomplete inputs";
+			return false;
+		}
+		if (m_header.empty())
+		{
+			m_header = HeaderGlsl();
+			m_body = BodyGlsl();
+		}
+		if (!EnsureDummy(gpu) || !EnsureLut(gpu))
+		{
+			why = "P12 crop: no stand-in or LUT texture (" + m_error + ")";
+			return false;
+		}
+		LB::Params p = LB::ParamsFor(run.rectW, run.rectH, RegionEvidence::Rect(), run.B);   // the rect IS the picture
+		p.frameRateHz = m_frameRateHz;
+		const LB::Kernel kern = LB::KernelFor(p);
+		PassIn in = { run.dispatch, run.timer, run.gw, run.gh, run.s0, run.s3, run.s4, run.prev != nullptr ? run.prev : m_dummy[3], run.out,
+			0.0f, 0.0f, float(p.frameLevelConf), float(LB::TemporalAlpha(p)), float(kern.sigmaBlocks), kern.radius,
+			run.prev != nullptr ? 0 : 1, 0 };
+		if (!RunPass(in))
+		{
+			why = "P12 crop: the block pass failed to build or dispatch";
+			return false;
+		}
 		return true;
 	}
 
