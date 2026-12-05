@@ -376,6 +376,11 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
 		int left, int top, int right, int bottom)
 	{
+		// Host call order: the look-ahead walk runs BEFORE the render's AutoFactors. After a Discontinuity() or SetFrameBound()
+		// the era is already new but AutoFactors has not yet consumed autoReset and will start the ahead era (BeginAheadEra).
+		// Walking now would read the queue in the old state and again after that reset (a duplicate); skip until it is consumed.
+		// autoReset is a std::atomic<bool>: written release by the reset side, exchanged acq_rel by the consumer.
+		if (autoReset.load(std::memory_order_acquire)) return;
 		const uint64_t curEpoch = epoch.load(std::memory_order_acquire);
 		if (aheadSeenEpoch != curEpoch)
 			BeginAheadEra(curEpoch);
