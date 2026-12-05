@@ -58,7 +58,9 @@ namespace RendererExtension
 	// ---- Lifecycle -------------------------------------------------------------------------
 	enum class Lifecycle { GpuCreated, GpuReleased, SettingsApplied, DisplayChange, StateAccepted, StateRefused, Shutdown,
 		QueueDepth /* value = frames the render-ahead plan keeps ahead of the present (a fact; change-only on the receiver) */ };
-	// CORE-3: the raw [vpv.skeleton] / [vpv.camera] section maps the renderer applied (null member = section absent).
+	// CORE-3: the raw [vpv.skeleton] / [vpv.camera] section maps the renderer applied. A null LifecycleFacts::appliedSections means no
+	// applied sections were delivered (receivers fall back to one configuration file read). The SettingsApplied emitter always passes a
+	// non-null struct with non-null maps: an empty map = the section was applied with no keys (parsed to defaults, not a file read).
 	// Valid only during the synchronous SettingsApplied fan-out; receivers copy what they keep.
 	struct AppliedVpvSections
 	{
