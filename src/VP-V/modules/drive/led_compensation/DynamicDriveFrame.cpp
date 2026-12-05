@@ -8,6 +8,7 @@
 #include <VP-V/modules/drive/led_compensation/LedRawTransfer.h>
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
+#include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 #include <DebugLog.h>
 #include <DisplayRefreshRatePolicy.h>
 #include <VP-V/core/RateBounds.h>
@@ -15,6 +16,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace LedDrive
 {
@@ -301,6 +303,19 @@ namespace LedDrive
 		const bool outputFullRange = pl_color_levels_guess(&target.repr) == PL_COLOR_LEVELS_FULL;
 		p.extendedFloor = outputFullRange ? 0.0 : (-60.0 / 876.0);
 		p.extendedCeiling = outputFullRange ? 1.0 : (955.0 / 876.0);
+		// SCO-O-3 (HELD): the surviving codes depend on the colour depth (8-bit: 1..254, not 4..1019), so
+		// a WTW excursion cannot clip one channel alone. Codes -> signal: (code - black) / (white - black),
+		// black 16 and white 235 scaled by 2^(n-8) when limited, 0 and 2^n - 1 when full. At 10 bits the
+		// integer-valued doubles give exactly -60/876 and 955/876 (and 0, 1 when full), as above.
+		const SigmaDeltaDomain::Domain outputDomain = SigmaDeltaDomain::FromTarget(target.repr);
+		if (outputDomain.supported)
+		{
+			const SigmaDeltaDomain::CodeLimits codes = SigmaDeltaDomain::Limits(outputDomain.color, outputFullRange);
+			const double unit = std::ldexp(1.0, outputDomain.color - 8);
+			const double whiteCode = outputFullRange ? std::ldexp(1.0, outputDomain.color) - 1.0 : 235.0 * unit;
+			p.extendedFloor = (codes.min - codes.black) / (whiteCode - codes.black);
+			p.extendedCeiling = (codes.max - codes.black) / (whiteCode - codes.black);
+		}
 		frameCompensationIdentity = p.gain == 1.0 && p.boost == 1.0 && !(p.shadowLift * p.veil > 0.0);
 	}
 
