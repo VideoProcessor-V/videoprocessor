@@ -293,6 +293,10 @@ namespace VideoProcessorTest
 		// (UpscaleScalingFallback, pure) keeps a GPU failure apart from the per-frame missing inputs, so each gets its own
 		// one-time notice. Missing inputs: no vectors (the stage's discontinuity verdict or the module's own floor), no cut
 		// verdict, no grain level. RED on e25669215: every branch returns "output scaling".
+		// CPU only: tests pure UpscaleScalingFallback decision logic; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(UpscaleScalingFallbackSeparatesGpuFailureFromMissingInput)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(UpscaleScalingFallbackSeparatesGpuFailureFromMissingInput)
 		{
 			AdaptiveDownscaleStage::UpscaleFallbackInputs gpu;

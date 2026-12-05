@@ -6050,6 +6050,10 @@ namespace SkeletonModuleTestsNs
 		// for every renderer, the Original pathway included (VP-V state touched by Bill's pathway). Contract: an Original renderer's
 		// OnQueue returns at once. Fails on the base: the Original renderer's capture map and GPU registry entries are cleared.
 		// Negative control: the VP-V twin (same events, SettingsApplied code 0) still clears both.
+		// CPU only: "Gpu" is CodingEvidence::GpuRegistry in the name; only opaque dummy handle pointers are stored.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AnOriginalQueueEventLeavesTheCaptureMapAndGpuRegistryAndTheVpvTwinClearsThem)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AnOriginalQueueEventLeavesTheCaptureMapAndGpuRegistryAndTheVpvTwinClearsThem)
 		{
 			namespace Srr = VpSkeleton::SceneRecordReader;

@@ -2477,6 +2477,10 @@ namespace SkeletonAcquireTestsNs
 	public:
 		// RED on e25669215: "none declared = every thread counts as the render thread", so both GPU Acquires are FilledAtRead.
 		// (OnRenderThread() of an undeclared memo is not pinned: the contract is the Acquire refusal, R10-B1.)
+		// CPU only: "Gpu" is AcquireForm::Gpu in the name; uses a fake counter callback and no GPU device.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuFormBeforeSetRenderThreadIsWrongThreadOnEveryThread)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuFormBeforeSetRenderThreadIsWrongThreadOnEveryThread)
 		{
 			using namespace UndeclaredRenderThread;

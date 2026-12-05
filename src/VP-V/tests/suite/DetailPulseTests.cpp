@@ -2860,6 +2860,9 @@ namespace DetailPulsePtdE4Ns
 	TEST_CLASS(DetailPulsePtdE4GpuTests)
 	{
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PtdE4_DetailPulseGpuFineBandGrainGainWithinOwnerBoundAndInvisible)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PtdE4_DetailPulseGpuFineBandGrainGainWithinOwnerBoundAndInvisible)
 		{
 			PulseGpu g;

@@ -104,6 +104,10 @@ namespace VideoProcessorTest
 			reg.ClearHost(host);
 		}
 
+		// CPU only: "Gpu" is CodingEvidence::GpuRegistry::ClearHost in the name; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRegistryClearHostDropsTheSummariesAndEndsTheirEra)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuRegistryClearHostDropsTheSummariesAndEndsTheirEra)
 		{
 			static const int hostTag = 0, keptTag = 0;

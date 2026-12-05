@@ -211,6 +211,10 @@ namespace HubForgetHostTestsNs
 		}
 
 		// Guard: the GpuReleased branch still releases everything (it now calls ForgetHost).
+		// CPU only: "Gpu" is the GpuReleased lifecycle enum in the name; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuReleasedStillForgetsTheHost)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuReleasedStillForgetsTheHost)
 		{
 			NoModules none;

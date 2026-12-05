@@ -843,6 +843,10 @@ namespace ComputeOnceTestsNs
 		}
 
 		// RED without f3d322c3c: GpuCreated of a second host resets the registries while the first host is still active.
+		// CPU only: "Gpu" is the GpuCreated lifecycle event in the name; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuCreatedOfASecondHostKeepsTheFirstHostsRegistries)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuCreatedOfASecondHostKeepsTheFirstHostsRegistries)
 		{
 			using namespace ModuleHosts;
@@ -860,6 +864,10 @@ namespace ComputeOnceTestsNs
 		}
 
 		// Negative control: with no active host, a GpuCreated starts a fresh session (the registries reset).
+		// CPU only: "Gpu" is the GpuCreated lifecycle event in the name; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuCreatedWithNoActiveHostResetsTheRegistries)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuCreatedWithNoActiveHostResetsTheRegistries)
 		{
 			using namespace ModuleHosts;

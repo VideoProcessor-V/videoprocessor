@@ -115,6 +115,10 @@ namespace CfcSmallTest
 	TEST_CLASS(CfcSmallSourceResolutionGpuTests)
 	{
 	public:
+		// CPU only: tests FallbackCatalog::SourceResolutionGpu decision text; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NoErrorReleasesTheEntry)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NoErrorReleasesTheEntry)
 		{
 			const FallbackCatalog::Decision d = FallbackCatalog::SourceResolutionGpu(std::string());
@@ -122,6 +126,9 @@ namespace CfcSmallTest
 			Assert::IsFalse(d.engaged, L"negative control: the monitor's GPU path runs");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(AnErrorEngagesNamesItAndSaysWhatRunsMeanwhile)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AnErrorEngagesNamesItAndSaysWhatRunsMeanwhile)
 		{
 			const std::string error = "x failed";
@@ -132,6 +139,9 @@ namespace CfcSmallTest
 			Assert::IsTrue(d.reason.size() > error.size(), L"the reason also says what the monitor does meanwhile");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(SyncEngagesAndReleasesTheEntry)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SyncEngagesAndReleasesTheEntry)
 		{
 			FallbackStatus::Registry registry;

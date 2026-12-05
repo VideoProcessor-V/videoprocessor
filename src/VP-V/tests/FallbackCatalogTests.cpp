@@ -864,6 +864,10 @@ namespace FallbackCatalogTest
 		// the GPU failures, "output scaling: missing input" for per-frame missing inputs (no vectors, no cut verdict, no grain
 		// level), "output scaling" for the rest. RED on e25669215: both builders return "output scaling"; the second Take is
 		// empty.
+		// CPU only: tests FallbackCatalog pure string decisions; no GPU device is created.
+		BEGIN_TEST_METHOD_ATTRIBUTE(OutputScalingGpuFailureAfterAMissingInputGetsItsOwnNotice)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OutputScalingGpuFailureAfterAMissingInputGetsItsOwnNotice)
 		{
 			const Decision noVectors = OutputScalingUpscale(true, false, std::string(), true, "no motion map");

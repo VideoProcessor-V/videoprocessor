@@ -3580,6 +3580,9 @@ namespace TextureRestorePtdE4Ns
 	TEST_CLASS(TextureRestorePtdE4GpuTests)
 	{
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PtdE4_TextureRestoreGpuGrainGainWithinOwnerBoundAndInvisible)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PtdE4_TextureRestoreGpuGrainGainWithinOwnerBoundAndInvisible)
 		{
 			GpuDevice dev;
