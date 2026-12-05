@@ -2220,9 +2220,6 @@ namespace VideoProcessorTest
             Assert::IsFalse(Vpv::SidecarConfig::ValidateVpvConfig(badPort, error));
         }
 
-#if 0
-#endif
-
 		TEST_METHOD(DeckLinkYCbCr12CaptureChoice)
 		{
 			// Fix under test (owner 2026-10-15): a 12-bit YCbCr 4:2:2 signal was
