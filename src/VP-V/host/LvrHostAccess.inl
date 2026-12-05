@@ -2229,6 +2229,13 @@ void VpvHostAccess::PlanOutputs(
 		 (s->vpvSettings.dvTunnelFixes &&
 		  DolbyVisionTunnelR10SdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby)));
 	s->dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
+	// The one owner of the DV metadata rows: decided before Bill's black branch so a black tunnel picture is listed.
+	const bool dvTunnelActive = state && state->dolbyVisionTunnel && !dvSdrFallback;
+	const VpvDolbyVisionMetadata dvPlanMeta = convertedPayload ?
+		Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
+	const bool dv12BitContainer = state && (state->videoFrameEncoding == VideoFrameEncoding::R12B ||
+		state->videoFrameEncoding == VideoFrameEncoding::R12L);
+	s->dvStage.OnTunnelState(dvTunnelActive, convertedPayload ? &dvPlanMeta : nullptr, dv12BitContainer);
 
 	double rawPts = 0.0;
 	LARGE_INTEGER qpcFreqFile{};
@@ -2673,10 +2680,8 @@ int VpvHostAccess::TryUploadRawOrDv(
 	s.lastLossless422Upload = lossless422Upload;
 	s.dejudderDolbyVisionTunnel = state.dolbyVisionTunnel;
 
-	const bool tunnelActive = state.dolbyVisionTunnel && !tunnelRgbFallback;
 	const VpvDolbyVisionMetadata dvMeta = convertedPayload ?
 		Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
-	s.dvStage.OnTunnelState(tunnelActive, convertedPayload ? &dvMeta : nullptr);
 
 	auto clearUploadedPlanes = [&s]() {
 		s.vpUploadedSequence = 0;

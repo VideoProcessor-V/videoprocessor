@@ -33,7 +33,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -101,7 +103,22 @@ namespace Vpv
 			bool GuidanceLocked() const { return guidanceLocked_; }
 
 		private:
-			void Reconcile(const void* host, int originalFlag, pl_gpu gpu);
+			// `sections` = the [vpv.skeleton] / [vpv.camera] maps the renderer applied (SettingsApplied): parsed without file access and
+			// cached per host (CORE-3). `refreshFile` = SettingsApplied without sections (tests, standalone): one file read, cached.
+			// Every other reconcile (GpuCreated, stale core) reuses the cache; the file is read only while none exists (the fallback).
+			void Reconcile(const void* host, int originalFlag, pl_gpu gpu, const RE::AppliedVpvSections* sections = nullptr,
+				bool refreshFile = false);
+			struct SettingsCache
+			{
+				Skeleton::Settings skeleton;   // before the pathway override
+				CameraSettings camera;
+				std::string problem;           // the fail-closed vpv.cfg error of the file read that made it (empty = none)
+				int originalFlag = -1;         // the renderer's last word (-1 = none yet)
+			};
+			bool CachedSettings(const void* host, SettingsCache& out) const;
+			void StoreSettings(const void* host, const SettingsCache& cache);
+			void NoteOriginalFlag(const void* host, int originalFlag);
+			void ClearCachedSettings(const void* host);
 			void Teardown(const std::shared_ptr<CameraHostState>& st, bool releaseSlot);
 			void Refresh(CameraHostState& st);
 			// Camera live (render thread). ReleaseLive undoes EnsureLive in the detach order the header comment states.
@@ -113,6 +130,8 @@ namespace Vpv
 			Skeleton::ConfigLoader loader_;
 			EngineDirectoryProvider engines_;
 			Hub::HostSlots<CameraHostState> hosts_;
+			mutable std::mutex cacheMutex_;
+			std::map<const void*, SettingsCache> cache_;   // under cacheMutex_
 			std::shared_ptr<void> linkDirectory_;
 			bool guidanceLocked_ = false;   // unlocked (see above); true only through the test seam
 		};
