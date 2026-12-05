@@ -322,7 +322,8 @@ namespace
 		// CFB-LAT: By time from Off starts at the standard delay (DelayBudget::Inputs().budgetMs), not 200 ms.
 		require(latency->value() == static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)), "By time did not start at the standard delay");
 		saveVpv(dlg);
-		require(sectionBlock(readText(vpv), "[queue.Timed]").contains("target_latency_ms: 200"), "the time target not saved");
+		const QByteArray startSaved = "target_latency_ms: " + QByteArray::number(static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)));
+		require(sectionBlock(readText(vpv), "[queue.Timed]").contains(startSaved), "the time target (the standard) not saved");
 	}
 
 	void testQueueTargetDelayIsOnTheQueuePage()
