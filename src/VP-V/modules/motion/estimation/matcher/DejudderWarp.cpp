@@ -3835,6 +3835,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// The pair computed ahead belongs to the instance that searches.
 		inner->SetExternalFlow(std::move(externalFlow));
 		externalFlow.reset();
+		inner->SetCameraSeedWanted(camSeedWanted);
 		inner->SetExternalCameraFlow(std::move(externalCameraFlow));   // the camera stream's pair belongs to the searching instance too
 		externalCameraFlow.reset();
 		// Plan 19 phase 2: the camera guidance belongs to the instance that searches (its pixels are half ours).
@@ -4080,6 +4081,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				reachVar, 1, blocksX, blocksY, 8))
 			return fail("its block pass failed");
 		return true;
+	}
+
+	// The camera fit stopped consuming pairs: its seed textures go and their VRAM declaration is withdrawn (kUserNvofCamera, this owner).
+	void MotionWarp::ReleaseCameraSeed()
+	{
+		for (pl_tex* tex : { &camSearch[0], &camSearch[1], &camFlowTex[0], &camFlowTex[1], &camWeight })
+			pl_tex_destroy(gpu, tex);
+		for (int i = 0; i < 2; ++i)
+			camFlow[i].Release();
+		camW = camH = 0;
+		camSeedFed = false;
+		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
 	}
 
 	// P-NVOF-SPLIT: the camera stream's seed for this Estimate's pair (the camera fit's bridge reads ONLY this, never ofSearch):
@@ -4370,6 +4384,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// W23-NEON-M4: clear stale fadeState.w when transitioning out of a U7 fade episode.
 			pl_tex_destroy(gpu, &fadeState);
 		}
+		if (!camSeedWanted && (camSearch[0] || camFlowTex[0] || camWeight))
+			ReleaseCameraSeed();   // the camera fit stopped consuming pairs
 		if (HalvesForSearch())
 		{
 			if (!LowResSearch(a, b))

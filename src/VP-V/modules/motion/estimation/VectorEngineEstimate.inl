@@ -366,6 +366,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			vectorEngine.motionLastSharedEpoch = motionShadowEpoch;
 		}
 		// P-NVOF-SPLIT: the same pair's camera-stream flow, for the camera seed (only while the camera fit consumes pairs).
+		dejudder->SetCameraSeedWanted(vectorEngine.motionProducer->CameraConsumes());
 		dejudder->SetExternalCameraFlow(flow && vectorEngine.motionProducer->CameraConsumes() ?
 			std::shared_ptr<const MotionAhead::Flow>(flow->camera) : std::shared_ptr<const MotionAhead::Flow>());
 		dejudder->SetExternalFlow(std::move(flow));
