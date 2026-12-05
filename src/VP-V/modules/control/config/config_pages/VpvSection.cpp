@@ -11,6 +11,8 @@
 #include "VpvTierTable.generated.h"
 
 #include <VP-V/core/DelayBudgetLadder.h>
+#include <VP-V/modules/input/queue_timing/QueueDefaults.h>
+#include "VpvQueueRows.h"
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 
@@ -1152,7 +1154,7 @@ namespace Vpv
 			return line;
 		}
 
-		QString DelaySummary(const Host& host, const Table& table)
+		QString DelaySummary(const Host& host, const Table& table, bool vpvOn)
 		{
 			const std::vector<double> rates = DelayBudget::StandardRates();
 			const double recommended = DelayBudget::BudgetForFrames(table.recommendedFrames, rates);
@@ -1161,6 +1163,15 @@ namespace Vpv
 				"<b>Recommended: %1 ms</b> (4 queued frames at 23.976p, the slowest rate, on a %2 Hz display; VP plans with "
 				"the display refresh it measures, so a faster display needs less). Shorter settings still work: the "
 				"look-ahead features fall back to 3 or 2 frames.").arg(recommended, 0, 'f', 0).arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
+			if (vpvOn)
+			{
+				// CFB-LAT: VP-V states the decided standard and the AVR-safe ceiling (Original keeps the text above).
+				text = QStringLiteral(
+					"<b>Total delay.</b> One value, the same at every frame rate, so your AVR's fixed audio delay always matches. "
+					"Standard: <b>%1 ms</b> (VP-V default). AVR-safe: %2 ms, for AVRs that cap audio delay at %2 ms. "
+					"Shorter settings still work: the look-ahead features fall back to fewer frames.")
+					.arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs);
+			}
 			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
 			const QString delayRoot = Q(table.delaySection);
 			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();
@@ -1171,12 +1182,17 @@ namespace Vpv
 				for (const QString& q : queues)
 					if (q.compare(delayRoot, Qt::CaseInsensitive) == 0) { baselineQueue = q; break; }
 			}
-			const QString stored = host.value ? host.value(baselineQueue, Q(table.delayKey)).trimmed() : QString();
+			QString stored = host.value ? host.value(baselineQueue, Q(table.delayKey)).trimmed() : QString();
+			// CFB-LAT: on VP-V an unset delay is the standard (the same fallback the Config row shows).
+			const bool isDefault = vpvOn && stored.isEmpty();
+			if (isDefault)
+				stored = Vpv::QueueFallback(false, QStringLiteral("target_latency_ms"));
 			bool ok = false;
 			const double budget = stored.toDouble(&ok);
 			if (!ok || budget <= 0.0)
 				return text + QStringLiteral("<br>Not set on Input > Main (uses Target frames on the Queue page).");
-			text += QStringLiteral("<br>Input > Main \u2014 Target delay: <b>%1 ms</b>:").arg(budget, 0, 'f', 0);
+			text += QStringLiteral("<br>Input > Main \u2014 Target delay: <b>%1 ms</b>%2:").arg(budget, 0, 'f', 0)
+				.arg(isDefault ? QStringLiteral(" (default)") : QString());
 			text += QStringLiteral("<table cellspacing=6><tr><th align=left>Rate</th><th>Frames</th><th>Padding</th>"
 				"<th align=left>Look-ahead</th></tr>");
 			for (double fps : rates)
@@ -2682,7 +2698,7 @@ namespace Vpv
 				delay->setObjectName(ObjectName(QStringLiteral("input.delay")));
 				delay->setTextFormat(Qt::RichText);
 				delayCard.Add(delay);
-				state->refreshers.push_back([delay](const std::shared_ptr<State>& state) { delay->setText(DelaySummary(state->host, TierTable())); });
+				state->refreshers.push_back([delay](const std::shared_ptr<State>& state) { delay->setText(DelaySummary(state->host, TierTable(), state->vpvOn)); });
 			}
 			if (unit.id == std::string("output"))
 			{

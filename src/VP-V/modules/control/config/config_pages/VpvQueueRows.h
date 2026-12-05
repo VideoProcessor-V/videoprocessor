@@ -220,7 +220,7 @@ namespace Vpv
 				queueForm->setRowVisible(latencyNote, time);
 			};
 			QObject::connect(byTime, &QRadioButton::toggled, modeButtons, [latencySpin, show](bool on) {
-				if (on && latencySpin->value() == 0) latencySpin->setValue(200);
+				if (on && latencySpin->value() == 0) latencySpin->setValue(Vpv::QueueDefaults::kStandardDelayMs);
 				show();
 			});
 			QObject::connect(byFrames, &QRadioButton::toggled, modeButtons, [latencySpin, show](bool on) {
