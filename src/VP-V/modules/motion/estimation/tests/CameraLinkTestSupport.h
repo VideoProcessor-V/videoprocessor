@@ -45,11 +45,31 @@ namespace CameraLinkTest
 		return c;
 	}
 
-	inline VpSkeleton::GraphSettings Settings(uint8_t laneLead = 2)
+	inline VpSkeleton::Dims Dims1080()
+	{
+		VpSkeleton::Dims d;
+		d.width = 1920;
+		d.height = 1080;
+		return d;
+	}
+
+	// P-CAMERA-ACQUIRE Addendum 2: the P7 slot carries the record's per-block arrays, so its size follows the graph's picture (a SizeRule
+	// term per block-grid cell). The synthetic fields the camera tests fit (PanJob, AddPan: CameraSynth::Grid4K, 240 x 135 blocks of 16 px)
+	// cover this picture; a graph built for a smaller picture refuses their records (a counted miss, never a truncation).
+	inline VpSkeleton::Dims SynthDims()
+	{
+		const CameraSynth::GridSpec g = CameraSynth::Grid4K();
+		VpSkeleton::Dims d;
+		d.width = static_cast<uint32_t>(g.w * g.blockSize);
+		d.height = static_cast<uint32_t>(g.h * g.blockSize);
+		return d;
+	}
+
+	inline VpSkeleton::GraphSettings Settings(uint8_t laneLead = 2, const VpSkeleton::Dims& dims = Dims1080(), uint8_t renderAhead = 0)
 	{
 		VpSkeleton::GraphSettings gs;
-		gs.dims.width = 1920;
-		gs.dims.height = 1080;
+		gs.dims = dims;
+		gs.renderAhead = renderAhead;
 		gs.laneLead = laneLead;
 		gs.queueDepth = 6;
 		gs.lookAheadWalk = 2;
@@ -78,13 +98,19 @@ namespace CameraLinkTest
 		std::unique_ptr<VpSkeleton::CpuBuffers> fieldBytes;   // null when the graph has no fit field node
 		std::unique_ptr<VpIndicator::Indicator> indicator;
 
-		explicit Rig(uint8_t laneLead = 2)
+		explicit Rig(uint8_t laneLead = 2) : Rig(laneLead, Dims1080()) {}
+
+		// P-CAMERA-ACQUIRE Addendum 2: `dims` = the picture the graph (and so the P7 slot) is sized for (SynthDims() for the synthetic
+		// fields); `renderAhead` deepens every ring (frames below the ring are claimable directly); `fieldStorage` false = no fit field bytes.
+		Rig(uint8_t laneLead, const VpSkeleton::Dims& dims, uint8_t renderAhead = 0, bool fieldStorage = true)
 		{
-			graph = VpSkeleton::BuildGraph(VpSkeleton::SkeletonProducts(), Consumers({ CameraLink::CameraConsumer::Diagnostics }), Settings(laneLead));
+			graph = VpSkeleton::BuildGraph(VpSkeleton::SkeletonProducts(), Consumers({ CameraLink::CameraConsumer::Diagnostics }),
+				Settings(laneLead, dims, renderAhead));
 			table.reset(new VpSkeleton::SlotTable(graph));
 			const VpSkeleton::Node* n = table->NodeOf(VpSkeleton::kP7CameraFit);
 			bytes.reset(new VpSkeleton::CpuBuffers(*n));
-			if (const VpSkeleton::Node* pf = table->NodeOf(VpSkeleton::kCameraFitField))
+			const VpSkeleton::Node* pf = table->NodeOf(VpSkeleton::kCameraFitField);
+			if (pf && fieldStorage)
 				fieldBytes.reset(new VpSkeleton::CpuBuffers(*pf));
 			indicator.reset(new VpIndicator::Indicator(1, 256));
 			// Frame 0 is the previous frame of the lag-1 inputs (P2 reads P1 at lag 1) and must be sealed before frame 1. No camera product
@@ -196,10 +222,58 @@ namespace CameraLinkTest
 		return [t, b, ind]() { return VpSkeleton::LaneLease::Borrow(t, b, ind); };
 	}
 
-	// P7(seq) published BY HAND into the rig's P7 slot: `rec` encoded into the slot bytes (inputs published first, the honoured stamp of
-	// seq). The camera link's pool is not touched.
-	inline bool PublishP7Record(Rig& r, uint64_t seq, const CameraModel::CameraMotion& rec)
+	// P-CAMERA-ACQUIRE Addendum 2 (pinned contract): the CRD4 on-time block on CameraMotion, written by the P7 owner at the publish and
+	// carried by the slot record: `uint8_t onTimeFlags` (bit0 published on time into the on-time target, bit1 the fit's field origin is
+	// Ahead) and `uint64_t p2Epoch` (the P2 epoch the fit used). Detected like the seams above: at the base SetOnTimeBlock changes nothing
+	// and returns false, OnTimeBlockOf says `present == false`.
+	constexpr uint8_t kOnTimeFlagOnTime = 1;
+	constexpr uint8_t kOnTimeFlagOriginAhead = 2;
+	constexpr uint8_t kOnTimeAhead = kOnTimeFlagOnTime | kOnTimeFlagOriginAhead;   // what an on-time ahead publish writes
+
+	template <class M>
+	auto SetOnTimeBlock(M& m, uint8_t flags, uint64_t p2Epoch, int) -> decltype(m.onTimeFlags = flags, m.p2Epoch = p2Epoch, bool())
 	{
+		m.onTimeFlags = flags;
+		m.p2Epoch = p2Epoch;
+		return true;
+	}
+	template <class M>
+	bool SetOnTimeBlock(M&, uint8_t, uint64_t, long) { return false; }
+
+	struct OnTimeBlock
+	{
+		bool present = false;   // false: CameraMotion has no on-time block (the base)
+		uint64_t flags = 0;
+		uint64_t p2Epoch = 0;
+	};
+	template <class M>
+	auto OnTimeBlockOf(const M& m, int) -> decltype(static_cast<uint64_t>(m.onTimeFlags), static_cast<uint64_t>(m.p2Epoch), OnTimeBlock())
+	{
+		OnTimeBlock b;
+		b.present = true;
+		b.flags = static_cast<uint64_t>(m.onTimeFlags);
+		b.p2Epoch = static_cast<uint64_t>(m.p2Epoch);
+		return b;
+	}
+	template <class M>
+	OnTimeBlock OnTimeBlockOf(const M&, long) { return OnTimeBlock(); }
+
+	// The slot form of `rec` for rig `r` (EncodeRecordPod into a buffer of the slot's size); empty when the encoder refuses it.
+	inline std::vector<uint8_t> SlotPodOf(const Rig& r, const CameraModel::CameraMotion& rec)
+	{
+		std::vector<uint8_t> pod(r.bytes->Bytes(), 0);
+		const size_t n = CameraLink::EncodeRecordPod(rec, pod.data(), pod.size());
+		pod.resize(n);
+		return pod;
+	}
+
+	// P7(seq) published BY HAND into the rig's P7 slot with the given slot bytes (inputs published first). `honourStamp` false: the header
+	// carries a stamp of another Indicator era than seq's (a resync after the publish moved N's stamp: the publish is no longer honoured).
+	// The camera link's pool is not touched.
+	inline bool PublishP7Bytes(Rig& r, uint64_t seq, const std::vector<uint8_t>& pod, bool honourStamp = true)
+	{
+		if (pod.empty() || pod.size() > r.bytes->Bytes())
+			return false;
 		r.PublishInputs(seq);
 		VpSkeleton::SlotSet* p7 = r.table->Find(VpSkeleton::kP7CameraFit);
 		VpSkeleton::LaneTicket t;
@@ -214,12 +288,80 @@ namespace CameraLinkTest
 		}
 		uint8_t* dst = r.bytes->Ring(static_cast<size_t>(t.slot));
 		std::memset(dst, 0, r.bytes->Bytes());
-		const size_t n = CameraLink::EncodeRecordPod(rec, dst, r.bytes->Bytes());
-		h.honoured = r.indicator->StampOf(seq);
-		const bool ok = n > 0 && p7->Publish(t) == VpSkeleton::PublishResult::Published;
+		std::memcpy(dst, pod.data(), pod.size());
+		VpIndicator::Stamp honoured = r.indicator->StampOf(seq);
+		if (!honourStamp)
+			++honoured.era;
+		h.honoured = honoured;
+		const bool ok = p7->Publish(t) == VpSkeleton::PublishResult::Published;
 		pins.Unpin();
 		return ok;
 	}
+
+	// P7(seq) published BY HAND: `rec` with the on-time block `onTimeFlags` / `p2Epoch` (Addendum 2: the slot record is CRD4 with the
+	// record's blocks and the on-time block) encoded into the slot bytes, the honoured stamp of seq (see PublishP7Bytes for `honourStamp`).
+	inline bool PublishP7Record(Rig& r, uint64_t seq, const CameraModel::CameraMotion& rec, uint8_t onTimeFlags = kOnTimeAhead,
+		bool honourStamp = true, uint64_t p2Epoch = 0)
+	{
+		CameraModel::CameraMotion m = rec;
+		SetOnTimeBlock(m, onTimeFlags, p2Epoch, 0);
+		return PublishP7Bytes(r, seq, SlotPodOf(r, m), honourStamp);
+	}
+
+	// The PUBLISHED P7(seq) of the rig re-encoded in place with `rec` (the same slot, header and stamp): the slot now holds another record
+	// for the same frame. False when P7(seq) is not published or the encoder refuses the record.
+	inline bool RewriteP7Record(Rig& r, uint64_t seq, const CameraModel::CameraMotion& rec, uint8_t onTimeFlags = kOnTimeAhead, uint64_t p2Epoch = 0)
+	{
+		VpSkeleton::SlotSet* p7 = r.table->Find(VpSkeleton::kP7CameraFit);
+		const VpSkeleton::ReadInfo info = p7 ? p7->Read(seq, true) : VpSkeleton::ReadInfo();
+		if (info.kind != VpSkeleton::ReadInfo::Ring || info.index < 0)
+			return false;
+		CameraModel::CameraMotion m = rec;
+		SetOnTimeBlock(m, onTimeFlags, p2Epoch, 0);
+		const std::vector<uint8_t> pod = SlotPodOf(r, m);
+		if (pod.empty())
+			return false;
+		uint8_t* dst = r.bytes->Ring(static_cast<size_t>(info.index));
+		std::memset(dst, 0, r.bytes->Bytes());
+		std::memcpy(dst, pod.data(), pod.size());
+		return true;
+	}
+
+	// P-CAMERA-ACQUIRE Addendum 2: the guidance scheduler and its lane job read camera(N) AND its on-time verdict from the P7 SLOT. A fake
+	// camera link that served its records through OnTimeRecord / CausalRecord / FitEntryOf mirrors each record into this feed as well, so
+	// the base (which reads the fake) and the package tip (which reads the slot) see the same record. The graph is built for the synthetic
+	// fields' picture, with every ring deeper than the highest frame a test publishes (kRing below), so frames are published in any order
+	// and none retires. The slot copy is numbered `seq` (the frame whose slot holds it).
+	struct P7SlotFeed
+	{
+		// The highest frame a migrated test publishes is 80 (AddPan 1..80); P7's ring = history + 1 + this + the lane lead + 1 (+ lead
+		// reads) > 88. Put refuses a frame at or above the ring (it would reuse an earlier frame's slot).
+		static constexpr uint8_t kRenderAhead = 88;
+		Rig rig;
+
+		P7SlotFeed() : rig(2, SynthDims(), kRenderAhead, false) {}
+
+		bool Has(uint64_t seq)
+		{
+			VpSkeleton::SlotSet* p7 = rig.table->Find(VpSkeleton::kP7CameraFit);
+			return p7 && p7->Read(seq, true).kind == VpSkeleton::ReadInfo::Ring;
+		}
+
+		// Publishes (or, when P7(seq) is already published, rewrites in place) camera(seq) with the on-time block `onTimeFlags`.
+		// `honourStamp` applies to the first publish only (the header is the publish's).
+		bool Put(uint64_t seq, const CameraModel::CameraMotion& rec, uint8_t onTimeFlags = kOnTimeAhead, bool honourStamp = true)
+		{
+			if (seq >= rig.Ring())
+				return false;   // would reuse a slot of an earlier frame: the feed never retires one
+			CameraModel::CameraMotion numbered = rec;
+			numbered.seq = seq;
+			if (Has(seq))
+				return RewriteP7Record(rig, seq, numbered, onTimeFlags);
+			return PublishP7Record(rig, seq, numbered, onTimeFlags, honourStamp);
+		}
+
+		VpSkeleton::LaneLeaseSource Source() { return P7SourceOf(rig); }
+	};
 
 	inline CameraLink::CameraFitJob PanJob(uint64_t seq, double tx, double pairSeconds = 1.0 / 24)
 	{
