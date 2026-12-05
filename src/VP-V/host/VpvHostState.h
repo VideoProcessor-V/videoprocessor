@@ -1530,6 +1530,21 @@ namespace VpvHostStore
 		return it != ImplMap().end() ? it->second.get() : nullptr;
 	}
 
+	// Looks up ImplState under StoreMutex and invokes fn(*impl) while StoreMutex is held so concurrent
+	// DestroyImpl() cannot free ImplState mid-call (caller must perform only non-blocking work).
+	template <class Fn>
+	inline bool WithImplLocked(const void* billImpl, Fn&& fn)
+	{
+		if (!billImpl)
+			return false;
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		const auto it = ImplMap().find(billImpl);
+		if (it == ImplMap().end() || !it->second)
+			return false;
+		fn(*it->second);
+		return true;
+	}
+
 	inline void DestroyImpl(const void* billImpl) noexcept
 	{
 		if (!billImpl)

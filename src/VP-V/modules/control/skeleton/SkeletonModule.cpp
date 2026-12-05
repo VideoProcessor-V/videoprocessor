@@ -5123,6 +5123,8 @@ namespace Vpv
 				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
 				addDecision(FaceMask::StatusDecision(st.settings.FaceWanted(), fp.get(), st.faceRegistered, false, st.faceRegistrationWhy));
 			}
+			if (!VpWarmupReaper::RetireNote().empty())
+				addDecision(VpWarmupReaper::RetireFallbackDecision());
 			addDecision(QueueDecision(queueWired));   // visible: the record histories sit at their floors until the queue is delivered
 			{
 				// The live queue feed (owner decision 2026-11-07): a feed above the ring-slot budget is capped, and a lane lead that fell below its
@@ -5300,6 +5302,9 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
 				full.push_back(FaceMask::StatusLine(st.settings.FaceWanted(), fp.get()));   // brief C: Ctrl+I / Config status (on, or a retire pending)
 			}
+			const std::string warmupRetire = VpWarmupReaper::RetireNote();
+			if (!warmupRetire.empty())
+				full.push_back(warmupRetire);
 			full.push_back(st.budgetFeed.StatusLine());   // S0: the spare slot budget, never silent (rule 5)
 			full.push_back(overloadLine);   // W4-1 / G3: the ONE OverloadArbiter state (Ctrl+Alt+D / skeleton status)
 			if (!st.overload.FillLine().empty())

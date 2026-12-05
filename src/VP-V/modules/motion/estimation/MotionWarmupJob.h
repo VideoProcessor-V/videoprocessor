@@ -289,7 +289,7 @@ namespace VpMotionWarmup
 			bool ok = false;
 			try { ok = step(); }
 			catch (const std::exception& error) { DebugLog::Log("Motion warm-up: %s threw (%s)", what, error.what()); }
-			if (!ok)
+			if (!ok && !Cancelled())
 				DebugLog::Log("Motion warm-up: the %s step did not complete; it compiles on demand when first used", what);
 		}
 
@@ -562,9 +562,10 @@ namespace VpMotionWarmup
 				{
 					if (!activeWorker)
 						activeWorker = std::make_shared<NlsPipelinePreparation>();
-					std::shared_ptr<std::atomic<bool>> jobCancel = SwapCancelToken();
+					auto jobCancel = std::make_shared<std::atomic<bool>>(false);
 					if (Submit(*activeWorker, k.key, k.label, context, contract, makePlan(), published, jobCancel))
 					{
+						AdoptCancelToken(std::move(jobCancel));
 						retry = false;
 						if (loggedKey != k.key)
 						{
@@ -574,8 +575,8 @@ namespace VpMotionWarmup
 					}
 					else
 					{
-						jobCancel->store(true, std::memory_order_release);
-						submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not rebuild the job every frame
+						// Worker busy or stopping: leave any already-running job uncancelled and retry after backoff.
+						submitHoldoff = now + 0.25;
 					}
 				}
 			}
@@ -659,16 +660,29 @@ namespace VpMotionWarmup
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(true);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
 			gate.Reset();
 			info = KeyInfo();
 			adopted.clear();
 			prepared.store(false, std::memory_order_release);
+			pending.store(false, std::memory_order_release);
+			engaged = false;
+			engageSeen = false;
+			retry = false;
+			lastStatus.clear();
+			loggedKey.clear();
+			submitHoldoff = 0.0;
 		}
 		// Entering the Original pathway (idempotent): nothing announced, nothing held.
 		Outcome EnterOriginalPathway()
 		{
 			Outcome out;
 			pending.store(false, std::memory_order_release);
+			retry = false;
 			// Signal cooperative cancel and clear queued work without joining (render thread).
 			Cancel();
 			if (activeWorker)
@@ -701,14 +715,13 @@ namespace VpMotionWarmup
 			return info;
 		}
 
-		std::shared_ptr<std::atomic<bool>> SwapCancelToken()
+		// Installs the accepted job's cancel token and signals any superseded prior job only after Submit succeeds.
+		void AdoptCancelToken(std::shared_ptr<std::atomic<bool>> next)
 		{
-			auto next = std::make_shared<std::atomic<bool>>(false);
 			std::lock_guard<std::mutex> lk(cancelMutex);
 			if (activeCancel)
 				activeCancel->store(true, std::memory_order_release);
-			activeCancel = next;
-			return next;
+			activeCancel = std::move(next);
 		}
 
 		// Ready only AFTER the render thread adopted the worker's blob (Adopt), so an engagement never runs before the shaders are

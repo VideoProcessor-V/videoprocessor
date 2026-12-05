@@ -3,6 +3,7 @@
 #pragma once
 
 #include <vprenderer/NlsPipelinePreparation.h>
+#include <VP-V/core/FallbackCatalog.h>
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -27,6 +29,8 @@
 //      so Stop()/Destroy() returns in < 1 ms.
 //   2. ShutdownReaper(bound) waits (bounded) for the reaper to drain on Lifecycle::Shutdown (never
 //      from DllMain); any overrun is counted in RetireStatus().overdue and detached cleanly.
+//   3. ~ReaperState() NEVER calls thread.join() (which would deadlock under the Windows DllMain
+//      loader lock if ShutdownReaper was skipped during DLL unload); it detaches if still joinable.
 namespace VpWarmupReaper
 {
 	struct ReaperState
@@ -42,13 +46,10 @@ namespace VpWarmupReaper
 
 		~ReaperState()
 		{
+			// Never join inside a static destructor (DllMain DLL_PROCESS_DETACH holds the OS loader lock).
+			// Normal shutdown drains and joins via ShutdownReaper() prior to DLL unload.
 			if (thread.joinable())
-			{
-				if (std::this_thread::get_id() == thread.get_id())
-					thread.detach();
-				else
-					thread.join();
-			}
+				thread.detach();
 		}
 	};
 
@@ -75,7 +76,13 @@ namespace VpWarmupReaper
 			lk.unlock();
 			if (worker)
 			{
-				worker->Stop();
+				try
+				{
+					worker->Stop();
+				}
+				catch (...)
+				{
+				}
 				worker.reset();
 			}
 			lk.lock();
@@ -153,5 +160,27 @@ namespace VpWarmupReaper
 		s.overdue = rs->overdue.load(std::memory_order_acquire);
 		s.threads = rs->liveThreads.load(std::memory_order_acquire);
 		return s;
+	}
+
+	// Visible status text while retired warm-up workers are pending or a shutdown wait overran; empty when clean.
+	inline std::string RetireNote()
+	{
+		const RetireState s = RetireStatus();
+		if (s.pending != 0)
+		{
+			return "Shader warm-up: stopping (" + std::to_string(s.pending) + " retired worker(s) busy)" +
+				(s.overdue != 0 ? "; " + std::to_string(s.overdue) + " shutdown wait(s) exceeded the bound" : std::string());
+		}
+		if (s.overdue != 0)
+			return "Shader warm-up: " + std::to_string(s.overdue) + " shutdown wait(s) exceeded the bound";
+		return std::string();
+	}
+
+	inline FallbackCatalog::Decision RetireFallbackDecision()
+	{
+		const std::string note = RetireNote();
+		return note.empty()
+			? FallbackCatalog::Released("shader warm-up teardown")
+			: FallbackCatalog::Engaged("shader warm-up teardown", note);
 	}
 }

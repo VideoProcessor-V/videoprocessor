@@ -304,6 +304,45 @@ bool VpvHostAccess::DrawFrame(
 	// WP-24 repeat reuse, call 2 of 3 (upstreamable): a reusable repeat runs the OUTPUT stage only.
 	if (s.repeatReuse.TryDrawRepeat(s.repeatReuse.Key(), s.renderer, destWithToast, parameters))
 		return true;
+	// L2 Stage B: RAII guard restores parameters.color_map_params on every exit path from DrawFrame.
+	struct ColorMapRestore
+	{
+		pl_render_params& params;
+		const pl_color_map_params* saved;
+		explicit ColorMapRestore(pl_render_params& p) : params(p), saved(p.color_map_params) {}
+		~ColorMapRestore() { params.color_map_params = saved; }
+	} colorMapRestore(parameters);
+	auto applyContrastRecoveryWarmup = [&](const pl_frame& postEntranceFrame)
+	{
+		if (!parameters.color_map_params || !s.d3d11 || !s.d3d11->gpu || !s.d3d11->device)
+			return;
+		const float wantRecovery = parameters.color_map_params->contrast_recovery;
+		const float smoothness = parameters.color_map_params->contrast_smoothness;
+		const bool wantActive = VpContrastRecoveryWarmup::EffectiveContrastRecoveryActive(wantRecovery, smoothness);
+		const VpContrastRecoveryWarmup::Context crCtx{
+			postEntranceFrame, destWithToast, parameters, s.d3d11->device, s.cache,
+			s.shaderCacheEnabled, s.nlsPreparationNoCompute
+		};
+		const VpContrastRecoveryWarmup::Controller::Outcome crWarm = s.contrastRecoveryWarmup.Evaluate(
+			s.nlsPreparationRevision, wantRecovery, crCtx, [&]() {
+				return VpContrastRecoveryWarmup::BuildContract(
+					s.nlsPreparationRevision, postEntranceFrame, destWithToast, parameters,
+					parameters.hooks, parameters.num_hooks, s.outputEncodingRepair.Get(),
+					wantActive, s.temporalRenderer.Active(), wantRecovery);
+			});
+		if (crWarm.hold)
+		{
+			s.contrastRecoveryHeldColorMap = *parameters.color_map_params;
+			s.contrastRecoveryHeldColorMap.contrast_recovery = crWarm.heldRecovery;
+#if defined(VP_LIBPLACEBO_BETA)
+			if (crWarm.hasHeldFilmStrength)
+				s.contrastRecoveryHeldColorMap.film_strength = crWarm.heldFilmStrength;
+#endif
+			parameters.color_map_params = &s.contrastRecoveryHeldColorMap;
+		}
+		if (crWarm.fallbackChanged)
+			s.SyncFallback(crWarm.fallback);
+	};
 	// Stage 12 step A: the planes libplacebo samples, re-based.
 	pl_frame frame = source;
 	// Bill merge (owner decision 1, TemporalHistoryPolicy): Bill's temporal renderer
@@ -311,6 +350,7 @@ bool VpvHostAccess::DrawFrame(
 	// it gets the captured picture's own crop (never a re-based one).
 	if (!s.s3Frame.temporalEntrance.runEntrance)
 	{
+		applyContrastRecoveryWarmup(frame);
 		return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
 			s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
 			s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
@@ -345,6 +385,8 @@ bool VpvHostAccess::DrawFrame(
 		rq.perPicture = bAlreadyA && phasePicture;
 		(void)s.entrance.Run(rq, frame);
 	}
+	// Evaluate L2 Stage B contrast-recovery warm-up against the final post-entrance frame & post-merger hooks.
+	applyContrastRecoveryWarmup(frame);
 	if (s.rebaseFade < 1.0 && !s.temporalRenderer.Active())
 	{
 		pl_frame from = unrebased;

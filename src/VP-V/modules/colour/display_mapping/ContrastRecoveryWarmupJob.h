@@ -6,6 +6,7 @@
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmup.h>
+#include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 
 #include <DebugLog.h>
@@ -56,6 +57,8 @@ namespace VpContrastRecoveryWarmup
 {
 	namespace detail
 	{
+		constexpr unsigned long long kExtendedRangeRestoreSignature = 0x5650585252535452ULL;   // "VPXRRSTR"
+
 		// Stage barriers that control libplacebo pass fusion / intermediate FBO boundaries around tone mapping.
 		constexpr unsigned int kTrackedBarrierStages =
 			static_cast<unsigned int>(PL_HOOK_RGB) |
@@ -125,6 +128,8 @@ namespace VpContrastRecoveryWarmup
 			const double ch = std::fabs(static_cast<double>(frame.crop.y1) - static_cast<double>(frame.crop.y0));
 			fk.cropW = cw > 0.0 ? cw : (!fk.planes.empty() ? static_cast<double>(fk.planes[0].w) : 0.0);
 			fk.cropH = ch > 0.0 ? ch : (!fk.planes.empty() ? static_cast<double>(fk.planes[0].h) : 0.0);
+			fk.cropFlipX = frame.crop.x1 < frame.crop.x0;
+			fk.cropFlipY = frame.crop.y1 < frame.crop.y0;
 			fk.rotation = static_cast<int>(frame.rotation);
 			fk.field = static_cast<int>(frame.field);
 			fk.lutSignature = frame.lut ? static_cast<unsigned long long>(frame.lut->signature) : 0ULL;
@@ -147,21 +152,51 @@ namespace VpContrastRecoveryWarmup
 			pl_hook h{};
 			h.stages = stage;
 			h.input = PL_HOOK_SIG_TEX;
-			h.signature = 0x5650435242415200ULL | static_cast<unsigned long long>(stage);
+			// Low 16 bits reserved strictly for pl_hook_stage bitmask (bits 0..15) so no stages collide.
+			h.signature = 0x5650435242410000ULL | static_cast<unsigned long long>(stage);
 			h.hook = &PassthroughBarrier;
 			return h;
 		}
 	}
 
+	// Matches libplacebo renderer.c HDR tone-adaptation check: true when tone mapping (and therefore
+	// contrast recovery's feature-map extraction) actually runs between source and target.
+	inline bool NeedsToneAdaptation(const pl_frame& source, const pl_frame& target, const pl_render_params& params)
+	{
+		pl_color_space src = source.color;
+		pl_color_space dst = target.color;
+		pl_color_space_infer_map(&src, &dst);
+		float srcMax = src.hdr.max_luma;
+		if (src.hdr.max_pq_y > 0.0f)
+		{
+			const float pqMax = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, src.hdr.max_pq_y);
+			if (pqMax > srcMax)
+				srcMax = pqMax;
+		}
+		const float dstMax = dst.hdr.max_luma;
+		if (srcMax > dstMax + 1e-6f)
+			return true;
+		if (pl_color_space_is_hdr(&src) && params.peak_detect_params != nullptr)
+			return true;
+		const pl_color_map_params& cm = params.color_map_params
+			? *params.color_map_params
+			: pl_color_map_default_params;
+		if (cm.inverse_tone_mapping && dstMax > srcMax + 1e-6f)
+			return true;
+		return false;
+	}
+
 	// Builds the full warm-up contract from the finalized live frame, render parameters, and hook chain.
 	inline Contract BuildContract(unsigned long long revision, const pl_frame& source, const pl_frame& target,
 		const pl_render_params& params, const pl_hook* const* hooks, int numHooks,
-		const pl_hook* repairHook, bool targetActive, bool processedSource = false)
+		const pl_hook* repairHook, bool targetActive, bool processedSource = false,
+		float targetRecoveryValue = -1.0f)
 	{
 		Contract c;
 		c.revision = revision;
 		c.targetActive = targetActive;
 		c.processedSource = processedSource;
+		c.needsToneAdaptation = NeedsToneAdaptation(source, target, params);
 		c.source = detail::DescribeFrame(source);
 		c.target = detail::DescribeFrame(target);
 
@@ -176,6 +211,16 @@ namespace VpContrastRecoveryWarmup
 		if (cm.gamut_mapping && cm.gamut_mapping->name)
 			c.gamutMapping = cm.gamut_mapping->name;
 		c.hdrMetadata = static_cast<int>(cm.metadata);
+		c.contrastSmoothness = static_cast<double>(cm.contrast_smoothness);
+		const float effRecovery = targetRecoveryValue >= 0.0f ? targetRecoveryValue : cm.contrast_recovery;
+		c.contrastRecoveryValue = (params.dynamic_constants || !targetActive) ? 0.0 : static_cast<double>(effRecovery);
+		c.showClipping = cm.show_clipping;
+#if defined(VP_LIBPLACEBO_BETA)
+		c.filmStrength = static_cast<double>(cm.film_strength);
+		c.vpGamutCompression = cm.vp_gamut_compression;
+		c.masteringClip = static_cast<double>(cm.mastering_clip);
+		c.dynamicTarget = cm.dynamic_target;
+#endif
 		c.lut3dTricubic = cm.lut3d_tricubic;
 		c.gamutExpansion = cm.gamut_expansion;
 		c.inverseToneMapping = cm.inverse_tone_mapping;
@@ -203,6 +248,12 @@ namespace VpContrastRecoveryWarmup
 		if (params.error_diffusion && params.error_diffusion->name)
 			c.errorDiffusion = params.error_diffusion->name;
 		c.hasColorAdjustment = params.color_adjustment != nullptr;
+		c.hasCone = params.cone_params != nullptr;
+		if (params.cone_params)
+		{
+			c.coneMask = static_cast<int>(params.cone_params->cones);
+			c.coneStrength = static_cast<double>(params.cone_params->strength);
+		}
 		c.hasBlend = params.blend_params != nullptr;
 		c.hasDeinterlace = params.deinterlace_params != nullptr;
 		c.hasDistort = params.distort_params != nullptr;
@@ -234,10 +285,20 @@ namespace VpContrastRecoveryWarmup
 			hookSink.Int(static_cast<long long>(h->stages));
 			hookSink.Int(static_cast<long long>(h->input));
 			hookSink.Int(static_cast<long long>(h->signature));
-			if (h == repairHook || h->signature == OutputEncodingRepair::kSignature)
+			const bool isRepair = (h == repairHook || h->signature == OutputEncodingRepair::kSignature);
+			const bool isExtendedRangeRestore = (h->signature == detail::kExtendedRangeRestoreSignature);
+			if (isRepair)
 				c.hasEncodingRepair = true;
+			if (isExtendedRangeRestore)
+				c.hasExtendedRangeRestore = true;
 			if (h->input == PL_HOOK_SIG_TEX)
 				c.hookBarrierStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
+			else if (h->input == PL_HOOK_SIG_COLOR && !isRepair)
+			{
+				c.colorHookStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
+				if (!isExtendedRangeRestore)
+					c.hasUntwinnedColorHook = true;
+			}
 		}
 		c.liveHooksSignature = hookSink.hash;
 		return c;
@@ -276,6 +337,7 @@ namespace VpContrastRecoveryWarmup
 			pl_d3d11 device = nullptr;
 			pl_renderer renderer = nullptr;
 			std::unique_ptr<OutputEncodingRepair::Hook> repair;
+			std::unique_ptr<ExtendedRange::Hooks> extendedRange;
 			std::vector<pl_hook> barriers;
 			Job& job;
 			explicit Owned(Job& j) : job(j) {}
@@ -284,6 +346,9 @@ namespace VpContrastRecoveryWarmup
 				if (!device)
 					return;
 				pl_gpu gpu = device->gpu;
+				if (extendedRange)
+					extendedRange->Release();
+				extendedRange.reset();
 				job.base.source.Destroy(gpu);
 				job.base.target.Destroy(gpu);
 				pl_renderer_destroy(&renderer);
@@ -342,14 +407,48 @@ namespace VpContrastRecoveryWarmup
 			};
 			owned.barriers.reserve(8);
 			std::vector<const pl_hook*> hooks;
+			ExtendedRange::Decision erDecision;
+			if (contract.hasExtendedRangeRestore)
+			{
+				ExtendedRange::Settings erSettings;
+				erSettings.hdrDynamicToneMapping = base.options->params.peak_detect_params != nullptr;
+				erDecision = ExtendedRange::Decide(true, erSettings, base.source.value.color, base.target.value.color,
+					base.target.value.lut, base.target.value.lut ? base.target.value.lut_type : PL_LUT_UNKNOWN);
+				if (erDecision.Active())
+				{
+					owned.extendedRange.reset(new ExtendedRange::Hooks());
+					owned.extendedRange->SetFrame(erDecision, base.target.value.color);
+				}
+			}
 			for (enum pl_hook_stage st : kPreOutputStages)
 			{
+				if (owned.extendedRange)
+				{
+					if (st == PL_HOOK_RGB)
+					{
+						hooks.push_back(owned.extendedRange->Carry());
+						continue;
+					}
+					if (st == PL_HOOK_SCALED && erDecision.ScaledRestore())
+					{
+						hooks.push_back(owned.extendedRange->Restore(false));
+						continue;
+					}
+					if (st == PL_HOOK_PRE_OUTPUT && erDecision.LateRestore())
+					{
+						hooks.push_back(owned.extendedRange->LateRestore());
+						continue;
+					}
+				}
 				if ((contract.hookBarrierStages & static_cast<unsigned int>(st)) != 0)
 				{
 					owned.barriers.push_back(detail::MakeBarrierHook(st));
 					hooks.push_back(&owned.barriers.back());
 				}
 			}
+			if (contract.hasUntwinnedColorHook)
+				DebugLog::Log("Contrast-recovery warm-up: untwinned color hook stage(s) 0x%x; those pass variants compile on first use",
+					contract.colorHookStages);
 			if (contract.hasEncodingRepair && !contract.processedSource)
 			{
 				owned.repair.reset(new OutputEncodingRepair::Hook());
@@ -482,26 +581,44 @@ namespace VpContrastRecoveryWarmup
 		{
 			bool hold = false;               // true: keep color_map_params.contrast_recovery on heldRecovery
 			float heldRecovery = 0.0f;       // the currently compiled polarity's contrast_recovery value
+			bool hasHeldFilmStrength = false;
+			float heldFilmStrength = 0.0f;   // libplacebo 7.377 film_strength matching the held polarity
 			bool fallbackChanged = false;
 			FallbackCatalog::Decision fallback;
 		};
 
-		// Render thread, once per VP-V frame after frameParams and frameHooks are finalized.
-		// `makeContract` is invoked ONLY when a polarity crossing (0 <-> >0) is actually requested (zero allocations on steady frames).
+		// Render thread, once per VP-V frame after entrance, frameParams, and frameHooks are finalized.
+		// `makeContract` is invoked ONLY when a polarity crossing (effective CR on <-> off) is actually requested
+		// on a tone-adapted frame (zero allocations on steady or non-tone-adapted frames).
 		template <class ContractFn>
 		Outcome Evaluate(unsigned long long revision, float wantRecovery, const Context& context, ContractFn makeContract)
 		{
 			Outcome out;
-			const bool wantActive = wantRecovery > 0.0f;
+			if (!NeedsToneAdaptation(context.source, context.target, context.params))
+			{
+				Release(out);
+				return out;
+			}
+			const float smoothness = context.params.color_map_params
+				? context.params.color_map_params->contrast_smoothness
+				: pl_color_map_default_params.contrast_smoothness;
+			const bool wantActive = EffectiveContrastRecoveryActive(wantRecovery, smoothness);
 			if (hasLastPolarity && revision != lastRevision)
 			{
 				Cancel();
 				if (activeWorker)
 					activeWorker->Invalidate(true);
+				{
+					std::lock_guard<std::mutex> lock(published->mutex);
+					published->blobs.clear();
+					published->any.store(false, std::memory_order_release);
+				}
 				gate.Reset();
 				adopted.clear();
 				hasLastPolarity = false;
 				retry = false;
+				loggedKey.clear();
+				submitHoldoff = 0.0;
 				Release(out);
 			}
 			lastRevision = revision;
@@ -511,18 +628,20 @@ namespace VpContrastRecoveryWarmup
 				lastPolarity = wantActive;
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
+				RecordFilmStrength(wantActive, context.params);
 				return out;
 			}
 			if (wantActive == lastPolarity)
 			{
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
+				RecordFilmStrength(wantActive, context.params);
 				retry = false;
 				Release(out);
 				return out;
 			}
 
-			// Crossing requested between 0.0f and >0.0f.
+			// Crossing requested between effective contrast_recovery off and on.
 			const Contract contract = makeContract();
 			const std::string key = MakeKey(contract);
 			const std::string label = Label(contract);
@@ -542,9 +661,10 @@ namespace VpContrastRecoveryWarmup
 				{
 					if (!activeWorker)
 						activeWorker = std::make_shared<NlsPipelinePreparation>();
-					std::shared_ptr<std::atomic<bool>> jobCancel = SwapCancelToken();
+					auto jobCancel = std::make_shared<std::atomic<bool>>(false);
 					if (Submit(*activeWorker, key, label, context, contract, wantRecovery, published, jobCancel))
 					{
+						AdoptCancelToken(std::move(jobCancel));
 						retry = false;
 						if (loggedKey != key)
 						{
@@ -554,7 +674,7 @@ namespace VpContrastRecoveryWarmup
 					}
 					else
 					{
-						jobCancel->store(true, std::memory_order_release);
+						// Matches VpMotionWarmup::Controller submit-contention backoff (0.25 s); keep running job uncancelled.
 						submitHoldoff = now + 0.25;
 					}
 				}
@@ -569,6 +689,7 @@ namespace VpContrastRecoveryWarmup
 				lastPolarity = wantActive;
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
+				RecordFilmStrength(wantActive, context.params);
 				retry = false;
 				out.hold = false;
 			}
@@ -576,6 +697,7 @@ namespace VpContrastRecoveryWarmup
 			{
 				out.hold = true;
 				out.heldRecovery = lastPolarity ? lastPositiveRecovery : 0.0f;
+				ApplyHeldFilmStrength(lastPolarity, out);
 			}
 			return out;
 		}
@@ -635,16 +757,33 @@ namespace VpContrastRecoveryWarmup
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(true);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
 			gate.Reset();
 			adopted.clear();
 			hasLastPolarity = false;
+			lastPolarity = false;
+			lastPositiveRecovery = 0.0f;
+			hasPositiveFilmStrength = false;
+			hasOffFilmStrength = false;
+			lastPositiveFilmStrength = 0.0f;
+			lastOffFilmStrength = 0.0f;
 			pending.store(false, std::memory_order_release);
+			engaged = false;
+			retry = false;
+			lastStatus.clear();
+			loggedKey.clear();
+			submitHoldoff = 0.0;
 		}
 
 		Outcome EnterOriginalPathway()
 		{
 			Outcome out;
 			pending.store(false, std::memory_order_release);
+			retry = false;
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(false);
@@ -659,14 +798,13 @@ namespace VpContrastRecoveryWarmup
 			return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
 
-		std::shared_ptr<std::atomic<bool>> SwapCancelToken()
+		// Installs the accepted job's cancel token and signals any superseded prior job only after Submit succeeds.
+		void AdoptCancelToken(std::shared_ptr<std::atomic<bool>> next)
 		{
-			auto next = std::make_shared<std::atomic<bool>>(false);
 			std::lock_guard<std::mutex> lk(cancelMutex);
 			if (activeCancel)
 				activeCancel->store(true, std::memory_order_release);
-			activeCancel = next;
-			return next;
+			activeCancel = std::move(next);
 		}
 
 		Status Lookup(const std::string& key) const
@@ -703,6 +841,46 @@ namespace VpContrastRecoveryWarmup
 			Publish(out, std::string());
 		}
 
+		void RecordFilmStrength(bool active, const pl_render_params& params)
+		{
+#if defined(VP_LIBPLACEBO_BETA)
+			if (!params.color_map_params)
+				return;
+			if (active)
+			{
+				hasPositiveFilmStrength = true;
+				lastPositiveFilmStrength = params.color_map_params->film_strength;
+			}
+			else
+			{
+				hasOffFilmStrength = true;
+				lastOffFilmStrength = params.color_map_params->film_strength;
+			}
+#else
+			(void)active;
+			(void)params;
+#endif
+		}
+
+		void ApplyHeldFilmStrength(bool active, Outcome& out) const
+		{
+#if defined(VP_LIBPLACEBO_BETA)
+			if (active && hasPositiveFilmStrength)
+			{
+				out.hasHeldFilmStrength = true;
+				out.heldFilmStrength = lastPositiveFilmStrength;
+			}
+			else if (!active && hasOffFilmStrength)
+			{
+				out.hasHeldFilmStrength = true;
+				out.heldFilmStrength = lastOffFilmStrength;
+			}
+#else
+			(void)active;
+			(void)out;
+#endif
+		}
+
 		std::shared_ptr<NlsPipelinePreparation> activeWorker;
 		mutable std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;
@@ -713,6 +891,10 @@ namespace VpContrastRecoveryWarmup
 		bool hasLastPolarity = false;
 		bool lastPolarity = false;
 		float lastPositiveRecovery = 0.0f;
+		bool hasPositiveFilmStrength = false;
+		bool hasOffFilmStrength = false;
+		float lastPositiveFilmStrength = 0.0f;
+		float lastOffFilmStrength = 0.0f;
 		unsigned long long lastRevision = 0;
 		bool engaged = false;
 		bool retry = false;

@@ -32,6 +32,13 @@ namespace VpContrastRecoveryWarmup
 {
 	enum class Status { Missing, Pending, Ready, Failed };
 
+	// Matches libplacebo renderer.c get_feature_map(): contrast recovery extracts a feature pyramid
+	// only when contrast_recovery > 0 and contrast_smoothness > 1.0 (below/at 1.0 the lowpass is disabled).
+	inline bool EffectiveContrastRecoveryActive(float recovery, float smoothness)
+	{
+		return recovery > 0.0f && smoothness > 1.0f;
+	}
+
 	struct PlaneKey
 	{
 		std::string format;
@@ -60,6 +67,8 @@ namespace VpContrastRecoveryWarmup
 		bool isHdr = false;
 		double cropW = 0.0;
 		double cropH = 0.0;
+		bool cropFlipX = false;
+		bool cropFlipY = false;
 		int rotation = 0;
 		int field = 0;
 		unsigned long long lutSignature = 0;
@@ -71,8 +80,9 @@ namespace VpContrastRecoveryWarmup
 	struct Contract
 	{
 		unsigned long long revision = 0;        // device / settings generation (nlsPreparationRevision)
-		bool targetActive = false;              // target polarity: true (> 0.0f) vs false (0.0f)
+		bool targetActive = false;              // target polarity: true (effective CR on) vs false (off)
 		bool processedSource = false;           // true when temporal renderer renders into intermediate float16
+		bool needsToneAdaptation = true;        // true when HDR tone adaptation actually runs for source -> target
 		FrameKey source;
 		FrameKey target;
 
@@ -81,6 +91,13 @@ namespace VpContrastRecoveryWarmup
 		int toneMappingScaling = 0;
 		std::string gamutMapping;
 		int hdrMetadata = 0;
+		double contrastSmoothness = 3.5;        // libplacebo default; <= 1.0 disables feature pyramid, > 1.0 sets cr_w/cr_h
+		double contrastRecoveryValue = 0.0;     // baked into GLSL when !dynamicConstants; 0.0 when dynamicConstants
+		double filmStrength = 0.0;              // libplacebo 7.377 film_strength (0.0 on 7.360)
+		bool vpGamutCompression = false;        // libplacebo 7.377 vp_gamut_compression
+		bool showClipping = false;
+		double masteringClip = 0.0;             // libplacebo 7.377 mastering_clip
+		bool dynamicTarget = false;             // libplacebo 7.377 dynamic_target
 		bool lut3dTricubic = false;
 		bool gamutExpansion = false;
 		bool inverseToneMapping = false;
@@ -105,6 +122,9 @@ namespace VpContrastRecoveryWarmup
 		int ditherTransfer = 0;
 		std::string errorDiffusion;
 		bool hasColorAdjustment = false;
+		bool hasCone = false;
+		int coneMask = 0;
+		double coneStrength = 1.0;
 		bool hasBlend = false;
 		bool hasDeinterlace = false;
 		bool hasDistort = false;
@@ -122,9 +142,12 @@ namespace VpContrastRecoveryWarmup
 		bool fboFloat32 = false;
 		bool outputFboFloat32 = false;
 
-		// Live hook pass-boundary topology (stage barrier bitmask + encoding repair + ordered live hook signatures).
+		// Live hook pass-boundary topology (stage barrier bitmask + color-hook stages + repair/ER twins + ordered signatures).
 		unsigned int hookBarrierStages = 0;
+		unsigned int colorHookStages = 0;
 		bool hasEncodingRepair = false;
+		bool hasExtendedRangeRestore = false;
+		bool hasUntwinnedColorHook = false;
 		unsigned long long liveHooksSignature = 0;
 	};
 
@@ -203,6 +226,8 @@ namespace VpContrastRecoveryWarmup
 			sink.Int(f.isHdr ? 1 : 0);
 			sink.Real(f.cropW);
 			sink.Real(f.cropH);
+			sink.Int(f.cropFlipX ? 1 : 0);
+			sink.Int(f.cropFlipY ? 1 : 0);
 			sink.Int(f.rotation);
 			sink.Int(f.field);
 			sink.Int(static_cast<long long>(f.lutSignature));
@@ -219,12 +244,20 @@ namespace VpContrastRecoveryWarmup
 		sink.Int(static_cast<long long>(c.revision));
 		sink.Int(c.targetActive ? 1 : 0);
 		sink.Int(c.processedSource ? 1 : 0);
+		sink.Int(c.needsToneAdaptation ? 1 : 0);
 		if (!detail::VisitFrame(c.source, sink) || !detail::VisitFrame(c.target, sink))
 			return false;
 		sink.Text(c.toneMappingFunction.c_str());
 		sink.Int(c.toneMappingScaling);
 		sink.Text(c.gamutMapping.c_str());
 		sink.Int(c.hdrMetadata);
+		sink.Real(c.contrastSmoothness);
+		sink.Real(c.contrastRecoveryValue);
+		sink.Real(c.filmStrength);
+		sink.Int(c.vpGamutCompression ? 1 : 0);
+		sink.Int(c.showClipping ? 1 : 0);
+		sink.Real(c.masteringClip);
+		sink.Int(c.dynamicTarget ? 1 : 0);
 		sink.Int(c.lut3dTricubic ? 1 : 0);
 		sink.Int(c.gamutExpansion ? 1 : 0);
 		sink.Int(c.inverseToneMapping ? 1 : 0);
@@ -247,6 +280,9 @@ namespace VpContrastRecoveryWarmup
 		sink.Int(c.ditherTransfer);
 		sink.Text(c.errorDiffusion.c_str());
 		sink.Int(c.hasColorAdjustment ? 1 : 0);
+		sink.Int(c.hasCone ? 1 : 0);
+		sink.Int(c.coneMask);
+		sink.Real(c.coneStrength);
 		sink.Int(c.hasBlend ? 1 : 0);
 		sink.Int(c.hasDeinterlace ? 1 : 0);
 		sink.Int(c.hasDistort ? 1 : 0);
@@ -264,7 +300,10 @@ namespace VpContrastRecoveryWarmup
 		sink.Int(c.fboFloat32 ? 1 : 0);
 		sink.Int(c.outputFboFloat32 ? 1 : 0);
 		sink.Int(static_cast<long long>(c.hookBarrierStages));
+		sink.Int(static_cast<long long>(c.colorHookStages));
 		sink.Int(c.hasEncodingRepair ? 1 : 0);
+		sink.Int(c.hasExtendedRangeRestore ? 1 : 0);
+		sink.Int(c.hasUntwinnedColorHook ? 1 : 0);
 		sink.Int(static_cast<long long>(c.liveHooksSignature));
 		return true;
 	}
