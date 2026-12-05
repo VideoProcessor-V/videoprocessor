@@ -315,7 +315,8 @@ namespace VpFrameAnalysis
 			return r.stores.size() == 1 ? r.stores.begin()->second : nullptr;
 		}
 
-		// ---- 15c-c8: CONSUMER DEMAND on the store (coordinator ruling 2026-11-15; the TD fill rule's shape, core/AdmissionTable.h Admit, removed owner Q1 2026-12-05) ----
+		// ---- 15c-c8: CONSUMER DEMAND on the store (coordinator ruling 2026-11-15; the TD fill rule's shape, core/AdmissionTable.h
+		// Admit, removed owner Q1 2026-12-05) ----
 		// The skeleton raises a renderer's store while a registered consumer needs the lane's results (SkeletonModule, a raising external
 		// demand): SetStoreDemand(owner, true, reason). The Host (VpFrameAnalysisHost.h) runs the store while configured
 		// (frame_analysis_store) OR demanded, and says whether the demand alone keeps it on (StoreRaisedByDemand). The configuration is

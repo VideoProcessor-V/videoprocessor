@@ -178,7 +178,8 @@ private:
 // or reduce what's calculated early") ----------------------------------------------------------------------------------------------
 // A memory shortage is PLANNED away before frames are demanded, never met by eviction. The memo describes what its ahead work costs
 // (SkeletonMemo::MakeAheadNeed); the scheduler's Configure-time admission (S-3a S3) plans the depth per product with THE ladder below
-// (S3's PlanAhead, removed owner Q1 2026-12-05, called PlanAheadLadder: one copy of the law); the memo enforces the plan (SkeletonMemo::SetAheadPlan: beyond its
+// (S3's PlanAhead, removed owner Q1 2026-12-05, called PlanAheadLadder: one copy of the law); the memo enforces the plan
+// (SkeletonMemo::SetAheadPlan: beyond its
 // planned depth = AcquireCause::NotPlannedAhead, made at its render) and asks the VRAM ledger for ONE LEVEL PER LADDER STEP
 // (SkeletonMemo::GpuNeedLevels), so a short grant gives the largest plan that fits, never 0 (amendment M6).
 
