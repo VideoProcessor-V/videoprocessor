@@ -185,6 +185,24 @@ namespace VideoProcessorTest
 			return v;
 		}
 
+		namespace P16Gate
+		{
+			// The ONE place these tests declare a (kCodingEvidence, Gpu) consumer: a graph consumer that reads P16, with P16 planned as a
+			// GPU lane product (Products.h declares P16 Backend::GpuCompute). No such reader: the graph has no P16 node. If the fix reads
+			// the demand through another existing query, only this function changes.
+			inline void DeclareGpuCodingConsumer(ConsumerDecl& c, TierPlan& plan, bool declared)
+			{
+				if (!declared)
+					return;
+				AddConsume(c, kCodingEvidence);
+				TierEntry e;
+				e.id = kCodingEvidence;
+				e.backend = Backend::GpuCompute;
+				e.grant = Grant::Lane;
+				plan.entries.push_back(e);
+			}
+		}
+
 		// Everything a P11 run needs: the dispatcher with the P10 stand-in and the real P11 kernel, the P11 / P10 nodes, the
 		// P10 band texture, a P4 record carrying the letterbox rect.
 		struct Rig
@@ -206,7 +224,8 @@ namespace VideoProcessorTest
 					pl_tex_destroy(fixture.Gpu(), &bandSrc);
 			}
 
-			void Init()
+			// gpuCodingConsumer: a (kCodingEvidence, Gpu) consumer is declared (CE-1: the fused pass makes P16 only then).
+			void Init(bool gpuCodingConsumer = false)
 			{
 				Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 				disp.reset(new SkeletonGpuDispatcher(fixture.Gpu(), true));
@@ -216,6 +235,7 @@ namespace VideoProcessorTest
 				ConsumerDecl c;
 				c.id = 1;
 				AddConsume(c, kP11RegionBlockStats);
+				P16Gate::DeclareGpuCodingConsumer(c, plan, gpuCodingConsumer);
 				GraphSettings gs;
 				gs.dims = dims;
 				gs.queueDepth = 4;
@@ -758,7 +778,7 @@ namespace VideoProcessorTest
 				L"fused P11+P16 fingerprint is distinct from pure P11");
 
 			Rig r;
-			r.Init();
+			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 			Assert::AreEqual(size_t(6), r.kernel->Layout(r.dims).terms.size(), L"P11 ProductTexLayout keeps 6 terms");
 
 			int host = 0;
@@ -905,6 +925,8 @@ namespace VideoProcessorTest
 			ConsumerDecl c;
 			c.id = 1;
 			AddConsume(c, kP11RegionBlockStats);
+			TierPlan p16Plan;   // CE-1: P16 is made only for a declared GPU consumer
+			P16Gate::DeclareGpuCodingConsumer(c, p16Plan, true);
 			GraphSettings gs;
 			gs.dims = dims;
 			gs.queueDepth = 4;
@@ -919,6 +941,7 @@ namespace VideoProcessorTest
 				e.grant = Grant::Lane;
 				plan.entries.push_back(e);
 			}
+			plan.entries.insert(plan.entries.end(), p16Plan.entries.begin(), p16Plan.entries.end());
 			Assert::IsTrue(disp.Configure(graph, reg, plan, dims));
 			const VpLaneProducts::GpuProductTextures* t11 = disp.TexturesOf(kP11RegionBlockStats);
 			Assert::IsNotNull(t11);
@@ -1098,7 +1121,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(DispatcherPropagatesSourceBitsToFusedP16AndFlagsUnknownVisibly)
 		{
 			Rig r;
-			r.Init();
+			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 
 			int host = 0;
 			r.kernel->BindHost(&host);
@@ -1202,7 +1225,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(P16RingSlotJumpEvictsOldSeqProtectsPinnedKeepAliveAndInvalidatesOnEpochAndQueue)
 		{
 			Rig r;
-			r.Init();
+			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 
 			int host = 0;
 			r.kernel->BindHost(&host);
@@ -1298,6 +1321,248 @@ namespace VideoProcessorTest
 			pl_tex_destroy(r.fixture.Gpu(), &texB);
 			pl_tex_destroy(r.fixture.Gpu(), &texA);
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+		}
+	};
+
+	// ---- P-INPUT H (CE-1) and I (CE-2): the fused P16 pass runs only for a GPU consumer, on the frame's block grid ----------------
+	namespace
+	{
+	namespace P16Gate
+	{
+		// The dispatcher with the P10 stand-in and the real P11 kernel on a w x h frame; live Steps on an R16 tap plane.
+		struct GateRig
+		{
+			TargetLutGpuFixture fixture;
+			std::unique_ptr<SkeletonGpuDispatcher> disp;
+			RegionStatsKernel* kernel = nullptr;
+			Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+			Graph graph;
+			TierPlan plan;
+			Dims dims{ 0, 0 };
+			int host = 0;
+
+			~GateRig() { VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host); }
+
+			void Init(int w, int h, bool gpuCodingConsumer)
+			{
+				dims = Dims{ uint32_t(w), uint32_t(h) };
+				Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+				disp.reset(new SkeletonGpuDispatcher(fixture.Gpu(), true));
+				kernel = new RegionStatsKernel();
+				disp->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new P10Stand()));
+				disp->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(kernel));
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP11RegionBlockStats);
+				for (ProductId id : { kP10GrainSplit, kP11RegionBlockStats })
+				{
+					TierEntry e;
+					e.id = id;
+					e.backend = Backend::GpuCompute;
+					e.grant = Grant::Lane;
+					plan.entries.push_back(e);
+				}
+				DeclareGpuCodingConsumer(c, plan, gpuCodingConsumer);
+				GraphSettings gs;
+				gs.dims = dims;
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				graph = BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+				const std::string error = graph.error ? graph.error : "";
+				Assert::IsTrue(graph.valid, (L"graph: " + std::wstring(error.begin(), error.end())).c_str());
+				Assert::IsTrue(disp->Configure(graph, reg, plan, dims), L"configure");
+				kernel->BindHost(&host);
+				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+			}
+
+			// One live Step on 10-bit codes (the tap plane holds code << 6), picture rect `pic`, canonical 10-bit source.
+			bool Step(uint64_t seq, const std::vector<uint16_t>& codes10, const RegionEvidence::Rect& pic)
+			{
+				std::vector<uint16_t> msb(codes10.size());
+				for (size_t i = 0; i < codes10.size(); ++i)
+					msb[i] = static_cast<uint16_t>(codes10[i] << 6);
+				pl_tex_params tp{};
+				tp.w = int(dims.width);
+				tp.h = int(dims.height);
+				tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::R16);
+				tp.sampleable = true;
+				tp.initial_data = msb.data();
+				pl_tex ext = pl_tex_create(fixture.Gpu(), &tp);
+				Assert::IsNotNull(ext, L"the R16 tap plane");
+				const VpLaneProducts::GpuProductTextures* t11 = disp->TexturesOf(kP11RegionBlockStats);
+				Assert::IsNotNull(t11, L"P11 textures");
+				VpLaneProducts::KernelContext kc;
+				kc.gpu = fixture.Gpu();
+				kc.dispatch = disp->Dispatcher();
+				kc.id = kP11RegionBlockStats;
+				kc.seq = seq;
+				kc.epoch = 0;
+				kc.sourceBits = 10;
+				kc.dims = dims;
+				kc.live = true;
+				kc.extended = ext;
+				kc.picture = pic;
+				for (size_t t = 0; t < 6; ++t)
+					kc.out[t] = t11->Live(0, t);
+				kc.outCount = 6;
+				kc.inCount = 0;   // no P10 bands: the reduced P11 (mirror without bands)
+				const bool ok = kernel->Step(kc, 0);
+				pl_gpu_finish(fixture.Gpu());
+				pl_tex_destroy(fixture.Gpu(), &ext);
+				return ok;
+			}
+
+			std::vector<float> P11(size_t term) const
+			{
+				return Download<float>(fixture.Gpu(), disp->TexturesOf(kP11RegionBlockStats)->Live(0, term), 4);
+			}
+		};
+
+		inline bool SameBits(const std::vector<float>& a, const std::vector<float>& b)
+		{
+			return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+		}
+	}
+	}
+
+	TEST_CLASS(LaneGpuRegionP16GateWarpTests)
+	{
+	public:
+		// CE-1 (red at c9a7edae8: the fused pass always allocates and publishes P16): no (kCodingEvidence, Gpu) consumer -> no P16 slot,
+		// nothing published, and the P11 outputs are the float mirror's.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WithoutAGpuCodingConsumerNoP16IsAllocatedOrPublished)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WithoutAGpuCodingConsumerNoP16IsAllocatedOrPublished)
+		{
+			P16Gate::GateRig r;
+			r.Init(kW, kH, false);
+			FrameData f = MakeFrame();
+			f.pic = RegionEvidence::Rect{ 0, 0, kW, kH };
+			const uint64_t seq = 41u;
+			Assert::IsTrue(r.Step(seq, f.codes, f.pic), L"the P11 step runs");
+			VpUnit::CodingEvidence::GpuBlockOutput p16{};
+			Assert::IsFalse(r.kernel->LastP16Output(&p16), L"no GPU consumer: no P16 output");
+			Assert::AreEqual<uint64_t>(0u, r.kernel->ActualPrivateBytes(r.dims), L"no P16 slot allocated");
+			VpUnit::CodingEvidence::GpuBlockOutput found{};
+			Assert::IsFalse(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&r.host, seq, 0u, &found), L"nothing published");
+			std::vector<float> got[6];
+			for (size_t t = 0; t < 6; ++t)
+				got[t] = r.P11(t);
+			CompareToMirror(got, f, false, "ce1_p11_without_p16");
+		}
+
+		// CE-1 positive control (green before and after): with a declared GPU consumer the fused pass publishes P16, and the P11 outputs
+		// are bit-identical to the run without one.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WithAGpuCodingConsumerP16IsPublishedAndP11IsBitIdentical)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WithAGpuCodingConsumerP16IsPublishedAndP11IsBitIdentical)
+		{
+			FrameData f = MakeFrame();
+			f.pic = RegionEvidence::Rect{ 0, 0, kW, kH };
+			const uint64_t seq = 43u;
+			std::vector<float> idle[6], fused[6];
+			{
+				P16Gate::GateRig a;
+				a.Init(kW, kH, false);
+				Assert::IsTrue(a.Step(seq, f.codes, f.pic));
+				for (size_t t = 0; t < 6; ++t)
+					idle[t] = a.P11(t);
+			}
+			{
+				P16Gate::GateRig b;
+				b.Init(kW, kH, true);
+				Assert::IsTrue(b.Step(seq, f.codes, f.pic));
+				VpUnit::CodingEvidence::GpuBlockOutput p16{};
+				Assert::IsTrue(b.kernel->LastP16Output(&p16), L"a GPU consumer: P16 is made");
+				Assert::IsTrue(b.kernel->ActualPrivateBytes(b.dims) > 0u, L"its slot is allocated");
+				VpUnit::CodingEvidence::GpuBlockOutput found{};
+				Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&b.host, seq, 0u, &found), L"and published");
+				for (size_t t = 0; t < 6; ++t)
+					fused[t] = b.P11(t);
+			}
+			for (size_t t = 0; t < 6; ++t)
+				Assert::IsTrue(P16Gate::SameBits(idle[t], fused[t]), (L"P11 term " + std::to_wstring(t) + L" bit-identical").c_str());
+		}
+
+		// CE-2 (red at c9a7edae8: the P16 period phase is anchored at the picture rect): codec blocks sit on the coded frame's grid. A
+		// picture rect whose origin is off the 8-px grid (a test letterbox) over a frame-aligned 8x8 blocking: the P16 b8 sum is the
+		// sum of the steps at the FRAME's 8-px boundaries inside the rect; the CPU law (MeasureTile on a frame-aligned tile) reads the
+		// blocking there too, and a tile anchored at the rect origin (the old law) does not.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P16BlockPhaseIsTheFrameGridNotThePictureRect)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P16BlockPhaseIsTheFrameGridNotThePictureRect)
+		{
+			constexpr int w = 384, h = 768;   // the frame of FusedP16MatchesCpuCodingEvidenceAcrossPeriodsBitDepthsAndCopyFlag
+			// The test letterbox: a 'scope picture (2.39:1, the cinema convention) letterboxed in the frame, pillarboxed to 4:3 inside it.
+			const double scope = 2.39;
+			const int top = ((h - int(std::lround(w / scope))) / 2) & ~1;
+			const int picH = h - 2 * top;
+			const int left = ((w - (int(std::lround(picH * 4.0 / 3.0)) & ~1)) / 2) & ~1;
+			const RegionEvidence::Rect pic{ left, top, w - left, h - top };
+			Assert::IsTrue(top % 8 != 0 && left % 8 != 0, L"fixture: the rect origin is off the frame's 8-px grid");
+			// Frame-aligned 8x8 blocking: a checker of flat blocks (the swing of the existing period sweep's +-48 checker).
+			const int base = 300, swing = 96;
+			std::vector<uint16_t> codes(size_t(w) * h);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					codes[size_t(y) * w + x] = uint16_t(base + swing * (((x >> 3) + (y >> 3)) & 1));
+			auto code = [&](int x, int y) { return double(codes[size_t(y) * w + x]); };
+			// The steps inside the rect, by definition: all, at the frame's 8-px boundaries, at the rect-anchored ones.
+			double all = 0.0, frame8 = 0.0, rect8 = 0.0;
+			for (int y = pic.top; y < pic.bottom; ++y)
+				for (int x = pic.left; x + 1 < pic.right; ++x)
+				{
+					const double d = std::fabs(code(x + 1, y) - code(x, y));
+					all += d;
+					if (x % 8 == 7) frame8 += d;
+					if ((x - pic.left) % 8 == 7) rect8 += d;
+				}
+			for (int y = pic.top; y + 1 < pic.bottom; ++y)
+				for (int x = pic.left; x < pic.right; ++x)
+				{
+					const double d = std::fabs(code(x, y + 1) - code(x, y));
+					all += d;
+					if (y % 8 == 7) frame8 += d;
+					if ((y - pic.top) % 8 == 7) rect8 += d;
+				}
+			Assert::IsTrue(frame8 > 0.0 && frame8 == all && rect8 == 0.0, L"fixture: every step is on the frame grid, none on the rect's");
+
+			P16Gate::GateRig r;
+			r.Init(w, h, true);
+			Assert::IsTrue(r.Step(51u, codes, pic), L"the fused step runs");
+			VpUnit::CodingEvidence::GpuBlockOutput p16{};
+			Assert::IsTrue(r.kernel->LastP16Output(&p16), L"P16 made (a GPU consumer is declared)");
+			const std::vector<float> blk = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
+			const std::vector<float> per = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(p16.periodTex), 4);
+			double gpuAll = 0.0, gpuB8 = 0.0;
+			for (size_t i = 0; i + 3 < blk.size(); i += 4)
+				gpuAll += blk[i];
+			for (size_t i = 0; i + 3 < per.size(); i += 4)
+				gpuB8 += per[i];
+			char line[200];
+			snprintf(line, sizeof(line), "CE2 rect (%d,%d)-(%d,%d): all %.0f frame8 %.0f rect8 %.0f | gpu all %.0f b8 %.0f\n",
+				pic.left, pic.top, pic.right, pic.bottom, all, frame8, rect8, gpuAll, gpuB8);
+			Logger::WriteMessage(line);
+			Assert::AreEqual(all, gpuAll, 0.5, L"negative control: the pass sums exactly the rect's steps");
+			Assert::AreEqual(frame8, gpuB8, 0.5, L"the b8 sum is taken at the frame's 8-px boundaries");
+
+			// The CPU law on the same frame: MeasureTile assumes its tile sits on the frame grid.
+			const int n = 128;
+			std::vector<float> norm(codes.size());
+			for (size_t i = 0; i < codes.size(); ++i)
+				norm[i] = float(codes[i]) / 1023.0f;
+			const int fx = (pic.left + 15) & ~15, fy = (pic.top + 15) & ~15;
+			Assert::IsTrue(fx + n <= pic.right && fy + n <= pic.bottom && pic.left + n <= pic.right && pic.top + n <= pic.bottom,
+				L"fixture: both tiles inside the picture");
+			const VpUnit::CodingEvidence::TileMeasure onFrame =
+				VpUnit::CodingEvidence::MeasureTile(&norm[size_t(fy) * w + fx], w, n, 1023);
+			const VpUnit::CodingEvidence::TileMeasure onRect =
+				VpUnit::CodingEvidence::MeasureTile(&norm[size_t(pic.top) * w + pic.left], w, n, 1023);
+			Assert::IsTrue(onFrame.blockiness > 1.5, L"the CPU law reads the planted blocking on the frame grid");
+			Assert::IsTrue(onRect.blockiness < onFrame.blockiness, L"a rect-anchored tile misses it (the old GPU law)");
 		}
 	};
 }
