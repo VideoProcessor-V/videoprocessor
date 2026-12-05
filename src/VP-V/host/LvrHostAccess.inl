@@ -605,6 +605,12 @@ void VpvHostAccess::ImplState::SyncFallback(const FallbackCatalog::Decision& dec
 	Vpv::RendererHost::SyncFallback(fallbacks, decision);
 }
 
+void VpvHostAccess::ImplState::NoteDejudderPairUnpack(bool failed, const std::string& what)
+{
+	std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
+	SyncFallback(dejudderPairFailures.Note(failed, what));
+}
+
 CustomHookChain::Loader VpvHostAccess::ImplState::GlslHookLoader()
 {
 	return Vpv::RendererHost::BuildGlslHookLoader(d3d11, &ReadUserShader);

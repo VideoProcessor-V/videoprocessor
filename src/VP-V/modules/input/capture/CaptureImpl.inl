@@ -746,8 +746,12 @@ bool VpvHostAccess::ImplState::UnpackRawPayload(
 		return false;
 	if (raw->dvTunnelRaw)
 	{
-		return VpvImpl::UnpackDolbyVisionPayload(
+		const bool dvUnpacked = VpvImpl::UnpackDolbyVisionPayload(
 			*this, payload, width, height, planes, sessionFallback);
+		// CB-A-4: a de-judder pair's result (sessionFallback false) feeds the exported failure entry.
+		if (!sessionFallback)
+			NoteDejudderPairUnpack(!dvUnpacked, dvUnpacked ? std::string() : dvUnpack.Unpacker(log, d3d11->gpu).Error());
+		return dvUnpacked;
 	}
 	if (!captureUnpack)
 		captureUnpack = std::make_unique<GpuCaptureUnpack>(log, d3d11->gpu);
@@ -777,7 +781,7 @@ bool VpvHostAccess::ImplState::UnpackRawPayload(
 			height,
 			planes);
 	}
-	return captureUnpack->FinishSession(
+	const bool finished = captureUnpack->FinishSession(
 		unpacked,
 		raw->rawEncoding,
 		width,
@@ -789,4 +793,8 @@ bool VpvHostAccess::ImplState::UnpackRawPayload(
 		{
 			EngageFallback(id, reason);
 		});
+	// CB-A-4: a de-judder pair's result (sessionFallback false) feeds the exported failure entry.
+	if (!sessionFallback)
+		NoteDejudderPairUnpack(!finished, finished ? std::string() : captureUnpack->Error());
+	return finished;
 }
