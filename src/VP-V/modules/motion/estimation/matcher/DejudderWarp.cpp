@@ -4398,7 +4398,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// W23-NEON-M4: clear stale fadeState.w when transitioning out of a U7 fade episode.
 			pl_tex_destroy(gpu, &fadeState);
 		}
-		if (!camSeedWanted && (camSearch[0] || camFlowTex[0] || camWeight))
+		if (!camSeedWanted && (camSearch[0] || camFlowTex[0] || camWeight || !camSeedError.empty()))
 			ReleaseCameraSeed();   // the camera fit stopped consuming pairs
 		if (HalvesForSearch())
 		{

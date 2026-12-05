@@ -48,11 +48,17 @@ namespace VpMotion
 		VectorEngineState()
 		{
 			// RA1-M3: stamp 4..6-arg P2Slot::Publish calls (unit fixtures without a compute-start epoch) with the engine's current epoch.
-			p2Slot->SetEpochSource([this]() { return motionValidity.Epoch(); });
+			if (p2Slot)
+				p2Slot->SetEpochSource([this]() { return motionValidity.Epoch(); });
 		}
 		~VectorEngineState()
 		{
-			p2Slot->SetEpochSource(P2Slot::EpochSource());
+			const std::shared_ptr<MotionAhead::Producer> prev =
+				std::atomic_exchange(&motionProducer, std::shared_ptr<MotionAhead::Producer>());
+			if (prev)
+				prev->SetComputeEpochSource(nullptr);
+			if (p2Slot)
+				p2Slot->SetEpochSource(P2Slot::EpochSource());
 		}
 		VectorEngineState(const VectorEngineState&) = delete;
 		VectorEngineState& operator=(const VectorEngineState&) = delete;
@@ -133,7 +139,16 @@ namespace VpMotion
 		// cheap hardening: published with std::atomic_store (PublishProducer) and read by the loop's hand-off through
 		// one std::atomic_load copy per use (LoopProducer), so it stays safe if a writer ever moves to another thread.
 		std::shared_ptr<MotionAhead::Producer> motionProducer;
-		void PublishProducer(std::shared_ptr<MotionAhead::Producer> producer) { std::atomic_store(&motionProducer, std::move(producer)); }
+		void PublishProducer(std::shared_ptr<MotionAhead::Producer> producer)
+		{
+			// RA1-M3: wire compute-start epoch source for any producer published on this engine (not only PlanProducer),
+			// and detach the previous producer before dropping it so no dangling `this` can outlive this state.
+			if (producer)
+				producer->SetComputeEpochSource([this]() { return motionValidity.Epoch(); });
+			const std::shared_ptr<MotionAhead::Producer> prev = std::atomic_exchange(&motionProducer, producer);
+			if (prev && prev != producer)
+				prev->SetComputeEpochSource(nullptr);
+		}
 		std::shared_ptr<MotionAhead::Producer> LoopProducer() const { return std::atomic_load(&motionProducer); }
 		// SK-MV (MV3): the P2 slot, the ONE store of the NVOF pairs. The producer PUBLISHES into it (PlanProducer injects it with
 		// SetSlot); every consumer reads through P2() (a read-only view), never from the producer. It outlives a producer's

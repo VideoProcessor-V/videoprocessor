@@ -1027,8 +1027,11 @@ namespace VpMotion
 			prod->SetComputeEpochSource(nullptr);
 			prod->SetComputeStampSource(nullptr);
 		}
-		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
-		p2Slot->SetEpochSource(VpMotion::P2Slot::EpochSource());   // RA1-M3: clear default epoch source before motionValidity goes
+		if (p2Slot)
+		{
+			p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
+			p2Slot->SetEpochSource(VpMotion::P2Slot::EpochSource());   // RA1-M3: clear default epoch source before motionValidity goes
+		}
 		ReleaseAheadRingVram();   // Z3 (N#5): withdraw any declared ahead field ring VRAM on teardown
 		ClearP1AheadDemand();
 		if (laneAhead_)   // CFA-3B: the slot job leaves the host's SpareHost and its lane raise goes before the adapter does
@@ -1174,6 +1177,7 @@ namespace VpMotion
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host, false);
 		if (!producer)
 			return false;
+		producer->SetComputeEpochSource(nullptr);   // RA1-M3: barrier and detach raw `this` before Stop / external drop
 		producer->SetComputeStampSource(nullptr);   // B6 M-2: barrier and detach raw `this` before Stop / external drop
 		producer->Stop();   // joins its worker; a render-loop copy still held only sees a stopped producer
 		return true;
