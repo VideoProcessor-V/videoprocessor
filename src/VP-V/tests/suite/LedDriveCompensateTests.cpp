@@ -1249,7 +1249,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(run.aboveNeed.empty(), (L"CNTR never above need: " + run.aboveNeed + L" " + run.trace).c_str());
 				if (dump)
 				{
-					Assert::AreEqual(55, run.after.front(), L"one command to cut_cntr_level, never to 50 because of the cut");
+					Assert::IsTrue(run.after.front() <= 55, L"one command, never above cut_cntr_level (an upper limit, owner 12-05)");
 					Assert::IsTrue(run.contrastBeforeLight, L"CNTR first, then the LPW1 a command gap later");
 				}
 				else
@@ -1427,16 +1427,8 @@ namespace VideoProcessorTest
 				L"truly black: gain x black = black, so the pre-lift is invisible");
 		}
 
-		TEST_METHOD(CntrHoldRaisesAtOnceUntilReleased)
-		{
-			CntrPairing pairing;
-			pairing.Configure(2.41, 74, true, true);
-			pairing.SetHold(59);
-			Assert::AreEqual(59, pairing.Update(1.0, 1e9), L"raised to the hold at once (no up-margin)");
-			Assert::AreEqual(-1, pairing.Update(0.5, 1e9), L"held while the need is nil");
-			pairing.SetHold(-1);
-			Assert::AreEqual(50, pairing.Update(0.5, 1e9), L"released: back to what the pairing needs");
-		}
+		// Owner 12-05 (CNTR above need = defect, no named exceptions): the 7c-3 hold that kept CNTR at
+		// cut_cntr_level on black while the need was nil is retired; LedCntrPrepositionTests holds the contract.
 
 		// Post-merge audit 2026-10-17 (C2, cntr_pair_predict): a compensate simulation -
 		// LPW1 dead time, the LED's settle and the CNTR's own latency, one LED command per
@@ -1506,20 +1498,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(above > 0, L"off: the defect the switch fixes");
 			const LedDriveConfig defaults;
 			Assert::IsTrue(defaults.cntrPairPredict, L"cntr_pair_predict on by default");
-		}
-
-		// Post-merge audit 2026-10-17 (B6): the limit (cut_lead window) caps the
-		// pre-position hold; before, the hold overrode it.
-		TEST_METHOD(CntrLimitCapsTheHold)
-		{
-			CntrPairing pairing;
-			pairing.Configure(2.41, 74, true, true);
-			pairing.SetHold(59);
-			Assert::AreEqual(-1, pairing.Update(1.0, 1e9, 50), L"limit 50: no rise to the hold");
-			Assert::AreEqual(50, pairing.Contrast());
-			Assert::AreEqual(55, pairing.Update(1.0, 1e9, 55), L"the hold up to the limit");
-			Assert::AreEqual(59, pairing.Update(1.0, 1e9, -1), L"no limit: the full hold");
-			Assert::AreEqual(52, pairing.Update(1.0, 1e9, 52), L"a lower limit brings it down");
 		}
 
 		// Delta 4: the boost's base is the output gamma VP encodes for, not the
