@@ -181,5 +181,52 @@ namespace VideoProcessorTest
 			LedDrive::BringToKnownState(plain, 255);
 			Assert::IsTrue(IndexOf(plain.calls, "SetLightNow 255") < plain.calls.size(), L"default call still sets led_ceiling");
 		}
+
+		// RA2-L4: idle restores while VP-V still drives must clamp known pre-VP light above led_ceiling
+		// with a visible status note, while exit restores (ChooseRestoreLevel) stay unbounded.
+		TEST_METHOD(ChooseIdleRestoreLevelClampsAboveCeilingWhileExitRestoreStaysUnbounded)
+		{
+			const std::string kClampStatus = "idle restore clamped to led_ceiling (pre-VP level above ceiling)";
+			const std::string kUnknownStatus = "restored to led_ceiling (pre-VP level unknown)";
+
+			struct IdleRow
+			{
+				int preVp;
+				int ceiling;
+				int expectedLevel;
+				bool expectedKnown;
+				const char* expectedStatus;
+			};
+
+			const IdleRow rows[] = {
+				{ 100, 80, 80, true, kClampStatus.c_str() },
+				{ 255, 80, 80, true, kClampStatus.c_str() },
+				{ 81, 80, 80, true, kClampStatus.c_str() },
+				{ 80, 80, 80, true, "" },
+				{ 60, 80, 60, true, "" },
+				{ 0, 80, 0, true, "" },
+				{ -1, 80, 80, false, kUnknownStatus.c_str() },
+				{ -42, 80, 80, false, kUnknownStatus.c_str() },
+			};
+
+			for (const IdleRow& row : rows)
+			{
+				const LedDrive::RestoreChoice choice = LedDrive::ChooseIdleRestoreLevel(row.preVp, row.ceiling);
+				Assert::AreEqual(row.expectedLevel, choice.level, L"ChooseIdleRestoreLevel returned wrong level");
+				Assert::AreEqual(row.expectedKnown, choice.preVpKnown, L"ChooseIdleRestoreLevel returned wrong preVpKnown");
+				Assert::AreEqual(std::string(row.expectedStatus), choice.status, L"ChooseIdleRestoreLevel returned wrong status");
+				Assert::IsTrue(choice.level <= row.ceiling, L"idle restore level must never exceed led_ceiling");
+			}
+
+			// Negative control on the exact same (100, 80) input: exit restore stays unbounded and silent,
+			// proving ChooseIdleRestoreLevel actively enforces a distinct ceiling clamp contract.
+			const LedDrive::RestoreChoice exitChoice = LedDrive::ChooseRestoreLevel(100, 80);
+			Assert::AreEqual(100, exitChoice.level, L"negative control: ChooseRestoreLevel(100, 80) must stay unbounded at 100");
+			Assert::IsTrue(exitChoice.preVpKnown, L"negative control: exit restore knows pre-VP level 100");
+			Assert::IsTrue(exitChoice.status.empty(), L"negative control: exit restore has empty status for known level 100");
+			const LedDrive::RestoreChoice idleChoice = LedDrive::ChooseIdleRestoreLevel(100, 80);
+			Assert::AreNotEqual(exitChoice.level, idleChoice.level, L"idle clamp must diverge from unbounded exit restore");
+			Assert::AreNotEqual(exitChoice.status, idleChoice.status, L"idle clamp must surface visible status");
+		}
 	};
 }

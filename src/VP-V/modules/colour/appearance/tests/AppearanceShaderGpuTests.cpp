@@ -2512,5 +2512,144 @@ if (g.y == 0 && g.x < ap_px_count) {
 			Assert::IsTrue(cleanLog.find("error") == std::string::npos && cleanLog.find("ERROR") == std::string::npos,
 				L"4-stage WARP pipeline must run error-free");
 		}
+
+		// RA2-L1 / RA2-L2 (WARP GPU): Cam16LutCache::Cache::Ensure fills m_bakedProbes once on the first
+		// kept slewed frame, hits on subsequent kept slewed frames, and clears HasBakedProbes() on re-bake
+		// and on Release(). Includes same-sequence outputBits=0 negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ra2_CacheEnsureReusesBakedProbesOnSlewedFramesAndClearsOnRebakeAndRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ra2_CacheEnsureReusesBakedProbesOnSlewedFramesAndClearsOnRebakeAndRelease)
+		{
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"Ra2_CacheEnsureReusesBakedProbesOnSlewedFramesAndClearsOnRebakeAndRelease",
+				fixture.Create(), "WARP D3D11 libplacebo device unavailable"))
+				return;
+			pl_gpu gpu = fixture.Gpu();
+
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.strength = 1.0;
+			in.room.room = RoomLight::Room::Auto;
+			in.room.reflectNitsPerLux = 0.01;
+			in.room.maxBlackNits = 1.0;
+			in.room.anchors.luxDark = 8.0;
+			in.room.anchors.luxLit = 20.0;
+			in.record.valid = true;
+			in.recordAvailable = true;
+			in.screenWhiteNits = 48.0;
+			in.sdrTargetNits = 100.0;
+			in.sourceSdr = true;
+			in.transferSupported = true;
+			in.signalPq = false;
+			in.transferKind = 0;
+			in.outputGamma = 2.4;
+
+			RoomLight::Smoother smoother;
+			std::vector<AppearanceStage::ParameterList> frames;
+			const double dt = 1.0 / 60.0;
+			for (int i = 0; i < 6; ++i)
+			{
+				in.now = i * dt;
+				if (i == 0)
+					in.record.smoothedLux = 10.0;
+				else if (i == 4)
+					in.record.smoothedLux = 14.0;
+				else
+					in.record.smoothedLux = 40.0;
+				in.atCut = (i == 4);
+				const AppearanceStage::Decision dec = AppearanceStage::Decide(in, smoother);
+				Assert::IsTrue(dec.active, L"precondition: slewed room decision must be active");
+				frames.push_back(dec.parameters);
+			}
+
+			Cam16LutCache::Cache cache;
+			const uint64_t ep = cache.DeviceEpoch();
+			Assert::IsFalse(Cam16LutCache::KeyEqual(
+				Cam16LutCache::KeyFromParameters(frames[0], ep),
+				Cam16LutCache::KeyFromParameters(frames[1], ep)),
+				L"precondition: frame 1 must slew baked uniforms relative to frame 0");
+
+			// Frame 0: initial bake -> HasBakedProbes() is false, fills == 0, hits == 0.
+			pl_tex lut0 = cache.Ensure(gpu, frames[0], false, 10);
+			Assert::IsNotNull(lut0, L"frame 0 bake must succeed on WARP");
+			Assert::AreEqual(1ull, cache.Rebuilds());
+			Assert::AreEqual(0ull, cache.Keeps());
+			Assert::IsFalse(cache.HasBakedProbes(), L"initial bake must not populate baked probes yet");
+			Assert::AreEqual(0ull, cache.BakedProbeFills());
+			Assert::AreEqual(0ull, cache.BakedProbeHits());
+
+			// Exact repeat of frame 0 short-circuits on KeyEqual without populating probes.
+			Assert::IsTrue(cache.Ensure(gpu, frames[0], false, 10) == lut0);
+			Assert::IsFalse(cache.HasBakedProbes(), L"exact key hit must not populate baked probes");
+			Assert::AreEqual(0ull, cache.BakedProbeFills());
+			Assert::AreEqual(0ull, cache.BakedProbeHits());
+
+			// First slewed kept frame: populates m_bakedProbes once (fills == 1, hits == 0).
+			Assert::IsTrue(cache.Ensure(gpu, frames[1], false, 10) == lut0,
+				L"frame 1 small slew must keep baked LUT");
+			Assert::AreEqual(1ull, cache.Rebuilds());
+			Assert::AreEqual(1ull, cache.Keeps());
+			Assert::IsTrue(cache.HasBakedProbes(), L"first slewed kept frame must populate baked probes");
+			Assert::AreEqual(1ull, cache.BakedProbeFills());
+			Assert::AreEqual(0ull, cache.BakedProbeHits());
+
+			// Second kept slewed frame: reuses cached probes (fills stays 1, hits increments to 1).
+			Assert::IsTrue(cache.Ensure(gpu, frames[2], false, 10) == lut0,
+				L"frame 2 small slew must keep baked LUT");
+			Assert::AreEqual(1ull, cache.Rebuilds());
+			Assert::AreEqual(2ull, cache.Keeps());
+			Assert::IsTrue(cache.HasBakedProbes());
+			Assert::AreEqual(1ull, cache.BakedProbeFills());
+			Assert::AreEqual(1ull, cache.BakedProbeHits());
+
+			// Third kept slewed frame: hits increments to 2, fills stays 1.
+			Assert::IsTrue(cache.Ensure(gpu, frames[3], false, 10) == lut0,
+				L"frame 3 small slew must keep baked LUT");
+			Assert::AreEqual(1ull, cache.Rebuilds());
+			Assert::AreEqual(3ull, cache.Keeps());
+			Assert::AreEqual(1ull, cache.BakedProbeFills());
+			Assert::AreEqual(2ull, cache.BakedProbeHits());
+
+			// In-test negative control: exact same frames with outputBits = 0 (unbounded/unknown depth)
+			// must re-bake every slewed frame with 0 keeps and 0 probe hits.
+			Cam16LutCache::Cache unkeptCache;
+			for (size_t i = 0; i < 4; ++i)
+			{
+				Assert::IsNotNull(unkeptCache.Ensure(gpu, frames[i], false, 0));
+			}
+			Assert::AreEqual(4ull, unkeptCache.Rebuilds(),
+				L"negative control: outputBits=0 must re-bake on every slewed frame");
+			Assert::AreEqual(0ull, unkeptCache.Keeps(),
+				L"negative control: outputBits=0 must never keep slewed frames");
+			Assert::IsFalse(unkeptCache.HasBakedProbes(),
+				L"negative control: re-baking frames leave HasBakedProbes == false");
+			Assert::AreEqual(0ull, unkeptCache.BakedProbeHits());
+			unkeptCache.Release();
+
+			// Cut at frame 4 forces a re-bake and clears HasBakedProbes().
+			pl_tex lut1 = cache.Ensure(gpu, frames[4], true, 10);
+			Assert::IsNotNull(lut1, L"cut frame 4 re-bake must succeed");
+			Assert::AreEqual(2ull, cache.Rebuilds(), L"cut frame 4 must re-bake");
+			Assert::IsFalse(cache.HasBakedProbes(), L"re-bake must clear stale baked probes");
+			Assert::AreEqual(1ull, cache.BakedProbeFills());
+			Assert::AreEqual(2ull, cache.BakedProbeHits());
+
+			// Next slewed frame after cut refills probes (fills == 2) before Release() clears them.
+			Assert::IsTrue(cache.Ensure(gpu, frames[5], false, 10) == lut1,
+				L"frame 5 small slew after cut must keep lut1");
+			Assert::IsTrue(cache.HasBakedProbes(), L"frame 5 must repopulate baked probes");
+			Assert::AreEqual(2ull, cache.BakedProbeFills());
+			Assert::AreEqual(2ull, cache.BakedProbeHits());
+
+			// Release() must clear HasBakedProbes() and bump DeviceEpoch().
+			const uint64_t epochBeforeRelease = cache.DeviceEpoch();
+			cache.Release();
+			Assert::IsFalse(cache.HasBakedProbes(), L"Release() must clear HasBakedProbes()");
+			Assert::IsNull(cache.Texture(), L"Release() must clear cached LUT texture");
+			Assert::AreEqual(epochBeforeRelease + 1ull, cache.DeviceEpoch(),
+				L"Release() must bump DeviceEpoch()");
+		}
 	};
 }

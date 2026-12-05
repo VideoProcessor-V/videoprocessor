@@ -7,12 +7,14 @@
 #include <DisplayRefreshRatePolicy.h>
 #include <VP-V/core/RateBounds.h>
 #include <DisplayTopologySession.h>
+#include <VP-V/modules/output/presentation/MonitorRefreshQuery.h>
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
 #include <VP-V/modules/output/presentation/RenderAheadHostSteps.h>
 #include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
 
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -286,6 +288,96 @@ namespace VideoProcessorTest
 			path.targetInfo.targetAvailable = FALSE;
 			Assert::AreEqual(0.0, ExtractDisplayConfigRefreshHz(path, nullptr, 0), 1e-9,
 				L"unavailable target with invalid mode index must return 0.0");
+		}
+
+		// R9-F4-S4: derived NTSC 0.5/1001 relative tolerance for exact DisplayConfig rates,
+		// integer floor/round fallback for EnumDisplaySettingsExW, invalid-input guards, and null HWND.
+		TEST_METHOD(RefreshRateMatchesEnforcesExactNtscToleranceAndIntegerFallback)
+		{
+			constexpr double kNtsc24 = 24000.0 / 1001.0;
+			constexpr double kNtsc48 = 48000.0 / 1001.0;
+			constexpr double kNtsc60 = 60000.0 / 1001.0;
+			constexpr double kNtsc120 = 120000.0 / 1001.0;
+
+			struct MatchRow
+			{
+				double actualHz;
+				double targetHz;
+				bool exactSource;
+				bool expected;
+				const wchar_t* label;
+			};
+
+			const MatchRow rows[] = {
+				// exactSource = true: reject NTSC/integer mismatches.
+				{ 24.0, kNtsc24, true, false, L"exact: 24.0 must not match 24000/1001" },
+				{ kNtsc24, 24.0, true, false, L"exact: 24000/1001 must not match 24.0" },
+				{ 60.0, kNtsc60, true, false, L"exact: 60.0 must not match 60000/1001" },
+				{ kNtsc60, 60.0, true, false, L"exact: 60000/1001 must not match 60.0" },
+				{ 48.0, kNtsc24, true, false, L"exact: 48.0 must not match 24000/1001" },
+				{ 120.0, kNtsc24, true, false, L"exact: 120.0 must not match 24000/1001" },
+				{ 23.0, kNtsc24, true, false, L"exact: 23.0 must not match 24000/1001" },
+				{ 59.0, kNtsc60, true, false, L"exact: 59.0 must not match 60000/1001" },
+				// exactSource = true: accept exact matches, integer multiples, and EDID/CVT rounding within 0.5/1001.
+				{ kNtsc24, kNtsc24, true, true, L"exact: 24000/1001 matches 24000/1001" },
+				{ 23.976, kNtsc24, true, true, L"exact: 23.976 matches 24000/1001" },
+				{ kNtsc48, kNtsc24, true, true, L"exact: 48000/1001 matches 24000/1001" },
+				{ 119.88, kNtsc24, true, true, L"exact: 119.88 matches 24000/1001" },
+				{ kNtsc120, kNtsc24, true, true, L"exact: 120000/1001 matches 24000/1001" },
+				{ 50.0, 25.0, true, true, L"exact: 50.0 matches 25.0" },
+				{ 60.0, 30.0, true, true, L"exact: 60.0 matches 30.0" },
+				{ kNtsc24 * (1.0 + 0.45 / 1001.0), kNtsc24, true, true, L"exact: inside 0.5/1001 tolerance" },
+				{ kNtsc24 * (1.0 + 0.55 / 1001.0), kNtsc24, true, false, L"exact: outside 0.5/1001 tolerance" },
+				// exactSource = false (integer fallback): accepts floor and nearest integer quantization.
+				{ 23.0, kNtsc24, false, true, L"fallback: 23.0 matches 24000/1001" },
+				{ 24.0, kNtsc24, false, true, L"fallback: 24.0 matches 24000/1001" },
+				{ 59.0, kNtsc60, false, true, L"fallback: 59.0 matches 60000/1001" },
+				{ 60.0, kNtsc60, false, true, L"fallback: 60.0 matches 60000/1001" },
+				// exactSource = false: still rejects true cadence mismatches.
+				{ 24.0, 25.0, false, false, L"fallback: 24.0 must not match 25.0" },
+				{ 50.0, 24.0, false, false, L"fallback: 50.0 must not match 24.0" },
+				{ 60.0, 23.976, false, false, L"fallback: 60.0 must not match 23.976" },
+				{ 25.0, kNtsc24, false, false, L"fallback: 25.0 must not match 24000/1001" },
+			};
+
+			for (const MatchRow& row : rows)
+			{
+				Assert::AreEqual(row.expected,
+					RefreshRateMatches(row.actualHz, row.targetHz, row.exactSource),
+					row.label);
+			}
+
+			// In-test negative controls on identical inputs: exactSource=false admits integer-quantized
+			// 24.0 vs 24000/1001 and 60.0 vs 60000/1001, whereas exactSource=true strictly rejects them.
+			Assert::IsTrue(RefreshRateMatches(24.0, kNtsc24, false),
+				L"negative control: integer fallback accepts 24.0 for 24000/1001");
+			Assert::IsFalse(RefreshRateMatches(24.0, kNtsc24, true),
+				L"exact source rejects 24.0 for 24000/1001 on the same input");
+			Assert::IsTrue(RefreshRateMatches(60.0, kNtsc60, false),
+				L"negative control: integer fallback accepts 60.0 for 60000/1001");
+			Assert::IsFalse(RefreshRateMatches(60.0, kNtsc60, true),
+				L"exact source rejects 60.0 for 60000/1001 on the same input");
+
+			// Invalid and sub-half-rate inputs must always return false regardless of exactSource.
+			const double nanVal = std::numeric_limits<double>::quiet_NaN();
+			const double infVal = std::numeric_limits<double>::infinity();
+			for (const bool exact : { true, false })
+			{
+				Assert::IsFalse(RefreshRateMatches(0.0, 24.0, exact), L"zero actualHz must fail");
+				Assert::IsFalse(RefreshRateMatches(24.0, 0.0, exact), L"zero targetHz must fail");
+				Assert::IsFalse(RefreshRateMatches(-24.0, 24.0, exact), L"negative actualHz must fail");
+				Assert::IsFalse(RefreshRateMatches(24.0, -24.0, exact), L"negative targetHz must fail");
+				Assert::IsFalse(RefreshRateMatches(nanVal, 24.0, exact), L"NaN actualHz must fail");
+				Assert::IsFalse(RefreshRateMatches(24.0, nanVal, exact), L"NaN targetHz must fail");
+				Assert::IsFalse(RefreshRateMatches(infVal, 24.0, exact), L"Inf actualHz must fail");
+				Assert::IsFalse(RefreshRateMatches(11.9, 24.0, exact), L"actual < 0.5 * target must fail");
+				Assert::IsFalse(RefreshRateMatches(20.0, 60.0, exact), L"actual < 0.5 * 60 must fail");
+			}
+
+			// MonitorExactRefreshHz(nullptr) must return { 0.0, false } cleanly.
+			const MonitorRefreshReading nullReading = MonitorExactRefreshHz(nullptr);
+			Assert::AreEqual(0.0, nullReading.hz, 0.0, L"MonitorExactRefreshHz(nullptr).hz must be 0.0");
+			Assert::IsFalse(nullReading.exact, L"MonitorExactRefreshHz(nullptr).exact must be false");
 		}
 	};
 }

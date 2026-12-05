@@ -687,5 +687,172 @@ namespace P6Cam16RebakeDecisionTestsNs
 				Assert::IsTrue(c.rebakes <= bar, (L"too many re-bakes; " + summary).c_str());
 			}
 		}
+
+		// RA2-L1 / RA2-L2: BakedProbes caches the 177-point baked-key probe lattice for DecideCached.
+		// Verifies kCount == 177, bit-identical decisions vs Decide across slewing frames, cuts, setting
+		// changes, and deviceEpoch changes, fills == 1 + monotonic hits on kept slews, and fresh-cache negative control.
+		TEST_METHOD(Ra2_DecideCachedMatchesUncachedAcrossSlewCutsSettingsAndEpochWithHitCount)
+		{
+			static_assert(Cam16LutCache::BakedProbes::kCount == 177u, "177-point CAM16 probe lattice");
+			Assert::AreEqual(size_t{ 177 }, Cam16LutCache::BakedProbes::kCount,
+				L"BakedProbes::kCount must equal 177 (125 + 28 + 24)");
+
+			const int kFrames = 120;
+			const double dt = 1.0 / 60.0;
+			const int kCutFrame = 45;
+			const int kSettingFrame = 85;
+			AppearanceStage::Inputs in = SensorRoomInputs(10.0);
+			RoomLight::Smoother smoother;
+			std::vector<ParameterList> frames;
+			std::vector<bool> cuts;
+			for (int i = 0; i < kFrames; ++i)
+			{
+				in.now = i * dt;
+				if (i == 0)
+					in.record.smoothedLux = 10.0;
+				else if (i == kCutFrame)
+					in.record.smoothedLux = 13.0;
+				else
+					in.record.smoothedLux = 40.0;
+				in.atCut = (i == kCutFrame);
+				if (i >= kSettingFrame)
+					in.outputGamma = 2.2;
+				const AppearanceStage::Decision d = AppearanceStage::Decide(in, smoother);
+				Assert::IsTrue(d.active);
+				frames.push_back(d.parameters);
+				cuts.push_back(in.atCut);
+			}
+
+			Cam16LutCache::BakedProbes cache;
+			Assert::IsFalse(cache.valid, L"fresh BakedProbes starts invalid");
+			Assert::AreEqual(0ull, cache.fills);
+			Assert::AreEqual(0ull, cache.hits);
+
+			size_t bakedIdx = 0;
+			Cam16LutCache::Key bakedKey = KeyOf(frames[0], 1u);
+			unsigned long long firstStretchKept = 0;
+			unsigned long long firstStretchFills = 0;
+			unsigned long long totalKeptSlewed = 0;
+			unsigned long long rebakes = 0;
+			bool firstStretchEnded = false;
+			unsigned long long naiveTotalFills = 0;
+			unsigned long long naiveTotalHits = 0;
+
+			for (int i = 1; i < kFrames; ++i)
+			{
+				const Cam16LutCache::Key nextKey = KeyOf(frames[static_cast<size_t>(i)], 1u);
+				const bool atCut = cuts[static_cast<size_t>(i)];
+				const unsigned long long prevHits = cache.hits;
+				const unsigned long long prevFills = cache.fills;
+
+				const Cam16LutCache::RebakeDecision uncached =
+					Cam16LutCache::Decide(bakedKey, nextKey, atCut, 10);
+				const Cam16LutCache::RebakeDecision cached =
+					Cam16LutCache::DecideCached(bakedKey, nextKey, atCut, 10, cache);
+				Assert::IsTrue(cached == uncached,
+					(L"DecideCached diverged from Decide at frame " + std::to_wstring(i)).c_str());
+
+				if (i == kCutFrame && BakedDiffers(frames[bakedIdx], frames[static_cast<size_t>(i)]))
+				{
+					Assert::IsTrue(IsRebake(cached), L"cut with baked change must re-bake");
+				}
+				if (i == kSettingFrame)
+				{
+					Assert::IsTrue(IsRebake(cached), L"non-slewed outputGamma change must re-bake");
+					Assert::AreEqual(prevHits, cache.hits, L"non-slewed setting change must not count as probe hit");
+					Assert::AreEqual(prevFills, cache.fills, L"non-slewed setting change must not fill probes");
+				}
+
+				if (IsKeep(cached) && !Cam16LutCache::KeyEqual(bakedKey, nextKey))
+				{
+					++totalKeptSlewed;
+					Assert::IsTrue(cache.valid, L"kept slewed frame must leave BakedProbes valid");
+					Assert::IsTrue(Cam16LutCache::KeyEqual(cache.key, bakedKey),
+						L"BakedProbes key must match bakedKey");
+					if (!firstStretchEnded)
+					{
+						++firstStretchKept;
+						firstStretchFills = cache.fills;
+						if (firstStretchKept == 1ull)
+						{
+							Assert::AreEqual(1ull, cache.fills, L"first slewed kept frame fills once");
+							Assert::AreEqual(0ull, cache.hits, L"first slewed kept frame has 0 hits");
+						}
+						else
+						{
+							Assert::AreEqual(1ull, cache.fills, L"subsequent kept frames must not refill");
+							Assert::AreEqual(prevHits + 1ull, cache.hits,
+								L"subsequent kept frames must increment hits monotonically");
+						}
+					}
+
+					// In-test negative control: a fresh BakedProbes per frame on the exact same inputs
+					// never gets a hit and refills every single frame.
+					Cam16LutCache::BakedProbes naive;
+					const Cam16LutCache::RebakeDecision naiveDec =
+						Cam16LutCache::DecideCached(bakedKey, nextKey, atCut, 10, naive);
+					Assert::IsTrue(naiveDec == cached, L"negative control decision parity");
+					naiveTotalFills += naive.fills;
+					naiveTotalHits += naive.hits;
+				}
+				else if (IsRebake(cached))
+				{
+					firstStretchEnded = true;
+					++rebakes;
+					bakedIdx = static_cast<size_t>(i);
+					bakedKey = nextKey;
+				}
+			}
+
+			Assert::IsTrue(firstStretchKept >= 5ull,
+				L"precondition: first slewed stretch must have >= 5 kept frames");
+			Assert::AreEqual(1ull, firstStretchFills,
+				L"first kept slewed stretch must fill BakedProbes exactly once");
+			Assert::IsTrue(totalKeptSlewed >= 10ull, L"precondition: run must have >= 10 kept slewed frames");
+			Assert::IsTrue(rebakes >= 2ull, L"precondition: cut and setting change must trigger re-bakes");
+			Assert::IsTrue(cache.hits >= firstStretchKept - 1ull,
+				L"cached path must accumulate hits across kept slewed frames");
+			Assert::IsTrue(cache.fills < totalKeptSlewed,
+				L"cached fills must be strictly fewer than kept slewed frames");
+			// Negative control check: fresh BakedProbes per frame has hits == 0 and fills == totalKeptSlewed.
+			Assert::AreEqual(0ull, naiveTotalHits,
+				L"negative control: fresh BakedProbes per frame gets zero hits");
+			Assert::AreEqual(totalKeptSlewed, naiveTotalFills,
+				L"negative control: fresh BakedProbes per frame refills on every kept slewed frame");
+
+			// Explicit invalidation on bakedKey change (without Reset) and on deviceEpoch change:
+			const Cam16LutCache::Key epoch1Baked = KeyOf(frames[0], 1u);
+			const Cam16LutCache::Key epoch1Next = KeyOf(frames[1], 1u);
+			const Cam16LutCache::Key epoch2Baked = KeyOf(frames[0], 2u);
+			const Cam16LutCache::Key epoch2Next = KeyOf(frames[1], 2u);
+			Cam16LutCache::BakedProbes invCache;
+			Assert::IsTrue(IsKeep(Cam16LutCache::DecideCached(epoch1Baked, epoch1Next, false, 10, invCache)));
+			Assert::AreEqual(1ull, invCache.fills);
+			Assert::AreEqual(0ull, invCache.hits);
+			Assert::IsTrue(IsKeep(Cam16LutCache::DecideCached(epoch1Baked, KeyOf(frames[2], 1u), false, 10, invCache)));
+			Assert::AreEqual(1ull, invCache.fills);
+			Assert::AreEqual(1ull, invCache.hits);
+			// Cross-epoch call must immediately Rebake without counting a hit.
+			Assert::IsTrue(IsRebake(Cam16LutCache::DecideCached(epoch1Baked, epoch2Next, false, 10, invCache)));
+			Assert::AreEqual(1ull, invCache.fills);
+			Assert::AreEqual(1ull, invCache.hits);
+			// Same uniforms on a new deviceEpoch must NOT hit epoch 1's cached probes: forces refill.
+			Assert::IsTrue(IsKeep(Cam16LutCache::DecideCached(epoch2Baked, epoch2Next, false, 10, invCache)));
+			Assert::AreEqual(2ull, invCache.fills, L"deviceEpoch change on baked key must invalidate and refill");
+			Assert::AreEqual(1ull, invCache.hits, L"deviceEpoch change must not reuse prior epoch probes");
+			Assert::AreEqual(uint64_t{ 2 }, invCache.key.deviceEpoch);
+			// Different baked key without Reset must also invalidate and refill.
+			const Cam16LutCache::Key otherBaked = KeyOf(frames[10], 2u);
+			const Cam16LutCache::Key otherNext = KeyOf(frames[11], 2u);
+			Assert::IsTrue(IsKeep(Cam16LutCache::DecideCached(otherBaked, otherNext, false, 10, invCache)));
+			Assert::AreEqual(3ull, invCache.fills, L"new baked key must invalidate and refill");
+			Assert::AreEqual(1ull, invCache.hits);
+			// Reset clears valid and forces refill on the exact same baked key.
+			invCache.Reset();
+			Assert::IsFalse(invCache.valid, L"Reset() must clear valid");
+			Assert::IsFalse(invCache.key.valid, L"Reset() must clear key.valid");
+			Assert::IsTrue(IsKeep(Cam16LutCache::DecideCached(otherBaked, otherNext, false, 10, invCache)));
+			Assert::AreEqual(4ull, invCache.fills, L"after Reset() the next slewed frame refills");
+		}
 	};
 }

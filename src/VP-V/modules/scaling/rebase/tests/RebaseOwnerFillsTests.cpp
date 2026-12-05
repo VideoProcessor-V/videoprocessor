@@ -16,6 +16,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
+#include <VP-V/modules/scaling/rebase/RebasedPlanes.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
@@ -1093,6 +1094,332 @@ namespace VideoProcessorTest
 
 			seg.ReleaseDevice(gpu);
 			sourceRebase.Release(gpu);
+			pl_tex_destroy(gpu, &rawLuma);
+			pl_tex_destroy(gpu, &rawChroma);
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// R9-F5-D2-L1 (pure CPU): RebasedStampCurrent and MakeP38OwnerFill verify slot, run, generation,
+		// and every plane's texture pointer and dimensions — declining cleanly on any un-noted drift.
+		TEST_METHOD(RebasedStampVerificationRejectsSizeGenerationAndTextureDriftWithoutNoteApply)
+		{
+			int host = 0;
+			const RebaseOwnerCleanupGuard guard(&host);
+
+			pl_tex_t lumaTex{};
+			lumaTex.params.w = 960;
+			lumaTex.params.h = 540;
+			pl_tex_t chromaTex{};
+			chromaTex.params.w = 480;
+			chromaTex.params.h = 270;
+			pl_tex_t altLumaTex{};
+			altLumaTex.params.w = 960;
+			altLumaTex.params.h = 540;
+
+			pl_tex_t ctrlLumaTex{};
+			ctrlLumaTex.params.w = 960;
+			ctrlLumaTex.params.h = 540;
+			pl_tex_t ctrlChromaTex{};
+			ctrlChromaTex.params.w = 480;
+			ctrlChromaTex.params.h = 270;
+
+			const auto makeFrame = [](pl_tex yTex, pl_tex uvTex)
+			{
+				pl_frame f{};
+				f.num_planes = 2;
+				f.planes[0].texture = yTex;
+				f.planes[0].components = 1;
+				f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.planes[1].texture = uvTex;
+				f.planes[1].components = 2;
+				f.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+				f.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.sample_depth = 16;
+				return f;
+			};
+
+			const pl_frame targetFrame = makeFrame(&lumaTex, &chromaTex);
+			const pl_frame controlFrame = makeFrame(&ctrlLumaTex, &ctrlChromaTex);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&host, 501, targetFrame, 0, 7u);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&host, 502, controlFrame, 1, 7u);
+
+			const auto initP38Memo = [&host](SkeletonMemo& m)
+			{
+				m.SetHost(&host);
+				m.SetRenderThread(std::this_thread::get_id());
+				m.SetGpuDispatcherPresent(false);
+				m.SetGpuBudget(false, 0);
+				Assert::IsTrue(m.RegisterOwnerFill(kRebasedPlanes, AcquireForm::Gpu,
+					VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP38OwnerFill())
+					== SkeletonMemo::Registration::Registered);
+			};
+
+			SkeletonMemo cachedMemo;
+			initP38Memo(cachedMemo);
+			const VariantKey keyP1 = VpRebase::OwnerFills::RebasedPlaneKey(1);
+			const AcquireResult rTarget = cachedMemo.Acquire(kRebasedPlanes, 501, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(rTarget.Ok(), L"baseline: published target set must acquire cleanly");
+			const Vpv::Capture::SourcePlaneSet* targetFacts = VpRebase::OwnerFills::RebasedFactsOf(rTarget);
+			Assert::IsNotNull(targetFacts);
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts),
+				L"baseline: unmodified target stamp must be current");
+
+			const AcquireResult rCtrl = cachedMemo.Acquire(kRebasedPlanes, 502, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(rCtrl.Ok(), L"negative control baseline: published control set must acquire");
+			const Vpv::Capture::SourcePlaneSet* ctrlFacts = VpRebase::OwnerFills::RebasedFactsOf(rCtrl);
+			Assert::IsNotNull(ctrlFacts);
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, ctrlFacts));
+
+			const auto assertDriftDeclinedAndControlValid = [&](const wchar_t* label)
+			{
+				Assert::IsFalse(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts), label);
+				SkeletonMemo freshMemo;
+				initP38Memo(freshMemo);
+				const AcquireResult rFail = freshMemo.Acquire(kRebasedPlanes, 501, AcquireForm::Gpu, keyP1);
+				Assert::IsTrue(rFail.cause == AcquireCause::OwnerDeclined, label);
+				Assert::IsTrue(HasText(freshMemo.LastCause(kRebasedPlanes), "re-used"), label);
+				const VpRebase::RebasedPlanes::SourceSetRef refFail =
+					VpRebase::RebasedPlanes::AcquireSourceSet(cachedMemo, &host, 501,
+						VpRebase::OwnerFills::RebasedStage(), 1, 0, 0);
+				Assert::IsFalse(refFail.Ok(), label);
+				// Negative control: unmodified slot-1 set stays valid during every slot-0 mutation.
+				Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, ctrlFacts),
+					L"negative control: unmodified slot-1 set must remain current");
+				const AcquireResult rCtrlFresh = freshMemo.Acquire(kRebasedPlanes, 502, AcquireForm::Gpu, keyP1);
+				Assert::IsTrue(rCtrlFresh.Ok(), L"negative control: unmodified slot-1 set must still acquire");
+			};
+
+			// 1. Mutate plane-0 width without NoteRebaseApply.
+			lumaTex.params.w = 640;
+			assertDriftDeclinedAndControlValid(L"L1: plane-0 params.w drift must be declined");
+			lumaTex.params.w = 960;
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts));
+
+			// 2. Mutate plane-0 height without NoteRebaseApply.
+			lumaTex.params.h = 360;
+			assertDriftDeclinedAndControlValid(L"L1: plane-0 params.h drift must be declined");
+			lumaTex.params.h = 540;
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts));
+
+			// 3. Mutate plane-1 (chroma) height without NoteRebaseApply.
+			chromaTex.params.h = 180;
+			assertDriftDeclinedAndControlValid(L"L1: plane-1 params.h drift must be declined");
+			chromaTex.params.h = 270;
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts));
+
+			// 4. Mutate set->generation without NoteRebaseApply.
+			Vpv::Capture::SourcePlaneSet* mutableFacts =
+				const_cast<Vpv::Capture::SourcePlaneSet*>(targetFacts);
+			mutableFacts->generation = 8u;
+			assertDriftDeclinedAndControlValid(L"L1: set->generation drift must be declined");
+			mutableFacts->generation = 7u;
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts));
+
+			// 5. Mutate set->tex[0] to a different texture of identical dimensions without NoteRebaseApply.
+			mutableFacts->tex[0] = &altLumaTex;
+			assertDriftDeclinedAndControlValid(L"L1: set->tex[0] pointer swap must be declined");
+			mutableFacts->tex[0] = &lumaTex;
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&host, targetFacts),
+				L"restored set must be valid again");
+		}
+
+		// R9-F5-D2-L2 (WARP GPU): SourceRebase::Module::Release(gpu) invalidates published slot stamps
+		// directly without ClearRebasedPlanes/ClearHost while keeping another module's slot-1 set intact;
+		// EntranceSegment::Segment::ReleaseDevice(gpu) invalidates p6RunnerHost stamps directly.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuReleaseAndSegmentReleaseDeviceInvalidateRebasedStampsWithoutClearHost)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuReleaseAndSegmentReleaseDeviceInvalidateRebasedStampsWithoutClearHost)
+		{
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"GpuReleaseAndSegmentReleaseDeviceInvalidateRebasedStampsWithoutClearHost",
+				fixture.Create(), "WARP D3D11 libplacebo device unavailable"))
+				return;
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int W = 128;
+			const int H = 128;
+			std::vector<uint16_t> lumaData(size_t(W) * H, static_cast<uint16_t>(420u << 6));
+			std::vector<uint16_t> chromaData(size_t(W / 2) * (H / 2) * 2u, static_cast<uint16_t>(512u << 6));
+			pl_tex_params lp{};
+			lp.w = W;
+			lp.h = H;
+			lp.format = pl_find_named_fmt(gpu, "r16");
+			lp.sampleable = true;
+			lp.initial_data = lumaData.data();
+			pl_tex_params cp{};
+			cp.w = W / 2;
+			cp.h = H / 2;
+			cp.format = pl_find_named_fmt(gpu, "rg16");
+			cp.sampleable = true;
+			cp.initial_data = chromaData.data();
+			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
+
+			pl_frame rawFrame{};
+			rawFrame.num_planes = 2;
+			rawFrame.planes[0].texture = rawLuma;
+			rawFrame.planes[0].components = 1;
+			rawFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rawFrame.planes[1].texture = rawChroma;
+			rawFrame.planes[1].components = 2;
+			rawFrame.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			rawFrame.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			rawFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			rawFrame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			rawFrame.repr.bits.color_depth = 10;
+			rawFrame.repr.bits.sample_depth = 16;
+			rawFrame.color = pl_color_space_bt709;
+			rawFrame.crop = { 0.0f, 0.0f, float(W), float(H) };
+			pl_frame_set_chroma_location(&rawFrame, PL_CHROMA_CENTER);
+
+			int hostTag = 0;
+			int segHostTag = 0;
+			int otherHostTag = 0;
+			const RebaseOwnerCleanupGuard guardHost(&hostTag);
+			const RebaseOwnerCleanupGuard guardSeg(&segHostTag);
+			const RebaseOwnerCleanupGuard guardOther(&otherHostTag);
+
+			const auto initP38Memo = [](SkeletonMemo& m, const void* h)
+			{
+				m.SetHost(h);
+				m.SetRenderThread(std::this_thread::get_id());
+				m.SetGpuDispatcherPresent(false);
+				m.SetGpuBudget(false, 0);
+				Assert::IsTrue(m.RegisterOwnerFill(kRebasedPlanes, AcquireForm::Gpu,
+					VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP38OwnerFill())
+					== SkeletonMemo::Registration::Registered);
+			};
+
+			// Part 1: SourceRebase::Module::Release(gpu) invalidates slot-0 stamps while another module's slot-1 stays valid.
+			SourceRebase::Module rebaseSlot0;
+			SourceRebase::Module rebaseSlot1;
+			pl_frame out0{};
+			pl_frame out1{};
+			Assert::IsTrue(rebaseSlot0.Apply(gpu, dispatch, rawFrame, 0.5, out0, 0),
+				L"L2 setup: slot-0 Apply must succeed");
+			Assert::IsTrue(rebaseSlot1.Apply(gpu, dispatch, rawFrame, 0.5, out1, 1),
+				L"L2 setup: slot-1 Apply must succeed");
+
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostTag, 601, out0, 0, 11u);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostTag, 602, out1, 1, 11u);
+
+			const VariantKey keyP1 = VpRebase::OwnerFills::RebasedPlaneKey(1);
+			SkeletonMemo memoBefore;
+			initP38Memo(memoBefore, &hostTag);
+			const AcquireResult r0Before = memoBefore.Acquire(kRebasedPlanes, 601, AcquireForm::Gpu, keyP1);
+			const AcquireResult r1Before = memoBefore.Acquire(kRebasedPlanes, 602, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(r0Before.Ok() && r1Before.Ok(), L"L2 setup: both published sets must acquire");
+			const Vpv::Capture::SourcePlaneSet* facts0 = VpRebase::OwnerFills::RebasedFactsOf(r0Before);
+			const Vpv::Capture::SourcePlaneSet* facts1 = VpRebase::OwnerFills::RebasedFactsOf(r1Before);
+			Assert::IsNotNull(facts0);
+			Assert::IsNotNull(facts1);
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&hostTag, facts0));
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&hostTag, facts1));
+
+			// Release slot-0 module directly WITHOUT ClearRebasedPlanes / ClearHost.
+			rebaseSlot0.Release(gpu);
+
+			Assert::IsFalse(VpRebase::OwnerFills::RebasedStampCurrent(&hostTag, facts0),
+				L"L2: Release(gpu) must immediately invalidate slot-0 stamp");
+			SkeletonMemo memoAfter;
+			initP38Memo(memoAfter, &hostTag);
+			const AcquireResult r0After = memoAfter.Acquire(kRebasedPlanes, 601, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(r0After.cause == AcquireCause::OwnerDeclined,
+				L"L2: Acquire(kRebasedPlanes) must decline after SourceRebase::Release(gpu)");
+			const VpRebase::RebasedPlanes::SourceSetRef ref0Cached =
+				VpRebase::RebasedPlanes::AcquireSourceSet(memoBefore, &hostTag, 601,
+					VpRebase::OwnerFills::RebasedStage(), 1, 0, 0);
+			Assert::IsFalse(ref0Cached.Ok(), L"L2: cached AcquireSourceSet must decline after Release(gpu)");
+
+			// Negative control: unrelated module's slot-1 set was NOT released and must stay valid.
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&hostTag, facts1),
+				L"L2 negative control: other module's slot-1 stamp must stay current");
+			const AcquireResult r1After = memoAfter.Acquire(kRebasedPlanes, 602, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(r1After.Ok(), L"L2 negative control: other module's slot-1 set must still acquire");
+
+			// Part 2: EntranceSegment::Segment::ReleaseDevice(gpu) invalidates p6RunnerHost stamps directly.
+			WarpEntranceHost segHost(gpu, dispatch);
+			VpDebander::Module debander;
+			DetailPulse::Module detailPulse;
+			PipelineSlots::Registry slots;
+			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
+			bool entranceOnce = false;
+			double factor = 0.5;
+			double factorX = 0.5;
+			double fromFactor = 1.0;
+			double fromFactorX = 1.0;
+			double debandThreshold = 0.0;
+			VpDebander::Params debandParams{};
+			DetailPulse::Params pulseParams{};
+			TextureRestore::Params restoreParams{};
+			bool pulseRuns = false;
+			bool restoreRuns = false;
+			std::string pulseInactive;
+			std::string restoreInactive;
+			uint64_t pulseAhead = 0;
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &rebaseSlot1;
+			bind.debander = &debander;
+			bind.detailPulse = &detailPulse;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnce;
+			bind.rebaseFactor = &factor;
+			bind.rebaseFactorX = &factorX;
+			bind.rebaseFromFactor = &fromFactor;
+			bind.rebaseFromFactorX = &fromFactorX;
+			bind.debandThreshold = &debandThreshold;
+			bind.vpDebandParams = &debandParams;
+			bind.detailPulseParams = &pulseParams;
+			bind.textureRestoreParams = &restoreParams;
+			bind.detailPulseRuns = &pulseRuns;
+			bind.textureRestoreRuns = &restoreRuns;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			seg.BindHost(&segHostTag);
+
+			VpRebase::OwnerFills::PublishRebasedPlanes(&segHostTag, 701, out1, 0, 12u);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&otherHostTag, 702, out1, 0, 12u);
+
+			SkeletonMemo segMemoBefore;
+			initP38Memo(segMemoBefore, &segHostTag);
+			SkeletonMemo otherMemoBefore;
+			initP38Memo(otherMemoBefore, &otherHostTag);
+			const AcquireResult rSegBefore = segMemoBefore.Acquire(kRebasedPlanes, 701, AcquireForm::Gpu, keyP1);
+			const AcquireResult rOtherBefore = otherMemoBefore.Acquire(kRebasedPlanes, 702, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(rSegBefore.Ok() && rOtherBefore.Ok());
+			const Vpv::Capture::SourcePlaneSet* segFacts = VpRebase::OwnerFills::RebasedFactsOf(rSegBefore);
+			const Vpv::Capture::SourcePlaneSet* otherFacts = VpRebase::OwnerFills::RebasedFactsOf(rOtherBefore);
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&segHostTag, segFacts));
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&otherHostTag, otherFacts));
+
+			// Call ReleaseDevice(gpu) directly without ClearRebasedPlanes / ClearHost.
+			seg.ReleaseDevice(gpu);
+
+			Assert::IsFalse(VpRebase::OwnerFills::RebasedStampCurrent(&segHostTag, segFacts),
+				L"L2: Segment::ReleaseDevice(gpu) must invalidate p6RunnerHost stamps");
+			SkeletonMemo segMemoAfter;
+			initP38Memo(segMemoAfter, &segHostTag);
+			const AcquireResult rSegAfter = segMemoAfter.Acquire(kRebasedPlanes, 701, AcquireForm::Gpu, keyP1);
+			Assert::IsTrue(rSegAfter.cause == AcquireCause::OwnerDeclined,
+				L"L2: Acquire(kRebasedPlanes) on p6RunnerHost must decline after Segment::ReleaseDevice");
+
+			// Negative control: unrelated host's published stamp stays current across seg.ReleaseDevice.
+			Assert::IsTrue(VpRebase::OwnerFills::RebasedStampCurrent(&otherHostTag, otherFacts),
+				L"L2 negative control: unrelated host stamp must remain valid across Segment::ReleaseDevice");
+
+			rebaseSlot1.Release(gpu);
 			pl_tex_destroy(gpu, &rawLuma);
 			pl_tex_destroy(gpu, &rawChroma);
 			pl_dispatch_destroy(&dispatch);
