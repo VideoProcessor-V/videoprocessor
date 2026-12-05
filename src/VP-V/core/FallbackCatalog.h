@@ -301,6 +301,8 @@ namespace FallbackCatalog
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail = std::string());
 	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());
+	// Source-resolution crossfade: VP's signal-domain mix failed (libplacebo's frame mixer clips BTB/WTW) or both failed.
+	Decision CrossfadeMix(bool vpMixFailed, bool frameMixerFailed, unsigned long long failures);
 
 	// ---- input.hdr_veto_unsupported: the SDR picture veto cannot act (HI-1) ----------------------
 	// `encoding` is the capture format the picture statistics are unavailable for; empty = it can act.
