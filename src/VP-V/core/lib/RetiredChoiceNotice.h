@@ -30,6 +30,7 @@ namespace RetiredChoice
 		static const Migration table[] = {
 			{ "interpolation_grain", "blend", "preserve" },
 			{ "dither_vectors", "own", "auto" },
+			{ "ambient_adapt", "on", "off" },   // retired 2026-11-12: a saved "on" does nothing now (one notice)
 		};
 		count = sizeof(table) / sizeof(table[0]);
 		return table;

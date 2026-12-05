@@ -201,8 +201,6 @@ namespace ProfileSchemaHooks
 			if (key == "intent_motion_min") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "intent_motion_min_shot_s") return V(IsNumberInRange(value, 0.5, 30.0));
 			if (key == "intent_ease_s") return V(IsNumberInRange(value, 0.0, 5.0));
-			if (key == "ambient_adapt") return V(IsChoice(value, { "off", "on" }));
-			if (key == "ambient_adapt_strength") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "ambient_screen_reflect") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "ambient_max_black_nits") return V(IsNumberInRange(value, 0.0, 10.0));
 			if (key == "ambient_tau_up_s") return V(IsNumberInRange(value, 1.0, 600.0));

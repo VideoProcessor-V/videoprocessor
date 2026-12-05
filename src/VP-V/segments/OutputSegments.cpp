@@ -1289,7 +1289,6 @@ namespace OutputSegments
 			out.fallbacks.push_back(FallbackCatalog::Engaged(PresentationOwner::FallbackId(), PresentationOwner::WithheldText()));
 		else
 			out.fallbacks.push_back(FallbackCatalog::Released(PresentationOwner::FallbackId()));
-		out.fallbacks.push_back(FallbackCatalog::AmbientAdaptReplaced(settings.ambientAdaptReplaced));
 		out.fallbacks.push_back(FallbackCatalog::SaturationReplaced(settings.saturationReplaced, settings.saturationConfigured));
 		out.next.SetEntranceOnce(settings.pipelineEntranceOnce && !settings.pipelineOriginalPathway);
 		(void)out.next.ActiveEntrance();
