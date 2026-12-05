@@ -1062,7 +1062,7 @@ namespace TdV2
 	// - Under ANY spatially blurred reference Y_k = G * s + e_k (0 < G < 1):
 	//     blurExcess = 2 * G * (1 - G) * E[s^2] - 2 * U_k,
 	//     tested against the 2-sigma null sampling SE = 4.0 * sqrt(ownCkk * refE / nEffOwn)
-	//     (97.7% one-sided confidence, matching kMinLockSeparationZ = 2.0 in TdV2FrameRole.h).
+	//     (97.7% one-sided confidence, matching kMinLockSeparationZ = 2.0 in quality_pattern/FrameRoleDetector.h).
 	inline bool IsRefSpatiallyBlurrier(
 		double curBandE,
 		double refBandE,
