@@ -424,7 +424,8 @@ if (p.x < GS_W && p.y < GS_H) {
 }
 )GLSL";
 
-			// P3-4K-SPEEDUP: 32x32 tile fast paths for STATS (B == 32, SUB == 4, AP >= 46) and APPLY (R1 >= 2).
+			// P3-4K-SPEEDUP: 32x32 tile fast paths for STATS (B == 32, SUB == 4; s_y holds SY_N = max(AP^2, 2048) floats,
+			// because the reduction phase reuses it as two 1024-float arrays) and APPLY (R1 >= 2).
 			// Cuts 4K global halo over-fetch by ~2x (5.06x->2.64x in STATS, 5.64x->2.85x in APPLY), cuts workgroups 4x,
 			// reuses dead shared arrays to keep occupancy high (20.7 KB in APPLY, 24.5 KB in STATS), and preserves
 			// exact unit-4 float summation order (bit-identical to unit 4 on every pixel).
@@ -432,7 +433,7 @@ if (p.x < GS_W && p.y < GS_H) {
 #define CH32 32
 #define AP (CH32 + 2 * R1)
 #define LA (CH32 / 2 + 3)
-shared float s_y[AP * AP];
+shared float s_y[SY_N];
 shared float s_hh[AP * CH32];
 shared vec2 s_l[LA * LA];
 shared float s_w[CH32 * CH32];
@@ -1656,6 +1657,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			m_unit6ScratchBytes = 0;
 			m_lastStatsPath = StatsPath::None;
+			m_unit6Note.clear();
 			m_run = Run();
 			m_out = Frame();
 		}
@@ -2132,6 +2134,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			case 2:
 			{
+				const bool chunkedOnly = options.statsVariant == StatsVariant::ChunkedOnly;   // diagnostic/test A/B switch
 				if (r.unit6)
 				{
 					// Unit-6 Single-G1: 1D horizontal G1H -> g1H (R32F), then 1D vertical G1V fused into STATS -> part_out + g1 (R32F).
@@ -2147,7 +2150,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
 					const size_t sbuf32 = (std::max)(size_t(ap32) * 32u, size_t(4096u));
 					const size_t shmem32 = sizeof(float) * sbuf32 + 2u * sizeof(float) * size_t(la32) * la32;
-					if (B == 32 && params.subBlocks == 4 && uint64_t(shmem32) <= dev.maxShmem)
+					if (B == 32 && params.subBlocks == 4 && !chunkedOnly && uint64_t(shmem32) <= dev.maxShmem)
 					{
 						const std::string hdrV = txt.geo + txt.w1 + txt.yread + DefineInt("SBUF_N", static_cast<long long>(sbuf32)) +
 							STATS32_G1V_HEADER + LOW_S_GLSL;
@@ -2172,11 +2175,15 @@ if (p.x < GS_W && p.y < GS_H) {
 				{
 					const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("part_out", r.part) };
 					const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
-					const size_t shmem32 = sizeof(float) * (size_t(ap32) * ap32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
-					// P3-4K-SPEEDUP: 32x32 whole-block STATS fast path when B==32, SUB==4, ap32>=46 (s_y>=2048 floats), and shmem fits.
-					if (B == 32 && params.subBlocks == 4 && ap32 >= 46 && uint64_t(shmem32) <= dev.maxShmem)
+					// STATS32_BODY reuses s_y as two 1024-float reduction arrays (indices 0..2047): s_y is sized to hold both
+					// the AP x AP apron and those arrays (P-GRAIN-FASTPATH; before, ap32 < 46 was refused as chunked).
+					const size_t sy32 = (std::max)(size_t(ap32) * ap32, size_t(2048u));
+					const size_t shmem32 = sizeof(float) * (sy32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
+					// P3-4K-SPEEDUP: 32x32 whole-block STATS fast path when B==32, SUB==4 and shmem fits (the lane pairing at 4K included).
+					if (B == 32 && params.subBlocks == 4 && !chunkedOnly && uint64_t(shmem32) <= dev.maxShmem)
 					{
-						const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
+						const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("SY_N", static_cast<long long>(sy32)) +
+							STATS32_HEADER + LOW_S_GLSL;
 						if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
 							return fail("grain split: grain level pass failed");
 						m_lastStatsPath = StatsPath::Whole32;
@@ -2340,6 +2347,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				return false;
 			const StorageChoice choice = ChooseStorage(options.storage, plane->params.format, codeUnit);
 			m_storageNote = choice.why;
+			m_unit6Note.clear();
 			const bool compact = choice.storage == GrainSplit::Storage::Compact;
 			const Targets& tg = options.targets;
 			if (choice.downgraded && tg.splitB)
@@ -2413,6 +2421,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			if (sc.All())
 			{
 				freeUnit6();
+				if (options.unit6SingleG1)
+					m_unit6Note = "caller intermediates supplied";
 				// The caller's intermediates (the context entry's: made through a fill's GPU context). Nothing private is made.
 				if (!usable(sc.tmp, hw, hh, f2, t2x) || !usable(sc.low, hw, hh, f2, t2x) || !usable(sc.part, pw, ph, f4, t4x) ||
 					!usable(sc.quiet, bw, bh, f4, t4x) || !usable(sc.level, params.levelBins, 1, f4, t4x))
@@ -2431,6 +2441,8 @@ if (p.x < GS_W && p.y < GS_H) {
 				for (pl_tex* t : { &m_tmp, &m_low, &m_part, &m_quiet })
 					if (*t) pl_tex_destroy(gpu, t);
 				freeUnit6();
+				if (options.unit6SingleG1)
+					m_unit6Note = "arena path";
 				VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F, t4 = VpSkeleton::TexFormat::RGBA32F;
 				if (!VpSkeleton::PlTexBackend::FormatOf(f2, &t2) || !VpSkeleton::PlTexBackend::FormatOf(f4, &t4))
 				{
@@ -2495,6 +2507,16 @@ if (p.x < GS_W && p.y < GS_H) {
 				else
 				{
 					freeUnit6();
+					if (options.unit6SingleG1)
+					{
+						// The largest of the Unit-6 demands that failed (numbers from the gates above, never literals).
+						size_t need = 0;
+						if (uint64_t(shmemG1H) > dev.maxShmem) need = (std::max)(need, shmemG1H);
+						if (!statsVOk) need = (std::max)(need, (std::min)(shmemStats32V, shmemStatsV));
+						if (uint64_t(shmemApply16NoG1) > dev.maxShmem) need = (std::max)(need, shmemApply16NoG1);
+						m_unit6Note = f1 == nullptr ? std::string("no r32f format")
+							: "shared memory: needs " + std::to_string(need) + " B, device offers " + std::to_string(dev.maxShmem) + " B";
+					}
 				}
 			}
 			if (sc.All())
