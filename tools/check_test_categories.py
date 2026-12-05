@@ -56,7 +56,7 @@ def shipping_files(root):
             if f.endswith('.items.props') and not _is_test_project(f):
                 # Include paths are relative to the importing project's directory, one level below src/.
                 sources.append((os.path.join(build, f), os.path.join(src, '_project')))
-    for d in os.listdir(src):
+    for d in (os.listdir(src) if os.path.isdir(src) else ()):
         dd = os.path.join(src, d)
         if os.path.isdir(dd):
             for f in os.listdir(dd):
@@ -77,7 +77,7 @@ def shipping_files(root):
                 listed.add(os.path.relpath(full, root).replace('\\', '/'))
     # Header closure: map every project header by path suffix, then follow includes from shipping files.
     by_name = {}
-    for dirpath, _d, files in os.walk(src):
+    for dirpath, _d, files in os.walk(src):  # os.walk of a missing folder yields nothing
         for f in files:
             if f.endswith(('.h', '.hpp', '.inl')):
                 by_name.setdefault(f.lower(), []).append(os.path.relpath(os.path.join(dirpath, f), root).replace('\\', '/'))

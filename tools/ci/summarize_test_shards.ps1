@@ -107,6 +107,7 @@ $md.Add('')
 $genScript = Join-Path $PSScriptRoot '..\gen_test_filters.py'
 $expectedRed = @(& python $genScript --expected-red --per-line | Where-Object { $_ })
 $md.Add("Expected-red lane (upstream PR pending): $($expectedRed.Count) tests, not run here; run tools/run_expected_red.ps1")
+foreach ($name in $expectedRed) { $md.Add("- ``$name``") }
 $parked = @(& python $genScript --list-parked | Where-Object { $_ })
 $md.Add("ParkedCode (code not in the shipping build): $($parked.Count) tests")
 foreach ($name in $parked) { $md.Add("- ``$name``") }
