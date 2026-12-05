@@ -337,12 +337,13 @@ namespace HalfLumaEngineViewTestsNs
 					Assert::IsTrue(gw == ww && gh == wh, Where(kind, w, h, L"dims").c_str());
 					const std::vector<uint8_t> published = got;
 
-					// Not published (another seq): the live fill, counted.
-					Assert::IsTrue(lane.ReadEngine8(seq + 1, plain.source, got, gw, gh, how));
-					Assert::IsTrue(how == P1ReadKind::LiveFill, Where(kind, w, h, L"live fill").c_str());
-					Assert::IsTrue(got == published, Where(kind, w, h, L"live fill = lane published").c_str());
+					// Not published (another seq) with the lane bound: Unread, no live fill (P6-MOTION-LEAD E: one U3 per frame, the lane's).
+					std::vector<uint8_t> missed;
+					Assert::IsFalse(lane.ReadEngine8(seq + 1, plain.source, missed, gw, gh, how), Where(kind, w, h, L"bound miss").c_str());
+					Assert::IsTrue(how == P1ReadKind::Unread, Where(kind, w, h, L"bound miss is Unread").c_str());
 					Assert::AreEqual<uint64_t>(1u, lane.LanePublished());
-					Assert::AreEqual<uint64_t>(1u, lane.FilledByMotion());
+					Assert::AreEqual<uint64_t>(0u, lane.FilledByMotion(), Where(kind, w, h, L"bound miss: no live fill").c_str());
+					Assert::AreEqual<uint64_t>(1u, lane.Unread());
 
 					// Lane off; the shared plane attached but pending (decoded here) and already decoded.
 					VpFrameAnalysis::P1Reader off;
@@ -413,7 +414,8 @@ namespace HalfLumaEngineViewTestsNs
 			Assert::IsTrue(ReadPublishedBytes(rig.Lease(), kP1HalfLuma, seq, rig.bytes->Bytes(), [](const uint8_t*, size_t) {}) ==
 				PublishedRead::Absent, L"seq is gone");
 
-			// Through the reader: a recycled copy is discarded and the frame is live-filled, byte-identical.
+			// Through the reader: a recycled copy is discarded and the read is Unread (P6-MOTION-LEAD E: no live fill while the
+			// lane is bound), the retry counted.
 			LaneRig rig2(kWidth, kHeight);
 			rig2.Publish(seq, view);
 			const uint64_t ring2 = rig2.Set().Ring();
@@ -428,16 +430,15 @@ namespace HalfLumaEngineViewTestsNs
 					});
 			};
 			VpFrameAnalysis::P1Reader reader(racing);
-			std::vector<uint8_t> got, want;
-			int gw = 0, gh = 0, ww = 0, wh = 0;
+			std::vector<uint8_t> got;
+			int gw = 0, gh = 0;
 			P1ReadKind how = P1ReadKind::None;
-			Assert::IsTrue(reader.ReadEngine8(seq, f.source, got, gw, gh, how));
-			Assert::IsTrue(how == P1ReadKind::LiveFill, L"recycled -> live fill");
+			Assert::IsFalse(reader.ReadEngine8(seq, f.source, got, gw, gh, how), L"recycled with the lane bound: nothing returned");
+			Assert::IsTrue(how == P1ReadKind::Unread, L"recycled -> Unread");
 			Assert::AreEqual<uint64_t>(1u, reader.SeqlockRetries());
-			Assert::AreEqual<uint64_t>(1u, reader.FilledByMotion());
+			Assert::AreEqual<uint64_t>(0u, reader.FilledByMotion(), L"recycled: no live fill");
+			Assert::AreEqual<uint64_t>(1u, reader.Unread());
 			Assert::AreEqual<uint64_t>(0u, reader.LanePublished());
-			Assert::IsTrue(ReferenceHalfLuma8(f.source, want, ww, wh));
-			Assert::IsTrue(got == want && gw == ww && gh == wh, L"the live fill is byte-identical");
 		}
 
 		TEST_METHOD(SeqlockThreadedNoTornCopy)
