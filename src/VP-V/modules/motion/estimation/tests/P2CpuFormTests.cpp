@@ -1209,6 +1209,33 @@ namespace VideoProcessorTest
 				Assert::AreEqual(uint64_t(11), rec.from, L"control: the record is the same-epoch pair");
 			}
 		}
+
+		// LS-MO-VEC 2 (MOA-4), integrator ruling round 2: Gap is EXCLUDED from the compute-epoch rule ("no non-Gap cause moved the epoch
+		// since compute start"). A Gap moves the epoch at the render thread's NoteKept while the look-ahead has already computed the pairs
+		// after the hole; discarding them would be a fallback burst after every gap (the StreamGeneration comment in MotionValidity.h).
+		// Negative control of the MOA-4 fix: a pair published before a Gap invalidation (and before a second, explicit Gap) is still
+		// served by both readers; a non-Gap cause after it (SettingsChange) still refuses it, so the Gap exclusion does not mask a
+		// later real cause. Passes on the base for the Gap part (the base reads no epoch); fails a fix that refuses on any epoch move.
+		TEST_METHOD(APairComputedBeforeAGapIsStillServedButNotAcrossALaterSettingsChange)
+		{
+			const CutSeamScope scope(&CutNowhere);
+			Rig rig;   // the pair 10 -> 11, published in the current epoch
+			VpMotion::P2PairRecord rec;
+			std::string why;
+			const uint64_t epochBefore = rig.engine.motionValidity.Epoch();
+			rig.engine.motionValidity.NoteKept(8);
+			rig.engine.motionValidity.NoteKept(10);   // a hole 8 -> 10 noted at presentation: one Gap
+			rig.engine.motionValidity.Invalidate(::MotionValidity::Cause::Gap);
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(rig.engine.motionValidity.Count(::MotionValidity::Cause::Gap)),
+				L"plausibility: two Gap invalidations");
+			Assert::IsTrue(rig.engine.motionValidity.Epoch() != epochBefore, L"plausibility: the epoch moved (by Gap only)");
+			Assert::IsNotNull(rig.engine.FindCurrent(10, 11).get(), L"MOA-4 ruling: a Gap alone never discards a computed pair (FindCurrent)");
+			Assert::IsTrue(rig.engine.P2RecordEndingAt(11, rec, why), L"MOA-4 ruling: nor for the P2 CPU form");
+			rig.engine.motionValidity.Invalidate(::MotionValidity::Cause::SettingsChange);
+			Assert::IsNull(rig.engine.FindCurrent(10, 11).get(), L"MOA-4: a SettingsChange after the Gap still refuses the pair");
+			why.clear();
+			Assert::IsFalse(rig.engine.P2RecordEndingAt(11, rec, why), L"MOA-4: in both readers");
+		}
 	};
 
 	namespace
