@@ -272,6 +272,7 @@
         "src/VP-V/modules/input/source_analysis/identity/SidDiagDump.h",
         "src/VP-V/modules/input/source_analysis/identity/AbrNoticePolicy.h",
         "src/VP-V/modules/input/source_analysis/identity/FrameQuality.h",
+        "src/VP-V/modules/input/source_analysis/identity/FrameQuality.cpp",
         "src/VP-V/modules/input/source_analysis/identity/SourceIdPipeline.h",
         "src/VP-V/modules/input/source_analysis/identity/SourceIdReplay.h",
         "src/VP-V/modules/input/source_analysis/identity/SourceIdProduct.h",
@@ -509,6 +510,7 @@
         "src/VP-V/core/FrameAnalysisValidity.h",
         "src/VP-V/modules/motion/estimation/VectorEngineInterface.h",
         "src/VP-V/modules/motion/estimation/ProducerPlan.h",
+        "src/VP-V/modules/motion/estimation/DejudderExtrasGate.h",
         "src/VP-V/modules/motion/estimation/OnDemandEstimate.h",
         "src/VP-V/modules/motion/estimation/OnDemandIssue.h",
         "src/VP-V/modules/motion/estimation/ProducerJobs.h",
@@ -1418,7 +1420,7 @@
           "colour.tone_gamut"
         ]
       },
-      "fallback_when_missing": "A shader failure skips the stage; the Dolby-style curve falls back to bt2390 (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch."
+      "fallback_when_missing": "A shader failure skips the stage; the Dolby-style curve falls back to the configured libplacebo curve (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch."
     },
     {
       "slot": "colour.dm_trims",

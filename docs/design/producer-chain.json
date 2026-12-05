@@ -78,17 +78,17 @@
      "evidence": [
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       228,
+       239,
        "bool HalfLuma8(const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLum"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1117,
+       1435,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1240,
+       1569,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -128,17 +128,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2691,
+       2695,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2722,
+       2726,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2725,
+       2729,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -179,17 +179,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2691,
+       2695,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2722,
+       2726,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2725,
+       2729,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -208,12 +208,12 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3832,
+       3836,
        "inner->SetExternalFlow(std::move(externalFlow));"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3833,
+       3837,
        "externalFlow.reset();"
       ]
      ],
@@ -396,25 +396,20 @@
      ],
      "leads": [],
      "declared": false,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       268,
-       "if (!engine.FlowOf(seq, v))"
+       "motion/estimation/global_model/PairGlobalFill.h",
+       241,
+       "const VpSkeleton::AcquireResult p2 = memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cp"
       ],
       [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       548,
-       "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       722,
-       "if (engine->SeedFieldOf(s, sf))"
+       "motion/estimation/global_model/PairGlobalFill.h",
+       426,
+       "const VpSkeleton::AcquireResult p2 = memo.Acquire(VpSkeleton::kP2VectorPair, req.seq, VpSkeleton::AcquireForm:"
       ]
      ],
-     "kind": "outside-acquire",
+     "kind": "",
      "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)",
      "interim": ""
     }
@@ -675,7 +670,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       580,
+       581,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
       ],
       [
@@ -699,7 +694,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       646,
+       647,
        "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
@@ -758,7 +753,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuLightKernel.cpp",
-       183,
+       212,
        "const GpuInput* p11 = c.Input(VpSkeleton::kP11RegionBlockStats);"
       ],
       [
@@ -782,7 +777,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuLightKernel.cpp",
-       201,
+       230,
        "const GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -1524,7 +1519,7 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       1056,
+       1057,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
