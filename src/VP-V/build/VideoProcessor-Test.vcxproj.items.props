@@ -707,6 +707,7 @@
     <ClCompile Include="..\VP-V\tests\suite\HookSegmentTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\TextureRestoreTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\RepairTextureIdleTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\suite\TextureRestoreGrainBoundTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\TextureRestorePRepairTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvTrimSelectionTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvTrimsAboveWhiteTests.cpp" />
