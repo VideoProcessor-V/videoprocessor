@@ -55,7 +55,7 @@ inline const char* VramUserName(uint16_t id)
 inline const uint16_t* DeclarableVramUsers(size_t* count)
 {
     static const uint16_t kIds[] = { kUserNvofProducer, kUserTemporalDetail, kUserCameraModel, kUserInterpolator, kUserEnhancers,
-                                     kUserBasicChroma, kUserLongPair, kUserMotionMatcher };
+                                     kUserBasicChroma, kUserLongPair, kUserMotionMatcher, kUserNvofCamera };
     if (count)
         *count = sizeof(kIds) / sizeof(kIds[0]);
     return kIds;

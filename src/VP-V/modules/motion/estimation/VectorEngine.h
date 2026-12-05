@@ -381,6 +381,7 @@ namespace VpMotion
 		float FieldScale() const override { return 1.0f; }   // the field is in source px
 		// F2: the seed of the live pair under FieldOf's rules (VectorEngine.cpp; HOOKS.md section 7).
 		bool SeedFieldOf(uint64_t pairTo, SeedField& out) const override;
+		bool CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const override;   // P-NVOF-SPLIT: from the camera stream only
 		bool GlobalFromEngine() const override;
 		bool EngineGlobal(uint64_t seq, GlobalVec& out) const override;
 		// True unless every adjacent pair in [from, to] is valid in the current epoch and lies at or after the first

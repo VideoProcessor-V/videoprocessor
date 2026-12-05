@@ -246,7 +246,11 @@ namespace MotionAhead
 		// The one snapshot Ctrl+I's "nvof temporal hints" entry is built from (VectorEngine; FallbackCatalog::NvofTemporalHints).
 		// cameraActive = the camera fit consumes pairs (its own session is wanted); cameraOn = the Camera diagnostic setting (the
 		// camera stream is hinted); camera = the camera session's state (Failed = unavailable).
-		struct HintsState { bool cameraActive = false, inForce = true, cameraOn = false, otherOn = true; CameraSessionState camera = CameraSessionState::NotWanted; };
+		struct HintsState
+		{
+			bool cameraActive = false, inForce = true, cameraOn = false, otherOn = true;
+			CameraSessionState camera = CameraSessionState::NotWanted;
+		};
 		HintsState HintsShown() const
 		{
 			HintsState s;
@@ -272,11 +276,15 @@ namespace MotionAhead
 		// frame. It is retried exactly when (a) the camera consumer turns off and on again (SetCameraConsumes false -> true),
 		// (b) the engine size changes (EnsureSize: a source or settings change), (c) the producer restarts (Start: its re-plan), or
 		// (d) FailCameraSessionOpenForTest is called. While Failed the camera fit is gated (VectorEngine) and the shared stream is
-		// untouched.
+		// untouched. Closing is lazy: when the camera stops consuming, the worker closes the session (engine, textures, VRAM user) at its
+				// next pair or request, not at once; a paused stream keeps it open until then (owner decision P-NVOF-SPLIT: acceptable).
 		CameraSessionState CameraSession() const;
 		std::string CameraSessionError() const;
 		// Test seam: the next camera session open fails with the error "forced by test" (a producer without a device decides at once).
 		void FailCameraSessionOpenForTest(bool fail);
+		// Test seam: the camera session's VRAM pre-open check refuses (error "video memory (VRAM) refused it: forced short by test"), the
+		// same Failed state and words as a real refusal; a producer without a device decides at once, like FailCameraSessionOpenForTest.
+		void ForceCameraVramShortForTest(bool on);
 
 		// R6 (0a, default OFF): overlap CPU FlowGlobals + FlowExtras + P2Slot publish of pair N with LumaAtTarget(N+1) + NVOF Run(N+1)
 		// on a dedicated bounded FIFO extras thread. Off (default) = zero extra thread, exact synchronous path.
@@ -367,6 +375,7 @@ namespace MotionAhead
 			unsigned long long hintedPairs = 0; /* camfix R1: SHARED-stream pairs run with temporal hints (P-NVOF-SPLIT: never the camera stream's) */
 			unsigned long long cameraPairs = 0;        /* P-NVOF-SPLIT: pairs the camera session ran (published with the pair) */
 			unsigned long long cameraHintedPairs = 0;  /* P-NVOF-SPLIT: of those, run with temporal hints (continuous == true; default 0) */
+			double cameraPairMsSum = 0.0;              /* P-NVOF-SPLIT: sum of the camera runs' wall ms (submit -> mapped, as the shared engineMs) */
 			double serviceEmaMs = 0.0;   // Slice 16 D1: EMA of pair service time (ms)
 			double periodMs = 0.0;       // Slice 16 D1: last measured source period (ms; 0 = unknown)
 			bool behind = false;         // Slice 16 D1: sustained late > 0 with serviceEmaMs > periodMs
@@ -429,8 +438,10 @@ namespace MotionAhead
 		{
 			CComPtr<ID3D11Texture2D> flowRead[2];
 			CComPtr<ID3D11Texture2D> costRead[2];
-			CComPtr<ID3D11Texture2D> camFlowRead[2], camCostRead[2];   // P-NVOF-SPLIT: the camera session's readback copies (system RAM, made with the camera session)
+			// P-NVOF-SPLIT: the camera session's readback copies (system RAM, made with the camera session)
+			CComPtr<ID3D11Texture2D> camFlowRead[2], camCostRead[2];
 			bool cameraRan = false, cameraHinted = false;               // the camera session ran this pair (and hinted)
+			std::chrono::steady_clock::time_point cameraSubmitTime{};   // just before the camera run was submitted (Stats::cameraPairMsSum)
 			CComPtr<ID3D11Query> eventQuery;
 			int halfW = 0, halfH = 0;
 			int lumaSlotA = EngineLumaRing::kNoSlot;
@@ -463,6 +474,7 @@ namespace MotionAhead
 			bool generalRates = true;
 			bool hinted = false;
 			bool cameraRan = false, cameraHinted = false;   // P-NVOF-SPLIT: the camera session's run of this pair (Stats::cameraPairs / cameraHintedPairs)
+			double cameraMs = 0.0;                          // its wall ms (Stats::cameraPairMsSum)
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
 			std::chrono::steady_clock::time_point submitTime{};
@@ -514,6 +526,9 @@ namespace MotionAhead
 		bool EnsureCameraSession(int halfW, int halfH);
 		void CloseCameraSession(bool drain);
 		bool CameraVramRefused(uint64_t bytes, std::string& why);
+		bool ForcedCameraFailure(std::string& why) const;   // a test seam forces the open to fail (why = its words)
+		void ApplyForcedCameraStateLocked();                 // under cameraMutex, camera wanted
+		void ReevaluateForcedCameraState();
 		void FailCameraSession(const std::string& why);
 		void RestartCameraSessionState();
 		void SetCameraSessionState(CameraSessionState state, const std::string& why);
@@ -570,6 +585,7 @@ namespace MotionAhead
 		CameraSessionState cameraState = CameraSessionState::NotWanted;
 		std::string cameraError;
 		std::atomic<bool> failCameraOpenForTest{ false };
+		std::atomic<bool> forceCameraVramShort{ false };
 		std::atomic<bool> cpuOnlyForTest{ false };   // StartForTest: no device, so a "session" is simulated (Open at once unless forced to fail)
 		std::atomic<bool> r6AsyncExtras{ false };    // R6 (0a) opt-in: overlap CPU extras with next NVOF pair (default OFF)
 		R6::ExtrasWorker r6ExtrasWorker;             // started lazily only when r6AsyncExtras is true
