@@ -147,6 +147,149 @@ class CatalogCallerCensus(unittest.TestCase):
         names = [n for n in globals() if re.search(r"PRE_?EXISTING|ALLOW|BASELINE|EXEMPT|KNOWN", n)]
         self.assertEqual(names, [])
 
+    def test_no_renamed_exception_list_or_filter_can_excuse_any_catalog_id(self):
+        # R9-F4-census: guard by value (module globals + CatalogCallerCensus class attributes + compiled regexes),
+        # AST (both setUpClass and test_every_catalog_id_has_a_production_caller), and behaviour, so an allow-list
+        # under another name (e.g. SKIP_IDS, class attribute, regex) or an inline filter/mutation cannot excuse any id.
+        import ast
+        import inspect
+        import textwrap
+
+        real_ids = all_ids(L.read(os.path.join(ROOT, CATALOG_CPP)))
+        real_id_set = set(real_ids)
+        self.assertGreater(len(real_ids), 0)
+
+        def collect_strings_and_patterns(obj, seen):
+            oid = id(obj)
+            if oid in seen:
+                return set(), set()
+            seen.add(oid)
+            if isinstance(obj, str):
+                return {obj}, set()
+            if isinstance(obj, re.Pattern):
+                pat = obj.pattern if isinstance(obj.pattern, str) else obj.pattern.decode("utf-8", "replace")
+                return set(), {pat}
+            if isinstance(obj, dict):
+                strs, pats = set(), set()
+                for k, v in obj.items():
+                    ks, kp = collect_strings_and_patterns(k, seen)
+                    vs, vp = collect_strings_and_patterns(v, seen)
+                    strs |= ks | vs
+                    pats |= kp | vp
+                return strs, pats
+            if isinstance(obj, (list, tuple, set, frozenset)):
+                strs, pats = set(), set()
+                for item in obj:
+                    s, p = collect_strings_and_patterns(item, seen)
+                    strs |= s
+                    pats |= p
+                return strs, pats
+            return set(), set()
+
+        def namespace_holding_catalog_ids(ns, skip_names=()):
+            hits = []
+            for name, val in ns.items():
+                if name in skip_names or name.startswith("__"):
+                    continue
+                if isinstance(val, (list, tuple, set, frozenset, dict, str, re.Pattern)):
+                    strs, pats = collect_strings_and_patterns(val, set())
+                    norm_pats = [re.sub(r"\\([ .\-_])", r"\1", p) for p in pats]
+                    overlap = (strs & real_id_set) | {
+                        cid for cid in real_ids if any(cid in p for p in pats) or any(cid in np for np in norm_pats)
+                    }
+                    if overlap:
+                        hits.append((name, sorted(overlap)))
+            return hits
+
+        # 1. Value check on BOTH module globals and CatalogCallerCensus class attributes (including compiled regexes).
+        self.assertEqual(namespace_holding_catalog_ids(globals(), skip_names=("WIRED_SITES",)), [])
+        self.assertEqual(namespace_holding_catalog_ids(vars(CatalogCallerCensus), skip_names=("dead",)), [])
+        # Negative controls: renamed global, class attribute, or compiled regex containing a catalog id is caught.
+        sample_id = real_ids[0]
+        self.assertEqual(namespace_holding_catalog_ids({"SKIP_IDS": {sample_id}}), [("SKIP_IDS", [sample_id])])
+        self.assertEqual(namespace_holding_catalog_ids({"MY_LIST": [sample_id]}), [("MY_LIST", [sample_id])])
+        self.assertEqual(
+            namespace_holding_catalog_ids({"EXCUSED_RX": re.compile(re.escape(sample_id))}),
+            [("EXCUSED_RX", [sample_id])],
+        )
+
+        class FakeCensusWithAttr:
+            HIDDEN = (sample_id,)
+
+        self.assertEqual(namespace_holding_catalog_ids(vars(FakeCensusWithAttr)), [("HIDDEN", [sample_id])])
+
+        # 2. AST check on BOTH setUpClass and test_every_catalog_id_has_a_production_caller:
+        #    - setUpClass must have only one statement: `cls.dead = callerless(ROOT)` (no filter or mutation).
+        #    - test_every_catalog_id_has_a_production_caller must have only one statement:
+        #      `self.assertEqual(self.dead, [], ...)` (no prior rebind/mutation/filtering of self.dead).
+        def body_statements(src):
+            tree = ast.parse(textwrap.dedent(src))
+            fn = tree.body[0]
+            stmts = list(fn.body)
+            if (stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant)
+                    and isinstance(stmts[0].value.value, str)):
+                stmts = stmts[1:]
+            return stmts
+
+        def setup_assigns_callerless_directly(src):
+            stmts = body_statements(src)
+            if len(stmts) != 1 or not isinstance(stmts[0], ast.Assign) or len(stmts[0].targets) != 1:
+                return False
+            tgt, val = stmts[0].targets[0], stmts[0].value
+            return (
+                isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name)
+                and tgt.value.id == "cls" and tgt.attr == "dead"
+                and isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "callerless"
+                and len(val.args) == 1 and not val.keywords
+                and isinstance(val.args[0], ast.Name) and val.args[0].id == "ROOT"
+            )
+
+        def asserts_dead_empty_directly(src):
+            stmts = body_statements(src)
+            if len(stmts) != 1 or not isinstance(stmts[0], ast.Expr):
+                return False
+            call = stmts[0].value
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"
+                    and call.func.attr == "assertEqual" and len(call.args) >= 2):
+                return False
+            lhs, rhs = call.args[0], call.args[1]
+            return (
+                isinstance(lhs, ast.Attribute) and isinstance(lhs.value, ast.Name)
+                and lhs.value.id == "self" and lhs.attr == "dead"
+                and isinstance(rhs, ast.List) and len(rhs.elts) == 0
+            )
+
+        setup_src = inspect.getsource(CatalogCallerCensus.setUpClass)
+        self.assertTrue(setup_assigns_callerless_directly(setup_src),
+                        "setUpClass must assign cls.dead = callerless(ROOT) directly without filtering")
+        self.assertFalse(setup_assigns_callerless_directly(
+            "def setUpClass(cls):\n    cls.dead = [x for x in callerless(ROOT) if x not in SKIP_IDS]\n"))
+        self.assertFalse(setup_assigns_callerless_directly(
+            "def setUpClass(cls):\n    cls.dead = callerless(ROOT)\n    cls.dead.clear()\n"))
+
+        method_src = inspect.getsource(CatalogCallerCensus.test_every_catalog_id_has_a_production_caller)
+        self.assertTrue(asserts_dead_empty_directly(method_src),
+                        "test_every_catalog_id_has_a_production_caller must only assertEqual(self.dead, []) directly")
+        # Negative controls: filtering, mutating, or rebinding self.dead before assertEqual fails the AST check.
+        self.assertFalse(asserts_dead_empty_directly(
+            "def f(self):\n    self.assertEqual([x for x in self.dead if x not in SKIP_IDS], [])\n"))
+        self.assertFalse(asserts_dead_empty_directly(
+            "def f(self):\n    self.assertEqual(set(self.dead) - SKIP_IDS, set())\n"))
+        self.assertFalse(asserts_dead_empty_directly(
+            "def f(self):\n    self.dead.clear()\n    self.assertEqual(self.dead, [])\n"))
+        self.assertFalse(asserts_dead_empty_directly(
+            "def f(self):\n    self.dead = []\n    self.assertEqual(self.dead, [])\n"))
+
+        # 3. Behavioural check: with every real catalog file copied into an otherwise empty tree, callerless() must
+        #    return ALL real catalog ids (proving callerless() itself holds no hidden exclusion list).
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in CATALOG_FILES:
+                dst = os.path.join(tmp, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(os.path.join(ROOT, *rel.split("/")), dst)
+            self.assertEqual(callerless(tmp), sorted(real_ids))
+
 
 def function_body(text, head):
     """The comment-stripped {...} body of the first function whose header matches the regex head, or None."""
