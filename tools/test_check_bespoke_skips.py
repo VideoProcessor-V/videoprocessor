@@ -103,7 +103,6 @@ class Detection(unittest.TestCase):
         bad_shapes = [
             'if (!x) { Logger::WriteMessage("SKIP-INVENTED-TOKEN TheTest: skipped\\n"); return; }\n',
             'if (!x) { Logger::WriteMessage("SKIP-CUSTOM not run\\n"); return; }\n',
-            'if (!x) { Logger::WriteMessage("SKIP-FORK-ONLY-PL0004 TheTest: skipped\\n"); return; }\n',
             'if (!x) { Log("SKIPPED: missing corpus\\n"); return; }\n',
             'if (!x) { LogLine("feature skipped\\n"); return; }\n',
             'if (!x) { Suite::Log("clip not available\\n"); return; }\n',
@@ -114,10 +113,67 @@ class Detection(unittest.TestCase):
                 self.assertEqual(len(found), 1, found)
                 self.assertEqual(found[0]["file"], "a/KindTests.cpp::KindTests::TheTest")
         # Negative controls: known closed-list markers still pass, and Log(...) without bail is not a hit.
-        for known in ("SKIP-NO-PQ-OUTPUT", "SKIP-NO-DISPLAY-TIMING", "SKIP-PARKED-NETS", "SKIP-NO-BASELINE"):
+        # SW-TOOLS S07 P10: SKIP-FORK-ONLY-PL0004 is on the one shared list (tools/skip_markers.json) that the chain gate
+        # classifies as not run, so a logged PL0004 marker is no longer a bespoke skip here. The VP_FORK_ONLY_*_OR_RETURN
+        # macro outside the Beta tests stays flagged (test_fork_only_or_return_flagged_outside_beta_tests).
+        for known in ("SKIP-NO-PQ-OUTPUT", "SKIP-NO-DISPLAY-TIMING", "SKIP-PARKED-NETS", "SKIP-NO-BASELINE",
+                      "SKIP-FORK-ONLY-PL0004"):
             with self.subTest(known=known):
                 self.assertEqual(hits('if (!x) { Logger::WriteMessage("%s TheTest: skipped\\n"); return; }\n' % known), [])
         self.assertEqual(hits('Log("3 reels run, 1 skipped\\n");\nAssert::IsTrue(ok);\n'), [])
+
+
+class SharedSkipMarkerList(unittest.TestCase):
+    """SW-TOOLS S07 P10: KNOWN_SKIP_MARKERS was a second copy of the chain gate's marker lists and lacked
+    SKIP-FORK-ONLY-PL0004 and SKIP-SOAK-OPT-IN, so a test logging either marker before a return was flagged here while the
+    gate accepted it. Contract: both tools read tools/skip_markers.json ({"markers": [{"name": ..., "meaning": ...}]})."""
+
+    MARKER_FILE = os.path.join(_dir, "skip_markers.json")
+    MARKED = 'if (!x) { Logger::WriteMessage("%s TheTest: skipped\\n"); return; }\n'
+
+    @classmethod
+    def listed(cls):
+        with open(cls.MARKER_FILE, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_every_listed_marker_is_accepted(self):
+        names = [entry["name"] for entry in self.listed()["markers"]]
+        for name in ("SKIP-FORK-ONLY-PL0004", "SKIP-SOAK-OPT-IN"):
+            self.assertIn(name, names)
+        for name in names:
+            with self.subTest(marker=name):
+                self.assertEqual(hits(self.MARKED % name), [])
+
+    def test_an_unlisted_marker_is_a_hit(self):
+        names = [entry["name"] for entry in self.listed()["markers"]]
+        self.assertNotIn("SKIP-NOT-IN-THE-LIST", names)
+        found = hits(self.MARKED % "SKIP-NOT-IN-THE-LIST")
+        self.assertEqual([h["file"] for h in found], ["a/KindTests.cpp::KindTests::TheTest"])
+
+    def test_the_checker_takes_its_list_from_the_marker_file(self):
+        # The checker and its two helper modules copied next to an edited copy of the list: a marker added only to the
+        # file is accepted, a marker removed only from the file is a hit. A hard-coded second list would ignore both.
+        import shutil
+
+        data = self.listed()
+        data["markers"] = [e for e in data["markers"] if e["name"] != "SKIP-NO-FOOTAGE"]
+        data["markers"].append({"name": "SKIP-ZZ-PROBE-ONLY", "meaning": "test-only marker (SW-TOOLS shared-list probe)"})
+        with tempfile.TemporaryDirectory(prefix="sw-tools-bespoke-") as root:
+            tools = os.path.join(root, "tools")
+            os.makedirs(tools)
+            for name in ("check_bespoke_skips.py", "categories_lib.py", "compliance_lib.py"):
+                shutil.copy2(os.path.join(_dir, name), tools)
+            with open(os.path.join(tools, "skip_markers.json"), "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, indent=2)
+            spec = importlib.util.spec_from_file_location("check_bespoke_skips_probe", os.path.join(tools, "check_bespoke_skips.py"))
+            probe = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(probe)
+            text = HEAD + self.MARKED % "SKIP-ZZ-PROBE-ONLY" + TAIL
+            self.assertEqual(probe.scan_text("a/KindTests.cpp", text), [])
+            text = HEAD + self.MARKED % "SKIP-NO-FOOTAGE" + TAIL
+            self.assertEqual(len(probe.scan_text("a/KindTests.cpp", text)), 1)
+            # Negative control: the real list still accepts SKIP-NO-FOOTAGE.
+            self.assertEqual(hits(self.MARKED % "SKIP-NO-FOOTAGE"), [])
 
 
 class Ratchet(unittest.TestCase):
