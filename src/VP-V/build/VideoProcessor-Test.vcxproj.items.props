@@ -755,6 +755,7 @@
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\LedFadeU7Tests.cpp" />
     <ClCompile Include="..\VP-V\modules\drive\led_measure\tests\SourceStatsDisplayTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedDriveCompensateTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\suite\LedCntrNeedTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\LedScriptCorrelationTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\CrashStateTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\DiagnosticHistoryTests.cpp" />
