@@ -7,7 +7,7 @@
 //
 // HONEST STATUS (FP4): the READ PATH is wired (host/TdHostConnection.h: demand, shared products P15 / P16 / focus / face read per
 // frame, shadow only); the PICTURE PASS (TdV2GpuEngine) is NOT connected, so no picture pixel changes in any mode. The helpers
-// below keep their old "not wired" wording unless the caller says `wiredToLiveRenderer` (the host unit does), then they say so.
+// below say "read path wired (shadow); picture pass not connected yet"; the host unit passes `wiredToLiveRenderer` for the shorter wired wording.
 //
 // Keys:
 //   - temporal_detail = off (default) | shadow | on
@@ -335,8 +335,8 @@ namespace TdV2
 				" - read path wired (analysis lane + motion/camera group demanded), picture pass not connected yet";
 			return dep;
 		}
-		dep.visibleNote = std::string("Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); ") +
-			"Wave 4-6 plan for " + ModeToken(s.mode) + ": analysis lane + motion/camera group";
+		dep.visibleNote = std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; ") +
+			"plan for " + ModeToken(s.mode) + ": analysis lane + motion/camera group";
 		return dep;
 	}
 
@@ -433,7 +433,7 @@ namespace TdV2
 		else if (in.wiredToLiveRenderer)
 			out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) + ", products read, picture pass not connected yet";
 		else
-			out.statusText = std::string("Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); snapshot=") + ModeToken(in.settings.mode);
+			out.statusText = std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; snapshot=") + ModeToken(in.settings.mode);
 
 		return out;
 	}
@@ -444,7 +444,7 @@ namespace TdV2
 	{
 		TdV2RuntimeSettings settings;
 		bool originalPathway = false;
-		bool wiredToLiveRenderer = false; // Honest default: library ready, not wired. The host unit (FP4) sets true: read path wired, picture pass not
+		bool wiredToLiveRenderer = false; // false: long wording; the host unit (FP4) sets true: shorter wording
 		bool transformIdentified8x8 = false; // True only on identified 8x8 AVC/MPEG transform with real encoder prediction
 		bool hasCodecModelPb = false;        // True only when real Field B CodecModel prediction P_B is available
 		TdTier tier = TdTier::Full;
@@ -475,7 +475,7 @@ namespace TdV2
 
 		std::string line = in.wiredToLiveRenderer
 			? (std::string("Temporal detail: ") + ModeToken(in.settings.mode))
-			: (std::string("Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); requested=") + ModeToken(in.settings.mode));
+			: (std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; requested=") + ModeToken(in.settings.mode));
 		if (activeCellRegime)
 		{
 			line += ", limit: cell (AVC 8x8)";

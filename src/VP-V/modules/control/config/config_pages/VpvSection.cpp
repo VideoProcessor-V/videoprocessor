@@ -1325,7 +1325,8 @@ namespace Vpv
 				if (k == "temporal_detail")
 					return QStringLiteral("Default off. Temporal detail v2: read path wired (shadow); picture pass not connected yet. "
 						"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-						"Shadow and on demand the analysis lane and read the shared products and show their status; the picture pass is not connected, so the picture never changes. "
+						"Shadow and on demand the analysis lane and read the shared products and show their status; "
+						"the picture pass is not connected, so the picture never changes. "
 						"Original pathway forces off.\n\n");
 				if (k == "td_limit_kappa")
 					return QStringLiteral("Default 1.0 (strict). Sets the output-change limit multiplier kappa in [1.0, 3.0] when the codec transform is unknown "
