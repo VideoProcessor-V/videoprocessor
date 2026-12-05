@@ -724,6 +724,9 @@ namespace SourceResolutionMonitor
 		void PrepareGpu(pl_gpu g);
 		void CollectFinished(double seconds, bool bound);
 		std::string NoteSource(const pl_frame& source, uint64_t sourceSequence, double raw);   // returns NotReadReason
+		// The one placement law of the tile grid for this source (crop, tile size, dense grid as of the released analysis):
+		// SubmitTiles places tiles with it, NoteSource judges "picture too small" with it (CPU only, from the luma size).
+		std::vector<SourceResolution::TilePlace> PlaceFor(const pl_frame& source, bool bound, int* baseTiles, int* tileSize) const;
 		void SubmitTiles(pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double raw, double seconds,
 			bool bound, const std::string& notRead);
 		struct FrameCarry { bool valid = false, bound = false; uint64_t sequence = 0; double raw = 0.0, seconds = 0.0; };

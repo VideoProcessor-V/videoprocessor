@@ -344,9 +344,9 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 	}
 	// HI-1: the veto that cannot act is a visible fallback (raised while unsupported, released by a supported generation).
 	const std::string encodingText = CStringA(ToString(message->encoding)).GetString();
-	HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(!message->supported, encodingText));
 	if (!message->supported)
 	{
+		HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(true, encodingText));
 		if (s.hdrVetoUnsupportedLoggedGeneration != message->generation)
 		{
 			DebugLog::Log("newlldv SDR veto: picture statistics unavailable for capture format %s; the veto cannot act",
@@ -355,6 +355,7 @@ LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& s,
 		}
 		return 0;
 	}
+	HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(false, encodingText));
 	// HI-3: the local cut law used in the armed episode is shown (raised by a fallback frame, released when disarmed).
 	const bool armedNow = s.hdrVetoGate.Armed(message->generation);
 	const bool cutLawShown = armedNow && (message->cutUsedFallback || HostFallbacks::Registry().Engaged("input.hdr_veto_cut_law"));

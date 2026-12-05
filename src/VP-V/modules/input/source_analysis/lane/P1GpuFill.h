@@ -1,12 +1,9 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// P1 GPU form (L-B4, iface-L-CORE section 7): the kernel that fills the P1 half plane on the render device, and the exact CPU
-// emulation of it that the identity test compares with the lane's law (VpLaneProducts::HalfLumaRows).
-//   kPrecisionUnorm16  R16 unorm, FULL 16-bit scale, msb-aligned codes: stored k = (a + b + c + d + 2) >> 2 on the msb-aligned
-//                      16-bit codes, so GPU == CPU bit-exact (the P1 default variant).
-//   kPrecisionFloat32  R32F, the unrounded 2x2 mean in the plane's normalised units, (a + b + c + d) * 0.25 in the accessor's
-//                      tap order (vpu_half_luma): the canonical 12-bit safe variant the bands (L-B3) read.
+// P1 GPU form (L-B4, iface-L-CORE section 7): the matcher pyramid variant of the P1 half plane on the render device. The
+// full-scale R16 unorm / R32F half-plane fill kernel and its CPU emulation were removed (dead code, never called); the
+// canonical P1 forms are built by the lane's own law (VpLaneProducts::HalfLumaRows).
 //   codeUnit 8, scale L  the MATCHER PYRAMID variant (BBP-B, plan lead18/coreplan-B-prereq-P2global-pyramid.md section (b), the
 //                      variant contract below): the matcher's 8-bit code units, stored R16F. This is the owner-made precision
 //                      variant OD:670 (d) permits ("R16F 8-bit codes only as an owner-made precision variant for the matcher if

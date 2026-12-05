@@ -1523,15 +1523,17 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			if (!signature.empty()) Discontinuity("source format change");
 			signature = sig;
-			pictureTooSmall = false;   // judged again by the next tile pass of the new format
 		}
+		// SR-12: judged here on the CPU from the luma size and the crop (the same placement law SubmitTiles uses), so it shows
+		// after FrameBegin without a GPU pass. A source with no luma plane has its own not-read reason.
+		pictureTooSmall = luma != nullptr && PlaceFor(source, frameBound.load(std::memory_order_acquire), nullptr, nullptr).empty();
 		// SR-11: frame-bound with a source clock that does not move (no source or capture rate) stops the
 		// analysis; shown, never silent. Two frames in a row without a step is the sign (one repeat can be a repeat).
 		if (frameBound.load(std::memory_order_acquire) && haveRateRaw && raw == lastRateRaw) ++rateStalled;
 		else rateStalled = 0;
 		haveRateRaw = true;
 		lastRateRaw = raw;
-		// SR-12: a picture too small for the tile grid has nothing to measure (SubmitTiles found no place for a tile).
+		// SR-12: a picture too small for the tile grid has nothing to measure (no place for a tile).
 		std::string shown = notRead;
 		if (shown.empty() && rateStalled >= 2) shown = "no rate";
 		if (shown.empty() && pictureTooSmall) shown = "picture too small";
@@ -1612,15 +1614,12 @@ if (tile < int(tiles) && g.y < ts) {
 		return lastSubmit != submittedBefore;   // the tile pass and its copy were issued (FrameQuiet flushes only then)
 	}
 
-	void Monitor::SubmitTiles(pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double raw, double seconds,
-		bool bound, const std::string& notRead)
+	std::vector<SourceResolution::TilePlace> Monitor::PlaceFor(const pl_frame& source, bool bound, int* baseTiles, int* tileSize) const
 	{
-		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
-		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
-		if (!notRead.empty() || seconds - lastSubmit < intervalSeconds) return;
-
 		// Tiles inside the active picture on the frame's 16-pixel grid (the
 		// coding measures need block boundaries where the encoder put them).
+		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
+		if (!luma) return std::vector<SourceResolution::TilePlace>();
 		const float cx0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));
 		const float cy0 = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1));
 		const float cx1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
@@ -1630,12 +1629,27 @@ if (tile < int(tiles) && g.y < ts) {
 		const float x0 = cx1 > cx0 ? cx0 : 0.0f, y0 = cy1 > cy0 ? cy0 : 0.0f;
 		// The base 4 x 2 grid first (unchanged, so frame signatures compare across a switch),
 		// then the dense rows while a lower reading is declared or gathered.
-		int baseTiles = 0;
-		const int tileSize = TileFor(h);
+		const int size = TileFor(h);
+		if (tileSize) *tileSize = size;
 		// Frame-bound: the dense grid as of the released analysis, not as the worker is now.
 		const bool dense = bound ? denseGridApplied.load(std::memory_order_acquire) : denseGrid.load(std::memory_order_acquire);
-		const std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(x0, y0, w, h, tileSize, dense, &baseTiles);
-		pictureTooSmall = places.empty();   // read by NoteSource at the next frame (render thread both)
+		int base = 0;
+		std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(x0, y0, w, h, size, dense, &base);
+		if (baseTiles) *baseTiles = base;
+		return places;
+	}
+
+	void Monitor::SubmitTiles(pl_dispatch dispatch, const pl_frame& source, uint64_t sourceSequence, double raw, double seconds,
+		bool bound, const std::string& notRead)
+	{
+		const pl_tex luma = source.num_planes > 0 ? source.planes[0].texture : nullptr;
+		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
+		if (!notRead.empty() || seconds - lastSubmit < intervalSeconds) return;
+
+		int baseTiles = 0;
+		int tileSize = 0;
+		const std::vector<SourceResolution::TilePlace> places = PlaceFor(source, bound, &baseTiles, &tileSize);
+		pictureTooSmall = places.empty();   // the same judgement NoteSource made at FrameBegin
 		if (places.empty()) return;
 		float origins[2 * kMaxTiles] = {};
 		const int tiles = (std::min)(kMaxTiles, static_cast<int>(places.size()));
