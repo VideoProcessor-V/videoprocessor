@@ -236,6 +236,8 @@ namespace FastObjects
 			return n;
 		}
 		uint32_t LastBirthsRefused() const { return lastBirthsRefused_; }
+		// FC #10: frames in which the bright clutter-storm ceiling withheld ball-birth promotion (cumulative per session).
+		uint32_t StormSuppressed() const { return stormSuppressed_; }
 		// Diagnostics only: (track, blob) pairs within 4 radii + 8 px of the prediction that a gate refused in the latest
 		// association (reason 1 polarity, 2 birth radius, 3 max jump, 4 long-jump SNR, 5 streak axis, 6 kinematic chi2,
 		// 7 flux, 8 radius).
@@ -336,6 +338,7 @@ namespace FastObjects
 		SessionBallPrior sessionPrior_;
 		uint32_t lastHotspotSuppressed_ = 0;
 		uint32_t lastBirthsRefused_ = 0;
+		uint32_t stormSuppressed_ = 0;
 		uint32_t lastTemplateRejected_ = 0;
 		DebugReject debugRejects_[kDebugRejectCap];
 		uint32_t debugRejectCount_ = 0;   // births refused at the live-track cap in the latest frame

@@ -239,6 +239,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 			|| vectorInput.wants[static_cast<int>(C::HiccupRepair)];
 		vectorInput.wants[static_cast<int>(C::EntranceSegment)] = vectorInput.wants[static_cast<int>(C::EntranceSegment)] && statefulEntrance && synthesisConsumer;
 	}
+	// CFA-2 (owner 2026-12-05, OD:1176): the engine starts only for its users. The de-judder / hiccup synthesis demand is the
+	// standing warm demand ProducerPlan keeps the producer for (previous-frame reason, like every want here); with it, or with a
+	// starter (VectorDemand::Starts), the reuse-only consumers are served; otherwise they take their non-motion path.
+	vectorInput.synthesisRunsProducer = VectorDemand::SynthesisRunsProducer(dejudder != nullptr,
+		dejudder && (dejudderReason == DejudderPolicy::Reason::Active || dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
+			dejudderReason == DejudderPolicy::Reason::NextFrameDiffers),
+		dejudder && DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring),
+		vectorInput.wants[static_cast<int>(VectorDemand::Consumer::HiccupRepair)], vpvSettings.opticalFlow,
+		vpvSettings.motionAheadFrames, lowLatencyQueueActive.load(std::memory_order_acquire));
 	// The governor's release is a state of this frame: a held matcher is not released (the keeper's latch alone would stay set).
 	vectorEngine.NoteVramRelease(vectorEstimate.motionEngineIdle.Pressured() && !dejudder);
 	vectorEngine.UpdateVectorEngine(vectorInput, vectorFacts, vectorHost);
@@ -280,6 +289,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		// GF-P4 S4: the settled-off branch (de-judder off, 60p / video rate, smooth motion, low latency, native RGB, Original): no estimate
 		// runs, so the matcher builds no pyramid of its own. Its row (synced only in RunDejudderEstimate) is released here, never left
 		// engaged. A transient NoEstimate (cadence repeat, the same frame) keeps the row as the last estimate set it.
+		// U7 demand-driven (owner 2026-12-05 10:18): the cut veto reads U7 whenever the vectors or the matcher read cuts: the producer or the
+		// estimate runs, synthesis wants it, or the de-judder policy reached its pair check (the matcher estimates, with or without
+		// optical flow and in games low latency). Competitive low latency / smooth motion / settled-off never reach it: nothing raised.
+		vectorEngine.SyncSceneDemand(this, !pipelineSlots.OriginalPathway() && (vectorDemand.producer || vectorDemand.estimate ||
+			vectorDemand.synthesisOnly || outcome == VpMotion::DecisionOutcome::PairCheck));
 		VpMotion::SyncPolicyMotionWarpRelease(outcome, [&](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 		if (outcome == VpMotion::DecisionOutcome::ReleaseBranch && dejudder)
 		{
@@ -332,7 +346,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// the last frame's extras, with B the same frame: the field, the trust,
 	// A's mask and the grain are ready, and B's planes are the ahead ones.
 	// E12 (B3-Z Z2): a hit only for an entry made in the current epoch, stamped with the entry's own epoch.
-	if (dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
+	// CFA-3B: a pair the post-present slot made (P3 once per queued pair): only the ESTIMATE is skipped below; B is uploaded for the render as for any
+	// pair (synthesis and the occlusion fill read those textures). A miss estimates here as today, counted by the slot's last reason.
+	int laneAheadSlot = -1;
+	const bool laneAheadHit = vectorEngine.ConsumeLaneAheadAtRender(sourceSequence, nextSourceSequence, motionValidity.Epoch(), &laneAheadSlot);
+	if (!laneAheadHit && dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
 	{
 		std::swap(dejudderNextTextures[0], dejudderAheadTextures[0]);
 		std::swap(dejudderNextTextures[1], dejudderAheadTextures[1]);
@@ -373,6 +391,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	b.luma = dejudderNextTextures[0];
 	b.chroma = dejudderRgbLuma ? nullptr : dejudderNextTextures[1];
 	const uint64_t estimateEpoch = motionValidity.Epoch();
+	if (laneAheadHit)   // the slot made (A, B): the matcher's live outputs hold it; the epoch is the one Consume just checked
+	{
+		dejudderEstimatedSequence = sourceSequence;
+		dejudderEstimatedEpoch = estimateEpoch;
+		dejudderAhead.NoteEpoch(estimateEpoch);
+		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;
+		vectorEstimate.dejudderEstimatedPeriods = 1;   // adjacent pairs only
+		return;
+	}
 	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence))
 	{
 		if (analysisEstimate)

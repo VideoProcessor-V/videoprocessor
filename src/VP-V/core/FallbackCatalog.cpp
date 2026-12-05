@@ -19,6 +19,14 @@ namespace FallbackCatalog
 		return Engaged("source resolution held", note + "; the native size is rendered");
 	}
 
+	Decision SourceResolutionGpu(const std::string& error)
+	{
+		if (error.empty())
+			return Released("source resolution GPU");
+		return Engaged("source resolution GPU", "the source-resolution monitor's GPU step failed (" + error +
+			"); no new reading for about a minute, then it tries again");
+	}
+
 	Decision GeometryDetectUnknown(const std::string& unknownIds)
 	{
 		if (unknownIds.empty())
@@ -31,6 +39,13 @@ namespace FallbackCatalog
 		if (sessionText.empty())
 			return Released("retired setting value");
 		return Engaged("retired setting value", "a removed choice in the saved settings runs as its default: " + sessionText);
+	}
+
+	Decision InvalidSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("invalid setting value");
+		return Engaged("invalid setting value", "a saved value is not recognised, so the setting keeps its previous value: " + sessionText);
 	}
 
 	Decision SceneCutU7Unknown(bool persistent, const std::string& why)
@@ -142,6 +157,13 @@ namespace FallbackCatalog
 		std::snprintf(buffer, sizeof(buffer), "%.0f s", pauseSeconds);
 		return Engaged("re-base", std::string("paused after a failure: native frames for ") + buffer +
 			(error.empty() ? std::string() : " (" + error + ")"));
+	}
+
+	Decision RebaseForcedToOne(bool rebaseWanted, bool forced, const std::string& cause)
+	{
+		if (!rebaseWanted || !forced)
+			return Released("re-base factor");
+		return Engaged("re-base factor", "not applied while " + cause + " runs (the picture keeps its native size)");
 	}
 
 	Decision RebaseExtraNative(const std::string& error)
@@ -422,13 +444,22 @@ namespace FallbackCatalog
 			engaged = false;
 		if (!engaged)
 			return Released(id);
-		return Engaged(id, std::string(without) + " (worker exception" + (what.empty() ? std::string() : ": " + what) +
-			"); retrying each batch");
+		return Engaged(id, std::string(without) + " (" + cause + (what.empty() ? std::string() : ": " + what) +
+			(showCount ? "; " + std::to_string(failures) + " so far" : std::string()) + "); " + retry);
 	}
 
 	LookAheadFailures MotionAheadWorker() { return LookAheadFailures("motion look-ahead", "no optical-flow look-ahead for some frames"); }
 	LookAheadFailures SourceResolutionWorker() { return LookAheadFailures("source resolution look-ahead", "resolution judged on arrival only"); }
 	LookAheadFailures PreEstimateHookFailures() { return LookAheadFailures("vector_engine_hook", "camera guidance skipped for some pairs"); }
+
+	LookAheadFailures DejudderPairUnpackFailures()
+	{
+		LookAheadFailures f("de-judder pair unpack", "de-judder pair unpack failed: frames shown without the GPU pair");
+		f.cause = "GPU unpack failed";
+		f.retry = "each pair is tried again";
+		f.showCount = true;
+		return f;
+	}
 
 	Decision DiagnosticOverrides(const std::vector<std::string>& names)
 	{
@@ -567,12 +598,6 @@ namespace FallbackCatalog
 		return ignored ? Engaged("appearance: L11 reference mode", "room light ignored: reference room (dim, no veil)") : Released("appearance: L11 reference mode");
 	}
 
-	Decision AmbientAdaptReplaced(bool replaced)
-	{
-		return replaced ? Engaged("ambient_adapt: replaced by appearance", "ambient_adapt is off while appearance is on (one owner of the room-light correction)")
-		                : Released("ambient_adapt: replaced by appearance");
-	}
-
 	Decision GammaBoostReplaced(bool replaced)
 	{
 		return replaced ? Engaged("gamma boost: replaced by appearance", "gamma_boost is not applied while appearance is on (one owner of the screen-brightness correction)")
@@ -605,9 +630,9 @@ namespace FallbackCatalog
 	{
 		if (!adaptiveRequested || (newFailures == 0 && !ssimShaderMissing))
 			return Released("output scaling");
-		return Engaged("output scaling", ssimShaderMissing ?
-			"libplacebo downscaler (SSimDownscaler not in the shader list)" :
-			"plain SSIM (adaptive downscale failed on the GPU)");
+		if (ssimShaderMissing)
+			return Engaged("output scaling", "libplacebo downscaler (SSimDownscaler not in the shader list)");
+		return Engaged("output scaling: GPU failure", "plain SSIM (adaptive downscale failed on the GPU)");
 	}
 
 	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
@@ -616,10 +641,10 @@ namespace FallbackCatalog
 		if (!requested)
 			return Released("output scaling");
 		if (failureHeld)
-			return Engaged("output scaling", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
+			return Engaged("output scaling: GPU failure", "libplacebo main scaler alone (adaptive upscale failed on the GPU" +
 				(scalerError.empty() ? std::string() : ": alias-safe ScalerPass: " + scalerError) + ")");
 		if (motionFloor)
-			return Engaged("output scaling", "adaptive upscale: no vectors, alias-safe weight (" +
+			return Engaged("output scaling: missing input", "adaptive upscale: no vectors, alias-safe weight (" +
 				(motionCause.empty() ? std::string("no motion map") : motionCause) + ")");
 		return Released("output scaling");
 	}
@@ -648,6 +673,20 @@ namespace FallbackCatalog
 	{
 		return requested && !open ? Engaged("early upload", "the render upload" +
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
+	}
+
+	Decision EarlyUploadPoolFull(unsigned long long framesWithoutSlot)
+	{
+		if (framesWithoutSlot == 0)
+			return Released("early upload pool full");
+		return Engaged("early upload pool full", std::to_string(framesWithoutSlot) +
+			" frame(s) found every early-upload slot busy and took the render upload");
+	}
+
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
+	{
+		return timeouts > 0 ? Engaged("early upload reader detach",
+			"early upload: reader detach timed out (" + std::to_string(timeouts) + ")") : Released("early upload reader detach");
 	}
 
 	Decision EarlyUploadRenderUploads::Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs)
@@ -691,10 +730,13 @@ namespace FallbackCatalog
 	{
 		// Statistics consumers unserved only because the pairs are deliberately off (optical flow off / motion_ahead_frames 0) are a
 		// setting, like OpticalFlowOff: named in Ctrl+I (UnservedText / StatusLine), not a Fallbacks entry. A producer fault stays one.
-		const unsigned u = demand.unserved & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
+		// CFA-2: reuse-only consumers waiting for a vector user are the designed idle state (Ctrl+I status line), never an entry.
+		const unsigned u = demand.unserved & ~demand.reuseOnly & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
 		if (u == 0)
 			return Released("vector_engine");
-		return Engaged("vector_engine", VectorDemand::UnservedText(demand));
+		VectorDemand::Decision failing = demand;
+		failing.unserved = demand.unserved & ~demand.reuseOnly;   // the idle reuse consumers are named by the status line only
+		return Engaged("vector_engine", VectorDemand::UnservedText(failing));
 	}
 
 	Decision VectorEngineProducer(bool sizeSkipSustained)
@@ -1056,9 +1098,9 @@ namespace FallbackCatalog
 		return Engaged(id, (e ? std::string(e->text) : std::string("reduced form")) + ": " + why);
 	}
 
-	Decision AmbientAdaptLedShadowCapSaved(bool stale)
+	Decision LedShadowCapNoRoomLight(bool noReading)
 	{
-		return stale ? Engaged("room-light: LED shadow cap", "room-light: LED shadow cap uses saved ambient_adapt (off) while ambient_adapt is given back") : Released("room-light: LED shadow cap");
+		return noReading ? Engaged("room-light: LED shadow cap", "LED shadow cap: no room light reading, no ambient raise") : Released("room-light: LED shadow cap");
 	}
 
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail)
@@ -1128,7 +1170,6 @@ namespace FallbackCatalog
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
-			"ambient_adapt: replaced by appearance",
 			"analysis_lane",
 			"analysis_lane_determinism",
 			"analysis_seal_lag_zero",
@@ -1162,9 +1203,12 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload pool full",
+			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"invalid setting value",
 			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
 			"input.scene_cut_u7_unknown",
@@ -1187,9 +1231,12 @@ namespace FallbackCatalog
 			"output range",
 			"output request",
 			"output scaling",
+			"output scaling: GPU failure",
+			"output scaling: missing input",
 			"output.encoding_repair",
 			"presentation",
 			"re-base",
+			"re-base factor",
 			"refresh rate",
 			"repair.temporal_detail.unwired",
 			"resync_seal",
@@ -1227,6 +1274,7 @@ namespace FallbackCatalog
 			"skeleton_vram_users",
 			"source geometry detect",
 			"source range override",
+			"source resolution GPU",
 			"source resolution held",
 			"source resolution look-ahead",
 			"source_stats_walk",
@@ -1240,7 +1288,34 @@ namespace FallbackCatalog
 			"vector_engine_global",
 			"vector_engine_hook",
 			"vector_engine_producer",
-			"vp deband"
+			"vp deband",
+			"de-judder pair unpack",
+			"4K route",
+			"S2 placeholder stage",
+			"calibration LUT BTB/WTW",
+			"entrance GPU drain",
+			"grain split fill",
+			"grain split storage",
+			"grain split unit6",
+			"libplacebo errors",
+			"light_level_display",
+			"light_level_frame",
+			"light_level_smoothing",
+			"motion long pair",
+			"motion refinement",
+			"motion warm-up",
+			"motion.u7_scene",
+			"picture precision",
+			"pipeline order",
+			"pipeline settings",
+			"product textures",
+			"rate assumed",
+			"re-base warm-up",
+			"region_stats_bands",
+			"region_stats_display",
+			"region_stats_source_bits",
+			"scratch_arena",
+			"skeleton_gpu"
 		};
 		std::vector<std::string> out;
 		out.reserve(sizeof(kIds) / sizeof(kIds[0]));

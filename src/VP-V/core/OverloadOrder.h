@@ -38,6 +38,11 @@ namespace VpSkeleton {
 constexpr double kOverloadDownAfterMs = 2000.0;   // IC-2 R7
 constexpr double kOverloadUpAfterMs = 5000.0;     // IC-2 R7
 constexpr double kOverloadUnderMargin = 0.10;     // IC-2 R7: under = u < 1 - 0.10
+// CB-B-6: the one-time fill notice re-arms only after the ladder has stayed at None this long. Load hovering at the thresholds cycles
+// None -> FillOff after kOverloadDownAfterMs over, then FillOff -> None after kOverloadUpAfterMs under: one hover cycle is
+// down + up = 7000 ms. A calm period of two hover cycles (14000 ms at None) cannot be reached by any hover that re-engages once per
+// cycle, while a genuinely separate episode (the load stays inside the budget for longer than that) re-notifies.
+constexpr double kOverloadFillNoticeCalmMs = 2.0 * (kOverloadDownAfterMs + kOverloadUpAfterMs);
 
 inline const char* OverloadStepLine(OverloadStep s)
 {
@@ -84,10 +89,12 @@ public:
         UpdateLine();
     }
 
-    // "optional fill off: a, b" while FillOff or deeper is engaged; empty otherwise.
+    // "optional fill off: a, b" while FillOff or deeper is engaged; empty otherwise. "; repeated N" is appended once N > 0: the
+    // ladder re-engaged FillOff N times without a calm period in between (the notice was not fired again for those: CB-B-6).
     const std::string& FillLine() const { return m_engagedFills; }
+    uint64_t FillNoticeRepeats() const { return m_noticeRepeats; }
 
-    // The one-time notice for this FillOff engagement (true once; re-armed after the ladder returns to None).
+    // The one-time notice for this FillOff engagement (true once; re-armed only after kOverloadFillNoticeCalmMs at None).
     bool TakeFillNotice(std::string* text)
     {
         if (!m_noticePending) return false;
@@ -120,6 +127,8 @@ public:
         }
         if (m_state.step == OverloadStep::ExtrasStepDown && !extrasActive) { Shallower(); }   // the extras stage holds only while extras exist
         if (m_state.step == OverloadStep::TdStepDown && (m_tdFull == 0 || m_tdSteps == 0)) { Shallower(); }   // GEM-170: TD stopped/tier-0 exits TdStepDown -> FillOff
+        if (m_state.step != OverloadStep::None) m_noneSince = -1.0;
+        else if (m_noneSince < 0.0) m_noneSince = nowMs;   // the ladder is back at None: the calm period runs from here
         m_state.tdTier = uint8_t(m_tdFull - m_tdSteps);
         UpdateLine();
         return m_state;
@@ -136,7 +145,12 @@ public:
         m_tdSteps = 0;
         m_tdFull = 0;
         m_engagedFills.clear();
+        m_engagedBase.clear();
+        m_engagedRepeats = 0;
         m_noticePending = false;
+        m_noticeArmed = true;
+        m_noticeRepeats = 0;
+        m_noneSince = -1.0;
     }
 
     // The slot reports a deferred core job (counted on the state while CoreDeferred or deeper is engaged, else only in the total).
@@ -159,8 +173,13 @@ private:
     void UpdateLine()
     {
         const bool engaged = m_state.step != OverloadStep::None;
-        if (engaged && m_engagedFills != m_fillLine) m_engagedFills = m_fillLine;   // the fills off follow the admitted set
-        if (!engaged) m_engagedFills.clear();
+        if (engaged && (m_engagedBase != m_fillLine || m_engagedRepeats != m_noticeRepeats || m_engagedFills.empty())) {
+            m_engagedBase = m_fillLine;   // the fills off follow the admitted set
+            m_engagedRepeats = m_noticeRepeats;
+            m_engagedFills = m_fillLine;
+            if (m_noticeRepeats > 0) m_engagedFills += "; repeated " + std::to_string(m_noticeRepeats);
+        }
+        if (!engaged) { m_engagedFills.clear(); m_engagedBase.clear(); }
         m_state.line = m_state.step == OverloadStep::FillOff ? m_fillStateLine.c_str() : OverloadStepLine(m_state.step);
     }
 
@@ -169,7 +188,10 @@ private:
         switch (m_state.step) {
         case OverloadStep::None:
             m_state.step = OverloadStep::FillOff;
-            m_noticePending = true;   // one-time notice for this engagement, naming the fills
+            // CB-B-6: re-arm the one-time notice only after a calm period at None; a hover re-engagement is counted, not announced again.
+            if (!m_noticeArmed && m_noneSince >= 0.0 && m_lastMs - m_noneSince >= kOverloadFillNoticeCalmMs) m_noticeArmed = true;
+            if (m_noticeArmed) { m_noticePending = true; m_noticeArmed = false; }   // one-time notice for this engagement, naming the fills
+            else ++m_noticeRepeats;
             break;
         case OverloadStep::FillOff:
             if (m_tdSteps < m_tdFull) { ++m_tdSteps; m_state.step = OverloadStep::TdStepDown; }
@@ -213,8 +235,10 @@ private:
     OverloadState m_state;
     std::vector<std::string> m_fills;
     std::string m_fillLine = "optional fill off: no optional fill running", m_fillStateLine = "overload: optional fill off: no optional fill running";
-    std::string m_engagedFills;
-    bool m_noticePending = false;
+    std::string m_engagedFills, m_engagedBase;
+    uint64_t m_engagedRepeats = 0, m_noticeRepeats = 0;
+    bool m_noticePending = false, m_noticeArmed = true;
+    double m_noneSince = -1.0;
     double m_overSince = -1.0, m_underSince = -1.0, m_lastMs = 0.0;
     uint8_t m_tdSteps = 0, m_tdFull = 0;
     unsigned long long m_down = 0, m_up = 0, m_deferredTotal = 0;

@@ -454,6 +454,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(L::ReserveBytes(GrainDims(1920, 1080)), f.reserveBytes, L"the reserve given");
 			Assert::AreEqual(std::string(L::kOwnerUnit), SkeletonMemo::OwnerUnitOf(kP10gGrainLevel), L"the catalog's owner unit");
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(m.RegisterOwnerFill(kP10gGrainLevel, AcquireForm::Gpu, L::kOwnerUnit, f) == SkeletonMemo::Registration::Registered,
 				L"registered by its unit");
 			Assert::IsTrue(m.RegisterOwnerFill(kP10gGrainLevel, AcquireForm::Gpu, "input/source_analysis/regions", f)
@@ -467,6 +468,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			GrainMemoDemand demand;
 			demand.memo = &m;
 			L::GrainLevelModule module;
@@ -589,6 +591,7 @@ namespace VideoProcessorTest
 			// SkeletonMemo's ahead-planner bytesPerFrame by more than 8x (~9x).
 			GrainSplit::Gpu::VariantOwner baselineOwner;
 			SkeletonMemo baselineMemo;
+			baselineMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(baselineOwner.Register(baselineMemo, 1280, 720) == SkeletonMemo::Registration::Registered,
 				L"negative control: baseline 720p P10 owner registers");
 			const uint64_t baselineReserve = memoSplitReserve(baselineMemo);
@@ -599,6 +602,7 @@ namespace VideoProcessorTest
 				L"negative control: pre-fix 720p-pinned memo reserve violates 4K ahead-planner reserve by >8x");
 
 			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			AtomicSplitDemand demand;
 			demand.memo = &memo;
 			G::GrainSplitOwnerModule module;
@@ -709,6 +713,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(m.RegisterOwnerFill(kP10gGrainLevel, AcquireForm::Gpu, L::kOwnerUnit, L::MakeOwnerFill(64, std::make_shared<L::Counters>()))
 				== SkeletonMemo::Registration::Registered, L"someone registered P10g first");
 			GrainMemoDemand demand;
@@ -728,6 +733,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(m.RegisterOwnerFill(kP10gGrainLevel, AcquireForm::Gpu, L::kOwnerUnit, L::MakeOwnerFill(64, std::make_shared<L::Counters>()))
 				== SkeletonMemo::Registration::Registered, L"someone registered P10g first");
 			GrainMemoDemand demand;
@@ -792,6 +798,7 @@ namespace VideoProcessorTest
 			{
 				// Anyone registered the P10 owner first: benign, nothing shown, never retried.
 				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				G::VariantOwner a1;
 				Assert::IsTrue(a1.Register(m) == SkeletonMemo::Registration::Registered, L"the other P10 owner first");
 				GrainMemoDemand demand;
@@ -814,6 +821,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const std::shared_ptr<L::Counters> c = std::make_shared<L::Counters>();
 			const OwnerFill f = L::MakeOwnerFill(L::ReserveBytes(GrainDims(64, 48)), c);
 			OwnerFillRequest req;
@@ -930,6 +938,7 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
 			SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			GrainMemoDemand demand;
 			demand.memo = &m;
 			L::GrainLevelModule module;
@@ -1460,6 +1469,7 @@ namespace VideoProcessorTest
 			};
 
 			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			DualOwnerDemand demand;
 			demand.memo = &memo;
 			G::GrainSplitOwnerModule ownerMod;
@@ -1537,6 +1547,7 @@ namespace VideoProcessorTest
 				// Standalone GrainLevelModule (no GrainSplitOwnerModule): P10 stays unregistered (no fallback owner, RE-G3);
 				// control: the same demand type does count and forward a P10 registration when the owner makes one.
 				SkeletonMemo soloMemo;
+				soloMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				DualOwnerDemand soloDemand;
 				soloDemand.memo = &soloMemo;
 				L::GrainLevelModule soloLevel;

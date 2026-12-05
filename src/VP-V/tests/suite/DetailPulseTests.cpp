@@ -5,6 +5,8 @@
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/GrainReferenceModel.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/GrainGainProjection.h>
+#include <VP-V/tests/support/GrainVisibilityMeasure.h>
 
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/lib/GeneralRateAssumed.h>
@@ -1911,6 +1913,7 @@ namespace DetailPulseTestsNs
 			pl_tex fullTexs[2] = { tex0.tex, tex1.tex };
 			pl_frame outA{}, outB{}, outFallback{}, outUnreg{}, outZero{};
 			VpSkeleton::SkeletonMemo unregMemo;
+			unregMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 
 			MemoGpuGuard zeroMemo(gpu);
 			zeroMemo.memo.SetHost(&hostTag);
@@ -2257,6 +2260,7 @@ namespace DetailPulseTestsNs
 			Assert::IsTrue(tex0.t != nullptr && tex1.t != nullptr);
 
 			VpSkeleton::SkeletonMemo memoP7;
+			memoP7.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			CameraModel::CameraMotion cam;
 			cam.seq = 2u; cam.pairFrom = 1u; cam.pairTo = 2u;
 			cam.pairSeconds = 1.0 / 23.976;
@@ -2745,6 +2749,7 @@ namespace DetailPulseBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 50u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -2805,6 +2810,7 @@ namespace DetailPulseBandFromBaseNs
 
 			// Negative controls: memo=nullptr, seq=0, unregistered memo visibly report fallback while staying bit-exact.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const DetailPulse::CpuBandResult fineNull = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult wideNull = DetailPulse::AcquireWideCpuBand(halfFloat, HW, HH, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult fineUnreg = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
@@ -2823,6 +2829,172 @@ namespace DetailPulseBandFromBaseNs
 			for (size_t i = 0; i < nHalf; ++i)
 				maxWideDiff = (std::max)(maxWideDiff, std::fabs(wideMemo.samples[i] - halfFloat[i]));
 			Assert::IsTrue(maxFineDiff > 0.05f && maxWideDiff > 0.05f, L"negative control: blur materially transforms input");
+		}
+	};
+}
+
+// ---- P-TD E4 / owner O3 (12-05): the same +/-10 % grain-gain bound applies to detail_pulse's fine band (d1).
+// Kind (a): PRODUCTION GPU detail_pulse on the test device (WARP), APIs of c9a7edae8 only.
+// RED at c9a7edae8: gain_law on the fine band is capped only by the user cap (1.5).
+namespace DetailPulsePtdE4Ns
+{
+	using namespace DetailPulseTestsNs;
+	using VpvTestSupport::GrainGainProjection::Rect;
+	using VpvTestSupport::GrainGainProjection::GainEstimate;
+
+	// Owner 12-05 (ptd-spec.md E4 / DECISIONS O3): +/-10 % grain-gain bound.
+	constexpr double kOwnerGrainGainBound = 0.10;
+
+	TEST_CLASS(DetailPulsePtdE4GpuTests)
+	{
+	public:
+		TEST_METHOD(PtdE4_DetailPulseGpuFineBandGrainGainWithinOwnerBoundAndInvisible)
+		{
+			PulseGpu g;
+			const int w = 256;
+			const int h = 192;
+			const Rect inner = { 16, 16, w - 16, h - 16 };
+			const Image picture = PictureImage(w, h);
+			const double sigma = 2.0 * 4.0;   // 2 8-bit codes of white grain, in 10-bit codes
+			auto rounded = [](Image f)
+			{
+				for (double& v : f.v)
+					v = std::round((std::max)(0.0, (std::min)(1023.0, v)));
+				return f;
+			};
+			for (double refEnergy : { 2.0, 6.0 })
+			{
+				std::mt19937 rng(12052u + static_cast<unsigned>(refEnergy));
+				DetailPulse::Module module;
+				Image prevIn, prevOut;
+				double corrIn = 0.0;
+				double corrOut = 0.0;
+				int pairs = 0;
+				double worstDev = 0.0;
+				int changedFrames = 0;
+				std::string worstText;
+				double minLoud = 1e9;
+				double maxBound = 0.0;
+				double maxOut = 0.0;
+				std::string boundText;
+				std::string outText;
+				for (int t = 0; t < 7; ++t)
+				{
+					const Image gr = GrainModel::Grain(w, h, sigma, false, rng);
+					Image src;
+					if (t == 0)
+					{
+						Image gRef = gr;
+						for (double& v : gRef.v)
+							v *= std::sqrt(refEnergy);
+						src = rounded(picture + gRef);
+					}
+					else if (t < 6)
+					{
+						src = rounded(picture + gr);
+					}
+					else
+					{
+						src = Image(w, h, 400.0);   // flat after grainy
+					}
+					pl_tex inTex = g.Upload(src);
+					Assert::IsNotNull(inTex);
+					DetailPulse::Params p;
+					p.cap = DetailPulse::kCapMax;
+					p.sequence = 13000 + static_cast<uint64_t>(t);
+					p.sceneReader = &NoCutReader;
+					pl_frame out{};
+					const bool ok = module.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(inTex), p, out);
+					Assert::IsTrue(ok, W(module.LastError().c_str()).c_str());
+					const Image res = g.Readback(out.planes[0].texture);
+					pl_tex_destroy(g.gpu, &inTex);
+					if (t == 6)
+					{
+						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4 DP: a flat frame after grainy frames is output bit-exact");
+						continue;
+					}
+					if (t == 0)
+						continue;
+					if (MaxAbsDiff(res, src) > 0.0)
+						++changedFrames;
+					const GainEstimate e = VpvTestSupport::GrainGainProjection::ProjectGrainGain(src, res, gr, inner);
+					const double excess = std::fabs(e.gain - 1.0) - 3.0 * e.se;
+					char text[256];
+					snprintf(text, sizeof(text), "E4 DP ref energy x%.0f frame %d: grain gain %.4f (se %.4f)", refEnergy, t, e.gain, e.se);
+					Logger::WriteMessage(text);
+					if (excess > worstDev)
+					{
+						worstDev = excess;
+						worstText = text;
+					}
+					if (t > 1)
+					{
+						corrIn += VpvTestSupport::GrainGainProjection::Corr(src, picture, prevIn, picture, inner);
+						corrOut += VpvTestSupport::GrainGainProjection::Corr(res, picture, prevOut, picture, inner);
+						++pairs;
+					}
+					prevIn = src;
+					prevOut = res;
+
+					using namespace VpvTestSupport::GrainVisibility;
+					const int cw = inner.x1 - inner.x0;
+					const int chh = inner.y1 - inner.y0;
+					Image loud = src;
+					Image bound = src;
+					for (size_t i = 0; i < loud.v.size(); ++i)
+					{
+						loud.v[i] += 0.5 * gr.v[i];
+						bound.v[i] += kOwnerGrainGainBound * gr.v[i];
+					}
+					const std::vector<double> a = VpvTestSupport::GrainGainProjection::Crop(res, inner);
+					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, inner);
+					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, inner);
+					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, inner);
+					for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+					{
+						const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+						for (const auto& dd : dists)
+						{
+							const VisibilityResult vOut = PooledDeltaE(a, s0, cw, chh, tr, dd[0], dd[1]);
+							const VisibilityResult vLoud = PooledDeltaE(l0, s0, cw, chh, tr, dd[0], dd[1]);
+							const VisibilityResult vBound = PooledDeltaE(b0, s0, cw, chh, tr, dd[0], dd[1]);
+							char vt[256];
+							snprintf(vt, sizeof(vt), "E4 DP %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
+								TransferName(tr), dd[0], dd[1], t, vOut.p99, vBound.p99, vLoud.p99);
+							Logger::WriteMessage(vt);
+							if (vLoud.p99 < minLoud)
+								minLoud = vLoud.p99;
+							if (vBound.p99 > maxBound)
+							{
+								maxBound = vBound.p99;
+								boundText = vt;
+							}
+							if (vOut.p99 > maxOut)
+							{
+								maxOut = vOut.p99;
+								outText = vt;
+							}
+						}
+					}
+				}
+				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
+				Assert::IsTrue(changedFrames > 0, L"E4 DP engagement: detail_pulse left every frame untouched");
+				corrIn /= (std::max)(pairs, 1);
+				corrOut /= (std::max)(pairs, 1);
+				const double nIn = static_cast<double>((inner.x1 - inner.x0) * (inner.y1 - inner.y0));
+				char ct[200];
+				snprintf(ct, sizeof(ct), "E4 DP ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
+				Logger::WriteMessage(ct);
+				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nIn), W(ct).c_str());
+				if (!(minLoud >= VpvTestSupport::GrainVisibility::kOneJndDeltaEItp))
+					Assert::Fail(L"E4 DP visibility measurement is NON-DISCRIMINATING (1.5x grain below 1 JND): no pass claimed");
+				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, W(("E4 DP grain gain outside +/-10 %: " + worstText).c_str()).c_str());
+				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					W(("E4 DP: the owner +10% grain bound is visible: " + boundText).c_str()).c_str());
+				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					W(("E4 DP: output grain change visible: " + outText).c_str()).c_str());
+				module.Release(g.gpu);
+			}
 		}
 	};
 }

@@ -129,16 +129,56 @@ namespace PipelineSkeletonTestsNs
 				registry.SetComponent(id, true);
 				registry.SetEnabled(id, true);
 			}
+			// CF-D item 2: the 4K route runs after the chroma rebuild and before refine (120 < 125 < 127).
 			const std::vector<Id> expected = { Id::ScalingRebase, Id::RepairEncoding, Id::RepairDeband,
-				Id::RepairTextureRestore, Id::ScalingRoute4k, Id::ScalingRefine, Id::ScalingChromaUpscale };
+				Id::RepairTextureRestore, Id::ScalingChromaUpscale, Id::ScalingRoute4k, Id::ScalingRefine };
 			Assert::IsTrue(registry.ActiveEntrance() == expected);
 			// ADR-0005 alternative: re-base after repair, before deband.
 			registry.SetRebaseFirst(false);
 			const std::vector<Id> swapped = { Id::RepairEncoding, Id::ScalingRebase, Id::RepairDeband,
-				Id::RepairTextureRestore, Id::ScalingRoute4k, Id::ScalingRefine, Id::ScalingChromaUpscale };
+				Id::RepairTextureRestore, Id::ScalingChromaUpscale, Id::ScalingRoute4k, Id::ScalingRefine };
 			Assert::IsTrue(registry.ActiveEntrance() == swapped);
 			// Motion estimation is a prepass but never an entrance stage (it reads the original).
 			Assert::IsFalse(PipelineSlots::IsEntranceStage(Id::MotionEstimation));
+		}
+
+		TEST_METHOD(DefaultOrderRunsTheRouteAfterTheChromaRebuild)
+		{
+			// CF-D item 2 (91 tail F 11-11; 115 SCALING 13; refs/104 U0): chroma_upscale 120 < route_4k 125 <
+			// refine 127; the host placeholder scaling.shared moves to 129 (motion.vector_delivery keeps 130).
+			const std::vector<Id> designed = PipelineSlots::DefaultOrder();
+			const auto from = std::find(designed.begin(), designed.end(), Id::RepairTextureRestore);
+			Assert::IsTrue(from != designed.end() && designed.end() - from >= 6, L"texture restore and five slots after it");
+			const std::vector<Id> run(from, from + 6);
+			const std::vector<Id> expected = { Id::RepairTextureRestore, Id::ScalingChromaUpscale, Id::ScalingRoute4k,
+				Id::ScalingRefine, Id::ScalingShared, Id::MotionVectorDelivery };
+			Assert::IsTrue(run == expected, L"DefaultOrder: texture_restore > chroma_upscale > route_4k > refine > shared > vector_delivery");
+
+			// The validator accepts the designed order ...
+			std::string reason;
+			Assert::IsTrue(PipelineSlots::Validate(designed, &reason), W(reason).c_str());
+			// ... and still guards this segment: refine needs the processing resolution the route gives (negative control).
+			std::vector<Id> refineFirst = designed;
+			refineFirst.erase(std::find(refineFirst.begin(), refineFirst.end(), Id::ScalingRefine));
+			refineFirst.insert(std::find(refineFirst.begin(), refineFirst.end(), Id::ScalingRoute4k), Id::ScalingRefine);
+			Assert::IsFalse(PipelineSlots::Validate(refineFirst, &reason), L"refine before the route must be rejected");
+			Assert::IsTrue(reason.find("scaling.refine") != std::string::npos, W(reason).c_str());
+
+			// The entrance stage list walks the same order (IsEntranceStage + the registry's effective order).
+			PipelineSlots::Registry registry;
+			for (Id id : { Id::ScalingRoute4k, Id::ScalingRefine, Id::ScalingChromaUpscale })
+			{
+				registry.SetComponent(id, true);
+				registry.SetEnabled(id, true);
+			}
+			EntranceStages::StageList<Frame> list;
+			list.Set(Id::ScalingRoute4k, Marker("4"));
+			list.Set(Id::ScalingRefine, Marker("R"));
+			list.Set(Id::ScalingChromaUpscale, Marker("C"));
+			Frame out;
+			const auto result = list.Run(registry, Ramp(), out);
+			Assert::AreEqual(std::string("C4R"), out.trail, L"chroma rebuild, then the 4K route, then refine");
+			Assert::AreEqual(3, result.applied);
 		}
 
 		TEST_METHOD(OffSlotsAreByteIdenticalAndCostNoCall)

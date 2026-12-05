@@ -17,6 +17,10 @@
 // dither-noise zeroing fix in both quantiser branches: 46725 bytes / 0xe8f6cdb71922605e -> 47148 bytes / 0xbbadb2ca33be85e8);
 // fourth WAIVER-GEM-026 (AC#2 / GEM-026, 1519996c2 near-black code_min >= black_code clamp preserving BTB footroom:
 // 47148 bytes / 0xbbadb2ca33be85e8 -> 47949 bytes / 0x87ec256ae3caf978).
+// Current state (N-11, LS-MO-TESTS): F-22 removed the whole-file pin above, so no test here claims the whole expanded
+// file is byte-identical any more. What is pinned: the moved SEARCH BLOCK against a frozen b5ae6eda5 reference plus the
+// recorded hunks (ExpandedSearchBlockIsTheB5ae6eda5PassesPlusTheRecordedHunks), include resolution / hook order / LF-CRLF
+// parity, and the shader-file structure.
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -72,6 +76,90 @@ namespace VideoProcessorTest
 			}
 			return out;
 		}
+
+		// N-11: the frozen reference text of the moved search block (the W2-C8 move identity), kept as its size and
+		// FNV-1a 64. Source: `git show b5ae6eda5:"shaders/Temporal sigma-delta.glsl"`, LF, lines 387-789 (the LUMAQ,
+		// LUMAC and MV passes the module text was cut from), joined without the final line end: 15900 bytes,
+		// 0xbde3b55d5cb98334. Rule 28: never edit these to pass; a deliberate change to the search re-pins them with a
+		// recorded hunk below and a measured, owner-visible reason.
+		constexpr size_t kB5aeSearchBlockBytes = 15900;
+		constexpr uint64_t kB5aeSearchBlockFnv1a = 0xbde3b55d5cb98334ull;
+
+		// The recorded edits to the block since the move, one whole line each (POD2-M3 432818710 + W23-C2-S3-L1 bff541a87:
+		// FXC-safe IEEE-754 exponent-mask non-finite checks in place of isnan). `now` is the line in the module today,
+		// `atB5ae` the same line at b5ae6eda5.
+		struct RecordedHunk
+		{
+			const char* now;
+			const char* atB5ae;
+		};
+		const RecordedHunk kRecordedHunks[] = {
+			{ "    prev_valid = abs(tag.g - VALID_TAG) < 1e-3 && (floatBitsToUint(tag.r) & 0x7f800000u) != 0x7f800000u;",
+				"    prev_valid = abs(tag.g - VALID_TAG) < 1e-3 && !isnan(tag.r);" },
+			{ "            bool usable = !any(equal(floatBitsToUint(e.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)));",
+				"            bool usable = !any(isnan(e.xyz));" },
+			{ "    bool have_prev = abs(mp.a - VALID_TAG) < 1e-3 && "
+				"!any(equal(floatBitsToUint(mp.xy) & uvec2(0x7f800000u), uvec2(0x7f800000u)));",
+				"    bool have_prev = abs(mp.a - VALID_TAG) < 1e-3 && !any(isnan(mp.xy));" },
+		};
+
+		uint64_t Fnv1a64(const std::string& text)
+		{
+			uint64_t hash = 0xcbf29ce484222325ull;
+			for (const char c : text)
+			{
+				hash ^= static_cast<uint8_t>(c);
+				hash *= 0x100000001b3ull;
+			}
+			return hash;
+		}
+
+		// The search block of an expanded, LF sigma-delta text: from the //!HOOK OUTPUT that opens the LUMAQ pass to the
+		// end of the MV pass (the blank line before the next //!HOOK). Empty when a marker is missing.
+		std::string SearchBlockOf(const std::string& expandedLf)
+		{
+			const size_t lumaq = expandedLf.find("//!SAVE LUMAQ");
+			if (lumaq == std::string::npos)
+				return {};
+			const size_t begin = expandedLf.rfind("//!HOOK OUTPUT", lumaq);
+			const size_t mv = expandedLf.find("//!SAVE MV", lumaq);
+			if (begin == std::string::npos || mv == std::string::npos)
+				return {};
+			const size_t end = expandedLf.find("\n\n//!HOOK", mv);
+			if (end == std::string::npos)
+				return {};
+			return expandedLf.substr(begin, end - begin);
+		}
+
+		// True when `block` is the b5ae6eda5 text plus exactly the recorded hunks: every `now` line occurs once (as a
+		// whole line), and undoing them gives the frozen size and hash. `why` names the first mismatch.
+		bool SearchBlockIsB5aePlusRecordedHunks(const std::string& block, std::wstring& why)
+		{
+			std::string undone = "\n" + block + "\n";
+			for (const RecordedHunk& hunk : kRecordedHunks)
+			{
+				const std::string now = std::string("\n") + hunk.now + "\n";
+				const size_t at = undone.find(now);
+				if (at == std::string::npos || undone.find(now, at + 1) != std::string::npos)
+				{
+					why = L"a recorded hunk line is not in the block exactly once";
+					return false;
+				}
+				undone.replace(at, now.size(), std::string("\n") + hunk.atB5ae + "\n");
+			}
+			undone = undone.substr(1, undone.size() - 2);
+			if (undone.size() != kB5aeSearchBlockBytes)
+			{
+				why = L"size differs from the b5ae6eda5 search block: " + std::to_wstring(undone.size()) + L" bytes";
+				return false;
+			}
+			if (Fnv1a64(undone) != kB5aeSearchBlockFnv1a)
+			{
+				why = L"text differs from the b5ae6eda5 search block (FNV-1a 64)";
+				return false;
+			}
+			return true;
+		}
 	}
 
 	TEST_CLASS(OutputDomainSearchTests)
@@ -79,7 +167,9 @@ namespace VideoProcessorTest
 	public:
 		// F-22: Replace raw byte-length/FNV-1a text hash pin with structural expansion & LF/CRLF parity invariants
 		// (shader parse verification lives in OutputDomainSearchWarpTests below).
-		TEST_METHOD(ExpandedSigmaDeltaIsTheOriginalFileByteForByte)
+		// N-11: renamed from ExpandedSigmaDeltaIsTheOriginalFileByteForByte; it checks include resolution, hook order and
+		// LF / CRLF parity only. The move identity is ExpandedSearchBlockIsTheB5ae6eda5PassesPlusTheRecordedHunks.
+		TEST_METHOD(ExpandedSigmaDeltaResolvesTheSearchInHookOrderForLfAndCrlf)
 		{
 			const std::string file = ReadRepoShader("Temporal sigma-delta.glsl");
 			Assert::IsFalse(file.empty(), L"shaders/Temporal sigma-delta.glsl not found");
@@ -107,6 +197,46 @@ namespace VideoProcessorTest
 				else
 					Assert::AreEqual(expandedLf, lf, L"LF and CRLF expansions normalize to identical text");
 			}
+		}
+
+		// N-11: the W2-C8 move identity against a frozen reference. The search block cut out of the REAL expanded
+		// sigma-delta file is the b5ae6eda5 text (frozen size + FNV-1a 64) plus exactly the recorded hunks, and is the
+		// module text. Mutation controls on copies of the real expanded file: one changed constant in the block, and one
+		// recorded hunk reverted, each fail the same check. Seeded production mutation that the include / presence checks
+		// pass and this fails: OutputDomainSearchGlsl.h `const int WIN1 = 6;` -> `const int WIN1 = 5;`.
+		TEST_METHOD(ExpandedSearchBlockIsTheB5ae6eda5PassesPlusTheRecordedHunks)
+		{
+			std::string expanded = ToLf(ReadRepoShader("Temporal sigma-delta.glsl"));
+			Assert::IsFalse(expanded.empty(), L"shaders/Temporal sigma-delta.glsl not found");
+			std::string reason;
+			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(expanded, reason) && reason.empty(), L"expansion failed");
+			const std::string block = SearchBlockOf(expanded);
+			Assert::IsFalse(block.empty(), L"the search block (LUMAQ .. MV) was not found in the expanded shader");
+			Assert::AreEqual(VpMotion::OutputDomainSearch::Glsl(), block, L"the expanded block is the module text");
+			std::wstring why;
+			Assert::IsTrue(SearchBlockIsB5aePlusRecordedHunks(block, why), why.c_str());
+
+			// Mutation control 1: one constant of the MV pass changed in a copy of the real expanded file.
+			std::string mutated = expanded;
+			const char* const kWin1 = "const int WIN1 = 6;";
+			const size_t win1 = mutated.find(kWin1);
+			Assert::AreNotEqual(std::string::npos, win1, L"premise: the MV pass declares WIN1 = 6");
+			mutated.replace(win1, std::strlen(kWin1), "const int WIN1 = 5;");
+			why.clear();
+			Assert::IsFalse(SearchBlockIsB5aePlusRecordedHunks(SearchBlockOf(mutated), why),
+				L"mutation control: a changed constant in the search block must fail the frozen reference");
+			Assert::IsFalse(why.empty());
+
+			// Mutation control 2: one recorded hunk reverted to its b5ae6eda5 line in a copy of the real expanded file
+			// (an unrecorded change of a recorded line, in either direction, is caught).
+			std::string reverted = expanded;
+			const std::string hunkNow = kRecordedHunks[0].now;
+			const size_t hunk = reverted.find(hunkNow);
+			Assert::AreNotEqual(std::string::npos, hunk, L"premise: the first recorded hunk is in the expanded file");
+			reverted.replace(hunk, hunkNow.size(), kRecordedHunks[0].atB5ae);
+			why.clear();
+			Assert::IsFalse(SearchBlockIsB5aePlusRecordedHunks(SearchBlockOf(reverted), why),
+				L"mutation control: a reverted recorded hunk must fail the frozen reference");
 		}
 
 		TEST_METHOD(ShaderFileKeepsNoSearchPassAndNamesTheModuleOnce)
@@ -242,13 +372,17 @@ namespace VideoProcessorTest
 	};
 
 	// F-22: WARP shader parse verification of expanded Temporal sigma-delta.glsl + negative control.
+	// N-11: renamed from ExpandedSigmaDeltaParsesCleanlyInLibplacebo. pl_mpv_user_shader_parse reads the mpv-user-shader
+	// directive structure (//!HOOK, //!BIND, //!PARAM, //!TEXTURE ...); it does not compile the GLSL bodies (that happens
+	// when a pass first runs). The GLSL / output proof is RendererCaptureHarnessTests' dither_vectors capture hashes; the
+	// text identity of the search is ExpandedSearchBlockIsTheB5ae6eda5PassesPlusTheRecordedHunks.
 	TEST_CLASS(OutputDomainSearchWarpTests)
 	{
 	public:
-		BEGIN_TEST_METHOD_ATTRIBUTE(ExpandedSigmaDeltaParsesCleanlyInLibplacebo)
+		BEGIN_TEST_METHOD_ATTRIBUTE(ExpandedSigmaDeltaDirectivesParseInLibplacebo)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ExpandedSigmaDeltaParsesCleanlyInLibplacebo)
+		TEST_METHOD(ExpandedSigmaDeltaDirectivesParseInLibplacebo)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"WARP GPU fixture ready");

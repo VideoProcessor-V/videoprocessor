@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // CTA-861 AVI InfoFrame colorimetry, decoded from the payload bytes PB1..PB3.

@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // The renderer's ONE handle on the frame analysis store (WP-23). VP-ONLY. The host
@@ -226,8 +228,17 @@ namespace VpFrameAnalysis
 		// vectors-valid state (vp-vector-validity).
 		void OnDiscontinuity(int motionValidityCause)
 		{
+			{
+				// LN-5: a captured repeat after a resync must not point at a pre-resync unique frame.
+				std::lock_guard<std::mutex> lock(m_mutex);
+				m_lastUnique = 0;
+				m_haveUnique = false;
+			}
 			m_store.Invalidate(FromMotionCause(motionValidityCause));
 		}
+
+		// LN-5: queued jobs dropped unprocessed (no publish) because they predate the last Invalidate.
+		uint64_t StaleJobsDropped() const { return m_producer.StaleDropped(); }
 
 		static FrameAnalysis::Discontinuity FromMotionCause(int cause)
 		{

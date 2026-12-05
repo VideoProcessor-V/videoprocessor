@@ -712,6 +712,8 @@ namespace Vpv
 				const std::string key = ConfigurationApplyPolicy::NormalizeSection(change.key);
 				if (IsVpvRestartKey(section, key))
 					return ConfigurationApplyPolicy::Action::RestartRenderer;
+				if (section == "vpv" && key == "rpc_sidecar_allow_lan")
+					return ConfigurationApplyPolicy::Action::SaveOnly;   // read when the sidecar server starts
 				if (section == "vpv" && Vpv::Schema::IsKnownVpvUiKey(key))
 					return ConfigurationApplyPolicy::Action::ApplyInterface;
 				if (IsVpvLiveSection(section))

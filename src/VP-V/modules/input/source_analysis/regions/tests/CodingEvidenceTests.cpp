@@ -178,6 +178,7 @@ namespace VideoProcessorTest
 		{
 			ProviderGuard guard;
 			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath,
 				CE::MakeOwnerFill(CE::Hub::Instance(), 0)) == VpSkeleton::SkeletonMemo::Registration::Registered, L"owner registered");
 			CE::Hub::Instance().SetMemoProvider([memo](const void*) { return memo; });
@@ -223,6 +224,7 @@ namespace VideoProcessorTest
 			CE::Hub hub;
 			const VpSkeleton::OwnerFill f = CE::MakeOwnerFill(hub, 0);
 			VpSkeleton::SkeletonMemo m;
+			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			VpSkeleton::OwnerFillRequest req;
 			req.id = VpSkeleton::kCodingEvidence;
 			req.seq = 5;
@@ -238,6 +240,7 @@ namespace VideoProcessorTest
 			const uint8_t keep = static_cast<uint8_t>(SourceResolutionMonitor::Monitor::kLatencyFrames);
 			Assert::IsTrue(keep >= SourceResolutionMonitor::Monitor::kJobQueueCap + 1, L"the window covers the queue plus the frame in analysis");
 			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath,
 				CE::MakeOwnerFill(CE::Hub::Instance(), keep)) == VpSkeleton::SkeletonMemo::Registration::Registered, L"owner registered");
 			CE::Hub::Instance().SetMemoProvider([memo](const void*) { return memo; });
@@ -336,6 +339,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(Same(got[i], CE::MeasureTile(src[i].data(), kN, kN, 1023)), L"equals the pre-P16 per-tile measure");
 			Assert::AreEqual(1ull, hub.MeasuredWithoutMemo(), L"counted");
 			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath,
 				CE::MakeOwnerFill(hub, 0)) == VpSkeleton::SkeletonMemo::Registration::Registered, L"owner registered");
 			hub.SetMemoProvider([memo](const void*) { return memo; });
@@ -382,6 +386,7 @@ namespace VideoProcessorTest
 		{
 			CE::Hub hub;
 			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath,
 				CE::MakeOwnerFill(hub, 0)) == VpSkeleton::SkeletonMemo::Registration::Registered, L"owner registered");
 			const uint64_t older = hub.SetMemoProvider([](const void*) { return std::shared_ptr<VpSkeleton::SkeletonMemo>(); });
@@ -444,6 +449,7 @@ namespace VideoProcessorTest
 			ComputeOnceScope computeOnceScope;
 			CE::Hub hub;
 			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const VpSkeleton::OwnerFill fill = CE::MakeOwnerFill(hub, 0);
 			Assert::IsTrue(
 				memo->RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath, fill)

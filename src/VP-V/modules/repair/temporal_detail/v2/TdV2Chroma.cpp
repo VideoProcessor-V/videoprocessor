@@ -2367,6 +2367,7 @@ namespace TdV2
 							if (isFaceMaskedCell(static_cast<size_t>(cy) * res.cellsW + cx))
 								continue;
 							double inFineE = 0.0, outFineE = 0.0;
+							double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 							size_t cnt = 0;
 							for (int y = y0; y < y1; ++y)
 							{
@@ -2380,12 +2381,17 @@ namespace TdV2
 									const double outf = outFullBands.H.at(x, y);
 									inFineE += inf * inf;
 									outFineE += outf * outf;
+									inOutFineE += inf * outf;
 									++cnt;
 								}
 							}
 							if (cnt == 0) continue;
 							const double invC = 1.0 / static_cast<double>(cnt);
-							const auto gDec = TdGuardPort::Evaluate(inFineE * invC, outFineE * invC, standIns);
+							// P-TD C6: unsplit quadrature law (target = Vi, measured = Vo).
+							const auto gDec = TdGuardPort::EvaluateQuadrature(
+								inFineE * invC, outFineE * invC, inOutFineE * invC, inFineE * invC, outFineE * invC, standIns);
+							if (gDec.unreachable)
+								++res.guardUnreachableCells;
 							if (gDec.violated && gDec.addBackFraction > 0.0)
 							{
 								++res.guardViolationCells;
@@ -2504,6 +2510,15 @@ namespace TdV2
 			codedCleanCb = codedRecCb;
 			codedCleanCr = codedRecCr;
 		}
+		// P-TD C8/C8b (owner 12-05 O2): without an upstream chroma split the fine band stays untouched (per-frame L+M-only) and the
+		// 4:4:4 anchor canvas is not written with grain-bearing chroma.
+		const bool lmOnlyThisFrame = cfg_.realTimeLmOnly || !splitActive;
+		if (!splitActive)
+		{
+			res.noSplitFineBandUntouched = true;
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaEngine no chroma split: fine band untouched");
+		}
 
 		// Helper to pick grain-free anchor luma for anchor ingestion (ONLY called when splitActive == true).
 		auto resolveAnchorCleanY = [&]() -> const TdV2Plane*
@@ -2532,8 +2547,9 @@ namespace TdV2
 				return;
 			if (!splitActive)
 			{
+				++res.noSplitCarrySkips; // P-TD C8: anchor canvas not written without a grain-free split
 				if (standIns != nullptr)
-					standIns->Engage(StandInKind::P10gGrainSeparator, "chroma anchor ingest skipped: no grain-free clean split");
+					standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "chroma anchor ingest skipped: no grain-free clean split");
 				return;
 			}
 			const double cflNoiseRidge = a2Stats.valid ? a2Stats.totalVar : 0.0;
@@ -2742,7 +2758,7 @@ namespace TdV2
 				const BandWhiteNoiseGains hGains = ComputeBandWhiteNoiseGains();
 				const double dScaleH = DepthScale(cfg_.sourceBits);
 				const double bQuantH = (dScaleH * dScaleH) / 12.0;
-				const double midFloorH = 2.0 * hGains.mid * bQuantH;
+				const double midFloorH = kAnchorHeldOutMidFloorFactor * hGains.mid * bQuantH;
 				const double effKH = ClampPixelBoundKappa(cfg_.pixelBoundKappa);
 				for (int cy = 0; cy < res.cellsH; ++cy)
 				{
@@ -2791,7 +2807,7 @@ namespace TdV2
 							{
 								const double ncc = cov / std::sqrt(vC * vA);
 								const double nEffM = EffectiveSamplesForBand(1, static_cast<double>(cnt));
-								const double nccMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffM));
+								const double nccMin = (std::min)(kAnchorHeldOutNccCap, std::sqrt(kHuberKneeSq) / std::sqrt(nEffM));
 								if (!std::isfinite(ncc) || ncc < nccMin)
 									ok = false;
 							}
@@ -2804,6 +2820,7 @@ namespace TdV2
 							wr.motionGate.gateL[ci] = 0.0;
 							wr.motionGate.gateMH[ci] = 0.0;
 							wr.motionGate.gateH[ci] = 0.0;
+							++res.anchorHeldOutVetoCells; // P-TD2 D1: Cb-only veto count (GPU mirror: anchorHeldOutVetoCells)
 						}
 					}
 				}
@@ -2876,10 +2893,10 @@ namespace TdV2
 		}
 
 		res.activeRefCount = refs.size();
-		if (cfg_.realTimeLmOnly)
+		if (lmOnlyThisFrame)
 		{
 			res.realTimeLmOnlyActive = true;
-			if (standIns != nullptr)
+			if (cfg_.realTimeLmOnly && standIns != nullptr)
 				standIns->Engage(StandInKind::RealTimeLmOnlyActive, "chroma RealTime L+M-only tier active (H-band untouched)");
 		}
 		if (in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
@@ -3067,6 +3084,7 @@ namespace TdV2
 		};
 
 		std::vector<uint8_t> guardViolatedCell(numCells, 0u);
+		std::vector<uint8_t> guardUnreachableCell(numCells, 0u); // P-TD C6: unique cells (Cb || Cr) the add-back cannot reach
 		auto fuseCodedPlane = [&](
 			bool isCb,
 			const TdV2Plane& codedRec,
@@ -3423,7 +3441,7 @@ namespace TdV2
 						for (int bOrd = 0; bOrd < 3; ++bOrd)
 						{
 							const int b = kBandOrderCh2a[bOrd];
-							if (cfg_.realTimeLmOnly && b == 2)
+							if (lmOnlyThisFrame && b == 2)
 								continue;
 							// CHR-HIGH-1: Band-dependent spatial pooling matching GPU chroma & luma (5x5 L, 3x3 M, 3x3/1x1 H)!
 							const int bandPoolR = cfg_.PoolRadiusForBand(b);
@@ -3790,7 +3808,7 @@ namespace TdV2
 
 					for (int b = 0; b < 3; ++b)
 					{
-						if (cfg_.realTimeLmOnly && b == 2)
+						if (lmOnlyThisFrame && b == 2)
 							continue;
 						const ChromaCellBandMom& cm = cellMom[b][cIdx];
 						if (cm.sampleCount == 0 || cm.activeK == 0)
@@ -3823,9 +3841,9 @@ namespace TdV2
 							}
 							else if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.enableA2eEmpiricalPrior &&
 							         !in.transformIdentified8x8 && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
-							         ((cfg_.realTimeLmOnly && b == 1) || (b == 2 && partner >= 0)))
+							         ((lmOnlyThisFrame && b == 1) || (b == 2 && partner >= 0)))
 							{
-								if (cfg_.realTimeLmOnly && b == 1)
+								if (lmOnlyThisFrame && b == 1)
 								{
 									const double deltaE = EstimateEnergyDeficitC(cellRefMidE[k][cIdx], cellCurMidE[cIdx], effGrainVar2b, bandTransfer[1], psdScale);
 									if (deltaE > rawA2)
@@ -3939,7 +3957,7 @@ namespace TdV2
 					// Skipped when realTimeLmOnly == true because W_H == 0 preserves 100% of fine-band grain algebraically.
 					const bool minorSplitLeak = splitActive && (cellOwnGrainVar > cellGrainVar);
 					const bool rawUnsplitGrain = !splitActive;
-					if (!cfg_.realTimeLmOnly && !reuseLumaW && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
+					if (!lmOnlyThisFrame && !reuseLumaW && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
 					    cellGrainVar > kEngineNumFloor && (minorSplitLeak || rawUnsplitGrain))
 					{
 						double alphaLeak = 1.0;
@@ -4152,7 +4170,7 @@ namespace TdV2
 					double sumBandVar = 0.0;
 					for (int b = 0; b < 3; ++b)
 					{
-						if (cfg_.realTimeLmOnly && b == 2)
+						if (lmOnlyThisFrame && b == 2)
 							continue;
 						const double curV = bandPlaneOf(curBands, b).at(x, y);
 						double ownBandSum = 0.0;
@@ -4296,7 +4314,7 @@ namespace TdV2
 			// Pass 4: When realTimeLmOnly == true, H-band is untouched so Layer 4 is skipped.
 			// H2: Use `splitActive` consistently; when !splitActive, ALWAYS evaluate TdGuardPort on every cell
 			// using target = inFineE (NEVER skip past the guard when ownGrain == 0 && retainedGrainVar == 0!).
-			if (!cfg_.realTimeLmOnly)
+			if (!lmOnlyThisFrame)
 			{
 			TdV2Plane candOut = codedRec;
 			for (int y = codedActive.y0; y < codedActive.y1; ++y)
@@ -4312,6 +4330,7 @@ namespace TdV2
 			const int guardPadX = (cSubX > 1) ? (static_cast<int>(std::ceil(std::fabs(static_cast<double>(in.siting.shiftX)) / static_cast<double>(cSubX))) + 1) : 0;
 			const int guardPadY = (cSubY > 1) ? (static_cast<int>(std::ceil(std::fabs(static_cast<double>(in.siting.shiftY)) / static_cast<double>(cSubY))) + 1) : 0;
 			std::vector<double> cellAddBackFrac(numCells, 0.0);
+			std::vector<uint8_t> guardNonFiniteSource(numCells, 0u); // P-TD C7: cells whose f came from non-finite statistics
 			bool anyGuardViolated = false;
 			for (int cy = 0; cy < res.cellsH; ++cy)
 			{
@@ -4329,6 +4348,7 @@ namespace TdV2
 					    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 						continue;
 					double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
+					double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
 					double inCovOwn = 0.0, outCovOwn = 0.0;
 					size_t cnt = 0;
 					for (int y = y0; y < y1; ++y)
@@ -4354,6 +4374,7 @@ namespace TdV2
 							}
 							inFineE += inf * inf;
 							outFineE += outf * outf;
+							inOutFineE += inf * outf;
 							++cnt;
 						}
 					}
@@ -4378,7 +4399,14 @@ namespace TdV2
 							effOutFineE = covImpliedOutE;
 					}
 
-					const auto gDec = TdGuardPort::Evaluate(targetFineE, effOutFineE, standIns);
+					// P-TD C6: quadrature add-back law on the operand moments (Vi, Vo, C) with the guard target and measured energy.
+					const auto gDec = TdGuardPort::EvaluateQuadrature(
+						inFineE * invC, outFineE * invC, inOutFineE * invC, targetFineE, effOutFineE, standIns);
+					if (gDec.unreachable && guardUnreachableCell[cIdx] == 0u)
+					{
+						guardUnreachableCell[cIdx] = 1u;
+						++res.guardUnreachableCells;
+					}
 					if (gDec.violated && gDec.addBackFraction > 0.0)
 					{
 						// Audit A-3: count unique violated luma-grid cells (Cb || Cr) 1:1 with GPU TdV2ChromaGpuEngine.
@@ -4388,12 +4416,14 @@ namespace TdV2
 							++res.guardViolationCells;
 						}
 						cellAddBackFrac[cIdx] = gDec.addBackFraction;
+						guardNonFiniteSource[cIdx] = gDec.nonFinite ? 1u : 0u;
 						anyGuardViolated = true;
 					}
 				}
 			}
 			if (anyGuardViolated)
 			{
+				const std::vector<double> cellAddBackDil = DilateCellFractions3x3(cellAddBackFrac, guardNonFiniteSource, res.cellsW, res.cellsH);
 				// Fable L-3 / CHR-MEDIUM-1: Bilinearly interpolate Layer-4 add-back across cell centres when enableSmoothLayer4Guard == true!
 				for (int y = codedActive.y0; y < codedActive.y1; ++y)
 				{
@@ -4408,7 +4438,7 @@ namespace TdV2
 						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard
-							? SpatialBilinearWeight(cellAddBackFrac.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
+							? SpatialBilinearWeight(cellAddBackDil.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
 							: cellAddBackFrac[cIdx];
 						if (frac > 0.0)
 						{
@@ -4418,7 +4448,7 @@ namespace TdV2
 					}
 				}
 			}
-			} // end if (!cfg_.realTimeLmOnly)
+			} // end if (!lmOnlyThisFrame)
 		};
 
 		fuseCodedPlane(true, codedRecCb, codedCleanCb, ownGrainCb, curBandsCb,

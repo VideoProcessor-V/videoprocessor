@@ -1,4 +1,6 @@
-﻿#include <pch.h>
+﻿// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include <pch.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/modules/input/source_analysis/picture/shared/PictureRect.h>

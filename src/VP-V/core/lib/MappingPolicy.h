@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // DV next step (f), planner answers 2026-10-17 sections 3 and 5: the mapping

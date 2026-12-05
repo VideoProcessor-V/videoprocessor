@@ -46,7 +46,7 @@ namespace SourceResolution
 				if (!luma.IsValid()) continue;
 				// W21-2: 12-bit tap for packed DV, 10-bit otherwise (built out-of-line in VpFrameAnalysis.cpp).
 				VpFrameAnalysis::LookAheadTap12State tapState;
-				tapState.monitor = &impl.vpv.sourceAnalysis.sourceMonitor;
+				tapState.lookAheadEra = [monitor = &impl.vpv.sourceAnalysis.sourceMonitor] { return monitor->LookAheadEra(); };
 				impl.vpv.sourceAnalysis.sourceMonitor.LookAheadFrame(ahead.sourceSequence, luma.width, luma.height,
 					VpFrameAnalysis::MakeLookAheadSampler(ahead.sourceSequence, luma, &impl, tapState), 0, 0, luma.width, luma.height);
 			}

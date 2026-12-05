@@ -3,20 +3,24 @@
 """W6 fix A1 (tests-tools H1): the chain gate classifies every SKIP marker a test can emit, and the two identity tests'
 missing-baseline markers fail the gate.
 
-A skipped native test passes, so run_chain_gate.ps1 decides from the markers: $gpuEvidence fails the gate, $notRunKinds is
-listed as not run. At W23 (e52e607db) the identity tests moved to Kind::Corpus (SKIP-NO-CORPUS, "not run"), so a missing
-Bill baseline let the gate print PASSED. Static checks only (no vstest, no GPU):
+A skipped native test passes, so run_chain_gate.ps1 decides from the markers: GPU-evidence markers fail the gate, the other
+listed markers are printed as not run, anything else fails as unclassified. At W23 (e52e607db) the identity tests moved to
+Kind::Corpus (SKIP-NO-CORPUS, "not run"), so a missing Bill baseline let the gate print PASSED. No vstest, no GPU; the
+classification is read from the gate's own output on a synthetic TRX (run_chain_gate.ps1 -EvaluateTrx), not from the text of
+its lists, so it holds wherever the gate keeps them (SW-TOOLS: tools/skip_markers.json):
   - every marker HardwarePrerequisites::KindMarker returns, and every literal "SKIP-<KIND> " / "SKIP-<KIND>:" marker in the
-    test sources, matches a pattern of $gpuEvidence or $notRunKinds;
-  - SKIP-NO-BASELINE and SKIP-INCOMPATIBLE-BASELINE are in $gpuEvidence;
+    test sources, is classified exactly once (GPU evidence missing, or evidence not run);
+  - SKIP-NO-BASELINE and SKIP-INCOMPATIBLE-BASELINE are GPU evidence (fail the gate);
   - the kinds OriginalPathwayByteIdenticalToBill and ByteIdenticalToTheR6BaselineWithThePlaceholdersOff use for their
-    reference DLL have markers in $gpuEvidence;
+    reference DLL log GPU-evidence markers;
   - the gate passes -BillRendererDll (default Bill's 246353416 build) as VP_TEST_BILL_RENDERER_DLL, saves and restores
     it, and prints each reference DLL's sha256.
 """
 import fnmatch
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,18 +46,12 @@ def read(path):
         return f.read()
 
 
-def gate_list(text, name):
-    """The quoted patterns of `$name = @( ... )` in the gate."""
-    m = re.search(r"^\$" + re.escape(name) + r"\s*=\s*@\((.*?)\)\s*$", text, re.S | re.M)
-    if not m:
-        raise AssertionError("$%s not found in run_chain_gate.ps1" % name)
-    return re.findall(r'"([^"]+)"', m.group(1))
-
-
-def matches(marker, patterns):
-    """PowerShell -like (case-insensitive, * and ?) against the gate's normalised form '<marker> <name>'."""
-    probe = (marker + " SomeTest").upper()
-    return [p for p in patterns if fnmatch.fnmatchcase(probe, p.upper())]
+# The gate's three classification lines (run_chain_gate.ps1), each followed by the normalised marker "<SKIP-KIND> <name>".
+CLASS_LINES = (
+    ("gpu", "GPU evidence missing (skipped, fails the gate): "),
+    ("not_run", "evidence not run (input absent / display or opt-in limited): "),
+    ("unclassified", "unclassified skip marker (fails the gate): "),
+)
 
 
 _CPP_TOKEN = re.compile(
@@ -115,7 +113,7 @@ def kind_markers(prereq):
     return dict(re.findall(r'case Kind::(\w+):\s*return "([^"]+)"', body))
 
 
-def test_sources():
+def native_test_sources():
     for base, _dirs, files in os.walk(os.path.join(ROOT, "src")):
         if os.sep + "x64" + os.sep in base + os.sep:
             continue
@@ -129,13 +127,13 @@ def test_sources():
 
 def literal_markers():
     found = {}
-    for path in test_sources():
+    for path in native_test_sources():
         for m in re.finditer(r'"(SKIP-[A-Z0-9-]*[A-Z0-9])[ :]', read(path)):
             found.setdefault(m.group(1), os.path.relpath(path, ROOT))
     return found
 
 
-def test_method_body(harness, name):
+def method_body(harness, name):
     body = function_body(harness, "TEST_METHOD(%s)" % name)
     if not body:
         raise AssertionError("TEST_METHOD(%s) not found" % name)
@@ -150,27 +148,30 @@ def gate_marker_regex(gate_text):
 
 
 class GateMarkerClassification(unittest.TestCase):
+    PINNED = ("SKIP-NO-GPU", "SKIP-NO-CORPUS", "SKIP-NO-BASELINE", "SKIP-INCOMPATIBLE-BASELINE", "SKIP-READBACK",
+              "SKIP-NO-BEFORE", "SKIP-FORK-ONLY-PL0004")
+
     @classmethod
     def setUpClass(cls):
         cls.gate = read(GATE)
-        cls.gpu = gate_list(cls.gate, "gpuEvidence")
-        cls.not_run = gate_list(cls.gate, "notRunKinds")
         cls.prereq = read(PREREQ)
         cls.kinds = kind_markers(cls.prereq)
+        cls.emitted = {m: "HardwarePrerequisites::KindMarker(Kind::%s)" % k for k, m in cls.kinds.items()}
+        for marker, where in literal_markers().items():
+            cls.emitted.setdefault(marker, where)
+        cls.classes = gate_classes(set(cls.emitted) | set(cls.PINNED))
 
     def test_the_lists_and_kinds_parse(self):
-        self.assertIn("SKIP-NO-GPU *", self.gpu)
-        self.assertIn("SKIP-NO-CORPUS *", self.not_run)
+        self.assertEqual(self.classes["SKIP-NO-GPU"], ["gpu"])
+        self.assertEqual(self.classes["SKIP-NO-CORPUS"], ["not_run"])
         self.assertEqual(self.kinds.get("Gpu"), "SKIP-NO-GPU")
         self.assertEqual(self.kinds.get("Corpus"), "SKIP-NO-CORPUS")
 
     def test_every_marker_a_test_can_emit_is_classified(self):
-        emitted = {m: "HardwarePrerequisites::KindMarker(Kind::%s)" % k for k, m in self.kinds.items()}
-        for marker, where in literal_markers().items():
-            emitted.setdefault(marker, where)
-        self.assertGreater(len(emitted), 8)
-        unclassified = sorted("%s (%s)" % (m, w) for m, w in emitted.items() if not matches(m, self.gpu + self.not_run))
-        self.assertEqual(unclassified, [], "markers in neither $gpuEvidence nor $notRunKinds")
+        self.assertGreater(len(self.emitted), 8)
+        unclassified = sorted("%s (%s): %s" % (m, w, self.classes[m]) for m, w in self.emitted.items()
+                              if self.classes[m] not in (["gpu"], ["not_run"]))
+        self.assertEqual(unclassified, [], "markers the gate neither fails as GPU evidence nor lists as not run")
 
     def test_gate_marker_regex_matches_every_emitted_marker_including_digits(self):
         pat = gate_marker_regex(self.gate)
@@ -178,7 +179,7 @@ class GateMarkerClassification(unittest.TestCase):
         m = re.search(pat, "SKIP-FORK-ONLY-PL0004 SomeTest: beta host only")
         self.assertIsNotNone(m, "gate marker regex must match SKIP-FORK-ONLY-PL0004")
         self.assertEqual(m.group(0), "SKIP-FORK-ONLY-PL0004 SomeTest")
-        self.assertTrue(matches("SKIP-FORK-ONLY-PL0004", self.not_run))
+        self.assertEqual(self.classes["SKIP-FORK-ONLY-PL0004"], ["not_run"])
         emitted = set(self.kinds.values()) | set(literal_markers())
         for marker in sorted(emitted):
             with self.subTest(marker=marker):
@@ -189,13 +190,12 @@ class GateMarkerClassification(unittest.TestCase):
     def test_no_marker_is_in_both_lists(self):
         for marker in set(self.kinds.values()) | set(literal_markers()):
             with self.subTest(marker=marker):
-                self.assertFalse(matches(marker, self.gpu) and matches(marker, self.not_run))
+                self.assertLessEqual(len(self.classes[marker]), 1, self.classes[marker])
 
     def test_baseline_and_gpu_evidence_markers_fail_the_gate(self):
         for marker in ("SKIP-NO-BASELINE", "SKIP-INCOMPATIBLE-BASELINE", "SKIP-READBACK", "SKIP-NO-BEFORE"):
             with self.subTest(marker=marker):
-                self.assertIn(marker + " *", self.gpu)
-                self.assertEqual(matches(marker, self.not_run), [])
+                self.assertEqual(self.classes[marker], ["gpu"])
 
     def test_gate_fails_on_no_gpu_and_requires_hardware_before_vstest(self):
         text = self.gate
@@ -219,14 +219,14 @@ class GateMarkerClassification(unittest.TestCase):
                          "BaselineRendererOrSkip must forward kind from BaselineRendererProblem to RequireOrSkip")
         for name in IDENTITY_TESTS:
             with self.subTest(test=name):
-                body_code = strip_comments_and_strings(test_method_body(harness, name))
+                body_code = strip_comments_and_strings(method_body(harness, name))
                 kinds = set(re.findall(r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::(\w+)", body_code))
                 if "BaselineRendererOrSkip(" in body_code:
                     kinds |= helper_kinds
                 self.assertTrue(kinds, "no reference-DLL prerequisite found in %s" % name)
                 for kind in sorted(kinds):
                     marker = self.kinds.get(kind, "?")
-                    self.assertTrue(matches(marker, self.gpu),
+                    self.assertEqual(self.classes.get(marker), ["gpu"],
                                     "%s: Kind::%s logs %s, which the gate does not fail on" % (name, kind, marker))
 
     def test_the_gate_passes_the_bill_renderer_and_prints_the_hashes(self):
@@ -288,6 +288,40 @@ def evaluate_gate(stdout_text, switches=(), soak_env=None):
         os.remove(trx_path)
 
 
+def evaluate_results(stdout_texts, gate=GATE, switches=()):
+    """run_chain_gate.ps1 -EvaluateTrx on a TRX with one Passed result (Probe<i>) per StdOut text; (rc, output)."""
+    results = "".join(
+        '    <UnitTestResult testName="Probe%d" outcome="Passed">\n'
+        "      <Output><StdOut>%s</StdOut></Output>\n"
+        "    </UnitTestResult>\n" % (i, escape(text)) for i, text in enumerate(stdout_texts))
+    xml = ('<?xml version="1.0" encoding="utf-8"?>\n'
+           '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+           "  <Results>\n" + results + "  </Results>\n</TestRun>\n")
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".sw-tools-markers.trx", delete=False, encoding="utf-8") as fh:
+        fh.write(xml)
+        trx_path = fh.name
+    try:
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", gate, "-EvaluateTrx", trx_path]
+        cmd += list(switches)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_child_env())
+        return p.returncode, p.stdout + p.stderr
+    finally:
+        os.remove(trx_path)
+
+
+def classes_in(out, probe):
+    """The CLASS_LINES labels whose line names exactly `probe` ("<SKIP-KIND> <name>") in the gate output."""
+    lines = {line.strip() for line in out.splitlines()}
+    return [label for label, prefix in CLASS_LINES if prefix + probe in lines]
+
+
+def gate_classes(markers, gate=GATE):
+    """{marker: [labels]} as the gate prints them for a passed test logging "<marker> Probe<i>: ..." (one gate run)."""
+    ordered = sorted(set(markers))
+    _rc, out = evaluate_results(["%s Probe%d: classification probe" % (m, i) for i, m in enumerate(ordered)], gate)
+    return {m: classes_in(out, "%s Probe%d" % (m, i)) for i, m in enumerate(ordered)}
+
+
 class SoakOptInMarkerFailsOnlyWhenTheSoakWasRequested(unittest.TestCase):
     """S5: SKIP-SOAK-OPT-IN was always "not run", and the Bench job's dedicated pattern (SKIP-OPT-IN *) does not match it,
     so a requested multi-hour soak that never ran still printed PASSED. Requested (-Soak, VP_SOAK_ENDURANCE=1 or
@@ -299,9 +333,7 @@ class SoakOptInMarkerFailsOnlyWhenTheSoakWasRequested(unittest.TestCase):
     FAIL_LINE = "dedicated job evidence missing (skipped, fails the gate): " + TEST
 
     def test_the_marker_is_classified_not_run_and_not_gpu_evidence(self):
-        gate = read(GATE)
-        self.assertTrue(matches("SKIP-SOAK-OPT-IN", gate_list(gate, "notRunKinds")))
-        self.assertEqual(matches("SKIP-SOAK-OPT-IN", gate_list(gate, "gpuEvidence")), [])
+        self.assertEqual(gate_classes(["SKIP-SOAK-OPT-IN"])["SKIP-SOAK-OPT-IN"], ["not_run"])
         # The Bench job's own pattern does not cover it, which is why the gate needs the requested-soak clause.
         self.assertFalse(fnmatch.fnmatchcase("SKIP-SOAK-OPT-IN SOMETEST", "SKIP-OPT-IN *"))
 
@@ -354,6 +386,130 @@ class SoakOptInMarkerFailsOnlyWhenTheSoakWasRequested(unittest.TestCase):
         lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
         self.assertIn("Category=Bench", lines[0].split("|"))
         self.assertIn("env Bench: VP_TEST_BENCH=1;VP_TEST_REQUIRE_BENCH=1", lines)
+
+
+class NamedSkipMarkersFromTheSharedList(unittest.TestCase):
+    """SW-TOOLS T-14 / S07 P9 + P10. Base (e25669215) extracts free "SKIPPED <text>" lines and lists them as "evidence not
+    run" through the "SKIPPED*" pattern, so any test could pass the gate by printing the word. And the gate's two marker
+    lists and check_bespoke_skips.py's KNOWN_SKIP_MARKERS were separate copies that disagreed (the checker lacked
+    SKIP-FORK-ONLY-PL0004 and SKIP-SOAK-OPT-IN). Contract: tools/skip_markers.json = {"markers": [{"name": "SKIP-<KIND>",
+    "meaning": "..."}]} is the one list. The gate classifies only the named markers listed there; any other SKIP text,
+    free "SKIPPED" included, fails the gate."""
+
+    MARKER_FILE = os.path.join(_dir, "skip_markers.json")
+    # Every marker either list held at e25669215: the gate's $gpuEvidence and $notRunKinds kinds (21, the "SKIPPED*" text
+    # patterns excluded) and check_bespoke_skips.KNOWN_SKIP_MARKERS (19, all among the gate's). The shared list keeps them all.
+    BASE_MARKERS = (
+        "SKIP-NO-GPU", "SKIP-NO-HARDWARE", "SKIP-NO-BASELINE", "SKIP-INCOMPATIBLE-BASELINE", "SKIP-NO-PQ-OUTPUT",
+        "SKIP-NO-ORIGINAL", "SKIP-NO-ENGINE", "SKIP-NO-CLIP", "SKIP-READBACK", "SKIP-NO-BEFORE",
+        "SKIP-NO-CORPUS", "SKIP-NO-FOOTAGE", "SKIP-NO-LOOPBACK", "SKIP-NO-RECORDINGS", "SKIP-NO-METER", "SKIP-NO-PROJECTOR",
+        "SKIP-OPT-IN", "SKIP-SOAK-OPT-IN", "SKIP-NO-DISPLAY-TIMING", "SKIP-FORK-ONLY-PL0004", "SKIP-PARKED-NETS",
+    )
+    NOT_RUN_LINE = dict(CLASS_LINES)["not_run"]
+    UNCLASSIFIED_LINE = dict(CLASS_LINES)["unclassified"]
+
+    @classmethod
+    def listed_names(cls, path=None):
+        with open(path or cls.MARKER_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return [entry["name"] for entry in data["markers"]]
+
+    @staticmethod
+    def run_gate(stdout_lines, gate=GATE):
+        return evaluate_results(stdout_lines, gate)
+
+    @staticmethod
+    def classes_of(out, probe):
+        return classes_in(out, probe)
+
+    def test_the_marker_file_has_the_contract_shape_and_every_base_marker(self):
+        with open(self.MARKER_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(list(data), ["markers"])
+        names = []
+        for entry in data["markers"]:
+            self.assertEqual(sorted(entry), ["meaning", "name"], entry)
+            self.assertRegex(entry["name"], r"^SKIP-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+            self.assertTrue(entry["meaning"].strip(), entry)
+            names.append(entry["name"])
+        self.assertEqual(len(names), len(set(names)), "duplicate marker names")
+        self.assertEqual(sorted(set(self.BASE_MARKERS) - set(names)), [], "markers dropped from the shared list")
+
+    def test_free_text_skipped_fails_the_gate(self):
+        for text in ("SKIPPED foo", "SKIPPED: corpus missing", "Beta camera accuracy: SKIPPED pan_24p_1440"):
+            with self.subTest(text=text):
+                rc, out = self.run_gate([text])
+                self.assertEqual(rc, 1, out)
+                self.assertIn("Chain gate: FAILED", out)
+                self.assertNotIn("Chain gate: PASSED", out)
+                self.assertNotIn(self.NOT_RUN_LINE + "SKIPPED", out)
+
+    def test_negative_control_the_same_run_without_the_skip_text_passes(self):
+        rc, out = self.run_gate(["foo: 3 cases run"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Chain gate: PASSED", out)
+
+    def test_every_listed_marker_is_classified(self):
+        names = self.listed_names()
+        rc, out = self.run_gate(["%s Probe%d: reason" % (name, i) for i, name in enumerate(names)])
+        for i, name in enumerate(names):
+            with self.subTest(marker=name):
+                self.assertEqual(len(self.classes_of(out, "%s Probe%d" % (name, i))), 1, out)
+                self.assertNotIn(self.UNCLASSIFIED_LINE + "%s Probe%d" % (name, i), out)
+
+    def test_a_named_not_run_marker_is_classified_and_passes(self):
+        rc, out = self.run_gate(["SKIP-NO-CORPUS Probe0: no corpus on this rig"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(self.NOT_RUN_LINE + "SKIP-NO-CORPUS Probe0", out)
+        self.assertIn("Chain gate: PASSED", out)
+
+    def test_an_unlisted_marker_fails_the_gate(self):
+        self.assertNotIn("SKIP-NOT-IN-THE-LIST", self.listed_names())
+        rc, out = self.run_gate(["SKIP-NOT-IN-THE-LIST Probe0: invented"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn(self.UNCLASSIFIED_LINE + "SKIP-NOT-IN-THE-LIST Probe0", out)
+        self.assertIn("Chain gate: FAILED", out)
+
+    def test_the_gate_takes_its_list_from_the_marker_file(self):
+        # A copy of the gate next to an edited copy of the list: a marker added only to the file is classified, a
+        # not-run marker removed only from the file becomes unclassified. A second hard-coded list would ignore both.
+        names = self.listed_names()
+        self.assertIn("SKIP-NO-CORPUS", names)
+        with tempfile.TemporaryDirectory(prefix="sw-tools-gate-") as root:
+            tools = os.path.join(root, "tools")
+            os.makedirs(tools)
+            shutil.copy2(GATE, tools)
+            with open(self.MARKER_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            data["markers"] = [e for e in data["markers"] if e["name"] != "SKIP-NO-CORPUS"]
+            data["markers"].append({"name": "SKIP-ZZ-PROBE-ONLY", "meaning": "test-only marker (SW-TOOLS shared-list probe)"})
+            with open(os.path.join(tools, "skip_markers.json"), "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, indent=2)
+            gate = os.path.join(tools, os.path.basename(GATE))
+            rc, out = self.run_gate(["SKIP-ZZ-PROBE-ONLY Probe0: listed only in the copy"], gate)
+            self.assertIn(self.classes_of(out, "SKIP-ZZ-PROBE-ONLY Probe0"), (["gpu"], ["not_run"]), out)
+            rc, out = self.run_gate(["SKIP-NO-CORPUS Probe0: removed from the copy"], gate)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(self.UNCLASSIFIED_LINE + "SKIP-NO-CORPUS Probe0", out)
+
+
+class FilterGraphCommentNamesTheMarkersItLogs(unittest.TestCase):
+    """SW-TOOLS S07 S14: VPRendererFilterGraphTests.cpp's gate comment said a missing clip logs "SKIP-NO-CLIP <name>", but its
+    GateOrSkip uses Kind::Footage (SKIP-NO-FOOTAGE). A stale marker in a comment also feeds literal_markers(), keeping a
+    marker no test emits on the classified lists. Every SKIP-<KIND> its comments name must be one its code logs."""
+
+    SOURCE = os.path.join(ROOT, "src", "VP-V", "tests", "suite", "VPRendererFilterGraphTests.cpp")
+
+    def test_comment_markers_match_the_kinds_the_code_requires(self):
+        text = read(self.SOURCE)
+        code = strip_comments_and_strings(text)
+        kinds = set(re.findall(r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::(\w+)", code))
+        self.assertEqual(kinds, {"Gpu", "Footage"})
+        logged = {kind_markers(read(PREREQ))[k] for k in kinds}
+        comments = "\n".join(m.group(0) for m in re.finditer(r"//[^\n]*", text))
+        named = set(re.findall(r"SKIP-[A-Z0-9]+(?:-[A-Z0-9]+)*", comments))
+        self.assertTrue(named, "the gate comment names no marker")
+        self.assertEqual(sorted(named - logged), [], "markers named in comments that the code never logs")
 
 
 if __name__ == "__main__":

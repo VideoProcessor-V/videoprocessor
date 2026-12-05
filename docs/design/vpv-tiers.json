@@ -102,7 +102,6 @@
     "cnn_residual_stabilise": "on",
     "sharp_residual_stabilise": "on",
     "fbo_float32": "auto",
-    "ambient_adapt": "off",
     "appearance": "off",
     "appearance_room": "cinema",
     "appearance_honour_l11": "on",
@@ -362,6 +361,7 @@
       "summary": "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.",
       "slots": [
         "repair.encoding",
+        "repair.temporal_detail",
         "repair.deband",
         "repair.texture_restore"
       ],
@@ -452,7 +452,7 @@
         },
         {
           "key": "temporal_detail",
-          "label": "Temporal detail (library ready, not wired to live renderer yet)",
+          "label": "Temporal detail (read path wired (shadow); picture pass not connected yet)",
           "values": [
             "off",
             "shadow",
@@ -1002,15 +1002,6 @@
             "off"
           ],
           "slot": "colour.tone_gamut"
-        },
-        {
-          "key": "ambient_adapt",
-          "label": "Room-light adaptation (experimental)",
-          "values": [
-            "on",
-            "off"
-          ],
-          "slot": "colour.appearance"
         },
         {
           "key": "appearance",

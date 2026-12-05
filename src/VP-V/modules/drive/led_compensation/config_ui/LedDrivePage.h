@@ -26,6 +26,7 @@ namespace Vpv
 	class LedDrivePage final : public ConfigPageHost::IConfigPageProvider
 	{
 	public:
+		const char* ProviderName() const override { return "VP-V LED drive page"; }
 		LedDrivePage();
 		~LedDrivePage() override;
 

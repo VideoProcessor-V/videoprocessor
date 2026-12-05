@@ -11,9 +11,10 @@
 //
 // Gate (as RendererCaptureHarnessTests):
 //   VP_TEST_GPU=hardware          run (otherwise "SKIP-NO-GPU <name>" and pass)
-//   VP_TEST_REQUIRE_GPU=1         a skip fails instead
+//   VP_TEST_REQUIRE_GPU=1         that skip fails instead
 //   VP_TEST_FILTER_CLIP=<path>    the clip to play (required when running;
-//                                 "SKIP-NO-CLIP <name>" without it)
+//                                 "SKIP-NO-FOOTAGE <name>" without it, which
+//                                 fails under VP_TEST_REQUIRE_FOOTAGE=1)
 //   VP_TEST_FILTER_SECONDS=<n>    play time per phase (default 5)
 // The renderer's log goes to %LOCALAPPDATA%\VideoProcessor\logs\vprfilter.log
 // (or VP_RENDERER_FILTER_LOG).

@@ -213,7 +213,10 @@ namespace Vpv
 				return false;
 			}
 			const int plane = variant.plane == 0 ? 0 : int(variant.plane) - 1;
-			const std::shared_ptr<const SourcePlaneSet> set = SourcePlanes::Find(host, seq);
+			// This render frame's offer, else the plane set kept for the post-present slot of the frame just rendered (CFA-3A).
+			std::shared_ptr<const SourcePlaneSet> set = SourcePlanes::Find(host, seq);
+			if (!set)
+				set = SourcePlanes::FindSlotKept(host, seq, SourcePlanes::CurrentGeneration(host));
 			if (set)
 			{
 				if (plane == 0 && set->rgb)
@@ -244,6 +247,8 @@ namespace Vpv
 			}
 			if (plane >= 1)
 			{
+				// The P3 matcher (P2 / P2m estimation) reads luma only; chroma is read by the synthesis warp, which runs at render on its
+				// own textures. No chroma reader of a queued frame, so no chroma ahead is built (CFA-3A).
 				out.declineReason = "p13: chroma ahead not built";
 				return false;
 			}
@@ -373,7 +378,9 @@ namespace Vpv
 				RawSlotReleaseGuard releaseRaw{ rawSlot, slotHandle };
 				if (!gpuCtx->Allocate(shape, ownedTex, allocWhy))
 				{
-					out.declineReason = allocWhy.empty() ? "p13: VRAM budget exceeded" : ("p13: " + allocWhy);
+					// CFA-3A: a refusal against the fill's grant (the memo's ledger grant) is named as such; a device refusal keeps its reason.
+					out.declineReason = gpuCtx->OverGrant() ? "p13: no VRAM grant for queued unpack"
+						: allocWhy.empty() ? "p13: VRAM budget exceeded" : ("p13: " + allocWhy);
 					return false;
 				}
 				unpacked = SourceUnpack::UnpackToTarget(

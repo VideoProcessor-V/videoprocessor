@@ -79,7 +79,7 @@ for ($i = 0; $i -lt $Shards; ++$i) {
 # Off screen Qt has no fonts, so text measures as placeholder boxes; the layout tests (the VP-V page must not
 # scroll sideways at the default window size, Bill's responsive workspaces, ...) skip their check then. They run
 # once more here with the Windows fonts, so they measure what the owner sees (organisation pass 2, 2026-10-24).
-# FX-CFG14: the list of font-gated tests has ONE source, the test exe (fontGatedTests in ConfigEditorWindowTests.cpp,
+# FX-CFG14: the list of font-gated tests has ONE source, the test exe (kFontGatedTests in VpvConfigTestsMain.cpp:66,
 # printed by --list-font-tests). -Match keeps the exe's rule: a test runs when its name contains a word.
 $fontTests = @()
 if (-not $OnScreen) {

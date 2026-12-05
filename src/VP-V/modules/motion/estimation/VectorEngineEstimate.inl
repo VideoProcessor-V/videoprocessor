@@ -73,6 +73,7 @@ bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
 		if (!unpacked && early)
 			unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
 				l.width, l.height, self.dejudderRgbScratch, dst[0], true);
+		self.NoteDejudderPairUnpack(!unpacked, unpacked ? std::string() : self.rgbUnpack->Error());
 		if (unpacked)
 			return true;
 		DebugLog::Log("Native RGB ingest: a de-judder frame's GPU unpack failed (%s); that frame skipped",
@@ -640,6 +641,41 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	return true;
 }
 
+// CFA-3B (P3 once per queued pair in the post-present slot; VectorEngineLaneAhead.h): binds the renderer's matcher and its one ahead ring to the
+// engine once, then notes the key and the pathway every frame (the engine decides, registers or withdraws the job, holds the lane raise).
+// The slot's estimate is the same RunDejudderEstimate on the pair's P13 LUMA views (the P3 matcher reads luma only). With the source warp the
+// matcher's own planes are read again later (chroma, the occlusion fill): that needs the render-side upload, so the slot declines there
+// (the estimate fails, counted on the P3 ahead status line, and the render estimates as without the slot).
+void VpvHostAccess::ImplState::NoteLaneAheadHost()
+{
+	// Nothing is made, bound or declared while the key is not on (auto = off until the owner accepts the S1 row) or on the Original pathway;
+	// an engine that already holds the job still hears every frame, so it can withdraw it.
+	const bool wanted = vpvSettings.motionEstimateAheadSpare == "on" && !pipelineSlots.OriginalPathway();
+	if (wanted && !vectorEngine.LaneAheadEstimateBound())
+	{
+		vectorEngine.BindLaneAheadRing(&dejudderAhead.MutableRing());
+		vectorEngine.BindLaneAheadEstimate([this](const VpMotion::LaneAhead::EntryKey& pair, int, const VpSkeleton::AcquireResult& from,
+			const VpSkeleton::AcquireResult& to)
+		{
+			const pl_tex lumaA = static_cast<pl_tex>(from.gpu.resource), lumaB = static_cast<pl_tex>(to.gpu.resource);
+			if (!dejudder || !d3d11 || !dejudderLayout.valid || !vpvSettings.dejudderWarpRendered || !lumaA || !lumaB)
+				return -1.0;
+			Dejudder::Planes a;
+			a.luma = lumaA;
+			a.fullRange = dejudderLayout.fullRange;
+			Dejudder::Planes b = a;
+			b.luma = lumaB;
+			const auto started = std::chrono::steady_clock::now();
+			const bool done = RunDejudderEstimate(a, b, pair.from, pair.to, true);
+			if (done && vectorEngine.motionProducer && vectorEngine.motionProducer->Running())
+				vectorEngine.PruneBehindRender(pair.from > 1 ? pair.from - 1 : 0);   // the render frame is the pair's A - 1 (adjacent frames)
+			return done ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() : -1.0;
+		});
+	}
+	if (wanted || vectorEngine.LaneAheadEstimateBound())
+		vectorEngine.NoteHostLaneAhead(vpvSettings.motionEstimateAheadSpare, pipelineSlots.OriginalPathway());
+}
+
 // Owner 2026-10-13 (estimate ahead): after an extra of A, with C (the
 // frame after B) already queued, the next pair (B, C) is estimated in
 // that extra's spare refresh, so B's own refresh holds only its render.
@@ -661,6 +697,10 @@ bool VpvHostAccess::ImplFn::EstimateAhead(
 	Vpv::Dejudder::FrameGpuTimingScope* timing,
 	bool forEntranceOnce)
 {
+	// CFA-3B: while the post-present slot owns the pairs the render-side ahead is held back (counted on the P3 ahead line); it runs again as
+	// the visible fallback the moment the slot stops producing. B3's entrance ahead is another use of the schedule and is left alone.
+	if (!forEntranceOnce && self.vectorEngine.LaneAheadSupersedesPrivate())
+		return false;
 	::Dejudder::AheadSchedule::Conditions c;
 	c.enabled = self.vpvSettings.dejudderEstimateAhead && !self.MotionEstimateHeld();   // fix soak-shader: no compile on demand while held
 	c.renderedWarp = forEntranceOnce || (self.vpvSettings.dejudderWarpRendered && renderedPath);

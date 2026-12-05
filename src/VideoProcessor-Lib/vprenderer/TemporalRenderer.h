@@ -891,6 +891,7 @@ public:
         const pl_rect2df peakCrop=params.peak_detect_params?params.peak_detect_params->analysis_crop:pl_rect2df{};
         const pl_tex output=target.num_planes==1?target.planes[0].texture:nullptr;
         if(!output)return false;
+        if(!cached.vpColor.Matches(historyColorOverride))cached.valid=false; // VPV-HOOK
         if(cached.valid&&cached.epoch==epoch&&cached.inputSignature==inputSignature&&
             cached.prevSignature==prevSignature&&cached.nextSignature==nextSignature&&
             cached.width==output->params.w&&cached.height==output->params.h&&
@@ -899,8 +900,7 @@ public:
             SameCrop(cached.peakCrop,peakCrop)&&cached.hooks==hookSignatures&&
             pl_color_space_equal(&cached.targetColor,&target.color)&&
             pl_color_repr_equal(&cached.targetRepr,&target.repr)&&cached.targetLut==target.lut&&
-            cached.targetIcc==target.icc&&cached.profileSignature==target.profile.signature&& // VPV-HOOK
-            cached.vpColor.Matches(historyColorOverride)) { // VPV-HOOK
+            cached.targetIcc==target.icc&&cached.profileSignature==target.profile.signature) {
             ++processingStatistics.sourceReuses;result=&cached;return true;
         }
         cached.valid=false;
@@ -1092,9 +1092,9 @@ public:
                 // send the host through its acquired-frame black-clear path.
                 processed=&history[entry.index]->processed[0];
                 const pl_tex output=target.num_planes==1?target.planes[0].texture:nullptr;
+                if(!processed->vpColor.Matches(historyColorOverride))processed->valid=false; // VPV-HOOK
                 if(output&&MatchesProcessedOutput(*processed,source,target,params,epoch,
-                    output->params.w,output->params.h,false,true)&& // VPV-HOOK
-                    processed->vpColor.Matches(historyColorOverride)) { // VPV-HOOK
+                    output->params.w,output->params.h,false,true)) {
                     ++processingStatistics.sourceReuses;
                 } else {
                     if(!ProcessSource(renderer,entry.index,entry.field,source,target,params,epoch,processed))return false;
@@ -1198,8 +1198,7 @@ public:
     }
     const pl_color_space* historyColorOverride = nullptr; // VPV-HOOK
     bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
-        pl_render_params& params,uint64_t epoch=0,const pl_color_space* historyColor=nullptr) { // VPV-HOOK
-        const auto historyColorScope = Vpv::TemporalHistoryColor::MakeScope(historyColorOverride, historyColor); // VPV-HOOK
+        pl_render_params& params,uint64_t epoch=0) {
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch);

@@ -97,6 +97,24 @@ public:
         return false;
     }
     size_t SubscriberCount() const { return m_subscribers.size(); }
+    // Removes every provider / subscriber of this name (a component that re-adds its hooks per GPU cycle drops them at
+    // its release so the lists do not grow: CB-C-3). No-op when absent; a provider already counted late stays counted.
+    void RemoveProvider(const char* name)
+    {
+        if (name == nullptr)
+            return;
+        for (size_t i = m_providers.size(); i-- > 0;)
+            if (m_providers[i].name == name)
+                m_providers.erase(m_providers.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    void Unsubscribe(const char* name)
+    {
+        if (name == nullptr)
+            return;
+        for (size_t i = m_subscribers.size(); i-- > 0;)
+            if (m_subscribers[i].name == name)
+                m_subscribers.erase(m_subscribers.begin() + static_cast<std::ptrdiff_t>(i));
+    }
 
     // The visible fallback for a wiring fault (no silent fallbacks): a provider added after the first
     // frame, plus the lane's frames that arrived unsealed (pass AnalysisLane::ExternalSealMisses()).

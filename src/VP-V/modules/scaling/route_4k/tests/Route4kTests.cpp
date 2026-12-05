@@ -222,18 +222,25 @@ namespace Route4kTestsNs
 			const PipelineSlots::Info& restore = PipelineSlots::Get(PipelineSlots::Id::RepairTextureRestore);
 			const PipelineSlots::Info& refine = PipelineSlots::Get(PipelineSlots::Id::ScalingRefine);
 			const PipelineSlots::Info& output = PipelineSlots::Get(PipelineSlots::Id::ScalingOutput);
+			const PipelineSlots::Info& chroma = PipelineSlots::Get(PipelineSlots::Id::ScalingChromaUpscale);
+			const PipelineSlots::Info& shared = PipelineSlots::Get(PipelineSlots::Id::ScalingShared);
 
 			Assert::AreEqual(std::string("scaling.route_4k"), std::string(route.name));
 			Assert::IsTrue(route.status == PipelineSlots::Status::Built, L"scaling.route_4k must be graduated to Built");
-			Assert::AreEqual(100, route.order, L"scaling.route_4k designed order must be 100");
+			// CF-D item 2 (91 tail F 11-11; 115 SCALING 13; refs/104 U0): the 4K route runs after the chroma rebuild.
+			Assert::AreEqual(125, route.order, L"scaling.route_4k designed order must be 125 (after scaling.chroma_upscale)");
 			Assert::IsTrue(route.origin == PipelineSlots::Origin::Vp, L"scaling.route_4k must be Origin::Vp");
 			Assert::IsTrue(route.hook == PipelineSlots::HookPoint::Prepass, L"scaling.route_4k runs at Prepass");
 			Assert::IsTrue(route.order > rebase.order && rebase.order == 60,
 				L"scaling.route_4k must run strictly after scaling.rebase (60)");
 			Assert::IsTrue(route.order > restore.order && restore.order == 90,
 				L"scaling.route_4k must run strictly after repair.texture_restore (90)");
-			Assert::IsTrue(route.order < refine.order && refine.order == 110,
-				L"scaling.route_4k must run strictly before scaling.refine (110)");
+			Assert::IsTrue(route.order > chroma.order && chroma.order == 120,
+				L"scaling.route_4k must run strictly after scaling.chroma_upscale (120)");
+			Assert::IsTrue(route.order < refine.order && refine.order == 127,
+				L"scaling.route_4k must run strictly before scaling.refine (127)");
+			Assert::IsTrue(shared.order == 129 && shared.hook == PipelineSlots::HookPoint::Host,
+				L"scaling.shared (host placeholder) moves to 129, clear of the route (125) and refine (127)");
 			Assert::IsTrue(route.order < output.order && output.order == 160,
 				L"scaling.route_4k must run strictly before scaling.output (160)");
 			Assert::IsTrue(EntranceSegment::StageFor(PipelineSlots::Id::ScalingRoute4k) == EntranceSegment::Stage::Route4k);

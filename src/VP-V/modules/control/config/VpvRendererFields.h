@@ -160,6 +160,9 @@ namespace VpvRenderer
 		// The Picture slider (owner 2026-10-16): the shots and seconds of agreeing evidence
 		// before auto declares a lower source (standard 3 and 10 s).
 		int sourceResolutionEvidenceShots = 3;
+		// FC #10 (fast_object_storm_ceiling): strong compact blobs above which a scene counts as a clutter storm; whole 1..32
+		// (FastObjects kMaxBlobs); default 4 = FastObjects::kDefaultStormCeiling. Feeds FastObjects::Config::stormCeiling.
+		int fastObjectStormCeiling = 4;
 		double sourceResolutionEvidenceSeconds = 10.0;
 		// Stage 12 §2b/§2d: VP's own debander (off | auto | on) and whether the
 		// bitrate quality reading raises it (auto | off | on).
@@ -208,6 +211,9 @@ namespace VpvRenderer
 		bool opticalFlowCostTrust = false;
 		bool opticalFlowFbCheck = false;
 		std::string opticalFlowOnDemand = "auto";   // optical_flow_on_demand (W2-C5b): auto | on | off
+		// motion_estimate_ahead_spare (CFA-3B): P3 made once per queued pair in the post-present slot. auto = off until the owner accepts the S1
+		// acceptance row (LaneAheadPolicy.h KeyOn); on = the slot runs (and raises the analysis lane while it does); off = never.
+		std::string motionEstimateAheadSpare = "auto";
 		// VP's 50/60p frame interpolation (docs/VP-interpolator-50-60-plan.md; owner
 		// defaults 2026-10-16, open for confirmation): off | auto (a non-integer
 		// source/display ratio only) | always (smooth-motion parity for video-class
@@ -232,8 +238,6 @@ namespace VpvRenderer
 		double intentMotionMin = 0.5;
 		double intentMotionMinShotSeconds = 2.0;
 		double intentEaseSeconds = 1.5;   // intent_ease_s: the fade model (0 = instant at the cut)
-		bool ambientAdapt = false;
-		double ambientAdaptStrength = 1.0;
 		double ambientScreenReflect = 0.01;
 		double ambientMaxBlackNits = 1.0;
 		double ambientLuxDark = 8.0;    // CF-1 FIX1 SHOULD 3: [ambient] lux_dark (Ambient::Read), the appearance room anchors
@@ -250,7 +254,6 @@ namespace VpvRenderer
 		double appearanceScreenWhiteNits = 48.0;          // the placeholder until measured
 		bool appearanceScreenWhiteMeasured = false;
 		bool appearanceHonourL11 = true;
-		bool ambientAdaptReplaced = false;                // CAM-4: ambient_adapt was on and appearance (the one owner) switched it off (PostLoad)
 		bool saturationReplaced = false;                  // FIX1 MUST 6: saturation was set and appearance (the one owner) switched it off (PostLoad)
 		int saturationConfigured = 0;                     // FIX1 MUST 6: the user's saturation while it is replaced (for the Fallbacks line)
 		// Film grain (owner 2026-10-17: never averaged or interpolated away; each switch's
