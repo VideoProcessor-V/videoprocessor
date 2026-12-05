@@ -13,6 +13,7 @@
 | `TdV2BlendMath.h` | Shared band gains, A1/A2/A3 estimators, Chan-Pebay moments, active-set K×K solver, Huber & Parseval bounds |
 | `TdV2FrameRole.h/.cpp` | TD's own CPU pixel measures that can fill frame-role evidence (coding-grid stand-in, non-block step estimator, A2e prior, aligned sharpness, Pass 3B forensic signals `TD-GOP-PEAK-V2`) and using-declarations of the shared frame-role types. The frame-role DETECTOR moved (FP3) to `input/source_analysis/identity/quality_pattern/FrameRoleDetector.h` (`QualityPattern::FrameRoleDetector`, one copy) |
 | `TdV2FrameRoleInput.h` | TD reads the shared frame-role product: `FrameRoleInputFromView` -> `{role, isConfirmedPeak, provisional}`, engaging `StandInKind::P15FramePattern` only when the record is not produced or provisional |
+| `TdV2SharedProducts.h` | FP4 readers of the shared P16 summary / focus map / face mask: `SharedCodingGridSource` (ICodingGridSource over `SummaryRegistry`), `FocusCellsFrom`, `FaceMaskCellsFrom`; each engages its stand-in only when the product is absent (`../host/TdHostConnection.h` is the caller) |
 | `TdV2Scheduler.h` | Reference selection, GOP cadence & budget scheduling |
 | `TdV2ReferenceEngine.h/.cpp` | Canonical CPU reference engine (1:1 ground-truth oracle for GPU parity `<= 1e-3` 10-bit codes) |
 | `TdV2Gpu.h/.cpp` | Luma GPU engine (`TdV2GpuEngine`), `ArenaRequestsForConfig()`, `ExecuteGpuCore()`, Pass 1–5 orchestration, `BandRingSlot`, `FeatureTextureIdle::Releaser` |

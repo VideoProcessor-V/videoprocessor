@@ -170,7 +170,9 @@ namespace Vpv
 			std::string RaiseReasonOf(const void* host) const;
 			// FP3: the visible status of the host lane's frame-role producers (P15 / P15c), "" when nothing is degraded or no lane / producer exists:
 			// e.g. "frame pattern: coding evidence late 3". Any thread (the producers count atomically). The Ctrl+I line is the renderer call site (plan step P4).
-			std::string QualityPatternStatusOf(const void* host) const;
+			std::string QualityPatternStatusOf(const void* host) const override;
+			// FP4: IExternalDemand::FaceMaskWantedOf (the host's settings: face_detect on and the lane wanted). Any thread.
+			bool FaceMaskWantedOf(const void* host) const override;
 			// The host lane's current lease of `product` (IExternalDemand::LeaseFor); empty without a lane or the product. Any thread.
 			VpSkeleton::LaneLease LeaseFor(const void* host, VpSkeleton::ProductId product) override;
 			bool LaneExpected(const void* host) const override { return Active(host); }

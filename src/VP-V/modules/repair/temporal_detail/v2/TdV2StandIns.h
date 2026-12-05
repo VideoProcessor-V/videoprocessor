@@ -73,6 +73,7 @@ namespace TdV2
 		NoSplitCarryAndBankSkipped,   // P-TD C8: no upstream split -> carry/anchor/bank writes suppressed
 		NoSplitFineBandUntouched,     // P-TD C8b (owner 12-05 O2): no upstream split -> fine band left untouched
 		GuardTargetUnreachable,       // P-TD C6: add-back of the input fine band cannot reach the 0.98 energy bar (f = 1, counted)
+		FaceMaskAbsent,   // FP4: face_detect is on but the shared face.mask is not produced for the frame (no face protection)
 		Count
 	};
 
@@ -190,7 +191,9 @@ namespace TdV2
 			{ StandInKind::NoSplitFineBandUntouched, "td.nosplit.fine_band_untouched",
 			  "no upstream split: fine band untouched", "Upstream P10g grain split (clean plane)" },
 			{ StandInKind::GuardTargetUnreachable, "td.guard.target_unreachable",
-			  "grain guard target unreachable by add-back (full add-back applied)", "Fine-band energy of the input" }
+			  "grain guard target unreachable by add-back (full add-back applied)", "Fine-band energy of the input" },
+			{ StandInKind::FaceMaskAbsent, "td.standin.face_mask_absent",
+			  "face mask: absent (face_detect on, no face protection)", "kFaceMask (id 37) produced for the frame" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

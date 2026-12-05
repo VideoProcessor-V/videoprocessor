@@ -17,9 +17,10 @@
 //                                    key of the consumer that no longer applies.
 //   engine requested, every needed product published, fresh and of this unit version -> usable = true (reset 2).
 //
-// Reset 1 ships the PLACEHOLDER producer: PlaceholderSnapshot() publishes nothing, and kEngineRequestedToday is false (no
-// configuration key exists yet: the SCHEMA lock is held, the key is listed as deferred in the README), so every call today is
-// "not requested" and no status line appears. Reset 2 replaces the placeholder with the engine's snapshot and flips the request
+// Reset 1 ships the PLACEHOLDER producer: PlaceholderSnapshot() publishes nothing, and kEngineRequestedToday is false (the constant
+// of the unwired build). FP4: the request is now the live setting, EngineRequested() (the host unit sets it to temporal_detail != off
+// and not Original); it is false by default, so with temporal_detail off every call is "not requested" and no status line
+// appears. Reset 2 replaces the placeholder with the engine's snapshot and flips the request
 // to its key; nothing in the consumers changes. Pure functions over plain structs (no clock: `nowUs` is passed in).
 // Header-only, C++14.
 #pragma once
@@ -27,6 +28,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductContracts.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -58,6 +60,24 @@ namespace TdProducts
 
 	// Whether the engine is asked for. No configuration key exists in reset 1 (deferred, SCHEMA lock), so this is false.
 	constexpr bool kEngineRequestedToday = false;
+
+	// FP4: the live request. False until the host unit (repair/temporal_detail/host/TdHostConnection.h) sets it for temporal_detail
+	// shadow / on (never in the Original pathway); ReadToday asks it, so a consumer's read shows its visible fallback only then.
+	// It is a COUNT of the active TD hosts (one per renderer): +1 when a host's temporal detail turns on, -1 when it turns off or the host is
+	// released (never below 0); requested while the count is > 0, so one renderer's release never clears another's request. The count is
+	// process-wide (ReadToday has no host argument); a per-host request is not needed until consumers read per host.
+	inline std::atomic<int>& EngineRequestingHosts()
+	{
+		static std::atomic<int> hosts{ 0 };
+		return hosts;
+	}
+	inline bool EngineRequested() { return EngineRequestingHosts().load(std::memory_order_relaxed) > 0; }
+	inline void AddRequestingHost() { EngineRequestingHosts().fetch_add(1, std::memory_order_relaxed); }
+	inline void RemoveRequestingHost()
+	{
+		int n = EngineRequestingHosts().load(std::memory_order_relaxed);
+		while (n > 0 && !EngineRequestingHosts().compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {}
+	}
 
 	// Why a product is not usable: one bit per cause. A read's causeMask is the OR over its missing products (a mixed read has a
 	// mixed key); kCauseNoEngine stands alone (no producer at all).
@@ -243,9 +263,10 @@ namespace TdProducts
 		                          : std::string();
 	}
 
-	// The reset-1 read of a consumer: the placeholder producer, the engine not requested. Byte-identical to not reading at all.
-	inline ReadResult ReadToday(Consumer consumer)   // by value: engine not requested, every string empty (no allocation)
+	// The read of a consumer against the placeholder producer (the engine publishes no product yet). While temporal detail is off
+	// (EngineRequested() false) it is byte-identical to not reading at all; requested, it shows the visible fallback as designed.
+	inline ReadResult ReadToday(Consumer consumer)   // by value: not requested = every string empty (no allocation)
 	{
-		return Read(consumer, PlaceholderSnapshot(), kEngineRequestedToday, 0);
+		return Read(consumer, PlaceholderSnapshot(), EngineRequested(), 0);
 	}
 }

@@ -236,6 +236,21 @@ void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 	}
 }
 
+// ---- 2b2. FP4: temporal detail's connection to the renderer (read path only; the picture pass is not connected) ----
+// Once per picture at the top of PlanEntrance, BEFORE the Original gate, so a switch to Original or off withdraws the demand. With
+// temporal_detail off (the default) or the Original pathway and nothing declared, TdHostConnection::OnFrame returns at its first statement.
+void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImage, uint64_t sourceSequence)
+{
+	TdV2::TdHostConnection::Frame f;
+	f.settings = &vpvSettings;
+	f.originalPathway = pipelineSlots.OriginalPathway();
+	f.host = this;
+	f.seq = sourceSequence;
+	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
+	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	tdHost.OnFrame(f);
+}
+
 // ---- 2c. Presentation, render-ahead & repeat-reuse forwarding -----------
 
 double VpvHostAccess::ImplState::RenderAheadNow()
@@ -487,7 +502,8 @@ VectorDemand::Input VpvHostAccess::ImplState::VectorDemandInput(bool interlaced)
 		DitherVectorsSupported(),
 		adaptiveGrainMapWanted,
 		EntranceOnce(),
-		vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active()
+		vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active(),
+		tdHost.WantsVectors()
 	};
 	return Vpv::MotionHost::BuildVectorDemandInput(h, interlaced);
 }
@@ -1536,6 +1552,7 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->renderAheadExtraTimer.ReleaseResources();
 	s->renderAheadEstimateTimer.ReleaseResources();
 	s->renderAheadTimersReady = false;
+	s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
 	s->FlushDejudderHolds();
 	VpvHostStore::DestroyImpl(h);

@@ -144,7 +144,7 @@ namespace Vpv
 			// ---- Repair ----
 			{ "repair", "temporal_detail", "Temporal detail",
 				"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-				"Off by default (library ready; not wired to live renderer yet - connects at Wave 4-6 integration).", false, false, {
+				"Off by default (read path wired (shadow); picture pass not connected yet).", false, false, {
 				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } } },
 			{ "repair", "deband", "Deband",
 				"VP's debander: removes banding from compressed sources and leaves film grain alone.", false, false, {
