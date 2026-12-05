@@ -6,6 +6,8 @@
 #include <VP-V/modules/colour/appearance/Cam16Uniforms.h>
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -136,6 +138,32 @@ namespace Tests
 				}
 			Assert::AreEqual(1.0, Cam16::CappedHuntGain(1.3, 1.2), 1e-12); // trim already carries more: Hunt adds nothing
 			Assert::AreEqual(1.5, Cam16::CappedHuntGain(1.0, 1.5), 1e-12); // no trim: Hunt untouched
+		}
+
+		// P3-GATES-2 2B F2: Cam16LutCache.cpp's file-local Ecc() folds into Cam16::Eccentricity. The fold is bit-exact only while the
+		// owner keeps the deleted helper's expression 0.25 * (cos(h + 2) + 3.8); this pins it over a hue sweep (radians, the LUT
+		// cache's CamForward range [0, 2 pi) plus wrap and negative angles). The hue is read through a volatile so neither side is
+		// constant-folded. Fails if the owner's expression drifts (any reordering, fused form or constant change shows in the bits).
+		TEST_METHOD(EccentricityIsTheLutCacheExpressionBitExact)
+		{
+			const double pi = std::acos(-1.0);
+			const int steps = 4096;
+			int checked = 0;
+			for (int i = -steps; i <= 2 * steps; ++i)
+			{
+				volatile double hv = (2.0 * pi * i) / steps;
+				const double h = hv;
+				const double owner = Cam16::Eccentricity(h);
+				const double lutCacheExpression = 0.25 * (std::cos(h + 2.0) + 3.8);
+				uint64_t a = 0, b = 0;
+				std::memcpy(&a, &owner, sizeof(a));
+				std::memcpy(&b, &lutCacheExpression, sizeof(b));
+				Assert::IsTrue(a == b, L"Cam16::Eccentricity differs in the bits from 0.25 * (cos(h + 2) + 3.8)");
+				++checked;
+			}
+			Assert::AreEqual(3 * steps + 1, checked);
+			// Negative control: the comparison discriminates laws (cos(h - 2) gives other bits at h = 1).
+			Assert::IsTrue(Cam16::Eccentricity(1.0) != 0.25 * (std::cos(1.0 - 2.0) + 3.8), L"control: cos(h - 2) is a different law");
 		}
 	};
 

@@ -20,6 +20,7 @@
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
+#include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
 
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 
@@ -3271,7 +3272,7 @@ namespace TextureRestoreBandFromBaseNs
 			for (double lines : { 480.0, 1080.0, 2160.0, 3240.0, 4320.0, 8640.0 }) scales.push_back(TextureRestore::Scale(lines));
 			for (double scale : scales)
 			{
-				const double sigma = TextureRestore::kSigma1 * scale;
+				const double sigma = VpUnit::BandFromBase::kSigmaFine * scale;
 				const int r = TextureRestore::Radius1(scale);
 				Assert::AreEqual((std::max)(1, static_cast<int>(std::ceil(3.0 * sigma - 1e-9))), r, L"3-sigma full-res radius");
 				const double w0 = TextureRestore::Weight1(0, scale);
@@ -3295,7 +3296,7 @@ namespace TextureRestoreBandFromBaseNs
 		TEST_METHOD(HalfResolutionSigmaRadiusAndWeightSatisfyGaussianInvariants)
 		{
 			for (double scale : { 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0 })
-				for (double base : { TextureRestore::kSigma2, TextureRestore::kSigma3 })
+				for (double base : { VpUnit::BandFromBase::kSigmaBase, VpUnit::BandFromBase::kSigmaLow })
 				{
 					const double sigma = base * scale;
 					const double hs = TextureRestore::HalfSigma(sigma);
@@ -3357,7 +3358,7 @@ namespace TextureRestoreBandFromBaseNs
 				verifyTable(
 					VpvGpu::ConstArray("w", 2 * r1 + 1, [&](int k) { return TextureRestore::Weight1(k - r1, scale); }),
 					r1, [&](int k) { return TextureRestore::Weight1(k, scale); });
-				for (double base : { TextureRestore::kSigma2, TextureRestore::kSigma3 })
+				for (double base : { VpUnit::BandFromBase::kSigmaBase, VpUnit::BandFromBase::kSigmaLow })
 				{
 					const double sigma = base * scale;
 					const int rh = TextureRestore::HalfRadius(sigma);
@@ -3468,7 +3469,7 @@ namespace TextureRestoreBandFromBaseNs
 			// 2. AcquireHalfCpuBand (factor=3.5, eps=1e-9, encoded in BandMemo bit 6): hits kBandMemo once per
 			//    sigma key, caches on repeat, matches independent BlurTaps bit-for-bit, and visibly falls back when memo=nullptr.
 			uint64_t expectedFills = 1u;
-			for (double fullSigma : { TextureRestore::kSigma2, TextureRestore::kSigma3 })
+			for (double fullSigma : { VpUnit::BandFromBase::kSigmaBase, VpUnit::BandFromBase::kSigmaLow })
 			{
 				const TextureRestore::CpuBandResult halfRes = TextureRestore::AcquireHalfCpuBand(halfFloat, HW, HH, fullSigma, &memo, kSeq);
 				Assert::IsTrue(halfRes.fromBandMemo && halfRes.fallbackReason.empty(),
@@ -3534,7 +3535,7 @@ namespace TextureRestoreBandFromBaseNs
 				badKey.resolution = VpUnit::BandMemo::Stage::Half;
 				badKey.width = static_cast<uint32_t>(HW);
 				badKey.height = static_cast<uint32_t>(HH);
-				badKey.sigmaPx = BFB::HalfSigma(TextureRestore::kSigma2);
+				badKey.sigmaPx = BFB::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
 				badKey.law = VpUnit::BandMemo::Law::Taps;
 				badKey.edge = BFB::EdgeMode::Replicate;
 				badKey.factor = 5.0;

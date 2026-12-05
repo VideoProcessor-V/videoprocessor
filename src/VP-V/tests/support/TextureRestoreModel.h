@@ -13,6 +13,7 @@
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
+#include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
 #include <VP-V/core/Ramp.h>
 
 #include <algorithm>
@@ -156,8 +157,8 @@ namespace TextureRestoreModel
 		b.scale = scale;
 		b.g1 = G1(y, scale);
 		const Image half = Half(y);
-		b.low2 = HalfBlur(half, TextureRestore::kSigma2 * scale);
-		b.low3 = HalfBlur(half, TextureRestore::kSigma3 * scale);
+		b.low2 = HalfBlur(half, VpUnit::BandFromBase::kSigmaBase * scale);
+		b.low3 = HalfBlur(half, VpUnit::BandFromBase::kSigmaLow * scale);
 		return b;
 	}
 
