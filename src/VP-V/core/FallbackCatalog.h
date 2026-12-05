@@ -309,6 +309,9 @@ namespace FallbackCatalog
 	// Engaged while any site assumes a rate (GeneralRate::AssumedRatesSnapshot of this module image);
 	// the reason lists "assuming <hz> Hz for <site>" per site, sorted by site.
 	Decision RateAssumed(const std::vector<GeneralRate::AssumedRate>& assumed);
+	// ---- repair.temporal_detail: temporal_detail is on (or shadow) but the TD v2 engine is not wired (SW-REPAIR TD-12b) ---
+	// Engaged iff the setting is not off; released otherwise.
+	Decision TemporalDetailNotWired(bool settingOn);
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged);
 	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest);
 	std::string GrainSepRepeatDiagLine(bool keyOff, int offered, int droppedByFacts, int droppedByBlockTest, int blockTestRuns);

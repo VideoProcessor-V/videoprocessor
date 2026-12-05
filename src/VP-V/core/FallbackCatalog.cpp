@@ -985,6 +985,13 @@ namespace FallbackCatalog
 		return Engaged("rate assumed", reason);
 	}
 
+	Decision TemporalDetailNotWired(bool settingOn)
+	{
+		if (!settingOn)
+			return Released("repair.temporal_detail.unwired");
+		return Engaged("repair.temporal_detail.unwired", "temporal detail: not wired in this build");
+	}
+
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged)
 	{
 		if (keyOff)
@@ -1145,6 +1152,7 @@ namespace FallbackCatalog
 			"presentation",
 			"re-base",
 			"refresh rate",
+			"repair.temporal_detail.unwired",
 			"resync_seal",
 			"resync_storm",
 			"retired setting value",
