@@ -286,7 +286,7 @@ namespace
 		if (separator == std::wstring::npos)
 			return L"screenshots";
 		path.resize(separator);
-		return VpvHostAccess::ResolveScreenshotDirectory(path + L"\\screenshots"); // VPV-HOOK
+		return path + L"\\screenshots";
 	}
 
 	std::string JsonEscape(const std::string& value)

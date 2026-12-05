@@ -617,5 +617,4 @@ struct VpvHostAccess
 	static bool GetActivityToastSnapshot(
 		const LibplaceboVideoRenderer& r,
 		VpvActivityToast::LiveActivitySnapshot& snapshot);
-	static std::wstring ResolveScreenshotDirectory(std::wstring defaultDir);
 };
