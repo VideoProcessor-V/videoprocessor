@@ -2603,6 +2603,127 @@ namespace Tests
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
 		}
 
+		// P-BILL-3 (red): Bill identity with smooth motion and display-repeat cadence engaged. kDeterministicProfileBase
+		// leaves smooth_motion off and present_every_vsync false, so the matrix above never reaches the temporal
+		// renderer's Begin with a mixing setting, its history-reuse cache, or the display-repeat cadence. Two profile
+		// variants on two stimuli (23.976 moving, 59.94 static), Bill's DLL vs ours on the Original pathway:
+		//   smooth: present_every_vsync true + smooth_motion always (mixing; repeat cadence suppressed by mixing);
+		//   repeat: present_every_vsync true, smooth_motion off (display-repeat cadence owns the refreshes).
+		// Non-vacuity: both DLLs must log the cadence owner the variant targets (Bill's own log line). Determinism:
+		// Bill runs twice per case and must match itself, else the case fails as non-deterministic (never skipped).
+		BEGIN_TEST_METHOD_ATTRIBUTE(OriginalPathwayMotionCadenceBillIdentity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OriginalPathwayMotionCadenceBillIdentity)
+		{
+			const MatrixEnvScope envScope;
+			if (!RequireHardwareOrSkip("OriginalPathwayMotionCadenceBillIdentity"))
+				return;
+
+			std::string billDll;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip(
+				"OriginalPathwayMotionCadenceBillIdentity",
+				"VP_TEST_BILL_RENDERER_DLL",
+				VP_LIBPLACEBO_PLUGIN_API_VERSION,
+				billDll))
+				return;
+			const std::string billHash = RequireBillRendererIdentity("OriginalPathwayMotionCadenceBillIdentity", billDll);
+			size_t identityCases = 0;
+			size_t identical = 0;
+			std::string failures;
+
+			const std::string origOnceEnv = MatrixEnvText("VP_TEST_ENTRANCE_ONCE");
+			SetBothEnvA("VP_TEST_ADAPTER", nullptr);
+
+			struct Variant { const char* name; const char* generalKeys; const char* profileKeys; const char* owner; };
+			const Variant variants[] = {
+				{ "smooth", "present_every_vsync: true\n", "smooth_motion: always\n", "owner=smooth-motion" },
+				{ "repeat", "present_every_vsync: true\n", "smooth_motion: off\n", "owner=display-repeat" },
+			};
+			struct Stimulus { const char* name; bool film; bool moving; };
+			const Stimulus stimuli[] = {
+				{ "SDR V210 23.976 moving", true, true },
+				{ "SDR V210 59.94 static", false, false },
+			};
+
+			for (const Variant& v : variants)
+			{
+				// The general keys come first: plainConfig opens the text with [general].
+				const std::string oursConfig = std::string(v.generalKeys) + kDeterministicProfileBase + v.profileKeys +
+					"[vpv]\npipeline_original_pathway: on\n";
+				const std::string billConfig = StripVpOnlyConfig(oursConfig);
+				for (const Stimulus& st : stimuli)
+				{
+					const std::string label = std::string("motion-cadence ") + v.name + " " + st.name;
+					MatrixRunOptions billOpt;
+					billOpt.encoding = VideoFrameEncoding::V210;
+					billOpt.film = st.film;
+					billOpt.moving = st.moving;
+					billOpt.plainConfig = true;
+					billOpt.rendererDll = billDll;
+					billOpt.extraConfig = billConfig;
+
+					SetBothEnvA("VP_TEST_ENTRANCE_ONCE", nullptr);
+					SetBothEnvA("VP_TEST_ADAPTER", nullptr);
+					const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt);
+					CheckBillRunIdentity(billRes, billHash, label, failures);
+					const MatrixRunResult billAgain = ExecuteWithSingleRetry(billOpt);
+					CheckBillRunIdentity(billAgain, billHash, label + " (repeat)", failures);
+
+					SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
+					SetBothEnvA("VP_TEST_ADAPTER", nullptr);
+					MatrixRunOptions oursOpt = billOpt;
+					oursOpt.rendererDll.clear();
+					oursOpt.extraConfig = oursConfig;
+					const MatrixRunResult oursRes = ExecuteWithSingleRetry(oursOpt);
+
+					Logger::WriteMessage(("== " + label + ": ours(original)=" + oursRes.captureHash +
+						" (std=" + std::to_string(oursRes.stdDev) + "), bill=" + billRes.captureHash +
+						", billAgain=" + billAgain.captureHash + "\n").c_str());
+					VerifyAdapterPair(
+						label,
+						"ours", oursRes.adapterName, oursRes.adapterParsed,
+						"bill", billRes.adapterName, billRes.adapterParsed,
+						std::string(),
+						failures);
+					for (const MatrixRunResult* run : { &oursRes, &billRes, &billAgain })
+					{
+						const std::string who = run == &oursRes ? "ours" : run == &billRes ? "bill" : "bill repeat";
+						if (run->Logged("unified renderer configuration ignored:"))
+							failures += label + ": " + who + " unified renderer configuration ignored; ";
+						if (!run->presented)
+							failures += label + ": " + who + " failed to present frames; ";
+						if (!run->Logged(v.owner))
+							failures += label + ": " + who + " never logged " + v.owner + " (variant not engaged); ";
+					}
+					if (oursRes.captureHash.empty() || billRes.captureHash.empty() || billAgain.captureHash.empty())
+					{
+						failures += label + ": capture hash missing; ";
+						continue;
+					}
+					if (oursRes.stdDev <= kMinTenBitContrastStdDev || billRes.stdDev <= kMinTenBitContrastStdDev)
+						failures += label + ": degenerate uniform capture; ";
+					if (billRes.captureHash != billAgain.captureHash)
+					{
+						failures += label + ": Bill does not reproduce itself (" + billRes.captureHash + " vs " +
+							billAgain.captureHash + "): stimulus not deterministic, identity not judged; ";
+						continue;
+					}
+					++identityCases;
+					if (oursRes.captureHash == billRes.captureHash)
+						++identical;
+					else
+						failures += label + ": Original pathway output differs (" + oursRes.captureHash + " vs " +
+							billRes.captureHash + "); ";
+				}
+			}
+
+			WriteMatrixResult("OriginalPathwayMotionCadenceBillIdentity", identityCases, identical);
+			if (identityCases == 0)
+				failures += "no Original-vs-Bill case was compared; ";
+			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
+		}
+
 		// Companion Step 0 Pre-Regraft Baseline Matrix (Blueprint Section 12.1):
 		// Compares current VP-V renderer DLL against the pre-regraft VP-V baseline DLL
 		// (`VP_TEST_BASELINE_RENDERER_DLL`) across SDR (`V210`/`P010`/`P210`/`R210`/`BGRA_8BIT`),
