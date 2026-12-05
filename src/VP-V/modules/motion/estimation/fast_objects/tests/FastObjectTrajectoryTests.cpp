@@ -4324,7 +4324,8 @@ namespace VideoProcessorTest
 
 		// =========================================================================
 		// LS-MO-CONS item 7 (FC #10, Gemini D6): the dormant storm ceiling is a tracker setting
-		// (FastObjects::Config::stormCeiling, default = today's kMaxDormantScoutClusters / 2 = 4; the VP-V key rides the wiring item) and every suppression is counted
+		// (FastObjects::Config::stormCeiling, default = today's kMaxDormantScoutClusters / 2 = 4; the VP-V key rides the wiring item)
+		// and every suppression is counted
 		// (Diagnostics::stormSuppressed), never silent.
 		// Scene: Dormant (3 quiet frames, dormantIdleFrames = 3 as tests (a)-(c)), then N static strong compact specks
 		// (2 x 2 half px, 8.5 sigma, 128 src px apart: no consistent displacement between them, v_max = 32 src px at 60p)
