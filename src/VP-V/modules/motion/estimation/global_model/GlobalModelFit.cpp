@@ -1868,7 +1868,9 @@ namespace CameraModel
 							std::vector<Sample>& sb = F.m_scratchSplitB;
 							std::vector<int8_t>& lab = F.m_scratchSplitLab;
 							lab.assign(f.s.size(), -1);
-							for (int pass = 0; pass < 3 && ok; ++pass)
+							const int emPasses = std::max(3, 2 * std::max(1, irls));
+							bool converged = false;
+							for (int pass = 0; pass <= emPasses && ok; ++pass)
 							{
 								sa.clear();
 								sb.clear();
@@ -1893,7 +1895,7 @@ namespace CameraModel
 								}
 								na = static_cast<int>(sa.size());
 								nb = static_cast<int>(sb.size());
-								if (pass == 2)
+								if (pass == emPasses || converged)
 									break;
 								Params ra, rb;
 								ok = na >= MinimalCount(splitTy) && nb >= MinimalCount(splitTy)
@@ -1903,9 +1905,15 @@ namespace CameraModel
 									break;
 								ra.type = splitTy;
 								rb.type = splitTy;
-								Refine(f, sa, ra, std::max(1, irls), &F.m_scratchRefineBuf);
-								Refine(f, sb, rb, std::max(1, irls), &F.m_scratchRefineBuf);
+								// sa and sb already hold strict <= Threshold2 Voronoi inliers (no far outliers):
+								// trust-weighted LS (FitWeighted) is the unbiased estimator and avoids MagW2 mode-seeking
+								// collapse onto a single quantized lattice cluster on quantized pans.
 								ok = !IsDegenerate(ra, f.pic) && !IsDegenerate(rb, f.pic);
+								// Same corner-convergence stopping rule as RefineAt (0.01 * prec); one final partition pass
+								// runs next so sa / sb / lab / na / nb always reflect the converged models.
+								const double stopPx = 0.01 * f.prec;
+								converged = ok && MaxCornerDifference(ra, la, f.pic) * f.diag <= stopPx
+									&& MaxCornerDifference(rb, lb, f.pic) * f.diag <= stopPx;
 								la = ra;
 								lb = rb;
 							}
@@ -1952,16 +1960,19 @@ namespace CameraModel
 								const bool strongDep = !sa.empty() && !sb.empty() && depA > bandA && depB > bandB;
 								// Triangle-inequality step-bend check (zero new constants):
 								// When la and lb separate beyond 2 * band over their samples (no unbent rigid model can lie within
-								// 1 band of both), a bent Affine/Homography ramp across the step has mean departure (13/48)*H >= 0.54*band
-								// (> 0.5*band, the outer half-band boundary) on each layer and higher residual cost than the two-layer split
-								// by more than complexityPenaltyPerParam * ParamCount(splitTy). True planar Homographies fail both checks
-								// (costW <= costSplit, dep <= 0.5*band); one-motion parallax (< 2*band) fails the triangle-inequality check.
+								// 1 band of both), an OLS linear ramp bridging a step of height H >= 2 * band has minimum L1 mean
+								// departure >= 0.193 * H >= 0.386 * band > (1 / absThresholdSigmas) * band = 1 sigma on each layer
+								// across all split fractions (5/24 * H = 5/12 * band at 50/50, 0.197 * H on the 45% side of 55/45),
+								// and higher residual cost than the two-layer split by more than complexityPenaltyPerParam * ParamCount.
+								// True planar Homographies fail the cost check (costW <= costSplit); one-motion parallax (< 2*band)
+								// fails the triangle-inequality separation check.
 								const double costW = costWA + costWB;
 								const double costSplit = costLA + costLB;
 								const double tinyCost = (bandA + bandB) > 0.0 ? 1e-9 : 1.0;
+								const double depFloor = 1.0 / std::max(1.0, c.absThresholdSigmas);
 								const bool stepBend = !sa.empty() && !sb.empty()
 									&& (sepA + sepB) > 2.0 * (bandA + bandB)
-									&& depA > 0.5 * bandA && depB > 0.5 * bandB
+									&& depA > depFloor * bandA && depB > depFloor * bandB
 									&& costWA > costLA && costWB > costLB
 									&& (costW - costSplit) / std::max(costW, tinyCost) > c.complexityPenaltyPerParam * ParamCount(splitTy);
 								if (!(ok && distinct && (strongDep || stepBend)))
@@ -2034,42 +2045,83 @@ namespace CameraModel
 									const double thirdRatio = ownCount > 0 ? static_cast<double>(thirdSup) / ownCount : 1.0;
 									const double thirdAmb = 1.0 - RampMath::Clamp01<double>(thirdRatio / 0.5);
 									Params cam = winnerLarger ? la : lb;
+									const ModelType camTy = cam.type;
+									Params fittedCam;
 									if (thirdAmb >= kAmbiguousGate
-										&& Refine(f, own, cam, std::max(1, irls), &F.m_scratchRefineBuf)
-										&& !IsDegenerate(cam, f.pic))
+										&& static_cast<int>(own.size()) >= MinimalCount(camTy)
+										&& FitWeighted(camTy, own.data(), static_cast<int>(own.size()), f.halfDiag, fittedCam)
+										&& !IsDegenerate(fittedCam, f.pic))
 									{
+										fittedCam.type = camTy;
+										cam = fittedCam;
 										demote = false;
 										splitCamera = cam;
 										haveSplitCamera = true;
 										sizeChoice = true;
 										ambA = thirdAmb;
 										sizeObj = winnerLarger ? lb : la;
-										// The object is the samples that are the object seed's inliers and NOT the final camera's, both under the
+										// The object is the samples that are the object's inliers and NOT the final camera's, both under the
 										// floor threshold (the layers' own noise): the camera's samples inside a raised band must not pull the
-										// object (a compromise between the layers). Refined like the camera, under the same floor.
+										// object (a compromise between the layers). Iterated with FitWeighted until the floor-exclusive set
+										// and object model agree, so count and centroid match the converged object layer.
 										std::vector<Sample>& objSet = F.m_scratchSplitObj;
-										objSet.clear();
-										const bool affObj = AffineRow(sizeObj), affCam = AffineRow(cam);
-										for (const Sample& s : f.s)
+										const bool affCam = AffineRow(cam);
+										auto collectFloorObj = [&](const Params& objModel)
 										{
-											double ro2, po2, rc2, pc2;
-											ResidualSq(sizeObj, affObj, s, &ro2, &po2);
-											ResidualSq(cam, affCam, s, &rc2, &pc2);
-											if (ro2 <= Threshold2At(floorAbsThr, f.rel, po2) && !(rc2 <= Threshold2At(floorAbsThr, f.rel, pc2)))
-												objSet.push_back(s);
-										}
+											objSet.clear();
+											const bool affObj = AffineRow(objModel);
+											for (const Sample& s : f.s)
+											{
+												double ro2, po2, rc2, pc2;
+												ResidualSq(objModel, affObj, s, &ro2, &po2);
+												ResidualSq(cam, affCam, s, &rc2, &pc2);
+												if (ro2 <= Threshold2At(floorAbsThr, f.rel, po2)
+													&& !(rc2 <= Threshold2At(floorAbsThr, f.rel, pc2)))
+													objSet.push_back(s);
+											}
+										};
+										collectFloorObj(sizeObj);
 										const std::vector<Sample>* objSamples = &other;
-										if (static_cast<int>(objSet.size()) >= MinimalCount(sizeObj.type))
+										const ModelType objTy = sizeObj.type;
+										if (static_cast<int>(objSet.size()) >= MinimalCount(objTy))
+										{
 											objSamples = &objSet;
+											const double objStopPx = 0.01 * floorPrec;
+											for (int objPass = 0; objPass < std::max(1, irls); ++objPass)
+											{
+												Params fittedObj;
+												if (static_cast<int>(objSet.size()) < MinimalCount(objTy)
+													|| !FitWeighted(objTy, objSet.data(), static_cast<int>(objSet.size()),
+														f.halfDiag, fittedObj))
+													break;
+												fittedObj.type = objTy;
+												if (IsDegenerate(fittedObj, f.pic))
+													break;
+												const bool objConv = MaxCornerDifference(fittedObj, sizeObj, f.pic) * f.diag <= objStopPx;
+												sizeObj = fittedObj;
+												collectFloorObj(sizeObj);
+												if (objConv)
+													break;
+											}
+											if (static_cast<int>(objSet.size()) < MinimalCount(objTy))
+											{
+												++F.m_sizeObjFloorRefineSkipped;
+												objSamples = &other;
+											}
+										}
 										else
-											// counted; shown in the camera fit status line ("object layer kept unfloored") via FitCounters::sizeObjFloorRefineSkipped
+										{
+											// counted; shown in status ("object layer kept unfloored") via FitCounters::sizeObjFloorRefineSkipped
 											++F.m_sizeObjFloorRefineSkipped;
-										Params refinedObj = sizeObj;
-										const bool objRefined = (objSamples == &objSet)
-											? RefineAt(f, floorAbsThr, floorPrec, objSet, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf)
-											: Refine(f, other, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf);
-										if (objRefined && !IsDegenerate(refinedObj, f.pic))
-											sizeObj = refinedObj;
+											Params fittedObj;
+											if (static_cast<int>(other.size()) >= MinimalCount(objTy)
+												&& FitWeighted(objTy, other.data(), static_cast<int>(other.size()), f.halfDiag, fittedObj)
+												&& !IsDegenerate(fittedObj, f.pic))
+											{
+												fittedObj.type = objTy;
+												sizeObj = fittedObj;
+											}
+										}
 										sizeObjCount = static_cast<int>(objSamples->size());
 										double sw = 0;
 										for (const Sample& s : *objSamples)
