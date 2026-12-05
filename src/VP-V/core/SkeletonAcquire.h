@@ -59,7 +59,9 @@
 // guard is per memo instance (a fill of memo A asking memo B for the same key is not a cycle). A fill must NOT hand a nested
 // Acquire to another thread and wait for it (a pool worker is not in the wait graph: that deadlock would not be detected).
 // L-CORE thread contract (lead8/iface-L-CORE.md s5, OD 11-14 04:26 (a)): the render thread is declared by the skeleton
-// (SetRenderThread, every Begin; none declared = every thread counts as the render thread, the B1 behaviour). CPU forms are
+// (SetRenderThread, every Begin). Until it is declared no thread is KNOWN to be the render thread: a GPU form and a
+// render-thread-bound fill are Unavailable(WrongThread) on every thread (a lane worker's fill must never run off-thread by
+// default); for the CPU lane reads below an undeclared render thread still counts every thread as the render thread. CPU forms are
 // Acquire-able from ANY thread and pinned; a lane slot read is render-thread state, so off the render thread a lane CPU
 // product is served from its PUBLISHED bytes (copied out through the lane lease, counted reusedLaneCopy, never recomputed);
 // a GPU form and a render-thread-bound fill (OwnerFill::renderThreadOnly: the lane's CPU live computes) asked off the render
@@ -407,7 +409,8 @@ public:
     	return optionalFillsAllowed_;
     }
 
-    // The render thread (the skeleton, every Begin). Not declared = every thread counts as the render thread.
+    // The render thread (the skeleton, every Begin). Not declared: CPU lane reads treat every thread as the render thread
+    // (OnRenderThread), but GPU forms and renderThreadOnly fills are WrongThread on every thread (DeclaredRenderThread).
     void SetRenderThread(std::thread::id id) {
     	std::lock_guard<std::mutex> g(mutex_);
     	renderThread_ = id;
@@ -811,6 +814,12 @@ private:
         return renderThread_ == std::thread::id() || renderThread_ == std::this_thread::get_id();
     }
 
+    // True only when the render thread was declared AND this is it: the gate of GPU forms and renderThreadOnly fills.
+    bool OnDeclaredRenderThreadLocked() const
+    {
+        return renderThread_ != std::thread::id() && renderThread_ == std::this_thread::get_id();
+    }
+
     void RefreshHasAheadDemandsLocked();
 
     Registration Register(ProductId id, AcquireForm form, const std::string& unit, OwnerFill fill, bool replace);
@@ -880,7 +889,7 @@ private:
     std::map<uint32_t, OwnerFill> laneOwners_;    // the bound lane's fills (precedence while bound)
     std::atomic<bool> hasAheadDemands_{ false };  // K#10: mirrors unconditional ActiveAheadDemands() non-empty
     std::atomic<bool> hasConditionalAhead_{ false };  // B-04: at least one fill declares aheadDepth > 0 with aheadActive predicate
-    std::thread::id renderThread_;                // none = every thread counts as the render thread
+    std::thread::id renderThread_;                // none = CPU lane reads treat every thread as the render thread; GPU / renderThreadOnly = WrongThread
     uint64_t laneBinds_ = 0;
     uint64_t seals_ = 0;
     // The queue window (SetWindow; design s2.3).

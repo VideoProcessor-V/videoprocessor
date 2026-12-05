@@ -396,6 +396,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
     const Key key{ id, seq, uint8_t(form), v };
     const bool renderThread = OnRenderThreadLocked();
+    const bool declaredRenderThread = OnDeclaredRenderThreadLocked();
 
     // Re-entrancy: an owner fill on this thread asking THIS memo for the key it is filling would wait for itself.
     for (const FillingKey& k : FillingOnThisThread())
@@ -403,7 +404,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             return Fail(counters_[id], id, seq, AcquireCause::Reentrant);
 
     // GPU forms are render thread (their textures and fences are the render GPU device's).
-    if (form == AcquireForm::Gpu && !renderThread)
+    if (form == AcquireForm::Gpu && !declaredRenderThread)
         return Fail(counters_[id], id, seq, AcquireCause::WrongThread);
 
     // G2 (a'): off the render thread, a lane CPU product's PUBLISHED bytes (copied out through its lease).
@@ -561,7 +562,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     if ((v.Axes() & ~ow->variantAxes) != 0u || v.precision == kPrecisionFloat16)  // float16 is not 12-bit safe: every owner declines it, visibly (N2)
         return Fail(c, id, seq, AcquireCause::VariantUndeclared);
-    if (ow->renderThreadOnly && !renderThread)
+    if (ow->renderThreadOnly && !declaredRenderThread)
         return Fail(c, id, seq, AcquireCause::WrongThread);
     uint64_t reserve = 0;
     const bool allowViewOnly = ow->view || ow->hybridViewOrOwned;
