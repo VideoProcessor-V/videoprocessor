@@ -1,0 +1,136 @@
+# Copyright(C) 2026 VP-V contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Excerpt cut verbatim (no edits) from a REAL harness run, for tools/test_check_ldet_replay.py (P-TOOLS Item 3).
+# Source TRX: D:/codex/reviews-scratch/w6-fix/train1/a2-gpu-20261129-235825/a2-computeonce.trx (2026-11-29 23:59)
+# Run: Tests::RendererCaptureHarnessTests::ComputeOnceRealClipAcceptance, 2026-11-29 23:58:29 -05:00, RTX 3050 Ti Laptop
+# Lines: the first UnitTestResult StdOut, lines 1-130 (the [shipping-default] leg through its AFTER line).
+Compute-once unit U10 variant 0000000000000000 frames 260 calls 260 max/frame 1 dup-frames 0 callers std::thread::_Invoke<std::tuple<<lambda_ec15b8164051a48294c37bdf05542583> >,0>+0x11 [thread:56] @no-scope
+
+   Compute-once unit U12 variant 6bf95833c3dd63e6 frames 23 calls 23 max/frame 1 dup-frames 0 callers SourceResolutionMonitor::Monitor::Worker+0x270 [SourceResolutionMonitor.cpp:1706] @no-scope
+
+   Compute-once unit U13 variant 0000000000000000 frames 22 calls 22 max/frame 1 dup-frames 0 callers VpSkeleton::SkeletonMemo::Acquire+0x2198 [SkeletonAcquire.cpp:578] @no-scope
+
+   Compute-once unit U3 variant 6bf95833c3dd63e6 frames 263 calls 263 max/frame 1 dup-frames 0 callers <lambda_7a86b04492dc395561a4cfad67706022>::operator()+0x41f [P1CpuFill.cpp:294] @p1-cpu-fill:1
+
+   Compute-once unit U8 variant 6bf95833c3dd63e6 frames 1 calls 1 max/frame 1 dup-frames 0 callers Dejudder::MotionWarp::Estimate+0x948 [DejudderWarp.cpp:4271] @hub:PlanOutputs
+
+   Compute-once unit acquire:coding_evidence variant 11c304b725eb4482 frames 22 calls 22 max/frame 1 dup-frames 0 callers VpUnit::CodingEvidence::Hub::AcquireTiles+0x216 [CodingEvidence.cpp:589] @no-scope
+
+   Compute-once unit acquire:p1_half_luma variant 11c304b725eb4482 frames 262 calls 262 max/frame 1 dup-frames 0 callers <lambda_a0537e05d61271dda56e266c8276d0bc>::operator()+0xa3 [VectorEngine.cpp:231] @no-scope
+
+   Compute-once unit nvof.pair variant 0000000000000000 frames 260 calls 260 max/frame 1 dup-frames 0 callers MotionAhead::Producer::Process+0x726 [MotionAheadProducer.cpp:1005] @no-scope
+
+   Compute-once gpu owner capture_unpack passes 262 ms 0.211
+
+   Compute-once gpu owner dejudder passes 27 ms 0.000
+
+   Compute-once gpu owner extended_range passes 524 ms 0.938
+
+   Compute-once gpu owner motion_engine_nvof passes 260 ms 13.631
+
+   Compute-once gpu owner pathway:libplacebo_render passes 786 ms 0.380
+
+   Compute-once gpu owner rebase passes 23 ms 0.021
+
+   Compute-once gpu rule-unmatched "texture restore: cuts and fades" owner texture_restore unit U7
+
+   Compute-once gpu rule-unmatched "texture restore: tile statistics" owner texture_restore unit U4
+
+   Compute-once gpu rule-unmatched "texture restore: low bands" owner texture_restore unit U2
+
+   Compute-once gpu rule-unmatched "texture restore: half" owner texture_restore unit U3
+
+   Compute-once gpu rule-unmatched "adaptive downscale: measure" owner adaptive_downscale unit U5
+
+   Compute-once gpu rule-unmatched "deband: grain guard" owner deband unit U5
+
+   Compute-once gpu rule-unmatched "deband: grain split" owner deband unit U1
+
+   Compute-once gpu rule-unmatched "motion (D1" owner dejudder unit U10
+
+   Compute-once gpu rule-unmatched "VideoProcessor texture restore" owner texture_restore
+
+   Compute-once gpu rule-unmatched "VideoProcessor detail pulse" owner detail_pulse
+
+   Compute-once gpu rule-unmatched "VideoProcessor deband" owner deband
+
+   Compute-once gpu rule-unmatched "VideoProcessor occlusion mask" owner occlusion_mask
+
+   Compute-once gpu rule-unmatched "VideoProcessor de-judder: cache A" owner dejudder_cache
+
+   Compute-once gpu rule-unmatched "VP crossfade:" owner crossfade_mix
+
+   Compute-once gpu rule-unmatched "tone map" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "gamut map" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "colorspace conversion" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "error diffusion" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "deinterlacing" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "frame mixing" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "merging planes" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "overlay" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "draw border" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "peak detection" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "film grain" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "ICC 3DLUT" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "custom 1DLUT" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "custom 3DLUT" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "distortion" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "cone distortion" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "reshaping" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "feature extraction" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "blur downscale pass" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "blur upscale pass" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "oversample" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "bicubic" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "bilinear" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "nearest" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "hermite" owner pathway:libplacebo_render
+
+   Compute-once gpu rule-unmatched "gaussian" owner pathway:libplacebo_render
+
+   Compute-once not-instrumented U14 trail_compose: no implementation (TD shared function, not built) (trigger: the TD build package that adds it)
+
+   Compute-once not-instrumented U15 field_refine: RefinedFieldProducer unbound (Bound() false), no compute (trigger: the producer binding commit)
+
+   Compute-once not-instrumented U16 lighting_fit: no implementation (TD shared function, not built) (trigger: the TD build package that adds it)
+
+   Compute-once not-instrumented U18 codec_model: no implementation (TD shared function, not built) (trigger: the TD build package that adds it)
+
+   Compute-once not-instrumented U19 td_maps_view: read-only accessor, computes nothing (trigger: a compute added behind the view)
+
+   Compute-once not-instrumented U21 source_geometry: read-only view of P14g, computes nothing (trigger: a compute added behind the view)
+
+   Compute-once not-instrumented U22 motion_engine_instance: an instance, not a per-frame compute: the SK-MV one-engine guard (NvOpticalFlow::Sessions) counts it (trigger: a second engine type outside the guard)
+
+== compute-once [shipping-default] real clip: presented yes, 61 report rows; Compute-once summary units 8 duplicates 0 hidden-copies 0 gaps 0 gpu-frames 262 gpu-passes 1882 gpu-owners 6 gpu-unattributed 0 gpu-hidden-copies 0 gpu-rules 46 gpu-rules-matched 6 gpu-private-rules-matched 0 not-instrumented 7
+
+   Fallbacks engaged: refresh rate (kept 59.950 Hz for 23.976 Hz input: no matching display mode); picture precision (Stable 7.360 libplacebo lane: intermediate pictures are float16, below 12-bit (the Beta lane has float32))
+skeleton_queue_window: not fed: render-ahead depth (those terms read 0 until delivered)
+
+== compute-once [shipping-default] expected units: U3,U8,U10 (zero overrides; lane off per OD 11-29 (1); U3 via the no-lane P1CpuFill owner fill)
+
+== compute-once [shipping-default] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, gpu rules matched 6 (private 0), expected units missing: none

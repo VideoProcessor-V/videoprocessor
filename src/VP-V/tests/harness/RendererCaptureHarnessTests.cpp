@@ -6592,6 +6592,24 @@ namespace Tests
 				const long long hidden = field("hidden-copies");
 				const long long gpuHidden = field("gpu-hidden-copies");
 				const long long rulesMatched = field("gpu-rules-matched");
+				// P-TOOLS Item 3: the replay row carries the summary's private-rule and not-instrumented counts and the
+				// logged not-instrumented unit names, so tools/check_ldet_replay.py judges them on replay rows too.
+				const long long privateRulesMatched = field("gpu-private-rules-matched");
+				const long long notInstrumented = field("not-instrumented");
+				std::string notInstrumentedUnits;
+				long long notInstrumentedLines = 0;
+				const std::string notInstrumentedKey = "Compute-once not-instrumented ";
+				for (size_t i = from; i < r.log.size(); ++i)
+				{
+					const size_t at = r.log[i].find(notInstrumentedKey);
+					if (at == std::string::npos)
+						continue;
+					const size_t unitAt = at + notInstrumentedKey.size();
+					const size_t unitEnd = r.log[i].find_first_of(" :", unitAt);
+					const std::string unit = r.log[i].substr(unitAt, unitEnd == std::string::npos ? std::string::npos : unitEnd - unitAt);
+					notInstrumentedUnits += (notInstrumentedUnits.empty() ? "" : ",") + unit;
+					++notInstrumentedLines;
+				}
 
 				const std::string expect = RealClip::Env("VP_COMPUTE_ONCE_EXPECT").empty()
 					? std::string(c.expectUnits) : RealClip::Env("VP_COMPUTE_ONCE_EXPECT");
@@ -6632,6 +6650,9 @@ namespace Tests
 					+ " hidden-copies=" + std::to_string(hidden)
 					+ " gpu-hidden-copies=" + std::to_string(gpuHidden)
 					+ " gpu-rules-matched=" + std::to_string(rulesMatched)
+					+ " gpu-private-rules-matched=" + std::to_string(privateRulesMatched)
+					+ " not-instrumented=" + std::to_string(notInstrumented)
+					+ " not-instrumented-units=" + (notInstrumentedUnits.empty() ? std::string("none") : notInstrumentedUnits)
 					+ " expected=" + (checkedList.empty() ? std::string("none") : checkedList)
 					+ " missing=" + (missing.empty() ? std::string("none") : missing) + "\n").c_str());
 
@@ -6648,6 +6669,9 @@ namespace Tests
 				Assert::AreEqual(0LL, gaps, (wTag + L"Compute-once gaps must be 0").c_str());
 				Assert::AreEqual(0LL, hidden, (wTag + L"CPU hidden-copies must be 0").c_str());
 				Assert::AreEqual(0LL, gpuHidden, (wTag + L"GPU hidden-copies must be 0").c_str());
+				Assert::AreEqual(0LL, privateRulesMatched, (wTag + L"GPU private-copy rules matched must be 0").c_str());
+				Assert::AreEqual(notInstrumentedLines, notInstrumented,
+					(wTag + L"summary not-instrumented count must equal the logged not-instrumented lines").c_str());
 			}
 			computeOnceEnv.Clear();
 			if (executed == 0)

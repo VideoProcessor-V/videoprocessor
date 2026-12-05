@@ -1159,15 +1159,17 @@ namespace VideoProcessorTest
 				L"higher than the level only to hold max_cut_dip");
 			pairing.Reset(55);
 			Assert::AreEqual(55, pairing.DumpTarget(0.5, 1.26, 0.5, 59), L"already below the level: kept");
-			// During the fade-up CNTR never rises, and the need carries the bias.
+			// During the fade-up CNTR never rises, and (SCO-D-7, 12-05) it is never above the need: the residual
+			// descends to the smallest value that covers the unbiased need, at once.
 			pairing.Reset(56);
 			pairing.SetCeiling(56);
 			Assert::AreEqual(-1, pairing.Update(10.0, 1.0), L"no rise above the dump point");
-			pairing.SetBias(0.03);
 			const double light55 = pairing.Light(55);
-			Assert::AreEqual(-1, pairing.Update(light55 / 1.02, 1.0),
-				L"the bias keeps the residual a step higher (bright side)");
-			Assert::AreEqual(55, pairing.Update(light55 / 1.04, 1.0));
+			Assert::IsTrue(light55 / 1.02 > pairing.Light(54) && light55 / 1.04 > pairing.Light(54), L"both needs need 55");
+			Assert::AreEqual(55, pairing.Update(light55 / 1.02, 1.0),
+				L"down at once to 55, the smallest value covering the need (never a step above it)");
+			Assert::AreEqual(-1, pairing.Update(light55 / 1.04, 1.0), L"55 still covers the need: kept");
+			Assert::AreEqual(55, pairing.Contrast());
 		}
 
 		// 7c-2 (planner's answer 2, policy 9 "gain-shaped recovery"): with a
