@@ -868,10 +868,11 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
 
     // 15b A1: kP10cGrainSplitChroma is served by repair/grain_split (GrainSplitVariantOwner.h, Acquire owner fill)
     // for chroma planes 1 (Cb) and 2 (Cr); registered alongside kP10GrainSplit by GrainSplitOwnerModule.
+    // The chroma owner fill reads no P4 field: its picture/crop comes from the request facts, so no P4 input is declared
+    // (luma P10 reads P4 through the shared dispatcher's c.picture; chroma does not). It reads only the P13 source ring.
     ProductDecl c = Make(kP10cGrainSplitChroma, "grain.split.chroma", "grain split (chroma planes)", Backend::GpuCompute,
                          1, Tier::T1, content, Bit(kSettingsAnalysis));
     c.sourceFrame = true;
-    AddInput(c, kP4SourceStats, 0);
     AddInput(c, kP13SourceRing, 0);
     AddTerm(c, 1, compactChroma ? 16 : 32);   // Cb + Cr planes at half size: 2 x (8 | 16) B/px
     AddTerm(c, 5, 32);                  // block grids at 16 px of those planes: 2 x 16 B per block (both layouts)

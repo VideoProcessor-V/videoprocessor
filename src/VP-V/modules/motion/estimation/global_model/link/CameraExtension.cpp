@@ -17,6 +17,8 @@
 #include <DebugLog.h>
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
@@ -160,21 +162,21 @@ namespace Vpv
 
 		namespace
 		{
-			enum class SceneRead { Missing, Present };
+			enum class FrameDescribed { Missing, Present };
 
-			// What the frame-analysis store knows about frame `seq` (any thread: the store has its own mutex). Missing = no record at all
-			// (never begun, evicted); Present = a record, with `have` true only when its scene group was written (cut / fade known).
-			SceneRead ReadScene(FrameAnalysis::Store* store, uint64_t seq, bool& have, bool& cut, bool& fade, CameraModel::Rect* picture)
+			// The picture rectangle of frame `seq` from the store's IDENTITY group ONLY (any thread: the store has its own mutex). The
+			// picture is source identity, not a P4 / scene fact: this reads no scene group (cut / fade come from SceneFactsOf). Missing = no
+			// record at all (never begun, evicted); Present = a record (the picture is copied only when the identity group was measured).
+			FrameDescribed ReadIdentityPicture(FrameAnalysis::Store* store, uint64_t seq, CameraModel::Rect* picture)
 			{
-				have = cut = fade = false;
 				if (!store)
-					return SceneRead::Missing;
+					return FrameDescribed::Missing;
 				FrameAnalysis::Record rec;
 				const FrameAnalysis::ReadStatus status = store->Read(seq, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kIdentity, rec);
 				if (status == FrameAnalysis::ReadStatus::Missing)
-					return SceneRead::Missing;
+					return FrameDescribed::Missing;
 				if (status != FrameAnalysis::ReadStatus::Ok)
-					return SceneRead::Present;   // disabled or not measured: present without facts (counted by the caller)
+					return FrameDescribed::Present;   // disabled or not measured: present without a picture
 				if (picture && !rec.id.picture.Empty())
 				{
 					picture->left = rec.id.picture.left;
@@ -182,13 +184,32 @@ namespace Vpv
 					picture->right = rec.id.picture.right;
 					picture->bottom = rec.id.picture.bottom;
 				}
-				if ((rec.valid & FrameAnalysis::kScene) != 0)
+				return FrameDescribed::Present;
+			}
+
+			// cut / fade of frame `seq` from the SCENE PRODUCT (U7 over two P4 records acquired through the skeleton memo), never from the
+			// store's scene group. Render thread: SceneGroupOf (get-or-compute-and-publish through IExternalDemand -> SkeletonModule::SceneOf).
+			// Any other thread (the camera worker): SceneRecordReader::AcquireScene, which peeks the published product and, off the render
+			// thread, never fills it (MUST-9). False = not answered (cut / fade false): the caller counts it as sceneUnknown, visibly.
+			bool SceneFactsOf(const CameraHostState& st, uint64_t seq, bool& cut, bool& fade)
+			{
+				cut = fade = false;
+				const char* why = nullptr;
+				if (st.renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
 				{
-					have = true;
-					cut = rec.scene.cut;
-					fade = rec.scene.fade;
+					FrameAnalysis::Scene scene;
+					if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))
+						return false;
+					cut = scene.cut;
+					fade = scene.fade;
+					return true;
 				}
-				return SceneRead::Present;
+				VpSkeleton::SceneRecordReader::SceneVerdict verdict;
+				if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))
+					return false;
+				cut = verdict.cut;
+				fade = verdict.fade;
+				return true;
 			}
 
 			// The PairFactsProvider of the core (render thread: the engine is render-thread only). Timing stays with the producer's latched
@@ -206,8 +227,9 @@ namespace Vpv
 					facts.engineGx = g.x;
 					facts.engineGy = g.y;
 				}
-				bool have = false, cut = false, fade = false;
-				ReadScene(store, f.pairTo, have, cut, fade, &facts.picture);
+				bool cut = false, fade = false;
+				ReadIdentityPicture(store, f.pairTo, &facts.picture);
+				const bool have = SceneFactsOf(st, f.pairTo, cut, fade);
 				facts.cut = cut;
 				facts.fade = fade;
 				if (!have)
@@ -223,8 +245,9 @@ namespace Vpv
 			bool DescribeAhead(CameraHostState& st, FrameAnalysis::Store* store, const CameraLink::FieldCopy& f, CameraLink::PairDescription& d)
 			{
 				d = CameraLink::PairDescription();
-				bool have = false, cut = false, fade = false;
-				ReadScene(store, f.pairTo, have, cut, fade, &d.facts.picture);
+				bool cut = false, fade = false;
+				ReadIdentityPicture(store, f.pairTo, &d.facts.picture);
+				const bool have = SceneFactsOf(st, f.pairTo, cut, fade);
 				d.facts.cut = cut;
 				d.facts.fade = fade;
 				if (!have)
@@ -590,6 +613,7 @@ namespace Vpv
 				VpSkeleton::LaneLeaseSource p8Source = BindP8Storage(SkeletonDeclaresP8(), st.demand, host, st.lane.Source(VpSkeleton::kP8CameraLabels)).source;
 				st.labelFill.reset(new CameraLink::CameraLabelFill(p8Source, *st.core->Link(), *st.labelProducer));
 				st.labelFill->SetFieldSource(st.lane.Source(VpSkeleton::kCameraFitField));   // the field product's storage: P8's only field read
+				st.labelFill->SetP7Source(st.lane.Source(VpSkeleton::kP7CameraFit));         // P7's slot bytes: P8's only record read (no pool read)
 				st.lane.SetLabelFill(st.labelFill.get());
 				CameraLink::CameraLabelFill* fill = st.labelFill.get();
 				st.core->labelsProvider = [fill](uint64_t seq, CameraLink::CameraConsumer c, CameraLink::CameraLabelsView& out) {
@@ -604,10 +628,10 @@ namespace Vpv
 				// LOCK RULE: these run on the camera worker (the guide lane job): they read the store and the Indicator only, never
 				// renderMutex and never anything that waits for the render thread.
 				hooks.p4 = [sp, store, ind](uint64_t pair, CameraLink::PairContext& ctx) -> bool {
-					bool have = false, cut = false, fade = false;
-					if (ReadScene(store, pair, have, cut, fade, nullptr) == SceneRead::Missing)
+					bool cut = false, fade = false;
+					if (ReadIdentityPicture(store, pair, nullptr) == FrameDescribed::Missing)
 						return false;   // not described yet: the lane asks again, the live fill counts camera(N) as not ready in time
-					if (!have)
+					if (!SceneFactsOf(*sp, pair, cut, fade))
 						sp->sceneUnknown.fetch_add(1, std::memory_order_relaxed);
 					ctx.ancientStamp = ind->StampOf(pair).ancient;
 					ctx.cut = cut;
@@ -616,6 +640,7 @@ namespace Vpv
 					return true;
 				};
 				hooks.onRenderThread = [sp]() { return sp->renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id(); };
+				hooks.p7 = st.lane.Source(VpSkeleton::kP7CameraFit);   // the guide reads P7 from its slot (skip confirmation), not the pool
 				st.adapter.reset(new CameraLink::CameraGuidanceAdapter(*st.core, gs, hooks));
 				std::unique_ptr<CameraLink::IGuidanceCountsSource> counts;
 				if (st.gpu)

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "CameraLabelFill.h"
 #include "CameraFitFieldPod.h"
+#include "CameraRecordPool.h"
 #include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 
 namespace CameraLink
@@ -83,7 +84,27 @@ namespace CameraLink
 		return unreadable();
 	}
 
-	// The next frame the lane can produce: P7 and its fit field product published (the record is in the pool), P8 slot not yet used, not below the floor.
+	bool CameraLabelFill::ReadP7Record(uint64_t seq, CameraModel::CameraMotion& out) const
+	{
+		if (!m_p7Source)
+			return false;
+		const VpSkeleton::LaneLease pl = m_p7Source();
+		if (!pl.table || !pl.bytes || pl.generation != m_lease.generation)
+			return false;
+		VpSkeleton::SlotSet* p7 = pl.table->Find(VpSkeleton::kP7CameraFit);
+		if (!p7)
+			return false;
+		const VpSkeleton::ReadInfo a = p7->Read(seq, true);
+		if (a.kind != VpSkeleton::ReadInfo::Ring || a.index < 0)
+			return false;
+		const uint8_t* raw = pl.bytes->Ring(static_cast<size_t>(a.index));
+		if (!raw || !DecodeRecordPod(raw, pl.bytes->Bytes(), out))
+			return false;
+		const VpSkeleton::ReadInfo b = p7->Read(seq, true);   // the ring may have been recycled while it was copied
+		return b.kind == VpSkeleton::ReadInfo::Ring && b.index == a.index;
+	}
+
+	// The next frame the lane can produce: P7 and its fit field product published (the record is in the P7 slot), P8 slot not yet used, not below the floor.
 	bool CameraLabelFill::NextSeq(uint64_t* out)
 	{
 		Rebind();
@@ -103,7 +124,8 @@ namespace CameraLink
 				continue;
 			if (p8->StateOf(s) != VpSkeleton::SlotState::Empty && p8->StateOf(s) != VpSkeleton::SlotState::Released)
 				continue;
-			if (!m_link.CausalRecord(s))
+			CameraModel::CameraMotion p7Rec;
+			if (!ReadP7Record(s, p7Rec))
 				continue;
 			if (pf->StateOf(s) != VpSkeleton::SlotState::Published && pf->StateOf(s) != VpSkeleton::SlotState::Sealed)
 			{
@@ -233,16 +255,17 @@ namespace CameraLink
 		}
 		t.index = r.index;
 		const pl_tex tex = m_device.TextureOf(t);
-		const std::shared_ptr<const CameraModel::CameraMotion> rec = m_link.CausalRecord(seq);
-		if (!tex || !rec || !rec->blocks)
+		// The record is the P7 slot's (CRD3 POD): its block grid sizes the label view; a record without blocks is absent, counted.
+		CameraModel::CameraMotion rec;
+		if (!tex || !ReadP7Record(seq, rec) || rec.blockGridW <= 0 || rec.blockGridH <= 0)
 		{
 			m_counters.absent.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 		out.available = true;
 		out.tex = tex;
-		out.gridW = rec->blocks->gridW;
-		out.gridH = rec->blocks->gridH;
+		out.gridW = rec.blockGridW;
+		out.gridH = rec.blockGridH;
 		m_counters.served.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}

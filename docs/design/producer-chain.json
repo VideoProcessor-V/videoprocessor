@@ -1,9 +1,9 @@
 {
  "schema": 1,
  "counts": {
-  "R": 23,
-  "X": 6,
-  "N": 6,
+  "R": 29,
+  "X": 3,
+  "N": 2,
   "NP": 33
  },
  "products": [
@@ -204,10 +204,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       3832,
+       "inner->SetExternalFlow(std::move(externalFlow));"
+      ],
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       3833,
+       "externalFlow.reset();"
+      ]
+     ],
      "kind": "",
-     "note": "",
+     "note": "hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ExternalView (C3); flag ExternalView: C3",
      "interim": ""
     }
    ]
@@ -346,6 +357,7 @@
    "producer_files": [
     "motion/estimation/global_model/link/CameraExtension.cpp",
     "motion/estimation/global_model/link/CameraFitWorker.cpp",
+    "motion/estimation/global_model/link/CameraLinkCore.cpp",
     "motion/estimation/global_model/PairGlobalFill.h"
    ],
    "producer_text": "camera fit (CPU worker)",
@@ -360,26 +372,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       167,
-       "SceneRead ReadScene(FrameAnalysis::Store* store, uint64_t seq, bool& have, bool& cut, bool& fade, CameraModel:"
+       201,
+       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       210,
-       "ReadScene(store, f.pairTo, have, cut, fade, &facts.picture);"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraExtension.cpp",
-       227,
-       "ReadScene(store, f.pairTo, have, cut, fade, &d.facts.picture);"
+       208,
+       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))"
       ]
      ],
-     "kind": "outside-acquire",
-     "note": "",
+     "kind": "",
+     "note": "scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf)",
      "interim": ""
     },
     {
@@ -393,17 +400,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       245,
+       268,
        "if (!engine.FlowOf(seq, v))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       525,
+       548,
        "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       687,
+       712,
        "if (engine->SeedFieldOf(s, sf))"
       ]
      ],
@@ -438,20 +445,20 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       106,
-       "if (!m_link.CausalRecord(s))"
+       42,
+       "VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       236,
-       "const std::shared_ptr<const CameraModel::CameraMotion> rec = m_link.CausalRecord(seq);"
+       94,
+       "VpSkeleton::SlotSet* p7 = pl.table->Find(VpSkeleton::kP7CameraFit);"
       ]
      ],
-     "kind": "partial",
+     "kind": "",
      "note": "",
      "interim": ""
     },
@@ -466,12 +473,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       42,
+       43,
        "VpSkeleton::SlotSet* pf = lease.table->Find(VpSkeleton::kCameraFitField);"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       68,
+       69,
        "VpSkeleton::SlotSet* pf = fl.table->Find(VpSkeleton::kCameraFitField);"
       ]
      ],
@@ -492,7 +499,6 @@
    "shortQueueSubstitute": "kP7CameraFit",
    "lane": "L-B4",
    "producer_files": [
-    "motion/estimation/global_model/link/CameraLinkCore.cpp",
     "motion/estimation/global_model/link/CameraSmoother.cpp"
    ],
    "producer_text": "camera smoothing (CPU)",
@@ -509,25 +515,15 @@
       2
      ],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
-       "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       413,
-       "const bool have = m_pool->Get(seq, e, true);"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       545,
-       "if (m_pool->Get(f.seq, e, true))"
-      ],
-      [
-       "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       875,
-       "if (!m_pool->Get(seq, e))"
+       "motion/estimation/global_model/link/CameraSmoother.cpp",
+       398,
+       "VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);"
       ]
      ],
-     "kind": "outside-acquire",
+     "kind": "",
      "note": "",
      "interim": ""
     }
@@ -621,19 +617,6 @@
    "no_producer": false,
    "no_producer_owner": "L-B2; ProductCatalog flag Reserved, built with C10; 102b PRODUCER-NP-P10C (new row)",
    "edges": [
-    {
-     "input": "kP4SourceStats",
-     "lags": [
-      0
-     ],
-     "leads": [],
-     "declared": true,
-     "status": "N",
-     "evidence": [],
-     "kind": "",
-     "note": "",
-     "interim": ""
-    },
     {
      "input": "kP13SourceRing",
      "lags": [
@@ -1414,7 +1397,9 @@
    "shortQueueSubstitute": null,
    "lane": "L-B6",
    "producer_files": [
-    "motion/estimation/global_model/link/GuideLaneJob.cpp"
+    "motion/estimation/global_model/link/GuideLaneJob.cpp",
+    "motion/estimation/global_model/link/GuidanceScheduler.cpp",
+    "motion/estimation/global_model/link/CameraExtension.cpp"
    ],
    "producer_text": "camera guide (camera worker)",
    "reserved": false,
@@ -1428,8 +1413,14 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/GuidanceScheduler.cpp",
+       186,
+       "VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);"
+      ]
+     ],
      "kind": "",
      "note": "",
      "interim": ""
@@ -1441,10 +1432,21 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       201,
+       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       208,
+       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))"
+      ]
+     ],
      "kind": "",
-     "note": "",
+     "note": "P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9)",
      "interim": ""
     }
    ]
@@ -2092,10 +2094,6 @@
    ],
    [
     "kP4SourceStats",
-    "kP10cGrainSplitChroma"
-   ],
-   [
-    "kP4SourceStats",
     "kP11RegionBlockStats"
    ],
    [
@@ -2296,6 +2294,7 @@
    "kP0RebaseDecision",
    "kP13SourceRing",
    "kEdgeMap",
+   "kP10cGrainSplitChroma",
    "kP1HalfLuma",
    "kBandMemo",
    "kP2VectorPair",
@@ -2303,7 +2302,6 @@
    "kP3AnalysisField",
    "kP4SourceStats",
    "kP10GrainSplit",
-   "kP10cGrainSplitChroma",
    "kP10gGrainLevel",
    "kP11RegionBlockStats",
    "kCodingEvidence",
@@ -2335,6 +2333,7 @@
    "kP0RebaseDecision": 0,
    "kP13SourceRing": 0,
    "kEdgeMap": 1,
+   "kP10cGrainSplitChroma": 1,
    "kP1HalfLuma": 0,
    "kBandMemo": 1,
    "kP2VectorPair": 1,
@@ -2342,7 +2341,6 @@
    "kP3AnalysisField": 2,
    "kP4SourceStats": 1,
    "kP10GrainSplit": 2,
-   "kP10cGrainSplitChroma": 2,
    "kP10gGrainLevel": 3,
    "kP11RegionBlockStats": 3,
    "kCodingEvidence": 4,

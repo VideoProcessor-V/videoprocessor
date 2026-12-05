@@ -59,8 +59,9 @@ namespace CameraLink
 		virtual ~ICameraLink() {}
 		// The record P7 published AND the seal accepted for frame `seq` (null when late or absent).
 		virtual std::shared_ptr<const CameraModel::CameraMotion> SealedRecord(uint64_t seq) const = 0;
-		// The newest published record for `seq` regardless of the seal (diagnostics, the governor's skip confirmation, the context
-		// provider's flow resample).
+		// The newest published record for `seq` regardless of the seal (diagnostics, the context provider's flow resample).
+		// P-CAMERA-ACQUIRE: P8 (CameraLabelFill) and the guide's skip confirmation (GuidanceScheduler) read P7 from the P7 slot, not
+		// from here; the P7 owner's link core (SmoothedRecord / OnTimeRecord defaults) is the remaining production caller.
 		virtual std::shared_ptr<const CameraModel::CameraMotion> CausalRecord(uint64_t seq) const = 0;
 		// K9-1 (P9): the smoothed camera record for `seq` over N +- k (k = min(kMaxCameraLead, laneLead)); when the queue / lead
 		// is 0 or look-ahead neighbours have not arrived yet, returns the causal P7 record with `*smoothedOut = false` (or null when

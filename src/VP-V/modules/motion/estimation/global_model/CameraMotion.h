@@ -207,6 +207,9 @@ namespace CameraModel
 		uint32_t finalRefineCells = 0;
 		// Fit's absolute agreement threshold (3*sigma, source px; copied from BlockData::absThresholdPx and serialized in CRD2 P7 POD).
 		double absThresholdPx = 0.0;
+		// The block grid the fit's `blocks` has (the label texture is gridW x gridH). `blocks` itself is not in the P7 slot POD, so
+		// DecodeRecordPod (CRD3) restores the grid here; 0 = no blocks when encoded, or an older (CRD1 / CRD2) record.
+		int32_t blockGridW = 0, blockGridH = 0;
 	};
 
 	// Map a point (picture-centred, source px) through Params.

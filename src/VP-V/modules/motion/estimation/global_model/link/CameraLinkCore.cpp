@@ -1014,7 +1014,7 @@ namespace CameraLink
 			return false;
 		detail::Reader r(in, bytes);
 		const uint32_t magic = r.Get<uint32_t>();
-		if (!r.ok || (magic != kRecordPodMagic && magic != kRecordPodMagicV1))
+		if (!r.ok || (magic != kRecordPodMagic && magic != kRecordPodMagicV2 && magic != kRecordPodMagicV1))
 			return false;
 		CameraModel::CameraMotion x;
 		x.seq = r.Get<uint64_t>(); x.pairFrom = r.Get<uint64_t>(); x.pairTo = r.Get<uint64_t>(); x.pairSeconds = r.Get<double>();
@@ -1047,7 +1047,7 @@ namespace CameraLink
 		x.samples = r.Get<uint32_t>(); x.hypotheses = r.Get<uint32_t>(); x.costMicros = r.Get<int64_t>();
 		x.picture.left = r.Get<int32_t>(); x.picture.top = r.Get<int32_t>(); x.picture.right = r.Get<int32_t>(); x.picture.bottom = r.Get<int32_t>();
 		(void)r.Get<uint32_t>();
-		if (magic == kRecordPodMagic)
+		if (magic == kRecordPodMagic || magic == kRecordPodMagicV2)
 		{
 			x.verdictFlags = r.Get<uint8_t>();
 			x.layerFlags = r.Get<uint8_t>();
@@ -1069,6 +1069,13 @@ namespace CameraLink
 			s.dynCurvature = r.Get<double>(); s.dynRhoTemp = r.Get<double>();
 			s.rawShare = r.Get<double>(); s.shearEnergy = r.Get<double>(); s.dipoleTB = r.Get<double>(); s.dipoleLR = r.Get<double>();
 			x.absThresholdPx = r.Get<double>();
+		}
+		if (magic == kRecordPodMagic)
+		{
+			x.blockGridW = r.Get<int32_t>();
+			x.blockGridH = r.Get<int32_t>();
+			if (x.blockGridW < 0 || x.blockGridH < 0)
+				return false;
 		}
 		if (!r.ok)
 			return false;

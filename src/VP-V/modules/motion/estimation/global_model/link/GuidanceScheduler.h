@@ -25,6 +25,7 @@
 #include "GuidanceStatus.h"
 #include "MotionBenchWriter.h"
 
+#include <VP-V/core/LaneLease.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelMeasurement.h>
 
@@ -156,6 +157,9 @@ namespace CameraLink
 		// Re-checked when a STORED lane result is consumed (the slip can appear after the lane built it): (recordSeq, pairSeq) ->
 		// true = the pair spans a slip now. Render thread. Null = no re-check. At d = 0 recordSeq is the camera's pair start.
 		void SetSlipCheck(std::function<bool(uint64_t recordSeq, uint64_t pairSeq)> f) { m_slipCheck = std::move(f); }
+		// The P7 product's bytes (Lease(kP7CameraFit)): the guide reads P7's record from the P7 slot (ReadP7Reason), not from the link's
+		// record pool. Render thread (set at Attach). Null = no slot to read: the skip confirmation cannot judge (as with no record).
+		void SetP7Source(VpSkeleton::LaneLeaseSource source) { m_p7Source = std::move(source); }
 
 		// Camera worker: right after the on-time Fit(N) once P4(N) is published. Stores the result unless the render already asked.
 		// Published: stored for the render. NotReady: camera(N) is not on time or P4(N) is not there yet (nothing stored).
@@ -219,6 +223,10 @@ namespace CameraLink
 		std::atomic<uint64_t> m_lanePublished{ 0 }, m_laneDiscarded{ 0 };   // the camera worker's counters
 		uint64_t m_epoch = 0;                       // under m_mutex: bumped by a discontinuity / new settings; a lane result of an old epoch is never stored
 		std::function<bool(uint64_t, uint64_t)> m_slipCheck;
+		VpSkeleton::LaneLeaseSource m_p7Source;
+		// P7(seq)'s verdict reason from the P7 slot (the slot's POD decoded with DecodeRecordPod, the slot re-read after the copy).
+		// False: no P7 source, an unpublished slot or an undecodable record. Render thread.
+		bool ReadP7Reason(uint64_t seq, CameraModel::Reason& reason) const;
 		RefusalHold m_hold;
 		double m_narrowIdleRemaining = 0;   // measured seconds the narrow-idle entry is still held
 		std::string m_rejectedText, m_gpuNotAppliedText;

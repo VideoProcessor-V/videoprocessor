@@ -4,7 +4,7 @@
 
 Machine-checked (refs/129 L-PROD). R = read shape found (a regex hit on the owner fill, NOT proven Acquire); X = it recomputes it privately or reads it outside Acquire; N = declared but never read; NP = the product has no production producer. Fix owners are the lanes of refs/129. Counts count declared (product, input) pairs.
 
-Counts: R 23, X 6, N 6, NP 33.
+Counts: R 29, X 3, N 2, NP 33.
 
 | Product | Lane | Producer files | Input (lag/lead) | St | Evidence / note |
 |---|---|---|---|---|---|
@@ -13,20 +13,19 @@ Counts: R 23, X 6, N 6, NP 33.
 | **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:228; MotionAheadProducer.cpp:1117; MotionAheadProducer.cpp:1240 |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2691; DejudderWarp.cpp:2722; DejudderWarp.cpp:2725 / flag NotYetConsumed: C9 |
 | **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2691; DejudderWarp.cpp:2722; DejudderWarp.cpp:2725 / flag NotYetConsumed: C9 |
-|  |  |  | P2 | N |  |
+|  |  |  | P2 | R | DejudderWarp.cpp:3832; DejudderWarp.cpp:3833 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ExternalView (C3); flag ExternalView: C3 |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:447 |
 |  |  |  | P3 | R | RebaseOwnerFills.cpp:465 |
-| **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:167; CameraExtension.cpp:210; CameraExtension.cpp:227 |
-|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:245; CameraExtension.cpp:525; CameraExtension.cpp:687 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
-| **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:106; CameraLabelFill.cpp:236 |
-|  |  |  | P7f | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:68 |
-| **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:413; CameraLinkCore.cpp:545; CameraLinkCore.cpp:875 |
+| **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:268; CameraExtension.cpp:548; CameraExtension.cpp:712 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+| **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:94 |
+|  |  |  | P7f | R | CameraLabelFill.cpp:43; CameraLabelFill.cpp:69 |
+| **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraSmoother.cpp | P7 lead2 | R | CameraSmoother.cpp:398 |
 | **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:952; SkeletonGpuDispatcher.cpp:1076 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
 |  |  |  | P13 | R | GrainSplitVariantOwner.h:298; GrainSplitVariantOwner.h:348 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
-| **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P4 | N |  |
-|  |  |  | P13 | R | GrainSplitVariantOwner.h:298; GrainSplitVariantOwner.h:348 |
+| **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P13 | R | GrainSplitVariantOwner.h:298; GrainSplitVariantOwner.h:348 |
 | **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h | P10 | R | LaneGpuRegionKernel.cpp:580 |
 |  |  |  | P4 | R | LaneGpuRegionKernel.cpp:646 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
 |  |  |  | P13 | N | INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
@@ -58,8 +57,8 @@ Counts: R 23, X 6, N 6, NP 33.
 | **face.mask** face.mask | - | FaceMaskFill.h | (no inputs) | - | |
 | **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:322 |
 |  |  |  | P13 | R | GrainLevelGpu.h:283 |
-| **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
-|  |  |  | P4 | N |  |
+| **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>CameraExtension.cpp | P7 | R | GuidanceScheduler.cpp:186 |
+|  |  |  | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
 | **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2828 |
 |  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2850 |
 |  |  |  | P13 | R | SkeletonModule.cpp:372 |
@@ -117,5 +116,5 @@ Declared in Products.h but the producer does not read them yet. They still order
 
 Ordering edges are lag 0, lead 0, non-self (Registry::Validate's Kahn); lag > 0, lead and own-previous-frame edges are temporal. Acyclic: **yes**.
 
-Order: P7f(L0) , face.mask(L0) , P17(L0) , P0(L0) , P13(L0) , edge_map(L1) , P1(L0) , band_memo(L1) , P2(L1) , P2m(L1) , P3(L2) , P4(L1) , P10(L2) , P10c(L2) , P10g(L3) , P11(L3) , P16(L4) , P12(L4) , P5(L0) , P6(L3) , P7(L2) , P7g(L3) , P8(L3) , P9(L3) , P15(L5) , P15c(L5) , P3r(L4) , room_light(L0) , P14g(L1) , P14(L1) , td.anchor_pass(L4) , td.anchor_refs(L6) , td.blocks(L4) , td.delta(L5) , td.maps(L5) , td.memory(L5) , td.trail_summary(L5)
+Order: P7f(L0) , face.mask(L0) , P17(L0) , P0(L0) , P13(L0) , edge_map(L1) , P10c(L1) , P1(L0) , band_memo(L1) , P2(L1) , P2m(L1) , P3(L2) , P4(L1) , P10(L2) , P10g(L3) , P11(L3) , P16(L4) , P12(L4) , P5(L0) , P6(L3) , P7(L2) , P7g(L3) , P8(L3) , P9(L3) , P15(L5) , P15c(L5) , P3r(L4) , room_light(L0) , P14g(L1) , P14(L1) , td.anchor_pass(L4) , td.anchor_refs(L6) , td.blocks(L4) , td.delta(L5) , td.maps(L5) , td.memory(L5) , td.trail_summary(L5)
 
