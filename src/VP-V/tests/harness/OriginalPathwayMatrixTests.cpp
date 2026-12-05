@@ -99,6 +99,19 @@ namespace
 	std::mutex g_matrixLogMutex;
 	std::vector<std::string> g_matrixLog;
 
+	// SW-HARNESS item 9 (audit L-9): how this test's runs counted as presented. An off-screen run (the default window at
+	// -4000,-4000) is accepted on Bill's DXGI_STATUS_OCCLUDED "rendered_but_occluded=1" signal; only an on-screen run
+	// (VP_TEST_HARNESS_ONSCREEN=1) proves a live present. WriteMatrixResult reports the tally (MATRIX-PRESENTATION) and
+	// tools/run_original_pathway_matrix.ps1 keeps one on-screen record per tip from it. Reset after every test.
+	struct MatrixPresentationTally
+	{
+		size_t runs = 0;
+		size_t onscreenRuns = 0;
+		size_t live = 0;       // on screen and HasPresentedLiveFrame()
+		size_t occluded = 0;   // presented only through the off-screen occluded signal
+	};
+	MatrixPresentationTally g_matrixPresentation;
+
 	void __cdecl MatrixCaptureLog(const char* message)
 	{
 		std::lock_guard<std::mutex> guard(g_matrixLogMutex);
@@ -301,6 +314,7 @@ namespace
 
 	void ResetMatrixEnvDefaults()
 	{
+		g_matrixPresentation = MatrixPresentationTally{};
 		for (const wchar_t* name : kMatrixTestOwnedEnvVars)
 			SetBothEnvW(name, nullptr);
 		Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
@@ -1622,6 +1636,13 @@ namespace
 				result.Logged("rendered_but_occluded=1") &&
 				!result.captureMetadata.empty() &&
 				!result.Logged("Alpha dropped frame: reason=render_failed"));
+		++g_matrixPresentation.runs;
+		if (onscreen)
+			++g_matrixPresentation.onscreenRuns;
+		if (onscreen && presentedLive)
+			++g_matrixPresentation.live;
+		else if (result.presented && !presentedLive)
+			++g_matrixPresentation.occluded;
 		result.captureHash = ParseCaptureHash(result.captureMetadata);
 		result.stdDev = ComputeR10StdDev(result.captureMetadata);
 		return result;
@@ -1906,6 +1927,11 @@ namespace
 	{
 		Logger::WriteMessage((std::string("MATRIX-RESULT ") + testName + " identity_cases=" + std::to_string(identityCases) +
 			" identical=" + std::to_string(identical) + "\n").c_str());
+		// SW-HARNESS item 9: onscreen=1 only when every run of this test was on screen.
+		const MatrixPresentationTally& t = g_matrixPresentation;
+		const bool allOnScreen = t.runs > 0 && t.onscreenRuns == t.runs;
+		Logger::WriteMessage((std::string("MATRIX-PRESENTATION ") + testName + " onscreen=" + (allOnScreen ? "1" : "0") +
+			" live=" + std::to_string(t.live) + " occluded=" + std::to_string(t.occluded) + "\n").c_str());
 	}
 }
 
@@ -2595,6 +2621,147 @@ namespace Tests
 					failures += label + " [NegControl valid DV]: valid DV capture missing or degenerate; ";
 				else if (!billRes.captureHash.empty() && validDvRes.captureHash == billRes.captureHash)
 					failures += label + " [NegControl valid DV]: locked DV hash unexpectedly matched SDR-fallback hash; ";
+			}
+
+			// ---- SW-HARNESS item 8 (audit S10 N6): Bill's shipped shaders\ with a non-NLS shader profile ----
+			// tools/run_original_pathway_matrix.ps1 used to delete the transient shaders\ beside the test host, so no case
+			// ran with the shader folder Bill ships. It now stages Bill's shaders\ from <BillCommit> (blob-verified, fail
+			// closed) and names it in VP_TEST_BILL_SHADERS_STAGED; every case of this run sees it. This case selects Bill's
+			// own non-NLS profile (VideoProcessor.cfg @246353416 [shader.standard.adaptive_sharpen], hlsl_file "Adaptive
+			// sharpen.hlsl", copied verbatim): ours (Original) must handle it exactly as Bill does: the same pixels and the
+			// same "Alpha shaders:" outcome for the selector (both logs must show one, so the selection was processed, not
+			// ignored). The runner requires "MATRIX-BILL-SHADERS ... staged=1 ... identical=1".
+			{
+				const std::string label = "M-5f Bill shaders\\ + non-NLS profile SDR V210";
+				const std::string profile = "standard.adaptive_sharpen";
+				const char* const profileFile = "Adaptive sharpen.hlsl";
+				const std::string staged = MatrixEnvText("VP_TEST_BILL_SHADERS_STAGED");
+				bool stagedOk = false;
+				bool caseIdentical = false;
+				if (staged.empty())
+				{
+					// Outside the runner: reported; under VP_TEST_REQUIRE_ALL=1 (the runner sets it) a failure.
+					Logger::WriteMessage(("== " + label + ": VP_TEST_BILL_SHADERS_STAGED is not set; not compared\n").c_str());
+					if (MatrixEnvText("VP_TEST_REQUIRE_ALL") == "1")
+						failures += label + ": VP_TEST_BILL_SHADERS_STAGED is not set (the matrix runner stages Bill's shaders\\); ";
+				}
+				else
+				{
+					// The renderer DLLs read shaders\ beside the test host (GetModuleFileNameW(nullptr)): the staged
+					// folder must be that one, and it must hold the file the profile names.
+					std::vector<char> exeBuf(32768, '\0');
+					const DWORD exeLen = GetModuleFileNameA(nullptr, exeBuf.data(), static_cast<DWORD>(exeBuf.size()));
+					const std::string exePath(exeBuf.data(), exeLen < exeBuf.size() ? exeLen : 0);
+					const size_t exeSlash = exePath.find_last_of("\\/");
+					const std::string hostShaders = exeSlash == std::string::npos ? std::string() : exePath.substr(0, exeSlash) + "\\shaders";
+					// Both sides as long full paths (the runner's %TEMP% may reach the host as an 8.3 short path).
+					auto longPath = [](const std::string& path) {
+						std::vector<char> full(32768, '\0');
+						const DWORD n = GetFullPathNameA(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+						std::string out = (n > 0 && n < full.size()) ? std::string(full.data(), n) : path;
+						std::vector<char> lng(32768, '\0');
+						const DWORD m = GetLongPathNameA(out.c_str(), lng.data(), static_cast<DWORD>(lng.size()));
+						if (m > 0 && m < lng.size())
+							out.assign(lng.data(), m);
+						while (!out.empty() && (out.back() == '\\' || out.back() == '/'))
+							out.pop_back();
+						return out;
+					};
+					stagedOk = !hostShaders.empty() && _stricmp(longPath(hostShaders).c_str(), longPath(staged).c_str()) == 0 &&
+						GetFileAttributesA((hostShaders + "\\" + profileFile).c_str()) != INVALID_FILE_ATTRIBUTES;
+					if (!stagedOk)
+						failures += label + ": staged shaders\\ (" + staged + ") is not the test host's (" + hostShaders +
+							") or lacks " + profileFile + "; ";
+				}
+				if (stagedOk)
+				{
+					const std::string standardProfile =
+						"[shader.standard]\n"
+						"type: multi\n"
+						"label: Off\n"
+						"[shader.standard.adaptive_sharpen]\n"
+						"shader_type: custom\n"
+						"label: Adaptive Sharpen\n"
+						"stage: post_resize\n"
+						"order: 10\n"
+						"hlsl_file: Adaptive sharpen.hlsl\n";
+					SetBothEnvA("VP_TEST_SHADER_DIR", nullptr);
+					SetBothEnvA("VP_TEST_ENTRANCE_ONCE", nullptr);
+					SetBothEnvA("VP_TEST_ADAPTER", nullptr);
+					MatrixRunOptions billOpt;
+					billOpt.encoding = VideoFrameEncoding::V210;
+					billOpt.film = false;
+					billOpt.moving = false;
+					billOpt.plainConfig = true;
+					billOpt.rendererDll = billDll;
+					billOpt.extraConfig = pureBillConfig + standardProfile;
+					billOpt.shaderProfiles = { profile };
+					const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt);
+					CheckBillRunIdentity(billRes, billHash, label, failures);
+
+					SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
+					SetBothEnvA("VP_TEST_ADAPTER", nullptr);
+					MatrixRunOptions oursOpt = billOpt;
+					oursOpt.rendererDll.clear();
+					oursOpt.extraConfig = oursOriginalConfig + standardProfile;
+					const MatrixRunResult oursRes = ExecuteWithSingleRetry(oursOpt);
+
+					auto shaderOutcome = [](const MatrixRunResult& r) {
+						std::vector<std::string> lines;
+						for (const std::string& line : r.log)
+						{
+							const size_t at = line.find("Alpha shaders:");
+							if (at != std::string::npos && line.find("adaptive_sharpen") != std::string::npos)
+								lines.push_back(line.substr(at));
+						}
+						return lines;
+					};
+					const std::vector<std::string> oursOutcome = shaderOutcome(oursRes);
+					const std::vector<std::string> billOutcome = shaderOutcome(billRes);
+					Logger::WriteMessage(("== " + label + ": ours(original)=" + oursRes.captureHash + " (std=" +
+						std::to_string(oursRes.stdDev) + ", selected=" + (oursRes.shadersSelected ? "1" : "0") + ", outcome lines=" +
+						std::to_string(oursOutcome.size()) + "), bill=" + billRes.captureHash + " (std=" + std::to_string(billRes.stdDev) +
+						", selected=" + (billRes.shadersSelected ? "1" : "0") + ", outcome lines=" + std::to_string(billOutcome.size()) +
+						")\n").c_str());
+					for (const std::string& line : billOutcome)
+						Logger::WriteMessage(("   bill: " + line + "\n").c_str());
+
+					VerifyAdapterPair(
+						label,
+						"ours", oursRes.adapterName, oursRes.adapterParsed,
+						"bill", billRes.adapterName, billRes.adapterParsed,
+						std::string(),
+						failures);
+					if (oursRes.Logged("unified renderer configuration ignored:") || billRes.Logged("unified renderer configuration ignored:"))
+						failures += label + ": unified renderer configuration ignored; ";
+					if (!oursRes.presented || !billRes.presented)
+						failures += label + ": renderer failed to present frames; ";
+					if (billOutcome.empty())
+						failures += label + ": Bill logged no Alpha shaders outcome for " + profile + " (selection not processed); ";
+					if (oursOutcome != billOutcome)
+						failures += label + ": the Alpha shaders outcome for " + profile + " differs from Bill's; ";
+					if (oursRes.shadersSelected != billRes.shadersSelected)
+						failures += label + ": SelectShaderProfiles answered differently from Bill; ";
+					if (oursRes.captureHash.empty() || billRes.captureHash.empty())
+					{
+						failures += label + ": capture hash missing; ";
+					}
+					else
+					{
+						if (oursRes.stdDev <= kMinTenBitContrastStdDev || billRes.stdDev <= kMinTenBitContrastStdDev)
+							failures += label + ": degenerate uniform capture; ";
+						++identityCases;
+						caseIdentical = oursRes.captureHash == billRes.captureHash;
+						if (caseIdentical)
+							++identical;
+						else
+							failures += label + ": Original output with Bill's shaders\\ differs from Bill (" +
+								oursRes.captureHash + " vs " + billRes.captureHash + "); ";
+					}
+					caseIdentical = caseIdentical && !billOutcome.empty() && oursOutcome == billOutcome;
+				}
+				Logger::WriteMessage((std::string("MATRIX-BILL-SHADERS OriginalPathwayExtendedBillIdentity staged=") +
+					(stagedOk ? "1" : "0") + " profile=" + profile + " identical=" + (caseIdentical ? "1" : "0") + "\n").c_str());
 			}
 
 			WriteMatrixResult("OriginalPathwayExtendedBillIdentity", identityCases, identical);
