@@ -5,6 +5,8 @@
 #include <VP-V/tests/support/P11TestMemoRig.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/GrainGainProjection.h>
+#include <VP-V/tests/support/GrainVisibilityMeasure.h>
 
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/core/Ramp.h>
@@ -3323,6 +3325,183 @@ namespace TextureRestoreBandFromBaseNs
 				Assert::IsFalse(badIdxAcq.Ok(), L"Acquire with out-of-range factor index visibly declines");
 				Assert::IsFalse(memo.LastCause(VpSkeleton::kBandMemo).empty(), L"out-of-range factor decline reason is visible");
 				Assert::AreEqual(expectedFills, counters->fills.load(), L"out-of-range factor never increments fills");
+			}
+		}
+	};
+}
+
+// ---- P-TD E4 (ptd-spec.md; owner 12-05: grain may deviate only by a small measured amount, bounded +/-10 %, shown
+// invisible at viewing distance). Kind (a): PRODUCTION GPU texture_restore on the test device (WARP; sweep 03 N8:
+// never the CPU model), APIs of c9a7edae8 only. RED at c9a7edae8: the grain-part gain gG is capped only by the user cap.
+namespace TextureRestorePtdE4Ns
+{
+	using namespace TextureRestoreTestsNs;
+	using VpvTestSupport::GrainGainProjection::Rect;
+	using VpvTestSupport::GrainGainProjection::GainEstimate;
+
+	// Owner 12-05 (ptd-spec.md E4 / DECISIONS): +/-10 % grain-gain bound.
+	constexpr double kOwnerGrainGainBound = 0.10;
+
+	TEST_CLASS(TextureRestorePtdE4GpuTests)
+	{
+	public:
+		TEST_METHOD(PtdE4_TextureRestoreGpuGrainGainWithinOwnerBoundAndInvisible)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			std::mt19937 rng(12051u);
+			// Tiles: pure grain (flat), grain over strong mid-band texture, grain over a defocused area (3 px blur).
+			const Image tex = Scene(kW, kH, rng, 14.0);
+			const Image defocused = Blur(tex, 3.0);
+			Image picture(kW, kH, 500.0);
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 80; x < kW; ++x)
+					picture.at(x, y) = x < 168 ? tex.at(x, y) : defocused.at(x, y);
+			}
+			const Rect tiles[3] = { { 16, 16, 64, 112 }, { 104, 16, 152, 112 }, { 192, 16, 240, 112 } };
+			const char* tileNames[3] = { "pure grain", "grain over mid-band texture", "grain over defocus" };
+			const double sigma = 2.0 * kCode8;   // 2 8-bit codes of white grain
+			// Peak-held reference frame with 2x the grain energy (spec) and 6x (the case that reaches the user cap 2.0).
+			for (double refEnergy : { 2.0, 6.0 })
+			{
+				TextureRestore::Module module;
+				Image prevIn, prevOut;
+				double corrIn = 0.0;
+				double corrOut = 0.0;
+				int pairs = 0;
+				double worstDev = 0.0;
+				int changedFrames = 0;
+				std::string worstText;
+				double minLoud = 1e9;
+				double maxBound = 0.0;
+				double maxOut = 0.0;
+				std::string boundText;
+				std::string outText;
+				for (int t = 0; t < 7; ++t)
+				{
+					const Image g = Grain(kW, kH, sigma, false, rng);
+					Image src;
+					if (t == 0)
+					{
+						Image gRef = g;
+						for (double& v : gRef.v)
+							v *= std::sqrt(refEnergy);
+						src = Quantised(Sum(picture, gRef));
+					}
+					else if (t < 6)
+					{
+						src = Quantised(Sum(picture, g));
+					}
+					else
+					{
+						src = Image(kW, kH, 400.0);   // flat after grainy: nothing to scale
+					}
+					pl_tex inTex = UploadLuma(gpu, src);
+					Assert::IsNotNull(inTex);
+					TextureRestore::Params p = Frame(12000 + static_cast<uint64_t>(t), TextureRestore::kCapMax);
+					p.sceneReader = &NoCutReader;
+					pl_frame out{};
+					const bool ok = module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out);
+					Assert::IsTrue(ok, Wide(module.LastError()).c_str());
+					const Image res = Download(gpu, out.planes[0].texture);
+					pl_tex_destroy(gpu, &inTex);
+					if (t == 6)
+					{
+						Assert::AreEqual(0.0, MaxAbsDiff(res, src), L"E4: a flat frame after grainy frames is output bit-exact");
+						continue;
+					}
+					if (t == 0)
+						continue;
+					// Engagement (fail closed): the stage really ran on this frame and changed the picture.
+					if (MaxAbsDiff(res, src) > 0.0)
+						++changedFrames;
+					for (int k = 0; k < 3; ++k)
+					{
+						const GainEstimate e = VpvTestSupport::GrainGainProjection::ProjectGrainGain(src, res, g, tiles[k]);
+						const double excess = std::fabs(e.gain - 1.0) - 3.0 * e.se;
+						char text[256];
+						snprintf(text, sizeof(text), "E4 TR ref energy x%.0f frame %d %s: grain gain %.4f (se %.4f)",
+							refEnergy, t, tileNames[k], e.gain, e.se);
+						Logger::WriteMessage(text);
+						if (excess > worstDev)
+						{
+							worstDev = excess;
+							worstText = text;
+						}
+					}
+					if (t > 1)
+					{
+						corrIn += VpvTestSupport::GrainGainProjection::Corr(src, picture, prevIn, picture, tiles[0]);
+						corrOut += VpvTestSupport::GrainGainProjection::Corr(res, picture, prevOut, picture, tiles[0]);
+						++pairs;
+					}
+					prevIn = src;
+					prevOut = res;
+
+					// Visibility of the output's grain change on the pure-grain tile, after vs source, both distances.
+					using namespace VpvTestSupport::GrainVisibility;
+					const Rect& r0 = tiles[0];
+					const int cw = r0.x1 - r0.x0;
+					const int chh = r0.y1 - r0.y0;
+					const std::vector<double> a = VpvTestSupport::GrainGainProjection::Crop(res, r0);
+					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, r0);
+					Image loud = src;
+					Image bound = src;
+					for (size_t i = 0; i < loud.v.size(); ++i)
+					{
+						loud.v[i] += 0.5 * g.v[i];
+						bound.v[i] += kOwnerGrainGainBound * g.v[i];
+					}
+					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, r0);
+					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, r0);
+					for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+					{
+						const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+						for (const auto& dd : dists)
+						{
+							const VisibilityResult vOut = PooledDeltaE(a, s0, cw, chh, tr, dd[0], dd[1]);
+							const VisibilityResult vLoud = PooledDeltaE(l0, s0, cw, chh, tr, dd[0], dd[1]);
+							const VisibilityResult vBound = PooledDeltaE(b0, s0, cw, chh, tr, dd[0], dd[1]);
+							char vt[256];
+							snprintf(vt, sizeof(vt), "E4 TR %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
+								TransferName(tr), dd[0], dd[1], t, vOut.p99, vBound.p99, vLoud.p99);
+							Logger::WriteMessage(vt);
+							if (vLoud.p99 < minLoud)
+								minLoud = vLoud.p99;
+							if (vBound.p99 > maxBound)
+							{
+								maxBound = vBound.p99;
+								boundText = vt;
+							}
+							if (vOut.p99 > maxOut)
+							{
+								maxOut = vOut.p99;
+								outText = vt;
+							}
+						}
+					}
+				}
+				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
+				Assert::IsTrue(changedFrames > 0, L"E4 engagement: texture_restore left every frame untouched");
+				corrIn /= (std::max)(pairs, 1);
+				corrOut /= (std::max)(pairs, 1);
+				const double nTile = static_cast<double>((tiles[0].x1 - tiles[0].x0) * (tiles[0].y1 - tiles[0].y0));
+				char ct[200];
+				snprintf(ct, sizeof(ct), "E4 TR ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
+				Logger::WriteMessage(ct);
+				// Lag-1: the output grain is not smoothed over time (3-sigma sampling bound of a correlation estimate, 1/sqrt(n)).
+				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nTile), Wide(ct).c_str());
+				if (!(minLoud >= VpvTestSupport::GrainVisibility::kOneJndDeltaEItp))
+					Assert::Fail(L"E4 visibility measurement is NON-DISCRIMINATING (1.5x grain below 1 JND): no pass claimed");
+				// The defect: grain amplitude after / source within the owner's +/-10 % (+ 3 se projection noise).
+				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, Wide("E4 grain gain outside +/-10 %: " + worstText).c_str());
+				// Owner rule: the bounded deviation is invisible (calibration: the +10 % bound itself; then the output).
+				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
+					Wide("E4: the owner +10% grain bound is visible: " + boundText).c_str());
+				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp, Wide("E4: output grain change visible: " + outText).c_str());
+				module.Release(gpu);
 			}
 		}
 	};
