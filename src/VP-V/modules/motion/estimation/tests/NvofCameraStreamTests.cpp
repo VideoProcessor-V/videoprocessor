@@ -8,7 +8,8 @@
 // Red proofs (spec p-nvof-split-spec.md, section Red):
 //   A  camera pairs are requested unhinted (CPU: NvofOneEngineGuardTests.cpp; hardware: here);
 //   B  shared (de-judder) pairs stay hinted while the camera is on (CPU: NvofOneEngineGuardTests.cpp; hardware: here);
-//   C  a failure to open the second session is visible (catalog CPU + producer CPU + VectorEngine hardware: here);
+//   C  a failure to open the second session (forced, or refused by the VRAM governor) is visible (CPU + hardware: here);
+//   camera-seed-only (bridge seed and ahead pair from the camera stream only): CameraLiveWiringTests.cpp;
 //   D  session counting (CPU: NvofOneEngineGuardTests.cpp; hardware: exactly one Engine, at most one Camera, per-pair ms logged: here).
 // Hardware tests (VP_TEST_GPU=hardware, VP_TEST_ADAPTER=NVIDIA): skipped ONLY when nvofapi64.dll or the optical-flow engine is
 // missing (NvOpticalFlow's own words: "nvofapi64.dll not found" / "no optical flow engine"); any other error fails.
@@ -60,7 +61,7 @@ namespace VideoProcessorTest
 
 		inline const char* StateName(CameraState s)
 		{
-			return s == CameraState::Open ? "Open" : s == CameraState::Failed ? "Failed" : "NotWanted";
+			return s == CameraState::Open ? "Open" : s == CameraState::Failed ? "Failed" : s == CameraState::Opening ? "Opening" : "NotWanted";
 		}
 
 		// False = skipped (no driver library). With the library present, a missing NVIDIA adapter or a device failure FAILS.
@@ -240,6 +241,202 @@ namespace VideoProcessorTest
 				return false;
 			}
 		};
+
+		// The camera-session seams the C tests drive (spec 4 and 5; the integrator's round 2 names).
+		enum class Seam { None, OpenFails, VramShort };
+
+		inline void ApplySeam(Producer& p, Seam seam)
+		{
+			if (seam == Seam::OpenFails)
+				p.FailCameraSessionOpenForTest(true);   // the next open fails with "forced by test"
+			if (seam == Seam::VramShort)
+				p.ForceCameraVramShortForTest(true);    // the governor refuses the camera rings: "video memory (VRAM)"
+		}
+
+		// What one camera-wanted run through VectorEngine observed. "At failure" = the first UpdateVectorEngine that saw
+		// CameraSession() == Failed before AND after the call (so the engine's gate and entry were decided on the failed state).
+		struct EnginePhase
+		{
+			bool skipped = false;
+			bool failureSeen = false;
+			bool gatedAtFailure = false, entryAtFailure = false;
+			std::string errorAtFailure, entryReasonAtFailure;
+			unsigned long long pairsAtFailure = 0, hintedAtFailure = 0;
+			unsigned long long sharedHintedAfterFailure = 0;   // shared pairs run with the temporal hints after the failure was seen
+			unsigned long long sharedHintedTotal = 0;
+			Producer::Stats endStats;
+			CameraState endState = CameraState::NotWanted;
+			std::string endError;
+			bool endGated = true, entryEverEngaged = false;
+			const FallbackCatalog::Decision* lastHints = nullptr;   // into host.decisions (not resized after the run)
+			RecordingHost host;
+		};
+		using CpuPhase = EnginePhase;
+		using HardwarePhase = EnginePhase;
+
+		inline std::string CameraEntryId() { return FallbackCatalog::NvofCameraSession(true, false, "x").id; }
+		inline std::string HintsEntryId() { return FallbackCatalog::NvofTemporalHints(false, true, false, true).id; }
+
+		inline void CameraWantedInputs(VpMotion::VectorEngine& engine, VectorDemand::Input& in, VpMotion::VectorEngine::UpdateFacts& facts)
+		{
+			in.enabled = true;
+			in.slotsRun = true;
+			in.queueAheadCapacity = 4;
+			facts.vectorDemandSetting = true;
+			facts.opticalFlow = true;
+			engine.SetCameraFitWanted(true);
+		}
+
+		// One UpdateVectorEngine with the failure observation around it; `hinted` = the shared hinted count so far.
+		inline void UpdateAndObserve(VpMotion::VectorEngine& engine, Producer& producer, const VectorDemand::Input& in,
+			const VpMotion::VectorEngine::UpdateFacts& facts, EnginePhase& ph, unsigned long long pairs, unsigned long long hinted)
+		{
+			const CameraState before = producer.CameraSession();
+			engine.UpdateVectorEngine(in, facts, ph.host);
+			const CameraState after = producer.CameraSession();
+			if (ph.failureSeen || before != CameraState::Failed || after != CameraState::Failed)
+				return;
+			ph.failureSeen = true;
+			ph.gatedAtFailure = engine.motionCameraGated;
+			ph.errorAtFailure = producer.CameraSessionError();
+			const FallbackCatalog::Decision* d = ph.host.Last(CameraEntryId());
+			ph.entryAtFailure = d && d->engaged;
+			ph.entryReasonAtFailure = d ? d->reason : std::string();
+			ph.pairsAtFailure = pairs;
+			ph.hintedAtFailure = hinted;
+		}
+
+		inline void EndPhase(VpMotion::VectorEngine& engine, Producer& producer, EnginePhase& ph)
+		{
+			ph.endStats = producer.GetStats();
+			ph.endState = producer.CameraSession();
+			ph.endError = producer.CameraSessionError();
+			ph.endGated = engine.motionCameraGated;
+			ph.entryEverEngaged = ph.host.EverEngaged(CameraEntryId());
+			ph.lastHints = ph.host.Last(HintsEntryId());
+		}
+
+		// CPU: a StartForTest producer (its camera session simulated) published into a real VectorEngine. TestEngine::onPairContinuous
+		// reports the SHARED stream's hints decision for every pair (MotionAheadProducer.cpp ProcessJobForTest).
+		inline void RunCpuPhase(Seam seam, EnginePhase& ph)
+		{
+			auto producer = std::make_shared<Producer>();
+			auto hinted = std::make_shared<std::atomic<unsigned long long>>(0);
+			auto pairs = std::make_shared<std::atomic<unsigned long long>>(0);
+			auto engineSeam = std::make_shared<Producer::TestEngine>();
+			engineSeam->job = [](uint64_t, uint64_t) { return true; };
+			engineSeam->onPairContinuous = [hinted, pairs](uint64_t, bool continuous) {
+				pairs->fetch_add(1);
+				if (continuous)
+					hinted->fetch_add(1);
+			};
+			Assert::IsTrue(producer->StartForTest(engineSeam), L"test producer started");
+			producer->SetTemporalHints(Producer::HintConsumer::Camera, false);   // independent of the environment opt-in
+			producer->SetTemporalHints(Producer::HintConsumer::Other, true);
+			ApplySeam(*producer, seam);
+			VpMotion::VectorEngine engine;
+			engine.PublishProducer(producer);
+			VectorDemand::Input in;
+			VpMotion::VectorEngine::UpdateFacts facts;
+			CameraWantedInputs(engine, in, facts);
+			constexpr uint64_t kFrames = 24;
+			for (uint64_t seq = 1; seq <= kFrames; ++seq)
+			{
+				UpdateAndObserve(engine, *producer, in, facts, ph, pairs->load(), hinted->load());
+				producer->Submit(seq, 1, AnalysisLumaSource());
+				WaitUntil([&] { return producer->CameraSession() != CameraState::Opening; }, 500);
+				WaitUntil([&] { return pairs->load() + 1 >= seq; }, 500);   // the job ran (the first frame has no pair)
+			}
+			UpdateAndObserve(engine, *producer, in, facts, ph, pairs->load(), hinted->load());
+			EndPhase(engine, *producer, ph);
+			ph.sharedHintedTotal = hinted->load();
+			ph.sharedHintedAfterFailure = ph.failureSeen ? hinted->load() - ph.hintedAtFailure : 0;
+			producer->Stop();
+			engine.PublishProducer(nullptr);
+		}
+
+		// Hardware: the real producer through VectorEngine::PlanProducer (as WarmEngineThroughThePlan... does), 2 s of 24p frames.
+		inline void RunHardwarePhase(pl_gpu plgpu, const Pan& pan, Seam seam, EnginePhase& ph)
+		{
+			VpMotion::VectorEngine engine;
+			std::atomic<bool> lowLatency{ false };
+			std::atomic<size_t> queued{ 8 };
+			VpMotion::VectorEngine::ProducerInputs pin;
+			pin.lowLatency = &lowLatency;
+			pin.queuedFutureFrames = &queued;
+			pin.opticalFlow = true;
+			pin.motionAheadFrames = 4;
+			pin.generalRateFixes = true;
+			pin.sourceHz = 24.0;
+			pin.gpu = plgpu;
+			pin.dejudderPresent = true;
+			pin.dejudderCanEngage = true;
+			pin.dejudderEstimating = true;
+			VectorDemand::Input in;
+			VpMotion::VectorEngine::UpdateFacts facts;
+			CameraWantedInputs(engine, in, facts);
+			const Producer* first = nullptr;
+			std::shared_ptr<Producer> producer;
+			uint64_t submitted = 0;
+			constexpr uint64_t kFrames = 48;   // 2 s of 24p: the failure is seen early, the rest shows the shared pairs going on
+			for (uint64_t n = 1; n <= kFrames; ++n)
+			{
+				engine.PlanProducer(pin);
+				producer = engine.LoopProducer();
+				if (!producer)
+				{
+					ph.skipped = EngineMissing(engine.motionProducerStartError);
+					if (!ph.skipped)
+						Assert::Fail(Wide("the producer did not start: " + engine.motionProducerStartError).c_str());
+					return;
+				}
+				if (!first)
+				{
+					first = producer.get();
+					producer->SetTemporalHints(Producer::HintConsumer::Camera, false);   // independent of the environment opt-in
+					ApplySeam(*producer, seam);   // before the first UpdateVectorEngine sets the camera consuming
+				}
+				Assert::IsTrue(producer.get() == first, L"the producer was not restarted (a restart would lose the test seam)");
+				const Producer::Stats now = producer->GetStats();
+				UpdateAndObserve(engine, *producer, in, facts, ph, now.pairs, now.hintedPairs);
+				const int depth = engine.motionAheadDepth.load(std::memory_order_acquire);
+				while (depth > 0 && submitted < n + static_cast<uint64_t>(depth))
+				{
+					++submitted;
+					producer->Submit(submitted, engine.motionValidity.StreamGeneration(), pan.Frame(static_cast<int>(submitted)));
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(42));   // one 24p period
+			}
+			if (producer->GetStats().pairs == 0 && EngineMissing(producer->Error()))
+			{
+				ph.skipped = true;
+				return;
+			}
+			EndPhase(engine, *producer, ph);
+			ph.sharedHintedTotal = ph.endStats.hintedPairs;
+			ph.sharedHintedAfterFailure = ph.failureSeen ? ph.endStats.hintedPairs - ph.hintedAtFailure : 0;
+		}
+
+		// The visible-failure contract (spec 4 + 6), identical for the forced open failure and the VRAM refusal.
+		inline void AssertVisibleFailure(const EnginePhase& ph, const char* errorWords)
+		{
+			Assert::IsTrue(ph.failureSeen, L"CameraSession() == Failed was never reported across an UpdateVectorEngine");
+			Assert::IsTrue(ph.errorAtFailure.find(errorWords) != std::string::npos,
+				Wide("CameraSessionError() names the cause: " + ph.errorAtFailure).c_str());
+			Assert::IsTrue(ph.gatedAtFailure, L"the camera fit is gated while its session failed");
+			Assert::IsTrue(ph.entryAtFailure, L"the NvofCameraSession entry is engaged (never silent)");
+			Assert::IsTrue(ph.entryReasonAtFailure.find(ph.errorAtFailure) != std::string::npos,
+				Wide("the entry names the error: " + ph.entryReasonAtFailure).c_str());
+			Assert::IsTrue(ph.sharedHintedAfterFailure > 0, L"the shared pairs go on, hinted, after the camera session failed");
+		}
+
+		inline void AssertOpenControl(const EnginePhase& ph)
+		{
+			Assert::IsTrue(ph.endState == CameraState::Open, Wide("negative control: camera session Open (" + ph.endError + ")").c_str());
+			Assert::IsFalse(ph.endGated, L"negative control: the camera fit is not gated");
+			Assert::IsFalse(ph.entryEverEngaged, L"negative control: no NvofCameraSession entry");
+			Assert::IsTrue(ph.sharedHintedTotal > 0, L"negative control: the shared pairs are hinted");
+		}
 	}
 
 	TEST_CLASS(NvofCameraStreamTests)
@@ -383,18 +580,23 @@ namespace VideoProcessorTest
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations());
 
 			const auto perPair = [](const StreamRun& r) { return r.stats.pairs ? r.stats.pairMsSum / static_cast<double>(r.stats.pairs) : 0.0; };
-			char line[400];
+			// The camera session's own time per run (Stats::cameraPairMsSum / cameraPairs), logged for the record (no bar: a measurement).
+			const double cameraPerPair = on.stats.cameraPairs ? on.stats.cameraPairMsSum / static_cast<double>(on.stats.cameraPairs) : 0.0;
+			Assert::IsTrue(on.stats.cameraPairMsSum > 0.0, L"the camera session's own time is measured");
+			Assert::AreEqual(0.0, off.stats.cameraPairMsSum, L"negative control: camera off, no camera session time");
+			char line[512];
 			std::snprintf(line, sizeof(line),
-				"NVOF session cost 1920x1080 (engine half size), %d pairs: camera ON shared engine %.3f ms/pair (last %.3f), wall %.3f ms/pair; "
-				"camera OFF shared engine %.3f ms/pair (last %.3f), wall %.3f ms/pair; camera stream wall cost %.3f ms/pair\n",
-				N, perPair(on), on.stats.lastPairMs, on.wallMsPerPair, perPair(off), off.stats.lastPairMs, off.wallMsPerPair,
-				on.wallMsPerPair - off.wallMsPerPair);
+				"NVOF session cost 1920x1080 (engine half size), %d pairs: camera session %.3f ms/pair (%llu runs); camera ON shared engine "
+				"%.3f ms/pair (last %.3f), wall %.3f ms/pair; camera OFF shared engine %.3f ms/pair (last %.3f), wall %.3f ms/pair\n",
+				N, cameraPerPair, on.stats.cameraPairs, perPair(on), on.stats.lastPairMs, on.wallMsPerPair, perPair(off),
+				off.stats.lastPairMs, off.wallMsPerPair);
 			Logger::WriteMessage(line);
 		}
 
 		// Spec 2 + 5 (hardware): the camera session is closed when the camera stops consuming (the shared engine stays), and while it is
-		// open its rings are declared to the VRAM governor as a SHEDDABLE user (not the producer's fixed T0), withdrawn on close.
-		// Bar: the camera engine's own flow + cost textures for both directions are at least gridW * gridH * (2 * 4 B flow + 2 * 1 B cost)
+		// open its rings are declared to the VRAM governor as a SHEDDABLE user (kUserNvofCamera, not the producer's fixed T0), withdrawn on
+		// close. The session closes at the worker's NEXT pair after the camera stops consuming, so pairs are run before the close is checked.
+		// Bar: the camera engine's own flow + cost textures for both directions, exactly gridW * gridH * 2 * (4 B flow + 1 B cost)
 		// (NvOpticalFlow FlowFormat R16G16_SINT, CostFormat R8_UINT; it reuses the shared luma inputs, so no input bytes are required).
 		// Fails on the base: no camera session ever opened (the wait for Open fails) and no sheddable optical-flow user was declared.
 		// Negative control: after the camera stops, no camera session, no sheddable user, and the camera counter stops.
@@ -421,8 +623,11 @@ namespace VideoProcessorTest
 				uint64_t held = 0;
 				for (const VpSkeleton::VramUser& u : s.users)
 				{
-					if (u.tier == VpSkeleton::Tier::T0 || u.levels.size() < 2 || u.levels.back() != 0)
-						continue;   // fixed / protected users (the producer's T0 ring) are not the camera's sheddable ring
+					if (u.id != VpSkeleton::kUserNvofCamera)
+						continue;
+					// Sheddable (spec 5): below the shared engine's fixed T0, with a shed level of 0 bytes.
+					Assert::IsTrue(u.tier != VpSkeleton::Tier::T0 && u.levels.size() >= 2 && u.levels.back() == 0,
+						L"the camera ring is a sheddable user, never the producer's protected fixed T0");
 					for (const auto& h : s.heldById)
 						if (h.first == u.id)
 							held += h.second;
@@ -463,11 +668,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(WaitUntil([&] { return producer.CameraSession() == CameraState::Open; }, 3000),
 				Wide(std::string("camera session ") + StateName(producer.CameraSession()) + ": " + producer.CameraSessionError()).c_str());
 			Assert::AreEqual(1, Sessions::Open(SessionKind::Camera, gpu), L"camera consuming: its session is open");
-			const uint64_t minRing = static_cast<uint64_t>(gridW) * static_cast<uint64_t>(gridH) * (2u * 4u + 2u * 1u);
-			Assert::IsTrue(minRing > 0);
+			// The camera session's own textures: per direction one flow (R16G16_SINT, 4 B) and one cost (R8_UINT, 1 B) texel per cell,
+			// two directions = 2 x grid x 5 B; the luma inputs are the shared engine's (spec 2), so nothing else is the camera's.
+			const uint64_t ring = static_cast<uint64_t>(gridW) * static_cast<uint64_t>(gridH) * (2u * (4u + 1u));
+			Assert::IsTrue(ring > 0);
 			const uint64_t openHeld = sheddableHeld();
-			Assert::IsTrue(openHeld >= minRing, Wide("the camera ring is declared as a sheddable VRAM user (held " + std::to_string(openHeld) +
-				", at least " + std::to_string(minRing) + ")").c_str());
+			Assert::AreEqual<uint64_t>(ring, openHeld, Wide("the camera ring held by kUserNvofCamera (held " + std::to_string(openHeld) +
+				", derived " + std::to_string(ring) + ")").c_str());
 			Assert::IsTrue(users.Take().unpopulated.empty(), L"no active optical-flow user is undeclared");
 
 			producer.SetCameraConsumes(false);
@@ -484,21 +691,70 @@ namespace VideoProcessorTest
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations());
 		}
 
-		// Red C (hardware, real wiring through VectorEngine): the camera fit wants the stream, the producer's camera session open is
-		// forced to fail (FailCameraSessionOpenForTest). Then, in one UpdateVectorEngine that saw the failure (state Failed before and
-		// after the call): CameraSession() == Failed with "forced by test" in CameraSessionError(), the camera fit is gated
-		// (motionCameraGated), and the NvofCameraSession entry is engaged naming that error; the shared pairs go on, hinted.
+		// Red C (CPU, real VectorEngine wiring over a StartForTest producer, whose camera session is simulated: Open at once unless a
+		// seam forces it to fail): the camera fit wants the stream and the session open is forced to fail (FailCameraSessionOpenForTest,
+		// "forced by test"). In one UpdateVectorEngine that saw the failure (Failed before and after the call): CameraSession() == Failed,
+		// the camera fit is gated (motionCameraGated), the NvofCameraSession entry is engaged naming CameraSessionError(); the shared
+		// stream's pairs go on with the temporal hints (TestEngine::onPairContinuous reports the shared decision: continuous == true).
+		// Fails on the base: no camera session existed (nothing to fail visibly), and with the camera consuming the base's shared
+		// decision was unhinted (onPairContinuous(..., false) for every pair).
+		// Negative control: no forced failure -> Open, not gated, no entry, shared pairs hinted.
+		TEST_METHOD(AForcedCameraSessionFailureIsVisibleAndGatesOnlyTheCameraFit)
+		{
+			using namespace NvofCameraStream;
+			CpuPhase forced;
+			RunCpuPhase(Seam::OpenFails, forced);
+			AssertVisibleFailure(forced, "forced by test");
+			CpuPhase control;
+			RunCpuPhase(Seam::None, control);
+			AssertOpenControl(control);
+		}
+
+		// (a) Red C for the VRAM governor (CPU, as above): the camera session's rings are refused by the governor
+		// (ForceCameraVramShortForTest): Failed with an error naming "video memory (VRAM)", the entry engaged with it, the camera fit
+		// gated, the shared pairs go on hinted.
+		// Fails on the base: no camera session, no VRAM declaration for it, nothing to refuse visibly; base shared pairs unhinted.
+		// Negative control: no refusal -> Open, not gated, no entry.
+		TEST_METHOD(AVramRefusalOfTheCameraSessionIsVisibleAndGatesOnlyTheCameraFit)
+		{
+			using namespace NvofCameraStream;
+			CpuPhase refused;
+			RunCpuPhase(Seam::VramShort, refused);
+			AssertVisibleFailure(refused, "video memory (VRAM)");
+			CpuPhase control;
+			RunCpuPhase(Seam::None, control);
+			AssertOpenControl(control);
+		}
+
+		// Red C (hardware, real wiring through VectorEngine::PlanProducer + UpdateVectorEngine over the real producer): the camera
+		// session open is forced to fail. In one UpdateVectorEngine that saw the failure: Failed with "forced by test", the camera fit
+		// gated, the NvofCameraSession entry engaged naming the error; the shared pairs go on, hinted (Stats::pairs / hintedPairs grow).
 		// Fails on the base: no camera session existed, so nothing could fail visibly; the base camera fit consumed the shared stream
 		// and switched its hints off (the shared hinted count would not grow).
-		// Negative control (fresh engine, no forced failure): the session is Open, the camera fit is not gated, the entry never engaged,
-		// and the camera stream is unhinted while the shared one is hinted (with the Ctrl+I hints text naming it unhinted when shown).
+		// Negative control (fresh engine, no seam): Open, not gated, no entry, camera stream unhinted while the shared one is hinted
+		// (and the Ctrl+I hints text names the camera stream unhinted when shown).
 		BEGIN_TEST_METHOD_ATTRIBUTE(AFailedCameraSessionIsVisibleAndOnlyTheCameraFitIsGated)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AFailedCameraSessionIsVisibleAndOnlyTheCameraFitIsGated)
 		{
+			RunHardwareSeamAndControl("AFailedCameraSessionIsVisibleAndOnlyTheCameraFitIsGated", NvofCameraStream::Seam::OpenFails, "forced by test");
+		}
+
+		// (a) Red C for the VRAM governor (hardware, as above): ForceCameraVramShortForTest -> Failed with "video memory (VRAM)" in the
+		// error, gated, the entry visible, the shared pairs go on hinted. Fails on the base and negative control as above.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AVramRefusalOfTheCameraSessionIsVisibleOnHardware)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AVramRefusalOfTheCameraSessionIsVisibleOnHardware)
+		{
+			RunHardwareSeamAndControl("AVramRefusalOfTheCameraSessionIsVisibleOnHardware", NvofCameraStream::Seam::VramShort, "video memory (VRAM)");
+		}
+
+	private:
+		static void RunHardwareSeamAndControl(const char* test, NvofCameraStream::Seam seam, const char* errorWords)
+		{
 			using namespace NvofCameraStream;
-			const char* test = "AFailedCameraSessionIsVisibleAndOnlyTheCameraFitIsGated";
 			CComPtr<IDXGIAdapter1> nvidia;
 			CComPtr<ID3D11Device> device;
 			if (!NvidiaDeviceOrSkip(test, nvidia, device))
@@ -513,134 +769,28 @@ namespace VideoProcessorTest
 			NvOpticalFlow::Sessions::ResetForTest();
 			VpSkeleton::VramUsers::Instance().ResetForTesting();
 			const Pan pan(1280, 720, 6, 2, 99u);
-			const std::string cameraEntry = FallbackCatalog::NvofCameraSession(true, false, "x").id;
-			const std::string hintsEntry = FallbackCatalog::NvofTemporalHints(false, true, false, true).id;
 
-			struct Phase
-			{
-				bool skipped = false;
-				bool failureSeen = false;          // an UpdateVectorEngine that saw Failed before and after the call
-				bool gatedAtFailure = false, entryAtFailure = false;
-				std::string errorAtFailure, entryReasonAtFailure;
-				unsigned long long pairsAtFailure = 0, hintedAtFailure = 0;
-				Producer::Stats endStats;
-				CameraState endState = CameraState::NotWanted;
-				std::string endError;
-				bool endGated = true, entryEverEngaged = false;
-				const FallbackCatalog::Decision* lastHints = nullptr;
-				RecordingHost host;
-			};
-			const auto runPhase = [&](bool forceFail, Phase& ph) {
-				VpMotion::VectorEngine engine;
-				std::atomic<bool> lowLatency{ false };
-				std::atomic<size_t> queued{ 8 };
-				VpMotion::VectorEngine::ProducerInputs pin;
-				pin.lowLatency = &lowLatency;
-				pin.queuedFutureFrames = &queued;
-				pin.opticalFlow = true;
-				pin.motionAheadFrames = 4;
-				pin.generalRateFixes = true;
-				pin.sourceHz = 24.0;
-				pin.gpu = plgpu;
-				pin.dejudderPresent = true;
-				pin.dejudderCanEngage = true;
-				pin.dejudderEstimating = true;
-				VectorDemand::Input in;
-				in.enabled = true;
-				in.slotsRun = true;
-				in.queueAheadCapacity = 4;
-				VpMotion::VectorEngine::UpdateFacts facts;
-				facts.vectorDemandSetting = true;
-				facts.opticalFlow = true;
-				engine.SetCameraFitWanted(true);
-				const Producer* first = nullptr;
-				std::shared_ptr<Producer> producer;
-				uint64_t submitted = 0;
-				constexpr uint64_t kFrames = 48;   // 2 s of 24p: the failure is seen early, the rest shows the shared pairs going on
-				for (uint64_t n = 1; n <= kFrames; ++n)
-				{
-					engine.PlanProducer(pin);
-					producer = engine.LoopProducer();
-					if (!producer)
-					{
-						ph.skipped = EngineMissing(engine.motionProducerStartError);
-						if (!ph.skipped)
-							Assert::Fail(Wide("the producer did not start: " + engine.motionProducerStartError).c_str());
-						return;
-					}
-					if (!first)
-					{
-						first = producer.get();
-						producer->SetTemporalHints(Producer::HintConsumer::Camera, false);   // independent of the environment opt-in
-						if (forceFail)
-							producer->FailCameraSessionOpenForTest(true);   // before the first UpdateVectorEngine sets the camera consuming
-					}
-					Assert::IsTrue(producer.get() == first, L"the producer was not restarted (a restart would lose the test seam)");
-					const CameraState before = producer->CameraSession();
-					engine.UpdateVectorEngine(in, facts, ph.host);
-					const CameraState after = producer->CameraSession();
-					if (forceFail && !ph.failureSeen && before == CameraState::Failed && after == CameraState::Failed)
-					{
-						ph.failureSeen = true;
-						ph.gatedAtFailure = engine.motionCameraGated;
-						ph.errorAtFailure = producer->CameraSessionError();
-						const FallbackCatalog::Decision* d = ph.host.Last(cameraEntry);
-						ph.entryAtFailure = d && d->engaged;
-						ph.entryReasonAtFailure = d ? d->reason : std::string();
-						ph.pairsAtFailure = producer->GetStats().pairs;
-						ph.hintedAtFailure = producer->GetStats().hintedPairs;
-					}
-					const int depth = engine.motionAheadDepth.load(std::memory_order_acquire);
-					while (depth > 0 && submitted < n + static_cast<uint64_t>(depth))
-					{
-						++submitted;
-						producer->Submit(submitted, engine.motionValidity.StreamGeneration(), pan.Frame(static_cast<int>(submitted)));
-					}
-					std::this_thread::sleep_for(std::chrono::milliseconds(42));   // one 24p period
-				}
-				if (producer->GetStats().pairs == 0 && EngineMissing(producer->Error()))
-				{
-					ph.skipped = true;
-					return;
-				}
-				ph.endStats = producer->GetStats();
-				ph.endState = producer->CameraSession();
-				ph.endError = producer->CameraSessionError();
-				ph.endGated = engine.motionCameraGated;
-				ph.entryEverEngaged = ph.host.EverEngaged(cameraEntry);
-				ph.lastHints = ph.host.Last(hintsEntry);
-			};
-
-			Phase forced;
-			runPhase(true, forced);
-			if (forced.skipped)
+			HardwarePhase failed;
+			RunHardwarePhase(plgpu, pan, seam, failed);
+			if (failed.skipped)
 			{
 				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing");
 				return;
 			}
-			Assert::IsTrue(forced.failureSeen, L"CameraSession() == Failed was never reported across an UpdateVectorEngine");
-			Assert::IsTrue(forced.errorAtFailure.find("forced by test") != std::string::npos,
-				Wide("CameraSessionError() names the forced failure: " + forced.errorAtFailure).c_str());
-			Assert::IsTrue(forced.gatedAtFailure, L"the camera fit is gated while its session failed");
-			Assert::IsTrue(forced.entryAtFailure, L"the NvofCameraSession entry is engaged (never silent)");
-			Assert::IsTrue(forced.entryReasonAtFailure.find(forced.errorAtFailure) != std::string::npos,
-				Wide("the entry names the error: " + forced.entryReasonAtFailure).c_str());
-			Assert::IsTrue(forced.endStats.pairs > forced.pairsAtFailure, L"the shared pairs go on after the failure");
-			Assert::IsTrue(forced.endStats.hintedPairs > forced.hintedAtFailure, L"and stay hinted");
+			AssertVisibleFailure(failed, errorWords);
+			Assert::IsTrue(failed.endStats.pairs > failed.pairsAtFailure, L"the shared pairs go on after the failure");
 
-			Phase control;
-			runPhase(false, control);
-			Assert::IsFalse(control.skipped, L"the engine ran in the forced phase, so it must run in the control");
-			Assert::IsTrue(control.endState == CameraState::Open, Wide("negative control: camera session Open (" + control.endError + ")").c_str());
-			Assert::IsFalse(control.endGated, L"negative control: the camera fit is not gated");
-			Assert::IsFalse(control.entryEverEngaged, L"negative control: no NvofCameraSession entry");
+			HardwarePhase control;
+			RunHardwarePhase(plgpu, pan, Seam::None, control);
+			Assert::IsFalse(control.skipped, L"the engine ran in the failure phase, so it must run in the control");
+			AssertOpenControl(control);
 			Assert::IsTrue(control.endStats.cameraPairs > 0, L"the camera stream ran");
 			Assert::AreEqual(0ull, control.endStats.cameraHintedPairs, L"unhinted (camera setting off)");
 			Assert::IsTrue(control.endStats.hintedPairs > 0, L"while the shared stream stayed hinted");
 			if (control.lastHints && control.lastHints->engaged)
 				Assert::IsTrue(control.lastHints->reason.find("unhinted") != std::string::npos,
 					Wide("Ctrl+I states the camera stream unhinted (spec 7): " + control.lastHints->reason).c_str());
-			Logger::WriteMessage(("forced failure entry: " + forced.entryReasonAtFailure + "\n").c_str());
+			Logger::WriteMessage((std::string(test) + ": failure entry: " + failed.entryReasonAtFailure + "\n").c_str());
 		}
 	};
 }
