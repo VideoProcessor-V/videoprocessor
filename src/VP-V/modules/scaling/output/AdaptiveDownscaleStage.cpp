@@ -206,9 +206,10 @@ namespace AdaptiveDownscaleStage
 		if (base.engaged || !in.requested)
 			return base;
 		if (!in.cutAvailable)
-			return FallbackCatalog::Engaged("output scaling", "adaptive downscale: no cut verdict this frame (" + in.cutCause + ")");
+			return FallbackCatalog::Engaged("output scaling: missing input", "adaptive downscale: no cut verdict this frame (" + in.cutCause + ")");
 		if (!in.oneAxis && !in.grainCause.empty())
-			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: no grain level, alias-safe grain weight (" + in.grainCause + ")");
+			return FallbackCatalog::Engaged("output scaling: missing input",
+				"adaptive upscale: no grain level, alias-safe grain weight (" + in.grainCause + ")");
 		if (!in.edgeMapStatus.empty())
 			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + in.edgeMapStatus);
 		if (!in.oneAxis && in.motionExternalView)
@@ -639,7 +640,8 @@ namespace AdaptiveDownscaleStage
 		const FallbackCatalog::Decision base = FallbackCatalog::OutputScaling(requested, failureHeld ? 1u : 0u, ssimMissing);
 		// FIX-X5-CUT-P4 / C5: no scene group (the skeleton's scene product) for this frame: no cut verdict this frame (also on StatusLines()).
 		if (!base.engaged && requested && !module.CutAvailable())
-			return FallbackCatalog::Engaged("output scaling", "adaptive downscale: no cut verdict this frame (" + module.CutCause() + ")");
+			return FallbackCatalog::Engaged("output scaling: missing input",
+				"adaptive downscale: no cut verdict this frame (" + module.CutCause() + ")");
 		// GEM-W1B V3 MUST-6 (audit-W1B SHOULD-1): the 32 -> 16-bit float picture fallback reaches Config status and the
 		// problem report too, not only StatusLines().
 		if (!base.engaged && requested && module.HalfFloatPictureFallback())
@@ -650,7 +652,7 @@ namespace AdaptiveDownscaleStage
 			const std::string downscaleGrainCause = !grainTerm.published ? grainTerm.cause :
 				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string());
 			if (!downscaleGrainCause.empty())
-				return FallbackCatalog::Engaged("output scaling",
+				return FallbackCatalog::Engaged("output scaling: missing input",
 					"adaptive downscale: no grain level, alias-safe grain weight (" + downscaleGrainCause + ")");
 		}
 		return base;

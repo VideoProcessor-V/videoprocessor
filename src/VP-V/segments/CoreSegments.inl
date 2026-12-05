@@ -50,10 +50,15 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	{
 		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
 		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+		{
+			std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
+			dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
+		}
 		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage",
 			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.detail_pulse",
 			"product.texture_restore",
-			"queue analysis floor", "motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
+			"queue analysis floor", "re-base factor", "de-judder pair unpack",
+			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
 		vectorEngine.motionAheadP1BypassShown = false;
 		vectorEngine.motionAheadP1WaitSeq = 0;
 		vectorEngine.motionAheadP1WaitPasses = 0;
@@ -779,8 +784,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             { h.bitrateWeightScale, h.adaptiveGrainMapWanted, h.adaptiveNoSsimLogged }, h.frameHooks);
         // ADR-0001 (findings 2026-10-25 #1): SSimDownscaler missing or a GPU failure is visible.
         const FallbackCatalog::Decision scalingFallback = h.adaptiveStage.Fallback();
+        // CB-A-6: the kinds are exclusive per frame; the others are released so a stale one never lingers.
+        for (const char* scalingId : FallbackCatalog::kOutputScalingIds)
+            if (!scalingFallback.engaged || scalingFallback.id != scalingId) h.ReleaseFallback(scalingId);
         if (scalingFallback.engaged) h.EngageFallback(scalingFallback.id.c_str(), scalingFallback.reason);
-        else h.ReleaseFallback(scalingFallback.id.c_str());
     }
     // output.dither switched off (pipeline_slots_off): no quantiser hook, libplacebo's dither.
     if (!h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither))
