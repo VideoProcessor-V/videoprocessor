@@ -413,6 +413,9 @@ namespace VideoProcessorTest
 		{
 			Assert::IsFalse(FallbackCatalog::NvofTemporalHints(false, true, false, true).engaged, L"everyday defaults: released");
 			const FallbackCatalog::Decision active = FallbackCatalog::NvofTemporalHints(true, true, false, true);
+			// Kept from the base (reviewer R7 tamper table): camera fit active is never silent. Under the split the camera stream runs
+			// unhinted on its own session while the shared stream stays hinted: a non-everyday state, so the entry is engaged.
+			Assert::IsTrue(active.engaged, L"camera active: never silent");
 			Assert::IsTrue(active.reason.find("whole shared pair stream") == std::string::npos &&
 				active.reason.find("governs every pair") == std::string::npos,
 				L"camera fit active: the text no longer says the camera setting governs every pair (owner decision P-NVOF-SPLIT)");
@@ -425,6 +428,7 @@ namespace VideoProcessorTest
 			const FallbackCatalog::Decision optInIdle = FallbackCatalog::NvofTemporalHints(false, true, true, true);
 			Assert::IsTrue(optInIdle.engaged, L"a non-default camera setting is shown even while the camera fit is inactive");
 			const FallbackCatalog::Decision optInActive = FallbackCatalog::NvofTemporalHints(true, true, true, true);
+			Assert::IsTrue(optInActive.engaged, L"camera opt-in shown (kept from the base)");
 			Assert::IsTrue(optInActive.reason != active.reason, L"the camera stream's hinted (diagnostic) state differs from unhinted");
 		}
 
