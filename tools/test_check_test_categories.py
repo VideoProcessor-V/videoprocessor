@@ -364,5 +364,81 @@ public:
         self.assertNotIn("PureCpuDoesNotCallHelper uses the GPU", out)
 
 
+PARKED_SOURCE = r"""
+TEST_CLASS(KindTests)
+{
+public:
+	TEST_METHOD(TheTest) { }
+};
+"""
+
+
+def parked_entry(note):
+    return {"kind": "method", "value": "KindTests::TheTest", "category": "ParkedCode", "note": note}
+
+
+class ParkedCodeNotes(unittest.TestCase):
+    """P-LOST A11b: a ParkedCode entry names its unit (unit=) and its register row (register=)."""
+
+    def test_parked_entry_with_unit_and_register_passes(self):
+        rc, out = run_checker_source(PARKED_SOURCE, [parked_entry("unit=FakePolicy.cpp; register=DIV-CAP-99.")])
+        self.assertEqual(rc, 0, out)
+
+    def test_parked_entry_without_unit_fails(self):
+        rc, out = run_checker_source(PARKED_SOURCE, [parked_entry("register=DIV-CAP-99.")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("KindTests::TheTest", out)
+
+    def test_parked_entry_without_register_fails(self):
+        rc, out = run_checker_source(PARKED_SOURCE, [parked_entry("unit=FakePolicy.cpp.")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("KindTests::TheTest", out)
+
+    def test_parked_entry_without_note_fails(self):
+        entry = parked_entry("")
+        del entry["note"]
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 1, out)
+
+    def test_other_categories_need_no_unit_or_register(self):
+        entry = {"kind": "method", "value": "KindTests::TheTest", "category": "Cpu", "note": "plain"}
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 0, out)
+
+    def test_parked_attribute_is_a_known_category(self):
+        rc, out = run_checker("ParkedCode", [parked_entry("unit=FakePolicy.cpp; register=DIV-CAP-99.")])
+        self.assertEqual(rc, 0, out)
+
+    def test_real_manifest_parked_and_expected_red_notes_carry_their_fields(self):
+        entries = L.load_manifest()["entries"]
+        parked = [e for e in entries if e["category"] == "ParkedCode"]
+        self.assertGreaterEqual(len(parked), 30)
+        for e in parked:
+            with self.subTest(value=e["value"]):
+                self.assertIn("unit=", e.get("note", ""))
+                self.assertIn("register=", e.get("note", ""))
+        red = [e for e in entries if e["category"] in ("UpstreamPrExpectedRed", "UpstreamPrPending")]
+        self.assertEqual(len(red), 9)
+        for e in red:
+            with self.subTest(value=e["value"]):
+                self.assertIn("upstreamPr=", e.get("note", ""))
+                self.assertIn("register=DIV-", e.get("note", ""))
+
+
+class LegacyUpstreamPrPendingRejected(unittest.TestCase):
+    """P-LOST A15: a stale manifest entry under the legacy category name fails the checker."""
+
+    def test_legacy_category_entry_fails(self):
+        entry = {"kind": "method", "value": "KindTests::TheTest", "category": "UpstreamPrPending", "note": "stale"}
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UpstreamPrPending", out)
+
+    def test_new_category_entry_passes(self):
+        entry = {"kind": "method", "value": "KindTests::TheTest", "category": "UpstreamPrExpectedRed",
+                 "note": "upstreamPr=Bill Fake.cpp; register=DIV-CAP-99."}
+        rc, out = run_checker_source(PARKED_SOURCE, [entry])
+        self.assertEqual(rc, 0, out)
+
 if __name__ == "__main__":
     unittest.main()
