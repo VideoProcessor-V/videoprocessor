@@ -7,7 +7,8 @@
 //    with temporal_detail = on / shadow, the unit does NOTHING: zero calls on the skeleton facade (no demand -> the lane graph and the
 //    P16 summary demand are exactly the base's, which only external declarations can change), zero product reads, no state (the per-frame
 //    input keeps no buffer, the snapshot is the placeholder, no stand-in, no status text), the TD read of every consumer is byte-identical
-//    to the base's constant read (kEngineRequestedToday), VectorDemand::Input is field-by-field the base Input, the TD pipeline slot does not run (entrance list, every UpstreamKey and the
+//    to the base's constant read (kEngineRequestedToday), VectorDemand::Input is field-by-field the base Input,
+//    the TD pipeline slot does not run (entrance list, every UpstreamKey and the
 //    plan's log text carry no trace of it), and an active unit switched to Original / off returns to exactly that state.
 //    Negative control in every method: the SAME fixtures with temporal_detail = shadow make each observable move (calls, reads, status,
 //    request flag), so each zero above is a measurement that can fail.
@@ -158,8 +159,6 @@ namespace TdHostConnectionTestsNs
 	TEST_CLASS(TdHostConnectionOffIdentityTests)
 	{
 	public:
-		TEST_METHOD_INITIALIZE(Init) { TdProducts::SetEngineRequested(false); }
-		TEST_METHOD_CLEANUP(Cleanup) { TdProducts::SetEngineRequested(false); }
 
 		TEST_METHOD(DefaultSettingsMakeNoCallNoReadNoStateAndTheBaseReads)
 		{
@@ -296,7 +295,7 @@ namespace TdHostConnectionTestsNs
 			live.Release();
 		}
 
-		TEST_METHOD(TheTdSlotDoesNotRunInTheDefaultOrOriginalPlan)
+		TEST_METHOD(TheTdSlotDoesNotRunInTheDefaultOriginalOrShadowPlan)
 		{
 			const PipelineSlots::Id td = PipelineSlots::FromName("repair.temporal_detail");
 			Assert::IsTrue(td != PipelineSlots::Id::Count, L"repair.temporal_detail is a pipeline slot (scope 4)");
@@ -305,10 +304,11 @@ namespace TdHostConnectionTestsNs
 			VpvRenderer::Fields defaults;
 			VpvRenderer::Fields originalOn = FieldsWith("on");
 			originalOn.pipelineOriginalPathway = true;
-			for (const VpvRenderer::Fields* s : { &defaults, &originalOn })
+			const VpvRenderer::Fields shadow = FieldsWith("shadow");   // ruling 12-05: a placeholder until the picture pass exists
+			for (const VpvRenderer::Fields* s : { &defaults, &originalOn, &shadow })
 			{
 				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(*s);
-				Assert::IsFalse(plan.next.Runs(td), L"TD off / Original: the TD slot runs no pass and registers no hook");
+				Assert::IsFalse(plan.next.Runs(td), L"TD off / Original / shadow: the TD slot runs no pass and registers no hook");
 				const std::vector<PipelineSlots::Id>& entrance = plan.next.ActiveEntrance();
 				Assert::IsTrue(std::find(entrance.begin(), entrance.end(), td) == entrance.end(), L"not an entrance stage");
 				for (const PipelineSlots::Info& info : PipelineSlots::Slots())
@@ -329,8 +329,6 @@ namespace TdHostConnectionTestsNs
 	TEST_CLASS(TdHostConnectionShadowTests)
 	{
 	public:
-		TEST_METHOD_INITIALIZE(Init) { TdProducts::SetEngineRequested(false); }
-		TEST_METHOD_CLEANUP(Cleanup) { TdProducts::SetEngineRequested(false); }
 
 		TEST_METHOD(ShadowDeclaresOneRaisingDemandForP15P16FocusAndNoFaceWhileFaceDetectIsOff)
 		{
@@ -378,8 +376,21 @@ namespace TdHostConnectionTestsNs
 			Assert::IsTrue(conn.FaceDeclared());
 			Assert::IsTrue(products.faceReads > 0, L"face_detect on: face mask read");
 			Assert::IsTrue(conn.LastInput().FaceMaskCells() != nullptr, L"the face mask reaches the frame input");
-			demand.faceWanted = false;
+			// Present face mask: the face-mask-absent stand-in is not engaged (negative control of the next frame).
+			// Counted without FaceNonRigidMask (it says "faces present", which frame 2 has not): frames 1 and 2 differ only in the face mask.
+			auto otherThanFacesPresent = [&conn]() {
+				return conn.StandIns().ActiveCount() - (conn.StandIns().IsActive(StandInKind::FaceNonRigidMask) ? 1u : 0u);
+			};
+			const size_t presentStandIns = otherThanFacesPresent();
+			products.face.erase(2);   // face_detect still on, the mask of frame 2 absent
 			conn.OnFrame(FrameOf(shadow, false, 2, demand, products));
+			Assert::AreEqual(presentStandIns + 1, otherThanFacesPresent(),
+				L"face_detect on + mask absent engages exactly one more named stand-in (ruling 12-05)");
+			Assert::IsTrue(conn.StatusLine().find("face") != std::string::npos, L"and the line names the face mask");
+			Assert::IsNull(conn.LastInput().FaceMaskCells(), L"absent: no face mask in the frame input");
+			demand.faceWanted = false;
+			PublishAll(products, 3);
+			conn.OnFrame(FrameOf(shadow, false, 3, demand, products));
 			Assert::AreEqual(1ull, demand.clears, L"the old entry is withdrawn before the new one (never two entries)");
 			Assert::AreEqual(2ull, demand.setRaising);
 			Assert::IsFalse(demand.LastDeclares(VpSkeleton::kFaceMask), L"face_detect off again: no face mask");
@@ -415,6 +426,37 @@ namespace TdHostConnectionTestsNs
 			Assert::AreEqual(0ull, kept.clears, L"control: no withdrawal while shadow continues");
 			Assert::IsTrue(kept.registered[HostKey()]);
 			live.Release();
+		}
+
+		TEST_METHOD(TheEngineRequestIsHeldWhileAnyTdHostIsActive)
+		{
+			// Integrator ruling 12-05: TdProducts::EngineRequested() counts the active TD hosts (two renderers never clear each other).
+			Assert::IsFalse(TdProducts::EngineRequested(), L"fixture: no active TD host at the start");
+			static const int kHostB = 0;
+			const VpvRenderer::Fields shadow = FieldsWith("shadow");
+			const VpvRenderer::Fields off;
+			RecordingDemand demand;
+			RecordingProducts products;
+			TdHostConnection a, b, idle;
+			TdHostConnection::Frame fa = FrameOf(shadow, false, 1, demand, products);
+			TdHostConnection::Frame fb = FrameOf(shadow, false, 1, demand, products);
+			fb.host = &kHostB;
+			a.OnFrame(fa);
+			b.OnFrame(fb);
+			Assert::IsTrue(TdProducts::EngineRequested(), L"two active hosts: requested");
+			// Negative control: an idle (off) unit and its Release change nothing.
+			idle.OnFrame(FrameOf(off, false, 1, demand, products));
+			idle.Release();
+			Assert::IsTrue(TdProducts::EngineRequested(), L"an off unit does not withdraw another host's request");
+			a.Release();
+			Assert::IsTrue(TdProducts::EngineRequested(), L"one host released: the other still requests");
+			a.Release();
+			Assert::IsTrue(TdProducts::EngineRequested(), L"a second Release of the same host does not count twice");
+			fb.settings = &off;
+			fb.seq = 2;
+			b.OnFrame(fb);
+			Assert::IsFalse(TdProducts::EngineRequested(), L"both inactive: not requested");
+			AssertEveryReadIsTheBaseRead(L"no active host: every TD consumer read is the base read again");
 		}
 
 		TEST_METHOD(SnapshotValidityFollowsEachProductsPresence)
@@ -470,8 +512,6 @@ namespace TdHostConnectionTestsNs
 	TEST_CLASS(TdCtrlIStatusWiredTests)
 	{
 	public:
-		TEST_METHOD_INITIALIZE(Init) { TdProducts::SetEngineRequested(false); }
-		TEST_METHOD_CLEANUP(Cleanup) { TdProducts::SetEngineRequested(false); }
 
 		TEST_METHOD(ShadowAndOnLinesSayThePicturePassIsNotConnectedAndNameEngagedStandIns)
 		{

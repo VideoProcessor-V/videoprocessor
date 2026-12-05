@@ -7,9 +7,10 @@
 #include "CppUnitTest.h"
 
 // FP4 T5 (fp4-spec.md scope 4; conformance-repair R2 "give TD its own slot; order temporal detail -> deband"): temporal detail gets
-// its own pipeline slot "repair.temporal_detail" (Side::Input, HookPoint::Prepass, Status::Partial, Origin::Vp), placed after
+// its own pipeline slot "repair.temporal_detail" (Side::Input, HookPoint::Prepass, Status::Placeholder, Origin::Vp), placed after
 // repair.encoding and before repair.deband, mirrored in docs/design/slots.json and listed in the modules/README.md slot table
-// (no longer a draft row at 90, which collided with repair.texture_restore).
+// (no longer a draft row at 90, which collided with repair.texture_restore). Integrator ruling 12-05: the slot is a PLACEHOLDER until
+// the picture pass exists, so it runs in no mode (off, Original, shadow) and changes no entrance list or net fingerprint key.
 //
 // RED on 74653bd4b: the slot does not exist - FromName("repair.temporal_detail") returns Id::Count (the tests look the slot up by
 // name, never by an enum that would not compile on the base, so they fail at run time for that reason), slots.json has no entry and
@@ -123,7 +124,7 @@ namespace PipelineSlotsTdTestsNs
 			Assert::AreEqual(std::string(kTdSlot), std::string(info.name));
 			Assert::IsTrue(info.side == PipelineSlots::Side::Input, L"input side");
 			Assert::IsTrue(info.hook == PipelineSlots::HookPoint::Prepass, L"prepass: VP's own pass on the source planes");
-			Assert::IsTrue(info.status == PipelineSlots::Status::Partial, L"partial: read path wired, picture pass not connected");
+			Assert::IsTrue(info.status == PipelineSlots::Status::Placeholder, L"placeholder: no picture pass, so it never runs");
 			Assert::IsTrue(info.origin == PipelineSlots::Origin::Vp, L"a VP addition (bypassed in the Original pathway)");
 			Assert::IsTrue(PipelineSlots::ZoneOf(td) == PipelineSlots::ZoneOf(Id::RepairDeband), L"same zone as deband (front end)");
 
@@ -143,12 +144,22 @@ namespace PipelineSlotsTdTestsNs
 			Assert::AreNotEqual(PipelineSlots::Get(Id::RepairTextureRestore).order, info.order);
 		}
 
-		TEST_METHOD(OriginalPathwayTurnsTheTdSlotOffAndARunningSlotIsVisibleDownstream)
+		TEST_METHOD(ThePlaceholderTdSlotNeverRunsAndARunningSlotIsVisibleDownstream)
 		{
 			const Id td = PipelineSlots::FromName(kTdSlot);
 			Assert::IsTrue(td != Id::Count, L"repair.temporal_detail is a pipeline slot");
 
-			// Negative control for the identity tests: a slot that RUNS shows up in the entrance list and in every downstream
+			// A placeholder has no component: a bare registry never runs it, and enabling it alone does not either.
+			PipelineSlots::Registry bare;
+			Assert::IsFalse(bare.Runs(td), L"default registry: the TD slot does not run");
+			bare.SetEnabled(td, true);
+			Assert::IsFalse(bare.Runs(td), L"enabled without a component: still does not run");
+			const std::vector<Id>& bareEntrance = bare.ActiveEntrance();
+			Assert::IsTrue(std::find(bareEntrance.begin(), bareEntrance.end(), td) == bareEntrance.end(), L"not in the entrance list");
+			for (const PipelineSlots::Info& other : PipelineSlots::Slots())
+				Assert::IsTrue(bare.UpstreamKey(other.id).find(kTdSlot) == std::string::npos, L"in no UpstreamKey");
+
+			// Negative control (a Partial / Built entry would have a component): a slot that RUNS shows up in the entrance list and in every downstream
 			// UpstreamKey (net fingerprints), so an identity check on those can fail.
 			PipelineSlots::Registry running;
 			running.SetComponent(td, true);

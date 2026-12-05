@@ -9,7 +9,7 @@
 //     (option A of Q1, threshold TdV2::kDefocusedLevelThreshold). Absent / wrong size -> StandInKind::FocusMapK32.
 //   FaceMaskCellsFrom: kFaceMask cells -> TD cells (masked = confidence above half the u8 span, the GPU "> 0.5" convention). Faces present
 //     -> StandInKind::FaceNonRigidMask; a view that does not match its bytes -> FaceMaskSizeMismatch; absent with face_detect off ->
-//     the visible "face mask: off".
+//     the visible "face mask: off" (no stand-in); absent with face_detect on -> a named stand-in (integrator ruling 12-05).
 // Two raster sizes each (resampling by a DERIVED ratio, never a fixed resolution):
 //   focus: 1920x1080 (P11 block 16 px = the TD cell: ratio 1, so the mapping is exact) and 3840x2160 (block 32 px = 2 TD cells). At
 //     2160 the grids are 120x68 blocks vs 240x135 cells; the index mapping can drift from the pixel mapping by less than one source
@@ -139,7 +139,8 @@ namespace TdAdapterTestsNs
 			// A non-finite summary value reads as the producer reads it (one law, also at the edge).
 			const SummaryEntry bad = Entry(31, std::numeric_limits<double>::quiet_NaN(), 8.0, h);
 			StandInRegistry regBad;
-			const TdV2::CodingGridSummary gb = TdV2::SharedCodingGridSource(&bad, nullptr, nullptr).Measure(nullptr, nullptr, nullptr, 1920, 1080, 10, &regBad);
+			const TdV2::SharedCodingGridSource badSrc(&bad, nullptr, nullptr);
+			const TdV2::CodingGridSummary gb = badSrc.Measure(nullptr, nullptr, nullptr, 1920, 1080, 10, &regBad);
 			const QualityPattern::FrameRoleEvidence evBad = QualityPattern::QualityPatternProducer::BuildEvidence(31, bad.summary, 10, 0u, 0u);
 			Assert::AreEqual(evBad.stepMean, gb.stepMean, L"non-finite blockiness: the producer's step");
 			Assert::AreEqual(evBad.qualityScore, gb.pictureScore, L"non-finite blockiness: the producer's score");
@@ -302,6 +303,16 @@ namespace TdAdapterTestsNs
 				Assert::IsFalse(o.produced);
 				Assert::IsTrue(o.note.find("face mask: off") != std::string::npos, L"visible: face mask off");
 				Assert::IsFalse(off.IsActive(StandInKind::FaceNonRigidMask));
+				Assert::AreEqual(size_t(0), off.ActiveCount(), L"face_detect off: absence is the setting, no stand-in");
+
+				// Absent while face_detect is ON -> a named stand-in (ruling 12-05); negative control: the present, face-less mask above
+				// engaged none.
+				Assert::AreEqual(size_t(0), none.ActiveCount(), L"control: present mask, no face -> no stand-in at all");
+				StandInRegistry missing;
+				const TdV2::FaceMaskCellsResult ms = TdV2::FaceMaskCellsFrom(FaceMask::View(), td, true, &missing);
+				Assert::IsFalse(ms.produced);
+				Assert::AreEqual(size_t(1), missing.ActiveCount(), L"face_detect on + mask absent: one named stand-in engaged");
+				Assert::IsTrue(missing.FormatStatusSummary().find("face") != std::string::npos, L"the stand-in names the face mask");
 			}
 		}
 	};

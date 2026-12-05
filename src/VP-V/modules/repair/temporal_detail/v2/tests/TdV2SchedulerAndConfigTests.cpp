@@ -1593,8 +1593,24 @@ namespace TdV2SchedulerConfigNs
 					return hasLibReady && hasNotWired && !hasFalseLiveClaim;
 				};
 
-				Assert::IsTrue(isHonestDropInStatus(tdRowBlock),
-					L"H1: VpvSection.cpp temporal_detail row must honestly state \"library ready\" and \"not wired to live renderer yet\" without false live-wiring claim");
+				// FP4: the read path is wired (TdHostConnection, shadow) and the picture pass is not; the row must say exactly that - no stale
+				// "not wired" text, no false claim that the picture is processed or that the lane is enabled automatically.
+				auto isHonestReadPathStatus = [](const std::string& text) -> bool
+				{
+					const bool hasReadPath = ContainsIcase(text, "read path wired");
+					const bool hasNoPicturePass = ContainsIcase(text, "picture pass not connected");
+					const bool hasStaleNotWired = ContainsIcase(text, "not wired to live renderer");
+					const bool hasFalseLiveClaim = ContainsIcase(text, "on: enables temporal detail repair (automatically enables");
+					return hasReadPath && hasNoPicturePass && !hasStaleNotWired && !hasFalseLiveClaim;
+				};
+				Assert::IsTrue(isHonestReadPathStatus(tdRowBlock),
+					L"H1/FP4: VpvSection.cpp temporal_detail row must state \"read path wired\" and \"picture pass not connected\" without stale or false claims");
+				// Negative controls: the pre-FP4 drop-in wording and a false live claim both fail the predicate.
+				Assert::IsFalse(isHonestReadPathStatus("Default off. Temporal detail v2: library ready (not wired to live renderer yet)."),
+					L"Negative control (FP4): the stale unwired wording fails");
+				Assert::IsFalse(isHonestReadPathStatus(std::string("read path wired (shadow); picture pass not connected yet. ") +
+					"on: enables temporal detail repair (automatically enables"),
+					L"Negative control (FP4): a false live-wiring claim fails");
 				Assert::IsTrue(ContainsIcase(tdModeBlock, "inactive: transform unknown") && !ContainsIcase(tdModeBlock, "automatically enables"),
 					L"H1/D3: VpvSection.cpp td_mode help must state honest transform-unknown status without false live-wiring claim");
 				Assert::IsTrue(ContainsIcase(tdOverlayBlock, "planned for Wave 4-6") && !ContainsIcase(tdOverlayBlock, "automatically enables"),
