@@ -71,7 +71,7 @@ namespace VpLaneProducts
 				return false;
 			std::lock_guard<std::mutex> lock(SlotBandsMutex());
 			const auto it = SlotBandsRegistry().find(s2Tex);
-			return it == SlotBandsRegistry().end() ? true : it->second;
+			return it == SlotBandsRegistry().end() ? false : it->second; // LN-2: never recorded -> no bands (zeros are not bands)
 		}
 	}
 
@@ -428,7 +428,8 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"        int p16_codes = re_p16_cfg.x;\n"
 			"        int p16_min_step = re_p16_cfg.z;\n"
 			"        int p16_max_step = re_p16_cfg.w;\n"
-			"        float p16_sum_all = 0.0, p16_sum_b8 = 0.0, p16_sum_b12 = 0.0;\n"
+			"        uint p16_sum_all = 0u;\n"
+			"        float p16_sum_b8 = 0.0, p16_sum_b12 = 0.0;\n"
 			"        float p16_sum_b16 = 0.0, p16_sum_b24 = 0.0, p16_sum_b48 = 0.0;\n"
 			"        uint p16_hash = 2166136261u;");
 		s = RegionEvidence::GlslReplaceOnce(s,
@@ -441,7 +442,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"                if (x + 1 < re_rect_hi.x) {\n"
 			"                    int cr = p16_code(r, re_p16_scale, p16_codes);\n"
 			"                    float dh = abs(float(cr - cc));\n"
-			"                    p16_sum_all += dh;\n"
+			"                    p16_sum_all += uint(dh);\n"
 			"                    if ((upx & 7u) == 7u) p16_sum_b8 += dh;\n"
 			"                    if ((upx % 12u) == 11u) p16_sum_b12 += dh;\n"
 			"                    if ((upx & 15u) == 15u) p16_sum_b16 += dh;\n"
@@ -451,7 +452,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"                if (y + 1 < re_rect_hi.y) {\n"
 			"                    int cd = p16_code(d, re_p16_scale, p16_codes);\n"
 			"                    float dv = abs(float(cd - cc));\n"
-			"                    p16_sum_all += dv;\n"
+			"                    p16_sum_all += uint(dv);\n"
 			"                    if ((upy & 7u) == 7u) p16_sum_b8 += dv;\n"
 			"                    if ((upy % 12u) == 11u) p16_sum_b12 += dv;\n"
 			"                    if ((upy & 15u) == 15u) p16_sum_b16 += dv;\n"
@@ -495,7 +496,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			"                }\n"
 			"            }\n"
 			"        }\n"
-			"        p16_o0 = vec4(p16_sum_all, p16_sum_b16, float(p16_band_edges * 256 + p16_flat_blocks), float(p16_hash & 0x00FFFFFFu));\n"
+			"        p16_o0 = vec4(float(p16_sum_all), p16_sum_b16, float(p16_band_edges * 256 + p16_flat_blocks), float(p16_hash & 0x00FFFFFFu));\n"
 			"        p16_o1 = vec4(p16_sum_b8, p16_sum_b12, p16_sum_b24, p16_sum_b48);");
 		s = RegionEvidence::GlslReplaceOnce(s,
 			"imageStore(re_s5, blk, vec4(0.0));",

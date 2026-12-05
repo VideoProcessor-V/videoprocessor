@@ -82,7 +82,8 @@ namespace VpMotion
 		unsigned long long& diagDejudderModeSkipped = st.diagDejudderModeSkipped;
 		const bool vpTimelineActive = st.vpTimelineActive;
 		const VectorDemand::Decision& vectorDemand = *f.vectorDemand;
-		const bool adaptiveGrainMapWanted = f.adaptiveGrainMapWanted, vpGapFillStandalone = f.vpGapFillStandalone;
+		// MOA-9: the grain map's estimate want is a consumer of the motion engine: with vector_demand off it asks for nothing.
+		const bool adaptiveGrainMapWanted = f.adaptiveGrainMapWanted && activeSettings.vectorDemand, vpGapFillStandalone = f.vpGapFillStandalone;
 		const bool nativeRgb = f.nativeRgb, interlaced = f.interlaced, cadenceRepeat = f.cadenceRepeat;
 		const bool dejudderRgbLuma = f.dejudderRgbLuma;
 		const double sourceHz = f.sourceHz, pulldownFilmHz = f.pulldownFilmHz;

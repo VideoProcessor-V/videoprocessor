@@ -6,10 +6,13 @@
 #include <VP-V/modules/input/capture/VpvDeckLinkTranslate.h>
 #include <VP-V/modules/input/signal/CaptureColorimetry.h>
 #include <DisplayTopologySession.h>
+#include <DebugLogRetention.h>
+#include <VP-V/modules/control/diagnostics/LogRollover.h>
 #include <RendererResetPolicy.h>
 #include <VP-V/gui/RendererRetryPolicy.h>
 #include <VideoState.h>
 
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -23,6 +26,36 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
+		std::string MakeRolloverDirectory()
+		{
+			char temporaryRoot[MAX_PATH] = {};
+			GetTempPathA(ARRAYSIZE(temporaryRoot), temporaryRoot);
+			const std::string path = std::string(temporaryRoot) +
+				"VideoProcessor-log-rollover-" +
+				std::to_string(GetCurrentProcessId()) + "-" +
+				std::to_string(GetTickCount64());
+			CreateDirectoryA(path.c_str(), nullptr);
+			return path;
+		}
+
+		void WriteText(const std::string& path, const std::string& text)
+		{
+			std::ofstream file(path, std::ios::out | std::ios::trunc | std::ios::binary);
+			file << text;
+		}
+
+		std::string ReadText(const std::string& path)
+		{
+			std::ifstream file(path, std::ios::binary);
+			return std::string(std::istreambuf_iterator<char>(file),
+				std::istreambuf_iterator<char>());
+		}
+
+		bool Exists(const std::string& path)
+		{
+			return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+		}
+
 		Vpv::DisplayTopologyPolicy::DisplayModeCandidate Mode(
 			uint32_t width, uint32_t height, uint32_t refreshHz,
 			bool interlaced = false, uint32_t bitsPerPixel = 32)
@@ -194,6 +227,35 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Translate(bmdColorspaceRec601, 480, false, 60000.0 / 1001.0) == ColorSpace::REC_601_525);
 			// On: the 486 guard's protection is kept - the brief mode never throws.
 			Assert::IsTrue(Translate(bmdColorspaceRec601, 486, true) == ColorSpace::REC_601_525);
+		}
+
+		TEST_METHOD(LogRolloverKeepsThreePartsApartFromSessionArchives)
+		{
+			const std::string directory = MakeRolloverDirectory();
+			const std::string active = directory + "\\vp.log";
+			const std::string sessionArchive = active + ".1";
+			WriteText(sessionArchive, "previous session");
+			std::vector<std::string> diagnostics;
+			for (int part = 1; part <= 5; ++part)
+			{
+				WriteText(active, "part " + std::to_string(part));
+				Assert::IsTrue(Vpv::Diagnostics::RollOverLog(active, 3, diagnostics));
+				Assert::IsFalse(Exists(active));
+			}
+			// Newest first: .r1 = part 5, .r2 = part 4, .r3 = part 3.
+			Assert::AreEqual(std::string("part 5"), ReadText(active + ".r1"));
+			Assert::AreEqual(std::string("part 4"), ReadText(active + ".r2"));
+			Assert::AreEqual(std::string("part 3"), ReadText(active + ".r3"));
+			Assert::IsFalse(Exists(active + ".r4"));
+			// The indexed session archive is untouched and the parts are not
+			// mistaken for archives by startup retention.
+			Assert::AreEqual(std::string("previous session"), ReadText(sessionArchive));
+			Assert::IsFalse(DebugLogRetention::IsArchiveFileName("vp.log", "vp.log.r1"));
+			Assert::IsTrue(Vpv::Diagnostics::kLogRolloverBytes >= 100ULL * 1024 * 1024);
+
+			for (const char* name : { ".r1", ".r2", ".r3", ".1" })
+				DeleteFileA((active + name).c_str());
+			RemoveDirectoryA(directory.c_str());
 		}
 
 		TEST_METHOD(RendererFailureRetryBacksOffToThirtySeconds)

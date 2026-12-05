@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+namespace VpLaneProducts { class LightLevelKernel; }   // lane/LaneGpuLightKernel.h (not included here)
+
 namespace Vpv
 {
 	namespace Skeleton
@@ -250,6 +252,9 @@ namespace Vpv
 			virtual DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* /*host*/, uint64_t /*seq*/) const { return DitherNeedGpuInputs(); }
 			// W23-4p (G-T1): render-thread sync of resolved display facts to P11 (RegionStatsKernel) and P12 (LightLevelKernel). Change-only.
 			virtual void SyncDitherNeedDisplayFacts(const void* /*host*/, const DitherNeedDisplayFacts& /*facts*/) {}
+			// E3b-2: the host's lane P12 kernel (the law, LUT and display context the crop owner reuses; regions/P12CropFill.h). RENDER
+			// THREAD ONLY (the kernel is the dispatcher's, the same thread as the lane's Step). Null when the host has no lane / kernel.
+			virtual VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void* /*host*/) { return nullptr; }
 			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal with zero SkeletonModule locks held; observer must never
 			// re-enter SkeletonModule) and external live-fill hook (invoked by AnalysisLane::LiveFillOf for externalIds_). Null = inert.
 			using SealObserver = std::function<void(uint64_t seq, const std::vector<VpSkeleton::ProductFrameResult>& results)>;

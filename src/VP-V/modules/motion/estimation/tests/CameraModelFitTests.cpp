@@ -7,6 +7,7 @@
 #include <VP-V/modules/motion/estimation/global_model/PhotometricVerdict.h>
 #include "PhotometricRefineScenes.h"
 #include "SyntheticCameraFields.h"
+#include <VP-V/core/RobustStats.h>
 #include <VP-V/tests/support/D0Time.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include "CppUnitTest.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -171,6 +173,259 @@ namespace VideoProcessorTest
 		{
 			Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5, Fmt((tag + ": Ambiguous").c_str(), r));
 			Require((r.verdictFlags & kVerdictLargerLayer) == 0 && !r.haveObjectLayer, Fmt((tag + ": nothing published").c_str(), r));
+		}
+
+		// ---- P-MOTION SPLIT (2026-12-05) helpers ----
+
+		// One sample of the fit's stratified sample set, as the fit builds it (picture-centred position, measured vector, trust).
+		struct SplitSample
+		{
+			double x = 0, y = 0, dx = 0, dy = 0, w = 0;
+			int bx = 0, by = 0;
+		};
+
+		// Replica of the fit's sample selection (BuildField, GlobalModelFit.cpp:318-328 cell sizing, :343-353 cell of a block centre,
+		// :393-400 strict trust improvement, :414-424 the sample) for a fixture with uniform trust, no text guard, no water mask and
+		// a picture covering the whole grid: a cell's sample is the first block in row-major scan order whose centre lies in the cell.
+		std::vector<SplitSample> SplitSamples(const Field& f, const Config& c)
+		{
+			const double W = f.picture.Width(), H = f.picture.Height();
+			const double target = std::max(1, c.targetCells);
+			int cellsX = static_cast<int>(std::floor(std::sqrt(target * W / H) + 0.5));
+			const int maxX = std::max(1, static_cast<int>(std::floor(W / f.blockSize)));
+			cellsX = std::min(std::max(1, cellsX), maxX);
+			int cellsY = std::max(1, static_cast<int>(target / cellsX));
+			const int maxY = std::max(1, static_cast<int>(std::floor(H / f.blockSize)));
+			cellsY = std::min(cellsY, maxY);
+			const double cw = W / cellsX, ch = H / cellsY;
+			std::vector<int> best(static_cast<size_t>(cellsX) * cellsY, -1);
+			for (int by = 0; by < f.gridH; ++by)
+			{
+				const double fy = (by + 0.5) * f.blockSize - f.picture.top;
+				const int cy = std::min(std::max(static_cast<int>(std::floor(fy / ch)), 0), cellsY - 1);
+				for (int bx = 0; bx < f.gridW; ++bx)
+				{
+					const double fx = (bx + 0.5) * f.blockSize - f.picture.left;
+					const int cx = std::min(std::max(static_cast<int>(std::floor(fx / cw)), 0), cellsX - 1);
+					int& b = best[static_cast<size_t>(cy) * cellsX + cx];
+					if (b < 0 && f.trust[f.Index(bx, by)] > 0.0f)
+						b = static_cast<int>(f.Index(bx, by));
+				}
+			}
+			std::vector<SplitSample> out;
+			for (const int b : best)
+			{
+				if (b < 0)
+					continue;
+				SplitSample s;
+				s.bx = b % f.gridW;
+				s.by = b / f.gridW;
+				f.Centre(s.bx, s.by, &s.x, &s.y);
+				s.dx = f.fx[static_cast<size_t>(b)];
+				s.dy = f.fy[static_cast<size_t>(b)];
+				s.w = f.trust[static_cast<size_t>(b)];
+				out.push_back(s);
+			}
+			return out;
+		}
+
+		// Threshold2 (GlobalModelFit.cpp:98-101): max(abs, rel * |predicted|)^2.
+		double SplitThreshold2(double absThr, double rel, double pm2)
+		{
+			return std::max(absThr * absThr, rel * rel * pm2);
+		}
+
+		// ResidualSq (GlobalModelFit.cpp:119-126) through Displacement (the affine-row shortcut gives the same values).
+		void SplitResidualSq(const Params& p, const SplitSample& s, double* r2, double* pm2)
+		{
+			double dx = 0, dy = 0;
+			Displacement(p, s.x, s.y, &dx, &dy);
+			const double ex = s.dx - dx, ey = s.dy - dy;
+			*r2 = ex * ex + ey * ey;
+			*pm2 = dx * dx + dy * dy;
+		}
+
+		// TEMPORARY (P-MOTION SPLIT diagnosis; remove when the job lands): on only with VP_PMOTION_DIAG=1, off by default.
+		bool PmotionDiagOn()
+		{
+			char* v = nullptr;
+			size_t n = 0;
+			const bool on = _dupenv_s(&v, &n, "VP_PMOTION_DIAG") == 0 && v != nullptr && std::string(v) == "1";
+			std::free(v);
+			return on;
+		}
+
+		// TEMPORARY. RobustResidualScale (GlobalModelFit.cpp:801-822): 1.4826 x MAD of the pooled x / y residual components of the
+		// samples within 9 x Threshold2 of the winner; 0 below 16 components.
+		double DiagRobustScale(const std::vector<SplitSample>& ss, const Params& winner, double absThr, double rel)
+		{
+			std::vector<double> r;
+			for (const SplitSample& s : ss)
+			{
+				double r2 = 0, pm2 = 0;
+				SplitResidualSq(winner, s, &r2, &pm2);
+				if (!(r2 <= 9.0 * SplitThreshold2(absThr, rel, pm2)))
+					continue;
+				double dx = 0, dy = 0;
+				Displacement(winner, s.x, s.y, &dx, &dy);
+				r.push_back(s.dx - dx);
+				r.push_back(s.dy - dy);
+			}
+			if (r.size() < 16)
+				return 0.0;
+			const double med = RobustStats::MedianInPlace(r, RobustStats::MedianRule::Upper);
+			for (double& v : r)
+				v = std::fabs(v - med);
+			return RobustStats::MadSigma(RobustStats::MedianInPlace(r, RobustStats::MedianRule::Upper));
+		}
+
+		// TEMPORARY. Copy of the round-5 layerStats lambda (GlobalModelFit.cpp:1892-1920) over one layer's samples, with la / lb the
+		// fixture's truth layers instead of the split's refits and the threshold given.
+		struct DiagLayer
+		{
+			int n = 0;
+			double dep = 0, band = 0, costW = 0, costL = 0, sep = 0;
+		};
+
+		DiagLayer DiagLayerStats(const std::vector<SplitSample>& ss, const Params& layer, const Params& winner, const Params& la,
+			const Params& lb, double absThr, double rel)
+		{
+			DiagLayer d;
+			for (const SplitSample& s : ss)
+			{
+				double lx = 0, ly = 0, wx = 0, wy = 0, ax = 0, ay = 0, bx = 0, by = 0, r2 = 0, pm2 = 0;
+				Displacement(layer, s.x, s.y, &lx, &ly);
+				Displacement(winner, s.x, s.y, &wx, &wy);
+				Displacement(la, s.x, s.y, &ax, &ay);
+				Displacement(lb, s.x, s.y, &bx, &by);
+				d.dep += std::hypot(lx - wx, ly - wy);
+				d.sep += std::hypot(ax - bx, ay - by);
+				SplitResidualSq(winner, s, &r2, &pm2);
+				const double t2 = SplitThreshold2(absThr, rel, pm2);
+				d.band += std::sqrt(t2);
+				d.costW += s.w * ((r2 < t2) ? r2 : t2);
+				const double ex = s.dx - lx, ey = s.dy - ly;
+				const double rl2 = ex * ex + ey * ey;
+				d.costL += s.w * ((rl2 < t2) ? rl2 : t2);
+				++d.n;
+			}
+			return d;
+		}
+
+		// TEMPORARY. The round-5 step-bend gate (GlobalModelFit.cpp:1889 distinct, :1925 strongDep, :1932-1940 stepBend) evaluated
+		// on the truth layers around the unsplit bent winner at one absolute threshold, plus the bendOnly seeding precondition
+		// (outer-band inliers r2 > 0.25 t2, :1727-1733). Written to the TRX StdOut.
+		void DiagStepBendGate(const std::string& tag, const Field& f, const std::vector<SplitSample>& all, int stripX0,
+			const Params& strip, const Params& rest, const Params& winner, double absThr, const Config& c)
+		{
+			const double rel = c.relThreshold;
+			std::vector<SplitSample> sa, sb;   // A = the strip's truth layer, B = the rest's
+			int outer = 0;
+			for (const SplitSample& s : all)
+			{
+				(s.bx >= stripX0 ? sa : sb).push_back(s);
+				double r2 = 0, pm2 = 0;
+				SplitResidualSq(winner, s, &r2, &pm2);
+				const double t2 = SplitThreshold2(absThr, rel, pm2);
+				if (r2 <= t2 && r2 > 0.25 * t2)
+					++outer;
+			}
+			const DiagLayer a = DiagLayerStats(sa, strip, winner, strip, rest, absThr, rel);
+			const DiagLayer b = DiagLayerStats(sb, rest, winner, strip, rest, absThr, rel);
+			const int splitParams = 4;   // ParamCount(Similarity), GlobalModelFit.cpp:255-265 (splitTy = Similarity under Homography)
+			const double costW = a.costW + b.costW, costSplit = a.costL + b.costL;
+			const double relCost = (costW - costSplit) / std::max(costW, 1e-9);
+			const double relBar = c.complexityPenaltyPerParam * splitParams;
+			const bool distinct = MaxCornerDifference(strip, rest, f.picture) * f.Diagonal() > absThr;
+			const bool gSep = (a.sep + b.sep) > 2.0 * (a.band + b.band);
+			const bool gDepA = a.dep > 0.5 * a.band, gDepB = b.dep > 0.5 * b.band;
+			const bool gCostA = a.costW > a.costL, gCostB = b.costW > b.costL;
+			const bool gRel = relCost > relBar;
+			const bool strongDep = a.dep > a.band && b.dep > b.band;
+			std::string failing;
+			if (!distinct) failing += " distinct";
+			if (!gSep) failing += " sep>2band";
+			if (!gDepA) failing += " depA>0.5bandA";
+			if (!gDepB) failing += " depB>0.5bandB";
+			if (!gCostA) failing += " costWA>costLA";
+			if (!gCostB) failing += " costWB>costLB";
+			if (!gRel) failing += " relCost>penalty";
+			std::string m = "TEMPORARY VP_PMOTION_DIAG step-bend gate | " + tag + " | absThr=" + std::to_string(absThr);
+			m += " outerBandInliers=" + std::to_string(outer) + " distinct=" + std::to_string(distinct);
+			m += "\n  A(strip) n=" + std::to_string(a.n) + " sep=" + std::to_string(a.sep) + " dep=" + std::to_string(a.dep);
+			m += " band=" + std::to_string(a.band) + " costW=" + std::to_string(a.costW) + " costL=" + std::to_string(a.costL);
+			m += "\n  B(rest)  n=" + std::to_string(b.n) + " sep=" + std::to_string(b.sep) + " dep=" + std::to_string(b.dep);
+			m += " band=" + std::to_string(b.band) + " costW=" + std::to_string(b.costW) + " costL=" + std::to_string(b.costL);
+			m += "\n  sepSum=" + std::to_string(a.sep + b.sep) + " vs 2*bandSum=" + std::to_string(2.0 * (a.band + b.band));
+			m += " relCost=" + std::to_string(relCost) + " vs penalty*ParamCount=" + std::to_string(relBar);
+			m += " strongDep=" + std::to_string(strongDep) + " stepBend=" + std::to_string(gSep && gDepA && gDepB && gCostA && gCostB && gRel);
+			m += "\n  failing:" + (failing.empty() ? std::string(" none") : failing) + "\n";
+			Logger::WriteMessage(m.c_str());
+		}
+
+		// TEMPORARY. The three thresholds the step-bend gate may have seen: the floor (absThresholdSigmas x the pair precision), the
+		// record's published absThresholdPx, and the Camfix-R2 robust raise of the floor on the bent winner (Fitter::Run,
+		// GlobalModelFit.cpp:1512-1522: up to 3 passes, a pass raises when 1.4826 x MAD > 1.05 x the current sigma; the R2F
+		// refine-moved revert is not replicated).
+		void DiagStepBend(const std::string& tag, const Field& f, const PairInput& in, int stripX0, const Params& strip,
+			const Params& rest, const CameraMotion& bent)
+		{
+			const Config c;
+			const std::vector<SplitSample> all = SplitSamples(f, c);
+			const double base = in.precisionPx > 0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;   // PairPrecision, :51-55
+			const double floorPrec = in.quantumPx > 0 ? std::max(base, in.quantumPx / std::sqrt(12.0)) : base;
+			double prec = floorPrec;
+			for (int pass = 0; pass < 3; ++pass)
+			{
+				const double robust = DiagRobustScale(all, bent.params, c.absThresholdSigmas * prec, c.relThreshold);
+				if (!(robust > prec * 1.05))
+					break;
+				prec = robust;
+			}
+			std::string m = "TEMPORARY VP_PMOTION_DIAG bent record | " + tag + " | " + Describe(bent);
+			m += " h=[" + std::to_string(bent.params.h[0]) + " " + std::to_string(bent.params.h[1]) + " " + std::to_string(bent.params.h[2]);
+			m += " / " + std::to_string(bent.params.h[3]) + " " + std::to_string(bent.params.h[4]) + " " + std::to_string(bent.params.h[5]) + "]";
+			m += " samples=" + std::to_string(all.size()) + " floorPrec=" + std::to_string(floorPrec) + " robustPrec=" + std::to_string(prec);
+			m += " record absThresholdPx=" + std::to_string(bent.absThresholdPx) + "\n";
+			Logger::WriteMessage(m.c_str());
+			DiagStepBendGate(tag + " [floor]", f, all, stripX0, strip, rest, bent.params, c.absThresholdSigmas * floorPrec, c);
+			if (bent.absThresholdPx > 0)
+				DiagStepBendGate(tag + " [record]", f, all, stripX0, strip, rest, bent.params, bent.absThresholdPx, c);
+			if (in.quantumPx > 0 && prec != floorPrec)
+				DiagStepBendGate(tag + " [robust raise]", f, all, stripX0, strip, rest, bent.params, c.absThresholdSigmas * prec, c);
+		}
+
+		// TEMPORARY. The published objectLayer against the static strip's truth: params, sample count vs the strip's true count,
+		// centroid vs the strip samples' centroid, and the corner error from the static truth.
+		void DiagObjectLayer(const std::string& tag, const Field& f, int stripX0, const Params& staticTruth, const CameraMotion& r)
+		{
+			const std::vector<SplitSample> all = SplitSamples(f, Config());
+			int n = 0;
+			double cx = 0, cy = 0;
+			for (const SplitSample& s : all)
+				if (s.bx >= stripX0)
+				{
+					++n;
+					cx += s.x;
+					cy += s.y;
+				}
+			cx = n > 0 ? cx / n : 0.0;
+			cy = n > 0 ? cy / n : 0.0;
+			std::string m = "TEMPORARY VP_PMOTION_DIAG objectLayer | " + tag + " | " + Describe(r);
+			if (r.haveObjectLayer)
+			{
+				const ObjectModel& o = r.objectLayer;
+				const double errPx = MaxCornerDifference(MakeParams(o.type, o.h), staticTruth, f.picture) * f.Diagonal();
+				m += "\n  type=" + std::to_string(static_cast<int>(o.type)) + " h=[" + std::to_string(o.h[0]) + " " + std::to_string(o.h[1]);
+				m += " " + std::to_string(o.h[2]) + " / " + std::to_string(o.h[3]) + " " + std::to_string(o.h[4]) + " " + std::to_string(o.h[5]) + "]";
+				m += " samples=" + std::to_string(o.blocks) + " (static truth " + std::to_string(n) + ")";
+				m += " centroid=(" + std::to_string(o.cx) + ", " + std::to_string(o.cy) + ") (static truth (" + std::to_string(cx) + ", ";
+				m += std::to_string(cy) + ")) static-layer errPx=" + std::to_string(errPx);
+			}
+			else
+				m += "\n  no objectLayer (static truth samples " + std::to_string(n) + ")";
+			m += "\n";
+			Logger::WriteMessage(m.c_str());
 		}
 	}
 
@@ -591,6 +846,70 @@ namespace VideoProcessorTest
 						ExpectLargerLayerPublished(tag, r, PanModel(1.5, 1.5), PanModel(0.0, 0.0), f, NoiseScaledBar(noise));
 					else
 						ExpectUnresolvedAmbiguous(tag, r);
+				}
+			}
+		}
+
+		// P-MOTION SPLIT (2026-12-05, H2 discriminator). At noise 0.25 the option-(c) record of a static strip beside a 1.5 + 1.5 px move
+		// keeps the move as camera but publishes an objectLayer about (0.55, 0.46) px, some 1.9 px off the static strip: the smaller
+		// layer is not refined on the static strip's own samples. The objectLayer must be the static strip: within NoiseScaledBar(noise)
+		// of the static truth (the round-4 bar, as ComparableSeparatedLayersResolveBySupportOrStayAmbiguous), and its sample count
+		// the strip's true sample count (SplitAt) within a margin derived from the field itself. The fit's band is absThresholdSigmas x
+		// the floor precision (Field::Input sets neither precisionPx nor quantumPx, so 0.25 x blockSize / 16 and no robust raise), the
+		// threshold max(band, relThreshold x |predicted|) (Threshold2). With both fitted layers within the bar of their truth (corner
+		// error bounds the error inside the picture for these rigid layers), a sample's split label can differ from its truth label
+		// only if it lies within the bar of a band edge: inside a band by less than the bar, or outside the other layer's band by
+		// no more than the bar. The margin is the number of such samples (0 on these fields: the uniform noise stays within
+		// sqrt(6) x sigma = 0.61 px of its own layer, and the layers are 2.12 px apart against a 0.75 px band).
+		// Shares 0.40 and 0.45 (z = 7.5 and 4.5, both resolvable). Noise 0.15 is the control (passes on c9a7edae8), 0.25 fails there.
+		TEST_METHOD(PmotionSplitStaticBesideMoveObjectLayerIsTheStaticStrip)
+		{
+			const GridSpec g = Grid4K();
+			const Config c;
+			const Params move = PanModel(1.5, 1.5);
+			const Params still = PanModel(0.0, 0.0);
+			const bool diag = PmotionDiagOn();   // TEMPORARY diagnostic switch
+			for (const double share : { 0.40, 0.45 })
+			{
+				const int x0 = g.w - static_cast<int>(share * g.w);
+				const StripSplit s = SplitAt(g, x0);
+				Require(s.Z() >= c.layerSplitSigmas && s.rest > s.strip, "premise: the move is significantly the larger layer");
+				for (const double noise : { 0.15, 0.25 })
+				{
+					const Field f = StaticBesideMove(share, noise);
+					const std::vector<SplitSample> all = SplitSamples(f, c);
+					int stripCount = 0;
+					for (const SplitSample& sm : all)
+						stripCount += sm.bx >= x0 ? 1 : 0;
+					Require(stripCount == s.strip, "premise: the sample replica matches SplitAt's strip count");
+					const double bar = NoiseScaledBar(noise);
+					const double band = c.absThresholdSigmas * 0.25 * f.blockSize / 16.0;
+					int margin = 0;
+					for (const SplitSample& sm : all)
+					{
+						double rs2 = 0, ps2 = 0, rm2 = 0, pmm2 = 0;
+						SplitResidualSq(still, sm, &rs2, &ps2);
+						SplitResidualSq(move, sm, &rm2, &pmm2);
+						const double ts = std::sqrt(SplitThreshold2(band, c.relThreshold, ps2));
+						const double tm = std::sqrt(SplitThreshold2(band, c.relThreshold, pmm2));
+						const double rs = std::sqrt(rs2), rm = std::sqrt(rm2);
+						const bool nearStaticEdge = std::fabs(rs - ts) <= bar;
+						const bool nearMoveEdge = std::fabs(rm - tm) <= bar;
+						const bool wrongSideStatic = (sm.bx >= x0) != (rs <= ts);
+						const bool wrongSideMove = (sm.bx < x0) != (rm <= tm);
+						if (nearStaticEdge || nearMoveEdge || wrongSideStatic || wrongSideMove)
+							++margin;
+					}
+					const std::string tag = "static " + std::to_string(share) + " beside a 1.5 px move, noise=" + std::to_string(noise);
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					if (diag)
+						DiagObjectLayer(tag, f, x0, still, r);
+					Require(r.haveObjectLayer, Fmt((tag + ": the static strip is the objectLayer").c_str(), r));
+					const int count = static_cast<int>(r.objectLayer.blocks);
+					Require(std::abs(count - s.strip) <= margin, Fmt((tag + ": objectLayer sample count").c_str(), r) + " count="
+						+ std::to_string(count) + " static strip=" + std::to_string(s.strip) + " margin=" + std::to_string(margin));
+					ExpectLargerLayerPublished(tag, r, move, still, f, bar);
 				}
 			}
 		}
@@ -2842,6 +3161,71 @@ namespace VideoProcessorTest
 			}
 		}
 
+		// P-MOTION SPLIT (2026-12-05, H1 discriminator). CamfixR5OptionCTriangleInequalityStepBendSplitsBentCompromise fits through
+		// Field::Input, which leaves PairInput::quantumPx = 0: the Camfix-R2 robust-scale raise (Fitter::Run, GlobalModelFit.cpp:1512,
+		// only when quantumPx > 0) never runs on it. Here the same 55/45 step-bend fields (same pans, orientations, noise and seeds)
+		// are fitted twice: as given (quantumPx = 0, no raise: the control leg, the existing test's exact input) and with a declared
+		// NVOF quantum of 0.25 px (a quarter pel at 1:1). That quantum's rounding sigma 0.25 / sqrt(12) = 0.072 px is below the
+		// 16-px-block floor precision 0.25 px (PairPrecision), so both legs start from the same floor threshold; the quantum opens only
+		// the robust raise and the competitor separation max(3 sigma, 2 quanta) = 0.75 px, below the layers' 1.8 / 2.12 px. H1 (the
+		// split gates measure their band at the raised threshold) predicts: the no-raise leg splits on c9a7edae8 and the quantum leg
+		// does not. The fix must split both, to the existing test's bars (rigid camera within 0.08 px of the larger layer, objectLayer
+		// within 0.08 px of the smaller). Every leg is fitted and reported before the test fails. TEMPORARY: VP_PMOTION_DIAG=1 also
+		// fits the unsplit bent record (exclusiveLayerSplit = false, layerChoiceBySize = false) and prints the step-bend gate terms.
+		TEST_METHOD(PmotionSplitStepBendSplitsWithAndWithoutTheRobustRaise)
+		{
+			const Params pans[2] = { PanModel(1.5, 1.5), PanModel(1.8, 0.0) };
+			const double quanta[2] = { 0.0, 0.25 };
+			const bool diag = PmotionDiagOn();   // TEMPORARY diagnostic switch
+			std::string failures;
+			for (int pIdx = 0; pIdx < 2; ++pIdx)
+			{
+				for (int staticLarger = 0; staticLarger < 2; ++staticLarger)
+				{
+					const Params largerTruth = (staticLarger != 0) ? PanModel(0.0, 0.0) : pans[pIdx];
+					const Params smallerTruth = (staticLarger != 0) ? pans[pIdx] : PanModel(0.0, 0.0);
+					Field f(Grid4K());
+					f.FromModel(smallerTruth);
+					const int wLarger = static_cast<int>(0.55 * f.gridW);   // right 55% largerTruth, left 45% smallerTruth
+					const int x0 = f.gridW - wLarger;
+					f.AddObject(x0, 0, wLarger, f.gridH, largerTruth.h[2], largerTruth.h[5]);
+					f.AddNoise(0.02, 6300u + static_cast<uint64_t>(pIdx * 2 + staticLarger));
+					for (const double q : quanta)
+					{
+						PairInput in = f.Input(1.0 / 30, 5);
+						in.quantumPx = q;
+						const std::string tag = "55/45 step bend pan=(" + std::to_string(pans[pIdx].h[2]) + ", "
+							+ std::to_string(pans[pIdx].h[5]) + ") staticLarger=" + std::to_string(staticLarger) + " quantumPx=" + std::to_string(q);
+						if (diag)
+						{
+							Config cfgUnsplit;
+							cfgUnsplit.exclusiveLayerSplit = false;
+							cfgUnsplit.layerChoiceBySize = false;
+							Fitter fUnsplit(cfgUnsplit);
+							const CameraMotion bent = fUnsplit.Fit(in);
+							DiagStepBend(tag, f, in, x0, largerTruth, smallerTruth, bent);
+						}
+						Fitter fitter;
+						const CameraMotion r = fitter.Fit(in);
+						const double camErrPx = ModelError(r, largerTruth, f.picture) * f.Diagonal();
+						double objErrPx = -1.0;
+						if (r.haveObjectLayer)
+							objErrPx = MaxCornerDifference(MakeParams(r.objectLayer.type, r.objectLayer.h), smallerTruth, f.picture) * f.Diagonal();
+						const std::string line = Fmt(tag.c_str(), r) + " camErrPx=" + std::to_string(camErrPx) + " objErrPx="
+							+ std::to_string(objErrPx) + " absThresholdPx=" + std::to_string(r.absThresholdPx);
+						Logger::WriteMessage((line + "\n").c_str());
+						const bool split = r.valid && r.reason == Reason::Ok && r.confidence >= 0.5
+							&& (r.verdictFlags & kVerdictLargerLayer) != 0
+							&& static_cast<int>(r.params.type) <= static_cast<int>(ModelType::Similarity)
+							&& camErrPx < 0.08 && r.haveObjectLayer && objErrPx >= 0.0 && objErrPx < 0.08;
+						if (!split)
+							failures += "NOT SPLIT: " + line + "\n";
+					}
+				}
+			}
+			Require(failures.empty(), failures);
+		}
+
 		TEST_METHOD(CamfixR5OptionCMandatoryNegativeControls)
 		{
 			// (a) 50/50 exact tie (z == 0) AND borderline 52/48 split (25 vs 23 sample columns -> |z| = 1.50 < layerSplitSigmas = 2.0):
@@ -3591,6 +3975,229 @@ namespace VideoProcessorTest
 			Require(nominal.computed && nominal.staticShare < 0.6, "premise: against the nominal precision the water margin is not static, staticShare=" + std::to_string(nominal.staticShare));
 			Require(same.staticShare == nominal.staticShare, "premise: an explicit 0.25 is the nominal value");
 			Require(widened.computed && widened.staticShare > 0.99, "the fit's final precision sets the threshold, staticShare=" + std::to_string(widened.staticShare));
+		}
+	};
+
+	// ---- P-MOTION R3-GRAIN (red, tests only): the R3 photometric refiner on the N1 grainy low-light pair ----
+	// The c9a7edae8 run of CamfixR5N1VectorConsistencyAndHistoryRatesPreservedAcrossGrainyR3 ends FellBackNoImprovement on
+	// this pair (correctionPx 0.53, Huber cost 18.33 -> 19.41 codes^2, robustSigma 6.74): the +-8 code film grain dominates
+	// the template gradients, so the Gauss-Newton step does not lower the cost and the 0.636 px vector bias stays.
+	// Contract under test: PhotometricRefiner pre-filters A and B with the separable binomial [1 2 1]/4 3x3 kernel
+	// (edge-clamped) before candidate selection, template values, gradients and B sampling (public API unchanged).
+	// These tests call PhotometricRefiner::Refine directly. The Fitter is used only to capture the exact inputs the R3
+	// stage receives on the N1 pair (the vector fit's model and its inlier mask) through PhotometricInput::refineHook;
+	// the hook returns false, so the Fitter itself runs unchanged.
+	TEST_CLASS(PMotionR3GrainPrefilterTests)
+	{
+		// The N1 scene, built exactly as CamfixR5N1VectorConsistencyAndHistoryRatesPreservedAcrossGrainyR3 builds it
+		// (1080p, s = 2, waves seed 21 amplitude 60, offset -45, grain +-8 codes seeds 101 / 102, truth (0, 0), vector
+		// bias (+0.45, +0.45), 40% crowd movers, precisionPx 0.22, field noise seed 5101).
+		struct GrainyN1Scene
+		{
+			static const int kFrameW = 1920;
+			static const int kFrameH = 1080;
+			const double s = 2.0;
+			const double trueTx = 0.0, trueTy = 0.0;
+			const double biasX = 0.45, biasY = 0.45;
+			const double precPx = 0.22;
+			int lw = 0, lh = 0;
+			Rect pic;
+			std::vector<R3Scenes::Wave> waves;
+			std::vector<uint8_t> lumA, lumB;
+			// Captured R3 inputs.
+			int hookCalls = 0;
+			Params model;
+			Rect hookPicture;
+			std::vector<uint8_t> label, excluded;
+			InlierMask mask;
+
+			GrainyN1Scene()
+			{
+				lw = static_cast<int>(kFrameW / s);
+				lh = static_cast<int>(kFrameH / s);
+				pic = R3Scenes::Pic(kFrameW, kFrameH);
+				waves = R3Scenes::MakeWaves(21, s, 60.0);
+				const std::vector<R3Scenes::Layer> layerA(1, R3Scenes::Shifted(waves, 0.0, 0.0));
+				const std::vector<R3Scenes::Layer> layerB(1, R3Scenes::Shifted(waves, trueTx, trueTy));
+				lumA = R3Scenes::To8(R3Scenes::RenderD(lw, lh, s, layerA, 1.0, -45.0, 101, 8.0));
+				lumB = R3Scenes::To8(R3Scenes::RenderD(lw, lh, s, layerB, 1.0, -45.0, 102, 8.0));
+				CaptureR3Inputs();
+			}
+
+			Field BiasedCrowdField(uint64_t noiseSeed) const
+			{
+				GridSpec g;
+				g.w = (kFrameW + 15) / 16;
+				g.h = (kFrameH + 15) / 16;
+				g.blockSize = 16.0;
+				Field f(g, pic);
+				f.FromModel(PanModel(trueTx + biasX, trueTy + biasY), true);
+				f.AddNoise(0.12, noiseSeed);
+				SplitMix64 crng(noiseSeed ^ 0x55AA1234ull);
+				for (int y = 0; y + 1 < f.gridH; y += 2)
+					for (int x = 0; x + 1 < f.gridW; x += 2)
+						if (crng.Unit() < 0.40)
+							f.AddObject(x, y, 2, 2, (crng.Unit() - 0.5) * 60.0, (crng.Unit() - 0.5) * 60.0);
+				return f;
+			}
+
+			void CaptureR3Inputs()
+			{
+				const Field f1 = BiasedCrowdField(5101);
+				PhotometricInput photo;
+				photo.luma = R3Scenes::View8(lumA, lumB, lw, lh, s);
+				photo.refineHook = [this](const Params& m, const LumaPairView&, const Rect& p, const InlierMask& k, RefineResult&)
+				{
+					++hookCalls;
+					model = m;
+					hookPicture = p;
+					const size_t cells = static_cast<size_t>(k.gridW) * static_cast<size_t>(k.gridH);
+					label.assign(cells, 0);
+					excluded.clear();
+					if (k.label != nullptr)
+						label.assign(k.label, k.label + cells);
+					if (k.excluded != nullptr)
+						excluded.assign(k.excluded, k.excluded + cells);
+					mask = k;
+					mask.label = k.label != nullptr ? label.data() : nullptr;
+					mask.excluded = k.excluded != nullptr ? excluded.data() : nullptr;
+					return false;   // the Fitter runs its own CPU reference: the capture changes nothing
+				};
+				Fitter fitter;
+				PairInput in = f1.Input(kPairSeconds, 5);
+				in.precisionPx = precPx;
+				in.photometric = &photo;
+				(void)fitter.Fit(in);
+			}
+
+			int CameraBlocks() const
+			{
+				int n = 0;
+				for (size_t b = 0; b < label.size(); ++b)
+					if (label[b] == static_cast<uint8_t>(Label::Camera) && (excluded.empty() || excluded[b] == 0))
+						++n;
+				return n;
+			}
+
+			double ErrorPx(const Params& p) const { return std::hypot(p.h[2] - trueTx, p.h[5] - trueTy); }
+		};
+
+		static std::string DescribeRefine(const char* name, const RefineResult& r, double errPx)
+		{
+			char line[512];
+			std::snprintf(line, sizeof(line),
+				"%s: status=%s candidates=%u pixels=%u iterations=%d lastStepPx=%.4f correctionPx=%.4f"
+				" residualBefore=%.3f residualAfter=%.3f robustSigma=%.3f tx=%.4f ty=%.4f errPx=%.4f\n",
+				name, RefineStatusText(r.status), r.candidates, r.pixels, r.iterations, r.lastStepPx, r.correctionPx,
+				r.residualBefore, r.residualAfter, r.robustSigma, r.model.h[2], r.model.h[5], errPx);
+			return std::string(line);
+		}
+
+		// TEMPORARY (P-MOTION train diagnostics; removed before landing). Separable binomial [1 2 1]/4 x [1 2 1]/4,
+		// edge-clamped, written in the test (independent of production). Output in source codes (fractions of 1/16).
+		static std::vector<double> TestBinomial3x3(const std::vector<uint8_t>& src, int w, int h)
+		{
+			std::vector<double> rows(src.size()), out(src.size());
+			for (int j = 0; j < h; ++j)
+				for (int i = 0; i < w; ++i)
+				{
+					const int il = i > 0 ? i - 1 : 0;
+					const int ir = i + 1 < w ? i + 1 : w - 1;
+					const size_t row = static_cast<size_t>(j) * w;
+					rows[row + i] = 0.25 * src[row + il] + 0.5 * src[row + i] + 0.25 * src[row + ir];
+				}
+			for (int j = 0; j < h; ++j)
+				for (int i = 0; i < w; ++i)
+				{
+					const int jt = j > 0 ? j - 1 : 0;
+					const int jb = j + 1 < h ? j + 1 : h - 1;
+					const size_t idx = static_cast<size_t>(j) * w + i;
+					out[idx] = 0.25 * rows[static_cast<size_t>(jt) * w + i] + 0.5 * rows[idx] + 0.25 * rows[static_cast<size_t>(jb) * w + i];
+				}
+			return out;
+		}
+
+		// TEMPORARY (P-MOTION train diagnostics; removed before landing). VP_PMOTION_DIAG=1 only (off by default): the
+		// refiner's numbers on the raw N1 inputs and on test-pre-smoothed inputs (R16 so the 1/16-code smoothing survives),
+		// written to the TRX StdOut. On the pre-filtering code the smoothed run is filtered twice: it is a reading aid only.
+		static void TemporaryDiagnostic(const GrainyN1Scene& sc, const RefineResult& rawResult)
+		{
+			if (R3Scenes::EnvText("VP_PMOTION_DIAG") != "1")
+				return;
+			Logger::WriteMessage("TEMPORARY P-MOTION R3-GRAIN diagnostic (VP_PMOTION_DIAG=1; removed before landing)\n");
+			char head[256];
+			std::snprintf(head, sizeof(head), "input model: type=%d tx=%.4f ty=%.4f errPx=%.4f cameraBlocks=%d hookCalls=%d\n",
+				static_cast<int>(sc.model.type), sc.model.h[2], sc.model.h[5], sc.ErrorPx(sc.model), sc.CameraBlocks(), sc.hookCalls);
+			Logger::WriteMessage(head);
+			Logger::WriteMessage(DescribeRefine("raw inputs", rawResult, sc.ErrorPx(rawResult.model)).c_str());
+			const std::vector<uint16_t> smA = R3Scenes::To16(TestBinomial3x3(sc.lumA, sc.lw, sc.lh));
+			const std::vector<uint16_t> smB = R3Scenes::To16(TestBinomial3x3(sc.lumB, sc.lw, sc.lh));
+			LumaPairView v;
+			v.from.data16 = smA.data(); v.from.width = sc.lw; v.from.height = sc.lh; v.from.stride = sc.lw;
+			v.to.data16 = smB.data(); v.to.width = sc.lw; v.to.height = sc.lh; v.to.stride = sc.lw;
+			v.sourcePxPerPixel = sc.s;
+			v.codeScale = 255.0 / 65535.0;
+			PhotometricRefiner refiner;
+			const RefineResult sm = refiner.Refine(sc.model, v, sc.hookPicture, sc.mask);
+			Logger::WriteMessage(DescribeRefine("test-pre-smoothed inputs", sm, sc.ErrorPx(sm.model)).c_str());
+		}
+
+		TEST_METHOD(GrainyN1PairRefinesWithinN1BarOnDirectRefiner)
+		{
+			// Bar: 0.12 px (hypot of the refined translation vs truth), the N1 test's own bar for "R3 recovers the true pixel
+			// luma motion despite heavy film grain". A fall-back returns the input model, 0.636 px off: it cannot pass.
+			GrainyN1Scene sc;
+			Require(sc.hookCalls == 1, "premise: the N1 fit reaches the R3 stage once, hookCalls=" + std::to_string(sc.hookCalls));
+			Require(sc.ErrorPx(sc.model) > 0.5, "premise: the R3 input is the biased vector model, errPx=" + std::to_string(sc.ErrorPx(sc.model)));
+			Require(sc.mask.label != nullptr && sc.CameraBlocks() > 0,
+				"premise: the R3 input carries the fit's inlier mask, cameraBlocks=" + std::to_string(sc.CameraBlocks()));
+
+			PhotometricRefiner refiner;
+			const RefineResult r = refiner.Refine(sc.model, R3Scenes::View8(sc.lumA, sc.lumB, sc.lw, sc.lh, sc.s), sc.hookPicture, sc.mask);
+			TemporaryDiagnostic(sc, r);
+			const std::string line = DescribeRefine("grainy N1 direct refine", r, sc.ErrorPx(r.model));
+			Require(r.status == RefineStatus::Refined, "grainy N1 pair must refine (c9a7edae8: FellBackNoImprovement). " + line);
+			Require(r.residualAfter < r.residualBefore, "the refined model lowers the Huber cost. " + line);
+			Require(sc.ErrorPx(r.model) < 0.12, "refined translation within the N1 bar 0.12 px of truth. " + line);
+		}
+
+		TEST_METHOD(GrainyN1PairInvertedBStillRefusedOnDirectRefiner)
+		{
+			// Negative control (a): B contrast-inverted (255 - B) breaks brightness constancy; a pre-filter does not change the
+			// sign of the structure, so the refiner must still refuse and return the input model unchanged.
+			GrainyN1Scene sc;
+			Require(sc.hookCalls == 1 && sc.mask.label != nullptr, "premise: R3 inputs captured");
+			std::vector<uint8_t> inverted(sc.lumB.size());
+			for (size_t k = 0; k < sc.lumB.size(); ++k)
+				inverted[k] = static_cast<uint8_t>(255u - sc.lumB[k]);
+			PhotometricRefiner refiner;
+			const RefineResult r = refiner.Refine(sc.model, R3Scenes::View8(sc.lumA, inverted, sc.lw, sc.lh, sc.s), sc.hookPicture, sc.mask);
+			const std::string line = DescribeRefine("inverted B", r, sc.ErrorPx(r.model));
+			Require(RefineFellBack(r.status), "contrast-inverted B must fall back. " + line);
+			Require(std::memcmp(r.model.h, sc.model.h, sizeof(r.model.h)) == 0, "a fall-back returns the input model bit-for-bit. " + line);
+		}
+
+		TEST_METHOD(CleanFourKPanKeepsBiasedFourKPanBarOnDirectRefiner)
+		{
+			// Negative control (b): the grain-free 4K quarter-form pan of BiasedFourKPanRefinesToTrueLumaPanAcrossFitAndProducer
+			// (CameraPhotometricWiringTests.cpp: waves seed 21 amplitude 90, offset 0, +-1 code noise seeds 1 / 2, s = 4,
+			// truth (10, 0), vector model biased by +0.6 px) keeps that test's bar: Refined and within 0.05 px on each axis.
+			const int frameW = 3840, frameH = 2160;
+			const double s = 4.0, trueTx = 10.0, trueTy = 0.0, bias = 0.6;
+			const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+			const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(21, s, 90.0);
+			const std::vector<R3Scenes::Layer> layerA(1, R3Scenes::Shifted(waves, 0, 0));
+			const std::vector<R3Scenes::Layer> layerB(1, R3Scenes::Shifted(waves, trueTx, trueTy));
+			const std::vector<uint8_t> a = R3Scenes::To8(R3Scenes::RenderD(w, h, s, layerA, 1.0, 0.0, 1, 1.0));
+			const std::vector<uint8_t> b = R3Scenes::To8(R3Scenes::RenderD(w, h, s, layerB, 1.0, 0.0, 2, 1.0));
+			PhotometricRefiner refiner;
+			const RefineResult r = refiner.Refine(R3Scenes::Translation(trueTx + bias, trueTy), R3Scenes::View8(a, b, w, h, s),
+				R3Scenes::Pic(frameW, frameH), InlierMask());
+			const double err = std::hypot(r.model.h[2] - trueTx, r.model.h[5] - trueTy);
+			const std::string line = DescribeRefine("clean 4K pan", r, err);
+			Require(r.status == RefineStatus::Refined, "clean 4K pan must refine. " + line);
+			Require(std::fabs(r.model.h[2] - trueTx) < 0.05 && std::fabs(r.model.h[5] - trueTy) < 0.05,
+				"clean 4K pan within the BiasedFourKPan bar 0.05 px per axis. " + line);
 		}
 	};
 }

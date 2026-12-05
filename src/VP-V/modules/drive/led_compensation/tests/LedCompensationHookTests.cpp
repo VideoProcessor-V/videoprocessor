@@ -2974,14 +2974,36 @@ namespace VideoProcessorTest
 			naiveCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
 			dampedCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
 
+			// S05 N13 (SW-DRIVE): the bars below are derived from the P7 damping law, not chosen. The law
+			// (CompensateController::Tick, LedController.cpp, "P7 camera pan-energy damping"): above
+			// kPanThreshold = 0.005 picture widths per frame, each tick's ramp step is multiplied by
+			// D = (0.005 / panNorm)^2. Here panNorm = 90 px / 1920 px = 0.046875, so D = 0.10667^2 = 0.011378.
+			// The fixed-rate ramp (rate_gain_up 0: rate_up) moves rateUp x tick = 80 /s x 40 ms = 3.2 levels a tick:
+			// over 8 ticks 25.6 levels undamped and 25.6 x D = 0.29 levels damped.
+			constexpr int kPanTicks = 8;
+			constexpr double kTickMs = 40.0;
 			LedDrive::ControllerOutput outNaive{}, outDamped{};
-			for (int i = 0; i < 8; ++i)
+			for (int i = 0; i < kPanTicks; ++i)
 			{
-				outNaive = naiveCtrl.Tick(makeFrame(80.0, 130.0, false, 90.0f), 40.0, nullptr, true, true);
-				outDamped = dampedCtrl.Tick(makeFrame(80.0, 130.0, true, 90.0f), 40.0, nullptr, true, true);
+				outNaive = naiveCtrl.Tick(makeFrame(80.0, 130.0, false, 90.0f), kTickMs, nullptr, true, true);
+				outDamped = dampedCtrl.Tick(makeFrame(80.0, 130.0, true, 90.0f), kTickMs, nullptr, true, true);
 			}
-			Assert::IsTrue(outNaive.light - 64 >= 20, L"Negative control: panValid=false pumps LED >= 20 levels");
-			Assert::IsTrue(outDamped.light - 64 <= (outNaive.light - 64) / 2, L"P7 pan damping cuts LED excursion >= 50%");
+			const double panNorm = 90.0 / 1920.0;
+			const double damping = std::pow(0.005 / panNorm, 2.0);
+			Assert::AreEqual(damping, dampedCtrl.LastPanDamping(), 1e-12, L"P7: the controller applies the law's factor");
+			Assert::AreEqual(1.0, naiveCtrl.LastPanDamping(), 0.0, L"panValid=false: no damping");
+			const double undampedSlew = kPanTicks * cfg.rateUp * kTickMs / 1000.0;
+			// Undamped, the ramp runs at the full rate (never slower) until its target: at least floor(25.6) = 25
+			// levels, or the whole way when the target is nearer. The negative control: the pan pumps the LED.
+			const int naiveFloor = (std::min)(static_cast<int>(std::floor(undampedSlew)), outNaive.lightTarget - 64);
+			Assert::IsTrue(outNaive.light - 64 >= naiveFloor,
+				(L"Negative control: panValid=false ramps at the full rate; excursion " + std::to_wstring(outNaive.light - 64) +
+					L" < " + std::to_wstring(naiveFloor)).c_str());
+			// Damped: at most the damped slew, rounded up (the command is the ramp level rounded): ceil(0.29) = 1 level.
+			const int dampedCeiling = static_cast<int>(std::ceil(undampedSlew * damping));
+			Assert::IsTrue(outDamped.light - 64 <= dampedCeiling,
+				(L"P7 pan damping: excursion " + std::to_wstring(outDamped.light - 64) + L" above the law's " +
+					std::to_wstring(dampedCeiling)).c_str());
 
 			auto renderMidtoneWithLed = [&](int ledLevel, const LedDrive::ControllerOutput& co, double sampleSignal) -> int
 			{
@@ -3009,13 +3031,21 @@ namespace VideoProcessorTest
 			};
 
 			// At start LED=64 vs damped vs naive on a 0.35 mid-tone: damped keeps software gain close to steady dark-room gain,
-			// whereas naive drops software gain sharply (> 40 10-bit codes shift on GPU):
+			// whereas naive drops software gain sharply.
+			// S05 N13 (SW-DRIVE): the bars from the law above, not a fraction. The compensation gain falls monotonically
+			// as the LED rises and the 10-bit render rounds monotonically, so an LED anywhere in 64 .. 64 + dampedCeiling
+			// moves the mid-tone by at most the render at 64 + dampedCeiling does (lawShift). The naive run must move
+			// it by more (the negative control: what the law allows the damped LED does not cover the undamped pan).
 			const int startCode = renderMidtoneWithLed(64, outDamped, 0.35);
 			const int dampedCode = renderMidtoneWithLed(outDamped.light, outDamped, 0.35);
 			const int naiveCode = renderMidtoneWithLed(outNaive.light, outNaive, 0.35);
-			Assert::IsTrue(std::abs(startCode - naiveCode) > 40, L"Negative control: un-damped pan shifts GPU compensated codes > 40");
-			Assert::IsTrue(std::abs(startCode - dampedCode) <= std::abs(startCode - naiveCode) / 3,
-				L"P7 pan damping stabilizes GPU compensated codes during window pan");
+			const int lawShift = std::abs(startCode - renderMidtoneWithLed(64 + dampedCeiling, outDamped, 0.35));
+			Assert::IsTrue(std::abs(startCode - naiveCode) > lawShift,
+				(L"Negative control: un-damped pan shift " + std::to_wstring(std::abs(startCode - naiveCode)) +
+					L" codes must exceed the damped law's " + std::to_wstring(lawShift)).c_str());
+			Assert::IsTrue(std::abs(startCode - dampedCode) <= lawShift,
+				(L"P7 pan damping stabilizes GPU compensated codes during window pan: shift " +
+					std::to_wstring(std::abs(startCode - dampedCode)) + L" above the law's " + std::to_wstring(lawShift)).c_str());
 
 			// Bright cut safety on GPU: immediate jump to 255 -> gain = 1.0, highlight 0.95 unclipped (~972 code):
 			const LedDrive::ControllerOutput cutOut = dampedCtrl.Tick(makeFrame(120.0, 230.0, true, 90.0f, true), 40.0, nullptr, true, true);
