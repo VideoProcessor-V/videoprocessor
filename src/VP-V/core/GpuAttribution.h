@@ -43,7 +43,8 @@ namespace GpuAttribution
 			"colorspace conversion", "dithering", "error diffusion", "debanding", "deinterlacing", "frame mixing", "merging planes",
 			"overlay", "draw border", "peak detection", "film grain", "ICC 3DLUT", "custom 1DLUT", "custom 3DLUT", "distortion",
 			"cone distortion", "reshaping", "feature extraction", "blur downscale pass", "blur upscale pass", "oversample",
-			"bicubic", "bilinear", "nearest", "hermite", "gaussian" };
+			"bicubic", "bilinear", "nearest", "hermite", "gaussian",
+			"(unknown shader)" }; // libplacebo-388 pl_shader_finalize fallback for internal pl_render_image passes with 0 sh_describe steps
 		std::vector<Rule> rules;
 		for (const char* p : kPathway)
 		{
@@ -54,8 +55,30 @@ namespace GpuAttribution
 		}
 		// VP render-pass hooks inside pl_render_image (PassTimerHook has no per-hook defaultOwner)
 		// and stage-level VP passes sharing the entrance dispatch (W23-IR-M4).
+		// Note: kPrivate rules are inserted AFTER kOwned at rules.begin(), so private-copy rules
+		// always retain strictly higher priority than kOwned.
 		static const char* const kOwned[][2] = {
 			{ "VP extended range:", "extended_range" }, { "VP crossfade:", "crossfade_mix" },
+			{ "VP Dolby-style DV curve", "dv_display_mapping" },
+			{ "VP-V DV post-decode I-only debander", "dm_pre_deband" },
+			{ "VideoProcessor Dolby Vision L2/L8 trims", "dv_trims" },
+			{ "VideoProcessor CAM16", "cam16_appearance" },
+			{ "VideoProcessor SDR tone shape", "sdr_tone_shape" },
+			{ "VideoProcessor Dynamic Drive", "dynamic_drive" },
+			{ "VideoProcessor sigma-delta", "temporal_sigma_delta" },
+			{ "VideoProcessor temporal sigma-delta", "temporal_sigma_delta" },
+			{ "VideoProcessor Nonlinear Stretch", "nls" },
+			{ "VideoProcessor NLS+", "nls" },
+			{ "VideoProcessor debug output stamp", "debug_frame_stamp" },
+			{ "VideoProcessor native readback copy", "native_readback" },
+			{ "VideoProcessor source resolution tiles", "source_resolution" },
+			{ "VideoProcessor adaptive ", "adaptive_scaling" },
+			{ "VideoProcessor chroma upscale", "chroma_cfl" },
+			{ "VideoProcessor basic chroma upscale", "basic_chroma" },
+			{ "VideoProcessor 4K route:", "route_4k" },
+			{ "VideoProcessor re-base:", "source_rebase" },
+			{ "VideoProcessor interpolator:", "dejudder_interp" },
+			{ "VideoProcessor capture:", "gpu_capture_unpack" },
 			{ "VideoProcessor de-judder: cache A", "dejudder_cache" },
 			{ "VideoProcessor occlusion mask", "occlusion_mask" },
 			{ "VideoProcessor deband", "deband" },
