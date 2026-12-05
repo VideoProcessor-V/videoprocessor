@@ -29,6 +29,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
@@ -548,6 +550,107 @@ namespace LookAheadAt4095TestsNs
 		Assert::AreEqual<unsigned long long>(cutSeq, m.Ahead().eventSequence, L"control: the found cut stands");
 	}
 
+	// ---- C-T8 (carry-over J2): the walk's skip while an era's reset is pending is bounded by its consumer ------------------------
+	// The invariant under guard (the integrator's proof): LookAheadFrameCoded returns early while autoReset is pending; the render's
+	// AutoFactors -> AutoFactor consumes it (frame-bound: Frame's BeginBoundFrame -> ReleaseHeldFor, carried to AutoFactor); the
+	// host fills the ahead queue and walks it only while source_resolution is auto (sourceAutoActive), and the render that stores
+	// that flag calls AutoFactors with no return in between. So the skip lasts until the next auto render and never longer.
+	// The rig: C-T7's real Monitor, the real host walk (RunAheadWalk, MakeLookAheadSampler) and its textured packed-DV queue,
+	// the queued cut C at 101. Per render the host order is walk -> AutoFactors (the worst case: the reset is raised before the
+	// loop's walk); a render of the rig is ArmWaitForCut (Frame's frame-bound front + AutoFactor, a fresh 2:1 reading published).
+	struct ResetBoundRig
+	{
+		static constexpr uint64_t kFirstRender = 98, kCut = 101;
+		static constexpr uint32_t kLead = 2;   // C-T7b's frame-bound lead D
+		PackedDv preCut{ 800u, 255u }, atCut{ 3000u, 255u };   // C-T7's pre-cut and cut frames
+		CutQueueImpl impl;
+		Monitor& m;
+		const bool bound;
+		std::vector<std::pair<uint64_t, VpvAnalysisLumaSource*>> queue;
+		explicit ResetBoundRig(bool frameBound)
+			: m(impl.vpv.sourceAnalysis.sourceMonitor), bound(frameBound)
+		{
+			m.SetLatchFixes(false);
+			if (bound)
+				m.SetFrameBound(true, kLead);
+			queue = { { 100u, &preCut.source }, { kCut, &atCut.source }, { 102u, &atCut.source } };
+		}
+		ResetBoundRig(const ResetBoundRig&) = delete;
+		ResetBoundRig& operator=(const ResetBoundRig&) = delete;
+
+		// The `index`-th render (1-based): sequence kFirstRender + index - 1 at the fake display's 24 Hz, published for the frame the
+		// monitor may see (render - D under frame-bound). The reading's frame count grows with the renders (10 per render, as C-T7).
+		void AutoRender(uint64_t index, const wchar_t* what)
+		{
+			const uint64_t render = kFirstRender + index - 1;
+			const double t = 1.0 + static_cast<double>(index - 1) / FakeMode().RefreshRateHz();
+			const std::string why = ArmWaitForCut(m, bound ? render - kLead : render, render, t, 10ull * index);
+			Assert::IsTrue(why.find("waiting") != std::string::npos, (std::wstring(what) + L": auto waits for a cut: " + Wide(why)).c_str());
+		}
+
+		// One loop's host walk over the selected queue (oldest first).
+		void Walk() { WalkCutQueue(impl, queue); }
+		unsigned long long Event() const { return m.Ahead().eventSequence; }
+		unsigned long long Frames() const { return static_cast<unsigned long long>(queue.size()); }
+	};
+
+	// C-T8a body: the reset raised after era 1 found C suspends exactly one walk; the render's consumer ends it and the walk of
+	// the following loop finds C again.
+	void SkipBoundedToOneRender(bool frameBound)
+	{
+		ComputeOnceGuard guard;
+		ResetBoundRig rig(frameBound);
+		const unsigned long long n = rig.Frames();
+		rig.AutoRender(1, L"era 1");
+		rig.Walk();
+		Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"era 1 finds the queued cut");
+		Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"era 1 looked at every queued frame once");
+		rig.m.Discontinuity("C-T8 resync");
+		// Render 2: its loop's walk comes before its AutoFactors: the reset is pending, the walk is skipped.
+		rig.Walk();
+		Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"the walk before the consumer looked at nothing");
+		Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the walk before the consumer found nothing");
+		rig.AutoRender(2, L"render 2 (the consumer)");
+		Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the consumer cleared the era-1 event");
+		// Render 3: the first walk after the consumer runs and finds C: the skip lasted one render.
+		rig.Walk();
+		Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"the first walk after the consumer finds the queued cut");
+		Assert::AreEqual<unsigned long long>(2 * n, Visits(rig.m), L"the first walk after the consumer looked at every queued frame");
+	}
+
+	// C-T8d (structural, see the test): the text of a repository file, the root taken from this file's own path.
+	std::string RepositoryText(const std::string& relative)
+	{
+		std::string root = __FILE__;
+		std::replace(root.begin(), root.end(), '/', '\\');
+		const size_t at = root.rfind("\\src\\VP-V\\modules\\");
+		if (at == std::string::npos)
+			return std::string();
+		root.resize(at);
+		std::ifstream in(root + relative, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	}
+
+	// The brace block that follows `from` (its first '{', matched): [open, close]. False when there is none.
+	bool BlockAfter(const std::string& text, size_t from, size_t& open, size_t& close)
+	{
+		open = from == std::string::npos ? std::string::npos : text.find('{', from);
+		if (open == std::string::npos)
+			return false;
+		int depth = 0;
+		for (size_t i = open; i < text.size(); ++i)
+		{
+			if (text[i] == '{')
+				++depth;
+			else if (text[i] == '}' && --depth == 0)
+			{
+				close = i;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	TEST_CLASS(LookAheadAt4095Tests)
 	{
 	public:
@@ -843,6 +946,139 @@ namespace LookAheadAt4095TestsNs
 		TEST_METHOD(SoakDetC7bWalkBeforeAutoFactorAfterAFrameBoundChange)
 		{
 			WalkBeforeAutoFactor(true);
+		}
+
+		// C-T8a (guard; carry-over J2): auto, Discontinuity after era 1 found the queued cut C: the next render's walk is skipped,
+		// its AutoFactor consumes the reset, and the walk of the following render finds C (the skip is bounded to one render).
+		// Catches: the walk skip never cleared (AutoFactor not consuming autoReset, or the skip keyed to anything the consumer
+		// does not end): the third walk finds nothing; and no skip at all (the walk before the consumer reads the queue).
+		TEST_METHOD(SoakDetC8aWalkSkipAfterADiscontinuityEndsAtTheNextAutoRender)
+		{
+			SkipBoundedToOneRender(false);
+		}
+
+		// C-T8a, frame-bound (SetFrameBound(true, D) from the start, the Discontinuity mid-stream): the consumer is the render's
+		// Frame front (BeginBoundFrame -> ReleaseHeldFor, carried to AutoFactor). Catches: a frame-bound render that leaves
+		// autoReset set (a consumer short-circuited under frame-bound): the walk after the render stays skipped.
+		TEST_METHOD(SoakDetC8aFrameBoundWalkSkipAfterADiscontinuityEndsAtTheNextAutoRender)
+		{
+			SkipBoundedToOneRender(true);
+		}
+
+		// C-T8b (guard): auto -> non-auto -> auto. In non-auto the host neither walks nor calls AutoFactors (sourceAutoActive is
+		// false: no queue, and EntrancePlanner calls AutoFactors only for "auto"); a Discontinuity inside that stretch stays
+		// pending across the non-auto renders. Back in auto, the first render's AutoFactors consumes it and the first walk after it
+		// finds C. Catches: a reset raised while non-auto never consumed on the return to auto (AutoFactor not consuming autoReset,
+		// the walk skipped forever), and an era change lost while nobody walks (the return to auto walks the era-1 high-water mark:
+		// 100..102 not looked at again, C not found).
+		TEST_METHOD(SoakDetC8bResetRaisedWhileNonAutoIsConsumedByTheFirstAutoRender)
+		{
+			ComputeOnceGuard guard;
+			ResetBoundRig rig(false);
+			const unsigned long long n = rig.Frames();
+			rig.m.SetSelection("auto");
+			rig.AutoRender(1, L"era 1");
+			rig.Walk();
+			Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"era 1 finds the queued cut");
+			// Non-auto renders 2 .. 1 + kNonAuto: the host calls SetSelection per render and nothing else on the monitor. Two renders
+			// are the least that put one non-consuming render after the Discontinuity (raised in the first of them).
+			const uint64_t kNonAuto = 2;
+			for (uint64_t k = 0; k < kNonAuto; ++k)
+			{
+				rig.m.SetSelection("native");
+				if (k == 0)
+					rig.m.Discontinuity("C-T8 resync while native");
+			}
+			Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the Discontinuity cleared the era-1 event");
+			Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"non-auto: nothing was walked");
+			// Back to auto: render 2 + kNonAuto. Its AutoFactors consumes the reset (and re-arms), then the loop's walk finds C.
+			rig.m.SetSelection("auto");
+			rig.AutoRender(2 + kNonAuto, L"first auto render");
+			Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the consumer cleared the era-1 event");
+			rig.Walk();
+			Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"the first walk after the first auto AutoFactor finds C");
+			Assert::AreEqual<unsigned long long>(2 * n, Visits(rig.m), L"the queue was looked at again in the new era");
+		}
+
+		// C-T8c (negative control, the SAME monitor): after a Discontinuity with no consumer, repeated walks look at nothing and
+		// find nothing although the wait is still armed from era 1 (a walk that ran would find C); then the consumer arrives and the
+		// next walk finds C. Two walks are the least that tell a skip held until the consumer from one that ends by itself.
+		// Catches: no skip (the walks read the queue and find C), a one-shot skip or a walk that consumes autoReset itself (the
+		// second walk finds C), and a skip not tied to the consumer (the walk after it still finds nothing).
+		TEST_METHOD(SoakDetC8cWithoutAConsumerTheWalkStaysSkipped)
+		{
+			ComputeOnceGuard guard;
+			ResetBoundRig rig(false);
+			const unsigned long long n = rig.Frames();
+			rig.AutoRender(1, L"era 1");
+			rig.Walk();
+			Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"era 1 finds the queued cut");
+			rig.m.Discontinuity("C-T8 resync, no consumer");
+			const int kWalks = 2;
+			for (int k = 0; k < kWalks; ++k)
+			{
+				rig.Walk();
+				Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"no consumer: the walk found nothing");
+				Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"no consumer: the walk looked at nothing");
+			}
+			rig.AutoRender(2, L"the consumer");
+			rig.Walk();
+			Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"control: after the consumer the same queue's cut is found");
+			Assert::AreEqual<unsigned long long>(2 * n, Visits(rig.m), L"control: after the consumer the queue is looked at");
+		}
+
+		// C-T8d (structural guard; a behavioural CPU test is not possible: CollectPreviewAhead and RunPreviewAheadWalks take the
+		// real LibplaceboVideoRenderer and its VpvHostStore state, which no CPU test constructs). The host side of the proof: the
+		// ahead queue is filled only inside CollectPreviewAhead's sourceAutoActive block; the walk runs only on a non-empty queue
+		// that the same block releases each loop; the render stores sourceAutoActive from source_resolution == "auto" and, with no
+		// return in between, calls AutoFactors inside the "auto" branch. Catches: the host walking in non-auto (the gate removed
+		// or a fill outside it), a walked queue kept across loops, AutoFactors outside the auto branch or a return before it.
+		TEST_METHOD(SoakDetC8dNonAutoSelectionFeedsTheWalkNothing)
+		{
+			const size_t npos = std::string::npos;
+			const std::string host = RepositoryText("\\src\\VP-V\\host\\LvrHostAccess.inl");
+			Assert::IsFalse(host.empty(), L"LvrHostAccess.inl read");
+			const size_t collect = host.find("void VpvHostAccess::CollectPreviewAhead(");
+			const size_t collectEnd = collect == npos ? npos : host.find("\nvoid VpvHostAccess::", collect + 1);
+			const size_t gate = collect == npos ? npos : host.find("if (s->sourceAutoActive.load(", collect);
+			size_t open = 0, close = 0;
+			Assert::IsTrue(gate < collectEnd && BlockAfter(host, gate, open, close), L"CollectPreviewAhead gates on sourceAutoActive");
+			int fills = 0;
+			for (const char* fill : { "m_sourceAheadFrames.push_back(", "m_sourceAheadFrames.emplace_back(", "m_sourceAheadFrames.insert(",
+				"m_sourceAheadFrames.assign(", "m_sourceAheadFrames.swap(" })
+			{
+				for (size_t at = host.find(fill); at != npos; at = host.find(fill, at + 1))
+				{
+					++fills;
+					Assert::IsTrue(at > open && at < close, Wide(std::string("the ahead queue is filled only under sourceAutoActive: ") + fill).c_str());
+				}
+			}
+			Assert::IsTrue(fills >= 1, L"the ahead queue's fill exists (else this guard checks nothing)");
+			// Control on the block extraction: the motion queue, collected in the same function, lies outside the source gate.
+			const size_t motion = host.find("MotionAhead::CollectQueueAhead(", collect);
+			Assert::IsTrue(motion < collectEnd && (motion < open || motion > close), L"control: the gated block is not the whole function");
+			const size_t walks = host.find("void VpvHostAccess::RunPreviewAheadWalks(");
+			const size_t nonEmpty = walks == npos ? npos : host.find("if (!rs->m_sourceAheadFrames.empty())", walks);
+			size_t wOpen = 0, wClose = 0;
+			Assert::IsTrue(BlockAfter(host, nonEmpty, wOpen, wClose), L"RunPreviewAheadWalks walks only a non-empty queue");
+			int walkCalls = 0;
+			for (size_t at = host.find("SourceResolution::RunAheadWalk("); at != npos; at = host.find("SourceResolution::RunAheadWalk(", at + 1))
+			{
+				++walkCalls;
+				Assert::IsTrue(at > wOpen && at < wClose, L"the source walk runs only inside the non-empty-queue block");
+			}
+			Assert::IsTrue(walkCalls >= 1, L"the source walk call exists");
+			const size_t release = host.find("m_sourceAheadFrames.clear();", wOpen);
+			Assert::IsTrue(release < wClose, L"the walked queue is released each loop (a later non-auto loop walks nothing)");
+			const std::string planner = RepositoryText("\\src\\VP-V\\segments\\EntrancePlanner.inl");
+			Assert::IsFalse(planner.empty(), L"EntrancePlanner.inl read");
+			const size_t store = planner.find("sourceAutoActive.store(vpvSettings.sourceResolution == \"auto\"");
+			const size_t autoIf = store == npos ? npos : planner.find("if (vpvSettings.sourceResolution == \"auto\")", store);
+			size_t aOpen = 0, aClose = 0;
+			Assert::IsTrue(BlockAfter(planner, autoIf, aOpen, aClose), L"the render stores sourceAutoActive, then branches on auto");
+			Assert::IsTrue(planner.substr(store, autoIf - store).find("return") == npos, L"no return between the flag and the auto branch");
+			const size_t factors = planner.find("sourceMonitor.AutoFactors(", aOpen);
+			Assert::IsTrue(factors < aClose, L"the auto render calls AutoFactors (the consumer) inside the auto branch");
 		}
 
 		// Phase13 Red-Team (2 — Adversarial Stream Restart): after walking seq=1..100 in Era 1, a true stream/timeline
