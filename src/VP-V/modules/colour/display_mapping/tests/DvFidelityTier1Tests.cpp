@@ -1742,7 +1742,7 @@ namespace Tests
 					l9PreMeanDe += dePre / static_cast<double>(kN);
 					l9PostMeanDe += dePost / static_cast<double>(kN);
 				}
-				// S05 N7 (L9): NOT derived from geometry. The mutant's error is libplacebo's perceptual soft-knee compression
+				// S05 N7 (L9): not derived; owner/spec citation pending. The mutant's error is libplacebo's perceptual soft-knee compression
 				// of in-gamut P3 colours when the mastering gamut is taken as BT.2020; its constants (deadzone / strength)
 				// are not modelled in this test and no owner specification names a size. Discrimination needs > 1 JND;
 				// the 3x factor is an unsupported magnitude claim, flagged to the integrator (keep, lower to the derived
@@ -2024,7 +2024,7 @@ namespace Tests
 				// - > 12 JND (dI > 0.0167: the veil rendered below ~0.34 nits) is ~1/6 of that estimate.
 				// - postVeil > 3 x unbVeil: the 0.05-nit floor (PQ 0.045) leaves the veil ~0.07 PQ above the mapped
 				//   minimum instead of 0.0014, i.e. tens of times brighter at a bottom slope near 1; 3x is far inside.
-				// - fogPostDe < 0.25 x fogUnboundedDe ("removes >= 75% of the crush"): NOT derived. A linear bottom
+				// - fogPostDe < 0.25 x fogUnboundedDe ("removes >= 75% of the crush"): not derived; owner/spec citation pending. Linear bottom
 				//   segment estimates post ~19 JND vs unbounded ~65 JND (ratio ~0.3), so the bar relies on the rational
 				//   curve's convex bottom; no owner specification states 75%. Flagged to the integrator; the derived
 				//   discriminating requirement is fogPostDe + 1 JND < fogUnboundedDe.
