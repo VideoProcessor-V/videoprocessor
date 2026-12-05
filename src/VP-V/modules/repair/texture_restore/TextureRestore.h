@@ -40,6 +40,8 @@ namespace TextureRestore
 	constexpr double kGrainCal1 = kGrainLaw.grainCal, kGrainCal2 = kGrainLaw.grainCal2;   // pure grain reads about its own energy
 	constexpr double kGrainExcess = 1.25;      // texture = the energy above this many grain levels
 	constexpr double kWienerKappa = kGrainLaw.kappa;                  // pixel split: texture where the local energy exceeds kappa x grain
+	// P-TD E4 (owner 12-05): the grain gain deviates from the source by at most this fraction (bounded measured deviation, +10%).
+	constexpr double kGrainGainBound = 0.10;
 	constexpr double kGrainMargin = 0.35;      // grain gain dead zone (relative: the peak-hold of a noisy estimate)
 	constexpr double kTextureMargin = 0.5;     // texture gain dead zone (grain levels of the band)
 	constexpr double kFocusLo = 0.15, kFocusHi = 0.21;    // F: none (step blur 2.5 px) .. full (1.7 px)
