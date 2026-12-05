@@ -192,6 +192,10 @@
     <ClCompile Include="..\VP-V\modules\control\diagnostics\tests\ComputeOnceTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\tests\SoakDetectorApiTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\control\diagnostics\tests\DiagnosticOverridesModuleTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

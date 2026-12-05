@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// CORE-3 COMPILE-ONLY reds (spec: D:\codex\vp-handover\p3-audit\core2-3-spec.md, "Red tests" T4-T6). This file uses API that does not
+// CORE-3 COMPILE-ONLY reds (spec: core2-3-spec.md, "Red tests" T4-T6; T7 below). This file uses API that does not
 // exist on c9a7edae8, so it does NOT compile there: EXCLUDE IT from the c9a7 red run (the runtime reds are in
 // Core3AppliedSettingsTests.cpp). After the fix every test here must pass.
 //
@@ -10,6 +10,8 @@
 //   T5  parser round trip: ParseSection(GetSectionValues(cfg)) equals Parse(cfg) field by field, for every known key of both sections,
 //       mixed case, leading '-', invalid values and an unknown key (guards against a regression to the lossy snapshot strings)
 //   T6  Original unchanged: SettingsApplied code 1 with sections asking for the lane and the camera link builds neither, reads no file
+//   T7  the production feed: VpvRendererSettings::ReadBase fills vpvSkeletonValues / vpvCameraValues with the loaded file's verbatim
+//       GetSectionValues maps (empty when the section is absent): the maps the SettingsApplied emitter hands to the modules
 //
 // ASSUMED SIGNATURES (the spec's "Chosen fix" 2 and 3; written against the most natural shape):
 //   namespace RendererExtension {
@@ -18,9 +20,12 @@
 //   }
 //   Vpv::Skeleton::Settings Vpv::Skeleton::ParseSection(const std::map<std::string, std::string>* values);   // SkeletonSettings.h
 //   Vpv::Camera::CameraSettings Vpv::Camera::ParseSection(const std::map<std::string, std::string>* values);  // CameraSettings.h
+//   VpvRenderer::Fields { ...; std::map<std::string, std::string> vpvSkeletonValues, vpvCameraValues; };   // spec fix 1 (VpvRendererFields.h)
 // A null map pointer means "section absent" (defaults), exactly as Parse(cfg) without the section.
 
 #include "Core3AppliedSettingsRig.h"
+
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
 
 #include <map>
 
@@ -243,6 +248,31 @@ namespace Core3AppliedSectionsTestsNs
 
 			const ConfigFile absent = LoadText("[general]\nx=1\n");
 			SameCamera(Vpv::Camera::Parse(absent), Vpv::Camera::ParseSection(nullptr));
+		}
+
+		// T7 (the production feed): ReadBase fills the applied maps from the configuration it loaded, verbatim (a mixed-case key and a
+		// leading '-' value stay as GetSectionValues holds them; the canonical snapshot strings are not the source). Negative control:
+		// a file without [vpv.camera] gives an empty camera map while the present [vpv.skeleton] is still filled.
+		TEST_METHOD(Core3_T7_ReadBaseFillsTheAppliedSectionMapsFromTheLoadedFile)
+		{
+			const ConfigFile both = LoadText("[vpv.skeleton]\nAnalysis_Lane = On\ncamera_link = -Report\n[vpv.camera]\ncamera_ahead_fit = OFF\n");
+			const Section* skeleton = both.GetSectionValues(Vpv::Skeleton::kSection);
+			const Section* camera = both.GetSectionValues(Vpv::Camera::kSection);
+			Assert::IsTrue(skeleton != nullptr && skeleton->size() == 2, L"precondition: the file's [vpv.skeleton] holds its two keys");
+			Assert::IsTrue(camera != nullptr && camera->size() == 1, L"precondition: the file's [vpv.camera] holds its one key");
+			VpvRenderer::Fields f;
+			VpvRendererSettings::ReadBase(both, f);
+			Assert::IsTrue(f.vpvSkeletonValues == *skeleton, L"vpvSkeletonValues is the loaded [vpv.skeleton] map, verbatim");
+			Assert::IsTrue(f.vpvCameraValues == *camera, L"vpvCameraValues is the loaded [vpv.camera] map, verbatim");
+
+			const ConfigFile noCamera = LoadText("[vpv.skeleton]\nanalysis_lane = off\n");
+			const Section* onlySkeleton = noCamera.GetSectionValues(Vpv::Skeleton::kSection);
+			Assert::IsTrue(onlySkeleton != nullptr && onlySkeleton->size() == 1, L"precondition: [vpv.skeleton] holds its one key");
+			Assert::IsTrue(noCamera.GetSectionValues(Vpv::Camera::kSection) == nullptr, L"precondition: no [vpv.camera] section");
+			VpvRenderer::Fields g;
+			VpvRendererSettings::ReadBase(noCamera, g);
+			Assert::IsTrue(g.vpvCameraValues.empty(), L"negative control: an absent [vpv.camera] gives an empty map");
+			Assert::IsTrue(g.vpvSkeletonValues == *onlySkeleton, L"and the present [vpv.skeleton] is still filled");
 		}
 	};
 }

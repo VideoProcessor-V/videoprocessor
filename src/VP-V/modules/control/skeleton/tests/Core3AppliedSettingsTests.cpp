@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// CORE-3 RUNTIME reds (spec: D:\codex\vp-handover\p3-audit\core2-3-spec.md, "Red tests"): the skeleton and the camera link must apply
+// CORE-3 RUNTIME reds (spec: core2-3-spec.md, "Red tests"): the skeleton and the camera link must apply
 // what the renderer last APPLIED, not re-read the configuration FILE at every non-settings reconcile (GpuCreated, a raise change, a
 // tap loss). These compile against c9a7edae8 unchanged (no new API) and fail there at runtime: every reconcile calls the loader.
 //
@@ -17,6 +17,10 @@
 // the file once and follows it, which proves the file really says something else and that the loader is wired.
 //
 // Assumed signatures: none new in this file (public API of c9a7edae8 only).
+//
+// "The lane is on" is SkeletonModule::Active (the state Reconcile sets), never LaneOf: LaneOf returns the lane BUNDLE, which
+// SkeletonModule::Begin builds only once the tap has delivered a source frame (st.srcW / srcH from OnSource) and the shared seal
+// holds an Indicator. This rig feeds no source frame, so LaneOf stays null whether the lane is on or off.
 
 #include "Core3AppliedSettingsRig.h"
 
@@ -39,16 +43,16 @@ namespace Core3AppliedSettingsTestsNs
 			rig.ResyncApply("on");
 			rig.SkLife(RE::Lifecycle::SettingsApplied, 0);
 			Assert::AreEqual(1, rig.skLoads.load(), L"SettingsApplied without applied sections reads the file once (the loader is wired)");
-			Assert::IsNull(rig.sk.LaneOf(rig.Host()), L"applied: analysis_lane off");
+			Assert::IsFalse(rig.sk.Active(rig.Host()), L"applied: analysis_lane off");
 			int owner = 0;
 			rig.sk.SetRaisingExternalDemand(rig.Host(), &owner, RaisingConsumers(), {}, "CORE-3 raise");
 			rig.Frame(1);
 			rig.Frame(2);
-			Assert::IsNotNull(rig.sk.LaneOf(rig.Host()), L"the raise reconcile ran: the lane is raised on");
+			Assert::IsTrue(rig.sk.Active(rig.Host()), L"the raise reconcile ran: the lane is raised on");
 			Assert::AreEqual(1, rig.skLoads.load(), L"the raise reconcile must not read the file");
 			rig.sk.ClearExternalDemand(rig.Host(), &owner);
 			rig.Frame(3);
-			Assert::IsNull(rig.sk.LaneOf(rig.Host()), L"the withdrawal reconcile ran: back to the applied off");
+			Assert::IsFalse(rig.sk.Active(rig.Host()), L"the withdrawal reconcile ran: back to the applied off");
 			Assert::AreEqual(1, rig.skLoads.load(), L"the withdrawal reconcile must not read the file");
 		}
 
@@ -71,6 +75,10 @@ namespace Core3AppliedSettingsTestsNs
 
 		// T1c (+ S1 through GpuCreated): a GpuCreated after SettingsApplied reads no file and keeps the applied lane although the file
 		// now says off. Negative control on the same module: the next SettingsApplied (no applied sections) reads the file and follows it.
+		// CPU only: "Gpu" is the GpuCreated lifecycle event in the name; the rig passes no device (f.gpu / f.device null).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Core3_T1c_GpuCreatedAfterApplyReadsNoFileAndKeepsTheAppliedLane)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Core3_T1c_GpuCreatedAfterApplyReadsNoFileAndKeepsTheAppliedLane)
 		{
 			Rig rig(kLaneOn);
@@ -95,17 +103,17 @@ namespace Core3AppliedSettingsTestsNs
 			rig.ResyncApply("on");
 			rig.SkLife(RE::Lifecycle::SettingsApplied, 0);
 			rig.Frame(1);
-			Assert::IsNull(rig.sk.LaneOf(rig.Host()), L"applied: analysis_lane off");
+			Assert::IsFalse(rig.sk.Active(rig.Host()), L"applied: analysis_lane off");
 			rig.cfg.WriteHost(kLaneOn);   // saved, not applied
 			int owner = 0;
 			rig.sk.SetRaisingExternalDemand(rig.Host(), &owner, RaisingConsumers(), {}, "CORE-3 raise");
 			rig.Frame(2);
-			Assert::IsNotNull(rig.sk.LaneOf(rig.Host()), L"the raise reconcile ran");
+			Assert::IsTrue(rig.sk.Active(rig.Host()), L"the raise reconcile ran");
 			Assert::AreEqual(std::string("CORE-3 raise"), rig.sk.RaiseReasonOf(rig.Host()));
 			rig.sk.ClearExternalDemand(rig.Host(), &owner);
 			rig.Frame(3);
-			Assert::IsNull(rig.sk.LaneOf(rig.Host()), L"withdrawn: the APPLIED off is back; the unapplied file must not build the lane");
-			Assert::IsFalse(rig.sk.Active(rig.Host()), L"lane not active");
+			Assert::IsFalse(rig.sk.Active(rig.Host()), L"withdrawn: the APPLIED off is back; the unapplied file must not build the lane");
+			Assert::IsFalse(rig.sk.TapRegistered(rig.Host()), L"lane not active: its source tap is gone");
 			rig.SkLife(RE::Lifecycle::SettingsApplied, 0);
 			Assert::IsTrue(rig.sk.Active(rig.Host()), L"negative control: an apply of the file turns the lane on (the file really says on)");
 		}
@@ -148,6 +156,10 @@ namespace Core3AppliedSettingsTestsNs
 	public:
 		// T3: the camera link applied with camera_link=report and camera_ahead_fit=on keeps that state across a later GpuCreated
 		// (a -1 reconcile) although the file now says off; no file read. Negative control: SettingsApplied follows the file.
+		// CPU only: "Gpu" is the GpuCreated lifecycle event in the name; the rig passes no device (f.gpu / f.device null).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Core3_T3_CameraKeepsTheAppliedLinkAcrossAGpuCreatedReconcile)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Core3_T3_CameraKeepsTheAppliedLinkAcrossAGpuCreatedReconcile)
 		{
 			Rig rig("[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_ahead_fit=on\n");

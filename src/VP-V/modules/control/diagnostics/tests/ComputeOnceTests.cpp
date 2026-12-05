@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -530,6 +531,181 @@ namespace ComputeOnceTestsNs
 			Assert::IsTrue(ComputeOnce::RefreshFromEnvironment(),
 				L"explicit SetEnabled(true) override must survive RefreshFromEnvironment() when env is 0");
 			Assert::IsTrue(ComputeOnce::Enabled());
+		}
+	};
+
+	// ---- Soak-detector fixes, section B (soak-detectors-spec.md, B-T1 .. B-T9) -----------------
+	// CPU tests on the real GpuAttribution::Registry and its seed rules. A seed Owner row must not take a pass away from the
+	// dispatch's own default owner (B-P1); "(unknown shader)" is no longer Bill's pathway (B-P3); the sigma-delta's own motion
+	// search is a hidden copy of the motion engine, unit U22 (B-P5, lead decision: U22 for all three passes).
+	uint64_t OwnerPasses(const GpuAttribution::Registry& g, const std::string& owner)
+	{
+		for (const GpuAttribution::OwnerRow& o : g.Owners())
+			if (o.owner == owner)
+				return o.passes;
+		return 0;
+	}
+
+	const GpuAttribution::StepRow* FindPrivate(const std::vector<GpuAttribution::StepRow>& rows, const std::string& step)
+	{
+		for (const GpuAttribution::StepRow& r : rows)
+			if (r.step == step)
+				return &r;
+		return nullptr;
+	}
+
+	std::string SummaryLine(const std::vector<std::string>& lines)
+	{
+		for (const std::string& l : lines)
+			if (l.compare(0, 21, "Compute-once summary ") == 0)
+				return l;
+		return std::string();
+	}
+
+	bool EndsWith(const std::string& s, const std::string& tail)
+	{
+		return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+	}
+
+	TEST_CLASS(SoakDetectorAttributionTests)
+	{
+	public:
+		// B-T1 (RED on c9a7edae8: the seed "(unknown shader)" row takes the pass to pathway:libplacebo_render).
+		TEST_METHOD(SoakDetB1UndescribedPassOnAWatchedDispatchStaysWithItsOwner)
+		{
+			GpuAttribution::Registry g;
+			g.Note(nullptr, 0, "(unknown shader)", 7000, "lane_gpu");
+			Assert::AreEqual<uint64_t>(1, g.Passes(), L"the pass was noted");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "lane_gpu"), L"a 0-step pass on a watched dispatch is its owner's");
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "pathway:libplacebo_render"), L"Bill's pathway row is not charged");
+			// Control on the same registry: a libplacebo step with no default owner still goes to the pathway row.
+			const char* dither[] = { "dithering" };
+			g.Note(dither, 1, "dithering", 1000, nullptr);
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "pathway:libplacebo_render"), L"control: the pathway rule is live");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "lane_gpu"));
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+		}
+
+		// B-T2 (RED on c9a7edae8): an undescribed 0-step pass with no owner and no scope gets its own visible row and summary
+		// field, appended at the END of the summary line (existing parsers keep working), and is not unattributed.
+		TEST_METHOD(SoakDetB2UndescribedPassHasItsOwnVisibleRowAndSummaryField)
+		{
+			EnabledScope on;
+			GpuAttribution::Registry& g = GpuAttribution::Global();
+			g.Note(nullptr, 0, "(unknown shader)", 7000, nullptr);
+			Assert::AreEqual<uint64_t>(1, g.Passes(), L"the pass was noted");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "pathway:libplacebo_undescribed"));
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "pathway:libplacebo_render"), L"not charged to Bill's pathway");
+			Assert::AreEqual<uint64_t>(0, g.UnattributedPasses(), L"counted on its own row, not as unattributed");
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+			const std::vector<std::string> lines = ComputeOnceReport::Lines();
+			Assert::IsTrue(AnyLineStarts(lines, "Compute-once gpu owner pathway:libplacebo_undescribed passes 1 ms 0.007"),
+				L"the ms row of the undescribed passes");
+			const std::string summary = SummaryLine(lines);
+			Assert::IsFalse(summary.empty(), L"the summary line is built");
+			Assert::IsTrue(summary.find(" gpu-passes 1 ") != std::string::npos, L"the parsers' gpu-passes field is unchanged");
+			Assert::IsTrue(summary.find(" gpu-unattributed 0 ") != std::string::npos, L"the parsers' gpu-unattributed field");
+			Assert::IsTrue(EndsWith(summary, " gpu-undescribed 1"), std::wstring(summary.begin(), summary.end()).c_str());
+		}
+
+		// B-T4 (RED on c9a7edae8: the seed "VideoProcessor sigma-delta" row renames the pass temporal_sigma_delta).
+		TEST_METHOD(SoakDetB4SigmaDeltaVectorsStayWithTheRenderedWarpField)
+		{
+			GpuAttribution::Registry g;
+			const char* step[] = { "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" };
+			g.Note(step, 1, step[0], 3000, "rendered_warp_field");
+			Assert::AreEqual<uint64_t>(1, g.Passes());
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "rendered_warp_field"), L"the Watch() owner of the dispatch");
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "temporal_sigma_delta"), L"no renamed owner");
+			Assert::AreEqual<size_t>(0, g.PrivateCopies().size(), L"a reuse of the engine field, not a private copy");
+			// Control on the same registry: a seed label with no default owner is still attributed by its rule.
+			const char* cam[] = { "VideoProcessor CAM16 appearance (colour.appearance)" };
+			g.Note(cam, 1, cam[0], 1000, nullptr);
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "cam16_appearance"), L"control: the seed rules are live");
+		}
+
+		// B-T5 (RED on c9a7edae8: the seed "VideoProcessor capture:" row merges the unpack owners into gpu_capture_unpack).
+		TEST_METHOD(SoakDetB5CaptureStepStaysWithTheWatchedUnpackOwner)
+		{
+			GpuAttribution::Registry g;
+			const char* step[] = { "VideoProcessor capture: x" };
+			g.Note(step, 1, step[0], 2000, "capture_rgb_unpack");
+			Assert::AreEqual<uint64_t>(1, g.Passes());
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "capture_rgb_unpack"));
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "gpu_capture_unpack"), L"the precise owner is not merged");
+			const char* cam[] = { "VideoProcessor CAM16 appearance (colour.appearance)" };
+			g.Note(cam, 1, cam[0], 1000, nullptr);
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "cam16_appearance"), L"control: the seed rules are live");
+		}
+
+		// B-T6 control (green before and after): a PrivateCopy rule still matches first, whatever the dispatch's owner.
+		TEST_METHOD(SoakDetB6PrivateCopyStillBeatsTheDefaultOwner)
+		{
+			GpuAttribution::Registry g;
+			const char* step[] = { "motion (D1 block match)" };
+			g.Note(step, 1, step[0], 4000, "x");
+			const std::vector<GpuAttribution::StepRow> copies = g.PrivateCopies();
+			Assert::AreEqual<size_t>(1, copies.size(), L"the hidden copy is listed");
+			Assert::AreEqual(std::string("dejudder"), copies[0].owner);
+			Assert::AreEqual(std::string("U10"), copies[0].unit);
+			Assert::AreEqual<uint64_t>(1, copies[0].passes);
+		}
+
+		// B-T7 (RED on c9a7edae8: no private rows; the passes are plain temporal_sigma_delta Owner work). Lead decision: U22 for
+		// all three OwnSearch passes. Control on the same registry: the reused "vectors" pass is not a private copy.
+		TEST_METHOD(SoakDetB7SigmaDeltaOwnSearchIsAHiddenCopyOfTheMotionEngine)
+		{
+			GpuAttribution::Registry g;
+			const char* const steps[] = { "VideoProcessor sigma-delta: quarter-resolution luma",
+				"VideoProcessor sigma-delta: coarse (1/16) luma", "VideoProcessor sigma-delta: block motion search" };
+			for (const char* s : steps)
+				g.Note(&s, 1, s, 1000, nullptr);
+			Assert::AreEqual<uint64_t>(3, g.Passes());
+			const std::vector<GpuAttribution::StepRow> copies = g.PrivateCopies();
+			Assert::AreEqual<size_t>(3, copies.size(), L"one hidden-copy row per OwnSearch pass");
+			for (const char* s : steps)
+			{
+				const GpuAttribution::StepRow* r = FindPrivate(copies, s);
+				const std::wstring name(s, s + std::strlen(s));
+				Assert::IsNotNull(r, name.c_str());
+				Assert::AreEqual(std::string("U22"), r->unit, name.c_str());
+				Assert::AreEqual(std::string("temporal_sigma_delta"), r->owner, name.c_str());
+				Assert::AreEqual<uint64_t>(1, r->passes, name.c_str());
+			}
+			Assert::AreEqual<uint64_t>(3, OwnerPasses(g, "temporal_sigma_delta"));
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+			const char* vectors[] = { "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" };
+			g.Note(vectors, 1, vectors[0], 1000, "rendered_warp_field");
+			Assert::AreEqual<size_t>(3, g.PrivateCopies().size(), L"control: the engine-field reuse is not a hidden copy");
+		}
+
+		// B-T8 controls (green before and after): no default owner -> the seed rules attribute as before.
+		TEST_METHOD(SoakDetB8SeedRulesStillAttributePassesWithoutADefaultOwner)
+		{
+			GpuAttribution::Registry g;
+			const char* cam[] = { "VideoProcessor CAM16 appearance (colour.appearance)" };
+			g.Note(cam, 1, cam[0], 1000, nullptr);
+			const char* dither[] = { "dithering" };
+			g.Note(dither, 1, dither[0], 1000, nullptr);
+			Assert::AreEqual<uint64_t>(2, g.Passes());
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "cam16_appearance"));
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "pathway:libplacebo_render"));
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+		}
+
+		// B-T9 control (green before and after): a lane's own AddRule Owner row beats the dispatch's default owner.
+		TEST_METHOD(SoakDetB9LaneRuleStillBeatsTheDefaultOwner)
+		{
+			GpuAttribution::Registry g;
+			g.AddRule("lane step X", "lane_owner");
+			const char* lane[] = { "lane step X: pass 1" };
+			g.Note(lane, 1, lane[0], 1000, "dispatch_owner");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "lane_owner"), L"the lane's precise row");
+			Assert::AreEqual<uint64_t>(0, OwnerPasses(g, "dispatch_owner"));
+			// Control on the same registry: a step no rule matches takes the default owner.
+			const char* other[] = { "unmatched lane work" };
+			g.Note(other, 1, other[0], 1000, "dispatch_owner");
+			Assert::AreEqual<uint64_t>(1, OwnerPasses(g, "dispatch_owner"), L"control: the default owner is live");
 		}
 	};
 }

@@ -4,6 +4,9 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/GpuAttribution.h>
+#include <VP-V/core/vprenderer/PassTimerHook.h>
 
 namespace VideoProcessorTest
 {
@@ -577,6 +580,132 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &capture);
 			pl_tex_destroy(gpu, &target);
 			pl_tex_destroy(gpu, &source);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// Soak-detector fixes B-T10 (soak-detectors-spec.md; RED on c9a7edae8). With compute-once on,
+		// the hook's GpuAttribution::Watch(params->dispatch) replaced the renderer's own dispatch callback on rr->dp for the rest
+		// of the frame, so the passes after the hook never reached PassTimerHook (its timer rows and the chained callback). One
+		// pl_render_image on the real libplacebo-388 (WARP), no stub of the callback path: the hook's pass and at least one pass
+		// after it reach PassTimerHook, every pass the attribution noted came through it, and only the hook's pass is the hook's.
+		TEST_METHOD(SoakDetB10PassesAfterTheOcclusionMaskStillReachThePassTimerHook)
+		{
+			struct ComputeOnceOn
+			{
+				ComputeOnceOn()
+				{
+					ComputeOnce::SetEnabled(true);
+					ComputeOnce::Global().Reset();
+					GpuAttribution::Global().Reset();
+				}
+				~ComputeOnceOn()
+				{
+					GpuAttribution::Global().Reset();
+					ComputeOnce::Global().Reset();
+					ComputeOnce::SetEnabled(false);
+				}
+			} computeOnce;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			fixture.CaptureLog(&log);
+			pl_gpu gpu = fixture.Gpu();
+			const int srcW = 64, srcH = 32, outW = 128, outH = 64;
+			pl_tex maskTex = MakeMaskTexture(gpu, 4, 2, { 65535, 0, 65535, 65535, 65535, 0, 65535, 65535 });
+			OcclusionMask::Hook mask;
+			const pl_rect2df sourceCrop{ 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH) };
+			const pl_rect2df targetCrop{ 0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH) };
+			mask.SetFrame(maskTex, sourceCrop, targetCrop);
+			pl_fmt sourceFormat = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			pl_fmt targetFormat = nullptr;
+			const auto caps = PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE;
+			for (int i = 0; i < gpu->num_formats && !targetFormat; ++i)
+			{
+				pl_fmt f = gpu->formats[i];
+				if (f->type == PL_FMT_UNORM && f->num_components == 4 && f->component_depth[0] == 10 &&
+					f->texel_size == 4 && (f->caps & caps) == caps && f->host_bits[0] == 10)
+					targetFormat = f;
+			}
+			Assert::IsNotNull(sourceFormat);
+			Assert::IsNotNull(targetFormat);
+			std::vector<float> texels(static_cast<size_t>(srcW) * srcH * 4, 0.5f);
+			pl_tex_params sp{};
+			sp.w = srcW;
+			sp.h = srcH;
+			sp.format = sourceFormat;
+			sp.sampleable = true;
+			sp.initial_data = texels.data();
+			pl_tex source = pl_tex_create(gpu, &sp);
+			pl_tex_params tp{};
+			tp.w = outW;
+			tp.h = outH;
+			tp.format = targetFormat;
+			tp.renderable = true;
+			tp.host_readable = true;
+			tp.blit_dst = true;
+			pl_tex target = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(source);
+			Assert::IsNotNull(target);
+			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(source);
+			image.crop = sourceCrop;
+			pl_frame output = TargetLutGpuFixture::MakeRgbFrame(target);
+			output.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			output.repr.bits.sample_depth = 10;
+			output.repr.bits.color_depth = 8;
+			output.repr.bits.bit_shift = 2;
+			output.crop = targetCrop;
+
+			// The host's chain: PassTimerHook in front, then the callback it found (here a recorder of each pass it forwards).
+			struct Seen
+			{
+				std::vector<std::string> passes;
+				static void Record(void* priv, const struct pl_render_info* info)
+				{
+					const char* d = info && info->pass && info->pass->shader ? info->pass->shader->description : nullptr;
+					static_cast<Seen*>(priv)->passes.push_back(d ? d : "(no description)");
+				}
+			} seen;
+			pl_render_params params = pl_render_fast_params;
+			params.dither_params = nullptr;
+			params.error_diffusion = nullptr;
+			const pl_hook* hooks[1] = { mask.Get() };
+			params.hooks = hooks;
+			params.num_hooks = 1;
+			params.info_callback = &Seen::Record;
+			params.info_priv = &seen;
+			PassTimerHook::Hook timer;
+			Assert::IsTrue(timer.BeginFrame(), L"compute-once on: the refresh is timed");
+			timer.Install(params);
+			Assert::IsTrue(params.info_callback == &PassTimerHook::Hook::Callback, L"PassTimerHook is in front of the chain");
+			Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &output, &params));
+			pl_gpu_finish(gpu);
+
+			Assert::AreEqual(1ull, mask.Applied(), L"the hook ran its pass");
+			Assert::AreEqual(0ull, mask.Failed());
+			std::string list;
+			size_t hookAt = seen.passes.size();
+			for (size_t i = 0; i < seen.passes.size(); ++i)
+			{
+				list += seen.passes[i] + " | ";
+				if (hookAt == seen.passes.size() && seen.passes[i].find("VideoProcessor occlusion mask") != std::string::npos)
+					hookAt = i;
+			}
+			const std::wstring passes(list.begin(), list.end());
+			Assert::IsTrue(hookAt < seen.passes.size(), (L"the hook's pass reached PassTimerHook: " + passes).c_str());
+			Assert::IsTrue(seen.passes.size() > hookAt + 1, (L"a pass after the hook reached PassTimerHook: " + passes).c_str());
+			const GpuAttribution::Registry& g = GpuAttribution::Global();
+			Assert::AreEqual<uint64_t>(seen.passes.size(), g.Passes(),
+				(L"every attributed pass came through PassTimerHook (no hijacked dispatch callback): " + passes).c_str());
+			uint64_t maskPasses = 0;
+			for (const GpuAttribution::OwnerRow& o : g.Owners())
+				if (o.owner == "occlusion_mask")
+					maskPasses = o.passes;
+			Assert::AreEqual<uint64_t>(1, maskPasses, L"only the hook's own pass is charged to occlusion_mask");
+
+			pl_tex_destroy(gpu, &source);
+			pl_tex_destroy(gpu, &target);
+			pl_tex_destroy(gpu, &maskTex);
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}
