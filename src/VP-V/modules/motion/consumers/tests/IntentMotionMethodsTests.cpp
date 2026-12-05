@@ -35,7 +35,7 @@ namespace VideoProcessorTest
 			// Unknown content class -> IntentSource::Off even when contentIntent observer is active.
 			ContentIntent::Observer contentObs;
 			contentObs.Configure(true, 1.0);
-			Vpv::IntentMotion::Configure(state, fields, &contentObs, false);
+			Vpv::IntentMotion::Configure(state, fields, &contentObs);
 			Assert::IsTrue(state.intentInterpreter->MotionStatus().enabled, L"intent_motion forwarded");
 			Assert::IsTrue(state.intentInterpreter->MotionStatus().policy == MotionIntentPolicy::EaseFast, L"policy forwarded");
 			Assert::IsTrue(state.intentInterpreter->Descriptor().content.source == IntentSource::Off,
@@ -51,7 +51,7 @@ namespace VideoProcessorTest
 			for (uint64_t seq = 1; seq <= 30; ++seq)
 				contentObs.ObserveGrid(seq, grid, cctx);
 			Assert::IsTrue(contentObs.Status().content == ContentClass::Film, L"premise: observer classified L11 Film after hold");
-			Vpv::IntentMotion::Configure(state, fields, &contentObs, false);
+			Vpv::IntentMotion::Configure(state, fields, &contentObs);
 			Assert::IsTrue(state.intentInterpreter->Descriptor().content.source != IntentSource::Off,
 				L"negative control: known content class preserves non-Off source");
 
@@ -61,7 +61,7 @@ namespace VideoProcessorTest
 			allOff.intentMotion = false;
 			allOff.intentBlack = BlackIntentMode::Off;
 			allOff.intentDisplay = false;
-			Vpv::IntentMotion::Configure(state, allOff, &contentObs, false);
+			Vpv::IntentMotion::Configure(state, allOff, &contentObs);
 			Assert::IsFalse(state.intentInterpreter->MotionStatus().enabled, L"intent_motion off disables motion status");
 		}
 
@@ -71,7 +71,7 @@ namespace VideoProcessorTest
 			VpvRenderer::Fields fields;
 			fields.intentMotion = true;
 			fields.intentBlack = BlackIntentMode::LedProtect;
-			Vpv::IntentMotion::Configure(state, fields, nullptr, false);
+			Vpv::IntentMotion::Configure(state, fields, nullptr);
 
 			ContentIntent::LumaGrid grid;
 			IntentInterpreter::FrameContext ctx;

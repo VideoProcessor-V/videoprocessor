@@ -1,6 +1,6 @@
 // Intent interpreter items 2-5 (2026-10-17): the shot observer (runs when any one
 // function is on, idle when all are off, shot boundaries, shadow statistics handed
-// through, the descriptor), the ambient target-black identity at strength 0 / off,
+// through, the descriptor; the retired ambient_adapt target-black step lost its tests in CF-C CLEANUP),
 // the GUI's lux feed and status text, and the renderer's parsing of every key
 // (through the renderer DLL's settings dump, no GPU).
 #include "pch.h"
@@ -74,8 +74,6 @@ namespace Tests
             const std::string binary(here);
             return binary.substr(0, binary.find_last_of("\\/") + 1);
         }
-
-        bool SameBits(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; }
     }
 
     TEST_CLASS(IntentInterpreterTests)
@@ -192,7 +190,6 @@ namespace Tests
             observer.Configure(sw, IntentInterpreter::MotionSettings());
             observer.SetContentField(IntentField<ContentClass>::Make(ContentClass::Film, IntentSource::DvL11));
             observer.SetDisplayField(IntentField<float>::Make(4.4f, IntentSource::DvL1));
-            observer.SetAmbientField(IntentField<float>::Make(0.2f, IntentSource::Inferred));
             const IntentDescriptor d = observer.Descriptor();
             Assert::IsTrue(d.content.valid && d.content.value == ContentClass::Film && d.content.source == IntentSource::DvL11);
             Assert::AreEqual(4.4f, d.displayCompressionStops.value);
@@ -201,201 +198,6 @@ namespace Tests
             const IntentField<float> dv2 = IntentField<float>::Make(0.40f, IntentSource::Dv2);
             Assert::AreEqual(0.40f, Prefer(inferred, dv2).value, L"Dv2 > Inferred");
             Assert::AreEqual(0.55f, Prefer(inferred, IntentField<float>()).value, L"Off never wins");
-        }
-
-        TEST_METHOD(AmbientTargetBlackIsBitIdenticalWhenOffOrAtStrengthZero)
-        {
-            const double owner = 0.0123456789;
-            AmbientAdapt::Settings s;
-            s.screenReflectNitsPerLux = 0.01;
-            s.maxBlackNits = 1.0;
-            AmbientAdapt::Filter filter;
-            filter.Configure(s);
-            for (double lux = 0.0; lux < 500.0; lux += 37.0)
-            {
-                filter.AddReading(lux, lux);
-                IntentInterpreter::AmbientApplyState st;
-                s.enabled = false;
-                s.strength = 1.0;
-                Assert::IsTrue(SameBits(owner, IntentInterpreter::AmbientStep(st, s, filter.Valid(), filter.SmoothedLux(),
-                    owner, true, lux)), L"off: the owner's black, bit for bit");
-                s.enabled = true;
-                s.strength = 0.0;
-                Assert::IsTrue(SameBits(owner, IntentInterpreter::AmbientStep(st, s, filter.Valid(), filter.SmoothedLux(),
-                    owner, true, lux)), L"strength 0: the owner's black, bit for bit");
-                Assert::IsFalse(st.valid);
-            }
-            // On: unchanged until a cut, then never below the owner's black.
-            s.enabled = true;
-            s.strength = 1.0;
-            IntentInterpreter::AmbientApplyState st;
-            filter.AddReading(100.0, 1000.0);
-            const double before = IntentInterpreter::AmbientStep(st, s, true, 100.0, owner, false, 1000.0);
-            Assert::IsTrue(SameBits(owner, before), L"no cut yet: no step");
-            const double atCut = IntentInterpreter::AmbientStep(st, s, true, 100.0, owner, true, 1001.0);
-            Assert::IsTrue(atCut >= owner, L"never below the owner's black");
-            Assert::AreEqual(AmbientAdapt::QuantisedBlackNits(s, owner, 100.0), atCut, L"the quantised B_eff at the cut");
-            // Sensor lost (filter invalid): back to the owner's black at a cut.
-            const double lost = IntentInterpreter::AmbientStep(st, s, false, 0.0, owner, true, 1002.0);
-            Assert::AreEqual(owner, lost);
-        }
-
-        TEST_METHOD(AmbientStepHoldsHysteresisAcrossSmallLuxFluctuationsAndResetsWhenCleared)
-        {
-            const double ownerBlack = 0.05;
-            AmbientAdapt::Settings s;
-            s.enabled = true;
-            s.strength = 1.0;
-            s.screenReflectNitsPerLux = 0.01;
-            s.maxBlackNits = 1.0;
-
-            // Invert B_eff = B * 2^(x / kStepsPerStop) = B + strength * reflect * lux.
-            auto luxForStepPosition = [](double displayBlack, const AmbientAdapt::Settings& cfg, double stepPos) {
-                const double targetNits = displayBlack * std::exp2(stepPos / AmbientAdapt::kStepsPerStop);
-                return (targetNits - displayBlack) / (cfg.strength * cfg.screenReflectNitsPerLux);
-            };
-
-            // Step k = 6 (1 stop above ownerBlack = 0.05 nits -> 0.10 nits, well below maxBlackNits = 1.0).
-            // Boundary between step k and k + 1 lies at x = k + 1 = 7.0; hysteresis half-band is kHysteresisSteps (0.25).
-            constexpr int kBaseStep = 6;
-            const double boundary = static_cast<double>(kBaseStep + 1);
-            const double h = AmbientAdapt::kHysteresisSteps;
-            const double luxInit = luxForStepPosition(ownerBlack, s, static_cast<double>(kBaseStep) + 0.5);
-            const double luxJustBelow = luxForStepPosition(ownerBlack, s, boundary - 0.5 * h);
-            const double luxJustAbove = luxForStepPosition(ownerBlack, s, boundary + 0.5 * h);
-            const double luxBeyondUp = luxForStepPosition(ownerBlack, s, boundary + 2.0 * h);
-            const double luxBeyondDown = luxForStepPosition(ownerBlack, s, boundary - 2.0 * h);
-
-            const double step6 = ownerBlack * std::exp2(static_cast<double>(kBaseStep) / AmbientAdapt::kStepsPerStop);
-            const double step7 = ownerBlack * std::exp2(static_cast<double>(kBaseStep + 1) / AmbientAdapt::kStepsPerStop);
-            Assert::IsTrue(step7 > step6, L"adjacent 1/6-stop quantized levels must be distinct");
-
-            const std::vector<double> jitterLux = {
-                luxJustAbove, luxJustBelow, luxJustAbove, luxJustBelow, luxJustAbove, luxJustBelow
-            };
-
-            // 1. Same-input negative control (Rule 3): pre-fix 3-arg stateless QuantisedBlackNits MUST chatter
-            //    across the step boundary on every fluctuation in jitterLux.
-            double prevStateless = AmbientAdapt::QuantisedBlackNits(s, ownerBlack, luxInit);
-            Assert::IsTrue(std::fabs(prevStateless - step6) <= 1e-12, L"initial stateless level lands on step k");
-            size_t statelessTransitions = 0;
-            for (size_t i = 0; i < jitterLux.size(); ++i)
-            {
-                const double q = AmbientAdapt::QuantisedBlackNits(s, ownerBlack, jitterLux[i]);
-                const double expected = (i % 2 == 0) ? step7 : step6;
-                Assert::IsTrue(std::fabs(q - expected) <= 1e-12,
-                    L"negative control: stateless 3-arg QuantisedBlackNits alternates across the step boundary");
-                if (!SameBits(q, prevStateless))
-                    ++statelessTransitions;
-                prevStateless = q;
-            }
-            Assert::AreEqual(jitterLux.size(), statelessTransitions,
-                L"negative control: stateless 3-arg QuantisedBlackNits must chatter on every boundary crossing");
-
-            // 2. Protected path: IntentInterpreter::AmbientStep at cuts holds step k across the EXACT SAME jitterLux.
-            IntentInterpreter::AmbientApplyState st;
-            double now = 10.0;
-            const double initial = IntentInterpreter::AmbientStep(st, s, true, luxInit, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(initial - step6) <= 1e-12, L"initial cut lands on step k");
-            size_t protectedTransitions = 0;
-            double prevProtected = initial;
-            for (double lux : jitterLux)
-            {
-                now += 1.0;
-                const double applied = IntentInterpreter::AmbientStep(st, s, true, lux, ownerBlack, true, now);
-                Assert::IsTrue(SameBits(initial, applied),
-                    L"AmbientStep must hold previous quantized black across small fluctuations within hysteresis band");
-                if (!SameBits(applied, prevProtected))
-                    ++protectedTransitions;
-                prevProtected = applied;
-            }
-            Assert::AreEqual(size_t(0), protectedTransitions, L"no chatter within hysteresis band around lower step");
-
-            // 3. Larger swing beyond the upper hysteresis band steps cleanly to step k + 1,
-            //    holds step k + 1 across the exact same jitterLux, then steps back down beyond the lower band.
-            now += 1.0;
-            const double steppedUp = IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(steppedUp - step7) <= 1e-12,
-                L"lux swing beyond k + 1 + h must step cleanly to step k + 1");
-            for (double lux : jitterLux)
-            {
-                now += 1.0;
-                const double heldHigh = IntentInterpreter::AmbientStep(st, s, true, lux, ownerBlack, true, now);
-                Assert::IsTrue(SameBits(steppedUp, heldHigh),
-                    L"AmbientStep must also hold step k + 1 across small fluctuations within its hysteresis band");
-            }
-            now += 1.0;
-            const double steppedDown = IntentInterpreter::AmbientStep(st, s, true, luxBeyondDown, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(steppedDown - step6) <= 1e-12,
-                L"lux swing below (k + 1) - h must step cleanly back down to step k");
-
-            // 4a. Reset via s.enabled = false (and s.strength = 0.0): no stale step-7 hysteresis leaks across re-enable.
-            now += 1.0;
-            Assert::IsTrue(std::fabs(IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now) - step7) <= 1e-12,
-                L"re-enter step k + 1 before disable-reset check");
-            now += 1.0;
-            Assert::IsTrue(std::fabs(IntentInterpreter::AmbientStep(st, s, true, luxJustBelow, ownerBlack, true, now) - step7) <= 1e-12,
-                L"control before disable: luxJustBelow still holds step k + 1 while state is active");
-            s.enabled = false;
-            now += 1.0;
-            Assert::IsTrue(SameBits(ownerBlack, IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now)),
-                L"disabling returns ownerBlack bit-for-bit");
-            Assert::IsFalse(st.valid, L"disabling clears AmbientApplyState::valid");
-            s.enabled = true;
-            now += 1.0;
-            const double afterDisable = IntentInterpreter::AmbientStep(st, s, true, luxJustBelow, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(afterDisable - step6) <= 1e-12,
-                L"re-enabling after disable must reset hysteresis so luxJustBelow lands on step k, not stale step k + 1");
-
-            // Also verify strength == 0 clears hysteresis identically.
-            now += 1.0;
-            Assert::IsTrue(std::fabs(IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now) - step7) <= 1e-12,
-                L"enter step k + 1 before strength=0 reset check");
-            s.strength = 0.0;
-            now += 1.0;
-            Assert::IsTrue(SameBits(ownerBlack, IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now)),
-                L"strength 0 returns ownerBlack bit-for-bit");
-            Assert::IsFalse(st.valid, L"strength 0 clears AmbientApplyState::valid");
-            s.strength = 1.0;
-            now += 1.0;
-            const double afterZeroStrength = IntentInterpreter::AmbientStep(st, s, true, luxJustBelow, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(afterZeroStrength - step6) <= 1e-12,
-                L"restoring strength > 0 must reset hysteresis so luxJustBelow lands on step k, not stale step k + 1");
-
-            // 4b. Reset via filterValid = false: no stale step-7 hysteresis leaks when the filter recovers.
-            now += 1.0;
-            Assert::IsTrue(std::fabs(IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now) - step7) <= 1e-12,
-                L"enter step k + 1 before filterValid=false reset check");
-            now += 1.0;
-            Assert::IsTrue(std::fabs(IntentInterpreter::AmbientStep(st, s, true, luxJustBelow, ownerBlack, true, now) - step7) <= 1e-12,
-                L"control before filterValid=false: luxJustBelow holds step k + 1");
-            now += 1.0;
-            Assert::IsTrue(SameBits(ownerBlack, IntentInterpreter::AmbientStep(st, s, false, 0.0, ownerBlack, true, now)),
-                L"filterValid=false returns ownerBlack at cut");
-            now += 1.0;
-            const double afterFilterInvalid = IntentInterpreter::AmbientStep(st, s, true, luxJustBelow, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(afterFilterInvalid - step6) <= 1e-12,
-                L"recovering after filterValid=false must reset hysteresis so luxJustBelow lands on step k, not stale step k + 1");
-
-            // 4c. Reset via ownerBlackNits change: halving ownerBlack shifts step 7 (0.05 * 2^(7/6)) onto step 13 of
-            //     the new grid (0.025 * 2^(13/6)). Stale quantised state would hold step 13 at x = 13 - 0.5*h;
-            //     a clean reset must land on step 12.
-            now += 1.0;
-            const double priorStep7 = IntentInterpreter::AmbientStep(st, s, true, luxBeyondUp, ownerBlack, true, now);
-            Assert::IsTrue(std::fabs(priorStep7 - step7) <= 1e-12, L"enter step k + 1 before ownerBlack change");
-            const double ownerBlack2 = ownerBlack * 0.5;
-            constexpr int kShiftedStep = kBaseStep + 6;   // 1 stop lower ownerBlack => +6 steps on the 1/6-stop grid
-            const double luxProbeOwner2 = luxForStepPosition(ownerBlack2, s, static_cast<double>(kShiftedStep + 1) - 0.5 * h);
-            const double step12Owner2 = ownerBlack2 * std::exp2(static_cast<double>(kShiftedStep) / AmbientAdapt::kStepsPerStop);
-            const double step13Owner2 = ownerBlack2 * std::exp2(static_cast<double>(kShiftedStep + 1) / AmbientAdapt::kStepsPerStop);
-            // Negative control for 4c: prove stale priorStep7 WOULD hold step 13 on the new grid if not reset.
-            const double staleIfNotReset = AmbientAdapt::QuantisedBlackNits(s, ownerBlack2, luxProbeOwner2, priorStep7);
-            Assert::IsTrue(std::fabs(staleIfNotReset - step13Owner2) <= 1e-12,
-                L"negative control: stale prior quantised level would falsely hold step 13 on the new ownerBlack grid");
-            now += 1.0;
-            const double afterOwnerChange = IntentInterpreter::AmbientStep(st, s, true, luxProbeOwner2, ownerBlack2, true, now);
-            Assert::IsTrue(std::fabs(afterOwnerChange - step12Owner2) <= 1e-12,
-                L"changing ownerBlackNits must reset hysteresis so probe lands on step 12, not stale step 13");
         }
 
         TEST_METHOD(AmbientLuxFromTheDetector)
@@ -432,7 +234,6 @@ namespace Tests
         {
             IntentStatus off;
             Assert::IsTrue(IntentInterpreter::MotionIntentLine(off.motion).empty());
-            Assert::IsTrue(IntentInterpreter::AmbientIntentLine(off.ambient).empty());
             Assert::IsTrue(IntentInterpreter::BlackIntentLine(off.black).empty());
             Assert::IsTrue(IntentInterpreter::DisplayIntentLine(off.display).empty());
             IntentStatus on;
@@ -440,11 +241,9 @@ namespace Tests
             on.motion.policy = MotionIntentPolicy::Visibility;
             on.motion.appliedScale = 0.62f;
             CopyIntentText(on.motion.reason, "judder visibility");
-            on.ambient.enabled = true;
             on.black.mode = BlackIntentMode::Report;
             on.display.enabled = true;
             Assert::IsTrue(IntentInterpreter::MotionIntentLine(on.motion).find("visibility x0.62") == 0);
-            Assert::IsFalse(IntentInterpreter::AmbientIntentLine(on.ambient).empty());
             Assert::IsTrue(IntentInterpreter::BlackIntentLine(on.black).find("report: no shadow statistics") == 0);
             Assert::AreEqual(std::string("no scene maximum"), IntentInterpreter::DisplayIntentLine(on.display));
             IntentInterpreter::LedIntentLimits a, b;
