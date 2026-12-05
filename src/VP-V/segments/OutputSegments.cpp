@@ -578,6 +578,7 @@ namespace OutputSegments
 
 	void OutputFinishSegment::ReleaseGpu(pl_gpu releaseGpu)
 	{
+		repairLatch.Reset();
 		if (!ditherNeedGpu)
 			return;
 		DitherNeedGpuState& st = *ditherNeedGpu;
@@ -1171,7 +1172,7 @@ namespace OutputSegments
 	bool OutputFinishSegment::Repair(std::vector<const pl_hook*>& hooks, const pl_render_errors* errors,
 		enum pl_lut_type targetLut, const pl_color_repr& targetRepr)
 	{
-		if (!OutputEncodingRepair::Needed(hooks, errors, targetLut))
+		if (!OutputEncodingRepair::Needed(hooks, errors, targetLut, &repairLatch))
 			return false;
 		repair.SetTarget(targetRepr);
 		hooks.insert(hooks.begin(), repair.Get());

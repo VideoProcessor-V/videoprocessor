@@ -83,6 +83,9 @@ namespace FallbackCatalog
 	};
 	Decision Dither(bool requested, DitherDrop drop, const std::string& detail = std::string());
 
+	// ---- output.encoding_repair (SCO-O-1): libplacebo disabled the output-encoding repair hook ----------------
+	Decision OutputEncodingRepairDisabled(bool disabled);
+
 	// ---- output.dither: where the sigma-delta's block vectors come from (W2-C8) -----------------------
 	Decision DitherVectorsMatcherField(bool recent);
 	Decision DitherVectorsOnDemand(bool recent);
