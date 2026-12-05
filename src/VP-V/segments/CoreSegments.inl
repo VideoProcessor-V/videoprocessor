@@ -56,6 +56,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		vpPhasePlanesValid = false;
 		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.EnterOriginalPathway();
 		if (warm.fallbackChanged) SyncFallback(warm.fallback);
+		const VpMotionWarmup::Controller::Outcome motionWarm = motionWarmup.EnterOriginalPathway();   // fix soak-shader
+		if (motionWarm.fallbackChanged) SyncFallback(motionWarm.fallback);
 		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
 		ResetEntrancePlan();
 	}
@@ -81,6 +83,16 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		pipelineStateLogged = plan.logState;
 		DebugLog::Log("Pipeline: %s", plan.logState.c_str());
 	}
+}
+
+void VpvHostAccess::ImplState::NoteEncodingRepairActive(const pl_color_repr& targetRepr)
+{
+	if (outputEncodingRepairLogged)
+		return;
+	outputEncodingRepairLogged = true;
+	DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d); libplacebo's own "
+		"\"Attempted to modify an immutable shader!\" error each frame is the 7.360.1 bug this repair compensates, not a failure",
+		static_cast<int>(targetRepr.levels));
 }
 
 void VpvHostAccess::ImplState::OrderFrameSlotHooks()
@@ -122,6 +134,15 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     dynamicDrive.OnHookErrors(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
     extendedRange.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
     // GEM-025(a): the occlusion mask hook disabled by libplacebo is latched (OutputFinishSegment) and reported visibly.
+    // B1 (soak-shader): a disabled output-encoding repair leaves the picture unencoded after a texture-input PRE_OUTPUT hook
+    // (libplacebo 7.360.1): the range / encoding of the output is wrong. Latched for the session and shown (never log-only).
+    if (outputFinish.NoteRepairDisabled(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
+    {
+        DebugLog::Log("libplacebo output encoding repair was disabled by libplacebo (the hook failed); "
+            "the output encoding is not applied");
+        EngageFallback("output encoding repair",
+            "libplacebo disabled the repair hook: output range / encoding may be wrong after PRE_OUTPUT hooks");
+    }
     if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
         SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
     // output.calibration_lut (VP stage, R1): a disabled or failing hook reverts to libplacebo's
@@ -968,11 +989,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.frameHooks, &h.s3Frame.renderErrors,
             target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
     {
-        if (!h.outputEncodingRepairLogged)
-            DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d)",
-                static_cast<int>(target.repr.levels));
-        h.outputEncodingRepairLogged = true;
+        h.NoteEncodingRepairActive(target.repr);
     }
+    h.NoteLiveHooks(h.frameHooks, submittedNls);   // fix soak-shader: the chain's real order, for the motion warm-up's key
     if (&frameParams != &h.renderParams)
         frameParams = h.renderParams;
     h.passTimerHook.Install(frameParams);
@@ -1329,7 +1348,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         toastIn.rebaseFactorY = h.rebaseFactor;
         toastIn.rebaseFactorX = h.rebaseFactorX;
         toastIn.rebaseFade = h.rebaseFade;
-        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending();
+        toastIn.rebaseWarmupPending = h.rebaseWarmup.Pending() || h.motionWarmup.Pending();   // fix soak-shader: motion warm-up too
         toastIn.resyncFlushes = static_cast<uint64_t>(h.resyncLibplaceboFlushes);
         toastIn.hasResyncIndicator = ind != nullptr;
         toastIn.resyncEra = ind ? ind->Era() : 0u;

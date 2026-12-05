@@ -223,6 +223,10 @@ namespace OutputSegments
 		unsigned long long NlsRetryReleases() const { return nlsRetryReleases; }
 		bool NoteDisabledHooks(const uint64_t* signatures, int count);
 		bool OcclusionMaskDisabled() const { return maskDisabled; }
+		// B1 (soak-shader): libplacebo disabled the output-encoding repair (its signature is in the render's disabled_hooks): the
+		// picture then has no output encoding after a texture-input PRE_OUTPUT hook. Latches; true only on the call that latched.
+		bool NoteRepairDisabled(const uint64_t* signatures, int count);
+		bool RepairDisabled() const { return repairDisabled; }
 		bool Member(const pl_hook* hook) const;
 		// The stage a member hook is ("encoding_repair", "occlusion_mask", "sigma_delta").
 		const char* StageName(const pl_hook* hook) const;
@@ -239,6 +243,7 @@ namespace OutputSegments
 		std::unique_ptr<DitherNeedGpuState> ditherNeedGpu;
 		std::string ditherNeedLogged;
 		bool maskDisabled = false;
+		bool repairDisabled = false;
 		std::function<void()> releaseVectors;
 		int draws = 0;
 		unsigned long long nlsRetryReleases = 0;

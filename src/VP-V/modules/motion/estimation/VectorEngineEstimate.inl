@@ -655,7 +655,7 @@ bool VpvHostAccess::ImplFn::EstimateAhead(
 	bool forEntranceOnce)
 {
 	::Dejudder::AheadSchedule::Conditions c;
-	c.enabled = self.vpvSettings.dejudderEstimateAhead;
+	c.enabled = self.vpvSettings.dejudderEstimateAhead && !self.MotionEstimateHeld();   // fix soak-shader: no compile on demand while held
 	c.renderedWarp = forEntranceOnce || (self.vpvSettings.dejudderWarpRendered && renderedPath);
 	c.active = self.dejudder && self.dejudderReason == DejudderPolicy::Reason::Active &&
 		self.dejudderNextTextures[0] && (self.dejudderNextTextures[1] || self.dejudderLayout.rgb);

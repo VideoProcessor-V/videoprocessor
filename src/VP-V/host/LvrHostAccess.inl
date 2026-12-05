@@ -2104,6 +2104,7 @@ void VpvHostAccess::OnFrameDequeued(
 	s->pulldownFilmHz = dequeuedMeta.filmHz;
 	s->fileFrameSource = dequeuedMeta.fileFrame;
 
+	s->shaderCompile.FrameBegin(s->cache);   // fix soak-shader: frame window opens
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
 		s,
@@ -3288,6 +3289,15 @@ void VpvHostAccess::AfterRender(
 	}
 	s.ReportRenderErrors();
 	s.dynamicDrive.CollectMeasurements();
+	// Fix soak-shader: the frame window closes. Growth of the shared pl_cache inside it is a shader compile on this thread
+	// (the worker's own jobs are told apart by their bracket); logged with the source sequence, the first kMaxLogged only.
+	const ShaderCompileCounter::FrameResult compiled = s.shaderCompile.FrameEnd(s.cache, sourceSequence);
+	if (compiled.logLine)
+		DebugLog::Log("Shader compile while playing: +%d objects at source seq %llu (stage: unknown)", compiled.added,
+			static_cast<unsigned long long>(sourceSequence));
+	if (compiled.summaryLine)
+		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
 	RendererExtension::NotifyAfterRender(
 		&s,
 		static_cast<int64_t>(sourceSequence),
@@ -3644,7 +3654,7 @@ void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
 {
 	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && s->rebaseWarmup.Pending();
+	return s && (s->rebaseWarmup.Pending() || s->motionWarmup.Pending());   // fix soak-shader: motion warm-up too
 }
 
 bool VpvHostAccess::SetActivityToastOverlay(

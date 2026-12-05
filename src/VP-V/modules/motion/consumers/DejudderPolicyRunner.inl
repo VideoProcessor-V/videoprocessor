@@ -349,6 +349,10 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		return;
 	}
 	VpvImpl::LogDejudderAhead(*this);
+	// Fix soak-shader: the motion engine's first estimate waits (visibly, within a hold budget) until the preparation worker has
+	// compiled its shaders into the shared cache; the vectors' users fall back until a fresh pair, as at any other gap.
+	if (MotionEstimateHeld())   // VPV-HOOK
+		return;
 	// B: the same plane layout as A's upload above.
 	dejudderNextUploadedSequence = 0;
 	if (!VpvImpl::UploadDejudderPlanes(*this, next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))

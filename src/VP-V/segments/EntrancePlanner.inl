@@ -172,6 +172,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			rebaseFactor = warm.y;
 		}
 		if (warm.fallbackChanged) SyncFallback(warm.fallback); // VPV-HOOK
+		PlanMotionWarmup(renderImage, target); // VPV-HOOK
 	} // VPV-HOOK
 	// Silent-fallbacks batch: with scaling.rebase switched off the planes stay native, so every
 	// downstream stage (debander, detail pulse, texture restore, adaptive upscale) uses factor 1.
