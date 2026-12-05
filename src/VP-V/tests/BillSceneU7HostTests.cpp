@@ -30,9 +30,14 @@
 //       size_t frames, double sourceRateHz, int vpvPathway,      // 1: VP-V pathway host; 0: Original pathway host
 //       void* results, size_t resultSize,                        // SceneDetectorResult[frames]
 //       void* answers, size_t answerSize,                        // Vpv::Skeleton::SceneAnswer[frames] (vpvPathway 1 only)
-//       char* raiseReason, size_t raiseReasonSize,               // SkeletonModule::RaiseReasonOf(host) after the last frame
-//       size_t* externalEntries,                                 // SkeletonModule::ExternalEntriesOf(host) after the last frame
-//       uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged);   // as above (vpvPathway 1 only; else unwritten)
+//       char* raiseReason, size_t raiseReasonSize,               // SkeletonModule::RaiseReasonOf(implKey) after the last frame
+//       size_t* externalEntries,                                 // SkeletonModule::ExternalEntriesOf(implKey) after the last frame
+//       uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged,   // as above (vpvPathway 1 only; else unwritten)
+//       void* keys, size_t keysSize);                            // R2-B3: LiveHostKeys (below); keysSize != sizeof -> -1; null skips
+// R2-B3 (integrator 12-05): the rig runs on the renderer's real key pair: Bill's renderer object (rendererKey) and, on the
+// VP-V pathway, its ImplState (implKey, the extension host key the skeleton matches); never one address for both. On the
+// Original pathway there is no ImplState, so rendererKey == implKey. skeletonHostKey = the first of {implKey, rendererKey}
+// the module holds host state for (OverloadStateOf != null), 0 = none. The raise reason / entries above are read on implKey.
 // It builds in the DLL one REAL SkeletonModule from the DEFAULT configuration (an empty configuration: every key at its
 // shipped default, so analysis_lane and frame_analysis_store are off; never a cfg file from disk), lane worker threads
 // off, and makes it the DLL hub's IExternalDemand for the call (the SigmaDeltaHookTests live rig pattern). No fake demand.
@@ -41,7 +46,7 @@
 // module as the renderer does: frame seq's luma delivered through SourceFrameTap::Deliver, the Begin phase, the lane's
 // CPU workers stepped until idle, VpvHostAccess::AnalyzeScene(host, results[seq - 1], ..., seq, ...) (valid source, no
 // cadence repeat), then (vpvPathway 1) answers[seq - 1] = Vpv::Skeleton::Demand()->SceneOf(host, seq), then AfterRender.
-// raiseReason is NUL-terminated (truncated to raiseReasonSize - 1). Results not written by AnalyzeScene stay as given.
+// raiseReason and LiveHostKeys::raiseReasonOnRendererKey are NUL-terminated (truncated to their size - 1). Results not written by AnalyzeScene stay as given.
 // Returns 1 when every AnalyzeScene returned true, 0 when any returned false, -1 on a throw, a size mismatch or a rig that
 // cannot be built. Everything (demand entries, host, owner, hub query) is undone before it returns.
 
@@ -77,7 +82,19 @@ namespace BillSceneU7HostTestsNs
 		using UnregisteredFn = int(__cdecl*)(void* out, size_t outSize, uint32_t* analyzeCalls, uint32_t* resetCalls);
 		using LiveHostFn = int(__cdecl*)(const uint16_t* luma, uint32_t width, uint32_t height, size_t frames, double sourceRateHz,
 			int vpvPathway, void* results, size_t resultSize, void* answers, size_t answerSize, char* raiseReason, size_t raiseReasonSize,
-			size_t* externalEntries, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged);
+			size_t* externalEntries, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged, void* keys, size_t keysSize);
+
+		// R2-B3: the key report of the live export (pinned layout, identical in the export).
+		struct LiveHostKeys
+		{
+			uint64_t rendererKey;                  // the Bill-side host
+			uint64_t implKey;                      // the ImplState (extension host key)
+			uint64_t skeletonHostKey;              // first of {implKey, rendererKey} with module host state; 0 = none
+			char raiseReasonOnRendererKey[256];    // RaiseReasonOf(rendererKey)
+			uint32_t externalEntriesOnRendererKey;
+			uint32_t reserved;                     // 0
+		};
+		static_assert(sizeof(LiveHostKeys) == 288, "LiveHostKeys is the pinned 288-byte layout");
 
 		// Example measured source rates (film at NTSC timing, 60p); the 1 s persistence bar is derived from each.
 		const double kRates[] = { 24000.0 / 1001.0, 60.0 };
@@ -224,6 +241,8 @@ namespace BillSceneU7HostTestsNs
 			size_t externalEntries = ~size_t{ 0 };
 			uint64_t billSceneAnalyses = ~uint64_t{ 0 };
 			int fallbackEngaged = -1;
+			LiveHostKeys keys;
+			std::string raiseReasonOnRendererKey;
 		};
 
 		// The live rig (see the ADDENDUM 2 contract at the top). Sentinels make an unwritten output visible.
@@ -240,12 +259,25 @@ namespace BillSceneU7HostTestsNs
 			r.answers.resize(clip.frames);
 			char reason[256] = {};
 			reason[0] = '?';
+			// Sentinels: an unwritten key report shows as zero keys, a '?' reason and an impossible entry count.
+			std::memset(&r.keys, 0, sizeof(r.keys));
+			r.keys.raiseReasonOnRendererKey[0] = '?';
+			r.keys.externalEntriesOnRendererKey = ~uint32_t{ 0 };
 			r.handled = run(clip.luma.data(), kW, kH, clip.frames, rateHz, vpvPathway ? 1 : 0,
 				r.results.data(), sizeof(SceneDetectorResult), r.answers.data(), sizeof(Answer), reason, sizeof(reason),
-				&r.externalEntries, &r.billSceneAnalyses, &r.fallbackEngaged);
+				&r.externalEntries, &r.billSceneAnalyses, &r.fallbackEngaged, &r.keys, sizeof(LiveHostKeys));
 			reason[sizeof(reason) - 1] = '\0';
+			r.keys.raiseReasonOnRendererKey[sizeof(r.keys.raiseReasonOnRendererKey) - 1] = '\0';
 			r.raiseReason = reason;
+			r.raiseReasonOnRendererKey = r.keys.raiseReasonOnRendererKey;
 			return r;
+		}
+
+		// R2-B3 wrong-key control: nothing is declared on Bill's renderer key.
+		void AssertNothingOnRendererKey(const LiveRun& r)
+		{
+			Assert::AreEqual(std::string(), r.raiseReasonOnRendererKey, L"no raising demand on Bill's renderer key (R2-B3)");
+			Assert::AreEqual(uint32_t{ 0 }, r.keys.externalEntriesOnRendererKey, L"no external demand entry on Bill's renderer key (R2-B3)");
 		}
 
 		std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
@@ -372,6 +404,8 @@ namespace BillSceneU7HostTestsNs
 		// ADDENDUM 2. Default configuration (analysis_lane off), VP-V pathway, REAL skeleton module and U7 (no injected
 		// answers): the scene seam raises the lane with the reason "scene cuts (Bill resets)", so U7 answers (Active, not
 		// Warming) once the warm-up second has passed, and Bill's resets fall exactly on U7's delivered cut frames.
+		// R2-B3: the demand must sit on the ImplState key the skeleton matches, never on Bill's renderer key; on bc134b3de
+		// (declared on the renderer key) the reason sits on rendererKey, implKey shows none and the scene stays Warming.
 		// Fails on f74409ac3: there the seam declares no demand, so with analysis_lane off the host has no lane, every
 		// SceneOf is unknown ("no analysis lane"), every frame stays Warming, no reset ever fires and RaiseReasonOf is
 		// empty (the export itself is new in Addendum 2: on f74409ac3 the first failure is its absence).
@@ -385,9 +419,14 @@ namespace BillSceneU7HostTestsNs
 					LoadRenderer(beta, dll);
 					const LiveRun r = RunLiveHost(dll, clip, rate, true);
 					Assert::AreEqual(1, r.handled, L"VP-V pathway: AnalyzeScene handles every frame (returns true)");
+					Assert::AreNotEqual(r.keys.rendererKey, r.keys.implKey,
+						L"VP-V: Bill's renderer key and the ImplState key are different objects (else R2-B3 is invisible)");
+					Assert::AreNotEqual(uint64_t{ 0 }, r.keys.implKey, L"VP-V: the rig reports the ImplState key");
+					Assert::AreEqual(r.keys.implKey, r.keys.skeletonHostKey, L"VP-V: the skeleton's host state is the ImplState's");
 					Assert::AreEqual(std::string(kSceneRaiseReason), r.raiseReason,
-						L"the scene seam's raising demand is registered with reason \"scene cuts (Bill resets)\"");
-					Assert::AreEqual(size_t{ 1 }, r.externalEntries, L"one external demand entry: the scene seam's, on a fresh module");
+						L"the scene seam's raising demand is on the ImplState key with reason \"scene cuts (Bill resets)\"");
+					Assert::AreEqual(size_t{ 1 }, r.externalEntries, L"one external demand entry on the ImplState key: the scene seam's");
+					AssertNothingOnRendererKey(r);
 					Assert::AreEqual(uint64_t{ 0 }, r.billSceneAnalyses, L"Bill's scene law (SceneDetector12::Analyze) never runs on VP-V");
 					const size_t answeredFrom = FirstIndexPastOneSecond(rate);
 					size_t u7Cuts = 0;
@@ -432,6 +471,8 @@ namespace BillSceneU7HostTestsNs
 					Assert::AreEqual(0, r.handled, L"Original: AnalyzeScene returns false, Bill's block runs");
 					Assert::AreEqual(std::string(), r.raiseReason, L"Original: no raising demand (empty RaiseReasonOf)");
 					Assert::AreEqual(size_t{ 0 }, r.externalEntries, L"Original: no external demand entry");
+					// No ImplState on the Original pathway (rendererKey == implKey): both reads are of Bill's renderer key.
+					AssertNothingOnRendererKey(r);
 					for (size_t i = 0; i < clip.frames; ++i)
 					{
 						Assert::IsTrue(r.results[i].status == SceneDetectorStatus::Failed, (L"Original: `out` untouched" + Frame(i)).c_str());
