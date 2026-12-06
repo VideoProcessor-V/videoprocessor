@@ -791,6 +791,7 @@ namespace TdV2Ptd2D1Ns
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AnchorVetoSkipsCounterTextureAllocationWhenDiagnosticsDisabled)
 		{
+			using namespace TdV2Ptd2D1Ns;
 			WarpCtx ctx;
 			const D1Fixture f = BuildFixture();
 			const ActiveRect codedFull = ActiveRect::Full(f.cW, f.cH);
