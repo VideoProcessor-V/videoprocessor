@@ -28,8 +28,8 @@ Reserved by lane DVDM P1 (2026-11-14) from the VP-V DV display-mapping proposal 
 
 - Keys: `dv_display_mapping`, `dv_trims`, `dv_l8_targets`, `dv_l8_gamut_match`, `dv_l254_trim_level`, `dv_trims_ictcp_hue`, `dv_trims_tone_chroma`.
 - Tiers: all tiers (CPU-side selection; one hook).
-- VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
-- Listed under the tier: `dv_trims`, `dv_l8_targets`, `dv_l8_gamut_match`, `dv_l254_trim_level`, `dv_trims_ictcp_hue`, `dv_trims_tone_chroma`.
+- VP-V page, Colour tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `dv_trims`, `dv_l8_targets`, `dv_l8_gamut_match`, `dv_l254_trim_level`, `dv_trims_ictcp_hue`, `dv_trims_tone_chroma`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `DV display mapping (trims): off (<reason>)`.
 

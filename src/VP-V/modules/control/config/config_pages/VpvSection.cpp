@@ -17,6 +17,7 @@
 #include "VpvQueueRows.h"
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include "VpvRenderingProfileSections.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
@@ -38,6 +39,7 @@
 #include <QListWidget>
 #include <QMetaObject>
 #include <QPointer>
+#include <QProgressBar>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QSet>
@@ -913,20 +915,13 @@ namespace Vpv
 			std::vector<QPointer<QWidget>> vpvOnlyTabs;  // VP-V-only tab pages: disabled in Original (Both pathways tab stays unlocked)
 			QStringList missing;                         // organisation items the editor does not have (tests)
 			QStringList hidden;                          // upstream rows hidden while the VP-V pathway is on (Hide items)
-			bool vpvOn = true;                           // the pathway (locks to a tier apply only on VP-V)
+			bool vpvOn = true;                           // the pathway
 			bool reloading = false;                      // a profile (re)load: Custom boxes recompute both ways
 			bool rebuildPending = false;                 // coalesce bursts of list model signals into one rebuild
 			QPointer<RowFollowerManager> rowFollower;    // single event filter for all "Set by" field notes
 			WidgetNameIndex upstreamIndex;               // populated during CreateSection, cleared before return
 			WidgetNameIndex rootIndex;                   // populated during CreateSection finish, cleared before return
-			std::map<std::string, int> chosen;           // unit -> the tier last chosen or matched on this page
-			int globalChosen = -1;                       // the global tier last chosen or matched
 			std::vector<FieldNote> fieldNotes;           // the per-setting "Set by" lines
-			int ChosenTier(const char* unit) const
-			{
-				const auto it = chosen.find(unit);
-				return it == chosen.end() ? -1 : it->second;
-			}
 
 			// The profile's value, else the default profile's (renderer profiles inherit).
 			std::string Get(const std::string& key) const
@@ -966,185 +961,6 @@ namespace Vpv
 				refreshing = false;
 			}
 		};
-
-		QString TierCaption(const Preset& p)
-		{
-			QString text = Q(p.tier);
-			if (p.cost && *p.cost) text += QStringLiteral(" (cost: %1)").arg(Q(p.cost));
-			return text;
-		}
-
-		// One graded tier slider: positions = the unit's tiers (or the global tiers).
-		struct TierBox
-		{
-			QWidget* box = nullptr;
-			QSlider* slider = nullptr;
-			QLabel* name = nullptr;
-			QLabel* description = nullptr;
-			QLabel* summary = nullptr;
-			QPushButton* reset = nullptr;
-			QPushButton* defaults = nullptr;
-		};
-
-		TierBox MakeTierBox(const QString& prefix, const QString& accessible, const QStringList& positions,
-			const QString& sliderTip, const QString& lastLabel = QString())
-		{
-			TierBox t;
-			t.box = new QWidget;
-			t.box->setObjectName(ObjectName(prefix + QStringLiteral(".box")));
-			auto* layout = new QVBoxLayout(t.box);
-			layout->setContentsMargins(0, 0, 0, 0);
-			auto* row = new QHBoxLayout;
-			t.slider = new QSlider(Qt::Horizontal);
-			t.slider->setObjectName(ObjectName(prefix));
-			t.slider->setAccessibleName(accessible);
-			t.slider->setRange(0, (std::max)(0, static_cast<int>(positions.size()) - 1));
-			t.slider->setPageStep(1);
-			t.slider->setTickPosition(QSlider::TicksBelow);
-			t.slider->setTickInterval(1);
-			t.slider->setToolTip(sliderTip);
-			row->addWidget(new QLabel(positions.value(0)));
-			row->addWidget(t.slider, 1);
-			row->addWidget(new QLabel(lastLabel.isEmpty() ? positions.value(positions.size() - 1) : lastLabel));
-			t.reset = new QPushButton(QStringLiteral("Reset"));
-			t.reset->setObjectName(ObjectName(prefix + QStringLiteral(".reset")));
-			t.reset->setToolTip(QStringLiteral("Puts the settings back to the tier last chosen here (shown on the slider)."));
-			row->addWidget(t.reset);
-			t.defaults = new QPushButton(QStringLiteral("Default"));
-			t.defaults->setObjectName(ObjectName(prefix + QStringLiteral(".default")));
-			row->addWidget(t.defaults);
-			layout->addLayout(row);
-			auto* steps = new QLabel(QStringLiteral("Steps: ") + positions.join(QStringLiteral(" / ")));
-			steps->setObjectName(ObjectName(prefix + QStringLiteral(".steps")));
-			steps->setWordWrap(true);
-			layout->addWidget(steps);
-			t.name = Bold(ObjectName(prefix + QStringLiteral(".name")));
-			t.description = Help(QString());
-			t.description->setObjectName(ObjectName(prefix + QStringLiteral(".description")));
-			t.summary = Help(QString());
-			t.summary->setObjectName(ObjectName(prefix + QStringLiteral(".summary")));
-			t.summary->setProperty("help", true);
-			layout->addWidget(t.name);
-			layout->addWidget(t.description);
-			layout->addWidget(t.summary);
-			return t;
-		}
-
-		// Plain-English ON/OFF summary of every key a unit's tier controls (Owner #3 clarity mandate):
-		// translates preset or active values into concrete statements so users never guess what a tier name enables.
-		QString FormatTierKeyState(const std::string& key, const std::string& rawVal, const std::string& companionVal = std::string())
-		{
-			const std::string v = Canonical(rawVal);
-			if (key == "optical_flow")
-				return v == "on" ? QStringLiteral("Optical flow on")
-					: v == "off" ? QStringLiteral("Optical flow off (VP matcher only)")
-					: QStringLiteral("Optical flow %1").arg(Q(rawVal.c_str()));
-			if (key == "motion_ahead_frames")
-				return SameValue(v, "0") ? QStringLiteral("Look-ahead off (0 frames)")
-					: QStringLiteral("Look-ahead %1 frames").arg(Q(rawVal.c_str()));
-			if (key == "dejudder_est_qpel")
-				return v == "on" ? QStringLiteral("Quarter-pel estimation on")
-					: QStringLiteral("Quarter-pel estimation off");
-			if (key == "dejudder_est_split")
-				return v == "on" ? QStringLiteral("Sub-block split on")
-					: QStringLiteral("Sub-block split off");
-			if (key == "deband_vp")
-				return v == "off" ? QStringLiteral("VP grain-safe deband off")
-					: v == "auto" ? QStringLiteral("VP grain-safe deband automatic when banding is detected")
-					: v == "on" ? QStringLiteral("VP grain-safe deband always on")
-					: QStringLiteral("VP grain-safe deband %1").arg(Q(rawVal.c_str()));
-			if (key == "detail_pulse_stabilise")
-				return v == "on" ? QStringLiteral("Detail pulse on") : QStringLiteral("Detail pulse off");
-			if (key == "texture_restore")
-				return v == "on" ? QStringLiteral("Texture restore on")
-					: v == "off" ? QStringLiteral("Texture restore off")
-					: QStringLiteral("Texture restore %1").arg(Q(rawVal.c_str()));
-			if (key == "source_resolution")
-				return v == "native" ? QStringLiteral("Source-resolution re-base off")
-					: v == "auto" ? QStringLiteral("Source-resolution re-base auto")
-					: QStringLiteral("Source-resolution re-base %1").arg(Q(rawVal.c_str()));
-			if (key == "adaptive_downscale")
-			{
-				if (v == "off") return QStringLiteral("Grain-aware downscale off");
-				if (v == "on")
-					return companionVal.empty() ? QStringLiteral("Grain-aware downscale on")
-						: QStringLiteral("Grain-aware downscale on (blend %1)").arg(Q(companionVal.c_str()));
-				return QStringLiteral("Grain-aware downscale %1").arg(Q(rawVal.c_str()));
-			}
-			if (key == "temporal_dither")
-				return v == "libplacebo" ? QStringLiteral("Temporal dither off (libplacebo dither only)")
-					: v == "off" ? QStringLiteral("Temporal dither off")
-					: v == "auto" ? QStringLiteral("Temporal dither auto (VP-V default: VP motion-aware sigma-delta)")
-					: v == "sigma_delta" ? QStringLiteral("Temporal dither always on (VP motion-aware)")
-					: QStringLiteral("Temporal dither %1").arg(Q(rawVal.c_str()));
-			QString words = Q(key.c_str()).replace(QLatin1Char('_'), QLatin1Char(' '));
-			if (!words.isEmpty()) words[0] = words[0].toUpper();
-			return QStringLiteral("%1 %2").arg(words, Q(rawVal.c_str()));
-		}
-
-		QString FormatUnitTierClauses(const Unit& u, int tierIndex, const State& state)
-		{
-			const Table& table = TierTable();
-			const Vpv::Getter getter = state.MakeGetter();
-			std::vector<std::string> orderedKeys;
-			for (const Preset& p : u.presets)
-				for (const KeyValue& kv : p.set)
-					if (std::find(orderedKeys.begin(), orderedKeys.end(), kv.key) == orderedKeys.end())
-						orderedKeys.push_back(kv.key);
-			auto resolveValue = [&](const std::string& key) -> std::string
-			{
-				if (tierIndex >= 0 && tierIndex < static_cast<int>(u.presets.size()))
-					for (const KeyValue& kv : u.presets[static_cast<size_t>(tierIndex)].set)
-						if (key == kv.key) return kv.value;
-				return Effective(table, getter, key);
-			};
-			QStringList clauses;
-			for (const std::string& key : orderedKeys)
-			{
-				if (key == "adaptive_w_base") continue;   // reported inline with adaptive_downscale when on
-				std::string companion;
-				if (key == "adaptive_downscale") companion = resolveValue("adaptive_w_base");
-				clauses << FormatTierKeyState(key, resolveValue(key), companion);
-			}
-			return clauses.join(QStringLiteral("; "));
-		}
-
-		QString FormatTierSummary(const Unit& u, int tierIndex, const State& state)
-		{
-			if (!u.Tiered()) return QString();
-			if (tierIndex >= 0 && tierIndex < static_cast<int>(u.presets.size()))
-			{
-				const Preset& p = u.presets[static_cast<size_t>(tierIndex)];
-				return QStringLiteral("Selected (%1): %2.").arg(Q(p.tier), FormatUnitTierClauses(u, tierIndex, state));
-			}
-			const int plannedIdx = tierIndex - static_cast<int>(u.presets.size());
-			if (plannedIdx >= 0 && plannedIdx < static_cast<int>(u.plannedTiers.size()))
-			{
-				const PlannedTier& pt = u.plannedTiers[static_cast<size_t>(plannedIdx)];
-				const int highest = static_cast<int>(u.presets.size()) - 1;
-				return QStringLiteral("Selected (%1 \u2014 planned, runs %2 for now): %3 (%4).")
-					.arg(Q(pt.tier), Q(u.presets.back().tier), FormatUnitTierClauses(u, highest, state), Q(pt.note));
-			}
-			return QStringLiteral("Active (Custom): %1.").arg(FormatUnitTierClauses(u, -1, state));
-		}
-
-		QString FormatGlobalTierSummary(const Table& table, int globalIndex, bool shipped, const State& state)
-		{
-			const Vpv::Getter getter = state.MakeGetter();
-			QStringList lines;
-			if (globalIndex >= 0 && globalIndex < static_cast<int>(table.tiers.size()))
-				lines << QStringLiteral("Selected (%1):").arg(Q(table.tiers[static_cast<size_t>(globalIndex)]));
-			else
-				lines << (shipped ? QStringLiteral("Active (Mixed \u2014 shipped default):") : QStringLiteral("Active (Custom):"));
-			for (const Unit& u : table.units)
-			{
-				if (!u.Tiered()) continue;
-				const int t = MatchTier(table, u, getter);
-				const QString tierLabel = t >= 0 ? Q(u.presets[static_cast<size_t>(t)].tier) : QStringLiteral("Custom");
-				lines << QStringLiteral("%1 (%2): %3.").arg(Q(u.name), tierLabel, FormatUnitTierClauses(u, t, state));
-			}
-			return lines.join(QLatin1Char('\n'));
-		}
 
 		QString SlotLine(const Table& table, const char* id)
 		{
@@ -1405,6 +1221,7 @@ namespace Vpv
 				.arg(key, slot ? Q(slot->name) : Q(toggle.slot)) +
 				(retiring ? QStringLiteral("\n\n") + RetirementTip(table, *retiring) : QString()));
 			form->addRow(label, combo);
+			MarkGpuCostForKey(form, combo, toggle.key);
 			state->own.push_back(combo);
 			QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo, [state, combo, key](int index)
 			{
@@ -1747,12 +1564,12 @@ namespace Vpv
 			Lock spec;
 			QString unitId;
 			QPointer<QWidget> body;
-			QPointer<QCheckBox> custom;      // Tier / Slider / Defaults
+			QPointer<QCheckBox> custom;      // Slider / Defaults
 			QPointer<QLabel> note;
 			QStringList keys;                // the card's row keys (Defaults: what Custom clears)
 			bool onMain = false;             // a Main card collapses to its one-line note while locked
 			bool locked = false;             // as of the last ApplyLock (the per-field "Set by" reads it)
-			QString master;                  // plain "Repair tier (Low)" for a Tier / Slider / Defaults lock, else ""
+			QString master;                  // plain master name for a Slider / Defaults lock, else ""
 			QString unusedBecause;           // plain "VP's debander is off" for a Feature lock that is off, else ""
 			bool controlsCached = false;
 			QList<QPointer<QWidget>> cachedControls;
@@ -1852,26 +1669,9 @@ namespace Vpv
 			return found;
 		}
 
-		// The one line a disabled Main card collapses to: where the feature turns on. When a tier switches it on,
-		// the tier is named from the data (Repair Mid, Scaling Low ...: the first step of the unit whose preset
-		// sets the master key to a value that is not "off"); otherwise it turns on with its own switch.
+		// The one line a disabled Main card collapses to: where the feature turns on.
 		QString TurnsOnLine(const Lock& spec)
 		{
-			const Table& table = TierTable();
-			const std::string masterKey = spec.masterKey ? spec.masterKey : "";
-			const QString offValues = Q(spec.offValues);
-			auto isOff = [&](const std::string& v)
-			{
-				if (offValues.startsWith(QLatin1Char('!'))) return !SameValue(v, offValues.mid(1).trimmed().toStdString());
-				for (const QString& off : offValues.split(QLatin1Char(','), Qt::SkipEmptyParts))
-					if (SameValue(v, off.trimmed().toStdString())) return true;
-				return false;
-			};
-			for (const Unit& unit : table.units)
-				for (const Preset& preset : unit.presets)
-					for (const KeyValue& kv : preset.set)
-						if (masterKey == kv.key && !isOff(kv.value))
-							return QStringLiteral("Turns on at %1 %2.").arg(Q(unit.name), Q(preset.tier));
 			return QStringLiteral("Turns on with %1.").arg(Q(spec.master));
 		}
 
@@ -1885,28 +1685,11 @@ namespace Vpv
 			switch (spec.kind)
 			{
 			case LockKind::None: return;
-			case LockKind::Tier:
 			case LockKind::Slider:
 			case LockKind::Defaults:
-				// A tier exists only on the VP-V pathway; in the Original pathway its keys are plain controls.
-				locked = lock->custom && !lock->custom->isChecked() && (spec.kind != LockKind::Tier || state->vpvOn);
+				locked = lock->custom && !lock->custom->isChecked();
 				why = QStringLiteral("Set by %1. Tick Custom to change these by hand.").arg(Q(spec.master));
 				if (locked) lock->master = Q(spec.master);
-				if (spec.kind == LockKind::Tier)
-					if (const Unit* unit = TierTable().FindUnit(lock->unitId.toStdString()))
-					{
-						// Name the tier and the values it sets (usability audit 2026-10-24).
-						const int t = MatchTier(TierTable(), *unit, state->MakeGetter());
-						if (t >= 0)
-						{
-							QStringList values;
-							for (const KeyValue& kv : unit->presets[static_cast<size_t>(t)].set)
-								values << QStringLiteral("%1 %2").arg(Q(kv.key).replace(QLatin1Char('_'), QLatin1Char(' ')), Q(kv.value));
-							why = QStringLiteral("Set by the %1 tier (%2): %3. Tick Custom to change these by hand.")
-								.arg(Q(unit->name), Q(unit->presets[static_cast<size_t>(t)].tier), values.join(QStringLiteral(", ")));
-							if (locked) lock->master = QStringLiteral("the %1 tier (%2)").arg(Q(unit->name), Q(unit->presets[static_cast<size_t>(t)].tier));
-						}
-					}
 				break;
 			case LockKind::Feature:
 				if (IsReplacedByActive(state, spec.replacedByKey))
@@ -1997,12 +1780,10 @@ namespace Vpv
 		}
 
 		// Is the master reading Custom (its values differ from what it sets)?
-		bool MasterIsCustom(const std::shared_ptr<State>& state, const std::shared_ptr<LockState>& lock, const Unit* unit)
+		bool MasterIsCustom(const std::shared_ptr<State>& state, const std::shared_ptr<LockState>& lock, const Unit* /*unit*/)
 		{
 			switch (lock->spec.kind)
 			{
-			case LockKind::Tier:
-				return unit && unit->Tiered() && MatchTier(TierTable(), *unit, state->MakeGetter()) < 0;
 			case LockKind::Slider:
 			{
 				if (!lock->masterLabelCached && state->root)
@@ -2028,20 +1809,10 @@ namespace Vpv
 		}
 
 		// Unticking Custom puts back the master's values.
-		void BackToMaster(const std::shared_ptr<State>& state, const std::shared_ptr<LockState>& lock, const Unit* unit)
+		void BackToMaster(const std::shared_ptr<State>& state, const std::shared_ptr<LockState>& lock, const Unit* /*unit*/)
 		{
 			switch (lock->spec.kind)
 			{
-			case LockKind::Tier:
-				if (unit && unit->Tiered())
-				{
-					// The tier last chosen or shown here; else the shipped default tier. Never a slider position
-					// the user did not choose (audit 2026-10-24, HIGH 1).
-					int tier = state->ChosenTier(unit->id);
-					if (tier < 0) tier = MatchTier(TierTable(), *unit, [](const std::string&) { return std::string(); });
-					if (tier >= 0) state->Write(ApplyTier(TierTable(), *unit, tier, state->MakeGetter()));
-				}
-				break;
 			case LockKind::Slider:
 				if (auto* reset = state->root->findChild<QPushButton*>(QStringLiteral("config.vprenderer.") + Q(lock->spec.resetKey)))
 					reset->click();
@@ -2124,8 +1895,8 @@ namespace Vpv
 				const SetByResult result = SetBy(q);
 				note.label->setText(QString::fromStdString(result.text));
 				note.label->setProperty("vpvSource", static_cast<int>(result.source));
-				note.label->setToolTip(QStringLiteral("Where this value comes from: the Original pathway, a master above it (a tier, a "
-					"slider, a preset), a profile rule, your own entry in this profile, the default profile, or VP's built-in default."));
+				note.label->setToolTip(QStringLiteral("Where this value comes from: the Original pathway, a master above it (a slider "
+					"or a feature switch), a profile rule, your own entry in this profile, the default profile, or VP's built-in default."));
 				note.label->setVisible(note.field && !note.field->isHidden());
 			}
 		}
@@ -2200,7 +1971,29 @@ namespace Vpv
 						QWidget* noteField = fields.front();
 						for (QWidget* f : fields)
 							if (!f->isHidden()) { noteField = f; break; }
+						MarkGpuCostForKey(card.Form(), noteField, item.id);
 						AddFieldNote(state, noteField, id, itemLock(item.id));
+						if (table.FindCost(item.id) != nullptr)
+						{
+							auto connectCostRefresh = [&](QWidget* w)
+							{
+								if (auto* combo = qobject_cast<QComboBox*>(w))
+									QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo,
+										[state](int) { if (!state->refreshing) state->RefreshAll(); });
+								else if (auto* edit = qobject_cast<QLineEdit*>(w))
+									QObject::connect(edit, &QLineEdit::textChanged, edit,
+										[state](const QString&) { if (!state->refreshing) state->RefreshAll(); });
+								else if (auto* box = qobject_cast<QCheckBox*>(w))
+									QObject::connect(box, &QCheckBox::toggled, box,
+										[state](bool) { if (!state->refreshing) state->RefreshAll(); });
+							};
+							for (QWidget* f : fields)
+							{
+								connectCostRefresh(f);
+								for (QWidget* child : f->findChildren<QWidget*>())
+									connectCostRefresh(child);
+							}
+						}
 					}
 					lock->keys << id;
 					break;
@@ -2277,8 +2070,6 @@ namespace Vpv
 				card.body->setEnabled(false);
 				card.body->setToolTip(QStringLiteral("Draft, no effect yet: reserved switch, not yet wired in the renderer."));
 			}
-			// Tier keys: their rows here are the one control of the key (no managed greying or hiding).
-			if (spec.lock.kind == LockKind::Tier) card.body->setProperty("vpvKeyHome", true);
 			if (spec.lock.kind == LockKind::None) return;
 			if (lock->custom)
 				QObject::connect(lock->custom, &QCheckBox::toggled, lock->custom, [state, lock, unit](bool on)
@@ -2565,7 +2356,7 @@ namespace Vpv
 			QWidget* advancedPage = NewSubPage(ObjectName(unitId + QStringLiteral(".advanced")), Q(unit.name), &advanced);
 			sub->addTab(mainPage, QStringLiteral("Main"));
 			sub->addTab(advancedPage, QStringLiteral("Advanced"));
-			sub->setTabToolTip(0, QStringLiteral("The %1 tier and the switches you might use; start here.").arg(Q(unit.name)));
+			sub->setTabToolTip(0, QStringLiteral("%1 settings with GPU cost marks (+/++/+++); start here.").arg(Q(unit.name)));
 			sub->setTabToolTip(1, QStringLiteral("What the controls on Main set (greyed until you tick Custom), and tuning used only "
 				"while its feature is on. Normal viewing never needs it."));
 			auto* advancedIntro = Help(QStringLiteral("Settings set by the controls on Main (greyed, \"Set by ...\", until you tick "
@@ -2573,122 +2364,7 @@ namespace Vpv
 			advancedIntro->setProperty("help", true);
 			advanced->addWidget(advancedIntro);
 
-			// 1. The unit's tier slider.
-			if (unit.Tiered())
-			{
-				// Four steps everywhere (owner 2026-10-25): a step the unit has not built yet is SHOWN, marked
-				// "planned - uses <the highest built step> for now", and never written (no hidden substitution).
-				QStringList positions;
-				for (const Preset& p : unit.presets) positions << Q(p.tier);
-				const int implemented = static_cast<int>(positions.size());
-				const QString usesTier = Q(unit.presets.back().tier);
-				for (const PlannedTier& pt : unit.plannedTiers)
-					positions << QStringLiteral("%1 (planned - uses %2 for now)").arg(Q(pt.tier), usesTier);
-				TierBox t = MakeTierBox(unitId + QStringLiteral(".tier"), Q(unit.name) + QStringLiteral(" tier"), positions,
-					QStringLiteral("The %1 tier: each step sets the settings listed in its description (Advanced > Set by the "
-						"tier). A changed setting shows Custom; Reset puts it back; Default = the shipped values.").arg(Q(unit.name)),
-					unit.plannedTiers.empty() ? QString() : QStringLiteral("%1 (planned)").arg(Q(unit.plannedTiers.back().tier)));
-				layout->addWidget(t.box);
-				state->own.push_back(t.box);
-				QStringList notes;
-				for (const PlannedTier& pt : unit.plannedTiers)
-					notes << QStringLiteral("%1 is planned, not built yet: it uses %2 for now (%3). The slider does not move onto it "
-						"and nothing is written.").arg(Q(pt.tier), usesTier, Q(pt.note));
-				QLabel* plannedLabel = nullptr;
-				QString plannedText;
-				if (!notes.isEmpty())
-				{
-					plannedText = notes.join(QLatin1Char(' '));
-					plannedLabel = Help(plannedText);
-					plannedLabel->setObjectName(ObjectName(unitId + QStringLiteral(".tier.planned")));
-					layout->addWidget(plannedLabel);
-				}
-				const Unit* u = &unit;
-				// The shipped values are a tier of every tiered unit (vpv-tiers.json; audit 2026-10-24, HIGH 1).
-				const int defaultTier = MatchTier(table, unit, [](const std::string&) { return std::string(); });
-				t.defaults->setEnabled(defaultTier >= 0);
-				t.defaults->setToolTip(defaultTier >= 0 ?
-					QStringLiteral("Back to the shipped values (the %1 tier).").arg(Q(unit.presets[static_cast<size_t>(defaultTier)].tier)) :
-					QStringLiteral("VP's shipped values match no tier of this unit."));
-				QPointer<QLabel> plannedPtr(plannedLabel);
-				auto apply = [state, u, implemented, plannedPtr, plannedText](int p)
-				{
-					if (p >= implemented) return;   // a planned step is never written
-					if (plannedPtr) plannedPtr->setText(plannedText);
-					state->chosen[u->id] = p;
-					state->Write(ApplyTier(TierTable(), *u, p, state->MakeGetter()));
-					state->RefreshAll();
-				};
-				// A planned step: the handle goes back to where it was and nothing is written.
-				// A drag that ends on a planned step must not apply anything on release (the handle was put back).
-				auto draggedToPlanned = std::make_shared<bool>(false);
-				auto plannedHit = [state, u, t, implemented, plannedPtr, plannedText, draggedToPlanned](int p)
-				{
-					if (p < implemented) { *draggedToPlanned = false; return false; }
-					*draggedToPlanned = t.slider->isSliderDown();
-					int back = MatchTier(TierTable(), *u, state->MakeGetter());
-					if (back < 0) back = state->ChosenTier(u->id);
-					if (back < 0) back = implemented - 1;
-					const QSignalBlocker blocker(t.slider);
-					t.slider->setValue(back);
-					if (plannedPtr)
-						plannedPtr->setText(QStringLiteral("Nothing was changed: that step is planned, not built yet. ") + plannedText);
-					return true;
-				};
-				QObject::connect(t.slider, &QSlider::valueChanged, t.slider, [state, apply, plannedHit](int p)
-				{
-					if (state->refreshing) return;
-					if (!plannedHit(p)) apply(p);
-				});
-				// Choosing the step the handle already sits on (after Custom) moves nothing: releasing it applies it.
-				QObject::connect(t.slider, &QSlider::sliderPressed, t.slider, [draggedToPlanned]() { *draggedToPlanned = false; });
-				QObject::connect(t.slider, &QSlider::sliderReleased, t.slider, [state, u, t, apply, implemented, draggedToPlanned]()
-				{
-					if (*draggedToPlanned) { *draggedToPlanned = false; return; }
-					if (!state->refreshing && t.slider->value() < implemented &&
-						MatchTier(TierTable(), *u, state->MakeGetter()) != t.slider->value()) apply(t.slider->value());
-				});
-				QObject::connect(t.reset, &QPushButton::clicked, t.reset, [state, u, apply]()
-				{
-					const int tier = state->ChosenTier(u->id);
-					if (tier >= 0) apply(tier);
-				});
-				QObject::connect(t.defaults, &QPushButton::clicked, t.defaults, [apply, defaultTier]() { if (defaultTier >= 0) apply(defaultTier); });
-				state->refreshers.push_back([u, t](const std::shared_ptr<State>& state)
-				{
-					const int match = MatchTier(TierTable(), *u, state->MakeGetter());
-					if (match >= 0)
-					{
-						state->chosen[u->id] = match;
-						const QSignalBlocker blocker(t.slider);
-						t.slider->setValue(match);
-						const Preset& p = u->presets[static_cast<size_t>(match)];
-						t.name->setText(TierCaption(p));
-						t.description->setText(Q(p.description));
-					}
-					else
-					{
-						// Custom: no tier is applied or implied; Reset goes back only to a tier chosen here.
-						const int chosen = state->ChosenTier(u->id);
-						t.name->setText(QStringLiteral("Custom"));
-						t.description->setText(chosen >= 0 ?
-							QStringLiteral("The settings differ from %1 (Advanced > Set by the tier). Reset puts them back.")
-								.arg(Q(u->presets[static_cast<size_t>(chosen)].tier)) :
-							QStringLiteral("The settings match no tier. Move the slider to choose one, or Default for the "
-								"shipped values."));
-					}
-					t.summary->setText(FormatTierSummary(*u, match, *state));
-					t.reset->setEnabled(match >= 0 || state->ChosenTier(u->id) >= 0);
-				});
-			}
-			else
-			{
-				auto* reason = Help(QStringLiteral("Not tiered. ") + Q(unit.untieredReason));
-				reason->setObjectName(ObjectName(unitId + QStringLiteral(".untiered")));
-				layout->addWidget(reason);
-			}
-
-			// 2. The unit's cards (VpvOrganisation.h): Main, then Advanced, in table order.
+			// 1. The unit's cards (VpvOrganisation.h): Main, then Advanced, in table order.
 			std::set<std::string> placed;
 			for (const Card& spec : Organisation())
 			{
@@ -4451,8 +4127,7 @@ namespace Vpv
 				"QTabWidget[vpvUnitsTabs=\"true\"] > QTabBar::tab { min-width: 0px; padding: 6px 10px; }\n"
 				"QWidget[vpvSection=\"true\"] QLabel[vpvOriginalNote=\"true\"] { padding: 8px; border-radius: 5px; }\n"
 				"QWidget[vpvSection=\"true\"] QLabel[vpvOffNote=\"true\"] { padding: 8px; border-radius: 5px; }\n"
-				"QWidget[vpvSection=\"true\"] QPushButton[vpvPresetBtn=\"true\"] { padding: 4px 10px; border-radius: 4px; font-weight: 600; }\n"
-				"QSlider[vpvMixedSlider=\"true\"]::handle:horizontal { background: transparent; border: 0; width: 0px; margin: 0px; }\n"
+				"QWidget[vpvSection=\"true\"] QProgressBar[vpvBudgetBar=\"true\"] { min-height: 18px; text-align: center; }\n"
 				"/* vpv-section-style */\n");
 		}
 		// Property-scoped VP-V stylesheet installed ONCE on qApp before widgets are created:
@@ -4487,11 +4162,8 @@ namespace Vpv
 			"QWidget[vpvSection=\"true\"] QLabel[vpvOriginalNote=\"true\"] { background: #3a2a10; color: #ffd58a; padding: 8px; border-radius: 5px; }\n"
 			"QWidget[vpvSection=\"true\"] QLabel[vpvOffNote=\"true\"] { background: #1d2a38; color: #cfe0ef; padding: 8px; border-radius: 5px; }\n"
 			"QWidget[vpvSection=\"true\"] QLabel[vpvPrecisionNote=\"true\"] { color: #e0a040; }\n"
-			"QWidget[vpvSection=\"true\"] QPushButton[vpvPresetBtn=\"true\"] { color: #dce8f2; background: #142334; border: 1px solid #2b4258; border-radius: 4px; padding: 4px 10px; font-weight: 600; }\n"
-			"QWidget[vpvSection=\"true\"] QPushButton[vpvPresetBtn=\"true\"]:hover { background: #1a2e42; }\n"
-			"QWidget[vpvSection=\"true\"] QPushButton[vpvPresetBtn=\"true\"]:checked { color: #ffffff; background: #1f5c99; border: 1px solid #4ca3eb; }\n"
-			"QWidget[vpvSection=\"true\"] QPushButton[vpvPresetBtn=\"true\"]:disabled { color: #6f8396; background: #101923; border: 1px solid #1d2c3b; }\n"
-			"QSlider[vpvMixedSlider=\"true\"]::handle:horizontal { background: transparent; border: 0; width: 0px; margin: 0px; }\n"
+			"QWidget[vpvSection=\"true\"] QProgressBar[vpvBudgetBar=\"true\"] { background: #101923; color: #e6f0f8; border: 1px solid #2b4258; border-radius: 4px; min-height: 18px; text-align: center; }\n"
+			"QWidget[vpvSection=\"true\"] QProgressBar[vpvBudgetBar=\"true\"]::chunk { background: #1f5c99; border-radius: 3px; }\n"
 			"/* vpv-section-style */\n");
 	}
 
@@ -4556,7 +4228,7 @@ namespace Vpv
 		pathway->addItem(QStringLiteral("Original (Bill's)"), QStringLiteral("on"));
 		pathway->setToolTip(QStringLiteral(
 			"VP-V: the settings below own the units they list, and the matching controls on the other pages are greyed "
-			"(\"Managed by VP-V\"). Original: the tiers and VP-V switches are disabled and the other pages behave exactly "
+			"(\"Managed by VP-V\"). Original: VP-V settings are disabled and the other pages behave exactly "
 			"as upstream. In the renderer, Original switches every VP addition off and runs the mixed stages in their "
 			"upstream form (ADR-0019). Stored as [vpv] pipeline_original_pathway."));
 		// Compact header strip: row 1 holds Pathway + Profile; row 2 holds the developer-tools toggle
@@ -4710,7 +4382,7 @@ namespace Vpv
 		overviewLayout->setSpacing(10);
 		tabs->addTab(overview, QStringLiteral("Overview"));
 		state->vpvOnlyTabs.push_back(overview);
-		tabs->setTabToolTip(0, QStringLiteral("Live pipeline status, overall processing preset, 32-bit high-precision processing, and dedicated VP-V pages."));
+		tabs->setTabToolTip(0, QStringLiteral("Live pipeline status, estimated GPU budget, 32-bit high-precision processing, and dedicated VP-V pages."));
 
 		// ---- Overview Card 1: Live Pipeline Status ----
 		CardBox statusCard = MakeCard(ObjectName(QStringLiteral("overview.card.status")),
@@ -4720,10 +4392,6 @@ namespace Vpv
 		pathwayStatus->setObjectName(ObjectName(QStringLiteral("overview.status.pathway")));
 		pathwayStatus->setTextFormat(Qt::RichText);
 		statusCard.Add(pathwayStatus);
-		auto* chips = Help(QString());
-		chips->setObjectName(ObjectName(QStringLiteral("global_tier.chips")));
-		chips->setTextFormat(Qt::RichText);
-		statusCard.Add(chips);
 		// "Fallbacks engaged": mirrors the running renderer's heading (the r6 registry's footer
 		// label, config.live.fallbacks); no second registry here.
 		auto* fallbacks = Help(QString());
@@ -4748,8 +4416,7 @@ namespace Vpv
 		mirror();
 		auto* timer = new QTimer(fallbacks);
 		timer->setInterval(1000);
-		// Also re-reads the tiers while the page is shown: a moved upstream row edits the document
-		// directly, so a tier name may need to change to Custom (or back).
+		// Also refreshes the budget bar and locks while the page is shown when an upstream row edits the document.
 		QPointer<QWidget> rootPtr(root);
 		QObject::connect(timer, &QTimer::timeout, fallbacks, [mirror, weakSectionState, rootPtr, timer]()
 		{
@@ -4764,90 +4431,41 @@ namespace Vpv
 		});
 		BindVisibilityTimer(root, timer);
 
-		// ---- Overview Card 2: Overall Processing Preset ----
-		CardBox presetCard = MakeCard(ObjectName(QStringLiteral("overview.card.presets")),
-			QStringLiteral("Overall Processing Preset"),
-			QStringLiteral("Sets Motion, Repair, Scaling, and Output together. A unit without that step uses its nearest lower one; each unit can still be tuned on its own tab."),
+		// ---- Overview Card 2: Estimated GPU Budget (replaces Overall Processing Preset; OD:474, CR:CF-C5/CF-C6) ----
+		CardBox budgetCard = MakeCard(ObjectName(QStringLiteral("overview.card.budget")),
+			QStringLiteral("Estimated GPU Budget (4K30 Laptop Reference)"),
+			QStringLiteral("Static running total of enabled measured features at 4K30 on the reference laptop (RTX 3050 Ti) "
+				"against one 29.97p frame period. Untimed features are counted separately without guessing milliseconds."), // GENERAL-REF: UI label naming OD:474 4K30 reference period
 			false);
-		overviewLayout->addWidget(presetCard.frame);
-		auto* presetRowHost = new QWidget;
-		auto* presetRow = new QHBoxLayout(presetRowHost);
-		presetRow->setContentsMargins(0, 0, 0, 0);
-		presetRow->setSpacing(6);
-		struct PresetBtnInfo { int index; QString slug; QString label; QString tip; };
-		const std::vector<PresetBtnInfo> kPresetBtns = {
-			{ 0, QStringLiteral("classic"), QStringLiteral("Classic"), QStringLiteral("No advanced VP processing (straight to the projector).") },
-			{ 1, QStringLiteral("low"), QStringLiteral("Low"), QStringLiteral("Light measured features on every tiered unit.") },
-			{ 2, QStringLiteral("mid"), QStringLiteral("Mid"), QStringLiteral("Full measured motion, deband, grain-aware downscale, and temporal dither.") },
-			{ 3, QStringLiteral("upper"), QStringLiteral("Upper"), QStringLiteral("Highest built step on every tiered unit (quarter-block motion split where available).") },
-		};
-		auto applyGlobal = [state](int g)
-		{
-			state->globalChosen = g;
-			std::vector<std::pair<std::string, std::string>> writes;
-			for (const Unit& u : TierTable().units)
-				if (u.Tiered())
-				{
-					const auto unitWrites = ApplyTier(TierTable(), u, GlobalToUnit(TierTable(), u, g), state->MakeGetter());
-					writes.insert(writes.end(), unitWrites.begin(), unitWrites.end());
-				}
-			state->Write(writes);
-			state->RefreshAll();
-		};
-		std::vector<QPushButton*> presetButtons;
-		for (const PresetBtnInfo& info : kPresetBtns)
-		{
-			auto* btn = new QPushButton(info.label);
-			btn->setObjectName(ObjectName(QStringLiteral("global_tier.btn.") + info.slug));
-			btn->setCheckable(true);
-			btn->setProperty("vpvPresetBtn", true);
-			btn->setToolTip(info.tip);
-			presetRow->addWidget(btn);
-			presetButtons.push_back(btn);
-			const int tierIndex = info.index;
-			QObject::connect(btn, &QPushButton::clicked, btn, [state, applyGlobal, tierIndex]()
-			{
-				if (!state->refreshing) applyGlobal(tierIndex);
-			});
-		}
-		auto* globalReset = new QPushButton(QStringLiteral("Reset to Shipped"));
-		globalReset->setObjectName(ObjectName(QStringLiteral("global_tier.reset")));
-		globalReset->setToolTip(QStringLiteral("Puts Motion, Repair, Scaling, and Output back to VP's shipped default tiers."));
-		presetRow->addWidget(globalReset);
-		presetRow->addStretch(1);
-		presetCard.Add(presetRowHost);
-		state->own.push_back(presetRowHost);
-		QObject::connect(globalReset, &QPushButton::clicked, globalReset, [state]()
-		{
-			if (state->refreshing) return;
-			const Table& t = TierTable();
-			const Vpv::Getter getter = state->MakeGetter();
-			std::vector<std::pair<std::string, std::string>> writes;
-			for (const Unit& u : t.units)
-				if (u.Tiered())
-				{
-					const int shippedTier = MatchTier(t, u, [](const std::string&) { return std::string(); });
-					if (shippedTier >= 0)
-					{
-						const auto unitWrites = ApplyTier(t, u, shippedTier, getter);
-						writes.insert(writes.end(), unitWrites.begin(), unitWrites.end());
-					}
-				}
-			state->globalChosen = -1;
-			state->Write(writes);
-			state->RefreshAll();
-		});
-		auto* globalName = Bold(ObjectName(QStringLiteral("global_tier.name")));
-		auto* globalDescription = Help(QString());
-		globalDescription->setObjectName(ObjectName(QStringLiteral("global_tier.description")));
-		auto* globalSummary = Help(QString());
-		globalSummary->setObjectName(ObjectName(QStringLiteral("global_tier.summary")));
-		globalSummary->setProperty("help", true);
-		presetCard.Add(globalName);
-		presetCard.Add(globalDescription);
-		presetCard.Add(globalSummary);
+		overviewLayout->addWidget(budgetCard.frame);
+		auto* budgetBar = new QProgressBar;
+		budgetBar->setObjectName(ObjectName(QStringLiteral("overview.budget.bar")));
+		budgetBar->setProperty("vpvBudgetBar", true);
+		budgetBar->setMinimum(0);
+		budgetBar->setMaximum(static_cast<int>(std::lround(kReference4k30PeriodMs * 100.0)));
+		budgetCard.Add(budgetBar);
+		auto* budgetSummary = Bold(ObjectName(QStringLiteral("overview.budget.summary")));
+		budgetCard.Add(budgetSummary);
+		auto* budgetBreakdown = Help(QString());
+		budgetBreakdown->setObjectName(ObjectName(QStringLiteral("overview.budget.breakdown")));
+		budgetBreakdown->setProperty("help", true);
+		budgetCard.Add(budgetBreakdown);
+		auto* budgetLegend = Help(QString::fromLatin1(GpuCostLegend()));
+		budgetLegend->setObjectName(ObjectName(QStringLiteral("overview.budget.legend")));
+		budgetLegend->setProperty("help", true);
+		budgetCard.Add(budgetLegend);
+		auto* migrationNote = Help(QStringLiteral(
+			"Presets and tier sliders have been replaced by individual settings with GPU cost marks (+/++/+++); "
+			"all of your saved settings are unchanged."));
+		migrationNote->setObjectName(ObjectName(QStringLiteral("overview.migration_note")));
+		migrationNote->setProperty("vpvOffNote", true);
+		budgetCard.Add(migrationNote);
 
-		state->refreshers.push_back([pathwayStatus, chips, presetButtons, globalName, globalDescription, globalSummary](const std::shared_ptr<State>& state)
+		QPointer<QLabel> pathwayStatusPtr(pathwayStatus);
+		QPointer<QProgressBar> budgetBarPtr(budgetBar);
+		QPointer<QLabel> budgetSummaryPtr(budgetSummary);
+		QPointer<QLabel> budgetBreakdownPtr(budgetBreakdown);
+		state->refreshers.push_back([pathwayStatusPtr, budgetBarPtr, budgetSummaryPtr, budgetBreakdownPtr](const std::shared_ptr<State>& state)
 		{
 			// Line 1: mode + active Rendering profile name.
 			QString activeProfile = PlainProfileName(state);
@@ -4862,54 +4480,66 @@ namespace Vpv
 				: laneRaw == QStringLiteral("shadow") ? QStringLiteral("Shadow (CPU only)")
 				: QStringLiteral("Off");
 			const QString sceneText = state->vpvOn ? QStringLiteral("12-bit active") : QStringLiteral("Off (Original pathway)");
-			pathwayStatus->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>"
-				"<br>Core pipeline: Analysis lane <b>%3</b> &nbsp;&middot;&nbsp; Scene detection: <b>%4</b>")
-				.arg(modeText.toHtmlEscaped(), activeProfile.toHtmlEscaped(), laneText.toHtmlEscaped(), sceneText.toHtmlEscaped()));
+			if (pathwayStatusPtr)
+				pathwayStatusPtr->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>"
+					"<br>Core pipeline: Analysis lane <b>%3</b> &nbsp;&middot;&nbsp; Scene detection: <b>%4</b>")
+					.arg(modeText.toHtmlEscaped(), activeProfile.toHtmlEscaped(), laneText.toHtmlEscaped(), sceneText.toHtmlEscaped()));
 
-			const int g = MatchGlobal(TierTable(), state->MakeGetter());
-			// Line 2: live per-unit tier summary.
-			const bool highContrast = IsHighContrastEnabled();
-			QStringList parts;
-			for (const Unit& u : TierTable().units)
-				if (u.Tiered())
+			const BudgetSummary b = ComputeBudget(TierTable(), state->MakeGetter(), kReference4k30PeriodMs);
+			if (budgetBarPtr)
+			{
+				const int maxUnits = (std::max)(1, static_cast<int>(std::lround(b.budgetMs * 100.0)));
+				const int curUnits = (std::min)(maxUnits, (std::max)(0, static_cast<int>(std::lround(b.measuredMs * 100.0))));
+				const double pct = (b.budgetMs > 0.0) ? (100.0 * b.measuredMs / b.budgetMs) : 0.0;
+				budgetBarPtr->setRange(0, maxUnits);
+				budgetBarPtr->setValue(curUnits);
+				budgetBarPtr->setFormat(QStringLiteral("%1 / %2 ms (%3%)")
+					.arg(b.measuredMs, 0, 'f', 2)
+					.arg(b.budgetMs, 0, 'f', 2)
+					.arg(pct, 0, 'f', 0));
+				budgetBarPtr->setProperty("measuredMs", b.measuredMs);
+				budgetBarPtr->setProperty("budgetMs", b.budgetMs);
+				budgetBarPtr->setProperty("measuredCount", b.measuredCount);
+				budgetBarPtr->setProperty("untimedCount", b.untimedCount);
+			}
+
+			if (budgetSummaryPtr)
+			{
+				QString summaryText = QStringLiteral("Enabled measured total: %1 ms / %2 ms (4K30 laptop)")
+					.arg(b.measuredMs, 0, 'f', 2)
+					.arg(b.budgetMs, 0, 'f', 2);
+				if (b.untimedCount > 0)
+					summaryText += QStringLiteral(" + %1 untimed").arg(b.untimedCount);
+				budgetSummaryPtr->setText(summaryText);
+			}
+
+			if (budgetBreakdownPtr)
+			{
+				QStringList lines;
+				if (!b.measuredEnabled.empty())
 				{
-					const int t = MatchTier(TierTable(), u, state->MakeGetter());
-					const QString tierText = t >= 0 ? Q(u.presets[static_cast<size_t>(t)].tier) : QStringLiteral("Custom");
-					parts << (highContrast
-						? QStringLiteral("<span>%1: <b>%2</b></span>").arg(Q(u.name), tierText)
-						: QStringLiteral("<span style=\"background:#1a2c3e; border-radius:4px;\">&nbsp;%1: <b>%2</b>&nbsp;</span>").arg(Q(u.name), tierText));
+					QStringList items;
+					for (const EnabledCostItem& it : b.measuredEnabled)
+						items << QStringLiteral("%1 (%2, %3 ms)").arg(Q(it.cost->label), Q(it.mark)).arg(it.cost->costMs, 0, 'f', 2);
+					lines << QStringLiteral("Measured enabled (%1): %2.").arg(b.measuredCount).arg(items.join(QStringLiteral("; ")));
 				}
-			chips->setText(parts.join(QStringLiteral(" &middot; ")));
-
-			for (size_t i = 0; i < presetButtons.size(); ++i)
-			{
-				const QSignalBlocker blocker(presetButtons[i]);
-				presetButtons[i]->setChecked(g == static_cast<int>(i));
+				else
+				{
+					lines << QStringLiteral("Measured enabled (0): none.");
+				}
+				if (!b.untimedEnabled.empty())
+				{
+					QStringList items;
+					for (const FeatureCost* fc : b.untimedEnabled)
+						items << Q(fc->label);
+					lines << QStringLiteral("Untimed enabled (+ %1 untimed): %2.").arg(b.untimedCount).arg(items.join(QStringLiteral("; ")));
+				}
+				budgetBreakdownPtr->setText(lines.join(QLatin1Char('\n')));
 			}
-			if (g >= 0) state->globalChosen = g;
-			bool shipped = false;
-			if (g >= 0)
-			{
-				globalName->setText(Q(TierTable().tiers[static_cast<size_t>(g)]));
-				globalDescription->setText(QStringLiteral("Every tiered unit is on its %1 step.").arg(Q(TierTable().tiers[static_cast<size_t>(g)])));
-			}
-			else
-			{
-				shipped = true;
-				for (const Unit& u : TierTable().units)
-					if (u.Tiered() && MatchTier(TierTable(), u, state->MakeGetter()) !=
-						MatchTier(TierTable(), u, [](const std::string&) { return std::string(); }))
-						shipped = false;
-				globalName->setText(shipped ? QStringLiteral("Mixed (shipped default)") : QStringLiteral("Custom"));
-				globalDescription->setText(shipped ?
-					QStringLiteral("Each unit is on the tier VP ships with. Choose a preset above to set every unit together.") :
-					QStringLiteral("The units are on different tiers or custom settings; each tab shows its own. Choose a preset above or Reset to Shipped."));
-			}
-			globalSummary->setText(FormatGlobalTierSummary(TierTable(), g, shipped, *state));
 		});
 
 		// ---- Overview Card 3: 32-bit High-Precision Processing ----
-		// Full precision (owner 2026-10-24): one choice for every tier, on by default (fbo_float32 auto = on);
+		// Full precision (owner 2026-10-24): profile-wide precision choice, on by default (fbo_float32 auto = on);
 		// off only by choice, e.g. on a laptop GPU. The renderer key is read as before.
 		for (const Unit& u : table.units)
 			for (const Toggle& t : u.toggles)
@@ -4917,27 +4547,35 @@ namespace Vpv
 				{
 					CardBox precisionCard = MakeCard(ObjectName(QStringLiteral("overview.card.precision")),
 						QStringLiteral("32-bit High-Precision Processing"),
-						QStringLiteral("One choice for every tier: keeps intermediate pictures in 32-bit float by default."),
+						QStringLiteral("Profile-wide precision choice: keeps intermediate pictures in 32-bit float by default."),
 						false);
 					overviewLayout->addWidget(precisionCard.frame);
 					AddToggleRow(state, Q(u.id), t, precisionCard.Form());
 					if (auto* combo = precisionCard.body->findChild<QComboBox*>(ObjectName(Q(u.id) + QStringLiteral(".fbo_float32"))))
-						combo->setToolTip(QStringLiteral("Full precision for every tier: each intermediate picture in 32-bit float. "
+					{
+						const QString existingTip = combo->toolTip();
+						const QString costLine = existingTip.startsWith(QStringLiteral("GPU cost"))
+							? existingTip.section(QLatin1Char('\n'), 0, 0) + QLatin1Char('\n')
+							: QString();
+						combo->setToolTip(costLine + QStringLiteral("Full precision: each intermediate picture in 32-bit float. "
 							"On (the default, \"auto\"): exact highlights. Off: half-float intermediates save GPU memory bandwidth "
 							"(a few ms per frame at 4K on a laptop GPU), and values above white may round by up to 0.84 of a "
 							"10-bit step. The final output stage is always 32-bit float. Key fbo_float32."));
+					}
 					auto* precisionNote = Help(QString());
 					precisionNote->setObjectName(ObjectName(QStringLiteral("full_precision.note")));
 					precisionNote->setProperty("vpvPrecisionNote", true);
 					precisionCard.Form()->addRow(precisionNote);
-					state->refreshers.push_back([precisionNote](const std::shared_ptr<State>& state)
+					QPointer<QLabel> precisionNotePtr(precisionNote);
+					state->refreshers.push_back([precisionNotePtr](const std::shared_ptr<State>& state)
 					{
+						if (!precisionNotePtr) return;
 						std::string v = state->Get("fbo_float32");
 						if (v.empty()) v = TierTable().Default("fbo_float32");
 						const bool off = SameValue(v, "off");
-						precisionNote->setText(off ? QStringLiteral("Full precision is off for this profile: highlights may round by "
+						precisionNotePtr->setText(off ? QStringLiteral("Full precision is off for this profile: highlights may round by "
 							"up to 0.84 of a 10-bit step (to save GPU time).") : QString());
-						precisionNote->setVisible(off);
+						precisionNotePtr->setVisible(off);
 					});
 				}
 
@@ -5197,42 +4835,19 @@ namespace Vpv
 		QWidget* drivePage = OrganiseDynamicDrive(host, state);
 		OrganiseRendering(host, &state->upstreamIndex);
 		NoteInputPolicy(host, &state->upstreamIndex);
-		// One control per unit (organisation pass 2): the tier decides whether the unit's taste
-		// slider applies. At the Classic Motion tier there is no de-judder, so the amount is greyed;
-		// below the Mid Scaling tier re-base is off, so the picture slider is greyed (and never offers
-		// its own Off, which would fight the tier).
+		// Picture evidence slider's enabled/tooltip state is owned by scaling.rebase's LockKind::Feature lock;
+		// keep only the VP-V minimum-position clamp (Off is owned by Source resolution, not the evidence slider).
 		auto tasteResolved = std::make_shared<bool>(false);
-		auto tasteBox = std::make_shared<QPointer<QWidget>>();
 		auto tasteSlider = std::make_shared<QPointer<QSlider>>();
-		state->refreshers.push_back([tasteResolved, tasteBox, tasteSlider](const std::shared_ptr<State>& state)
+		state->refreshers.push_back([tasteResolved, tasteSlider](const std::shared_ptr<State>& state)
 		{
 			if (!*tasteResolved && state->root)
 			{
 				*tasteResolved = true;
-				if (!state->rootIndex.Empty())
-				{
-					*tasteBox = state->rootIndex.FindFirst<QWidget>(state->root, QStringLiteral("config.vprenderer.picture_preset_box"));
-					*tasteSlider = state->rootIndex.FindFirst<QSlider>(state->root, QStringLiteral("config.vprenderer.picture_preset"));
-				}
-				else
-				{
-					*tasteBox = state->root->findChild<QWidget*>(QStringLiteral("config.vprenderer.picture_preset_box"));
-					*tasteSlider = state->root->findChild<QSlider*>(QStringLiteral("config.vprenderer.picture_preset"));
-				}
+				*tasteSlider = !state->rootIndex.Empty()
+					? state->rootIndex.FindFirst<QSlider>(state->root, QStringLiteral("config.vprenderer.picture_preset"))
+					: state->root->findChild<QSlider*>(QStringLiteral("config.vprenderer.picture_preset"));
 			}
-			const Table& t = TierTable();
-			auto lockBox = [](QWidget* box, bool locked, const QString& why)
-			{
-				if (!box) return;
-				if (!box->property("vpvTasteTip").isValid()) box->setProperty("vpvTasteTip", box->toolTip());
-				box->setEnabled(!locked);
-				box->setToolTip(locked ? why : box->property("vpvTasteTip").toString());
-			};
-			std::string source = state->Get("source_resolution");
-			if (source.empty()) source = t.Default("source_resolution");
-			const bool rebaseOff = state->vpvOn && !SameValue(source, "auto");
-			lockBox(*tasteBox, rebaseOff,
-				QStringLiteral("Set by the Scaling tier: re-base is off at Classic. Choose Low or above to set how much evidence it needs."));
 			if (QSlider* slider = *tasteSlider)
 			{
 				const QSignalBlocker blocker(slider);
@@ -5394,18 +5009,9 @@ namespace Vpv
 		if (widget->objectName().startsWith(QStringLiteral("vpv."))) return;
 		for (QWidget* p = widget; p; p = p->parentWidget())
 			if (p->property("vpvKeyHome").toBool()) return;
-		// Tier keys move into vpv.<unit>.card.tier_keys (vpvKeyHome) where LockKind::Tier owns their
-		// enabled state; never grey them here (initial load runs before VpvSection moves them).
-		static const std::set<std::string> kManagedToggles = []()
-		{
-			const Table& table = TierTable();
-			std::set<std::string> keys = ManagedKeys(table);
-			for (const Unit& u : table.units)
-				for (const Preset& p : u.presets)
-					for (const KeyValue& kv : p.set)
-						keys.erase(kv.key);
-			return keys;
-		}();
+		// ManagedKeys(table) holds VP-V toggle keys (excluding taste); promoted individual Row keys
+		// live directly in VP-V cards and are never greyed here.
+		static const std::set<std::string> kManagedToggles = ManagedKeys(TierTable());
 		const bool vpvOn = !ConfigOriginalPathwayOn(
 			[&api](const QString& s, const QString& k) { return api.value(s, k); });
 		const QString origPrefix = QStringLiteral("Disabled on the Original pathway (VP-V addition; overridden at runtime).");

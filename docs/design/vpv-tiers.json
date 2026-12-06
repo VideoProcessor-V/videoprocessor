@@ -1,16 +1,14 @@
 {
   "schema": "vpv-tiers/1",
-  "updated": "2026-10-24",
+  "updated": "2026-12-06",
   "slots_file": "docs/design/slots.json",
   "notes": [
-    "The VP-V Config section's data table (owner 2026-10-24: one VP-V master section, sub-pages per unit, global tier + 'Fallbacks engaged').",
-    "tools/gen_vpv_tiers.py turns this file + slots.json into src/VideoProcessor-Config/vpv/VpvTierTable.generated.h; '--check' fails when the header is stale or a slot/key reference is wrong.",
-    "Tier keys live in the RENDERER PROFILE section (vprenderer / vprenderer.<name>); no new renderer key stores a tier: the tier is read back from the key values (slider scheme: keep the underlying keys).",
-    "A unit lists only the tiers it can really distinguish today (owner: fewer tiers where a unit lacks the granularity). The global tier maps to each unit's highest listed tier at or below it; 'planned_tiers' are shown as 'not yet implemented'.",
-    "'set' keys define AND write a tier. 'on_enter' keys are written only when the current value equals 'from' (e.g. leaving Classic restores the default motion taste); they never decide which tier is shown.",
-    "'taste' keys (the motion slider) are never greyed in upstream pages; 'managed' keys are greyed there with 'managed by VP-V' while the VP-V pathway is on.",
-    "Defaults are the renderer's built-in values when the key is absent (LibplaceboVideoRenderer / RendererProfileConfig parsers, checked 2026-10-24).",
-    "Coverage audit 2026-10-24 (docs/settings/coverage-audit.md): toggles added for VP's own per-profile keys that had a control only on the Rendering page; 'more_settings' names where the rest of a unit's settings are; 'proposed_retirement' lists the guide's section-12 candidates, shown on the VP-V page and marked on their upstream controls (visible, never removed) until the owner approves."
+    "The VP-V Config section data table (Blueprint 5: Tier-Slider Removal + Migration, 2026-12-06; OD:148, OD:474, CR:CF-C5, CR:CF-C6).",
+    "tools/gen_vpv_tiers.py turns this file + slots.json into src/VP-V/modules/control/config/config_pages/VpvTierTable.generated.h; --check fails when the header is stale or a reference is wrong.",
+    "Global presets and unit tier sliders have been removed: every setting is edited individually on its unit tab with GPU cost marks (+ under 0.5 ms, ++ 0.5-2.0 ms, +++ over 2.0 ms at 4K30 laptop; blank when untimed) routed through VpSkeleton::Admission::CostMark.",
+    "Defaults are the renderer built-in values when a key is absent (unchanged by tier-slider removal).",
+    "feature_costs lists measured 4K30 laptop (RTX 3050 Ti) ms from docs/audit/laptop-4k30-budget-2026-10-17.md and docs/design/core-pathways.md s6, plus untimed features (measured=false, cost_ms=null, counted separately as + N untimed without fabricating ms).",
+    "proposed_retirement lists guide section-12 candidates, shown on Developer > Retirement Manager until approved."
   ],
   "vpv_section": {
     "section": "vpv",
@@ -140,9 +138,6 @@
         "input.queue_timing",
         "input.source_analysis"
       ],
-      "tiers": [],
-      "untiered_reason": "Always on: capture and timing have no quality steps, only paths (the toggles below).",
-      "presets": {},
       "toggles": [
         {
           "key": "capture_path",
@@ -219,54 +214,6 @@
         "motion.vector_delivery",
         "motion.consumers"
       ],
-      "tiers": [
-        "Classic",
-        "Low",
-        "Mid",
-        "Upper"
-      ],
-      "presets": {
-        "Classic": {
-          "description": "VP's basic motion search only: whole-pixel matching, no NVIDIA engine, nothing computed ahead. Your de-judder amount still applies (choose As shot for no motion processing). With the Motion engine ON this is the degraded mode: VP's matcher does the work.",
-          "cost": "low",
-          "set": {
-            "optical_flow": "off",
-            "motion_ahead_frames": "0",
-            "dejudder_est_split": "off",
-            "dejudder_est_qpel": "off"
-          }
-        },
-        "Low": {
-          "description": "VP's own motion search at quarter-pixel precision (no NVIDIA engine, nothing computed ahead). With the Motion engine ON this is the degraded mode: VP's matcher does the work.",
-          "cost": "low",
-          "set": {
-            "optical_flow": "off",
-            "motion_ahead_frames": "0",
-            "dejudder_est_split": "off",
-            "dejudder_est_qpel": "on"
-          }
-        },
-        "Mid": {
-          "description": "NVIDIA optical-flow engine plus VP's matcher, vectors computed 4 frames ahead (the default motion engine).",
-          "cost": "medium",
-          "set": {
-            "optical_flow": "on",
-            "motion_ahead_frames": "4",
-            "dejudder_est_split": "off",
-            "dejudder_est_qpel": "on"
-          }
-        },
-        "Upper": {
-          "description": "As Mid, and poorly matched blocks are searched again as quarter blocks (small objects on moving backgrounds get their own motion).",
-          "cost": "medium-high",
-          "set": {
-            "optical_flow": "on",
-            "motion_ahead_frames": "4",
-            "dejudder_est_split": "on",
-            "dejudder_est_qpel": "on"
-          }
-        }
-      },
       "taste": [
         "dejudder_strength",
         "dejudder_strength_even"
@@ -376,43 +323,6 @@
         "repair.deband",
         "repair.texture_restore"
       ],
-      "tiers": [
-        "Classic",
-        "Low",
-        "Mid"
-      ],
-      "planned_tiers": {
-        "Upper": "temporal detail restore is not built yet"
-      },
-      "presets": {
-        "Classic": {
-          "description": "No VP repair: libplacebo's own deband only, no breathing reduction, no texture restore. Shipped default.",
-          "cost": "none",
-          "set": {
-            "deband_vp": "off",
-            "detail_pulse_stabilise": "off",
-            "texture_restore": "off"
-          }
-        },
-        "Low": {
-          "description": "VP's grain-safe debander runs automatically when banding is detected; detail pulse stabilise and texture restore stay off (explicit choice only).",
-          "cost": "low",
-          "set": {
-            "deband_vp": "auto",
-            "detail_pulse_stabilise": "off",
-            "texture_restore": "off"
-          }
-        },
-        "Mid": {
-          "description": "VP's grain-safe debander replaces libplacebo's. Detail pulse stabilise and texture restore stay off (explicit choice only).",
-          "cost": "low-medium",
-          "set": {
-            "deband_vp": "on",
-            "detail_pulse_stabilise": "off",
-            "texture_restore": "off"
-          }
-        }
-      },
       "toggles": [
         {
           "key": "deband_vp_grain_guard",
@@ -657,41 +567,6 @@
         "scaling.geometry",
         "scaling.output"
       ],
-      "tiers": [
-        "Classic",
-        "Low",
-        "Mid"
-      ],
-      "planned_tiers": {
-        "Upper": "a sharper 4K scaling step is not built yet"
-      },
-      "presets": {
-        "Classic": {
-          "description": "Straight to the projector size with classical scaling: no re-base, no SSIM blend.",
-          "cost": "none",
-          "set": {
-            "source_resolution": "native",
-            "adaptive_downscale": "off"
-          }
-        },
-        "Low": {
-          "description": "Re-base: a picture upscaled before VP is worked from its real size; plain scaling to the projector size. The shipped default.",
-          "cost": "low",
-          "set": {
-            "source_resolution": "auto",
-            "adaptive_downscale": "off"
-          }
-        },
-        "Mid": {
-          "description": "Re-base, then VP's grain-true downscale blend (weight 0.2) to the projector size.",
-          "cost": "medium",
-          "set": {
-            "source_resolution": "auto",
-            "adaptive_downscale": "on",
-            "adaptive_w_base": "0.2"
-          }
-        }
-      },
       "toggles": [
         {
           "key": "rebase_kernel_match",
@@ -847,9 +722,6 @@
         "colour.dm_curve",
         "colour.dm_trims"
       ],
-      "tiers": [],
-      "untiered_reason": "libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.",
-      "presets": {},
       "toggles": [
         {
           "key": "dv_display_mapping",
@@ -1006,7 +878,7 @@
         },
         {
           "key": "fbo_float32",
-          "label": "Full precision for every tier (32-bit float intermediates)",
+          "label": "Full precision (32-bit float intermediates)",
           "values": [
             "auto",
             "on",
@@ -1072,9 +944,6 @@
         "drive.black_level",
         "drive.projector_control"
       ],
-      "tiers": [],
-      "untiered_reason": "Not a quality/cost choice: Dynamic Drive is set up on its own page (projector, script/compensate).",
-      "presets": {},
       "toggles": [],
       "planned": [
         {
@@ -1094,37 +963,6 @@
         "output.dither",
         "output.presentation"
       ],
-      "tiers": [
-        "Classic",
-        "Low",
-        "Mid"
-      ],
-      "planned_tiers": {
-        "Upper": "there is no extra output step yet"
-      },
-      "presets": {
-        "Classic": {
-          "description": "libplacebo's own dither.",
-          "cost": "none",
-          "set": {
-            "temporal_dither": "libplacebo"
-          }
-        },
-        "Low": {
-          "description": "VP-V default (auto): VP's own motion-aware sigma-delta dither, which keeps gradients smooth on 8-bit display links.",
-          "cost": "low",
-          "set": {
-            "temporal_dither": "auto"
-          }
-        },
-        "Mid": {
-          "description": "Always VP's own motion-aware dither: the finest steps through the 8-bit projector link.",
-          "cost": "low",
-          "set": {
-            "temporal_dither": "sigma_delta"
-          }
-        }
-      },
       "toggles": [
         {
           "key": "occlusion_mask",
@@ -1138,6 +976,215 @@
       ],
       "planned": [],
       "more_settings": "Display bit depth: VP Renderer > Color / Output. libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced."
+    }
+  ],
+  "feature_costs": [
+    {
+      "key": "capture_path",
+      "label": "Capture GPU unpack",
+      "unit": "input",
+      "cost_ms": 0.36,
+      "measured": true,
+      "off_values": "standard",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:24 (v210 GPU unpack 0.36 ms at 4K)"
+    },
+    {
+      "key": "dv_tunnel_gpu_unpack",
+      "label": "DV tunnel GPU unpack",
+      "unit": "input",
+      "cost_ms": 0.41,
+      "measured": true,
+      "off_values": "off",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:36 (DV GPU unpack 0.41 ms at 4K)"
+    },
+    {
+      "key": "intent_content",
+      "label": "Content labels",
+      "unit": "input",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "optical_flow",
+      "label": "NVIDIA optical flow",
+      "unit": "motion",
+      "cost_ms": 1.88,
+      "measured": true,
+      "off_values": "off",
+      "provenance": "docs/design/core-pathways.md:95 (CL2 4K30 A NVOF group 1.88 ms)"
+    },
+    {
+      "key": "dejudder_strength",
+      "label": "De-judder extras",
+      "unit": "motion",
+      "cost_ms": 7.0,
+      "measured": true,
+      "off_values": "0",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:34 (De-judder extras worst ~7 ms at 4K)"
+    },
+    {
+      "key": "interpolation",
+      "label": "Frame interpolation",
+      "unit": "motion",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "render_ahead",
+      "label": "Render ahead",
+      "unit": "motion",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "intent_motion",
+      "label": "Per-shot easing",
+      "unit": "motion",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "dejudder_est_qpel",
+      "label": "Quarter-pel motion estimation",
+      "unit": "motion",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "dejudder_est_split",
+      "label": "Sub-block motion split",
+      "unit": "motion",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "deband_vp",
+      "label": "VP grain-safe debander",
+      "unit": "repair",
+      "cost_ms": 0.8,
+      "measured": true,
+      "off_values": "off",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:27 (VP debander 0.8 ms at 4K)"
+    },
+    {
+      "key": "texture_restore",
+      "label": "Texture restore",
+      "unit": "repair",
+      "cost_ms": 1.88,
+      "measured": true,
+      "off_values": "off",
+      "provenance": "docs/design/core-pathways.md:95 (CL2 4K30 A texture_restore 1.88 ms)"
+    },
+    {
+      "key": "detail_pulse_stabilise",
+      "label": "Detail pulse stabilise",
+      "unit": "repair",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "temporal_detail",
+      "label": "Temporal detail",
+      "unit": "repair",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "source_resolution",
+      "label": "Source-resolution re-base",
+      "unit": "scaling",
+      "cost_ms": 3.5,
+      "measured": true,
+      "off_values": "native",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:26 (Re-base 2:1 3.5 ms at 4K)"
+    },
+    {
+      "key": "adaptive_downscale",
+      "label": "Grain-aware downscale",
+      "unit": "scaling",
+      "cost_ms": 2.4,
+      "measured": true,
+      "off_values": "off",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:29 (Adaptive downscale polar vs separable +2.4 ms at 4K)"
+    },
+    {
+      "key": "adaptive_upscale",
+      "label": "Grain-aware upscale",
+      "unit": "scaling",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "upscale_route",
+      "label": "4K route pre-render upscale",
+      "unit": "scaling",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "fbo_float32",
+      "label": "32-bit float intermediates",
+      "unit": "colour",
+      "cost_ms": 2.8,
+      "measured": true,
+      "off_values": "off",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:30 (fbo_float32 on all FBOs +2.8 ms at 4K)"
+    },
+    {
+      "key": "sdr_tone_shape",
+      "label": "SDR tone shape",
+      "unit": "colour",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "appearance",
+      "label": "CAM16 room and appearance",
+      "unit": "colour",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "temporal_dither",
+      "label": "VP sigma-delta temporal dither",
+      "unit": "output",
+      "cost_ms": 4.2,
+      "measured": true,
+      "off_values": "off,libplacebo",
+      "provenance": "docs/audit/laptop-4k30-budget-2026-10-17.md:35 (Sigma-delta search 4.2 ms per new frame at 4K)"
+    },
+    {
+      "key": "occlusion_mask",
+      "label": "Dither occlusion mask",
+      "unit": "output",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
     }
   ],
   "proposed_retirement": {

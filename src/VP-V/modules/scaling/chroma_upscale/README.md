@@ -171,7 +171,7 @@ Code location: **migrated**. The authoritative list is `live_files` in [MANIFEST
 
 - Keys: `chroma_upscaler`, `chroma_upscale_vp`.
 - Tiers: not tiered until a component exists.
-- VP-V page, Scaling tab: tiers Classic / Low / Mid; tier keys `adaptive_downscale`, `adaptive_w_base`, `source_resolution`.
+- VP-V page, Scaling tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#5-scaling](../../../../../docs/settings/VP-settings-reference.md#5-scaling).
 - Fallback entry ("Fallbacks engaged"): `Chroma upscale: libplacebo (<reason>)`.
 

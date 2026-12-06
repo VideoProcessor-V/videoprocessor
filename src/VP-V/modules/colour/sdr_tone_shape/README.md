@@ -223,8 +223,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `sdr_tone_shape`, `sdr_white_headroom`, `sdr_knee_start`, `sdr_knee_strength`, `sdr_contrast_recovery`.
 - Tiers: not tiered.
-- VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
-- Listed under the tier: `sdr_tone_shape`.
+- VP-V page, Colour tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `sdr_tone_shape`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)`.
 

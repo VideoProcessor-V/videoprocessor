@@ -113,7 +113,7 @@ Run single-threaded:
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
 | `deband_grain` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | VP-V > Proposed retirement > Experiments that lost, and superseded switches | Original pathway sets `on` (ADR-0019) | Whether libplacebo's debander adds synthetic grain (off: none; VP's dither does that job). proposed for retirement (group B) | same on all (not tiered) |
-| `deband_vp` | profile ([vprenderer.Default] and matching profiles) | enum | off, auto, on | off | VP-V > Repair > Advanced > Set by the Repair tier | Original pathway sets `off` (ADR-0019) | VP's own debander, before any scaling: safe on HDR and leaves texture and grain alone; auto = only as strong as the source needs | Repair Classic=off; Repair Low=off; Repair Mid=on; Repair Upper=on |
+| `deband_vp` | profile ([vprenderer.Default] and matching profiles) | enum | off, auto, on | off | VP-V > Repair > Main > Deband | Original pathway sets `off` (ADR-0019) | VP's own debander, before any scaling: safe on HDR and leaves texture and grain alone; auto = only as strong as the source needs | Repair Classic=off; Repair Low=off; Repair Mid=on; Repair Upper=on |
 | `deband_vp_exclusive` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | VP-V > Repair > Main > Deband | Original pathway sets `off` (ADR-0019) | While VP's debander runs with its grain guard, libplacebo's automatic deband (deband_strength auto) is off; an explicit strength (light / default) is kept; off = both run. status line: deband: libplacebo deband (VP debander failed: <error>) | same on all (not tiered) |
 | `deband_vp_grain_guard` | profile ([vprenderer.Default] and matching profiles) | enum | on, veto, off | on | VP-V > Repair > Main > Deband | n/a (VP-only): unchanged by the Original pathway | on = splits the picture into a smooth layer and grain and debands only the smooth layer; veto = skips grainy areas entirely (2026-10-17 spatial-share veto); off = no guard. status line: deband: libplacebo deband (VP debander failed: <error>) | same on all (not tiered) |
 | `low_bitrate_handling` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off, on | auto | VP-V > Repair > Main > Deband | Original pathway sets `off` (ADR-0019) | How strongly VP's debander reacts to compression: by the measured bitrate (auto), bit depth only (off), or always (on). status line: deband: libplacebo deband (VP debander failed: <error>) | same on all (not tiered) |
@@ -187,8 +187,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `deband_vp`, `deband_vp_exclusive`, `deband_vp_grain_guard`, `deband`, `deband_strength`, `deband_grain`, `low_bitrate_handling`.
 - Tiers: Classic libplacebo deband; Low..Upper VP deband.
-- VP-V page, Repair tab: tiers Classic / Low / Mid; tier keys `deband_vp`, `detail_pulse_stabilise`, `texture_restore`.
-- Listed under the tier: `deband_vp_grain_guard`, `deband_vp_exclusive`, `low_bitrate_handling`.
+- VP-V page, Repair tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `deband_vp_grain_guard`, `deband_vp_exclusive`, `low_bitrate_handling`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#4-repair](../../../../../docs/settings/VP-settings-reference.md#4-repair).
 - Fallback entry ("Fallbacks engaged"): `deband: libplacebo deband (VP debander failed: <error>) / VP deband: off on the DV tunnel planes (no deband after decode yet)`.
 

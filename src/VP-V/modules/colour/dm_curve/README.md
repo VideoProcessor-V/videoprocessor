@@ -32,8 +32,8 @@ Reserved by lane DVDM P1 (2026-11-14) from the VP-V DV display-mapping proposal 
 
 - Keys: `dv_display_mapping`, `dv_tone_mapping`, `dv_l1_authority`, `dv_l1_cie_y`, `dv_l3_scene_min`, `dv_l9_primaries`, `dv_scene_refresh_reset`, `dv_l5_bounds`, `dv_ms_weight`, `dv_resync_relatch`.
 - Tiers: all tiers (libplacebo tone function).
-- VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
-- Listed under the tier: `dv_display_mapping`, `dv_l1_authority`, `dv_l1_cie_y`, `dv_l3_scene_min`, `dv_l9_primaries`, `dv_scene_refresh_reset`, `dv_l5_bounds`, `dv_ms_weight`, `dv_resync_relatch`.
+- VP-V page, Colour tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `dv_display_mapping`, `dv_l1_authority`, `dv_l1_cie_y`, `dv_l3_scene_min`, `dv_l9_primaries`, `dv_scene_refresh_reset`, `dv_l5_bounds`, `dv_ms_weight`, `dv_resync_relatch`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `DV display mapping (curve): off (<reason>)`.
 

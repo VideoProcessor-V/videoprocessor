@@ -75,7 +75,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 - Keys: none yet.
 - Planned keys (not yet implemented): `refine_net`.
 - Tiers: Upper only (Mid optional if cheap).
-- VP-V page, Scaling tab: tiers Classic / Low / Mid; tier keys `adaptive_downscale`, `adaptive_w_base`, `source_resolution`.
+- VP-V page, Scaling tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#5-scaling](../../../../../docs/settings/VP-settings-reference.md#5-scaling).
 - Fallback entry ("Fallbacks engaged"): `Refine: bypassed (fingerprint mismatch / group underperforms / low latency)`.
 

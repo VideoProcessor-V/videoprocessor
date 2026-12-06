@@ -1,6 +1,9 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include <VP-V/core/AdmissionTable.h>
+#include "VpvTierTable.generated.h"
+
 #include "VpvRenderingProfileSections.h"
 #include "VpvConfigFormApi.h"
 #include <DisplayRuleExpression.h>
@@ -36,37 +39,68 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace Vpv
 {
-    void MarkGpuCost(QFormLayout* form, QWidget* control, int cost)
+    void MarkGpuCost(QFormLayout* form, QWidget* control, double measuredMs, bool measured)
     {
-        if (!form || !control || cost < 1 || cost > 3)
+        if (!control)
             return;
-        static const char* const marks[] = { "", "+", "++", "+++" };
-        static const char* const words[] = { "", "small", "moderate", "large" };
+        const char* mark = VpSkeleton::Admission::CostMark(measuredMs, measured);
+        if (!mark || !*mark)
+            return;   // untimed: no mark (OD:474)
+        const int level = static_cast<int>(std::strlen(mark));   // 1 = "+", 2 = "++", 3 = "+++"
+        if (level < 1 || level > 3)
+            return;
+        static const char* const words[] = { "", "small, under 0.5 ms", "moderate, 0.5-2.0 ms", "large, over 2.0 ms" };
         static const char* const colours[] = { "", "#2e7d32", "#b26a00", "#c62828" };
-        QLabel* label = qobject_cast<QLabel*>(form->labelForField(control));
-        if (!label && control->parentWidget())
+        QLabel* label = form ? qobject_cast<QLabel*>(form->labelForField(control)) : nullptr;
+        if (!label)
+            label = qobject_cast<QLabel*>(control->property("vpvRowLabel").value<QObject*>());
+        if (!label && form && control->parentWidget())
             label = qobject_cast<QLabel*>(form->labelForField(control->parentWidget()));
-        if (label && !label->property("gpuCost").isValid())
+        if (!label && control->parentWidget())
+            label = qobject_cast<QLabel*>(control->parentWidget()->property("vpvRowLabel").value<QObject*>());
+        const bool alreadyMarked = control->property("gpuCost").isValid() || (label && label->property("gpuCost").isValid());
+        if (alreadyMarked)
+            return;
+        const QString markQ = QString::fromLatin1(mark);
+        control->setProperty("gpuCost", level);
+        control->setProperty("gpuCostMark", markQ);
+        control->setProperty("gpuCostMs", measuredMs);
+        if (label)
         {
-            label->setProperty("gpuCost", cost);
+            label->setProperty("gpuCost", level);
+            label->setProperty("gpuCostMark", markQ);
+            label->setProperty("gpuCostMs", measuredMs);
             label->setTextFormat(Qt::RichText);
             label->setText(label->text().toHtmlEscaped() +
                 QStringLiteral(" <span style=\"color:%1; font-weight:600\">%2</span>")
-                    .arg(QString::fromLatin1(colours[cost]), QString::fromLatin1(marks[cost])));
+                    .arg(QString::fromLatin1(colours[level]), markQ));
         }
-        const QString note = QStringLiteral("GPU cost: %1 (%2, estimated).")
-            .arg(QString::fromLatin1(marks[cost]), QString::fromLatin1(words[cost]));
+        const QString note = QStringLiteral("GPU cost (4K30 laptop ledger): %1 (%2 ms; %3).")
+            .arg(markQ)
+            .arg(measuredMs, 0, 'f', 2)
+            .arg(QString::fromLatin1(words[level]));
         control->setToolTip(control->toolTip().isEmpty() ? note : note + QStringLiteral("\n") + control->toolTip());
         control->setAccessibleDescription(control->accessibleDescription().isEmpty() ? note :
             note + QStringLiteral(" ") + control->accessibleDescription());
     }
 
+    void MarkGpuCostForKey(QFormLayout* form, QWidget* control, const char* key)
+    {
+        if (!control || !key || !*key)
+            return;
+        const FeatureCost* fc = TierTable().FindCost(key);
+        if (!fc)
+            return;
+        MarkGpuCost(form, control, fc->costMs, fc->measured);
+    }
+
     const char* GpuCostLegend()
     {
-        return "GPU cost: + small, ++ moderate, +++ large (estimated per frame; the stats overlay, Ctrl+I, shows the real render time).";
+        return "GPU cost (4K30 laptop ledger): + under 0.5 ms, ++ 0.5-2.0 ms, +++ over 2.0 ms (blank = untimed; Ctrl+I shows live render time).";
     }
 
     void SnapNumberFieldToStep(QLineEdit* edit, double lo, double hi, double step)
@@ -167,8 +201,7 @@ namespace Vpv
             return QStringLiteral("config.%1.%2").arg(section, key);
         }
 
-        const char* const kGpuCostLegend =
-            "GPU cost: + small, ++ moderate, +++ large (estimated per frame; the stats overlay, Ctrl+I, shows the real render time).";
+        const char* const kGpuCostLegend = GpuCostLegend();
 
         void snapNumberFieldToStep(QLineEdit* edit, double lo, double hi, double step)
         {
@@ -306,7 +339,6 @@ namespace Vpv
         evenRates->setToolTip(QStringLiteral(
             "1000/1001 rates mostly come from broadcast television, often video-look already, where "
             "smoothing is purely taste."));
-        MarkGpuCost(form, strengthEven, 2);
         // Pulldown detection (owner 2026-10-14).
         auto* pulldown = addChoice(QStringLiteral("Find film sent with repeated frames"),
             QStringLiteral("dejudder_pulldown"), { QStringLiteral("off"), QStringLiteral("on") });
@@ -346,25 +378,26 @@ namespace Vpv
         {
             // The five positions (docs/VP-motion-slider.md §3), the keys they move, the defaults
             // an unset field means. Strings as the fields hold them.
-            struct MotionPosition { const char* name; const char* cost; const char* description; std::array<const char*, 8> values; };
+            struct MotionPosition { const char* name; const char* description; std::array<const char*, 8> values; };
             static const std::array<const char*, 8> kKeys = { "dejudder_strength", "dejudder_strength_even", "dejudder_even_rates",
                 "dejudder_object_strength", "dejudder_motion_rolloff", "dejudder_roll_floor", "dejudder_roll_lo", "dejudder_roll_hi" };
             static const std::array<const char*, 8> kDefaults = { "0", "0", "whole", "1", "off", "0.25", "8", "24" };
+            // GPU cost mark for de-judder extras comes from the single measured Admission::CostMark on motionBox (+++, 7.00 ms).
             static const std::array<MotionPosition, 6> kPositions = { {
-                { "As shot", "", "No motion processing. Frames shown exactly as the source provides them, with the cadence the "
+                { "As shot", "No motion processing. Frames shown exactly as the source provides them, with the cadence the "
                     "display imposes (3:2 at 24p).", { "0", "0", "whole", "1", "off", "0.25", "8", "24" } },
-                { "Film", " (GPU +)", "Eases the 3:2 hitch a little (the in-between pictures moved 15% of the way to even motion); "
+                { "Film", "Eases the 3:2 hitch a little (the in-between pictures moved 15% of the way to even motion); "
                     "people and fast action keep most of their film motion.", { "0.15", "0", "whole", "0.4", "on", "0.15", "6", "18" } },
-                { "Cinema (default)", " (GPU +)", "Eases the 3:2 hitch on pans (a quarter of the way to even motion; the earlier "
+                { "Cinema (default)", "Eases the 3:2 hitch on pans (a quarter of the way to even motion; the earlier "
                     "Gentle). People keep about half their 24p character; fast action keeps its strobing.",
                     { "0.25", "0", "whole", "0.5", "on", "0.25", "8", "24" } },
-                { "Natural", " (GPU ++)", "Smoother: film 40% of the way to even motion, 30p material (documentaries) halfway "
+                { "Natural", "Smoother: film 40% of the way to even motion, 30p material (documentaries) halfway "
                     "to 60p, people smoothed most of the way. Fast action still partly strobes.",
                     { "0.4", "0.5", "whole_and_1001", "0.7", "on", "0.5", "12", "36" } },
-                { "Smooth", " (GPU ++)", "Film two-thirds of the way to even motion, 30p 80% of the way to 60p, people nearly as "
+                { "Smooth", "Film two-thirds of the way to even motion, 30p 80% of the way to 60p, people nearly as "
                     "smooth as the camera; fast action strobes only a little. Clearly smoother than film.",
                     { "0.65", "0.8", "whole_and_1001", "0.85", "on", "0.75", "16", "48" } },
-                { "Max", " (GPU ++)", "Full strength: the in-between pictures at their true times, 30p fully doubled to 60p, "
+                { "Max", "Full strength: the in-between pictures at their true times, 30p fully doubled to 60p, "
                     "everything smoothed alike, no strobing kept. The \"video\" look - for sport and live events, wrong for "
                     "films - and where any motion error shows most.", { "1", "1", "whole_and_1001", "1", "off", "1", "16", "48" } } } };
             const std::array<QLineEdit*, 8> texts = { dejudderStrength, strengthEven, nullptr, objectStrength, nullptr, rollFloor, rollLo, rollHi };
@@ -415,7 +448,7 @@ namespace Vpv
                     {
                         const QSignalBlocker blocker(motionSlider);
                         motionSlider->setValue(p);
-                        motionName->setText(QString::fromLatin1(kPositions[p].name) + QString::fromLatin1(kPositions[p].cost));
+                        motionName->setText(QString::fromLatin1(kPositions[p].name));
                         motionDescription->setText(QString::fromLatin1(kPositions[p].description));
                         return;
                     }
@@ -519,7 +552,7 @@ namespace Vpv
         fadeFloor->setValidator(new QDoubleValidator(0.0, 1.0, 2, fadeFloor));
         fadeFloor->setPlaceholderText(QStringLiteral("0.25"));
         fadeFloor->setToolTip(QStringLiteral("The most de-judder a fading scene gets (0.25 = a quarter)."));
-        MarkGpuCost(form, motionBox, 2);
+        MarkGpuCostForKey(form, motionBox, "dejudder_strength");
 
         form = addCollapsibleSection(QStringLiteral("dejudderEstimation"),
             QStringLiteral("De-judder: motion estimation (measured - leave alone)"),
@@ -711,16 +744,6 @@ namespace Vpv
             "23.976p; scaled to the same time at other rates), so it does not flicker between the two. A cut holds "
             "everything at once, and the first film frame after a start or a cut stays held while the blocks earn "
             "their trust."));
-        MarkGpuCost(form, globalPrior, 1);
-        MarkGpuCost(form, vectorSmooth, 1);
-        MarkGpuCost(form, estCandidates, 1);
-        MarkGpuCost(form, estQpel, 1);
-        MarkGpuCost(form, estStillZero, 1);
-        MarkGpuCost(form, estSplit, 1);
-        MarkGpuCost(form, searchRange, 1);
-        MarkGpuCost(form, globalTwo, 1);
-        MarkGpuCost(form, pixelTrust, 1);
-        MarkGpuCost(form, verify, 1);
 
         // Owner 2026-10-14: fixes that change existing behaviour, each on by
         // default and switchable back while they are proven on the projector.
@@ -823,6 +846,7 @@ namespace Vpv
             "(the evidence below; standard 3 shots and 10 s), and only at a cut; any real detail above that size, a "
             "seek or a source change returns it to native at once. The stats line shows what it reads. A film finished at "
             "1080p or 2K and encoded as a 4K stream reads native (the 4K encoding removes the upscale's trace)."));
+        MarkGpuCostForKey(form, sourceResolution, "source_resolution");
         auto* autoConfidence = addText(QStringLiteral("Auto: upscale clarity needed"), QStringLiteral("source_resolution_auto_min_confidence"));
         autoConfidence->setValidator(new QDoubleValidator(0.0, 1.0, 2, autoConfidence));
         autoConfidence->setPlaceholderText(QStringLiteral("0.8"));
@@ -1027,6 +1051,7 @@ namespace Vpv
             "grain are left alone. Auto: only as strong as the source needs (from its measured bit depth and "
             "bitrate quality - the stats line shows both); a 10-bit clean source is untouched. With the de-judder's "
             "motion it keeps its decisions steady along the motion."));
+        MarkGpuCostForKey(form, debandVp, "deband_vp");
         auto* lowBitrate = addChoice(QStringLiteral("Low-bitrate handling"), QStringLiteral("low_bitrate_handling"),
             { QStringLiteral("auto"), QStringLiteral("off"), QStringLiteral("on") });
         lowBitrate->setItemText(lowBitrate->findData(QStringLiteral("auto")), QStringLiteral("Auto (measured)"));
@@ -1154,6 +1179,7 @@ namespace Vpv
             "On (default): on NVIDIA GPUs the optical-flow hardware computes the motion vectors, ahead of the picture. "
             "Off: VP's own matcher only (as on other GPUs). Either way the same trust checks apply, and the matcher "
             "takes over whenever the engine has no vectors."));
+        MarkGpuCostForKey(form, opticalFlow, "optical_flow");
         auto* motionAhead = addChoice(QStringLiteral("Motion vectors computed ahead"), QStringLiteral("motion_ahead_frames"),
             { QStringLiteral("4"), QStringLiteral("0") });
         Vpv::ApplyMotionAheadText(motionAhead);
@@ -1473,7 +1499,6 @@ namespace Vpv
             "filter along the stretched axis that keeps grain and detail, widened where the stretch shrinks the "
             "picture (the centre) so fine detail does not alias. Bilinear: the earlier output (softer, the centre "
             "shrunk without a filter). Only matters while an NLS shader is active."));
-        MarkGpuCost(form, nlsSampling, 1);
         auto* residualGrainGuard = addChoice(QStringLiteral("Residual stabilise leaves grain alone"),
             QStringLiteral("residual_stabilise_grain_guard"), { QStringLiteral("on"), QStringLiteral("off") });
         residualGrainGuard->setToolTip(QStringLiteral(
@@ -1622,8 +1647,6 @@ namespace Vpv
         taperSad->setToolTip(QStringLiteral(
             "With the taper on: the match error (8-bit codes) at which a marginal block's strength reaches zero; "
             "between the tolerance and this it ramps down. 0 = twice the match tolerance."));
-        MarkGpuCost(form, warpStage, 3);
-        MarkGpuCost(form, occlusionFill, 1);
 
         // Intent interpreter (docs/VP-intent-interpreter-design.md; owner decision 2026-10-17): one
         // group with a checkbox per function, each off by default, its sub-settings beneath it. Item 1
@@ -1894,7 +1917,6 @@ namespace Vpv
                 "keeps its own grain. Cuts, fades and motion the player cannot follow restart it. Runs before "
                 "scaling and never changes source-resolution detection. Off: the stage is not run at all. "
                 "(Key: detail_pulse_stabilise.)"));
-            MarkGpuCost(form, detailPulse, 1);
             auto* detailPulseCap = addText(QStringLiteral("    Detail pulse: strongest lift"), QStringLiteral("detail_pulse_cap"),
                 QStringLiteral("x"));
             detailPulseCap->setValidator(new QDoubleValidator(1.0, 1.5, 2, detailPulseCap));
@@ -1927,7 +1949,7 @@ namespace Vpv
                 "and never averaged or smoothed away; nothing is synthesised, so a frame with no grain left gets none. "
                 "Texture is only restored where the picture is in focus: out-of-focus areas never gain detail. "
                 "Runs before scaling and never changes source-resolution detection. (Key: texture_restore.)"));
-            MarkGpuCost(form, textureRestore, 2);
+            MarkGpuCostForKey(form, textureRestore, "texture_restore");
             auto* textureRestoreCap = addText(QStringLiteral("    Texture restore: strongest lift"), QStringLiteral("texture_restore_cap"),
                 QStringLiteral("x"));
             textureRestoreCap->setValidator(new QDoubleValidator(1.0, 2.0, 2, textureRestoreCap));
@@ -1975,6 +1997,7 @@ namespace Vpv
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("off")), QStringLiteral("Off"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("libplacebo")), QStringLiteral("libplacebo"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("sigma_delta")), QStringLiteral("VP's motion-aware dither (sigma-delta)"));   // audit 2026-10-16
+        MarkGpuCostForKey(form, temporalDither, "temporal_dither");
         QWidget* ditherButtons = new QWidget;
         ditherButtons->setObjectName(controlName(sectionPrefix, QStringLiteral("temporal_dither.buttons")));
         {
@@ -2076,7 +2099,6 @@ namespace Vpv
             "Needs the grain map and the sigma-delta. 1 turns it off."));
         // D11 (owner 2026-12-05): dither_vectors=own was removed. The sigma-delta always takes the shared motion while it
         // is valid; its output-domain search stays only as the visible vector_source=0 fallback (MOB-5).
-        MarkGpuCost(form, occlusionMask, 1);
         {
             // Show only what applies (audit 2026-10-14c): a setting's own
             // values only while it is on; the de-judder's shaping and its
@@ -2196,7 +2218,7 @@ namespace Vpv
             "acts only when the picture is downscaled. Off keeps plain SSIM."));
         struct AdaptiveField { const char* label; const char* key; double lo, hi; const char* placeholder; const char* tip; };
         const AdaptiveField adaptiveFields[] = {
-            { "SSIM weight (0 to 1)", "adaptive_w_base", 0.0, 1.0, "1", "How much SSIM where nothing argues against it. The hybrid scaler's design value is 0.2 (the VP-V Scaling tiers set it); 1 = plain SSIM." },
+            { "SSIM weight (0 to 1)", "adaptive_w_base", 0.0, 1.0, "1", "How much SSIM where nothing argues against it. The hybrid scaler's design value is 0.2; 1 = plain SSIM." },
             { "Edge start (codes)", "adaptive_edge_lo", 0.0, 255.0, "8", "Gradient (8-bit codes) where hard edges start leaning faithful." },
             { "Edge full (codes)", "adaptive_edge_hi", 0.0, 255.0, "40", "Gradient where an edge is fully faithful (halo control)." },
             { "Grain start (codes)", "adaptive_grain_lo", 0.0, 64.0, "2", "Flat-area grain energy where the SSIM weight starts to drop." },
@@ -2230,7 +2252,6 @@ namespace Vpv
         adaptiveFaithful->setToolTip(QStringLiteral(
             "The filter of the plain, grain-true downscale the blend leans to on grainy areas. Separable "
             "Lanczos keeps the grain's character at about a quarter of the polar filter's GPU time."));
-        MarkGpuCost(form, adaptiveFaithful, 2);
         // Owner 2026-10-16: the filter as two mutually exclusive buttons - Auto (polar where both axes
         // shrink alike, the 1D separable filter when only one does) or 1D (separable always). The
         // drop-down stays as the value holder (hidden); a saved "polar" shows as Auto.
@@ -2331,7 +2352,6 @@ namespace Vpv
         adaptiveMotionLayout->addStretch(1);
         form->addRow(QStringLiteral("Motion-adapted blend (candidate)"), adaptiveMotionControls);
         form->setRowVisible(adaptiveMotion, false);
-        MarkGpuCost(form, adaptiveMotionControls, 1);
         const AdaptiveField motionFields[] = {
             { "Motion: full sharp below (heights/s)", "adaptive_motion_speed_lo", 0.0, 10.0, "0.1", "Motion slower than this (picture heights per second) keeps the sharper scaler's full weight." },
             { "Motion: safe above (heights/s)", "adaptive_motion_speed_hi", 0.0, 10.0, "0.4", "Motion faster than this uses the floor below." },
@@ -2454,8 +2474,7 @@ namespace Vpv
             });
             syncAdaptiveMotion(true);
         }
-        MarkGpuCost(form, adaptiveOn, 2);
-        MarkGpuCost(form, adaptiveMap, 1);
+        MarkGpuCostForKey(form, adaptiveOn, "adaptive_downscale");
         {
             // Greyed while they do nothing (audit 2026-10-14c).
             adaptiveRows.push_back(adaptiveChroma);
@@ -2540,7 +2559,6 @@ namespace Vpv
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bilinear")), QStringLiteral("Bilinear"));
         upscaleSafe->setToolTip(QStringLiteral(
             "Resampling kernel for the alias-safe branch of the hybrid upscaler (default: catmull_rom; active when adaptive upscale or 4K route is on)."));
-        MarkGpuCost(form, upscaleOn, 2);
         {
             auto greyUpscale = [upscaleOn, upscaleWBase, upscaleSuperres, upscaleLight,
                 upscaleRoute, upscaleSharp, upscaleSafe]()
@@ -2655,7 +2673,6 @@ namespace Vpv
         sdrShape->setToolTip(QStringLiteral(
             "SDR sources shown on an SDR output only. Knee: highlights roll off softly toward peak, the shape tone-mapped HDR has, "
             "with no inverse tone map. Nothing is created above the master's white. Off is the standard path."));
-        MarkGpuCost(form, sdrShape, 1);
         auto* sdrHeadroom = addText(QStringLiteral("SDR white headroom (share of peak, 0 to 0.5)"), QStringLiteral("sdr_white_headroom"));
         sdrHeadroom->setValidator(new QDoubleValidator(0.0, 0.5, 3, sdrHeadroom));
         sdrHeadroom->setPlaceholderText(QStringLiteral("0"));
@@ -2684,7 +2701,6 @@ namespace Vpv
         sdrRecovery->setValidator(new QRegularExpressionValidator(
             QRegularExpression(QStringLiteral("^(|[Aa][Uu][Tt][Oo]|[Oo][Ff][Ff]|[01](\\.\\d{0,3})?|2(\\.0{0,3})?)$")),
             sdrRecovery));
-        MarkGpuCost(form, sdrRecovery, 1);
         {
             auto greySdr = [sdrShape, sdrKneeStart, sdrKneeStrength, sdrRecovery]()
             {
@@ -2710,7 +2726,7 @@ namespace Vpv
             "a little) at more GPU memory bandwidth (a few ms per frame at high resolutions; check the render time in the stats "
             "overlay). Auto (default): on everywhere, the low-latency path too (higher precision is the default). "
             "Off only by choice. The final output stage is 32-bit float always."));
-        MarkGpuCost(form, fboFloat32, 2);
+        MarkGpuCostForKey(form, fboFloat32, "fbo_float32");
 
         // Owner 2026-10-16 (reorganise if necessary): VP's own settings in signal order - capture, source
         // resolution and re-base, scaling blends, motion, dither, then what is still under test. The rows

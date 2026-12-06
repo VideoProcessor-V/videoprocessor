@@ -235,7 +235,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `active_picture_lookahead_frames`, `cadence_class_fixes`, `general_rate_fixes`, `low_latency_path`, `pulldown_fixes`, `queue_auto_reset`, `queue_size`, `queue_timing_fixes`, `reset_after_render_restart_seconds`, `reset_queue_too_large_percent`, `startup_preroll_frames`, `target_frames`, `target_latency_ms`, `timing_continuity_fixes`, `use_frame_queue`.
 - Tiers: not tiered; one user-set total delay (recommended = 4 frames at the slowest rate).
-- VP-V page, Input tab: not tiered (Always on: capture and timing have no quality steps, only paths (the toggles below).).
+- VP-V page, Input tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#2-input](../../../../../docs/settings/VP-settings-reference.md#2-input).
 - Fallback entry ("Fallbacks engaged"): `look-ahead: <n> of 4 queued frames (delay budget <ms>); delay budget: <why the total is not exact>`.
 

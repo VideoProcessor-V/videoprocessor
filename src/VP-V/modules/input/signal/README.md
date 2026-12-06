@@ -244,8 +244,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `newlldv`, `newlldv_sdr_veto`, `dv_tunnel_handoff`, `dv_tunnel_gpu_unpack`, `dv_tunnel_fixes`, `dv_compare_capture_folder`, `hdr_inference`, `resync_event`.
 - Tiers: not tiered.
-- VP-V page, Input tab: not tiered (Always on: capture and timing have no quality steps, only paths (the toggles below).).
-- Listed under the tier: `dv_tunnel_gpu_unpack`, `source_range`.
+- VP-V page, Input tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `dv_tunnel_gpu_unpack`, `source_range`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#2-input](../../../../../docs/settings/VP-settings-reference.md#2-input).
 - Fallback entry ("Fallbacks engaged"): `Dolby Vision GPU unpack: CPU unpack for the session: <error> | DV metadata: <held | static>`.
 
