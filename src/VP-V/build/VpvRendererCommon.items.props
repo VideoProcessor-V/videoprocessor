@@ -32,6 +32,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\dither\DitherNeed.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\dither\HdmiLinkDepthQuery.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\calibration_lut\CalibrationLutStage.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\abi\RendererAbiBridge.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\VpvHostImpl.cpp" />

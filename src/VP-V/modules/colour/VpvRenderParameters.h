@@ -125,6 +125,33 @@ namespace Vpv
 			}
 		}
 
+		// Applies a resolved output bit depth (from OutputDepthPolicy::Resolve) to a libplacebo
+		// target representation on the VP-V pathway while preserving:
+		//  1. Float / >= 16-bit surfaces (R16G16B16A16_FLOAT) are never quantized to 8/10/12-bit.
+		//  2. Integer surfaces enforce color_depth <= sample_depth (SigmaDeltaDomain contract)
+		//     with MSB-aligned bit_shift = sample_depth - color_depth (matching libplacebo).
+		inline void ApplyResolvedOutputDepth(
+			int resolvedColorBits,
+			pl_color_repr& targetRepresentation) noexcept
+		{
+			const int sampleDepth = targetRepresentation.bits.sample_depth;
+			if (sampleDepth <= 0)
+				return;
+			if (sampleDepth >= 16)
+			{
+				targetRepresentation.bits.color_depth = sampleDepth;
+				targetRepresentation.bits.bit_shift = 0;
+				return;
+			}
+			if (resolvedColorBits <= 0)
+				return;
+			const int effectiveDepth = resolvedColorBits < sampleDepth
+				? resolvedColorBits
+				: sampleDepth;
+			targetRepresentation.bits.color_depth = effectiveDepth;
+			targetRepresentation.bits.bit_shift = sampleDepth - effectiveDepth;
+		}
+
 		// Applies VP-V's 4 pl_render_params post-build overrides (plane_upscaler,
 		// Beta output_fbo_float32, deband grain zeroing, and saturation color_adjustment).
 		// Returns true with zero mutations when !ov.active || ov.originalPathway.
