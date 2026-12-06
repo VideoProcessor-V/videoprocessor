@@ -671,15 +671,18 @@ VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest(
 		static char storeTag;
 		SceneTestScope scope;
 		scope.host = &host;
-		scope.owner = &host;
 		if (!VpvHostAccess::RegisterSceneTestHost(&host, sourceRateHz))
 			return -1;
 		scope.hostRegistered = true;
-		VpFrameAnalysis::SourceFrameTap::SetStore(&host, reinterpret_cast<FrameAnalysis::Store*>(&storeTag));
+		const void* const implKey = VpvHostAccess::PrepareSceneLiveHost(&host);
+		if (!implKey)
+			return -1;
+		scope.owner = implKey;
+		VpFrameAnalysis::SourceFrameTap::SetStore(implKey, reinterpret_cast<FrameAnalysis::Store*>(&storeTag));
 		scope.ownerRegistered = true;
 		if (VpFrameAnalysis::SourceFrameTap::StoreOwners().size() != 1)
 			return -1;
-		FixedSceneDemand demand(&host, static_cast<const Vpv::Skeleton::SceneAnswer*>(answers), frames);
+		FixedSceneDemand demand(implKey, static_cast<const Vpv::Skeleton::SceneAnswer*>(answers), frames);
 		FixedDemandSlot().store(&demand);
 		scope.previousQuery = Vpv::Hub::QuerySlot().exchange(&FixedDemandQuery, std::memory_order_acq_rel);
 		scope.queryInstalled = true;
