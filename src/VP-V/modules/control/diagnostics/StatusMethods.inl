@@ -127,7 +127,7 @@ bool VpvHostAccess::RendererState::GetDejudderStatus(CString& status) const
 {
 	status.Empty();
 	const ImplState* impl = FindImpl();
-	if (!impl)
+	if (!impl || impl->pipelineSlots.OriginalPathway())
 		return false;
 	std::lock_guard<std::mutex> guard(impl->dejudderStatusMutex);
 	if (impl->dejudderStatus.empty())
@@ -200,11 +200,17 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 			const auto take = [&line](VpStatusText::Line<wchar_t>& to, bool known) {
 				to.Set(known, line.GetString());
 			};
-			take(lines.dejudder, GetDejudderStatus(line));
+			const bool originalPath = impl
+				? impl->pipelineSlots.OriginalPathway()
+				: m_unattachedOriginalLock.load(std::memory_order_acquire);
 			take(lines.fallbacks, GetFallbacksStatus(line));
-			take(lines.ledDrive, GetLedDriveStatus(line));
-			take(lines.sourceResolution, GetSourceResolutionStatus(line));
-			if (impl && !impl->pipelineSlots.OriginalPathway())
+			if (!originalPath)
+			{
+				take(lines.dejudder, GetDejudderStatus(line));
+				take(lines.ledDrive, GetLedDriveStatus(line));
+				take(lines.sourceResolution, GetSourceResolutionStatus(line));
+			}
+			if (impl && !originalPath)
 			{
 				// FP4: temporal detail's read path, shown only while it is on (known = false otherwise: the module text is unchanged when off)
 				const std::string tdLine = impl->tdHost.StatusShown();
@@ -312,7 +318,7 @@ bool VpvHostAccess::RendererState::GetSourceResolutionStatus(CString& status) co
 {
 	status.Empty();
 	const ImplState* impl = FindImpl();
-	if (!impl)
+	if (!impl || impl->pipelineSlots.OriginalPathway())
 		return false;
 	const auto& monitor = impl->vpv.sourceAnalysis.sourceMonitor;
 	const std::string selection = monitor.Selection();
@@ -331,7 +337,7 @@ bool VpvHostAccess::RendererState::GetContentIntentStatus(
 {
 	status = {};
 	const ImplState* impl = FindImpl();
-	if (!impl)
+	if (!impl || impl->pipelineSlots.OriginalPathway())
 		return false;
 	status = impl->contentIntent->Status();
 	return status.enabled;
@@ -343,7 +349,7 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 {
 	status = {};
 	ImplState* impl = FindImpl();
-	if (!impl)
+	if (!impl || impl->pipelineSlots.OriginalPathway())
 		return false;
 	status.motion = impl->vpv.motion.intent.intentInterpreter->MotionStatus();
 	auto& ledIntent = impl->vpv.led.intent;
@@ -367,7 +373,7 @@ void VpvHostAccess::RendererState::SetAmbientLux(
 	double lux, bool valid, double nowSeconds)
 {
 	ImplState* impl = FindImpl();
-	if (!impl)
+	if (!impl || impl->pipelineSlots.OriginalPathway())
 		return;
 	auto& ledIntent = impl->vpv.led.intent;
 	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);

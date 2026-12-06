@@ -78,8 +78,12 @@ namespace Vpv
 		// Resolves VP-V queue extras, lookAheadQueueFrames, generalRateFixes, and Original-pathway
 		// neutralisation directly from Bill's untouched UnifiedProfileRuntime::Snapshot, evaluating
 		// sidecar vpv.cfg when: rules against ruleVars (or ActiveRuleVariables() when null).
+		// When retainedVpvConfig is non-null (during a CB-D-3 rejected live reload episode), a
+		// sidecar load failure retains *retainedVpvConfig instead of flipping RunningPathway.
 		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot,
-			const Vpv::ProfileRules::RuleVariables* ruleVars = nullptr);
+			const Vpv::ProfileRules::RuleVariables* ruleVars = nullptr,
+			const ConfigFile* retainedVpvConfig = nullptr,
+			bool retainedIsLegacyFallback = false);
 
 		// Reads VP-V panel-edge blanking keys (blank_left/top/right/bottom) for a viewport profile.
 		ViewportBlanking ReadViewportBlanking(const ConfigFile& config, const std::string& profileName);

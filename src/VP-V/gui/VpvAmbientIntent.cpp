@@ -50,8 +50,9 @@ void UpdateAmbient(VpvGuiInternal::DialogState& s,
 // restarted when the port or speed changes.
 void ConfigureAmbientSensor(VpvGuiInternal::DialogState& s)
 {
+	const bool originalPath = s.dvTunnelOriginalPathway.load(std::memory_order_acquire);
 	const Ambient::Settings& cfg = s.ambientConfigured;
-	if (cfg.mode != Ambient::Mode::Sensor || cfg.port.empty())
+	if (originalPath || cfg.mode != Ambient::Mode::Sensor || cfg.port.empty())
 	{
 		if (s.ambientSensor.Running())
 		{

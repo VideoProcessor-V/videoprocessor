@@ -63,6 +63,23 @@ namespace Vpv
 					!ConfigFile::Trim(rawWhen).empty();
 			}
 
+			bool SidecarSectionAllowed(const ConfigFile& vpvCfg,
+				const std::string& section,
+				const DisplayRuleExpression::ValueLookup* lookup)
+			{
+				if (!lookup)
+					return true;
+				std::string rawWhen;
+				if (!vpvCfg.TryGetString(section, "when", rawWhen))
+					return true;
+				const std::string trimmed = ConfigFile::Trim(rawWhen);
+				if (trimmed.empty())
+					return true;
+				int specificity = 0;
+				std::string error;
+				return Vpv::RuleExpression::Matches(trimmed, *lookup, specificity, error, false);
+			}
+
 			std::string FindDefaultQueueSection(const ConfigFile& config)
 			{
 				if (config.HasSection("queue")) return "queue";
@@ -84,12 +101,13 @@ namespace Vpv
 			}
 
 			void ReadQueueLatencyFromSection(const ConfigFile& vpvConfig, const ConfigFile& hostConfig,
-				const std::string& section, QueueExtras& out, bool isVariant)
+				const std::string& section, QueueExtras& out, bool isVariant,
+				bool sidecarAllowed = true)
 			{
 				if (section.empty()) return;
 				std::string raw;
 				int latency = 0;
-				const bool hasOwnLatency = vpvConfig.HasSection(section) &&
+				const bool hasOwnLatency = sidecarAllowed && vpvConfig.HasSection(section) &&
 					vpvConfig.TryGetString(section, "target_latency_ms", raw) &&
 					ParseIntClamped(raw, 0, 1000, latency);
 				if (hasOwnLatency)
@@ -102,7 +120,7 @@ namespace Vpv
 				{
 					std::string tf;
 					const bool hasOwnFrames =
-						(vpvConfig.HasSection(section) &&
+						(sidecarAllowed && vpvConfig.HasSection(section) &&
 							(vpvConfig.TryGetString(section, "target_frames", tf) ||
 							 vpvConfig.TryGetString(section, "steady_reserve_frames", tf))) ||
 						(hostConfig.HasSection(section) &&
@@ -165,13 +183,16 @@ namespace Vpv
 			void ResolveActivePictureLookaheadFromVpv(const ConfigFile& vpvCfg,
 				const ConfigFile& hostCfg,
 				const std::string& profileName,
-				bool& hasValue, size_t& value)
+				bool& hasValue, size_t& value,
+				const DisplayRuleExpression::ValueLookup* sidecarWhenLookup = nullptr)
 			{
 				hasValue = false;
 				value = 0;
 
 				auto applySection = [&](const std::string& section) {
 					if (section.empty() || !vpvCfg.HasSection(section))
+						return;
+					if (!SidecarSectionAllowed(vpvCfg, section, sidecarWhenLookup))
 						return;
 					std::string raw;
 					if (vpvCfg.TryGetString(section, "active_picture_lookahead_frames", raw))
@@ -195,10 +216,16 @@ namespace Vpv
 				{
 					const std::string directSec = "queue." + norm;
 					const std::string legacySec = "profiles.queue." + norm;
-					if (vpvCfg.HasSection(directSec))
+					if (vpvCfg.HasSection(directSec) &&
+						SidecarSectionAllowed(vpvCfg, directSec, sidecarWhenLookup))
+					{
 						applySection(directSec);
-					else if (vpvCfg.HasSection(legacySec))
+					}
+					else if (vpvCfg.HasSection(legacySec) &&
+						SidecarSectionAllowed(vpvCfg, legacySec, sidecarWhenLookup))
+					{
 						applySection(legacySec);
+					}
 				}
 				else if (hostDefSec.empty())
 				{
@@ -211,7 +238,8 @@ namespace Vpv
 			std::string LookupEffectiveSetting(const ConfigFile& config,
 				const RendererProfileConfig::Selections& effective,
 				const std::vector<Vpv::ProfileRules::MatchedSection>& sidecarMatched,
-				const char* key, const std::string& fallback)
+				const char* key, const std::string& fallback,
+				const DisplayRuleExpression::ValueLookup* sidecarWhenLookup = nullptr)
 			{
 				std::string found;
 				bool hasValue = false;
@@ -222,6 +250,11 @@ namespace Vpv
 						found = ConfigFile::NormalizeName(val);
 						hasValue = true;
 					}
+				};
+				auto checkBillMatchedSection = [&](const std::string& sec) {
+					if (!SidecarSectionAllowed(config, sec, sidecarWhenLookup))
+						return;
+					checkSection(sec);
 				};
 				checkSection("vprenderer");
 				checkSection("vpvr.display");
@@ -238,13 +271,13 @@ namespace Vpv
 					{
 						if (std::string(group) == "display")
 						{
-							checkSection("vprenderer." + profile);
-							checkSection("profiles.display." + profile);
+							checkBillMatchedSection("vprenderer." + profile);
+							checkBillMatchedSection("profiles.display." + profile);
 						}
 						else
 						{
-							checkSection(std::string("vprenderer.") + group + "." + profile);
-							checkSection(std::string("profiles.") + group + "." + profile);
+							checkBillMatchedSection(std::string("vprenderer.") + group + "." + profile);
+							checkBillMatchedSection(std::string("profiles.") + group + "." + profile);
 						}
 					}
 				}
@@ -270,28 +303,35 @@ namespace Vpv
 			}
 
 			QueueExtras ResolveQueueExtrasFromLoaded(const ConfigFile& vpvCfg,
-				const ConfigFile& hostConfig, const std::string& profileName)
+				const ConfigFile& hostConfig, const std::string& profileName,
+				const DisplayRuleExpression::ValueLookup* sidecarWhenLookup = nullptr)
 			{
 				QueueExtras out;
 				std::string defSec = FindDefaultQueueSection(hostConfig);
 				if (defSec.empty())
 					defSec = FindDefaultQueueSection(vpvCfg);
+				const bool defAllowed = !defSec.empty() &&
+					SidecarSectionAllowed(vpvCfg, defSec, sidecarWhenLookup);
 				if (!defSec.empty())
-					ReadQueueLatencyFromSection(vpvCfg, hostConfig, defSec, out, false);
+					ReadQueueLatencyFromSection(vpvCfg, hostConfig, defSec, out, false, defAllowed);
 				const std::string norm = ConfigFile::NormalizeName(profileName);
 				if (!norm.empty())
 				{
 					const std::string directSec = "queue." + norm;
 					const std::string legacySec = "profiles.queue." + norm;
-					if (vpvCfg.HasSection(directSec) || hostConfig.HasSection(directSec))
+					const bool directAllowed = SidecarSectionAllowed(vpvCfg, directSec, sidecarWhenLookup);
+					const bool legacyAllowed = SidecarSectionAllowed(vpvCfg, legacySec, sidecarWhenLookup);
+					if ((directAllowed && vpvCfg.HasSection(directSec)) || hostConfig.HasSection(directSec))
 					{
-						ReadQueueLatencyFromSection(vpvCfg, hostConfig, directSec, out, directSec != defSec);
-						ReadQueueLowLatencyFromSection(vpvCfg, directSec, out);
+						ReadQueueLatencyFromSection(vpvCfg, hostConfig, directSec, out, directSec != defSec, directAllowed);
+						if (directAllowed)
+							ReadQueueLowLatencyFromSection(vpvCfg, directSec, out);
 					}
-					else if (vpvCfg.HasSection(legacySec) || hostConfig.HasSection(legacySec))
+					else if ((legacyAllowed && vpvCfg.HasSection(legacySec)) || hostConfig.HasSection(legacySec))
 					{
-						ReadQueueLatencyFromSection(vpvCfg, hostConfig, legacySec, out, legacySec != defSec);
-						ReadQueueLowLatencyFromSection(vpvCfg, legacySec, out);
+						ReadQueueLatencyFromSection(vpvCfg, hostConfig, legacySec, out, legacySec != defSec, legacyAllowed);
+						if (legacyAllowed)
+							ReadQueueLowLatencyFromSection(vpvCfg, legacySec, out);
 					}
 					else if (vpvCfg.HasSection("queue"))
 					{
@@ -303,7 +343,7 @@ namespace Vpv
 						out.lowLatencyPath = true;
 					}
 				}
-				else if (!defSec.empty())
+				else if (!defSec.empty() && defAllowed)
 				{
 					ReadQueueLowLatencyFromSection(vpvCfg, defSec, out);
 				}
@@ -381,7 +421,9 @@ namespace Vpv
 		}
 
 		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot,
-			const Vpv::ProfileRules::RuleVariables* ruleVars)
+			const Vpv::ProfileRules::RuleVariables* ruleVars,
+			const ConfigFile* retainedVpvConfig,
+			bool retainedIsLegacyFallback)
 		{
 			SnapshotAdvice out;
 			out.hasActivePictureLookaheadFrames = snapshot.queue.hasActivePictureLookaheadFrames;
@@ -391,8 +433,17 @@ namespace Vpv
 			ConfigFile vpvCfg;
 			bool usedLegacyFallback = false;
 			std::string sidecarErr;
-			const bool hasEffective = config &&
+			bool hasEffective = config &&
 				Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, &usedLegacyFallback, &sidecarErr);
+			if (config && !hasEffective && retainedVpvConfig != nullptr)
+			{
+				vpvCfg = *retainedVpvConfig;
+				hasEffective = true;
+				usedLegacyFallback = retainedIsLegacyFallback;
+				DebugLog::Log(
+					"vpv.cfg: ProfileQueueAdvice::ForSnapshot retained last-accepted sidecar config during rejected live reload (%s)",
+					sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
+			}
 			const Vpv::ProfileRules::RuleVariables activeVars =
 				ruleVars ? *ruleVars : Vpv::ProfileRules::ActiveRuleVariables();
 			const DisplayRuleExpression::ValueLookup combinedLookup = Vpv::ProfileRules::WrapLookup(
@@ -400,6 +451,8 @@ namespace Vpv
 					return snapshot.LookupVariable(name, value);
 				},
 				activeVars);
+			const DisplayRuleExpression::ValueLookup* const sidecarWhenLookup =
+				(hasEffective && !usedLegacyFallback) ? &combinedLookup : nullptr;
 			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
 			RendererProfileConfig::ResolvedQueue queueCopy = snapshot.queue;
 			if (config && !hasEffective)
@@ -439,10 +492,12 @@ namespace Vpv
 						out.effectiveQueueProfile = sidecarQueueProfile;
 					}
 					Vpv::ProfileRules::SelectSidecarRendererSections(vpvCfg, combinedLookup, sidecarMatched);
-					out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, out.effectiveQueueProfile);
+					out.queue = ResolveQueueExtrasFromLoaded(
+						vpvCfg, *config, out.effectiveQueueProfile, sidecarWhenLookup);
 					ResolveActivePictureLookaheadFromVpv(
 						vpvCfg, *config, out.effectiveQueueProfile,
-						out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames);
+						out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames,
+						sidecarWhenLookup);
 				}
 			}
 			else
@@ -454,7 +509,8 @@ namespace Vpv
 			const double sourceHz = ParseSourceCadenceHz(snapshot);
 			auto setting = [&](const char* key, const std::string& fallback) {
 				if (!hasEffective) return fallback;
-				return LookupEffectiveSetting(vpvCfg, snapshot.effectiveSelections, sidecarMatched, key, fallback);
+				return LookupEffectiveSetting(
+					vpvCfg, snapshot.effectiveSelections, sidecarMatched, key, fallback, sidecarWhenLookup);
 			};
 			const Advice advice = Compute(setting, sourceHz, out.originalPathway);
 			out.lookAheadQueueFrames = advice.lookAheadQueueFrames;

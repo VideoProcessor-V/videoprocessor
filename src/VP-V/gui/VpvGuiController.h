@@ -241,7 +241,8 @@ namespace VpvGui
 		const VideoStateComPtr& captureState,
 		const VideoFrame& frame,
 		uint64_t generation,
-		IVideoRenderer* renderer = nullptr);
+		IVideoRenderer* renderer = nullptr,
+		bool beforeIngress = false);
 	void RefreshHdrVetoGate(VpvGuiInternal::DialogState& state,
 		const std::function<VideoStateComPtr()>& buildSdrState);
 	LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& state,

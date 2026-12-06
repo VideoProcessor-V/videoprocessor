@@ -27,6 +27,7 @@
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/ShortcutObserverStatus.h>
 #include <VP-V/gui/HostFallbacks.h>
+#include <VP-V/gui/VpvLiveReloadStatus.h>
 
 #include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <algorithm>
@@ -81,13 +82,31 @@ namespace VpvGui
 		return snapshot;
 	}
 
+	inline Snapshot WithLiveReloadFallback(Snapshot snapshot)
+	{
+		const std::vector<FallbackStatus::Entry> held = HostFallbacks::Registry().Entries();
+		std::string heading = snapshot.vp.fallbacks.known ? Narrow(snapshot.vp.fallbacks.text) : std::string();
+		bool added = false;
+		for (const FallbackStatus::Entry& entry : held)
+		{
+			if (entry.id == Vpv::Gui::LiveReloadStatus::kId)
+			{
+				heading = FallbackStatus::AppendEntry(heading, entry);
+				added = true;
+			}
+		}
+		if (added)
+			snapshot.vp.fallbacks.Set(true, Wide(CString(heading.c_str())));
+		return snapshot;
+	}
+
 	inline Snapshot Poll(IVideoRenderer* renderer)
 	{
 		CString text;
 		const bool answered = renderer && VpvCalls::GetModuleStatus(renderer, VpStatusText::kRendererModule, text);
 		Snapshot snapshot = StatusExtension::Read(renderer != nullptr, answered, answered ? Wide(text) : std::wstring());
 		if (Vpv::RunningPathway::Original())
-			return snapshot;
+			return WithLiveReloadFallback(std::move(snapshot));
 		return WithHostRateAssumed(WithHostFallbacks(
 			std::move(snapshot),
 			ShortcutObserverStatus::CurrentNote()));

@@ -15,6 +15,7 @@
 #include <VP-V/modules/input/signal/HdrInference.h>
 #include <VP-V/modules/input/signal/HdrVetoCaptureGate.h>
 #include <BitDepth.h>
+#include <ConfigFile.h>
 #include <IRenderer.h>
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/core/FallbackStatus.h>
@@ -70,6 +71,8 @@ struct StagedDelta6Settings
 	bool rendererFailureKeepFullscreen = true;
 	bool magewellRecoverFaults = true;
 	bool captureDisplayFixes = true;
+	bool newlldvSdrVeto = true;
+	bool dvTunnelHandoff = true;
 };
 
 struct DialogState
@@ -192,6 +195,8 @@ struct DialogState
 	int lastSyncedQueueDelayBudgetMs = -1;
 	const IVideoRenderer* lastSyncedQueueDelayRenderer = nullptr;
 	bool vpvStoppedBillShortcutObserver = false;
+	bool startupHideUiLatched = false;
+	bool startupHideUi = false;
 	std::string lastShortcutObserverSignature;
 	const IVideoRenderer* lastSyncedRuleVarsRenderer = nullptr;
 	std::string lastSyncedRuleVarsSerialized;
@@ -212,6 +217,11 @@ struct DialogState
 		uint64_t fileSize = 0;
 	};
 	WatchedConfigStamp watchedConfig;
+	// CB-D-3: retain the last-accepted effective config so a rejected live vpv.cfg edit
+	// keeps prior settings & RunningPathway intact until the next valid reload.
+	bool hasLastAcceptedVpvConfig = false;
+	bool lastAcceptedUsingSidecar = false;
+	ConfigFile lastAcceptedVpvConfig;
 };
 
 // Thread-safe sidecar store keyed by opaque owner pointer (or HWND).

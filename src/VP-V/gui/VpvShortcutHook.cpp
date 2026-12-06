@@ -16,6 +16,7 @@
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <Resource.h>
 
+#include <atomic>
 #include <set>
 #include <string>
 #include <vector>
@@ -69,48 +70,50 @@ public:
 		s_accelerators = accelerators;
 		s_sameProcessOnly = sameProcessOnly;
 		s_findConfigEditor = findConfigEditor;
-		s_readyEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (!s_readyEvent)
+		const HANDLE ready = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!ready)
 		{
 			ClearState();
 			return false;
 		}
-		s_thread = ::CreateThread(nullptr, 0, ThreadProcedure, nullptr, 0,
+		s_thread = ::CreateThread(nullptr, 0, ThreadProcedure, ready, 0,
 			&s_threadId);
 		if (!s_thread)
 		{
-			::CloseHandle(s_readyEvent);
-			s_readyEvent = nullptr;
+			::CloseHandle(ready);
 			ClearState();
 			return false;
 		}
-		const DWORD ready = ::WaitForSingleObject(s_readyEvent, 2000);
-		::CloseHandle(s_readyEvent);
-		s_readyEvent = nullptr;
-		if (ready != WAIT_OBJECT_0 || !s_hook)
-		{
+		const bool running = ::WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0 &&
+			s_hook.load(std::memory_order_acquire) != nullptr;
+		if (!running)
 			Stop();
-			return false;
-		}
-		return true;
+		::CloseHandle(ready);
+		return running;
 	}
 
 	static void Stop()
 	{
 		if (s_thread)
 		{
-			if (s_threadId)
-				::PostThreadMessageW(s_threadId, WM_QUIT, 0, 0);
-			::WaitForSingleObject(s_thread, INFINITE);
+			while (::WaitForSingleObject(s_thread, 0) == WAIT_TIMEOUT)
+			{
+				if (s_threadId)
+					::PostThreadMessageW(s_threadId, WM_QUIT, 0, 0);
+				::WaitForSingleObject(s_thread, 50);
+			}
 			::CloseHandle(s_thread);
 		}
 		s_thread = nullptr;
 		s_threadId = 0;
-		s_hook = nullptr;
+		s_hook.store(nullptr, std::memory_order_release);
 		ClearState();
 	}
 
-	static bool IsRunning() { return s_thread != nullptr && s_hook != nullptr; }
+	static bool IsRunning()
+	{
+		return s_thread != nullptr && s_hook.load(std::memory_order_acquire) != nullptr;
+	}
 
 private:
 	static void ClearState()
@@ -122,8 +125,9 @@ private:
 		s_findConfigEditor = nullptr;
 	}
 
-	static DWORD WINAPI ThreadProcedure(void*)
+	static DWORD WINAPI ThreadProcedure(void* readyParam)
 	{
+		const HANDLE ready = static_cast<HANDLE>(readyParam);
 		MSG message = {};
 		::PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
 		// One of two WH_KEYBOARD_LL hooks, never both at once: this one serves global_hotkeys, an explicit
@@ -131,19 +135,20 @@ private:
 		// other (ShortcutObserverStatus.cpp) is wanted only while global_actions is absent AND global_hotkeys
 		// and foreground_only are off (ShortcutObserverStatus::Decide), and then this observer has nothing to
 		// observe (empty globalCommands, no global_hotkeys, not sameProcessOnly) and is not installed.
-		s_hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, HookProcedure,
+		const HHOOK hook = ::SetWindowsHookExW(WH_KEYBOARD_LL, HookProcedure,
 			::GetModuleHandleW(nullptr), 0);
-		if (s_readyEvent)
-			::SetEvent(s_readyEvent);
-		if (s_hook)
+		s_hook.store(hook, std::memory_order_release);
+		if (ready)
+			::SetEvent(ready);
+		if (hook)
 		{
 			while (::GetMessageW(&message, nullptr, 0, 0) > 0)
 			{
 				::TranslateMessage(&message);
 				::DispatchMessageW(&message);
 			}
-			::UnhookWindowsHookEx(s_hook);
-			s_hook = nullptr;
+			::UnhookWindowsHookEx(hook);
+			s_hook.store(nullptr, std::memory_order_release);
 		}
 		return 0;
 	}
@@ -151,20 +156,21 @@ private:
 	static LRESULT CALLBACK HookProcedure(int code, WPARAM message,
 		LPARAM parameter)
 	{
+		const HHOOK hook = s_hook.load(std::memory_order_acquire);
 		if (code != HC_ACTION || !s_target)
-			return ::CallNextHookEx(s_hook, code, message, parameter);
+			return ::CallNextHookEx(hook, code, message, parameter);
 		const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(parameter);
 		const WORD virtualKey = static_cast<WORD>(key->vkCode);
 		const bool keyUp = message == WM_KEYUP || message == WM_SYSKEYUP;
 		if (keyUp)
 		{
 			s_pressedKeys.erase(virtualKey);
-			return ::CallNextHookEx(s_hook, code, message, parameter);
+			return ::CallNextHookEx(hook, code, message, parameter);
 		}
 		if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN)
-			return ::CallNextHookEx(s_hook, code, message, parameter);
+			return ::CallNextHookEx(hook, code, message, parameter);
 		if (!s_pressedKeys.insert(virtualKey).second)
-			return ::CallNextHookEx(s_hook, code, message, parameter);
+			return ::CallNextHookEx(hook, code, message, parameter);
 
 		const HWND foreground = ::GetForegroundWindow();
 		DWORD foregroundProcessId = 0;
@@ -208,7 +214,7 @@ private:
 			}
 		}
 		if (!matchedAccelerator)
-			return ::CallNextHookEx(s_hook, code, message, parameter);
+			return ::CallNextHookEx(hook, code, message, parameter);
 
 		const HWND configurationEditor =
 			s_findConfigEditor ? s_findConfigEditor() : nullptr;
@@ -236,7 +242,7 @@ private:
 		const ConfigurationLiveApply::BackgroundShortcutAction action =
 			ConfigurationLiveApply::DecideBackgroundShortcut(context);
 		if (action == ConfigurationLiveApply::BackgroundShortcutAction::PassThrough)
-			return ::CallNextHookEx(s_hook, code, message, parameter);
+			return ::CallNextHookEx(hook, code, message, parameter);
 		const BOOL posted = ::PostMessageW(s_target, WM_COMMAND,
 			MAKEWPARAM(accelerator.cmd, 0), 0);
 		const bool consume = posted &&
@@ -247,13 +253,12 @@ private:
 			context.explicitlyGlobal ? 1 : 0, posted ? 1 : 0, consume ? 1 : 0);
 		if (consume)
 			return 1;
-		return ::CallNextHookEx(s_hook, code, message, parameter);
+		return ::CallNextHookEx(hook, code, message, parameter);
 	}
 
 	static HANDLE s_thread;
 	static DWORD s_threadId;
-	static HANDLE s_readyEvent;
-	static HHOOK s_hook;
+	static std::atomic<HHOOK> s_hook;
 	static HWND s_target;
 	static std::vector<ACCEL> s_accelerators;
 	static std::set<WORD> s_pressedKeys;
@@ -263,8 +268,7 @@ private:
 
 HANDLE GlobalShortcutObserver::s_thread = nullptr;
 DWORD GlobalShortcutObserver::s_threadId = 0;
-HANDLE GlobalShortcutObserver::s_readyEvent = nullptr;
-HHOOK GlobalShortcutObserver::s_hook = nullptr;
+std::atomic<HHOOK> GlobalShortcutObserver::s_hook{ nullptr };
 HWND GlobalShortcutObserver::s_target = nullptr;
 std::vector<ACCEL> GlobalShortcutObserver::s_accelerators;
 std::set<WORD> GlobalShortcutObserver::s_pressedKeys;

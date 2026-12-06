@@ -2751,11 +2751,16 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     args.markDirty = [self] { if (self) self->markDirty(); };
     args.refreshRawParameters = std::make_shared<std::function<void()>>([] {});
     args.makeHelpLabel = [](const QString& text) { return vpvHelpLabel(text); };
-    ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel(args);
-    auto showProfile = [profile, glsl, readMergedShaderValue]
+    const auto reloadSettings = ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel(args);
+    auto showProfile = [profile, glsl, readMergedShaderValue, reloadSettings]
     {
         const QString section = profile->currentItem() ? profile->currentItem()->data(Qt::UserRole).toString() : QString();
-        glsl->setText(!section.isEmpty() ? readMergedShaderValue(section, QStringLiteral("glsl_file")) : QString());
+        {
+            const QSignalBlocker block(glsl);
+            glsl->setText(!section.isEmpty() ? readMergedShaderValue(section, QStringLiteral("glsl_file")) : QString());
+        }
+        if (reloadSettings && *reloadSettings)
+            (*reloadSettings)();
     };
     QObject::connect(profile, &QListWidget::currentRowChanged, body, [showProfile](int) { showProfile(); });
     showProfile();
