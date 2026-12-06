@@ -1374,7 +1374,10 @@ namespace EntranceSegment
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
 				if (applyRebase(host.Gpu(), dispatch, frame, rebased, 1))
+				{
 					frame = rebased;
+					VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.pictureSequence, frame, 1, entranceGeneration);
+				}
 				else
 				{
 					// Silent-fallbacks: the extra renders native; same id as RebasePaused (released with the pause).

@@ -248,6 +248,11 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.seq = sourceSequence;
 	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
 	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
+	{
+		f.sourceWidth = renderImage.planes[0].texture->params.w;
+		f.sourceHeight = renderImage.planes[0].texture->params.h;
+	}
 	tdHost.OnFrame(f);
 }
 
