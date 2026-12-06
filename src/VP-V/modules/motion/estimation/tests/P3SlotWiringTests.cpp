@@ -964,6 +964,8 @@ namespace P3SlotWiringTest
 			Assert::AreEqual<size_t>(1u, matcher.pairs.size(), L"precondition: slot estimated one pair");
 			Assert::AreEqual(pairA, matcher.pairs[0].from);
 			Assert::AreEqual(pairB, matcher.pairs[0].to);
+			const uint64_t madeEpoch = matcher.pairs[0].epoch;
+			Assert::IsTrue(madeEpoch > 0u, L"precondition: slot pair carries a non-zero motion validity epoch");
 			Assert::AreEqual(1, ring.Held(), L"precondition: one entry held in shared ring");
 
 			const auto countsBeforePeek = engine.P3AheadCounts();
@@ -997,7 +999,7 @@ namespace P3SlotWiringTest
 
 			// Subsequent ConsumeLaneAheadAtRender still succeeds and pops the entry once.
 			int slot = -1;
-			Assert::IsTrue(engine.ConsumeLaneAheadAtRender(pairA, pairB, kWindowEpoch, &slot),
+			Assert::IsTrue(engine.ConsumeLaneAheadAtRender(pairA, pairB, madeEpoch, &slot),
 				L"ConsumeLaneAheadAtRender must still succeed after non-destructive peeks");
 			Assert::IsTrue(slot >= 0, L"ConsumeLaneAheadAtRender must return valid slot index");
 			Assert::AreEqual(0, ring.Held(), L"ConsumeLaneAheadAtRender pops the entry");
@@ -1011,7 +1013,7 @@ namespace P3SlotWiringTest
 				L"negative control: HasLaneAheadAtRender returns false after entry is consumed");
 			Assert::AreEqual(U(countsBeforePeek.renderMade), U(engine.P3AheadCounts().renderMade),
 				L"post-consume peek leaves renderMade unchanged");
-			Assert::IsFalse(engine.ConsumeLaneAheadAtRender(pairA, pairB, kWindowEpoch, &slot),
+			Assert::IsFalse(engine.ConsumeLaneAheadAtRender(pairA, pairB, madeEpoch, &slot),
 				L"negative control: second ConsumeLaneAheadAtRender misses after entry was popped");
 			Assert::AreEqual(U(countsBeforePeek.renderMade) + 1u, U(engine.P3AheadCounts().renderMade),
 				L"negative control: destructive ConsumeLaneAheadAtRender miss increments renderMade");
@@ -1021,7 +1023,7 @@ namespace P3SlotWiringTest
 			EntryKey renderSideKey;
 			renderSideKey.from = kRenderFrame + 20u;
 			renderSideKey.to = kRenderFrame + 21u;
-			renderSideKey.epoch = kWindowEpoch;
+			renderSideKey.epoch = madeEpoch;
 			Assert::IsTrue(ring.Push(renderSideKey) == VpMotion::LaneAhead::PushResult::Held,
 				L"precondition: render-side entry pushed into shared ring");
 			Assert::IsTrue(ring.Holds(renderSideKey.from, renderSideKey.to));
@@ -1029,7 +1031,7 @@ namespace P3SlotWiringTest
 				L"negative control: pair in ring that was NOT MadeHere must return false");
 			Assert::AreEqual(1, ring.Held(),
 				L"negative control: non-MadeHere entry must remain untouched in ring");
-			Assert::IsFalse(engine.ConsumeLaneAheadAtRender(renderSideKey.from, renderSideKey.to, kWindowEpoch, &slot),
+			Assert::IsFalse(engine.ConsumeLaneAheadAtRender(renderSideKey.from, renderSideKey.to, madeEpoch, &slot),
 				L"negative control: ConsumeLaneAheadAtRender also leaves non-MadeHere entry untouched");
 			Assert::AreEqual(1, ring.Held(),
 				L"negative control: ring still holds non-MadeHere entry for render-side ahead");

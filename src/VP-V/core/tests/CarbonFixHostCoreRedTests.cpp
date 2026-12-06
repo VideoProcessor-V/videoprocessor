@@ -289,11 +289,18 @@ namespace VideoProcessorTest
 		inline bool CfWaitFor(Pred done, std::chrono::milliseconds bound)
 		{
 			const auto deadline = std::chrono::steady_clock::now() + bound;
-			while (!done() && std::chrono::steady_clock::now() < deadline)
+			for (;;)
 			{
+				if (done())
+				{
+					return true;
+				}
+				if (std::chrono::steady_clock::now() >= deadline)
+				{
+					return false;
+				}
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
-			return done();
 		}
 
 		inline bool CfSubmitBounded(NlsPipelinePreparation& worker, const std::string& key, std::function<bool()> fn)
@@ -1395,6 +1402,7 @@ namespace VideoProcessorTest
 			const VpSkeleton::ProductId kProduct = VpSkeleton::kP11RegionBlockStats;
 			const std::string unit = VpSkeleton::SkeletonMemo::OwnerUnitOf(kProduct);
 			Assert::IsFalse(unit.empty(), L"precondition: kP11RegionBlockStats has a catalog owner unit");
+			const std::string acquireUnit = "acquire:product " + std::to_string(kProduct);
 
 			auto makeFill = []() {
 				VpSkeleton::OwnerFill fill;
@@ -1449,7 +1457,7 @@ namespace VideoProcessorTest
 			uint64_t totalDupFrames = 0;
 			for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows())
 			{
-				if (row.unit != unit)
+				if (row.unit != acquireUnit)
 				{
 					continue;
 				}
@@ -1486,7 +1494,7 @@ namespace VideoProcessorTest
 			uint64_t dupFramesAfter = 0;
 			for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows())
 			{
-				if (row.unit == unit)
+				if (row.unit == acquireUnit)
 				{
 					dupFramesAfter += row.dupFrames;
 				}

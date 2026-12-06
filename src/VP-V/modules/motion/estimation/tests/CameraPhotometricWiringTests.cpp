@@ -92,7 +92,7 @@ namespace VideoProcessorTest
 
 		std::vector<uint8_t> Pod(const CameraMotion& r)
 		{
-			std::vector<uint8_t> b(CameraLink::kRecordPodMaxBytes, 0);
+			std::vector<uint8_t> b(CameraLink::RecordPodBytesOf(r), 0);
 			const size_t n = CameraLink::EncodeRecordPod(r, b.data(), b.size());
 			b.resize(n);
 			return b;

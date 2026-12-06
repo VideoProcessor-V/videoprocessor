@@ -125,12 +125,12 @@ namespace VideoProcessorTest
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip",
 				FileExists(kFfmpeg),
-				"ffmpeg not found at D:\\tools\\ffmpeg\\bin\\ffmpeg.exe"))
+				"ffmpeg executable not found at configured footage tool path"))
 				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip",
 				FileExists(kClip),
-				"full-range clip missing at D:\\testclips\\scratch\\srm-fullrange"))
+				"full-range test clip missing at configured footage clip path"))
 				return;
 			std::ostringstream cmd;
 			cmd << "\"\"" << kFfmpeg << "\" -v error -i \"" << kClip << "\" -an -vf extractplanes=y -pix_fmt gray10le -f rawvideo -\"";

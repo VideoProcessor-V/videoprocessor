@@ -161,9 +161,14 @@ namespace VideoProcessorTest
 		inline bool WaitFor(Pred done, std::chrono::milliseconds bound)
 		{
 			const auto deadline = std::chrono::steady_clock::now() + bound;
-			while (!done() && std::chrono::steady_clock::now() < deadline)
+			for (;;)
+			{
+				if (done())
+					return true;
+				if (std::chrono::steady_clock::now() >= deadline)
+					return false;
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			return done();
+			}
 		}
 
 		inline bool SubmitBounded(NlsPipelinePreparation& worker, const std::string& key, std::function<bool()> fn)

@@ -27,6 +27,7 @@
 // VpRebase::OwnerFills::MakeP38OwnerFill / ClearRebasedPlanes (published by Segment::Rebase for the BindHost host).
 #include "pch.h"
 #include <VP-V/tests/support/CropVariantE3bRig.h>
+#include <VP-V/tests/support/LightLevelKernelRig.h>
 #include <VP-V/tests/support/DispatchPassCensus.h>
 #include <VP-V/tests/support/DebandRgbRebasedRig.h>
 #include <VP-V/core/PipelineSlots.h>
@@ -694,12 +695,14 @@ namespace VideoProcessorTest
 		{
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
 			Side& full = w.AddSide();
 			full.ServeP10();
 			full.ServeHalfLuma();
 			full.ServeBandMemo();
 			full.ServeEdgeMap();
 			full.Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
+			full.Register(VpSkeleton::kP12LightLevel, R::kP12CropUnit, R::MakeP12CropOwnerFill());
 
 			Side& bare = w.AddSide();
 
@@ -734,6 +737,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(deb.GrainProductsMissingReason().empty(), L"main clean: no grain products missing");
 			Assert::IsTrue(deb.LastGrainGuardFallback().empty(), L"main clean: no grain guard fallback");
 			Assert::IsTrue(deb.LastBandMemoFallback().empty(), L"main clean: no band memo fallback");
+			Assert::IsTrue(deb.LastJndFallback().empty(), L"main clean: no JND fallback");
 			Assert::IsTrue(deb.LastEdgeMapFallback().empty(), L"main clean: no edge map fallback");
 
 			// 2. kSlotCrossfade with fieldScale = 2.0 on native stage-0 texture (no published rebased plane)
@@ -774,6 +778,8 @@ namespace VideoProcessorTest
 				L"negative control: bare memo on main slot 0 populates GrainProductsMissingReason");
 			Assert::IsFalse(deb.LastGrainGuardFallback().empty(),
 				L"negative control: bare memo on main slot 0 populates LastGrainGuardFallback");
+			Assert::IsFalse(deb.LastJndFallback().empty(),
+				L"negative control: bare memo on main slot 0 populates LastJndFallback");
 		}
 	};
 }
