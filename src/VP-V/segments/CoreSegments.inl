@@ -96,7 +96,6 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 				outputMerger->Release();
 		}
 		ReleaseDejudder();
-		CaptureReleaseGpu();
 		tdHost.Release();
 		{
 			std::lock_guard<std::mutex> guard(shaderStatusMutex);
@@ -158,6 +157,10 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	const RendererExtension::AppliedVpvSections appliedSections{ &settings.vpvSkeletonValues, &settings.vpvCameraValues };
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, this, nullptr, nullptr, settings.resyncEvent.c_str(), nullptr,
 		settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames), &appliedSections); // VPV-HOOK
+	// LOW-3 teardown order: close EarlyUpload / capture GPU state strictly AFTER NotifyLifecycle(SettingsApplied, original=1)
+	// so SkeletonModule and MotionAheadProducer workers have already stepped down on live VP-V -> Original.
+	if (settings.pipelineOriginalPathway)
+		CaptureReleaseGpu();
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);
 	entrance.Invalidate();

@@ -415,15 +415,6 @@ namespace Vpv
 			}
 			else if (config && hasEffective)
 			{
-				std::string sidecarQueueProfile;
-				std::string sidecarQueueSection;
-				if (Vpv::ProfileRules::SelectSidecarQueueProfile(
-					vpvCfg, combinedLookup, sidecarQueueProfile, sidecarQueueSection))
-				{
-					out.effectiveQueueProfile = sidecarQueueProfile;
-				}
-				Vpv::ProfileRules::SelectSidecarRendererSections(vpvCfg, combinedLookup, sidecarMatched);
-				out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, out.effectiveQueueProfile);
 				out.originalPathway = Vpv::RunningPathway::Store(OriginalPathwayForConfig(
 					[&vpvCfg](const char* section, const char* key, std::string& outVal) { return vpvCfg.TryGetString(section, key, outVal); }));
 				if (out.originalPathway)
@@ -434,11 +425,21 @@ namespace Vpv
 				}
 				else if (usedLegacyFallback)
 				{
+					out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, out.effectiveQueueProfile);
 					out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
 					out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
 				}
 				else
 				{
+					std::string sidecarQueueProfile;
+					std::string sidecarQueueSection;
+					if (Vpv::ProfileRules::SelectSidecarQueueProfile(
+						vpvCfg, combinedLookup, sidecarQueueProfile, sidecarQueueSection))
+					{
+						out.effectiveQueueProfile = sidecarQueueProfile;
+					}
+					Vpv::ProfileRules::SelectSidecarRendererSections(vpvCfg, combinedLookup, sidecarMatched);
+					out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, out.effectiveQueueProfile);
 					ResolveActivePictureLookaheadFromVpv(
 						vpvCfg, *config, out.effectiveQueueProfile,
 						out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames);

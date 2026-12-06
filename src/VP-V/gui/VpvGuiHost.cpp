@@ -720,6 +720,12 @@ struct VpvGuiHost::Detail
 		const char* reason)
 	{
 		const auto liveRenderer = LoadLiveRenderer(dlg);
+		if (state.dvTunnelOriginalPathway.load(std::memory_order_acquire))
+		{
+			dlg.RefreshUnifiedProfilesForRuleContext(reason);
+			SyncQueueDelayBudget(dlg, state, liveRenderer.get());
+			return;
+		}
 		SyncRuleVariablesToRenderer(state, liveRenderer.get());
 		dlg.RefreshUnifiedProfilesForRuleContext(reason);
 		SyncQueueDelayBudget(dlg, state, liveRenderer.get());

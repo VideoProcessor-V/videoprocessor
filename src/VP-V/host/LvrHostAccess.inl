@@ -1639,7 +1639,7 @@ void VpvHostAccess::OnSettingsLoaded(
 		if (sidecarOk)
 		{
 			const std::string normSection = ConfigFile::NormalizeName(rule.section);
-			if (!usedLegacyFallback)
+			if (!usedLegacyFallback && !ext.pipelineOriginalPathway)
 			{
 				std::string sidecarWhen;
 				if (vpvConfig.TryGetString(rule.section, "when", sidecarWhen))
@@ -1658,7 +1658,7 @@ void VpvHostAccess::OnSettingsLoaded(
 			appliedSidecarSections.insert(normSection);
 		}
 	}
-	if (sidecarOk && !usedLegacyFallback)
+	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
 	{
 		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
 		std::string sidecarRuleErr;
@@ -4465,17 +4465,17 @@ void VpvHostAccess::BeginThreadRuleContext(
 {
 	try
 	{
-		DisplayRuleExpression::ValueLookup lookup = snapshot.variables.ExpressionLookup();
+		auto ownedVars = std::make_shared<StateVariables::Snapshot>(snapshot.variables);
+		DisplayRuleExpression::ValueLookup lookup =
+			[ownedVars](const std::string& name, std::string& value) {
+				return ownedVars->Lookup(name, value);
+			};
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		{
 			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
-			if (lookup)
-				rs->m_lastRuleLookup = lookup;
-			else
-				lookup = rs->m_lastRuleLookup;
+			rs->m_lastRuleLookup = lookup;
 		}
-		if (lookup)
-			VpvHostStore::SetLatestRuleLookup(lookup);
+		VpvHostStore::SetLatestRuleLookup(lookup);
 		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
 	}
 	catch (...)
@@ -4559,7 +4559,7 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 	s.unattachedOriginalLock.store(locked, std::memory_order_release);
 	if (locked)
 	{
-		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
+		s.pipelineSlots.ApplyOriginalPathway();
 	}
 	else if (r.m_buildConfiguration)
 	{
@@ -4988,14 +4988,17 @@ void VpvHostAccess::OnApplyApplicationState(
 	else if (effectiveSourceConfig)
 	{
 		RendererSettingsHooks::ReadBase(*effectiveSourceConfig, candidateVpv);
-		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
-		if (Vpv::ProfileRules::SelectSidecarRendererSections(
-				*effectiveSourceConfig, effectiveRuleLookup, sidecarMatched))
+		if (!candidateVpv.pipelineOriginalPathway)
 		{
-			for (const auto& m : sidecarMatched)
+			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+			if (Vpv::ProfileRules::SelectSidecarRendererSections(
+					*effectiveSourceConfig, effectiveRuleLookup, sidecarMatched))
 			{
-				RendererSettingsHooks::ReadProfile(
-					*effectiveSourceConfig, m.section, m.name, m.contentGated, candidateVpv);
+				for (const auto& m : sidecarMatched)
+				{
+					RendererSettingsHooks::ReadProfile(
+						*effectiveSourceConfig, m.section, m.name, m.contentGated, candidateVpv);
+				}
 			}
 		}
 		RendererExtension::SettingsLoadContext c;

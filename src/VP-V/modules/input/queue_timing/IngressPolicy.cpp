@@ -8,6 +8,7 @@
 
 #include <VP-V/core/RunningPathway.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <ConfigFile.h>
 #include <DebugLog.h>
@@ -333,7 +334,8 @@ namespace Vpv
 		{
 			if (kind != RE::StatusKind::Fallbacks)
 				return;
-			if (ctx.host != nullptr && OriginalPathwayOf(ctx.host))
+			if (ctx.host != nullptr &&
+				(Hub::ExtensionHub::Instance().OriginalPathway(ctx.host) || OriginalPathwayOf(ctx.host)))
 				return;
 			// One id per line (FallbackStatus::Ids splits a heading on top-level "; ").
 			if (UnboundRenderers() > 0)

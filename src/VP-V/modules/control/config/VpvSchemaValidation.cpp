@@ -18,9 +18,12 @@
 #include <VP-V/gui/VpExtendedShortcuts.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <locale>
@@ -759,7 +762,8 @@ namespace Vpv
 					const bool hasBillShaderKeys = values &&
 						(values->find("shader_type") != values->end() ||
 						 values->find("glsl_file") != values->end() ||
-						 values->find("hlsl_file") != values->end());
+						 values->find("hlsl_file") != values->end() ||
+						 values->find("type") != values->end());
 					if (hasBillShaderKeys)
 					{
 						fullShaderSections.push_back(sec);
@@ -861,34 +865,69 @@ namespace Vpv
 			}
 			else if (!fullShaderSections.empty())
 			{
-				for (const std::string& sec : fullShaderSections)
+				// Validate full shader sections through ShaderConfigValidation::Validate (never skip full
+				// schema rules just because sibling param_*-only override sections also exist in vpv.cfg).
+				std::string tempDir;
+#ifdef _WIN32
+				char* envBuf = nullptr;
+				size_t envLen = 0;
+				if (_dupenv_s(&envBuf, &envLen, "TEMP") == 0 && envBuf)
 				{
-					std::string rawType;
-					if (!config.TryGetString(sec, "shader_type", rawType))
+					tempDir.assign(envBuf);
+					std::free(envBuf);
+				}
+				else if (_dupenv_s(&envBuf, &envLen, "TMP") == 0 && envBuf)
+				{
+					tempDir.assign(envBuf);
+					std::free(envBuf);
+				}
+#else
+				if (const char* t = std::getenv("TMPDIR"))
+					tempDir.assign(t);
+#endif
+				if (!tempDir.empty() && tempDir.back() != '\\' && tempDir.back() != '/')
+					tempDir.push_back('\\');
+				static std::atomic<uint64_t> sShaderValTempSeq{ 0 };
+				const uint64_t seq = sShaderValTempSeq.fetch_add(1, std::memory_order_relaxed);
+				const std::string tempPath = tempDir + "vpv_shader_val_" +
+					std::to_string(static_cast<unsigned long long>(seq)) + "_" +
+					std::to_string(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&config))) + ".cfg";
+				struct TempFileCleanup
+				{
+					std::string path;
+					~TempFileCleanup() noexcept
 					{
-						error = "[" + sec + "] requires shader_type";
+						if (!path.empty())
+							std::remove(path.c_str());
+					}
+				} cleanup{ tempPath };
+				{
+					std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+					if (!out.is_open())
+					{
+						error = "vpv.cfg: unable to stage shader sections for validation";
 						return false;
 					}
-					const auto* values = config.GetSectionValues(sec);
-					if (!values)
-						continue;
-					for (const auto& kv : *values)
+					for (const std::string& sec : fullShaderSections)
 					{
-						if (kv.first.compare(0, 6, "param_") != 0)
-							continue;
-						const std::string paramName = kv.first.substr(6);
-						if (!IsShaderParamIdentValid(paramName))
+						out << "[" << sec << "]\n";
+						if (const auto* values = config.GetSectionValues(sec))
 						{
-							error = "[" + sec + "] invalid shader parameter name '" + paramName + "'";
-							return false;
+							for (const auto& kv : *values)
+								out << kv.first << ": " << kv.second << "\n";
 						}
-						if (!IsShaderParamValueValid(paramName, kv.second))
-						{
-							error = "[" + sec + "] parameter '" + paramName + "' must be a finite number, got '" + kv.second + "'";
-							return false;
-						}
+						out << "\n";
 					}
 				}
+				ConfigFile fullOnlyConfig;
+				const std::string logicalPath = config.GetLoadedPath().empty() ? tempPath : config.GetLoadedPath();
+				if (!fullOnlyConfig.LoadStagedCandidate(tempPath, logicalPath, ConfigFile::ReadPolicy::Fresh))
+				{
+					error = "vpv.cfg: failed to parse staged shader sections for validation";
+					return false;
+				}
+				if (!ShaderConfigValidation::Validate(fullOnlyConfig, error))
+					return false;
 			}
 			if (!RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
 				return false;

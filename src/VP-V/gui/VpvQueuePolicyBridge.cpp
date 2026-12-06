@@ -116,14 +116,14 @@ void ApplyUnifiedQueueTargetAndLookahead(
 			request.lowLatencyPath ? 1 : 0);
 		s.activePictureLookaheadLoggedConfigured = lookaheadConfigured;
 	}
-	if (s.activePictureLookaheadAutomatic == lookaheadConfigured)
+	if (request.capacityChanged || s.activePictureLookaheadAutomatic == lookaheadConfigured)
 	{
 		s.activePictureLookaheadAutomatic = !lookaheadConfigured;
 		VpvCalls::SetActivePictureLookaheadAutomatic(
 			renderer, s.activePictureLookaheadAutomatic);
 		policyChanged = true;
 	}
-	if (app.GetActivePictureLookaheadFrames() != desiredLookahead)
+	if (request.capacityChanged || app.GetActivePictureLookaheadFrames() != desiredLookahead)
 	{
 		app.SetActivePictureLookaheadFrames(desiredLookahead);
 		if (renderer)
