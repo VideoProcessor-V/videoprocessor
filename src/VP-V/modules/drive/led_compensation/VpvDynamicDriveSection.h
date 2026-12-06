@@ -8,7 +8,7 @@
 // both present, or neither, [led_drive.*] wins (VP's precedence). Any other section is
 // returned unchanged.
 
-#include <ConfigEditorCore.h>
+#include <VideoProcessor-ConfigCore/ConfigEditorCore.h>
 #include <ConfigFile.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 
