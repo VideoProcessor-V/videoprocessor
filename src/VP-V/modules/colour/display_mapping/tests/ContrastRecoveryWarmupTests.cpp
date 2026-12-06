@@ -619,6 +619,7 @@ namespace VideoProcessorTest
 			using namespace ContrastRecoveryWarmupTestDetail;
 			ReaperDrainGuard reaperDrain;
 			SyntheticFrameRig rig;
+			rig.params.dynamic_constants = true;
 			OwnedCache shared;
 			ShaderCompileCounter counter;
 			VpContrastRecoveryWarmup::Controller controller;
@@ -1194,6 +1195,7 @@ namespace VideoProcessorTest
 			using namespace ContrastRecoveryWarmupTestDetail;
 			ReaperDrainGuard reaperDrain;
 			SyntheticFrameRig rig;
+			rig.params.dynamic_constants = true;
 			OwnedCache shared;
 			const std::string kFirst = "cr-orig-first";
 			const std::string kQueued = "cr-orig-queued";
