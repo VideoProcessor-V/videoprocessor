@@ -420,16 +420,16 @@ namespace VpRebase
 			for (auto& kv : st.rebased)
 			{
 				RebasedEntry& entry = kv.second;
-				for (auto it = entry.sets.begin(); it != entry.sets.end();)
+				for (StampedSet& s : entry.sets)
 				{
 					bool matched = false;
 					for (int p = 0; p < 4 && !matched; ++p)
 					{
-						if (it->tex[p] == nullptr)
+						if (s.tex[p] == nullptr)
 							continue;
 						for (size_t j = 0; j < count; ++j)
 						{
-							if (textures[j] != nullptr && it->tex[p] == textures[j])
+							if (textures[j] != nullptr && s.tex[p] == textures[j])
 							{
 								matched = true;
 								break;
@@ -438,13 +438,18 @@ namespace VpRebase
 					}
 					if (matched)
 					{
-						if (it->slot >= 0 && it->slot < kRebaseSlots)
-							++entry.slotRun[it->slot];
-						it = entry.sets.erase(it);
-					}
-					else
-					{
-						++it;
+						// Tombstone in place rather than erasing: bump slotRun and clear stored texture handles
+						// so StampedSetCurrentLocked rejects before any pl_tex dereference (UAF-safe and ABA-safe),
+						// while MakeP38OwnerFill preserves the exact "slot was re-used by a later entrance run"
+						// diagnostic. Bounded by kMaxRebasedOffers (4) and cleared each frame at Begin.
+						if (s.slot >= 0 && s.slot < kRebaseSlots)
+							++entry.slotRun[s.slot];
+						for (int p = 0; p < 4; ++p)
+						{
+							s.tex[p] = nullptr;
+							s.w[p] = 0;
+							s.h[p] = 0;
+						}
 					}
 				}
 			}

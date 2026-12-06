@@ -2691,7 +2691,7 @@ namespace VpMotion
 
 	void VectorEngine::SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want)
 	{
-		if (s.testBound || host_ == nullptr)
+		if (host_ == nullptr)
 			return;
 		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
 		if (demand == nullptr)

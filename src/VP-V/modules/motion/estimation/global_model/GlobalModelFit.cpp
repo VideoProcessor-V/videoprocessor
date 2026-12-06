@@ -1869,6 +1869,12 @@ namespace CameraModel
 							std::vector<int8_t>& lab = F.m_scratchSplitLab;
 							lab.assign(f.s.size(), -1);
 							// Two coupled layers x Config::irlsIterations refit passes (plus one final partition pass).
+							// On a quantized lattice of step q (in.quantumPx > 0), the worst-case 2D distance from a
+							// continuous displacement to any corner of its enclosing q x q quantization cell is sqrt(2) * q.
+							// Using at least kSqrt2 * in.quantumPx for Voronoi EM membership prevents hard-cutoff clipping
+							// of valid lattice bins while Voronoi rb2 < ra2 separates the two layers at their midpoint and
+							// final BuildCand / absThresholdPx stays at f.absThr.
+							const double emAbsThr = in.quantumPx > 0 ? std::max(f.absThr, kSqrt2 * in.quantumPx) : f.absThr;
 							const int emPasses = 2 * std::max(1, irls);
 							bool converged = false;
 							for (int pass = 0; pass <= emPasses && ok; ++pass)
@@ -1881,7 +1887,7 @@ namespace CameraModel
 									double ra2, pa2, rb2, pb2;
 									ResidualSq(la, affA, f.s[i], &ra2, &pa2);
 									ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
-									const bool inA = ra2 <= Threshold2(f, pa2), inB = rb2 <= Threshold2(f, pb2);
+									const bool inA = ra2 <= Threshold2At(emAbsThr, f.rel, pa2), inB = rb2 <= Threshold2At(emAbsThr, f.rel, pb2);
 									lab[i] = -1;
 									if (inB && (!inA || rb2 < ra2))
 									{
@@ -2057,6 +2063,41 @@ namespace CameraModel
 										&& !IsDegenerate(fittedCam, f.pic))
 									{
 										fittedCam.type = camTy;
+										// Step down Similarity -> Translation on `own` under the exact ChooseModel complexity-penalty
+										// criterion so a pure pan does not retain a spurious 4-DOF scale/rotation corner tilt.
+										if (camTy == ModelType::Similarity
+											&& static_cast<int>(own.size()) >= MinimalCount(ModelType::Translation))
+										{
+											Params transCam;
+											if (FitWeighted(ModelType::Translation, own.data(), static_cast<int>(own.size()), f.halfDiag, transCam)
+												&& !IsDegenerate(transCam, f.pic))
+											{
+												transCam.type = ModelType::Translation;
+												double tiny = 0.0;
+												for (const Sample& s : own)
+													tiny += s.w * (0.5 * f.prec) * (0.5 * f.prec);
+												auto ownCost = [&](const Params& p)
+												{
+													double cost = 0.0;
+													const bool aff = AffineRow(p);
+													for (const Sample& s : own)
+													{
+														double r2, pm2;
+														ResidualSq(p, aff, s, &r2, &pm2);
+														const double t2 = 9.0 * Threshold2(f, pm2);
+														cost += s.w * ((r2 < t2) ? r2 : t2);
+													}
+													return cost;
+												};
+												const double simCost = ownCost(fittedCam);
+												const double transCost = ownCost(transCam);
+												const double extra = ParamCount(ModelType::Similarity) - ParamCount(ModelType::Translation);
+												const double denom = std::max(simCost, tiny);
+												if (transCost <= simCost
+													|| (denom > 0.0 && (transCost - simCost) / denom <= c.complexityPenaltyPerParam * extra))
+													fittedCam = transCam;
+											}
+										}
 										cam = fittedCam;
 										demote = false;
 										splitCamera = cam;

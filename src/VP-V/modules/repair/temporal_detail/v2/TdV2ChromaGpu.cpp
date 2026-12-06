@@ -4668,12 +4668,7 @@ ivec2 cell = ivec2(gl_WorkGroupID.xy);
 int tid = int(gl_LocalInvocationID.y) * 8 + int(gl_LocalInvocationID.x);
 ivec2 gp = ivec2(int(round(u_anchor_k)) * TD_CW + cell.x, cell.y);
 vec4 mg = imageLoad(motion_gate, gp);
-if (!(mg.x > 0.0) && !(mg.y > 0.0))
-{
-    if (tid == 0)
-        imageStore(veto_flag, cell, vec4(0.0));
-    return;
-}
+bool gateOpen = (mg.x > 0.0) || (mg.y > 0.0);
 ivec4 cAct = ivec4(int(round(u_cax0)), int(round(u_cay0)), int(round(u_cax1)), int(round(u_cay1)));
 // Same pixel range as the CPU veto in TdV2Chroma.cpp (not the exact-siting set C2A uses).
 int x0 = max(cAct.x, (cell.x * TD_CELL_PX) / TD_CSUB_X);
@@ -4681,7 +4676,7 @@ int x1 = min(cAct.z, ((cell.x + 1) * TD_CELL_PX + TD_CSUB_X - 1) / TD_CSUB_X);
 int y0 = max(cAct.y, (cell.y * TD_CELL_PX) / TD_CSUB_Y);
 int y1 = min(cAct.w, ((cell.y + 1) * TD_CELL_PX + TD_CSUB_Y - 1) / TD_CSUB_Y);
 int rowW = max(1, x1 - x0);
-int nPx = max(0, x1 - x0) * max(0, y1 - y0);
+int nPx = gateOpen ? (max(0, x1 - x0) * max(0, y1 - y0)) : 0;
 float cM, aM, cL, aL;
 
 vec4 acc = vec4(0.0);
@@ -4719,6 +4714,11 @@ td_av_n[tid] = 0.0;
 td_av_reduce(tid);
 if (tid != 0)
     return;
+if (!gateOpen)
+{
+    imageStore(veto_flag, cell, vec4(0.0));
+    return;
+}
 bool ok = (n > 0.5);
 if (ok)
 {
