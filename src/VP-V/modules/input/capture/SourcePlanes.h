@@ -388,7 +388,12 @@ namespace Vpv
 		private:
 			struct HostOffers
 			{
-				explicit HostOffers(const void* hst) : host(hst) { offers.reserve(kMaxOffers); slotSets.reserve(kMaxOffers); stages.reserve(kMaxStageOffers); }
+				explicit HostOffers(const void* hst) : host(hst)
+				{
+					offers.reserve(kMaxOffers);
+					slotSets.reserve(kMaxOffers);
+					stages.reserve(kMaxStageOffers);
+				}
 				const void* host;
 				std::mutex m;
 				std::vector<std::shared_ptr<const SourcePlaneSet>> offers;

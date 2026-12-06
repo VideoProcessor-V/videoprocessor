@@ -177,11 +177,20 @@ namespace Vpv
 				std::string how = "BT.709 weights";
 				switch (f.color.primaries)
 				{
-				case PL_COLOR_PRIM_BT_2020: sys = PL_COLOR_SYSTEM_BT_2020_NC; how = "BT.2020 weights"; break;
+				case PL_COLOR_PRIM_BT_2020:
+					sys = PL_COLOR_SYSTEM_BT_2020_NC;
+					how = "BT.2020 weights";
+					break;
 				case PL_COLOR_PRIM_BT_601_525:
-				case PL_COLOR_PRIM_BT_601_625: sys = PL_COLOR_SYSTEM_BT_601; how = "BT.601 weights"; break;
-				case PL_COLOR_PRIM_UNKNOWN: how = "BT.709 weights (the frame's primaries are untagged)"; break;
-				default: break;
+				case PL_COLOR_PRIM_BT_601_625:
+					sys = PL_COLOR_SYSTEM_BT_601;
+					how = "BT.601 weights";
+					break;
+				case PL_COLOR_PRIM_UNKNOWN:
+					how = "BT.709 weights (the frame's primaries are untagged)";
+					break;
+				default:
+					break;
 				}
 				LumaCoeff::ForSystem(sys, f.color.primaries, out);
 				return how + " from the frame's primaries";

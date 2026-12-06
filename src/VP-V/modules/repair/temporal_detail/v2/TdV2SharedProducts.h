@@ -116,9 +116,21 @@ namespace TdV2
 		SharedCodingGridSource(const Entry* cur, const Entry* prev1, const Entry* prev2, const ICodingGridSource* fallback = nullptr)
 			: fallback_(fallback)
 		{
-			if (cur != nullptr) { cur_ = *cur; haveCur_ = !cur->missing; }
-			if (prev1 != nullptr) { prev1_ = *prev1; havePrev1_ = !prev1->missing; }
-			if (prev2 != nullptr) { prev2_ = *prev2; havePrev2_ = !prev2->missing; }
+			if (cur != nullptr)
+			{
+				cur_ = *cur;
+				haveCur_ = !cur->missing;
+			}
+			if (prev1 != nullptr)
+			{
+				prev1_ = *prev1;
+				havePrev1_ = !prev1->missing;
+			}
+			if (prev2 != nullptr)
+			{
+				prev2_ = *prev2;
+				havePrev2_ = !prev2->missing;
+			}
 		}
 
 		bool Present() const { return haveCur_; }

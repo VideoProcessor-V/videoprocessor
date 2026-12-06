@@ -151,7 +151,9 @@ namespace VpLaneProducts
 		// The one pass of P12 (Step and RunCrop): the vars / descriptors and the dispatch, the law's single text.
 		struct PassIn
 		{
-			pl_dispatch dispatch; pl_timer timer; int gw, gh;
+			pl_dispatch dispatch;
+			pl_timer timer;
+			int gw, gh;
 			pl_tex s0, s3, s4, prev, out;
 			float frameJ, frameVOut, frameConf, alpha, sigma;
 			int radius, reset, mode;
@@ -184,7 +186,12 @@ namespace VpLaneProducts
 		bool m_lastUsedPrev = false;
 		bool m_resetUnexpected = false;
 		// LN-3: keyed by (epoch, seq): a resync that keeps seq continuous but bumps the epoch must not feed the one-pole.
-		struct HistoryEntry { uint64_t epoch; uint64_t seq; bool full; };
+		struct HistoryEntry
+		{
+			uint64_t epoch;
+			uint64_t seq;
+			bool full;
+		};
 		std::vector<HistoryEntry> m_history;   // (epoch, seq, made in the full mode), newest last, bounded
 	};
 }

@@ -89,7 +89,10 @@ namespace GrainSplit
 			const int y0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(k.cropY)));
 			const int x1 = (std::max)(x0 + 1, (std::min)(pw, static_cast<int>(k.cropX + k.cropW)));
 			const int y1 = (std::max)(y0 + 1, (std::min)(ph, static_cast<int>(k.cropY + k.cropH)));
-			r.x0 = x0; r.y0 = y0; r.x1 = x1; r.y1 = y1;
+			r.x0 = x0;
+			r.y0 = y0;
+			r.x1 = x1;
+			r.y1 = y1;
 			return IsFull(r, pw, ph) ? ActiveRect{} : r;
 		}
 

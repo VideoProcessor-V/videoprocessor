@@ -165,7 +165,11 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded, GpuRgbUnpack::RangeOverride range)
 {
 	error.clear();
-	if (forceFail) { error = "forced by VP_TEST_RGB_UNPACK_FAIL"; return false; }
+	if (forceFail)
+	{
+		error = "forced by VP_TEST_RGB_UNPACK_FAIL";
+		return false;
+	}
 	if (!gpu || !dispatch) { error = "no GPU"; return false; }
 	if (!Supports(encoding)) { error = "unsupported encoding"; return false; }
 	const bool r12 = encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L;

@@ -1424,7 +1424,10 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			void NormalizeActiveRect(int w, int h, const Options& options, int& ax0, int& ay0, int& ax1, int& ay1)
 			{
-				ax0 = 0; ay0 = 0; ax1 = w; ay1 = h;
+				ax0 = 0;
+				ay0 = 0;
+				ax1 = w;
+				ay1 = h;
 				if (options.activeX1 > options.activeX0 && options.activeY1 > options.activeY0)
 				{
 					ax0 = (std::max)(0, (std::min)(w - 1, options.activeX0));
@@ -1442,7 +1445,10 @@ if (p.x < GS_W && p.y < GS_H) {
 				ActiveRect r;
 				if (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h)
 				{
-					r.x0 = ax0; r.y0 = ay0; r.x1 = ax1; r.y1 = ay1;
+					r.x0 = ax0;
+					r.y0 = ay0;
+					r.x1 = ax1;
+					r.y1 = ay1;
 				}
 				return r;
 			}
@@ -2521,9 +2527,15 @@ if (p.x < GS_W && p.y < GS_H) {
 				VpSkeleton::TexShape half, pshape, qshape;
 				int apw = 0, aph = 0;
 				PartialSize(planeGrid.bw, planeGrid.bh, B, params.subBlocks, &apw, &aph);
-				pshape.w = static_cast<uint32_t>(apw); pshape.h = static_cast<uint32_t>(aph); pshape.fmt = t4;
-				half.w = static_cast<uint32_t>(hw); half.h = static_cast<uint32_t>(hh); half.fmt = t2;
-				qshape.w = static_cast<uint32_t>(planeGrid.bw); qshape.h = static_cast<uint32_t>(planeGrid.bh); qshape.fmt = t4;
+				pshape.w = static_cast<uint32_t>(apw);
+				pshape.h = static_cast<uint32_t>(aph);
+				pshape.fmt = t4;
+				half.w = static_cast<uint32_t>(hw);
+				half.h = static_cast<uint32_t>(hh);
+				half.fmt = t2;
+				qshape.w = static_cast<uint32_t>(planeGrid.bw);
+				qshape.h = static_cast<uint32_t>(planeGrid.bh);
+				qshape.fmt = t4;
 				tmp = options.arena->Acquire(kArenaOwner, half);
 				low = tg.low ? tg.low : options.arena->Acquire(kArenaOwner, half);
 				part = options.arena->Acquire(kArenaOwner, pshape);

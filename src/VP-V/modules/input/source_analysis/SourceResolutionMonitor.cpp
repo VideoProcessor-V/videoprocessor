@@ -1900,7 +1900,10 @@ if (tile < int(tiles) && g.y < ts) {
 			bool have = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
-				wake.wait(lock, [this] { return stopping || (!workerPausedForTest && (haveJob || !jobQueue.empty() || discontinuityPending.load(std::memory_order_acquire))); });
+				wake.wait(lock, [this] {
+					return stopping || (!workerPausedForTest
+						&& (haveJob || !jobQueue.empty() || discontinuityPending.load(std::memory_order_acquire)));
+				});
 				if (stopping) return;
 				haveCause = discontinuityPending.exchange(false, std::memory_order_acq_rel);
 				if (haveCause)

@@ -53,12 +53,17 @@ namespace Vpv
 		static constexpr const char* kBandMemoUnit = "repair/grain_split";   // the catalog's kBandMemo owner
 		static constexpr const char* kBandMemoFallbackId = "product.band_memo_unavailable";   // FallbackCatalog.h entry
 
-		// Two R32F planes (scratch + output) at the source luma size; 0 = no size known yet.
+		// Two R32F planes (scratch + output) at the source luma size, or three R32F half-planes
+		// (boxed + scratch + output) for viaPlanes && half (governs 1x1 where 3*1*1*4 > 2*1*1*4); 0 = no size known yet.
 		inline uint64_t BandMemoReserveBytes(VpSkeleton::Dims luma)
 		{
 			if (luma.width == 0 || luma.height == 0)
 				return 0;
-			return uint64_t(luma.width) * uint64_t(luma.height) * 4u * 2u;
+			const uint64_t full = uint64_t(luma.width) * uint64_t(luma.height) * 4u * 2u;
+			const uint64_t hw = (uint64_t(luma.width) + 1u) / 2u;
+			const uint64_t hh = (uint64_t(luma.height) + 1u) / 2u;
+			const uint64_t halfViaPlanes = hw * hh * 4u * 3u;
+			return full >= halfViaPlanes ? full : halfViaPlanes;
 		}
 
 		// The CROP variant's key (E3b): `base` (its width x height = the plane's own size, which the crop needs) with the rect written
@@ -71,7 +76,10 @@ namespace Vpv
 			{
 				VpSkeleton::VariantKey rk;
 				GrainSplit::Gpu::ApplyRectToKey(rk, rect, int(base.width), int(base.height));
-				base.cropX = rk.cropX; base.cropY = rk.cropY; base.cropW = rk.cropW; base.cropH = rk.cropH;
+				base.cropX = rk.cropX;
+				base.cropY = rk.cropY;
+				base.cropW = rk.cropW;
+				base.cropH = rk.cropH;
 			}
 			return VpUnit::BandMemo::ToVariant(base);
 		}
@@ -292,6 +300,13 @@ for (int s = 0; s < BM_TR / 16; s++) {
 			f.variantAxes = uint32_t(VK::kAxisPlane) | uint32_t(VK::kAxisSize) | uint32_t(VK::kAxisScale) | uint32_t(VK::kAxisSigma)
 				| uint32_t(VK::kAxisStage) | uint32_t(VK::kAxisCrop) | uint32_t(VK::kAxisParam0) | uint32_t(VK::kAxisParam1);
 			f.reserveBytes = reserveBytes;
+			f.reserveFor = [reserveBytes](const VpSkeleton::VariantKey& v) -> uint64_t {
+				VpUnit::BandMemo::BandKey key;
+				if (!VpUnit::BandMemo::FromVariant(v, &key) || key.width == 0u || key.height == 0u)
+					return reserveBytes;
+				const uint64_t planes = key.resolution == VpUnit::BandMemo::Stage::Half ? 3u : 2u;
+				return uint64_t(key.width) * uint64_t(key.height) * 4u * planes;
+			};
 			f.frameScoped = true;
 			f.fill = [counters](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
 				Counters* const c = counters.get();
@@ -360,6 +375,11 @@ for (int s = 0; s < BM_TR / 16; s++) {
 						halfShape.w = uint32_t((in->params.w + 1) / 2);
 						halfShape.h = uint32_t((in->params.h + 1) / 2);
 						halfShape.fmt = VpSkeleton::TexFormat::R32F;
+						if ((key.width != 0u || key.height != 0u) && (key.width != halfShape.w || key.height != halfShape.h))
+						{
+							return Detail::Decline(out, c, "requested size " + std::to_string(key.width) + "x" + std::to_string(key.height)
+								+ " does not match input plane " + std::to_string(halfShape.w) + "x" + std::to_string(halfShape.h));
+						}
 						std::string boxWhy;
 						if (!req.gpu->Allocate(halfShape, boxed, boxWhy))
 							return Detail::Decline(out, c, boxWhy);
