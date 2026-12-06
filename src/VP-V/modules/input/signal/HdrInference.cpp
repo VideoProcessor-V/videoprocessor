@@ -370,10 +370,12 @@ double HdrInference::SdrDiffuseWhiteCutCode(const HdrVetoThresholds& thresholds)
 {
 	const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
 	const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
-	const double y = std::pow(std::min(std::max(thresholds.pqDiffuseWhiteNits / thresholds.pqCeilingNits, 0.0), 1.0), m1);
+	const double diffuseHeadroomNits = kDiffuseHeadroomFactor * thresholds.pqDiffuseWhiteNits;
+	const double norm = thresholds.pqCeilingNits > 0.0 ? (diffuseHeadroomNits / thresholds.pqCeilingNits) : 0.0;
+	const double y = std::pow(std::min(std::max(norm, 0.0), 1.0), m1);
 	const double pq = std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
 	const double blackCode = 64.0, whiteCode = 940.0;   // limited 10-bit
-	return blackCode + (whiteCode - blackCode) * pq + kDiffuseWhiteMarginCodes;
+	return blackCode + (whiteCode - blackCode) * pq;
 }
 
 HdrVetoFrameStats MeasureHdrVetoGrid(const uint16_t* grid, int columns, int rows,
