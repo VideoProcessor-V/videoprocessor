@@ -45,19 +45,23 @@ namespace CameraModel
 		const bool attempted = refined.status == RefineStatus::Refined || RefineFellBack(refined.status);
 		if (!attempted)
 			return false;
-		// (a) Brightness-constancy failure on FellBackNoImprovement: residual strictly worsened above the
-		// 3-sigma quantization floor, OR failed to improve while remaining above both the gradient-derived
-		// brightness-constancy floor and the noise-relative Huber knee cost.
+		// (a) Brightness-constancy failure on FellBackNoImprovement: residual strictly worsened above both the
+		// 3-sigma quantization floor and the noise-relative Huber knee cost, OR failed to improve while remaining
+		// above both the gradient-derived brightness-constancy floor and the noise-relative Huber knee cost.
 		if (refined.status == RefineStatus::FellBackNoImprovement)
 		{
-			const bool worsened = refined.residualAfter > refined.residualBefore
-				&& refined.residualAfter > kPhotometricQuantFloorCodes2;
-			// M1: "elevated" is noise-relative. An absolute floor (8 codes^2) vetoed exact fits on grainy / low-light film, whose
-			// grain alone costs 10-13 codes^2; the cost must exceed the Huber knee cost at the refine's own robust sigma as well.
+			// M1 / D3 #6: both "worsened" and "elevated" are noise-relative. An accurate vectorModel on grainy
+			// footage can see tiny noise wobble (residualAfter slightly > residualBefore) while still sitting well
+			// below the Huber knee cost at the refine's own robust sigma; gating on kPhotometricKneeCostPerSigma2 * sigma2
+			// prevents false demotion to Reason::Ambiguous while still flagging genuine brightness-constancy failure.
 			const double sigma2 = refined.robustSigma * refined.robustSigma;
+			const bool aboveKnee = IsFiniteBits(sigma2) && refined.residualAfter > kPhotometricKneeCostPerSigma2 * sigma2;
+			const bool worsened = refined.residualAfter > refined.residualBefore
+				&& refined.residualAfter > kPhotometricQuantFloorCodes2
+				&& aboveKnee;
 			const bool elevated = refined.residualAfter >= refined.residualBefore
 				&& refined.residualAfter > kPhotometricBrightnessFloorCodes2
-				&& IsFiniteBits(sigma2) && refined.residualAfter > kPhotometricKneeCostPerSigma2 * sigma2;
+				&& aboveKnee;
 			if (worsened || elevated)
 				return true;
 		}

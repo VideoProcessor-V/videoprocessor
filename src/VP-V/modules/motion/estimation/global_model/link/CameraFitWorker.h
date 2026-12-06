@@ -169,6 +169,7 @@ namespace CameraLink
 		struct GpuPhotometricState;
 		void EnsureGpuPhotometric();
 		void ReleaseGpuPhotometric();
+		void UpdatePhotoGpuVram();
 		void InvalidateGpuPhotometricCacheIfNeeded(const CameraFitJob& job, bool hasLuma);
 		bool RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, bool blocking, const CameraModel::Params& model,
 			const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,

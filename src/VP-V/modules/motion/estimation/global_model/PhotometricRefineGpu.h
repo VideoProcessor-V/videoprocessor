@@ -91,6 +91,7 @@ namespace CameraModel
 		bool Prepare(ID3D11DeviceContext* context, RefineGpuLuma* out, std::string* why) override;
 		const char* PathName() const override { return "cpu upload"; }
 		double LastUploadCpuMs() const { return m_uploadMs; }   // CPU time of the UpdateSubresource calls (the GPU copy is measured by the caller)
+		uint64_t AllocatedVramBytes() const;
 
 	private:
 		RefineUploadInput(const RefineUploadInput&);
@@ -148,6 +149,7 @@ namespace CameraModel
 		// Test inspection hooks (GEM-219 / GEM-220): verify colTab/rowTab cache hits and tiled vs untiled CSCand parity.
 		uint64_t TabUploadsForTest() const { return m_tabUploads; }
 		void SetCandTiledForTest(bool tiled) { m_candTiled = tiled; }
+		uint64_t AllocatedVramBytes() const;
 
 	private:
 		PhotometricRefinerGpu(const PhotometricRefinerGpu&);

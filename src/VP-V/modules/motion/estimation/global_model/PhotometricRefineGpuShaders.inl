@@ -13,8 +13,8 @@ cbuffer RefineCB : register(b0)
 {
 	uint gW, gH, gUseMask, gGridW;
 	uint gBicubic, gNGeo, gNPar, gFade;
-	uint gTarget, gMinPixels, gMaxIter, gReserved;
-	uint gNumGroups, gCandUntiled, gPad1, gPad2;
+	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
+	uint gNumGroups, gCandUntiled, gRawVerify, gPad2;
 	double gS, gInvS;
 	double gInv2S, gK;
 	double gCx, gCy;
@@ -23,6 +23,7 @@ cbuffer RefineCB : register(b0)
 	double gMinGrad, gHuberK;
 	double gMinScale, gConvThr;
 	double gHw, gHh;
+	double gMinGradFilt, gPadD;
 };
 
 struct PtGeom
@@ -30,8 +31,11 @@ struct PtGeom
 	uint2 X, Y, T, GX, GY;
 };
 
-// t0 / t1 (the raw luma) are read only by CSPre (kPreHlsl). Everything here reads the binomial 3x3 pre-filtered planes it wrote:
-// 16 x the filtered code as an exact float, and gK is the code scale / 16 (host side).
+// Raw luma planes t0 / t1 are used in Phase 0 and on all clean / moderate-grain pairs (robustSigma <= 2 * minGradientCodes).
+// Only when CSGate engages the noise-gated 3x3 binomial pre-filter (uState[S_FILT].x != 0) do kernels read tFA / tFB
+// (16 x filtered code, scale gK * 0.0625), followed by CSRawVerify on raw t0 / t1 so PhotometricVerdict stays calibrated.
+Texture2D<uint> tA : register(t0);
+Texture2D<uint> tB : register(t1);
 StructuredBuffer<float> tFA : register(t6);
 StructuredBuffer<float> tFB : register(t7);
 StructuredBuffer<int> sColBx : register(t2);
@@ -65,6 +69,8 @@ RWStructuredBuffer<PtGeom> uPtGeom : register(u7);
 #define S_AFTER 19
 #define S_BOTH 20
 #define S_OKCOUNT 21
+#define S_P0 22
+#define S_FILT 31
 
 #define OK_BIT 0x04000000u
 #define OK0_BIT 0x08000000u
@@ -107,9 +113,18 @@ double SqrtD(double x)
 	y = y * (1.5L - 0.5L * x * y * y);
 	return x * y;
 }
-uint FiltA(int x, int y) { return (uint)tFA[(uint)y * gW + (uint)x]; }
-double CodeA(int x, int y) { return (double)tFA[(uint)y * gW + (uint)x]; }
-double CodeB(int x, int y) { return (double)tFB[(uint)y * gW + (uint)x]; }
+uint SampleCodeAInt(int x, int y, bool useFilt)
+{
+	return useFilt ? (uint)tFA[(uint)y * gW + (uint)x] : tA.Load(int3(x, y, 0));
+}
+double SampleCodeAD(int x, int y, bool useFilt)
+{
+	return useFilt ? (double)tFA[(uint)y * gW + (uint)x] : ToD(tA.Load(int3(x, y, 0)));
+}
+double SampleCodeBD(int x, int y, bool useFilt)
+{
+	return useFilt ? (double)tFB[(uint)y * gW + (uint)x] : ToD(tB.Load(int3(x, y, 0)));
+}
 
 void Keys(double t, out double w0, out double w1, out double w2, out double w3)
 {
@@ -120,9 +135,10 @@ void Keys(double t, out double w0, out double w1, out double w2, out double w3)
 	w0 = k0; w1 = k1; w2 = k2; w3 = k3;
 }
 
-bool SampleB(double u, double v, out double val)
+bool SampleB(double u, double v, out double val, bool useFilt)
 {
 	val = 0.0L;
+	double curK = useFilt ? gK * 0.0625L : gK;
 	if (gBicubic != 0)
 	{
 		if (!(u >= 1.0L && v >= 1.0L && u < ToD(gW) - 2.0L && v < ToD(gH) - 2.0L))
@@ -136,9 +152,10 @@ bool SampleB(double u, double v, out double val)
 		[unroll] for (int r = 0; r < 4; ++r)
 		{
 			int yy = y0 - 1 + r;
-			acc += wy[r] * (wx0 * CodeB(x0 - 1, yy) + wx1 * CodeB(x0, yy) + wx2 * CodeB(x0 + 1, yy) + wx3 * CodeB(x0 + 2, yy));
+			acc += wy[r] * (wx0 * SampleCodeBD(x0 - 1, yy, useFilt) + wx1 * SampleCodeBD(x0, yy, useFilt)
+				+ wx2 * SampleCodeBD(x0 + 1, yy, useFilt) + wx3 * SampleCodeBD(x0 + 2, yy, useFilt));
 		}
-		precise double vb = acc * gK;
+		precise double vb = acc * curK;
 		val = vb;
 		return true;
 	}
@@ -146,9 +163,9 @@ bool SampleB(double u, double v, out double val)
 		return false;
 	int bx0 = FloorD(u), by0 = FloorD(v);
 	precise double fx = u - ToDi(bx0), fy = v - ToDi(by0);
-	precise double a = (1.0L - fx) * CodeB(bx0, by0) + fx * CodeB(bx0 + 1, by0);
-	precise double b = (1.0L - fx) * CodeB(bx0, by0 + 1) + fx * CodeB(bx0 + 1, by0 + 1);
-	precise double vl = ((1.0L - fy) * a + fy * b) * gK;
+	precise double a = (1.0L - fx) * SampleCodeBD(bx0, by0, useFilt) + fx * SampleCodeBD(bx0 + 1, by0, useFilt);
+	precise double b = (1.0L - fx) * SampleCodeBD(bx0, by0 + 1, useFilt) + fx * SampleCodeBD(bx0 + 1, by0 + 1, useFilt);
+	precise double vl = ((1.0L - fy) * a + fy * b) * curK;
 	val = vl;
 	return true;
 }
@@ -174,20 +191,22 @@ double Huber(double r, double c)
 }
 
 // Per selected point: centred position, template value and its gradient (codes per source px), as the CPU.
-void PointOf(uint packed, out double X, out double Y, out double T, out double GX, out double GY)
+void PointOf(uint packed, bool useFilt, out double X, out double Y, out double T, out double GX, out double GY)
 {
 	int i = (int)(packed & 0x1FFFu), j = (int)((packed >> 13) & 0x1FFFu);
+	double curK = useFilt ? gK * 0.0625L : gK;
 	precise double pX = gS * (ToDi(i) + 0.5L) - gCx;
 	precise double pY = gS * (ToDi(j) + 0.5L) - gCy;
-	precise double pT = CodeA(i, j) * gK;
-	precise double pGX = (CodeA(i + 1, j) * gK - CodeA(i - 1, j) * gK) * gInv2S;
-	precise double pGY = (CodeA(i, j + 1) * gK - CodeA(i, j - 1) * gK) * gInv2S;
+	precise double pT = SampleCodeAD(i, j, useFilt) * curK;
+	precise double pGX = (SampleCodeAD(i + 1, j, useFilt) * curK - SampleCodeAD(i - 1, j, useFilt) * curK) * gInv2S;
+	precise double pGY = (SampleCodeAD(i, j + 1, useFilt) * curK - SampleCodeAD(i, j - 1, useFilt) * curK) * gInv2S;
 	X = pX; Y = pY; T = pT; GX = pGX; GY = pGY;
 }
 
 [numthreads(64, 1, 1)]
 void CSClear(uint3 dt : SV_DispatchThreadID)
 {
+	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
 	if (dt.x < 4096) uHist[dt.x] = 0;
 }
 
@@ -198,6 +217,10 @@ groupshared uint gsTile[18][18];
 [numthreads(16, 16, 1)]
 void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
+	bool useFilt = uState[S_FILT].x != 0;
+	if (gOnlyIfFilt != 0 && !useFilt) return;
+	double curK = useFilt ? gK * 0.0625L : gK;
+	double curMinGrad = useFilt ? gMinGradFilt : gMinGrad;
 	for (uint b0 = gi; b0 < 4096; b0 += 256) gsCandHist[b0] = 0;
 	GroupMemoryBarrierWithGroupSync();
 	if (gCandUntiled == 0)
@@ -214,7 +237,7 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 					int sx = ox + (int)tx;
 					int sy = oy + (int)ty;
 					gsTile[ty][tx] = (sx >= 0 && sy >= 0 && sx < (int)gW && sy < (int)gH)
-						? FiltA(sx, sy) : 0u;
+						? SampleCodeAInt(sx, sy, useFilt) : 0u;
 				}
 				GroupMemoryBarrierWithGroupSync();
 				uint i = gid.x * 64u + tid.x + 16u * xa, j = gid.y * 64u + tid.y + 16u * ya;
@@ -229,8 +252,8 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 							uint l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u];
 							uint t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
 							// integer sum, one multiply (= CandidateGradientCodes)
-							precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * gK;
-							if (mag >= gMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
+							precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * curK;
+							if (mag >= curMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
 							if (bin != 0xFFFFu) InterlockedAdd(gsCandHist[bin], 1u);
 						}
 					}
@@ -252,10 +275,10 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 					int bx2 = sColBx[i2], by2 = sRowBy[j2];
 					if (bx2 >= 0 && by2 >= 0 && (gUseMask == 0 || sCell[(uint)by2 * gGridW + (uint)bx2] != 0))
 					{
-						uint l2 = FiltA((int)i2 - 1, (int)j2), r2 = FiltA((int)i2 + 1, (int)j2);
-						uint t2 = FiltA((int)i2, (int)j2 - 1), d2 = FiltA((int)i2, (int)j2 + 1);
-						precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * gK;
-						if (mag2 >= gMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
+						uint l2 = SampleCodeAInt((int)i2 - 1, (int)j2, useFilt), r2 = SampleCodeAInt((int)i2 + 1, (int)j2, useFilt);
+						uint t2 = SampleCodeAInt((int)i2, (int)j2 - 1, useFilt), d2 = SampleCodeAInt((int)i2, (int)j2 + 1, useFilt);
+						precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * curK;
+						if (mag2 >= curMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
 						if (bin2 != 0xFFFFu) InterlockedAdd(gsCandHist[bin2], 1u);
 					}
 				}
@@ -272,6 +295,7 @@ groupshared uint gsThrHist[4096];
 [numthreads(1024, 1, 1)]
 void CSThr(uint gi : SV_GroupIndex)
 {
+	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
 	for (uint b = gi; b < 4096; b += 1024) gsThrHist[b] = uHist[b];
 	GroupMemoryBarrierWithGroupSync();
 	if (gi != 0) return;
@@ -300,6 +324,7 @@ groupshared uint gsRowA, gsRowT;
 [numthreads(256, 1, 1)]
 void CSRowCount(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
+	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
 	bool live = uState[S_STOP].x == 0;
 	uint j = gid.x;
 	if (gi == 0) { gsRowA = 0; gsRowT = 0; }
@@ -326,6 +351,7 @@ groupshared uint gsPfxT[2304];
 [numthreads(1024, 1, 1)]
 void CSRowPrefix(uint gi : SV_GroupIndex)
 {
+	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
 	bool live = uState[S_STOP].x == 0;
 	for (uint j0 = gi; j0 < gH; j0 += 1024)
 	{
@@ -363,6 +389,7 @@ groupshared uint gsSegS[256];
 [numthreads(256, 1, 1)]
 void CSCompact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
+	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
 	bool live = uState[S_STOP].x == 0;
 	uint j = gid.x;
 	uint thr = uState[S_THR].x;
@@ -416,6 +443,8 @@ void CSCompact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 [numthreads(64, 1, 1)]
 void CSResid(uint3 dt : SV_DispatchThreadID)
 {
+	bool useFilt = uState[S_FILT].x != 0;
+	if (gOnlyIfFilt != 0 && !useFilt) return;
 	if (uState[S_STOP].x != 0) return;
 	uint n = uState[S_COUNTS].y;
 	uint k = dt.x;
@@ -429,7 +458,7 @@ void CSResid(uint3 dt : SV_DispatchThreadID)
 	if (passIx == 0)
 	{
 		double GX, GY;
-		PointOf(packed, X, Y, T, GX, GY);
+		PointOf(packed, useFilt, X, Y, T, GX, GY);
 		PtGeom pg;
 		pg.X = SD(X); pg.Y = SD(Y); pg.T = SD(T); pg.GX = SD(GX); pg.GY = SD(GY);
 		uPtGeom[k] = pg;
@@ -443,7 +472,7 @@ void CSResid(uint3 dt : SV_DispatchThreadID)
 	ApplyP(h, X, Y, qx, qy);
 	precise double u = (qx + gCx) * gInvS - 0.5L, v = (qy + gCy) * gInvS - 0.5L;
 	double iv;
-	bool ok = SampleB(u, v, iv);
+	bool ok = SampleB(u, v, iv, useFilt);
 	precise double r = ok ? gain * T + offset - iv : 0.0L;
 	uint2 rb = SD(r);
 	uint flags = (packed & IDX_MASK) | (ok ? OK_BIT : 0u);
@@ -472,7 +501,9 @@ groupshared uint gsMedSel[8];   // 0 prefix hi, 1 prefix lo, 2 rank, 3 count, 4 
 [numthreads(1024, 1, 1)]
 void CSMedian(uint gi : SV_GroupIndex)
 {
-	bool live = uState[S_STOP].x == 0;
+	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
+	uint2 fl0 = uState[S_FLAGS];
+	bool live = (gRawVerify != 0) ? (uState[S_FILT].x != 0 && fl0.x == 0 && fl0.y == 0) : (uState[S_STOP].x == 0);
 	uint n = uState[S_COUNTS].y;
 	if (gi == 0) { gsMedSel[0] = 0; gsMedSel[1] = 0; gsMedSel[3] = 0; gsMedSel[4] = 0; gsMedSel[5] = 0; gsMedSel[6] = 0; }
 	GroupMemoryBarrierWithGroupSync();
@@ -565,7 +596,24 @@ void CSMedian(uint gi : SV_GroupIndex)
 	double med = asdouble(gsMedSel[1], gsMedSel[0]);
 	PutD(S_SIGMA, max(gMinScale, VP_MAD_TO_SIGMA * med));
 	uState[S_OKCOUNT] = uint2(count, 0);
-	if (uState[S_STOP].y != 0) uState[S_STOP] = uint2(1, 1);
+	if (gRawVerify == 0 && uState[S_STOP].y != 0) uState[S_STOP] = uint2(1, 1);
+}
+
+// 7b. Physics-derived noise-activation gate (R3-GRAIN): engage 3x3 binomial pre-filter ONLY when
+// unblurred robustSigma > 2 * minGradientCodes (gradient noise SD sigma_g > minGradientCodes).
+[numthreads(1, 1, 1)]
+void CSGate()
+{
+	if (uState[S_STOP].x != 0) return;
+	if (gMinGrad > 0.0L && GetD(S_SIGMA) > 2.0L * gMinGrad)
+	{
+		uState[S_FILT] = uint2(1u, 1u);
+		uState[S_STOP] = uint2(0u, 0u);
+		uState[S_FLAGS] = uint2(0u, 0u);
+		uState[S_COUNTS] = uint2(0u, 0u);
+		uState[S_PASS] = uint2(0u, 0u);
+		PutD(S_SIGMA, gMinScale);
+	}
 }
 
 // 8. Huber-weighted normal equations: 64 threads x 16 contiguous points per group, fixed-order tree reduction.
@@ -848,12 +896,48 @@ void CSFinal(uint gi : SV_GroupIndex)
 	for (uint g = 0; g < gNumGroups; ++g) s += LD(uPart[g * 32 + gi]);
 	PutD(S_BEFORE + gi, s);
 }
+
+// 11. Unblurred calibration pass (only when CSGate engaged the binomial pre-filter): evaluate initial and
+// refined residuals on the RAW unblurred planes over the selected structural-edge pixels so PhotometricVerdict
+// sees calibrated unblurred robustSigma, residualBefore, and residualAfter.
+[numthreads(64, 1, 1)]
+void CSRawVerify(uint3 dt : SV_DispatchThreadID)
+{
+	if (uState[S_FILT].x == 0) return;
+	uint2 fl = uState[S_FLAGS];
+	if (fl.x != 0 || fl.y != 0) return;
+	uint n = uState[S_COUNTS].y;
+	uint k = dt.x;
+	if (k >= n) return;
+	uint packed = uPts[k];
+	int i = (int)(packed & 0x1FFFu), j = (int)((packed >> 13) & 0x1FFFu);
+	PtGeom pg = uPtGeom[k];
+	double X = LD(pg.X), Y = LD(pg.Y);
+	precise double tRaw = ToD(tA.Load(int3(i, j, 0))) * gK;
+	double h0[9], h[9];
+	[unroll] for (uint q0 = 0; q0 < 9; ++q0) h0[q0] = GetD(S_P0 + q0);
+	LoadP(h);
+	double gain = GetD(S_GAIN), offset = GetD(S_OFFSET);
+	double qx0, qy0, iv0;
+	ApplyP(h0, X, Y, qx0, qy0);
+	precise double u0 = (qx0 + gCx) * gInvS - 0.5L, v0 = (qy0 + gCy) * gInvS - 0.5L;
+	bool ok0 = SampleB(u0, v0, iv0, false);
+	precise double r0 = ok0 ? tRaw - iv0 : 0.0L;
+	double qx, qy, iv;
+	ApplyP(h, X, Y, qx, qy);
+	precise double u = (qx + gCx) * gInvS - 0.5L, v = (qy + gCy) * gInvS - 0.5L;
+	bool ok = SampleB(u, v, iv, false);
+	precise double r = ok ? gain * tRaw + offset - iv : 0.0L;
+	uRes[k] = uint4(SD(r), SD(r0));
+	uPts[k] = (packed & IDX_MASK) | (ok ? OK_BIT : 0u) | (ok0 ? OK0_BIT : 0u);
+}
 )HLSL"
 };
 
-// The binomial 3x3 pre-filter pass (hypothesis R3-GRAIN, unverified), compiled apart from the kernels above so its UAV registers
-// (u0, u1: the two filtered planes) do not collide with theirs. Same integer weight sum and edge clamp as the CPU reference
-// (PhotometricRefine.cpp BinomialFilter16): 16 x ([1 2 1] (x) [1 2 1] / 16) * code, exact in float (at most 16 x 65535 < 2^24).
+// The noise-gated binomial 3x3 pre-filter pass (R3-GRAIN), compiled apart from the kernels above so its UAV registers
+// (u0, u1: the two filtered planes; u2: uState to check S_FILT == 31) do not collide with theirs. Same integer weight sum
+// and edge clamp as the CPU reference (PhotometricRefine.cpp BinomialFilter16): 16 x ([1 2 1] (x) [1 2 1] / 16) * code,
+// exact in float (at most 16 x 65535 < 2^24). No-ops immediately when uState[31].x == 0.
 static const char* const kPreHlsl =
 R"HLSL(
 cbuffer RefineCB : register(b0)
@@ -864,6 +948,7 @@ Texture2D<uint> tA : register(t0);
 Texture2D<uint> tB : register(t1);
 RWStructuredBuffer<float> uFiltA : register(u0);
 RWStructuredBuffer<float> uFiltB : register(u1);
+RWStructuredBuffer<uint2> uState : register(u2);
 
 uint RowSum(Texture2D<uint> t, int xa, int x, int xb, int y)
 {
@@ -879,6 +964,7 @@ uint Binomial16(Texture2D<uint> t, int x, int y)
 [numthreads(16, 16, 1)]
 void CSPre(uint3 dt : SV_DispatchThreadID)
 {
+	if (uState[31].x == 0u) return;
 	if (dt.x >= gW || dt.y >= gH) return;
 	uint o = dt.y * gW + dt.x;
 	uFiltA[o] = (float)Binomial16(tA, (int)dt.x, (int)dt.y);

@@ -6,6 +6,7 @@
 #include "AheadFlow.h"
 #include "CameraFitFieldPod.h"
 #include "CameraUsable.h"
+#include <VP-V/core/VramUsers.h>
 
 #include <atomic>
 #ifdef _WIN32
@@ -242,6 +243,7 @@ namespace CameraLink
 				m_gpuPhoto->upload = std::move(upload);
 				m_gpuPhoto->ready = true;
 				g_gpuRefinersCreated.fetch_add(1, std::memory_order_relaxed);
+				UpdatePhotoGpuVram();
 			}
 			else
 			{
@@ -255,8 +257,30 @@ namespace CameraLink
 #endif
 	}
 
+	void CameraFitWorker::UpdatePhotoGpuVram()
+	{
+		uint64_t held = 0;
+		if (m_gpuPhoto)
+		{
+			if (m_gpuPhoto->refiner)
+				held += m_gpuPhoto->refiner->AllocatedVramBytes();
+			if (m_gpuPhoto->upload)
+				held += m_gpuPhoto->upload->AllocatedVramBytes();
+		}
+		if (held > 0)
+		{
+			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserCameraModel, true);
+			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserCameraModel, held);
+		}
+		else
+		{
+			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserCameraModel);
+		}
+	}
+
 	void CameraFitWorker::ReleaseGpuPhotometric()
 	{
+		VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserCameraModel);
 		if (!m_gpuPhoto)
 			return;
 		m_gpuPhoto->refiner.reset();
@@ -355,6 +379,7 @@ namespace CameraLink
 		std::string why;
 		if (!m_gpuPhoto->upload->Prepare(m_gpuPhoto->context.Get(), &gpuLuma, &why))
 		{
+			UpdatePhotoGpuVram();
 			m_gpuPhoto->upload->InvalidateCache();
 			m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 			RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Ensure);
@@ -367,6 +392,7 @@ namespace CameraLink
 		// The poll yields (no sleep: Windows timer granularity would turn a short sleep into 1-15 ms, R-L5). blocking = wait (an injected
 		// test device without a budget override: deterministic results).
 		m_gpuPhoto->refiner->Submit(ctx, model, gpuLuma, picture, mask);
+		UpdatePhotoGpuVram();
 		auto poll = [&]() { return !CameraModel::CameraTestSeams::TakeGpuCollectNotReady() && m_gpuPhoto->refiner->Collect(ctx, false, &out); };
 		bool collected = poll();
 		if (!collected)

@@ -68,14 +68,27 @@ namespace CameraModel
 			return true;
 		}
 
-		// The fixed binomial pre-filter of the photometric refine (hypothesis R3-GRAIN, unverified): out = 16 x ([1 2 1] (x) [1 2 1] / 16) * in,
+		// Physics-derived noise-gated binomial pre-filter (R3-GRAIN): out = 16 x ([1 2 1] (x) [1 2 1] / 16) * in,
 		// edge-clamped, kept as the exact integer weight sum (at most 16 x 65535 < 2^24, so exact in float; no division, no rounding).
-		// Derivation: [1 2 1]/4 is the smallest binomial (Gaussian) smoother. On white grain, independent per pixel, a separable
-		// kernel cuts the variance by its squared-coefficient sum, (1 + 4 + 1) / 16 = 3/8 per axis, so the central-difference
-		// gradient noise falls with it, while a smooth structure's gradient is kept to first order (the kernel is symmetric and
-		// sums to one). Without it the strongest-gradient selection picks grain, which is independent between the two frames and
-		// carries no motion (errors in variables). No tuned constant: the kernel is the smallest binomial one.
-		// The GPU twin is CSPre (PhotometricRefineGpu.cpp kPreHlsl): the same integer sum, the same clamp.
+		// Activation derivation (Rule 1 — zero invented constants):
+		//   * For per-frame independent noise SD sigma_f, frame-difference noise has SD robustSigma = sqrt(2) * sigma_f,
+		//     while the central-difference gradient (I[x+1] - I[x-1]) / 2 has noise SD sigma_g = sigma_f / sqrt(2) = robustSigma / 2.
+		//   * When robustSigma <= 2 * minGradientCodes (sigma_g <= minGradientCodes, SNR >= 1), R3 runs on the UNBLURRED
+		//     frames with zero blur.
+		//   * Only when heavy grain pushes robustSigma > 2 * minGradientCodes (sigma_g > minGradientCodes), the 3x3 binomial
+		//     pre-filter is engaged on the refinement pass, scaling minGradientCodes by its exact 2D central-difference white-noise
+		//     attenuation factor:
+		//       ([1, 2, 1]/4 * [1, 0, -1]) = [1, 2, 0, -2, -1]/4 -> sum of squares = 10/16 = 5/8 (vs 2 unblurred -> ratio 5/16)
+		//       orthogonal [1, 2, 1]/4                           -> sum of squares = 6/16  = 3/8 (vs 1 unblurred -> ratio 3/8)
+		//       2D variance ratio = (5/16) * (3/8) = 15/128      -> SD attenuation = sqrt(15 / 128).
+		//   * Final robustSigma, residualBefore, and residualAfter are always evaluated on the UNBLURRED frames so
+		//     PhotometricVerdict remains calibrated on true brightness-constancy residuals.
+		// The GPU twin is CSPre / CSGate / CSRawVerify (PhotometricRefineGpu.cpp / PhotometricRefineGpuShaders.inl).
+		inline double BinomialGradientAttenuation()
+		{
+			return std::sqrt(15.0 / 128.0);
+		}
+
 		template <typename Pix>
 		void BinomialFilter16(const Plane<Pix>& in, std::vector<float>& out)
 		{
@@ -185,32 +198,15 @@ namespace CameraModel
 
 	struct PhotometricRefiner::Impl
 	{
-		template <typename Pix>
-		static void Run(PhotometricRefiner& self, const Params& model, const Plane<Pix>& A, const Plane<Pix>& B, double s,
-			const Rect& pic, const InlierMask& mask, RefineResult& res)
+		template <typename SrcPix>
+		static bool SelectCandidates(PhotometricRefiner& self, const Plane<SrcPix>& srcA, double s, const Rect& pic,
+			const InlierMask& mask, double minGrad, RefineResult& res)
 		{
 			const RefineOptions& o = self.m_options;
-			const int w = A.w, h = A.h;
+			const int w = srcA.w, h = srcA.h;
 			const double cx = pic.CentreX(), cy = pic.CentreY();
 			const double margin = std::max(0.0, o.borderLumaPx) * s;
 			const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
-			res.maskUsed = useMask;
-
-			// Pre-filtered planes (see BinomialFilter16): every gradient, template value and B sample below reads these, in units of
-			// 1/16 code, so their code scale is k / 16 (a power-of-two division, exact).
-			BinomialFilter16(A, self.m_fa);
-			BinomialFilter16(B, self.m_fb);
-			Plane<float> FA, FB;
-			FA.d = self.m_fa.data();
-			FA.w = w;
-			FA.h = h;
-			FA.stride = w;
-			FA.k = A.k / 16.0;
-			FB.d = self.m_fb.data();
-			FB.w = w;
-			FB.h = h;
-			FB.stride = w;
-			FB.k = B.k / 16.0;
 
 			// 1. Candidates: inlier-block pixels inside the picture with a gradient; counts per gradient-magnitude bin.
 			static const int kBins = 4096;   // quarter-code bins of |dx| + |dy| (8-bit-equivalent codes)
@@ -245,8 +241,8 @@ namespace CameraModel
 						if (mask.label[cell] != static_cast<uint8_t>(Label::Camera) || (mask.excluded && mask.excluded[cell]))
 							continue;
 					}
-					const double mag = CandidateGradientCodes(FA.Code(i - 1, j), FA.Code(i + 1, j), FA.Code(i, j - 1), FA.Code(i, j + 1), FA.k);
-					if (!(mag >= o.minGradientCodes))
+					const double mag = CandidateGradientCodes(srcA.Code(i - 1, j), srcA.Code(i + 1, j), srcA.Code(i, j - 1), srcA.Code(i, j + 1), srcA.k);
+					if (!(mag >= minGrad))
 						continue;
 					const int b = static_cast<int>(std::min(static_cast<double>(kBins - 1), mag * 4.0));
 					bin[static_cast<size_t>(j) * w + i] = static_cast<uint16_t>(b);
@@ -257,8 +253,9 @@ namespace CameraModel
 			res.candidates = candidates;
 			if (static_cast<int>(candidates) < std::max(1, o.minPixels))
 			{
+				res.pixels = 0;
 				res.status = RefineStatus::SkippedFewPixels;
-				return;
+				return false;
 			}
 
 			// 2. Selection: the strongest gradients, deterministic (threshold bin from the top; ties in raster order).
@@ -271,13 +268,14 @@ namespace CameraModel
 				--thr;
 			}
 			uint32_t tiesLeft = target > above ? target - above : 0u;
-			const double L = 0.5 * std::sqrt(static_cast<double>(pic.Width()) * pic.Width() + static_cast<double>(pic.Height()) * pic.Height());
+			std::vector<int>& IX = self.m_ix;
+			std::vector<int>& IY = self.m_iy;
 			std::vector<double>& X = self.m_x;
 			std::vector<double>& Y = self.m_y;
 			std::vector<double>& T = self.m_t;
 			std::vector<double>& GX = self.m_gx;
 			std::vector<double>& GY = self.m_gy;
-			X.clear(); Y.clear(); T.clear(); GX.clear(); GY.clear();
+			IX.clear(); IY.clear(); X.clear(); Y.clear(); T.clear(); GX.clear(); GY.clear();
 			for (int j = 1; j < h - 1; ++j)
 				for (int i = 1; i < w - 1; ++i)
 				{
@@ -290,60 +288,78 @@ namespace CameraModel
 							continue;
 						--tiesLeft;
 					}
+					IX.push_back(i);
+					IY.push_back(j);
 					X.push_back(s * (i + 0.5) - cx);
 					Y.push_back(s * (j + 0.5) - cy);
-					T.push_back(FA.At(i, j));
-					GX.push_back((FA.At(i + 1, j) - FA.At(i - 1, j)) / (2.0 * s));   // codes per SOURCE px
-					GY.push_back((FA.At(i, j + 1) - FA.At(i, j - 1)) / (2.0 * s));
+					T.push_back(srcA.At(i, j));
+					GX.push_back((srcA.At(i + 1, j) - srcA.At(i - 1, j)) / (2.0 * s));   // codes per SOURCE px
+					GY.push_back((srcA.At(i, j + 1) - srcA.At(i, j - 1)) / (2.0 * s));
 				}
-			const size_t n = X.size();
-			res.pixels = static_cast<uint32_t>(n);
+			res.pixels = static_cast<uint32_t>(X.size());
+			return true;
+		}
 
+		template <typename SrcPix>
+		static bool EvalResiduals(PhotometricRefiner& self, const Plane<SrcPix>& srcB, double s, double cx, double cy,
+			const Params& p, double gain, double offset, bool saveR0, double& sigma)
+		{
+			const RefineOptions& o = self.m_options;
+			const bool bicubic = o.interp == RefineInterp::Bicubic;
+			const std::vector<double>& X = self.m_x;
+			const std::vector<double>& Y = self.m_y;
+			const std::vector<double>& T = self.m_t;
+			const size_t n = X.size();
+			std::vector<double>& R = self.m_r;
+			std::vector<uint8_t>& OK = self.m_ok;
+			std::vector<double>& ABS = self.m_abs;
+			R.resize(n);
+			OK.resize(n);
+			ABS.clear();
+			for (size_t k = 0; k < n; ++k)
+			{
+				double qx = 0, qy = 0, iv = 0;
+				Apply(p, X[k], Y[k], &qx, &qy);
+				const double u = (qx + cx) / s - 0.5, v = (qy + cy) / s - 0.5;
+				const bool ok = bicubic ? SampleBicubic(srcB, u, v, &iv) : SampleBilinear(srcB, u, v, &iv);
+				OK[k] = ok ? 1 : 0;
+				R[k] = ok ? gain * T[k] + offset - iv : 0.0;
+				if (ok)
+					ABS.push_back(std::fabs(R[k]));
+			}
+			if (saveR0)
+			{
+				self.m_r0 = R;
+				self.m_ok0 = OK;
+			}
+			if (static_cast<int>(ABS.size()) < std::max(1, o.minPixels))
+				return false;
+			sigma = std::max(o.minScaleCodes, RobustStats::MadSigma(RobustStats::MedianInPlace(ABS, RobustStats::MedianRule::Upper)));
+			return true;
+		}
+
+		template <typename SrcPix>
+		static bool RunGaussNewton(PhotometricRefiner& self, const Plane<SrcPix>& srcB, double s, const Rect& pic,
+			const Params& model, Params& p, double& gain, double& offset, double& sigma, int& iterations, double& lastStep)
+		{
+			const RefineOptions& o = self.m_options;
+			const double cx = pic.CentreX(), cy = pic.CentreY();
+			const double L = 0.5 * std::sqrt(static_cast<double>(pic.Width()) * pic.Width() + static_cast<double>(pic.Height()) * pic.Height());
+			const double diag = 2.0 * L;
 			const int nGeo = (o.translationOnly || model.type == ModelType::Translation) ? 2 : 4;
 			const int nPar = nGeo + (o.fadeTerms ? 2 : 0);
-			const double diag = 2.0 * L;
-			std::vector<double>& R = self.m_r;
-			std::vector<double>& R0 = self.m_r0;
-			std::vector<uint8_t>& OK = self.m_ok;
-			std::vector<uint8_t>& OK0 = self.m_ok0;
-			std::vector<double>& ABS = self.m_abs;
-			R.resize(n); OK.resize(n);
-			const bool bicubic = o.interp == RefineInterp::Bicubic;
+			const int maxIter = std::max(1, o.maxIterations);
+			const std::vector<double>& X = self.m_x;
+			const std::vector<double>& Y = self.m_y;
+			const std::vector<double>& T = self.m_t;
+			const std::vector<double>& GX = self.m_gx;
+			const std::vector<double>& GY = self.m_gy;
+			const std::vector<double>& R = self.m_r;
+			const std::vector<uint8_t>& OK = self.m_ok;
+			const size_t n = X.size();
 
-			Params p = model;
-			double gain = 1, offset = 0, sigma = o.minScaleCodes;
-			bool done = false, degenerate = false;
-			int iterations = 0;
-			double lastStep = 0;
-			for (int pass = 0;; ++pass)
+			for (int iter = 0; iter < maxIter; ++iter)
 			{
-				// Residuals r = gain * T + offset - I(W(x; p)) and the robust sigma (1.4826 x median |r|).
-				ABS.clear();
-				for (size_t k = 0; k < n; ++k)
-				{
-					double qx = 0, qy = 0, iv = 0;
-					Apply(p, X[k], Y[k], &qx, &qy);
-					const double u = (qx + cx) / s - 0.5, v = (qy + cy) / s - 0.5;
-					const bool ok = bicubic ? SampleBicubic(FB, u, v, &iv) : SampleBilinear(FB, u, v, &iv);
-					OK[k] = ok ? 1 : 0;
-					R[k] = ok ? gain * T[k] + offset - iv : 0.0;
-					if (ok)
-						ABS.push_back(std::fabs(R[k]));
-				}
-				if (pass == 0)
-				{
-					R0 = R;
-					OK0 = OK;
-				}
-				if (static_cast<int>(ABS.size()) < std::max(1, o.minPixels))
-				{
-					degenerate = true;
-					break;
-				}
-				sigma = std::max(o.minScaleCodes, RobustStats::MadSigma(RobustStats::MedianInPlace(ABS, RobustStats::MedianRule::Upper)));
-				if (done)
-					break;
-
 				// Weighted normal equations (Huber), fixed order, double.
 				const double c = o.huberK * sigma;
 				double H[6][6] = {}, g[6] = {};
@@ -385,10 +401,7 @@ namespace CameraModel
 				}
 				double d[6] = {};
 				if (!Solve(H, g, nPar, d))
-				{
-					degenerate = true;
-					break;
-				}
+					return false;
 				// W(d): translation (d0, d1) and, for 4 parameters, the similarity (1 + a, -b; b, 1 + a), a = d2 / L, b = d3 / L.
 				Params S;
 				S.type = nGeo == 4 ? ModelType::Similarity : ModelType::Translation;
@@ -398,10 +411,7 @@ namespace CameraModel
 				bool inv = false;
 				const Params Si = Invert(S, &inv);
 				if (!inv)
-				{
-					degenerate = true;
-					break;
-				}
+					return false;
 				bool composeOk = true;
 				Params next = Compose(p, Si, &composeOk);
 				// Test-only seam (CameraTestSeams.h, GEM-136): unarmed = one relaxed load reading 0, zero behaviour change.
@@ -412,10 +422,7 @@ namespace CameraModel
 				}
 				next.type = model.type;
 				if (!composeOk || !ParamsFinite(next))   // GEM-136 AMEND-2: an unnormalisable step takes the FellBackDegenerate exit
-				{
-					degenerate = true;
-					break;
-				}
+					return false;
 				const double step = MaxCornerDifference(next, p, pic) * diag;
 				lastStep = step;
 				p = next;
@@ -425,8 +432,120 @@ namespace CameraModel
 					offset += d[nGeo + 1];
 				}
 				++iterations;
-				done = !(step > o.convergeLumaPx * s) || iterations >= std::max(1, o.maxIterations);
+				if (!EvalResiduals(self, srcB, s, cx, cy, p, gain, offset, false, sigma))
+					return false;
+				if (!(step > o.convergeLumaPx * s))
+					break;
 			}
+			return true;
+		}
+
+		template <typename Pix>
+		static void Run(PhotometricRefiner& self, const Params& model, const Plane<Pix>& A, const Plane<Pix>& B, double s,
+			const Rect& pic, const InlierMask& mask, RefineResult& res)
+		{
+			const RefineOptions& o = self.m_options;
+			const int w = A.w, h = A.h;
+			const double cx = pic.CentreX(), cy = pic.CentreY();
+			const double diag = std::sqrt(static_cast<double>(pic.Width()) * pic.Width() + static_cast<double>(pic.Height()) * pic.Height());
+			const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
+			res.maskUsed = useMask;
+
+			// Phase 0: measure candidates and initial robustSigma on the UNBLURRED frames first.
+			if (!SelectCandidates(self, A, s, pic, mask, o.minGradientCodes, res))
+				return;
+			double sigma = o.minScaleCodes;
+			if (!EvalResiduals(self, B, s, cx, cy, model, 1.0, 0.0, true, sigma))
+			{
+				res.robustSigma = sigma;
+				res.status = RefineStatus::FellBackDegenerate;
+				return;
+			}
+
+			// Physics-derived noise-activation gate (Rule 1): engage the 3x3 binomial pre-filter ONLY when heavy grain
+			// pushes gradient noise SD sigma_g = robustSigma / 2 above minGradientCodes (robustSigma > 2 * minGradientCodes).
+			const bool useFilter = o.minGradientCodes > 0.0 && sigma > 2.0 * o.minGradientCodes;
+			Params p = model;
+			double gain = 1.0, offset = 0.0;
+			int iterations = 0;
+			double lastStep = 0.0;
+			bool degenerate = false;
+
+			if (!useFilter)
+			{
+				degenerate = !RunGaussNewton(self, B, s, pic, model, p, gain, offset, sigma, iterations, lastStep);
+			}
+			else
+			{
+				BinomialFilter16(A, self.m_fa);
+				BinomialFilter16(B, self.m_fb);
+				Plane<float> FA, FB;
+				FA.d = self.m_fa.data();
+				FA.w = w;
+				FA.h = h;
+				FA.stride = w;
+				FA.k = A.k / 16.0;
+				FB.d = self.m_fb.data();
+				FB.w = w;
+				FB.h = h;
+				FB.stride = w;
+				FB.k = B.k / 16.0;
+
+				const double minGradFilt = o.minGradientCodes * BinomialGradientAttenuation();
+				if (!SelectCandidates(self, FA, s, pic, mask, minGradFilt, res))
+					return;
+				double sigmaFilt = o.minScaleCodes;
+				if (!EvalResiduals(self, FB, s, cx, cy, model, 1.0, 0.0, true, sigmaFilt))
+				{
+					res.robustSigma = sigmaFilt;
+					res.status = RefineStatus::FellBackDegenerate;
+					return;
+				}
+				degenerate = !RunGaussNewton(self, FB, s, pic, model, p, gain, offset, sigmaFilt, iterations, lastStep);
+				sigma = sigmaFilt;
+				// Calibrate final robustSigma, residualBefore, and residualAfter on the UNBLURRED frames over the
+				// selected structural-edge pixels so PhotometricVerdict stays calibrated on true pixel residuals.
+				if (!degenerate)
+				{
+					const bool bicubic = o.interp == RefineInterp::Bicubic;
+					const std::vector<int>& IX = self.m_ix;
+					const std::vector<int>& IY = self.m_iy;
+					const std::vector<double>& X = self.m_x;
+					const std::vector<double>& Y = self.m_y;
+					std::vector<double>& R0 = self.m_r0;
+					std::vector<double>& R = self.m_r;
+					std::vector<uint8_t>& OK0 = self.m_ok0;
+					std::vector<uint8_t>& OK = self.m_ok;
+					std::vector<double>& ABS = self.m_abs;
+					const size_t n = X.size();
+					R0.resize(n); R.resize(n); OK0.resize(n); OK.resize(n);
+					ABS.clear();
+					for (size_t k = 0; k < n; ++k)
+					{
+						const double tRaw = A.At(IX[k], IY[k]);
+						double qx0 = 0, qy0 = 0, iv0 = 0;
+						Apply(model, X[k], Y[k], &qx0, &qy0);
+						const double u0 = (qx0 + cx) / s - 0.5, v0 = (qy0 + cy) / s - 0.5;
+						const bool ok0 = bicubic ? SampleBicubic(B, u0, v0, &iv0) : SampleBilinear(B, u0, v0, &iv0);
+						OK0[k] = ok0 ? 1 : 0;
+						R0[k] = ok0 ? tRaw - iv0 : 0.0;
+
+						double qx = 0, qy = 0, iv = 0;
+						Apply(p, X[k], Y[k], &qx, &qy);
+						const double u = (qx + cx) / s - 0.5, v = (qy + cy) / s - 0.5;
+						const bool ok = bicubic ? SampleBicubic(B, u, v, &iv) : SampleBilinear(B, u, v, &iv);
+						OK[k] = ok ? 1 : 0;
+						R[k] = ok ? gain * tRaw + offset - iv : 0.0;
+						if (ok)
+							ABS.push_back(std::fabs(R[k]));
+					}
+					if (static_cast<int>(ABS.size()) < std::max(1, o.minPixels))
+						degenerate = true;
+					else
+						sigma = std::max(o.minScaleCodes, RobustStats::MadSigma(RobustStats::MedianInPlace(ABS, RobustStats::MedianRule::Upper)));
+				}
+			}
+
 			res.iterations = iterations;
 			res.lastStepPx = lastStep;
 			res.robustSigma = sigma;
@@ -439,6 +558,11 @@ namespace CameraModel
 
 			// Verify against the record: the same pixels (valid under both models) and the same sigma.
 			const double c = o.huberK * sigma;
+			const std::vector<double>& R0 = self.m_r0;
+			const std::vector<double>& R = self.m_r;
+			const std::vector<uint8_t>& OK0 = self.m_ok0;
+			const std::vector<uint8_t>& OK = self.m_ok;
+			const size_t n = self.m_x.size();
 			double before = 0, after = 0;
 			size_t both = 0;
 			for (size_t k = 0; k < n; ++k)
