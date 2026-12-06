@@ -27,6 +27,8 @@ namespace VpLaneProducts
 		uint32_t Steps(VpSkeleton::Dims) const override { return GrainSplit::Gpu::Splitter::StepCount(); }
 		bool NeedsTap() const override { return true; }
 		bool Prepare(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims) override;
+		bool WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
+			const WarmUpScratch& scratch, std::string& error) override;
 		bool Step(KernelContext& c, uint32_t step) override;
 		void Release(pl_gpu gpu) override;
 		std::string LastError() const override { return m_error; }

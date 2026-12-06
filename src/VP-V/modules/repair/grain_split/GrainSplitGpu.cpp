@@ -2997,5 +2997,168 @@ if (p.x < GS_W && p.y < GS_H) {
 				+ VpSkeleton::ShapeBytes(shapes.splitCr) + VpSkeleton::ShapeBytes(shapes.blocksCr);
 			return true;
 		}
+
+		bool WarmUpLaneShaders(pl_gpu gpu, pl_dispatch dispatch, int w, int h, int component, double codeUnit, double scale,
+			int B, const Params& params, GrainSplit::Storage storage, const WarmUpTextures& tex, std::string& error)
+		{
+			using namespace VpvGpu;
+			error.clear();
+			if (!gpu || !dispatch || w < 1 || h < 1 || !tex.src || !tex.tmp || !tex.low || !tex.part || !tex.quiet ||
+				!tex.level || !tex.blocks)
+			{
+				error = "grain split warm-up: invalid device, dispatch, dimensions, or scratch textures";
+				return false;
+			}
+			if (!ValidateInput(tex.src, component, codeUnit, scale, B, error) || !ValidateLaw(scale, params, error))
+				return false;
+			const uint64_t maxShmem = uint64_t(gpu->glsl.max_shmem_size);
+			if (!CheckPassSharedMemory(maxShmem, B, scale, params, error))
+				return false;
+			const StorageChoice choice = ChooseStorage(storage, tex.src->params.format, codeUnit);
+			const bool compact = choice.storage == GrainSplit::Storage::Compact;
+			if (compact ? (!tex.outA || !tex.outB) : !tex.outFull)
+			{
+				error = "grain split warm-up: missing output scratch texture";
+				return false;
+			}
+			const BlockGrid grid = BlockGridOf(w, h, B, ActiveRect{});
+			const int bw = grid.bw, bh = grid.bh;
+			Options opt;
+			opt.storage = choice.storage;
+			const std::shared_ptr<const PassText> txtPtr = CachedPassText(w, h, B, bw, bh, component, codeUnit, scale, params, opt);
+			const PassText& txt = *txtPtr;
+			const int rl = (std::max)(txt.rb, txt.r6);
+
+			// 0. HALF + ACROSS
+			{
+				const size_t shmem = sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl);
+				const pl_shader_desc d[2] = { Sampled("src", tex.src), VpvGpu::Storage("tmp_out", tex.tmp) };
+				const std::string hdr = txt.geo + txt.wlow + txt.invCuDef + DefineInt("GS_COMP", component) +
+					VpUnit::HalfLuma::GlslComponent() + HALF_HEADER;
+				if (!Pass(dispatch, "VideoProcessor grain split: half + across", hdr, HALF_BODY, d, 2, nullptr, 0,
+					1, 1, shmem, kHalfTw, kHalfTh, nullptr))
+				{
+					error = "grain split warm-up: half pass failed";
+					return false;
+				}
+			}
+			// 1. DOWN
+			{
+				const pl_shader_desc d[2] = { Sampled("tmp", tex.tmp), VpvGpu::Storage("low_out", tex.low) };
+				const size_t shmem = 2 * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl);
+				if (!Pass(dispatch, "VideoProcessor grain split: low bands down", txt.geo + txt.wlow + DOWN_HEADER, DOWN_BODY,
+					d, 2, nullptr, 0, 1, 1, shmem, 16, 16, nullptr))
+				{
+					error = "grain split warm-up: low pass failed";
+					return false;
+				}
+			}
+			// 2. STATS (exact same Whole32 vs Chunked selection as Splitter::StepOn Unit-5)
+			{
+				const pl_shader_desc d[3] = { Sampled("src", tex.src), Sampled("low", tex.low), VpvGpu::Storage("part_out", tex.part) };
+				const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
+				const size_t sy32 = (std::max)(size_t(ap32) * ap32, size_t(2048u));
+				const size_t shmem32 = sizeof(float) * (sy32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
+				if (B == 32 && params.subBlocks == 4 && uint64_t(shmem32) <= maxShmem)
+				{
+					const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("SY_N", static_cast<long long>(sy32)) +
+						STATS32_HEADER + LOW_S_GLSL;
+					if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0,
+						1, 1, shmem32, 16, 16, nullptr))
+					{
+						error = "grain split warm-up: grain level (32x32) pass failed";
+						return false;
+					}
+				}
+				else
+				{
+					const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
+					const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) +
+						DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
+					const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
+					if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0,
+						1, 1, shmem, 16, 16, nullptr))
+					{
+						error = "grain split warm-up: grain level pass failed";
+						return false;
+					}
+				}
+			}
+			// 3. REDUCE
+			{
+				const std::string hdr = txt.geo + DefineInt("CH", ChunkOf(B)) + DefineInt("GS_SUB", params.subBlocks) +
+					DefineInt("GS_S", SpanOf(B, params.subBlocks)) + DefineInt("NSUB", params.subBlocks * params.subBlocks) +
+					DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal);
+				const pl_shader_desc d[2] = { Sampled("part", tex.part), VpvGpu::Storage("quiet_out", tex.quiet) };
+				if (!Pass(dispatch, "VideoProcessor grain split: grain level reduce", hdr, REDUCE_BODY, d, 2, nullptr, 0,
+					1, 1, 0, 16, 16, nullptr))
+				{
+					error = "grain split warm-up: grain level reduce pass failed";
+					return false;
+				}
+			}
+			// 4. LEVEL
+			{
+				const pl_shader_desc d[3] = { Sampled("quiet", tex.quiet), Sampled("low", tex.low), VpvGpu::Storage("level_out", tex.level) };
+				const size_t shmem = sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
+				if (!Pass(dispatch, "VideoProcessor grain split: noise level function",
+					txt.geo + LEVEL_SHMEM_HEADER + LEVEL_LUMA_HEADER, LEVEL_BODY, d, 3, nullptr, 0,
+					1, 1, shmem, 16, 16, nullptr))
+				{
+					error = "grain split warm-up: noise level pass failed";
+					return false;
+				}
+			}
+			// 5. NMIN
+			{
+				const pl_shader_desc d[4] = { Sampled("quiet", tex.quiet), Sampled("low", tex.low),
+					Sampled("level", tex.level), VpvGpu::Storage("blocks_out", tex.blocks) };
+				if (!Pass(dispatch, "VideoProcessor grain split: neighbourhood minimum",
+					txt.geo + DefineInt("GS_NG", params.neighbourhood) + LEVEL_LUMA_HEADER, NMIN_BODY, d, 4,
+					nullptr, 0, 1, 1, 0, 16, 16, nullptr))
+				{
+					error = "grain split warm-up: minimum pass failed";
+					return false;
+				}
+			}
+			// 6. APPLY (exact same APPLY32 vs APPLY and Compact vs Full selection as Splitter::StepOn Unit-5)
+			{
+				const double ds = GrainSplit::DepthScale(params.sourceBits);
+				const int aw32 = 34, aa32 = aw32 + 2 * txt.r1, la32 = 32 / 2 + 2;
+				const size_t shmem32 = sizeof(float) * (size_t(aa32) * aa32 + size_t(aa32) * 32u + 2u * size_t(la32) * la32);
+				const bool useApply32 = (txt.r1 >= 2 && uint64_t(shmem32) <= maxShmem);
+				const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
+				const size_t shmem = useApply32 ? shmem32
+					: sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
+				std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) +
+					Define("GS_FLOOR", params.energyFloor * ds * ds) +
+					(useApply32 ? APPLY32_HEADER : APPLY_HEADER) + LOW_S_GLSL;
+				const char* const applyBody = useApply32 ? APPLY32_BODY : APPLY_BODY;
+				if (compact)
+				{
+					hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
+					const pl_shader_desc d[5] = { Sampled("src", tex.src), Sampled("low", tex.low), Sampled("blocks", tex.blocks),
+						VpvGpu::Storage("split_a", tex.outA), VpvGpu::Storage("split_b", tex.outB) };
+					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x32)" : "VideoProcessor grain split: Wiener share (compact)",
+						hdr, applyBody, d, 5, nullptr, 0, 1, 1, shmem, 16, 16, nullptr))
+					{
+						error = "grain split warm-up: Wiener pass failed";
+						return false;
+					}
+				}
+				else
+				{
+					const pl_shader_desc d[4] = { Sampled("src", tex.src), Sampled("low", tex.low), Sampled("blocks", tex.blocks),
+						VpvGpu::Storage("split_out", tex.outFull) };
+					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x32)" : "VideoProcessor grain split: Wiener share",
+						hdr, applyBody, d, 4, nullptr, 0, 1, 1, shmem, 16, 16, nullptr))
+					{
+						error = "grain split warm-up: Wiener pass failed";
+						return false;
+					}
+				}
+			}
+			return true;
+		}
 	}
 }

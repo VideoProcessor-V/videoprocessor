@@ -7,6 +7,7 @@
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 
 #include <algorithm>
 
@@ -45,6 +46,20 @@ namespace Vpv
 				why = std::string("the GPU refused the tap plane texture ") + std::to_string(w) + "x" + std::to_string(h) + " " +
 					(fmt->name ? fmt->name : "?") + (tp.host_readable ? " (host readable)" : "");
 				return false;
+			}
+
+			pl_tex CreateWarmUpScratchTex(pl_gpu gpu, pl_fmt fmt, int w, int h, bool storable, const void* initData)
+			{
+				if (!gpu || !fmt || w <= 0 || h <= 0)
+					return nullptr;
+				pl_tex_params tp{};
+				tp.w = w;
+				tp.h = h;
+				tp.format = fmt;
+				tp.sampleable = true;
+				tp.storable = storable;
+				tp.initial_data = initData;
+				return pl_tex_create(gpu, &tp);
 			}
 		}
 
@@ -221,7 +236,12 @@ namespace Vpv
 			const size_t wantTaps = (std::min<size_t>)(kMaxTapRing, (std::max<size_t>)(kTapRing, 1u + maxGpuRing));
 			const bool sizeChanged = dims.width != m_dims.width || dims.height != m_dims.height;
 			if (key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && m_taps.size() == wantTaps)
-				return true;
+			{
+				const uint64_t warmKey = ComputeWarmUpKey(dims);
+				if (m_warmedGpu == m_gpu && m_warmedKey == warmKey)
+					return true;
+				return WarmUpConfiguredShaders(dims, warmKey);
+			}
 			const bool rebuildTextures = key != m_graphKey || m_products.empty();
 			m_graphKey = key;
 			m_settingsGen = settingsGen;
@@ -470,15 +490,283 @@ namespace Vpv
 					}
 					ok = false;
 				}
+			if (dims.width > 0 && dims.height > 0 && !m_products.empty())
+			{
+				const uint64_t warmKey = ComputeWarmUpKey(dims);
+				if (m_warmedGpu != m_gpu || m_warmedKey != warmKey)
+				{
+					if (!WarmUpConfiguredShaders(dims, warmKey))
+						ok = false;
+				}
+			}
 			if (!ok)
 			{
 				// The first refusal is the reason (the status lists every product's own).
 				std::string first;
 				for (const auto& kv : m_products)
 					if (!kv.second.refusal.empty()) { first = kv.second.refusal; break; }
+				if (first.empty() && !m_warmupError.empty())
+					first = "shader warm-up failed: " + m_warmupError;
 				m_error = "an analysis product is unavailable (see the status)" + (first.empty() ? std::string() : ": " + first);
 			}
 			return ok;
+		}
+
+		uint64_t SkeletonGpuDispatcher::ComputeWarmUpKey(Dims dims) const
+		{
+			bool anyTap = false;
+			uint64_t key = 0xCBF29CE484222325ull;
+			for (const auto& kv : m_products)
+			{
+				if (!kv.second.tex)
+					continue;
+				const VpLaneProducts::IProductKernel* k = KernelOf(kv.first);
+				if (!k)
+					continue;
+				key = Mix(key, kv.first);
+				if (k->NeedsTap())
+					anyTap = true;
+				if (kv.first == VpSkeleton::kP10GrainSplit)
+				{
+					// GrainSplitGpu specializes GS_W/GS_H/GS_B/GS_COMPACT in GLSL #defines.
+					key = Mix(Mix(Mix(key, dims.width), dims.height), kv.second.tex->TermCount());
+				}
+				else if (kv.first == VpSkeleton::kP11RegionBlockStats)
+				{
+					key = Mix(key, k->OptionalOutputWanted() ? 1u : 0u);
+				}
+			}
+			key = Mix(key, anyTap ? 1u : 0u);
+			key = Mix(key, (anyTap && static_cast<bool>(m_p13Lookup)) ? 1u : 0u);
+			return key;
+		}
+
+		bool SkeletonGpuDispatcher::WarmUpConfiguredShaders(Dims dims, uint64_t warmKey)
+		{
+			if (!Valid() || dims.width == 0 || dims.height == 0)
+				return true;
+
+			bool anyActive = false;
+			bool anyTap = false;
+			bool p10Active = false;
+			bool p10Compact = false;
+			pl_fmt p10CompactFmtA = nullptr;
+			pl_fmt p10CompactFmtB = nullptr;
+			bool p11Active = false;
+			bool p11P16 = false;
+			bool p12Active = false;
+			for (const auto& kv : m_products)
+			{
+				if (!kv.second.tex)
+					continue;
+				const VpLaneProducts::IProductKernel* k = KernelOf(kv.first);
+				if (!k)
+					continue;
+				anyActive = true;
+				if (k->NeedsTap())
+					anyTap = true;
+				if (kv.first == VpSkeleton::kP10GrainSplit)
+				{
+					p10Active = true;
+					p10Compact = kv.second.tex->TermCount() >= 3u;
+					if (p10Compact)
+					{
+						const pl_tex tA = kv.second.tex->LiveBuffers() > 0 ? kv.second.tex->Live(0, 0) : kv.second.tex->Ring(0, 0);
+						const pl_tex tB = kv.second.tex->LiveBuffers() > 0 ? kv.second.tex->Live(0, 1) : kv.second.tex->Ring(0, 1);
+						p10CompactFmtA = tA ? tA->params.format : nullptr;
+						p10CompactFmtB = tB ? tB->params.format : nullptr;
+					}
+				}
+				else if (kv.first == VpSkeleton::kP11RegionBlockStats)
+				{
+					p11Active = true;
+					p11P16 = k->OptionalOutputWanted();
+				}
+				else if (kv.first == VpSkeleton::kP12LightLevel)
+				{
+					p12Active = true;
+				}
+			}
+			if (!anyActive)
+			{
+				m_warmedGpu = m_gpu;
+				m_warmedKey = warmKey;
+				m_warmupError.clear();
+				return true;
+			}
+
+			WatchAttributionIfEnabled();
+			++m_counters.warmupRuns;
+			m_warmupError.clear();
+
+			struct ScratchGuard
+			{
+				pl_gpu gpu = nullptr;
+				VpLaneProducts::WarmUpScratch s;
+				pl_tex p13RawRgba8 = nullptr;
+
+				explicit ScratchGuard(pl_gpu g) : gpu(g) {}
+				~ScratchGuard()
+				{
+					if (!gpu)
+						return;
+					if (p13RawRgba8)
+						pl_tex_destroy(gpu, &p13RawRgba8);
+					if (s.rg16)
+						pl_tex_destroy(gpu, &s.rg16);
+					if (s.rg16f)
+						pl_tex_destroy(gpu, &s.rg16f);
+					for (pl_tex& t : s.rgba32f)
+						if (t)
+							pl_tex_destroy(gpu, &t);
+					for (pl_tex& t : s.rg32f)
+						if (t)
+							pl_tex_destroy(gpu, &t);
+					if (s.tapB)
+						pl_tex_destroy(gpu, &s.tapB);
+					if (s.tapA)
+						pl_tex_destroy(gpu, &s.tapA);
+				}
+			} guard(m_gpu);
+
+			auto noteErr = [&](const std::string& msg) {
+				if (msg.empty())
+					return;
+				if (!m_warmupError.empty())
+					m_warmupError += "; ";
+				m_warmupError += msg;
+			};
+
+			bool warmOk = true;
+			constexpr int kTapEdge = VpLaneProducts::WarmUpScratch::kTapEdge;
+			constexpr int kGridEdge = VpLaneProducts::WarmUpScratch::kGridEdge;
+
+			if (anyTap)
+			{
+				const pl_fmt fR16 = VpSkeleton::PlTexBackend::FindFormat(m_gpu, VpSkeleton::TexFormat::R16);
+				const uint16_t tapZeros[kTapEdge * kTapEdge] = {};
+				guard.s.tapA = CreateWarmUpScratchTex(m_gpu, fR16, kTapEdge, kTapEdge, true, tapZeros);
+				guard.s.tapB = CreateWarmUpScratchTex(m_gpu, fR16, kTapEdge, kTapEdge, true, tapZeros);
+				if (!guard.s.tapA || !guard.s.tapB)
+				{
+					noteErr("failed to create R16 scratch tap textures");
+					warmOk = false;
+				}
+				if (static_cast<bool>(m_p13Lookup))
+				{
+					const pl_fmt fRgba8 = VpvGpu::RawRgba8Format(m_gpu);
+					const uint32_t rawZeros[kTapEdge * kTapEdge] = {};
+					guard.p13RawRgba8 = CreateWarmUpScratchTex(m_gpu, fRgba8, kTapEdge, kTapEdge, false, rawZeros);
+					if (!guard.p13RawRgba8)
+					{
+						noteErr("failed to create RGBA8 scratch texture for P13 DV tap warm-up");
+						warmOk = false;
+					}
+				}
+			}
+
+			size_t needRgba32f = 0;
+			if (p12Active)
+				needRgba32f = (std::max)(needRgba32f, size_t(1));
+			if (p10Active)
+				needRgba32f = (std::max)(needRgba32f, p10Compact ? size_t(4) : size_t(5));
+			if (p11Active)
+				needRgba32f = (std::max)(needRgba32f, p11P16 ? size_t(8) : size_t(6));
+			if (needRgba32f > 0)
+			{
+				const pl_fmt f4 = VpSkeleton::PlTexBackend::FindFormat(m_gpu, VpSkeleton::TexFormat::RGBA32F);
+				const float f4Zeros[4] = {};
+				for (size_t i = 0; i < needRgba32f; ++i)
+				{
+					guard.s.rgba32f[i] = CreateWarmUpScratchTex(m_gpu, f4, kGridEdge, kGridEdge, true, f4Zeros);
+					if (!guard.s.rgba32f[i])
+					{
+						noteErr("failed to create RGBA32F scratch output texture");
+						warmOk = false;
+						break;
+					}
+				}
+			}
+
+			if (p10Active)
+			{
+				const pl_fmt f2 = VpSkeleton::PlTexBackend::FindFormat(m_gpu, VpSkeleton::TexFormat::RG32F);
+				const float f2Zeros[2] = {};
+				for (size_t i = 0; i < 2; ++i)
+				{
+					guard.s.rg32f[i] = CreateWarmUpScratchTex(m_gpu, f2, kGridEdge, kGridEdge, true, f2Zeros);
+					if (!guard.s.rg32f[i])
+					{
+						noteErr("failed to create RG32F scratch texture for P10 warm-up");
+						warmOk = false;
+						break;
+					}
+				}
+				if (p10Compact)
+				{
+					const uint16_t u2Zeros[2] = {};
+					guard.s.rg16f = CreateWarmUpScratchTex(m_gpu, p10CompactFmtA, kGridEdge, kGridEdge, true, u2Zeros);
+					guard.s.rg16 = CreateWarmUpScratchTex(m_gpu, p10CompactFmtB, kGridEdge, kGridEdge, true, u2Zeros);
+					if (!guard.s.rg16f || !guard.s.rg16)
+					{
+						noteErr("failed to create compact split scratch textures for P10 warm-up");
+						warmOk = false;
+					}
+				}
+			}
+
+			if (anyTap && guard.s.tapA && guard.s.tapB)
+			{
+				RegionEvidence::Rect fullScratch;
+				fullScratch.left = 0;
+				fullScratch.top = 0;
+				fullScratch.right = kTapEdge;
+				fullScratch.bottom = kTapEdge;
+				if (!VpLaneProducts::ExtendTap(m_dispatch, guard.s.tapA, guard.s.tapB, fullScratch, nullptr))
+				{
+					noteErr("ExtendTap warm-up dispatch failed");
+					warmOk = false;
+				}
+				if (static_cast<bool>(m_p13Lookup))
+				{
+					if (!VpLaneProducts::BuildTapFromP13Luma(m_dispatch, guard.s.tapA, guard.s.tapB, 0u, nullptr))
+					{
+						noteErr("BuildTapFromP13Luma warm-up dispatch failed");
+						warmOk = false;
+					}
+					if (guard.p13RawRgba8 &&
+						!VpLaneProducts::BuildDvTapFromP13Raw(m_dispatch, guard.p13RawRgba8, guard.s.tapB, false, 0u, nullptr))
+					{
+						noteErr("BuildDvTapFromP13Raw warm-up dispatch failed");
+						warmOk = false;
+					}
+				}
+			}
+
+			for (const auto& kv : m_products)
+			{
+				if (!kv.second.tex)
+					continue;
+				VpLaneProducts::IProductKernel* k = KernelOf(kv.first);
+				if (!k)
+					continue;
+				std::string kErr;
+				if (!k->WarmUp(m_gpu, m_dispatch, dims, guard.s, kErr))
+				{
+					noteErr(kErr.empty() ? "kernel warm-up failed" : kErr);
+					warmOk = false;
+				}
+			}
+
+			m_warmedGpu = m_gpu;
+			m_warmedKey = warmKey;
+			if (!warmOk)
+			{
+				++m_counters.warmupFailures;
+				if (m_error.empty())
+					m_error = "shader warm-up failed: " + m_warmupError;
+			}
+			return warmOk;
 		}
 
 		pl_tex SkeletonGpuDispatcher::StaticStore::Rgba32f(const void* owner, int slot, int w, int h, const float* rgba, bool replace)
@@ -603,6 +891,9 @@ namespace Vpv
 			m_statics.Clear();   // the kernels' stand-ins and LUT (their Release asked for it; this catches the rest)
 			m_graphKey = 0;
 			m_dims = Dims{ 0, 0 };
+			m_warmedGpu = nullptr;
+			m_warmedKey = 0;
+			m_warmupError.clear();
 		}
 
 		const GpuProductTextures* SkeletonGpuDispatcher::TexturesOf(ProductId id) const
@@ -665,6 +956,9 @@ namespace Vpv
 			m_products.clear();
 			m_graphKey = 0;
 			m_dims = Dims{ 0, 0 };
+			m_warmedGpu = nullptr;
+			m_warmedKey = 0;
+			m_warmupError.clear();
 		}
 
 		uint64_t SkeletonGpuDispatcher::AllocatedBytes() const
@@ -1185,6 +1479,8 @@ namespace Vpv
 			for (const auto& kv : m_products)
 				if (!kv.second.refusal.empty())
 					out.push_back(FallbackCatalog::Engaged("skeleton_gpu", kv.second.refusal + ": the product is unavailable (readers fall back)"));
+			if (!m_warmupError.empty())
+				out.push_back(FallbackCatalog::Engaged("skeleton_gpu", "shader warm-up failed: " + m_warmupError));
 			for (const auto& k : m_kernels)
 				for (const FallbackCatalog::Decision& d : k->Fallbacks())
 					out.push_back(d);

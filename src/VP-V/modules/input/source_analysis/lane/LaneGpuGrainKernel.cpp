@@ -36,6 +36,39 @@ namespace VpLaneProducts
 		return gpu != nullptr;
 	}
 
+	bool GrainSplitKernel::WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
+		const WarmUpScratch& scratch, std::string& error)
+	{
+		if (dims.width == 0 || dims.height == 0)
+		{
+			error = "grain split warm-up: empty dimensions";
+			return false;
+		}
+		const GrainSplit::Gpu::StorageChoice choice = Choice();
+		const bool compact = choice.storage == GrainSplit::Storage::Compact;
+		GrainSplit::Gpu::WarmUpTextures wt;
+		wt.src = scratch.tapB;
+		wt.tmp = scratch.rg32f[0];
+		wt.low = scratch.rg32f[1];
+		wt.part = scratch.rgba32f[0];
+		wt.quiet = scratch.rgba32f[1];
+		wt.level = scratch.rgba32f[2];
+		wt.blocks = scratch.rgba32f[3];
+		if (compact)
+		{
+			wt.outA = scratch.rg16f;
+			wt.outB = scratch.rg16;
+		}
+		else
+			wt.outFull = scratch.rgba32f[4];
+		const int h = int(dims.height);
+		const int B = RegionEvidence::BlockSizeFor(h);
+		GrainSplit::Params law = GrainSplit::DefaultParams();
+		law.sourceBits = SourceBits();
+		return GrainSplit::Gpu::WarmUpLaneShaders(gpu, dispatch, int(dims.width), h, 0, CodeUnit(),
+			double(B) / 16.0, B, law, choice.storage, wt, error);
+	}
+
 	bool GrainSplitKernel::Step(KernelContext& c, uint32_t step)
 	{
 		GrainSplit::Gpu::Splitter& sp = c.live ? m_live : m_lane;

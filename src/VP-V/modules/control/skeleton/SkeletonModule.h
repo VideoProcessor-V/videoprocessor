@@ -345,7 +345,7 @@ namespace Vpv
 			void Teardown(const std::shared_ptr<HostState>& st, bool releaseSlot, bool gpuAlive = true);
 			void ApplyFace(HostState& st, bool wanted);   // brief C: face.mask producer / tap sink / owner fill (SkeletonModule.cpp)
 			size_t EraseExternal(const void* host);   // every external-demand entry of `host` (returns how many)
-			void Begin(HostState& st, int64_t seq);
+			void Begin(HostState& st, int64_t seq, int hintWidth = 0, int hintHeight = 0);
 			void AfterRender(HostState& st, int64_t seq, bool retireSourceFrame = true, bool retireOnly = false, uint64_t releaseFenceValue = 0, bool runPostSubmitGap = true, bool secondaryDraw = false);
 			void Refresh(HostState& st);
 			void OnCollectAhead(HostState& st, const RE::QueueView& view);

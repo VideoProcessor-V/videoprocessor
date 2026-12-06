@@ -540,5 +540,26 @@ namespace GrainSplit
 		// skipped), in that order. A test pins it: any intended change of the law bumps GrainSplit::kUnitVersion AND this pin
 		// (v3: WAIVER-P10V3-01 replaced the pre-SA2 v2 pin).
 		uint64_t FullShaderFingerprint();
+
+		// Caller-owned tiny scratch textures for WarmUpLaneShaders (never stored or destroyed by grain_split).
+		struct WarmUpTextures
+		{
+			pl_tex src = nullptr;       // R16 unorm (sampleable)
+			pl_tex tmp = nullptr;       // RG32F (sampleable | storable)
+			pl_tex low = nullptr;       // RG32F (sampleable | storable)
+			pl_tex part = nullptr;      // RGBA32F (sampleable | storable)
+			pl_tex quiet = nullptr;     // RGBA32F (sampleable | storable)
+			pl_tex level = nullptr;     // RGBA32F (sampleable | storable)
+			pl_tex blocks = nullptr;    // RGBA32F (sampleable | storable)
+			pl_tex outFull = nullptr;   // Full: RGBA32F (storable); Compact: unused
+			pl_tex outA = nullptr;      // Compact: RG16F (storable); Full: unused
+			pl_tex outB = nullptr;      // Compact: RG16 unorm (storable); Full: unused
+		};
+
+		// One-shot warm-up of the 7 Unit-5 lane compute shaders for `(w, h, B, scale, codeUnit, params, storage)`
+		// into `pl_cache` using tiny caller-owned scratch textures (1x1 workgroup per pass; zero Splitter state,
+		// product-slot, or ComputeOnce side effects). Returns false with `error` populated on failure.
+		bool WarmUpLaneShaders(pl_gpu gpu, pl_dispatch dispatch, int w, int h, int component, double codeUnit, double scale,
+			int B, const Params& params, GrainSplit::Storage storage, const WarmUpTextures& tex, std::string& error);
 	}
 }

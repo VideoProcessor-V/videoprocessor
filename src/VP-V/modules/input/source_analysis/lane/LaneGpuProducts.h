@@ -134,6 +134,22 @@ namespace VpLaneProducts
 		virtual std::string LastError() const = 0;
 	};
 
+	// Tiny temporary scratch textures owned and immediately destroyed by SkeletonGpuDispatcher during one-shot
+	// Frame-1 shader warm-up (zero product-slot writes, zero memo publication, zero retained VRAM).
+	struct WarmUpScratch
+	{
+		static constexpr int kTapEdge = 16;          // matches ExtendTap / P13 tap 16x16 compute workgroup tile edge
+		static constexpr int kGridEdge = 1;          // 1x1 block grid: single-workgroup dispatch warms the exact shader
+		static constexpr size_t kRgba32fCount = 8;   // 6 P11 outputs (u0..u5) + 2 fused P16 outputs (u6..u7) = cs_5_0 8-UAV ceiling
+
+		pl_tex tapA = nullptr;                       // R16 unorm (kTapEdge x kTapEdge, sampleable | storable)
+		pl_tex tapB = nullptr;                       // R16 unorm (kTapEdge x kTapEdge, sampleable | storable)
+		pl_tex rg32f[2] = { nullptr, nullptr };      // RG32F (kGridEdge x kGridEdge, sampleable | storable)
+		pl_tex rgba32f[kRgba32fCount] = {};          // distinct RGBA32F (kGridEdge x kGridEdge, sampleable | storable)
+		pl_tex rg16f = nullptr;                      // RG16F (kGridEdge x kGridEdge, sampleable | storable) — compact P10 split_a
+		pl_tex rg16 = nullptr;                       // RG16 unorm (kGridEdge x kGridEdge, sampleable | storable) — compact P10 split_b
+	};
+
 	// One product's kernel. All calls on the render thread, with the device the dispatcher was built on.
 	class IProductKernel
 	{
@@ -151,6 +167,19 @@ namespace VpLaneProducts
 		// Settings-generation or size change (render thread, GPU-legal phase): build LUTs, pre-warm shaders. False =
 		// the product is unavailable (LastError, shown).
 		virtual bool Prepare(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims) { (void)gpu; (void)dispatch; (void)dims; return true; }
+		// One-shot shader warm-up into pl_cache for the configured `dims` using caller-owned temporary scratch
+		// textures (zero writes to product slots, memos, registries, history, or ComputeOnce counters).
+		// Returns false with `error` set on failure; never silently swallows GPU errors.
+		virtual bool WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
+			const WarmUpScratch& scratch, std::string& error)
+		{
+			(void)gpu;
+			(void)dispatch;
+			(void)dims;
+			(void)scratch;
+			(void)error;
+			return true;
+		}
 		// Record pass `step` (0..Steps()-1) of frame c.seq. Deterministic; false (c.error set) on failure.
 		virtual bool Step(KernelContext& c, uint32_t step) = 0;
 		virtual void Release(pl_gpu gpu) = 0;
@@ -168,6 +197,7 @@ namespace VpLaneProducts
 		// CE-1: whether any consumer reads the kernel's optional extra output (the dispatcher sets it at every Configure, render
 		// thread). A kernel with no optional output ignores it; the default for a kernel nobody told is "wanted".
 		virtual void SetOptionalOutputDemand(bool wanted) { (void)wanted; }
+		virtual bool OptionalOutputWanted() const { return false; }
 		// FP3: whether a P15 / P15c node is in the lane graph, so the kernel's optional output is also wanted as a CPU summary per frame
 		// (the P16 readback + reduction of CodingEvidenceSummaryReadback.h). Set at every Configure with SetOptionalOutputDemand, render
 		// thread. A kernel without such an output ignores it; the default for a kernel nobody told is "not wanted".

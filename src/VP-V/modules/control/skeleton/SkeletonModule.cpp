@@ -4357,7 +4357,7 @@ namespace Vpv
 					st->activeRenderSeq = 0;
 				}
 				st->activeRenderSeq = static_cast<uint64_t>(c.seq);
-				Begin(*st, c.seq);
+				Begin(*st, c.seq, c.width, c.height);
 			}
 			else
 			{
@@ -4461,7 +4461,7 @@ namespace Vpv
 			PublishLaneLead(st.host, double(LowestLeadSample(st.leadMutex, st.leadWindow, nowUs_(), size)));
 		}
 
-		void SkeletonModule::Begin(HostState& st, int64_t seqIn)
+		void SkeletonModule::Begin(HostState& st, int64_t seqIn, int hintWidth, int hintHeight)
 		{
 			const uint64_t seq = static_cast<uint64_t>(seqIn);
 			const uint64_t now = nowUs_();
@@ -4500,7 +4500,14 @@ namespace Vpv
 				Refresh(st);
 				return;
 			}
-			const Dims dims{ st.srcW.load(std::memory_order_relaxed), st.srcH.load(std::memory_order_relaxed) };
+			uint32_t srcW = st.srcW.load(std::memory_order_relaxed);
+			uint32_t srcH = st.srcH.load(std::memory_order_relaxed);
+			if ((srcW == 0 || srcH == 0) && hintWidth > 0 && hintHeight > 0)
+			{
+				srcW = static_cast<uint32_t>(hintWidth);
+				srcH = static_cast<uint32_t>(hintHeight);
+			}
+			const Dims dims{ srcW, srcH };
 			if (dims.width == 0 || dims.height == 0)
 			{
 				if (std::atomic_load(&st.bundle))

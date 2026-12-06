@@ -50,6 +50,8 @@ namespace Vpv
 				uint64_t allocations = 0;        // product texture sets allocated
 				uint64_t releasesQueued = 0;     // texture sets handed to the deferred release
 				uint64_t releasesDone = 0;       // texture sets destroyed by FlushReleases / Release
+				uint64_t warmupRuns = 0;         // one-shot Frame-1 shader warm-up passes executed (at most once per config)
+				uint64_t warmupFailures = 0;     // visible count of shader warm-up failures
 			};
 
 			// G1: P13 GPU source view resolved for a frame on the render thread (zero CPU UploadTapRows when present).
@@ -147,6 +149,7 @@ namespace Vpv
 			const Counters& Stats() const { return m_counters; }
 			size_t PendingReleases() const { return m_graveyard.size(); }
 			const std::string& LastError() const { return m_error; }
+			const std::string& WarmUpError() const { return m_warmupError; }
 			std::vector<FallbackCatalog::Decision> Fallbacks() const;
 
 		private:
@@ -197,6 +200,8 @@ namespace Vpv
 			bool Fail(const std::string& why);
 			void PollTimer(ProductState& ps);
 			void NotePeakBytes();
+			uint64_t ComputeWarmUpKey(VpSkeleton::Dims dims) const;
+			bool WarmUpConfiguredShaders(VpSkeleton::Dims dims, uint64_t warmKey);
 
 			// The product store's small textures for the kernels (stand-ins, the light level LUT): created and destroyed here.
 			class StaticStore : public VpLaneProducts::IStaticTextures
@@ -232,6 +237,9 @@ namespace Vpv
 			VpSkeleton::Dims m_dims;
 			uint64_t m_graphKey = 0;
 			uint32_t m_settingsGen = 0;
+			pl_gpu m_warmedGpu = nullptr;
+			uint64_t m_warmedKey = 0;
+			std::string m_warmupError;
 			std::vector<uint16_t> m_scratch;
 			std::string m_error;
 			uint64_t m_peakBytes = 0;

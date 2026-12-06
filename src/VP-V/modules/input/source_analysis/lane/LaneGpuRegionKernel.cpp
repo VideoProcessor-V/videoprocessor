@@ -550,6 +550,73 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		return true;
 	}
 
+	bool RegionStatsKernel::WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims,
+		const WarmUpScratch& scratch, std::string& error)
+	{
+		error.clear();
+		if (!gpu || !dispatch || !scratch.tapB)
+		{
+			error = "P11 warm-up: missing GPU, dispatch, or scratch tap plane";
+			return false;
+		}
+		if (m_header.empty())
+		{
+			m_header = FusedHeaderGlsl();
+			m_body = FusedBodyGlsl();
+		}
+		if (!EnsureDummy(gpu))
+		{
+			error = "P11 warm-up: " + m_error;
+			return false;
+		}
+		const bool withP16 = m_p16Demand;
+		const size_t needOutputs = withP16 ? (kTerms + kP16Uavs) : kTerms;
+		for (size_t i = 0; i < needOutputs; ++i)
+		{
+			if (!scratch.rgba32f[i])
+			{
+				error = "P11 warm-up: missing scratch output texture";
+				return false;
+			}
+		}
+		// Derived minimum block size for the scratch tap plane (BlockSizeFor(16) = 8 <= kTapEdge = 16).
+		const int block = RegionEvidence::BlockSizeFor(WarmUpScratch::kTapEdge);
+		const int frame[2] = { block, block }, lo[2] = { 0, 0 }, hi[2] = { block, block };
+		const int transfer = m_transfer, haveSplit = 0;
+		const float vis[4] = { float(m_sdrWhite), float(m_vis.displayPeakNits), float(m_vis.kneeShare), float(m_vis.weber) };
+		const float dark = float(m_vis.darkNits);
+		const VpUnit::CodingEvidence::BitDepthLaw p16Law = VpUnit::CodingEvidence::BitDepthConfig(m_sourceBits);
+		const int p16Cfg[4] = { p16Law.codeMax, p16Law.axisScale, p16Law.minBandStep, p16Law.maxBandStep };
+		const float p16Scale = p16Law.scaleFromQ6;
+		const pl_shader_var vars[10] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
+			{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
+			{ pl_var_int("re_transfer"), &transfer, true }, { pl_var_int("re_have_split"), &haveSplit, true },
+			{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true },
+			{ pl_var_ivec4("re_p16_cfg"), p16Cfg, true }, { pl_var_float("re_p16_scale"), &p16Scale, true } };
+		const pl_shader_desc desc[10] = { VpvGpu::Sampled("re_src", scratch.tapB), VpvGpu::Sampled("re_bands", m_dummy),
+			VpvGpu::Storage("re_s0", scratch.rgba32f[0]), VpvGpu::Storage("re_s1", scratch.rgba32f[1]),
+			VpvGpu::Storage("re_s2", scratch.rgba32f[2]), VpvGpu::Storage("re_s3", scratch.rgba32f[3]),
+			VpvGpu::Storage("re_s4", scratch.rgba32f[4]), VpvGpu::Storage("re_s5", scratch.rgba32f[5]),
+			VpvGpu::Storage("re_p16_block", withP16 ? scratch.rgba32f[6] : nullptr),
+			VpvGpu::Storage("re_p16_period", withP16 ? scratch.rgba32f[7] : nullptr) };
+		const std::string p11Header = withP16 ? std::string() : HeaderGlsl();
+		const std::string p11Body = withP16 ? std::string() : BodyGlsl();
+		const char* passName = withP16 ? "VideoProcessor P11+P16 region block statistics and coding evidence"
+			: "VideoProcessor P11 region block statistics";
+		const std::string& passHeader = withP16 ? m_header : p11Header;
+		const std::string& passBody = withP16 ? m_body : p11Body;
+		const int passDescs = withP16 ? 10 : 8;
+		const int passVars = withP16 ? 10 : 8;
+		if (!VpvGpu::Pass(dispatch, passName, passHeader, passBody.c_str(),
+			desc, passDescs, vars, passVars, 1, 1, 0, 8, 8, nullptr))
+		{
+			error = withP16 ? "P11+P16 warm-up: fused stats pass failed to build or dispatch"
+				: "P11 warm-up: stats pass failed to build or dispatch";
+			return false;
+		}
+		return true;
+	}
+
 	bool RegionStatsKernel::Fail(KernelContext& c, const std::string& why)
 	{
 		m_error = why;

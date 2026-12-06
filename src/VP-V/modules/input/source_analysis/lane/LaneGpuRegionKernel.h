@@ -38,6 +38,8 @@ namespace VpLaneProducts
 		bool NeedsTap() const override { return true; }
 		void SetStaticTextures(IStaticTextures* store) override { m_store = store; }
 		bool Prepare(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims) override;
+		bool WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
+			const WarmUpScratch& scratch, std::string& error) override;
 		bool Step(KernelContext& c, uint32_t step) override;
 		void Release(pl_gpu gpu) override;
 		void Abandon() override;
@@ -47,6 +49,7 @@ namespace VpLaneProducts
 		std::vector<FallbackCatalog::Decision> Fallbacks() const override;
 		// CE-1: false = a P11-only pass (u0..u5 unchanged), no P16 slot, nothing published; the pool is released at once.
 		void SetOptionalOutputDemand(bool wanted) override;
+		bool OptionalOutputWanted() const override { return m_p16Demand; }
 		// FP3: also read the fused P16 grids back and reduce them to the per-frame CPU summary (SummaryRegistry); only while the P16 pass runs.
 		void SetSummaryDemand(bool wanted) override;
 		bool SummaryWanted() const { return m_summaryDemand; }

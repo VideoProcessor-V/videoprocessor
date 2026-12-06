@@ -562,7 +562,9 @@ namespace RendererExtension
 		return base;
 	}
 	// A per-frame phase with no payload (e.g. Begin: the frame about to be rendered). True = handled.
-	inline bool NotifyFrame(FramePhase phase, const void* host, int64_t seq, int64_t generation = 0) noexcept
+	// Optional native frame dimensions (width/height, 0 = unset) let Begin-phase modules configure synchronously on Frame 1.
+	inline bool NotifyFrame(FramePhase phase, const void* host, int64_t seq, int64_t generation = 0,
+		int width = 0, int height = 0) noexcept
 	{
 		if (!Any()) return false;
 		FrameContext c;
@@ -570,6 +572,8 @@ namespace RendererExtension
 		c.phase = phase;
 		c.seq = seq;
 		c.generation = generation;
+		c.width = width;
+		c.height = height;
 		return Frame(c);
 	}
 	// Entrance (fan-out; render thread, renderMutex held, before the frame's hook list is built): the point where the

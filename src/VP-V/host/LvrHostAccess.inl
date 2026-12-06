@@ -2460,10 +2460,15 @@ void VpvHostAccess::OnFrameDequeued(
 			DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 				static_cast<unsigned long long>(s->shaderCompile.Snapshot().renderCompiles));
 	}
+	const int frameW = (state && state->displayMode) ? static_cast<int>(state->displayMode->FrameWidth()) : 0;
+	const int frameH = (state && state->displayMode) ? static_cast<int>(state->displayMode->FrameHeight()) : 0;
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
 		s,
-		static_cast<int64_t>(sourceSequence));
+		static_cast<int64_t>(sourceSequence),
+		0,
+		frameW,
+		frameH);
 	if (dequeuedMeta.gapBefore)
 	{
 		RendererExtension::NotifyQueue(

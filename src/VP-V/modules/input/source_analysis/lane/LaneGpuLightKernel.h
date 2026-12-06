@@ -99,6 +99,8 @@ namespace VpLaneProducts
 		// Builds the LUT (CPU) and uploads it; forgets the frame history (a size or settings change resets the one-pole).
 		void SetStaticTextures(IStaticTextures* store) override { m_store = store; }
 		bool Prepare(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims) override;
+		bool WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims,
+			const WarmUpScratch& scratch, std::string& error) override;
 		bool Step(KernelContext& c, uint32_t step) override;
 		void Release(pl_gpu gpu) override;
 		std::string LastError() const override { return m_error; }

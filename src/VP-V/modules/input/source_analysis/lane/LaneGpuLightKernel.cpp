@@ -155,6 +155,38 @@ namespace VpLaneProducts
 		return true;
 	}
 
+	bool LightLevelKernel::WarmUp(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims,
+		const WarmUpScratch& scratch, std::string& error)
+	{
+		error.clear();
+		if (!gpu || !dispatch || !scratch.rgba32f[0])
+		{
+			error = "P12 warm-up: missing GPU, dispatch, or scratch output texture";
+			return false;
+		}
+		if (m_header.empty())
+		{
+			m_header = HeaderGlsl();
+			m_body = BodyGlsl();
+		}
+		if (!EnsureDummy(gpu) || !EnsureLut(gpu))
+		{
+			error = "P12 warm-up: " + m_error;
+			return false;
+		}
+		// ll_mode and ll_reset are dynamic uniform ints (not compile-time #defines), so one dispatch warms
+		// the single "VideoProcessor P12 light level blocks" shader for both ll_mode=0 and ll_mode=1.
+		const PassIn in = { dispatch, nullptr, WarmUpScratch::kGridEdge, WarmUpScratch::kGridEdge,
+			m_dummy[0], m_dummy[1], m_dummy[2], m_dummy[3], scratch.rgba32f[0],
+			0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0, 1, 0 };
+		if (!RunPass(in))
+		{
+			error = "P12 warm-up: the block pass failed to build or dispatch";
+			return false;
+		}
+		return true;
+	}
+
 	bool LightLevelKernel::Fail(KernelContext& c, const std::string& why)
 	{
 		m_error = why;
