@@ -1564,17 +1564,27 @@ namespace VpvHostStore
 		catch (...)
 		{
 		}
+		const void* const implHost = doomed.get();
 		// Destroy outside StoreMutex so destructors/callbacks cannot deadlock on StoreMutex.
 		doomed.reset();
-		// The hub keys its host entry, Original-pathway fact, fix switches and current frame by this address: forget them
-		// here so every DestroyImpl-only branch (not just GpuReleased) leaves nothing behind. Idempotent. A host the hub still
-		// holds as gpuLive was freed without GpuReleased: said once per destroy, never silent.
+		// The hub keys its host entry, Original-pathway fact, fix switches and current frame by the ImplState address
+		// (NotifyLifecycle / NotifyFrame pass ImplState*): forget implHost here so every DestroyImpl-only branch (not
+		// just GpuReleased) leaves nothing behind. Idempotent. A host the hub still holds as gpuLive was freed without
+		// GpuReleased: said once per destroy, never silent.
 		try
 		{
 			auto& hub = Vpv::Hub::ExtensionHub::Instance();
-			if (hub.HasHost(billImpl))
+			if (implHost != nullptr)
+			{
+				if (hub.HasHost(implHost))
+					DebugLog::Log("VP-V host %p destroyed without GpuReleased", implHost);
+				hub.ForgetHost(implHost);
+			}
+			if (billImpl != implHost && hub.HasHost(billImpl))
+			{
 				DebugLog::Log("VP-V host %p destroyed without GpuReleased", billImpl);
-			hub.ForgetHost(billImpl);
+				hub.ForgetHost(billImpl);
+			}
 		}
 		catch (...)
 		{

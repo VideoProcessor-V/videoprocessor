@@ -2798,6 +2798,13 @@ namespace VpMotion
 			s.lastRefusal = why;
 	}
 
+	bool VectorEngine::HasLaneAheadAtRender(uint64_t from, uint64_t to) const
+	{
+		if (!laneAhead_ || !laneAhead_->work || !laneAhead_->ring)
+			return false;
+		return laneAhead_->ring->Holds(from, to) && laneAhead_->engine.MadeHere(from, to);
+	}
+
 	bool VectorEngine::ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot)
 	{
 		if (slot != nullptr)

@@ -188,6 +188,18 @@ namespace VpContrastRecoveryWarmup
 		return false;
 	}
 
+#if defined(VP_LIBPLACEBO_BETA)
+	// Matches libplacebo colorspace.c:2319 film_strength clamp [0.0, 2.0] (NaN -> 0.0).
+	inline float ClampFilmStrength(float strength)
+	{
+		if (!(strength >= 0.0f))
+			return 0.0f;
+		if (strength > 2.0f)
+			return 2.0f;
+		return strength;
+	}
+#endif
+
 	// Builds the full warm-up contract from the finalized live frame, render parameters, and hook chain.
 	inline Contract BuildContract(unsigned long long revision, const pl_frame& source, const pl_frame& target,
 		const pl_render_params& params, const pl_hook* const* hooks, int numHooks,
@@ -218,7 +230,7 @@ namespace VpContrastRecoveryWarmup
 		c.contrastRecoveryValue = (params.dynamic_constants || !targetActive) ? 0.0 : static_cast<double>(effRecovery);
 		c.showClipping = cm.show_clipping;
 #if defined(VP_LIBPLACEBO_BETA)
-		c.filmStrength = static_cast<double>(cm.film_strength);
+		c.filmStrength = static_cast<double>(ClampFilmStrength(cm.film_strength));
 		c.vpGamutCompression = cm.vp_gamut_compression;
 		c.masteringClip = static_cast<double>(cm.mastering_clip);
 		c.dynamicTarget = cm.dynamic_target;
@@ -891,18 +903,6 @@ namespace VpContrastRecoveryWarmup
 			gate.Evaluate(false, std::string(), std::string(), Status::Missing, 0.0);
 			Publish(out, std::string());
 		}
-
-#if defined(VP_LIBPLACEBO_BETA)
-		// Matches libplacebo colorspace.c:2319 film_strength clamp [0.0, 2.0] (NaN -> 0.0).
-		static float ClampFilmStrength(float strength)
-		{
-			if (!(strength >= 0.0f))
-				return 0.0f;
-			if (strength > 2.0f)
-				return 2.0f;
-			return strength;
-		}
-#endif
 
 		void RecordFilmStrength(float clampedStrength)
 		{

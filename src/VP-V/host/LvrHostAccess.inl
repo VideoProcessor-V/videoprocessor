@@ -66,6 +66,7 @@
 #include <VP-V/host/VpvSceneTestHost.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/control/config/VpvSettingsDump.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
@@ -82,6 +83,18 @@ namespace
 	inline bool OriginalPathwayOf(const void* h) noexcept
 	{
 		return VpvHostAccess::IsOriginalPathway(h);
+	}
+
+	inline void ClearSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* owner)
+	{
+		if (!sa.billSceneDemandActive)
+			return;
+		if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+			if (sa.billSceneDemandHost != nullptr)
+				demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
+		sa.billSceneDemandActive = false;
+		sa.billSceneDemandHost = nullptr;
+		sa.billSceneDemandErasures = 0;
 	}
 }
 
@@ -1600,6 +1613,16 @@ void VpvHostAccess::OnQueueFlush(
 bool VpvHostAccess::ConsumeSceneDetectorSentinel(void* h) noexcept
 {
 	ImplState* s = VpvHostStore::FindImpl(h);
+	if (s)
+	{
+		try
+		{
+			ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
+		}
+		catch (...)
+		{
+		}
+	}
 	if (s && s->vpv.sourceAnalysis.sceneDetectorSentinelArmed)
 	{
 		s->vpv.sourceAnalysis.sceneDetectorSentinelArmed = false;
@@ -1684,6 +1707,14 @@ bool VpvHostAccess::HasRendererStateForTest(const LibplaceboVideoRenderer& r) no
 
 void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
 {
+	try
+	{
+		if (ImplState* s = VpvHostStore::FindImpl(h))
+			ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
+	}
+	catch (...)
+	{
+	}
 	VpvHostStore::DestroyImpl(h);
 	std::unique_ptr<VpvSceneTestHost> doomedHost;
 	try
@@ -2407,11 +2438,16 @@ void VpvHostAccess::OnFrameDequeued(
 	s->passTimerHook.AttachCompileCounter(originalOnDequeue ? nullptr : &s->shaderCompile, originalOnDequeue ? nullptr : s->cache);
 	if (!originalOnDequeue)
 	{
+		// Close any leaked open window BEFORE adopting worker warm-up blobs so adopted worker shaders can never
+		// be billed to the leaked window as render compiles.
+		ShaderCompileCounter::FrameResult leakedCompile = s->shaderCompile.CloseLeakedWindow(s->cache);
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 		s->contrastRecoveryWarmup.Adopt(s->shaderCompile, s->cache);
 		// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
-		ShaderCompileCounter::FrameResult leakedCompile;
-		const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache, &leakedCompile, sourceSequence);
+		ShaderCompileCounter::FrameResult beginLeaked;
+		const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache, &beginLeaked, sourceSequence);
+		if (!leakedCompile.grew && beginLeaked.grew)
+			leakedCompile = beginLeaked;
 		if (leakedCompile.logLine)
 			DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(
 				leakedCompile.added, static_cast<unsigned long long>(leakedCompile.sequence), leakedCompile.stages).c_str());
@@ -2795,18 +2831,6 @@ namespace
 		sa.billSceneDemandActive = true;
 		sa.billSceneDemandHost = host;
 		sa.billSceneDemandErasures = before;
-	}
-
-	void ClearSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* owner)
-	{
-		if (!sa.billSceneDemandActive)
-			return;
-		if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
-			if (sa.billSceneDemandHost != nullptr)
-				demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
-		sa.billSceneDemandActive = false;
-		sa.billSceneDemandHost = nullptr;
-		sa.billSceneDemandErasures = 0;
 	}
 
 	SceneDetectorResult ReleaseSceneSeamDemandOnOriginal(const void* h)

@@ -500,15 +500,13 @@ namespace VpRebase
 			e.sets.push_back(stamped);
 		}
 
-		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex, int texW, int texH)
+		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex, int texW, int texH, const void* host)
 		{
 			if (seq == 0u || planeIndex < 0 || planeIndex >= 4 || tex == nullptr)
 				return false;
 			State& st = HubState();
 			std::lock_guard<std::mutex> lk(st.mutex);
-			for (const auto& kv : st.rebased)
-			{
-				const RebasedEntry& entry = kv.second;
+			auto entryMatches = [&](const RebasedEntry& entry) -> bool {
 				for (const StampedSet& s : entry.sets)
 				{
 					if (s.set && s.set->seq == seq && planeIndex < s.set->planes
@@ -517,6 +515,17 @@ namespace VpRebase
 							|| (texW > 0 && texH > 0 && s.w[planeIndex] == texW && s.h[planeIndex] == texH)))
 						return true;
 				}
+				return false;
+			};
+			if (host != nullptr)
+			{
+				const auto it = st.rebased.find(host);
+				return it != st.rebased.end() && entryMatches(it->second);
+			}
+			for (const auto& kv : st.rebased)
+			{
+				if (entryMatches(kv.second))
+					return true;
 			}
 			return false;
 		}

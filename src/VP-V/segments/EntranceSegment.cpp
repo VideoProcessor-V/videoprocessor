@@ -1262,6 +1262,8 @@ namespace EntranceSegment
 				detailPulseParams.planeLines = planeLines;
 				textureRestoreParams.planeLines = planeLines;
 			}
+			vpDebandParams.fieldScale = 1.0 / safeFy;
+			vpDebandParams.fieldScaleX = 1.0 / safeFx;
 			detailPulseParams.fieldScale = 1.0 / safeFy;
 			detailPulseParams.fieldScaleX = 1.0 / safeFx;
 			textureRestoreParams.fieldScale = 1.0 / safeFy;
@@ -1393,7 +1395,12 @@ namespace EntranceSegment
 			const pl_dispatch dispatch = host.Dispatch();
 			pl_frame rebasedFrom{};
 			run.ready = applyRebase(host.Gpu(), dispatch, frame, rebasedFrom, SourceRebase::Module::kSlotCrossfade);
-			if (run.ready) frame = rebasedFrom;
+			if (run.ready)
+			{
+				frame = rebasedFrom;
+				VpRebase::OwnerFills::PublishRebasedPlanes(p6RunnerHost, run.pictureSequence, frame,
+					SourceRebase::Module::kSlotCrossfade, entranceGeneration);
+			}
 		}
 	}
 
@@ -1421,7 +1428,7 @@ namespace EntranceSegment
 				debandFailLogged = debander.LastError();
 			}
 		};
-		auto syncDebandProductFallback = [&](const char* productId)
+		auto syncDebandProductFallback = [&](const char* productId, bool syncGrainMissing)
 		{
 			const std::string pWhy = debander.ProductFallbackReason();
 			if (!pWhy.empty())
@@ -1431,6 +1438,8 @@ namespace EntranceSegment
 			}
 			else
 				host.ReleaseFallback(productId);
+			if (!syncGrainMissing)
+				return;
 			// CF-D A: a plane returned unchanged for want of the shared grain products is shown (released by the next fully served Apply).
 			const FallbackCatalog::Decision gd = FallbackCatalog::DebandGrainProductsMissing(debander.GrainProductsMissingReason());
 			if (gd.engaged)
@@ -1476,7 +1485,7 @@ namespace EntranceSegment
 			{
 				frame = debanded;
 				run.debandRan = true;
-				syncDebandProductFallback("product.debander");
+				syncDebandProductFallback("product.debander", true);
 				syncDebandCropNote();
 			}
 			else
@@ -1498,11 +1507,20 @@ namespace EntranceSegment
 			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 			p.sequence = run.pictureSequence;
 			p.memo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, run.pictureSequence).memo.get() : nullptr;
+			if (run.factorX != rebaseFactorX() || run.factorY != rebaseFactor())
+			{
+				const double safeFx = run.factorX > 0.0 ? run.factorX : 1.0;
+				const double safeFy = run.factorY > 0.0 ? run.factorY : 1.0;
+				const double ratio = rebaseFactor() > 0.0 ? safeFy / rebaseFactor() : 1.0;
+				p.radiusScale = vpDebandParams.radiusScale * ratio;
+				p.fieldScale = 1.0 / safeFy;
+				p.fieldScaleX = 1.0 / safeFx;
+			}
 			if (debander.Apply(gpu, dispatch, frame, p, debanded, 1))
 			{
 				frame = debanded;
 				run.debandRan = true;
-				syncDebandProductFallback("product.debander.extra");
+				syncDebandProductFallback("product.debander.extra", false);
 			}
 			else
 			{
@@ -1512,9 +1530,13 @@ namespace EntranceSegment
 			return;
 		}
 		// Hunt 3 (crossfade lead): the path being left keeps VP's debander (its crossfade slot),
-		// at its own geometry.
-		const double ratio = rebaseFactor() > 0.0 ? run.factorY / rebaseFactor() : 1.0;
+		// at its own geometry (both radiusScale and fieldScale/fieldScaleX from run's own factors).
+		const double safeFx = run.factorX > 0.0 ? run.factorX : 1.0;
+		const double safeFy = run.factorY > 0.0 ? run.factorY : 1.0;
+		const double ratio = rebaseFactor() > 0.0 ? safeFy / rebaseFactor() : 1.0;
 		p.radiusScale = vpDebandParams.radiusScale * ratio;
+		p.fieldScale = 1.0 / safeFy;
+		p.fieldScaleX = 1.0 / safeFx;
 		if (debander.Apply(gpu, dispatch, frame, p, debanded, VpDebander::Module::kSlotCrossfade))
 		{
 			frame = debanded;

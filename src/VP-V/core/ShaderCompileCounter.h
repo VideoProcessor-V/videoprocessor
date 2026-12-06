@@ -68,6 +68,18 @@ public:
 		std::vector<StageGrowth> stages;   // who the growth is charged to, in order of each stage's first growth; only when `grew`
 	};
 
+	// Render thread: closes a leaked open window (a previous frame that never reached FrameEnd) without latching
+	// firstClosed_, so adopted worker shaders or later work cannot be attributed to the leaked window.
+	FrameResult CloseLeakedWindow(pl_cache cache)
+	{
+		if (!cache || !open_)
+			return FrameResult();
+		const unsigned long long leakedSeq = hasOpenSeq_
+			? openSeq_
+			: static_cast<unsigned long long>(lastGrowthSeq_.load(std::memory_order_relaxed));
+		return FrameEnd(cache, leakedSeq, false);
+	}
+
 	// Render thread, at the dequeue. A window still open (a frame dequeued without FrameEnd) is closed first (without
 	// latching firstClosed_ so an aborted Frame 1 cannot prematurely latch it) and its FrameResult is returned via
 	// `leakedClosed` when non-null so the caller can log it; growth since the previous frame end (render-thread work
@@ -85,10 +97,7 @@ public:
 		cache_ = cache;
 		if (open_)
 		{
-			const unsigned long long leakedSeq = hasOpenSeq_
-				? openSeq_
-				: static_cast<unsigned long long>(lastGrowthSeq_.load(std::memory_order_relaxed));
-			const FrameResult leaked = FrameEnd(cache, leakedSeq, false);
+			const FrameResult leaked = CloseLeakedWindow(cache);
 			if (leakedClosed)
 				*leakedClosed = leaked;
 		}
@@ -124,6 +133,12 @@ public:
 			hasOpenSeq_ = false;
 			result = Judge(begin_, now, beginActive_, beginGeneration_, sourceSeq);
 		}
+		else if (hasLast_)
+		{
+			// Follow-up draw of the same dequeued frame (e.g. motionDraw >= 1 after motionDraw == 0 closed the
+			// window in AfterPresent): count growth since lastEnd_ instead of silently discarding it.
+			result = Judge(lastEnd_, now, lastEndActive_, lastEndGeneration_, sourceSeq);
+		}
 		FinishStages(result);
 		if (wasOpen && latchFirst)
 			firstClosed_ = true;   // growth judged from here on (gaps included) counts as "after the first frame"
@@ -156,6 +171,8 @@ public:
 		if (!shared || !data || size == 0)
 			return 0;
 		cache_ = shared;
+		if (open_)
+			CloseLeakedWindow(shared);
 		Attribute(Read(shared), kUnmarkedStage, false);
 		const FrameResult gap = CountGap(shared);
 		FrameResult unlogged = gap;

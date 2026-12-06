@@ -4,6 +4,7 @@
 #include <VP-V/modules/repair/deband/VpDebander.h>
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
+#include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
@@ -728,8 +729,9 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// CF-D D2 / D3: a re-based plane (field scale != 1) asks the grain owners at the stage after scaling.rebase (their planes are the
 			// re-base stage's published ones); a one-plane RGB frame is served per component (kBandMemo) and by its luma-equivalent Y' (P11 / P12).
 			const bool rebasedPlane = params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0);
+			const void* const frameHost = Vpv::Hub::ThisThreadFrame().host;
 			const bool useRebasedStage = rebasedPlane
-				&& (mainFrame || VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in, w, h));
+				&& (mainFrame || VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in, w, h, frameHost));
 			const uint8_t planeStage = useRebasedStage ? VpRebase::OwnerFills::RebasedStage() : uint8_t(0);
 			const bool rgbPlane = !ycbcr && source.repr.sys == PL_COLOR_SYSTEM_RGB && plane == 0 && source.num_planes == 1
 				&& in->params.format != nullptr && in->params.format->num_components >= 3;

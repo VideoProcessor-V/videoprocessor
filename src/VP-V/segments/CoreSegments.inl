@@ -65,6 +65,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			ReleaseFallback(id);
 		passTimerHook.AttachCompileCounter(nullptr, nullptr);
 		shaderCompile.Disarm();
+		ClearSceneSeamDemand(vpv.sourceAnalysis, this);
 		vectorEngine.motionAheadP1BypassShown = false;
 		vectorEngine.motionAheadP1WaitSeq = 0;
 		vectorEngine.motionAheadP1WaitPasses = 0;

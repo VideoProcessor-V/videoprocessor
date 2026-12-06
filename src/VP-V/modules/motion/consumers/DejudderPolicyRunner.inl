@@ -347,10 +347,10 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// A's mask and the grain are ready, and B's planes are the ahead ones.
 	// E12 (B3-Z Z2): a hit only for an entry made in the current epoch, stamped with the entry's own epoch.
 	// CFA-3B: a pair the post-present slot made (P3 once per queued pair): only the ESTIMATE is skipped below; B is uploaded for the render as for any
-	// pair (synthesis and the occlusion fill read those textures). A miss estimates here as today, counted by the slot's last reason.
-	int laneAheadSlot = -1;
-	const bool laneAheadHit = vectorEngine.ConsumeLaneAheadAtRender(sourceSequence, nextSourceSequence, motionValidity.Epoch(), &laneAheadSlot);
-	if (!laneAheadHit && dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
+	// pair (synthesis and the occlusion fill read those textures). Peek first so a held/upload-failed draw never discards the ring entry or bumps
+	// m_renderSaved; render-side dejudderAhead still owns entries not made by the slot.
+	const bool laneAheadPending = vectorEngine.HasLaneAheadAtRender(sourceSequence, nextSourceSequence);
+	if (!laneAheadPending && dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
 	{
 		std::swap(dejudderNextTextures[0], dejudderAheadTextures[0]);
 		std::swap(dejudderNextTextures[1], dejudderAheadTextures[1]);
@@ -390,8 +390,9 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	b = a;
 	b.luma = dejudderNextTextures[0];
 	b.chroma = dejudderRgbLuma ? nullptr : dejudderNextTextures[1];
+	int laneAheadSlot = -1;
 	const uint64_t estimateEpoch = motionValidity.Epoch();
-	if (laneAheadHit)   // the slot made (A, B): the matcher's live outputs hold it; the epoch is the one Consume just checked
+	if (vectorEngine.ConsumeLaneAheadAtRender(sourceSequence, nextSourceSequence, estimateEpoch, &laneAheadSlot))
 	{
 		if (analysisEstimate)
 			++vectorEngine.WorkCounters().analysisEstimates;

@@ -162,11 +162,16 @@ namespace Vpv
 					state.gpuLive = true;
 				}
 			}
-			if (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown)
+			const bool deferTeardown =
+				f.kind == RE::Lifecycle::GpuReleased
+				|| f.kind == RE::Lifecycle::Shutdown
+				|| (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0);
+			if (deferTeardown)
 			{
-				// Teardown order: dependent modules (e.g. P12CropModule) drop pinned OwnerGpuDevice textures BEFORE
-				// "skeleton" detaches OwnerGpuDevice and joins lane workers; "input.capture" closes EarlyUpload AFTER
-				// both "vector_engine" and "skeleton" have joined workers (LOW-3); "compute_once" reports/resets last.
+				// Teardown order (GpuReleased, Shutdown, and live VP-V -> Original switch): dependent modules
+				// (e.g. P12CropModule) drop pinned OwnerGpuDevice textures BEFORE "skeleton" detaches OwnerGpuDevice
+				// and joins lane workers; "input.capture" closes EarlyUpload AFTER both "vector_engine" and "skeleton"
+				// have joined workers (LOW-3); "compute_once" reports/resets last.
 				ISkeletonModule* deferredSkeleton = nullptr;
 				ISkeletonModule* deferredCapture = nullptr;
 				ISkeletonModule* deferredComputeOnce = nullptr;

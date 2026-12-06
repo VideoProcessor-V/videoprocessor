@@ -474,6 +474,8 @@ namespace VpMotion
 		// the analysis-lane raise "P3 ahead" only while the key resolves on, the matcher runs and the pathway is VP-V.
 		void NoteHostLaneAhead(const std::string& key, bool originalPathway, bool liveOutputsHeldForRepeats = false);
 		void UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway);
+		// Read-only peek: true when the post-present slot holds (from, to) in the shared ring (no consume, no counter change).
+		bool HasLaneAheadAtRender(uint64_t from, uint64_t to) const;
 		// The render frame's estimate of (from, to): true = the slot made it (taken from the ring; `*slot` is its host slot; the render skips
 		// ONLY the estimate), false = estimate now (counted with the slot's last reason). False and uncounted for a pair the slot did not make.
 		bool ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot = nullptr);
