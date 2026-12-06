@@ -7,6 +7,7 @@
 // lane form (tap bands, extend, kernel steps) equals the live form texel for texel.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/GpuProductCost.h>
@@ -14,16 +15,20 @@
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
+#include <libplacebo/cache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1095,6 +1100,792 @@ namespace VideoProcessorTest
 			const bool namesSeq9 = std::find(nonBlit.uncarried.begin(), nonBlit.uncarried.end(), p10Seq9) != nonBlit.uncarried.end();
 			Assert::IsTrue(namesSeq9, L"Rule 4 [H1]: the uncarried list names P10 seq 9");
 			Assert::IsTrue(nonBlit.fallbacks > 0u, L"Rule 4 [H1]: the refusal is a visible Fallbacks entry");
+		}
+
+		// PROD-5 independent adversarial Red-Team GPU test (Rule 8):
+		// One-shot Frame-1 shader warm-up in SkeletonGpuDispatcher::Configure compiles active kernels (ExtendTap,
+		// P10 GrainSplit Compact, P11 RegionStats, P12 LightLevel) into pl_cache on Frame 1 WITHOUT a Frame-1 source tap,
+		// publishes zero dummy product slots / registries / ComputeOnce entries, retains zero scratch VRAM, does not
+		// re-run on unchanged Frame 2 Configure, and yields ZERO new pl_cache objects during real Frame 2/3 DispatchLive
+		// (P12 in BOTH ll_mode = 1 fallback AND ll_mode = 0 full mode + ExtendTap + P10 + P11).
+		// Negative control (same GPU + fresh cold pl_cache + fresh pl_dispatch, without Configure warm-up): proves
+		// ExtendTap, P11, and P12 each genuinely increase pl_cache_objects(cache) by > 0 on a cold cache.
+		// Release/reconfigure check: Release() leaves zero GPU leaks and re-configuring on new dims re-runs warm-up.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FrameOneShaderWarmUpCompilesIntoCacheAndEliminatesFrameTwoCompiles)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FrameOneShaderWarmUpCompilesIntoCacheAndEliminatesFrameTwoCompiles)
+		{
+			struct OwnedPlCache
+			{
+				pl_cache cache = nullptr;
+				OwnedPlCache()
+				{
+					pl_cache_params params{};
+					cache = pl_cache_create(&params);
+				}
+				~OwnedPlCache() { pl_cache_destroy(&cache); }
+				OwnedPlCache(const OwnedPlCache&) = delete;
+				OwnedPlCache& operator=(const OwnedPlCache&) = delete;
+			};
+
+			struct AttachPlCache
+			{
+				pl_gpu gpu = nullptr;
+				AttachPlCache(pl_gpu g, pl_cache c) : gpu(g) { pl_gpu_set_cache(gpu, c); }
+				~AttachPlCache() { if (gpu) pl_gpu_set_cache(gpu, nullptr); }
+				AttachPlCache(const AttachPlCache&) = delete;
+				AttachPlCache& operator=(const AttachPlCache&) = delete;
+			};
+
+			struct ComputeOnceScope
+			{
+				bool prevEnabled = false;
+				ComputeOnceScope()
+				{
+					prevEnabled = ComputeOnce::Enabled();
+					ComputeOnce::Global().Reset();
+					ComputeOnce::SetEnabled(true);
+				}
+				~ComputeOnceScope()
+				{
+					ComputeOnce::Global().Reset();
+					ComputeOnce::SetEnabled(prevEnabled);
+				}
+				ComputeOnceScope(const ComputeOnceScope&) = delete;
+				ComputeOnceScope& operator=(const ComputeOnceScope&) = delete;
+			};
+
+			struct GpuRegistryClearGuard
+			{
+				const void* host = nullptr;
+				explicit GpuRegistryClearGuard(const void* h) : host(h)
+				{
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+				}
+				~GpuRegistryClearGuard()
+				{
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+				}
+			};
+
+			struct ColdStaticStore : VpLaneProducts::IStaticTextures
+			{
+				pl_gpu gpu = nullptr;
+				std::map<std::pair<const void*, int>, pl_tex> textures;
+				std::string err;
+
+				explicit ColdStaticStore(pl_gpu g) : gpu(g) {}
+				~ColdStaticStore() { Clear(); }
+
+				pl_tex Rgba32f(const void* owner, int slot, int w, int h, const float* rgba, bool replace) override
+				{
+					err.clear();
+					const auto key = std::make_pair(owner, slot);
+					auto it = textures.find(key);
+					if (it != textures.end() && it->second && !replace)
+						return it->second;
+					if (it != textures.end() && it->second)
+					{
+						pl_tex_destroy(gpu, &it->second);
+						textures.erase(it);
+					}
+					pl_tex_params tp{};
+					tp.w = w;
+					tp.h = h;
+					tp.format = PlTexBackend::FindFormat(gpu, TexFormat::RGBA32F);
+					tp.sampleable = true;
+					tp.initial_data = rgba;
+					pl_tex t = tp.format ? pl_tex_create(gpu, &tp) : nullptr;
+					if (!t)
+					{
+						err = "failed to create RGBA32F static texture";
+						return nullptr;
+					}
+					textures[key] = t;
+					return t;
+				}
+
+				void Forget(const void* owner) override
+				{
+					for (auto it = textures.begin(); it != textures.end();)
+					{
+						if (it->first.first == owner)
+						{
+							if (it->second)
+								pl_tex_destroy(gpu, &it->second);
+							it = textures.erase(it);
+						}
+						else
+							++it;
+					}
+				}
+
+				std::string LastError() const override { return err; }
+
+				void Clear()
+				{
+					for (auto& kv : textures)
+						if (kv.second)
+							pl_tex_destroy(gpu, &kv.second);
+					textures.clear();
+				}
+			};
+
+			struct TexListGuard
+			{
+				pl_gpu gpu = nullptr;
+				std::vector<pl_tex> items;
+				explicit TexListGuard(pl_gpu g) : gpu(g) {}
+				~TexListGuard()
+				{
+					for (pl_tex& t : items)
+						if (t)
+							pl_tex_destroy(gpu, &t);
+				}
+				pl_tex AddFormat(TexFormat fmt, int w, int h)
+				{
+					pl_tex_params tp{};
+					tp.w = w;
+					tp.h = h;
+					tp.format = PlTexBackend::FindFormat(gpu, fmt);
+					tp.sampleable = true;
+					tp.storable = true;
+					Assert::IsNotNull(tp.format, L"texture format unavailable");
+					pl_tex t = pl_tex_create(gpu, &tp);
+					Assert::IsNotNull(t, L"failed to create texture");
+					items.push_back(t);
+					return t;
+				}
+				pl_tex AddRgba32f(int w, int h)
+				{
+					return AddFormat(TexFormat::RGBA32F, w, h);
+				}
+				pl_tex AddR16(int w, int h)
+				{
+					pl_tex_params tp{};
+					tp.w = w;
+					tp.h = h;
+					tp.format = PlTexBackend::FindFormat(gpu, TexFormat::R16);
+					tp.sampleable = true;
+					tp.storable = true;
+					tp.host_writable = true;
+					Assert::IsNotNull(tp.format, L"R16 format unavailable");
+					pl_tex t = pl_tex_create(gpu, &tp);
+					Assert::IsNotNull(t, L"failed to create R16 texture");
+					items.push_back(t);
+					return t;
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu, L"fixture GPU must be non-null");
+
+			const Dims dims{ 320u, 768u };
+			const Dims dims2{ 192u, 768u };
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+			ConsumerDecl consumer;
+			consumer.id = 1;
+			consumer.name = "prod5 warmup red test";
+			AddConsume(consumer, kP12LightLevel);
+
+			CardProfile card;
+			card.vramBudgetBytes = 8ull << 30;
+			card.vramUsageBytes = 1ull << 30;
+			card.systemRamFreeBytes = 8ull << 30;
+			card.measured = true;
+
+			LaneSettings laneSettings;
+			laneSettings.mode = LaneSettings::Mode::On;
+
+			int fakeHost = 0;
+			GpuRegistryClearGuard p16Guard(&fakeHost);
+
+			// ---- Protected leg: Frame-1 one-shot warm-up without a Frame-1 source tap -> zero Frame-2/3 compiles ----
+			{
+				OwnedPlCache warmCache;
+				AttachPlCache attachWarm(gpu, warmCache.cache);
+				Assert::AreEqual(0, pl_cache_objects(warmCache.cache), L"fresh pl_cache starts empty");
+
+				VpIndicator::Indicator ind;
+				uint64_t fakeClockUs = 100000u;
+				AnalysisLane lane(&ind, [&fakeClockUs]() { fakeClockUs += 100u; return fakeClockUs; });
+				lane.RegisterCpuLiveCompute(kP1HalfLuma,
+					[](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&,
+						uint8_t* dst, size_t n) {
+						return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+					});
+				lane.RegisterCpuLiveCompute(kP4SourceStats,
+					[dims](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in,
+						uint8_t* dst, size_t n) {
+						return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], dims, dst, n);
+					});
+
+				SkeletonGpuDispatcher disp(gpu, true);
+				Assert::IsTrue(disp.Valid(), L"dispatcher created on test GPU");
+				auto* p10Kernel = new VpLaneProducts::GrainSplitKernel(GrainSplit::Storage::Compact);
+				auto* p11Kernel = new VpLaneProducts::RegionStatsKernel();
+				auto* p12Kernel = new VpLaneProducts::LightLevelKernel();
+				p11Kernel->BindHost(&fakeHost);
+				p12Kernel->SetFrameRate(50.0);
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p10Kernel));
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p11Kernel));
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p12Kernel));
+
+				lane.SetGpuDispatcher(&disp);
+				lane.SetGpuLiveDeferred(true);
+				disp.SetLane(&lane);
+
+				GraphSettings gs;
+				gs.dims = dims;
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				TierInput tier;
+				lane.Configure(laneSettings, reg, std::vector<ConsumerDecl>{ consumer }, gs, card, tier, 1u, false);
+				const std::shared_ptr<LaneState> st = lane.State();
+				Assert::IsTrue(st != nullptr && st->graph.valid, L"lane graph built at 320x768");
+				Assert::IsTrue(st->graph.Has(kP10GrainSplit) && st->graph.Has(kP11RegionBlockStats) && st->graph.Has(kP12LightLevel),
+					L"graph contains P10, P11, and P12");
+
+				// Precondition: Frame 1 has NO source tap delivered (SourceOf(1) == false).
+				SourceFrameView probe{};
+				Assert::IsFalse(lane.SourceOf(1u, &probe), L"precondition: Frame 1 source tap is absent");
+
+				ComputeOnceScope computeOnceScope;
+				const int cacheBeforeF1 = pl_cache_objects(warmCache.cache);
+				Assert::AreEqual(0, cacheBeforeF1, L"precondition: pl_cache empty before Frame-1 Configure");
+
+				// (a) Frame-1 Configure runs one-shot warm-up cleanly with zero errors.
+				{
+					const bool cfgOk = disp.Configure(st->graph, reg, st->plan, dims);
+					std::string why = disp.LastError() + " | " + disp.WarmUpError();
+					Assert::IsTrue(cfgOk, (L"Frame-1 Configure must succeed: " + std::wstring(why.begin(), why.end())).c_str());
+				}
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(uint64_t(1), disp.Stats().warmupRuns, L"Frame-1 Configure runs warm-up exactly once");
+				Assert::AreEqual(uint64_t(0), disp.Stats().warmupFailures, L"zero warm-up failures on Frame 1");
+				Assert::IsTrue(disp.WarmUpError().empty(), L"WarmUpError empty on clean Frame-1 warm-up");
+				Assert::IsTrue(disp.LastError().empty(), L"LastError empty on clean Frame-1 warm-up");
+
+				// (b) pl_cache_objects(cache) genuinely increased on Frame 1 (> 0).
+				const int cacheAfterF1 = pl_cache_objects(warmCache.cache);
+				const uint64_t sigAfterF1 = pl_cache_signature(warmCache.cache);
+				Assert::IsTrue(cacheAfterF1 > cacheBeforeF1,
+					L"Frame-1 warm-up must compile active shaders into pl_cache (objects > 0)");
+
+				// (c) Zero dummy product slots published, zero history/registry/counter corruption, zero retained scratch VRAM.
+				Assert::IsTrue(lane.ReadOf(kP10GrainSplit, 1u).state == AnalysisLane::ProductRead::None,
+					L"no dummy P10 slot published on Frame 1 warm-up");
+				Assert::IsTrue(lane.ReadOf(kP11RegionBlockStats, 1u).state == AnalysisLane::ProductRead::None,
+					L"no dummy P11 slot published on Frame 1 warm-up");
+				Assert::IsTrue(lane.ReadOf(kP12LightLevel, 1u).state == AnalysisLane::ProductRead::None,
+					L"no dummy P12 slot published on Frame 1 warm-up");
+				Assert::AreEqual(uint64_t(0), disp.Stats().extends, L"warm-up must not bump extends counter");
+				Assert::AreEqual(uint64_t(0), disp.Stats().liveFills, L"warm-up must not bump liveFills counter");
+				Assert::AreEqual(uint64_t(0), disp.Stats().laneChunks, L"warm-up must not bump laneChunks counter");
+				Assert::AreEqual(uint64_t(0), disp.Stats().tapBands, L"warm-up must not bump tapBands counter");
+				Assert::AreEqual(uint64_t(0), disp.Stats().failures, L"warm-up must leave failures == 0");
+				Assert::IsNull(disp.TapOf(1u, false), L"warm-up must not populate tap ring");
+				Assert::IsNull(disp.TapOf(1u, true), L"warm-up must not populate extended tap ring");
+				Assert::IsTrue(ComputeOnce::Global().Rows().empty() && ComputeOnce::Global().Gaps().empty(),
+					L"warm-up must not pollute ComputeOnce counters");
+				Assert::AreEqual(uint64_t(0), p10Kernel->LastFrame(false).seq, L"warm-up must not stamp P10 lane frame");
+				Assert::AreEqual(uint64_t(0), p10Kernel->LastFrame(true).seq, L"warm-up must not stamp P10 live frame");
+				{
+					VpUnit::CodingEvidence::GpuBlockOutput p16Out{};
+					Assert::IsFalse(p11Kernel->LastP16Output(&p16Out), L"warm-up must not publish P16 kernel state");
+					Assert::IsFalse(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&fakeHost, 1u, 0u, &p16Out),
+						L"warm-up must not publish into CodingEvidence::GpuRegistry");
+				}
+				Assert::IsTrue(disp.HoldsVideoMemory(), L"dispatcher holds declared product textures after Configure");
+				Assert::AreEqual(uint64_t(0), disp.GraveyardBytes(), L"zero graveyard bytes after Frame-1 Configure");
+				Assert::AreEqual(uint64_t(0), disp.ActualPrivateBytes(dims),
+					L"zero private working / tap / scratch VRAM retained after Frame-1 warm-up");
+				uint64_t expectedDeclaredBytes = 0;
+				for (ProductId id : { kP10GrainSplit, kP11RegionBlockStats, kP12LightLevel })
+				{
+					const Node* n = st->graph.Find(id);
+					Assert::IsNotNull(n);
+					const VpLaneProducts::IProductKernel* k = disp.KernelOf(id);
+					Assert::IsNotNull(k);
+					const bool laned = st->plan.Laned(id) && n->backend != Backend::RenderOnly;
+					const uint64_t buffers = (laned ? uint64_t(n->ring) : 0u) + uint64_t(n->livePool);
+					expectedDeclaredBytes += buffers * k->Layout(dims).BytesPerBuffer(dims);
+				}
+				Assert::AreEqual(expectedDeclaredBytes, disp.AllocatedBytes(),
+					L"AllocatedBytes must match declared product textures with zero retained scratch VRAM");
+
+				// (d) Frame-2 Configure with identical (gpu, dims, plan) does NOT re-run warm-up and adds 0 pl_cache objects.
+				Assert::IsTrue(disp.Configure(st->graph, reg, st->plan, dims), L"unchanged Frame-2 Configure succeeds");
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(uint64_t(1), disp.Stats().warmupRuns, L"unchanged Frame-2 Configure must not re-run warm-up");
+				Assert::AreEqual(uint64_t(0), disp.Stats().warmupFailures);
+				Assert::AreEqual(cacheAfterF1, pl_cache_objects(warmCache.cache),
+					L"unchanged Frame-2 Configure must add 0 objects to pl_cache");
+				Assert::AreEqual(sigAfterF1, pl_cache_signature(warmCache.cache),
+					L"unchanged Frame-2 Configure must leave pl_cache signature unchanged");
+
+				// (e1) Frame-2 DispatchLive: P12 in ll_mode = 1 (frame-level fallback, P11 missing) adds ZERO objects to pl_cache.
+				const Node* n12 = st->graph.Find(kP12LightLevel);
+				Assert::IsNotNull(n12);
+				Assert::IsTrue(disp.DispatchLive(*n12, 2u, 0, Header(), 0xFFFFFFFFu),
+					L"Frame-2 P12 DispatchLive (ll_mode = 1 fallback) succeeds");
+				pl_gpu_finish(gpu);
+				Assert::IsFalse(p12Kernel->LastFull(),
+					L"precondition: Frame-2 P12 fallback path genuinely executed ll_mode = 1");
+				Assert::AreEqual(cacheAfterF1, pl_cache_objects(warmCache.cache),
+					L"Frame-2 P12 ll_mode=1 DispatchLive must add 0 objects to pl_cache");
+				Assert::AreEqual(sigAfterF1, pl_cache_signature(warmCache.cache),
+					L"Frame-2 P12 ll_mode=1 DispatchLive must leave pl_cache signature unchanged");
+
+				// (e2) Frame-2 real source tap -> ExtendTap + P10 + P11 + P12 in ll_mode = 0 (full per-block mode): ZERO new pl_cache objects!
+				const std::vector<uint16_t> codes2 = Codes(int(dims.width), int(dims.height), 2026u);
+				const SourceFrameView view2 = ViewOf(codes2, int(dims.width), int(dims.height), 2u);
+				lane.OnSourceFrame(view2);
+				lane.OnRenderStart(2u, 0u);
+				const AnalysisLane::DeferredReport rep2 = lane.RunDeferredLive(2u);
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(uint64_t(3), rep2.run, L"Frame-2 RunDeferredLive ran P10, P11, and P12");
+				Assert::AreEqual(uint64_t(0), rep2.failed, L"Frame-2 RunDeferredLive had 0 failures");
+				Assert::AreEqual(uint64_t(0), rep2.stale, L"Frame-2 RunDeferredLive had 0 stale entries");
+				Assert::AreEqual(uint64_t(1), disp.Stats().extends, L"Frame-2 ran ExtendTap once");
+				Assert::AreEqual(uint64_t(4), disp.Stats().liveFills, L"Frame-2 ran fallback P12 + P10/P11/P12 live fills");
+				Assert::IsTrue(p11Kernel->BandsUsed(), L"Frame-2 P11 ran with real P10 bands");
+				Assert::IsTrue(p12Kernel->LastFull(),
+					L"precondition: Frame-2 P12 genuinely executed ll_mode = 0 full per-block mode");
+				Assert::AreEqual(cacheAfterF1, pl_cache_objects(warmCache.cache),
+					L"Frame-2 ExtendTap + P10 + P11 + P12(ll_mode=0) must add 0 objects to pl_cache");
+				Assert::AreEqual(sigAfterF1, pl_cache_signature(warmCache.cache),
+					L"Frame-2 ExtendTap + P10 + P11 + P12(ll_mode=0) must leave pl_cache signature unchanged");
+
+				// (e3) Frame-3 steady-state P12 (ll_mode = 0, ll_reset = 0 temporal one-pole): ZERO new pl_cache objects!
+				const std::vector<uint16_t> codes3 = Codes(int(dims.width), int(dims.height), 3037u);
+				const SourceFrameView view3 = ViewOf(codes3, int(dims.width), int(dims.height), 3u);
+				lane.OnSourceFrame(view3);
+				lane.OnRenderStart(3u, 0u);
+				const AnalysisLane::DeferredReport rep3 = lane.RunDeferredLive(3u);
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(uint64_t(3), rep3.run, L"Frame-3 RunDeferredLive ran P10, P11, and P12");
+				Assert::AreEqual(uint64_t(0), rep3.failed);
+				Assert::IsTrue(p12Kernel->LastFull() && p12Kernel->LastUsedPrev(),
+					L"Frame-3 P12 genuinely executed ll_mode = 0 with ll_reset = 0 (previous frame used)");
+				Assert::AreEqual(cacheAfterF1, pl_cache_objects(warmCache.cache),
+					L"Frame-3 steady-state DispatchLive must add 0 objects to pl_cache");
+				Assert::AreEqual(sigAfterF1, pl_cache_signature(warmCache.cache),
+					L"Frame-3 steady-state DispatchLive must leave pl_cache signature unchanged");
+
+				// ---- Release / Reconfigure check on new dims ----
+				disp.Release();
+				Assert::IsFalse(disp.HoldsVideoMemory(), L"Release() leaves zero GPU memory held");
+				Assert::AreEqual(uint64_t(0), disp.AllocatedBytes(), L"Release() leaves AllocatedBytes == 0");
+				Assert::AreEqual(uint64_t(0), disp.GraveyardBytes(), L"Release() leaves GraveyardBytes == 0");
+				Assert::AreEqual(uint64_t(0), disp.ActualPrivateBytes(dims), L"Release() leaves ActualPrivateBytes == 0");
+				Assert::AreEqual(size_t(0), disp.PendingReleases(), L"Release() leaves PendingReleases == 0");
+				Assert::IsTrue(disp.WarmUpError().empty(), L"Release() clears WarmUpError");
+
+				// Reconfigure on new dimensions (192x768) with a fresh pl_cache: warm-up runs cleanly again (warmupRuns == 2).
+				{
+					OwnedPlCache reconfigCache;
+					AttachPlCache attachReconfig(gpu, reconfigCache.cache);
+					Assert::AreEqual(0, pl_cache_objects(reconfigCache.cache));
+					GraphSettings gs2 = gs;
+					gs2.dims = dims2;
+					lane.Configure(laneSettings, reg, std::vector<ConsumerDecl>{ consumer }, gs2, card, tier, 10u, false);
+					const std::shared_ptr<LaneState> st2 = lane.State();
+					Assert::IsTrue(st2 != nullptr && st2->graph.valid, L"lane graph rebuilt at 192x768");
+					Assert::IsTrue(disp.Configure(st2->graph, reg, st2->plan, dims2),
+						L"re-Configure after Release() at new dims succeeds");
+					pl_gpu_finish(gpu);
+					Assert::AreEqual(uint64_t(2), disp.Stats().warmupRuns,
+						L"re-Configure after Release() re-runs warm-up (warmupRuns increments to 2)");
+					Assert::AreEqual(uint64_t(0), disp.Stats().warmupFailures,
+						L"re-Configure warm-up succeeds with 0 failures");
+					Assert::IsTrue(disp.WarmUpError().empty());
+					Assert::IsTrue(pl_cache_objects(reconfigCache.cache) > 0,
+						L"re-Configure on new dims compiles shaders into fresh pl_cache");
+
+					disp.SetLane(nullptr);
+					lane.SetGpuDispatcher(nullptr);
+					disp.Release();
+					Assert::IsFalse(disp.HoldsVideoMemory(), L"final Release() leaves zero GPU memory held");
+					Assert::AreEqual(uint64_t(0), disp.AllocatedBytes());
+					Assert::AreEqual(uint64_t(0), disp.GraveyardBytes());
+					Assert::AreEqual(uint64_t(0), disp.ActualPrivateBytes(dims2));
+				}
+			}
+
+			// ---- Negative control (EXACT SAME GPU + fresh cold pl_cache + fresh pl_dispatch, WITHOUT Configure warm-up) ----
+			// Proves that invoking ExtendTap, P10 GrainSplitKernel (Compact), P11 RegionStatsKernel, and P12 LightLevelKernel
+			// directly on a cold pl_cache each increase pl_cache_objects(cache) by > 0 (1:1 non-vacuous coverage).
+			{
+				OwnedPlCache coldCache;
+				AttachPlCache attachCold(gpu, coldCache.cache);
+				Assert::AreEqual(0, pl_cache_objects(coldCache.cache), L"cold negative-control pl_cache starts at 0");
+
+				pl_dispatch coldDisp = pl_dispatch_create(gpu->log, gpu);
+				Assert::IsNotNull(coldDisp, L"cold pl_dispatch created");
+				struct DispatchGuard
+				{
+					pl_dispatch* d = nullptr;
+					~DispatchGuard() { if (d && *d) pl_dispatch_destroy(d); }
+				} dispGuard{ &coldDisp };
+
+				ColdStaticStore coldStore(gpu);
+				VpLaneProducts::GrainSplitKernel coldP10(GrainSplit::Storage::Compact);
+				VpLaneProducts::RegionStatsKernel coldP11;
+				VpLaneProducts::LightLevelKernel coldP12;
+				coldP11.SetStaticTextures(&coldStore);
+				coldP11.SetOptionalOutputDemand(false);
+				coldP12.SetStaticTextures(&coldStore);
+				coldP12.SetFrameRate(50.0);
+				struct ColdKernelGuard
+				{
+					pl_gpu g = nullptr;
+					VpLaneProducts::GrainSplitKernel* p10 = nullptr;
+					VpLaneProducts::RegionStatsKernel* p11 = nullptr;
+					VpLaneProducts::LightLevelKernel* p12 = nullptr;
+					~ColdKernelGuard()
+					{
+						if (p12) p12->Release(g);
+						if (p11) p11->Release(g);
+						if (p10) p10->Release(g);
+					}
+				} kernelGuard{ gpu, &coldP10, &coldP11, &coldP12 };
+
+				Assert::IsTrue(coldP10.Prepare(gpu, coldDisp, dims), L"cold P10 Prepare succeeds");
+				Assert::IsTrue(coldP11.Prepare(gpu, coldDisp, dims), L"cold P11 Prepare succeeds");
+				Assert::IsTrue(coldP12.Prepare(gpu, coldDisp, dims), L"cold P12 Prepare succeeds");
+				Assert::AreEqual(0, pl_cache_objects(coldCache.cache),
+					L"negative control precondition: Prepare alone compiles 0 shaders");
+
+				const int B = RegionEvidence::BlockSizeFor(int(dims.height));
+				const RegionEvidence::Grid grid = RegionEvidence::MakeGrid(int(dims.width), int(dims.height), B);
+				TexListGuard texGuard(gpu);
+				pl_tex coldTap = texGuard.AddR16(int(dims.width), int(dims.height));
+				pl_tex coldExt = texGuard.AddR16(int(dims.width), int(dims.height));
+				std::vector<uint16_t> coldCodes = Codes(int(dims.width), int(dims.height), 9091u);
+				std::vector<uint16_t> scratch;
+				Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, coldTap,
+					ViewOf(coldCodes, int(dims.width), int(dims.height), 1u), 0u, dims.height, scratch));
+
+				RegionEvidence::Rect fullPic{ 0, 0, int(dims.width), int(dims.height) };
+				Assert::IsTrue(VpLaneProducts::ExtendTap(coldDisp, coldTap, coldExt, fullPic, nullptr),
+					L"negative control: cold ExtendTap succeeds");
+				pl_gpu_finish(gpu);
+				const int afterColdExtend = pl_cache_objects(coldCache.cache);
+				Assert::IsTrue(afterColdExtend > 0,
+					L"negative control: cold ExtendTap without warm-up must add > 0 objects to pl_cache");
+
+				const ProductTexLayout p10Layout = coldP10.Layout(dims);
+				VpLaneProducts::KernelContext c10;
+				c10.gpu = gpu;
+				c10.dispatch = coldDisp;
+				c10.id = kP10GrainSplit;
+				c10.seq = 1u;
+				c10.dims = dims;
+				c10.live = true;
+				c10.tap = coldTap;
+				c10.extended = coldExt;
+				c10.picture = fullPic;
+				c10.outCount = p10Layout.terms.size();
+				for (size_t i = 0; i < p10Layout.terms.size(); ++i)
+				{
+					const TexTerm& term = p10Layout.terms[i];
+					const uint32_t tw = term.absW ? term.absW : ((dims.width + (1u << term.shift) - 1u) >> term.shift);
+					const uint32_t th = term.absH ? term.absH : ((dims.height + (1u << term.shift) - 1u) >> term.shift);
+					c10.out[i] = texGuard.AddFormat(term.fmt, int(tw), int(th));
+				}
+				const uint32_t p10Steps = coldP10.Steps(dims);
+				for (uint32_t s = 0; s < p10Steps; ++s)
+					Assert::IsTrue(coldP10.Step(c10, s), L"negative control: cold P10 Step succeeds");
+				pl_gpu_finish(gpu);
+				const int afterColdP10 = pl_cache_objects(coldCache.cache);
+				Assert::IsTrue(afterColdP10 > afterColdExtend,
+					L"negative control: cold P10 without warm-up must add > 0 objects to pl_cache");
+
+				VpLaneProducts::KernelContext c11;
+				c11.gpu = gpu;
+				c11.dispatch = coldDisp;
+				c11.id = kP11RegionBlockStats;
+				c11.seq = 1u;
+				c11.dims = dims;
+				c11.live = true;
+				c11.tap = coldTap;
+				c11.extended = coldExt;
+				c11.picture = fullPic;
+				c11.outCount = 6u;
+				for (size_t i = 0; i < 6u; ++i)
+					c11.out[i] = texGuard.AddRgba32f(grid.gw, grid.gh);
+				Assert::IsTrue(coldP11.Step(c11, 0u), L"negative control: cold P11 Step succeeds");
+				pl_gpu_finish(gpu);
+				const int afterColdP11 = pl_cache_objects(coldCache.cache);
+				Assert::IsTrue(afterColdP11 > afterColdP10,
+					L"negative control: cold P11 without warm-up must add > 0 objects to pl_cache");
+
+				VpLaneProducts::KernelContext c12;
+				c12.gpu = gpu;
+				c12.dispatch = coldDisp;
+				c12.id = kP12LightLevel;
+				c12.seq = 1u;
+				c12.dims = dims;
+				c12.live = true;
+				c12.picture = fullPic;
+				c12.outCount = 1u;
+				c12.out[0] = texGuard.AddRgba32f(grid.gw, grid.gh);
+				Assert::IsTrue(coldP12.Step(c12, 0u), L"negative control: cold P12 Step succeeds");
+				pl_gpu_finish(gpu);
+				const int afterColdP12 = pl_cache_objects(coldCache.cache);
+				Assert::IsTrue(afterColdP12 > afterColdP11,
+					L"negative control: cold P12 without warm-up must add > 0 objects to pl_cache");
+			}
+		}
+
+		// PROD-5 adversarial Red-Team edge case: flipping P11 fused P16 demand (false -> true) on the SAME dims
+		// changes ComputeWarmUpKey and re-runs one-shot warm-up for the fused 8-UAV P11+P16 shader so Frame-2
+		// fused DispatchLive adds 0 new objects to pl_cache (vs > 0 on a cold cache without warm-up).
+		BEGIN_TEST_METHOD_ATTRIBUTE(FusedP11P16WarmUpReRunsWhenCodingEvidenceDemandEnables)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FusedP11P16WarmUpReRunsWhenCodingEvidenceDemandEnables)
+		{
+			struct OwnedPlCache
+			{
+				pl_cache cache = nullptr;
+				OwnedPlCache()
+				{
+					pl_cache_params params{};
+					cache = pl_cache_create(&params);
+				}
+				~OwnedPlCache() { pl_cache_destroy(&cache); }
+			};
+
+			struct AttachPlCache
+			{
+				pl_gpu gpu = nullptr;
+				AttachPlCache(pl_gpu g, pl_cache c) : gpu(g) { pl_gpu_set_cache(gpu, c); }
+				~AttachPlCache() { if (gpu) pl_gpu_set_cache(gpu, nullptr); }
+			};
+
+			struct GpuRegistryClearGuard
+			{
+				const void* host = nullptr;
+				explicit GpuRegistryClearGuard(const void* h) : host(h)
+				{
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+				}
+				~GpuRegistryClearGuard()
+				{
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const Dims dims{ 320u, 768u };
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+
+			auto makeGraph = [&](bool withCodingEvidenceConsumer) {
+				ConsumerDecl c;
+				c.id = 1;
+				AddConsume(c, kP11RegionBlockStats);
+				if (withCodingEvidenceConsumer)
+					AddConsume(c, kTdMaps);
+				GraphSettings gs;
+				gs.dims = dims;
+				gs.queueDepth = 4;
+				gs.laneLead = 1;
+				return BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+			};
+
+			auto makePlan = [&](bool withCodingEvidence) {
+				TierPlan p;
+				TierEntry e11;
+				e11.id = kP11RegionBlockStats;
+				e11.backend = Backend::GpuCompute;
+				e11.grant = Grant::InRender;
+				p.entries.push_back(e11);
+				if (withCodingEvidence)
+				{
+					TierEntry e16;
+					e16.id = kCodingEvidence;
+					e16.backend = Backend::GpuCompute;
+					e16.grant = Grant::InRender;
+					p.entries.push_back(e16);
+				}
+				return p;
+			};
+
+			int fakeHost = 0;
+			GpuRegistryClearGuard p16Guard(&fakeHost);
+
+			// Protected leg: pure P11 warm-up -> enable kCodingEvidence demand on same dims -> warm-up re-runs for fused P11+P16
+			// -> Frame-2 fused DispatchLive adds 0 new objects to pl_cache.
+			{
+				OwnedPlCache cache;
+				AttachPlCache attach(gpu, cache.cache);
+
+				SkeletonGpuDispatcher disp(gpu, true);
+				auto* p11Kernel = new VpLaneProducts::RegionStatsKernel();
+				p11Kernel->BindHost(&fakeHost);
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p11Kernel));
+
+				const Graph gPure = makeGraph(false);
+				const TierPlan pPure = makePlan(false);
+				Assert::IsTrue(gPure.valid, L"precondition: pure P11 graph is valid");
+				Assert::IsFalse(SkeletonGpuDispatcher::GpuCodingEvidenceDemand(gPure, pPure),
+					L"precondition: pure P11 graph has no coding evidence demand");
+				Assert::IsTrue(disp.Configure(gPure, reg, pPure, dims), L"pure P11 Configure succeeds");
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(uint64_t(1), disp.Stats().warmupRuns);
+				Assert::AreEqual(uint64_t(0), disp.Stats().warmupFailures);
+				const int objsAfterPure = pl_cache_objects(cache.cache);
+				Assert::IsTrue(objsAfterPure > 0, L"pure P11 warm-up populated pl_cache");
+
+				const Graph gFused = makeGraph(true);
+				const TierPlan pFused = makePlan(true);
+				Assert::IsTrue(gFused.valid, L"precondition: fused P11+P16 graph is valid");
+				Assert::IsTrue(SkeletonGpuDispatcher::GpuCodingEvidenceDemand(gFused, pFused),
+					L"precondition: kTdMaps consumer enables fused P11+P16 coding evidence demand");
+				Assert::IsFalse(SkeletonGpuDispatcher::GpuQualityPatternSummaryDemand(gFused, pFused),
+					L"precondition: kTdMaps graph does not request CPU summary readback");
+				Assert::IsTrue(disp.Configure(gFused, reg, pFused, dims), L"fused P11+P16 Configure succeeds");
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(uint64_t(2), disp.Stats().warmupRuns,
+					L"enabling fused P11+P16 demand on same dims must re-run warm-up");
+				Assert::AreEqual(uint64_t(0), disp.Stats().warmupFailures);
+				Assert::IsTrue(disp.WarmUpError().empty());
+				const int objsAfterFusedWarm = pl_cache_objects(cache.cache);
+				const uint64_t sigAfterFusedWarm = pl_cache_signature(cache.cache);
+				Assert::IsTrue(objsAfterFusedWarm > objsAfterPure,
+					L"fused P11+P16 warm-up must compile the 8-UAV fused shader into pl_cache");
+
+				// Zero dummy P16 output published by warm-up.
+				VpUnit::CodingEvidence::GpuBlockOutput p16Out{};
+				Assert::IsFalse(p11Kernel->LastP16Output(&p16Out), L"fused warm-up must not publish LastP16Output");
+				Assert::AreEqual(uint64_t(0), disp.ActualPrivateBytes(dims),
+					L"fused warm-up must not retain P16 pool or scratch VRAM");
+
+				// Frame-2 real fused P11+P16 DispatchLive adds ZERO objects to pl_cache.
+				const std::vector<uint16_t> codes2 = Codes(int(dims.width), int(dims.height), 5151u);
+				disp.SetLiveSourceForTesting([&codes2, dims](uint64_t seq, SourceFrameView* out) {
+					*out = ViewOf(codes2, int(dims.width), int(dims.height), seq);
+					return true;
+				});
+				const Node* n11 = gFused.Find(kP11RegionBlockStats);
+				Assert::IsNotNull(n11);
+				Assert::IsTrue(disp.DispatchLive(*n11, 2u, 0, Header(), 0u), L"Frame-2 fused P11+P16 DispatchLive succeeds");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(p11Kernel->LastP16Output(&p16Out) && p16Out.seq == 2u,
+					L"precondition: Frame-2 fused P11+P16 genuinely produced P16 output");
+				Assert::AreEqual(objsAfterFusedWarm, pl_cache_objects(cache.cache),
+					L"Frame-2 fused P11+P16 DispatchLive must add 0 objects to pl_cache");
+				Assert::AreEqual(sigAfterFusedWarm, pl_cache_signature(cache.cache),
+					L"Frame-2 fused P11+P16 DispatchLive must leave pl_cache signature unchanged");
+
+				disp.Release();
+				Assert::IsFalse(disp.HoldsVideoMemory());
+				Assert::AreEqual(uint64_t(0), disp.AllocatedBytes());
+				Assert::AreEqual(uint64_t(0), disp.ActualPrivateBytes(dims));
+			}
+
+			// Negative control: running fused P11+P16 on a fresh cold pl_cache + fresh pl_dispatch (no Configure warm-up)
+			// increases pl_cache_objects(cache) by > 0.
+			{
+				OwnedPlCache coldCache;
+				AttachPlCache attachCold(gpu, coldCache.cache);
+				pl_dispatch coldDisp = pl_dispatch_create(gpu->log, gpu);
+				Assert::IsNotNull(coldDisp);
+				struct DispatchGuard
+				{
+					pl_dispatch* d = nullptr;
+					~DispatchGuard() { if (d && *d) pl_dispatch_destroy(d); }
+				} dispGuard{ &coldDisp };
+
+				struct ColdDummyStore : VpLaneProducts::IStaticTextures
+				{
+					pl_gpu g = nullptr;
+					pl_tex dummy = nullptr;
+					explicit ColdDummyStore(pl_gpu gpuIn) : g(gpuIn) {}
+					~ColdDummyStore() { if (dummy) pl_tex_destroy(g, &dummy); }
+					pl_tex Rgba32f(const void*, int, int w, int h, const float* rgba, bool) override
+					{
+						if (dummy) return dummy;
+						pl_tex_params tp{};
+						tp.w = w; tp.h = h;
+						tp.format = PlTexBackend::FindFormat(g, TexFormat::RGBA32F);
+						tp.sampleable = true;
+						tp.initial_data = rgba;
+						dummy = tp.format ? pl_tex_create(g, &tp) : nullptr;
+						return dummy;
+					}
+					void Forget(const void*) override { if (dummy) pl_tex_destroy(g, &dummy); }
+					std::string LastError() const override { return std::string(); }
+				} coldStore(gpu);
+
+				VpLaneProducts::RegionStatsKernel coldP11;
+				coldP11.SetStaticTextures(&coldStore);
+				coldP11.SetOptionalOutputDemand(true);
+				struct ColdP11Guard
+				{
+					pl_gpu g = nullptr;
+					VpLaneProducts::RegionStatsKernel* k = nullptr;
+					~ColdP11Guard() { if (k) k->Release(g); }
+				} p11Guard{ gpu, &coldP11 };
+				Assert::IsTrue(coldP11.Prepare(gpu, coldDisp, dims));
+				Assert::AreEqual(0, pl_cache_objects(coldCache.cache));
+
+				const int B = RegionEvidence::BlockSizeFor(int(dims.height));
+				const RegionEvidence::Grid grid = RegionEvidence::MakeGrid(int(dims.width), int(dims.height), B);
+				struct ColdTexGuard
+				{
+					pl_gpu g = nullptr;
+					pl_tex ext = nullptr;
+					pl_tex outs[6] = {};
+					~ColdTexGuard()
+					{
+						for (pl_tex& t : outs)
+							if (t) pl_tex_destroy(g, &t);
+						if (ext) pl_tex_destroy(g, &ext);
+					}
+				} coldTex{ gpu };
+				pl_tex_params r16p{};
+				r16p.w = int(dims.width); r16p.h = int(dims.height);
+				r16p.format = PlTexBackend::FindFormat(gpu, TexFormat::R16);
+				r16p.sampleable = true; r16p.storable = true;
+				coldTex.ext = pl_tex_create(gpu, &r16p);
+				Assert::IsNotNull(coldTex.ext);
+				for (int i = 0; i < 6; ++i)
+				{
+					pl_tex_params fp{};
+					fp.w = grid.gw; fp.h = grid.gh;
+					fp.format = PlTexBackend::FindFormat(gpu, TexFormat::RGBA32F);
+					fp.sampleable = true; fp.storable = true;
+					coldTex.outs[i] = pl_tex_create(gpu, &fp);
+					Assert::IsNotNull(coldTex.outs[i]);
+				}
+				VpLaneProducts::KernelContext c11;
+				c11.gpu = gpu;
+				c11.dispatch = coldDisp;
+				c11.id = kP11RegionBlockStats;
+				c11.seq = 1u;
+				c11.dims = dims;
+				c11.live = true;
+				c11.tap = coldTex.ext;
+				c11.extended = coldTex.ext;
+				c11.picture = RegionEvidence::Rect{ 0, 0, int(dims.width), int(dims.height) };
+				c11.outCount = 6u;
+				for (size_t i = 0; i < 6u; ++i)
+					c11.out[i] = coldTex.outs[i];
+				const bool coldOk = coldP11.Step(c11, 0u);
+				pl_gpu_finish(gpu);
+				const int coldObjs = pl_cache_objects(coldCache.cache);
+				Assert::IsTrue(coldOk, L"negative control: cold fused P11+P16 Step succeeds");
+				Assert::IsTrue(coldObjs > 0,
+					L"negative control: cold fused P11+P16 without warm-up must add > 0 objects to pl_cache");
+			}
 		}
 	};
 

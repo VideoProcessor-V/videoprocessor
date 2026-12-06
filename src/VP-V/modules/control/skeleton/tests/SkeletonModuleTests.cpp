@@ -6968,4 +6968,159 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(HasId(rig.Lines(RE::StatusKind::Fallbacks), "frame_pattern_lead_reduced"));
 		}
 	};
+
+	// PROD-5 independent adversarial Red-Team tests (Rule 8): synchronous Frame-1 dimension hint on
+	// RendererExtension::NotifyFrame(FramePhase::Begin) lets SkeletonModule build and configure its lane bundle on
+	// Frame 1 before OnSource delivers any frame, preserves exact legacy deferral when width/height are 0 (or invalid),
+	// and cleanly reconfigures when real OnSource frames later arrive with different dimensions.
+	TEST_CLASS(SkeletonFrameOneDimensionHintTests)
+	{
+	public:
+		TEST_METHOD(FrameOneDimensionHintConfiguresBundleSynchronouslyAndSourceOverrides)
+		{
+			struct RegistryResetScope
+			{
+				RegistryResetScope() { RE::ResetForTesting(); }
+				~RegistryResetScope() { RE::ResetForTesting(); }
+			};
+
+			struct ForwardingExtension : RE::IRendererExtension
+			{
+				ResyncExtension& resync;
+				SkeletonModule& sk;
+				ForwardingExtension(ResyncExtension& r, SkeletonModule& s) : resync(r), sk(s) {}
+				bool OnFrame(RE::FrameContext& c) override
+				{
+					resync.OnFrame(c);
+					return sk.OnFrame(c);
+				}
+			};
+
+			RegistryResetScope registryScope;
+
+			// Negative control (exact same inputs with width = 0, height = 0, plus malformed partial/negative hints):
+			// before OnSource delivers any frame, Begin preserves exact legacy behavior ("no source frames", no bundle).
+			{
+				Rig neg(Lane("on"));
+				RegistryResetScope negRegistryScope;
+				neg.ResyncApply("on");
+				neg.Life(RE::Lifecycle::GpuCreated);
+				Assert::IsTrue(neg.sk.Active(neg.Host()), L"precondition: lane active on negative control");
+				Assert::IsTrue(neg.sk.TapRegistered(neg.Host()), L"precondition: source tap registered on negative control");
+
+				RE::Register(std::unique_ptr<RE::IRendererExtension>(new ForwardingExtension(neg.resync, neg.sk)));
+				neg.Ingress(1);
+				neg.base += 40000;
+				Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, neg.Host(), 1, 0, 0, 0),
+					L"skeleton never takes Begin over");
+				Assert::IsNull(neg.sk.LaneOf(neg.Host()),
+					L"negative control (0x0): bundle must not be built before OnSource");
+				Assert::AreEqual<uint32_t>(0u, neg.sk.DimsOf(neg.Host()).width,
+					L"negative control (0x0): width stays 0");
+				Assert::AreEqual<uint32_t>(0u, neg.sk.DimsOf(neg.Host()).height,
+					L"negative control (0x0): height stays 0");
+				Assert::IsFalse(neg.sk.WorkersRunning(neg.Host()),
+					L"negative control (0x0): no workers started");
+				Assert::IsTrue(Has(neg.Lines(RE::StatusKind::Fallbacks), "no source frames: needs frame_analysis_store=on"),
+					L"negative control (0x0): legacy 'no source frames' deferral preserved");
+				neg.After(1);
+
+				// Malformed partial / negative hints must also preserve legacy deferral.
+				neg.Ingress(2);
+				neg.base += 40000;
+				Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, neg.Host(), 2, 0, 1920, 0));
+				Assert::IsNull(neg.sk.LaneOf(neg.Host()), L"partial hint (1920x0) must not build bundle");
+				neg.After(2);
+
+				neg.Ingress(3);
+				neg.base += 40000;
+				Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, neg.Host(), 3, 0, -1920, 1080));
+				Assert::IsNull(neg.sk.LaneOf(neg.Host()), L"negative hint (-1920x1080) must not build bundle");
+				Assert::IsTrue(Has(neg.Lines(RE::StatusKind::Fallbacks), "no source frames: needs frame_analysis_store=on"),
+					L"malformed hints keep visible 'no source frames' status");
+				neg.After(3);
+			}
+
+			// Protected leg: OnSource has NOT delivered any frame (st.srcW == 0), yet NotifyFrame(Begin, seq=1, 1920, 1080)
+			// builds and configures the lane bundle synchronously on Frame 1 with zero "no source frames" deferral.
+			// Declare the 1280x720 source buffer BEFORE Rig and attach it to v2.keepAlive (AnalysisLane.h ownership contract)
+			// so background lane workers can never observe a destroyed buffer on normal exit or assertion unwind.
+			auto luma720 = std::make_shared<std::vector<uint16_t>>(size_t(1280) * size_t(720), uint16_t(512));
+			Rig rig(Lane("on"));
+			RegistryResetScope protectedRegistryScope;
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			Assert::IsTrue(rig.sk.Active(rig.Host()), L"precondition: lane active");
+			Assert::IsNull(rig.sk.LaneOf(rig.Host()), L"precondition: no bundle before Frame 1 Begin");
+
+			RE::Register(std::unique_ptr<RE::IRendererExtension>(new ForwardingExtension(rig.resync, rig.sk)));
+			rig.Ingress(1);
+			rig.base += 40000;
+			Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, rig.Host(), 1, 0, 1920, 1080),
+				L"skeleton never takes Begin over");
+
+			Assert::IsNotNull(rig.sk.LaneOf(rig.Host()),
+				L"Frame-1 dimension hint must build the lane bundle synchronously during Begin");
+			Assert::AreEqual<uint32_t>(1920u, rig.sk.DimsOf(rig.Host()).width,
+				L"Frame-1 bundle width must match hinted 1920");
+			Assert::AreEqual<uint32_t>(1080u, rig.sk.DimsOf(rig.Host()).height,
+				L"Frame-1 bundle height must match hinted 1080");
+			Assert::IsTrue(rig.sk.WorkersRunning(rig.Host()),
+				L"Frame-1 hinted bundle must start lane workers synchronously");
+			{
+				const std::shared_ptr<VpSkeleton::LaneState> st1 = rig.sk.LaneOf(rig.Host())->State();
+				Assert::IsTrue(st1 != nullptr && st1->graph.valid,
+					L"Frame-1 hinted bundle must hold a valid configured lane graph");
+				Assert::AreEqual<uint32_t>(1920u, st1->graph.settings.dims.width,
+					L"Frame-1 lane graph dims width must equal 1920");
+				Assert::AreEqual<uint32_t>(1080u, st1->graph.settings.dims.height,
+					L"Frame-1 lane graph dims height must equal 1080");
+			}
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), "no source frames"),
+				L"Frame-1 dimension hint must not report 'no source frames' deferral");
+			rig.After(1);
+
+			// Real OnSource override check: deliver a real 1280x720 source frame through SourceFrameTap, then invoke
+			// Frame 2 Begin STILL passing the stale 1920x1080 hint; real source dims must take precedence and reconfigure cleanly.
+			SourceFrameView v2;
+			v2.seq = 2;
+			v2.luma = luma720->data();
+			v2.width = 1280;
+			v2.height = 720;
+			v2.strideSamples = 1280;
+			v2.msbShift = 6;
+			v2.keepAlive = luma720;
+			Assert::IsTrue(Tap::Deliver(rig.Host(), v2), L"real 1280x720 source frame delivered via tap");
+
+			rig.Ingress(2);
+			rig.base += 40000;
+			Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, rig.Host(), 2, 0, 1920, 1080));
+			Assert::IsNotNull(rig.sk.LaneOf(rig.Host()), L"bundle stays active after real OnSource override");
+			Assert::AreEqual<uint32_t>(1280u, rig.sk.DimsOf(rig.Host()).width,
+				L"real OnSource width (1280) must override Frame-1 hint (1920)");
+			Assert::AreEqual<uint32_t>(720u, rig.sk.DimsOf(rig.Host()).height,
+				L"real OnSource height (720) must override Frame-1 hint (1080)");
+			{
+				const std::shared_ptr<VpSkeleton::LaneState> st2 = rig.sk.LaneOf(rig.Host())->State();
+				Assert::IsTrue(st2 != nullptr && st2->graph.valid,
+					L"reconfigured 1280x720 bundle must hold a valid lane graph");
+				Assert::AreEqual<uint32_t>(1280u, st2->graph.settings.dims.width,
+					L"reconfigured lane graph width must equal 1280");
+				Assert::AreEqual<uint32_t>(720u, st2->graph.settings.dims.height,
+					L"reconfigured lane graph height must equal 720");
+			}
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), "no source frames"),
+				L"no source-frame deferral after real OnSource override");
+			rig.After(2);
+
+			// Real source dims remain sticky on Frame 3 even when Begin passes (0, 0).
+			rig.Ingress(3);
+			rig.base += 40000;
+			Assert::IsFalse(RE::NotifyFrame(RE::FramePhase::Begin, rig.Host(), 3, 0, 0, 0));
+			Assert::IsNotNull(rig.sk.LaneOf(rig.Host()), L"bundle stays alive with real source dims when hint is 0x0");
+			Assert::AreEqual<uint32_t>(1280u, rig.sk.DimsOf(rig.Host()).width);
+			Assert::AreEqual<uint32_t>(720u, rig.sk.DimsOf(rig.Host()).height);
+			rig.After(3);
+		}
+	};
 }
