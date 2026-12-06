@@ -674,4 +674,17 @@ struct VpvHostAccess
 	static bool GetActivityToastSnapshot(
 		const LibplaceboVideoRenderer& r,
 		VpvActivityToast::LiveActivitySnapshot& snapshot);
+	static void SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool running);
+	static bool ResolveHdrVetoCaptureSequence(
+		const LibplaceboVideoRenderer& r,
+		uint64_t captureCounter,
+		int64_t timestampTicks,
+		uint64_t& sourceSeqOut);
+	static bool PeekHdrVetoSceneCut(
+		const LibplaceboVideoRenderer& r,
+		uint64_t sequence,
+		bool& cutOut);
+	static uint64_t LatestSealedHdrVetoSceneSequence(
+		const LibplaceboVideoRenderer& r,
+		uint64_t* storeDepthOut);
 };

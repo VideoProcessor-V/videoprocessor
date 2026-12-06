@@ -35,6 +35,8 @@ public:
 	};
 
 	Observation Observe(uint64_t generation, const HdrVetoFrameStats& stats, uint64_t sequence = 0);
+	Observation Observe(uint64_t generation, const HdrVetoFrameStats& stats, uint64_t sequence,
+		HdrVetoSceneReaderCtxFn reader, void* readerCtx, uint64_t maxSpan = 0, const char* unkeyedReasonOverride = nullptr);
 	void SetSceneReader(HdrVetoSceneReaderFn reader);
 	float LastGridDifference() const;
 	float LastHistogramDistance() const { return m_cutDetector.LastHistogramDistance(); }
@@ -46,6 +48,7 @@ public:
 private:
 	void DetReset() { m_cutDetector.Reset(); }
 	bool DetObserve(const HdrVetoFrameStats& s, uint64_t q, HdrVetoSceneReaderFn r, HdrVetoCutDiag* d, const char* w) { return m_cutDetector.Observe(s, q, r, d, w); }
+	bool DetObserveCtx(const HdrVetoFrameStats& s, uint64_t q, HdrVetoSceneReaderCtxFn r, void* ctx, uint64_t maxSpan, HdrVetoCutDiag* d, const char* w) { return m_cutDetector.ObserveWithContext(s, q, r, ctx, maxSpan, d, w); }
 	float DetGrid() const { return m_cutDetector.LastGridDifference(); }
 	mutable std::mutex m_mutex;
 	bool m_armed = false;

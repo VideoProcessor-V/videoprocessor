@@ -48,6 +48,11 @@ namespace OutputSegments
 
 	OutputColourSegment::~OutputColourSegment()
 	{
+		ReleaseGpu();
+	}
+
+	void OutputColourSegment::ReleaseGpu()
+	{
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
 		if (toneP10gBound || toneP10gKeepAlive)
 		{
@@ -1327,18 +1332,52 @@ namespace OutputSegments
 	{
 		if (frameSlotHooks.size() < 2)
 			return;
-		std::vector<OutputHookOrder::Tagged<const pl_hook*>> tagged;
-		tagged.reserve(frameHooks.size());
+		// D6 #3: scope slot ordering strictly per pl_hook::stages mask so hooks of one stage
+		// (e.g. MAIN ColourDmPre appended after S2) can never permute indices of another stage
+		// (e.g. PRE_OUTPUT S2 hooks past DejudderCache / RepeatRenderReuse / ExtendedRange).
+		std::vector<uint32_t> distinctStages;
 		for (const pl_hook* hook : frameHooks)
 		{
-			OutputHookOrder::Tagged<const pl_hook*> t;
-			t.hook = hook;
+			bool isSlot = false;
 			for (const auto& entry : frameSlotHooks)
-				if (entry.first == hook) { t.kind = OutputHookOrder::Kind::Slot; t.slot = entry.second; break; }
-			tagged.push_back(t);
+				if (entry.first == hook) { isSlot = true; break; }
+			if (!isSlot)
+				continue;
+			const uint32_t st = hook ? static_cast<uint32_t>(hook->stages) : 0u;
+			if (std::find(distinctStages.begin(), distinctStages.end(), st) == distinctStages.end())
+				distinctStages.push_back(st);
 		}
-		frameHooks = OutputHookOrder::OrderSlotsInPlace(tagged,
-			[&pipelineSlots](PipelineSlots::Id id) { return pipelineSlots.Order(id); });
+		for (uint32_t targetStage : distinctStages)
+		{
+			std::vector<OutputHookOrder::Tagged<const pl_hook*>> tagged;
+			tagged.reserve(frameHooks.size());
+			size_t stageSlotCount = 0;
+			for (const pl_hook* hook : frameHooks)
+			{
+				OutputHookOrder::Tagged<const pl_hook*> t;
+				t.hook = hook;
+				const uint32_t st = hook ? static_cast<uint32_t>(hook->stages) : 0u;
+				if (st == targetStage)
+				{
+					for (const auto& entry : frameSlotHooks)
+					{
+						if (entry.first == hook)
+						{
+							t.kind = OutputHookOrder::Kind::Slot;
+							t.slot = entry.second;
+							++stageSlotCount;
+							break;
+						}
+					}
+				}
+				tagged.push_back(t);
+			}
+			if (stageSlotCount >= 2)
+			{
+				frameHooks = OutputHookOrder::OrderSlotsInPlace(tagged,
+					[&pipelineSlots](PipelineSlots::Id id) { return pipelineSlots.Order(id); });
+			}
+		}
 	}
 
 	void TraceFrameHookListIfEnabled(const void* renderer, const pl_render_params& frameParams,

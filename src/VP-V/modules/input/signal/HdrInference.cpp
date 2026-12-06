@@ -482,8 +482,14 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 {
 	const uint64_t sequence = m_pendingSequence;
 	const char* const unkeyedReason = m_pendingUnkeyedReason;
+	const HdrVetoSceneReaderCtxFn readerCtxFn = m_pendingReaderCtxFn;
+	void* const readerCtx = m_pendingReaderCtx;
+	const uint64_t pendingMaxSpan = m_pendingMaxSpan;
 	m_pendingSequence = 0;
 	m_pendingUnkeyedReason = nullptr;
+	m_pendingReaderCtxFn = nullptr;
+	m_pendingReaderCtx = nullptr;
+	m_pendingMaxSpan = 0;
 	if (!stats.measured)
 		return false;
 	bool cut = false;
@@ -519,7 +525,17 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 			// skipped 20 Hz unarmed frames are never missed. Any confirmed cut in the interval wins;
 			// any unsealed/evicted frame without an earlier confirmed cut falls back visibly to GridHistCut.
 			bool spanExceeded = false;
-			if (!m_sceneReader)
+			if (readerCtxFn)
+			{
+				static constexpr uint64_t kCustomSceneReaderMaxSpan = 1ull << 8;
+				const uint64_t spanLimit = pendingMaxSpan > 0 ? pendingMaxSpan : kCustomSceneReaderMaxSpan;
+				if (sequence - m_previousSequence > spanLimit)
+				{
+					why = pendingMaxSpan > 0 ? "u7 scene ring span exceeded" : "u7 scene reader span exceeded";
+					spanExceeded = true;
+				}
+			}
+			else if (!m_sceneReader)
 			{
 				FrameAnalysis::Store* const store = VpFrameAnalysis::SourceFrameTap::SingleStore();
 				if (!store)
@@ -551,9 +567,11 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 				{
 					bool frameCut = false;
 					const char* frameWhy = nullptr;
-					const bool ok = m_sceneReader
-						? m_sceneReader(s, frameCut, &frameWhy)
-						: VpSkeleton::SceneRecordReader::CutOf(s, frameCut);
+					const bool ok = readerCtxFn
+						? readerCtxFn(readerCtx, s, frameCut, &frameWhy)
+						: (m_sceneReader
+							? m_sceneReader(s, frameCut, &frameWhy)
+							: VpSkeleton::SceneRecordReader::CutOf(s, frameCut));
 					if (ok)
 					{
 						if (frameCut)
@@ -644,7 +662,7 @@ namespace HdrInference
 		if (running && host != nullptr)
 			VetoSceneDemand().Ensure(host, &kVetoOwner, Vpv::Skeleton::kSceneDemandHdrVeto, "input.hdr_veto (scene cuts)",
 				Vpv::Skeleton::kSceneDemandReasonHdrVeto);
-		else
+		else if (host == nullptr || VetoSceneDemand().Host() == host)
 			VetoSceneDemand().Clear(&kVetoOwner);
 	}
 
@@ -697,11 +715,21 @@ bool HdrVetoCaptureGate::WantsSample(uint64_t generation, uint64_t nowMs)
 
 HdrVetoCaptureGate::Observation HdrVetoCaptureGate::Observe(uint64_t generation, const HdrVetoFrameStats& stats, uint64_t sequence)
 {
+	return Observe(generation, stats, sequence, nullptr, nullptr, 0, nullptr);
+}
+
+HdrVetoCaptureGate::Observation HdrVetoCaptureGate::Observe(uint64_t generation, const HdrVetoFrameStats& stats, uint64_t sequence,
+	HdrVetoSceneReaderCtxFn reader, void* readerCtx, uint64_t maxSpan, const char* unkeyedReasonOverride)
+{
 	std::lock_guard<std::mutex> guard(m_mutex);
 	Observation result;
 	const bool armedNow = m_armed && m_generation == generation && m_sdrState != nullptr;
-	const char* const unkeyedWhy = armedNow ? "armed before renderer ingress (u7 not yet sealed)" : nullptr;
-	result.cut = DetObserve(stats, sequence, m_sceneReader, &m_diag, unkeyedWhy);
+	const char* const unkeyedWhy = armedNow
+		? "armed before renderer ingress (u7 not yet sealed)"
+		: unkeyedReasonOverride;
+	result.cut = (reader && !m_sceneReader)
+		? DetObserveCtx(stats, sequence, reader, readerCtx, maxSpan, &m_diag, unkeyedWhy)
+		: DetObserve(stats, sequence, m_sceneReader, &m_diag, unkeyedWhy);
 	result.gridDifference = DetGrid();
 	result.usedFallback = m_diag.usedFallback;
 	result.fallbackReason = m_diag.lastFallbackReason;

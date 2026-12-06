@@ -55,6 +55,7 @@ namespace VPRendererFilter
 	{
 		EOTF eotf = EOTF::SDR;
 		ColorSpace colorSpace = ColorSpace::REC_709;
+		filesource::FileNominalRange nominalRange = filesource::FileNominalRange::Unknown;
 		bool eotfAssumed = false;
 		bool colorSpaceFromHeight = false;
 	};

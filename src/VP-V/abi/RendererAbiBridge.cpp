@@ -8,6 +8,7 @@
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvActivityToastInterface.h>
 #include <VP-V/abi/VpvAttachGate.h>
+#include <VP-V/abi/VpvHdrVetoSceneInterface.h>
 #include <VP-V/host/VpvLvrSeam.h>
 
 #include <DebugLog.h>
@@ -69,6 +70,7 @@ namespace Vpv
 		public:
 			explicit LibplaceboAbiBridge(Renderer& renderer)
 				: activityToast_(renderer)
+				, hdrVetoScene_(renderer)
 				, inner_(renderer)
 			{
 			}
@@ -77,6 +79,8 @@ namespace Vpv
 			{
 				if (iid && std::strcmp(iid, IVpvActivityToast::Iid()) == 0)
 					return static_cast<IVpvActivityToast*>(&activityToast_);
+				if (iid && std::strcmp(iid, IVpvHdrVetoScene::Iid()) == 0)
+					return static_cast<IVpvHdrVetoScene*>(&hdrVetoScene_);
 				return inner_.Query(iid);
 			}
 
@@ -95,7 +99,30 @@ namespace Vpv
 				LibplaceboVideoRenderer& renderer;
 			};
 
+			struct HdrVetoSceneImpl final : IVpvHdrVetoScene
+			{
+				explicit HdrVetoSceneImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
+				void SyncSceneDemand(bool running) override
+				{
+					VpvHostAccess::SyncHdrVetoSceneDemand(renderer, running);
+				}
+				bool ResolveCaptureSequence(uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut) const override
+				{
+					return VpvHostAccess::ResolveHdrVetoCaptureSequence(renderer, captureCounter, timestampTicks, sourceSeqOut);
+				}
+				bool PeekSceneCut(uint64_t sequence, bool& cutOut) const override
+				{
+					return VpvHostAccess::PeekHdrVetoSceneCut(renderer, sequence, cutOut);
+				}
+				uint64_t LatestSealedSceneSequence(uint64_t* storeDepthOut) const override
+				{
+					return VpvHostAccess::LatestSealedHdrVetoSceneSequence(renderer, storeDepthOut);
+				}
+				LibplaceboVideoRenderer& renderer;
+			};
+
 			ActivityToastImpl activityToast_;
+			HdrVetoSceneImpl hdrVetoScene_;
 			RendererAbiBridgeT<Renderer> inner_;
 		};
 	}

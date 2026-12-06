@@ -24,6 +24,7 @@ struct VpvGuiHost
 	struct CaptureFrameScope
 	{
 		CVideoProcessorDlg* dlg = nullptr;
+		IVideoRenderer* renderer = nullptr;
 		VideoFrame* videoFrame = nullptr;
 		VideoState* captureState = nullptr;
 		uint64_t tunnelGen = 0;

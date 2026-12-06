@@ -17,6 +17,8 @@
 #include <VideoFrame.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
+#include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VideoConversionOverride.h>
 
 #include <exception>
@@ -345,7 +347,9 @@ namespace VPRendererFilter
 	{
 		if (Renderer())
 			return S_OK;
-		const LoadedPlugin& plugin = GetVPRendererPlugin();
+		StartHost();
+		const bool useBetaPlugin = m_host ? m_host->UseBetaLibplacebo() : kUseBetaPlugin;
+		const LoadedPlugin& plugin = GetVPRendererPlugin(useBetaPlugin);
 		if (!plugin.IsLoaded())
 		{
 			reason = plugin.failure;
@@ -360,7 +364,6 @@ namespace VPRendererFilter
 
 		try
 		{
-			StartHost();
 			// VideoProcessorRenderer.cfg beside the VideoProcessor.cfg FileHost
 			// found (the executable loads it from its own folder; MPC's folder
 			// means nothing here). Empty = the plugin's defaults.
@@ -412,9 +415,11 @@ namespace VPRendererFilter
 				m_appliedQueueSize = 0;
 			}
 
-			// The executable's order: video state (when known), Build, Start. A
+			// The executable's order: video state (when known), apply snapshot, Build, Start. A
 			// stream without AvgTimePerFrame sends its state once the sample
-			// timestamps give the rate.
+			// timestamps give the rate. Applying the profile snapshot before Build() ensures
+			// restart-level profile keys take effect on the built renderer cleanly without a
+			// post-Build restart loop.
 			std::string stateReason;
 			VideoFormat format;
 			RationalRate initialRate;
@@ -423,15 +428,13 @@ namespace VPRendererFilter
 			if (!EnsureVideoState(initialRate, stateReason))
 				DebugLog::Log("VP Renderer filter: video state deferred to the first samples: %s",
 					stateReason.c_str());
+			if (m_host)
+				m_host->SetRenderer(renderer.get());
 			renderer->Build();
 			renderer->Start();
 			DebugLog::Log("VP Renderer filter: renderer generation %u started (plugin %ls, "
 				"renderer config '%s')", generation, plugin.path.c_str(),
 				rendererConfigPath.c_str());
-			// The profile snapshot (rules see source=file), applied the way the
-			// executable applies it; OnHostApplied takes the queue size.
-			if (m_host)
-				m_host->SetRenderer(renderer.get());
 			return S_OK;
 		}
 		catch (const std::exception& e)
@@ -521,32 +524,84 @@ namespace VPRendererFilter
 		RendererPtr renderer = Renderer();
 		if (!renderer || !outcome.applied)
 			return;
-		// The queue profile's capacity, as VideoProcessor.exe applies it.
+		// When a restart-required profile/config key changed on a live renderer, defer all
+		// queue/budget/lookahead side effects on the stale renderer and schedule a clean
+		// streaming-thread rebuild (bounded once per snapshot generation to prevent restart loops).
+		if (outcome.rendererRestartRequired)
+		{
+			const auto snapshot = m_host->Snapshot();
+			const uint64_t snapGen = snapshot ? snapshot->generation : 0;
+			if (snapGen == 0 || m_restartedForGeneration.exchange(snapGen, std::memory_order_acq_rel) != snapGen)
+			{
+				m_rendererRestartPending.store(true, std::memory_order_release);
+				DebugLog::Log("VP Renderer filter: profile change requires renderer restart (generation %llu); rebuilding before next sample",
+					static_cast<unsigned long long>(snapGen));
+			}
+			else
+			{
+				DebugLog::Log("VP Renderer filter: profile change still requests renderer restart on generation %llu; deferring to next graph",
+					static_cast<unsigned long long>(snapGen));
+			}
+			return;
+		}
+		// Wire [queue.*] capacity, delay budget, and active-picture lookahead matching VideoProcessor.exe.
 		if (const auto snapshot = m_host->Snapshot())
 		{
-			if (snapshot->queue.hasQueueSize && snapshot->queue.queueSize > 0 &&
-				m_appliedQueueSize.exchange(snapshot->queue.queueSize) != snapshot->queue.queueSize)
+			size_t queueCapacity = m_appliedQueueSize.load(std::memory_order_acquire);
+			if (snapshot->queue.hasQueueSize && snapshot->queue.queueSize > 0)
 			{
-				try { renderer->SetFrameQueueMaxSize(snapshot->queue.queueSize); }
-				catch (const std::exception& e)
+				queueCapacity = snapshot->queue.queueSize;
+				if (m_appliedQueueSize.exchange(snapshot->queue.queueSize, std::memory_order_acq_rel) != snapshot->queue.queueSize)
 				{
-					DebugLog::Log("VP Renderer filter: queue size %zu refused: %s",
-						static_cast<size_t>(snapshot->queue.queueSize), e.what());
+					try { renderer->SetFrameQueueMaxSize(snapshot->queue.queueSize); }
+					catch (const std::exception& e)
+					{
+						DebugLog::Log("VP Renderer filter: queue size %zu refused: %s",
+							static_cast<size_t>(snapshot->queue.queueSize), e.what());
+					}
 				}
 			}
-		}
-		if (outcome.rendererRestartRequired || outcome.liveResetRequired)
-		{
-			// A renderer restart takes effect with the next graph (MPC builds one
-			// per file); a live reset only needs the queue re-primed.
-			DebugLog::Log("VP Renderer filter: profile change needs %s",
-				outcome.rendererRestartRequired ? "a renderer restart (next file)" : "a queue reset");
-			if (outcome.liveResetRequired && !outcome.rendererRestartRequired)
+			if (queueCapacity == 0)
+				queueCapacity = kDefaultFrameQueueCapacity;
+
+			const Vpv::ProfileQueueAdvice::SnapshotAdvice advice =
+				Vpv::ProfileQueueAdvice::ForSnapshot(*snapshot);
+			const bool originalPathway = m_host->OriginalPathway() || advice.originalPathway;
+			const int desiredBudgetMs =
+				(!originalPathway && !advice.queue.lowLatencyPath &&
+				 advice.queue.hasTargetLatencyMs && advice.queue.targetLatencyMs > 0)
+					? advice.queue.targetLatencyMs
+					: 0;
+			try
 			{
-				try { renderer->ResetLiveQueue(); }
-				catch (...) {}
-				m_timing.MarkDiscontinuity();
+				VpvCalls::SetQueueDelayBudget(renderer.get(), desiredBudgetMs);
+				if (originalPathway)
+				{
+					VpvCalls::SetActivePictureLookaheadAutomatic(renderer.get(), false);
+				}
+				else
+				{
+					const bool lookaheadConfigured = advice.hasActivePictureLookaheadFrames;
+					const size_t configuredLookahead = advice.activePictureLookaheadFrames;
+					const size_t targetFrames = snapshot->queue.hasTargetFrames ? snapshot->queue.targetFrames : 0;
+					const size_t desiredLookahead = QueueLookahead::ResolveActivePictureLookahead(
+						lookaheadConfigured, configuredLookahead, advice.queue.lowLatencyPath,
+						targetFrames, queueCapacity);
+					VpvCalls::SetActivePictureLookaheadAutomatic(renderer.get(), !lookaheadConfigured);
+					renderer->SetActivePictureLookaheadFrames(desiredLookahead);
+				}
 			}
+			catch (const std::exception& e)
+			{
+				DebugLog::Log("VP Renderer filter: queue policy apply failed: %s", e.what());
+			}
+		}
+		if (outcome.liveResetRequired)
+		{
+			DebugLog::Log("VP Renderer filter: profile change needs a queue reset");
+			try { renderer->ResetLiveQueue(); }
+			catch (...) {}
+			m_timing.MarkDiscontinuity();
 		}
 	}
 
@@ -749,6 +804,18 @@ namespace VPRendererFilter
 	{
 		try
 		{
+			if (m_rendererRestartPending.exchange(false, std::memory_order_acq_rel))
+			{
+				std::string restartReason;
+				DestroyRenderer();
+				const HRESULT restartHr = CreateRenderer(restartReason);
+				if (FAILED(restartHr))
+				{
+					DebugLog::Log("VP Renderer filter: renderer rebuild failed: %s", restartReason.c_str());
+					return restartHr;
+				}
+				m_timing.MarkDiscontinuity();
+			}
 			RendererPtr renderer = Renderer();
 			if (!renderer)
 				return E_UNEXPECTED;
@@ -834,6 +901,13 @@ namespace VPRendererFilter
 			// Present at tStart + rtStart (+ file_av_offset_ms) on the QPC clock
 			// while running; held pictures (pre-roll, pause, step) at once.
 			FileFrameTiming timing = m_timing.BuildTiming(times, m_sourceRate);
+			const FileColorDecision colorDecision = DecideColor(format);
+			if (colorDecision.nominalRange == filesource::FileNominalRange::Full)
+				timing.fileNominalRange = FileFrameTiming::kNominalRangeFull;
+			else if (colorDecision.nominalRange == filesource::FileNominalRange::Limited)
+				timing.fileNominalRange = FileFrameTiming::kNominalRangeLimited;
+			else
+				timing.fileNominalRange = FileFrameTiming::kNominalRangeUnknown;
 			if (pausedHold || stepping > 0 || m_State != State_Running)
 			{
 				timing.presentationQpc = 0;

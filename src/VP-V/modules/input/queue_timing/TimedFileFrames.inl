@@ -171,6 +171,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 
 			const uint64_t capacityDrops =
 				bill.m_queueCapacityDrops.fetch_add(1, std::memory_order_relaxed) + 1;
+			m_lastObservedCapacityDrops = capacityDrops;
 			const uint64_t droppedTotal =
 				m_droppedFrames.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (bill.m_overflowLoggedGeneration != m_queueGeneration)
@@ -260,6 +261,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			meta.filePaused = timing.paused;
 			meta.fileMotionOff = motionOff;
 			meta.fileDiscontinuity = timing.discontinuity;
+			meta.fileNominalRange = timing.fileNominalRange;
 
 			// Insert metadata before push_back so a throw never causes a double buffer release.
 			m_frameMeta[sourceSequence] = meta;

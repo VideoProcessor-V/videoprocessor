@@ -133,7 +133,8 @@ namespace VpvGui
 		bool vetoBefore,
 		const VideoStateComPtr& vetoState,
 		uint64_t vetoGen,
-		VideoFrame& frame);
+		VideoFrame& frame,
+		IVideoRenderer* renderer = nullptr);
 	void UpdateFallbacksStatus(VpvGuiInternal::DialogState& state,
 		const std::string& heading,
 		const FallbackNoticeHost& host);
@@ -188,6 +189,7 @@ namespace VpvGui
 	struct HdrInferenceContext
 	{
 		const VideoState* captureState = nullptr;
+		std::shared_ptr<IVideoRenderer> liveRenderer;
 		bool useNewLldvHeuristic = false;
 		BitDepth captureInputBitDepth = BitDepth::UNKNOWN;
 		bool enableDolbyVisionTunnel = false;
@@ -238,7 +240,8 @@ namespace VpvGui
 		HWND notifyHwnd,
 		const VideoStateComPtr& captureState,
 		const VideoFrame& frame,
-		uint64_t generation);
+		uint64_t generation,
+		IVideoRenderer* renderer = nullptr);
 	void RefreshHdrVetoGate(VpvGuiInternal::DialogState& state,
 		const std::function<VideoStateComPtr()>& buildSdrState);
 	LRESULT HandleHdrInferencePictureMessage(VpvGuiInternal::DialogState& state,

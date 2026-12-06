@@ -4,8 +4,11 @@
 
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
+#include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,7 +24,30 @@ namespace FileSource
 		int avOffsetMs = MainConfigSchema::FileAvOffsetDefaultMs;
 		// How long the filter process keeps the LED drive between graphs (0 = stop at once).
 		uint32_t ledHoldoverMs = static_cast<uint32_t>(MainConfigSchema::FileLedHoldoverDefaultMs);
+		// Plugin flavor: matches VP-V's promoted "VP Renderer" (beta libplacebo) by default;
+		// honours [general] use_beta_libplacebo or [general] renderer = VP Renderer (Legacy).
+		bool useBetaLibplacebo = true;
+		// Effective pathway from [vpv] pathway (true = Original; fail-closed on corrupt vpv.cfg).
+		bool originalPathway = false;
 	};
+
+	inline bool ParseOptionalBool(const std::string& text, bool& value)
+	{
+		std::string lower = ConfigFile::Trim(text);
+		std::transform(lower.begin(), lower.end(), lower.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (lower == "true" || lower == "1" || lower == "on" || lower == "yes")
+		{
+			value = true;
+			return true;
+		}
+		if (lower == "false" || lower == "0" || lower == "off" || lower == "no")
+		{
+			value = false;
+			return true;
+		}
+		return false;
+	}
 
 	inline bool ParseBoundedInteger(const std::string& text, int minimum, int maximum, int& value)
 	{
@@ -71,6 +97,25 @@ namespace FileSource
 					std::to_string(MainConfigSchema::FileLedHoldoverMaxMs) + "; using " +
 					std::to_string(settings.ledHoldoverMs));
 		}
+		if (config.TryGetString("general", "renderer", text))
+		{
+			std::string lower = ConfigFile::Trim(text);
+			std::transform(lower.begin(), lower.end(), lower.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (lower == "vp renderer (legacy)")
+				settings.useBetaLibplacebo = false;
+		}
+		if (config.TryGetString("general", "use_beta_libplacebo", text))
+		{
+			bool parsed = true;
+			if (ParseOptionalBool(text, parsed))
+				settings.useBetaLibplacebo = parsed;
+		}
+		settings.originalPathway = OriginalPathwayForConfig(
+			[&config](const char* section, const char* key, std::string& out)
+			{
+				return config.TryGetString(section, key, out);
+			});
 		return settings;
 	}
 }

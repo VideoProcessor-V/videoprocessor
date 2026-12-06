@@ -20,6 +20,7 @@
 #include <VP-V/modules/input/signal/HdrVetoCaptureGate.h>
 #include <VP-V/core/lib/LldvStaticMetadata.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
+#include <VP-V/abi/VpvHdrVetoSceneInterface.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <VP-V/modules/input/signal/VpvVideoStateMeta.h>
@@ -218,12 +219,34 @@ void UpdateHdrVetoMeasurement(VpvGuiInternal::DialogState& s,
 		!ProfileTunnelClaimsSignal(s, ctx.profileDolbyVisionTunnelOverride, ctx.captureState) &&
 		HdrModesPermitInference(s, ctx);
 	// U7 demand-driven (owner 2026-12-05 10:18): while the veto measures on the VP-V pathway it raises the renderer's store so its
-	// shot boundaries read U7. Keyed by the ONE registered renderer (several are ambiguous: no raise, the visible GridHistCut fallback).
-	const std::vector<const void*> storeOwners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
-	HdrInference::SyncSceneDemand(storeOwners.size() == 1 ? storeOwners[0] : nullptr, measure);
+	// shot boundaries read U7. Route across the renderer DLL ABI seam (IVpvHdrVetoScene) so the raise hits the DLL's SkeletonModule
+	// rather than the EXE's separate static-lib copy.
+	const std::shared_ptr<IVideoRenderer> prevDemandRenderer = s.hdrVetoDemandRenderer.lock();
+	IVideoRenderer* const liveRenderer = ctx.liveRenderer.get();
+	if (prevDemandRenderer && prevDemandRenderer.get() != liveRenderer)
+		VpvCalls::SyncHdrVetoSceneDemand(prevDemandRenderer.get(), false);
+	if (liveRenderer)
+	{
+		VpvCalls::SyncHdrVetoSceneDemand(liveRenderer, measure);
+		s.hdrVetoDemandRenderer = measure ? ctx.liveRenderer : std::weak_ptr<IVideoRenderer>();
+	}
+	else
+	{
+		s.hdrVetoDemandRenderer.reset();
+		const std::vector<const void*> storeOwners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+		HdrInference::SyncSceneDemand(storeOwners.size() == 1 ? storeOwners[0] : nullptr, measure);
+	}
 	const bool previous = s.hdrVetoMeasure.load(std::memory_order_acquire);
 	if (!measure || !s.hdrInference.VetoArmed())
+	{
 		s.hdrVetoGate.Disarm();
+		HostFallbacks::Sync(FallbackCatalog::HdrVetoCutLaw(false, 0, ""));
+	}
+	if (!measure)
+	{
+		HostFallbacks::Sync(FallbackCatalog::HdrVetoUnsupported(false, ""));
+		HostFallbacks::Sync(FallbackCatalog::HdrVetoDiffuse(false, 0, 0));
+	}
 	if (measure == previous)
 		return;
 	if (measure)
@@ -238,7 +261,8 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 	HWND notifyHwnd,
 	const VideoStateComPtr& state,
 	const VideoFrame& frame,
-	uint64_t generation)
+	uint64_t generation,
+	IVideoRenderer* renderer)
 {
 	// Catch #3c: never run SDR veto on Original pathway or Bill exactSignal.
 	if (s.dvTunnelOriginalPathway.load(std::memory_order_acquire) || !state || !state->valid ||
@@ -287,16 +311,75 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 		message->observation.diffuseBlocked = stats.diffuseBlocked;
 		// BLOCKER-2: NEVER pass raw capture driver frame.GetCounter() as
 		// renderer sourceSequence. Translate (counter, timestamp) to the
-		// renderer-local sourceSequence recorded at Ingress when unarmed.
+		// renderer-local sourceSequence recorded at Ingress inside the renderer DLL.
 		// HI-3: resolved while armed too (the only time a cut matters); the local law remains only when
 		// resolution fails (rendererSequence stays 0: a truly unkeyed frame).
+		// D2 #6: on the capture thread, the frame that just entered Ingress has not been sealed by
+		// the render thread yet. Clamp the U7 query sequence to the renderer's latest sealed scene
+		// sequence (<= rendererSequence) so we never burn futile misses against unsealed frames.
+		Vpv::IVpvHdrVetoScene* const sceneAbi = Vpv::Query<Vpv::IVpvHdrVetoScene>(renderer);
 		uint64_t rendererSequence = 0;
-		VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
-			frame.GetCounter(),
-			static_cast<int64_t>(frame.GetTimingTimestamp()),
-			rendererSequence);
-		const HdrVetoCaptureGate::Observation observed =
-			s.hdrVetoGate.Observe(generation, stats, rendererSequence);
+		if (sceneAbi)
+		{
+			sceneAbi->ResolveCaptureSequence(
+				frame.GetCounter(),
+				static_cast<int64_t>(frame.GetTimingTimestamp()),
+				rendererSequence);
+		}
+		else if (!renderer)
+		{
+			VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
+				frame.GetCounter(),
+				static_cast<int64_t>(frame.GetTimingTimestamp()),
+				rendererSequence);
+		}
+		HdrVetoCaptureGate::Observation observed;
+		if (sceneAbi)
+		{
+			struct AbiSceneReaderCtx
+			{
+				Vpv::IVpvHdrVetoScene* abi = nullptr;
+				uint64_t latestSealed = 0;
+			};
+			uint64_t storeDepth = 0;
+			const uint64_t latestSealed = sceneAbi->LatestSealedSceneSequence(&storeDepth);
+			uint64_t querySequence = 0;
+			const char* unsealedWhy = nullptr;
+			if (rendererSequence > 0)
+			{
+				if (latestSealed > 0)
+					querySequence = latestSealed < rendererSequence ? latestSealed : rendererSequence;
+				else
+					unsealedWhy = "u7 scene not yet sealed";
+			}
+			AbiSceneReaderCtx readerCtx{ sceneAbi, latestSealed };
+			const auto abiReader = [](void* rawCtx, uint64_t seq, bool& cutOut, const char** whyOut) -> bool
+			{
+				const auto* c = static_cast<const AbiSceneReaderCtx*>(rawCtx);
+				if (!c || !c->abi)
+				{
+					if (whyOut) *whyOut = "no frame analysis store";
+					return false;
+				}
+				if (c->latestSealed == 0 || seq > c->latestSealed)
+				{
+					if (whyOut) *whyOut = "u7 scene not sealed for frame";
+					return false;
+				}
+				if (!c->abi->PeekSceneCut(seq, cutOut))
+				{
+					if (whyOut) *whyOut = "u7 scene not sealed for frame";
+					return false;
+				}
+				return true;
+			};
+			observed = s.hdrVetoGate.Observe(
+				generation, stats, querySequence, abiReader, &readerCtx, storeDepth, unsealedWhy);
+		}
+		else
+		{
+			observed = s.hdrVetoGate.Observe(generation, stats, rendererSequence);
+		}
 		message->observation.cut = observed.cut;
 		message->gridDifference = observed.gridDifference;
 		message->histogramDistance = s.hdrVetoGate.LastHistogramDistance();

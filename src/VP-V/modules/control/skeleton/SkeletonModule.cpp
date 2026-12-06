@@ -4398,10 +4398,14 @@ namespace Vpv
 				}
 			if (!st || !st->active.load(std::memory_order_acquire) || c.seq <= 0)
 			{
-				// W23-SK-H4 + W4-1: if the lane is inactive, disconnect the arbiter. (The Original pathway never reaches here: the host's
-				// AfterPresent returns before the hub on Original, so the spareSlotMs reset that lived here was dead: CB-C-6.)
+				// W23-SK-H4 + W4-1 + D1 #3: if the lane is inactive, disconnect the arbiter and clear
+				// any stale Presenter::spareSlotMs published before AnalysisLane turned off on VP-V.
 				if (p.presenter != nullptr)
+				{
+					if (!st || !st->active.load(std::memory_order_acquire))
+						p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
 					p.presenter->SyncOverloadState(false, true);
+				}
 				return;
 			}
 			if (st->resetSparePending.exchange(false, std::memory_order_acq_rel))

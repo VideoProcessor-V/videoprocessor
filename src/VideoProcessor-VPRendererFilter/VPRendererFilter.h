@@ -245,6 +245,10 @@ namespace VPRendererFilter
 		bool m_hostStarted = false;
 		// Queue capacity last given to the current renderer (0 = its default).
 		std::atomic<size_t> m_appliedQueueSize{ 0 };
+		// Pending live renderer rebuild requested by OnHostApplied when a restart-required
+		// profile/config key changes; executed safely between samples on the streaming thread.
+		std::atomic<bool> m_rendererRestartPending{ false };
+		std::atomic<uint64_t> m_restartedForGeneration{ 0 };
 		FrameBufferPool m_bufferPool;
 		VPRendererVideoWindow m_window;
 

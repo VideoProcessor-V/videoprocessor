@@ -35,6 +35,35 @@ namespace VpSkeleton
 		// Peek-only store reader of full scene verdict (out-of-line in SceneRecordReader.cpp).
 		bool SceneOf(uint64_t seq, SceneVerdict& out);
 
+		inline bool CutOfForOwner(const void* owner, uint64_t seq, bool& cut)
+		{
+			cut = false;
+			if (!owner)
+				return false;
+			FrameAnalysis::Store* store = VpFrameAnalysis::SourceFrameTap::StoreFor(owner);
+			if (!store)
+				return false;
+			FrameAnalysis::Scene scene;
+			if (!store->PeekScene(seq, scene))
+				return false;
+			cut = scene.cut;
+			return true;
+		}
+
+		inline uint64_t LatestSealedSceneSequenceForOwner(const void* owner, uint64_t* storeDepthOut = nullptr)
+		{
+			if (storeDepthOut)
+				*storeDepthOut = 0;
+			if (!owner)
+				return 0;
+			FrameAnalysis::Store* store = VpFrameAnalysis::SourceFrameTap::StoreFor(owner);
+			if (!store)
+				return 0;
+			if (storeDepthOut)
+				*storeDepthOut = static_cast<uint64_t>(store->Depth());
+			return store->LatestSealedSceneSequence();
+		}
+
 		inline bool CutOf(uint64_t seq, bool& cut)
 		{
 			cut = false;
@@ -60,6 +89,7 @@ namespace VpSkeleton
 		// pass a raw capture driver counter into a renderer-sequence-keyed U7 store.
 		void RecordCaptureSequence(const void* owner, uint64_t captureCounter, int64_t timestampTicks, uint64_t sourceSeq);
 		void ClearCaptureSequences(const void* owner);
+		bool ResolveCaptureSequenceForOwner(const void* owner, uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut);
 		bool ResolveCaptureSequence(uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut);
 
 		// GET-OR-COMPUTE reader (the LED's, measured frame AND look-ahead): the skeleton's scene product (SceneOf) for frame `seq`. It reads the

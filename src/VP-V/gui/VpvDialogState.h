@@ -91,6 +91,7 @@ struct DialogState
 	VideoStateComPtr hdrVetoPreview;
 	HdrVetoCaptureGate hdrVetoGate;
 	std::vector<uint16_t> hdrVetoGrid;
+	std::weak_ptr<IVideoRenderer> hdrVetoDemandRenderer;
 	bool dvTunnelHandoffEnabled = true;
 	std::atomic<bool> dvTunnelOriginalPathway{ false };
 	bool hdrInferenceCliOverride = false;

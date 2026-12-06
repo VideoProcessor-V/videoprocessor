@@ -185,12 +185,26 @@ namespace FileSource
 				ConfigFile vpvConfig;
 				std::string sidecarError;
 				const bool sidecarOk = Vpv::SidecarConfig::LoadEffective(config, vpvConfig, nullptr, &sidecarError);
-				if (!sidecarOk && !sidecarError.empty())
-					DebugLog::Log("File host: %s", sidecarError.c_str());
 				configLoaded = true;
 				configIdentity = config.GetContentIdentity();
 				vpvConfigIdentity = sidecarOk ? vpvConfig.GetContentIdentity() : 0;
-				TakeSettingsLocked(sidecarOk ? vpvConfig : ConfigFile());
+				if (sidecarOk)
+				{
+					TakeSettingsLocked(vpvConfig);
+				}
+				else
+				{
+					// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable sibling vpv.cfg fails closed onto Original pathway with 0 ms LED holdover
+					DebugLog::Log("File host: sidecar vpv.cfg rejected (failing closed to Original pathway, led_holdover=0): %s",
+						sidecarError.empty() ? "failed to load vpv.cfg" : sidecarError.c_str());
+					settings = FileHostSettings();
+					settings.originalPathway = true;
+					settings.ledHoldoverMs = 0;
+					avOffsetMs.store(settings.avOffsetMs, std::memory_order_release);
+					ledHoldoverMs.store(settings.ledHoldoverMs, std::memory_order_release);
+					originalPathway.store(true, std::memory_order_release);
+					useBetaLibplacebo.store(settings.useBetaLibplacebo, std::memory_order_release);
+				}
 				initialized = runtime.IsInitialized() || runtime.Initialize(config, RuleLookupLocked(), error);
 				if (initialized)
 					snapshot = runtime.GetSnapshot();
@@ -421,6 +435,8 @@ namespace FileSource
 			DebugLog::Log("File host: %s", problem.c_str());
 		avOffsetMs.store(settings.avOffsetMs, std::memory_order_release);
 		ledHoldoverMs.store(settings.ledHoldoverMs, std::memory_order_release);
+		originalPathway.store(settings.originalPathway, std::memory_order_release);
+		useBetaLibplacebo.store(settings.useBetaLibplacebo, std::memory_order_release);
 	}
 
 

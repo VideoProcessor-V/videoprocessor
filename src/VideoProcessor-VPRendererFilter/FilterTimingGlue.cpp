@@ -55,6 +55,7 @@ namespace VPRendererFilter
 		FileColorDecision d;
 		d.eotf = c.eotf;
 		d.colorSpace = c.colorSpace;
+		d.nominalRange = c.nominalRange;
 		d.colorSpaceFromHeight = c.colorSpaceFromHeight;
 		if (d.eotf == EOTF::UNKNOWN)
 		{
@@ -93,6 +94,10 @@ namespace VPRendererFilter
 			result->videoFrameEncoding = format.encoding;
 			result->colorspace = color.colorSpace;
 			result->eotf = color.eotf;
+			if (color.nominalRange == filesource::FileNominalRange::Limited)
+				result->tunnelSdrRgbRange = TunnelSdrRgbRange::Limited;
+			else if (color.nominalRange == filesource::FileNominalRange::Full)
+				result->tunnelSdrRgbRange = TunnelSdrRgbRange::Full;
 			result->invertedVertical = false;   // the repack flips bottom-up RGB
 			result->dolbyVisionTunnel = false;
 			result->hdrData = hdr ? std::make_shared<HDRData>(*hdr) : std::make_shared<HDRData>();

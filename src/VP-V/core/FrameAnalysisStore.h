@@ -330,6 +330,7 @@ namespace FrameAnalysis
 			if (m_enabled == enabled) return;
 			m_enabled = enabled;
 			for (Slot& slot : m_slots) slot = Slot{};
+			m_latestSealedSceneSeq = 0;
 			++m_epoch;
 		}
 
@@ -448,6 +449,8 @@ namespace FrameAnalysis
 			if ((slot->record.valid & kScene) != 0 && slot->record.scene.confirmed && !scene.confirmed) return false;
 			slot->record.scene = scene;
 			slot->record.valid |= kScene;
+			if (seq > m_latestSealedSceneSeq)
+				m_latestSealedSceneSeq = seq;
 			return true;
 		}
 
@@ -469,6 +472,26 @@ namespace FrameAnalysis
 			if (!slot || (slot->record.valid & kScene) == 0) return false;
 			out = slot->record.scene;
 			return true;
+		}
+
+		// Highest sequence currently holding a sealed kScene group in the ring (0 when off or none).
+		uint64_t LatestSealedSceneSequence() const
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (!m_enabled || m_slots.empty()) return 0;
+			if (m_latestSealedSceneSeq > 0)
+			{
+				const Slot* fast = FindLocked(m_latestSealedSceneSeq);
+				if (fast && (fast->record.valid & kScene) != 0)
+					return m_latestSealedSceneSeq;
+			}
+			uint64_t highest = 0;
+			for (const Slot& slot : m_slots)
+			{
+				if (slot.used && (slot.record.valid & kScene) != 0 && slot.record.id.seq > highest)
+					highest = slot.record.id.seq;
+			}
+			return highest;
 		}
 
 		bool PublishLabels(uint64_t seq, const Labels& labels)
@@ -616,6 +639,7 @@ namespace FrameAnalysis
 		mutable std::mutex m_mutex;
 		std::vector<Slot> m_slots;
 		uint64_t m_epoch = 1;
+		uint64_t m_latestSealedSceneSeq = 0;
 		bool m_enabled = true;
 		bool m_haveCause = false;
 		Discontinuity m_lastCause = Discontinuity::SourceChange;

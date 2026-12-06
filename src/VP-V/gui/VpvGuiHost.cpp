@@ -582,6 +582,7 @@ struct VpvGuiHost::Detail
 	{
 		VpvGui::HdrInferenceContext ctx;
 		ctx.captureState = dlg.m_captureDeviceVideoState.p;
+		ctx.liveRenderer = LoadLiveRenderer(dlg);
 		ctx.useNewLldvHeuristic = dlg.m_useNewLldvHeuristic;
 		ctx.captureInputBitDepth = state.captureInputBitDepth;
 		ctx.enableDolbyVisionTunnel = dlg.m_enableDolbyVisionTunnel;
@@ -1342,6 +1343,7 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 
 VpvGuiHost::CaptureFrameScope::CaptureFrameScope(CaptureFrameScope&& other) noexcept
 	: dlg(other.dlg)
+	, renderer(other.renderer)
 	, videoFrame(other.videoFrame)
 	, captureState(other.captureState)
 	, tunnelGen(other.tunnelGen)
@@ -1354,6 +1356,7 @@ VpvGuiHost::CaptureFrameScope::CaptureFrameScope(CaptureFrameScope&& other) noex
 	, vetoBeforeOut(other.vetoBeforeOut)
 {
 	other.dlg = nullptr;
+	other.renderer = nullptr;
 	other.videoFrame = nullptr;
 	other.captureState = nullptr;
 	other.active = false;
@@ -1389,7 +1392,8 @@ VpvGuiHost::CaptureFrameScope::~CaptureFrameScope() noexcept
 				vetoBeforeOut,
 				ownedState,
 				vetoGenOut,
-				*videoFrame);
+				*videoFrame,
+				renderer);
 		}
 	}
 	catch (...)
@@ -1444,6 +1448,7 @@ VpvGuiHost::CaptureFrameScope VpvGuiHost::EnterCaptureFrame(CVideoProcessorDlg& 
 		return scope;
 	}
 	scope.dlg = &dlg;
+	scope.renderer = renderer;
 	scope.videoFrame = &videoFrame;
 	scope.captureState = captureState.Detach();
 	scope.tunnelGen = tunnelGen;

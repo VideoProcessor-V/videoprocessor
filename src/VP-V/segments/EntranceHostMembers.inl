@@ -250,9 +250,13 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		withMix.num_hooks = static_cast<int>(mixed.size());
 		const unsigned long long before = self.crossfadeMixer.Mixed();
 		++self.rebaseFadeRender;
-		ok = Vpv::TemporalHistoryColor::RenderWithHistoryColor(
-				self.temporalRenderer, self.renderer, to, destination, withMix, self.pictureProcessingEpoch, historyColor) &&
-			self.crossfadeMixer.Mixed() > before;
+		{
+			// D6 #4: merge output segments strictly around the leaf render call after WithMix + OutputEncodingRepair dedup.
+			OutputSegments::Merger::Scope mergedMix(self.outputMerger.get(), withMix, &errors);
+			ok = Vpv::TemporalHistoryColor::RenderWithHistoryColor(
+					self.temporalRenderer, self.renderer, to, destination, withMix, self.pictureProcessingEpoch, historyColor) &&
+				self.crossfadeMixer.Mixed() > before;
+		}
 		if (!ok)
 			self.crossfadeMixer.DiscardCaptured();
 	}
@@ -299,8 +303,8 @@ bool VpvHostAccess::DrawFrame(
 	s.outputFinish.OnDraw(parameters, s.dejudderMaskParamSet);
 	pl_frame destWithToast = destination;
 	Vpv::Diagnostics::ActivityToastGpu::ReattachOnRetry(&s, false, destination, destWithToast);
-	// output_segments_merged: S2/S3 as one hook each for this draw only (restored after).
-	OutputSegments::Merger::Scope mergedOutput(s.outputMerger.get(), parameters, &s.s3Frame.renderErrors);
+	// D6 #4: keep hooks unmerged through TryDrawRepeat, contrast-recovery warmup contract inspection,
+	// and RenderCrossfadeMix hook edits; apply OutputSegments::Merger::Scope strictly at leaf renders.
 	// WP-24 repeat reuse, call 2 of 3 (upstreamable): a reusable repeat runs the OUTPUT stage only.
 	if (s.repeatReuse.TryDrawRepeat(s.repeatReuse.Key(), s.renderer, destWithToast, parameters))
 		return true;
@@ -351,6 +355,7 @@ bool VpvHostAccess::DrawFrame(
 	if (!s.s3Frame.temporalEntrance.runEntrance)
 	{
 		applyContrastRecoveryWarmup(frame);
+		OutputSegments::Merger::Scope mergedOutput(s.outputMerger.get(), parameters, &s.s3Frame.renderErrors);
 		return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
 			s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
 			s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
@@ -426,7 +431,12 @@ bool VpvHostAccess::DrawFrame(
 			pl_render_params fade = parameters;
 			fade.frame_mixer = &pl_filter_triangle;
 			fade.preserve_mixing_cache = false;
-			if (pl_render_image_mix(s.renderer, &mix, &destWithToast, &fade))
+			bool mixRendered = false;
+			{
+				OutputSegments::Merger::Scope mergedFade(s.outputMerger.get(), fade, &s.s3Frame.renderErrors);
+				mixRendered = pl_render_image_mix(s.renderer, &mix, &destWithToast, &fade);
+			}
+			if (mixRendered)
 			{
 				s.SyncFallback(FallbackCatalog::CrossfadeMix(true, false, s.crossfadeMixer.Failures()));
 				return true;
@@ -442,6 +452,7 @@ bool VpvHostAccess::DrawFrame(
 	else
 		s.ReleaseFallback("crossfade mix");
 	VpvImpl::DrainEntranceBeforeRender(s);
+	OutputSegments::Merger::Scope mergedOutput(s.outputMerger.get(), parameters, &s.s3Frame.renderErrors);
 	return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
 		s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
 		s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);

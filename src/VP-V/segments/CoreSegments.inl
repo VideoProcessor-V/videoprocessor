@@ -1055,7 +1055,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     {
         h.NoteEncodingRepairActive(target.repr);
     }
-    h.NoteLiveHooks(h.frameHooks, submittedNls);   // fix soak-shader: the chain's real order, for the motion warm-up's key
     if (&frameParams != &h.renderParams)
         frameParams = h.renderParams;
     h.shaderCompile.Mark(h.cache, "frame hook collection");   // L2 stage A mark: what the host compiled before the render call
@@ -1232,6 +1231,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 h.activeSettings.quality)
         });
     h.OrderFrameSlotHooks();
+    h.NoteLiveHooks(h.frameHooks, submittedNls);   // D6 #3 / fix soak-shader: record final ordered chain including ColourDmPre
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
     h.nlsRetryHooks.Snapshot(frameParams, submittedNls);

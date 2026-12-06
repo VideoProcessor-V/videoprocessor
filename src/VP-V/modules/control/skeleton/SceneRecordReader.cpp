@@ -619,15 +619,11 @@ namespace VpSkeleton
 			t.owners.erase(owner);
 		}
 
-		bool ResolveCaptureSequence(uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut)
+		bool ResolveCaptureSequenceForOwner(const void* owner, uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut)
 		{
 			sourceSeqOut = 0;
-			if (captureCounter == 0)
+			if (!owner || captureCounter == 0)
 				return false;
-			const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
-			if (owners.size() != 1)
-				return false;
-			const void* owner = owners[0];
 			const uint64_t gen = VpFrameAnalysis::SourceFrameTap::Generation(owner);
 			CaptureSeqTable& t = CaptureSeqs();
 			std::lock_guard<std::mutex> lock(t.mutex);
@@ -647,6 +643,17 @@ namespace VpSkeleton
 				return true;
 			}
 			return false;
+		}
+
+		bool ResolveCaptureSequence(uint64_t captureCounter, int64_t timestampTicks, uint64_t& sourceSeqOut)
+		{
+			sourceSeqOut = 0;
+			if (captureCounter == 0)
+				return false;
+			const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+			if (owners.size() != 1)
+				return false;
+			return ResolveCaptureSequenceForOwner(owners[0], captureCounter, timestampTicks, sourceSeqOut);
 		}
 	}
 }

@@ -1094,10 +1094,17 @@ namespace Vpv
 				timedParams.info_priv = &ditherTotals;
 				passTimerHook.Install(timedParams);   // efficiency timers T1/T5 (chains the R1 callback)
 				extraParams = &timedParams;
-				// output_segments_merged: the extras draw through the same S2/S3 segment objects (merged
-				// for these draws only; the fallback draw of A keeps the separate list).
-				const pl_render_errors extraErrors = pl_renderer_get_errors(renderer);
-				OutputSegments::Merger::Scope mergedExtra(outputMerger, timedParams, &extraErrors);
+				// D6 #4: narrow OutputSegments::Merger::Scope strictly around the leaf pl_render_image call
+				// so RenderCrossfadeMix sees unmerged hooks (avoiding double OutputEncodingRepair).
+				auto renderExtraLeaf = [&](const pl_frame& src, const pl_frame& dst) -> bool
+				{
+					if (extraFade && RenderCrossfadeMix(extraFrom, src, dst, *extraParams, nullptr, rebaseFade))
+						return true;
+					pl_render_params leafParams = *extraParams;
+					const pl_render_errors extraErrors = pl_renderer_get_errors(renderer);
+					OutputSegments::Merger::Scope mergedExtra(outputMerger, leafParams, &extraErrors);
+					return pl_render_image(renderer, &src, &dst, &leafParams);
+				};
 				pl_frame target = *f.target;
 				if (renderedCrop)
 				{
@@ -1131,8 +1138,7 @@ namespace Vpv
 					}
 					target.planes[0].texture = fbo;
 					pl_frame_clear(d3d11->gpu, &target, black);
-					rendered = (extraFade && RenderCrossfadeMix(extraFrom, image, target, *extraParams, nullptr, rebaseFade)) ||
-						pl_render_image(renderer, &image, &target, extraParams);
+					rendered = renderExtraLeaf(image, target);
 					if (rendered && startupHoldBlack) pl_frame_clear(d3d11->gpu, &target, black);   // h3-latch K3
 					pl_gpu_flush(d3d11->gpu);
 					pl_tex_destroy(d3d11->gpu, &fbo);
@@ -1158,8 +1164,7 @@ namespace Vpv
 					}
 					target.planes[0].texture = frame.fbo;
 					pl_frame_clear(d3d11->gpu, &target, black);
-					rendered = (extraFade && RenderCrossfadeMix(extraFrom, image, target, *extraParams, nullptr, rebaseFade)) ||
-						pl_render_image(renderer, &image, &target, extraParams);
+					rendered = renderExtraLeaf(image, target);
 					if (rendered && startupHoldBlack) pl_frame_clear(d3d11->gpu, &target, black);   // h3-latch K3
 					// An acquired frame must be submitted: on a failed extra show A
 					// itself again, never a black or partial picture - with the

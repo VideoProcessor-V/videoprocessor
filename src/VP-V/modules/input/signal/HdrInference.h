@@ -265,6 +265,7 @@ bool SampleHdrVetoGrid(const VpvAnalysisLumaSource& source, int columns, int row
 	std::vector<uint16_t>& grid);
 
 using HdrVetoSceneReaderFn = bool (*)(uint64_t sequence, bool& cutOut, const char** whyOut);
+using HdrVetoSceneReaderCtxFn = bool (*)(void* ctx, uint64_t sequence, bool& cutOut, const char** whyOut);
 struct HdrVetoCutDiag
 {
 	uint64_t sharedHits = 0, fallbackCount = 0;
@@ -288,7 +289,15 @@ public:
 		if (diagOut) { diagOut->sharedHits = m_sharedCutHits; diagOut->fallbackCount = m_fallbackCutCount; diagOut->lastFallbackReason = m_lastFallbackWhy; diagOut->usedFallback = m_lastUsedFallback; }
 		return c;
 	}
-	void Reset() { m_havePrevious = false; m_previousSequence = m_pendingSequence = m_sharedCutHits = m_fallbackCutCount = 0; m_pendingUnkeyedReason = m_lastFallbackWhy = nullptr; m_lastUsedFallback = false; }
+	bool ObserveWithContext(const HdrVetoFrameStats& stats, uint64_t sequence, HdrVetoSceneReaderCtxFn reader, void* readerCtx, uint64_t maxSpan, HdrVetoCutDiag* diagOut, const char* unkeyedReason = nullptr)
+	{
+		m_pendingReaderCtxFn = reader; m_pendingReaderCtx = readerCtx; m_pendingMaxSpan = maxSpan;
+		m_pendingSequence = sequence; m_pendingUnkeyedReason = unkeyedReason;
+		const bool c = Observe(stats);
+		if (diagOut) { diagOut->sharedHits = m_sharedCutHits; diagOut->fallbackCount = m_fallbackCutCount; diagOut->lastFallbackReason = m_lastFallbackWhy; diagOut->usedFallback = m_lastUsedFallback; }
+		return c;
+	}
+	void Reset() { m_havePrevious = false; m_previousSequence = m_pendingSequence = m_sharedCutHits = m_fallbackCutCount = 0; m_pendingUnkeyedReason = m_lastFallbackWhy = nullptr; m_lastUsedFallback = false; m_pendingReaderCtxFn = nullptr; m_pendingReaderCtx = nullptr; m_pendingMaxSpan = 0; }
 
 	static constexpr float GRID_DIFFERENCE = VpUnit::CutFadeJudge::kGridDifference;
 	static constexpr float HISTOGRAM_DISTANCE = VpUnit::CutFadeJudge::kHistogramDistance;
@@ -308,6 +317,9 @@ private:
 	float m_lastHistogram = 0.0f;
 	std::atomic<float> m_atomicLastHist{ 0.0f };
 	SceneReaderFn m_sceneReader = nullptr;
+	HdrVetoSceneReaderCtxFn m_pendingReaderCtxFn = nullptr;
+	void* m_pendingReaderCtx = nullptr;
+	uint64_t m_pendingMaxSpan = 0;
 	uint64_t m_previousSequence = 0, m_pendingSequence = 0, m_sharedCutHits = 0, m_fallbackCutCount = 0;
 	const char* m_pendingUnkeyedReason = nullptr;
 	const char* m_lastFallbackWhy = nullptr;

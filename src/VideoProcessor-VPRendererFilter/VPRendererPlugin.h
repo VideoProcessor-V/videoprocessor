@@ -25,11 +25,11 @@ namespace VPRendererFilter
 		bool IsLoaded() const { return module != nullptr; }
 	};
 
-	// TODO(VP Renderer): a filter setting may select the
-	// beta flavor (vprenderer-beta\VideoProcessorVPRendererBeta.dll).
-	constexpr bool kUseBetaPlugin = false;
+	// Default flavor matches VP-V's promoted "VP Renderer" (vprenderer-beta\VideoProcessorVPRendererBeta.dll).
+	// Callers may override via FileHostSettings::useBetaLibplacebo ([general] use_beta_libplacebo / renderer).
+	constexpr bool kUseBetaPlugin = true;
 
-	const LoadedPlugin& GetVPRendererPlugin();
+	const LoadedPlugin& GetVPRendererPlugin(bool useBetaPlugin = kUseBetaPlugin);
 
 	// Directory of the module containing the filter (VPRendererFilter.ax).
 	std::wstring FilterModuleDirectory();

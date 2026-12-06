@@ -167,7 +167,7 @@ bool HandleCapturePreRenderGuards(
 	if (vetoBeforeOut && renderer)
 	{
 		VideoStateComPtr sdrState = MeasureHdrVetoPicture(
-			s, notifyHwnd, vetoState, frame, vetoGenOut);
+			s, notifyHwnd, vetoState, frame, vetoGenOut, renderer);
 		if (sdrState)
 		{
 			const bool accepted = renderer->OnVideoState(sdrState);
@@ -191,7 +191,8 @@ void HandleCapturePostRenderHooks(
 	bool vetoBefore,
 	const VideoStateComPtr& vetoState,
 	uint64_t vetoGen,
-	VideoFrame& frame)
+	VideoFrame& frame,
+	IVideoRenderer* renderer)
 {
 	if (s.dvTunnelOriginalPathway.load(std::memory_order_acquire))
 	{
@@ -204,7 +205,7 @@ void HandleCapturePostRenderHooks(
 		measureVeto = false;
 
 	if (measureVeto && !vetoBefore)
-		MeasureHdrVetoPicture(s, notifyHwnd, vetoState, frame, vetoGen);
+		MeasureHdrVetoPicture(s, notifyHwnd, vetoState, frame, vetoGen, renderer);
 	// DV tunnel hand-off probe: after the renderer has the frame too.
 	if (probeTunnel)
 	{

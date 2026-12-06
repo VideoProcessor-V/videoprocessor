@@ -3,12 +3,15 @@
 #pragma once
 
 #include <vprenderer/NlsPipelinePreparation.h>
+#include <VP-V/core/ShaderCompileCounter.h>
+#include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmup.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/core/GpuAttributionPl.h>
 
 #include <DebugLog.h>
 
+#include <libplacebo/cache.h>
 #include <libplacebo/dispatch.h>
 
 #include <d3d11.h>
@@ -21,11 +24,15 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 // Re-base shader warm-up job (scaling.rebase; fix FX-RB). Runs on the generic preparation worker
 // (NlsPipelinePreparation: one background thread, generation-aware, no lock held while compiling).
@@ -163,6 +170,8 @@ namespace VpRebaseWarmup
 		LUID adapter{};
 		int featureLevel = 0;
 		bool noCompute = false;
+		std::vector<uint8_t> seedBlob;
+		std::shared_ptr<std::atomic<bool>> cancel;
 
 		// Throws (std::runtime_error / bad_alloc) when a frame carries state the snapshot refuses
 		// (external ICC objects, acquire/release callbacks, H.274 grain): the caller then lets the
@@ -170,8 +179,15 @@ namespace VpRebaseWarmup
 		Job(const pl_frame& source, const pl_frame& target, const pl_render_params& params)
 			: base(source, target, params, std::string()) {}
 
+		bool Cancelled() const
+		{
+			return cancel && cancel->load(std::memory_order_acquire);
+		}
+
 		bool Compile(pl_cache cache)
 		{
+			if (Cancelled())
+				return false;
 			struct Owned
 			{
 				pl_d3d11 device = nullptr;
@@ -198,7 +214,7 @@ namespace VpRebaseWarmup
 			p.no_compute = noCompute;
 			p.min_feature_level = p.max_feature_level = featureLevel;
 			owned.device = pl_d3d11_create(nullptr, &p);
-			if (!owned.device) return false;
+			if (!owned.device || Cancelled()) return false;
 			pl_gpu gpu = owned.device->gpu;
 			pl_gpu_set_cache(gpu, cache);
 			owned.renderer = pl_renderer_create(nullptr, gpu);
@@ -207,17 +223,53 @@ namespace VpRebaseWarmup
 			if (!owned.renderer || !owned.dispatch || !base.source.Create(gpu) || !base.target.Create(gpu)) return false;
 
 			owned.module.SetKernel(kernel);
+			if (Cancelled()) return false;
 			// The main slot, then the crossfade slot (same passes; its own textures).
 			pl_frame rebased{};
 			if (!owned.module.Apply(gpu, owned.dispatch, base.source.value, factorX, factorY, rebased, 0)) return false;
+			if (Cancelled()) return false;
 			pl_frame crossfade{};
 			if (!owned.module.Apply(gpu, owned.dispatch, base.source.value, factorX, factorY, crossfade,
 				SourceRebase::Module::kSlotCrossfade)) return false;
+			if (Cancelled()) return false;
 			// The main render of the re-based planes (hooks were dropped by the snapshot).
 			rebased.prev = rebased.next = nullptr;
 			if (!pl_render_image(owned.renderer, &rebased, &base.target.value, &base.options->params)) return false;
+			if (Cancelled()) return false;
 			pl_gpu_finish(gpu);
-			return true;
+			return !Cancelled();
+		}
+
+		// D6 #7: compiles strictly into a private worker pl_cache (seeded from seedBlob),
+		// never touching the live renderer's shared pl_cache off-thread, and serializes
+		// the compiled cache objects into `outBlob` for between-frame adoption.
+		bool Compile(std::vector<uint8_t>& outBlob)
+		{
+			outBlob.clear();
+			if (Cancelled())
+				return false;
+			pl_cache_params cp = pl_cache_default_params;
+			pl_cache privateCache = pl_cache_create(&cp);
+			if (!privateCache)
+				return false;
+			struct CacheGuard
+			{
+				pl_cache c = nullptr;
+				~CacheGuard() { if (c) pl_cache_destroy(&c); }
+			} cacheGuard{ privateCache };
+			if (!seedBlob.empty())
+				pl_cache_load(privateCache, seedBlob.data(), seedBlob.size());
+			if (!Compile(privateCache) || Cancelled())
+				return false;
+			const size_t required = pl_cache_save(privateCache, nullptr, 0);
+			if (required > 0)
+			{
+				outBlob.resize(required);
+				const size_t written = pl_cache_save(privateCache, outBlob.data(), outBlob.size());
+				if (written != required)
+					outBlob.clear();
+			}
+			return !Cancelled();
 		}
 	};
 
@@ -228,16 +280,25 @@ namespace VpRebaseWarmup
 		const pl_frame& target;
 		const pl_render_params& params;
 		ID3D11Device* device;          // the render device: the adapter and feature level of the worker's own
-		pl_cache cache;                // the shared libplacebo cache the worker compiles into
+		pl_cache cache;                // the shared libplacebo cache (snapshotted on render thread; never mutated off-thread)
 		bool cacheEnabled;             // false: the render device does not use the cache, nothing to warm
 		unsigned long long revision;   // device / settings generation
 		bool noCompute;
 		int kernel;                    // the identified kernel (SourceRebase::Module::Kernel())
 	};
 
+	struct Published
+	{
+		std::mutex mutex;
+		std::map<std::string, std::vector<uint8_t>> blobs;
+		std::atomic<bool> any{ false };
+	};
+
 	// Hands one candidate to the worker. True when the worker took it (or recorded its failure).
 	inline bool Submit(NlsPipelinePreparation& worker, const std::string& key, const std::string& label,
-		const Context& context, double factorX, double factorY)
+		const Context& context, double factorX, double factorY,
+		const std::shared_ptr<Published>& published = nullptr,
+		const std::shared_ptr<std::atomic<bool>>& cancel = nullptr)
 	{
 		try
 		{
@@ -254,12 +315,54 @@ namespace VpRebaseWarmup
 			job->factorX = factorX;
 			job->factorY = factorY;
 			job->kernel = context.kernel;
-			const pl_cache sharedCache = context.cache;
-			return worker.Submit(key, [job, sharedCache, label]() {
+			job->cancel = cancel;
+			if (context.cache && pl_cache_objects(context.cache) > 0)
+			{
+				const size_t required = pl_cache_save(context.cache, nullptr, 0);
+				if (required > 0)
+				{
+					job->seedBlob.resize(required);
+					const size_t written = pl_cache_save(context.cache, job->seedBlob.data(), job->seedBlob.size());
+					if (written != required)
+						job->seedBlob.clear();
+				}
+			}
+			return worker.Submit(key, [job, label, published, key]() {
 				const auto start = std::chrono::steady_clock::now();
-				const bool prepared = job->Compile(sharedCache);
-				DebugLog::Log("VP re-base background warm-up: target=%s thread=%lu ready=%d elapsed_ms=%.2f",
-					label.c_str(), GetCurrentThreadId(), prepared ? 1 : 0,
+				bool prepared = false;
+				std::vector<uint8_t> blob;
+				try
+				{
+					prepared = !job->Cancelled() && job->Compile(blob);
+				}
+				catch (const std::exception& error)
+				{
+					DebugLog::Log("Re-base shader warm-up threw (%s)", error.what());
+				}
+				bool cancelled = job->Cancelled();
+				if (prepared && !cancelled)
+				{
+					if (published)
+					{
+						std::lock_guard<std::mutex> lock(published->mutex);
+						cancelled = job->Cancelled();
+						if (!cancelled)
+						{
+							published->blobs[key] = std::move(blob);   // published BEFORE worker reports Ready
+							published->any.store(true, std::memory_order_release);
+						}
+						else
+						{
+							prepared = false;
+						}
+					}
+				}
+				else
+				{
+					prepared = false;
+				}
+				DebugLog::Log("VP re-base background warm-up: target=%s thread=%lu ready=%d cancelled=%d elapsed_ms=%.2f",
+					label.c_str(), GetCurrentThreadId(), prepared ? 1 : 0, cancelled ? 1 : 0,
 					std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 				return prepared;
 			});
@@ -281,6 +384,9 @@ namespace VpRebaseWarmup
 		// S04 N5: `now` returns seconds on any monotonic scale (the gate's and the submit hold-off's clock); empty = the
 		// steady clock. A test injects its own so the 0.25 s hold-off is exercised without sleeping.
 		explicit Controller(std::function<double()> now = {}) : clock(std::move(now)) {}
+		~Controller() { Stop(); }
+		Controller(const Controller&) = delete;
+		Controller& operator=(const Controller&) = delete;
 
 		struct Outcome
 		{
@@ -316,11 +422,18 @@ namespace VpRebaseWarmup
 			if (!context.cacheEnabled)
 				step = gate.Skip("the shader cache is disabled by a diagnostic setting", k.label);
 			else
-				step = gate.Evaluate(true, k.key, k.label, k.key.empty() ? Status::Missing : Lookup(k.key), now);
+				step = gate.Evaluate(true, k.key, k.label, k.key.empty() ? Status::Missing : Lookup(k.key, context.cache), now);
 			if (step.submit && now >= submitHoldoff)
 			{
 				++submitAttempts;
-				if (!Submit(worker, k.key, k.label, context, candidateX, candidateY))
+				if (!activeWorker)
+					activeWorker = std::make_shared<NlsPipelinePreparation>();
+				std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
+				{
+					std::lock_guard<std::mutex> lk(cancelMutex);
+					activeCancel = cancelFlag;
+				}
+				if (!Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
 					submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not rebuild the job every frame
 			}
 			if (!step.log.empty())
@@ -341,23 +454,68 @@ namespace VpRebaseWarmup
 			return out;
 		}
 
+		// Render thread, at FrameBegin and BEFORE the window opens (VP-V pathway only): adopts
+		// finished private-cache blobs into the renderer's shared pl_cache through the counter.
+		int Adopt(ShaderCompileCounter& counter, pl_cache shared)
+		{
+			externalAdoptWired = true;
+			if (!shared || !published->any.load(std::memory_order_acquire))
+				return 0;
+			std::map<std::string, std::vector<uint8_t>> taken;
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				taken.swap(published->blobs);
+				published->any.store(false, std::memory_order_release);
+			}
+			int total = 0;
+			for (auto& entry : taken)
+			{
+				total += counter.AdoptWorkerCache(shared, entry.second.data(), entry.second.size());
+				adopted.insert(entry.first);
+				DebugLog::Log("Re-base warm-up: adopted compiled shaders (%zu bytes) into the shared cache",
+					entry.second.size());
+			}
+			return total;
+		}
+
 		// The renderer's "Preparing shaders..." status flag (any thread).
 		bool Pending() const { return pending.load(std::memory_order_acquire); }
 		// The number of Submit() calls this controller made (accepted or refused); read-only, for the hold-off tests.
 		unsigned long long SubmitAttempts() const { return submitAttempts; }
-		// Joins the worker; before the shared cache or this DLL goes away.
-		void Stop() { worker.Stop(); }
+		// Cooperative cancel (callable from any thread, e.g. BeforeStop): stops any in-flight job at its next checkpoint.
+		void Cancel()
+		{
+			std::lock_guard<std::mutex> lk(cancelMutex);
+			if (activeCancel)
+				activeCancel->store(true, std::memory_order_release);
+		}
+		// Non-blocking teardown: cancels the active job and retires the self-contained private-device/private-cache
+		// worker to the bounded reaper so Stop()+Destroy() never stalls on an in-flight D3DCompile call.
+		void Stop()
+		{
+			std::shared_ptr<std::atomic<bool>> cancelToRetire;
+			{
+				std::lock_guard<std::mutex> lk(cancelMutex);
+				cancelToRetire = activeCancel;
+				if (activeCancel)
+					activeCancel->store(true, std::memory_order_release);
+			}
+			if (activeWorker)
+				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
+		}
 
 		// The settings seam ENTERING the Original pathway (refs/113 F2; owner E3: the host's per-frame call is gated in
 		// Original, so a warm-up in flight at the switch would otherwise keep `pending`, the "Preparing shaders..." status
 		// and the fallback entry until Stop()). Ends the announcement like an idle frame (pending off, the gate told the
 		// re-base is no longer wanted, the fallback entry released when it was engaged) and forgets the factors in force:
-		// once the VP-V pathway resumes, the next Frame evaluates its candidate afresh (a job the worker already took is
-		// kept; a later Ready still wins). Render thread (renderMutex held), like Frame. Idempotent.
+		// once the VP-V pathway resumes, the next Frame evaluates its candidate afresh. Render thread (renderMutex held). Idempotent.
 		Outcome EnterOriginalPathway()
 		{
 			Outcome out;
 			pending.store(false, std::memory_order_release);
+			Cancel();
+			if (activeWorker)
+				activeWorker->Invalidate(false);
 			// Idle() skips the gate when !engaged (ph2 audit 3), safely: every gate wait (pending, announced, epoch, retry) comes with a non-empty status (RebaseWarmup.h:131-194) and any non-empty status engages the entry (Publish, RebaseWarmupJob.h:393-396); empty = the Ready path, which clears announced and the epoch (RebaseWarmup.h:104-118).
 			Idle(out);
 			inForce.Clear();
@@ -403,12 +561,38 @@ namespace VpRebaseWarmup
 			return info;
 		}
 
-		Status Lookup(const std::string& key) const
+		Status Lookup(const std::string& key, pl_cache fallbackAdoptCache)
 		{
-			switch (worker.Get(key))
+			if (adopted.count(key) > 0)
+				return Status::Ready;
+			if (!activeWorker)
+				return Status::Missing;
+			switch (activeWorker->Get(key))
 			{
 			case NlsPipelinePreparation::Status::Pending: return Status::Pending;
-			case NlsPipelinePreparation::Status::Ready: return Status::Ready;
+			case NlsPipelinePreparation::Status::Ready:
+			{
+				if (externalAdoptWired)
+					return Status::Pending;   // production host adopts between frames at FrameBegin via Adopt()
+				// Standalone callers (e.g. unit tests calling Frame() directly without Adopt()): adopt on the calling thread.
+				std::vector<uint8_t> blob;
+				bool found = false;
+				{
+					std::lock_guard<std::mutex> lock(published->mutex);
+					const auto it = published->blobs.find(key);
+					if (it != published->blobs.end())
+					{
+						blob = std::move(it->second);
+						published->blobs.erase(it);
+						published->any.store(!published->blobs.empty(), std::memory_order_release);
+						found = true;
+					}
+				}
+				if (found && fallbackAdoptCache && !blob.empty())
+					pl_cache_load(fallbackAdoptCache, blob.data(), blob.size());
+				adopted.insert(key);
+				return Status::Ready;
+			}
 			case NlsPipelinePreparation::Status::Failed: return Status::Failed;
 			default: return Status::Missing;
 			}
@@ -435,7 +619,12 @@ namespace VpRebaseWarmup
 			Publish(out, std::string());
 		}
 
-		NlsPipelinePreparation worker;
+		std::shared_ptr<NlsPipelinePreparation> activeWorker;
+		std::mutex cancelMutex;
+		std::shared_ptr<std::atomic<bool>> activeCancel;
+		std::shared_ptr<Published> published = std::make_shared<Published>();
+		std::set<std::string> adopted;
+		bool externalAdoptWired = false;
 		Gate gate;
 		std::atomic<bool> pending{ false };
 		KeyInfo info;

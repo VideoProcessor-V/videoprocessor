@@ -46,12 +46,12 @@ namespace VPRendererFilter
 
 	namespace
 	{
-		LoadedPlugin LoadPlugin()
+		LoadedPlugin LoadPlugin(bool useBetaPlugin)
 		{
 			LoadedPlugin result;
 			const std::wstring directory = FilterModuleDirectory();
 			const std::vector<std::wstring> candidates =
-				PluginCandidatePaths(directory, kUseBetaPlugin);
+				PluginCandidatePaths(directory, useBetaPlugin);
 			if (candidates.empty())
 			{
 				result.failure = "VP Renderer filter: cannot resolve its own module directory";
@@ -69,7 +69,7 @@ namespace VPRendererFilter
 				// to the plugin; report a missing one instead of a loader error.
 				std::wstring missing;
 				if (i == 0 && OptionalRendererLayout::FindMissingRuntimeFile(
-					directory, missing, kUseBetaPlugin))
+					directory, missing, useBetaPlugin))
 				{
 					DebugLog::Log("VP Renderer filter plugin incomplete: missing %ls", missing.c_str());
 					result.failure = "VP renderer plugin runtime is incomplete";
@@ -109,7 +109,7 @@ namespace VPRendererFilter
 
 				std::string reason;
 				const PluginCheck check = CheckPluginExports(probe,
-					VP_LIBPLACEBO_PLUGIN_API_VERSION, VpBuildIdentity::Id(), kUseBetaPlugin, reason);
+					VP_LIBPLACEBO_PLUGIN_API_VERSION, VpBuildIdentity::Id(), useBetaPlugin, reason);
 				DebugLog::Log("VP Renderer filter plugin check: %s path=%ls (%s)",
 					ToString(check), path.c_str(), reason.c_str());
 				if (check != PluginCheck::Ok)
@@ -144,19 +144,27 @@ namespace VPRendererFilter
 			}
 
 			if (result.failure.empty())
-				result.failure = "VideoProcessorVPRenderer.dll not found next to VPRendererFilter.ax "
-					"or in its vprenderer folder";
+			{
+				result.failure = useBetaPlugin
+					? "VideoProcessorVPRendererBeta.dll not found next to VPRendererFilter.ax or in its vprenderer-beta folder"
+					: "VideoProcessorVPRenderer.dll not found next to VPRendererFilter.ax or in its vprenderer folder";
+			}
 			DebugLog::Log("VP Renderer filter plugin unavailable: %s", result.failure.c_str());
 			return result;
 		}
 	}
 
 
-	const LoadedPlugin& GetVPRendererPlugin()
+	const LoadedPlugin& GetVPRendererPlugin(bool useBetaPlugin)
 	{
-		// Loaded once and kept for the process lifetime, as in the executable:
+		// Loaded once per flavor and kept for the process lifetime, as in the executable:
 		// renderer objects and callbacks can outlive any one filter instance.
-		static const LoadedPlugin plugin = LoadPlugin();
-		return plugin;
+		if (useBetaPlugin)
+		{
+			static const LoadedPlugin betaPlugin = LoadPlugin(true);
+			return betaPlugin;
+		}
+		static const LoadedPlugin legacyPlugin = LoadPlugin(false);
+		return legacyPlugin;
 	}
 }

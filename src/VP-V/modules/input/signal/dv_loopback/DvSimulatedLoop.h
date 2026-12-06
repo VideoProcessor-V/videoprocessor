@@ -69,9 +69,16 @@ namespace DvLoopback
 	{
 	public:
 		DvSimulatedLoop(IDvCaptureSink& sink, const LoopFaults& faults) : m_sink(sink), m_faults(faults) {}
+		~DvSimulatedLoop() override
+		{
+			if (m_state)
+				Vpv::VideoStateMeta::ClearVsif(m_state.p);
+		}
 
 		void Begin(uint32_t width, uint32_t height, unsigned rateNumerator, unsigned rateDenominator) override
 		{
+			if (m_state)
+				Vpv::VideoStateMeta::ClearVsif(m_state.p);
 			m_width = width;
 			m_height = height;
 			m_state = new VideoState();

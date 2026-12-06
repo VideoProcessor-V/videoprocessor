@@ -194,9 +194,13 @@ namespace HookSegment
 		pl_color_space color = params->color;
 		int components = params->components;
 		pl_shader pendingColor = nullptr;   // a shader result not yet dispatched (audit L2)
+		pl_color_repr pendingRepr = repr;
+		pl_color_space pendingColorSpace = color;
+		int pendingComponents = components;
 
 		// Finishes a pending shader result into a pool texture of the current size; the rect stays
-		// libplacebo's (the texture is copied 1:1).
+		// libplacebo's (the texture is copied 1:1). Pending repr/color/components commit ONLY on
+		// successful dispatch so a failed flush never corrupts subsequent stages' metadata (D1 #5).
 		auto flush = [&](const pl_hook* owner) -> bool
 		{
 			if (!pendingColor)
@@ -224,6 +228,9 @@ namespace HookSegment
 				return false;
 			}
 			current = target;
+			repr = pendingRepr;
+			color = pendingColorSpace;
+			components = pendingComponents;
 			return true;
 		};
 
@@ -264,11 +271,12 @@ namespace HookSegment
 				MarkFailed(h, "hook failed");
 				continue;
 			}
+			// D1 #5: abort q.sh whenever the hook did not return it back as its PL_HOOK_SIG_COLOR output.
+			if (q.sh && (res.output != PL_HOOK_SIG_COLOR || res.sh != q.sh))
+				pl_dispatch_abort(params->dispatch, &q.sh);
 			switch (res.output)
 			{
 			case PL_HOOK_SIG_NONE:
-				if (q.sh)
-					pl_dispatch_abort(params->dispatch, &q.sh);
 				break;
 			case PL_HOOK_SIG_TEX:
 				if (!res.tex || !current || res.tex->params.w != current->params.w || res.tex->params.h != current->params.h)
@@ -283,11 +291,16 @@ namespace HookSegment
 				components = res.components;
 				break;
 			case PL_HOOK_SIG_COLOR:
+				if (!res.sh)
+				{
+					MarkFailed(h, "hook returned no shader");
+					break;
+				}
 				pendingColor = res.sh;
 				pendingOwner = h;
-				repr = res.repr;
-				color = res.color;
-				components = res.components;
+				pendingRepr = res.repr;
+				pendingColorSpace = res.color;
+				pendingComponents = res.components;
 				break;
 			default:
 				break;
@@ -320,15 +333,18 @@ namespace HookSegment
 			// A terminal shader result goes back to libplacebo, which folds it into its next pass.
 			out.output = PL_HOOK_SIG_COLOR;
 			out.sh = pendingColor;
+			out.repr = pendingRepr;
+			out.color = pendingColorSpace;
+			out.components = pendingComponents;
 		}
 		else
 		{
 			out.output = PL_HOOK_SIG_TEX;
 			out.tex = current;
+			out.repr = repr;
+			out.color = color;
+			out.components = components;
 		}
-		out.repr = repr;
-		out.color = color;
-		out.components = components;
 		out.rect = params->rect;
 		return out;
 	}

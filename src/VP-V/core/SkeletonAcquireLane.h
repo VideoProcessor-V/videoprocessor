@@ -229,7 +229,7 @@ inline bool UnbindLaneFromMemo(AnalysisLane& lane, SkeletonMemo& memo)
     lane.SetWorkerAdopt(AnalysisLane::WorkerAdopt());
     const bool unbound = memo.UnbindLane(&lane);
     if (unbound)
-        memo.SetGpuDispatcherPresent(false);
+        memo.SetGpuDispatcherPresent(memo.HasGpuDevice());
     return unbound;
 }
 

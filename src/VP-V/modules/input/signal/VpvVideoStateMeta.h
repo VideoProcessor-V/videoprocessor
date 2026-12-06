@@ -4,9 +4,10 @@
 
 #include <VideoState.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 
 enum class DolbyVisionVsif : uint8_t
 {
@@ -20,10 +21,20 @@ namespace Vpv
 {
 	namespace VideoStateMeta
 	{
+		// Fixed-capacity bounded ring (zero unbounded growth across long sessions).
+		constexpr size_t kMaxEntries = 64;
+
+		struct Entry
+		{
+			const VideoState* state = nullptr;
+			DolbyVisionVsif vsif = DolbyVisionVsif::Unknown;
+		};
+
 		struct Store
 		{
 			std::mutex mutex;
-			std::unordered_map<const VideoState*, DolbyVisionVsif> vsif;
+			std::array<Entry, kMaxEntries> entries{};
+			size_t nextSlot = 0;
 		};
 
 		inline Store& Instance()
@@ -32,16 +43,52 @@ namespace Vpv
 			return store;
 		}
 
-		inline void SetVsif(const VideoState* state, DolbyVisionVsif value)
+		inline void ClearVsif(const VideoState* state)
 		{
 			if (!state)
 				return;
 			Store& s = Instance();
 			std::lock_guard<std::mutex> lock(s.mutex);
+			for (Entry& e : s.entries)
+			{
+				if (e.state == state)
+				{
+					e.state = nullptr;
+					e.vsif = DolbyVisionVsif::Unknown;
+				}
+			}
+		}
+
+		inline void SetVsif(const VideoState* state, DolbyVisionVsif value)
+		{
+			if (!state)
+				return;
 			if (value == DolbyVisionVsif::Unknown)
-				s.vsif.erase(state);
-			else
-				s.vsif[state] = value;
+			{
+				ClearVsif(state);
+				return;
+			}
+			Store& s = Instance();
+			std::lock_guard<std::mutex> lock(s.mutex);
+			for (Entry& e : s.entries)
+			{
+				if (e.state == state)
+				{
+					e.vsif = value;
+					return;
+				}
+			}
+			for (Entry& e : s.entries)
+			{
+				if (e.state == nullptr)
+				{
+					e.state = state;
+					e.vsif = value;
+					return;
+				}
+			}
+			s.entries[s.nextSlot] = Entry{ state, value };
+			s.nextSlot = (s.nextSlot + 1) % kMaxEntries;
 		}
 
 		inline DolbyVisionVsif GetVsif(const VideoState* state)
@@ -50,8 +97,12 @@ namespace Vpv
 				return DolbyVisionVsif::Unknown;
 			Store& s = Instance();
 			std::lock_guard<std::mutex> lock(s.mutex);
-			const auto it = s.vsif.find(state);
-			return it != s.vsif.end() ? it->second : DolbyVisionVsif::Unknown;
+			for (const Entry& e : s.entries)
+			{
+				if (e.state == state)
+					return e.vsif;
+			}
+			return DolbyVisionVsif::Unknown;
 		}
 	}
 }

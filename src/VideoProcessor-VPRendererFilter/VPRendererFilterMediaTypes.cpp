@@ -289,6 +289,19 @@ namespace VPRendererFilter
 				out.originX, out.originY);
 			return false;
 		}
+		if ((Vpv::FileEncoding::IsTwoPlane420(out.encoding) ||
+			 out.encoding == VideoFrameEncoding::V210) &&
+			(out.width & 1) != 0)
+		{
+			reason = Format("4:2:0/4:2:2 picture width %u must be even", out.width);
+			return false;
+		}
+		if (out.encoding == VideoFrameEncoding::P010 && (out.height & 1) != 0)
+		{
+			reason = Format("P010 picture height %u must be even (negotiate P016 for odd height)",
+				out.height);
+			return false;
+		}
 		if (out.encoding == VideoFrameEncoding::V210 && out.originX != 0)
 		{
 			reason = Format("v210 picture origin x=%u is not supported", out.originX);

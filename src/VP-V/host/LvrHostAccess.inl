@@ -1832,6 +1832,7 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->vpUploadedRepr = VpvUploadedRepr{};
 	s->customHooks.Clear();
 	s->dynamicDrive.Release();
+	s->outputColour.ReleaseGpu();
 	s->sdrToneShape.Clear();
 	s->sdrToneShapeConfigured = false;
 	s->dvStage.ReleaseHooks();
@@ -1879,6 +1880,8 @@ void VpvHostAccess::OnQueueFlush(
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.m_frameMeta.clear();
+	rs.m_hasPendingIngressMeta = false;
+	rs.m_lastObservedCapacityDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
 	rs.m_fileSlotGate.Notify();
 	ImplState* s = rs.FindImpl();
 	if (!s)
@@ -2102,14 +2105,14 @@ bool VpvHostAccess::DecideIngress(
 	if (CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive))
 		return false;
 	rs.IngressHardwareArrival(videoFrame);
+	uint64_t generation = 0;
+	{
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		generation = r.m_queueGeneration;
+	}
 	if (!alreadyClassified)
 	{
 		rs.IngressCountersBefore();
-		uint64_t generation = 0;
-		{
-			std::lock_guard<std::mutex> guard(r.m_queueMutex);
-			generation = r.m_queueGeneration;
-		}
 		rs.IngressClassifyTimestamp(videoFrame, generation, false);
 	}
 	const int64_t callbackQpc = PerformanceCounterNow();
@@ -2135,7 +2138,29 @@ bool VpvHostAccess::DecideIngress(
 	meta.filmHz = ic.filmHz;
 	meta.filmUpdate = ic.filmUpdate;
 	meta.cadenceFacts = Vpv::Ingress::Take(rs.m_pulldownFrameFacts);
+	// D2 #2: if the previous frame passed DecideIngress in this generation but was dropped
+	// before OnFrameEnqueued (e.g., repeat-preserving drop or identity rejection), accumulate
+	// its gap non-destructively into this frame rather than overwriting it.
+	if (rs.m_hasPendingIngressMeta && rs.m_pendingIngressGeneration == generation)
+	{
+		const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
+		const VpvQueuedFrameMeta& dropped = rs.m_pendingIngressMeta;
+		const VpQueueRules::GapState prevGap{ dropped.gapBefore, dropped.gapFrames };
+		const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
+		const VpQueueRules::GapState merged = VpQueueRules::MergeDroppedGap(prevGap, nextGap, mergeDroppedGap);
+		const bool droppedNoFill = dropped.gapBefore && dropped.gapFrames == 0;
+		const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
+		if (!meta.gapBefore || (mergeDroppedGap && droppedNoFill && !nextNoFill))
+		{
+			meta.gapCause = (mergeDroppedGap && dropped.gapBefore && dropped.gapCause)
+				? dropped.gapCause
+				: "repeat-preserving queue drop";
+		}
+		meta.gapBefore = merged.gapBefore;
+		meta.gapFrames = merged.gapFrames;
+	}
 	rs.m_pendingIngressMeta = meta;
+	rs.m_pendingIngressGeneration = generation;
 	rs.m_hasPendingIngressMeta = true;
 	return true;
 }
@@ -2155,6 +2180,90 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		rs.m_hasPendingIngressMeta = false;
 	}
 	meta.callbackQpc = queued.callbackQpc;
+
+	// D2 #2: detect any frames Bill's overflow loop evicted from r.m_frameQueue under m_queueMutex
+	// between DecideIngress and OnFrameEnqueued, merge each evicted frame's gap metadata into its
+	// surviving successor via VpQueueRules::MergeDroppedGap, and propagate ic.overflowSuccessor.
+	uint64_t overflowSuccessorSeq = 0;
+	const uint64_t capDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
+	if (capDrops != rs.m_lastObservedCapacityDrops)
+	{
+		rs.m_lastObservedCapacityDrops = capDrops;
+		const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
+		std::vector<std::pair<uint64_t, VpvQueuedFrameMeta>> evicted;
+		for (auto it = rs.m_frameMeta.begin(); it != rs.m_frameMeta.end(); )
+		{
+			const uint64_t seq = it->first;
+			bool stillQueued = false;
+			for (const auto& qf : r.m_frameQueue)
+			{
+				if (qf.sourceSequence == seq)
+				{
+					stillQueued = true;
+					break;
+				}
+			}
+			if (!stillQueued)
+			{
+				evicted.emplace_back(seq, it->second);
+				it = rs.m_frameMeta.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+		std::sort(evicted.begin(), evicted.end(),
+			[](const std::pair<uint64_t, VpvQueuedFrameMeta>& a,
+			   const std::pair<uint64_t, VpvQueuedFrameMeta>& b)
+			{ return a.first < b.first; });
+		for (const auto& droppedEntry : evicted)
+		{
+			const uint64_t droppedSeq = droppedEntry.first;
+			const VpvQueuedFrameMeta& droppedMeta = droppedEntry.second;
+			uint64_t succSeq = queued.sourceSequence;
+			for (const auto& qf : r.m_frameQueue)
+			{
+				if (qf.sourceSequence > droppedSeq && qf.sourceSequence < succSeq)
+					succSeq = qf.sourceSequence;
+			}
+			const VpQueueRules::GapState droppedGap{ droppedMeta.gapBefore, droppedMeta.gapFrames };
+			const bool droppedNoFill = droppedMeta.gapBefore && droppedMeta.gapFrames == 0;
+			if (succSeq != queued.sourceSequence)
+			{
+				VpvQueuedFrameMeta& succMeta = rs.m_frameMeta[succSeq];
+				const VpQueueRules::GapState succGap{ succMeta.gapBefore, succMeta.gapFrames };
+				const bool succNoFill = succMeta.gapBefore && succMeta.gapFrames == 0;
+				const VpQueueRules::GapState merged =
+					VpQueueRules::MergeDroppedGap(droppedGap, succGap, mergeDroppedGap);
+				if (!succMeta.gapBefore || (mergeDroppedGap && droppedNoFill && !succNoFill))
+				{
+					succMeta.gapCause = (mergeDroppedGap && droppedMeta.gapBefore && droppedMeta.gapCause)
+						? droppedMeta.gapCause
+						: "queue overflow";
+				}
+				succMeta.gapBefore = merged.gapBefore;
+				succMeta.gapFrames = merged.gapFrames;
+				overflowSuccessorSeq = succSeq;
+			}
+			else
+			{
+				const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
+				const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
+				const VpQueueRules::GapState merged =
+					VpQueueRules::MergeDroppedGap(droppedGap, nextGap, mergeDroppedGap);
+				if (!meta.gapBefore || (mergeDroppedGap && droppedNoFill && !nextNoFill))
+				{
+					meta.gapCause = (mergeDroppedGap && droppedMeta.gapBefore && droppedMeta.gapCause)
+						? droppedMeta.gapCause
+						: "queue overflow";
+				}
+				meta.gapBefore = merged.gapBefore;
+				meta.gapFrames = merged.gapFrames;
+			}
+		}
+	}
+
 	rs.m_frameMeta[queued.sourceSequence] = meta;
 	ImplState* s = rs.FindImpl();
 	if (!s)
@@ -2219,7 +2328,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	ic.discontinuity = queued.frame.IsSourceDiscontinuity();
 	ic.fromFile = false;
 	ic.measuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
-	ic.overflowSuccessor = 0;
+	ic.overflowSuccessor = static_cast<int64_t>(overflowSuccessorSeq);
 	RendererExtension::Ingress(ic);
 }
 
@@ -2553,6 +2662,7 @@ void VpvHostAccess::OnFrameDequeued(
 			rs.m_frameMeta.erase(it);
 		}
 		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_frameMeta, sourceSequence);
+		s->drawFileNominalRange = dequeuedMeta.fileFrame ? dequeuedMeta.fileNominalRange : FileFrameTiming::kNominalRangeUnknown;
 		// Inspect next/ahead queued frames for de-judder B and C pairs.
 		s->repeatNextQueued = !r.m_frameQueue.empty() &&
 			r.m_frameQueue.front().cadenceRepeat &&
@@ -2782,6 +2892,7 @@ void VpvHostAccess::OnFrameDequeued(
 		// Close any leaked open window BEFORE adopting worker warm-up blobs so adopted worker shaders can never
 		// be billed to the leaked window as render compiles.
 		ShaderCompileCounter::FrameResult leakedCompile = s->shaderCompile.CloseLeakedWindow(s->cache);
+		s->rebaseWarmup.Adopt(s->shaderCompile, s->cache);
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 		s->contrastRecoveryWarmup.Adopt(s->shaderCompile, s->cache);
 		// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
@@ -3935,6 +4046,18 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		// never misclassified as Bill's native RGB upload when applying source_range.
 		const bool nativeRgbUploaded = !state.dolbyVisionTunnel && !cpuFallbackRepr &&
 			image.repr.sys == PL_COLOR_SYSTEM_RGB;
+		// DirectShow file nominal range (DXVA2_NominalRange_0_255 / 16_235) applies when source_range
+		// is auto; explicit user source_range overrides below still take precedence.
+		if (!state.dolbyVisionTunnel && s && !s->pipelineSlots.OriginalPathway() &&
+			s->vpvSettings.sourceRange == "auto" &&
+			s->drawFileNominalRange != FileFrameTiming::kNominalRangeUnknown &&
+			!rgbRawUpload && !cpuFallbackRepr)
+		{
+			if (s->drawFileNominalRange == FileFrameTiming::kNominalRangeFull)
+				image.repr.levels = PL_COLOR_LEVELS_FULL;
+			else if (s->drawFileNominalRange == FileFrameTiming::kNominalRangeLimited)
+				image.repr.levels = PL_COLOR_LEVELS_LIMITED;
+		}
 		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
 		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
 		// native-RGB, and GPU-RGB-unpack). RGB converted on the CPU to 4:2:0 was converted with
@@ -4487,8 +4610,10 @@ void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept
 		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 			rs->m_fileSlotGate.Cancel();
 		VpvHostStore::WithImplLocked(r.m_impl.get(), [](ImplState& s) {
+			s.rebaseWarmup.Cancel();
 			s.motionWarmup.Cancel();
 			s.contrastRecoveryWarmup.Cancel();
+			HdrInference::SyncSceneDemand(&s, false);
 		});
 	}
 	catch (...)
@@ -4630,6 +4755,51 @@ bool VpvHostAccess::GetActivityToastSnapshot(
 	return s && Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s, snapshot);
 }
 
+void VpvHostAccess::SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool running)
+{
+	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	const bool active = running && s != nullptr && !IsRendererOriginalPathway(r);
+	HdrInference::SyncSceneDemand(s, active);
+}
+
+bool VpvHostAccess::ResolveHdrVetoCaptureSequence(
+	const LibplaceboVideoRenderer& r,
+	uint64_t captureCounter,
+	int64_t timestampTicks,
+	uint64_t& sourceSeqOut)
+{
+	sourceSeqOut = 0;
+	if (IsRendererOriginalPathway(r))
+		return false;
+	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	return s && VpSkeleton::SceneRecordReader::ResolveCaptureSequenceForOwner(
+		s, captureCounter, timestampTicks, sourceSeqOut);
+}
+
+bool VpvHostAccess::PeekHdrVetoSceneCut(
+	const LibplaceboVideoRenderer& r,
+	uint64_t sequence,
+	bool& cutOut)
+{
+	cutOut = false;
+	if (IsRendererOriginalPathway(r))
+		return false;
+	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	return s && VpSkeleton::SceneRecordReader::CutOfForOwner(s, sequence, cutOut);
+}
+
+uint64_t VpvHostAccess::LatestSealedHdrVetoSceneSequence(
+	const LibplaceboVideoRenderer& r,
+	uint64_t* storeDepthOut)
+{
+	if (storeDepthOut)
+		*storeDepthOut = 0;
+	if (IsRendererOriginalPathway(r))
+		return 0;
+	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	return s ? VpSkeleton::SceneRecordReader::LatestSealedSceneSequenceForOwner(s, storeDepthOut) : 0;
+}
+
 namespace
 {
 	// The renderer pathway predicate over an explicit Impl key (the renderer's own m_impl in production).
@@ -4665,11 +4835,19 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	const auto stagedCustomParams = staging.customShaderParams;
 	staging.hasLastLoaded = false;
 	staging.customShaderParams.reset();
-	if (IsRendererOriginalPathway(r) || !haveLoaded)
+	if (!haveLoaded)
+		return true;
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return true;
 	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	if (!s)
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire))
 		return true;
+	if (s->pipelineSlots.OriginalPathway())
+	{
+		// Transitioning from Original -> VP-V requires a rebuild; staying on Original does not.
+		return candidate.pipelineOriginalPathway;
+	}
 	std::atomic_store(&s->customShaderParams, stagedCustomParams);
 	RendererSettingsExtension published;
 	{
@@ -4906,43 +5084,49 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 	}
 
-	// Retires A3-R4 cleanly: Dynamic Drive learns every accepted snapshot (including Original
-	// to close the port, and build-in-progress / no-renderer cases). Pass effective sidecar
-	// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; fail-closed on sidecar error).
-	std::string sourceKind;
-	if (snapshot.configuration && !snapshot.LookupVariable("source", sourceKind))
-		sourceKind.clear();
-	const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
-		OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
-			PipelineSlots::Id::DriveProjectorControl));
-	const std::shared_ptr<const ConfigFile> effectiveDriveSnapshot =
-		(!unattachedLocked && snapshot.configuration)
-			? (sourceSidecarFailed ? snapshot.configuration : effectiveSourceConfig)
-			: std::shared_ptr<const ConfigFile>();
-	const ConfigFile* effectiveDriveCandidate =
-		unattachedLocked
-			? nullptr
-			: (candidateConfig
-				? (candidateSidecarFailed ? candidateConfig.get() : effectiveCandidateConfig.get())
-				: (sourceSidecarFailed ? sourceHostConfig.get() : effectiveSourceConfig.get()));
-	rs.m_dynamicDrive.ApplyAcceptedSnapshot(
-		&r,
-		effectiveDriveCandidate,
-		hasExplicitPathway,
-		candidateVpv.pipelineOriginalPathway,
-		effectiveDriveSnapshot,
-		sourceKind,
-		rs.DynamicDriveContext(),
-		rendererRestartRequired,
-		implReady,
-		projectorRuns);
+	// Defer Dynamic Drive and lowLatencyQueue side effects whenever a live renderer requires a
+	// restart (D6 #1): mutating them while the running Impl stays on published settings causes
+	// live restart-key split-brain (the rebuilt renderer applies them cleanly once restarted).
+	if (!(rendererRestartRequired && implReady))
+	{
+		// Retires A3-R4 cleanly: Dynamic Drive learns every accepted snapshot (including Original
+		// to close the port, and build-in-progress / no-renderer cases). Pass effective sidecar
+		// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; fail-closed on sidecar error).
+		std::string sourceKind;
+		if (snapshot.configuration && !snapshot.LookupVariable("source", sourceKind))
+			sourceKind.clear();
+		const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
+			OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
+				PipelineSlots::Id::DriveProjectorControl));
+		const std::shared_ptr<const ConfigFile> effectiveDriveSnapshot =
+			(!unattachedLocked && snapshot.configuration)
+				? (sourceSidecarFailed ? snapshot.configuration : effectiveSourceConfig)
+				: std::shared_ptr<const ConfigFile>();
+		const ConfigFile* effectiveDriveCandidate =
+			unattachedLocked
+				? nullptr
+				: (candidateConfig
+					? (candidateSidecarFailed ? candidateConfig.get() : effectiveCandidateConfig.get())
+					: (sourceSidecarFailed ? sourceHostConfig.get() : effectiveSourceConfig.get()));
+		rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+			&r,
+			effectiveDriveCandidate,
+			hasExplicitPathway,
+			candidateVpv.pipelineOriginalPathway,
+			effectiveDriveSnapshot,
+			sourceKind,
+			rs.DynamicDriveContext(),
+			rendererRestartRequired,
+			implReady,
+			projectorRuns);
 
-	rs.m_lowLatencyQueue = !unattachedLocked &&
-		!sourceSidecarFailed &&
-		!candidateVpv.pipelineOriginalPathway &&
-		Vpv::ProfileQueueAdvice::ForSnapshot(snapshot).queue.lowLatencyPath;
-	if (s)
-		s->lowLatencyQueueActive.store(rs.m_lowLatencyQueue, std::memory_order_release);
+		rs.m_lowLatencyQueue = !unattachedLocked &&
+			!sourceSidecarFailed &&
+			!candidateVpv.pipelineOriginalPathway &&
+			Vpv::ProfileQueueAdvice::ForSnapshot(snapshot).queue.lowLatencyPath;
+		if (s)
+			s->lowLatencyQueueActive.store(rs.m_lowLatencyQueue, std::memory_order_release);
+	}
 }
 
 // =========================================================================

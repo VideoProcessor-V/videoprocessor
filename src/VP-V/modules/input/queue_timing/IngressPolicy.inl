@@ -75,12 +75,25 @@ void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 	if ((impl && impl->pipelineSlots.OriginalPathway()) ||
 		m_originalPathway.load(std::memory_order_acquire))
 	{
+		m_ingressSourceDiscontinuity = false;
 		return;
 	}
 
+	const bool sourceDiscontinuity = videoFrame.IsSourceDiscontinuity();
+	m_ingressSourceDiscontinuity = sourceDiscontinuity;
 	const timingclocktime_t frameTimestamp = videoFrame.GetTimingTimestamp();
 	if (!m_timingClock || frameTimestamp <= 0)
+	{
+		if (sourceDiscontinuity)
+		{
+			if (m_prevIngressTimestamp > 0)
+				m_captureTimestampBreaks.fetch_add(1, std::memory_order_relaxed);
+			m_prevIngressTimestamp = 0;
+			m_earlyRateFirstTimestamp = 0;
+			m_earlyRateFrameCount = 0;
+		}
 		return;
+	}
 
 	const timingclocktime_t ticksPerSecond = m_timingClock->TimingClockTicksPerSecond();
 	const timingclocktime_t billExpectedTicks =
@@ -112,8 +125,12 @@ void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 	const uint64_t resetEpoch = m_ingressTimestampResetEpoch.load(std::memory_order_acquire);
 	if (resetEpoch != m_seenIngressTimestampResetEpoch ||
 		currentGeneration != m_prevIngressGeneration ||
-		videoFrame.IsSourceDiscontinuity())
+		sourceDiscontinuity)
 	{
+		// D2 #3: an explicit source discontinuity is a real no-fill break even when we reset
+		// m_prevIngressTimestamp; count the break before zeroing previous timestamp state.
+		if (sourceDiscontinuity && m_prevIngressTimestamp > 0)
+			m_captureTimestampBreaks.fetch_add(1, std::memory_order_relaxed);
 		m_seenIngressTimestampResetEpoch = resetEpoch;
 		m_prevIngressGeneration = currentGeneration;
 		m_prevIngressTimestamp = 0;
@@ -220,6 +237,7 @@ void VpvHostAccess::RendererState::IngressAfterRate(int64_t callbackQpc)
 		m_ingressTimingFixes = false;
 		m_enqueueArrivalIsFrameStart = false;
 		m_captureStaleGapPending = false;
+		m_ingressSourceDiscontinuity = false;
 		return;
 	}
 
@@ -240,11 +258,20 @@ void VpvHostAccess::RendererState::IngressAfterRate(int64_t callbackQpc)
 		? static_cast<uint32_t>((std::min)(missedNow - missedBefore, uint64_t{ 1000 }))
 		: 0;
 
-	// Bug hunt 2026-10-17 (timing_continuity_fixes): a timestamp break is a no-fill gap.
+	// Bug hunt 2026-10-17 (timing_continuity_fixes) & D2 #3: explicit source discontinuity
+	// and timestamp breaks are no-fill gaps and break CaptureArrival continuity.
 	timingFixes = m_timingContinuityFixes.load(std::memory_order_relaxed);
+	const bool sourceDiscontinuity = m_ingressSourceDiscontinuity;
+	m_ingressSourceDiscontinuity = false;
 	const bool timestampBreak =
 		m_captureTimestampBreaks.load(std::memory_order_relaxed) != breaksBefore;
-	if (timingFixes && timestampBreak)
+	if (sourceDiscontinuity)
+	{
+		gapBefore = true;
+		gapFrames = 0;
+		gapCause = "source discontinuity";
+	}
+	else if (timingFixes && timestampBreak)
 	{
 		gapBefore = true;
 		gapFrames = 0;
@@ -258,11 +285,12 @@ void VpvHostAccess::RendererState::IngressAfterRate(int64_t callbackQpc)
 	const bool queueFixes = m_queueTimingFixes.load(std::memory_order_relaxed);
 	if (qpcPerSecond > 0.0)
 	{
+		const bool continuous = !timestampBreak && !sourceDiscontinuity;
 		const CaptureArrival::Result arrival = m_captureArrival.Next(
 			static_cast<double>(callbackQpc) / qpcPerSecond,
 			hardwareAgeKnown,
 			static_cast<double>(hardwareQpc) / qpcPerSecond,
-			!timestampBreak,
+			continuous,
 			queueFixes);
 		arrivalQpc = arrival.Hardware() ? hardwareQpc : 0;
 		m_enqueueArrivalIsFrameStart = arrivalQpc != 0;

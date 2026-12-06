@@ -150,6 +150,8 @@ namespace FileSource
 		FileHostSettings Settings() const;
 		int AvOffsetMs() const { return avOffsetMs.load(std::memory_order_acquire); }
 		uint32_t LedHoldoverMs() const { return ledHoldoverMs.load(std::memory_order_acquire); }
+		bool OriginalPathway() const { return originalPathway.load(std::memory_order_acquire); }
+		bool UseBetaLibplacebo() const { return useBetaLibplacebo.load(std::memory_order_acquire); }
 		std::shared_ptr<const UnifiedProfileRuntime::Snapshot> Snapshot() const;
 		std::wstring ConfigurationPath() const;
 		// The rules' values as FileHost answers them (source=file); tests.
@@ -180,6 +182,8 @@ namespace FileSource
 		ApplyHandler applyHandler;
 		std::atomic<int> avOffsetMs{ MainConfigSchema::FileAvOffsetDefaultMs };
 		std::atomic<uint32_t> ledHoldoverMs{ static_cast<uint32_t>(MainConfigSchema::FileLedHoldoverDefaultMs) };
+		std::atomic<bool> originalPathway{ false };
+		std::atomic<bool> useBetaLibplacebo{ true };
 		HANDLE stopEvent = nullptr;
 		std::thread watcher;
 	};

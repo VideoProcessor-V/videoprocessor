@@ -251,6 +251,7 @@ struct VpvQueuedFrameMeta
 	bool filePaused = false;
 	bool fileMotionOff = false;
 	bool fileDiscontinuity = false;
+	uint8_t fileNominalRange = 0;
 };
 
 // What the last VP-V upload attempt put into plane 0 (A-1): Bill's SourceUploadBatch::Restore re-labels a repeated
@@ -927,6 +928,7 @@ struct VpvHostAccess::ImplState
 	VpvUploadedRepr vpUploadedRepr;
 	VideoFrameFormatterOutputContract drawRgbCpuContract{};
 	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
+	uint8_t drawFileNominalRange = 0;
 	std::string unknownSourceRangeLogged;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
@@ -1286,7 +1288,10 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::vector<QueuedFrame> m_sourceAheadFrames;
 	// Pending ingress decision captured by DecideIngress and attached in OnFrameEnqueued (capture thread).
 	VpvQueuedFrameMeta m_pendingIngressMeta;
+	uint64_t m_pendingIngressGeneration = 0;
 	bool m_hasPendingIngressMeta = false;
+	uint64_t m_lastObservedCapacityDrops = 0;
+	bool m_ingressSourceDiscontinuity = false;
 	// Bounded map of per-sequence metadata (under m_queueMutex; pruned on dequeue/flush).
 	std::unordered_map<uint64_t, VpvQueuedFrameMeta> m_frameMeta;
 	// Last-dequeued frame metadata (render thread only).

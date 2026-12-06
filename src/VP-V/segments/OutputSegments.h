@@ -122,6 +122,8 @@ namespace OutputSegments
 			std::vector<const pl_hook*>& hooks, const TagFn& tag);
 		// W4-6.7 (T2#4): resolves live P10g GPU texture (or CPU fallback) grain gate for SDR tone shape recovery.
 		static void ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, ToneShapeParams& tone);
+		// Unbinds P10G_TEX from live toneShape hooks and drops toneP10gKeepAlive before GPU teardown.
+		void ReleaseGpu();
 		bool Member(const pl_hook* hook) const;
 		// The slot a member hook belongs to (Id::Count = not a member), for per-slot timing.
 		PipelineSlots::Id SlotOf(const pl_hook* hook) const;

@@ -418,6 +418,12 @@ namespace filesource
 		if (Vpv::FileEncoding::IsTwoPlane420(f.encoding) &&
 			((f.sourceOffsetX & 1u) != 0 || (f.sourceOffsetY & 1u) != 0))
 			return Reject("4:2:0 rcSource offset must be even");
+		if ((Vpv::FileEncoding::IsTwoPlane420(f.encoding) ||
+			 f.encoding == VideoFrameEncoding::V210) &&
+			(f.width & 1u) != 0)
+			return Reject("4:2:0/4:2:2 picture width must be even");
+		if (f.encoding == VideoFrameEncoding::P010 && (f.height & 1u) != 0)
+			return Reject("P010 picture height must be even");
 		if (f.encoding == VideoFrameEncoding::V210 && (f.sourceOffsetX % 48u) != 0)
 			return Reject("v210 rcSource left must be a multiple of 48");
 
