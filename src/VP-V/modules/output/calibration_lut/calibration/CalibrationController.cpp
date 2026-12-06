@@ -397,6 +397,7 @@ namespace Calibration
 		environment.configPath = hostConfig.GetLoadedPath().empty() ? requested : hostConfig.GetLoadedPath();
 		environment.vpRoot = FolderOf(environment.configPath);
 		environment.activeColorSection = hooks.activeColorProfile ? hooks.activeColorProfile() : std::string();
+		environment.activeDisplaySection = hooks.activeDisplayProfile ? hooks.activeDisplayProfile() : std::string();
 		environment.displayName = !settings.displayName.empty() ? settings.displayName :
 			hooks.displayName ? hooks.displayName() : std::string();
 

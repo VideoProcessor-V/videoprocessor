@@ -132,6 +132,7 @@ namespace Vpv
 		if (!ingressUse)
 			return false;
 		VpvHostAccess::BeginThreadUnattachedLock(*this);
+		VpvHostAccess::BeginThreadRuleContext(*this, videoState.p);
 		struct StageReset
 		{
 			~StageReset() noexcept { VpvHostAccess::ClearThreadStagedSettings(); }
@@ -243,6 +244,7 @@ namespace Vpv
 		bool& liveResetRequired)
 	{
 		VpvHostAccess::BeginThreadUnattachedLock(*this);
+		VpvHostAccess::BeginThreadRuleContext(*this, snapshot);
 		struct StageReset
 		{
 			~StageReset() noexcept { VpvHostAccess::ClearThreadStagedSettings(); }

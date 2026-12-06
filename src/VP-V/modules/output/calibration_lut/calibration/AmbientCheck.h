@@ -55,9 +55,13 @@ namespace Calibration
 
 	AmbientResult ComputeScreenReflect(const AmbientMeasurement& dark, const AmbientMeasurement& lit);
 	std::string FormatReflectValue(double reflect);
-	std::vector<ConfigEdit> AmbientEdits(const AmbientResult& result);
+	std::string ChooseAmbientReflectSection(const std::vector<std::string>& sections,
+		const std::string& activeDisplay = std::string());
+	std::vector<ConfigEdit> AmbientEdits(const AmbientResult& result,
+		const std::string& section = AMBIENT_REFLECT_SECTION);
 	std::string FormatAmbientReview(const AmbientMeasurement& dark, const AmbientMeasurement& lit, const AmbientResult& r);
-	std::string FormatAmbientCfg(const AmbientResult& r);
+	std::string FormatAmbientCfg(const AmbientResult& r,
+		const std::string& section = AMBIENT_REFLECT_SECTION);
 
 	class AmbientCheckRun final : public MeterRun
 	{

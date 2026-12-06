@@ -190,6 +190,10 @@ struct DialogState
 	BitDepth captureInputBitDepth = BitDepth::UNKNOWN;
 	int lastSyncedQueueDelayBudgetMs = -1;
 	const IVideoRenderer* lastSyncedQueueDelayRenderer = nullptr;
+	bool vpvStoppedBillShortcutObserver = false;
+	std::string lastShortcutObserverSignature;
+	const IVideoRenderer* lastSyncedRuleVarsRenderer = nullptr;
+	std::string lastSyncedRuleVarsSerialized;
 
 	// Window subclass, timer, thread keyboard hook, renderer replacement & vpv.cfg watcher state
 	HWND subclassedHwnd = nullptr;

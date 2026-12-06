@@ -19,6 +19,7 @@ namespace UnifiedProfileRuntime { struct Snapshot; }
 
 namespace Vpv
 {
+	namespace ProfileRules { struct RuleVariables; }
 	namespace ProfileQueueAdvice
 	{
 		struct Advice
@@ -46,6 +47,7 @@ namespace Vpv
 			bool originalPathway = false;
 			bool hasActivePictureLookaheadFrames = false;
 			size_t activePictureLookaheadFrames = 0;
+			std::string effectiveQueueProfile;
 			QueueExtras queue;
 		};
 
@@ -74,8 +76,10 @@ namespace Vpv
 		QueueExtras ResolveQueueExtras(const ConfigFile& config, const std::string& profileName);
 
 		// Resolves VP-V queue extras, lookAheadQueueFrames, generalRateFixes, and Original-pathway
-		// neutralisation directly from Bill's untouched UnifiedProfileRuntime::Snapshot.
-		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot);
+		// neutralisation directly from Bill's untouched UnifiedProfileRuntime::Snapshot, evaluating
+		// sidecar vpv.cfg when: rules against ruleVars (or ActiveRuleVariables() when null).
+		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot,
+			const Vpv::ProfileRules::RuleVariables* ruleVars = nullptr);
 
 		// Reads VP-V panel-edge blanking keys (blank_left/top/right/bottom) for a viewport profile.
 		ViewportBlanking ReadViewportBlanking(const ConfigFile& config, const std::string& profileName);

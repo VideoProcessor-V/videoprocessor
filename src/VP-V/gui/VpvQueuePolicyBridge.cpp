@@ -26,10 +26,14 @@ void ApplyUnifiedQueueTargetAndLookahead(
 	bool& policyChanged)
 {
 	// Stage 5: a time target becomes the frame count for this source rate.
+	// Low-latency path never converts a time target into frames.
+	const bool effectiveHasLatency = !request.lowLatencyPath && request.hasTargetLatencyMs;
+	const int effectiveLatencyMs = request.lowLatencyPath ? 0 : request.targetLatencyMs;
+	const int effectiveBaseLatencyMs = request.lowLatencyPath ? 0 : s.profileBaseTargetLatencyMs;
 	s.queueTargetDecision = QueueLatency::ResolveTargetFrames(
-		request.hasTargetLatencyMs, request.targetLatencyMs,
+		effectiveHasLatency, effectiveLatencyMs,
 		snapshot.queue.hasTargetFrames, snapshot.queue.targetFrames,
-		s.profileBaseTargetLatencyMs, request.profileBaseTargetFrames,
+		effectiveBaseLatencyMs, request.profileBaseTargetFrames,
 		request.sourceRateHz, request.generalRateFixes);
 	s.queueTargetDecision = QueueLatency::ClampToCapacity(
 		s.queueTargetDecision, request.queueCapacity);
@@ -87,14 +91,17 @@ void ApplyUnifiedQueueTargetAndLookahead(
 	}
 	// Owner 2026-10-17: absent from the profile and the default section, the
 	// look-ahead follows the queue; an explicit value wins.
-	const bool lookaheadConfigured =
-		snapshot.queue.hasActivePictureLookaheadFrames ||
-		s.activePictureLookaheadConfigured;
+	const bool lookaheadConfigured = request.hasExplicitLookahead
+		? request.explicitLookaheadConfigured
+		: (snapshot.queue.hasActivePictureLookaheadFrames || s.activePictureLookaheadConfigured);
+	const size_t configuredLookaheadFrames = request.hasExplicitLookahead
+		? request.explicitLookaheadFrames
+		: (snapshot.queue.hasActivePictureLookaheadFrames
+			? snapshot.queue.activePictureLookaheadFrames
+			: request.profileBaseActivePictureLookaheadFrames);
 	const size_t desiredLookahead = QueueLookahead::ResolveActivePictureLookahead(
 		lookaheadConfigured,
-		snapshot.queue.hasActivePictureLookaheadFrames
-			? snapshot.queue.activePictureLookaheadFrames
-			: request.profileBaseActivePictureLookaheadFrames,
+		configuredLookaheadFrames,
 		request.lowLatencyPath, desiredTargetFrames, request.queueCapacity);
 	if (app.GetActivePictureLookaheadFrames() != desiredLookahead ||
 		lookaheadConfigured != s.activePictureLookaheadLoggedConfigured)

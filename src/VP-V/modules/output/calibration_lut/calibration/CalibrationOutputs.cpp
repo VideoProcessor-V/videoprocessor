@@ -4,6 +4,7 @@
 #include "CalibrationOutputs.h"
 
 #include <VideoProcessor-ConfigCore/ConfigEditorCore.h>
+#include <VP-V/modules/drive/led_compensation/VpvDynamicDriveSection.h>
 
 #include <algorithm>
 #include <cctype>
@@ -241,18 +242,19 @@ namespace Calibration
 		ConfigDiff diff;
 		for (const ConfigEdit& edit : edits)
 		{
+			const std::string targetSection = Vpv::ConfigAlias::StoredSection(document, edit.section);
 			ConfigDiffEntry e;
-			e.section = edit.section;
+			e.section = targetSection;
 			e.key = edit.key;
 			e.newValue = edit.value;
 			size_t line = 0, start = 0, end = 0;
-			e.existed = document.Find(edit.section, edit.key, line, start, end);
-			if (e.existed) e.oldValue = document.Get(edit.section.c_str(), edit.key.c_str());
+			e.existed = document.Find(targetSection, edit.key, line, start, end);
+			if (e.existed) e.oldValue = document.Get(targetSection.c_str(), edit.key.c_str());
 			if (e.existed && e.oldValue == edit.value)
 				e.applied = true;   // nothing to change: the line stays as it is
 			else
-				e.applied = document.SetExisting(edit.section.c_str(), edit.key.c_str(), edit.value) ||
-					document.SetKnown(edit.section, edit.key.c_str(), edit.value);
+				e.applied = document.SetExisting(targetSection.c_str(), edit.key.c_str(), edit.value) ||
+					document.SetKnown(targetSection, edit.key.c_str(), edit.value);
 			if (!e.applied) diff.ok = false;
 			diff.entries.push_back(e);
 		}

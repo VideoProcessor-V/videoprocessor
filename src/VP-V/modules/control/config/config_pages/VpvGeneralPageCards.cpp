@@ -63,33 +63,34 @@ namespace Vpv
 			return label;
 		}
 
-		// Developer (Retirement Manager): the capture / display fix under test (was in General > General behavior).
-		// Hosted under Developer > Retirement Manager (vpvOnlyTabs), so Original pathway greys it; its runtime is off there too
-		// (CaptureDisplayFixes::Enabled, GEM-221 / MUST-8). Keeps vpv.input.card.capture_fixes objectName.
+		// Developer (Retirement Manager): [general] capture_display_fixes is inactive (Bill's upstream
+		// DeckLink translation and display topology selection remain untouched in both pathways; same honest
+		// posture as magewell_recover_faults). The checkbox shows the stored value, greyed; key is never rewritten.
 		UnitCard CaptureFixesCard(EditorKit& kit)
 		{
 			auto* body = new QWidget;
 			auto* layout = new QVBoxLayout(body);
 			layout->setContentsMargins(0, 0, 0, 0);
 			layout->setSpacing(8);
-			// Restore switch (post-merge audit 2026-10-17): [general] capture_display_fixes.
-			if (QCheckBox* captureDisplayFixes = kit.bindCheckField(QStringLiteral("Capture / display fixes in Bill's code (fix under test)"),
-				QStringLiteral("general"), QStringLiteral("capture_display_fixes"), true))
+			QCheckBox* captureDisplayFixes = kit.bindCheckField(
+				QStringLiteral("Capture / display fixes in Bill's code (inactive: Bill's behaviour in force)"),
+				QStringLiteral("general"), QStringLiteral("capture_display_fixes"), true);
+			if (captureDisplayFixes)
 			{
+				captureDisplayFixes->setEnabled(false);
 				captureDisplayFixes->setToolTip(QStringLiteral(
-					"On (default): the target-only full-screen session picks the monitor's largest mode first (then the "
-					"highest refresh) and never an interlaced one; a DeckLink Rec.601 source is recognised by its active "
-					"lines (486 / 480 NTSC, 576 PAL). Off: Bill's earlier behaviour - highest refresh first, interlaced "
-					"allowed, 486 lines left without a colour space and 576 on the analog PAL entry."));
+					"Inactive. VideoProcessor uses Bill's upstream DeckLink translation and display mode selection in both "
+					"pathways; the VP-V capture/display fixes are offered to Bill and this setting has no effect now. "
+					"The value in the configuration file is kept as it is."));
 				layout->addWidget(captureDisplayFixes);
 			}
 			auto* note = Note(kit, QStringLiteral(
-				"On the Original pathway this is off: Bill's own capture and display behaviour, from the start-up configuration "
-				"on (the target-only full-screen session included). Read when VideoProcessor starts."));
+				"Capture / display fixes: Bill's DeckLink translation and display topology selection are in force in both "
+				"pathways; capture_display_fixes ignored."));
 			note->setObjectName(QStringLiteral("vpv.input.capture_fixes.note"));
 			layout->addWidget(note);
-			return { QStringLiteral("input"), QStringLiteral("capture_fixes"), QStringLiteral("Capture fixes (under test)"),
-				QStringLiteral("VP's fix in Bill's capture and display code (was on Bill's General page)."), body };
+			return { QStringLiteral("input"), QStringLiteral("capture_fixes"), QStringLiteral("Capture fixes (inactive)"),
+				QStringLiteral("Inactive: Bill's upstream capture and display behaviour is in force in both pathways."), body };
 		}
 
 		// Both pathways: room lights, the profile rules' `ambient` variable (Stage 9; was General > Room lights).

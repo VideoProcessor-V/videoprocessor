@@ -13,6 +13,7 @@
 // UI thread only.
 
 #include <VP-V/host/ConfigPageHost.h>
+#include <VP-V/modules/drive/led_compensation/VpvDynamicDriveSection.h>
 
 #include <QObject>
 #include <QString>
@@ -43,31 +44,58 @@ namespace DriveConfig
 	QString accessibleSettingName(QString key);
 
 	// The write path of the editor's document, as the page code calls it (document_->SetKnown / AddSection /
-	// RemoveKnown): the EditorKit adds a missing section itself, so SetKnown always succeeds.
+	// RemoveKnown): routes [led_drive.*] through Vpv::ConfigAlias::StoredSection when a ConfigDocument is
+	// available so configs using [dynamic_drive.default] are edited in place instead of creating a conflicting
+	// [led_drive.default] section.
 	class DocumentWriter
 	{
 	public:
-		explicit DocumentWriter(ConfigPageHost::EditorKit& kit) : kit_(kit) {}
+		explicit DocumentWriter(ConfigPageHost::EditorKit& kit, ConfigPageHost::ConfigFormApi* api = nullptr)
+			: kit_(kit), api_(api) {}
+		std::string ResolveSection(const std::string& section) const
+		{
+			if (api_)
+				if (const ConfigEditorCore::ConfigDocument* doc = api_->document())
+					return Vpv::ConfigAlias::StoredSection(*doc, section);
+			return section;
+		}
 		bool SetKnown(const std::string& section, const char* key, const std::string& text)
-		{ kit_.setKnown(QString::fromStdString(section), QString::fromLatin1(key), QString::fromUtf8(text.data(), static_cast<int>(text.size()))); return true; }
+		{
+			const std::string target = ResolveSection(section);
+			kit_.setKnown(QString::fromStdString(target), QString::fromLatin1(key), QString::fromUtf8(text.data(), static_cast<int>(text.size())));
+			return true;
+		}
 		void AddSection(const std::string&) {}
 		void RemoveKnown(const std::string& section, const char* key)
-		{ kit_.removeKnown(QString::fromStdString(section), QString::fromLatin1(key)); }
+		{
+			const std::string target = ResolveSection(section);
+			kit_.removeKnown(QString::fromStdString(target), QString::fromLatin1(key));
+		}
 	private:
 		ConfigPageHost::EditorKit& kit_;
+		ConfigPageHost::ConfigFormApi* api_ = nullptr;
 	};
 
 	class DriveConfigBase : public QObject
 	{
 	public:
-		explicit DriveConfigBase(ConfigPageHost::EditorKit& kit) : kit_(kit), writer_(kit), document_(&writer_) {}
+		explicit DriveConfigBase(ConfigPageHost::EditorKit& kit, ConfigPageHost::ConfigFormApi* api = nullptr)
+			: kit_(kit), api_(api), writer_(kit, api), document_(&writer_) {}
 
 	protected:
 		ConfigPageHost::EditorKit& kit_;
+		ConfigPageHost::ConfigFormApi* api_ = nullptr;
 		DocumentWriter writer_;
 		DocumentWriter* document_;
 
-		QString value(const QString& section, const QString& key) const { return kit_.value(section, key, QString()); }
+		QString storedSection(const QString& section) const
+		{
+			return QString::fromStdString(writer_.ResolveSection(section.toStdString()));
+		}
+		QString value(const QString& section, const QString& key) const
+		{
+			return kit_.value(storedSection(section), key, QString());
+		}
 		QString controlName(const QString& section, const QString& key) const { return kit_.controlName(section, key); }
 		QLabel* helpLabel(const QString& text) { return kit_.helpLabel(text); }
 		QWidget* createCard(const QString& title, const QString& description, QWidget* content)

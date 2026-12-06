@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "VpvProfileQueueAdvice.h"
+#include "VpvProfilePolicy.h"
 #include "VpvSidecarConfig.h"
 
 #include <VP-V/core/RunningPathwayLatch.h>
@@ -55,16 +56,29 @@ namespace Vpv
 				return 0.0;
 			}
 
+			bool SectionHasWhenGate(const ConfigFile& config, const std::string& section)
+			{
+				std::string rawWhen;
+				return config.TryGetString(section, "when", rawWhen) &&
+					!ConfigFile::Trim(rawWhen).empty();
+			}
+
 			std::string FindDefaultQueueSection(const ConfigFile& config)
 			{
 				if (config.HasSection("queue")) return "queue";
-				if (config.HasSection("queue.normal")) return "queue.normal";
-				if (config.HasSection("profiles.queue.default")) return "profiles.queue.default";
-				if (config.HasSection("profiles.queue.standard")) return "profiles.queue.standard";
+				if (config.HasSection("queue.normal") && !SectionHasWhenGate(config, "queue.normal"))
+					return "queue.normal";
+				if (config.HasSection("profiles.queue.default") && !SectionHasWhenGate(config, "profiles.queue.default"))
+					return "profiles.queue.default";
+				if (config.HasSection("profiles.queue.standard") && !SectionHasWhenGate(config, "profiles.queue.standard"))
+					return "profiles.queue.standard";
 				for (const std::string& sec : config.GetSectionNames())
 				{
-					if (sec.rfind("queue.", 0) == 0 && sec.find('.', 6) == std::string::npos)
+					if (sec.rfind("queue.", 0) == 0 && sec.find('.', 6) == std::string::npos &&
+						!SectionHasWhenGate(config, sec))
+					{
 						return sec;
+					}
 				}
 				return {};
 			}
@@ -196,6 +210,7 @@ namespace Vpv
 
 			std::string LookupEffectiveSetting(const ConfigFile& config,
 				const RendererProfileConfig::Selections& effective,
+				const std::vector<Vpv::ProfileRules::MatchedSection>& sidecarMatched,
 				const char* key, const std::string& fallback)
 			{
 				std::string found;
@@ -233,6 +248,8 @@ namespace Vpv
 						}
 					}
 				}
+				for (const Vpv::ProfileRules::MatchedSection& matched : sidecarMatched)
+					checkSection(matched.section);
 				return hasValue ? found : fallback;
 			}
 			void ApplyOriginalPathwayToQueue(RendererProfileConfig::ResolvedQueue& queue,
@@ -256,9 +273,9 @@ namespace Vpv
 				const ConfigFile& hostConfig, const std::string& profileName)
 			{
 				QueueExtras out;
-				std::string defSec = FindDefaultQueueSection(vpvCfg);
+				std::string defSec = FindDefaultQueueSection(hostConfig);
 				if (defSec.empty())
-					defSec = FindDefaultQueueSection(hostConfig);
+					defSec = FindDefaultQueueSection(vpvCfg);
 				if (!defSec.empty())
 					ReadQueueLatencyFromSection(vpvCfg, hostConfig, defSec, out, false);
 				const std::string norm = ConfigFile::NormalizeName(profileName);
@@ -363,17 +380,27 @@ namespace Vpv
 			return ResolveQueueExtrasFromLoaded(vpvCfg, hostConfig, profileName);
 		}
 
-		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot)
+		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot,
+			const Vpv::ProfileRules::RuleVariables* ruleVars)
 		{
 			SnapshotAdvice out;
 			out.hasActivePictureLookaheadFrames = snapshot.queue.hasActivePictureLookaheadFrames;
 			out.activePictureLookaheadFrames = snapshot.queue.activePictureLookaheadFrames;
+			out.effectiveQueueProfile = snapshot.queue.profile;
 			const ConfigFile* config = snapshot.configuration.get();
 			ConfigFile vpvCfg;
 			bool usedLegacyFallback = false;
 			std::string sidecarErr;
 			const bool hasEffective = config &&
 				Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, &usedLegacyFallback, &sidecarErr);
+			const Vpv::ProfileRules::RuleVariables activeVars =
+				ruleVars ? *ruleVars : Vpv::ProfileRules::ActiveRuleVariables();
+			const DisplayRuleExpression::ValueLookup combinedLookup = Vpv::ProfileRules::WrapLookup(
+				[&snapshot](const std::string& name, std::string& value) {
+					return snapshot.LookupVariable(name, value);
+				},
+				activeVars);
+			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
 			RendererProfileConfig::ResolvedQueue queueCopy = snapshot.queue;
 			if (config && !hasEffective)
 			{
@@ -388,7 +415,15 @@ namespace Vpv
 			}
 			else if (config && hasEffective)
 			{
-				out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, snapshot.queue.profile);
+				std::string sidecarQueueProfile;
+				std::string sidecarQueueSection;
+				if (Vpv::ProfileRules::SelectSidecarQueueProfile(
+					vpvCfg, combinedLookup, sidecarQueueProfile, sidecarQueueSection))
+				{
+					out.effectiveQueueProfile = sidecarQueueProfile;
+				}
+				Vpv::ProfileRules::SelectSidecarRendererSections(vpvCfg, combinedLookup, sidecarMatched);
+				out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, out.effectiveQueueProfile);
 				out.originalPathway = Vpv::RunningPathway::Store(OriginalPathwayForConfig(
 					[&vpvCfg](const char* section, const char* key, std::string& outVal) { return vpvCfg.TryGetString(section, key, outVal); }));
 				if (out.originalPathway)
@@ -405,7 +440,7 @@ namespace Vpv
 				else
 				{
 					ResolveActivePictureLookaheadFromVpv(
-						vpvCfg, *config, snapshot.queue.profile,
+						vpvCfg, *config, out.effectiveQueueProfile,
 						out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames);
 				}
 			}
@@ -418,7 +453,7 @@ namespace Vpv
 			const double sourceHz = ParseSourceCadenceHz(snapshot);
 			auto setting = [&](const char* key, const std::string& fallback) {
 				if (!hasEffective) return fallback;
-				return LookupEffectiveSetting(vpvCfg, snapshot.effectiveSelections, key, fallback);
+				return LookupEffectiveSetting(vpvCfg, snapshot.effectiveSelections, sidecarMatched, key, fallback);
 			};
 			const Advice advice = Compute(setting, sourceHz, out.originalPathway);
 			out.lookAheadQueueFrames = advice.lookAheadQueueFrames;

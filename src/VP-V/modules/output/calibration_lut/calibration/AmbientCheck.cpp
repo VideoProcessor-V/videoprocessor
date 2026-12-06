@@ -4,7 +4,12 @@
 
 #include "AmbientCheck.h"
 
+#include <ConfigFile.h>
+#include <VideoProcessor-ConfigCore/ConfigEditorCore.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -55,10 +60,87 @@ namespace Calibration
 		return s;
 	}
 
-	std::vector<ConfigEdit> AmbientEdits(const AmbientResult& r)
+	namespace
+	{
+		bool IsChildRendererGroup(const std::string& name)
+		{
+			return name == "input" || name == "scaling" || name == "motion" ||
+				name == "viewport" || name == "zoom" || name == "color" ||
+				name == "output" || name == "subtitles" || name == "input_processing";
+		}
+
+		bool IsTopLevelRendererProfileSection(const std::string& section)
+		{
+			const std::string norm = ConfigFile::NormalizeName(section);
+			if (norm.rfind("vprenderer.", 0) != 0 || norm.size() <= 11)
+				return false;
+			const std::string rest = norm.substr(11);
+			return rest.find('.') == std::string::npos && !IsChildRendererGroup(rest);
+		}
+
+		std::wstring WidePathText(const std::string& utf8)
+		{
+			if (utf8.empty()) return std::wstring();
+			int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+			const UINT page = n > 0 ? CP_UTF8 : CP_ACP;
+			n = MultiByteToWideChar(page, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+			std::wstring out(static_cast<size_t>((std::max)(n, 0)), L'\0');
+			if (n > 0) MultiByteToWideChar(page, 0, utf8.data(), static_cast<int>(utf8.size()), &out[0], n);
+			return out;
+		}
+
+		std::string ResolveAmbientTargetSection(const SessionEnvironment& env)
+		{
+			std::vector<std::string> sections;
+			auto appendFromFile = [&](const std::string& path)
+			{
+				if (path.empty()) return;
+				ConfigEditorCore::ConfigDocument doc;
+				std::wstring err;
+				if (!doc.Load(WidePathText(path), err)) return;
+				for (const std::string& s : doc.SectionNames())
+					sections.push_back(s);
+			};
+			if (!env.configPath.empty())
+			{
+				if (Vpv::SidecarConfig::SidecarExistsFor(env.configPath))
+					appendFromFile(Vpv::SidecarConfig::ResolveVpvConfigPath(env.configPath));
+				appendFromFile(env.configPath);
+			}
+			return ChooseAmbientReflectSection(sections, env.activeDisplaySection);
+		}
+	}
+
+	std::string ChooseAmbientReflectSection(const std::vector<std::string>& sections,
+		const std::string& activeDisplay)
+	{
+		if (!activeDisplay.empty())
+		{
+			std::string normActive = ConfigFile::NormalizeName(activeDisplay);
+			if (normActive.rfind("vprenderer.", 0) == 0)
+				normActive = normActive.substr(11);
+			if (!normActive.empty() && normActive.find('.') == std::string::npos && !IsChildRendererGroup(normActive))
+			{
+				const std::string wanted = "vprenderer." + normActive;
+				for (const std::string& s : sections)
+					if (ConfigFile::NormalizeName(s) == wanted)
+						return s;
+			}
+		}
+		for (const std::string& s : sections)
+			if (ConfigFile::NormalizeName(s) == "vprenderer.default")
+				return s;
+		for (const std::string& s : sections)
+			if (IsTopLevelRendererProfileSection(s))
+				return s;
+		return AMBIENT_REFLECT_SECTION;
+	}
+
+	std::vector<ConfigEdit> AmbientEdits(const AmbientResult& r, const std::string& section)
 	{
 		std::vector<ConfigEdit> edits;
-		if (r.ok) edits.push_back({ AMBIENT_REFLECT_SECTION, AMBIENT_REFLECT_KEY, FormatReflectValue(r.reflect) });
+		const std::string target = section.empty() ? std::string(AMBIENT_REFLECT_SECTION) : section;
+		if (r.ok) edits.push_back({ target, AMBIENT_REFLECT_KEY, FormatReflectValue(r.reflect) });
 		return edits;
 	}
 
@@ -86,12 +168,13 @@ namespace Calibration
 		return out.str();
 	}
 
-	std::string FormatAmbientCfg(const AmbientResult& r)
+	std::string FormatAmbientCfg(const AmbientResult& r, const std::string& section)
 	{
+		const std::string target = section.empty() ? std::string(AMBIENT_REFLECT_SECTION) : section;
 		std::ostringstream out;
 		out << "# Ambient-light check (VP automatic calibration, phase 2): the suggested value.\n"
 			<< "# A renderer profile key of the intent ambient adaptation (cd/m2 per lux).\n";
-		if (r.ok) out << "[" << AMBIENT_REFLECT_SECTION << "]\n" << AMBIENT_REFLECT_KEY << ": " << FormatReflectValue(r.reflect) << "\n";
+		if (r.ok) out << "[" << target << "]\n" << AMBIENT_REFLECT_KEY << ": " << FormatReflectValue(r.reflect) << "\n";
 		else out << "# not measured: " << r.error << "\n";
 		return out.str();
 	}
@@ -238,7 +321,8 @@ namespace Calibration
 			EndPatterns();
 			result = ComputeScreenReflect(dark, lit);
 			std::string error;
-			WriteTextFile(folder.runDir + "\\ambient.cfg", FormatAmbientCfg(result), error);
+			const std::string targetSection = ResolveAmbientTargetSection(environment);
+			WriteTextFile(folder.runDir + "\\ambient.cfg", FormatAmbientCfg(result, targetSection), error);
 			const std::string review = FormatAmbientReview(dark, lit, result);
 			WriteRaw("{\"result\":{\"ok\":" + std::string(result.ok ? "true" : "false") + ",\"reflect\":" +
 				JsonNumber(result.reflect, 6) + ",\"reflect_white\":" + JsonNumber(result.reflectFromWhite, 6) +
@@ -246,7 +330,7 @@ namespace Calibration
 			WriteTextFile(folder.reportHtml, "<!doctype html><html><head><meta charset=\"utf-8\"><title>VP ambient-light "
 				"check</title></head><body style=\"font-family:Segoe UI,Arial,sans-serif\"><pre>" + review +
 				"</pre></body></html>\n", error);
-			SetReview(review, AmbientEdits(result), "[vprenderer] ambient_screen_reflect");
+			SetReview(review, AmbientEdits(result, targetSection), "[" + targetSection + "] ambient_screen_reflect");
 			return;
 		}
 		clock.Sleep(0.05);
