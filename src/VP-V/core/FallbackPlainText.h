@@ -243,6 +243,13 @@ namespace FallbackPlainText
 			{ "fast objects evaluation noise", "Fast-object evaluation is running without a noise estimate" },
 			{ "fast objects no look-ahead", "Fast-object motion tracking is running without look-ahead frames" },
 			{ "fast objects noise", "Fast-object motion tracking is running without a noise estimate" },
+			// Wave A (T-A3 / T-A4): low-latency scheduler/slip and live temporal grain tier ladder fallback IDs.
+			{ "low_latency_mode", "Low-latency mode is active; look-ahead and high-latency steps are scaled back to hold the latency target" },
+			{ "low_latency_slip", "Low-latency playback slipped to a newer source frame to prevent latency from building up" },
+			{ "grain_separation_stepdown", "Temporal film-grain separation stepped down a tier to stay within graphics-card frame time" },
+			{ "grain_separation_queue_clamp", "Temporal film-grain separation narrowed its look-ahead window to match the active playback queue" },
+			{ "grain_sep_repeat_gate", "Film-grain repeat-frame detection is switched off; repeated frames are re-analysed" },
+			{ "grain_level_temporal_error", "Temporal film-grain separation hit a graphics-card error and fell back to single-frame measurement" },
 		};
 		for (const Entry& e : table)
 			if (id == e.id)

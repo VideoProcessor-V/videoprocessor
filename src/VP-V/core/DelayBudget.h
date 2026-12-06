@@ -132,6 +132,7 @@ namespace DelayBudget
 		const int fit = available > 0.0 ? static_cast<int>(std::floor(available / period + kExactFitTolerance)) : 0;
 		constexpr int kMaxAllowedDepth = static_cast<int>(VpSkeleton::kAheadCeiling);
 		static_assert(kMaxAllowedDepth >= kDesignDepth, "ahead ceiling must be at least design depth");
+		// VPV-FALLBACK delay budget: ahead-ceiling clamp is visibly surfaced by QueueWindowBoard and TdV2 status
 		const int capDepth = (std::min)(kMaxAllowedDepth, (std::max)(0, in.maxDepth));
 		plan.queueFrames = (std::min)(fit, capDepth);
 		plan.feasible = plan.queueFrames >= kMinimumDepth;
