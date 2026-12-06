@@ -147,8 +147,8 @@ namespace ProfileSchemaHooks
 			if (key == "low_bitrate_handling") return V(IsChoice(value, { "auto", "off", "on" }));
 			// Wave B (T-A3): Game / Competitive low-latency mode (standard | avr_safe | games | competitive; default standard).
 			if (key == "latency_mode") return V(IsChoice(value, { "standard", "avr_safe", "games", "competitive" }));
-			// Wave B (T-A4): live multi-frame temporal grain separation (off | auto | full | lean | minimal; step-down 1..50%; repeat gate auto | off).
-			if (key == "grain_separation") return V(IsChoice(value, { "off", "auto", "full", "lean", "minimal" }));
+			// Wave B (T-A4): live multi-frame temporal grain separation (off | auto | full | lean | minimal + aliases 8+4/8/6; step-down 1..50%; repeat gate auto | off).
+			if (key == "grain_separation") return V(IsChoice(value, { "off", "auto", "full", "lean", "minimal", "8+4", "8", "6" }));
 			if (key == "grain_separation_stepdown_share") {
 				int n = 0;
 				return V(ParseInteger(value, 1, 50, n));

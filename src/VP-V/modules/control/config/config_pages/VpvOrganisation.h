@@ -287,7 +287,7 @@ namespace Vpv
 					{ "occlusion_mask" } } },
 			{ "output", "presentation", "Presentation and delay", "Where libplacebo's dithering and the total delay are set.", false, false, {
 				{ K::Note, "libplacebo's dithering (used when VP's is off) is on VP Renderer > Scaling / Quality; "
-					"Bill's Display bit depth is used only on the Original pathway. The total delay: Input tab (Total delay) and the Queue page." } } },
+					"Bill's Dither target depth (Scaling / Quality) is used only on the Original pathway. The total delay: Input tab (Total delay) and the Queue page." } } },
 			{ "output", "dither_tuning", "Temporal dither: tuning", "How much grain the dither tolerates before it backs off.", true, false, {
 				{ K::Row, "dither_grain_tolerance_scale" },
 				{ K::Note, "It also follows the grain map (Scaling > Grain-aware downscale)." } },

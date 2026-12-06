@@ -337,6 +337,7 @@ namespace VpvRendererSettings
 				{
 					DebugLog::Log("display rule '%s': %s; retaining base setting",
 						rule.name.c_str(), problem.c_str());
+					InvalidChoice::Report(rule.section, tdFields[i].key, tdRaw, VpvTdV2Settings::ValueOf(settings, tdFields[i]));
 				}
 			}
 		}
@@ -823,8 +824,8 @@ namespace VpvRendererSettings
 			else
 			{
 				const char* kept = GrainLevel::Token(settings.grainSeparation);
-				DebugLog::Log("profile '%s': %s; keeping %s",
-					rule.section.c_str(), problem.c_str(), kept);
+				DebugLog::Log("profile '%s': invalid grain_separation '%s' (expected off|auto|full|lean|minimal); keeping %s",
+					rule.section.c_str(), raw.c_str(), kept);
 				InvalidChoice::Report(rule.section, "grain_separation", raw, kept);
 			}
 		}
@@ -1701,16 +1702,16 @@ namespace VpvRendererSettings
 		settings.resyncEvent = "off";                      // key=resync_event
 		settings.entranceGpuDrain = "off";                 // key=entrance_gpu_drain
 		settings.ditherNeed = "off";                       // key=dither_need
-		settings.temporalDetail = "off";                   // TD-S7: Original == Bill bit-exact (draft module; not in slots.json)
-		settings.fastObjects = false;                      // Wave B: Original == Bill bit-exact (default off; 0 VRAM / 0 GPU passes)
-		settings.latencyMode = VpSkeleton::Admission::LatencyMode::Standard; // Wave B (T-A3): Original == Bill bit-exact
-		settings.tdGamesMode = false;                      // Wave B (T-A3): Original == Bill bit-exact
-		settings.tdLookaheadFrames = DelayBudget::kDesignDepth; // Wave B (T-A7): Original == Bill bit-exact
-		settings.grainSeparation = GrainLevel::GrainSeparationMode::Off; // Wave B (T-A4): Original == Bill bit-exact
-		settings.grainSeparationStepdownShare = 12;        // Wave B (T-A4): reset to default in Original pathway
-		settings.grainSepRepeatGate = true;                // Wave B (T-A4): reset to default in Original pathway
-		settings.outputDepth = "auto";                     // Wave B (T-A5): no-op in Original pathway (never overrides Bill's display_bit_depth)
-		settings.hdr10Plus = "off";                        // Wave B (T-A6): Original == Bill bit-exact
+		settings.temporalDetail = "off";                   // orig-key=temporal_detail (TD-S7: Original matches Bill bit-exact; draft module)
+		settings.fastObjects = false;                      // orig-key=fast_objects (Wave B: Original matches Bill bit-exact; 0 VRAM / 0 GPU passes)
+		settings.latencyMode = VpSkeleton::Admission::LatencyMode::Standard; // orig-key=latency_mode (Wave B T-A3: Original matches Bill bit-exact)
+		settings.tdGamesMode = false;                      // orig-key=td_games_mode (Wave B T-A3: Original matches Bill bit-exact)
+		settings.tdLookaheadFrames = DelayBudget::kDesignDepth; // orig-key=td_lookahead_frames (Wave B T-A7: Original matches Bill bit-exact)
+		settings.grainSeparation = GrainLevel::GrainSeparationMode::Off; // orig-key=grain_separation (Wave B T-A4: Original matches Bill bit-exact)
+		settings.grainSeparationStepdownShare = 12;        // orig-key=grain_separation_stepdown_share (Wave B T-A4: reset to default in Original)
+		settings.grainSepRepeatGate = true;                // orig-key=grain_sep_repeat_gate (Wave B T-A4: reset to auto in Original)
+		settings.outputDepth = "auto";                     // orig-key=output_depth (Wave B T-A5: no-op in Original; never overrides Bill's display_bit_depth)
+		settings.hdr10Plus = "off";                        // orig-key=hdr10_plus (Wave B T-A6: Original matches Bill bit-exact)
 		settings.tdLimitKappa = 1.0;                       // TD-U3: reset to default in Original pathway
 		settings.tdMode = "cell";                          // TD-S7: reset to default in Original pathway
 		settings.tdOverlay = "off";                        // TD-S7: overlay off in Original pathway

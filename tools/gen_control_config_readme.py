@@ -151,7 +151,7 @@ def tiers():
 def original():
     text = read(CFG / "VpvRendererSettings.cpp")
     out = {}
-    for m in re.finditer(r"=\s*([^;]*);[^/\n]*//\s*key=(\w+)", text):
+    for m in re.finditer(r"=\s*([^;\n]*);[^/\n]*//\s*(?:orig-)?key=(\w+)", text):
         out[m.group(2)] = m.group(1).strip().strip('"')
     return out
 

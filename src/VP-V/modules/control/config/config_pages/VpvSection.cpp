@@ -1284,7 +1284,7 @@ namespace Vpv
 				if (k == "hdr10_plus")
 					return QStringLiteral("Default off. Auto applies dynamic per-scene HDR10+ (ST 2094-40) display mapping when HDR10+ metadata is present, and uses a smooth measured-peak dynamic tone-mapping fallback on static HDR10 scenes when peak detection is on. Original pathway forces off.\n\n");
 				if (k == "output_depth")
-					return QStringLiteral("Default auto. Queries the active HDMI/DisplayPort link bit depth from the display driver and matches final output quantization and dithering to it (capped to the swapchain container, never quantizing floating-point surfaces). Manual 8, 10, or 12 locks the target depth and shows a visible notice if the real HDMI link disagrees. Status always reports the queried link depth and any fallback honestly. Original pathway leaves Bill's Display bit depth untouched.\n\n");
+					return QStringLiteral("Default auto. Queries the active HDMI/DisplayPort link bit depth from the display driver and matches final output quantization and dithering to it (capped to the swapchain container, never quantizing floating-point surfaces). Manual 8, 10, or 12 locks the target depth and shows a visible notice if the real HDMI link disagrees. Status always reports the queried link depth and any fallback honestly. Original pathway leaves Bill's Dither target depth (Scaling / Quality) untouched.\n\n");
 				return QString();
 			};
 			const QString what = toggleHelp(toggle.key);
@@ -4109,13 +4109,9 @@ namespace Vpv
 				}
 			};
 			if (vpvOn) applyOrigOnly(true);
-			std::set<std::string> keys = ManagedKeys(TierTable());
-			for (const std::string& key : keys)
+			auto applyManagedByName = [&](const QString& name, const QString& prefix)
 			{
-				const QString name = host.upstreamControlName(QString::fromStdString(key));
-				if (name.isEmpty()) continue;
-				// The key's control itself (exact name). Its parts (".engine" buttons, ".check" boxes beside a
-				// hidden combo) stay as upstream built them: inside VP-V cards their rows are hidden instead.
+				if (name.isEmpty()) return;
 				for (QWidget* w : index->ByName(root, name))
 				{
 					if (w->objectName().startsWith(QStringLiteral("vpv.")) || (vpvOn && InKeyHome(w))) continue;
@@ -4126,8 +4122,7 @@ namespace Vpv
 						w->setProperty("vpvToolTip", w->toolTip());
 						w->setProperty("vpvManaged", true);
 						w->setEnabled(false);
-						w->setToolTip(QStringLiteral("Managed by VP-V: change it on the VP-V page (or switch VP-V to the "
-							"Original pathway).") + (w->toolTip().isEmpty() ? QString() : QStringLiteral("\n\n") + w->toolTip()));
+						w->setToolTip(prefix + (w->toolTip().isEmpty() ? QString() : QStringLiteral("\n\n") + w->toolTip()));
 					}
 					else if (!vpvOn && managed)
 					{
@@ -4136,7 +4131,21 @@ namespace Vpv
 						w->setProperty("vpvManaged", false);
 					}
 				}
+			};
+			const QString genericPrefix = QStringLiteral("Managed by VP-V: change it on the VP-V page (or switch VP-V to the "
+				"Original pathway).");
+			std::set<std::string> keys = ManagedKeys(TierTable());
+			for (const std::string& key : keys)
+			{
+				// The key's control itself (exact name). Its parts (".engine" buttons, ".check" boxes beside a
+				// hidden combo) stay as upstream built them: inside VP-V cards their rows are hidden instead.
+				applyManagedByName(host.upstreamControlName(QString::fromStdString(key)), genericPrefix);
 			}
+			// Wave B (T-A5): Bill's Dither target depth (vprenderer.scaling / display_bit_depth) is managed by Output depth on VP-V
+			// and restored cleanly when switching back to the Original pathway.
+			applyManagedByName(QStringLiteral("config.vprenderer.scaling.display_bit_depth"),
+				QStringLiteral("Managed by VP-V: use Output depth on the VP-V > Output > Main tab (or switch VP-V to the "
+					"Original pathway)."));
 			if (!vpvOn) applyOrigOnly(false);
 		}
 	}
@@ -5080,7 +5089,9 @@ namespace Vpv
 	void ManagedBillGrey::OnBillField(const QString& sectionPrefix, const QString& key, QWidget* widget,
 		ConfigPageHost::ConfigFormApi& api)
 	{
-		if (!widget || sectionPrefix != QStringLiteral("vprenderer")) return;
+		const bool isBillDisplayBitDepth =
+			(sectionPrefix == QStringLiteral("vprenderer.scaling") && key == QStringLiteral("display_bit_depth"));
+		if (!widget || (sectionPrefix != QStringLiteral("vprenderer") && !isBillDisplayBitDepth)) return;
 		if (widget->objectName().startsWith(QStringLiteral("vpv."))) return;
 		for (QWidget* p = widget; p; p = p->parentWidget())
 			if (p->property("vpvKeyHome").toBool()) return;
@@ -5123,7 +5134,6 @@ namespace Vpv
 			widget->setToolTip(widget->property("vpvOrigToolTip").toString());
 			widget->setProperty("vpvOrigDisabled", false);
 		}
-		const bool isBillDisplayBitDepth = (key == QStringLiteral("display_bit_depth"));
 		if (!kManagedToggles.count(key.toStdString()) && !isBillDisplayBitDepth) return;
 		const QString prefix = isBillDisplayBitDepth
 			? QStringLiteral("Managed by VP-V: use Output depth on the VP-V > Output > Main tab (or switch VP-V to the "

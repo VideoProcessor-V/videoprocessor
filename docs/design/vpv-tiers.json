@@ -1063,7 +1063,7 @@
         }
       ],
       "planned": [],
-      "more_settings": "Output depth auto-match is on Output > Main (Bill's Display bit depth is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced."
+      "more_settings": "Output depth auto-match is on Output > Main (Bill's Dither target depth on Scaling / Quality is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced."
     }
   ],
   "feature_costs": [

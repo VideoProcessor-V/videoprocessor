@@ -305,7 +305,7 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "output"; u.name = "Output"; u.summary = "The calibration LUT, the dither for the 8-bit link and the presentation.";
-                u.more = "Output depth auto-match is on Output > Main (Bill's Display bit depth is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced.";
+                u.more = "Output depth auto-match is on Output > Main (Bill's Dither target depth on Scaling / Quality is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced.";
                 u.slotIds.push_back("output.calibration_lut");
                 u.slotIds.push_back("output.dither");
                 u.slotIds.push_back("output.presentation");
