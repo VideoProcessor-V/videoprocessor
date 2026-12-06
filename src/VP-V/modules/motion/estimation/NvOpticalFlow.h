@@ -110,6 +110,8 @@ namespace NvOpticalFlow
 		void Unregister(ID3D11Texture2D* texture);
 		bool IsOpen() const { return handle != nullptr; }
 		bool ExternalHints() const { return handle != nullptr && hintsEnabled; }
+		bool NeedsHintsModeSwitch(bool wantHints) const { return handle != nullptr && hintsEnabled && activeHintsMode != wantHints; }
+		bool SwitchHintsMode(bool wantHints) { return NeedsHintsModeSwitch(wantHints) ? ReinitHintsMode(wantHints) : (handle != nullptr); }
 
 		// Flow from `from` to `to` (forward) and back, one vector per 4x4
 		// pixels (S10.5 fixed point, R16G16_SINT textures of width/4 x

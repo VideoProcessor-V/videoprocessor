@@ -33,6 +33,7 @@ namespace FastObjects
 		ResourceCreate,
 		InvalidInput,
 		Readback,
+		StagingFull,
 		Count
 	};
 
@@ -45,6 +46,7 @@ namespace FastObjects
 		case GpuFailure::ResourceCreate: return "gpu resource creation failed";
 		case GpuFailure::InvalidInput: return "invalid gpu residual input";
 		case GpuFailure::Readback: return "gpu staging readback failed";
+		case GpuFailure::StagingFull: return "gpu staging ring full";
 		default: return "none";
 		}
 	}
@@ -208,6 +210,8 @@ namespace FastObjects
 		bool madReusedFromPrev = false;      // True when steady-frame MAD elision reused prior-frame GPU MAD (Rule 4)
 		bool capacityUpgraded = false;       // True on transition frame that triggered 256 -> 2048 compact tier upgrade (Rule 4)
 		bool clutterOverflow = false;        // True when totalActiveCells > effectiveMaxActiveCells (Rule 4)
+		bool stagingDropped = false;         // True when 3-slot staging saturation rejected a Submit prior to this readback (Rule 4)
+		uint32_t stagingDropsSinceLast = 0;  // Count of staging-ring saturation drops since the previous Collect (Rule 4)
 		bool chromaUsed = false;
 		bool packedChromaUsed = false;       // True when packed RG semi-planar CbCr SRVs (NV12/P010) were bound
 		bool causalMode = false;
@@ -237,6 +241,8 @@ namespace FastObjects
 			madReusedFromPrev = false;
 			capacityUpgraded = false;
 			clutterOverflow = false;
+			stagingDropped = false;
+			stagingDropsSinceLast = 0;
 			chromaUsed = false;
 			packedChromaUsed = false;
 			causalMode = false;
@@ -333,6 +339,7 @@ namespace FastObjects
 			uint64_t frameIndex = 0);
 
 		int PendingCount() const;
+		uint32_t StagingDrops() const;
 		size_t AllocatedVramBytes() const { return allocatedVramBytes_; }
 		uint32_t CompactCapacity() const;
 		uint32_t CapacityUpgradeCount() const;

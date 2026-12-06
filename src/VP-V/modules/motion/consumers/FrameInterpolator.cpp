@@ -104,6 +104,7 @@ if (q.x < size.x && q.y < size.y) {
                     vec2 v1;
                     if (cam_flow(lp - phase * v, v1))
                         v = v1;
+                    v *= cam_weight;
                     haveV = true;
                 }
             }
@@ -158,7 +159,7 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef HAS_HOMOGRAPHY
             vec2 vh;
             if (cam_flow(lp, vh)) {
-                v_bg = vh;
+                v_bg = haveBg ? mix(v_bg, vh, cam_weight) : (cam_weight * vh);
                 haveBg = true;
             }
 #endif
@@ -205,7 +206,7 @@ bool cam_flow(vec2 lp, out vec2 v)
 {
     vec3 p = vec3(lp, 1.0);
     float denom = dot(cam_h2, p);
-    if (!(abs(denom) > 1e-6))
+    if (!(denom > 1e-6))
         return false;
     vec2 dst_p = vec2(dot(cam_h0, p), dot(cam_h1, p)) / denom;
     vec2 d = dst_p - lp;
@@ -384,6 +385,7 @@ if (inside) {
                     vec2 v1;
                     if (cam_flow(lp - phase * v, v1))
                         v = v1;
+                    v *= cam_weight;
                     haveV = true;
                 }
             }
@@ -459,7 +461,7 @@ if (inside) {
 #ifdef HAS_HOMOGRAPHY
             vec2 vh;
             if (cam_flow(lp, vh)) {
-                v_bg = vh;
+                v_bg = haveBg ? mix(v_bg, vh, cam_weight) : (cam_weight * vh);
                 haveBg = true;
             }
 #endif
@@ -933,7 +935,9 @@ if (q.x < size.x && q.y < size.y)
 		const float camH0[3] = { motion.homography[0], motion.homography[1], motion.homography[2] };
 		const float camH1[3] = { motion.homography[3], motion.homography[4], motion.homography[5] };
 		const float camH2[3] = { motion.homography[6], motion.homography[7], motion.homography[8] };
-		pl_shader_var vars[12];
+		const float camWeight = (std::isfinite(motion.cameraWeight) && motion.cameraWeight > 0.0f)
+			? (std::min)(1.0f, motion.cameraWeight) : 0.0f;
+		pl_shader_var vars[14];
 		int numVars = 0;
 		vars[numVars++] = { pl_var_float("phase"), &t, true };
 		vars[numVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
@@ -951,6 +955,7 @@ if (q.x < size.x && q.y < size.y)
 			vars[numVars++] = { pl_var_vec3("cam_h0"), camH0, true };
 			vars[numVars++] = { pl_var_vec3("cam_h1"), camH1, true };
 			vars[numVars++] = { pl_var_vec3("cam_h2"), camH2, true };
+			vars[numVars++] = { pl_var_float("cam_weight"), &camWeight, true };
 		}
 		if (hasLabels)
 		{
@@ -1019,11 +1024,14 @@ if (q.x < size.x && q.y < size.y)
 			return false;
 		}
 		Motion use = motion;
-		bool homographyFinite = use.hasHomography;
+		const float clampedCamWeight = (std::isfinite(use.cameraWeight) && use.cameraWeight > 0.0f)
+			? (std::min)(1.0f, use.cameraWeight) : 0.0f;
+		bool homographyFinite = use.hasHomography && clampedCamWeight > 0.0f;
 		for (int i = 0; i < 9 && homographyFinite; ++i)
 			if (!std::isfinite(use.homography[i]))
 				homographyFinite = false;
 		use.hasHomography = homographyFinite;
+		use.cameraWeight = clampedCamWeight;
 		if (!use.field || !use.frameTrust)
 		{
 			// No valid vectors: every position untrusted (the fallback), not a cut.
@@ -1034,6 +1042,7 @@ if (q.x < size.x && q.y < size.y)
 			fallbackMotion.frameTrust = noTrust;
 			fallbackMotion.minTrustedShare = motion.minTrustedShare;
 			fallbackMotion.hasHomography = use.hasHomography;
+			fallbackMotion.cameraWeight = use.cameraWeight;
 			for (int i = 0; i < 9; ++i)
 				fallbackMotion.homography[i] = use.homography[i];
 			fallbackMotion.cameraLabels = use.cameraLabels;

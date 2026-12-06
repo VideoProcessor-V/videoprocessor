@@ -13,6 +13,7 @@
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraPhaseInterp.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/DitherSlot.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
@@ -21,6 +22,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/sampling.h>
 
@@ -260,6 +263,185 @@ namespace Vpv
 			return camExt->CameraSettingsOf(host).Effective().Use().dejudder;
 		}
 
+		namespace
+		{
+			struct HostCameraBlendEntry
+			{
+				CameraModel::BlendState blend;
+				uint64_t lastPairTo = 0;
+				double lastWeight = 0.0;
+			};
+
+			std::mutex& HostCameraBlendMutex()
+			{
+				static std::mutex m;
+				return m;
+			}
+
+			std::map<const void*, HostCameraBlendEntry>& HostCameraBlendMap()
+			{
+				static std::map<const void*, HostCameraBlendEntry> map;
+				return map;
+			}
+
+			void ResetHostCameraBlend(const void* host)
+			{
+				if (!host)
+					return;
+				std::lock_guard<std::mutex> lock(HostCameraBlendMutex());
+				HostCameraBlendMap().erase(host);
+			}
+
+			double StepHostCameraBlend(const void* host, uint64_t pairTo, const CameraModel::CameraMotion* rec)
+			{
+				if (!host)
+					return 0.0;
+				std::lock_guard<std::mutex> lock(HostCameraBlendMutex());
+				HostCameraBlendEntry& entry = HostCameraBlendMap()[host];
+				if (entry.lastPairTo == pairTo && pairTo != 0)
+					return entry.lastWeight;
+				if (pairTo < entry.lastPairTo)
+					entry.blend.Reset();
+				entry.lastPairTo = pairTo;
+				entry.lastWeight = entry.blend.Update(CameraPhase::StrictPolicy(true), rec);
+				return entry.lastWeight;
+			}
+
+			void DropHostCameraBlend(const void* host, uint64_t pairTo)
+			{
+				if (!host)
+					return;
+				std::lock_guard<std::mutex> lock(HostCameraBlendMutex());
+				HostCameraBlendEntry& entry = HostCameraBlendMap()[host];
+				entry.blend.Reset();
+				entry.lastPairTo = pairTo;
+				entry.lastWeight = 0.0;
+			}
+
+			bool Solve8x8(double a[8][8], double b[8], double x[8])
+			{
+				for (int c = 0; c < 8; ++c)
+				{
+					int piv = c;
+					double best = std::fabs(a[c][c]);
+					for (int r = c + 1; r < 8; ++r)
+					{
+						const double v = std::fabs(a[r][c]);
+						if (v > best) { best = v; piv = r; }
+					}
+					if (!(best > 1e-12) || !std::isfinite(best))
+						return false;
+					if (piv != c)
+					{
+						for (int k = c; k < 8; ++k) std::swap(a[c][k], a[piv][k]);
+						std::swap(b[c], b[piv]);
+					}
+					const double inv = 1.0 / a[c][c];
+					for (int r = c + 1; r < 8; ++r)
+					{
+						const double f = a[r][c] * inv;
+						for (int k = c; k < 8; ++k) a[r][k] -= f * a[c][k];
+						b[r] -= f * b[c];
+					}
+				}
+				for (int r = 7; r >= 0; --r)
+				{
+					double v = b[r];
+					for (int k = r + 1; k < 8; ++k) v -= a[r][k] * x[k];
+					x[r] = v / a[r][r];
+					if (!std::isfinite(x[r]))
+						return false;
+				}
+				return true;
+			}
+
+			bool CentredToPixelHomography(const double h[9], double cx, double cy, float out[9])
+			{
+				const double a0 = h[0], a1 = h[1], a2 = h[2] - h[0] * cx - h[1] * cy;
+				const double b0 = h[3], b1 = h[4], b2 = h[5] - h[3] * cx - h[4] * cy;
+				const double c0 = h[6], c1 = h[7], c2 = h[8] - h[6] * cx - h[7] * cy;
+				const double pix[9] = {
+					a0 + cx * c0, a1 + cx * c1, a2 + cx * c2,
+					b0 + cy * c0, b1 + cy * c1, b2 + cy * c2,
+					c0,           c1,           c2
+				};
+				for (int i = 0; i < 9; ++i)
+				{
+					out[i] = static_cast<float>(pix[i]);
+					if (!std::isfinite(out[i]))
+						return false;
+				}
+				return true;
+			}
+		}
+
+		bool EvaluateCameraHomographyAtPhase(const CameraModel::Params& params, const CameraModel::Rect& picture, float phase, float homographyOut[9])
+		{
+			if (!homographyOut || picture.Empty() || params.type == CameraModel::ModelType::None)
+				return false;
+			const double tEval = (std::isfinite(phase) && std::fabs(phase) > 1e-6f) ? static_cast<double>(phase) : 1.0;
+			const CameraPhase::PhaseField pf = CameraPhase::AtPhase(params, picture, tEval);
+			if (!pf.Ok())
+				return false;
+			const double cx = picture.CentreX(), cy = picture.CentreY();
+			const double invT = 1.0 / tEval;
+			if (params.type != CameraModel::ModelType::Homography)
+			{
+				// Translation / Similarity / Affine: AtPhase displacement is strictly affine in picture-centred (x, y),
+				// so dividing by tEval reproduces CameraPhase::AtPhase(params, picture, phase) exactly when the shader
+				// multiplies displacement by phase (preserving log-scale and shortest-arc rotation with zero shrinkage).
+				double dx0 = 0.0, dy0 = 0.0, dx1 = 0.0, dy1 = 0.0, dx2 = 0.0, dy2 = 0.0;
+				pf.Displacement(0.0, 0.0, dx0, dy0);
+				pf.Displacement(1.0, 0.0, dx1, dy1);
+				pf.Displacement(0.0, 1.0, dx2, dy2);
+				const double h[9] = {
+					1.0 + (dx1 - dx0) * invT, (dx2 - dx0) * invT,       dx0 * invT,
+					(dy1 - dy0) * invT,       1.0 + (dy2 - dy0) * invT, dy0 * invT,
+					0.0,                      0.0,                      1.0
+				};
+				return CentredToPixelHomography(h, cx, cy, homographyOut);
+			}
+			// Projective homography: at t == 1 (or t == 0 fallback) use validated params directly; at intermediate phases
+			// fit the exact 4-corner projective homography matching x + AtPhase(x) / tEval, falling back to Similarity
+			// if any corner approaches the horizon.
+			if (std::fabs(tEval - 1.0) <= 1e-6)
+				return CentredToPixelHomography(params.h, cx, cy, homographyOut);
+			const double hw = 0.5 * picture.Width(), hh = 0.5 * picture.Height();
+			const double sx[4] = { -hw, hw, hw, -hw };
+			const double sy[4] = { -hh, -hh, hh, hh };
+			double A[8][8] = {}, B[8] = {}, sol[8] = {};
+			for (int k = 0; k < 4; ++k)
+			{
+				double dx = 0.0, dy = 0.0;
+				pf.Displacement(sx[k], sy[k], dx, dy);
+				const double ux = sx[k] + dx * invT;
+				const double uy = sy[k] + dy * invT;
+				const int r0 = 2 * k, r1 = 2 * k + 1;
+				A[r0][0] = sx[k]; A[r0][1] = sy[k]; A[r0][2] = 1.0; A[r0][6] = -ux * sx[k]; A[r0][7] = -ux * sy[k]; B[r0] = ux;
+				A[r1][3] = sx[k]; A[r1][4] = sy[k]; A[r1][5] = 1.0; A[r1][6] = -uy * sx[k]; A[r1][7] = -uy * sy[k]; B[r1] = uy;
+			}
+			if (Solve8x8(A, B, sol))
+			{
+				const double h[9] = { sol[0], sol[1], sol[2], sol[3], sol[4], sol[5], sol[6], sol[7], 1.0 };
+				bool probesSafe = true;
+				const double px[5] = { -hw, hw, hw, -hw, 0.0 }, py[5] = { -hh, -hh, hh, hh, 0.0 };
+				for (int i = 0; i < 5 && probesSafe; ++i)
+					if (!(h[6] * px[i] + h[7] * py[i] + h[8] > 1e-6))
+						probesSafe = false;
+				if (probesSafe && CentredToPixelHomography(h, cx, cy, homographyOut))
+					return true;
+			}
+			// Safe similarity fallback from pf.Similarity() (always horizon-free and finite).
+			const CameraPhase::Sim& sim = pf.Similarity();
+			const double e = std::exp(sim.logScale), ca = e * std::cos(sim.angle), sa = e * std::sin(sim.angle);
+			const double hSim[9] = {
+				1.0 + (ca - 1.0) * invT, -sa * invT,              sim.tx * invT,
+				sa * invT,               1.0 + (ca - 1.0) * invT, sim.ty * invT,
+				0.0,                     0.0,                     1.0
+			};
+			return CentredToPixelHomography(hSim, cx, cy, homographyOut);
+		}
+
 		void SyncDejudderCameraSettings(VpMotion::DejudderCameraState& bindings, const void* host, bool originalPathway)
 		{
 			const bool enable = !originalPathway && CameraUseDejudderEnabled(host);
@@ -267,56 +449,78 @@ namespace Vpv
 			{
 				bindings.config.enabled = enable;
 				if (!enable)
+				{
 					bindings.Reset();
+					ResetHostCameraBlend(host);
+				}
+			}
+			else if (!enable)
+			{
+				ResetHostCameraBlend(host);
 			}
 		}
 
 		void AcquireCameraHomographyAndLabels(const void* host, VpSkeleton::SkeletonMemo* memo, uint64_t pairFrom, uint64_t pairTo,
 			int estW, int estH, float homographyOut[9], bool& hasHomography,
-			VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut)
+			VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut,
+			float phase, float* cameraWeightOut, CameraModel::Params* activeParamsOut, CameraModel::Rect* pictureOut)
 		{
 			hasHomography = false;
 			labelsOut = nullptr;
 			labelsPinOut = VpSkeleton::AcquireResult();
+			if (cameraWeightOut)
+				*cameraWeightOut = 0.0f;
+			if (activeParamsOut)
+				*activeParamsOut = CameraModel::Params();
+			if (pictureOut)
+				*pictureOut = CameraModel::Rect();
 			if (!CameraUseDejudderEnabled(host) || !memo || pairTo == 0 || estW <= 0 || estH <= 0)
+			{
+				if (host && !CameraUseDejudderEnabled(host))
+					ResetHostCameraBlend(host);
 				return;
+			}
 			VpSkeleton::AcquireResult cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
 			if (!cam.Ok() || !cam.cpu || cam.cpuBytes == 0)
 				cam = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
-			if (cam.Ok() && cam.cpu && cam.cpuBytes > 0)
+			CameraModel::CameraMotion rec;
+			bool decoded = false;
+			if (cam.Ok() && cam.cpu && cam.cpuBytes > 0 &&
+				CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec, /*withBlocks=*/false) &&
+				((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
+					(rec.pairFrom == pairFrom && rec.pairTo == pairTo)))
 			{
-				const double minConfidence = CameraModel::PolicyFor(CameraModel::Consumer::DejudderWarp).floor;
-				CameraModel::CameraMotion rec;
-				if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec, /*withBlocks=*/false) &&
-					rec.valid && CameraModel::ReasonUsable(rec.reason) &&
-					std::isfinite(rec.confidence) && rec.confidence >= minConfidence &&
-					((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
-						(rec.pairFrom == pairFrom && rec.pairTo == pairTo)))
+				decoded = true;
+			}
+			// D3 #7: route through CameraPhase::StrictPolicy + per-host BlendState (threshold 0.85, floor 0.70,
+			// blendWidth 0.05, rateLimit 0.20) so low-confidence / missing / unusable records never jump to weight 1.0.
+			const double w = StepHostCameraBlend(host, pairTo, decoded ? &rec : nullptr);
+			if (decoded && rec.valid && CameraModel::ReasonUsable(rec.reason) && w > 0.0)
+			{
+				const CameraModel::Params& p = (rec.smoothed && rec.smoothedParams.type != CameraModel::ModelType::None)
+					? rec.smoothedParams : rec.params;
+				CameraModel::Rect pic = rec.picture;
+				if (pic.Empty())
 				{
-					const CameraModel::Params& p = (rec.smoothed && rec.smoothedParams.type != CameraModel::ModelType::None)
-						? rec.smoothedParams : rec.params;
-					if (p.type != CameraModel::ModelType::None)
-					{
-						const double cx = !rec.picture.Empty() ? rec.picture.CentreX() : 0.5 * static_cast<double>(estW);
-						const double cy = !rec.picture.Empty() ? rec.picture.CentreY() : 0.5 * static_cast<double>(estH);
-						const double* h = p.h;
-						const double a0 = h[0], a1 = h[1], a2 = h[2] - h[0] * cx - h[1] * cy;
-						const double b0 = h[3], b1 = h[4], b2 = h[5] - h[3] * cx - h[4] * cy;
-						const double c0 = h[6], c1 = h[7], c2 = h[8] - h[6] * cx - h[7] * cy;
-						const double pix[9] = {
-							a0 + cx * c0, a1 + cx * c1, a2 + cx * c2,
-							b0 + cy * c0, b1 + cy * c1, b2 + cy * c2,
-							c0,           c1,           c2
-						};
-						bool finite = true;
-						for (int i = 0; i < 9; ++i)
-						{
-							homographyOut[i] = static_cast<float>(pix[i]);
-							if (!std::isfinite(homographyOut[i]))
-								finite = false;
-						}
-						hasHomography = finite;
-					}
+					pic.left = 0.0;
+					pic.top = 0.0;
+					pic.right = static_cast<double>(estW);
+					pic.bottom = static_cast<double>(estH);
+				}
+				if (p.type != CameraModel::ModelType::None && EvaluateCameraHomographyAtPhase(p, pic, phase, homographyOut))
+				{
+					hasHomography = true;
+					if (cameraWeightOut)
+						*cameraWeightOut = static_cast<float>(w);
+					if (activeParamsOut)
+						*activeParamsOut = p;
+					if (pictureOut)
+						*pictureOut = pic;
+				}
+				else
+				{
+					// Degenerate / horizon-crossing model: refuse visibly and reset BlendState immediately.
+					DropHostCameraBlend(host, pairTo);
 				}
 			}
 			VpSkeleton::AcquireResult lbl = memo->Acquire(VpSkeleton::kP8CameraLabels, pairTo, VpSkeleton::AcquireForm::Gpu);
@@ -385,7 +589,8 @@ namespace Vpv
 			const int estW = a.luma ? a.luma->params.w : (localMotion.field ? localMotion.field->params.w * 16 : 0);
 			const int estH = a.luma ? a.luma->params.h : (localMotion.field ? localMotion.field->params.h * 16 : 0);
 			AcquireCameraHomographyAndLabels(host, memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB,
-				estW, estH, localMotion.homography, localMotion.hasHomography, labelsPin, localMotion.cameraLabels);
+				estW, estH, localMotion.homography, localMotion.hasHomography, labelsPin, localMotion.cameraLabels,
+				t, &localMotion.cameraWeight);
 			const bool ran = RunFrameInterpolationWithMemo(*frameInterpolator, a, b, localMotion, t,
 				activeSettings.interpolationFallback, out, memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB,
 				syncFallback);
@@ -414,7 +619,8 @@ namespace Vpv
 			VpSkeleton::AcquireResult labelsPin;
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(seqA);
 			AcquireCameraHomographyAndLabels(host, memo.get(), seqA, seqB,
-				estW, estH, localMotion.homography, localMotion.hasHomography, labelsPin, localMotion.cameraLabels);
+				estW, estH, localMotion.homography, localMotion.hasHomography, labelsPin, localMotion.cameraLabels,
+				t, &localMotion.cameraWeight);
 			return frameInterpolator->Run(a, b, localMotion, t, activeSettings.interpolationFallback, out, estW, estH);
 		}
 

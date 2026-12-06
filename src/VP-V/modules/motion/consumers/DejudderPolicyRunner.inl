@@ -299,6 +299,16 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		{
 			Vpv::Dejudder::ReleaseIdleConsumers(this, d3d11 ? d3d11->gpu : nullptr, dejudderExtras, frameInterpolator,
 				dejudderNextTextures, dejudderRgbScratch, dejudderAheadTextures, dejudderAhead);
+			vectorEstimate.declaredMatcherActive = false;   // D3 #11: ReleaseIdleConsumers marked kUserMotionMatcher inactive
+			// D6 #8: when idle and the VRAM governor sheds kUserMotionMatcher to 0, release the idle matcher too.
+			if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserMotionMatcher))
+			{
+				dejudder.reset();
+				VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserMotionMatcher);
+				vectorEstimate.declaredMatcherW = 0;
+				vectorEstimate.declaredMatcherH = 0;
+				vectorEngine.NoteVramRelease(true);
+			}
 			SyncFallback(FallbackCatalog::Released("product.interpolator"));
 			dejudderNextUploadedSequence = 0;
 			dejudderNextUpload.Clear();

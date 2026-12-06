@@ -81,7 +81,7 @@ bool rw_held(vec2 s) { return rw_in(s, hold0) || rw_in(s, hold1) || rw_in(s, hol
 bool rw_cam_flow(vec2 sp, out vec2 v_cam)
 {
     vec3 hp = vec3(dot(cam_h0, vec3(sp, 1.0)), dot(cam_h1, vec3(sp, 1.0)), dot(cam_h2, vec3(sp, 1.0)));
-    if (abs(hp.z) <= 1e-6) {
+    if (!(hp.z > 1e-6)) {
         v_cam = vec2(0.0);
         return false;
     }
@@ -113,7 +113,8 @@ vec2 rw_object_scale(vec2 sp, vec2 va)
 {
     vec2 vc;
     if (rw_cam_flow(sp, vc))
-        return vc + object_strength * (va - vc);
+        return cam_weight >= 1.0 ? (vc + object_strength * (va - vc))
+                                 : mix(object_scale(va), vc + object_strength * (va - vc), cam_weight);
     return object_scale(va);
 }
 #endif
@@ -148,7 +149,17 @@ if (q.x < size.x && q.y < size.y) {
             vec2 vc1;
             if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
             if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
-            va = vc;
+            if (cam_weight >= 1.0) {
+                va = vc;
+            } else {
+                vec2 vm = field_vector_all(sp);
+                vm = field_vector_all(sp - sc * vm);
+                vm = field_vector_all(sp - sc * vm);
+#ifdef OBJECT
+                vm = rw_object_scale(sp, vm);
+#endif
+                va = mix(vm, vc, cam_weight);
+            }
         } else {
             va = field_vector_all(sp);
             va = field_vector_all(sp - sc * va);
@@ -180,7 +191,15 @@ if (q.x < size.x && q.y < size.y) {
                 // must be carried back here by its own motion.
                 vec2 vl;
 #ifdef CAMERA_HOMOGRAPHY
-                if (!(rw_is_camera(sp - d) && rw_cam_flow(sp - d, vl))) {
+                if (rw_is_camera(sp - d) && rw_cam_flow(sp - d, vl)) {
+                    if (cam_weight < 1.0) {
+                        vec2 vlm = field_vector_all(sp - d);
+#ifdef OBJECT
+                        vlm = rw_object_scale(sp - d, vlm);
+#endif
+                        vl = mix(vlm, vl, cam_weight);
+                    }
+                } else {
                     vl = field_vector_all(sp - d);
 #ifdef OBJECT
                     vl = rw_object_scale(sp - d, vl);
@@ -229,7 +248,24 @@ if (q.x < size.x && q.y < size.y) {
                 vec2 vc1;
                 if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
                 if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
-                d = sc * vc;
+                vec2 dc = sc * vc;
+                if (cam_weight >= 1.0) {
+                    d = dc;
+                } else {
+                    vec2 dm = vec2(0.0);
+#ifdef OBJECT
+                    bool has_m = field_vector_raw(sp, v);
+#else
+                    bool has_m = field_vector(sp, v);
+#endif
+                    if (has_m) {
+#ifdef OBJECT
+                        v = rw_object_scale(sp, v);
+#endif
+                        dm = shift * strength_scale() * block_strength(sp) * v;
+                    }
+                    d = mix(dm, dc, cam_weight);
+                }
                 has_vec = true;
             } else {
 #ifdef OBJECT
@@ -321,7 +357,24 @@ if (b.x < size.x && b.y < size.y) {
                     vec2 vc1;
                     if (rw_cam_flow(sp - vc, vc1)) vc = vc1;
                     if (rw_cam_flow(sp - vc, vc1)) vc = vc1;
-                    d = (1.0 - shift * strength_scale()) * vc;
+                    vec2 dc = (1.0 - shift * strength_scale()) * vc;
+                    if (cam_weight >= 1.0) {
+                        d = dc;
+                    } else {
+                        vec2 dm = vec2(0.0);
+#ifdef OBJECT
+                        bool has_m = field_vector_raw(sp, v);
+#else
+                        bool has_m = field_vector(sp, v);
+#endif
+                        if (has_m) {
+#ifdef OBJECT
+                            v = rw_object_scale(sp, v);
+#endif
+                            dm = (1.0 - shift * strength_scale() * block_strength(sp)) * v;
+                        }
+                        d = mix(dm, dc, cam_weight);
+                    }
                     has_field = true;
                 } else {
 #ifdef OBJECT
@@ -360,7 +413,24 @@ if (b.x < size.x && b.y < size.y) {
                     vec2 vc1;
                     if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
                     if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
-                    d = sc * vc;
+                    vec2 dc = sc * vc;
+                    if (cam_weight >= 1.0) {
+                        d = dc;
+                    } else {
+                        vec2 dm = vec2(0.0);
+#ifdef OBJECT
+                        bool has_m = field_vector_raw(sp, v);
+#else
+                        bool has_m = field_vector(sp, v);
+#endif
+                        if (has_m) {
+#ifdef OBJECT
+                            v = rw_object_scale(sp, v);
+#endif
+                            dm = shift * strength_scale() * block_strength(sp) * v;
+                        }
+                        d = mix(dm, dc, cam_weight);
+                    }
                     has_field = true;
                 } else {
 #ifdef OBJECT
@@ -636,7 +706,7 @@ if (b.x < size.x && b.y < size.y) {
 	bool Warp::Run(pl_tex cached, pl_tex field, pl_tex frameTrust, float minTrustedShare,
 		float shift, const Geometry& g, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera,
 		pl_tex pixelMask, pl_tex vectorOk, pl_tex* displacementOut, float stepFraction,
-		const float* homography, pl_tex cameraLabels)
+		const float* homography, pl_tex cameraLabels, float cameraWeight)
 	{
 		out = nullptr;
 		if (!dispatch || !cached || !field || !frameTrust)
@@ -699,7 +769,7 @@ if (b.x < size.x && b.y < size.y) {
 			{ pl_var_float("taper_tol"), &taperTol, true },
 			{ pl_var_float("taper_sad"), &taperSad, true } };
 		// The variables in use, in order (feather, then taper).
-		pl_shader_var used[28];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + land 1 + step 1 + homography 4
+		pl_shader_var used[30];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + land 1 + step 1 + homography 5
 		int n = 0;
 		for (int i = 0; i < 11; ++i) used[n++] = variables[i];
 		if (ms.holdFeatherPx > 0.0f) used[n++] = variables[11];
@@ -754,8 +824,9 @@ if (b.x < size.x && b.y < size.y) {
 			descriptors[numDesc++] = d;
 			used[n++] = { pl_var_float("step_fraction"), &stepFraction, true };
 		}
-		// W4-6.8 (T2#5): optional 3x3 P7/P9 camera homography + P8 camera labels.
-		const bool useHomography = HasFiniteHomography(homography);
+		// W4-6.8 (T2#5) + D3 #7: optional 3x3 P7/P9 camera homography + P8 camera labels + StrictPolicy blend weight.
+		const float camWeight = (std::isfinite(cameraWeight) && cameraWeight > 0.0f) ? (std::min)(1.0f, cameraWeight) : 0.0f;
+		const bool useHomography = HasFiniteHomography(homography) && camWeight > 0.0f;
 		const bool hasLabels = useHomography && cameraLabels != nullptr && cameraLabels->params.format != nullptr &&
 			cameraLabels->params.w > 0 && cameraLabels->params.h > 0;
 		const bool labelsRgba = hasLabels && cameraLabels->params.format->num_components >= 4;
@@ -771,6 +842,7 @@ if (b.x < size.x && b.y < size.y) {
 			used[n++] = { pl_var_vec3("cam_h0"), camH0, true };
 			used[n++] = { pl_var_vec3("cam_h1"), camH1, true };
 			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
+			used[n++] = { pl_var_float("cam_weight"), &camWeight, true };
 			if (hasLabels)
 			{
 				LabelGridPitch(g, field, cameraLabels, labelPitch);
@@ -840,7 +912,7 @@ if (b.x < size.x && b.y < size.y) {
 
 	bool VectorField::Run(pl_tex field, pl_tex frameTrust, float minTrustedShare, float shiftStep, const Geometry& g,
 		int w, int h, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera, bool toNext,
-		const float* homography, pl_tex cameraLabels)
+		const float* homography, pl_tex cameraLabels, float cameraWeight)
 	{
 		out = nullptr;
 		if (!dispatch || !field || !frameTrust || w <= 0 || h <= 0)
@@ -893,7 +965,7 @@ if (b.x < size.x && b.y < size.y) {
 			holds[i][2] = std::max(r.x0, r.x1);
 			holds[i][3] = std::max(r.y0, r.y1);
 		}
-		pl_shader_var used[26];
+		pl_shader_var used[28];
 		int n = 0;
 		used[n++] = { pl_var_vec2("dst_origin"), dstOrigin, true };
 		used[n++] = { pl_var_vec2("src_origin"), srcOrigin, true };
@@ -932,8 +1004,9 @@ if (b.x < size.x && b.y < size.y) {
 		descriptors[numDesc++] = Storage(vectors);
 		if (subField) descriptors[numDesc++] = Sampled("sub_field", subField);
 		if (object && camera) descriptors[numDesc++] = Sampled("camera", camera);
-		// W4-6.8 (T2#5): optional 3x3 P7/P9 camera homography + P8 camera labels.
-		const bool useHomography = HasFiniteHomography(homography);
+		// W4-6.8 (T2#5) + D3 #7: optional 3x3 P7/P9 camera homography + P8 camera labels + StrictPolicy blend weight.
+		const float camWeight = (std::isfinite(cameraWeight) && cameraWeight > 0.0f) ? (std::min)(1.0f, cameraWeight) : 0.0f;
+		const bool useHomography = HasFiniteHomography(homography) && camWeight > 0.0f;
 		const bool hasLabels = useHomography && cameraLabels != nullptr && cameraLabels->params.format != nullptr &&
 			cameraLabels->params.w > 0 && cameraLabels->params.h > 0;
 		const bool labelsRgba = hasLabels && cameraLabels->params.format->num_components >= 4;
@@ -949,6 +1022,7 @@ if (b.x < size.x && b.y < size.y) {
 			used[n++] = { pl_var_vec3("cam_h0"), camH0, true };
 			used[n++] = { pl_var_vec3("cam_h1"), camH1, true };
 			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
+			used[n++] = { pl_var_float("cam_weight"), &camWeight, true };
 			if (hasLabels)
 			{
 				LabelGridPitch(g, field, cameraLabels, labelPitch);

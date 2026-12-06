@@ -218,15 +218,20 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		DebugLog::Log("De-judder occlusion fill: source warp path only; ignored with dejudder_warp_stage: rendered");
 		dejudderFillIgnoredLogged = true;
 	}
+	const int estW = a.luma ? a.luma->params.w : 0;
+	const int estH = a.luma ? a.luma->params.h : 0;
 	if (!dejudder)
 	{
 		dejudder = std::make_unique<Dejudder::MotionWarp>(log, d3d11->gpu, wanted(Dejudder::Settings()));
 		++vectorEngine.WorkCounters().matcherCreates;
 		vectorEngine.NoteVramRelease(false);
 		VpSkeleton::VramUsers::Instance().DeclareStepped(this, VpSkeleton::kUserMotionMatcher,
-			MotionEngineIdle::IdleBytes(a.luma ? a.luma->params.w : 0, a.luma ? a.luma->params.h : 0), VpSkeleton::Tier::T1,
+			MotionEngineIdle::IdleBytes(estW, estH), VpSkeleton::Tier::T1,
 			"released (recreated when needed)");
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
+		vectorEstimate.declaredMatcherW = estW;
+		vectorEstimate.declaredMatcherH = estH;
+		vectorEstimate.declaredMatcherActive = true;
 		if (++vectorEstimate.dejudderCreates <= 20 || vectorEstimate.dejudderCreates % 100 == 0)
 			DebugLog::Log("Motion engine: created (%llu times this renderer; hiccup repair %s)",
 				vectorEstimate.dejudderCreates,
@@ -234,6 +239,18 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	}
 	else
 	{
+		// D3 #11: update kUserMotionMatcher VRAM declaration whenever source dimensions change
+		// or the matcher re-activates after idle demotion (ReleaseIdleConsumers cleared MarkActive).
+		if (estW != vectorEstimate.declaredMatcherW || estH != vectorEstimate.declaredMatcherH || !vectorEstimate.declaredMatcherActive)
+		{
+			VpSkeleton::VramUsers::Instance().DeclareStepped(this, VpSkeleton::kUserMotionMatcher,
+				MotionEngineIdle::IdleBytes(estW, estH), VpSkeleton::Tier::T1,
+				"released (recreated when needed)");
+			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
+			vectorEstimate.declaredMatcherW = estW;
+			vectorEstimate.declaredMatcherH = estH;
+			vectorEstimate.declaredMatcherActive = true;
+		}
 		const Dejudder::Settings current = dejudder->GetSettings();
 		const Dejudder::Settings next = wanted(current);
 		const bool meaningChanged = current.matchTolerance != next.matchTolerance || current.minTrustedShare != next.minTrustedShare ||

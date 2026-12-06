@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include "AnalysisLane.h"
+#include "VramUsers.h"
 
 #include <DebugLog.h>
 
@@ -328,6 +329,11 @@ AnalysisLane::AnalysisLane(std::shared_ptr<VpIndicator::Indicator> indicator, st
     : ind_(indicator.get()), indEra_(indicator ? indicator->Era() : 0u), indHandle_(std::move(indicator)),
       nowUs_(std::move(nowUs))
 {
+}
+
+AnalysisLane::~AnalysisLane()
+{
+    VramUsers::Instance().ClearGovernorPlan(this);
 }
 
 void AnalysisLane::BindIndicator(const std::shared_ptr<VpIndicator::Indicator>& indicator)
@@ -756,6 +762,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
         renderState_.reset();
+        VramUsers::Instance().ClearGovernorPlan(this);
         return reasons;
     }
     // A look-ahead input (lead > 0) is sealed by the K1 rule (SlotTable::Check, stamp source set in BuildState).
@@ -792,6 +799,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
                 up->plan = probed.governor;
                 std::atomic_store(&usersPlan_, std::shared_ptr<const UsersPlan>(up));
                 usersReplans_.fetch_add(1, std::memory_order_relaxed);
+                VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan());
             }
         }
     }
@@ -813,6 +821,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
         stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_store(&state_, std::shared_ptr<LaneState>());
         renderState_.reset();
+        VramUsers::Instance().ClearGovernorPlan(this);
         return reasons;
     }
     // Regulator products from the new graph.
@@ -842,6 +851,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
     }
     NotifyNewest(*st);
     std::atomic_store(&state_, st);
+    VramUsers::Instance().SetGovernorPlan(this, CurrentGovernorPlan());
     st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
     if (cur) {   // frames stored in the old ring while the swap happened
         if (mayCarryCpu) {
@@ -1621,6 +1631,7 @@ void AnalysisLane::Clear()
     stateGeneration_.fetch_add(1, std::memory_order_acq_rel);
     std::atomic_store(&state_, std::shared_ptr<LaneState>());
     renderState_.reset();
+    VramUsers::Instance().ClearGovernorPlan(this);
     haveRenderSeq_ = false;   // the next render frame sets the ahead edge again (ReadOf, RunAheadNow)
     renderSeq_ = 0;
     owner_ = GraphOwner();

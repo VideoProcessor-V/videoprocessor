@@ -466,6 +466,20 @@ namespace MotionAhead
 			CloseCameraSession(true);
 			return false;
 		}
+		// D6 #8: honour live VRAM governor shed grants for kUserNvofCamera by releasing the camera NVOF
+		// session and textures while keeping a 0-held demand entry so the governor can restore it later.
+		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserNvofCamera))
+		{
+			if (cameraEngine || camFlowTex[0])
+				CloseCameraSession(true);
+			const uint64_t ringBytes = NvOpticalFlow::RingBytes(halfW, halfH, false, false);
+			const uint64_t inputBytes = 2ull * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH);
+			const uint64_t shedBytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
+			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
+			VpSkeleton::VramUsers::Instance().DeclareSheddableHeld(this, VpSkeleton::kUserNvofCamera, shedBytes, VpSkeleton::Tier::T1, 0);
+			SetCameraSessionState(CameraSessionState::Off, "shed by VRAM governor");
+			return false;
+		}
 		const bool open = cameraEngine && cameraEngine->IsOpen();
 		if (open && CameraSession() != CameraSessionState::Failed && cameraTriedW == halfW && cameraTriedH == halfH)
 			return true;
@@ -1071,8 +1085,8 @@ namespace MotionAhead
 		}
 		stagingRing.UnbindEngineThread();
 		stagingRing.Clear();
+		CloseCameraSession(false);   // P-NVOF-SPLIT: close camera session BEFORE shared engine so shared-texture unregistration stays clean
 		engine.reset();
-		CloseCameraSession(false);   // P-NVOF-SPLIT: the camera session goes with the engine (its state stays: the next pair reopens it)
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofProducer);   // MV7: the ring textures go with the engine
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofProducer, false);
 		for (int i = 0; i < 2; ++i)
@@ -1404,9 +1418,9 @@ namespace MotionAhead
 		stagingRing.Clear();
 		const bool sameSizeReopen = (halfW == sizeW && halfH == sizeH &&
 			lumaTex[0] != nullptr && flowTex[0] != nullptr && costTex[0] != nullptr);
+		CloseCameraSession(false);   // P-NVOF-SPLIT: the staging sets are drained above; close camera session BEFORE shared engine
 		engine.reset();
 		hintSequence = UINT64_MAX;   // fresh NVOF handle has no prior execute; next pair must run unhinted
-		CloseCameraSession(false);   // P-NVOF-SPLIT: the staging sets are drained above; the camera session reopens on next pair
 		// Tear down any partial allocations and withdraw/deactivate VRAM accounting on any failure
 		// while preserving the exact error string and ENGINE-thread staging-ring affinity.
 		auto fail = [&](std::string msg) {
@@ -1553,15 +1567,28 @@ namespace MotionAhead
 		const PairStart start = FindPairStart(lumaRing, havePrevious, previousGeneration, previousSequence, job.generation, job.sequence);
 		if (start.Lost())
 			NoteRingMiss(PairStartLostText());
-		const int prevSlot = start.slot;
-		const int texIndex = lumaRing.Acquire(job.generation, job.sequence);
+		int prevSlot = start.slot;
+		int evicted = EngineLumaRing::kNoSlot;
+		const int texIndex = lumaRing.Acquire(job.generation, job.sequence, &evicted);
 		if (texIndex == EngineLumaRing::kNoSlot)
 		{
 			NoteRingMiss("the engine-luma ring could not hold the frame");
+			havePrevious = false;
+			previousLuma.reset();
 			return false;
 		}
+		// D3 #4: guard against self-pair aliasing (e.g. after an aborted Mode::Adopt shifted ring eviction order).
+		if (prevSlot != EngineLumaRing::kNoSlot && (evicted == prevSlot || texIndex == prevSlot))
+		{
+			NoteRingMiss("the engine-luma ring evicted the pair's first frame");
+			prevSlot = EngineLumaRing::kNoSlot;
+		}
 		if (!WaitForLumaSlotFree(texIndex))
+		{
+			havePrevious = false;
+			previousLuma.reset();
 			return false;
+		}
 		context->UpdateSubresource(lumaTex[texIndex], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(halfW), 0);
 		// R3 / S10J B-4: this frame's P1-derived 8-bit engine luma is kept (one shared plane per frame, declared on kP2VectorPair in
 		// core/Products.h AddTerm(p2, 1, 1)) only while the camera fit consumes the pair stream; the next pair reuses it as `lumaFrom`. No copy otherwise.
@@ -1762,6 +1789,13 @@ namespace MotionAhead
 		outSetIndex = Pipeline::StagingRing<kStagingSets>::kNoSlot;
 		stagingRing.AssertEngineThread();
 		VPV_COMPUTE_ONCE_AT("nvof.pair", timedSequence, 0);
+		// D3 #3: if switching the shared session out of external-hints mode, drain in-flight staging sets
+		// and unregister shared input textures from cameraEngine before nvOFDestroy runs inside ReinitHintsMode.
+		if (engine && engine->NeedsHintsModeSwitch(false))
+		{
+			if (!PrepareForHintsModeSwitch(false))
+				return false;
+		}
 		int setIdx = stagingRing.AcquireFree();
 		if (setIdx == Pipeline::StagingRing<kStagingSets>::kNoSlot)
 		{
@@ -2389,16 +2423,21 @@ namespace MotionAhead
 		if (mode == Mode::Chain)
 		{
 			const int fromIndex = lumaRing.Find(previousGeneration, previousSequence);
-			const int toIndex = lumaRing.Acquire(rq.generation, rq.to);
-			if (fromIndex == EngineLumaRing::kNoSlot || toIndex == EngineLumaRing::kNoSlot || fromIndex == toIndex)
+			int evicted = EngineLumaRing::kNoSlot;
+			const int toIndex = lumaRing.Acquire(rq.generation, rq.to, &evicted);
+			if (fromIndex == EngineLumaRing::kNoSlot || toIndex == EngineLumaRing::kNoSlot || fromIndex == toIndex || evicted == fromIndex)
 			{
 				NoteRingMiss("the engine-luma ring lost the chain's last frame");
+				havePrevious = false;
+				previousLuma.reset();
 				engineRan = false;        // nothing ran: leaves the failure count alone
 				answer(Status::Failed);   // the chain's last frame is not held: no pair (cannot happen while the chain is valid)
 				return true;
 			}
 			if (!WaitForLumaSlotFree(toIndex))
 			{
+				havePrevious = false;
+				previousLuma.reset();
 				answer(Status::Failed);
 				return false;
 			}
@@ -2411,16 +2450,21 @@ namespace MotionAhead
 		else if (mode == Mode::Adopt)
 		{
 			const int fromIndex = lumaRing.Acquire(rq.generation, rq.from);
-			const int toIndex = lumaRing.Acquire(rq.generation, rq.to);
-			if (fromIndex == EngineLumaRing::kNoSlot || toIndex == EngineLumaRing::kNoSlot || fromIndex == toIndex)
+			int evictedTo = EngineLumaRing::kNoSlot;
+			const int toIndex = lumaRing.Acquire(rq.generation, rq.to, &evictedTo);
+			if (fromIndex == EngineLumaRing::kNoSlot || toIndex == EngineLumaRing::kNoSlot || fromIndex == toIndex || evictedTo == fromIndex)
 			{
 				NoteRingMiss("the engine-luma ring could not hold the adopted pair");
+				havePrevious = false;
+				previousLuma.reset();
 				engineRan = false;
 				answer(Status::Failed);
 				return true;
 			}
 			if (!WaitForLumaSlotFree(fromIndex) || !WaitForLumaSlotFree(toIndex))
 			{
+				havePrevious = false;
+				previousLuma.reset();
 				answer(Status::Failed);
 				return false;
 			}
@@ -2466,6 +2510,21 @@ namespace MotionAhead
 		}
 		if (cameraRan && mode != Mode::OffChain && rq.Adjacent())
 			NoteCameraRan(rq.to, rq.generation);
+		// D3 #8: capture the pair's luma planes before advancing previousLuma so R3 photometric refinement
+		// receives lumaFrom / lumaTo on on-demand camera pairs (matching Process()).
+		using Luma8 = std::vector<uint8_t>; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+		const size_t expectedLumaBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+		std::shared_ptr<const Luma8> reqLumaFrom;
+		std::shared_ptr<const Luma8> reqLumaTo;
+		if (cameraOpen && ok && setIdx != Pipeline::StagingRing<kStagingSets>::kNoSlot)
+		{
+			if (lumaBuffer.size() == expectedLumaBytes)
+				reqLumaTo = std::make_shared<const Luma8>(lumaBuffer);
+			if (mode == Mode::Chain)
+				reqLumaFrom = previousLuma;
+			else if (requestLumaBuffer.size() == expectedLumaBytes)
+				reqLumaFrom = std::make_shared<const Luma8>(requestLumaBuffer);
+		}
 		// W23-NEON-H2: only advance the chain (and update previousLuma) when SubmitPairAsync succeeded;
 		// on failure clear previousLuma so the next walk pair never mixes frame N with N+2.
 		if (mode != Mode::OffChain)
@@ -2475,9 +2534,8 @@ namespace MotionAhead
 				havePrevious = true;
 				previousSequence = rq.to;
 				previousGeneration = rq.generation;
-				using Luma8 = std::vector<uint8_t>; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 				if (cameraOpen)
-					previousLuma = std::make_shared<const Luma8>(lumaBuffer);
+					previousLuma = reqLumaTo;
 				else
 					previousLuma.reset();
 			}
@@ -2517,8 +2575,17 @@ namespace MotionAhead
 		s.hasComputeStamp = hasReqStamp;
 		s.computeStamp = reqStamp;
 		s.computeEpoch = reqEpoch;
-		s.lumaFrom.reset();
-		s.lumaTo.reset();
+		if (s.cameraRan && reqLumaFrom && reqLumaTo && reqLumaFrom->size() == reqLumaTo->size() &&
+			reqLumaTo->size() == expectedLumaBytes)
+		{
+			s.lumaFrom = std::move(reqLumaFrom);
+			s.lumaTo = std::move(reqLumaTo);
+		}
+		else
+		{
+			s.lumaFrom.reset();
+			s.lumaTo.reset();
+		}
 		s.requestTaken = taken;
 		s.requestQueuedMs = result.queuedMs;
 		s.pendingRequest = std::move(pending);
@@ -2644,6 +2711,47 @@ namespace MotionAhead
 		return true;   // a decline is the long pair's visible answer, never an engine failure (the core pairs' failure count is untouched)
 	}
 
+	bool Producer::PrepareForHintsModeSwitch(bool wantHints, std::string* why)
+	{
+		if (!engine || !engine->NeedsHintsModeSwitch(wantHints))
+			return engine && engine->IsOpen();
+		// Drain all in-flight staging sets before nvOFDestroy runs inside ReinitHintsMode so no in-flight
+		// execute/copy references flowTex, costTex, lumaTex, or requestTex.
+		if (!DrainStagingSets(false))
+		{
+			if (why)
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				*why = error.empty() ? std::string("failed to drain in-flight pairs before switching hints mode") : error;
+			}
+			return false;
+		}
+		// Unregister shared input textures from cameraEngine before the shared engine destroys its NVOF handle,
+		// matching CloseCameraSession's NVIDIA D3D11 NVOF interop safety rule (cameraEngine re-registers on next Run).
+		if (cameraEngine && cameraEngine->IsOpen())
+		{
+			for (int i = 0; i < kLumaRingSlots; ++i)
+				cameraEngine->Unregister(lumaTex[i]);
+			for (int i = 0; i < 2; ++i)
+				cameraEngine->Unregister(requestTex[i]);
+		}
+		if (!engine->SwitchHintsMode(wantHints))
+		{
+			const std::string err = engine->LastError();
+			longPairHintsWanted = false;
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				error = err;
+				if (wantHints && longPairHintsWhy.empty())
+					longPairHintsWhy = err;
+			}
+			if (why)
+				*why = err;
+			return false;
+		}
+		return true;
+	}
+
 	// The pair on the ONE session: its inputs go through the request textures (the off-chain pair's), its outputs through the pair
 	// ring's flow / cost textures (the readback copy of an earlier pair is already queued on the same context, so reuse is ordered).
 	bool Producer::RunLongPairOnSession(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound)
@@ -2685,6 +2793,14 @@ namespace MotionAhead
 			why = "the hint is not on the session's 4x4 grid";
 			return false;
 		}
+		// D3 #3: drain all in-flight staging sets before running a long pair on shared flowTex/costTex
+		// or switching NVOF external-hints mode.
+		if (!DrainStagingSets(false))
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			why = error.empty() ? std::string("failed to drain in-flight pairs before long pair") : error;
+			return false;
+		}
 		if (job.hint && !engine->ExternalHints())
 		{
 			// The first long pair with a hint reopens the session with external hints (once; the chain breaks, counted).
@@ -2698,6 +2814,7 @@ namespace MotionAhead
 				const int w = sizeW, h = sizeH;
 				if (!EnsureSize(w, h))
 				{
+					longPairHintsWanted = false;
 					std::lock_guard<std::mutex> lock(mutex);
 					why = "the session could not reopen with external hints: " + error;
 					return false;
@@ -2724,6 +2841,8 @@ namespace MotionAhead
 			context->UpdateSubresource(longPairHintTex, 0, nullptr, job.hint->data(), static_cast<UINT>(gridW * 4), 0);
 			hintTexture = longPairHintTex;
 		}
+		if (engine->NeedsHintsModeSwitch(hintTexture != nullptr) && !PrepareForHintsModeSwitch(hintTexture != nullptr, &why))
+			return false;
 		// Flush the D3D11 uploads before invoking the asynchronous OFA hardware engine so nvOFExecute never reads stale texels.
 		context->Flush();
 		resetChain();

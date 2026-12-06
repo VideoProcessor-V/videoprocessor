@@ -386,6 +386,11 @@ namespace VpMotion
 		MotionEngineIdle::Keeper motionEngineIdle;
 		CComPtr<IDXGIAdapter3> motionEngineBudgetAdapter;
 		unsigned long long dejudderCreates = 0;
+		// D3 #11: dimensions and active flag of the last kUserMotionMatcher declaration so resolution changes
+		// and re-activations after idle demotion refresh VramUsers accurately.
+		int declaredMatcherW = 0;
+		int declaredMatcherH = 0;
+		bool declaredMatcherActive = false;
 		// H3 F4 follow-up: load the idle engine (and the interpolator) once at a source's start, so
 		// the first hiccup does not pay its creation on the render thread (about 100 ms here, 9.7 s
 		// under CPU load: a backlog flush that swallowed the next gap). Set at renderer start and at

@@ -463,10 +463,30 @@ namespace VpMotion
 		// flip is logged at most every 5 s (audit 2026-10-16: up to once per frame).
 		const bool levelOnly = ahead.reason == MotionAhead::Reason::Active || ahead.reason == MotionAhead::Reason::ShallowQueue;
 		const auto now = std::chrono::steady_clock::now();
-		// refs/109 F1: the lead's cap is noted every frame (the log key above leaves the lead out; the status line shows it).
-		// R3: info vs entry (LeadCapState)
-		motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)),
-			QuerySustainFrames(MotionAhead::kLeadCapReferenceFrames, motionSourcePeriodMs));
+		// refs/109 F1 / D3 #2: gate QuerySustainFrames on active vector demand (and non-Original pathway) so
+		// "motion sustain thresholds" never false-fires when Motion is OFF or idle.
+		const bool originalNow = host_ != nullptr && Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host_);
+		if (!in.vectorDemand || originalNow)
+		{
+			ReleaseSustainRateFallback();
+			motionLeadCap.Note(0, 0, MotionAhead::SustainFramesUnreported(MotionAhead::kLeadCapReferenceFrames, motionSourcePeriodMs));
+		}
+		else
+		{
+			const bool leadCapActive = ahead.depth > 0 || motionLeadCap.atCeiling.sustained || motionLeadCap.shortOfDepth.sustained ||
+				motionLeadCap.atCeiling.boundRun > 0 || motionLeadCap.shortOfDepth.boundRun > 0;
+			if (leadCapActive)
+			{
+				motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)),
+					QuerySustainFrames(MotionAhead::kLeadCapReferenceFrames, motionSourcePeriodMs));
+			}
+			else
+			{
+				motionLeadCap.Note(0, 0, MotionAhead::SustainFramesUnreported(MotionAhead::kLeadCapReferenceFrames, motionSourcePeriodMs));
+				if (!motionProducer || !motionProducer->Running())
+					ReleaseSustainRateFallback();
+			}
+		}
 		if (motionAheadLogged != key && (!levelOnly || now - motionAheadLoggedAt >= std::chrono::seconds(5)))
 		{
 			motionAheadLogged = key;
@@ -591,6 +611,7 @@ namespace VpMotion
 				motionAheadP1BypassShown = false;
 				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
 			}
+			ReleaseSustainRateFallback();   // D3 #2: never leak "motion sustain thresholds" when vector_demand is off
 			return;
 		}
 		// What decides the output dither's want, logged when it changes (a dither that runs but is not served
@@ -1211,6 +1232,7 @@ namespace VpMotion
 				engine.motionProducerStartRetry = MotionAhead::ProducerRecovery();
 				engine.NoteFlowSourceSize(0, 0, 0, 0);
 				engine.ReleaseAheadRingVram();
+				engine.ReleaseSustainRateFallback();   // D3 #2: release sustain fallback on producer teardown / GPU release
 				if (producer)
 					engine.motionEnginePairsBase += producer->GetStats().pairs;
 			});
@@ -2710,6 +2732,8 @@ namespace VpMotion
 
 	void VectorEngine::NoteHostLaneAhead(const std::string& key, bool originalPathway, bool liveOutputsHeldForRepeats)
 	{
+		if (originalPathway)
+			ReleaseSustainRateFallback();   // D3 #2: clear process-wide sustain fallback on transition to Original pathway
 		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
 		s.key = key;
 		VpSkeleton::QueueWindow w;
@@ -2779,6 +2803,33 @@ namespace VpMotion
 	void VectorEngine::UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway)
 	{
 		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		// D6 #8: honour live VRAM governor reduction/shed grants for kUserMotionMatcher by suspending the
+		// ahead field ring and dropping its held VRAM to 0 while keeping its demand level visible to the governor.
+		if (VpSkeleton::VramUsers::Instance().IsReduced(VpSkeleton::kUserMotionMatcher))
+		{
+			WithdrawLaneAhead(s);
+			SyncLaneAheadRaise(s, false);
+			if (aheadRingVramBytes_ > 0)
+			{
+				VpSkeleton::VramUsers::Instance().DeclareSteppedHeld(
+					&aheadRingVramBytes_,
+					VpSkeleton::kUserMotionMatcher,
+					aheadRingVramBytes_,
+					VpSkeleton::Tier::T1,
+					"ahead field ring off (render-time estimate runs)",
+					0);
+			}
+			return;
+		}
+		if (aheadRingVramBytes_ > 0)
+		{
+			VpSkeleton::VramUsers::Instance().DeclareStepped(
+				&aheadRingVramBytes_,
+				VpSkeleton::kUserMotionMatcher,
+				aheadRingVramBytes_,
+				VpSkeleton::Tier::T1,
+				"ahead field ring off (render-time estimate runs)");
+		}
 		LaneAhead::Input in = facts;
 		in.held = s.ring->Held();
 		s.engine.SetFacts(facts, sourceFrame);

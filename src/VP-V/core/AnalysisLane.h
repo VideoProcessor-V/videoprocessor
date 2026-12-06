@@ -355,6 +355,7 @@ public:
     // itself in OnRenderStart); it is kept for the lane's existing tests and must not be used next to a FrameSeal.
     AnalysisLane(VpIndicator::Indicator* indicator, std::function<uint64_t()> nowUs);
     AnalysisLane(std::shared_ptr<VpIndicator::Indicator> indicator, std::function<uint64_t()> nowUs);
+    ~AnalysisLane();
     AnalysisLane(const AnalysisLane&) = delete;
     AnalysisLane& operator=(const AnalysisLane&) = delete;
 

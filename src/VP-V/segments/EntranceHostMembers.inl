@@ -120,7 +120,10 @@ bool VpvHostAccess::ImplFn::EntranceOncePhasePicture(
 		self.vpPhaseA.luma->params.w, self.vpPhaseA.luma->params.h,
 		self.vectorEngine, sequence, nextSequence);
 	self.SyncFallback(self.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), ran ? nullptr : "interpolation failed"));
-	self.SyncFallback(FallbackCatalog::Released("product.interpolator"));
+	const std::string& bmWhy = self.frameInterpolator ? self.frameInterpolator->LastBandMemoFallback() : std::string();
+	self.SyncFallback(bmWhy.empty()
+		? FallbackCatalog::Released("product.interpolator")
+		: FallbackCatalog::ProductFallback("product.interpolator", bmWhy));
 	if (!ran)
 	{
 		self.entrance.OnceFallback("interpolation on the processed planes failed (" + self.frameInterpolator->LastError() + ")");

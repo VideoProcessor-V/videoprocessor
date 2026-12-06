@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -129,8 +130,20 @@ public:
         DeclareStepped(owner, id, bytes, tier, "not available (the seeded search runs)");
     }
 
+    // D6 #8: sheddable declaration with explicit `heldBytes` (0 once the module has actually released its memory in
+    // response to a governor shed, while keeping its demand level visible so the governor can restore it later).
+    void DeclareSheddableHeld(const void* owner, uint16_t id, uint64_t bytes, Tier tier, uint64_t heldBytes)
+    {
+        DeclareSteppedHeld(owner, id, bytes, tier, "not available (the seeded search runs)", heldBytes);
+    }
+
     // W2-C1: the same two levels with the module's own zero-level wording (`zeroText`: static storage).
     void DeclareStepped(const void* owner, uint16_t id, uint64_t bytes, Tier tier, const char* zeroText)
+    {
+        DeclareSteppedHeld(owner, id, bytes, tier, zeroText, bytes);
+    }
+
+    void DeclareSteppedHeld(const void* owner, uint16_t id, uint64_t bytes, Tier tier, const char* zeroText, uint64_t heldBytes)
     {
         VramUser u;
         u.id = id;
@@ -141,7 +154,7 @@ public:
         u.levels.push_back(0);
         u.levelText.push_back(nullptr);
         u.levelText.push_back(zeroText);
-        Declare(owner, u, bytes);
+        Declare(owner, u, heldBytes);
     }
 
     // W2-C1: the module released its memory and is no longer active (Withdraw + MarkActive false).
@@ -204,6 +217,63 @@ public:
 
     // Changes whenever the set or the size of a declaration changes (the skeleton re-plans when it moved).
     uint64_t Version() const { return version_.load(std::memory_order_relaxed); }
+
+    // D6 #8: live governor-plan publication so sheddable / stepped VRAM users can read CurrentGovernorPlan()->Find(id)
+    // and genuinely release memory when the governor reduces or sheds them. Thread-safe.
+    void SetGovernorPlan(const void* owner, std::shared_ptr<const GovernorPlan> plan)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!plan) {
+            for (size_t i = 0; i < plans_.size(); ++i)
+                if (plans_[i].owner == owner) {
+                    plans_.erase(plans_.begin() + static_cast<std::ptrdiff_t>(i));
+                    return;
+                }
+            return;
+        }
+        for (PlanEntry& p : plans_) {
+            if (p.owner == owner) {
+                p.plan = std::move(plan);
+                return;
+            }
+        }
+        plans_.push_back(PlanEntry{ owner, std::move(plan) });
+    }
+
+    void ClearGovernorPlan(const void* owner)
+    {
+        SetGovernorPlan(owner, std::shared_ptr<const GovernorPlan>());
+    }
+
+    bool FindGrant(uint16_t id, UserGrant& out) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool found = false;
+        for (const PlanEntry& p : plans_) {
+            if (!p.plan)
+                continue;
+            const UserGrant* g = p.plan->Find(id);
+            if (!g)
+                continue;
+            if (!found || (g->shed && !out.shed) || (g->reduced && !out.reduced) || g->bytes < out.bytes) {
+                out = *g;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    bool IsShed(uint16_t id) const
+    {
+        UserGrant g;
+        return FindGrant(id, g) && (g.shed || (g.reduced && g.bytes == 0));
+    }
+
+    bool IsReduced(uint16_t id) const
+    {
+        UserGrant g;
+        return FindGrant(id, g) && g.reduced;
+    }
 
     // W2-C1 (B9): the last DXGI budget reading of an adapter (by LUID), so the motion engine's once-a-second reading also serves
     // the skeleton's tier plan. nowSec: GetTickCount64 seconds. Not a declaration: Version() does not move.
@@ -307,6 +377,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         entries_.clear();
         active_.clear();
+        plans_.clear();
         budgetValid_ = false;
         version_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -321,10 +392,15 @@ private:
         const void* owner = nullptr;
         uint16_t id = 0;
     };
+    struct PlanEntry {
+        const void* owner = nullptr;
+        std::shared_ptr<const GovernorPlan> plan;
+    };
 
     mutable std::mutex mutex_;
     std::vector<Entry> entries_;
     std::vector<Mark> active_;
+    std::vector<PlanEntry> plans_;
     std::atomic<uint64_t> version_{ 0 };
     uint64_t budgetLuid_ = 0;      // W2-C1: the shared budget reading (NoteBudget / LastBudget)
     uint64_t budgetUsage_ = 0;
