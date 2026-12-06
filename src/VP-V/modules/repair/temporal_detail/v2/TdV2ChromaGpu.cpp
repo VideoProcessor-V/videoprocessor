@@ -1718,6 +1718,7 @@ if (tid == 0)
     }
 
     bool cellNonFinC2a = (totBadMask != 0u);
+    bool cellOverlayC2a = false;
     {
         vec4 priorTNf = texelFetch(cell_prior, cell, 0);
         if (td_is_bad(priorTNf.x) || priorTNf.x < 0.0)
@@ -1728,8 +1729,11 @@ if (tid == 0)
             cellNonFinC2a = true;
         for (int kkNf = 0; kkNf < K; ++kkNf)
         {
-            if (texelFetch(motion_gate, ivec2(kkNf * TD_CW + cell.x, cell.y), 0).z > 0.5)
+            float mgZ = texelFetch(motion_gate, ivec2(kkNf * TD_CW + cell.x, cell.y), 0).z;
+            if (mgZ > 0.5)
                 cellNonFinC2a = true;
+            else if (mgZ < -0.5)
+                cellOverlayC2a = true;
         }
     }
     td_c2a_meta[0] = totCurM.x * invN;
@@ -1737,7 +1741,7 @@ if (tid == 0)
     td_c2a_meta[2] = totCurH.x * invN;
     td_c2a_meta[3] = totCurH.y * invN;
     bool effFocus = cellFocusChange || autoFocusDet;
-    td_c2a_meta[4] = (effFocus ? 1.0 : 0.0) + (cellNonFinC2a ? 2.0 : 0.0);
+    td_c2a_meta[4] = (effFocus ? 1.0 : 0.0) + (cellNonFinC2a ? 2.0 : 0.0) + (cellOverlayC2a ? 4.0 : 0.0);
     imageStore(cell_own_grain, cell, vec4((!cellNonFinC2a && hasCleanSplit) ? s0 : 0.0, (!cellNonFinC2a && hasCleanSplit) ? s1 : 0.0, cellNonFinC2a ? 0.0 : nAct, td_c2a_meta[4]));
     uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFinC2a ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));
@@ -4317,7 +4321,7 @@ if (cellAllVeto)
     imageStore(out_coded_delta, p, vec4(0.0));
     return;
 }
-bool cellSkipFineGuard = cellDefoc && (u_skip_fine_in_bokeh > 0.5);
+bool cellSkipFineGuard = (cellDefoc && (u_skip_fine_in_bokeh > 0.5)) || ((ogMeta & 4) != 0);
 
 vec2 outD = texelFetch(coded_delta_raw, p, 0).xy;
 if (td_is_bad(outD.x)) outD.x = 0.0;
@@ -4563,10 +4567,14 @@ if (tid == 0)
         cellNonFin = true;
     if (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(priorT.z) || !(priorT.z > 0.0)))
         cellNonFin = true;
+    bool cellOverlay = false;
     for (int kk = 0; kk < K; ++kk)
     {
-        if (texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).z > 0.5)
+        float mgZ = texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).z;
+        if (mgZ > 0.5)
             cellNonFin = true;
+        else if (mgZ < -0.5)
+            cellOverlay = true;
     }
     for (int b = 0; b < 3; ++b)
     {
@@ -4584,7 +4592,7 @@ if (tid == 0)
             }
         }
     }
-    float ogMeta = (cellFocus ? 1.0 : 0.0) + (cellNonFin ? 2.0 : 0.0);
+    float ogMeta = (cellFocus ? 1.0 : 0.0) + (cellNonFin ? 2.0 : 0.0) + (cellOverlay ? 4.0 : 0.0);
     imageStore(cell_own_grain, cell, vec4(0.0, 0.0, 0.0, ogMeta));
     uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFin ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));

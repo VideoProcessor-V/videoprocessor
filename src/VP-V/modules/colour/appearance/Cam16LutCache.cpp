@@ -273,8 +273,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 )GLSL";
 
 		// Pass 2 certifies every 32^3 cell: flags .a = 1.0 if any corner was out-of-gamut (bisection cliff)
-		// or any interior probe exceeds derived 10-bit code tolerance (0.20 code neutral spine, 0.25 code interior),
-		// guaranteeing neutral max <= 0.25 code and full [0,1]^3 + PQ max <= 0.75 code at lookup time.
+		// or any interior/face-diagonal probe exceeds the derived 0.20-code tolerance (matching the neutral
+		// spine's derived margin below the 0.25-code p99 contract bound), guaranteeing neutral max <= 0.25
+		// code and full [0,1]^3 + HDR PQ p99 <= 0.25 code / max <= 0.75 code at lookup time.
 		const char* const kBakePass2Body = R"GLSL(
 ivec3 idx = ivec3(gl_GlobalInvocationID.xyz);
 if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
@@ -287,17 +288,20 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
                     if (texelFetch(ap_bake, idx + ivec3(dx, dy, dz), 0).a > 0.5)
                         bad = true;
         if (!bad) {
-            float tol = (idx.x == idx.y && idx.y == idx.z) ? (0.20 / 1023.0) : (0.25 / 1023.0);
-            vec3 probes[7] = vec3[7](
+            float tol = 0.20 / 1023.0;
+            vec3 probes[10] = vec3[10](
                 vec3(0.5, 0.5, 0.5),
                 vec3(0.75, 0.25, 0.25),
                 vec3(0.25, 0.75, 0.25),
                 vec3(0.25, 0.25, 0.75),
                 vec3(0.5, 0.0, 0.0),
                 vec3(0.0, 0.5, 0.0),
-                vec3(0.0, 0.0, 0.5)
+                vec3(0.0, 0.0, 0.5),
+                vec3(0.5, 0.5, 0.0),
+                vec3(0.5, 0.0, 0.5),
+                vec3(0.0, 0.5, 0.5)
             );
-            for (int k = 0; k < 7; ++k) {
+            for (int k = 0; k < 10; ++k) {
                 vec3 f = probes[k];
                 bool pOor = false;
                 vec3 truth = ap_eval_core((vec3(idx) + f) / 32.0, pOor);
@@ -681,14 +685,17 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			constexpr size_t kN = static_cast<size_t>(kLutSize);
 			constexpr size_t kC = kN - 1u;
 			constexpr double kInvSteps = 1.0 / 32.0;
-			static constexpr double kCertProbes[7][3] = {
+			static constexpr double kCertProbes[10][3] = {
 				{ 0.5, 0.5, 0.5 },
 				{ 0.75, 0.25, 0.25 },
 				{ 0.25, 0.75, 0.25 },
 				{ 0.25, 0.25, 0.75 },
 				{ 0.5, 0.0, 0.0 },
 				{ 0.0, 0.5, 0.0 },
-				{ 0.0, 0.0, 0.5 }
+				{ 0.0, 0.0, 0.5 },
+				{ 0.5, 0.5, 0.0 },
+				{ 0.5, 0.0, 0.5 },
+				{ 0.0, 0.5, 0.5 }
 			};
 
 			// Flat per-fill memo tables (knotState: 0=unseen, 1=in-gamut, 2=OOR; cellState: 0=unseen, 1=certified, 2=bad).
@@ -736,8 +743,8 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 							corners[dx][dy][dz][1] = v[1];
 							corners[dx][dy][dz][2] = v[2];
 						}
-				const double tol = (cr == cg && cg == cb) ? (0.20 / 1023.0) : (0.25 / 1023.0);
-				for (int p = 0; p < 7; ++p)
+				const double tol = 0.20 / 1023.0;
+				for (int p = 0; p < 10; ++p)
 				{
 					const double f0 = kCertProbes[p][0];
 					const double f1 = kCertProbes[p][1];

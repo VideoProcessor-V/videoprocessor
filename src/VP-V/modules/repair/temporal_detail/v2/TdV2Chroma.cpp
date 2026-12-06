@@ -2622,6 +2622,14 @@ namespace TdV2
 					nonFiniteCellFlag[ci] = 1u;
 		};
 
+		std::vector<uint8_t> overlayCellFlag(numCells, 0u);
+		auto mergeMotionOverlay = [&](const CellMotionField& mf)
+		{
+			for (size_t ci = 0; ci < numCells && ci < mf.cls.size(); ++ci)
+				if (mf.cls[ci] == RegionMotionClass::Overlay)
+					overlayCellFlag[ci] = 1u;
+		};
+
 		auto prepareCodedRefPlane = [&](const TdV2Plane* src, TdV2Plane& tempOut) -> const TdV2Plane*
 		{
 			if (src == nullptr || src->Empty())
@@ -2697,6 +2705,7 @@ namespace TdV2
 				*useMf, standIns, cfg_.enableHardFbOcclusionGate,
 				rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 			mergeMotionNonFinite(wr.motionGate);
+			mergeMotionOverlay(*useMf);
 			refs.push_back(std::move(wr));
 		};
 
@@ -2753,6 +2762,7 @@ namespace TdV2
 					*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
 					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 				mergeMotionNonFinite(wr.motionGate);
+				mergeMotionOverlay(*anchorReadMf);
 
 				// CHR-HIGH-4: Per-cell held-out structure check on anchor canvas (mid-band NCC + coarse-band mean diff).
 				const BandWhiteNoiseGains hGains = ComputeBandWhiteNoiseGains();
@@ -2852,6 +2862,7 @@ namespace TdV2
 					*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
 					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 				mergeMotionNonFinite(wr.motionGate);
+				mergeMotionOverlay(*anchorReadMf);
 				cflRefIdx = static_cast<int>(refs.size());
 				refs.push_back(std::move(wr));
 				res.carriedCflUsed = true;
@@ -4434,7 +4445,7 @@ namespace TdV2
 						const double lx = in.siting.CodedToLumaX(static_cast<double>(x), cSubX);
 						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
+						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || overlayCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
 						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard

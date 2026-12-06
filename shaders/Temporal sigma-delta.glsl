@@ -410,11 +410,35 @@
 // The validity tag of this hook's state: one of 64 values (exact in rgba16f,
 // 1/128 apart against the 1e-3 test) chosen by instance_tag.
 #define VALID_TAG (0.25 + 0.0078125 * mod(floor(instance_tag), 64.0))
+// Exact 24-bit instance stamp stored in rgba32f LQPREV(1,0).a and PREV/PREV_NEXT.a,
+// strictly outside [0, 1] so recycled FBO alpha and >64 hook wraparound never collide.
+#define INSTANCE_STAMP (1024.0 + mod(floor(instance_tag), 16776192.0))
 
 void hook()
 {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(out_image);
+    ivec2 lq_size = textureSize(LUMAQ_raw, 0);
+    // Read LQPREV(0,0) and LQPREV(1,0).a BEFORE any thread in workgroup (0,0) overwrites them
+    // (COMPUTE 16 16 places both texels in workgroup (0,0); uniform barrier avoids RAW races).
+    float pair = 1.0;
+    if (pos == ivec2(0)) {
+        vec4 lq0 = imageLoad(LQPREV, ivec2(0));
+        bool lq0_valid = (floatBitsToUint(lq0.g) & 0x7f800000u) != 0x7f800000u &&
+                         (floatBitsToUint(lq0.a) & 0x7f800000u) != 0x7f800000u &&
+                         abs(lq0.g - VALID_TAG) < 1e-3;
+        if (lq0_valid && lq_size.x > 1) {
+            float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;
+            lq0_valid = (floatBitsToUint(lq1_inst) & 0x7f800000u) != 0x7f800000u &&
+                        abs(lq1_inst - INSTANCE_STAMP) < 0.25;
+        }
+        // Deterministically start on side A (0.75) on refresh 1 instead of reading uninitialised VRAM.
+        pair = lq0_valid ? (lq0.a > 0.5 ? 0.25 : 0.75) : 0.75;
+    } else if (pos == ivec2(1, 0)) {
+        pair = INSTANCE_STAMP;
+    }
+    memoryBarrierImage();
+    barrier();
     if (pos.x >= size.x || pos.y >= size.y)
         return;
     // Last refresh's results become what this refresh reads: no copy - the
@@ -423,16 +447,12 @@ void hook()
     // the next search (after the search used the previous one). Texel (0,0)
     // carries the validity tag in g and, in a, the pair this refresh's
     // quantizer writes (0.75: RESID/PREV, 0.25: RESID_NEXT/PREV_NEXT).
-    ivec2 lq_size = textureSize(LUMAQ_raw, 0);
     ivec2 q = pos;
     ivec2 lc_size = textureSize(LUMAC_raw, 0);
     // Channel b: the coarse luma, at the same index (the coarse grid is
     // smaller, so it fits in the same texels).
     float coarse = (q.x < lc_size.x && q.y < lc_size.y) ?
         (LUMAC_mul * texelFetch(LUMAC_raw, q, 0)).r : 0.0;
-    float pair = 1.0;
-    if (q == ivec2(0))
-        pair = imageLoad(LQPREV, ivec2(0)).a > 0.5 ? 0.25 : 0.75;   // write the other pair
     if (q.x < lq_size.x && q.y < lq_size.y)
         imageStore(LQPREV, q, vec4((LUMAQ_mul * texelFetch(LUMAQ_raw, q, 0)).r,
                                    VALID_TAG, coarse, pair));
@@ -456,6 +476,8 @@ void hook()
 // The validity tag of this hook's state: one of 64 values (exact in rgba16f,
 // 1/128 apart against the 1e-3 test) chosen by instance_tag.
 #define VALID_TAG (0.25 + 0.0078125 * mod(floor(instance_tag), 64.0))
+// Exact 24-bit instance stamp stored in rgba32f PREV/PREV_NEXT.a, strictly outside [0, 1].
+#define INSTANCE_STAMP (1024.0 + mod(floor(instance_tag), 16776192.0))
 
 // Interleaved gradient noise (Jimenez 2014) with a golden-ratio temporal
 // shift: cheap, spatially well distributed, decorrelated frame to frame.
@@ -523,9 +545,14 @@ bool carried(ivec2 from, vec3 x, float gate_scale, float amp, out vec3 r)
     r = vec3(0.0);
     vec4 rs = write_a_ ? imageLoad(RESID_NEXT, from) : imageLoad(RESID, from);
     vec4 ps = write_a_ ? imageLoad(PREV_NEXT, from) : imageLoad(PREV, from);
-    // NaN-safe tag check and bit-pattern finite-state guard: uninitialised rgba16f VRAM can hold
+    // NaN-safe tag check and bit-pattern finite-state guard: uninitialised rgba16f/rgba32f VRAM can hold
     // NaN or Inf, and `abs(NaN - VALID_TAG) >= 1e-3` evaluates to false.
-    if (tsd_nonfinite4(rs) || tsd_nonfinite3(ps.rgb) || !(abs(rs.a - VALID_TAG) < 1e-3))
+    // Also check PREV.a (rgba32f) against INSTANCE_STAMP (eliminating mod-64 VALID_TAG wraparound across
+    // >64 hook recreations and arbitrary recycled VRAM; legacy seed-pass value 1.0 remains accepted when
+    // paired with VALID_TAG).
+    if (tsd_nonfinite4(rs) || tsd_nonfinite4(ps) || !(abs(rs.a - VALID_TAG) < 1e-3))
+        return false;
+    if (!(abs(ps.a - INSTANCE_STAMP) < 0.25) && !(abs(ps.a - 1.0) < 1e-3))
         return false;
     // motion_threshold is in 8-bit codes; x is in output codes.
     // Negated <= so NaN in x, ps.rgb, or the gate threshold cannot pass as valid.
@@ -693,10 +720,10 @@ void hook()
 
         if (write_a_) {
             imageStore(RESID, spos, vec4(r_next, VALID_TAG));
-            imageStore(PREV, spos, vec4(x, 1.0));
+            imageStore(PREV, spos, vec4(x, INSTANCE_STAMP));
         } else {
             imageStore(RESID_NEXT, spos, vec4(r_next, VALID_TAG));
-            imageStore(PREV_NEXT, spos, vec4(x, 1.0));
+            imageStore(PREV_NEXT, spos, vec4(x, INSTANCE_STAMP));
         }
     } else {
         k = clamp(floor(x + d + 0.5), code_min, code_max);

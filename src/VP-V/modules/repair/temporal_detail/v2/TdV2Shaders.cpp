@@ -502,13 +502,14 @@ bool selfOk = td_cell_rel_motion(
     selfCls, selfConf, selfFbErr, selfFbGate, selfFastMask, selfBad);
 if (!selfOk)
 {
-    imageStore(motion_gate, gid, vec4(0.0, 0.0, selfBad ? 1.0 : 0.0, 0.0));
+    float zFlag = selfBad ? 1.0 : ((selfCls == TD_CLS_OVERLAY) ? -1.0 : 0.0);
+    imageStore(motion_gate, gid, vec4(0.0, 0.0, zFlag, 0.0));
     return;
 }
 
 if (selfCls == TD_CLS_OVERLAY || selfFastMask || selfFbGate <= 0.0)
 {
-    imageStore(motion_gate, gid, vec4(0.0, 0.0, 0.0, 0.0));
+    imageStore(motion_gate, gid, vec4(0.0, 0.0, (selfCls == TD_CLS_OVERLAY) ? -1.0 : 0.0, 0.0));
     return;
 }
 
@@ -4314,14 +4315,18 @@ float spatialDetailRms = fInfo.z;
 bool isFace = (fInfo.w > 0.5);
 
 bool cellNonFinite = ((fFlags & (32 | 128)) != 0);
+bool cellOverlay = false;
 bool cellStepScaleBad = false;
 bool cellSingular = false;
 bool cellSingleRefA2 = false;
 
 for (int k = 0; k < K; ++k)
 {
-    if (texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0).z > 0.5)
+    float mgZ = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0).z;
+    if (mgZ > 0.5)
         cellNonFinite = true;
+    else if (mgZ < -0.5)
+        cellOverlay = true;
 }
 
 vec4 priorTexel = texelFetch(cell_prior, cell, 0);
@@ -5260,7 +5265,7 @@ imageStore(cell_diag_flags, cell, vec4(
     (focusChange || isDefocused) ? 1.0 : 0.0,
     cellNonFinite ? 1.0 : 0.0,
     cellSingular ? 1.0 : 0.0,
-    (cellSingleRefA2 ? 1.0 : 0.0) + (cellDpbVoterVetoed ? 2.0 : 0.0)));
+    (cellSingleRefA2 ? 1.0 : 0.0) + (cellDpbVoterVetoed ? 2.0 : 0.0) + (cellOverlay ? 4.0 : 0.0)));
 )GLSL";
 
 	const std::string& CachedPass2MergeAndSolveBody()
@@ -7571,7 +7576,8 @@ if (tid < 9)
 if (tid == 0)
 {
     vec4 sgF = texelFetch(cell_focus, ivec2(wgCx, wgCy), 0);
-    bool sgNf = (texelFetch(cell_diag_flags, ivec2(wgCx, wgCy), 0).y > 0.5);
+    vec4 sgDf = texelFetch(cell_diag_flags, ivec2(wgCx, wgCy), 0);
+    bool sgNf = (sgDf.y > 0.5) || ((int(round(sgDf.w)) & 4) != 0);
     td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf) ? 1.0 : 0.0;
 }
 memoryBarrierShared();
@@ -7605,7 +7611,8 @@ if (td_sg_face > 0.5)
 int cx = min(TD_CW - 1, p.x / TD_CELL_PX);
 int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
 vec4 sgF = texelFetch(cell_focus, ivec2(cx, cy), 0);
-bool sgNf = (texelFetch(cell_diag_flags, ivec2(cx, cy), 0).y > 0.5);
+vec4 sgDf = texelFetch(cell_diag_flags, ivec2(cx, cy), 0);
+bool sgNf = (sgDf.y > 0.5) || ((int(round(sgDf.w)) & 4) != 0);
 if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf)
 {
     imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));

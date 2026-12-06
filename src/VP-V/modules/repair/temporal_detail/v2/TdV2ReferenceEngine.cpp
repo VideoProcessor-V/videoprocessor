@@ -4319,6 +4319,14 @@ namespace TdV2
 		if (cfg_.enableSmoothLayer4Guard && res.guardViolationCells > 0)
 		{
 			const std::vector<double> cellAddBackDil = DilateCellFractions3x3(cellAddBackFrac, guardNonFiniteSource, res.cellsW, res.cellsH);
+			std::vector<uint8_t> overlayCellFlag(numCells, 0u);
+			for (const auto& rs : refSpecs)
+			{
+				if (rs.mf == nullptr) continue;
+				for (size_t ci = 0; ci < numCells && ci < rs.mf->cls.size(); ++ci)
+					if (rs.mf->cls[ci] == RegionMotionClass::Overlay)
+						overlayCellFlag[ci] = 1u;
+			}
 			for (int y = active.y0; y < active.y1; ++y)
 			{
 				const int cy = (std::min)(res.cellsH - 1, y / cellPx);
@@ -4326,7 +4334,7 @@ namespace TdV2
 				{
 					const int cx = (std::min)(res.cellsW - 1, x / cellPx);
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
+					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || overlayCellFlag[cIdx] != 0u)
 						continue;
 					const double frac = SpatialBilinearWeight(
 						cellAddBackDil.data(), res.cellsW, res.cellsH,
