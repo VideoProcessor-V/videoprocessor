@@ -143,7 +143,12 @@ namespace NvOpticalFlow
 		CComPtr<ID3D11Device> device;
 		CComPtr<ID3D11DeviceContext> context;
 		CComPtr<ID3D11Query> queryStart;   // an event query (timing / close drain)
-		std::map<TextureKey, void*> registered;   // MOA-7: (pointer, texture generation) -> registered buffer
+		struct RegisteredResource
+		{
+			void* buffer = nullptr;
+			CComPtr<ID3D11Texture2D> texture;
+		};
+		std::map<TextureKey, RegisteredResource> registered;   // MOA-7: (pointer, texture generation) -> registered buffer + COM ref
 		uint64_t registrations = 0;               // MOA-7: driver registrations made over this engine's life
 		uint64_t sessionAdapter = 0;   // the GPU this session is counted under while its handle is open (Sessions)
 		SessionKind sessionKind = SessionKind::Engine;   // the kind it is counted as (Open's argument)

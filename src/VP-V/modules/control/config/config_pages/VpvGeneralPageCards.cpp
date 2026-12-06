@@ -149,11 +149,11 @@ namespace Vpv
 				"black level renders to the lit room's black."));
 			ambientNote->setTextFormat(Qt::RichText);
 			ambientForm->addRow(ambientNote);
-			// GEM-060 / Config A3 cross-link (Colour > Main > Room and appearance / Advanced > Room light: values).
+			// GEM-060 cross-link (Colour > Main > Room-light adaptation names this card back) and GEM-222.
 			auto* linkNote = Note(kit, QStringLiteral(
-				"Room-light adaptation and appearance settings that follow the light sensor set here are on "
-				"Colour tab: Main > Room and appearance (experimental) and Colour tab: Advanced > Room light: values. "
-				"On Original, room lights only steer profile rules; room-light picture adaptation is off."));
+				"The room-light picture adaptation (experimental), which follows the light sensor set here, is on the "
+				"Colour tab: Main > Room-light adaptation. On Original, room lights only steer profile rules; the "
+				"room-light picture adaptation is off."));
 			linkNote->setObjectName(QStringLiteral("vpv.both.room_lights.note"));
 			ambientForm->addRow(linkNote);
 			return { QStringLiteral("both"), QStringLiteral("room_lights"), QStringLiteral("Room Light Sensor"),

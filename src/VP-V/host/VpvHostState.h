@@ -1303,7 +1303,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;
 	void IngressHardwareArrival(VideoFrame& videoFrame);
-	void IngressClassifyTimestamp(const VideoFrame& videoFrame, uint64_t currentGeneration);
+	void IngressClassifyTimestamp(const VideoFrame& videoFrame, uint64_t currentGeneration, bool beforeUpdateRate);
 	void IngressCountersBefore();
 	void IngressAfterRate(int64_t callbackQpc);
 	bool IngressPulldown(RendererExtension::IngressContext& ic);

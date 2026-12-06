@@ -68,7 +68,8 @@ void VpvHostAccess::RendererState::IngressCountersBefore()
 // early after a continuous non-gap window (>= 12 frames and >= 0.5 s) while it is still 0.0.
 void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 	const VideoFrame& videoFrame,
-	uint64_t currentGeneration)
+	uint64_t currentGeneration,
+	bool beforeUpdateRate)
 {
 	ImplState* const impl = FindImpl();
 	if ((impl && impl->pipelineSlots.OriginalPathway()) ||
@@ -150,9 +151,10 @@ void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 			}
 			// Keep Bill's cumulative PPM cadence estimate intact across bounded missed frames
 			// (CaptureTimestampGap.h: Missed counts missed frames without resetting the rate).
+			// Only adjust Bill's PPM timestamps/count when invoked BEFORE Bill's UpdateFrameRateAndPPM.
 			const timingclocktime_t adjustExpected =
 				billExpectedTicks > 0 ? billExpectedTicks : expectedFrameTicks;
-			if (adjustExpected > 0 &&
+			if (beforeUpdateRate && adjustExpected > 0 &&
 				bill.m_firstPpmFrameTimestamp.load(std::memory_order_acquire) != 0)
 			{
 				bill.m_lastPpmFrameTimestamp.store(
@@ -185,14 +187,14 @@ void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 	if (ticksPerSecond > 0 && m_earlyRateFrameCount >= 12)
 	{
 		const timingclocktime_t elapsedTicks = frameTimestamp - m_earlyRateFirstTimestamp;
-		if (elapsedTicks > 0 && elapsedTicks * 2 >= ticksPerSecond &&
+		if (elapsedTicks > 0 && elapsedTicks >= (ticksPerSecond + 1) / 2 &&
 			m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0)
 		{
 			const double elapsedSeconds =
 				static_cast<double>(elapsedTicks) / static_cast<double>(ticksPerSecond);
 			const double earlyRate =
 				static_cast<double>(m_earlyRateFrameCount - 1) / elapsedSeconds;
-			if (earlyRate > 0.0)
+			if (std::isfinite(earlyRate) && earlyRate > 0.0)
 			{
 				double expectedZero = 0.0;
 				m_measuredFrameRate.compare_exchange_strong(

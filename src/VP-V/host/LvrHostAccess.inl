@@ -117,6 +117,43 @@ namespace
 		return true;
 	}
 
+	inline void EnsureDirectoryTreeW(const std::wstring& dir)
+	{
+		if (dir.empty())
+			return;
+		size_t pos = 0;
+		if (dir.size() >= 2 && dir[1] == L':')
+		{
+			pos = 2;
+			while (pos < dir.size() && (dir[pos] == L'\\' || dir[pos] == L'/'))
+				++pos;
+		}
+		else if (dir.size() >= 2 && (dir[0] == L'\\' || dir[0] == L'/') && (dir[1] == L'\\' || dir[1] == L'/'))
+		{
+			// Skip UNC \\server\share prefix
+			pos = 2;
+			for (int part = 0; part < 2 && pos < dir.size(); ++part)
+			{
+				while (pos < dir.size() && dir[pos] != L'\\' && dir[pos] != L'/')
+					++pos;
+				while (pos < dir.size() && (dir[pos] == L'\\' || dir[pos] == L'/'))
+					++pos;
+			}
+		}
+		while (pos < dir.size())
+		{
+			const size_t sep = dir.find_first_of(L"\\/", pos);
+			const std::wstring prefix = (sep == std::wstring::npos) ? dir : dir.substr(0, sep);
+			if (!prefix.empty())
+				CreateDirectoryW(prefix.c_str(), nullptr);
+			if (sep == std::wstring::npos)
+				break;
+			pos = sep + 1;
+			while (pos < dir.size() && (dir[pos] == L'\\' || dir[pos] == L'/'))
+				++pos;
+		}
+	}
+
 	// RC1: honour VP_TEST_SHADER_CACHE_DIR on VP-V pathway once Bill has created s.cache.
 	// Resets Bill's exe-relative load first so test runs stay isolated to the override folder.
 	inline void LoadTestShaderCacheOverrideOnce(VpvHostAccess::ImplState& s)
@@ -125,6 +162,8 @@ namespace
 			return;
 		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
 			return;
+		if (s.shaderCompile.WindowOpen())
+			return;
 		std::wstring rootDir, subDir, cachePath;
 		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))
 			return;
@@ -132,14 +171,24 @@ namespace
 		pl_cache_reset(s.cache);
 		std::ifstream input(cachePath.c_str(), std::ios::binary | std::ios::ate);
 		if (!input.is_open())
+		{
+			if (GetFileAttributesW(cachePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+				DebugLog::Log("VP-V test shader cache ignored: cannot open existing file (%lu)", GetLastError());
 			return;
+		}
 		const std::streamoff length = input.tellg();
 		if (length <= 0 || static_cast<uint64_t>(length) > kMaxTestShaderCacheBytes)
+		{
+			DebugLog::Log("VP-V test shader cache ignored: invalid size %lld bytes", static_cast<long long>(length));
 			return;
+		}
 		std::vector<uint8_t> data(static_cast<size_t>(length));
 		input.seekg(0, std::ios::beg);
 		if (!input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
+		{
+			DebugLog::Log("VP-V test shader cache ignored: read failed");
 			return;
+		}
 		const int loaded = pl_cache_load(s.cache, data.data(), data.size());
 		if (loaded < 0)
 		{
@@ -152,29 +201,49 @@ namespace
 
 	inline void SaveTestShaderCacheOverride(VpvHostAccess::ImplState& s)
 	{
-		if (!s.shaderCacheEnabled || !s.cache || pl_cache_objects(s.cache) <= 0)
+		if (!s.shaderCacheEnabled || !s.cache)
 			return;
 		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
 			return;
 		std::wstring rootDir, subDir, cachePath;
 		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))
 			return;
+		// Always clear s.cache before returning (even on error returns) so Bill's SaveShaderCache()
+		// immediately afterward sees 0 objects and never overwrites the non-test exe-relative cache.
+		struct CacheResetGuard
+		{
+			pl_cache cache;
+			~CacheResetGuard() { if (cache) pl_cache_reset(cache); }
+		} resetGuard{ s.cache };
+		if (pl_cache_objects(s.cache) <= 0)
+			return;
 		const size_t required = pl_cache_save(s.cache, nullptr, 0);
 		if (required == 0 || required > kMaxTestShaderCacheBytes)
+		{
+			DebugLog::Log("VP-V test shader cache not saved: invalid size %zu bytes", required);
 			return;
+		}
 		std::vector<uint8_t> data(required);
 		const size_t written = pl_cache_save(s.cache, data.data(), data.size());
 		if (written != required)
+		{
+			DebugLog::Log("VP-V test shader cache not saved: serialization failed (%zu of %zu bytes)", written, required);
 			return;
-		CreateDirectoryW(rootDir.c_str(), nullptr);
-		CreateDirectoryW(subDir.c_str(), nullptr);
-		const std::wstring tmpPath = cachePath + L".tmp";
+		}
+		EnsureDirectoryTreeW(subDir);
+		static std::atomic<uint64_t> tmpSeq{ 0 };
+		const std::wstring tmpPath = cachePath + L".tmp." +
+			std::to_wstring(GetCurrentProcessId()) + L"." +
+			std::to_wstring(GetCurrentThreadId()) + L"." +
+			std::to_wstring(tmpSeq.fetch_add(1, std::memory_order_relaxed) + 1);
 		{
 			std::ofstream output(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
 			if (!output.is_open() ||
 				!output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size())))
 			{
+				output.close();
 				DeleteFileW(tmpPath.c_str());
+				DebugLog::Log("VP-V test shader cache not saved: temp file write failed (%lu)", GetLastError());
 				return;
 			}
 		}
@@ -185,6 +254,12 @@ namespace
 			return;
 		}
 		DebugLog::Log("VP-V test shader cache saved: %d objects, %zu bytes", pl_cache_objects(s.cache), data.size());
+	}
+
+	void ClearIngressClassifiedFlag(void* ptr) noexcept
+	{
+		if (ptr)
+			static_cast<VpvHostAccess::RendererState*>(ptr)->m_ingressClassifiedBeforeRate = false;
 	}
 }
 
@@ -1928,7 +2003,7 @@ bool VpvHostAccess::DecideIngress(
 			std::lock_guard<std::mutex> guard(r.m_queueMutex);
 			generation = r.m_queueGeneration;
 		}
-		rs.IngressClassifyTimestamp(videoFrame, generation);
+		rs.IngressClassifyTimestamp(videoFrame, generation, false);
 	}
 	const int64_t callbackQpc = PerformanceCounterNow();
 	rs.IngressAfterRate(callbackQpc);
@@ -4275,24 +4350,26 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 }
 
 // VPV-GATED: runs before Bill's OnVideoFrame / UpdateFrameRateAndPPM on VP-V pathway only.
-void VpvHostAccess::BeforeVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame)
+// Returns a scope guard that unconditionally clears m_ingressClassifiedBeforeRate when OnVideoFrame exits.
+VpvS3FrameGuard VpvHostAccess::BeforeVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
-		return;
+		return VpvS3FrameGuard{};
 	if (r.m_state.load(std::memory_order_acquire) != ::RendererState::RENDERSTATE_RENDERING)
-		return;
+		return VpvS3FrameGuard{};
 	uint64_t enqueueGeneration = 0;
 	{
 		std::lock_guard<std::mutex> guard(r.m_queueMutex);
 		if (r.m_stopRequested)
-			return;
+			return VpvS3FrameGuard{};
 		enqueueGeneration = r.m_queueGeneration;
 	}
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.IngressCountersBefore();
-	rs.IngressClassifyTimestamp(videoFrame, enqueueGeneration);
+	rs.IngressClassifyTimestamp(videoFrame, enqueueGeneration, true);
 	rs.m_ingressClassifiedBeforeRate = true;
+	return VpvS3FrameGuard(&rs, &ClearIngressClassifiedFlag);
 }
 
 void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept

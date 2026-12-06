@@ -142,10 +142,22 @@ bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 	const ImplState* impl = FindImpl();
 	if (!impl)
 		return false;
-	const std::string line = RendererExtension::WithStatusLines(
+	std::string line = impl->fallbacks.Heading();
+	std::vector<std::string> extra;
+	RendererExtension::CollectStatusLines(
 		RendererExtension::StatusKind::Fallbacks,
 		impl,
-		impl->fallbacks.Heading());
+		extra);
+	for (const std::string& l : extra)
+	{
+		if (l.empty())
+			continue;
+		const size_t sep = l.find(": ");
+		const FallbackStatus::Entry entry = (sep != std::string::npos && sep > 0)
+			? FallbackStatus::Entry{ l.substr(0, sep), l.substr(sep + 2) }
+			: FallbackStatus::Entry{ l, std::string() };
+		line = FallbackStatus::AppendEntry(line, entry);
+	}
 	status = CString(line.c_str());
 	return true;
 }

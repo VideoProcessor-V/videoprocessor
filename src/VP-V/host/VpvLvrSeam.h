@@ -601,7 +601,7 @@ struct VpvHostAccess
 	static void ClearThreadStagedSettings() noexcept;
 	static void BeforeBuild(LibplaceboVideoRenderer& r);
 	static void AfterBuild(LibplaceboVideoRenderer& r);
-	static void BeforeVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame);
+	static VpvS3FrameGuard BeforeVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame);
 	static void BeforeStop(LibplaceboVideoRenderer& r) noexcept;
 	static void AfterRetire(LibplaceboVideoRenderer& r) noexcept;
 	static void BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcept;

@@ -517,7 +517,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             it = memo_.end();
         }
         const bool releasedForOwner = ReleasedForOwnerLocked(seq, ow) &&
-            !(usedLaneOwner && modFallback != nullptr && !ReleasedForOwnerLocked(seq, modFallback));
+            !(form == AcquireForm::Cpu && usedLaneOwner && modFallback != nullptr && modFallback->fill && !ReleasedForOwnerLocked(seq, modFallback));
         if (it == memo_.end() && (releasedForOwner || discardedInFlightKeys_.count(key) != 0))
             return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released or in-flight-discarded frame is never recomputed (lane slots above stay readable)
         if (it != memo_.end()) {
@@ -718,7 +718,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     lk.lock();
     if (usedModuleFallback) {
         e->frameScoped = fallbackFill.frameScoped;
-        e->keep = fallbackFill.DeclaredHistory();
+        if (fallbackFill.DeclaredHistory() > e->keep)
+            e->keep = fallbackFill.DeclaredHistory();
     }
     AcquireCounters& c2 = counters_[id];
     if (gpuContext) {
