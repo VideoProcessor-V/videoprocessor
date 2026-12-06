@@ -463,6 +463,22 @@ namespace VpMotionWarmup
 		std::atomic<bool> any{ false };
 	};
 
+	// #1131 #4: re-check cooperative cancellation INSIDE published.mutex so a concurrent
+	// Controller::Reset / Cancel cannot clear published.blobs before a cancelled worker publishes.
+	inline bool PublishBlobIfNotCancelled(
+		Published& published,
+		const std::string& key,
+		std::vector<uint8_t>&& blob,
+		const std::atomic<bool>* cancel)
+	{
+		std::lock_guard<std::mutex> lock(published.mutex);
+		if (cancel != nullptr && cancel->load(std::memory_order_acquire))
+			return false;
+		published.blobs[key] = std::move(blob);   // published BEFORE the worker reports Ready
+		published.any.store(true, std::memory_order_release);
+		return true;
+	}
+
 	// Hands one key to the worker. True when the worker took it (or recorded its failure).
 	inline bool Submit(NlsPipelinePreparation& worker, const std::string& key, const std::string& label,
 		const Context& context, const Contract& contract, const Plan& plan,
@@ -494,12 +510,14 @@ namespace VpMotionWarmup
 				{
 					DebugLog::Log("Motion shader warm-up threw (%s)", error.what());
 				}
-				const bool cancelled = job->Cancelled();
+				bool cancelled = job->Cancelled();
 				if (prepared && !cancelled)
 				{
-					std::lock_guard<std::mutex> lock(published->mutex);
-					published->blobs[key] = std::move(blob);   // published BEFORE the worker reports Ready
-					published->any.store(true, std::memory_order_release);
+					if (!PublishBlobIfNotCancelled(*published, key, std::move(blob), job->cancel.get()))
+					{
+						cancelled = true;
+						prepared = false;
+					}
 				}
 				else
 				{
