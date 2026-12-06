@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <VP-V/core/OnePole.h>
+#include <VP-V/core/lib/GeneralRate.h>
 
 #include "regions/CodingEvidence.h"
 
@@ -730,6 +731,10 @@ namespace SourceResolution
 			std::vector<double> before;
 			double motionBefore = 0.0;
 		};
+		FrameCutJudge() = default;
+		~FrameCutJudge();
+		FrameCutJudge(const FrameCutJudge&) = delete;
+		FrameCutJudge& operator=(const FrameCutJudge&) = delete;
 		// One frame. `secondsPerFrame` (measured; <= 0: 1/24) turns the flash window into frames.
 		// Returns true when this frame is a (pending) cut candidate.
 		bool Frame(uint64_t sequence, const std::vector<double>& pattern, double blackLevel, double noise,
@@ -755,6 +760,7 @@ namespace SourceResolution
 		// Runs of consecutively judged frames (first, last sequence), newest last.
 		std::deque<std::pair<uint64_t, uint64_t>> runs;
 		std::deque<std::pair<uint64_t, double>> decorrelations;   // per frame (diagnostic evidence)
+		GeneralRate::FallbackNotice periodNotice;
 		void Seen(uint64_t sequence);
 	};
 

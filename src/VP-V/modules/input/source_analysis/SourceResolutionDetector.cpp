@@ -1937,6 +1937,12 @@ namespace SourceResolution
 		}
 	}
 
+	FrameCutJudge::~FrameCutJudge()
+	{
+		if (periodNotice.InFallback())
+			GeneralRate::NoteFallback(periodNotice, true, "frame cut judge period", 0.0);
+	}
+
 	void FrameCutJudge::Reset()
 	{
 		last.clear();
@@ -1946,6 +1952,8 @@ namespace SourceResolution
 		candidates.clear();
 		runs.clear();
 		decorrelations.clear();
+		if (periodNotice.InFallback())
+			GeneralRate::NoteFallback(periodNotice, true, "frame cut judge period", 0.0);
 	}
 
 	void FrameCutJudge::Seen(uint64_t sequence)
@@ -1968,7 +1976,6 @@ namespace SourceResolution
 		Seen(sequence);
 		if (pattern.empty()) return false;
 		// SR-7: an unmeasured period is assumed (24 Hz) and reported through GeneralRate (the "rate assumed" status), not silent.
-		static GeneralRate::FallbackNotice periodNotice;
 		const bool periodMeasured = GeneralRate::NoteFallback(periodNotice, secondsPerFrame > 0.0 && secondsPerFrame < 1.0,
 			"frame cut judge period", 24.0);
 		const double per = periodMeasured ? secondsPerFrame : 1.0 / 24.0;

@@ -74,8 +74,9 @@ namespace Vpv
 				{
 					if (p_)
 					{
-						p_->inSection.fetch_add(1, std::memory_order_acq_rel);
+						// Push BEFORE incrementing inSection so a std::bad_alloc cannot leak inSection and hang ~HostBinding().
 						ThreadSections().push_back(p_.get());
+						p_->inSection.fetch_add(1, std::memory_order_acq_rel);
 					}
 				}
 				Section(Section&& o) noexcept : p_(std::move(o.p_)) {}   // the thread's record keeps the same HostResync
@@ -209,7 +210,7 @@ namespace Vpv
 			{
 				if (!h.HostAlive())
 					return;   // R7-s10-L1: teardown parked this state; shadow / drive are gone
-				const VpResync::Shadow::Mode effective = h.originalPathway
+				const VpResync::Shadow::Mode effective = h.originalPathway.load(std::memory_order_acquire)
 					? VpResync::Shadow::Mode::Off
 					: h.configuredMode;
 				h.mode = effective;
@@ -224,6 +225,7 @@ namespace Vpv
 					h.shadow.SetLogger(nullptr);
 				// Frames in flight: queue capacity + motion look-ahead + render-ahead 2 + this frame (as before).
 				h.shadow.Configure(h.mode, inFlight);
+				h.drivingCached.store(h.shadow.Driving(), std::memory_order_release);
 				HostResyncImpl& impl = static_cast<HostResyncImpl&>(h);
 				// Use dedicated seal-only Indicator whenever Sealing() without Driving() (both resync_event=off and
 				// resync_event=shadow with analysis_lane demand) so Shadow's own Indicator stays unobserved until `on`,
@@ -267,6 +269,7 @@ namespace Vpv
 		HostResync::HostResync(const void* hostKey, VpResync::Shadow& shadowRef, VpResync::Drive& driveRef)
 			: host(hostKey), shadow(shadowRef), drive(driveRef)
 		{
+			drivingCached.store(shadow.Driving(), std::memory_order_release);
 			for (size_t i = 0; i < kSourceTimeRing; ++i)
 			{
 				ringSeq[i].store(0, std::memory_order_relaxed);
@@ -410,6 +413,7 @@ namespace Vpv
 			// and a leaked reader copy is a stored shared_ptr, which is not a section and does not hold inSection. The
 			// 2 s mark is only a diagnostic (one log line); the wait goes on.
 			state_->hostAlive.store(false, std::memory_order_release);
+			state_->drivingCached.store(false, std::memory_order_release);
 			constexpr std::chrono::milliseconds kSlowSectionMs(2000);
 			const std::chrono::steady_clock::time_point slowAt = std::chrono::steady_clock::now() + kSlowSectionMs;
 			bool slowLogged = false;
@@ -451,7 +455,9 @@ namespace Vpv
 		// ---- Lookup --------------------------------------------------------------------------------
 		HostResync* ResyncExtension::For(const void* host)
 		{
-			return SnapshotFor(host).get();   // unguarded raw pointer (the caller keeps no section): hostAlive covers misuse
+			// Non-owning raw pointer: the temporary Section releases its strong ref on return, so ~HostBinding
+			// frees HostResync instead of parking it. Use only on-thread while HostBinding is live; else LookupFor().
+			return SnapshotFor(host).get();
 		}
 
 		std::shared_ptr<HostResync> ResyncExtension::LookupFor(const void* host)
@@ -572,8 +578,9 @@ namespace Vpv
 				std::lock_guard<std::mutex> stateLock(h->stateMutex);
 				if (!h->HostAlive())
 					return;
-				h->originalPathway = f.code != 0;
-				h->configuredMode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), h->originalPathway);
+				const bool orig = f.code != 0;
+				h->originalPathway.store(orig, std::memory_order_release);
+				h->configuredMode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), orig);
 				h->motionAheadFrames = static_cast<int>(f.value);
 				h->modeDirty.store(false, std::memory_order_release);
 				ApplyResyncMode(*h);

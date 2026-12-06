@@ -6876,7 +6876,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			if (refSpecs[static_cast<size_t>(k)].refRole == static_cast<int>(RefRole::PrevPeak2))
 				anchorSlotK = k;
 		const bool wantVetoCount = out.readbackCellDiagnostics || cfg_.enableGpuCounterSummary;
-		if (anchorSlotK >= 0 && Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
+		if (anchorSlotK >= 0)
 		{
 			if (canReuseLumaMg)
 			{
@@ -6928,6 +6928,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				return failVisible("td_v2_c1e_anchor_veto dispatch failed", StandInKind::GpuDispatchFailed);
 			if (wantVetoCount)
 			{
+				if (!Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
+					return failVisible("TdV2ChromaGpuEngine chCounterSummaryTex_ alloc failed", StandInKind::GpuDispatchFailed);
 				std::string& avcHdr = chromaCoreHeaderCache_.anchorVetoCountHdr;
 				if (avcHdr.empty())
 					avcHdr = chromaGeom + ChromaShaders::kPassChromaAnchorVetoCountHeader;

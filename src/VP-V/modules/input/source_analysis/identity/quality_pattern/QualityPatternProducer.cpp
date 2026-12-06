@@ -153,13 +153,22 @@ namespace QualityPattern
 				fr.present = true;
 			else if (!found && !IsLate(host_, f))
 			{
+				// If the summary source was deactivated/cleared mid-job, close remaining frames cleanly via
+				// the missing/abstain path instead of returning More and busy-spinning at 100% CPU.
+				if (!SummaryRegistry::Instance().Active(host_))
+				{
+					++counters_.noSummarySource;
+				}
 				// Render-thread takeover cannot wait: summaries are published on that very thread, so an absent one is treated as late.
-				if (budgetUs != VpSkeleton::kTakeoverBudgetUs)
+				else if (budgetUs != VpSkeleton::kTakeoverBudgetUs)
 				{
 					++counters_.waitedChunks;
 					return VpSkeleton::ChunkResult::More;
 				}
-				++counters_.takeoverForcedLate;
+				else
+				{
+					++counters_.takeoverForcedLate;
+				}
 			}
 			frames.push_back(fr);
 		}
@@ -238,7 +247,7 @@ namespace QualityPattern
 			rec.validityBits = kProvisional;
 		}
 		std::memcpy(job.out, &rec, sizeof(rec));
-		++counters_.jobs;
+		const uint64_t jobsNow = counters_.jobs.fetch_add(1, std::memory_order_acq_rel) + 1u;
 		if (product_ == VpSkeleton::kQualityPattern)
 		{
 			if (job.node->lead > FrameRoleDetector::kMaxLeadFrames)
@@ -246,13 +255,13 @@ namespace QualityPattern
 			if (lead < FrameRoleDetector::kMaxLeadFrames)
 				++counters_.leadShort;
 			counters_.lastLeadUsed.store(lead, std::memory_order_relaxed);
-			counters_.windowJobs.store(job.node->history, std::memory_order_relaxed);
+			counters_.windowJobs.store(job.node->history, std::memory_order_release);
 			counters_.detectorLeadReduced.store(detector_.Counters().leadReduced, std::memory_order_relaxed);
 			const uint64_t total = counters_.leadShort.load() + detector_.Counters().leadReduced;
 			if (total > reductionSeen_)
 			{
 				reductionSeen_ = total;
-				counters_.lastReductionJob.store(counters_.jobs.load(), std::memory_order_relaxed);
+				counters_.lastReductionJob.store(jobsNow, std::memory_order_release);
 			}
 		}
 		return VpSkeleton::ChunkResult::Done;
@@ -284,8 +293,11 @@ namespace QualityPattern
 		if (product_ != VpSkeleton::kQualityPattern)
 			return out;
 		const uint64_t reduced = counters_.detectorLeadReduced.load(std::memory_order_relaxed) + counters_.leadShort.load(std::memory_order_relaxed);
-		const uint64_t jobs = counters_.jobs.load(std::memory_order_relaxed);
-		const bool recent = reduced > 0 && jobs - counters_.lastReductionJob.load(std::memory_order_relaxed) < counters_.windowJobs.load(std::memory_order_relaxed);
+		const uint64_t lastReduction = counters_.lastReductionJob.load(std::memory_order_acquire);
+		const uint64_t jobs = counters_.jobs.load(std::memory_order_acquire);
+		const uint64_t window = counters_.windowJobs.load(std::memory_order_acquire);
+		const uint64_t sinceReduction = jobs >= lastReduction ? (jobs - lastReduction) : 0u;
+		const bool recent = reduced > 0 && sinceReduction < window;
 		const int wanted = static_cast<int>(FrameRoleDetector::kMaxLeadFrames);
 		const int used = static_cast<int>(counters_.lastLeadUsed.load(std::memory_order_relaxed));
 		out.push_back(FallbackCatalog::FramePatternLeadReduced(recent ? reduced : 0u, used, wanted));

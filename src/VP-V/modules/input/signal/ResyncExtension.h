@@ -76,7 +76,9 @@ namespace Vpv
 			// W1-C2a A1: the "motion" provider. motionReadersOn = the era the motion readers were registered on (the vector engine's
 			// own readers); motionBound = the engine's validity is bound to it now (off unbinds; on again over the same era rebinds).
 			std::weak_ptr<VpIndicator::Indicator> motionReadersOn;
-			bool motionBound = false, originalPathway = false;
+			bool motionBound = false;
+			std::atomic<bool> originalPathway{ false };
+			std::atomic<bool> drivingCached{ false };
 
 			// Capture thread only (the pulldown runs in OnVideoFrame before the frame is queued).
 			VpResync::Drive::Cursor pulldownCursor;
@@ -104,12 +106,14 @@ namespace Vpv
 
 			// W6-CARBON BLK-01: Sealing() is true whenever the shared FrameSeal must run for the host
 			// (either Driving() under resync_event=on, OR non-Original analysis_lane seal demand under off/shadow).
-			// Driving() remains strictly shadow.Driving() (configuredMode == Mode::On && !originalPathway).
+			// Reads strictly atomic state (never dereferences host-owned shadow outside Section) so LookupFor()->Sealing()
+			// is race-free and UAF-free even concurrently with ~HostBinding().
 			bool Sealing() const
 			{
 				if (!hostAlive.load(std::memory_order_acquire))
 					return false;   // torn down: the host's Shadow is gone
-				return shadow.Driving() || (!originalPathway && sealDemanded.load(std::memory_order_acquire));
+				return drivingCached.load(std::memory_order_acquire)
+					|| (!originalPathway.load(std::memory_order_acquire) && sealDemanded.load(std::memory_order_acquire));
 			}
 			// M1: false from the start of teardown. A stored copy used after that takes the neutral path and never touches the
 			// host's Shadow / Drive. inSection counts the reader sections now running (HostBinding waits for 0).
@@ -177,8 +181,9 @@ namespace Vpv
 			bool OnCommand(const RendererExtension::Context&, const char*, const char*, std::string&) override;
 			void* Query(const char* iid) override;
 
-			// For later extensions (via Query(kQueryId)): this renderer's state and its FrameSeal, to add
-			// providers / subscribers before frames flow (render thread). Null for an unknown host.
+			// Non-owning raw pointer for same-thread / test inspection while the host's HostBinding is guaranteed
+			// to stay alive (the temporary Section drops its strong ref on return, so ~HostBinding frees HostResync
+			// rather than parking it). Cross-thread or post-teardown callers MUST use LookupFor(host). Null if unknown.
 			static HostResync* For(const void* host);
 			static std::shared_ptr<HostResync> LookupFor(const void* host);
 			static VpSeal::FrameSeal* SealFor(const void* host);

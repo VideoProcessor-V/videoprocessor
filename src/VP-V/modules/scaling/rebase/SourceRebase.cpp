@@ -361,6 +361,26 @@ if (p.x < size.x && p.y < size.y) {
 		InvalidateSlotStamps();
 	}
 
+	void Module::InvalidateSlotStamp(int slot)
+	{
+		if (slot < 0 || slot >= kSlots)
+			return;
+		const void* released[PL_MAX_PLANES + 1] = {};
+		size_t count = 0;
+		if (textures[slot][0] != nullptr)
+			released[count++] = textures[slot][0];
+		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
+		{
+			if (slotPlanes[slot][plane] != nullptr)
+			{
+				released[count++] = slotPlanes[slot][plane];
+				slotPlanes[slot][plane] = nullptr;
+			}
+		}
+		if (count > 0)
+			VpRebase::OwnerFills::NoteTexturesReleased(released, count);
+	}
+
 	void Module::InvalidateSlotStamps()
 	{
 		const void* released[kSlots * (PL_MAX_PLANES + 1)] = {};
@@ -428,6 +448,9 @@ if (p.x < size.x && p.y < size.y) {
 		ownerGpu = gpu;
 		const bool oneAxis = factorX >= 1.0 || factorY >= 1.0;
 		slot = (std::max)(0, (std::min)(slot, kSlots - 1));
+		// Invalidate previously published stamps for this slot BEFORE recreating textures[slot][0] or scalerPasses
+		// so a failure on plane >= 1 never leaves a freed pl_tex in slotPlanes[slot].
+		InvalidateSlotStamp(slot);
 		pl_frame result = source;
 		// This call's precision-fallback note: FormatNote() describes the last successful re-base,
 		// so "re-base precision" is released once the full-precision path is used again (finding R1).

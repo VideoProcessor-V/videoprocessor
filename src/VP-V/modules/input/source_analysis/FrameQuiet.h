@@ -46,9 +46,8 @@ namespace FrameQuiet
 	// SR-7 (owner: a FIXED TIME): the lead is kLeadSeconds, 8 frames at the 24p film design rate (FrameQuietLead.h, refs/121 D-2),
 	// so lead = max(1, round(kLeadSeconds * rateHz)). An unmeasured rate (<= 0 or not finite) keeps 8 and is reported through
 	// GeneralRate (site "frame quiet lead"). The monitor's held ring is sized from the lead at the highest accepted source rate.
-	inline uint32_t LeadFrames(double rateHz)
+	inline uint32_t LeadFrames(double rateHz, GeneralRate::FallbackNotice& notice)
 	{
-		static GeneralRate::FallbackNotice notice;
 		const bool measured = GeneralRate::NoteFallback(notice, rateHz > 0.0 && std::isfinite(rateHz), "frame quiet lead", kDesignRateHz);
 		return measured ? LeadFramesAt(rateHz) : kDesignLeadFrames;
 	}
@@ -103,6 +102,17 @@ namespace FrameQuiet
 			lateSeen = LedDrive::DeferredCopies::ForThisThread().LateIssued();
 			refusedSeen = LedDrive::SignalFailures().load(std::memory_order_relaxed);
 		}
+		~Deferred()
+		{
+			ReleaseLeadNotice();
+		}
+
+		GeneralRate::FallbackNotice& LeadNotice() { return leadNotice; }
+		void ReleaseLeadNotice()
+		{
+			if (leadNotice.InFallback())
+				GeneralRate::NoteFallback(leadNotice, true, "frame quiet lead", kDesignRateHz);
+		}
 
 		static Deferred& ForThisThread()
 		{
@@ -134,6 +144,7 @@ namespace FrameQuiet
 		{
 			if (armed)
 				EndFrame();
+			ReleaseLeadNotice();
 			// SHOULD-5: no VP flush in Original (the monitor's Poll would otherwise flush once per tile copy before the render).
 			LedDrive::DeferredCopies::ForThisThread().HoldPollFlush();
 			decision = FallbackCatalog::Decision();
@@ -148,13 +159,14 @@ namespace FrameQuiet
 		{
 			if (!frameBound)
 			{
-				monitor.SetFrameBound(false, LeadFrames(sourceRateHz));   // idempotent
+				ReleaseLeadNotice();
+				monitor.SetFrameBound(false, kDesignLeadFrames);   // idempotent; never assume rate in wall-clock mode
 				time.Reset();
 				boundNow = false;
 				monitor.Frame(armedGpu, dispatch, image, sequence, wallSeconds);
 				return;
 			}
-			monitor.SetFrameBound(true, LeadFrames(sourceRateHz));   // idempotent
+			monitor.SetFrameBound(true, LeadFrames(sourceRateHz, leadNotice));   // idempotent
 			boundNow = true;
 			time.Advance(sequence, sourceRateHz);
 			frame = image;
@@ -232,5 +244,11 @@ namespace FrameQuiet
 		static constexpr unsigned long long kRecentFrames = 600;   // about 25 s at 24p: a transient shows, then clears
 		unsigned long long endCount = 0, lastEventEnd = 0, lateSeen = 0, refusedSeen = 0;
 		bool pending = false, armed = false, boundNow = false;
+		GeneralRate::FallbackNotice leadNotice;
 	};
+
+	inline uint32_t LeadFrames(double rateHz)
+	{
+		return LeadFrames(rateHz, Deferred::ForThisThread().LeadNotice());
+	}
 }
