@@ -55,6 +55,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		Vpv::RendererHost::ReleaseVpNlsHook(vpNlsHook, vpNlsHookKey, vpNlsMissingReason);
 		ReleaseFallback("vp_nls_shader");
 		ReleaseOutputDepthState();
+		linkDepthBackend.Shutdown();
 		dvStage.ResetHdr10PlusState();
 		drawHasHdr10Plus = false;
 		drawHdr10Plus = Hdr10PlusMetadata{};
@@ -488,6 +489,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         if (state.dolbyVisionTunnel && !intentTunnelRgbFallback && convertedPayload)
             frameScene = SceneDescriptorParsers::FromDolbyVisionTunnel(intentDvMeta, frameScene);
         const bool hdrNonDvPicture = !state.dolbyVisionTunnel && !inputIsSdr && pl_color_space_is_hdr(&renderImage.color);
+        MappingPolicy shadowMappingPolicy = MappingPolicies::Default();
         if (hdr10PlusAutoWanted && hdrNonDvPicture)
         {
             hdr10PlusEnabledThisFrame = true;
@@ -497,7 +499,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 frameScene = SceneDescriptorParsers::FromHdr10Plus(h.drawHdr10Plus, frameScene);
                 const DisplayProfile tmpDp;
                 renderImage.color.hdr = MappingPolicies::ToLibplaceboHdrMetadata(
-                    frameScene, tmpDp, MappingPolicies::Default());
+                    frameScene, tmpDp, shadowMappingPolicy);
             }
             // Feed measured scene luminance + shared U7 cut verdict into the fast-attack / slow-release DTM fallback.
             double measuredPeakNits = 0.0;
@@ -532,7 +534,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                         if (p4Stats.hist[b] > 0u)
                             hiBin = b;
                     const double hiNorm = (static_cast<double>(hiBin) + 0.5) / static_cast<double>(VpUnit::SourceStats::kHistBins);
-                    const double meanNorm = static_cast<double>(p4Stats.mean) / 65535.0;
+                    const double meanNorm = VpUnit::SourceStats::NormalisedMean(p4Stats);
                     measuredPeakNits = DvMath::NitsFromPq(codeToPq(hiNorm));
                     measuredAvgNits = DvMath::NitsFromPq(codeToPq(meanNorm));
                 }
@@ -558,11 +560,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 if (fallbackScene.valid)
                 {
                     frameScene = fallbackScene;
-                    MappingPolicy dtmPolicy = MappingPolicies::Default();
-                    dtmPolicy.useMeasuredDtmFallback = true;
+                    shadowMappingPolicy.useMeasuredDtmFallback = true;
                     const DisplayProfile tmpDp;
                     renderImage.color.hdr = MappingPolicies::ToLibplaceboHdrMetadata(
-                        frameScene, tmpDp, dtmPolicy);
+                        frameScene, tmpDp, shadowMappingPolicy);
                 }
             }
             hdr10PlusFrameScene = frameScene;
@@ -576,7 +577,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             baseTarget.color.transfer, baseTarget.color.primaries,
             h.activeSettings.displayBitDepth,
             h.sceneMappingMatchLoggedSources, h.sceneMappingMismatchLoggedSources,
-            &outputDepthDecision);
+            &outputDepthDecision, &shadowMappingPolicy);
         {
             std::lock_guard<std::mutex> guard(h.ingressStatusMutex);
             h.sceneDescriptor = frameScene;

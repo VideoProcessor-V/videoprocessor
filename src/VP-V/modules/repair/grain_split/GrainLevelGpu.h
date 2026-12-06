@@ -369,7 +369,8 @@ namespace GrainSplit
 							hosts_.push_back({ host, rt });
 							return;
 						}
-						rt = defaultRuntime_;
+						// Host table full: return cleanly rather than clobbering defaultRuntime_.
+						return;
 					}
 				}
 				if (rt)

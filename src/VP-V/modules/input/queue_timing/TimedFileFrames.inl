@@ -15,6 +15,10 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 	VideoFrame& videoFrame,
 	const FileFrameTiming& timing)
 {
+	// Consume any pending per-frame HDR10+ side data immediately at entry so no
+	// early return can leak sample N's dynamic metadata onto sample N+1.
+	Hdr10PlusMetadata sampleHdr10Plus;
+	const bool sampleHasHdr10Plus = ConsumePendingHdr10Plus(sampleHdr10Plus);
 	// Any timed frame re-arms the slot wait (CancelFileFrameWait is sticky until here).
 	m_fileSlotGate.Arm();
 	const int64_t callbackQpc = PerformanceCounterNow();
@@ -263,7 +267,8 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			meta.filePaused = timing.paused;
 			meta.fileMotionOff = motionOff;
 			meta.fileDiscontinuity = timing.discontinuity;
-			meta.hasHdr10Plus = ConsumePendingHdr10Plus(meta.hdr10Plus);
+			meta.hasHdr10Plus = sampleHasHdr10Plus;
+			meta.hdr10Plus = sampleHdr10Plus;
 			meta.fileNominalRange = timing.fileNominalRange;
 
 			// Insert metadata before push_back; track `pushed` so any subsequent throw pops the

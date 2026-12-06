@@ -655,7 +655,11 @@ namespace VPRendererFilter
 	{
 		CComQIPtr<IMediaSideData> sideData(sample);
 		if (!sideData)
+		{
+			// Clear per-sample dynamic metadata (HDR10+, DV) while keeping static HDR10 in m_detector.
+			m_sideData.Update(nullptr, nullptr);
 			return;
+		}
 		if (m_sideData.Update(&GetSampleSideData, sideData.p))
 		{
 			const HDRData& hdr = m_sideData.StaticHdr();
@@ -1041,6 +1045,8 @@ namespace VPRendererFilter
 			VideoFrame frame(buffer->Data(), ++m_frameCounter, now, buffer);
 			if (m_sideData.Last().hasHdr10Plus)
 				VpvCalls::NoteNextFrameHdr10Plus(renderer.get(), m_sideData.Last().hdr10Plus);
+			else
+				VpvCalls::ClearPendingHdr10Plus(renderer.get());
 			VpvCalls::OnTimedVideoFrame(renderer.get(), frame, timing);
 			buffer->Release();   // VP holds its own reference while queued
 

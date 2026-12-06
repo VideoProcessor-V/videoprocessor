@@ -372,11 +372,18 @@ namespace Vpv
 			const std::string subFile = VpNlsSubstituteFilename(nlsRule.filename);
 			if (subFile.empty())
 			{
-				missingReason.clear();
+				ReleaseVpNlsHook(cachedHook, cachedKey, missingReason);
 				return submittedNls;
 			}
+			char tplBuf[128] = {};
+			std::snprintf(tplBuf, sizeof(tplBuf), "%dx%d|%dx%d|%.6f|%.6f|%d|",
+				templates.outputWidth, templates.outputHeight,
+				templates.sourceWidth, templates.sourceHeight,
+				templates.refreshHz, templates.sourceFps,
+				templates.sigmaDeltaGrids ? 1 : 0);
 			std::string key = subFile;
 			key.push_back('|');
+			key.append(tplBuf);
 			for (const auto& kv : fixedParams)
 			{
 				key.append(kv.first);
@@ -397,35 +404,21 @@ namespace Vpv
 				{
 					missingReason = subFile + " unavailable (" + (reason.empty() ? "not found" : reason) + ")";
 				}
+				else if (!CustomHookChain::ApplyTemplates(source, templates, fixedParams, reason))
+				{
+					missingReason = subFile + " template expansion failed (" + (reason.empty() ? "unresolved token" : reason) + ")";
+				}
 				else
 				{
-					for (const auto& kv : fixedParams)
+					const pl_hook* parsed = pl_mpv_user_shader_parse(d3d11->gpu, source.data(), source.size());
+					if (!parsed)
 					{
-						const std::string token = "{{" + kv.first + "}}";
-						size_t pos = 0;
-						while ((pos = source.find(token, pos)) != std::string::npos)
-						{
-							source.replace(pos, token.size(), kv.second);
-							pos += kv.second.size();
-						}
-					}
-					CustomHookChain::ApplyTemplates(source, templates);
-					if (source.find("{{") != std::string::npos)
-					{
-						missingReason = subFile + " has unresolved template parameters";
+						missingReason = subFile + " failed to parse";
 					}
 					else
 					{
-						const pl_hook* parsed = pl_mpv_user_shader_parse(d3d11->gpu, source.data(), source.size());
-						if (!parsed)
-						{
-							missingReason = subFile + " failed to parse";
-						}
-						else
-						{
-							VpRepeatReuse::TemporalShaderRegistry::Global().Note(parsed, source.data(), source.size());
-							cachedHook = parsed;
-						}
+						VpRepeatReuse::TemporalShaderRegistry::Global().Note(parsed, source.data(), source.size());
+						cachedHook = parsed;
 					}
 				}
 			}

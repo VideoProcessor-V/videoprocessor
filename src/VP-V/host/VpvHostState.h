@@ -219,7 +219,8 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(
 	const std::string&,
 	uint32_t&,
 	uint32_t&,
-	const OutputDepthPolicy::OutputDepthDecision*);
+	const OutputDepthPolicy::OutputDepthDecision*,
+	const MappingPolicy* = nullptr);
 
 namespace VpvHostBridgeStore
 {
@@ -895,9 +896,22 @@ struct VpvHostAccess::ImplState
 	std::atomic<int> activeLatencyMode{ static_cast<int>(VpSkeleton::Admission::LatencyMode::Standard) };
 	VpQueueTiming::LowLatency::LowLatencyScheduler lowLatencyScheduler;
 	VpQueueTiming::LowLatency::ScheduleDecision lastLowLatencyDecision;
-	std::atomic<bool> lastLowLatencyDropFrame{ false };
-	std::atomic<double> lastLowLatencyHoldMs{ 0.0 };
+	std::atomic<uint32_t> lastLowLatencyRepeatVsyncs{ 0u };
 	std::atomic<bool> lowLatencyDiscontinuityPending{ false };
+	bool llHasPtsToQpcOffset = false;
+	double llPtsToQpcOffsetSec = 0.0;
+	struct LowLatencyPaceAnchor
+	{
+		bool valid = false;
+		double anchorSourceQpcSec = 0.0;
+		double anchorVsyncQpcSec = 0.0;
+		double ptsToQpcOffsetSec = 0.0;
+		bool hasPtsOffset = false;
+		double maxHoldBoundSec = 0.0;
+		double ticksPerSec = 0.0;
+	};
+	mutable std::mutex llPaceMutex;
+	LowLatencyPaceAnchor llPaceAnchor;
 	mutable std::mutex lowLatencyStatusMutex;
 	std::string lowLatencyStatus;
 	// Wave B (T-A4): live temporal grain separation host connection (0 VRAM when Off/Original).
@@ -906,7 +920,7 @@ struct VpvHostAccess::ImplState
 	OutputDepthPolicy::NvapiLinkDepthBackend linkDepthBackend;
 	OutputDepthPolicy::CachedLinkDepthQuery linkDepthQuery{ &linkDepthBackend };
 	OutputDepthPolicy::OutputDepthDecision lastOutputDepthDecision;
-	int resolvedOutputBitDepth = 0;
+	std::atomic<int> resolvedOutputBitDepth{ 0 };
 	mutable std::mutex outputDepthStatusMutex;
 	std::string outputDepthStatus;
 	// Wave B (T-A6): per-frame HDR10+ ST 2094-40 dynamic metadata and measured luminance for DTM fallback.
@@ -1419,6 +1433,8 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	mutable std::mutex m_pendingHdr10PlusMutex;
 	bool m_hasPendingHdr10Plus = false;
 	Hdr10PlusMetadata m_pendingHdr10Plus;
+	// Wave B (T-A3): pending immediate frame drop when Competitive 0-frame queue was momentarily empty at PlanOutputs.
+	std::atomic<bool> m_pendingLowLatencyDrop{ false };
 	// Last member: unregisters before any state above is destroyed.
 	Vpv::Ingress::HostBinding m_ingressBinding;
 

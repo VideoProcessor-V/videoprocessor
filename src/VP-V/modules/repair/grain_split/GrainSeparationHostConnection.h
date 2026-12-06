@@ -15,6 +15,7 @@
 #include <libplacebo/renderer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -31,7 +32,7 @@ namespace Vpv
 
 			bool Active() const noexcept
 			{
-				return mode_ != GrainLevel::GrainSeparationMode::Off;
+				return mode_.load(std::memory_order_acquire) != GrainLevel::GrainSeparationMode::Off;
 			}
 
 			std::string StatusShown() const
@@ -52,7 +53,7 @@ namespace Vpv
 				cfg.mode = originalPathway
 					? GrainLevel::GrainSeparationMode::Off
 					: settings.grainSeparation;
-				mode_ = cfg.mode;
+				mode_.store(cfg.mode, std::memory_order_release);
 				const int sharePct = (std::max)(1, (std::min)(50, settings.grainSeparationStepdownShare));
 				cfg.stepdownShare = static_cast<double>(sharePct) / 100.0;
 				cfg.params.repeatGate = settings.grainSepRepeatGate;
@@ -68,6 +69,9 @@ namespace Vpv
 					ReleaseFallbacks(syncFallback);
 			}
 
+			// Note: prevBackwardFlowTex MUST be a current-to-previous (t -> t-1) RGBA32F flow texture
+			// with valid trust in .z > 0.0 (never forward t -> t+1 P3FieldSet::field). Pass nullptr when
+			// no backward flow texture is available so TemporalEstimator never warps in the wrong direction.
 			void OfferFrame(
 				const void* host,
 				const pl_frame& renderImage,
@@ -81,9 +85,9 @@ namespace Vpv
 				int motionEpoch,
 				bool motionEngineOn,
 				bool pairTrusted,
-				pl_tex flowTex)
+				pl_tex prevBackwardFlowTex)
 			{
-				if (mode_ == GrainLevel::GrainSeparationMode::Off)
+				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
 				GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule();
 				if (!gm)
@@ -95,20 +99,20 @@ namespace Vpv
 				offer.queueAhead = queueAhead;
 				offer.lowLatency = lowLatency;
 				if (discontinuity)
-					offer.reset = GrainLevel::Reset::Discontinuity;
+					offer.reset = GrainLevel::Reset::MotionEpoch;
 				else if (confirmedCut)
-					offer.reset = GrainLevel::Reset::HardCut;
+					offer.reset = GrainLevel::Reset::Cut;
 				else
 					offer.reset = GrainLevel::Reset::None;
 				offer.curEpoch = motionEpoch;
 				offer.engineOn = motionEngineOn;
-				offer.pairTrusted = pairTrusted;
-				if (flowTex != nullptr)
+				offer.pairTrusted = (prevBackwardFlowTex != nullptr) && pairTrusted;
+				if (prevBackwardFlowTex != nullptr)
 				{
-					offer.prevFlow.flowTex = flowTex;
+					offer.prevFlow.flowTex = prevBackwardFlowTex;
 					const pl_tex srcTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
 					const int srcW = srcTex ? srcTex->params.w : 0;
-					const int flowW = flowTex->params.w;
+					const int flowW = prevBackwardFlowTex->params.w;
 					offer.prevFlow.flowStepPx = (srcW > 0 && flowW > 0)
 						? (std::max)(1, (srcW + flowW / 2) / flowW)
 						: 16;
@@ -119,7 +123,7 @@ namespace Vpv
 
 			void ForgetHistory(const void* host) const
 			{
-				if (mode_ == GrainLevel::GrainSeparationMode::Off)
+				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 					return;
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
 					gm->ForgetTemporalHistory(host);
@@ -127,7 +131,7 @@ namespace Vpv
 
 			void SyncStatusAndFallbacks(const void* host, const SyncFallbackFn& syncFallback)
 			{
-				if (mode_ == GrainLevel::GrainSeparationMode::Off)
+				if (mode_.load(std::memory_order_acquire) == GrainLevel::GrainSeparationMode::Off)
 				{
 					ReleaseFallbacks(syncFallback);
 					return;
@@ -166,7 +170,7 @@ namespace Vpv
 
 			void Release(const void* host, const SyncFallbackFn& syncFallback)
 			{
-				mode_ = GrainLevel::GrainSeparationMode::Off;
+				mode_.store(GrainLevel::GrainSeparationMode::Off, std::memory_order_release);
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
 					gm->ForgetTemporalHistory(host);
 				ReleaseFallbacks(syncFallback);
@@ -187,7 +191,7 @@ namespace Vpv
 				lastNotice_.clear();
 			}
 
-			GrainLevel::GrainSeparationMode mode_ = GrainLevel::GrainSeparationMode::Off;
+			std::atomic<GrainLevel::GrainSeparationMode> mode_{ GrainLevel::GrainSeparationMode::Off };
 			mutable std::mutex statusMutex_;
 			std::string status_;
 			std::string lastNotice_;

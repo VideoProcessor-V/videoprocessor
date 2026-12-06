@@ -81,11 +81,12 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameSce
 	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
 	const std::string& displayBitDepth,
 	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources,
-	const OutputDepthPolicy::OutputDepthDecision* outputDepth)
+	const OutputDepthPolicy::OutputDepthDecision* outputDepth,
+	const MappingPolicy* activePolicy)
 {
 	const DisplayProfile displayProfile = BuildRendererDisplayProfile(
 		targetNits, renderBlackNits, transfer, primaries, displayBitDepth, outputDepth);
-	const MappingPolicy mappingPolicy = MappingPolicies::Default();
+	const MappingPolicy mappingPolicy = activePolicy ? *activePolicy : MappingPolicies::Default();
 	const pl_hdr_metadata mapped = MappingPolicies::ToLibplaceboHdrMetadata(
 		frameScene, displayProfile, mappingPolicy);
 	const bool sameMapping = MappingPolicies::SameHdrMetadataBits(mapped, imageHdr);
@@ -120,5 +121,5 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameSce
 	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources)
 {
 	return EvaluateSceneDisplayProfileShadow(frameScene, imageHdr, targetNits, renderBlackNits,
-		transfer, primaries, displayBitDepth, matchLoggedSources, mismatchLoggedSources, nullptr);
+		transfer, primaries, displayBitDepth, matchLoggedSources, mismatchLoggedSources, nullptr, nullptr);
 }

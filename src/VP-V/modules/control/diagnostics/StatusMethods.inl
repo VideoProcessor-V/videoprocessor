@@ -54,9 +54,10 @@ bool VpvHostAccess::RendererState::GetCalibrationOutput(
 				hz = MonitorRefreshHz(m_videoHwnd);
 			const bool limitedLevels =
 				impl->bill.EncodingLevels(impl->actualOutput.encoding) == PL_COLOR_LEVELS_LIMITED;
+			const int resolvedBits = impl->resolvedOutputBitDepth.load(std::memory_order_acquire);
 			const std::string effectiveBitDepth =
-				(!impl->pipelineSlots.OriginalPathway() && impl->resolvedOutputBitDepth > 0)
-					? std::to_string(impl->resolvedOutputBitDepth)
+				(!impl->pipelineSlots.OriginalPathway() && resolvedBits > 0)
+					? std::to_string(resolvedBits)
 					: impl->activeSettings.displayBitDepth;
 			return {
 				impl->negotiatedSwapchainFormat,
