@@ -77,6 +77,7 @@
 #include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/capture/CaptureHost.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
@@ -2638,13 +2639,54 @@ namespace Vpv
 		void SkeletonModule::SetExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
 			const std::vector<VpSkeleton::ProductId>& publishedOutside)
 		{
-			SetRaisingExternalDemand(host, owner, consumers, publishedOutside, std::string());   // a plain declaration raises nothing
+			SetRaisingExternalDemandWithAhead(host, owner, consumers, publishedOutside, std::string(), 0u, nullptr);   // a plain declaration raises nothing
 		}
 
-		// 15c-c8: the one entry writer. A raising entry (non-empty reason with a consumer) also moves raiseVersion_, so the host's next Begin
-		// reconciles its effective lane / store (render thread); a plain entry replacing a raising one withdraws the raise the same way.
 		void SkeletonModule::SetRaisingExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
 			const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason)
+		{
+			SetRaisingExternalDemandWithAhead(host, owner, consumers, publishedOutside, reason, 0u, nullptr);
+		}
+
+		const char* SkeletonModule::InternAheadConsumerLocked(const char* explicitName, const std::string& fallbackReason) const
+		{
+			std::string key;
+			if (explicitName != nullptr && explicitName[0] != '\0')
+				key = explicitName;
+			else if (!fallbackReason.empty())
+				key = fallbackReason;
+			else
+				return "external consumer";
+			const auto existing = internedAheadNames_.find(key);
+			if (existing != internedAheadNames_.end())
+				return existing->c_str();
+			constexpr size_t kMaxInternedAheadNames = kMaxExternalErasures;
+			if (internedAheadNames_.size() >= kMaxInternedAheadNames)
+				return "external consumer";
+			return internedAheadNames_.insert(std::move(key)).first->c_str();
+		}
+
+		void SkeletonModule::CollectExternalAheadDemands(const void* host, std::vector<VpSkeleton::AheadDemand>& out) const
+		{
+			std::lock_guard<std::mutex> lock(externalMutex_);
+			for (const ExternalEntry& e : external_)
+			{
+				if (e.host == host && e.aheadNeed > 0u)
+				{
+					VpSkeleton::AheadDemand ad;
+					ad.need = e.aheadNeed;
+					ad.consumer = (e.aheadBy != nullptr && e.aheadBy[0] != '\0') ? e.aheadBy : "external consumer";
+					out.push_back(ad);
+				}
+			}
+		}
+
+		// 15c-c8 + OD:1125: the one entry writer. A raising entry (non-empty reason with a consumer) also moves raiseVersion_, so the host's next Begin
+		// reconciles its effective lane / store (render thread); a plain entry replacing a raising one withdraws the raise the same way.
+		// Optional `aheadNeed` (> 0 when consumers is non-empty) feeds QueueWindow::DeriveWindow while preserving K#10's zero-alloc fast path when 0.
+		void SkeletonModule::SetRaisingExternalDemandWithAhead(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
+			const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason,
+			uint16_t aheadNeed, const char* aheadConsumer)
 		{
 			std::lock_guard<std::mutex> lock(externalMutex_);
 			ExternalEntry* entry = nullptr;
@@ -2662,9 +2704,18 @@ namespace Vpv
 			const bool wasRaising = RaisingLocked(*entry);
 			const std::string wasReason = entry->raise;
 			const bool wasWantsGpu = wasRaising && std::any_of(entry->consumers.begin(), entry->consumers.end(), ReadsGpuProduct);
+			const bool wasAhead = entry->aheadNeed > 0u;
+			const uint16_t effectiveAhead = consumers.empty() ? uint16_t(0) : aheadNeed;
 			entry->consumers = consumers;
 			entry->products = publishedOutside;
 			entry->raise = reason;
+			entry->aheadNeed = effectiveAhead;
+			entry->aheadBy = effectiveAhead > 0u ? InternAheadConsumerLocked(aheadConsumer, reason) : "";
+			const bool nowAhead = entry->aheadNeed > 0u;
+			if (nowAhead && !wasAhead)
+				externalAheadCount_.fetch_add(1u, std::memory_order_release);
+			else if (wasAhead && !nowAhead)
+				externalAheadCount_.fetch_sub(1u, std::memory_order_release);
 			const bool nowRaising = RaisingLocked(*entry);
 			const bool nowWantsGpu = nowRaising && std::any_of(entry->consumers.begin(), entry->consumers.end(), ReadsGpuProduct);
 			externalVersion_.fetch_add(1, std::memory_order_release);
@@ -2846,7 +2897,10 @@ namespace Vpv
 				if (external_[i].host == host)
 				{
 					raising = raising || RaisingLocked(external_[i]);
+					const bool hadAhead = external_[i].aheadNeed > 0u;
 					external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
+					if (hadAhead)
+						externalAheadCount_.fetch_sub(1u, std::memory_order_release);
 					++erased;
 				}
 				else
@@ -3068,7 +3122,10 @@ namespace Vpv
 				if (external_[i].host == host && external_[i].owner == owner)
 				{
 					const bool raising = RaisingLocked(external_[i]);
+					const bool hadAhead = external_[i].aheadNeed > 0u;
 					external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
+					if (hadAhead)
+						externalAheadCount_.fetch_sub(1u, std::memory_order_release);
 					externalVersion_.fetch_add(1, std::memory_order_release);
 					if (raising)
 						raiseVersion_.fetch_add(1, std::memory_order_release);   // withdrawn: the host's next Begin lowers the lane / store again
@@ -3098,7 +3155,11 @@ namespace Vpv
 						continue;
 					}
 					consumers.push_back(c);
-					wantsCameraFit = wantsCameraFit || ReadsCameraProduct(c);
+					// OD:1189: TD is reuse-only and must never start the motion engine via CameraFit on its own.
+					constexpr uint16_t kCameraTdConsumerId = static_cast<uint16_t>(
+						CameraLink::kCameraConsumerIdBase + static_cast<int>(CameraLink::CameraConsumer::TemporalDetail));
+					const bool startsCameraFit = ReadsCameraProduct(c) && c.id != kCameraTdConsumerId;
+					wantsCameraFit = wantsCameraFit || startsCameraFit;
 				}
 				for (VpSkeleton::ProductId p : e.products)
 				{
@@ -4170,9 +4231,12 @@ namespace Vpv
 			// registered in every skeleton: no frame of a keep-0 product would leave before seal - 6; L-CORE: released at the next seal).
 			t.history = VpSkeleton::HistoryTermOf(nullptr, 0u);
 			t.wired = uint8_t(t.wired | VpSkeleton::QueueWindowTerms::kHistory);
-			// The active ahead consumers' declared needs (L-CORE accessor); none declared = fed, no consumer (aheadCompute 0 / NoConsumer).
-			// K#10: fast lock-free zero-alloc path when no owner fill declares an ahead depth.
-			if (!memo->HasAheadDemands())
+			// The active ahead consumers' declared needs (L-CORE accessor + external consumer ahead demands);
+			// none declared = fed, no consumer (aheadCompute 0 / NoConsumer).
+			// K#10: fast lock-free zero-alloc path when neither owner fills nor external consumers declare an ahead depth.
+			const bool hasMemoAhead = memo->HasAheadDemands();
+			const bool hasExternalAhead = externalAheadCount_.load(std::memory_order_acquire) != 0u;
+			if (!hasMemoAhead && !hasExternalAhead)
 			{
 				t.aheadNeed = 0;
 				t.aheadNeedBy = "";
@@ -4181,15 +4245,20 @@ namespace Vpv
 			else
 			{
 				std::vector<VpSkeleton::AheadDemand> demands;
-				for (const VpSkeleton::SkeletonMemo::AheadDemand& d : memo->ActiveAheadDemands())
+				if (hasMemoAhead)
 				{
-					VpSkeleton::AheadDemand ad;
-					ad.need = d.depth;
-					// GF-P1 AHEAD-DECL call site (GF-P2b): the requester's name (OwnerFill::aheadBy, a static string) reaches the window's existing
-					// ceiling notice ("ahead compute 6 (by X; ceiling 6)"); an unnamed request keeps the form wording.
-					ad.consumer = d.by != nullptr ? d.by : (d.form != 0 ? "owner fill (GPU)" : "owner fill (CPU)");
-					demands.push_back(ad);
+					for (const VpSkeleton::SkeletonMemo::AheadDemand& d : memo->ActiveAheadDemands())
+					{
+						VpSkeleton::AheadDemand ad;
+						ad.need = d.depth;
+						// GF-P1 AHEAD-DECL call site (GF-P2b): the requester's name (OwnerFill::aheadBy, a static string) reaches the window's existing
+						// ceiling notice ("ahead compute 6 (by X; ceiling 6)"); an unnamed request keeps the form wording.
+						ad.consumer = d.by != nullptr ? d.by : (d.form != 0 ? "owner fill (GPU)" : "owner fill (CPU)");
+						demands.push_back(ad);
+					}
 				}
+				if (hasExternalAhead)
+					CollectExternalAheadDemands(host, demands);
 				VpSkeleton::SetAheadConsumers(t, demands);
 			}
 			const uint16_t prevAhead = memo->Window().aheadCompute;

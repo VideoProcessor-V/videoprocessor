@@ -219,6 +219,7 @@ namespace TdV2
 		declaredHost_ = nullptr;
 		declaredDemand_ = nullptr;
 		faceDeclared_ = false;
+		aheadDeclared_ = 0;
 		declaredErasures_ = 0;
 	}
 
@@ -229,6 +230,7 @@ namespace TdV2
 		Withdraw();
 		const bool wasActive = active_.exchange(false);
 		mode_ = Mode::Off;
+		usableLeadE_ = 0;
 		input_ = TdHostFrameInput();
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
@@ -249,18 +251,20 @@ namespace TdV2
 			Release();
 	}
 
-	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted)
+	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, uint16_t requestedAhead)
 	{
 		if (demand == nullptr || f.host == nullptr)
 			return;
 		const uint64_t erasures = demand->ExternalErasures(f.host);
-		if (declaredHost_ == f.host && declaredDemand_ == demand && faceDeclared_ == faceWanted && declaredErasures_ == erasures)
+		if (declaredHost_ == f.host && declaredDemand_ == demand && faceDeclared_ == faceWanted &&
+			aheadDeclared_ == requestedAhead && declaredErasures_ == erasures)
 			return;
 		if (declaredHost_ != nullptr)
-			Withdraw();   // another renderer, another face state, or an erased entry: one entry per module, never a dangling owner
+			Withdraw();   // another renderer, another face/ahead state, or an erased entry: one entry per module, never a dangling owner
 		VpSkeleton::ConsumerDecl d;
 		d.id = kConsumerId;
-		d.name = "temporal detail (shared products read path)";
+		d.name = "temporal detail";
+		d.aheadDepth = static_cast<uint8_t>((std::min<uint16_t>)(requestedAhead, VpSkeleton::kAheadCeiling));
 		VpSkeleton::AddConsume(d, VpSkeleton::kQualityPattern, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kCodingEvidence, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kFocusMap, 0);
@@ -270,11 +274,14 @@ namespace TdV2
 		consumers.push_back(d);
 		consumers.push_back(CameraLink::DeclarationOf(CameraLink::CameraConsumer::TemporalDetail));
 		const uint64_t before = demand->ExternalErasures(f.host);   // read BEFORE the declaration: an erase that races it moves the count
-		demand->SetRaisingExternalDemand(f.host, this, consumers, std::vector<VpSkeleton::ProductId>(), std::string("temporal detail"));
+		demand->SetRaisingExternalDemandWithAhead(
+			f.host, this, consumers, std::vector<VpSkeleton::ProductId>(),
+			std::string("temporal detail"), requestedAhead, "temporal detail");
 		declaredHost_ = f.host;
 		declaredDemand_ = demand;
 		demandInjected_ = f.demand != nullptr;
 		faceDeclared_ = faceWanted;
+		aheadDeclared_ = requestedAhead;
 		declaredErasures_ = before;
 		++declarations_;
 	}
@@ -353,11 +360,39 @@ namespace TdV2
 		in.wiredToLiveRenderer = true;
 		snapshot_ = BuildLiveTdProductSnapshot(in);
 
+		const int requestedAhead = ClampLookaheadFrames(rs.lookaheadFrames);
+		int usableLead = 0;
+		std::string boundBy;
+		const VpSkeleton::QueueWindowBoard* const board = f.windowBoard != nullptr
+			? f.windowBoard
+			: (demand != nullptr ? demand->WindowBoardOf(f.host) : nullptr);
+		VpSkeleton::QueueWindow window;
+		if (board != nullptr && board->Read(&window))
+		{
+			usableLead = (std::min)(requestedAhead, static_cast<int>(window.aheadCompute));
+			if (usableLead < requestedAhead)
+			{
+				if (window.aheadBinding == VpSkeleton::AheadBinding::Budget)
+					boundBy = "budget";
+				else if (window.aheadBinding == VpSkeleton::AheadBinding::Ceiling)
+					boundBy = "ceiling";
+				else
+					boundBy = "queue/budget";
+			}
+		}
+		else
+		{
+			usableLead = 0;
+			boundBy = "queue/budget";
+		}
+		usableLeadE_ = usableLead;
+
 		TdCtrlIStatusInput st;
 		st.settings = rs;
 		st.originalPathway = false;
 		st.wiredToLiveRenderer = true;
-		st.usableLeadE = 0;   // the read path asks for no look-ahead lead (aheadDepth 0)
+		st.usableLeadE = usableLeadE_;
+		st.aheadBoundBy = boundBy;
 		st.standIns = &standIns_;
 		status_ = FormatTdCtrlIStatus(st);
 		status_ += std::string(" | products: ") + QualityPattern::StatusText(view) + ", coding evidence: " +
@@ -376,7 +411,9 @@ namespace TdV2
 
 	void TdHostConnection::OnFrameLive(const Frame& f)
 	{
-		const TdV2RuntimeSettings rs = f.settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*f.settings) : TdV2RuntimeSettings();
+		TdV2RuntimeSettings rs = f.settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*f.settings) : TdV2RuntimeSettings();
+		if (f.lookaheadFrames != 0)
+			rs.lookaheadFrames = ClampLookaheadFrames(f.lookaheadFrames);
 		const Config config = BuildTdV2Config(rs, f.originalPathway);   // Original -> Mode::Off
 		const TdDependencyActivation dep = ResolveTdDependencies(rs, f.originalPathway, true);
 		if (f.settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane)
@@ -390,7 +427,7 @@ namespace TdV2
 			TdProducts::AddRequestingHost();   // once per activation; Release() takes it back
 		mode_ = rs.mode;
 		standIns_.Reset();
-		EnsureDemand(f, demand, faceWanted);
+		EnsureDemand(f, demand, faceWanted, static_cast<uint16_t>(rs.lookaheadFrames));
 		ReadProducts(f, demand, faceWanted, rs);
 		PublishStatus();
 	}

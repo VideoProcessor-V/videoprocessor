@@ -18,6 +18,8 @@
 // Header-only, C++14/17, no Windows headers.
 #pragma once
 
+#include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductContracts.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
@@ -80,11 +82,27 @@ namespace TdV2
 		return "unknown";
 	}
 
+	// OD:1125: 6-ahead is an option alongside the designed 4-ahead (no bare depth literals).
+	constexpr int kLookaheadFramesDefault = DelayBudget::kDesignDepth;
+	constexpr int kLookaheadFramesExtended = static_cast<int>(VpSkeleton::kAheadCeiling);
+	static_assert(kLookaheadFramesExtended >= kLookaheadFramesDefault, "ahead ceiling must be at least design depth");
+
+	inline bool IsValidLookaheadFrames(int frames)
+	{
+		return frames == kLookaheadFramesDefault || frames == kLookaheadFramesExtended;
+	}
+
+	inline int ClampLookaheadFrames(int frames)
+	{
+		return frames >= kLookaheadFramesExtended ? kLookaheadFramesExtended : kLookaheadFramesDefault;
+	}
+
 	struct TdV2RuntimeSettings
 	{
 		// Main VP-V > Repair > Main > Temporal detail keys
 		Mode mode = Mode::Off;
 		ResidualMode residualMode = ResidualMode::Cell;
+		int lookaheadFrames = kLookaheadFramesDefault; // OD:1125: kDesignDepth (4) default, or kAheadCeiling (6) option
 		double limitKappa = kPixelBoundKappaDefault; // TD-U3 / Owner D3: strict default 1.0, range [1.0, 3.0]
 		Preset preset = Preset::RealTime;            // Harness-only default "realtime"
 		OverlayMode overlay = OverlayMode::Off;
@@ -150,7 +168,7 @@ namespace TdV2
 	{
 		const std::string k = Detail::NormalizeChoiceToken(key);
 		const std::string vNum = Detail::NormalizeSettingToken(value);
-		const std::string v = (k == "td_limit_kappa") ? vNum : Detail::NormalizeChoiceToken(value);
+		const std::string v = (k == "td_limit_kappa" || k == "td_lookahead_frames") ? vNum : Detail::NormalizeChoiceToken(value);
 		problem.clear();
 
 		if (k == "temporal_detail")
@@ -166,6 +184,15 @@ namespace TdV2
 			if (v == "cell") { settings.residualMode = ResidualMode::Cell; return true; }
 			if (v == "strict") { settings.residualMode = ResidualMode::Strict; return true; }
 			problem = "invalid td_mode value '" + value + "' (expected cell|strict)";
+			return false;
+		}
+		if (k == "td_lookahead_frames")
+		{
+			const std::string tokDefault = std::to_string(kLookaheadFramesDefault);
+			const std::string tokExtended = std::to_string(kLookaheadFramesExtended);
+			if (v == tokDefault) { settings.lookaheadFrames = kLookaheadFramesDefault; return true; }
+			if (v == tokExtended) { settings.lookaheadFrames = kLookaheadFramesExtended; return true; }
+			problem = "invalid td_lookahead_frames value '" + value + "' (expected " + tokDefault + "|" + tokExtended + ")";
 			return false;
 		}
 		if (k == "td_limit_kappa")
@@ -449,6 +476,9 @@ namespace TdV2
 		bool hasCodecModelPb = false;        // True only when real Field B CodecModel prediction P_B is available
 		TdTier tier = TdTier::Full;
 		int usableLeadE = VpMotion::LaneAhead::kDepthTarget;
+		// Optional: why usableLeadE fell short of requested lookaheadFrames (e.g. "queue/budget", "budget", "ceiling").
+		// Empty defaults to "queue/budget" whenever usableLeadE < requested.
+		std::string aheadBoundBy;
 		bool lateCarried = false;
 		bool lateExpired = false;
 		int lateStreak = 0;
@@ -465,7 +495,7 @@ namespace TdV2
 				: "Temporal detail v2: off (library ready, not wired to live renderer yet - connects at Wave 4-6 integration)";
 
 		const int ceiling = static_cast<int>(VpSkeleton::kAheadCeiling);
-		const int target = VpMotion::LaneAhead::kDepthTarget;
+		const int requested = ClampLookaheadFrames(in.settings.lookaheadFrames);
 		const int clampedE = (std::max)(0, (std::min)(ceiling, in.usableLeadE));
 		const double effKappa = ClampPixelBoundKappa(in.settings.limitKappa);
 		std::ostringstream kappaOss;
@@ -491,7 +521,12 @@ namespace TdV2
 		if (in.settings.overlay != OverlayMode::Off)
 			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay));
 		line += ", tier=" + std::string(TdTierName(in.tier));
-		line += ", lead E=" + std::to_string(clampedE) + "/" + std::to_string(target);
+		line += ", lead E=" + std::to_string(clampedE) + "/" + std::to_string(requested);
+		if (clampedE < requested)
+		{
+			const char* const bound = !in.aheadBoundBy.empty() ? in.aheadBoundBy.c_str() : "queue/budget";
+			line += " (" + std::to_string(clampedE) + " of " + std::to_string(requested) + " ahead, bound by " + bound + ")";
+		}
 
 		if (in.lateExpired)
 		{

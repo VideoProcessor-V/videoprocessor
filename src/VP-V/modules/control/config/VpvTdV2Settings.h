@@ -11,6 +11,7 @@
 
 #include "VpvRendererFields.h"
 
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 
 #include <cstddef>
@@ -19,12 +20,13 @@
 
 namespace VpvTdV2Settings
 {
-	// One profile key and the renderer field that stores it (text, or the one numeric key td_limit_kappa).
+	// One profile key and the renderer field that stores it (text, numeric double, or integer key such as td_lookahead_frames).
 	struct FieldRef
 	{
 		const char* key;
 		std::string VpvRenderer::Fields::* text;
 		double VpvRenderer::Fields::* number;
+		int VpvRenderer::Fields::* integer = nullptr;
 	};
 
 	inline const FieldRef* Fields(size_t& count)
@@ -72,13 +74,15 @@ namespace VpvTdV2Settings
 	{
 		if (r.text != nullptr)
 			return f.*(r.text);
+		if (r.integer != nullptr)
+			return std::to_string(f.*(r.integer));
 		char buf[40];
 		std::snprintf(buf, sizeof(buf), "%.17g", f.*(r.number));
 		return std::string(buf);
 	}
 
 	// Validates `raw` with TdV2::ParseTdV2Settings and, only when valid, stores it into the field
-	// (text keys keep the normalized choice token, td_limit_kappa stores the parsed number).
+	// (text keys keep the normalized choice token, numeric/integer keys store their parsed value).
 	// Returns false with the parser's diagnostic otherwise; the field is untouched.
 	inline bool Assign(VpvRenderer::Fields& f, const FieldRef& r, const std::string& raw, std::string& problem)
 	{
@@ -87,9 +91,28 @@ namespace VpvTdV2Settings
 			return false;
 		if (r.text != nullptr)
 			f.*(r.text) = TdV2::Detail::NormalizeChoiceToken(raw);
+		else if (r.integer != nullptr)
+			f.*(r.integer) = scratch.lookaheadFrames;
 		else
 			f.*(r.number) = scratch.limitKappa;
 		return true;
+	}
+
+	// Clamps an arbitrary look-ahead frame count to the valid TD options (kDesignDepth or kAheadCeiling).
+	inline int ClampLookaheadFrames(int frames)
+	{
+		return TdV2::ClampLookaheadFrames(frames);
+	}
+
+	// Validates `frames` through TdV2::ParseTdV2Settings("td_lookahead_frames", ...); invalid values keep the
+	// design default (DelayBudget::kDesignDepth) and append the parser's diagnostic to `problems`.
+	inline int ResolveLookaheadFrames(int frames, std::string* problems = nullptr)
+	{
+		TdV2::TdV2RuntimeSettings scratch;
+		std::string problem;
+		if (!TdV2::ParseTdV2Settings("td_lookahead_frames", std::to_string(frames), scratch, problem) && problems != nullptr)
+			*problems += (problems->empty() ? "" : "; ") + problem;
+		return scratch.lookaheadFrames;
 	}
 
 	// The engine-facing settings of a renderer profile: every key passes through the module parser
@@ -105,6 +128,14 @@ namespace VpvTdV2Settings
 			if (!TdV2::ParseTdV2Settings(refs[i].key, ValueOf(f, refs[i]), s, problem) && problems != nullptr)
 				*problems += (problems->empty() ? "" : "; ") + problem;
 		}
+		return s;
+	}
+
+	// Overload carrying an explicit look-ahead depth (kDesignDepth or kAheadCeiling) through the module parser.
+	inline TdV2::TdV2RuntimeSettings ToTdV2RuntimeSettings(const VpvRenderer::Fields& f, int lookaheadFrames, std::string* problems = nullptr)
+	{
+		TdV2::TdV2RuntimeSettings s = ToTdV2RuntimeSettings(f, problems);
+		s.lookaheadFrames = ResolveLookaheadFrames(lookaheadFrames, problems);
 		return s;
 	}
 
