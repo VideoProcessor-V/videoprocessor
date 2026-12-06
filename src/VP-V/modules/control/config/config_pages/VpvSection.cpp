@@ -95,6 +95,7 @@ namespace Vpv
 		{
 			auto* label = new QLabel;
 			label->setObjectName(objectName);
+			label->setWordWrap(true);
 			QFont font = label->font();
 			font.setBold(true);
 			label->setFont(font);
@@ -1015,6 +1016,7 @@ namespace Vpv
 			layout->addLayout(row);
 			auto* steps = new QLabel(QStringLiteral("Steps: ") + positions.join(QStringLiteral(" / ")));
 			steps->setObjectName(ObjectName(prefix + QStringLiteral(".steps")));
+			steps->setWordWrap(true);
 			layout->addWidget(steps);
 			t.name = Bold(ObjectName(prefix + QStringLiteral(".name")));
 			t.description = Help(QString());
@@ -4231,10 +4233,18 @@ namespace Vpv
 		// and the tab rows scroll instead of widening the page.
 		void FitWidth(QWidget* root)
 		{
+			// GENERAL-REF: UI layout budget for the 760x540 minimum dialog minus the 168px sidebar (~592px, ~558px scroll viewport,
+			// ~520px card interior; not video resolution). Derive the combo, label-wrap, and radio-stack thresholds from that budget.
+			constexpr int kComboMinChars = 10;     // ~95px: fits two combos + labels inside the 558px viewport
+			constexpr int kLabelWrapChars = 40;    // ~240px at 9pt UI font: wraps prose before card edges
+			constexpr int kLabelWrapPx = 340;      // ~60% of 558px viewport (~65% of 520px card interior)
+			constexpr int kRadioStackPx = 360;     // ~65% of 558px viewport: stacks multi-radio rows before overflow
 			for (QComboBox* combo : root->findChildren<QComboBox*>())
 			{
 				combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-				combo->setMinimumContentsLength(14);
+				const int cur = combo->minimumContentsLength();
+				if (cur <= 0 || cur > kComboMinChars)
+					combo->setMinimumContentsLength(kComboMinChars);
 			}
 			for (QTabWidget* tabs : root->findChildren<QTabWidget*>())
 			{
@@ -4242,15 +4252,16 @@ namespace Vpv
 				tabs->tabBar()->setExpanding(false);
 			}
 			for (QLabel* label : root->findChildren<QLabel*>())
-				if (label->text().size() > 60 && !label->wordWrap()) label->setWordWrap(true);
-			// A row of choice buttons wider than half the page stacks them (the same buttons, top to bottom).
+				if (!label->wordWrap() && (label->text().size() > kLabelWrapChars || label->sizeHint().width() > kLabelWrapPx))
+					label->setWordWrap(true);
+			// A row of choice buttons wider than ~65% of the minimum viewport stacks them top to bottom.
 			QList<QHBoxLayout*> wide;
 			for (QHBoxLayout* row : root->findChildren<QHBoxLayout*>())
 			{
 				int radios = 0;
 				for (int i = 0; i < row->count(); ++i)
 					radios += qobject_cast<QRadioButton*>(row->itemAt(i)->widget()) ? 1 : 0;
-				if (radios >= 2 && row->minimumSize().width() >= 420) wide << row;
+				if (radios >= 2 && (std::max)(row->minimumSize().width(), row->sizeHint().width()) >= kRadioStackPx) wide << row;
 			}
 			for (QHBoxLayout* row : wide)
 			{
@@ -4435,6 +4446,7 @@ namespace Vpv
 				"QLabel[vpvCardHeading=\"true\"] { font-size: 14px; font-weight: 650; }\n"
 				"QLabel[vpvSetBy=\"true\"] { font-size: 11px; }\n"
 				"QTabWidget[vpvSubTabs=\"true\"]::pane { border: 0; background: transparent; }\n"
+				"QTabWidget[vpvSubTabs=\"true\"] > QTabBar::tab { min-width: 0px; padding: 6px 10px; }\n"
 				"QTabWidget[vpvUnitsTabs=\"true\"]::pane { border: 0; background: transparent; }\n"
 				"QTabWidget[vpvUnitsTabs=\"true\"] > QTabBar::tab { min-width: 0px; padding: 6px 10px; }\n"
 				"QWidget[vpvSection=\"true\"] QLabel[vpvOriginalNote=\"true\"] { padding: 8px; border-radius: 5px; }\n"
@@ -4469,6 +4481,7 @@ namespace Vpv
 			"QLabel[vpvSetBy=\"true\"] { color: #8fa6bb; font-size: 11px; }\n"
 			"QLabel[vpvSetBy=\"true\"]:disabled { color: #6f8396; }\n"
 			"QTabWidget[vpvSubTabs=\"true\"]::pane { border: 0; background: transparent; }\n"
+			"QTabWidget[vpvSubTabs=\"true\"] > QTabBar::tab { min-width: 0px; padding: 6px 10px; }\n"
 			"QTabWidget[vpvUnitsTabs=\"true\"]::pane { border: 0; background: transparent; }\n"
 			"QTabWidget[vpvUnitsTabs=\"true\"] > QTabBar::tab { min-width: 0px; padding: 6px 10px; }\n"
 			"QWidget[vpvSection=\"true\"] QLabel[vpvOriginalNote=\"true\"] { background: #3a2a10; color: #ffd58a; padding: 8px; border-radius: 5px; }\n"
@@ -5299,7 +5312,7 @@ namespace Vpv
 			// (its tiers, switches and the VP rows it hosts) is disabled; Bill's own settings are on his
 			// pages and none of them is on this page (organisation pass 2).
 			for (const QPointer<QWidget>& w : state->own)
-				if (w) w->setEnabled(vpvOn);
+				if (w) w->setEnabled(vpvOn && !w->property("contentGateIgnored").toBool());
 			for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
 				if (tab) tab->setEnabled(vpvOn);
 			if (contentPtr) contentPtr->setEnabled(vpvOn);

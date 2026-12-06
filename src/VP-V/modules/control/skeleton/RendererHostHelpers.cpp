@@ -132,8 +132,14 @@ namespace Vpv
 			auto descriptions = h.customHooks.ActiveDescriptions(h.lowLatency);
 			// Owner 2026-12-05: the dither is always stated (the Original pathway keeps libplacebo's, no line).
 			if (!h.originalPathway)
+			{
+				const std::string& ditherMode =
+					(h.effectiveTemporalDither && !h.effectiveTemporalDither->empty())
+						? *h.effectiveTemporalDither
+						: h.activeSettings.temporalDither;
 				descriptions.push_back(TemporalDitherDefault::StatusLine(
-					h.activeSettings.temporalDither, h.customHooks.QuantizerLoaded()));
+					ditherMode, h.customHooks.QuantizerLoaded()));
+			}
 			// Stage 8-2: the blend's own line (what it is doing on this disc).
 			if (h.activeSettings.adaptiveDownscale)
 			{

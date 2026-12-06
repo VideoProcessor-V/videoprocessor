@@ -733,7 +733,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		shaderStatusMutex,
 		activeCustomShaders,
 		pipelineSlots.OriginalPathway(),
-		&detailPulse.LastP11CropNote()
+		&detailPulse.LastP11CropNote(),
+		&appliedTemporalDither
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 	// Hooks that did not load or were disabled at runtime (the chain republishes on every change): shown, never log-only.
@@ -827,15 +828,9 @@ namespace VpvLvrHelpers
 		image.repr.bits.bit_shift = repr.bitShift;
 	}
 
-	// IN-A-04. 1: uploaded P010 from Bill's CPU formatter. -1: ARGB / BGRA, Bill's native 8-bit upload takes the frame (return 0
-	// to the caller). 0: nothing worked, the caller aborts the frame as before.
-	inline int RgbCpuFallbackUpload(VpvHostAccess::ImplState& s, const VideoState& state,
-		const VpvHostAccess::ImplState::ConvertedPayload& payload, int width, int height, pl_frame& image)
+	inline bool UploadRgbCpuFallbackPlanes(VpvHostAccess::ImplState& s, const VideoState& state,
+		int width, int height, pl_frame& image)
 	{
-		if (GpuRgbUnpack::Is8Bit(Vpv::Capture::RawEncodingOf(payload)))
-			return -1;
-		if (!s.UnpackRgbOnCpu(payload, state))
-			return 0;
 		const size_t yStride = static_cast<size_t>(width) * 2;
 		const uint8_t* const yPtr = s.rgbCpuPixels.data();
 		struct pl_plane_data yData{};
@@ -860,7 +855,7 @@ namespace VpvLvrHelpers
 		uvData.component_map[1] = PL_CHANNEL_CR;
 		if (!pl_upload_plane(s.d3d11->gpu, &image.planes[0], &s.textures[0], &yData) ||
 			!pl_upload_plane(s.d3d11->gpu, &image.planes[1], &s.textures[1], &uvData))
-			return 0;
+			return false;
 		image.num_planes = 2;
 		for (int plane = 0; plane < 2; ++plane)
 		{
@@ -870,7 +865,19 @@ namespace VpvLvrHelpers
 		}
 		s.dejudderRgbLuma = nullptr;
 		s.drawRgbCpuFallback = true;
-		return 1;
+		return true;
+	}
+
+	// IN-A-04. 1: uploaded P010 from Bill's CPU formatter. -1: ARGB / BGRA, Bill's native 8-bit upload takes the frame (return 0
+	// to the caller). 0: nothing worked, the caller aborts the frame as before.
+	inline int RgbCpuFallbackUpload(VpvHostAccess::ImplState& s, const VideoState& state,
+		const VpvHostAccess::ImplState::ConvertedPayload& payload, int width, int height, pl_frame& image)
+	{
+		if (GpuRgbUnpack::Is8Bit(Vpv::Capture::RawEncodingOf(payload)))
+			return -1;
+		if (!s.UnpackRgbOnCpu(payload, state))
+			return 0;
+		return UploadRgbCpuFallbackPlanes(s, state, width, height, image) ? 1 : 0;
 	}
 
 	inline void ReleaseAdapter(void* ptr) noexcept
@@ -1866,6 +1873,49 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	ImplState* s = rs.FindImpl();
 	if (!s)
 		return;
+
+	// Native RGB formats (R10b / R10l / ARGB_8BIT / BGRA_8BIT) bypass Bill's conversion thread
+	// because IsNativeRgbUpload is true. When VP-V native_rgb_ingest is enabled, attach a RawRgb
+	// payload here (under m_queueMutex) so render and de-judder unpack them on the GPU through
+	// the same GpuRgbUnpack route as R12B / R12L / r210 without modifying Bill's renderer.
+	if (!queued.converted && queued.state && !queued.state->dolbyVisionTunnel &&
+		queued.frame.GetData() &&
+		IsNativeRgbUpload(queued.state->videoFrameEncoding, r.m_videoConversionOverride, queued.state->dolbyVisionTunnel) &&
+		GpuRgbUnpack::Supports(queued.state->videoFrameEncoding) &&
+		s->rgbGpuWanted.load(std::memory_order_acquire) &&
+		!s->rgbGpuFailed.load(std::memory_order_acquire))
+	{
+		auto raw = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>();
+		auto capture = std::make_shared<Vpv::Capture::PayloadExtension>();
+		queued.frame.SourceBufferAddRef();
+		const int held = ++*s->rawBuffersHeld;
+		int peak = s->rawBuffersPeak.load(std::memory_order_relaxed);
+		while (held > peak && !s->rawBuffersPeak.compare_exchange_weak(peak, held))
+		{
+		}
+		std::shared_ptr<std::atomic<int>> heldCounter = s->rawBuffersHeld;
+		capture->rawFrame = std::shared_ptr<VideoFrame>(
+			new VideoFrame(queued.frame),
+			[heldCounter](VideoFrame* f)
+			{
+				f->SourceBufferRelease();
+				delete f;
+				--*heldCounter;
+			});
+		capture->rawRowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(*queued.state));
+		capture->rawBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(*queued.state));
+		capture->rawEncoding = queued.state->videoFrameEncoding;
+		capture->captureEncoding = queued.state->videoFrameEncoding;
+		raw->contract = GpuRgbUnpack::Contract(queued.state->videoFrameEncoding);
+		const int rangeOverride =
+			s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+		capture->rawFullRange = Vpv::Capture::ResolveRawFullRange(
+			raw->contract.sampleRange == VideoFrameSampleRange::FULL,
+			rangeOverride);
+		capture->rawBt2020 = queued.state->colorspace == ColorSpace::BT_2020;
+		raw->extension = std::move(capture);
+		queued.converted = std::move(raw);
+	}
 
 	RendererExtension::IngressContext ic;
 	ic.host = s;
@@ -3352,6 +3402,24 @@ int VpvHostAccess::TryUploadRawOrDv(
 
 	if (!payloadRaw)
 	{
+		// R10b / R10l with native_rgb_ingest off (or after GPU unpack failure): Bill's native RGB
+		// path skips the conversion thread and D3D11 cannot upload packed 10-bit R10b/R10l directly
+		// via pl_upload_plane; convert to 2-plane P010 on the CPU instead.
+		if (nativeRgbUpload && !state.dolbyVisionTunnel &&
+			videoFrame.GetData() &&
+			!GpuRgbUnpack::Is8Bit(state.videoFrameEncoding) &&
+			GpuRgbUnpack::Supports(state.videoFrameEncoding))
+		{
+			if (s.UnpackRgbFrameOnCpu(videoFrame, state.videoFrameEncoding, state) &&
+				VpvLvrHelpers::UploadRgbCpuFallbackPlanes(s, state, width, height, image))
+			{
+				setIngressStatus("P010 (CPU conversion)");
+				return 1;
+			}
+			clearUploadedPlanes();
+			image.num_planes = 0;
+			return -1;
+		}
 		clearUploadedPlanes();
 		return 0;
 	}
@@ -3537,8 +3605,6 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	}
 	else
 	{
-		const bool nativeRgbUploaded = !state.dolbyVisionTunnel &&
-			image.repr.sys == PL_COLOR_SYSTEM_RGB;
 		// "GPU-unpacked RGB" is what the kernel produced this draw (drawUploadedRgbRaw), not that the payload is raw: a raw
 		// frame queued before a GPU failure is the CPU fallback's P010 or Bill's native upload, with their own repr.
 		const bool rgbRawUpload = !state.dolbyVisionTunnel && s && (rec ? rec->rgbRaw :
@@ -3554,7 +3620,26 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		}
 		else if (cpuFallbackRepr)
 		{
-			// The in-flight frame's P010 from Bill's formatter: its own levels and bits, the matrix Bill already set from the state.
+			// The in-flight frame's P010 from Bill's formatter: its own levels and bits; when Bill's
+			// nativeRgbUpload path had tagged repr.sys as RGB (R10b / R10l), restore the YCbCr matrix
+			// matching state.colorspace for the 2-plane P010 upload.
+			if (image.num_planes == 2 && image.repr.sys == PL_COLOR_SYSTEM_RGB)
+			{
+				switch (state.colorspace)
+				{
+				case ColorSpace::REC_601_525:
+				case ColorSpace::REC_601_576:
+				case ColorSpace::REC_601_625:
+					image.repr.sys = PL_COLOR_SYSTEM_BT_601;
+					break;
+				case ColorSpace::BT_2020:
+					image.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+					break;
+				default:
+					image.repr.sys = PL_COLOR_SYSTEM_BT_709;
+					break;
+				}
+			}
 			const VideoFrameFormatterOutputContract& cc = rec ? rec->cpuContract : s->drawRgbCpuContract;
 			image.repr.levels = cc.sampleRange == VideoFrameSampleRange::FULL
 				? PL_COLOR_LEVELS_FULL
@@ -3563,6 +3648,10 @@ void VpvHostAccess::FinishUploadedImageRepr(
 			image.repr.bits.color_depth = cc.colorDepth;
 			image.repr.bits.bit_shift = cc.bitShift;
 		}
+		// Compute AFTER cpuFallbackRepr restores image.repr.sys so R10b/R10l CPU P010 fallback is
+		// never misclassified as Bill's native RGB upload when applying source_range.
+		const bool nativeRgbUploaded = !state.dolbyVisionTunnel && !cpuFallbackRepr &&
+			image.repr.sys == PL_COLOR_SYSTEM_RGB;
 		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
 		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
 		// native-RGB, and GPU-RGB-unpack). RGB converted on the CPU to 4:2:0 was converted with

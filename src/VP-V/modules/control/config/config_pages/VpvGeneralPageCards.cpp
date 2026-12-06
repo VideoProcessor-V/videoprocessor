@@ -357,7 +357,7 @@ namespace Vpv
 			layout->setContentsMargins(0, 0, 0, 0);
 			layout->setSpacing(8);
 			if (QCheckBox* allowLan = kit.bindCheckField(
-				QStringLiteral("Allow LAN access to the VP-V RPC sidecar (projector test / calibration). Off: this PC only."),
+				QStringLiteral("Allow LAN access to VP-V RPC sidecar (off: this PC only)"),
 				QStringLiteral("vpv"), QStringLiteral("rpc_sidecar_allow_lan"), false))
 			{
 				allowLan->setToolTip(QStringLiteral(

@@ -46,8 +46,8 @@ namespace MotionAhead
 {
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
 		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses,
-		bool* outInPlaceAttempted = nullptr);
-	bool DecodeP1InPlace(const void* host, uint64_t seq);
+		bool* outInPlaceAttempted = nullptr, const VpvAnalysisLumaSource* source = nullptr);
+	bool DecodeP1InPlace(const void* host, uint64_t seq, const VpvAnalysisLumaSource* source = nullptr);
 	namespace detail
 	{
 		template <class...> struct P1DeferVoid { using type = void; };
@@ -79,11 +79,11 @@ namespace MotionAhead
 		template <class Engine> struct HasP1DeferCap<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadP1WaitSeq),
 			decltype(std::declval<Engine&>().motionAheadP1WaitPasses), decltype(std::declval<Engine&>().motionAheadP1BypassShown)>::type> : std::true_type {
 		};
-		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, std::true_type) {
-			return EvaluateP1Gate(h, seq, d, m, &e.motionAheadP1WaitSeq, &e.motionAheadP1WaitPasses, &w, &inPlaceAttempted);
+		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, const VpvAnalysisLumaSource* source, std::true_type) {
+			return EvaluateP1Gate(h, seq, d, m, &e.motionAheadP1WaitSeq, &e.motionAheadP1WaitPasses, &w, &inPlaceAttempted, source);
 		}
-		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine&, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, std::false_type) {
-			return EvaluateP1Gate(h, seq, d, m, nullptr, nullptr, &w, &inPlaceAttempted);
+		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine&, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, const VpvAnalysisLumaSource* source, std::false_type) {
+			return EvaluateP1Gate(h, seq, d, m, nullptr, nullptr, &w, &inPlaceAttempted, source);
 		}
 		template <class Engine> void ClearP1WaitImpl(Engine& e, std::true_type) {
 			e.motionAheadP1WaitSeq = 0;
@@ -137,8 +137,8 @@ namespace MotionAhead
 		template <class Engine> uint64_t LastBypassedSeq(const Engine& e) { return LastBypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
 		template <class Engine> void NoteP1BypassedSeq(Engine& e, uint64_t seq) { NoteP1BypassedSeqImpl(e, seq, HasP1LastBypassed<Engine>()); }
 		template <class Engine> void ClearP1BypassedSeq(Engine& e) { ClearP1BypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
-		template <class Engine> P1GateAction RunP1Gate(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted) {
-			return RunP1GateImpl(h, e, seq, d, m, w, inPlaceAttempted, HasP1DeferCap<Engine>());
+		template <class Engine> P1GateAction RunP1Gate(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, const VpvAnalysisLumaSource* source = nullptr) {
+			return RunP1GateImpl(h, e, seq, d, m, w, inPlaceAttempted, source, HasP1DeferCap<Engine>());
 		}
 		template <class Impl> void SyncP1DeferFallback(Impl& impl, bool b, uint64_t seq, unsigned long long p) {
 			SyncP1BypassImpl(impl, b, seq, p, HasP1DeferCap<decltype(impl.vectorEngine)>());
@@ -404,8 +404,9 @@ namespace MotionAhead
 				const size_t maxP1DeferPasses = static_cast<size_t>(MotionAhead::LeadCapTracker::kLeadCapRun);
 				unsigned long long p1WaitedPasses = 0;
 				bool p1InPlaceAttempted = false;
+				const VpvAnalysisLumaSource p1Source(prepared.source);
 				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
-					VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source), maxP1DeferPasses, p1WaitedPasses, p1InPlaceAttempted);
+					VpFrameAnalysis::P1EngineViewDiffersFromProducer(p1Source), maxP1DeferPasses, p1WaitedPasses, p1InPlaceAttempted, &p1Source);
 				if (p1Action == P1GateAction::Defer)
 				{
 					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
@@ -417,7 +418,7 @@ namespace MotionAhead
 				}
 				else if (p1Action == P1GateAction::SkipBypass)
 				{
-					if (!p1InPlaceAttempted && DecodeP1InPlace(&impl, ahead.sourceSequence))
+					if (!p1InPlaceAttempted && DecodeP1InPlace(&impl, ahead.sourceSequence, &p1Source))
 					{
 						p1DecodedInPlace = true;
 					}

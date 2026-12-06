@@ -2887,26 +2887,28 @@ namespace MotionAhead
 	{
 		enum class InPlaceP1Result : unsigned char { NoMemo, Decoded, Failed };
 
-		InPlaceP1Result DecodeP1InPlaceStatus(const void* host, uint64_t seq)
+		InPlaceP1Result DecodeP1InPlaceStatus(const void* host, uint64_t seq, const VpvAnalysisLumaSource* source = nullptr)
 		{
 			if (host == nullptr || seq == 0)
 				return InPlaceP1Result::NoMemo;
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
 			if (!fm.Valid())
 				return InPlaceP1Result::NoMemo;
+			if (source != nullptr && source->IsValid())
+				Vpv::FrameAnalysis::OfferP1CpuSource(host, seq, *source);
 			const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
 			return r.Ok() ? InPlaceP1Result::Decoded : InPlaceP1Result::Failed;
 		}
 	}
 
-	bool DecodeP1InPlace(const void* host, uint64_t seq)
+	bool DecodeP1InPlace(const void* host, uint64_t seq, const VpvAnalysisLumaSource* source)
 	{
-		return DecodeP1InPlaceStatus(host, seq) == InPlaceP1Result::Decoded;
+		return DecodeP1InPlaceStatus(host, seq, source) == InPlaceP1Result::Decoded;
 	}
 
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
 		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses,
-		bool* outInPlaceAttempted)
+		bool* outInPlaceAttempted, const VpvAnalysisLumaSource* source)
 	{
 		if (outWaitedPasses)
 			*outWaitedPasses = 0;
@@ -2938,7 +2940,7 @@ namespace MotionAhead
 				// Return SubmitDecodedInPlace when the render-thread owner fill succeeds so the walk visibly records the
 				// in-place decode fallback; if a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass)
 				// and flag *outInPlaceAttempted so RunQueueWalk does not invoke DecodeP1InPlace a second time on the same frame.
-				const InPlaceP1Result res = DecodeP1InPlaceStatus(host, seq);
+				const InPlaceP1Result res = DecodeP1InPlaceStatus(host, seq, source);
 				if (outInPlaceAttempted)
 					*outInPlaceAttempted = true;
 				if (res == InPlaceP1Result::Failed)

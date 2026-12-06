@@ -144,16 +144,74 @@ namespace
 			normKey == "quality";
 	}
 
+	std::vector<std::string> SectionNamesAllowingBom(const ConfigEditorCore::ConfigDocument& doc)
+	{
+		std::vector<std::string> result;
+		for (size_t i = 0; i < doc.lines.size(); ++i)
+		{
+			std::string raw = doc.lines[i];
+			if (i == 0 && raw.size() >= 3 &&
+				static_cast<unsigned char>(raw[0]) == 0xEF &&
+				static_cast<unsigned char>(raw[1]) == 0xBB &&
+				static_cast<unsigned char>(raw[2]) == 0xBF)
+			{
+				raw.erase(0, 3);
+			}
+			const std::string text = ConfigFile::Trim(ConfigEditorCore::ConfigDocument::StripComment(raw));
+			if (text.size() >= 2 && text.front() == '[' && text.back() == ']')
+				result.push_back(text.substr(1, text.size() - 2));
+		}
+		return result;
+	}
+
+	std::vector<std::pair<std::string, std::string>> SectionSettingsAllowingEquals(
+		const ConfigEditorCore::ConfigDocument& doc,
+		const std::string& wantedSection)
+	{
+		std::vector<std::pair<std::string, std::string>> result;
+		const std::string normalizedWanted = ConfigFile::NormalizeName(wantedSection);
+		bool inside = false;
+		for (size_t i = 0; i < doc.lines.size(); ++i)
+		{
+			std::string raw = doc.lines[i];
+			if (i == 0 && raw.size() >= 3 &&
+				static_cast<unsigned char>(raw[0]) == 0xEF &&
+				static_cast<unsigned char>(raw[1]) == 0xBB &&
+				static_cast<unsigned char>(raw[2]) == 0xBF)
+			{
+				raw.erase(0, 3);
+			}
+			const std::string text = ConfigFile::Trim(ConfigEditorCore::ConfigDocument::StripComment(raw));
+			if (text.size() >= 2 && text.front() == '[' && text.back() == ']')
+			{
+				inside = ConfigFile::NormalizeName(text.substr(1, text.size() - 2)) == normalizedWanted;
+				continue;
+			}
+			if (!inside || text.empty())
+				continue;
+			const size_t colon = text.find(':');
+			const size_t equal = text.find('=');
+			const size_t sep = colon == std::string::npos ? equal :
+				(equal == std::string::npos ? colon : (colon < equal ? colon : equal));
+			if (sep == std::string::npos)
+				continue;
+			const std::string key = ConfigFile::Trim(text.substr(0, sep));
+			if (!key.empty())
+				result.emplace_back(key, ConfigFile::Trim(text.substr(sep + 1)));
+		}
+		return result;
+	}
+
 	bool RejectBillOnlyRendererKeys(const ConfigEditorCore::ConfigDocument& doc, std::string& error)
 	{
-		const std::vector<std::string> sections = doc.SectionNames();
+		const std::vector<std::string> sections = SectionNamesAllowingBom(doc);
 		for (size_t s = 0; s < sections.size(); ++s)
 		{
 			const std::string& rawSection = sections[s];
 			const std::string normSection = ConfigFile::NormalizeName(rawSection);
 			if (normSection != "vprenderer" && normSection.rfind("vprenderer.", 0) != 0)
 				continue;
-			const std::vector<std::pair<std::string, std::string>> settings = doc.SectionSettings(rawSection);
+			const std::vector<std::pair<std::string, std::string>> settings = SectionSettingsAllowingEquals(doc, rawSection);
 			for (size_t i = 0; i < settings.size(); ++i)
 			{
 				const std::string normKey = ConfigFile::NormalizeName(settings[i].first);
@@ -218,22 +276,22 @@ namespace Vpv
 			// Preserve any keys already present in outDoc before migration, while allowing
 			// duplicate keys inside hostDoc to follow last-wins semantics (matching ConfigFile::Load).
 			std::set<std::pair<std::string, std::string>> preExisting;
-			const std::vector<std::string> outSections = outDoc.SectionNames();
+			const std::vector<std::string> outSections = SectionNamesAllowingBom(outDoc);
 			for (size_t i = 0; i < outSections.size(); ++i)
 			{
 				const std::string normOutSec = ConfigFile::NormalizeName(outSections[i]);
-				const std::vector<std::pair<std::string, std::string>> existing = outDoc.SectionSettings(outSections[i]);
+				const std::vector<std::pair<std::string, std::string>> existing = SectionSettingsAllowingEquals(outDoc, outSections[i]);
 				for (size_t j = 0; j < existing.size(); ++j)
 					preExisting.insert(std::make_pair(normOutSec, ConfigFile::NormalizeName(existing[j].first)));
 			}
 
 			bool migrated = false;
-			const std::vector<std::string> sections = hostDoc.SectionNames();
+			const std::vector<std::string> sections = SectionNamesAllowingBom(hostDoc);
 			for (size_t s = 0; s < sections.size(); ++s)
 			{
 				const std::string& section = sections[s];
 				const std::string normSection = ConfigFile::NormalizeName(section);
-				const std::vector<std::pair<std::string, std::string>> settings = hostDoc.SectionSettings(section);
+				const std::vector<std::pair<std::string, std::string>> settings = SectionSettingsAllowingEquals(hostDoc, section);
 				for (size_t k = 0; k < settings.size(); ++k)
 				{
 					const std::string& key = settings[k].first;

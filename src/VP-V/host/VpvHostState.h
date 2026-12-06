@@ -1010,6 +1010,7 @@ struct VpvHostAccess::ImplState
 	void EngageRgbCpuConversionRow();
 	void ReleaseRgbCpuConversionRow();
 	bool UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state);
+	bool UnpackRgbFrameOnCpu(const VideoFrame& frame, VideoFrameEncoding encoding, const VideoState& state);
 	bool UnpackDolbyVisionOnCpu(
 		const ConvertedPayload& payload,
 		int width,

@@ -656,13 +656,25 @@ bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, c
 		return false;
 	}
 	const Vpv::Capture::PayloadExtension* const raw = Vpv::Capture::RawOf(payload);
-	if (!raw || !raw->rawFrame || GpuRgbUnpack::Is8Bit(raw->rawEncoding) || !GpuRgbUnpack::Supports(raw->rawEncoding))
+	if (!raw || !raw->rawFrame)
+		return false;
+	return UnpackRgbFrameOnCpu(*raw->rawFrame, raw->rawEncoding, state);
+}
+
+bool VpvHostAccess::ImplState::UnpackRgbFrameOnCpu(const VideoFrame& frame, VideoFrameEncoding encoding, const VideoState& state)
+{
+	if (pipelineSlots.OriginalPathway())
+	{
+		ReleaseRgbCpuConversionRow();
+		return false;
+	}
+	if (GpuRgbUnpack::Is8Bit(encoding) || !GpuRgbUnpack::Supports(encoding))
 		return false;
 	try
 	{
 		const int frameWidth = state.displayMode ? static_cast<int>(state.displayMode->FrameWidth()) : 0;
 		const int frameHeight = state.displayMode ? static_cast<int>(state.displayMode->FrameHeight()) : 0;
-		const std::string signature = std::to_string(static_cast<int>(raw->rawEncoding)) + "|" + std::to_string(frameWidth) + "x" +
+		const std::string signature = std::to_string(static_cast<int>(encoding)) + "|" + std::to_string(frameWidth) + "x" +
 			std::to_string(frameHeight) + "|" + std::to_string(static_cast<int>(state.colorspace)) + "|" +
 			std::to_string(state.BytesPerRow());
 		if (!rgbCpuFormatter)
@@ -671,7 +683,7 @@ bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, c
 		{
 			rgbCpuFormatterSignature.clear();
 			VideoStateComPtr formatterState = new VideoState(state);
-			formatterState->videoFrameEncoding = raw->rawEncoding;
+			formatterState->videoFrameEncoding = encoding;
 			rgbCpuFormatter->OnVideoState(formatterState);
 			rgbCpuFormatterSignature = signature;
 		}
@@ -681,7 +693,7 @@ bool VpvHostAccess::ImplState::UnpackRgbOnCpu(const ConvertedPayload& payload, c
 			--rgbCpuTestFailLeft;
 		if (testFail && rgbCpuTestFailMode == 1)
 			throw std::runtime_error("VP_TEST_RGB_CPU_FAIL throw");
-		if (testFail || !rgbCpuFormatter->FormatVideoFrame(*raw->rawFrame, rgbCpuPixels.data()))
+		if (testFail || !rgbCpuFormatter->FormatVideoFrame(frame, rgbCpuPixels.data()))
 		{
 			// VPV-FALLBACK native-rgb-cpu-conversion: the row is engaged on the next line; the log is once per episode
 			if (!rgbCpuFalseLogged)

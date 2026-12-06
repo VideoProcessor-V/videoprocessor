@@ -521,7 +521,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     if (cr == ClaimResult::TooEarly || cr == ClaimResult::ReleasePending || cr == ClaimResult::OutOfRange) {
         pins.Unpin();
         out.why = "beyond the lane's slots";   // design s9.4 a: not LanePending (no worker will ever have it)
-        out.ownerMayFill = cr != ClaimResult::OutOfRange && (n.inputCount != 0 || st->ring->Find(seq, nullptr));   // inside the window the memo's own spot may hold it once its source is held
+        out.ownerMayFill = cr != ClaimResult::OutOfRange;   // inside the window the memo's own spot may hold it (e.g. via offered P1 CPU source)
         ++aheadBeyondSlots_;
         return out;
     }
@@ -558,6 +558,15 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         out.why = "slot still pinned by a reader of the previous frame";
         return out;
     }
+    // When frame_analysis_store=off and only lag-0 consumers raised the lane, st->ring does not hold ahead sources:
+    // unclaim cleanly (without poisoning the slot to Abandoned) and allow the module's CPU owner fill to run.
+    if (n.inputCount == 0 && !st->ring->Find(seq, nullptr)) {
+        pins.Unpin();
+        set.Unclaim(t);
+        out.why = "the frame's source is not held";
+        out.ownerMayFill = true;
+        return out;
+    }
     hdr.ancestors = scratch.ancestors;
     hdr.ancestorCount = scratch.ancestorCount;
     hdr.chainReduced = scratch.chainReduced;
@@ -583,6 +592,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
         LaneTicket a = t;
         set.Abandon(a);
         out.why = held ? "the fill refused" : "the frame's source is not held";
+        out.ownerMayFill = !held;
         return out;
     }
     VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the ahead live compute (recorded only when computed)

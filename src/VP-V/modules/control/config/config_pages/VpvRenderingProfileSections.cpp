@@ -2799,17 +2799,31 @@ namespace Vpv
     void RefreshVpvRenderingProfileState(QWidget* editorRoot, QWidget* profileFields,
         const QString& sectionPrefix, const QString& whenValue)
     {
-        const auto resolveWidget = [](QWidget* root, const QString& objectName) -> QWidget* {
-            if (!root) return nullptr;
-            if (QWidget* w = root->findChild<QWidget*>(objectName))
-                return w;
-            if (QObject* obj = root->findChild<QObject*>(objectName))
-                return qobject_cast<QWidget*>(obj->parent());
-            return nullptr;
+        const auto collectResolvedWidgets = [](QWidget* root, const QString& objectName, QList<QWidget*>& out) {
+            if (!root) return;
+            for (QObject* obj : root->findChildren<QObject*>(objectName))
+            {
+                QWidget* w = qobject_cast<QWidget*>(obj);
+                if (!w) w = qobject_cast<QWidget*>(obj->parent());
+                if (w && !out.contains(w))
+                    out.append(w);
+            }
         };
-        const auto findProfileWidget = [editorRoot, profileFields, &resolveWidget](const QString& objectName) -> QWidget* {
-            QWidget* found = resolveWidget(profileFields, objectName);
-            return found ? found : resolveWidget(editorRoot, objectName);
+        const auto findProfileWidget = [editorRoot, profileFields, &collectResolvedWidgets](const QString& objectName) -> QWidget* {
+            QList<QWidget*> matches;
+            collectResolvedWidgets(profileFields, objectName, matches);
+            if (!matches.isEmpty()) return matches.front();
+            collectResolvedWidgets(editorRoot, objectName, matches);
+            return matches.isEmpty() ? nullptr : matches.front();
+        };
+        const auto findContentGateWidgets = [editorRoot, profileFields, &sectionPrefix, &collectResolvedWidgets](const QString& key) -> QList<QWidget*> {
+            QList<QWidget*> matches;
+            const QString ctrlName = controlName(sectionPrefix, key);
+            collectResolvedWidgets(profileFields, ctrlName, matches);
+            collectResolvedWidgets(editorRoot, ctrlName, matches);
+            if (key == QStringLiteral("intent_content"))
+                collectResolvedWidgets(editorRoot, QStringLiteral("vpv.input.intent_content"), matches);
+            return matches;
         };
         const auto findProfileAction = [editorRoot, profileFields](const QString& objectName) -> QAction* {
             QAction* found = profileFields ? profileFields->findChild<QAction*>(objectName) : nullptr;
@@ -2821,7 +2835,7 @@ namespace Vpv
         if (sectionPrefix != QStringLiteral("vprenderer"))
             return;
         for (const QString& key : kContentGateKeys)
-            if (QWidget* widget = findProfileWidget(controlName(sectionPrefix, key)))
+            for (QWidget* widget : findContentGateWidgets(key))
                 if (widget->property("contentGateIgnored").toBool())
                 {
                     widget->setProperty("contentGateIgnored", false);
@@ -2851,15 +2865,18 @@ namespace Vpv
             const bool ignored = contentGated && cadenceFixes != QStringLiteral("off");
             for (const QString& key : kContentGateKeys)
             {
-                QWidget* widget = findProfileWidget(controlName(sectionPrefix, key));
-                if (!widget || !ignored) continue;
-                widget->setProperty("contentGateTooltip", widget->toolTip());
-                widget->setProperty("contentGateIgnored", true);
-                widget->setProperty("greyedOff", true);
-                widget->setEnabled(false);
-                widget->setToolTip(widget->toolTip() + QStringLiteral(
-                    "\n\nIgnored in this profile: its when: rule reads $content, which this setting changes, "
-                    "so the renderer keeps the value from outside this profile (cadence_class_fixes)."));
+                if (!ignored) continue;
+                for (QWidget* widget : findContentGateWidgets(key))
+                {
+                    if (!widget) continue;
+                    widget->setProperty("contentGateTooltip", widget->toolTip());
+                    widget->setProperty("contentGateIgnored", true);
+                    widget->setProperty("greyedOff", true);
+                    widget->setEnabled(false);
+                    widget->setToolTip(widget->toolTip() + QStringLiteral(
+                        "\n\nIgnored in this profile: its when: rule reads $content, which this setting changes, "
+                        "so the renderer keeps the value from outside this profile (cadence_class_fixes)."));
+                }
             }
         }
     }

@@ -1268,7 +1268,7 @@ bool sameCleanRec = (u_same_clean_rec > 0.5);
 bool bokehAllowL = (u_bokeh_mode > 0.5);
 bool realTimeLmOnly = (u_realtime_lm_only > 0.5);
 bool needAutoFocus = (u_has_explicit_focus < 0.5) && (u_coarse_only < 0.5) && (K > 0);
-bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5) && !realTimeLmOnly;
+bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5);
 
 int expFocusBits = int(round(texelFetch(cell_prior, cell, 0).y));
 bool cellFocusChange = ((expFocusBits & 1) != 0);
@@ -1489,7 +1489,7 @@ for (int sy = 0; sy < subY; ++sy)
                     if (okH) { cb2 = vec4(dbH, 1.0); cr2 = vec4(drH, 1.0); }
                 }
 
-                if (needProjIr && fullMaskH != 0 && cellGateMaskH == fullMaskH && (refValidMask & fullMaskH) == fullMaskH &&
+                if (needProjIr && fullMaskH != 0 && cellGateMaskMH == fullMaskH && (refValidMask & fullMaskH) == fullMaskH &&
                     !td_is_bad(cMHp.z) && !td_is_bad(cMHp.w))
                 {
                     vec2 rh0 = rMH0.zw;

@@ -250,11 +250,69 @@ bool hasAnyConfigProviders()
     return !ConfigPageHost::Detail::Registry().empty();
 }
 
+std::vector<std::string> sectionNamesAllowingBom(const ConfigEditorCore::ConfigDocument& document)
+{
+    std::vector<std::string> result;
+    for (size_t i = 0; i < document.lines.size(); ++i)
+    {
+        std::string raw = document.lines[i];
+        if (i == 0 && raw.size() >= 3 &&
+            static_cast<unsigned char>(raw[0]) == 0xEF &&
+            static_cast<unsigned char>(raw[1]) == 0xBB &&
+            static_cast<unsigned char>(raw[2]) == 0xBF)
+        {
+            raw.erase(0, 3);
+        }
+        const std::string text = ConfigFile::Trim(ConfigEditorCore::ConfigDocument::StripComment(raw));
+        if (text.size() >= 2 && text.front() == '[' && text.back() == ']')
+            result.push_back(text.substr(1, text.size() - 2));
+    }
+    return result;
+}
+
+std::vector<std::pair<std::string, std::string>> sectionSettingsAllowingEquals(
+    const ConfigEditorCore::ConfigDocument& document,
+    const std::string& wantedSection)
+{
+    std::vector<std::pair<std::string, std::string>> result;
+    const std::string normalizedWanted = ConfigFile::NormalizeName(wantedSection);
+    bool inside = false;
+    for (size_t i = 0; i < document.lines.size(); ++i)
+    {
+        std::string raw = document.lines[i];
+        if (i == 0 && raw.size() >= 3 &&
+            static_cast<unsigned char>(raw[0]) == 0xEF &&
+            static_cast<unsigned char>(raw[1]) == 0xBB &&
+            static_cast<unsigned char>(raw[2]) == 0xBF)
+        {
+            raw.erase(0, 3);
+        }
+        const std::string text = ConfigFile::Trim(ConfigEditorCore::ConfigDocument::StripComment(raw));
+        if (text.size() >= 2 && text.front() == '[' && text.back() == ']')
+        {
+            inside = ConfigFile::NormalizeName(text.substr(1, text.size() - 2)) == normalizedWanted;
+            continue;
+        }
+        if (!inside || text.empty())
+            continue;
+        const size_t colon = text.find(':');
+        const size_t equal = text.find('=');
+        const size_t sep = colon == std::string::npos ? equal :
+            (equal == std::string::npos ? colon : (std::min)(colon, equal));
+        if (sep == std::string::npos)
+            continue;
+        const std::string key = ConfigFile::Trim(text.substr(0, sep));
+        if (!key.empty())
+            result.emplace_back(key, ConfigFile::Trim(text.substr(sep + 1)));
+    }
+    return result;
+}
+
 std::map<std::string, std::map<std::string, std::string>> captureLifecycleSnapshot(
     const ConfigEditorCore::ConfigDocument& document)
 {
     std::map<std::string, std::map<std::string, std::string>> snapshot;
-    const std::vector<std::string> orderedSections = document.SectionNames();
+    const std::vector<std::string> orderedSections = sectionNamesAllowingBom(document);
     std::map<std::string, size_t> profileOrder;
     for (const std::string& section : orderedSections)
     {
@@ -264,7 +322,7 @@ std::map<std::string, std::map<std::string, std::string>> captureLifecycleSnapsh
         if (!profileGroup.empty())
             snapshot[section][kSnapshotSectionOrderKey] =
                 std::to_string(profileOrder[profileGroup]++);
-        for (const auto& setting : document.SectionSettings(section))
+        for (const auto& setting : sectionSettingsAllowingEquals(document, section))
             snapshot[section][setting.first] = setting.second;
     }
     return snapshot;
@@ -833,7 +891,7 @@ void VpvConfigDialog::writeSidecarKnown(const QString& section, const QString& k
     if (section.compare(QStringLiteral("vprenderer"), Qt::CaseInsensitive) != 0 &&
         section.compare(defaultRendererSectionName(), Qt::CaseInsensitive) == 0 &&
         vpvDoc_->RemoveKnown("vprenderer", keyStr.c_str()) &&
-        vpvDoc_->SectionSettings("vprenderer").empty())
+        sectionSettingsAllowingEquals(*vpvDoc_, "vprenderer").empty())
     {
         vpvDoc_->RemoveSection("vprenderer");
     }
@@ -848,7 +906,7 @@ void VpvConfigDialog::removeSidecarKnown(const QString& section, const QString& 
     if (section.compare(QStringLiteral("vprenderer"), Qt::CaseInsensitive) != 0 &&
         section.compare(defaultRendererSectionName(), Qt::CaseInsensitive) == 0 &&
         vpvDoc_->RemoveKnown("vprenderer", keyStr.c_str()) &&
-        vpvDoc_->SectionSettings("vprenderer").empty())
+        sectionSettingsAllowingEquals(*vpvDoc_, "vprenderer").empty())
     {
         vpvDoc_->RemoveSection("vprenderer");
     }
@@ -1224,7 +1282,7 @@ void VpvConfigDialog::loadSidecarDocument()
     }
     else
     {
-        if (!vpvDoc_->SectionNames().empty() || providerMigrated)
+        if (!sectionNamesAllowingBom(*vpvDoc_).empty() || providerMigrated)
             dirty_ = true;
     }
     updateDirtyUi();
@@ -1290,23 +1348,27 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
                     list->addItem(item);
                 }
             }
-            if (billList && billList->currentRow() >= 0 && billList->currentRow() < list->count())
-            {
-                targetRow = billList->currentRow();
-            }
-            else if (!prevSection.isEmpty())
+            bool matchedPrev = false;
+            if (!prevSection.isEmpty())
             {
                 for (int r = 0; r < list->count(); ++r)
                 {
                     if (list->item(r)->data(Qt::UserRole).toString().compare(prevSection, Qt::CaseInsensitive) == 0)
                     {
                         targetRow = r;
+                        matchedPrev = true;
                         break;
                     }
                 }
             }
+            if (!matchedPrev && billList && billList->currentRow() >= 0 && billList->currentRow() < list->count())
+            {
+                targetRow = billList->currentRow();
+            }
+            if (matchedPrev && list->count() > 0)
+                list->setCurrentRow(targetRow);
         }
-        if (list->count() > 0)
+        if (list->count() > 0 && list->currentRow() != targetRow)
             list->setCurrentRow(targetRow);
     };
     syncList();
@@ -2459,6 +2521,8 @@ void VpvConfigDialog::rebuildPages()
             : vpvRoot;
         pageDir_.append(pages_, QStringLiteral("VP-V"), vpvPage);
         Vpv::PopulateSection(vpvRoot, vpvHost);
+        if (stagedRendererList_ && stagedRendererList_->currentItem())
+            emit stagedRendererList_->currentItemChanged(stagedRendererList_->currentItem(), stagedRendererList_->currentItem());
     }
 
     pageDir_.addNavigationLeaves([this](const QString& title, int idx)
@@ -2554,7 +2618,7 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         if (const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr)
             merged = *hostDoc;
         std::set<QString> ownFields;
-        for (const auto& setting : vpvDoc_->SectionSettings("shortcuts"))
+        for (const auto& setting : sectionSettingsAllowingEquals(*vpvDoc_, "shortcuts"))
         {
             merged.SetKnown("shortcuts", setting.first.c_str(), setting.second);
             ownFields.insert(QStringLiteral("config.shortcuts.") + QString::fromStdString(ConfigFile::NormalizeName(setting.first)));

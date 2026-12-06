@@ -2724,6 +2724,8 @@ namespace MotionAhead
 			context->UpdateSubresource(longPairHintTex, 0, nullptr, job.hint->data(), static_cast<UINT>(gridW * 4), 0);
 			hintTexture = longPairHintTex;
 		}
+		// Flush the D3D11 uploads before invoking the asynchronous OFA hardware engine so nvOFExecute never reads stale texels.
+		context->Flush();
 		resetChain();
 		// Independent pair (disableTemporalHints): its distance is the GOP length, the previous execute is no predictor for it.
 		if (!engine->Run(requestTex[0], requestTex[1], flowTex[0], flowTex[1], costTex[0], costTex[1], nullptr, false, hintTexture))
