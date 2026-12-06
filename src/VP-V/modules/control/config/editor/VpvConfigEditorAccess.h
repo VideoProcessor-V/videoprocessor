@@ -65,6 +65,8 @@ struct VpvConfigEditorAccess
 	// and whether a target is available to do it.
 	static void UseProfileLive(ConfigEditorWindow& win, const QString& sectionPrefix, const QString& section);
 	static bool LiveTargetAvailable(const ConfigEditorWindow& win);
+	static bool IsProfileActive(const ConfigEditorWindow& win, const QString& sectionPrefix, const QString& section);
+	static QListWidget* FindHostProfileList(const ConfigEditorWindow& win, const QString& sectionPrefix);
 
 	// Relocated remote-apply and shortcut helpers (defined in VpvRemoteApply.cpp / VpvShortcutValidation.cpp).
 	static void SetRemoteApplyBusy(ConfigEditorWindow& win, bool busy);

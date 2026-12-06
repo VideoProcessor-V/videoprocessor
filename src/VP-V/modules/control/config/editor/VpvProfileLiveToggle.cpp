@@ -122,3 +122,27 @@ bool VpvConfigEditorAccess::LiveTargetAvailable(const ConfigEditorWindow& win)
 {
     return !win.noTarget_ && !win.manualCommandThread_;
 }
+
+QListWidget* VpvConfigEditorAccess::FindHostProfileList(const ConfigEditorWindow& win, const QString& sectionPrefix)
+{
+    for (const ConfigEditorWindow::ProfileListBinding& binding : win.activeProfileLists_)
+        if (binding.list && binding.sectionPrefix.compare(sectionPrefix, Qt::CaseInsensitive) == 0)
+            return binding.list;
+    return nullptr;
+}
+
+bool VpvConfigEditorAccess::IsProfileActive(const ConfigEditorWindow& win,
+    const QString& sectionPrefix, const QString& section)
+{
+    if (section.isEmpty()) return false;
+    QListWidget* list = FindHostProfileList(win, sectionPrefix);
+    if (!list) return false;
+    for (int i = 0; i < list->count(); ++i)
+    {
+        const QListWidgetItem* item = list->item(i);
+        if (!item) continue;
+        if (item->data(Qt::UserRole).toString().compare(section, Qt::CaseInsensitive) == 0)
+            return item->data(ProfileListController::ActiveProfileRole).toBool();
+    }
+    return false;
+}

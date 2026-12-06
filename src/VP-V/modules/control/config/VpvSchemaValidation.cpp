@@ -6,6 +6,7 @@
 #include <RendererProfileConfig.h>
 #include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <MainConfigSchema.h>
+#include <ShaderConfigValidation.h>
 #include <VP-V/host/MainSchemaHooks.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -597,10 +599,54 @@ namespace Vpv
 				}
 				if (sec == "decklink")
 				{
-					if (!ConfigSchema::ValidateSection(config, sec, MainConfigSchema::SchemaHooks::VpRules("decklink"), error))
+					std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules("decklink");
+					rules.push_back(ConfigSchema::Choice("rgb_8bit_packing", { "AUTO", "ARGB", "BGRA" }));
+					rules.push_back(ConfigSchema::Choice("rgb_10bit_packing", { "AUTO", "R210", "R10B", "R10L" }));
+					rules.push_back(ConfigSchema::Choice("rgb_12bit_packing", { "AUTO", "R12B", "R12L" }));
+					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
 						return false;
 					continue;
 				}
+				if (sec == "directshow.conversion")
+				{
+					const std::vector<ConfigSchema::KeyRule> rules = {
+						ConfigSchema::Choice("conversion_method", { "auto", "simd", "optimized", "standard" }),
+						ConfigSchema::Integer("min_core_count", 1, INT_MAX),
+						ConfigSchema::Integer("max_core_count", 1, INT_MAX),
+						ConfigSchema::Choice("chroma_downsampling", { "AVERAGE", "LEGACY", "ADVANCED" })
+					};
+					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+						return false;
+					continue;
+				}
+				if (sec == "directshow.ppm")
+				{
+					const std::vector<ConfigSchema::KeyRule> rules = {
+						{
+							"ppm",
+							[](const std::string& value)
+							{
+								const std::string normalized = ConfigFile::NormalizeName(value);
+								if (normalized == "auto") return true;
+								try
+								{
+									const std::string trimmed = ConfigFile::Trim(value);
+									size_t consumed = 0;
+									const long long parsed = std::stoll(trimmed, &consumed);
+									return consumed == trimmed.size() &&
+										parsed >= -1000000 && parsed <= 1000000;
+								}
+								catch (const std::exception&) { return false; }
+							},
+							"AUTO or an integer from -1000000 to 1000000"
+						}
+					};
+					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+						return false;
+					continue;
+				}
+				if (sec == "shader.standard" || sec.rfind("shader.standard.", 0) == 0)
+					continue;
 				if (sec == "logging")
 				{
 					if (!ConfigSchema::ValidateSection(config, sec, MainConfigSchema::SchemaHooks::VpRules("logging"), error))
@@ -674,6 +720,8 @@ namespace Vpv
 			if (!LedDrive::Validate(config, error))
 				return false;
 			if (!Calibration::ValidateConfig(config, error))
+				return false;
+			if (!ShaderConfigValidation::Validate(config, error))
 				return false;
 			if (!RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
 				return false;

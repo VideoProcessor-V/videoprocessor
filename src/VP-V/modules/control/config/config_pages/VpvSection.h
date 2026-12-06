@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+class QObject;
 class QWidget;
 
 namespace Vpv
@@ -83,6 +84,8 @@ namespace Vpv
 		// and says whether a target is available; both may be empty (no button).
 		std::function<void(const QString& section)> useProfileLive;
 		std::function<bool()> liveTargetAvailable;
+		std::function<bool(const QString& section)> isProfileActive;
+		std::function<void(QObject* context, std::function<void()> onChange)> watchActiveProfile;
 	};
 
 	// Returns VP-V's property-scoped stylesheet for dark mode (highContrast == false) or

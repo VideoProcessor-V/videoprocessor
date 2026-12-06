@@ -44,6 +44,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDialog>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -83,6 +84,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace ConfigEditorFormHelpers
+{
+void AddEdgeBlankingRows(
+    QFormLayout* form,
+    const std::function<QLineEdit*(const QString&, const QString&, const QString&)>& addText,
+    const std::function<QLabel*(const QString&)>& makeHelpLabel);
+}
 
 namespace Vpv
 {
@@ -428,6 +437,7 @@ public:
     ~VpvConfigDialog() override;
     void reject() override;
     void showEvent(QShowEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
     // The dialog's prompts run unless the host window is in test mode; a test turns them on with the dynamic
     // property vpvPromptsForTesting = true (as Bill's window asks only when its testMode_ is off).
@@ -492,6 +502,8 @@ private:
     void buildStagedRendererHost(QWidget* stagingParent);
     void buildStagedQueueCard(QWidget* stagingParent);
     void buildStagedScalingCards(QWidget* stagingParent);
+    void buildStagedViewportCard(QWidget* stagingParent);
+    void buildStagedMotionCard(QWidget* stagingParent);
     void buildProfileUseCards(QWidget* stagingParent);
     QPushButton* addDialogNavButton(const QString& title, int pageIdx);
 
@@ -502,7 +514,6 @@ private:
     bool loaded_ = false;
     bool dirty_ = false;
     bool migrating_ = false;
-    std::set<std::string> retiredChoiceNotesShown_;   // D11: each migration note is announced once per dialog session
     bool closingNotified_ = false;
     Vpv::FunctionFormApi formApi_;
     DialogPageDirectory pageDir_;
@@ -684,10 +695,14 @@ VpvConfigDialog::VpvConfigDialog(ConfigEditorWindow& hostWin, HostBridge hostBri
     bindDialogFormApi();
     loadSidecarDocument();
     rebuildPages();
+    if (hostWin_)
+        hostWin_->installEventFilter(this);
 }
 
 VpvConfigDialog::~VpvConfigDialog()
 {
+    if (hostWin_)
+        hostWin_->removeEventFilter(this);
     if (!closingNotified_)
     {
         closingNotified_ = true;
@@ -729,6 +744,19 @@ void VpvConfigDialog::showEvent(QShowEvent* event)
 {
     QDialog::showEvent(event);
     reloadIfChangedOnDisk();
+}
+
+bool VpvConfigDialog::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == hostWin_.data() && event && event->type() == QEvent::Close)
+    {
+        if (!resolveUnsavedEdits(QStringLiteral("closing")))
+        {
+            event->ignore();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 bool VpvConfigDialog::resolveUnsavedEdits(const QString& action)
@@ -1129,6 +1157,13 @@ void VpvConfigDialog::loadSidecarDocument()
             updateDirtyUi();
             return;
         }
+        if (!vpvDoc_->lines.empty() && vpvDoc_->lines[0].size() >= 3 &&
+            static_cast<unsigned char>(vpvDoc_->lines[0][0]) == 0xEF &&
+            static_cast<unsigned char>(vpvDoc_->lines[0][1]) == 0xBB &&
+            static_cast<unsigned char>(vpvDoc_->lines[0][2]) == 0xBF)
+        {
+            vpvDoc_->lines[0].erase(0, 3);
+        }
         loaded_ = true;
         savedSnapshot_ = captureLifecycleSnapshot(*vpvDoc_);
     }
@@ -1143,7 +1178,16 @@ void VpvConfigDialog::loadSidecarDocument()
         std::wstring rawErr;
         const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr;
         if (!hostPathW.empty() && QFile::exists(QString::fromStdWString(hostPathW)) && rawHost.Load(hostPathW, rawErr))
+        {
+            if (!rawHost.lines.empty() && rawHost.lines[0].size() >= 3 &&
+                static_cast<unsigned char>(rawHost.lines[0][0]) == 0xEF &&
+                static_cast<unsigned char>(rawHost.lines[0][1]) == 0xBB &&
+                static_cast<unsigned char>(rawHost.lines[0][2]) == 0xBF)
+            {
+                rawHost.lines[0].erase(0, 3);
+            }
             Vpv::SidecarConfig::MigrateFromHostDocument(rawHost, *vpvDoc_);
+        }
         else if (hostDoc)
             Vpv::SidecarConfig::MigrateFromHostDocument(*hostDoc, *vpvDoc_);
     }
@@ -1161,14 +1205,11 @@ void VpvConfigDialog::loadSidecarDocument()
         Vpv::MigrateRetiredChoices(*vpvDoc_, retiredNotes);
         if (migrationNotice_)
         {
-            migrationNotice_->setText(QString::fromStdString(Vpv::RetiredChoiceStatusText(retiredNotes)));
+            migrationNotice_->setText(retiredNotes.empty()
+                ? QString()
+                : QString::fromStdString(Vpv::RetiredChoiceStatusText(retiredNotes)));
             migrationNotice_->setVisible(!retiredNotes.empty());
         }
-        std::vector<std::string> fresh;
-        for (const std::string& note : retiredNotes)
-            if (retiredChoiceNotesShown_.insert(note).second) fresh.push_back(note);
-        if (!fresh.empty())
-            setWarningStatus(QString::fromStdString(Vpv::RetiredChoiceStatusText(fresh)));
     }
     const bool providerMigrated = ConfigPageHost::MigrateOnLoad(formApi_);
     const std::string after = vpvDoc_->Serialize();
@@ -1380,7 +1421,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             [self, state, key, sectionPrefix, displayScale, edit](const QString& text)
         {
             if (!self || state->loading || state->section.isEmpty() || !self->vpvDoc_) return;
-            const bool inherited = text.trimmed().isEmpty() && state->section != sectionPrefix;
+            const bool inherited = text.trimmed().isEmpty() && !edit->property("isDefaultProfile").toBool();
             if (edit->property("inherited").toBool() != inherited)
             {
                 edit->setProperty("inherited", inherited);
@@ -1454,14 +1495,16 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             if (!self || state->loading || state->section.isEmpty() || !self->vpvDoc_) return;
             self->removeSidecarKnown(state->section, key);
             state->loading = true;
+            const bool isDef = combo->property("isDefaultProfile").toBool();
             const QString resolved = combo->property("resetValue").toString();
+            combo->setProperty("effectiveValue", resolved);
+            combo->setProperty("inheritedValue", resolved);
+            combo->setProperty("inherited", !isDef);
+            combo->setProperty("inheritedFromDefault", !isDef && combo->property("hasDefaultValue").toBool());
             if (combo->count() > 0 && combo->itemData(0).toString().isEmpty())
                 combo->setCurrentIndex(0);
             else
                 combo->setCurrentIndex(combo->findData(resolved, Qt::UserRole, Qt::MatchFixedString));
-            combo->setProperty("effectiveValue", resolved);
-            combo->setProperty("inheritedValue", resolved);
-            combo->setProperty("inherited", true);
             state->loading = false;
             reset->setEnabled(false);
             self->markDirty(combo);
@@ -1471,13 +1514,14 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
         {
             if (!self || state->loading || state->section.isEmpty() || !self->vpvDoc_ || index < 0) return;
             const QString selected = combo->itemData(index).toString();
-            const bool inherited = selected.isEmpty() && state->section != sectionPrefix;
+            const bool inherited = selected.isEmpty() && !combo->property("isDefaultProfile").toBool();
             if (combo->property("inherited").toBool() != inherited)
             {
                 combo->setProperty("inherited", inherited);
                 combo->style()->unpolish(combo);
                 combo->style()->polish(combo);
             }
+            combo->setProperty("inheritedFromDefault", inherited && combo->property("hasDefaultValue").toBool());
             if (selected.isEmpty()) self->removeSidecarKnown(state->section, key);
             else self->writeSidecarKnown(state->section, key, selected);
             reset->setEnabled(!selected.isEmpty());
@@ -1491,6 +1535,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             if (selected.isEmpty()) return;
             self->writeSidecarKnown(state->section, key, selected);
             combo->setProperty("inherited", false);
+            combo->setProperty("inheritedFromDefault", false);
             reset->setEnabled(true);
             self->markDirty(combo);
         });
@@ -1539,6 +1584,8 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             field.widget->setProperty("effectiveValue", effective);
             field.widget->setProperty("inheritedValue", inheritedVal);
             field.widget->setProperty("resetValue", inheritedVal);
+            field.widget->setProperty("isDefaultProfile", defaultProfile);
+            field.widget->setProperty("hasDefaultValue", !defaultProfile && !defaultRaw.isEmpty());
             field.widget->setProperty("inherited", raw.isEmpty() && !defaultProfile);
             field.widget->setProperty("inheritedFromDefault", raw.isEmpty() && !defaultProfile && !defaultRaw.isEmpty());
 
@@ -1546,6 +1593,12 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             {
                 auto* edit = qobject_cast<QLineEdit*>(field.widget);
                 if (!edit) continue;
+                if (!edit->property("vpvDefaultPlaceholderSaved").toBool())
+                {
+                    edit->setProperty("vpvDefaultPlaceholder", edit->placeholderText());
+                    edit->setProperty("vpvDefaultPlaceholderSaved", true);
+                }
+                const QString defaultPlaceholder = edit->property("vpvDefaultPlaceholder").toString();
                 QString displayed;
                 if (!raw.isEmpty())
                 {
@@ -1570,7 +1623,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
                         ? QStringLiteral("Default: %1").arg(placeholderVal)
                         : QStringLiteral("Inherited: %1").arg(placeholderVal));
                 else
-                    edit->setPlaceholderText(QString());
+                    edit->setPlaceholderText(defaultPlaceholder);
                 const QSignalBlocker blocker(edit);
                 edit->setText(displayed);
             }
@@ -1599,11 +1652,28 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
                 }
                 else
                 {
-                    idx = combo->findData(lookup, Qt::UserRole, Qt::MatchFixedString);
-                    if (idx < 0 && !lookup.isEmpty())
+                    const QString rawRetiredTarget = !raw.isEmpty() ? Vpv::RetiredChoiceTarget(field.key, raw) : QString();
+                    if (!rawRetiredTarget.isEmpty())
                     {
-                        combo->addItem(vpvFriendlyChoiceLabel(lookup), lookup);
-                        idx = combo->count() - 1;
+                        idx = combo->findData(raw, Qt::UserRole, Qt::MatchFixedString);
+                        if (idx < 0)
+                        {
+                            const int targetIdx = combo->findData(rawRetiredTarget, Qt::UserRole, Qt::MatchFixedString);
+                            const QString targetLabel = (targetIdx >= 0)
+                                ? combo->itemText(targetIdx)
+                                : vpvFriendlyChoiceLabel(rawRetiredTarget);
+                            combo->addItem(QStringLiteral("%1 (retired - maps to %2)").arg(raw, targetLabel), raw);
+                            idx = combo->count() - 1;
+                        }
+                    }
+                    else
+                    {
+                        idx = combo->findData(lookup, Qt::UserRole, Qt::MatchFixedString);
+                        if (idx < 0 && !lookup.isEmpty())
+                        {
+                            combo->addItem(vpvFriendlyChoiceLabel(lookup), lookup);
+                            idx = combo->count() - 1;
+                        }
                     }
                     if (idx < 0) idx = 0;
                 }
@@ -1991,6 +2061,202 @@ void VpvConfigDialog::buildStagedScalingCards(QWidget* stagingParent)
         loadScalingProfile(scalingList->item(scalingList->currentRow() >= 0 ? scalingList->currentRow() : 0)->data(Qt::UserRole).toString());
 }
 
+void VpvConfigDialog::buildStagedViewportCard(QWidget* stagingParent)
+{
+    const QString sectionPrefix = QStringLiteral("vprenderer.viewport");
+    QListWidget* viewportList = createMirroredProfileList(
+        stagingParent, sectionPrefix, QStringLiteral("vprenderer.viewport.Default"));
+
+    auto state = std::make_shared<StagedProfileState>();
+    auto fields = std::make_shared<std::vector<StagedField>>();
+    auto* body = new QWidget;
+    QFormLayout* form = createStagedForm(body);
+    QPointer<VpvConfigDialog> self(this);
+
+    auto addText = [self, form, state, fields, sectionPrefix](const QString& label,
+        const QString& key, const QString& unit) -> QLineEdit*
+    {
+        auto* edit = new QLineEdit;
+        edit->setObjectName(vpvControlName(sectionPrefix, key));
+        edit->setAccessibleName(label);
+        edit->setPlaceholderText(QStringLiteral("0"));
+        edit->setMaximumWidth(100);
+        if (!unit.isEmpty())
+            edit->setAccessibleDescription(QStringLiteral("Value in %1.").arg(unit));
+        auto* row = new QWidget;
+        auto* rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(6);
+        rowLayout->addWidget(edit);
+        if (!unit.isEmpty())
+            rowLayout->addWidget(new QLabel(unit, row));
+        rowLayout->addStretch(1);
+        form->addRow(label, row);
+        fields->push_back({ key, edit, StagedField::Text, 1.0 });
+
+        QObject::connect(edit, &QLineEdit::textChanged, edit,
+            [self, state, key, edit](const QString& text)
+        {
+            if (!self || state->loading || state->section.isEmpty() || !self->vpvDoc_) return;
+            const QString trimmed = text.trimmed();
+            if (trimmed.isEmpty())
+                self->removeSidecarKnown(state->section, key);
+            else
+                self->writeSidecarKnown(state->section, key, trimmed);
+            self->markDirty(edit);
+        });
+        return edit;
+    };
+
+    ConfigEditorFormHelpers::AddEdgeBlankingRows(form, addText,
+        [](const QString& text) { return vpvHelpLabel(text); });
+
+    pageDir_.unitCardStash().push_back({
+        QStringLiteral("scaling"),
+        QStringLiteral("edge_blanking"),
+        QStringLiteral("Edge blanking (Screen)"),
+        QStringLiteral("Output pixels kept black at each panel edge for the selected Screen profile in vpv.cfg."),
+        body,
+        true
+    });
+
+    auto loadViewportProfile = [self, viewportList, state, fields](const QString& section)
+    {
+        if (!self || section.isEmpty()) return;
+        state->loading = true;
+        state->section = section;
+        struct LoadingGuard { bool& active; ~LoadingGuard() { active = false; } } guard{ state->loading };
+        const QString defaultSec = (viewportList && viewportList->count() > 0)
+            ? viewportList->item(0)->data(Qt::UserRole).toString()
+            : QStringLiteral("vprenderer.viewport.Default");
+        const bool defaultProfile = section.compare(defaultSec, Qt::CaseInsensitive) == 0;
+
+        for (const StagedField& field : *fields)
+        {
+            auto* edit = qobject_cast<QLineEdit*>(field.widget);
+            if (!edit) continue;
+            QString raw = self->readSidecarValue(section, field.key);
+            if (raw.isEmpty() && defaultProfile &&
+                section.compare(QStringLiteral("vprenderer.viewport"), Qt::CaseInsensitive) != 0)
+            {
+                raw = self->readSidecarValue(QStringLiteral("vprenderer.viewport"), field.key);
+            }
+            const QString defaultVal = defaultProfile ? raw : self->readSidecarValue(defaultSec, field.key);
+            edit->setProperty("profileSection", section);
+            edit->setProperty("inherited", raw.isEmpty() && !defaultProfile);
+            if (!defaultProfile && !defaultVal.isEmpty())
+                edit->setPlaceholderText(QStringLiteral("Inherited: %1").arg(defaultVal));
+            else
+                edit->setPlaceholderText(QStringLiteral("0"));
+            const QSignalBlocker blocker(edit);
+            edit->setText(raw);
+        }
+    };
+
+    connect(viewportList, &QListWidget::currentItemChanged, viewportList,
+        [loadViewportProfile](QListWidgetItem* current, QListWidgetItem*)
+    {
+        if (current)
+            loadViewportProfile(current->data(Qt::UserRole).toString());
+    });
+    if (viewportList->count() > 0)
+        loadViewportProfile(viewportList->item(viewportList->currentRow() >= 0 ? viewportList->currentRow() : 0)->data(Qt::UserRole).toString());
+}
+
+void VpvConfigDialog::buildStagedMotionCard(QWidget* stagingParent)
+{
+    const QString sectionPrefix = QStringLiteral("vprenderer.motion");
+    QListWidget* motionList = createMirroredProfileList(
+        stagingParent, sectionPrefix, QStringLiteral("vprenderer.motion.Default"));
+
+    auto state = std::make_shared<StagedProfileState>();
+    auto* body = new QWidget;
+    QFormLayout* form = createStagedForm(body);
+    QPointer<VpvConfigDialog> self(this);
+
+    auto* combo = new QComboBox;
+    combo->setObjectName(vpvControlName(sectionPrefix, QStringLiteral("motion_engine")));
+    combo->setAccessibleName(QStringLiteral("Motion handling"));
+    combo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    combo->setMinimumContentsLength(0);
+    combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    combo->addItem(QStringLiteral("Default: Auto"), QString());
+    combo->addItem(QStringLiteral("Auto (VP when both are configured)"), QStringLiteral("auto"));
+    combo->addItem(QStringLiteral("VP motion (de-judder / interpolation)"), QStringLiteral("vp"));
+    combo->addItem(QStringLiteral("libplacebo smooth motion"), QStringLiteral("smooth_motion"));
+    combo->setToolTip(QStringLiteral(
+        "Chooses VP's motion handling (de-judder / interpolation) or libplacebo's smooth motion - "
+        "one or the other, never both. Auto picks whichever is configured (VP when both). Key: motion_engine."));
+    form->addRow(QStringLiteral("Motion handling"), combo);
+    form->addRow(vpvHelpLabel(QStringLiteral(
+        "Applies to the selected Motion profile ([vprenderer.motion.*]) in vpv.cfg.")));
+
+    QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo,
+        [self, state, combo](int index)
+    {
+        if (!self || state->loading || state->section.isEmpty() || !self->vpvDoc_ || index < 0) return;
+        const QString selected = combo->itemData(index).toString();
+        if (selected.isEmpty())
+            self->removeSidecarKnown(state->section, QStringLiteral("motion_engine"));
+        else
+            self->writeSidecarKnown(state->section, QStringLiteral("motion_engine"), selected);
+        self->markDirty(combo);
+    });
+
+    pageDir_.unitCardStash().push_back({
+        QStringLiteral("motion"),
+        QStringLiteral("motion_handling"),
+        QStringLiteral("Motion handling"),
+        QStringLiteral("Selects VP's motion processing or libplacebo smooth motion for the Motion profile in vpv.cfg."),
+        body,
+        true
+    });
+
+    auto loadMotionProfile = [self, motionList, state, combo](const QString& section)
+    {
+        if (!self || section.isEmpty()) return;
+        state->loading = true;
+        state->section = section;
+        struct LoadingGuard { bool& active; ~LoadingGuard() { active = false; } } guard{ state->loading };
+        const QString defaultSec = (motionList && motionList->count() > 0)
+            ? motionList->item(0)->data(Qt::UserRole).toString()
+            : QStringLiteral("vprenderer.motion.Default");
+        const bool defaultProfile = section.compare(defaultSec, Qt::CaseInsensitive) == 0;
+        QString raw = self->readSidecarValue(section, QStringLiteral("motion_engine"));
+        if (raw.isEmpty() && defaultProfile &&
+            section.compare(QStringLiteral("vprenderer.motion"), Qt::CaseInsensitive) != 0)
+        {
+            raw = self->readSidecarValue(QStringLiteral("vprenderer.motion"), QStringLiteral("motion_engine"));
+        }
+        const QString defaultVal = defaultProfile
+            ? raw
+            : self->readSidecarValue(defaultSec, QStringLiteral("motion_engine"));
+        const QString inherited = !defaultVal.isEmpty() ? defaultVal : QStringLiteral("auto");
+        combo->setItemText(0, defaultProfile
+            ? QStringLiteral("Default: %1").arg(vpvFriendlyChoiceLabel(inherited))
+            : QStringLiteral("Inherited: %1").arg(vpvFriendlyChoiceLabel(inherited)));
+        int idx = 0;
+        if (!raw.isEmpty())
+        {
+            idx = combo->findData(raw, Qt::UserRole, Qt::MatchFixedString);
+            if (idx < 0) idx = 0;
+        }
+        combo->setProperty("profileSection", section);
+        combo->setProperty("inherited", raw.isEmpty() && !defaultProfile);
+        const QSignalBlocker blocker(combo);
+        combo->setCurrentIndex(idx);
+    };
+
+    connect(motionList, &QListWidget::currentItemChanged, motionList,
+        [loadMotionProfile](QListWidgetItem* current, QListWidgetItem*)
+    {
+        if (current)
+            loadMotionProfile(current->data(Qt::UserRole).toString());
+    });
+    if (motionList->count() > 0)
+        loadMotionProfile(motionList->item(motionList->currentRow() >= 0 ? motionList->currentRow() : 0)->data(Qt::UserRole).toString());
+}
+
 void VpvConfigDialog::buildProfileUseCards(QWidget* stagingParent)
 {
     QPointer<VpvConfigDialog> self(this);
@@ -2101,6 +2367,8 @@ void VpvConfigDialog::rebuildPages()
         buildStagedRendererHost(stagingRoot_);
         buildStagedQueueCard(stagingRoot_);
         buildStagedScalingCards(stagingRoot_);
+        buildStagedViewportCard(stagingRoot_);
+        buildStagedMotionCard(stagingRoot_);
         buildProfileUseCards(stagingRoot_);
 
         QPointer<VpvConfigDialog> self(this);
@@ -2150,6 +2418,20 @@ void VpvConfigDialog::rebuildPages()
         vpvHost.liveTargetAvailable = [self]()
         {
             return self && self->hostWin_ && VpvConfigEditorAccess::LiveTargetAvailable(*self->hostWin_);
+        };
+        vpvHost.isProfileActive = [self](const QString& section)
+        {
+            return self && self->hostWin_ &&
+                VpvConfigEditorAccess::IsProfileActive(*self->hostWin_, QStringLiteral("vprenderer"), section);
+        };
+        vpvHost.watchActiveProfile = [self](QObject* context, std::function<void()> onChange)
+        {
+            if (!self || !self->hostWin_ || !context || !onChange) return;
+            QListWidget* hostList = VpvConfigEditorAccess::FindHostProfileList(
+                *self->hostWin_, QStringLiteral("vprenderer"));
+            if (!hostList || !hostList->model()) return;
+            QObject::connect(hostList->model(), &QAbstractItemModel::dataChanged, context, [onChange]() { onChange(); });
+            QObject::connect(hostList->model(), &QAbstractItemModel::modelReset, context, [onChange]() { onChange(); });
         };
         vpvHost.openPage = [self](const QString& pageName)
         {
@@ -2590,6 +2872,8 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
             : Vpv::SidecarConfig::ResolveVpvConfigPathW(win.configPath_.toStdWString());
         if (isRemote ? vpv->isLoaded() : (!vpv->isLoaded() || vpv->loadedSidecarPath() != expectedPath))
             vpv->discardEdits();
+        else
+            vpv->reloadIfChangedOnDisk();
     }
     return state.vpvDialog;
 }

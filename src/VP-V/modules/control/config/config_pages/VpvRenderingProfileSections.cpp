@@ -199,6 +199,7 @@ namespace Vpv
     {
         QFormLayout*& form = *kit.form;
         QObject* const receiver = kit.receiver;
+        QObject* const actionParent = kit.profileFields ? static_cast<QObject*>(kit.profileFields) : receiver;
         const QString& sectionPrefix = kit.sectionPrefix;
         const auto& addCollapsibleSection = kit.addCollapsibleSection;
         auto addText = [&](const QString& label, const QString& key,
@@ -503,7 +504,7 @@ namespace Vpv
                 });
             }
             // Profile loads block the fields' signals: the load triggers this to re-read them.
-            auto* motionRefresh = new QAction(motionSlider);
+            auto* motionRefresh = new QAction(actionParent);
             motionRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("motion_preset_refresh")));
             QObject::connect(motionRefresh, &QAction::triggered, receiver, [refresh]() { refresh(); });
             refresh();
@@ -902,7 +903,7 @@ namespace Vpv
                 if (*applying) return;
                 bool anySet = false;
                 for (int i = 0; i < 4; ++i) anySet = anySet || !own(i).isEmpty();
-                if (!anySet)
+                if (!anySet && sourceResolution->property("inherited").toBool())
                 {
                     // Audit 2026-10-16: the handle moves to the built-in level too (it kept the previous
                     // profile's position); releasing it on that position writes the level.
@@ -1009,7 +1010,7 @@ namespace Vpv
                 });
             }
             // Profile loads block the fields' signals: the load triggers this to re-read them.
-            auto* pictureRefresh = new QAction(pictureSlider);
+            auto* pictureRefresh = new QAction(actionParent);
             pictureRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("picture_preset_refresh")));
             QObject::connect(pictureRefresh, &QAction::triggered, receiver, [refresh]() { refresh(); });
             refresh();
@@ -1200,7 +1201,7 @@ namespace Vpv
             QObject::connect(opticalFlow, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [sync](int) { sync(); });
             QObject::connect(engineButton, &QRadioButton::clicked, receiver, [choose]() { choose(QStringLiteral("on")); });
             QObject::connect(matcherButton, &QRadioButton::clicked, receiver, [choose]() { choose(QStringLiteral("off")); });
-            auto* refresh = new QAction(sourceButtons);
+            auto* refresh = new QAction(actionParent);
             refresh->setObjectName(controlName(sectionPrefix, QStringLiteral("optical_flow_refresh")));
             QObject::connect(refresh, &QAction::triggered, receiver, [sync]() { sync(); });
             sync();
@@ -1317,7 +1318,7 @@ namespace Vpv
                     fallbackButtons->setEnabled(!off);
             };
             QObject::connect(interpolation, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [sync](int) { sync(); });
-            auto* refresh = new QAction(interpolation);
+            auto* refresh = new QAction(actionParent);
             refresh->setObjectName(controlName(sectionPrefix, QStringLiteral("interpolation_refresh")));
             QObject::connect(refresh, &QAction::triggered, receiver, [sync]() { sync(); });
             sync();
@@ -1538,7 +1539,7 @@ namespace Vpv
             for (QComboBox* driver : { opticalFlow, opticalFlowGlobal, renderAhead, dejudderGate, sourceResolution,
                 interpolation, debandVp, latchFixes, fillGaps })
                 QObject::connect(driver, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [syncGreyed](int) { syncGreyed(); });
-            auto* greyedRefresh = new QAction(debandGrainGuard);
+            auto* greyedRefresh = new QAction(actionParent);
             greyedRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("greyed_state_refresh")));
             QObject::connect(greyedRefresh, &QAction::triggered, receiver, [syncGreyed]() { syncGreyed(); });
             syncGreyed();
@@ -1682,7 +1683,7 @@ namespace Vpv
                 hold->setEnabled(on);
             };
             QObject::connect(contentMode, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [syncContent](int) { syncContent(); });
-            auto* contentRefresh = new QAction(contentMode);
+            auto* contentRefresh = new QAction(actionParent);
             contentRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("intent_content_refresh")));
             QObject::connect(contentRefresh, &QAction::triggered, receiver, [syncContent]() { syncContent(); });
             syncContent();
@@ -1872,7 +1873,7 @@ namespace Vpv
                     "default 1.5). 0 = decide once at the cut and change instantly. Never raises dejudder_strength. "
                     "(Key: intent_ease_s.)"));
 
-            auto* intentRefresh = new QAction(contentMode);
+            auto* intentRefresh = new QAction(actionParent);
             intentRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("intent_adaptive_refresh")));
             QObject::connect(intentRefresh, &QAction::triggered, receiver, [intentSyncs]() {
                 for (const auto& step : *intentSyncs) step();
@@ -1951,7 +1952,7 @@ namespace Vpv
                 };
                 QObject::connect(detailPulse, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [syncDetailCaps](int) { syncDetailCaps(); });
                 QObject::connect(textureRestore, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [syncDetailCaps](int) { syncDetailCaps(); });
-                auto* detailRefresh = new QAction(detailPulse);
+                auto* detailRefresh = new QAction(actionParent);
                 detailRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("detail_restore_refresh")));
                 QObject::connect(detailRefresh, &QAction::triggered, receiver, [syncDetailCaps]() { syncDetailCaps(); });
                 syncDetailCaps();
@@ -2039,7 +2040,7 @@ namespace Vpv
                 markChoiceButtons(temporalDither, QList<QRadioButton*>(radios.begin(), radios.end()), unset);
             };
             QObject::connect(temporalDither, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [sync](int) { sync(); });
-            auto* refresh = new QAction(ditherButtons);
+            auto* refresh = new QAction(actionParent);
             refresh->setObjectName(controlName(sectionPrefix, QStringLiteral("temporal_dither_refresh")));
             QObject::connect(refresh, &QAction::triggered, receiver, [sync]() { sync(); });
             sync();
@@ -2163,7 +2164,7 @@ namespace Vpv
                     verify, taper, warpStage })
                 QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [update](int) { update(); });
             // W23-NX-S6-H1: refresh de-judder visibility & inherited warpStage occlusion-fill greying on profile load/switch.
-            auto* dejudderRefresh = new QAction(warpStage);
+            auto* dejudderRefresh = new QAction(actionParent);
             dejudderRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("dejudder_refresh")));
             QObject::connect(dejudderRefresh, &QAction::triggered, receiver, [update]() { update(); });
             update();
@@ -2272,7 +2273,7 @@ namespace Vpv
             QObject::connect(faithfulAuto, &QRadioButton::clicked, receiver, [choose]() { choose(QStringLiteral("auto")); });
             QObject::connect(faithfulOneD, &QRadioButton::clicked, receiver, [choose]() { choose(QStringLiteral("ortho")); });
             // Profile loads block the drop-down's signals: the load triggers this.
-            auto* faithfulRefresh = new QAction(faithfulButtons);
+            auto* faithfulRefresh = new QAction(actionParent);
             faithfulRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("adaptive_faithful_refresh")));
             QObject::connect(faithfulRefresh, &QAction::triggered, receiver, [syncButtons]() { syncButtons(); });
             syncButtons();
@@ -2445,7 +2446,7 @@ namespace Vpv
                 if (adaptiveMotion->text() != formatted)
                     adaptiveMotion->setText(formatted);
             });
-            auto* adaptiveMotionRefresh = new QAction(adaptiveMotionControls);
+            auto* adaptiveMotionRefresh = new QAction(actionParent);
             adaptiveMotionRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("adaptive_motion_refresh")));
             QObject::connect(adaptiveMotionRefresh, &QAction::triggered, receiver, [syncAdaptiveMotion]() {
                 syncAdaptiveMotion(true);
@@ -2471,7 +2472,7 @@ namespace Vpv
             };
             for (QComboBox* combo : { adaptiveOn, adaptiveMap })
                 QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [greyAdaptive](int) { greyAdaptive(); });
-            auto* adaptiveRefresh = new QAction(adaptiveOn);
+            auto* adaptiveRefresh = new QAction(actionParent);
             adaptiveRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("adaptive_downscale_refresh")));
             QObject::connect(adaptiveRefresh, &QAction::triggered, receiver, [greyAdaptive]() { greyAdaptive(); });
             greyAdaptive();
@@ -2561,7 +2562,7 @@ namespace Vpv
             };
             QObject::connect(upscaleOn, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [greyUpscale](int) { greyUpscale(); });
             QObject::connect(upscaleRoute, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [greyUpscale](int) { greyUpscale(); });
-            auto* upscaleRefresh = new QAction(upscaleOn);
+            auto* upscaleRefresh = new QAction(actionParent);
             upscaleRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("adaptive_upscale_refresh")));
             QObject::connect(upscaleRefresh, &QAction::triggered, receiver, [greyUpscale]() { greyUpscale(); });
             greyUpscale();
@@ -2592,6 +2593,7 @@ namespace Vpv
         QFormLayout*& form = *kit.form;
         QObject* const receiver = kit.receiver;
         QWidget* const profileFields = kit.profileFields;
+        QObject* const actionParent = profileFields ? static_cast<QObject*>(profileFields) : receiver;
         QVBoxLayout* const profileFieldsLayout = kit.profileFieldsLayout;
         const auto& addCollapsibleSection = kit.addCollapsibleSection;
         auto addText = [&](const QString& label, const QString& key,
@@ -2626,6 +2628,10 @@ namespace Vpv
         // Film grain (owner 2026-10-17): libplacebo's deband adds no grain by default.
         auto* debandGrain = addChoice(QStringLiteral("Debanding adds grain (libplacebo)"),
             QStringLiteral("deband_grain"), { QStringLiteral("off"), QStringLiteral("on") });
+        // Schema-coverage alias: deband_grain is validated in the scaling group ([vprenderer.scaling.*])
+        // while its single live control sits on the Rendering/Proposed-retirement card (H3: one control).
+        auto* debandGrainScalingAlias = new QObject(debandGrain);
+        debandGrainScalingAlias->setObjectName(QStringLiteral("config.vprenderer.scaling.deband_grain"));
         debandGrain->setToolTip(QStringLiteral(
             "Off (default): libplacebo's debanding adds no synthetic grain - VP's dither does that job and the "
             "film's own grain is left as it is. On: libplacebo's grain is added as before 2026-10-17."));
@@ -2689,7 +2695,7 @@ namespace Vpv
                 }
             };
             QObject::connect(sdrShape, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [greySdr](int) { greySdr(); });
-            auto* sdrRefresh = new QAction(sdrShape);
+            auto* sdrRefresh = new QAction(actionParent);
             sdrRefresh->setObjectName(controlName(kit.sectionPrefix, QStringLiteral("sdr_tone_refresh")));
             QObject::connect(sdrRefresh, &QAction::triggered, receiver, [greySdr]() { greySdr(); });
             greySdr();
@@ -2793,9 +2799,17 @@ namespace Vpv
     void RefreshVpvRenderingProfileState(QWidget* editorRoot, QWidget* profileFields,
         const QString& sectionPrefix, const QString& whenValue)
     {
-        const auto findProfileWidget = [editorRoot, profileFields](const QString& objectName) -> QWidget* {
-            QWidget* found = profileFields ? profileFields->findChild<QWidget*>(objectName) : nullptr;
-            return found ? found : (editorRoot ? editorRoot->findChild<QWidget*>(objectName) : nullptr);
+        const auto resolveWidget = [](QWidget* root, const QString& objectName) -> QWidget* {
+            if (!root) return nullptr;
+            if (QWidget* w = root->findChild<QWidget*>(objectName))
+                return w;
+            if (QObject* obj = root->findChild<QObject*>(objectName))
+                return qobject_cast<QWidget*>(obj->parent());
+            return nullptr;
+        };
+        const auto findProfileWidget = [editorRoot, profileFields, &resolveWidget](const QString& objectName) -> QWidget* {
+            QWidget* found = resolveWidget(profileFields, objectName);
+            return found ? found : resolveWidget(editorRoot, objectName);
         };
         const auto findProfileAction = [editorRoot, profileFields](const QString& objectName) -> QAction* {
             QAction* found = profileFields ? profileFields->findChild<QAction*>(objectName) : nullptr;

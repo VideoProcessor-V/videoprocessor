@@ -506,6 +506,37 @@ namespace Vpv
 					"recovery. Off: the earlier recovery, which keeps the frame counter. Takes effect when VP restarts."));
 				column->addWidget(boundedRecovery);
 			}
+			// Delta 6 / startup switches (VpvStartupSchema.h): saved startup state for VP-V controls.
+			if (QCheckBox* useFrameQueue = kit.bindCheckField(QStringLiteral("Use the frame queue"),
+				QStringLiteral("general"), QStringLiteral("use_frame_queue"), true))
+			{
+				useFrameQueue->setToolTip(QStringLiteral(
+					"The renderer's frame queue at start (the main window's use-queue check); on is the normal setting."));
+				column->addWidget(useFrameQueue);
+			}
+			if (QCheckBox* queueAutoReset = kit.bindCheckField(QStringLiteral("Reset the queue automatically"),
+				QStringLiteral("general"), QStringLiteral("queue_auto_reset"), true))
+			{
+				queueAutoReset->setToolTip(QStringLiteral(
+					"Resets an over-full queue by itself at the queue recovery threshold."));
+				column->addWidget(queueAutoReset);
+			}
+			if (QCheckBox* keepFullscreen = kit.bindCheckField(
+				QStringLiteral("Stay fullscreen and retry after a renderer failure"),
+				QStringLiteral("general"), QStringLiteral("renderer_failure_keep_fullscreen"), true))
+			{
+				keepFullscreen->setToolTip(QStringLiteral(
+					"On (default): after a renderer failure VP stays fullscreen and retries; "
+					"off: fullscreen is left and the renderer waits for a manual restart."));
+				column->addWidget(keepFullscreen);
+			}
+			if (QCheckBox* statsOverlay = kit.bindCheckField(QStringLiteral("Show statistics overlay"),
+				QStringLiteral("general"), QStringLiteral("stats_overlay"), false))
+			{
+				statsOverlay->setToolTip(QStringLiteral(
+					"Shows the statistics overlay at start; the statistics key toggles it until restart."));
+				column->addWidget(statsOverlay);
+			}
 			// P-LOST A14: the VP-V recovery switch is inactive (Bill's recovery is in force, the VP-V fix is
 			// offered to Bill). The checkbox shows the stored value, greyed; the key is never rewritten.
 			QCheckBox* magewellRecover = kit.bindCheckField(

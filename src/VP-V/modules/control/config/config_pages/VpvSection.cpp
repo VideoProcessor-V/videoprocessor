@@ -4331,7 +4331,7 @@ namespace Vpv
 					const bool origDis = w->property("vpvOrigDisabled").toBool();
 					if (!restore && !origDis)
 					{
-						w->setProperty("vpvOrigWasEnabled", w->isEnabled());
+						w->setProperty("vpvOrigWasEnabled", !w->testAttribute(Qt::WA_ForceDisabled));
 						w->setProperty("vpvOrigToolTip", w->toolTip());
 						w->setProperty("vpvOrigDisabled", true);
 						w->setEnabled(false);
@@ -4360,7 +4360,7 @@ namespace Vpv
 					const bool managed = w->property("vpvManaged").toBool();
 					if (vpvOn && !managed)
 					{
-						w->setProperty("vpvWasEnabled", w->isEnabled());
+						w->setProperty("vpvWasEnabled", !w->testAttribute(Qt::WA_ForceDisabled));
 						w->setProperty("vpvToolTip", w->toolTip());
 						w->setProperty("vpvManaged", true);
 						w->setEnabled(false);
@@ -4536,8 +4536,9 @@ namespace Vpv
 		auto* pathway = new QComboBox;
 		pathway->setObjectName(ObjectName(QStringLiteral("pathway")));
 		pathway->setAccessibleName(QStringLiteral("Pathway"));
+		pathway->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 		pathway->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-		pathway->setMinimumContentsLength(10);
+		pathway->setMinimumContentsLength(6);
 		pathway->addItem(QStringLiteral("VP-V pathway"), QStringLiteral("off"));
 		pathway->addItem(QStringLiteral("Original (Bill's)"), QStringLiteral("on"));
 		pathway->setToolTip(QStringLiteral(
@@ -4592,8 +4593,9 @@ namespace Vpv
 		auto* profile = new QComboBox;
 		profile->setObjectName(ObjectName(QStringLiteral("profile")));
 		profile->setAccessibleName(QStringLiteral("Renderer profile"));
+		profile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 		profile->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-		profile->setMinimumContentsLength(10);
+		profile->setMinimumContentsLength(6);
 		profile->setToolTip(QStringLiteral("The renderer profile this page edits (the same one the Rendering page shows). "
 			"A named profile inherits every setting it does not set from the default profile; profile rules choose the "
 			"profile (e.g. per frame rate)."));
@@ -4633,24 +4635,38 @@ namespace Vpv
 		profileLabel->setToolTip(QStringLiteral("One renderer profile for both pages: choosing it here selects it in VP Renderer > Rendering, and the other way round."));
 		strip->addWidget(profileLabel);
 		strip->addWidget(profile, 1);
+		QPushButton* liveToggle = nullptr;
 		if (host.useProfileLive)
 		{
 			// Live switch (#4): the profile picker's own "Use in VP" button; it selects the shown profile in the running VP.
-			auto* liveToggle = new QPushButton(QStringLiteral("Use in VP"));
+			liveToggle = new QPushButton(QStringLiteral("Use in VP"));
 			liveToggle->setObjectName(ObjectName(QStringLiteral("profile.live_toggle")));
 			liveToggle->setAccessibleDescription(QStringLiteral(
 				"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
 			liveToggle->setToolTip(QStringLiteral(
 				"Takes effect in VideoProcessor at once and is remembered when VP restarts. Needs a running target."));
-			strip->addWidget(liveToggle);
+			liveToggle->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
 			QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [state, host]()
 			{
 				if (host.useProfileLive) host.useProfileLive(state->profile);
 			});
-			state->refreshers.push_back([liveToggle, host](const std::shared_ptr<State>&)
+			auto syncLiveToggle = [liveToggle, host](const std::shared_ptr<State>& st)
 			{
-				liveToggle->setEnabled(host.liveTargetAvailable ? host.liveTargetAvailable() : true);
-			});
+				const bool active = host.isProfileActive && host.isProfileActive(st->profile);
+				const bool available = host.liveTargetAvailable ? host.liveTargetAvailable() : true;
+				liveToggle->setText(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
+				liveToggle->setEnabled(available && !active);
+			};
+			state->refreshers.push_back(syncLiveToggle);
+			if (host.watchActiveProfile)
+			{
+				std::weak_ptr<State> weakState = state;
+				host.watchActiveProfile(liveToggle, [weakState, syncLiveToggle]()
+				{
+					if (auto st = weakState.lock())
+						syncLiveToggle(st);
+				});
+			}
 		}
 		auto* devToggle = new QCheckBox(QStringLiteral("Show developer tools"));
 		devToggle->setObjectName(ObjectName(QStringLiteral("developer.toggle")));
@@ -4661,6 +4677,8 @@ namespace Vpv
 		devRow->setContentsMargins(0, 0, 0, 0);
 		devRow->addWidget(devToggle);
 		devRow->addStretch(1);
+		if (liveToggle)
+			devRow->addWidget(liveToggle);
 		stripCol->addLayout(devRow);
 
 		// The unit tabs; Overview is a clean 4-card dashboard; System stays unlocked on both pathways;

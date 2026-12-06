@@ -282,7 +282,18 @@ namespace Vpv
 			if (!RejectBillOnlyRendererKeys(doc, error))
 				return false;
 
-			const std::string candidateBytes = doc.Serialize();
+			std::string candidateBytes = doc.Serialize();
+			if (doc.loadedBytes.size() >= 3 &&
+				static_cast<unsigned char>(doc.loadedBytes[0]) == 0xEF &&
+				static_cast<unsigned char>(doc.loadedBytes[1]) == 0xBB &&
+				static_cast<unsigned char>(doc.loadedBytes[2]) == 0xBF &&
+				(candidateBytes.size() < 3 ||
+				 static_cast<unsigned char>(candidateBytes[0]) != 0xEF ||
+				 static_cast<unsigned char>(candidateBytes[1]) != 0xBB ||
+				 static_cast<unsigned char>(candidateBytes[2]) != 0xBF))
+			{
+				candidateBytes.insert(0, "\xEF\xBB\xBF");
+			}
 			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
 				return false;
 
@@ -326,7 +337,18 @@ namespace Vpv
 			TempFileGuard tempGuard;
 			tempGuard.path = tempPath;
 
-			const std::string candidateBytes = doc.Serialize();
+			std::string candidateBytes = doc.Serialize();
+			if (doc.loadedBytes.size() >= 3 &&
+				static_cast<unsigned char>(doc.loadedBytes[0]) == 0xEF &&
+				static_cast<unsigned char>(doc.loadedBytes[1]) == 0xBB &&
+				static_cast<unsigned char>(doc.loadedBytes[2]) == 0xBF &&
+				(candidateBytes.size() < 3 ||
+				 static_cast<unsigned char>(candidateBytes[0]) != 0xEF ||
+				 static_cast<unsigned char>(candidateBytes[1]) != 0xBB ||
+				 static_cast<unsigned char>(candidateBytes[2]) != 0xBF))
+			{
+				candidateBytes.insert(0, "\xEF\xBB\xBF");
+			}
 			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
 				return false;
 

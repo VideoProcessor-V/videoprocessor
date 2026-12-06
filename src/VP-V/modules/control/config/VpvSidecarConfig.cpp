@@ -401,7 +401,13 @@ namespace Vpv
 				return key == "bounded_invalid_capture_recovery" ||
 					HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("general"), key);
 			if (sec == "decklink")
-				return HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("decklink"), key);
+				return key == "rgb_8bit_packing" || key == "rgb_10bit_packing" || key == "rgb_12bit_packing" ||
+					HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("decklink"), key);
+			if (sec == "directshow.conversion")
+				return key == "conversion_method" || key == "min_core_count" ||
+					key == "max_core_count" || key == "chroma_downsampling";
+			if (sec == "directshow.ppm")
+				return key == "ppm";
 			if (sec == "logging")
 				return HasRuleKey(MainConfigSchema::SchemaHooks::VpRules("logging"), key);
 			if (IsQueueSectionName(sec))
