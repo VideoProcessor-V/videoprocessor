@@ -478,7 +478,7 @@ namespace VpvGpu
 		inline bool DispatchWithParamSsbo(pl_gpu gpu, pl_dispatch dispatch, pl_buf ssbo,
 			const char* description, const std::string& header, const char* body,
 			const pl_shader_desc* descs, int nDescs,
-			const std::vector<pl_buffer_var>& bvars, const std::vector<uint8_t>& bytes,
+			std::vector<pl_buffer_var>& bvars, const std::vector<uint8_t>& bytes,
 			int gx, int gy, size_t shmem, int gw, int gh, pl_timer timer)
 		{
 			pl_buf_write(gpu, ssbo, 0, bytes.data(), bytes.size());
