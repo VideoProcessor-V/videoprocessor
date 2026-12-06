@@ -278,6 +278,9 @@ bool VpvHostAccess::ImplState::VpStageBFrame(
 				VpvImpl::LogVpTimeline(*this, "first source frame skipped (the source is faster than the display)");
 			return true;
 		}
+		// #1131 #1: re-sync the CFA-3B post-present slot against remaining Stage B draws
+		// (vpPlannedDrawIndex < vpPlannedPhases.size()) before AfterPresent runs.
+		NoteLaneAheadHost();
 		if (phaseUploadable)
 			PrepareVpPhasePicture(sourceSequence, nextSourceSequence, lossless422Upload,
 				fullRange);

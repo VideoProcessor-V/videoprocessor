@@ -393,6 +393,8 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	const uint64_t estimateEpoch = motionValidity.Epoch();
 	if (laneAheadHit)   // the slot made (A, B): the matcher's live outputs hold it; the epoch is the one Consume just checked
 	{
+		if (analysisEstimate)
+			++vectorEngine.WorkCounters().analysisEstimates;
 		dejudderEstimatedSequence = sourceSequence;
 		dejudderEstimatedEpoch = estimateEpoch;
 		dejudderAhead.NoteEpoch(estimateEpoch);

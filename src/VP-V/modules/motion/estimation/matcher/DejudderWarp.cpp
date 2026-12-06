@@ -4049,7 +4049,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					releaseFlow();
 					return fail("cannot create its textures");
 				}
-				pl_d3d11_wrap_params wrapFlow{}; wrapFlow.tex = t.flow[i];
+				pl_d3d11_wrap_params wrapFlow{};
+				wrapFlow.tex = t.flow[i];
 				t.flowTex[i] = pl_d3d11_wrap(gpu, &wrapFlow);
 				if (!t.flowTex[i])
 				{
@@ -4057,7 +4058,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					return fail("cannot share its textures with libplacebo");
 				}
 			}
-			*t.w = w; *t.h = h;
+			*t.w = w;
+			*t.h = h;
 		}
 		// The flow fields straight into the flow textures: no input passes, no engine run here.
 		context->UpdateSubresource(t.flow[0], 0, nullptr, ahead.forward.data(), static_cast<UINT>(ahead.gridW * 4), 0);
@@ -4085,8 +4087,18 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		return true;
 	}
 
-	// The camera fit stopped consuming pairs: its seed textures go and their VRAM declaration is withdrawn (kUserNvofCamera, this owner).
-	void MotionWarp::ReleaseCameraSeed()
+	bool MotionWarp::HasOwnCameraSeedState() const
+	{
+		return camSearch[0] || camSearch[1] || camFlowTex[0] || camFlowTex[1] || camWeight || !camSeedError.empty();
+	}
+
+	bool MotionWarp::HasCameraSeedState() const
+	{
+		return HasOwnCameraSeedState() || (inner && inner->HasCameraSeedState());
+	}
+
+	// Releases this instance's own camera seed textures and withdraws its kUserNvofCamera VRAM declaration.
+	void MotionWarp::ReleaseOwnCameraSeed()
 	{
 		for (pl_tex* tex : { &camSearch[0], &camSearch[1], &camFlowTex[0], &camFlowTex[1], &camWeight })
 			pl_tex_destroy(gpu, tex);
@@ -4097,6 +4109,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		camSeedError.clear();
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
+	}
+
+	// The camera fit stopped consuming pairs: its seed textures go and their VRAM declaration is withdrawn
+	// (kUserNvofCamera, this owner and any lowRes inner even after lowRes switches off).
+	void MotionWarp::ReleaseCameraSeed()
+	{
+		ReleaseOwnCameraSeed();
+		if (inner)
+			inner->ReleaseCameraSeed();
 	}
 
 	// P-NVOF-SPLIT: the camera stream's seed for this Estimate's pair (the camera fit's bridge reads ONLY this, never ofSearch):
@@ -4398,10 +4419,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// W23-NEON-M4: clear stale fadeState.w when transitioning out of a U7 fade episode.
 			pl_tex_destroy(gpu, &fadeState);
 		}
-		if (!camSeedWanted && (camSearch[0] || camFlowTex[0] || camWeight || !camSeedError.empty()))
-			ReleaseCameraSeed();   // the camera fit stopped consuming pairs
+		if (!camSeedWanted && HasCameraSeedState())
+			ReleaseCameraSeed();   // the camera fit stopped consuming pairs (outer + any lowRes inner)
 		if (HalvesForSearch())
 		{
+			if (HasOwnCameraSeedState())
+				ReleaseOwnCameraSeed();   // searching moved to inner: outer holds no camera seed or VRAM
 			if (!LowResSearch(a, b))
 				return false;
 			previousValid = false;   // the full-resolution searches' history is stale
@@ -4419,6 +4442,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		}
 		else
 		{
+			if (inner && inner->HasCameraSeedState())
+				inner->ReleaseCameraSeed();   // lowRes switched off: release inner's camera seed, VRAM, and stale error
 			// M2 (parallel search only; the serial reference has one candidate).
 			const bool two = settings.globalTwo && settings.globalPrior && !serialSearchForTest;
 			// The optical flow engine (docs/VP-nvof-ahead.md): by default its vectors join
@@ -4446,6 +4471,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				externalFlow.reset();   // a pair computed ahead is for this Estimate only
 				externalCameraFlow.reset();
 				camSeedFed = false;
+				camSeedError.clear();
 				externalFlowUsed = false;
 				cameraGuidanceUse.matcherSkipped = true;
 				seedSkipped = true;   // F2: no seed for this pair (LastSeed says why)
@@ -4463,6 +4489,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			// Seed: the engine's vectors stand in for the first sweep (no searches).
 			const bool seeded = opticalFlowUsed && candidateMode && settings.opticalFlowSeed;
 			seedFed = seeded;   // F2: LastSeed (CPU record only)
+			camSeedError.clear();
 			camSeedFed = seeded && externalCameraFlow && CameraSeedSearch();   // P-NVOF-SPLIT: the camera stream's seed (LastCameraSeed)
 			externalCameraFlow.reset();
 			globalFromEngine = false;

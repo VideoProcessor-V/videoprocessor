@@ -2666,14 +2666,27 @@ namespace VpMotion
 		return in;
 	}
 
-	void VectorEngine::NoteHostLaneAhead(const std::string& key, bool originalPathway)
+	void VectorEngine::NoteHostLaneAhead(const std::string& key, bool originalPathway, bool liveOutputsHeldForRepeats)
 	{
 		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
 		s.key = key;
 		VpSkeleton::QueueWindow w;
 		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
 		const uint64_t frame = board != nullptr && board->Read(&w) ? w.current : 0u;
-		UpdateLaneAhead(LaneAheadFactsNow(key, originalPathway), frame, originalPathway);
+		LaneAhead::Input facts = LaneAheadFactsNow(key, originalPathway);
+		if (liveOutputsHeldForRepeats)
+		{
+			// #1131 #1: keep the analysis-lane raise steady across refreshes of the same source frame
+			// while withdrawing the post-present slot job so (A, B) live outputs are never clobbered
+			// before Stage B refreshes 2..K or queued cadence repeats finish.
+			const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
+			SyncLaneAheadRaise(s, !originalPathway && keyOn && facts.matcherActive);
+			facts.matcherActive = false;
+			s.engine.SetFacts(facts, frame);
+			WithdrawLaneAhead(s);
+			return;
+		}
+		UpdateLaneAhead(facts, frame, originalPathway);
 	}
 
 	void VectorEngine::SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want)

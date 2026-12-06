@@ -845,7 +845,10 @@ namespace Dejudder
 		bool OpticalFlowBlocks(const MotionAhead::Flow& ahead, pl_tex outForward, pl_tex outBackward, const OfTargets& t);
 		bool FlowFitsPair(const MotionAhead::Flow* ahead) const;
 		bool CameraSeedSearch();   // the camera stream's pair into camSearch (the bridge's camera seed)
-		void ReleaseCameraSeed();  // free the camera seed's textures and withdraw their VRAM declaration
+		bool HasOwnCameraSeedState() const;
+		bool HasCameraSeedState() const;
+		void ReleaseOwnCameraSeed();
+		void ReleaseCameraSeed();  // free the camera seed's textures and withdraw their VRAM declaration (outer + inner)
 		bool camSeedWanted = false;
 		bool opticalFlowFailed = false;   // logged once; the searches from then on
 		// The pair computed ahead (P2) lands in these D3D11 textures (the flow, written by the CPU), shared with libplacebo.
@@ -923,7 +926,10 @@ namespace Dejudder
 		// The camera fit consumes pairs (set each Estimate by the engine). Off: the next Estimate frees the camera seed's textures and
 		// withdraws their VRAM declaration (not only the destructor); on: they are made on the first camera pair as before.
 		void SetCameraSeedWanted(bool wanted) { camSeedWanted = wanted; }
-		const std::string& CameraSeedError() const { return camSeedError.empty() && inner ? inner->CameraSeedError() : camSeedError; }
+		const std::string& CameraSeedError() const
+		{
+			return camSeedError.empty() && HalvesForSearch() && inner ? inner->CameraSeedError() : camSeedError;
+		}
 		// L-B4 (BBP-B B3): the shared luma pyramid read seam (null = the matcher builds its own, as before). The engine sets it;
 		// Estimate reads the levels it needs from the product, and on a product that is not served builds its own pyramid through
 		// the owner's law function (P1Gpu::BuildPyramidInto) and shows it: PyramidFallbackWhy() non-empty = engage the row

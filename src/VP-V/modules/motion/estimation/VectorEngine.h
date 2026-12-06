@@ -472,7 +472,7 @@ namespace VpMotion
 		// (NoteHostLaneAhead builds the policy facts from the engine's own state and the queue window board, then UpdateLaneAhead decides).
 		// UpdateLaneAhead: registers the job with the host's SpareHost on a decision of Ahead, withdraws it otherwise (never twice), and holds
 		// the analysis-lane raise "P3 ahead" only while the key resolves on, the matcher runs and the pathway is VP-V.
-		void NoteHostLaneAhead(const std::string& key, bool originalPathway);
+		void NoteHostLaneAhead(const std::string& key, bool originalPathway, bool liveOutputsHeldForRepeats = false);
 		void UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway);
 		// The render frame's estimate of (from, to): true = the slot made it (taken from the ring; `*slot` is its host slot; the render skips
 		// ONLY the estimate), false = estimate now (counted with the slot's last reason). False and uncounted for a pair the slot did not make.

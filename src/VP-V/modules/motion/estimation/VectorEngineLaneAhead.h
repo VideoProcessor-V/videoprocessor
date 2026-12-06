@@ -18,6 +18,7 @@
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/motion/estimation/LaneAheadSpareWork.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -48,6 +49,23 @@ inline bool MatcherRunsForSlot(bool dejudderMatcherPresent, bool dejudderEngaged
     return MatcherRunsForSlot(dejudderMatcherPresent, dejudderEngagedOrAcquiring, lowLatency, queueAheadCapacity, originalPathway);
 }
 
+// CFA-3B (#1131 #1): the matcher holds one live output set; running the post-present ahead slot
+// while more draws of the current source frame remain clobbers (A, B) for Stage B refreshes 2..K
+// and queued cadence repeats (and source-warp mode reads the live field directly).
+inline bool LiveOutputsSafeForAheadSlot(
+    bool warpRendered,
+    bool vpTimelineActive,
+    size_t vpPlannedDrawIndex,
+    size_t vpPlannedPhaseCount,
+    bool repeatNextQueued)
+{
+    if (!warpRendered || repeatNextQueued)
+        return false;
+    if (vpTimelineActive && (vpPlannedPhaseCount == 0 || vpPlannedDrawIndex < vpPlannedPhaseCount))
+        return false;
+    return true;
+}
+
 // What the status and the tests read (unsigned long long, as every counter of the engine).
 struct P3AheadTally {
     unsigned long long slotMade = 0;          // pairs the slot estimated (one matcher call each)
@@ -58,7 +76,11 @@ struct P3AheadTally {
 // The ILaneAheadEngine of the vector engine. Facts and the frame key are set by the engine once per frame (render thread).
 class VectorEngineLaneAhead : public ILaneAheadEngine {
 public:
-    void SetFacts(const Input& facts, uint64_t sourceFrame) { m_facts = facts; m_frame = sourceFrame; }
+    void SetFacts(const Input& facts, uint64_t sourceFrame)
+    {
+        m_facts = facts;
+        m_frame = sourceFrame;
+    }
     void SetPairSource(PairFn pair) { m_pair = std::move(pair); }
     void SetEstimate(EstimateFn estimate) { m_estimate = std::move(estimate); }
     bool EstimateBound() const { return static_cast<bool>(m_estimate); }

@@ -374,6 +374,12 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		if (!ahead)   // GEM VE-P2-LIFE: an ahead estimate's frame is past the render frame: it never prunes (the render path does)
 			vectorEngine.PruneBehindRender(aSequence);
 	}
+	else if (dejudder)
+	{
+		// #1131 #3: when the producer stops (or is absent / warming), release any camera-seed textures and withdraw kUserNvofCamera.
+		dejudder->SetCameraSeedWanted(false);
+		dejudder->SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+	}
 	bool gapSeedHanded = false;   // a valid seed was given to the matcher: counted "seeded" only if its D1 actually started from it (SearchSeedUsed)
 	if (!vectorEstimate.motionEngineWarming && bSequence > aSequence + 1 && vectorEngine.OnDemandServed(aSequence, bSequence))
 		vectorEngine.NoteOnDemandGapServed();   // W2-C5b: the gap pair itself was computed on demand (no seed needed)
@@ -650,16 +656,31 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 {
 	// Nothing is made, bound or declared while the key is not on (auto = off until the owner accepts the S1 row) or on the Original pathway;
 	// an engine that already holds the job still hears every frame, so it can withdraw it.
-	const bool wanted = vpvSettings.motionEstimateAheadSpare == "on" && !pipelineSlots.OriginalPathway();
+	const bool wanted = vpvSettings.motionEstimateAheadSpare == "on" &&
+		vpvSettings.dejudderWarpRendered &&
+		!pipelineSlots.OriginalPathway();
 	if (wanted && !vectorEngine.LaneAheadEstimateBound())
 	{
 		vectorEngine.BindLaneAheadRing(&dejudderAhead.MutableRing());
 		vectorEngine.BindLaneAheadEstimate([this](const VpMotion::LaneAhead::EntryKey& pair, int, const VpSkeleton::AcquireResult& from,
 			const VpSkeleton::AcquireResult& to)
 		{
-			const pl_tex lumaA = static_cast<pl_tex>(from.gpu.resource), lumaB = static_cast<pl_tex>(to.gpu.resource);
-			if (!dejudder || !d3d11 || !dejudderLayout.valid || !vpvSettings.dejudderWarpRendered || !lumaA || !lumaB)
+			const pl_tex lumaA = static_cast<pl_tex>(from.gpu.resource);
+			const pl_tex lumaB = static_cast<pl_tex>(to.gpu.resource);
+			if (!dejudder || !d3d11 || !dejudderLayout.valid || !lumaA || !lumaB)
 				return -1.0;
+			if (!VpMotion::LaneAhead::LiveOutputsSafeForAheadSlot(
+				vpvSettings.dejudderWarpRendered, vpTimelineActive,
+				vpPlannedDrawIndex, vpPlannedPhases.size(), repeatNextQueued))
+				return -1.0;
+			// #1131 #1: preserve the current live (A, B) pair in the matcher snapshot and engine snapshot slot
+			// before overwriting the matcher's single live field with (B, C).
+			if (dejudderLiveFieldFrom != 0 && dejudderLiveFieldFrom < pair.from)
+			{
+				if (!dejudder->SnapshotForWarp())
+					return -1.0;
+				vectorEngine.NoteSnapshotTaken(dejudderLiveFieldFrom);
+			}
 			Dejudder::Planes a;
 			a.luma = lumaA;
 			a.fullRange = dejudderLayout.fullRange;
@@ -673,7 +694,13 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 		});
 	}
 	if (wanted || vectorEngine.LaneAheadEstimateBound())
-		vectorEngine.NoteHostLaneAhead(vpvSettings.motionEstimateAheadSpare, pipelineSlots.OriginalPathway());
+	{
+		const bool liveOutputsHeld = !VpMotion::LaneAhead::LiveOutputsSafeForAheadSlot(
+			true, vpTimelineActive, vpPlannedDrawIndex, vpPlannedPhases.size(), repeatNextQueued);
+		const std::string effectiveKey =
+			vpvSettings.dejudderWarpRendered ? vpvSettings.motionEstimateAheadSpare : std::string("off");
+		vectorEngine.NoteHostLaneAhead(effectiveKey, pipelineSlots.OriginalPathway(), liveOutputsHeld);
+	}
 }
 
 // Owner 2026-10-13 (estimate ahead): after an extra of A, with C (the
