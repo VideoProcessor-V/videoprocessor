@@ -2174,6 +2174,17 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                     C[2][0] = C[0][2];
                     C[2][1] = C[1][2];
                     C[2][2] = max(0.0, s22 * invN + muPool.z * muPool.z);
+                    for (int z = 0; z < K; ++z)
+                    {
+                        if ((centerMask & (1 << z)) == 0)
+                        {
+                            for (int j = 0; j < K; ++j)
+                            {
+                                C[z][j] = 0.0;
+                                C[j][z] = 0.0;
+                            }
+                        }
+                    }
                     float bGain = td_band_gain(b);
                     float psdScale = td_psd_scale(b);
                     float ebChStepSc = (u_cell_prior_has_step_scale > 0.5 && !td_is_bad(pT.z) && pT.z > 0.0)
@@ -2803,6 +2814,17 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             C[2][0] = C[0][2];
             C[2][1] = C[1][2];
             C[2][2] = max(0.0, s22 * invN + muPool.z * muPool.z);
+            for (int z = 0; z < K; ++z)
+            {
+                if ((centerMask & (1 << z)) == 0)
+                {
+                    for (int j = 0; j < K; ++j)
+                    {
+                        C[z][j] = 0.0;
+                        C[j][z] = 0.0;
+                    }
+                }
+            }
 
             diagOut.x = (K > 0) ? (hasOwnStats ? min(ownDiag.x, C[0][0]) : C[0][0]) : 0.0;
             diagOut.y = (K > 1) ? (hasOwnStats ? min(ownDiag.y, C[1][1]) : C[1][1]) : 0.0;
@@ -2820,6 +2842,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
             for (int k = 0; k < K; ++k)
             {
+                if ((centerMask & (1 << k)) == 0) continue;
                 bool exactCopy = td_is_exact_copy(k);
                 float cA2Step = (u_a2_valid > 0.5)
                     ? ((u_a2_sigma_sent + (exactCopy ? 0.0 : u_a2_sigma_zero)) * cellStepScaleSq * a2BandTransfer)
@@ -2943,7 +2966,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         cellSingleRefA2 = true;
                     for (int j = 0; j < K; ++j)
                     {
-                        if (j == k || td_is_exact_copy(j)) continue;
+                        if (j == k || (centerMask & (1 << j)) == 0 || td_is_exact_copy(j)) continue;
                         if (td_refs_collinear(C[k][k], C[j][j], C[k][j], bGain)) continue;
                         float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], effChRetGVar, bGain, psdScale, 0.0);
                         cA1 = min(cA1, cCap);
@@ -5212,7 +5235,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilUvTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 			{
 				if (*t != nullptr)
@@ -5232,7 +5255,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilUvTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 			{
 				*t = nullptr;
@@ -5248,7 +5271,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			inRecUvTex_, inRecRgbTex_, inCleanUvTex_, inRefUvTex_, chromaAnchorUvTex_,
 			inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 			outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
-			outDiagFlagsTex_, outGuardCellTex_, guardDilUvTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
+			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
 			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_ })
 		{
 			total += VpSkeleton::TexBytesOf(t);
@@ -5318,7 +5341,6 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		}
 		if (cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry)
 			total += cPx * bRG32;                        // chromaAnchorUvTex_
-		total += cells * bRG32;                          // guardDilUvTex_ (P-TD C7, smooth guard)
 		if (includeDiagnosticReadback)
 			total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
 		if (includeDiagnosticReadback || cfg.enableGpuCounterSummary)
@@ -7489,11 +7511,10 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 
 			if (smoothGuard)
 			{
-				if (!Detail::EnsureTex(gpu, guardDilUvTex_, cw, ch, fmtRG32, true, true, false, false))
-					return failVisible("td_v2_c4c guard dilation target alloc failed", StandInKind::GpuDispatchFailed);
+				// Reuse intra-frame scratch sc.statsCb (3*cw x 3*ch RGBA32F, dead after C2B/C3) for C4C -> C4B guard dilation.
 				pl_shader_desc d4c[2] = {
 					VpvGpu::Sampled("guard_cell", dstGuardCell),
-					VpvGpu::Storage("guard_dil_uv", guardDilUvTex_)
+					VpvGpu::Storage("guard_dil_uv", sc.statsCb)
 				};
 				if (!runPass("td_v2_c4c_dilate_guard", getChromaGeomCoreHdr(),
 				             ChromaShaders::kPassChromaDilateGuard, d4c, 2, nullptr, 0,
@@ -7502,7 +7523,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				pl_shader_desc d4b[8] = {
 					VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
 					VpvGpu::Sampled("fine_diff", sc.warpedUv),
-					VpvGpu::Sampled("guard_dil_uv", guardDilUvTex_),
+					VpvGpu::Sampled("guard_dil_uv", sc.statsCb),
 					VpvGpu::Sampled("cell_prior", cellPriorTex),
 					VpvGpu::Sampled("face_mask", c4FaceBind),
 					VpvGpu::Sampled("cell_own_grain", sc.ownGrain),

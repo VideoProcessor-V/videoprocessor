@@ -572,7 +572,6 @@ namespace Gpu
 		pl_tex outDelivDeltaTex_ = nullptr;
 		pl_tex outDiagFlagsTex_ = nullptr;
 		pl_tex outGuardCellTex_ = nullptr;
-		pl_tex guardDilUvTex_ = nullptr; // P-TD C7: 3x3 max-dilated per-channel add-back fractions (RG32F cell grid)
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex chCounterSummaryTex_ = nullptr;
 		pl_tex ebPriorTex_ = nullptr;
