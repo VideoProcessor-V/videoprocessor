@@ -83,6 +83,8 @@ namespace VpQueueTiming
 					budgetNote = "render-ahead on: the total across frame rates is not verified yet (PENDING-RA)";
 				}
 				model.cadenceLeadMs = m_cadenceLeadMs.load(std::memory_order_acquire);
+				if (c.maxQueueDepth > 0)
+					model.maxDepth = c.maxQueueDepth;
 				const DelayBudget::Inputs budgetInputs = DelayBudget::InputsFor(budgetMs, c.sourceRateHz, model, c.signalRateHz);
 				transferMs = budgetInputs.captureTransferMs;
 				plan = DelayBudget::Compute(budgetInputs);

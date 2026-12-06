@@ -1403,6 +1403,20 @@ SceneDescriptor DvHostStage::ActiveHdr10PlusFallbackScene(const SceneDescriptor&
 	return m_hdr10PlusDtmFallback.ToMeasuredScene(staticBase);
 }
 
+void DvHostStage::PublishHdr10PlusStatus(const std::string& status, bool showInCtrlI)
+{
+	m_hdr10PlusStatus = status;
+	const std::string shown = showInCtrlI ? status : std::string();
+	std::lock_guard<std::mutex> guard(m_hdr10PlusShownMutex);
+	m_hdr10PlusShown = shown;
+}
+
+std::string DvHostStage::Hdr10PlusStatusShown() const
+{
+	std::lock_guard<std::mutex> guard(m_hdr10PlusShownMutex);
+	return m_hdr10PlusShown;
+}
+
 void DvHostStage::ResetHdr10PlusState()
 {
 	m_hdr10PlusLutKey = Hdr10PlusLutKey{};
@@ -1425,7 +1439,7 @@ void DvHostStage::ResetHdr10PlusState()
 		m_release("HDR10+ tone LUT");
 		m_hdr10PlusLutEngaged = false;
 	}
-	m_hdr10PlusStatus = "HDR10+: off";
+	PublishHdr10PlusStatus("HDR10+: off", false);
 	m_hdr10PlusLutStatus.clear();
 }
 
@@ -1442,7 +1456,7 @@ void DvHostStage::PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDyn
 		}
 		m_hdr10PlusDtmFallback.Reset();
 		if (!m_hdr10PlusToneRunning)
-			m_hdr10PlusStatus = "HDR10+: off";
+			PublishHdr10PlusStatus("HDR10+: off", false);
 		return;
 	}
 	if (hasDynamicMetadata)
@@ -1464,14 +1478,14 @@ void DvHostStage::PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDyn
 			m_hdr10PlusFallbackEngaged = false;
 		}
 		m_hdr10PlusDtmFallback.Reset();
-		m_hdr10PlusStatus = "HDR10+ DTM fallback: off (peak_detection off)";
+		PublishHdr10PlusStatus("HDR10+ DTM fallback: off (peak_detection off)", true);
 		return;
 	}
 	const Hdr10PlusDtmFallback::State& st = m_hdr10PlusDtmFallback.StepFallback(
 		measuredPeakNits, measuredAvgNits, sourceRateHz, confirmedCut);
 	m_engage("HDR10+ DTM fallback", st.statusText);
 	m_hdr10PlusFallbackEngaged = true;
-	m_hdr10PlusStatus = st.statusText;
+	PublishHdr10PlusStatus(st.statusText, true);
 }
 
 void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm, bool container12Bit)
@@ -1837,7 +1851,7 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 				m_lastHdr10PlusCurve.identity ? ", identity" : "",
 				m_lastHdr10PlusCurve.metadataValid ? "" : ", OOTF fallback",
 				hdr10PlusLutOverBudget ? ", LUT budget exceeded" : "");
-			m_hdr10PlusStatus = statusBuf;
+			PublishHdr10PlusStatus(statusBuf, true);
 		}
 		else
 		{
@@ -1864,19 +1878,19 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 						m_release("HDR10+ DTM fallback");
 						m_hdr10PlusFallbackEngaged = false;
 					}
-					m_hdr10PlusStatus = "HDR10+: invalid dynamic metadata (DTM off: peak_detection off)";
+					PublishHdr10PlusStatus("HDR10+: invalid dynamic metadata (DTM off: peak_detection off)", true);
 				}
 				else if (m_hdr10PlusDtmFallback.Current().active)
 				{
 					// Preserve active DTM fallback envelope / cut-snap status from PrepareHdr10PlusDtmFallback.
 					const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(*f.scene);
 					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
-					m_hdr10PlusStatus = m_hdr10PlusDtmFallback.Current().statusText;
+					PublishHdr10PlusStatus(m_hdr10PlusDtmFallback.Current().statusText, true);
 				}
 				else
 				{
 					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
-					m_hdr10PlusStatus = "HDR10+: invalid dynamic metadata (DTM fallback)";
+					PublishHdr10PlusStatus("HDR10+: invalid dynamic metadata (DTM fallback)", true);
 				}
 			}
 			else
@@ -1895,7 +1909,7 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 					}
 					m_hdr10PlusDtmFallback.Reset();
 					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
-					m_hdr10PlusStatus = "HDR10+: off";
+					PublishHdr10PlusStatus("HDR10+: off", false);
 				}
 				else if (!f.peakDetectionEnabled)
 				{
@@ -1907,14 +1921,14 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 					}
 					m_hdr10PlusDtmFallback.Reset();
 					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
-					m_hdr10PlusStatus = "HDR10+: idle (peak_detection off)";
+					PublishHdr10PlusStatus("HDR10+: idle (peak_detection off)", true);
 				}
 				else if (m_hdr10PlusDtmFallback.Current().active)
 				{
 					const SceneDescriptor baseScene = f.scene ? *f.scene : SceneDescriptor{};
 					const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(baseScene);
 					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
-					m_hdr10PlusStatus = m_hdr10PlusDtmFallback.Current().statusText;
+					PublishHdr10PlusStatus(m_hdr10PlusDtmFallback.Current().statusText, true);
 				}
 				else if (f.scene && f.scene->source == SceneMetadataSource::Measured && f.scene->valid)
 				{
@@ -1923,13 +1937,13 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 					std::snprintf(statusBuf, sizeof(statusBuf),
 						"HDR10+ DTM fallback: measured scene peak %.0f nits (display %.0f nits)",
 						m_lastHdr10PlusCurve.sceneMaxNits, m_lastHdr10PlusCurve.displayPeakNits);
-					m_hdr10PlusStatus = statusBuf;
+					PublishHdr10PlusStatus(statusBuf, true);
 				}
 				else
 				{
 					// Clear any stale HDR10+ state on Hdr10Plus -> Hdr10Static/None transition.
 					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
-					m_hdr10PlusStatus = "HDR10+: idle (no dynamic metadata)";
+					PublishHdr10PlusStatus("HDR10+: idle (no dynamic metadata)", true);
 				}
 			}
 		}

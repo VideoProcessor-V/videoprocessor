@@ -33,6 +33,38 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		EngageFallback("ingress switches", "not published (host table full): capture-thread fix switches keep their built values and the Original-pathway gate was not recorded");   // counted: ExtensionHub::PathwayRefusals
 	else
 		ReleaseFallback("ingress switches");
+	// Wave B (T-A3 / T-A4 / T-A5 / T-A6 / T-A1): sync effective LatencyMode, grain separation, output depth, HDR10+, and vp_NLS.
+	const VpSkeleton::Admission::LatencyMode nextLatencyMode = settings.pipelineOriginalPathway
+		? VpSkeleton::Admission::LatencyMode::Standard
+		: settings.latencyMode;
+	activeLatencyMode.store(static_cast<int>(nextLatencyMode), std::memory_order_release);
+	SyncEffectiveLowLatency();
+	if (settings.pipelineOriginalPathway || !VpQueueTiming::IsLowLatencyMode(nextLatencyMode))
+		ResetLowLatencyState(true);
+	if (settings.pipelineOriginalPathway ||
+		nextLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
+		(nextLatencyMode == VpSkeleton::Admission::LatencyMode::Games && !settings.tdGamesMode))
+	{
+		tdHost.Release();
+		if (settings.pipelineOriginalPathway || settings.temporalDetail == "off")
+			ReleaseFallback("product.temporal_detail");
+	}
+	SyncGrainSeparationConfig(settings);
+	if (settings.pipelineOriginalPathway)
+	{
+		Vpv::RendererHost::ReleaseVpNlsHook(vpNlsHook, vpNlsHookKey, vpNlsMissingReason);
+		ReleaseFallback("vp_nls_shader");
+		ReleaseOutputDepthState();
+		dvStage.ResetHdr10PlusState();
+		drawHasHdr10Plus = false;
+		drawHdr10Plus = Hdr10PlusMetadata{};
+	}
+	else if (settings.hdr10Plus != "auto")
+	{
+		dvStage.ResetHdr10PlusState();
+		drawHasHdr10Plus = false;
+		drawHdr10Plus = Hdr10PlusMetadata{};
+	}
 	// Settings seam (refs/107 s2.4): release VP-V state, GPU pools, demand, and fallbacks before NotifyLifecycle(SettingsApplied).
 	renderAheadPresenter.SetOriginalPathway(settings.pipelineOriginalPathway, RenderAheadNow());
 	pl_gpu activeGpu = d3d11 ? d3d11->gpu : nullptr;
@@ -120,7 +152,12 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			"queue analysis floor", "re-base factor", "de-judder pair unpack",
 			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1",
 			"shader warm-up teardown", "rate assumed", "invalid setting value",
-			"retired setting value", "bill settings replaced", "Dynamic Drive profile" })
+			"retired setting value", "bill settings replaced", "Dynamic Drive profile",
+			"vp_nls_shader", "low_latency_mode", "low_latency_slip",
+			"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
+			"output_depth_mismatch", "output_depth_query",
+			"HDR10+ metadata", "HDR10+ DTM fallback", "HDR10+ tone LUT",
+			"product.temporal_detail" })
 			ReleaseFallback(id);
 		passTimerHook.AttachCompileCounter(nullptr, nullptr);
 		shaderCompile.Disarm();
@@ -414,14 +451,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     auto& relocatedSubtitle =
         *static_cast<SubtitleCutPasteGeometry*>(relocatedSubtitlePtr);
 
-    Vpv::RenderParameters::ApplyDisplayBitDepthOverride(
-        h.activeSettings.displayBitDepth, baseTarget.repr);
-    Vpv::RenderParameters::ApplyDisplayBitDepthOverride(
-        h.activeSettings.displayBitDepth, target.repr);
+    // Wave B (T-A5): Output-depth auto-match on VP-V pathway (strictly skipped on Original above).
+    const OutputDepthPolicy::OutputDepthDecision outputDepthDecision =
+        h.ResolveAndApplyOutputDepth(baseTarget, &target);
 
     // Ambient adaptation & black/display intent (Interconnect HIGH-2, 0 Bill edits):
     // runs strictly on the VP-V pathway (after the OriginalPathway early return above)
     // and before colour/DV/Dynamic-Drive stages consume target.color.
+    const bool hdr10PlusAutoWanted = (h.vpvSettings.hdr10Plus == "auto");
+    const bool peakDetectionEnabled = h.renderParams.peak_detect_params != nullptr;
+    SceneDescriptor hdr10PlusFrameScene;
+    bool hdr10PlusEnabledThisFrame = false;
     {
         const VpvDolbyVisionMetadata intentDvMeta = convertedPayload
             ? Vpv::Capture::DvMetadataOf(*convertedPayload)
@@ -447,11 +487,96 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             : SceneDescriptorParsers::FromStaticHdr(state.hdrData.get());
         if (state.dolbyVisionTunnel && !intentTunnelRgbFallback && convertedPayload)
             frameScene = SceneDescriptorParsers::FromDolbyVisionTunnel(intentDvMeta, frameScene);
+        const bool hdrNonDvPicture = !state.dolbyVisionTunnel && !inputIsSdr && pl_color_space_is_hdr(&renderImage.color);
+        if (hdr10PlusAutoWanted && hdrNonDvPicture)
+        {
+            hdr10PlusEnabledThisFrame = true;
+            const bool hasValidDynamic = h.drawHasHdr10Plus && h.drawHdr10Plus.valid;
+            if (hasValidDynamic)
+            {
+                frameScene = SceneDescriptorParsers::FromHdr10Plus(h.drawHdr10Plus, frameScene);
+                const DisplayProfile tmpDp;
+                renderImage.color.hdr = MappingPolicies::ToLibplaceboHdrMetadata(
+                    frameScene, tmpDp, MappingPolicies::Default());
+            }
+            // Feed measured scene luminance + shared U7 cut verdict into the fast-attack / slow-release DTM fallback.
+            double measuredPeakNits = 0.0;
+            double measuredAvgNits = 0.0;
+            if (hasValidDynamic)
+            {
+                measuredPeakNits = frameScene.sceneMax.present ? static_cast<double>(frameScene.sceneMax.nits) : 0.0;
+                measuredAvgNits = frameScene.sceneAvg.present ? static_cast<double>(frameScene.sceneAvg.nits) : 0.0;
+            }
+            else if (renderImage.color.hdr.max_pq_y > 0.0f)
+            {
+                measuredPeakNits = DvMath::NitsFromPq(static_cast<double>(renderImage.color.hdr.max_pq_y));
+                measuredAvgNits = renderImage.color.hdr.avg_pq_y > 0.0f
+                    ? DvMath::NitsFromPq(static_cast<double>(renderImage.color.hdr.avg_pq_y))
+                    : 0.0;
+            }
+            else
+            {
+                VpUnit::SourceStats::Record p4Stats{};
+                if (VpSkeleton::SceneRecordReader::AcquireSourceStatsForOwner(&h, sourceSequence, p4Stats, nullptr) &&
+                    p4Stats.pixelCount > 0u)
+                {
+                    const bool limitedRange = pl_color_levels_guess(&renderImage.repr) != PL_COLOR_LEVELS_FULL;
+                    const double loCode = limitedRange ? (64.0 / 1023.0) : 0.0;
+                    const double spanCode = limitedRange ? ((940.0 - 64.0) / 1023.0) : 1.0;
+                    const auto codeToPq = [loCode, spanCode](double norm16) {
+                        const double v = (norm16 - loCode) / spanCode;
+                        return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+                    };
+                    uint32_t hiBin = 0;
+                    for (uint32_t b = 0; b < VpUnit::SourceStats::kHistBins; ++b)
+                        if (p4Stats.hist[b] > 0u)
+                            hiBin = b;
+                    const double hiNorm = (static_cast<double>(hiBin) + 0.5) / static_cast<double>(VpUnit::SourceStats::kHistBins);
+                    const double meanNorm = static_cast<double>(p4Stats.mean) / 65535.0;
+                    measuredPeakNits = DvMath::NitsFromPq(codeToPq(hiNorm));
+                    measuredAvgNits = DvMath::NitsFromPq(codeToPq(meanNorm));
+                }
+                else if (state.hdrData)
+                {
+                    measuredPeakNits = state.hdrData->maxCll > 0.0
+                        ? state.hdrData->maxCll
+                        : state.hdrData->masteringDisplayMaxLuminance;
+                    measuredAvgNits = state.hdrData->maxFall;
+                }
+            }
+            h.lastMeasuredPeakNits = measuredPeakNits;
+            h.lastMeasuredAvgNits = measuredAvgNits;
+            bool confirmedCut = false;
+            (void)VpSkeleton::SceneRecordReader::CutOfForOwner(&h, sourceSequence, confirmedCut);
+            const double dtmRateHz = captureRateHz > 0.0 ? captureRateHz : h.SourceRateHz(state);
+            h.dvStage.PrepareHdr10PlusDtmFallback(
+                true, hasValidDynamic, measuredPeakNits, measuredAvgNits,
+                dtmRateHz, confirmedCut, peakDetectionEnabled);
+            if (!hasValidDynamic && h.dvStage.Hdr10PlusFallbackState().active)
+            {
+                const SceneDescriptor fallbackScene = h.dvStage.ActiveHdr10PlusFallbackScene(frameScene);
+                if (fallbackScene.valid)
+                {
+                    frameScene = fallbackScene;
+                    MappingPolicy dtmPolicy = MappingPolicies::Default();
+                    dtmPolicy.useMeasuredDtmFallback = true;
+                    const DisplayProfile tmpDp;
+                    renderImage.color.hdr = MappingPolicies::ToLibplaceboHdrMetadata(
+                        frameScene, tmpDp, dtmPolicy);
+                }
+            }
+            hdr10PlusFrameScene = frameScene;
+        }
+        else if (!hdr10PlusAutoWanted)
+        {
+            h.dvStage.PrepareHdr10PlusDtmFallback(false, false, 0.0, 0.0, 0.0, false, peakDetectionEnabled);
+        }
         const DisplayProfile dp = EvaluateSceneDisplayProfileShadow(
             frameScene, renderImage.color.hdr, h.sdrTargetNits, renderBlackNits,
             baseTarget.color.transfer, baseTarget.color.primaries,
             h.activeSettings.displayBitDepth,
-            h.sceneMappingMatchLoggedSources, h.sceneMappingMismatchLoggedSources);
+            h.sceneMappingMatchLoggedSources, h.sceneMappingMismatchLoggedSources,
+            &outputDepthDecision);
         {
             std::lock_guard<std::mutex> guard(h.ingressStatusMutex);
             h.sceneDescriptor = frameScene;
@@ -691,7 +816,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             videoFrame.GetCounter(),
             h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims),
             dvNeedsView ? &dvQualityView : nullptr,
-            dvFidelity
+            dvFidelity,
+            hdr10PlusEnabledThisFrame ? &hdr10PlusFrameScene : nullptr,
+            hdr10PlusEnabledThisFrame,
+            peakDetectionEnabled
         },
         h.bill.colorMapParams,
         hookTemplates,
@@ -973,8 +1101,20 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.sigmaDeltaReorderLogged = true;
         }
     }
+    const pl_hook* effectiveNls = submittedNls;
     if (submittedNls)
     {
+        // Wave B (T-A1): substitute bundled vp_NLS.glsl / vp_NLSPlus.glsl strictly on the VP-V pathway
+        // (Original pathway returns at L402 and runs Bill's untouched NLS.glsl bit-identically).
+        const std::map<std::string, std::string> nlsFixed = h.bill.FixedNlsParameters(h.nlsRule);
+        effectiveNls = Vpv::RendererHost::ResolveVpNlsHook(
+            submittedNls, h.nlsRule, nlsFixed, hookTemplates, h.d3d11,
+            VpvHostBridgeStore::LvrHooks().readUserShader,
+            h.vpNlsHook, h.vpNlsHookKey, h.vpNlsMissingReason);
+        if (!h.vpNlsMissingReason.empty())
+            h.EngageFallback("vp_nls_shader", h.vpNlsMissingReason);
+        else
+            h.ReleaseFallback("vp_nls_shader");
         float nlsActiveLo = 0.0f;
         float nlsActiveHi = 1.0f;
         const bool trustedNlsPicture = hdrTrustedPicture.available &&
@@ -988,9 +1128,13 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             renderImage.crop.x0, renderImage.crop.y0,
             renderImage.crop.x1, renderImage.crop.y1,
             nlsActiveLo, nlsActiveHi);
-        Vpv::RendererHost::SetNlsActiveRange(submittedNls, nlsActiveLo, nlsActiveHi);
-        Vpv::RendererHost::SetNlsSampling(submittedNls, h.vpvSettings.nlsSamplingCatmull);
-        h.frameHooks.push_back(submittedNls);
+        Vpv::RendererHost::SetNlsActiveRange(effectiveNls, nlsActiveLo, nlsActiveHi);
+        Vpv::RendererHost::SetNlsSampling(effectiveNls, h.vpvSettings.nlsSamplingCatmull);
+        h.frameHooks.push_back(effectiveNls);
+    }
+    else
+    {
+        h.ReleaseFallback("vp_nls_shader");
     }
     // Stage 6c: the occlusion mask for this source frame's first refresh,
     // into alpha just before the sigma-delta (which must take it: its
@@ -1336,10 +1480,10 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 h.activeSettings.quality)
         });
     h.OrderFrameSlotHooks();
-    h.NoteLiveHooks(h.frameHooks, submittedNls);   // D6 #3 / fix soak-shader: record final ordered chain including ColourDmPre
+    h.NoteLiveHooks(h.frameHooks, effectiveNls);   // D6 #3 / fix soak-shader: record final ordered chain including ColourDmPre
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
-    h.nlsRetryHooks.Snapshot(frameParams, submittedNls);
+    h.nlsRetryHooks.Snapshot(frameParams, effectiveNls);
     if (h.dejudderExtras.dejudderNextVectorsSequence != 0 &&
         h.dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
         h.dejudderExtras.dejudderNextVectors && h.dejudderExtras.dejudderGeometryValid &&
@@ -1467,7 +1611,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     else
         h.ReleaseFallback(TemporalHistoryPolicy::FallbackId());
     if (!h.pipelineSlots.OriginalPathway())
-        TraceFrameHookList(&h, frameParams, h.frameSlotHooks, h.customHooks, submittedNls);
+        TraceFrameHookList(&h, frameParams, h.frameSlotHooks, h.customHooks, effectiveNls);
+    if (h.grainSeparationHost.Active())
+        h.SyncGrainSeparationStatusAndFallbacks();
     {
         const float outW = baseTarget.planes[0].texture
             ? static_cast<float>(baseTarget.planes[0].texture->params.w)

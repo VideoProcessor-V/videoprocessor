@@ -133,6 +133,8 @@ namespace TdV2
 			// Optional queue window board override (null = query demand->WindowBoardOf(host)).
 			const VpSkeleton::QueueWindowBoard* windowBoard = nullptr;
 			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
+			// Wave B (T-A3): true in Games mode with td_games_mode=true (backward-only; declares 0 ahead demand).
+			bool backwardOnly = false;
 		};
 
 		TdHostConnection() = default;

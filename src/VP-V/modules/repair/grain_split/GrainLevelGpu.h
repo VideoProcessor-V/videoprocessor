@@ -339,6 +339,47 @@ namespace GrainSplit
 					e.runtime->SetConfig(cfg);
 			}
 
+			void SetConfigForHost(const void* host, const TemporalRuntimeConfig& cfg)
+			{
+				if (host == nullptr)
+				{
+					SetConfig(cfg);
+					return;
+				}
+				std::shared_ptr<TemporalRuntime> rt;
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					for (const Entry& e : hosts_)
+					{
+						if (e.host == host)
+						{
+							rt = e.runtime;
+							break;
+						}
+					}
+					if (!rt)
+					{
+						// 0 allocation / 0 VRAM when grain_separation is Off for this host.
+						if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+							return;
+						if (hosts_.size() < kMaxHosts)
+						{
+							rt = std::make_shared<TemporalRuntime>();
+							rt->SetConfig(cfg);
+							hosts_.push_back({ host, rt });
+							return;
+						}
+						rt = defaultRuntime_;
+					}
+				}
+				if (rt)
+				{
+					rt->SetConfig(cfg);
+					if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+						rt->ReleaseDevice();
+				}
+			}
+
 			void OfferFrame(const void* host, uint64_t seq, const TemporalFrameOffer& f)
 			{
 				std::shared_ptr<TemporalRuntime> rt = GetOrCreate(host);
@@ -901,8 +942,14 @@ if (gv_li == 0u)
 		class GrainLevelModule : public Hub::ISkeletonModule
 		{
 		public:
+			static constexpr const char* kQueryId = "vpv.grain_level.v1";
+
 			GrainLevelModule() : counters_(std::make_shared<Counters>()), temporalRegistry_(std::make_shared<TemporalHostRegistry>()) {}
 			const char* Name() const override { return "repair.grain_split.grain_level"; }
+			void* Query(const char* id) override
+			{
+				return id && std::strcmp(id, kQueryId) == 0 ? this : nullptr;
+			}
 			void OnLifecycle(RE::LifecycleFacts& f) override
 			{
 				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
@@ -988,6 +1035,7 @@ if (gv_li == 0u)
 				return out;
 			}
 			void SetTemporalConfig(const TemporalRuntimeConfig& cfg) { temporalRegistry_->SetConfig(cfg); }
+			void SetTemporalConfigForHost(const void* host, const TemporalRuntimeConfig& cfg) { temporalRegistry_->SetConfigForHost(host, cfg); }
 			void OfferTemporalFrame(uint64_t seq, const TemporalFrameOffer& f) { temporalRegistry_->OfferFrameDefault(seq, f); }
 			void OfferTemporalFrame(const void* host, uint64_t seq, const TemporalFrameOffer& f) { temporalRegistry_->OfferFrame(host, seq, f); }
 			void ForgetTemporalHistory(const void* host = nullptr) { temporalRegistry_->ForgetHistory(host); }
@@ -1174,6 +1222,12 @@ if (gv_li == 0u)
 				return;
 			registered = true;
 			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(new GrainLevelModule()));
+		}
+
+		inline GrainLevelModule* FindGrainLevelModule()
+		{
+			return static_cast<GrainLevelModule*>(
+				Hub::ExtensionHub::Instance().Query(GrainLevelModule::kQueryId));
 		}
 	}
 }

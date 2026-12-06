@@ -129,6 +129,7 @@ public:
 
 	// HDR10+ (SMPTE ST 2094-40) display mapping state & fast-attack/slow-release DTM fallback.
 	const std::string& Hdr10PlusStatus() const { return m_hdr10PlusStatus; }
+	std::string Hdr10PlusStatusShown() const;
 	const std::string& Hdr10PlusToneLutStatus() const { return m_hdr10PlusLutStatus; }
 	const Hdr10PlusCurve::Curve& LastHdr10PlusCurve() const { return m_lastHdr10PlusCurve; }
 	const Hdr10PlusDtmFallback::State& Hdr10PlusFallbackState() const { return m_hdr10PlusDtmFallback.Current(); }
@@ -265,7 +266,10 @@ private:
 	bool m_hdr10PlusFallbackEngaged = false;
 	bool m_hdr10PlusLutEngaged = false;
 	std::string m_hdr10PlusStatus = "HDR10+: off";
+	mutable std::mutex m_hdr10PlusShownMutex;
+	std::string m_hdr10PlusShown;
 	std::string m_hdr10PlusLutStatus;
+	void PublishHdr10PlusStatus(const std::string& status, bool showInCtrlI);
 };
 
 template<class DolbyMetaT>

@@ -34,6 +34,7 @@ namespace DelayBudget
 		bool captureTransfer = true;        // one SIGNAL frame of HDMI transfer (O1)
 		double renderAheadMs = 0.0;
 		double cadenceLeadMs = 0.0;         // W23-DV-M1: locked pulldown FilmClock +cadenceLatenessMax shift
+		int maxDepth = kDesignDepth;        // T-A7 (OD:1125): max look-ahead depth (4 default; 6 when TD 6-ahead is active)
 	};
 
 	// signalFps: the HDMI signal's rate when it differs from the content rate (a pulldown lock: the
@@ -49,6 +50,7 @@ namespace DelayBudget
 		in.processingMs = m.processingMs;
 		in.renderAheadMs = m.renderAheadMs;
 		in.cadenceLeadMs = m.cadenceLeadMs;
+		in.maxDepth = m.maxDepth;
 		const double transferFps = signalFps > 0.0 ? signalFps : sourceFps;
 		in.captureTransferMs = m.captureTransfer && transferFps > 0.0 ? 1000.0 / transferFps : 0.0;
 		return in;

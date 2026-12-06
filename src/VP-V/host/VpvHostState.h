@@ -122,9 +122,16 @@
 #include <VP-V/modules/output/calibration_lut/pattern_lib/CalibrationPattern.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/output/dither/DitherSlot.h>
+#include <VP-V/modules/output/dither/HdmiLinkDepthQuery.h>
+#include <VP-V/modules/output/dither/OutputDepthPolicy.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 #include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
+#include <VP-V/modules/input/queue_timing/LowLatencyScheduler.h>
+#include <VP-V/modules/input/queue_timing/LowLatencySlip.h>
+#include <VP-V/modules/colour/display_mapping/Hdr10PlusParser.h>
+#include <VP-V/modules/repair/grain_split/GrainSeparationHostConnection.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h>
 #include <VP-V/modules/output/presentation/OpenLoopDisplayRate.h>
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
 #include <VP-V/modules/output/presentation/PresentationOwner.h>
@@ -202,6 +209,17 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(
 	const std::string&,
 	uint32_t&,
 	uint32_t&);
+DisplayProfile EvaluateSceneDisplayProfileShadow(
+	const SceneDescriptor&,
+	const pl_hdr_metadata&,
+	double,
+	double,
+	enum pl_color_transfer,
+	enum pl_color_primaries,
+	const std::string&,
+	uint32_t&,
+	uint32_t&,
+	const OutputDepthPolicy::OutputDepthDecision*);
 
 namespace VpvHostBridgeStore
 {
@@ -256,6 +274,8 @@ struct VpvQueuedFrameMeta
 	bool fileMotionOff = false;
 	bool fileDiscontinuity = false;
 	uint8_t fileNominalRange = 0;
+	bool hasHdr10Plus = false;
+	Hdr10PlusMetadata hdr10Plus;
 };
 
 // What the last VP-V upload attempt put into plane 0 (A-1): Bill's SourceUploadBatch::Restore re-labels a repeated
@@ -853,6 +873,10 @@ struct VpvHostAccess::ImplState
 	int sdrToneShapeLogged = -1;
 	std::vector<const pl_hook*> frameHooks;
 	Vpv::NlsRetry::Hooks nlsRetryHooks;
+	// Wave B (T-A1): VP-V-only vp_NLS.glsl / vp_NLSPlus.glsl substitute hook (never created on Original).
+	const pl_hook* vpNlsHook = nullptr;
+	std::string vpNlsHookKey;
+	std::string vpNlsMissingReason;
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	struct S3FrameState
 	{
@@ -866,6 +890,31 @@ struct VpvHostAccess::ImplState
 	std::unique_ptr<OutputSegments::Merger> outputMerger;
 	std::vector<std::string> activeCustomShaders;
 	std::atomic<bool> lowLatencyQueueActive{ false };
+	std::atomic<bool> queueProfileLowLatency{ false };
+	// Wave B (T-A3): low-latency mode scheduler, slip diagnostics, and bounded pacing state (active only in Games/Competitive on VP-V).
+	std::atomic<int> activeLatencyMode{ static_cast<int>(VpSkeleton::Admission::LatencyMode::Standard) };
+	VpQueueTiming::LowLatency::LowLatencyScheduler lowLatencyScheduler;
+	VpQueueTiming::LowLatency::ScheduleDecision lastLowLatencyDecision;
+	std::atomic<bool> lastLowLatencyDropFrame{ false };
+	std::atomic<double> lastLowLatencyHoldMs{ 0.0 };
+	std::atomic<bool> lowLatencyDiscontinuityPending{ false };
+	mutable std::mutex lowLatencyStatusMutex;
+	std::string lowLatencyStatus;
+	// Wave B (T-A4): live temporal grain separation host connection (0 VRAM when Off/Original).
+	Vpv::GrainSeparationHost::Connection grainSeparationHost;
+	// Wave B (T-A5): HDMI link bit-depth backend & per-monitor cache (queried off hot render path; never loaded on Original).
+	OutputDepthPolicy::NvapiLinkDepthBackend linkDepthBackend;
+	OutputDepthPolicy::CachedLinkDepthQuery linkDepthQuery{ &linkDepthBackend };
+	OutputDepthPolicy::OutputDepthDecision lastOutputDepthDecision;
+	int resolvedOutputBitDepth = 0;
+	mutable std::mutex outputDepthStatusMutex;
+	std::string outputDepthStatus;
+	// Wave B (T-A6): per-frame HDR10+ ST 2094-40 dynamic metadata and measured luminance for DTM fallback.
+	std::atomic<bool> hdr10PlusResetPending{ false };
+	bool drawHasHdr10Plus = false;
+	Hdr10PlusMetadata drawHdr10Plus;
+	double lastMeasuredPeakNits = 0.0;
+	double lastMeasuredAvgNits = 0.0;
 	std::atomic<size_t> queuedFutureFrames{ 0 };
 	std::array<std::atomic<unsigned long long>, 10> queuedAheadCounts{};
 	std::atomic<bool> sourceAutoActive{ false };
@@ -986,6 +1035,53 @@ struct VpvHostAccess::ImplState
 	bool EntranceOnce() const { return entrance.Once(); }
 	bool EntranceOnceCrossfading() const { return rebaseFade < 1.0 && !temporalRenderer.Active(); }
 	bool RenderAheadActive() const { return vpvSettings.renderAhead && !renderAheadBudgetVeto; }
+	VpSkeleton::Admission::LatencyMode EffectiveLatencyMode() const
+	{
+		if (pipelineSlots.OriginalPathway())
+			return VpSkeleton::Admission::LatencyMode::Standard;
+		return static_cast<VpSkeleton::Admission::LatencyMode>(
+			activeLatencyMode.load(std::memory_order_acquire));
+	}
+	bool EffectiveLowLatency() const
+	{
+		if (pipelineSlots.OriginalPathway())
+			return queueProfileLowLatency.load(std::memory_order_acquire);
+		return queueProfileLowLatency.load(std::memory_order_acquire) ||
+			VpQueueTiming::IsLowLatencyMode(EffectiveLatencyMode());
+	}
+	void SyncEffectiveLowLatency()
+	{
+		lowLatencyQueueActive.store(EffectiveLowLatency(), std::memory_order_release);
+	}
+	int EffectiveTdLookaheadFrames() const
+	{
+		if (pipelineSlots.OriginalPathway() || vpvSettings.temporalDetail == "off")
+			return DelayBudget::kDesignDepth;
+		if (VpQueueTiming::IsLowLatencyMode(EffectiveLatencyMode()))
+			return DelayBudget::kDesignDepth;
+		return TdV2::ClampLookaheadFrames(vpvSettings.tdLookaheadFrames);
+	}
+	std::string LowLatencyStatusShown() const
+	{
+		std::lock_guard<std::mutex> guard(lowLatencyStatusMutex);
+		return lowLatencyStatus;
+	}
+	std::string GrainSeparationStatusShown() const
+	{
+		return grainSeparationHost.StatusShown();
+	}
+	std::string OutputDepthStatusShown() const
+	{
+		std::lock_guard<std::mutex> guard(outputDepthStatusMutex);
+		return outputDepthStatus;
+	}
+	void SyncGrainSeparationConfig(const RendererSettingsExtension& settings);
+	void OfferGrainSeparationFrame(const pl_frame& renderImage, uint64_t sourceSequence, double sourceRateHz, bool discontinuity);
+	void SyncGrainSeparationStatusAndFallbacks();
+	void InvalidateOutputDepthCache();
+	void ReleaseOutputDepthState();
+	OutputDepthPolicy::OutputDepthDecision ResolveAndApplyOutputDepth(pl_frame& primaryTarget, pl_frame* secondaryTarget = nullptr);
+	void ResetLowLatencyState(bool releaseFallbacks);
 
 	// ---- Thin Bill forwarding helpers ----
 	bool RecreateSwapchain(bool blit, bool suppressLimited, const char* reason)
@@ -1319,6 +1415,10 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	mutable std::mutex m_ruleContextMutex;
 	Vpv::ProfileRules::RuleVariables m_ruleVariables;
 	DisplayRuleExpression::ValueLookup m_lastRuleLookup;
+	// Wave B (T-A6): one-shot pending per-frame SMPTE ST 2094-40 (HDR10+) metadata from filter/capture ingress.
+	mutable std::mutex m_pendingHdr10PlusMutex;
+	bool m_hasPendingHdr10Plus = false;
+	Hdr10PlusMetadata m_pendingHdr10Plus;
 	// Last member: unregisters before any state above is destroyed.
 	Vpv::Ingress::HostBinding m_ingressBinding;
 
@@ -1368,6 +1468,10 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	bool GetContentIntentStatus(ContentIntentStatus& status) const;
 	bool GetIntentStatus(IntentStatus& status) const;
 	void SetAmbientLux(double lux, bool valid, double nowSeconds);
+	void NoteNextFrameHdr10Plus(const Hdr10PlusMetadata& meta);
+	bool NoteNextFrameHdr10PlusT35(const uint8_t* data, size_t size);
+	void ClearPendingHdr10Plus();
+	bool ConsumePendingHdr10Plus(Hdr10PlusMetadata& out);
 };
 
 struct VpvHostAccess::ImplFn

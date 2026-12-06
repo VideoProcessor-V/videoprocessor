@@ -15,6 +15,7 @@
 #include <DebugLog.h>
 #include <VP-V/third_party/lavfilters/IMediaSideData.h>
 #include <VideoFrame.h>
+#include <VP-V/abi/VpvHdr10PlusInterface.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
@@ -1038,6 +1039,8 @@ namespace VPRendererFilter
 
 			const int64_t now = m_timingClock.TimingClockNow();
 			VideoFrame frame(buffer->Data(), ++m_frameCounter, now, buffer);
+			if (m_sideData.Last().hasHdr10Plus)
+				VpvCalls::NoteNextFrameHdr10Plus(renderer.get(), m_sideData.Last().hdr10Plus);
 			VpvCalls::OnTimedVideoFrame(renderer.get(), frame, timing);
 			buffer->Release();   // VP holds its own reference while queued
 

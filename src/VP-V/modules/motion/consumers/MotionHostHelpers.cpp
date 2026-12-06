@@ -51,6 +51,7 @@ namespace Vpv
 			in.enabled = h.activeSettings.vectorDemand;
 			in.slotsRun = MotionVectorsRun(h.pipelineSlots);
 			in.lowLatency = h.lowLatency;
+			in.latencyMode = h.latencyMode;
 			in.queueAheadCapacity = h.queueAheadCapacity;
 			in.smoothMotion = h.smoothMotionEngine || h.temporalMixing;
 			in.interlaced = interlaced;

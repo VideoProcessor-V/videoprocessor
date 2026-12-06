@@ -54,6 +54,9 @@ namespace QueueTimingPolicy
 		// Swapchain frames inside the total delay: the presentation owner's latency (Bill's configured
 		// presentation_queue_depth unless render-ahead owns presentation; PresentationOwner.h).
 		int presentationFrames = 2;
+		// T-A7 (OD:1125): maximum queue depth for the delay budget ladder (0 = default kDesignDepth = 4;
+		// 6 when Temporal Detail 6-ahead is active on VP-V Standard/AvrSafe).
+		int maxQueueDepth = 0;
 	};
 
 	struct HoldPlan

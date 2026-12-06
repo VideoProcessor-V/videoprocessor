@@ -452,30 +452,38 @@ namespace TdV2
 		in.wiredToLiveRenderer = true;
 		snapshot_ = BuildLiveTdProductSnapshot(in);
 
-		const int requestedAhead = ClampLookaheadFrames(rs.lookaheadFrames);
+		const int requestedAhead = f.backwardOnly ? 0 : ClampLookaheadFrames(rs.lookaheadFrames);
 		int usableLead = 0;
 		std::string boundBy;
-		const VpSkeleton::QueueWindowBoard* const board = f.windowBoard != nullptr
-			? f.windowBoard
-			: (demand != nullptr ? demand->WindowBoardOf(f.host) : nullptr);
-		VpSkeleton::QueueWindow window;
-		if (board != nullptr && board->Read(&window))
+		if (f.backwardOnly)
 		{
-			usableLead = (std::min)(requestedAhead, static_cast<int>(window.aheadCompute));
-			if (usableLead < requestedAhead)
-			{
-				if (window.aheadBinding == VpSkeleton::AheadBinding::Budget)
-					boundBy = "budget";
-				else if (window.aheadBinding == VpSkeleton::AheadBinding::Ceiling)
-					boundBy = "ceiling";
-				else
-					boundBy = "queue/budget";
-			}
+			usableLead = 0;
+			boundBy = "games mode (backward-only)";
 		}
 		else
 		{
-			usableLead = 0;
-			boundBy = "queue/budget";
+			const VpSkeleton::QueueWindowBoard* const board = f.windowBoard != nullptr
+				? f.windowBoard
+				: (demand != nullptr ? demand->WindowBoardOf(f.host) : nullptr);
+			VpSkeleton::QueueWindow window;
+			if (board != nullptr && board->Read(&window))
+			{
+				usableLead = (std::min)(requestedAhead, static_cast<int>(window.aheadCompute));
+				if (usableLead < requestedAhead)
+				{
+					if (window.aheadBinding == VpSkeleton::AheadBinding::Budget)
+						boundBy = "budget";
+					else if (window.aheadBinding == VpSkeleton::AheadBinding::Ceiling)
+						boundBy = "ceiling";
+					else
+						boundBy = "queue/budget";
+				}
+			}
+			else
+			{
+				usableLead = 0;
+				boundBy = "queue/budget";
+			}
 		}
 		usableLeadE_ = usableLead;
 
@@ -521,7 +529,8 @@ namespace TdV2
 			TdProducts::AddRequestingHost();   // once per activation; Release() takes it back
 		mode_ = rs.mode;
 		standIns_.Reset();
-		EnsureDemand(f, demand, faceWanted, static_cast<uint16_t>(rs.lookaheadFrames));
+		const uint16_t requestedAhead = f.backwardOnly ? 0u : static_cast<uint16_t>(rs.lookaheadFrames);
+		EnsureDemand(f, demand, faceWanted, requestedAhead);
 		ReadProducts(f, demand, faceWanted, rs);
 		PublishStatus();
 	}

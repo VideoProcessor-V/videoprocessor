@@ -28,6 +28,7 @@ struct ID3D11Device;
 struct IDXGISwapChain;
 struct SceneDetectorResult;
 struct VideoFrameFormatterOutputContract;
+struct Hdr10PlusMetadata;
 struct pl_d3d11_params;
 struct pl_frame;
 struct pl_hook;
@@ -691,4 +692,12 @@ struct VpvHostAccess
 	static uint64_t LatestSealedHdrVetoSceneSequence(
 		const LibplaceboVideoRenderer& r,
 		uint64_t* storeDepthOut);
+	static void NoteNextFrameHdr10Plus(
+		LibplaceboVideoRenderer& r,
+		const Hdr10PlusMetadata& meta);
+	static bool NoteNextFrameHdr10PlusT35(
+		LibplaceboVideoRenderer& r,
+		const uint8_t* data,
+		size_t size);
+	static void ClearPendingHdr10Plus(LibplaceboVideoRenderer& r);
 };

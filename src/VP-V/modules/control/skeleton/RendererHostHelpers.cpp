@@ -300,5 +300,149 @@ namespace Vpv
 					parameter.data->f = hi;
 			}
 		}
+
+		bool IsNlsHook(const std::string& filename)
+		{
+			const size_t slash = filename.find_last_of("\\/");
+			const std::string name = slash == std::string::npos ? filename : filename.substr(slash + 1);
+			return _stricmp(name.c_str(), "NLS.glsl") == 0 ||
+				_stricmp(name.c_str(), "vp_NLS.glsl") == 0 ||
+				_stricmp(name.c_str(), "NLSPlus.glsl") == 0 ||
+				_stricmp(name.c_str(), "vp_NLSPlus.glsl") == 0;
+		}
+
+		bool IsNlsHook(const ConfiguredShaderRule& rule)
+		{
+			return IsNlsHook(rule.filename);
+		}
+
+		std::string VpNlsSubstituteFilename(const std::string& filename)
+		{
+			const size_t slash = filename.find_last_of("\\/");
+			const std::string prefix = slash == std::string::npos ? std::string() : filename.substr(0, slash + 1);
+			const std::string name = slash == std::string::npos ? filename : filename.substr(slash + 1);
+			if (_stricmp(name.c_str(), "NLS.glsl") == 0)
+				return prefix + "vp_NLS.glsl";
+			if (_stricmp(name.c_str(), "NLSPlus.glsl") == 0)
+				return prefix + "vp_NLSPlus.glsl";
+			return std::string();
+		}
+
+		void CopyNlsDynamicParams(const struct pl_hook* source, const struct pl_hook* dest)
+		{
+			if (!source || !dest || !source->parameters || !dest->parameters || source == dest)
+				return;
+			for (int i = 0; i < source->num_parameters; ++i)
+			{
+				const struct pl_hook_par& sp = source->parameters[i];
+				if (!sp.name || !sp.data || sp.type != PL_VAR_FLOAT)
+					continue;
+				if (std::strcmp(sp.name, "active_lo") == 0 ||
+					std::strcmp(sp.name, "active_hi") == 0 ||
+					std::strcmp(sp.name, "sampling") == 0)
+					continue;
+				for (int j = 0; j < dest->num_parameters; ++j)
+				{
+					const struct pl_hook_par& dp = dest->parameters[j];
+					if (dp.name && dp.data && dp.type == PL_VAR_FLOAT && std::strcmp(sp.name, dp.name) == 0)
+					{
+						dp.data->f = sp.data->f;
+						break;
+					}
+				}
+			}
+		}
+
+		const struct pl_hook* ResolveVpNlsHook(
+			const struct pl_hook* submittedNls,
+			const ConfiguredShaderRule& nlsRule,
+			const std::map<std::string, std::string>& fixedParams,
+			const CustomHookChain::TemplateValues& templates,
+			pl_d3d11 d3d11,
+			bool (*readUserShader)(const std::string&, std::string&, std::string&, std::string&),
+			const struct pl_hook*& cachedHook,
+			std::string& cachedKey,
+			std::string& missingReason)
+		{
+			if (!submittedNls || !d3d11 || !d3d11->gpu || !readUserShader)
+			{
+				missingReason.clear();
+				return submittedNls;
+			}
+			const std::string subFile = VpNlsSubstituteFilename(nlsRule.filename);
+			if (subFile.empty())
+			{
+				missingReason.clear();
+				return submittedNls;
+			}
+			std::string key = subFile;
+			key.push_back('|');
+			for (const auto& kv : fixedParams)
+			{
+				key.append(kv.first);
+				key.push_back('=');
+				key.append(kv.second);
+				key.push_back(';');
+			}
+			if (cachedKey != key)
+			{
+				if (cachedHook)
+					pl_mpv_user_shader_destroy(&cachedHook);
+				cachedKey = key;
+				missingReason.clear();
+				std::string source;
+				std::string resolvedPath;
+				std::string reason;
+				if (!readUserShader(subFile, source, resolvedPath, reason))
+				{
+					missingReason = subFile + " unavailable (" + (reason.empty() ? "not found" : reason) + ")";
+				}
+				else
+				{
+					for (const auto& kv : fixedParams)
+					{
+						const std::string token = "{{" + kv.first + "}}";
+						size_t pos = 0;
+						while ((pos = source.find(token, pos)) != std::string::npos)
+						{
+							source.replace(pos, token.size(), kv.second);
+							pos += kv.second.size();
+						}
+					}
+					CustomHookChain::ApplyTemplates(source, templates);
+					if (source.find("{{") != std::string::npos)
+					{
+						missingReason = subFile + " has unresolved template parameters";
+					}
+					else
+					{
+						const pl_hook* parsed = pl_mpv_user_shader_parse(d3d11->gpu, source.data(), source.size());
+						if (!parsed)
+						{
+							missingReason = subFile + " failed to parse";
+						}
+						else
+						{
+							VpRepeatReuse::TemporalShaderRegistry::Global().Note(parsed, source.data(), source.size());
+							cachedHook = parsed;
+						}
+					}
+				}
+			}
+			if (cachedHook)
+			{
+				CopyNlsDynamicParams(submittedNls, cachedHook);
+				return cachedHook;
+			}
+			return submittedNls;
+		}
+
+		void ReleaseVpNlsHook(const struct pl_hook*& cachedHook, std::string& cachedKey, std::string& missingReason)
+		{
+			if (cachedHook)
+				pl_mpv_user_shader_destroy(&cachedHook);
+			cachedKey.clear();
+			missingReason.clear();
+		}
 	}
 }

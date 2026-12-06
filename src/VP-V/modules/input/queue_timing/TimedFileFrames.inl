@@ -263,6 +263,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			meta.filePaused = timing.paused;
 			meta.fileMotionOff = motionOff;
 			meta.fileDiscontinuity = timing.discontinuity;
+			meta.hasHdr10Plus = ConsumePendingHdr10Plus(meta.hdr10Plus);
 			meta.fileNominalRange = timing.fileNominalRange;
 
 			// Insert metadata before push_back; track `pushed` so any subsequent throw pops the
