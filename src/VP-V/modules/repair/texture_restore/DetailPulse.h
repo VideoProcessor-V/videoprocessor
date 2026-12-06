@@ -109,6 +109,21 @@ namespace DetailPulse
 	}
 	// The fine band's gain cap (fine_cap in the shader): the user cap, bounded by the grain bound. The mid band keeps the user cap.
 	inline double FineBandCap(double cap) { return (std::min)(ClampCap(cap), 1.0 + kGrainGainBound); }
+	// P-TD E4: exact discrete 2D-separable centre impulse weights of D1 = Y - G(fine)Y and
+	// D2 = G(fine)Y - Low2(wide)Y (where Low2 is 2x2 box -> GrainPreserve::LowWeight -> bilinear upsample).
+	// For uncorrelated white grain, E[<Y' - Y, G>/<G, G>] = (g1 - 1)*c1 + (g2 - 1)*c2.
+	inline void GrainImpulseShares(double scale, double& c1, double& c2)
+	{
+		const double h10 = FineWeight(0, scale);
+		const double wideSigma = WideSigma(scale);
+		const double w20 = GrainPreserve::LowWeight(0, wideSigma);
+		const double w21 = GrainPreserve::LowWeight(1, wideSigma);
+		const double h20 = (3.0 * w20 + w21) * 0.125;
+		const double g10 = h10 * h10;
+		const double g20 = h20 * h20;
+		c1 = (std::max)(1e-6, 1.0 - g10);
+		c2 = (std::max)(0.0, g10 - g20);
+	}
 	inline double VetoWeight(double change, double vetoCodes)
 	{
 		return 1.0 - RampMath::Smoothstep<double>(vetoCodes, 2.0 * vetoCodes, change, RampMath::SmoothRule::Unguarded);

@@ -168,15 +168,7 @@ namespace Vpv
 			const VpSkeleton::TierEntry* entry = plan.Find(VpSkeleton::kCodingEvidence);
 			if (entry == nullptr || entry->backend != VpSkeleton::Backend::GpuCompute)
 				return false;
-			for (const Node& n : graph.nodes)
-			{
-				if (n.id == VpSkeleton::kCodingEvidence)
-					continue;
-				for (size_t i = 0; i < size_t(n.inputCount) && i < n.inputs.size(); ++i)
-					if (n.inputs[i].product == VpSkeleton::kCodingEvidence)
-						return true;
-			}
-			return false;
+			return graph.Has(VpSkeleton::kCodingEvidence);
 		}
 
 		bool SkeletonGpuDispatcher::GpuQualityPatternSummaryDemand(const VpSkeleton::Graph& graph, const VpSkeleton::TierPlan& plan)

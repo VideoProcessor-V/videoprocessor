@@ -81,7 +81,8 @@ namespace VpLaneProducts
 		P11BandTextures out;
 		if (!res.Ok() || !res.gpu.Valid())
 			return out;
-		if (res.gpu.textureSet != nullptr && res.gpu.index >= 0)
+		const bool fromLaneSet = (res.gpu.textureSet != nullptr && res.gpu.index >= 0);
+		if (fromLaneSet)
 		{
 			const auto* set11 = static_cast<const GpuProductTextures*>(res.gpu.textureSet);
 			const size_t idx = static_cast<size_t>(res.gpu.index);
@@ -100,7 +101,7 @@ namespace VpLaneProducts
 		if (out.s4 != nullptr && (!out.s4->params.sampleable || out.s4->params.w <= 0 || out.s4->params.h <= 0
 			|| out.s4->params.format == nullptr || out.s4->params.format->num_components < 4))
 			out.s4 = nullptr;
-		out.hasBands = out.s2 != nullptr && LookupSlotHasBands(out.s2);
+		out.hasBands = out.s2 != nullptr && (fromLaneSet ? LookupSlotHasBands(out.s2) : true);
 		return out;
 	}
 

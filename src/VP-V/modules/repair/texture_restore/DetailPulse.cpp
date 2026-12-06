@@ -366,8 +366,16 @@ if (li == 0u) {
         }
     }
     vec2 g = vec2(1.0);
-    if (!restart && measured)
+    if (!restart && measured) {
         g = vec2(gain_law(r.x, e.x, fine_cap), gain_law(r.y, e.y, cap));
+        // P-TD E4: bound combined white-grain impulse gain (g.x - 1)*c1 + (g.y - 1)*c2 <= grain_bound
+        // without ever clamping attenuation (< 1.0) upward.
+        float c1 = max(grain_share.x, 1e-6);
+        float c2 = max(grain_share.y, 1e-6);
+        g.y = min(g.y, 1.0 + grain_bound / c2);
+        float rem = max(0.0, grain_bound - max(g.y - 1.0, 0.0) * grain_share.y);
+        g.x = min(g.x, 1.0 + rem / c1);
+    }
     imageStore(ring, ivec2(cur, 0), vec4(e1, e2, my, restart ? 2.0 : 1.0));
     imageStore(ring, ivec2(cur, 1), vec4(restart ? 1.0 : fade_keep2, 0.0, 0.0, 0.0));   // U7 v3: this frame's keep2 (row 1)
     imageStore(ring, ivec2(RING, 0), vec4(g, restart ? 1.0 : 0.0, 0.0));
@@ -1596,6 +1604,9 @@ for (int q = 0; q < 4; q++) {
 				if (!cp->bands)
 				{
 					why = "active-picture crop: the P11 crop product has no grain-split bands (" + cp->note + "); private path";
+					cropOut.note = "P11 crop rect (" + std::to_string(rect.x0) + "," + std::to_string(rect.y0) + ")-("
+						+ std::to_string(rect.x1) + "," + std::to_string(rect.y1) + ") block " + std::to_string(p11B) + ": " + cp->note;
+					cropOut.bandsMissing = true;
 					pin = VpSkeleton::AcquireResult();
 					return false;
 				}
@@ -1727,12 +1738,16 @@ for (int q = 0; q < 4; q++) {
 				const float deadZone = static_cast<float>(kDeadZone);
 				const float cap = static_cast<float>(ClampCap(params.cap));
 				const float fineCap = static_cast<float>(FineBandCap(params.cap));   // P-TD E4: grain bound on the fine band
+				double c1Share = 1.0, c2Share = 0.0;
+				GrainImpulseShares(c.geometry.scale, c1Share, c2Share);
+				const float grainShare[2] = { static_cast<float>(c1Share), static_cast<float>(c2Share) };
+				const float grainBound = static_cast<float>(kGrainGainBound);
 				const float aheadRatio = static_cast<float>(kAheadMaxRatio);
 				const int aheadOn = aheadValid ? 1 : 0;
 				const pl_shader_desc d[3] = { Sampled("stats_in", statsOut), Sampled("weight_in", weightOut),
 					Storage("ring", ring, PL_DESC_ACCESS_READWRITE) };
 				const float fadeKeep2 = historyKeep2;
-				const pl_shader_var v[14] = {
+				const pl_shader_var v[16] = {
 					{ pl_var_float("floor_energy"), &floorEnergy, true },
 					{ pl_var_float("winsorise"), &winsorise, true },
 					{ pl_var_float("ahead_keep2"), &aheadKeep2, true },
@@ -1740,6 +1755,8 @@ for (int q = 0; q < 4; q++) {
 					{ pl_var_float("dead_zone"), &deadZone, true },
 					{ pl_var_float("cap"), &cap, true },
 					{ pl_var_float("fine_cap"), &fineCap, true },
+					{ pl_var_vec2("grain_share"), grainShare, true },
+					{ pl_var_float("grain_bound"), &grainBound, true },
 					{ pl_var_float("ahead_ratio"), &aheadRatio, true },
 					{ pl_var_int("cur"), &cur, true },
 					{ pl_var_int("n_valid"), &nValid, true },
@@ -1748,7 +1765,7 @@ for (int q = 0; q < 4; q++) {
 					{ pl_var_int("ahead_valid"), &aheadOn, true },
 					{ pl_var_float("fade_keep2"), &fadeKeep2, true } };
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: reduce (look-ahead)" : "VideoProcessor detail pulse: reduce",
-					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 14, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
+					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 16, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
 				{
 					error = "the reduce pass failed";
 					return false;
@@ -2028,8 +2045,8 @@ for (int q = 0; q < 4; q++) {
 				{
 					++p11EnergyFallbacks;
 					lastP11EnergyFallback = p11Why;
-					lastP11CropNote.clear();
-					lastP11CropBandsMissing = false;
+					lastP11CropNote = p11Crop.bandsMissing ? p11Crop.note : std::string();
+					lastP11CropBandsMissing = p11Crop.bandsMissing;
 				}
 			}
 			if (!MeasureAndReduce(dispatch, luma, params, c, m.stats[next], m.weight,
@@ -2174,8 +2191,8 @@ for (int q = 0; q < 4; q++) {
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = p11Why;
-				lastP11CropNote.clear();
-					lastP11CropBandsMissing = false;
+				lastP11CropNote = p11Crop.bandsMissing ? p11Crop.note : std::string();
+				lastP11CropBandsMissing = p11Crop.bandsMissing;
 			}
 		}
 		m.aheadSequence = 0;
@@ -2252,8 +2269,8 @@ for (int q = 0; q < 4; q++) {
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = p11Why;
-				lastP11CropNote.clear();
-					lastP11CropBandsMissing = false;
+				lastP11CropNote = p11Crop.bandsMissing ? p11Crop.note : std::string();
+				lastP11CropBandsMissing = p11Crop.bandsMissing;
 			}
 		}
 		m.aheadSequence = 0;
