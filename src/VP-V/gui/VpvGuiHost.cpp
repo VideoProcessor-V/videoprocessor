@@ -13,8 +13,10 @@
 #include <VP-V/gui/VpvShortcutPolicy.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/lib/SourceRuleVariable.h>
 #include <VP-V/host/CaptureDeliveryHook.h>
 #include <VP-V/host/DialogExtension.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
@@ -28,16 +30,19 @@
 #include <ConfigurationLiveApply.h>
 #include <ConfigurationRpcProtocol.h>
 #include <DebugLog.h>
+#include <StateVariables.h>
 #include <VP-V/gui/VpvRpcSidecarPolicy.h>
 #include <QueueConfiguration.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -333,22 +338,173 @@ struct VpvGuiHost::Detail
 		}
 	}
 
-	static void SyncVpvGlobalShortcuts(CVideoProcessorDlg& dlg, const VpvGuiInternal::DialogState& state)
+	static Vpv::ProfileRules::RuleVariables BuildRuleVariables(const VpvGuiInternal::DialogState& state)
 	{
-		if (!dlg.GetSafeHwnd() || (!state.shortcutsGlobalHotkeys && state.shortcutsGlobalActions.empty()))
+		Vpv::ProfileRules::RuleVariables vars;
+		vars.source = SourceRuleVariable::kCapture;
+		vars.ambient = state.ambientValue;
+		vars.content = state.contentValue;
+		vars.hasHdrInferred = true;
+		vars.hdrInferred = state.hdrInferredApplied;
+		return vars;
+	}
+
+	static bool SyncRuleVariablesToRenderer(VpvGuiInternal::DialogState& state, IVideoRenderer* renderer)
+	{
+		const Vpv::ProfileRules::RuleVariables vars = BuildRuleVariables(state);
+		Vpv::ProfileRules::SetActiveRuleVariables(vars);
+		const std::string serialized = Vpv::ProfileRules::SerializeRuleVariables(vars);
+		if (!renderer)
 		{
-			DialogShortcuts::StopObserverForDialog();
+			state.lastSyncedRuleVarsRenderer = nullptr;
+			state.lastSyncedRuleVarsSerialized.clear();
+			return false;
+		}
+		if (state.lastSyncedRuleVarsRenderer == renderer &&
+			state.lastSyncedRuleVarsSerialized == serialized)
+		{
+			return false;
+		}
+		CString reply;
+		const std::string cmd = "set " + serialized;
+		VpvCalls::InvokeModuleCommand(renderer, "vpv_rule_vars", cmd.c_str(), reply);
+		state.lastSyncedRuleVarsRenderer = renderer;
+		state.lastSyncedRuleVarsSerialized = serialized;
+		return true;
+	}
+
+	static void ApplySnapshotToRenderer(CVideoProcessorDlg& dlg,
+		IVideoRenderer* liveRenderer,
+		const UnifiedProfileRuntime::Snapshot& snapshot,
+		const char* tag,
+		bool restartAlreadyRequested)
+	{
+		if (!liveRenderer || dlg.m_wantToTerminate)
+			return;
+		CString activeState;
+		bool rendererRestartRequired = false;
+		bool liveResetRequired = false;
+		const bool applied = liveRenderer->ApplyApplicationState(
+			snapshot, activeState, rendererRestartRequired, liveResetRequired);
+		const CStringA activeText(activeState);
+		if (!applied)
+		{
+			DebugLog::Log("VP-V live config apply (%s): renderer did not apply update (%s)",
+				tag, activeText.GetString());
 			return;
 		}
+		if (rendererRestartRequired)
+		{
+			DebugLog::Log("VP-V live config apply (%s): renderer restart required (%s)",
+				tag, activeText.GetString());
+			if (!restartAlreadyRequested && !dlg.m_wantToRestartRenderer)
+			{
+				if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
+					dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED &&
+					dlg.m_fullScreenVideoWindow &&
+					::IsWindow(dlg.m_fullScreenVideoWindow->GetHWND()))
+				{
+					dlg.m_preserveFullscreenHostForProfileRestart = true;
+				}
+				dlg.OnCommandRendererRestart();
+			}
+		}
+		else if (liveResetRequired)
+		{
+			DebugLog::Log("VP-V live config apply (%s): live queue reset requested (%s)",
+				tag, activeText.GetString());
+			liveRenderer->ResetLiveQueue();
+		}
+		else
+		{
+			DebugLog::Log("VP-V live config apply (%s): applied live to renderer (%s)",
+				tag, activeText.GetString());
+		}
+	}
+
+	static void SyncVpvGlobalShortcuts(CVideoProcessorDlg& dlg, VpvGuiInternal::DialogState& state)
+	{
+		const HWND hwnd = dlg.GetSafeHwnd();
+		const bool originalPathway = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		if (!hwnd || originalPathway)
+		{
+			DialogShortcuts::StopObserverForDialog();
+			state.lastShortcutObserverSignature.clear();
+			if (originalPathway && state.vpvStoppedBillShortcutObserver && hwnd)
+			{
+				state.vpvStoppedBillShortcutObserver = false;
+				dlg.StartGlobalShortcutObserver();
+			}
+			return;
+		}
+
+		// VP-V pathway: stop Bill's duplicate WH_KEYBOARD_LL observer so global_hotkeys=false
+		// is strictly respected and every host + VP-V action runs through one observer.
+		dlg.StopGlobalShortcutObserver();
+		state.vpvStoppedBillShortcutObserver = true;
+
+		std::vector<ACCEL> merged = dlg.m_configuredAccelerators;
+		std::set<WORD> existingCmds;
+		for (const ACCEL& a : merged)
+			existingCmds.insert(a.cmd);
+		for (const ACCEL& a : state.vpvAccelerators)
+		{
+			if (existingCmds.insert(a.cmd).second)
+				merged.push_back(a);
+		}
+
+		std::ostringstream sig;
+		sig << reinterpret_cast<uintptr_t>(hwnd) << '|'
+			<< (dlg.m_interfaceMode == ApplicationInterface::Mode::Modern ? 1 : 0) << '|'
+			<< (dlg.m_hideUI ? 1 : 0) << '|'
+			<< (dlg.m_shortcutsForegroundOnly ? 1 : 0) << '|'
+			<< (state.shortcutsGlobalHotkeys ? 1 : 0) << '|';
+		for (const std::string& act : state.shortcutsGlobalActions)
+			sig << act << ',';
+		sig << '|';
+		for (const ACCEL& a : merged)
+			sig << static_cast<unsigned>(a.fVirt) << ':' << static_cast<unsigned>(a.key)
+				<< ':' << static_cast<unsigned>(a.cmd) << ';';
+		const std::string signature = sig.str();
+		if (signature == state.lastShortcutObserverSignature)
+			return;
+		state.lastShortcutObserverSignature = signature;
+
 		DialogShortcuts::StartObserverForDialog(
-			dlg.GetSafeHwnd(),
+			hwnd,
 			dlg.m_interfaceMode == ApplicationInterface::Mode::Modern,
 			dlg.m_hideUI,
 			dlg.m_shortcutsForegroundOnly,
 			state.shortcutsGlobalHotkeys,
 			state.shortcutsGlobalActions,
-			state.vpvAccelerators,
+			merged,
 			&Detail::FindVisibleConfigEditorWindow);
+	}
+
+	static double ResolveSourceRateHz(CVideoProcessorDlg& dlg, const UnifiedProfileRuntime::Snapshot* snapshot)
+	{
+		if (snapshot)
+		{
+			std::string text;
+			if (snapshot->LookupVariable("source_rate", text) || snapshot->LookupVariable("cadence", text))
+			{
+				const double hz = std::atof(text.c_str());
+				if (std::isfinite(hz) && hz > 0.0)
+					return hz;
+			}
+		}
+		if (dlg.m_captureDeviceVideoState)
+		{
+			const auto lookup = StateVariables::VideoStateLookup(dlg.m_captureDeviceVideoState);
+			std::string text;
+			if (lookup && (lookup("source_rate", text) || lookup("cadence", text)))
+			{
+				const double hz = std::atof(text.c_str());
+				if (std::isfinite(hz) && hz > 0.0)
+					return hz;
+			}
+		}
+		return 0.0;
 	}
 
 	static void SyncQueueDelayBudget(CVideoProcessorDlg& dlg,
@@ -363,13 +519,15 @@ struct VpvGuiHost::Detail
 			LookaheadSyncStates().erase(&state);
 			return;
 		}
+		const Vpv::ProfileRules::RuleVariables ruleVars = BuildRuleVariables(state);
+		Vpv::ProfileRules::SetActiveRuleVariables(ruleVars);
 		bool originalPathway = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
 		const auto snapshot = dlg.m_profileRuntime.GetSnapshot();
 		Vpv::ProfileQueueAdvice::SnapshotAdvice advice;
 		bool hasAdvice = false;
 		if (snapshot)
 		{
-			advice = Vpv::ProfileQueueAdvice::ForSnapshot(*snapshot);
+			advice = Vpv::ProfileQueueAdvice::ForSnapshot(*snapshot, &ruleVars);
 			hasAdvice = true;
 			if (advice.originalPathway)
 				originalPathway = true;
@@ -380,8 +538,9 @@ struct VpvGuiHost::Detail
 		{
 			desiredBudgetMs = advice.queue.targetLatencyMs;
 		}
-		if (state.lastSyncedQueueDelayRenderer != renderer ||
-			state.lastSyncedQueueDelayBudgetMs != desiredBudgetMs)
+		const bool budgetChanged = state.lastSyncedQueueDelayRenderer != renderer ||
+			state.lastSyncedQueueDelayBudgetMs != desiredBudgetMs;
+		if (budgetChanged)
 		{
 			VpvCalls::SetQueueDelayBudget(renderer, desiredBudgetMs);
 			// CFB-LAT: say where the delay came from (the default standard, or a [queue] section's own value).
@@ -413,7 +572,9 @@ struct VpvGuiHost::Detail
 		// VP-V pathway: enforce strict vpv.cfg single-authority for active_picture_lookahead_frames.
 		bool lookaheadConfigured = false;
 		size_t configuredLookahead = 0;
-		const std::string profileName = snapshot ? snapshot->queue.profile : std::string();
+		const std::string profileName = (hasAdvice && !advice.effectiveQueueProfile.empty())
+			? advice.effectiveQueueProfile
+			: (snapshot ? snapshot->queue.profile : std::string());
 		const std::string hostConfigPath = (snapshot && snapshot->configuration &&
 			!snapshot->configuration->GetLoadedPath().empty())
 			? snapshot->configuration->GetLoadedPath()
@@ -475,9 +636,6 @@ struct VpvGuiHost::Detail
 		}
 
 		const bool lowLatencyPath = hasAdvice ? advice.queue.lowLatencyPath : false;
-		const size_t targetFrames = (snapshot && snapshot->queue.hasTargetFrames)
-			? snapshot->queue.targetFrames
-			: videoProcessorApp.GetQueueSteadyReserveFrames();
 		size_t queueCapacity = dlg.GetSafeHwnd()
 			? dlg.GetRendererVideoFrameQueueSizeMax()
 			: dlg.m_profileBaseQueueCapacity;
@@ -486,6 +644,38 @@ struct VpvGuiHost::Detail
 		if (queueCapacity == 0)
 			queueCapacity = dlg.m_profileBaseQueueCapacity;
 
+		if (snapshot && hasAdvice)
+		{
+			VpvGui::QueuePolicyRequest req;
+			req.hasTargetLatencyMs = advice.queue.hasTargetLatencyMs;
+			req.targetLatencyMs = advice.queue.targetLatencyMs;
+			req.lowLatencyPath = lowLatencyPath;
+			req.generalRateFixes = advice.generalRateFixes;
+			req.lookAheadQueueFrames = advice.lookAheadQueueFrames;
+			req.profileBaseTargetFrames = dlg.m_profileBaseTargetFrames;
+			req.profileBaseStartupPrerollFrames = dlg.m_profileBaseStartupPrerollFrames;
+			req.profileBaseActivePictureLookaheadFrames = dlg.m_profileBaseActivePictureLookaheadFrames;
+			req.queueCapacity = queueCapacity;
+			req.sourceRateHz = ResolveSourceRateHz(dlg, snapshot.get());
+			req.capacityChanged = (lookSync.renderer != renderer || !lookSync.synced);
+			req.hasExplicitLookahead = true;
+			req.explicitLookaheadConfigured = lookaheadConfigured;
+			req.explicitLookaheadFrames = configuredLookahead;
+			state.activePictureLookaheadConfigured = lookaheadConfigured;
+			bool policyChanged = false;
+			VpvGui::ApplyUnifiedQueueTargetAndLookahead(
+				state, videoProcessorApp, renderer, *snapshot, req, policyChanged);
+			VpvGui::LogQueueTargetFromTimeIfNeeded(state, policyChanged);
+			lookSync.renderer = renderer;
+			lookSync.synced = true;
+			lookSync.automatic = state.activePictureLookaheadAutomatic;
+			lookSync.frames = videoProcessorApp.GetActivePictureLookaheadFrames();
+			return;
+		}
+
+		const size_t targetFrames = (snapshot && snapshot->queue.hasTargetFrames)
+			? snapshot->queue.targetFrames
+			: videoProcessorApp.GetQueueSteadyReserveFrames();
 		const size_t desiredLookahead = QueueLookahead::ResolveActivePictureLookahead(
 			lookaheadConfigured, configuredLookahead, lowLatencyPath,
 			targetFrames, queueCapacity);
@@ -522,6 +712,30 @@ struct VpvGuiHost::Detail
 			lookSync.synced = true;
 			lookSync.automatic = automatic;
 			lookSync.frames = desiredLookahead;
+		}
+	}
+
+	static void RefreshProfilesForRuleVariables(CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state,
+		const char* reason)
+	{
+		const auto liveRenderer = LoadLiveRenderer(dlg);
+		if (state.dvTunnelOriginalPathway.load(std::memory_order_acquire))
+		{
+			dlg.RefreshUnifiedProfilesForRuleContext(reason);
+			SyncQueueDelayBudget(dlg, state, liveRenderer.get());
+			return;
+		}
+		SyncRuleVariablesToRenderer(state, liveRenderer.get());
+		dlg.RefreshUnifiedProfilesForRuleContext(reason);
+		SyncQueueDelayBudget(dlg, state, liveRenderer.get());
+		if (liveRenderer && !dlg.m_wantToTerminate)
+		{
+			if (const auto snapshot = dlg.m_profileRuntime.GetSnapshot())
+			{
+				const char* tag = (reason && reason[0]) ? reason : "vpv-rule-context";
+				ApplySnapshotToRenderer(dlg, liveRenderer.get(), *snapshot, tag, false);
+			}
 		}
 	}
 
@@ -665,9 +879,9 @@ struct VpvGuiHost::Detail
 		}
 		const auto reportCtx = BuildStateReportContext(dlg);
 		VpvGui::DispatchVpCommand(*state, commandId, reportCtx,
-			[&dlg](const char* reason)
+			[&dlg, state](const char* reason)
 			{
-				dlg.RefreshUnifiedProfilesForRuleContext(reason);
+				RefreshProfilesForRuleVariables(dlg, *state, reason);
 			});
 		return true;
 	}
@@ -726,6 +940,8 @@ struct VpvGuiHost::Detail
 	{
 		state.lastSyncedQueueDelayRenderer = nullptr;
 		state.lastSyncedQueueDelayBudgetMs = -1;
+		state.lastSyncedRuleVarsRenderer = nullptr;
+		state.lastSyncedRuleVarsSerialized.clear();
 		LookaheadSyncStates().erase(&state);
 		VpvGui::NotifyCalibrationRendererGoing(state);
 		state.activityToast.DetachRenderer();
@@ -766,13 +982,14 @@ struct VpvGuiHost::Detail
 			restartRequested = true;
 			dlg.OnCommandRendererRestart();
 		};
-		host.refreshProfiles = [&dlg](const char* refreshReason)
+		host.refreshProfiles = [&dlg, &state](const char* refreshReason)
 		{
-			dlg.RefreshUnifiedProfilesForRuleContext(refreshReason);
+			RefreshProfilesForRuleVariables(dlg, state, refreshReason);
 		};
 		VpvGui::PublishDelta6RuntimeSettings(state, host);
 		ReloadVpvAccelerators(config, state.vpvAccelerators);
 		SyncVpvGlobalShortcuts(dlg, state);
+		SyncRuleVariablesToRenderer(state, host.liveRenderer.get());
 		SyncQueueDelayBudget(dlg, state, host.liveRenderer.get(), &config);
 		VpvGuiInternal::ClearStagedExtensionSettings(state);
 
@@ -787,45 +1004,7 @@ struct VpvGuiHost::Detail
 				tag);
 			return;
 		}
-		CString activeState;
-		bool rendererRestartRequired = false;
-		bool liveResetRequired = false;
-		const bool applied = liveRenderer->ApplyApplicationState(
-			*snapshot, activeState, rendererRestartRequired, liveResetRequired);
-		const CStringA activeText(activeState);
-		if (!applied)
-		{
-			DebugLog::Log("VP-V live config apply (%s): renderer did not apply update (%s)",
-				tag, activeText.GetString());
-			return;
-		}
-		if (rendererRestartRequired)
-		{
-			DebugLog::Log("VP-V live config apply (%s): renderer restart required (%s)",
-				tag, activeText.GetString());
-			if (!restartRequested && !dlg.m_wantToRestartRenderer)
-			{
-				if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
-					dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED &&
-					dlg.m_fullScreenVideoWindow &&
-					::IsWindow(dlg.m_fullScreenVideoWindow->GetHWND()))
-				{
-					dlg.m_preserveFullscreenHostForProfileRestart = true;
-				}
-				dlg.OnCommandRendererRestart();
-			}
-		}
-		else if (liveResetRequired)
-		{
-			DebugLog::Log("VP-V live config apply (%s): live queue reset requested (%s)",
-				tag, activeText.GetString());
-			liveRenderer->ResetLiveQueue();
-		}
-		else
-		{
-			DebugLog::Log("VP-V live config apply (%s): applied live to renderer (%s)",
-				tag, activeText.GetString());
-		}
+		ApplySnapshotToRenderer(dlg, liveRenderer.get(), *snapshot, tag, restartRequested);
 	}
 
 	// CB-D-3: a rejected live reload keeps the old settings; the status line (Fallbacks line: Config status, Ctrl+I) shows it
@@ -1019,21 +1198,25 @@ struct VpvGuiHost::Detail
 		state->observedRendererGeneration = currentGen;
 
 		PollWatchedVpvConfig(dlg, *state);
+		SyncRuleVariablesToRenderer(*state, liveRenderer.get());
 		SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
 
 		const ULONGLONG now = GetTickCount64();
-		const auto refreshProfiles = [&dlg](const char* reason)
+		const auto refreshProfiles = [&dlg, state](const char* reason)
 		{
-			dlg.RefreshUnifiedProfilesForRuleContext(reason);
+			RefreshProfilesForRuleVariables(dlg, *state, reason);
 		};
 		VpvGui::PollAmbientSensorOnTimer(*state, refreshProfiles);
 		VpvGui::UpdateContentIntent(*state, liveRenderer.get(), dlg.m_rendererState,
 			"timer", refreshProfiles);
 		VpvGui::UpdateIntentInterpreter(*state, liveRenderer.get(), dlg.m_rendererState);
 
+		const bool hdrInferredBefore = state->hdrInferredApplied;
 		const auto hdrCtx = BuildHdrContext(dlg, *state);
 		const auto hdrCb = BuildHdrCallbacks(dlg, liveRenderer);
 		VpvGui::PollHdrInferenceCandidateOnTimer(*state, hdrCtx, hdrCb);
+		if (state->hdrInferredApplied != hdrInferredBefore)
+			RefreshProfilesForRuleVariables(dlg, *state, "hdr-inferred");
 
 		VpvGui::StatusPollContext statusCtx;
 		statusCtx.renderer = liveRenderer.get();
@@ -1141,7 +1324,21 @@ struct VpvGuiHost::Detail
 				DispatchVpCommandOnDialog(*dlg, cmd);
 				return 0;
 			}
+			if (cmd == ID_COMMAND_TOGGLE_NO_UI)
+			{
+				const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
+				if (const auto state = VpvGuiInternal::FindState(dlg))
+					SyncVpvGlobalShortcuts(*dlg, *state);
+				return res;
+			}
 			break;
+		}
+		case WM_MESSAGE_CONFIGURATION_RPC_REQUEST:
+		{
+			const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+				SyncVpvGlobalShortcuts(*dlg, *state);
+			return res;
 		}
 		case VpvGui::kWmSidecarRpcRequest:
 			HandleSidecarRpcRequest(*dlg, static_cast<uint64_t>(wParam));
@@ -1159,6 +1356,8 @@ struct VpvGuiHost::Detail
 				[dlg]() {
 					const bool billApplied = dlg->ApplySavedConfiguration();
 					const bool vpvApplied = Detail::ApplyLiveVpvConfigNow(*dlg, "calibration-applied");
+					if (const auto state = VpvGuiInternal::FindState(dlg))
+						Detail::SyncVpvGlobalShortcuts(*dlg, *state);
 					return billApplied || vpvApplied;
 				});
 		case VpvGui::kWmStateReportDone:
@@ -1171,10 +1370,14 @@ struct VpvGuiHost::Detail
 		case VpvGui::kWmHdrInferencePicture:
 			if (const auto state = VpvGuiInternal::FindState(dlg))
 			{
+				const bool hdrBefore = state->hdrInferredApplied;
 				const auto liveRenderer = LoadLiveRenderer(*dlg);
-				return VpvGui::HandleHdrInferencePictureMessage(*state, wParam,
+				const LRESULT res = VpvGui::HandleHdrInferencePictureMessage(*state, wParam,
 					BuildHdrContext(*dlg, *state),
 					BuildHdrCallbacks(*dlg, liveRenderer));
+				if (state->hdrInferredApplied != hdrBefore)
+					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				return res;
 			}
 			return 0;
 		case VpvGui::kWmDvTunnelHandoff:
@@ -1206,6 +1409,13 @@ struct VpvGuiHost::Detail
 			{
 				OnOneSecondTimer(*dlg);
 				return 0;
+			}
+			if (wParam == CONFIGURATION_LIVE_APPLY_TIMER_ID)
+			{
+				const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
+				if (const auto state = VpvGuiInternal::FindState(dlg))
+					SyncVpvGlobalShortcuts(*dlg, *state);
+				return res;
 			}
 			break;
 		case WM_MESSAGE_CAPTURE_DEVICE_CARD_STATE_CHANGE:
@@ -1284,6 +1494,7 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		HdrInferenceChoice::StartupLine(false, hc), false, liveRenderer);
 	Detail::ReloadVpvAccelerators(startupConfig, state->vpvAccelerators);
 	Detail::SyncVpvGlobalShortcuts(dlg, *state);
+	Detail::SyncRuleVariablesToRenderer(*state, liveRenderer.get());
 	Detail::SyncQueueDelayBudget(dlg, *state, liveRenderer.get(),
 		startupConfigLoaded ? &startupConfig : nullptr);
 

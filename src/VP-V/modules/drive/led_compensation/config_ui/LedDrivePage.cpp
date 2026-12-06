@@ -51,7 +51,8 @@ namespace
 class LedDriveBuilder final : public DriveConfig::DriveConfigBase
 {
 public:
-    explicit LedDriveBuilder(EditorKit& kit) : DriveConfig::DriveConfigBase(kit), projectorCards_(kit) {}
+    explicit LedDriveBuilder(EditorKit& kit, ConfigPageHost::ConfigFormApi* api = nullptr)
+        : DriveConfig::DriveConfigBase(kit, api), projectorCards_(kit) {}
     QWidget* createLedDrivePage();
     ProjectorCards& projectorCards() { return projectorCards_; }
 
@@ -766,8 +767,8 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         auto* layout = new QHBoxLayout(row);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->addWidget(numberControl(led, QStringLiteral("rate_gain_up"), 0.0, 100.0, 2, 0.05, 0.25, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("rate_min_up"), 0.0, 1000.0, 1, 0.5, 2.5, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("rate_max_up"), 1.0, 1000.0, 1, 0.5, 17.5, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("rate_min_up"), 0.0, 10000.0, 1, 0.5, 2.5, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("rate_max_up"), 1.0, 10000.0, 1, 0.5, 17.5, preset));
         return row;
     }());
     speedsForm->addRow(QStringLiteral("Dimming: gain / min / max"), [&]
@@ -776,8 +777,8 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         auto* layout = new QHBoxLayout(row);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->addWidget(numberControl(led, QStringLiteral("rate_gain_down"), 0.0, 100.0, 2, 0.05, 0.15, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("rate_min_down"), 0.0, 1000.0, 1, 0.5, 2.5, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("rate_max_down"), 1.0, 1000.0, 1, 0.5, 12.5, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("rate_min_down"), 0.0, 10000.0, 1, 0.5, 2.5, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("rate_max_down"), 1.0, 10000.0, 1, 0.5, 12.5, preset));
         return row;
     }());
     speedsForm->addRow(QStringLiteral("Fade-up after a cut: gain / min / max"), [&]
@@ -786,8 +787,8 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         auto* layout = new QHBoxLayout(row);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->addWidget(numberControl(led, QStringLiteral("recovery_rate_gain"), 0.0, 100.0, 2, 0.05, 4.0, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("recovery_rate_min"), 0.0, 1000.0, 1, 0.5, 20.0, preset));
-        layout->addWidget(numberControl(led, QStringLiteral("recovery_rate_max"), 1.0, 1000.0, 1, 0.5, 400.0, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("recovery_rate_min"), 0.0, 10000.0, 1, 0.5, 20.0, preset));
+        layout->addWidget(numberControl(led, QStringLiteral("recovery_rate_max"), 1.0, 10000.0, 1, 0.5, 400.0, preset));
         return row;
     }());
     speedsForm->addRow(QString(), helpLabel(QStringLiteral(
@@ -1229,7 +1230,7 @@ void LedDrivePage::AppendPages(ConfigPageHost::ConfigFormApi& api, std::vector<C
     {
         slot = std::make_unique<State>();
         slot->kit = kit;
-        slot->builder = std::make_unique<LedDriveBuilder>(*kit);
+        slot->builder = std::make_unique<LedDriveBuilder>(*kit, &api);
     }
     ConfigPageHost::ConfigPage page;
     page.name = QStringLiteral("Dynamic Drive");

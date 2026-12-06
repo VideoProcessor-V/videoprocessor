@@ -8,6 +8,7 @@
 
 #include <VP-V/core/RunningPathway.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <ConfigFile.h>
 #include <DebugLog.h>
@@ -329,9 +330,12 @@ namespace Vpv
 			QueueTarget(c.host, qc);
 		}
 
-		void IngressPolicy::OnStatus(const RE::Context&, RE::StatusKind kind, std::vector<std::string>& lines, const char*, const char*)
+		void IngressPolicy::OnStatus(const RE::Context& ctx, RE::StatusKind kind, std::vector<std::string>& lines, const char*, const char*)
 		{
 			if (kind != RE::StatusKind::Fallbacks)
+				return;
+			if (ctx.host != nullptr &&
+				(Hub::ExtensionHub::Instance().OriginalPathway(ctx.host) || OriginalPathwayOf(ctx.host)))
 				return;
 			// One id per line (FallbackStatus::Ids splits a heading on top-level "; ").
 			if (UnboundRenderers() > 0)

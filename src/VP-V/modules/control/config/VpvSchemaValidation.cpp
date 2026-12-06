@@ -18,14 +18,20 @@
 #include <VP-V/gui/VpExtendedShortcuts.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <locale>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -482,6 +488,106 @@ namespace Vpv
 				return false;
 			}
 
+			bool IsShaderParamIdentValid(const std::string& name)
+			{
+				if (name.empty())
+					return false;
+				const unsigned char first = static_cast<unsigned char>(name[0]);
+				if (!std::isalpha(first) && name[0] != '_')
+					return false;
+				for (size_t i = 1; i < name.size(); ++i)
+				{
+					const unsigned char ch = static_cast<unsigned char>(name[i]);
+					if (!std::isalnum(ch) && name[i] != '_')
+						return false;
+				}
+				return true;
+			}
+
+			bool IsShaderParamValueValid(const std::string& name, const std::string& rawValue)
+			{
+				const std::string trimmed = ConfigFile::Trim(rawValue);
+				if (trimmed.empty())
+					return false;
+				if (name == "quality")
+				{
+					const std::string q = ConfigFile::NormalizeName(trimmed);
+					if (q == "low" || q == "medium" || q == "high" ||
+						q == "very high" || q == "very_high" || q == "veryhigh")
+						return true;
+				}
+				else if (name == "geometry")
+				{
+					const std::string g = ConfigFile::NormalizeName(trimmed);
+					if (g == "classic" || g == "protected" || g == "center protected" ||
+						g == "center_protected" || g == "centerprotected")
+						return true;
+				}
+				try
+				{
+					size_t consumed = 0;
+					const double numeric = std::stod(trimmed, &consumed);
+					return consumed == trimmed.size() && std::isfinite(numeric);
+				}
+				catch (const std::exception&)
+				{
+					return false;
+				}
+			}
+
+			bool LoadSiblingBillConfig(const ConfigFile& vpvConfig, ConfigFile& billOut)
+			{
+				const std::string& loadedPath = vpvConfig.GetLoadedPath();
+				if (loadedPath.empty())
+					return false;
+				const size_t slash = loadedPath.find_last_of("\\/");
+				const std::string siblingPath = (slash == std::string::npos)
+					? std::string(ConfigFile::DEFAULT_FILENAME)
+					: (loadedPath.substr(0, slash + 1) + ConfigFile::DEFAULT_FILENAME);
+				return billOut.Load(siblingPath, ConfigFile::ReadPolicy::Fresh);
+			}
+
+			bool ValidateSidecarShaderOverrideSection(
+				const ConfigFile& vpvConfig,
+				const ConfigFile* siblingBillConfig,
+				const std::string& sec,
+				std::string& error)
+			{
+				const auto* values = vpvConfig.GetSectionValues(sec);
+				if (!values)
+					return true;
+				if (siblingBillConfig && siblingBillConfig->HasSection(sec))
+				{
+					std::string billType;
+					if (siblingBillConfig->TryGetString(sec, "shader_type", billType) &&
+						ConfigFile::NormalizeName(billType) != "custom")
+					{
+						error = "[" + sec + "] sidecar param_* overrides require shader_type=custom in VideoProcessor.cfg";
+						return false;
+					}
+				}
+				for (const auto& kv : *values)
+				{
+					if (kv.first.compare(0, 6, "param_") != 0)
+					{
+						error = "[" + sec + "] sidecar shader override allows only param_* keys (got '" + kv.first + "')";
+						return false;
+					}
+					const std::string paramName = kv.first.substr(6);
+					if (!IsShaderParamIdentValid(paramName))
+					{
+						error = "[" + sec + "] invalid shader parameter name '" + paramName + "'";
+						return false;
+					}
+					if (!IsShaderParamValueValid(paramName, kv.second))
+					{
+						error = "[" + sec + "] parameter '" + paramName + "' must be a finite number, got '" + kv.second + "'";
+						return false;
+					}
+				}
+				return true;
+			}
+
 			bool ValidateVpvRendererSection(const ConfigFile& config, const std::string& sec,
 				const std::string& specificGroup, const RawDiskInventory* rawDisk, std::string& error)
 			{
@@ -525,6 +631,11 @@ namespace Vpv
 				return false;
 			}
 			const RawDiskInventory rawDisk = ParseRawDiskInventory(config);
+			ConfigFile siblingBillConfig;
+			bool siblingBillLoaded = false;
+			bool siblingBillChecked = false;
+			bool hasSidecarShaderOverride = false;
+			std::vector<std::string> fullShaderSections;
 			const std::vector<std::string> sections = config.GetSectionNames();
 			for (const std::string& rawSection : sections)
 			{
@@ -646,7 +757,33 @@ namespace Vpv
 					continue;
 				}
 				if (sec == "shader.standard" || sec.rfind("shader.standard.", 0) == 0)
+				{
+					const auto* values = config.GetSectionValues(sec);
+					const bool hasBillShaderKeys = values &&
+						(values->find("shader_type") != values->end() ||
+						 values->find("glsl_file") != values->end() ||
+						 values->find("hlsl_file") != values->end() ||
+						 values->find("type") != values->end());
+					if (hasBillShaderKeys)
+					{
+						fullShaderSections.push_back(sec);
+					}
+					else
+					{
+						hasSidecarShaderOverride = true;
+						if (!siblingBillChecked)
+						{
+							siblingBillChecked = true;
+							siblingBillLoaded = LoadSiblingBillConfig(config, siblingBillConfig);
+						}
+						if (!ValidateSidecarShaderOverrideSection(
+							config, siblingBillLoaded ? &siblingBillConfig : nullptr, sec, error))
+						{
+							return false;
+						}
+					}
 					continue;
+				}
 				if (sec == "logging")
 				{
 					if (!ConfigSchema::ValidateSection(config, sec, MainConfigSchema::SchemaHooks::VpRules("logging"), error))
@@ -721,8 +858,77 @@ namespace Vpv
 				return false;
 			if (!Calibration::ValidateConfig(config, error))
 				return false;
-			if (!ShaderConfigValidation::Validate(config, error))
-				return false;
+			if (!hasSidecarShaderOverride)
+			{
+				if (!ShaderConfigValidation::Validate(config, error))
+					return false;
+			}
+			else if (!fullShaderSections.empty())
+			{
+				// Validate full shader sections through ShaderConfigValidation::Validate (never skip full
+				// schema rules just because sibling param_*-only override sections also exist in vpv.cfg).
+				std::string tempDir;
+#ifdef _WIN32
+				char* envBuf = nullptr;
+				size_t envLen = 0;
+				if (_dupenv_s(&envBuf, &envLen, "TEMP") == 0 && envBuf)
+				{
+					tempDir.assign(envBuf);
+					std::free(envBuf);
+				}
+				else if (_dupenv_s(&envBuf, &envLen, "TMP") == 0 && envBuf)
+				{
+					tempDir.assign(envBuf);
+					std::free(envBuf);
+				}
+#else
+				if (const char* t = std::getenv("TMPDIR"))
+					tempDir.assign(t);
+#endif
+				if (!tempDir.empty() && tempDir.back() != '\\' && tempDir.back() != '/')
+					tempDir.push_back('\\');
+				static std::atomic<uint64_t> sShaderValTempSeq{ 0 };
+				const uint64_t seq = sShaderValTempSeq.fetch_add(1, std::memory_order_relaxed);
+				const std::string tempPath = tempDir + "vpv_shader_val_" +
+					std::to_string(static_cast<unsigned long long>(seq)) + "_" +
+					std::to_string(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&config))) + ".cfg";
+				struct TempFileCleanup
+				{
+					std::string path;
+					~TempFileCleanup() noexcept
+					{
+						if (!path.empty())
+							std::remove(path.c_str());
+					}
+				} cleanup{ tempPath };
+				{
+					std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+					if (!out.is_open())
+					{
+						error = "vpv.cfg: unable to stage shader sections for validation";
+						return false;
+					}
+					for (const std::string& sec : fullShaderSections)
+					{
+						out << "[" << sec << "]\n";
+						if (const auto* values = config.GetSectionValues(sec))
+						{
+							for (const auto& kv : *values)
+								out << kv.first << ": " << kv.second << "\n";
+						}
+						out << "\n";
+					}
+				}
+				ConfigFile fullOnlyConfig;
+				const std::string logicalPath = config.GetLoadedPath().empty() ? tempPath : config.GetLoadedPath();
+				if (!fullOnlyConfig.LoadStagedCandidate(tempPath, logicalPath, ConfigFile::ReadPolicy::Fresh))
+				{
+					error = "vpv.cfg: failed to parse staged shader sections for validation";
+					return false;
+				}
+				if (!ShaderConfigValidation::Validate(fullOnlyConfig, error))
+					return false;
+			}
 			if (!RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
 				return false;
 			return true;
@@ -1424,6 +1630,366 @@ namespace Vpv
 					name == "viewport" || name == "zoom" || name == "color" ||
 					name == "output" || name == "subtitles" || name == "input_processing";
 			}
+
+			std::mutex& ActiveRuleVariablesMutex()
+			{
+				static std::mutex m;
+				return m;
+			}
+
+			RuleVariables& ActiveRuleVariablesStorage()
+			{
+				static RuleVariables vars;
+				return vars;
+			}
+
+			bool ClassifySidecarRendererSection(
+				const std::string& rawSection,
+				std::string& groupOut,
+				std::string& nameOut)
+			{
+				const std::string sec = ConfigFile::NormalizeName(rawSection);
+				groupOut.clear();
+				nameOut.clear();
+				static const char* const kChildGroups[] = { "input", "scaling", "motion", "viewport" };
+				for (size_t i = 0; i < 4; ++i)
+				{
+					const std::string group(kChildGroups[i]);
+					const std::string vpPrefix = "vprenderer." + group + ".";
+					if (sec.rfind(vpPrefix, 0) == 0 && sec.size() > vpPrefix.size())
+					{
+						groupOut = group;
+						nameOut = sec.substr(vpPrefix.size());
+						return true;
+					}
+					const std::string legacyPrefix = "profiles." + group + ".";
+					if (sec.rfind(legacyPrefix, 0) == 0 && sec.size() > legacyPrefix.size())
+					{
+						groupOut = group;
+						nameOut = sec.substr(legacyPrefix.size());
+						return true;
+					}
+				}
+				if (sec.rfind("profiles.display.", 0) == 0 && sec.size() > 17)
+				{
+					groupOut = "display";
+					nameOut = sec.substr(17);
+					return true;
+				}
+				if (sec.rfind("vprenderer.", 0) == 0 && sec.size() > 11)
+				{
+					const std::string rest = sec.substr(11);
+					if (rest.find('.') == std::string::npos && !IsChildRendererGroupName(rest))
+					{
+						groupOut = "display";
+						nameOut = rest;
+						return true;
+					}
+				}
+				return false;
+			}
+
+			bool ClassifySidecarQueueSection(
+				const std::string& rawSection,
+				std::string& nameOut)
+			{
+				const std::string sec = ConfigFile::NormalizeName(rawSection);
+				nameOut.clear();
+				if (sec.rfind("queue.", 0) == 0 && sec.size() > 6 && sec.find('.', 6) == std::string::npos)
+				{
+					nameOut = sec.substr(6);
+					return true;
+				}
+				if (sec.rfind("profiles.queue.", 0) == 0 && sec.size() > 15 && sec.find('.', 15) == std::string::npos)
+				{
+					nameOut = sec.substr(15);
+					return true;
+				}
+				return false;
+			}
+		}
+
+		DisplayRuleExpression::ValueLookup WrapLookup(
+			const DisplayRuleExpression::ValueLookup& base,
+			const RuleVariables& vars)
+		{
+			return [base, vars](const std::string& rawName, std::string& result) -> bool
+			{
+				const std::string name = ConfigFile::NormalizeName(rawName);
+				if (name == "source")
+				{
+					if (vars.source.empty())
+						return base ? base(rawName, result) : false;
+					result = vars.source;
+					return true;
+				}
+				if (name == "ambient")
+				{
+					if (vars.ambient.empty())
+						return base ? base(rawName, result) : false;
+					result = vars.ambient;
+					return true;
+				}
+				if (name == "content")
+				{
+					if (vars.content.empty())
+						return base ? base(rawName, result) : false;
+					result = vars.content;
+					return true;
+				}
+				if (name == "hdr_inferred")
+				{
+					if (!vars.hasHdrInferred)
+						return base ? base(rawName, result) : false;
+					result = vars.hdrInferred ? "true" : "false";
+					return true;
+				}
+				if (base && base(rawName, result))
+					return true;
+				if (name == "renderer" && !vars.renderer.empty())
+				{
+					result = vars.renderer;
+					return true;
+				}
+				if (name == "actual_refresh" && std::isfinite(vars.actualRefreshHz) && vars.actualRefreshHz > 0.0)
+				{
+					std::ostringstream text;
+					text.imbue(std::locale::classic());
+					text.precision(17);
+					text << vars.actualRefreshHz;
+					result = text.str();
+					return true;
+				}
+				return false;
+			};
+		}
+
+		std::string SerializeRuleVariables(const RuleVariables& vars)
+		{
+			auto sanitize = [](std::string s) {
+				for (size_t i = 0; i < s.size(); ++i)
+				{
+					if (s[i] == '\n' || s[i] == '\r' || s[i] == ';')
+						s[i] = ' ';
+				}
+				return s;
+			};
+			std::ostringstream out;
+			out.imbue(std::locale::classic());
+			out << "source=" << sanitize(vars.source)
+				<< ";ambient=" << sanitize(vars.ambient)
+				<< ";content=" << sanitize(vars.content)
+				<< ";hdr_inferred=" << (vars.hasHdrInferred ? (vars.hdrInferred ? "true" : "false") : "");
+			if (!vars.renderer.empty())
+				out << ";renderer=" << sanitize(vars.renderer);
+			if (std::isfinite(vars.actualRefreshHz) && vars.actualRefreshHz > 0.0)
+			{
+				out.precision(17);
+				out << ";actual_refresh=" << vars.actualRefreshHz;
+			}
+			return out.str();
+		}
+
+		bool ParseRuleVariables(const std::string& text, RuleVariables& out)
+		{
+			out = RuleVariables{};
+			bool sawKnownKey = false;
+			size_t start = 0;
+			while (start <= text.size())
+			{
+				const size_t sep = text.find(';', start);
+				const std::string token = text.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+				const size_t eq = token.find('=');
+				if (eq != std::string::npos)
+				{
+					const std::string key = ConfigFile::NormalizeName(token.substr(0, eq));
+					const std::string val = ConfigFile::Trim(token.substr(eq + 1));
+					if (key == "source")
+					{
+						out.source = ConfigFile::NormalizeName(val);
+						sawKnownKey = true;
+					}
+					else if (key == "ambient")
+					{
+						out.ambient = ConfigFile::NormalizeName(val);
+						sawKnownKey = true;
+					}
+					else if (key == "content")
+					{
+						out.content = ConfigFile::NormalizeName(val);
+						sawKnownKey = true;
+					}
+					else if (key == "hdr_inferred")
+					{
+						const std::string norm = ConfigFile::NormalizeName(val);
+						if (norm == "true" || norm == "1" || norm == "on")
+						{
+							out.hasHdrInferred = true;
+							out.hdrInferred = true;
+						}
+						else if (norm == "false" || norm == "0" || norm == "off")
+						{
+							out.hasHdrInferred = true;
+							out.hdrInferred = false;
+						}
+						else
+						{
+							out.hasHdrInferred = false;
+							out.hdrInferred = false;
+						}
+						sawKnownKey = true;
+					}
+					else if (key == "renderer")
+					{
+						out.renderer = val;
+						sawKnownKey = true;
+					}
+					else if (key == "actual_refresh")
+					{
+						char* end = nullptr;
+						const double hz = std::strtod(val.c_str(), &end);
+						if (end != val.c_str() && *end == '\0' && std::isfinite(hz) && hz > 0.0)
+							out.actualRefreshHz = hz;
+						sawKnownKey = true;
+					}
+				}
+				if (sep == std::string::npos)
+					break;
+				start = sep + 1;
+			}
+			return sawKnownKey;
+		}
+
+		void SetActiveRuleVariables(const RuleVariables& vars)
+		{
+			std::lock_guard<std::mutex> guard(ActiveRuleVariablesMutex());
+			ActiveRuleVariablesStorage() = vars;
+		}
+
+		RuleVariables ActiveRuleVariables()
+		{
+			std::lock_guard<std::mutex> guard(ActiveRuleVariablesMutex());
+			return ActiveRuleVariablesStorage();
+		}
+
+		bool SelectSidecarRendererSections(
+			const ConfigFile& vpvConfig,
+			const DisplayRuleExpression::ValueLookup& lookup,
+			std::vector<MatchedSection>& outMatched,
+			std::string* errorOut)
+		{
+			outMatched.clear();
+			if (errorOut)
+				errorOut->clear();
+
+			struct BestMatch
+			{
+				bool matched = false;
+				int specificity = -1;
+				MatchedSection section;
+			};
+			std::map<std::string, BestMatch> bestByGroup;
+
+			const std::vector<std::string> sections = vpvConfig.GetSectionNames();
+			for (size_t i = 0; i < sections.size(); ++i)
+			{
+				std::string group;
+				std::string name;
+				if (!ClassifySidecarRendererSection(sections[i], group, name))
+					continue;
+				std::string whenRaw;
+				if (!vpvConfig.TryGetString(sections[i], "when", whenRaw))
+					continue;
+				const std::string whenTrimmed = ConfigFile::Trim(whenRaw);
+				if (whenTrimmed.empty())
+					continue;
+				RuleExpression::Expression expr;
+				std::string exprErr;
+				if (!expr.Compile(whenTrimmed, exprErr, false))
+				{
+					if (errorOut && errorOut->empty())
+						*errorOut = "[" + sections[i] + "] invalid when: " + exprErr;
+					continue;
+				}
+				int specificity = 0;
+				if (!expr.Matches(lookup, specificity, exprErr))
+				{
+					if (!exprErr.empty() && errorOut && errorOut->empty())
+						*errorOut = exprErr;
+					continue;
+				}
+				BestMatch& best = bestByGroup[group];
+				if (!best.matched || specificity > best.specificity)
+				{
+					best.matched = true;
+					best.specificity = specificity;
+					best.section.group = group;
+					best.section.name = name;
+					best.section.section = ConfigFile::NormalizeName(sections[i]);
+					best.section.contentGated = expr.Variables().count("content") != 0;
+				}
+			}
+
+			static const char* const kGroupOrder[] = { "display", "input", "scaling", "motion", "viewport" };
+			for (size_t i = 0; i < 5; ++i)
+			{
+				const auto it = bestByGroup.find(kGroupOrder[i]);
+				if (it != bestByGroup.end() && it->second.matched)
+					outMatched.push_back(it->second.section);
+			}
+			return !outMatched.empty();
+		}
+
+		bool SelectSidecarQueueProfile(
+			const ConfigFile& vpvConfig,
+			const DisplayRuleExpression::ValueLookup& lookup,
+			std::string& outProfileName,
+			std::string& outSection,
+			std::string* errorOut)
+		{
+			outProfileName.clear();
+			outSection.clear();
+			if (errorOut)
+				errorOut->clear();
+
+			bool matchedAny = false;
+			int bestSpecificity = -1;
+			const std::vector<std::string> sections = vpvConfig.GetSectionNames();
+			for (size_t i = 0; i < sections.size(); ++i)
+			{
+				std::string name;
+				if (!ClassifySidecarQueueSection(sections[i], name))
+					continue;
+				std::string whenRaw;
+				if (!vpvConfig.TryGetString(sections[i], "when", whenRaw))
+					continue;
+				const std::string whenTrimmed = ConfigFile::Trim(whenRaw);
+				if (whenTrimmed.empty())
+					continue;
+				RuleExpression::Expression expr;
+				std::string exprErr;
+				if (!expr.Compile(whenTrimmed, exprErr, false))
+				{
+					if (errorOut && errorOut->empty())
+						*errorOut = "[" + sections[i] + "] invalid when: " + exprErr;
+					continue;
+				}
+				int specificity = 0;
+				if (!expr.Matches(lookup, specificity, exprErr))
+				{
+					if (!exprErr.empty() && errorOut && errorOut->empty())
+						*errorOut = exprErr;
+					continue;
+				}
+				if (!matchedAny || specificity > bestSpecificity)
+				{
+					matchedAny = true;
+					bestSpecificity = specificity;
+					outProfileName = name;
+					outSection = ConfigFile::NormalizeName(sections[i]);
+				}
+			}
+			return matchedAny;
 		}
 
 		bool ReadDisplayProfiles(const ConfigFile& config, Model& model, std::string& error)

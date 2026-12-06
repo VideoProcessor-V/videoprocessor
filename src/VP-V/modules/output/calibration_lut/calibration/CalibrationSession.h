@@ -117,6 +117,7 @@ namespace Calibration
 		std::string vpRoot;               // the folder of VideoProcessor.cfg
 		std::string configPath;
 		std::string activeColorSection;   // the live Color / Output profile ([vprenderer.color.<name>])
+		std::string activeDisplaySection; // the live Display / Renderer profile ([vprenderer.<name>])
 		std::string displayName;          // settings display_name, else the monitor's name
 		double displayLatencySeconds = 0.0;
 	};

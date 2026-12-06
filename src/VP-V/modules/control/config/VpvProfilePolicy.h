@@ -88,8 +88,74 @@ namespace Vpv
 			std::vector<std::string> warnings;
 		};
 
+		// Runtime VP-V rule-variable snapshot shared across GUI/FileHost -> renderer seams
+		// (supports $source, $ambient, $content, $hdr_inferred without modifying Bill's files).
+		struct RuleVariables
+		{
+			std::string source;        // "capture", "file", or ""
+			std::string ambient;       // "dark", "lit", or ""
+			std::string content;       // "film", "sports", "animation", "video", etc., or ""
+			bool hasHdrInferred = false;
+			bool hdrInferred = false;
+			std::string renderer;      // optional fallback when base lookup omits renderer
+			double actualRefreshHz = 0.0;
+
+			bool operator==(const RuleVariables& other) const
+			{
+				return source == other.source &&
+					ambient == other.ambient &&
+					content == other.content &&
+					hasHdrInferred == other.hasHdrInferred &&
+					hdrInferred == other.hdrInferred &&
+					renderer == other.renderer &&
+					actualRefreshHz == other.actualRefreshHz;
+			}
+			bool operator!=(const RuleVariables& other) const { return !(*this == other); }
+		};
+
+		struct MatchedSection
+		{
+			std::string group;         // "display", "input", "scaling", "motion", "viewport"
+			std::string name;          // profile name within group
+			std::string section;       // normalized ConfigFile section name
+			bool contentGated = false; // true if when: references content
+		};
+
+		// Wraps a base ValueLookup so VP-V variables (source, ambient, content, hdr_inferred,
+		// and fallback renderer/actual_refresh) are visible to Vpv::RuleExpression evaluation.
+		DisplayRuleExpression::ValueLookup WrapLookup(
+			const DisplayRuleExpression::ValueLookup& base,
+			const RuleVariables& vars);
+
+		// Compact key=value wire format for cross-DLL vpv.modules.v1 ("vpv_rule_vars") updates.
+		std::string SerializeRuleVariables(const RuleVariables& vars);
+		bool ParseRuleVariables(const std::string& text, RuleVariables& out);
+
+		// Process-local active VP-V rule variables (updated by GUI/FileHost and renderer DLL
+		// "vpv_rule_vars" command handler).
+		void SetActiveRuleVariables(const RuleVariables& vars);
+		RuleVariables ActiveRuleVariables();
+
 		bool ReadDisplayProfiles(const ConfigFile& config, Model& model, std::string& error);
 		bool SelectDisplayProfile(const Model& model, const DisplayRuleExpression::ValueLookup& lookup,
 			std::string& selectedProfile, std::string& error);
+
+		// Evaluates when:-gated renderer profile sections in vpv.cfg across all VP-V groups
+		// (display, input, scaling, motion, viewport), picking the highest-specificity match
+		// per group in deterministic group order.
+		bool SelectSidecarRendererSections(
+			const ConfigFile& vpvConfig,
+			const DisplayRuleExpression::ValueLookup& lookup,
+			std::vector<MatchedSection>& outMatched,
+			std::string* errorOut = nullptr);
+
+		// Evaluates when:-gated [queue.<name>] / [profiles.queue.<name>] sections in vpv.cfg.
+		// Returns true and populates outProfileName + outSection if a when:-gated variant matched.
+		bool SelectSidecarQueueProfile(
+			const ConfigFile& vpvConfig,
+			const DisplayRuleExpression::ValueLookup& lookup,
+			std::string& outProfileName,
+			std::string& outSection,
+			std::string* errorOut = nullptr);
 	}
 }

@@ -113,13 +113,46 @@ def catalog_ids(root):
     return sorted(set(re.findall(r"\bEngaged\s*\(\s*\"([^\"]+)\"", L.strip_comments("\n".join(texts)))))
 
 
+def extension_fallback_ids(root):
+    """Collect fallback IDs emitted directly in production code under src/VP-V (outside FallbackCatalog):
+    Engage/EngageFallback/Engaged("..."), k*Fallback*Id = "...", and StatusKind::Fallbacks push_back lines."""
+    pat_engage = re.compile(r"\b(?:Engage|EngageFallback|Engaged)\s*\(\s*\"([^\"]+)\"")
+    pat_kfb = re.compile(r"\bk\w*Fallback\w*Id\s*=\s*\"([^\"]+)\"")
+    pat_line = re.compile(
+        r"\blines\.(?:push_back|emplace_back)\s*\(\s*(?:std::string\s*\()?\s*\"([a-zA-Z0-9_.\- ]+?)(?::|\s*\()")
+    ids = set()
+    for rel, full in L.iter_files(root, ["src/VP-V"], exempt_prefixes=("src/VP-V/tests/",)):
+        if rel in (CATALOG, CATALOG_CPP, PLAIN):
+            continue
+        stripped = L.strip_comments(L.read(full))
+        for m in pat_engage.finditer(stripped):
+            ids.add(m.group(1).strip())
+        for m in pat_kfb.finditer(stripped):
+            ids.add(m.group(1).strip())
+        if "StatusKind::Fallbacks" in stripped:
+            for m in pat_line.finditer(stripped):
+                fid = m.group(1).strip()
+                if fid:
+                    ids.add(fid)
+    return sorted(i for i in ids if i)
+
+
 def catalog_hits(root):
     ids = catalog_ids(root)
+    cat_set = set(ids)
     try:
         plain = L.read(os.path.join(root, PLAIN))
     except OSError:
         raise RuntimeError("cannot read " + PLAIN)
     plain_ids = set(re.findall(r"\{\s*\"([^\"]+)\"\s*,\s*\"", plain))
+    product_ids = set()
+    cat_cpp_path = os.path.join(root, CATALOG_CPP)
+    if os.path.isfile(cat_cpp_path):
+        try:
+            product_ids = set(re.findall(r"\{\s*\"(product\.[^\"]+)\"", L.strip_comments(L.read(cat_cpp_path))))
+        except OSError:
+            pass
+    covered_plain_ids = plain_ids | product_ids
     tests = []
     for dp, dn, fn in os.walk(os.path.join(root, "src")):
         if any(x in dp for x in ("3rdparty", "x64")):
@@ -134,10 +167,16 @@ def catalog_hits(root):
     blob = "\n".join(tests)
     out = []
     for i in ids:
-        if i not in plain_ids:
+        if i not in covered_plain_ids:
             out.append({"file": "catalog:%s:formatter" % i, "line": 0, "pattern": "catalog", "text": "no plain-text/Ctrl+I formatter row"})
         if ('"%s"' % i) not in blob:
             out.append({"file": "catalog:%s:test" % i, "line": 0, "pattern": "catalog", "text": "no test references the id"})
+    for i in extension_fallback_ids(root):
+        if i in cat_set:
+            continue
+        if i not in covered_plain_ids:
+            out.append({"file": "extension:%s:formatter" % i, "line": 0, "pattern": "catalog",
+                        "text": "extension fallback id has no plain-text/Ctrl+I formatter row in FallbackPlainText.h"})
     return out
 
 
@@ -200,6 +239,11 @@ def selftest_failures():
         put(CATALOG, 'static const Entry a = Engaged("alpha");\nstatic const Entry b = Engaged("beta");\n')
         put("src/VP-V/tests/FallbackTests.cpp", 'Has("alpha"); Has("beta");\n')
         check("a second id needs its own formatter row", [h["file"] for h in catalog_hits(root)] == ["catalog:beta:formatter"])
+        put(PLAIN, '{ "alpha", "Alpha" },\n{ "beta", "Beta" },\n')
+        put("src/VP-V/modules/demo/DemoExt.cpp", 'void OnStatus(StatusKind k, std::vector<std::string>& lines) {\n  if (k == StatusKind::Fallbacks) lines.push_back("demo_ext_fb: reason");\n}\n')
+        check("extension fallback id needs formatter row", [h["file"] for h in catalog_hits(root)] == ["extension:demo_ext_fb:formatter"])
+        put(PLAIN, '{ "alpha", "Alpha" },\n{ "beta", "Beta" },\n{ "demo_ext_fb", "Demo ext fell back" },\n')
+        check("extension fallback id covered once in FallbackPlainText.h", catalog_hits(root) == [])
     finally:
         shutil.rmtree(root, True)
     return failed

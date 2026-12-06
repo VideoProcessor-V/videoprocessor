@@ -2682,8 +2682,8 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
     return true;
 }
 
-// #53/#54: the settings of a shader profile of vpv.cfg ([shader.standard.*]), read from its shader file, and the list of
-// VP's add-ons for it. Everything is read from and written to vpv.cfg; Bill's shader page is not involved.
+// #53/#54: the settings of a shader profile ([shader.standard.*]) across VideoProcessor.cfg and vpv.cfg,
+// read from its shader file, and the list of VP's add-ons for it. Parameter overrides are written strictly to vpv.cfg.
 Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
 {
     auto* body = new QWidget;
@@ -2692,21 +2692,32 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     layout->setSpacing(8);
     auto* profile = new QListWidget;
     profile->setObjectName(QStringLiteral("vpv.shader.items"));
-    profile->setAccessibleName(QStringLiteral("Shader profiles (vpv.cfg)"));
+    profile->setAccessibleName(QStringLiteral("Shader profiles"));
     profile->setMaximumHeight(120);
     auto* glsl = new QLineEdit;
     glsl->setObjectName(QStringLiteral("vpv.shader.glsl_file"));
     glsl->setAccessibleName(QStringLiteral("VP Renderer shader file"));
     glsl->setReadOnly(true);
-    auto* none = vpvHelpLabel(QStringLiteral("No shader profile ([shader.standard.*]) is set in vpv.cfg."));
+    auto* none = vpvHelpLabel(QStringLiteral("No shader profile ([shader.standard.*]) is configured."));
     none->setObjectName(QStringLiteral("vpv.shader.none"));
-    if (vpvDoc_)
-        for (const std::string& name : vpvDoc_->SectionNamesWithPrefix("shader.standard"))
+    {
+        std::set<std::string> seen;
+        auto addFromDoc = [&](const ConfigEditorCore::ConfigDocument* doc)
         {
-            auto* item = new QListWidgetItem(QString::fromStdString(name));
-            item->setData(Qt::UserRole, QString::fromStdString(name));
-            profile->addItem(item);
-        }
+            if (!doc) return;
+            for (const std::string& name : doc->SectionNamesWithPrefix("shader.standard"))
+            {
+                const std::string norm = ConfigFile::NormalizeName(name);
+                if (!seen.insert(norm).second)
+                    continue;
+                auto* item = new QListWidgetItem(QString::fromStdString(name));
+                item->setData(Qt::UserRole, QString::fromStdString(name));
+                profile->addItem(item);
+            }
+        };
+        addFromDoc(hostBridge_.document ? hostBridge_.document() : nullptr);
+        addFromDoc(vpvDoc_.get());
+    }
     if (profile->count() > 0)
         profile->setCurrentRow(0);
     none->setVisible(profile->count() == 0);
@@ -2715,6 +2726,15 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     layout->addWidget(glsl);
 
     QPointer<VpvConfigDialog> self(this);
+    auto readMergedShaderValue = [self](const QString& section, const QString& key) -> QString
+    {
+        if (!self || section.isEmpty())
+            return QString();
+        const QString sidecarVal = self->readSidecarValue(section, key);
+        if (!sidecarVal.isEmpty())
+            return sidecarVal;
+        return self->hostBridge_.value ? self->hostBridge_.value(section, key) : QString();
+    };
     ConfigEditorShaderSettings::StandardShaderSettingsArgs args;
     args.receiver = body;
     args.detailsLayout = layout;
@@ -2727,18 +2747,15 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     };
     args.isLoading = [] { return false; };
     args.getDocument = [self] { return self && self->loaded_ ? self->vpvDoc_.get() : nullptr; };
-    args.getValue = [self](const QString& section, const QString& key)
-    {
-        return self ? self->readSidecarValue(section, key) : QString();
-    };
+    args.getValue = readMergedShaderValue;
     args.markDirty = [self] { if (self) self->markDirty(); };
     args.refreshRawParameters = std::make_shared<std::function<void()>>([] {});
     args.makeHelpLabel = [](const QString& text) { return vpvHelpLabel(text); };
     ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel(args);
-    auto showProfile = [self, profile, glsl]
+    auto showProfile = [profile, glsl, readMergedShaderValue]
     {
         const QString section = profile->currentItem() ? profile->currentItem()->data(Qt::UserRole).toString() : QString();
-        glsl->setText(self && !section.isEmpty() ? self->readSidecarValue(section, QStringLiteral("glsl_file")) : QString());
+        glsl->setText(!section.isEmpty() ? readMergedShaderValue(section, QStringLiteral("glsl_file")) : QString());
     };
     QObject::connect(profile, &QListWidget::currentRowChanged, body, [showProfile](int) { showProfile(); });
     showProfile();
@@ -2747,7 +2764,7 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     card.unit = QStringLiteral("output");
     card.id = QStringLiteral("shader_settings");
     card.title = QStringLiteral("Shader settings (VP-V shaders)");
-    card.help = QStringLiteral("The settings of a shader profile in vpv.cfg, read from its shader file, and VP's add-ons for it.");
+    card.help = QStringLiteral("The settings of a shader profile across VideoProcessor.cfg and vpv.cfg (overrides save to vpv.cfg), and VP's add-ons for it.");
     card.body = body;
     card.advanced = true;
     return card;

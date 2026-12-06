@@ -15,14 +15,13 @@ namespace GeneralRate
 	// `measured`: whether the real rate was available this time. Returns `measured`.
 	inline bool NoteFallback(FallbackNotice& notice, bool measured, const char* site, double fallbackHz)
 	{
-		const bool wasAssuming = notice.InFallback();
 		if (notice.Use(measured))
 		{
 			MarkAssumed(site, fallbackHz);   // P6-RATE: shown as the "rate assumed" fallback, not log-only
 			DebugLog::Log("Rate fallback: %s has no measured rate; assuming %.3f Hz until it is measured (use %llu)",
 				site, fallbackHz, static_cast<unsigned long long>(notice.Uses()));
 		}
-		else if (measured && wasAssuming)
+		else if (measured)
 			MarkMeasured(site);
 		return measured;
 	}

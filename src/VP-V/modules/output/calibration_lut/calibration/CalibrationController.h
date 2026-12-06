@@ -69,6 +69,7 @@ namespace Calibration
 		{
 			std::function<std::shared_ptr<IVideoRenderer>()> renderer;   // the current renderer (atomic load)
 			std::function<std::string()> activeColorProfile;            // the live Color / Output profile name
+			std::function<std::string()> activeDisplayProfile;          // the live Display / Renderer profile name
 			std::function<std::string()> displayName;                    // the output monitor's name
 			std::function<void()> applied;                               // the configuration was changed (UI thread: reload)
 			std::function<std::string()> configPath;                     // VP's active configuration file

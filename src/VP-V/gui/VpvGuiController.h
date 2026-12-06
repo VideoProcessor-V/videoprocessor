@@ -356,6 +356,11 @@ namespace VpvGui
 		size_t queueCapacity = 0;
 		double sourceRateHz = 0.0;
 		bool capacityChanged = false;
+		// When true, explicitLookaheadConfigured/Frames override snapshot.queue.hasActivePictureLookaheadFrames
+		// so vpv.cfg single-authority (including "auto" / -1) is respected without modifying Bill's Snapshot.
+		bool hasExplicitLookahead = false;
+		bool explicitLookaheadConfigured = false;
+		size_t explicitLookaheadFrames = 0;
 	};
 
 	void ApplyUnifiedQueueTargetAndLookahead(

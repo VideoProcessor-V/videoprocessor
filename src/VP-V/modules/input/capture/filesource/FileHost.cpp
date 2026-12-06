@@ -4,7 +4,9 @@
 #include <VP-V/modules/input/capture/filesource/FileHost.h>
 
 #include <DebugLog.h>
+#include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/core/lib/SourceRuleVariable.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <StateVariables.h>
 
@@ -438,6 +440,11 @@ namespace FileSource
 		ledHoldoverMs.store(settings.ledHoldoverMs, std::memory_order_release);
 		originalPathway.store(settings.originalPathway, std::memory_order_release);
 		useBetaLibplacebo.store(settings.useBetaLibplacebo, std::memory_order_release);
+		Vpv::ProfileRules::RuleVariables vars;
+		vars.source = SourceRuleVariable::kFile;
+		vars.renderer = rendererName;
+		vars.actualRefreshHz = actualRefreshHz;
+		Vpv::ProfileRules::SetActiveRuleVariables(vars);
 	}
 
 
@@ -479,6 +486,19 @@ namespace FileSource
 			// to an older snapshot.
 			if (snapshot->generation < lastAppliedGeneration)
 				return;
+			{
+				Vpv::ProfileRules::RuleVariables vars;
+				vars.source = SourceRuleVariable::kFile;
+				{
+					std::lock_guard<std::mutex> stateGuard(mutex);
+					vars.renderer = rendererName;
+					vars.actualRefreshHz = actualRefreshHz;
+				}
+				Vpv::ProfileRules::SetActiveRuleVariables(vars);
+				CString ignoredReply;
+				const std::string cmd = "set " + Vpv::ProfileRules::SerializeRuleVariables(vars);
+				VpvCalls::InvokeModuleCommand(renderer, "vpv_rule_vars", cmd.c_str(), ignoredReply);
+			}
 			CString activeState;
 			try
 			{

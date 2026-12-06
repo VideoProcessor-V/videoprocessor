@@ -263,6 +263,26 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 		reply = timed ? CString(timed->passTimerHook.RequestReadout(5000).c_str()) : CString();
 		return !reply.IsEmpty();
 	}
+	if (module && command && std::string(module) == "vpv_rule_vars")
+	{
+		const std::string cmd(command);
+		if (cmd.compare(0, 4, "set ") == 0)
+		{
+			Vpv::ProfileRules::RuleVariables vars;
+			if (Vpv::ProfileRules::ParseRuleVariables(cmd.substr(4), vars))
+			{
+				{
+					std::lock_guard<std::mutex> lock(m_ruleContextMutex);
+					m_ruleVariables = vars;
+				}
+				Vpv::ProfileRules::SetActiveRuleVariables(vars);
+				reply = TEXT("ok");
+				return true;
+			}
+		}
+		reply = TEXT("invalid");
+		return false;
+	}
 	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);
 	reply = CString(text.c_str());
 	return handled;

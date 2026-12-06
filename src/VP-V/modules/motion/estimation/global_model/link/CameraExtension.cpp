@@ -1241,6 +1241,8 @@ namespace Vpv
 			}
 			if (kind == RE::StatusKind::WorkerOk)
 				return;
+			if (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
+				return;
 			const std::shared_ptr<CameraHostState> st = hosts_.Find(ctx.host);
 			if (!st)
 				return;

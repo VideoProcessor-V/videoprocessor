@@ -598,6 +598,10 @@ struct VpvHostAccess
 	static Vpv::Ingress::CallbackGate& IngressGate(LibplaceboVideoRenderer& r);
 	static void SetUnattachedOriginalLock(LibplaceboVideoRenderer& r, bool locked);
 	static void BeginThreadUnattachedLock(const LibplaceboVideoRenderer& r) noexcept;
+	static void BeginThreadRuleContext(LibplaceboVideoRenderer& r, VideoState* videoState) noexcept;
+	static void BeginThreadRuleContext(
+		LibplaceboVideoRenderer& r,
+		const UnifiedProfileRuntime::Snapshot& snapshot) noexcept;
 	static void ClearThreadStagedSettings() noexcept;
 	static void BeforeBuild(LibplaceboVideoRenderer& r);
 	static void AfterBuild(LibplaceboVideoRenderer& r);

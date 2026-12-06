@@ -1377,6 +1377,11 @@ void VpvHostAccess::OnSettingsLoaded(
 		return;
 	}
 
+	// Clear stale process-wide invalid/retired choice notices on each settings load so fixed
+	// values release their fallback notices instead of persisting for the lifetime of the process.
+	InvalidChoice::ResetSession();
+	RetiredChoice::ResetSession();
+
 	ConfigFile vpvConfig;
 	bool usedLegacyFallback = false;
 	std::string sidecarErr;
@@ -1598,30 +1603,79 @@ void VpvHostAccess::OnSettingsLoaded(
 		}
 	}
 
+	DisplayRuleExpression::ValueLookup baseRuleLookup = staging.activeRuleLookup;
+	if (!baseRuleLookup)
+		baseRuleLookup = VpvHostStore::LatestRuleLookup();
+	const Vpv::ProfileRules::RuleVariables activeRuleVars = Vpv::ProfileRules::ActiveRuleVariables();
+	const DisplayRuleExpression::ValueLookup effectiveRuleLookup =
+		Vpv::ProfileRules::WrapLookup(baseRuleLookup, activeRuleVars);
+
+	auto applySidecarSection = [&](const std::string& section, const std::string& name, bool contentGated) {
+		std::string rawChroma;
+		if (vpvConfig.TryGetString(section, "chroma_upscaler", rawChroma))
+			acceptVpvChroma(rawChroma, vpvChroma);
+		std::string rawDither;
+		if (vpvConfig.TryGetString(section, "dithering", rawDither))
+		{
+			if (acceptVpvDithering(rawDither, vpvDithering))
+				hasVpvDithering = true;
+			else if (!usedLegacyFallback)
+				DebugLog::Log("vpv.cfg [%s]: invalid dithering value '%s'; retaining base setting",
+					section.c_str(), rawDither.c_str());
+		}
+		RendererSettingsHooks::ReadProfile(
+			vpvConfig,
+			section,
+			name,
+			contentGated,
+			ext);
+	};
+
+	std::set<std::string> appliedSidecarSections;
 	for (const auto& rule : staging.matchedRules)
 	{
 		if (rule.config != &config)
 			continue;
 		if (sidecarOk)
 		{
-			std::string rawChroma;
-			if (vpvConfig.TryGetString(rule.section, "chroma_upscaler", rawChroma))
-				acceptVpvChroma(rawChroma, vpvChroma);
-			std::string rawDither;
-			if (vpvConfig.TryGetString(rule.section, "dithering", rawDither))
+			const std::string normSection = ConfigFile::NormalizeName(rule.section);
+			if (!usedLegacyFallback && !ext.pipelineOriginalPathway)
 			{
-				if (acceptVpvDithering(rawDither, vpvDithering))
-					hasVpvDithering = true;
-				else if (!usedLegacyFallback)
-					DebugLog::Log("vpv.cfg [%s]: invalid dithering value '%s'; retaining base setting",
-						rule.section.c_str(), rawDither.c_str());
+				std::string sidecarWhen;
+				if (vpvConfig.TryGetString(rule.section, "when", sidecarWhen))
+				{
+					const std::string trimmedWhen = ConfigFile::Trim(sidecarWhen);
+					if (!trimmedWhen.empty())
+					{
+						int spec = 0;
+						std::string whenErr;
+						if (!Vpv::RuleExpression::Matches(trimmedWhen, effectiveRuleLookup, spec, whenErr))
+							continue;
+					}
+				}
 			}
-			RendererSettingsHooks::ReadProfile(
-				vpvConfig,
-				rule.section,
-				rule.name,
-				rule.contentGated,
-				ext);
+			applySidecarSection(rule.section, rule.name, rule.contentGated);
+			appliedSidecarSections.insert(normSection);
+		}
+	}
+	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
+	{
+		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+		std::string sidecarRuleErr;
+		if (Vpv::ProfileRules::SelectSidecarRendererSections(
+				vpvConfig, effectiveRuleLookup, sidecarMatched, &sidecarRuleErr))
+		{
+			for (const auto& m : sidecarMatched)
+			{
+				if (appliedSidecarSections.count(m.section) != 0)
+					continue;
+				applySidecarSection(m.section, m.name, m.contentGated);
+				appliedSidecarSections.insert(m.section);
+			}
+		}
+		else if (!sidecarRuleErr.empty())
+		{
+			DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
 		}
 	}
 	staging.matchedRules.clear();
@@ -1681,9 +1735,10 @@ void VpvHostAccess::OnSettingsLoaded(
 	}
 
 	auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
-	Vpv::TargetShaderPolicy::CollectCustomShaderParameters(config, *customParams);
 	if (sidecarOk && !usedLegacyFallback)
-		Vpv::TargetShaderPolicy::CollectCustomShaderParameters(vpvConfig, *customParams);
+		Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(config, vpvConfig, *customParams);
+	else
+		Vpv::TargetShaderPolicy::CollectCustomShaderParameters(config, *customParams);
 	staging.customShaderParams = std::move(customParams);
 
 	staging.lastLoaded = ext;
@@ -1776,8 +1831,10 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 
 void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)
 {
+	if (OriginalPathwayOf(h))
+		return;
 	ImplState* s = VpvHostStore::FindImpl(h);
-	if (!s)
+	if (!s || s->pipelineSlots.OriginalPathway())
 		return;
 	const double contentHz = interlaced ? inputHz * 2.0 : inputHz;
 	const MonitorRefreshReading kept = switchWanted ? MonitorExactRefreshHz(s->videoHwnd) : MonitorRefreshReading{};
@@ -1787,8 +1844,10 @@ void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced
 
 void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired)
 {
+	if (OriginalPathwayOf(h))
+		return;
 	ImplState* s = VpvHostStore::FindImpl(h);
-	if (!s)
+	if (!s || s->pipelineSlots.OriginalPathway())
 		return;
 	const FallbackCatalog::SubtitleLoss loss = failed > 0 ? FallbackCatalog::SubtitleLoss::WorkerError :
 		dropped > 0 ? FallbackCatalog::SubtitleLoss::JobsDropped :
@@ -4515,11 +4574,63 @@ void VpvHostAccess::BeginThreadUnattachedLock(const LibplaceboVideoRenderer& r) 
 		rs && rs->m_unattachedOriginalLock.load(std::memory_order_acquire);
 }
 
+void VpvHostAccess::BeginThreadRuleContext(LibplaceboVideoRenderer& r, VideoState* videoState) noexcept
+{
+	try
+	{
+		DisplayRuleExpression::ValueLookup lookup;
+		if (videoState)
+		{
+			VideoStateComPtr stateRef(videoState);
+			lookup = StateVariables::VideoStateLookup(stateRef);
+		}
+		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
+			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
+			if (lookup)
+				rs->m_lastRuleLookup = lookup;
+			else
+				lookup = rs->m_lastRuleLookup;
+		}
+		if (lookup)
+			VpvHostStore::SetLatestRuleLookup(lookup);
+		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
+	}
+	catch (...)
+	{
+	}
+}
+
+void VpvHostAccess::BeginThreadRuleContext(
+	LibplaceboVideoRenderer& r,
+	const UnifiedProfileRuntime::Snapshot& snapshot) noexcept
+{
+	try
+	{
+		auto ownedVars = std::make_shared<StateVariables::Snapshot>(snapshot.variables);
+		DisplayRuleExpression::ValueLookup lookup =
+			[ownedVars](const std::string& name, std::string& value) {
+				return ownedVars->Lookup(name, value);
+			};
+		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
+			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
+			rs->m_lastRuleLookup = lookup;
+		}
+		VpvHostStore::SetLatestRuleLookup(lookup);
+		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
+	}
+	catch (...)
+	{
+	}
+}
+
 void VpvHostAccess::ClearThreadStagedSettings() noexcept
 {
 	auto& staging = VpvHostStore::ThreadSettings();
 	staging.hasLastLoaded = false;
 	staging.customShaderParams.reset();
+	staging.activeRuleLookup = DisplayRuleExpression::ValueLookup();
 	staging.matchedRules.clear();
 	staging.unattachedOriginalLock = false;
 	staging.hasPreOverrideBillSettings = false;
@@ -4531,6 +4642,23 @@ void VpvHostAccess::ClearThreadStagedSettings() noexcept
 void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 {
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	{
+		VideoStateComPtr state;
+		{
+			std::lock_guard<std::mutex> guard(r.m_stateMutex);
+			state = r.m_videoState;
+		}
+		DisplayRuleExpression::ValueLookup lookup = state ? StateVariables::VideoStateLookup(state) : DisplayRuleExpression::ValueLookup();
+		{
+			std::lock_guard<std::mutex> lock(rs.m_ruleContextMutex);
+			if (lookup)
+				rs.m_lastRuleLookup = lookup;
+			else
+				lookup = rs.m_lastRuleLookup;
+		}
+		if (lookup)
+			VpvHostStore::SetLatestRuleLookup(lookup);
+	}
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	VpvHostStore::UnregisterUnattachedBuildConfig(rs.m_unattachedBuildConfig);
 	rs.m_unattachedBuildConfig = nullptr;
@@ -4573,7 +4701,7 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 	s.unattachedOriginalLock.store(locked, std::memory_order_release);
 	if (locked)
 	{
-		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
+		s.pipelineSlots.ApplyOriginalPathway();
 	}
 	else if (r.m_buildConfiguration)
 	{
@@ -4890,12 +5018,14 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 		// Transitioning from Original -> VP-V requires a rebuild; staying on Original does not.
 		return candidate.pipelineOriginalPathway;
 	}
-	std::atomic_store(&s->customShaderParams, stagedCustomParams);
 	RendererSettingsExtension published;
 	{
 		std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
 		if (!s->publishedVpvAvailable)
+		{
+			std::atomic_store(&s->customShaderParams, stagedCustomParams);
 			return true;
+		}
 		published = s->publishedVpvSettings;
 	}
 	RendererSettingsExtension currentTransport = published;
@@ -4905,6 +5035,7 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	{
 		return false;
 	}
+	std::atomic_store(&s->customShaderParams, stagedCustomParams);
 	if (RendererSettingsHooks::Fingerprint(published, true) !=
 		RendererSettingsHooks::Fingerprint(candidate, true))
 	{
@@ -5044,22 +5175,22 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 	}
 
-	if (s && !unattachedLocked)
+	Vpv::ProfileRules::RuleVariables activeRuleVars = Vpv::ProfileRules::ActiveRuleVariables();
 	{
-		if (hadStaging)
+		std::lock_guard<std::mutex> lock(rs.m_ruleContextMutex);
+		if (!rs.m_ruleVariables.source.empty()) activeRuleVars.source = rs.m_ruleVariables.source;
+		if (!rs.m_ruleVariables.ambient.empty()) activeRuleVars.ambient = rs.m_ruleVariables.ambient;
+		if (!rs.m_ruleVariables.content.empty()) activeRuleVars.content = rs.m_ruleVariables.content;
+		if (rs.m_ruleVariables.hasHdrInferred)
 		{
-			std::atomic_store(&s->customShaderParams, stagedCustomParams);
+			activeRuleVars.hasHdrInferred = true;
+			activeRuleVars.hdrInferred = rs.m_ruleVariables.hdrInferred;
 		}
-		else if (sourceHostConfig)
-		{
-			auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
-			Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*sourceHostConfig, *customParams);
-			if (effectiveSourceConfig && effectiveSourceConfig.get() != sourceHostConfig.get())
-				Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*effectiveSourceConfig, *customParams);
-			std::atomic_store(&s->customShaderParams,
-				std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>(std::move(customParams)));
-		}
+		if (!rs.m_ruleVariables.renderer.empty()) activeRuleVars.renderer = rs.m_ruleVariables.renderer;
+		if (rs.m_ruleVariables.actualRefreshHz > 0.0) activeRuleVars.actualRefreshHz = rs.m_ruleVariables.actualRefreshHz;
 	}
+	const DisplayRuleExpression::ValueLookup effectiveRuleLookup =
+		Vpv::ProfileRules::WrapLookup(snapshot.variables.ExpressionLookup(), activeRuleVars);
 
 	RendererSettingsExtension candidateVpv{};
 	bool hasExplicitPathway = false;
@@ -5077,6 +5208,19 @@ void VpvHostAccess::OnApplyApplicationState(
 	else if (effectiveSourceConfig)
 	{
 		RendererSettingsHooks::ReadBase(*effectiveSourceConfig, candidateVpv);
+		if (!candidateVpv.pipelineOriginalPathway)
+		{
+			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+			if (Vpv::ProfileRules::SelectSidecarRendererSections(
+					*effectiveSourceConfig, effectiveRuleLookup, sidecarMatched))
+			{
+				for (const auto& m : sidecarMatched)
+				{
+					RendererSettingsHooks::ReadProfile(
+						*effectiveSourceConfig, m.section, m.name, m.contentGated, candidateVpv);
+				}
+			}
+		}
 		RendererExtension::SettingsLoadContext c;
 		c.phase = RendererExtension::SettingsPhase::ReadGlobal;
 		c.config = effectiveSourceConfig.get();
@@ -5126,6 +5270,24 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 	}
 
+	if (s && !unattachedLocked && !rendererRestartRequired)
+	{
+		if (hadStaging)
+		{
+			std::atomic_store(&s->customShaderParams, stagedCustomParams);
+		}
+		else if (sourceHostConfig)
+		{
+			auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
+			if (effectiveSourceConfig && effectiveSourceConfig.get() != sourceHostConfig.get())
+				Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(*sourceHostConfig, *effectiveSourceConfig, *customParams);
+			else
+				Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*sourceHostConfig, *customParams);
+			std::atomic_store(&s->customShaderParams,
+				std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>(std::move(customParams)));
+		}
+	}
+
 	// Defer Dynamic Drive and lowLatencyQueue side effects whenever a live renderer requires a
 	// restart (D6 #1): mutating them while the running Impl stays on published settings causes
 	// live restart-key split-brain (the rebuilt renderer applies them cleanly once restarted).
@@ -5137,6 +5299,8 @@ void VpvHostAccess::OnApplyApplicationState(
 		std::string sourceKind;
 		if (snapshot.configuration && !snapshot.LookupVariable("source", sourceKind))
 			sourceKind.clear();
+		if (sourceKind.empty())
+			sourceKind = activeRuleVars.source;
 		const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
 			OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
 				PipelineSlots::Id::DriveProjectorControl));
@@ -5165,7 +5329,7 @@ void VpvHostAccess::OnApplyApplicationState(
 		rs.m_lowLatencyQueue = !unattachedLocked &&
 			!sourceSidecarFailed &&
 			!candidateVpv.pipelineOriginalPathway &&
-			Vpv::ProfileQueueAdvice::ForSnapshot(snapshot).queue.lowLatencyPath;
+			Vpv::ProfileQueueAdvice::ForSnapshot(snapshot, &activeRuleVars).queue.lowLatencyPath;
 		if (s)
 			s->lowLatencyQueueActive.store(rs.m_lowLatencyQueue, std::memory_order_release);
 	}

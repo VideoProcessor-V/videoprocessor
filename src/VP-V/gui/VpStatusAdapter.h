@@ -22,6 +22,7 @@
 #include <VP-V/modules/control/diagnostics/StatusExtension.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/core/StatusText.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/ShortcutObserverStatus.h>
@@ -84,8 +85,11 @@ namespace VpvGui
 	{
 		CString text;
 		const bool answered = renderer && VpvCalls::GetModuleStatus(renderer, VpStatusText::kRendererModule, text);
+		Snapshot snapshot = StatusExtension::Read(renderer != nullptr, answered, answered ? Wide(text) : std::wstring());
+		if (Vpv::RunningPathway::Original())
+			return snapshot;
 		return WithHostRateAssumed(WithHostFallbacks(
-			StatusExtension::Read(renderer != nullptr, answered, answered ? Wide(text) : std::wstring()),
+			std::move(snapshot),
 			ShortcutObserverStatus::CurrentNote()));
 	}
 

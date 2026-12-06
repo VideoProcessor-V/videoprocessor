@@ -28,6 +28,7 @@ namespace GeneralRate
 		{
 			std::mutex lock;
 			std::map<std::string, double> rates;   // sorted by site
+			std::atomic<size_t> count{ 0 };
 			std::atomic<uint64_t> generation{ 0 };
 		};
 		inline AssumedRegistry& Registry()
@@ -44,18 +45,24 @@ namespace GeneralRate
 		{
 			std::lock_guard<std::mutex> guard(r.lock);
 			r.rates[site ? site : ""] = hz;
+			r.count.store(r.rates.size(), std::memory_order_release);
 		}
 		r.generation.fetch_add(1, std::memory_order_release);
 	}
 
-	// The site's rate is measured again.
+	// The site's rate is measured again (fast-path when no assumed rates exist so callers can clear stale
+	// entries left by an earlier renderer instance without per-frame locking).
 	inline void MarkMeasured(const char* site)
 	{
 		Detail::AssumedRegistry& r = Detail::Registry();
+		if (r.count.load(std::memory_order_acquire) == 0)
+			return;
 		bool erased = false;
 		{
 			std::lock_guard<std::mutex> guard(r.lock);
 			erased = r.rates.erase(site ? site : "") != 0;
+			if (erased)
+				r.count.store(r.rates.size(), std::memory_order_release);
 		}
 		if (erased)
 			r.generation.fetch_add(1, std::memory_order_release);

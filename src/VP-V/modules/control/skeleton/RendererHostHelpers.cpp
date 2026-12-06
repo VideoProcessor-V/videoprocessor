@@ -129,9 +129,14 @@ namespace Vpv
 
 		void PublishCustomShaderStatus(CustomShaderStatusHost& h)
 		{
+			if (h.originalPathway)
+			{
+				std::lock_guard<std::mutex> guard(h.shaderStatusMutex);
+				h.activeCustomShaders.clear();
+				return;
+			}
 			auto descriptions = h.customHooks.ActiveDescriptions(h.lowLatency);
 			// Owner 2026-12-05: the dither is always stated (the Original pathway keeps libplacebo's, no line).
-			if (!h.originalPathway)
 			{
 				const std::string& ditherMode =
 					(h.effectiveTemporalDither && !h.effectiveTemporalDither->empty())

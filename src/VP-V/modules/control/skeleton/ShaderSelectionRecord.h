@@ -39,14 +39,15 @@ namespace RendererHost
 		return true;
 	}
 
-	// The chain is (re)configured when the dither mode changed or a new selection was recorded since the last
-	// configure. Never on the Original pathway.
+	// The chain is (re)configured when the dither mode changed, a new selection was recorded,
+	// or custom shader param_* overrides changed since the last configure. Never on the Original pathway.
 	inline bool ChainNeedsConfigure(const std::string& mode, const std::string& appliedMode,
-		uint64_t generation, uint64_t appliedGeneration, bool originalPathway)
+		uint64_t generation, uint64_t appliedGeneration, bool originalPathway,
+		bool customParamsChanged = false)
 	{
 		if (originalPathway)
 			return false;
-		return mode != appliedMode || generation != appliedGeneration;
+		return mode != appliedMode || generation != appliedGeneration || customParamsChanged;
 	}
 }
 }

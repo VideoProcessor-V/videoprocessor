@@ -189,6 +189,72 @@ namespace Vpv
 			}
 		}
 
+		namespace
+		{
+			bool ParseParamEntries(
+				const std::string& section,
+				const std::map<std::string, std::string>& settings,
+				std::map<std::string, std::string>& parsed,
+				std::string& error)
+			{
+				parsed.clear();
+				for (const auto& setting : settings)
+				{
+					if (setting.first.compare(0, 6, "param_") != 0)
+						continue;
+					const std::string name = setting.first.substr(6);
+					if (!IsCustomParamNameValid(name))
+					{
+						error = "[" + section + "] invalid shader parameter name '" + name + "'";
+						DebugLog::Log("Shaders: %s", error.c_str());
+						return false;
+					}
+					const std::string trimmed = ConfigFile::Trim(setting.second);
+					if (name == "quality")
+					{
+						const std::string quality = ConfigFile::NormalizeName(trimmed);
+						if (quality == "low") { parsed[name] = "0"; continue; }
+						if (quality == "medium") { parsed[name] = "1"; continue; }
+						if (quality == "high") { parsed[name] = "2"; continue; }
+						if (quality == "very high" || quality == "very_high" || quality == "veryhigh")
+						{
+							parsed[name] = "3";
+							continue;
+						}
+					}
+					else if (name == "geometry")
+					{
+						const std::string geometry = ConfigFile::NormalizeName(trimmed);
+						if (geometry == "classic") { parsed[name] = "0"; continue; }
+						if (geometry == "protected" || geometry == "center protected" ||
+							geometry == "center_protected" || geometry == "centerprotected")
+						{
+							parsed[name] = "1";
+							continue;
+						}
+					}
+					try
+					{
+						size_t consumed = 0;
+						const double numeric = std::stod(trimmed, &consumed);
+						if (consumed != trimmed.size() || !std::isfinite(numeric))
+							throw std::invalid_argument("not a finite scalar");
+						std::ostringstream normalized;
+						normalized.precision(17);
+						normalized << numeric;
+						parsed[name] = normalized.str();
+					}
+					catch (...)
+					{
+						error = "[" + section + "] parameter '" + name + "' must be a finite number, got '" + setting.second + "'";
+						DebugLog::Log("Shaders: %s", error.c_str());
+						return false;
+					}
+				}
+				return true;
+			}
+		}
+
 		bool ParseCustomShaderParameters(
 			const ConfigFile& config,
 			const std::string& section,
@@ -218,59 +284,8 @@ namespace Vpv
 				return true;
 
 			std::map<std::string, std::string> parsed;
-			for (const auto& setting : *settings)
-			{
-				if (setting.first.compare(0, 6, "param_") != 0)
-					continue;
-				const std::string name = setting.first.substr(6);
-				if (!IsCustomParamNameValid(name))
-				{
-					error = "[" + section + "] invalid shader parameter name '" + name + "'";
-					DebugLog::Log("Shaders: %s", error.c_str());
-					return false;
-				}
-				const std::string trimmed = ConfigFile::Trim(setting.second);
-				if (name == "quality")
-				{
-					const std::string quality = ConfigFile::NormalizeName(trimmed);
-					if (quality == "low") { parsed[name] = "0"; continue; }
-					if (quality == "medium") { parsed[name] = "1"; continue; }
-					if (quality == "high") { parsed[name] = "2"; continue; }
-					if (quality == "very high" || quality == "very_high" || quality == "veryhigh")
-					{
-						parsed[name] = "3";
-						continue;
-					}
-				}
-				else if (name == "geometry")
-				{
-					const std::string geometry = ConfigFile::NormalizeName(trimmed);
-					if (geometry == "classic") { parsed[name] = "0"; continue; }
-					if (geometry == "protected" || geometry == "center protected" ||
-						geometry == "center_protected" || geometry == "centerprotected")
-					{
-						parsed[name] = "1";
-						continue;
-					}
-				}
-				try
-				{
-					size_t consumed = 0;
-					const double numeric = std::stod(trimmed, &consumed);
-					if (consumed != trimmed.size() || !std::isfinite(numeric))
-						throw std::invalid_argument("not a finite scalar");
-					std::ostringstream normalized;
-					normalized.precision(17);
-					normalized << numeric;
-					parsed[name] = normalized.str();
-				}
-				catch (...)
-				{
-					error = "[" + section + "] parameter '" + name + "' must be a finite number, got '" + setting.second + "'";
-					DebugLog::Log("Shaders: %s", error.c_str());
-					return false;
-				}
-			}
+			if (!ParseParamEntries(section, *settings, parsed, error))
+				return false;
 
 			parameters = std::move(parsed);
 			return true;
@@ -290,6 +305,49 @@ namespace Vpv
 				if (parsed.empty())
 					continue;
 				const std::string normSection = ConfigFile::NormalizeName(section);
+				std::map<std::string, std::string>& dst = table[normSection];
+				for (const auto& kv : parsed)
+					dst[kv.first] = kv.second;
+			}
+		}
+
+		void CollectCustomShaderParametersWithSidecar(
+			const ConfigFile& hostConfig,
+			const ConfigFile& vpvConfig,
+			CustomShaderParamTable& table)
+		{
+			CollectCustomShaderParameters(hostConfig, table);
+			for (const std::string& section : vpvConfig.GetSectionNames())
+			{
+				const std::string normSection = ConfigFile::NormalizeName(section);
+				std::string rawType;
+				if (vpvConfig.TryGetString(section, "shader_type", rawType))
+				{
+					std::map<std::string, std::string> parsed;
+					bool cinemaOnly = false;
+					std::string error;
+					if (!ParseCustomShaderParameters(vpvConfig, section, parsed, cinemaOnly, error) || parsed.empty())
+						continue;
+					std::map<std::string, std::string>& dst = table[normSection];
+					for (const auto& kv : parsed)
+						dst[kv.first] = kv.second;
+					continue;
+				}
+				// Sidecar param_* override for a custom shader defined in hostConfig (VideoProcessor.cfg).
+				if (normSection != "shader.standard" && normSection.rfind("shader.standard.", 0) != 0)
+					continue;
+				if (!hostConfig.TryGetString(section, "shader_type", rawType) ||
+					ConfigFile::NormalizeName(rawType) != "custom")
+				{
+					continue;
+				}
+				const auto* settings = vpvConfig.GetSectionValues(section);
+				if (!settings)
+					continue;
+				std::map<std::string, std::string> parsed;
+				std::string error;
+				if (!ParseParamEntries(section, *settings, parsed, error) || parsed.empty())
+					continue;
 				std::map<std::string, std::string>& dst = table[normSection];
 				for (const auto& kv : parsed)
 					dst[kv.first] = kv.second;

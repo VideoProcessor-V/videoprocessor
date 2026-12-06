@@ -39,6 +39,14 @@ namespace Vpv
 			const ConfigFile& config,
 			CustomShaderParamTable& table);
 
+		// Collects param_* from hostConfig and overlays sidecar vpv.cfg param_* overrides
+		// against each merged effective [shader.standard.*] section (even when vpvConfig
+		// holds only param_* overrides and shader_type=custom lives in hostConfig).
+		void CollectCustomShaderParametersWithSidecar(
+			const ConfigFile& hostConfig,
+			const ConfigFile& vpvConfig,
+			CustomShaderParamTable& table);
+
 		void ApplyCustomShaderParameters(
 			const CustomShaderParamTable& table,
 			std::vector<ConfiguredShaderRule>& rules);

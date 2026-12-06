@@ -5460,6 +5460,8 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 			}
 			if (kind == RE::StatusKind::WorkerOk)
 				return;
+			if (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
+				return;
 			const std::shared_ptr<HostRecord> rec = records_.Find(ctx.host);
 			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			const bool laneShown = st && (st->active.load(std::memory_order_acquire) || st->reporting.load(std::memory_order_acquire));

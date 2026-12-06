@@ -243,6 +243,13 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		// P-LOST A14: Bill's Magewell recovery is in force; the VP-V recovery setters are parked.
 		if (!recoverFaults)
 			DebugLog::Log("Magewell recovery: Bill's in force; magewell_recover_faults ignored");
+		bool captureDisplayFixes = true;
+		delta6Error.clear();
+		if (!ReadGeneralBoolean(profileConfig, "capture_display_fixes", true, captureDisplayFixes, delta6Error))
+			DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
+		// Upstream Bill DeckLink translation and display topology selection remain untouched in both pathways.
+		if (!captureDisplayFixes)
+			DebugLog::Log("Capture/display fixes: Bill's in force; capture_display_fixes ignored");
 	}
 	{
 		std::string configFolder = profileConfig.GetLoadedPath();
@@ -363,12 +370,12 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 		s.activityToast.SetOriginalPathway(originalPath, host.liveRenderer);
 	}
 	Vpv::Diagnostics::GlobalLogSizeGuard().SetOriginalPathway(originalPath);
-	// Restore switch: [general] capture_display_fixes.
+	// [general] capture_display_fixes: inactive while upstream Bill DeckLink/DisplayTopology files remain untouched.
 	if (CaptureDisplayFixes::Set(s.stagedDelta6.captureDisplayFixes))
 	{
 		DebugLog::Log(
-			"capture_display_fixes: %s (display mode ranking, DeckLink Rec.601 lines)",
-			s.stagedDelta6.captureDisplayFixes ? "on" : "off (the earlier behaviour)");
+			"Capture/display fixes: Bill's in force; capture_display_fixes (%s) ignored",
+			s.stagedDelta6.captureDisplayFixes ? "on" : "off");
 	}
 	// Bug hunt 2026-10-17: [general] renderer_failure_keep_fullscreen.
 	if (s.stagedDelta6.rendererFailureKeepFullscreen != s.rendererFailureKeepFullscreen)

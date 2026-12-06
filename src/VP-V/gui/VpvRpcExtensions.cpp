@@ -159,6 +159,14 @@ ConfigurationRpcProtocol::Frame HandleCalibrationRpc(
 			return std::string(
 				snapshot.color, strnlen_s(snapshot.color, sizeof(snapshot.color)));
 		};
+		hooks.activeDisplayProfile = []()
+		{
+			ActiveProfileStatus::Snapshot snapshot;
+			if (!ActiveProfileStatus::Read(GetCurrentProcessId(), snapshot))
+				return std::string();
+			return std::string(
+				snapshot.renderer, strnlen_s(snapshot.renderer, sizeof(snapshot.renderer)));
+		};
 		hooks.displayName = []()
 		{
 			ConfigFile config;

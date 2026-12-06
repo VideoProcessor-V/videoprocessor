@@ -125,6 +125,12 @@ namespace LedDrive
 			"configuration rejected: " + validationError + "; LED drive and gamma boost off";
 	}
 
+	std::string DynamicDriveFrame::ProfileProblemReason(const std::string& problem)
+	{
+		return problem.empty() ? std::string() :
+			"LED profile ignored (" + problem + "); using built-in values";
+	}
+
 	void DynamicDriveFrame::DecideFrame(const DynamicDriveFrameInputs& in, OutputSegments::ColourFrame& colour)
 	{
 		// Bug hunt 31 H1: the host rejected the configuration (module and boost off): visible. Only
@@ -138,6 +144,17 @@ namespace LedDrive
 				ReleaseFallback(kConfigFallbackId);
 			else
 				Engage(kConfigFallbackId, reason);
+		}
+		// D4 #4: a broken/missing LED profile_file is surfaced visibly on change.
+		const uint64_t profileGeneration = ProfileProblemGeneration();
+		if (profileGeneration != profileProblemSeen)
+		{
+			profileProblemSeen = profileGeneration;
+			const std::string reason = ProfileProblemReason(PublishedProfileProblem());
+			if (reason.empty())
+				ReleaseFallback(kProfileFallbackId);
+			else
+				Engage(kProfileFallbackId, reason);
 		}
 		const pl_frame& image = *in.image;
 		const pl_frame& target = *in.target;
@@ -468,6 +485,18 @@ namespace LedDrive
 		lateNoteTick = 0;
 		readbacksEngagedReason.clear();
 		UpdateMeasurementFallback();
+		if (boostEngaged)
+		{
+			ReleaseFallback(kBoostFallbackId);
+			boostEngaged = false;
+		}
+		ReleaseFallback(kConfigFallbackId);
+		ReleaseFallback(kProfileFallbackId);
+		rejectionSeen = 0;
+		profileProblemSeen = 0;
+		for (const std::string& prevId : mergedModuleFallbackIds)
+			ReleaseFallback(prevId.c_str());
+		mergedModuleFallbackIds.clear();
 	}
 
 	void DynamicDriveFrame::Engage(const char* id, const std::string& reason)

@@ -90,8 +90,8 @@ namespace InvalidChoice
 		return detail::State().count.load(std::memory_order_acquire);
 	}
 
-	// Tests only: forget the session's reports.
-	inline void ResetSessionForTests()
+	// Forget the session's reports (called at the start of each settings load so fixed values release the notice).
+	inline void ResetSession()
 	{
 		detail::Session& s = detail::State();
 		std::lock_guard<std::mutex> guard(s.lock);
@@ -101,5 +101,11 @@ namespace InvalidChoice
 		s.count.store(0, std::memory_order_release);
 		if (hadReports)
 			s.generation.fetch_add(1, std::memory_order_release);
+	}
+
+	// Tests only: forget the session's reports.
+	inline void ResetSessionForTests()
+	{
+		ResetSession();
 	}
 }

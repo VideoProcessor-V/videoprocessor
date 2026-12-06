@@ -35,17 +35,39 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		ReleaseFallback("ingress switches");
 	// Settings seam (refs/107 s2.4): release VP-V state, GPU pools, demand, and fallbacks before NotifyLifecycle(SettingsApplied).
 	renderAheadPresenter.SetOriginalPathway(settings.pipelineOriginalPathway, RenderAheadNow());
-	if (settings.pipelineOriginalPathway || settings.ditherNeed != "auto") {
-		outputFinish.ReleaseGpu(d3d11 ? d3d11->gpu : nullptr);
+	pl_gpu activeGpu = d3d11 ? d3d11->gpu : nullptr;
+	if (settings.pipelineOriginalPathway) {
+		outputFinish.ReleaseGpu(activeGpu);
+		SyncFallback(FallbackCatalog::Released("dither need"));
+	}
+	else if (settings.ditherNeed != "auto") {
+		outputFinish.ReleaseDitherNeedGpu(activeGpu);
 		SyncFallback(FallbackCatalog::Released("dither need"));
 	}
 	if (outputMerger && (settings.pipelineOriginalPathway || !settings.outputSegmentsMerged)) outputMerger->Configure(pipelineSlots, false, 30, fallbacks);
 	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId);
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband))
 	{
-		ReleaseFallback("product.debander");
-		ReleaseFallback("product.debander.extra");
-		ReleaseFallback("product.debander.crop");
+		for (const char* id : { "product.debander", "product.debander.extra", "product.debander.crop",
+			"deband", "deband.grain_products_missing", "vp deband", "VP deband" })
+			ReleaseFallback(id);
+	}
+	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDetailPulse))
+	{
+		for (const char* id : { "product.detail_pulse", "product.detail_pulse.crop",
+			"detail pulse", "detail pulse scene judge" })
+			ReleaseFallback(id);
+	}
+	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore))
+	{
+		for (const char* id : { "product.texture_restore", "texture restore", "texture restore scene judge" })
+			ReleaseFallback(id);
+	}
+	if (!pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut))
+	{
+		for (const char* id : { "calibration LUT", "calibration LUT BTB/WTW", "calibration LUT stage",
+			"calibration LUT slope", "calibration LUT: display mapping" })
+			ReleaseFallback(id);
 	}
 	if (settings.pipelineOriginalPathway || settings.upscaleRoute == "off" || !pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k)) entrance.ResetRoute4k();
 	if (settings.pipelineOriginalPathway)
@@ -56,12 +78,39 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
 			dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
 		}
-		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage",
-			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.debander.crop",
-			"product.detail_pulse", "product.detail_pulse.crop",
-			"product.texture_restore",
+		customHooks.Clear();
+		appliedTemporalDither.clear();
+		appliedCustomShaderParams.reset();
+		dynamicDrive.Release();
+		sdrToneShape.Clear();
+		sdrToneShapeConfigured = false;
+		dvStage.ReleaseHooks();
+		extendedRange.Release();
+		if (activeGpu)
+		{
+			debander.Release(activeGpu);
+			detailPulse.Release(activeGpu);
+			textureRestore.Release(activeGpu);
+			calibrationHost.ReleaseGpu(activeGpu);
+			if (outputMerger)
+				outputMerger->Release();
+		}
+		ReleaseDejudder();
+		tdHost.Release();
+		{
+			std::lock_guard<std::mutex> guard(shaderStatusMutex);
+			activeCustomShaders.clear();
+		}
+		for (const char* id : { "timeline", "calibration LUT", "calibration LUT BTB/WTW", "delay budget",
+			"look-ahead", "motion look-ahead", "motion look-ahead worker", "occlusion mask",
+			"calibration LUT stage", "calibration LUT slope", "output.encoding_repair",
+			"temporal entrance", "libplacebo errors", "picture precision",
+			"product.debander", "product.debander.extra", "product.debander.crop",
+			"product.detail_pulse", "product.detail_pulse.crop", "product.texture_restore",
 			"queue analysis floor", "re-base factor", "de-judder pair unpack",
-			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1", "shader warm-up teardown" })
+			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1",
+			"shader warm-up teardown", "rate assumed", "invalid setting value",
+			"retired setting value", "bill settings replaced", "Dynamic Drive profile" })
 			ReleaseFallback(id);
 		passTimerHook.AttachCompileCounter(nullptr, nullptr);
 		shaderCompile.Disarm();
@@ -80,6 +129,18 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		if (crWarm.fallbackChanged) SyncFallback(crWarm.fallback);
 		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
 		ResetEntrancePlan();
+		// Clear any remaining latched VP-V fallbacks on live VP-V -> Original (keeping "pipeline settings"
+		// only if a broken/rejected vpv.cfg forced fail-closed onto Original).
+		const bool keepSettingsProblem = !settings.pipelineSettingsProblems.empty();
+		for (const FallbackStatus::Entry& entry : fallbacks.Entries())
+		{
+			if (keepSettingsProblem && entry.id == "pipeline settings")
+				continue;
+			ReleaseFallback(entry.id.c_str());
+		}
+		retiredChoiceSynced = ~uint64_t(0);
+		invalidChoiceSynced = ~uint64_t(0);
+		rateAssumedSynced = ~uint64_t(0);
 	}
 	VpFrameAnalysis::Host::SetLimitedDomain(settings.sourceCodingFixes);   // DIV-AN-01 either/or (Original: off = Bill's codes)
 	frameAnalysis.Owner(this).Configure(settings.frameAnalysisStore && !settings.pipelineOriginalPathway,
@@ -90,12 +151,16 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		SyncFallback(FallbackCatalog::SourceResolutionGpu(std::string()));
 		vpv.sourceAnalysis.sourceMonitor.ForgetConventionHold();
 		sourceAheadFailures = FallbackCatalog::SourceResolutionWorker();
-		ReleaseFallback("source-resolution worker");
+		ReleaseFallback("source resolution look-ahead");
 	}
 	tdHost.OnSettingsApplied(&settings, settings.pipelineOriginalPathway);
 	const RendererExtension::AppliedVpvSections appliedSections{ &settings.vpvSkeletonValues, &settings.vpvCameraValues };
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, this, nullptr, nullptr, settings.resyncEvent.c_str(), nullptr,
 		settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames), &appliedSections); // VPV-HOOK
+	// LOW-3 teardown order: close EarlyUpload / capture GPU state strictly AFTER NotifyLifecycle(SettingsApplied, original=1)
+	// so SkeletonModule and MotionAheadProducer workers have already stepped down on live VP-V -> Original.
+	if (settings.pipelineOriginalPathway)
+		CaptureReleaseGpu();
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);
 	entrance.Invalidate();
@@ -422,16 +487,23 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         (h.vpvSettings.temporalDither == "auto" && h.activeSettings.dithering == "off")
             ? std::string("off")
             : h.vpvSettings.temporalDither;
+    const auto customParams = std::atomic_load(&h.customShaderParams);
+    const bool customParamsChanged =
+        (customParams != h.appliedCustomShaderParams) &&
+        !(customParams && h.appliedCustomShaderParams && *customParams == *h.appliedCustomShaderParams) &&
+        !((!customParams || customParams->empty()) && (!h.appliedCustomShaderParams || h.appliedCustomShaderParams->empty()));
     if (Vpv::RendererHost::ChainNeedsConfigure(effectiveTemporalDither, h.appliedTemporalDither,
-            h.shaderSelection.generation, h.appliedShaderGeneration, h.pipelineSlots.OriginalPathway()))
+            h.shaderSelection.generation, h.appliedShaderGeneration, h.pipelineSlots.OriginalPathway(),
+            customParamsChanged))
     {
         const bool temporalDitherChanged = (effectiveTemporalDither != h.appliedTemporalDither);
         h.appliedTemporalDither = effectiveTemporalDither;
         h.appliedShaderGeneration = h.shaderSelection.generation;
+        h.appliedCustomShaderParams = customParams;
         std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
                 h.shaderSelection.requested, h.appliedTemporalDither);
-        if (const auto customParams = std::atomic_load(&h.customShaderParams))
+        if (customParams)
             Vpv::TargetShaderPolicy::ApplyCustomShaderParameters(*customParams, effective);
         if (temporalDitherChanged)
         {
