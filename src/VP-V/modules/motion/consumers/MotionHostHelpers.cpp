@@ -442,6 +442,11 @@ namespace Vpv
 			return CentredToPixelHomography(hSim, cx, cy, homographyOut);
 		}
 
+		void ResetCameraBlend(const void* host)
+		{
+			ResetHostCameraBlend(host);
+		}
+
 		void SyncDejudderCameraSettings(VpMotion::DejudderCameraState& bindings, const void* host, bool originalPathway)
 		{
 			const bool enable = !originalPathway && CameraUseDejudderEnabled(host);

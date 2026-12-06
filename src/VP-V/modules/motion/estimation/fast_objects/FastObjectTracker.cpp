@@ -1169,7 +1169,7 @@ namespace FastObjects
 		return false;
 	}
 
-	int FastObjectTracker::PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA)
+	int FastObjectTracker::PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA, bool forceWake)
 	{
 		outWasDormant = false;
 		if (outStageA)
@@ -1282,7 +1282,7 @@ namespace FastObjects
 		{
 			currentMode_ = SchedulerMode::Dormant;
 			const bool skipAllowed = budgetDormant || cfg.dormantSkipAlternateFrames;
-			const bool skipThisFrame = skipAllowed && ((dormantTick_++ & 1u) != 0u);
+			const bool skipThisFrame = !forceWake && skipAllowed && ((dormantTick_++ & 1u) != 0u);
 			if (skipThisFrame)
 			{
 				AdvanceDormantScoutCam(in.frameIndex, in.residual);
@@ -1607,7 +1607,7 @@ namespace FastObjects
 	{
 		SchedulerMode activeTier = SchedulerMode::ActiveT1;
 		bool wasDormant = false;
-		const int pre = PrePush(cfg, in, activeTier, wasDormant, nullptr);
+		const int pre = PrePush(cfg, in, activeTier, wasDormant, nullptr, justWokeFromP7Scout);
 		if (pre != 1)
 			return pre == 2;
 

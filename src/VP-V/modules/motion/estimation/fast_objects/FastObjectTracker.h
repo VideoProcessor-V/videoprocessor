@@ -265,7 +265,7 @@ namespace FastObjects
 			uint32_t* outBallCandCount = nullptr, uint32_t* outStrongBallCount = nullptr, float* outMaxPeakSnr = nullptr);
 		// Shared front half of PushFrame / PushFrameFromGpu: gates, resets, M1 validity, M4 duration, Dormant scheduler.
 		// Returns 1 = continue to Stage A, 0 = handled (PushFrame returns false), 2 = handled (PushFrame returns true).
-		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA);
+		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA, bool forceWake = false);
 		// Shared back half: Stage B ingestion of one Stage A result.
 		bool PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
 			const ResidualOutput& stageA, bool stageAOk, SchedulerMode activeTier, bool wasDormant,

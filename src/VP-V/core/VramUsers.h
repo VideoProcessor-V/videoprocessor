@@ -255,7 +255,11 @@ public:
             const UserGrant* g = p.plan->Find(id);
             if (!g)
                 continue;
-            if (!found || (g->shed && !out.shed) || (g->reduced && !out.reduced) || g->bytes < out.bytes) {
+            const bool stricter = !found ||
+                (g->shed != out.shed ? g->shed :
+                (g->reduced != out.reduced ? g->reduced :
+                (g->bytes < out.bytes)));
+            if (stricter) {
                 out = *g;
                 found = true;
             }

@@ -433,6 +433,7 @@ namespace MotionAhead
 	{
 		if (!cameraEngine && !camFlowTex[0] && !camFlowTex[1] && !camCostTex[0] && !camCostTex[1])
 		{
+			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserNvofCamera);
 			camHintSequence = UINT64_MAX;
 			return;
 		}
@@ -453,8 +454,7 @@ namespace MotionAhead
 			camFlowTex[i].Release();
 			camCostTex[i].Release();
 		}
-		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
-		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
+		VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserNvofCamera);
 		camHintSequence = UINT64_MAX;
 	}
 
@@ -2735,6 +2735,7 @@ namespace MotionAhead
 			for (int i = 0; i < 2; ++i)
 				cameraEngine->Unregister(requestTex[i]);
 		}
+		hintSequence = UINT64_MAX;
 		if (!engine->SwitchHintsMode(wantHints))
 		{
 			const std::string err = engine->LastError();
