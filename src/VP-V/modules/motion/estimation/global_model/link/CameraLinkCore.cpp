@@ -139,6 +139,11 @@ namespace CameraLink
 		m_pool.reset(new CameraRecordPool((std::max)((std::max)(static_cast<size_t>(ring), m_settings.poolRing), ahead ? kAheadPool : size_t(0))));
 		m_sealedMark.assign(ring, ~uint64_t(0));
 		m_producer.reset(new CameraFitProducer(m_settings.fit, &m_counters));
+		if (m_haveTiming)
+		{
+			m_producer->SetTimingFacts(m_timing);
+			m_producer->NoteTiming();
+		}
 		if (m_settings.p9Wanted)
 			m_smoother.reset(new CameraSmoother(m_settings.laneDepthZero ? 0 : m_settings.p9LaneLead));
 		CameraFitEnv env;
@@ -185,6 +190,8 @@ namespace CameraLink
 
 	void CameraLinkCore::SetTimingFacts(const TimingFacts& f)
 	{
+		m_timing = f;
+		m_haveTiming = true;
 		if (m_producer)
 			m_producer->SetTimingFacts(f);
 	}

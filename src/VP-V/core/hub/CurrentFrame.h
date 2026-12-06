@@ -53,5 +53,7 @@ namespace Vpv
 		void ForgetCurrentFrame(const void* host);
 		// Tests: clears this thread's sticky frame.
 		void ResetThisThreadFrameForTesting();
+		// Number of times RecordCurrentFrame fell back to thread-local only because the 16-host table was full.
+		uint64_t CurrentFrameTableOverflowCount();
 	}
 }

@@ -251,6 +251,8 @@ namespace CameraLink
 		std::unique_ptr<CameraFitWorker> m_worker;
 		std::unique_ptr<CameraSmoother> m_smoother;
 		std::unique_ptr<FieldReadbackRing> m_ring;
+		bool m_haveTiming = false;
+		TimingFacts m_timing;
 		pl_gpu m_gpu = nullptr;
 		pl_log m_log = nullptr;
 		// H2 (camera audit 2026-11-28): the render adapter (from the render GPU at OnGpuCreated), read by the fit thread when it makes

@@ -21,6 +21,8 @@ namespace Vpv
 	{
 		namespace
 		{
+			void ClearCurrentFrameTableForTesting();
+
 			// The registry owns a forwarding wrapper; the real hub lives for the whole process.
 			class Forwarder : public RE::IRendererExtension
 			{
@@ -88,6 +90,8 @@ namespace Vpv
 			}
 			pathway_.Clear();
 			pathwayRefusals_.store(0, std::memory_order_relaxed);
+			ClearCurrentFrameTableForTesting();
+			ResetThisThreadFrameForTesting();
 		}
 
 		bool ExtensionHub::OriginalPathway(const void* host) const
@@ -439,8 +443,31 @@ namespace Vpv
 							return;
 						}
 					}
-					// Table is full (16 hosts): thread-local record only (matches previous HostSlots behavior).
+					// Table is full (16 hosts): count overflow visibly (Rule 4) and fall back to thread-local record.
+					tableOverflowCount_.fetch_add(1u, std::memory_order_relaxed);
 					updateSticky(0u);
+				}
+
+				void Clear()
+				{
+					std::lock_guard<std::mutex> lock(claimMutex_);
+					for (FrameSlot& s : slots_)
+					{
+						const uint64_t oddV = LockSlot(s);
+						s.host.store(nullptr, std::memory_order_relaxed);
+						s.seq.store(-1, std::memory_order_relaxed);
+						s.nextSeq.store(-1, std::memory_order_relaxed);
+						s.generation.store(0, std::memory_order_relaxed);
+						s.phase.store(0, std::memory_order_relaxed);
+						s.serial.store(0u, std::memory_order_relaxed);
+						UnlockSlot(s, oddV);
+					}
+					tableOverflowCount_.store(0u, std::memory_order_relaxed);
+				}
+
+				uint64_t OverflowCount() const
+				{
+					return tableOverflowCount_.load(std::memory_order_relaxed);
 				}
 
 				void Forget(const void* host)
@@ -502,12 +529,17 @@ namespace Vpv
 
 				std::mutex claimMutex_;
 				std::array<FrameSlot, kSlots> slots_;
+				std::atomic<uint64_t> tableOverflowCount_{ 0 };
 			};
 
 			CurrentFrameTable& Frames()
 			{
 				static CurrentFrameTable* frames = new CurrentFrameTable();
 				return *frames;
+			}
+			void ClearCurrentFrameTableForTesting()
+			{
+				Frames().Clear();
 			}
 			CurrentFrame& Sticky()
 			{
@@ -540,6 +572,8 @@ namespace Vpv
 		}
 
 		void ResetThisThreadFrameForTesting() { Sticky() = CurrentFrame(); }
+
+		uint64_t CurrentFrameTableOverflowCount() { return Frames().OverflowCount(); }
 
 		// Take-over phases stop at the first module that returns true; fan-out phases (RE::PhaseFansOut) call every module.
 		bool ExtensionHub::OnFrame(RE::FrameContext& c)

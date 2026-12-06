@@ -456,6 +456,8 @@ namespace RenderAhead
 	{
 		const bool entering = on && !originalPathway;
 		originalPathway = false;   // the hand-over runs ungated
+		if (on)
+			spareSlotMs.store(0.0, std::memory_order_release);
 		if (entering)
 		{
 			Break(now);
