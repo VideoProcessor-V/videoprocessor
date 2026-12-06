@@ -14,6 +14,7 @@
 #include <DebugLog.h>
 #include <VP-V/modules/input/signal/DolbyVisionTunnelGate.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
 #include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
@@ -58,7 +59,9 @@ void ApplyNewLldvHeuristicChoice(VpvGuiInternal::DialogState& s,
 	options.originalHeuristic = eff;
 	s.hdrInference.SetOptions(options);
 	s.hdrInferenceProblem = issueText;
+	Vpv::RunningPathway::Store(isOriginalPath);
 	s.dvTunnelOriginalPathway.store(isOriginalPath, std::memory_order_release);
+	ConfigureAmbientSensor(s);
 	if (isOriginalPath)
 		s.keyOverrides.erase("activity toast");
 	s.activityToast.SetOriginalPathway(isOriginalPath, liveRenderer);

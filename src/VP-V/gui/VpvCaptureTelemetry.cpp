@@ -167,7 +167,7 @@ bool HandleCapturePreRenderGuards(
 	if (vetoBeforeOut && renderer)
 	{
 		VideoStateComPtr sdrState = MeasureHdrVetoPicture(
-			s, notifyHwnd, vetoState, frame, vetoGenOut, renderer);
+			s, notifyHwnd, vetoState, frame, vetoGenOut, renderer, /*beforeIngress=*/true);
 		if (sdrState)
 		{
 			const bool accepted = renderer->OnVideoState(sdrState);

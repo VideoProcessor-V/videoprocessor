@@ -367,7 +367,12 @@ struct VpvGuiHost::Detail
 		}
 		CString reply;
 		const std::string cmd = "set " + serialized;
-		VpvCalls::InvokeModuleCommand(renderer, "vpv_rule_vars", cmd.c_str(), reply);
+		if (!VpvCalls::InvokeModuleCommand(renderer, "vpv_rule_vars", cmd.c_str(), reply))
+		{
+			state.lastSyncedRuleVarsRenderer = nullptr;
+			state.lastSyncedRuleVarsSerialized.clear();
+			return false;
+		}
 		state.lastSyncedRuleVarsRenderer = renderer;
 		state.lastSyncedRuleVarsSerialized = serialized;
 		return true;
@@ -453,10 +458,17 @@ struct VpvGuiHost::Detail
 				merged.push_back(a);
 		}
 
+		if (!state.startupHideUiLatched)
+		{
+			state.startupHideUi = dlg.m_hideUI;
+			state.startupHideUiLatched = true;
+		}
+		const bool hideUi = state.startupHideUi;
+
 		std::ostringstream sig;
 		sig << reinterpret_cast<uintptr_t>(hwnd) << '|'
 			<< (dlg.m_interfaceMode == ApplicationInterface::Mode::Modern ? 1 : 0) << '|'
-			<< (dlg.m_hideUI ? 1 : 0) << '|'
+			<< (hideUi ? 1 : 0) << '|'
 			<< (dlg.m_shortcutsForegroundOnly ? 1 : 0) << '|'
 			<< (state.shortcutsGlobalHotkeys ? 1 : 0) << '|';
 		for (const std::string& act : state.shortcutsGlobalActions)
@@ -473,7 +485,7 @@ struct VpvGuiHost::Detail
 		DialogShortcuts::StartObserverForDialog(
 			hwnd,
 			dlg.m_interfaceMode == ApplicationInterface::Mode::Modern,
-			dlg.m_hideUI,
+			hideUi,
 			dlg.m_shortcutsForegroundOnly,
 			state.shortcutsGlobalHotkeys,
 			state.shortcutsGlobalActions,
@@ -519,18 +531,26 @@ struct VpvGuiHost::Detail
 			LookaheadSyncStates().erase(&state);
 			return;
 		}
-		const Vpv::ProfileRules::RuleVariables ruleVars = BuildRuleVariables(state);
-		Vpv::ProfileRules::SetActiveRuleVariables(ruleVars);
 		bool originalPathway = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
 		const auto snapshot = dlg.m_profileRuntime.GetSnapshot();
 		Vpv::ProfileQueueAdvice::SnapshotAdvice advice;
 		bool hasAdvice = false;
-		if (snapshot)
+		if (!originalPathway)
 		{
-			advice = Vpv::ProfileQueueAdvice::ForSnapshot(*snapshot, &ruleVars);
-			hasAdvice = true;
-			if (advice.originalPathway)
-				originalPathway = true;
+			const Vpv::ProfileRules::RuleVariables ruleVars = BuildRuleVariables(state);
+			Vpv::ProfileRules::SetActiveRuleVariables(ruleVars);
+			if (snapshot)
+			{
+				const ConfigFile* retainedCfg =
+					(state.liveReload.Engaged() && state.hasLastAcceptedVpvConfig)
+						? &state.lastAcceptedVpvConfig
+						: nullptr;
+				advice = Vpv::ProfileQueueAdvice::ForSnapshot(
+					*snapshot, &ruleVars, retainedCfg, !state.lastAcceptedUsingSidecar);
+				hasAdvice = true;
+				if (advice.originalPathway)
+					originalPathway = true;
+			}
 		}
 		int desiredBudgetMs = 0;
 		if (!originalPathway && hasAdvice && !advice.queue.lowLatencyPath &&
@@ -538,19 +558,32 @@ struct VpvGuiHost::Detail
 		{
 			desiredBudgetMs = advice.queue.targetLatencyMs;
 		}
-		const bool budgetChanged = state.lastSyncedQueueDelayRenderer != renderer ||
-			state.lastSyncedQueueDelayBudgetMs != desiredBudgetMs;
-		if (budgetChanged)
+		if (originalPathway)
 		{
-			VpvCalls::SetQueueDelayBudget(renderer, desiredBudgetMs);
-			// CFB-LAT: say where the delay came from (the default standard, or a [queue] section's own value).
-			if (desiredBudgetMs > 0)
+			if (state.lastSyncedQueueDelayRenderer == renderer &&
+				state.lastSyncedQueueDelayBudgetMs > 0)
 			{
-				DebugLog::Log("Queue: delay budget %d ms (source: %s)", desiredBudgetMs,
-					advice.queue.latencyIsStandardDefault ? "default standard" : "[queue] section");
+				VpvCalls::SetQueueDelayBudget(renderer, 0);
 			}
 			state.lastSyncedQueueDelayRenderer = renderer;
-			state.lastSyncedQueueDelayBudgetMs = desiredBudgetMs;
+			state.lastSyncedQueueDelayBudgetMs = 0;
+		}
+		else
+		{
+			const bool budgetChanged = state.lastSyncedQueueDelayRenderer != renderer ||
+				state.lastSyncedQueueDelayBudgetMs != desiredBudgetMs;
+			if (budgetChanged)
+			{
+				VpvCalls::SetQueueDelayBudget(renderer, desiredBudgetMs);
+				// CFB-LAT: say where the delay came from (the default standard, or a [queue] section's own value).
+				if (desiredBudgetMs > 0)
+				{
+					DebugLog::Log("Queue: delay budget %d ms (source: %s)", desiredBudgetMs,
+						advice.queue.latencyIsStandardDefault ? "default standard" : "[queue] section");
+				}
+				state.lastSyncedQueueDelayRenderer = renderer;
+				state.lastSyncedQueueDelayBudgetMs = desiredBudgetMs;
+			}
 		}
 
 		LookaheadSyncState& lookSync = LookaheadSyncStates()[&state];
@@ -596,6 +629,11 @@ struct VpvGuiHost::Detail
 		else if (explicitEffectiveConfig)
 		{
 			ReadLookaheadFromConfig(*explicitEffectiveConfig, profileName,
+				lookaheadConfigured, configuredLookahead);
+		}
+		else if (state.liveReload.Engaged() && state.hasLastAcceptedVpvConfig)
+		{
+			ReadLookaheadFromConfig(state.lastAcceptedVpvConfig, profileName,
 				lookaheadConfigured, configuredLookahead);
 		}
 		else
@@ -810,15 +848,237 @@ struct VpvGuiHost::Detail
 		return ctx;
 	}
 
+	static bool IsBillNewLldvCandidateSignal(const VideoState* capture)
+	{
+		return capture != nullptr &&
+			capture->valid &&
+			!capture->exactSignal &&
+			capture->colorspace == ColorSpace::BT_2020 &&
+			capture->eotf == EOTF::SDR &&
+			!capture->hdrData;
+	}
+
+	static void SuppressBillLldvConfirmationIfNeeded(CVideoProcessorDlg& dlg,
+		const VpvGuiInternal::DialogState& state)
+	{
+		if (state.dvTunnelOriginalPathway.load(std::memory_order_acquire) ||
+			!dlg.m_useNewLldvHeuristic ||
+			state.hdrInference.IsInferredPq())
+		{
+			return;
+		}
+		// Prevent Bill's independent 1.5s LLDV timer/video-state handler from overriding
+		// VP-V's eligibility gates or SDR picture veto while VP-V owns inference, without
+		// fabricating a candidate on non-candidate signals.
+		dlg.m_newLldvCandidateConfirmed = false;
+		if (IsBillNewLldvCandidateSignal(dlg.m_captureDeviceVideoState.p))
+		{
+			dlg.m_newLldvCandidateActive = true;
+			dlg.m_newLldvCandidateSince = ::GetTickCount();
+		}
+		else
+		{
+			dlg.m_newLldvCandidateActive = false;
+			dlg.m_newLldvCandidateSince = 0;
+		}
+	}
+
+	static bool ReconcileHdrInferenceAndTunnel(CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state,
+		bool callBuildPushFirst,
+		bool allowLldvRestart,
+		bool* stateAdjustedOut = nullptr)
+	{
+		const VideoState* const capture = dlg.m_captureDeviceVideoState.p;
+		const bool originalPath = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		const bool tunnelSwitchOn = dlg.m_profileDolbyVisionTunnelOverride >= 0
+			? dlg.m_profileDolbyVisionTunnelOverride != 0
+			: dlg.m_enableDolbyVisionTunnel;
+		const bool isLibplacebo = dlg.IsAlphaRendererSelected();
+		const std::string rawEotf = capture && capture->valid
+			? std::string(CStringA(ToString(capture->eotf)).GetString())
+			: std::string("unknown");
+		const std::string rawColorspace = capture && capture->valid
+			? std::string(CStringA(ToString(capture->colorspace)).GetString())
+			: std::string("unknown");
+		const auto showOverlay = [&dlg](const std::vector<ProfileChangeOverlay::Item>& items,
+			bool replaceExisting, const char* reason)
+		{
+			dlg.ShowProfileOverlayItems(items, replaceExisting, reason);
+		};
+
+		if (originalPath)
+		{
+			VideoState dummy;
+			VpvGui::EvaluateAndApplyDolbyVisionTunnel(
+				state, capture, dummy, tunnelSwitchOn, isLibplacebo);
+			VpvGui::UpdateHdrInferredTransitionState(
+				state, nullptr, false, rawEotf, rawColorspace, showOverlay);
+			return callBuildPushFirst && capture != nullptr ? dlg.BuildPushVideoState() : true;
+		}
+
+		const auto hdrCtx = BuildHdrContext(dlg, state);
+		const bool vpInferredPq = capture != nullptr && capture->valid &&
+			!capture->exactSignal &&
+			hdrCtx.useNewLldvHeuristic &&
+			state.hdrInference.IsInferredPq() &&
+			VpvGui::HdrModesPermitInference(state, hdrCtx) &&
+			!VpvGui::ProfileTunnelClaimsSignal(state, hdrCtx.profileDolbyVisionTunnelOverride, capture);
+
+		// Align Bill's m_newLldvCandidateConfirmed with VP-V's authoritative tracker BEFORE
+		// BuildPushVideoState so an SDR-vetoed or ineligible epoch cannot re-assert EOTF::PQ.
+		if (vpInferredPq)
+		{
+			dlg.m_newLldvCandidateActive = true;
+			dlg.m_newLldvCandidateConfirmed = true;
+		}
+		else
+		{
+			dlg.m_newLldvCandidateConfirmed = false;
+			if (IsBillNewLldvCandidateSignal(capture))
+			{
+				dlg.m_newLldvCandidateActive = true;
+				dlg.m_newLldvCandidateSince = ::GetTickCount();
+			}
+			else
+			{
+				dlg.m_newLldvCandidateActive = false;
+				dlg.m_newLldvCandidateSince = 0;
+			}
+		}
+
+		bool rendererAccepted = true;
+		if (callBuildPushFirst && capture != nullptr)
+			rendererAccepted = dlg.BuildPushVideoState();
+
+		if (!capture || !capture->valid || !dlg.m_builtVideoState || !dlg.m_builtVideoState->valid)
+		{
+			VideoState dummy;
+			VpvGui::EvaluateAndApplyDolbyVisionTunnel(
+				state, capture, dummy, tunnelSwitchOn, isLibplacebo);
+			VpvGui::UpdateHdrInferredTransitionState(
+				state, nullptr, false, rawEotf, rawColorspace, showOverlay);
+			return rendererAccepted;
+		}
+
+		// Bill's VideoState::VideoState(const VideoState&) leaves m_refCount uninitialized
+		// until CComPtr assignment calls AddRef() — never use CComPtr::Attach here.
+		VideoStateComPtr adjusted = new VideoState(*dlg.m_builtVideoState);
+		const bool billHadTunnel = dlg.m_builtVideoState->dolbyVisionTunnel;
+		VpvGui::EvaluateAndApplyDolbyVisionTunnel(
+			state, capture, *adjusted, tunnelSwitchOn, isLibplacebo);
+
+		bool needsPush = false;
+		if (billHadTunnel && !adjusted->dolbyVisionTunnel)
+		{
+			// Tunnel handed off to the normal path: undo Bill's tunnel PQ/BT.2020 synthesis.
+			adjusted->eotf = capture->eotf;
+			adjusted->colorspace = capture->colorspace;
+			if (::IsWindow(dlg.m_colorspaceContainerCombo.GetSafeHwnd()))
+			{
+				const int sel = dlg.m_colorspaceContainerCombo.GetCurSel();
+				if (sel >= 0)
+				{
+					const ColorSpace containerOverride =
+						static_cast<ColorSpace>(dlg.m_colorspaceContainerCombo.GetItemData(sel));
+					if (containerOverride != ColorSpace::UNKNOWN)
+						adjusted->colorspace = containerOverride;
+				}
+			}
+			adjusted->hdrData = capture->hdrData
+				? std::make_shared<HDRData>(*capture->hdrData)
+				: nullptr;
+			needsPush = true;
+		}
+		else if (!billHadTunnel && adjusted->dolbyVisionTunnel)
+		{
+			needsPush = true;
+		}
+
+		const bool effectiveInferredPq = vpInferredPq && !adjusted->dolbyVisionTunnel;
+		if (effectiveInferredPq && adjusted->eotf != EOTF::PQ)
+		{
+			adjusted->eotf = EOTF::PQ;
+			if (!adjusted->hdrData)
+			{
+				adjusted->hdrData = std::make_shared<HDRData>();
+				adjusted->hdrData->displayPrimaryRedX = ColorSpaceToCie1931RedX(ColorSpace::BT_2020);
+				adjusted->hdrData->displayPrimaryRedY = ColorSpaceToCie1931RedY(ColorSpace::BT_2020);
+				adjusted->hdrData->displayPrimaryGreenX = ColorSpaceToCie1931GreenX(ColorSpace::BT_2020);
+				adjusted->hdrData->displayPrimaryGreenY = ColorSpaceToCie1931GreenY(ColorSpace::BT_2020);
+				adjusted->hdrData->displayPrimaryBlueX = ColorSpaceToCie1931BlueX(ColorSpace::BT_2020);
+				adjusted->hdrData->displayPrimaryBlueY = ColorSpaceToCie1931BlueY(ColorSpace::BT_2020);
+				adjusted->hdrData->whitePointX = ColorSpaceToCie1931WpX(ColorSpace::BT_2020);
+				adjusted->hdrData->whitePointY = ColorSpaceToCie1931WpY(ColorSpace::BT_2020);
+				adjusted->hdrData->primariesFilledByVp = true;
+				VpvGui::LldvMetadataContext metaCtx;
+				metaCtx.useNewLldvHeuristic = dlg.m_useNewLldvHeuristic;
+				metaCtx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
+				metaCtx.cliMaxCll = dlg.m_lldvMaxCllOverride;
+				metaCtx.cliMaxFall = dlg.m_lldvMaxFallOverride;
+				metaCtx.cliMasteringMin = dlg.m_lldvMasteringMinLuminanceOverride;
+				metaCtx.cliMasteringMax = dlg.m_lldvMasteringMaxLuminanceOverride;
+				VpvGui::ApplyLldvStaticMetadataToState(metaCtx, *adjusted->hdrData);
+			}
+			needsPush = true;
+		}
+		else if (!effectiveInferredPq && !adjusted->dolbyVisionTunnel &&
+			capture->eotf == EOTF::SDR && adjusted->eotf == EOTF::PQ)
+		{
+			// VP-V vetoed or rejected PQ inference on an SDR capture: restore SDR.
+			adjusted->eotf = EOTF::SDR;
+			adjusted->hdrData = capture->hdrData
+				? std::make_shared<HDRData>(*capture->hdrData)
+				: nullptr;
+			needsPush = true;
+		}
+
+		if (needsPush)
+		{
+			const bool videoStateChanged =
+				adjusted->eotf != dlg.m_builtVideoState->eotf ||
+				adjusted->colorspace != dlg.m_builtVideoState->colorspace ||
+				adjusted->dolbyVisionTunnel != dlg.m_builtVideoState->dolbyVisionTunnel;
+			if (stateAdjustedOut && videoStateChanged)
+				*stateAdjustedOut = true;
+			dlg.m_builtVideoState = adjusted;
+			dlg.m_lastEffectiveEotf = adjusted->eotf;
+			if (::IsWindow(dlg.m_videoEotfText.GetSafeHwnd()))
+			{
+				dlg.m_videoEotfText.SetWindowText(
+					effectiveInferredPq ? VpvGui::InferredEotfDisplayText(state) : ToString(adjusted->eotf));
+			}
+			rendererAccepted = dlg.PushRendererVideoState();
+		}
+		else if (effectiveInferredPq && ::IsWindow(dlg.m_videoEotfText.GetSafeHwnd()))
+		{
+			dlg.m_videoEotfText.SetWindowText(VpvGui::InferredEotfDisplayText(state));
+		}
+
+		VpvGui::UpdateHdrInferredTransitionState(
+			state, dlg.m_builtVideoState.p, effectiveInferredPq, rawEotf, rawColorspace, showOverlay);
+
+		if (allowLldvRestart && effectiveInferredPq)
+		{
+			const auto liveRenderer = LoadLiveRenderer(dlg);
+			if (!liveRenderer || !liveRenderer->SupportsDynamicVideoState() || !rendererAccepted)
+				dlg.ScheduleNewLldvRendererRestart();
+		}
+
+		return rendererAccepted;
+	}
+
 	static VpvGui::HdrVetoUiCallbacks BuildHdrCallbacks(CVideoProcessorDlg& dlg,
-		const std::shared_ptr<IVideoRenderer>& liveRenderer)
+		VpvGuiInternal::DialogState& state,
+		const std::shared_ptr<IVideoRenderer>& liveRenderer,
+		bool* stateAdjustedOut = nullptr)
 	{
 		VpvGui::HdrVetoUiCallbacks cb;
 		cb.renderer = liveRenderer.get();
 		cb.rendererState = dlg.m_rendererState;
-		cb.buildPushVideoState = [&dlg]()
+		cb.buildPushVideoState = [&dlg, &state, stateAdjustedOut]()
 		{
-			return dlg.BuildPushVideoState();
+			return Detail::ReconcileHdrInferenceAndTunnel(dlg, state, true, false, stateAdjustedOut);
 		};
 		cb.buildHdrVetoSdrState = [&dlg]() -> VideoStateComPtr
 		{
@@ -828,12 +1088,16 @@ struct VpvGuiHost::Detail
 			// until CComPtr assignment calls AddRef() — never use CComPtr::Attach here.
 			VideoStateComPtr sdr = new VideoState(*dlg.m_builtVideoState);
 			sdr->eotf = EOTF::SDR;
+			if (!dlg.m_captureDeviceVideoState || !dlg.m_captureDeviceVideoState->hdrData)
+				sdr->hdrData.reset();
 			return sdr;
 		};
 		cb.cancelLldvRestartTimer = [&dlg]()
 		{
 			if (dlg.GetSafeHwnd())
 				dlg.KillTimer(LLDV_CHANGE_RESTART_TIMER_ID);
+			dlg.m_lldvChangeRestartDelaySeconds = -1;
+			dlg.m_lldvRestartPending = false;
 		};
 		cb.requestRendererRestart = [&dlg]()
 		{
@@ -987,9 +1251,22 @@ struct VpvGuiHost::Detail
 			RefreshProfilesForRuleVariables(dlg, state, refreshReason);
 		};
 		VpvGui::PublishDelta6RuntimeSettings(state, host);
+		VpvGui::UpdateHdrVetoMeasurement(state, BuildHdrContext(dlg, state));
+		bool stateAdjusted = false;
+		ReconcileHdrInferenceAndTunnel(dlg, state, false, false, &stateAdjusted);
+		if (stateAdjusted)
+			dlg.RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
 		ReloadVpvAccelerators(config, state.vpvAccelerators);
 		SyncVpvGlobalShortcuts(dlg, state);
-		SyncRuleVariablesToRenderer(state, host.liveRenderer.get());
+		if (!state.dvTunnelOriginalPathway.load(std::memory_order_acquire))
+		{
+			SyncRuleVariablesToRenderer(state, host.liveRenderer.get());
+		}
+		else
+		{
+			state.lastSyncedRuleVarsRenderer = nullptr;
+			state.lastSyncedRuleVarsSerialized.clear();
+		}
 		SyncQueueDelayBudget(dlg, state, host.liveRenderer.get(), &config);
 		VpvGuiInternal::ClearStagedExtensionSettings(state);
 
@@ -1086,6 +1363,9 @@ struct VpvGuiHost::Detail
 			NoteLiveReloadRejected(dlg, state, error);
 			return false;
 		}
+		state.lastAcceptedVpvConfig = fresh;
+		state.hasLastAcceptedVpvConfig = true;
+		state.lastAcceptedUsingSidecar = usingSidecar;
 		PublishLiveVpvConfig(dlg, state, fresh, reason);
 		NoteLiveReloadAccepted(dlg, state);
 		return true;
@@ -1198,25 +1478,64 @@ struct VpvGuiHost::Detail
 		state->observedRendererGeneration = currentGen;
 
 		PollWatchedVpvConfig(dlg, *state);
-		SyncRuleVariablesToRenderer(*state, liveRenderer.get());
+		const bool originalPath = state->dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		bool ruleVarsSynced = false;
+		if (!originalPath)
+		{
+			ruleVarsSynced = SyncRuleVariablesToRenderer(*state, liveRenderer.get());
+		}
+		else
+		{
+			state->lastSyncedRuleVarsRenderer = nullptr;
+			state->lastSyncedRuleVarsSerialized.clear();
+		}
 		SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
+		if (ruleVarsSynced && liveRenderer && !dlg.m_wantToTerminate)
+		{
+			if (const auto snapshot = dlg.m_profileRuntime.GetSnapshot())
+				ApplySnapshotToRenderer(dlg, liveRenderer.get(), *snapshot, "vpv-rule-vars-sync", false);
+		}
 
 		const ULONGLONG now = GetTickCount64();
 		const auto refreshProfiles = [&dlg, state](const char* reason)
 		{
 			RefreshProfilesForRuleVariables(dlg, *state, reason);
 		};
-		VpvGui::PollAmbientSensorOnTimer(*state, refreshProfiles);
-		VpvGui::UpdateContentIntent(*state, liveRenderer.get(), dlg.m_rendererState,
-			"timer", refreshProfiles);
-		VpvGui::UpdateIntentInterpreter(*state, liveRenderer.get(), dlg.m_rendererState);
+		if (!originalPath)
+		{
+			VpvGui::PollAmbientSensorOnTimer(*state, refreshProfiles);
+			VpvGui::UpdateContentIntent(*state, liveRenderer.get(), dlg.m_rendererState,
+				"timer", refreshProfiles);
+			VpvGui::UpdateIntentInterpreter(*state, liveRenderer.get(), dlg.m_rendererState);
 
-		const bool hdrInferredBefore = state->hdrInferredApplied;
-		const auto hdrCtx = BuildHdrContext(dlg, *state);
-		const auto hdrCb = BuildHdrCallbacks(dlg, liveRenderer);
-		VpvGui::PollHdrInferenceCandidateOnTimer(*state, hdrCtx, hdrCb);
-		if (state->hdrInferredApplied != hdrInferredBefore)
-			RefreshProfilesForRuleVariables(dlg, *state, "hdr-inferred");
+			const bool hdrInferredBefore = state->hdrInferredApplied;
+			bool stateAdjusted = false;
+			const auto hdrCtx = BuildHdrContext(dlg, *state);
+			const auto hdrCb = BuildHdrCallbacks(dlg, *state, liveRenderer, &stateAdjusted);
+			const bool newlyInferred =
+				VpvGui::PollHdrInferenceCandidateOnTimer(*state, hdrCtx, hdrCb);
+			ReconcileHdrInferenceAndTunnel(dlg, *state, newlyInferred, newlyInferred, &stateAdjusted);
+			if (state->hdrInferredApplied != hdrInferredBefore)
+				RefreshProfilesForRuleVariables(dlg, *state, "hdr-inferred");
+			else if (stateAdjusted)
+			{
+				dlg.RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+				SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
+			}
+		}
+		else
+		{
+			state->contentStatus = ContentIntentStatus();
+			state->contentValue.clear();
+			state->intentStatus = IntentStatus();
+			if (state->hdrVetoMeasure.load(std::memory_order_acquire) ||
+				state->hdrInferredApplied ||
+				state->dvTunnelHandoffProbe.load(std::memory_order_acquire))
+			{
+				VpvGui::UpdateHdrVetoMeasurement(*state, BuildHdrContext(dlg, *state));
+				ReconcileHdrInferenceAndTunnel(dlg, *state, false, false);
+			}
+		}
 
 		VpvGui::StatusPollContext statusCtx;
 		statusCtx.renderer = liveRenderer.get();
@@ -1324,13 +1643,6 @@ struct VpvGuiHost::Detail
 				DispatchVpCommandOnDialog(*dlg, cmd);
 				return 0;
 			}
-			if (cmd == ID_COMMAND_TOGGLE_NO_UI)
-			{
-				const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
-				if (const auto state = VpvGuiInternal::FindState(dlg))
-					SyncVpvGlobalShortcuts(*dlg, *state);
-				return res;
-			}
 			break;
 		}
 		case WM_MESSAGE_CONFIGURATION_RPC_REQUEST:
@@ -1371,22 +1683,38 @@ struct VpvGuiHost::Detail
 			if (const auto state = VpvGuiInternal::FindState(dlg))
 			{
 				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
 				const auto liveRenderer = LoadLiveRenderer(*dlg);
 				const LRESULT res = VpvGui::HandleHdrInferencePictureMessage(*state, wParam,
 					BuildHdrContext(*dlg, *state),
-					BuildHdrCallbacks(*dlg, liveRenderer));
+					BuildHdrCallbacks(*dlg, *state, liveRenderer, &stateAdjusted));
 				if (state->hdrInferredApplied != hdrBefore)
 					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg->RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					SyncQueueDelayBudget(*dlg, *state, liveRenderer.get());
+				}
 				return res;
 			}
 			return 0;
 		case VpvGui::kWmDvTunnelHandoff:
 			if (const auto state = VpvGuiInternal::FindState(dlg))
 			{
+				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
 				const auto liveRenderer = LoadLiveRenderer(*dlg);
-				return VpvGui::HandleDvTunnelHandoffMessage(*state, wParam,
+				const LRESULT res = VpvGui::HandleDvTunnelHandoffMessage(*state, wParam,
 					BuildHdrContext(*dlg, *state),
-					BuildHdrCallbacks(*dlg, liveRenderer));
+					BuildHdrCallbacks(*dlg, *state, liveRenderer, &stateAdjusted));
+				if (state->hdrInferredApplied != hdrBefore)
+					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg->RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					SyncQueueDelayBudget(*dlg, *state, liveRenderer.get());
+				}
+				return res;
 			}
 			return 0;
 		case WM_QUERYENDSESSION:
@@ -1410,6 +1738,12 @@ struct VpvGuiHost::Detail
 				OnOneSecondTimer(*dlg);
 				return 0;
 			}
+			if (wParam == TIMER_ID_1SECOND)
+			{
+				if (const auto state = VpvGuiInternal::FindState(dlg))
+					SuppressBillLldvConfirmationIfNeeded(*dlg, *state);
+				break;
+			}
 			if (wParam == CONFIGURATION_LIVE_APPLY_TIMER_ID)
 			{
 				const LRESULT res = ::DefSubclassProc(hwnd, message, wParam, lParam);
@@ -1418,6 +1752,35 @@ struct VpvGuiHost::Detail
 				return res;
 			}
 			break;
+		case WM_MESSAGE_CAPTURE_DEVICE_VIDEO_STATE_CHANGE:
+		{
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+				SuppressBillLldvConfirmationIfNeeded(*dlg, *state);
+			const LRESULT result = ::DefSubclassProc(hwnd, message, wParam, lParam);
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
+				const auto hdrCtx = BuildHdrContext(*dlg, *state);
+				bool effectiveChanged = false;
+				const int eventCode = VpvGui::RefreshNewLldvCandidateEvent(*state, hdrCtx, &effectiveChanged);
+				const bool newlyInferred =
+					(eventCode == static_cast<int>(HdrInferenceEvent::Inferred) ||
+					 (eventCode == static_cast<int>(HdrInferenceEvent::NewEpoch) &&
+					  effectiveChanged && state->hdrInference.IsInferredPq())) &&
+					VpvGui::HdrModesPermitInference(*state, hdrCtx);
+				ReconcileHdrInferenceAndTunnel(*dlg, *state, false, newlyInferred, &stateAdjusted);
+				if (state->hdrInferredApplied != hdrBefore)
+					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg->RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					const auto liveRenderer = LoadLiveRenderer(*dlg);
+					SyncQueueDelayBudget(*dlg, *state, liveRenderer.get());
+				}
+			}
+			return result;
+		}
 		case WM_MESSAGE_CAPTURE_DEVICE_CARD_STATE_CHANGE:
 		{
 			// AddRef BEFORE DefSubclassProc because Bill's handler takes ownership via
@@ -1463,6 +1826,14 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 	state->watchedConfig.watchedPath = effectivePath;
 	state->watchedConfig.usingSidecar = usingSidecar;
 	StatFileStamp(effectivePath, state->watchedConfig.writeTime, state->watchedConfig.fileSize);
+	if (startupConfigLoaded)
+	{
+		state->lastAcceptedVpvConfig = startupConfig;
+		state->hasLastAcceptedVpvConfig = true;
+		state->lastAcceptedUsingSidecar = usingSidecar;
+	}
+	state->startupHideUi = dlg.m_hideUI;
+	state->startupHideUiLatched = true;
 
 	const auto liveRenderer = Detail::LoadLiveRenderer(dlg);
 	state->observedLiveRenderer = liveRenderer.get();
@@ -1494,7 +1865,8 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		HdrInferenceChoice::StartupLine(false, hc), false, liveRenderer);
 	Detail::ReloadVpvAccelerators(startupConfig, state->vpvAccelerators);
 	Detail::SyncVpvGlobalShortcuts(dlg, *state);
-	Detail::SyncRuleVariablesToRenderer(*state, liveRenderer.get());
+	if (!state->dvTunnelOriginalPathway.load(std::memory_order_acquire))
+		Detail::SyncRuleVariablesToRenderer(*state, liveRenderer.get());
 	Detail::SyncQueueDelayBudget(dlg, *state, liveRenderer.get(),
 		startupConfigLoaded ? &startupConfig : nullptr);
 

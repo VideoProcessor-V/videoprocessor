@@ -513,11 +513,20 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 			m_lastFallbackWhy = "previous frame unkeyed";
 			m_lastUsedFallback = true;
 		}
-		else if (sequence <= m_previousSequence)
+		else if (sequence < m_previousSequence)
 		{
 			++m_fallbackCutCount;
-			m_lastFallbackWhy = "renderer sequence reset or repeated";
+			m_lastFallbackWhy = "renderer sequence reset";
 			m_lastUsedFallback = true;
+		}
+		else if (sequence == m_previousSequence)
+		{
+			// Unchanged latestSealed: no new U7 frame has been sealed since the prior poll;
+			// report no cut without raising a spurious sequence-reset fallback.
+			answered = true;
+			cut = false;
+			m_lastFallbackWhy = nullptr;
+			m_lastUsedFallback = false;
 		}
 		else
 		{

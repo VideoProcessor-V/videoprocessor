@@ -497,6 +497,7 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 	sourceAutoActive.store(false, std::memory_order_release);
 	vpv.sourceAnalysis.sourceMonitor.SyncSceneDemand(this, false);   // Original pathway: the U7 raise is withdrawn
 	vectorEngine.SyncSceneDemand(this, false);   // and the motion cut veto's
+	HdrInference::SyncSceneDemand(this, false);   // and the HDR SDR veto's
 	if (sourceRebase.Kernel() != -1)
 		sourceRebase.SetKernel(-1);
 	if (vpv.sourceAnalysis.sourceMonitorSequence != 0)

@@ -182,24 +182,15 @@ void VpvRpcSidecarServer::Stop()
 	const uintptr_t listener = listener_.exchange(static_cast<uintptr_t>(-1));
 	if (listener != static_cast<uintptr_t>(-1))
 		closesocket(static_cast<SOCKET>(listener));
-	SOCKET activeClient = INVALID_SOCKET;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if (activeClient_ != static_cast<uintptr_t>(-1))
-		{
-			activeClient = static_cast<SOCKET>(activeClient_);
-			activeClient_ = static_cast<uintptr_t>(-1);
-		}
+			shutdown(static_cast<SOCKET>(activeClient_), SD_BOTH);
 		for (auto& entry : pending_)
 		{
 			if (entry.second && entry.second->completion)
 				::SetEvent(static_cast<HANDLE>(entry.second->completion));
 		}
-	}
-	if (activeClient != INVALID_SOCKET)
-	{
-		shutdown(activeClient, SD_BOTH);
-		closesocket(activeClient);
 	}
 	if (worker_.joinable())
 		worker_.join();
@@ -361,17 +352,12 @@ void VpvRpcSidecarServer::Run()
 			if (shouldHandle)
 			{
 				HandleClient(static_cast<uintptr_t>(client));
-				SOCKET toClose = INVALID_SOCKET;
 				{
 					std::lock_guard<std::mutex> lock(mutex_);
 					if (activeClient_ == static_cast<uintptr_t>(client))
-					{
 						activeClient_ = static_cast<uintptr_t>(-1);
-						toClose = client;
-					}
 				}
-				if (toClose != INVALID_SOCKET)
-					closesocket(toClose);
+				closesocket(client);
 			}
 			else
 			{

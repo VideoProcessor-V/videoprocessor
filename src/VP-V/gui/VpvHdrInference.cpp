@@ -262,7 +262,8 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 	const VideoStateComPtr& state,
 	const VideoFrame& frame,
 	uint64_t generation,
-	IVideoRenderer* renderer)
+	IVideoRenderer* renderer,
+	bool beforeIngress)
 {
 	// Catch #3c: never run SDR veto on Original pathway or Bill exactSignal.
 	if (s.dvTunnelOriginalPathway.load(std::memory_order_acquire) || !state || !state->valid ||
@@ -312,73 +313,82 @@ VideoStateComPtr MeasureHdrVetoPicture(VpvGuiInternal::DialogState& s,
 		// BLOCKER-2: NEVER pass raw capture driver frame.GetCounter() as
 		// renderer sourceSequence. Translate (counter, timestamp) to the
 		// renderer-local sourceSequence recorded at Ingress inside the renderer DLL.
-		// HI-3: resolved while armed too (the only time a cut matters); the local law remains only when
-		// resolution fails (rendererSequence stays 0: a truly unkeyed frame).
-		// D2 #6: on the capture thread, the frame that just entered Ingress has not been sealed by
-		// the render thread yet. Clamp the U7 query sequence to the renderer's latest sealed scene
-		// sequence (<= rendererSequence) so we never burn futile misses against unsealed frames.
-		Vpv::IVpvHdrVetoScene* const sceneAbi = Vpv::Query<Vpv::IVpvHdrVetoScene>(renderer);
-		uint64_t rendererSequence = 0;
-		if (sceneAbi)
-		{
-			sceneAbi->ResolveCaptureSequence(
-				frame.GetCounter(),
-				static_cast<int64_t>(frame.GetTimingTimestamp()),
-				rendererSequence);
-		}
-		else if (!renderer)
-		{
-			VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
-				frame.GetCounter(),
-				static_cast<int64_t>(frame.GetTimingTimestamp()),
-				rendererSequence);
-		}
+		// D2 #7: when beforeIngress is true (armed pre-render seam), this frame has not entered
+		// Ingress yet, so ResolveCaptureSequence is guaranteed to miss — go straight to explicit
+		// pre-Ingress local cut evaluation so the cut frame switches cleanly before render.
+		// Otherwise (post-render), clamp the U7 query sequence to the renderer's latest sealed
+		// scene sequence (<= rendererSequence) so we never burn futile misses against unsealed frames.
 		HdrVetoCaptureGate::Observation observed;
-		if (sceneAbi)
+		if (beforeIngress)
 		{
-			struct AbiSceneReaderCtx
-			{
-				Vpv::IVpvHdrVetoScene* abi = nullptr;
-				uint64_t latestSealed = 0;
-			};
-			uint64_t storeDepth = 0;
-			const uint64_t latestSealed = sceneAbi->LatestSealedSceneSequence(&storeDepth);
-			uint64_t querySequence = 0;
-			const char* unsealedWhy = nullptr;
-			if (rendererSequence > 0)
-			{
-				if (latestSealed > 0)
-					querySequence = latestSealed < rendererSequence ? latestSealed : rendererSequence;
-				else
-					unsealedWhy = "u7 scene not yet sealed";
-			}
-			AbiSceneReaderCtx readerCtx{ sceneAbi, latestSealed };
-			const auto abiReader = [](void* rawCtx, uint64_t seq, bool& cutOut, const char** whyOut) -> bool
-			{
-				const auto* c = static_cast<const AbiSceneReaderCtx*>(rawCtx);
-				if (!c || !c->abi)
-				{
-					if (whyOut) *whyOut = "no frame analysis store";
-					return false;
-				}
-				if (c->latestSealed == 0 || seq > c->latestSealed)
-				{
-					if (whyOut) *whyOut = "u7 scene not sealed for frame";
-					return false;
-				}
-				if (!c->abi->PeekSceneCut(seq, cutOut))
-				{
-					if (whyOut) *whyOut = "u7 scene not sealed for frame";
-					return false;
-				}
-				return true;
-			};
 			observed = s.hdrVetoGate.Observe(
-				generation, stats, querySequence, abiReader, &readerCtx, storeDepth, unsealedWhy);
+				generation, stats, 0, nullptr, nullptr, 0,
+				"armed before renderer ingress (u7 not yet sealed)");
 		}
 		else
 		{
-			observed = s.hdrVetoGate.Observe(generation, stats, rendererSequence);
+			Vpv::IVpvHdrVetoScene* const sceneAbi = Vpv::Query<Vpv::IVpvHdrVetoScene>(renderer);
+			uint64_t rendererSequence = 0;
+			if (sceneAbi)
+			{
+				sceneAbi->ResolveCaptureSequence(
+					frame.GetCounter(),
+					static_cast<int64_t>(frame.GetTimingTimestamp()),
+					rendererSequence);
+			}
+			else if (!renderer)
+			{
+				VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
+					frame.GetCounter(),
+					static_cast<int64_t>(frame.GetTimingTimestamp()),
+					rendererSequence);
+			}
+			if (sceneAbi)
+			{
+				struct AbiSceneReaderCtx
+				{
+					Vpv::IVpvHdrVetoScene* abi = nullptr;
+					uint64_t latestSealed = 0;
+				};
+				uint64_t storeDepth = 0;
+				const uint64_t latestSealed = sceneAbi->LatestSealedSceneSequence(&storeDepth);
+				uint64_t querySequence = 0;
+				const char* unsealedWhy = nullptr;
+				if (rendererSequence > 0)
+				{
+					if (latestSealed > 0)
+						querySequence = latestSealed < rendererSequence ? latestSealed : rendererSequence;
+					else
+						unsealedWhy = "u7 scene not yet sealed";
+				}
+				AbiSceneReaderCtx readerCtx{ sceneAbi, latestSealed };
+				const auto abiReader = [](void* rawCtx, uint64_t seq, bool& cutOut, const char** whyOut) -> bool
+				{
+					const auto* c = static_cast<const AbiSceneReaderCtx*>(rawCtx);
+					if (!c || !c->abi)
+					{
+						if (whyOut) *whyOut = "no frame analysis store";
+						return false;
+					}
+					if (c->latestSealed == 0 || seq > c->latestSealed)
+					{
+						if (whyOut) *whyOut = "u7 scene not sealed for frame";
+						return false;
+					}
+					if (!c->abi->PeekSceneCut(seq, cutOut))
+					{
+						if (whyOut) *whyOut = "u7 scene not sealed for frame";
+						return false;
+					}
+					return true;
+				};
+				observed = s.hdrVetoGate.Observe(
+					generation, stats, querySequence, abiReader, &readerCtx, storeDepth, unsealedWhy);
+			}
+			else
+			{
+				observed = s.hdrVetoGate.Observe(generation, stats, rendererSequence);
+			}
 		}
 		message->observation.cut = observed.cut;
 		message->gridDifference = observed.gridDifference;
@@ -630,6 +640,14 @@ void ApplyHdrInferenceVetoEvent(VpvGuiInternal::DialogState& s,
 	s.newLldvCandidateConfirmed = s.hdrInference.IsInferredPq();
 	s.newLldvCandidateActive = s.hdrInference.IsCandidate();
 	UpdateHdrVetoMeasurement(s, ctx);
+	const std::string rawEotf = ctx.captureState && ctx.captureState->valid
+		? std::string(CStringA(ToString(ctx.captureState->eotf)).GetString())
+		: std::string("unknown");
+	const std::string rawColorspace = ctx.captureState && ctx.captureState->valid
+		? std::string(CStringA(ToString(ctx.captureState->colorspace)).GetString())
+		: std::string("unknown");
+	UpdateHdrInferredTransitionState(
+		s, nullptr, false, rawEotf, rawColorspace, callbacks.showOverlay);
 	if (!effectiveChanged)
 		return;
 	if (callbacks.cancelLldvRestartTimer)
@@ -788,6 +806,7 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 				s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 			}
 			s.dvTunnelHandoffProbe.store(false, std::memory_order_release);
+			s.lastDvTunnelDiagnostic.clear();
 		}
 		return;
 	}
@@ -802,6 +821,7 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 		{
 			s.dvTunnelHandedOff = false;
 			s.dvTunnelHandoffProbe.store(false, std::memory_order_release);
+			s.lastDvTunnelDiagnostic.clear();
 		}
 		return;
 	}
@@ -826,25 +846,36 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 			s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 		}
 		s.dvTunnelHandoffProbe.store(probeHandoff, std::memory_order_release);
-		if (tunnelGate.handedOff && DolbyVisionTunnelGateWouldOpen(tunnelGate))
-		{
-			DebugLog::Log(
-				"Dolby Vision RGB tunnel: signal handed to the normal path (not a tunnel; dv_tunnel_handoff): %s",
-				s.dvTunnelHandoffReason.c_str());
-		}
 	}
+	std::string dvTunnelDiagnostic;
 	if (videoState.dolbyVisionTunnel)
 	{
 		ApplyDolbyVisionTunnelSourceState(videoState);
-		DebugLog::Log(
-			"Dolby Vision RGB tunnel: effective source %s/12-bit 4:2:2 PQ BT.2020",
-			CStringA(ToString(videoState.videoFrameEncoding)).GetString());
+		dvTunnelDiagnostic =
+			std::string("Dolby Vision RGB tunnel: effective source ") +
+			CStringA(ToString(videoState.videoFrameEncoding)).GetString() +
+			"/12-bit 4:2:2 PQ BT.2020";
+	}
+	else if (tunnelGate.handedOff && DolbyVisionTunnelGateWouldOpen(tunnelGate))
+	{
+		dvTunnelDiagnostic =
+			"Dolby Vision RGB tunnel: signal handed to the normal path (not a tunnel; dv_tunnel_handoff): " +
+			s.dvTunnelHandoffReason;
 	}
 	else if (tunnelSwitchOn && !tunnelGate.handedOff)
 	{
-		DebugLog::Log(
-			"Dolby Vision RGB tunnel: requires VP Renderer and byte-preserving ARGB/BGRA/R210 SDR capture (bytes_preserved=%d)",
-			captureState->rgbTunnelBytesPreserved ? 1 : 0);
+		dvTunnelDiagnostic =
+			std::string("Dolby Vision RGB tunnel: requires VP Renderer and byte-preserving ARGB/BGRA/R210 SDR capture (bytes_preserved=") +
+			(captureState->rgbTunnelBytesPreserved ? "1" : "0") + ")";
+	}
+	if (!s.hdrVetoPreviewing)
+	{
+		if (dvTunnelDiagnostic != s.lastDvTunnelDiagnostic)
+		{
+			if (!dvTunnelDiagnostic.empty())
+				DebugLog::Log("%s", dvTunnelDiagnostic.c_str());
+			s.lastDvTunnelDiagnostic = dvTunnelDiagnostic;
+		}
 	}
 }
 

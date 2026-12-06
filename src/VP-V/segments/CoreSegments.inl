@@ -97,6 +97,18 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 				outputMerger->Release();
 		}
 		ReleaseDejudder();
+		{
+			std::lock_guard<std::mutex> guard(dejudderStatusMutex);
+			dejudderStatus.clear();
+		}
+		{
+			auto& ledIntent = vpv.led.intent;
+			std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
+			ledIntent.intentBlackPublished = BlackIntentMode::Off;
+			ledIntent.blackIntentStatus = {};
+			ledIntent.intentDisplayPublished = false;
+			ledIntent.displayIntentStatus = {};
+		}
 		tdHost.Release();
 		{
 			std::lock_guard<std::mutex> guard(shaderStatusMutex);

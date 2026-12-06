@@ -203,7 +203,8 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 	const std::tuple<const char*, bool, bool*> entries[] = {
 		std::make_tuple("stats_overlay", false, &s.statsOverlayConfigured),
 		std::make_tuple("use_frame_queue", true, &s.useFrameQueueConfigured),
-		std::make_tuple("queue_auto_reset", true, &s.queueAutoResetConfigured)
+		std::make_tuple("queue_auto_reset", true, &s.queueAutoResetConfigured),
+		std::make_tuple("renderer_failure_keep_fullscreen", true, &s.rendererFailureKeepFullscreen)
 	};
 	for (const auto& entry : entries)
 	{
@@ -214,15 +215,29 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 			DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
 		}
 	}
+	bool newlldvSdrVeto = true;
+	delta6Error.clear();
+	if (!ReadGeneralBoolean(profileConfig, "newlldv_sdr_veto", true, newlldvSdrVeto, delta6Error))
+		DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
+	EnableHdrInferenceSdrVeto(s, newlldvSdrVeto);
+
+	bool dvTunnelHandoff = true;
+	delta6Error.clear();
+	if (!ReadGeneralBoolean(profileConfig, "dv_tunnel_handoff", true, dvTunnelHandoff, delta6Error))
+		DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
+	EnableDolbyVisionTunnelHandoff(s, dvTunnelHandoff);
+
 	statsOverlayRequestedVisibleOut = s.statsOverlayConfigured;
+	const bool originalPathway = HdrInferenceChoice::FromConfig(profileConfig).originalPathway;
+	s.dvTunnelOriginalPathway.store(originalPathway, std::memory_order_release);
 	{
 		std::string ambientError;
 		if (!Ambient::Read(profileConfig, s.ambientConfigured, ambientError))
 			DebugLog::Log("Room lights retained defaults: %s", ambientError.c_str());
 		s.ambientState.Configure(s.ambientConfigured);
 		ConfigureAmbientSensor(s);
-		s.ambientValue = CurrentAmbientValue(s);
-		if (s.ambientConfigured.mode != Ambient::Mode::Off)
+		s.ambientValue = originalPathway ? std::string() : CurrentAmbientValue(s);
+		if (!originalPathway && s.ambientConfigured.mode != Ambient::Mode::Off)
 		{
 			DebugLog::Log("Room lights: %s (%s)",
 				s.ambientValue.c_str(), Ambient::Name(s.ambientConfigured.mode));
@@ -232,7 +247,6 @@ void LoadStartupDialogSettings(VpvGuiInternal::DialogState& s,
 		std::string toastError;
 		if (!ReadActivityToastConfig(profileConfig, s.activityToastConfigured, toastError))
 			DebugLog::Log("Activity toast settings retained defaults: %s", toastError.c_str());
-		const bool originalPathway = HdrInferenceChoice::FromConfig(profileConfig).originalPathway;
 		s.activityToast.ApplyConfigured(
 			s.activityToastConfigured, originalPathway, liveRenderer, true);
 		bool recoverFaults = true;
@@ -285,7 +299,11 @@ bool StageDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 		!ReadGeneralBoolean(config, "magewell_recover_faults", true,
 			s.stagedDelta6.magewellRecoverFaults, error) ||
 		!ReadGeneralBoolean(config, "capture_display_fixes", true,
-			s.stagedDelta6.captureDisplayFixes, error))
+			s.stagedDelta6.captureDisplayFixes, error) ||
+		!ReadGeneralBoolean(config, "newlldv_sdr_veto", true,
+			s.stagedDelta6.newlldvSdrVeto, error) ||
+		!ReadGeneralBoolean(config, "dv_tunnel_handoff", true,
+			s.stagedDelta6.dvTunnelHandoff, error))
 		return false;
 	if (!Ambient::Read(config, s.stagedAmbient, error))
 		return false;
@@ -323,23 +341,6 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 			host.requestRendererRestart();
 		}
 	}
-	// Stage 9: a changed [ambient] takes effect now and ends the room_lights
-	// key override.
-	if (!(s.stagedAmbient == s.ambientConfigured))
-	{
-		s.ambientConfigured = s.stagedAmbient;
-		s.ambientState.Configure(s.ambientConfigured);
-		ConfigureAmbientSensor(s);
-		s.ambientOverride = false;
-		s.keyOverrides.erase("room lights");
-		UpdateAmbient(s, "ambient-settings", host.refreshProfiles);
-	}
-	if (s.stagedDelta6.queueAutoReset != s.queueAutoResetConfigured)
-	{
-		s.queueAutoResetConfigured = s.stagedDelta6.queueAutoReset;
-		if (host.syncQueueAutoResetCheck)
-			host.syncQueueAutoResetCheck(s.queueAutoResetConfigured);
-	}
 	if (host.stagedConfiguration)
 	{
 		const auto hc = HdrInferenceChoice::FromConfig(*host.stagedConfiguration);
@@ -349,7 +350,39 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 			HdrInferenceChoice::StartupLine(true, hc),
 			HdrInferenceChoice::StartupLine(false, hc), false, host.liveRenderer);
 	}
+	if (s.stagedDelta6.newlldvSdrVeto != s.hdrInferenceSdrVeto)
+		EnableHdrInferenceSdrVeto(s, s.stagedDelta6.newlldvSdrVeto);
+	if (s.stagedDelta6.dvTunnelHandoff != s.dvTunnelHandoffEnabled)
+		EnableDolbyVisionTunnelHandoff(s, s.stagedDelta6.dvTunnelHandoff);
 	const bool originalPath = s.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+	// Stage 9: a changed [ambient] takes effect now and ends the room_lights
+	// key override (after pathway update so Original never starts the sensor).
+	if (!(s.stagedAmbient == s.ambientConfigured))
+	{
+		s.ambientConfigured = s.stagedAmbient;
+		s.ambientState.Configure(s.ambientConfigured);
+		ConfigureAmbientSensor(s);
+		s.ambientOverride = false;
+		s.keyOverrides.erase("room lights");
+		if (!originalPath)
+			UpdateAmbient(s, "ambient-settings", host.refreshProfiles);
+		else
+			s.ambientValue.clear();
+	}
+	else
+	{
+		ConfigureAmbientSensor(s);
+		if (originalPath)
+			s.ambientValue.clear();
+		else if (s.ambientValue.empty() && s.ambientConfigured.mode != Ambient::Mode::Off)
+			UpdateAmbient(s, "ambient-settings", host.refreshProfiles);
+	}
+	if (s.stagedDelta6.queueAutoReset != s.queueAutoResetConfigured)
+	{
+		s.queueAutoResetConfigured = s.stagedDelta6.queueAutoReset;
+		if (host.syncQueueAutoResetCheck)
+			host.syncQueueAutoResetCheck(s.queueAutoResetConfigured);
+	}
 	if (s.stagedActivityToast != s.activityToastConfigured)
 	{
 		const bool modeChanged = s.stagedActivityToast.mode != s.activityToastConfigured.mode;
