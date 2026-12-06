@@ -25,6 +25,9 @@ namespace VpLaneProducts
 	constexpr size_t kP11CoverageTerm = 4;     // re_s4 = (in_pic, off_share, vis, N)
 	struct P11BandTextures { pl_tex s2 = nullptr; pl_tex s4 = nullptr; bool hasBands = false; };
 	P11BandTextures ExtractP11BandTextures(const VpSkeleton::AcquireResult& res);
+	// Test-only seam for synthetic P11 memo rigs that bypass RegionStatsKernel::Step (keeps LN-2 fail-closed in production).
+	void RecordP11SlotBandsForTest(const void* s2, bool hasBands);
+	void ForgetP11SlotBandsForTest(const void* s2);
 
 	class RegionStatsKernel : public IProductKernel
 	{

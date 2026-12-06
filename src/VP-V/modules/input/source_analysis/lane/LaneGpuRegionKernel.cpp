@@ -81,8 +81,7 @@ namespace VpLaneProducts
 		P11BandTextures out;
 		if (!res.Ok() || !res.gpu.Valid())
 			return out;
-		const bool fromLaneSet = (res.gpu.textureSet != nullptr && res.gpu.index >= 0);
-		if (fromLaneSet)
+		if (res.gpu.textureSet != nullptr && res.gpu.index >= 0)
 		{
 			const auto* set11 = static_cast<const GpuProductTextures*>(res.gpu.textureSet);
 			const size_t idx = static_cast<size_t>(res.gpu.index);
@@ -101,8 +100,24 @@ namespace VpLaneProducts
 		if (out.s4 != nullptr && (!out.s4->params.sampleable || out.s4->params.w <= 0 || out.s4->params.h <= 0
 			|| out.s4->params.format == nullptr || out.s4->params.format->num_components < 4))
 			out.s4 = nullptr;
-		out.hasBands = out.s2 != nullptr && (fromLaneSet ? LookupSlotHasBands(out.s2) : true);
+		out.hasBands = out.s2 != nullptr && LookupSlotHasBands(out.s2);
 		return out;
+	}
+
+	void RecordP11SlotBandsForTest(const void* s2, bool hasBands)
+	{
+		if (s2 == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(SlotBandsMutex());
+		SlotBandsRegistry()[s2] = hasBands;
+	}
+
+	void ForgetP11SlotBandsForTest(const void* s2)
+	{
+		if (s2 == nullptr)
+			return;
+		std::lock_guard<std::mutex> lock(SlotBandsMutex());
+		SlotBandsRegistry().erase(s2);
 	}
 
 	struct RegionStatsKernel::P16Pool
