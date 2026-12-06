@@ -410,7 +410,7 @@ def selftest_failures():
         rc, text = run_all(root, [("warns", "warns.py", [], False)])
         check("a COMPLIANCE-WARN line with exit 0 is WARN, not PASS",
               rc == 0 and "warns             WARN" in text and "0 pass" in text and "1 warn" in text and "-- warns COMPLIANCE-WARN" in text)
-        check("every summary names the NOT CHECKED P-ids", "NOT CHECKED: F4, F10 (no checker exists)" in text)
+        check("every summary names the NOT CHECKED P-ids", "NOT CHECKED: F1, F4, F10 (no checker exists)" in text)
         check("record_hygiene is never a run entry", all(t_[0] != "record_hygiene" for t_ in TOOLS + FULL_SCAN_TOOLS))
         out = os.path.join(root, "out", "summary.txt")
         run_all(root, t("ok"), out=out)

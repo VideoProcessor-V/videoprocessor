@@ -68,7 +68,7 @@ SITES = [
      "what": "camera labels read a field other than the P7 pool entry's fit field (CameraLink::FitEntryOf)",
      # gate-15a-D4 RETARGET (unseeded): any second field read in the label fill / producer files. NO wide: FlowOf / SeedFieldOf
      # are legitimate in CameraExtension.cpp.
-     "re": r"\bm_link\.FieldOf\s*\(|\bVerifiedField\b|\bLiveFrom\s*\(|\bSeedFieldOf\s*\(|\bFlowOf\s*\(|(\.|->)\s*Field\s*\(\s*\)"
+     "re": r"\bm_link\.FieldOf\s*\(|\bVerifiedField\b|\bLiveFrom\s*\(|\b(?:Camera)?SeedFieldOf\s*\(|\b(?:Camera)?FlowOf\s*\(|(\.|->)\s*Field\s*\(\s*\)"
            r"|\bP3FieldSet\b|\bAcquire\s*\(\s*(VpSkeleton::)?kP3AnalysisField",
      "only": [_M + "motion/estimation/global_model/link/CameraLabelFill.cpp", _M + "motion/estimation/global_model/link/CameraLabelFill.h",
               _M + "motion/estimation/global_model/link/CameraLabelProducer.cpp",

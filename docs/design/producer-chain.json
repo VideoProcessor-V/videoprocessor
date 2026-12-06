@@ -83,12 +83,12 @@
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1505,
+       1508,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1639,
+       1642,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -315,7 +315,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       584,
+       664,
        "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
       ]
      ],
@@ -334,7 +334,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       602,
+       682,
        "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
       ]
      ],
@@ -585,7 +585,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       94,
+       96,
        "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
@@ -644,7 +644,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       94,
+       96,
        "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
@@ -749,7 +749,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       94,
+       96,
        "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
       ]
      ],
@@ -1594,7 +1594,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2902,
+       2905,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1618,7 +1618,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2924,
+       2927,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1637,7 +1637,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       383,
+       384,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],
