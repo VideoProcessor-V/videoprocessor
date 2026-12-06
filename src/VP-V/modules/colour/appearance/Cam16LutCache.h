@@ -35,17 +35,21 @@ namespace Cam16LutCache
 	double KeepBound(int outputBits);
 
 	// RA2-L1 / RA2-L2: cached CPU-reference ap_eval_core outputs for one baked key across the
-	// 177-point probe lattice of the 33^3 LUT domain:
+	// certified projection of the 177-point probe lattice of the 33^3 LUT domain:
 	//   - 5^3 = 125 coarse lattice nodes (all 8 corners, face centres, and interior quarter grid),
 	//   - 28 non-quarter neutral-axis nodes (all 33 diagonal nodes minus the 5 already in 5^3),
 	//   - 24 odd-eighth primary and secondary edge nodes (e in {1,3,5,7}/8 along the 6 edges).
-	// Reused by DecideCached across slewed frames so EvalCore runs ONLY for `next` (halving
-	// render-thread CPU work while staying bit-identical to Decide).
+	// Uncertified knots (out-of-gamut bisection cliffs or tetrahedral-error cusps, where runtime
+	// vp_cam16_appearance.glsl bypasses AP_LUT3D and evaluates live analytic uniforms) are projected
+	// inward along the 33^3 lattice toward the neutral axis onto their nearest certified boundary knot.
+	// Reused by DecideCached across slewed frames so EvalCore runs ONLY for `next` (staying bit-identical to Decide).
 	struct BakedProbes
 	{
 		static constexpr size_t kCount = 5u * 5u * 5u + static_cast<size_t>(kLutSize - 5) + 4u * 6u;
 		Key key;
+		std::array<std::array<double, 3>, kCount> points{};
 		std::array<std::array<double, 3>, kCount> values{};
+		size_t activeCount = 0;
 		bool valid = false;
 		unsigned long long fills = 0;
 		unsigned long long hits = 0;
@@ -53,6 +57,7 @@ namespace Cam16LutCache
 		void Reset()
 		{
 			valid = false;
+			activeCount = 0;
 			key = Key();
 		}
 	};

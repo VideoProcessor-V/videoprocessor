@@ -72,7 +72,7 @@ if (p.x < sz.x && p.y < sz.y) {
 #endif
     // W4-6.1 (T1#1): P11/P12 perceptual JND local threshold bounded strictly to [0.5, 1.5] * thr.
     float thr_local = thr;
-#if defined(P12_JND) || defined(P11_TENSOR)
+#if defined(P12_JND) || (defined(P11_TENSOR) && !defined(SPLIT))
     {
         float jnd_scale = 1.0;
 #ifdef P12_JND
@@ -87,9 +87,10 @@ if (p.x < sz.x && p.y < sz.y) {
         jnd_scale = mix(1.0, clamp(1.0 / max(ll.z, 1e-3), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
 #endif
         float tex_damp = 1.0;
-#ifdef P11_TENSOR
+#if defined(P11_TENSOR) && !defined(SPLIT)
         // P11 re_s1.w = mean Laplacian^2 in 10-bit codes^2 (RegionEvidence.h).
         // Suppress local threshold toward 0.5x when RMS Laplacian exceeds [1x, 2x] thr_codes10 (true texture).
+        // Non-SPLIT only: in SPLIT mode grain passes additively by construction, so raw-luma Laplacian must not damp thr_local.
         float lap_rms = sqrt(max(J_p11.w, 0.0));
         tex_damp = mix(1.0, 0.5, smoothstep(1.0, 2.0, lap_rms / max(thr_codes10, 1e-3)));
 #endif
@@ -795,7 +796,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const bool rebasedPlane = params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0);
 			const void* const frameHost = Vpv::Hub::ThisThreadFrame().host;
 			const bool useRebasedStage = rebasedPlane
-				&& (mainFrame || VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in, w, h, frameHost));
+				&& VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in, w, h, frameHost);
 			const uint8_t planeStage = useRebasedStage ? VpRebase::OwnerFills::RebasedStage() : uint8_t(0);
 			const bool rgbPlane = !ycbcr && source.repr.sys == PL_COLOR_SYSTEM_RGB && plane == 0 && source.num_planes == 1
 				&& in->params.format != nullptr && in->params.format->num_components >= 3;
@@ -1541,7 +1542,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const float footR = static_cast<float>(2 * footHalf + 3);
 			const bool useP11 = p11TensorTex != nullptr;
 			const bool useP12 = p12LightTex != nullptr;
-			const bool useEdgeMap = edgeMapTex != nullptr;
+			const bool useEdgeMap = !useSplit && edgeMapTex != nullptr;
 			descScratch.clear();
 			descScratch.push_back(Sampled("src", in, true));
 			descScratch.push_back(Storage("dst", out[slot][plane]));
@@ -1601,7 +1602,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				v[nv++] = { pl_var_vec2("p12_org"), p12Org, true };
 			if (useEdgeMap)
 				v[nv++] = { pl_var_vec2("to_edge"), toEdge, true };
-			if (useP11 || useEdgeMap)
+			if ((useP11 && !useSplit) || useEdgeMap)
 				v[nv++] = { pl_var_float("thr_codes10"), &thrCodes10, true };
 			if (useSplit)
 			{

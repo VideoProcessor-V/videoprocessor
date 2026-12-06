@@ -683,7 +683,7 @@ namespace LedDrive
 		// (default OFF per Owner OD 11-23 / 1048 pending camera acceptance). Declines when panFrameWidth <= 0
 		// (never assumes hardcoded 1920.0), and attenuates by the inverse squared speed ratio
 		// E_0 / E = (kPanThreshold / panNorm)^2 (second-order motion-energy law; zero magic constants).
-		// Strictly bypassed for bright cuts, pre-lifts, and upward highlight-ceiling safety (exceeds || highlightFloor > level).
+		// Strictly bypassed for bright cuts, pre-lifts, and upward highlight-ceiling safety (highlightFloor > level).
 		double panDamp = 1.0;
 		if (config.cameraUseDrive && stats.panValid && std::isfinite(stats.panSpeedPxPerFrame) &&
 			stats.panSpeedPxPerFrame > 0.0f && stats.panFrameWidth > 0)
@@ -699,7 +699,7 @@ namespace LedDrive
 		}
 		// W4-T3C-FIX (M-1): strictly bypass upward pan damping on highlight ceiling safety,
 		// any cut (even when cutJump/brightCutDump are off), or upward pre-cut earlyRamp.
-		const bool bypassPanUp = exceeds || (highlightFloor > level) || stats.cut ||
+		const bool bypassPanUp = (highlightFloor > level) || stats.cut ||
 			(ahead && ahead->cutAhead) || (early && target > out.lightTarget);
 		const double panDampUp = bypassPanUp ? 1.0 : panDamp;
 		const double panDampDown = panDamp;

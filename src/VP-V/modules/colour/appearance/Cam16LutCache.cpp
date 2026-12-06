@@ -540,8 +540,10 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 				out[i] *= 0.01;
 		}
 
-		// ap_eval_core: encoded input in 0..1 -> encoded output (the LUT value at that point).
-		void EvalCore(const Model& m, const double in[3], double out[3])
+		// ap_eval_core: encoded input in 0..1 -> encoded output (the LUT value at that point),
+		// also reporting wasOor (whether OutOfRange triggered before gamut bisection, matching kBakePass1Body).
+		// When stopOnOor is true and wasOor triggers, skips the 6-step bisection (caller only needs wasOor).
+		void EvalCore(const Model& m, const double in[3], double out[3], bool& wasOor, bool stopOnOor = false)
 		{
 			const double lin[3] = { ToRel(m, in[0]) * 100.0, ToRel(m, in[1]) * 100.0, ToRel(m, in[2]) * 100.0 };
 			double xyz[3], jmh[3], outLin[3];
@@ -550,8 +552,14 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			jmh[1] *= m.hunt;
 			InverseToLinear(m, jmh[0], jmh[1], jmh[2], outLin);
 			const double upper = m.pq > 0.5 ? 10000.0 / (std::max)(m.refNits, 1e-6) : 1.0;
-			if (OutOfRange(outLin, upper))
+			wasOor = OutOfRange(outLin, upper);
+			if (wasOor)
 			{
+				if (stopOnOor)
+				{
+					out[0] = out[1] = out[2] = 0.0;
+					return;
+				}
 				double lo = 0.0, hi = jmh[1], t[3];
 				InverseToLinear(m, jmh[0], 0.0, jmh[2], t);
 				bool found = !OutOfRange(t, upper);
@@ -579,34 +587,275 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 				out[i] = FromRel(m, outLin[i]);
 		}
 
-		// RA2-L2 probe sampling contract (177 points across the [0, 1]^3 encoded LUT domain):
-		//   1. 5^3 = 125 coarse lattice points ({0, 0.25, 0.5, 0.75, 1}^3): covers all 8 corners,
+		// CPU mirror of ap_tetra_bake (kCertTetraHelperGlsl) for kBakePass2Body cell certification.
+		void TetraInterp(const double corners[2][2][2][3], double dr, double dg, double db, double out[3])
+		{
+			const double* c000 = corners[0][0][0];
+			const double* c111 = corners[1][1][1];
+			if (dr >= dg)
+			{
+				if (dg >= db)
+				{
+					const double* a = corners[1][0][0];
+					const double* b = corners[1][1][0];
+					for (int i = 0; i < 3; ++i)
+						out[i] = c000[i] + (a[i] - c000[i]) * dr + (b[i] - a[i]) * dg + (c111[i] - b[i]) * db;
+				}
+				else if (dr >= db)
+				{
+					const double* a = corners[1][0][0];
+					const double* b = corners[1][0][1];
+					for (int i = 0; i < 3; ++i)
+						out[i] = c000[i] + (a[i] - c000[i]) * dr + (c111[i] - b[i]) * dg + (b[i] - a[i]) * db;
+				}
+				else
+				{
+					const double* a = corners[0][0][1];
+					const double* b = corners[1][0][1];
+					for (int i = 0; i < 3; ++i)
+						out[i] = c000[i] + (b[i] - a[i]) * dr + (c111[i] - b[i]) * dg + (a[i] - c000[i]) * db;
+				}
+			}
+			else
+			{
+				if (db >= dg)
+				{
+					const double* a = corners[0][0][1];
+					const double* b = corners[0][1][1];
+					for (int i = 0; i < 3; ++i)
+						out[i] = c000[i] + (c111[i] - b[i]) * dr + (b[i] - a[i]) * dg + (a[i] - c000[i]) * db;
+				}
+				else if (db >= dr)
+				{
+					const double* a = corners[0][1][0];
+					const double* b = corners[0][1][1];
+					for (int i = 0; i < 3; ++i)
+						out[i] = c000[i] + (c111[i] - b[i]) * dr + (a[i] - c000[i]) * dg + (b[i] - a[i]) * db;
+				}
+				else
+				{
+					const double* a = corners[0][1][0];
+					const double* b = corners[1][1][0];
+					for (int i = 0; i < 3; ++i)
+						out[i] = c000[i] + (b[i] - a[i]) * dr + (a[i] - c000[i]) * dg + (c111[i] - b[i]) * db;
+				}
+			}
+		}
+
+		// RA2-L2 probe sampling contract (177 knots across the [0, 32]^3 LUT domain):
+		//   1. 5^3 = 125 coarse lattice knots ({0, 8, 16, 24, 32}^3): covers all 8 corners,
 		//      every face centre, edge midpoints, and interior quarter nodes.
-		//   2. 28 neutral-axis nodes (i/32 for i in 0..32 with i % 8 != 0): combined with the 5
+		//   2. 28 neutral-axis knots (i for i in 0..32 with i % 8 != 0): combined with the 5
 		//      quarter nodes on the diagonal, covers all 33 neutral-axis LUT nodes (achromatic J).
-		//   3. 24 odd-eighth primary and secondary edge points (e/8 for e in {1, 3, 5, 7} along
-		//      R, G, B, Y, M, C edges): captures peak chroma where CAM16 surround (c, Nc, F) and
-		//      gamut bisection act most strongly.
+		//   3. 24 odd-eighth primary and secondary edge knots (4*e for e in {1, 3, 5, 7} along
+		//      R, G, B, Y, M, C edges): captures peak chroma rays where CAM16 surround (c, Nc, F)
+		//      and gamut boundaries act most strongly.
 		// Total: 125 + 28 + 24 = 177 == BakedProbes::kCount.
-		const std::array<std::array<double, 3>, BakedProbes::kCount>& ProbePoints()
+		const std::array<std::array<int, 3>, BakedProbes::kCount>& ProbeKnots()
 		{
 			static_assert(BakedProbes::kCount == 177u, "177-point CAM16 probe lattice invariant");
-			static const std::array<std::array<double, 3>, BakedProbes::kCount> pts = [] {
-				std::array<std::array<double, 3>, BakedProbes::kCount> v{};
+			static const std::array<std::array<int, 3>, BakedProbes::kCount> knots = [] {
+				std::array<std::array<int, 3>, BakedProbes::kCount> v{};
 				size_t idx = 0;
 				for (int r = 0; r <= 4; ++r)
 					for (int g = 0; g <= 4; ++g)
 						for (int b = 0; b <= 4; ++b)
-							v[idx++] = { { r / 4.0, g / 4.0, b / 4.0 } };
+							v[idx++] = { { r * 8, g * 8, b * 8 } };
 				for (int i = 0; i < kLutSize; ++i)
 					if (i % 8 != 0)
-						v[idx++] = { { i / 32.0, i / 32.0, i / 32.0 } };
+						v[idx++] = { { i, i, i } };
 				for (int e = 1; e <= 7; e += 2)
 					for (int c = 1; c <= 6; ++c)
-						v[idx++] = { { (c & 1) ? e / 8.0 : 0.0, (c & 2) ? e / 8.0 : 0.0, (c & 4) ? e / 8.0 : 0.0 } };
+						v[idx++] = { { (c & 1) ? e * 4 : 0, (c & 2) ? e * 4 : 0, (c & 4) ? e * 4 : 0 } };
 				return v;
 			}();
-			return pts;
+			return knots;
+		}
+
+		// Populate `cache` once per baked key with unique certified knots of `baked`, matching kBakePass2Body's
+		// exact !wasOor + tetrahedral error <= tol certification rule. Uncertified lattice knots (OOR 6-step
+		// bisection cliffs or r -> 0+ cusps, where runtime vp_cam16_appearance.glsl bypasses AP_LUT3D) are
+		// projected inward toward the neutral axis onto their nearest certified boundary knot.
+		void FillBakedProbes(const Model& mb, const Key& baked, BakedProbes& cache)
+		{
+			constexpr size_t kN = static_cast<size_t>(kLutSize);
+			constexpr size_t kC = kN - 1u;
+			constexpr double kInvSteps = 1.0 / 32.0;
+			static constexpr double kCertProbes[7][3] = {
+				{ 0.5, 0.5, 0.5 },
+				{ 0.75, 0.25, 0.25 },
+				{ 0.25, 0.75, 0.25 },
+				{ 0.25, 0.25, 0.75 },
+				{ 0.5, 0.0, 0.0 },
+				{ 0.0, 0.5, 0.0 },
+				{ 0.0, 0.0, 0.5 }
+			};
+
+			// Flat per-fill memo tables (knotState: 0=unseen, 1=in-gamut, 2=OOR; cellState: 0=unseen, 1=certified, 2=bad).
+			std::vector<uint8_t> knotState(kN * kN * kN, 0u);
+			std::vector<std::array<double, 3>> knotVal(kN * kN * kN);
+			std::vector<uint8_t> cellState(kC * kC * kC, 0u);
+			std::vector<uint8_t> added(kN * kN * kN, 0u);
+
+			auto knotIndex = [](int r, int g, int b) -> size_t {
+				return (static_cast<size_t>(r) * kN + static_cast<size_t>(g)) * kN + static_cast<size_t>(b);
+			};
+			auto cellIndex = [](int r, int g, int b) -> size_t {
+				return (static_cast<size_t>(r) * kC + static_cast<size_t>(g)) * kC + static_cast<size_t>(b);
+			};
+
+			auto evalKnot = [&](int r, int g, int b) -> bool {
+				const size_t idx = knotIndex(r, g, b);
+				uint8_t& st = knotState[idx];
+				if (st != 0u)
+					return st == 1u;
+				const double pt[3] = { r * kInvSteps, g * kInvSteps, b * kInvSteps };
+				bool wasOor = false;
+				EvalCore(mb, pt, knotVal[idx].data(), wasOor, true);
+				st = wasOor ? 2u : 1u;
+				return !wasOor;
+			};
+
+			auto cellCertified = [&](int cr, int cg, int cb) -> bool {
+				const size_t idx = cellIndex(cr, cg, cb);
+				uint8_t& st = cellState[idx];
+				if (st != 0u)
+					return st == 1u;
+				double corners[2][2][2][3];
+				for (int dx = 0; dx <= 1; ++dx)
+					for (int dy = 0; dy <= 1; ++dy)
+						for (int dz = 0; dz <= 1; ++dz)
+						{
+							if (!evalKnot(cr + dx, cg + dy, cb + dz))
+							{
+								st = 2u;
+								return false;
+							}
+							const auto& v = knotVal[knotIndex(cr + dx, cg + dy, cb + dz)];
+							corners[dx][dy][dz][0] = v[0];
+							corners[dx][dy][dz][1] = v[1];
+							corners[dx][dy][dz][2] = v[2];
+						}
+				const double tol = (cr == cg && cg == cb) ? (0.20 / 1023.0) : (0.25 / 1023.0);
+				for (int p = 0; p < 7; ++p)
+				{
+					const double f0 = kCertProbes[p][0];
+					const double f1 = kCertProbes[p][1];
+					const double f2 = kCertProbes[p][2];
+					const double pt[3] = { (cr + f0) * kInvSteps, (cg + f1) * kInvSteps, (cb + f2) * kInvSteps };
+					double truth[3], approx[3];
+					bool pOor = false;
+					EvalCore(mb, pt, truth, pOor, true);
+					if (pOor)
+					{
+						st = 2u;
+						return false;
+					}
+					TetraInterp(corners, f0, f1, f2, approx);
+					for (int c = 0; c < 3; ++c)
+					{
+						const double d = std::fabs(truth[c] - approx[c]);
+						if (!std::isfinite(d) || d > tol)
+						{
+							st = 2u;
+							return false;
+						}
+					}
+				}
+				st = 1u;
+				return true;
+			};
+
+			// Checks whether knot (r, g, b) is in-gamut and its inward-toward-neutral incident cell is certified.
+			auto knotCertifiedInward = [&](int r, int g, int b, int m) -> bool {
+				if (!evalKnot(r, g, b))
+					return false;
+				const int cr = (std::max)(0, (std::min)(31, (r < m || (r == m && r < 16)) ? r : (r - 1)));
+				const int cg = (std::max)(0, (std::min)(31, (g < m || (g == m && g < 16)) ? g : (g - 1)));
+				const int cb = (std::max)(0, (std::min)(31, (b < m || (b == m && b < 16)) ? b : (b - 1)));
+				return cellCertified(cr, cg, cb);
+			};
+
+			auto lerpKnot = [](const std::array<int, 3>& k, int m, int step, int out[3]) {
+				for (int c = 0; c < 3; ++c)
+				{
+					const int v = static_cast<int>(std::lround(static_cast<double>(k[static_cast<size_t>(c)])
+						+ static_cast<double>(m - k[static_cast<size_t>(c)]) * (step * kInvSteps)));
+					out[c] = (std::max)(0, (std::min)(32, v));
+				}
+			};
+
+			size_t activeCount = 0;
+			const auto& knots = ProbeKnots();
+			for (size_t i = 0; i < BakedProbes::kCount; ++i)
+			{
+				const auto& k = knots[i];
+				int m = (std::max)(1, (std::min)(31, (k[0] + k[1] + k[2] + 1) / 3));
+				int chosen[3] = { k[0], k[1], k[2] };
+				if (!knotCertifiedInward(k[0], k[1], k[2], m))
+				{
+					if (!knotCertifiedInward(m, m, m, 16))
+					{
+						m = 16;
+						if (!knotCertifiedInward(16, 16, 16, 16))
+							continue;
+					}
+					// Stage 1: binary search on !wasOor along the discrete ray k -> (m, m, m).
+					int lo = 0, hi = 32;
+					while (lo + 1 < hi)
+					{
+						const int mid = (lo + hi) / 2;
+						int cand[3];
+						lerpKnot(k, m, mid, cand);
+						if (evalKnot(cand[0], cand[1], cand[2]))
+							hi = mid;
+						else
+							lo = mid;
+					}
+					// Stage 2: binary search on full kBakePass2Body cell certification in [hi, 32].
+					chosen[0] = chosen[1] = chosen[2] = m;
+					int cand0[3];
+					lerpKnot(k, m, hi, cand0);
+					if (knotCertifiedInward(cand0[0], cand0[1], cand0[2], m))
+					{
+						chosen[0] = cand0[0];
+						chosen[1] = cand0[1];
+						chosen[2] = cand0[2];
+					}
+					else
+					{
+						int tLo = hi, tHi = 32;
+						while (tLo + 1 < tHi)
+						{
+							const int mid = (tLo + tHi) / 2;
+							int cand[3];
+							lerpKnot(k, m, mid, cand);
+							if (knotCertifiedInward(cand[0], cand[1], cand[2], m))
+							{
+								tHi = mid;
+								chosen[0] = cand[0];
+								chosen[1] = cand[1];
+								chosen[2] = cand[2];
+							}
+							else
+							{
+								tLo = mid;
+							}
+						}
+					}
+				}
+				const size_t flat = knotIndex(chosen[0], chosen[1], chosen[2]);
+				if (added[flat] != 0u)
+					continue;
+				added[flat] = 1u;
+				cache.points[activeCount] = { { chosen[0] * kInvSteps, chosen[1] * kInvSteps, chosen[2] * kInvSteps } };
+				cache.values[activeCount] = knotVal[flat];
+				++activeCount;
+			}
+			cache.activeCount = activeCount;
+			cache.key = baked;
+			cache.valid = true;
+			++cache.fills;
 		}
 
 		bool BakedIndexDiffers(const Key& a, const Key& b, size_t i)
@@ -685,14 +934,15 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		return 0.25 / static_cast<double>(1u << outputBits);
 	}
 
-	// Derivation (P6-CAM16 / RA2-L1 / RA2-L2). The baked LUT is L(x; p) = ap_eval_core(x) for the baked key p; the lookup
-	// of the next frame would be L(x; q). Per pixel the shader's own result differs by at most max_x |L(x;q) - L(x;p)|.
-	// Rather than estimating per-parameter Lipschitz bounds, the difference is evaluated directly over the 177-point
-	// ProbePoints() lattice (5^3 coarse grid + 33 neutral-axis nodes + 24 odd-eighth primary/secondary edge points) in
-	// double precision. The comparison is always against the BAKED key (never frame to frame), so slew error cannot
-	// accumulate: the first frame whose predicted difference passes KeepBound(outputBits) = 1 / (4 * 2^outputBits) re-bakes.
-	// DecideCached caches the baked key's 177 probe outputs so kept slewed frames run EvalCore ONLY for `next` (halving
-	// render-thread CPU cost with bit-identical results). A non-slewed parameter change always re-bakes bit-exactly.
+	// Derivation (P6-CAM16 / RA2-L1 / RA2-L2). The baked LUT is L(x; p) = ap_eval_core(x) for the baked key p on the
+	// certified cells of AP_LUT3D (uncertified cells bypass the LUT and run live analytic uniforms per pixel). Per certified
+	// pixel the shader's own result differs by at most max_x |L(x;q) - L(x;p)| over certified knots. Rather than estimating
+	// per-parameter Lipschitz bounds, the difference is evaluated directly over the certified projection of the 177-knot
+	// ProbeKnots() lattice (5^3 coarse grid + 33 neutral-axis nodes + 24 odd-eighth primary/secondary edge points) in double
+	// precision, rebaking immediately if any certified probe shifts out-of-gamut under `next`. The comparison is always against
+	// the BAKED key (never frame to frame), so slew error cannot accumulate: the first frame whose predicted difference passes
+	// KeepBound(outputBits) = 1 / (4 * 2^outputBits) re-bakes. DecideCached caches the baked key's certified probes so kept
+	// slewed frames run EvalCore ONLY for `next` (with bit-identical results to Decide). Non-slewed changes re-bake bit-exactly.
 	RebakeDecision DecideCached(const Key& baked, const Key& next, bool atCut, int outputBits, BakedProbes& cache)
 	{
 		if (!baked.valid || !next.valid || baked.deviceEpoch != next.deviceEpoch)
@@ -711,30 +961,30 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		const double bound = KeepBound(outputBits);
 		if (atCut || !(bound > 0.0))
 			return RebakeDecision::Rebake;
-		const auto& pts = ProbePoints();
 		if (!cache.valid || !KeyEqual(cache.key, baked))
 		{
 			const Model mb = DecodeModel(baked);
-			for (size_t i = 0; i < BakedProbes::kCount; ++i)
-				EvalCore(mb, pts[i].data(), cache.values[i].data());
-			cache.key = baked;
-			cache.valid = true;
-			++cache.fills;
+			FillBakedProbes(mb, baked, cache);
 		}
 		else
 		{
 			++cache.hits;
 		}
+		if (cache.activeCount == 0)
+			return RebakeDecision::Rebake;
 		const Model mn = DecodeModel(next);
 		double worst = 0.0;
-		for (size_t i = 0; i < BakedProbes::kCount; ++i)
+		for (size_t i = 0; i < cache.activeCount; ++i)
 		{
 			double on[3];
-			EvalCore(mn, pts[i].data(), on);
+			bool nextOor = false;
+			EvalCore(mn, cache.points[i].data(), on, nextOor, true);
+			if (nextOor)
+				return RebakeDecision::Rebake;
 			for (int c = 0; c < 3; ++c)
 			{
 				const double d = std::fabs(cache.values[i][static_cast<size_t>(c)] - on[c]);
-				if (!std::isfinite(d))
+				if (!std::isfinite(d) || d > bound)
 					return RebakeDecision::Rebake;
 				worst = (std::max)(worst, d);
 			}

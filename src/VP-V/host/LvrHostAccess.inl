@@ -3494,7 +3494,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 			case VideoFrameEncoding::R10l:
 				setIngressStatus(
 					std::string(payloadDvRaw
-						? "Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack)"
+						? "Dolby Vision RGB tunnel (12-bit 4:2:2) [GPU unpack]"
 						: "Dolby Vision RGB tunnel (12-bit 4:2:2)") +
 					s.dvStage.IngressSuffix(dvMeta));
 				break;
@@ -3678,7 +3678,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		if (payloadDvRaw)
 		{
 			setIngressStatus(
-				std::string("Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack)") +
+				std::string("Dolby Vision RGB tunnel (12-bit 4:2:2) [GPU unpack]") +
 				s.dvStage.IngressSuffix(dvMeta));
 		}
 		else
@@ -3728,7 +3728,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 			image.planes[1].flipped = state.invertedVertical;
 			s.dejudderRgbLuma = nullptr;
 			setIngressStatus(
-				std::string("Dolby Vision RGB tunnel (12-bit 4:2:2, CPU unpack fallback)") +
+				std::string("Dolby Vision RGB tunnel (12-bit 4:2:2) [CPU unpack fallback]") +
 				s.dvStage.IngressSuffix(dvMeta));
 			return 1;
 		}
