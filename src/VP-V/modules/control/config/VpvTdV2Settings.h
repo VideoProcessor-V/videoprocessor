@@ -20,13 +20,14 @@
 
 namespace VpvTdV2Settings
 {
-	// One profile key and the renderer field that stores it (text, numeric double, or integer key such as td_lookahead_frames).
+	// One profile key and the renderer field that stores it (text, numeric double, integer such as td_lookahead_frames, or bool such as td_games_mode).
 	struct FieldRef
 	{
 		const char* key;
 		std::string VpvRenderer::Fields::* text;
 		double VpvRenderer::Fields::* number;
 		int VpvRenderer::Fields::* integer = nullptr;
+		bool VpvRenderer::Fields::* flag = nullptr;
 	};
 
 	inline const FieldRef* Fields(size_t& count)
@@ -34,6 +35,8 @@ namespace VpvTdV2Settings
 		using F = VpvRenderer::Fields;
 		static const FieldRef kFields[] = {
 			{ "temporal_detail", &F::temporalDetail, nullptr },
+			{ "td_lookahead_frames", nullptr, nullptr, &F::tdLookaheadFrames },
+			{ "td_games_mode", nullptr, nullptr, nullptr, &F::tdGamesMode },
 			{ "td_limit_kappa", nullptr, &F::tdLimitKappa },
 			{ "td_mode", &F::tdMode, nullptr },
 			{ "td_overlay", &F::tdOverlay, nullptr },
@@ -76,6 +79,8 @@ namespace VpvTdV2Settings
 			return f.*(r.text);
 		if (r.integer != nullptr)
 			return std::to_string(f.*(r.integer));
+		if (r.flag != nullptr)
+			return (f.*(r.flag)) ? "on" : "off";
 		char buf[40];
 		std::snprintf(buf, sizeof(buf), "%.17g", f.*(r.number));
 		return std::string(buf);
@@ -93,6 +98,8 @@ namespace VpvTdV2Settings
 			f.*(r.text) = TdV2::Detail::NormalizeChoiceToken(raw);
 		else if (r.integer != nullptr)
 			f.*(r.integer) = scratch.lookaheadFrames;
+		else if (r.flag != nullptr)
+			f.*(r.flag) = scratch.gamesMode;
 		else
 			f.*(r.number) = scratch.limitKappa;
 		return true;

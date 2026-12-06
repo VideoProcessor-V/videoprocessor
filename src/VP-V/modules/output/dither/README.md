@@ -25,6 +25,7 @@ Quantise last for output links/displays of limited bit depth (8- or 10-bit): tem
 | `occlusion_mask` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | VP-V > Output > Main > Temporal dither | Original pathway sets `off` (ADR-0019) | Tells the sigma-delta where new picture appears so it carries no residual into it (no smears at moving edges); works with dejudder_strength 0 (mask-only mode). status line: dither: libplacebo dither | same on all (not tiered) |
 | `output_segments_merged` | [vpv] (global; also read from the profile) | bool | on, off | off | VP-V > Pipeline (expert) (stored in [vpv]) | Original pathway sets `off` (ADR-0019) | Draft: the S2/S3 output chain as one PRE_OUTPUT and one OUTPUT hook; off until its GPU tolerance gate passes | same on all (not tiered) |
 | `temporal_dither` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off, libplacebo, sigma_delta | auto | VP-V > Output > Main > Temporal dither | Original pathway sets `libplacebo` (ADR-0019) | The dither as one choice per profile: off, libplacebo's, or VP's temporal sigma-delta (loaded by the renderer itself); auto (the VP-V default since owner 2026-12-05) = VP's sigma-delta, added to the shader list like sigma_delta, and Ctrl+I says so ("Dither: VP temporal sigma-delta (VP-V default: ...)"). Spreads steps finer than the output depth over time along the motion (keeps 10-bit smoothness through an 8-bit link) | Output Classic=libplacebo; Output Low=auto; Output Mid=sigma_delta |
+| `output_depth` | profile ([vprenderer.Default] and matching profiles) | enum | auto, 8, 10, 12 | auto | VP-V > Output > Main > Output depth | Original pathway no-op (never overrides Bill's `display_bit_depth`) | Queries the active HDMI/DisplayPort link bit depth from the display driver (`auto`) and matches final quantization and dithering to it (capped to swapchain container; never quantizes floating-point surfaces); manual `8` / `10` / `12` locks target depth with visible mismatch notice if the real link disagrees; status reports queried link depth and any fallback honestly | not tiered |
 
 
 - Existing keys: `temporal_dither`, `dithering`, `dither_vectors`, `dither_grain_tolerance_scale`
@@ -143,7 +144,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 - Keys: `temporal_dither`, `dithering`, `dither_vectors`, `dither_grain_tolerance_scale`, `output_segments_merged`, `dither_need`.
 - Tiers: Classic libplacebo dither; Low..Upper sigma-delta.
 - VP-V page, Output tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
-- VP-V toggles on this tab: `occlusion_mask`.
+- VP-V toggles on this tab: `occlusion_mask`, `output_depth`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#8-output](../../../../../docs/settings/VP-settings-reference.md#8-output).
 - Fallback entry ("Fallbacks engaged"): `Dither: libplacebo (sigma-delta dropped: <reason>)`.
 

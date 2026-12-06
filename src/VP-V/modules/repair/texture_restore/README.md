@@ -183,7 +183,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 - Keys: `texture_restore`, `texture_restore_cap`, `detail_pulse_stabilise`, `detail_pulse_cap`, `detail_pulse_fast`, `cut_soft_reset`.
 - Tiers: none. Both stages are off in every Repair tier (Classic, Low, Mid) from 2026-11-11 (owner decision, doc 91:111); on only by explicit choice of the key.
 - VP-V page, Repair tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
-- VP-V toggles on this tab: `detail_pulse_fast`, `cut_soft_reset`.
+- VP-V toggles on this tab: `detail_pulse_fast`, `cut_soft_reset`, `grain_separation`, `grain_sep_repeat_gate`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#4-repair](../../../../../docs/settings/VP-settings-reference.md#4-repair).
 - Fallback entry ("Fallbacks engaged"): `Texture restore: inactive (<reason>)`.
 

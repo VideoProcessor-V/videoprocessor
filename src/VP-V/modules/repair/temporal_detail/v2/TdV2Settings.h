@@ -122,6 +122,7 @@ namespace TdV2
 		bool regionTailoring = false;      // Stage A4-1: continuous smoothstep region modulation + Pass 3A edge-aware blending
 		double bokehMatchDelta = 0.0;      // Stage A4-1: matched-focus bokeh gating tolerance (0.0 = off, else 0.125/0.25/0.375)
 		bool regionDeband = false;         // Stage A4-1: direct L-band region-aware debanding + td.maps guidance
+		bool gamesMode = false;            // Wave A/B (T-A3 / OD:793): optional backward-only TD in latency_mode=games (default off; refused in competitive)
 	};
 
 	namespace Detail
@@ -276,6 +277,7 @@ namespace TdV2
 		if (k == "td_neighborhood_clamp") return parseOnOff("td_neighborhood_clamp", settings.neighborhoodClamp);
 		if (k == "td_region_tailoring") return parseOnOff("td_region_tailoring", settings.regionTailoring);
 		if (k == "td_region_deband") return parseOnOff("td_region_deband", settings.regionDeband);
+		if (k == "td_games_mode") return parseOnOff("td_games_mode", settings.gamesMode);
 		if (k == "td_bokeh_match_delta")
 		{
 			if (v == "off") { settings.bokehMatchDelta = 0.0; return true; }

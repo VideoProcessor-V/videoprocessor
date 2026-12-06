@@ -109,6 +109,15 @@
     "motion_estimate_ahead_spare": "auto",
     "source_resolution_frame_bound": "on",
     "temporal_detail": "off",
+    "td_lookahead_frames": "4",
+    "td_games_mode": "off",
+    "latency_mode": "standard",
+    "fast_objects": "off",
+    "grain_separation": "off",
+    "grain_separation_stepdown_share": "12",
+    "grain_sep_repeat_gate": "auto",
+    "output_depth": "auto",
+    "hdr10_plus": "off",
     "td_limit_kappa": "1.0",
     "td_mode": "cell",
     "td_overlay": "off",
@@ -194,6 +203,26 @@
             "off"
           ],
           "slot": "input.source_analysis"
+        },
+        {
+          "key": "latency_mode",
+          "label": "Latency mode",
+          "values": [
+            "standard",
+            "avr_safe",
+            "games",
+            "competitive"
+          ],
+          "slot": "input.queue_timing"
+        },
+        {
+          "key": "td_games_mode",
+          "label": "Temporal detail in Games mode (backward-only)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "input.queue_timing"
         }
       ],
       "planned": [
@@ -302,6 +331,15 @@
             "off"
           ],
           "slot": "motion.estimation"
+        },
+        {
+          "key": "fast_objects",
+          "label": "Fast objects (sports ball protection)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "motion.estimation"
         }
       ],
       "planned": [
@@ -380,6 +418,36 @@
             "on"
           ],
           "slot": "repair.encoding"
+        },
+        {
+          "key": "td_lookahead_frames",
+          "label": "Temporal detail: look-ahead depth",
+          "values": [
+            "4",
+            "6"
+          ],
+          "slot": "repair.temporal_detail"
+        },
+        {
+          "key": "grain_separation",
+          "label": "Temporal grain separation (8+4)",
+          "values": [
+            "off",
+            "auto",
+            "full",
+            "lean",
+            "minimal"
+          ],
+          "slot": "repair.texture_restore"
+        },
+        {
+          "key": "grain_sep_repeat_gate",
+          "label": "Grain separation: repeat-frame filter",
+          "values": [
+            "auto",
+            "off"
+          ],
+          "slot": "repair.texture_restore"
         },
         {
           "key": "td_limit_kappa",
@@ -923,6 +991,15 @@
             "off"
           ],
           "slot": "colour.appearance"
+        },
+        {
+          "key": "hdr10_plus",
+          "label": "HDR10+ dynamic display mapping",
+          "values": [
+            "off",
+            "auto"
+          ],
+          "slot": "colour.dm_curve"
         }
       ],
       "planned": [
@@ -972,10 +1049,21 @@
             "off"
           ],
           "slot": "output.dither"
+        },
+        {
+          "key": "output_depth",
+          "label": "Output depth (HDMI auto-match)",
+          "values": [
+            "auto",
+            "8",
+            "10",
+            "12"
+          ],
+          "slot": "output.dither"
         }
       ],
       "planned": [],
-      "more_settings": "Display bit depth: VP Renderer > Color / Output. libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced."
+      "more_settings": "Output depth auto-match is on Output > Main (Bill's Display bit depth is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced."
     }
   ],
   "feature_costs": [
@@ -1070,6 +1158,15 @@
       "provenance": null
     },
     {
+      "key": "fast_objects",
+      "label": "Fast objects (sports ball protection)",
+      "unit": "motion",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
       "key": "deband_vp",
       "label": "VP grain-safe debander",
       "unit": "repair",
@@ -1099,6 +1196,15 @@
     {
       "key": "temporal_detail",
       "label": "Temporal detail",
+      "unit": "repair",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "grain_separation",
+      "label": "Temporal grain separation (8+4)",
       "unit": "repair",
       "cost_ms": null,
       "measured": false,
@@ -1162,6 +1268,15 @@
     {
       "key": "appearance",
       "label": "CAM16 room and appearance",
+      "unit": "colour",
+      "cost_ms": null,
+      "measured": false,
+      "off_values": "off",
+      "provenance": null
+    },
+    {
+      "key": "hdr10_plus",
+      "label": "HDR10+ dynamic display mapping",
       "unit": "colour",
       "cost_ms": null,
       "measured": false,

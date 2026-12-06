@@ -34,13 +34,13 @@ then one tab per unit, each with **Main | Advanced**.
 
 | Tab | Main | Advanced |
 |---|---|---|
-| Input | Capture; Signal and content; Total delay | Capture plumbing (expert); Subtitle detection; Content labels: tuning |
-| Motion | Motion engine (the one on/off switch; greys dependent cards when off); Motion estimation (`optical_flow`, `motion_ahead_frames`, `dejudder_est_qpel`, `dejudder_est_split`); De-judder amount (your taste); Hiccup repair; Render ahead; Per-shot easing; Global Camera Model | Set by the de-judder amount (the 8 slider fields); De-judder shaping (yours: fade matching, pulldown, vector options); Render ahead: tuning; Fast objects; Per-shot easing: tuning |
-| Repair | Temporal detail; Deband (`deband_vp` + dependent switches); Detail pulse and texture restore (`detail_pulse_stabilise`, `texture_restore`) | Texture restore and detail pulse: limits; Scene changes: soft reset; Temporal detail: tuning |
+| Input | Capture; Signal and content; Latency mode (`latency_mode`, `td_games_mode`); Total delay | Capture plumbing (expert); Subtitle detection; Content labels: tuning |
+| Motion | Motion engine (the one on/off switch; greys dependent cards when off); Motion estimation (`optical_flow`, `motion_ahead_frames`, `dejudder_est_qpel`, `dejudder_est_split`); De-judder amount (your taste); Hiccup repair; Render ahead; Per-shot easing; Fast objects (`fast_objects`, `fast_object_storm_ceiling`); Global Camera Model | Set by the de-judder amount (the 8 slider fields); De-judder shaping (yours: fade matching, pulldown, vector options); Render ahead: tuning; Per-shot easing: tuning |
+| Repair | Temporal detail (`temporal_detail`, `td_lookahead_frames`, `td_limit_kappa`, `td_mode`, `td_overlay`); Grain separation (`grain_separation`); Deband (`deband_vp` + dependent switches); Detail pulse and texture restore (`detail_pulse_stabilise`, `texture_restore`) | Texture restore and detail pulse: limits; Scene changes: soft reset; Temporal detail: tuning; Grain separation: tuning (`grain_separation_stepdown_share`, `grain_sep_repeat_gate`) |
 | Scaling | Re-base (`source_resolution` + your picture slider & guards); Grain-aware downscale (`adaptive_downscale`, `adaptive_w_base` + dependent switches); Grain-aware upscale; Chroma and scaling light | Re-base evidence; Re-base timing (`source_resolution = auto`); Motion-adapted scaling; Hybrid upscaler branches; Scaler steadiness (expert); VP chroma upscale (planned) |
-| Colour | Display mapping; Range and precision; SDR tone shape; Room and appearance (experimental); Tone mapping and display (Bill's pages) | Dolby Vision metadata (under test); SDR tone shape: values; Room light: values; Room and appearance: tuning |
+| Colour | Display mapping (Dolby Vision + `hdr10_plus`); Range and precision; SDR tone shape; Room and appearance (experimental); Tone mapping and display (Bill's pages) | Dolby Vision metadata (under test); SDR tone shape: values; Room light: values; Room and appearance: tuning |
 | Dynamic Drive | Dedicated Dynamic Drive page (below) | - |
-| Output | Temporal dither (`temporal_dither` + `occlusion_mask`); Adaptive dither (Q9); Presentation and delay | Temporal dither: tuning (sigma-delta; also follows the grain map) |
+| Output | Output depth (`output_depth`); Temporal dither (`temporal_dither` + `occlusion_mask`); Adaptive dither (Q9); Presentation and delay | Temporal dither: tuning (sigma-delta; also follows the grain map) |
 | System (both pathways) | Room Light Sensor; Capture & Signal Bridges; File Playback; Global Shortcuts & Problem Reports; Quick Profile Rules | - |
 | Developer (hidden until enabled) | Pipeline & Diagnostics; Measured Internals; Pipeline Inspector; Retirement Manager | - |
 
@@ -71,13 +71,16 @@ home on VP-V), so it is not shown.
 
 | Master (where) | Sets (where) | Rule |
 |---|---|---|
+| Latency mode (`latency_mode = games`, Input > Main) | `td_games_mode` | used only while Games mode is selected |
+| Fast objects (`fast_objects`, Motion > Main) | `fast_object_storm_ceiling` | used only while on |
 | Motion engine (`vector_demand`, Motion > Main) | De-judder amount, Hiccup repair, Render ahead, Per-shot easing, Global Camera Model | used only while on |
 | De-judder amount slider (Motion > Main) | dejudder_strength, _strength_even, _even_rates, _object_strength, _motion_rolloff, _roll_floor/_lo/_hi (Advanced > De-judder fields) | greyed until Custom (ticked by itself when the slider reads Custom); untick = the slider's Reset |
 | Render ahead (Motion > Main) | dejudder_gate, render_ahead_utilisation, render_ahead_queue_credit | used only while on |
 | Per-shot easing (Motion > Main) | intent_motion_policy, _min, _min_shot_s, intent_ease_s | used only while on |
 | VP's debander (`deband_vp`, Repair > Main) | grain guard, replaces libplacebo's, reacts to compression | used only while it is on |
 | Detail pulse / texture restore (Repair > Main) | detail_pulse_cap, texture_restore_cap, cut_soft_reset | used only while their stage is on |
-| Temporal detail (Repair > Main) | Temporal detail: tuning (`td_*`) | used only while shadow or on |
+| Temporal detail (Repair > Main) | `td_lookahead_frames`, Temporal detail: tuning (`td_*`) | used only while shadow or on |
+| Grain separation (`grain_separation`, Repair > Main) | Grain separation: tuning (`grain_separation_stepdown_share`, `grain_sep_repeat_gate`) | used only while not off |
 | Re-base (`source_resolution = auto`, Scaling > Main) | picture slider, text/mixed guards, Re-base timing (engage wait, crossfade, fade back, kernel match, size recognition) | used only while re-base is automatic |
 | Picture slider (Scaling > Main) | source_resolution_auto_min_confidence, _evidence_seconds, _evidence_shots | greyed until Custom; the slider itself greyed when re-base is not auto |
 | Grain-aware downscale (`adaptive_downscale`, Scaling > Main) | grain-true filter, grain map, gentler on poor streams | used only while it is on |

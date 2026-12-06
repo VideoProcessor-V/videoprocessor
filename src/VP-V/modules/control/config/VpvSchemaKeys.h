@@ -120,6 +120,7 @@ namespace ProfileSchemaHooks
 			if (key == "dv_display_mapping") return V(IsChoice(value, { "vp", "original" })); // CF-1 P3 / CF-DV P5
 			if (key == "dv_post_decode_deband") return V(IsChoice(value, { "auto", "off" }));
 			if (key == "dv_tone_mapping") return V(IsChoice(value, { "libplacebo", "dolby_style" }));   // feat/dv-l8
+			if (key == "hdr10_plus") return V(IsChoice(value, { "off", "auto" }));   // Wave B (T-A6): HDR10+ ST 2094-40 dynamic display mapping
 			if (key == "dv_compare_capture_folder") return V(value.find('"') == std::string::npos);   // feat/dv-l8 WIP: a folder, "" = off
 			if (key == "source_range") return V(IsChoice(value, { "auto", "full", "limited" }));
 			// native | auto | any height in lines (general: not a fixed list).
@@ -144,8 +145,21 @@ namespace ProfileSchemaHooks
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 32));
 			if (key == "deband_vp") return V(IsChoice(value, { "off", "auto", "on" }));
 			if (key == "low_bitrate_handling") return V(IsChoice(value, { "auto", "off", "on" }));
-			// Temporal Detail v2 (TD-S7 + TD-U1..U5; off by default; Original pathway forces off).
+			// Wave B (T-A3): Game / Competitive low-latency mode (standard | avr_safe | games | competitive; default standard).
+			if (key == "latency_mode") return V(IsChoice(value, { "standard", "avr_safe", "games", "competitive" }));
+			// Wave B (T-A4): live multi-frame temporal grain separation (off | auto | full | lean | minimal; step-down 1..50%; repeat gate auto | off).
+			if (key == "grain_separation") return V(IsChoice(value, { "off", "auto", "full", "lean", "minimal" }));
+			if (key == "grain_separation_stepdown_share") {
+				int n = 0;
+				return V(ParseInteger(value, 1, 50, n));
+			}
+			if (key == "grain_sep_repeat_gate") return V(IsChoice(value, { "auto", "off" }));
+			// Wave B (T-A5): HDMI link-depth auto-match (auto | 8 | 10 | 12; default auto).
+			if (key == "output_depth") return V(IsChoice(value, { "auto", "8", "10", "12" }));
+			// Temporal Detail v2 (TD-S7 + TD-U1..U5 + Wave B T-A3/T-A7; off by default; Original pathway forces off).
 			if (key == "temporal_detail") return V(IsChoice(value, { "off", "shadow", "on" }));
+			if (key == "td_lookahead_frames") return V(IsChoice(value, { "4", "6" }));
+			if (key == "td_games_mode") return V(IsChoice(value, { "off", "on" }));
 			if (key == "td_limit_kappa") return V(IsNumberInRange(value, 1.0, 3.0));
 			if (key == "td_mode") return V(IsChoice(value, { "cell", "strict" }));
 			if (key == "td_overlay") return V(IsChoice(value, { "off", "weights", "maps", "focus", "motion" }));

@@ -85,6 +85,10 @@ namespace Vpv
 				{ K::Toggle, "capture_path" }, { K::Toggle, "native_rgb_ingest" }, { K::Toggle, "dv_tunnel_gpu_unpack" } } },
 			{ "input", "signal", "Signal and content", "What kind of signal it is, and labels the profile rules can use.", false, false, {
 				{ K::Toggle, "source_range" }, { K::Toggle, "intent_content" } } },
+			{ "input", "latency", "Latency mode",
+				"Chooses between normal constant-delay cinema viewing and low-latency modes for video games (Games keeps one frame queued; Competitive queues zero frames and turns motion processing off).", false, false, {
+				{ K::Toggle, "latency_mode" }, { K::Toggle, "td_games_mode" } },
+				{ L::Feature, "Latency mode (Games)", "latency_mode", nullptr, "!games", "standard", { "td_games_mode" } } },
 			{ "input", "plumbing", "Capture plumbing (expert)", "When each captured frame is copied to the GPU. Normal viewing never needs it.", true, false, {
 				{ K::Toggle, "capture_upload" } } },
 			{ "input", "subtitles", "Subtitle detection",
@@ -123,6 +127,10 @@ namespace Vpv
 			{ "motion", "easing", "Per-shot easing", "Lowers the de-judder on shots that need less (never raises it).", false, false, {
 				{ K::Toggle, "intent_motion" } },
 				{ L::Feature, "the motion engine", "vector_demand", nullptr, "off", "on", { "intent_motion" } } },
+			{ "motion", "fast_objects", "Fast objects",
+				"Protects small, fast-moving objects such as sports balls from motion-smoothing blur or distortion. Off by default (uses zero GPU work and zero memory when off).", false, false, {
+				{ K::Toggle, "fast_objects" }, { K::Number, "fast_object_storm_ceiling" } },
+				{ L::Feature, "Fast objects", "fast_objects", nullptr, "off", "off", { "fast_object_storm_ceiling" } } },
 			{ "motion", "taste_keys", "Set by the de-judder amount", "The eight fields the de-judder amount slider sets.", true, false, {
 				{ K::Row, "dejudder_strength" }, { K::Row, "dejudder_strength_even" }, { K::Row, "dejudder_even_rates" },
 				{ K::Row, "dejudder_object_strength" }, { K::Row, "dejudder_motion_rolloff" }, { K::Row, "dejudder_roll_floor" },
@@ -137,8 +145,6 @@ namespace Vpv
 			{ "motion", "render_ahead_tuning", "Render ahead: tuning", "How render ahead budgets its early frames. Used only while render ahead is on.", true, false, {
 				{ K::Row, "dejudder_gate" }, { K::Row, "render_ahead_utilisation" }, { K::Row, "render_ahead_queue_credit" } },
 				{ L::Feature, "Render ahead", "render_ahead", nullptr, "off", "off" } },
-			{ "motion", "fast_objects", "Fast objects", "Tuning of the parked fast-object tracker (not wired to the picture yet).", true, false, {
-				{ K::Number, "fast_object_storm_ceiling" } } },
 			{ "motion", "easing_tuning", "Per-shot easing: tuning", "How strongly and how quickly the de-judder eases per shot. Used only while easing is on.", true, false, {
 				{ K::Row, "intent_motion_policy" }, { K::Row, "intent_motion_min" }, { K::Row, "intent_motion_min_shot_s" },
 				{ K::Row, "intent_ease_s" } },
@@ -148,7 +154,11 @@ namespace Vpv
 			{ "repair", "temporal_detail", "Temporal detail",
 				"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
 				"Off by default (read path wired (shadow); picture pass not connected yet).", false, false, {
-				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } } },
+				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_lookahead_frames" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } },
+				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off", { "td_lookahead_frames" } } },
+			{ "repair", "grain_separation", "Grain separation",
+				"Multi-frame grain and fine-texture separation that keeps real film grain intact while repair stages work cleanly on underlying detail. Off by default.", false, false, {
+				{ K::Toggle, "grain_separation" } } },
 			{ "repair", "deband", "Deband",
 				"VP's debander: removes banding from compressed sources and leaves film grain alone.", false, false, {
 				{ K::Row, "deband_vp" },
@@ -180,6 +190,10 @@ namespace Vpv
 				{ K::Toggle, "td_edge_upsample" }, { K::Toggle, "td_neighborhood_clamp" },
 				{ K::Toggle, "td_region_tailoring" }, { K::Toggle, "td_bokeh_match_delta" }, { K::Toggle, "td_region_deband" } },
 				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off" } },
+			{ "repair", "grain_separation_tuning", "Grain separation: tuning",
+				"Overload step-down budget threshold and repeated-frame filter for multi-frame grain separation. Used only while Grain separation is on.", true, false, {
+				{ K::Number, "grain_separation_stepdown_share" }, { K::Toggle, "grain_sep_repeat_gate" } },
+				{ L::Feature, "Grain separation", "grain_separation", nullptr, "off", "off" } },
 
 			// ---- Scaling ----
 			{ "scaling", "rebase", "Re-base (your picture slider)",
@@ -223,8 +237,8 @@ namespace Vpv
 				{ K::Row, "ssim_bitrate_floor" } } },
 
 			// ---- Colour ----
-			{ "colour", "dv", "Display mapping", "How Dolby Vision pictures are mapped to your display. VP's mapping is an approximation of Dolby's, not certified; Original uses libplacebo's own mapping.", false, false, {
-				{ K::Toggle, "dv_display_mapping" }, { K::Toggle, "dv_trims" }, { K::Row, "dv_tone_mapping" }, { K::Row, "dv_post_decode_deband" } } },
+			{ "colour", "dv", "Display mapping", "How Dolby Vision and HDR10+ pictures are mapped to your display. VP's mapping is an approximation, not certified; Original uses libplacebo's own mapping.", false, false, {
+				{ K::Toggle, "dv_display_mapping" }, { K::Toggle, "dv_trims" }, { K::Row, "dv_tone_mapping" }, { K::Row, "dv_post_decode_deband" }, { K::Toggle, "hdr10_plus" } } },
 			// R2-FIX-DVFID H1 (owner rule 115 COLOUR 23): one switch per DV metadata behaviour, all off until judged.
 			{ "colour", "dv_metadata", "Dolby Vision metadata (under test)", "Each switch turns on one way VP reads the Dolby Vision metadata. All off by default: the picture is then VP's mapping as before. Judge one at a time against the LLDV picture of the same title.", true, false, {
 				{ K::Toggle, "dv_l1_authority" }, { K::Toggle, "dv_l1_cie_y" }, { K::Toggle, "dv_l3_scene_min" }, { K::Toggle, "dv_l9_primaries" }, { K::Toggle, "dv_scene_refresh_reset" }, { K::Toggle, "dv_l5_bounds" }, { K::Toggle, "dv_ms_weight" }, { K::Toggle, "dv_l8_targets" }, { K::Toggle, "dv_l8_gamut_match" }, { K::Toggle, "dv_l254_trim_level" }, { K::Toggle, "dv_trims_ictcp_hue" }, { K::Toggle, "dv_trims_tone_chroma" }, { K::Toggle, "dv_l11_whitepoint" }, { K::Toggle, "dv_resync_relatch" } } },
@@ -262,15 +276,18 @@ namespace Vpv
 				{ K::Row, "intent_black" } } },
 
 			// ---- Output ----
+			{ "output", "output_depth", "Output depth",
+				"Matches final output quantization and dithering to the real HDMI link bit depth reported by the display driver, or locks to a chosen bit depth.", false, false, {
+				{ K::Toggle, "output_depth" } } },
 			{ "output", "dither", "Temporal dither",
 				"Choose between libplacebo's dither and VP's motion-aware sigma-delta dither (auto = VP-V default sigma-delta).", false, false, {
 				{ K::Row, "temporal_dither" },
 				{ K::Toggle, "occlusion_mask" } },
 				{ L::Feature, "VP's sigma-delta dither", "temporal_dither", nullptr, "off,libplacebo", "auto",
 					{ "occlusion_mask" } } },
-			{ "output", "presentation", "Presentation and delay", "Where the final output depth and the total delay are set.", false, false, {
+			{ "output", "presentation", "Presentation and delay", "Where libplacebo's dithering and the total delay are set.", false, false, {
 				{ K::Note, "libplacebo's dithering (used when VP's is off) is on VP Renderer > Scaling / Quality; "
-					"display bit depth is on VP Renderer > Color / Output. The total delay: Input tab (Total delay) and the Queue page." } } },
+					"Bill's Display bit depth is used only on the Original pathway. The total delay: Input tab (Total delay) and the Queue page." } } },
 			{ "output", "dither_tuning", "Temporal dither: tuning", "How much grain the dither tolerates before it backs off.", true, false, {
 				{ K::Row, "dither_grain_tolerance_scale" },
 				{ K::Note, "It also follows the grain map (Scaling > Grain-aware downscale)." } },

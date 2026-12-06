@@ -87,6 +87,15 @@ namespace Vpv
             t.defaults.push_back({ "motion_estimate_ahead_spare", "auto" });
             t.defaults.push_back({ "source_resolution_frame_bound", "on" });
             t.defaults.push_back({ "temporal_detail", "off" });
+            t.defaults.push_back({ "td_lookahead_frames", "4" });
+            t.defaults.push_back({ "td_games_mode", "off" });
+            t.defaults.push_back({ "latency_mode", "standard" });
+            t.defaults.push_back({ "fast_objects", "off" });
+            t.defaults.push_back({ "grain_separation", "off" });
+            t.defaults.push_back({ "grain_separation_stepdown_share", "12" });
+            t.defaults.push_back({ "grain_sep_repeat_gate", "auto" });
+            t.defaults.push_back({ "output_depth", "auto" });
+            t.defaults.push_back({ "hdr10_plus", "off" });
             t.defaults.push_back({ "td_limit_kappa", "1.0" });
             t.defaults.push_back({ "td_mode", "cell" });
             t.defaults.push_back({ "td_overlay", "off" });
@@ -153,6 +162,8 @@ namespace Vpv
                 u.toggles.push_back({ "dv_tunnel_gpu_unpack", "Dolby Vision tunnel: GPU unpack", { "on", "off" }, "input.signal" });
                 u.toggles.push_back({ "source_range", "Source range (when the source mislabels it)", { "auto", "full", "limited" }, "input.signal" });
                 u.toggles.push_back({ "intent_content", "Content labels for profile rules (film / video / sports)", { "on", "off" }, "input.source_analysis" });
+                u.toggles.push_back({ "latency_mode", "Latency mode", { "standard", "avr_safe", "games", "competitive" }, "input.queue_timing" });
+                u.toggles.push_back({ "td_games_mode", "Temporal detail in Games mode (backward-only)", { "off", "on" }, "input.queue_timing" });
                 u.planned.push_back({ "label_detector", "Label-detector net (codec family, film grain)", "input.source_analysis" });
                 t.units.push_back(u);
             }
@@ -174,6 +185,7 @@ namespace Vpv
                 u.toggles.push_back({ "intent_motion", "Ease the de-judder per shot (only ever lower)", { "on", "off" }, "motion.consumers" });
                 u.toggles.push_back({ "optical_flow_on_demand", "Optical flow on demand (when look-ahead misses)", { "auto", "on", "off" }, "motion.estimation" });
                 u.toggles.push_back({ "motion_estimate_ahead_spare", "Motion estimate ahead in the slot", { "auto", "on", "off" }, "motion.estimation" });
+                u.toggles.push_back({ "fast_objects", "Fast objects (sports ball protection)", { "off", "on" }, "motion.estimation" });
                 u.planned.push_back({ "motion_ahead_ms", "Motion look-ahead in milliseconds (time-based)", "motion.estimation" });
                 t.units.push_back(u);
             }
@@ -191,6 +203,9 @@ namespace Vpv
                 u.toggles.push_back({ "low_bitrate_handling", "Deband reacts to compression", { "auto", "off", "on" }, "repair.deband" });
                 u.toggles.push_back({ "cut_soft_reset", "Soft reset on a near-cut (high bar)", { "on", "off" }, "repair.texture_restore" });
                 u.toggles.push_back({ "temporal_detail", "Temporal detail (read path wired (shadow); picture pass not connected yet)", { "off", "shadow", "on" }, "repair.encoding" });
+                u.toggles.push_back({ "td_lookahead_frames", "Temporal detail: look-ahead depth", { "4", "6" }, "repair.temporal_detail" });
+                u.toggles.push_back({ "grain_separation", "Temporal grain separation (8+4)", { "off", "auto", "full", "lean", "minimal" }, "repair.texture_restore" });
+                u.toggles.push_back({ "grain_sep_repeat_gate", "Grain separation: repeat-frame filter", { "auto", "off" }, "repair.texture_restore" });
                 u.toggles.push_back({ "td_limit_kappa", "Temporal detail: output limit strictness (kappa)", { "1.0", "1.5", "2.0", "2.5", "3.0" }, "repair.encoding" });
                 u.toggles.push_back({ "td_mode", "Temporal detail: 8x8 residual mode (inactive when transform unknown)", { "cell", "strict" }, "repair.encoding" });
                 u.toggles.push_back({ "td_overlay", "Temporal detail: diagnostic overlay", { "off", "weights", "maps", "focus", "motion" }, "repair.encoding" });
@@ -272,6 +287,7 @@ namespace Vpv
                 u.toggles.push_back({ "appearance_room", "Room lighting", { "cinema", "living_low", "living_lit", "auto" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance_screen_white_measured", "Appearance: screen white measured", { "on", "off" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance_honour_l11", "Appearance: honour the L11 reference mode", { "on", "off" }, "colour.appearance" });
+                u.toggles.push_back({ "hdr10_plus", "HDR10+ dynamic display mapping", { "off", "auto" }, "colour.dm_curve" });
                 u.planned.push_back({ "combined_hdr_lut", "Combined HDR->SDR LUT (low-end cards)", "colour.tone_gamut" });
                 t.units.push_back(u);
             }
@@ -289,11 +305,12 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "output"; u.name = "Output"; u.summary = "The calibration LUT, the dither for the 8-bit link and the presentation.";
-                u.more = "Display bit depth: VP Renderer > Color / Output. libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced.";
+                u.more = "Output depth auto-match is on Output > Main (Bill's Display bit depth is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced.";
                 u.slotIds.push_back("output.calibration_lut");
                 u.slotIds.push_back("output.dither");
                 u.slotIds.push_back("output.presentation");
                 u.toggles.push_back({ "occlusion_mask", "Dither: no smear where new picture appears", { "on", "off" }, "output.dither" });
+                u.toggles.push_back({ "output_depth", "Output depth (HDMI auto-match)", { "auto", "8", "10", "12" }, "output.dither" });
                 t.units.push_back(u);
             }
             t.featureCosts.push_back({ "capture_path", "Capture GPU unpack", "input", 0.36, true, "standard", "docs/audit/laptop-4k30-budget-2026-10-17.md:24 (v210 GPU unpack 0.36 ms at 4K)" });
@@ -306,10 +323,12 @@ namespace Vpv
             t.featureCosts.push_back({ "intent_motion", "Per-shot easing", "motion", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "dejudder_est_qpel", "Quarter-pel motion estimation", "motion", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "dejudder_est_split", "Sub-block motion split", "motion", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "fast_objects", "Fast objects (sports ball protection)", "motion", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "deband_vp", "VP grain-safe debander", "repair", 0.80, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:27 (VP debander 0.8 ms at 4K)" });
             t.featureCosts.push_back({ "texture_restore", "Texture restore", "repair", 1.88, true, "off", "docs/design/core-pathways.md:95 (CL2 4K30 A texture_restore 1.88 ms)" });
             t.featureCosts.push_back({ "detail_pulse_stabilise", "Detail pulse stabilise", "repair", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "temporal_detail", "Temporal detail", "repair", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "grain_separation", "Temporal grain separation (8+4)", "repair", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "source_resolution", "Source-resolution re-base", "scaling", 3.50, true, "native", "docs/audit/laptop-4k30-budget-2026-10-17.md:26 (Re-base 2:1 3.5 ms at 4K)" });
             t.featureCosts.push_back({ "adaptive_downscale", "Grain-aware downscale", "scaling", 2.40, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:29 (Adaptive downscale polar vs separable +2.4 ms at 4K)" });
             t.featureCosts.push_back({ "adaptive_upscale", "Grain-aware upscale", "scaling", -1.0, false, "off", nullptr });
@@ -317,6 +336,7 @@ namespace Vpv
             t.featureCosts.push_back({ "fbo_float32", "32-bit float intermediates", "colour", 2.80, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:30 (fbo_float32 on all FBOs +2.8 ms at 4K)" });
             t.featureCosts.push_back({ "sdr_tone_shape", "SDR tone shape", "colour", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "appearance", "CAM16 room and appearance", "colour", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "hdr10_plus", "HDR10+ dynamic display mapping", "colour", -1.0, false, "off", nullptr });
             t.featureCosts.push_back({ "temporal_dither", "VP sigma-delta temporal dither", "output", 4.20, true, "off,libplacebo", "docs/audit/laptop-4k30-budget-2026-10-17.md:35 (Sigma-delta search 4.2 ms per new frame at 4K)" });
             t.featureCosts.push_back({ "occlusion_mask", "Dither occlusion mask", "output", -1.0, false, "off", nullptr });
             t.retirementNote = "These settings are proposed for retirement. Every one still works exactly as before. For each group below, choose Approve or Keep: your choice is only RECORDED here. Nothing is hidden, turned off or removed until a later clean-up run, which reads your choice. Groups: A proven fixes (kept on), B experiments that lost, C superseded by the new design, D kept but hidden as diagnostics.";

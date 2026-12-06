@@ -1145,6 +1145,61 @@ namespace Vpv
 						: sv == "hermite" ? QStringLiteral("Hermite")
 						: sv == "bilinear" ? QStringLiteral("Bilinear") : Q(v);
 				}
+				else if (std::string(toggle.key) == "latency_mode")
+				{
+					const std::string sv(v);
+					shown = sv == "standard" ? QStringLiteral("Standard (cinema delay budget)")
+						: sv == "avr_safe" ? QStringLiteral("AVR-safe (capped delay budget)")
+						: sv == "games" ? QStringLiteral("Games (1-frame low-latency queue)")
+						: sv == "competitive" ? QStringLiteral("Competitive (0-frame, motion-free)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "td_games_mode")
+				{
+					const std::string sv(v);
+					shown = sv == "off" ? QStringLiteral("Off")
+						: sv == "on" ? QStringLiteral("On (backward-only in Games)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "fast_objects")
+				{
+					const std::string sv(v);
+					shown = sv == "off" ? QStringLiteral("Off")
+						: sv == "on" ? QStringLiteral("On") : Q(v);
+				}
+				else if (std::string(toggle.key) == "grain_separation")
+				{
+					const std::string sv(v);
+					shown = sv == "off" ? QStringLiteral("Off (single-frame)")
+						: sv == "auto" ? QStringLiteral("Auto (8+4 with overload step-down)")
+						: sv == "full" ? QStringLiteral("Full (8 back + 4 ahead)")
+						: sv == "lean" ? QStringLiteral("Lean (8 neighbours)")
+						: sv == "minimal" ? QStringLiteral("Minimal (6 backward)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "grain_sep_repeat_gate")
+				{
+					const std::string sv(v);
+					shown = sv == "auto" ? QStringLiteral("Auto (filter repeated frames)")
+						: sv == "off" ? QStringLiteral("Off (do not filter repeats)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "td_lookahead_frames")
+				{
+					const std::string sv(v);
+					shown = sv == "4" ? QStringLiteral("4 frames (standard)")
+						: sv == "6" ? QStringLiteral("6 frames (extended)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "hdr10_plus")
+				{
+					const std::string sv(v);
+					shown = sv == "off" ? QStringLiteral("Off")
+						: sv == "auto" ? QStringLiteral("Auto (ST 2094-40 + DTM fallback)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "output_depth")
+				{
+					const std::string sv(v);
+					shown = sv == "auto" ? QStringLiteral("Auto (match HDMI link depth)")
+						: sv == "8" ? QStringLiteral("8-bit")
+						: sv == "10" ? QStringLiteral("10-bit")
+						: sv == "12" ? QStringLiteral("12-bit") : Q(v);
+				}
 				combo->addItem(shown, Q(v));
 			}
 			const SlotInfo* slot = table.Slot(toggle.slot);
@@ -1214,6 +1269,22 @@ namespace Vpv
 					return QStringLiteral("Default off. Matched-focus bokeh tailoring tolerance on |focus_ref - focus_cur| in [0, 1] focus space (off | 0.125 | 0.25 | 0.375): vetoes high-band import on rack-focus mismatch while allowing clean L-band stabilization on matched out-of-focus depth (Stage A4-1).\n\n");
 				if (k == "td_region_deband")
 					return QStringLiteral("Default off. Direct L-band region-aware temporal debanding on flat/shallow-gradient regions bounded by the quantization step, publishing coordination guidance to td.maps for downstream debanders (Stage A4-1).\n\n");
+				if (k == "latency_mode")
+					return QStringLiteral("Default Standard. Standard holds the constant cinema delay budget so AVR lip-sync stays fixed. AVR-safe caps the delay budget for AVRs with a shorter audio-delay limit. Games switches to a fixed 1-frame low-latency queue with backward-only processing and skips future look-ahead. Competitive drops to a 0-frame queue with motion estimation and temporal look-ahead turned off for the lowest possible input lag. Original pathway forces Standard.\n\n");
+				if (k == "td_games_mode")
+					return QStringLiteral("Default off. Only active when Latency mode is Games and Temporal detail is on: allows backward-only Temporal detail using already-received frames without adding queue delay. Always ignored in Competitive mode and forced off on the Original pathway.\n\n");
+				if (k == "fast_objects")
+					return QStringLiteral("Default off. Detects small, fast-moving objects such as sports balls and protects them from motion-smoothing blur or tearing. Uses 0 B of GPU memory and 0 GPU passes when off. Original pathway forces off.\n\n");
+				if (k == "grain_separation")
+					return QStringLiteral("Default off. Multi-frame temporal grain separation (up to 8 backward + 4 ahead neighbours) that separates real film grain from fine picture structure before repair passes run. Auto starts at Full and steps down visibly (Full -> Lean -> Minimal -> Off) if GPU time exceeds the step-down share in Advanced, then climbs back once load calms down. Off uses the single-frame grain path with zero extra GPU passes. Original pathway forces off.\n\n");
+				if (k == "grain_sep_repeat_gate")
+					return QStringLiteral("Default auto. Filters repeated frames out of the multi-frame grain separation window so repeated cadence frames do not double-count the same grain pattern. Turning it off disables that filter and shows a visible notice under Fallbacks engaged.\n\n");
+				if (k == "td_lookahead_frames")
+					return QStringLiteral("Default 4 frames. Chooses how many future queued frames Temporal detail may inspect when choosing cleaner reference peaks (4 standard or 6 extended). Games and Competitive latency modes override look-ahead to 0 ahead. Original pathway forces 4.\n\n");
+				if (k == "hdr10_plus")
+					return QStringLiteral("Default off. Auto applies dynamic per-scene HDR10+ (ST 2094-40) display mapping when HDR10+ metadata is present, and uses a smooth measured-peak dynamic tone-mapping fallback on static HDR10 scenes when peak detection is on. Original pathway forces off.\n\n");
+				if (k == "output_depth")
+					return QStringLiteral("Default auto. Queries the active HDMI/DisplayPort link bit depth from the display driver and matches final output quantization and dithering to it (capped to the swapchain container, never quantizing floating-point surfaces). Manual 8, 10, or 12 locks the target depth and shows a visible notice if the real HDMI link disagrees. Status always reports the queried link depth and any fallback honestly. Original pathway leaves Bill's Display bit depth untouched.\n\n");
 				return QString();
 			};
 			const QString what = toggleHelp(toggle.key);
@@ -1466,7 +1537,11 @@ namespace Vpv
 				// FC #10 (motion.estimation): the fast-object clutter-storm ceiling; vetoes are counted as storm in the fast-object diagnostics.
 				{ "fast_object_storm_ceiling", "Fast objects: storm ceiling", 1.0, 32.0, 0, 1.0, 4.0, " blobs",
 					"Default 4: more strong compact bright blobs than this at once count as a clutter storm (confetti, sparks, crowd pan) and "
-					"do not wake or hold the fast-object tracker (1-32). Each veto is counted as storm in the fast-object diagnostics." },
+					"do not wake or hold the fast-object tracker (1-32). Used only while Fast objects is on; each veto is counted as storm in the fast-object diagnostics." },
+				// Wave B (T-A4, repair.grain_split): auto-mode GPU overload step-down budget share percent.
+				{ "grain_separation_stepdown_share", "Step-down GPU budget share", 1.0, 50.0, 0, 1.0, 12.0, "%",
+					"Default 12%: in Auto grain separation mode, if grain separation stays above this share of the measured source frame time "
+					"for 2 seconds it steps down one tier (Full -> Lean -> Minimal -> Off) visibly, and steps back up after 10 calm seconds (1-50%)." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;
@@ -5048,9 +5123,13 @@ namespace Vpv
 			widget->setToolTip(widget->property("vpvOrigToolTip").toString());
 			widget->setProperty("vpvOrigDisabled", false);
 		}
-		if (!kManagedToggles.count(key.toStdString())) return;
-		const QString prefix = QStringLiteral("Managed by VP-V: change it on the VP-V page (or switch VP-V to the "
-			"Original pathway).");
+		const bool isBillDisplayBitDepth = (key == QStringLiteral("display_bit_depth"));
+		if (!kManagedToggles.count(key.toStdString()) && !isBillDisplayBitDepth) return;
+		const QString prefix = isBillDisplayBitDepth
+			? QStringLiteral("Managed by VP-V: use Output depth on the VP-V > Output > Main tab (or switch VP-V to the "
+				"Original pathway).")
+			: QStringLiteral("Managed by VP-V: change it on the VP-V page (or switch VP-V to the "
+				"Original pathway).");
 		if (!widget->property("vpvManaged").toBool())
 		{
 			widget->setProperty("vpvWasEnabled", widget->isEnabled());
@@ -5289,6 +5368,7 @@ bool IsVpvOnlyKey(const QString& key)
         "fade_ms",
         "failed",
         "fast_object_storm_ceiling",
+        "fast_objects",
         "fbo_float32",
         "file_av_offset_ms",
         "file_led_holdover_ms",
@@ -5312,7 +5392,11 @@ bool IsVpvOnlyKey(const QString& key)
         "general_rate_fixes",
         "global_actions",
         "global_hotkeys",
+        "grain_sep_repeat_gate",
+        "grain_separation",
+        "grain_separation_stepdown_share",
         "greyed_state_refresh",
+        "hdr10_plus",
         "hdr_verify",
         "hdr_verify_source_peak",
         "hdr_verify_tone_curve",
@@ -5356,6 +5440,7 @@ bool IsVpvOnlyKey(const QString& key)
         "klein_k10",
         "knee",
         "large",
+        "latency_mode",
         "led_btb_passthrough",
         "led_ceiling",
         "led_cntr_dwell_ms",
@@ -5442,6 +5527,7 @@ bool IsVpvOnlyKey(const QString& key)
         "original",
         "ortho",
         "other",
+        "output_depth",
         "param_",
         "patch",
         "patch_window_percent",
@@ -5604,8 +5690,10 @@ bool IsVpvOnlyKey(const QString& key)
         "td_bokeh_match_delta",
         "td_chroma_weights",
         "td_edge_upsample",
+        "td_games_mode",
         "td_hard_fb_gate",
         "td_limit_kappa",
+        "td_lookahead_frames",
         "td_mode",
         "td_neighborhood_clamp",
         "td_overlay",
@@ -5732,8 +5820,12 @@ bool IsVpvChoiceKey(const QString& key)
         "dv_tunnel_gpu_unpack",
         "efficiency_fixes",
         "extended_range_more_cases",
+        "fast_objects",
         "fbo_float32",
         "general_rate_fixes",
+        "grain_sep_repeat_gate",
+        "grain_separation",
+        "hdr10_plus",
         "intent_black",
         "intent_content",
         "intent_display",
@@ -5743,6 +5835,7 @@ bool IsVpvChoiceKey(const QString& key)
         "interpolation_fallback",
         "interpolation_fill_gaps",
         "interpolation_grain",
+        "latency_mode",
         "low_bitrate_handling",
         "low_latency_path",
         "motion_ahead_frames",
@@ -5758,6 +5851,7 @@ bool IsVpvChoiceKey(const QString& key)
         "optical_flow_global",
         "optical_flow_global_fallback",
         "optical_flow_on_demand",
+        "output_depth",
         "pulldown_fixes",
         "queue_timing_fixes",
         "rebase_kernel_match",
@@ -5778,6 +5872,8 @@ bool IsVpvChoiceKey(const QString& key)
         "source_resolution_text_guard",
         "ssim_bitrate_aware",
         "ssim_residual_stabilise",
+        "td_games_mode",
+        "td_lookahead_frames",
         "temporal_dither",
         "texture_restore",
         "timing_continuity_fixes",
@@ -5798,6 +5894,15 @@ bool VpvRenderingDefault(const QString& key, QString& out)
     if (key == QStringLiteral("saturation")) { out = QStringLiteral("0"); return true; }
     if (key == QStringLiteral("source_geometry_detect")) { out = QStringLiteral("all"); return true; }   // SID r2: wide recognition
     if (key == QStringLiteral("temporal_detail")) { out = QStringLiteral("off"); return true; }          // TD-S7: off by default
+    if (key == QStringLiteral("td_lookahead_frames")) { out = QStringLiteral("4"); return true; }        // Wave B (T-A7): 4 frames default
+    if (key == QStringLiteral("td_games_mode")) { out = QStringLiteral("off"); return true; }            // Wave B (T-A3): off by default
+    if (key == QStringLiteral("latency_mode")) { out = QStringLiteral("standard"); return true; }        // Wave B (T-A3): standard default
+    if (key == QStringLiteral("fast_objects")) { out = QStringLiteral("off"); return true; }             // Wave B: fast_objects off by default
+    if (key == QStringLiteral("grain_separation")) { out = QStringLiteral("off"); return true; }         // Wave B (T-A4): off by default
+    if (key == QStringLiteral("grain_separation_stepdown_share")) { out = QStringLiteral("12"); return true; } // Wave B (T-A4): 12% default
+    if (key == QStringLiteral("grain_sep_repeat_gate")) { out = QStringLiteral("auto"); return true; }   // Wave B (T-A4): auto default
+    if (key == QStringLiteral("output_depth")) { out = QStringLiteral("auto"); return true; }            // Wave B (T-A5): auto default
+    if (key == QStringLiteral("hdr10_plus")) { out = QStringLiteral("off"); return true; }               // Wave B (T-A6): off by default
     if (key == QStringLiteral("td_limit_kappa")) { out = QStringLiteral("1.0"); return true; }           // TD-U3: strict default 1.0
     if (key == QStringLiteral("td_mode")) { out = QStringLiteral("cell"); return true; }                 // TD-S7: cell default
     if (key == QStringLiteral("td_overlay")) { out = QStringLiteral("off"); return true; }               // TD-S7: overlay off
