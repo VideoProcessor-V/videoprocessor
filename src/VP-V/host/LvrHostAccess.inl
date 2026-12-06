@@ -2089,7 +2089,8 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
-	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 	uint64_t nextSeq = 0;
@@ -2126,7 +2127,8 @@ void VpvHostAccess::OnStateAccepted(
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
-	ImplState* s = rs.FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 	{
@@ -2338,7 +2340,8 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	}
 
 	rs.m_frameMeta[queued.sourceSequence] = meta;
-	ImplState* s = rs.FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 
@@ -2416,7 +2419,8 @@ bool VpvHostAccess::ConvertFrame(
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return false;
-	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	const std::shared_ptr<ImplState> sHold = VpvHostStore::FindImplShared(r.m_impl.get());
+	ImplState* const s = sHold.get();
 	if (!s)
 		return false;
 	RendererExtension::ConvertContext cc;
@@ -2443,7 +2447,8 @@ void VpvHostAccess::OnConvertedPublished(
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
-	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 
@@ -4363,7 +4368,7 @@ void VpvHostAccess::OnEntrance(
 
 bool VpvHostAccess::IsOriginalPathway(const void* h) noexcept
 {
-	const ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
 }
 
@@ -4563,7 +4568,7 @@ void VpvHostAccess::SetUnattachedOriginalLock(LibplaceboVideoRenderer& r, bool l
 {
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_unattachedOriginalLock.store(locked, std::memory_order_release);
-	if (ImplState* s = rs.FindImpl())
+	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 		s->unattachedOriginalLock.store(locked, std::memory_order_release);
 }
 

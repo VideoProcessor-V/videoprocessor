@@ -799,8 +799,17 @@ namespace VPRendererFilter
 		while (m_stepHold.load() && m_State == State_Running && !m_pInputPin->IsFlushing())
 			m_stepRelease.Wait(kQueueWaitSliceMs);
 
-		// Never drop: wait (outside every filter lock) until VP has room.
-		if (RendererPtr renderer = Renderer())
+		// Never drop: wait (outside every filter lock) until VP has room — only once the
+		// renderer has been built & started and is not awaiting a rebuild (streams omitting
+		// AvgTimePerFrame defer Build/Start until DeliverSample resolves the rate).
+		RendererPtr renderer;
+		bool rendererBuilt = false;
+		{
+			std::lock_guard<std::mutex> lock(m_rendererMutex);
+			renderer = m_renderer;
+			rendererBuilt = m_rendererBuilt;
+		}
+		if (renderer && rendererBuilt && !m_rendererRestartPending.load(std::memory_order_acquire))
 		{
 			try
 			{

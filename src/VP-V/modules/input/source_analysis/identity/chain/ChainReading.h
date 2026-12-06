@@ -325,15 +325,16 @@ namespace SourceIdentity
 				else
 				{
 					m = Best(ev);
-					const bool nonConvVetoed = !m.native && ((ev.reason & kReasonNonConventional) != 0u
-						|| (ev.hasSummaryAboveC1 && !ev.summaryAboveC1));
+					const bool aboveC1 = m.llr >= lv_.c1 - 1e-9;
+					const bool nonConvVetoed = !m.native && aboveC1
+						&& (ev.hasSummaryAboveC1 ? !ev.summaryAboveC1 : ((ev.reason & kReasonNonConventional) != 0u));
 					if (!m.valid)
 					{
 						++stats_.unsure;
 						state = LatchState::Unknown;
 						reason = ReadingReason::NoEvidence;
 					}
-					else if (!nonConvVetoed && m.llr >= lv_.c1 - 1e-9)
+					else if (aboveC1 && !nonConvVetoed)
 					{
 						confident = true;
 						++stats_.confident;
