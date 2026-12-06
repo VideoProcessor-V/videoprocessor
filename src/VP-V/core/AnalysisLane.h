@@ -383,7 +383,7 @@ public:
     bool ExternalSeal() const { return externalSeal_; }
     // When enabled by a host that drives Configure on NeedsDiscontinuityRebuild(seq), ahead workers and
     // RunAheadNow defer frames whose Indicator::StampOf(seq) already moved past this graph's built discontinuity
-    // stamp (kFull / kSettings* / kRebase* / era), avoiding duplicate computes on a doomed pre-discontinuity graph.
+    // stamp (kSettings* / kRebase* / era), avoiding duplicate computes on a doomed pre-discontinuity graph.
     void SetDeferAheadOnDiscontinuity(bool on) { deferAheadOnDiscontinuity_ = on; }
     bool DeferAheadOnDiscontinuity() const { return deferAheadOnDiscontinuity_; }
     // Render thread: true when Indicator::StampOf(seq) has moved past the active state's built discontinuity stamp.

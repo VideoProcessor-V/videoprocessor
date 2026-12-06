@@ -1930,8 +1930,10 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
     std::shared_ptr<LaneState> st = std::make_shared<LaneState>();
     st->graph = owner_.Current();
     st->builtStamp = builtStamp;
-    st->discontinuityMask = VpIndicator::Bit(VpIndicator::kFull)
-                            | VpIndicator::Bit(VpIndicator::kSettingsAnalysis)
+    // Topology/plane/settings rebuild mask only: a pure kFull / Seek leaves graph topology unchanged
+    // and is handled in-place by stamp/span invalidation and OnSealed's ConservativeFloor without
+    // tearing down LaneState or wiping Regulator telemetry.
+    st->discontinuityMask = VpIndicator::Bit(VpIndicator::kSettingsAnalysis)
                             | VpIndicator::Bit(VpIndicator::kSettingsMotion)
                             | VpIndicator::Bit(VpIndicator::kSettingsRebase)
                             | VpIndicator::Bit(VpIndicator::kSettingsOutput);
