@@ -501,8 +501,7 @@ namespace Gpu
 				if (*t != nullptr)
 					pl_tex_destroy(gpu, t);
 			}
-			if (paramSsbo_ != nullptr)
-				pl_buf_destroy(gpu, &paramSsbo_);
+			paramSsboPool_.Destroy(gpu);
 		}
 		else
 		{
@@ -534,7 +533,7 @@ namespace Gpu
 				s.mhTex = nullptr;
 				s.ld3Tex = nullptr;
 			}
-			paramSsbo_ = nullptr;
+			paramSsboPool_.Forget();
 		}
 		seedHeaderCache_.Clear();
 		chromaApplyHeaderCache_.Clear();
@@ -870,7 +869,7 @@ namespace Gpu
 
 	bool TdV2GpuEngine::HasReleasableGpuResources() const
 	{
-		if (AllocatedPersistentVramBytes() > 0u || paramSsbo_ != nullptr)
+		if (AllocatedPersistentVramBytes() > 0u || paramSsboPool_.AnyAllocated())
 			return true;
 		for (pl_tex t : {
 			privCurBands_, privRefBands_[0], privRefBands_[1], privRefBands_[2], privBandTmpH_,
@@ -3676,13 +3675,14 @@ namespace Gpu
 		const int rLow = phys.rLow;
 		const int rHLow = phys.rHLow;
 
+		paramSsboPool_.BeginFrame();
 		int dispatches = 0;
 		auto runPass = [&](const char* desc, const std::string& hdr, const char* body,
 		                   const pl_shader_desc* descs, int nDescs,
 		                   const pl_shader_var* vars, int nVars,
 		                   int gx, int gy, int gw = 16, int gh = 16, size_t shmem = 0) -> bool
 		{
-			if (!VpvGpu::PassWithParamSsboOverflow(gpu, dispatch, paramSsbo_, desc, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh))
+			if (!VpvGpu::PassWithParamSsboOverflow(gpu, dispatch, paramSsboPool_, desc, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh))
 				return false;
 			++dispatches;
 			return true;

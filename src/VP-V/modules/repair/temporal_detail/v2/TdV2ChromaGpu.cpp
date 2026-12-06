@@ -5201,8 +5201,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				if (*t != nullptr)
 					pl_tex_destroy(gpu, t);
 			}
-			if (paramSsbo_ != nullptr)
-				pl_buf_destroy(gpu, &paramSsbo_);
+			paramSsboPool_.Destroy(gpu);
 		}
 		else
 		{
@@ -5221,7 +5220,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			{
 				*t = nullptr;
 			}
-			paramSsbo_ = nullptr;
+			paramSsboPool_.Forget();
 		}
 	}
 
@@ -5242,7 +5241,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 
 	bool TdV2ChromaGpuEngine::HasReleasableGpuResources() const
 	{
-		if (AllocatedPersistentVramBytes() > 0u || paramSsbo_ != nullptr)
+		if (AllocatedPersistentVramBytes() > 0u || paramSsboPool_.AnyAllocated())
 			return true;
 		for (pl_tex t : {
 			privCurL_, privRefL_[0], privRefL_[1], privRefL_[2], privHalfAreaTmp_,
@@ -6450,13 +6449,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			return chromaCoreHeaderCache_.c4GeomSitedHdr;
 		};
 
+		paramSsboPool_.BeginFrame();
 		int dispatches = 0;
 		auto runPass = [&](const char* desc, const std::string& hdr, const char* body,
 		                   const pl_shader_desc* descs, int nDescs,
 		                   const pl_shader_var* vars, int nVars,
 		                   int gx, int gy, int gw = 16, int gh = 16, size_t shmem = 0) -> bool
 		{
-			if (!VpvGpu::PassWithParamSsboOverflow(gpu, dispatch, paramSsbo_, desc, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh))
+			if (!VpvGpu::PassWithParamSsboOverflow(gpu, dispatch, paramSsboPool_, desc, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh))
 				return false;
 			++dispatches;
 			return true;

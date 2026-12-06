@@ -77,10 +77,23 @@ namespace VpFrameAnalysis
 			}
 			// Exact size: the P1 product of THIS source's dims is half + quarter (HalfLumaBytes), as the lane's own published
 			// read requires (AnalysisLane.h ReadPublishedBytes); any other size is another frame geometry, never reinterpreted.
-			if (!r.Ok() || r.cpu == nullptr || r.cpuBytes != VpLaneProducts::HalfLumaBytes(dims))
+			if (!r.Ok())
 			{
-				// MOA-1: the lane is bound but its product is not available: the caller skips the pair, no private U3 decode.
-				how = VpSkeleton::P1ReadKind::Unread;
+				// MOA-1: when the lane/skeleton owns this frame's P1 and it is unavailable (LanePending, NotQueued,
+				// NotPlannedAhead, ReadbackPending, OverBudget, ...), report Unread so the caller skips the pair with no
+				// private U3 decode. No-memo (None), no registered owner (NoOwnerFill), or an owner decline (OwnerDeclined)
+				// are not lane-bound misses: preserve how = None while still counting Unread.
+				if (r.cause != VpSkeleton::AcquireCause::None
+					&& r.cause != VpSkeleton::AcquireCause::NoOwnerFill
+					&& r.cause != VpSkeleton::AcquireCause::OwnerDeclined)
+				{
+					how = VpSkeleton::P1ReadKind::Unread;
+				}
+				m_unread.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			if (r.cpu == nullptr || r.cpuBytes != VpLaneProducts::HalfLumaBytes(dims))
+			{
 				m_unread.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}

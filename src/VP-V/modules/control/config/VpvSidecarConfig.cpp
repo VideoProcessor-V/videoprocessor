@@ -469,12 +469,20 @@ namespace Vpv
 			outBillText.clear();
 			outVpvText.clear();
 
+			struct PendingVpvLine
+			{
+				std::string sectionHeader;
+				std::string line;
+				bool isHeaderOnly = false;
+			};
+			std::vector<PendingVpvLine> vpvLines;
+			bool hasVpvOwned = false;
+
 			std::istringstream input(mixedText);
 			std::string rawLine;
 			std::string currentHeader;
 			std::string currentNormSection;
 			bool currentSectionIsVpv = false;
-			bool vpvHeaderEmitted = false;
 			size_t lineNumber = 0;
 
 			while (std::getline(input, rawLine))
@@ -494,7 +502,7 @@ namespace Vpv
 				if (parsed.empty())
 				{
 					if (currentSectionIsVpv)
-						outVpvText += rawLine + "\n";
+						vpvLines.push_back({ currentHeader, rawLine, false });
 					else
 						outBillText += rawLine + "\n";
 					continue;
@@ -505,11 +513,10 @@ namespace Vpv
 					currentHeader = ConfigFile::Trim(parsed.substr(1, parsed.size() - 2));
 					currentNormSection = ConfigFile::NormalizeName(currentHeader);
 					currentSectionIsVpv = IsVpvOwnedSection(currentNormSection);
-					vpvHeaderEmitted = false;
 					if (currentSectionIsVpv)
 					{
-						outVpvText += "[" + currentHeader + "]\n";
-						vpvHeaderEmitted = true;
+						hasVpvOwned = true;
+						vpvLines.push_back({ currentHeader, std::string(), true });
 					}
 					else
 					{
@@ -520,7 +527,8 @@ namespace Vpv
 
 				if (currentSectionIsVpv)
 				{
-					outVpvText += rawLine + "\n";
+					hasVpvOwned = true;
+					vpvLines.push_back({ currentHeader, rawLine, false });
 					continue;
 				}
 
@@ -542,17 +550,38 @@ namespace Vpv
 					(normKey == "when" && WhenUsesVpvVariable(rawVal));
 				if (toVpv)
 				{
-					if (!vpvHeaderEmitted && !currentHeader.empty())
-					{
-						outVpvText += "[" + currentHeader + "]\n";
-						vpvHeaderEmitted = true;
-					}
-					outVpvText += rawLine + "\n";
+					hasVpvOwned = true;
+					vpvLines.push_back({ currentHeader, rawLine, false });
 				}
 				else
 				{
 					outBillText += rawLine + "\n";
+					// When splitting a mixed single-file INI that produces a sibling vpv.cfg,
+					// preserve explicit shared renderer keys (chroma_upscaler / dithering) in
+					// vpv.cfg as well so B2 single-authority honours what the mixed file set.
+					if ((normKey == "chroma_upscaler" || normKey == "dithering") &&
+						IsVpvSharedKey(currentNormSection, normKey))
+					{
+						vpvLines.push_back({ currentHeader, rawLine, false });
+					}
 				}
+			}
+
+			if (!hasVpvOwned)
+				return;
+
+			std::string emittedHeader;
+			bool headerActive = false;
+			for (const PendingVpvLine& item : vpvLines)
+			{
+				if (!item.sectionHeader.empty() && (!headerActive || emittedHeader != item.sectionHeader))
+				{
+					outVpvText += "[" + item.sectionHeader + "]\n";
+					emittedHeader = item.sectionHeader;
+					headerActive = true;
+				}
+				if (!item.isHeaderOnly)
+					outVpvText += item.line + "\n";
 			}
 		}
 	}

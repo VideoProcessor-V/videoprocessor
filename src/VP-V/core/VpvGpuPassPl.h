@@ -295,6 +295,134 @@ namespace VpvGpu
 	// Initial reusable param-SSBO floor: 16 std430 vec4 slots (256 bytes) to avoid recreation churn
 	// across passes with small varying parameter counts.
 	constexpr size_t kMinParamSsboBytes = 16 * kStd430BlockAlignBytes;
+	// Triple-buffered in-flight frame depth (backbuffer + 2 queued frames) before reusing a param-SSBO slot.
+	constexpr uint64_t kParamSsboInFlightFrames = 3;
+	// Upper bound on parameter-SSBO overflow passes (nDescs >= 14) per engine per frame:
+	// TD v2 Luma runs up to 3 (p2a, p2b, p3) and Chroma up to 3 (c2a, c2b, c3); next power-of-2 (4) gives 1-pass headroom.
+	constexpr size_t kMaxParamSsboOverflowPassesPerFrame = 4;
+	// Hard pool capacity ceiling: max overflow passes per frame x triple-buffered in-flight frame depth (12 slots).
+	constexpr size_t kMaxParamSsboPoolSlots = kMaxParamSsboOverflowPassesPerFrame * static_cast<size_t>(kParamSsboInFlightFrames);
+
+	// Bounded per-pass parameter SSBO pool preventing same-frame and cross-frame pl_buf_write(offset 0) hazards
+	// on asynchronous D3D11 hardware command queues (e.g. back-to-back C2B -> C3 or P2A -> P2B -> P3).
+	struct ParamSsboPool
+	{
+		struct Slot
+		{
+			pl_buf buf = nullptr;
+			uint64_t lastFrame = 0;
+		};
+
+		std::vector<Slot> slots;
+		uint64_t frameGen = 0;
+
+		void BeginFrame()
+		{
+			++frameGen;
+		}
+
+		bool AnyAllocated() const
+		{
+			for (const Slot& s : slots)
+				if (s.buf != nullptr)
+					return true;
+			return false;
+		}
+
+		void Destroy(pl_gpu gpu)
+		{
+			if (gpu != nullptr)
+			{
+				for (Slot& s : slots)
+				{
+					if (s.buf != nullptr)
+						pl_buf_destroy(gpu, &s.buf);
+				}
+			}
+			slots.clear();
+			frameGen = 0;
+		}
+
+		void Forget()
+		{
+			slots.clear();
+			frameGen = 0;
+		}
+
+		pl_buf Acquire(pl_gpu gpu, size_t totalBytes)
+		{
+			if (gpu == nullptr)
+				return nullptr;
+			if (frameGen == 0)
+				frameGen = 1;
+
+			auto ensureBufSize = [&](pl_buf& buf) -> bool {
+				if (buf != nullptr && buf->params.size >= totalBytes)
+					return true;
+				if (buf != nullptr)
+					pl_buf_destroy(gpu, &buf);
+				pl_buf_params bp{};
+				bp.size = (std::max)(kMinParamSsboBytes, totalBytes);
+				bp.storable = true;
+				bp.host_writable = true;
+				buf = pl_buf_create(gpu, &bp);
+				return buf != nullptr;
+			};
+
+			Slot* deadSlot = nullptr;
+			for (Slot& s : slots)
+			{
+				if (s.buf == nullptr)
+				{
+					if (!deadSlot)
+						deadSlot = &s;
+					continue;
+				}
+				if (s.lastFrame == frameGen)
+					continue;
+				if (frameGen > s.lastFrame && (frameGen - s.lastFrame) < kParamSsboInFlightFrames)
+					continue;
+				if (pl_buf_poll(gpu, s.buf, 0))
+					continue;
+				if (!ensureBufSize(s.buf))
+					return nullptr;
+				s.lastFrame = frameGen;
+				return s.buf;
+			}
+			if (deadSlot != nullptr)
+			{
+				if (!ensureBufSize(deadSlot->buf))
+					return nullptr;
+				deadSlot->lastFrame = frameGen;
+				return deadSlot->buf;
+			}
+			if (slots.size() < kMaxParamSsboPoolSlots)
+			{
+				pl_buf created = nullptr;
+				if (!ensureBufSize(created))
+					return nullptr;
+				slots.push_back(Slot{ created, frameGen });
+				return created;
+			}
+			// At hard capacity: wait for the oldest prior-frame slot to finish on the GPU and reuse it.
+			// If every capped slot was already consumed in this same frame, fail visibly rather than growing or clobbering.
+			Slot* oldest = nullptr;
+			for (Slot& s : slots)
+			{
+				if (s.buf == nullptr || s.lastFrame == frameGen)
+					continue;
+				if (!oldest || s.lastFrame < oldest->lastFrame)
+					oldest = &s;
+			}
+			if (oldest == nullptr)
+				return nullptr;
+			while (pl_buf_poll(gpu, oldest->buf, UINT64_MAX)) {}
+			if (!ensureBufSize(oldest->buf))
+				return nullptr;
+			oldest->lastFrame = frameGen;
+			return oldest->buf;
+		}
+	};
 
 	// Strided layout copy matching libplacebo's memcpy_layout semantics without linking the
 	// unexported non-pl_* memcpy_layout symbol in libplacebo-388.lib.
@@ -323,6 +451,53 @@ namespace VpvGpu
 		}
 	}
 
+	namespace Detail
+	{
+		inline bool PackParamSsboVars(const pl_shader_var* vars, int nVars,
+			std::vector<pl_buffer_var>& bvars, std::vector<uint8_t>& bytes, size_t& totalBytes)
+		{
+			bvars.resize(static_cast<size_t>(nVars));
+			size_t offset = 0;
+			for (int i = 0; i < nVars; ++i)
+			{
+				if (vars[i].data == nullptr)
+					return false;
+				bvars[static_cast<size_t>(i)].var = vars[i].var;
+				bvars[static_cast<size_t>(i)].layout = pl_std430_layout(offset, &vars[i].var);
+				offset = bvars[static_cast<size_t>(i)].layout.offset + bvars[static_cast<size_t>(i)].layout.size;
+			}
+			const size_t alignMask = kStd430BlockAlignBytes - 1u;
+			totalBytes = (std::max)(kStd430BlockAlignBytes, (offset + alignMask) & ~alignMask);
+			bytes.assign(totalBytes, 0);
+			for (int i = 0; i < nVars; ++i)
+				CopyVarLayout(bytes.data(), bvars[static_cast<size_t>(i)].layout,
+					vars[i].data, pl_var_host_layout(0, &vars[i].var));
+			return true;
+		}
+
+		inline bool DispatchWithParamSsbo(pl_gpu gpu, pl_dispatch dispatch, pl_buf ssbo,
+			const char* description, const std::string& header, const char* body,
+			const pl_shader_desc* descs, int nDescs,
+			const std::vector<pl_buffer_var>& bvars, const std::vector<uint8_t>& bytes,
+			int gx, int gy, size_t shmem, int gw, int gh, pl_timer timer)
+		{
+			pl_buf_write(gpu, ssbo, 0, bytes.data(), bytes.size());
+
+			std::vector<pl_shader_desc> extDescs(descs, descs + nDescs);
+			pl_shader_desc pb{};
+			pb.desc.name = "td_params";
+			pb.desc.type = PL_DESC_BUF_STORAGE;
+			pb.desc.access = PL_DESC_ACCESS_READONLY;
+			pb.binding.object = ssbo;
+			pb.buffer_vars = bvars.data();
+			pb.num_buffer_vars = static_cast<int>(bvars.size());
+			extDescs.push_back(pb);
+
+			return Pass(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
+				nullptr, 0, gx, gy, shmem, gw, gh, timer);
+		}
+	}
+
 	// Compute dispatch that spills shader variables into a readonly std430 SSBO (D3D11 raw SRV slot,
 	// max 128) whenever nDescs >= kD3D11CommonShaderCbvSlotCount so libplacebo's auto-UBO never
 	// exceeds D3D11's 14 CBV register slots. Preserves GLSL shader text and pass-cache hits 1:1.
@@ -336,18 +511,12 @@ namespace VpvGpu
 		if (descs == nullptr || vars == nullptr)
 			return false;
 
-		std::vector<pl_buffer_var> bvars(static_cast<size_t>(nVars));
-		size_t offset = 0;
-		for (int i = 0; i < nVars; ++i)
-		{
-			if (vars[i].data == nullptr)
-				return false;
-			bvars[static_cast<size_t>(i)].var = vars[i].var;
-			bvars[static_cast<size_t>(i)].layout = pl_std430_layout(offset, &vars[i].var);
-			offset = bvars[static_cast<size_t>(i)].layout.offset + bvars[static_cast<size_t>(i)].layout.size;
-		}
-		const size_t alignMask = kStd430BlockAlignBytes - 1u;
-		const size_t totalBytes = (std::max)(kStd430BlockAlignBytes, (offset + alignMask) & ~alignMask);
+		std::vector<pl_buffer_var> bvars;
+		std::vector<uint8_t> bytes;
+		size_t totalBytes = 0;
+		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
+			return false;
+
 		if (!paramSsbo || paramSsbo->params.size < totalBytes)
 		{
 			pl_buf_destroy(gpu, &paramSsbo);
@@ -359,25 +528,31 @@ namespace VpvGpu
 			if (!paramSsbo)
 				return false;
 		}
+		return Detail::DispatchWithParamSsbo(gpu, dispatch, paramSsbo, description, header, body,
+			descs, nDescs, bvars, bytes, gx, gy, shmem, gw, gh, timer);
+	}
 
-		std::vector<uint8_t> bytes(totalBytes, 0);
-		for (int i = 0; i < nVars; ++i)
-			CopyVarLayout(bytes.data(), bvars[static_cast<size_t>(i)].layout,
-				vars[i].data, pl_var_host_layout(0, &vars[i].var));
-		pl_buf_write(gpu, paramSsbo, 0, bytes.data(), bytes.size());
+	inline bool PassWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, ParamSsboPool& pool,
+		const char* description, const std::string& header, const char* body,
+		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars,
+		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr)
+	{
+		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
+			return Pass(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer);
+		if (descs == nullptr || vars == nullptr)
+			return false;
 
-		std::vector<pl_shader_desc> extDescs(descs, descs + nDescs);
-		pl_shader_desc pb{};
-		pb.desc.name = "td_params";
-		pb.desc.type = PL_DESC_BUF_STORAGE;
-		pb.desc.access = PL_DESC_ACCESS_READONLY;
-		pb.binding.object = paramSsbo;
-		pb.buffer_vars = bvars.data();
-		pb.num_buffer_vars = nVars;
-		extDescs.push_back(pb);
+		std::vector<pl_buffer_var> bvars;
+		std::vector<uint8_t> bytes;
+		size_t totalBytes = 0;
+		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
+			return false;
 
-		return Pass(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
-			nullptr, 0, gx, gy, shmem, gw, gh, timer);
+		pl_buf ssbo = pool.Acquire(gpu, totalBytes);
+		if (!ssbo)
+			return false;
+		return Detail::DispatchWithParamSsbo(gpu, dispatch, ssbo, description, header, body,
+			descs, nDescs, bvars, bytes, gx, gy, shmem, gw, gh, timer);
 	}
 
 	// One code of the signal in the plane texture's normalised units (as texture_restore / VpDebander).

@@ -680,8 +680,6 @@ namespace MotionAhead
 		CComPtr<ID3D11Device> device;
 		CComPtr<ID3D11DeviceContext> context;
 		NvOpticalFlow::Preset preset = NvOpticalFlow::Preset::Medium;
-		std::unique_ptr<NvOpticalFlow::Engine> engine;
-		std::unique_ptr<NvOpticalFlow::Engine> cameraEngine;   // P-NVOF-SPLIT: the camera stream's own session (SessionKind::Camera), worker only
 		CComPtr<ID3D11Texture2D> camFlowTex[2], camCostTex[2];  // its flow / cost textures (forward, backward)
 		uint64_t camHintSequence = UINT64_MAX, camHintGeneration = 0;   // the "to" frame of the camera engine's last pair (its own hint chain)
 		int cameraTriedW = 0, cameraTriedH = 0;   // the size of the last open attempt (a failure is retried on a size change, not per frame)
@@ -721,6 +719,10 @@ namespace MotionAhead
 		int longPairGridW = 0, longPairGridH = 0;
 		CComPtr<ID3D11Texture2D> requestTex[2];   // W2-C5b: the off-chain pair (from, to); empty until an OffChain request
 		int requestTexW = 0, requestTexH = 0;
+		// Declared AFTER all registered ID3D11Texture2D / device / context members so C++ reverse-order
+		// destruction closes and unregisters `engine` before `cameraEngine` and both before any D3D11 texture is released.
+		std::unique_ptr<NvOpticalFlow::Engine> cameraEngine;   // P-NVOF-SPLIT: the camera stream's own session (SessionKind::Camera), worker only
+		std::unique_ptr<NvOpticalFlow::Engine> engine;
 		std::shared_ptr<VpMotion::P2Slot> slot{ std::make_shared<VpMotion::P2Slot>(MotionAhead::kP2RingPairs) };   // published into (SetSlot injects the engine's)
 	};
 }

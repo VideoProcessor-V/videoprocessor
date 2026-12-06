@@ -586,8 +586,8 @@ namespace Gpu
 		pl_tex chProjIrTex_ = nullptr;
 		pl_tex chRefEnergyTex_ = nullptr;
 		pl_tex inLumaCellWeightsTex_ = nullptr;
-		// Reusable readonly parameter SSBO for compute passes that exceed D3D11's 14-slot CBV binding limit.
-		pl_buf paramSsbo_ = nullptr;
+		// Reusable per-pass readonly parameter SSBO pool for compute passes exceeding D3D11's 14-slot CBV limit.
+		VpvGpu::ParamSsboPool paramSsboPool_;
 
 		// Composed GLSL pass-header caches (keyed by every compile-time #define input; cleared in Release()).
 		struct ChromaEarlyHeaderKey

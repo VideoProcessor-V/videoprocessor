@@ -255,8 +255,10 @@ namespace VpMotion
 			// L-B4 (a) + D3 / FIX3-D6: the producer reads its engine luma from the skeleton's P1 (Acquire CPU form from its thread),
 			// never recomputes it. When analysis_lane is OFF, NoteP1CpuDemand + OfferP1CpuSource serve P1 through the no-lane
 			// CPU owner fill on the producer's own thread (zero render-thread wait; skipped when LaneBound()).
-			Vpv::FrameAnalysis::NoteP1CpuDemand(host_, true);
+			// Standalone VectorEngine (host_ == nullptr) has no skeleton host/memo, so leave p1Source unbound.
+			if (host_ != nullptr)
 			{
+				Vpv::FrameAnalysis::NoteP1CpuDemand(host_, true);
 				const void* memoHost = host_;
 				producer->SetP1Source(std::make_shared<VpFrameAnalysis::P1AcquireSource>(
 					[memoHost](uint64_t seq) {
@@ -282,7 +284,8 @@ namespace VpMotion
 			}
 			else
 			{
-				Vpv::FrameAnalysis::NoteP1CpuDemand(host_, false);
+				if (host_ != nullptr)
+					Vpv::FrameAnalysis::NoteP1CpuDemand(host_, false);
 				const std::string startError = startFailureInjected ? producerStartFailureForTesting_ :
 					producer->Error().empty() ? std::string("no render device") : producer->Error();
 				// W2-C1 (lead 2026-11-11): logged once per failure episode (and when the reason changes), not at every retry.

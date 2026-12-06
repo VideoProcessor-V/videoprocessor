@@ -8,10 +8,12 @@
 #include <dxgi.h>
 
 #include <VP-V/core/GpuAttribution.h>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace NvOpticalFlow
@@ -130,8 +132,32 @@ namespace NvOpticalFlow
 		delete List(functions);
 	}
 
+	void Engine::DrainGpu()
+	{
+		if (!context || !queryStart)
+			return;
+		if (device && FAILED(device->GetDeviceRemovedReason()))
+			return;
+		context->End(queryStart);
+		context->Flush();
+		// Bounded GPU drain matching MotionAheadProducer's 10 s NVOF completion ceiling (5x WDDM 2 s TDR).
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		for (;;)
+		{
+			if (device && FAILED(device->GetDeviceRemovedReason()))
+				break;
+			const HRESULT hr = context->GetData(queryStart, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (hr != S_FALSE)
+				break;
+			if (std::chrono::steady_clock::now() >= deadline)
+				break;
+			std::this_thread::yield();
+		}
+	}
+
 	void Engine::Close()
 	{
+		DrainGpu();
 		NV_OF_D3D11_API_FUNCTION_LIST* f = List(functions);
 		if (f)
 			for (auto& entry : registered)
@@ -142,6 +168,90 @@ namespace NvOpticalFlow
 		if (handle)
 			Sessions::Closed(sessionKind, sessionAdapter);
 		handle = nullptr;
+		hintsEnabled = false;
+		activeHintsMode = false;
+		queryStart.Release();
+	}
+
+	void Engine::Unregister(ID3D11Texture2D* texture)
+	{
+		if (!texture)
+			return;
+		NV_OF_D3D11_API_FUNCTION_LIST* const f = List(functions);
+		auto it = registered.lower_bound(NvOpticalFlow::TextureKey(texture, 0));
+		if (it == registered.end() || it->first.first != texture)
+			return;
+		DrainGpu();
+		for (; it != registered.end() && it->first.first == texture;)
+		{
+			if (f && it->second)
+				f->nvOFUnregisterResourceD3D11(static_cast<NvOFGPUBufferHandle>(it->second));
+			it = registered.erase(it);
+		}
+	}
+
+	bool Engine::ReinitHintsMode(bool wantHints)
+	{
+		if (!handle || !device || !context || !functions)
+		{
+			error = "not open";
+			return false;
+		}
+		CComPtr<ID3D11Device> dev = device;
+		CComPtr<ID3D11DeviceContext> ctx = context;
+		const int w = width, h = height;
+		const Preset p = sessionPreset;
+		const bool wantCosts = costs;
+		const SessionKind kind = sessionKind;
+		Close();
+
+		NV_OF_D3D11_API_FUNCTION_LIST* f = List(functions);
+		NvOFHandle h0 = nullptr;
+		if (f->nvCreateOpticalFlowD3D11(dev, ctx, &h0) != NV_OF_SUCCESS || !h0)
+		{
+			error = "this GPU has no optical flow engine (or it is busy)";
+			return false;
+		}
+		handle = h0;
+		sessionAdapter = Sessions::AdapterKey(dev);
+		sessionKind = kind;
+		sessionPreset = p;
+		Sessions::Opened(sessionKind, sessionAdapter);
+		device = dev;
+		context = ctx;
+		width = w;
+		height = h;
+		costs = wantCosts;
+
+		NV_OF_INIT_PARAMS init{};
+		init.width = static_cast<uint32_t>(w);
+		init.height = static_cast<uint32_t>(h);
+		init.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
+		init.hintGridSize = wantHints ? NV_OF_HINT_VECTOR_GRID_SIZE_4 : NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
+		init.mode = NV_OF_MODE_OPTICALFLOW;
+		init.perfLevel = p == Preset::Slow ? NV_OF_PERF_LEVEL_SLOW : p == Preset::Fast ? NV_OF_PERF_LEVEL_FAST :
+			NV_OF_PERF_LEVEL_MEDIUM;
+		init.enableExternalHints = wantHints ? NV_OF_TRUE : NV_OF_FALSE;
+		init.enableOutputCost = wantCosts ? NV_OF_TRUE : NV_OF_FALSE;
+		init.predDirection = NV_OF_PRED_DIRECTION_BOTH;
+		init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
+		const NV_OF_STATUS status = f->nvOFInit(static_cast<NvOFHandle>(handle), &init);
+		if (status != NV_OF_SUCCESS)
+		{
+			char text[256] = {};
+			uint32_t size = sizeof(text);
+			f->nvOFGetLastError(static_cast<NvOFHandle>(handle), text, &size);
+			error = std::string(wantHints ? "optical flow (external hints) init failed: " : "optical flow init failed: ") + text;
+			Close();
+			return false;
+		}
+		hintsEnabled = true;
+		activeHintsMode = wantHints;
+		D3D11_QUERY_DESC q{};
+		q.Query = D3D11_QUERY_EVENT;
+		queryStart.Release();
+		device->CreateQuery(&q, &queryStart);
+		return true;
 	}
 
 	bool Engine::Open(ID3D11Device* deviceIn, ID3D11DeviceContext* contextIn, int w, int h, Preset preset, bool wantCosts, SessionKind kind,
@@ -186,6 +296,7 @@ namespace NvOpticalFlow
 		handle = h0;
 		sessionAdapter = Sessions::AdapterKey(deviceIn);
 		sessionKind = kind;
+		sessionPreset = preset;
 		Sessions::Opened(sessionKind, sessionAdapter);   // SK-MV: the one-engine guard counts the open session (P-NVOF-SPLIT: Engine or Camera)
 		device = deviceIn;
 		context = contextIn;
@@ -193,6 +304,7 @@ namespace NvOpticalFlow
 		height = h;
 		costs = wantCosts;
 		hintsEnabled = false;
+		activeHintsMode = false;
 		if (externalHints)
 		{
 			// The hint capability is checked first so a refusal carries its own words (the caller opens again without hints).
@@ -227,6 +339,7 @@ namespace NvOpticalFlow
 			return false;
 		}
 		hintsEnabled = externalHints;
+		activeHintsMode = externalHints;
 		D3D11_QUERY_DESC q{};
 		q.Query = D3D11_QUERY_EVENT;
 		queryStart.Release();
@@ -268,6 +381,15 @@ namespace NvOpticalFlow
 		{
 			error = "this session was opened without external hints";
 			return false;
+		}
+		// NVIDIA NVOF 5.0 D3D11 returns NV_OF_ERR_INVALID_PTR when nvOFExecute receives externalHints == nullptr
+		// on a session initialized with enableExternalHints = NV_OF_TRUE. Switch the single session's driver init
+		// mode transparently without fabricating a zero-hint buffer (which would bias flow toward (0,0)).
+		const bool wantHints = (hint != nullptr);
+		if (hintsEnabled && activeHintsMode != wantHints)
+		{
+			if (!ReinitHintsMode(wantHints))
+				return false;
 		}
 		void* in = Registered(from);
 		void* ref = Registered(to);

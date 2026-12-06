@@ -106,6 +106,8 @@ namespace NvOpticalFlow
 		// so an execute without `hint` is the same call as on a session opened without hints.
 		bool Open(ID3D11Device* device, ID3D11DeviceContext* context, int width, int height, Preset preset,
 			bool costs = true, SessionKind kind = SessionKind::Engine, bool externalHints = false);
+		void Close();
+		void Unregister(ID3D11Texture2D* texture);
 		bool IsOpen() const { return handle != nullptr; }
 		bool ExternalHints() const { return handle != nullptr && hintsEnabled; }
 
@@ -131,22 +133,25 @@ namespace NvOpticalFlow
 		uint64_t Registrations() const { return registrations; }
 
 	private:
+		void DrainGpu();
+		bool ReinitHintsMode(bool wantHints);
 		void* Registered(ID3D11Texture2D* texture);
-		void Close();
 
 		void* module = nullptr;      // nvofapi64.dll
 		void* functions = nullptr;   // NV_OF_D3D11_API_FUNCTION_LIST
 		void* handle = nullptr;      // NvOFHandle
 		CComPtr<ID3D11Device> device;
 		CComPtr<ID3D11DeviceContext> context;
-		CComPtr<ID3D11Query> queryStart;   // an event query (timing)
+		CComPtr<ID3D11Query> queryStart;   // an event query (timing / close drain)
 		std::map<TextureKey, void*> registered;   // MOA-7: (pointer, texture generation) -> registered buffer
 		uint64_t registrations = 0;               // MOA-7: driver registrations made over this engine's life
 		uint64_t sessionAdapter = 0;   // the GPU this session is counted under while its handle is open (Sessions)
 		SessionKind sessionKind = SessionKind::Engine;   // the kind it is counted as (Open's argument)
+		Preset sessionPreset = Preset::Medium;
 		int width = 0, height = 0;
 		bool costs = false;
-		bool hintsEnabled = false;   // the open session was initialised with enableExternalHints
+		bool hintsEnabled = false;     // the open session supports external hints (opened with externalHints = true)
+		bool activeHintsMode = false;  // the driver handle's current nvOFInit enableExternalHints mode
 		std::string error;
 	};
 

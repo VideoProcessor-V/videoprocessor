@@ -1392,10 +1392,14 @@ void VpvHostAccess::OnSettingsLoaded(
 		chromaUpscaler = overrides.chromaUpscaler
 			? std::string(overrides.chromaUpscaler)
 			: vpvChroma;
-		if (!usedLegacyFallback)
-			dithering = vpvDithering;
-		else if (hasVpvDithering)
-			dithering = vpvDithering;
+		const bool outputDitherOff = CalibrationLutHost::ContainsSlotToken(ext.pipelineSlotsOff, "output.dither");
+		if (!outputDitherOff)
+		{
+			if (!usedLegacyFallback)
+				dithering = vpvDithering;
+			else if (hasVpvDithering)
+				dithering = vpvDithering;
+		}
 
 		// OD-2: the winner is unchanged; an explicit Bill value that VP-V replaced is made visible.
 		auto replaced = [&](bool explicitInBill, const std::string& billValue, const std::string& finalValue) {
@@ -3574,7 +3578,7 @@ void VpvHostAccess::FinishUploadedImageRepr(
 					? PL_COLOR_LEVELS_FULL
 					: PL_COLOR_LEVELS_LIMITED;
 			}
-			else
+			else if (cpuRgb)
 			{
 				rangeNotApplied = true;
 			}

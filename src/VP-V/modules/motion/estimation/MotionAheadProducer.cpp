@@ -438,7 +438,16 @@ namespace MotionAhead
 		}
 		if (drain && context)
 			DrainStagingSets(false);   // in-flight sets already hold their camera copies; only the engine and its textures go
-		cameraEngine.reset();   // the session leaves Sessions (Camera) here
+		// Unregister shared input textures from the surviving shared engine before tearing down cameraEngine
+		// so NVIDIA's D3D11 NVOF interop does not leave stale shared-resource registrations on `engine`.
+		if (drain && engine && engine->IsOpen())
+		{
+			for (int i = 0; i < kLumaRingSlots; ++i)
+				engine->Unregister(lumaTex[i]);
+			for (int i = 0; i < 2; ++i)
+				engine->Unregister(requestTex[i]);
+		}
+		cameraEngine.reset();   // drains GPU, unregisters its resources, and leaves Sessions (Camera) here
 		for (int i = 0; i < 2; ++i)
 		{
 			camFlowTex[i].Release();
@@ -1062,8 +1071,8 @@ namespace MotionAhead
 		}
 		stagingRing.UnbindEngineThread();
 		stagingRing.Clear();
-		CloseCameraSession(false);   // P-NVOF-SPLIT: the camera session goes with the engine (its state stays: the next pair reopens it)
 		engine.reset();
+		CloseCameraSession(false);   // P-NVOF-SPLIT: the camera session goes with the engine (its state stays: the next pair reopens it)
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofProducer);   // MV7: the ring textures go with the engine
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofProducer, false);
 		for (int i = 0; i < 2; ++i)
@@ -1387,37 +1396,17 @@ namespace MotionAhead
 	bool Producer::EnsureSize(int halfW, int halfH)
 	{
 		if (halfW == sizeW && halfH == sizeH && engine && engine->IsOpen() && engine->ExternalHints() == longPairHintsWanted) return true;
-		// Drain all in-flight staging sets and wait for BACK before destroying the old staging textures.
+		// Drain all in-flight staging sets and wait for BACK before reopening the engine or rebuilding textures.
 		if (!DrainStagingSets(false))
 			return false;
 		backQueue.WaitIdle();
 		FlushR6ExtrasIfStarted();
 		stagingRing.Clear();
-		CloseCameraSession(false);   // P-NVOF-SPLIT: the staging sets are drained above; the camera session reopens at the new size (retry point b)
+		const bool sameSizeReopen = (halfW == sizeW && halfH == sizeH &&
+			lumaTex[0] != nullptr && flowTex[0] != nullptr && costTex[0] != nullptr);
 		engine.reset();
-		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofProducer);   // MV7: re-declared below for the new size
-		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofProducer, true);
-		for (int i = 0; i < 2; ++i)
-		{
-			flowTex[i].Release(); costTex[i].Release();
-		}
-		for (int k = 0; k < kStagingSets; ++k)
-		{
-			for (int i = 0; i < 2; ++i)
-			{
-				stagingSets[k].flowRead[i].Release();
-				stagingSets[k].costRead[i].Release();
-				stagingSets[k].camFlowRead[i].Release();
-				stagingSets[k].camCostRead[i].Release();
-			}
-			stagingSets[k].eventQuery.Release();
-			stagingSets[k].camEventQuery.Release();
-			ReleaseStagingSetMeta(k);
-		}
-		for (int i = 0; i < kLumaRingSlots; ++i)
-			lumaTex[i].Release();
-		lumaRing.Clear();
-		havePrevious = false;
+		hintSequence = UINT64_MAX;   // fresh NVOF handle has no prior execute; next pair must run unhinted
+		CloseCameraSession(false);   // P-NVOF-SPLIT: the staging sets are drained above; the camera session reopens on next pair
 		// Tear down any partial allocations and withdraw/deactivate VRAM accounting on any failure
 		// while preserving the exact error string and ENGINE-thread staging-ring affinity.
 		auto fail = [&](std::string msg) {
@@ -1429,37 +1418,63 @@ namespace MotionAhead
 			stagingRing.BindEngineThread();
 			return false;
 		};
-		const int gw = (halfW + 3) / 4, gh = (halfH + 3) / 4;
-		auto make = [&](int tw, int th, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
-			D3D11_TEXTURE2D_DESC desc{};
-			desc.Width = static_cast<UINT>(tw); desc.Height = static_cast<UINT>(th);
-			desc.MipLevels = 1;
-			desc.ArraySize = 1;
-			desc.Format = format;
-			desc.SampleDesc.Count = 1;
-			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
-			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
-			return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
-		};
-		for (int i = 0; i < kLumaRingSlots; ++i)
-			if (!make(halfW, halfH, NvOpticalFlow::Engine::InputFormat(), false, lumaTex[i]))
-				return fail("cannot create its textures");
-		for (int i = 0; i < 2; ++i)
-			if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), false, flowTex[i]) ||
-				!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), false, costTex[i]))
-				return fail("cannot create its textures");
-		D3D11_QUERY_DESC qd{};
-		qd.Query = D3D11_QUERY_EVENT;
-		for (int k = 0; k < kStagingSets; ++k)
+		if (!sameSizeReopen)
 		{
+			VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofProducer);   // MV7: re-declared below for the new size
+			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofProducer, true);
 			for (int i = 0; i < 2; ++i)
-				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), true, stagingSets[k].flowRead[i]) ||
-					!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), true, stagingSets[k].costRead[i]))
+			{
+				flowTex[i].Release(); costTex[i].Release();
+			}
+			for (int k = 0; k < kStagingSets; ++k)
+			{
+				for (int i = 0; i < 2; ++i)
+				{
+					stagingSets[k].flowRead[i].Release();
+					stagingSets[k].costRead[i].Release();
+					stagingSets[k].camFlowRead[i].Release();
+					stagingSets[k].camCostRead[i].Release();
+				}
+				stagingSets[k].eventQuery.Release();
+				stagingSets[k].camEventQuery.Release();
+				ReleaseStagingSetMeta(k);
+			}
+			for (int i = 0; i < kLumaRingSlots; ++i)
+				lumaTex[i].Release();
+			lumaRing.Clear();
+			havePrevious = false;
+			const int gw = (halfW + 3) / 4, gh = (halfH + 3) / 4;
+			auto make = [&](int tw, int th, DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
+				D3D11_TEXTURE2D_DESC desc{};
+				desc.Width = static_cast<UINT>(tw); desc.Height = static_cast<UINT>(th);
+				desc.MipLevels = 1;
+				desc.ArraySize = 1;
+				desc.Format = format;
+				desc.SampleDesc.Count = 1;
+				desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+				desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+				desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+				return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &tex));
+			};
+			for (int i = 0; i < kLumaRingSlots; ++i)
+				if (!make(halfW, halfH, NvOpticalFlow::Engine::InputFormat(), false, lumaTex[i]))
 					return fail("cannot create its textures");
-			if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)) ||
-				FAILED(device->CreateQuery(&qd, &stagingSets[k].camEventQuery)))
-				return fail("cannot create its event query");
+			for (int i = 0; i < 2; ++i)
+				if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), false, flowTex[i]) ||
+					!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), false, costTex[i]))
+					return fail("cannot create its textures");
+			D3D11_QUERY_DESC qd{};
+			qd.Query = D3D11_QUERY_EVENT;
+			for (int k = 0; k < kStagingSets; ++k)
+			{
+				for (int i = 0; i < 2; ++i)
+					if (!make(gw, gh, NvOpticalFlow::Engine::FlowFormat(), true, stagingSets[k].flowRead[i]) ||
+						!make(gw, gh, NvOpticalFlow::Engine::CostFormat(), true, stagingSets[k].costRead[i]))
+						return fail("cannot create its textures");
+				if (FAILED(device->CreateQuery(&qd, &stagingSets[k].eventQuery)) ||
+					FAILED(device->CreateQuery(&qd, &stagingSets[k].camEventQuery)))
+					return fail("cannot create its event query");
+			}
 		}
 		// CFA-4: with external hints only once a long pair asked for them (longPairHintsWanted); a driver that refuses them keeps the plain
 		// session (the long pair then declines with the reason, visibly) and the producer is not failed for an optional feature.
@@ -1480,12 +1495,15 @@ namespace MotionAhead
 		}
 		if (!opened)
 			return fail(engine->LastError());
-		sizeW = halfW;
-		sizeH = halfH;
-		// MV7: the ring textures (2 sets) are this producer's VRAM; the governor counts them (VramUsers.h). The readback staging copies are system RAM: not counted.
-		// The engine-luma ring holds kLumaRingSlots luma textures (RingBytes counts two): the extra ones are declared here too.
-		VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserNvofProducer,
-			NvOpticalFlow::RingBytes(halfW, halfH, false, false) + static_cast<uint64_t>(kLumaRingSlots - 2) * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH));
+		if (!sameSizeReopen)
+		{
+			sizeW = halfW;
+			sizeH = halfH;
+			// MV7: the ring textures (2 sets) are this producer's VRAM; the governor counts them (VramUsers.h). The readback staging copies are system RAM: not counted.
+			// The engine-luma ring holds kLumaRingSlots luma textures (RingBytes counts two): the extra ones are declared here too.
+			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserNvofProducer,
+				NvOpticalFlow::RingBytes(halfW, halfH, false, false) + static_cast<uint64_t>(kLumaRingSlots - 2) * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH));
+		}
 		return true;
 	}
 
@@ -2118,6 +2136,16 @@ namespace MotionAhead
 
 	void Producer::ReleaseRequestTextures()
 	{
+		if (engine)
+		{
+			engine->Unregister(requestTex[0]);
+			engine->Unregister(requestTex[1]);
+		}
+		if (cameraEngine)
+		{
+			cameraEngine->Unregister(requestTex[0]);
+			cameraEngine->Unregister(requestTex[1]);
+		}
 		if (requestTex[0] || requestTex[1])
 			VpSkeleton::VramUsers::Instance().Withdraw(&requestTex[0], VpSkeleton::kUserNvofProducer);
 		requestTex[0].Release();
@@ -2793,6 +2821,8 @@ namespace MotionAhead
 
 	void Producer::ReleaseLongPairTextures()
 	{
+		if (engine)
+			engine->Unregister(longPairHintTex);
 		if (longPairHintTex)
 			VpSkeleton::VramUsers::Instance().Withdraw(&longPairHintTex, VpSkeleton::kUserNvofProducer);
 		longPairHintTex.Release();
