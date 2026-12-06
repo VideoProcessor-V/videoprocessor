@@ -1104,7 +1104,7 @@ namespace Vpv
 				extraParams = &timedParams;
 				// D6 #4: narrow OutputSegments::Merger::Scope strictly around the leaf pl_render_image call
 				// so RenderCrossfadeMix sees unmerged hooks (avoiding double OutputEncodingRepair).
-				auto renderExtraLeaf = [&](const pl_frame& src, const pl_frame& dst) -> bool
+				auto renderExtraLeaf = [&](const pl_frame& src, pl_frame& dst) -> bool
 				{
 					if (extraFade && RenderCrossfadeMix(extraFrom, src, dst, *extraParams, nullptr, rebaseFade))
 						return true;

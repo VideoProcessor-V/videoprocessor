@@ -21,6 +21,7 @@
 #include <HDRData.h>
 
 #include <VP-V/modules/input/capture/filesource/FileClockMapper.h>
+#include <VP-V/modules/input/capture/filesource/FileMediaTypeAdapter.h>
 #include <VP-V/modules/input/capture/filesource/FilePlaybackState.h>
 #include <VP-V/modules/input/capture/filesource/RationalRate.h>
 #include <VP-V/modules/input/capture/filesource/FileSideData.h>
