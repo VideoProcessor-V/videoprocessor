@@ -10,6 +10,7 @@
 #include "VideoProcessorApp.h"
 
 #include <DebugLog.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <UnifiedProfileRuntime.h>
@@ -30,11 +31,15 @@ void ApplyUnifiedQueueTargetAndLookahead(
 	const bool effectiveHasLatency = !request.lowLatencyPath && request.hasTargetLatencyMs;
 	const int effectiveLatencyMs = request.lowLatencyPath ? 0 : request.targetLatencyMs;
 	const int effectiveBaseLatencyMs = request.lowLatencyPath ? 0 : s.profileBaseTargetLatencyMs;
+	const QueueLatency::Rounding rounding = !Vpv::RunningPathway::Original()
+		? QueueLatency::Rounding::Floor
+		: QueueLatency::Rounding::Ceil;
 	s.queueTargetDecision = QueueLatency::ResolveTargetFrames(
 		effectiveHasLatency, effectiveLatencyMs,
 		snapshot.queue.hasTargetFrames, snapshot.queue.targetFrames,
 		effectiveBaseLatencyMs, request.profileBaseTargetFrames,
-		request.sourceRateHz, request.generalRateFixes);
+		request.sourceRateHz, request.generalRateFixes,
+		rounding);
 	s.queueTargetDecision = QueueLatency::ClampToCapacity(
 		s.queueTargetDecision, request.queueCapacity);
 

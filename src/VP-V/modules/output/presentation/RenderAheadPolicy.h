@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <VP-V/modules/output/presentation/OpenLoopDisplayRate.h>
+#include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/RobustStats.h>
 
@@ -632,14 +633,28 @@ namespace RenderAhead
 		}
 	};
 
-	// The temporal_detail setting (off | shadow | on) as an epoch state; anything else is off.
-	inline TdEpochState TdEpochStateFor(const std::string& temporalDetail)
+	// The temporal_detail setting (off | shadow | on) and look-ahead depth as an epoch state;
+	// anything other than "shadow" or "on" is off (aheadFrames = 0, Key() = 0 regardless of requested depth).
+	// Active modes snap aheadFrames to the discrete supported depths {DelayBudget::kDesignDepth, VpSkeleton::kAheadCeiling}
+	// (matching TdV2::ClampLookaheadFrames so RenderAheadPolicy and TdV2Settings never diverge on intermediate values).
+	inline TdEpochState TdEpochStateFor(const std::string& temporalDetail, int aheadFrames = DelayBudget::kDesignDepth)
 	{
+		constexpr int kExtendedAhead = static_cast<int>(VpSkeleton::kAheadCeiling);
+		const int clampedAhead = aheadFrames >= kExtendedAhead ? kExtendedAhead : DelayBudget::kDesignDepth;
 		if (temporalDetail == "shadow")
-			return { TdEpochMode::Shadow, DelayBudget::kDesignDepth };
+			return { TdEpochMode::Shadow, clampedAhead };
 		if (temporalDetail == "on")
-			return { TdEpochMode::On, DelayBudget::kDesignDepth };
+			return { TdEpochMode::On, clampedAhead };
 		return {};
+	}
+
+	// Plain-English decision text recorded when the TD epoch key changes (mode or look-ahead depth).
+	inline std::string TdEpochDecisionText(const TdEpochState& td)
+	{
+		const char* const mode = td.mode == TdEpochMode::On ? "on" :
+			td.mode == TdEpochMode::Shadow ? "shadow" : "off";
+		return "temporal detail " + std::string(mode) + ", " + std::to_string(td.aheadFrames) +
+			" ahead: the render-ahead gate starts again";
 	}
 
 	class GateEpoch

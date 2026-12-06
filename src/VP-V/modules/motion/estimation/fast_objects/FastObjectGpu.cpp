@@ -5375,10 +5375,12 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			context->Dispatch(groupsX1, groupsY1, 1);
 		}
 
-		// Cleanly unbind all samplers, SRVs & UAVs so caller pipeline sees zero lingering state.
+		// Cleanly unbind all samplers, CBVs, SRVs & UAVs so caller pipeline sees zero lingering state.
 		ID3D11SamplerState* nullSamplers[1] = { nullptr };
+		ID3D11Buffer* nullCbs[1] = { nullptr };
 		ID3D11ShaderResourceView* nullSrvs[14] = {};
 		context->CSSetSamplers(0, 1, nullSamplers);
+		context->CSSetConstantBuffers(0, 1, nullCbs);
 		context->CSSetUnorderedAccessViews(0, 4, nullUavs4, nullptr);
 		context->CSSetShaderResources(0, 14, nullSrvs);
 		context->CSSetShader(nullptr, nullptr, 0);
@@ -5864,16 +5866,47 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 				SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv));
 		};
 
+		auto recomputeVram = [&]() -> size_t
+		{
+			size_t bytes = 0u;
+			for (int i = 0; i < 3; ++i)
+			{
+				if (impl_->texLuma[i])
+					bytes += static_cast<size_t>(impl_->w) * static_cast<size_t>(impl_->h) * sizeof(float);
+				if (impl_->texCb[i])
+					bytes += static_cast<size_t>(impl_->cw) * static_cast<size_t>(impl_->ch) * sizeof(float);
+				if (impl_->texCr[i])
+					bytes += static_cast<size_t>(impl_->cw) * static_cast<size_t>(impl_->ch) * sizeof(float);
+			}
+			if (impl_->texGrain && impl_->grainW > 0 && impl_->grainH > 0)
+				bytes += static_cast<size_t>(impl_->grainW) * static_cast<size_t>(impl_->grainH) * sizeof(float);
+			if (impl_->texGuard && impl_->guardW > 0 && impl_->guardH > 0)
+				bytes += static_cast<size_t>(impl_->guardW) * static_cast<size_t>(impl_->guardH) * sizeof(uint32_t);
+			allocatedVramBytes_ = bytes;
+			return bytes;
+		};
+
 		if (impl_->w != cpuIn.width || impl_->h != cpuIn.height || impl_->hasChroma != wantChroma ||
 			(wantChroma && (impl_->cw != reqCw || impl_->ch != reqCh)))
 		{
+			auto resetTriplet = [&]()
+			{
+				for (int j = 0; j < 3; ++j)
+				{
+					impl_->srvLuma[j].Reset(); impl_->texLuma[j].Reset();
+					impl_->srvCb[j].Reset();   impl_->texCb[j].Reset();
+					impl_->srvCr[j].Reset();   impl_->texCr[j].Reset();
+				}
+				impl_->w = impl_->h = impl_->cw = impl_->ch = 0;
+				impl_->hasChroma = false;
+				recomputeVram();
+			};
+			resetTriplet();
 			for (int i = 0; i < 3; ++i)
 			{
-				impl_->srvLuma[i].Reset(); impl_->texLuma[i].Reset();
-				impl_->srvCb[i].Reset();   impl_->texCb[i].Reset();
-				impl_->srvCr[i].Reset();   impl_->texCr[i].Reset();
 				if (!makeTexSrv(cpuIn.width, cpuIn.height, DXGI_FORMAT_R32_FLOAT, impl_->texLuma[i], impl_->srvLuma[i]))
 				{
+					resetTriplet();
 					if (why) *why = "CreateTexture2D(luma) failed";
 					return false;
 				}
@@ -5882,6 +5915,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					if (!makeTexSrv(reqCw, reqCh, DXGI_FORMAT_R32_FLOAT, impl_->texCb[i], impl_->srvCb[i]) ||
 						!makeTexSrv(reqCw, reqCh, DXGI_FORMAT_R32_FLOAT, impl_->texCr[i], impl_->srvCr[i]))
 					{
+						resetTriplet();
 						if (why) *why = "CreateTexture2D(chroma) failed";
 						return false;
 					}
@@ -5916,8 +5950,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			if (impl_->grainW != cpuIn.grainGridW || impl_->grainH != cpuIn.grainGridH)
 			{
 				impl_->srvGrain.Reset(); impl_->texGrain.Reset();
+				impl_->grainW = impl_->grainH = 0;
 				if (!makeTexSrv(cpuIn.grainGridW, cpuIn.grainGridH, DXGI_FORMAT_R32_FLOAT, impl_->texGrain, impl_->srvGrain))
 				{
+					impl_->srvGrain.Reset(); impl_->texGrain.Reset();
+					recomputeVram();
 					if (why) *why = "CreateTexture2D(grainVarMap) failed";
 					return false;
 				}
@@ -5935,8 +5972,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			if (impl_->guardW != cpuIn.guardGridW || impl_->guardH != cpuIn.guardGridH)
 			{
 				impl_->srvGuard.Reset(); impl_->texGuard.Reset();
+				impl_->guardW = impl_->guardH = 0;
 				if (!makeTexSrv(cpuIn.guardGridW, cpuIn.guardGridH, DXGI_FORMAT_R32_UINT, impl_->texGuard, impl_->srvGuard))
 				{
+					impl_->srvGuard.Reset(); impl_->texGuard.Reset();
+					recomputeVram();
 					if (why) *why = "CreateTexture2D(guardMap) failed";
 					return false;
 				}
@@ -5953,14 +5993,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			impl_->guardScratch.clear();
 		}
 
-		size_t vram = static_cast<size_t>(impl_->w) * static_cast<size_t>(impl_->h) * sizeof(float) * 3u;
-		if (impl_->hasChroma)
-			vram += static_cast<size_t>(impl_->cw) * static_cast<size_t>(impl_->ch) * sizeof(float) * 6u;
-		if (impl_->grainW > 0 && impl_->grainH > 0)
-			vram += static_cast<size_t>(impl_->grainW) * static_cast<size_t>(impl_->grainH) * sizeof(float);
-		if (impl_->guardW > 0 && impl_->guardH > 0)
-			vram += static_cast<size_t>(impl_->guardW) * static_cast<size_t>(impl_->guardH) * sizeof(uint32_t);
-		allocatedVramBytes_ = vram;
+		recomputeVram();
 
 		outGpuIn.lumaPrevSrv = impl_->srvLuma[0].Get();
 		outGpuIn.lumaCurSrv = impl_->srvLuma[1].Get();

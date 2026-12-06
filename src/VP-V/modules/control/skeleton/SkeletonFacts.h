@@ -19,7 +19,7 @@
 #include <vector>
 
 namespace VpLaneProducts { class LightLevelKernel; }   // lane/LaneGpuLightKernel.h (not included here)
-namespace VpSkeleton { class SpareHost; struct Graph; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B)
+namespace VpSkeleton { class SpareHost; struct Graph; class QueueWindowBoard; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B), core/QueueWindow.h
 
 namespace Vpv
 {
@@ -202,6 +202,18 @@ namespace Vpv
 			// Default (an implementer without lanes): the plain declaration.
 			virtual void SetRaisingExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
 				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& /*reason*/) { SetExternalDemand(host, owner, consumers, publishedOutside); }
+			// OD:1125 / 6-ahead TD: declares a raising external demand together with an optional ahead-compute depth
+			// (`aheadNeed` frames, 0 = none) and consumer label (`aheadConsumer`, null/empty falls back to `reason`)
+			// fed into QueueWindow::DeriveWindow alongside memo owner fills. Default delegates to the 5-arg
+			// SetRaisingExternalDemand so existing test doubles keep working without signature changes.
+			virtual void SetRaisingExternalDemandWithAhead(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
+				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason,
+				uint16_t /*aheadNeed*/, const char* /*aheadConsumer*/ = nullptr)
+			{
+				SetRaisingExternalDemand(host, owner, consumers, publishedOutside, reason);
+			}
+			// Live per-host queue window snapshot board (seqlock; any thread). Null when unsupported or no host memo exists.
+			virtual const VpSkeleton::QueueWindowBoard* WindowBoardOf(const void* /*host*/) const { return nullptr; }
 			// The CURRENT lease of the host's lane for `product` (AnalysisLane::Lease: the product's bytes ring added), for a component that
 			// publishes a product it declared publishedOutside (the camera's on-time P7). Any thread. EMPTY (no table) when the host has no
 			// lane (analysis_lane off, no source yet) or the graph does not hold the product: the caller uses its own path, visibly.

@@ -21,7 +21,10 @@
 // Render thread only (the demand is any-thread safe; the readers are the render thread's). C++14.
 #pragma once
 
+#include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/Products.h>
+#include <VP-V/core/QueueWindow.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternRecord.h>
@@ -35,6 +38,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+namespace FastObjects { struct FastObjectTrackSet; }
 
 namespace TdV2
 {
@@ -53,8 +58,11 @@ namespace TdV2
 		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
 		bool hasFocus = false;
 		CellMask focusChange;            // GpuFrameInput::explicitFocusChangeCells
+		bool hasFastObjectMask = false;
+		CellMask fastObjectMask;         // Wave B: GpuFrameInput::fastObjectMask (dilated ball + swept trail protection)
 		const std::vector<uint8_t>* FaceMaskCells() const { return hasFaceMask ? &faceMask.cells : nullptr; }
 		const std::vector<uint8_t>* FocusChangeCells() const { return hasFocus ? &focusChange.cells : nullptr; }
+		const std::vector<uint8_t>* FastObjectMaskCells() const { return hasFastObjectMask ? &fastObjectMask.cells : nullptr; }
 	};
 
 	// The shared products of one frame as bytes / records (what the renderer's memo and registries hold). Injectable: tests feed synthetic ones.
@@ -114,9 +122,19 @@ namespace TdV2
 			int height = 0;
 			int sourceWidth = 0;               // optional full uncropped source luma raster (0 = derive from product / width)
 			int sourceHeight = 0;
+			float cropOriginX = 0.0f;          // optional active crop top-left X in full source px (0 = uncropped)
+			float cropOriginY = 0.0f;          // optional active crop top-left Y in full source px (0 = uncropped)
 			int64_t timeUs = 0;
 			Vpv::Skeleton::IExternalDemand* demand = nullptr;   // null = Vpv::Skeleton::Demand()
 			ITdSharedProducts* products = nullptr;              // null = SkeletonTdProducts over `demand`
+			// OD:1125: optional TD look-ahead depth override (0 = inherit from settings via ToTdV2RuntimeSettings,
+			// which defaults to DelayBudget::kDesignDepth; non-zero clamps to DelayBudget::kDesignDepth or VpSkeleton::kAheadCeiling).
+			int lookaheadFrames = 0;
+			// Optional queue window board override (null = query demand->WindowBoardOf(host)).
+			const VpSkeleton::QueueWindowBoard* windowBoard = nullptr;
+			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
+			// Wave B (T-A3): true in Games mode with td_games_mode=true (backward-only; declares 0 ahead demand).
+			bool backwardOnly = false;
 		};
 
 		TdHostConnection() = default;
@@ -140,8 +158,12 @@ namespace TdV2
 
 		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }
-		// True while the vector engine is wanted for temporal detail (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
+		// True while temporal detail wants to reuse vectors (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
+		// OD:1189: Consumer::TemporalDetail is ReuseOnly (Starts == false in VectorDemand.h), so TD reuses vectors when a
+		// motion starter is already running and NEVER starts the motion engine on its own.
 		bool WantsVectors() const { return active_.load(std::memory_order_relaxed); }
+		uint16_t AheadDeclared() const { return aheadDeclared_; }
+		int UsableLeadE() const { return usableLeadE_; }
 		const TdHostFrameInput& LastInput() const { return input_; }
 		const LiveTdProductSnapshot& Snapshot() const { return snapshot_; }
 		const StandInRegistry& StandIns() const { return standIns_; }
@@ -162,7 +184,7 @@ namespace TdV2
 			return f.originalPathway || f.settings == nullptr || f.settings->temporalDetail == "off";
 		}
 		void OnFrameLive(const Frame& f);
-		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted);
+		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, uint16_t requestedAhead);
 		void Withdraw();
 		void ReadProducts(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, const TdV2RuntimeSettings& rs);
 
@@ -172,6 +194,8 @@ namespace TdV2
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
 		bool demandInjected_ = false;   // declaredDemand_ was handed in (tests): Withdraw uses it, not the global slot
 		bool faceDeclared_ = false;
+		uint16_t aheadDeclared_ = 0;
+		int usableLeadE_ = 0;
 		uint64_t declaredErasures_ = 0;
 		unsigned long long declarations_ = 0;
 		TdHostFrameInput input_;

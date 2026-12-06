@@ -27,15 +27,22 @@ def block(slot, unit, matrix):
         lines.append("- Planned keys (not yet implemented): " + ", ".join(f"`{k}`" for k in planned) + ".")
     lines.append(f"- Tiers: {slot.get('tiers') or 'n/a'}.")
     if unit:
-        tier_keys = sorted({k for p in unit["presets"].values() for k in p["set"]})
+        presets = unit.get("presets") or {}
+        tier_names = unit.get("tiers") or []
+        tier_keys = sorted({k for p in presets.values() for k in p.get("set", {})})
         toggles = [t["key"] for t in unit.get("toggles", []) if t["slot"] == slot["id"]]
-        if unit["tiers"]:
-            lines.append(f"- VP-V page, {unit['name']} tab: tiers {' / '.join(unit['tiers'])}; tier keys "
+        if tier_names:
+            lines.append(f"- VP-V page, {unit['name']} tab: tiers {' / '.join(tier_names)}; tier keys "
                          + ", ".join(f"`{k}`" for k in tier_keys) + ".")
         else:
-            lines.append(f"- VP-V page, {unit['name']} tab: not tiered ({unit.get('untiered_reason', '')}).")
+            reason = unit.get("untiered_reason")
+            if reason:
+                lines.append(f"- VP-V page, {unit['name']} tab: not tiered ({reason}).")
+            else:
+                lines.append(f"- VP-V page, {unit['name']} tab: individual settings with GPU cost marks (+/++/+++; no tier slider).")
         if toggles:
-            lines.append("- Listed under the tier: " + ", ".join(f"`{k}`" for k in toggles) + ".")
+            lines.append(("- Listed under the tier: " if tier_names else "- VP-V toggles on this tab: ")
+                         + ", ".join(f"`{k}`" for k in toggles) + ".")
         anchor = GUIDE_SECTION.get(unit["id"])
         if anchor:
             lines.append(f"- Plain-language guide: [{GUIDE}#{anchor}](../../../../../{GUIDE}#{anchor}).")

@@ -39,6 +39,7 @@
 // E3a / RE-G3: this module registers ONLY its own kP10gGrainLevel fill. The kP10GrainSplit / kP10cGrainSplitChroma variant owner
 // is GrainSplit::Gpu::GrainSplitOwnerModule's alone (one owner: a second registration would carry the same VariantKey content
 // rules twice). A reader of this module's nested P10 Acquire without that module registered gets the memo's visible NoOwnerFill.
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -47,8 +48,10 @@
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelTemporalGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
 
 #include <libplacebo/colorspace.h>
@@ -121,17 +124,331 @@ namespace GrainSplit
 		using GrainLevelFacts = P10gFacts;
 		inline const void* GrainLevelFactsTag() { return P10gFactsTag(); }
 
-		// What the module shows (status / Fallbacks): fills that published, fills that declined, the last decline, and whether the
+		// What the module shows (status / Fallbacks): fills that published, fills that declined, the last decline, whether the
 		// most recent fill declined (lastDeclined: set by Decline, cleared by NoteFill; the declined line is shown only while set,
-		// so a transient decline releases once a fill publishes again; review-cb-p10g-r2 SHOULD-1).
+		// so a transient decline releases once a fill publishes again; review-cb-p10g-r2 SHOULD-1), and whether temporal 8+4 is
+		// currently active (temporalActive: releases grain_level_temporal when live temporal runs).
 		struct Counters
 		{
 			std::atomic<uint64_t> fills{ 0 };
+			std::atomic<uint64_t> temporalFills{ 0 };
 			std::atomic<uint64_t> declines{ 0 };
 			std::atomic<bool> lastDeclined{ false };
+			std::atomic<bool> temporalActive{ false };
 			mutable std::mutex mutex;
 			std::string lastDecline;
 			std::string LastDecline() const { std::lock_guard<std::mutex> g(mutex); return lastDecline; }
+		};
+
+		// Configuration for live temporal grain separation (Wave B Config keys wire directly into this struct).
+		struct TemporalRuntimeConfig
+		{
+			GrainLevel::GrainSeparationMode mode = GrainLevel::GrainSeparationMode::Off;   // default OFF until cost sign-off
+			double stepdownShare = GrainLevel::kDefaultStepdownShare;                       // 0.12 (12% of source period, OD:737)
+			GrainLevel::Params params;
+			int queueAhead = 4;
+			bool lowLatency = false;
+		};
+
+		// Optional per-frame temporal context offered by the host/caller for a given sequence number.
+		struct TemporalFrameOffer
+		{
+			double nowMs = 0.0;
+			double sourceHz = 0.0;
+			double sourcePeriodMs = 0.0;
+			int queueAhead = 4;
+			bool lowLatency = false;
+			GrainLevel::Reset reset = GrainLevel::Reset::None;
+			uint16_t epochCause = 0;
+			bool fading = false;
+			bool engineOn = true;
+			bool pairTrusted = true;
+			bool lagged = false;
+			bool dynamicTexture = false;
+			int curEpoch = 0;
+			pl_tex curD = nullptr;
+			pl_tex prevD = nullptr;
+			TemporalFlowInput prevFlow;
+			std::vector<TemporalNeighbourInput> neighbours;
+			bool wantPixelOutputs = false;
+			TemporalTargets targets;
+		};
+
+		// Thread-safe runtime combining GrainTierLadder + TemporalEstimator + visible FallbackCatalog hooks.
+		struct TemporalRuntime
+		{
+			mutable std::mutex mutex;
+			TemporalRuntimeConfig config;
+			GrainLevel::GrainTierLadder ladder;
+			TemporalEstimator estimator;
+			uint64_t offerSeq = 0;
+			bool hasOffer = false;
+			TemporalFrameOffer offer;
+			uint64_t lastComputedSeq = 0;
+			bool hasLastComputedSeq = false;
+			bool releaseWorkingPending = false;
+			void* lastDeviceHandle = nullptr;
+			pl_tex lastCleanD = nullptr;
+			pl_tex lastGrainD = nullptr;
+			pl_tex lastKeff = nullptr;
+
+			// Latest visible status & FallbackCatalog decisions (Rule 4).
+			GrainLevel::ActiveGrainTier activeTier = GrainLevel::ActiveGrainTier::Off;
+			FallbackCatalog::Decision stepdownDecision = FallbackCatalog::Released(GrainLevel::kStepdownFallbackId);
+			FallbackCatalog::Decision queueClampDecision = FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
+			FallbackCatalog::Decision repeatGateOffDecision = FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId);
+			std::string tierStatusLine;
+			std::string repeatStatusLine;
+			std::string repeatDiagLine;
+			std::string lastTemporalError;
+
+			void SetConfig(const TemporalRuntimeConfig& cfg)
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				config = cfg;
+				lastTemporalError.clear();
+				if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+				{
+					ladder.Reset();
+					estimator.Forget();
+					hasLastComputedSeq = false;
+					lastComputedSeq = 0;
+					releaseWorkingPending = (lastDeviceHandle != nullptr);
+					lastCleanD = nullptr;
+					lastGrainD = nullptr;
+					lastKeff = nullptr;
+					activeTier = GrainLevel::ActiveGrainTier::Off;
+					stepdownDecision = FallbackCatalog::Released(GrainLevel::kStepdownFallbackId);
+					queueClampDecision = FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
+					repeatGateOffDecision = FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId);
+					repeatStatusLine.clear();
+					repeatDiagLine.clear();
+					tierStatusLine = "grain separation: off (single-frame unit-4 law)";
+				}
+				else
+				{
+					releaseWorkingPending = false;
+					repeatGateOffDecision = GrainLevel::GrainSepRepeatGateOff(!cfg.params.repeatGate);
+					repeatDiagLine = FallbackCatalog::GrainSepRepeatDiagLine(!cfg.params.repeatGate, 0, 0, 0, 0);
+				}
+			}
+
+			void OfferFrame(uint64_t seq, const TemporalFrameOffer& f)
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				offerSeq = seq;
+				offer = f;
+				hasOffer = true;
+			}
+
+			void ForgetHistory()
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				estimator.Forget();
+				hasOffer = false;
+				hasLastComputedSeq = false;
+				lastComputedSeq = 0;
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+			}
+
+			void ReleaseDevice()
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				if (lastDeviceHandle != nullptr)
+				{
+					estimator.ReleaseOpaque(lastDeviceHandle);
+					lastDeviceHandle = nullptr;
+				}
+				hasOffer = false;
+				hasLastComputedSeq = false;
+				lastComputedSeq = 0;
+				releaseWorkingPending = false;
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+				lastTemporalError.clear();
+			}
+
+			bool TakeFillOffNotice(std::string* text)
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				return ladder.TakeFillOffNotice(text);
+			}
+		};
+
+		// Per-host table of TemporalRuntime instances (keyed by renderer host pointer, matching kMaxHosts = 16).
+		// Ensures GpuReleased(host) destroys ONLY that host's GPU handles on that host's own device, never another live host's.
+		class TemporalHostRegistry
+		{
+		public:
+			static constexpr size_t kMaxHosts = 16;
+
+			TemporalHostRegistry() : defaultRuntime_(std::make_shared<TemporalRuntime>()) {}
+
+			std::shared_ptr<TemporalRuntime> GetOrCreate(const void* host)
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				if (host == nullptr)
+					return defaultRuntime_;
+				for (const Entry& e : hosts_)
+					if (e.host == host)
+						return e.runtime;
+				if (hosts_.size() >= kMaxHosts)
+					return nullptr;
+				auto rt = std::make_shared<TemporalRuntime>();
+				rt->SetConfig(defaultConfig_);
+				Entry e;
+				e.host = host;
+				e.runtime = rt;
+				hosts_.push_back(std::move(e));
+				return rt;
+			}
+
+			std::shared_ptr<TemporalRuntime> Find(const void* host) const
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				if (host == nullptr)
+					return defaultRuntime_;
+				for (const Entry& e : hosts_)
+					if (e.host == host)
+						return e.runtime;
+				return defaultRuntime_;
+			}
+
+			// Snapshot of all active runtimes (default + per-host) for module-wide status aggregation.
+			std::vector<std::shared_ptr<TemporalRuntime>> AllRuntimes() const
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				std::vector<std::shared_ptr<TemporalRuntime>> out;
+				out.reserve(hosts_.size() + 1u);
+				for (const Entry& e : hosts_)
+					out.push_back(e.runtime);
+				if (out.empty())
+					out.push_back(defaultRuntime_);
+				return out;
+			}
+
+			void SetConfig(const TemporalRuntimeConfig& cfg)
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				defaultConfig_ = cfg;
+				defaultRuntime_->SetConfig(cfg);
+				for (const Entry& e : hosts_)
+					e.runtime->SetConfig(cfg);
+			}
+
+			void SetConfigForHost(const void* host, const TemporalRuntimeConfig& cfg)
+			{
+				if (host == nullptr)
+				{
+					SetConfig(cfg);
+					return;
+				}
+				std::shared_ptr<TemporalRuntime> rt;
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					for (const Entry& e : hosts_)
+					{
+						if (e.host == host)
+						{
+							rt = e.runtime;
+							break;
+						}
+					}
+					if (!rt)
+					{
+						// 0 allocation / 0 VRAM when grain_separation is Off for this host.
+						if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+							return;
+						if (hosts_.size() < kMaxHosts)
+						{
+							rt = std::make_shared<TemporalRuntime>();
+							rt->SetConfig(cfg);
+							hosts_.push_back({ host, rt });
+							return;
+						}
+						// Host table full: return cleanly rather than clobbering defaultRuntime_.
+						return;
+					}
+				}
+				if (rt)
+				{
+					rt->SetConfig(cfg);
+					if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+						rt->ReleaseDevice();
+				}
+			}
+
+			void OfferFrame(const void* host, uint64_t seq, const TemporalFrameOffer& f)
+			{
+				std::shared_ptr<TemporalRuntime> rt = GetOrCreate(host);
+				if (rt)
+					rt->OfferFrame(seq, f);
+			}
+
+			void OfferFrameDefault(uint64_t seq, const TemporalFrameOffer& f)
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				defaultRuntime_->OfferFrame(seq, f);
+				if (hosts_.size() == 1u)
+					hosts_[0].runtime->OfferFrame(seq, f);
+			}
+
+			void ForgetHistory(const void* host = nullptr)
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				if (host != nullptr)
+				{
+					for (const Entry& e : hosts_)
+						if (e.host == host)
+							e.runtime->ForgetHistory();
+					return;
+				}
+				defaultRuntime_->ForgetHistory();
+				for (const Entry& e : hosts_)
+					e.runtime->ForgetHistory();
+			}
+
+			void ReleaseHost(const void* host)
+			{
+				std::shared_ptr<TemporalRuntime> doomed;
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					if (host == nullptr)
+					{
+						doomed = defaultRuntime_;
+					}
+					else
+					{
+						for (size_t i = 0; i < hosts_.size(); ++i)
+						{
+							if (hosts_[i].host == host)
+							{
+								doomed = hosts_[i].runtime;
+								hosts_.erase(hosts_.begin() + std::ptrdiff_t(i));
+								break;
+							}
+						}
+					}
+				}
+				if (doomed)
+					doomed->ReleaseDevice();
+			}
+
+			const std::shared_ptr<TemporalRuntime>& DefaultRuntime() const { return defaultRuntime_; }
+
+		private:
+			struct Entry
+			{
+				const void* host = nullptr;
+				std::shared_ptr<TemporalRuntime> runtime;
+			};
+			mutable std::mutex mutex_;
+			TemporalRuntimeConfig defaultConfig_;
+			std::shared_ptr<TemporalRuntime> defaultRuntime_;
+			std::vector<Entry> hosts_;
 		};
 
 		// The pass: one workgroup per block. Each invocation sums f^2 of its active-rect pixels of the block (gs_fetch .z = the Wiener share),
@@ -260,11 +577,14 @@ if (gv_li == 0u)
 		}
 
 		// A fill published: counted, and the declined line releases (the cumulative count and the last reason are kept).
-		inline void NoteFill(Counters* c)
+		inline void NoteFill(Counters* c, bool temporal = false)
 		{
 			if (c == nullptr)
 				return;
 			c->fills.fetch_add(1, std::memory_order_relaxed);
+			if (temporal)
+				c->temporalFills.fetch_add(1, std::memory_order_relaxed);
+			c->temporalActive.store(temporal, std::memory_order_release);
 			c->lastDeclined.store(false, std::memory_order_release);
 		}
 
@@ -285,14 +605,16 @@ if (gv_li == 0u)
 		}
 
 
-		inline VpSkeleton::OwnerFill MakeOwnerFill(uint64_t reserveBytes, std::shared_ptr<Counters> counters)
+		inline VpSkeleton::OwnerFill MakeOwnerFill(uint64_t reserveBytes, std::shared_ptr<Counters> counters,
+			std::shared_ptr<TemporalRuntime> temporal = nullptr,
+			std::shared_ptr<TemporalHostRegistry> temporalRegistry = nullptr)
 		{
 			VpSkeleton::OwnerFill f;
 			f.variantAxes = 0;
 			f.reserveBytes = reserveBytes;
 			f.frameScoped = true;
 			f.jobClass = VpSkeleton::JobClass::Derived;   // LaneSpareWork.h StaticClassOf: Derived, never a job
-			f.fill = [counters](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
+			f.fill = [counters, temporal, temporalRegistry](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
 				Counters* c = counters.get();
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, c, "no GPU context");
@@ -378,24 +700,172 @@ if (gv_li == 0u)
 				if (!req.gpu->Allocate(shape, out.gpu, why))
 					return Decline(out, c, why);
 				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
-				std::vector<pl_shader_desc> desc;
-				Gpu::BindView(*gs, desc);   // THE ONE READ ACCESSOR's descriptors
-				desc.push_back(VpvGpu::Storage("gv_out", dst));
-				const int activeRect[4] = { ax0, ay0, ax1, ay1 };
 				const Gpu::ActiveRect originRect = Gpu::BlockOrigin(*gs);
-				const bool hasOrigin = originRect.x0 != 0 || originRect.y0 != 0;
-				const int originPx[2] = { originRect.x0, originRect.y0 };
-				const pl_shader_var vars[3] = {
-					{ pl_var_ivec4("gv_active_rect"), activeRect, true },
-					{ pl_var_float("gv_n_scale"), &gvNScale, true },
-					{ pl_var_ivec2("gv_origin"), originPx, true }
-				};
-				const std::string header = HeaderGlslUniforms(*gs);
-				const size_t shmem = size_t(kGroupEdge) * size_t(kGroupEdge) * 2u * sizeof(float);
-				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header,
-						hasOrigin ? OriginBodyGlslUniforms().c_str() : kBodyGlslUniforms,
-						desc.data(), int(desc.size()), vars, hasOrigin ? 3 : 2, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
-					return Decline(out, c, "shader rejected or dispatch failed");
+
+				// Live temporal 8+4 / tier-ladder path when enabled and temporal frame context is offered.
+				// When mode == Off (the default), zero temporal code executes and single-frame Unit-4 runs bit-identically.
+				bool temporalRan = false;
+				bool temporalHandledDst = false;
+				std::shared_ptr<TemporalRuntime> rt = temporalRegistry ? temporalRegistry->GetOrCreate(req.host) : temporal;
+				if (rt != nullptr)
+				{
+					std::lock_guard<std::mutex> tg(rt->mutex);
+					if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
+					{
+						if (rt->releaseWorkingPending)
+						{
+							if (rt->lastDeviceHandle != nullptr && rt->lastDeviceHandle == req.gpu->Gpu())
+								rt->estimator.ReleaseWorkingOpaque(rt->lastDeviceHandle);
+							rt->releaseWorkingPending = false;
+						}
+					}
+					else
+					{
+						const bool orig = (req.host != nullptr) && Hub::ExtensionHub::Instance().OriginalPathway(req.host);
+						const bool haveFrameOffer = rt->hasOffer && (rt->offerSeq == req.seq);
+						if (!haveFrameOffer)
+						{
+							// Drop stale previous-frame history so skipped offers never warp a non-adjacent D_{t-1},
+							// while preserving ladder hysteresis timers cleanly and keeping repeat-gate-off visibility accurate.
+							rt->estimator.Forget();
+							rt->hasLastComputedSeq = false;
+							rt->lastComputedSeq = 0;
+							rt->lastCleanD = nullptr;
+							rt->lastGrainD = nullptr;
+							rt->lastKeff = nullptr;
+							rt->repeatGateOffDecision = orig
+								? FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId)
+								: GrainLevel::GrainSepRepeatGateOff(!rt->config.params.repeatGate);
+						}
+						else
+						{
+							GrainLevel::GrainTierStepInput stepIn;
+							stepIn.mode = rt->config.mode;
+							stepIn.nowMs = rt->offer.nowMs;
+							stepIn.measuredGpuMs = rt->estimator.LastMeasuredGpuMs();
+							stepIn.hasMeasurement = rt->estimator.HasMeasuredGpuMs();
+							stepIn.sourcePeriodMs = (rt->offer.sourcePeriodMs > 0.0) ? rt->offer.sourcePeriodMs
+								: (rt->offer.sourceHz > 0.0 ? 1000.0 / rt->offer.sourceHz : 0.0);
+							stepIn.stepdownShare = rt->config.stepdownShare;
+							stepIn.queueAhead = rt->offer.queueAhead;
+							stepIn.lowLatency = rt->offer.lowLatency;
+							stepIn.originalPathway = orig;
+							stepIn.repeatGateEnabled = rt->config.params.repeatGate;
+
+							const GrainLevel::GrainTierStepResult stepRes = rt->ladder.Step(stepIn);
+							rt->activeTier = stepRes.activeTier;
+							rt->stepdownDecision = stepRes.stepdownDecision;
+							rt->queueClampDecision = stepRes.queueClampDecision;
+							rt->repeatGateOffDecision = stepRes.repeatGateDecision;
+							rt->tierStatusLine = stepRes.statusLine;
+
+							if (stepRes.activeTier != GrainLevel::ActiveGrainTier::Off)
+							{
+								if (rt->lastDeviceHandle == nullptr)
+									rt->lastDeviceHandle = req.gpu->Gpu();
+								// Non-adjacent sequence gap invalidates saved D_{t-1} and L1 history before temporal compute.
+								if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq + 1u)
+									rt->estimator.Forget();
+								TemporalInput tin;
+								tin.curSplit = gs;
+								tin.curLuma = plane;
+								tin.curLumaComponent = 0;
+								tin.curLumaCodeUnit = cu;
+								tin.curD = rt->offer.curD;
+								tin.prevD = rt->offer.prevD;
+								tin.prevFlow = rt->offer.prevFlow;
+								tin.neighbours = rt->offer.neighbours.empty() ? nullptr : rt->offer.neighbours.data();
+								tin.neighbourCount = rt->offer.neighbours.size();
+								tin.sourceHz = rt->offer.sourceHz;
+								tin.reset = rt->offer.reset;
+								tin.epochCause = rt->offer.epochCause;
+								tin.fading = rt->offer.fading;
+								tin.engineOn = rt->offer.engineOn;
+								tin.pairTrusted = rt->offer.pairTrusted;
+								tin.lagged = rt->offer.lagged;
+								tin.dynamicTexture = rt->offer.dynamicTexture;
+								tin.curEpoch = rt->offer.curEpoch;
+								tin.sourceBits = depth;
+								tin.activeX0 = ax0;
+								tin.activeY0 = ay0;
+								tin.activeX1 = ax1;
+								tin.activeY1 = ay1;
+								tin.nScale = gvNScale;
+								tin.activeTier = stepRes.activeTier;
+								tin.queueAhead = stepIn.queueAhead;
+								tin.lowLatency = stepIn.lowLatency;
+								tin.wantPixelOutputs = rt->offer.wantPixelOutputs;
+								tin.readbackDiagnostics = false;
+								tin.params = rt->config.params;
+								tin.targets = rt->offer.targets;
+								tin.targets.p10g = dst;
+
+								TemporalResult tres;
+								if (rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok)
+								{
+									temporalHandledDst = true;
+									temporalRan = tres.usedTemporal;
+									rt->lastComputedSeq = req.seq;
+									rt->hasLastComputedSeq = true;
+									rt->lastCleanD = tres.cleanD;
+									rt->lastGrainD = tres.grainD;
+									rt->lastKeff = tres.keff;
+									rt->lastTemporalError.clear();
+									const bool keyOff = !rt->config.params.repeatGate;
+									rt->repeatStatusLine = FallbackCatalog::GrainSepRepeatStatus(
+										keyOff, tres.offered, tres.blockTestRuns, tres.droppedByBlockTest);
+									rt->repeatDiagLine = FallbackCatalog::GrainSepRepeatDiagLine(
+										keyOff, tres.offered, tres.droppedByFacts, tres.droppedByBlockTest, tres.blockTestRuns);
+								}
+								else
+								{
+									rt->estimator.Forget();
+									rt->hasLastComputedSeq = false;
+									rt->lastComputedSeq = 0;
+									rt->lastCleanD = nullptr;
+									rt->lastGrainD = nullptr;
+									rt->lastKeff = nullptr;
+									rt->lastTemporalError = tres.error.empty() ? std::string("temporal grain separation failed; using single-frame law") : tres.error;
+								}
+							}
+							else
+							{
+								// FillOff / activeTier == Off: forget history, drain/clear pending timer/diag state, and release working VRAM immediately.
+								if (rt->lastDeviceHandle != nullptr && rt->lastDeviceHandle == req.gpu->Gpu())
+									rt->estimator.ReleaseWorkingOpaque(rt->lastDeviceHandle);
+								else
+									rt->estimator.Forget();
+								rt->hasLastComputedSeq = false;
+								rt->lastComputedSeq = 0;
+								rt->lastCleanD = nullptr;
+								rt->lastGrainD = nullptr;
+								rt->lastKeff = nullptr;
+								rt->lastTemporalError.clear();
+							}
+						}
+					}
+				}
+
+				if (!temporalHandledDst)
+				{
+					std::vector<pl_shader_desc> desc;
+					Gpu::BindView(*gs, desc);   // THE ONE READ ACCESSOR's descriptors
+					desc.push_back(VpvGpu::Storage("gv_out", dst));
+					const int activeRect[4] = { ax0, ay0, ax1, ay1 };
+					const bool hasOrigin = originRect.x0 != 0 || originRect.y0 != 0;
+					const int originPx[2] = { originRect.x0, originRect.y0 };
+					const pl_shader_var vars[3] = {
+						{ pl_var_ivec4("gv_active_rect"), activeRect, true },
+						{ pl_var_float("gv_n_scale"), &gvNScale, true },
+						{ pl_var_ivec2("gv_origin"), originPx, true }
+					};
+					const std::string header = HeaderGlslUniforms(*gs);
+					const size_t shmem = size_t(kGroupEdge) * size_t(kGroupEdge) * 2u * sizeof(float);
+					if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header,
+							hasOrigin ? OriginBodyGlslUniforms().c_str() : kBodyGlslUniforms,
+							desc.data(), int(desc.size()), vars, hasOrigin ? 3 : 2, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
+						return Decline(out, c, "shader rejected or dispatch failed");
+				}
 				std::shared_ptr<GrainLevelFacts> lvlFacts = std::make_shared<GrainLevelFacts>();
 				lvlFacts->sourceBits = depth;
 				lvlFacts->blockPx = gs->B;
@@ -405,7 +875,7 @@ if (gv_li == 0u)
 				lvlFacts->textureKeepAlive = std::move(out.gpu.keepAlive);
 				out.gpu.textureSet = GrainLevelFactsTag();
 				out.gpu.keepAlive = std::move(lvlFacts);
-				NoteFill(c);
+				NoteFill(c, temporalRan);
 				return true;
 			};
 			return f;
@@ -413,6 +883,7 @@ if (gv_li == 0u)
 
 		constexpr const char* kDeclinedId = "grain_level_declined";                     // Fallbacks id: a fill declined
 		constexpr const char* kUnregisteredId = "grain_level_unregistered";             // Fallbacks id: no P10g owner fill of ours
+		constexpr const char* kTemporalErrorId = "grain_level_temporal_error";          // Fallbacks id: temporal compute failed into single-frame
 
 		// A registration answer in words (the Fallbacks lines quote it).
 		inline std::string RegistrationText(VpSkeleton::SkeletonMemo::Registration r)
@@ -453,12 +924,16 @@ if (gv_li == 0u)
 			return std::string(id) + ": " + problem;
 		}
 
-		// The single-frame law in use: once a reader has had a fill.
+		// The single-frame law in use: once a reader has had a fill, released when live temporal 8+4 is active.
+		inline std::string FallbackLine(uint64_t fills, bool temporalActive)
+		{
+			if (fills == 0 || temporalActive)
+				return std::string();
+			return std::string(kFallbackId) + ": grain level runs the single-frame law (temporal grain separation inactive)";
+		}
 		inline std::string FallbackLine(uint64_t fills)
 		{
-			if (fills == 0)
-				return std::string();
-			return std::string(kFallbackId) + ": grain level runs the single-frame law (temporal grain passes not built yet)";
+			return FallbackLine(fills, false);
 		}
 
 		// Registers, through the skeleton found by the hub (tests pass their own demand): the P10g fill with a reserve derived from the LARGEST
@@ -468,12 +943,21 @@ if (gv_li == 0u)
 		class GrainLevelModule : public Hub::ISkeletonModule
 		{
 		public:
-			GrainLevelModule() : counters_(std::make_shared<Counters>()) {}
+			static constexpr const char* kQueryId = "vpv.grain_level.v1";
+
+			GrainLevelModule() : counters_(std::make_shared<Counters>()), temporalRegistry_(std::make_shared<TemporalHostRegistry>()) {}
 			const char* Name() const override { return "repair.grain_split.grain_level"; }
+			void* Query(const char* id) override
+			{
+				return id && std::strcmp(id, kQueryId) == 0 ? this : nullptr;
+			}
 			void OnLifecycle(RE::LifecycleFacts& f) override
 			{
 				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+				{
+					temporalRegistry_->ReleaseHost(f.host);
 					Forget(f.host);
+				}
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{
@@ -488,14 +972,35 @@ if (gv_li == 0u)
 			}
 			void OnStatus(const RE::Context& ctx, RE::StatusKind kind, std::vector<std::string>& lines, const char*, const char*) override
 			{
-				if (kind != RE::StatusKind::Fallbacks || Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
+				if (Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
 					return;
-				const std::vector<std::string> f = FallbackLines();
-				lines.insert(lines.end(), f.begin(), f.end());
+				if (kind == RE::StatusKind::Fallbacks)
+				{
+					const std::vector<std::string> f = FallbackLines(ctx.host);
+					lines.insert(lines.end(), f.begin(), f.end());
+					return;
+				}
+				if (kind == RE::StatusKind::Lines)
+				{
+					const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(ctx.host);
+					if (!rt)
+						return;
+					std::lock_guard<std::mutex> tg(rt->mutex);
+					if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
+						return;
+					if (!rt->tierStatusLine.empty())
+						lines.push_back(rt->tierStatusLine);
+					if (!rt->repeatStatusLine.empty())
+						lines.push_back(rt->repeatStatusLine);
+					if (!rt->repeatDiagLine.empty())
+						lines.push_back(rt->repeatDiagLine);
+					if (!rt->lastTemporalError.empty())
+						lines.push_back(std::string(kTemporalErrorId) + ": " + rt->lastTemporalError);
+				}
 			}
-			// The module's Fallbacks lines now (OnStatus pushes exactly these): the single-frame law once a fill ran, the declines,
-			// and each missing registration. Empty when none applies.
-			std::vector<std::string> FallbackLines() const
+			// The module's Fallbacks lines now (OnStatus pushes exactly these): the single-frame law once a fill ran (released
+			// when temporal 8+4 runs), the declines, missing registration, and any engaged tier step-down / queue-clamp / C8 gate off / temporal error.
+			std::vector<std::string> FallbackLines(const void* host = nullptr) const
 			{
 				std::string level;
 				{
@@ -503,12 +1008,93 @@ if (gv_li == 0u)
 					level = levelProblem_;
 				}
 				std::vector<std::string> out;
-				const std::string texts[3] = { FallbackLine(counters_->fills.load(std::memory_order_relaxed)),
-					DeclineLineOf(*counters_), UnregisteredLine(kUnregisteredId, level) };
+				const std::string texts[3] = {
+					FallbackLine(counters_->fills.load(std::memory_order_relaxed), counters_->temporalActive.load(std::memory_order_acquire)),
+					DeclineLineOf(*counters_),
+					UnregisteredLine(kUnregisteredId, level)
+				};
 				for (const std::string& t : texts)
 					if (!t.empty())
 						out.push_back(t);
+				const std::vector<std::shared_ptr<TemporalRuntime>> rts = (host != nullptr)
+					? std::vector<std::shared_ptr<TemporalRuntime>>{ temporalRegistry_->Find(host) }
+					: temporalRegistry_->AllRuntimes();
+				for (const std::shared_ptr<TemporalRuntime>& rt : rts)
+				{
+					if (!rt)
+						continue;
+					std::lock_guard<std::mutex> tg(rt->mutex);
+					if (rt->stepdownDecision.engaged)
+						out.push_back(rt->stepdownDecision.id + ": " + rt->stepdownDecision.reason);
+					if (rt->queueClampDecision.engaged)
+						out.push_back(rt->queueClampDecision.id + ": " + rt->queueClampDecision.reason);
+					if (rt->repeatGateOffDecision.engaged)
+						out.push_back(rt->repeatGateOffDecision.id + ": " + rt->repeatGateOffDecision.reason);
+					if (!rt->lastTemporalError.empty())
+						out.push_back(std::string(kTemporalErrorId) + ": " + rt->lastTemporalError);
+				}
 				return out;
+			}
+			void SetTemporalConfig(const TemporalRuntimeConfig& cfg) { temporalRegistry_->SetConfig(cfg); }
+			void SetTemporalConfigForHost(const void* host, const TemporalRuntimeConfig& cfg) { temporalRegistry_->SetConfigForHost(host, cfg); }
+			void OfferTemporalFrame(uint64_t seq, const TemporalFrameOffer& f) { temporalRegistry_->OfferFrameDefault(seq, f); }
+			void OfferTemporalFrame(const void* host, uint64_t seq, const TemporalFrameOffer& f) { temporalRegistry_->OfferFrame(host, seq, f); }
+			void ForgetTemporalHistory(const void* host = nullptr) { temporalRegistry_->ForgetHistory(host); }
+			bool TakeFillOffNotice(std::string* text, const void* host = nullptr)
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				return rt ? rt->TakeFillOffNotice(text) : false;
+			}
+			const std::shared_ptr<TemporalRuntime>& Temporal() const { return temporalRegistry_->DefaultRuntime(); }
+			std::shared_ptr<TemporalRuntime> TemporalForHost(const void* host) const { return temporalRegistry_->Find(host); }
+			FallbackCatalog::Decision StepdownDecision(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return FallbackCatalog::Released(GrainLevel::kStepdownFallbackId);
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->stepdownDecision;
+			}
+			FallbackCatalog::Decision QueueClampDecision(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->queueClampDecision;
+			}
+			FallbackCatalog::Decision RepeatGateOffDecision(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId);
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->repeatGateOffDecision;
+			}
+			std::string RepeatStatusLine(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return std::string();
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->repeatStatusLine;
+			}
+			std::string RepeatDiagLine(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return std::string();
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->repeatDiagLine;
+			}
+			std::string TierStatusLine(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return std::string();
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->tierStatusLine;
+			}
+			std::string LastTemporalError(const void* host = nullptr) const
+			{
+				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);
+				if (!rt) return std::string();
+				std::lock_guard<std::mutex> g(rt->mutex);
+				return rt->lastTemporalError;
 			}
 			// Records `host`'s source luma size and (re-)registers when the derived reserve changes. True = the P10g fill is
 			// registered with the current reserve.
@@ -601,7 +1187,7 @@ if (gv_li == 0u)
 				{
 					// POD2-M4: atomic ReplaceOwnerFill eliminates the unregistered gap between Unregister and Register;
 					// a failed replace preserves the previous active registration and reports the failure visibly.
-					const R r = demand->ReplaceOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_));
+					const R r = demand->ReplaceOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_, nullptr, temporalRegistry_));
 					if (r == R::Replaced || r == R::Registered)
 					{
 						reserve_ = want;
@@ -611,7 +1197,7 @@ if (gv_li == 0u)
 					levelProblem_ = "P10g owner fill " + RegistrationText(r) + " (reserve " + std::to_string(want) + " B; retried at the next size change)";
 					return true;   // previous registration remains intact
 				}
-				const R r = demand->RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_));
+				const R r = demand->RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_, nullptr, temporalRegistry_));
 				const bool now = r == R::Registered;
 				reserve_ = now ? want : uint64_t(0);
 				registered_.store(now, std::memory_order_release);
@@ -622,6 +1208,7 @@ if (gv_li == 0u)
 			mutable std::mutex mutex_;
 			std::vector<HostSize> hosts_;
 			std::shared_ptr<Counters> counters_;
+			std::shared_ptr<TemporalHostRegistry> temporalRegistry_;
 			uint64_t reserve_ = 0;
 			uint64_t tried_ = 0;
 			std::string levelProblem_;   // the P10g registration's missing state in words (empty = none); guarded by mutex_
@@ -636,6 +1223,12 @@ if (gv_li == 0u)
 				return;
 			registered = true;
 			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(new GrainLevelModule()));
+		}
+
+		inline GrainLevelModule* FindGrainLevelModule()
+		{
+			return static_cast<GrainLevelModule*>(
+				Hub::ExtensionHub::Instance().Query(GrainLevelModule::kQueryId));
 		}
 	}
 }

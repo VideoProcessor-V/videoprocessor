@@ -230,6 +230,7 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "sourceResolutionAutoMinConfidence", e.sourceResolutionAutoMinConfidence);
 	Put(o, "sourceResolutionEvidenceShots", e.sourceResolutionEvidenceShots);
 	Put(o, "sourceResolutionEvidenceSeconds", e.sourceResolutionEvidenceSeconds);
+	Put(o, "fastObjects", e.fastObjects);
 	Put(o, "fastObjectStormCeiling", e.fastObjectStormCeiling);
 	Put(o, "debandVp", e.debandVp);
 	Put(o, "lowBitrateHandling", e.lowBitrateHandling);
@@ -348,6 +349,14 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	o << "edgeBlanking=" << e.edgeBlanking.left << ',' << e.edgeBlanking.top << ',' << e.edgeBlanking.right << ',' << e.edgeBlanking.bottom << "\n";
 	Put(o, "dvDisplayMapping", e.dvDisplayMapping);
 	Put(o, "dvPostDecodeDeband", e.dvPostDecodeDeband);
+	Put(o, "hdr10Plus", e.hdr10Plus);
+	Put(o, "latencyMode", e.latencyMode);
+	Put(o, "tdGamesMode", e.tdGamesMode);
+	Put(o, "tdLookaheadFrames", e.tdLookaheadFrames);
+	Put(o, "grainSeparation", e.grainSeparation);
+	Put(o, "grainSeparationStepdownShare", e.grainSeparationStepdownShare);
+	Put(o, "grainSepRepeatGate", e.grainSepRepeatGate);
+	Put(o, "outputDepth", e.outputDepth);
 	Put(o, "upscaleRoute", e.upscaleRoute);
 	Put(o, "upscaleSharp", e.upscaleSharp);
 	Put(o, "upscaleSafe", e.upscaleSafe);

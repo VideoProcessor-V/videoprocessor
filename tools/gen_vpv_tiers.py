@@ -4,12 +4,13 @@
     python -I tools/gen_vpv_tiers.py --check   # exit 1 when the header is stale or a reference is wrong
 
 Checks: every unit slot exists in slots.json; every slot in the pixel path (order < 900) and the
-projector control belongs to exactly one unit; tier names are the global tiers in order; preset
-'set'/'on_enter' keys and toggle keys have a built-in default in 'defaults'; a toggle key is never
-also a preset key (toggling it would turn every tier into Custom); planned keys are slots.json
-planned_keys of their slot.
+projector control belongs to exactly one unit; no dead tier-preset arrays remain (OD:148/474,
+CR:CF-C5/CF-C6); toggle keys and feature_costs keys have a built-in default in 'defaults'; measured
+feature_costs carry a non-negative 4K30 laptop ms value and provenance; untimed feature_costs carry
+no fabricated ms; planned keys are slots.json planned_keys of their slot.
 """
 import json
+import math
 import pathlib
 import sys
 
@@ -28,31 +29,20 @@ def c(s):
 def validate(tiers, slots):
     errors = []
     by_id = {s["id"]: s for s in slots["slots"]}
-    global_tiers = slots["tiers"]
     defaults = tiers["defaults"]
     owner = {}
+    unit_ids = set()
     for u in tiers["units"]:
+        unit_ids.add(u["id"])
+        for dead in ("tiers", "presets", "planned_tiers", "untiered_reason"):
+            if u.get(dead):
+                errors.append(f"unit {u['id']}: dead tier field '{dead}' must be removed (OD:148/474)")
         for sid in u["slots"]:
             if sid not in by_id:
                 errors.append(f"unit {u['id']}: unknown slot {sid}")
             elif sid in owner:
                 errors.append(f"slot {sid} in units {owner[sid]} and {u['id']}")
             owner[sid] = u["id"]
-        names = u["tiers"]
-        if names != [t for t in global_tiers if t in names]:
-            errors.append(f"unit {u['id']}: tiers {names} not in global order {global_tiers}")
-        if set(u["presets"]) != set(names):
-            errors.append(f"unit {u['id']}: presets {sorted(u['presets'])} != tiers {names}")
-        toggle_keys = {t["key"] for t in u.get("toggles", [])}
-        for tier, p in u["presets"].items():
-            for k in p["set"]:
-                if k not in defaults:
-                    errors.append(f"{u['id']}.{tier}: key {k} has no default")
-                if k in toggle_keys:
-                    errors.append(f"{u['id']}.{tier}: key {k} is also a toggle")
-            for e in p.get("on_enter", []):
-                if e["key"] not in defaults:
-                    errors.append(f"{u['id']}.{tier}: on_enter key {e['key']} has no default")
         for t in u.get("toggles", []):
             if t["key"] not in defaults:
                 errors.append(f"{u['id']}: toggle {t['key']} has no default")
@@ -69,6 +59,26 @@ def validate(tiers, slots):
     for s in slots["slots"]:
         if (s["order"] < 900 or s["unit"] == "drive") and s["id"] not in owner:
             errors.append(f"slot {s['id']} belongs to no VP-V unit")
+    seen_costs = set()
+    for fc in tiers.get("feature_costs", []):
+        k = fc["key"]
+        if k in seen_costs:
+            errors.append(f"feature_costs: duplicate key {k}")
+        seen_costs.add(k)
+        if k not in defaults:
+            errors.append(f"feature_costs: key {k} has no default")
+        if fc.get("unit") not in unit_ids:
+            errors.append(f"feature_costs: {k} unknown unit {fc.get('unit')}")
+        measured = bool(fc.get("measured", False))
+        ms = fc.get("cost_ms")
+        if measured:
+            if not isinstance(ms, (int, float)) or not math.isfinite(ms) or ms < 0.0:
+                errors.append(f"feature_costs: measured key {k} requires non-negative numeric cost_ms")
+            if not fc.get("provenance"):
+                errors.append(f"feature_costs: measured key {k} requires provenance")
+        else:
+            if ms is not None:
+                errors.append(f"feature_costs: untimed key {k} must have cost_ms null (never invent ms)")
     retirement = tiers.get("proposed_retirement", {})
     seen = set()
     for r in retirement.get("keys", []):
@@ -100,8 +110,6 @@ def generate(tiers, slots):
     w("        {")
     w("            Table t;")
     w(f"            t.slotsFrozen = {c(slots.get('frozen'))};")
-    for g in slots["tiers"]:
-        w(f"            t.tiers.push_back({c(g)});")
     vs = tiers["vpv_section"]
     w(f"            t.section = {c(vs['section'])}; t.pathwayKey = {c(vs['pathway_key'])}; t.pathwayDefault = {c(vs['pathway_default'])};")
     d = tiers["delay"]
@@ -115,22 +123,9 @@ def generate(tiers, slots):
         w("            {")
         w("                Unit u;")
         w(f"                u.id = {c(u['id'])}; u.name = {c(u['name'])}; u.summary = {c(u['summary'])};")
-        w(f"                u.untieredReason = {c(u.get('untiered_reason'))};")
         w(f"                u.more = {c(u.get('more_settings'))};")
         for sid in u["slots"]:
             w(f"                u.slotIds.push_back({c(sid)});")
-        for tier in u["tiers"]:
-            p = u["presets"][tier]
-            w("                {")
-            w(f"                    Preset p; p.tier = {c(tier)}; p.description = {c(p['description'])}; p.cost = {c(p.get('cost'))};")
-            for k, v in p["set"].items():
-                w(f"                    p.set.push_back({{ {c(k)}, {c(v)} }});")
-            for e in p.get("on_enter", []):
-                w(f"                    p.onEnter.push_back({{ {c(e['key'])}, {c(e['from'])}, {c(e['to'])} }});")
-            w("                    u.presets.push_back(p);")
-            w("                }")
-        for tier, note in u.get("planned_tiers", {}).items():
-            w(f"                u.plannedTiers.push_back({{ {c(tier)}, {c(note)} }});")
         for k in u.get("taste", []):
             w(f"                u.taste.push_back({c(k)});")
         for t in u.get("toggles", []):
@@ -140,6 +135,13 @@ def generate(tiers, slots):
             w(f"                u.planned.push_back({{ {c(p['key'])}, {c(p['label'])}, {c(p['slot'])} }});")
         w("                t.units.push_back(u);")
         w("            }")
+    for fc in tiers.get("feature_costs", []):
+        measured = bool(fc.get("measured", False))
+        ms_lit = f"{float(fc['cost_ms']):.2f}" if measured else "-1.0"
+        meas_lit = "true" if measured else "false"
+        off_vals = fc.get("off_values", "off")
+        prov = fc.get("provenance")
+        w(f"            t.featureCosts.push_back({{ {c(fc['key'])}, {c(fc['label'])}, {c(fc['unit'])}, {ms_lit}, {meas_lit}, {c(off_vals)}, {c(prov)} }});")
     retirement = tiers.get("proposed_retirement", {})
     if retirement:
         w(f"            t.retirementNote = {c(retirement.get('note'))};")

@@ -37,6 +37,11 @@ namespace StatusExtension
 		lines.sceneCuts = snapshot.vp.sceneCuts.text;     // P6-CUTLAW: scene cuts follow U7
 		lines.btbWtw = snapshot.vp.btbWtw.text;           // A2: BTB/WTW with its cost (OD 11-11 15:09)
 		lines.temporalDetail = snapshot.vp.temporalDetail.text;   // FP4: empty (no row) while temporal detail is off
+		lines.fastObjects = snapshot.vp.fastObjects.text;         // Wave B: empty (no row) while fast_objects is off
+		lines.lowLatency = snapshot.vp.lowLatency.text;           // Wave B (T-A3): empty while Standard/AvrSafe/Original
+		lines.grainSeparation = snapshot.vp.grainSeparation.text; // Wave B (T-A4): empty while off/Original
+		lines.outputDepth = snapshot.vp.outputDepth.text;         // Wave B (T-A5): empty on Original
+		lines.hdr10Plus = snapshot.vp.hdr10Plus.text;             // Wave B (T-A6): empty while off/Original
 		lines.fallbacks = snapshot.vp.fallbacks.text;
 		return VpStatusText::BuildCtrlIRows(lines);
 	}

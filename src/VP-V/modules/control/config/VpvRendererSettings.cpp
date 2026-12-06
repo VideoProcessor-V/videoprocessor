@@ -22,6 +22,7 @@
 #include <VP-V/core/SlotSwitchSettings.h>
 #include <VP-V/modules/colour/appearance/AmbientConfig.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include <VP-V/modules/output/dither/OutputDepthPolicy.h>
 #include <VP-V/modules/output/presentation/PresentationOwner.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
@@ -47,6 +48,18 @@
 namespace
 {
 	// The value that runs instead, for an InvalidChoice report (printf-style; the same text the log line carries).
+	const char* LatencyModeToken(VpSkeleton::Admission::LatencyMode m)
+	{
+		switch (m)
+		{
+		case VpSkeleton::Admission::LatencyMode::Standard: return "standard";
+		case VpSkeleton::Admission::LatencyMode::AvrSafe: return "avr_safe";
+		case VpSkeleton::Admission::LatencyMode::Games: return "games";
+		case VpSkeleton::Admission::LatencyMode::Competitive: return "competitive";
+		}
+		return "standard";
+	}
+
 	std::string FormatUsed(const char* format, ...)
 	{
 		char buffer[128];
@@ -308,6 +321,7 @@ namespace VpvRendererSettings
 		config.TryGetString(rule.section, "dv_compare_capture_folder", settings.dvCompareCaptureFolder);   // feat/dv-l8 WIP
 		config.TryGetString(rule.section, "source_geometry_detect", settings.sourceGeometryDetect);   // SID r2: recognition set
 		readChoice("source_range", settings.sourceRange, { "auto", "full", "limited" });
+		readChoice("hdr10_plus", settings.hdr10Plus, { "off", "auto" });
 		readChoice("deband_vp", settings.debandVp, { "off", "auto", "on" });
 		readChoice("low_bitrate_handling", settings.lowBitrateHandling, { "auto", "off", "on" });
 		{
@@ -323,6 +337,7 @@ namespace VpvRendererSettings
 				{
 					DebugLog::Log("display rule '%s': %s; retaining base setting",
 						rule.name.c_str(), problem.c_str());
+					InvalidChoice::Report(rule.section, tdFields[i].key, tdRaw, VpvTdV2Settings::ValueOf(settings, tdFields[i]));
 				}
 			}
 		}
@@ -383,6 +398,19 @@ namespace VpvRendererSettings
 					settings.fastObjectStormCeiling = v;
 				else
 					refuse("fast_object_storm_ceiling", value, "a whole number in 1..32");
+			}
+			if (config.TryGetString(rule.section, "grain_separation_stepdown_share", value))
+			{
+				int wholePct = 0;
+				double share = 0.0;
+				std::string problem;
+				if (ParseInteger(value, 1, 50, wholePct) &&
+					GrainLevel::ParseStepdownSharePercent(value, share, problem))
+				{
+					settings.grainSeparationStepdownShare = wholePct;
+				}
+				else
+					refuse("grain_separation_stepdown_share", value, "a whole number in 1..50");
 			}
 			if (config.TryGetString(rule.section, "source_resolution_evidence_seconds", value))
 			{
@@ -761,6 +789,71 @@ namespace VpvRendererSettings
 						rule.section.c_str(), raw.c_str(), settings.motionHistoryFixes ? "on" : "off");
 					InvalidChoice::Report(rule.section, "motion_history_fixes", raw, FormatUsed("%s", settings.motionHistoryFixes ? "on" : "off"));
 				}
+		}
+		if (tryChoice("fast_objects", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.fastObjects = raw == "on";
+			else
+			{
+				DebugLog::Log("profile '%s': invalid fast_objects '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.fastObjects ? "on" : "off");
+				InvalidChoice::Report(rule.section, "fast_objects", raw, FormatUsed("%s", settings.fastObjects ? "on" : "off"));
+			}
+		}
+		if (tryChoice("latency_mode", raw))
+		{
+			if (raw == "standard") settings.latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+			else if (raw == "avr_safe") settings.latencyMode = VpSkeleton::Admission::LatencyMode::AvrSafe;
+			else if (raw == "games") settings.latencyMode = VpSkeleton::Admission::LatencyMode::Games;
+			else if (raw == "competitive") settings.latencyMode = VpSkeleton::Admission::LatencyMode::Competitive;
+			else
+			{
+				const char* kept = LatencyModeToken(settings.latencyMode);
+				DebugLog::Log("profile '%s': invalid latency_mode '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), kept);
+				InvalidChoice::Report(rule.section, "latency_mode", raw, kept);
+			}
+		}
+		if (config.TryGetString(rule.section, "grain_separation", raw))
+		{
+			GrainLevel::GrainSeparationMode parsedMode = settings.grainSeparation;
+			std::string problem;
+			if (GrainLevel::ParseGrainSeparationMode(raw, parsedMode, problem))
+				settings.grainSeparation = parsedMode;
+			else
+			{
+				const char* kept = GrainLevel::Token(settings.grainSeparation);
+				DebugLog::Log("profile '%s': invalid grain_separation '%s' (expected off|auto|full|lean|minimal); keeping %s",
+					rule.section.c_str(), raw.c_str(), kept);
+				InvalidChoice::Report(rule.section, "grain_separation", raw, kept);
+			}
+		}
+		if (tryChoice("grain_sep_repeat_gate", raw))
+		{
+			if (raw == "auto" || raw == "off")
+				settings.grainSepRepeatGate = (raw == "auto");
+			else
+			{
+				const char* kept = settings.grainSepRepeatGate ? "auto" : "off";
+				DebugLog::Log("profile '%s': invalid grain_sep_repeat_gate '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), kept);
+				InvalidChoice::Report(rule.section, "grain_sep_repeat_gate", raw, kept);
+			}
+		}
+		if (config.TryGetString(rule.section, "output_depth", raw))
+		{
+			const std::string trimmed = ConfigFile::Trim(raw);
+			bool recognized = false;
+			const OutputDepthPolicy::OutputDepthMode parsedMode = OutputDepthPolicy::ParseMode(trimmed, &recognized);
+			if (!trimmed.empty() && recognized)
+				settings.outputDepth = OutputDepthPolicy::ToString(parsedMode);
+			else
+			{
+				DebugLog::Log("profile '%s': invalid output_depth '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.outputDepth.c_str());
+				InvalidChoice::Report(rule.section, "output_depth", raw, settings.outputDepth);
+			}
 		}
 		if (tryChoice("vector_demand", raw))
 		{
@@ -1609,7 +1702,16 @@ namespace VpvRendererSettings
 		settings.resyncEvent = "off";                      // key=resync_event
 		settings.entranceGpuDrain = "off";                 // key=entrance_gpu_drain
 		settings.ditherNeed = "off";                       // key=dither_need
-		settings.temporalDetail = "off";                   // TD-S7: Original == Bill bit-exact (draft module; not in slots.json)
+		settings.temporalDetail = "off";                   // orig-key=temporal_detail (TD-S7: Original matches Bill bit-exact; draft module)
+		settings.fastObjects = false;                      // orig-key=fast_objects (Wave B: Original matches Bill bit-exact; 0 VRAM / 0 GPU passes)
+		settings.latencyMode = VpSkeleton::Admission::LatencyMode::Standard; // orig-key=latency_mode (Wave B T-A3: Original matches Bill bit-exact)
+		settings.tdGamesMode = false;                      // orig-key=td_games_mode (Wave B T-A3: Original matches Bill bit-exact)
+		settings.tdLookaheadFrames = DelayBudget::kDesignDepth; // orig-key=td_lookahead_frames (Wave B T-A7: Original matches Bill bit-exact)
+		settings.grainSeparation = GrainLevel::GrainSeparationMode::Off; // orig-key=grain_separation (Wave B T-A4: Original matches Bill bit-exact)
+		settings.grainSeparationStepdownShare = 12;        // orig-key=grain_separation_stepdown_share (Wave B T-A4: reset to default in Original)
+		settings.grainSepRepeatGate = true;                // orig-key=grain_sep_repeat_gate (Wave B T-A4: reset to auto in Original)
+		settings.outputDepth = "auto";                     // orig-key=output_depth (Wave B T-A5: no-op in Original; never overrides Bill's display_bit_depth)
+		settings.hdr10Plus = "off";                        // orig-key=hdr10_plus (Wave B T-A6: Original matches Bill bit-exact)
 		settings.tdLimitKappa = 1.0;                       // TD-U3: reset to default in Original pathway
 		settings.tdMode = "cell";                          // TD-S7: reset to default in Original pathway
 		settings.tdOverlay = "off";                        // TD-S7: overlay off in Original pathway
@@ -1720,6 +1822,7 @@ namespace VpvRendererSettings
 			<< settings.dvCompareCaptureFolder << '|'
 			<< settings.sourceResolutionAutoMinConfidence << '|'
 			<< settings.sourceResolutionEvidenceShots << '|'
+			<< (settings.fastObjects ? 1 : 0) << '|'
 			<< settings.fastObjectStormCeiling << '|'
 			<< settings.sourceResolutionEvidenceSeconds << '|'
 			<< settings.debandVp << '|'
@@ -1853,6 +1956,14 @@ namespace VpvRendererSettings
 			<< settings.adaptive.motionFloor << '|'
 			<< settings.adaptive.motionSmoothMs << '|'
 			<< settings.temporalDetail << '|'
+			<< settings.tdLookaheadFrames << '|'
+			<< (settings.tdGamesMode ? 1 : 0) << '|'
+			<< static_cast<int>(settings.latencyMode) << '|'
+			<< static_cast<int>(settings.grainSeparation) << '|'
+			<< settings.grainSeparationStepdownShare << '|'
+			<< (settings.grainSepRepeatGate ? 1 : 0) << '|'
+			<< settings.outputDepth << '|'
+			<< settings.hdr10Plus << '|'
 			<< settings.tdMode << '|'
 			<< settings.tdOverlay << '|'
 			<< settings.tdLimitKappa << '|'
@@ -1966,6 +2077,14 @@ namespace VpvRendererSettings
 		currentTransport.debandGrain = next.debandGrain;
 		currentTransport.debandVpExclusive = next.debandVpExclusive;
 		currentTransport.temporalDetail = next.temporalDetail;
+		currentTransport.tdLookaheadFrames = next.tdLookaheadFrames;
+		currentTransport.tdGamesMode = next.tdGamesMode;
+		currentTransport.latencyMode = next.latencyMode;
+		currentTransport.grainSeparation = next.grainSeparation;
+		currentTransport.grainSeparationStepdownShare = next.grainSeparationStepdownShare;
+		currentTransport.grainSepRepeatGate = next.grainSepRepeatGate;
+		currentTransport.outputDepth = next.outputDepth;
+		currentTransport.hdr10Plus = next.hdr10Plus;
 		currentTransport.tdLimitKappa = next.tdLimitKappa;
 		currentTransport.tdMode = next.tdMode;
 		currentTransport.tdOverlay = next.tdOverlay;
@@ -2003,6 +2122,7 @@ namespace VpvRendererSettings
 		currentTransport.dvCompareCaptureFolder = next.dvCompareCaptureFolder;
 		currentTransport.sourceResolutionAutoMinConfidence = next.sourceResolutionAutoMinConfidence;
 		currentTransport.sourceResolutionEvidenceShots = next.sourceResolutionEvidenceShots;
+		currentTransport.fastObjects = next.fastObjects;
 		currentTransport.fastObjectStormCeiling = next.fastObjectStormCeiling;
 		currentTransport.sourceResolutionEvidenceSeconds = next.sourceResolutionEvidenceSeconds;
 		currentTransport.debandVp = next.debandVp;
@@ -2113,9 +2233,18 @@ namespace VpvRendererSettings
 			current.sourceResolutionAutoMinConfidence != next.sourceResolutionAutoMinConfidence ||
 			current.sourceResolutionEvidenceShots != next.sourceResolutionEvidenceShots ||
 			current.sourceResolutionEvidenceSeconds != next.sourceResolutionEvidenceSeconds, "source_resolution");
+		changed(current.fastObjects != next.fastObjects, "fast_objects");
 		changed(current.fastObjectStormCeiling != next.fastObjectStormCeiling, "fast_object_storm_ceiling");
 		changed(current.debandVp != next.debandVp || current.lowBitrateHandling != next.lowBitrateHandling, "deband_vp");
 		changed(current.temporalDetail != next.temporalDetail, "temporal_detail");
+		changed(current.tdLookaheadFrames != next.tdLookaheadFrames, "td_lookahead_frames");
+		changed(current.tdGamesMode != next.tdGamesMode, "td_games_mode");
+		changed(current.latencyMode != next.latencyMode, "latency_mode");
+		changed(current.grainSeparation != next.grainSeparation, "grain_separation");
+		changed(current.grainSeparationStepdownShare != next.grainSeparationStepdownShare, "grain_separation_stepdown_share");
+		changed(current.grainSepRepeatGate != next.grainSepRepeatGate, "grain_sep_repeat_gate");
+		changed(current.outputDepth != next.outputDepth, "output_depth");
+		changed(current.hdr10Plus != next.hdr10Plus, "hdr10_plus");
 		changed(current.tdLimitKappa != next.tdLimitKappa, "td_limit_kappa");
 		changed(current.tdMode != next.tdMode, "td_mode");
 		changed(current.tdOverlay != next.tdOverlay, "td_overlay");
@@ -2322,6 +2451,7 @@ namespace VpvRendererSettings
 		<< "source_resolution_auto_min_confidence=" << s.sourceResolutionAutoMinConfidence << "\n"
 		<< "source_resolution_evidence_shots=" << s.sourceResolutionEvidenceShots << "\n"
 		<< "source_resolution_evidence_seconds=" << s.sourceResolutionEvidenceSeconds << "\n"
+		<< "fast_objects=" << (s.fastObjects ? "on" : "off") << "\n"
 		<< "fast_object_storm_ceiling=" << s.fastObjectStormCeiling << "\n"
 		<< "deband_vp=" << s.debandVp << "\n"
 		<< "low_bitrate_handling=" << s.lowBitrateHandling << "\n"
@@ -2502,6 +2632,14 @@ namespace VpvRendererSettings
 		<< "matcher.blockTaper=" << m.blockTaper << "\n"
 		<< "matcher.taperSad=" << m.taperSad << "\n"
 		<< "temporal_detail=" << s.temporalDetail << "\n"
+		<< "td_lookahead_frames=" << s.tdLookaheadFrames << "\n"
+		<< "td_games_mode=" << (s.tdGamesMode ? "on" : "off") << "\n"
+		<< "latency_mode=" << LatencyModeToken(s.latencyMode) << "\n"
+		<< "grain_separation=" << GrainLevel::Token(s.grainSeparation) << "\n"
+		<< "grain_separation_stepdown_share=" << s.grainSeparationStepdownShare << "\n"
+		<< "grain_sep_repeat_gate=" << (s.grainSepRepeatGate ? "auto" : "off") << "\n"
+		<< "output_depth=" << s.outputDepth << "\n"
+		<< "hdr10_plus=" << s.hdr10Plus << "\n"
 		<< "td_mode=" << s.tdMode << "\n"
 		<< "td_overlay=" << s.tdOverlay << "\n"
 		<< "td_limit_kappa=" << s.tdLimitKappa << "\n"

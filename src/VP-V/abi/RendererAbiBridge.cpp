@@ -8,6 +8,7 @@
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvActivityToastInterface.h>
 #include <VP-V/abi/VpvAttachGate.h>
+#include <VP-V/abi/VpvHdr10PlusInterface.h>
 #include <VP-V/abi/VpvHdrVetoSceneInterface.h>
 #include <VP-V/host/VpvLvrSeam.h>
 
@@ -71,6 +72,7 @@ namespace Vpv
 			explicit LibplaceboAbiBridge(Renderer& renderer)
 				: activityToast_(renderer)
 				, hdrVetoScene_(renderer)
+				, hdr10PlusSideData_(renderer)
 				, inner_(renderer)
 			{
 			}
@@ -81,6 +83,8 @@ namespace Vpv
 					return static_cast<IVpvActivityToast*>(&activityToast_);
 				if (iid && std::strcmp(iid, IVpvHdrVetoScene::Iid()) == 0)
 					return static_cast<IVpvHdrVetoScene*>(&hdrVetoScene_);
+				if (iid && std::strcmp(iid, IVpvHdr10PlusSideData::Iid()) == 0)
+					return static_cast<IVpvHdr10PlusSideData*>(&hdr10PlusSideData_);
 				return inner_.Query(iid);
 			}
 
@@ -121,8 +125,27 @@ namespace Vpv
 				LibplaceboVideoRenderer& renderer;
 			};
 
+			struct Hdr10PlusSideDataImpl final : IVpvHdr10PlusSideData
+			{
+				explicit Hdr10PlusSideDataImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
+				void NoteNextFrameHdr10Plus(const Hdr10PlusMetadata& meta) override
+				{
+					VpvHostAccess::NoteNextFrameHdr10Plus(renderer, meta);
+				}
+				bool NoteNextFrameHdr10PlusT35(const uint8_t* data, size_t size) override
+				{
+					return VpvHostAccess::NoteNextFrameHdr10PlusT35(renderer, data, size);
+				}
+				void ClearPendingHdr10Plus() override
+				{
+					VpvHostAccess::ClearPendingHdr10Plus(renderer);
+				}
+				LibplaceboVideoRenderer& renderer;
+			};
+
 			ActivityToastImpl activityToast_;
 			HdrVetoSceneImpl hdrVetoScene_;
+			Hdr10PlusSideDataImpl hdr10PlusSideData_;
 			RendererAbiBridgeT<Renderer> inner_;
 		};
 	}

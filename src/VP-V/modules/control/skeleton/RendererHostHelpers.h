@@ -105,5 +105,38 @@ namespace Vpv
 			double stretchRatio, bool verticalWarp);
 
 		void SetNlsSampling(const struct pl_hook* hook, bool catmull);
+
+		void ComputeNlsActiveRange(bool trustedAvailable,
+			int left, int top, int right, int bottom,
+			int rasterW, int rasterH, bool verticalWarp,
+			float cropX0, float cropY0, float cropX1, float cropY1,
+			float& activeLo, float& activeHi);
+
+		void ComputeNlsActiveRange(bool trustedAvailable,
+			int left, int top, int right, int bottom,
+			int rasterW, int rasterH, bool verticalWarp,
+			float& activeLo, float& activeHi);
+
+		void SetNlsActiveRange(const struct pl_hook* hook, float activeLo, float activeHi);
+
+		bool IsNlsHook(const std::string& filename);
+		bool IsNlsHook(const ConfiguredShaderRule& rule);
+
+		std::string VpNlsSubstituteFilename(const std::string& filename);
+
+		void CopyNlsDynamicParams(const struct pl_hook* source, const struct pl_hook* dest);
+
+		const struct pl_hook* ResolveVpNlsHook(
+			const struct pl_hook* submittedNls,
+			const ConfiguredShaderRule& nlsRule,
+			const std::map<std::string, std::string>& fixedParams,
+			const CustomHookChain::TemplateValues& templates,
+			pl_d3d11 d3d11,
+			bool (*readUserShader)(const std::string&, std::string&, std::string&, std::string&),
+			const struct pl_hook*& cachedHook,
+			std::string& cachedKey,
+			std::string& missingReason);
+
+		void ReleaseVpNlsHook(const struct pl_hook*& cachedHook, std::string& cachedKey, std::string& missingReason);
 	}
 }

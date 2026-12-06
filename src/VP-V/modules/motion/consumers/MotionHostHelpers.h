@@ -32,6 +32,8 @@
 #include <functional>
 #include <memory>
 
+namespace FastObjects { struct FastObjectTrackSet; }
+
 namespace Vpv
 {
 	namespace MotionHost
@@ -55,6 +57,7 @@ namespace Vpv
 			bool entranceOnce = false;
 			bool motionIntentActive = false;
 			bool temporalDetailActive = false;   // FP4: temporal_detail shadow / on (TdHostConnection::WantsVectors); false = Input identical to before
+			VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
 		};
 
 		VectorDemand::Input BuildVectorDemandInput(const VectorDemandHost& h, bool interlaced);
@@ -159,18 +162,25 @@ namespace Vpv
 		};
 		std::string FormatDejudderStatus(const DejudderStatusHost& h);
 
+		// Wave B: populate measured-valid fast-object warp/disocclusion regions onto Interpolator::Motion.
+		// Strictly honours FastObjects::IsMeasuredValid and exact frameIndex match (when expectedFrameIndex != 0).
+		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion,
+			uint64_t expectedFrameIndex = 0);
+
 		// POD1-H1: compiled helper for Stage B RunVpPhaseInterpolation wiring live SkeletonMemo + kBandMemo fallback status + camera P7/P8/P9.
 		bool RunVpPhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, VpMotion::VectorEngine& vectorEngine,
 			Dejudder::ExtrasState& dejudderExtras, uint64_t nowTickMs,
-			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback,
+			const FastObjects::FastObjectTrackSet* fastObjects = nullptr);
 		bool RunEntranceOncePhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, int estW, int estH, VpMotion::VectorEngine& vectorEngine,
-			uint64_t seqA, uint64_t seqB);
+			uint64_t seqA, uint64_t seqB,
+			const FastObjects::FastObjectTrackSet* fastObjects = nullptr);
 		void SyncEstimatorFallbacks(const ::Dejudder::MotionWarp& dejudder,
 			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 		void LogDebugPhaseAb(pl_gpu gpu, pl_dispatch dispatch, pl_tex aLuma, pl_tex bLuma, pl_tex motionField,

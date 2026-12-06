@@ -151,8 +151,8 @@ def tiers_info():
     data = json.loads(TIERS.read_text(encoding="utf-8"))
     tier_of, toggle_of, planned_of = defaultdict(list), {}, {}
     for u in data["units"]:
-        for tier, p in u["presets"].items():
-            for k in p["set"]:
+        for tier, p in (u.get("presets") or {}).items():
+            for k in p.get("set", {}):
                 tier_of[k].append((u["name"], tier, p["set"][k]))
         for t in u.get("toggles", []):
             toggle_of[t["key"]] = (u["name"], t["label"])

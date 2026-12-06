@@ -32,6 +32,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\dither\DitherNeed.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\dither\HdmiLinkDepthQuery.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\calibration_lut\CalibrationLutStage.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\abi\RendererAbiBridge.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\VpvHostImpl.cpp" />
@@ -107,6 +110,24 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\host\TdHostConnection.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectResidualRef.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectTrajectory.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectRefineRef.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectTracker.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectHostConnection.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\source_analysis\face\FaceDetector.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\..\3rdparty\onnxruntime_directml\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -137,6 +158,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\grain_split\GrainSplitGpu.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\grain_split\GrainLevelTemporalGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraLinkCore.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\global_model\link\CameraDump.cpp" />
@@ -191,6 +215,12 @@
   <!-- Wave P2 (COL-01, COL-03, MOT-06, INP-02): extracted renderer implementation units -->
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\DvDisplayMapping.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\Hdr10PlusParser.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\Hdr10PlusCurve.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\drive\led_measure\NativeReadback.cpp">

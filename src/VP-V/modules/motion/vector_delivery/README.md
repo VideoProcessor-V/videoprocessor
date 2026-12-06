@@ -12,7 +12,7 @@ The authoritative file list is `live_files` in [MANIFEST.json](MANIFEST.json).
 
 - Keys: `dejudder_even_rates`, `dejudder_strength`, `dejudder_strength_even`, `general_rate_fixes`, `motion_engine`, `motion_history_fixes`, `occlusion_mask`, `timing_continuity_fixes`, `vector_demand`.
 - Tiers: follows motion.estimation.
-- VP-V page, Motion tab: tiers Classic / Low / Mid / Upper; tier keys `dejudder_est_qpel`, `dejudder_est_split`, `motion_ahead_frames`, `optical_flow`.
+- VP-V page, Motion tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#3-motion](../../../../../docs/settings/VP-settings-reference.md#3-motion).
 - Fallback entry ("Fallbacks engaged"): `motion: matcher (optical flow unavailable)`.
 

@@ -243,6 +243,22 @@ namespace FallbackPlainText
 			{ "fast objects evaluation noise", "Fast-object evaluation is running without a noise estimate" },
 			{ "fast objects no look-ahead", "Fast-object motion tracking is running without look-ahead frames" },
 			{ "fast objects noise", "Fast-object motion tracking is running without a noise estimate" },
+			// Wave A (T-A3 / T-A4): low-latency scheduler/slip and live temporal grain tier ladder fallback IDs.
+			{ "low_latency_mode", "Low-latency mode is active; look-ahead and high-latency steps are scaled back to hold the latency target" },
+			{ "low_latency_slip", "Low-latency playback slipped to a newer source frame to prevent latency from building up" },
+			{ "grain_separation_stepdown", "Temporal film-grain separation stepped down a tier to stay within graphics-card frame time" },
+			{ "grain_separation_queue_clamp", "Temporal film-grain separation narrowed its look-ahead window to match the active playback queue" },
+			{ "grain_sep_repeat_gate", "Film-grain repeat-frame detection is switched off; repeated frames are re-analysed" },
+			{ "grain_level_temporal_error", "Temporal film-grain separation hit a graphics-card error and fell back to single-frame measurement" },
+			{ "fast objects gpu", "Fast-object GPU detection is unavailable or failed; ball tracking is paused" },
+			{ "fast objects async", "Fast-object tracking fell behind or its shared analysis host is unavailable" },
+			// Wave B (T-B2): VP-V NLS substitute, output-depth auto-match, and HDR10+ dynamic display mapping fallback IDs.
+			{ "vp_nls_shader", "VP-V's active-range NLS shader could not be loaded; using the standard NLS shader instead" },
+			{ "output_depth_mismatch", "The chosen output bit depth does not match the display HDMI link or swapchain container" },
+			{ "output_depth_query", "The display HDMI link bit depth could not be queried; following the swapchain bit depth" },
+			{ "HDR10+ metadata", "HDR10+ dynamic scene metadata was invalid or out of range and fell back to safe mapping" },
+			{ "HDR10+ DTM fallback", "HDR10+ dynamic metadata is absent or dropped; using measured-luminance dynamic tone mapping" },
+			{ "HDR10+ tone LUT", "The HDR10+ tone-mapping lookup table exceeded its interpolation error budget at the largest size" },
 		};
 		for (const Entry& e : table)
 			if (id == e.id)

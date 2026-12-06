@@ -114,11 +114,15 @@ bool VpvHostAccess::ImplFn::EntranceOncePhasePicture(
 	b.luma = drawnB.planes[0].texture;
 	b.chroma = drawnB.planes[1].texture;
 	// W23-IR-H4 + W6-CARBON HIGH-03: processed S1 planes with camera P7/P8/P9 homography & labels (gated on camera_use_dejudder).
+	FastObjects::FastObjectTrackSet foTracks;
+	const FastObjects::FastObjectTrackSet* foPtr =
+		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(sequence, foTracks))
+		? &foTracks : nullptr;
 	const bool ran = Vpv::MotionHost::RunEntranceOncePhaseInterpolationHost(
 		&self, self.frameInterpolator, self.log, self.d3d11->gpu,
 		self.vpvSettings, a, b, self.vpPhaseMotion, self.vpPhaseT, out,
 		self.vpPhaseA.luma->params.w, self.vpPhaseA.luma->params.h,
-		self.vectorEngine, sequence, nextSequence);
+		self.vectorEngine, sequence, nextSequence, foPtr);
 	self.SyncFallback(self.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), ran ? nullptr : "interpolation failed"));
 	const std::string bmWhy = self.frameInterpolator ? self.frameInterpolator->LastBandMemoFallback() : std::string();
 	self.SyncFallback(bmWhy.empty()

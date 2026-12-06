@@ -89,6 +89,8 @@ struct DisplayProfile
     int linkBitDepth = 0;               // 0 = auto / unknown (follows the swapchain)
     bool doesOwnDynamicMapping = false; // true: feed metadata, do not tone map
     bool fromRendererSettings = false;  // built from renderer target settings (no [display.*] profile)
+    int queriedLinkBitDepth = 0;        // 0 = not queried / unavailable; real HDMI link BPC when queried
+    bool linkDepthAutoMatched = false;  // true when output_depth=auto matched a queried HDMI link depth
 };
 
 // The renderer settings the profile is derived from today.
@@ -99,15 +101,19 @@ struct DisplayProfileRendererSettings
     DisplayEotf outputEotf = DisplayEotf::Unknown;
     DisplayGamut targetGamut = DisplayGamut::Unknown;
     std::string displayBitDepth = "auto";
+    int queriedLinkBitDepth = 0;        // 0 = not queried / unavailable
+    int resolvedEffectiveBitDepth = 0;  // 0 = derive from ParseLinkBitDepth(displayBitDepth)
+    bool linkDepthAutoMatched = false;
 };
 
 namespace DisplayProfiles
 {
-    // display_bit_depth: "8" / "10" force the link depth; anything else (auto) = 0.
+    // output_depth / display_bit_depth: "8" / "10" / "12" force the link depth; anything else (auto) = 0.
     inline int ParseLinkBitDepth(const std::string& displayBitDepth)
     {
         if (displayBitDepth == "8") return 8;
         if (displayBitDepth == "10") return 10;
+        if (displayBitDepth == "12") return 12;
         return 0;
     }
 
@@ -118,7 +124,14 @@ namespace DisplayProfiles
         profile.blackNits = static_cast<float>(settings.resolvedBlackNits);
         profile.eotf = settings.outputEotf;
         profile.gamut = settings.targetGamut;
-        profile.linkBitDepth = ParseLinkBitDepth(settings.displayBitDepth);
+        const int parsedDepth = ParseLinkBitDepth(settings.displayBitDepth);
+        profile.linkBitDepth = settings.resolvedEffectiveBitDepth > 0
+            ? settings.resolvedEffectiveBitDepth
+            : parsedDepth;
+        profile.queriedLinkBitDepth = settings.queriedLinkBitDepth > 0
+            ? settings.queriedLinkBitDepth
+            : 0;
+        profile.linkDepthAutoMatched = settings.linkDepthAutoMatched && profile.queriedLinkBitDepth > 0;
         profile.doesOwnDynamicMapping = false;
         profile.fromRendererSettings = true;
         return profile;

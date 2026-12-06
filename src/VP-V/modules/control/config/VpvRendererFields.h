@@ -14,11 +14,14 @@
 #include <string>
 #include <vector>
 
+#include <VP-V/core/AdmissionTable.h>
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/lib/IntentDescriptor.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/repair/grain_split/GrainTierPolicy.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/vprenderer/EdgeBlanking.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
@@ -111,6 +114,7 @@ namespace VpvRenderer
 		std::string dvDisplayMapping = "vp";   // CF-1 P3: vp | original (original = Bill's libplacebo DV mapping, no VP trims or curve)
 		std::string dvPostDecodeDeband = "off";   // CF-DV P5: off | auto (colour.dm_pre post-decode I-only DV debander)
 		std::string dvToneMapping = "libplacebo";   // feat/dv-l8: libplacebo | dolby_style (DvDolbyStyle.h; approx.)
+		std::string hdr10Plus = "off";              // Wave B (T-A6): HDR10+ ST 2094-40 dynamic display mapping (off | auto; default off; Original forces off)
 		std::string dvCompareCaptureFolder;          // feat/dv-l8 WIP: DV comparison capture folder ("" = VP_DV_COMPARE_PATH / off)
 		// Restore switch (DV tunnel bug hunt 2026-10-17, default on): the whole-raster
 		// SDR alignment probe, the grey SDR exit, the loss limit in source pictures
@@ -160,6 +164,8 @@ namespace VpvRenderer
 		// The Picture slider (owner 2026-10-16): the shots and seconds of agreeing evidence
 		// before auto declares a lower source (standard 3 and 10 s).
 		int sourceResolutionEvidenceShots = 3;
+		// Wave B (fast_objects): live Fast Objects / Sports Ball tracker enable (off | on; strictly default off; Original pathway forces off).
+		bool fastObjects = false;
 		// FC #10 (fast_object_storm_ceiling): strong compact blobs above which a scene counts as a clutter storm; whole 1..32
 		// (FastObjects kMaxBlobs); default 4 = FastObjects::kDefaultStormCeiling. Feeds FastObjects::Config::stormCeiling.
 		int fastObjectStormCeiling = 4;
@@ -168,8 +174,19 @@ namespace VpvRenderer
 		// bitrate quality reading raises it (auto | off | on).
 		std::string debandVp = "off";
 		std::string lowBitrateHandling = "auto";
+		// Wave B (T-A3): Game / Competitive low-latency mode (standard | avr_safe | games | competitive; default standard; Original forces standard).
+		VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+		// Wave B (T-A3 / OD:793): optional backward-only Temporal Detail in latency_mode=games (off | on; default off; ignored/refused in competitive; Original forces off).
+		bool tdGamesMode = false;
+		// Wave B (T-A4): live multi-frame temporal grain separation (off | auto | full | lean | minimal; default off; Original forces off).
+		GrainLevel::GrainSeparationMode grainSeparation = GrainLevel::GrainSeparationMode::Off;
+		int grainSeparationStepdownShare = 12;      // Wave B (T-A4): auto step-down GPU budget share percent 1..50 (default 12 = GrainLevel::kDefaultStepdownShare * 100)
+		bool grainSepRepeatGate = true;             // Wave B (T-A4): C8 repeat gate (auto = true | off = false; default auto)
+		// Wave B (T-A5): HDMI link-depth auto-match (auto | 8 | 10 | 12; default auto; Original pathway no-op, never overrides Bill's display_bit_depth).
+		std::string outputDepth = "auto";
 		// Temporal Detail v2 (TD-S7 + TD-U1..U5; off by default; Original pathway forces off):
 		std::string temporalDetail = "off";
+		int tdLookaheadFrames = DelayBudget::kDesignDepth;   // Wave B (T-A7 / OD:1125): 4 (design depth) | 6 (ahead ceiling); default 4; Original forces 4
 		double tdLimitKappa = 1.0;
 		std::string tdMode = "cell";
 		std::string tdOverlay = "off";

@@ -2068,7 +2068,7 @@ void VpvConfigDialog::buildStagedScalingCards(QWidget* stagingParent)
     };
 
     Vpv::AddVpvScalingRows(form, addChoice, addAutoStatus,
-        [](QFormLayout* f, QWidget* w, int cost) { Vpv::MarkGpuCost(f, w, cost); },
+        [](QFormLayout* f, QWidget* w, double ms, bool measured) { Vpv::MarkGpuCost(f, w, ms, measured); },
         [](const QString& v) { return vpvFriendlyChoiceLabel(v); },
         pageDir_.unitCardStash());
 
@@ -2516,8 +2516,8 @@ void VpvConfigDialog::rebuildPages()
         auto* vpvRoot = new QWidget;
         QWidget* vpvPage = hostBridge_.createPage
             ? hostBridge_.createPage(QStringLiteral("VP-V"),
-                QStringLiteral("Everything VP-V adds, by unit: one tier per unit plus a global tier, "
-                    "each unit's settings, and the fallbacks engaged."), vpvRoot)
+                QStringLiteral("Everything VP-V adds, by unit: individual settings with GPU cost marks (+/++/+++), "
+                    "the running GPU budget, and the fallbacks engaged."), vpvRoot)
             : vpvRoot;
         pageDir_.append(pages_, QStringLiteral("VP-V"), vpvPage);
         Vpv::PopulateSection(vpvRoot, vpvHost);

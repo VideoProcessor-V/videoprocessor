@@ -66,6 +66,16 @@ namespace FastObjects
 		double fadeGainNext = 1.0;
 		double fadeOffsetNext = 0.0;
 
+		void SetFadeNormalization(bool prev, double prevScale, double prevOff, bool next, double nextScale, double nextOff)
+		{
+			fadePrev = prev;
+			fadeGainPrev = prev ? prevScale : 1.0;
+			fadeOffsetPrev = prev ? prevOff : 0.0;
+			fadeNext = next;
+			fadeGainNext = next ? nextScale : 1.0;
+			fadeOffsetNext = next ? nextOff : 0.0;
+		}
+
 		// Optional P10g per-block grain variance N_b = sigma_g^2 (in input luma units^2).
 		const float* grainVarMap = nullptr;
 		int grainGridW = 0;

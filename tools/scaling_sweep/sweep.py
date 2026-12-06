@@ -184,12 +184,23 @@ def variants_motion(form, best_w):
     return v
 
 
+# Reference scaling operating points retained for offline M2b/M3 sweeps after Blueprint 5 removed UI tiers.
+LEGACY_SCALING_SWEEP_PRESETS = {
+    "Classic": {"source_resolution": "native", "adaptive_downscale": "off"},
+    "Low": {"source_resolution": "auto", "adaptive_downscale": "off"},
+    "Mid": {"source_resolution": "auto", "adaptive_downscale": "on", "adaptive_w_base": "0.2"},
+}
+
+
 def load_tier_presets(path=TIERS_JSON):
-    """{tier: {key: value}}: the scaling unit's Classic/Low/Mid presets from the product's tier table (docs/design/vpv-tiers.json)."""
+    """{tier: {key: value}}: scaling sweep operating points (reads presets from path if present, else canonical set)."""
     with open(path, encoding="utf8") as f:
         data = json.load(f)
     unit = next(u for u in data["units"] if u.get("id") == "scaling")
-    return {t: dict(p["set"]) for t, p in unit["presets"].items()}
+    presets = unit.get("presets") or {}
+    if presets:
+        return {t: dict(p["set"]) for t, p in presets.items()}
+    return {t: dict(vals) for t, vals in LEGACY_SCALING_SWEEP_PRESETS.items()}
 
 
 def form_settings(form, tier_set, best_w):

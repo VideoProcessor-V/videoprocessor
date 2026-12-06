@@ -16,14 +16,54 @@ namespace VpQueueTiming
 	// UpdateQueueDelayHold, d0212534 26866-26927 (the decision; the host keeps status/log).
 	HoldPlan VpFixedBudgetPolicy::PlanHold(const HoldContext& c) const
 	{
+		bool modeActive = false;
+		const VpSkeleton::Admission::LatencyMode mode = UnpackLatencyMode(
+			m_latencyModePacked.load(std::memory_order_acquire), modeActive);
+		return PlanHoldImpl(c, modeActive, mode);
+	}
+
+	HoldPlan VpFixedBudgetPolicy::PlanHoldForMode(const HoldContext& c, VpSkeleton::Admission::LatencyMode mode) const
+	{
+		return PlanHoldImpl(c, true, mode);
+	}
+
+	HoldPlan VpFixedBudgetPolicy::PlanHoldImpl(const HoldContext& c, bool modeActive, VpSkeleton::Admission::LatencyMode mode) const
+	{
+		const bool original = m_originalPathway.load(std::memory_order_acquire);
 		int budgetMs = c.budgetMs;
-		// The Original pathway keeps upstream's frame-count queue (ADR-0019; audit B2).
-		if (m_originalPathway.load(std::memory_order_relaxed))
+		bool lowLatency = c.lowLatency;
+		// The Original pathway keeps upstream's frame-count queue and ignores LatencyMode (ADR-0019; audit B2).
+		if (original)
+		{
 			budgetMs = 0;
+			modeActive = false;
+		}
+		else if (modeActive)
+		{
+			if (mode == VpSkeleton::Admission::LatencyMode::Competitive)
+			{
+				HoldPlan next;
+				next.active = false;
+				next.queueFrames = static_cast<int>(LowLatency::kCompetitiveQueueDepth);
+				next.targetFrames = LowLatency::kCompetitiveQueueDepth;
+				next.note = "low latency (competitive): 0-frame queue, delay hold off";
+				return next;
+			}
+			if (mode == VpSkeleton::Admission::LatencyMode::Games)
+			{
+				HoldPlan next;
+				next.active = false;
+				next.queueFrames = static_cast<int>(LowLatency::kGamesQueueDepth);
+				next.targetFrames = LowLatency::kGamesQueueDepth;
+				next.note = "low latency (games): 1-frame queue, delay hold off";
+				return next;
+			}
+			budgetMs = EffectiveBudgetMsForMode(mode, c.budgetMs, false);
+		}
 		DelayBudget::Plan plan;
 		double transferMs = 0.0;   // the plan's capture transfer (timestamps mark a frame's start)
 		std::string budgetNote;
-		if (budgetMs > 0 && c.sourceRateHz > 0.0 && !c.lowLatency)
+		if (budgetMs > 0 && c.sourceRateHz > 0.0 && !lowLatency)
 		{
 			DelayBudget::Model model;
 			// The MEASURED display refresh (or the monitor's), never an assumed one (audit B2).
@@ -42,7 +82,9 @@ namespace VpQueueTiming
 					model.renderAheadMs = (std::max)(0.0, lead - static_cast<double>(credit) * ps) * 1000.0;
 					budgetNote = "render-ahead on: the total across frame rates is not verified yet (PENDING-RA)";
 				}
-				model.cadenceLeadMs = m_cadenceLeadMs.load(std::memory_order_relaxed);
+				model.cadenceLeadMs = m_cadenceLeadMs.load(std::memory_order_acquire);
+				if (c.maxQueueDepth > 0)
+					model.maxDepth = c.maxQueueDepth;
 				const DelayBudget::Inputs budgetInputs = DelayBudget::InputsFor(budgetMs, c.sourceRateHz, model, c.signalRateHz);
 				transferMs = budgetInputs.captureTransferMs;
 				plan = DelayBudget::Compute(budgetInputs);
@@ -85,13 +127,37 @@ namespace VpQueueTiming
 	// PrefillTargetLocked, d0212534 32535-32551.
 	size_t VpFixedBudgetPolicy::QueueTarget(const TargetContext& c) const
 	{
+		bool modeActive = false;
+		const VpSkeleton::Admission::LatencyMode mode = UnpackLatencyMode(
+			m_latencyModePacked.load(std::memory_order_acquire), modeActive);
+		return QueueTargetImpl(c, modeActive, mode);
+	}
+
+	size_t VpFixedBudgetPolicy::QueueTargetForMode(const TargetContext& c, VpSkeleton::Admission::LatencyMode mode) const
+	{
+		return QueueTargetImpl(c, true, mode);
+	}
+
+	size_t VpFixedBudgetPolicy::QueueTargetImpl(const TargetContext& c, bool modeActive, VpSkeleton::Admission::LatencyMode mode) const
+	{
+		if (!m_originalPathway.load(std::memory_order_acquire) && modeActive && IsLowLatencyMode(mode))
+		{
+			// Doc 91 C / OD:344 / CR:MO-13: pre-dequeue PrefillTargetLocked is ahead + 1 (1 for Competitive
+			// 0-ahead, 2 for Games 1-ahead, capped to capacity) so LvrHostAccess computes
+			// queueAheadCapacity = target > 1 ? target - 1 : 0 (0 Competitive, 1 Games ForwardShallow).
+			// Low latency means latency first: no look-ahead floor or RaiseQueueForAnalysis raises it.
+			if (!c.useFrameQueue)
+				return 1;
+			const size_t prefill = LowLatencyPrefillTargetFrames(mode);
+			return c.capacity > 0 ? (std::min)(prefill, c.capacity) : prefill;
+		}
 		if (!c.useFrameQueue)
 			return 1;
 		const size_t desired = c.hold.active ?
 			AlphaQueuePolicy::ClampDesiredDepthToCapacity(c.hold.targetFrames, c.capacity) :
 			c.cadenceScaledDepth;
 		return VpQueueRules::CombineQueueTarget(desired, c.renderAheadCreditFrames, c.lookaheadFloor,
-			m_queueTimingFixes.load(std::memory_order_relaxed), m_raiseQueueForAnalysis.load(std::memory_order_relaxed),
+			m_queueTimingFixes.load(std::memory_order_acquire), m_raiseQueueForAnalysis.load(std::memory_order_acquire),
 			c.capacity);
 	}
 
@@ -116,10 +182,30 @@ namespace VpQueueTiming
 	BacklogDecision VpFixedBudgetPolicy::EvaluateBacklog(const BacklogContext& c, BacklogRunState& run) const
 	{
 		BacklogDecision d;
-		const bool queueFixes = m_queueTimingFixes.load(std::memory_order_relaxed);
+		const bool original = m_originalPathway.load(std::memory_order_acquire);
+		const bool queueFixes = m_queueTimingFixes.load(std::memory_order_acquire);
 		const double queueRateHz = queueFixes ? VpQueueRules::QueueFrameRateHz(c.frontFilmHz, c.measuredSignalRateHz) :
 			c.captureRateHz;
 		d.queueRateHz = queueRateHz;
+		bool packedActive = false;
+		const VpSkeleton::Admission::LatencyMode mode = UnpackLatencyMode(
+			m_latencyModePacked.load(std::memory_order_acquire), packedActive);
+		const bool modeActive = !original && packedActive;
+		// Blueprint 1 (115:INPUT 19, CR:IN-L11): explicit Games (1) / Competitive (0) shed any excess depth
+		// immediately without sustained deferral or timing restart.
+		if (modeActive && IsLowLatencyMode(mode))
+		{
+			run.heldExcessRun = 0;
+			const size_t targetDepth = LowLatencyQueueFrames(mode);
+			if (!c.fileSource && c.queueBefore > targetDepth)
+			{
+				d.recover = true;
+				d.trigger = Trigger::HeldBacklog;
+				d.maxDrop = c.queueBefore - targetDepth;
+				d.restartsTiming = false;
+			}
+			return d;
+		}
 		bool recovered = !c.fileSource &&
 			VpQueueRules::ShouldRecoverBacklog(c.queueBefore, c.target, c.oldestQueuedAgeMs, c.renderCycleMs,
 				queueRateHz, queueFixes);
@@ -127,8 +213,8 @@ namespace VpQueueTiming
 		size_t heldDrop = 0;
 		const bool heldEvaluated = !recovered && c.hold.active && c.qpcAvailable && !c.fileSource && c.queueBefore > 0;
 		const bool lowLatencyEvaluated = !recovered && !c.hold.active
-			&& m_lowLatency.load(std::memory_order_relaxed)
-			&& !m_originalPathway.load(std::memory_order_relaxed)
+			&& m_lowLatency.load(std::memory_order_acquire)
+			&& !original
 			&& queueFixes && !c.fileSource && c.queueBefore > 0;
 		if (!heldEvaluated && !lowLatencyEvaluated)
 			run.heldExcessRun = 0;   // a skipped evaluation breaks the run

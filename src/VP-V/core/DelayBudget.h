@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "AheadCeiling.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -56,7 +58,9 @@ namespace DelayBudget
 		// case is one refresh above the hold at every rate).
 		int displayPhaseRefreshes = 1;
 		// The deepest queue the plan may choose (a MAX-depth input, lead10/design-queue-keyed-products.md s2.7 S-C): the
-		// design depth unless the scheduler asked for a lower ladder step (NextLowerQueueFrames). Never above kDesignDepth.
+		// design depth unless the scheduler asked for a lower ladder step (NextLowerQueueFrames) or an active look-ahead
+		// consumer (e.g. TD 6-ahead option, OD:1125) explicitly requests up to VpSkeleton::kAheadCeiling.
+		// Default stays kDesignDepth so every existing caller is unchanged.
 		int maxDepth = kDesignDepth;
 	};
 
@@ -126,7 +130,11 @@ namespace DelayBudget
 		const double available = in.budgetMs - plan.fixedMs;
 		// A tiny tolerance so an exact fit (e.g. 4 x 41.6667 ms) is not lost to rounding.
 		const int fit = available > 0.0 ? static_cast<int>(std::floor(available / period + kExactFitTolerance)) : 0;
-		plan.queueFrames = (std::min)(fit, (std::min)(kDesignDepth, (std::max)(0, in.maxDepth)));
+		constexpr int kMaxAllowedDepth = static_cast<int>(VpSkeleton::kAheadCeiling);
+		static_assert(kMaxAllowedDepth >= kDesignDepth, "ahead ceiling must be at least design depth");
+		// VPV-FALLBACK delay budget: ahead-ceiling clamp is visibly surfaced by QueueWindowBoard and TdV2 status
+		const int capDepth = (std::min)(kMaxAllowedDepth, (std::max)(0, in.maxDepth));
+		plan.queueFrames = (std::min)(fit, capDepth);
 		plan.feasible = plan.queueFrames >= kMinimumDepth;
 		if (!plan.feasible)
 		{

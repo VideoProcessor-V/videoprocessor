@@ -115,7 +115,7 @@ has no number yet.
 
 - Keys: none yet.
 - Tiers: not tiered: a library unit, no user setting.
-- VP-V page, Scaling tab: tiers Classic / Low / Mid; tier keys `adaptive_downscale`, `adaptive_w_base`, `source_resolution`.
+- VP-V page, Scaling tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#5-scaling](../../../../../docs/settings/VP-settings-reference.md#5-scaling).
 - Fallback entry ("Fallbacks engaged"): `Scaler pass: caller's own path (<reason>)`.
 

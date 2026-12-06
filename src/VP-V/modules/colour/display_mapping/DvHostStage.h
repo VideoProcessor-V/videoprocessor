@@ -22,11 +22,14 @@
 #include <microsoft_directshow/MadVRShaderLoader.h>
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
+#include <VP-V/core/lib/SceneDescriptor.h>
 #include <VP-V/modules/colour/display_mapping/DolbyVisionTrims.h>
 #include <VP-V/modules/colour/display_mapping/DvDolbyStyle.h>
 #include <VP-V/modules/colour/display_mapping/DmCurve.h>
 #include <VP-V/modules/colour/display_mapping/DmContainer.h>
 #include <VP-V/modules/colour/display_mapping/DmPreDeband.h>
+#include <VP-V/modules/colour/display_mapping/Hdr10PlusCurve.h>
+#include <VP-V/modules/colour/display_mapping/Hdr10PlusDtmFallback.h>
 #include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
@@ -68,6 +71,9 @@ public:
 		bool trimsStageRuns = true;           // the colour.dm_trims slot runs this frame (CF-1 P3; trailing so older initialisers compile)
 		const SourceIdentity::QualityView* quality = nullptr;   // CF-1 P4: the P14 view for the contrast-recovery need (null = leave libplacebo's value)
 		const DvFidelity::FrameExtension* dvFidelity = nullptr; // Tier 1 DV fidelity sidecar (scene_refresh_flag, L9 custom primaries, separate L8 trims, L3 offsets)
+		const SceneDescriptor* scene = nullptr;                 // optional per-frame SceneDescriptor (HDR10+ ST 2094-40 when hdr10PlusEnabled; null = DV path unchanged)
+		bool hdr10PlusEnabled = false;                          // HDR10+ dynamic display mapping enabled (default off until Wave B hdr10_plus wires it)
+		bool peakDetectionEnabled = true;                       // CR:CO-C17: peak_detection == off keeps measured-peak DTM fallback inactive
 	};
 
 	DvHostStage(CustomHookChain::Loader loader, Engage engage, Release release);
@@ -120,6 +126,19 @@ public:
 	const DvDolbyStyle::ReferenceConditions& ReferenceConditions() const { return m_referenceConditions; }
 	const std::string& TrimsStatus() const { return m_trimsStatus; }
 	const std::string& ToneStatus() const { return m_toneStatus; }
+
+	// HDR10+ (SMPTE ST 2094-40) display mapping state & fast-attack/slow-release DTM fallback.
+	const std::string& Hdr10PlusStatus() const { return m_hdr10PlusStatus; }
+	std::string Hdr10PlusStatusShown() const;
+	const std::string& Hdr10PlusToneLutStatus() const { return m_hdr10PlusLutStatus; }
+	const Hdr10PlusCurve::Curve& LastHdr10PlusCurve() const { return m_lastHdr10PlusCurve; }
+	const Hdr10PlusDtmFallback::State& Hdr10PlusFallbackState() const { return m_hdr10PlusDtmFallback.Current(); }
+	SceneDescriptor ActiveHdr10PlusFallbackScene(const SceneDescriptor& staticBase) const;
+	bool Hdr10PlusToneRunning() const { return m_hdr10PlusToneRunning; }
+	void PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDynamicMetadata,
+		double measuredPeakNits, double measuredAvgNits, double sourceRateHz, bool confirmedCut,
+		bool peakDetectionEnabled = true);
+	void ResetHdr10PlusState();
 
 	CustomHookChain::Chain& TrimsHook() { return m_trimsHook; }
 
@@ -219,6 +238,38 @@ private:
 	bool m_debandSkipLogged = false;
 	int m_toneL1Logged = -1;            // audit 7: L1 reaching libplacebo, logged on change
 	uint64_t m_lastProjectionEpoch = 0; // W23-DV-H1: reset tone/map switches when projection epoch advances
+	// HDR10+ (SMPTE ST 2094-40) display mapping curve, LUT cache, DTM fallback tracker, and visible fallback latches.
+	struct Hdr10PlusLutKey
+	{
+		bool valid = false;
+		bool sceneValid = false;
+		bool sceneMaxPresent = false;
+		double sceneMinNits = 0.0;
+		double sceneMaxNits = 0.0;
+		double displayMinNits = 0.0;
+		double displayPeakNits = 0.0;
+		bool ootfPresent = false;
+		bool ootfMonotonic = true;
+		float ootfTargetLuma = 0.0f;
+		float ootfKneeX = 0.0f;
+		float ootfKneeY = 0.0f;
+		uint8_t ootfNumAnchors = 0;
+		float ootfAnchors[SceneHdr10PlusOotf::kMaxAnchors] = {};
+		bool Matches(const Hdr10PlusLutKey& o) const;
+	};
+	Hdr10PlusLutKey m_hdr10PlusLutKey;
+	DmCurve::LutChoice m_hdr10PlusLutChoice;
+	Hdr10PlusCurve::Curve m_lastHdr10PlusCurve;
+	Hdr10PlusDtmFallback::Tracker m_hdr10PlusDtmFallback;
+	bool m_hdr10PlusToneRunning = false;
+	bool m_hdr10PlusMetadataEngaged = false;
+	bool m_hdr10PlusFallbackEngaged = false;
+	bool m_hdr10PlusLutEngaged = false;
+	std::string m_hdr10PlusStatus = "HDR10+: off";
+	mutable std::mutex m_hdr10PlusShownMutex;
+	std::string m_hdr10PlusShown;
+	std::string m_hdr10PlusLutStatus;
+	void PublishHdr10PlusStatus(const std::string& status, bool showInCtrlI);
 };
 
 template<class DolbyMetaT>

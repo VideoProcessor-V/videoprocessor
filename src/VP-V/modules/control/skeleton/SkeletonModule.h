@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,7 +43,7 @@
 namespace VpMotion { class IVectorEngine; }   // modules/motion/estimation/VectorEngineInterface.h (the P5a engine)
 namespace VpSkeleton { class SpareHost; }   // core/PostPresentSpare.h (B3-Z Z2: the post-present spare slot)
 namespace VpSkeleton { class SkeletonMemo; }   // core/SkeletonAcquire.h (B1: GET-OR-COMPUTE-AND-PUBLISH)
-namespace VpSkeleton { class QueueWindowBoard; }   // core/QueueWindow.h (QKP B: the per-host window snapshot)
+namespace VpSkeleton { class QueueWindowBoard; struct AheadDemand; }   // core/QueueWindow.h (QKP B: the per-host window snapshot & ahead demand)
 
 namespace Vpv
 {
@@ -166,6 +167,9 @@ namespace Vpv
 			// Applied on the render thread at the host's next Begin (Reconcile), never across threads; withdrawn the same way.
 			void SetRaisingExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
 				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason) override;
+			void SetRaisingExternalDemandWithAhead(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
+				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason,
+				uint16_t aheadNeed, const char* aheadConsumer = nullptr) override;
 			// The names of the raising consumers of `host` ("LED drive"; several joined by ", "), empty when none (tests / status).
 			std::string RaiseReasonOf(const void* host) const;
 			// FP3: the visible status of the host lane's frame-role producers (P15 / P15c), "" when nothing is degraded or no lane / producer exists:
@@ -356,6 +360,8 @@ namespace Vpv
 			bool PublishEngineSlots(HostState& st, Bundle& b, EngineFieldFacts& facts, unsigned& doneMask);
 			bool CollectExternal(const void* host, std::vector<VpSkeleton::ConsumerDecl>& consumers, std::vector<VpSkeleton::ProductId>& products,
 				bool& wantsCameraFit, size_t& duplicates) const;
+			const char* InternAheadConsumerLocked(const char* explicitName, const std::string& fallbackReason) const;
+			void CollectExternalAheadDemands(const void* host, std::vector<VpSkeleton::AheadDemand>& out) const;
 			static void MergeAtomicBits(std::atomic<uint64_t>& bits, const std::function<void(QueueShape&)>& set);
 			uint64_t QueueBitsOf(const void* host) const;
 			void MergeHostQueue(const void* host, const std::function<void(QueueShape&)>& set);
@@ -384,7 +390,7 @@ namespace Vpv
 			// QKP B: the queue window of this Begin (derived before the memo seal, published to the board); the board is read by any thread.
 			void DeriveMemoWindow(const void* host, const std::shared_ptr<MemoHost>& mh, uint64_t seq, const std::shared_ptr<HostState>& st, bool sampleTiming = true);
 		public:
-			const VpSkeleton::QueueWindowBoard* WindowBoardOf(const void* host) const;
+			const VpSkeleton::QueueWindowBoard* WindowBoardOf(const void* host) const override;
 		private:
 			bool cardOverride_ = false;
 			bool startWorkers_ = true;
@@ -395,9 +401,13 @@ namespace Vpv
 				std::vector<VpSkeleton::ConsumerDecl> consumers;
 				std::vector<VpSkeleton::ProductId> products;
 				std::string raise;   // 15c-c8: non-empty = a raising declaration (the consumer's name for Ctrl+I)
+				uint16_t aheadNeed = 0;       // optional external ahead-compute need (0 = none; e.g. TD 4 or 6 ahead)
+				const char* aheadBy = "";     // stable interned consumer label for QueueWindow::aheadBy
 			};
 			mutable std::mutex externalMutex_;
 			std::vector<ExternalEntry> external_;
+			mutable std::set<std::string> internedAheadNames_;  // pointer-stable consumer names for QueueWindow::aheadBy (under externalMutex_)
+			std::atomic<uint32_t> externalAheadCount_{ 0 };     // K#10: lock-free zero-alloc fast-path check in DeriveMemoWindow
 			std::atomic<uint64_t> externalVersion_{ 0 };
 			std::atomic<uint64_t> noLanePlanRecomputes_{ 0 };   // CB-C-5
 			std::vector<std::pair<const void*, uint64_t>> externalErasures_;   // GF-P2b S3 / P-04: per host address, bounded 64-entry LRU under externalMutex_ (never erased on GpuReleased)

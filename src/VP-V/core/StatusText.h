@@ -35,6 +35,11 @@ namespace VpStatusText
 	constexpr const char* kSceneCuts = "scene_cuts";     // P6-CUTLAW: scene cuts follow U7 (cuts, frames unanswered), Ctrl+I
 	constexpr const char* kBtbWtw = "btb_wtw";           // A2 (OD 11-11 15:09): colour.extended_range kept/clipped + its cost, Ctrl+I
 	constexpr const char* kTemporalDetail = "temporal_detail";   // FP4: the temporal-detail read path (shadow / on only), Ctrl+I
+	constexpr const char* kFastObjects = "fast_objects";         // Wave B: live fast-objects / sports-ball tracker (on only), Ctrl+I
+	constexpr const char* kLowLatency = "low_latency";           // Wave B (T-A3): low-latency mode & slip status (Games/Competitive only), Ctrl+I
+	constexpr const char* kGrainSeparation = "grain_separation"; // Wave B (T-A4): temporal grain separation status (on only), Ctrl+I
+	constexpr const char* kOutputDepth = "output_depth";         // Wave B (T-A5): output-depth auto-match status (VP-V only), Ctrl+I
+	constexpr const char* kHdr10Plus = "hdr10_plus";             // Wave B (T-A6): HDR10+ dynamic mapping & DTM fallback status (auto only), Ctrl+I
 
 	inline bool IsRendererModule(const char* module)
 	{
@@ -70,6 +75,11 @@ namespace VpStatusText
 		Line<Char> btbWtw;         // A2: BTB/WTW kept / not needed / clipped, with its measured cost; empty on the Original pathway
 		Line<Char> sceneCuts;      // P6-CUTLAW: "scene cuts: U7 (N cuts, M frames unanswered)"; absent on the Original pathway
 		Line<Char> temporalDetail; // FP4: "Temporal detail: shadow, ... picture pass not connected ..."; unknown (absent) while off / Original
+		Line<Char> fastObjects;    // Wave B: "fast_objects: ..."; unknown (absent) while off / Original
+		Line<Char> lowLatency;     // Wave B (T-A3): low-latency scheduler / slip line; unknown while Standard / AvrSafe / Original
+		Line<Char> grainSeparation;// Wave B (T-A4): temporal grain separation line; unknown while off / Original
+		Line<Char> outputDepth;    // Wave B (T-A5): output-depth auto-match line; unknown on Original
+		Line<Char> hdr10Plus;      // Wave B (T-A6): HDR10+ dynamic mapping / DTM fallback line; unknown while off / Original
 	};
 
 	// Renderer side: only the known lines, in a fixed order. A known but empty line is kept
@@ -82,7 +92,10 @@ namespace VpStatusText
 			{ kDejudder, &lines.dejudder }, { kFallbacks, &lines.fallbacks },
 			{ kLedDrive, &lines.ledDrive }, { kSourceResolution, &lines.sourceResolution },
 			{ kResync, &lines.resync }, { kResyncEvents, &lines.resyncEvents }, { kAppearance, &lines.appearance },
-			{ kBtbWtw, &lines.btbWtw }, { kSceneCuts, &lines.sceneCuts }, { kTemporalDetail, &lines.temporalDetail } };
+			{ kBtbWtw, &lines.btbWtw }, { kSceneCuts, &lines.sceneCuts }, { kTemporalDetail, &lines.temporalDetail },
+			{ kFastObjects, &lines.fastObjects }, { kLowLatency, &lines.lowLatency },
+			{ kGrainSeparation, &lines.grainSeparation }, { kOutputDepth, &lines.outputDepth },
+			{ kHdr10Plus, &lines.hdr10Plus } };
 		for (const auto& item : order)
 			if (item.second->known)
 				ModuleStatusText::Append(text, item.first, item.second->text);
@@ -136,6 +149,16 @@ namespace VpStatusText
 				line = &lines.sceneCuts;
 			else if (ModuleStatusText::KeyEquals(entry.key, kTemporalDetail))
 				line = &lines.temporalDetail;
+			else if (ModuleStatusText::KeyEquals(entry.key, kFastObjects))
+				line = &lines.fastObjects;
+			else if (ModuleStatusText::KeyEquals(entry.key, kLowLatency))
+				line = &lines.lowLatency;
+			else if (ModuleStatusText::KeyEquals(entry.key, kGrainSeparation))
+				line = &lines.grainSeparation;
+			else if (ModuleStatusText::KeyEquals(entry.key, kOutputDepth))
+				line = &lines.outputDepth;
+			else if (ModuleStatusText::KeyEquals(entry.key, kHdr10Plus))
+				line = &lines.hdr10Plus;
 			if (line && !line->known)
 				line->Set(true, entry.value);
 		}
@@ -214,6 +237,11 @@ namespace VpStatusText
 		std::basic_string<Char> btbWtw;         // A2: BTB/WTW with its measured cost (VP-V pathway only)
 		std::basic_string<Char> sceneCuts;      // P6-CUTLAW: scene cuts follow U7 (VP-V pathway only)
 		std::basic_string<Char> temporalDetail; // FP4: temporal detail read path (shadow / on only; the line carries its own label)
+		std::basic_string<Char> fastObjects;    // Wave B: fast objects tracker (on only; the line carries its own label)
+		std::basic_string<Char> lowLatency;     // Wave B (T-A3): low-latency scheduler / slip status (Games/Competitive only)
+		std::basic_string<Char> grainSeparation;// Wave B (T-A4): temporal grain separation status (on only)
+		std::basic_string<Char> outputDepth;    // Wave B (T-A5): output-depth auto-match status (VP-V only)
+		std::basic_string<Char> hdr10Plus;      // Wave B (T-A6): HDR10+ dynamic mapping & DTM fallback status (auto only)
 		std::basic_string<Char> fallbacks;      // "Fallbacks engaged: ..." heading
 	};
 
@@ -245,6 +273,11 @@ namespace VpStatusText
 		add(rows.afterShaders, "BTB/WTW:", lines.btbWtw);
 		add(rows.afterShaders, "", lines.sceneCuts);   // the line carries its own label
 		add(rows.afterShaders, "", lines.temporalDetail);   // the line carries its own label ("Temporal detail: ...")
+		add(rows.afterShaders, "", lines.fastObjects);      // the line carries its own label ("fast_objects: ...")
+		add(rows.afterShaders, "", lines.lowLatency);       // the line carries its own label ("Low latency (...)")
+		add(rows.afterShaders, "Grain split:", lines.grainSeparation);
+		add(rows.afterShaders, "Output depth:", lines.outputDepth);
+		add(rows.afterShaders, "", lines.hdr10Plus);        // the line carries its own label ("HDR10+...")
 		add(rows.afterShaders, "", lines.fallbacks);   // the heading carries its own label
 		return rows;
 	}

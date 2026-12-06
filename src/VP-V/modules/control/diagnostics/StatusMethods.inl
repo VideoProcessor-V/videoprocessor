@@ -54,9 +54,14 @@ bool VpvHostAccess::RendererState::GetCalibrationOutput(
 				hz = MonitorRefreshHz(m_videoHwnd);
 			const bool limitedLevels =
 				impl->bill.EncodingLevels(impl->actualOutput.encoding) == PL_COLOR_LEVELS_LIMITED;
+			const int resolvedBits = impl->resolvedOutputBitDepth.load(std::memory_order_acquire);
+			const std::string effectiveBitDepth =
+				(!impl->pipelineSlots.OriginalPathway() && resolvedBits > 0)
+					? std::to_string(resolvedBits)
+					: impl->activeSettings.displayBitDepth;
 			return {
 				impl->negotiatedSwapchainFormat,
-				impl->activeSettings.displayBitDepth,
+				effectiveBitDepth,
 				limitedLevels,
 				impl->bill.TargetIsBt2020(),
 				hz,
@@ -183,7 +188,8 @@ bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 		{
 			entry.id = l;
 		}
-		line = FallbackStatus::AppendEntry(line, entry);
+		if (!impl->fallbacks.Engaged(entry.id))
+			line = FallbackStatus::AppendEntry(line, entry);
 	}
 	status = CString(line.c_str());
 	return true;
@@ -222,6 +228,41 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 				{
 					const CString td(tdLine.c_str());
 					lines.temporalDetail.Set(true, td.GetString());
+				}
+				// Wave B: fast objects tracker, shown only while fast_objects is on (known = false otherwise: unchanged when off)
+				const std::string foLine = impl->fastObjectsHost.StatusShown();
+				if (!foLine.empty())
+				{
+					const CString fo(foLine.c_str());
+					lines.fastObjects.Set(true, fo.GetString());
+				}
+				// Wave B (T-A3): low-latency mode & slip status (Games / Competitive only)
+				const std::string llLine = impl->LowLatencyStatusShown();
+				if (!llLine.empty())
+				{
+					const CString ll(llLine.c_str());
+					lines.lowLatency.Set(true, ll.GetString());
+				}
+				// Wave B (T-A4): temporal grain separation status (on only)
+				const std::string gsLine = impl->GrainSeparationStatusShown();
+				if (!gsLine.empty())
+				{
+					const CString gs(gsLine.c_str());
+					lines.grainSeparation.Set(true, gs.GetString());
+				}
+				// Wave B (T-A5): output-depth auto-match status (VP-V only)
+				const std::string odLine = impl->OutputDepthStatusShown();
+				if (!odLine.empty())
+				{
+					const CString od(odLine.c_str());
+					lines.outputDepth.Set(true, od.GetString());
+				}
+				// Wave B (T-A6): HDR10+ dynamic display mapping & DTM fallback status (auto only)
+				const std::string hdr10pLine = impl->dvStage.Hdr10PlusStatusShown();
+				if (!hdr10pLine.empty())
+				{
+					const CString hdr10p(hdr10pLine.c_str());
+					lines.hdr10Plus.Set(true, hdr10p.GetString());
 				}
 				// CF-1 FIX1 SHOULD 5: colour.appearance in Ctrl+I, OFF included (silent on Original)
 				const CString appearance(impl->dvStage.AppearanceStatusShown().c_str());
@@ -572,4 +613,80 @@ bool VpvHostAccess::ToggleDvCompareCapture(
 	LibplaceboVideoRenderer& r, CString& status)
 {
 	return VpvHostStore::RendererOf(r).ToggleDvCompareCapture(status);
+}
+
+void VpvHostAccess::RendererState::NoteNextFrameHdr10Plus(const Hdr10PlusMetadata& meta)
+{
+	const std::shared_ptr<ImplState> impl = FindImplShared();
+	if (impl && impl->pipelineSlots.OriginalPathway())
+		return;
+	std::lock_guard<std::mutex> guard(m_pendingHdr10PlusMutex);
+	if (meta.valid)
+	{
+		m_pendingHdr10Plus = meta;
+		m_hasPendingHdr10Plus = true;
+	}
+	else
+	{
+		m_pendingHdr10Plus = Hdr10PlusMetadata{};
+		m_hasPendingHdr10Plus = false;
+	}
+}
+
+bool VpvHostAccess::RendererState::NoteNextFrameHdr10PlusT35(const uint8_t* data, size_t size)
+{
+	const std::shared_ptr<ImplState> impl = FindImplShared();
+	if (impl && impl->pipelineSlots.OriginalPathway())
+		return false;
+	Hdr10PlusMetadata parsed;
+	if (!data || size == 0 || !Hdr10PlusParser::ParseT35(data, size, parsed) || !parsed.valid)
+	{
+		ClearPendingHdr10Plus();
+		return false;
+	}
+	NoteNextFrameHdr10Plus(parsed);
+	return true;
+}
+
+void VpvHostAccess::RendererState::ClearPendingHdr10Plus()
+{
+	std::lock_guard<std::mutex> guard(m_pendingHdr10PlusMutex);
+	m_pendingHdr10Plus = Hdr10PlusMetadata{};
+	m_hasPendingHdr10Plus = false;
+}
+
+bool VpvHostAccess::RendererState::ConsumePendingHdr10Plus(Hdr10PlusMetadata& out)
+{
+	std::lock_guard<std::mutex> guard(m_pendingHdr10PlusMutex);
+	if (!m_hasPendingHdr10Plus)
+	{
+		out = Hdr10PlusMetadata{};
+		return false;
+	}
+	out = m_pendingHdr10Plus;
+	m_pendingHdr10Plus = Hdr10PlusMetadata{};
+	m_hasPendingHdr10Plus = false;
+	return out.valid;
+}
+
+void VpvHostAccess::NoteNextFrameHdr10Plus(
+	LibplaceboVideoRenderer& r, const Hdr10PlusMetadata& meta)
+{
+	if (OriginalPathwayOf(r))
+		return;
+	VpvHostStore::RendererOf(r).NoteNextFrameHdr10Plus(meta);
+}
+
+bool VpvHostAccess::NoteNextFrameHdr10PlusT35(
+	LibplaceboVideoRenderer& r, const uint8_t* data, size_t size)
+{
+	if (OriginalPathwayOf(r))
+		return false;
+	return VpvHostStore::RendererOf(r).NoteNextFrameHdr10PlusT35(data, size);
+}
+
+void VpvHostAccess::ClearPendingHdr10Plus(LibplaceboVideoRenderer& r)
+{
+	if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		rs->ClearPendingHdr10Plus();
 }

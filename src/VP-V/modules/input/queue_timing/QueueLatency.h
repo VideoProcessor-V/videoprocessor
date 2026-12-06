@@ -4,7 +4,9 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/lib/GeneralRate.h>
 
 // Stage 5: a queue target expressed as time. target_latency_ms is turned into
@@ -17,6 +19,17 @@ namespace QueueLatency
 	constexpr size_t MaxTargetFrames = 16;
 	constexpr int MaxTargetLatencyMs = 1000;
 
+	// CR:IN-L2 (115 INPUT 3, 5; ADR-0020): rounding policy when turning a latency
+	// target (ms) into whole source frames:
+	//  - Ceil  : legacy non-budget conversion (preserved for existing non-budget contracts).
+	//  - Floor : budget/ceiling conversion (rounds DOWN so EffectiveLatencyMs(frames, rateHz)
+	//            never exceeds latencyMs, matching DelayBudget::Compute).
+	enum class Rounding : uint8_t
+	{
+		Ceil = 0,
+		Floor = 1,
+	};
+
 	// Fixed-constant batch B3 (2026-10-18, sweep #6, general_rate_fixes): the ceiling of a time
 	// target. MaxTargetFrames at and below 60 Hz (unchanged); above it the same time (16 frames at
 	// 60 Hz = 267 ms: 32 at 120 Hz, 64 at 240 Hz), so a 120p time target is not silently cut to a
@@ -26,12 +39,26 @@ namespace QueueLatency
 		return GeneralRate::FramesWithFloor(MaxTargetFrames, rateHz, general);
 	}
 
-	// ceil(ms x rate), at least one frame and at most MaxFramesForLatency. A rate
-	// that lands a hair above a whole frame (23.976 x 125.1 ms) is not pushed
-	// up a frame by floating-point noise.
-	inline size_t FramesForLatency(int latencyMs, double rateHz, bool general = true)
+	// Converts latencyMs at rateHz into whole source frames, bounded by MaxFramesForLatency.
+	// - Rounding::Ceil (legacy non-budget path): ceil(ms x rate / 1000 - 1e-6), at least 1 frame.
+	// - Rounding::Floor (CR:IN-L2 budget/ceiling path): floor(ms x rate / 1000 + kExactFitTolerance),
+	//   returning 0 when budget < 1 frame so EffectiveLatencyMs(frames, rateHz) <= latencyMs strictly.
+	inline size_t FramesForLatency(int latencyMs, double rateHz, bool general = true, Rounding rounding = Rounding::Ceil)
 	{
-		if (latencyMs <= 0 || !(rateHz > 0.0))
+		if (rounding == Rounding::Floor)
+		{
+			if (latencyMs <= 0 || !(rateHz > 0.0) || !std::isfinite(rateHz))
+				return 0;
+			const double exact = static_cast<double>(latencyMs) * rateHz / 1000.0;
+			double frames = std::floor(exact + DelayBudget::kExactFitTolerance);
+			if (frames < 0.0)
+				frames = 0.0;
+			const double ceiling = static_cast<double>(MaxFramesForLatency(rateHz, general));
+			if (frames > ceiling)
+				frames = ceiling;
+			return static_cast<size_t>(frames);
+		}
+		if (latencyMs <= 0 || !(rateHz > 0.0) || !std::isfinite(rateHz))
 			return 1;
 		const double exact = static_cast<double>(latencyMs) * rateHz / 1000.0;
 		double frames = std::ceil(exact - 1e-6);
@@ -40,6 +67,12 @@ namespace QueueLatency
 		if (frames > ceiling)
 			frames = ceiling;
 		return static_cast<size_t>(frames);
+	}
+
+	// CR:IN-L2 explicit floor-rounding budget helper (guarantees EffectiveLatencyMs <= budgetMs).
+	inline size_t FramesForBudget(int budgetMs, double rateHz, bool general = true)
+	{
+		return FramesForLatency(budgetMs, rateHz, general, Rounding::Floor);
 	}
 
 	// The delay that frame count really gives (whole source frames).
@@ -55,6 +88,7 @@ namespace QueueLatency
 		int latencyMs = 0;          // the configured time target when derived
 		double rateHz = 0.0;        // the source rate it was derived for
 		double effectiveMs = 0.0;   // frames as time (0 when the rate is unknown)
+		Rounding rounding = Rounding::Ceil;   // rounding policy applied when fromLatency == true
 	};
 
 	// Precedence, most specific first:
@@ -72,10 +106,12 @@ namespace QueueLatency
 	inline TargetDecision ResolveTargetFrames(
 		bool ownHasLatency, int ownLatencyMs,
 		bool ownHasFrames, size_t ownFrames,
-		int baseLatencyMs, size_t baseFrames, double rateHz, bool general = true)
+		int baseLatencyMs, size_t baseFrames, double rateHz, bool general = true,
+		Rounding rounding = Rounding::Ceil)
 	{
 		TargetDecision decision;
 		decision.rateHz = rateHz;
+		decision.rounding = rounding;
 		int latency = 0;
 		size_t frames = baseFrames;
 		if (ownHasLatency && ownLatencyMs > 0)
@@ -86,7 +122,7 @@ namespace QueueLatency
 			latency = baseLatencyMs;
 		if (latency > 0 && rateHz > 0.0)
 		{
-			decision.frames = FramesForLatency(latency, rateHz, general);
+			decision.frames = FramesForLatency(latency, rateHz, general, rounding);
 			decision.fromLatency = true;
 			decision.latencyMs = latency;
 		}

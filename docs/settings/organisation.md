@@ -1,12 +1,11 @@
-# Settings organisation (pseudo-final, 2026-10-24)
+# Settings organisation (updated 2026-12-06: Blueprint 5 Tier-Slider Removal)
 
-A one-page map of where every setting lives and **which control sets which**, to read alongside the
-settings preview (`D:\codex\vp-settings-preview\Open settings preview.bat`). Nothing was removed:
-every control still exists exactly once.
+A one-page map of where every setting lives and **which control sets which**. Nothing was removed:
+every control still exists exactly once, and all saved `vpv.cfg` values load unchanged.
 
 ## The idea in four rules
 
-1. **One master per group.** Where several settings move together (a tier, a slider, a feature's
+1. **One master per group.** Where several settings move together (a slider, a feature's
    on/off, a set of fixes), the master is on the unit's **Main** page and the settings it sets are on
    **Advanced**, greyed with "Set by <master>". Tick **Custom** on that card to change them by hand;
    untick it and the master's values come back. A feature's tuning is greyed "Used only when
@@ -15,35 +14,35 @@ every control still exists exactly once.
    hidden in both pathways. In the **Original pathway** every VP addition is off, so the whole VP-V
    page is disabled (with a note saying so); Bill's own settings stay live on his pages. None of
    Bill's keys is on the VP-V page (checked against billslack2 v1.4.02-beta).
-3. **One slider per unit, and no fights.** The tier is the unit's control; the shipped values are a
-   tier of every unit (Motion Mid, Repair Low, Scaling Low, Output Low), so a fresh configuration
-   never reads Custom. When the values match no tier the unit shows Custom and **no tier is ever
-   written that you did not choose**: Reset goes back only to a tier chosen on the page, Default to
-   the shipped values. The Motion tier chooses how motion is measured and **never touches your
-   de-judder amount**. The picture slider is greyed while the Scaling tier has re-base off (Classic)
-   and never offers its own "Off". "Reset" is the one word for every slider's reset; Custom is
-   always a check box.
-4. **Same order everywhere.** Main: summary, tier, taste master, switch cards, where the rest is.
-   Advanced: set by the tier, set by the slider, feature tuning, measured internals (collapsed),
-   planned (collapsed), stages (collapsed).
+3. **Individual settings with GPU cost marks (no tier sliders, OD:148 / OD:474 / CR:CF-C5 / CR:CF-C6).**
+   The global preset card and the 4 unit tier sliders (`Motion`, `Repair`, `Scaling`, `Output`) are
+   removed. Former tier-controlled settings are directly editable individual controls on their unit's
+   Main tab, annotated with GPU cost marks (`+` < 0.5 ms, `++` 0.5–2.0 ms, `+++` > 2.0 ms at 4K30
+   laptop; blank when untimed) from `VpSkeleton::Admission::CostMark`, and summarised in the Overview
+   **Estimated GPU Budget** bar (`sum_ms` + `+ N untimed`). "Reset" is the one word for every taste
+   slider's reset; Custom is always a check box.
+4. **Same order everywhere.** Main: summary, primary switches, taste master, switch cards, where the
+   rest is. Advanced: set by a slider, feature tuning, measured internals (collapsed), planned
+   (collapsed), stages (collapsed).
 
 ## Page tree
 
-**VP-V** (sidebar): Pathway, Profile (the same one the Rendering page shows), Global tier, **Full
-precision for every tier** (32-bit float intermediates; on by default, off only by choice, with a
-warning line when off), Fallbacks engaged; then one tab per unit, each with **Main | Advanced**.
+**VP-V** (sidebar): Pathway, Profile (the same one the Rendering page shows), Overview (**Live Pipeline
+Status** + Fallbacks engaged, **Estimated GPU Budget (4K30 Laptop Reference)** running total + untimed
+count + migration notice, **32-bit High-Precision Processing** on by default, Dedicated VP-V Pages);
+then one tab per unit, each with **Main | Advanced**.
 
 | Tab | Main | Advanced |
 |---|---|---|
-| Input | Capture; Signal and content; Total delay | Capture plumbing (expert); Content labels: tuning; Readouts (diagnostics) |
-| Motion | **tier**; Motion engine (the one on/off switch; greys the next two when off); De-judder amount (your taste); Hiccup repair; Render ahead; Per-shot easing | Set by the Motion tier; Set by the de-judder amount (the 8 slider fields); De-judder shaping (yours: fade matching, pulldown, vector options); Render ahead: tuning; Per-shot easing: tuning; Motion estimator (measured) |
-| Repair | **tier**; Deband | Set by the Repair tier; Texture restore and detail pulse: limits |
-| Scaling | **tier**; Re-base (your picture slider; used only while re-base is on); Grain-aware downscale (used only while it is on); Grain-aware upscale | Set by the Scaling tier; Re-base evidence; Re-base timing (re-base on); Scaler steadiness (expert); Grain-aware scaler thresholds (measured) |
-| Colour | Dolby Vision (trims); Range and precision; SDR tone shape; Room-light adaptation; Tone mapping and display (Bill's pages) | SDR tone shape: values; Room-light adaptation: values |
-| Dynamic Drive | where everything is on the Dynamic Drive page (below) | - |
-| Output | **tier**; Temporal dither (used only with VP's sigma-delta); Presentation and delay | Set by the Output tier; Temporal dither: tuning (sigma-delta; also follows the grain map) |
-| Pipeline (expert) | LUT stage, module order, stages off | |
-| Proposed retirement | VP-V switches proposed for retirement; Proven fixes (master: all on); Experiments that lost; the list of all 39 (render_ahead_queue_credit and motion_ahead_frames are kept: still in use) | |
+| Input | Capture; Signal and content; Latency mode (`latency_mode`, `td_games_mode`); Total delay | Capture plumbing (expert); Subtitle detection; Content labels: tuning |
+| Motion | Motion engine (the one on/off switch; greys dependent cards when off); Motion estimation (`optical_flow`, `motion_ahead_frames`, `dejudder_est_qpel`, `dejudder_est_split`); De-judder amount (your taste); Hiccup repair; Render ahead; Per-shot easing; Fast objects (`fast_objects`, `fast_object_storm_ceiling`); Global Camera Model | Set by the de-judder amount (the 8 slider fields); De-judder shaping (yours: fade matching, pulldown, vector options); Render ahead: tuning; Per-shot easing: tuning |
+| Repair | Temporal detail (`temporal_detail`, `td_lookahead_frames`, `td_limit_kappa`, `td_mode`, `td_overlay`); Grain separation (`grain_separation`); Deband (`deband_vp` + dependent switches); Detail pulse and texture restore (`detail_pulse_stabilise`, `texture_restore`) | Texture restore and detail pulse: limits; Scene changes: soft reset; Temporal detail: tuning; Grain separation: tuning (`grain_separation_stepdown_share`, `grain_sep_repeat_gate`) |
+| Scaling | Re-base (`source_resolution` + your picture slider & guards); Grain-aware downscale (`adaptive_downscale`, `adaptive_w_base` + dependent switches); Grain-aware upscale; Chroma and scaling light | Re-base evidence; Re-base timing (`source_resolution = auto`); Motion-adapted scaling; Hybrid upscaler branches; Scaler steadiness (expert); VP chroma upscale (planned) |
+| Colour | Display mapping (Dolby Vision + `hdr10_plus`); Range and precision; SDR tone shape; Room and appearance (experimental); Tone mapping and display (Bill's pages) | Dolby Vision metadata (under test); SDR tone shape: values; Room light: values; Room and appearance: tuning |
+| Dynamic Drive | Dedicated Dynamic Drive page (below) | - |
+| Output | Output depth (`output_depth`); Temporal dither (`temporal_dither` + `occlusion_mask`); Adaptive dither (Q9); Presentation and delay | Temporal dither: tuning (sigma-delta; also follows the grain map) |
+| System (both pathways) | Room Light Sensor; Capture & Signal Bridges; File Playback; Global Shortcuts & Problem Reports; Quick Profile Rules | - |
+| Developer (hidden until enabled) | Pipeline & Diagnostics; Measured Internals; Pipeline Inspector; Retirement Manager | - |
 
 **Bill's pages:** General (Input processing now says "set these four here once"), Queue, DV,
 Shaders, Actions, Shortcuts, Calibration, Logs, Updates, DirectShow - unchanged. **VP Renderer >
@@ -72,20 +71,20 @@ home on VP-V), so it is not shown.
 
 | Master (where) | Sets (where) | Rule |
 |---|---|---|
-| Motion tier (Motion > Main) | optical_flow, motion_ahead_frames, dejudder_est_split, dejudder_est_qpel (Advanced > Set by the Motion tier); never the de-judder amount | greyed until Custom; untick = back to the tier last chosen (or the shipped one) |
+| Latency mode (`latency_mode = games`, Input > Main) | `td_games_mode` | used only while Games mode is selected |
+| Fast objects (`fast_objects`, Motion > Main) | `fast_object_storm_ceiling` | used only while on |
+| Motion engine (`vector_demand`, Motion > Main) | De-judder amount, Hiccup repair, Render ahead, Per-shot easing, Global Camera Model | used only while on |
 | De-judder amount slider (Motion > Main) | dejudder_strength, _strength_even, _even_rates, _object_strength, _motion_rolloff, _roll_floor/_lo/_hi (Advanced > De-judder fields) | greyed until Custom (ticked by itself when the slider reads Custom); untick = the slider's Reset |
-| Render ahead (Motion > Main) | dejudder_gate, render_ahead_utilisation | used only while on |
+| Render ahead (Motion > Main) | dejudder_gate, render_ahead_utilisation, render_ahead_queue_credit | used only while on |
 | Per-shot easing (Motion > Main) | intent_motion_policy, _min, _min_shot_s, intent_ease_s | used only while on |
-| Repair tier | deband_vp, detail_pulse_stabilise, texture_restore | greyed until Custom |
-| Detail pulse / texture restore (set by the tier) | detail_pulse_cap, texture_restore_cap | used only while their stage is on |
-| Scaling tier (Classic: none; Low: re-base, shipped; Mid: + grain-aware downscale) | source_resolution, adaptive_downscale, adaptive_w_base | greyed until Custom |
-| Re-base on (set by the tier) | the re-base card (picture slider, kernel match, guards), Re-base timing | used only while re-base is automatic |
-| Grain-aware downscale on (set by the tier) | grain-true filter, grain map, gentler on poor streams | used only while it is on |
-| VP's debander on (set by the Repair tier) | grain guard, replaces libplacebo's, reacts to compression | used only while it is on |
-| Picture slider (Scaling > Main) | source_resolution_auto_min_confidence, _evidence_seconds, _evidence_shots | greyed until Custom; the slider itself greyed below Mid |
-| Re-base automatic (set by the tier) | engage wait, crossfade, fade back | used only while re-base is automatic |
-| Output tier (Classic: libplacebo; Low: auto, VP's sigma-delta by default; Mid: always VP's sigma-delta) | temporal_dither | greyed until Custom |
-| VP's sigma-delta (set by the tier) | no smear where new picture appears; grain tolerance | used only unless the dither is libplacebo's or off |
+| VP's debander (`deband_vp`, Repair > Main) | grain guard, replaces libplacebo's, reacts to compression | used only while it is on |
+| Detail pulse / texture restore (Repair > Main) | detail_pulse_cap, texture_restore_cap, cut_soft_reset | used only while their stage is on |
+| Temporal detail (Repair > Main) | `td_lookahead_frames`, Temporal detail: tuning (`td_*`) | used only while shadow or on |
+| Grain separation (`grain_separation`, Repair > Main) | Grain separation: tuning (`grain_separation_stepdown_share`, `grain_sep_repeat_gate`) | used only while not off |
+| Re-base (`source_resolution = auto`, Scaling > Main) | picture slider, text/mixed guards, Re-base timing (engage wait, crossfade, fade back, kernel match, size recognition) | used only while re-base is automatic |
+| Picture slider (Scaling > Main) | source_resolution_auto_min_confidence, _evidence_seconds, _evidence_shots | greyed until Custom; the slider itself greyed when re-base is not auto |
+| Grain-aware downscale (`adaptive_downscale`, Scaling > Main) | grain-true filter, grain map, gentler on poor streams | used only while it is on |
+| VP's sigma-delta (`temporal_dither`, Output > Main) | no smear where new picture appears (`occlusion_mask`); grain tolerance | used only unless the dither is libplacebo's or off |
 | SDR tone shape (Colour > Main) | sdr_white_headroom, sdr_knee_start, _knee_strength, sdr_contrast_recovery | used only while on |
 | Room light sensor filter (Colour > Main) | ambient_screen_reflect, _max_black_nits, _tau_up_s, _tau_down_s (ambient_adapt and ambient_adapt_strength retired 2026-12-05) | used only while appearance or led_protect reads room light |
 | Content labels (Input > Main) | intent_content_hold_seconds | used only while on |

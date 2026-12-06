@@ -520,7 +520,7 @@ Deferred (refs/102b-deferred-register.md, calibration PlanPresent): revisit when
 - Keys: `calibration_lut_bt2020`, `calibration_lut_bt709`, `calibration_lut_enabled`, `calibration_lut_input_transfer`, `calibration_lut_p3_d65`, `calibration_lut_stage`.
 - Planned keys (not yet implemented): `calibration_lut_reload`.
 - Tiers: not tiered.
-- VP-V page, Output tab: tiers Classic / Low / Mid; tier keys `temporal_dither`.
+- VP-V page, Output tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#8-output](../../../../../docs/settings/VP-settings-reference.md#8-output).
 - Fallback entry ("Fallbacks engaged"): `calibration LUT (the VP stage failed; libplacebo's target LUT (before the LED compensation))`.
 

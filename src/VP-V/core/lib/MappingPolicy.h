@@ -45,7 +45,8 @@ struct MappingPolicy
     // VP-owned curve. Turning these on has no effect on the libplacebo mapping.
     bool useSceneMin = false;           // DV L1 minimum (shadows)
     bool useTrims = false;              // L2/L8 (the separate dv_trims stage owns them today)
-    bool useMeasuredStats = false;      // VP's queued-frame statistics
+    bool useMeasuredStats = false;      // reserved placeholder (stays inert; SceneDescriptorTests)
+    bool useMeasuredDtmFallback = false; // HDR10+ DTM fallback: populate max_pq_y / avg_pq_y from SceneMetadataSource::Measured
 };
 
 namespace MappingPolicies
@@ -65,8 +66,9 @@ namespace MappingPolicies
 
     inline bool IsTransmittedDynamicSource(SceneMetadataSource source)
     {
-        // Dv2 / Hdr10Plus join here when their parsers exist.
-        return source == SceneMetadataSource::DvTunnelL1;
+        // Dv2 joins here when its parser exists.
+        return source == SceneMetadataSource::DvTunnelL1 ||
+            source == SceneMetadataSource::Hdr10Plus;
     }
 
     // (descriptor, display, policy) -> the HDR metadata libplacebo is given for
@@ -105,11 +107,44 @@ namespace MappingPolicies
             if (d.maxFall.present && d.maxFallSource != SceneFieldSource::DvL6)
                 hdr.max_fall = LibplaceboNits(d.maxFall);
         }
-        if (policy.useDynamicSceneStats && IsTransmittedDynamicSource(d.source) &&
-            d.valid && d.HasSceneStats() && d.sceneMax.fromPq && d.sceneAvg.fromPq)
+        if (policy.useDynamicSceneStats && IsTransmittedDynamicSource(d.source) && d.valid)
+        {
+            if (d.source == SceneMetadataSource::Hdr10Plus)
+            {
+                const bool hasPositiveSceneMax = d.hasSceneMaxRgb &&
+                    (d.sceneMaxRgb[0] > 0.0f || d.sceneMaxRgb[1] > 0.0f || d.sceneMaxRgb[2] > 0.0f);
+                if (hasPositiveSceneMax)
+                {
+                    for (int i = 0; i < 3; ++i)
+                        hdr.scene_max[i] = d.sceneMaxRgb[i];
+                    // Floor dark/starfield frames (valid average_maxrgb == 0 with positive scene_max)
+                    // to PL_COLOR_HDR_BLACK so pl_hdr_metadata_contains(PL_HDR_METADATA_HDR10PLUS) accepts them.
+                    const float avgNits = d.sceneAvg.present ? LibplaceboNits(d.sceneAvg) : 0.0f;
+                    hdr.scene_avg = avgNits > 0.0f ? avgNits : PL_COLOR_HDR_BLACK;
+                }
+                if (d.hdr10PlusOotf.present && d.hdr10PlusOotf.monotonic)
+                {
+                    hdr.ootf.target_luma = d.hdr10PlusOotf.targetLuma;
+                    hdr.ootf.knee_x = d.hdr10PlusOotf.kneeX;
+                    hdr.ootf.knee_y = d.hdr10PlusOotf.kneeY;
+                    const uint8_t n = d.hdr10PlusOotf.numAnchors <= SceneHdr10PlusOotf::kMaxAnchors
+                        ? d.hdr10PlusOotf.numAnchors : SceneHdr10PlusOotf::kMaxAnchors;
+                    hdr.ootf.num_anchors = n;
+                    for (uint8_t i = 0; i < n; ++i)
+                        hdr.ootf.anchors[i] = d.hdr10PlusOotf.anchors[i];
+                }
+            }
+            else if (d.HasSceneStats() && d.sceneMax.fromPq && d.sceneAvg.fromPq)
+            {
+                hdr.max_pq_y = d.sceneMax.pq;
+                hdr.avg_pq_y = d.sceneAvg.pq;
+            }
+        }
+        else if (policy.useMeasuredDtmFallback && d.source == SceneMetadataSource::Measured &&
+            d.valid && d.HasSceneStats() && d.sceneMax.pq > 0.0f)
         {
             hdr.max_pq_y = d.sceneMax.pq;
-            hdr.avg_pq_y = d.sceneAvg.pq;
+            hdr.avg_pq_y = d.sceneAvg.pq > 0.0f ? d.sceneAvg.pq : PL_COLOR_HDR_BLACK;
         }
         // VpOwned (reserved) and the reserved fields: no libplacebo inputs exist
         // for them, so the parameters above are what libplacebo receives.

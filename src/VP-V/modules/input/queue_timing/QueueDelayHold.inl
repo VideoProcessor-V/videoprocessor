@@ -36,7 +36,11 @@ VpvHostAccess::RendererState::QueuePolicy() const
 	const bool slotOff = impl && !impl->pipelineSlots.Runs(PipelineSlots::Id::InputQueueTiming);
 	if (VpQueueTiming::Select(slotOff, original, true) == VpQueueTiming::Selection::Upstream)
 		return m_upstreamQueuePolicy;
-	const bool lowLatency = impl && impl->lowLatencyQueueActive.load(std::memory_order_acquire);
+	const bool lowLatency = impl && impl->EffectiveLowLatency();
+	const VpSkeleton::Admission::LatencyMode latencyMode = impl
+		? impl->EffectiveLatencyMode()
+		: VpSkeleton::Admission::LatencyMode::Standard;
+	const bool latencyModeActive = impl != nullptr && !original;
 	const double cadenceLeadMs = (!original && m_pulldownFixes.load(std::memory_order_relaxed))
 		? m_pulldownCadenceLatenessMaxMs.load(std::memory_order_relaxed)
 		: 0.0;
@@ -44,7 +48,9 @@ VpvHostAccess::RendererState::QueuePolicy() const
 		original,
 		m_queueTimingFixes.load(std::memory_order_relaxed),
 		lowLatency,
-		cadenceLeadMs });
+		cadenceLeadMs,
+		latencyMode,
+		latencyModeActive });
 	return m_vpQueuePolicy;
 }
 
@@ -56,12 +62,16 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 	ImplState* const impl = implHold.get();
 	const bool original = impl && impl->pipelineSlots.OriginalPathway();
 	const int budgetMs = m_queueDelayBudgetMs.load(std::memory_order_acquire);
-	const bool lowLatency = impl && impl->lowLatencyQueueActive.load(std::memory_order_acquire);
+	const int effectiveBudgetMs = (impl && !original)
+		? VpQueueTiming::EffectiveBudgetMsForMode(impl->EffectiveLatencyMode(), budgetMs, false)
+		: 0;
+	const bool lowLatency = impl && impl->EffectiveLowLatency();
 	QueueTimingPolicy::HoldContext context;
 	context.budgetMs = (impl && !original) ? budgetMs : 0;
 	context.sourceRateHz = sourceRateHz;
 	context.signalRateHz = signalRateHz;
 	context.lowLatency = lowLatency;
+	context.maxQueueDepth = (impl && !original) ? impl->EffectiveTdLookaheadFrames() : DelayBudget::kDesignDepth;
 	if (impl)
 	{
 		context.displayHz = impl->TimelineDisplayHz();
@@ -121,11 +131,12 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		// Frame fallback ladder: below design depth, look-ahead degrades visibly, not silently.
 		if (next.active && plan.degraded)
 		{
+			const int targetDepth = context.maxQueueDepth > 0 ? context.maxQueueDepth : DelayBudget::kDesignDepth;
 			impl->EngageFallback(
 				"look-ahead",
 				std::to_string(plan.queueFrames) + " of " +
-				std::to_string(DelayBudget::kDesignDepth) +
-				" queued frames (delay budget " + std::to_string(budgetMs) + " ms)");
+				std::to_string(targetDepth) +
+				" queued frames (delay budget " + std::to_string(effectiveBudgetMs) + " ms)");
 		}
 		else
 		{
@@ -140,7 +151,7 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 			text,
 			"%d ms at %.3f Hz (signal %.3f Hz): %d look-ahead frames, hold %.1f ms = "
 			"target %zu + %.2f frames, padding %.1f ms",
-			budgetMs,
+			effectiveBudgetMs,
 			sourceRateHz,
 			signalRateHz > 0.0 ? signalRateHz : sourceRateHz,
 			plan.queueFrames,
@@ -159,7 +170,7 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		}
 		else if (wasActive)
 		{
-			const char* const reason = (budgetMs <= 0 || original)
+			const char* const reason = (effectiveBudgetMs <= 0 || original)
 				? "no budget"
 				: (lowLatency ? "low latency" : "not feasible");
 			DebugLog::Log("Delay budget: hold off (%s)", reason);
@@ -178,12 +189,47 @@ int64_t VpvHostAccess::RendererState::HoldTicksUntilDueLocked() const
 		return 0;
 	QueueTimingPolicy::DueContext context;
 	context.hold = CurrentQueueHold();
-	if (!context.hold.active)
-		return 0;
 	const QueuedFrame& head = m_frameQueue.front();
 	const auto metaIt = m_frameMeta.find(head.sourceSequence);
 	const VpvQueuedFrameMeta* const meta =
 		metaIt != m_frameMeta.end() ? &metaIt->second : nullptr;
+	if (!context.hold.active)
+	{
+		// Wave B (T-A3): bounded low-latency pacing in Games / Competitive derived directly from
+		// frame K's own source timestamp mapped onto the anchored QPC grid (never frame K-1's relative hold).
+		const VpSkeleton::Admission::LatencyMode mode = impl->EffectiveLatencyMode();
+		if (!VpQueueTiming::IsLowLatencyMode(mode) || impl->vpTimelineActive || (meta && meta->fileFrame))
+			return 0;
+		ImplState::LowLatencyPaceAnchor anchor;
+		{
+			std::lock_guard<std::mutex> guard(impl->llPaceMutex);
+			anchor = impl->llPaceAnchor;
+		}
+		if (!anchor.valid || !(anchor.maxHoldBoundSec > 0.0) || !(anchor.ticksPerSec > 0.0))
+			return 0;
+		const int64_t arrivalQpc = (meta && meta->arrivalQpc != 0) ? meta->arrivalQpc : head.enqueueQpc;
+		if (arrivalQpc == 0)
+			return 0;
+		LARGE_INTEGER frequency{};
+		if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
+			return 0;
+		const double qpcFreq = static_cast<double>(frequency.QuadPart);
+		const double arrivalSec = static_cast<double>(arrivalQpc) / qpcFreq;
+		const int64_t headTicks = head.frame.GetTimingTimestamp();
+		if (headTicks <= 0)
+			return 0;
+		const double headRawPts = static_cast<double>(headTicks) / anchor.ticksPerSec;
+		const double headSourceQpcSec = anchor.hasPtsOffset ? (headRawPts + anchor.ptsToQpcOffsetSec) : arrivalSec;
+		if (!std::isfinite(headSourceQpcSec))
+			return 0;
+		const double rawDueQpcSec = anchor.anchorVsyncQpcSec + (headSourceQpcSec - anchor.anchorSourceQpcSec);
+		if (!std::isfinite(rawDueQpcSec) || rawDueQpcSec <= arrivalSec)
+			return 0;
+		const double boundedDueQpcSec = (std::min)(rawDueQpcSec, arrivalSec + anchor.maxHoldBoundSec);
+		const int64_t dueQpc = static_cast<int64_t>(boundedDueQpcSec * qpcFreq);
+		const int64_t nowQpc = PerformanceCounterNow();
+		return dueQpc > nowQpc ? dueQpc - nowQpc : 0;
+	}
 	context.timelineActive = impl->vpTimelineActive;
 	context.fileFrame = meta && meta->fileFrame;
 	context.arrivalQpc = meta ? meta->arrivalQpc : 0;

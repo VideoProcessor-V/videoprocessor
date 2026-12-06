@@ -7,6 +7,7 @@
 #include <VP-V/core/lib/DisplayProfile.h>
 #include <VP-V/core/lib/MappingPolicy.h>
 #include <VP-V/core/lib/SceneDescriptor.h>
+#include <VP-V/modules/output/dither/OutputDepthPolicy.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
 
 #include <libplacebo/colorspace.h>
@@ -47,7 +48,8 @@ namespace
 
 DisplayProfile BuildRendererDisplayProfile(double targetNits, double renderBlackNits,
 	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
-	const std::string& displayBitDepth)
+	const std::string& displayBitDepth,
+	const OutputDepthPolicy::OutputDepthDecision* outputDepth)
 {
 	DisplayProfileRendererSettings settings;
 	settings.targetNits = targetNits;
@@ -56,7 +58,20 @@ DisplayProfile BuildRendererDisplayProfile(double targetNits, double renderBlack
 	settings.outputEotf = TransferToDisplayEotf(transfer);
 	settings.targetGamut = PrimariesToDisplayGamut(primaries);
 	settings.displayBitDepth = displayBitDepth;
+	if (outputDepth != nullptr)
+	{
+		settings.queriedLinkBitDepth = outputDepth->linkBitDepth;
+		settings.resolvedEffectiveBitDepth = outputDepth->effectiveColorDepth;
+		settings.linkDepthAutoMatched = outputDepth->autoMatched;
+	}
 	return DisplayProfiles::FromRendererSettings(settings);
+}
+
+DisplayProfile BuildRendererDisplayProfile(double targetNits, double renderBlackNits,
+	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
+	const std::string& displayBitDepth)
+{
+	return BuildRendererDisplayProfile(targetNits, renderBlackNits, transfer, primaries, displayBitDepth, nullptr);
 }
 
 // DV next step (f): build the display profile from target settings and verify
@@ -65,11 +80,13 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameSce
 	const pl_hdr_metadata& imageHdr, double targetNits, double renderBlackNits,
 	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
 	const std::string& displayBitDepth,
-	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources)
+	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources,
+	const OutputDepthPolicy::OutputDepthDecision* outputDepth,
+	const MappingPolicy* activePolicy)
 {
 	const DisplayProfile displayProfile = BuildRendererDisplayProfile(
-		targetNits, renderBlackNits, transfer, primaries, displayBitDepth);
-	const MappingPolicy mappingPolicy = MappingPolicies::Default();
+		targetNits, renderBlackNits, transfer, primaries, displayBitDepth, outputDepth);
+	const MappingPolicy mappingPolicy = activePolicy ? *activePolicy : MappingPolicies::Default();
 	const pl_hdr_metadata mapped = MappingPolicies::ToLibplaceboHdrMetadata(
 		frameScene, displayProfile, mappingPolicy);
 	const bool sameMapping = MappingPolicies::SameHdrMetadataBits(mapped, imageHdr);
@@ -95,4 +112,14 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameSce
 			imageHdr.max_fall, imageHdr.max_pq_y, imageHdr.avg_pq_y);
 	}
 	return displayProfile;
+}
+
+DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameScene,
+	const pl_hdr_metadata& imageHdr, double targetNits, double renderBlackNits,
+	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
+	const std::string& displayBitDepth,
+	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources)
+{
+	return EvaluateSceneDisplayProfileShadow(frameScene, imageHdr, targetNits, renderBlackNits,
+		transfer, primaries, displayBitDepth, matchLoggedSources, mismatchLoggedSources, nullptr, nullptr);
 }

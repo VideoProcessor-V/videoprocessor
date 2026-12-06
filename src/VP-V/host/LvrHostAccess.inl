@@ -422,6 +422,87 @@ void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 	}
 }
 
+// ---- 2b1. Wave B: live Fast Objects / Sports Ball tracker connection ----
+// Once per picture at the top of PlanEntrance, BEFORE NoteTemporalDetailHost (so TD receives this frame's
+// published fast-object protection mask) and BEFORE the Original gate (so a switch to Original or off releases
+// VRAM, worker thread, demand, and fallbacks immediately). When fast_objects == off or Original pathway and
+// inactive, returns immediately with 0 COM calls, 0 allocations, 0 VRAM, 0 threads, and 0 GPU dispatches.
+void VpvHostAccess::ImplState::NoteFastObjectsHost(
+	const pl_frame& renderImage,
+	uint64_t sourceSequence,
+	double captureRateHz,
+	double nominalSourceRateHz,
+	const VideoState& /*state*/)
+{
+	const bool originalPath = pipelineSlots.OriginalPathway();
+	if (!fastObjectsHost.Active() && (originalPath || !vpvSettings.fastObjects))
+		return;
+
+	FastObjects::FastObjectHostConnection::Frame f;
+	f.settings = &vpvSettings;
+	f.originalPathway = originalPath;
+	f.host = this;
+	f.seq = sourceSequence;
+	f.nextSeq = dejudderNextSourceSequence;
+	f.cropWidth = static_cast<int>(std::lround(std::fabs(renderImage.crop.x1 - renderImage.crop.x0)));
+	f.cropHeight = static_cast<int>(std::lround(std::fabs(renderImage.crop.y1 - renderImage.crop.y0)));
+	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
+	{
+		f.sourceWidth = renderImage.planes[0].texture->params.w;
+		f.sourceHeight = renderImage.planes[0].texture->params.h;
+	}
+	if (renderImage.repr.bits.color_depth >= 8 && renderImage.repr.bits.color_depth <= 16)
+		f.sourceBits = renderImage.repr.bits.color_depth;
+	else if (renderImage.repr.bits.sample_depth >= 8 && renderImage.repr.bits.sample_depth <= 16)
+		f.sourceBits = renderImage.repr.bits.sample_depth;
+
+	LARGE_INTEGER qpcFreq{};
+	QueryPerformanceFrequency(&qpcFreq);
+	const double invFreq = qpcFreq.QuadPart > 0 ? (1.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
+	const int64_t qpcNow = currentCallbackQpc > 0 ? currentCallbackQpc : 0;
+	if (qpcNow > 0 && invFreq > 0.0)
+		f.timestampSec = static_cast<double>(qpcNow) * invFreq;
+
+	// Measured inter-frame duration (M4: never invent 1/60s; 0 -> FastObjectTracker abstains visibly).
+	double dtSec = 0.0;
+	if (std::isfinite(captureRateHz) && captureRateHz > 0.0)
+		dtSec = 1.0 / captureRateHz;
+	else if (std::isfinite(nominalSourceRateHz) && nominalSourceRateHz > 0.0)
+		dtSec = 1.0 / nominalSourceRateHz;
+	else if (qpcNow > 0 && fastObjectsPrevQpc > 0 && qpcNow > fastObjectsPrevQpc && invFreq > 0.0 &&
+		sourceSequence > fastObjectsPrevSeq && fastObjectsPrevSeq != 0u)
+	{
+		dtSec = static_cast<double>(qpcNow - fastObjectsPrevQpc) * invFreq /
+			static_cast<double>(sourceSequence - fastObjectsPrevSeq);
+	}
+	f.dtFromPrevSec = (std::isfinite(dtSec) && dtSec > 0.0) ? dtSec : 0.0;
+
+	if (sourceSequence != 0u && sourceSequence != fastObjectsPrevSeq)
+	{
+		fastObjectsPrevSeq = sourceSequence;
+		fastObjectsPrevQpc = qpcNow;
+	}
+
+	f.resyncGeneration = motionValidity.Epoch();
+	f.pairVectorsValid = (sourceSequence <= 1u) || motionValidity.PairValidAt(sourceSequence - 1u, sourceSequence);
+	f.repeatOfPrevious = drawCadenceRepeat;
+
+	ID3D11Device* const dev = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->device : nullptr;
+	ID3D11DeviceContext* ctx = nullptr;
+	if (dev)
+		dev->GetImmediateContext(&ctx);
+	f.device = dev;
+	f.context = ctx;
+	f.plLog = log;
+	f.plGpu = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->gpu : nullptr;
+	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
+
+	fastObjectsHost.OnFrame(f);
+
+	if (ctx)
+		ctx->Release();
+}
+
 // ---- 2b2. FP4: temporal detail's connection to the renderer (read path only; the picture pass is not connected) ----
 // Once per picture at the top of PlanEntrance, BEFORE the Original gate, so a switch to Original or off withdraws the demand. With
 // temporal_detail off (the default) or the Original pathway and nothing declared, TdHostConnection::OnFrame returns at its first statement.
@@ -434,12 +515,173 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.seq = sourceSequence;
 	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
 	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	f.cropOriginX = std::isfinite(renderImage.crop.x0) ? (std::min)(renderImage.crop.x0, renderImage.crop.x1) : 0.0f;
+	f.cropOriginY = std::isfinite(renderImage.crop.y0) ? (std::min)(renderImage.crop.y0, renderImage.crop.y1) : 0.0f;
 	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
 	{
 		f.sourceWidth = renderImage.planes[0].texture->params.w;
 		f.sourceHeight = renderImage.planes[0].texture->params.h;
 	}
+	if (f.originalPathway || vpvSettings.temporalDetail == "off")
+	{
+		tdHost.OnFrame(f);
+		ReleaseFallback("product.temporal_detail");
+		return;
+	}
+	// Wave B (T-A3 + T-A7): enforce LatencyMode priority (Competitive -> zero TD; Games -> optional backward-only)
+	// and forward effective lookahead depth (4 or 6) + live QueueWindowBoard.
+	TdV2::QueuePriorityInput qpi;
+	qpi.tdEnabled = true;
+	qpi.latencyMode = EffectiveLatencyMode();
+	qpi.tdGamesMode = vpvSettings.tdGamesMode;
+	qpi.queuedAheadFrames = queueAheadCapacity.load(std::memory_order_acquire);
+	const TdV2::QueuePriorityDecision qp = TdV2::EvaluateQueuePriority(qpi);
+	SyncFallback(qp.tdLatencyFallback);
+	if (!qp.tdProductsAllowed)
+	{
+		tdHost.Release();
+		return;
+	}
+	f.lookaheadFrames = qp.tdBackwardOnly ? 0 : EffectiveTdLookaheadFrames();
+	f.backwardOnly = qp.tdBackwardOnly;
+	if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+		f.windowBoard = demand->WindowBoardOf(this);
+	FastObjects::FastObjectTrackSet foTracks;
+	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
+		f.fastObjects = &foTracks;
 	tdHost.OnFrame(f);
+}
+
+void VpvHostAccess::ImplState::ResetLowLatencyState(bool releaseFallbacks)
+{
+	lowLatencyScheduler.Reset();
+	lastLowLatencyDecision = VpQueueTiming::LowLatency::ScheduleDecision{};
+	lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+	lowLatencyDiscontinuityPending.store(false, std::memory_order_release);
+	llHasPtsToQpcOffset = false;
+	llPtsToQpcOffsetSec = 0.0;
+	{
+		std::lock_guard<std::mutex> guard(llPaceMutex);
+		llPaceAnchor = LowLatencyPaceAnchor{};
+	}
+	if (ownerRenderer)
+		if (RendererState* rs = VpvHostStore::FindRenderer(ownerRenderer))
+			rs->m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(lowLatencyStatusMutex);
+		lowLatencyStatus.clear();
+	}
+	if (releaseFallbacks)
+	{
+		ReleaseFallback(VpQueueTiming::LowLatency::kModeFallbackId);
+		ReleaseFallback(VpQueueTiming::LowLatency::kSlipFallbackId);
+	}
+}
+
+void VpvHostAccess::ImplState::SyncGrainSeparationConfig(const RendererSettingsExtension& settings)
+{
+	grainSeparationHost.OnSettingsApplied(
+		this,
+		settings,
+		settings.pipelineOriginalPathway,
+		queueAheadCapacity.load(std::memory_order_acquire),
+		EffectiveLowLatency(),
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
+}
+
+void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
+	const pl_frame& renderImage,
+	uint64_t sourceSequence,
+	double sourceRateHz,
+	bool discontinuity)
+{
+	if (pipelineSlots.OriginalPathway() || !grainSeparationHost.Active())
+		return;
+	bool confirmedCut = false;
+	(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
+	// P3FieldSet::field is forward (t -> t+1), NOT backward (t -> t-1) with trust in .z > 0.0.
+	// Never pass forward flow as prevFlow (would warp in the opposite direction); pass nullptr
+	// cleanly until a true backward (t -> t-1) flow texture with trust is available.
+	grainSeparationHost.OfferFrame(
+		this,
+		renderImage,
+		sourceSequence,
+		sourceRateHz,
+		static_cast<double>(GetTickCount64()),
+		queueAheadCapacity.load(std::memory_order_acquire),
+		EffectiveLowLatency(),
+		discontinuity,
+		confirmedCut,
+		static_cast<int>(motionValidity.Epoch()),
+		MotionVectorsRun(),
+		false,
+		nullptr);
+}
+
+void VpvHostAccess::ImplState::SyncGrainSeparationStatusAndFallbacks()
+{
+	grainSeparationHost.SyncStatusAndFallbacks(
+		this,
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
+}
+
+void VpvHostAccess::ImplState::InvalidateOutputDepthCache()
+{
+	linkDepthQuery.Invalidate();
+}
+
+void VpvHostAccess::ImplState::ReleaseOutputDepthState()
+{
+	linkDepthQuery.Invalidate();
+	lastOutputDepthDecision = OutputDepthPolicy::OutputDepthDecision{};
+	resolvedOutputBitDepth.store(0, std::memory_order_release);
+	ReleaseFallback("output_depth_mismatch");
+	ReleaseFallback("output_depth_query");
+	{
+		std::lock_guard<std::mutex> guard(outputDepthStatusMutex);
+		outputDepthStatus.clear();
+	}
+}
+
+OutputDepthPolicy::OutputDepthDecision VpvHostAccess::ImplState::ResolveAndApplyOutputDepth(
+	pl_frame& primaryTarget, pl_frame* secondaryTarget)
+{
+	if (pipelineSlots.OriginalPathway())
+		return OutputDepthPolicy::OutputDepthDecision{};
+	const OutputDepthPolicy::OutputDepthMode mode =
+		OutputDepthPolicy::ParseMode(vpvSettings.outputDepth);
+	const OutputDepthPolicy::LinkDepthResult linkResult =
+		linkDepthQuery.QueryForWindow(videoHwnd);
+	const bool isFloatSurface =
+		(primaryTarget.num_planes > 0 && primaryTarget.planes[0].texture &&
+		 primaryTarget.planes[0].texture->params.format &&
+		 primaryTarget.planes[0].texture->params.format->type == PL_FMT_FLOAT) ||
+		primaryTarget.repr.bits.sample_depth >= OutputDepthPolicy::kMinFloatSurfaceBits ||
+		negotiatedSwapchainFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	const OutputDepthPolicy::OutputDepthDecision decision = OutputDepthPolicy::Resolve(
+		mode, linkResult, primaryTarget.repr.bits.sample_depth, isFloatSurface);
+	Vpv::RenderParameters::ApplyResolvedOutputDepth(
+		decision.effectiveColorDepth, primaryTarget.repr);
+	if (secondaryTarget)
+	{
+		Vpv::RenderParameters::ApplyResolvedOutputDepth(
+			decision.effectiveColorDepth, secondaryTarget->repr);
+	}
+	lastOutputDepthDecision = decision;
+	resolvedOutputBitDepth.store(decision.effectiveColorDepth, std::memory_order_release);
+	if (decision.hasMismatchNotice)
+		EngageFallback("output_depth_mismatch", decision.mismatchNotice);
+	else
+		ReleaseFallback("output_depth_mismatch");
+	if (decision.hasQueryNotice)
+		EngageFallback("output_depth_query", decision.queryNotice);
+	else
+		ReleaseFallback("output_depth_query");
+	{
+		std::lock_guard<std::mutex> guard(outputDepthStatusMutex);
+		outputDepthStatus = decision.statusLine;
+	}
+	return decision;
 }
 
 // ---- 2c. Presentation, render-ahead & repeat-reuse forwarding -----------
@@ -684,7 +926,7 @@ VectorDemand::Input VpvHostAccess::ImplState::VectorDemandInput(bool interlaced)
 	Vpv::MotionHost::VectorDemandHost h{
 		vpvSettings,
 		pipelineSlots,
-		lowLatencyQueueActive.load(std::memory_order_acquire),
+		EffectiveLowLatency(),
 		queueAheadCapacity.load(std::memory_order_acquire),
 		smoothMotionEngine,
 		temporalRenderer.Active(),
@@ -694,7 +936,8 @@ VectorDemand::Input VpvHostAccess::ImplState::VectorDemandInput(bool interlaced)
 		adaptiveGrainMapWanted,
 		EntranceOnce(),
 		vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active(),
-		tdHost.WantsVectors()
+		tdHost.WantsVectors(),
+		EffectiveLatencyMode()
 	};
 	return Vpv::MotionHost::BuildVectorDemandInput(h, interlaced);
 }
@@ -721,6 +964,8 @@ void VpvHostAccess::ImplState::ApplyMotionInvalidate()
 		[this]() {
 			dejudderAheadPayload.reset();
 			dejudderAheadPayloadSequence = 0;
+			if (!pipelineSlots.OriginalPathway())
+				grainSeparationHost.ForgetHistory(this);
 		}
 	};
 	Vpv::MotionHost::ApplyMotionInvalidate(h);
@@ -1094,13 +1339,21 @@ namespace VpvLvrHelpers
 		}
 		if (effectiveVpv.renderAhead && !s.vpvSettings.renderAhead)
 			s.renderAheadEpoch.Invalidate();
-		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(effectiveVpv.temporalDetail);
+		if (effectiveVpv.outputDepth != s.vpvSettings.outputDepth)
+			s.InvalidateOutputDepthCache();
+		const bool tdActiveForEpoch = !effectiveVpv.pipelineOriginalPathway &&
+			effectiveVpv.temporalDetail != "off" &&
+			effectiveVpv.latencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
+			!(effectiveVpv.latencyMode == VpSkeleton::Admission::LatencyMode::Games && !effectiveVpv.tdGamesMode);
+		const int tdAheadForEpoch = (!tdActiveForEpoch || VpQueueTiming::IsLowLatencyMode(effectiveVpv.latencyMode))
+			? DelayBudget::kDesignDepth
+			: TdV2::ClampLookaheadFrames(effectiveVpv.tdLookaheadFrames);
+		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(
+			tdActiveForEpoch ? effectiveVpv.temporalDetail : std::string("off"),
+			tdAheadForEpoch);
 		if (s.renderAheadPresenter.SetTemporalDetail(td))
 		{
-			const char* const mode = td.mode == RenderAhead::TdEpochMode::On ? "on" :
-				td.mode == RenderAhead::TdEpochMode::Shadow ? "shadow" : "off";
-			const std::string text = "temporal detail " + std::string(mode) + ", " + std::to_string(td.aheadFrames) +
-				" ahead: the render-ahead gate starts again";
+			const std::string text = RenderAhead::TdEpochDecisionText(td);
 			DiagnosticHistory::Global().RecordDecision("ra-epoch", text.c_str(), static_cast<int64_t>(td.Key()));
 		}
 		s.vpvSettings = effectiveVpv;
@@ -1811,6 +2064,7 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	s.InvalidateOutputDepthCache();
 	s.delaySwapchainFrames.store(
 		static_cast<int>(s.bill.appliedPresentationDepth),
 		std::memory_order_release);
@@ -1836,6 +2090,13 @@ void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s || s->pipelineSlots.OriginalPathway())
 		return;
+	s->InvalidateOutputDepthCache();
+	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(s->llPaceMutex);
+		s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+	}
 	const double contentHz = interlaced ? inputHz * 2.0 : inputHz;
 	const MonitorRefreshReading kept = switchWanted ? MonitorExactRefreshHz(s->videoHwnd) : MonitorRefreshReading{};
 	const bool mismatch = switchWanted && contentHz > 0.0 && kept.hz > 0.0 && !RefreshRateMatches(kept.hz, contentHz, kept.exact);
@@ -1896,6 +2157,18 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->sdrToneShape.Clear();
 	s->sdrToneShapeConfigured = false;
 	s->dvStage.ReleaseHooks();
+	s->dvStage.ResetHdr10PlusState();
+	s->drawHasHdr10Plus = false;
+	s->drawHdr10Plus = Hdr10PlusMetadata{};
+	Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
+	s->ReleaseFallback("vp_nls_shader");
+	s->ResetLowLatencyState(true);
+	s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
+	s->ReleaseOutputDepthState();
+	s->linkDepthBackend.Shutdown();
+	if (s->ownerRenderer)
+		if (RendererState* rs = VpvHostStore::FindRenderer(s->ownerRenderer))
+			rs->ClearPendingHdr10Plus();
 	if (s->d3d11 && s->d3d11->gpu)
 	{
 		if (s->outputMerger)
@@ -1922,6 +2195,7 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->renderAheadEstimateTimer.ReleaseResources();
 	s->renderAheadTimersReady = false;
 	s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
+	s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });   // Wave B: SCO-S-3 safe teardown before device release
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
 	SaveTestShaderCacheOverride(*s);
 	s->FlushDejudderHolds();
@@ -1941,12 +2215,22 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.m_frameMeta.clear();
 	rs.m_hasPendingIngressMeta = false;
+	rs.ClearPendingHdr10Plus();
+	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
 	rs.m_lastObservedCapacityDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
 	rs.m_fileSlotGate.Notify();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 	ImplState* const s = sHold.get();
 	if (!s)
 		return;
+	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(s->llPaceMutex);
+		s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+	}
+	s->grainSeparationHost.ForgetHistory(s);
+	s->hdr10PlusResetPending.store(true, std::memory_order_release);
 	RendererExtension::NotifyQueue(
 		RendererExtension::QueueEvent::Flush,
 		s,
@@ -2139,6 +2423,16 @@ void VpvHostAccess::OnStateAccepted(
 	if (materialSourceTransition)
 	{
 		rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+		rs.ClearPendingHdr10Plus();
+		rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->grainSeparationHost.ForgetHistory(s);
 		RendererExtension::NotifyLifecycle(
 			RendererExtension::Lifecycle::StateAccepted,
 			s,
@@ -2243,6 +2537,30 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		return;
 	auto& queued = *static_cast<LibplaceboVideoRenderer::QueuedFrame*>(queuedFramePtr);
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	// Wave B (T-A3): if a Competitive 0-frame immediate drop slip fired while the queue was momentarily empty,
+	// drop this newly arrived frame cleanly before it enters rendering (zero tearing, no Present(0)).
+	if (rs.m_pendingLowLatencyDrop.exchange(false, std::memory_order_acq_rel))
+	{
+		const std::shared_ptr<ImplState> sDrop = rs.FindImplShared();
+		if (sDrop && !sDrop->pipelineSlots.OriginalPathway() &&
+			VpQueueTiming::IsLowLatencyMode(sDrop->EffectiveLatencyMode()) &&
+			!r.m_frameQueue.empty() &&
+			r.m_frameQueue.back().sourceSequence == queued.sourceSequence)
+		{
+			auto dropped = std::move(r.m_frameQueue.back());
+			r.m_frameQueue.pop_back();
+			r.m_activePictureTimeline.MarkDiscarded(
+				dropped.activePictureIdentity,
+				dropped.frame.GetCounter(),
+				ActivePictureDiscardReason::BacklogRecovery);
+			dropped.frame.SourceBufferRelease();
+			r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+			rs.m_hasPendingIngressMeta = false;
+			Hdr10PlusMetadata discardedHdr;
+			(void)rs.ConsumePendingHdr10Plus(discardedHdr);
+			return;
+		}
+	}
 	VpvQueuedFrameMeta meta;
 	if (rs.m_hasPendingIngressMeta)
 	{
@@ -2251,6 +2569,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		rs.m_hasPendingIngressMeta = false;
 	}
 	meta.callbackQpc = queued.callbackQpc;
+	meta.hasHdr10Plus = rs.ConsumePendingHdr10Plus(meta.hdr10Plus);
 
 	// D2 #2: detect any frames Bill's overflow loop evicted from r.m_frameQueue under m_queueMutex
 	// between DecideIngress and OnFrameEnqueued, merge each evicted frame's gap metadata into its
@@ -3107,6 +3426,14 @@ void VpvHostAccess::PlanOutputs(
 
 	s->ReleaseFallback("display repeat");
 	s->CheckRenderAheadChainDepthLocked();
+	if (s->hdr10PlusResetPending.exchange(false, std::memory_order_acq_rel))
+	{
+		s->dvStage.ResetHdr10PlusState();
+		s->drawHasHdr10Plus = false;
+		s->drawHdr10Plus = Hdr10PlusMetadata{};
+	}
+	s->drawHasHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus;
+	s->drawHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus ? rs.m_currentFrameMeta.hdr10Plus : Hdr10PlusMetadata{};
 	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
 	const double contentHz = rs.m_currentFrameMeta.filmHz > 0.0 ?
 		rs.m_currentFrameMeta.filmHz : (captureRateHz > 0.0 ? captureRateHz : signalHz);
@@ -3182,6 +3509,120 @@ void VpvHostAccess::PlanOutputs(
 	s->vpOutputPhase = (s->vpTimelineActive && !s->vpPlannedPhases.empty())
 		? s->vpPlannedPhases.front()
 		: 0.0;
+	// Wave B (T-A3): low-latency vsync scheduler & immediate counted slip strictly in Games / Competitive on VP-V
+	// (Standard, AvrSafe, and Original pathways stay 100% untouched).
+	const VpSkeleton::Admission::LatencyMode latencyMode = s->EffectiveLatencyMode();
+	if (VpQueueTiming::IsLowLatencyMode(latencyMode))
+	{
+		const bool disc = s->lowLatencyDiscontinuityPending.exchange(false, std::memory_order_acq_rel) ||
+			frame.IsSourceDiscontinuity() || rs.m_currentFrameMeta.fileDiscontinuity;
+		if (disc)
+		{
+			s->lowLatencyScheduler.OnDiscontinuity();
+			s->llHasPtsToQpcOffset = false;
+			s->llPtsToQpcOffsetSec = 0.0;
+			rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+		}
+		VpQueueTiming::LowLatency::FrameInput llin;
+		LARGE_INTEGER llFreq{};
+		const bool hasQpcFreq = QueryPerformanceFrequency(&llFreq) && llFreq.QuadPart > 0;
+		const double qpcFreq = hasQpcFreq ? static_cast<double>(llFreq.QuadPart) : 0.0;
+		const int64_t arrivalQpc = rs.m_currentFrameMeta.arrivalQpc;
+		const bool hasArrivalQpc = hasQpcFreq && arrivalQpc > 0;
+		const double arrivalSec = hasArrivalQpc ? (static_cast<double>(arrivalQpc) / qpcFreq) : 0.0;
+		// Put sourceTimeSeconds and arrivalTimeSeconds strictly on the SAME monotonic QPC epoch:
+		// for capture hardware PTS, capture the fixed (arrival0 - rawPts0) offset once per anchor so
+		// sourceTimeSeconds(k) - sourceTimeSeconds(0) == rawPts(k) - rawPts(0) (zero arrival jitter
+		// in vsync assignment) while targetVsyncTimeSeconds - arrivalTimeSeconds stays well-defined.
+		if (rs.m_currentFrameMeta.fileFrame)
+		{
+			llin.sourceTimeSeconds = rawPts;
+			llin.hasArrivalTime = hasArrivalQpc;
+			llin.arrivalTimeSeconds = arrivalSec;
+		}
+		else if (hasArrivalQpc)
+		{
+			if (!s->llHasPtsToQpcOffset)
+			{
+				s->llPtsToQpcOffsetSec = arrivalSec - rawPts;
+				s->llHasPtsToQpcOffset = true;
+			}
+			llin.sourceTimeSeconds = rawPts + s->llPtsToQpcOffsetSec;
+			llin.hasArrivalTime = true;
+			llin.arrivalTimeSeconds = arrivalSec;
+		}
+		else
+		{
+			llin.sourceTimeSeconds = rawPts;
+			llin.hasArrivalTime = false;
+		}
+		llin.sourceRateHz = contentHz;
+		llin.displayRateHz = s->TimelineDisplayHz();
+		llin.mode = latencyMode;
+		llin.currentQueueDepth = queueDepthAfterDequeue;
+		const VpQueueTiming::LowLatency::ScheduleDecision dec = s->lowLatencyScheduler.ScheduleFrame(llin);
+		s->lastLowLatencyDecision = dec;
+		// Publish anchored QPC grid for frame-K-specific bounded dequeue pacing in QueueDelayHold.inl.
+		{
+			ImplState::LowLatencyPaceAnchor nextAnchor;
+			const double ticksPerSec = (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+				? static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond())
+				: 0.0;
+			if (dec.valid && hasArrivalQpc && ticksPerSec > 0.0 && !rs.m_currentFrameMeta.fileFrame && s->llHasPtsToQpcOffset)
+			{
+				nextAnchor.valid = true;
+				nextAnchor.anchorSourceQpcSec = llin.sourceTimeSeconds;
+				nextAnchor.anchorVsyncQpcSec = dec.targetVsyncTimeSeconds;
+				nextAnchor.ptsToQpcOffsetSec = s->llPtsToQpcOffsetSec;
+				nextAnchor.hasPtsOffset = true;
+				nextAnchor.maxHoldBoundSec = dec.maxHoldBoundSeconds;
+				nextAnchor.ticksPerSec = ticksPerSec;
+			}
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = nextAnchor;
+		}
+		// Wire repeatPriorVsyncs -> DXGI Present(1 + repeatPriorVsyncs) without tearing; NEVER Present(0).
+		s->lastLowLatencyRepeatVsyncs.store(
+			(dec.valid && !dec.dropFrame) ? dec.repeatPriorVsyncs : 0u,
+			std::memory_order_release);
+		// Wire immediate drop slip: drop 1 waiting source frame from m_frameQueue (or next enqueued frame in 0-depth Competitive).
+		if (dec.valid && dec.dropFrame && !rs.m_currentFrameMeta.fileFrame)
+		{
+			bool droppedNow = false;
+			{
+				std::lock_guard<std::mutex> queueLock(r.m_queueMutex);
+				if (!r.m_frameQueue.empty())
+				{
+					auto dropped = std::move(r.m_frameQueue.front());
+					r.m_frameQueue.pop_front();
+					rs.m_frameMeta.erase(dropped.sourceSequence);
+					r.m_activePictureTimeline.MarkDiscarded(
+						dropped.activePictureIdentity,
+						dropped.frame.GetCounter(),
+						ActivePictureDiscardReason::BacklogRecovery);
+					dropped.frame.SourceBufferRelease();
+					r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+					droppedNow = true;
+				}
+			}
+			if (droppedNow)
+				rs.m_fileSlotGate.Notify();
+			else
+				rs.m_pendingLowLatencyDrop.store(true, std::memory_order_release);
+		}
+		const bool hiccupDisabled = s->vpvSettings.interpolationFillGaps;
+		const bool tdDisabled = (latencyMode == VpSkeleton::Admission::LatencyMode::Competitive) ||
+			!s->vpvSettings.tdGamesMode;
+		const bool motionDisabled = (latencyMode == VpSkeleton::Admission::LatencyMode::Competitive);
+		s->SyncFallback(VpQueueTiming::LowLatency::ModeFallbackDecision(
+			latencyMode, hiccupDisabled, tdDisabled, motionDisabled));
+		s->SyncFallback(s->lowLatencyScheduler.SlipFallback());
+		const std::string ctrlLine = s->lowLatencyScheduler.CtrlILine(latencyMode);
+		{
+			std::lock_guard<std::mutex> guard(s->lowLatencyStatusMutex);
+			s->lowLatencyStatus = ctrlLine;
+		}
+	}
 }
 
 // VPV-GATED
@@ -4297,8 +4738,7 @@ void VpvHostAccess::OnEntrance(
 			convertedPayloadPtr);
 	ImplState& s = VpvHostStore::ImplOf(h);
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
-	Vpv::RenderParameters::ApplyDisplayBitDepthOverride(
-		s.activeSettings.displayBitDepth, target.repr);
+	s.ResolveAndApplyOutputDepth(target, nullptr);
 
 	// L2 stage A mark: everything since the dequeue (scene analysis, the raw / DV upload, the settings) is charged here.
 	s.shaderCompile.Mark(s.cache, "before entrance (dequeue, upload, scene analysis)");
@@ -4344,6 +4784,14 @@ void VpvHostAccess::OnEntrance(
 	const int width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
 	const int height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
 	const double nominalSourceRateHz = s.SourceRateHz(state);
+	if (s.grainSeparationHost.Active())
+	{
+		s.OfferGrainSeparationFrame(
+			renderImage,
+			sourceSequence,
+			nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz,
+			videoFrame.IsSourceDiscontinuity());
+	}
 	RendererExtension::NotifyEntrance(
 		&s,
 		static_cast<int64_t>(sourceSequence),
@@ -4418,6 +4866,12 @@ unsigned int VpvHostAccess::PlanPresentInterval(void* h)
 	if (originalPathway)
 		return 1u;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	if (VpQueueTiming::IsLowLatencyMode(s.EffectiveLatencyMode()))
+	{
+		// NEVER return 0u (Present(0) tears); hold prior frame on repeat slip via valid DXGI interval [1..4].
+		const uint32_t repeatExtra = s.lastLowLatencyRepeatVsyncs.exchange(0u, std::memory_order_acq_rel);
+		return static_cast<unsigned int>(1u + (std::min)(repeatExtra, 3u));
+	}
 	RendererExtension::PresentPlan plan;
 	plan.presenter = &s.renderAheadPresenter;
 	RendererExtension::PlanPresent(&s, plan);
@@ -4501,6 +4955,9 @@ void VpvHostAccess::AfterPresent(
 		extrasFrame.workMs = workMs;
 		extrasFrame.nextFrameArrived = &nextFrameArrived;
 		extrasFrame.swapEndQpc = swapEndQpc;
+		FastObjects::FastObjectTrackSet extrasFastObjects;
+		if (s.fastObjectsHost.Active() && s.fastObjectsHost.TrackSetForFrame(sourceSequence, extrasFastObjects))
+			extrasFrame.fastObjects = &extrasFastObjects;
 		s.diagExtrasCounter = s.currentFrameCounter;
 		s.diagExtrasSequence = sourceSequence;
 		s.dejudderExtrasSpentTime = VpvLvrHelpers::PresentDejudderExtrasImpl(s, extrasFrame);
@@ -4723,7 +5180,8 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 			s.pipelineSlots.ApplyOriginalPathway();
 	}
 	s.diagRendererGeneration = r.m_callbackGeneration;
-	s.lowLatencyQueueActive.store(rs.m_lowLatencyQueue, std::memory_order_release);
+	s.queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
+	s.SyncEffectiveLowLatency();
 	DiagnosticHistory::Global().RecordDecision(
 		"renderer-build",
 		"renderer constructed",
@@ -4849,10 +5307,20 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+	rs.ClearPendingHdr10Plus();
+	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s.get());
 		s->motionLastStateReset.store(true, std::memory_order_release);
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->grainSeparationHost.ForgetHistory(s.get());
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
@@ -4866,9 +5334,19 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+	rs.ClearPendingHdr10Plus();
+	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
 	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s.get());
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->grainSeparationHost.ForgetHistory(s.get());
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
 			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
@@ -4878,7 +5356,16 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 {
 	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
+	{
+		s->InvalidateOutputDepthCache();
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
 		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::DisplayChange, s.get());
+	}
 }
 
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
@@ -5337,7 +5824,10 @@ void VpvHostAccess::OnApplyApplicationState(
 			!candidateVpv.pipelineOriginalPathway &&
 			Vpv::ProfileQueueAdvice::ForSnapshot(snapshot, &activeRuleVars).queue.lowLatencyPath;
 		if (s)
-			s->lowLatencyQueueActive.store(rs.m_lowLatencyQueue, std::memory_order_release);
+		{
+			s->queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
+			s->SyncEffectiveLowLatency();
+		}
 	}
 }
 

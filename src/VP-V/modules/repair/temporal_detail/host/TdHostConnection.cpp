@@ -8,10 +8,12 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/config/VpvTdV2Settings.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternView.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace TdV2
@@ -219,6 +221,7 @@ namespace TdV2
 		declaredHost_ = nullptr;
 		declaredDemand_ = nullptr;
 		faceDeclared_ = false;
+		aheadDeclared_ = 0;
 		declaredErasures_ = 0;
 	}
 
@@ -229,6 +232,7 @@ namespace TdV2
 		Withdraw();
 		const bool wasActive = active_.exchange(false);
 		mode_ = Mode::Off;
+		usableLeadE_ = 0;
 		input_ = TdHostFrameInput();
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
@@ -249,18 +253,20 @@ namespace TdV2
 			Release();
 	}
 
-	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted)
+	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, uint16_t requestedAhead)
 	{
 		if (demand == nullptr || f.host == nullptr)
 			return;
 		const uint64_t erasures = demand->ExternalErasures(f.host);
-		if (declaredHost_ == f.host && declaredDemand_ == demand && faceDeclared_ == faceWanted && declaredErasures_ == erasures)
+		if (declaredHost_ == f.host && declaredDemand_ == demand && faceDeclared_ == faceWanted &&
+			aheadDeclared_ == requestedAhead && declaredErasures_ == erasures)
 			return;
 		if (declaredHost_ != nullptr)
-			Withdraw();   // another renderer, another face state, or an erased entry: one entry per module, never a dangling owner
+			Withdraw();   // another renderer, another face/ahead state, or an erased entry: one entry per module, never a dangling owner
 		VpSkeleton::ConsumerDecl d;
 		d.id = kConsumerId;
-		d.name = "temporal detail (shared products read path)";
+		d.name = "temporal detail";
+		d.aheadDepth = static_cast<uint8_t>((std::min<uint16_t>)(requestedAhead, VpSkeleton::kAheadCeiling));
 		VpSkeleton::AddConsume(d, VpSkeleton::kQualityPattern, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kCodingEvidence, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kFocusMap, 0);
@@ -270,11 +276,14 @@ namespace TdV2
 		consumers.push_back(d);
 		consumers.push_back(CameraLink::DeclarationOf(CameraLink::CameraConsumer::TemporalDetail));
 		const uint64_t before = demand->ExternalErasures(f.host);   // read BEFORE the declaration: an erase that races it moves the count
-		demand->SetRaisingExternalDemand(f.host, this, consumers, std::vector<VpSkeleton::ProductId>(), std::string("temporal detail"));
+		demand->SetRaisingExternalDemandWithAhead(
+			f.host, this, consumers, std::vector<VpSkeleton::ProductId>(),
+			std::string("temporal detail"), requestedAhead, "temporal detail");
 		declaredHost_ = f.host;
 		declaredDemand_ = demand;
 		demandInjected_ = f.demand != nullptr;
 		faceDeclared_ = faceWanted;
+		aheadDeclared_ = requestedAhead;
 		declaredErasures_ = before;
 		++declarations_;
 	}
@@ -343,6 +352,96 @@ namespace TdV2
 		input_.hasFocus = focus.produced;
 		input_.focusChange = focus.focusChange;
 
+		// Wave B: Fast Objects / Sports Ball protection mask (TD-36/TD-37; covers Valid/Predicted/Uncertain/Coasting, never Clutter).
+		// Strictly requires exact frame match (Audit L1/L2), finite geometry, crop-origin alignment, and lazy allocation.
+		size_t fastObjProtectedCells = 0;
+		if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
+			f.fastObjects->frameIndex == f.seq && input_.grid.Valid())
+		{
+			const float cropX = std::isfinite(f.cropOriginX) ? f.cropOriginX : 0.0f;
+			const float cropY = std::isfinite(f.cropOriginY) ? f.cropOriginY : 0.0f;
+			const float cellPxX = static_cast<float>(QualityPattern::kBlockGridCellEdge);
+			const float cellPxY = static_cast<float>(QualityPattern::kBlockGridCellEdge);
+			const float cellHalfDiag = 0.5f * std::hypot(cellPxX, cellPxY);
+			const uint32_t trackCount = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
+			CellMask foMask;
+			for (uint32_t ti = 0; ti < trackCount; ++ti)
+			{
+				const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
+				if (!FastObjects::IsProtectableTrack(trk))
+					continue;
+				if (!std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
+					!std::isfinite(trk.radiusPx) || !std::isfinite(trk.posSigmaPx))
+					continue;
+				const bool hasCap = std::isfinite(trk.disocclusionCapsule.radiusPx) && trk.disocclusionCapsule.radiusPx > 0.0f &&
+					std::isfinite(trk.disocclusionCapsule.x0) && std::isfinite(trk.disocclusionCapsule.y0) &&
+					std::isfinite(trk.disocclusionCapsule.x1) && std::isfinite(trk.disocclusionCapsule.y1);
+				if (trk.hasImpulse && (!std::isfinite(trk.impulseX) || !std::isfinite(trk.impulseY)))
+					continue;
+				if (foMask.cells.empty())
+				{
+					foMask.cellsW = input_.grid.cellsW;
+					foMask.cellsH = input_.grid.cellsH;
+					foMask.cells.assign(input_.grid.Cells(), uint8_t(0));
+				}
+				const float d = 2.0f + 3.0f * (std::max)(trk.posSigmaPx, 0.0f) + cellHalfDiag;
+				const float r = (std::max)(trk.radiusPx, 1.0f);
+				const float capR = hasCap ? (std::max)(trk.disocclusionCapsule.radiusPx, r) : r;
+				float minX = trk.cx - r - d;
+				float maxX = trk.cx + r + d;
+				float minY = trk.cy - r - d;
+				float maxY = trk.cy + r + d;
+				if (hasCap)
+				{
+					minX = (std::min)(minX, (std::min)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) - capR - d);
+					maxX = (std::max)(maxX, (std::max)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) + capR + d);
+					minY = (std::min)(minY, (std::min)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) - capR - d);
+					maxY = (std::max)(maxY, (std::max)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) + capR + d);
+				}
+				if (trk.hasImpulse)
+				{
+					minX = (std::min)(minX, trk.impulseX - capR - d);
+					maxX = (std::max)(maxX, trk.impulseX + capR + d);
+					minY = (std::min)(minY, trk.impulseY - capR - d);
+					maxY = (std::max)(maxY, trk.impulseY + capR + d);
+				}
+				if (!trk.maskBox.Empty())
+				{
+					minX = (std::min)(minX, static_cast<float>(trk.maskBox.left) - d);
+					maxX = (std::max)(maxX, static_cast<float>(trk.maskBox.right) + d);
+					minY = (std::min)(minY, static_cast<float>(trk.maskBox.top) - d);
+					maxY = (std::max)(maxY, static_cast<float>(trk.maskBox.bottom) + d);
+				}
+				// Translate full-frame source coordinates into delivered crop-relative TD cell grid.
+				const int cx0 = (std::max)(0, static_cast<int>(std::floor((minX - cropX) / cellPxX)));
+				const int cy0 = (std::max)(0, static_cast<int>(std::floor((minY - cropY) / cellPxY)));
+				const int cx1 = (std::min)(input_.grid.cellsW - 1, static_cast<int>(std::floor((maxX - cropX) / cellPxX)));
+				const int cy1 = (std::min)(input_.grid.cellsH - 1, static_cast<int>(std::floor((maxY - cropY) / cellPxY)));
+				for (int cy = cy0; cy <= cy1; ++cy)
+				{
+					const float py = cropY + (static_cast<float>(cy) + 0.5f) * cellPxY;
+					for (int cx = cx0; cx <= cx1; ++cx)
+					{
+						const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(input_.grid.cellsW) + static_cast<size_t>(cx);
+						if (foMask.cells[idx] != 0u)
+							continue;
+						const float px = cropX + (static_cast<float>(cx) + 0.5f) * cellPxX;
+						if (FastObjects::IsProtectedForTemporalDetail(*f.fastObjects, px, py, 2.0f + cellHalfDiag))
+						{
+							foMask.cells[idx] = 1u;
+							++fastObjProtectedCells;
+						}
+					}
+				}
+			}
+			if (fastObjProtectedCells > 0u)
+			{
+				input_.hasFastObjectMask = true;
+				input_.fastObjectMask = std::move(foMask);
+				standIns_.Engage(StandInKind::FastObjectMaskActive, "fast objects: protecting moving ball cells");
+			}
+		}
+
 		LiveTdProductInputs in;
 		in.settings = rs;
 		in.originalPathway = false;
@@ -353,15 +452,53 @@ namespace TdV2
 		in.wiredToLiveRenderer = true;
 		snapshot_ = BuildLiveTdProductSnapshot(in);
 
+		const int requestedAhead = f.backwardOnly ? 0 : ClampLookaheadFrames(rs.lookaheadFrames);
+		int usableLead = 0;
+		std::string boundBy;
+		if (f.backwardOnly)
+		{
+			usableLead = 0;
+			boundBy = "games mode (backward-only)";
+		}
+		else
+		{
+			const VpSkeleton::QueueWindowBoard* const board = f.windowBoard != nullptr
+				? f.windowBoard
+				: (demand != nullptr ? demand->WindowBoardOf(f.host) : nullptr);
+			VpSkeleton::QueueWindow window;
+			if (board != nullptr && board->Read(&window))
+			{
+				usableLead = (std::min)(requestedAhead, static_cast<int>(window.aheadCompute));
+				if (usableLead < requestedAhead)
+				{
+					if (window.aheadBinding == VpSkeleton::AheadBinding::Budget)
+						boundBy = "budget";
+					else if (window.aheadBinding == VpSkeleton::AheadBinding::Ceiling)
+						boundBy = "ceiling";
+					else
+						boundBy = "queue/budget";
+				}
+			}
+			else
+			{
+				usableLead = 0;
+				boundBy = "queue/budget";
+			}
+		}
+		usableLeadE_ = usableLead;
+
 		TdCtrlIStatusInput st;
 		st.settings = rs;
 		st.originalPathway = false;
 		st.wiredToLiveRenderer = true;
-		st.usableLeadE = 0;   // the read path asks for no look-ahead lead (aheadDepth 0)
+		st.usableLeadE = usableLeadE_;
+		st.aheadBoundBy = boundBy;
 		st.standIns = &standIns_;
 		status_ = FormatTdCtrlIStatus(st);
 		status_ += std::string(" | products: ") + QualityPattern::StatusText(view) + ", coding evidence: " +
 			(in.codingEvidenceValid ? "available" : "absent") + ", " + focus.note + ", " + face.note;
+		if (fastObjProtectedCells > 0u)
+			status_ += ", fast objects: " + std::to_string(fastObjProtectedCells) + " cells protected";
 		if (demand == nullptr)
 		{
 			status_ += " | no skeleton module: the shared products are unavailable";
@@ -376,7 +513,9 @@ namespace TdV2
 
 	void TdHostConnection::OnFrameLive(const Frame& f)
 	{
-		const TdV2RuntimeSettings rs = f.settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*f.settings) : TdV2RuntimeSettings();
+		TdV2RuntimeSettings rs = f.settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*f.settings) : TdV2RuntimeSettings();
+		if (f.lookaheadFrames != 0)
+			rs.lookaheadFrames = ClampLookaheadFrames(f.lookaheadFrames);
 		const Config config = BuildTdV2Config(rs, f.originalPathway);   // Original -> Mode::Off
 		const TdDependencyActivation dep = ResolveTdDependencies(rs, f.originalPathway, true);
 		if (f.settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane)
@@ -390,7 +529,8 @@ namespace TdV2
 			TdProducts::AddRequestingHost();   // once per activation; Release() takes it back
 		mode_ = rs.mode;
 		standIns_.Reset();
-		EnsureDemand(f, demand, faceWanted);
+		const uint16_t requestedAhead = f.backwardOnly ? 0u : static_cast<uint16_t>(rs.lookaheadFrames);
+		EnsureDemand(f, demand, faceWanted, requestedAhead);
 		ReadProducts(f, demand, faceWanted, rs);
 		PublishStatus();
 	}

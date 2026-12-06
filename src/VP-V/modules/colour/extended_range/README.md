@@ -121,7 +121,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `extended_range_more_cases`.
 - Tiers: always on.
-- VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
+- VP-V page, Colour tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `BTB/WTW: clipped (<reason>)`.
 

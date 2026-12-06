@@ -22,6 +22,11 @@
     "src/VP-V/modules/colour/display_mapping/DvDisplayProfileAdapter.cpp",
     "src/VP-V/modules/colour/display_mapping/ContrastRecoveryWarmup.h",
     "src/VP-V/modules/colour/display_mapping/ContrastRecoveryWarmupJob.h",
+    "src/VP-V/modules/colour/display_mapping/Hdr10PlusParser.h",
+    "src/VP-V/modules/colour/display_mapping/Hdr10PlusParser.cpp",
+    "src/VP-V/modules/colour/display_mapping/Hdr10PlusCurve.h",
+    "src/VP-V/modules/colour/display_mapping/Hdr10PlusCurve.cpp",
+    "src/VP-V/modules/colour/display_mapping/Hdr10PlusDtmFallback.h",
     "src/VP-V/modules/colour/display_mapping/tests/DvTestFixtures.h"
   ],
   "components": {

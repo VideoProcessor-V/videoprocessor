@@ -109,8 +109,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `appearance`, `appearance_honour_l11`, `appearance_room`, `appearance_screen_white_measured`, `appearance_screen_white_nits`, `appearance_strength`, `dv_l11_whitepoint`.
 - Tiers: every tier when on (cost ~0).
-- VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
-- Listed under the tier: `dv_l11_whitepoint`, `appearance`, `appearance_room`, `appearance_screen_white_measured`, `appearance_honour_l11`.
+- VP-V page, Colour tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `dv_l11_whitepoint`, `appearance`, `appearance_room`, `appearance_screen_white_measured`, `appearance_honour_l11`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `Colour appearance (shader missing: shaders\vp_cam16_appearance.glsl did not load)`.
 

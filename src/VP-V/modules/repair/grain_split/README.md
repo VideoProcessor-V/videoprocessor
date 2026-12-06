@@ -70,7 +70,11 @@ Computed once per frame; readers never recompute it.
 
 ## Settings
 
-None. The split's law is fixed (texture_restore's constants); readers choose what they do with it.
+| Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
+|---|---|---|---|---|---|---|---|---|
+| `grain_separation` | profile ([vprenderer.Default] and matching profiles) | enum | off, auto, full, lean, minimal (aliases: 8+4, 8, 6) | off | VP-V > Repair > Main > Grain separation | Original pathway sets `off` (ADR-0019) | Live multi-frame temporal grain separation (up to 8 back + 4 ahead neighbours); `auto` starts at Full and steps down visibly (`grain_separation_stepdown`: Full -> Lean -> Minimal -> Off) under GPU overload, clamping ahead depth visibly (`grain_separation_queue_clamp`) on shallow/low-latency queues; `off` uses the single-frame path with zero extra GPU passes | not tiered |
+| `grain_separation_stepdown_share` | profile ([vprenderer.Default] and matching profiles) | int | 1 - 50 (%) | 12 | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `12` | Auto-mode GPU budget share threshold (percent of measured source period) sustained for 2 s before stepping down one tier, returning after 10 s below 10/12 of the threshold; locked when `grain_separation = off` | not tiered |
+| `grain_sep_repeat_gate` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off | auto | VP-V > Repair > Advanced > Grain separation: tuning | Original pathway resets to `auto` | Filters repeated cadence frames out of the temporal grain window (`auto`); turning `off` engages visible fallback `grain_sep_repeat_gate`; locked when `grain_separation = off` | not tiered |
 
 Band memo (band_memo): Settings: none. It adds no setting; it reads the same fixed law.
 

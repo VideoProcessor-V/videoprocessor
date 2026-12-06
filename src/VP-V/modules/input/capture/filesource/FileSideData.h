@@ -23,6 +23,7 @@
 #include <Windows.h>
 
 #include <HDRData.h>
+#include <VP-V/core/lib/Hdr10PlusMetadata.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 
 namespace FileSideData
@@ -59,40 +60,11 @@ namespace FileSideData
 	ParseResult ParseContentLightLevel(const GUID& type, const BYTE* data, size_t size, HDRData& hdr);
 
 	// ---------------------------------------------------------------
-	// HDR10+ (SMPTE ST 2094-40) dynamic metadata, kept for later use.
-	// VP does not consume it yet; the fields chosen are what libplacebo's
-	// pl_hdr_metadata takes (scene_max[3], scene_avg, ootf target / knee /
-	// Bezier anchors) for PL_HDR_METADATA_HDR10PLUS tone mapping.
+	// HDR10+ (SMPTE ST 2094-40) dynamic metadata: aliases the one
+	// canonical ::Hdr10PlusMetadata struct (core/lib/Hdr10PlusMetadata.h)
+	// shared with Hdr10PlusParser, SceneDescriptor, and MappingPolicy.
 	// ---------------------------------------------------------------
-	struct Hdr10PlusMetadata
-	{
-		bool valid = false;
-		bool hasIdentification = false; // false for the legacy GUID
-		uint32_t countryCode = 0;        // itu_t_t35_country_code (0xB5 = USA)
-		uint32_t applicationVersion = 0;
-		uint32_t numWindows = 0;         // 1..3; only window 0 (the full frame) is kept
-		// Window 0. LAV normalises the rationals: maxscl / average_maxrgb are
-		// linear light in [0, 1] of 10000 cd/m2; the *Nits copies are scaled.
-		double maxScl[3] = {};
-		double averageMaxRgb = 0.0;
-		double sceneMaxNits[3] = {};
-		double sceneAvgNits = 0.0;
-		uint32_t numPercentiles = 0;     // <= 15
-		uint32_t percentilePercentage[15] = {};
-		double percentile[15] = {};      // linear [0, 1] of 10000 cd/m2
-		double fractionBrightPixels = 0.0;
-		bool toneMapping = false;        // tone_mapping_flag
-		double kneePointX = 0.0;         // [0, 1]
-		double kneePointY = 0.0;
-		uint32_t numBezierAnchors = 0;   // <= 15
-		double bezierAnchors[15] = {};
-		bool colorSaturationMapping = false;
-		double colorSaturationWeight = 0.0;
-		// Display the grade targets (cd/m2).
-		double targetedSystemDisplayMaximumLuminance = 0.0;
-		bool targetedSystemDisplayActualPeakLuminanceFlag = false;
-		bool masteringDisplayActualPeakLuminanceFlag = false;
-	};
+	using ::Hdr10PlusMetadata;
 
 	// IID_MediaSideDataHDR10Plus (current) or LegacyHdr10PlusGuid().
 	ParseResult ParseHdr10Plus(const GUID& type, const BYTE* data, size_t size, Hdr10PlusMetadata& out);
