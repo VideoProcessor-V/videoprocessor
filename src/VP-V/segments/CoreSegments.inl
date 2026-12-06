@@ -82,6 +82,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		appliedTemporalDither.clear();
 		appliedCustomShaderParams.reset();
 		dynamicDrive.Release();
+		outputColour.ReleaseGpu();
 		sdrToneShape.Clear();
 		sdrToneShapeConfigured = false;
 		dvStage.ReleaseHooks();
