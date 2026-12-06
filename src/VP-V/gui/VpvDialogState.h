@@ -110,6 +110,7 @@ struct DialogState
 	const void* dvTunnelTakeBackRenderer = nullptr;
 	uint64_t dvTunnelTakeBackHeldFrames = 0;
 	std::string dvTunnelHandoffReason;
+	std::string lastDvTunnelDiagnostic;
 
 	// Report-a-problem and diagnostic history state
 	StateReportSettings::Settings stateReportSettings;

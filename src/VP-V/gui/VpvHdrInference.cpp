@@ -806,6 +806,7 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 				s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 			}
 			s.dvTunnelHandoffProbe.store(false, std::memory_order_release);
+			s.lastDvTunnelDiagnostic.clear();
 		}
 		return;
 	}
@@ -820,6 +821,7 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 		{
 			s.dvTunnelHandedOff = false;
 			s.dvTunnelHandoffProbe.store(false, std::memory_order_release);
+			s.lastDvTunnelDiagnostic.clear();
 		}
 		return;
 	}
@@ -844,25 +846,36 @@ void EvaluateAndApplyDolbyVisionTunnel(VpvGuiInternal::DialogState& s,
 			s.dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 		}
 		s.dvTunnelHandoffProbe.store(probeHandoff, std::memory_order_release);
-		if (tunnelGate.handedOff && DolbyVisionTunnelGateWouldOpen(tunnelGate))
-		{
-			DebugLog::Log(
-				"Dolby Vision RGB tunnel: signal handed to the normal path (not a tunnel; dv_tunnel_handoff): %s",
-				s.dvTunnelHandoffReason.c_str());
-		}
 	}
+	std::string dvTunnelDiagnostic;
 	if (videoState.dolbyVisionTunnel)
 	{
 		ApplyDolbyVisionTunnelSourceState(videoState);
-		DebugLog::Log(
-			"Dolby Vision RGB tunnel: effective source %s/12-bit 4:2:2 PQ BT.2020",
-			CStringA(ToString(videoState.videoFrameEncoding)).GetString());
+		dvTunnelDiagnostic =
+			std::string("Dolby Vision RGB tunnel: effective source ") +
+			CStringA(ToString(videoState.videoFrameEncoding)).GetString() +
+			"/12-bit 4:2:2 PQ BT.2020";
+	}
+	else if (tunnelGate.handedOff && DolbyVisionTunnelGateWouldOpen(tunnelGate))
+	{
+		dvTunnelDiagnostic =
+			"Dolby Vision RGB tunnel: signal handed to the normal path (not a tunnel; dv_tunnel_handoff): " +
+			s.dvTunnelHandoffReason;
 	}
 	else if (tunnelSwitchOn && !tunnelGate.handedOff)
 	{
-		DebugLog::Log(
-			"Dolby Vision RGB tunnel: requires VP Renderer and byte-preserving ARGB/BGRA/R210 SDR capture (bytes_preserved=%d)",
-			captureState->rgbTunnelBytesPreserved ? 1 : 0);
+		dvTunnelDiagnostic =
+			std::string("Dolby Vision RGB tunnel: requires VP Renderer and byte-preserving ARGB/BGRA/R210 SDR capture (bytes_preserved=") +
+			(captureState->rgbTunnelBytesPreserved ? "1" : "0") + ")";
+	}
+	if (!s.hdrVetoPreviewing)
+	{
+		if (dvTunnelDiagnostic != s.lastDvTunnelDiagnostic)
+		{
+			if (!dvTunnelDiagnostic.empty())
+				DebugLog::Log("%s", dvTunnelDiagnostic.c_str());
+			s.lastDvTunnelDiagnostic = dvTunnelDiagnostic;
+		}
 	}
 }
 

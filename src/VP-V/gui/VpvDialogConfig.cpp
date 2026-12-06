@@ -374,6 +374,8 @@ void PublishDelta6RuntimeSettings(VpvGuiInternal::DialogState& s,
 		ConfigureAmbientSensor(s);
 		if (originalPath)
 			s.ambientValue.clear();
+		else if (s.ambientValue.empty() && s.ambientConfigured.mode != Ambient::Mode::Off)
+			UpdateAmbient(s, "ambient-settings", host.refreshProfiles);
 	}
 	if (s.stagedDelta6.queueAutoReset != s.queueAutoResetConfigured)
 	{

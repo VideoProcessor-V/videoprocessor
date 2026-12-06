@@ -848,10 +848,46 @@ struct VpvGuiHost::Detail
 		return ctx;
 	}
 
+	static bool IsBillNewLldvCandidateSignal(const VideoState* capture)
+	{
+		return capture != nullptr &&
+			capture->valid &&
+			!capture->exactSignal &&
+			capture->colorspace == ColorSpace::BT_2020 &&
+			capture->eotf == EOTF::SDR &&
+			!capture->hdrData;
+	}
+
+	static void SuppressBillLldvConfirmationIfNeeded(CVideoProcessorDlg& dlg,
+		const VpvGuiInternal::DialogState& state)
+	{
+		if (state.dvTunnelOriginalPathway.load(std::memory_order_acquire) ||
+			!dlg.m_useNewLldvHeuristic ||
+			state.hdrInference.IsInferredPq())
+		{
+			return;
+		}
+		// Prevent Bill's independent 1.5s LLDV timer/video-state handler from overriding
+		// VP-V's eligibility gates or SDR picture veto while VP-V owns inference, without
+		// fabricating a candidate on non-candidate signals.
+		dlg.m_newLldvCandidateConfirmed = false;
+		if (IsBillNewLldvCandidateSignal(dlg.m_captureDeviceVideoState.p))
+		{
+			dlg.m_newLldvCandidateActive = true;
+			dlg.m_newLldvCandidateSince = ::GetTickCount();
+		}
+		else
+		{
+			dlg.m_newLldvCandidateActive = false;
+			dlg.m_newLldvCandidateSince = 0;
+		}
+	}
+
 	static bool ReconcileHdrInferenceAndTunnel(CVideoProcessorDlg& dlg,
 		VpvGuiInternal::DialogState& state,
 		bool callBuildPushFirst,
-		bool allowLldvRestart)
+		bool allowLldvRestart,
+		bool* stateAdjustedOut = nullptr)
 	{
 		const VideoState* const capture = dlg.m_captureDeviceVideoState.p;
 		const bool originalPath = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
@@ -899,10 +935,15 @@ struct VpvGuiHost::Detail
 		else
 		{
 			dlg.m_newLldvCandidateConfirmed = false;
-			if (state.hdrInference.State() == HdrInferenceState::VetoedSdr)
+			if (IsBillNewLldvCandidateSignal(capture))
 			{
 				dlg.m_newLldvCandidateActive = true;
 				dlg.m_newLldvCandidateSince = ::GetTickCount();
+			}
+			else
+			{
+				dlg.m_newLldvCandidateActive = false;
+				dlg.m_newLldvCandidateSince = 0;
 			}
 		}
 
@@ -994,6 +1035,12 @@ struct VpvGuiHost::Detail
 
 		if (needsPush)
 		{
+			const bool videoStateChanged =
+				adjusted->eotf != dlg.m_builtVideoState->eotf ||
+				adjusted->colorspace != dlg.m_builtVideoState->colorspace ||
+				adjusted->dolbyVisionTunnel != dlg.m_builtVideoState->dolbyVisionTunnel;
+			if (stateAdjustedOut && videoStateChanged)
+				*stateAdjustedOut = true;
 			dlg.m_builtVideoState = adjusted;
 			dlg.m_lastEffectiveEotf = adjusted->eotf;
 			if (::IsWindow(dlg.m_videoEotfText.GetSafeHwnd()))
@@ -1023,14 +1070,15 @@ struct VpvGuiHost::Detail
 
 	static VpvGui::HdrVetoUiCallbacks BuildHdrCallbacks(CVideoProcessorDlg& dlg,
 		VpvGuiInternal::DialogState& state,
-		const std::shared_ptr<IVideoRenderer>& liveRenderer)
+		const std::shared_ptr<IVideoRenderer>& liveRenderer,
+		bool* stateAdjustedOut = nullptr)
 	{
 		VpvGui::HdrVetoUiCallbacks cb;
 		cb.renderer = liveRenderer.get();
 		cb.rendererState = dlg.m_rendererState;
-		cb.buildPushVideoState = [&dlg, &state]()
+		cb.buildPushVideoState = [&dlg, &state, stateAdjustedOut]()
 		{
-			return Detail::ReconcileHdrInferenceAndTunnel(dlg, state, true, false);
+			return Detail::ReconcileHdrInferenceAndTunnel(dlg, state, true, false, stateAdjustedOut);
 		};
 		cb.buildHdrVetoSdrState = [&dlg]() -> VideoStateComPtr
 		{
@@ -1204,7 +1252,10 @@ struct VpvGuiHost::Detail
 		};
 		VpvGui::PublishDelta6RuntimeSettings(state, host);
 		VpvGui::UpdateHdrVetoMeasurement(state, BuildHdrContext(dlg, state));
-		ReconcileHdrInferenceAndTunnel(dlg, state, false, false);
+		bool stateAdjusted = false;
+		ReconcileHdrInferenceAndTunnel(dlg, state, false, false, &stateAdjusted);
+		if (stateAdjusted)
+			dlg.RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
 		ReloadVpvAccelerators(config, state.vpvAccelerators);
 		SyncVpvGlobalShortcuts(dlg, state);
 		if (!state.dvTunnelOriginalPathway.load(std::memory_order_acquire))
@@ -1458,13 +1509,19 @@ struct VpvGuiHost::Detail
 			VpvGui::UpdateIntentInterpreter(*state, liveRenderer.get(), dlg.m_rendererState);
 
 			const bool hdrInferredBefore = state->hdrInferredApplied;
+			bool stateAdjusted = false;
 			const auto hdrCtx = BuildHdrContext(dlg, *state);
-			const auto hdrCb = BuildHdrCallbacks(dlg, *state, liveRenderer);
+			const auto hdrCb = BuildHdrCallbacks(dlg, *state, liveRenderer, &stateAdjusted);
 			const bool newlyInferred =
 				VpvGui::PollHdrInferenceCandidateOnTimer(*state, hdrCtx, hdrCb);
-			ReconcileHdrInferenceAndTunnel(dlg, *state, newlyInferred, newlyInferred);
+			ReconcileHdrInferenceAndTunnel(dlg, *state, newlyInferred, newlyInferred, &stateAdjusted);
 			if (state->hdrInferredApplied != hdrInferredBefore)
 				RefreshProfilesForRuleVariables(dlg, *state, "hdr-inferred");
+			else if (stateAdjusted)
+			{
+				dlg.RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+				SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
+			}
 		}
 		else
 		{
@@ -1626,12 +1683,18 @@ struct VpvGuiHost::Detail
 			if (const auto state = VpvGuiInternal::FindState(dlg))
 			{
 				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
 				const auto liveRenderer = LoadLiveRenderer(*dlg);
 				const LRESULT res = VpvGui::HandleHdrInferencePictureMessage(*state, wParam,
 					BuildHdrContext(*dlg, *state),
-					BuildHdrCallbacks(*dlg, *state, liveRenderer));
+					BuildHdrCallbacks(*dlg, *state, liveRenderer, &stateAdjusted));
 				if (state->hdrInferredApplied != hdrBefore)
 					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg->RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					SyncQueueDelayBudget(*dlg, *state, liveRenderer.get());
+				}
 				return res;
 			}
 			return 0;
@@ -1639,12 +1702,18 @@ struct VpvGuiHost::Detail
 			if (const auto state = VpvGuiInternal::FindState(dlg))
 			{
 				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
 				const auto liveRenderer = LoadLiveRenderer(*dlg);
 				const LRESULT res = VpvGui::HandleDvTunnelHandoffMessage(*state, wParam,
 					BuildHdrContext(*dlg, *state),
-					BuildHdrCallbacks(*dlg, *state, liveRenderer));
+					BuildHdrCallbacks(*dlg, *state, liveRenderer, &stateAdjusted));
 				if (state->hdrInferredApplied != hdrBefore)
 					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg->RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					SyncQueueDelayBudget(*dlg, *state, liveRenderer.get());
+				}
 				return res;
 			}
 			return 0;
@@ -1672,18 +1741,7 @@ struct VpvGuiHost::Detail
 			if (wParam == TIMER_ID_1SECOND)
 			{
 				if (const auto state = VpvGuiInternal::FindState(dlg))
-				{
-					if (!state->dvTunnelOriginalPathway.load(std::memory_order_acquire) &&
-						dlg->m_useNewLldvHeuristic &&
-						!state->hdrInference.IsInferredPq())
-					{
-						// Prevent Bill's independent 1.5s LLDV timer from overriding VP-V's
-						// eligibility gates or SDR picture veto while VP-V owns inference.
-						dlg->m_newLldvCandidateConfirmed = false;
-						dlg->m_newLldvCandidateActive = true;
-						dlg->m_newLldvCandidateSince = ::GetTickCount();
-					}
-				}
+					SuppressBillLldvConfirmationIfNeeded(*dlg, *state);
 				break;
 			}
 			if (wParam == CONFIGURATION_LIVE_APPLY_TIMER_ID)
@@ -1696,10 +1754,13 @@ struct VpvGuiHost::Detail
 			break;
 		case WM_MESSAGE_CAPTURE_DEVICE_VIDEO_STATE_CHANGE:
 		{
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+				SuppressBillLldvConfirmationIfNeeded(*dlg, *state);
 			const LRESULT result = ::DefSubclassProc(hwnd, message, wParam, lParam);
 			if (const auto state = VpvGuiInternal::FindState(dlg))
 			{
 				const bool hdrBefore = state->hdrInferredApplied;
+				bool stateAdjusted = false;
 				const auto hdrCtx = BuildHdrContext(*dlg, *state);
 				bool effectiveChanged = false;
 				const int eventCode = VpvGui::RefreshNewLldvCandidateEvent(*state, hdrCtx, &effectiveChanged);
@@ -1708,9 +1769,15 @@ struct VpvGuiHost::Detail
 					 (eventCode == static_cast<int>(HdrInferenceEvent::NewEpoch) &&
 					  effectiveChanged && state->hdrInference.IsInferredPq())) &&
 					VpvGui::HdrModesPermitInference(*state, hdrCtx);
-				ReconcileHdrInferenceAndTunnel(*dlg, *state, false, newlyInferred);
+				ReconcileHdrInferenceAndTunnel(*dlg, *state, false, newlyInferred, &stateAdjusted);
 				if (state->hdrInferredApplied != hdrBefore)
 					RefreshProfilesForRuleVariables(*dlg, *state, "hdr-inferred");
+				else if (stateAdjusted)
+				{
+					dlg->RefreshUnifiedProfilesForRuleContext("hdr-tunnel-reconcile");
+					const auto liveRenderer = LoadLiveRenderer(*dlg);
+					SyncQueueDelayBudget(*dlg, *state, liveRenderer.get());
+				}
 			}
 			return result;
 		}

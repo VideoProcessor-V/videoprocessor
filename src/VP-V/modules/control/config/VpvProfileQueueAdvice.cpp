@@ -433,16 +433,17 @@ namespace Vpv
 			ConfigFile vpvCfg;
 			bool usedLegacyFallback = false;
 			std::string sidecarErr;
-			bool hasEffective = config &&
-				Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, &usedLegacyFallback, &sidecarErr);
-			if (config && !hasEffective && retainedVpvConfig != nullptr)
+			bool hasEffective = false;
+			if (config && retainedVpvConfig != nullptr)
 			{
 				vpvCfg = *retainedVpvConfig;
 				hasEffective = true;
 				usedLegacyFallback = retainedIsLegacyFallback;
-				DebugLog::Log(
-					"vpv.cfg: ProfileQueueAdvice::ForSnapshot retained last-accepted sidecar config during rejected live reload (%s)",
-					sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
+			}
+			else if (config)
+			{
+				hasEffective = Vpv::SidecarConfig::LoadEffective(
+					*config, vpvCfg, &usedLegacyFallback, &sidecarErr);
 			}
 			const Vpv::ProfileRules::RuleVariables activeVars =
 				ruleVars ? *ruleVars : Vpv::ProfileRules::ActiveRuleVariables();
