@@ -2285,4 +2285,10 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
   </ItemGroup>
+  <!-- Carbon-Fix Team A (red tests): Host / Core / Control / ContrastRecoveryWarmup -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\core\tests\CarbonFixHostCoreRedTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
 </Project>
