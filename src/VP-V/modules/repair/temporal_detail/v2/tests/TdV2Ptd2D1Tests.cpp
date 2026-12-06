@@ -780,5 +780,178 @@ namespace TdV2Ptd2D1Ns
 					Msg("D1 negative control: perturbed GPU slot-2 anchor |GPU-CPU| Cb %.6f must exceed %.6f", d, bound).c_str());
 			}
 		}
+
+		// CF-1132 #8: When anchorSlotK >= 0 with readbackCellDiagnostics = false and enableGpuCounterSummary = false,
+		// TdV2ChromaGpuEngine must NOT allocate chCounterSummaryTex_ (keeping AllocatedPersistentVramBytes()
+		// <= EstimatedPersistentVramBytes(..., false, false)) while STILL executing td_v2_c1e_anchor_veto identically
+		// to the diagnostic-readback run. Negative controls: (a) enabling enableGpuCounterSummary allocates
+		// chCounterSummaryTex_ (+48 bytes), and (b) matching anchor produces different Pb output (proving veto ran).
+		BEGIN_TEST_METHOD_ATTRIBUTE(AnchorVetoSkipsCounterTextureAllocationWhenDiagnosticsDisabled)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AnchorVetoSkipsCounterTextureAllocationWhenDiagnosticsDisabled)
+		{
+			WarpCtx ctx;
+			const D1Fixture f = BuildFixture();
+			const ActiveRect codedFull = ActiveRect::Full(f.cW, f.cH);
+			const ThreeBandPlanes curBands = DecomposeActiveBands(f.curCb, codedFull, nullptr);
+			const int pbX = 1;
+			const int pbY = 3;
+			const ActiveRect rb = CellCodedRect(f, pbX, pbY);
+			TdV2Plane ancMidCb = f.ancMatchCb;
+			for (int y = rb.y0; y < rb.y1; ++y)
+			{
+				for (int x = rb.x0; x < rb.x1; ++x)
+					ancMidCb.at(x, y) -= 2.0 * curBands.M.at(x, y);
+			}
+
+			OwnedTex tCur(ctx.gpu);
+			OwnedTex tPrev(ctx.gpu);
+			OwnedTex tNext(ctx.gpu);
+			OwnedTex tAncMid(ctx.gpu);
+			OwnedTex tAncMatch(ctx.gpu);
+			OwnedTex tDelta(ctx.gpu);
+			OwnedTex tDeliv(ctx.gpu);
+			OwnedTex tMotVec(ctx.gpu);
+			OwnedTex tMotMeta(ctx.gpu);
+			OwnedTex tPrior(ctx.gpu);
+			Assert::IsTrue(UploadUvPair(ctx.gpu, tCur.tex, f.curCb, f.curCr));
+			Assert::IsTrue(UploadUvPair(ctx.gpu, tPrev.tex, f.prevCb, f.prevCr));
+			Assert::IsTrue(UploadUvPair(ctx.gpu, tNext.tex, f.nextCb, f.nextCr));
+			Assert::IsTrue(UploadUvPair(ctx.gpu, tAncMid.tex, ancMidCb, f.ancMatchCr));
+			Assert::IsTrue(UploadUvPair(ctx.gpu, tAncMatch.tex, f.ancMatchCb, f.ancMatchCr));
+
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tDelta.tex, f.cW, f.cH, fmtRG32, true, true, false, true));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tDeliv.tex, f.cW, f.cH, fmtRGBA32, true, true, false, true));
+
+			// Pre-pack GPU motion and cellPrior textures so ZERO CPU-staging persistent textures are allocated.
+			const size_t motCells = static_cast<size_t>(3 * f.cw) * static_cast<size_t>(f.ch);
+			std::vector<float> motVecBuf(motCells * 4u, 0.0f);
+			std::vector<float> motMetaBuf(motCells * 4u, 0.0f);
+			const CellMotionField* mfs[3] = { &f.prevMf, &f.nextMf, &f.zeroMf };
+			for (int slot = 0; slot < 3; ++slot)
+			{
+				const CellMotionField& mf = *mfs[slot];
+				for (int cy = 0; cy < f.ch; ++cy)
+				{
+					for (int cx = 0; cx < f.cw; ++cx)
+					{
+						const size_t srcIdx = static_cast<size_t>(cy) * static_cast<size_t>(f.cw) + static_cast<size_t>(cx);
+						const size_t dst = static_cast<size_t>(cy) * static_cast<size_t>(3 * f.cw)
+							+ static_cast<size_t>(slot * f.cw + cx);
+						motVecBuf[dst * 4u + 0u] = static_cast<float>(mf.vx[srcIdx]);
+						motVecBuf[dst * 4u + 1u] = static_cast<float>(mf.vy[srcIdx]);
+						motVecBuf[dst * 4u + 2u] = static_cast<float>(mf.camVx[srcIdx]);
+						motVecBuf[dst * 4u + 3u] = static_cast<float>(mf.camVy[srcIdx]);
+						motMetaBuf[dst * 4u + 0u] = static_cast<float>(static_cast<int>(mf.cls[srcIdx]));
+						motMetaBuf[dst * 4u + 1u] = mf.valid[srcIdx] ? 1.0f : 0.0f;
+						motMetaBuf[dst * 4u + 2u] = mf.confidence.empty() ? 1.0f : static_cast<float>(mf.confidence[srcIdx]);
+						motMetaBuf[dst * 4u + 3u] = 0.0f;
+					}
+				}
+			}
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tMotVec.tex, 3 * f.cw, f.ch, fmtRGBA32, true, false, true, false));
+			Assert::IsTrue(Detail::UploadFloats(ctx.gpu, tMotVec.tex, motVecBuf.data()));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tMotMeta.tex, 3 * f.cw, f.ch, fmtRGBA32, true, false, true, false));
+			Assert::IsTrue(Detail::UploadFloats(ctx.gpu, tMotMeta.tex, motMetaBuf.data()));
+
+			const size_t numCells = static_cast<size_t>(f.cw) * static_cast<size_t>(f.ch);
+			std::vector<float> priorBuf(numCells * 4u, 0.0f);
+			for (size_t i = 0; i < numCells; ++i)
+				priorBuf[i * 4u + 2u] = 1.0f;
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tPrior.tex, f.cw, f.ch, fmtRGBA32, true, false, true, false));
+			Assert::IsTrue(Detail::UploadFloats(ctx.gpu, tPrior.tex, priorBuf.data()));
+
+			auto runAnchor = [&](bool enableCounterSummary, bool readbackDiag, pl_tex ancTex, uint64_t seqBase,
+				uint64_t& outAllocBytes, size_t& outVetoCells, TdV2Plane& outCb) {
+				Config cfg = K3Config(false);
+				cfg.enableGpuCounterSummary = enableCounterSummary;
+				ChromaGuard guard(ctx.gpu, cfg);
+
+				ChromaGpuInput seedIn = MakeGpuInput(f, seqBase, ancTex);
+				seedIn.isAnchorFrame = true;
+				seedIn.motionVecTex = tMotVec.tex;
+				seedIn.motionMetaTex = tMotMeta.tex;
+				seedIn.cellPriorTex = tPrior.tex;
+				ChromaGpuOutput seedOut{};
+				seedOut.outCodedDeltaTex = tDelta.tex;
+				seedOut.outDeliveredUvTex = tDeliv.tex;
+				Assert::IsTrue(guard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, seedIn, seedOut, nullptr, nullptr),
+					L"anchor seed failed");
+
+				ChromaGpuInput frameIn = MakeGpuInput(f, seqBase + 1u, tCur.tex);
+				frameIn.prevPeak.cleanUvTex = tPrev.tex;
+				frameIn.prevPeak.lumaMotion = &f.prevMf;
+				frameIn.nextPeak.cleanUvTex = tNext.tex;
+				frameIn.nextPeak.lumaMotion = &f.nextMf;
+				frameIn.hasAnchorMotion = true;
+				frameIn.anchorLumaMotion = &f.zeroMf;
+				frameIn.motionVecTex = tMotVec.tex;
+				frameIn.motionMetaTex = tMotMeta.tex;
+				frameIn.cellPriorTex = tPrior.tex;
+
+				ChromaGpuOutput frameOut{};
+				frameOut.outCodedDeltaTex = tDelta.tex;
+				frameOut.outDeliveredUvTex = tDeliv.tex;
+				frameOut.readbackCellDiagnostics = readbackDiag;
+				Assert::IsTrue(guard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, frameIn, frameOut, nullptr, nullptr),
+					L"K=3 anchor frame failed");
+				Assert::AreEqual(static_cast<size_t>(3), frameOut.activeRefCount, L"anchor slot must be active");
+
+				outAllocBytes = guard.engine.AllocatedPersistentVramBytes();
+				outVetoCells = frameOut.anchorHeldOutVetoCells;
+				TdV2Plane dummyCr;
+				Assert::IsTrue(DownloadDeliveredUv(ctx.gpu, tDeliv.tex, f.cW, f.cH, outCb, dummyCr));
+			};
+
+			Config cfgNoDiag = K3Config(false);
+			cfgNoDiag.enableGpuCounterSummary = false;
+			const uint64_t estNoDiag = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+				f.lumaW, f.lumaH, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfgNoDiag, false, false);
+
+			uint64_t allocNoDiag = 0;
+			size_t vetoNoDiag = 0;
+			TdV2Plane cbNoDiag;
+			runAnchor(false, false, tAncMid.tex, 61000u, allocNoDiag, vetoNoDiag, cbNoDiag);
+
+			Assert::IsTrue(allocNoDiag <= estNoDiag,
+				Msg("CF-1132 #8: AllocatedPersistentVramBytes %.0f must be <= EstimatedPersistentVramBytes %.0f",
+					static_cast<double>(allocNoDiag), static_cast<double>(estNoDiag)).c_str());
+
+			// Negative control (a): enabling enableGpuCounterSummary allocates chCounterSummaryTex_ (+48 bytes).
+			uint64_t allocWithSummary = 0;
+			size_t vetoWithSummary = 0;
+			TdV2Plane cbWithSummary;
+			runAnchor(true, false, tAncMid.tex, 61010u, allocWithSummary, vetoWithSummary, cbWithSummary);
+			Assert::IsTrue(allocWithSummary > allocNoDiag,
+				Msg("negative control: enableGpuCounterSummary=true allocates chCounterSummaryTex_ (%.0f vs %.0f)",
+					static_cast<double>(allocWithSummary), static_cast<double>(allocNoDiag)).c_str());
+
+			// Verify td_v2_c1e_anchor_veto STILL executed on the no-diag run: Pb pixels match readback=true
+			// bit-for-bit AND readback=true confirms veto count > 0, while matching-anchor control differs at Pb.
+			uint64_t allocReadback = 0;
+			size_t vetoReadback = 0;
+			TdV2Plane cbReadback;
+			runAnchor(false, true, tAncMid.tex, 61020u, allocReadback, vetoReadback, cbReadback);
+			Assert::IsTrue(vetoReadback >= 1u, L"control: ancMidCb triggers anchor held-out veto on Pb");
+			Assert::IsTrue(MaxAbsDiff(cbNoDiag, cbReadback) <= 1e-6,
+				L"CF-1132 #8: no-diag run must execute td_v2_c1e_anchor_veto identically to diagnostic run");
+
+			uint64_t allocMatch = 0;
+			size_t vetoMatch = 0;
+			TdV2Plane cbMatch;
+			runAnchor(false, true, tAncMatch.tex, 61030u, allocMatch, vetoMatch, cbMatch);
+			Assert::AreEqual(static_cast<size_t>(0), vetoMatch, L"control: matching anchor vetoes 0 cells");
+			double diffPb = 0.0;
+			for (int y = rb.y0; y < rb.y1; ++y)
+			{
+				for (int x = rb.x0; x < rb.x1; ++x)
+					diffPb = (std::max)(diffPb, std::fabs(cbNoDiag.at(x, y) - cbMatch.at(x, y)));
+			}
+			Assert::IsTrue(diffPb > 1e-3,
+				Msg("negative control: vetoed Pb must differ from un-vetoed match anchor (diff=%.6f)", diffPb).c_str());
+		}
 	};
 }

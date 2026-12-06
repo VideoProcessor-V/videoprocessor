@@ -1501,6 +1501,110 @@ namespace Tests
 				Apply(ext, &r, "off");
 				AssertNoAction(Step(&r, false), L"shadow -> off is not leaving on");
 			}
+
+			// CF-1132 #6: HostResync::Sealing() reads strictly atomic state (never dereferencing host-owned
+			// Shadow outside a Section), so LookupFor(host)->Sealing() is race-free and UAF-free concurrently
+			// with SettingsApplied toggles and HostBinding + Shadow destruction (10x repeated stress).
+			BEGIN_TEST_METHOD_ATTRIBUTE(SealingIsConcurrentTeardownSafeAcrossRepeatedStressRuns)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(SealingIsConcurrentTeardownSafeAcrossRepeatedStressRuns)
+			{
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				struct ResetAtExit
+				{
+					~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); }
+				} resetAtExit;
+
+				// Negative control on a live host: Sealing() genuinely tracks Driving and sealDemanded/originalPathway.
+				{
+					ResyncExtension ext;
+					FakeRenderer live;
+					const std::shared_ptr<Vpv::Resync::HostResync> h = ResyncExtension::LookupFor(&live);
+					Assert::IsTrue(h != nullptr, L"control: LookupFor returns live HostResync");
+					Apply(ext, &live, "off", false);
+					Assert::IsFalse(h->Sealing(), L"control: off without seal demand is not sealing");
+					Apply(ext, &live, "on", false);
+					Assert::IsTrue(h->Sealing(), L"control: mode on outside Original is sealing");
+					Apply(ext, &live, "on", true);
+					Assert::IsFalse(h->Sealing(), L"control: Original pathway suppresses Sealing()");
+					Apply(ext, &live, "off", false);
+					h->sealDemanded.store(true, std::memory_order_release);
+					Assert::IsTrue(h->Sealing(), L"control: sealDemanded outside Original enables Sealing()");
+					Apply(ext, &live, "off", true);
+					Assert::IsFalse(h->Sealing(), L"control: Original pathway suppresses sealDemanded Sealing()");
+				}
+
+				// 10x repeated concurrent stress: reader hammers LookupFor()->Sealing() while writer
+				// toggles SettingsApplied and frees HostBinding + Shadow + Drive on the heap.
+				for (int iter = 0; iter < 10; ++iter)
+				{
+					ResyncExtension ext;
+					struct HeapHost
+					{
+						VpResync::Shadow shadow;
+						VpResync::Drive drive;
+						std::unique_ptr<Vpv::Resync::HostBinding> binding;
+					};
+					std::unique_ptr<HeapHost> host(new HeapHost());
+					const void* const hostKey = host.get();
+					host->binding.reset(new Vpv::Resync::HostBinding(hostKey, host->shadow, host->drive));
+					Assert::IsTrue(host->binding->Registered(), L"heap host binding registered");
+
+					Apply(ext, hostKey, "on", false);
+					std::shared_ptr<Vpv::Resync::HostResync> snap = ResyncExtension::LookupFor(hostKey);
+					Assert::IsTrue(snap != nullptr && snap->Sealing(),
+						L"setup: snapshot observes Sealing() == true before concurrent teardown");
+
+					std::atomic<bool> go{ false };
+					std::atomic<bool> tornDown{ false };
+					std::atomic<bool> stop{ false };
+					std::atomic<uint64_t> reads{ 0 };
+					std::atomic<uint64_t> postTeardownTrue{ 0 };
+
+					std::thread reader([&]() {
+						while (!go.load(std::memory_order_acquire))
+							std::this_thread::yield();
+						while (!stop.load(std::memory_order_acquire))
+						{
+							const bool after = tornDown.load(std::memory_order_acquire);
+							const bool s = snap->Sealing();
+							reads.fetch_add(1u, std::memory_order_relaxed);
+							if (after && s)
+								postTeardownTrue.fetch_add(1u, std::memory_order_relaxed);
+						}
+					});
+
+					go.store(true, std::memory_order_release);
+					for (int step = 0; step < 32; ++step)
+					{
+						Apply(ext, hostKey, (step & 1) ? "off" : "on", (step & 2) != 0);
+						snap->sealDemanded.store((step & 4) != 0, std::memory_order_release);
+					}
+					// Destroy HostBinding AND free Shadow / Drive while reader is actively hammering Sealing().
+					host->binding.reset();
+					host.reset();
+					tornDown.store(true, std::memory_order_release);
+
+					const uint64_t readsAtTeardown = reads.load(std::memory_order_relaxed);
+					const auto postDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+					while (reads.load(std::memory_order_relaxed) < readsAtTeardown + 64u
+						&& std::chrono::steady_clock::now() < postDeadline)
+						std::this_thread::yield();
+
+					stop.store(true, std::memory_order_release);
+					reader.join();
+
+					Assert::IsTrue(reads.load() > 0u, L"reader exercised Sealing() concurrently");
+					Assert::AreEqual(uint64_t(0), postTeardownTrue.load(),
+						L"CF-1132 #6: Sealing() must always return false after teardown");
+					Assert::IsFalse(snap->HostAlive(), L"HostAlive() is false after teardown");
+					Assert::IsFalse(snap->Sealing(), L"Sealing() is false after teardown");
+					Assert::IsTrue(ResyncExtension::LookupFor(hostKey) == nullptr,
+						L"LookupFor returns null after teardown");
+					snap.reset();
+				}
+			}
 		};
 	}
 }

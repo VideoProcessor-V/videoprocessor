@@ -9,6 +9,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/ChromaSiting.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
@@ -314,6 +315,128 @@ namespace SourceRebaseScalerPassTestsNs
 			Assert::AreEqual(ChromaSiting::ShiftAfterResample(src.planes[1].shift_y, factor), rebased.planes[1].shift_y, 1e-6f);
 			Assert::AreEqual(static_cast<float>(dstLumaW), rebased.crop.x1, 1e-5f);
 			Assert::AreEqual(static_cast<float>(dstLumaH), rebased.crop.y1, 1e-5f);
+		}
+
+		// CF-1132 #7: SourceRebase::Module::Apply invalidates slot 0's previously published stamp BEFORE
+		// recreating slot 0 textures or returning false on a plane-1 failure, while leaving slot 1's
+		// published stamp intact (negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ApplyFailureOnPlaneOneInvalidatesSlotZeroStampWhileSlotOneStaysValid)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ApplyFailureOnPlaneOneInvalidatesSlotZeroStampWhileSlotOneStaysValid)
+		{
+			namespace RO = VpRebase::OwnerFills;
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			int hostTag = 0;
+			struct RebasePubGuard
+			{
+				const void* host;
+				explicit RebasePubGuard(const void* h) : host(h) {}
+				~RebasePubGuard()
+				{
+					if (host != nullptr)
+						RO::ClearRebasedPlanes(host);
+				}
+			} pubGuard(&hostTag);
+
+			pl_fmt r16 = pl_find_named_fmt(gpu, "r16");
+			pl_fmt rg16 = pl_find_named_fmt(gpu, "rg16");
+			Assert::IsTrue(r16 != nullptr && rg16 != nullptr, L"r16 and rg16 formats required");
+
+			const int w0 = 128;
+			const int h0 = 96;
+			std::vector<uint16_t> yData(static_cast<size_t>(w0) * h0, 32768u);
+			std::vector<uint16_t> uvData(static_cast<size_t>(w0 / 2) * (h0 / 2) * 2u, 32768u);
+			pl_tex_params lp{};
+			lp.w = w0;
+			lp.h = h0;
+			lp.format = r16;
+			lp.sampleable = true;
+			lp.initial_data = yData.data();
+			TexGuard lumaTex(gpu, pl_tex_create(gpu, &lp));
+			Assert::IsNotNull(lumaTex.tex, L"luma texture");
+
+			pl_tex_params cp{};
+			cp.w = w0 / 2;
+			cp.h = h0 / 2;
+			cp.format = rg16;
+			cp.sampleable = true;
+			cp.initial_data = uvData.data();
+			TexGuard chromaTex(gpu, pl_tex_create(gpu, &cp));
+			Assert::IsNotNull(chromaTex.tex, L"chroma texture");
+
+			// Different-sized plane 0 for the failing call so slot 0 recreates its plane-0 texture
+			// before failing on plane 1.
+			std::vector<uint16_t> ySmall(static_cast<size_t>(96) * 64, 32768u);
+			pl_tex_params sp{};
+			sp.w = 96;
+			sp.h = 64;
+			sp.format = r16;
+			sp.sampleable = true;
+			sp.initial_data = ySmall.data();
+			TexGuard lumaSmall(gpu, pl_tex_create(gpu, &sp));
+			Assert::IsNotNull(lumaSmall.tex, L"small luma texture");
+
+			pl_frame goodSrc{};
+			goodSrc.num_planes = 2;
+			goodSrc.planes[0].texture = lumaTex.tex;
+			goodSrc.planes[0].components = 1;
+			goodSrc.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			goodSrc.planes[1].texture = chromaTex.tex;
+			goodSrc.planes[1].components = 2;
+			goodSrc.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			goodSrc.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			goodSrc.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			goodSrc.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			goodSrc.color = pl_color_space_bt709;
+			goodSrc.crop = { 0.0f, 0.0f, static_cast<float>(w0), static_cast<float>(h0) };
+
+			SourceRebase::Module rebase;
+			RebaseGuard rebaseGuard(gpu, rebase);
+
+			const uint64_t kSeq0 = 73001u;
+			const uint64_t kSeq1 = 73002u;
+			pl_frame out0{};
+			Assert::IsTrue(rebase.Apply(gpu, dev.dispatch, goodSrc, 0.5, 0.5, out0, 0),
+				Wide("slot 0 initial Apply failed: " + rebase.LastError()).c_str());
+			RO::NoteRebaseApply(&hostTag, 0);
+			RO::PublishRebasedPlanes(&hostTag, kSeq0, out0, 0, 1u);
+
+			pl_frame out1{};
+			Assert::IsTrue(rebase.Apply(gpu, dev.dispatch, goodSrc, 0.5, 0.5, out1, 1),
+				Wide("slot 1 initial Apply failed: " + rebase.LastError()).c_str());
+			RO::NoteRebaseApply(&hostTag, 1);
+			RO::PublishRebasedPlanes(&hostTag, kSeq1, out1, 1, 1u);
+
+			const pl_tex slot0Tex = out0.planes[0].texture;
+			const int slot0W = slot0Tex->params.w;
+			const int slot0H = slot0Tex->params.h;
+			const pl_tex slot1Tex = out1.planes[0].texture;
+			const int slot1W = slot1Tex->params.w;
+			const int slot1H = slot1Tex->params.h;
+
+			// Negative control before failure: both slot 0 and slot 1 stamps are live.
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq0, 0, slot0Tex, slot0W, slot0H),
+				L"control: slot 0 stamp is live before failing Apply");
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H),
+				L"control: slot 1 stamp is live before failing Apply");
+
+			// Plane 0 valid, plane 1 null -> Apply fails on plane 1 AFTER invalidating slot 0's stamp.
+			pl_frame failPlane1 = goodSrc;
+			failPlane1.planes[0].texture = lumaSmall.tex;
+			failPlane1.planes[1].texture = nullptr;
+			failPlane1.crop = { 0.0f, 0.0f, 96.0f, 64.0f };
+			pl_frame outFail{};
+			Assert::IsFalse(rebase.Apply(gpu, dev.dispatch, failPlane1, 0.5, 0.5, outFail, 0),
+				L"Apply with null plane 1 must return false");
+
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kSeq0, 0, slot0Tex, slot0W, slot0H),
+				L"CF-1132 #7: failing slot-0 Apply must invalidate slot 0's prior stamp before returning false");
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kSeq1, 0, slot1Tex, slot1W, slot1H),
+				L"negative control: failing slot-0 Apply must leave slot 1's published stamp intact");
 		}
 	};
 }

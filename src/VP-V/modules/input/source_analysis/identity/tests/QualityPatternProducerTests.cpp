@@ -626,5 +626,65 @@ namespace Tests
 			Assert::AreEqual(uint64_t(0),
 				ctrl.producer.Detector().AbstainCount(QualityPattern::AbstainReason::NonFiniteEvidence));
 		}
+
+		// CF-1132 #5/#11: Deactivating SummaryRegistry mid-job causes RunChunk to finish immediately
+		// (ChunkResult::Done, never spinning More), increment noSummarySource, and emit an Unknown
+		// record. Negative control: while active with a missing lead summary, RunChunk returns More.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MidJobSummaryDeactivationFinishesImmediatelyWithoutSpinning)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MidJobSummaryDeactivationFinishesImmediatelyWithoutSpinning)
+		{
+			static const int hostTag = 0;
+			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
+			const uint64_t seq = 20u;
+			rig.SceneP4(seq - 1u, seq + 2u, true);
+			rig.Publish(seq, 1.5, HashOf(seq));
+			// Lead frames seq+1 and seq+2 are intentionally unpublished (and not late).
+
+			std::vector<uint8_t> outBuf(sizeof(Record), 0xCD);
+			VpSkeleton::LaneJobContext job;
+			job.node = &rig.node;
+			job.seq = seq;
+			job.out = outBuf.data();
+			job.outBytes = outBuf.size();
+			job.chainReduced = true;
+			job.inputData[0] = rig.P4At(seq - 1u);
+			job.inputData[1] = rig.P4At(seq);
+			job.inputData[2] = rig.P4At(seq + 1u);
+			job.inputData[3] = rig.P4At(seq + 2u);
+
+			Assert::IsTrue(rig.producer.Begin(job), L"Begin succeeds while summary source is active");
+
+			// Negative control: while summary source stays active with missing lead summary, RunChunk waits.
+			const VpSkeleton::ChunkResult whileActive = rig.producer.RunChunk(job, 1000u);
+			Assert::IsTrue(whileActive == VpSkeleton::ChunkResult::More,
+				L"negative control: active summary source with missing lead summary returns More");
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().waitedChunks.load(),
+				L"negative control: waitedChunks incremented while active");
+			Assert::AreEqual(uint64_t(0), rig.producer.Counters().noSummarySource.load(),
+				L"negative control: noSummarySource is 0 while active");
+
+			// Deactivate the summary source mid-job: RunChunk must finish immediately (Done) without spinning.
+			SummaryRegistry::Instance().SetActive(&hostTag, false);
+			const VpSkeleton::ChunkResult afterDeactivate = rig.producer.RunChunk(job, 1000u);
+			Assert::IsTrue(afterDeactivate == VpSkeleton::ChunkResult::Done,
+				L"CF-1132 #5: deactivated summary source mid-job must return Done immediately");
+			Assert::IsTrue(rig.producer.Counters().noSummarySource.load() >= 1u,
+				L"CF-1132 #5: mid-job deactivation must increment noSummarySource");
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().waitedChunks.load(),
+				L"CF-1132 #5: waitedChunks must not keep spinning after deactivation");
+
+			Record rec;
+			std::memcpy(&rec, outBuf.data(), sizeof(rec));
+			Assert::AreEqual(seq, rec.seq, L"emitted record carries the job sequence");
+			Assert::AreEqual(uint8_t(FrameRole::Unknown), rec.role,
+				L"CF-1132 #5: mid-job deactivation emits Unknown role");
+			Assert::IsFalse(HasRole(rec), L"CF-1132 #5: missing/deactivated record leaves kValidRole clear");
+
+			// CF-1132 #11: Fallbacks() snapshot after completion stays well-formed (no underflow).
+			const std::vector<FallbackCatalog::Decision> fb = rig.producer.Fallbacks();
+			Assert::AreEqual(size_t(1), fb.size(), L"P15 Fallbacks() emits the lead-reduced row");
+		}
 	};
 }

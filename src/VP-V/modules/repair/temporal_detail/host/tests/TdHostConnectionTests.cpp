@@ -39,7 +39,9 @@
 #include <VP-V/segments/OutputSegments.h>
 
 #include <algorithm>
+#include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -555,6 +557,225 @@ namespace TdHostConnectionTestsNs
 			Assert::IsFalse(conn.StandIns().IsActive(StandInKind::P15FramePattern), L"control: produced Peak, no stand-in");
 			Assert::IsTrue(conn.LastInput().role.isConfirmedPeak, L"control: confirmed peak");
 			conn.Release();
+		}
+
+		// CF-1132 #3: Cropped frame (1920x800) with full-raster (1920x1080) kFaceMask and kFocusMap
+		// resolves cleanly (hasFaceMask == true, hasFocus == true, zero FaceMaskSizeMismatch / FocusMapK32)
+		// via both RecordingProducts and SkeletonMemo/SkeletonTdProducts. Negative controls:
+		// (a) truncated uncropped 1920x1080 FaceMask (missing 1 soft row -> 1920x1076),
+		// (b) smaller 64x64 FaceMask for 1920x1080,
+		// (c) truncated cropped FaceMask with exact producer raster dims (1920x1080)
+		// ALL fail closed with StandInKind::FaceMaskSizeMismatch!
+		BEGIN_TEST_METHOD_ATTRIBUTE(CroppedFrameResolvesFullRasterFaceAndFocusWhileTruncatedFailClosed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CroppedFrameResolvesFullRasterFaceAndFocusWhileTruncatedFailClosed)
+		{
+			const VpvRenderer::Fields shadow = FieldsWith("shadow");
+			constexpr int kCropW = 1920;
+			constexpr int kCropH = 800;
+			const std::vector<FaceMask::Box> oneFace = {
+				TdHostTestSupport::BoxAt(160.0f, 160.0f, 320.0f, 352.0f)
+			};
+
+			// 1. Cropped 1920x800 frame with full-raster 1920x1080 kFaceMask + kFocusMap via RecordingProducts.
+			{
+				RecordingDemand demand;
+				demand.faceWanted = true;
+				RecordingProducts products;
+				PublishAll(products, 30);
+				TdHostConnection conn;
+				TdHostConnection::Frame f = FrameOf(shadow, false, 30, demand, products);
+				f.width = kCropW;
+				f.height = kCropH;
+				conn.OnFrame(f);
+				Assert::IsTrue(conn.LastInput().hasFaceMask,
+					L"CF-1132 #3: cropped 1920x800 frame must resolve full-raster 1920x1080 kFaceMask");
+				Assert::IsTrue(conn.LastInput().hasFocus,
+					L"CF-1132 #3: cropped 1920x800 frame must resolve full-raster 1920x1080 kFocusMap");
+				Assert::IsFalse(conn.StandIns().IsActive(StandInKind::FaceMaskSizeMismatch),
+					L"CF-1132 #3: zero FaceMaskSizeMismatch on valid full-raster FaceMask");
+				Assert::IsFalse(conn.StandIns().IsActive(StandInKind::FocusMapK32),
+					L"CF-1132 #3: zero FocusMapK32 on valid full-raster FocusMap");
+				conn.Release();
+			}
+
+			// 2. Cropped 1920x800 frame via production SkeletonTdProducts + SkeletonMemo carrying exact
+			//    producer raster metadata (out.gpu.width = 1920, out.gpu.height = 1080), plus negative
+			//    control (c): truncated FaceMask with exact raster metadata fails closed!
+			{
+				struct MemoDemand : public RecordingDemand
+				{
+					std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+					Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+					{
+						++memoFor;
+						Vpv::Skeleton::FrameMemo fm;
+						fm.memo = memo;
+						fm.host = h;
+						fm.seq = seq;
+						return fm;
+					}
+				};
+
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+				memo->SetHost(HostKey());
+				memo->SetRenderThread(std::this_thread::get_id());
+
+				const std::vector<uint8_t> fullFace = TdHostTestSupport::FaceBytes(kW, kH, oneFace);
+				const std::vector<uint8_t> fullFocus = TdHostTestSupport::FocusBytes(
+					kW, kH, 3, 4, uint16_t(FocusMap::kValid | FocusMap::kChanged), 0.75f);
+				std::vector<uint8_t> truncFace = fullFace;
+				const size_t oneSoftRow = size_t(kW / FaceMask::kSoftPx);
+				Assert::IsTrue(truncFace.size() > oneSoftRow, L"fixture: valid FaceMask exceeds one soft row");
+				truncFace.resize(truncFace.size() - oneSoftRow);
+
+				VpSkeleton::OwnerFill faceFill;
+				faceFill.frameScoped = true;
+				faceFill.fill = [&fullFace, &truncFace](const VpSkeleton::OwnerFillRequest& req,
+					VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.bytes = (req.seq == 41u) ? truncFace : fullFace;
+					out.gpu.width = uint32_t(kW);
+					out.gpu.height = uint32_t(kH);
+					return true;
+				};
+				Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kFaceMask, VpSkeleton::AcquireForm::Cpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kFaceMask), std::move(faceFill))
+					== VpSkeleton::SkeletonMemo::Registration::Registered, L"kFaceMask CPU fill registered");
+
+				VpSkeleton::OwnerFill focusFill;
+				focusFill.frameScoped = true;
+				focusFill.fill = [&fullFocus](const VpSkeleton::OwnerFillRequest&,
+					VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.bytes = fullFocus;
+					out.gpu.width = uint32_t(kW);
+					out.gpu.height = uint32_t(kH);
+					return true;
+				};
+				Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kFocusMap), std::move(focusFill))
+					== VpSkeleton::SkeletonMemo::Registration::Registered, L"kFocusMap CPU fill registered");
+
+				MemoDemand memoDemand;
+				memoDemand.memo = memo;
+				memoDemand.faceWanted = true;
+
+				TdHostConnection conn;
+				TdHostConnection::Frame okFrame;
+				okFrame.settings = &shadow;
+				okFrame.host = HostKey();
+				okFrame.seq = 40u;
+				okFrame.width = kCropW;
+				okFrame.height = kCropH;
+				okFrame.timeUs = 40 * 41708;
+				okFrame.demand = &memoDemand;
+				okFrame.products = nullptr;
+				conn.OnFrame(okFrame);
+				Assert::IsTrue(conn.LastInput().hasFaceMask,
+					L"SkeletonMemo cropped frame: full-raster kFaceMask resolved via exact raster metadata");
+				Assert::IsTrue(conn.LastInput().hasFocus,
+					L"SkeletonMemo cropped frame: full-raster kFocusMap resolved via exact raster metadata");
+				Assert::IsFalse(conn.StandIns().IsActive(StandInKind::FaceMaskSizeMismatch),
+					L"SkeletonMemo cropped frame: zero FaceMaskSizeMismatch");
+				Assert::IsFalse(conn.StandIns().IsActive(StandInKind::FocusMapK32),
+					L"SkeletonMemo cropped frame: zero FocusMapK32");
+
+				// Negative control (c): truncated cropped FaceMask WITH exact raster dims (1920x1080)
+				// MUST fail closed with FaceMaskSizeMismatch.
+				TdHostConnection::Frame truncCropFrame = okFrame;
+				truncCropFrame.seq = 41u;
+				truncCropFrame.timeUs = 41 * 41708;
+				conn.OnFrame(truncCropFrame);
+				Assert::IsFalse(conn.LastInput().hasFaceMask,
+					L"negative control (c): truncated cropped FaceMask with exact raster dims must fail closed");
+				Assert::IsTrue(conn.StandIns().IsActive(StandInKind::FaceMaskSizeMismatch),
+					L"negative control (c): truncated cropped FaceMask must engage FaceMaskSizeMismatch");
+				conn.Release();
+			}
+
+			// 3. Negative control (a): truncated uncropped 1920x1080 FaceMask (missing 1 soft row -> 1920x1076)
+			//    and negative control (b): smaller 64x64 FaceMask for 1920x1080 MUST fail closed.
+			{
+				RecordingDemand demand;
+				demand.faceWanted = true;
+				RecordingProducts products;
+				PublishAll(products, 50);
+				PublishAll(products, 51);
+
+				std::vector<uint8_t> truncUncropped = TdHostTestSupport::FaceBytes(kW, kH, oneFace);
+				const size_t oneSoftRow = size_t(kW / FaceMask::kSoftPx);
+				truncUncropped.resize(truncUncropped.size() - oneSoftRow);
+				products.face[50] = truncUncropped;
+				products.face[51] = TdHostTestSupport::FaceBytes(64, 64, oneFace);
+
+				TdHostConnection conn;
+				conn.OnFrame(FrameOf(shadow, false, 50, demand, products));
+				Assert::IsFalse(conn.LastInput().hasFaceMask,
+					L"negative control (a): truncated uncropped 1920x1076 FaceMask must fail closed");
+				Assert::IsTrue(conn.StandIns().IsActive(StandInKind::FaceMaskSizeMismatch),
+					L"negative control (a): truncated uncropped FaceMask must engage FaceMaskSizeMismatch");
+
+				conn.OnFrame(FrameOf(shadow, false, 51, demand, products));
+				Assert::IsFalse(conn.LastInput().hasFaceMask,
+					L"negative control (b): smaller 64x64 FaceMask for 1920x1080 must fail closed");
+				Assert::IsTrue(conn.StandIns().IsActive(StandInKind::FaceMaskSizeMismatch),
+					L"negative control (b): smaller 64x64 FaceMask must engage FaceMaskSizeMismatch");
+				conn.Release();
+			}
+		}
+
+		// CF-1132 #3: OnSettingsApplied releases an active TdHostConnection immediately while paused
+		// (no further OnFrame) when switched to off or Original, while keeping it active on a no-op
+		// shadow settings update (negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnSettingsAppliedReleasesActiveConnectionImmediatelyWhilePaused)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnSettingsAppliedReleasesActiveConnectionImmediatelyWhilePaused)
+		{
+			const VpvRenderer::Fields shadowSettings = FieldsWith("shadow");
+			const VpvRenderer::Fields offSettings = FieldsWith("off");
+			RecordingDemand demand;
+			RecordingProducts products;
+			PublishAll(products, 60);
+			PublishAll(products, 61);
+
+			TdHostConnection conn;
+			conn.OnFrame(FrameOf(shadowSettings, false, 60, demand, products));
+			Assert::IsTrue(conn.Active(), L"setup: connection active after OnFrame(shadow)");
+			Assert::IsTrue(conn.WantsVectors(), L"setup: wants vectors while active");
+			Assert::IsTrue(TdProducts::EngineRequested(), L"setup: TdProducts::EngineRequested true");
+			Assert::IsFalse(conn.StatusShown().empty(), L"setup: status shown non-empty");
+
+			// Negative control: SettingsApplied keeping shadow outside Original leaves connection active.
+			conn.OnSettingsApplied(&shadowSettings, false);
+			Assert::IsTrue(conn.Active(), L"negative control: shadow OnSettingsApplied keeps connection active");
+			Assert::IsTrue(conn.WantsVectors(), L"negative control: still wants vectors");
+			Assert::IsTrue(TdProducts::EngineRequested(), L"negative control: engine still requested");
+			Assert::IsFalse(conn.StatusShown().empty(), L"negative control: status still shown");
+			Assert::AreEqual(0ull, demand.clears, L"negative control: demand not cleared");
+
+			// Case 1: while paused (no OnFrame), switch temporal_detail -> off.
+			conn.OnSettingsApplied(&offSettings, false);
+			Assert::IsFalse(conn.Active(), L"CF-1132 #3: off OnSettingsApplied deactivates immediately");
+			Assert::IsFalse(conn.WantsVectors(), L"CF-1132 #3: off OnSettingsApplied clears WantsVectors");
+			Assert::IsFalse(TdProducts::EngineRequested(),
+				L"CF-1132 #3: off OnSettingsApplied releases TdProducts::EngineRequested");
+			Assert::IsTrue(conn.StatusShown().empty(),
+				L"CF-1132 #3: off OnSettingsApplied clears StatusShown");
+			Assert::AreEqual(1ull, demand.clears, L"off OnSettingsApplied withdrew skeleton demand");
+
+			// Case 2: reactivate, then while paused switch pathway -> Original (with shadowSettings).
+			conn.OnFrame(FrameOf(shadowSettings, false, 61, demand, products));
+			Assert::IsTrue(conn.Active() && conn.WantsVectors() && TdProducts::EngineRequested(),
+				L"setup: connection reactivated for Original test");
+			conn.OnSettingsApplied(&shadowSettings, true);
+			Assert::IsFalse(conn.Active(), L"CF-1132 #3: Original OnSettingsApplied deactivates immediately");
+			Assert::IsFalse(conn.WantsVectors(), L"CF-1132 #3: Original OnSettingsApplied clears WantsVectors");
+			Assert::IsFalse(TdProducts::EngineRequested(),
+				L"CF-1132 #3: Original OnSettingsApplied releases TdProducts::EngineRequested");
+			Assert::IsTrue(conn.StatusShown().empty(),
+				L"CF-1132 #3: Original OnSettingsApplied clears StatusShown");
+			Assert::AreEqual(2ull, demand.clears, L"Original OnSettingsApplied withdrew skeleton demand");
 		}
 	};
 

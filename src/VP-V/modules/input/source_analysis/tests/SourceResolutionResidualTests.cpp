@@ -663,5 +663,116 @@ namespace VideoProcessorTest
 			original.SetOriginalPathway(true);
 			Assert::IsFalse(original.SourceIdEstimatorRunning(), L"the Original pathway stops the env-only estimator");
 		}
+
+		// CF-1132 #4: FrameQuiet::Deferred::Begin(..., sourceRateHz = 0.0, frameBound = false) does NOT
+		// engage "frame quiet lead" in GeneralRate::AssumedRatesSnapshot(); negative control: frameBound = true
+		// DOES engage it, and switching back to frameBound = false or destroying the Deferred releases it.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FrameQuietWallClockModeNeverAssumesRateAndRevertsCleanly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FrameQuietWallClockModeNeverAssumesRateAndRevertsCleanly)
+		{
+			const char* const site = "frame quiet lead";
+			// Ensure the thread-local lead notice starts clean before testing local Deferred instances.
+			FrameQuiet::Deferred::ForThisThread().ReleaseLeadNotice();
+			Assert::IsFalse(AssumedSite(site), L"clean start: frame quiet lead not assumed");
+
+			Monitor mon;
+			pl_frame emptyFrame{};
+
+			// 1. Wall-clock mode (frameBound = false) with unmeasured rate (0.0) must NEVER assume a rate.
+			{
+				FrameQuiet::Deferred def;
+				def.Begin(mon, nullptr, emptyFrame, 1u, 0.0, false, 1.0);
+				Assert::IsFalse(AssumedSite(site),
+					L"CF-1132 #4: Begin(..., sourceRateHz=0.0, frameBound=false) must not engage frame quiet lead");
+
+				// Negative control: switching the same Deferred to frameBound = true with 0.0 Hz DOES engage it.
+				def.Begin(mon, nullptr, emptyFrame, 2u, 0.0, true, 2.0);
+				Assert::IsTrue(AssumedSite(site),
+					L"negative control: Begin(..., sourceRateHz=0.0, frameBound=true) must engage frame quiet lead");
+
+				// Switching back to frameBound = false releases the notice immediately.
+				def.Begin(mon, nullptr, emptyFrame, 3u, 0.0, false, 3.0);
+				Assert::IsFalse(AssumedSite(site),
+					L"CF-1132 #4: switching back to frameBound=false must release frame quiet lead");
+
+				// Engage again via frameBound = true, then verify destructor releases it on scope exit.
+				def.Begin(mon, nullptr, emptyFrame, 4u, 0.0, true, 4.0);
+				Assert::IsTrue(AssumedSite(site), L"re-engaged before destructor check");
+			}
+			Assert::IsFalse(AssumedSite(site),
+				L"CF-1132 #4: destroying FrameQuiet::Deferred must release its engaged lead notice");
+		}
+
+		// CF-1132 #4: Per-instance FallbackNotice isolation for both FrameCutJudge and FrameQuiet::Deferred.
+		// Instance A assumes a rate (<= 0); instance B receives a valid rate -> B must NOT cross-erase A's
+		// notice; resetting/destroying A releases it cleanly.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FrameCutJudgeAndFrameQuietNoticesAreIsolatedPerInstance)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FrameCutJudgeAndFrameQuietNoticesAreIsolatedPerInstance)
+		{
+			// Part A: Two FrameCutJudge instances.
+			{
+				const char* const cutSite = "frame cut judge period";
+				const SourceResolution::Tracker::Settings settings;
+				const std::vector<double> pattern(32, 0.5);
+				const double noise = 2.0 / 1023.0;
+				Assert::IsFalse(AssumedSite(cutSite), L"clean start: frame cut judge period not assumed");
+
+				SourceResolution::FrameCutJudge judgeB;
+				{
+					SourceResolution::FrameCutJudge judgeA;
+					judgeA.Frame(1u, pattern, kLimitedBlack, noise, 0.0, settings);
+					Assert::IsTrue(AssumedSite(cutSite), L"setup: judgeA engages frame cut judge period");
+
+					// Negative control against shared-static cross-erasure: judgeB with valid rate must NOT clear judgeA.
+					judgeB.Frame(1u, pattern, kLimitedBlack, noise, kFrameSeconds, settings);
+					Assert::IsTrue(AssumedSite(cutSite),
+						L"CF-1132 #4: judgeB valid rate must NOT cross-erase judgeA's assumed-rate notice");
+
+					// Resetting judgeA releases its notice.
+					judgeA.Reset();
+					Assert::IsFalse(AssumedSite(cutSite), L"judgeA.Reset() releases its notice");
+
+					// Re-engage on judgeA, confirm judgeB still does not clear it, then destroy judgeA.
+					judgeA.Frame(2u, pattern, kLimitedBlack, noise, 0.0, settings);
+					judgeB.Frame(2u, pattern, kLimitedBlack, noise, kFrameSeconds, settings);
+					Assert::IsTrue(AssumedSite(cutSite), L"re-engaged judgeA survives judgeB valid rate");
+				}
+				Assert::IsFalse(AssumedSite(cutSite), L"destroying judgeA releases its notice");
+			}
+
+			// Part B: Two FrameQuiet::Deferred instances.
+			{
+				const char* const leadSite = "frame quiet lead";
+				FrameQuiet::Deferred::ForThisThread().ReleaseLeadNotice();
+				Assert::IsFalse(AssumedSite(leadSite), L"clean start: frame quiet lead not assumed");
+
+				Monitor monA;
+				Monitor monB;
+				pl_frame emptyFrame{};
+				FrameQuiet::Deferred defB;
+				{
+					FrameQuiet::Deferred defA;
+					defA.Begin(monA, nullptr, emptyFrame, 1u, 0.0, true, 1.0);
+					Assert::IsTrue(AssumedSite(leadSite), L"setup: defA engages frame quiet lead");
+
+					// Negative control against shared-static cross-erasure: defB valid rate must NOT clear defA.
+					defB.Begin(monB, nullptr, emptyFrame, 1u, FrameQuiet::kDesignRateHz, true, 1.0);
+					Assert::IsTrue(AssumedSite(leadSite),
+						L"CF-1132 #4: defB valid rate must NOT cross-erase defA's assumed-rate notice");
+
+					defA.ReleaseLeadNotice();
+					Assert::IsFalse(AssumedSite(leadSite), L"defA.ReleaseLeadNotice() releases its notice");
+
+					defA.Begin(monA, nullptr, emptyFrame, 2u, 0.0, true, 2.0);
+					defB.Begin(monB, nullptr, emptyFrame, 2u, FrameQuiet::kDesignRateHz, true, 2.0);
+					Assert::IsTrue(AssumedSite(leadSite), L"re-engaged defA survives defB valid rate");
+				}
+				Assert::IsFalse(AssumedSite(leadSite), L"destroying defA releases its notice");
+			}
+		}
 	};
 }

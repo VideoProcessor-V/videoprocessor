@@ -682,5 +682,98 @@ namespace VideoProcessorTest
 			for (pl_tex* t : { &lumaA, &lumaB, &lumaC })
 				pl_tex_destroy(w.gpu, t);
 		}
+
+		// CF-1132 #2: kSlotCrossfade with fieldScale = 2.0 on a native stage-0 texture (no published
+		// rebased plane for that seq) uses stage 0 (debands cleanly) AND a non-main crossfade slot
+		// never overwrites main's lastGrainProductsMissing or last*Fallback status. Negative control:
+		// running the exact same bare-memo call on main slot 0 populates those main status fields.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CrossfadeSlotFieldScaleOnNativeStageZeroPreservesMainStatus)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CrossfadeSlotFieldScaleOnNativeStageZeroPreservesMainStatus)
+		{
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			Side& full = w.AddSide();
+			full.ServeP10();
+			full.ServeHalfLuma();
+			full.ServeBandMemo();
+			full.ServeEdgeMap();
+			full.Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
+
+			Side& bare = w.AddSide();
+
+			const uint64_t kSeqMain = 8401u;
+			const uint64_t kSeqCross = 8402u;
+			const FrameTex& fMain = w.Frame(kSeqMain, Bars::Flat);
+			const FrameTex& fCross = w.Frame(kSeqCross, Bars::Flat);
+			const pl_frame mainImg = LumaFrame(fMain.luma);
+			const pl_frame crossImg = LumaFrame(fCross.luma);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&full.hostTag, kSeqMain, 0, mainImg));
+			full.halves.emplace_back(kSeqMain, fMain.half);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&full.hostTag, kSeqCross, 0, crossImg));
+			full.halves.emplace_back(kSeqCross, fCross.half);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&bare.hostTag, kSeqCross, 0, crossImg));
+
+			Assert::IsFalse(VpRebase::OwnerFills::HasPublishedRebasedPlane(kSeqCross, 0, fCross.luma, kW, kH),
+				L"setup: kSeqCross has no published rebased plane");
+
+			VpDebander::Module deb;
+			struct DebGuard
+			{
+				pl_gpu g;
+				VpDebander::Module& m;
+				DebGuard(pl_gpu gpu, VpDebander::Module& mod) : g(gpu), m(mod) {}
+				~DebGuard() { m.Release(g); }
+			} debGuard(w.gpu, deb);
+
+			// 1. Main frame (slot 0) on full memo succeeds cleanly with empty fallback/missing status.
+			pl_frame mainOut{};
+			Assert::IsTrue(deb.Apply(w.gpu, w.dispatch, mainImg, DebandParamsD(full.memo.get(), kSeqMain), mainOut, 0),
+				ExtendedRangeGpuProbe::ToWide("main slot 0 failed: " + deb.LastError()).c_str());
+			Assert::IsTrue(deb.GrainProductsMissingReason().empty(), L"main clean: no grain products missing");
+			Assert::IsTrue(deb.LastGrainGuardFallback().empty(), L"main clean: no grain guard fallback");
+			Assert::IsTrue(deb.LastBandMemoFallback().empty(), L"main clean: no band memo fallback");
+			Assert::IsTrue(deb.LastEdgeMapFallback().empty(), L"main clean: no edge map fallback");
+
+			// 2. kSlotCrossfade with fieldScale = 2.0 on native stage-0 texture (no published rebased plane)
+			// must fall back to stage 0 (not ask RebasedStage()) and deband the banded region cleanly.
+			VpDebander::Params cfFull = DebandParamsD(full.memo.get(), kSeqCross);
+			cfFull.fieldScale = 2.0;
+			pl_frame cfFullOut{};
+			Assert::IsTrue(deb.Apply(w.gpu, w.dispatch, crossImg, cfFull, cfFullOut, VpDebander::Module::kSlotCrossfade),
+				ExtendedRangeGpuProbe::ToWide("crossfade stage-0 failed: " + deb.LastError()).c_str());
+			Assert::IsTrue(ChangesIn(ChannelCodes(w, cfFullOut.planes[0].texture, 0), fCross.codes, kW, 0, kW, 0, kH) > 0,
+				L"CF-1132 #2: kSlotCrossfade with fieldScale=2.0 on native stage-0 texture must deband via stage 0");
+			Assert::IsTrue(deb.GrainProductsMissingReason().empty(), L"main missing reason stays empty");
+
+			// 3. kSlotCrossfade with fieldScale = 2.0 on a bare memo (missing all products) must NOT
+			// overwrite main's lastGrainProductsMissing or last*Fallback fields.
+			VpDebander::Params cfBare = DebandParamsD(bare.memo.get(), kSeqCross);
+			cfBare.fieldScale = 2.0;
+			pl_frame cfBareOut{};
+			Assert::IsTrue(deb.Apply(w.gpu, w.dispatch, crossImg, cfBare, cfBareOut, VpDebander::Module::kSlotCrossfade),
+				ExtendedRangeGpuProbe::ToWide("crossfade bare failed: " + deb.LastError()).c_str());
+			Assert::IsTrue(deb.GrainProductsMissingReason().empty(),
+				L"CF-1132 #2: kSlotCrossfade must not overwrite main GrainProductsMissingReason");
+			Assert::IsTrue(deb.LastGrainGuardFallback().empty(),
+				L"CF-1132 #2: kSlotCrossfade must not overwrite main LastGrainGuardFallback");
+			Assert::IsTrue(deb.LastBandMemoFallback().empty(),
+				L"CF-1132 #2: kSlotCrossfade must not overwrite main LastBandMemoFallback");
+			Assert::IsTrue(deb.LastJndFallback().empty(),
+				L"CF-1132 #2: kSlotCrossfade must not overwrite main LastJndFallback");
+			Assert::IsTrue(deb.LastEdgeMapFallback().empty(),
+				L"CF-1132 #2: kSlotCrossfade must not overwrite main LastEdgeMapFallback");
+
+			// Negative control: running the exact same bare-memo call on main slot 0 MUST populate
+			// main's GrainProductsMissingReason and LastGrainGuardFallback.
+			pl_frame mainBareOut{};
+			Assert::IsTrue(deb.Apply(w.gpu, w.dispatch, crossImg, cfBare, mainBareOut, 0),
+				ExtendedRangeGpuProbe::ToWide("main bare control failed: " + deb.LastError()).c_str());
+			Assert::IsFalse(deb.GrainProductsMissingReason().empty(),
+				L"negative control: bare memo on main slot 0 populates GrainProductsMissingReason");
+			Assert::IsFalse(deb.LastGrainGuardFallback().empty(),
+				L"negative control: bare memo on main slot 0 populates LastGrainGuardFallback");
+		}
 	};
 }

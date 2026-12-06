@@ -987,5 +987,96 @@ namespace VideoProcessorTest
 				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"decline: no crop product read, not the missing-bands case");
 			}
 		}
+
+		// CF-1132 #1: P12CropModule::OnLifecycle drops pinned per-host one-pole state immediately on
+		// SettingsApplied with Original pathway (f.code != 0), while keeping it alive on f.code == 0
+		// (negative control) and leaving other hosts untouched.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropOriginalSettingsAppliedDropsHeldStateImmediately)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P12CropOriginalSettingsAppliedDropsHeldStateImmediately)
+		{
+			struct HostStateCleanup
+			{
+				const void* hostA = nullptr;
+				const void* hostB = nullptr;
+				~HostStateCleanup()
+				{
+					std::lock_guard<std::mutex> g(R::P12CropDetail::StateMutex());
+					if (hostA != nullptr)
+						R::P12CropDetail::States().erase(hostA);
+					if (hostB != nullptr)
+						R::P12CropDetail::States().erase(hostB);
+				}
+			};
+
+			int hostTag = 0;
+			int otherHostTag = 0;
+			HostStateCleanup cleanup;
+			cleanup.hostA = &hostTag;
+			cleanup.hostB = &otherHostTag;
+
+			std::weak_ptr<R::P12CropDetail::Held> weakHost;
+			std::weak_ptr<R::P12CropDetail::Held> weakOther;
+			{
+				std::shared_ptr<R::P12CropDetail::Held> heldHost = std::make_shared<R::P12CropDetail::Held>();
+				std::shared_ptr<R::P12CropDetail::Held> heldOther = std::make_shared<R::P12CropDetail::Held>();
+				weakHost = heldHost;
+				weakOther = heldOther;
+				std::lock_guard<std::mutex> g(R::P12CropDetail::StateMutex());
+				R::P12CropDetail::HostState& stHost = R::P12CropDetail::States()[&hostTag];
+				stHost.have = true;
+				stHost.seq = 42u;
+				stHost.prev = heldHost;
+				R::P12CropDetail::HostState& stOther = R::P12CropDetail::States()[&otherHostTag];
+				stOther.have = true;
+				stOther.seq = 42u;
+				stOther.prev = heldOther;
+			}
+			Assert::IsFalse(weakHost.expired(), L"setup: host prev is pinned solely by States()");
+			Assert::IsFalse(weakOther.expired(), L"setup: other host prev is pinned solely by States()");
+
+			R::P12CropModule module;
+
+			// Negative control: SettingsApplied with code == 0 (VP-V pathway) MUST keep prev alive.
+			RendererExtension::LifecycleFacts keepFacts;
+			keepFacts.host = &hostTag;
+			keepFacts.kind = RendererExtension::Lifecycle::SettingsApplied;
+			keepFacts.code = 0;
+			module.OnLifecycle(keepFacts);
+			Assert::IsFalse(weakHost.expired(),
+				L"negative control: SettingsApplied with code == 0 keeps P12 crop prev alive");
+			{
+				std::lock_guard<std::mutex> g(R::P12CropDetail::StateMutex());
+				Assert::AreEqual(size_t(1), R::P12CropDetail::States().count(&hostTag),
+					L"negative control: host state remains registered on code == 0");
+			}
+
+			// Null-host SettingsApplied with code == 1 must not touch any live host.
+			RendererExtension::LifecycleFacts nullFacts;
+			nullFacts.host = nullptr;
+			nullFacts.kind = RendererExtension::Lifecycle::SettingsApplied;
+			nullFacts.code = 1;
+			module.OnLifecycle(nullFacts);
+			Assert::IsFalse(weakHost.expired(), L"null host never drops a valid host state");
+
+			// Original pathway: SettingsApplied with code == 1 MUST drop prev immediately.
+			RendererExtension::LifecycleFacts origFacts;
+			origFacts.host = &hostTag;
+			origFacts.kind = RendererExtension::Lifecycle::SettingsApplied;
+			origFacts.code = 1;
+			module.OnLifecycle(origFacts);
+			Assert::IsTrue(weakHost.expired(),
+				L"CF-1132 #1: Original-pathway SettingsApplied (code != 0) must release prev immediately");
+			Assert::IsFalse(weakOther.expired(),
+				L"Original-pathway SettingsApplied on one host must not drop another host's prev");
+			{
+				std::lock_guard<std::mutex> g(R::P12CropDetail::StateMutex());
+				Assert::AreEqual(size_t(0), R::P12CropDetail::States().count(&hostTag),
+					L"CF-1132 #1: host entry must be erased from States() on Original SettingsApplied");
+				Assert::AreEqual(size_t(1), R::P12CropDetail::States().count(&otherHostTag),
+					L"other host entry must remain intact");
+			}
+		}
 	};
 }

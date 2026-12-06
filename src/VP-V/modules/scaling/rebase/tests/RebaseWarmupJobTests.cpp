@@ -12,6 +12,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
@@ -282,6 +283,208 @@ namespace VideoProcessorTest
 			}
 
 			ctrl.Stop();
+		}
+
+		// CF-1132 #2: kRebasedPlanes (MakeP38OwnerFill) is JobClass::Core so it survives FillOff
+		// (SetOptionalFillsAllowed(false)), whereas a JobClass::Fill owner fill on the same memo is
+		// dropped with RegulatorDropped (negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(P38RebasedPlanesIsCoreAndSurvivesFillOffWhileOptionalFillDrops)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P38RebasedPlanesIsCoreAndSurvivesFillOffWhileOptionalFillDrops)
+		{
+			namespace RO = VpRebase::OwnerFills;
+			struct RebaseHostGuard
+			{
+				const void* host = nullptr;
+				explicit RebaseHostGuard(const void* h) : host(h) {}
+				~RebaseHostGuard()
+				{
+					if (host != nullptr)
+						RO::ClearRebasedPlanes(host);
+				}
+			};
+
+			const VpSkeleton::OwnerFill p38Fill = RO::MakeP38OwnerFill();
+			Assert::IsTrue(p38Fill.jobClass == VpSkeleton::JobClass::Core,
+				L"CF-1132 #2: MakeP38OwnerFill must declare JobClass::Core");
+
+			int hostTag = 0;
+			RebaseHostGuard guard(&hostTag);
+			pl_fmt_t fmtY{};
+			fmtY.name = "r16";
+			pl_tex_t yTex{};
+			yTex.params.w = 960;
+			yTex.params.h = 540;
+			yTex.params.format = &fmtY;
+			pl_frame rebased{};
+			rebased.num_planes = 1;
+			rebased.planes[0].texture = &yTex;
+			rebased.planes[0].components = 1;
+			rebased.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rebased.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			rebased.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			rebased.repr.bits.color_depth = 10;
+			rebased.repr.bits.sample_depth = 16;
+
+			const uint64_t seq = 91500u;
+			RO::NoteRebaseApply(&hostTag, 0);
+			RO::PublishRebasedPlanes(&hostTag, seq, rebased, 0, 1u);
+
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetHost(&hostTag);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, uint64_t(1) << 24);
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kRebasedPlanes, VpSkeleton::AcquireForm::Gpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kRebasedPlanes), RO::MakeP38OwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"kRebasedPlanes owner fill registered");
+
+			// Register an optional JobClass::Fill product on the same memo as the negative control.
+			int optionalSentinel = 0;
+			VpSkeleton::OwnerFill optionalFill;
+			optionalFill.view = true;
+			optionalFill.frameScoped = true;
+			optionalFill.renderThreadOnly = true;
+			optionalFill.jobClass = VpSkeleton::JobClass::Fill;
+			optionalFill.fill = [&optionalSentinel](const VpSkeleton::OwnerFillRequest&,
+				VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.gpu.resource = &optionalSentinel;
+				out.gpu.width = 64u;
+				out.gpu.height = 64u;
+				out.gpu.bytes = 0u;
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Gpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kBandMemo), std::move(optionalFill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"optional JobClass::Fill control registered");
+
+			memo.SetOptionalFillsAllowed(false);
+
+			const VpSkeleton::AcquireResult coreRes = memo.Acquire(VpSkeleton::kRebasedPlanes, seq,
+				VpSkeleton::AcquireForm::Gpu, RO::RebasedPlaneKey(1, 960u, 540u));
+			Assert::IsTrue(coreRes.Ok(),
+				L"CF-1132 #2: kRebasedPlanes (Core) must succeed when SetOptionalFillsAllowed(false)");
+			Assert::IsTrue(coreRes.gpu.resource == &yTex, L"kRebasedPlanes returned published texture");
+
+			// Negative control: JobClass::Fill on the exact same FillOff memo returns RegulatorDropped.
+			const VpSkeleton::AcquireResult fillOffRes = memo.Acquire(VpSkeleton::kBandMemo, seq,
+				VpSkeleton::AcquireForm::Gpu);
+			Assert::IsFalse(fillOffRes.Ok(),
+				L"negative control: JobClass::Fill must not succeed under SetOptionalFillsAllowed(false)");
+			Assert::IsTrue(fillOffRes.cause == VpSkeleton::AcquireCause::RegulatorDropped,
+				L"negative control: JobClass::Fill must fail with RegulatorDropped under FillOff");
+
+			// Positive control: re-enabling optional fills lets the same fill succeed.
+			memo.SetOptionalFillsAllowed(true);
+			const VpSkeleton::AcquireResult fillOnRes = memo.Acquire(VpSkeleton::kBandMemo, seq + 1u,
+				VpSkeleton::AcquireForm::Gpu);
+			Assert::IsTrue(fillOnRes.Ok(), L"control: JobClass::Fill succeeds when optional fills allowed");
+		}
+
+		// CF-1132 #2/#7: RebaseOwnerFills bounds its per-host rebased map at kMaxHosts (32) by evicting
+		// the oldest entry, and HasPublishedRebasedPlane matches exact pl_tex ptr OR matching (texW, texH)
+		// for the same seq while rejecting mismatched dims or wrong seq.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RebasedHostMapBoundsAndHasPublishedRebasedPlaneMatchesPtrOrDims)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RebasedHostMapBoundsAndHasPublishedRebasedPlaneMatchesPtrOrDims)
+		{
+			namespace RO = VpRebase::OwnerFills;
+			constexpr size_t kHostCount = 40u;
+			constexpr size_t kApplyOnlyHosts = 36u;
+			int hosts[kHostCount] = {};
+			int applyHosts[kApplyOnlyHosts] = {};
+
+			struct MultiHostGuard
+			{
+				const int* a;
+				size_t na;
+				const int* b;
+				size_t nb;
+				MultiHostGuard(const int* pa, size_t cna, const int* pb, size_t cnb)
+					: a(pa), na(cna), b(pb), nb(cnb)
+				{
+				}
+				~MultiHostGuard()
+				{
+					for (size_t i = 0; i < na; ++i)
+						RO::ClearRebasedPlanes(&a[i]);
+					for (size_t i = 0; i < nb; ++i)
+						RO::ClearRebasedPlanes(&b[i]);
+				}
+			};
+			MultiHostGuard guard(hosts, kHostCount, applyHosts, kApplyOnlyHosts);
+
+			pl_fmt_t fmtY{};
+			fmtY.name = "r16";
+			pl_tex_t tex[kHostCount] = {};
+			for (size_t i = 0; i < kHostCount; ++i)
+			{
+				tex[i].params.w = 640 + static_cast<int>(i) * 2;
+				tex[i].params.h = 360;
+				tex[i].params.format = &fmtY;
+			}
+			const uint64_t kBaseSeq = 91600u;
+			auto makeFrame = [](pl_tex t) {
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = t;
+				f.planes[0].components = 1;
+				f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.sample_depth = 16;
+				return f;
+			};
+
+			// Publish host 0 first and verify HasPublishedRebasedPlane match and negative controls.
+			RO::NoteRebaseApply(&hosts[0], 0);
+			RO::PublishRebasedPlanes(&hosts[0], kBaseSeq, makeFrame(&tex[0]), 0, 1u);
+
+			int otherTexTag = 0;
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kBaseSeq, 0, &tex[0], 0, 0),
+				L"exact pl_tex pointer match must succeed");
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kBaseSeq, 0, &otherTexTag, 640, 360),
+				L"matching (texW, texH) for same seq must succeed");
+
+			// Negative controls: mismatched dims, wrong seq, bad plane index, seq==0, tex==nullptr.
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq, 0, &otherTexTag, 642, 360),
+				L"negative control: mismatched width must be rejected");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq, 0, &otherTexTag, 640, 362),
+				L"negative control: mismatched height must be rejected");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq + 1u, 0, &tex[0], 640, 360),
+				L"negative control: wrong seq must be rejected");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq, 1, &tex[0], 640, 360),
+				L"negative control: unpublished plane index must be rejected");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq, -1, &tex[0], 640, 360),
+				L"negative control: negative plane index must be rejected");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(0u, 0, &tex[0], 640, 360),
+				L"negative control: seq == 0 must be rejected");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq, 0, nullptr, 640, 360),
+				L"negative control: null tex pointer must be rejected");
+
+			// Publish > kMaxHosts (32) hosts via PublishRebasedPlanes: oldest entries must evict cleanly.
+			for (size_t i = 1; i < kHostCount; ++i)
+			{
+				RO::NoteRebaseApply(&hosts[i], 0);
+				RO::PublishRebasedPlanes(&hosts[i], kBaseSeq + i, makeFrame(&tex[i]), 0, 1u);
+			}
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq, 0, &tex[0], 640, 360),
+				L"host 0 must be evicted once > 32 hosts are published");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq + 7u, 0, &tex[7], tex[7].params.w, 360),
+				L"host 7 (oldest 8 of 40) must be evicted at kMaxHosts = 32");
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(kBaseSeq + 39u, 0, &tex[39], tex[39].params.w, 360),
+				L"newest host 39 must remain published");
+
+			// NoteRebaseApply across > 32 fresh hosts also enforces kMaxHosts eviction on the rebased map.
+			for (size_t i = 0; i < kApplyOnlyHosts; ++i)
+				RO::NoteRebaseApply(&applyHosts[i], 0);
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq + 39u, 0, &tex[39], tex[39].params.w, 360),
+				L"36 fresh NoteRebaseApply hosts must evict earlier published host 39");
 		}
 	};
 

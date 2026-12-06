@@ -1168,6 +1168,66 @@ namespace GrainNodeTestsNs
 			}
 		}
 
+		// CF-1132 #12: BandMemoReserveBytes covers 3 R32F half-planes (12 bytes at 1x1) and
+		// MakeBandMemoOwnerFill(reserve).reserveFor scales by the variant's own width x height with
+		// 3 R32F planes for Stage::Half vs 2 R32F planes for Stage::Full (even when variant size != luma).
+		BEGIN_TEST_METHOD_ATTRIBUTE(BandMemoReserveBytesAndReserveForCoverHalfThreePlanesAndVariantDims)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BandMemoReserveBytesAndReserveForCoverHalfThreePlanesAndVariantDims)
+		{
+			namespace BM = VpUnit::BandMemo;
+			namespace GB = Vpv::GrainBand;
+
+			// 1x1: 3 * 1 * 1 * 4 = 12 bytes (half viaPlanes) strictly exceeds 2 * 1 * 1 * 4 = 8 (full).
+			Assert::AreEqual(uint64_t(12u), GB::BandMemoReserveBytes(VpSkeleton::Dims{ 1u, 1u }),
+				L"CF-1132 #12: BandMemoReserveBytes({1, 1}) must equal 12 (3 R32F half-planes)");
+			Assert::AreEqual(uint64_t(0u), GB::BandMemoReserveBytes(VpSkeleton::Dims{ 0u, 1080u }),
+				L"zero width reserves 0 bytes");
+			Assert::AreEqual(uint64_t(0u), GB::BandMemoReserveBytes(VpSkeleton::Dims{ 1920u, 0u }),
+				L"zero height reserves 0 bytes");
+			Assert::AreEqual(uint64_t(1920u) * 1080u * 4u * 2u,
+				GB::BandMemoReserveBytes(VpSkeleton::Dims{ 1920u, 1080u }),
+				L"large luma reserves 2 full R32F planes");
+
+			const uint64_t lumaReserve = GB::BandMemoReserveBytes(VpSkeleton::Dims{ 128u, 96u });
+			const VpSkeleton::OwnerFill fill = GB::MakeBandMemoOwnerFill(lumaReserve);
+			Assert::IsTrue(bool(fill.reserveFor), L"CF-1132 #12: MakeBandMemoOwnerFill must set reserveFor");
+
+			// 1x1 Half vs Full through reserveFor.
+			BM::BandKey half1x1;
+			half1x1.sigmaPx = 1.5;
+			half1x1.resolution = BM::Stage::Half;
+			half1x1.width = 1u;
+			half1x1.height = 1u;
+			BM::BandKey full1x1 = half1x1;
+			full1x1.resolution = BM::Stage::Full;
+			Assert::AreEqual(uint64_t(12u), fill.reserveFor(BM::ToVariant(half1x1)),
+				L"reserveFor(Half, 1x1) == 3 * 1 * 1 * 4 == 12");
+			Assert::AreEqual(uint64_t(8u), fill.reserveFor(BM::ToVariant(full1x1)),
+				L"negative control: reserveFor(Full, 1x1) == 2 * 1 * 1 * 4 == 8");
+
+			// Variant dimensions != luma (320x240 vs 128x96 luma): Half = 3 planes, Full = 2 planes.
+			BM::BandKey halfVar;
+			halfVar.sigmaPx = 2.5;
+			halfVar.resolution = BM::Stage::Half;
+			halfVar.width = 320u;
+			halfVar.height = 240u;
+			BM::BandKey fullVar = halfVar;
+			fullVar.resolution = BM::Stage::Full;
+			const uint64_t wantHalfVar = uint64_t(320u) * 240u * 4u * 3u;
+			const uint64_t wantFullVar = uint64_t(320u) * 240u * 4u * 2u;
+			Assert::AreEqual(wantHalfVar, fill.reserveFor(BM::ToVariant(halfVar)),
+				L"CF-1132 #12: reserveFor(Half, 320x240) covers 3 R32F planes at variant dims");
+			Assert::AreEqual(wantFullVar, fill.reserveFor(BM::ToVariant(fullVar)),
+				L"CF-1132 #12: reserveFor(Full, 320x240) covers 2 R32F planes at variant dims");
+			// Negative controls: base luma reserve under-estimates larger variant dims; Full < Half.
+			Assert::IsTrue(lumaReserve < wantFullVar && wantFullVar < wantHalfVar,
+				L"negative control: variant reserve strictly exceeds smaller lumaReserve and Half > Full");
+			Assert::AreEqual(lumaReserve, fill.reserveFor(VpSkeleton::VariantKey{}),
+				L"unkeyed / zero-size variant falls back to base reserveBytes");
+		}
+
 		// S2-H5 Follow-Up (MEDIUM-3): a failed ReplaceOwnerFill leaves the previously registered fill active on the
 		// skeleton; BandMemoModule must preserve Registered()==true and the prior RegisteredReserveBytes(), surface the
 		// failed replace visibly via FallbackLines()/OnStatus(Fallbacks) (Rule 4), use ReplaceOwnerFill (not RegisterOwnerFill,
