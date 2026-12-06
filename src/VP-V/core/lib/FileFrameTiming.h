@@ -46,8 +46,11 @@ struct FileFrameTiming
 	// DXVA2 nominal range from DirectShow VIDEOINFOHEADER2::dwControlFlags
 	// (0 = unknown/default, 1 = full 0-255, 2 = limited 16-235). Keeps exact
 	// sizeof(FileFrameTiming) parity with the original 1-byte reserved0 slot.
-	static constexpr uint8_t kNominalRangeUnknown = 0;
-	static constexpr uint8_t kNominalRangeFull = 1;
-	static constexpr uint8_t kNominalRangeLimited = 2;
+	enum : uint8_t
+	{
+		kNominalRangeUnknown = 0,
+		kNominalRangeFull = 1,
+		kNominalRangeLimited = 2
+	};
 	uint8_t fileNominalRange = kNominalRangeUnknown;
 };

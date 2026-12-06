@@ -249,6 +249,7 @@ namespace VPRendererFilter
 		// profile/config key changes; executed safely between samples on the streaming thread.
 		std::atomic<bool> m_rendererRestartPending{ false };
 		std::atomic<uint64_t> m_restartedForGeneration{ 0 };
+		std::atomic<bool> m_restartedForGenZero{ false };
 		FrameBufferPool m_bufferPool;
 		VPRendererVideoWindow m_window;
 

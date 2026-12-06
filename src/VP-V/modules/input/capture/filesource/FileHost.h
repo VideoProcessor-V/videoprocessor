@@ -160,7 +160,7 @@ namespace FileSource
 	private:
 		DisplayRuleExpression::ValueLookup RuleLookupLocked() const;
 		bool LoadLocked(const std::wstring& path, ConfigFile& config, std::string& error) const;
-		void TakeSettingsLocked(const ConfigFile& config);
+		void TakeSettingsLocked(const ConfigFile& hostConfig, const ConfigFile& vpvConfig);
 		void Apply(const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& snapshot, const char* reason);
 		void Refresh(const char* reason);
 		void WatchLoop(HANDLE change, std::wstring directory);

@@ -94,6 +94,7 @@ Cause CauseFromGapText(const char* text)
     static const Row rows[] = {
         { "missed frames", Cause::MissedFrames },
         { "capture timestamp discontinuity", Cause::TimestampBreak },
+        { "source discontinuity", Cause::FileDiscontinuity },
         { "stale capture delivery", Cause::StaleDelivery },
         { "stale capture delivery ended", Cause::StaleDeliveryEnded },
         { "queue overflow drop", Cause::OverflowDrop },

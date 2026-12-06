@@ -11,6 +11,8 @@
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <vprenderer/OptionalRendererLayout.h>
 
+#include <atomic>
+
 
 namespace VPRendererFilter
 {
@@ -46,6 +48,9 @@ namespace VPRendererFilter
 
 	namespace
 	{
+		std::atomic<HMODULE> g_loadedBetaModule{ nullptr };
+		std::atomic<HMODULE> g_loadedLegacyModule{ nullptr };
+
 		LoadedPlugin LoadPlugin(bool useBetaPlugin)
 		{
 			LoadedPlugin result;
@@ -162,9 +167,24 @@ namespace VPRendererFilter
 		if (useBetaPlugin)
 		{
 			static const LoadedPlugin betaPlugin = LoadPlugin(true);
+			if (betaPlugin.module)
+				g_loadedBetaModule.store(betaPlugin.module, std::memory_order_release);
 			return betaPlugin;
 		}
 		static const LoadedPlugin legacyPlugin = LoadPlugin(false);
+		if (legacyPlugin.module)
+			g_loadedLegacyModule.store(legacyPlugin.module, std::memory_order_release);
 		return legacyPlugin;
+	}
+
+
+	std::vector<HMODULE> GetLoadedVPRendererPluginModules()
+	{
+		std::vector<HMODULE> modules;
+		if (HMODULE beta = g_loadedBetaModule.load(std::memory_order_acquire))
+			modules.push_back(beta);
+		if (HMODULE legacy = g_loadedLegacyModule.load(std::memory_order_acquire))
+			modules.push_back(legacy);
+		return modules;
 	}
 }

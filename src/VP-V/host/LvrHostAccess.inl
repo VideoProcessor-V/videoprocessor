@@ -2138,30 +2138,37 @@ bool VpvHostAccess::DecideIngress(
 	meta.filmHz = ic.filmHz;
 	meta.filmUpdate = ic.filmUpdate;
 	meta.cadenceFacts = Vpv::Ingress::Take(rs.m_pulldownFrameFacts);
-	// D2 #2: if the previous frame passed DecideIngress in this generation but was dropped
-	// before OnFrameEnqueued (e.g., repeat-preserving drop or identity rejection), accumulate
+	// D2 #2 / HIGH-3: synchronize pending ingress metadata under r.m_queueMutex with OnQueueFlush
+	// and OnFrameEnqueued; if the previous frame passed DecideIngress in this generation but was
+	// dropped before OnFrameEnqueued (e.g., repeat-preserving drop or identity rejection), accumulate
 	// its gap non-destructively into this frame rather than overwriting it.
-	if (rs.m_hasPendingIngressMeta && rs.m_pendingIngressGeneration == generation)
 	{
-		const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
-		const VpvQueuedFrameMeta& dropped = rs.m_pendingIngressMeta;
-		const VpQueueRules::GapState prevGap{ dropped.gapBefore, dropped.gapFrames };
-		const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
-		const VpQueueRules::GapState merged = VpQueueRules::MergeDroppedGap(prevGap, nextGap, mergeDroppedGap);
-		const bool droppedNoFill = dropped.gapBefore && dropped.gapFrames == 0;
-		const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
-		if (!meta.gapBefore || (mergeDroppedGap && droppedNoFill && !nextNoFill))
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		if (r.m_queueGeneration == generation)
 		{
-			meta.gapCause = (mergeDroppedGap && dropped.gapBefore && dropped.gapCause)
-				? dropped.gapCause
-				: "repeat-preserving queue drop";
+			if (rs.m_hasPendingIngressMeta && rs.m_pendingIngressGeneration == generation)
+			{
+				const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
+				const VpvQueuedFrameMeta& dropped = rs.m_pendingIngressMeta;
+				const VpQueueRules::GapState prevGap{ dropped.gapBefore, dropped.gapFrames };
+				const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
+				const VpQueueRules::GapState merged = VpQueueRules::MergeDroppedGap(prevGap, nextGap, mergeDroppedGap);
+				const bool droppedNoFill = dropped.gapBefore && dropped.gapFrames == 0;
+				const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
+				if (!meta.gapBefore || (mergeDroppedGap && droppedNoFill && !nextNoFill))
+				{
+					meta.gapCause = (mergeDroppedGap && dropped.gapBefore && dropped.gapCause)
+						? dropped.gapCause
+						: "repeat-preserving queue drop";
+				}
+				meta.gapBefore = merged.gapBefore;
+				meta.gapFrames = merged.gapFrames;
+			}
+			rs.m_pendingIngressMeta = meta;
+			rs.m_pendingIngressGeneration = generation;
+			rs.m_hasPendingIngressMeta = true;
 		}
-		meta.gapBefore = merged.gapBefore;
-		meta.gapFrames = merged.gapFrames;
 	}
-	rs.m_pendingIngressMeta = meta;
-	rs.m_pendingIngressGeneration = generation;
-	rs.m_hasPendingIngressMeta = true;
 	return true;
 }
 
@@ -2176,7 +2183,8 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	VpvQueuedFrameMeta meta;
 	if (rs.m_hasPendingIngressMeta)
 	{
-		meta = rs.m_pendingIngressMeta;
+		if (rs.m_pendingIngressGeneration == queued.generation)
+			meta = rs.m_pendingIngressMeta;
 		rs.m_hasPendingIngressMeta = false;
 	}
 	meta.callbackQpc = queued.callbackQpc;
@@ -2197,6 +2205,8 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 			bool stillQueued = false;
 			for (const auto& qf : r.m_frameQueue)
 			{
+				if (qf.cadenceRepeat)
+					continue;
 				if (qf.sourceSequence == seq)
 				{
 					stillQueued = true;
@@ -2224,6 +2234,8 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 			uint64_t succSeq = queued.sourceSequence;
 			for (const auto& qf : r.m_frameQueue)
 			{
+				if (qf.cadenceRepeat)
+					continue;
 				if (qf.sourceSequence > droppedSeq && qf.sourceSequence < succSeq)
 					succSeq = qf.sourceSequence;
 			}
@@ -2240,7 +2252,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				{
 					succMeta.gapCause = (mergeDroppedGap && droppedMeta.gapBefore && droppedMeta.gapCause)
 						? droppedMeta.gapCause
-						: "queue overflow";
+						: "queue overflow drop";
 				}
 				succMeta.gapBefore = merged.gapBefore;
 				succMeta.gapFrames = merged.gapFrames;
@@ -2256,7 +2268,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 				{
 					meta.gapCause = (mergeDroppedGap && droppedMeta.gapBefore && droppedMeta.gapCause)
 						? droppedMeta.gapCause
-						: "queue overflow";
+						: "queue overflow drop";
 				}
 				meta.gapBefore = merged.gapBefore;
 				meta.gapFrames = merged.gapFrames;
@@ -2649,6 +2661,7 @@ void VpvHostAccess::OnFrameDequeued(
 	if (!s)
 		return;
 	s->ownerRenderer = &r;
+	const uint64_t prevSourceSequence = s->currentSourceSequence;
 	s->currentSourceSequence = sourceSequence;
 	s->currentFrameGeneration = frameGeneration;
 
@@ -2660,9 +2673,15 @@ void VpvHostAccess::OnFrameDequeued(
 		{
 			dequeuedMeta = it->second;
 			rs.m_frameMeta.erase(it);
+			s->drawFileNominalRange = dequeuedMeta.fileFrame
+				? dequeuedMeta.fileNominalRange
+				: FileFrameTiming::kNominalRangeUnknown;
+		}
+		else if (sourceSequence != prevSourceSequence)
+		{
+			s->drawFileNominalRange = FileFrameTiming::kNominalRangeUnknown;
 		}
 		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_frameMeta, sourceSequence);
-		s->drawFileNominalRange = dequeuedMeta.fileFrame ? dequeuedMeta.fileNominalRange : FileFrameTiming::kNominalRangeUnknown;
 		// Inspect next/ahead queued frames for de-judder B and C pairs.
 		s->repeatNextQueued = !r.m_frameQueue.empty() &&
 			r.m_frameQueue.front().cadenceRepeat &&
@@ -4757,9 +4776,14 @@ bool VpvHostAccess::GetActivityToastSnapshot(
 
 void VpvHostAccess::SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool running)
 {
-	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	const bool active = running && s != nullptr && !IsRendererOriginalPathway(r);
-	HdrInference::SyncSceneDemand(s, active);
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	const bool rsOriginal = !rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire);
+	VpvHostStore::WithImplLocked(r.m_impl.get(), [running, rsOriginal](ImplState& s) {
+		const bool active = running && !rsOriginal &&
+			!s.unattachedOriginalLock.load(std::memory_order_acquire) &&
+			!s.pipelineSlots.OriginalPathway();
+		HdrInference::SyncSceneDemand(&s, active);
+	});
 }
 
 bool VpvHostAccess::ResolveHdrVetoCaptureSequence(
@@ -4769,11 +4793,17 @@ bool VpvHostAccess::ResolveHdrVetoCaptureSequence(
 	uint64_t& sourceSeqOut)
 {
 	sourceSeqOut = 0;
-	if (IsRendererOriginalPathway(r))
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return false;
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && VpSkeleton::SceneRecordReader::ResolveCaptureSequenceForOwner(
-		s, captureCounter, timestampTicks, sourceSeqOut);
+	bool ok = false;
+	VpvHostStore::WithImplLocked(r.m_impl.get(), [&](ImplState& s) {
+		if (s.unattachedOriginalLock.load(std::memory_order_acquire) || s.pipelineSlots.OriginalPathway())
+			return;
+		ok = VpSkeleton::SceneRecordReader::ResolveCaptureSequenceForOwner(
+			&s, captureCounter, timestampTicks, sourceSeqOut);
+	});
+	return ok;
 }
 
 bool VpvHostAccess::PeekHdrVetoSceneCut(
@@ -4782,10 +4812,16 @@ bool VpvHostAccess::PeekHdrVetoSceneCut(
 	bool& cutOut)
 {
 	cutOut = false;
-	if (IsRendererOriginalPathway(r))
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return false;
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && VpSkeleton::SceneRecordReader::CutOfForOwner(s, sequence, cutOut);
+	bool ok = false;
+	VpvHostStore::WithImplLocked(r.m_impl.get(), [&](ImplState& s) {
+		if (s.unattachedOriginalLock.load(std::memory_order_acquire) || s.pipelineSlots.OriginalPathway())
+			return;
+		ok = VpSkeleton::SceneRecordReader::CutOfForOwner(&s, sequence, cutOut);
+	});
+	return ok;
 }
 
 uint64_t VpvHostAccess::LatestSealedHdrVetoSceneSequence(
@@ -4794,10 +4830,16 @@ uint64_t VpvHostAccess::LatestSealedHdrVetoSceneSequence(
 {
 	if (storeDepthOut)
 		*storeDepthOut = 0;
-	if (IsRendererOriginalPathway(r))
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return 0;
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s ? VpSkeleton::SceneRecordReader::LatestSealedSceneSequenceForOwner(s, storeDepthOut) : 0;
+	uint64_t latest = 0;
+	VpvHostStore::WithImplLocked(r.m_impl.get(), [&](ImplState& s) {
+		if (s.unattachedOriginalLock.load(std::memory_order_acquire) || s.pipelineSlots.OriginalPathway())
+			return;
+		latest = VpSkeleton::SceneRecordReader::LatestSealedSceneSequenceForOwner(&s, storeDepthOut);
+	});
+	return latest;
 }
 
 namespace

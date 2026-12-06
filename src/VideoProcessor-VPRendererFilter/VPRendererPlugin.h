@@ -9,6 +9,7 @@
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 
 #include <string>
+#include <vector>
 
 
 namespace VPRendererFilter
@@ -30,6 +31,9 @@ namespace VPRendererFilter
 	constexpr bool kUseBetaPlugin = true;
 
 	const LoadedPlugin& GetVPRendererPlugin(bool useBetaPlugin = kUseBetaPlugin);
+
+	// Returns the plugin module handles already loaded in this process (never triggers LoadLibrary).
+	std::vector<HMODULE> GetLoadedVPRendererPluginModules();
 
 	// Directory of the module containing the filter (VPRendererFilter.ax).
 	std::wstring FilterModuleDirectory();

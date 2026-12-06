@@ -249,6 +249,8 @@ namespace VpRebaseWarmup
 			if (Cancelled())
 				return false;
 			pl_cache_params cp = pl_cache_default_params;
+			cp.max_object_size = 64u * 1024u * 1024u;   // matches renderer shared cache contract
+			cp.max_total_size = 256u * 1024u * 1024u;   // matches renderer shared cache contract
 			pl_cache privateCache = pl_cache_create(&cp);
 			if (!privateCache)
 				return false;
@@ -257,8 +259,8 @@ namespace VpRebaseWarmup
 				pl_cache c = nullptr;
 				~CacheGuard() { if (c) pl_cache_destroy(&c); }
 			} cacheGuard{ privateCache };
-			if (!seedBlob.empty())
-				pl_cache_load(privateCache, seedBlob.data(), seedBlob.size());
+			if (!seedBlob.empty() && pl_cache_load(privateCache, seedBlob.data(), seedBlob.size()) < 0)
+				pl_cache_reset(privateCache);
 			if (!Compile(privateCache) || Cancelled())
 				return false;
 			const size_t required = pl_cache_save(privateCache, nullptr, 0);
@@ -429,12 +431,10 @@ namespace VpRebaseWarmup
 				if (!activeWorker)
 					activeWorker = std::make_shared<NlsPipelinePreparation>();
 				std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
-				{
-					std::lock_guard<std::mutex> lk(cancelMutex);
-					activeCancel = cancelFlag;
-				}
-				if (!Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
-					submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not rebuild the job every frame
+				if (Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
+					AdoptCancelToken(std::move(cancelFlag));
+				else
+					submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not cancel running job or rebuild every frame
 			}
 			if (!step.log.empty())
 				DebugLog::Log("%s", step.log.c_str());
@@ -499,9 +499,16 @@ namespace VpRebaseWarmup
 				cancelToRetire = activeCancel;
 				if (activeCancel)
 					activeCancel->store(true, std::memory_order_release);
+				activeCancel.reset();
 			}
 			if (activeWorker)
 				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
+			adopted.clear();
 		}
 
 		// The settings seam ENTERING the Original pathway (refs/113 F2; owner E3: the host's per-frame call is gated in
@@ -559,6 +566,15 @@ namespace VpRebaseWarmup
 			}
 			info.valid = true;
 			return info;
+		}
+
+		// Installs the accepted job's cancel token and signals any superseded prior job only after Submit succeeds.
+		void AdoptCancelToken(std::shared_ptr<std::atomic<bool>> next)
+		{
+			std::lock_guard<std::mutex> lk(cancelMutex);
+			if (activeCancel)
+				activeCancel->store(true, std::memory_order_release);
+			activeCancel = std::move(next);
 		}
 
 		Status Lookup(const std::string& key, pl_cache fallbackAdoptCache)

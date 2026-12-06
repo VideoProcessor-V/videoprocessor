@@ -190,7 +190,7 @@ namespace FileSource
 				vpvConfigIdentity = sidecarOk ? vpvConfig.GetContentIdentity() : 0;
 				if (sidecarOk)
 				{
-					TakeSettingsLocked(vpvConfig);
+					TakeSettingsLocked(config, vpvConfig);
 				}
 				else
 				{
@@ -198,6 +198,7 @@ namespace FileSource
 					DebugLog::Log("File host: sidecar vpv.cfg rejected (failing closed to Original pathway, led_holdover=0): %s",
 						sidecarError.empty() ? "failed to load vpv.cfg" : sidecarError.c_str());
 					settings = FileHostSettings();
+					ApplyPluginFlavorSettings(config, settings);
 					settings.originalPathway = true;
 					settings.ledHoldoverMs = 0;
 					avOffsetMs.store(settings.avOffsetMs, std::memory_order_release);
@@ -329,7 +330,7 @@ namespace FileSource
 			configLoaded = true;
 			configIdentity = config.GetContentIdentity();
 			vpvConfigIdentity = nextVpvIdentity;
-			TakeSettingsLocked(vpvConfig);
+			TakeSettingsLocked(config, vpvConfig);
 			if (runtime.IsInitialized())
 			{
 				UnifiedProfileRuntime::RefreshResult result;
@@ -427,10 +428,10 @@ namespace FileSource
 	}
 
 
-	void FileHost::TakeSettingsLocked(const ConfigFile& config)
+	void FileHost::TakeSettingsLocked(const ConfigFile& hostConfig, const ConfigFile& vpvConfig)
 	{
 		std::vector<std::string> problems;
-		settings = ReadFileHostSettings(config, &problems);
+		settings = ReadFileHostSettings(vpvConfig, &problems, &hostConfig);
 		for (const std::string& problem : problems)
 			DebugLog::Log("File host: %s", problem.c_str());
 		avOffsetMs.store(settings.avOffsetMs, std::memory_order_release);

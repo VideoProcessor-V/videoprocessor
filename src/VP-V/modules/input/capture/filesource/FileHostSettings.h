@@ -69,8 +69,30 @@ namespace FileSource
 		}
 	}
 
+	inline void ApplyPluginFlavorSettings(const ConfigFile& config, FileHostSettings& settings)
+	{
+		std::string text;
+		if (config.TryGetString("general", "renderer", text))
+		{
+			std::string lower = ConfigFile::Trim(text);
+			std::transform(lower.begin(), lower.end(), lower.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (lower == "vp renderer (legacy)")
+				settings.useBetaLibplacebo = false;
+			else if (lower == "vp renderer" || lower == "vp renderer (beta)")
+				settings.useBetaLibplacebo = true;
+		}
+		if (config.TryGetString("general", "use_beta_libplacebo", text))
+		{
+			bool parsed = true;
+			if (ParseOptionalBool(text, parsed))
+				settings.useBetaLibplacebo = parsed;
+		}
+	}
+
 	inline FileHostSettings ReadFileHostSettings(const ConfigFile& config,
-		std::vector<std::string>* problems = nullptr)
+		std::vector<std::string>* problems = nullptr,
+		const ConfigFile* baseConfig = nullptr)
 	{
 		FileHostSettings settings;
 		std::string text;
@@ -97,20 +119,9 @@ namespace FileSource
 					std::to_string(MainConfigSchema::FileLedHoldoverMaxMs) + "; using " +
 					std::to_string(settings.ledHoldoverMs));
 		}
-		if (config.TryGetString("general", "renderer", text))
-		{
-			std::string lower = ConfigFile::Trim(text);
-			std::transform(lower.begin(), lower.end(), lower.begin(),
-				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (lower == "vp renderer (legacy)")
-				settings.useBetaLibplacebo = false;
-		}
-		if (config.TryGetString("general", "use_beta_libplacebo", text))
-		{
-			bool parsed = true;
-			if (ParseOptionalBool(text, parsed))
-				settings.useBetaLibplacebo = parsed;
-		}
+		if (baseConfig != nullptr)
+			ApplyPluginFlavorSettings(*baseConfig, settings);
+		ApplyPluginFlavorSettings(config, settings);
 		settings.originalPathway = OriginalPathwayForConfig(
 			[&config](const char* section, const char* key, std::string& out)
 			{

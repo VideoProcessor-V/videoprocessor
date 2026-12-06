@@ -21,16 +21,18 @@ namespace VPRendererFilter
 
 		void EndHeldDrive(const char* why)
 		{
-			const LoadedPlugin& plugin = GetVPRendererPlugin();
-			if (!plugin.IsLoaded())
-				return;
-			const auto endHeld = reinterpret_cast<VideoProcessorLibplaceboEndHeldLedDriveFn>(
-				GetProcAddress(plugin.module, VP_LIBPLACEBO_END_HELD_LED_DRIVE_EXPORT));
-			if (!endHeld)
-				return;   // an older plugin without hold-over: nothing is ever held
-			const int ended = endHeld();
-			DebugLog::Log("VP Renderer filter: %s; held LED drive %s", why,
-				ended ? "ended (full light restored)" : "none");
+			for (HMODULE module : GetLoadedVPRendererPluginModules())
+			{
+				if (!module)
+					continue;
+				const auto endHeld = reinterpret_cast<VideoProcessorLibplaceboEndHeldLedDriveFn>(
+					GetProcAddress(module, VP_LIBPLACEBO_END_HELD_LED_DRIVE_EXPORT));
+				if (!endHeld)
+					continue;   // an older plugin without hold-over: nothing is ever held
+				const int ended = endHeld();
+				DebugLog::Log("VP Renderer filter: %s; held LED drive %s", why,
+					ended ? "ended (full light restored)" : "none");
+			}
 		}
 
 		void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,

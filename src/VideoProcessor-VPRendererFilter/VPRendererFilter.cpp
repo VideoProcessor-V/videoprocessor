@@ -206,7 +206,9 @@ namespace VPRendererFilter
 		}
 		// Refuse every type (so the pin never connects) when the plugin is not
 		// usable: missing, or not of ABI VP_LIBPLACEBO_PLUGIN_API_VERSION.
-		const LoadedPlugin& plugin = GetVPRendererPlugin();
+		StartHost();
+		const bool useBetaPlugin = m_host ? m_host->UseBetaLibplacebo() : kUseBetaPlugin;
+		const LoadedPlugin& plugin = GetVPRendererPlugin(useBetaPlugin);
 		if (!plugin.IsLoaded())
 		{
 			if (ShouldLog(g_rejectLogs))
@@ -425,6 +427,8 @@ namespace VPRendererFilter
 			RationalRate initialRate;
 			if (CurrentFormat(format))
 				initialRate = filesource::SnapAvgTimePerFrame(format.avgTimePerFrame);
+			if (!initialRate.IsValid() && m_sourceRate.IsValid())
+				initialRate = m_sourceRate;
 			if (!EnsureVideoState(initialRate, stateReason))
 				DebugLog::Log("VP Renderer filter: video state deferred to the first samples: %s",
 					stateReason.c_str());
@@ -531,7 +535,10 @@ namespace VPRendererFilter
 		{
 			const auto snapshot = m_host->Snapshot();
 			const uint64_t snapGen = snapshot ? snapshot->generation : 0;
-			if (snapGen == 0 || m_restartedForGeneration.exchange(snapGen, std::memory_order_acq_rel) != snapGen)
+			const bool allowRestart = (snapGen == 0)
+				? !m_restartedForGenZero.exchange(true, std::memory_order_acq_rel)
+				: (m_restartedForGeneration.exchange(snapGen, std::memory_order_acq_rel) != snapGen);
+			if (allowRestart)
 			{
 				m_rendererRestartPending.store(true, std::memory_order_release);
 				DebugLog::Log("VP Renderer filter: profile change requires renderer restart (generation %llu); rebuilding before next sample",
