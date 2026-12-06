@@ -311,7 +311,7 @@ ambient_adapt (the render black is always `sdr_black_nits`, so nothing could lif
 
 - Keys: `adaptive_gamma`, `cut_threshold`, `gamma_boost`, `intent_black`, `led_drive`, `shadow_lift_ansi`.
 - Tiers: not tiered.
-- VP-V page, Dynamic Drive tab: not tiered (Not a quality/cost choice: Dynamic Drive is set up on its own page (projector, script/compensate).).
+- VP-V page, Dynamic Drive tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#7-dynamic-drive](../../../../../docs/settings/VP-settings-reference.md#7-dynamic-drive).
 - Fallback entry ("Fallbacks engaged"): `LED drive (held at full: picture compensation unavailable (<reason>))`.
 

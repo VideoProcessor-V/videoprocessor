@@ -378,25 +378,26 @@ namespace Vpv
         {
             // The five positions (docs/VP-motion-slider.md §3), the keys they move, the defaults
             // an unset field means. Strings as the fields hold them.
-            struct MotionPosition { const char* name; const char* cost; const char* description; std::array<const char*, 8> values; };
+            struct MotionPosition { const char* name; const char* description; std::array<const char*, 8> values; };
             static const std::array<const char*, 8> kKeys = { "dejudder_strength", "dejudder_strength_even", "dejudder_even_rates",
                 "dejudder_object_strength", "dejudder_motion_rolloff", "dejudder_roll_floor", "dejudder_roll_lo", "dejudder_roll_hi" };
             static const std::array<const char*, 8> kDefaults = { "0", "0", "whole", "1", "off", "0.25", "8", "24" };
+            // GPU cost mark for de-judder extras comes from the single measured Admission::CostMark on motionBox (+++, 7.00 ms).
             static const std::array<MotionPosition, 6> kPositions = { {
-                { "As shot", "", "No motion processing. Frames shown exactly as the source provides them, with the cadence the "
+                { "As shot", "No motion processing. Frames shown exactly as the source provides them, with the cadence the "
                     "display imposes (3:2 at 24p).", { "0", "0", "whole", "1", "off", "0.25", "8", "24" } },
-                { "Film", " (GPU +)", "Eases the 3:2 hitch a little (the in-between pictures moved 15% of the way to even motion); "
+                { "Film", "Eases the 3:2 hitch a little (the in-between pictures moved 15% of the way to even motion); "
                     "people and fast action keep most of their film motion.", { "0.15", "0", "whole", "0.4", "on", "0.15", "6", "18" } },
-                { "Cinema (default)", " (GPU +)", "Eases the 3:2 hitch on pans (a quarter of the way to even motion; the earlier "
+                { "Cinema (default)", "Eases the 3:2 hitch on pans (a quarter of the way to even motion; the earlier "
                     "Gentle). People keep about half their 24p character; fast action keeps its strobing.",
                     { "0.25", "0", "whole", "0.5", "on", "0.25", "8", "24" } },
-                { "Natural", " (GPU ++)", "Smoother: film 40% of the way to even motion, 30p material (documentaries) halfway "
+                { "Natural", "Smoother: film 40% of the way to even motion, 30p material (documentaries) halfway "
                     "to 60p, people smoothed most of the way. Fast action still partly strobes.",
                     { "0.4", "0.5", "whole_and_1001", "0.7", "on", "0.5", "12", "36" } },
-                { "Smooth", " (GPU ++)", "Film two-thirds of the way to even motion, 30p 80% of the way to 60p, people nearly as "
+                { "Smooth", "Film two-thirds of the way to even motion, 30p 80% of the way to 60p, people nearly as "
                     "smooth as the camera; fast action strobes only a little. Clearly smoother than film.",
                     { "0.65", "0.8", "whole_and_1001", "0.85", "on", "0.75", "16", "48" } },
-                { "Max", " (GPU ++)", "Full strength: the in-between pictures at their true times, 30p fully doubled to 60p, "
+                { "Max", "Full strength: the in-between pictures at their true times, 30p fully doubled to 60p, "
                     "everything smoothed alike, no strobing kept. The \"video\" look - for sport and live events, wrong for "
                     "films - and where any motion error shows most.", { "1", "1", "whole_and_1001", "1", "off", "1", "16", "48" } } } };
             const std::array<QLineEdit*, 8> texts = { dejudderStrength, strengthEven, nullptr, objectStrength, nullptr, rollFloor, rollLo, rollHi };
@@ -447,7 +448,7 @@ namespace Vpv
                     {
                         const QSignalBlocker blocker(motionSlider);
                         motionSlider->setValue(p);
-                        motionName->setText(QString::fromLatin1(kPositions[p].name) + QString::fromLatin1(kPositions[p].cost));
+                        motionName->setText(QString::fromLatin1(kPositions[p].name));
                         motionDescription->setText(QString::fromLatin1(kPositions[p].description));
                         return;
                     }

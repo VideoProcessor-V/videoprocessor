@@ -1895,8 +1895,8 @@ namespace Vpv
 				const SetByResult result = SetBy(q);
 				note.label->setText(QString::fromStdString(result.text));
 				note.label->setProperty("vpvSource", static_cast<int>(result.source));
-				note.label->setToolTip(QStringLiteral("Where this value comes from: the Original pathway, a master above it (a tier, a "
-					"slider, a preset), a profile rule, your own entry in this profile, the default profile, or VP's built-in default."));
+				note.label->setToolTip(QStringLiteral("Where this value comes from: the Original pathway, a master above it (a slider "
+					"or a feature switch), a profile rule, your own entry in this profile, the default profile, or VP's built-in default."));
 				note.label->setVisible(note.field && !note.field->isHidden());
 			}
 		}
@@ -4228,7 +4228,7 @@ namespace Vpv
 		pathway->addItem(QStringLiteral("Original (Bill's)"), QStringLiteral("on"));
 		pathway->setToolTip(QStringLiteral(
 			"VP-V: the settings below own the units they list, and the matching controls on the other pages are greyed "
-			"(\"Managed by VP-V\"). Original: the tiers and VP-V switches are disabled and the other pages behave exactly "
+			"(\"Managed by VP-V\"). Original: VP-V settings are disabled and the other pages behave exactly "
 			"as upstream. In the renderer, Original switches every VP addition off and runs the mixed stages in their "
 			"upstream form (ADR-0019). Stored as [vpv] pipeline_original_pathway."));
 		// Compact header strip: row 1 holds Pathway + Profile; row 2 holds the developer-tools toggle
@@ -4461,7 +4461,11 @@ namespace Vpv
 		migrationNote->setProperty("vpvOffNote", true);
 		budgetCard.Add(migrationNote);
 
-		state->refreshers.push_back([pathwayStatus, budgetBar, budgetSummary, budgetBreakdown](const std::shared_ptr<State>& state)
+		QPointer<QLabel> pathwayStatusPtr(pathwayStatus);
+		QPointer<QProgressBar> budgetBarPtr(budgetBar);
+		QPointer<QLabel> budgetSummaryPtr(budgetSummary);
+		QPointer<QLabel> budgetBreakdownPtr(budgetBreakdown);
+		state->refreshers.push_back([pathwayStatusPtr, budgetBarPtr, budgetSummaryPtr, budgetBreakdownPtr](const std::shared_ptr<State>& state)
 		{
 			// Line 1: mode + active Rendering profile name.
 			QString activeProfile = PlainProfileName(state);
@@ -4476,52 +4480,62 @@ namespace Vpv
 				: laneRaw == QStringLiteral("shadow") ? QStringLiteral("Shadow (CPU only)")
 				: QStringLiteral("Off");
 			const QString sceneText = state->vpvOn ? QStringLiteral("12-bit active") : QStringLiteral("Off (Original pathway)");
-			pathwayStatus->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>"
-				"<br>Core pipeline: Analysis lane <b>%3</b> &nbsp;&middot;&nbsp; Scene detection: <b>%4</b>")
-				.arg(modeText.toHtmlEscaped(), activeProfile.toHtmlEscaped(), laneText.toHtmlEscaped(), sceneText.toHtmlEscaped()));
+			if (pathwayStatusPtr)
+				pathwayStatusPtr->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>"
+					"<br>Core pipeline: Analysis lane <b>%3</b> &nbsp;&middot;&nbsp; Scene detection: <b>%4</b>")
+					.arg(modeText.toHtmlEscaped(), activeProfile.toHtmlEscaped(), laneText.toHtmlEscaped(), sceneText.toHtmlEscaped()));
 
 			const BudgetSummary b = ComputeBudget(TierTable(), state->MakeGetter(), kReference4k30PeriodMs);
-			const int maxUnits = (std::max)(1, static_cast<int>(std::lround(b.budgetMs * 100.0)));
-			const int curUnits = (std::min)(maxUnits, (std::max)(0, static_cast<int>(std::lround(b.measuredMs * 100.0))));
-			const double pct = (b.budgetMs > 0.0) ? (100.0 * b.measuredMs / b.budgetMs) : 0.0;
-			budgetBar->setRange(0, maxUnits);
-			budgetBar->setValue(curUnits);
-			budgetBar->setFormat(QStringLiteral("%1 / %2 ms (%3%)")
-				.arg(b.measuredMs, 0, 'f', 2)
-				.arg(b.budgetMs, 0, 'f', 2)
-				.arg(pct, 0, 'f', 0));
-			budgetBar->setProperty("measuredMs", b.measuredMs);
-			budgetBar->setProperty("budgetMs", b.budgetMs);
-			budgetBar->setProperty("measuredCount", b.measuredCount);
-			budgetBar->setProperty("untimedCount", b.untimedCount);
+			if (budgetBarPtr)
+			{
+				const int maxUnits = (std::max)(1, static_cast<int>(std::lround(b.budgetMs * 100.0)));
+				const int curUnits = (std::min)(maxUnits, (std::max)(0, static_cast<int>(std::lround(b.measuredMs * 100.0))));
+				const double pct = (b.budgetMs > 0.0) ? (100.0 * b.measuredMs / b.budgetMs) : 0.0;
+				budgetBarPtr->setRange(0, maxUnits);
+				budgetBarPtr->setValue(curUnits);
+				budgetBarPtr->setFormat(QStringLiteral("%1 / %2 ms (%3%)")
+					.arg(b.measuredMs, 0, 'f', 2)
+					.arg(b.budgetMs, 0, 'f', 2)
+					.arg(pct, 0, 'f', 0));
+				budgetBarPtr->setProperty("measuredMs", b.measuredMs);
+				budgetBarPtr->setProperty("budgetMs", b.budgetMs);
+				budgetBarPtr->setProperty("measuredCount", b.measuredCount);
+				budgetBarPtr->setProperty("untimedCount", b.untimedCount);
+			}
 
-			QString summaryText = QStringLiteral("Enabled measured total: %1 ms / %2 ms (4K30 laptop)")
-				.arg(b.measuredMs, 0, 'f', 2)
-				.arg(b.budgetMs, 0, 'f', 2);
-			if (b.untimedCount > 0)
-				summaryText += QStringLiteral(" + %1 untimed").arg(b.untimedCount);
-			budgetSummary->setText(summaryText);
+			if (budgetSummaryPtr)
+			{
+				QString summaryText = QStringLiteral("Enabled measured total: %1 ms / %2 ms (4K30 laptop)")
+					.arg(b.measuredMs, 0, 'f', 2)
+					.arg(b.budgetMs, 0, 'f', 2);
+				if (b.untimedCount > 0)
+					summaryText += QStringLiteral(" + %1 untimed").arg(b.untimedCount);
+				budgetSummaryPtr->setText(summaryText);
+			}
 
-			QStringList lines;
-			if (!b.measuredEnabled.empty())
+			if (budgetBreakdownPtr)
 			{
-				QStringList items;
-				for (const EnabledCostItem& it : b.measuredEnabled)
-					items << QStringLiteral("%1 (%2, %3 ms)").arg(Q(it.cost->label), Q(it.mark)).arg(it.cost->costMs, 0, 'f', 2);
-				lines << QStringLiteral("Measured enabled (%1): %2.").arg(b.measuredCount).arg(items.join(QStringLiteral("; ")));
+				QStringList lines;
+				if (!b.measuredEnabled.empty())
+				{
+					QStringList items;
+					for (const EnabledCostItem& it : b.measuredEnabled)
+						items << QStringLiteral("%1 (%2, %3 ms)").arg(Q(it.cost->label), Q(it.mark)).arg(it.cost->costMs, 0, 'f', 2);
+					lines << QStringLiteral("Measured enabled (%1): %2.").arg(b.measuredCount).arg(items.join(QStringLiteral("; ")));
+				}
+				else
+				{
+					lines << QStringLiteral("Measured enabled (0): none.");
+				}
+				if (!b.untimedEnabled.empty())
+				{
+					QStringList items;
+					for (const FeatureCost* fc : b.untimedEnabled)
+						items << Q(fc->label);
+					lines << QStringLiteral("Untimed enabled (+ %1 untimed): %2.").arg(b.untimedCount).arg(items.join(QStringLiteral("; ")));
+				}
+				budgetBreakdownPtr->setText(lines.join(QLatin1Char('\n')));
 			}
-			else
-			{
-				lines << QStringLiteral("Measured enabled (0): none.");
-			}
-			if (!b.untimedEnabled.empty())
-			{
-				QStringList items;
-				for (const FeatureCost* fc : b.untimedEnabled)
-					items << Q(fc->label);
-				lines << QStringLiteral("Untimed enabled (+ %1 untimed): %2.").arg(b.untimedCount).arg(items.join(QStringLiteral("; ")));
-			}
-			budgetBreakdown->setText(lines.join(QLatin1Char('\n')));
 		});
 
 		// ---- Overview Card 3: 32-bit High-Precision Processing ----
@@ -4538,22 +4552,30 @@ namespace Vpv
 					overviewLayout->addWidget(precisionCard.frame);
 					AddToggleRow(state, Q(u.id), t, precisionCard.Form());
 					if (auto* combo = precisionCard.body->findChild<QComboBox*>(ObjectName(Q(u.id) + QStringLiteral(".fbo_float32"))))
-						combo->setToolTip(QStringLiteral("Full precision: each intermediate picture in 32-bit float. "
+					{
+						const QString existingTip = combo->toolTip();
+						const QString costLine = existingTip.startsWith(QStringLiteral("GPU cost"))
+							? existingTip.section(QLatin1Char('\n'), 0, 0) + QLatin1Char('\n')
+							: QString();
+						combo->setToolTip(costLine + QStringLiteral("Full precision: each intermediate picture in 32-bit float. "
 							"On (the default, \"auto\"): exact highlights. Off: half-float intermediates save GPU memory bandwidth "
 							"(a few ms per frame at 4K on a laptop GPU), and values above white may round by up to 0.84 of a "
 							"10-bit step. The final output stage is always 32-bit float. Key fbo_float32."));
+					}
 					auto* precisionNote = Help(QString());
 					precisionNote->setObjectName(ObjectName(QStringLiteral("full_precision.note")));
 					precisionNote->setProperty("vpvPrecisionNote", true);
 					precisionCard.Form()->addRow(precisionNote);
-					state->refreshers.push_back([precisionNote](const std::shared_ptr<State>& state)
+					QPointer<QLabel> precisionNotePtr(precisionNote);
+					state->refreshers.push_back([precisionNotePtr](const std::shared_ptr<State>& state)
 					{
+						if (!precisionNotePtr) return;
 						std::string v = state->Get("fbo_float32");
 						if (v.empty()) v = TierTable().Default("fbo_float32");
 						const bool off = SameValue(v, "off");
-						precisionNote->setText(off ? QStringLiteral("Full precision is off for this profile: highlights may round by "
+						precisionNotePtr->setText(off ? QStringLiteral("Full precision is off for this profile: highlights may round by "
 							"up to 0.84 of a 10-bit step (to save GPU time).") : QString());
-						precisionNote->setVisible(off);
+						precisionNotePtr->setVisible(off);
 					});
 				}
 
@@ -4813,39 +4835,19 @@ namespace Vpv
 		QWidget* drivePage = OrganiseDynamicDrive(host, state);
 		OrganiseRendering(host, &state->upstreamIndex);
 		NoteInputPolicy(host, &state->upstreamIndex);
-		// Picture evidence slider applies only while Source resolution is auto (re-base active).
+		// Picture evidence slider's enabled/tooltip state is owned by scaling.rebase's LockKind::Feature lock;
+		// keep only the VP-V minimum-position clamp (Off is owned by Source resolution, not the evidence slider).
 		auto tasteResolved = std::make_shared<bool>(false);
-		auto tasteBox = std::make_shared<QPointer<QWidget>>();
 		auto tasteSlider = std::make_shared<QPointer<QSlider>>();
-		state->refreshers.push_back([tasteResolved, tasteBox, tasteSlider](const std::shared_ptr<State>& state)
+		state->refreshers.push_back([tasteResolved, tasteSlider](const std::shared_ptr<State>& state)
 		{
 			if (!*tasteResolved && state->root)
 			{
 				*tasteResolved = true;
-				if (!state->rootIndex.Empty())
-				{
-					*tasteBox = state->rootIndex.FindFirst<QWidget>(state->root, QStringLiteral("config.vprenderer.picture_preset_box"));
-					*tasteSlider = state->rootIndex.FindFirst<QSlider>(state->root, QStringLiteral("config.vprenderer.picture_preset"));
-				}
-				else
-				{
-					*tasteBox = state->root->findChild<QWidget*>(QStringLiteral("config.vprenderer.picture_preset_box"));
-					*tasteSlider = state->root->findChild<QSlider*>(QStringLiteral("config.vprenderer.picture_preset"));
-				}
+				*tasteSlider = !state->rootIndex.Empty()
+					? state->rootIndex.FindFirst<QSlider>(state->root, QStringLiteral("config.vprenderer.picture_preset"))
+					: state->root->findChild<QSlider*>(QStringLiteral("config.vprenderer.picture_preset"));
 			}
-			const Table& t = TierTable();
-			auto lockBox = [](QWidget* box, bool locked, const QString& why)
-			{
-				if (!box) return;
-				if (!box->property("vpvTasteTip").isValid()) box->setProperty("vpvTasteTip", box->toolTip());
-				box->setEnabled(!locked);
-				box->setToolTip(locked ? why : box->property("vpvTasteTip").toString());
-			};
-			std::string source = state->Get("source_resolution");
-			if (source.empty()) source = t.Default("source_resolution");
-			const bool rebaseOff = state->vpvOn && !SameValue(source, "auto");
-			lockBox(*tasteBox, rebaseOff,
-				QStringLiteral("Re-base is off (Source resolution is not auto). Set Source resolution to auto above to adjust how much evidence it needs."));
 			if (QSlider* slider = *tasteSlider)
 			{
 				const QSignalBlocker blocker(slider);

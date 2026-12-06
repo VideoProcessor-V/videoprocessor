@@ -323,8 +323,8 @@ The D5 DV tap (refs/118 section 9) follows the same rule:
 
 - Keys: `capture_path`, `capture_upload`, `native_rgb_ingest`.
 - Tiers: not tiered (always on); manual paths in Config.
-- VP-V page, Input tab: not tiered (Always on: capture and timing have no quality steps, only paths (the toggles below).).
-- Listed under the tier: `capture_path`, `capture_upload`, `native_rgb_ingest`.
+- VP-V page, Input tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `capture_path`, `capture_upload`, `native_rgb_ingest`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#2-input](../../../../../docs/settings/VP-settings-reference.md#2-input).
 - Fallback entry ("Fallbacks engaged"): `capture GPU unpack: CPU formatters for the session: <error> | native RGB GPU unpack: CPU conversion to 10-bit 4:2:0 for the session: <error> | early upload: the render upload (<error>)`.
 

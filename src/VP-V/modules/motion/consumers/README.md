@@ -256,8 +256,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `cadence_class_fixes`, `dejudder_block_taper`, `dejudder_estimate_ahead`, `dejudder_even_rates`, `dejudder_frame_trust`, `dejudder_hold_feather_px`, `dejudder_hold_hysteresis`, `dejudder_landing_check`, `dejudder_motion_rolloff`, `dejudder_motion_scale_hi`, `dejudder_motion_scale_lo`, `dejudder_object_strength`, `dejudder_occlusion_fill`, `dejudder_pixel_trust`, `dejudder_pixel_trust_hi`, `dejudder_pixel_trust_lo`, `dejudder_roll_floor`, `dejudder_roll_hi`, `dejudder_roll_lo`, `dejudder_source_warp_filter`, `dejudder_strength`, `dejudder_strength_even`, `dejudder_taper_sad`, `dejudder_trust_scale`, `dejudder_warp_stage`, `dither_vectors`, `frame_mixer`, `general_rate_fixes`, `interpolation`, `interpolation_fallback`, `interpolation_fill_gaps`, `interpolation_grain`, `occlusion_mask`, `smooth_motion`, `source_class`.
 - Tiers: Classic off .. Upper full.
-- VP-V page, Motion tab: tiers Classic / Low / Mid / Upper; tier keys `dejudder_est_qpel`, `dejudder_est_split`, `motion_ahead_frames`, `optical_flow`.
-- Listed under the tier: `interpolation_fill_gaps`, `interpolation`, `dither_vectors`, `interpolation_fallback`, `intent_motion`.
+- VP-V page, Motion tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `interpolation_fill_gaps`, `interpolation`, `interpolation_fallback`, `intent_motion`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#3-motion](../../../../../docs/settings/VP-settings-reference.md#3-motion).
 - Fallback entry ("Fallbacks engaged"): `motion consumers: <warp failed | rendered warp failed | interpolation failed>: the source frame is shown instead`.
 

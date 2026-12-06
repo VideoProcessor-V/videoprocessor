@@ -76,8 +76,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 - Keys: none yet.
 - Planned keys (not yet implemented): `encoding_repair`.
 - Tiers: Classic off; Low VP restore or small A; Mid A; Upper A_motion.
-- VP-V page, Repair tab: tiers Classic / Low / Mid; tier keys `deband_vp`, `detail_pulse_stabilise`, `texture_restore`.
-- Listed under the tier: `temporal_detail`, `td_limit_kappa`, `td_mode`, `td_overlay`, `td_solver`, `td_quality_signal`, `td_stats_pooling`, `td_anchored_carry`, `td_smooth_warp`, `td_hard_fb_gate`, `td_chroma_weights`, `td_smooth_grain_guard`, `td_subpixel_debias`, `td_edge_upsample`, `td_neighborhood_clamp`, `td_region_tailoring`, `td_bokeh_match_delta`, `td_region_deband`.
+- VP-V page, Repair tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `temporal_detail`, `td_limit_kappa`, `td_mode`, `td_overlay`, `td_solver`, `td_quality_signal`, `td_stats_pooling`, `td_anchored_carry`, `td_smooth_warp`, `td_hard_fb_gate`, `td_chroma_weights`, `td_smooth_grain_guard`, `td_subpixel_debias`, `td_edge_upsample`, `td_neighborhood_clamp`, `td_region_tailoring`, `td_bokeh_match_delta`, `td_region_deband`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#4-repair](../../../../../docs/settings/VP-settings-reference.md#4-repair).
 - Fallback entry ("Fallbacks engaged"): `Repair: bypassed (net fingerprint mismatch / missing weights / DV IPT input)`.
 

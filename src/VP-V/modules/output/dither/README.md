@@ -142,8 +142,8 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `temporal_dither`, `dithering`, `dither_vectors`, `dither_grain_tolerance_scale`, `output_segments_merged`, `dither_need`.
 - Tiers: Classic libplacebo dither; Low..Upper sigma-delta.
-- VP-V page, Output tab: tiers Classic / Low / Mid; tier keys `temporal_dither`.
-- Listed under the tier: `occlusion_mask`.
+- VP-V page, Output tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
+- VP-V toggles on this tab: `occlusion_mask`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#8-output](../../../../../docs/settings/VP-settings-reference.md#8-output).
 - Fallback entry ("Fallbacks engaged"): `Dither: libplacebo (sigma-delta dropped: <reason>)`.
 

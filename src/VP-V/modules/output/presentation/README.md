@@ -229,7 +229,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 - Keys: `dejudder_gate`, `render_ahead`, `render_ahead_queue_credit`, `render_ahead_utilisation`, `repeat_render_reuse`.
 - Tiers: not tiered.
-- VP-V page, Output tab: tiers Classic / Low / Mid; tier keys `temporal_dither`.
+- VP-V page, Output tab: individual settings with GPU cost marks (+/++/+++; no tier slider).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#8-output](../../../../../docs/settings/VP-settings-reference.md#8-output).
 - Fallback entry ("Fallbacks engaged"): `presentation: open loop: no display statistics, estimated rate / de-judder held: display rate not known`.
 
