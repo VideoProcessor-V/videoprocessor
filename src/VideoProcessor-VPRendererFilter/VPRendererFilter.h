@@ -197,13 +197,21 @@ namespace VPRendererFilter
 
 	private:
 
+		enum class EnsureStateResult
+		{
+			Ready,
+			WaitingForRate,
+			RejectedByRenderer,
+			Failed
+		};
 		using RendererPtr = std::shared_ptr<IVideoRenderer>;
 		RendererPtr Renderer() const;
-		HRESULT CreateRenderer(std::string& reason);
+		HRESULT CreateRenderer(std::string& reason, const RationalRate& preferredRate = RationalRate{});
 		void DestroyRenderer();
+		HRESULT RebuildRenderer(std::string& reason, const RationalRate& preferredRate = RationalRate{});
 		// Sends the current format at `rate` (with the latest static HDR10
 		// metadata) when the format, the rate or that metadata changed.
-		bool EnsureVideoState(const RationalRate& rate, std::string& reason);
+		EnsureStateResult EnsureVideoState(const RationalRate& rate, std::string& reason);
 		bool StartHost();
 		void OnHostApplied(const FileSource::FileHost::ApplyOutcome& outcome);
 		void ReadSideData(IMediaSample* sample);
@@ -227,12 +235,20 @@ namespace VPRendererFilter
 		// Renderer.
 		mutable std::mutex m_rendererMutex;
 		RendererPtr m_renderer;
-		uint32_t m_rendererGeneration = 0;
+		std::atomic<uint32_t> m_rendererGeneration{ 0 };
+		bool m_rendererBuilt = false;          // true once Build()/Start() succeeded on m_renderer
 		uint64_t m_sentFormatGeneration = 0;   // format of the last OnVideoState
 		bool m_videoStateSent = false;
 		RationalRate m_sourceRate;
 		bool m_sentHdrValid = false;           // m_sentHdr went with the last state
 		HDRData m_sentHdr;
+		// Bounded live OnVideoState-rejection rebuild guard (streaming thread only):
+		// permits at most one destroy+recreate rebuild per distinct (formatGen, rate, hdr) signature.
+		bool m_hasRejectedRebuildKey = false;
+		uint64_t m_rejectedRebuildFormatGen = 0;
+		RationalRate m_rejectedRebuildRate;
+		bool m_rejectedRebuildHasHdr = false;
+		HDRData m_rejectedRebuildHdr;
 		QpcTimingClock m_timingClock;
 		// Graph state, reference clock -> QPC, PTS-verified rate (FilterTimingGlue.h).
 		FileTimingModel m_timing;

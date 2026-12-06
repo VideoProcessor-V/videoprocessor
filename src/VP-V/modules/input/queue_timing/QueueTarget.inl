@@ -10,7 +10,8 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 {
 	if (!m_useFrameQueue)
 		return 1;
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if (impl && impl->pipelineSlots.OriginalPathway())
 	{
 		return AlphaQueuePolicy::ClampDesiredDepthToCapacity(
@@ -63,7 +64,8 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 // never below look-ahead users' minimum (kLockedQueuePairFrames, motion ahead, active picture).
 size_t VpvHostAccess::RendererState::LockedFilmQueueTarget(size_t desired) const
 {
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if (impl && impl->pipelineSlots.OriginalPathway())
 		return desired;
 	if (!m_cadenceClassFixes.load(std::memory_order_relaxed))
@@ -96,7 +98,8 @@ void VpvHostAccess::RendererState::QueueTargetThunk(
 	RendererExtension::QueueTargetContext& qc)
 {
 	const auto* const renderer = static_cast<const VpvHostAccess::RendererState*>(self);
-	ImplState* const impl = renderer->FindImpl();
+	const std::shared_ptr<ImplState> implHold = renderer->FindImplShared();
+	ImplState* const impl = implHold.get();
 	if (impl)
 		Vpv::Ingress::BindImplHost(&renderer->bill, impl);
 	uint32_t fixBits = 0;

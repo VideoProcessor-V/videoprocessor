@@ -24,7 +24,8 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 	if (m_state.load(std::memory_order_acquire) != ::RendererState::RENDERSTATE_RENDERING)
 		return;
 
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if (impl)
 	{
 		Vpv::Ingress::SyncHostFromImpl(
@@ -204,6 +205,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 
 		videoFrame.SourceBufferAddRef();
 		uint64_t insertedMetaSequence = 0;
+		bool pushed = false;
 		try
 		{
 			const uint64_t sourceSequence =
@@ -263,10 +265,12 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			meta.fileDiscontinuity = timing.discontinuity;
 			meta.fileNominalRange = timing.fileNominalRange;
 
-			// Insert metadata before push_back so a throw never causes a double buffer release.
+			// Insert metadata before push_back; track `pushed` so any subsequent throw pops the
+			// dangling queue entry before SourceBufferRelease() runs in catch.
 			m_frameMeta[sourceSequence] = meta;
 			insertedMetaSequence = sourceSequence;
 			m_frameQueue.push_back(std::move(queuedFrame));
+			pushed = true;
 
 			if (impl)
 			{
@@ -297,6 +301,8 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 		}
 		catch (const std::exception& e)
 		{
+			if (pushed && !m_frameQueue.empty())
+				m_frameQueue.pop_back();
 			if (insertedMetaSequence != 0)
 				m_frameMeta.erase(insertedMetaSequence);
 			videoFrame.SourceBufferRelease();

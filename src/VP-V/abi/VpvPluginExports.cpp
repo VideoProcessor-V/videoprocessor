@@ -10,6 +10,7 @@
 #include <VP-V/abi/RendererAbiBridge.h>
 #include <VP-V/abi/VpBuildIdentity.h>
 #include <VP-V/abi/VpvAbi.h>
+#include <VP-V/host/RendererExtension.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
 
 #include <mutex>
@@ -51,15 +52,13 @@ namespace Vpv
 			return nullptr;
 		try
 		{
-			Vpv::RendererAbiBridge* bridge = nullptr;
-			{
-				std::lock_guard<std::mutex> lock(g_liveBridgeMutex);
-				const auto it = g_liveBridges.find(renderer);
-				if (it == g_liveBridges.end())
-					return nullptr;
-				bridge = it->second;
-			}
-			return bridge ? bridge->Query(iid) : nullptr;
+			// Hold g_liveBridgeMutex across the leaf Query(iid) call so concurrent
+			// UnregisterLiveBridge() cannot return and allow the bridge to be destroyed mid-call.
+			std::lock_guard<std::mutex> lock(g_liveBridgeMutex);
+			const auto it = g_liveBridges.find(renderer);
+			if (it == g_liveBridges.end() || !it->second)
+				return nullptr;
+			return it->second->Query(iid);
 		}
 		catch (...)
 		{
@@ -91,4 +90,16 @@ extern "C" __declspec(dllexport) void* __cdecl
 VideoProcessorLibplaceboVpvQueryExtension(const IVideoRenderer* renderer, const char* iid)
 {
 	return Vpv::QueryLiveBridge(renderer, iid);
+}
+
+extern "C" __declspec(dllexport) void __cdecl
+VideoProcessorLibplaceboShutdown()
+{
+	try
+	{
+		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, nullptr);
+	}
+	catch (...)
+	{
+	}
 }

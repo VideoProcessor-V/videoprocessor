@@ -117,6 +117,8 @@ namespace LedDrive
 		// GetTickCount64() of the last libplacebo render start (0 = none): the connection
 		// test's "video is playing" check when no module runs.
 		uint64_t lastRenderStartedTick = 0;
+		// Keeps the owning ImplState alive while `frame` is accessed across threads.
+		std::shared_ptr<const void> ownerKeepAlive;
 	};
 
 	class DynamicDriveHost

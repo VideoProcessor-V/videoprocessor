@@ -52,15 +52,11 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			"deband", "deband.grain_products_missing", "vp deband", "VP deband" })
 			ReleaseFallback(id);
 	}
-	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDetailPulse))
-	{
-		for (const char* id : { "product.detail_pulse", "product.detail_pulse.crop",
-			"detail pulse", "detail pulse scene judge" })
-			ReleaseFallback(id);
-	}
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairTextureRestore))
 	{
-		for (const char* id : { "product.texture_restore", "texture restore", "texture restore scene judge" })
+		for (const char* id : { "product.detail_pulse", "product.detail_pulse.crop",
+			"detail pulse", "detail pulse scene judge",
+			"product.texture_restore", "texture restore", "texture restore scene judge" })
 			ReleaseFallback(id);
 	}
 	if (!pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut))

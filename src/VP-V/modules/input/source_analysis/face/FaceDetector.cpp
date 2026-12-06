@@ -65,8 +65,20 @@ namespace FaceMask
 
 		~Impl()
 		{
-			if (api && runOptions) api->ReleaseRunOptions(runOptions);
+			OrtRunOptions* opts = nullptr;
+			const OrtApi* localApi = nullptr;
+			{
+				std::lock_guard<std::mutex> lk(runMu);
+				opts = runOptions;
+				runOptions = nullptr;
+				localApi = api;
+			}
+			if (localApi && opts) localApi->ReleaseRunOptions(opts);
 			Close();
+			{
+				std::lock_guard<std::mutex> lk(runMu);
+				api = nullptr;
+			}
 		}
 
 		void RequestTerminate()
@@ -256,8 +268,17 @@ namespace FaceMask
 				if (!runtime) throw std::runtime_error("onnxruntime.dll not found in " + Narrow(dir));
 				auto getBase = reinterpret_cast<OrtGetApiBaseFn>(GetProcAddress(runtime, "OrtGetApiBase"));
 				const OrtApiBase* base = getBase ? getBase() : nullptr;
-				api = base ? base->GetApi(ORT_API_VERSION) : nullptr;
-				if (!api) throw std::runtime_error("ONNX Runtime API version mismatch");
+				const OrtApi* const nextApi = base ? base->GetApi(ORT_API_VERSION) : nullptr;
+				{
+					std::lock_guard<std::mutex> lk(runMu);
+					if (runOptions && api && api != nextApi)
+					{
+						api->ReleaseRunOptions(runOptions);
+						runOptions = nullptr;
+					}
+					api = nextApi;
+				}
+				if (!nextApi) throw std::runtime_error("ONNX Runtime API version mismatch");
 				if (cfg.backend != Backend::Cpu && !directMl) throw std::runtime_error("DirectML.dll not found in " + Narrow(dir));
 				Check(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "VpvFaceMask", &env));
 				Check(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory));
@@ -413,10 +434,20 @@ namespace FaceMask
 
 	std::wstring Detector::ExeDirectory()
 	{
+		// Resolve the owning module (renderer DLL when hosted inside MPC/DirectShow, or EXE when
+		// linked directly) rather than the host process EXE directory.
+		HMODULE self = nullptr;
+		if (!GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCWSTR>(&Detector::ExeDirectory),
+			&self))
+		{
+			self = nullptr;
+		}
 		std::wstring path(MAX_PATH, L'\0');
 		for (;;)
 		{
-			const DWORD n = GetModuleFileNameW(nullptr, &path[0], DWORD(path.size()));
+			const DWORD n = GetModuleFileNameW(self, &path[0], DWORD(path.size()));
 			if (n == 0) return std::wstring();
 			if (n < path.size()) { path.resize(n); break; }
 			path.resize(path.size() * 2);

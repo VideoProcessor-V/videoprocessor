@@ -11,7 +11,7 @@
 LedDrive::HostContext VpvHostAccess::RendererState::DynamicDriveContext() const
 {
 	LedDrive::HostContext context;
-	if (ImplState* impl = FindImpl())
+	if (std::shared_ptr<ImplState> impl = FindImplShared())
 	{
 		context.frame = &impl->dynamicDrive;
 		context.implInitialized = m_implInitialized.load(std::memory_order_acquire);
@@ -19,6 +19,7 @@ LedDrive::HostContext VpvHostAccess::RendererState::DynamicDriveContext() const
 			impl->pipelineSlots.Runs(PipelineSlots::Id::DriveProjectorControl);
 		context.lastRenderStartedTick =
 			impl->libplaceboRenderStartedTick.load(std::memory_order_acquire);
+		context.ownerKeepAlive = std::move(impl);
 	}
 	return context;
 }
@@ -33,7 +34,7 @@ bool VpvHostAccess::RendererState::GetCalibrationOutput(
 	auto setReason = [&info](const char* text) {
 		strncpy_s(info.reason, sizeof(info.reason), text, _TRUNCATE);
 	};
-	ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl || !m_implInitialized.load(std::memory_order_acquire))
 	{
 		setReason("the VP Renderer is not running (start VP with any source)");
@@ -69,7 +70,7 @@ bool VpvHostAccess::RendererState::SetCalibrationPattern(
 	const Calibration::PatternRequest& request, CString& reason)
 {
 	reason.Empty();
-	ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 	{
 		reason = TEXT("the VP Renderer is not running");
@@ -113,8 +114,11 @@ bool VpvHostAccess::RendererState::StopLedDriveForShutdown()
 	// Only the render side's module copy and a lock that is free at once (never pipelineSlots:
 	// the render thread may be rebuilding it while a blocked retirement holds the state lock).
 	LedDrive::HostContext context;
-	if (ImplState* impl = FindImpl())
+	if (std::shared_ptr<ImplState> impl = FindImplShared())
+	{
 		context.frame = &impl->dynamicDrive;
+		context.ownerKeepAlive = std::move(impl);
+	}
 	return m_dynamicDrive.StopForShutdown(context);
 }
 
@@ -126,7 +130,7 @@ void VpvHostAccess::RendererState::ResumeLedDriveAfterTest()
 bool VpvHostAccess::RendererState::GetDejudderStatus(CString& status) const
 {
 	status.Empty();
-	const ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
 	std::lock_guard<std::mutex> guard(impl->dejudderStatusMutex);
@@ -139,14 +143,14 @@ bool VpvHostAccess::RendererState::GetDejudderStatus(CString& status) const
 bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 {
 	status.Empty();
-	const ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
 	std::string line = impl->fallbacks.Heading();
 	std::vector<std::string> extra;
 	RendererExtension::CollectStatusLines(
 		RendererExtension::StatusKind::Fallbacks,
-		impl,
+		impl.get(),
 		extra);
 	for (const std::string& l : extra)
 	{
@@ -191,7 +195,7 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 	const char* module, CString& status) const
 {
 	std::wstring text;
-	const ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	const bool answered = VpStatusText::RendererModuleStatus<wchar_t>(
 		module,
 		[this, impl](VpStatusText::RendererLines<wchar_t>& lines)
@@ -231,7 +235,7 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 			}
 			std::vector<std::string> extensionLines;
 			RendererExtension::CollectStatusLines(
-				RendererExtension::StatusKind::Lines, impl, extensionLines);
+				RendererExtension::StatusKind::Lines, impl.get(), extensionLines);
 			VpStatusText::SetExtensionLines(
 				lines,
 				extensionLines,
@@ -249,7 +253,7 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 {
 	std::string text;
 	// Fix soak-shader: the render-thread shader-compile counter (any thread; atomics). Not a hub module: it needs the renderer's own state.
-	const ImplState* counted = FindImpl();
+	const std::shared_ptr<ImplState> counted = FindImplShared();
 	if (counted && module && command && std::string(module) == "shader_compile" && std::string(command) == "stats")
 	{
 		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Snapshot()).c_str());
@@ -259,7 +263,7 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 	// an empty answer is a failure the caller must report, never a zero.
 	if (module && command && std::string(module) == "pass_timers" && std::string(command) == "readout")
 	{
-		ImplState* timed = FindImpl();
+		const std::shared_ptr<ImplState> timed = FindImplShared();
 		reply = timed ? CString(timed->passTimerHook.RequestReadout(5000).c_str()) : CString();
 		return !reply.IsEmpty();
 	}
@@ -283,7 +287,8 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 		reply = TEXT("invalid");
 		return false;
 	}
-	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);
+	const std::shared_ptr<ImplState> cmdImpl = FindImplShared();
+	const bool handled = RendererExtension::CommandFor(cmdImpl.get(), module, command, text);
 	reply = CString(text.c_str());
 	return handled;
 }
@@ -292,7 +297,7 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 bool VpvHostAccess::RendererState::ToggleDvCompareCapture(CString& status)
 {
 	status.Empty();
-	ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
 	std::string reply;
@@ -311,7 +316,7 @@ bool VpvHostAccess::RendererState::GetLedDriveStatus(CString& status) const
 bool VpvHostAccess::RendererState::GetSourceResolutionStatus(CString& status) const
 {
 	status.Empty();
-	const ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
 	const auto& monitor = impl->vpv.sourceAnalysis.sourceMonitor;
@@ -330,7 +335,7 @@ bool VpvHostAccess::RendererState::GetContentIntentStatus(
 	ContentIntentStatus& status) const
 {
 	status = {};
-	const ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
 	status = impl->contentIntent->Status();
@@ -342,7 +347,7 @@ bool VpvHostAccess::RendererState::GetContentIntentStatus(
 bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 {
 	status = {};
-	ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
 	status.motion = impl->vpv.motion.intent.intentInterpreter->MotionStatus();
@@ -366,7 +371,7 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 void VpvHostAccess::RendererState::SetAmbientLux(
 	double lux, bool valid, double nowSeconds)
 {
-	ImplState* impl = FindImpl();
+	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return;
 	auto& ledIntent = impl->vpv.led.intent;

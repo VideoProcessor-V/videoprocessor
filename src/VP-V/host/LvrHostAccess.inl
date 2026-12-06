@@ -1885,7 +1885,8 @@ void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
 
 void VpvHostAccess::OnGpuReleased(void* h)
 {
-	ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> sHold = VpvHostStore::FindImplShared(h);
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 	s->vpUploadedRepr = VpvUploadedRepr{};
@@ -1942,7 +1943,8 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_hasPendingIngressMeta = false;
 	rs.m_lastObservedCapacityDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
 	rs.m_fileSlotGate.Notify();
-	ImplState* s = rs.FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 	RendererExtension::NotifyQueue(
@@ -1994,7 +1996,7 @@ bool VpvHostAccess::RegisterSceneTestHost(const void* h, double sourceRateHz) no
 		if (!h)
 			return false;
 		std::unique_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
-		std::unique_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
+		std::shared_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
 		impl->pulldownFilmHz = sourceRateHz;
 		{
 			std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
@@ -2716,7 +2718,8 @@ void VpvHostAccess::OnFrameDequeued(
 	const bool discontinuity = frame.IsSourceDiscontinuity();
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_fileSlotGate.Notify();
-	ImplState* s = rs.FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
 	if (!s)
 		return;
 	s->ownerRenderer = &r;
@@ -3441,16 +3444,13 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 		frameDuration100ns = static_cast<uint64_t>(state.displayMode->FrameDuration());
 	}
 
-	// U7's answer for this frame (the ONE registered store owner, as SceneRecordReader::AcquireCut) and the shared P4 record.
+	// U7's answer for this renderer (`s` is the extension host key) and the shared P4 record.
 	Vpv::Skeleton::SceneAnswer answer;
 	answer.why = "no skeleton module";
-	const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
-	if (owners.size() != 1)
-		answer.why = owners.empty() ? "no store owner" : "renderer ambiguous";
-	else if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
-		answer = demand->SceneOf(owners[0], sourceSequence);
+	if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+		answer = demand->SceneOf(s, sourceSequence);
 	VpUnit::SourceStats::Record stats;
-	const bool haveStats = answer.known && VpSkeleton::SceneRecordReader::AcquireSourceStats(sourceSequence, stats, nullptr);
+	const bool haveStats = answer.known && VpSkeleton::SceneRecordReader::AcquireSourceStatsForOwner(s, sourceSequence, stats, nullptr);
 	const bool darkFractionMet = haveStats && BillSceneDarkFractionMet(stats.hist, VpUnit::SourceStats::kHistBins, stats.pixelCount);
 	const uint32_t mean12 = haveStats ? (stats.mean >> 4) : 0u;
 	const SceneDetectorResult result = BillSceneFromU7(answer, haveStats, mean12, darkFractionMet, haveStats ? stats.pixelCount : 0u,
@@ -4517,7 +4517,7 @@ void VpvHostAccess::AfterPresent(
 		(s.dejudderReason == DejudderPolicy::Reason::Active && s.dejudderExtrasAllowed) ?
 			RendererExtension::AfterPresentKind::AfterLastExtra :
 			RendererExtension::AfterPresentKind::NoExtras;
-	if (kind == RendererExtension::AfterPresentKind::NoExtras && s.vpvSettings.renderAhead)
+	if (kind == RendererExtension::AfterPresentKind::NoExtras)
 		s.UpdateRenderAheadBudget(captureRateHz);
 
 	presentationTargetLeadMs = Vpv::PresentationHost::DispatchAfterPresentWithSwapchain(
@@ -4528,7 +4528,7 @@ void VpvHostAccess::AfterPresent(
 		kind,
 		s.renderAheadPresenter,
 		s.swapchain,
-		s.vpvSettings.renderAhead,
+		s.RenderAheadActive(),
 		captureRateHz > 0.0 ? captureRateHz : s.dejudderSourceHz,
 		s.renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
 		s.presentationTelemetry.Snapshot().measuredDisplayHz,
@@ -4844,9 +4844,9 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
-	if (ImplState* s = rs.FindImpl())
+	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
-		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s);
+		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s.get());
 		s->motionLastStateReset.store(true, std::memory_order_release);
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
@@ -4861,9 +4861,9 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
-	if (ImplState* s = rs.FindImpl())
+	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
 	{
-		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s);
+		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s.get());
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
 			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
@@ -4872,13 +4872,13 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 
 void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
 {
-	if (ImplState* s = VpvHostStore::FindImpl(r.m_impl.get()))
-		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::DisplayChange, s);
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
+		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::DisplayChange, s.get());
 }
 
 bool VpvHostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r)
 {
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
 	return s && (s->rebaseWarmup.Pending() || s->motionWarmup.Pending() || s->contrastRecoveryWarmup.Pending());
 }
 
@@ -4890,16 +4890,16 @@ bool VpvHostAccess::SetActivityToastOverlay(
 	int strideBytes,
 	int corner)
 {
-	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && Vpv::Diagnostics::ActivityToastGpu::SetOverlay(s, bgraPixels, width, height, strideBytes, corner);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	return s && Vpv::Diagnostics::ActivityToastGpu::SetOverlay(s.get(), bgraPixels, width, height, strideBytes, corner);
 }
 
 bool VpvHostAccess::GetActivityToastSnapshot(
 	const LibplaceboVideoRenderer& r,
 	VpvActivityToast::LiveActivitySnapshot& snapshot)
 {
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return s && Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s, snapshot);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	return s && Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s.get(), snapshot);
 }
 
 void VpvHostAccess::SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool running)
@@ -4982,7 +4982,7 @@ namespace
 			return true;
 		if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 			return true;
-		const VpvHostAccess::ImplState* s = VpvHostStore::FindImpl(implKey);
+		const std::shared_ptr<VpvHostAccess::ImplState> s = VpvHostStore::FindImplShared(implKey);
 		return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
 	}
 }
@@ -5010,7 +5010,7 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return true;
-	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
 	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire))
 		return true;
 	if (s->pipelineSlots.OriginalPathway())
@@ -5052,7 +5052,7 @@ void VpvHostAccess::AppendActiveCustomShaders(
 {
 	if (IsRendererOriginalPathway(r))
 		return;
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
 	if (!s)
 		return;
 	std::lock_guard<std::mutex> guard(s->shaderStatusMutex);
@@ -5066,7 +5066,7 @@ void VpvHostAccess::AppendPresentationTimingStatus(
 {
 	if (IsRendererOriginalPathway(r))
 		return;
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
 	if (!s)
 		return;
 	const double estimatedLeadMs =
@@ -5081,7 +5081,7 @@ void VpvHostAccess::AppendPresentationTimingStatus(
 
 void VpvHostAccess::OnQueueFramePolicyUpdated(LibplaceboVideoRenderer& r)
 {
-	if (ImplState* s = VpvHostStore::FindImpl(r.m_impl.get()))
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
 	{
 		s->earlyUploadQueueTarget.store(
 			r.m_frameQueueDesiredDepth,
@@ -5112,7 +5112,8 @@ void VpvHostAccess::OnApplyApplicationState(
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 
-	ImplState* s = rs.FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
 	const bool implReady = s != nullptr && r.m_implInitialized.load(std::memory_order_acquire);
 	bool hasVideoState = false;
 	std::shared_ptr<const ConfigFile> candidateConfig;

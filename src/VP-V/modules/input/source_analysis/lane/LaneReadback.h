@@ -109,16 +109,18 @@ public:
         recentFailedNext_ = 0;
     }
 
-    // Reclaims Ready slots strictly older than `minKeepSeq` (counted as staleDropped).
-    size_t EvictReadyOlderThan(uint64_t minKeepSeq)
+    // Reclaims Ready slots from an older `epoch` or strictly older than `minKeepSeq` (counted as staleDropped).
+    size_t EvictReadyOlderThan(uint64_t minKeepSeq, uint64_t epoch = 0)
     {
         size_t evicted = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
-            if (slots_[i].state == State::Ready && slots_[i].seq < minKeepSeq) {
+            if (slots_[i].state == State::Ready
+                && (slots_[i].epoch < epoch || slots_[i].seq < minKeepSeq)) {
                 if (device_ != nullptr)
                     device_->Discard(int(i));
                 slots_[i].state = State::Free;
                 slots_[i].seq = 0;
+                slots_[i].epoch = 0;
                 ++counters_.staleDropped;
                 ++evicted;
             }
@@ -126,14 +128,16 @@ public:
         return evicted;
     }
 
-    // Reclaims the single oldest Ready slot (lowest seq) to prevent unconsumed-frame ring livelock.
+    // Reclaims the single oldest Ready slot (lowest (epoch, seq) lexicographically) to prevent unconsumed-frame ring livelock.
     bool EvictOldestReady()
     {
         size_t oldest = slots_.size();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].state != State::Ready)
                 continue;
-            if (oldest == slots_.size() || slots_[i].seq < slots_[oldest].seq)
+            if (oldest == slots_.size()
+                || slots_[i].epoch < slots_[oldest].epoch
+                || (slots_[i].epoch == slots_[oldest].epoch && slots_[i].seq < slots_[oldest].seq))
                 oldest = i;
         }
         if (oldest == slots_.size())
@@ -142,6 +146,7 @@ public:
             device_->Discard(int(oldest));
         slots_[oldest].state = State::Free;
         slots_[oldest].seq = 0;
+        slots_[oldest].epoch = 0;
         ++counters_.staleDropped;
         return true;
     }

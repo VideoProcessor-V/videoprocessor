@@ -32,6 +32,10 @@ namespace VPRendererFilter
 				const int ended = endHeld();
 				DebugLog::Log("VP Renderer filter: %s; held LED drive %s", why,
 					ended ? "ended (full light restored)" : "none");
+				const auto shutdownPlugin = reinterpret_cast<VideoProcessorLibplaceboShutdownFn>(
+					GetProcAddress(module, VP_LIBPLACEBO_SHUTDOWN_EXPORT));
+				if (shutdownPlugin)
+					shutdownPlugin();
 			}
 		}
 

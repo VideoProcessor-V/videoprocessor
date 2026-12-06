@@ -12,7 +12,8 @@
 // published hub word and records hardware arrival age when not on Original pathway.
 void VpvHostAccess::RendererState::IngressHardwareArrival(VideoFrame& videoFrame)
 {
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if (impl)
 	{
 		Vpv::Ingress::SyncHostFromImpl(
@@ -71,7 +72,8 @@ void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 	uint64_t currentGeneration,
 	bool beforeUpdateRate)
 {
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if ((impl && impl->pipelineSlots.OriginalPathway()) ||
 		m_originalPathway.load(std::memory_order_acquire))
 	{
@@ -226,7 +228,8 @@ void VpvHostAccess::RendererState::IngressClassifyTimestamp(
 void VpvHostAccess::RendererState::IngressAfterRate(int64_t callbackQpc)
 {
 	m_ingressCallbackQpc = callbackQpc;
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if ((impl && impl->pipelineSlots.OriginalPathway()) ||
 		m_originalPathway.load(std::memory_order_acquire))
 	{
@@ -328,7 +331,8 @@ void VpvHostAccess::RendererState::IngressAfterRate(int64_t callbackQpc)
 // Fast-returns false immediately on Original pathway (zero Pulldown::Signature work).
 bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressContext& ic)
 {
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if ((impl && impl->pipelineSlots.OriginalPathway()) ||
 		m_originalPathway.load(std::memory_order_acquire))
 	{

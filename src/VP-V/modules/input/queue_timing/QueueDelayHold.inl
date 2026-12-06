@@ -30,7 +30,8 @@ VpvHostAccess::RendererState::QueuePolicy() const
 {
 	// Either/or (owner 2026-10-25): the Original pathway and input.queue_timing switched off
 	// run Bill's queue policy; otherwise VP's fixed total delay.
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	const bool original = impl && impl->pipelineSlots.OriginalPathway();
 	const bool slotOff = impl && !impl->pipelineSlots.Runs(PipelineSlots::Id::InputQueueTiming);
 	if (VpQueueTiming::Select(slotOff, original, true) == VpQueueTiming::Selection::Upstream)
@@ -51,7 +52,8 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 	double sourceRateHz,
 	double signalRateHz)
 {
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	const bool original = impl && impl->pipelineSlots.OriginalPathway();
 	const int budgetMs = m_queueDelayBudgetMs.load(std::memory_order_acquire);
 	const bool lowLatency = impl && impl->lowLatencyQueueActive.load(std::memory_order_acquire);
@@ -170,7 +172,8 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 int64_t VpvHostAccess::RendererState::HoldTicksUntilDueLocked() const
 {
 	// Plain per-refresh path only (VP timeline steers by target + holdFraction).
-	ImplState* const impl = FindImpl();
+	const std::shared_ptr<ImplState> implHold = FindImplShared();
+	ImplState* const impl = implHold.get();
 	if (m_frameQueue.empty() || !impl || impl->pipelineSlots.OriginalPathway())
 		return 0;
 	QueueTimingPolicy::DueContext context;

@@ -201,6 +201,7 @@ namespace VpFrameAnalysis
 				FrameAnalysis::SourceRange::Full : FrameAnalysis::SourceRange::Limited;
 			identity.picture = picture.Empty() ? FrameAnalysis::Rect{ 0, 0, source.width, source.height } : picture;
 			identity.sourceGeneration = source.generation;
+			bool recordAlreadyBegun = false;
 			if (repeat)
 			{
 				m_store.Begin(identity, measure ? FrameAnalysis::kMeasuredGroups : 0u);
@@ -210,6 +211,7 @@ namespace VpFrameAnalysis
 				{ // S2 PROD-L1: keep SourceFrameTap delivery consistent on repeats
 					if (!tapWants) return;
 					measure = false;
+					recordAlreadyBegun = true;
 				}
 			}
 			Job job;
@@ -217,10 +219,11 @@ namespace VpFrameAnalysis
 			job.source = source;
 			job.decodePlane = decodePlane;
 			job.measure = measure;
+			job.recordAlreadyBegun = recordAlreadyBegun;
 			job.owner = tapWants ? owner : nullptr;
 			job.host = owner;
 			m_producer.Submit(std::move(job));
-			if (cadence)
+			if (cadence && !recordAlreadyBegun)
 				m_store.PublishCadence(seq, *cadence);   // Submit began the record (false only when the store went off meanwhile)
 		}
 

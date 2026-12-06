@@ -426,7 +426,7 @@ if (li == 0u)
 				if (ring_->HasPending(seq, epoch_))
 					return true;
 				const uint64_t minKeep = seq > kEdgeMapCpuKeepFrames ? seq - kEdgeMapCpuKeepFrames : uint64_t(0);
-				ring_->EvictReadyOlderThan(minKeep);
+				ring_->EvictReadyOlderThan(minKeep, epoch_);
 				if (!ring_->HasFreeSlot())
 					ring_->EvictOldestReady();
 				pendingSeq_ = seq;
@@ -475,7 +475,7 @@ if (li == 0u)
 				if (ring_->HasPending(seq, epoch_))
 					return true;
 				const uint64_t minKeep = seq > kEdgeMapCpuKeepFrames ? seq - kEdgeMapCpuKeepFrames : uint64_t(0);
-				ring_->EvictReadyOlderThan(minKeep);
+				ring_->EvictReadyOlderThan(minKeep, epoch_);
 				if (!ring_->HasFreeSlot())
 					ring_->EvictOldestReady();
 				pendingSeq_ = seq;
@@ -515,7 +515,7 @@ if (li == 0u)
 				if (ring_->HasPending(seq, epoch_))
 					return true;
 				const uint64_t minKeep = seq > kEdgeMapCpuKeepFrames ? seq - kEdgeMapCpuKeepFrames : uint64_t(0);
-				ring_->EvictReadyOlderThan(minKeep);
+				ring_->EvictReadyOlderThan(minKeep, epoch_);
 				if (!ring_->HasFreeSlot())
 					ring_->EvictOldestReady();
 				return ring_->Submit(VpSkeleton::kEdgeMap, seq, epoch_);

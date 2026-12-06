@@ -439,6 +439,10 @@ struct VpvHostAccess::ImplState
 		: bill(billBridge)
 	{
 		ReadRgbCpuFailSeam();
+		if (contentIntent)
+			contentIntent->BindSceneOwner(this);
+		if (vpv.motion.intent.intentInterpreter)
+			vpv.motion.intent.intentInterpreter->BindSceneOwner(this);
 	}
 
 	~ImplState();
@@ -1314,6 +1318,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 
 	// ---- Helpers for ImplState access ----
 	ImplState* FindImpl() const;
+	std::shared_ptr<ImplState> FindImplShared() const;
 	ImplState& EnsureImpl() const;
 
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
@@ -1555,11 +1560,11 @@ namespace VpvHostStore
 		}
 	}
 
-	inline std::unordered_map<const void*, std::unique_ptr<VpvHostAccess::ImplState>>& ImplMap()
+	inline std::unordered_map<const void*, std::shared_ptr<VpvHostAccess::ImplState>>& ImplMap()
 	{
 		static std::unordered_map<
 			const void*,
-			std::unique_ptr<VpvHostAccess::ImplState>> map;
+			std::shared_ptr<VpvHostAccess::ImplState>> map;
 		return map;
 	}
 
@@ -1594,6 +1599,17 @@ namespace VpvHostStore
 		return it != ImplMap().end() ? it->second.get() : nullptr;
 	}
 
+	// Returns an owning shared_ptr so cross-thread ABI/status/ingress/shutdown callers hold
+	// ImplState alive across the call even if OnGpuReleased -> DestroyImpl erases it concurrently.
+	inline std::shared_ptr<VpvHostAccess::ImplState> FindImplShared(const void* billImpl)
+	{
+		if (!billImpl)
+			return nullptr;
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		const auto it = ImplMap().find(billImpl);
+		return it != ImplMap().end() ? it->second : nullptr;
+	}
+
 	// Looks up ImplState under StoreMutex and invokes fn(*impl) while StoreMutex is held so concurrent
 	// DestroyImpl() cannot free ImplState mid-call (caller must perform only non-blocking work).
 	template <class Fn>
@@ -1613,7 +1629,7 @@ namespace VpvHostStore
 	{
 		if (!billImpl)
 			return;
-		std::unique_ptr<VpvHostAccess::ImplState> doomed;
+		std::shared_ptr<VpvHostAccess::ImplState> doomed;
 		try
 		{
 			std::lock_guard<std::mutex> lock(StoreMutex());
@@ -1710,6 +1726,11 @@ inline VpvHostAccess::RendererState::~RendererState()
 inline VpvHostAccess::ImplState* VpvHostAccess::RendererState::FindImpl() const
 {
 	return VpvHostStore::FindImpl(bill.m_impl.get());
+}
+
+inline std::shared_ptr<VpvHostAccess::ImplState> VpvHostAccess::RendererState::FindImplShared() const
+{
+	return VpvHostStore::FindImplShared(bill.m_impl.get());
 }
 
 inline VpvHostAccess::ImplState& VpvHostAccess::RendererState::EnsureImpl() const
