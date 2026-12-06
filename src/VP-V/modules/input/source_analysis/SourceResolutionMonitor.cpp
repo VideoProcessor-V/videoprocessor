@@ -383,6 +383,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SyncSceneDemand(const void* host, bool running)
 	{
+		sceneOwnerHost.store(running ? host : nullptr, std::memory_order_release);
 		if (running)
 			sceneDemand.Ensure(host, this, Vpv::Skeleton::kSceneDemandSourceResolution, "input.source_resolution (scene cuts)",
 				Vpv::Skeleton::kSceneDemandReasonSourceResolution);
@@ -401,7 +402,11 @@ if (tile < int(tiles) && g.y < ts) {
 		if (fn)
 			return fn(seq, out, why);
 		VpSkeleton::SceneRecordReader::SceneVerdict v;
-		if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, v, why))
+		const void* const owner = sceneOwnerHost.load(std::memory_order_acquire);
+		const bool ok = owner
+			? VpSkeleton::SceneRecordReader::AcquireSceneForOwner(owner, seq, v, why)
+			: VpSkeleton::SceneRecordReader::AcquireScene(seq, v, why);
+		if (!ok)
 			return false;
 		out.cut = v.cut;
 		out.fade = v.fade;
@@ -420,7 +425,11 @@ if (tile < int(tiles) && g.y < ts) {
 		if (fn)
 			return fn(seq, out, why);
 		VpUnit::SourceStats::Record rec;
-		if (!VpSkeleton::SceneRecordReader::AcquireSourceStats(seq, rec, why))
+		const void* const owner = sceneOwnerHost.load(std::memory_order_acquire);
+		const bool ok = owner
+			? VpSkeleton::SceneRecordReader::AcquireSourceStatsForOwner(owner, seq, rec, why)
+			: VpSkeleton::SceneRecordReader::AcquireSourceStats(seq, rec, why);
+		if (!ok)
 			return false;
 		const VpUnit::CutFadeJudge::BlankVerdict bv = VpUnit::CutFadeJudge::BlankOf(rec);
 		out.blank = bv.blank;

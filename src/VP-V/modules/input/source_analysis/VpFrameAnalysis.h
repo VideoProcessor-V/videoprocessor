@@ -229,6 +229,7 @@ namespace VpFrameAnalysis
 		VpvAnalysisLumaSource source;       // keeps the frame's buffer (and shared plane) alive
 		bool decodePlane = true;            // fill the shared luma plane (some reader wants full luma)
 		bool measure = true;                // compute the measured groups
+		bool recordAlreadyBegun = false;    // OnArrival already called Begin + PublishCadence + MarkRepeat
 		const void* owner = nullptr;        // set when a SourceFrameTap sink of this renderer wants the decoded plane
 		const void* host = nullptr;         // the renderer key of Host::Owner (always set when owned): keys the kept 12-bit views
 		uint64_t epoch = 0;                 // LN-5: the store's discontinuity epoch at Submit (set by Producer::Submit)

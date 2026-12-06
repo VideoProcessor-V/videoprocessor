@@ -69,25 +69,26 @@ namespace PipelineSlots
 			for (const Info& info : Slots())
 			{
 				const size_t i = static_cast<size_t>(info.id);
-				component[i] = info.status != Status::Placeholder;
-				enabled[i] = component[i];
+				const bool hasComp = info.status != Status::Placeholder;
+				component[i].Store(hasComp);
+				enabled[i].Store(hasComp);
 			}
 			ResetOrder();
 		}
 
 		void SetEnabled(Id id, bool on) {
-			enabled[static_cast<size_t>(id)] = on;
+			enabled[static_cast<size_t>(id)].Store(on);
 			entranceDirty = true;
 		}
-		bool Enabled(Id id) const { return enabled[static_cast<size_t>(id)]; }
+		bool Enabled(Id id) const { return enabled[static_cast<size_t>(id)].Load(); }
 
 		// A real component registers itself when it lands in its slot (or is unavailable, e.g.
 		// missing net weights: then the slot reports its "Fallbacks engaged" entry and stays inert).
 		void SetComponent(Id id, bool present) {
-			component[static_cast<size_t>(id)] = present;
+			component[static_cast<size_t>(id)].Store(present);
 			entranceDirty = true;
 		}
-		bool HasComponent(Id id) const { return component[static_cast<size_t>(id)]; }
+		bool HasComponent(Id id) const { return component[static_cast<size_t>(id)].Load(); }
 
 		// THE zero-cost rule: only an enabled slot with a component may run a pass or register
 		// a hook. Everything else is skipped entirely.
@@ -103,16 +104,16 @@ namespace PipelineSlots
 			{
 				const size_t i = static_cast<size_t>(info.id);
 				if (info.origin == Origin::Vp)
-					enabled[i] = false;
+					enabled[i].Store(false);
 				entranceDirty = true;
-				upstreamForm[i] = info.origin != Origin::Vp;
+				upstreamForm[i].Store(info.origin != Origin::Vp);
 			}
 			ResetOrder();
 			original.Store(true);
 		}
 		// Any thread (relaxed; see `original`): the Original gates in the host and the modules read this.
 		bool OriginalPathway() const { return original.Load(); }
-		bool UpstreamForm(Id id) const { return upstreamForm[static_cast<size_t>(id)]; }
+		bool UpstreamForm(Id id) const { return upstreamForm[static_cast<size_t>(id)].Load(); }
 
 		// ---- the order (ADR-0021) ----
 		void ResetOrder() { SetFullOrder(DefaultOrder()); }
@@ -269,16 +270,14 @@ namespace PipelineSlots
 			return ids;
 		}
 
-		std::array<bool, kCount> enabled{};
-		std::array<bool, kCount> component{};
-		std::array<bool, kCount> upstreamForm{};
+		// Enabled, component, upstreamForm, and original are read off the render thread (status/ABI,
+		// DynamicDriveContext, conversion/ingress gates) while UpdatePipelineSlots replaces the registry:
+		// RelaxedFlag keeps all of them atomic and race-free while preserving implicit copy semantics.
+		std::array<RelaxedFlag, kCount> enabled{};
+		std::array<RelaxedFlag, kCount> component{};
+		std::array<RelaxedFlag, kCount> upstreamForm{};
 		std::array<int, kCount> rank{};
 		std::vector<Id> order;
-		// refs/113 F3: `original` is read OFF the render thread (the conversion loop gates the frame-analysis arrival on
-		// OriginalPathway()) while the render thread replaces the whole registry at the settings seam (`pipelineSlots =
-		// next;`), so that one fact is a relaxed atomic (nothing is published through it; C++14). The copyable wrapper keeps
-		// the Registry's IMPLICIT copy constructor / assignment, so every member is copied, now and in future (ph2 audit
-		// finding 1: hand-written copies had dropped entranceOnce). Every other field is read on the render thread only.
 		RelaxedFlag original;
 		mutable std::vector<Id> entrance;
 		mutable bool entranceDirty = true;

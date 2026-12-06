@@ -121,6 +121,22 @@ namespace ContentIntent
             m_sceneCut = read;
         }
 
+        // Binds scene-cut reads to a specific renderer owner key so concurrent renderers / async
+        // retirement never collide on SourceFrameTap::SingleStore().
+        void BindSceneOwner(const void* owner)
+        {
+            if (owner)
+            {
+                SetSceneCutSource([owner](uint64_t seq, bool& cut) {
+                    return VpSkeleton::SceneRecordReader::CutOfForOwner(owner, seq, cut);
+                });
+            }
+            else
+            {
+                SetSceneCutSource(&VpSkeleton::SceneRecordReader::CutOf);
+            }
+        }
+
         void BeginWalk(size_t) override {}
 
         // Efficiency round 2026-10-18: ObserveFrame's own early return (off, or seen in an

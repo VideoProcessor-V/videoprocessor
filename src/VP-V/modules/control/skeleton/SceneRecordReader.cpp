@@ -274,18 +274,17 @@ namespace VpSkeleton
 			return true;
 		}
 
-		bool AcquireScene(uint64_t seq, SceneVerdict& out, const char** why)
+		bool AcquireSceneForOwner(const void* owner, uint64_t seq, SceneVerdict& out, const char** why)
 		{
 			out = SceneVerdict{};
 			const char* reason = "";
 			bool found = false;
-			const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
-			if (owners.size() != 1)
-				reason = owners.empty() ? "no store owner" : "renderer ambiguous";
+			if (!owner)
+				reason = "no store owner";
 			else if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
 			{
 				// MUST-9: try non-mutating store peek first (safe on any thread, never touches SkeletonMemo).
-				if (FrameAnalysis::Store* store = VpFrameAnalysis::SourceFrameTap::StoreFor(owners[0]))
+				if (FrameAnalysis::Store* store = VpFrameAnalysis::SourceFrameTap::StoreFor(owner))
 				{
 					FrameAnalysis::Scene scene;
 					if (store->PeekScene(seq, scene))
@@ -302,7 +301,7 @@ namespace VpSkeleton
 				// released-frame, and unplanned-ahead requests so SkeletonMemo::Fail() is never polluted.
 				// Check pre-published lane/memo P4 first for each frame in SceneFactsFor's [first .. seq] span
 				// so Competitive-mode (back == 0) released frames and pre-published ahead slots still hit G2(a)/G2(b).
-				const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(owners[0], seq);
+				const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(owner, seq);
 				bool blocked = false;
 				if (fm.Valid() && !fm.memo->OnRenderThread())
 				{
@@ -319,7 +318,7 @@ namespace VpSkeleton
 					}
 					for (uint64_t s = first; s <= seq; ++s)
 					{
-						if (HasPublishedP4(demand, owners[0], *fm.memo, s, true))
+						if (HasPublishedP4(demand, owner, *fm.memo, s, true))
 							continue;
 						if (fm.memo->Released(s))
 						{
@@ -336,7 +335,7 @@ namespace VpSkeleton
 				}
 				if (!blocked)
 				{
-					const Vpv::Skeleton::SceneAnswer a = demand->SceneOf(owners[0], seq);
+					const Vpv::Skeleton::SceneAnswer a = demand->SceneOf(owner, seq);
 					if (a.known)
 					{
 						out.cut = a.cut;
@@ -355,20 +354,32 @@ namespace VpSkeleton
 			return found;
 		}
 
-		bool AcquireSourceStats(uint64_t seq, VpUnit::SourceStats::Record& out, const char** why)
+		bool AcquireScene(uint64_t seq, SceneVerdict& out, const char** why)
+		{
+			out = SceneVerdict{};
+			const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+			if (owners.size() != 1)
+			{
+				if (why != nullptr)
+					*why = owners.empty() ? "no store owner" : "renderer ambiguous";
+				return false;
+			}
+			return AcquireSceneForOwner(owners[0], seq, out, why);
+		}
+
+		bool AcquireSourceStatsForOwner(const void* owner, uint64_t seq, VpUnit::SourceStats::Record& out, const char** why)
 		{
 			out = VpUnit::SourceStats::Record{};
 			const char* reason = "";
 			bool found = false;
-			const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
-			if (owners.size() != 1)
-				reason = owners.empty() ? "no store owner" : "renderer ambiguous";
+			if (!owner)
+				reason = "no store owner";
 			else if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
 			{
 				// MUST-9 / POD1-M7: non-mutating lane-published lease read into stack buffer (zero per-frame heap alloc).
 				constexpr size_t kStackRecBytes = VpUnit::SourceStats::kRecordBytes >= sizeof(VpUnit::SourceStats::Record)
 					? VpUnit::SourceStats::kRecordBytes : sizeof(VpUnit::SourceStats::Record);
-				const VpSkeleton::LaneLease lease = demand->LeaseFor(owners[0], VpSkeleton::kP4SourceStats);
+				const VpSkeleton::LaneLease lease = demand->LeaseFor(owner, VpSkeleton::kP4SourceStats);
 				if (lease.Valid() && lease.bytes != nullptr && lease.bytes->Bytes() >= sizeof(VpUnit::SourceStats::Record))
 				{
 					std::array<uint8_t, kStackRecBytes> stackBuf{};
@@ -405,7 +416,7 @@ namespace VpSkeleton
 					}
 				}
 
-				const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(owners[0], seq);
+				const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(owner, seq);
 				if (!fm.Valid())
 					reason = "no frame memo";
 				else
@@ -433,7 +444,7 @@ namespace VpSkeleton
 					{
 						// Check pre-published render-thread lane slots (including ReadInfo::Live skipped by ReadPublishedBytes)
 						// before enforcing owner-fill / Released / AheadAdmitted guards, matching G2(a) precedence.
-						const bool prePublished = HasPublishedP4(demand, owners[0], *fm.memo, seq, true);
+						const bool prePublished = HasPublishedP4(demand, owner, *fm.memo, seq, true);
 						if (!prePublished && !fm.memo->HasOwnerFill(VpSkeleton::kP4SourceStats, VpSkeleton::AcquireForm::Cpu))
 							reason = "no analysis lane";
 						else if (!prePublished && fm.memo->Released(seq))
@@ -460,6 +471,19 @@ namespace VpSkeleton
 			if (why != nullptr)
 				*why = reason;
 			return found;
+		}
+
+		bool AcquireSourceStats(uint64_t seq, VpUnit::SourceStats::Record& out, const char** why)
+		{
+			out = VpUnit::SourceStats::Record{};
+			const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+			if (owners.size() != 1)
+			{
+				if (why != nullptr)
+					*why = owners.empty() ? "no store owner" : "renderer ambiguous";
+				return false;
+			}
+			return AcquireSourceStatsForOwner(owners[0], seq, out, why);
 		}
 
 		bool AcquireCameraPan(uint64_t seq, float& panSpeedPxPerFrame, int& frameWidth)

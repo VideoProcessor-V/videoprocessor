@@ -8,7 +8,9 @@
 #include <DebugLog.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <string>
@@ -298,23 +300,100 @@ namespace Vpv
 				return false;
 			};
 			auto tryAllowChanges = [](const std::string& encoded, std::string& decErr, LONG& status) {
+				decErr.clear();
 				status = ERROR_SUCCESS;
+				// Wire format matches DisplayTopologySession.cpp (display_recovery.v1, VPR1 + FNV-1a checksum).
+				constexpr uint32_t kRecoveryMagic = 0x31525056u; // "VPR1"
+				struct RecoveryHeader
+				{
+					uint32_t magic;
+					uint32_t version;
+					uint32_t pathSize;
+					uint32_t modeSize;
+					uint32_t pathCount;
+					uint32_t modeCount;
+					uint32_t checksum;
+				};
+				auto hexDigit = [](char c) -> int {
+					if (c >= '0' && c <= '9') return c - '0';
+					if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+					if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+					return -1;
+				};
 				if (encoded.empty() || (encoded.size() % 2) != 0)
 				{
-					decErr = "malformed display recovery record";
+					decErr = "display recovery record is not valid hexadecimal data";
 					return false;
 				}
-				for (char c : encoded)
+				std::vector<uint8_t> bytes(encoded.size() / 2);
+				for (size_t i = 0; i < bytes.size(); ++i)
 				{
-					const bool hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
-					if (!hex)
+					const int hi = hexDigit(encoded[i * 2]);
+					const int lo = hexDigit(encoded[i * 2 + 1]);
+					if (hi < 0 || lo < 0)
 					{
-						decErr = "malformed display recovery record";
+						decErr = "display recovery record is not valid hexadecimal data";
 						return false;
 					}
+					bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
 				}
-				decErr = "cannot decode display recovery payload";
-				return false;
+				if (bytes.size() < sizeof(RecoveryHeader))
+				{
+					decErr = "display recovery record is truncated";
+					return false;
+				}
+				RecoveryHeader header{};
+				std::memcpy(&header, bytes.data(), sizeof(header));
+				if (header.magic != kRecoveryMagic || header.version != 1 ||
+					header.pathSize != sizeof(DISPLAYCONFIG_PATH_INFO) ||
+					header.modeSize != sizeof(DISPLAYCONFIG_MODE_INFO))
+				{
+					decErr = "display recovery record version or structure size is incompatible";
+					return false;
+				}
+				const size_t payloadAvail = bytes.size() - sizeof(header);
+				if (header.pathCount == 0 ||
+					header.pathCount > payloadAvail / header.pathSize ||
+					header.modeCount > payloadAvail / header.modeSize)
+				{
+					decErr = "display recovery record length is invalid";
+					return false;
+				}
+				const size_t pathBytes = static_cast<size_t>(header.pathCount) * header.pathSize;
+				const size_t modeBytes = static_cast<size_t>(header.modeCount) * header.modeSize;
+				if (pathBytes > payloadAvail || modeBytes > payloadAvail - pathBytes ||
+					pathBytes + modeBytes != payloadAvail)
+				{
+					decErr = "display recovery record length is invalid";
+					return false;
+				}
+				// FNV-1a 32-bit checksum over the payload matching DisplayTopologySession::Checksum.
+				uint32_t hash = 2166136261u;
+				const uint8_t* const payload = bytes.data() + sizeof(header);
+				for (size_t i = 0; i < payloadAvail; ++i)
+				{
+					hash ^= payload[i];
+					hash *= 16777619u;
+				}
+				if (hash != header.checksum)
+				{
+					decErr = "display recovery record checksum failed";
+					return false;
+				}
+				std::vector<DISPLAYCONFIG_PATH_INFO> paths(header.pathCount);
+				std::vector<DISPLAYCONFIG_MODE_INFO> modes(header.modeCount);
+				std::memcpy(paths.data(), payload, pathBytes);
+				if (modeBytes > 0)
+					std::memcpy(modes.data(), payload + pathBytes, modeBytes);
+				// Decode succeeded: leave decErr empty so RecoverDisplayTopologyStartupPolicy
+				// falls through to SDC_TOPOLOGY_EXTEND if SDC_ALLOW_CHANGES fails.
+				status = SetDisplayConfig(
+					static_cast<UINT32>(paths.size()),
+					paths.data(),
+					static_cast<UINT32>(modes.size()),
+					modes.empty() ? nullptr : modes.data(),
+					SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+				return status == ERROR_SUCCESS;
 			};
 			auto quarantineRecord = [&](const std::string& qKey, std::string& qErr) {
 				std::vector<std::string> lines;

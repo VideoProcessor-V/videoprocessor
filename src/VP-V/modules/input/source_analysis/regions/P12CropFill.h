@@ -82,6 +82,7 @@ namespace Vpv
 				bool have = false;
 				GrainSplit::Gpu::ActiveRect rect;
 				uint64_t seq = 0;
+				uint64_t epoch = 0;  // discontinuity epoch of `prev` (memo.Epoch()); a new epoch never continues the pole
 				uint8_t stage = 0;   // the planes' stage `prev` was measured on (0 = source, StageAfter(scaling.rebase)); another stage never continues the pole
 				std::shared_ptr<Held> prev;
 				const void* gpu = nullptr;   // the device `prev` was made on (a different device never continues the pole)
@@ -144,14 +145,17 @@ namespace Vpv
 				held->gridKeep = tex.keepAlive;
 				held->inputKeep = in11.gpu.keepAlive;
 
-				// The per-rect one-pole: continue only for the same rect on the very next frame and the same grid.
+				// The per-rect one-pole: continue only for the same rect, epoch, stage, device, and next frame.
 				std::shared_ptr<Held> prev;
 				std::string resetWhy;
 				const void* const gpuKey = static_cast<const void*>(req.gpu->Gpu());
+				const uint64_t memoEpoch = memo.Epoch();
 				{
 					std::lock_guard<std::mutex> g(StateMutex());
 					HostState& st = States()[req.host];
-					if (st.have && !SameRect(st.rect, rect))
+					if (st.have && st.epoch != memoEpoch)
+						resetWhy = "discontinuity epoch changed; the surround restarts unsmoothed";
+					else if (st.have && !SameRect(st.rect, rect))
 						resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
 					else if (st.have && st.stage != v.stage)
 						resetWhy = "the plane stage changed; the surround restarts unsmoothed";
@@ -192,6 +196,7 @@ namespace Vpv
 					st.have = true;
 					st.rect = rect;
 					st.seq = req.seq;
+					st.epoch = memoEpoch;
 					st.stage = v.stage;
 					st.prev = held;
 					st.gpu = gpuKey;

@@ -211,6 +211,7 @@ namespace Vpv
 			if (!h.renderAheadEnabled)
 			{
 				h.renderAheadBudgetVeto = false;
+				h.renderAheadPresenter.budgetVeto = false;
 				h.renderAheadBudgetCredit = 0;
 				if (h.releaseFallback)
 				{
@@ -227,7 +228,10 @@ namespace Vpv
 			const RenderAhead::HostSteps::BudgetStep step = RenderAhead::HostSteps::StepDelayBudget(
 				h.renderAheadPresenter, h.renderAheadBudgetVeto, captureRateHz, displayHz, queueFrames, h.renderAheadQueueCredit);
 			if (!step.decided)
+			{
+				h.renderAheadPresenter.budgetVeto = h.renderAheadBudgetVeto;
 				return;   // rates not known yet: the last decision stands
+			}
 			h.renderAheadBudgetCredit = step.credit;
 			if (step.changed)
 			{
@@ -240,6 +244,11 @@ namespace Vpv
 				else
 					h.renderAheadPresenter.epoch.Invalidate();   // as render_ahead switched on: the gate starts again
 				h.renderAheadBudgetVeto = step.veto;
+				h.renderAheadPresenter.budgetVeto = step.veto;
+			}
+			else
+			{
+				h.renderAheadPresenter.budgetVeto = h.renderAheadBudgetVeto;
 			}
 			if (step.veto)
 			{
@@ -346,7 +355,7 @@ namespace Vpv
 		{
 			if (originalPathway)
 				return hostTargetLeadMs;
-			presenter.matchedRate.enabled = renderAheadOn;
+			presenter.matchedRate.enabled = renderAheadOn && !presenter.budgetVeto;
 			presenter.matchedRate.sourceHz = sourceHz;
 			presenter.matchedRate.displayHz = displayHz > 0.0 ? displayHz :
 				(measuredDisplayHz > 0.0 ? measuredDisplayHz : presenter.displayRate.hz);

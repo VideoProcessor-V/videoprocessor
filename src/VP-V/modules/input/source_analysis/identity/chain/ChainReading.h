@@ -99,6 +99,8 @@ namespace SourceIdentity
 			double prior = 0.0;               // the two-axis agreement prior inside bestLlr (negative: the axes disagree)
 			double nativeLlr = 0.0;
 			int nativeEvals = 0;
+			bool hasSummaryAboveC1 = false;   // true when populated by MakeFieldEvidence from ChainEvidence::AxisSummary
+			bool summaryAboveC1 = false;      // AxisSummary::aboveC1 (carries M5 non-conventional-pair veto)
 			// This evaluation's increments (kernel and phase of the best hypothesis).
 			int incCount = 0;
 			HypothesisIncrement inc[kMaxCandidates];
@@ -195,7 +197,7 @@ namespace SourceIdentity
 			e.evaluated = true;
 			e.informative = update.informative;
 			e.hold = update.hold;
-			e.reason = update.reason;
+			e.reason = update.reason | (summary.lastReason & kReasonNonConventional);
 			e.axisLen = axisLen;
 			e.hasBest = summary.hasBest;
 			e.bestN = summary.n;
@@ -203,6 +205,8 @@ namespace SourceIdentity
 			e.prior = summary.prior;
 			e.nativeLlr = summary.nativeLlr;
 			e.nativeEvals = summary.nativeEvals;
+			e.hasSummaryAboveC1 = true;
+			e.summaryAboveC1 = summary.aboveC1;
 			for (int i = 0; i < update.candidateCount && e.incCount < kMaxCandidates; ++i)
 			{
 				const CandidateEvidence& c = update.cand[i];
@@ -321,13 +325,16 @@ namespace SourceIdentity
 				else
 				{
 					m = Best(ev);
+					const bool aboveC1 = m.llr >= lv_.c1 - 1e-9;
+					const bool nonConvVetoed = !m.native && aboveC1
+						&& (ev.hasSummaryAboveC1 ? !ev.summaryAboveC1 : ((ev.reason & kReasonNonConventional) != 0u));
 					if (!m.valid)
 					{
 						++stats_.unsure;
 						state = LatchState::Unknown;
 						reason = ReadingReason::NoEvidence;
 					}
-					else if (m.llr >= lv_.c1 - 1e-9)
+					else if (aboveC1 && !nonConvVetoed)
 					{
 						confident = true;
 						++stats_.confident;
@@ -338,8 +345,9 @@ namespace SourceIdentity
 					{
 						++stats_.unsure;
 						state = LatchState::Provisional;
-						// The two-axis prior penalises a disagreement: say so when the penalty is what keeps it below c1.
-						reason = (!m.native && ev.prior < 0.0 && m.llr - ev.prior >= lv_.c1 - 1e-9) ? ReadingReason::AxesDisagree
+						// The two-axis prior penalises a disagreement (and M5 vetoes non-conventional pairs): say so.
+						reason = (!m.native && (nonConvVetoed || (ev.prior < 0.0 && m.llr - ev.prior >= lv_.c1 - 1e-9)))
+							? ReadingReason::AxesDisagree
 							: ReadingReason::BelowC1;
 					}
 				}

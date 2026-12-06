@@ -9,6 +9,7 @@
 #include "VpvGuiController.h"
 
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/gui/RendererRetryPolicy.h>
 #include <VP-V/core/lib/GuiLifecyclePolicy.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
@@ -470,6 +471,8 @@ bool WaitForShutdownWorkers(VpvGuiInternal::DialogState& s,
 	if (ctx.requestRetirementClose)
 		ctx.requestRetirementClose();
 	const bool retirementDone = waitBounded(ctx.retirementThreadHandle);
+	if (retirementDone)
+		Vpv::PluginGuard::ShutdownAttachedPlugins();
 	bool resetDone = true;
 	if (ctx.closeResetCoordinator)
 	{

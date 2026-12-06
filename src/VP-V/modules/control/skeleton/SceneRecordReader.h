@@ -78,7 +78,9 @@ namespace VpSkeleton
 		}
 
 		// GET-OR-COMPUTE readers (out-of-line in SceneRecordReader.cpp): full scene verdict and P4 SourceStats.
+		bool AcquireSceneForOwner(const void* owner, uint64_t seq, SceneVerdict& out, const char** why);
 		bool AcquireScene(uint64_t seq, SceneVerdict& out, const char** why);
+		bool AcquireSourceStatsForOwner(const void* owner, uint64_t seq, VpUnit::SourceStats::Record& out, const char** why);
 		bool AcquireSourceStats(uint64_t seq, VpUnit::SourceStats::Record& out, const char** why);
 		// W4-T3C-FIX (B-1): Lib-safe skeleton readers for P9/P7 camera pan speed and P11 CPU block means (out-of-line in SceneRecordReader.cpp).
 		bool AcquireCameraPan(uint64_t seq, float& panSpeedPxPerFrame, int& frameWidth);

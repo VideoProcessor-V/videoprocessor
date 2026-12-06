@@ -2188,49 +2188,55 @@ namespace Vpv
 			case RE::Lifecycle::GpuReleased:
 			case RE::Lifecycle::Shutdown:
 			{
-				const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
-				if (rec)
+				if (f.host != nullptr)
 				{
-					// P-04 strict 4-step teardown order (FIX3-D7):
-					// Step 1: clear plGpu and X2 hooks FIRST so no concurrent off-thread MemoHostOf can attach the dying pl_gpu
-					// and no seal observer / live fill can fire during teardown.
-					rec->plGpu.store(nullptr, std::memory_order_release);
-					std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
-					std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
-					// Step 2: detach memo GPU spots BEFORE Teardown so memo-retained GPU pins (e.g. kCodingEvidence P16
-					// historyFrames = 2) drop while RegionStatsKernel::Release(gpu) can still destroy them cleanly on live pl_gpu.
+					const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
+					if (rec)
 					{
-						std::lock_guard<std::mutex> lock(ownerFillsMutex_);
-						if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
-							DetachMemoGpu(*mh, true);     // R2 + H-02: memo GPU spots & owner textures go while the device lives
+						// P-04 strict 4-step teardown order (FIX3-D7):
+						// Step 1: clear plGpu and X2 hooks FIRST so no concurrent off-thread MemoHostOf can attach the dying pl_gpu
+						// and no seal observer / live fill can fire during teardown.
+						rec->plGpu.store(nullptr, std::memory_order_release);
+						std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
+						std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
+						// Step 2: detach memo GPU spots BEFORE Teardown so memo-retained GPU pins (e.g. kCodingEvidence P16
+						// historyFrames = 2) drop while RegionStatsKernel::Release(gpu) can still destroy them cleanly on live pl_gpu.
+						{
+							std::lock_guard<std::mutex> lock(ownerFillsMutex_);
+							if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
+								DetachMemoGpu(*mh, true);     // R2 + H-02: memo GPU spots & owner textures go while the device lives
+						}
+						// Step 3: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
+						if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+						{
+							// CB-C-3: the next GpuCreated builds a new HostState and hooks the seal again, so drop this cycle's hooks by name
+							// (the weak references would otherwise pile up one provider + subscriber per cycle).
+							if (st->sealHooked)
+								if (const std::shared_ptr<Resync::HostResync> hr = Resync::ResyncExtension::LookupFor(f.host))
+								{
+									hr->seal.RemoveProvider(kName);
+									hr->seal.Unsubscribe(kName);
+								}
+							Teardown(st, false, true);
+						}
 					}
-					// Step 3: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
-					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
-					{
-						// CB-C-3: the next GpuCreated builds a new HostState and hooks the seal again, so drop this cycle's hooks by name
-						// (the weak references would otherwise pile up one provider + subscriber per cycle).
-						if (st->sealHooked)
-							if (const std::shared_ptr<Resync::HostResync> hr = Resync::ResyncExtension::LookupFor(f.host))
-							{
-								hr->seal.RemoveProvider(kName);
-								hr->seal.Unsubscribe(kName);
-							}
-						Teardown(st, false, true);
-					}
+					// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
+					records_.Remove(f.host, true);
 				}
-				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
-				records_.Remove(f.host, true);
 				if (f.kind == RE::Lifecycle::Shutdown && !FaceMask::ShutdownReaper(std::chrono::milliseconds(2000)))   // bounded; never from DllMain
 					DebugLog::Log("Skeleton: a retired face detector was still busy 2000 ms into Shutdown; its reaper thread keeps running (counted in the faces status)");
 				if (f.kind == RE::Lifecycle::Shutdown && !VpWarmupReaper::ShutdownReaper(std::chrono::milliseconds(2000)))   // bounded; never from DllMain
 					DebugLog::Log("Skeleton: a retired shader warm-up worker was still busy 2000 ms into Shutdown; its reaper thread keeps running");
-				EraseExternal(f.host);   // a renderer recreated at this address never inherits the old one's external demand
-				// 15c-c8 + P-11: with the demand goes its raise of the store & FrameSeal; erasing raiseSeen_ keeps multi-host churn O(active hosts).
-				VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());
-				Resync::ResyncExtension::SetSealDemand(f.host, false);
-				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(f.host);
-				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
-				EraseRaiseSeen(f.host);
+				if (f.host != nullptr)
+				{
+					EraseExternal(f.host);   // a renderer recreated at this address never inherits the old one's external demand
+					// 15c-c8 + P-11: with the demand goes its raise of the store & FrameSeal; erasing raiseSeen_ keeps multi-host churn O(active hosts).
+					VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());
+					Resync::ResyncExtension::SetSealDemand(f.host, false);
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(f.host);
+					VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
+					EraseRaiseSeen(f.host);
+				}
 				break;
 			}
 			default:
@@ -4586,6 +4592,8 @@ namespace Vpv
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo = MemoHostOf(st.host, true);
 				if (!hostMemo)
 					hostMemo = std::make_shared<VpSkeleton::SkeletonMemo>();   // memo table full: the lane keeps a memo of its own (not reachable by MemoFor)
+				// L-CORE s5: declare render thread immediately, strictly BEFORE BindConsumers / threads.Start() / OnRenderStart.
+				hostMemo->SetRenderThread(std::this_thread::get_id());
 				const std::weak_ptr<HostState> weakSt = LaneStateOf(st.host);
 				VpSkeleton::LaneLeaseOf leaseOf = [weakSt](VpSkeleton::ProductId id) {
 					// Any thread: the host's CURRENT bundle is held for the call (the lease then holds the lane state).
@@ -4631,6 +4639,11 @@ namespace Vpv
 				st.lastUsedLead = 0;
 				b->lane.BindIndicator(seal->Current());
 				b->lane.OnSealed(seq, 0);   // the shared seal already passed this frame before this lane existed
+			}
+			else if (b && b->memo)
+			{
+				// L-CORE s5: refresh render thread on kept bundle BEFORE BindConsumers / threads.Start() / OnRenderStart.
+				b->memo->SetRenderThread(std::this_thread::get_id());
 			}
 			const uint32_t gen = st.settingsGen.load(std::memory_order_relaxed);
 			const bool periodMoved = b->configuredPeriodMs > 0.0 && st.periodMs > 0.0 &&
@@ -4979,7 +4992,6 @@ namespace Vpv
 				if (sealObs)
 					sealResults = results;   // X2: copied ONLY when an observer is registered (0 allocs when null / camera OFF)
 			}
-			b->memo->SetRenderThread(std::this_thread::get_id());   // L-CORE s5: the render thread is declared at every Begin
 			b->memo->OnSeal(seq);   // B1: the previous frame's memo spots are released (lifetime = frame)
 			if (sealObs)
 				(*sealObs)(seq, sealResults);   // X2: lock order seal -> observer; zero SkeletonModule locks held

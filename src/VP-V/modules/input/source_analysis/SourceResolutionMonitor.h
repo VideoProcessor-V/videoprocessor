@@ -1015,6 +1015,7 @@ namespace SourceResolutionMonitor
 		SourceResolution::Tracker::CutJudge aheadCutJudge;
 		// Cut fixes: the per-frame judge (render thread writes, worker reads Evidence) under its mutex.
 		Vpv::Skeleton::SceneDemand sceneDemand;   // the U7 raise (SyncSceneDemand); owner key = this
+		std::atomic<const void*> sceneOwnerHost{ nullptr };   // bound renderer host key for multi-renderer SceneRecordReader queries
 		SourceResolution::FrameCutJudge frameJudge;
 		struct U7AheadEntry
 		{

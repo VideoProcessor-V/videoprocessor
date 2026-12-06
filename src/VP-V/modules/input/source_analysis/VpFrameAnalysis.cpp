@@ -721,8 +721,17 @@ namespace VpFrameAnalysis
 
 	void Producer::Submit(Job job)
 	{
-		const uint32_t groups = job.measure ? FrameAnalysis::kMeasuredGroups : 0u;
-		job.epoch = m_store.Begin(job.identity, groups);
+		if (job.recordAlreadyBegun)
+		{
+			if (!m_store.Enabled())
+				return;
+			job.epoch = m_store.Epoch();
+		}
+		else
+		{
+			const uint32_t groups = job.measure ? FrameAnalysis::kMeasuredGroups : 0u;
+			job.epoch = m_store.Begin(job.identity, groups);
+		}
 		if (job.epoch == 0)
 			return;   // store off
 		const size_t capacity = m_store.Depth();

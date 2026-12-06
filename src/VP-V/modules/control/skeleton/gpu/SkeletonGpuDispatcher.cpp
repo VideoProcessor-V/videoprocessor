@@ -1206,7 +1206,7 @@ namespace Vpv
 						in.live = r.info.index;
 					in.cpu = r.cpu;
 					in.cpuBytes = r.cpuBytes;
-					in.missing = in.ringSlot < 0 && in.live < 0;
+					in.missing = in.ringSlot < 0 && in.live < 0 && in.cpu == nullptr;
 				}
 				if (in.missing)
 					c.missing |= 1u << k;

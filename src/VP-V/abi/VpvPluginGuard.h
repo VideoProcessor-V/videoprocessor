@@ -112,5 +112,10 @@ namespace Vpv
 		// before destroying `inner` so no dangling pointer can ever be queried.
 		void BindProxy(const IVideoRenderer* proxy, const IVideoRenderer* inner, HMODULE module);
 		void UnbindProxy(const IVideoRenderer* proxy) noexcept;
+
+		// Orderly process-exit helper (never from DllMain): invokes VideoProcessorLibplaceboShutdown
+		// on every attached renderer plugin DLL still loaded so Lifecycle::Shutdown drains reapers
+		// cleanly prior to DLL unload.
+		void ShutdownAttachedPlugins() noexcept;
 	}
 }

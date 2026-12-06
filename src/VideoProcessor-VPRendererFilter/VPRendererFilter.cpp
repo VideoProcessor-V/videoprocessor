@@ -280,7 +280,9 @@ namespace VPRendererFilter
 			std::lock_guard<std::mutex> lock(m_formatMutex);
 			m_hasFormat = false;
 		}
-		// The next connection is a new stream: no HDR10 / DV carried over.
+		// The next connection is a new stream: no rate or HDR10 / DV carried over.
+		m_sourceRate = RationalRate{};
+		m_hasRejectedRebuildKey = false;
 		m_sideData.Reset();
 		m_loggedDolbyVision = false;
 		return hr;
@@ -345,7 +347,7 @@ namespace VPRendererFilter
 	}
 
 
-	HRESULT CVPRendererFilter::CreateRenderer(std::string& reason)
+	HRESULT CVPRendererFilter::CreateRenderer(std::string& reason, const RationalRate& preferredRate)
 	{
 		if (Renderer())
 			return S_OK;
@@ -383,7 +385,7 @@ namespace VPRendererFilter
 				}
 			}
 
-			const uint32_t generation = ++m_rendererGeneration;
+			const uint32_t generation = m_rendererGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
 			IVideoRenderer* raw = plugin.createRenderer(static_cast<IRendererCallback*>(this),
 				generation, hwnd, &m_timingClock, true, kDefaultFrameQueueCapacity,
 				VideoConversionOverride::VIDEOCONVERSION_NONE, rendererConfigPath.c_str(),
@@ -412,33 +414,49 @@ namespace VPRendererFilter
 			{
 				std::lock_guard<std::mutex> lock(m_rendererMutex);
 				m_renderer = renderer;
+				m_rendererBuilt = false;
 				m_videoStateSent = false;
 				m_sentHdrValid = false;
 				m_appliedQueueSize = 0;
 			}
 
 			// The executable's order: video state (when known), apply snapshot, Build, Start. A
-			// stream without AvgTimePerFrame sends its state once the sample
-			// timestamps give the rate. Applying the profile snapshot before Build() ensures
-			// restart-level profile keys take effect on the built renderer cleanly without a
-			// post-Build restart loop.
+			// stream without AvgTimePerFrame defers Build/Start until sample timestamps give the
+			// rate (EnsureVideoState succeeds). Applying the profile snapshot before Build()
+			// ensures restart-level profile keys take effect cleanly without a post-Build loop.
 			std::string stateReason;
 			VideoFormat format;
-			RationalRate initialRate;
-			if (CurrentFormat(format))
-				initialRate = filesource::SnapAvgTimePerFrame(format.avgTimePerFrame);
+			RationalRate initialRate = preferredRate;
 			if (!initialRate.IsValid() && m_sourceRate.IsValid())
 				initialRate = m_sourceRate;
-			if (!EnsureVideoState(initialRate, stateReason))
-				DebugLog::Log("VP Renderer filter: video state deferred to the first samples: %s",
-					stateReason.c_str());
+			if (!initialRate.IsValid() && CurrentFormat(format))
+				initialRate = filesource::SnapAvgTimePerFrame(format.avgTimePerFrame);
+			const EnsureStateResult stateResult = EnsureVideoState(initialRate, stateReason);
 			if (m_host)
 				m_host->SetRenderer(renderer.get());
-			renderer->Build();
-			renderer->Start();
-			DebugLog::Log("VP Renderer filter: renderer generation %u started (plugin %ls, "
-				"renderer config '%s')", generation, plugin.path.c_str(),
-				rendererConfigPath.c_str());
+			if (stateResult == EnsureStateResult::Ready)
+			{
+				renderer->Build();
+				renderer->Start();
+				{
+					std::lock_guard<std::mutex> lock(m_rendererMutex);
+					m_rendererBuilt = true;
+				}
+				DebugLog::Log("VP Renderer filter: renderer generation %u started (plugin %ls, "
+					"renderer config '%s')", generation, plugin.path.c_str(),
+					rendererConfigPath.c_str());
+			}
+			else if (stateResult == EnsureStateResult::WaitingForRate)
+			{
+				DebugLog::Log("VP Renderer filter: renderer generation %u created; Build/Start deferred "
+					"until sample timestamps provide a frame rate (%s)", generation, stateReason.c_str());
+			}
+			else
+			{
+				reason = stateReason.empty() ? "initial video state could not be applied" : stateReason;
+				DestroyRenderer();
+				return E_FAIL;
+			}
 			return S_OK;
 		}
 		catch (const std::exception& e)
@@ -460,6 +478,7 @@ namespace VPRendererFilter
 		{
 			std::lock_guard<std::mutex> lock(m_rendererMutex);
 			renderer.swap(m_renderer);
+			m_rendererBuilt = false;
 			m_videoStateSent = false;
 		}
 		if (!renderer)
@@ -656,40 +675,62 @@ namespace VPRendererFilter
 	}
 
 
-	bool CVPRendererFilter::EnsureVideoState(const RationalRate& rate, std::string& reason)
+	HRESULT CVPRendererFilter::RebuildRenderer(std::string& reason, const RationalRate& preferredRate)
 	{
-		RendererPtr renderer = Renderer();
+		DestroyRenderer();
+		const HRESULT hr = CreateRenderer(reason, preferredRate);
+		if (SUCCEEDED(hr))
+			m_timing.MarkDiscontinuity();
+		return hr;
+	}
+
+
+	CVPRendererFilter::EnsureStateResult CVPRendererFilter::EnsureVideoState(const RationalRate& rate, std::string& reason)
+	{
+		RendererPtr renderer;
+		bool rendererBuilt = false;
+		{
+			std::lock_guard<std::mutex> lock(m_rendererMutex);
+			renderer = m_renderer;
+			rendererBuilt = m_rendererBuilt;
+		}
 		if (!renderer)
 		{
 			reason = "no renderer";
-			return false;
+			return EnsureStateResult::Failed;
 		}
 		VideoFormat format;
 		uint64_t generation = 0;
 		if (!CurrentFormat(format, &generation))
 		{
 			reason = "no media type";
-			return false;
+			return EnsureStateResult::Failed;
 		}
 		const bool hasHdr = m_sideData.HasStaticHdr();
 		const bool hdrChanged = hasHdr != m_sentHdrValid ||
 			(hasHdr && m_sideData.StaticHdr() != m_sentHdr);
 		if (m_videoStateSent && generation == m_sentFormatGeneration &&
 			(!rate.IsValid() || rate == m_sourceRate) && !hdrChanged)
-			return true;
-		if (!rate.IsValid() && m_videoStateSent)
-			return true;   // keep the sent rate until the timestamps give one
+			return EnsureStateResult::Ready;
+		if (!rate.IsValid())
+		{
+			if (m_videoStateSent)
+				return EnsureStateResult::Ready;   // keep the sent rate until the timestamps give one
+			reason = "waiting for sample timestamps to determine frame rate";
+			return EnsureStateResult::WaitingForRate;
+		}
 
 		VideoStateComPtr state;
 		if (!BuildFileVideoState(format, rate, hasHdr ? &m_sideData.StaticHdr() : nullptr,
 			state, reason))
-			return false;
+			return EnsureStateResult::Failed;
 		if (!renderer->OnVideoState(state))
 		{
-			// The renderer could not take the change in place (pixel format or
-			// mode); it reports the restart through its callback. Logged here.
+			// The renderer could not take the change in place (rate correction, resolution or
+			// interlace switch, nominal range, HDR, or restart-level profile). When the renderer
+			// is already built, DeliverSample performs a bounded destroy+recreate rebuild.
 			reason = "the renderer rejected the video state";
-			return false;
+			return rendererBuilt ? EnsureStateResult::RejectedByRenderer : EnsureStateResult::Failed;
 		}
 		const FileColorDecision color = DecideColor(format);
 		m_sourceRate = rate;
@@ -706,7 +747,7 @@ namespace VPRendererFilter
 			rate.numerator, rate.denominator, ::ToString(color.eotf),
 			color.eotfAssumed ? " (assumed)" : "", ::ToString(color.colorSpace),
 			color.colorSpaceFromHeight ? " (from height)" : "", hasHdr ? "yes" : "no");
-		return true;
+		return EnsureStateResult::Ready;
 	}
 
 
@@ -758,8 +799,17 @@ namespace VPRendererFilter
 		while (m_stepHold.load() && m_State == State_Running && !m_pInputPin->IsFlushing())
 			m_stepRelease.Wait(kQueueWaitSliceMs);
 
-		// Never drop: wait (outside every filter lock) until VP has room.
-		if (RendererPtr renderer = Renderer())
+		// Never drop: wait (outside every filter lock) until VP has room — only once the
+		// renderer has been built & started and is not awaiting a rebuild (streams omitting
+		// AvgTimePerFrame defer Build/Start until DeliverSample resolves the rate).
+		RendererPtr renderer;
+		bool rendererBuilt = false;
+		{
+			std::lock_guard<std::mutex> lock(m_rendererMutex);
+			renderer = m_renderer;
+			rendererBuilt = m_rendererBuilt;
+		}
+		if (renderer && rendererBuilt && !m_rendererRestartPending.load(std::memory_order_acquire))
 		{
 			try
 			{
@@ -814,14 +864,12 @@ namespace VPRendererFilter
 			if (m_rendererRestartPending.exchange(false, std::memory_order_acq_rel))
 			{
 				std::string restartReason;
-				DestroyRenderer();
-				const HRESULT restartHr = CreateRenderer(restartReason);
+				const HRESULT restartHr = RebuildRenderer(restartReason);
 				if (FAILED(restartHr))
 				{
 					DebugLog::Log("VP Renderer filter: renderer rebuild failed: %s", restartReason.c_str());
 					return restartHr;
 				}
-				m_timing.MarkDiscontinuity();
 			}
 			RendererPtr renderer = Renderer();
 			if (!renderer)
@@ -836,7 +884,9 @@ namespace VPRendererFilter
 			const bool hasStop = timeResult == S_OK;   // VFW_S_NO_STOP_TIME: start only
 			const bool sampleDiscontinuity = sample->IsDiscontinuity() == S_OK;
 			VideoFormat currentFormat;
-			const int64_t avgTimePerFrame = CurrentFormat(currentFormat) ?
+			uint64_t currentFormatGen = 0;
+			const bool haveCurrentFormat = CurrentFormat(currentFormat, &currentFormatGen);
+			const int64_t avgTimePerFrame = haveCurrentFormat ?
 				currentFormat.avgTimePerFrame : 0;
 			// AvgTimePerFrame snapped to a rational, checked against the PTS deltas
 			// (a header of 0 or one that disagrees: the measured rate). Held and
@@ -845,11 +895,76 @@ namespace VPRendererFilter
 				start, sampleDiscontinuity, avgTimePerFrame);
 
 			std::string reason;
-			if (!EnsureVideoState(rate, reason))
+			EnsureStateResult stateResult = EnsureVideoState(rate, reason);
+			if (stateResult == EnsureStateResult::WaitingForRate)
+			{
+				// Stream omitted AvgTimePerFrame: accept warmup samples with S_OK until
+				// PtsRateVerifier resolves the rate so playback does not abort.
+				return S_OK;
+			}
+			if (stateResult == EnsureStateResult::RejectedByRenderer)
+			{
+				const bool hasHdr = m_sideData.HasStaticHdr();
+				const bool sameKey = m_hasRejectedRebuildKey &&
+					m_rejectedRebuildFormatGen == currentFormatGen &&
+					m_rejectedRebuildRate == rate &&
+					m_rejectedRebuildHasHdr == hasHdr &&
+					(!hasHdr || !(m_sideData.StaticHdr() != m_rejectedRebuildHdr));
+				if (!sameKey)
+				{
+					m_hasRejectedRebuildKey = true;
+					m_rejectedRebuildFormatGen = currentFormatGen;
+					m_rejectedRebuildRate = rate;
+					m_rejectedRebuildHasHdr = hasHdr;
+					if (hasHdr)
+						m_rejectedRebuildHdr = m_sideData.StaticHdr();
+					DebugLog::Log("VP Renderer filter: live video state change rejected by renderer "
+						"(format gen %llu rate %u/%u hdr10 %s); rebuilding renderer",
+						static_cast<unsigned long long>(currentFormatGen),
+						rate.numerator, rate.denominator, hasHdr ? "yes" : "no");
+					m_rendererRestartPending.store(true, std::memory_order_release);
+					if (m_rendererRestartPending.exchange(false, std::memory_order_acq_rel))
+					{
+						std::string restartReason;
+						const HRESULT restartHr = RebuildRenderer(restartReason, rate);
+						if (FAILED(restartHr))
+						{
+							DebugLog::Log("VP Renderer filter: renderer rebuild after rejected video state failed: %s",
+								restartReason.c_str());
+							return restartHr;
+						}
+					}
+					renderer = Renderer();
+					if (!renderer)
+						return E_UNEXPECTED;
+					stateResult = EnsureVideoState(rate, reason);
+				}
+			}
+			if (stateResult == EnsureStateResult::WaitingForRate)
+				return S_OK;
+			if (stateResult != EnsureStateResult::Ready)
 			{
 				if (ShouldLog(g_frameErrorLogs))
 					DebugLog::Log("VP Renderer filter: frame not delivered: %s", reason.c_str());
 				return E_FAIL;
+			}
+			m_hasRejectedRebuildKey = false;
+			bool needDeferredBuild = false;
+			{
+				std::lock_guard<std::mutex> lock(m_rendererMutex);
+				needDeferredBuild = (m_renderer == renderer) && !m_rendererBuilt;
+			}
+			if (needDeferredBuild)
+			{
+				renderer->Build();
+				renderer->Start();
+				{
+					std::lock_guard<std::mutex> lock(m_rendererMutex);
+					if (m_renderer == renderer)
+						m_rendererBuilt = true;
+				}
+				DebugLog::Log("VP Renderer filter: deferred renderer Build/Start completed at rate %u/%u",
+					m_sourceRate.numerator, m_sourceRate.denominator);
 			}
 			VideoFormat format;
 			if (!CurrentFormat(format))
@@ -1036,7 +1151,8 @@ namespace VPRendererFilter
 	{
 		DebugLog::Log("VP Renderer filter: renderer generation %u state %s",
 			generation, RendererStateName(state));
-		if (state == RENDERSTATE_FAILED && generation == m_rendererGeneration)
+		if (state == RENDERSTATE_FAILED &&
+			generation == m_rendererGeneration.load(std::memory_order_acquire))
 			NotifyEvent(EC_ERRORABORT, E_FAIL, 0);
 	}
 

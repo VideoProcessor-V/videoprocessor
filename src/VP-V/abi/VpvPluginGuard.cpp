@@ -3,6 +3,7 @@
 #include <pch.h>
 
 #include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/abi/VpvPluginApi.h>
 #include <VP-V/abi/VpvRendererAccess.h>
 #include <VP-V/abi/VpBuildIdentity.h>
 
@@ -153,6 +154,7 @@ namespace Vpv
 			std::mutex g_refusalMutex;
 			bool g_refused[2] = { false, false };
 			std::string g_refusalReason[2];
+			HMODULE g_attachedModules[2] = { nullptr, nullptr };
 
 			bool InferBetaFlavor(HMODULE module, const wchar_t* pluginPath)
 			{
@@ -188,6 +190,8 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(g_refusalMutex);
 				g_refused[slot] = !ok;
 				g_refusalReason[slot] = ok ? std::string() : reason;
+				if (ok && module)
+					g_attachedModules[slot] = module;
 			}
 
 			if (!ok)
@@ -262,6 +266,51 @@ namespace Vpv
 				ExtensionRegistry& reg = GetExtensionRegistry();
 				std::lock_guard<std::mutex> lock(reg.proxyMutex);
 				reg.proxies.erase(proxy);
+			}
+			catch (...)
+			{
+			}
+		}
+
+		void ShutdownAttachedPlugins() noexcept
+		{
+			try
+			{
+				HMODULE modules[2] = { nullptr, nullptr };
+				{
+					std::lock_guard<std::mutex> lock(g_refusalMutex);
+					modules[0] = g_attachedModules[0];
+					modules[1] = g_attachedModules[1];
+				}
+				for (size_t i = 0; i < 2; ++i)
+				{
+					HMODULE mod = modules[i];
+					if (!mod || (i == 1 && mod == modules[0]))
+						continue;
+					HMODULE pinned = nullptr;
+					if (!::GetModuleHandleExW(
+						GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+						reinterpret_cast<LPCWSTR>(mod),
+						&pinned) || pinned != mod)
+					{
+						if (pinned)
+							::FreeLibrary(pinned);
+						continue;
+					}
+					struct ModulePinGuard
+					{
+						HMODULE module;
+						~ModulePinGuard() noexcept
+						{
+							if (module)
+								::FreeLibrary(module);
+						}
+					} guard{ pinned };
+					const auto shutdownFn = reinterpret_cast<VideoProcessorLibplaceboShutdownFn>(
+						::GetProcAddress(pinned, VP_LIBPLACEBO_SHUTDOWN_EXPORT));
+					if (shutdownFn)
+						shutdownFn();
+				}
 			}
 			catch (...)
 			{
