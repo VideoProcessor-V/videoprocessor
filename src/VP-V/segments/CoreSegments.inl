@@ -431,16 +431,8 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
                 h.shaderSelection.requested, h.appliedTemporalDither);
-        if (const auto* rs = h.ownerRenderer ? VpvHostStore::FindRenderer(h.ownerRenderer) : nullptr)
-        {
-            if (rs->m_rendererConfiguration)
-            {
-                Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(*rs->m_rendererConfiguration, effective);
-                ConfigFile vpvCfg;
-                if (Vpv::SidecarConfig::LoadEffective(*rs->m_rendererConfiguration, vpvCfg))
-                    Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(vpvCfg, effective);
-            }
-        }
+        if (const auto customParams = std::atomic_load(&h.customShaderParams))
+            Vpv::TargetShaderPolicy::ApplyCustomShaderParameters(*customParams, effective);
         if (temporalDitherChanged)
         {
             const char* note =

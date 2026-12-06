@@ -74,6 +74,7 @@
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 
+#include <cctype>
 #include <fstream>
 #include <set>
 
@@ -1371,6 +1372,7 @@ void VpvHostAccess::OnSettingsLoaded(
 		RendererSettingsExtension ext{};
 		ext.pipelineOriginalPathway = true;
 		staging.lastLoaded = ext;
+		staging.customShaderParams.reset();
 		staging.hasLastLoaded = true;
 		return;
 	}
@@ -1429,6 +1431,18 @@ void VpvHostAccess::OnSettingsLoaded(
 			rawFile.open(hostPath);
 		if (rawFile.is_open())
 		{
+			auto stripComment = [](const std::string& value) -> std::string {
+				for (size_t i = 0; i < value.size(); ++i)
+				{
+					const char c = value[i];
+					if ((c == '#' || c == ';') &&
+						(i == 0 || std::isspace(static_cast<unsigned char>(value[i - 1]))))
+					{
+						return value.substr(0, i);
+					}
+				}
+				return value;
+			};
 			std::string line;
 			std::string currentSection;
 			bool firstLine = true;
@@ -1445,8 +1459,8 @@ void VpvHostAccess::OnSettingsLoaded(
 						line.erase(0, 3);
 					}
 				}
-				const std::string trimmed = ConfigFile::Trim(line);
-				if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';')
+				const std::string trimmed = ConfigFile::Trim(stripComment(line));
+				if (trimmed.empty())
 					continue;
 				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2)
 				{
@@ -1458,6 +1472,9 @@ void VpvHostAccess::OnSettingsLoaded(
 				const size_t sep = trimmed.find_first_of(":=");
 				if (sep == std::string::npos)
 					continue;
+				const std::string val = ConfigFile::Trim(trimmed.substr(sep + 1));
+				if (val.empty())
+					continue;
 				const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
 				if (key == "chroma_upscaler")
 					billChromaExplicit = true;
@@ -1465,8 +1482,14 @@ void VpvHostAccess::OnSettingsLoaded(
 					billDitheringExplicit = true;
 			}
 		}
-		else if (hostPath.empty())
+		else
 		{
+			if (!hostPath.empty())
+			{
+				DebugLog::Log(
+					"vpv.cfg: unable to open host config '%s' to check explicit Bill overrides; falling back to in-memory config",
+					hostPath.c_str());
+			}
 			std::string raw;
 			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
 				billChromaExplicit = true;
@@ -1657,6 +1680,12 @@ void VpvHostAccess::OnSettingsLoaded(
 		replaced(billDitheringExplicit, staging.preOverrideDithering, dithering);
 	}
 
+	auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
+	Vpv::TargetShaderPolicy::CollectCustomShaderParameters(config, *customParams);
+	if (sidecarOk && !usedLegacyFallback)
+		Vpv::TargetShaderPolicy::CollectCustomShaderParameters(vpvConfig, *customParams);
+	staging.customShaderParams = std::move(customParams);
+
 	staging.lastLoaded = ext;
 	staging.hasLastLoaded = true;
 }
@@ -1678,6 +1707,7 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 	if (locked)
 	{
 		staging.hasLastLoaded = false;
+		staging.customShaderParams.reset();
 		if (staging.hasPreOverrideBillSettings)
 		{
 			// Mixed-process safety: if the DLL became attached after this unattached renderer
@@ -1689,17 +1719,23 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 			s.hasLockedBillChromaUpscaler = true;
 			s.bill.PublishSettingsState();
 		}
+		std::atomic_store(&s.customShaderParams,
+			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
 	}
 	else if (staging.hasLastLoaded)
 	{
 		s.hasLockedBillChromaUpscaler = false;
+		std::atomic_store(&s.customShaderParams, staging.customShaderParams);
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, staging.lastLoaded);
 		staging.hasLastLoaded = false;
+		staging.customShaderParams.reset();
 	}
 	else
 	{
 		s.hasLockedBillChromaUpscaler = false;
+		std::atomic_store(&s.customShaderParams,
+			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
 	}
 	staging.hasPreOverrideBillSettings = false;
@@ -4341,6 +4377,7 @@ void VpvHostAccess::ClearThreadStagedSettings() noexcept
 {
 	auto& staging = VpvHostStore::ThreadSettings();
 	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
 	staging.matchedRules.clear();
 	staging.unattachedOriginalLock = false;
 	staging.hasPreOverrideBillSettings = false;
@@ -4625,12 +4662,15 @@ bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 	auto& staging = VpvHostStore::ThreadSettings();
 	const bool haveLoaded = staging.hasLastLoaded;
 	const RendererSettingsExtension candidate = staging.lastLoaded;
+	const auto stagedCustomParams = staging.customShaderParams;
 	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
 	if (IsRendererOriginalPathway(r) || !haveLoaded)
 		return true;
 	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
 	if (!s)
 		return true;
+	std::atomic_store(&s->customShaderParams, stagedCustomParams);
 	RendererSettingsExtension published;
 	{
 		std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
@@ -4714,7 +4754,9 @@ void VpvHostAccess::OnApplyApplicationState(
 	auto& staging = VpvHostStore::ThreadSettings();
 	const bool hadStaging = staging.hasLastLoaded;
 	const RendererSettingsExtension stagedSettings = staging.lastLoaded;
+	const auto stagedCustomParams = staging.customShaderParams;
 	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
 	if (!accepted)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
@@ -4779,6 +4821,23 @@ void VpvHostAccess::OnApplyApplicationState(
 						err.empty() ? "failed to load vpv.cfg" : err.c_str());
 				}
 			}
+		}
+	}
+
+	if (s && !unattachedLocked)
+	{
+		if (hadStaging)
+		{
+			std::atomic_store(&s->customShaderParams, stagedCustomParams);
+		}
+		else if (sourceHostConfig)
+		{
+			auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
+			Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*sourceHostConfig, *customParams);
+			if (effectiveSourceConfig && effectiveSourceConfig.get() != sourceHostConfig.get())
+				Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*effectiveSourceConfig, *customParams);
+			std::atomic_store(&s->customShaderParams,
+				std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>(std::move(customParams)));
 		}
 	}
 
@@ -4908,6 +4967,7 @@ void VpvHostAccess::EndTestSettingsLoad(bool previous) noexcept
 	auto& staging = VpvHostStore::ThreadSettings();
 	staging.allowSettingsLoadInTest = previous;
 	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
 	staging.hasPreOverrideBillSettings = false;
 }
 

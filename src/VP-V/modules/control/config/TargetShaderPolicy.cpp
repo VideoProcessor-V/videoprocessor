@@ -230,6 +230,29 @@ namespace Vpv
 					return false;
 				}
 				const std::string trimmed = ConfigFile::Trim(setting.second);
+				if (name == "quality")
+				{
+					const std::string quality = ConfigFile::NormalizeName(trimmed);
+					if (quality == "low") { parsed[name] = "0"; continue; }
+					if (quality == "medium") { parsed[name] = "1"; continue; }
+					if (quality == "high") { parsed[name] = "2"; continue; }
+					if (quality == "very high" || quality == "very_high" || quality == "veryhigh")
+					{
+						parsed[name] = "3";
+						continue;
+					}
+				}
+				else if (name == "geometry")
+				{
+					const std::string geometry = ConfigFile::NormalizeName(trimmed);
+					if (geometry == "classic") { parsed[name] = "0"; continue; }
+					if (geometry == "protected" || geometry == "center protected" ||
+						geometry == "center_protected" || geometry == "centerprotected")
+					{
+						parsed[name] = "1";
+						continue;
+					}
+				}
 				try
 				{
 					size_t consumed = 0;
@@ -253,31 +276,54 @@ namespace Vpv
 			return true;
 		}
 
-		void PopulateCustomShaderParameters(
+		void CollectCustomShaderParameters(
 			const ConfigFile& config,
+			CustomShaderParamTable& table)
+		{
+			for (const std::string& section : config.GetSectionNames())
+			{
+				std::map<std::string, std::string> parsed;
+				bool cinemaOnly = false;
+				std::string error;
+				if (!ParseCustomShaderParameters(config, section, parsed, cinemaOnly, error))
+					continue;
+				if (parsed.empty())
+					continue;
+				const std::string normSection = ConfigFile::NormalizeName(section);
+				std::map<std::string, std::string>& dst = table[normSection];
+				for (const auto& kv : parsed)
+					dst[kv.first] = kv.second;
+			}
+		}
+
+		void ApplyCustomShaderParameters(
+			const CustomShaderParamTable& table,
 			std::vector<ConfiguredShaderRule>& rules)
 		{
+			if (table.empty())
+				return;
 			for (ConfiguredShaderRule& rule : rules)
 			{
 				if (rule.nls || rule.none || rule.name.empty())
 					continue;
-				std::string section;
-				if (config.HasSection(rule.name))
-					section = rule.name;
-				else if (config.HasSection("shader." + rule.name))
-					section = "shader." + rule.name;
-				else
+				const std::string normName = ConfigFile::NormalizeName(rule.name);
+				auto it = table.find(normName);
+				if (it == table.end())
+					it = table.find("shader." + normName);
+				if (it == table.end())
 					continue;
-
-				std::map<std::string, std::string> parsed;
-				bool cinemaOnly = false;
-				std::string error;
-				if (ParseCustomShaderParameters(config, section, parsed, cinemaOnly, error))
-				{
-					for (const auto& kv : parsed)
-						rule.parameters[kv.first] = kv.second;
-				}
+				for (const auto& kv : it->second)
+					rule.parameters[kv.first] = kv.second;
 			}
+		}
+
+		void PopulateCustomShaderParameters(
+			const ConfigFile& config,
+			std::vector<ConfiguredShaderRule>& rules)
+		{
+			CustomShaderParamTable table;
+			CollectCustomShaderParameters(config, table);
+			ApplyCustomShaderParameters(table, rules);
 		}
 
 		void ResetTargetShaderSelections()

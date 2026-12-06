@@ -26,12 +26,22 @@ namespace Vpv
 {
 	namespace TargetShaderPolicy
 	{
+		using CustomShaderParamTable = std::map<std::string, std::map<std::string, std::string>>;
+
 		bool ParseCustomShaderParameters(
 			const ConfigFile& config,
 			const std::string& section,
 			std::map<std::string, std::string>& parameters,
 			bool& cinemaOnly,
 			std::string& error);
+
+		void CollectCustomShaderParameters(
+			const ConfigFile& config,
+			CustomShaderParamTable& table);
+
+		void ApplyCustomShaderParameters(
+			const CustomShaderParamTable& table,
+			std::vector<ConfiguredShaderRule>& rules);
 
 		void PopulateCustomShaderParameters(
 			const ConfigFile& config,

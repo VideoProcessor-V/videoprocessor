@@ -1374,7 +1374,7 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::SetChainEstimatorForTest(std::unique_ptr<SourceIdentity::Chain::ChainEstimator> estimator)
 	{
 		if (!estimator || chainEnabled.load(std::memory_order_acquire)) return;   // never swapped under a running chain
-		chainEst->Stop();
+		if (chainEst) chainEst->Stop();
 		chainEst = std::move(estimator);
 		chainJointLatchOn.store(chainEst ? chainEst->GetJointLatchSettings().enabled : false, std::memory_order_release);
 		chainStepMarkOn.store(chainEst ? chainEst->GetStepMarkSettings().enabled : false, std::memory_order_release);

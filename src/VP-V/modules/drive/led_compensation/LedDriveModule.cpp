@@ -1377,7 +1377,6 @@ namespace LedDrive
 		if (newBrightCut)
 		{
 			lastBrightCutSequence = cutSequence;
-			const double dmd = pairing.Light(DmdClipLocked());
 			const int cutLevel = CutLevelLocked();
 			if (allowed && led.cutCntrDump)
 			{
@@ -1407,11 +1406,6 @@ namespace LedDrive
 			{
 				pendingRecovery = true;
 				pendingRecoverySequence = cutSequence;
-				// The new scene's headroom (the knee's tolerance), shrunk in
-				// proportion when CNTR is above where white clips on the DMD.
-				const double cLight = pairing.Light(pairing.Contrast());
-				pendingRecoveryCeiling = out.cutCeiling *
-					(cLight > 0.0 ? std::min(1.0, dmd / cLight) : 1.0);
 			}
 		}
 		else if (out.darkCut)
@@ -1454,8 +1448,10 @@ namespace LedDrive
 			int limit = out.vpHeadroom < 1e8 ? DmdClipLocked() : -1;
 			if (newBrightCut)
 			{
-				const int cutLevel = CutLevelLocked();
-				limit = limit >= 50 ? std::min(limit, cutLevel) : cutLevel;
+				const int cutLevel = led.cutCntrDump
+					? CutLevelLocked()
+					: (std::max)(CutLevelLocked(), pairing.Contrast());
+				limit = limit >= 50 ? (std::min)(limit, cutLevel) : cutLevel;
 			}
 			// cut_lead: window (review 2026-10-17): while a led cut is pending
 			// CNTR does not rise (the port is kept for the cut); it may still
@@ -1484,7 +1480,7 @@ namespace LedDrive
 			// saw the new scene. And during the fade-up CNTR never rises (7c-2): the ceiling
 			// follows each descent down. Off = vpHeadroom and the dump point only, as before.
 			double headroom = out.vpHeadroom;
-			if (newBrightCut)
+			if (newBrightCut && (led.cntrPairPredict || led.cutCntrDump))
 			{
 				headroom = std::min(headroom, std::max(1.0, out.cutCeiling));
 			}

@@ -57,6 +57,7 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
+#include <VP-V/modules/control/config/TargetShaderPolicy.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -904,6 +905,8 @@ struct VpvHostAccess::ImplState
 	Vpv::RendererHost::ShaderSelectionRecord shaderSelection;
 	uint64_t appliedShaderGeneration = 0;
 	std::string appliedTemporalDither;   // empty until the first frame configures the chain
+	// Immutable custom-shader param_* snapshot pre-extracted on the config-load thread (atomic_load/store).
+	std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable> customShaderParams;
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;
 	uint64_t lastRenderLockedGeneration = 0;
@@ -1442,6 +1445,7 @@ namespace VpvHostStore
 	{
 		std::vector<MatchedRule> matchedRules;
 		RendererSettingsExtension lastLoaded;
+		std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable> customShaderParams;
 		bool hasLastLoaded = false;
 		bool unattachedOriginalLock = false;
 		bool allowSettingsLoadInTest = false;
