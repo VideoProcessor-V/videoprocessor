@@ -42,6 +42,9 @@ namespace VpMotion
 		// of a recovery, not a rate.
 		constexpr ULONGLONG kResyncWindowMs = 1000;
 
+		std::mutex g_sustainRateMutex;
+		int g_unmeasuredSustainEngines = 0;
+
 		// GEM-112 (VE-LIFECYCLE): race-free snapshot of a producer's liveness against HandleEngineFailureLocked (which
 		// mutates `running` and `recovery` under the producer's mutex): reading Running() -> GetHealth() (locks mutex) ->
 		// re-reading Running() guarantees neither running->recovering nor recovering->running tears into (!running && !recovering).
@@ -463,7 +466,7 @@ namespace VpMotion
 		// refs/109 F1: the lead's cap is noted every frame (the log key above leaves the lead out; the status line shows it).
 		// R3: info vs entry (LeadCapState)
 		motionLeadCap.Note(ahead.depth, static_cast<size_t>((std::max)(0, ahead.available)),
-			MotionAhead::LeadCapRunFrames(motionSourcePeriodMs));
+			QuerySustainFrames(MotionAhead::kLeadCapReferenceFrames, motionSourcePeriodMs));
 		if (motionAheadLogged != key && (!levelOnly || now - motionAheadLoggedAt >= std::chrono::seconds(5)))
 		{
 			motionAheadLogged = key;
@@ -654,7 +657,7 @@ namespace VpMotion
 			producerStats = motionProducer->GetStats();
 			if (producerStats.pairs > 0) vectorProducerSkipSustained = false;
 			else if (vectorProducerFirstSubmit != 0 &&
-				last >= vectorProducerFirstSubmit + ProducerSkipRunFrames(motionSourcePeriodMs))
+				last >= vectorProducerFirstSubmit + QuerySustainFrames(MotionAhead::kProducerSkipReferenceFrames, motionSourcePeriodMs))
 				vectorProducerSkipSustained = true;
 		}
 		else
@@ -745,7 +748,7 @@ namespace VpMotion
 			vectorGlobalMissSustained = false;
 			return;
 		}
-		const unsigned kRun = GlobalPairRunFrames(motionSourcePeriodMs);   // MOA-8: consecutive pairs (0.4 s), either way, before the entry changes
+		const unsigned kRun = QuerySustainFrames(MotionAhead::kGlobalPairRunReferenceFrames, motionSourcePeriodMs);   // MOA-8: consecutive pairs (0.4 s), either way, before the entry changes
 		if (hit) { ++vectorGlobalHits; vectorGlobalMisses = 0; if (vectorGlobalHits >= kRun) vectorGlobalMissSustained = false; }
 		else { ++vectorGlobalMisses; vectorGlobalHits = 0; if (vectorGlobalMisses >= kRun) vectorGlobalMissSustained = true; }
 	}
@@ -1048,6 +1051,41 @@ namespace VpMotion
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");
 		if (host_)
 			Engines().Remove(host_, this);
+		ReleaseSustainRateFallback();
+	}
+
+	unsigned VectorEngine::QuerySustainFrames(unsigned referenceFrames, double periodMs)
+	{
+		std::lock_guard<std::mutex> lock(g_sustainRateMutex);
+		const bool measured = periodMs > 0.0 && std::isfinite(periodMs);
+		if (!measured)
+		{
+			if (!sustainRateAssumed_)
+			{
+				sustainRateAssumed_ = true;
+				++g_unmeasuredSustainEngines;
+			}
+			return MotionAhead::SustainFramesFor(referenceFrames, periodMs);
+		}
+		if (sustainRateAssumed_)
+		{
+			sustainRateAssumed_ = false;
+			if (g_unmeasuredSustainEngines > 0)
+				--g_unmeasuredSustainEngines;
+		}
+		if (g_unmeasuredSustainEngines == 0)
+			return MotionAhead::SustainFramesFor(referenceFrames, periodMs);
+		return MotionAhead::SustainFramesUnreported(referenceFrames, periodMs);
+	}
+
+	void VectorEngine::ReleaseSustainRateFallback()
+	{
+		std::lock_guard<std::mutex> lock(g_sustainRateMutex);
+		if (!sustainRateAssumed_)
+			return;
+		sustainRateAssumed_ = false;
+		if (g_unmeasuredSustainEngines > 0 && --g_unmeasuredSustainEngines == 0)
+			MotionAhead::ClearSustainRateFallback();
 	}
 
 	LongPairResult VectorEngine::SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h,
@@ -1287,6 +1325,7 @@ namespace VpMotion
 			fields_[i] = FieldRecord();
 		snapshotOfFrom_ = 0;
 		eraFirstFrom_ = 0;
+		ReleaseSustainRateFallback();
 	}
 
 	void VectorEngine::DeclareAheadRingVram(uint32_t width, uint32_t height, int depth)

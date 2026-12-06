@@ -237,7 +237,7 @@ namespace EntranceSegment
 	constexpr const char* kS1FallbackId = "entrance segment S1";
 
 	// The stage a slot runs inside S1 (None: a slot outside S1).
-	enum class Stage : uint8_t { None, Rebase, RepairA, Deband, Detail, Route4k, Refine, Chroma };
+	enum class Stage : uint8_t { None, Rebase, RepairA, Deband, Detail, TemporalDetail, Route4k, Refine, Chroma };
 	Stage StageFor(PipelineSlots::Id id);
 	// Whether the stage has a component wired in commit 1 (repair A, 4K route, refine, chroma: not yet).
 	bool Wired(Stage stage);

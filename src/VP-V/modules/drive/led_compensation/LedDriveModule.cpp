@@ -1398,17 +1398,20 @@ namespace LedDrive
 					pairing.Reset(dump);
 					driver->SetContrastAsync(dump);
 					contrastCommand = dump;
+					pairing.SetCeiling(pairing.Contrast());
 				}
 			}
-			pairing.SetCeiling(pairing.Contrast());
+			if (contrastCommand < 0)
+				pairing.SetCeiling(-1);
 			if (led.shapedRecovery)
 			{
 				pendingRecovery = true;
 				pendingRecoverySequence = cutSequence;
 				// The new scene's headroom (the knee's tolerance), shrunk in
 				// proportion when CNTR is above where white clips on the DMD.
+				const double cLight = pairing.Light(pairing.Contrast());
 				pendingRecoveryCeiling = out.cutCeiling *
-					std::min(1.0, dmd / pairing.Light(pairing.Contrast()));
+					(cLight > 0.0 ? std::min(1.0, dmd / cLight) : 1.0);
 			}
 		}
 		else if (out.darkCut)
@@ -1449,10 +1452,16 @@ namespace LedDrive
 			// suffices). Feeding the clip into the headroom instead would make
 			// each CNTR step ask for the next.
 			int limit = out.vpHeadroom < 1e8 ? DmdClipLocked() : -1;
+			if (newBrightCut)
+			{
+				const int cutLevel = CutLevelLocked();
+				limit = limit >= 50 ? std::min(limit, cutLevel) : cutLevel;
+			}
 			// cut_lead: window (review 2026-10-17): while a led cut is pending
 			// CNTR does not rise (the port is kept for the cut); it may still
 			// descend, never staying above the need.
-			if (out.cutLeadHold) limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
+			if (!newBrightCut && out.cutLeadHold)
+				limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
 			// cntr_pair_predict (post-merge audit 2026-10-17, owner rule): paired against
 			// the LED where it will be when this CNTR lands (cntr_latency_ms ahead), so
 			// CNTR is never above the need at landing. Off: the LED now, as before.
@@ -1475,7 +1484,11 @@ namespace LedDrive
 			// saw the new scene. And during the fade-up CNTR never rises (7c-2): the ceiling
 			// follows each descent down. Off = vpHeadroom and the dump point only, as before.
 			double headroom = out.vpHeadroom;
-			if (led.cntrPairPredict && pairing.Ceiling() >= 0 && (recovery.Active() || pendingRecovery))
+			if (newBrightCut)
+			{
+				headroom = std::min(headroom, std::max(1.0, out.cutCeiling));
+			}
+			else if (led.cntrPairPredict && pairing.Ceiling() >= 0 && (recovery.Active() || pendingRecovery))
 			{
 				headroom = std::min(headroom, recovery.Active() ? recovery.GainCeiling() :
 					std::max(1.0, pendingRecoveryCeiling));
@@ -1483,6 +1496,17 @@ namespace LedDrive
 			}
 			contrastCommand = pairing.Update(1.0 / std::max(1e-6, pairedLed), headroom, limit);
 			if (contrastCommand >= 0) driver->SetContrastAsync(contrastCommand);
+		}
+		if (newBrightCut)
+		{
+			pairing.SetCeiling(pairing.Contrast());
+			if (led.shapedRecovery)
+			{
+				const double dmd = pairing.Light(DmdClipLocked());
+				const double cLight = pairing.Light(pairing.Contrast());
+				pendingRecoveryCeiling = out.cutCeiling *
+					(cLight > 0.0 ? std::min(1.0, dmd / cLight) : 1.0);
+			}
 		}
 		if (newBrightCut && contrastCommand >= 0 && CommandLeadMs(projector.cntrLatencyMs, frameAheadMs) > 0.0)
 			cntrPrepositionLate.fetch_add(1, std::memory_order_relaxed);

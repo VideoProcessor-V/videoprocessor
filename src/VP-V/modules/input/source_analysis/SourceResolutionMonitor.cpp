@@ -935,6 +935,7 @@ if (tile < int(tiles) && g.y < ts) {
 			plain.waitMissLatePoll = waitMissLatePollCount.load(std::memory_order_relaxed);
 			plain.waitMissDropOrBacklog = waitMissDropOrBacklogCount.load(std::memory_order_relaxed);
 			plain.waitMissTimeout = waitMissTimeoutCount.load(std::memory_order_relaxed);
+			plain.aheadMissed = aheadMissedCount.load(std::memory_order_relaxed);
 			plain.aheadReWalkFrames = aheadReWalkFrames.load(std::memory_order_relaxed);
 			plain.postedDropped = postedDropped.load(std::memory_order_relaxed);
 			plain.aheadReWalkCause = ReWalkCauseText();
@@ -1375,6 +1376,8 @@ if (tile < int(tiles) && g.y < ts) {
 		if (!estimator || chainEnabled.load(std::memory_order_acquire)) return;   // never swapped under a running chain
 		chainEst->Stop();
 		chainEst = std::move(estimator);
+		chainJointLatchOn.store(chainEst ? chainEst->GetJointLatchSettings().enabled : false, std::memory_order_release);
+		chainStepMarkOn.store(chainEst ? chainEst->GetStepMarkSettings().enabled : false, std::memory_order_release);
 	}
 #endif
 
@@ -3822,10 +3825,6 @@ if (tile < int(tiles) && g.y < ts) {
 		if (s.codingWithoutMemo || s.codingWithoutMemoFrames > 0)   // P16's no-store fallback: shown, never silent
 			text += "; coding evidence measured by its owner without a memo (no renderer store; " + std::to_string(s.codingWithoutMemoFrames) + " frame(s))";
 		if (s.aheadCodingNeutral) text += "; look-ahead reads the ratio only (coding evidence not measured there)";
-		if (s.postedDropped > 0)   // capture-thread discontinuities lost to the queue bound: shown, never silent
-			text += "; posted discontinuities dropped: " + std::to_string(s.postedDropped);
-		if (s.aheadReWalkFrames > 0)   // the queued frames walked again after a reset: shown, never log-only
-			text += "; look-ahead re-walk after reset: " + std::to_string(s.aheadReWalkFrames) + " frames, last cause " + s.aheadReWalkCause;
 		return text;
 	}
 
@@ -3845,6 +3844,10 @@ if (tile < int(tiles) && g.y < ts) {
 		if (autoSelected && !s.conventionNote.empty()) text += "; " + s.conventionNote;   // AutoFactors refreshes it only under auto
 		if (s.aheadMissed != 0)
 			text += "; look-ahead verdict missed " + std::to_string(s.aheadMissed) + "x (not ready at its cut: no engage on it)";
+		if (s.postedDropped > 0)   // capture-thread discontinuities lost to the queue bound: shown, never silent
+			text += "; posted discontinuities dropped: " + std::to_string(s.postedDropped);
+		if (s.aheadReWalkFrames > 0)   // the queued frames walked again after a reset: shown, never log-only
+			text += "; look-ahead re-walk after reset: " + std::to_string(s.aheadReWalkFrames) + " frames, last cause " + s.aheadReWalkCause;
 		if (!s.frameBound) return text;
 		char bound[200];
 		snprintf(bound, sizeof(bound), "; frame-bound D=%u: held %u, dropped %llu, stale %llu, jobs dropped %llu, copies skipped %llu, waits missed %llu, clock steps back %llu",

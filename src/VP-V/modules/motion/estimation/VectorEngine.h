@@ -784,5 +784,8 @@ namespace VpMotion
 		unsigned long long onDemandCycles_ = 0, onDemandConsumerCycle_ = 0;
 		struct { uint64_t from = 0, to = 0; bool served = false; FallbackCatalog::NoPairCause cause = FallbackCatalog::NoPairCause::None; } onDemandLast_;
 		struct { uint64_t from = 0, to = 0; bool active = false; } onDemandUncachedPair_;   // the last pair not asked for: uncached (onDemandMutex_)
+		unsigned QuerySustainFrames(unsigned referenceFrames, double periodMs);
+		void ReleaseSustainRateFallback();
+		bool sustainRateAssumed_ = false;
 	};
 }

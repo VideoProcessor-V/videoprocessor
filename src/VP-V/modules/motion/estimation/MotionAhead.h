@@ -183,16 +183,31 @@ namespace MotionAhead
 	constexpr unsigned kProducerSkipReferenceFrames = 48;   // 0.8 s at 60 Hz: submitted with no pair made
 	constexpr unsigned kGlobalPairRunReferenceFrames = 24;  // 0.4 s at 60 Hz: global-pair hits / misses in a row
 	constexpr unsigned kLeadCapReferenceFrames = 24;        // 0.4 s at 60 Hz: the lead cap binds / frees in a row
-	inline unsigned SustainFramesFor(unsigned referenceFrames, double periodMs)
+	constexpr const char* kSustainFallbackSite = "motion sustain thresholds";
+	inline GeneralRate::FallbackNotice& SustainFallbackNotice()
 	{
 		static GeneralRate::FallbackNotice notice;
+		return notice;
+	}
+	inline void ClearSustainRateFallback()
+	{
+		SustainFallbackNotice().Use(true);
+		GeneralRate::MarkMeasured(kSustainFallbackSite);
+	}
+	inline unsigned SustainFramesUnreported(unsigned referenceFrames, double periodMs)
+	{
 		const bool measured = periodMs > 0.0 && std::isfinite(periodMs);
-		// GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback (the 60 Hz reference)
-		GeneralRate::NoteFallback(notice, measured, "motion sustain thresholds", 1000.0 / kSustainReferencePeriodMs);
 		if (!measured)
 			return referenceFrames;
 		const double frames = std::floor(static_cast<double>(referenceFrames) * kSustainReferencePeriodMs / periodMs + 0.5);
 		return frames < 1.0 ? 1u : static_cast<unsigned>(frames);
+	}
+	inline unsigned SustainFramesFor(unsigned referenceFrames, double periodMs)
+	{
+		const bool measured = periodMs > 0.0 && std::isfinite(periodMs);
+		// GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback (the 60 Hz reference)
+		GeneralRate::NoteFallback(SustainFallbackNotice(), measured, kSustainFallbackSite, 1000.0 / kSustainReferencePeriodMs);
+		return SustainFramesUnreported(referenceFrames, periodMs);
 	}
 	inline unsigned ProducerSkipSustainFrames(double periodMs) { return SustainFramesFor(kProducerSkipReferenceFrames, periodMs); }
 	inline unsigned GlobalPairRunFrames(double periodMs) { return SustainFramesFor(kGlobalPairRunReferenceFrames, periodMs); }

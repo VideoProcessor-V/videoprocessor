@@ -84,7 +84,7 @@ inline SceneDetectorResult BillSceneFromU7(
 		r.sampleCount = pixelCount;
 		r.averageLuma = static_cast<uint16_t>(mean12 / Vpv::SceneDetector12::kScale10To12);   // Bill's 10-bit domain
 	}
-	r.nearBlackEntry = entry;
+	r.nearBlackEntry = entry && st.cooldownFrames == 0;
 	r.hardCutCandidate = a.cutPossible || a.cut;
 	bool event = false;
 	if (a.cut)

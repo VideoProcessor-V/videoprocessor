@@ -4,6 +4,7 @@
 
 #include "VpvRenderer.h"
 
+#include <AnalysisLumaSource.h>
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <VideoProcessor-VPRenderer/version.h>
@@ -540,10 +541,20 @@ namespace
 		} sceneDetector;
 	};
 
-	struct ValidAnalysisSourceStub
+	AnalysisLumaSource MakeValidTestAnalysisSource()
 	{
-		bool IsValid() const { return true; }
-	};
+		// PRECISION-OK 119#1: 2x2 P010 test frame (8 bytes luma + 4 bytes interleaved UV = 12 bytes)
+		static const uint8_t kBuf[12] = {};
+		AnalysisLumaSource src;
+		src.data = kBuf;
+		src.dataBytes = sizeof(kBuf);
+		src.width = 2;
+		src.height = 2;
+		src.rowBytes = 4;
+		src.chromaRowBytes = 4;
+		src.format = AnalysisLumaFormat::P010;
+		return src;
+	}
 }
 
 extern "C" __declspec(dllexport) int __cdecl
@@ -554,12 +565,16 @@ VideoProcessorLibplaceboAnalyzeSceneUnregisteredHostForTest(
 	{
 		if (!out || outSize != sizeof(SceneDetectorResult))
 			return -1;
+		if (analyzeCalls)
+			*analyzeCalls = 0;
+		if (resetCalls)
+			*resetCalls = 0;
 		UnregisteredSceneHost host;
 		host.sceneDetector.analyzeCalls = analyzeCalls;
 		host.sceneDetector.resetCalls = resetCalls;
 		SceneDetectorResult result;
 		std::memcpy(&result, out, sizeof(result));
-		const ValidAnalysisSourceStub source;
+		const AnalysisLumaSource source = MakeValidTestAnalysisSource();
 		const VideoState state;
 		const bool vpvHandled = VpvHostAccess::AnalyzeScene(
 			host, result, false, source, nullptr, 0, 0, size_t{ 0 }, uint64_t{ 0 }, int64_t{ 0 }, uint64_t{ 0 }, state, true);
@@ -667,7 +682,7 @@ VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest(
 		scope.previousQuery = Vpv::Hub::QuerySlot().exchange(&FixedDemandQuery, std::memory_order_acq_rel);
 		scope.queryInstalled = true;
 		SceneDetectorResult* out = static_cast<SceneDetectorResult*>(results);
-		const ValidAnalysisSourceStub source;
+		const AnalysisLumaSource source = MakeValidTestAnalysisSource();
 		const VideoState state;
 		bool allTrue = true;
 		for (size_t i = 0; i < frames; ++i)
@@ -891,7 +906,7 @@ VideoProcessorLibplaceboAnalyzeSceneLiveHostForTest(
 		};
 		SceneDetectorResult* out = static_cast<SceneDetectorResult*>(results);
 		Vpv::Skeleton::SceneAnswer* answerOut = static_cast<Vpv::Skeleton::SceneAnswer*>(answers);
-		const ValidAnalysisSourceStub source;
+		const AnalysisLumaSource source = MakeValidTestAnalysisSource();
 		const VideoState state;
 		bool allTrue = true;
 		deliver(0);

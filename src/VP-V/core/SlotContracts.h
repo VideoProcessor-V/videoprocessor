@@ -159,6 +159,10 @@ namespace PipelineSlots
 		c.giveLight = Light::Codes;
 		c.modifies = true;
 		break;
+		case Id::RepairTemporalDetail:
+		c.needRes = inputRes;
+		c.modifies = false;
+		break;
 		default:
 			// Host, libplacebo-internal, quantiser and presentation slots stay where they are.
 			c.movable = false;
@@ -177,7 +181,6 @@ namespace PipelineSlots
 			{
 			case Id::InputCapture: case Id::InputSignal: case Id::InputQueueTiming: case Id::InputSourceAnalysis:
 			case Id::ScalingShared:   // function-only scaler unit, no caller yet: changes no picture
-			case Id::RepairTemporalDetail:   // FP4: the read path only (shadow); the picture pass is not connected, so it changes no picture
 			case Id::MotionVectorDelivery: case Id::OutputPresentation: case Id::DriveProjectorControl:
 			case Id::ControlNetRuntime: case Id::ControlDiagnostics: case Id::ControlConfig:
 				break;

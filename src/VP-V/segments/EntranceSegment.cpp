@@ -108,6 +108,7 @@ namespace EntranceSegment
 		case Id::RepairEncoding: return Stage::RepairA;
 		case Id::RepairDeband: return Stage::Deband;
 		case Id::RepairTextureRestore: return Stage::Detail;
+		case Id::RepairTemporalDetail: return Stage::TemporalDetail;
 		case Id::ScalingRoute4k: return Stage::Route4k;
 		case Id::ScalingRefine: return Stage::Refine;
 		case Id::ScalingChromaUpscale: return Stage::Chroma;
@@ -547,6 +548,7 @@ namespace EntranceSegment
 			case Stage::Detail: Detail(run, frame); break;
 			case Stage::Route4k: Route4k(run, frame); break;
 			case Stage::RepairA:   // the held repair (A) slot: a placeholder until the net runner is wired
+			case Stage::TemporalDetail:
 			case Stage::Refine:
 			case Stage::Chroma:
 			{

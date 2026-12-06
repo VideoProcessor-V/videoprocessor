@@ -6,9 +6,11 @@
 // renderer TU) and the test-only export in VpvRenderer.cpp instantiate the SAME template body.
 
 #include <VP-V/host/VpvLvrSeam.h>
+#include <AnalysisLumaSource.h>
 #include <SceneDetector.h>
 
 #include <cstdint>
+#include <type_traits>
 
 template<class HostImpl>
 inline bool OriginalPathwayOf(const HostImpl& h) noexcept
@@ -44,6 +46,8 @@ bool VpvHostAccess::AnalyzeScene(
 	const VideoState& state,
 	bool enabled)
 {
+	static_assert(std::is_same<AnalysisSourceT, AnalysisLumaSource>::value,
+		"VpvHostAccess::AnalyzeScene requires an AnalysisLumaSource");
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return SceneSentinelResetThenBill(h, sceneDetectorGeneration);

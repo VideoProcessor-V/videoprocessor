@@ -54,7 +54,8 @@ namespace OutputSegments
 			std::vector<const pl_hook*> prevTone;
 			toneShape.Collect(false, prevTone);
 			for (const pl_hook* h : prevTone)
-				pl_mpv_user_shader_set_texture(h, "P10G_TEX", nullptr);
+				if (h != nullptr && h->priv != nullptr)
+					pl_mpv_user_shader_set_texture(h, "P10G_TEX", nullptr);
 		}
 #endif
 		toneP10gBound = false;
@@ -139,7 +140,8 @@ namespace OutputSegments
 			std::vector<const pl_hook*> prevTone;
 			toneShape.Collect(false, prevTone);
 			for (const pl_hook* h : prevTone)
-				pl_mpv_user_shader_set_texture(h, "P10G_TEX", nullptr);
+				if (h != nullptr && h->priv != nullptr)
+					pl_mpv_user_shader_set_texture(h, "P10G_TEX", nullptr);
 		}
 #endif
 		toneP10gBound = false;
@@ -173,7 +175,7 @@ namespace OutputSegments
 					SetHookParameter(hooks[i], "grain_gate", f.tone.grainGate);
 					bool bound = false;
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
-					if (f.tone.p10gTex != nullptr)
+					if (f.tone.p10gTex != nullptr && hooks[i] != nullptr && hooks[i]->priv != nullptr)
 					{
 						bound = pl_mpv_user_shader_set_texture(hooks[i], "P10G_TEX", f.tone.p10gTex);
 						if (!bound)
@@ -183,9 +185,9 @@ namespace OutputSegments
 								effectiveFallback = "P10g GPU bind refused (grain_gate = 1.0)";
 						}
 					}
-					else
+					else if (f.tone.p10gTex != nullptr && effectiveFallback.empty())
 					{
-						pl_mpv_user_shader_set_texture(hooks[i], "P10G_TEX", nullptr);
+						effectiveFallback = "P10g GPU bind refused (grain_gate = 1.0)";
 					}
 #else
 					if (f.tone.p10gTex != nullptr && effectiveFallback.empty())
