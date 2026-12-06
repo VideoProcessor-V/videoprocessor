@@ -36,6 +36,7 @@
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #include <VP-V/modules/output/calibration_lut/pattern_lib/CalibrationPattern.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/VpvTestText.h>
 
 #include <libplacebo/d3d11.h>
 #include <libplacebo/swapchain.h>
@@ -279,7 +280,7 @@ namespace CalibrationLutPatchOwnerTest
 			return std::string();
 		}
 
-		std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+		using VpvTestSupport::Wide;
 
 		void RequireDevice(Device& device, int w, int h)
 		{

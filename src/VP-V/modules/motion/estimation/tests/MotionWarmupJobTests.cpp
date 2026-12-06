@@ -654,7 +654,7 @@ namespace VideoProcessorTest
 			std::atomic<bool> firstFinished{ false };
 			std::atomic<int> secondRuns{ 0 };
 
-			void Release()
+			void Unblock()
 			{
 				{
 					std::lock_guard<std::mutex> guard(lock);
@@ -668,7 +668,7 @@ namespace VideoProcessorTest
 		struct ReleaseOnExit
 		{
 			Jobs& jobs;
-			~ReleaseOnExit() { jobs.Release(); }
+			~ReleaseOnExit() { jobs.Unblock(); }
 		};
 
 		template <class Predicate>
@@ -733,7 +733,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Missing,
 				L"EnterOriginalPathway cancels the queued warm-up key (still Pending = left to start on the Original pathway)");
 
-			jobs->Release();
+			jobs->Unblock();
 			Assert::IsTrue(WaitFor([&] { return jobs->firstFinished.load(); }, kBound), L"the running job finishes once released");
 			std::this_thread::sleep_for(kPickUpWindow);
 			Assert::AreEqual(0, jobs->secondRuns.load(), L"the queued warm-up job never runs after EnterOriginalPathway");
@@ -754,7 +754,7 @@ namespace VideoProcessorTest
 			const std::shared_ptr<Jobs> jobs = QueueBlockedAndPending(worker);
 			ReleaseOnExit release{ *jobs };
 
-			jobs->Release();
+			jobs->Unblock();
 			Assert::IsTrue(WaitFor([&] { return jobs->firstFinished.load(); }, kBound), L"the running job finishes once released");
 			Assert::IsTrue(WaitFor([&] { return worker.Get(kSecondKey) == NlsPipelinePreparation::Status::Ready; }, kBound),
 				L"control: the queued job runs and its key becomes Ready");

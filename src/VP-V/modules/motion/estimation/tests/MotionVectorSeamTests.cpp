@@ -108,7 +108,7 @@ namespace VideoProcessorTest
 				std::unique_lock<std::mutex> lock(m);
 				return cv.wait_for(lock, std::chrono::seconds(5), [this] { return blocking; });
 			}
-			void Release()
+			void Unblock()
 			{
 				{
 					std::lock_guard<std::mutex> lock(m);
@@ -130,7 +130,7 @@ namespace VideoProcessorTest
 			}
 			~BlockingProducerRig()
 			{
-				Release();   // never leave the worker parked on the gate (the producer joins it)
+				Unblock();   // never leave the worker parked on the gate (the producer joins it)
 				producer.Stop();
 			}
 		};
@@ -338,7 +338,7 @@ namespace VideoProcessorTest
 				rig.producer.Submit(static_cast<uint64_t>(k + 1), 1, empty, false, k);   // the engage pass: frame on screen + six ahead
 			Assert::IsTrue(rig.WaitBlocking(), L"the first job runs");
 			std::this_thread::sleep_for(std::chrono::milliseconds(200));
-			rig.Release();
+			rig.Unblock();
 			Assert::IsTrue(rig.WaitFrames(static_cast<unsigned long long>(lead + 1)), L"every handed-over frame is processed");
 			const MotionAhead::Producer::Stats st = rig.producer.GetStats();
 			Assert::IsTrue(st.late >= 2ull, (L"MOA-6: the front frames past their display are skipped as late (late = " +
@@ -370,7 +370,7 @@ namespace VideoProcessorTest
 				}
 				Assert::IsTrue(rig.WaitBlocking());
 				std::this_thread::sleep_for(std::chrono::milliseconds(200));
-				rig.Release();
+				rig.Unblock();
 				Assert::IsTrue(rig.WaitFrames(3ull));
 				const MotionAhead::Producer::Stats st = rig.producer.GetStats();
 				Assert::AreEqual(0ull, st.late, withIndex ? L"steady state (framesAhead = lead): nothing late, as today" :

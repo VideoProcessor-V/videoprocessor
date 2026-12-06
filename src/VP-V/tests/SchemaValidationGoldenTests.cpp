@@ -22,6 +22,7 @@
 #include <RendererProfileConfig.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
+#include <VP-V/tests/support/VpvTestText.h>
 
 #include <algorithm>
 #include <cctype>
@@ -478,7 +479,7 @@ namespace SchemaValidationGoldenTest
 			return problems.str();
 		}
 
-		std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+		using VpvTestSupport::Wide;
 
 		// Extra Bill v2.0.11-beta profile-key probes (beyond the frozen pre-v2.0.11 corpus),
 		// covering the 4 new profile keys and negative screen_edge_padding bounds.

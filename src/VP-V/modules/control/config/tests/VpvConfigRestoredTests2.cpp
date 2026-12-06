@@ -386,7 +386,7 @@ namespace
 			QCoreApplication::processEvents();
 			require(selectSection(requireControl<QListWidget>(dlg, QStringLiteral("config.queue.profiles")), QStringLiteral("queue.game")),
 				"Game missing from the queue card");
-			selectData(requireControl<QComboBox>(dlg, QStringLiteral("config.queue.low_latency_path")), QStringLiteral("on"));
+			selectComboData(requireControl<QComboBox>(dlg, QStringLiteral("config.queue.low_latency_path")), QStringLiteral("on"));
 			saveVpv(dlg);
 		}
 		const QByteArray game = sectionBlock(readText(vpv), "[queue.Game]");
@@ -649,7 +649,7 @@ namespace
 		require(!requireControl<QSpinBox>(dlg, QStringLiteral("config.led_drive.default.led_floor"))->isVisibleTo(&dlg) &&
 			!requireControl<QComboBox>(dlg, QStringLiteral("config.led_drive.default.highlight_tolerance_stops"))->isVisibleTo(&dlg),
 			"Compensate's settings show with no command source");
-		selectData(mode, QStringLiteral("internal_script"));
+		selectComboData(mode, QStringLiteral("internal_script"));
 		if (auto* driveTabs = dlg.findChild<QTabWidget*>(Vpv::ObjectName(QStringLiteral("drivepage.pages"))))
 			driveTabs->setCurrentIndex(1);
 		require(requireControl<QComboBox>(dlg, QStringLiteral("config.led_drive.default.script_pacing"))->isVisibleTo(&dlg) &&
@@ -680,7 +680,7 @@ namespace
 		auto* smoothing = requireControl<QCheckBox>(dlg, QStringLiteral("config.led_drive.default.adaptive_gamma"));
 		require(!smoothing->isChecked() && smoothing->isEnabled(), "Adaptive gamma does not show off for an older log_only file");
 		smoothing->setChecked(true);
-		selectData(mode, QStringLiteral("compensate"));
+		selectComboData(mode, QStringLiteral("compensate"));
 		auto* lookahead = requireControl<QCheckBox>(dlg, QStringLiteral("config.led_drive.default.lookahead"));
 		require(lookahead->isVisibleTo(&dlg) && lookahead->isEnabled() && lookahead->isChecked(), "Look-ahead is not offered (on) for Compensate");
 		lookahead->setChecked(false);
@@ -689,14 +689,14 @@ namespace
 		smoothing->setChecked(false);
 		require(!shadowLift->isEnabled(), "The shadow lift is not greyed with adaptive gamma off");
 		smoothing->setChecked(true);
-		selectData(boost, QStringLiteral("2.4"));
+		selectComboData(boost, QStringLiteral("2.4"));
 		port->setText(QStringLiteral("COM3"));
 		readBack->setChecked(true);
 		auto* experiment = requireControl<QCheckBox>(dlg, QStringLiteral("config.led_drive.default.ftb_experimental"));
 		auto* method = requireControl<QComboBox>(dlg, QStringLiteral("config.led_drive.default.ftb_custom_dim"));
 		require(!experiment->isChecked() && !method->isEnabled(), "The experimental fade-to-black options are not greyed out while it is off");
 		experiment->setChecked(true);
-		selectData(method, QStringLiteral("turns"));
+		selectComboData(method, QStringLiteral("turns"));
 		QCoreApplication::processEvents();
 		saveVpv(dlg);
 		const QByteArray saved = readText(vpv);
@@ -824,7 +824,7 @@ namespace
 			auto* source = requireControl<QComboBox>(dlg, QStringLiteral("config.led_drive.default.command_source"));
 			auto* protocol = requireControl<QComboBox>(dlg, QStringLiteral("config.projector.default.protocol"));
 			require(protocol->currentData().toString() == QStringLiteral("none"), "A new file's protocol does not show no projector");
-			selectData(source, QStringLiteral("internal_script"));
+			selectComboData(source, QStringLiteral("internal_script"));
 			require(protocol->currentData().toString() == QStringLiteral("barco_ascii"), "Picking VP's copy of the script did not switch to Barco");
 			require(requireControl<QComboBox>(dlg, QStringLiteral("config.led_drive.default.script_pacing"))->currentData().toString() ==
 				QStringLiteral("script"), "Script pacing does not show the script's rhythm as the default");
@@ -832,7 +832,7 @@ namespace
 			requireControl<QSpinBox>(dlg, QStringLiteral("config.led_drive.default.script_echo_ms"))->setValue(40);
 			requireControl<QCheckBox>(dlg, QStringLiteral("config.led_drive.default.script_lookahead"))->setChecked(false);
 			requireControl<QCheckBox>(dlg, QStringLiteral("config.led_drive.default.adaptive_gamma"))->setChecked(true);
-			selectData(source, QStringLiteral("compensate"));
+			selectComboData(source, QStringLiteral("compensate"));
 			requireControl<QCheckBox>(dlg, QStringLiteral("config.led_drive.default.lookahead"))->setChecked(false);
 			requireControl<QToolButton>(dlg, QStringLiteral("config.projector.default.advanced_toggle"))->setChecked(true);
 			const std::pair<const char*, double> numbers[] = { { "baud", 38400 }, { "light_min", 60 }, { "light_max", 250 },
@@ -841,7 +841,7 @@ namespace
 			for (const auto& entry : numbers)
 				requireControl<QDoubleSpinBox>(dlg, QStringLiteral("config.projector.default.") + QString::fromLatin1(entry.first))->setValue(entry.second);
 			requireControl<QCheckBox>(dlg, QStringLiteral("config.projector.default.echo"))->setChecked(false);
-			selectData(requireControl<QComboBox>(dlg, QStringLiteral("config.projector.default.terminator")), QStringLiteral("literal_cr"));
+			selectComboData(requireControl<QComboBox>(dlg, QStringLiteral("config.projector.default.terminator")), QStringLiteral("literal_cr"));
 			requireControl<QLineEdit>(dlg, QStringLiteral("config.projector.default.flux_table"))->setText(QStringLiteral("60:0.21,255:1"));
 			requireControl<QSpinBox>(dlg, QStringLiteral("config.projector.default.led_latency_ms"))->setValue(1200);
 			saveVpv(dlg);
@@ -892,7 +892,7 @@ namespace
 			auto* control = requireControl<QComboBox>(dlg, QStringLiteral("config.decklink.ycbcr_12bit_capture"));
 			require(control->currentData().toString() == QStringLiteral("v210"),
 				("unset is not shown as the default v210: " + S(control->currentData().toString())).c_str());
-			selectData(control, QStringLiteral("rgb12"));
+			selectComboData(control, QStringLiteral("rgb12"));
 			require(vpvApply(dlg)->isEnabled(), "the edit did not enable Apply");
 			saveVpv(dlg);
 		}
@@ -969,7 +969,7 @@ namespace
 				{
 					auto* combo = qobject_cast<QComboBox*>(w);
 					require(combo && combo->currentData().toString().isEmpty(), (std::string(edit.key) + " does not show Not set").c_str());
-					selectData(combo, QString::fromLatin1(edit.value));
+					selectComboData(combo, QString::fromLatin1(edit.value));
 				}
 				else
 				{
@@ -1149,12 +1149,12 @@ namespace
 		auto offset = [&dlg]() { return requireControl<QSpinBox>(dlg, QStringLiteral("config.general.file_av_offset_ms")); };
 		offset()->setValue(3);
 		writeBytes(vpv, external);
-		answerMessageBox(QMessageBox::Cancel);
+		dismissNextMessageBox(QMessageBox::Cancel);
 		vpvApply(dlg)->click();
 		QCoreApplication::processEvents();
 		require(readBytes(vpv) == external, "Cancel overwrote the changed vpv.cfg");
 		require(vpvApply(dlg)->isEnabled() && offset()->value() == 3, "Cancel lost the edit");
-		answerMessageBox(QMessageBox::Save);
+		dismissNextMessageBox(QMessageBox::Save);
 		vpvApply(dlg)->click();
 		QCoreApplication::processEvents();
 		require(readText(vpv).contains("file_av_offset_ms: 3"), "Overwrite did not save the edit");
@@ -1164,7 +1164,7 @@ namespace
 		require(filesMatching(dir, QStringLiteral("*.before-config-migration.*.bak")).isEmpty(), "A plain overwrite made a migration backup");
 		writeBytes(vpv, external);
 		offset()->setValue(2);
-		answerMessageBox(QMessageBox::Reset);
+		dismissNextMessageBox(QMessageBox::Reset);
 		vpvApply(dlg)->click();
 		QCoreApplication::processEvents();
 		require(readBytes(vpv) == external, "Reload wrote vpv.cfg");
@@ -1187,22 +1187,22 @@ namespace
 		QCoreApplication::processEvents();
 		auto offset = [&dlg]() { return requireControl<QSpinBox>(dlg, QStringLiteral("config.general.file_av_offset_ms")); };
 		offset()->setValue(8);
-		answerMessageBox(QMessageBox::Cancel);
+		dismissNextMessageBox(QMessageBox::Cancel);
 		dlg.close();
 		QCoreApplication::processEvents();
 		require(dlg.isVisible() && vpvApply(dlg)->isEnabled() && offset()->value() == 8, "Keep editing closed the VP-V dialog or lost the edit");
-		answerMessageBox(QMessageBox::Cancel);
+		dismissNextMessageBox(QMessageBox::Cancel);
 		window.close();
 		QCoreApplication::processEvents();
 		require(window.isVisible() && dlg.isVisible(), "Keep editing on closing Config closed it with unsaved VP-V edits");
-		answerMessageBox(QMessageBox::Save);
+		dismissNextMessageBox(QMessageBox::Save);
 		dlg.close();
 		QCoreApplication::processEvents();
 		require(readText(vpv).contains("file_av_offset_ms: 8"), "Save on close did not save");
 		dlg.show();
 		QCoreApplication::processEvents();
 		offset()->setValue(4);
-		answerMessageBox(QMessageBox::Discard);
+		dismissNextMessageBox(QMessageBox::Discard);
 		dlg.close();
 		QCoreApplication::processEvents();
 		require(readText(vpv).contains("file_av_offset_ms: 8") && !dlg.isVisible(), "Discard on close saved or kept the dialog open");

@@ -52,6 +52,7 @@
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/core/vprenderer/PassTimerHook.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <libplacebo/cache.h>
@@ -1089,6 +1090,80 @@ namespace VideoProcessorTest
 			Assert::AreEqual(15ull, static_cast<unsigned long long>(parsed.renderCompilesAfterFirstFrame));
 			Assert::AreEqual(2ull, static_cast<unsigned long long>(parsed.ambiguousCompilesAfterFirstFrame));
 			Assert::AreEqual(17ull, static_cast<unsigned long long>(parsed.renderCompiles), L"the existing keys are unchanged");
+		}
+
+		TEST_METHOD(GapLineNamesEveryOwnerAndHandlesEmptyStages)
+		{
+			std::vector<ShaderCompileCounter::StageGrowth> stages(2);
+			stages[0].stage = "dejudder_extra";
+			stages[0].renderPass = false;
+			stages[0].objects = 2;
+			stages[0].events = 1;
+			stages[1].stage = "idle_keeper";
+			stages[1].renderPass = true;
+			stages[1].objects = 1;
+			stages[1].events = 3;
+			const std::string line = ShaderCompileCounter::FormatGapLine(3, 88, stages);
+			Assert::AreEqual(
+				std::string("Shader compile between frames: +3 objects before source seq 88 "
+					"(stage: dejudder_extra +2; render_image pass 'idle_keeper' x 3)"),
+				line);
+
+			const std::vector<ShaderCompileCounter::StageGrowth> empty;
+			const std::string emptyLine = ShaderCompileCounter::FormatGapLine(1, 90, empty);
+			Assert::AreEqual(
+				std::string("Shader compile between frames: +1 objects before source seq 90 (stage: unknown)"),
+				emptyLine);
+
+			// Negative control: changing stage names produces a distinct gap line.
+			stages[0].stage = "other_gap_owner";
+			const std::string other = ShaderCompileCounter::FormatGapLine(3, 88, stages);
+			Assert::IsTrue(other != line, L"negative control: FormatGapLine reflects changed stage names");
+			Assert::IsTrue(other.find("other_gap_owner +2") != std::string::npos);
+			Assert::IsTrue(other.find("dejudder_extra") == std::string::npos);
+		}
+
+		TEST_METHOD(CompileOwnerLinesFiltersBothPrefixesAndEnforcesMaxLines)
+		{
+			std::vector<ShaderCompileCounter::StageGrowth> s1(1);
+			s1[0].stage = "entrance";
+			s1[0].objects = 1;
+			s1[0].events = 1;
+			const std::string playing1 = ShaderCompileCounter::FormatCompileLine(1, 10, s1);
+			const std::string gap1 = ShaderCompileCounter::FormatGapLine(2, 11, s1);
+			const std::string playing2 = ShaderCompileCounter::FormatCompileLine(3, 12, s1);
+			const std::string gap2 = ShaderCompileCounter::FormatGapLine(4, 13, s1);
+
+			const std::vector<std::string> log = {
+				"ordinary info line",
+				playing1,
+				"Shader compile after frame 1: unrelated prefix must not match",
+				gap1,
+				"another unrelated diagnostic",
+				playing2,
+				gap2
+			};
+
+			const std::string all = SoakCommon::CompileOwnerLines(log, 10);
+			Assert::AreEqual("\n  " + playing1 + "\n  " + gap1 + "\n  " + playing2 + "\n  " + gap2, all);
+			Assert::IsTrue(all.find("ordinary info line") == std::string::npos);
+			Assert::IsTrue(all.find("Shader compile after frame 1:") == std::string::npos);
+
+			const std::string capped = SoakCommon::CompileOwnerLines(log, 2);
+			Assert::AreEqual("\n  " + playing1 + "\n  " + gap1, capped, L"maxLines=2 keeps only the first two matching lines");
+			Assert::IsTrue(capped.find(playing2) == std::string::npos);
+			Assert::IsTrue(capped.find(gap2) == std::string::npos);
+
+			Assert::AreEqual(std::string(), SoakCommon::CompileOwnerLines(log, 0), L"maxLines=0 returns empty");
+
+			// Negative control: a log containing no matching compile-owner prefixes returns empty.
+			const std::vector<std::string> noMatches = {
+				"startup ok",
+				"Shader compile after frame 1: not a real prefix",
+				""
+			};
+			Assert::AreEqual(std::string(), SoakCommon::CompileOwnerLines(noMatches, 10),
+				L"negative control: non-matching log lines yield empty output");
 		}
 	};
 }

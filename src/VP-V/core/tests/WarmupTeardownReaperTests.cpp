@@ -97,7 +97,7 @@ namespace VideoProcessorTest
 			std::atomic<bool> started{ false };
 			std::atomic<bool> finished{ false };
 
-			void Release()
+			void Unblock()
 			{
 				{
 					std::lock_guard<std::mutex> lk(mu);
@@ -113,7 +113,7 @@ namespace VideoProcessorTest
 			~ReleaseOnExit()
 			{
 				if (job)
-					job->Release();
+					job->Unblock();
 			}
 		};
 
@@ -341,7 +341,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(busyNote, busyFb.reason);
 
 				// Release the blocked job and verify the reaper drains cleanly with zero overdue.
-				job->Release();
+				job->Unblock();
 				Assert::IsTrue(VpWarmupReaper::ShutdownReaper(kWaitBound),
 					L"ShutdownReaper must drain within bound once worker is released");
 				const VpWarmupReaper::RetireState after = VpWarmupReaper::RetireStatus();
@@ -439,8 +439,8 @@ namespace VideoProcessorTest
 					L"~Controller() must retire without joining the blocked worker thread");
 			}
 
-			job1->Release();
-			job2->Release();
+			job1->Unblock();
+			job2->Unblock();
 			worker1.reset();
 			worker2.reset();
 			Assert::IsTrue(VpWarmupReaper::ShutdownReaper(kWaitBound));

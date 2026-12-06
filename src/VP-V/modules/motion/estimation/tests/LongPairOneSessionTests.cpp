@@ -84,7 +84,7 @@ namespace VideoProcessorTest
 				cv.notify_all();
 				cv.wait_for(lock, std::chrono::seconds(10), [this] { return open; });
 			}
-			bool WaitEntered()
+			bool WaitUntilEntered()
 			{
 				std::unique_lock<std::mutex> lock(m);
 				return cv.wait_for(lock, std::chrono::seconds(5), [this] { return entered; });
@@ -380,7 +380,7 @@ namespace VideoProcessorTest
 			svc.SetNvofExecutor(producer);
 			AnalysisLumaSource luma;
 			producer->Submit(1, 1, luma);
-			Assert::IsTrue(gate.WaitEntered(), L"the worker is busy on core job 1");
+			Assert::IsTrue(gate.WaitUntilEntered(), L"the worker is busy on core job 1");
 			producer->Submit(2, 1, luma);
 			producer->Submit(3, 1, luma);
 			const int w = 48, h = 32;
@@ -443,7 +443,7 @@ namespace VideoProcessorTest
 				svc.SetNvofExecutor(producer);
 				AnalysisLumaSource luma;
 				producer->Submit(1, 1, luma);
-				Assert::IsTrue(gate.WaitEntered(), L"the worker is busy on core job 1");
+				Assert::IsTrue(gate.WaitUntilEntered(), L"the worker is busy on core job 1");
 				const uint64_t ticket = svc.SubmitLongPair(a.data(), b.data(), w, h, &hint);
 				Assert::IsTrue(ticket > 0);
 				producer->Submit(2, 1, luma);
@@ -540,7 +540,7 @@ namespace VideoProcessorTest
 			svc.SetNvofExecutor(producer);
 			AnalysisLumaSource luma;
 			producer->Submit(1, 1, luma);
-			Assert::IsTrue(gate.WaitEntered());
+			Assert::IsTrue(gate.WaitUntilEntered());
 			const int w = 48, h = 32;
 			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 100), b(a.size(), 110);
 			const VpLongPair::HintField hint = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
@@ -589,7 +589,7 @@ namespace VideoProcessorTest
 			const VpLongPair::HintField second = LongPairOneSession::ConstHint(w, h, 2.0f, 0.0f);
 			const uint64_t t1 = svc.SubmitLongPair(a.data(), b.data(), w, h, &first);
 			Assert::IsTrue(t1 > 0);
-			Assert::IsTrue(longGate.WaitEntered(), L"long pair 1 runs on the idle worker");
+			Assert::IsTrue(longGate.WaitUntilEntered(), L"long pair 1 runs on the idle worker");
 			const uint64_t t2 = svc.SubmitLongPair(a.data(), b.data(), w, h, &second);
 			Assert::IsTrue(t2 > 0);
 			AnalysisLumaSource luma;

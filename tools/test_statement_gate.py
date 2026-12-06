@@ -1213,10 +1213,11 @@ class StatementCounterUnitTests(unittest.TestCase):
         # Positive control: AnalysisAxis10.h:49 nested ternary with only static_cast (zero function calls)
         axis_ok = (
             "double f(int bits) {\n"
-            "    return bits < 1 || bits > 16 ? 1.0 : (bits <= kAxisBits ? static_cast<double>(1u << (kAxisBits - bits)) : 1.0 / static_cast<double>(1u << (bits - kAxisBits)));\n"
+            "    return bits < 1 || bits > 16 ? 1.0\n"
+            "        : (bits <= kAxisBits ? static_cast<double>(1u << (kAxisBits - bits)) : 1.0 / static_cast<double>(1u << (bits - kAxisBits)));\n"
             "}\n"
         )
-        self.assertEqual(gate.analyze_cpp_text(axis_ok, "AnalysisAxis10.h", target_lines={2})["violations"], [])
+        self.assertEqual(gate.analyze_cpp_text(axis_ok, "AnalysisAxis10.h", target_lines={2, 3})["violations"], [])
 
         # #758 #2: Template `<...>` paren-wrapped calls/assignments & value-expr `(0)`
         for bad_tp in (

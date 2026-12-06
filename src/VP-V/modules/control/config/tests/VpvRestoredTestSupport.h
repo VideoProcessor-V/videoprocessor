@@ -74,18 +74,20 @@ namespace VpvRestored
 		return found;
 	}
 
-	// Selects the item whose data is `value` (an absent value is added, as Bill's own controls show a saved
-	// value outside their list) and reports the activation the way a user pick does.
-	inline void selectData(QComboBox* combo, const QString& value)
+	// Selects the item whose data is `value` (adding an absent value when `allowAdd` is true, or failing
+	// when `allowAdd` is false) and reports the activation the way a user pick does.
+	inline void selectComboData(QComboBox* combo, const QString& value, bool allowAdd = true)
 	{
 		int index = combo->findData(value, Qt::UserRole, Qt::MatchFixedString);
 		if (index < 0)
 		{
+			if (!allowAdd)
+				require(false, ("The control does not offer " + S(value) + ": " + S(combo->objectName())).c_str());
 			combo->addItem(value, value);
 			index = combo->count() - 1;
 		}
 		combo->setCurrentIndex(index);
-		if (combo->isEditable())
+		if (allowAdd && combo->isEditable())
 			combo->setEditText(value);
 		QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection, Q_ARG(int, index));
 		QCoreApplication::processEvents();
@@ -94,11 +96,7 @@ namespace VpvRestored
 	// Selects a value the combo must already offer (no item is added).
 	inline void pickOffered(QComboBox* combo, const QString& value)
 	{
-		const int index = combo->findData(value, Qt::UserRole, Qt::MatchFixedString);
-		require(index >= 0, ("The control does not offer " + S(value) + ": " + S(combo->objectName())).c_str());
-		combo->setCurrentIndex(index);
-		QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection, Q_ARG(int, index));
-		QCoreApplication::processEvents();
+		selectComboData(combo, value, false);
 	}
 
 	inline QByteArray readBytes(const QString& path)
@@ -240,25 +238,33 @@ namespace VpvRestored
 		return QDir(dir.path()).entryList({ pattern }, QDir::Files);
 	}
 
-	// Answers the next QMessageBox with `result` (a standard button), from a timer, as Bill's suite does.
-	inline void answerMessageBox(int result)
+	// Dismisses the next QMessageBox with `button` using a bounded poll timer so an unshown dialog never leaks a timer.
+	inline void dismissNextMessageBox(QMessageBox::StandardButton button)
 	{
+		constexpr int kMaxPolls = 10000;
 		auto* timer = new QTimer(qApp);
 		timer->setInterval(1);
-		QObject::connect(timer, &QTimer::timeout, qApp, [timer, result]
+		int polls = 0;
+		QObject::connect(timer, &QTimer::timeout, qApp, [timer, button, polls]() mutable
 		{
+			++polls;
 			for (QWidget* widget : QApplication::topLevelWidgets())
 			{
 				auto* box = qobject_cast<QMessageBox*>(widget);
 				if (!box)
 					continue;
-				if (QAbstractButton* button = box->button(static_cast<QMessageBox::StandardButton>(result)))
-					button->click();
+				if (QAbstractButton* btn = box->button(button))
+					btn->click();
 				else
-					box->done(result);
+					box->done(static_cast<int>(button));
 				timer->stop();
 				timer->deleteLater();
 				return;
+			}
+			if (polls >= kMaxPolls)
+			{
+				timer->stop();
+				timer->deleteLater();
 			}
 		});
 		timer->start();

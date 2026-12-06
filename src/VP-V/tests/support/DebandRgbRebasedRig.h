@@ -153,7 +153,21 @@ namespace VideoProcessorTest
 			tp.storable = true;
 			tp.sampleable = true;
 			tp.blit_src = true;
-			pl_tex dst = pl_tex_create(w.gpu, &tp);
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard()
+				{
+					if (tex && gpu)
+						pl_tex_destroy(gpu, &tex);
+				}
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+			TexGuard dstGuard(w.gpu, pl_tex_create(w.gpu, &tp));
+			pl_tex dst = dstGuard.tex;
 			Assert::IsTrue(dst != nullptr && dst->params.format->texel_size == 16, L"rgba32f read-back texture");
 			std::vector<pl_shader_desc> desc;
 			desc.push_back(VpvGpu::Sampled("src", tex, false));
@@ -165,7 +179,6 @@ namespace VideoProcessorTest
 				static_cast<int>(desc.size()), nullptr, 0, (tp.w + 15) / 16, (tp.h + 15) / 16);
 			Assert::IsTrue(st == VpvGpu::PassStatus::Ok, L"the read-back copy ran");
 			const std::vector<uint8_t> bytes = RawBytes(w.gpu, dst);
-			pl_tex_destroy(w.gpu, &dst);
 			std::vector<float> v(bytes.size() / sizeof(float));
 			std::memcpy(v.data(), bytes.data(), bytes.size());
 			return v;

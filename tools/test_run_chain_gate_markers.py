@@ -202,7 +202,7 @@ class GateMarkerClassification(unittest.TestCase):
         self.assertRegex(text, r"\$noGpu\.Count -gt 0[^\n]*Chain gate: FAILED[^\n]*exit 1")
         self.assertRegex(text, r"\$unknownMarkers\.Count -gt 0[^\n]*Chain gate: FAILED[^\n]*exit 1")
         self.assertIn('$env:VP_TEST_REQUIRE_HARDWARE = "1"', text)
-        self.assertLess(text.index('$env:VP_TEST_REQUIRE_HARDWARE = "1"'), text.index("& $vstest.FullName"),
+        self.assertLess(text.index('$env:VP_TEST_REQUIRE_HARDWARE = "1"'), text.index("& $vstest"),
                         "VP_TEST_REQUIRE_HARDWARE=1 must be set before vstest runs")
 
     def test_the_identity_tests_reference_dll_kinds_fail_the_gate(self):
@@ -243,7 +243,7 @@ class GateMarkerClassification(unittest.TestCase):
         for var in ("VP_TEST_BILL_RENDERER_DLL", "VP_TEST_BASELINE_RENDERER_DLL"):
             self.assertIn('"%s"' % var, saved.group(1), "%s saved and restored" % var)
         self.assertIn("Get-FileHash -Algorithm SHA256", text)
-        self.assertLess(text.index('"VP_TEST_BILL_RENDERER_DLL", $BillRendererDll'), text.index("& $vstest.FullName"),
+        self.assertLess(text.index('"VP_TEST_BILL_RENDERER_DLL", $BillRendererDll'), text.index("& $vstest"),
                         "set before the vstest run")
 
 

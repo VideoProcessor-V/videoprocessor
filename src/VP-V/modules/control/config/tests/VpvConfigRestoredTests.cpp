@@ -199,7 +199,7 @@ namespace
 			require(!rowShown(rolloff), "Strength shaping shows with the de-judder off");
 			strength->setText(QStringLiteral("0.25"));
 			require(rowShown(rolloff) && !rowShown(rollLo), "With a strength: the strobing switch, not its values (it is off)");
-			selectData(rolloff, QStringLiteral("on"));
+			selectComboData(rolloff, QStringLiteral("on"));
 			require(rowShown(rollLo), "The strobing values do not show with the switch on");
 			require(!rowShown(requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.dejudder_est_split_sad"))),
 				"The split threshold shows with splitting off (the default)");
@@ -214,10 +214,10 @@ namespace
 			auto* shape = keyControl<QComboBox>(dlg, QStringLiteral("sdr_tone_shape"));
 			auto* kneeStart = requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.sdr_knee_start"));
 			require(!kneeStart->isEnabled(), "The knee start is offered with the SDR shape off");
-			selectData(shape, QStringLiteral("knee"));
+			selectComboData(shape, QStringLiteral("knee"));
 			require(kneeStart->isEnabled(), "The knee start is not offered with the knee");
-			selectData(capture, QStringLiteral("gpu"));
-			selectData(fade, QStringLiteral("off"));
+			selectComboData(capture, QStringLiteral("gpu"));
+			selectComboData(fade, QStringLiteral("off"));
 			saveVpv(dlg);
 		}
 		{
@@ -302,7 +302,7 @@ namespace
 			{
 				const QString key = QString::fromLatin1(edit.key);
 				if (edit.choice)
-					selectData(keyControl<QComboBox>(dlg, key), QString::fromLatin1(edit.value));
+					selectComboData(keyControl<QComboBox>(dlg, key), QString::fromLatin1(edit.value));
 				else
 					keyControl<QLineEdit>(dlg, key)->setText(QString::fromLatin1(edit.value));
 			}
@@ -996,7 +996,7 @@ namespace
 		require(matcher->text().contains(QStringLiteral("(inherited)")), ("not marked inherited: " + S(matcher->text())).c_str());
 		auto* fade = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.dejudder_fade_match"));
 		selectProfileRow(dlg, 2);
-		selectData(fade, QString());
+		selectComboData(fade, QString());
 		require(fade->property("inheritedValue").toString().compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0,
 			"The cleared fade match does not hold VP's default (on)");
 		selectProfileRow(dlg, 1);
@@ -1102,9 +1102,9 @@ namespace
 		require(!renderAhead->toolTip().isEmpty() && !gate->toolTip().isEmpty() && !utilisation->toolTip().isEmpty() &&
 			!credit->toolTip().isEmpty(), "a render-ahead control has no tooltip");
 		pickOffered(renderAhead, QStringLiteral("on"));
-		selectData(gate, QStringLiteral("period"));
+		selectComboData(gate, QStringLiteral("period"));
 		utilisation->setText(QStringLiteral("0.9"));
-		selectData(credit, QStringLiteral("on"));
+		selectComboData(credit, QStringLiteral("on"));
 		saveVpv(dlg);
 		const QByteArray saved = readText(vpv);
 		require(saved.contains("render_ahead: on") && saved.contains("dejudder_gate: period") &&
@@ -1131,12 +1131,12 @@ namespace
 					"', not its default " + field.second).c_str());
 			require(edit->isEnabled(), (std::string(field.first) + " is greyed with Auto and the latch fixes on").c_str());
 		}
-		selectData(requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.source_resolution_latch_fixes")), QStringLiteral("off"));
+		selectComboData(requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.source_resolution_latch_fixes")), QStringLiteral("off"));
 		for (const auto& field : fields)
 			require(!requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(field.first))->isEnabled(),
 				(std::string(field.first) + " is not greyed with the latch fixes off").c_str());
-		selectData(requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.source_resolution_latch_fixes")), QStringLiteral("on"));
-		selectData(requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.source_resolution")), QStringLiteral("native"));
+		selectComboData(requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.source_resolution_latch_fixes")), QStringLiteral("on"));
+		selectComboData(requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.source_resolution")), QStringLiteral("native"));
 		for (const auto& field : fields)
 			require(!requireControl<QLineEdit>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(field.first))->isEnabled(),
 				(std::string(field.first) + " is not greyed with Source resolution: Native").c_str());

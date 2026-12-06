@@ -3,7 +3,7 @@
 //
 // L2 Red-Team adversarial tests for ExtensionHub Entrance fill-owner ordering (commit 3c7212ca9):
 // Product fill owners must observe Frame 1 during OnFrame(Entrance) and register their fills BEFORE
-// SkeletonModule ("control.skeleton") runs RunDeferredLive(c.seq), so Frame 1 compiles and uses its own
+// SkeletonModule ("skeleton", SkeletonModule::kName) runs RunDeferredLive(c.seq), so Frame 1 compiles and uses its own
 // fills on Frame 1 rather than spilling them onto Frame 2.
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -156,12 +156,12 @@ namespace ExtensionHubEntranceOrderTestsNs
 			Hub::ExtensionHub& hub = Hub::ExtensionHub::Instance();
 			int host = 0;
 
-			// Protected leg: register "control.skeleton" FIRST (mirroring production bootstrap), then
+			// Protected leg: register "skeleton" FIRST (mirroring production bootstrap), then
 			// register fill owners AFTER it. On FramePhase::Entrance, fill owners MUST run before
-			// "control.skeleton" so Frame 1 sees the populated fills on Frame 1 (not deferred to Frame 2).
+			// "skeleton" so Frame 1 sees the populated fills on Frame 1 (not deferred to Frame 2).
 			{
 				FillRegistry reg;
-				auto* skeleton = new FillConsumerModule("control.skeleton", reg);
+				auto* skeleton = new FillConsumerModule("skeleton", reg);
 				auto* faceOwner = new FillOwnerModule("owner.face_mask", reg, true);
 				auto* focusOwner = new FillOwnerModule("owner.focus_map", reg, false);
 				hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(skeleton));
@@ -172,25 +172,25 @@ namespace ExtensionHubEntranceOrderTestsNs
 				hub.OnFrame(f1);
 
 				const std::vector<std::string> expectedOrder = {
-					"owner.face_mask", "owner.focus_map", "control.skeleton"
+					"owner.face_mask", "owner.focus_map", "skeleton"
 				};
 				Assert::IsTrue(expectedOrder == reg.callOrder,
-					L"At Entrance, all fill owners must run before control.skeleton despite registration order");
+					L"At Entrance, all fill owners must run before skeleton despite registration order");
 				Assert::IsTrue(skeleton->sawFaceOnFrame1,
-					L"control.skeleton must see face fill populated on Frame 1 (not deferred to Frame 2)");
+					L"skeleton must see face fill populated on Frame 1 (not deferred to Frame 2)");
 				Assert::IsTrue(skeleton->sawFocusOnFrame1,
-					L"control.skeleton must see focus fill populated on Frame 1 (not deferred to Frame 2)");
+					L"skeleton must see focus fill populated on Frame 1 (not deferred to Frame 2)");
 				Assert::AreEqual<int64_t>(1, skeleton->firstSeenFaceSeq,
-					L"first frame where control.skeleton sees the fill must be Frame 1");
+					L"first frame where skeleton sees the fill must be Frame 1");
 			}
 
 			// Negative control 1 (same hub, same registration order, non-Entrance fan-out phase CollectHooks):
-			// without Entrance deferral, control.skeleton runs FIRST in registration order, misses the fill
+			// without Entrance deferral, skeleton runs FIRST in registration order, misses the fill
 			// on Frame 1, and only sees it on Frame 2.
 			{
 				hub.ResetModulesForTesting();
 				FillRegistry reg;
-				auto* skeleton = new FillConsumerModule("control.skeleton", reg);
+				auto* skeleton = new FillConsumerModule("skeleton", reg);
 				auto* faceOwner = new FillOwnerModule("owner.face_mask", reg, true);
 				auto* focusOwner = new FillOwnerModule("owner.focus_map", reg, false);
 				hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(skeleton));
@@ -200,7 +200,7 @@ namespace ExtensionHubEntranceOrderTestsNs
 				RE::FrameContext f1 = MakeFrameCtx(&host, RE::FramePhase::CollectHooks, 1);
 				hub.OnFrame(f1);
 				const std::vector<std::string> expectedCollectOrder = {
-					"control.skeleton", "owner.face_mask", "owner.focus_map"
+					"skeleton", "owner.face_mask", "owner.focus_map"
 				};
 				Assert::IsTrue(expectedCollectOrder == reg.callOrder,
 					L"negative control: non-Entrance phase preserves registration order");
@@ -216,7 +216,7 @@ namespace ExtensionHubEntranceOrderTestsNs
 
 			// Negative control 2 (regular non-skeleton consumer registered FIRST during Entrance):
 			// verifies the harness catches Frame-1 miss vs Frame-2 deferral on Entrance itself when a
-			// module is NOT "control.skeleton".
+			// module is NOT "skeleton".
 			{
 				hub.ResetModulesForTesting();
 				FillRegistry reg;
@@ -236,6 +236,33 @@ namespace ExtensionHubEntranceOrderTestsNs
 					L"negative control: non-skeleton consumer only observes fill on Frame 2");
 				Assert::AreEqual<int64_t>(2, nonSkeleton->firstSeenFaceSeq);
 			}
+
+			// Negative control 3 ("control.skeleton" is the manifest slot string, NOT SkeletonModule::kName):
+			// proves "control.skeleton" is NOT deferred at Entrance (only "skeleton" is deferred).
+			{
+				hub.ResetModulesForTesting();
+				FillRegistry reg;
+				auto* wrongName = new FillConsumerModule("control.skeleton", reg);
+				auto* faceOwner = new FillOwnerModule("owner.face_mask", reg, true);
+				hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(wrongName));
+				hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(faceOwner));
+
+				RE::FrameContext f1 = MakeFrameCtx(&host, RE::FramePhase::Entrance, 1);
+				hub.OnFrame(f1);
+				const std::vector<std::string> expectedWrongOrder = {
+					"control.skeleton", "owner.face_mask"
+				};
+				Assert::IsTrue(expectedWrongOrder == reg.callOrder,
+					L"negative control: control.skeleton must NOT be deferred at Entrance");
+				Assert::IsFalse(wrongName->sawFaceOnFrame1,
+					L"negative control: control.skeleton runs before fill owner and misses Frame 1 fill");
+
+				RE::FrameContext f2 = MakeFrameCtx(&host, RE::FramePhase::Entrance, 2);
+				hub.OnFrame(f2);
+				Assert::IsTrue(wrongName->sawFaceOnFrame2,
+					L"negative control: control.skeleton only sees the fill on Frame 2");
+				Assert::AreEqual<int64_t>(2, wrongName->firstSeenFaceSeq);
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(SkeletonModuleStillRunsAfterFillOwnersWhenEarlierOwnerHandlesOrThrows)
@@ -248,10 +275,10 @@ namespace ExtensionHubEntranceOrderTestsNs
 			int host = 0;
 
 			// Protected leg: an earlier fill owner throwing and another returning true must not prevent
-			// control.skeleton from running last at Entrance and observing the Frame-1 fill.
+			// skeleton from running last at Entrance and observing the Frame-1 fill.
 			{
 				FillRegistry reg;
-				auto* skeleton = new FillConsumerModule("control.skeleton", reg);
+				auto* skeleton = new FillConsumerModule("skeleton", reg);
 				auto* throwingOwner = new FillOwnerModule("owner.throws", reg, false);
 				throwingOwner->shouldThrow = true;
 				auto* handlingOwner = new FillOwnerModule("owner.handles", reg, true);
@@ -266,19 +293,19 @@ namespace ExtensionHubEntranceOrderTestsNs
 				Assert::IsTrue(handled, L"Entrance must report handled=true when a fill owner returns true");
 
 				const std::vector<std::string> expectedOrder = {
-					"owner.throws", "owner.handles", "control.skeleton"
+					"owner.throws", "owner.handles", "skeleton"
 				};
 				Assert::IsTrue(expectedOrder == reg.callOrder,
-					L"control.skeleton must still run after throwing and returning-true fill owners");
+					L"skeleton must still run after throwing and returning-true fill owners");
 				Assert::IsTrue(skeleton->sawFaceOnFrame1,
-					L"control.skeleton must still observe the Frame-1 fill after earlier owner threw/handled");
+					L"skeleton must still observe the Frame-1 fill after earlier owner threw/handled");
 			}
 
-			// Negative control: when the fill owner is inert (does not populate), control.skeleton sees false.
+			// Negative control: when the fill owner is inert (does not populate), skeleton sees false.
 			{
 				hub.ResetModulesForTesting();
 				FillRegistry reg;
-				auto* skeleton = new FillConsumerModule("control.skeleton", reg);
+				auto* skeleton = new FillConsumerModule("skeleton", reg);
 				auto* inertOwner = new FillOwnerModule("owner.inert", reg, true, false);
 				hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(skeleton));
 				hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(inertOwner));

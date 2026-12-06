@@ -74,7 +74,7 @@ namespace ScalingGpuLifetimeTest
 				dispatch = pl_dispatch_create(log, d3d11->gpu);
 				return dispatch != nullptr;
 			}
-			pl_gpu Gpu() const { return d3d11 ? d3d11->gpu : nullptr; }
+			pl_gpu DeviceGpu() const { return d3d11 ? d3d11->gpu : nullptr; }
 		};
 
 		struct TexGuard
@@ -283,8 +283,8 @@ namespace ScalingGpuLifetimeTest
 			Assert::IsTrue(a.Create() && b.Create(), L"could not create two libplacebo devices");
 			const int sw = 32, sh = 24, dw = 64, dh = 48;
 			const std::vector<float> px = Pattern(sw, sh, 1);
-			TexGuard srcA(a.Gpu(), Upload(a.Gpu(), "r32f", sw, sh, px));
-			TexGuard srcB(b.Gpu(), Upload(b.Gpu(), "r32f", sw, sh, px));
+			TexGuard srcA(a.DeviceGpu(), Upload(a.DeviceGpu(), "r32f", sw, sh, px));
+			TexGuard srcB(b.DeviceGpu(), Upload(b.DeviceGpu(), "r32f", sw, sh, px));
 			Assert::IsTrue(srcA.tex && srcB.tex, L"r32f source upload failed");
 			ScalerPass::Settings st;
 			Assert::IsTrue(Route4k::ParseKernel("lanczos3", st.filter));
@@ -294,33 +294,33 @@ namespace ScalingGpuLifetimeTest
 			ScalerPass::Module m;
 			Assert::IsTrue(m.OwnerGpu() == nullptr, L"S-3: no GPU objects yet, no owner");
 			pl_tex outA1 = nullptr, outA2 = nullptr, outB = nullptr;
-			Assert::IsTrue(m.Apply(a.Gpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outA1, 0),
+			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outA1, 0),
 				Wide("ScalerPass on A: " + m.LastError()).c_str());
-			Assert::IsTrue(m.OwnerGpu() == a.Gpu(), L"S-3: the owner is the device that created the textures (A)");
+			Assert::IsTrue(m.OwnerGpu() == a.DeviceGpu(), L"S-3: the owner is the device that created the textures (A)");
 			// Negative control: same device, same request -> the very same texture is kept.
-			Assert::IsTrue(m.Apply(a.Gpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outA2, 0));
-			Assert::IsTrue(outA2 == outA1 && m.OwnerGpu() == a.Gpu(), L"S-3 control: same-device reuse keeps its texture");
+			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outA2, 0));
+			Assert::IsTrue(outA2 == outA1 && m.OwnerGpu() == a.DeviceGpu(), L"S-3 control: same-device reuse keeps its texture");
 
 			// Device B, no Release in between (a skipped host release).
-			Assert::IsTrue(m.Apply(b.Gpu(), b.dispatch, { srcB.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outB, 0),
+			Assert::IsTrue(m.Apply(b.DeviceGpu(), b.dispatch, { srcB.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, outB, 0),
 				Wide("ScalerPass on B after A: " + m.LastError()).c_str());
-			Assert::IsTrue(m.OwnerGpu() == b.Gpu(), L"S-3: after the device change the owner is B");
+			Assert::IsTrue(m.OwnerGpu() == b.DeviceGpu(), L"S-3: after the device change the owner is B");
 			std::vector<float> got, ref;
-			Assert::IsTrue(ReadBack(b.Gpu(), b.dispatch, outB, got), L"S-3: B's output must be a texture of device B");
+			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, outB, got), L"S-3: B's output must be a texture of device B");
 			ScalerPass::Module fresh;
 			pl_tex freshOut = nullptr;
-			Assert::IsTrue(fresh.Apply(b.Gpu(), b.dispatch, { srcB.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, freshOut, 0));
-			Assert::IsTrue(ReadBack(b.Gpu(), b.dispatch, freshOut, ref));
+			Assert::IsTrue(fresh.Apply(b.DeviceGpu(), b.dispatch, { srcB.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, freshOut, 0));
+			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, freshOut, ref));
 			std::wstring why;
 			Assert::IsTrue(Identical(got, ref, why), (L"S-3: output on B must equal a fresh module on B: " + why).c_str());
 			// Device A still works after the switch (its objects were not used on B).
 			ScalerPass::Module onA;
 			pl_tex onAOut = nullptr;
-			Assert::IsTrue(onA.Apply(a.Gpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, onAOut, 0),
+			Assert::IsTrue(onA.Apply(a.DeviceGpu(), a.dispatch, { srcA.tex, 0.0f, 0.0f, 0.0f, 0.0f }, dw, dh, st, onAOut, 0),
 				L"S-3: device A must still render after the module moved to B");
-			onA.Release(a.Gpu());
-			fresh.Release(b.Gpu());
-			m.Release(b.Gpu());
+			onA.Release(a.DeviceGpu());
+			fresh.Release(b.DeviceGpu());
+			m.Release(b.DeviceGpu());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(SourceRebaseOnASecondDeviceDoesNotReuseTheFirstDevicesTextures)
@@ -332,38 +332,38 @@ namespace ScalingGpuLifetimeTest
 			Assert::IsTrue(a.Create() && b.Create(), L"could not create two libplacebo devices");
 			const int sw = 64, sh = 48;
 			const std::vector<float> px = Pattern(sw, sh, 4);
-			TexGuard srcA(a.Gpu(), Upload(a.Gpu(), "rgba32f", sw, sh, px));
-			TexGuard srcB(b.Gpu(), Upload(b.Gpu(), "rgba32f", sw, sh, px));
+			TexGuard srcA(a.DeviceGpu(), Upload(a.DeviceGpu(), "rgba32f", sw, sh, px));
+			TexGuard srcB(b.DeviceGpu(), Upload(b.DeviceGpu(), "rgba32f", sw, sh, px));
 			Assert::IsTrue(srcA.tex && srcB.tex, L"rgba32f source upload failed");
 
 			SourceRebase::Module m;
 			Assert::IsTrue(m.OwnerGpu() == nullptr, L"S-3: no GPU objects yet, no owner");
 			pl_frame outA1{}, outA2{}, outB{};
-			Assert::IsTrue(m.Apply(a.Gpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, outA1, 0),
+			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, outA1, 0),
 				Wide("SourceRebase on A: " + m.LastError()).c_str());
-			Assert::IsTrue(m.OwnerGpu() == a.Gpu(), L"S-3: the owner is the device that created the textures (A)");
-			Assert::IsTrue(m.Apply(a.Gpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, outA2, 0));
-			Assert::IsTrue(outA2.planes[0].texture == outA1.planes[0].texture && m.OwnerGpu() == a.Gpu(),
+			Assert::IsTrue(m.OwnerGpu() == a.DeviceGpu(), L"S-3: the owner is the device that created the textures (A)");
+			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, outA2, 0));
+			Assert::IsTrue(outA2.planes[0].texture == outA1.planes[0].texture && m.OwnerGpu() == a.DeviceGpu(),
 				L"S-3 control: same-device reuse keeps its texture");
 
-			Assert::IsTrue(m.Apply(b.Gpu(), b.dispatch, RgbaFrame(srcB.tex), 0.5, 0.5, outB, 0),
+			Assert::IsTrue(m.Apply(b.DeviceGpu(), b.dispatch, RgbaFrame(srcB.tex), 0.5, 0.5, outB, 0),
 				Wide("SourceRebase on B after A: " + m.LastError()).c_str());
-			Assert::IsTrue(m.OwnerGpu() == b.Gpu(), L"S-3: after the device change the owner is B");
+			Assert::IsTrue(m.OwnerGpu() == b.DeviceGpu(), L"S-3: after the device change the owner is B");
 			std::vector<float> got, ref;
-			Assert::IsTrue(ReadBack(b.Gpu(), b.dispatch, outB.planes[0].texture, got), L"S-3: B's output must be a texture of device B");
+			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, outB.planes[0].texture, got), L"S-3: B's output must be a texture of device B");
 			SourceRebase::Module fresh;
 			pl_frame freshOut{};
-			Assert::IsTrue(fresh.Apply(b.Gpu(), b.dispatch, RgbaFrame(srcB.tex), 0.5, 0.5, freshOut, 0));
-			Assert::IsTrue(ReadBack(b.Gpu(), b.dispatch, freshOut.planes[0].texture, ref));
+			Assert::IsTrue(fresh.Apply(b.DeviceGpu(), b.dispatch, RgbaFrame(srcB.tex), 0.5, 0.5, freshOut, 0));
+			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, freshOut.planes[0].texture, ref));
 			std::wstring why;
 			Assert::IsTrue(Identical(got, ref, why), (L"S-3: output on B must equal a fresh module on B: " + why).c_str());
 			SourceRebase::Module onA;
 			pl_frame onAOut{};
-			Assert::IsTrue(onA.Apply(a.Gpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, onAOut, 0),
+			Assert::IsTrue(onA.Apply(a.DeviceGpu(), a.dispatch, RgbaFrame(srcA.tex), 0.5, 0.5, onAOut, 0),
 				L"S-3: device A must still render after the module moved to B");
-			onA.Release(a.Gpu());
-			fresh.Release(b.Gpu());
-			m.Release(b.Gpu());
+			onA.Release(a.DeviceGpu());
+			fresh.Release(b.DeviceGpu());
+			m.Release(b.DeviceGpu());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Route4kOnASecondDeviceDoesNotReuseTheFirstDevicesTextures)
@@ -375,8 +375,8 @@ namespace ScalingGpuLifetimeTest
 			Assert::IsTrue(a.Create() && b.Create(), L"could not create two libplacebo devices");
 			const int sw = 32, sh = 32, dw = 64, dh = 64;
 			const std::vector<float> px = Pattern(sw, sh, 1);
-			TexGuard srcA(a.Gpu(), Upload(a.Gpu(), "r32f", sw, sh, px));
-			TexGuard srcB(b.Gpu(), Upload(b.Gpu(), "r32f", sw, sh, px));
+			TexGuard srcA(a.DeviceGpu(), Upload(a.DeviceGpu(), "r32f", sw, sh, px));
+			TexGuard srcB(b.DeviceGpu(), Upload(b.DeviceGpu(), "r32f", sw, sh, px));
 			Assert::IsTrue(srcA.tex && srcB.tex, L"r32f source upload failed");
 			const Route4k::Config cfg = Route4kConfig();
 			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
@@ -385,31 +385,31 @@ namespace ScalingGpuLifetimeTest
 			Route4k::Module m;
 			Assert::IsTrue(m.OwnerGpu() == nullptr, L"S-3: no GPU objects yet, no owner");
 			pl_frame outA1{}, outA2{}, outB{};
-			Assert::IsTrue(m.Apply(a.Gpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, outA1, 0),
+			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, outA1, 0),
 				Wide("Route4k on A: " + m.LastError()).c_str());
-			Assert::IsTrue(m.OwnerGpu() == a.Gpu(), L"S-3: the owner is the device that created the textures (A)");
-			Assert::IsTrue(m.Apply(a.Gpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, outA2, 0));
-			Assert::IsTrue(outA2.planes[0].texture == outA1.planes[0].texture && m.OwnerGpu() == a.Gpu(),
+			Assert::IsTrue(m.OwnerGpu() == a.DeviceGpu(), L"S-3: the owner is the device that created the textures (A)");
+			Assert::IsTrue(m.Apply(a.DeviceGpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, outA2, 0));
+			Assert::IsTrue(outA2.planes[0].texture == outA1.planes[0].texture && m.OwnerGpu() == a.DeviceGpu(),
 				L"S-3 control: same-device reuse keeps its texture");
 
-			Assert::IsTrue(m.Apply(b.Gpu(), b.dispatch, LumaFrame(srcB.tex), plan, cfg, outB, 0),
+			Assert::IsTrue(m.Apply(b.DeviceGpu(), b.dispatch, LumaFrame(srcB.tex), plan, cfg, outB, 0),
 				Wide("Route4k on B after A: " + m.LastError()).c_str());
-			Assert::IsTrue(m.OwnerGpu() == b.Gpu(), L"S-3: after the device change the owner is B");
+			Assert::IsTrue(m.OwnerGpu() == b.DeviceGpu(), L"S-3: after the device change the owner is B");
 			std::vector<float> got, ref;
-			Assert::IsTrue(ReadBack(b.Gpu(), b.dispatch, outB.planes[0].texture, got), L"S-3: B's output must be a texture of device B");
+			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, outB.planes[0].texture, got), L"S-3: B's output must be a texture of device B");
 			Route4k::Module fresh;
 			pl_frame freshOut{};
-			Assert::IsTrue(fresh.Apply(b.Gpu(), b.dispatch, LumaFrame(srcB.tex), plan, cfg, freshOut, 0));
-			Assert::IsTrue(ReadBack(b.Gpu(), b.dispatch, freshOut.planes[0].texture, ref));
+			Assert::IsTrue(fresh.Apply(b.DeviceGpu(), b.dispatch, LumaFrame(srcB.tex), plan, cfg, freshOut, 0));
+			Assert::IsTrue(ReadBack(b.DeviceGpu(), b.dispatch, freshOut.planes[0].texture, ref));
 			std::wstring why;
 			Assert::IsTrue(Identical(got, ref, why), (L"S-3: output on B must equal a fresh module on B: " + why).c_str());
 			Route4k::Module onA;
 			pl_frame onAOut{};
-			Assert::IsTrue(onA.Apply(a.Gpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, onAOut, 0),
+			Assert::IsTrue(onA.Apply(a.DeviceGpu(), a.dispatch, LumaFrame(srcA.tex), plan, cfg, onAOut, 0),
 				L"S-3: device A must still render after the module moved to B");
-			onA.Release(a.Gpu());
-			fresh.Release(b.Gpu());
-			m.Release(b.Gpu());
+			onA.Release(a.DeviceGpu());
+			fresh.Release(b.DeviceGpu());
+			m.Release(b.DeviceGpu());
 		}
 	};
 
@@ -441,7 +441,7 @@ namespace ScalingGpuLifetimeTest
 			Vpv::Hub::ResetThisThreadFrameForTesting();   // no frame context: the 4K route runs on static terms
 			Device dev;
 			Assert::IsTrue(dev.Create(), L"could not create a libplacebo device");
-			pl_gpu gpu = dev.Gpu();
+			pl_gpu gpu = dev.DeviceGpu();
 			const int sw = 32, sh = 32, dw = 64, dh = 64;
 			TexGuard yTex(gpu, Upload(gpu, "r32f", sw, sh, Pattern(sw, sh, 1)));
 			Assert::IsNotNull(yTex.tex);

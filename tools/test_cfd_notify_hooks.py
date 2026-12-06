@@ -40,6 +40,7 @@ def _lib():
 L = _lib()
 BILL = "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
 ACCESS = "src/VP-V/host/LvrHostAccess.inl"
+REFRESH_QUERY = "src/VP-V/modules/output/presentation/MonitorRefreshQuery.cpp"
 THUNK = "src/VP-V/host/LvrHostThunk.inl"
 SEAM = "src/VP-V/host/VpvLvrSeam.h"
 BILL_BASELINE = "c9a7edae8"   # the Bill baseline the compliance gates judge against (OPERATING-RULES rule 15)
@@ -101,7 +102,10 @@ ALLOWED = re.compile(r"^[\w\s.+\-*/<>=()!,&|?:]*$")
 def to_python(expr):
     if "!=" in expr or "==" in expr or not ALLOWED.match(expr):
         raise ValueError("outside the subset: " + expr)
-    e = expr.replace("std::floor", "math.floor").replace("std::fabs", "abs").replace("::", ".")
+    e = expr.replace("std::floor", "math.floor").replace("std::fabs", "abs").replace("std::isfinite", "math.isfinite")
+    e = e.replace("::", ".")
+    e = re.sub(r"\btrue\b", "True", e)
+    e = re.sub(r"\bfalse\b", "False", e)
     e = e.replace("&&", " and ").replace("||", " or ")
     e = re.sub(r"!(?!=)", " not ", e)
     m = re.match(r"^\s*(.+?)\s*\?\s*(.+?)\s*:\s*(.+)$", e)
@@ -128,7 +132,7 @@ def translate(body, drops, calls):
         if m:
             out.append("if %s: return %s" % (to_python(m.group(1)), to_python(m.group(2))))
             continue
-        m = re.match(r"^(?:const )?(?:double|bool|auto|uint64_t|FallbackCatalog::SubtitleLoss) (\w+) = (.+)$", stmt)
+        m = re.match(r"^(?:const |constexpr )?(?:double|bool|auto|uint64_t|MonitorRefreshReading|FallbackCatalog::SubtitleLoss) (\w+) = (.+)$", stmt)
         if m:
             out.append("%s = %s" % (m.group(1), to_python(m.group(2))))
             continue
@@ -152,22 +156,35 @@ def make_function(name, params, lines, extra=None):
     return scope[name]
 
 
-def refresh_law(access_text):
-    """f(inputHz, interlaced, switchWanted, displayHz) -> (engaged, contentHz, keptHz) from the production handler."""
-    whole = function_body(access_text, r"bool\s+IsWholeMultiple\s*\(\s*double\s+displayHz\s*,\s*double\s+contentHz\s*\)")
+class MonitorRefreshReading:
+    def __init__(self, hz=0.0, exact=False):
+        self.hz = hz
+        self.exact = exact
+
+
+def refresh_law(access_text, query_text=None):
+    """f(inputHz, interlaced, switchWanted, displayHz, exactSource=False) -> (engaged, contentHz, keptHz) from production."""
+    if query_text is None:
+        query_text = read(REFRESH_QUERY)
+    matches = function_body(query_text, r"bool\s+RefreshRateMatches\s*\(\s*double\s+actualHz\s*,\s*double\s+targetHz\s*,\s*bool\s+exactSource\s*\)")
     handler = function_body(access_text, r"void\s+VpvHostAccess::OnRefreshSwitchDone\s*\(\s*void\s*\*\s*h\s*,")
-    if whole is None or handler is None:
+    if matches is None or handler is None:
         return None
-    is_whole = make_function("IsWholeMultiple", ["displayHz", "contentHz"], translate(whole, [], {}))
+    rate_matches = make_function("RefreshRateMatches", ["actualHz", "targetHz", "exactSource"], translate(matches, [], {}))
     lines = translate(handler, [r"FindImpl\s*\(", r"^if \( ?! ?s ?\) return$"], {
-        r"MonitorRefreshHz\s*\(\s*s->videoHwnd\s*\)": "monitorHz",
-        r"^s->SyncFallback\s*\(\s*FallbackCatalog\.?:?:?RefreshRate\s*\((\w+)\s*,\s*(\w+)\s*,\s*(\w+)\s*,.*\)\s*\)$":
+        r"MonitorExactRefreshHz\s*\(\s*s->videoHwnd\s*\)": "MonitorRefreshReading(monitorHz, monitorExact)",
+        r"MonitorRefreshReading\s*\{\s*\}": "MonitorRefreshReading(0.0, False)",
+        r"^s->SyncFallback\s*\(\s*FallbackCatalog\.?:?:?RefreshRate\s*\(([\w.]+)\s*,\s*([\w.]+)\s*,\s*([\w.]+)\s*,.*\)\s*\)$":
             r"DECIDE(\1, \2, \3)",
     })
     if not any(line.startswith("return (") for line in lines):
         return None
-    return make_function("OnRefreshSwitchDone", ["inputHz", "interlaced", "switchWanted", "monitorHz"], lines,
-                         {"IsWholeMultiple": is_whole})
+    return make_function(
+        "OnRefreshSwitchDone",
+        ["inputHz", "interlaced", "switchWanted", "monitorHz", "monitorExact=False"],
+        lines,
+        {"RefreshRateMatches": rate_matches, "MonitorRefreshReading": MonitorRefreshReading},
+    )
 
 
 class Loss:
@@ -197,21 +214,28 @@ class RefreshRateRowEngagesOnTheRealCondition(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.law = (refresh_law(read(ACCESS)),)   # a tuple: a plain function attribute would bind as a method
+        cls.law = (refresh_law(read(ACCESS), read(REFRESH_QUERY)),)   # a tuple: a plain function attribute would bind as a method
 
-    def engaged(self, input_hz, interlaced, wanted, display_hz):
-        self.assertIsNotNone(self.law[0], "OnRefreshSwitchDone / IsWholeMultiple not found or outside the readable subset")
-        return bool(self.law[0](input_hz, interlaced, wanted, display_hz)[0])
+    def engaged(self, input_hz, interlaced, wanted, display_hz, exact=False):
+        self.assertIsNotNone(self.law[0], "OnRefreshSwitchDone / RefreshRateMatches not found or outside the readable subset")
+        return bool(self.law[0](input_hz, interlaced, wanted, display_hz, exact)[0])
 
     def test_a_non_multiple_display_after_a_wanted_switch_engages(self):
         for content, display in ((24.0, 60.0), (25.0, 60.0), (30.0, 50.0), (23.976, 59.94), (50.0, 60.0)):
             ratio = display / content
             self.assertGreater(abs(ratio - round(ratio)), 0.02 * round(ratio), "case is a non-multiple by construction")
             self.assertTrue(self.engaged(content, False, True, display), (content, display))
+            self.assertTrue(self.engaged(content, False, True, display, exact=True), (content, display, "exact"))
 
     def test_a_whole_multiple_releases(self):
         for content, display in ((24.0, 48.0), (24.0, 120.0), (25.0, 50.0), (30.0, 60.0), (23.976, 24.0), (59.94, 60.0)):
-            self.assertFalse(self.engaged(content, False, True, display), (content, display))
+            self.assertFalse(self.engaged(content, False, True, display, exact=False), (content, display))
+        for content, display in ((24.0, 48.0), (24.0, 120.0), (25.0, 50.0), (30.0, 60.0),
+                                 (24000.0 / 1001.0, 48000.0 / 1001.0), (60000.0 / 1001.0, 60000.0 / 1001.0)):
+            self.assertFalse(self.engaged(content, False, True, display, exact=True), (content, display, "exact"))
+        # Exact DisplayConfig source rejects 1000/1001 NTSC partner mismatch (23.976 on 24.000, 59.94 on 60.000).
+        self.assertTrue(self.engaged(24000.0 / 1001.0, False, True, 24.0, exact=True), "exact 23.976 on 24.000 engages")
+        self.assertTrue(self.engaged(60000.0 / 1001.0, False, True, 60.0, exact=True), "exact 59.94 on 60.000 engages")
 
     def test_interlaced_content_counts_fields(self):
         self.assertFalse(self.engaged(29.97, True, True, 60.0), "59.94 fields on 60 Hz is a match")
@@ -344,23 +368,31 @@ class ReaderNegativeControls(unittest.TestCase):
             translate("const double x = a == b ? 1.0 : 2.0;", [], {})
 
     def test_a_wrong_refresh_law_is_caught(self):
-        good = ("namespace {\n bool IsWholeMultiple(double displayHz, double contentHz)\n {\n"
-                "  if (!(displayHz > 0.0) || !(contentHz > 0.0))\n   return true;\n"
-                "  const double ratio = displayHz / contentHz;\n  const double nearest = std::floor(ratio + 0.5);\n"
-                "  return nearest >= 1.0 && std::fabs(ratio - nearest) <= 0.02 * nearest;\n }\n}\n"
-                "void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)\n{\n"
+        query = ("bool RefreshRateMatches(double actualHz, double targetHz, bool exactSource)\n{\n"
+                 " if (!(actualHz > 0.0) || !(targetHz > 0.0) || !std::isfinite(actualHz) || !std::isfinite(targetHz))\n  return false;\n"
+                 " const double ratio = actualHz / targetHz;\n"
+                 " const double nearest = std::floor(ratio + 0.5);\n"
+                 " if (!(nearest >= 1.0))\n  return false;\n"
+                 " const double expectedHz = nearest * targetHz;\n"
+                 " constexpr double kExactRelativeTolerance = 0.5 / 1001.0;\n"
+                 " if (std::fabs(actualHz - expectedHz) <= kExactRelativeTolerance * expectedHz)\n  return true;\n"
+                 " if (exactSource)\n  return false;\n"
+                 " const double floored = std::floor(expectedHz);\n"
+                 " const double rounded = std::floor(expectedHz + 0.5);\n"
+                 " return std::fabs(actualHz - floored) <= 1e-6 || std::fabs(actualHz - rounded) <= 1e-6;\n}\n")
+        good = ("void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)\n{\n"
                 " ImplState* s = VpvHostStore::FindImpl(h);\n if (!s)\n  return;\n"
                 " const double contentHz = interlaced ? inputHz * 2.0 : inputHz;\n"
-                " const double keptHz = switchWanted ? MonitorRefreshHz(s->videoHwnd) : 0.0;\n"
-                " const bool kept = switchWanted && contentHz > 0.0 && keptHz > 0.0 && !IsWholeMultiple(keptHz, contentHz);\n"
-                " s->SyncFallback(FallbackCatalog::RefreshRate(kept, contentHz, keptHz, \"x\"));\n}\n")
-        f = refresh_law(good)
+                " const MonitorRefreshReading kept = switchWanted ? MonitorExactRefreshHz(s->videoHwnd) : MonitorRefreshReading{};\n"
+                " const bool mismatch = switchWanted && contentHz > 0.0 && kept.hz > 0.0 && !RefreshRateMatches(kept.hz, contentHz, kept.exact);\n"
+                " s->SyncFallback(FallbackCatalog::RefreshRate(mismatch, contentHz, kept.hz, \"x\"));\n}\n")
+        f = refresh_law(good, query)
         self.assertTrue(f(24.0, False, True, 60.0)[0])
         self.assertFalse(f(24.0, False, True, 48.0)[0])
-        bad = refresh_law(good.replace("&& !IsWholeMultiple", "&& IsWholeMultiple"))
+        bad = refresh_law(good.replace("&& !RefreshRateMatches", "&& RefreshRateMatches"), query)
         self.assertFalse(bad(24.0, False, True, 60.0)[0], "an inverted law gives the opposite answer")
         self.assertTrue(f(25.0, True, True, 75.0)[0], "50 fields on 75 Hz is kept")
-        fields = refresh_law(good.replace("inputHz * 2.0", "inputHz"))
+        fields = refresh_law(good.replace("inputHz * 2.0", "inputHz"), query)
         self.assertFalse(fields(25.0, True, True, 75.0)[0], "a law that ignores fields gives the opposite answer")
 
 

@@ -86,7 +86,7 @@ class RunComplianceTests(unittest.TestCase):
             _tool(r, "a.py", 0)
             rc, text = RC.run_all(r, self.TOOLS[:1])
             self.assertEqual(rc, 0, text)
-            self.assertIn("NOT CHECKED: F4, F10 (no checker exists)", text)
+            self.assertIn("NOT CHECKED: F1, F4, F10 (no checker exists)", text)
 
     def test_all_clean_is_zero(self):
         with tempfile.TemporaryDirectory() as r:
@@ -173,10 +173,10 @@ class RunComplianceTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertIn("doc 124 compliance summary (A1..H7):", text_ok)
             self.assertIn("A9    PASS", text_ok)
-            for pid in ("F4", "F10"):
+            for pid in ("F1", "F4", "F10"):
                 self.assertRegex(text_ok, r"(?m)^%s\s+NOT-CHECKED\b" % pid)
                 self.assertNotRegex(text_ok, r"(?m)^%s\s+(PASS|SKIP)" % pid)
-            self.assertIn("NOT CHECKED: F4, F10 (no checker exists)", text_ok)
+            self.assertIn("NOT CHECKED: F1, F4, F10 (no checker exists)", text_ok)
             self.assertNotIn("MISSING", text_ok)
             # slot_matrix does not take --root; verify --root was NOT injected.
             with open(os.path.join(r, "tools", "vpv_tests", "slot_matrix.py.args"), encoding="utf-8") as fh:

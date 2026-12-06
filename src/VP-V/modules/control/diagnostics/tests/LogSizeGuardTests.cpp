@@ -112,6 +112,28 @@ namespace LogSizeGuardTestsNs
 		RemoveDirectoryA(folder.c_str());
 	}
 
+	struct TempFolderGuard
+	{
+		std::string path;
+		explicit TempFolderGuard(const char* tag) : path(MakeTemporaryFolder(tag)) {}
+		~TempFolderGuard() { RemoveFolder(path); }
+		TempFolderGuard(const TempFolderGuard&) = delete;
+		TempFolderGuard& operator=(const TempFolderGuard&) = delete;
+	};
+
+	struct HandleGuard
+	{
+		HANDLE handle = INVALID_HANDLE_VALUE;
+		explicit HandleGuard(HANDLE h) : handle(h) {}
+		~HandleGuard()
+		{
+			if (handle != INVALID_HANDLE_VALUE && handle != nullptr)
+				CloseHandle(handle);
+		}
+		HandleGuard(const HandleGuard&) = delete;
+		HandleGuard& operator=(const HandleGuard&) = delete;
+	};
+
 	// Stand-in for Bill's DebugLog: producers, Shutdown (admission closed), Initialize (Rotate + header).
 	struct FakeLog
 	{
@@ -277,7 +299,8 @@ namespace LogSizeGuardTestsNs
 		// (a) Below the threshold nothing happens: no Shutdown, no Initialize, the file is untouched.
 		TEST_METHOD(BelowThresholdLeavesTheLogAlone)
 		{
-			const std::string folder = MakeTemporaryFolder("below");
+			TempFolderGuard folderGuard("below");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			log->OpenExisting();
 			FillPast(log, "seed", 512);
@@ -301,7 +324,8 @@ namespace LogSizeGuardTestsNs
 		// with the session header and carries one VP-V rollover line; Bill's indexed archive is untouched.
 		TEST_METHOD(AboveThresholdRollsToR1AndRestartsTheSession)
 		{
-			const std::string folder = MakeTemporaryFolder("above");
+			TempFolderGuard folderGuard("above");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			const std::string archive = log->path + ".0";
 			{
@@ -356,7 +380,8 @@ namespace LogSizeGuardTestsNs
 		// vp.log (directly or re-logged with the switch prefix), or counted as dropped. No deadlock.
 		TEST_METHOD(ProducersDuringTheSwitchAreKeptOrCounted)
 		{
-			const std::string folder = MakeTemporaryFolder("producers");
+			TempFolderGuard folderGuard("producers");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			log->shutdownPauseMs = 30;
 			log->OpenExisting();
@@ -449,7 +474,8 @@ namespace LogSizeGuardTestsNs
 		// (d) Negative control: with the guard disabled the log keeps growing past the threshold.
 		TEST_METHOD(DisabledGuardLetsTheLogGrow)
 		{
-			const std::string folder = MakeTemporaryFolder("disabled");
+			TempFolderGuard folderGuard("disabled");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			log->guard.SetEnabled(false);
 			log->OpenExisting();
@@ -475,7 +501,8 @@ namespace LogSizeGuardTestsNs
 		// contrast: the same log rolls as soon as the VP-V pathway is back.
 		TEST_METHOD(OriginalPathwayLetsTheLogGrowVpvPathwayRolls)
 		{
-			const std::string folder = MakeTemporaryFolder("original");
+			TempFolderGuard folderGuard("original");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			log->guard.SetOriginalPathway(true);
 			log->OpenExisting();
@@ -504,7 +531,8 @@ namespace LogSizeGuardTestsNs
 		// (e) Logging never initialised (Bill left it off): the guard does nothing and creates no file.
 		TEST_METHOD(LoggingNeverInitialisedDoesNothing)
 		{
-			const std::string folder = MakeTemporaryFolder("uninitialised");
+			TempFolderGuard folderGuard("uninitialised");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			log->initialised = false;
 
@@ -524,16 +552,17 @@ namespace LogSizeGuardTestsNs
 		// continues in a re-initialised session, and an immediate second check is held off (back-off).
 		TEST_METHOD(LockedPartReportsOnceLogsOnAndBacksOff)
 		{
-			const std::string folder = MakeTemporaryFolder("locked");
+			TempFolderGuard folderGuard("locked");
+			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
 			const std::string firstPart = Vpv::Diagnostics::LogRolloverPartPath(log->path, 1);
 			{
 				std::ofstream older(firstPart, std::ios::binary);
 				older << "older part\n";
 			}
-			HANDLE held = CreateFileA(firstPart.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-				OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-			Assert::IsTrue(held != INVALID_HANDLE_VALUE);
+			HandleGuard heldGuard(CreateFileA(firstPart.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+				OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+			Assert::IsTrue(heldGuard.handle != INVALID_HANDLE_VALUE);
 			log->OpenExisting();
 			FillPast(log, "seed", 4096);
 
@@ -571,9 +600,7 @@ namespace LogSizeGuardTestsNs
 			Assert::AreEqual(1, log->Shutdowns());
 			Assert::AreEqual(failureLines.size(), log->GuardLines().size(), L"no new failure lines while backing off");
 
-			CloseHandle(held);
 			log->Close();
-			RemoveFolder(folder);
 		}
 	};
 }

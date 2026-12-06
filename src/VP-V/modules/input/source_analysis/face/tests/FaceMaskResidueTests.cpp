@@ -117,7 +117,7 @@ namespace VideoProcessorTest
 			std::atomic<int> detectReturned{ 0 };
 			std::atomic<int> terminateCalls{ 0 };
 
-			void Release()
+			void Unblock()
 			{
 				{
 					std::lock_guard<std::mutex> lk(mu);
@@ -135,7 +135,7 @@ namespace VideoProcessorTest
 		// Releases the latch when a test leaves early (declared AFTER any producer it guards, so it runs first on unwinding).
 		struct ReleaseOnExit {
 			std::shared_ptr<Gate> gate;
-			~ReleaseOnExit() { gate->Release(); }
+			~ReleaseOnExit() { gate->Unblock(); }
 		};
 
 		class GatedDetector final : public FaceMask::DetectorInterface
@@ -252,7 +252,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(busy.engaged, L"a pending retire is visible in the Fallbacks line");
 			Assert::IsTrue(busy.reason.find("Faces: stopping (detector busy)") == 0, ResidueWide(busy.reason).c_str());
 
-			gate->Release();
+			gate->Unblock();
 			Assert::IsTrue(WaitUntil([&]() { return weak.expired(); }, kLiveness), L"after the latch opens the reaper destroys the producer");
 			Assert::AreEqual(0, gate->alive.load(), L"the injected detector is destroyed with the producer");
 			Assert::IsTrue(WaitUntil([&]() { return FaceMask::RetireStatus().pending == before.pending; }, kLiveness),
@@ -280,7 +280,7 @@ namespace VideoProcessorTest
 			const Clock::time_point t0 = Clock::now();
 			std::thread releaser([gate]() {
 				std::this_thread::sleep_for(kLatch);
-				gate->Release();
+				gate->Unblock();
 			});
 			prod->Stop();
 			const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0);
@@ -328,7 +328,7 @@ namespace VideoProcessorTest
 			std::this_thread::sleep_for(kRetireBound);
 			Assert::AreEqual(0, gate->detectReturned.load(), L"the injected Detect blocks until released or terminated");
 			Assert::AreEqual(0, gate->terminateCalls.load());
-			gate->Release();
+			gate->Unblock();
 			prod->Stop();
 			Assert::AreEqual(1, gate->detectReturned.load());
 		}
@@ -386,7 +386,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(WaitUntil([&]() { return gate->detectEntered.load() == 1; }, kLiveness), L"the run is in flight");
 
 			prod->Reset();   // resync while the run is in flight: that run is now superseded
-			gate->Release();
+			gate->Unblock();
 			Assert::IsTrue(WaitUntil([&]() { return gate->detectReturned.load() == 1; }, kLiveness), L"the superseded run finished");
 			prod->Stop();    // joins the worker: everything the superseded run would write is written
 
@@ -409,7 +409,7 @@ namespace VideoProcessorTest
 			prod->Offer(Valid64().View(1));
 			Assert::IsTrue(WaitUntil([&]() { return gate->detectEntered.load() == 1; }, kLiveness), L"the run is in flight");
 
-			gate->Release();
+			gate->Unblock();
 			Assert::IsTrue(WaitUntil([&]() { return gate->detectReturned.load() == 1; }, kLiveness), L"the run finished");
 			prod->Stop();
 
@@ -639,7 +639,7 @@ namespace VideoProcessorTest
 				{
 					BoundedReconcile r([&]() { h.GpuCreated(warp.Get()); });
 					inBound = r.ReturnedWithin(kRetireBound);
-					gate->Release();   // a joining reconcile finishes only now; joined before any Assert
+					gate->Unblock();   // a joining reconcile finishes only now; joined before any Assert
 					r.Join();
 					tookMs = r.TookMs();
 				}
@@ -678,7 +678,7 @@ namespace VideoProcessorTest
 				{
 					BoundedReconcile r([&]() { h.ApplySettings(); });
 					inBound = r.ReturnedWithin(kRetireBound);
-					gate->Release();
+					gate->Unblock();
 					r.Join();
 					tookMs = r.TookMs();
 				}

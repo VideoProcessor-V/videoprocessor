@@ -266,7 +266,7 @@ namespace VideoProcessorTest
 			std::atomic<bool> finished{ false };
 			std::atomic<int> secondRuns{ 0 };
 
-			void Release()
+			void Unblock()
 			{
 				{
 					std::lock_guard<std::mutex> lk(mu);
@@ -282,7 +282,7 @@ namespace VideoProcessorTest
 			~ReleaseJobGuard()
 			{
 				if (state)
-					state->Release();
+					state->Unblock();
 			}
 		};
 
@@ -691,7 +691,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1, makeContractCalls);
 
 			// Worker completes and publishes blob, but BEFORE Adopt it MUST STILL HOLD (Ready only after Adopt).
-			offJob->Release();
+			offJob->Unblock();
 			Assert::IsTrue(WaitFor([&]() {
 				return worker->Get(offKey) == NlsPipelinePreparation::Status::Ready;
 			}, kWaitBound));
@@ -758,7 +758,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(controller.Pending());
 			Assert::IsTrue(heldOn.fallback.engaged);
 
-			onJob->Release();
+			onJob->Unblock();
 			Assert::IsTrue(WaitFor([&]() {
 				return worker->Get(onKey) == NlsPipelinePreparation::Status::Ready;
 			}, kWaitBound));
@@ -1256,7 +1256,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(origAgain.fallbackChanged);
 				Assert::IsFalse(controller.Pending());
 
-				state->Release();
+				state->Unblock();
 				Assert::IsTrue(WaitFor([&]() { return state->finished.load(std::memory_order_acquire); }, kWaitBound));
 				std::this_thread::sleep_for(std::chrono::milliseconds(150));
 				Assert::AreEqual(0, state->secondRuns.load(std::memory_order_acquire),
@@ -1292,7 +1292,7 @@ namespace VideoProcessorTest
 					state->secondRuns.fetch_add(1, std::memory_order_acq_rel);
 					return true;
 				}));
-				state->Release();
+				state->Unblock();
 				Assert::IsTrue(WaitFor([&]() {
 					return worker->Get(kQueued) == NlsPipelinePreparation::Status::Ready;
 				}, kWaitBound), L"negative control: without EnterOriginalPathway the queued job runs");

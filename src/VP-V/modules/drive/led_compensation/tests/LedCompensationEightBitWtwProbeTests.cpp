@@ -109,6 +109,20 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "extended_ceiling", limits.ceiling));
 		}
 
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~TexGuard()
+			{
+				if (tex && gpu)
+					pl_tex_destroy(gpu, &tex);
+			}
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+		};
+
 		// The hook run directly on an unclamped RGBA32F texture (as LedCompensationWhiteBoundaryFullRangeBtbOnly...
 		// does): what the shader asks for, in float, for one input colour.
 		std::array<float, 3> EvaluateHook(TargetLutGpuFixture& fixture, const pl_hook* hook, const std::array<float, 3>& in)
@@ -160,7 +174,7 @@ namespace VideoProcessorTest
 			sp.format = fmt;
 			sp.sampleable = true;
 			sp.initial_data = rgba;
-			pl_tex src = pl_tex_create(gpu, &sp);
+			TexGuard srcGuard(gpu, pl_tex_create(gpu, &sp));
 			pl_tex_params dp{};
 			dp.w = 1;
 			dp.h = 1;
@@ -168,8 +182,8 @@ namespace VideoProcessorTest
 			dp.sampleable = true;
 			dp.renderable = true;
 			dp.host_readable = true;
-			pl_tex dst = pl_tex_create(gpu, &dp);
-			Assert::IsTrue(src != nullptr && dst != nullptr);
+			TexGuard dstGuard(gpu, pl_tex_create(gpu, &dp));
+			Assert::IsTrue(srcGuard.tex != nullptr && dstGuard.tex != nullptr);
 			pl_color_repr repr{};
 			repr.sys = PL_COLOR_SYSTEM_RGB;
 			repr.levels = PL_COLOR_LEVELS_FULL;
@@ -185,7 +199,7 @@ namespace VideoProcessorTest
 			hp.get_tex = getTex;
 			hp.priv = &pool;
 			hp.stage = PL_HOOK_PRE_OUTPUT;
-			hp.tex = src;
+			hp.tex = srcGuard.tex;
 			hp.rect = { 0.0f, 0.0f, 1.0f, 1.0f };
 			hp.src_rect = hp.rect;
 			hp.dst_rect = { 0, 0, 1, 1 };
@@ -196,14 +210,14 @@ namespace VideoProcessorTest
 			hp.components = 4;
 			pl_hook_res res = hook->hook(hook->priv, &hp);
 			Assert::IsFalse(res.failed, L"LED compensation.glsl hook execution failed");
-			pl_tex result = src;
+			pl_tex result = srcGuard.tex;
 			if (res.output == PL_HOOK_SIG_COLOR)
 			{
 				pl_dispatch_params run{};
 				run.shader = &res.sh;
-				run.target = dst;
+				run.target = dstGuard.tex;
 				Assert::IsTrue(pl_dispatch_finish(dispatch.dp, &run));
-				result = dst;
+				result = dstGuard.tex;
 			}
 			else if (res.output == PL_HOOK_SIG_TEX)
 				result = res.tex;
@@ -213,8 +227,6 @@ namespace VideoProcessorTest
 			download.tex = result;
 			download.ptr = out;
 			Assert::IsTrue(pl_tex_download(gpu, &download));
-			pl_tex_destroy(gpu, &src);
-			pl_tex_destroy(gpu, &dst);
 			return { { out[0], out[1], out[2] } };
 		}
 
@@ -253,18 +265,18 @@ namespace VideoProcessorTest
 			sp.format = sourceFormat;
 			sp.sampleable = true;
 			sp.initial_data = texels.data();
-			pl_tex source = pl_tex_create(gpu, &sp);
+			TexGuard sourceGuard(gpu, pl_tex_create(gpu, &sp));
 			pl_tex_params tp{};
 			tp.w = 2;
 			tp.h = 2;
 			tp.format = targetFormat;
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex target = pl_tex_create(gpu, &tp);
-			Assert::IsTrue(source != nullptr && target != nullptr);
-			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(source);
+			TexGuard targetGuard(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsTrue(sourceGuard.tex != nullptr && targetGuard.tex != nullptr);
+			pl_frame image = TargetLutGpuFixture::MakeRgbFrame(sourceGuard.tex);
 			image.repr.levels = PL_COLOR_LEVELS_LIMITED;
-			pl_frame output = TargetLutGpuFixture::MakeRgbFrame(target);
+			pl_frame output = TargetLutGpuFixture::MakeRgbFrame(targetGuard.tex);
 			output.repr = targetRepr;
 			pl_render_params params = pl_render_fast_params;
 			params.dither_params = nullptr;
@@ -275,11 +287,9 @@ namespace VideoProcessorTest
 			pl_gpu_finish(gpu);
 			uint32_t pixels[4] = {};
 			pl_tex_transfer_params download{};
-			download.tex = target;
+			download.tex = targetGuard.tex;
 			download.ptr = pixels;
 			Assert::IsTrue(pl_tex_download(gpu, &download));
-			pl_tex_destroy(gpu, &source);
-			pl_tex_destroy(gpu, &target);
 			return { { static_cast<int>(pixels[0] & 1023u), static_cast<int>((pixels[0] >> 10) & 1023u),
 				static_cast<int>((pixels[0] >> 20) & 1023u) } };
 		}
@@ -369,6 +379,24 @@ namespace VideoProcessorTest
 			Assert::IsTrue(worst <= bar, (L"PROBE O-3 REPRODUCED: channel " + std::to_wstring(worstChannel) +
 				L" written " + std::to_wstring(worst) + L" codes from what the shader asked (bar " + std::to_wstring(bar) +
 				L"): clipped alone, the hue tilts; " + report).c_str());
+
+			// Negative control (same input colour, same 8-bit limited render path, unprotected 10-bit host limits):
+			// proves the hue-tilting single-channel clip at code 254 occurs when 8-bit limits are not applied.
+			SetCompensationParameters(hook, ten, gain);
+			const std::array<float, 3> askedNaive = EvaluateHook(fixture, hook, signal);
+			const std::array<int, 3> writtenNaive = RenderEightBit(fixture, hooks, codes8, targetRepr);
+			double worstNaive = 0.0;
+			for (int c = 0; c < 3; ++c)
+			{
+				const double askedCode = 16.0 + 219.0 * askedNaive[c];
+				const double writtenCode = writtenNaive[c] / 4.0;
+				const double diff = std::abs(writtenCode - askedCode);
+				if (diff > worstNaive)
+					worstNaive = diff;
+			}
+			Assert::IsTrue(worstNaive > bar,
+				(L"negative control: 10-bit limits on the 8-bit path must reproduce the single-channel clip > bar (worstNaive " +
+					std::to_wstring(worstNaive) + L", bar " + std::to_wstring(bar) + L")").c_str());
 		}
 	};
 }

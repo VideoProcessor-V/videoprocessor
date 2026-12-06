@@ -14,6 +14,7 @@
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
+#include <VP-V/tests/support/VpvTestText.h>
 
 #include <cmath>
 #include <fstream>
@@ -32,10 +33,7 @@ namespace VpvRendererSettingsParseTest
 		// A value the parse cannot produce from any probe below: whether the profile value replaced it is visible.
 		const double kSentinel = 0.25;
 
-		std::wstring Wide(const std::string& text)
-		{
-			return std::wstring(text.begin(), text.end());
-		}
+		using VpvTestSupport::Wide;
 
 		// The host's rule, as LibplaceboVideoRenderer.cpp ParseDouble states it (the oracle of the parity check), plus
 		// the key's documented range 0..1 (VpvRendererSettings.cpp: "v >= 0.0 && v <= 1.0").

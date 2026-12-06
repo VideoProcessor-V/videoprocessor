@@ -6,8 +6,9 @@
 // host's order (the look-ahead walk of the queued frames, then the render's AutoFactor, then the frame's tile copy analysed),
 // and the per-frame look-ahead verdict and the engage frame are written with Logger::WriteMessage. The train runs it in the red
 // AND the green phase; the integrator compares the two logs (re-base timing on full-range input with source_resolution auto).
-// It asserts only invariants that hold before and after: the clip and ffmpeg are found (a missing one FAILS, never skips),
-// frames were decoded and analysed, and the look-ahead produced a verdict per walked frame.
+// Category Footage: gates ffmpeg and the clip via HardwarePrerequisites::RequireOrSkip(Kind::Footage, ...) (skips when absent
+// unless VP_TEST_REQUIRE_FOOTAGE=1 / VP_TEST_REQUIRE_HARDWARE=1, in which case it fails), and asserts only invariants that hold
+// before and after: frames were decoded and analysed, and the look-ahead produced a verdict per walked frame.
 //
 // The clip (made on this workstation from an existing D:\testclips source; media is never committed):
 //   D:\tools\ffmpeg\bin\ffmpeg.exe -y -v error -ss 120 -i "D:\testclips\tears_of_steel_src\x\tears_of_steel_1080p.mov" -t 60 -an
@@ -34,6 +35,7 @@
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <algorithm>
 #include <chrono>
@@ -61,6 +63,26 @@ namespace SourceResolutionClipMeasureTestsNs
 		const DWORD a = GetFileAttributesA(path);
 		return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
 	}
+
+	struct PipeCloser
+	{
+		FILE* pipe = nullptr;
+		explicit PipeCloser(FILE* p) : pipe(p) {}
+		~PipeCloser()
+		{
+			Close();
+		}
+		void Close()
+		{
+			if (pipe != nullptr)
+			{
+				_pclose(pipe);
+				pipe = nullptr;
+			}
+		}
+		PipeCloser(const PipeCloser&) = delete;
+		PipeCloser& operator=(const PipeCloser&) = delete;
+	};
 
 	using Frame = std::vector<uint16_t>;
 
@@ -95,14 +117,25 @@ namespace VideoProcessorTest
 	TEST_CLASS(SourceResolutionClipMeasureTests)
 	{
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(FullRangeLookAheadEngageTimingOnClip)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FullRangeLookAheadEngageTimingOnClip)
 		{
-			Assert::IsTrue(FileExists(kFfmpeg), L"ffmpeg not found at D:\\tools\\ffmpeg\\bin\\ffmpeg.exe (a missing tool FAILS)");
-			Assert::IsTrue(FileExists(kClip), L"the full-range clip is missing (see the ffmpeg command in this file's header; a missing clip FAILS)");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip",
+				FileExists(kFfmpeg),
+				"ffmpeg not found at D:\\tools\\ffmpeg\\bin\\ffmpeg.exe"))
+				return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"SourceResolutionClipMeasureTests::FullRangeLookAheadEngageTimingOnClip",
+				FileExists(kClip),
+				"full-range clip missing at D:\\testclips\\scratch\\srm-fullrange"))
+				return;
 			std::ostringstream cmd;
 			cmd << "\"\"" << kFfmpeg << "\" -v error -i \"" << kClip << "\" -an -vf extractplanes=y -pix_fmt gray10le -f rawvideo -\"";
-			FILE* pipe = _popen(cmd.str().c_str(), "rb");
-			Assert::IsNotNull(pipe, L"ffmpeg could not be started");
+			PipeCloser pipe(_popen(cmd.str().c_str(), "rb"));
+			Assert::IsNotNull(pipe.pipe, L"ffmpeg could not be started");
 
 			Monitor m;
 			m.SetSelection("auto");
@@ -140,7 +173,7 @@ namespace VideoProcessorTest
 				++rendered;
 			};
 			Frame frame(static_cast<size_t>(kWidth) * kHeight);
-			while (fread(frame.data(), sizeof(uint16_t), frame.size(), pipe) == frame.size())
+			while (fread(frame.data(), sizeof(uint16_t), frame.size(), pipe.pipe) == frame.size())
 			{
 				const uint64_t seq = ++decoded;
 				queue.emplace_back(seq, frame);
@@ -157,7 +190,7 @@ namespace VideoProcessorTest
 				}
 				if (queue.size() > depth) render();
 			}
-			_pclose(pipe);
+			pipe.Close();
 			while (!queue.empty()) render();
 			const SourceResolutionMonitor::Snapshot s = m.Read();
 			char summary[400];

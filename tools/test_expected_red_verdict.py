@@ -396,9 +396,11 @@ def summary(include_red=True):
             f.write(body)
         md = os.path.join(d, "summary.md")
         script = os.path.join(_root, "tools", "ci", "summarize_test_shards.ps1")
+        env = os.environ.copy()
+        env["PATH"] = os.path.dirname(os.path.abspath(sys.executable)) + os.pathsep + env.get("PATH", "")
         proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
                                "-Plan", plan_path, "-TrxDir", os.path.join(d, "trx"), "-Summary", md],
-                              capture_output=True, text=True, timeout=600, cwd=_root)
+                              capture_output=True, text=True, timeout=600, cwd=_root, env=env)
         text = ""
         if os.path.isfile(md):
             with open(md, encoding="utf-8-sig") as f:
@@ -412,8 +414,12 @@ def _load_manifest():
 
 
 class SummaryShowsTheLanes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.summary_result = summary()
+
     def test_summary_prints_the_expected_red_line_and_the_nine_names(self):
-        rc, text, log = summary()
+        rc, text, log = self.summary_result
         self.assertEqual(rc, 0, log)
         self.assertIn(LANE_LINE % 9, text)
         for name in NAMES:
@@ -424,7 +430,7 @@ class SummaryShowsTheLanes(unittest.TestCase):
     def test_summary_prints_the_parked_code_block(self):
         parked = sorted(e["value"] for e in _load_manifest() if e["category"] == "ParkedCode")
         self.assertGreaterEqual(len(parked), 30)
-        rc, text, log = summary()
+        rc, text, log = self.summary_result
         self.assertEqual(rc, 0, log)
         self.assertIn(PARKED_HEADER % len(parked), text)
         for name in parked:

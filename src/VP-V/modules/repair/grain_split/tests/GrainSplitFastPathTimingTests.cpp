@@ -20,10 +20,11 @@
 //   No picture change: the last frame of "after" and of "before" each lie within the derived FP32 budget of CheckV3Bound against
 //   GrainSplit::Compute (GrainSplitV3GpuShared.h; GrainSplitV3GpuTests.cpp MakeV3Budget, order- and FMA-independent), so they
 //   differ by at most its interval width per value; the bit-differing value count is logged.
-// Category GpuHardware: FAILS (never skips) without VP_TEST_GPU=hardware.
+// Category Bench: requires VP_TEST_BENCH=1 and VP_TEST_GPU=hardware via HardwarePrerequisites::RequireOrSkip.
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -139,6 +140,33 @@ namespace GrainSplitFastPathTimingNs
 		return c;
 	}
 
+	struct DispatchGuard
+	{
+		pl_dispatch dispatch = nullptr;
+		explicit DispatchGuard(pl_dispatch d) : dispatch(d) {}
+		~DispatchGuard()
+		{
+			if (dispatch)
+				pl_dispatch_destroy(&dispatch);
+		}
+		DispatchGuard(const DispatchGuard&) = delete;
+		DispatchGuard& operator=(const DispatchGuard&) = delete;
+	};
+
+	struct TexGuard
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~TexGuard()
+		{
+			if (tex && gpu)
+				pl_tex_destroy(gpu, &tex);
+		}
+		TexGuard(const TexGuard&) = delete;
+		TexGuard& operator=(const TexGuard&) = delete;
+	};
+
 	// One lane-form Splitter with its own output targets (the kernel's layout) and one timer per step.
 	struct Lane
 	{
@@ -229,12 +257,19 @@ TEST_CLASS(GrainSplitFastPathTimingTests)
 {
 public:
 	BEGIN_TEST_METHOD_ATTRIBUTE(LaneStats4KWhole32FasterThanChunkedAtSteadyClocks)
-		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(LaneStats4KWhole32FasterThanChunkedAtSteadyClocks)
 	{
 		using namespace GrainSplitFastPathTimingNs;
-		Assert::IsTrue(ExtendedRangeGpuProbe::OnHardwareGpu(), L"GpuHardware test: set VP_TEST_GPU=hardware (a WARP run is not this test)");
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+			"LaneStats4KWhole32FasterThanChunkedAtSteadyClocks",
+			HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+			return;
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+			"LaneStats4KWhole32FasterThanChunkedAtSteadyClocks",
+			ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
+			return;
 
 		// The comparison itself, on fixed numbers (independent of the GPU): a clear gap passes, a gap inside the noise and a
 		// null difference do not.
@@ -249,7 +284,8 @@ public:
 		TargetLutGpuFixture fixture;
 		Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo hardware test device");
 		pl_gpu gpu = fixture.Gpu();
-		pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+		DispatchGuard dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+		pl_dispatch dispatch = dispatchGuard.dispatch;
 		Assert::IsNotNull(dispatch, L"dispatch");
 
 		// The 4K lane pairing, derived from the lane law.
@@ -264,7 +300,8 @@ public:
 			L"the fixture upload uses the lane kernel's code unit");
 		const VpSkeleton::Dims dims{ uint32_t(w), uint32_t(h) };
 		const GrainSplit::Plane y = GrainSplitV3GpuShared::MakePlane(w, h, 1801u);
-		pl_tex plane = GrainSplitV3GpuShared::UploadLuma(gpu, y);
+		TexGuard planeGuard(gpu, GrainSplitV3GpuShared::UploadLuma(gpu, y));
+		pl_tex plane = planeGuard.tex;
 		Assert::IsNotNull(plane, L"4K upload");
 
 		for (Storage storage : { Storage::Compact, Storage::Full })
@@ -348,7 +385,5 @@ public:
 			Assert::AreEqual(static_cast<size_t>(0), rA.violations, (tag + L": Whole32 vs CPU law; first: " + Wide(rA.firstViolation)).c_str());
 			Assert::AreEqual(static_cast<size_t>(0), rB.violations, (tag + L": chunked vs CPU law; first: " + Wide(rB.firstViolation)).c_str());
 		}
-		pl_tex_destroy(gpu, &plane);
-		pl_dispatch_destroy(&dispatch);
 	}
 };

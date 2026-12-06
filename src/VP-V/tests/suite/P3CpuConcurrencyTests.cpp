@@ -773,6 +773,134 @@ namespace P3CpuConcurrencyTestsNs
 			const Vpv::Hub::CurrentFrame b2 = Vpv::Hub::CurrentFrameOf(hostB);
 			Assert::IsTrue(b2.host == hostB && b2.seq == 9, L"B is untouched by A's recreate");
 		}
+
+		// Multi-threaded seqlock tearing negative control: drives the exact same frame sequence into both
+		// production CurrentFrameTable (RecordCurrentFrame / CurrentFrameOf) and an unlocked NaiveNonSeqlockFrameRecord,
+		// proving cross-field tearing occurs without the seqlock version check while CurrentFrameTable suffers zero tears.
+		TEST_METHOD(CurrentFrameSeqlockNegativeControlProvesTearingWithoutVersionCheck)
+		{
+			namespace RE = RendererExtension;
+			// Naive unlocked multi-field frame record omitting the seqlock version check (negative control for CurrentFrameTable).
+			struct NaiveNonSeqlockFrameRecord
+			{
+				std::atomic<int64_t> seq{ -1 };
+				std::atomic<int64_t> nextSeq{ -1 };
+				std::atomic<int64_t> generation{ 0 };
+
+				void Write(int64_t s, StepFlag* midPause, StepFlag* resumePause)
+				{
+					seq.store(s, std::memory_order_relaxed);
+					if (midPause && resumePause)
+					{
+						midPause->Signal();
+						resumePause->Wait();
+					}
+					else if ((s & 31) == 0)
+					{
+						std::this_thread::yield();
+					}
+					nextSeq.store(s + 1, std::memory_order_relaxed);
+					generation.store(s * 3, std::memory_order_relaxed);
+				}
+
+				void Read(int64_t& outSeq, int64_t& outNextSeq, int64_t& outGeneration) const
+				{
+					outSeq = seq.load(std::memory_order_relaxed);
+					outNextSeq = nextSeq.load(std::memory_order_relaxed);
+					outGeneration = generation.load(std::memory_order_relaxed);
+				}
+			};
+			int hostTag = 0;
+			const void* host = &hostTag;
+			const void* hosts[1] = { host };
+			HubResetScope resetGuard(hosts, 1);
+
+			NaiveNonSeqlockFrameRecord naive;
+			StepFlag naiveMidWrite;
+			StepFlag naiveMidObserved;
+			std::atomic<bool> writerDone{ false };
+			std::atomic<uint64_t> seqlockReads{ 0u };
+			std::atomic<uint64_t> seqlockTears{ 0u };
+			std::atomic<uint64_t> naiveTears{ 0u };
+
+			// Seed frame 1 on both paths so readers observe valid initial records immediately.
+			{
+				RE::FrameContext c1;
+				c1.host = host;
+				c1.phase = RE::FramePhase::Entrance;
+				c1.seq = 1;
+				c1.nextSeq = 2;
+				c1.generation = 3;
+				Vpv::Hub::RecordCurrentFrame(c1);
+				naive.Write(1, nullptr, nullptr);
+			}
+
+			std::thread reader([&]() {
+				naiveMidWrite.Wait();
+				int64_t midSeq = -1;
+				int64_t midNext = -1;
+				int64_t midGen = 0;
+				naive.Read(midSeq, midNext, midGen);
+				if (midSeq >= 1 && (midNext != midSeq + 1 || midGen != midSeq * 3))
+					naiveTears.fetch_add(1u, std::memory_order_relaxed);
+				naiveMidObserved.Signal();
+
+				do
+				{
+					const Vpv::Hub::CurrentFrame cf = Vpv::Hub::CurrentFrameOf(host);
+					seqlockReads.fetch_add(1u, std::memory_order_release);
+					if (cf.Valid() && (cf.host != host || cf.nextSeq != cf.seq + 1 || cf.generation != cf.seq * 3))
+						seqlockTears.fetch_add(1u, std::memory_order_relaxed);
+
+					int64_t s = -1;
+					int64_t ns = -1;
+					int64_t g = 0;
+					naive.Read(s, ns, g);
+					if (s >= 1 && (ns != s + 1 || g != s * 3))
+						naiveTears.fetch_add(1u, std::memory_order_relaxed);
+				} while (!writerDone.load(std::memory_order_acquire));
+			});
+
+			int64_t nextSeqNum = 2;
+			for (; nextSeqNum <= 2000; ++nextSeqNum)
+			{
+				RE::FrameContext c;
+				c.host = host;
+				c.phase = RE::FramePhase::Entrance;
+				c.seq = nextSeqNum;
+				c.nextSeq = nextSeqNum + 1;
+				c.generation = nextSeqNum * 3;
+				Vpv::Hub::RecordCurrentFrame(c);
+				if (nextSeqNum == 2)
+					naive.Write(nextSeqNum, &naiveMidWrite, &naiveMidObserved);
+				else
+					naive.Write(nextSeqNum, nullptr, nullptr);
+			}
+			// Keep writing concurrently until the reader executes at least one CurrentFrameOf read (bounded by kLivenessBound).
+			const auto deadline = std::chrono::steady_clock::now() + kLivenessBound;
+			while (seqlockReads.load(std::memory_order_acquire) == 0u && std::chrono::steady_clock::now() < deadline)
+			{
+				RE::FrameContext c;
+				c.host = host;
+				c.phase = RE::FramePhase::Entrance;
+				c.seq = nextSeqNum;
+				c.nextSeq = nextSeqNum + 1;
+				c.generation = nextSeqNum * 3;
+				Vpv::Hub::RecordCurrentFrame(c);
+				naive.Write(nextSeqNum, nullptr, nullptr);
+				++nextSeqNum;
+				std::this_thread::yield();
+			}
+			writerDone.store(true, std::memory_order_release);
+			reader.join();
+
+			Assert::IsTrue(seqlockReads.load(std::memory_order_relaxed) > 0u,
+				L"reader thread must execute concurrent CurrentFrameTable reads");
+			Assert::AreEqual(uint64_t(0), seqlockTears.load(std::memory_order_relaxed),
+				L"production CurrentFrameTable seqlock must observe zero torn snapshots");
+			Assert::IsTrue(naiveTears.load(std::memory_order_relaxed) > 0u,
+				L"negative control: NaiveNonSeqlockFrameRecord without seqlock version check must observe tearing");
+		}
 	};
 
 	// =================================================================================================

@@ -225,7 +225,7 @@ try {
         $stage = Join-Path $copy 'artifacts\release\VideoProcessor-ptools'
         $wrapper = Join-Path $copy ('tools\' + $wrapperName)
 
-        function Invoke-Wrapper([string]$FaceRoot, [string[]]$InjectWhen) {
+        function Invoke-Wrapper([string]$FaceRoot) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
             $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $wrapper + '" -BuildRoot "' + $BuildRoot + '" -StageRoot "' +
                 $stage + '" -VcRedistPath "' + $VcRedistPath + '" -FaceModelRoot "' + $FaceRoot + '"'
@@ -239,24 +239,10 @@ try {
             $process = [Diagnostics.Process]::Start($info)
             $stdout = $process.StandardOutput.ReadToEndAsync()
             $stderr = $process.StandardError.ReadToEndAsync()
-            $injected = $false
-            while (-not $process.HasExited) {
-                if ($InjectWhen -and -not $injected) {
-                    foreach ($trigger in $InjectWhen) {
-                        if (Test-Path -LiteralPath (Join-Path $stage $trigger)) {
-                            [IO.File]::WriteAllText((Join-Path $stage 'PTOOLS-UNLISTED-EXTRA.txt'), 'not in any manifest')
-                            $injected = $true
-                            break
-                        }
-                    }
-                }
-                Start-Sleep -Milliseconds 2
-            }
             $process.WaitForExit()
             return [pscustomobject]@{
                 ExitCode = $process.ExitCode
                 Output = $stdout.Result + "`n" + $stderr.Result
-                Injected = $injected
             }
         }
 
@@ -266,7 +252,7 @@ try {
         }
 
         # R1.2 positive end-to-end.
-        $run = Invoke-Wrapper $faceDir @()
+        $run = Invoke-Wrapper $faceDir
         Check 'R1.2 the wrapper stages the release (exit 0)' {
             if ($run.ExitCode -ne 0) { throw "exit $($run.ExitCode): $($run.Output)" }
         }
@@ -355,7 +341,7 @@ try {
         $sigma = Join-Path $copy 'shaders\Temporal sigma-delta.glsl'
         $saved = [IO.File]::ReadAllBytes($sigma)
         Remove-Item -LiteralPath $sigma
-        $run = Invoke-Wrapper $faceDir @()
+        $run = Invoke-Wrapper $faceDir
         [IO.File]::WriteAllBytes($sigma, $saved)
         Check 'R1.3 an overlay shader missing on disk is refused, naming it' { Assert-Refused $run 'Temporal sigma-delta.glsl' }
 
@@ -364,14 +350,25 @@ try {
         $flipped = [byte[]]$saved.Clone()
         $flipped[$flipped.Length - 1] = $flipped[$flipped.Length - 1] -bxor 0xFF
         [IO.File]::WriteAllBytes($ort, $flipped)
-        $run = Invoke-Wrapper $faceDir @()
+        $run = Invoke-Wrapper $faceDir
         [IO.File]::WriteAllBytes($ort, $saved)
         Check 'R1.3 an onnxruntime.dll source altered by one byte is refused, naming it' { Assert-Refused $run 'onnxruntime.dll' }
 
-        $run = Invoke-Wrapper $faceDir @('onnxruntime.dll', 'DirectML.dll', 'VPV-RELEASE-OVERLAY.json',
-            'face_detection_yunet_2026may.onnx', 'shaders\Temporal sigma-delta.glsl')
+        # Deterministic unlisted-file negative control on the disposable $copy fixture: after Bill's package_release.ps1
+        # finishes its own verification, drop an unlisted file into $StageRoot so vpv_package_release.ps1's exact
+        # staged-set check must catch and refuse it without any racy cross-process polling loop.
+        $basePackager = Join-Path $copy 'tools\package_release.ps1'
+        $savedBasePackager = [IO.File]::ReadAllText($basePackager)
+        try {
+            [IO.File]::WriteAllText(
+                $basePackager,
+                $savedBasePackager + "`r`n[IO.File]::WriteAllText((Join-Path `$StageRoot 'PTOOLS-UNLISTED-EXTRA.txt'), 'not in any manifest')`r`n"
+            )
+            $run = Invoke-Wrapper $faceDir
+        } finally {
+            [IO.File]::WriteAllText($basePackager, $savedBasePackager)
+        }
         Check 'R1.3 an extra unlisted file in the stage is refused by the exact staged-set check, naming it' {
-            if (-not $run.Injected) { throw "the extra file was never injected (the wrapper staged no overlay file); output: $($run.Output)" }
             Assert-Refused $run 'PTOOLS-UNLISTED-EXTRA.txt'
         }
 
@@ -380,7 +377,7 @@ try {
         foreach ($name in $script:VpFaceModelFiles) {
             Copy-Item -LiteralPath (Join-Path $faceDir $name) -Destination (Join-Path $inside $name)
         }
-        $run = Invoke-Wrapper $inside @()
+        $run = Invoke-Wrapper $inside
         Remove-Item -LiteralPath $inside -Recurse -Force
         Check 'R1.3 a face model folder inside the repository is refused, naming it' {
             Assert-Refused $run 'face-model-inside-repo'
@@ -390,7 +387,7 @@ try {
         $license = Join-Path $copy 'LICENSE.txt'
         $saved = [IO.File]::ReadAllBytes($license)
         Remove-Item -LiteralPath $license
-        $run = Invoke-Wrapper $faceDir @()
+        $run = Invoke-Wrapper $faceDir
         [IO.File]::WriteAllBytes($license, $saved)
         Check 'R1.3 a package_release.ps1 failure propagates (not swallowed) and stops the wrapper' {
             Assert-Refused $run 'LICENSE.txt'
@@ -414,7 +411,7 @@ try {
         }
         $overlay.files = @($overlay.files) + @($escape)
         [IO.File]::WriteAllText($overlayPath, ($overlay | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
-        $run = Invoke-Wrapper $faceDir @()
+        $run = Invoke-Wrapper $faceDir
         [IO.File]::WriteAllBytes($overlayPath, $savedOverlay)
         Check 'R1.3 an overlay destination "..\x" is refused, naming it, and nothing lands outside the stage' {
             if ($run.ExitCode -eq 0) { throw "exit 0; output: $($run.Output)" }
