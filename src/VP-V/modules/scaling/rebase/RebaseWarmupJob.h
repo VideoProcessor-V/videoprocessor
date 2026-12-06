@@ -509,6 +509,13 @@ namespace VpRebaseWarmup
 				published->any.store(false, std::memory_order_release);
 			}
 			adopted.clear();
+			pending.store(false, std::memory_order_release);
+			gate = Gate();
+			inForce.Clear();
+			info = KeyInfo();
+			engaged = false;
+			lastStatus.clear();
+			submitHoldoff = 0.0;
 		}
 
 		// The settings seam ENTERING the Original pathway (refs/113 F2; owner E3: the host's per-frame call is gated in

@@ -810,12 +810,15 @@ namespace VpNets
 				if (error) *error = pr.error;
 				return false;
 			}
-			r.reset(new PlNetRunner());
+			std::unique_ptr<PlNetRunner> tmp(new PlNetRunner());
 			NetPrepareParams pp;
 			pp.intermediate = TexFormat::Rgba32f;
 			// The helpers carry no fingerprint: prepared directly (they are VP's own passes).
 			pr.package.fingerprint.intermediate = TexFormat::Rgba32f;
-			return r->Prepare(device, pr.package, pp, error);
+			if (!tmp->Prepare(device, pr.package, pp, error))
+				return false;
+			r = std::move(tmp);
+			return true;
 		};
 		if (!prepareHelper(lumaRunner, kLumaFromRgbPass, "vp_luma_from_rgb") || !prepareHelper(srcLumaRunner, kLumaFromRgbPass, "vp_luma_from_rgb_src") ||
 			!prepareHelper(deltaRunner, kRgbLumaDeltaPass, "vp_rgb_luma_delta"))

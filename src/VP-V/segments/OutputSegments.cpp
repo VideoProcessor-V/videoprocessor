@@ -1020,13 +1020,14 @@ namespace OutputSegments
 								m3 + cy * m6, m4 + cy * m7, m5 + cy * m8,
 								m6,           m7,           m8
 							};
-							bool allFinite = true;
-							for (int k = 0; k < 9; ++k)
+							double hfInvCheck[9] = {};
+							bool allFinite = DitherNeed::InvertHomography3x3(hf, hfInvCheck);
+							for (int k = 0; k < 9 && allFinite; ++k)
 							{
 								args.homography[k] = static_cast<float>(hf[k]);
 								if (!std::isfinite(args.homography[k])) allFinite = false;
 							}
-							args.hasHomography = allFinite;
+							args.hasHomography = allFinite && DitherNeed::InvertHomography3x3(args.homography, hfInvCheck);
 						}
 					}
 				}

@@ -218,10 +218,11 @@ groupshared uint gsTile[18][18];
 void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
 	bool useFilt = uState[S_FILT].x != 0;
-	if (gOnlyIfFilt != 0 && !useFilt) return;
+	bool live = (gOnlyIfFilt == 0) || useFilt;
 	double curK = useFilt ? gK * 0.0625L : gK;
 	double curMinGrad = useFilt ? gMinGradFilt : gMinGrad;
-	for (uint b0 = gi; b0 < 4096; b0 += 256) gsCandHist[b0] = 0;
+	if (live)
+		for (uint b0 = gi; b0 < 4096; b0 += 256) gsCandHist[b0] = 0;
 	GroupMemoryBarrierWithGroupSync();
 	if (gCandUntiled == 0)
 	{
@@ -230,62 +231,72 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 			{
 				int ox = (int)(gid.x * 64u + 16u * xa) - 1;
 				int oy = (int)(gid.y * 64u + 16u * ya) - 1;
-				for (uint idx = gi; idx < 324u; idx += 256u)
+				if (live)
 				{
-					uint tx = idx % 18u;
-					uint ty = idx / 18u;
-					int sx = ox + (int)tx;
-					int sy = oy + (int)ty;
-					gsTile[ty][tx] = (sx >= 0 && sy >= 0 && sx < (int)gW && sy < (int)gH)
-						? SampleCodeAInt(sx, sy, useFilt) : 0u;
+					for (uint idx = gi; idx < 324u; idx += 256u)
+					{
+						uint tx = idx % 18u;
+						uint ty = idx / 18u;
+						int sx = ox + (int)tx;
+						int sy = oy + (int)ty;
+						gsTile[ty][tx] = (sx >= 0 && sy >= 0 && sx < (int)gW && sy < (int)gH)
+							? SampleCodeAInt(sx, sy, useFilt) : 0u;
+					}
 				}
 				GroupMemoryBarrierWithGroupSync();
-				uint i = gid.x * 64u + tid.x + 16u * xa, j = gid.y * 64u + tid.y + 16u * ya;
-				if (i < gW && j < gH)
+				if (live)
 				{
-					uint bin = 0xFFFFu;
-					if (i >= 1 && j >= 1 && i + 1 < gW && j + 1 < gH)
+					uint i = gid.x * 64u + tid.x + 16u * xa, j = gid.y * 64u + tid.y + 16u * ya;
+					if (i < gW && j < gH)
 					{
-						int bx = sColBx[i], by = sRowBy[j];
-						if (bx >= 0 && by >= 0 && (gUseMask == 0 || sCell[(uint)by * gGridW + (uint)bx] != 0))
+						uint bin = 0xFFFFu;
+						if (i >= 1 && j >= 1 && i + 1 < gW && j + 1 < gH)
 						{
-							uint l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u];
-							uint t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
-							// integer sum, one multiply (= CandidateGradientCodes)
-							precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * curK;
-							if (mag >= curMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
-							if (bin != 0xFFFFu) InterlockedAdd(gsCandHist[bin], 1u);
+							int bx = sColBx[i], by = sRowBy[j];
+							if (bx >= 0 && by >= 0 && (gUseMask == 0 || sCell[(uint)by * gGridW + (uint)bx] != 0))
+							{
+								uint l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u];
+								uint t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
+								// integer sum, one multiply (= CandidateGradientCodes)
+								precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * curK;
+								if (mag >= curMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
+								if (bin != 0xFFFFu) InterlockedAdd(gsCandHist[bin], 1u);
+							}
 						}
+						uBin[j * gW + i] = bin;
 					}
-					uBin[j * gW + i] = bin;
 				}
 				GroupMemoryBarrierWithGroupSync();
 			}
 	}
 	else
 	{
-		for (uint ya2 = 0; ya2 < 4; ++ya2)
-			for (uint xa2 = 0; xa2 < 4; ++xa2)
-			{
-				uint i2 = gid.x * 64u + tid.x + 16u * xa2, j2 = gid.y * 64u + tid.y + 16u * ya2;
-				if (i2 >= gW || j2 >= gH) continue;
-				uint bin2 = 0xFFFFu;
-				if (i2 >= 1 && j2 >= 1 && i2 + 1 < gW && j2 + 1 < gH)
+		if (live)
+		{
+			for (uint ya2 = 0; ya2 < 4; ++ya2)
+				for (uint xa2 = 0; xa2 < 4; ++xa2)
 				{
-					int bx2 = sColBx[i2], by2 = sRowBy[j2];
-					if (bx2 >= 0 && by2 >= 0 && (gUseMask == 0 || sCell[(uint)by2 * gGridW + (uint)bx2] != 0))
+					uint i2 = gid.x * 64u + tid.x + 16u * xa2, j2 = gid.y * 64u + tid.y + 16u * ya2;
+					if (i2 >= gW || j2 >= gH) continue;
+					uint bin2 = 0xFFFFu;
+					if (i2 >= 1 && j2 >= 1 && i2 + 1 < gW && j2 + 1 < gH)
 					{
-						uint l2 = SampleCodeAInt((int)i2 - 1, (int)j2, useFilt), r2 = SampleCodeAInt((int)i2 + 1, (int)j2, useFilt);
-						uint t2 = SampleCodeAInt((int)i2, (int)j2 - 1, useFilt), d2 = SampleCodeAInt((int)i2, (int)j2 + 1, useFilt);
-						precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * curK;
-						if (mag2 >= curMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
-						if (bin2 != 0xFFFFu) InterlockedAdd(gsCandHist[bin2], 1u);
+						int bx2 = sColBx[i2], by2 = sRowBy[j2];
+						if (bx2 >= 0 && by2 >= 0 && (gUseMask == 0 || sCell[(uint)by2 * gGridW + (uint)bx2] != 0))
+						{
+							uint l2 = SampleCodeAInt((int)i2 - 1, (int)j2, useFilt), r2 = SampleCodeAInt((int)i2 + 1, (int)j2, useFilt);
+							uint t2 = SampleCodeAInt((int)i2, (int)j2 - 1, useFilt), d2 = SampleCodeAInt((int)i2, (int)j2 + 1, useFilt);
+							precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * curK;
+							if (mag2 >= curMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
+							if (bin2 != 0xFFFFu) InterlockedAdd(gsCandHist[bin2], 1u);
+						}
 					}
+					uBin[j2 * gW + i2] = bin2;
 				}
-				uBin[j2 * gW + i2] = bin2;
-			}
+		}
 		GroupMemoryBarrierWithGroupSync();
 	}
+	if (!live) return;
 	for (uint b1 = gi; b1 < 4096; b1 += 256)
 		if (gsCandHist[b1] != 0) InterlockedAdd(uHist[b1], gsCandHist[b1]);
 }
@@ -295,10 +306,11 @@ groupshared uint gsThrHist[4096];
 [numthreads(1024, 1, 1)]
 void CSThr(uint gi : SV_GroupIndex)
 {
-	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
-	for (uint b = gi; b < 4096; b += 1024) gsThrHist[b] = uHist[b];
+	bool live = (gOnlyIfFilt == 0) || (uState[S_FILT].x != 0);
+	if (live)
+		for (uint b = gi; b < 4096; b += 1024) gsThrHist[b] = uHist[b];
 	GroupMemoryBarrierWithGroupSync();
-	if (gi != 0) return;
+	if (gi != 0 || !live) return;
 	uint cand = 0;
 	for (uint k = 0; k < 4096; ++k) cand += gsThrHist[k];
 	uState[S_COUNTS] = uint2(cand, 0);
@@ -324,14 +336,14 @@ groupshared uint gsRowA, gsRowT;
 [numthreads(256, 1, 1)]
 void CSRowCount(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
-	bool live = uState[S_STOP].x == 0;
+	bool live = (gOnlyIfFilt == 0 || uState[S_FILT].x != 0) && (uState[S_STOP].x == 0);
 	uint j = gid.x;
 	if (gi == 0) { gsRowA = 0; gsRowT = 0; }
 	GroupMemoryBarrierWithGroupSync();
-	uint thr = uState[S_THR].x;
+	uint thr = live ? uState[S_THR].x : 0u;
 	uint a = 0, t = 0;
 	if (live)
+	{
 		for (uint i = gi; i < gW; i += 256)
 		{
 			uint b = tBin[j * gW + i];
@@ -339,8 +351,9 @@ void CSRowCount(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 			if (b > thr) ++a;
 			else if (b == thr) ++t;
 		}
-	InterlockedAdd(gsRowA, a);
-	InterlockedAdd(gsRowT, t);
+		InterlockedAdd(gsRowA, a);
+		InterlockedAdd(gsRowT, t);
+	}
 	GroupMemoryBarrierWithGroupSync();
 	if (gi == 0 && live) uRow[j] = uint4(gsRowA, gsRowT, 0, 0);
 }
@@ -351,8 +364,7 @@ groupshared uint gsPfxT[2304];
 [numthreads(1024, 1, 1)]
 void CSRowPrefix(uint gi : SV_GroupIndex)
 {
-	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
-	bool live = uState[S_STOP].x == 0;
+	bool live = (gOnlyIfFilt == 0 || uState[S_FILT].x != 0) && (uState[S_STOP].x == 0);
 	for (uint j0 = gi; j0 < gH; j0 += 1024)
 	{
 		uint4 r = live ? uRow[j0] : uint4(0, 0, 0, 0);
@@ -389,10 +401,9 @@ groupshared uint gsSegS[256];
 [numthreads(256, 1, 1)]
 void CSCompact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
-	bool live = uState[S_STOP].x == 0;
+	bool live = (gOnlyIfFilt == 0 || uState[S_FILT].x != 0) && (uState[S_STOP].x == 0);
 	uint j = gid.x;
-	uint thr = uState[S_THR].x;
+	uint thr = live ? uState[S_THR].x : 0u;
 	uint seg = (gW + 255) / 256;
 	uint i0 = min(gi * seg, gW), i1 = min(i0 + seg, gW);
 	uint a = 0, t = 0;
@@ -501,9 +512,9 @@ groupshared uint gsMedSel[8];   // 0 prefix hi, 1 prefix lo, 2 rank, 3 count, 4 
 [numthreads(1024, 1, 1)]
 void CSMedian(uint gi : SV_GroupIndex)
 {
-	if (gOnlyIfFilt != 0 && uState[S_FILT].x == 0) return;
 	uint2 fl0 = uState[S_FLAGS];
-	bool live = (gRawVerify != 0) ? (uState[S_FILT].x != 0 && fl0.x == 0 && fl0.y == 0) : (uState[S_STOP].x == 0);
+	bool filtOk = (gOnlyIfFilt == 0) || (uState[S_FILT].x != 0);
+	bool live = filtOk && ((gRawVerify != 0) ? (uState[S_FILT].x != 0 && fl0.x == 0 && fl0.y == 0) : (uState[S_STOP].x == 0));
 	uint n = uState[S_COUNTS].y;
 	if (gi == 0) { gsMedSel[0] = 0; gsMedSel[1] = 0; gsMedSel[3] = 0; gsMedSel[4] = 0; gsMedSel[5] = 0; gsMedSel[6] = 0; }
 	GroupMemoryBarrierWithGroupSync();
@@ -809,7 +820,7 @@ void CSSolve(uint gi : SV_GroupIndex)
 			else
 			{
 				Si[6] = 0.0L; Si[7] = 0.0L; Si[8] = 1.0L;
-				// Compose: Mul3(p, Si), then NormaliseH8 (result ignored, as Compose).
+				// Compose: Mul3(p, Si), then NormaliseH8 (failure marks degenerate, matching CPU Compose).
 				[unroll] for (uint r = 0; r < 3; ++r)
 					[unroll] for (uint c = 0; c < 3; ++c)
 						next[r * 3 + c] = p[r * 3 + 0] * Si[0 * 3 + c] + p[r * 3 + 1] * Si[1 * 3 + c] + p[r * 3 + 2] * Si[2 * 3 + c];
@@ -820,6 +831,8 @@ void CSSolve(uint gi : SV_GroupIndex)
 					[unroll] for (uint q = 0; q < 9; ++q) next[q] = next[q] * inv8;
 					next[8] = 1.0L;
 				}
+				else
+					degenerate = true;
 				if (!AllFinite9(next))
 					degenerate = true;
 			}

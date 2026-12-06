@@ -523,10 +523,11 @@ namespace VpMotion
 			if (producer)
 				producer->SetCameraConsumes(cameraWanted && !cameraGatedBase);
 			const MotionAhead::Producer::HintsState hs = producer ? producer->HintsShown() : MotionAhead::Producer::HintsState();
-			const bool sessionFailed = producer && cameraWanted && !cameraGatedBase && hs.camera == MotionAhead::CameraSessionState::Failed;
-			const std::string sessionError = sessionFailed ? producer->CameraSessionError() : std::string();
-			motionCameraSessionFailed = sessionFailed;
-			if (sessionFailed)
+			const bool sessionUnavailable = producer && cameraWanted && !cameraGatedBase &&
+				(hs.camera == MotionAhead::CameraSessionState::Failed || hs.camera == MotionAhead::CameraSessionState::Shed);
+			const std::string sessionError = sessionUnavailable ? producer->CameraSessionError() : std::string();
+			motionCameraSessionFailed = sessionUnavailable;
+			if (sessionUnavailable)
 			{
 				motionCameraGated = true;   // the camera fit has no pair without its own session: gated, shown (never the shared hinted pair)
 				motionCameraGateWhy = "camera fit needs its own optical-flow session: " + sessionError;
@@ -548,14 +549,14 @@ namespace VpMotion
 				motionHintsShown = shown;
 				motionCameraMsShown = cameraMs;
 				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn,
-					hs.camera == MotionAhead::CameraSessionState::Failed, cameraMs));
+					hs.camera == MotionAhead::CameraSessionState::Failed || hs.camera == MotionAhead::CameraSessionState::Shed, cameraMs));
 			}
 			// A camera seed the matcher could not make (its conversion failed) is shown on the same entry: the camera fit does not
 			// gate on it (the ahead pair may still serve), but the cause is never log-only.
-			const std::string seedError = (producer && cameraWanted && !cameraGatedBase && !sessionFailed && matcher_) ?
+			const std::string seedError = (producer && cameraWanted && !cameraGatedBase && !sessionUnavailable && matcher_) ?
 				matcher_->LiveCameraSeedError() : std::string();
-			const bool entryShown = sessionFailed || !seedError.empty();
-			const std::string entryError = sessionFailed ? sessionError :
+			const bool entryShown = sessionUnavailable || !seedError.empty();
+			const std::string entryError = sessionUnavailable ? sessionError :
 				(seedError.empty() ? std::string() : "the camera seed could not be made: " + seedError);
 			if (entryShown != motionCameraSessionShown || entryError != motionCameraSessionShownError)
 			{

@@ -32,12 +32,9 @@ namespace DitherNeed
 					motion->fieldTrust != nullptr && motion->fieldW > 0 && motion->fieldH > 0 &&
 					std::isfinite(motion->fieldPitchX) && std::isfinite(motion->fieldPitchY) &&
 					motion->fieldPitchX > 0.0f && motion->fieldPitchY > 0.0f && std::isfinite(motion->motionScale);
-				bool haveH = motion != nullptr && motion->hasHomography;
-				if (haveH)
-				{
-					for (int k = 0; k < 9; ++k)
-						if (!std::isfinite(motion->homography[k])) { haveH = false; break; }
-				}
+				double hInv[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
+				const bool haveH = motion != nullptr && motion->hasHomography &&
+					InvertHomography3x3(motion->homography, hInv);
 				const bool advect = !reset && (haveField || haveH) && a.grid.gw > 0 && a.grid.gh > 0 && a.grid.B > 0;
 				std::vector<T> prevState;
 				if (advect)
@@ -59,8 +56,8 @@ namespace DitherNeed
 						const int by = static_cast<int>(i / static_cast<size_t>(a.grid.gw));
 						const T cpx = (T(bx) + T(0.5)) * T(a.grid.B);
 						const T cpy = (T(by) + T(0.5)) * T(a.grid.B);
-						T vx = T(0), vy = T(0);
-						bool haveV = false;
+						T prevPxX = T(0), prevPxY = T(0);
+						bool havePrev = false;
 						if (haveField)
 						{
 							const int mx = (std::min)((std::max)(static_cast<int>(std::floor(cpx / T(motion->fieldPitchX))), 0), motion->fieldW - 1);
@@ -68,28 +65,34 @@ namespace DitherNeed
 							const size_t mi = static_cast<size_t>(my) * static_cast<size_t>(motion->fieldW) + static_cast<size_t>(mx);
 							if (motion->fieldTrust[mi] > 0.5f)
 							{
-								vx = T(motion->fieldVx[mi]) * T(motion->motionScale);
-								vy = T(motion->fieldVy[mi]) * T(motion->motionScale);
-								haveV = true;
+								const T vx = T(motion->fieldVx[mi]) * T(motion->motionScale);
+								const T vy = T(motion->fieldVy[mi]) * T(motion->motionScale);
+								prevPxX = cpx - vx;
+								prevPxY = cpy - vy;
+								havePrev = true;
 							}
 						}
-						if (!haveV && haveH)
+						if (!havePrev && haveH)
 						{
-							const float* h = motion->homography;
-							const T hx = T(h[0]) * cpx + T(h[1]) * cpy + T(h[2]);
-							const T hy = T(h[3]) * cpx + T(h[4]) * cpy + T(h[5]);
-							const T hw = T(h[6]) * cpx + T(h[7]) * cpy + T(h[8]);
+							// Exact backward map prev = H^{-1}(cp) for translation, zoom, rotation, and perspective.
+							const T hx = T(hInv[0]) * cpx + T(hInv[1]) * cpy + T(hInv[2]);
+							const T hy = T(hInv[3]) * cpx + T(hInv[4]) * cpy + T(hInv[5]);
+							const T hw = T(hInv[6]) * cpx + T(hInv[7]) * cpy + T(hInv[8]);
 							if (hw > T(1e-6))
 							{
-								vx = hx / hw - cpx;
-								vy = hy / hw - cpy;
-								haveV = true;
+								prevPxX = hx / hw;
+								prevPxY = hy / hw;
+								havePrev = true;
+							}
+							else
+							{
+								borderReveal = true;
 							}
 						}
-						if (haveV)
+						if (havePrev)
 						{
-							const T pbx = (cpx - vx) / T(a.grid.B) - T(0.5);
-							const T pby = (cpy - vy) / T(a.grid.B) - T(0.5);
+							const T pbx = prevPxX / T(a.grid.B) - T(0.5);
+							const T pby = prevPxY / T(a.grid.B) - T(0.5);
 							if (pbx >= T(0) && pbx <= T(a.grid.gw - 1) && pby >= T(0) && pby <= T(a.grid.gh - 1))
 							{
 								const T fx0 = std::floor(pbx), fy0 = std::floor(pby);

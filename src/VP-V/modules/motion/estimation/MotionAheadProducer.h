@@ -69,8 +69,9 @@ namespace MotionAhead
 	// The camera stream's own NVOF session: NotWanted (the camera fit does not consume pairs: no session, no extra work), Opening
 	// (wanted, the worker has not tried yet: one more state than the contract's three, never shown as a failure), Open, Failed
 	// (wanted but the second session could not open or died: visible, VectorEngine gates the camera fit and shows
-	// FallbackCatalog::NvofCameraSession; the shared stream is unaffected).
-	enum class CameraSessionState { NotWanted, Open, Failed, Opening };
+	// FallbackCatalog::NvofCameraSession; the shared stream is unaffected), Shed (released while the VRAM governor sheds
+	// kUserNvofCamera: visible, gated, and automatically reopened once the governor clears the shed grant).
+	enum class CameraSessionState { NotWanted, Open, Failed, Opening, Shed };
 
 	// One pair's engine output: S10.5 vectors per 4x4 half-size pixels (the
 	// engine's R16G16_SINT layout, x then y), forward (from -> to) and backward,

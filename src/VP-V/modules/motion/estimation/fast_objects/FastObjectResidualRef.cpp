@@ -1237,8 +1237,9 @@ namespace FastObjects
 					{
 						const size_t cidx = static_cast<size_t>(chy) * static_cast<size_t>(chromaW) + static_cast<size_t>(chx);
 						const double curCb = static_cast<double>(in.cbCur[cidx]);
-						const double prevCb = ApplyFadeNorm(BilinearSafe(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY), in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev);
-						const double nextCb = ApplyFadeNorm(BilinearSafe(in.cbNext, chromaW, chromaH, cNextX, cNextY), in.fadeNext, in.fadeGainNext, in.fadeOffsetNext);
+						// Zero-centered planar chroma has neutral = 0, so its fade offset neutral*(1 - g) is 0.0 (never luma's fadeOffset).
+						const double prevCb = ApplyFadeNorm(BilinearSafe(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY), in.fadePrev, in.fadeGainPrev, 0.0);
+						const double nextCb = ApplyFadeNorm(BilinearSafe(in.cbNext, chromaW, chromaH, cNextX, cNextY), in.fadeNext, in.fadeGainNext, 0.0);
 						const double dmCb = curCb - prevCb;
 						const double dpCb = curCb - nextCb;
 						ws.signedResCb[idx] = static_cast<float>(SamePolarityResidual(dmCb, dpCb));
@@ -1247,8 +1248,8 @@ namespace FastObjects
 						ws.bilinErrCb[idx] = static_cast<float>(std::fmin(bPrevCb, bNextCb));
 
 						const double curCr = static_cast<double>(in.crCur[cidx]);
-						const double prevCr = ApplyFadeNorm(BilinearSafe(in.crPrev, chromaW, chromaH, cPrevX, cPrevY), in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev);
-						const double nextCr = ApplyFadeNorm(BilinearSafe(in.crNext, chromaW, chromaH, cNextX, cNextY), in.fadeNext, in.fadeGainNext, in.fadeOffsetNext);
+						const double prevCr = ApplyFadeNorm(BilinearSafe(in.crPrev, chromaW, chromaH, cPrevX, cPrevY), in.fadePrev, in.fadeGainPrev, 0.0);
+						const double nextCr = ApplyFadeNorm(BilinearSafe(in.crNext, chromaW, chromaH, cNextX, cNextY), in.fadeNext, in.fadeGainNext, 0.0);
 						const double dmCr = curCr - prevCr;
 						const double dpCr = curCr - nextCr;
 						ws.signedResCr[idx] = static_cast<float>(SamePolarityResidual(dmCr, dpCr));

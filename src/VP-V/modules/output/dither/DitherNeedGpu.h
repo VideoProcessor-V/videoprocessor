@@ -217,15 +217,25 @@ namespace DitherNeed
 					a.motionField->params.w > 0 && a.motionField->params.h > 0 &&
 					std::isfinite(a.fieldPitch[0]) && std::isfinite(a.fieldPitch[1]) &&
 					a.fieldPitch[0] > 0.0f && a.fieldPitch[1] > 0.0f && std::isfinite(a.motionScale);
-				bool useHomography = a.hasHomography;
+				double hInvD[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
+				bool useHomography = a.hasHomography && InvertHomography3x3(a.homography, hInvD);
+				float h0[3] = { 1.0f, 0.0f, 0.0f };
+				float h1[3] = { 0.0f, 1.0f, 0.0f };
+				float h2[3] = { 0.0f, 0.0f, 1.0f };
 				if (useHomography)
 				{
-					for (int i = 0; i < 9; ++i)
-						if (!std::isfinite(a.homography[i])) { useHomography = false; break; }
+					h0[0] = static_cast<float>(hInvD[0]); h0[1] = static_cast<float>(hInvD[1]); h0[2] = static_cast<float>(hInvD[2]);
+					h1[0] = static_cast<float>(hInvD[3]); h1[1] = static_cast<float>(hInvD[4]); h1[2] = static_cast<float>(hInvD[5]);
+					h2[0] = static_cast<float>(hInvD[6]); h2[1] = static_cast<float>(hInvD[7]); h2[2] = static_cast<float>(hInvD[8]);
+					for (int i = 0; i < 3; ++i)
+					{
+						if (!std::isfinite(h0[i]) || !std::isfinite(h1[i]) || !std::isfinite(h2[i]))
+						{
+							useHomography = false;
+							break;
+						}
+					}
 				}
-				const float h0[3] = { a.homography[0], a.homography[1], a.homography[2] };
-				const float h1[3] = { a.homography[3], a.homography[4], a.homography[5] };
-				const float h2[3] = { a.homography[6], a.homography[7], a.homography[8] };
 				pl_shader_var vars[16];
 				int nvars = 0;
 				vars[nvars++] = { pl_var_ivec2("re_grid"), grid, true };

@@ -346,6 +346,7 @@ namespace DitherNeed
 	};
 
 	// W4-6.5 (T2#2): optional P3 motion field and P7 projective homography for CPU MapT temporal state advection.
+	// `homography` is the forward frame-pixel homography H (prev -> cur, row-major 3x3); advection evaluates H^{-1}(cp).
 	struct MotionAdvection
 	{
 		const float* fieldVx = nullptr;
@@ -357,6 +358,70 @@ namespace DitherNeed
 		float homography[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 		bool hasHomography = false;
 	};
+
+	// Exact 3x3 homography inverse in double (rejects non-finite / singular matrices using the same
+	// 1e-14 * maxAbs^3 numerical singularity guard as GlobalModelGeometry::Invert).
+	inline bool InvertHomography3x3(const double a[9], double inv[9])
+	{
+		double maxAbs = 0.0;
+		for (int i = 0; i < 9; ++i)
+		{
+			if (!std::isfinite(a[i]))
+				return false;
+			const double ab = std::fabs(a[i]);
+			if (ab > maxAbs) maxAbs = ab;
+		}
+		if (!(maxAbs > 0.0))
+			return false;
+		const double c00 = a[4] * a[8] - a[5] * a[7];
+		const double c01 = a[5] * a[6] - a[3] * a[8];
+		const double c02 = a[3] * a[7] - a[4] * a[6];
+		const double det = a[0] * c00 + a[1] * c01 + a[2] * c02;
+		if (!std::isfinite(det) || !(std::fabs(det) > 1e-14 * maxAbs * maxAbs * maxAbs))
+			return false;
+		const double id = 1.0 / det;
+		inv[0] = c00 * id;
+		inv[1] = (a[2] * a[7] - a[1] * a[8]) * id;
+		inv[2] = (a[1] * a[5] - a[2] * a[4]) * id;
+		inv[3] = c01 * id;
+		inv[4] = (a[0] * a[8] - a[2] * a[6]) * id;
+		inv[5] = (a[2] * a[3] - a[0] * a[5]) * id;
+		inv[6] = c02 * id;
+		inv[7] = (a[1] * a[6] - a[0] * a[7]) * id;
+		inv[8] = (a[0] * a[4] - a[1] * a[3]) * id;
+		double invMax = 0.0;
+		for (int i = 0; i < 9; ++i)
+		{
+			if (!std::isfinite(inv[i]))
+				return false;
+			const double ab = std::fabs(inv[i]);
+			if (ab > invMax) invMax = ab;
+		}
+		if (!(invMax > 0.0))
+			return false;
+		// Normalize homogeneous magnitude by positive |inv[8]| to preserve projective chirality (sign of hw).
+		const double abs8 = std::fabs(inv[8]);
+		if (abs8 > 1e-12 * invMax)
+		{
+			const double s = 1.0 / abs8;
+			for (int i = 0; i < 9; ++i)
+			{
+				inv[i] *= s;
+				if (!std::isfinite(inv[i]))
+					return false;
+			}
+			inv[8] = inv[8] >= 0.0 ? 1.0 : -1.0;
+		}
+		return true;
+	}
+
+	inline bool InvertHomography3x3(const float h[9], double inv[9])
+	{
+		double a[9];
+		for (int i = 0; i < 9; ++i)
+			a[i] = static_cast<double>(h[i]);
+		return InvertHomography3x3(a, inv);
+	}
 
 	namespace detail
 	{

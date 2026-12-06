@@ -1438,10 +1438,22 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						bool allBands = true;
 						for (int chan = 0; chan < bandCount && allBands; ++chan)
 						{
+							int logical = 0;
+							if (rgbPlane)
+							{
+								logical = source.planes[0].component_mapping[chan];
+								if (logical < 0 || logical > 2)
+								{
+									++bandMemoFallbacks;
+									bandFbReason = "RGB plane component_mapping is missing R/G/B channel";
+									allBands = false;
+									break;
+								}
+							}
 							VpUnit::BandMemo::BandKey key;
 							key.resolution = VpUnit::BandMemo::Stage::Half;
 							key.pipelineStage = planeStage;
-							key.plane = static_cast<uint8_t>(rgbPlane ? chan : 0);
+							key.plane = static_cast<uint8_t>(rgbPlane ? logical : 0);
 							key.width = static_cast<uint32_t>(hw);
 							key.height = static_cast<uint32_t>(hh);
 							key.sigmaPx = VpUnit::BandFromBase::kSigmaLow * splitScale;

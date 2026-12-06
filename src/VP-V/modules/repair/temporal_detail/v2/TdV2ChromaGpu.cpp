@@ -1354,6 +1354,37 @@ if (!canCacheSingle)
 
 int fullMaskH = (K > 0) ? ((1 << K) - 1) : 0;
 int anyGate = cellGateMaskL | cellGateMaskMH;
+ivec4 cHalfActive = ivec4(int(round(u_chax0)), int(round(u_chay0)), int(round(u_chax1)), int(round(u_chay1)));
+
+// Per-cell local DC pedestal (uniform across all threads in the workgroup) subtracted before squaring
+// so float32 cell L-band variance (cE3v / rE3v) does not suffer catastrophic cancellation on 16-bit chroma.
+vec2 curLPed = vec2(0.0);
+vec2 refLPed0 = vec2(0.0), refLPed1 = vec2(0.0), refLPed2 = vec2(0.0);
+if (cx0 < cx1 && cy0 < cy1)
+{
+    ivec2 pedPt = ivec2((cx0 + cx1) >> 1, (cy0 + cy1) >> 1);
+    vec2 cp0 = td_ch_fetch_l(cur_l, pedPt, cHalfActive);
+    if (!td_is_bad(cp0.x) && !td_is_bad(cp0.y)) curLPed = cp0;
+    if (needAutoFocus)
+    {
+        uint pedFl = uint(round(texelFetch(ref_flags, pedPt, 0).x * 65535.0));
+        if (K > 0)
+        {
+            vec2 rp = ((td_unpack_ref_flags(pedFl, 0) & 1) != 0) ? td_ch_fetch_l(ref_l_0, pedPt, cHalfActive) : curLPed;
+            refLPed0 = (!td_is_bad(rp.x) && !td_is_bad(rp.y)) ? rp : curLPed;
+        }
+        if (K > 1)
+        {
+            vec2 rp = ((td_unpack_ref_flags(pedFl, 1) & 1) != 0) ? td_ch_fetch_l(ref_l_1, pedPt, cHalfActive) : curLPed;
+            refLPed1 = (!td_is_bad(rp.x) && !td_is_bad(rp.y)) ? rp : curLPed;
+        }
+        if (K > 2)
+        {
+            vec2 rp = ((td_unpack_ref_flags(pedFl, 2) & 1) != 0) ? td_ch_fetch_l(ref_l_2, pedPt, cHalfActive) : curLPed;
+            refLPed2 = (!td_is_bad(rp.x) && !td_is_bad(rp.y)) ? rp : curLPed;
+        }
+    }
+}
 
 for (int sy = 0; sy < subY; ++sy)
 {
@@ -1368,7 +1399,6 @@ for (int sy = 0; sy < subY; ++sy)
         int ox = sx * 8 + lx;
         int py = cellStartY + oy;
         int px = cellStartX + ox;
-        ivec4 cHalfActive = ivec4(int(round(u_chax0)), int(round(u_chay0)), int(round(u_chax1)), int(round(u_chay1)));
 #if defined(TD_CHECKERBOARD_STATS) && TD_CHECKERBOARD_STATS
         bool cbTake = (((ox ^ oy) & 1) == 0);
 #else
@@ -1398,7 +1428,7 @@ for (int sy = 0; sy < subY; ++sy)
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
                 cMHp.xy = cMHp.xy - cLp;
 #endif
-                if (!td_is_bad(cLp.x) && !td_is_bad(cLp.y)) { curLSum += cLp; curL2Sum += cLp * cLp; }
+                if (!td_is_bad(cLp.x) && !td_is_bad(cLp.y)) { vec2 dL = cLp - curLPed; curLSum += dL; curL2Sum += dL * dL; }
                 if (!td_is_bad(cMHp.x) && !td_is_bad(cMHp.y)) curMidE += cMHp.xy * cMHp.xy;
                 if (!td_is_bad(cMHp.z) && !td_is_bad(cMHp.w)) curFineE += cMHp.zw * cMHp.zw;
                 activeCnt += 1.0;
@@ -1430,7 +1460,7 @@ for (int sy = 0; sy < subY; ++sy)
                             if (!td_is_bad(rMH0.x) && !td_is_bad(rMH0.y)) refMidE0 += rMH0.xy * rMH0.xy;
                             if (!td_is_bad(rMH0.z) && !td_is_bad(rMH0.w)) refFineE0 += rMH0.zw * rMH0.zw;
                         }
-                        if (needAutoFocus && !td_is_bad(rL0.x) && !td_is_bad(rL0.y)) { refLSum0 += rL0; refL2Sum0 += rL0 * rL0; }
+                        if (needAutoFocus && !td_is_bad(rL0.x) && !td_is_bad(rL0.y)) { vec2 dL = rL0 - refLPed0; refLSum0 += dL; refL2Sum0 += dL * dL; }
                     }
                     if ((fl & 2) != 0) borderCnt += 1.0;
                     if ((fl & 4) != 0) badMask |= 1u;
@@ -1457,7 +1487,7 @@ for (int sy = 0; sy < subY; ++sy)
                             if (!td_is_bad(rMH1.x) && !td_is_bad(rMH1.y)) refMidE1 += rMH1.xy * rMH1.xy;
                             if (!td_is_bad(rMH1.z) && !td_is_bad(rMH1.w)) refFineE1 += rMH1.zw * rMH1.zw;
                         }
-                        if (needAutoFocus && !td_is_bad(rL1.x) && !td_is_bad(rL1.y)) { refLSum1 += rL1; refL2Sum1 += rL1 * rL1; }
+                        if (needAutoFocus && !td_is_bad(rL1.x) && !td_is_bad(rL1.y)) { vec2 dL = rL1 - refLPed1; refLSum1 += dL; refL2Sum1 += dL * dL; }
                     }
                     if ((fl & 2) != 0) borderCnt += 1.0;
                     if ((fl & 4) != 0) badMask |= 2u;
@@ -1484,7 +1514,7 @@ for (int sy = 0; sy < subY; ++sy)
                             if (!td_is_bad(rMH2.x) && !td_is_bad(rMH2.y)) refMidE2 += rMH2.xy * rMH2.xy;
                             if (!td_is_bad(rMH2.z) && !td_is_bad(rMH2.w)) refFineE2 += rMH2.zw * rMH2.zw;
                         }
-                        if (needAutoFocus && !td_is_bad(rL2.x) && !td_is_bad(rL2.y)) { refLSum2 += rL2; refL2Sum2 += rL2 * rL2; }
+                        if (needAutoFocus && !td_is_bad(rL2.x) && !td_is_bad(rL2.y)) { vec2 dL = rL2 - refLPed2; refLSum2 += dL; refL2Sum2 += dL * dL; }
                     }
                     if ((fl & 2) != 0) borderCnt += 1.0;
                     if ((fl & 4) != 0) badMask |= 4u;

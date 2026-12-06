@@ -737,14 +737,26 @@ namespace CameraLink
 			// after reserving it again: pairSeconds - 2 x elapsed (<= 0: one non-blocking poll, no wait). No known period: no wait.
 			// An injected device (the tests' seam) waits (deterministic results) unless gpuCollectBudgetOverrideSeconds is set.
 			const auto jobStart = std::chrono::steady_clock::now();
-			const double period = m_lastPairSeconds;
+			const double jobPairSeconds = job.facts.pairSeconds;
+			const int uniqueFramesBetween = job.uniqueFramesBetween;
+			const bool haveTimestamps = job.haveTimestamps;
+			const double tsFrom = job.tsFrom;
+			const double tsTo = job.tsTo;
 			const bool overridden = m_env.gpuCollectBudgetOverrideSeconds >= 0;
 			const bool blocking = m_env.gpuDeviceFactory && !overridden;
 			const double overrideBudget = m_env.gpuCollectBudgetOverrideSeconds;
-			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq, jobStart, period, overridden, blocking, overrideBudget](
+			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq, jobStart,
+				jobPairSeconds, uniqueFramesBetween, haveTimestamps, tsFrom, tsTo, overridden, blocking, overrideBudget](
 				const CameraModel::Params& model, const CameraModel::LumaPairView& luma,
 				const CameraModel::Rect& picture, const CameraModel::InlierMask& mask,
 				CameraModel::RefineResult& out) -> bool {
+				// Compute pair period after CameraFitProducer::Consume(job) has latched m_producer.Timing().
+				const double measured = jobPairSeconds > 0
+					? jobPairSeconds
+					: m_producer.Timing().Seconds(uniqueFramesBetween, haveTimestamps, tsFrom, tsTo);
+				if (measured > 0)
+					m_lastPairSeconds = measured;
+				const double period = measured > 0 ? measured : m_lastPairSeconds;
 				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - jobStart).count();
 				const double budget = overridden ? overrideBudget : period - 2.0 * elapsed;
 				return RunGpuPhotometric(fromSeq, toSeq, budget, blocking, model, luma, picture, mask, out);

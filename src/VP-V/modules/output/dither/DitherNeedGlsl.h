@@ -104,32 +104,35 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
         // W4-6.5 (T2#2): P3/P7 motion advection of temporal one-pole state dn_prev.
         if (dn_reset == 0) {
             vec2 cp = (vec2(blk) + vec2(0.5)) * float(re_block);
-            vec2 v = vec2(0.0);
-            bool have_v = false;
+            vec2 prev_px = cp;
+            bool have_prev = false;
 #ifdef DN_HAS_MOTION
             {
                 ivec2 msz = textureSize(dn_motion, 0);
                 ivec2 mblk = clamp(ivec2(floor(cp / dn_field_pitch)), ivec2(0), msz - ivec2(1));
                 vec4 mf = texelFetch(dn_motion, mblk, 0);
                 if (mf.z > 0.5) {
-                    v = mf.xy * dn_motion_scale;
-                    have_v = true;
+                    prev_px = cp - mf.xy * dn_motion_scale;
+                    have_prev = true;
                 }
             }
 #endif
 #ifdef DN_HAS_HOMOGRAPHY
-            if (!have_v) {
+            if (!have_prev) {
+                // dn_h0..dn_h2 hold H^{-1} (cur -> prev in frame pixels); sample prev_px = H^{-1}(cp) directly.
                 float hx = dn_h0.x * cp.x + dn_h0.y * cp.y + dn_h0.z;
                 float hy = dn_h1.x * cp.x + dn_h1.y * cp.y + dn_h1.z;
                 float hw = dn_h2.x * cp.x + dn_h2.y * cp.y + dn_h2.z;
                 if (hw > 1e-6) {
-                    v = vec2(hx / hw, hy / hw) - cp;
-                    have_v = true;
+                    prev_px = vec2(hx / hw, hy / hw);
+                    have_prev = true;
+                } else {
+                    border_reveal = true;
                 }
             }
 #endif
-            if (have_v) {
-                vec2 prev_blk = (cp - v) / float(re_block) - vec2(0.5);
+            if (have_prev) {
+                vec2 prev_blk = prev_px / float(re_block) - vec2(0.5);
                 if (prev_blk.x >= 0.0 && prev_blk.x <= float(re_grid.x - 1) &&
                     prev_blk.y >= 0.0 && prev_blk.y <= float(re_grid.y - 1)) {
                     prev = dn_bilerp_prev(prev_blk);

@@ -15,6 +15,7 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraPhaseInterp.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 #include <VP-V/modules/output/dither/DitherSlot.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
 
@@ -485,17 +486,28 @@ namespace Vpv
 					ResetHostCameraBlend(host);
 				return;
 			}
-			VpSkeleton::AcquireResult cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
-			if (!cam.Ok() || !cam.cpu || cam.cpuBytes == 0)
-				cam = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
 			CameraModel::CameraMotion rec;
 			bool decoded = false;
+			auto pairMatches = [pairFrom, pairTo](const CameraModel::CameraMotion& m) {
+				return (m.pairFrom == 0 && m.pairTo == 0 && m.seq == pairTo) ||
+					(m.pairFrom == pairFrom && m.pairTo == pairTo);
+			};
+			VpSkeleton::AcquireResult cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
 			if (cam.Ok() && cam.cpu && cam.cpuBytes > 0 &&
-				CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec, /*withBlocks=*/false) &&
-				((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
-					(rec.pairFrom == pairFrom && rec.pairTo == pairTo)))
+				CameraLink::DecodeSmoothedPod(cam.cpu, cam.cpuBytes, rec) &&
+				pairMatches(rec))
 			{
 				decoded = true;
+			}
+			else
+			{
+				VpSkeleton::AcquireResult p7 = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				if (p7.Ok() && p7.cpu && p7.cpuBytes > 0 &&
+					CameraLink::DecodeRecordPod(p7.cpu, p7.cpuBytes, rec, /*withBlocks=*/false) &&
+					pairMatches(rec))
+				{
+					decoded = true;
+				}
 			}
 			// D3 #7: route through CameraPhase::StrictPolicy + per-host BlendState (threshold 0.85, floor 0.70,
 			// blendWidth 0.05, rateLimit 0.20) so low-confidence / missing / unusable records never jump to weight 1.0.

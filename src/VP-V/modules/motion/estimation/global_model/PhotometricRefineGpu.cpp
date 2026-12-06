@@ -919,6 +919,7 @@ namespace CameraModel
 		}
 		if (!context)
 			return false;
+		bool queryOk = true;
 		for (;;)
 		{
 			const HRESULT hr = context->GetData(im.done.Get(), nullptr, 0, 0);
@@ -926,6 +927,7 @@ namespace CameraModel
 				break;
 			if (FAILED(hr))
 			{
+				queryOk = false;
 				m_lastError = "event query failed";
 				break;
 			}
@@ -938,7 +940,7 @@ namespace CameraModel
 		const RefineOptions& o = m_options;
 		uint32_t st[kStateSlots * 2] = {};
 		D3D11_MAPPED_SUBRESOURCE map = {};
-		bool read = SUCCEEDED(context->Map(im.staging.Get(), 0, D3D11_MAP_READ, 0, &map));
+		bool read = queryOk && SUCCEEDED(context->Map(im.staging.Get(), 0, D3D11_MAP_READ, 0, &map));
 		if (read)
 		{
 			std::memcpy(st, map.pData, sizeof(st));
@@ -967,7 +969,8 @@ namespace CameraModel
 		{
 			res.status = RefineStatus::SkippedNoLuma;
 			Fail(RefineGpuFailure::Readback);
-			m_lastError = "readback failed";
+			if (queryOk)
+				m_lastError = "readback failed";
 		}
 		else
 		{

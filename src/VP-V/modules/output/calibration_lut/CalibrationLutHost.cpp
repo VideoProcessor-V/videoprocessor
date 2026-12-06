@@ -321,7 +321,7 @@ namespace CalibrationLutHost
 		bool windowed = fbo->params.blit_dst;
 		if (!windowed)
 			why = "the surface takes no blit";
-		if (windowed && (!patchTexture || patchTexture->params.w != rect.Width() ||
+		if (windowed && (!patchTexture || patchOwner != gpu || patchTexture->params.w != rect.Width() ||
 			patchTexture->params.h != rect.Height() || patchTexture->params.format != fbo->params.format))
 		{
 			DropPatchTexture(gpu);

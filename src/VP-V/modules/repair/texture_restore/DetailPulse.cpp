@@ -823,10 +823,24 @@ for (uint s = 128u; s > 0u; s >>= 1u) {
     barrier();
 }
 if (li == 0u) {
+#ifdef PICT
+    // The tile's pixels inside the active picture, and its half texels whose 2 x 2 box is (matching FAST_MEASURE_BODY).
+    ivec2 tlo = max(origin, PIC_LO(sz));
+    ivec2 thi = min(min(origin + ivec2(BLK - 1), sz - ivec2(1)), PIC_HI(sz));
+    ivec2 tn = max(thi - tlo + ivec2(1), ivec2(0));
+    ivec2 hlo = max(qb, (PIC_LO(sz) + ivec2(1)) / 2);
+    ivec2 hhi2 = min(min(qb + ivec2(HB - 1), hsz - ivec2(1)), (PIC_HI(sz) + ivec2(1)) / 2 - ivec2(1));
+    ivec2 hn2 = max(hhi2 - hlo + ivec2(1), ivec2(0));
+    float tile_pixels = float(tn.x * tn.y);
+    float n = max(tile_pixels, 1.0);
+    float hn = max(float(hn2.x * hn2.y), 1.0);
+#else
     ivec2 tn = min(ivec2(BLK), sz - origin);
     ivec2 hn2 = min(ivec2(HB), hsz - qb);
-    float n = max(float(tn.x * tn.y), 1.0);
+    float tile_pixels = float(tn.x * tn.y);
+    float n = max(tile_pixels, 1.0);
     float hn = max(float(hn2.x * hn2.y), 1.0);
+#endif
     float hm = sm[256] / hn;
     float mean_l = shift + hm;
     float spread = sqrt(max(sm[512] / hn - hm * hm, 0.0));
@@ -861,7 +875,8 @@ if (hq.x < hsz.x && hq.y < hsz.y && PIC_HALF_IN(hq)) {
 vec4 tot = reduce4(acc);
 vec4 htot = reduce4(hacc);
 if (li == 0u) {
-    float n = max(tot.z, 1.0);
+    float tile_pixels = tot.z;
+    float n = max(tile_pixels, 1.0);
     float hn = max(htot.z, 1.0);
     float hm = htot.x / hn;
     float mean_l = shift + hm;
@@ -909,6 +924,16 @@ if (li == 0u) {
     w = 1.0 - smoothstep(0.0, untrusted_share, u);
 #elif defined(PREV)
     w = 1.0 - smoothstep(veto_codes, 2.0 * veto_codes, change);
+#endif
+#ifdef PICT
+    if (tile_pixels == 0.0) {
+        // A tile wholly in the bars: not in the frame's statistics. Weight 1 (no veto: its
+        // change is not picture evidence), matching MEASURE_BODY / FAST_MEASURE_BODY.
+        w = 1.0;
+        u = 0.0;
+        change = 0.0;
+        measurable = -1.0;
+    }
 #endif
     imageStore(weight_out, blk, vec4(w, u, change, measurable));
 }

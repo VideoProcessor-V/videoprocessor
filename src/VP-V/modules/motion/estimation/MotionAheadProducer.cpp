@@ -472,16 +472,18 @@ namespace MotionAhead
 		{
 			if (cameraEngine || camFlowTex[0])
 				CloseCameraSession(true);
+			cameraTriedW = cameraTriedH = 0;   // allow reopen once the VRAM governor clears the shed grant
 			const uint64_t ringBytes = NvOpticalFlow::RingBytes(halfW, halfH, false, false);
 			const uint64_t inputBytes = 2ull * static_cast<uint64_t>(halfW) * static_cast<uint64_t>(halfH);
 			const uint64_t shedBytes = ringBytes > inputBytes ? ringBytes - inputBytes : 0;
 			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
 			VpSkeleton::VramUsers::Instance().DeclareSheddableHeld(this, VpSkeleton::kUserNvofCamera, shedBytes, VpSkeleton::Tier::T1, 0);
-			SetCameraSessionState(CameraSessionState::Off, "shed by VRAM governor");
+			SetCameraSessionState(CameraSessionState::Shed, "shed by VRAM governor");
 			return false;
 		}
 		const bool open = cameraEngine && cameraEngine->IsOpen();
-		if (open && CameraSession() != CameraSessionState::Failed && cameraTriedW == halfW && cameraTriedH == halfH)
+		if (open && CameraSession() != CameraSessionState::Failed && CameraSession() != CameraSessionState::Shed &&
+			cameraTriedW == halfW && cameraTriedH == halfH)
 			return true;
 		if (open || camFlowTex[0])
 			CloseCameraSession(true);   // failed while open, or a new engine size (the size change is a retry point)
@@ -1831,7 +1833,8 @@ namespace MotionAhead
 		// P-NVOF-SPLIT: the camera fit's own session runs the SAME two textures after the shared run (serial on this thread; the shared
 		// run, its deadlines and its late accounting are already settled). A camera failure is the camera's: shown (Failed), the
 		// shared pair above is unaffected and still published.
-		if (cameraEngine && cameraEngine->IsOpen() && CameraSession() != CameraSessionState::Failed)
+		if (cameraEngine && cameraEngine->IsOpen() &&
+			CameraSession() != CameraSessionState::Failed && CameraSession() != CameraSessionState::Shed)
 		{
 			context->Flush();   // submit the shared query ahead of the camera NVOF run so it can signal independently
 			const auto cameraStart = std::chrono::steady_clock::now();

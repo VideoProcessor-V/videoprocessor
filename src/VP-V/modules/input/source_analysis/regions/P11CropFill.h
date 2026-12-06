@@ -147,9 +147,11 @@ namespace Vpv
 					"ivec2 grid = (re_rect_hi - re_rect_lo + ivec2(re_block - 1)) / re_block;");
 				s = GlslReplaceOnce(s, "ivec2 f0 = blk * re_block;", "ivec2 f0 = re_rect_lo + blk * re_block;");
 				s = GlslReplaceOnce(s, "ivec2 f1 = min(f0 + ivec2(re_block), re_frame);", "ivec2 f1 = min(f0 + ivec2(re_block), re_rect_hi);");
-				// The P10 block (rect-anchored, edge re_band_block, a multiple of re_block) that contains this crop block; .zwyx stays.
-				return GlslReplaceOnce(s, "texelFetch(re_bands, blk, 0)",
-					"texelFetch(re_bands, clamp((blk * re_block) / re_band_block, ivec2(0), re_band_grid - ivec2(1)), 0)");
+				// The P10 block (rect-anchored, edge re_band_block, a multiple of re_block) that contains this crop block;
+				// .zwyx swizzle normalized by re_band_e_scale = 2^(2*(10 - p10Depth)) into Q6 10-bit code^2 units
+				// (1.0 on 10-bit = 0 ULP identical; matches analysis_lane's P11 unit contract on 8/10/12-bit sources).
+				return GlslReplaceOnce(s, "texelFetch(re_bands, blk, 0).zwyx",
+					"(texelFetch(re_bands, clamp((blk * re_block) / re_band_block, ivec2(0), re_band_grid - ivec2(1)), 0).zwyx * re_band_e_scale)");
 			}
 
 			// CF-D D3: the luma-equivalent Y' of a one-plane RGB frame as the lane's R16 tap (the Q6 axis: a 10-bit studio code x 64 / 65535). Full-range
@@ -266,7 +268,7 @@ namespace Vpv
 				// The P10 crop blocks of this rect (the E3a owner variant): the bands of the crop grid. Any miss = no bands, said on the note.
 				std::string bandsWhy;
 				pl_tex p10Blocks = nullptr;
-				int p10B = 0, p10Gw = 0, p10Gh = 0;
+				int p10B = 0, p10Gw = 0, p10Gh = 0, p10Depth = 10;
 				{
 					const int depth = GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
 					const double p10Scale = GrainSplit::LevelGpu::ScaleForHeight(h);
@@ -299,6 +301,7 @@ namespace Vpv
 						p10B = gs->B;
 						p10Gw = gs->bw;
 						p10Gh = gs->bh;
+						p10Depth = depth;
 					}
 				}
 
@@ -353,14 +356,20 @@ namespace Vpv
 				const int frame[2] = { w, h }, lo[2] = { rect.x0, rect.y0 }, hi[2] = { rect.x1, rect.y1 };
 				const int block = B, transfer = 0, haveSplit = p10Blocks != nullptr ? 1 : 0;
 				const int bandBlock = p10B > 0 ? p10B : 1, bandGrid[2] = { p10Gw > 0 ? p10Gw : 1, p10Gh > 0 ? p10Gh : 1 };
+				// Convert native p10Depth-bit P10 band energies / grain variance into the Q6 10-bit code^2 contract of P11
+				// (2^(2*(10 - p10Depth)): 16.0 on 8-bit, 1.0 on 10-bit [0 ULP], 1/16 on 12-bit — exact float32 powers of two).
+				const float bandEScale = (p10Blocks != nullptr && p10Depth != 10)
+					? static_cast<float>(std::ldexp(1.0, 2 * (10 - p10Depth)))
+					: 1.0f;
 				const RegionEvidence::VisibilityParams vp;
 				const float vis[4] = { 100.0f, float(vp.displayPeakNits), float(vp.kneeShare), float(vp.weber) };
 				const float dark = float(vp.darkNits);
-				const pl_shader_var vars[10] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
+				const pl_shader_var vars[11] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
 					{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
 					{ pl_var_int("re_transfer"), &transfer, true }, { pl_var_int("re_have_split"), &haveSplit, true },
 					{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true },
-					{ pl_var_int("re_band_block"), &bandBlock, true }, { pl_var_ivec2("re_band_grid"), bandGrid, true } };
+					{ pl_var_int("re_band_block"), &bandBlock, true }, { pl_var_ivec2("re_band_grid"), bandGrid, true },
+					{ pl_var_float("re_band_e_scale"), &bandEScale, true } };
 				const pl_shader_desc desc[8] = { VpvGpu::Sampled("re_src", static_cast<pl_tex>(tap.resource)),
 					VpvGpu::Sampled("re_bands", p10Blocks != nullptr ? p10Blocks : static_cast<pl_tex>(stand.resource)),
 					VpvGpu::Storage("re_s0", held->product.terms[0]),
@@ -369,7 +378,7 @@ namespace Vpv
 					VpvGpu::Storage("re_s5", held->product.terms[5]) };
 				const std::string body = CropBodyGlsl();
 				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VideoProcessor P11 crop region block statistics", RegionEvidence::StatsPassTapHeaderGlsl(),
-						body.c_str(), desc, 8, vars, 10, (gw + 7) / 8, (gh + 7) / 8, 0, 8, 8))
+						body.c_str(), desc, 8, vars, 11, (gw + 7) / 8, (gh + 7) / 8, 0, 8, 8))
 					return Decline(out, "the stats pass failed to build or dispatch");
 				held->product.rect = rect;
 				held->product.block = B;

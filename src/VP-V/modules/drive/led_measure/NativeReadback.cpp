@@ -123,7 +123,7 @@ namespace LedDrive
 
 	bool NativeTexReadback::Create(pl_gpu gpu, int slots, int w, int h, DXGI_FORMAT format)
 	{
-		Release(owner);
+		Release(gpu);
 		const pl_d3d11 d3d = gpu ? pl_d3d11_get(gpu) : nullptr;
 		if (!d3d || !d3d->device || slots <= 0 || w <= 0 || h <= 0)
 			return false;
