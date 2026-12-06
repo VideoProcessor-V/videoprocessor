@@ -47,6 +47,7 @@ inline const char* VramUserName(uint16_t id)
     case kUserMotionMatcher: return "motion engine matcher";
     case kUserDitherNeed: return "dither need map";
     case kUserNvofCamera: return "camera optical-flow session";
+    case kUserFastObjects: return "fast objects";
     default: break;
     }
     return "";

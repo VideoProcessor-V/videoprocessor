@@ -58,6 +58,7 @@ enum VramUserId : uint16_t {
     // P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit's own unhinted NVOF session rings (T1, sheddable, below the
     // producer's fixed T0 user; also listed in DeclarableVramUsers)
     kUserNvofCamera,           // camera fit's own NVOF session
+    kUserFastObjects,          // Wave B: live Fast Objects / Sports Ball D3D11 compute + upload buffers (0 B when off)
     kUserProductBase = 0x100,  // + ProductId: skeleton lane products
 };
 

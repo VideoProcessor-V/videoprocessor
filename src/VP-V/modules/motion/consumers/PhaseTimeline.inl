@@ -17,13 +17,18 @@
 
 bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(VpvHostAccess::ImplState& self)
 {
+	FastObjects::FastObjectTrackSet foTracks;
+	const FastObjects::FastObjectTrackSet* foPtr =
+		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(self.dejudderExtras.vpPhaseSeqA, foTracks))
+		? &foTracks : nullptr;
 	return Vpv::MotionHost::RunVpPhaseInterpolationHost(
 		&self, self.frameInterpolator, self.log, self.d3d11->gpu, self.vpvSettings,
 		self.vpPhaseA, self.vpPhaseB, self.vpPhaseMotion, self.vpPhaseT, self.vpPhasePlanes,
 		self.vectorEngine, self.dejudderExtras, GetTickCount64(),
 		[&self](const FallbackCatalog::Decision& d) {
 			self.SyncFallback(d);
-		});
+		},
+		foPtr);
 }
 
 double VpvHostAccess::ImplState::TimelineDisplayHz() const

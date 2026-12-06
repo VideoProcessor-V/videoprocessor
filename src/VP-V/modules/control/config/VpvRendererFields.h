@@ -160,6 +160,8 @@ namespace VpvRenderer
 		// The Picture slider (owner 2026-10-16): the shots and seconds of agreeing evidence
 		// before auto declares a lower source (standard 3 and 10 s).
 		int sourceResolutionEvidenceShots = 3;
+		// Wave B (fast_objects): live Fast Objects / Sports Ball tracker enable (off | on; strictly default off; Original pathway forces off).
+		bool fastObjects = false;
 		// FC #10 (fast_object_storm_ceiling): strong compact blobs above which a scene counts as a clutter storm; whole 1..32
 		// (FastObjects kMaxBlobs); default 4 = FastObjects::kDefaultStormCeiling. Feeds FastObjects::Config::stormCeiling.
 		int fastObjectStormCeiling = 4;

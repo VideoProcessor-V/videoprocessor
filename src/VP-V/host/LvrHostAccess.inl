@@ -422,6 +422,87 @@ void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 	}
 }
 
+// ---- 2b1. Wave B: live Fast Objects / Sports Ball tracker connection ----
+// Once per picture at the top of PlanEntrance, BEFORE NoteTemporalDetailHost (so TD receives this frame's
+// published fast-object protection mask) and BEFORE the Original gate (so a switch to Original or off releases
+// VRAM, worker thread, demand, and fallbacks immediately). When fast_objects == off or Original pathway and
+// inactive, returns immediately with 0 COM calls, 0 allocations, 0 VRAM, 0 threads, and 0 GPU dispatches.
+void VpvHostAccess::ImplState::NoteFastObjectsHost(
+	const pl_frame& renderImage,
+	uint64_t sourceSequence,
+	double captureRateHz,
+	double nominalSourceRateHz,
+	const VideoState& /*state*/)
+{
+	const bool originalPath = pipelineSlots.OriginalPathway();
+	if (!fastObjectsHost.Active() && (originalPath || !vpvSettings.fastObjects))
+		return;
+
+	FastObjects::FastObjectHostConnection::Frame f;
+	f.settings = &vpvSettings;
+	f.originalPathway = originalPath;
+	f.host = this;
+	f.seq = sourceSequence;
+	f.nextSeq = dejudderNextSourceSequence;
+	f.cropWidth = static_cast<int>(std::lround(std::fabs(renderImage.crop.x1 - renderImage.crop.x0)));
+	f.cropHeight = static_cast<int>(std::lround(std::fabs(renderImage.crop.y1 - renderImage.crop.y0)));
+	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
+	{
+		f.sourceWidth = renderImage.planes[0].texture->params.w;
+		f.sourceHeight = renderImage.planes[0].texture->params.h;
+	}
+	if (renderImage.repr.bits.color_depth >= 8 && renderImage.repr.bits.color_depth <= 16)
+		f.sourceBits = renderImage.repr.bits.color_depth;
+	else if (renderImage.repr.bits.sample_depth >= 8 && renderImage.repr.bits.sample_depth <= 16)
+		f.sourceBits = renderImage.repr.bits.sample_depth;
+
+	LARGE_INTEGER qpcFreq{};
+	QueryPerformanceFrequency(&qpcFreq);
+	const double invFreq = qpcFreq.QuadPart > 0 ? (1.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
+	const int64_t qpcNow = currentCallbackQpc > 0 ? currentCallbackQpc : 0;
+	if (qpcNow > 0 && invFreq > 0.0)
+		f.timestampSec = static_cast<double>(qpcNow) * invFreq;
+
+	// Measured inter-frame duration (M4: never invent 1/60s; 0 -> FastObjectTracker abstains visibly).
+	double dtSec = 0.0;
+	if (std::isfinite(captureRateHz) && captureRateHz > 0.0)
+		dtSec = 1.0 / captureRateHz;
+	else if (std::isfinite(nominalSourceRateHz) && nominalSourceRateHz > 0.0)
+		dtSec = 1.0 / nominalSourceRateHz;
+	else if (qpcNow > 0 && fastObjectsPrevQpc > 0 && qpcNow > fastObjectsPrevQpc && invFreq > 0.0 &&
+		sourceSequence > fastObjectsPrevSeq && fastObjectsPrevSeq != 0u)
+	{
+		dtSec = static_cast<double>(qpcNow - fastObjectsPrevQpc) * invFreq /
+			static_cast<double>(sourceSequence - fastObjectsPrevSeq);
+	}
+	f.dtFromPrevSec = (std::isfinite(dtSec) && dtSec > 0.0) ? dtSec : 0.0;
+
+	if (sourceSequence != 0u && sourceSequence != fastObjectsPrevSeq)
+	{
+		fastObjectsPrevSeq = sourceSequence;
+		fastObjectsPrevQpc = qpcNow;
+	}
+
+	f.resyncGeneration = motionValidity.Epoch();
+	f.pairVectorsValid = (sourceSequence <= 1u) || motionValidity.PairValidAt(sourceSequence - 1u, sourceSequence);
+	f.repeatOfPrevious = drawCadenceRepeat;
+
+	ID3D11Device* const dev = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->device : nullptr;
+	ID3D11DeviceContext* ctx = nullptr;
+	if (dev)
+		dev->GetImmediateContext(&ctx);
+	f.device = dev;
+	f.context = ctx;
+	f.plLog = log;
+	f.plGpu = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->gpu : nullptr;
+	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
+
+	fastObjectsHost.OnFrame(f);
+
+	if (ctx)
+		ctx->Release();
+}
+
 // ---- 2b2. FP4: temporal detail's connection to the renderer (read path only; the picture pass is not connected) ----
 // Once per picture at the top of PlanEntrance, BEFORE the Original gate, so a switch to Original or off withdraws the demand. With
 // temporal_detail off (the default) or the Original pathway and nothing declared, TdHostConnection::OnFrame returns at its first statement.
@@ -434,11 +515,16 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.seq = sourceSequence;
 	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
 	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	f.cropOriginX = std::isfinite(renderImage.crop.x0) ? (std::min)(renderImage.crop.x0, renderImage.crop.x1) : 0.0f;
+	f.cropOriginY = std::isfinite(renderImage.crop.y0) ? (std::min)(renderImage.crop.y0, renderImage.crop.y1) : 0.0f;
 	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
 	{
 		f.sourceWidth = renderImage.planes[0].texture->params.w;
 		f.sourceHeight = renderImage.planes[0].texture->params.h;
 	}
+	FastObjects::FastObjectTrackSet foTracks;
+	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
+		f.fastObjects = &foTracks;
 	tdHost.OnFrame(f);
 }
 
@@ -1922,6 +2008,7 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->renderAheadEstimateTimer.ReleaseResources();
 	s->renderAheadTimersReady = false;
 	s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
+	s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });   // Wave B: SCO-S-3 safe teardown before device release
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
 	SaveTestShaderCacheOverride(*s);
 	s->FlushDejudderHolds();
@@ -4501,6 +4588,9 @@ void VpvHostAccess::AfterPresent(
 		extrasFrame.workMs = workMs;
 		extrasFrame.nextFrameArrived = &nextFrameArrived;
 		extrasFrame.swapEndQpc = swapEndQpc;
+		FastObjects::FastObjectTrackSet extrasFastObjects;
+		if (s.fastObjectsHost.Active() && s.fastObjectsHost.TrackSetForFrame(sourceSequence, extrasFastObjects))
+			extrasFrame.fastObjects = &extrasFastObjects;
 		s.diagExtrasCounter = s.currentFrameCounter;
 		s.diagExtrasSequence = sourceSequence;
 		s.dejudderExtrasSpentTime = VpvLvrHelpers::PresentDejudderExtrasImpl(s, extrasFrame);

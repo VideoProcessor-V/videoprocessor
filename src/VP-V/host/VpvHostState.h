@@ -116,6 +116,7 @@
 #include <VP-V/modules/motion/estimation/MotionSegment.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/VectorEngineHost.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectHostConnection.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHost.h>
 #include <VP-V/modules/output/calibration_lut/pattern_lib/CalibrationPattern.h>
@@ -893,6 +894,11 @@ struct VpvHostAccess::ImplState
 	// P6-IDLE: the repair stack's textures, released after the feature has been off/idle (efficiencyFixes).
 	FeatureTextureIdle::Releaser debanderIdle, detailPulseIdle, textureRestoreIdle;
 	void NoteRepairTextureIdle(pl_gpu gpu);
+	// Wave B: live Fast Objects / Sports Ball tracker (default off; 0 B VRAM / 0 GPU passes / 0 threads when off or Original).
+	FastObjects::FastObjectHostConnection fastObjectsHost;
+	int64_t fastObjectsPrevQpc = 0;
+	uint64_t fastObjectsPrevSeq = 0;
+	void NoteFastObjectsHost(const pl_frame& renderImage, uint64_t sourceSequence, double captureRateHz, double nominalSourceRateHz, const VideoState& state);
 	// FP4: the temporal-detail read path (demand, shared-product reads, status). Off / Original: the first statement of OnFrame returns.
 	TdV2::TdHostConnection tdHost;
 	void NoteTemporalDetailHost(const pl_frame& renderImage, uint64_t sourceSequence);

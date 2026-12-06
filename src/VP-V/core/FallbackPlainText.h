@@ -250,6 +250,8 @@ namespace FallbackPlainText
 			{ "grain_separation_queue_clamp", "Temporal film-grain separation narrowed its look-ahead window to match the active playback queue" },
 			{ "grain_sep_repeat_gate", "Film-grain repeat-frame detection is switched off; repeated frames are re-analysed" },
 			{ "grain_level_temporal_error", "Temporal film-grain separation hit a graphics-card error and fell back to single-frame measurement" },
+			{ "fast objects gpu", "Fast-object GPU detection is unavailable or failed; ball tracking is paused" },
+			{ "fast objects async", "Fast-object tracking fell behind or its shared analysis host is unavailable" },
 		};
 		for (const Entry& e : table)
 			if (id == e.id)

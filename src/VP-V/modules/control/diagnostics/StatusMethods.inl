@@ -223,6 +223,13 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 					const CString td(tdLine.c_str());
 					lines.temporalDetail.Set(true, td.GetString());
 				}
+				// Wave B: fast objects tracker, shown only while fast_objects is on (known = false otherwise: unchanged when off)
+				const std::string foLine = impl->fastObjectsHost.StatusShown();
+				if (!foLine.empty())
+				{
+					const CString fo(foLine.c_str());
+					lines.fastObjects.Set(true, fo.GetString());
+				}
 				// CF-1 FIX1 SHOULD 5: colour.appearance in Ctrl+I, OFF included (silent on Original)
 				const CString appearance(impl->dvStage.AppearanceStatusShown().c_str());
 				lines.appearance.Set(true, appearance.GetString());

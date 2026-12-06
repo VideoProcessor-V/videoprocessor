@@ -106,6 +106,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			ledIntent.displayIntentStatus = {};
 		}
 		tdHost.Release();
+		fastObjectsHost.Release([this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 		{
 			std::lock_guard<std::mutex> guard(shaderStatusMutex);
 			activeCustomShaders.clear();
@@ -163,6 +164,8 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		ReleaseFallback("source resolution look-ahead");
 	}
 	tdHost.OnSettingsApplied(&settings, settings.pipelineOriginalPathway);
+	fastObjectsHost.OnSettingsApplied(&settings, settings.pipelineOriginalPathway,
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 	const RendererExtension::AppliedVpvSections appliedSections{ &settings.vpvSkeletonValues, &settings.vpvCameraValues };
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, this, nullptr, nullptr, settings.resyncEvent.c_str(), nullptr,
 		settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames), &appliedSections); // VPV-HOOK
