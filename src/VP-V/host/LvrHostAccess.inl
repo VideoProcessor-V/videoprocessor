@@ -1621,17 +1621,12 @@ bool VpvHostAccess::RegisterSceneTestHost(const void* h, double sourceRateHz) no
 		std::unique_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
 		std::unique_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
 		impl->pulldownFilmHz = sourceRateHz;
-		std::unique_ptr<VpvSceneTestHost> replacedHost;
 		{
 			std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
-			if (VpvHostStore::ImplMap().find(h) != VpvHostStore::ImplMap().end())
+			if (VpvHostStore::ImplMap().find(h) != VpvHostStore::ImplMap().end() ||
+				SceneTestHosts().find(h) != SceneTestHosts().end())
 				return false;
 			const auto inserted = SceneTestHosts().emplace(h, std::move(dummies));
-			if (!inserted.second)
-			{
-				replacedHost = std::move(inserted.first->second);
-				inserted.first->second = std::move(dummies);
-			}
 			try
 			{
 				VpvHostStore::ImplMap()[h] = std::move(impl);
@@ -2411,9 +2406,10 @@ void VpvHostAccess::OnFrameDequeued(
 		s->contrastRecoveryWarmup.Adopt(s->shaderCompile, s->cache);
 		// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
 		ShaderCompileCounter::FrameResult leakedCompile;
-		const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache, &leakedCompile);
+		const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache, &leakedCompile, sourceSequence);
 		if (leakedCompile.logLine)
-			DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(leakedCompile.added, sourceSequence, leakedCompile.stages).c_str());
+			DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(
+				leakedCompile.added, static_cast<unsigned long long>(leakedCompile.sequence), leakedCompile.stages).c_str());
 		if (leakedCompile.summaryLine)
 			DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 				static_cast<unsigned long long>(s->shaderCompile.Snapshot().renderCompiles));

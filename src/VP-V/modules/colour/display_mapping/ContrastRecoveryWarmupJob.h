@@ -630,12 +630,12 @@ namespace VpContrastRecoveryWarmup
 			const bool wantActive = EffectiveContrastRecoveryActive(wantRecovery, smoothness);
 			const bool dynamicConstants = context.params.dynamic_constants;
 #if defined(VP_LIBPLACEBO_BETA)
-			const float wantFilmStrength = context.params.color_map_params
+			const float rawFilmStrength = context.params.color_map_params
 				? context.params.color_map_params->film_strength
 				: pl_color_map_default_params.film_strength;
-			const bool wantFilmActive = wantFilmStrength > 0.0f;
+			const float wantFilmClamped = ClampFilmStrength(rawFilmStrength);
 #else
-			const bool wantFilmActive = false;
+			const float wantFilmClamped = 0.0f;
 #endif
 			if (hasLastPolarity && revision != lastRevision)
 			{
@@ -650,7 +650,6 @@ namespace VpContrastRecoveryWarmup
 				gate.Reset();
 				adopted.clear();
 				hasLastPolarity = false;
-				lastFilmActive = false;
 				lastBakedRecovery = 0.0f;
 				hasLastFilmStrength = false;
 				lastFilmStrength = 0.0f;
@@ -664,15 +663,18 @@ namespace VpContrastRecoveryWarmup
 			{
 				hasLastPolarity = true;
 				lastPolarity = wantActive;
-				lastFilmActive = wantFilmActive;
 				lastBakedRecovery = wantActive ? wantRecovery : 0.0f;
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
-				RecordFilmStrength(context.params);
+				RecordFilmStrength(wantFilmClamped);
 				return out;
 			}
 			const bool polarityChanged = (wantActive != lastPolarity);
-			const bool filmChanged = (wantFilmActive != lastFilmActive);
+#if defined(VP_LIBPLACEBO_BETA)
+			const bool filmChanged = hasLastFilmStrength && (wantFilmClamped != lastFilmStrength);
+#else
+			const bool filmChanged = false;
+#endif
 			const bool bakedRecoveryChanged = (!dynamicConstants && wantActive && wantRecovery != lastBakedRecovery);
 			if (!polarityChanged && !filmChanged && !bakedRecoveryChanged)
 			{
@@ -681,7 +683,7 @@ namespace VpContrastRecoveryWarmup
 					lastPositiveRecovery = wantRecovery;
 					lastBakedRecovery = wantRecovery;
 				}
-				RecordFilmStrength(context.params);
+				RecordFilmStrength(wantFilmClamped);
 				retry = false;
 				Release(out);
 				return out;
@@ -733,11 +735,10 @@ namespace VpContrastRecoveryWarmup
 			if (step.allow)
 			{
 				lastPolarity = wantActive;
-				lastFilmActive = wantFilmActive;
 				lastBakedRecovery = wantActive ? wantRecovery : 0.0f;
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
-				RecordFilmStrength(context.params);
+				RecordFilmStrength(wantFilmClamped);
 				retry = false;
 				out.hold = false;
 			}
@@ -814,7 +815,6 @@ namespace VpContrastRecoveryWarmup
 			adopted.clear();
 			hasLastPolarity = false;
 			lastPolarity = false;
-			lastFilmActive = false;
 			lastPositiveRecovery = 0.0f;
 			lastBakedRecovery = 0.0f;
 			hasLastFilmStrength = false;
@@ -836,7 +836,6 @@ namespace VpContrastRecoveryWarmup
 			if (activeWorker)
 				activeWorker->Invalidate(false);
 			hasLastPolarity = false;
-			lastFilmActive = false;
 			lastBakedRecovery = 0.0f;
 			hasLastFilmStrength = false;
 			lastFilmStrength = 0.0f;
@@ -893,15 +892,25 @@ namespace VpContrastRecoveryWarmup
 			Publish(out, std::string());
 		}
 
-		void RecordFilmStrength(const pl_render_params& params)
+#if defined(VP_LIBPLACEBO_BETA)
+		// Matches libplacebo colorspace.c:2319 film_strength clamp [0.0, 2.0] (NaN -> 0.0).
+		static float ClampFilmStrength(float strength)
+		{
+			if (!(strength >= 0.0f))
+				return 0.0f;
+			if (strength > 2.0f)
+				return 2.0f;
+			return strength;
+		}
+#endif
+
+		void RecordFilmStrength(float clampedStrength)
 		{
 #if defined(VP_LIBPLACEBO_BETA)
-			if (!params.color_map_params)
-				return;
 			hasLastFilmStrength = true;
-			lastFilmStrength = params.color_map_params->film_strength;
+			lastFilmStrength = clampedStrength;
 #else
-			(void)params;
+			(void)clampedStrength;
 #endif
 		}
 
@@ -927,7 +936,6 @@ namespace VpContrastRecoveryWarmup
 		std::atomic<bool> pending{ false };
 		bool hasLastPolarity = false;
 		bool lastPolarity = false;
-		bool lastFilmActive = false;
 		float lastPositiveRecovery = 0.0f;
 		float lastBakedRecovery = 0.0f;
 		bool hasLastFilmStrength = false;

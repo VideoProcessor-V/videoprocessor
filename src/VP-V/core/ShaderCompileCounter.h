@@ -62,18 +62,20 @@ public:
 		bool grew = false;       // the cache grew (or changed) inside this frame window
 		bool ambiguous = false;  // ... and a worker job overlapped the window
 		int added = 0;           // objects added (at least 1 when `grew`)
+		uint64_t sequence = 0;   // source sequence associated with this closed window / gap
 		bool logLine = false;    // a log line is due for this event (the first kMaxLogged)
 		bool summaryLine = false;   // the one summary line after them
 		std::vector<StageGrowth> stages;   // who the growth is charged to, in order of each stage's first growth; only when `grew`
 	};
 
-	// Render thread, at the dequeue. A window still open (a frame dequeued without FrameEnd) is closed first and its
-	// FrameResult is returned via `leakedClosed` when non-null so the caller can log it; growth since the previous
-	// frame end (render-thread work between windows: the idle keeper, a frame without FrameEnd) is counted as render,
-	// or as ambiguous when a worker job overlapped the gap; then the window's baseline is taken.
+	// Render thread, at the dequeue. A window still open (a frame dequeued without FrameEnd) is closed first (without
+	// latching firstClosed_ so an aborted Frame 1 cannot prematurely latch it) and its FrameResult is returned via
+	// `leakedClosed` when non-null so the caller can log it; growth since the previous frame end (render-thread work
+	// between windows: the idle keeper, a frame without FrameEnd) is counted as render, or as ambiguous when a worker
+	// job overlapped the gap; then the window's baseline is taken.
 	// Returns the verdict on the gap growth since the previous frame end (owners included), so the host can log it; callers that
 	// ignore it behave as before.
-	FrameResult FrameBegin(pl_cache cache, FrameResult* leakedClosed = nullptr)
+	FrameResult FrameBegin(pl_cache cache, FrameResult* leakedClosed = nullptr, unsigned long long sourceSeq = 0)
 	{
 		FrameResult gap;
 		if (leakedClosed)
@@ -83,7 +85,10 @@ public:
 		cache_ = cache;
 		if (open_)
 		{
-			const FrameResult leaked = FrameEnd(cache, lastGrowthSeq_.load(std::memory_order_relaxed));
+			const unsigned long long leakedSeq = hasOpenSeq_
+				? openSeq_
+				: static_cast<unsigned long long>(lastGrowthSeq_.load(std::memory_order_relaxed));
+			const FrameResult leaked = FrameEnd(cache, leakedSeq, false);
 			if (leakedClosed)
 				*leakedClosed = leaked;
 		}
@@ -96,12 +101,15 @@ public:
 		beginActive_ = active_.load(std::memory_order_acquire);
 		beginGeneration_ = generation_.load(std::memory_order_acquire);
 		open_ = true;
+		openSeq_ = sourceSeq;
+		hasOpenSeq_ = (sourceSeq != 0);
 		return gap;
 	}
 
 	FrameResult FrameEnd(pl_cache cache, unsigned long long sourceSeq, bool latchFirst = true)
 	{
 		FrameResult result;
+		result.sequence = static_cast<uint64_t>(sourceSeq);
 		if (!cache)
 			return result;
 		cache_ = cache;
@@ -112,6 +120,8 @@ public:
 		if (open_)
 		{
 			open_ = false;
+			openSeq_ = 0;
+			hasOpenSeq_ = false;
 			result = Judge(begin_, now, beginActive_, beginGeneration_, sourceSeq);
 		}
 		FinishStages(result);
@@ -131,6 +141,8 @@ public:
 	void Disarm()
 	{
 		open_ = false;
+		openSeq_ = 0;
+		hasOpenSeq_ = false;
 		hasLast_ = false;
 		markValid_ = false;
 		stages_.clear();
@@ -350,6 +362,7 @@ private:
 	FrameResult Judge(const Reading& from, const Reading& to, int activeAtStart, uint64_t generationAtStart, unsigned long long seq)
 	{
 		FrameResult result;
+		result.sequence = static_cast<uint64_t>(seq);
 		if (!Grew(from, to, result.added))
 			return result;
 		result.grew = true;
@@ -405,4 +418,6 @@ private:
 	uint64_t beginGeneration_ = 0;
 	int beginActive_ = 0;
 	bool open_ = false;
+	unsigned long long openSeq_ = 0;
+	bool hasOpenSeq_ = false;
 };
