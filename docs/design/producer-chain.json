@@ -315,7 +315,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       664,
+       702,
        "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
       ]
      ],
@@ -334,7 +334,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       682,
+       720,
        "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
       ]
      ],
@@ -711,7 +711,7 @@
       ],
       [
        "input/source_analysis/regions/P11CropFill.h",
-       267,
+       276,
        "const VpSkeleton::AcquireResult split = rgb ? VpSkeleton::AcquireResult() : memo.Acquire(VpSkeleton::kP10Grain"
       ]
      ],
@@ -1197,7 +1197,7 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       473,
+       493,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
       ]
      ],
@@ -1594,7 +1594,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2905,
+       2908,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1618,7 +1618,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2927,
+       2930,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
