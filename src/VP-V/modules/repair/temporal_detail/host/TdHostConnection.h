@@ -67,6 +67,8 @@ namespace TdV2
 		// The P16 CPU summary entry of exactly `seq`; false = not published.
 		virtual bool ReadP16(uint64_t seq, VpUnit::CodingEvidence::SummaryEntry& entry) = 0;
 		virtual bool ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes) = 0;
+		// Optional: full source raster dimensions of the acquired kFocusMap payload (false = unknown).
+		virtual bool ReadFocusRaster(uint64_t /*seq*/, int& /*width*/, int& /*height*/) { return false; }
 		virtual bool ReadFace(uint64_t seq, std::vector<uint8_t>& bytes) = 0;
 	};
 
@@ -78,11 +80,16 @@ namespace TdV2
 		bool ReadP15(uint64_t seq, QualityPattern::Record& rec, bool& causal) override;
 		bool ReadP16(uint64_t seq, VpUnit::CodingEvidence::SummaryEntry& entry) override;
 		bool ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes) override;
+		bool ReadFocusRaster(uint64_t seq, int& width, int& height) override;
 		bool ReadFace(uint64_t seq, std::vector<uint8_t>& bytes) override;
 	private:
-		bool AcquireBytes(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t>& out, size_t minBytes);
+		bool AcquireBytes(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t>& out, size_t minBytes,
+			uint32_t* outWidth = nullptr, uint32_t* outHeight = nullptr);
 		Vpv::Skeleton::IExternalDemand* demand_;
 		const void* host_;
+		uint64_t lastFocusSeq_ = 0;
+		int lastFocusW_ = 0;
+		int lastFocusH_ = 0;
 	};
 
 	class TdHostConnection
@@ -97,8 +104,10 @@ namespace TdV2
 			bool originalPathway = false;
 			const void* host = nullptr;        // the renderer host key (the skeleton's per-host key)
 			uint64_t seq = 0;                  // the source sequence of this picture
-			int width = 0;                     // the delivered source raster of this picture (never a fixed size)
+			int width = 0;                     // the delivered / active raster of this picture (never a fixed size)
 			int height = 0;
+			int sourceWidth = 0;               // optional full uncropped source luma raster (0 = derive from product / width)
+			int sourceHeight = 0;
 			int64_t timeUs = 0;
 			Vpv::Skeleton::IExternalDemand* demand = nullptr;   // null = Vpv::Skeleton::Demand()
 			ITdSharedProducts* products = nullptr;              // null = SkeletonTdProducts over `demand`
@@ -119,6 +128,9 @@ namespace TdV2
 
 		// Withdraws the demand and forgets the frame (GpuReleased / shutdown / TD off). Idempotent.
 		void Release();
+		// SettingsApplied seam (paused / idle switches): withdraws demand and releases TdProducts immediately
+		// when temporal_detail switches to off or Original, even if no further frames arrive. Idempotent.
+		void OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway);
 
 		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }

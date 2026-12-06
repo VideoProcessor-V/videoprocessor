@@ -79,6 +79,7 @@ namespace VpRebase
 			{
 				std::vector<StampedSet> sets;
 				uint64_t slotRun[kRebaseSlots] = { 0, 0, 0 };
+				uint64_t stamp = 0;
 			};
 
 			// R9-F5-D2-L1: verify every stamped invariant (slot, run, entrance generation, and each plane's
@@ -389,7 +390,11 @@ namespace VpRebase
 				return;
 			State& st = HubState();
 			std::lock_guard<std::mutex> lk(st.mutex);
-			++st.rebased[host].slotRun[slot];
+			if (st.rebased.find(host) == st.rebased.end())
+				TrimOldestLocked(st.rebased);
+			RebasedEntry& e = st.rebased[host];
+			++e.slotRun[slot];
+			e.stamp = st.nextStamp++;
 		}
 
 		void NoteRebaseRelease(const void* host)
@@ -469,7 +474,10 @@ namespace VpRebase
 			set->origin = "re-base stage";
 			State& st = HubState();
 			std::lock_guard<std::mutex> lk(st.mutex);
+			if (st.rebased.find(host) == st.rebased.end())
+				TrimOldestLocked(st.rebased);
 			RebasedEntry& e = st.rebased[host];
+			e.stamp = st.nextStamp++;
 			StampedSet stamped;
 			stamped.set = set;
 			stamped.slot = slot >= 0 && slot < kRebaseSlots ? slot : 0;
@@ -490,6 +498,25 @@ namespace VpRebase
 			if (e.sets.size() >= kMaxRebasedOffers)
 				e.sets.erase(e.sets.begin());
 			e.sets.push_back(stamped);
+		}
+
+		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex)
+		{
+			if (seq == 0u || planeIndex < 0 || planeIndex >= 4 || tex == nullptr)
+				return false;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			for (const auto& kv : st.rebased)
+			{
+				const RebasedEntry& entry = kv.second;
+				for (const StampedSet& s : entry.sets)
+				{
+					if (s.set && s.set->seq == seq && planeIndex < s.set->planes
+						&& s.tex[planeIndex] == tex && StampedSetCurrentLocked(entry, s))
+						return true;
+				}
+			}
+			return false;
 		}
 
 		bool RebasedStampCurrent(const void* host, const Vpv::Capture::SourcePlaneSet* set)
@@ -713,7 +740,7 @@ namespace VpRebase
 			f.renderThreadOnly = true;
 			f.frameScoped = true;
 			f.view = true;   // 0 bytes: the textures are the re-base stage's own (no ledger grant, no compute)
-			f.jobClass = VpSkeleton::JobClass::Fill;
+			f.jobClass = VpSkeleton::JobClass::Core;
 			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool
 			{
 				const VpSkeleton::VariantKey& v = req.variant;

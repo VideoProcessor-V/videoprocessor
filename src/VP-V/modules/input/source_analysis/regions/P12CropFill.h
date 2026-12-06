@@ -234,8 +234,11 @@ namespace Vpv
 			// created anew (a renderer may never have sent GpuReleased) or the host ends; also on the Original pathway.
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
-				if (f.host == nullptr || (f.kind != RendererExtension::Lifecycle::GpuReleased
-					&& f.kind != RendererExtension::Lifecycle::GpuCreated && f.kind != RendererExtension::Lifecycle::Shutdown))
+				const bool drop = f.kind == RendererExtension::Lifecycle::GpuReleased
+					|| f.kind == RendererExtension::Lifecycle::GpuCreated
+					|| f.kind == RendererExtension::Lifecycle::Shutdown
+					|| (f.kind == RendererExtension::Lifecycle::SettingsApplied && f.code != 0);
+				if (f.host == nullptr || !drop)
 					return;
 				P12CropDetail::HostState dropped;
 				{

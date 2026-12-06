@@ -16,7 +16,100 @@
 
 namespace TdV2
 {
-	bool SkeletonTdProducts::AcquireBytes(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t>& out, size_t minBytes)
+	namespace
+	{
+		// Recovers FaceMask's own grid from its payload header (cellsW x cellsH at bytes 8..11) and exact
+		// payload length (kFixedBytes + cellsW * cellsH + softW * softH, where softW in [4*cellsW-3, 4*cellsW])
+		// so cropped/letterboxed frames whose f.width x f.height < source raster still resample cleanly.
+		bool ResolveFaceGrid(const std::vector<uint8_t>& faceBytes, int hintW, int hintH, FaceMask::Grid& outGrid)
+		{
+			if (hintW > 0 && hintH > 0)
+			{
+				FaceMask::View direct;
+				direct.data = faceBytes.data();
+				direct.bytes = faceBytes.size();
+				direct.grid.width = hintW;
+				direct.grid.height = hintH;
+				if (direct.Valid())
+				{
+					outGrid = direct.grid;
+					return true;
+				}
+			}
+			if (faceBytes.size() < FaceMask::kFixedBytes)
+			{
+				outGrid.width = hintW;
+				outGrid.height = hintH;
+				return false;
+			}
+			const uint8_t* p = faceBytes.data();
+			const int cellsW = int(FaceMask::Get16(p + 8));
+			const int cellsH = int(FaceMask::Get16(p + 10));
+			if (FaceMask::Get32(p) == FaceMask::kMagic && FaceMask::Get16(p + 4) == FaceMask::kVersion
+				&& p[6] == FaceMask::kCellPx && FaceMask::Get16(p + 12) <= FaceMask::kMaxFaces
+				&& cellsW > 0 && cellsH > 0)
+			{
+				const size_t cellsBytes = size_t(cellsW) * size_t(cellsH);
+				if (faceBytes.size() >= FaceMask::kFixedBytes + cellsBytes)
+				{
+					const size_t softBytes = faceBytes.size() - FaceMask::kFixedBytes - cellsBytes;
+					for (int dw = 0; dw < 4; ++dw)
+					{
+						const int sw = cellsW * 4 - dw;
+						if (sw <= 0 || (softBytes % size_t(sw)) != 0u)
+							continue;
+						const size_t sh = softBytes / size_t(sw);
+						if (sh == 0u || sh > size_t(cellsH * 4))
+							continue;
+						const int dh = cellsH * 4 - int(sh);
+						if (dh < 0 || dh >= 4)
+							continue;
+						FaceMask::View cand;
+						cand.data = p;
+						cand.bytes = faceBytes.size();
+						cand.grid.width = sw * FaceMask::kSoftPx;
+						cand.grid.height = int(sh) * FaceMask::kSoftPx;
+						if (cand.Valid())
+						{
+							outGrid = cand.grid;
+							return true;
+						}
+					}
+				}
+			}
+			outGrid.width = hintW;
+			outGrid.height = hintH;
+			return false;
+		}
+
+		// Resolves kFocusMap's producer geometry from exact known source raster metadata (the producer's own
+		// raster dims, explicit sourceWidth/Height, FaceMask's full-frame grid, or f.width x f.height).
+		// Never invents a grid for a truncated or mismatched payload (preserves FocusMapK32 fail-closed).
+		FocusMap::Geometry ResolveFocusGeometry(size_t focusBytes, int focusW, int focusH, int sourceW, int sourceH,
+			const FaceMask::Grid* faceGrid, int cropW, int cropH)
+		{
+			const int candidates[4][2] = {
+				{ focusW, focusH },
+				{ sourceW, sourceH },
+				{ faceGrid != nullptr ? faceGrid->width : 0, faceGrid != nullptr ? faceGrid->height : 0 },
+				{ cropW, cropH }
+			};
+			for (int i = 0; i < 4; ++i)
+			{
+				const int cw = candidates[i][0];
+				const int ch = candidates[i][1];
+				if (cw <= 0 || ch <= 0)
+					continue;
+				const FocusMap::Geometry g = FocusMap::Geometry::Make(cw, ch);
+				if (g.Blocks() * size_t(FocusMap::kBytesPerBlock) == focusBytes)
+					return g;
+			}
+			return FocusMap::Geometry::Make((std::max)(cropW, 0), (std::max)(cropH, 0));
+		}
+	}
+
+	bool SkeletonTdProducts::AcquireBytes(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t>& out, size_t minBytes,
+		uint32_t* outWidth, uint32_t* outHeight)
 	{
 		if (demand_ == nullptr || host_ == nullptr)
 			return false;
@@ -27,6 +120,10 @@ namespace TdV2
 		if (!r.Ok() || r.cpu == nullptr || r.cpuBytes < minBytes)
 			return false;
 		out.assign(r.cpu, r.cpu + r.cpuBytes);
+		if (outWidth != nullptr)
+			*outWidth = r.gpu.width;
+		if (outHeight != nullptr)
+			*outHeight = r.gpu.height;
 		return true;
 	}
 
@@ -51,7 +148,23 @@ namespace TdV2
 
 	bool SkeletonTdProducts::ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes)
 	{
-		return AcquireBytes(VpSkeleton::kFocusMap, seq, bytes, size_t(FocusMap::kBytesPerBlock));
+		uint32_t w = 0;
+		uint32_t h = 0;
+		if (!AcquireBytes(VpSkeleton::kFocusMap, seq, bytes, size_t(FocusMap::kBytesPerBlock), &w, &h))
+			return false;
+		lastFocusSeq_ = seq;
+		lastFocusW_ = static_cast<int>(w);
+		lastFocusH_ = static_cast<int>(h);
+		return true;
+	}
+
+	bool SkeletonTdProducts::ReadFocusRaster(uint64_t seq, int& width, int& height)
+	{
+		if (lastFocusSeq_ != seq || lastFocusW_ <= 0 || lastFocusH_ <= 0)
+			return false;
+		width = lastFocusW_;
+		height = lastFocusH_;
+		return true;
 	}
 
 	bool SkeletonTdProducts::ReadFace(uint64_t seq, std::vector<uint8_t>& bytes)
@@ -92,6 +205,17 @@ namespace TdV2
 		PublishStatus();
 		if (wasActive)
 			TdProducts::RemoveRequestingHost();
+	}
+
+	void TdHostConnection::OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway)
+	{
+		if (!active_.load(std::memory_order_relaxed) && declaredHost_ == nullptr)
+			return;
+		const TdV2RuntimeSettings rs = settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*settings) : TdV2RuntimeSettings();
+		const Config config = BuildTdV2Config(rs, originalPathway);
+		const TdDependencyActivation dep = ResolveTdDependencies(rs, originalPathway, true);
+		if (settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane)
+			Release();
 	}
 
 	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted)
@@ -152,28 +276,38 @@ namespace TdV2
 		input_.codingGrid = grid.Measure(nullptr, nullptr, nullptr, f.width, f.height, haveCur ? cur.sourceBits : 0, &standIns_);
 		input_.hasStepPrior = false;
 
-		// Focus map: focus-change cells = TD's existing hard veto (explicitFocusChangeCells); explicitDefocusedCells stays null (TD's bokehMode).
-		std::vector<uint8_t> focusBytes;
-		const bool haveFocus = products != nullptr && f.width > 0 && f.height > 0 && products->ReadFocus(f.seq, focusBytes);
-		const FocusMap::Geometry geometry = FocusMap::Geometry::Make((std::max)(f.width, 0), (std::max)(f.height, 0));
-		const FocusCellsResult focus = FocusCellsFrom(geometry, haveFocus ? focusBytes.data() : nullptr, haveFocus ? focusBytes.size() : 0,
-			input_.grid, &standIns_);
-		input_.hasFocus = focus.produced;
-		input_.focusChange = focus.focusChange;
-
-		// Face mask: read only while face_detect is on (the demand names it only then).
+		// Face mask: read only while face_detect is on (the demand names it only then). Resolve its grid from the
+		// payload header / length so cropped frames resample cleanly from the full delivered source raster.
 		std::vector<uint8_t> faceBytes;
 		FaceMask::View faceView;
+		bool faceGridResolved = false;
 		if (faceWanted && products != nullptr && products->ReadFace(f.seq, faceBytes))
 		{
 			faceView.data = faceBytes.data();
 			faceView.bytes = faceBytes.size();
-			faceView.grid.width = f.width;
-			faceView.grid.height = f.height;
+			const int hintW = f.sourceWidth > 0 ? f.sourceWidth : f.width;
+			const int hintH = f.sourceHeight > 0 ? f.sourceHeight : f.height;
+			faceGridResolved = ResolveFaceGrid(faceBytes, hintW, hintH, faceView.grid);
 		}
 		const FaceMaskCellsResult face = FaceMaskCellsFrom(faceView, input_.grid, faceWanted, &standIns_);
 		input_.hasFaceMask = face.produced;
 		input_.faceMask = face.mask;
+
+		// Focus map: focus-change cells = TD's existing hard veto (explicitFocusChangeCells); explicitDefocusedCells stays null (TD's bokehMode).
+		std::vector<uint8_t> focusBytes;
+		const bool haveFocus = products != nullptr && f.width > 0 && f.height > 0 && products->ReadFocus(f.seq, focusBytes);
+		int focusRasterW = 0;
+		int focusRasterH = 0;
+		if (haveFocus)
+			(void)products->ReadFocusRaster(f.seq, focusRasterW, focusRasterH);
+		const FocusMap::Geometry geometry = haveFocus
+			? ResolveFocusGeometry(focusBytes.size(), focusRasterW, focusRasterH, f.sourceWidth, f.sourceHeight,
+				faceGridResolved ? &faceView.grid : nullptr, f.width, f.height)
+			: FocusMap::Geometry::Make((std::max)(f.width, 0), (std::max)(f.height, 0));
+		const FocusCellsResult focus = FocusCellsFrom(geometry, haveFocus ? focusBytes.data() : nullptr, haveFocus ? focusBytes.size() : 0,
+			input_.grid, &standIns_);
+		input_.hasFocus = focus.produced;
+		input_.focusChange = focus.focusChange;
 
 		LiveTdProductInputs in;
 		in.settings = rs;

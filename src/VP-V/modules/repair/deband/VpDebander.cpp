@@ -728,7 +728,9 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// CF-D D2 / D3: a re-based plane (field scale != 1) asks the grain owners at the stage after scaling.rebase (their planes are the
 			// re-base stage's published ones); a one-plane RGB frame is served per component (kBandMemo) and by its luma-equivalent Y' (P11 / P12).
 			const bool rebasedPlane = params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0);
-			const uint8_t planeStage = rebasedPlane ? VpRebase::OwnerFills::RebasedStage() : uint8_t(0);
+			const bool useRebasedStage = rebasedPlane
+				&& (mainFrame || VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in));
+			const uint8_t planeStage = useRebasedStage ? VpRebase::OwnerFills::RebasedStage() : uint8_t(0);
 			const bool rgbPlane = !ycbcr && source.repr.sys == PL_COLOR_SYSTEM_RGB && plane == 0 && source.num_planes == 1
 				&& in->params.format != nullptr && in->params.format->num_components >= 3;
 			const double planeLines = 1080.0 * params.radiusScale * h / (std::max)(1, luma->params.h);
@@ -1563,26 +1565,31 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				weightH[plane] = h;
 			}
 		}
-		// W23-NX-S5-L2 / D-L2: always commit per-Apply fallback status after all planes finish so plane-0 crop reasons
+		// W23-NX-S5-L2 / D-L2: commit per-Apply fallback status after all planes finish so plane-0 crop reasons
 		// are never overwritten by plane 1, P10-hit frames clear stale band_memo fallbacks, and live switches away from
-		// grainSplit clear any previously latched split fallback strings.
-		lastGrainGuardFallback = frameGuardFallback;
-		lastBandMemoFallback = frameBandFallback;
-		lastJndFallback = frameJndFallback;
-		lastCropNote = frameCropNote;
-		lastRgbLumaNote = frameRgbLumaNote;
-		lastCropBandsMissing = frameCropBandsMissing;
-		lastEdgeMapFallback = frameEdgeMapFallback;
-		lastGrainProductsMissing = frameGrainMissing;   // released by the next frame every plane of which was served
+		// grainSplit clear any previously latched split fallback strings. Non-main crossfade/look-ahead slots never
+		// overwrite main-path status; main-path-only notes and grain-products-missing stay scoped to slot 0.
+		if (slot < kSlotLookAhead)
+		{
+			lastGrainGuardFallback = frameGuardFallback;
+			lastBandMemoFallback = frameBandFallback;
+			lastJndFallback = frameJndFallback;
+			lastEdgeMapFallback = frameEdgeMapFallback;
+		}
 		if (mainFrame)
 		{
+			lastCropNote = frameCropNote;
+			lastRgbLumaNote = frameRgbLumaNote;
+			lastCropBandsMissing = frameCropBandsMissing;
+			lastGrainProductsMissing = frameGrainMissing;   // released by the next main frame every plane of which was served
 			if (!repeat)
 			{
 				prevValid = consecutive;
 				curIndex = next;
 				weightSequence = params.sequence;
 			}
-			if (anyHeld) ++held;
+			if (anyHeld)
+				++held;
 		}
 		result = frame;
 		return true;

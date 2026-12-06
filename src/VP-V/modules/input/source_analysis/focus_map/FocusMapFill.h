@@ -260,6 +260,8 @@ namespace FocusMap
 			ComputeGrid(cfg.params, g, cur.data(), havePrev ? prev.data() : nullptr, haveP2 ? p2.data() : nullptr, haveP7 ? p7 : nullptr, false, blocks,
 				edge, prevEdge);
 			out.bytes.assign(blocks.size() * kBytesPerBlock, 0);
+			out.gpu.width = static_cast<uint32_t>(g.width);
+			out.gpu.height = static_cast<uint32_t>(g.height);
 			uint64_t np = 0, nm = 0, nc = 0, ns = 0;
 			for (size_t i = 0; i < blocks.size(); ++i)
 			{
