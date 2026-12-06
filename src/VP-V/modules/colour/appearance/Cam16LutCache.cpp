@@ -682,9 +682,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		// projected inward toward the neutral axis onto their nearest certified boundary knot.
 		void FillBakedProbes(const Model& mb, const Key& baked, BakedProbes& cache)
 		{
-			constexpr size_t kN = static_cast<size_t>(kLutSize);
-			constexpr size_t kC = kN - 1u;
-			constexpr double kInvSteps = 1.0 / 32.0;
+			static constexpr size_t kN = static_cast<size_t>(kLutSize);
+			static constexpr size_t kC = kN - 1u;
+			static constexpr double kInvSteps = 1.0 / 32.0;
 			static constexpr double kCertProbes[10][3] = {
 				{ 0.5, 0.5, 0.5 },
 				{ 0.75, 0.25, 0.25 },
