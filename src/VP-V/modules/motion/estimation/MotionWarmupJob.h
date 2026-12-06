@@ -140,6 +140,7 @@ namespace VpMotionWarmup
 		int featureLevel = 0;
 		bool noCompute = false;
 		std::shared_ptr<std::atomic<bool>> cancel;
+		std::vector<uint8_t> seedBlob;
 
 		bool Cancelled() const { return cancel && cancel->load(std::memory_order_acquire); }
 
@@ -210,11 +211,20 @@ namespace VpMotionWarmup
 				return false;
 			struct PrivateCache
 			{
-				pl_cache cache = pl_cache_create(&pl_cache_default_params);
+				pl_cache cache = nullptr;
+				PrivateCache()
+				{
+					pl_cache_params p = pl_cache_default_params;
+					p.max_object_size = 64u * 1024u * 1024u;   // matches renderer shared cache contract
+					p.max_total_size = 256u * 1024u * 1024u;   // matches renderer shared cache contract
+					cache = pl_cache_create(&p);
+				}
 				~PrivateCache() { pl_cache_destroy(&cache); }
 			} priv;   // declared before `owned`: destroyed after the device that used it
 			if (!priv.cache || Cancelled())
 				return false;
+			if (!seedBlob.empty() && pl_cache_load(priv.cache, seedBlob.data(), seedBlob.size()) < 0)
+				pl_cache_reset(priv.cache);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache))
 				return false;
@@ -498,6 +508,17 @@ namespace VpMotionWarmup
 			job->featureLevel = context.device->GetFeatureLevel();
 			job->noCompute = context.noCompute;
 			job->cancel = cancel;
+			if (context.cache && pl_cache_objects(context.cache) > 0)
+			{
+				const size_t required = pl_cache_save(context.cache, nullptr, 0);
+				if (required > 0)
+				{
+					job->seedBlob.resize(required);
+					const size_t written = pl_cache_save(context.cache, job->seedBlob.data(), job->seedBlob.size());
+					if (written != required)
+						job->seedBlob.clear();
+				}
+			}
 			return worker.Submit(key, [job, label, published, key]() {
 				const auto start = std::chrono::steady_clock::now();
 				bool prepared = false;

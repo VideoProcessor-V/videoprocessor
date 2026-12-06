@@ -581,10 +581,10 @@ public:
             return false;
         std::lock_guard<std::mutex> g(mutex_);
         bool found = false;
-        ForEachMergedOwnerLocked([this, &found](uint32_t, const OwnerFill& f) {
-            if (found || f.aheadDepth == 0)
+        ForEachMergedOwnerLocked([this, &found](uint32_t, const OwnerFill& f, const OwnerFill* mod) {
+            if (found)
                 return;
-            if (!f.aheadActive || f.aheadActive(host_))
+            if (EffectiveAheadDepthLocked(f) > 0 || (mod != nullptr && EffectiveAheadDepthLocked(*mod) > 0))
                 found = true;
         });
         return found;
@@ -796,8 +796,26 @@ private:
     // unchanged; the owner's edge is never above it, so this only ever serves frames the owner's own spots would still hold.
     bool ReleasedForOwnerLocked(uint64_t seq, const OwnerFill* ow) const;
     const OwnerFill* OwnerLocked(uint32_t k) const;
-    // COR-11: zero-alloc two-pointer merge over sorted owners_ and laneOwners_ in ascending key order; the bound lane's
-    // fill shadows a module registration with the same key (same precedence as OwnerLocked). Caller holds mutex_.
+    const OwnerFill* SelectOwnerLocked(uint32_t k, bool declaredRenderThread, bool* usedLaneOut, const OwnerFill** moduleFallbackOut) const;
+    uint16_t EffectiveAheadDepthLocked(const OwnerFill& f) const
+    {
+        if (f.aheadDepth == 0)
+            return 0;
+        if (f.aheadActive && !f.aheadActive(host_))
+            return 0;
+        return f.aheadDepth;
+    }
+    uint16_t EffectiveAheadAskedLocked(const OwnerFill& f) const
+    {
+        if (f.aheadDepth == 0)
+            return 0;
+        if (f.aheadActive && !f.aheadActive(host_))
+            return 0;
+        return f.aheadAsked > f.aheadDepth ? f.aheadAsked : f.aheadDepth;
+    }
+    // COR-11 / RC2: zero-alloc two-pointer merge over sorted owners_ and laneOwners_ in ascending key order; when both
+    // exist for a key, the bound lane is primary and the module registration is passed as `moduleFallback` so binding
+    // the analysis lane never masks module-declared ahead depth or history (e.g. P1CpuFill's kAheadCeiling). Caller holds mutex_.
     template <class Fn>
     void ForEachMergedOwnerLocked(Fn&& fn) const
     {
@@ -807,21 +825,21 @@ private:
         const auto lEnd = laneOwners_.end();
         while (o != oEnd && l != lEnd) {
             if (o->first < l->first) {
-                fn(o->first, o->second);
+                fn(o->first, o->second, static_cast<const OwnerFill*>(nullptr));
                 ++o;
             } else if (l->first < o->first) {
-                fn(l->first, l->second);
+                fn(l->first, l->second, static_cast<const OwnerFill*>(nullptr));
                 ++l;
             } else {
-                fn(l->first, l->second);   // equal key: bound lane shadows module registration
+                fn(l->first, l->second, &o->second);
                 ++o;
                 ++l;
             }
         }
         for (; o != oEnd; ++o)
-            fn(o->first, o->second);
+            fn(o->first, o->second, static_cast<const OwnerFill*>(nullptr));
         for (; l != lEnd; ++l)
-            fn(l->first, l->second);
+            fn(l->first, l->second, static_cast<const OwnerFill*>(nullptr));
     }
     bool OnRenderThreadLocked() const
     {

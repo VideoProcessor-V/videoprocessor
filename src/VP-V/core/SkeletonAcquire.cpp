@@ -344,7 +344,7 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
         n.budgetFed = true;
     }
     uint16_t back = n.window.back > keepFrames_ ? n.window.back : uint16_t(keepFrames_);
-    ForEachMergedOwnerLocked([&](uint32_t ownerKey, const OwnerFill& f) {
+    ForEachMergedOwnerLocked([&](uint32_t ownerKey, const OwnerFill& f, const OwnerFill* mod) {
         const bool gpu = (ownerKey & 1u) != 0u;
         if (gpu && f.view && !f.hybridViewOrOwned)
             return;   // 0 bytes
@@ -365,16 +365,20 @@ void SkeletonMemo::FillAheadNeedLocked(AheadNeed& n, const QueueWindow& w, Queue
             const uint64_t fills = fp != fillsPerFrame_.end() && fp->second > 1u ? uint64_t(fp->second) : 1u;
             c.bytesPerFrame = perFill * fills;
             c.measured = measured != 0;
-            if (f.DeclaredHistory() > back)
-                back = f.DeclaredHistory();
+            const uint16_t declHist = (mod != nullptr && mod->DeclaredHistory() > f.DeclaredHistory())
+                ? mod->DeclaredHistory() : f.DeclaredHistory();
+            if (declHist > back)
+                back = declHist;
         } else {
             if (gpuOnly || measured == 0)
                 return;   // a CPU fill costs no VRAM; one that never ran costs nothing known yet
             c.measured = true;
         }
-        c.cls = f.jobClass;
-        const bool activeAhead = !f.aheadActive || f.aheadActive(host_);
-        c.declaredDepth = activeAhead ? f.aheadDepth : 0;
+        const uint16_t primaryDepth = EffectiveAheadDepthLocked(f);
+        const uint16_t modDepth = mod != nullptr ? EffectiveAheadDepthLocked(*mod) : 0;
+        const bool modWins = mod != nullptr && modDepth > primaryDepth;
+        c.cls = modWins ? mod->jobClass : f.jobClass;
+        c.declaredDepth = modWins ? modDepth : primaryDepth;
         n.costs.push_back(c);
     });
     if (gpuOnly)
@@ -385,9 +389,11 @@ uint16_t SkeletonMemo::DeclaredFillHistory() const
 {
     std::lock_guard<std::mutex> g(mutex_);
     uint16_t h = 0;
-    ForEachMergedOwnerLocked([&h](uint32_t, const OwnerFill& f) {
+    ForEachMergedOwnerLocked([&h](uint32_t, const OwnerFill& f, const OwnerFill* mod) {
         if (f.DeclaredHistory() > h)
             h = f.DeclaredHistory();
+        if (mod != nullptr && mod->DeclaredHistory() > h)
+            h = mod->DeclaredHistory();
     });
     return h;
 }
@@ -396,17 +402,21 @@ std::vector<SkeletonMemo::AheadDemand> SkeletonMemo::ActiveAheadDemands() const
 {
     std::lock_guard<std::mutex> g(mutex_);
     std::vector<AheadDemand> out;
-    ForEachMergedOwnerLocked([this, &out](uint32_t ownerKey, const OwnerFill& f) {
-        if (f.aheadDepth == 0)
+    ForEachMergedOwnerLocked([this, &out](uint32_t ownerKey, const OwnerFill& f, const OwnerFill* mod) {
+        const uint16_t primaryDepth = EffectiveAheadDepthLocked(f);
+        const uint16_t modDepth = mod != nullptr ? EffectiveAheadDepthLocked(*mod) : 0;
+        if (primaryDepth == 0 && modDepth == 0)
             return;
-        if (f.aheadActive && !f.aheadActive(host_))
-            return;
+        const uint16_t primaryAsked = EffectiveAheadAskedLocked(f);
+        const uint16_t modAsked = mod != nullptr ? EffectiveAheadAskedLocked(*mod) : 0;
+        const bool modWins = mod != nullptr && (modDepth > primaryDepth || (modDepth == primaryDepth && modAsked > primaryAsked));
+        const OwnerFill& win = modWins ? *mod : f;
         AheadDemand d;
         d.id = uint16_t(ownerKey >> 1);
         d.form = (ownerKey & 1u) != 0u ? uint8_t(1) : uint8_t(0);
-        d.depth = f.aheadAsked > f.aheadDepth ? f.aheadAsked : f.aheadDepth;
-        d.cls = f.jobClass;
-        d.by = f.aheadBy;
+        d.depth = modWins ? modAsked : primaryAsked;
+        d.cls = win.jobClass;
+        d.by = win.aheadBy;
         out.push_back(d);
     });
     return out;
@@ -432,11 +442,14 @@ void SkeletonMemo::SetNames(const Registry* reg)
 AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form, const VariantKey& vIn, bool laneAheadTried)
 {
     std::unique_lock<std::mutex> lk(mutex_);
-    const OwnerFill* ow = OwnerLocked(OwnerKey(id, form));
-    const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
-    const Key key{ id, seq, uint8_t(form), v };
+    const uint32_t ownerKey = OwnerKey(id, form);
     const bool renderThread = OnRenderThreadLocked();
     const bool declaredRenderThread = OnDeclaredRenderThreadLocked();
+    bool usedLaneOwner = false;
+    const OwnerFill* modFallback = nullptr;
+    const OwnerFill* ow = SelectOwnerLocked(ownerKey, declaredRenderThread, &usedLaneOwner, &modFallback);
+    const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const Key key{ id, seq, uint8_t(form), v };
 
     // Re-entrancy: an owner fill on this thread asking THIS memo for the key it is filling would wait for itself.
     for (const FillingKey& k : FillingOnThisThread())
@@ -467,7 +480,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         }
         if (s == LaneSlotSource::State::Released && memo_.find(key) == memo_.end())
             return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
-        ow = OwnerLocked(OwnerKey(id, form));   // re-read after the unlock (a bind may have changed it)
+        ow = SelectOwnerLocked(ownerKey, declaredRenderThread, &usedLaneOwner, &modFallback);   // re-read after the unlock (a bind may have changed it)
     }
     AcquireCounters& c = counters_[id];
 
@@ -503,7 +516,9 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             EvictStaleLocked(it);
             it = memo_.end();
         }
-        if (it == memo_.end() && (ReleasedForOwnerLocked(seq, ow) || discardedInFlightKeys_.count(key) != 0))
+        const bool releasedForOwner = ReleasedForOwnerLocked(seq, ow) &&
+            !(usedLaneOwner && modFallback != nullptr && !ReleasedForOwnerLocked(seq, modFallback));
+        if (it == memo_.end() && (releasedForOwner || discardedInFlightKeys_.count(key) != 0))
             return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released or in-flight-discarded frame is never recomputed (lane slots above stay readable)
         if (it != memo_.end()) {
             const std::shared_ptr<Entry> e = it->second;
@@ -521,7 +536,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                     const auto cur = memo_.find(key);
                     if (cur != memo_.end() && cur->second == e)
                         EvictStaleLocked(cur);
-                    ow = OwnerLocked(OwnerKey(id, form));   // re-read after unlock during cv_.wait
+                    ow = SelectOwnerLocked(ownerKey, declaredRenderThread, &usedLaneOwner, &modFallback);   // re-read after unlock during cv_.wait
                     continue;
                 }
             }
@@ -636,6 +651,15 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     void* const acquireCaller = _ReturnAddress();
     const std::string acquireUnitName = ComputeOnce::Enabled() ? ("acquire:" + NameOfLocked(id)) : std::string();
     const OwnerFill fill = *ow;   // a copy: a replacement / an unbind during the fill does not invalidate it
+    // RC2: when a bound lane fill declines (e.g. frame absent from lane ring), fall back to the registered module
+    // owner fill (e.g. P1CpuFill) before latching Entry::Declined, provided it is thread- and variant-legal.
+    const bool hasModuleFallback = form == AcquireForm::Cpu && usedLaneOwner && modFallback != nullptr && modFallback->fill &&
+        (!modFallback->renderThreadOnly || declaredRenderThread) &&
+        ((v.Axes() & ~modFallback->variantAxes) == 0u) &&
+        (optionalFillsAllowed_ || modFallback->jobClass != JobClass::Fill);
+    const OwnerFill fallbackFill = hasModuleFallback ? *modFallback : OwnerFill();
+    if (hasModuleFallback && fallbackFill.DeclaredHistory() > e->keep)
+        e->keep = fallbackFill.DeclaredHistory();
     IOwnerGpuDevice* const gpuDevice = gpuDevice_;
     lk.unlock();
     OwnerFillRequest req;
@@ -654,6 +678,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
     OwnerFillOutput out;
     bool ok = false;
+    bool usedModuleFallback = false;
     FillingOnThisThread().push_back(FillingKey{ this, key });
     try {
         ok = fill.fill(req, *this, out);
@@ -661,15 +686,40 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         ok = false;   // a throwing fill is a decline (counted, visible), never a stuck Filling entry
         out.pending = false;
     }
+    if (ok && form == AcquireForm::Cpu && out.bytes.empty()) { ok = false; out.pending = false; }
+    if (!ok && !out.pending && hasModuleFallback) {
+        OwnerFillOutput fallbackOut;
+        bool fallbackOk = false;
+        try {
+            fallbackOk = fallbackFill.fill(req, *this, fallbackOut);
+        } catch (...) {
+            fallbackOk = false;
+            fallbackOut.pending = false;
+        }
+        if (fallbackOk && fallbackOut.bytes.empty()) { fallbackOk = false; fallbackOut.pending = false; }
+        if (fallbackOk) {
+            out = std::move(fallbackOut);
+            ok = true;
+            usedModuleFallback = true;
+        } else {
+            if (!fallbackOut.declineReason.empty())
+                out.declineReason = std::move(fallbackOut.declineReason);
+            if (fallbackOut.pending)
+                out.pending = true;
+        }
+    }
     FillingOnThisThread().pop_back();
     if (gpuContext)
         gpuContext->Close();   // a kept pointer gets nothing after the fill
     if (!ok && gpuContext && gpuContext->Refused() != 0 && out.declineReason.empty())
         out.declineReason = gpuContext->LastRefusal();   // a refused allocation is worded with the decline
-    if (ok && form == AcquireForm::Cpu && out.bytes.empty()) { ok = false; out.pending = false; }
     if (ok && form == AcquireForm::Gpu && !out.gpu.Valid()) { ok = false; out.pending = false; }
     if (ok && fill.view && !fill.hybridViewOrOwned && out.gpu.bytes != 0) { ok = false; out.pending = false; }
     lk.lock();
+    if (usedModuleFallback) {
+        e->frameScoped = fallbackFill.frameScoped;
+        e->keep = fallbackFill.DeclaredHistory();
+    }
     AcquireCounters& c2 = counters_[id];
     if (gpuContext) {
         c2.gpuAllocMade += gpuContext->Made();
@@ -1065,17 +1115,47 @@ const OwnerFill* SkeletonMemo::OwnerLocked(uint32_t k) const
     return m != owners_.end() ? &m->second : nullptr;
 }
 
+const OwnerFill* SkeletonMemo::SelectOwnerLocked(uint32_t k, bool declaredRenderThread, bool* usedLaneOut, const OwnerFill** moduleFallbackOut) const
+{
+    const auto l = laneOwners_.find(k);
+    const auto m = owners_.find(k);
+    const OwnerFill* laneOw = l != laneOwners_.end() ? &l->second : nullptr;
+    const OwnerFill* modOw = m != owners_.end() ? &m->second : nullptr;
+    if (moduleFallbackOut != nullptr)
+        *moduleFallbackOut = modOw;
+    if (laneOw != nullptr) {
+        // RC2: off the render thread, if the bound lane fill is renderThreadOnly while the registered module
+        // owner fill (e.g. P1CpuFill) is thread-agnostic, use the module owner instead of failing WrongThread.
+        if (!declaredRenderThread && laneOw->renderThreadOnly && modOw != nullptr && modOw->fill && !modOw->renderThreadOnly) {
+            if (usedLaneOut != nullptr)
+                *usedLaneOut = false;
+            return modOw;
+        }
+        if (usedLaneOut != nullptr)
+            *usedLaneOut = true;
+        return laneOw;
+    }
+    if (usedLaneOut != nullptr)
+        *usedLaneOut = false;
+    return modOw;
+}
+
 void SkeletonMemo::RefreshHasAheadDemandsLocked()
 {
     bool uncond = false;
     bool cond = false;
-    ForEachMergedOwnerLocked([&uncond, &cond](uint32_t, const OwnerFill& f) {
-        if (f.aheadDepth == 0)
+    auto note = [&uncond, &cond](const OwnerFill& x) {
+        if (x.aheadDepth == 0)
             return;
-        if (f.aheadActive)
+        if (x.aheadActive)
             cond = true;
         else
             uncond = true;
+    };
+    ForEachMergedOwnerLocked([&note](uint32_t, const OwnerFill& f, const OwnerFill* mod) {
+        note(f);
+        if (mod != nullptr)
+            note(*mod);
     });
     hasAheadDemands_.store(uncond, std::memory_order_release);
     hasConditionalAhead_.store(cond, std::memory_order_release);

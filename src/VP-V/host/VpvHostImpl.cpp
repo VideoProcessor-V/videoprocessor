@@ -103,6 +103,42 @@ namespace
 	// Matches Bill's MAX_USER_SHADER_BYTES (src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp:251).
 	constexpr size_t kMaxUserShaderBytes = 4 * 1024 * 1024;
 
+	bool ReadShaderFromAnchorPath(
+		const std::string& filename,
+		const std::string& anchorPath,
+		std::string& source,
+		std::string& resolvedPath,
+		std::string& reason)
+	{
+		source.clear();
+		resolvedPath.clear();
+		reason.clear();
+		if (!MadVRShaderLoader::ResolveShaderFilename(
+			filename, anchorPath, resolvedPath, reason))
+			return false;
+		std::ifstream input(resolvedPath, std::ios::binary | std::ios::ate);
+		if (!input.is_open())
+		{
+			reason = "cannot open shader file";
+			return false;
+		}
+		const std::streamoff length = input.tellg();
+		if (length <= 0 || static_cast<uint64_t>(length) > kMaxUserShaderBytes)
+		{
+			reason = "shader file is empty or exceeds 4 MiB";
+			return false;
+		}
+		source.resize(static_cast<size_t>(length));
+		input.seekg(0, std::ios::beg);
+		if (!input.read(&source[0], static_cast<std::streamsize>(source.size())))
+		{
+			reason = "cannot read shader file";
+			source.clear();
+			return false;
+		}
+		return true;
+	}
+
 	bool ReadUserShader(
 		const std::string& filename,
 		std::string& source,
@@ -111,44 +147,52 @@ namespace
 	{
 		std::string testShaderDir;
 		if (VpDiagnostics::TestFolderOverride(VpDiagnostics::TestFolder::Shaders, testShaderDir))
-		{
-			source.clear();
-			resolvedPath.clear();
-			reason.clear();
-			if (!MadVRShaderLoader::ResolveShaderFilename(
-				filename, testShaderDir + "\\vp_test.exe", resolvedPath, reason))
-				return false;
-			std::ifstream input(resolvedPath, std::ios::binary | std::ios::ate);
-			if (!input.is_open())
-			{
-				reason = "cannot open shader file";
-				return false;
-			}
-			const std::streamoff length = input.tellg();
-			if (length <= 0 || static_cast<uint64_t>(length) > kMaxUserShaderBytes)
-			{
-				reason = "shader file is empty or exceeds 4 MiB";
-				return false;
-			}
-			source.resize(static_cast<size_t>(length));
-			input.seekg(0, std::ios::beg);
-			if (!input.read(&source[0], static_cast<std::streamsize>(source.size())))
-			{
-				reason = "cannot read shader file";
-				source.clear();
-				return false;
-			}
-			return true;
-		}
+			return ReadShaderFromAnchorPath(filename, testShaderDir + "\\vp_test.exe", source, resolvedPath, reason);
 		const auto fn = VpvHostBridgeStore::LvrHooks().readUserShader;
+		if (fn && fn(filename, source, resolvedPath, reason))
+			return true;
 		if (!fn)
 		{
 			source.clear();
 			resolvedPath.clear();
 			reason = "user shader reader not registered";
-			return false;
 		}
-		return fn(filename, source, resolvedPath, reason);
+		// RC7: when VP_TEST_SHADER_DIR is unset and the host exe-relative lookup misses (e.g. test host
+		// running out of VS testhost directory), fall back to <dll_dir>\shaders\<filename> (and its parent).
+		HMODULE selfMod = nullptr;
+		char dllPath[MAX_PATH] = {};
+		if (GetModuleHandleExA(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCSTR>(&ReadUserShader),
+				&selfMod) &&
+			selfMod != nullptr)
+		{
+			const DWORD len = GetModuleFileNameA(selfMod, dllPath, ARRAYSIZE(dllPath));
+			if (len > 0 && len < ARRAYSIZE(dllPath))
+			{
+				const std::string dllFile(dllPath, len);
+				std::string fallbackSource;
+				std::string fallbackResolved;
+				std::string fallbackReason;
+				if (ReadShaderFromAnchorPath(filename, dllFile, fallbackSource, fallbackResolved, fallbackReason))
+				{
+					source = std::move(fallbackSource);
+					resolvedPath = std::move(fallbackResolved);
+					reason.clear();
+					return true;
+				}
+				const size_t sep = dllFile.find_last_of("\\/");
+				if (sep != std::string::npos && sep > 0 &&
+					ReadShaderFromAnchorPath(filename, dllFile.substr(0, sep), fallbackSource, fallbackResolved, fallbackReason))
+				{
+					source = std::move(fallbackSource);
+					resolvedPath = std::move(fallbackResolved);
+					reason.clear();
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	uint64_t AlphaSourceFormatKey(const VideoState& state)

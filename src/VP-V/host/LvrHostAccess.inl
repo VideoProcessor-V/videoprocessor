@@ -96,6 +96,96 @@ namespace
 		sa.billSceneDemandHost = nullptr;
 		sa.billSceneDemandErasures = 0;
 	}
+
+	// Matches Bill's MAX_SHADER_CACHE_FILE_SIZE (256 MiB, LibplaceboVideoRenderer.cpp:649).
+	constexpr size_t kMaxTestShaderCacheBytes = 256u * 1024u * 1024u;
+
+	inline bool ResolveTestShaderCachePaths(std::wstring& rootDir, std::wstring& subDir, std::wstring& filePath)
+	{
+		if (!VpDiagnostics::TestFolderOverride(VpDiagnostics::TestFolder::ShaderCache, rootDir))
+			return false;
+		while (!rootDir.empty() && (rootDir.back() == L'\\' || rootDir.back() == L'/'))
+			rootDir.pop_back();
+		if (rootDir.empty())
+			return false;
+#if defined(VP_LIBPLACEBO_BETA)
+		subDir = rootDir + L"\\vprenderer-beta";
+#else
+		subDir = rootDir + L"\\vprenderer";
+#endif
+		filePath = subDir + L"\\VideoProcessorShaderCache.bin";
+		return true;
+	}
+
+	// RC1: honour VP_TEST_SHADER_CACHE_DIR on VP-V pathway once Bill has created s.cache.
+	// Resets Bill's exe-relative load first so test runs stay isolated to the override folder.
+	inline void LoadTestShaderCacheOverrideOnce(VpvHostAccess::ImplState& s)
+	{
+		if (s.testShaderCacheLoaded || !s.shaderCacheEnabled || !s.cache)
+			return;
+		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
+			return;
+		std::wstring rootDir, subDir, cachePath;
+		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))
+			return;
+		s.testShaderCacheLoaded = true;
+		pl_cache_reset(s.cache);
+		std::ifstream input(cachePath.c_str(), std::ios::binary | std::ios::ate);
+		if (!input.is_open())
+			return;
+		const std::streamoff length = input.tellg();
+		if (length <= 0 || static_cast<uint64_t>(length) > kMaxTestShaderCacheBytes)
+			return;
+		std::vector<uint8_t> data(static_cast<size_t>(length));
+		input.seekg(0, std::ios::beg);
+		if (!input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
+			return;
+		const int loaded = pl_cache_load(s.cache, data.data(), data.size());
+		if (loaded < 0)
+		{
+			pl_cache_reset(s.cache);
+			DebugLog::Log("VP-V test shader cache ignored: corrupt or incompatible file");
+			return;
+		}
+		DebugLog::Log("VP-V test shader cache loaded: %d objects, %zu bytes", loaded, data.size());
+	}
+
+	inline void SaveTestShaderCacheOverride(VpvHostAccess::ImplState& s)
+	{
+		if (!s.shaderCacheEnabled || !s.cache || pl_cache_objects(s.cache) <= 0)
+			return;
+		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
+			return;
+		std::wstring rootDir, subDir, cachePath;
+		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))
+			return;
+		const size_t required = pl_cache_save(s.cache, nullptr, 0);
+		if (required == 0 || required > kMaxTestShaderCacheBytes)
+			return;
+		std::vector<uint8_t> data(required);
+		const size_t written = pl_cache_save(s.cache, data.data(), data.size());
+		if (written != required)
+			return;
+		CreateDirectoryW(rootDir.c_str(), nullptr);
+		CreateDirectoryW(subDir.c_str(), nullptr);
+		const std::wstring tmpPath = cachePath + L".tmp";
+		{
+			std::ofstream output(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
+			if (!output.is_open() ||
+				!output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size())))
+			{
+				DeleteFileW(tmpPath.c_str());
+				return;
+			}
+		}
+		if (!MoveFileExW(tmpPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		{
+			DeleteFileW(tmpPath.c_str());
+			DebugLog::Log("VP-V test shader cache not saved: atomic replace failed (%lu)", GetLastError());
+			return;
+		}
+		DebugLog::Log("VP-V test shader cache saved: %d objects, %zu bytes", pl_cache_objects(s.cache), data.size());
+	}
 }
 
 // ImplState member bodies (refactored off Bill's Impl onto VpvHostAccess::ImplState)
@@ -1590,6 +1680,7 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	s->renderAheadTimersReady = false;
 	s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
+	SaveTestShaderCacheOverride(*s);
 	s->FlushDejudderHolds();
 	VpvHostStore::DestroyImpl(h);
 }
@@ -1604,6 +1695,7 @@ void VpvHostAccess::OnQueueFlush(
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	rs.m_frameMeta.clear();
 	rs.m_fileSlotGate.Notify();
 	ImplState* s = rs.FindImpl();
@@ -1798,6 +1890,7 @@ void VpvHostAccess::OnStateAccepted(
 	}
 	if (materialSourceTransition)
 	{
+		rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 		RendererExtension::NotifyLifecycle(
 			RendererExtension::Lifecycle::StateAccepted,
 			s,
@@ -1822,10 +1915,21 @@ bool VpvHostAccess::DecideIngress(
 		return true;
 	const auto& frameState = *static_cast<const VideoStateComPtr*>(frameStatePtr);
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	const bool alreadyClassified = rs.m_ingressClassifiedBeforeRate;
+	rs.m_ingressClassifiedBeforeRate = false;
 	if (CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive))
 		return false;
 	rs.IngressHardwareArrival(videoFrame);
-	rs.IngressCountersBefore();
+	if (!alreadyClassified)
+	{
+		rs.IngressCountersBefore();
+		uint64_t generation = 0;
+		{
+			std::lock_guard<std::mutex> guard(r.m_queueMutex);
+			generation = r.m_queueGeneration;
+		}
+		rs.IngressClassifyTimestamp(videoFrame, generation);
+	}
 	const int64_t callbackQpc = PerformanceCounterNow();
 	rs.IngressAfterRate(callbackQpc);
 
@@ -2492,6 +2596,7 @@ void VpvHostAccess::OnFrameDequeued(
 	s->passTimerHook.AttachCompileCounter(originalOnDequeue ? nullptr : &s->shaderCompile, originalOnDequeue ? nullptr : s->cache);
 	if (!originalOnDequeue)
 	{
+		LoadTestShaderCacheOverrideOnce(*s);
 		// Close any leaked open window BEFORE adopting worker warm-up blobs so adopted worker shaders can never
 		// be billed to the leaked window as render compiles.
 		ShaderCompileCounter::FrameResult leakedCompile = s->shaderCompile.CloseLeakedWindow(s->cache);
@@ -2625,7 +2730,7 @@ void VpvHostAccess::PlanOutputs(
 	s->CheckRenderAheadChainDepthLocked();
 	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
 	const double contentHz = rs.m_currentFrameMeta.filmHz > 0.0 ?
-		rs.m_currentFrameMeta.filmHz : captureRateHz;
+		rs.m_currentFrameMeta.filmHz : (captureRateHz > 0.0 ? captureRateHz : signalHz);
 	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
 	s->ApplyResyncLibplaceboFlush(sourceSequence);
 	s->currentFrameCounter = frame.GetCounter();
@@ -2767,31 +2872,15 @@ bool VpvHostAccess::WaitForDequeueLocked(
 	if (originalPathway)
 		return false;
 	RendererState& rs = VpvHostStore::RendererOf(r);
-	const bool isPreviewSite = alreadyReady || r.m_previewWaiting;
-	if (isPreviewSite)
-	{
-		if (wakeOnCalibrationPattern &&
-			CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive))
-		{
-			r.m_previewWaiting = false;
-			return true;
-		}
-		if (!alreadyReady)
-		{
-			r.m_queueChanged.wait(lock, [&r, &rs, wakeOnCalibrationPattern]()
-			{
-				return r.m_stopRequested || r.CanDequeueLocked() ||
-					(wakeOnCalibrationPattern &&
-						CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive));
-			});
-		}
-	}
-	else
-	{
-		rs.WaitForDequeueLocked(lock, wakeOnCalibrationPattern);
-	}
+	static_cast<void>(alreadyReady);
+	// RC4: honour HoldTicksUntilDueLocked() / FileHeadTicksUntilDueLocked() on both the preview
+	// site (even when alreadyReady == true) and the dequeue site so delay-budget holds apply cleanly.
+	rs.WaitForDequeueLocked(lock, wakeOnCalibrationPattern);
 	if (r.m_stopRequested)
+	{
+		r.m_previewWaiting = false;
 		return false;
+	}
 	if ((wakeOnCalibrationPattern &&
 			CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive)) ||
 		!r.CanDequeueLocked())
@@ -2933,6 +3022,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	s->drawRgbCpuFallback = false;
 	s->drawNativeRgbUpload = false;
 	const auto& analysisSource = *static_cast<const AnalysisLumaSource*>(analysisSourcePtr);
+	s->drawAnalysisValid = analysisSource.IsValid();
 
 	auto& sa = s->vpv.sourceAnalysis;
 	// P6-CUTLAW (owner D1): on the VP-V pathway Bill's scene consumers (NLS / crop / subtitle resets) follow U7's confirmed cut
@@ -3067,6 +3157,7 @@ void VpvHostAccess::ApplyRenderParameters(void* h, const std::string& chromaUpsc
 	if (originalPathway)
 		return RestoreLockedBillChroma(h);
 	ImplState& s = VpvHostStore::ImplOf(h);
+	LoadTestShaderCacheOverrideOnce(s);
 	s.RefreshDebandYield(false);
 	// Bill's pristine projected debandParams.grain (from the snapshot, so a yield cannot lose it) BEFORE VP-V
 	// modifies debandParams.grain, so live toggles of deband_grain off -> on restore Bill's exact grain value.
@@ -3302,6 +3393,16 @@ int VpvHostAccess::TryUploadRawOrDv(
 
 	const bool payloadRaw = convertedPayload && Vpv::Capture::IsRaw(*convertedPayload);
 	const bool payloadDvRaw = convertedPayload && Vpv::Capture::DvTunnelRawOf(*convertedPayload);
+	if (payloadRaw && s.drawAnalysisValid && s.rawAnalysisLoggedGeneration != s.currentFrameGeneration)
+	{
+		s.rawAnalysisLoggedGeneration = s.currentFrameGeneration;
+		DebugLog::Log(
+			"Alpha raw-frame analysis: the CPU reads the captured frame (generation=%llu encoding=%d %dx%d)",
+			static_cast<unsigned long long>(s.currentFrameGeneration),
+			static_cast<int>(state.videoFrameEncoding),
+			width,
+			height);
+	}
 
 	auto reportYcbcrIngress = [&]() {
 		if (lossless422Upload)
@@ -4105,6 +4206,7 @@ void VpvHostAccess::ClearThreadStagedSettings() noexcept
 void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 {
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	VpvHostStore::UnregisterUnattachedBuildConfig(rs.m_unattachedBuildConfig);
 	rs.m_unattachedBuildConfig = nullptr;
 	const bool locked = rs.m_unattachedOriginalLock.load(std::memory_order_acquire);
@@ -4170,6 +4272,27 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 		static_cast<int64_t>(r.m_callbackGeneration));
 	if (!locked)
 		rs.m_dynamicDrive.Attach(rs.DynamicDriveContext());
+}
+
+// VPV-GATED: runs before Bill's OnVideoFrame / UpdateFrameRateAndPPM on VP-V pathway only.
+void VpvHostAccess::BeforeVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	if (r.m_state.load(std::memory_order_acquire) != ::RendererState::RENDERSTATE_RENDERING)
+		return;
+	uint64_t enqueueGeneration = 0;
+	{
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		if (r.m_stopRequested)
+			return;
+		enqueueGeneration = r.m_queueGeneration;
+	}
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.IngressCountersBefore();
+	rs.IngressClassifyTimestamp(videoFrame, enqueueGeneration);
+	rs.m_ingressClassifiedBeforeRate = true;
 }
 
 void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept
@@ -4263,6 +4386,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s);
@@ -4279,6 +4403,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
 	if (ImplState* s = rs.FindImpl())
 	{
 		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s);

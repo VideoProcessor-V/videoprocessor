@@ -134,8 +134,8 @@ std::vector<ShortcutIssue> ShortcutIssues(const ConfigEditorCore::ConfigDocument
                 owner = &renderer->second;
         if (owner)
         {
-            issues.push_back({ QStringLiteral("[shortcuts] %1 and %2 both use %3. Fixed shortcuts must be unique.")
-                .arg(owner->first, label, QString::fromStdString(canonical)),
+            issues.push_back({ QStringLiteral("[shortcuts] %1 and %2 (%3) both use %4. Each fixed shortcut must be unique.")
+                .arg(owner->first, label, key, QString::fromStdString(canonical)),
                 field, owner->second });
             return;
         }

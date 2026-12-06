@@ -425,13 +425,29 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     if (Vpv::RendererHost::ChainNeedsConfigure(effectiveTemporalDither, h.appliedTemporalDither,
             h.shaderSelection.generation, h.appliedShaderGeneration, h.pipelineSlots.OriginalPathway()))
     {
+        const bool temporalDitherChanged = (effectiveTemporalDither != h.appliedTemporalDither);
         h.appliedTemporalDither = effectiveTemporalDither;
         h.appliedShaderGeneration = h.shaderSelection.generation;
         const std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
                 h.shaderSelection.requested, h.appliedTemporalDither);
+        if (temporalDitherChanged)
+        {
+            const char* note =
+                h.appliedTemporalDither == "sigma_delta" ? " (VP sigma-delta selected)" :
+                (h.appliedTemporalDither == "libplacebo" || h.appliedTemporalDither == "off") ?
+                    " (the shader list's sigma-delta left out)" : "";
+            DebugLog::Log("Temporal dither: %s%s", h.appliedTemporalDither.c_str(), note);
+        }
         for (const uint64_t sig : h.customHooks.Configure(effective))
             NlsHookRecovery::ResetFailedHook(h.renderer, sig);
+        if (!effective.empty())
+        {
+            DebugLog::Log("Alpha shaders: selected \"%s\" (NLS %s, %zu custom hook(s))",
+                h.shaderSelection.selectorRaw.c_str(),
+                h.nlsRule.filename.empty() ? "off" : "on",
+                effective.size());
+        }
         h.PublishCustomShaderStatus();
     }
     if (h.customHooks.Ensure(hookTemplates) || lowLatencyQueue != h.customHooksPublishedLowLatency)

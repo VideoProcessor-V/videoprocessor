@@ -116,7 +116,7 @@ vec4 td_ch_unpack_mh(vec4 raw)
 vec4 td_ch_pack_tmp(vec4 v)
 {
 #if defined(TD_CH_MH_NORM16) && TD_CH_MH_NORM16
-    return vec4(td_pack_band_l(v.x), td_pack_band_l(v.y), td_pack_band_l(v.z), td_pack_band_l(v.w));
+    return vec4(td_pack_band_s(v.x), td_pack_band_s(v.y), td_pack_band_l(v.z), td_pack_band_l(v.w));
 #else
     return v;
 #endif
@@ -125,7 +125,7 @@ vec4 td_ch_pack_tmp(vec4 v)
 vec4 td_ch_unpack_tmp(vec4 raw)
 {
 #if defined(TD_CH_MH_NORM16) && TD_CH_MH_NORM16
-    return vec4(td_unpack_band_l(raw.x), td_unpack_band_l(raw.y), td_unpack_band_l(raw.z), td_unpack_band_l(raw.w));
+    return vec4(td_unpack_band_s(raw.x), td_unpack_band_s(raw.y), td_unpack_band_l(raw.z), td_unpack_band_l(raw.w));
 #else
     return raw;
 #endif
@@ -356,6 +356,9 @@ void td_ch_bicubic_direct(vec2 sLocal, ivec4 cActive, ivec2 p, out vec2 outUv, o
         vec4 wx = td_cubic_weights(sLocal.x - float(i0.x));
         vec4 wy = td_cubic_weights(sLocal.y - float(i0.y));
         bool anyBad = false;
+        bool bBase = false;
+        vec2 base = td_ch_fetch_active(i0, cActive, bBase);
+        anyBad = bBase;
         vec2 acc = vec2(0.0);
         for (int j = 0; j < 4; ++j)
         {
@@ -365,10 +368,11 @@ void td_ch_bicubic_direct(vec2 sLocal, ivec4 cActive, ivec2 p, out vec2 outUv, o
                 bool bt = false;
                 vec2 tap = td_ch_fetch_active(ivec2(i0.x - 1 + i, i0.y - 1 + j), cActive, bt);
                 anyBad = anyBad || bt;
-                row += wx[i] * tap;
+                row += wx[i] * (tap - base);
             }
             acc += wy[j] * row;
         }
+        acc += base;
         if (td_is_bad(acc.x) || td_is_bad(acc.y))
         {
             outUv = td_ch_cur_fallback(p);
@@ -747,11 +751,12 @@ if (ldsInBounds)
 {
     vec4 wx = td_cubic_weights(sLocal.x - float(ldsI0.x));
     vec4 wy = td_cubic_weights(sLocal.y - float(ldsI0.y));
-    vec2 r0 = wx.x * td_ch_sh_uv[ldsRy    ][ldsRx] + wx.y * td_ch_sh_uv[ldsRy    ][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy    ][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy    ][ldsRx + 3];
-    vec2 r1 = wx.x * td_ch_sh_uv[ldsRy + 1][ldsRx] + wx.y * td_ch_sh_uv[ldsRy + 1][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy + 1][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy + 1][ldsRx + 3];
-    vec2 r2 = wx.x * td_ch_sh_uv[ldsRy + 2][ldsRx] + wx.y * td_ch_sh_uv[ldsRy + 2][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy + 2][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy + 2][ldsRx + 3];
-    vec2 r3 = wx.x * td_ch_sh_uv[ldsRy + 3][ldsRx] + wx.y * td_ch_sh_uv[ldsRy + 3][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy + 3][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy + 3][ldsRx + 3];
-    vec2 acc = wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3;
+    vec2 base = td_ch_sh_uv[ldsRy + 1][ldsRx + 1];
+    vec2 r0 = wx.x * (td_ch_sh_uv[ldsRy    ][ldsRx] - base) + wx.y * (td_ch_sh_uv[ldsRy    ][ldsRx + 1] - base) + wx.z * (td_ch_sh_uv[ldsRy    ][ldsRx + 2] - base) + wx.w * (td_ch_sh_uv[ldsRy    ][ldsRx + 3] - base);
+    vec2 r1 = wx.x * (td_ch_sh_uv[ldsRy + 1][ldsRx] - base) + wx.z * (td_ch_sh_uv[ldsRy + 1][ldsRx + 2] - base) + wx.w * (td_ch_sh_uv[ldsRy + 1][ldsRx + 3] - base);
+    vec2 r2 = wx.x * (td_ch_sh_uv[ldsRy + 2][ldsRx] - base) + wx.y * (td_ch_sh_uv[ldsRy + 2][ldsRx + 1] - base) + wx.z * (td_ch_sh_uv[ldsRy + 2][ldsRx + 2] - base) + wx.w * (td_ch_sh_uv[ldsRy + 2][ldsRx + 3] - base);
+    vec2 r3 = wx.x * (td_ch_sh_uv[ldsRy + 3][ldsRx] - base) + wx.y * (td_ch_sh_uv[ldsRy + 3][ldsRx + 1] - base) + wx.z * (td_ch_sh_uv[ldsRy + 3][ldsRx + 2] - base) + wx.w * (td_ch_sh_uv[ldsRy + 3][ldsRx + 3] - base);
+    vec2 acc = base + (wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3);
     if (td_is_bad(acc.x) || td_is_bad(acc.y))
     {
         outUv = td_ch_cur_fallback(p);
@@ -867,20 +872,23 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
 
 int center = lx + TD_RAD_BASE;
 vec2 cVal = td_ch_h[ly][center];
-vec2 accFine = TD_TAP_FINE[TD_RAD_FINE] * cVal;
-vec2 accBase = TD_TAP_BASE[TD_RAD_BASE] * cVal;
+vec2 dFineH = vec2(0.0);
+vec2 dBaseH = vec2(0.0);
 for (int k = 1; k <= TD_RAD_FINE; ++k)
 {
-    vec2 s = td_ch_h[ly][center - k] + td_ch_h[ly][center + k];
-    accFine += TD_TAP_FINE[TD_RAD_FINE + k] * s;
-    accBase += TD_TAP_BASE[TD_RAD_BASE + k] * s;
+    vec2 d = (td_ch_h[ly][center - k] - cVal) + (td_ch_h[ly][center + k] - cVal);
+    dFineH += TD_TAP_FINE[TD_RAD_FINE + k] * d;
+    dBaseH += TD_TAP_BASE[TD_RAD_BASE + k] * d;
 }
 for (int k = TD_RAD_FINE + 1; k <= TD_RAD_BASE; ++k)
 {
-    accBase += TD_TAP_BASE[TD_RAD_BASE + k] * (td_ch_h[ly][center - k] + td_ch_h[ly][center + k]);
+    vec2 d = (td_ch_h[ly][center - k] - cVal) + (td_ch_h[ly][center + k] - cVal);
+    dBaseH += TD_TAP_BASE[TD_RAD_BASE + k] * d;
 }
+vec2 dH = dFineH - dBaseH;
+vec2 accBase = cVal + dBaseH;
 
-imageStore(tmp_cb, p, td_ch_pack_tmp(vec4(accFine.x, accFine.y, accBase.x, accBase.y)));
+imageStore(tmp_cb, p, td_ch_pack_tmp(vec4(dH.x, dH.y, accBase.x, accBase.y)));
 )GLSL";
 
 		extern const char* const kPassChromaBandVHeader = R"GLSL(
@@ -945,17 +953,26 @@ int centerB = ly + TD_RAD_BASE;
 int centerF = ly + TD_RAD_FINE;
 vec2 sv = texelFetch(src_uv, p, 0).xy;
 vec2 srcVal = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
-vec2 gFine = TD_TAP_FINE[TD_RAD_FINE] * td_ch_vf[centerF][lx];
+vec2 b0 = td_ch_vb[centerB][lx];
+vec2 vFineDH = TD_TAP_FINE[TD_RAD_FINE] * td_ch_vf[centerF][lx];
+vec2 dVFineB = vec2(0.0);
+vec2 dVBaseB = vec2(0.0);
 for (int k = 1; k <= TD_RAD_FINE; ++k)
-    gFine += TD_TAP_FINE[TD_RAD_FINE + k] * (td_ch_vf[centerF - k][lx] + td_ch_vf[centerF + k][lx]);
+{
+    vFineDH += TD_TAP_FINE[TD_RAD_FINE + k] * (td_ch_vf[centerF - k][lx] + td_ch_vf[centerF + k][lx]);
+    vec2 d = (td_ch_vb[centerB - k][lx] - b0) + (td_ch_vb[centerB + k][lx] - b0);
+    dVFineB += TD_TAP_FINE[TD_RAD_FINE + k] * d;
+    dVBaseB += TD_TAP_BASE[TD_RAD_BASE + k] * d;
+}
+for (int k = TD_RAD_FINE + 1; k <= TD_RAD_BASE; ++k)
+{
+    vec2 d = (td_ch_vb[centerB - k][lx] - b0) + (td_ch_vb[centerB + k][lx] - b0);
+    dVBaseB += TD_TAP_BASE[TD_RAD_BASE + k] * d;
+}
 
-vec2 gBase = TD_TAP_BASE[TD_RAD_BASE] * td_ch_vb[centerB][lx];
-for (int k = 1; k <= TD_RAD_BASE; ++k)
-    gBase += TD_TAP_BASE[TD_RAD_BASE + k] * (td_ch_vb[centerB - k][lx] + td_ch_vb[centerB + k][lx]);
-
-vec2 bL = gBase;
-vec2 bM = gFine - bL;
-vec2 bH = srcVal - gFine;
+vec2 bL = b0 + dVBaseB;
+vec2 bM = vFineDH + (dVFineB - dVBaseB);
+vec2 bH = (srcVal - b0) - (vFineDH + dVFineB);
 imageStore(bands_l, p, vec4(td_ch_pack_l(bL), 0.0, 0.0));
 imageStore(bands_mh, p, td_ch_pack_mh(vec4(bM.x, bM.y, bH.x, bH.y)));
 )GLSL";

@@ -4,6 +4,7 @@
 #include "VpvRenderingProfileSections.h"
 #include "VpvConfigFormApi.h"
 #include <DisplayRuleExpression.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 
 #include <QAction>
@@ -2856,9 +2857,11 @@ namespace Vpv
             const std::string when = whenValue.trimmed().toStdString();
             if (!when.empty())
             {
-                DisplayRuleExpression::Expression expression;
+                Vpv::RuleExpression::Expression expression;
                 std::string error;
-                contentGated = expression.Compile(when, error, false) && expression.Variables().count("content") != 0;
+                contentGated = expression.Compile(when, error, false) &&
+                    (expression.Variables().count("content") != 0 ||
+                     expression.Variables().count("previous.content") != 0);
             }
             const QString cadenceFixes = effectiveChoiceValue(qobject_cast<QComboBox*>(findProfileWidget(
                 controlName(sectionPrefix, QStringLiteral("cadence_class_fixes")))));

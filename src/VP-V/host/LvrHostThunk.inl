@@ -494,6 +494,8 @@ bool VpvHostAccess::BeginResolvedMotion(LibplaceboVideoRenderer& r, double captu
 	if (!TryResolvedMotionSettings(r, resolved)) return false;
 	const bool interlaced = state && state->displayMode && state->displayMode->IsInterlaced();
 	const int order = state && state->displayMode ? static_cast<int>(state->displayMode->FirstFieldOrder()) : 0;
+	if (captureRateHz <= 0.0 && state && state->displayMode)
+		captureRateHz = state->displayMode->RefreshRateHz();
 	r.m_impl->temporalRenderer.Begin(resolved, captureRateHz,
 		r.m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
 		interlaced, order, epoch, sequence, pts, discontinuity, subtitleComposition, cadenceRepeat);

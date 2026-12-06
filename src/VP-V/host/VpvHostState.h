@@ -517,6 +517,8 @@ struct VpvHostAccess::ImplState
 	bool earlyOpenFailed = false;
 	std::atomic<size_t> earlyUploadQueueTarget{ AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH + 1 };
 	uint64_t rawAnalysisLoggedGeneration = 0;
+	bool drawAnalysisValid = false;
+	bool testShaderCacheLoaded = false;
 	uint64_t earlyUsed = 0;
 	uint64_t earlyFallback = 0;
 	uint64_t earlyLate = 0;
@@ -550,7 +552,8 @@ struct VpvHostAccess::ImplState
 	void ReadRgbCpuFailSeam()
 	{
 		char v[32]{};
-		if (GetEnvironmentVariableA("VP_TEST_RGB_CPU_FAIL", v, sizeof(v)) == 0 || GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+		const DWORD n = GetEnvironmentVariableA("VP_TEST_RGB_CPU_FAIL", v, sizeof(v));
+		if (n == 0 || n >= sizeof(v))
 			return;
 		const std::string text(v);
 		const size_t colon = text.find(':');
@@ -1246,6 +1249,15 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::atomic<bool> m_queueTimingFixes{ true };
 	std::atomic<size_t> m_queueTargetFloor{ 0 };
 	std::atomic<ULONGLONG> m_captureMissedLogTick{ 0 };
+	uint64_t m_captureMissedLogCount = 0;
+	// RC3 / RC5: VP-V capture-thread timestamp-gap & early continuous capture-rate seeding state.
+	std::atomic<uint64_t> m_ingressTimestampResetEpoch{ 0 };
+	uint64_t m_seenIngressTimestampResetEpoch = 0;
+	uint64_t m_prevIngressGeneration = 0;
+	timingclocktime_t m_prevIngressTimestamp = 0;
+	timingclocktime_t m_earlyRateFirstTimestamp = 0;
+	uint64_t m_earlyRateFrameCount = 0;
+	bool m_ingressClassifiedBeforeRate = false;
 	std::string m_requestedShaderFingerprint;
 	LedDrive::DynamicDriveHost m_dynamicDrive;
 	bool m_lowLatencyQueue = false;
@@ -1291,6 +1303,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;
 	void IngressHardwareArrival(VideoFrame& videoFrame);
+	void IngressClassifyTimestamp(const VideoFrame& videoFrame, uint64_t currentGeneration);
 	void IngressCountersBefore();
 	void IngressAfterRate(int64_t callbackQpc);
 	bool IngressPulldown(RendererExtension::IngressContext& ic);

@@ -53,11 +53,153 @@ void VpvHostAccess::RendererState::IngressHardwareArrival(VideoFrame& videoFrame
 	}
 }
 
-// Block 2a (right before Bill's UpdateFrameRateAndPPM): snapshot missed / break counters.
+// Block 2a (right before CaptureTimestampGap classification / Bill's UpdateFrameRateAndPPM):
+// snapshot missed / break counters.
 void VpvHostAccess::RendererState::IngressCountersBefore()
 {
 	m_ingressMissedBefore = m_captureMissedFrames.load(std::memory_order_relaxed);
 	m_ingressBreaksBefore = m_captureTimestampBreaks.load(std::memory_order_relaxed);
+}
+
+// RC3 & RC5 (VP-V pathway only; capture thread, serial callbacks):
+// Classifies inter-frame capture timestamp steps via CaptureTimestampGap::Classify so bounded
+// missed-frame runs increment m_captureMissedFrames (keeping Bill's cumulative PPM cadence estimate
+// intact) while larger breaks increment m_captureTimestampBreaks, and seeds m_measuredFrameRate
+// early after a continuous non-gap window (>= 12 frames and >= 0.5 s) while it is still 0.0.
+void VpvHostAccess::RendererState::IngressClassifyTimestamp(
+	const VideoFrame& videoFrame,
+	uint64_t currentGeneration)
+{
+	ImplState* const impl = FindImpl();
+	if ((impl && impl->pipelineSlots.OriginalPathway()) ||
+		m_originalPathway.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
+	const timingclocktime_t frameTimestamp = videoFrame.GetTimingTimestamp();
+	if (!m_timingClock || frameTimestamp <= 0)
+		return;
+
+	const timingclocktime_t ticksPerSecond = m_timingClock->TimingClockTicksPerSecond();
+	const timingclocktime_t billExpectedTicks =
+		bill.m_expectedPpmFrameTicks.load(std::memory_order_acquire);
+	const double measuredHz = m_measuredFrameRate.load(std::memory_order_relaxed);
+	timingclocktime_t expectedFrameTicks = 0;
+	if (measuredHz > 0.0 && ticksPerSecond > 0)
+	{
+		expectedFrameTicks = static_cast<timingclocktime_t>(
+			std::llround(static_cast<double>(ticksPerSecond) / measuredHz));
+	}
+	if (expectedFrameTicks <= 0)
+		expectedFrameTicks = billExpectedTicks;
+	if (expectedFrameTicks <= 0 && ticksPerSecond > 0)
+	{
+		double nominalHz = 0.0;
+		{
+			std::lock_guard<std::mutex> guard(m_stateMutex);
+			if (m_videoState && m_videoState->displayMode)
+				nominalHz = m_videoState->displayMode->RefreshRateHz();
+		}
+		if (nominalHz > 0.0)
+		{
+			expectedFrameTicks = static_cast<timingclocktime_t>(
+				std::llround(static_cast<double>(ticksPerSecond) / nominalHz));
+		}
+	}
+
+	const uint64_t resetEpoch = m_ingressTimestampResetEpoch.load(std::memory_order_acquire);
+	if (resetEpoch != m_seenIngressTimestampResetEpoch ||
+		currentGeneration != m_prevIngressGeneration ||
+		videoFrame.IsSourceDiscontinuity())
+	{
+		m_seenIngressTimestampResetEpoch = resetEpoch;
+		m_prevIngressGeneration = currentGeneration;
+		m_prevIngressTimestamp = 0;
+		m_earlyRateFirstTimestamp = 0;
+		m_earlyRateFrameCount = 0;
+	}
+
+	const timingclocktime_t previousTimestamp = m_prevIngressTimestamp;
+	m_prevIngressTimestamp = frameTimestamp;
+
+	if (previousTimestamp > 0 && expectedFrameTicks > 0)
+	{
+		const timingclocktime_t observedTicks = frameTimestamp - previousTimestamp;
+		const CaptureTimestampGap::Step step = CaptureTimestampGap::Classify(
+			static_cast<long long>(observedTicks),
+			static_cast<long long>(expectedFrameTicks),
+			static_cast<long long>(ticksPerSecond));
+		if (step.kind == CaptureTimestampGap::Kind::Missed && step.missed > 0)
+		{
+			const uint64_t missedCount = static_cast<uint64_t>(step.missed);
+			const uint64_t totalMissed =
+				m_captureMissedFrames.fetch_add(missedCount, std::memory_order_relaxed) + missedCount;
+			const ULONGLONG nowTick = GetTickCount64();
+			const ULONGLONG prevTick = m_captureMissedLogTick.load(std::memory_order_relaxed);
+			if (m_captureMissedLogCount < 20 || prevTick == 0 || nowTick - prevTick >= 2000)
+			{
+				++m_captureMissedLogCount;
+				m_captureMissedLogTick.store(nowTick, std::memory_order_relaxed);
+				DebugLog::Log(
+					"Capture: capture missed %lld frame(s) (%lld ticks; expected %lld; total %llu)",
+					step.missed,
+					static_cast<long long>(observedTicks),
+					static_cast<long long>(expectedFrameTicks),
+					static_cast<unsigned long long>(totalMissed));
+			}
+			// Keep Bill's cumulative PPM cadence estimate intact across bounded missed frames
+			// (CaptureTimestampGap.h: Missed counts missed frames without resetting the rate).
+			const timingclocktime_t adjustExpected =
+				billExpectedTicks > 0 ? billExpectedTicks : expectedFrameTicks;
+			if (adjustExpected > 0 &&
+				bill.m_firstPpmFrameTimestamp.load(std::memory_order_acquire) != 0)
+			{
+				bill.m_lastPpmFrameTimestamp.store(
+					frameTimestamp - adjustExpected,
+					std::memory_order_release);
+				bill.m_ppmFrameCount.fetch_add(missedCount, std::memory_order_relaxed);
+			}
+			m_earlyRateFirstTimestamp = frameTimestamp;
+			m_earlyRateFrameCount = 1;
+			return;
+		}
+		if (step.kind == CaptureTimestampGap::Kind::Break)
+		{
+			m_captureTimestampBreaks.fetch_add(1, std::memory_order_relaxed);
+			m_earlyRateFirstTimestamp = frameTimestamp;
+			m_earlyRateFrameCount = 1;
+			return;
+		}
+	}
+
+	// RC5: track a short continuous non-gap window (>= 12 frames and >= 0.5 s) and seed
+	// m_measuredFrameRate while it is still 0.0; Bill's UpdateFrameRateAndPPM overwrites at 5 s.
+	if (m_earlyRateFirstTimestamp <= 0 || m_earlyRateFrameCount == 0 || frameTimestamp <= m_earlyRateFirstTimestamp)
+	{
+		m_earlyRateFirstTimestamp = frameTimestamp;
+		m_earlyRateFrameCount = 1;
+		return;
+	}
+	++m_earlyRateFrameCount;
+	if (ticksPerSecond > 0 && m_earlyRateFrameCount >= 12)
+	{
+		const timingclocktime_t elapsedTicks = frameTimestamp - m_earlyRateFirstTimestamp;
+		if (elapsedTicks > 0 && elapsedTicks * 2 >= ticksPerSecond &&
+			m_measuredFrameRate.load(std::memory_order_relaxed) <= 0.0)
+		{
+			const double elapsedSeconds =
+				static_cast<double>(elapsedTicks) / static_cast<double>(ticksPerSecond);
+			const double earlyRate =
+				static_cast<double>(m_earlyRateFrameCount - 1) / elapsedSeconds;
+			if (earlyRate > 0.0)
+			{
+				double expectedZero = 0.0;
+				m_measuredFrameRate.compare_exchange_strong(
+					expectedZero, earlyRate, std::memory_order_relaxed);
+			}
+		}
+	}
 }
 
 // Block 2b (right after Bill's UpdateFrameRateAndPPM): missed frames and timestamp breaks

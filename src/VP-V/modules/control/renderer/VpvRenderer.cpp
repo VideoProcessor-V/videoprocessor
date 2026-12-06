@@ -145,6 +145,7 @@ namespace Vpv
 		const Ingress::CallbackGate::Use ingressUse(VpvHostAccess::IngressGate(*this));
 		if (!ingressUse)
 			return;
+		VpvHostAccess::BeforeVideoFrame(*this, videoFrame);
 		LibplaceboVideoRenderer::OnVideoFrame(videoFrame);
 	}
 
