@@ -342,7 +342,6 @@ vec4 hook() {
 //!BIND CHROMA
 //!BIND LUMA
 //!BIND LUMA_LR
-//!WHEN CHROMA.w LUMA.w <
 //!DESC Chroma From Luma Prediction (Smoothing Chroma)
 
 float comp_w(vec2 spatial_distance, float intensity_distance) {

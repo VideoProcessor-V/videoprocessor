@@ -1096,6 +1096,12 @@ color.a = 1.0;
 	{
 		const GpuAttribution::OwnerScope ownerScope("extended_range");
 		Hooks* self = static_cast<Hooks*>(priv);
+		if (!self->gpu || self->gpu != params->gpu)
+		{
+			if (self->gpu && self->gpu != params->gpu)
+				self->ForgetGpuHandles();
+			return Failure();
+		}
 		pl_color_space color = params->color;
 		if (!self->AppendRestore(params->sh, color, params->rect))
 			return Failure();
@@ -1151,6 +1157,12 @@ color.a = 1.0;
 	{
 		const GpuAttribution::OwnerScope ownerScope("extended_range");
 		Hooks* self = static_cast<Hooks*>(priv);
+		if (!self->gpu || self->gpu != params->gpu)
+		{
+			if (self->gpu && self->gpu != params->gpu)
+				self->ForgetGpuHandles();
+			return Failure();
+		}
 		if (!params->tex)
 			return Failure();
 		// Only its own texture is resized: the carry's may be this frame's
@@ -1320,7 +1332,11 @@ color.a = 1.0;
 	int Hooks::LateReady(pl_gpu gpu)
 	{
 		if (!this->gpu || this->gpu != gpu)
+		{
+			if (this->gpu && this->gpu != gpu)
+				ForgetGpuHandles();
 			return -1;
+		}
 		const bool lutMode = decision.lut != nullptr;
 		const bool gamutMode = decision.libplaceboMapsPrimaries;
 		// Nothing to add (no SCALED picture this frame): leave the stage

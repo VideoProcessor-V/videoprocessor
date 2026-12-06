@@ -90,6 +90,7 @@ namespace VpNets
 	private:
 		struct Impl;
 		std::unique_ptr<Impl> impl;
+		void ForgetGpuHandles();
 		int RunFusedLayer(const ConvLayer& layer, const FusedShader& shader, void* dispatch, void* timer, std::string* error);
 		std::vector<TexFormat> disabled;
 		std::unique_ptr<PlNetRunner> lumaRunner, srcLumaRunner, deltaRunner;   // the POST_KERNEL RGB splice

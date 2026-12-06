@@ -426,6 +426,12 @@ namespace Gpu
 
 	void TdV2GpuEngine::ResetCarry(pl_gpu gpu)
 	{
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+		{
+			// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			Release(nullptr);
+			return;
+		}
 		hasCarry_ = false;
 		carryW_ = 0;
 		carryH_ = 0;
@@ -455,7 +461,8 @@ namespace Gpu
 		lastActiveCellFraction_ = -1.0;
 		lastLumaActiveRefCount_ = 0;
 		coverageAdaptiveState_.Reset();
-		FlushBandRingCache(gpu);
+		const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
+		FlushBandRingCache(canDestroy ? gpu : nullptr);
 		for (int r = 0; r < 3; ++r)
 		{
 			hasPrevRoleStats_[r] = false;
@@ -465,10 +472,10 @@ namespace Gpu
 			prevRoleStatsTimeSec_[r] = 0.0;
 			for (int j = 0; j < 3; ++j)
 				prevRoleStatsRoles_[r][j] = 0;
-			if (gpu != nullptr && prevRoleStatsTex_[r] != nullptr)
+			if (canDestroy && prevRoleStatsTex_[r] != nullptr)
 				pl_tex_destroy(gpu, &prevRoleStatsTex_[r]);
 		}
-		if (gpu != nullptr)
+		if (canDestroy)
 		{
 			for (pl_tex* t : { &carryCleanTex_, &anchorCleanTex_, &anchorBarredTex_[0], &anchorBarredTex_[1], &anchorPrecTex_[0], &anchorPrecTex_[1], &cellDriftTex_, &ebHistTex_[0], &ebHistTex_[1] })
 			{
@@ -480,8 +487,9 @@ namespace Gpu
 
 	void TdV2GpuEngine::Release(pl_gpu gpu)
 	{
-		ResetCarry(gpu);
-		if (gpu != nullptr)
+		const bool sameGpu = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
+		ResetCarry(sameGpu ? gpu : nullptr);
+		if (sameGpu)
 		{
 			DestroyPrivateScratch(gpu);
 			for (pl_tex* t : {
@@ -535,6 +543,7 @@ namespace Gpu
 			}
 			paramSsboPool_.Forget();
 		}
+		ownerGpu_ = nullptr;
 		seedHeaderCache_.Clear();
 		chromaApplyHeaderCache_.Clear();
 		qualityEvHeaderCache_.Clear();
@@ -826,6 +835,7 @@ namespace Gpu
 
 	void TdV2GpuEngine::FlushBandRingCache(pl_gpu gpu)
 	{
+		const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
 		for (BandRingSlot& s : bandRing_)
 		{
 			s.valid = false;
@@ -837,7 +847,7 @@ namespace Gpu
 			s.compact = false;
 			s.norm16 = false;
 			s.lruTick = 0;
-			if (gpu != nullptr)
+			if (canDestroy)
 			{
 				if (s.fullTex != nullptr) pl_tex_destroy(gpu, &s.fullTex);
 				if (s.mhTex != nullptr) pl_tex_destroy(gpu, &s.mhTex);
@@ -964,6 +974,9 @@ namespace Gpu
 
 		if (gpu == nullptr || dispatch == nullptr)
 			return failVisible("TdV2GpuEngine::ProcessFrameGpu null pl_gpu or pl_dispatch", StandInKind::GpuDispatchFailed);
+		if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+		ownerGpu_ = gpu;
 
 		if (!(PeakCodeForBits(cfg_.sourceBits) > 0.0) || !in.psdShape.IsValid())
 		{
@@ -1923,6 +1936,9 @@ namespace Gpu
 
 		if (gpu == nullptr || dispatch == nullptr)
 			return failVisible("TdV2GpuEngine null pl_gpu or pl_dispatch", StandInKind::GpuDispatchFailed);
+		if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+		ownerGpu_ = gpu;
 
 		if (!(PeakCodeForBits(cfg_.sourceBits) > 0.0) || !in.psdShape.IsValid())
 		{
@@ -2636,6 +2652,9 @@ namespace Gpu
 
 		if (!gpu || !dispatch)
 			return failChroma("ApplyChromaDeltaGpu null pl_gpu or pl_dispatch", StandInKind::GpuDispatchFailed);
+		if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+		ownerGpu_ = gpu;
 		if (in.lumaW <= 0 || in.lumaH <= 0)
 			return failChroma("ApplyChromaDeltaGpu invalid luma dimensions", StandInKind::GpuDispatchFailed);
 		if (!std::isfinite(in.siting.shiftX) || !std::isfinite(in.siting.shiftY))
@@ -6013,6 +6032,9 @@ namespace Gpu
 				standIns->Engage(StandInKind::GpuDispatchFailed, "ComputeQualityEvidenceGpu invalid inputs");
 			return false;
 		}
+		if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+		ownerGpu_ = gpu;
 		const int cellPx = cfg_.cellPx > 0 ? cfg_.cellPx : kCanonicalBlockPx;
 		const int cw = (w + cellPx - 1) / cellPx;
 		const int ch = (h + cellPx - 1) / cellPx;

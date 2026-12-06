@@ -528,6 +528,7 @@ namespace Gpu
 		void DestroyPrivateScratch(pl_gpu gpu);
 
 		Config cfg_;
+		pl_gpu ownerGpu_ = nullptr;
 		pl_tex privCurL_ = nullptr;
 		pl_tex privRefL_[kMaxChromaGpuRefs] = {};
 		pl_tex privHalfAreaTmp_ = nullptr;

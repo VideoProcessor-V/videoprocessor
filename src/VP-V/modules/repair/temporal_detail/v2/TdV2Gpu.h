@@ -945,6 +945,7 @@ namespace Gpu
 		bool MatchesAnchorSampleSig(const TdV2Plane& plane) const;
 
 		Config cfg_;
+		pl_gpu ownerGpu_ = nullptr;
 		bool hasCarry_ = false;
 		int carryW_ = 0;
 		int carryH_ = 0;

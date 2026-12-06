@@ -120,6 +120,7 @@ namespace LedDrive
 		int CollectDisplay(std::vector<SourceStatsDisplay::DisplayRecord>& out, int waitMs = 0, std::vector<uint64_t>* sequences = nullptr, double highlightPercentile = 99.5, int scriptHighlightCode = 215);
 		// Destroys the GPU buffers; call before the GPU is destroyed.
 		void Release();
+		void ForgetGpuHandles();
 		int Dropped() const { return dropped; }
 		int Measured() const { return measured; }
 		// "" while results arrive in time; otherwise a short note for the

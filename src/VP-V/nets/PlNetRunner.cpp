@@ -231,9 +231,9 @@ namespace VpNets
 		std::vector<float> scratchEvalStack;
 		VpvGpu::ParamSsboPool paramSsboPool;
 
-		void Destroy()
+		void Destroy(bool forgetOnly = false)
 		{
-			if (gpu)
+			if (gpu && !forgetOnly)
 			{
 				for (auto& kv : pool) pl_tex_destroy(gpu, &kv.second);
 				pool.clear();
@@ -525,9 +525,13 @@ namespace VpNets
 
 	bool PlNetRunner::Prepare(const NetDeviceContext& device, const NetPackage& pkg, const NetPrepareParams& params, std::string* error)
 	{
-		Release();
+		const pl_gpu nextGpu = static_cast<pl_gpu>(device.gpu);
+		if (impl->gpu && impl->gpu != nextGpu)
+			ForgetGpuHandles();
+		else
+			Release();
 		Impl& m = *impl;
-		m.gpu = static_cast<pl_gpu>(device.gpu);
+		m.gpu = nextGpu;
 		if (!m.gpu || !device.dispatch)
 		{
 			if (error) *error = "no libplacebo gpu/dispatch";
@@ -709,6 +713,16 @@ namespace VpNets
 			m.timers.push_back(pl_timer_create(m.gpu));   // may be null (no timer support): safe
 		m.prepared = true;
 		return true;
+	}
+
+	void PlNetRunner::ForgetGpuHandles()
+	{
+		// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+		if (lumaRunner) { lumaRunner->ForgetGpuHandles(); lumaRunner.reset(); }
+		if (srcLumaRunner) { srcLumaRunner->ForgetGpuHandles(); srcLumaRunner.reset(); }
+		if (deltaRunner) { deltaRunner->ForgetGpuHandles(); deltaRunner.reset(); }
+		impl->Destroy(true);
+		impl->prepared = false;
 	}
 
 	void PlNetRunner::Release()

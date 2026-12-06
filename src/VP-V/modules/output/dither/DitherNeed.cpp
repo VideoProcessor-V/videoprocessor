@@ -79,7 +79,7 @@ namespace DitherNeed
 							const T hx = T(h[0]) * cpx + T(h[1]) * cpy + T(h[2]);
 							const T hy = T(h[3]) * cpx + T(h[4]) * cpy + T(h[5]);
 							const T hw = T(h[6]) * cpx + T(h[7]) * cpy + T(h[8]);
-							if ((hw < T(0) ? -hw : hw) > T(1e-6))
+							if (hw > T(1e-6))
 							{
 								vx = hx / hw - cpx;
 								vy = hy / hw - cpy;

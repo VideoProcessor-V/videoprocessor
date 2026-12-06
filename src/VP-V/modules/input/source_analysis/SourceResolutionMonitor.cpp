@@ -1485,7 +1485,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::PrepareGpu(pl_gpu g)
 	{
-		if (gpu && gpu != g) Release(gpu);
+		if (gpu && gpu != g) Release(nullptr);
 		gpu = g;
 		if (!nativeTried)
 		{

@@ -5252,7 +5252,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		std::vector<float>().swap(scratchDiagBuf_);
 		std::vector<float>().swap(scratchGuardBuf_);
 		std::vector<float>().swap(scratchWarpBuf_);
-		if (gpu != nullptr)
+		const bool sameGpu = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
+		if (sameGpu)
 		{
 			DestroyPrivateScratch(gpu);
 			for (pl_tex* t : {
@@ -5286,6 +5287,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			}
 			paramSsboPool_.Forget();
 		}
+		ownerGpu_ = nullptr;
 	}
 
 	uint64_t TdV2ChromaGpuEngine::AllocatedPersistentVramBytes() const
@@ -5572,6 +5574,9 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 
 		if (!gpu || !dispatch)
 			return failVisible("TdV2ChromaGpuEngine::ProcessChromaGpu null pl_gpu or pl_dispatch", StandInKind::GpuDispatchFailed);
+		if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+		ownerGpu_ = gpu;
 		if (in.lumaW <= 0 || in.lumaH <= 0 || in.receivedTex == nullptr || out.outCodedDeltaTex == nullptr)
 			return failVisible("TdV2ChromaGpuEngine::ProcessChromaGpu invalid dimensions or null required texture", StandInKind::GpuDispatchFailed);
 		if (!(PeakCodeForBits(cfg_.sourceBits) > 0.0) || !in.psdShape.IsValid())
@@ -7747,6 +7752,9 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 
 		if (!gpu || !dispatch || in.lumaW <= 0 || in.lumaH <= 0)
 			return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes invalid args", StandInKind::GpuDispatchFailed);
+		if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+		ownerGpu_ = gpu;
 
 		const ChromaSubsampling delivSub = DeliveredSubsampling(in.deliveredFormat);
 		const ChromaSubsampling effCodedSub = (in.gridStatus == ChromaGridStatus::Unidentified) ? delivSub : in.codedSubsampling;

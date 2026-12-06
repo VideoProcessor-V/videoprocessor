@@ -262,10 +262,15 @@ namespace LedDrive
 
 	void NativeTexReadback::Release(pl_gpu gpu)
 	{
-		(void)gpu;
+		// SCO-S-3: only destroy libplacebo wrapper textures when caller passes the owning live pl_gpu;
+		// nullptr (or mismatched gpu) forgets wrapper pointers without dereferencing a possibly destroyed owner.
+		const bool canDestroy = (gpu != nullptr) && (owner != nullptr) && (gpu == owner);
 		for (Slot& s : slot)
-			if (s.wrapped && owner)
+		{
+			if (s.wrapped && canDestroy)
 				pl_tex_destroy(owner, &s.wrapped);
+			s.wrapped = nullptr;
+		}
 		ReleaseNative();
 	}
 

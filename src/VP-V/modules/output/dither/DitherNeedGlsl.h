@@ -122,7 +122,7 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
                 float hx = dn_h0.x * cp.x + dn_h0.y * cp.y + dn_h0.z;
                 float hy = dn_h1.x * cp.x + dn_h1.y * cp.y + dn_h1.z;
                 float hw = dn_h2.x * cp.x + dn_h2.y * cp.y + dn_h2.z;
-                if (abs(hw) > 1e-6) {
+                if (hw > 1e-6) {
                     v = vec2(hx / hw, hy / hw) - cp;
                     have_v = true;
                 }
