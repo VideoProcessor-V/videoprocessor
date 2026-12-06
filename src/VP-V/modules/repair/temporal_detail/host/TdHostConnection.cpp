@@ -8,10 +8,12 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/config/VpvTdV2Settings.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternView.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace TdV2
@@ -343,6 +345,81 @@ namespace TdV2
 		input_.hasFocus = focus.produced;
 		input_.focusChange = focus.focusChange;
 
+		// Wave B: Fast Objects / Sports Ball protection mask (TD-36/TD-37; covers Valid/Predicted/Uncertain/Coasting, never Clutter).
+		// Zero allocations / zero work when fastObjects is null or empty.
+		size_t fastObjProtectedCells = 0;
+		if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u && input_.grid.Valid())
+		{
+			const float cellPxX = static_cast<float>(QualityPattern::kBlockGridCellEdge);
+			const float cellPxY = static_cast<float>(QualityPattern::kBlockGridCellEdge);
+			const float cellHalfDiag = 0.5f * std::hypot(cellPxX, cellPxY);
+			const uint32_t trackCount = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
+			CellMask foMask;
+			foMask.cellsW = input_.grid.cellsW;
+			foMask.cellsH = input_.grid.cellsH;
+			foMask.cells.assign(input_.grid.Cells(), uint8_t(0));
+			for (uint32_t ti = 0; ti < trackCount; ++ti)
+			{
+				const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
+				if (!FastObjects::IsProtectableTrack(trk))
+					continue;
+				const float d = 2.0f + 3.0f * (std::max)(trk.posSigmaPx, 0.0f) + cellHalfDiag;
+				const float r = (std::max)(trk.radiusPx, 1.0f);
+				const float capR = (std::max)(trk.disocclusionCapsule.radiusPx, r);
+				float minX = trk.cx - r - d;
+				float maxX = trk.cx + r + d;
+				float minY = trk.cy - r - d;
+				float maxY = trk.cy + r + d;
+				if (trk.disocclusionCapsule.radiusPx > 0.0f)
+				{
+					minX = (std::min)(minX, (std::min)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) - capR - d);
+					maxX = (std::max)(maxX, (std::max)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) + capR + d);
+					minY = (std::min)(minY, (std::min)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) - capR - d);
+					maxY = (std::max)(maxY, (std::max)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) + capR + d);
+				}
+				if (trk.hasImpulse)
+				{
+					minX = (std::min)(minX, trk.impulseX - capR - d);
+					maxX = (std::max)(maxX, trk.impulseX + capR + d);
+					minY = (std::min)(minY, trk.impulseY - capR - d);
+					maxY = (std::max)(maxY, trk.impulseY + capR + d);
+				}
+				if (!trk.maskBox.Empty())
+				{
+					minX = (std::min)(minX, static_cast<float>(trk.maskBox.left) - d);
+					maxX = (std::max)(maxX, static_cast<float>(trk.maskBox.right) + d);
+					minY = (std::min)(minY, static_cast<float>(trk.maskBox.top) - d);
+					maxY = (std::max)(maxY, static_cast<float>(trk.maskBox.bottom) + d);
+				}
+				const int cx0 = (std::max)(0, static_cast<int>(std::floor(minX / cellPxX)));
+				const int cy0 = (std::max)(0, static_cast<int>(std::floor(minY / cellPxY)));
+				const int cx1 = (std::min)(input_.grid.cellsW - 1, static_cast<int>(std::floor(maxX / cellPxX)));
+				const int cy1 = (std::min)(input_.grid.cellsH - 1, static_cast<int>(std::floor(maxY / cellPxY)));
+				for (int cy = cy0; cy <= cy1; ++cy)
+				{
+					const float py = (static_cast<float>(cy) + 0.5f) * cellPxY;
+					for (int cx = cx0; cx <= cx1; ++cx)
+					{
+						const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(input_.grid.cellsW) + static_cast<size_t>(cx);
+						if (foMask.cells[idx] != 0u)
+							continue;
+						const float px = (static_cast<float>(cx) + 0.5f) * cellPxX;
+						if (FastObjects::IsProtectedForTemporalDetail(*f.fastObjects, px, py, 2.0f + cellHalfDiag))
+						{
+							foMask.cells[idx] = 1u;
+							++fastObjProtectedCells;
+						}
+					}
+				}
+			}
+			if (fastObjProtectedCells > 0u)
+			{
+				input_.hasFastObjectMask = true;
+				input_.fastObjectMask = std::move(foMask);
+				standIns_.Engage(StandInKind::FastObjectMaskActive, "fast objects: protecting moving ball cells");
+			}
+		}
+
 		LiveTdProductInputs in;
 		in.settings = rs;
 		in.originalPathway = false;
@@ -362,6 +439,8 @@ namespace TdV2
 		status_ = FormatTdCtrlIStatus(st);
 		status_ += std::string(" | products: ") + QualityPattern::StatusText(view) + ", coding evidence: " +
 			(in.codingEvidenceValid ? "available" : "absent") + ", " + focus.note + ", " + face.note;
+		if (fastObjProtectedCells > 0u)
+			status_ += ", fast objects: " + std::to_string(fastObjProtectedCells) + " cells protected";
 		if (demand == nullptr)
 		{
 			status_ += " | no skeleton module: the shared products are unavailable";

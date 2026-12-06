@@ -48,6 +48,8 @@
 #include <string>
 #include <utility>
 
+namespace FastObjects { struct FastObjectTrackSet; }
+
 namespace Vpv
 {
 	namespace Dejudder
@@ -171,6 +173,7 @@ namespace Vpv
 			double renderMs = 0.0;   // A's render call: the after-call allowance for B
 			const std::function<bool()>* nextFrameArrived = nullptr;
 			int64_t swapEndQpc = 0;   // render-ahead: when A's Present returned (the target lead's base)
+			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
 		};
 
 		// Caller-bounded D3D11 timestamp-disjoint scope shared between PresentExtras and EstimateAhead

@@ -40,6 +40,22 @@ namespace Interpolator
 		float cameraWeight = 1.0f;   // StrictPolicy / BlendState rate-limited camera blend weight in [0, 1]
 		pl_tex cameraLabels = nullptr;
 		bool softOcclusion = false;
+		// Wave B: measured-valid fast-object regions for exact mid-frame object warp + disocclusion fill.
+		// Populated strictly from FastObjects::IsMeasuredValid tracks (never Predicted / Uncertain / Coasting / Clutter).
+		// fastObjectCount == 0 (default): shader, uniforms, and output are byte-identical to today.
+		static constexpr int kMaxFastObjects = 4;
+		struct FastObjectRegion
+		{
+			float posX = 0.0f, posY = 0.0f;       // Exact p(t) center in source-luma px
+			float radiusPx = 0.0f;                // Object footprint radius in source-luma px
+			float toPrevX = 0.0f, toPrevY = 0.0f; // p(0) - p(t) in source-luma px
+			float toNextX = 0.0f, toNextY = 0.0f; // p(1) - p(t) in source-luma px
+			float p0X = 0.0f, p0Y = 0.0f;         // p(0) center in source-luma px
+			float p1X = 0.0f, p1Y = 0.0f;         // p(1) center in source-luma px
+			float capRadiusPx = 0.0f;             // Swept disocclusion capsule radius in source-luma px
+		};
+		FastObjectRegion fastObjects[kMaxFastObjects];
+		int fastObjectCount = 0;
 	};
 
 	class FrameInterpolator

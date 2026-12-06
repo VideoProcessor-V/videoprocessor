@@ -18,6 +18,7 @@
 #include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/motion/estimation/DejudderExtrasGate.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
@@ -894,8 +895,37 @@ namespace Vpv
 				const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
 				if (cached && dejudderExtras.dejudderRenderedWarp)
 				{
+					// Wave B: protect measured-valid fast-object regions in RenderedWarp holds (never Predicted!).
+					// Zero work / untouched geometry when fastObjects is null or has no measured-valid tracks.
+					DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
+					const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
+					if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u && warpGeo.numHolds < 4)
+					{
+						const uint32_t tn = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
+						bool addedAny = false;
+						for (uint32_t ti = 0; ti < tn && warpGeo.numHolds < 4; ++ti)
+						{
+							const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
+							if (!FastObjects::IsMeasuredValid(trk))
+								continue;
+							float px = 0.0f, py = 0.0f;
+							FastObjects::EvaluateTrackPosition(trk, shift, px, py);
+							if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy))
+								continue;
+							const float pad = (std::max)(trk.radiusPx, 1.0f) + 2.0f;
+							pl_rect2df r{};
+							r.x0 = (std::min)(trk.cx, px) - pad;
+							r.y0 = (std::min)(trk.cy, py) - pad;
+							r.x1 = (std::max)(trk.cx, px) + pad;
+							r.y1 = (std::max)(trk.cy, py) + pad;
+							warpGeo.holds[warpGeo.numHolds++] = r;
+							addedAny = true;
+						}
+						if (addedAny)
+							useGeo = &warpGeo;
+					}
 					if (!dejudderExtras.dejudderRenderedWarp->Run(cached, warpField, warpTrust,
-						dejudder->GetSettings().minTrustedShare, shift, dejudderExtras.dejudderGeometry, warpedPicture, warpSub,
+						dejudder->GetSettings().minTrustedShare, shift, *useGeo, warpedPicture, warpSub,
 						&renderedWarpSettings, warpCamera, warpMask, warpVectorOk,
 						pixelVectors ? &warpedDisplacement : nullptr, pixelVectors ? (shift - previousShift) / shift : 1.0f,
 						renderedWarpHomography, renderedWarpLabels, extraCameraWeight))
@@ -950,6 +980,7 @@ namespace Vpv
 						if (hasShiftCamera)
 							std::memcpy(motion.homography, shiftCameraHomography, sizeof(motion.homography));
 						motion.cameraLabels = extraCameraLabels;
+						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion);
 						if (!frameInterpolator)
 							frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
 						frameInterpolator->SetGrain(activeSettings.interpolationGrain);

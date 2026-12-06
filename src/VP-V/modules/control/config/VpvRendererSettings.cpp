@@ -762,6 +762,17 @@ namespace VpvRendererSettings
 					InvalidChoice::Report(rule.section, "motion_history_fixes", raw, FormatUsed("%s", settings.motionHistoryFixes ? "on" : "off"));
 				}
 		}
+		if (tryChoice("fast_objects", raw))
+		{
+			if (raw == "on" || raw == "off")
+				settings.fastObjects = raw == "on";
+			else
+			{
+				DebugLog::Log("profile '%s': invalid fast_objects '%s'; keeping %s",
+					rule.section.c_str(), raw.c_str(), settings.fastObjects ? "on" : "off");
+				InvalidChoice::Report(rule.section, "fast_objects", raw, FormatUsed("%s", settings.fastObjects ? "on" : "off"));
+			}
+		}
 		if (tryChoice("vector_demand", raw))
 		{
 			if (raw == "on" || raw == "off")
@@ -1610,6 +1621,7 @@ namespace VpvRendererSettings
 		settings.entranceGpuDrain = "off";                 // key=entrance_gpu_drain
 		settings.ditherNeed = "off";                       // key=dither_need
 		settings.temporalDetail = "off";                   // TD-S7: Original == Bill bit-exact (draft module; not in slots.json)
+		settings.fastObjects = false;                      // Wave B: Original == Bill bit-exact (default off; 0 VRAM / 0 GPU passes)
 		settings.tdLimitKappa = 1.0;                       // TD-U3: reset to default in Original pathway
 		settings.tdMode = "cell";                          // TD-S7: reset to default in Original pathway
 		settings.tdOverlay = "off";                        // TD-S7: overlay off in Original pathway
@@ -1720,6 +1732,7 @@ namespace VpvRendererSettings
 			<< settings.dvCompareCaptureFolder << '|'
 			<< settings.sourceResolutionAutoMinConfidence << '|'
 			<< settings.sourceResolutionEvidenceShots << '|'
+			<< (settings.fastObjects ? 1 : 0) << '|'
 			<< settings.fastObjectStormCeiling << '|'
 			<< settings.sourceResolutionEvidenceSeconds << '|'
 			<< settings.debandVp << '|'
@@ -2003,6 +2016,7 @@ namespace VpvRendererSettings
 		currentTransport.dvCompareCaptureFolder = next.dvCompareCaptureFolder;
 		currentTransport.sourceResolutionAutoMinConfidence = next.sourceResolutionAutoMinConfidence;
 		currentTransport.sourceResolutionEvidenceShots = next.sourceResolutionEvidenceShots;
+		currentTransport.fastObjects = next.fastObjects;
 		currentTransport.fastObjectStormCeiling = next.fastObjectStormCeiling;
 		currentTransport.sourceResolutionEvidenceSeconds = next.sourceResolutionEvidenceSeconds;
 		currentTransport.debandVp = next.debandVp;
@@ -2113,6 +2127,7 @@ namespace VpvRendererSettings
 			current.sourceResolutionAutoMinConfidence != next.sourceResolutionAutoMinConfidence ||
 			current.sourceResolutionEvidenceShots != next.sourceResolutionEvidenceShots ||
 			current.sourceResolutionEvidenceSeconds != next.sourceResolutionEvidenceSeconds, "source_resolution");
+		changed(current.fastObjects != next.fastObjects, "fast_objects");
 		changed(current.fastObjectStormCeiling != next.fastObjectStormCeiling, "fast_object_storm_ceiling");
 		changed(current.debandVp != next.debandVp || current.lowBitrateHandling != next.lowBitrateHandling, "deband_vp");
 		changed(current.temporalDetail != next.temporalDetail, "temporal_detail");
@@ -2322,6 +2337,7 @@ namespace VpvRendererSettings
 		<< "source_resolution_auto_min_confidence=" << s.sourceResolutionAutoMinConfidence << "\n"
 		<< "source_resolution_evidence_shots=" << s.sourceResolutionEvidenceShots << "\n"
 		<< "source_resolution_evidence_seconds=" << s.sourceResolutionEvidenceSeconds << "\n"
+		<< "fast_objects=" << (s.fastObjects ? "on" : "off") << "\n"
 		<< "fast_object_storm_ceiling=" << s.fastObjectStormCeiling << "\n"
 		<< "deband_vp=" << s.debandVp << "\n"
 		<< "low_bitrate_handling=" << s.lowBitrateHandling << "\n"

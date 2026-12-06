@@ -137,6 +137,8 @@ namespace ProfileSchemaHooks
 			if (key == "source_resolution_evidence_shots")
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 10));
 			if (key == "source_resolution_evidence_seconds") return V(IsNumberInRange(value, 2.0, 120.0));
+			// Wave B: live Fast Objects / Sports Ball tracker enable (off | on; default off; Original pathway forces off).
+			if (key == "fast_objects") return V(IsChoice(value, { "off", "on" }));
 			// FC #10: the fast-object storm ceiling, whole 1..kMaxBlobs (32).
 			if (key == "fast_object_storm_ceiling")
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 32));

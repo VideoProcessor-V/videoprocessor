@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "MotionHostHelpers.h"
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 
 #include <DebugLog.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
@@ -590,18 +591,72 @@ namespace Vpv
 			return ran;
 		}
 
+		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion)
+		{
+			motion.fastObjectCount = 0;
+			if (tracks == nullptr || !tracks->hasFrame || tracks->count == 0u)
+				return;
+			const uint32_t n = (std::min)(tracks->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
+			int picked[Interpolator::Motion::kMaxFastObjects];
+			int pickedCount = 0;
+			for (uint32_t i = 0; i < n; ++i)
+			{
+				const FastObjects::FastObjectTrack& trk = tracks->tracks[i];
+				// Audit H1: strictly honour IsMeasuredValid — NEVER inject Predicted, Uncertain, Coasting, or Clutter vectors.
+				if (!FastObjects::IsMeasuredValid(trk))
+					continue;
+				if (pickedCount < Interpolator::Motion::kMaxFastObjects)
+				{
+					picked[pickedCount++] = static_cast<int>(i);
+				}
+				else
+				{
+					int worst = 0;
+					for (int k = 1; k < pickedCount; ++k)
+						if (tracks->tracks[picked[k]].confidence < tracks->tracks[picked[worst]].confidence)
+							worst = k;
+					if (trk.confidence > tracks->tracks[picked[worst]].confidence)
+						picked[worst] = static_cast<int>(i);
+				}
+			}
+			for (int k = 0; k < pickedCount; ++k)
+			{
+				const FastObjects::FastObjectTrack& trk = tracks->tracks[picked[k]];
+				float px = 0.0f, py = 0.0f;
+				FastObjects::EvaluateTrackPosition(trk, phaseT, px, py);
+				if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
+					!std::isfinite(trk.vx) || !std::isfinite(trk.vy))
+					continue;
+				Interpolator::Motion::FastObjectRegion& dst = motion.fastObjects[motion.fastObjectCount++];
+				dst.posX = px;
+				dst.posY = py;
+				dst.radiusPx = (std::max)(trk.radiusPx, 1.0f);
+				dst.toPrevX = trk.cx - px;
+				dst.toPrevY = trk.cy - py;
+				dst.toNextX = (trk.cx + trk.vx) - px;
+				dst.toNextY = (trk.cy + trk.vy) - py;
+				dst.p0X = trk.cx;
+				dst.p0Y = trk.cy;
+				dst.p1X = trk.cx + trk.vx;
+				dst.p1Y = trk.cy + trk.vy;
+				dst.capRadiusPx = (std::max)(trk.disocclusionCapsule.radiusPx, dst.radiusPx);
+			}
+		}
+
 		bool RunVpPhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, VpMotion::VectorEngine& vectorEngine,
 			Dejudder::ExtrasState& dejudderExtras, uint64_t nowTickMs,
-			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback)
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback,
+			const FastObjects::FastObjectTrackSet* fastObjects)
 		{
 			if (!frameInterpolator)
 				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(dejudderExtras.vpPhaseSeqA);
 			Interpolator::Motion localMotion = motion;
+			PopulateInterpolatorFastObjects(fastObjects, t, localMotion);
 			VpSkeleton::AcquireResult labelsPin;
 			const int estW = a.luma ? a.luma->params.w : (localMotion.field ? localMotion.field->params.w * 16 : 0);
 			const int estH = a.luma ? a.luma->params.h : (localMotion.field ? localMotion.field->params.h * 16 : 0);
@@ -627,12 +682,14 @@ namespace Vpv
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, int estW, int estH, VpMotion::VectorEngine& vectorEngine,
-			uint64_t seqA, uint64_t seqB)
+			uint64_t seqA, uint64_t seqB,
+			const FastObjects::FastObjectTrackSet* fastObjects)
 		{
 			if (!frameInterpolator)
 				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			Interpolator::Motion localMotion = motion;
+			PopulateInterpolatorFastObjects(fastObjects, t, localMotion);
 			VpSkeleton::AcquireResult labelsPin;
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(seqA);
 			AcquireCameraHomographyAndLabels(host, memo.get(), seqA, seqB,

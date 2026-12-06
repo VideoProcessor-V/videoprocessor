@@ -243,6 +243,8 @@ namespace FallbackPlainText
 			{ "fast objects evaluation noise", "Fast-object evaluation is running without a noise estimate" },
 			{ "fast objects no look-ahead", "Fast-object motion tracking is running without look-ahead frames" },
 			{ "fast objects noise", "Fast-object motion tracking is running without a noise estimate" },
+			{ "fast objects gpu", "Fast-object GPU detection is unavailable or failed; ball tracking is paused" },
+			{ "fast objects async", "Fast-object tracking fell behind or its shared analysis host is unavailable" },
 		};
 		for (const Entry& e : table)
 			if (id == e.id)

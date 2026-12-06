@@ -36,6 +36,8 @@
 #include <string>
 #include <vector>
 
+namespace FastObjects { struct FastObjectTrackSet; }
+
 namespace TdV2
 {
 	// What one picture of the read path hands to the (later) picture pass: the CPU fields of GpuFrameInput, never pixels.
@@ -53,8 +55,11 @@ namespace TdV2
 		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
 		bool hasFocus = false;
 		CellMask focusChange;            // GpuFrameInput::explicitFocusChangeCells
+		bool hasFastObjectMask = false;
+		CellMask fastObjectMask;         // Wave B: GpuFrameInput::fastObjectMask (dilated ball + swept trail protection)
 		const std::vector<uint8_t>* FaceMaskCells() const { return hasFaceMask ? &faceMask.cells : nullptr; }
 		const std::vector<uint8_t>* FocusChangeCells() const { return hasFocus ? &focusChange.cells : nullptr; }
+		const std::vector<uint8_t>* FastObjectMaskCells() const { return hasFastObjectMask ? &fastObjectMask.cells : nullptr; }
 	};
 
 	// The shared products of one frame as bytes / records (what the renderer's memo and registries hold). Injectable: tests feed synthetic ones.
@@ -117,6 +122,7 @@ namespace TdV2
 			int64_t timeUs = 0;
 			Vpv::Skeleton::IExternalDemand* demand = nullptr;   // null = Vpv::Skeleton::Demand()
 			ITdSharedProducts* products = nullptr;              // null = SkeletonTdProducts over `demand`
+			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
 		};
 
 		TdHostConnection() = default;

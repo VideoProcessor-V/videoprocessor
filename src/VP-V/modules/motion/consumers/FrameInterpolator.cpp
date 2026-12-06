@@ -45,6 +45,41 @@ if (q.x < size.x && q.y < size.y) {
         outv = phase < 0.5 ? a0 : b0;
     } else {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;   // source-luma pixels
+        bool foHandled = false;
+#ifdef HAS_FAST_OBJECTS
+        {
+            vec2 foToPrev, foToNext;
+            int foHit = fo_sample(lp, foToPrev, foToNext);
+            if (foHit == 1) {
+                vec4 sa = bilerp_a((lp + foToPrev) / plane_scale);
+                vec4 sb = bilerp_b((lp + foToNext) / plane_scale);
+                outv = mix(sa, sb, phase);
+#ifdef EXACT_EQUAL
+                if (all(equal(sa, sb))) outv = sa;
+#endif
+                foHandled = true;
+            } else if (foHit == 2) {
+                vec4 bgB = b0;
+#ifdef HAS_HOMOGRAPHY
+                vec2 vh;
+                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625)
+                    bgB = bilerp_b((lp + (1.0 - phase) * vh) / plane_scale);
+#endif
+                outv = bgB;
+                foHandled = true;
+            } else if (foHit == 3) {
+                vec4 bgA = a0;
+#ifdef HAS_HOMOGRAPHY
+                vec2 vh;
+                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625)
+                    bgA = bilerp_a((lp - phase * vh) / plane_scale);
+#endif
+                outv = bgA;
+                foHandled = true;
+            }
+        }
+#endif
+        if (!foHandled) {
         vec2 v = vec2(0.0);
         bool haveV = field_vector(lp, v);
         bool fromCam = false;
@@ -191,6 +226,7 @@ if (q.x < size.x && q.y < size.y) {
             outv = phase < 0.5 ? a0 : b0;   // hold the nearest frame's own pixel
 #endif
         }
+        }
     }
     imageStore(dst, q, outv);
 }
@@ -238,6 +274,56 @@ bool is_camera_block(vec2 lp)
     ivec2 lc = clamp(ivec2(floor(lp / label_pitch)), ivec2(0), lsize - ivec2(1));
     float code = texelFetch(camera_labels, lc, 0).P8_LABEL_CHANNEL;
     return (int(floor(code + 0.5)) & 3) == 1;
+}
+#endif
+#ifdef HAS_FAST_OBJECTS
+float fo_dist2_seg(vec2 p, vec2 a, vec2 b)
+{
+    vec2 ab = b - a;
+    float l2 = dot(ab, ab);
+    float u = (l2 > 1e-12) ? clamp(dot(p - a, ab) / l2, 0.0, 1.0) : 0.0;
+    vec2 d = p - (a + u * ab);
+    return dot(d, d);
+}
+int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
+{
+    outToPrev = vec2(0.0);
+    outToNext = vec2(0.0);
+    vec4 posRad[4] = vec4[4](fo_pos_rad0, fo_pos_rad1, fo_pos_rad2, fo_pos_rad3);
+    vec4 warp[4]   = vec4[4](fo_warp0, fo_warp1, fo_warp2, fo_warp3);
+    vec4 trail[4]  = vec4[4](fo_trail0, fo_trail1, fo_trail2, fo_trail3);
+    float capR[4]  = float[4](fo_cap_rad.x, fo_cap_rad.y, fo_cap_rad.z, fo_cap_rad.w);
+    int n = int(fo_count + 0.5);
+    bool anyPrev = false;
+    bool anyNext = false;
+    bool anyNeither = false;
+    for (int i = 0; i < 4; i++) {
+        if (i >= n) break;
+        float r = posRad[i].z;
+        if (r > 0.0) {
+            vec2 dp = lp - posRad[i].xy;
+            if (dot(dp, dp) <= r * r) {
+                outToPrev = warp[i].xy;
+                outToNext = warp[i].zw;
+                return 1;
+            }
+        }
+        float cr = capR[i];
+        if (cr > 0.0 && fo_dist2_seg(lp, trail[i].xy, trail[i].zw) <= cr * cr) {
+            vec2 d0 = lp - trail[i].xy;
+            vec2 d1 = lp - trail[i].zw;
+            bool u0 = dot(d0, d0) <= cr * cr;
+            bool u1 = dot(d1, d1) <= cr * cr;
+            if (u0 && !u1) anyNext = true;
+            else if (u1 && !u0) anyPrev = true;
+            else if (u0 && u1) anyNeither = true;
+        }
+    }
+    if (!anyNeither) {
+        if (anyNext && !anyPrev) return 2;
+        if (anyPrev && !anyNext) return 3;
+    }
+    return 0;
 }
 #endif
 #ifdef SOFT_OCCLUSION
@@ -352,6 +438,85 @@ if (inside) {
         outv = phase < 0.5 ? a0 : b0;
     } else {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;
+        bool foHandled = false;
+#ifdef HAS_FAST_OBJECTS
+        {
+            vec2 foToPrev, foToNext;
+            int foHit = fo_sample(lp, foToPrev, foToNext);
+            if (foHit == 1) {
+                vec2 pa = (lp + foToPrev) / plane_scale;
+                vec2 pb = (lp + foToNext) / plane_scale;
+                vec4 la = LOW_A(pa);
+                vec4 lbv = LOW_B(pb);
+                lo = mix(la, lbv, phase);
+#ifdef EXACT_EQUAL
+                vec4 ca = cat_a(pa);
+                vec4 cb = cat_b(pb);
+                if (all(equal(ca, cb))) { exactSame = true; exactValue = ca; }
+                if (phase >= 0.5) {
+                    hf = cb - lbv;
+                    tg = HF2_AT(src_b, LOW_B, pb);
+                } else {
+                    hf = ca - la;
+                    tg = HF2_AT(src_a, LOW_A, pa);
+                }
+#else
+                if (phase >= 0.5) {
+                    hf = cat_b(pb) - lbv;
+                    tg = HF2_AT(src_b, LOW_B, pb);
+                } else {
+                    hf = cat_a(pa) - la;
+                    tg = HF2_AT(src_a, LOW_A, pa);
+                }
+#endif
+                vec4 dl = la - lbv;
+                tg += phase * (1.0 - phase) * min(dl * dl, 4.0 * tg);
+                synth = true;
+                foHandled = true;
+            } else if (foHit == 2) {
+                vec2 pb = vec2(q) + vec2(0.5);
+                bool movedB = false;
+#ifdef HAS_HOMOGRAPHY
+                vec2 vh;
+                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
+                    pb = (lp + (1.0 - phase) * vh) / plane_scale;
+                    movedB = true;
+                }
+#endif
+                if (movedB) {
+                    lo = LOW_B(pb);
+                    hf = cat_b(pb) - lo;
+                    tg = HF2_AT(src_b, LOW_B, pb);
+                    synth = true;
+                } else {
+                    outv = b0;
+                    synth = false;
+                }
+                foHandled = true;
+            } else if (foHit == 3) {
+                vec2 pa = vec2(q) + vec2(0.5);
+                bool movedA = false;
+#ifdef HAS_HOMOGRAPHY
+                vec2 vh;
+                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
+                    pa = (lp - phase * vh) / plane_scale;
+                    movedA = true;
+                }
+#endif
+                if (movedA) {
+                    lo = LOW_A(pa);
+                    hf = cat_a(pa) - lo;
+                    tg = HF2_AT(src_a, LOW_A, pa);
+                    synth = true;
+                } else {
+                    outv = a0;
+                    synth = false;
+                }
+                foHandled = true;
+            }
+        }
+#endif
+        if (!foHandled) {
         vec2 v = vec2(0.0);
         bool haveV = field_vector(lp, v);
         bool uncovered = false;
@@ -521,6 +686,7 @@ if (inside) {
 #else
             outv = phase < 0.5 ? a0 : b0;
 #endif
+        }
         }
     }
 }
@@ -990,7 +1156,31 @@ if (q.x < size.x && q.y < size.y)
 		const float camH2[3] = { motion.homography[6], motion.homography[7], motion.homography[8] };
 		const float camWeight = (std::isfinite(motion.cameraWeight) && motion.cameraWeight > 0.0f)
 			? (std::min)(1.0f, motion.cameraWeight) : 0.0f;
-		pl_shader_var vars[14];
+		const int foCount = (motion.fastObjectCount > 0)
+			? (std::min)(motion.fastObjectCount, Motion::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound (at most kMaxFastObjects regions)
+		const float foCountF = static_cast<float>(foCount);
+		float foPosRad[4][4] = {};
+		float foWarp[4][4] = {};
+		float foTrail[4][4] = {};
+		float foCapRad[4] = {};
+		for (int i = 0; i < foCount; ++i)
+		{
+			const Motion::FastObjectRegion& r = motion.fastObjects[i];
+			foPosRad[i][0] = r.posX;
+			foPosRad[i][1] = r.posY;
+			foPosRad[i][2] = r.radiusPx;
+			foPosRad[i][3] = 0.0f;
+			foWarp[i][0] = r.toPrevX;
+			foWarp[i][1] = r.toPrevY;
+			foWarp[i][2] = r.toNextX;
+			foWarp[i][3] = r.toNextY;
+			foTrail[i][0] = r.p0X;
+			foTrail[i][1] = r.p0Y;
+			foTrail[i][2] = r.p1X;
+			foTrail[i][3] = r.p1Y;
+			foCapRad[i] = r.capRadiusPx;
+		}
+		pl_shader_var vars[32];
 		int numVars = 0;
 		vars[numVars++] = { pl_var_float("phase"), &t, true };
 		vars[numVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
@@ -1013,6 +1203,23 @@ if (q.x < size.x && q.y < size.y)
 		if (hasLabels)
 		{
 			vars[numVars++] = { pl_var_vec2("label_pitch"), labelPitch, true };
+		}
+		if (foCount > 0)
+		{
+			vars[numVars++] = { pl_var_float("fo_count"), &foCountF, true };
+			vars[numVars++] = { pl_var_vec4("fo_pos_rad0"), foPosRad[0], true };
+			vars[numVars++] = { pl_var_vec4("fo_pos_rad1"), foPosRad[1], true };
+			vars[numVars++] = { pl_var_vec4("fo_pos_rad2"), foPosRad[2], true };
+			vars[numVars++] = { pl_var_vec4("fo_pos_rad3"), foPosRad[3], true };
+			vars[numVars++] = { pl_var_vec4("fo_warp0"), foWarp[0], true };
+			vars[numVars++] = { pl_var_vec4("fo_warp1"), foWarp[1], true };
+			vars[numVars++] = { pl_var_vec4("fo_warp2"), foWarp[2], true };
+			vars[numVars++] = { pl_var_vec4("fo_warp3"), foWarp[3], true };
+			vars[numVars++] = { pl_var_vec4("fo_trail0"), foTrail[0], true };
+			vars[numVars++] = { pl_var_vec4("fo_trail1"), foTrail[1], true };
+			vars[numVars++] = { pl_var_vec4("fo_trail2"), foTrail[2], true };
+			vars[numVars++] = { pl_var_vec4("fo_trail3"), foTrail[3], true };
+			vars[numVars++] = { pl_var_vec4("fo_cap_rad"), foCapRad, true };
 		}
 		pl_custom_shader custom{};
 		custom.description = description;
@@ -1100,6 +1307,9 @@ if (q.x < size.x && q.y < size.y)
 				fallbackMotion.homography[i] = use.homography[i];
 			fallbackMotion.cameraLabels = use.cameraLabels;
 			fallbackMotion.softOcclusion = use.softOcclusion;
+			fallbackMotion.fastObjectCount = use.fastObjectCount;
+			for (int i = 0; i < Motion::kMaxFastObjects; ++i)
+				fallbackMotion.fastObjects[i] = use.fastObjects[i];
 			use = fallbackMotion;
 		}
 		if (use.hasHomography)
@@ -1121,6 +1331,7 @@ if (q.x < size.x && q.y < size.y)
 			return false;
 		const bool processed = estimateWidth > 0 && estimateHeight > 0;
 		const bool blendFallback = fallback == InterpolationPolicy::Fallback::Blend;
+		const bool hasFastObjects = use.fastObjectCount > 0;
 		const uint32_t runHeaderKey =
 			(processed ? 1u : 0u) |
 			(blendFallback ? 2u : 0u) |
@@ -1129,7 +1340,8 @@ if (q.x < size.x && q.y < size.y)
 			(use.hasHomography ? 16u : 0u) |
 			(hasLabels ? 32u : 0u) |
 			(labelsRgba ? 64u : 0u) |
-			(use.softOcclusion ? 128u : 0u);
+			(use.softOcclusion ? 128u : 0u) |
+			(hasFastObjects ? 256u : 0u);
 		static Vpv::ShaderHeaderCache runHeaderCache;
 		const std::string& header = runHeaderCache.GetString(runHeaderKey, [&]() {
 			return std::string(processed ? "#define EXACT_EQUAL 1\n" : "") +
@@ -1139,6 +1351,7 @@ if (q.x < size.x && q.y < size.y)
 				(use.hasHomography ? "#define HAS_HOMOGRAPHY 1\n" : "") +
 				(hasLabels ? (labelsRgba ? "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL a\n"
 					: "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL r\n") : "") +
+				(hasFastObjects ? "#define HAS_FAST_OBJECTS 1\n" : "") +
 				"#define FIELD_PITCH field_pitch\n" +
 				(use.subField ? Dejudder::FieldVectorGlslSplit() : Dejudder::FieldVectorGlsl()) + BILERP_HEADER;
 		});

@@ -25,6 +25,8 @@ namespace FastObjects
 	constexpr const char* kFallbackNoiseId = "fast objects noise";
 	constexpr const char* kFallbackEvaluationNoiseId = "fast objects evaluation noise";
 	constexpr const char* kFallbackTileCapId = "fast objects active tile cap";
+	constexpr const char* kFallbackGpuId = "fast objects gpu";
+	constexpr const char* kFallbackAsyncId = "fast objects async";
 
 	// The shared camera product said "unusable" for a pair: detection pauses (no private camera replaces it).
 	inline FallbackCatalog::Decision FallbackCamera(bool enabled, bool unusable)
@@ -74,6 +76,28 @@ namespace FastObjects
 			: FallbackCatalog::Released(kFallbackTileCapId);
 	}
 
+	// Wave B: GPU Stage A init / upload / submit / readback failure (Rule 4: never silently skip GPU detection).
+	inline FallbackCatalog::Decision FallbackGpu(bool enabled, bool failed, const std::string& detail = std::string())
+	{
+		if (enabled && failed)
+		{
+			return FallbackCatalog::Engaged(kFallbackGpuId,
+				detail.empty() ? "fast-object GPU Stage A unavailable or failed; detection paused" : detail);
+		}
+		return FallbackCatalog::Released(kFallbackGpuId);
+	}
+
+	// Wave B: Async Stage B worker queue saturation or missing skeleton demand (Rule 4: visible drops / unavailable host).
+	inline FallbackCatalog::Decision FallbackAsync(bool enabled, bool degraded, const std::string& detail = std::string())
+	{
+		if (enabled && degraded)
+		{
+			return FallbackCatalog::Engaged(kFallbackAsyncId,
+				detail.empty() ? "fast-object async Stage B queue saturated or skeleton unavailable" : detail);
+		}
+		return FallbackCatalog::Released(kFallbackAsyncId);
+	}
+
 	// The one-time notice sentence of an id ("" when the id is not one of these).
 	inline const char* FallbackSentence(const std::string& id)
 	{
@@ -89,6 +113,10 @@ namespace FastObjects
 			return "A test-only noise estimate is in use for the ball tracker (evaluation, not for normal viewing)";
 		if (id == kFallbackTileCapId)
 			return "Too many moving regions competed for the ball scan budget; locked balls were kept first and extra search spots were skipped";
+		if (id == kFallbackGpuId)
+			return "Fast-object GPU detection is unavailable or failed; ball tracking is paused";
+		if (id == kFallbackAsyncId)
+			return "Fast-object tracking fell behind or its shared analysis host is unavailable";
 		return "";
 	}
 
