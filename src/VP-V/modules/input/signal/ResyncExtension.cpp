@@ -795,6 +795,9 @@ namespace Vpv
 				return;
 			}
 			const Section h = SnapshotFor(ctx.host);
+			if ((ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host)) ||
+				(h && h->originalPathway.load(std::memory_order_acquire)))
+				return;
 			if (kind == RE::StatusKind::Fallbacks)
 			{
 				// Visible in every mode (no silent fallbacks): contained throws, and a renderer left without state.

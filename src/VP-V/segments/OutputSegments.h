@@ -194,6 +194,7 @@ namespace OutputSegments
 		DitherNeedSeam::Outcome RunDitherNeedGpu(const DitherNeedGpuRequest& req, const pl_hook* const* hooks, int numHooks,
 			const std::function<void(std::function<void()>)>& attachRelease = nullptr);
 		void ReleaseDitherNeedBind();
+		void ReleaseDitherNeedGpu(pl_gpu gpu);
 		void ReleaseGpu(pl_gpu gpu);
 		pl_tex DitherNeedCurrent() const;
 		size_t DitherNeedVramBytes() const;

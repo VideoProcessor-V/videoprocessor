@@ -30,6 +30,8 @@
 #include <VP-V/core/lib/DisplayProfile.h>
 #include <VP-V/core/lib/DolbyVisionTunnelPresentation.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
+#include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/IntentInterpreterObserver.h>
 #include <VP-V/core/lib/IntentInterpreterSupport.h>
 #include <VP-V/core/lib/MappingPolicy.h>
@@ -58,6 +60,7 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 #include <VP-V/modules/control/config/TargetShaderPolicy.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/repair/deband/DebandYield.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -907,6 +910,7 @@ struct VpvHostAccess::ImplState
 	std::string appliedTemporalDither;   // empty until the first frame configures the chain
 	// Immutable custom-shader param_* snapshot pre-extracted on the config-load thread (atomic_load/store).
 	std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable> customShaderParams;
+	std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable> appliedCustomShaderParams;
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;
 	uint64_t lastRenderLockedGeneration = 0;
@@ -1296,6 +1300,10 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	// Unique ConfigFile* cloned for an unattached renderer's build so m_renderThread
 	// OnSettingsLoaded enforces Original pathway before PublishSettingsState / ConfigureRenderParams.
 	const ConfigFile* m_unattachedBuildConfig = nullptr;
+	// Per-renderer VP-V rule context ($source/$ambient/$content/$hdr_inferred + latest Bill lookup).
+	mutable std::mutex m_ruleContextMutex;
+	Vpv::ProfileRules::RuleVariables m_ruleVariables;
+	DisplayRuleExpression::ValueLookup m_lastRuleLookup;
 	// Last member: unregisters before any state above is destroyed.
 	Vpv::Ingress::HostBinding m_ingressBinding;
 
@@ -1446,6 +1454,7 @@ namespace VpvHostStore
 		std::vector<MatchedRule> matchedRules;
 		RendererSettingsExtension lastLoaded;
 		std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable> customShaderParams;
+		DisplayRuleExpression::ValueLookup activeRuleLookup;
 		bool hasLastLoaded = false;
 		bool unattachedOriginalLock = false;
 		bool allowSettingsLoadInTest = false;
@@ -1465,6 +1474,37 @@ namespace VpvHostStore
 	{
 		static std::mutex m;
 		return m;
+	}
+
+	inline DisplayRuleExpression::ValueLookup& LatestRuleLookupStorage()
+	{
+		static DisplayRuleExpression::ValueLookup lookup;
+		return lookup;
+	}
+
+	inline void SetLatestRuleLookup(const DisplayRuleExpression::ValueLookup& lookup) noexcept
+	{
+		try
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			LatestRuleLookupStorage() = lookup;
+		}
+		catch (...)
+		{
+		}
+	}
+
+	inline DisplayRuleExpression::ValueLookup LatestRuleLookup() noexcept
+	{
+		try
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			return LatestRuleLookupStorage();
+		}
+		catch (...)
+		{
+			return DisplayRuleExpression::ValueLookup();
+		}
 	}
 
 	inline std::set<const ConfigFile*>& UnattachedBuildConfigSet()

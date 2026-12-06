@@ -122,6 +122,21 @@ namespace LedDrive
 		return rejection;
 	}
 
+	void DynamicDriveShared::PublishProfileProblem(const std::string& reason)
+	{
+		std::lock_guard<std::mutex> lock(rejectionMutex);
+		if (reason == profileProblem)
+			return;
+		profileProblem = reason;
+		profileProblemGeneration.fetch_add(1, std::memory_order_acq_rel);
+	}
+
+	std::string DynamicDriveShared::PublishedProfileProblem() const
+	{
+		std::lock_guard<std::mutex> lock(rejectionMutex);
+		return profileProblem;
+	}
+
 	std::shared_ptr<LedDriveModule> DynamicDriveShared::Module() const
 	{
 		return std::atomic_load(&module);
@@ -489,6 +504,11 @@ namespace LedDrive
 					rejection.clear();
 					std::atomic_store(&statusRejection, std::shared_ptr<const std::string>());
 				}
+				if (!profileProblem.empty())
+				{
+					profileProblem.clear();
+					std::atomic_store(&statusProfileProblem, std::shared_ptr<const std::string>());
+				}
 				params = DynamicDriveParams();
 				aliasConflict.clear();
 				signature.clear();
@@ -500,6 +520,7 @@ namespace LedDrive
 				{
 					context.frame->Clear();
 					context.frame->PublishRejection(std::string());
+					context.frame->PublishProfileProblem(std::string());
 					context.frame->PublishParams(DynamicDriveParams());
 				}
 			}
@@ -514,6 +535,11 @@ namespace LedDrive
 					rejection = failReason;
 					std::atomic_store(&statusRejection, std::make_shared<const std::string>(rejection));
 				}
+				if (!profileProblem.empty())
+				{
+					profileProblem.clear();
+					std::atomic_store(&statusProfileProblem, std::shared_ptr<const std::string>());
+				}
 				params = DynamicDriveParams();
 				aliasConflict.clear();
 				signature.clear();
@@ -525,6 +551,7 @@ namespace LedDrive
 				{
 					context.frame->Clear();
 					context.frame->PublishRejection(rejection);
+					context.frame->PublishProfileProblem(std::string());
 					context.frame->PublishParams(params);
 				}
 			}
@@ -543,6 +570,7 @@ namespace LedDrive
 		std::shared_ptr<LedDriveModule> attached;
 		DynamicDriveParams publishedParams;
 		std::string publishedRejection;
+		std::string publishedProfileProblem;
 		bool allowPublish = false;
 		{
 			std::lock_guard<std::mutex> guard(stateMutex);
@@ -564,6 +592,11 @@ namespace LedDrive
 					{
 						rejection.clear();
 						std::atomic_store(&statusRejection, std::shared_ptr<const std::string>());
+					}
+					if (!profileProblem.empty())
+					{
+						profileProblem.clear();
+						std::atomic_store(&statusProfileProblem, std::shared_ptr<const std::string>());
 					}
 				}
 			}
@@ -587,6 +620,7 @@ namespace LedDrive
 			}
 			publishedParams = params;
 			publishedRejection = rejection;
+			publishedProfileProblem = profileProblem;
 		}
 		if (stopped)
 		{
@@ -604,6 +638,7 @@ namespace LedDrive
 		}
 		context.frame->PublishParams(publishedParams);
 		context.frame->PublishRejection(publishedRejection);
+		context.frame->PublishProfileProblem(publishedProfileProblem);
 	}
 
 	void DynamicDriveHost::ParkForHoldover(const HostContext& context)
@@ -661,6 +696,11 @@ namespace LedDrive
 				rejection.clear();
 				std::atomic_store(&statusRejection, std::shared_ptr<const std::string>());
 			}
+			if (!profileProblem.empty())
+			{
+				profileProblem.clear();
+				std::atomic_store(&statusProfileProblem, std::shared_ptr<const std::string>());
+			}
 			params = DynamicDriveParams();
 			aliasConflict.clear();
 			signature.clear();
@@ -672,6 +712,7 @@ namespace LedDrive
 			{
 				context.frame->Clear();
 				context.frame->PublishRejection(std::string());
+				context.frame->PublishProfileProblem(std::string());
 				context.frame->PublishParams(DynamicDriveParams());
 			}
 			return;
@@ -686,6 +727,11 @@ namespace LedDrive
 				rejection = failReason;
 				std::atomic_store(&statusRejection, std::make_shared<const std::string>(rejection));
 			}
+			if (!profileProblem.empty())
+			{
+				profileProblem.clear();
+				std::atomic_store(&statusProfileProblem, std::shared_ptr<const std::string>());
+			}
 			params = DynamicDriveParams();
 			aliasConflict.clear();
 			signature.clear();
@@ -697,6 +743,7 @@ namespace LedDrive
 			{
 				context.frame->Clear();
 				context.frame->PublishRejection(rejection);
+				context.frame->PublishProfileProblem(std::string());
 				context.frame->PublishParams(params);
 			}
 			// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed
@@ -775,15 +822,32 @@ namespace LedDrive
 		const bool projectorAllowed = context.projectorAllowed && candidateProjectorAllowed &&
 			ConfigAllowsProjectorControl(config) && !explicitOriginal && !Vpv::RunningPathway::Original();
 		const LedDriveConfig& led = boostConfig;
+		// D4 #4: validate LED profile_file BEFORE the signature early return so a broken or missing
+		// profile file is always surfaced visibly (Dynamic Drive profile fallback + StatusText), never log-only.
+		std::string nextProfileProblem;
+		if (valid && !ValidateLedProfile(config, nextProfileProblem))
+		{
+			if (nextProfileProblem.empty())
+				nextProfileProblem = "invalid LED profile";
+		}
+		else
+		{
+			nextProfileProblem.clear();
+		}
+		if (nextProfileProblem != profileProblem)
+		{
+			profileProblem = nextProfileProblem;
+			std::atomic_store(&statusProfileProblem, profileProblem.empty() ?
+				std::shared_ptr<const std::string>() : std::make_shared<const std::string>(profileProblem));
+			if (!profileProblem.empty())
+				DebugLog::Log("Dynamic Drive: WARNING LED profile ignored (%s); using the built-in values",
+					profileProblem.c_str());
+		}
+		if (context.frame)
+			context.frame->PublishProfileProblem(profileProblem);
 		std::shared_ptr<LedDriveModule> current = std::atomic_load(&module);
 		if (next == signature && (current != nullptr) == (valid && projectorAllowed && led.enabled))
 			return;
-		// A broken LED profile never stops VP: it is left out (built-in values plus the main
-		// settings) and said once per change.
-		std::string profileProblem;
-		if (!ValidateLedProfile(config, profileProblem))
-			DebugLog::Log("Dynamic Drive: WARNING LED profile ignored (%s); using the built-in values",
-				profileProblem.c_str());
 		// Tuning and script/compensate switches go to the running module, so the LED carries on
 		// from its level instead of restoring full light.
 		if (valid && projectorAllowed && led.enabled && current &&
@@ -982,12 +1046,16 @@ namespace LedDrive
 
 	std::string DynamicDriveHost::StatusText() const
 	{
+		const std::shared_ptr<const std::string> currentProfileProblem = std::atomic_load(&statusProfileProblem);
 		const std::shared_ptr<LedDriveModule> led = std::atomic_load(&module);
 		if (!led)
 		{
 			const std::shared_ptr<const std::string> currentRejection = std::atomic_load(&statusRejection);
-			return (!currentRejection || currentRejection->empty()) ? std::string("off") :
-				"off: configuration rejected (" + *currentRejection + "); LED drive and gamma boost off";
+			if (currentRejection && !currentRejection->empty())
+				return "off: configuration rejected (" + *currentRejection + "); LED drive and gamma boost off";
+			if (currentProfileProblem && !currentProfileProblem->empty())
+				return "off (LED profile ignored: " + *currentProfileProblem + ")";
+			return std::string("off");
 		}
 		const LedDriveConfig config = led->Config();
 		const DriverStatus driver = led->ProjectorStatus();
@@ -1027,6 +1095,8 @@ namespace LedDrive
 			if (!p11Reason.empty())
 				out += " (" + p11Reason + ")";
 		}
+		if (currentProfileProblem && !currentProfileProblem->empty())
+			out += ", LED profile ignored (" + *currentProfileProblem + ")";
 		return out;
 	}
 }

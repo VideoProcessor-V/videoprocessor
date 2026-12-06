@@ -159,8 +159,11 @@ namespace LedDrive
 		static constexpr const char* kMeasurementFallbackId = "LED measurement";
 		static constexpr const char* kBoostFallbackId = "gamma boost";
 		static constexpr const char* kConfigFallbackId = "Dynamic Drive";   // bug hunt 31 H1
+		static constexpr const char* kProfileFallbackId = "Dynamic Drive profile"; // D4 #4
 		// Bug hunt 31 H1: the "Dynamic Drive" entry's text for a rejected configuration ("" = released).
 		static std::string RejectionReason(const std::string& validationError);
+		// D4 #4: the "Dynamic Drive profile" entry's text for an invalid/missing profile_file ("" = released).
+		static std::string ProfileProblemReason(const std::string& problem);
 
 	private:
 		void CollectMeasurementsNow();
@@ -186,6 +189,7 @@ namespace LedDrive
 		bool readbacksLosing = false;
 		bool boostEngaged = false;
 		uint64_t rejectionSeen = 0;              // the RejectionGeneration last shown (bug hunt 31 H1)
+		uint64_t profileProblemSeen = 0;         // the ProfileProblemGeneration last shown (D4 #4)
 		bool readbackDowngraded = false;         // the measurement's non-blocking readback failed (bug hunt 31 M1)
 		// DecideFrame -> AfterCollect (render thread, one frame).
 		std::shared_ptr<LedDriveModule> frameModule;

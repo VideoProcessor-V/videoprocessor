@@ -101,10 +101,12 @@ namespace Vpv
 				return false;
 			}
 
-			void OnStatus(const RendererExtension::Context&, RendererExtension::StatusKind kind,
+			void OnStatus(const RendererExtension::Context& ctx, RendererExtension::StatusKind kind,
 				std::vector<std::string>& lines, const char*, const char*) override
 			{
 				if (kind != RendererExtension::StatusKind::Fallbacks)
+					return;
+				if (ctx.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(ctx.host))
 					return;
 				const std::string line = ComputeOnceReport::StatusLine();
 				if (!line.empty())

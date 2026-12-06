@@ -76,6 +76,11 @@ namespace LedDrive
 		void PublishRejection(const std::string& reason);
 		std::string PublishedRejection() const;
 		uint64_t RejectionGeneration() const { return rejectionGeneration.load(std::memory_order_acquire); }
+		// D4 #4: broken/missing [led_drive.Default] profile_file reason ("" = valid/unused).
+		// The render side shows it as the "Dynamic Drive profile" fallback entry.
+		void PublishProfileProblem(const std::string& reason);
+		std::string PublishedProfileProblem() const;
+		uint64_t ProfileProblemGeneration() const { return profileProblemGeneration.load(std::memory_order_acquire); }
 		std::shared_ptr<LedDriveModule> Module() const;
 		// led_lookahead_ms: the LED's own walk depth (0 without a module or an observer).
 		size_t WantedLookaheadFrames() const;
@@ -94,6 +99,8 @@ namespace LedDrive
 		mutable std::mutex rejectionMutex;
 		std::string rejection;                            // rejectionMutex
 		std::atomic<uint64_t> rejectionGeneration{ 0 };   // bumped when the reason changes
+		std::string profileProblem;                       // rejectionMutex
+		std::atomic<uint64_t> profileProblemGeneration{ 0 }; // bumped when profileProblem changes
 	};
 
 	// What the host knows that the adapter needs; built by the host per call (cheap).
@@ -165,6 +172,7 @@ namespace LedDrive
 		uint32_t HoldoverMs() const { return holdoverMs; }
 		const DynamicDriveParams& Params() const { return params; }
 		const std::string& Rejection() const { return rejection; }
+		const std::string& ProfileProblem() const { return profileProblem; }
 
 	private:
 		struct LifecycleWorker;
@@ -199,6 +207,9 @@ namespace LedDrive
 		std::string rejection;
 		// GEM-188: atomic snapshot of rejection for lockless StatusText() reads.
 		std::shared_ptr<const std::string> statusRejection;
+		// D4 #4: broken/missing LED profile_file warning ("" = valid/unused), surfaced in fallback & StatusText().
+		std::string profileProblem;
+		std::shared_ptr<const std::string> statusProfileProblem;
 		// GEM-190: single background worker for non-blocking Stop()/ordered Start() handoff under stateMutex.
 		std::unique_ptr<LifecycleWorker> lifecycleWorker;
 		// Test-only serial-port factory override (empty in production -> ArbitratedSerialPortFactory()).

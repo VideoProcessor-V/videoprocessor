@@ -1312,23 +1312,48 @@ namespace LedDrive
 		// there. Its predicted statistics when the walk has seen it (or the
 		// furthest it has seen); otherwise the latest exact ones. Predictions
 		// are by source frame, so the latency is counted in source frames.
+		const double sourcePeriodMs = sourceFps > 0.0 ? 1000.0 / sourceFps : framePeriodMs;
 		const int latency = LatencySourceFramesLocked();
+		const int cutLatency = led.cntrAssist
+			? static_cast<int>(std::lround(
+				CommandLeadMs((std::max)(projector.ledLatencyMs, projector.cntrLatencyMs), frameAheadMs) /
+				(std::max)(1e-6, sourcePeriodMs)))
+			: latency;
+		// lookahead off (owner 2026-10-14): reactive, as with no queue.
+		size_t depth = led.lookahead ? lookaheadDepth : 0;
+		// led_lookahead_ms (review 2026-10-17): at most that far, when set.
+		if (led.ledLookaheadMs > 0) depth = std::min(depth, LedLookaheadFramesLocked());
+		const bool depthBounded = lastWalkWallMs >= 0.0;
+		const uint64_t commandSpan = depthBounded
+			? static_cast<uint64_t>(std::min<size_t>(static_cast<size_t>((std::max)(0, latency)), depth))
+			: static_cast<uint64_t>((std::max)(0, latency));
+		const uint64_t cutSpan = depthBounded
+			? static_cast<uint64_t>(std::min<size_t>(static_cast<size_t>((std::max)(0, cutLatency)), depth))
+			: static_cast<uint64_t>((std::max)(0, cutLatency));
 		FrameStats target = latest;
 		target.cut = pendingCut;
 		target.fade = pendingFade;
 		const auto first = predictions.upper_bound(sequence);
-		const auto forCommand = predictions.upper_bound(sequence + static_cast<uint64_t>(latency));
+		const auto forCommand = predictions.upper_bound(sequence + commandSpan);
+		const auto forCut = predictions.upper_bound(sequence + cutSpan);
 		// lookahead off (owner 2026-10-14): the latest exact statistics only.
 		const bool predicted = led.lookahead && sequence != 0 && first != forCommand;
+		const bool cutPredicted = led.lookahead && sequence != 0 && first != forCut;
 		// The look-ahead reaches the frame the LED will land on.
-		const bool covered = predicted && std::prev(forCommand)->first >= sequence + static_cast<uint64_t>(latency);
+		const bool covered = predicted && std::prev(forCommand)->first >= sequence + static_cast<uint64_t>((std::max)(0, latency));
 		uint64_t cutSequence = 0;
 		if (predicted)
-		{
 			target = Corrected(std::prev(forCommand)->second);
-			for (auto it = first; it != forCommand; ++it)
+		if (cutPredicted)
+		{
+			for (auto it = first; it != forCut; ++it)
 			{
-				if (it->second.cut && cutSequence == 0) cutSequence = it->first;
+				if (it->second.cut && cutSequence == 0)
+				{
+					cutSequence = it->first;
+					if (!predicted || it->first > std::prev(forCommand)->first)
+						target = Corrected(it->second);
+				}
 				target.cut = target.cut || it->second.cut;
 			}
 		}
@@ -1336,10 +1361,6 @@ namespace LedDrive
 		// The furthest queued frame, for early ramps.
 		LedDrive::Lookahead ahead;
 		bool haveAhead = false;
-		// lookahead off (owner 2026-10-14): reactive, as with no queue.
-		size_t depth = led.lookahead ? lookaheadDepth : 0;
-		// led_lookahead_ms (review 2026-10-17): at most that far, when set.
-		if (led.ledLookaheadMs > 0) depth = std::min(depth, LedLookaheadFramesLocked());
 		// Owner 2026-10-17: the look-ahead log, a warning only for a real fault.
 		UpdateLookaheadWarningLocked();
 		const auto horizon = predictions.upper_bound(sequence + depth);
@@ -1352,7 +1373,7 @@ namespace LedDrive
 			haveAhead = true;
 		}
 		const ControllerOutput out = compensator.Tick(target, elapsedMs, haveAhead ? &ahead : nullptr,
-			predicted, covered, pendingLog.empty());
+			predicted || (cutPredicted && cutSequence > 0), covered, pendingLog.empty());
 		lookaheadCovers = covered;
 		// CNTR assist (7c-1): CNTR follows the LED's modelled light for what
 		// VP's gain cannot do within the highlight tolerance, as a command
@@ -1504,7 +1525,12 @@ namespace LedDrive
 					(cLight > 0.0 ? std::min(1.0, dmd / cLight) : 1.0);
 			}
 		}
-		if (newBrightCut && contrastCommand >= 0 && CommandLeadMs(projector.cntrLatencyMs, frameAheadMs) > 0.0)
+		const double cntrLeadMs = CommandLeadMs(projector.cntrLatencyMs, frameAheadMs);
+		const double cutAheadMs = (cutPredicted && cutSequence > sequence)
+			? static_cast<double>(cutSequence - sequence) * sourcePeriodMs
+			: 0.0;
+		if (newBrightCut && contrastCommand >= 0 && led.lookahead &&
+			cntrLeadMs > cutAheadMs + framePeriodMs * 0.5)
 			cntrPrepositionLate.fetch_add(1, std::memory_order_relaxed);
 		if (contrastCommand > 50) assistContrastDriven = true;
 		policy = out;

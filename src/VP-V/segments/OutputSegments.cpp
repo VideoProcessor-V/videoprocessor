@@ -580,15 +580,20 @@ namespace OutputSegments
 			ditherNeedGpu->guard.Release();
 	}
 
-	void OutputFinishSegment::ReleaseGpu(pl_gpu releaseGpu)
+	void OutputFinishSegment::ReleaseDitherNeedGpu(pl_gpu releaseGpu)
 	{
-		repairLatch.Reset();
 		if (!ditherNeedGpu)
 			return;
 		DitherNeedGpuState& st = *ditherNeedGpu;
 		st.ClearDemand(this);
 		st.ReleaseGpuResources(releaseGpu);
 		VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserDitherNeed);
+	}
+
+	void OutputFinishSegment::ReleaseGpu(pl_gpu releaseGpu)
+	{
+		repairLatch.Reset();
+		ReleaseDitherNeedGpu(releaseGpu);
 	}
 
 	pl_tex OutputFinishSegment::DitherNeedCurrent() const
