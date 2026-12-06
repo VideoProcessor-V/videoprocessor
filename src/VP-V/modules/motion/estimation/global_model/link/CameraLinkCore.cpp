@@ -1143,14 +1143,46 @@ namespace CameraLink
 				bd->blockSize = blockSize;
 				bd->absThresholdPx = absThr;
 				bd->relThreshold = relThr;
-				if (mask & kBlockArrayLabel) { bd->label.resize(cells); r.Raw(bd->label.data(), cells); }
-				if (mask & kBlockArrayResX) { bd->resX.resize(cells); r.Raw(bd->resX.data(), cells * sizeof(float)); }
-				if (mask & kBlockArrayResY) { bd->resY.resize(cells); r.Raw(bd->resY.data(), cells * sizeof(float)); }
-				if (mask & kBlockArrayModelX) { bd->modelX.resize(cells); r.Raw(bd->modelX.data(), cells * sizeof(float)); }
-				if (mask & kBlockArrayModelY) { bd->modelY.resize(cells); r.Raw(bd->modelY.data(), cells * sizeof(float)); }
-				if (mask & kBlockArrayObjectId) { bd->objectId.resize(cells); r.Raw(bd->objectId.data(), cells); }
-				if (mask & kBlockArrayTinyMover) { bd->tinyMover.resize(cells); r.Raw(bd->tinyMover.data(), cells); }
-				if (mask & kBlockArrayExcluded) { bd->excluded.resize(cells); r.Raw(bd->excluded.data(), cells); }
+				if (mask & kBlockArrayLabel)
+				{
+					bd->label.resize(cells);
+					r.Raw(bd->label.data(), cells);
+				}
+				if (mask & kBlockArrayResX)
+				{
+					bd->resX.resize(cells);
+					r.Raw(bd->resX.data(), cells * sizeof(float));
+				}
+				if (mask & kBlockArrayResY)
+				{
+					bd->resY.resize(cells);
+					r.Raw(bd->resY.data(), cells * sizeof(float));
+				}
+				if (mask & kBlockArrayModelX)
+				{
+					bd->modelX.resize(cells);
+					r.Raw(bd->modelX.data(), cells * sizeof(float));
+				}
+				if (mask & kBlockArrayModelY)
+				{
+					bd->modelY.resize(cells);
+					r.Raw(bd->modelY.data(), cells * sizeof(float));
+				}
+				if (mask & kBlockArrayObjectId)
+				{
+					bd->objectId.resize(cells);
+					r.Raw(bd->objectId.data(), cells);
+				}
+				if (mask & kBlockArrayTinyMover)
+				{
+					bd->tinyMover.resize(cells);
+					r.Raw(bd->tinyMover.data(), cells);
+				}
+				if (mask & kBlockArrayExcluded)
+				{
+					bd->excluded.resize(cells);
+					r.Raw(bd->excluded.data(), cells);
+				}
 				x.blocks = std::move(bd);
 			}
 			else

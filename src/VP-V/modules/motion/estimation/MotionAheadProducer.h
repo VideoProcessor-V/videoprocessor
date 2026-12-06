@@ -590,7 +590,11 @@ namespace MotionAhead
 		void RestartCameraSessionState();
 		void SetCameraSessionState(CameraSessionState state, const std::string& why, bool bySeam = false);
 		// The camera hint chain: the camera engine's last pair ended at `(hintSequence, hintGeneration)` of its own.
-		void NoteCameraRan(uint64_t toSeq, uint64_t generation) { camHintSequence = toSeq; camHintGeneration = generation; }
+		void NoteCameraRan(uint64_t toSeq, uint64_t generation)
+		{
+			camHintSequence = toSeq;
+			camHintGeneration = generation;
+		}
 		bool MapAndForwardStagingSet(int setIndex, double engineMs);
 		void ReleaseStagingSetMeta(int setIndex);
 		void FailStagingSetRequest(int setIndex, OnDemand::Status status);

@@ -394,7 +394,15 @@ namespace CameraLink
 			m_env.counters->photoGpuRuns.fetch_add(1, std::memory_order_relaxed);
 		return true;
 #else
-		(void)fromSeq; (void)toSeq; (void)budgetSeconds; (void)blocking; (void)model; (void)luma; (void)picture; (void)mask; (void)out;
+		(void)fromSeq;
+		(void)toSeq;
+		(void)budgetSeconds;
+		(void)blocking;
+		(void)model;
+		(void)luma;
+		(void)picture;
+		(void)mask;
+		(void)out;
 		m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 		RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
 		return false;

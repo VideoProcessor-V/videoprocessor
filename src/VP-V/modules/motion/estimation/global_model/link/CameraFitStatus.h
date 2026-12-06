@@ -114,7 +114,9 @@ namespace CameraLink
 			case O::SkippedNoLuma: photoSkippedNoLuma.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedResolution: photoSkippedResolution.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedOther: photoSkippedOther.fetch_add(1, std::memory_order_relaxed); break;
-			case O::SkippedLate: photoSkippedLate.fetch_add(1, std::memory_order_relaxed); break;
+			case O::SkippedLate:
+				photoSkippedLate.fetch_add(1, std::memory_order_relaxed);
+				break;
 			default: break;
 			}
 		}
@@ -231,7 +233,9 @@ namespace CameraLink
 		d.push_back(graphHasP7 && PhotometricGpuFailures(c) > 0 ? Engaged(kIdPhotometricGpuFailed, b) : Released(kIdPhotometricGpuFailed));
 		// R-M1: the GPU refine later than the pair period (those pairs kept the vector model) is a visible fallback of its own.
 		char lb[220];
-		std::snprintf(lb, sizeof(lb), "camera: photometric refine GPU late on %llu pairs (%llu with the previous job still running): those pairs used the vector model unrefined",
+		std::snprintf(lb, sizeof(lb),
+			"camera: photometric refine GPU late on %llu pairs (%llu with the previous job still running): "
+			"those pairs used the vector model unrefined",
 			(unsigned long long)c.photoSkippedLate.load(), (unsigned long long)c.photoGpuBusy.load());
 		d.push_back(graphHasP7 && c.photoSkippedLate.load() > 0 ? Engaged(kIdPhotometricGpuLate, lb) : Released(kIdPhotometricGpuLate));
 		return d;
@@ -246,7 +250,10 @@ namespace CameraLink
 			? (gpuFails > 0 ? (late > 0 ? "gpu; gpu late; cpu fallback" : "gpu; cpu fallback") : (late > 0 ? "gpu; gpu late" : "gpu"))
 			: (late > 0 ? (gpuFails > 0 ? "gpu late; cpu fallback" : "gpu late") : (gpuFails > 0 ? "cpu fallback" : "cpu reference"));
 		char b[460];
-		std::snprintf(b, sizeof(b), "camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other, %llu late; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
+		std::snprintf(b, sizeof(b),
+			"camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, "
+			"%llu other, %llu late; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, "
+			"%llu limit, %llu ensure, %llu readback",
 			path,
 			(unsigned long long)c.photoRefined.load(), (unsigned long long)c.photoFellBack.load(), (unsigned long long)c.photoSkippedNoLuma.load(),
 			(unsigned long long)c.photoSkippedResolution.load(), (unsigned long long)c.photoSkippedOther.load(), late,

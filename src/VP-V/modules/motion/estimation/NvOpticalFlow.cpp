@@ -114,7 +114,11 @@ namespace NvOpticalFlow
 	{
 		SessionTable& t = Table();
 		std::lock_guard<std::mutex> lock(t.mutex);
-		for (int i = 0; i < 3; ++i) { t.open[i].clear(); t.peak[i].clear(); }
+		for (int i = 0; i < 3; ++i)
+		{
+			t.open[i].clear();
+			t.peak[i].clear();
+		}
 		t.violations = 0;
 	}
 

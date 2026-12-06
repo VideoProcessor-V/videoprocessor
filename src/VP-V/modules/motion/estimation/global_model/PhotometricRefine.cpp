@@ -202,11 +202,15 @@ namespace CameraModel
 			BinomialFilter16(B, self.m_fb);
 			Plane<float> FA, FB;
 			FA.d = self.m_fa.data();
-			FA.w = w; FA.h = h;
-			FA.stride = w; FA.k = A.k / 16.0;
+			FA.w = w;
+			FA.h = h;
+			FA.stride = w;
+			FA.k = A.k / 16.0;
 			FB.d = self.m_fb.data();
-			FB.w = w; FB.h = h;
-			FB.stride = w; FB.k = B.k / 16.0;
+			FB.w = w;
+			FB.h = h;
+			FB.stride = w;
+			FB.k = B.k / 16.0;
 
 			// 1. Candidates: inlier-block pixels inside the picture with a gradient; counts per gradient-magnitude bin.
 			static const int kBins = 4096;   // quarter-code bins of |dx| + |dy| (8-bit-equivalent codes)
