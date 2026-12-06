@@ -1067,11 +1067,7 @@ namespace ChainGpuProbe
 				// the 2026-10-14 work and with every refinement off (planner: a
 				// tolerance question, to investigate after the deploy). Hardware
 				// allows one code of fall; WARP still requires a rise.
-				char* gpuEnv = nullptr;
-				size_t gpuEnvLength = 0;
-				const bool onHardware = _dupenv_s(&gpuEnv, &gpuEnvLength, "VP_TEST_GPU") == 0 && gpuEnv &&
-					std::string(gpuEnv) == "hardware";
-				std::free(gpuEnv);
+				const bool onHardware = ExtendedRangeGpuProbe::OnHardwareGpu();
 				const int fallAllowed = onHardware ? 1 : 0;
 				for (size_t k = 3; k < 8; ++k)   // PQ codes 64 .. 940
 				{

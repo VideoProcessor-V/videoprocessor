@@ -28,6 +28,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/log.h>
@@ -931,9 +932,7 @@ namespace SkeletonAcquireTestsNs
 					log = pl_log_create(PL_API_VER, &lp);
 					if (!log)
 						return false;
-					pl_d3d11_params dp{};
-					dp.force_software = true;
-					dp.allow_software = true;
+					const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 					d3d = pl_d3d11_create(log, &dp);
 					return d3d != nullptr && d3d->gpu != nullptr && d3d->device != nullptr;
 				}

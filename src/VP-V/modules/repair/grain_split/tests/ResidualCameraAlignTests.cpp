@@ -7,6 +7,7 @@
 
 #include <VP-V/modules/repair/grain_split/ResidualCameraAlign.h>
 #if defined(_WIN64)
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -351,9 +352,7 @@ namespace VideoProcessorTest
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_NONE;
 			pl_log log = pl_log_create(PL_API_VER, &lp);
-			pl_d3d11_params d3dParams = pl_d3d11_default_params;
-			d3dParams.allow_software = true;
-			d3dParams.force_software = true;
+			const pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams();
 			pl_d3d11 d3d = pl_d3d11_create(log, &d3dParams);
 			Assert::IsNotNull(d3d, L"Could not create D3D11 WARP device");
 			pl_gpu gpu = d3d->gpu;

@@ -27,15 +27,7 @@ namespace VideoProcessorTest
 			// fixture's default device), on the GPU with VP_TEST_GPU=hardware (adds
 			// 3840 and the 4K timing report). VP_TEST_DV_WARP=1 is accepted (now the
 			// default).
-			auto envIs = [](const char* name, const char* want)
-			{
-				char* v = nullptr;
-				size_t n = 0;
-				const bool on = _dupenv_s(&v, &n, name) == 0 && v && std::string(v) == want;
-				std::free(v);
-				return on;
-			};
-			const bool hardware = envIs("VP_TEST_GPU", "hardware");
+			const bool hardware = ExtendedRangeGpuProbe::OnHardwareGpu();
 			Logger::WriteMessage(hardware ? L"DV tunnel GPU unpack: on the hardware GPU\n" : L"DV tunnel GPU unpack: on WARP\n");
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
@@ -205,10 +197,7 @@ namespace VideoProcessorTest
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
 				"GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus", !root.empty(), "set VP_TEST_DV_SYNTH_CORPUS"))
 				return;
-			char* gpuValue = nullptr;
-			size_t gpuLength = 0;
-			const bool hardware = _dupenv_s(&gpuValue, &gpuLength, "VP_TEST_GPU") == 0 && gpuValue && std::string(gpuValue) == "hardware";
-			std::free(gpuValue);
+			const bool hardware = ExtendedRangeGpuProbe::OnHardwareGpu();
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();

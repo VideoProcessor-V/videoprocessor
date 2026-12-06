@@ -14,6 +14,7 @@
 #endif
 #include <windows.h>
 #include <dxgi.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
@@ -55,37 +56,33 @@ namespace NetRunnerTestsNs
 			lp.log_level = Env("VP_TEST_PL_LOG") == "1" ? PL_LOG_ERR : PL_LOG_NONE;
 			lp.log_cb = [](void*, enum pl_log_level, const char* msg) { Logger::WriteMessage(msg); Logger::WriteMessage("\n"); };
 			log = pl_log_create(PL_API_VER, &lp);
-			pl_d3d11_params dp{};
-			if (Env("VP_TEST_GPU") == "hardware")
+			pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&device);
+			if (ExtendedRangeGpuProbe::OnHardwareGpu())
 			{
-				std::string want = Env("VP_TEST_ADAPTER");
-				if (want.empty()) want = "NVIDIA";
-				device = "default hardware adapter";
-				IDXGIFactory1* factory = nullptr;
-				if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+				const std::string want = Env("VP_TEST_ADAPTER");
+				if (!want.empty())
 				{
-					IDXGIAdapter1* adapter = nullptr;
-					for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+					IDXGIFactory1* factory = nullptr;
+					if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
 					{
-						DXGI_ADAPTER_DESC1 desc{};
-						adapter->GetDesc1(&desc);
-						adapter->Release();
-						char name[128] = {};
-						WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
-						if (std::string(name).find(want) != std::string::npos && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+						IDXGIAdapter1* adapter = nullptr;
+						for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
 						{
-							dp.adapter_luid = desc.AdapterLuid;
-							device = name;
-							break;
+							DXGI_ADAPTER_DESC1 desc{};
+							adapter->GetDesc1(&desc);
+							adapter->Release();
+							char name[128] = {};
+							WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+							if (std::string(name).find(want) != std::string::npos && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+							{
+								dp.adapter_luid = desc.AdapterLuid;
+								device = name;
+								break;
+							}
 						}
+						factory->Release();
 					}
-					factory->Release();
 				}
-			}
-			else
-			{
-				dp.force_software = true;
-				dp.allow_software = true;
 			}
 			d3d = pl_d3d11_create(log, &dp);
 			Assert::IsNotNull(d3d, L"could not create the libplacebo test device");

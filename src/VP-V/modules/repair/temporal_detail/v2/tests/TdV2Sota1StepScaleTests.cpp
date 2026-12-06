@@ -29,6 +29,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <algorithm>
 #include <cmath>
@@ -65,9 +66,7 @@ namespace TdV2Sota1StepScaleNs
 			log = pl_log_create(PL_API_VER, &lp);
 			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
 
-			pl_d3d11_params dp = pl_d3d11_default_params;
-			dp.force_software = true;
-			dp.allow_software = true;
+			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
 			d3d11 = pl_d3d11_create(log, &dp);
 			Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
 

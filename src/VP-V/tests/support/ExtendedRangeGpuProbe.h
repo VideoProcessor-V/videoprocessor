@@ -14,6 +14,7 @@
 
 #include <libplacebo/renderer.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -311,26 +312,34 @@ namespace ExtendedRangeGpuProbe
 
 	inline std::wstring ToWide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
-	// The GPU tests run on WARP (Windows' software rasterizer: exact and the
-	// same everywhere). VP_TEST_GPU=hardware runs them on the machine's GPU
-	// instead (its driver and shader compiler, e.g. the GeForce family the
-	// cinema's 3090 belongs to). Some WARP-specific expectations may then
-	// differ: that is what the mode is for.
+	// The GPU tests run on the machine's hardware GPU by default (its driver
+	// and shader compiler, e.g. the GeForce family the cinema's 3090 belongs
+	// to). VP_TEST_GPU=warp (or software, case-insensitive) opts into WARP
+	// (Windows' software rasterizer: deterministic across machines without a
+	// discrete GPU). Any other value (including unset, empty, or "hardware")
+	// selects the hardware GPU.
 	inline bool OnHardwareGpu()
 	{
 		char* value = nullptr;
 		size_t length = 0;
 		if (_dupenv_s(&value, &length, "VP_TEST_GPU") != 0 || !value)
-			return false;
-		const bool hardware = std::string(value) == "hardware";
+			return true;
+		std::string mode(value);
 		std::free(value);
-		return hardware;
+		for (char& ch : mode)
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		if (mode == "warp" || mode == "software")
+			return false;
+		return true;
 	}
 
-	// The device parameters for the GPU tests: WARP, or with
-	// VP_TEST_GPU=hardware the NVIDIA adapter when there is one (a laptop's
-	// GeForce rather than its integrated GPU; the cinema has a GeForce), else
-	// Windows' default hardware adapter. `name` says which.
+	// The device parameters for the GPU tests: by default (or with
+	// VP_TEST_GPU=hardware) the NVIDIA discrete adapter when there is one (a
+	// laptop's GeForce rather than its integrated GPU; the cinema has a
+	// GeForce), else Windows' default hardware adapter (allow_software stays
+	// false so hardware runs never silently fall back to WARP). With
+	// VP_TEST_GPU=warp or VP_TEST_GPU=software, selects WARP explicitly.
+	// `name` says which.
 	inline pl_d3d11_params TestDeviceParams(std::string* name = nullptr)
 	{
 		pl_d3d11_params params{};
@@ -341,6 +350,8 @@ namespace ExtendedRangeGpuProbe
 			if (name) *name = "WARP (software)";
 			return params;
 		}
+		params.force_software = false;
+		params.allow_software = false;
 		if (name) *name = "default hardware adapter";
 		using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
 		HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
