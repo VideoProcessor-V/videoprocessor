@@ -32,7 +32,7 @@ namespace Vpv
 		template <class StateT>
 		inline uint32_t BytesPerRow(const StateT& state)
 		{
-			if (state.videoFrameEncoding == kNv12 || state.videoFrameEncoding == kP016)
+			if (IsTwoPlane420(state.videoFrameEncoding))
 			{
 				if (!state.displayMode)
 					throw std::runtime_error("Two-plane 4:2:0 row bytes require a display mode");
@@ -47,7 +47,7 @@ namespace Vpv
 		template <class StateT>
 		inline uint32_t BytesPerFrame(const StateT& state)
 		{
-			if (state.videoFrameEncoding == kNv12 || state.videoFrameEncoding == kP016)
+			if (IsTwoPlane420(state.videoFrameEncoding))
 			{
 				if (!state.displayMode)
 					throw std::runtime_error("Two-plane 4:2:0 frame bytes require a display mode");
