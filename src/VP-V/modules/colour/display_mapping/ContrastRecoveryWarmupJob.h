@@ -159,13 +159,15 @@ namespace VpContrastRecoveryWarmup
 		}
 	}
 
-	// Matches libplacebo renderer.c HDR tone-adaptation check: true when tone mapping (and therefore
+	// Matches libplacebo renderer.c:2261 HDR tone-adaptation check: true when tone mapping (and therefore
 	// contrast recovery's feature-map extraction) actually runs between source and target.
 	inline bool NeedsToneAdaptation(const pl_frame& source, const pl_frame& target, const pl_render_params& params)
 	{
 		pl_color_space src = source.color;
 		pl_color_space dst = target.color;
 		pl_color_space_infer_map(&src, &dst);
+		if (!pl_color_space_is_hdr(&src))
+			return false;
 		float srcMax = src.hdr.max_luma;
 		if (src.hdr.max_pq_y > 0.0f)
 		{
@@ -176,7 +178,7 @@ namespace VpContrastRecoveryWarmup
 		const float dstMax = dst.hdr.max_luma;
 		if (srcMax > dstMax + 1e-6f)
 			return true;
-		if (pl_color_space_is_hdr(&src) && params.peak_detect_params != nullptr)
+		if (params.peak_detect_params != nullptr)
 			return true;
 		const pl_color_map_params& cm = params.color_map_params
 			? *params.color_map_params
@@ -490,6 +492,21 @@ namespace VpContrastRecoveryWarmup
 			pl_gpu_finish(gpu);
 			if (Cancelled())
 				return false;
+#if defined(VP_LIBPLACEBO_BETA)
+			// libplacebo 7.388 mastering_clip (> 1e-3f shader branch guard) only activates once peak detection
+			// has populated obj->peak.max_y_pq (> 0) after Frame 1. Render a second pass on the same renderer
+			// so priv.cache captures both mclip == 0 (Frame 1) and mclip > 1e-3f (Frame 2+) shader keys.
+			if (params.peak_detect_params != nullptr && colorMap.mastering_clip > 1e-3f)
+			{
+				if (!pl_render_image(owned.renderer, &image, &base.target.value, &params))
+					return false;
+				if (Cancelled())
+					return false;
+				pl_gpu_finish(gpu);
+				if (Cancelled())
+					return false;
+			}
+#endif
 			blob.assign(pl_cache_save(priv.cache, nullptr, 0), 0);
 			if (!blob.empty())
 				blob.resize(pl_cache_save(priv.cache, blob.data(), blob.size()));
@@ -545,12 +562,20 @@ namespace VpContrastRecoveryWarmup
 				{
 					DebugLog::Log("Contrast-recovery shader warm-up threw (%s)", error.what());
 				}
-				const bool cancelled = job->Cancelled();
+				bool cancelled = job->Cancelled();
 				if (prepared && !cancelled)
 				{
 					std::lock_guard<std::mutex> lock(published->mutex);
-					published->blobs[key] = std::move(blob);   // published BEFORE worker reports Ready
-					published->any.store(true, std::memory_order_release);
+					cancelled = job->Cancelled();
+					if (!cancelled)
+					{
+						published->blobs[key] = std::move(blob);   // published BEFORE worker reports Ready
+						published->any.store(true, std::memory_order_release);
+					}
+					else
+					{
+						prepared = false;
+					}
 				}
 				else
 				{
@@ -603,6 +628,15 @@ namespace VpContrastRecoveryWarmup
 				? context.params.color_map_params->contrast_smoothness
 				: pl_color_map_default_params.contrast_smoothness;
 			const bool wantActive = EffectiveContrastRecoveryActive(wantRecovery, smoothness);
+			const bool dynamicConstants = context.params.dynamic_constants;
+#if defined(VP_LIBPLACEBO_BETA)
+			const float wantFilmStrength = context.params.color_map_params
+				? context.params.color_map_params->film_strength
+				: pl_color_map_default_params.film_strength;
+			const bool wantFilmActive = wantFilmStrength > 0.0f;
+#else
+			const bool wantFilmActive = false;
+#endif
 			if (hasLastPolarity && revision != lastRevision)
 			{
 				Cancel();
@@ -616,6 +650,10 @@ namespace VpContrastRecoveryWarmup
 				gate.Reset();
 				adopted.clear();
 				hasLastPolarity = false;
+				lastFilmActive = false;
+				lastBakedRecovery = 0.0f;
+				hasLastFilmStrength = false;
+				lastFilmStrength = 0.0f;
 				retry = false;
 				loggedKey.clear();
 				submitHoldoff = 0.0;
@@ -626,16 +664,24 @@ namespace VpContrastRecoveryWarmup
 			{
 				hasLastPolarity = true;
 				lastPolarity = wantActive;
+				lastFilmActive = wantFilmActive;
+				lastBakedRecovery = wantActive ? wantRecovery : 0.0f;
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
-				RecordFilmStrength(wantActive, context.params);
+				RecordFilmStrength(context.params);
 				return out;
 			}
-			if (wantActive == lastPolarity)
+			const bool polarityChanged = (wantActive != lastPolarity);
+			const bool filmChanged = (wantFilmActive != lastFilmActive);
+			const bool bakedRecoveryChanged = (!dynamicConstants && wantActive && wantRecovery != lastBakedRecovery);
+			if (!polarityChanged && !filmChanged && !bakedRecoveryChanged)
 			{
 				if (wantActive)
+				{
 					lastPositiveRecovery = wantRecovery;
-				RecordFilmStrength(wantActive, context.params);
+					lastBakedRecovery = wantRecovery;
+				}
+				RecordFilmStrength(context.params);
 				retry = false;
 				Release(out);
 				return out;
@@ -687,9 +733,11 @@ namespace VpContrastRecoveryWarmup
 			if (step.allow)
 			{
 				lastPolarity = wantActive;
+				lastFilmActive = wantFilmActive;
+				lastBakedRecovery = wantActive ? wantRecovery : 0.0f;
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
-				RecordFilmStrength(wantActive, context.params);
+				RecordFilmStrength(context.params);
 				retry = false;
 				out.hold = false;
 			}
@@ -697,7 +745,7 @@ namespace VpContrastRecoveryWarmup
 			{
 				out.hold = true;
 				out.heldRecovery = lastPolarity ? lastPositiveRecovery : 0.0f;
-				ApplyHeldFilmStrength(lastPolarity, out);
+				ApplyHeldFilmStrength(out);
 			}
 			return out;
 		}
@@ -766,11 +814,11 @@ namespace VpContrastRecoveryWarmup
 			adopted.clear();
 			hasLastPolarity = false;
 			lastPolarity = false;
+			lastFilmActive = false;
 			lastPositiveRecovery = 0.0f;
-			hasPositiveFilmStrength = false;
-			hasOffFilmStrength = false;
-			lastPositiveFilmStrength = 0.0f;
-			lastOffFilmStrength = 0.0f;
+			lastBakedRecovery = 0.0f;
+			hasLastFilmStrength = false;
+			lastFilmStrength = 0.0f;
 			pending.store(false, std::memory_order_release);
 			engaged = false;
 			retry = false;
@@ -788,6 +836,10 @@ namespace VpContrastRecoveryWarmup
 			if (activeWorker)
 				activeWorker->Invalidate(false);
 			hasLastPolarity = false;
+			lastFilmActive = false;
+			lastBakedRecovery = 0.0f;
+			hasLastFilmStrength = false;
+			lastFilmStrength = 0.0f;
 			Release(out);
 			return out;
 		}
@@ -841,42 +893,27 @@ namespace VpContrastRecoveryWarmup
 			Publish(out, std::string());
 		}
 
-		void RecordFilmStrength(bool active, const pl_render_params& params)
+		void RecordFilmStrength(const pl_render_params& params)
 		{
 #if defined(VP_LIBPLACEBO_BETA)
 			if (!params.color_map_params)
 				return;
-			if (active)
-			{
-				hasPositiveFilmStrength = true;
-				lastPositiveFilmStrength = params.color_map_params->film_strength;
-			}
-			else
-			{
-				hasOffFilmStrength = true;
-				lastOffFilmStrength = params.color_map_params->film_strength;
-			}
+			hasLastFilmStrength = true;
+			lastFilmStrength = params.color_map_params->film_strength;
 #else
-			(void)active;
 			(void)params;
 #endif
 		}
 
-		void ApplyHeldFilmStrength(bool active, Outcome& out) const
+		void ApplyHeldFilmStrength(Outcome& out) const
 		{
 #if defined(VP_LIBPLACEBO_BETA)
-			if (active && hasPositiveFilmStrength)
+			if (hasLastFilmStrength)
 			{
 				out.hasHeldFilmStrength = true;
-				out.heldFilmStrength = lastPositiveFilmStrength;
-			}
-			else if (!active && hasOffFilmStrength)
-			{
-				out.hasHeldFilmStrength = true;
-				out.heldFilmStrength = lastOffFilmStrength;
+				out.heldFilmStrength = lastFilmStrength;
 			}
 #else
-			(void)active;
 			(void)out;
 #endif
 		}
@@ -890,11 +927,11 @@ namespace VpContrastRecoveryWarmup
 		std::atomic<bool> pending{ false };
 		bool hasLastPolarity = false;
 		bool lastPolarity = false;
+		bool lastFilmActive = false;
 		float lastPositiveRecovery = 0.0f;
-		bool hasPositiveFilmStrength = false;
-		bool hasOffFilmStrength = false;
-		float lastPositiveFilmStrength = 0.0f;
-		float lastOffFilmStrength = 0.0f;
+		float lastBakedRecovery = 0.0f;
+		bool hasLastFilmStrength = false;
+		float lastFilmStrength = 0.0f;
 		unsigned long long lastRevision = 0;
 		bool engaged = false;
 		bool retry = false;
