@@ -320,7 +320,7 @@ if (i < READBACK_WORDS) {
 			return none;
 		}
 		if (!params->tex) return none;
-		if (gpu && gpu != params->gpu) Release();
+		if (gpu && gpu != params->gpu) ForgetGpuHandles();
 		gpu = params->gpu;
 		if (!nativeTried)
 			EnsureNativeReadback();
@@ -710,6 +710,23 @@ if (i < READBACK_WORDS) {
 		for (const RawMeasurement& raw : raws)
 			out.push_back(SourceStatsDisplay::SummaryFromRaw(raw, highlightPercentile, scriptHighlightCode));
 		return count;
+	}
+
+	void MeasurementHook::ForgetGpuHandles()
+	{
+		// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+		if (native)
+		{
+			native->Release(nullptr);
+			native.reset();
+		}
+		nativeReadback = false;
+		nativeTried = false;
+		for (pl_buf& buf : ring)
+			buf = nullptr;
+		schedule.Reset();
+		gpu = nullptr;
+		nativeFailed = false;
 	}
 
 	void MeasurementHook::Release()

@@ -384,7 +384,7 @@
 
 //!TEXTURE MVPREV
 //!SIZE {{output_width_b16}} {{output_height_b16}}
-//!FORMAT rgba16f
+//!FORMAT rgba32f
 //!FILTER NEAREST
 //!BORDER CLAMP
 //!STORAGE

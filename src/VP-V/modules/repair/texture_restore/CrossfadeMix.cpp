@@ -235,7 +235,7 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 			return false;
 		}
 		if (owner && owner != gpu)
-			Release(owner);
+			Release(nullptr);   // SCO-S-3: old owner gpu may already be destroyed; forget without dereferencing it
 		owner = gpu;
 		const pl_tex dst = destination.planes[0].texture;
 		if (!scratch || scratch->params.w != dst->params.w || scratch->params.h != dst->params.h ||

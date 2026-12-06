@@ -21,6 +21,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -446,11 +447,31 @@ namespace VpMotionWarmup
 				return false;
 			if (Cancelled())
 				return false;
-			// The extra: the warped picture 1:1 with only the OUTPUT-stage hooks (the repair, the occlusion mask).
+			// The extra: the warped picture 1:1 with only the OUTPUT-stage hooks (matching DejudderExtrasPresent.cpp:
+			// strip OutputEncodingRepair when no PRE_OUTPUT hook/target LUT triggers it, and clear target LUT/apply targetCrop).
 			std::vector<const pl_hook*> kept;
-			const pl_render_params extra = DejudderRendered::OutputOnly(base.options->params, hooks, kept);
+			pl_render_params extra = DejudderRendered::OutputOnly(base.options->params, hooks, kept);
+			if (o.repair)
+			{
+				const auto repairHook = std::find(kept.begin(), kept.end(), o.repair->Get());
+				if (repairHook != kept.end())
+				{
+					std::vector<const pl_hook*> withoutRepair(kept);
+					withoutRepair.erase(withoutRepair.begin() + (repairHook - kept.begin()));
+					// VPV-FALLBACK motion-warmup-output-repair: OutputEncodingRepair::Needed query on private warm-up renderer; warm-up failures surface via MotionWarmup::Controller
+					const pl_render_errors errors = pl_renderer_get_errors(o.renderer);
+					if (!OutputEncodingRepair::Needed(withoutRepair, &errors, PL_LUT_UNKNOWN, nullptr))
+						kept = std::move(withoutRepair);
+					extra.hooks = kept.empty() ? nullptr : kept.data();
+					extra.num_hooks = static_cast<int>(kept.size());
+				}
+			}
 			pl_frame frame = DejudderRendered::Frame(warped, o.cache->Repr(), o.cache->Color());
-			return pl_render_image(o.renderer, &frame, &base.target.value, &extra);
+			pl_frame target = base.target.value;
+			target.crop = geometry.targetCrop;
+			target.lut = nullptr;
+			target.lut_type = PL_LUT_UNKNOWN;
+			return pl_render_image(o.renderer, &frame, &target, &extra);
 		}
 	};
 

@@ -67,10 +67,15 @@ namespace OutputSegments
 		toneP10gKeepAlive.reset();
 	}
 
-	void OutputColourSegment::ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, ToneShapeParams& tone)
+	void OutputColourSegment::ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, ToneShapeParams& tone,
+		const pl_rect2df* renderCrop, int srcW, int srcH, bool nlsActive)
 	{
 		tone.grainGate = 1.0;
 		tone.p10gScale = 1.0;
+		tone.p10gScaleX = 0.0;
+		tone.p10gScaleY = 0.0;
+		tone.p10gOffX = 0.0;
+		tone.p10gOffY = 0.0;
 		tone.p10gTex = nullptr;
 		tone.p10gKeepAlive.reset();
 		tone.grainGateFallback.clear();
@@ -85,22 +90,55 @@ namespace OutputSegments
 			tone.grainGateFallback = "P10g absent (no skeleton memo; grain_gate = 1.0)";
 			return;
 		}
-		// W4-T3C-FIX (B-2): primary production owner fill of kP10gGrainLevel is AcquireForm::Gpu (GrainLevelGpu.h).
-		// Bind the rgba32f block texture directly on GPU (spatially adaptive per 16-px block, zero GPU readback).
-		const VpSkeleton::AcquireResult gpuRes = fm.memo->Acquire(
-			VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Gpu);
-		if (gpuRes.Ok() && gpuRes.gpu.resource != nullptr)
+		// W4-T3C-FIX (B-2) + D6 #6: primary production owner fill of kP10gGrainLevel is AcquireForm::Gpu (GrainLevelGpu.h).
+		// Bind the rgba32f block texture directly on GPU with exact (renderImage.crop - originPx) / blockPx coordinates.
+		// Under NLS, PREOUTPUT coordinates are non-linearly stretched, so skip affine P10G_TEX binding and fall back to scalar grain_gate.
+		VpSkeleton::AcquireResult gpuRes;
+		if (!nlsActive)
 		{
-			const GrainSplit::LevelGpu::P10gFacts* facts = GrainSplit::LevelGpu::FactsOf(gpuRes);
-			const int bits = (facts != nullptr && facts->sourceBits > 0)
-				? facts->sourceBits : (colorDepth > 0 ? colorDepth : 10);
-			const int clampedBits = (std::min)((std::max)(bits, 1), 16);
-			tone.p10gTex = static_cast<pl_tex>(gpuRes.gpu.resource);
-			tone.p10gKeepAlive = gpuRes.gpu.keepAlive;
-			tone.p10gScale = std::ldexp(1.0, 10 - clampedBits);
-			return;
+			gpuRes = fm.memo->Acquire(
+				VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Gpu);
+			if (gpuRes.Ok() && gpuRes.gpu.resource != nullptr)
+			{
+				const GrainSplit::LevelGpu::P10gFacts* facts = GrainSplit::LevelGpu::FactsOf(gpuRes);
+				const int bits = (facts != nullptr && facts->sourceBits > 0)
+					? facts->sourceBits : (colorDepth > 0 ? colorDepth : 10);
+				const int clampedBits = (std::min)((std::max)(bits, 1), 16);
+				const pl_tex tex = static_cast<pl_tex>(gpuRes.gpu.resource);
+				const int blockPx = (facts != nullptr && facts->blockPx > 0) ? facts->blockPx : 16;
+				const double orgX = (facts != nullptr) ? static_cast<double>(facts->originPx[0]) : 0.0;
+				const double orgY = (facts != nullptr) ? static_cast<double>(facts->originPx[1]) : 0.0;
+				double cx0 = orgX, cy0 = orgY;
+				double cw = static_cast<double>(tex->params.w) * static_cast<double>(blockPx);
+				double ch = static_cast<double>(tex->params.h) * static_cast<double>(blockPx);
+				if (renderCrop != nullptr &&
+					std::isfinite(renderCrop->x0) && std::isfinite(renderCrop->y0) &&
+					std::isfinite(renderCrop->x1) && std::isfinite(renderCrop->y1) &&
+					renderCrop->x1 > renderCrop->x0 && renderCrop->y1 > renderCrop->y0)
+				{
+					cx0 = static_cast<double>(renderCrop->x0);
+					cy0 = static_cast<double>(renderCrop->y0);
+					cw = static_cast<double>(renderCrop->x1 - renderCrop->x0);
+					ch = static_cast<double>(renderCrop->y1 - renderCrop->y0);
+				}
+				else if (srcW > 0 && srcH > 0)
+				{
+					cx0 = 0.0;
+					cy0 = 0.0;
+					cw = static_cast<double>(srcW);
+					ch = static_cast<double>(srcH);
+				}
+				tone.p10gTex = tex;
+				tone.p10gKeepAlive = gpuRes.gpu.keepAlive;
+				tone.p10gScale = std::ldexp(1.0, 10 - clampedBits);
+				tone.p10gScaleX = cw / static_cast<double>(blockPx);
+				tone.p10gScaleY = ch / static_cast<double>(blockPx);
+				tone.p10gOffX = (cx0 - orgX) / static_cast<double>(blockPx);
+				tone.p10gOffY = (cy0 - orgY) / static_cast<double>(blockPx);
+				return;
+			}
 		}
-		// Secondary fallback: CPU kP10gGrainLevel (if a test/caller registered a CPU fill).
+		// Secondary fallback (and NLS path): CPU kP10gGrainLevel scalar grain_gate.
 		const VpSkeleton::AcquireResult cpuRes = fm.memo->Acquire(
 			VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Cpu);
 		const size_t kBlockBytes = sizeof(GrainSplit::LevelCpu::BlockLevel);
@@ -123,8 +161,15 @@ namespace OutputSegments
 			{
 				const double sigmaCodes = std::sqrt(sumNb / static_cast<double>(valid));
 				tone.grainGate = SdrToneShape::GrainGate(sigmaCodes, colorDepth > 0 ? colorDepth : 10);
+				if (nlsActive)
+					tone.grainGateFallback = "P10g GPU map skipped under NLS (scalar grain_gate fallback)";
 				return;
 			}
+		}
+		if (nlsActive)
+		{
+			tone.grainGateFallback = "P10g GPU map skipped under NLS (CPU P10g unavailable; grain_gate = 1.0)";
+			return;
 		}
 		const std::string detail = fm.memo->LastCause(VpSkeleton::kP10gGrainLevel);
 		tone.grainGateFallback = std::string("P10g unavailable (") + VpSkeleton::Token(gpuRes.cause)
@@ -201,6 +246,10 @@ namespace OutputSegments
 					anyBound = anyBound || bound;
 					SetHookParameter(hooks[i], "p10g_use_tex", bound ? 1.0 : 0.0);
 					SetHookParameter(hooks[i], "p10g_scale", bound ? f.tone.p10gScale : 1.0);
+					SetHookParameter(hooks[i], "p10g_scale_x", bound ? f.tone.p10gScaleX : 0.0);
+					SetHookParameter(hooks[i], "p10g_scale_y", bound ? f.tone.p10gScaleY : 0.0);
+					SetHookParameter(hooks[i], "p10g_off_x", bound ? f.tone.p10gOffX : 0.0);
+					SetHookParameter(hooks[i], "p10g_off_y", bound ? f.tone.p10gOffY : 0.0);
 				}
 				toneP10gBound = anyBound;
 				if (anyBound)
@@ -844,9 +893,8 @@ namespace OutputSegments
 			{
 				st.guard.Release();
 				DitherNeed::Gpu::Placement reusePlacement;
-				const bool reusePlacementOk = DitherNeed::Gpu::PlacementFromCrops(
-					req.sourceCrop.x0, req.sourceCrop.y0, req.sourceCrop.x1, req.sourceCrop.y1,
-					req.targetCrop.x0, req.targetCrop.y0, req.targetCrop.x1, req.targetCrop.y1,
+				const bool reusePlacementOk = DitherNeed::Gpu::PlacementFromOutputCrops(
+					req.sourceCrop, req.targetCrop,
 					st.lastSteppedBlockPx > 0 ? st.lastSteppedBlockPx : 16, reusePlacement);
 				DitherNeedSeam::Outcome reuseOutcome = st.lastSteppedOutcome;
 				if (!reusePlacementOk)
@@ -985,9 +1033,8 @@ namespace OutputSegments
 			if (!t) allPrecursors = false;
 
 		DitherNeed::Gpu::Placement placement;
-		const bool placementOk = DitherNeed::Gpu::PlacementFromCrops(
-			req.sourceCrop.x0, req.sourceCrop.y0, req.sourceCrop.x1, req.sourceCrop.y1,
-			req.targetCrop.x0, req.targetCrop.y0, req.targetCrop.x1, req.targetCrop.y1,
+		const bool placementOk = DitherNeed::Gpu::PlacementFromOutputCrops(
+			req.sourceCrop, req.targetCrop,
 			args.blockPx, placement);
 
 		unsigned gpuMissing = DitherNeed::Gpu::BlockPass::Validate(args);

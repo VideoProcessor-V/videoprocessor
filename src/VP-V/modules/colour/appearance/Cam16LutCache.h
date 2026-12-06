@@ -93,6 +93,8 @@ namespace Cam16LutCache
 
 		// Destroys cached GPU textures and dispatch on the remembered device and bumps DeviceEpoch().
 		void Release();
+		// SCO-S-3: forgets GPU handles without dereferencing a previously owned (possibly destroyed) pl_gpu.
+		void ForgetGpuHandles();
 
 		pl_tex Texture() const;
 		uint64_t DeviceEpoch() const;

@@ -353,6 +353,7 @@ namespace ExtendedRange
 		size_t LutClampedBoundarySlopes() const;
 
 	private:
+		void ForgetGpuHandles();
 		static pl_hook_res RunCarry(void* priv, const pl_hook_params* params);
 		static bool EnsureFloat(pl_gpu gpu, pl_gpu& owner, pl_tex& tex, int w, int h, bool storable = false);
 		bool RunCarryOnePass(const pl_hook_params* params, const float& convertGamma, const float& convertPrimaries,

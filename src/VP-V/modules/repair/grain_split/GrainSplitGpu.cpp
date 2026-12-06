@@ -815,6 +815,20 @@ if (li < uint(NSUB)) {
 }
 )GLSL";
 
+			// Unit-6 Single-G1 cropped-plane bar fill (D5 #3): STATS32_G1V / STATS_G1V only dispatch over
+			// the active-crop block grid, leaving letterbox/pillarbox bar texels in g1_out unwritten.
+			// Fill all bar pixels outside [GS_AX0, GS_AX1) x [GS_AY0, GS_AY1) with the identical vertical G1
+			// tap loop on full-plane g1h so bar output matches Unit-5 0-ULP everywhere.
+			const char* const G1V_BARS_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x < GS_W && p.y < GS_H && (p.x < GS_AX0 || p.x >= GS_AX1 || p.y < GS_AY0 || p.y >= GS_AY1)) {
+    float g1 = 0.0;
+    for (int k = -R1; k <= R1; k++)
+        g1 += w1_w[k + R1] * texelFetch(g1h, ivec2(p.x, clamp(p.y + k, GS_AY0, GS_AY1 - 1)), 0).x;
+    imageStore(g1_out, p, vec4(g1, 0.0, 0.0, 0.0));
+}
+)GLSL";
+
 			const char* const APPLY32_NOG1_HEADER = R"GLSL(
 #define AC 32
 #define AW (AC + 2)
@@ -1682,14 +1696,16 @@ if (p.x < GS_W && p.y < GS_H) {
 
 		void Splitter::Release(pl_gpu gpu)
 		{
+			const bool sameGpu = gpu != nullptr && (m_ownerGpu == nullptr || m_ownerGpu == gpu);
 			for (pl_tex* t : { &m_tmp, &m_low, &m_part, &m_quiet, &m_level, &m_blocks, &m_outFull, &m_outA, &m_outB,
 				&m_g1H, &m_g1,
 				&m_tmpPair, &m_lowPair, &m_partCr, &m_quietCr, &m_levelCr, &m_blocksCr, &m_outFullCr, &m_outACr, &m_outBCr })
 			{
-				if (gpu && *t)
+				if (sameGpu && *t)
 					pl_tex_destroy(gpu, t);
 				*t = nullptr;
 			}
+			m_ownerGpu = nullptr;
 			m_unit6ScratchBytes = 0;
 			m_lastStatsPath = StatsPath::None;
 			m_unit6Note.clear();
@@ -2238,6 +2254,14 @@ if (p.x < GS_W && p.y < GS_H) {
 							return fail("grain split: grain level pass failed");
 						m_lastStatsPath = StatsPath::Unit6Chunked;
 					}
+					if (txt.cropped)
+					{
+						const pl_shader_desc db[2] = { Sampled("g1h", r.g1H), VpvGpu::Storage("g1_out", r.g1) };
+						const std::string hdrBars = txt.geo + txt.w1;
+						if (!Pass(dispatch, "VideoProcessor grain split: G1V bar fill", hdrBars, G1V_BARS_BODY, db, 2, nullptr, 0,
+							(w + 15) / 16, (h + 15) / 16, 0, 16, 16, options.timer))
+							return fail("grain split: G1V bar fill pass failed");
+					}
 				}
 				else
 				{
@@ -2394,6 +2418,10 @@ if (p.x < GS_W && p.y < GS_H) {
 		{
 			using namespace VpvGpu;
 			const pl_gpu gpu = dev.gpu;   // null on the context entry: every texture is supplied, nothing is looked up or made here
+			if (gpu && m_ownerGpu && m_ownerGpu != gpu)
+				Release(nullptr);   // SCO-S-3: forget stale handles from a previous device without dereferencing it
+			if (gpu)
+				m_ownerGpu = gpu;
 			m_error.clear();
 			m_scratchShort = false;
 			m_out = Frame();   // a failed Compute never leaves the previous frame's product looking valid
@@ -2799,6 +2827,9 @@ if (p.x < GS_W && p.y < GS_H) {
 				m_error = "grain split pair: invalid input (requires 2-component CbCr plane)";
 				return false;
 			}
+			if (m_ownerGpu && m_ownerGpu != gpu)
+				Release(nullptr);   // SCO-S-3: forget stale handles from a previous device without dereferencing it
+			m_ownerGpu = gpu;
 			if (!ValidateInput(uvPlane, 0, codeUnit, scale, B, m_error) || !ValidateLaw(scale, params, m_error))
 				return false;
 			if (options.scratch.Any())

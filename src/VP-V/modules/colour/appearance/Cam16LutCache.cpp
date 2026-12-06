@@ -1092,7 +1092,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			return nullptr;
 		}
 		if (m_gpu != nullptr && m_gpu != gpu)
-			Release();
+			ForgetGpuHandles();
 		m_gpu = gpu;
 
 		const Key key = KeyFromParameters(params, m_deviceEpoch);
@@ -1236,6 +1236,18 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 #else
 		(void)hook;
 #endif
+	}
+
+	void Cache::ForgetGpuHandles()
+	{
+		// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+		m_dispatch = nullptr;
+		m_bake = nullptr;
+		m_lut = nullptr;
+		m_gpu = nullptr;
+		m_hasKey = false;
+		m_bakedProbes.Reset();
+		++m_deviceEpoch;
 	}
 
 	void Cache::Release()

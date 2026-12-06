@@ -469,6 +469,7 @@ namespace GrainSplit
 				pl_tex tmp, pl_tex low, pl_tex part0, pl_tex part1, pl_tex quiet0, pl_tex quiet1, pl_tex level0, pl_tex level1,
 				pl_tex blocks0, pl_tex blocks1, pl_tex out0A, pl_tex out0B, pl_tex out1A, pl_tex out1B, Frame& outCb, Frame& outCr);
 			Run m_run;
+			pl_gpu m_ownerGpu = nullptr;
 			pl_tex m_tmp = nullptr, m_low = nullptr, m_part = nullptr, m_quiet = nullptr, m_level = nullptr, m_blocks = nullptr, m_outFull = nullptr, m_outA = nullptr, m_outB = nullptr;
 			pl_tex m_g1H = nullptr, m_g1 = nullptr;
 			size_t m_unit6ScratchBytes = 0;

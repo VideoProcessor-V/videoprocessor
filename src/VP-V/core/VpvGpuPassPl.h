@@ -475,11 +475,11 @@ namespace VpvGpu
 			return true;
 		}
 
-		inline bool DispatchWithParamSsbo(pl_gpu gpu, pl_dispatch dispatch, pl_buf ssbo,
-			const char* description, const std::string& header, const char* body,
+		inline PassStatus DispatchDetailedWithParamSsbo(pl_gpu gpu, pl_dispatch dispatch, pl_buf ssbo,
+			const char* description, const char* header, const char* body,
 			const pl_shader_desc* descs, int nDescs,
 			std::vector<pl_buffer_var>& bvars, const std::vector<uint8_t>& bytes,
-			int gx, int gy, size_t shmem, int gw, int gh, pl_timer timer)
+			int gx, int gy, size_t shmem, int gw, int gh, pl_timer timer, int width = 0, int height = 0)
 		{
 			pl_buf_write(gpu, ssbo, 0, bytes.data(), bytes.size());
 
@@ -493,29 +493,29 @@ namespace VpvGpu
 			pb.num_buffer_vars = static_cast<int>(bvars.size());
 			extDescs.push_back(pb);
 
-			return Pass(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
-				nullptr, 0, gx, gy, shmem, gw, gh, timer);
+			return PassDetailed(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
+				nullptr, 0, gx, gy, shmem, gw, gh, timer, width, height);
 		}
 	}
 
 	// Compute dispatch that spills shader variables into a readonly std430 SSBO (D3D11 raw SRV slot,
 	// max 128) whenever nDescs >= kD3D11CommonShaderCbvSlotCount so libplacebo's auto-UBO never
 	// exceeds D3D11's 14 CBV register slots. Preserves GLSL shader text and pass-cache hits 1:1.
-	inline bool PassWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, pl_buf& paramSsbo,
-		const char* description, const std::string& header, const char* body,
+	inline PassStatus PassDetailedWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, pl_buf& paramSsbo,
+		const char* description, const char* header, const char* body,
 		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars,
-		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr)
+		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr, int width = 0, int height = 0)
 	{
 		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
-			return Pass(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer);
+			return PassDetailed(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer, width, height);
 		if (descs == nullptr || vars == nullptr)
-			return false;
+			return PassStatus::DispatchFailed;
 
 		std::vector<pl_buffer_var> bvars;
 		std::vector<uint8_t> bytes;
 		size_t totalBytes = 0;
 		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
-			return false;
+			return PassStatus::DispatchFailed;
 
 		if (!paramSsbo || paramSsbo->params.size < totalBytes)
 		{
@@ -526,10 +526,42 @@ namespace VpvGpu
 			bp.host_writable = true;
 			paramSsbo = pl_buf_create(gpu, &bp);
 			if (!paramSsbo)
-				return false;
+				return PassStatus::DispatchFailed;
 		}
-		return Detail::DispatchWithParamSsbo(gpu, dispatch, paramSsbo, description, header, body,
-			descs, nDescs, bvars, bytes, gx, gy, shmem, gw, gh, timer);
+		return Detail::DispatchDetailedWithParamSsbo(gpu, dispatch, paramSsbo, description, header, body,
+			descs, nDescs, bvars, bytes, gx, gy, shmem, gw, gh, timer, width, height);
+	}
+
+	inline PassStatus PassDetailedWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, ParamSsboPool& pool,
+		const char* description, const char* header, const char* body,
+		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars,
+		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr, int width = 0, int height = 0)
+	{
+		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
+			return PassDetailed(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer, width, height);
+		if (descs == nullptr || vars == nullptr)
+			return PassStatus::DispatchFailed;
+
+		std::vector<pl_buffer_var> bvars;
+		std::vector<uint8_t> bytes;
+		size_t totalBytes = 0;
+		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
+			return PassStatus::DispatchFailed;
+
+		pl_buf ssbo = pool.Acquire(gpu, totalBytes);
+		if (!ssbo)
+			return PassStatus::DispatchFailed;
+		return Detail::DispatchDetailedWithParamSsbo(gpu, dispatch, ssbo, description, header, body,
+			descs, nDescs, bvars, bytes, gx, gy, shmem, gw, gh, timer, width, height);
+	}
+
+	inline bool PassWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, pl_buf& paramSsbo,
+		const char* description, const std::string& header, const char* body,
+		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars,
+		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr)
+	{
+		return PassDetailedWithParamSsboOverflow(gpu, dispatch, paramSsbo, description, header.c_str(), body,
+			descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer) == PassStatus::Ok;
 	}
 
 	inline bool PassWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, ParamSsboPool& pool,
@@ -537,22 +569,8 @@ namespace VpvGpu
 		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars,
 		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr)
 	{
-		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
-			return Pass(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer);
-		if (descs == nullptr || vars == nullptr)
-			return false;
-
-		std::vector<pl_buffer_var> bvars;
-		std::vector<uint8_t> bytes;
-		size_t totalBytes = 0;
-		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
-			return false;
-
-		pl_buf ssbo = pool.Acquire(gpu, totalBytes);
-		if (!ssbo)
-			return false;
-		return Detail::DispatchWithParamSsbo(gpu, dispatch, ssbo, description, header, body,
-			descs, nDescs, bvars, bytes, gx, gy, shmem, gw, gh, timer);
+		return PassDetailedWithParamSsboOverflow(gpu, dispatch, pool, description, header.c_str(), body,
+			descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer) == PassStatus::Ok;
 	}
 
 	// One code of the signal in the plane texture's normalised units (as texture_restore / VpDebander).

@@ -229,7 +229,11 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		self.crossfadeMixer.TickIdle(self.d3d11->gpu, true, nowSeconds);
 	}
 	const pl_hook* late = self.extendedRangeHooks.LateRestore();
+	ChromaUpscale::ApplyCflHookOffsets(from, self.frameHooks, self.shaderSelection.requested,
+		self.pipelineSlots.OriginalPathway());
 	bool ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
+	ChromaUpscale::ApplyCflHookOffsets(to, self.frameHooks, self.shaderSelection.requested,
+		self.pipelineSlots.OriginalPathway());
 	if (ok)
 	{
 		std::vector<const pl_hook*> mixed = self.crossfadeMixer.WithMix(parameters.hooks, parameters.num_hooks, late, weight);

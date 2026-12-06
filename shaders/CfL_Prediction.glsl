@@ -75,7 +75,7 @@ vec4 hook() {
 //!SAVE LUMA_LR
 //!WIDTH CHROMA.w
 //!HEIGHT CHROMA.h
-//!WHEN CHROMA.h LUMA.h <
+//!WHEN CHROMA.w LUMA.w < CHROMA.h LUMA.h < *
 //!DESC Chroma From Luma Prediction (Hermite 2nd step, Downscaling Luma)
 
 float comp_wd(vec2 v) {

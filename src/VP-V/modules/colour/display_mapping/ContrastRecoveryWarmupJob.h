@@ -57,7 +57,9 @@ namespace VpContrastRecoveryWarmup
 {
 	namespace detail
 	{
-		constexpr unsigned long long kExtendedRangeRestoreSignature = 0x5650585252535452ULL;   // "VPXRRSTR"
+		constexpr unsigned long long kExtendedRangeRestoreSignature = 0x5650585252535452ULL;      // "VPXRRSTR"
+		constexpr unsigned long long kExtendedRangeRestoreTexSignature = 0x5650585252535454ULL;   // "VPXRRSTT"
+		constexpr unsigned long long kExtendedRangeLateRestoreSignature = 0x565058524C415445ULL;  // "VPXRLATE"
 
 		// Stage barriers that control libplacebo pass fusion / intermediate FBO boundaries around tone mapping.
 		constexpr unsigned int kTrackedBarrierStages =
@@ -300,7 +302,10 @@ namespace VpContrastRecoveryWarmup
 			hookSink.Int(static_cast<long long>(h->input));
 			hookSink.Int(static_cast<long long>(h->signature));
 			const bool isRepair = (h == repairHook || h->signature == OutputEncodingRepair::kSignature);
-			const bool isExtendedRangeRestore = (h->signature == detail::kExtendedRangeRestoreSignature);
+			const bool isExtendedRangeRestore =
+				(h->signature == detail::kExtendedRangeRestoreSignature ||
+				 h->signature == detail::kExtendedRangeRestoreTexSignature ||
+				 h->signature == detail::kExtendedRangeLateRestoreSignature);
 			if (isRepair)
 				c.hasEncodingRepair = true;
 			if (isExtendedRangeRestore)
@@ -455,7 +460,7 @@ namespace VpContrastRecoveryWarmup
 					}
 					if (st == PL_HOOK_SCALED && erDecision.ScaledRestore())
 					{
-						hooks.push_back(owned.extendedRange->Restore(false));
+						hooks.push_back(owned.extendedRange->Restore(true));
 						continue;
 					}
 					if (st == PL_HOOK_PRE_OUTPUT && erDecision.LateRestore())

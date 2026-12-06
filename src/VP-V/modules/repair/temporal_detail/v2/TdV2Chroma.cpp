@@ -2622,12 +2622,20 @@ namespace TdV2
 					nonFiniteCellFlag[ci] = 1u;
 		};
 
-		std::vector<uint8_t> overlayCellFlag(numCells, 0u);
+		std::vector<uint16_t> overlayRefCount(numCells, 0u);
+		std::vector<uint16_t> motionRefCount(numCells, 0u);
 		auto mergeMotionOverlay = [&](const CellMotionField& mf)
 		{
 			for (size_t ci = 0; ci < numCells && ci < mf.cls.size(); ++ci)
+			{
+				++motionRefCount[ci];
 				if (mf.cls[ci] == RegionMotionClass::Overlay)
-					overlayCellFlag[ci] = 1u;
+					++overlayRefCount[ci];
+			}
+		};
+		auto isAllOverlayCell = [&](size_t ci) -> bool
+		{
+			return motionRefCount[ci] > 0u && overlayRefCount[ci] == motionRefCount[ci];
 		};
 
 		auto prepareCodedRefPlane = [&](const TdV2Plane* src, TdV2Plane& tempOut) -> const TdV2Plane*
@@ -4446,7 +4454,7 @@ namespace TdV2
 						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u ||
-						    (cfg_.enableSmoothLayer4Guard && overlayCellFlag[cIdx] != 0u) || isFocusChangeCell(cIdx) ||
+						    (cfg_.enableSmoothLayer4Guard && isAllOverlayCell(cIdx)) || isFocusChangeCell(cIdx) ||
 						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard

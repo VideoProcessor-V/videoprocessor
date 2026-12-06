@@ -449,6 +449,7 @@ namespace AdaptiveDownscale
 		void Release();
 
 	private:
+		void ForgetGpuHandles();
 		static pl_hook_res RunMeasure(void* priv, const pl_hook_params* params);
 		static pl_hook_res RunBlend(void* priv, const pl_hook_params* params);
 		pl_hook_res Measuring(const pl_hook_params* params);

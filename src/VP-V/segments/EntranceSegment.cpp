@@ -857,6 +857,12 @@ namespace EntranceSegment
 	{
 		const pl_dispatch dispatch = host.Dispatch();
 		const pl_gpu gpu = host.Gpu();
+		if (entranceRingOwnerGpu && entranceRingOwnerGpu != gpu)
+		{
+			// SCO-S-3: ring textures belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			ReleaseRing(nullptr);
+		}
+		entranceRingOwnerGpu = gpu;
 		out.frame = in;
 		for (int p = 0; p < in.num_planes; ++p)
 		{
@@ -935,12 +941,17 @@ namespace EntranceSegment
 	{
 		if (entranceRingGen)
 			entranceRingGen->fetch_add(1u, std::memory_order_acq_rel);
+		const bool sameGpu = gpu != nullptr && (entranceRingOwnerGpu == nullptr || entranceRingOwnerGpu == gpu);
 		entranceRing.ForEachPayload([&](OwnedEntrance& e)
 			{
 				for (pl_tex& t : e.tex)
-					if (t) pl_tex_destroy(gpu, &t);
+				{
+					if (t && sameGpu) pl_tex_destroy(gpu, &t);
+					t = nullptr;
+				}
 				e = OwnedEntrance{};
 			});
+		entranceRingOwnerGpu = nullptr;
 		entranceRing.Invalidate();
 		entranceRingBytesLogged = 0;
 	}
@@ -1430,9 +1441,9 @@ namespace EntranceSegment
 				debandFailLogged = debander.LastError();
 			}
 		};
-		auto syncDebandProductFallback = [&](const char* productId, bool syncGrainMissing)
+		auto syncDebandProductFallback = [&](const char* productId, bool syncGrainMissing, bool extraScope)
 		{
-			const std::string pWhy = debander.ProductFallbackReason();
+			const std::string pWhy = extraScope ? debander.ExtraProductFallbackReason() : debander.ProductFallbackReason();
 			if (!pWhy.empty())
 			{
 				const FallbackCatalog::Decision pd = FallbackCatalog::ProductFallback(productId, pWhy);
@@ -1470,7 +1481,7 @@ namespace EntranceSegment
 			if (run.phasePicture && !run.cadenceRepeat && run.aNeeded && run.aReady)
 			{
 				pl_frame heldA{};
-				if (debander.Apply(gpu, dispatch, run.aFrame, vpDebandParams, heldA, 0))
+				if (debander.Apply(gpu, dispatch, run.aFrame, vpDebandParams, heldA, 0, VpDebander::Module::StatusScope::Main))
 				{
 					run.aFrame = heldA;
 					run.debandRanA = true;
@@ -1478,16 +1489,17 @@ namespace EntranceSegment
 				else
 					logDebandFailure();
 			}
-			// A picture between frames decides per picture (slot 1, no hold along A's field).
+			// A picture between frames decides per picture (slot 1, no hold along A's field),
+			// while still owning main-path status latches.
 			VpDebander::Params phaseParams = vpDebandParams;
 			if (run.phasePicture) { phaseParams.field = nullptr; phaseParams.grainError = nullptr; }
 			pl_frame debanded{};
 			if (debander.Apply(gpu, dispatch, frame, run.phasePicture ? phaseParams : vpDebandParams, debanded,
-				run.phasePicture ? 1 : 0))
+				run.phasePicture ? 1 : 0, VpDebander::Module::StatusScope::Main))
 			{
 				frame = debanded;
 				run.debandRan = true;
-				syncDebandProductFallback("product.debander", true);
+				syncDebandProductFallback("product.debander", true, false);
 				syncDebandCropNote();
 			}
 			else
@@ -1518,11 +1530,11 @@ namespace EntranceSegment
 				p.fieldScale = 1.0 / safeFy;
 				p.fieldScaleX = 1.0 / safeFx;
 			}
-			if (debander.Apply(gpu, dispatch, frame, p, debanded, 1))
+			if (debander.Apply(gpu, dispatch, frame, p, debanded, 1, VpDebander::Module::StatusScope::Extra))
 			{
 				frame = debanded;
 				run.debandRan = true;
-				syncDebandProductFallback("product.debander.extra", false);
+				syncDebandProductFallback("product.debander.extra", false, true);
 			}
 			else
 			{
@@ -1539,7 +1551,7 @@ namespace EntranceSegment
 		p.radiusScale = vpDebandParams.radiusScale * ratio;
 		p.fieldScale = 1.0 / safeFy;
 		p.fieldScaleX = 1.0 / safeFx;
-		if (debander.Apply(gpu, dispatch, frame, p, debanded, VpDebander::Module::kSlotCrossfade))
+		if (debander.Apply(gpu, dispatch, frame, p, debanded, VpDebander::Module::kSlotCrossfade, VpDebander::Module::StatusScope::None))
 		{
 			frame = debanded;
 			run.debandRan = true;

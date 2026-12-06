@@ -76,6 +76,34 @@
 //!MAXIMUM 16.0
 1.0
 
+//!PARAM p10g_scale_x
+//!DESC Active source crop width divided by P10G_TEX block size (0 = legacy full texture span)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 4096.0
+0.0
+
+//!PARAM p10g_scale_y
+//!DESC Active source crop height divided by P10G_TEX block size (0 = legacy full texture span)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 4096.0
+0.0
+
+//!PARAM p10g_off_x
+//!DESC (renderImage.crop.x0 - P10g originPx.x) / blockPx
+//!TYPE DYNAMIC float
+//!MINIMUM -4096.0
+//!MAXIMUM 4096.0
+0.0
+
+//!PARAM p10g_off_y
+//!DESC (renderImage.crop.y0 - P10g originPx.y) / blockPx
+//!TYPE DYNAMIC float
+//!MINIMUM -4096.0
+//!MAXIMUM 4096.0
+0.0
+
 //!TEXTURE P10G_TEX
 //!SIZE 1 1
 //!FORMAT rgba32f
@@ -145,12 +173,17 @@ vec4 hook()
             if (p10g_use_tex > 0.5)
             {
                 vec2 p10g_sz = vec2(textureSize(P10G_TEX, 0));
-                vec2 p10g_u = HOOKED_pos * p10g_sz - vec2(0.5);
-                vec2 p10g_f0 = floor(p10g_u);
-                vec2 p10g_fr = p10g_u - p10g_f0;
+                bool has_geom = (p10g_scale_x > 0.0 && p10g_scale_y > 0.0);
+                vec2 p10g_sc = has_geom ? vec2(p10g_scale_x, p10g_scale_y) : p10g_sz;
+                vec2 p10g_of = has_geom ? vec2(p10g_off_x, p10g_off_y) : vec2(0.0);
                 ivec2 p10g_max = max(ivec2(p10g_sz) - ivec2(1), ivec2(0));
-                ivec2 i0 = clamp(ivec2(p10g_f0), ivec2(0), p10g_max);
-                ivec2 i1 = clamp(ivec2(p10g_f0) + ivec2(1), ivec2(0), p10g_max);
+                ivec2 p10g_lo = clamp(ivec2(floor(p10g_of + vec2(1e-6))), ivec2(0), p10g_max);
+                ivec2 p10g_hi = clamp(ivec2(ceil(p10g_of + p10g_sc - vec2(1e-6))) - ivec2(1), p10g_lo, p10g_max);
+                vec2 p10g_u = clamp(HOOKED_pos * p10g_sc + p10g_of - vec2(0.5), vec2(p10g_lo), vec2(p10g_hi));
+                vec2 p10g_f0 = floor(p10g_u);
+                vec2 p10g_fr = clamp(p10g_u - p10g_f0, vec2(0.0), vec2(1.0));
+                ivec2 i0 = clamp(ivec2(p10g_f0), p10g_lo, p10g_hi);
+                ivec2 i1 = clamp(ivec2(p10g_f0) + ivec2(1), p10g_lo, p10g_hi);
                 float n00 = max(texelFetch(P10G_TEX, ivec2(i0.x, i0.y), 0).x, 0.0);
                 float n10 = max(texelFetch(P10G_TEX, ivec2(i1.x, i0.y), 0).x, 0.0);
                 float n01 = max(texelFetch(P10G_TEX, ivec2(i0.x, i1.y), 0).x, 0.0);

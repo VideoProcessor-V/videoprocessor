@@ -1128,6 +1128,7 @@ if (p.x < sz.x && p.y < sz.y) {
 
 	struct Module::Impl
 	{
+		pl_gpu ownerGpu = nullptr;
 		pl_tex out = nullptr, tmp = nullptr, low[2] = {};
 		pl_tex lowRepeat = nullptr;                                    // a repeat's own low bands (F7)
 		pl_tex fOut = nullptr, fTmp = nullptr, fLow = nullptr;         // ApplyForeign's
@@ -1174,7 +1175,7 @@ if (p.x < sz.x && p.y < sz.y) {
 
 	void Module::Release(pl_gpu gpu)
 	{
-		if (impl && gpu)
+		if (impl && gpu && (!impl->ownerGpu || impl->ownerGpu == gpu))
 		{
 			impl->localSplit.Release(gpu);
 			for (pl_tex* t : { &impl->out, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA,
@@ -1200,7 +1201,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			result = source;   // cap 1.0: the input itself, as Apply
 			return true;
 		}
-		if (!impl || !impl->have || impl->forget || !impl->gains)
+		if (!impl || !impl->have || impl->forget || !impl->gains || (impl->ownerGpu && impl->ownerGpu != gpu))
 		{
 			error = "no gains held";
 			return false;
@@ -1330,8 +1331,15 @@ if (p.x < sz.x && p.y < sz.y) {
 			++failures;
 			return false;
 		}
+		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
+		{
+			// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			delete impl;
+			impl = nullptr;
+		}
 		if (!impl) impl = new Impl();
 		Impl& m = *impl;
+		m.ownerGpu = gpu;
 		const int w = luma->params.w, h = luma->params.h;
 		const double scale = Scale(params.planeLines > 0.0 ? params.planeLines : h);
 		const int T = TilePx(scale);

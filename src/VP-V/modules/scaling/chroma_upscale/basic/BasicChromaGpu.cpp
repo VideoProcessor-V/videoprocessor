@@ -44,6 +44,14 @@ namespace BasicChroma
 				return fail("source texture is not a sampleable two-component 16-bit unorm format");
 			const pl_fmt fmt = VpvGpu::Unorm16(gpu, 2);
 			if (!fmt) return fail("no storable two-component 16-bit unorm format");
+			if (m_ownerGpu && m_ownerGpu != gpu)
+			{
+				// SCO-S-3: handle belongs to another pl_gpu that may already be destroyed; forget without dereferencing it.
+				m_out = nullptr;
+				m_ownerGpu = nullptr;
+				m_declared = ~uint64_t(0);
+			}
+			m_ownerGpu = gpu;
 			if (!VpvGpu::Ensure(gpu, m_out, g.lumaW, g.lumaH, fmt, true)) return fail("no storage texture for the output");
 			// MV7: the kept output texture is declared to the governor with its real size (inert: no call site makes it yet).
 			const uint64_t held = VpSkeleton::TexBytesOf(m_out);
@@ -66,7 +74,11 @@ namespace BasicChroma
 			VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserBasicChroma);   // MV7
 			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserBasicChroma, false);
 			m_declared = ~uint64_t(0);
-			if (m_out) pl_tex_destroy(gpu, &m_out);
+			if (m_out && gpu && (!m_ownerGpu || m_ownerGpu == gpu))
+				pl_tex_destroy(gpu, &m_out);
+			else
+				m_out = nullptr;
+			m_ownerGpu = nullptr;
 		}
 	}
 }

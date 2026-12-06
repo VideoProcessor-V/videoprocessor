@@ -43,7 +43,7 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 c = texture(src, pos * inv);
     // POD2-H4: skip texels outside active picture rect and clamp ring/along taps inside active rect.
     if (pos.x < active_rect.x || pos.x > active_rect.z || pos.y < active_rect.y || pos.y > active_rect.w) {
-        imageStore(dst, p, c);
+        imageStore(dst, p, texelFetch(src, p, 0));
         if (write_w != 0)
             imageStore(w_out, p, vec4(0.0, 0.0, 0.0, 1.0));
         return;
@@ -558,7 +558,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 	bool Module::HoldsTextures() const
 	{
-		if (weightDummy)
+		if (weightDummy || paramSsboPool.AnyAllocated())
 			return true;
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
@@ -585,31 +585,90 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		return joined;
 	}
 
-	void Module::Release(pl_gpu gpu)
+	std::string Module::ExtraProductFallbackReason() const
 	{
-		lastApplyFailed = false;
+		std::string joined;
+		for (const std::string* reason : { &extraGrainGuardFallback, &extraBandMemoFallback, &extraJndFallback, &extraEdgeMapFallback })
+		{
+			if (reason->empty())
+				continue;
+			if (!joined.empty())
+				joined += "; ";
+			joined += *reason;
+		}
+		return joined;
+	}
+
+	void Module::ForgetGpuHandles()
+	{
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 			{
-				if (out[s][p] && gpu) pl_tex_destroy(gpu, &out[s][p]);
+				out[s][p] = nullptr;
+				guard[s][p] = nullptr;
+			}
+		for (int i = 0; i < 2; ++i)
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+				weight[i][p] = nullptr;
+		weightDummy = nullptr;
+		paramSsboPool.Forget();
+		ownerGpu = nullptr;
+		weightSequence = 0;
+		prevValid = false;
+		for (int p = 0; p < PL_MAX_PLANES; ++p)
+		{
+			weightW[p] = 0;
+			weightH[p] = 0;
+		}
+	}
+
+	Module::StatusScope Module::ResolveStatusScope(int slot, StatusScope scope)
+	{
+		if (scope != StatusScope::Auto)
+			return scope;
+		if (slot == 0)
+			return StatusScope::Main;
+		if (slot == 1)
+			return StatusScope::Extra;
+		return StatusScope::None;
+	}
+
+	void Module::Release(pl_gpu gpu)
+	{
+		lastApplyFailed = false;
+		const bool sameGpu = gpu != nullptr && (ownerGpu == nullptr || ownerGpu == gpu);
+		for (int s = 0; s < kSlots; ++s)
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+			{
+				if (out[s][p] && sameGpu) pl_tex_destroy(gpu, &out[s][p]);
 				out[s][p] = nullptr;
 			}
 		for (int i = 0; i < 2; ++i)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 			{
-				if (weight[i][p] && gpu) pl_tex_destroy(gpu, &weight[i][p]);
+				if (weight[i][p] && sameGpu) pl_tex_destroy(gpu, &weight[i][p]);
 				weight[i][p] = nullptr;
 			}
-		if (weightDummy && gpu) pl_tex_destroy(gpu, &weightDummy);
+		if (weightDummy && sameGpu) pl_tex_destroy(gpu, &weightDummy);
 		weightDummy = nullptr;
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 			{
-				if (guard[s][p] && gpu) pl_tex_destroy(gpu, &guard[s][p]);
+				if (guard[s][p] && sameGpu) pl_tex_destroy(gpu, &guard[s][p]);
 				guard[s][p] = nullptr;
 			}
+		if (sameGpu)
+			paramSsboPool.Destroy(gpu);
+		else
+			paramSsboPool.Forget();
+		ownerGpu = nullptr;
 		weightSequence = 0;
 		prevValid = false;
+		for (int p = 0; p < PL_MAX_PLANES; ++p)
+		{
+			weightW[p] = 0;
+			weightH[p] = 0;
+		}
 		lastFailureError.clear();
 		lastGrainGuardFallback.clear();
 		lastBandMemoFallback.clear();
@@ -619,16 +678,23 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		lastCropBandsMissing = false;
 		lastEdgeMapFallback.clear();
 		lastGrainProductsMissing.clear();
+		extraGrainGuardFallback.clear();
+		extraBandMemoFallback.clear();
+		extraJndFallback.clear();
+		extraEdgeMapFallback.clear();
 	}
 
-	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot)
+	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot,
+		StatusScope statusScope)
 	{
-		const bool ok = ApplyImpl(gpu, dispatch, source, params, result, slot);
-		lastApplyFailed = !ok;
+		const bool ok = ApplyImpl(gpu, dispatch, source, params, result, slot, statusScope);
+		if (ResolveStatusScope((std::max)(0, (std::min)(slot, kSlots - 1)), statusScope) == StatusScope::Main)
+			lastApplyFailed = !ok;
 		return ok;
 	}
 
-	bool Module::ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot)
+	bool Module::ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot,
+		StatusScope statusScope)
 	{
 		error.clear();
 		tdRead = TdProducts::ReadToday(TdProducts::Consumer::Deband);   // absent in reset 1: nothing below changes
@@ -637,8 +703,13 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			error = "nothing to deband";
 			return false;
 		}
+		if (ownerGpu != nullptr && ownerGpu != gpu)
+			ForgetGpuHandles();
+		ownerGpu = gpu;
+		paramSsboPool.BeginFrame();
 		slot = (std::max)(0, (std::min)(slot, kSlots - 1));
 		const bool mainFrame = slot == 0;
+		const StatusScope resolvedScope = ResolveStatusScope(slot, statusScope);
 		const pl_tex luma = source.planes[0].texture;
 		if (!luma)
 		{
@@ -1678,7 +1749,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const char* debandDesc = useHold ?
 				(useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
 				(useSplit ? "VideoProcessor deband, grain split" : "VideoProcessor deband");
-			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailed(dispatch, debandDesc, headerScratch.c_str(), BODY,
+			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailedWithParamSsboOverflow(gpu, dispatch, paramSsboPool,
+				debandDesc, headerScratch.c_str(), BODY,
 				descScratch.data(), static_cast<int>(descScratch.size()), v, nv, (w + 15) / 16, (h + 15) / 16);
 			if (debandStatus != VpvGpu::PassStatus::Ok)
 			{
@@ -1695,23 +1767,29 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				weightH[plane] = h;
 			}
 		}
-		// W23-NX-S5-L2 / D-L2: commit per-Apply fallback status after all planes finish so plane-0 crop reasons
-		// are never overwritten by plane 1, P10-hit frames clear stale band_memo fallbacks, and live switches away from
-		// grainSplit clear any previously latched split fallback strings. Non-main crossfade/look-ahead slots never
-		// overwrite main-path status; main-path-only notes and grain-products-missing stay scoped to slot 0.
-		if (slot < kSlotLookAhead)
+		// W23-NX-S5-L2 / D-L2 / D5 #11: commit per-Apply fallback status strictly to its own scope so
+		// Path::Extra (slot 1) never aliases or clobbers main-path status latches, while phasePicture
+		// (Path::Main on slot 1) updates main-path status without touching slot-0 hold weights.
+		if (resolvedScope == StatusScope::Main)
 		{
 			lastGrainGuardFallback = frameGuardFallback;
 			lastBandMemoFallback = frameBandFallback;
 			lastJndFallback = frameJndFallback;
 			lastEdgeMapFallback = frameEdgeMapFallback;
-		}
-		if (mainFrame)
-		{
 			lastCropNote = frameCropNote;
 			lastRgbLumaNote = frameRgbLumaNote;
 			lastCropBandsMissing = frameCropBandsMissing;
 			lastGrainProductsMissing = frameGrainMissing;   // released by the next main frame every plane of which was served
+		}
+		else if (resolvedScope == StatusScope::Extra)
+		{
+			extraGrainGuardFallback = frameGuardFallback;
+			extraBandMemoFallback = frameBandFallback;
+			extraJndFallback = frameJndFallback;
+			extraEdgeMapFallback = frameEdgeMapFallback;
+		}
+		if (mainFrame)
+		{
 			if (!repeat)
 			{
 				prevValid = consecutive;

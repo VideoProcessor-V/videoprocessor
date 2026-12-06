@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/repair/RepairStackOrder.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 
@@ -52,14 +53,24 @@ namespace VpDebander
 		Module(const Module&) = delete;
 		Module& operator=(const Module&) = delete;
 
+		enum class StatusScope
+		{
+			Auto = 0,
+			Main = 1,
+			Extra = 2,
+			None = 3,
+		};
+
 		// `source` with every plane debanded into this module's textures;
 		// false (and `out` untouched) on any failure: the caller renders the
 		// frame as it was. `slot` 0 = the main frame (keeps the hold state),
-		// 1 = a de-judder extra (decides per frame, leaves the state alone); hunt 3:
+		// 1 = a de-judder extra or phase picture (decides per frame, leaves the hold state alone); hunt 3:
 		// kSlotLookAhead = the detail pulse's look-ahead picture, kSlotCrossfade = the
 		// crossfade's path being left (both per frame, the state left alone; their own
 		// textures, so the frame a lower slot returned stays valid).
-		bool Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot = 0);
+		// `statusScope` separates main-path status latches from Path::Extra when both share slot 1.
+		bool Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot = 0,
+			StatusScope statusScope = StatusScope::Auto);
 		void Release(pl_gpu gpu);
 		// True while any GPU texture this module owns is allocated (FeatureTextureIdle's "holds").
 		bool HoldsTextures() const;
@@ -111,6 +122,8 @@ namespace VpDebander
 		bool LastApplyFailed() const { return lastApplyFailed; }
 		// The non-empty product fallback reasons (grain guard, band memo, JND, edge map), in that order, joined by "; ".
 		std::string ProductFallbackReason() const;
+		// Separate per-extra product fallback reasons (never clobbers main-path status latches).
+		std::string ExtraProductFallbackReason() const;
 		unsigned long long HeldFrames() const { return held; }
 		unsigned long long BandMemoHits() const;
 		unsigned long long BandMemoFallbacks() const;
@@ -133,17 +146,23 @@ namespace VpDebander
 
 	private:
 		static constexpr int kSlots = 4;
+		pl_gpu ownerGpu = nullptr;
 		pl_tex out[kSlots][PL_MAX_PLANES] = {};
 		pl_tex weight[2][PL_MAX_PLANES] = {};   // blur weights (slot 0): this source frame's and the previous one's
 		pl_tex weightDummy = nullptr;           // 1x1 r32f sink bound on non-main slots (reuses the compiled shader, no cold compile)
 		pl_tex guard[kSlots][PL_MAX_PLANES] = {};   // grainGuard: the spatial grain share per 16x16 block
-		bool ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot);
+		VpvGpu::ParamSsboPool paramSsboPool;
+		void ForgetGpuHandles();
+		static StatusScope ResolveStatusScope(int slot, StatusScope scope);
+		bool ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot,
+			StatusScope statusScope);
 		bool lastApplyFailed = false;
 		int curIndex = 0;                        // weight[curIndex] = weightSequence's
 		bool prevValid = false;                  // weight[1 - curIndex] = weightSequence - 1's
 		uint64_t weightSequence = 0;
 		int weightW[PL_MAX_PLANES] = {}, weightH[PL_MAX_PLANES] = {};
 		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastCropNote, lastEdgeMapFallback, headerScratch;
+		std::string extraGrainGuardFallback, extraBandMemoFallback, extraJndFallback, extraEdgeMapFallback;
 		std::string lastGrainProductsMissing, lastRgbLumaNote;
 		bool lastCropBandsMissing = false;
 		std::vector<pl_shader_desc> descScratch;

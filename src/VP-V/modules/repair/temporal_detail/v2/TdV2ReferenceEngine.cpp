@@ -4319,14 +4319,22 @@ namespace TdV2
 		if (cfg_.enableSmoothLayer4Guard && res.guardViolationCells > 0)
 		{
 			const std::vector<double> cellAddBackDil = DilateCellFractions3x3(cellAddBackFrac, guardNonFiniteSource, res.cellsW, res.cellsH);
-			std::vector<uint8_t> overlayCellFlag(numCells, 0u);
+			std::vector<uint16_t> overlayRefCount(numCells, 0u);
+			std::vector<uint16_t> motionRefCount(numCells, 0u);
 			for (const auto& rs : refSpecs)
 			{
 				if (rs.motion == nullptr) continue;
 				for (size_t ci = 0; ci < numCells && ci < rs.motion->cls.size(); ++ci)
+				{
+					++motionRefCount[ci];
 					if (rs.motion->cls[ci] == RegionMotionClass::Overlay)
-						overlayCellFlag[ci] = 1u;
+						++overlayRefCount[ci];
+				}
 			}
+			std::vector<uint8_t> overlayCellFlag(numCells, 0u);
+			for (size_t ci = 0; ci < numCells; ++ci)
+				if (motionRefCount[ci] > 0u && overlayRefCount[ci] == motionRefCount[ci])
+					overlayCellFlag[ci] = 1u;
 			for (int y = active.y0; y < active.y1; ++y)
 			{
 				const int cy = (std::min)(res.cellsH - 1, y / cellPx);

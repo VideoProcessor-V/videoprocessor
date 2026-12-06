@@ -84,8 +84,15 @@ namespace CalibrationLutStage
 
 	bool Hook::EnsureSlopeTexture(pl_gpu g)
 	{
-		if (gpu && gpu != g && slopeTex)
-			pl_tex_destroy(gpu, &slopeTex);
+		if (gpu && gpu != g)
+		{
+			// SCO-S-3: old gpu may already be destroyed; forget handles without dereferencing it.
+			slopeTex = nullptr;
+			slopeLut = nullptr;
+			slopeData = nullptr;
+			slopeSignature = 0;
+			state = nullptr;
+		}
 		gpu = g;
 		// The LUT's own copy for the edge slope (pl_custom_lut keeps its texture private): as
 		// ExtendedRange's late LUT restore, rgba32f, only for a LUT it can carry.
