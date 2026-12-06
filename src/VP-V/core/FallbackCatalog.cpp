@@ -1157,7 +1157,7 @@ namespace FallbackCatalog
 		std::string reason = "source_range " + setting + " is not applied: " + name +
 			" is converted on the CPU to 10-bit 4:2:0 with the format's own range";
 		if (!nativeRgbIngestOn)
-			reason += "; turn native_rgb_ingest on";
+			reason += "; turn native_rgb_ingest on to apply it";
 		else if (gpuFailed)
 			reason += "; the GPU unpack failed this session";
 		return Engaged("source range override", reason);
@@ -1181,6 +1181,7 @@ namespace FallbackCatalog
 			"camera_link",
 			"capture extension",
 			"Colour appearance",
+			"contrast recovery warm-up",
 			"crossfade mix",
 			"custom hooks",
 			"deband",
@@ -1243,6 +1244,7 @@ namespace FallbackCatalog
 			"room-light: LED shadow cap",
 			"saturation: replaced by appearance",
 			"SDR tone shape",
+			"shader warm-up teardown",
 			"skeleton_engine_feed",
 			"skeleton_gpu_chroma",
 			"skeleton_gpu_device",

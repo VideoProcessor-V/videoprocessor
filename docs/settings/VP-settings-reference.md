@@ -202,6 +202,7 @@ repeat or resync all of them fall back together.*
 | `optical_flow_cost_trust` | The engine's own match cost lowers trust. | An idea that made no measurable difference. | off | none |
 | `optical_flow_fb_check` | The engine's forward and backward vectors must agree. | About 6% less damage for 1-2% less judder removed. | off | low |
 | `optical_flow_on_demand` | When the look-ahead producer misses a pair, run an on-demand optical-flow request (`auto`, `on`, `off`). | Keeps optical-flow vectors available on rare misses without adding latency on steady playback. | auto | low (miss only) |
+| `motion_estimate_ahead_spare` | Computes P3 motion estimation once per queued pair during the post-present spare slot (`auto`, `on`, `off`). | Moves matcher work out of the frame-render critical path when spare GPU budget is available. | auto | none on render path |
 
 **Measured internals: leave them alone.** `dejudder_match_tolerance`, `dejudder_frame_trust`,
 `dejudder_global_prior`, `dejudder_global_two`, `dejudder_est_gate`, `dejudder_vector_smooth`,
@@ -290,6 +291,28 @@ then breathing reduction and texture restore. Grain is never removed or averaged
 | Key | What it does | Why it exists | Default | Cost |
 |---|---|---|---|---|
 | `cut_soft_reset` | When the scene judge is very sure a frame is a near-cut that is not a confirmed cut (a high bar), detail pulse and texture restore shrink their history instead of carrying the old scene's detail. Below the bar nothing happens. A confirmed cut still starts over and a fade still shrinks the history either way. Off: "soft reset: off" on their status lines. | Owner 2026-11-15: partial reset only at high confidence; mid-scene firing would be worse than the vectors' own quick recovery. The bar is provisional until the D8 truth run. The scene detector itself stays automatic with no setting (owner 2026-11-15 12:20). | on | none |
+
+### 4.5 Temporal Detail v2 (experimental, off)
+| Key | What it does | Default |
+|---|---|---|
+| `temporal_detail` | Enables Temporal Detail v2 multi-frame detail restoration (`off`, `shadow`, `on`). Original pathway forces `off`. | off |
+| `td_mode` | Solver operating mode (`cell`, `strict`). | cell |
+| `td_limit_kappa` | Upper bound multiplier on per-cell temporal detail gain (`1.0`–`3.0`). | 2.0 |
+| `td_overlay` | Diagnostic overlay mode (`off`, `weights`, `maps`, `focus`, `motion`). | off |
+| `td_solver` | Optimization solver (`active_set`, `legacy_clip`). | active_set |
+| `td_quality_signal` | Quality-scoring signal selector (`aligned_a2e`, `non_block_step`, `legacy_block_8px`). | aligned_a2e |
+| `td_stats_pooling` | Temporal statistics pooling rule (`band_shrink`, `two_frame_same_role`, `legacy_1x1`). | band_shrink |
+| `td_chroma_weights` | Chroma weight strategy (`independent`, `reuse_luma`). | independent |
+| `td_anchored_carry` | Keeps temporal carry anchored to the reference frame (`on`, `off`). | on |
+| `td_smooth_warp` | Uses smooth warp sampling for temporal candidates (`on`, `off`). | on |
+| `td_hard_fb_gate` | Applies hard forward/backward consistency gating (`on`, `off`). | on |
+| `td_smooth_grain_guard` | Protects fine grain during smooth temporal detail carry (`on`, `off`). | on |
+| `td_subpixel_debias` | Compensates subpixel resampling bias during temporal accumulation (`on`, `off`). | on |
+| `td_edge_upsample` | Uses edge-aware upsampling for weight maps (`on`, `off`). | on |
+| `td_neighborhood_clamp` | Clamps restored output to local spatial neighborhood bounds (`on`, `off`). | on |
+| `td_region_tailoring` | Tailors restoration limits per P11/P12 region class (`on`, `off`). | on |
+| `td_region_deband` | Coordinates region-aware deband weighting with temporal detail (`on`, `off`). | on |
+| `td_bokeh_match_delta` | Out-of-focus bokeh match delta threshold (`off`, `0.125`, `0.25`, `0.375`). | off |
 
 ---
 

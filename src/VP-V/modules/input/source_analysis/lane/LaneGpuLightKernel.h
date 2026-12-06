@@ -128,7 +128,7 @@ namespace VpLaneProducts
 			pl_tex prev = nullptr;                              // the previous frame's crop P12 grid of the same rect (null = reset)
 			pl_tex out = nullptr;                               // the output grid (rgba32f, gw x gh)
 		};
-		bool RunCrop(pl_gpu gpu, const CropRun& run, std::string& why);
+		bool RunCrop(const void* gpu, const CropRun& run, std::string& why);
 
 		uint32_t Generation() const { return m_generation; }
 		const std::string& LutFingerprint() const { return m_fingerprint; }

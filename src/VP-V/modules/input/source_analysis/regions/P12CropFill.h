@@ -84,7 +84,7 @@ namespace Vpv
 				uint64_t seq = 0;
 				uint8_t stage = 0;   // the planes' stage `prev` was measured on (0 = source, StageAfter(scaling.rebase)); another stage never continues the pole
 				std::shared_ptr<Held> prev;
-				const void* gpu = nullptr;   // the pl_gpu `prev` was made on (a different device never continues the pole)
+				const void* gpu = nullptr;   // the device `prev` was made on (a different device never continues the pole)
 				std::string resetWhy;   // non-empty while the last frame RESET the pole for a reason (cleared when it continues)
 				uint64_t resets = 0;
 			};
@@ -176,7 +176,7 @@ namespace Vpv
 				run.s4 = cp->terms[4];
 				run.prev = prev ? prev->product.light : nullptr;
 				run.out = held->product.light;
-				if (!kernel->RunCrop(static_cast<pl_gpu>(req.gpu->Gpu()), run, why))
+				if (!kernel->RunCrop(req.gpu->Gpu(), run, why))
 					return Decline(out, why);
 
 				held->product.rect = rect;

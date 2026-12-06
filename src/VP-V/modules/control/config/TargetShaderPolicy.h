@@ -5,8 +5,11 @@
 #include <ConfigFile.h>
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
+
+struct ConfiguredShaderRule;
 
 bool TargetShaderWhenDeclaresKeyPolicy(
 	const std::string& rawWhen,
@@ -23,6 +26,17 @@ namespace Vpv
 {
 	namespace TargetShaderPolicy
 	{
+		bool ParseCustomShaderParameters(
+			const ConfigFile& config,
+			const std::string& section,
+			std::map<std::string, std::string>& parameters,
+			bool& cinemaOnly,
+			std::string& error);
+
+		void PopulateCustomShaderParameters(
+			const ConfigFile& config,
+			std::vector<ConfiguredShaderRule>& rules);
+
 		bool ResolveTargetShaderKeyWithSource(
 			const ConfigFile& config,
 			const std::string& key,

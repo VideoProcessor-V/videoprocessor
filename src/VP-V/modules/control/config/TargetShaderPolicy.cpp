@@ -8,10 +8,15 @@
 #include <DebugLog.h>
 #include <DisplayRuleExpression.h>
 #include <RendererProfileConfig.h>
+#include <microsoft_directshow/MadVRShaderLoader.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <map>
 #include <mutex>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -165,6 +170,116 @@ namespace Vpv
 {
 	namespace TargetShaderPolicy
 	{
+		namespace
+		{
+			bool IsCustomParamNameValid(const std::string& name)
+			{
+				if (name.empty())
+					return false;
+				const unsigned char first = static_cast<unsigned char>(name[0]);
+				if (!std::isalpha(first) && name[0] != '_')
+					return false;
+				for (size_t i = 1; i < name.size(); ++i)
+				{
+					const unsigned char ch = static_cast<unsigned char>(name[i]);
+					if (!std::isalnum(ch) && name[i] != '_')
+						return false;
+				}
+				return true;
+			}
+		}
+
+		bool ParseCustomShaderParameters(
+			const ConfigFile& config,
+			const std::string& section,
+			std::map<std::string, std::string>& parameters,
+			bool& cinemaOnly,
+			std::string& error)
+		{
+			parameters.clear();
+			cinemaOnly = false;
+			error.clear();
+
+			std::string rawType;
+			if (!config.TryGetString(section, "shader_type", rawType) ||
+				ConfigFile::NormalizeName(rawType) != "custom")
+			{
+				return false;
+			}
+
+			if (!ReadTargetShaderCinemaOnlyPolicy(config, section, cinemaOnly))
+			{
+				error = "[" + section + "] cinema_only must be true or false";
+				return false;
+			}
+
+			const auto* settings = config.GetSectionValues(section);
+			if (!settings)
+				return true;
+
+			std::map<std::string, std::string> parsed;
+			for (const auto& setting : *settings)
+			{
+				if (setting.first.compare(0, 6, "param_") != 0)
+					continue;
+				const std::string name = setting.first.substr(6);
+				if (!IsCustomParamNameValid(name))
+				{
+					error = "[" + section + "] invalid shader parameter name '" + name + "'";
+					DebugLog::Log("Shaders: %s", error.c_str());
+					return false;
+				}
+				const std::string trimmed = ConfigFile::Trim(setting.second);
+				try
+				{
+					size_t consumed = 0;
+					const double numeric = std::stod(trimmed, &consumed);
+					if (consumed != trimmed.size() || !std::isfinite(numeric))
+						throw std::invalid_argument("not a finite scalar");
+					std::ostringstream normalized;
+					normalized.precision(17);
+					normalized << numeric;
+					parsed[name] = normalized.str();
+				}
+				catch (...)
+				{
+					error = "[" + section + "] parameter '" + name + "' must be a finite number, got '" + setting.second + "'";
+					DebugLog::Log("Shaders: %s", error.c_str());
+					return false;
+				}
+			}
+
+			parameters = std::move(parsed);
+			return true;
+		}
+
+		void PopulateCustomShaderParameters(
+			const ConfigFile& config,
+			std::vector<ConfiguredShaderRule>& rules)
+		{
+			for (ConfiguredShaderRule& rule : rules)
+			{
+				if (rule.nls || rule.none || rule.name.empty())
+					continue;
+				std::string section;
+				if (config.HasSection(rule.name))
+					section = rule.name;
+				else if (config.HasSection("shader." + rule.name))
+					section = "shader." + rule.name;
+				else
+					continue;
+
+				std::map<std::string, std::string> parsed;
+				bool cinemaOnly = false;
+				std::string error;
+				if (ParseCustomShaderParameters(config, section, parsed, cinemaOnly, error))
+				{
+					for (const auto& kv : parsed)
+						rule.parameters[kv.first] = kv.second;
+				}
+			}
+		}
+
 		void ResetTargetShaderSelections()
 		{
 			std::lock_guard<std::mutex> guard(g_vpvTargetShaderSelectionMutex);

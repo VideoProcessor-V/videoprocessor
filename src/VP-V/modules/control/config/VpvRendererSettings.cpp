@@ -16,6 +16,8 @@
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
+#include <VP-V/host/MainSchemaHooks.h>
+#include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/SlotSwitchSettings.h>
 #include <VP-V/modules/colour/appearance/AmbientConfig.h>
@@ -160,6 +162,35 @@ namespace
 		return true;
 	}
 
+	bool IsKnownProfileKey(const std::string& rawKey, const std::string& value)
+	{
+		const std::string key = ConfigFile::NormalizeName(rawKey);
+		if (key.empty() || key == "when" || key == "default" || key == "label" ||
+			key == "shortcut" || key == "description" || key == "order" || key == "priority" ||
+			key == "chroma_upscaler" || key == "dithering")
+		{
+			return true;
+		}
+		if (RetiredSettings::FindKey(key) != nullptr || RetiredSettings::FindVpvKey(key) != nullptr)
+			return true;
+		using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+		for (const char* group : { "input", "motion", "scaling", "viewport", "queue", "base" })
+		{
+			if (RendererProfileConfig::ProfileSchemaHooks::Validate(group, key, value) != Verdict::NotMine)
+				return true;
+		}
+		if (RendererProfileConfig::ValidateBaseSetting(key, value))
+			return true;
+		std::string ignored;
+		for (const char* group : { "input", "scaling", "motion", "display", "output", "viewport",
+			"subtitles", "zoom", "color", "input_processing" })
+		{
+			if (RendererProfileConfig::ValidateProfileSetting(group, key, value, ignored))
+				return true;
+		}
+		return false;
+	}
+
 	// Stage C: resolve sibling vpv.cfg via Vpv::SidecarConfig::LoadEffective.
 	// If the caller already loaded vpv.cfg directly, reuse it without re-loading.
 	// When vpv.cfg exists, it is the single source of truth; on load error, surface
@@ -228,10 +259,14 @@ namespace VpvRendererSettings
 		if (const auto* values = config.GetSectionValues(rule.section))
 		{
 			LogRetiredSettings(rule.section, *values);
-			settings.profileValues += rule.section + "{";
+			std::string unknownEntries;
 			for (const auto& value : *values)
-				settings.profileValues += value.first + "=" + value.second + ";";
-			settings.profileValues += "}";
+			{
+				if (!IsKnownProfileKey(value.first, value.second))
+					unknownEntries += value.first + "=" + value.second + ";";
+			}
+			if (!unknownEntries.empty())
+				settings.profileValues += rule.section + "{" + unknownEntries + "}";
 		}
 		// Hunk B2 (tryChoice) and the readChoice helper copied from the host (identical log text)
 		auto readChoice = [&config, &rule](const char* key, std::string& target,

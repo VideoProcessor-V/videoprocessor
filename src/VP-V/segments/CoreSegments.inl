@@ -170,7 +170,7 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
             "the output encoding is not applied");
     }
     // SCO-O-1: the latch stops Needed() re-inserting the repair; the entry is visible in every API build.
-    outputFinish.NoteRepairErrors(hookErrors);
+    outputFinish.RepairLatch().Note(hookErrors);
     SyncFallback(FallbackCatalog::OutputEncodingRepairDisabled(outputFinish.RepairLatch().Disabled()));
     if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
         SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
@@ -428,9 +428,19 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         const bool temporalDitherChanged = (effectiveTemporalDither != h.appliedTemporalDither);
         h.appliedTemporalDither = effectiveTemporalDither;
         h.appliedShaderGeneration = h.shaderSelection.generation;
-        const std::vector<ConfiguredShaderRule> effective =
+        std::vector<ConfiguredShaderRule> effective =
             VpvHostAccess::ImplState::TemporalDitherSelection(
                 h.shaderSelection.requested, h.appliedTemporalDither);
+        if (const auto* rs = h.ownerRenderer ? VpvHostStore::FindRenderer(h.ownerRenderer) : nullptr)
+        {
+            if (rs->m_rendererConfiguration)
+            {
+                Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(*rs->m_rendererConfiguration, effective);
+                ConfigFile vpvCfg;
+                if (Vpv::SidecarConfig::LoadEffective(*rs->m_rendererConfiguration, vpvCfg))
+                    Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(vpvCfg, effective);
+            }
+        }
         if (temporalDitherChanged)
         {
             const char* note =

@@ -6,8 +6,8 @@
 #include <cstdint>
 
 // Efficiency audit 2026-10-24 #8b: a VP feature's GPU textures (ExtendedRange's two source-size
-// rgba32f textures, AdaptiveDownscale, CrossfadeMix scratch, the re-base, the debander, detail
-// pulse, texture restore) used to stay allocated until device teardown after the feature went idle or was
+// rgba32f textures, CrossfadeMix scratch, the debander, detail pulse, texture restore) used to
+// stay allocated until device teardown after the feature went idle or was
 // switched off (e.g. ExtendedRange ~266 MB at 4K after SDR -> HDR). On the 4 GB laptop that is
 // what pushed MotionEngineIdle into pressure releases.
 //

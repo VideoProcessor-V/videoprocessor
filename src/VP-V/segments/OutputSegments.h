@@ -233,6 +233,7 @@ namespace OutputSegments
 		bool RepairDisabled() const { return repairDisabled; }
 		// SCO-O-1: latches libplacebo's disable of the repair hook; Repair() stops inserting it. Reset on GPU release.
 		void NoteRepairErrors(const pl_render_errors& errors) { repairLatch.Note(errors); }
+		OutputEncodingRepair::DisableLatch& RepairLatch() { return repairLatch; }
 		const OutputEncodingRepair::DisableLatch& RepairLatch() const { return repairLatch; }
 		bool Member(const pl_hook* hook) const;
 		// The stage a member hook is ("encoding_repair", "occlusion_mask", "sigma_delta").

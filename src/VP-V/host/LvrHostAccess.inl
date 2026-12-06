@@ -68,10 +68,14 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+#include <VP-V/modules/control/config/TargetShaderPolicy.h>
 #include <VP-V/modules/control/config/VpvSettingsDump.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
+
+#include <fstream>
+#include <set>
 
 namespace
 {
@@ -1396,23 +1400,87 @@ void VpvHostAccess::OnSettingsLoaded(
 	}
 
 	// OD-2 2026-12-05: which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a matched rule
-	// section). Collected here because staging.matchedRules is cleared below. A Bill default is not explicit.
+	// section). Scan the raw file at config.GetLoadedPath() so keys synthesized in memory by Bill's
+	// QualityProfileMigration::Apply (such as [vprenderer.scaling.default] dithering: blue_noise) are
+	// never mistaken for an explicit user choice.
 	bool billChromaExplicit = false;
 	bool billDitheringExplicit = false;
 	{
-		std::string raw;
-		if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
-			billChromaExplicit = true;
-		if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
-			billDitheringExplicit = true;
+		std::set<std::string> candidateSections;
+		candidateSections.insert("vprenderer");
+		candidateSections.insert("vpvr.display");
+		candidateSections.insert("display");
+		candidateSections.insert("libplacebo");
 		for (const auto& rule : staging.matchedRules)
 		{
 			if (rule.config != &config)
 				continue;
-			if (config.TryGetString(rule.section, "chroma_upscaler", raw))
+			const std::string normSec = ConfigFile::NormalizeName(rule.section);
+			if (!normSec.empty())
+			{
+				candidateSections.insert(normSec);
+				if (normSec.compare(0, 19, "vprenderer.scaling.") == 0)
+					candidateSections.insert("vprenderer." + normSec.substr(19));
+			}
+		}
+		const std::string hostPath = config.GetLoadedPath();
+		std::ifstream rawFile;
+		if (!hostPath.empty())
+			rawFile.open(hostPath);
+		if (rawFile.is_open())
+		{
+			std::string line;
+			std::string currentSection;
+			bool firstLine = true;
+			while (std::getline(rawFile, line))
+			{
+				if (firstLine)
+				{
+					firstLine = false;
+					if (line.size() >= 3 &&
+						static_cast<unsigned char>(line[0]) == 0xEF &&
+						static_cast<unsigned char>(line[1]) == 0xBB &&
+						static_cast<unsigned char>(line[2]) == 0xBF)
+					{
+						line.erase(0, 3);
+					}
+				}
+				const std::string trimmed = ConfigFile::Trim(line);
+				if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';')
+					continue;
+				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2)
+				{
+					currentSection = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
+					continue;
+				}
+				if (currentSection.empty() || candidateSections.find(currentSection) == candidateSections.end())
+					continue;
+				const size_t sep = trimmed.find_first_of(":=");
+				if (sep == std::string::npos)
+					continue;
+				const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
+				if (key == "chroma_upscaler")
+					billChromaExplicit = true;
+				else if (key == "dithering")
+					billDitheringExplicit = true;
+			}
+		}
+		else if (hostPath.empty())
+		{
+			std::string raw;
+			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
 				billChromaExplicit = true;
-			if (config.TryGetString(rule.section, "dithering", raw))
+			if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
 				billDitheringExplicit = true;
+			for (const auto& rule : staging.matchedRules)
+			{
+				if (rule.config != &config)
+					continue;
+				if (config.TryGetString(rule.section, "chroma_upscaler", raw))
+					billChromaExplicit = true;
+				if (config.TryGetString(rule.section, "dithering", raw))
+					billDitheringExplicit = true;
+			}
 		}
 	}
 

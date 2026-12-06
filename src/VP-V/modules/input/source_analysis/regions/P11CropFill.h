@@ -262,7 +262,6 @@ namespace Vpv
 				const GrainSplit::Gpu::ActiveRect rect = RectOfSizedKey(v, w, h);
 				const int B = RegionEvidence::BlockSizeFor(h);
 				const int gw = CellsOf(rect.x1 - rect.x0, B), gh = CellsOf(rect.y1 - rect.y0, B);
-				const pl_dispatch dispatch = static_cast<pl_dispatch>(req.gpu->Dispatch());
 
 				// The P10 crop blocks of this rect (the E3a owner variant): the bands of the crop grid. Any miss = no bands, said on the note.
 				std::string bandsWhy;
@@ -326,13 +325,13 @@ namespace Vpv
 					const pl_shader_var rv[6] = { { pl_var_vec3("rgb_w"), wv, true }, { pl_var_ivec3("rgb_c"), rgbComp, true },
 						{ pl_var_float("rgb_inv_cu"), &invCu, true }, { pl_var_int("rgb_full"), &fullRange, true },
 						{ pl_var_float("rgb_max_code"), &maxCode, true }, { pl_var_float("rgb_msb_mul"), &msbMul, true } };
-					if (!VpvGpu::Pass(dispatch, "VideoProcessor P11 RGB luma-equivalent tap", "", RgbTapBodyGlsl(), rd, 2, rv, 6, (w + 15) / 16, (h + 15) / 16))
+					if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VideoProcessor P11 RGB luma-equivalent tap", "", RgbTapBodyGlsl(), rd, 2, rv, 6, (w + 15) / 16, (h + 15) / 16))
 						return Decline(out, "the RGB luma-equivalent tap pass failed");
 				}
 				else
 				{
 					const uint32_t msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
-					if (!VpLaneProducts::BuildTapFromP13Luma(dispatch, luma, static_cast<pl_tex>(tap.resource), msbShift))
+					if (!VpLaneProducts::BuildTapFromP13Luma(static_cast<pl_dispatch>(req.gpu->Dispatch()), luma, static_cast<pl_tex>(tap.resource), msbShift))
 						return Decline(out, "the tap pass failed");
 				}
 
@@ -369,7 +368,7 @@ namespace Vpv
 					VpvGpu::Storage("re_s3", held->product.terms[3]), VpvGpu::Storage("re_s4", held->product.terms[4]),
 					VpvGpu::Storage("re_s5", held->product.terms[5]) };
 				const std::string body = CropBodyGlsl();
-				if (!VpvGpu::Pass(dispatch, "VideoProcessor P11 crop region block statistics", RegionEvidence::StatsPassTapHeaderGlsl(),
+				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VideoProcessor P11 crop region block statistics", RegionEvidence::StatsPassTapHeaderGlsl(),
 						body.c_str(), desc, 8, vars, 10, (gw + 7) / 8, (gh + 7) / 8, 0, 8, 8))
 					return Decline(out, "the stats pass failed to build or dispatch");
 				held->product.rect = rect;

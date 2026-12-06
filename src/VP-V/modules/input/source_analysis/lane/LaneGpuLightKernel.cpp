@@ -316,9 +316,10 @@ namespace VpLaneProducts
 			(in.gw + 7) / 8, (in.gh + 7) / 8, 0, 8, 8, in.timer);
 	}
 
-	bool LightLevelKernel::RunCrop(pl_gpu gpu, const CropRun& run, std::string& why)
+	bool LightLevelKernel::RunCrop(const void* gpuHandle, const CropRun& run, std::string& why)
 	{
 		namespace LB = LightLevel::Blocks;
+		const pl_gpu gpu = static_cast<pl_gpu>(gpuHandle);
 		if (run.dispatch == nullptr || gpu == nullptr || run.out == nullptr || run.s0 == nullptr || run.s3 == nullptr || run.s4 == nullptr
 			|| run.rectW <= 0 || run.rectH <= 0 || run.B <= 0 || run.gw <= 0 || run.gh <= 0)
 		{
